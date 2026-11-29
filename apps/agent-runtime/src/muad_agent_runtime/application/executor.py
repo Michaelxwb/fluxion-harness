@@ -58,6 +58,7 @@ from muad_agent_core.tools import (
     ToolRegistry,
     ToolResult,
 )
+from muad_agent_core.tools.outcome import tool_event_outcome
 from muad_agent_core.tools.pipeline import (
     PreparedToolCall,
     ToolExecutionAudit,
@@ -90,7 +91,6 @@ from muad_contracts import (
     ToolCompletedEvent,
     ToolEventArtifact,
     ToolEventFollowUp,
-    ToolEventOutcome,
 )
 from muad_contracts.egress_budget import EffectiveEgressBudget
 from muad_contracts.memory import MemoryResumeRef
@@ -531,63 +531,13 @@ class _ExecutorEventEmitter:
         )
 
     async def on_tool_completed(self, completed: ToolCompleted) -> None:
-        diagnostic = completed.outcome.evidence.diagnostic or {}
-        gate_reason = diagnostic.get("gate_reason")
-        source_call_id = diagnostic.get("source_tool_call_id")
-        hint_known = diagnostic.get("hint_known")
         event = ToolCompletedEvent(
             tool_call_id=completed.tool_call_id,
             tool_name=completed.tool_name,
             status=completed.status,
             handler_entered=completed.handler_entered,
             attempt=completed.attempt,
-            outcome=ToolEventOutcome(
-                business_status=str(completed.outcome.business_status),
-                failure_layer=str(completed.outcome.failure_layer),
-                error_code=completed.outcome.error_code,
-                retryable=completed.outcome.retryable,
-                agent_disposition=completed.outcome.control.agent_disposition.value,
-                retry_disposition=completed.outcome.control.retry_disposition.value,
-                scope=completed.outcome.control.scope.value,
-                sent=completed.outcome.control.sent,
-                outcome_known=completed.outcome.control.outcome_known,
-                evidence_status=completed.outcome.control.evidence_status.value,
-                retry_after=completed.outcome.control.retry_after,
-                security_disposition=completed.outcome.control.security_disposition.value,
-                boundary_kind=completed.outcome.control.boundary_kind.value,
-                stop_confirmed=completed.outcome.control.stop_confirmed,
-                evidence_preview=completed.outcome.evidence.preview,
-                exit_code=completed.outcome.exit_code,
-                execution_status=(
-                    completed.outcome.execution_status.value if completed.outcome.execution_status else None
-                ),
-                review_progress=completed.outcome.review_progress,
-                customer_options=completed.outcome.customer_options,
-                gate_reason=(
-                    cast(
-                        Literal[
-                            "BLOCKED_ATTEMPT",
-                            "UNVERIFIED_WRITE",
-                            "RETRY_GUARDED",
-                            "FAILURE_UNRESOLVED",
-                        ],
-                        gate_reason,
-                    )
-                    if gate_reason
-                    in {
-                        "BLOCKED_ATTEMPT",
-                        "UNVERIFIED_WRITE",
-                        "RETRY_GUARDED",
-                        "FAILURE_UNRESOLVED",
-                    }
-                    else None
-                ),
-                source_tool_call_id=(
-                    source_call_id if isinstance(source_call_id, str) and source_call_id else None
-                ),
-                action_owner=_action_owner(diagnostic),
-                hint_known=hint_known if isinstance(hint_known, bool) else None,
-            ),
+            outcome=tool_event_outcome(completed.outcome),
             content=completed.content,
             artifacts=[
                 ToolEventArtifact(
@@ -659,13 +609,6 @@ def _reference_artifact_id(content: str) -> str | None:
 _OWNER_VALUES = frozenset({"USER", "ADMIN", "NONE"})
 _MESSAGE_SOURCES = frozenset({"PLATFORM", "CATALOG", "LOCAL"})
 _GATE_REASONS = frozenset({"BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED"})
-
-
-def _action_owner(
-    diagnostic: Mapping[str, object],
-) -> Literal["USER", "ADMIN", "NONE"] | None:
-    value = diagnostic.get("action_owner")
-    return cast(Literal["USER", "ADMIN", "NONE"], value) if value in {"USER", "ADMIN", "NONE"} else None
 
 
 def _audit_diagnostic(outcome: ExecutionOutcome | None) -> dict[str, Any] | None:

@@ -3,6 +3,7 @@
 import asyncio
 import random
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
@@ -26,11 +27,15 @@ from ...infrastructure.models.runtime import RunRecord
 from ...metrics import RUNTIME_MAINTENANCE_METRIC, record_outcome
 from ..run_events import EventWriter
 from ..tool_result_receipts import OP_TERMINAL, RUN_TERMINAL, lock_run_source
-from .operations import add_cancel_command
+from ..worker_errors import error_catalog
+from .operations import SUBMISSION_UNCONFIRMED, add_cancel_command
 
 logger = get_logger(__name__)
 METRIC = "tool_control_dispatch_total"
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
+
+
+type FailureAction = Literal["retry", "stop", "rejected"]
 
 
 class ControlDispatchPolicy(BaseModel):
@@ -53,6 +58,18 @@ def _owner_body(operation: ToolOperation) -> dict[str, str]:
     if operation.run_id is not None:
         return {"kind": "RUN", "run_id": str(operation.run_id)}
     return {"kind": "TASK", "task_execution_id": str(operation.owner_task_execution_id)}
+
+
+def _worker_rejection(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    code = payload.get("code") if isinstance(payload, dict) else None
+    catalog = error_catalog()
+    if isinstance(code, str) and catalog.has(code) and catalog.spec(code).http_status == response.status_code:
+        return code
+    return None
 
 
 class ControlDispatcher:
@@ -145,7 +162,7 @@ class ControlDispatcher:
 
     async def _dispatch(self, row: ToolControlOutbox, now: datetime | None) -> None:
         if row.last_error_code == "CONTROL_ATTEMPTS_EXHAUSTED":
-            await self._complete(row, None, "CONTROL_ATTEMPTS_EXHAUSTED", True, now or datetime.now(UTC))
+            await self._complete(row, None, "CONTROL_ATTEMPTS_EXHAUSTED", "stop", now or datetime.now(UTC))
             return
         async with self._factory() as session:
             operation = await session.scalar(
@@ -177,7 +194,7 @@ class ControlDispatcher:
         if row.command == ControlCommand.SUBMIT and (
             operation.cancel_requested or operation.status in OP_TERMINAL
         ):
-            await self._complete(row, None, "SUBMISSION_ABANDONED", True, now or datetime.now(UTC))
+            await self._complete(row, None, "SUBMISSION_ABANDONED", "stop", now or datetime.now(UTC))
             return
         fields = {name: "" for name in TRACE_CORRELATION_FIELDS}
         if run is not None:
@@ -187,12 +204,12 @@ class ControlDispatcher:
         else:
             fields.update(tool_call_id=operation.source_tool_call_id, task_id=str(operation.task_id or ""))
         with context_scope(tenant_id=row.tenant_id, caller_service="agent-runtime", **fields):
-            data, error, deterministic = await self._send(row, operation)
-            await self._complete(row, data, error, deterministic, now or datetime.now(UTC))
+            data, error, action = await self._send(row, operation)
+            await self._complete(row, data, error, action, now or datetime.now(UTC))
 
     async def _send(
         self, row: ToolControlOutbox, operation: ToolOperation
-    ) -> tuple[dict[str, JsonValue] | None, str | None, bool]:
+    ) -> tuple[dict[str, JsonValue] | None, str | None, FailureAction | None]:
         submit = row.command == ControlCommand.SUBMIT
         path = "/internal/tasks" if submit else f"/internal/runtime-operations/{operation.id}/cancel"
         body = (
@@ -217,19 +234,24 @@ class ControlDispatcher:
                 self._url + path, json=body, headers=headers, timeout=self._policy.timeout_sec
             )
         except httpx.HTTPError:
-            return None, "CONTROL_TRANSPORT_ERROR", False
+            return None, "CONTROL_TRANSPORT_ERROR", "retry"
         if response.status_code >= 500:
-            return None, "CONTROL_HTTP_RETRY", False
+            return None, "CONTROL_HTTP_RETRY", "retry"
         if 400 <= response.status_code < 500:
-            return None, f"CONTROL_HTTP_{response.status_code}", True
+            # Only the first dispatch can rule out admission on an earlier attempt.
+            if submit and row.attempts == 1:
+                rejection = _worker_rejection(response)
+                if rejection is not None:
+                    return None, rejection, "rejected"
+            return None, f"CONTROL_HTTP_{response.status_code}", "stop"
         try:
             envelope = response.json()
             data = JSON_OBJECT.validate_python(envelope["data"])
             if not 200 <= response.status_code < 300 or not self._valid_ack(data, operation, submit):
-                return None, "CONTROL_ACK_INVALID", False
+                return None, "CONTROL_ACK_INVALID", "retry"
         except (ValueError, KeyError, TypeError):
-            return None, "CONTROL_ACK_INVALID", False
-        return data, None, False
+            return None, "CONTROL_ACK_INVALID", "retry"
+        return data, None, None
 
     @staticmethod
     def _valid_ack(data: dict[str, JsonValue], operation: ToolOperation, submit: bool) -> bool:
@@ -304,7 +326,7 @@ class ControlDispatcher:
         claim: ToolControlOutbox,
         data: dict[str, JsonValue] | None,
         error: str | None,
-        deterministic: bool,
+        action: FailureAction | None,
         now: datetime,
     ) -> None:
         async with self._factory() as session, session.begin():
@@ -322,11 +344,12 @@ class ControlDispatcher:
                     assert run is not None
                     await _admit(session, run, operation, data, now)
                 record_outcome(METRIC, "SENT")
-            elif deterministic or row.attempts >= self._policy.max_attempts:
+            elif action in ("stop", "rejected") or row.attempts >= self._policy.max_attempts:
                 row.status, row.last_error_code = ControlOutboxStatus.FAILED, error
                 if submit and operation.status not in OP_TERMINAL:
                     assert run is not None
-                    await _fail_submission(session, run, operation, error or "SUBMISSION_UNCONFIRMED", now)
+                    assert error is not None
+                    await _fail_submission(session, run, operation, error, now, rejected=action == "rejected")
                 logger.error(
                     "tool_control_dispatch_failed", extra={"command": row.command.value, "error_code": error}
                 )
@@ -402,11 +425,14 @@ async def _admit(
 
 
 async def _fail_submission(
-    session: AsyncSession, run: RunRecord, operation: ToolOperation, error: str, now: datetime
+    session: AsyncSession, run: RunRecord, operation: ToolOperation, error: str, now: datetime,
+    *, rejected: bool,
 ) -> None:
     operation.status, operation.error_phase = OperationStatus.FAILED, OperationErrorPhase.SUBMIT
-    operation.error_code, operation.completed_at, operation.update_time = "SUBMISSION_UNCONFIRMED", now, now
-    await add_cancel_command(session, operation, now)
+    operation.error_code = error if rejected else SUBMISSION_UNCONFIRMED
+    operation.completed_at, operation.update_time = now, now
+    if not rejected:
+        await add_cancel_command(session, operation, now)
     await EventWriter(session).append(
         tenant_id=run.tenant_id,
         conversation_id=run.conversation_id,
@@ -419,7 +445,7 @@ async def _fail_submission(
             "operation_id": str(operation.id),
             "source_tool_call_id": operation.source_tool_call_id,
             "error_phase": "SUBMIT",
-            "error_code": "SUBMISSION_UNCONFIRMED",
+            "error_code": operation.error_code,
             "cause": error,
             "task_id": None,
         },

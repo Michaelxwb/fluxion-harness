@@ -13,9 +13,10 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, cast
 
 from muad_contracts.skill_results import SkillBusinessConclusion, SkillCallStatus
+from muad_contracts.tool_events import ToolEventOutcome
 from muad_logging.redaction import redact_text
 
 TOOL_FAILED_CODE = "TOOL_FAILED"
@@ -181,6 +182,50 @@ class ExecutionOutcome:
             review_progress=self.review_progress,
             customer_options=self.customer_options,
         )
+
+
+def tool_event_outcome(outcome: ExecutionOutcome) -> ToolEventOutcome:
+    """Project the same execution and recovery facts for Runtime and Worker events."""
+    diagnostic = outcome.evidence.diagnostic or {}
+    control = outcome.control
+    gate = diagnostic.get("gate_reason")
+    source = diagnostic.get("source_tool_call_id")
+    owner = diagnostic.get("action_owner")
+    hint_known = diagnostic.get("hint_known")
+    return ToolEventOutcome(
+        business_status=outcome.business_status.value,
+        failure_layer=outcome.failure_layer.value,
+        error_code=outcome.error_code,
+        retryable=outcome.retryable,
+        agent_disposition=control.agent_disposition.value,
+        retry_disposition=control.retry_disposition.value,
+        scope=control.scope.value,
+        sent=control.sent,
+        outcome_known=control.outcome_known,
+        evidence_status=control.evidence_status.value,
+        retry_after=control.retry_after,
+        security_disposition=control.security_disposition.value,
+        boundary_kind=control.boundary_kind.value,
+        stop_confirmed=control.stop_confirmed,
+        evidence_preview=outcome.evidence.preview,
+        exit_code=outcome.exit_code,
+        execution_status=outcome.execution_status.value if outcome.execution_status else None,
+        review_progress=outcome.review_progress,
+        customer_options=outcome.customer_options,
+        gate_reason=(
+            cast(Literal["BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED", "FAILURE_UNRESOLVED"], gate)
+            if isinstance(gate, str)
+            and gate in {"BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED", "FAILURE_UNRESOLVED"}
+            else None
+        ),
+        source_tool_call_id=source if isinstance(source, str) and source else None,
+        action_owner=(
+            cast(Literal["USER", "ADMIN", "NONE"], owner)
+            if isinstance(owner, str) and owner in {"USER", "ADMIN", "NONE"}
+            else None
+        ),
+        hint_known=hint_known if isinstance(hint_known, bool) else None,
+    )
 
 
 def bounded_preview(

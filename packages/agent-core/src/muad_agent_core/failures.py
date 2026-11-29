@@ -100,6 +100,14 @@ def _common_hint(code: str) -> _Hint | None:
             en_next="Complete or correct it, then retry.",
             action_owner="USER",
         )
+    if code == "FORBIDDEN":
+        return _Hint(
+            zh_title="当前账号无权执行该操作。",
+            en_title="The current account does not have permission to perform this action.",
+            zh_next="请联系管理员确认权限。",
+            en_next="Ask an administrator to check the permissions.",
+            action_owner="ADMIN",
+        )
     if code == "COMMON_NOT_FOUND":
         return _Hint(
             zh_title="目标不存在或当前不可见。",

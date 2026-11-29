@@ -105,6 +105,7 @@ from ..metrics import (
 )
 from .draft_tools import SkillDraftTools
 from .task_client import TaskSubmissionContext
+from .worker_errors import WorkerResponseError
 
 LOAD_SKILL_TOOL = "load_skill"
 READ_SKILL_RESOURCE_TOOL = "read_skill_resource"
@@ -845,17 +846,14 @@ class SkillToolSet:
                 retry_safety=self._async_retry_safety,
                 argv=argv,
             )
-        except AppError as exc:
-            # The submitter can fail after persisting the operation. Only a confirmed rejection
-            # can be safely retried as a distinct model call.
-            known = bool(getattr(exc, "outcome_known", False)) or exc.code in {
-                ErrorCode.FORBIDDEN, ErrorCode.TOOL_OPERATION_CAPACITY_EXCEEDED,
-            }
+        except WorkerResponseError as exc:
             raise SkillToolError(
-                BACKGROUND_SUBMIT_FAILED,
-                str(exc.code),
-                retryable=known,
-                outcome_known=known,
+                exc.code, exc.public_message, retryable=exc.retryable, outcome_known=exc.outcome_known,
+            ) from exc
+        except AppError as exc:
+            known = exc.code in {ErrorCode.FORBIDDEN, ErrorCode.TOOL_OPERATION_CAPACITY_EXCEEDED}
+            raise SkillToolError(
+                BACKGROUND_SUBMIT_FAILED, exc.code, retryable=False, outcome_known=known,
             ) from exc
         return ToolResult(json.dumps(submitted, ensure_ascii=False))
 

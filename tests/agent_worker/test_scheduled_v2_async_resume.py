@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -26,6 +26,7 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.model import ModelMessage, ModelRole, ModelToolCall
 from muad_agent_core.tools import (
     AssistantTurn,
+    ExecutionOutcome,
     PreparedCall,
     ToolCall,
     ToolCompleted,
@@ -825,6 +826,7 @@ async def _append_tool_result(
     *,
     code: str | None = None,
     retryable: bool = False,
+    outcome: ExecutionOutcome | None = None,
 ) -> None:
     call = ToolCall(call_id, "write_tool", "write_tool", {"value": call_id})
     await sink.on_assistant_turn(
@@ -852,7 +854,7 @@ async def _append_tool_result(
             tool_call_id=call_id,
             tool_name="write_tool",
             status="ERROR" if code else "SUCCEEDED",
-            outcome=(
+            outcome=outcome or (
                 tool_exception_outcome(code=code, message="rejected", retryable=retryable)
                 if code
                 else not_applicable_outcome()
@@ -917,7 +919,7 @@ async def test_unexecuted_results_preserve_the_original_failure(harness: AsyncHa
 
 
 async def test_recovery_restores_the_identical_failure_threshold(harness: AsyncHarness) -> None:
-    """恢复后继续停止工具派发，并保留 Agent 对失败的解释。"""
+    """恢复后按已记录的工具失败收尾。"""
     tenant = harness.tenant
     task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
     sink = TaskEventSink(
@@ -937,8 +939,39 @@ async def test_recovery_restores_the_identical_failure_threshold(harness: AsyncH
         await harness.outcome(await fetch(tenant, task.id))
 
     assert stopped.value.code == "TASK_NO_PROGRESS"
-    assert str(stopped.value) == "平台超时，本次任务没有完成。"
-    assert harness.model_calls == 1
+    assert "PLATFORM_TIMEOUT" in str(stopped.value)
+    assert harness.model_calls == 0
+
+
+async def test_recovery_preserves_host_owned_tool_failure(harness: AsyncHarness) -> None:
+    tenant = harness.tenant
+    task = await insert_task(tenant, agentic_snapshot(), status=TaskStatus.RUNNING)
+    sink = TaskEventSink(
+        tenant.session_factory, tenant_id=tenant.tenant_id, execution_id=task.id, model_id="gpt-test",
+    )
+    await _append_tool_result(sink, "source", code="PLATFORM_AUTH_REJECTED")
+    gate = tool_exception_outcome(code="TOOL_RETRY_UNSAFE", message="Retry blocked", retryable=False)
+    gate = replace(gate, evidence=replace(gate.evidence, diagnostic={
+        "gate_reason": "BLOCKED_ATTEMPT",
+        "source_tool_call_id": "source",
+        "action_owner": "NONE",
+        "hint_known": True,
+    }))
+    await _append_tool_result(sink, "blocked", code="TOOL_RETRY_UNSAFE", outcome=gate)
+    await _append_tool_result(sink, "trigger", code="TOOL_RETRY_UNSAFE", outcome=gate)
+
+    state = await _failure_state_from_events(harness, task)
+    assert state is not None
+    assert state["no_progress_source_call_id"] == "source"
+    assert state["last_failure"]["action_owner"] == "NONE"
+    assert state["last_failure"]["hint_known"] is True
+
+    with pytest.raises(TaskExecutionError) as stopped:
+        await harness.outcome(await fetch(tenant, task.id))
+
+    assert stopped.value.code == "AGENTIC_EXECUTION_FAILED"
+    assert "TOOL_FAILURE" in str(stopped.value)
+    assert harness.model_calls == 0
 
 
 async def test_recovery_compares_the_prepared_hash_not_the_assistant_arguments(

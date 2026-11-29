@@ -18,6 +18,7 @@ from uuid import UUID
 
 from muad_agent_core.model import text_of
 from muad_agent_core.tools import AssistantTurn, PreparedCall, ToolCompleted
+from muad_agent_core.tools.outcome import tool_event_outcome
 from muad_contracts import (
     AssistantToolCallEvent,
     AssistantTurnEvent,
@@ -25,7 +26,6 @@ from muad_contracts import (
     ToolCompletedEvent,
     ToolEventArtifact,
     ToolEventFollowUp,
-    ToolEventOutcome,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -113,29 +113,7 @@ class TaskEventSink:
                 status=completed.status,
                 handler_entered=completed.handler_entered,
                 attempt=completed.attempt,
-                outcome=ToolEventOutcome(
-                    business_status=str(completed.outcome.business_status),
-                    failure_layer=str(completed.outcome.failure_layer),
-                    error_code=completed.outcome.error_code,
-                    retryable=completed.outcome.retryable,
-                    agent_disposition=completed.outcome.control.agent_disposition.value,
-                    retry_disposition=completed.outcome.control.retry_disposition.value,
-                    scope=completed.outcome.control.scope.value,
-                    sent=completed.outcome.control.sent,
-                    outcome_known=completed.outcome.control.outcome_known,
-                    evidence_status=completed.outcome.control.evidence_status.value,
-                    retry_after=completed.outcome.control.retry_after,
-                    security_disposition=completed.outcome.control.security_disposition.value,
-                    boundary_kind=completed.outcome.control.boundary_kind.value,
-                    stop_confirmed=completed.outcome.control.stop_confirmed,
-                    evidence_preview=completed.outcome.evidence.preview,
-                    exit_code=completed.outcome.exit_code,
-                    execution_status=(
-                        completed.outcome.execution_status.value
-                        if completed.outcome.execution_status else None
-                    ),
-                    review_progress=completed.outcome.review_progress,
-                ),
+                outcome=tool_event_outcome(completed.outcome),
                 content=completed.content,
                 artifacts=[
                     ToolEventArtifact(
