@@ -53,6 +53,15 @@ class ToolEventOutcome(_ToolEventModel):
     execution_status: str | None = None
     review_progress: tuple[str, int, int] | None = None
     customer_options: tuple[dict[str, str], ...] = ()
+    #: Pre-dispatch gate attribution; only present on a retry-gated call.
+    gate_reason: Literal[
+        "BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED", "FAILURE_UNRESOLVED"
+    ] | None = None
+    source_tool_call_id: str | None = None
+    #: Verified repair owner from the shared failure mapping.
+    action_owner: Literal["USER", "ADMIN", "NONE"] | None = None
+    #: Whether the shared mapping actually matched this code.
+    hint_known: bool | None = None
 
 
 class AssistantToolCallEvent(_ToolEventModel):
@@ -84,6 +93,8 @@ class PreparedCallEvent(_ToolEventModel):
     execution_mode: str | None = None
     retry_safety: str
     effect: str = "EXTERNAL"
+    write_targets: tuple[str, ...] = ()
+    write_operation_key: str | None = None
 
 
 class ToolCompletedEvent(_ToolEventModel):
@@ -96,6 +107,8 @@ class ToolCompletedEvent(_ToolEventModel):
     content: str
     artifacts: list[ToolEventArtifact] = Field(default_factory=list)
     follow_ups: list[ToolEventFollowUp] = Field(default_factory=list)
+    handler_entered: bool | None = None
+    attempt: str | None = None
 
 
 __all__ = [

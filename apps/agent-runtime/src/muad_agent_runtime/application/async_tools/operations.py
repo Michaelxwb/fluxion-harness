@@ -17,6 +17,7 @@ from muad_contracts import (
     CompletionMode,
     ControlCommand,
     CreateTaskRequest,
+    OperationErrorPhase,
     OperationStatus,
     ResolvedSkill,
     RunStatus,
@@ -40,10 +41,12 @@ from ...infrastructure.models.async_tools import ToolControlOutbox, ToolOperatio
 from ...infrastructure.models.runtime import RunRecord, RuntimeSnapshot
 from ..task_client import TaskSubmissionContext, build_task_snapshot
 from ..tool_result_receipts import OP_TERMINAL, lock_run_source
+from ..worker_errors import WorkerResponseError
 
 if TYPE_CHECKING:
     from .control_dispatcher import ControlDispatcher
 
+SUBMISSION_UNCONFIRMED = "SUBMISSION_UNCONFIRMED"
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 #: 仍占用 per-Run 后台任务并发的 operation 状态；结果已收到/已物化/终态不再占。
 ACTIVE_OPERATION_STATUSES = (
@@ -287,6 +290,13 @@ async def add_cancel_command(session: AsyncSession, operation: ToolOperation, no
     )
 
 
+def _submission_error(row: ToolOperation, locale: str) -> AppError:
+    code = row.error_code
+    if row.error_phase == OperationErrorPhase.SUBMIT and code is not None and code != SUBMISSION_UNCONFIRMED:
+        return WorkerResponseError({"code": code}, locale, outcome_known=True, sent=True)
+    return AppError(code or ErrorCode.COMMON_INTERNAL_ERROR)
+
+
 class DurableTaskSubmitter:
     def __init__(self, factory: async_sessionmaker[AsyncSession], dispatcher: ControlDispatcher) -> None:
         self._factory, self._dispatcher = factory, dispatcher
@@ -324,7 +334,7 @@ class DurableTaskSubmitter:
             row = await session.get(ToolOperation, operation.id)
             assert row is not None
             if row.status == OperationStatus.FAILED:
-                raise AppError(row.error_code or ErrorCode.COMMON_INTERNAL_ERROR)
+                raise _submission_error(row, context.locale)
             task_status = await _admitted_status(session, row) if row.task_id else None
             receipt = ToolSubmissionReceipt(
                 status="SUBMITTED" if row.task_id else "SUBMISSION_PENDING",

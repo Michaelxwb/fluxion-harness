@@ -582,7 +582,7 @@ async def _operation_rows(tenant_id: str, run_id: uuid.UUID) -> list[dict[str, A
         rows = (
             await session.execute(
                 sa.text(
-                    "SELECT id, source_tool_call_id, input_hash, status, submission_json"
+                    "SELECT id, source_tool_call_id, input_hash, status, submission_json, error_code"
                     " FROM runtime.tool_operation WHERE tenant_id = :tenant_id AND run_id = :run_id"
                     " ORDER BY create_time, id"
                 ).bindparams(tenant_id=tenant_id, run_id=run_id)
@@ -974,10 +974,12 @@ def _operation_identity(row: dict[str, Any]) -> _OperationIdentity:
     )
 
 
+@pytest.mark.parametrize("confirmed", [True, False], ids=["worker-rejection", "unknown-response"])
 async def test_b262_committed_tool_operation_business_key_survives_model_retry(
     reply_tenant: ReplyTenant,
     credentials: ConsoleCredentialsClient,
     supervisor: Any,
+    confirmed: bool,
 ) -> None:
     """控制面失败仍可继续回复，模型重试不改变已提交操作的身份。"""
     from httpx import AsyncClient
@@ -1001,7 +1003,10 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
     previous = get_control_dispatcher() if _dispatcher_running() else None
     client = AsyncClient()
     try:
-        async with _serve(_worker_reject_app()) as worker_url, _serve(_probe_app(probe)) as model_url:
+        async with (
+            _serve(_worker_reject_app(confirmed)) as worker_url,
+            _serve(_probe_app(probe)) as model_url,
+        ):
             set_control_dispatcher(
                 ControlDispatcher(get_session_factory(), client, worker_url, service_token=None)
             )
@@ -1034,13 +1039,17 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
     assert identity_after.business_key == f"runtime-op:{identity_after.operation_id}:submit"
     assert after[0]["source_tool_call_id"] == "call-1"
 
+    assert after[0]["error_code"] == ("FORBIDDEN" if confirmed else "SUBMISSION_UNCONFIRMED")
+
     run = await _run_row(run_id)
-    assert run is not None and run.status == RunStatus.COMPLETED
-    assert len(probe.calls) == 4
+    assert run is not None and run.status == RunStatus.FAILED
+    assert run.error_code == "RUN_TOOL_FAILURE_UNRESOLVED"
     rows = await _canonical_rows(run_id)
-    terminal = [row for row in rows if row.stream_type == "run.completed"][-1]
+    terminal = [row for row in rows if row.stream_type == "run.failed"][-1]
     final_text = str(_payload(terminal).get("final_text") or "")
-    assert final_text == NEW_GENERATION_TEXT
+    assert final_text
+    assert ("上一次操作是否已经生效尚未确认" in final_text) is (not confirmed)
+    assert ("当前账号无权执行该操作" in final_text) is confirmed
     # 站内入口（WebChat）的历史只投影可见消息：结论要以 ASSISTANT_MESSAGE 落库，
     # 且必须排在 RUN_FAILED 之前，页面刷新后看到的才是这段结论。
     assistant = [
@@ -1053,17 +1062,60 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
     assert assistant[-1].seq < terminal.seq, "结论消息必须出现在终态行之前"
 
 
-def _worker_reject_app() -> FastAPI:
-    """Worker 桩：对任务提交给出**确定性** 4xx（真实 HTTP），操作按失败收口、Run 不悬停等待。"""
+def _worker_reject_app(confirmed: bool) -> FastAPI:
+    """返回可核验的权限拒绝，或缺少 Worker 标准错误码的 HTTP 响应。"""
     from fastapi.responses import JSONResponse
 
     app = FastAPI()
 
     @app.post("/internal/tasks")
     async def reject() -> JSONResponse:
+        if confirmed:
+            return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
         return JSONResponse({"error": {"code": "TASK_REJECTED"}}, status_code=400)
 
     return app
+
+
+async def test_rejection_after_uncertain_dispatch_keeps_cancel_intent(async_tool_database) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi.responses import JSONResponse
+    from httpx import AsyncClient
+    from muad_agent_runtime.application.async_tools.control_dispatcher import ControlDispatcher
+    from muad_agent_runtime.application.async_tools.operations import reserve_operation
+    from muad_agent_runtime.infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
+    from muad_contracts import CompletionMode, ControlCommand
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.async_tool_submissions import seed_submission
+
+    attempts: list[str] = []
+    app = FastAPI()
+
+    @app.post("/internal/tasks")
+    async def submit(request: Request) -> JSONResponse:
+        attempts.append(request.headers["Idempotency-Key"])
+        if len(attempts) == 1:
+            return JSONResponse({}, status_code=503)
+        return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    context, skill, _ = await seed_submission(factory)
+    op = await reserve_operation(factory, context, skill=skill, input_data={}, call_id="c1",
+                                 completion_mode=CompletionMode.DETACH)
+    async with _serve(app) as url, AsyncClient() as client:
+        dispatcher = ControlDispatcher(factory, client, url)
+        await dispatcher.dispatch_operation(op.id)
+        await dispatcher.run_once(now=datetime.now(UTC) + timedelta(minutes=1))
+    assert attempts == [f"runtime-op:{op.id}:submit"] * 2
+    async with factory() as session:
+        stored = await session.get(ToolOperation, op.id)
+        assert stored is not None and stored.error_code == "SUBMISSION_UNCONFIRMED"
+        commands = await session.scalars(sa.select(ToolControlOutbox.command).where(
+            ToolControlOutbox.operation_id == op.id,
+        ))
+        assert set(commands) == {ControlCommand.SUBMIT, ControlCommand.CANCEL_OPERATION}
 
 
 def _dispatcher_running() -> bool:

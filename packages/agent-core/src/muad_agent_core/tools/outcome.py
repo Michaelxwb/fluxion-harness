@@ -13,9 +13,10 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, cast
 
 from muad_contracts.skill_results import SkillBusinessConclusion, SkillCallStatus
+from muad_contracts.tool_events import ToolEventOutcome
 from muad_logging.redaction import redact_text
 
 TOOL_FAILED_CODE = "TOOL_FAILED"
@@ -139,6 +140,7 @@ class ExecutionEvidence:
     preview: str = ""
     output_truncated: bool = False
     artifact_id: str | None = None
+    diagnostic: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +182,50 @@ class ExecutionOutcome:
             review_progress=self.review_progress,
             customer_options=self.customer_options,
         )
+
+
+def tool_event_outcome(outcome: ExecutionOutcome) -> ToolEventOutcome:
+    """Project the same execution and recovery facts for Runtime and Worker events."""
+    diagnostic = outcome.evidence.diagnostic or {}
+    control = outcome.control
+    gate = diagnostic.get("gate_reason")
+    source = diagnostic.get("source_tool_call_id")
+    owner = diagnostic.get("action_owner")
+    hint_known = diagnostic.get("hint_known")
+    return ToolEventOutcome(
+        business_status=outcome.business_status.value,
+        failure_layer=outcome.failure_layer.value,
+        error_code=outcome.error_code,
+        retryable=outcome.retryable,
+        agent_disposition=control.agent_disposition.value,
+        retry_disposition=control.retry_disposition.value,
+        scope=control.scope.value,
+        sent=control.sent,
+        outcome_known=control.outcome_known,
+        evidence_status=control.evidence_status.value,
+        retry_after=control.retry_after,
+        security_disposition=control.security_disposition.value,
+        boundary_kind=control.boundary_kind.value,
+        stop_confirmed=control.stop_confirmed,
+        evidence_preview=outcome.evidence.preview,
+        exit_code=outcome.exit_code,
+        execution_status=outcome.execution_status.value if outcome.execution_status else None,
+        review_progress=outcome.review_progress,
+        customer_options=outcome.customer_options,
+        gate_reason=(
+            cast(Literal["BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED", "FAILURE_UNRESOLVED"], gate)
+            if isinstance(gate, str)
+            and gate in {"BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED", "FAILURE_UNRESOLVED"}
+            else None
+        ),
+        source_tool_call_id=source if isinstance(source, str) and source else None,
+        action_owner=(
+            cast(Literal["USER", "ADMIN", "NONE"], owner)
+            if isinstance(owner, str) and owner in {"USER", "ADMIN", "NONE"}
+            else None
+        ),
+        hint_known=hint_known if isinstance(hint_known, bool) else None,
+    )
 
 
 def bounded_preview(
@@ -273,6 +319,8 @@ def tool_exception_outcome(
     retry_after: str | None = None,
     status_code: int | None = None,
     evidence_text: str | None = None,
+    sent: bool = False,
+    outcome_known: bool = True,
 ) -> ExecutionOutcome:
     """处理器宣告的失败 → TOOL 失败；错误码沿用异常自带的 `.code`（缺失为内部错误）。
 
@@ -280,11 +328,12 @@ def tool_exception_outcome(
     `evidence_text` 允许宿主把已脱敏的附加事实（如逐平台报告）并入证据预览。
     """
     resolved = code or "COMMON_INTERNAL_ERROR"
-    resolved_retryable = _retryable_for(resolved, retryable)
+    # An unknown result never permits a retry: the previous write may have landed.
+    resolved_retryable = _retryable_for(resolved, retryable) if outcome_known else False
     rate_limited = resolved == "LOCAL_RATE_LIMITED" or (
         resolved == "MCP_TRANSPORT_FAILED" and status_code == 429
     )
-    waitable_rate_limit = rate_limited and resolved_retryable
+    waitable_rate_limit = rate_limited and resolved_retryable and outcome_known
     return ExecutionOutcome(
         transport_status="ERROR",
         business_status=BusinessStatus.FAILED,
@@ -295,12 +344,14 @@ def tool_exception_outcome(
         control=FailureControl(
             retry_disposition=(
                 RetryDisposition.WAIT_THEN_RETRY if waitable_rate_limit
-                else RetryDisposition.ALLOW if resolved_retryable
+                else RetryDisposition.ALLOW if resolved_retryable and outcome_known
                 else RetryDisposition.BLOCK
             ),
             agent_disposition=AgentDisposition.WAIT if waitable_rate_limit else AgentDisposition.CONTINUE,
             retry_after=retry_after,
-            evidence_status=EvidenceStatus.CONFIRMED,
+            sent=sent,
+            outcome_known=outcome_known,
+            evidence_status=EvidenceStatus.CONFIRMED if outcome_known else EvidenceStatus.UNKNOWN,
         ),
         evidence=evidence_for(evidence_text or message),
     )
@@ -344,6 +395,7 @@ def shell_outcome(
         business_status=BusinessStatus.NOT_APPLICABLE,
         failure_layer=FailureLayer.NONE,
         exit_code=exit_code,
+        control=FailureControl(outcome_known=not output_truncated),
         evidence=evidence_for(
             stderr,
             stdout,
@@ -422,6 +474,7 @@ def skill_result_outcome(
     execution_status: SkillCallStatus | None = None,
     business_conclusion: SkillBusinessConclusion | None = None,
     result_error_code: str | None = None,
+    execution_started: bool | None = None,
 ) -> ExecutionOutcome:
     """`execute(target=skill)` 的**类型化执行事实** → `ExecutionOutcome`。
 
@@ -450,14 +503,27 @@ def skill_result_outcome(
             business_status=BusinessStatus.CANCELLED,
             execution_status=execution_status,
             failure_layer=FailureLayer.NONE,
+            control=FailureControl(outcome_known=execution_started is False),
             exit_code=exit_code,
             evidence=evidence_for(stderr, stdout, output_truncated=output_truncated),
         )
     if status in ("FAILED", "TIMED_OUT"):
         code, message, envelope_retryable = _failure_envelope(stderr)
         boundary = ExecutionBoundary.TIME if status == "TIMED_OUT" else ExecutionBoundary.NONE
+        review = (
+            _review_progress(result)
+            if execution_status is SkillCallStatus.FAILED and result_error_code is None
+            else None
+        )
+        # A verified review report is a complete business result even though the
+        # checker exits 1 to signal findings; it is not an unverified write.
         retryable = envelope_retryable is True
         partial = output_truncated or status == "TIMED_OUT"
+        known = (
+            execution_started is False
+            or review is not None
+            or (not partial and code is not None)
+        )
         return ExecutionOutcome(
             business_status=(
                 BusinessStatus.TIMED_OUT if status == "TIMED_OUT" else BusinessStatus.FAILED
@@ -474,17 +540,17 @@ def skill_result_outcome(
             control=FailureControl(
                 retry_disposition=(
                     RetryDisposition.BLOCK
-                    if status == "TIMED_OUT" or output_truncated
+                    if not known
                     else (RetryDisposition.ALLOW if retryable else RetryDisposition.BLOCK)
                 ),
-                outcome_known=False if partial else True,
-                evidence_status=EvidenceStatus.PARTIAL if partial else EvidenceStatus.CONFIRMED,
+                outcome_known=known,
+                evidence_status=(
+                    EvidenceStatus.PARTIAL if partial
+                    else EvidenceStatus.CONFIRMED if known else EvidenceStatus.UNKNOWN
+                ),
                 boundary_kind=boundary,
             ),
-            review_progress=(
-                _review_progress(result)
-                if execution_status is SkillCallStatus.FAILED and result_error_code is None else None
-            ),
+            review_progress=review,
             evidence=evidence_for(
                 stderr,
                 stdout,
@@ -536,8 +602,10 @@ def skill_execution_outcome(payload: Mapping[str, Any]) -> ExecutionOutcome | No
     execution_status = payload.get("execution_status")
     conclusion = payload.get("business_status")
     error = payload.get("error_code")
+    execution_started = payload.get("execution_started")
     return skill_result_outcome(
         status=status,
+        execution_started=execution_started if isinstance(execution_started, bool) else None,
         execution_status=(
             SkillCallStatus(execution_status)
             if isinstance(execution_status, str) and execution_status in SkillCallStatus._value2member_map_

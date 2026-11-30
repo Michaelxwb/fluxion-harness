@@ -23,6 +23,7 @@ from muad_agent_core.agent import (
 from muad_agent_core.agent.continuation import ExecutionEventPort, RunnerCheckpoint
 from muad_agent_core.agent.runner import AgentRunResult, AgentRunStatus
 from muad_agent_core.context.plan import MessageOrigin, RunInput
+from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_message
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import (
     DeltaCallback,
@@ -57,6 +58,7 @@ from muad_agent_core.tools import (
     ToolRegistry,
     ToolResult,
 )
+from muad_agent_core.tools.outcome import tool_event_outcome
 from muad_agent_core.tools.pipeline import (
     PreparedToolCall,
     ToolExecutionAudit,
@@ -89,7 +91,6 @@ from muad_contracts import (
     ToolCompletedEvent,
     ToolEventArtifact,
     ToolEventFollowUp,
-    ToolEventOutcome,
 )
 from muad_contracts.egress_budget import EffectiveEgressBudget
 from muad_contracts.memory import MemoryResumeRef
@@ -171,7 +172,7 @@ from .model_allocator import (
 )
 from .model_call_trace import ModelCallTrace
 from .model_capacity_service import ModelCapacityService
-from .ports import CredentialsClient, PlatformSettingsClient
+from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
 from .skill_tools import (
     DraftShellContext,
@@ -355,6 +356,8 @@ class ExecutorRequest:
     model_members: tuple[MemberRef, ...] | None = None
     #: API-09 受信解析客户端（密钥只进调用内存）；None = 测试/本地装配，不启用池链路。
     credentials_client: CredentialsClient | None = None
+    #: 失败路径读取当前 Skill invocation contract；只用于校验 allowed_values。
+    resolve_client: ResolveClient | None = None
 
 
 def execution_defaults_for(request: ExecutorRequest) -> ExecutionDefaults:
@@ -365,9 +368,9 @@ def execution_defaults_for(request: ExecutorRequest) -> ExecutionDefaults:
 def agent_policy_for(request: ExecutorRequest) -> AgentPolicy:
     """执行期 AgentPolicy：平台设置（冻结后注入）为基，Agent runtime_config 覆盖优先级更高。
 
-    `execution.agent_policy` 由 Run 创建边界从平台设置快照冻结（四叶：`max_turns` /
-    `max_tool_calls` / `deadline_ms` / `max_model_retries`），经 `ExecutorRequest` 显式传入；
-    缺失时回落 schema 默认。
+    `execution.agent_policy` 由 Run 创建边界从平台设置快照冻结（五叶：`max_turns` /
+    `max_tool_calls` / `deadline_ms` / `max_model_retries` / `max_identical_failures`），
+    经 `ExecutorRequest` 显式传入；缺失时回落 schema 默认。
     """
     base = request.execution.agent_policy if request.execution is not None else AgentPolicy()
     return AgentPolicy.from_runtime_config(request.agent.runtime_config, base=base)
@@ -486,6 +489,8 @@ class _ExecutorEventEmitter:
             execution_mode=prepared.execution_mode,
             retry_safety=str(prepared.retry_safety),
             effect=prepared.effect,
+            write_targets=tuple(sorted(prepared.write_targets)),
+            write_operation_key=prepared.write_operation_key,
         ).model_dump(mode="json")
         await self.emit(ExecutorEvent(type=TOOL_STARTED_EVENT, data=data))
 
@@ -530,29 +535,9 @@ class _ExecutorEventEmitter:
             tool_call_id=completed.tool_call_id,
             tool_name=completed.tool_name,
             status=completed.status,
-            outcome=ToolEventOutcome(
-                business_status=str(completed.outcome.business_status),
-                failure_layer=str(completed.outcome.failure_layer),
-                error_code=completed.outcome.error_code,
-                retryable=completed.outcome.retryable,
-                agent_disposition=completed.outcome.control.agent_disposition.value,
-                retry_disposition=completed.outcome.control.retry_disposition.value,
-                scope=completed.outcome.control.scope.value,
-                sent=completed.outcome.control.sent,
-                outcome_known=completed.outcome.control.outcome_known,
-                evidence_status=completed.outcome.control.evidence_status.value,
-                retry_after=completed.outcome.control.retry_after,
-                security_disposition=completed.outcome.control.security_disposition.value,
-                boundary_kind=completed.outcome.control.boundary_kind.value,
-                stop_confirmed=completed.outcome.control.stop_confirmed,
-                evidence_preview=completed.outcome.evidence.preview,
-                exit_code=completed.outcome.exit_code,
-                execution_status=(
-                    completed.outcome.execution_status.value if completed.outcome.execution_status else None
-                ),
-                review_progress=completed.outcome.review_progress,
-                customer_options=completed.outcome.customer_options,
-            ),
+            handler_entered=completed.handler_entered,
+            attempt=completed.attempt,
+            outcome=tool_event_outcome(completed.outcome),
             content=completed.content,
             artifacts=[
                 ToolEventArtifact(
@@ -619,6 +604,53 @@ def _reference_artifact_id(content: str) -> str | None:
     artifact = payload.get("artifact") if isinstance(payload, dict) else None
     raw = artifact.get("artifact_id") if isinstance(artifact, dict) else None
     return raw if isinstance(raw, str) else None
+
+
+_OWNER_VALUES = frozenset({"USER", "ADMIN", "NONE"})
+_MESSAGE_SOURCES = frozenset({"PLATFORM", "CATALOG", "LOCAL"})
+_GATE_REASONS = frozenset({"BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED"})
+
+
+def _audit_diagnostic(outcome: ExecutionOutcome | None) -> dict[str, Any] | None:
+    """Project the public diagnostic onto the audit allowlist, bounded by construction."""
+    raw = outcome.evidence.diagnostic if outcome is not None else None
+    if not isinstance(raw, Mapping):
+        return None
+    diagnostic: dict[str, Any] = {}
+    detail = raw.get("detail")
+    if isinstance(detail, Mapping) and detail:
+        diagnostic["detail"] = dict(detail)
+    owner = raw.get("action_owner")
+    if isinstance(owner, str) and owner in _OWNER_VALUES:
+        diagnostic["action_owner"] = owner
+    hint_known = raw.get("hint_known")
+    if isinstance(hint_known, bool):
+        diagnostic["hint_known"] = hint_known
+    source = raw.get("message_source")
+    if isinstance(source, str) and source in _MESSAGE_SOURCES:
+        diagnostic["message_source"] = source
+    gate = raw.get("gate_reason")
+    if isinstance(gate, str) and gate in _GATE_REASONS:
+        diagnostic["gate_reason"] = gate
+    for key in ("trigger_tool_call_id", "source_tool_call_id", "source_attempt"):
+        value = raw.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 128:
+            diagnostic[key] = value
+    return diagnostic or None
+
+
+def _control_facts(
+    outcome: ExecutionOutcome | None,
+) -> tuple[bool | None, str | None, str | None, dict[str, Any] | None]:
+    """Return (retryable, retry_disposition, agent_disposition, diagnostic) for one row."""
+    if outcome is None or not outcome.is_failure:
+        return None, None, None, None
+    return (
+        outcome.retryable if outcome.control.outcome_known else None,
+        outcome.control.retry_disposition.value,
+        outcome.control.agent_disposition.value,
+        _audit_diagnostic(outcome),
+    )
 
 
 class AgentRunnerExecutor:
@@ -725,9 +757,6 @@ class AgentRunnerExecutor:
                 data={
                     "status": str(result.status),
                     "final_text": result.final_text,
-                    "failure_reply": (
-                        result.reply_append if result.status == AgentRunStatus.NO_PROGRESS else None
-                    ),
                     "termination": (
                         result.termination.as_payload() if result.termination is not None else None
                     ),
@@ -1904,6 +1933,9 @@ class ToolCallRecorder:
         )
         if event.definition is None or status == "DENY":
             if self._audit is not None:
+                retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(
+                    event.outcome
+                )
                 await self._audit.record_tool_call(
                     tool_call_id=call.call_id,
                     tool_name=call.tool_name,
@@ -1928,6 +1960,10 @@ class ToolCallRecorder:
                         event.outcome.evidence.output_truncated if event.outcome else None
                     ),
                     evidence_preview=event.outcome.evidence.preview if event.outcome else None,
+                    retryable=retryable,
+                    retry_disposition=retry_disposition,
+                    agent_disposition=agent_disposition,
+                    diagnostic_json=diagnostic,
                 )
             return
         self._round[call.call_id] = _RoundCall(
@@ -2039,6 +2075,7 @@ class ToolCallRecorder:
                 continue
             reference = references.get(call_id)
             outcome = record.outcome
+            retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(outcome)
             await self._audit.record_tool_call(
                 tool_call_id=call_id,
                 tool_name=record.definition.name,
@@ -2059,6 +2096,10 @@ class ToolCallRecorder:
                 exit_code=outcome.exit_code if outcome else None,
                 output_truncated=outcome.evidence.output_truncated if outcome else None,
                 evidence_preview=outcome.evidence.preview if outcome else None,
+                retryable=retryable,
+                retry_disposition=retry_disposition,
+                agent_disposition=agent_disposition,
+                diagnostic_json=diagnostic,
             )
 
 
@@ -2284,6 +2325,7 @@ def _register_other_tools(
             session_factory=get_session_factory,
             settings_client=request.settings_client,
             fallback_timezone=execution_defaults_for(request).timezone,
+            resolve_client=request.resolve_client,
         ).register(registry)
     TimeToolSet(zone=resolve_zone(execution_defaults_for(request).timezone)).register(registry)
     if mcp_adapter is not None and request.mcp_servers and request.run_context is not None:
@@ -2664,15 +2706,18 @@ def _frozen_tool_policy(request: ExecutorRequest) -> Callable[[PreparedToolCall]
 
     def authorize(call: PreparedToolCall) -> ToolPolicyDecision:
         is_unified_skill = call.tool_name == "execute" and call.arguments.get("target") == "skill"
-        if call.tool_name in ("load_skill", "read_skill_resource", "execute_skill", "run_skill_script") or (
-            is_unified_skill
-        ):
+        if is_unified_skill or call.tool_name in ("load_skill", "read_skill_resource"):
             key = call.arguments.get("skill_key")
-            skill = skills.get(key) if isinstance(key, str) else None
+            if not isinstance(key, str) or not key.strip():
+                return ToolPolicyDecision(
+                    False, "skill_key must be a non-empty string", "COMMON_VALIDATION_ERROR",
+                )
+            key = key.strip()
+            skill = skills.get(key)
             if skill is None:
-                return ToolPolicyDecision(False, "Skill is not effective for this Run", "FORBIDDEN")
+                return ToolPolicyDecision(False, skill_not_effective_message(key), SKILL_NOT_EFFECTIVE)
             if (
-                (call.tool_name == "execute_skill" or is_unified_skill)
+                is_unified_skill
                 and skill.execution_mode.value == "SYNC"
                 and "completion_mode" in call.arguments
             ):

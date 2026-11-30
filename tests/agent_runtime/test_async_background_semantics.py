@@ -131,8 +131,11 @@ class _BoundTargetsSubmitter(_RecordingSubmitter):
 
 
 class _RejectingSubmitter:
+    def __init__(self, code: ErrorCode) -> None:
+        self.code = code
+
     async def submit_task(self, *args, **kwargs):
-        raise AppError(ErrorCode.TOOL_OPERATION_CAPACITY_EXCEEDED)
+        raise AppError(self.code)
 
 
 def _tool_set(tmp_path, skill, submitter) -> SkillToolSet:
@@ -183,9 +186,10 @@ async def test_unified_execute_rejects_completion_mode(tmp_path) -> None:
     assert submitter.modes == [], "被拒绝的调用不得产生后台任务"
 
 
-async def test_unaccepted_submission_is_an_explicit_failure(tmp_path) -> None:
+@pytest.mark.parametrize("code", [ErrorCode.FORBIDDEN, ErrorCode.TOOL_OPERATION_CAPACITY_EXCEEDED])
+async def test_unaccepted_submission_is_an_explicit_failure(tmp_path, code: ErrorCode) -> None:
     skill = _async_skill()
-    execute = _tool_set(tmp_path, skill, _RejectingSubmitter()).registry().get(EXECUTE_TOOL)
+    execute = _tool_set(tmp_path, skill, _RejectingSubmitter(code)).registry().get(EXECUTE_TOOL)
 
     arguments = {"target": "skill", "skill_key": skill.key, "input": {}}
     try:
@@ -199,7 +203,8 @@ async def test_unaccepted_submission_is_an_explicit_failure(tmp_path) -> None:
         payload = json.loads(result.content)
 
     assert payload["error"]["code"] == "BACKGROUND_SUBMIT_FAILED"
-    assert "TOOL_OPERATION_CAPACITY_EXCEEDED" in payload["error"]["message"]
+    assert code in payload["error"]["message"]
+    assert payload["error"]["retryable"] is False
     assert "task_id" not in payload
 
 

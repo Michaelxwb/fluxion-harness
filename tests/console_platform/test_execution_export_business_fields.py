@@ -128,6 +128,18 @@ def _bundle(*, timeline_size: int = 2) -> ExecutionExportBundle:
                         "exit_code": 2,
                         "output_truncated": True,
                         "evidence_preview": "missing --company-id",
+                        "retryable": False,
+                        "retry_disposition": "BLOCK",
+                        "agent_disposition": "STOP",
+                        "diagnostic_json": {
+                            "detail": {
+                                "field": "payload.argv",
+                                "reason": "MISSING_REQUIRED",
+                                "repair": "PROVIDE_SKILL_ARGV",
+                            },
+                            "action_owner": "USER",
+                            "message_source": "PLATFORM",
+                        },
                         "latency_ms": 30,
                     },
                     {
@@ -184,6 +196,10 @@ def test_transport_ok_business_failed_is_a_content_failure_candidate() -> None:
     assert content[0].exit_code == 2
     assert content[0].output_truncated is True
     assert content[0].evidence_preview == "missing --company-id"
+    assert content[0].retryable is False
+    assert content[0].retry_disposition == "BLOCK"
+    assert content[0].agent_disposition == "STOP"
+    assert content[0].diagnostic["detail"]["repair"] == "PROVIDE_SKILL_ARGV"
 
 
 def test_report_exposes_business_fields_and_finalization() -> None:
@@ -196,6 +212,10 @@ def test_report_exposes_business_fields_and_finalization() -> None:
     assert execute_row["exit_code"] == 2
     assert execute_row["output_truncated"] is True
     assert execute_row["evidence_preview"] == "missing --company-id"
+    assert execute_row["retryable"] is False
+    assert execute_row["retry_disposition"] == "BLOCK"
+    assert execute_row["agent_disposition"] == "STOP"
+    assert execute_row["diagnostic"]["detail"]["field"] == "payload.argv"
 
     assert report["execution"]["finalization"]["termination"]["reason"] == "NO_PROGRESS"
     assert report["failure_evidence"]["failures"][0]["error_code"] == "SKILL_INPUT_INVALID"
@@ -204,12 +224,74 @@ def test_report_exposes_business_fields_and_finalization() -> None:
     assert report["data_quality"]["evidence_incomplete"] is True
 
 
+def test_report_projects_only_the_frozen_run_budget_facts() -> None:
+    bundle = _bundle()
+    name, section = _section("runtime.runtime_snapshot", [{
+        "policy_json": {
+            "max_turns": 200,
+            "max_tool_calls": 300,
+            "compaction": {"history_budget_tokens": 123904, "summary": {"enabled": True}},
+            "summary_model": {"api_key": "opaque-test-sentinel"},
+        },
+    }])
+    bundle.sections[name] = section
+
+    report = build_report(bundle, build_diagnosis(bundle))
+
+    budget = report["execution"]["snapshot"]["effective_budget"]
+    assert budget["max_turns"] == 200
+    assert budget["max_tool_calls"] == 300
+    assert budget["history_budget_tokens"] == 123904
+    assert budget["max_identical_failures"] is None
+    assert budget["summary_enabled"] and budget["summary_model_frozen"]
+    assert "opaque-test-sentinel" not in str(report)
+
+
+def test_task_report_projects_the_frozen_budget() -> None:
+    bundle = ExecutionExportBundle(
+        kind="TASK",
+        record={
+            "id": str(uuid.uuid4()),
+            "status": "COMPLETED",
+            "execution_snapshot_json": {
+                "schema_version": 4,
+                "agent": {"revision": 1},
+                "model": {"id": "m", "revision": 1},
+                "skills": [],
+                "budget": {
+                    "max_steps": 200,
+                    "max_tool_calls": 300,
+                    "deadline_ms": 3_600_000,
+                    "max_model_retries": 3,
+                    "max_identical_failures": 5,
+                    "execution_timeout_sec": 600,
+                },
+            },
+            "snapshot_hash": "sha256:" + "a" * 64,
+        },
+        sections={},
+        truncation={},
+        database_snapshot={"snapshot_time": "2026-11-19T00:00:10+00:00"},
+    )
+
+    report = build_report(bundle, build_diagnosis(bundle))
+
+    budget = report["execution"]["snapshot"]["effective_budget"]
+    assert budget["max_turns"] == 200
+    assert budget["max_tool_calls"] == 300
+    assert budget["max_identical_failures"] == 5
+
+
 def test_failures_csv_lists_confirmed_business_failure_only() -> None:
     report = build_report(_bundle(), build_diagnosis(_bundle()))
     text = render_failures_csv(report)
     rows = list(csv.DictReader(io.StringIO(text)))
 
-    assert any(row["error_code"] == "SKILL_INPUT_INVALID" for row in rows)
+    primary = next(row for row in rows if row["error_code"] == "SKILL_INPUT_INVALID")
+    assert primary["retryable"] == "False"
+    assert primary["retry_disposition"] == "BLOCK"
+    assert primary["agent_disposition"] == "STOP"
+    assert "PROVIDE_SKILL_ARGV" in primary["diagnostic"]
     assert all(row["business_status"] not in {"UNKNOWN", "NOT_APPLICABLE"} for row in rows)
     assert "call-2" not in text
     assert "call-3" not in text
@@ -225,6 +307,10 @@ def test_calls_csv_keeps_transport_status_next_to_business_fields() -> None:
     assert execute["failure_layer"] == "CONTENT"
     assert execute["exit_code"] == "2"
     assert execute["output_truncated"] == "True"
+    assert execute["retryable"] == "False"
+    assert execute["retry_disposition"] == "BLOCK"
+    assert execute["agent_disposition"] == "STOP"
+    assert "MISSING_REQUIRED" in execute["diagnostic"]
 
 
 def test_truncation_keeps_failure_evidence_and_finalization() -> None:

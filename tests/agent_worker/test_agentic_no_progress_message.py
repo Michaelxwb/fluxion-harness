@@ -10,9 +10,13 @@ from muad_agent_worker.worker.agentic_executor import _envelope
 from muad_agent_worker.worker.executor import TaskExecutionError
 
 
-def test_no_progress_message_includes_last_failure() -> None:
+@pytest.mark.parametrize(("status", "code"), [
+    (AgentRunStatus.NO_PROGRESS, "TASK_NO_PROGRESS"),
+    (AgentRunStatus.TOOL_FAILURE, "AGENTIC_EXECUTION_FAILED"),
+])
+def test_failure_message_includes_last_failure(status: AgentRunStatus, code: str) -> None:
     outcome = AgenticOutcome(
-        status=AgentRunStatus.NO_PROGRESS,
+        status=status,
         final_text="",
         turns=2,
         tool_calls=2,
@@ -27,6 +31,6 @@ def test_no_progress_message_includes_last_failure() -> None:
     with pytest.raises(TaskExecutionError) as caught:
         _envelope(outcome, object())  # NO_PROGRESS 分支不使用 task
 
-    assert caught.value.code == "TASK_NO_PROGRESS"
+    assert caught.value.code == code
     assert "SKILL_EXECUTION_FAILED" in str(caught.value)
     assert "--company-id" in str(caught.value)
