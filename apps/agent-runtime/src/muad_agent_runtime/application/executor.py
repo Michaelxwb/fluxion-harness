@@ -58,7 +58,7 @@ from muad_agent_core.tools import (
     ToolRegistry,
     ToolResult,
 )
-from muad_agent_core.tools.outcome import tool_event_outcome
+from muad_agent_core.tools.outcome import strip_nul, tool_event_outcome
 from muad_agent_core.tools.pipeline import (
     PreparedToolCall,
     ToolExecutionAudit,
@@ -2127,7 +2127,7 @@ def _preview_args(
     preview: dict[str, JsonValue] = {}
     for key, value in arguments.items():
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        preview[str(key)] = redact_text(text[:200])
+        preview[str(key)] = strip_nul(redact_text(text[:200]))
     return preview
 
 

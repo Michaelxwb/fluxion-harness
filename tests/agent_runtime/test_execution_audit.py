@@ -638,3 +638,23 @@ def test_tool_args_preview_is_redacted_before_it_reaches_the_audit_table() -> No
     assert "***" in preview["content"], "脱敏没有生效"
     assert "其余正文照旧" in preview["content"], "非敏感正文不得被改动"
     assert preview["filename"] == "notes.md", "不含敏感键的值不得被改动"
+
+
+def test_tool_args_preview_strips_nul_before_it_reaches_the_audit_table() -> None:
+    """入参预览落库前必须清掉 NUL 字节。
+
+    `runtime.tool_call_audit` 的文本/JSONB 列不接受 `\\x00`：命令参数里一旦带 NUL
+    （如模型去读 `/proc/*/cmdline`、拼二进制片段），INSERT 会抛
+    `CharacterNotInRepertoireError: invalid byte sequence ... 0x00` 并让整个 Run 失败。
+    见 docs/bugs/2026-11-27-run-common-internal-error-nul-audit.md。
+    """
+    preview = _preview_args(
+        {
+            "command": "cat /proc/3193/cmdline\x00\x00python\x00-u\x00",
+            "target": "workspace",
+        }
+    )
+
+    assert "\x00" not in preview["command"], "NUL 字节落进了审计预览，写库会失败"
+    assert "cat /proc/3193/cmdline" in preview["command"], "非 NUL 内容不得被改动"
+    assert preview["target"] == "workspace", "不含 NUL 的值不得被改动"

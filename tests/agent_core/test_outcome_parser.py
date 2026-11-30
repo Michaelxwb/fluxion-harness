@@ -148,6 +148,22 @@ def test_shell_outcome_keeps_exit_code_and_evidence_without_business_failure() -
     assert outcome.is_failure is False
 
 
+def test_shell_outcome_evidence_strips_nul_bytes() -> None:
+    """证据预览必须清掉 NUL，否则写 `runtime.tool_call_audit` 时 Postgres 拒绝 `\\x00`。
+
+    `/proc/*/cmdline`、`/proc/*/environ`、`/dev/shm/*`、二进制文件输出天然含 `\\x00`；原样落库
+    会抛 `CharacterNotInRepertoireError: invalid byte sequence ... 0x00` 并让整个 Run 失败。
+    见 docs/bugs/2026-11-27-run-common-internal-error-nul-audit.md。
+    """
+    outcome = shell_outcome(
+        stdout="\x00python\x00-u\x00app.py\x00",
+        stderr="",
+        exit_code=0,
+    )
+    assert "\x00" not in outcome.evidence.preview, "NUL 字节进了证据预览，写库会失败"
+    assert "app.py" in outcome.evidence.preview, "非 NUL 内容不得被改动"
+
+
 def test_typed_error_outcome_keeps_declared_retryable_and_redacts_evidence() -> None:
     error = ToolError(
         "PLATFORM_AUTH_REJECTED",
