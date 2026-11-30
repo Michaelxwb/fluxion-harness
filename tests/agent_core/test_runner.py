@@ -1514,6 +1514,53 @@ async def test_configured_failure_without_owner_is_not_completed_by_model_text()
     assert result.last_failure["code"] == "SCHEDULE_INVOCATION_CONTRACT_MISSING"
 
 
+async def test_agent_correctable_schema_failure_does_not_block_unrelated_effectful_tool() -> None:
+    """模型可自纠的失败（无 `action_owner`，如 SCHEMA_INVALID）不该连坐后续 effectful 调用。
+
+    回归 2026-11-30 的 `RUN_TOOL_FAILURE_UNRESOLVED`：模型一次并行发出两条残缺参数的调用
+    （execute 缺 target、load_skill 缺 skill_key，均 SCHEMA_INVALID，工具根本没执行），
+    下一条合法的 execute 却因前一条"未解决失败"被 `TOOL_RETRY_UNSAFE` BLOCK、整轮判死。
+    `SCHEMA_INVALID` 不带 action_owner（模型补全参数即可继续），不应触发这道兜底门禁。
+    """
+    calls: list[str] = []
+
+    async def schema_bad(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        # 参数校验失败：工具 handler 根本没进入，无任何副作用，也无 action_owner。
+        raise ToolError(
+            "SCHEMA_INVALID",
+            "missing required field: target",
+            retryable=True,
+        )
+
+    async def other(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        calls.append(call.name)
+        return ToolResult("ok")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("execute", "execute", {"type": "object"}, ToolEffect.EXTERNAL, schema_bad)
+    )
+    registry.register(
+        ToolDefinition(
+            "other",
+            "other",
+            {"type": "object"},
+            ToolEffect.WRITE,
+            other,
+            write_targets=lambda _arguments: frozenset({"platform:b"}),
+        )
+    )
+    provider = ScriptedModelProvider(
+        [_tool_call("c1", "execute"), _tool_call("c2", "other"), _text("done")]
+    )
+
+    result = await AgentRunner(provider=provider, registry=registry).run(_request())
+
+    # 无关的 effectful 调用应正常执行，而不是被前一条 schema 失败连坐 BLOCK。
+    assert calls == ["other"]
+    assert result.status is not AgentRunStatus.TOOL_FAILURE
+
+
 async def test_unresolved_failure_blocks_another_effectful_tool() -> None:
     calls: list[str] = []
 
