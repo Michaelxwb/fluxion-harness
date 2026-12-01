@@ -8,6 +8,13 @@ from .contracts import (
     AdjudicationVerdict,
     unavailable_verdict,
 )
+from .mcp_backend import (
+    COMMAND_ADJUDICATOR,
+    McpAdjudicationBackend,
+    McpCapability,
+    ResolvedAdjudicator,
+    find_role,
+)
 from .policy import (
     COMMAND_ADJUDICATOR_UNAVAILABLE,
     COMMAND_BLOCKED,
@@ -17,6 +24,7 @@ from .policy import (
 )
 
 __all__ = [
+    "COMMAND_ADJUDICATOR",
     "COMMAND_ADJUDICATOR_UNAVAILABLE",
     "COMMAND_BLOCKED",
     "COMMAND_REVIEW_REQUIRED",
@@ -26,7 +34,11 @@ __all__ = [
     "AdjudicationPolicy",
     "AdjudicationRequest",
     "AdjudicationVerdict",
+    "McpAdjudicationBackend",
+    "McpCapability",
+    "ResolvedAdjudicator",
     "ReviewSignal",
     "build_backend",
+    "find_role",
     "unavailable_verdict",
 ]

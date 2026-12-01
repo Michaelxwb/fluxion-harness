@@ -127,7 +127,7 @@
   - migration PASS exit=0
 ## TASK-003: 审核后端实现：McpAdjudicationBackend 与准入冻结
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-002
 - **Source**: mss-command-inspector-integration.backend.design.md#3.2.2, #3.3.2, #3.4.1
 - **Scenarios**: S-01, B-03
@@ -141,9 +141,9 @@
 
 ```json
 [
-  {"id":"mcp_backend","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_mcp_backend.py","-q"],"timeout":180,"parallel":false},
-  {"id":"find_role","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_find_role.py","-q"],"timeout":180,"parallel":false},
-  {"id":"freeze","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/test_snapshot_mcp_adjudicator_freeze.py","-q"],"timeout":180,"parallel":false}
+  {"id":"mcp_backend","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_mcp_backend.py","-q"],"timeout":180,"parallel":false},
+  {"id":"find_role","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_mcp_backend.py","-q","-k","find_role"],"timeout":180,"parallel":false},
+  {"id":"freeze","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_snapshot_mcp_adjudicator_freeze.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -153,10 +153,10 @@
 
 ### Checklist
 
-- [ ] find_role 扫 enabled MCP capabilities 返回声明 role 的 server/tool/映射
-- [ ] McpAdjudicationBackend 组装+解析+不可用兜底
-- [ ] 准入缺 tool fail-closed、能力映射随快照冻结
-- [ ] 测试覆盖换配置即生效、无 role 返回 None、冻结
+- [x] find_role 扫 enabled MCP capabilities 返回声明 role 的 server/tool/映射
+- [x] McpAdjudicationBackend 组装+解析+不可用兜底
+- [x] 准入缺 tool fail-closed、能力映射随快照冻结
+- [x] 测试覆盖换配置即生效、无 role 返回 None、冻结
 
 ### Spec Delta
 
@@ -168,7 +168,18 @@
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T12:34:29.116Z] started tests=d6b4e0cf41bf
 
+### Verification
+
+- 2026-12-01T12:35:16.729Z FAIL commands=2/3 executed=3 deduped=0 elapsed=23236ms tests=7cb53d3daf01 head=1a67533738cf dirty=1 tests-changed
+  - mcp_backend PASS exit=0
+  - find_role PASS exit=0
+  - freeze FAIL exit=5
+- 2026-12-01T12:36:53.984Z PASS commands=3/3 executed=3 deduped=0 elapsed=31157ms tests=418a4eb0896e head=1a67533738cf dirty=1 tests-changed
+  - mcp_backend PASS exit=0
+  - find_role PASS exit=0
+  - freeze PASS exit=0
 ## TASK-004: 唯一卡点：AdjudicationPolicy 与判定映射
 
 - **Status**: draft

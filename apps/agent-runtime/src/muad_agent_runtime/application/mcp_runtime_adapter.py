@@ -87,6 +87,8 @@ class McpServerDefinition:
     headers: dict[str, str] = field(default_factory=dict)
     #: 承载 `auth_secret` 的请求头名；空表示 `Authorization: Bearer`。
     secret_header: str | None = None
+    #: 能力声明（TASK-003）：随快照冻结，`find_role` 据此定位审核官；**不含密钥**。
+    capabilities: tuple[dict[str, Any], ...] = ()
 
 
 def tool_registry_name(server_key: str, tool_name: str) -> str:

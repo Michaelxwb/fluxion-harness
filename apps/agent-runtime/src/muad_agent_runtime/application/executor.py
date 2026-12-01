@@ -2156,6 +2156,7 @@ def _mcp_server_definition(
         auth_secret=secrets.get(str(server.mcp_server_id)),
         headers=dict(server.headers),
         secret_header=server.secret_header,
+        capabilities=tuple(dict(item) for item in server.capabilities if isinstance(item, dict)),
     )
 
 

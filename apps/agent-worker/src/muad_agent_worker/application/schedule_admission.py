@@ -113,6 +113,7 @@ REPAIR_ACTIONS: dict[str, str] = {
     "TOOL_REVOKED": "RESTORE_TOOL_GRANT",
     "SKILL_CONTRACT_MISSING": "REIMPORT_SKILL",
     "SKILL_ARGS_INVALID": "FIX_SCHEDULE_ARGV",
+    "ADJUDICATOR_TOOL_MISSING": "UPDATE_SCHEDULE_DEPENDENCY",
     "SCHEMA_INCOMPATIBLE": "UPDATE_SCHEDULE_DEPENDENCY",
     "ASYNC_OPERATION_UNAVAILABLE": "REIMPORT_SKILL",
     "SNAPSHOT_TOO_LARGE": "REDUCE_SCHEDULE_DEPENDENCIES",
@@ -421,6 +422,7 @@ def _snapshot_mcp(materials: ScheduleAdmissionMaterials) -> list[SnapshotMcpServ
             catalog_revision=server.catalog_revision or None,
             catalog_hash=server.catalog_hash,
             definitions=list(server.definitions),
+            capabilities=[dict(item) for item in server.capabilities if isinstance(item, dict)],
         )
         for server in materials.mcp_servers
     ]
@@ -448,6 +450,29 @@ def _snapshot_budget(
         deadline_at=request.deadline_at,
         retry_safety=str(retry_safety),
     )
+
+
+def _mcp_capability_error(
+    materials: ScheduleAdmissionMaterials,
+) -> AdmissionError | None:
+    """声明了能力（如 COMMAND_ADJUDICATOR）但 tool 不在该 server catalog → fail-closed。
+
+    配置驱动、不认具体 server/工具名：只有当 server 声明了 capability 时才校验其 `tool`
+    必须在冻结 catalog 中；缺失即拒绝准入，避免运行时静默"审核官不存在"。
+    """
+    for server in materials.mcp_servers:
+        catalog = {str(item.get("name")) for item in server.definitions if isinstance(item, dict)}
+        for raw in server.capabilities:
+            if not isinstance(raw, dict):
+                continue
+            tool = raw.get("tool")
+            if isinstance(tool, str) and tool and tool not in catalog:
+                return AdmissionError(
+                    "ADJUDICATOR_TOOL_MISSING",
+                    True,
+                    REPAIR_ACTIONS["ADJUDICATOR_TOOL_MISSING"],
+                )
+    return None
 
 
 def _skill_contract_error(
@@ -504,6 +529,9 @@ def build_snapshot(
     contract_error = _skill_contract_error(materials, request)
     if contract_error is not None:
         return AdmissionOutcome(error=contract_error)
+    capability_error = _mcp_capability_error(materials)
+    if capability_error is not None:
+        return AdmissionOutcome(error=capability_error)
     model = materials.model
     policy = dict(materials.policy)
     memory = build_memory_snapshot(materials, settings) if request.mode is ScheduleMode.AGENTIC else None
