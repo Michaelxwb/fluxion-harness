@@ -25,6 +25,7 @@ from .contracts import (
     AdjudicationVerdict,
     unavailable_verdict,
 )
+from .heuristics import classify as classify_script_command
 from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
 from .mcp_backend import (
     COMMAND_ADJUDICATOR,
@@ -74,6 +75,7 @@ __all__ = [
     "build_audit",
     "build_backend",
     "build_egress",
+    "classify_script_command",
     "command_hash",
     "command_review_confirmation",
     "verify_command_hash",

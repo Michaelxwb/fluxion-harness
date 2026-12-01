@@ -341,6 +341,8 @@ class ExecutorRequest:
     compaction: CompactionSettings | None = None
     #: 本次 Run **冻结**的审核开关与降级矩阵（来自 `policy_json`）；None = 默认 ENFORCE+FAIL_CLOSED。
     adjudication: AdjudicationSettings | None = None
+    #: 无人值守（定时/批量）：review 一律 deny 不挂起（design §3.5.2 情况 B）。
+    unattended: bool = False
     #: 摘要模型（`compaction.summary.model_ref` 解析后的那条模型定义 + API-09 实时凭据）。None =
     #: 摘要层本轮不跑；**没有"退回主模型"这个分支**（ADR-06）。
     summary_model: ResolvedModel | None = None
@@ -2643,6 +2645,7 @@ def _adjudication_policy(
         adjudicator_ref=backend.adjudicator_ref,
         resolve_definition=resolve_definition,
         settings=request.adjudication or AdjudicationSettings(),
+        unattended=request.unattended,
     )
 
 

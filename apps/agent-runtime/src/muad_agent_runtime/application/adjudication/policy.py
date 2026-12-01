@@ -16,6 +16,7 @@ from muad_contracts.tool_runtime import ToolRetrySafety
 
 from .backend import AdjudicationBackend
 from .contracts import AdjudicationRequest, AdjudicationVerdict
+from .heuristics import classify as _classify_script
 from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
 from .settings import (
     AdjudicationAction,
@@ -74,6 +75,12 @@ def _build_request(call: PreparedToolCall, definition: ToolDefinition | None) ->
     )
 
 
+def _review_verdict(verdict: AdjudicationVerdict, reason: str, ref: str) -> AdjudicationVerdict:
+    """启发式把放行升级为 review 时构造的裁决（覆盖后端 reason，保留 ref）。"""
+    del verdict
+    return AdjudicationVerdict("review", reason, ref)
+
+
 @dataclass(slots=True)
 class AdjudicationPolicy:
     """把审核裁决叠加到原工具策略之上（唯一卡点）。
@@ -93,6 +100,8 @@ class AdjudicationPolicy:
     approved_reviews: frozenset[str] = field(default_factory=frozenset)
     #: 审核开关与降级矩阵（随 Run 快照冻结，TASK-007）。
     settings: AdjudicationSettings = field(default_factory=AdjudicationSettings)
+    #: 无人值守（定时/批量）：review 一律 deny 不挂起（design §3.5.2 情况 B）。
+    unattended: bool = False
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
         if call.call_id in self.approved_reviews:
@@ -133,6 +142,14 @@ class AdjudicationPolicy:
         self, call: PreparedToolCall, definition: ToolDefinition | None
     ) -> ToolPolicyDecision:
         request = _build_request(call, definition)
+        # 启发式兜底（FEAT-09）：仅 ENFORCE 生效；block 链直接拦、不进后端；review 作为下限。
+        script_floor = (
+            _classify_script(request.command_text)
+            if self.settings.mode is AdjudicationMode.ENFORCE
+            else None
+        )
+        if script_floor == "block":
+            return ToolPolicyDecision(False, "阻塞式命令链（内容不可见）", COMMAND_BLOCKED)
         if self.backend is None:
             outcome = BackendOutcome.UNAVAILABLE
             verdict = AdjudicationVerdict("unavailable", "command adjudicator unavailable", self.adjudicator_ref)
@@ -144,10 +161,18 @@ class AdjudicationPolicy:
                     "unavailable", "command adjudicator error", self.adjudicator_ref
                 )
             outcome = BackendOutcome(verdict.decision)
-        return self._apply(settle(self.settings, outcome), verdict, request)
+        action = settle(self.settings, outcome)
+        # 启发式 review 下限：后端放行也不能掩盖"执行已有脚本"的需确认。
+        if script_floor == "review" and action in {
+            AdjudicationAction.EXECUTE,
+            AdjudicationAction.EXECUTE_UNREVIEWED,
+        }:
+            action = AdjudicationAction.REVIEW
+            verdict = _review_verdict(verdict, "执行已有脚本/内容不可见，需人工确认", self.adjudicator_ref)
+        return self._apply(action, verdict, request)
 
-    @staticmethod
     def _apply(
+        self,
         action: AdjudicationAction,
         verdict: AdjudicationVerdict,
         request: AdjudicationRequest,
@@ -160,6 +185,9 @@ class AdjudicationPolicy:
         if action is AdjudicationAction.BLOCK:
             return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED)
         if action is AdjudicationAction.REVIEW:
+            if self.unattended:
+                # 无人值守：review 一律 deny 不挂起（design §3.5.2 情况 B）。
+                return ToolPolicyDecision(False, verdict.reason or "command requires review", COMMAND_BLOCKED)
             raise ReviewSignal(
                 verdict,
                 command_id=request.command_id,

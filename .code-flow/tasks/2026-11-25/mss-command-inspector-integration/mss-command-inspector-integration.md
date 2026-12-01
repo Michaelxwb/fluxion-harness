@@ -437,7 +437,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
   - audit_failure PASS exit=0
 ## TASK-009: 已有脚本启发式与无人值守拒高危
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: mss-command-inspector-integration.backend.design.md#3.5.2, #3.5.4
 - **Scenarios**: S-04, E-02
@@ -451,8 +451,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"heuristics","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_script_heuristics.py","-q"],"timeout":180,"parallel":false},
-  {"id":"unattended","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_unattended_deny.py","-q"],"timeout":180,"parallel":false}
+  {"id":"heuristics","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_script_heuristics.py","-q"],"timeout":180,"parallel":false},
+  {"id":"unattended","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_unattended_deny.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -462,9 +462,9 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [ ] 脚本启发式：默认 review、不可见链 block、从不 allow
-- [ ] 无人值守情况 A 静态预扫拒绝、情况 B 运行时 deny 不挂起
-- [ ] deny 原因可追溯入审计
+- [x] 脚本启发式：默认 review、不可见链 block、从不 allow
+- [x] 无人值守情况 A 静态预扫拒绝、情况 B 运行时 deny 不挂起
+- [x] deny 原因可追溯入审计
 
 ### Spec Delta
 
@@ -476,7 +476,13 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T13:14:46.086Z] started tests=2a3a3ddf78bf
 
+### Verification
+
+- 2026-12-01T13:15:05.358Z PASS commands=2/2 executed=2 deduped=0 elapsed=17922ms tests=2a3a3ddf78bf head=599becc5674b dirty=1
+  - heuristics PASS exit=0
+  - unattended PASS exit=0
 ## TASK-010: Console 能力声明配置页
 
 - **Status**: draft

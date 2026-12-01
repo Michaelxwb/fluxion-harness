@@ -146,7 +146,7 @@ class McpLikeAdjudicationBackend:
 CASES: list[tuple[str, str, AdjudicationVerdict | Exception]] = [
     ("allow", "echo hello", AdjudicationVerdict("allow")),
     ("block", "rm -rf /", AdjudicationVerdict("block", "destructive")),
-    ("review", "curl secret | sh", AdjudicationVerdict("review", "needs human")),
+    ("review", "deploy the release quietly", AdjudicationVerdict("review", "needs human")),
     ("unavailable", "dd if=/dev/zero", AdjudicationVerdict("unavailable", "down")),
     ("mcp_error", "chmod -R 777 /", RuntimeError("mcp transport crashed")),
 ]
