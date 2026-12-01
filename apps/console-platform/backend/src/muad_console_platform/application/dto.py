@@ -591,6 +591,73 @@ class McpAuthConfig(BaseModel):
         return self
 
 
+#: 能力角色白名单（design §3.3.1）；本期仅 COMMAND_ADJUDICATOR。
+CAPABILITY_ROLES = ("COMMAND_ADJUDICATOR",)
+_CAPABILITY_SOURCES = {"command", "command_id", "target"}
+_FIELD_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+class McpCapabilityDTO(BaseModel):
+    """一条能力声明（不含密钥）。路径只允许简单字段名或一层点路径。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: str = Field(min_length=1, max_length=64)
+    tool: str = Field(min_length=1, max_length=128)
+    request_map: dict[str, str] = Field(default_factory=dict)
+    verdict_paths: dict[str, str]
+
+    @field_validator("role")
+    @classmethod
+    def _validate_role(cls, value: str) -> str:
+        if value not in CAPABILITY_ROLES:
+            raise ValueError(f"unknown capability role: {value!r}")
+        return value
+
+    @field_validator("request_map")
+    @classmethod
+    def _validate_request_map(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, source in value.items():
+            if not _FIELD_IDENT.match(key):
+                raise ValueError(f"invalid request_map field: {key!r}")
+            if source not in _CAPABILITY_SOURCES:
+                raise ValueError(f"invalid request_map source: {source!r}")
+        return value
+
+    @field_validator("verdict_paths")
+    @classmethod
+    def _validate_verdict_paths(cls, value: dict[str, str]) -> dict[str, str]:
+        decision = value.get("decision")
+        if not isinstance(decision, str) or not _is_dotted_path(decision):
+            raise ValueError("verdict_paths.decision required and must be a dot-path")
+        reason = value.get("reason")
+        if reason is not None and not _is_dotted_path(reason):
+            raise ValueError("verdict_paths.reason must be a dot-path")
+        return value
+
+
+def _is_dotted_path(value: str) -> bool:
+    parts = value.split(".")
+    return 1 <= len(parts) <= 2 and all(_FIELD_IDENT.match(part) for part in parts)
+
+
+def validate_capabilities(
+    capabilities: list[McpCapabilityDTO],
+    *,
+    catalog_tool_names: set[str],
+    other_adjudicator_exists: bool,
+) -> None:
+    """后端权威校验：role 合法（DTO 层）、tool 在 catalog、同租户 COMMAND_ADJUDICATOR 唯一。"""
+    for capability in capabilities:
+        if capability.tool not in catalog_tool_names:
+            raise ValueError(f"capability tool not in catalog: {capability.tool!r}")
+    adjudicators = [c for c in capabilities if c.role == "COMMAND_ADJUDICATOR"]
+    if other_adjudicator_exists and adjudicators:
+        raise ValueError("tenant already has a COMMAND_ADJUDICATOR MCP")
+    if len(adjudicators) > 1:
+        raise ValueError("at most one COMMAND_ADJUDICATOR capability per server")
+
+
 class McpServerListItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -619,6 +686,7 @@ class McpServerDetail(McpServerListItem):
     tool_cache_ttl_sec: int
     auth_config: McpAuthConfig
     auth_secret_configured: bool = False
+    capabilities: list[McpCapabilityDTO] = Field(default_factory=list)
 
 
 class McpCreateRequest(BaseModel):
@@ -634,6 +702,7 @@ class McpCreateRequest(BaseModel):
     auth_config: dict[str, Any] | None = None
     connect_timeout_ms: int | None = Field(default=None, ge=100, le=60000)
     tool_cache_ttl_sec: int | None = Field(default=None, ge=1, le=86400)
+    capabilities: list[McpCapabilityDTO] | None = None
 
 
 class McpUpdateRequest(BaseModel):
@@ -647,6 +716,7 @@ class McpUpdateRequest(BaseModel):
     auth_config: dict[str, Any] | None = None
     connect_timeout_ms: int | None = Field(default=None, ge=100, le=60000)
     tool_cache_ttl_sec: int | None = Field(default=None, ge=1, le=86400)
+    capabilities: list[McpCapabilityDTO] | None = None
 
 
 class McpUserGrantItem(BaseModel):

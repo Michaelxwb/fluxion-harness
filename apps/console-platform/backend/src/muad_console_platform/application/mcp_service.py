@@ -31,11 +31,13 @@ from .dto import (
     MAX_MCP_AUTH_SECRET_LENGTH,
     McpAgentItem,
     McpAuthConfig,
+    McpCapabilityDTO,
     McpCreateRequest,
     McpServerDetail,
     McpServerListItem,
     McpUpdateRequest,
     McpUserGrantItem,
+    validate_capabilities,
 )
 from .mcp_ports import McpCatalogCache, NullMcpCatalogCache
 from .platform_settings_service import PlatformSettingsService
@@ -130,6 +132,7 @@ def mcp_detail(server: McpServer, agent_count: int, user_count: int) -> McpServe
         tool_cache_ttl_sec=server.tool_cache_ttl_sec,
         auth_config=parse_auth_config(server.auth_config_json),
         auth_secret_configured=_secret_configured(server),
+        capabilities=[McpCapabilityDTO.model_validate(item) for item in (server.capabilities or [])],
     )
 
 
@@ -332,6 +335,11 @@ class McpService:
             enabled=payload.enabled if payload.enabled is not None else True,
             connect_timeout_ms=payload.connect_timeout_ms or 5000,
             tool_cache_ttl_sec=payload.tool_cache_ttl_sec or 300,
+            capabilities=(
+                [cap.model_dump() for cap in payload.capabilities]
+                if payload.capabilities is not None
+                else []
+            ),
         )
         self._session.add(server)
         try:
@@ -366,6 +374,23 @@ class McpService:
         agent_count, user_count = await self._counts_for(server)
         return mcp_detail(server, agent_count, user_count)
 
+    async def _other_adjudicator_exists(
+        self, tenant_id: str, *, exclude_id: uuid.UUID
+    ) -> bool:
+        """租户内已存在其它声明 COMMAND_ADJUDICATOR 的 MCP（排除当前 server）。"""
+        rows = await self._session.scalars(
+            select(McpServer).where(
+                McpServer.tenant_id == tenant_id,
+                McpServer.id != exclude_id,
+                McpServer.is_deleted.is_(False),
+            )
+        )
+        for server in rows:
+            for item in server.capabilities or []:
+                if isinstance(item, dict) and item.get("role") == "COMMAND_ADJUDICATOR":
+                    return True
+        return False
+
     async def update_server(
         self,
         tenant_id: str,
@@ -394,6 +419,16 @@ class McpService:
             server.auth_secret = payload.auth_secret or None
         if auth_config is not None:
             server.auth_config_json = auth_config.model_dump(mode="json")
+        if payload.capabilities is not None:
+            catalog_names = {str(item.get("name")) for item in (server.tool_catalog_json or [])}
+            validate_capabilities(
+                payload.capabilities,
+                catalog_tool_names=catalog_names,
+                other_adjudicator_exists=await self._other_adjudicator_exists(
+                    tenant_id, exclude_id=server.id
+                ),
+            )
+            server.capabilities = [cap.model_dump() for cap in payload.capabilities]
         server.update_time = datetime.now(UTC)
         await self._session.flush()
         await self._audit.record_config_change(

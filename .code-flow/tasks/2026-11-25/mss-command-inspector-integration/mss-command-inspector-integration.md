@@ -485,7 +485,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
   - unattended PASS exit=0
 ## TASK-010: Console 能力声明配置页
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: mss-command-inspector-integration.backend.design.md#3.3.1 页面如何配置 capabilities
 - **Scenarios**: B-03
@@ -499,7 +499,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"dto","argv":[".venv/Scripts/python.exe","-m","pytest","apps/console-platform/backend/tests/test_mcp_capabilities_dto.py","-q"],"timeout":180,"parallel":false}
+  {"id":"dto","argv":[".venv/Scripts/python.exe","-m","pytest","tests/console_platform/test_mcp_capabilities_dto.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -509,10 +509,10 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [ ] DTO capabilities 序列化 + 后端权威校验
-- [ ] McpFormModal 能力声明区块（结构化 + JSON 兜底）
-- [ ] i18n 词条
-- [ ] 测试覆盖 DTO 校验与前端区块
+- [x] DTO capabilities 序列化 + 后端权威校验
+- [x] McpFormModal 能力声明区块（结构化 + JSON 兜底）
+- [x] i18n 词条
+- [x] 测试覆盖 DTO 校验与前端区块
 
 ### Spec Delta
 
@@ -522,3 +522,9 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Log
 - [2026-12-01] created (draft)
+- [2026-12-01T13:21:47.821Z] started tests=905970400323
+
+### Verification
+
+- 2026-12-01T13:21:58.462Z PASS commands=1/1 executed=1 deduped=0 elapsed=9387ms tests=905970400323 head=33d8ee55d3fa dirty=1
+  - dto PASS exit=0
