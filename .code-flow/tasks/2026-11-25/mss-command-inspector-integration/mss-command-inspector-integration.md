@@ -386,7 +386,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
   - degrade PASS exit=0
 ## TASK-008: 审核审计
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002, TASK-004, TASK-005
 - **Source**: mss-command-inspector-integration.backend.design.md#3.3.4, #3.5.3
 - **Scenarios**: E-04, E-05
@@ -400,9 +400,9 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"write","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_audit_write.py","-q"],"timeout":180,"parallel":false},
-  {"id":"hash_assert","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_hash_assert_failclosed.py","-q"],"timeout":180,"parallel":false},
-  {"id":"audit_failure","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_audit_failure_no_block.py","-q"],"timeout":180,"parallel":false}
+  {"id":"write","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_audit_write.py","-q"],"timeout":180,"parallel":false},
+  {"id":"hash_assert","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_hash_assert_failclosed.py","-q"],"timeout":180,"parallel":false},
+  {"id":"audit_failure","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_audit_failure_no_block.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -412,10 +412,10 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [ ] tool_call_audit 三列 + diagnostic_json（不含附加信息）
-- [ ] egress_audit 审核 MCP 调用
-- [ ] 审跑 hash 断言 fail-closed、adjudicator_ref 不含 secret
-- [ ] 审计失败不阻断裁决、有告警
+- [x] tool_call_audit 三列 + diagnostic_json（不含附加信息）
+- [x] egress_audit 审核 MCP 调用
+- [x] 审跑 hash 断言 fail-closed、adjudicator_ref 不含 secret
+- [x] 审计失败不阻断裁决、有告警
 
 ### Spec Delta
 
@@ -427,7 +427,14 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T13:10:41.035Z] started tests=5af9e5fcaa7f
 
+### Verification
+
+- 2026-12-01T13:11:08.533Z PASS commands=3/3 executed=3 deduped=0 elapsed=26525ms tests=5af9e5fcaa7f head=1295a4234e71 dirty=1
+  - write PASS exit=0
+  - hash_assert PASS exit=0
+  - audit_failure PASS exit=0
 ## TASK-009: 已有脚本启发式与无人值守拒高危
 
 - **Status**: draft

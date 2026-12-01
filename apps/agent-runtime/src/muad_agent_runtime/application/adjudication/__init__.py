@@ -1,5 +1,16 @@
 """MSS 命令审核能力：可插拔审核后端（审什么由调用判定，谁审由能力角色配置）。"""
 
+from .audit import (
+    AdjudicationAudit,
+    AdjudicationDiagnostic,
+    AuditConsistencyError,
+    HumanReviewDiagnostic,
+    build_audit,
+    build_egress,
+    command_hash,
+    safe_write_audit,
+    verify_command_hash,
+)
 from .backend import AdjudicationBackend, build_backend
 from .card import (
     COMMAND_REVIEW_INTERRUPT,
@@ -36,7 +47,11 @@ from .signal import ReviewSignal
 
 __all__ = [
     "APPROVE_REJECT_OPTIONS",
+    "AdjudicationAudit",
+    "AdjudicationDiagnostic",
+    "AuditConsistencyError",
     "COMMAND_ADJUDICATOR",
+    "HumanReviewDiagnostic",
     "COMMAND_REVIEW_INTERRUPT",
     "COMMAND_ADJUDICATOR_UNAVAILABLE",
     "COMMAND_BLOCKED",
@@ -56,12 +71,17 @@ __all__ = [
     "ResolvedAdjudicator",
     "ReviewSignal",
     "approved_call_ids",
+    "build_audit",
     "build_backend",
+    "build_egress",
+    "command_hash",
     "command_review_confirmation",
+    "verify_command_hash",
     "find_role",
     "map_verdict",
     "normalize_decision",
     "rejected_call_ids",
+    "safe_write_audit",
     "settle",
     "unavailable_verdict",
 ]
