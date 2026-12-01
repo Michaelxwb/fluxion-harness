@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from muad_agent_core.tools import ToolPolicyDecision
+from muad_agent_core.tools import ReviewRequired, ToolPolicyDecision
 
 from .contracts import AdjudicationVerdict
 from .signal import ReviewSignal
@@ -17,13 +17,19 @@ COMMAND_BLOCKED = "COMMAND_BLOCKED"
 COMMAND_ADJUDICATOR_UNAVAILABLE = "COMMAND_ADJUDICATOR_UNAVAILABLE"
 
 
-def map_verdict(verdict: AdjudicationVerdict) -> ToolPolicyDecision:
+def map_verdict(
+    verdict: AdjudicationVerdict,
+    *,
+    command_id: str,
+    final_command_text: str,
+) -> ToolPolicyDecision:
+    """裁决映射。review 抛 core 的 `ReviewRequired`（同时兼容为 `ReviewSignal`）。"""
     if verdict.decision == "allow":
         return ToolPolicyDecision(True)
     if verdict.decision == "block":
         return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED)
     if verdict.decision == "review":
-        raise ReviewSignal(verdict)
+        raise ReviewSignal(verdict, command_id=command_id, final_command_text=final_command_text)
     return ToolPolicyDecision(
         False,
         verdict.reason or "command adjudicator unavailable",

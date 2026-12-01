@@ -30,6 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
+from uuid import uuid4
 from typing import Any, TypedDict, cast
 
 from muad_contracts.platform_settings import MAX_IDENTICAL_FAILURES, MIN_IDENTICAL_FAILURES
@@ -75,6 +76,7 @@ from ..tools.outcome import (
 )
 from ..tools.pipeline import (
     PreparedToolCall,
+    ReviewRequired,
     RunnableToolCall,
     ToolExecutionPipeline,
     build_prepared_call,
@@ -136,6 +138,19 @@ EMPTY_REPLY_NUDGE = (
 )
 TOOL_BLOCKED_TEMPLATE = "tool blocked before execution: {reason}"
 TOOL_FAILED_TEMPLATE = "tool failed: {reason}"
+
+
+def _sha256_text(text: str) -> str:
+    """与审计 `final_command_hash` 同义：sha256(下发文本)，前缀 `sha256:`。"""
+    from hashlib import sha256
+
+    return "sha256:" + sha256(text.encode("utf-8")).hexdigest()
+
+
+def _review_content(reason: str) -> str:
+    """审核待确认时喂回模型的工具消息：明确"未执行、等待人工确认"。"""
+    detail = f"（原因：{reason}）" if reason else ""
+    return f'{{"status": "PENDING_REVIEW", "message": "命令待人工确认后执行{detail}"}}'
 
 
 def tool_failure_content(exc: BaseException) -> str:
@@ -347,6 +362,8 @@ class AgentRunState(TypedDict):
     last_failure: FailureEvidence | None
     #: 因预算/终止而未执行的调用：只进 snapshot 的 pending，不进入失败计数。
     unexecuted_tool_calls: list[PendingToolCall]
+    #: 本轮审核待确认命令（已准备未派发）：回合末挂起 + 落检查点（design §3.2.4）。
+    pending_reviews: list[_ReviewPending]
     status: str
     started_at: float
     is_cancelled: Callable[[], bool] | None
@@ -389,6 +406,45 @@ def _suspension_status(request: SuspensionRequest) -> AgentRunStatus:
     return AgentRunStatus.WAITING_INPUT
 
 
+#: 审核待确认挂起的 reason（宿主分类，Kernel 原样写中断事件，不按它分支）。
+COMMAND_REVIEW_REASON = "COMMAND_REVIEW"
+
+
+def _restore_reviews(payloads: tuple[dict[str, Any], ...]) -> list[_ReviewPending]:
+    """从检查点恢复待确认命令事实（tool_call_id/哈希/冻结参数），保持"继续等"语义。"""
+    restored: list[_ReviewPending] = []
+    for payload in payloads:
+        call_id = payload.get("tool_call_id")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        frozen = payload.get("frozen_args")
+        restored.append(
+            _ReviewPending(
+                command_id=call_id,
+                final_command_text="",
+                reason=str(payload.get("reason", "")),
+                prepared_args_hash=str(payload.get("prepared_args_hash", "")),
+                frozen_args=dict(frozen) if isinstance(frozen, dict) else None,
+                final_command_hash=str(payload.get("final_command_hash", "")),
+            )
+        )
+    return restored
+
+
+def _review_suspension_request(reviews: list[_ReviewPending]) -> SuspensionRequest:
+    """把本轮审核待确认命令收束成一条 HUMAN_INPUT 挂起请求（一张卡，不聚合命令内容）。"""
+    first = reviews[0]
+    if len(reviews) == 1:
+        prompt = f"命令执行需人工确认：{first.final_command_text}"
+    else:
+        prompt = f"{len(reviews)} 条命令执行需逐条人工确认（先确认：{first.final_command_text}）"
+    return SuspensionRequest(
+        interrupt_id=uuid4(),
+        reason=COMMAND_REVIEW_REASON,
+        prompt=prompt,
+    )
+
+
 #: 统一执行入口的终态 → 回合事件状态（工具/审计两侧共用同一映射）。
 _TOOL_STATUSES = {
     "SUCCEEDED": "OK",
@@ -396,7 +452,31 @@ _TOOL_STATUSES = {
     "POLICY_DENIED": "BLOCKED",
     "BLOCKED": "BLOCKED",
     "NOT_FOUND": "NOT_FOUND",
+    # 审核待人工确认：本回合不执行 handler，回合末挂起（design §3.2.4）。
+    "PENDING_REVIEW": "PENDING_REVIEW",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewPending:
+    """一条待人工确认命令的冻结事实（已准备未派发），用于挂起与重放。"""
+
+    command_id: str
+    final_command_text: str
+    reason: str
+    prepared_args_hash: str = ""
+    frozen_args: dict[str, object] | None = None
+    final_command_hash: str = ""
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "tool_call_id": self.command_id,
+            "adjudication": "review",
+            "prepared_args_hash": self.prepared_args_hash,
+            "frozen_args": self.frozen_args or {},
+            "final_command_hash": self.final_command_hash,
+            "reason": self.reason,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,6 +488,7 @@ class _CallOutcome:
     result: ToolResult
     prepared: PreparedCall | None = None
     handler_entered: bool = False
+    review: _ReviewPending | None = None
 
     @property
     def content(self) -> str:
@@ -711,6 +792,7 @@ class AgentRunner:
             no_progress_source_call_id=restored.no_progress_source_call_id,
             last_failure=restored.last_failure,
             unexecuted_tool_calls=[],
+            pending_reviews=_restore_reviews(progress.pending_reviews),
             status=str(AgentRunStatus.COMPLETED),
             started_at=time.monotonic(),
             is_cancelled=callbacks.is_cancelled,
@@ -976,6 +1058,9 @@ class AgentRunner:
         """
         port = self._tool_suspension
         request = port.suspend_request if port is not None else None
+        # 本轮存在审核待确认命令 → 以 HUMAN_INPUT 挂起等人工确认（优先于端口自身请求）。
+        if state["pending_reviews"] and port is not None:
+            request = _review_suspension_request(state["pending_reviews"])
         if port is not None and request is not None and not state["no_progress"]:
             self._ensure_runnable(state)
             await port.suspend(self._checkpoint(state, request))
@@ -1059,6 +1144,8 @@ class AgentRunner:
             outcome = await self._tool_pipeline.prepare_execution(
                 prepared, gate=self._dispatch_gate(state)
             )
+        except ReviewRequired as review:
+            return self._review_outcome(prepared, review)
         except Exception as exc:
             return self._exception_outcome(
                 ToolCall(
@@ -1267,6 +1354,44 @@ class AgentRunner:
             ),
         )
 
+    def _review_outcome(self, prepared: PreparedToolCall, review: ReviewRequired) -> _CallOutcome:
+        """审核待确认：收敛为 PENDING_REVIEW 终态，不调 handler，保留冻结 prepared 事实。"""
+        try:
+            definition = self._registry.get(prepared.tool_name)
+        except Exception:
+            definition = None
+        frozen = build_prepared_call(prepared, definition) if definition is not None else None
+        outcome = tool_exception_outcome(
+            code="COMMAND_REVIEW_REQUIRED",
+            message="command requires human review before execution",
+            retryable=False,
+            outcome_known=False,
+        )
+        return _CallOutcome(
+            ToolCall(
+                call_id=prepared.call_id,
+                name=prepared.tool_name,
+                model_name=prepared.tool_name,
+                arguments=prepared.arguments,
+            ),
+            "PENDING_REVIEW",
+            ToolResult(
+                content=_review_content(review.reason),
+                outcome=outcome,
+                call_id=prepared.call_id,
+            ),
+            frozen,
+            handler_entered=False,
+            review=_ReviewPending(
+                command_id=review.command_id,
+                final_command_text=review.final_command_text,
+                reason=review.reason,
+                prepared_args_hash=(frozen.args_hash if frozen is not None else ""),
+                frozen_args=(dict(frozen.call.arguments) if frozen is not None else None),
+                final_command_hash=_sha256_text(review.final_command_text),
+            ),
+        )
+
     def _append_not_executed(
         self,
         messages: list[ModelMessage],
@@ -1308,6 +1433,9 @@ class AgentRunner:
 
     def _track_failure(self, state: AgentRunState, tool_name: str, outcome: _CallOutcome) -> None:
         """Apply the shared failure transition; live execution and recovery must agree."""
+        # 审核待确认不是失败：不计 identical_failures、不置 no_progress（design §3.2.4）。
+        if outcome.status == "PENDING_REVIEW":
+            return
         execution = outcome.outcome
         if execution is None:
             if outcome.status == "ERROR":
@@ -1398,6 +1526,8 @@ class AgentRunner:
         结果：canonical 回合必须始终是「assistant 声明 + 每个声明的 tool 结果」的完整单元，
         否则 checkpoint 的完整回合校验和后续历史重建都会看到孤儿声明。
         """
+        # 收集本轮审核待确认命令，供回合末挂起与检查点（design §3.2.4）。
+        state["pending_reviews"] = [o.review for o in (r[3] for r in executed) if o.review is not None]
         if not executed:
             for call in unexecuted:
                 await self._notify_tool_completed(
@@ -1422,6 +1552,10 @@ class AgentRunner:
             executed, results, strict=True
         ):
             messages[index] = replace(messages[index], content=result.content)
+            if outcome.status == "PENDING_REVIEW":
+                # 待人工确认不报 tool.completed（未完成）；canonical 行仍以受控正文闭合，
+                # 保证「声明 + 结果」完整单元与历史重建不出现孤儿声明（design §3.2.4）。
+                continue
             completed = replace(
                 completed_from_result(outcome.call, result, outcome.status),
                 handler_entered=outcome.handler_entered,
@@ -1663,6 +1797,7 @@ class AgentRunner:
             state["consumed_event_seq"],
             suspension.pending_tool_calls if suspension is not None else (),
             failure_state=failure_state.as_payload(),
+            pending_reviews=tuple(r.as_payload() for r in state["pending_reviews"]),
         )
 
     async def _drain_events(self, state: AgentRunState) -> AgentRunState:

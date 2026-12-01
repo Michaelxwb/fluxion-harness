@@ -1,17 +1,24 @@
-"""审核判定为 review 时抛出的信号：本回合不执行，需人工确认（TASK-005 起挂起弹卡）。"""
+"""审核判定为 review 时抛出的信号（core `ReviewRequired` 的子类），携带裁决供人工卡展示。"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from muad_agent_core.tools import ReviewRequired
 
 from .contracts import AdjudicationVerdict
 
 
-@dataclass(frozen=True, slots=True)
-class ReviewSignal(Exception):
-    """review 裁决信号。携带完整裁决，供上层（TASK-005）挂起与展示。"""
+class ReviewSignal(ReviewRequired):
+    """review 裁决信号。是 core `ReviewRequired` 的特化，runner 按 ReviewRequired 统一处理。"""
 
-    verdict: AdjudicationVerdict
+    def __init__(
+        self,
+        verdict: AdjudicationVerdict,
+        *,
+        command_id: str,
+        final_command_text: str,
+    ) -> None:
+        super().__init__(command_id, final_command_text, verdict.reason)
+        self.verdict = verdict
 
     def __str__(self) -> str:  # pragma: no cover - 诊断用
         return f"adjudication requires human review: {self.verdict.reason}"

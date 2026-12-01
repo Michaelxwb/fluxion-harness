@@ -31,6 +31,9 @@ class RunnerCheckpoint:
     pending_tool_calls: tuple[OperationWatermark, ...] = ()
     #: 失败跟踪的可选持久形态（design §4.3）；旧 checkpoint 缺失时为空，恢复不臆造失败。
     failure_state: dict[str, Any] | None = None
+    #: 审核待确认命令的"已准备未派发"事实（design §3.2.4），恢复时据此重放或收终态。
+    #: 每项含 tool_call_id、prepared_args_hash、frozen_args、final_command_hash、reason。
+    pending_reviews: tuple[dict[str, Any], ...] = ()
     # Reconstructed by the host from completed tool events on takeover.
     recovered_window_limit: bool = False
     recovered_window_text: str = ""

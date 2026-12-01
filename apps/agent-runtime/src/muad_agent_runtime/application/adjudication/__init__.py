@@ -17,6 +17,7 @@ from .mcp_backend import (
     find_role,
 )
 from .policy import AdjudicationPolicy
+from .replay import approved_call_ids, rejected_call_ids
 from .signal import ReviewSignal
 
 __all__ = [
@@ -33,8 +34,10 @@ __all__ = [
     "McpCapability",
     "ResolvedAdjudicator",
     "ReviewSignal",
+    "approved_call_ids",
     "build_backend",
     "find_role",
     "map_verdict",
+    "rejected_call_ids",
     "unavailable_verdict",
 ]

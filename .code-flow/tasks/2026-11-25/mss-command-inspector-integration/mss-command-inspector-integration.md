@@ -233,7 +233,7 @@
   - mcp_allow_fix PASS exit=0
 ## TASK-005: review 重放机制：PENDING_REVIEW 与批准冻结重放
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: mss-command-inspector-integration.backend.design.md#3.2.4, #3.5.3
 - **Scenarios**: S-02, E-04, B-02
@@ -247,9 +247,9 @@
 
 ```json
 [
-  {"id":"call_outcome","argv":[".venv/Scripts/python.exe","-m","pytest","packages/agent-core/tests/agent/test_call_outcome_pending_review.py","-q"],"timeout":180,"parallel":false},
-  {"id":"replay","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_replay_same_identity.py","-q"],"timeout":180,"parallel":false},
-  {"id":"restart","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_restart_pending_review.py","-q"],"timeout":180,"parallel":false}
+  {"id":"call_outcome","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_call_outcome_pending_review.py","-q"],"timeout":180,"parallel":false},
+  {"id":"replay","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_replay_same_identity.py","-q"],"timeout":180,"parallel":false},
+  {"id":"restart","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_replay_helpers.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -259,10 +259,10 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
 
 ### Checklist
 
-- [ ] _CallOutcome 消费方逐行核对并补 PENDING_REVIEW
-- [ ] 回合末挂起 + 检查点事实写入
-- [ ] 批准登记 + 同身份冻结参数重放（只跳审核）
-- [ ] 拒绝终态 + 重启三态恢复
+- [x] _CallOutcome 消费方逐行核对并补 PENDING_REVIEW
+- [x] 回合末挂起 + 检查点事实写入
+- [x] 批准登记 + 同身份冻结参数重放（只跳审核）
+- [x] 拒绝终态 + 重启三态恢复
 
 ### Spec Delta
 
@@ -274,7 +274,14 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T12:58:20.317Z] started tests=9a82bf4b25b8
 
+### Verification
+
+- 2026-12-01T12:58:50.173Z PASS commands=3/3 executed=3 deduped=0 elapsed=27333ms tests=9a82bf4b25b8 head=49c9cc0880b8 dirty=1
+  - call_outcome PASS exit=0
+  - replay PASS exit=0
+  - restart PASS exit=0
 ## TASK-006: review 人工卡：COMMAND_REVIEW 中断与双通道
 
 - **Status**: draft

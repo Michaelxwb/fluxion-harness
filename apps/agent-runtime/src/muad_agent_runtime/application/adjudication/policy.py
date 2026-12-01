@@ -83,8 +83,19 @@ class AdjudicationPolicy:
     backend: AdjudicationBackend | None
     adjudicator_ref: str
     resolve_definition: ResolveDefinition | None = field(default=None)
+    #: 已人工批准重放的命令 id（`tool_call_id`）：跳过审核，按冻结参数原样执行（design §3.2.4）。
+    approved_reviews: frozenset[str] = field(default_factory=frozenset)
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        if call.call_id in self.approved_reviews:
+            # 已批准重放：只跳审核，其余（原策略）照常；参数沿用冻结 prepared，不换入口。
+            if self.base_policy is not None:
+                base = self.base_policy(call)
+                if hasattr(base, "__await__"):
+                    base = await base  # type: ignore[misc]
+                if not base.allowed:
+                    return base
+            return ToolPolicyDecision(True)
         if self.base_policy is not None:
             base = self.base_policy(call)
             if hasattr(base, "__await__"):
@@ -121,4 +132,8 @@ class AdjudicationPolicy:
             verdict = AdjudicationVerdict(
                 "unavailable", "command adjudicator error", self.adjudicator_ref
             )
-        return map_verdict(verdict)
+        return map_verdict(
+            verdict,
+            command_id=request.command_id,
+            final_command_text=request.command_text,
+        )

@@ -110,6 +110,22 @@ class ToolPolicyDecision:
 ToolPolicy = Callable[[PreparedToolCall], ToolPolicyDecision | Awaitable[ToolPolicyDecision]]
 
 
+class ReviewRequired(Exception):
+    """审核判定需人工确认：本回合不执行 handler，回合末挂起（design §3.2.4）。
+
+    由 policy 在 `prepare_execution` 的 policy 卡点抛出；`_prepare_call` 收成
+    `PENDING_REVIEW` 终态（不调 handler），并参与回合末挂起与冻结重放。
+    `command_id` 即 `tool_call_id`，`final_command_text` 是送审且将要下发的同一份冻结串；
+    `reason` 回给人工卡展示。
+    """
+
+    def __init__(self, command_id: str, final_command_text: str, reason: str) -> None:
+        super().__init__(reason or "command requires human review")
+        self.command_id = command_id
+        self.final_command_text = final_command_text
+        self.reason = reason
+
+
 async def _resolve_policy(policy: ToolPolicy, call: PreparedToolCall) -> ToolPolicyDecision:
     """统一同步/异步 policy 的取用，保证异步审核与原有同步校验的调用顺序不变。"""
     outcome = policy(call)
