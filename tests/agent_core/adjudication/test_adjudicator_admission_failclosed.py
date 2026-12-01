@@ -61,13 +61,13 @@ def test_snapshot_freezes_capabilities_no_secret() -> None:
 
     @dataclass
     class _FullServer:
-        mcp_server_id: Any = "id-1"
+        mcp_server_id: Any = "00000000-0000-0000-0000-000000000001"
         key: str = "judge-srv"
         endpoint: str = "https://x"
         headers: dict[str, str] = field(default_factory=dict)
         secret_header: str | None = None
         catalog_revision: int = 3
-        catalog_hash: str | None = "abc"
+        catalog_hash: str | None = "sha256:" + "a" * 64
         definitions: list[dict[str, Any]] = field(default_factory=lambda: [{"name": "judge"}])
         capabilities: list[dict[str, Any]] = field(default_factory=lambda: [_cap("judge")])
 
