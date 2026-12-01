@@ -1135,6 +1135,8 @@ class SnapshotMcpServer(ContractModel):
     catalog_revision: int | None = Field(default=None, ge=1)
     catalog_hash: str | None = Field(default=None, pattern=SNAPSHOT_HASH_PATTERN)
     definitions: list[dict[str, Any]] = Field(default_factory=list)
+    #: 能力声明冻结（TASK-003 填充）：随 Run 快照定格，只影响新 Run，**不含密钥**。
+    capabilities: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SnapshotMemory(ContractModel):

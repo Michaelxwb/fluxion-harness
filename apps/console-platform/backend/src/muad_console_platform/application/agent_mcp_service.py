@@ -174,6 +174,7 @@ class AgentMcpService:
                     definitions=list(server.tool_catalog_json or []),
                     headers=headers,
                     secret_header=secret_header,
+                    capabilities=list(server.capabilities or []),
                 )
             )
         return servers

@@ -79,6 +79,8 @@ class ResolvedMcpServer(ContractModel):
     headers: dict[str, str] = Field(default_factory=dict)
     #: 承载 `auth_secret` 的请求头名；空表示 `Authorization: Bearer`。
     secret_header: str | None = None
+    #: 能力声明（TASK-002）：每项声明 role/tool/request_map/verdict_paths，**不含密钥**。
+    capabilities: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ResolveDefinitionResponse(ContractModel):

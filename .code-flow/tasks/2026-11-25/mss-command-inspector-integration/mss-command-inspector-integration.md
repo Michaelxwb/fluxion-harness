@@ -78,7 +78,7 @@
   - async_policy PASS exit=0
 ## TASK-002: 数据迁移：capabilities 与审计列
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: mss-command-inspector-integration.backend.design.md#3.3.1, #3.3.4, #4.4
 - **Scenarios**:
@@ -102,10 +102,10 @@
 
 ### Checklist
 
-- [ ] 迁移 upgrade：capabilities 列 + 审计三列 + 索引
-- [ ] 存量行三列 NULL、capabilities 默认空数组
-- [ ] downgrade 可回滚删列/索引
-- [ ] 测试覆盖 upgrade/downgrade
+- [x] 迁移 upgrade：capabilities 列 + 审计三列 + 索引
+- [x] 存量行三列 NULL、capabilities 默认空数组
+- [x] downgrade 可回滚删列/索引
+- [x] 测试覆盖 upgrade/downgrade
 
 ### Spec Delta
 
@@ -119,7 +119,12 @@
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T12:26:54.006Z] started tests=40163afedda4
 
+### Verification
+
+- 2026-12-01T12:28:29.760Z PASS commands=1/1 executed=1 deduped=0 elapsed=10242ms tests=40163afedda4 head=2a6c16f39703 dirty=1
+  - migration PASS exit=0
 ## TASK-003: 审核后端实现：McpAdjudicationBackend 与准入冻结
 
 - **Status**: draft
