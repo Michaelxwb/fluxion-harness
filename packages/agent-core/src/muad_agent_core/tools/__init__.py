@@ -24,6 +24,7 @@ from .pipeline import (
     PreparedToolCall,
     RunnableToolCall,
     ToolExecutionPipeline,
+    ToolPolicy,
     ToolPolicyDecision,
     build_prepared_call,
 )
@@ -98,6 +99,7 @@ __all__ = [
     "ToolExecutionResult",
     "ToolHandler",
     "ToolNotFoundError",
+    "ToolPolicy",
     "ToolPolicyDecision",
     "ToolRegistry",
     "ToolResult",

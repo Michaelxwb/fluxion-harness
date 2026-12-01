@@ -12,7 +12,7 @@
 
 ## TASK-001: 审核契约与可插拔后端接口骨架
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: mss-command-inspector-integration.backend.design.md#3.2.2 稳定内部契约, #3.4.1, #3.4.2
 - **Scenarios**: B-03
@@ -26,9 +26,9 @@
 
 ```json
 [
-  {"id":"contracts","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_contracts.py","-q"],"timeout":180,"parallel":false},
-  {"id":"backend_contract","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_backend_contract.py","-q"],"timeout":240,"parallel":false},
-  {"id":"async_policy","argv":["uv","run","pytest","packages/agent-core/tests/tools/test_pipeline_async_policy.py","-q"],"timeout":180,"parallel":false}
+  {"id":"contracts","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_contracts.py","-q"],"timeout":180,"parallel":false},
+  {"id":"backend_contract","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_backend_contract.py","-q"],"timeout":240,"parallel":false},
+  {"id":"async_policy","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/tools/test_pipeline_async_policy.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -47,12 +47,12 @@
 
 ### Checklist
 
-- [ ] contracts.py：AdjudicationRequest/AdjudicationVerdict 最小字段
-- [ ] backend.py：AdjudicationBackend Protocol + build_backend
-- [ ] 测试桩：CoreAdjudicationBackend（函数形态）+ SoLikeAdjudicationBackend（子进程形态，JSON 往返）
-- [ ] pipeline.py：policy 改异步、_blocked await、_frozen_tool_policy 适配 async
-- [ ] test_backend_contract.py：三种形态（含 TASK-003 的 MCP）同用例集、上层行为逐项一致
-- [ ] 测试覆盖契约字段与 async policy 顺序不变
+- [x] contracts.py：AdjudicationRequest/AdjudicationVerdict 最小字段
+- [x] backend.py：AdjudicationBackend Protocol + build_backend
+- [x] 测试桩：CoreAdjudicationBackend（函数形态）+ SoLikeAdjudicationBackend（子进程形态，JSON 往返）
+- [x] pipeline.py：policy 改异步、_blocked await、_frozen_tool_policy 适配 async
+- [x] test_backend_contract.py：三种形态（含 TASK-003 的 MCP）同用例集、上层行为逐项一致
+- [x] 测试覆盖契约字段与 async policy 顺序不变
 
 ### Spec Delta
 
@@ -64,7 +64,18 @@
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T12:10:05.046Z] started tests=1282403494ce
 
+### Verification
+
+- 2026-12-01T12:10:36.259Z FAIL commands=0/3 executed=1 deduped=0 elapsed=20ms tests=613e5e103d34 head=0b7d8ceb4af4 dirty=1 tests-changed
+  - contracts SPAWN-ERROR exit=-4058
+  - backend_contract NOT-RUN
+  - async_policy NOT-RUN
+- 2026-12-01T12:19:16.735Z PASS commands=3/3 executed=3 deduped=0 elapsed=38213ms tests=9a642312c19d head=0b7d8ceb4af4 dirty=1 tests-changed
+  - contracts PASS exit=0
+  - backend_contract PASS exit=0
+  - async_policy PASS exit=0
 ## TASK-002: 数据迁移：capabilities 与审计列
 
 - **Status**: draft
@@ -81,7 +92,7 @@
 
 ```json
 [
-  {"id":"migration","argv":["uv","run","pytest","tests/migrations/test_adjudication_migration.py","-q"],"timeout":180,"parallel":false}
+  {"id":"migration","argv":[".venv/Scripts/python.exe","-m","pytest","tests/migrations/test_adjudication_migration.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -125,9 +136,9 @@
 
 ```json
 [
-  {"id":"mcp_backend","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_mcp_backend.py","-q"],"timeout":180,"parallel":false},
-  {"id":"find_role","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_find_role.py","-q"],"timeout":180,"parallel":false},
-  {"id":"freeze","argv":["uv","run","pytest","apps/agent-runtime/tests/test_snapshot_mcp_adjudicator_freeze.py","-q"],"timeout":180,"parallel":false}
+  {"id":"mcp_backend","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_mcp_backend.py","-q"],"timeout":180,"parallel":false},
+  {"id":"find_role","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_find_role.py","-q"],"timeout":180,"parallel":false},
+  {"id":"freeze","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/test_snapshot_mcp_adjudicator_freeze.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -169,9 +180,9 @@
 
 ```json
 [
-  {"id":"trigger","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_policy_trigger.py","-q"],"timeout":180,"parallel":false},
-  {"id":"mapping","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_mapping.py","-q"],"timeout":180,"parallel":false},
-  {"id":"mcp_allow_fix","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_mcp_allow_fix.py","-q"],"timeout":180,"parallel":false}
+  {"id":"trigger","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_policy_trigger.py","-q"],"timeout":180,"parallel":false},
+  {"id":"mapping","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_mapping.py","-q"],"timeout":180,"parallel":false},
+  {"id":"mcp_allow_fix","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_mcp_allow_fix.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -213,9 +224,9 @@
 
 ```json
 [
-  {"id":"call_outcome","argv":["uv","run","pytest","packages/agent-core/tests/agent/test_call_outcome_pending_review.py","-q"],"timeout":180,"parallel":false},
-  {"id":"replay","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_replay_same_identity.py","-q"],"timeout":180,"parallel":false},
-  {"id":"restart","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_restart_pending_review.py","-q"],"timeout":180,"parallel":false}
+  {"id":"call_outcome","argv":[".venv/Scripts/python.exe","-m","pytest","packages/agent-core/tests/agent/test_call_outcome_pending_review.py","-q"],"timeout":180,"parallel":false},
+  {"id":"replay","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_replay_same_identity.py","-q"],"timeout":180,"parallel":false},
+  {"id":"restart","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_restart_pending_review.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -257,9 +268,9 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
 
 ```json
 [
-  {"id":"card","argv":["uv","run","pytest","apps/im-gateway/tests/test_command_review_card.py","-q"],"timeout":180,"parallel":false},
-  {"id":"mssw","argv":["uv","run","pytest","apps/im-gateway/tests/test_command_review_mssw_channel.py","-q"],"timeout":180,"parallel":false},
-  {"id":"serial","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_review_serial_cards.py","-q"],"timeout":180,"parallel":false}
+  {"id":"card","argv":[".venv/Scripts/python.exe","-m","pytest","apps/im-gateway/tests/test_command_review_card.py","-q"],"timeout":180,"parallel":false},
+  {"id":"mssw","argv":[".venv/Scripts/python.exe","-m","pytest","apps/im-gateway/tests/test_command_review_mssw_channel.py","-q"],"timeout":180,"parallel":false},
+  {"id":"serial","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_review_serial_cards.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -301,8 +312,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"freeze","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_settings_freeze.py","-q"],"timeout":180,"parallel":false},
-  {"id":"degrade","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_degrade_matrix.py","-q"],"timeout":180,"parallel":false}
+  {"id":"freeze","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_settings_freeze.py","-q"],"timeout":180,"parallel":false},
+  {"id":"degrade","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_degrade_matrix.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -346,9 +357,9 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"write","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_audit_write.py","-q"],"timeout":180,"parallel":false},
-  {"id":"hash_assert","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_hash_assert_failclosed.py","-q"],"timeout":180,"parallel":false},
-  {"id":"audit_failure","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_audit_failure_no_block.py","-q"],"timeout":180,"parallel":false}
+  {"id":"write","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_audit_write.py","-q"],"timeout":180,"parallel":false},
+  {"id":"hash_assert","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_hash_assert_failclosed.py","-q"],"timeout":180,"parallel":false},
+  {"id":"audit_failure","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_audit_failure_no_block.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -390,8 +401,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"heuristics","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_script_heuristics.py","-q"],"timeout":180,"parallel":false},
-  {"id":"unattended","argv":["uv","run","pytest","apps/agent-runtime/tests/adjudication/test_unattended_deny.py","-q"],"timeout":180,"parallel":false}
+  {"id":"heuristics","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_script_heuristics.py","-q"],"timeout":180,"parallel":false},
+  {"id":"unattended","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_unattended_deny.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -432,7 +443,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"dto","argv":["uv","run","pytest","apps/console-platform/backend/tests/test_mcp_capabilities_dto.py","-q"],"timeout":180,"parallel":false}
+  {"id":"dto","argv":[".venv/Scripts/python.exe","-m","pytest","apps/console-platform/backend/tests/test_mcp_capabilities_dto.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 

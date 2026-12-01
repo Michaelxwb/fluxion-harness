@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import inspect
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -103,6 +104,18 @@ class ToolPolicyDecision:
     allowed: bool
     reason: str = ""
     error_code: str | None = None
+
+
+#: 授权回调：同步或异步均可。同步返回值直接使用，异步则 await。
+ToolPolicy = Callable[[PreparedToolCall], ToolPolicyDecision | Awaitable[ToolPolicyDecision]]
+
+
+async def _resolve_policy(policy: ToolPolicy, call: PreparedToolCall) -> ToolPolicyDecision:
+    """统一同步/异步 policy 的取用，保证异步审核与原有同步校验的调用顺序不变。"""
+    outcome = policy(call)
+    if inspect.isawaitable(outcome):
+        return await outcome
+    return outcome
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,7 +242,7 @@ class ToolExecutionPipeline:
         *,
         registry: ToolRegistry,
         audit: AuditPort | None = None,
-        policy: Callable[[PreparedToolCall], ToolPolicyDecision] | None = None,
+        policy: ToolPolicy | None = None,
         hooks: HookPipeline | None = None,
     ) -> None:
         self._registry, self._audit, self._policy = registry, audit, policy
@@ -275,7 +288,7 @@ class ToolExecutionPipeline:
             jsonschema.validate(instance=prepared.arguments, schema=definition.input_schema)
             execution = gate(prepared, definition) if gate is not None else None
             if execution is None:
-                execution = self._blocked(prepared, definition)
+                execution = await self._blocked(prepared, definition)
         except ToolNotFoundError:
             execution = self._failure(
                 prepared,
@@ -399,11 +412,11 @@ class ToolExecutionPipeline:
             )
         )
 
-    def _blocked(
+    async def _blocked(
         self, call: PreparedToolCall, definition: ToolDefinition
     ) -> ToolExecutionResult | None:
         if self._policy is not None:
-            decision = self._policy(call)
+            decision = await _resolve_policy(self._policy, call)
             if not decision.allowed:
                 error = decision.error_code or "FORBIDDEN"
                 identity = self._call(call)
