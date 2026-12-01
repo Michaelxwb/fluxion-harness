@@ -55,6 +55,8 @@ from muad_agent_core.tools import (
     ToolCall,
     ToolCompleted,
     ToolDefinition,
+    ToolNotFoundError,
+    ToolPolicy,
     ToolRegistry,
     ToolResult,
 )
@@ -152,6 +154,12 @@ from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
 from .human_question import HumanQuestion
+from .adjudication import (
+    COMMAND_ADJUDICATOR,
+    AdjudicationPolicy,
+    McpAdjudicationBackend,
+    find_role,
+)
 from .mcp_runtime_adapter import (
     McpRuntimeAdapter,
     McpServerDefinition,
@@ -2605,12 +2613,42 @@ def _window_limit_reply(locale: str | None) -> str:
     return "平台查询触发频率限制，请稍后再试。"
 
 
+def _adjudication_policy(
+    request: ExecutorRequest,
+    registry: ToolRegistry,
+    mcp_adapter: McpRuntimeAdapter | None,
+) -> ToolPolicy:
+    """按能力角色构建审核策略：声明了 COMMAND_ADJUDICATOR 才启用，否则仅走原策略。"""
+    base = _frozen_tool_policy(request)
+    if mcp_adapter is None or not request.mcp_servers:
+        return base
+    servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
+    resolved = find_role(servers, COMMAND_ADJUDICATOR)
+    if resolved is None:
+        return base
+    backend = McpAdjudicationBackend(resolved, mcp_adapter)
+
+    def resolve_definition(name: str) -> ToolDefinition | None:
+        try:
+            return registry.get(name)
+        except ToolNotFoundError:
+            return None
+
+    return AdjudicationPolicy(
+        base_policy=base,
+        backend=backend,
+        adjudicator_ref=backend.adjudicator_ref,
+        resolve_definition=resolve_definition,
+    )
+
+
 def _agent_runner(
     request: ExecutorRequest,
     models: _ModelResources,
     registry: ToolRegistry,
     recorder: ToolCallRecorder | None,
     memory: RunMemory | None,
+    mcp_adapter: McpRuntimeAdapter | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
     memory_confirmation = memory.confirmation if memory is not None else None
@@ -2626,7 +2664,10 @@ def _agent_runner(
         registry=registry,
         hooks=hooks,
         tool_pipeline=ToolExecutionPipeline(
-            registry=registry, audit=recorder, policy=_frozen_tool_policy(request), hooks=hooks
+            registry=registry,
+            audit=recorder,
+            policy=_adjudication_policy(request, registry, mcp_adapter),
+            hooks=hooks,
         ),
         context_compactor=_context_compactor(
             request,
@@ -2688,7 +2729,7 @@ async def default_executor_factory(
             egress=egress,
         )
         return AgentRunnerExecutor(
-            runner=_agent_runner(request, models, registry, recorder, memory),
+            runner=_agent_runner(request, models, registry, recorder, memory, mcp_adapter=mcp),
             request=request,
             close=stack.aclose,
             model_trace=models.trace,

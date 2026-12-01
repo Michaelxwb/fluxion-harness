@@ -1,64 +1,88 @@
-"""审核策略：外层包装原工具策略，对执行类调用追加审核裁决。
+"""审核策略：外层包装原工具策略，对**执行类**调用追加审核裁决（唯一卡点）。
 
-TASK-001 只落骨架与三形态映射（allow/block/review/unavailable）；触发条件细化、开关与降级
-（TASK-004/007）、review 重放（TASK-005）在此基础上叠加。底层同步策略与异步审核统一由卡点
-`await`，调用顺序不变（先静态校验，再审核）。
+触发条件（design §3.2.1）：工具定义 `effect == EXTERNAL` 且 `retry_safety != READ_ONLY`。
+只读/非外部副作用的调用不审。`EXECUTE_TOOL`（execute，target=workspace/draft/skill）整体
+声明为 EXTERNAL，天然覆盖；未注册工具不审（交给 gate/base policy）。底层同步策略先跑、
+拒绝即拒绝；通过的再审核。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
-from muad_agent_core.tools import PreparedToolCall, ToolPolicy, ToolPolicyDecision
+from muad_agent_core.tools import PreparedToolCall, ToolDefinition, ToolEffect, ToolPolicy, ToolPolicyDecision
+from muad_contracts.tool_runtime import ToolRetrySafety
 
 from .backend import AdjudicationBackend
 from .contracts import AdjudicationRequest, AdjudicationVerdict
+from .mapping import map_verdict
 
-#: block 回给模型的受控错误码。
-COMMAND_BLOCKED = "COMMAND_BLOCKED"
-#: 审核不可用且 fail-closed 时的受控错误码。
 COMMAND_ADJUDICATOR_UNAVAILABLE = "COMMAND_ADJUDICATOR_UNAVAILABLE"
-#: 审核判定需人工确认时的错误码（真正挂起由 TASK-005 接管）。
-COMMAND_REVIEW_REQUIRED = "COMMAND_REVIEW_REQUIRED"
+
+#: 解析工具定义（按 registry 名）。未注册返回 None（不审，交给 gate/base policy）。
+ResolveDefinition = Callable[[str], ToolDefinition | None]
 
 
-@dataclass(frozen=True, slots=True)
-class ReviewSignal(Exception):
-    """审核判定为 review：本回合不执行，需人工确认（TASK-005 起挂起弹卡）。"""
+def _effective_effect(call: PreparedToolCall, definition: ToolDefinition) -> ToolEffect:
+    """与 `build_prepared_call` 同步的 effect 归一：MCP 非只读调用提升为 EXTERNAL。
 
-    verdict: AdjudicationVerdict
+    这样审核触发条件与冻结事实（PreparedCall.effect）一致，不会因 MCP 目录 effect 标成
+    READ 而漏审执行类调用。
+    """
+    if call.tool_name.startswith("mcp::") and definition.retry_safety != ToolRetrySafety.READ_ONLY:
+        return ToolEffect.EXTERNAL
+    return definition.effect
 
-    def __str__(self) -> str:  # pragma: no cover - 诊断用
-        return f"adjudication requires human review: {self.verdict.reason}"
+
+def _should_adjudicate(call: PreparedToolCall, definition: ToolDefinition | None) -> bool:
+    if definition is None:
+        return False
+    if definition.retry_safety == ToolRetrySafety.READ_ONLY:
+        return False
+    return _effective_effect(call, definition) == ToolEffect.EXTERNAL
 
 
-def _build_request(call: PreparedToolCall, ref: str) -> AdjudicationRequest:
-    """从已冻结的 PreparedToolCall 组装送审请求（command_text 即最终下发串）。"""
-    del ref
+def _call_source(call: PreparedToolCall) -> str:
+    """命令来源：execute/MCP 等执行类统一按 PLATFORM；skill 目标标注 SKILL。"""
+    if call.tool_name == "execute" and call.arguments.get("target") == "skill":
+        return "SKILL"
+    return "PLATFORM"
+
+
+def _build_request(call: PreparedToolCall, definition: ToolDefinition | None) -> AdjudicationRequest:
+    """从已冻结的 PreparedToolCall 组装送审请求（command_text 即最终下发串）。
+
+    `definition` 为 None（退化单测模式）时 effect 按 EXTERNAL 送审。
+    """
     command_text = call.arguments.get("command")
     if not isinstance(command_text, str):
         command_text = ""
+    effect = _effective_effect(call, definition) if definition is not None else ToolEffect.EXTERNAL
     return AdjudicationRequest(
         command_id=call.call_id,
         command_text=command_text,
         tool_name=call.tool_name,
-        source="PLATFORM",
-        effect="EXTERNAL",
+        source=_call_source(call),
+        effect=str(effect),
     )
 
 
 @dataclass(slots=True)
 class AdjudicationPolicy:
-    """把审核裁决叠加到原工具策略之上。
+    """把审核裁决叠加到原工具策略之上（唯一卡点）。
 
-    - `base_policy`：原有同步策略（如 `_frozen_tool_policy`），先跑；拒绝即拒绝。
-    - `backend`：审核后端；`None` 视为不可用。
+    - `base_policy`：原有同步策略（`_frozen_tool_policy`），先跑；拒绝即拒绝。
+    - `backend`：审核后端；`None` 视为不可用（fail-closed）。
     - `adjudicator_ref`：写入契约 `raw_ref` 的后端标识（不含密钥）。
+    - `resolve_definition`：按名解析工具定义以判定触发条件；`None` 时退化为"全部审核"
+      （TASK-001 行为，便于单测构造）。
     """
 
     base_policy: ToolPolicy | None
     backend: AdjudicationBackend | None
     adjudicator_ref: str
+    resolve_definition: ResolveDefinition | None = field(default=None)
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
         if self.base_policy is not None:
@@ -67,30 +91,34 @@ class AdjudicationPolicy:
                 base = await base  # type: ignore[misc]
             if not base.allowed:
                 return base
-        return await self._adjudicate(call)
+        definition = self._definition(call)
+        if not self._triggered(call, definition):
+            return ToolPolicyDecision(True)
+        return await self._adjudicate(call, definition)
 
-    async def _adjudicate(self, call: PreparedToolCall) -> ToolPolicyDecision:
+    def _definition(self, call: PreparedToolCall) -> ToolDefinition | None:
+        if self.resolve_definition is None:
+            return None
+        return self.resolve_definition(call.tool_name)
+
+    def _triggered(self, call: PreparedToolCall, definition: ToolDefinition | None) -> bool:
+        # 无 resolve_definition（单测/退化）→ 一律审核；否则按定义判定。
+        if self.resolve_definition is None:
+            return True
+        return _should_adjudicate(call, definition)
+
+    async def _adjudicate(
+        self, call: PreparedToolCall, definition: ToolDefinition | None
+    ) -> ToolPolicyDecision:
         if self.backend is None:
             return ToolPolicyDecision(
                 False, "command adjudicator unavailable", COMMAND_ADJUDICATOR_UNAVAILABLE
             )
-        request = _build_request(call, self.adjudicator_ref)
+        request = _build_request(call, definition)
         try:
             verdict = await self.backend.adjudicate(request)
         except Exception:  # noqa: BLE001 - 后端异常一律兜底为不可用，不抛到 handler 层
             verdict = AdjudicationVerdict(
                 "unavailable", "command adjudicator error", self.adjudicator_ref
             )
-        return self._map(verdict)
-
-    @staticmethod
-    def _map(verdict: AdjudicationVerdict) -> ToolPolicyDecision:
-        if verdict.decision == "allow":
-            return ToolPolicyDecision(True)
-        if verdict.decision == "block":
-            return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED)
-        if verdict.decision == "review":
-            raise ReviewSignal(verdict)
-        return ToolPolicyDecision(
-            False, verdict.reason or "command adjudicator unavailable", COMMAND_ADJUDICATOR_UNAVAILABLE
-        )
+        return map_verdict(verdict)

@@ -8,6 +8,7 @@ from .contracts import (
     AdjudicationVerdict,
     unavailable_verdict,
 )
+from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
 from .mcp_backend import (
     COMMAND_ADJUDICATOR,
     McpAdjudicationBackend,
@@ -15,19 +16,13 @@ from .mcp_backend import (
     ResolvedAdjudicator,
     find_role,
 )
-from .policy import (
-    COMMAND_ADJUDICATOR_UNAVAILABLE,
-    COMMAND_BLOCKED,
-    COMMAND_REVIEW_REQUIRED,
-    AdjudicationPolicy,
-    ReviewSignal,
-)
+from .policy import AdjudicationPolicy
+from .signal import ReviewSignal
 
 __all__ = [
     "COMMAND_ADJUDICATOR",
     "COMMAND_ADJUDICATOR_UNAVAILABLE",
     "COMMAND_BLOCKED",
-    "COMMAND_REVIEW_REQUIRED",
     "DECISIONS",
     "AdjudicationBackend",
     "AdjudicationDecision",
@@ -40,5 +35,6 @@ __all__ = [
     "ReviewSignal",
     "build_backend",
     "find_role",
+    "map_verdict",
     "unavailable_verdict",
 ]

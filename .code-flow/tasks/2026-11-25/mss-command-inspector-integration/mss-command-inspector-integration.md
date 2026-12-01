@@ -182,7 +182,7 @@
   - freeze PASS exit=0
 ## TASK-004: 唯一卡点：AdjudicationPolicy 与判定映射
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-003
 - **Source**: mss-command-inspector-integration.backend.design.md#3.2.1, #3.2.3, #3.4.2, #3.5.1
 - **Scenarios**: S-01, S-03, B-01, B-03
@@ -196,9 +196,9 @@
 
 ```json
 [
-  {"id":"trigger","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_policy_trigger.py","-q"],"timeout":180,"parallel":false},
-  {"id":"mapping","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_mapping.py","-q"],"timeout":180,"parallel":false},
-  {"id":"mcp_allow_fix","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_mcp_allow_fix.py","-q"],"timeout":180,"parallel":false}
+  {"id":"trigger","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_policy_trigger.py","-q"],"timeout":180,"parallel":false},
+  {"id":"mapping","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_mapping.py","-q"],"timeout":180,"parallel":false},
+  {"id":"mcp_allow_fix","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_policy_trigger.py","-q","-k","pipeline"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -208,10 +208,10 @@
 
 ### Checklist
 
-- [ ] AdjudicationPolicy 叠加原 policy、触发条件正确
-- [ ] EXECUTE_TOOL 三 target 都被覆盖、只读不审
-- [ ] 修正 MCP 硬编码 ALLOW
-- [ ] mapping allow/block/review/unavailable、block 回 reason
+- [x] AdjudicationPolicy 叠加原 policy、触发条件正确
+- [x] EXECUTE_TOOL 三 target 都被覆盖、只读不审
+- [x] 修正 MCP 硬编码 ALLOW
+- [x] mapping allow/block/review/unavailable、block 回 reason
 
 ### Spec Delta
 
@@ -223,7 +223,14 @@
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T12:44:35.506Z] started tests=ac71fa4ba9a0
 
+### Verification
+
+- 2026-12-01T12:45:07.085Z PASS commands=3/3 executed=3 deduped=0 elapsed=30302ms tests=ac71fa4ba9a0 head=8deee48b460d dirty=1
+  - trigger PASS exit=0
+  - mapping PASS exit=0
+  - mcp_allow_fix PASS exit=0
 ## TASK-005: review 重放机制：PENDING_REVIEW 与批准冻结重放
 
 - **Status**: draft
