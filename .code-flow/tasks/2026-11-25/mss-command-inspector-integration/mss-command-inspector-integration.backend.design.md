@@ -290,7 +290,11 @@ graph LR
 - **最小接入**：`verdict_paths` 只需配 `decision`（可选再配 `reason`）；审核工具只回一个 `allow/block/review[/unavailable]` 就能接入。解析不到 `decision` → 视为 `unavailable` → 走 `on_unavailable`。
 - **附加信息归审核工具自己管**：分数、命中规则、findings、trace 等一概不进 fluxion 契约、不进 fluxion 审计字段；审核工具要在自己侧记录/呈现就自己负责。fluxion 侧不承接、不透传。
 - 后端类型进入审计 `adjudicator_ref`：`mcp:<server_key>@<revision>`，预留 `core:<pkg>@<ver>` / `so:<path>@<hash>`。
-- **换后端零改动验收**：用 fake `CoreAdjudicationBackend`（进程内返回固定裁决）替换 MCP 实现，policy/卡片/审计代码不变即可跑通（对应 PRD FEAT-02 验收）。
+- **换后端零改动验收（扩展性，FEAT-02/NFR-COMPAT-01）**：不能只"换一种 MCP"，必须验证**形态无关**。提供**两个形态迥异的测试桩** + 真实 MCP 实现，共三种形态跑同一用例集：
+  - `CoreAdjudicationBackend`：进程内函数形态（模拟内建 core 包）；
+  - `SoLikeAdjudicationBackend`：外部进程形态（`subprocess` 调脚本，stdin/stdout JSON 往返，模拟 so/cgo/命令行后端）；
+  - `McpAdjudicationBackend`（TASK-003）：网络 MCP 形态。
+  契约测试对三形态驱动相同用例（allow/block/review/unavailable + 异常→unavailable），断言 `AdjudicationPolicy` 行为、`AdjudicationVerdict` 字段、审计产出**逐项一致**。**边界**：桩只证明"接口可插拔、形态无关"，真实内建 core/so 审核实现属 PRD 非范围（仅预留接口与 `adjudicator_ref` 的 `core:`/`so:` 形态）。
 
 #### 以 cmdinspect 为"第一个实现"的取舍（**不以其字段为设计基准**）
 
