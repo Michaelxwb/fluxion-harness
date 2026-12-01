@@ -335,7 +335,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
   - serial PASS exit=0
 ## TASK-007: 审核开关与降级策略
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: mss-command-inspector-integration.backend.design.md#3.2.5, #3.3.3, #4.2
 - **Scenarios**: S-05, E-01, E-08
@@ -349,8 +349,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ```json
 [
-  {"id":"freeze","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_settings_freeze.py","-q"],"timeout":180,"parallel":false},
-  {"id":"degrade","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_degrade_matrix.py","-q"],"timeout":180,"parallel":false}
+  {"id":"freeze","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_settings_freeze.py","-q"],"timeout":180,"parallel":false},
+  {"id":"degrade","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_degrade_matrix.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -360,10 +360,10 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [ ] mode/on_unavailable 解析 + 默认最严
-- [ ] 随快照冻结、只影响新 Run、变更落审计
-- [ ] 3x3 降级矩阵、FAIL_OPEN/OBSERVE 高危审计
-- [ ] 部署级总开关 no-op
+- [x] mode/on_unavailable 解析 + 默认最严
+- [x] 随快照冻结、只影响新 Run、变更落审计
+- [x] 3x3 降级矩阵、FAIL_OPEN/OBSERVE 高危审计
+- [x] 部署级总开关 no-op
 
 ### Spec Delta
 
@@ -377,7 +377,13 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T13:07:31.283Z] started tests=94d4a2bfe6a1
 
+### Verification
+
+- 2026-12-01T13:07:50.137Z PASS commands=2/2 executed=2 deduped=0 elapsed=17825ms tests=94d4a2bfe6a1 head=00d9972323a0 dirty=1
+  - freeze PASS exit=0
+  - degrade PASS exit=0
 ## TASK-008: 审核审计
 
 - **Status**: draft

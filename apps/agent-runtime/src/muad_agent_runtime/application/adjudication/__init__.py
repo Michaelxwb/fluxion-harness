@@ -24,6 +24,14 @@ from .mcp_backend import (
 )
 from .policy import AdjudicationPolicy
 from .replay import approved_call_ids, rejected_call_ids
+from .settings import (
+    AdjudicationAction,
+    AdjudicationMode,
+    AdjudicationSettings,
+    BackendOutcome,
+    OnUnavailable,
+    settle,
+)
 from .signal import ReviewSignal
 
 __all__ = [
@@ -33,13 +41,18 @@ __all__ = [
     "COMMAND_ADJUDICATOR_UNAVAILABLE",
     "COMMAND_BLOCKED",
     "DECISIONS",
+    "AdjudicationAction",
     "AdjudicationBackend",
     "AdjudicationDecision",
+    "AdjudicationMode",
     "AdjudicationPolicy",
     "AdjudicationRequest",
+    "AdjudicationSettings",
     "AdjudicationVerdict",
+    "BackendOutcome",
     "McpAdjudicationBackend",
     "McpCapability",
+    "OnUnavailable",
     "ResolvedAdjudicator",
     "ReviewSignal",
     "approved_call_ids",
@@ -49,5 +62,6 @@ __all__ = [
     "map_verdict",
     "normalize_decision",
     "rejected_call_ids",
+    "settle",
     "unavailable_verdict",
 ]

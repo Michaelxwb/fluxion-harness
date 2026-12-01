@@ -16,9 +16,15 @@ from muad_contracts.tool_runtime import ToolRetrySafety
 
 from .backend import AdjudicationBackend
 from .contracts import AdjudicationRequest, AdjudicationVerdict
-from .mapping import map_verdict
-
-COMMAND_ADJUDICATOR_UNAVAILABLE = "COMMAND_ADJUDICATOR_UNAVAILABLE"
+from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
+from .settings import (
+    AdjudicationAction,
+    AdjudicationMode,
+    AdjudicationSettings,
+    BackendOutcome,
+    settle,
+)
+from .signal import ReviewSignal
 
 #: 解析工具定义（按 registry 名）。未注册返回 None（不审，交给 gate/base policy）。
 ResolveDefinition = Callable[[str], ToolDefinition | None]
@@ -85,6 +91,8 @@ class AdjudicationPolicy:
     resolve_definition: ResolveDefinition | None = field(default=None)
     #: 已人工批准重放的命令 id（`tool_call_id`）：跳过审核，按冻结参数原样执行（design §3.2.4）。
     approved_reviews: frozenset[str] = field(default_factory=frozenset)
+    #: 审核开关与降级矩阵（随 Run 快照冻结，TASK-007）。
+    settings: AdjudicationSettings = field(default_factory=AdjudicationSettings)
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
         if call.call_id in self.approved_reviews:
@@ -102,6 +110,9 @@ class AdjudicationPolicy:
                 base = await base  # type: ignore[misc]
             if not base.allowed:
                 return base
+        if not self.settings.enabled or self.settings.mode is AdjudicationMode.OFF:
+            # 部署级关闭 / OFF：不审核直接执行（未审核标记由审计落，TASK-008）。
+            return ToolPolicyDecision(True)
         definition = self._definition(call)
         if not self._triggered(call, definition):
             return ToolPolicyDecision(True)
@@ -121,19 +132,41 @@ class AdjudicationPolicy:
     async def _adjudicate(
         self, call: PreparedToolCall, definition: ToolDefinition | None
     ) -> ToolPolicyDecision:
-        if self.backend is None:
-            return ToolPolicyDecision(
-                False, "command adjudicator unavailable", COMMAND_ADJUDICATOR_UNAVAILABLE
-            )
         request = _build_request(call, definition)
-        try:
-            verdict = await self.backend.adjudicate(request)
-        except Exception:  # noqa: BLE001 - 后端异常一律兜底为不可用，不抛到 handler 层
-            verdict = AdjudicationVerdict(
-                "unavailable", "command adjudicator error", self.adjudicator_ref
+        if self.backend is None:
+            outcome = BackendOutcome.UNAVAILABLE
+            verdict = AdjudicationVerdict("unavailable", "command adjudicator unavailable", self.adjudicator_ref)
+        else:
+            try:
+                verdict = await self.backend.adjudicate(request)
+            except Exception:  # noqa: BLE001 - 后端异常一律兜底为不可用，不抛到 handler 层
+                verdict = AdjudicationVerdict(
+                    "unavailable", "command adjudicator error", self.adjudicator_ref
+                )
+            outcome = BackendOutcome(verdict.decision)
+        return self._apply(settle(self.settings, outcome), verdict, request)
+
+    @staticmethod
+    def _apply(
+        action: AdjudicationAction,
+        verdict: AdjudicationVerdict,
+        request: AdjudicationRequest,
+    ) -> ToolPolicyDecision:
+        if action is AdjudicationAction.EXECUTE:
+            return ToolPolicyDecision(True)
+        if action is AdjudicationAction.EXECUTE_UNREVIEWED:
+            # 放行但"未审核"（OFF/OBSERVE/FAIL_OPEN）：审计/告警由 TASK-008 落。
+            return ToolPolicyDecision(True)
+        if action is AdjudicationAction.BLOCK:
+            return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED)
+        if action is AdjudicationAction.REVIEW:
+            raise ReviewSignal(
+                verdict,
+                command_id=request.command_id,
+                final_command_text=request.command_text,
             )
-        return map_verdict(
-            verdict,
-            command_id=request.command_id,
-            final_command_text=request.command_text,
+        return ToolPolicyDecision(
+            False,
+            verdict.reason or "command adjudicator unavailable",
+            COMMAND_ADJUDICATOR_UNAVAILABLE,
         )

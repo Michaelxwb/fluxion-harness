@@ -157,6 +157,7 @@ from .human_question import HumanQuestion
 from .adjudication import (
     COMMAND_ADJUDICATOR,
     AdjudicationPolicy,
+    AdjudicationSettings,
     McpAdjudicationBackend,
     find_role,
 )
@@ -338,6 +339,8 @@ class ExecutorRequest:
     run_context: ExecutorRunContext | None = None
     #: 本次 Run **冻结**的压缩配置（来自 `policy_json`）；None = 不压缩。
     compaction: CompactionSettings | None = None
+    #: 本次 Run **冻结**的审核开关与降级矩阵（来自 `policy_json`）；None = 默认 ENFORCE+FAIL_CLOSED。
+    adjudication: AdjudicationSettings | None = None
     #: 摘要模型（`compaction.summary.model_ref` 解析后的那条模型定义 + API-09 实时凭据）。None =
     #: 摘要层本轮不跑；**没有"退回主模型"这个分支**（ADR-06）。
     summary_model: ResolvedModel | None = None
@@ -2639,6 +2642,7 @@ def _adjudication_policy(
         backend=backend,
         adjudicator_ref=backend.adjudicator_ref,
         resolve_definition=resolve_definition,
+        settings=request.adjudication or AdjudicationSettings(),
     )
 
 
