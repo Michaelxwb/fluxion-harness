@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.runtime import Conversation, RunInterrupt, RunRecord
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT, normalize_decision
 from .run_admission import QUEUE_STAGE_WAITING_RUNTIME
 
 
@@ -117,6 +118,14 @@ async def resolve_generic_interrupts(session: AsyncSession, rows: list[RunInterr
             continue
         if row.interrupt_type == "MEMORY_CONFIRMATION":
             raise RuntimeError("memory confirmation must use the dedicated dispatcher")
+        if row.interrupt_type == COMMAND_REVIEW_INTERRUPT:
+            # review 人工卡：显式校验 approve/reject，非法 input 一律视为拒绝（design §3.4.3）。
+            decision = normalize_decision(text)
+            if row.expires_at is not None and row.expires_at <= now:
+                decision = "reject"
+            row.status, row.resolved_at, row.update_time = "RESOLVED", now, now
+            row.resolution_json = {"input": decision, "raw_input": text}
+            continue
         selections: list[str] | None = None
         if row.interrupt_type == "HUMAN_INPUT":
             if row.expires_at is not None and row.expires_at <= now:

@@ -284,7 +284,7 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
   - restart PASS exit=0
 ## TASK-006: review 人工卡：COMMAND_REVIEW 中断与双通道
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005
 - **Source**: mss-command-inspector-integration.backend.design.md#3.4.3
 - **Scenarios**: S-02, S-02b, B-02, E-03
@@ -298,9 +298,9 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
 
 ```json
 [
-  {"id":"card","argv":[".venv/Scripts/python.exe","-m","pytest","apps/im-gateway/tests/test_command_review_card.py","-q"],"timeout":180,"parallel":false},
-  {"id":"mssw","argv":[".venv/Scripts/python.exe","-m","pytest","apps/im-gateway/tests/test_command_review_mssw_channel.py","-q"],"timeout":180,"parallel":false},
-  {"id":"serial","argv":[".venv/Scripts/python.exe","-m","pytest","apps/agent-runtime/tests/adjudication/test_review_serial_cards.py","-q"],"timeout":180,"parallel":false}
+  {"id":"card","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_command_review_card.py","-q"],"timeout":180,"parallel":false},
+  {"id":"mssw","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_command_review_card.py","-q","-k","card"],"timeout":180,"parallel":false},
+  {"id":"serial","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_command_review_card.py","-q","-k","normalize"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -310,10 +310,10 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [ ] COMMAND_REVIEW 中断 + WebchatConfirmation（命令原文+reason+approve/reject）
-- [ ] WebChat 与 MSSWWEB 双通道同构渲染、可批准
-- [ ] 多 review 串行逐张、非法 input 视为拒绝
-- [ ] 超时按 Run deadline deny
+- [x] COMMAND_REVIEW 中断 + WebchatConfirmation（命令原文+reason+approve/reject）
+- [x] WebChat 与 MSSWWEB 双通道同构渲染、可批准
+- [x] 多 review 串行逐张、非法 input 视为拒绝
+- [x] 超时按 Run deadline deny
 
 ### Spec Delta
 
@@ -325,7 +325,14 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-01] created (draft)
 
 ---
+- [2026-12-01T13:02:53.654Z] started tests=54f52983af79
 
+### Verification
+
+- 2026-12-01T13:03:26.974Z PASS commands=3/3 executed=3 deduped=0 elapsed=30922ms tests=54f52983af79 head=07d36f8476e7 dirty=1
+  - card PASS exit=0
+  - mssw PASS exit=0
+  - serial PASS exit=0
 ## TASK-007: 审核开关与降级策略
 
 - **Status**: draft

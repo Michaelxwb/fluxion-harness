@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.runtime import CanonicalEvent, RunInterrupt, RunRecord
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT, command_review_confirmation
 from .async_tools.continuation_service import ExecutionIdentity, _write_checkpoint
 from .checkpoint import _notify_waiting_confirmation
 from .execution_status import project_execution_status
@@ -114,6 +115,9 @@ class HumanQuestion:
         if self._memory is not None and self._memory.suspend_request is not None:
             await self._memory.suspend(progress)
             return
+        if progress.pending_reviews:
+            await self._suspend_command_review(progress)
+            return
         request = self._question
         if request is None:
             raise RuntimeError("question was not staged")
@@ -204,6 +208,82 @@ class HumanQuestion:
             )
             await _notify_waiting_confirmation(
                 session, run=run, interrupt_id=request.interrupt_id, event_id=event_id
+            )
+
+
+    async def _suspend_command_review(self, progress: RunnerCheckpoint) -> None:
+        """审核待确认挂起：串行逐张弹 COMMAND_REVIEW 卡（批准/拒绝），不聚合命令内容。"""
+        review = progress.pending_reviews[0]
+        frozen = review.get("frozen_args")
+        command_text = (
+            str(frozen.get("command", "")) if isinstance(frozen, Mapping) else ""
+        )
+        reason = str(review.get("reason", ""))
+        interrupt_id = uuid4()
+        async with self._factory.begin() as session:
+            run, saved, now = await locked_confirmation_execution(session, self._identity)
+            progress_row = await _write_checkpoint(session, run, saved, progress, now)
+            options = [{"id": APP, "name": "批准"} for APP in ("approve",)] + [
+                {"id": "reject", "name": "拒绝"}
+            ]
+            session.add(
+                RunInterrupt(
+                    id=interrupt_id,
+                    tenant_id=run.tenant_id,
+                    run_id=run.id,
+                    conversation_id=run.conversation_id,
+                    interrupt_type=COMMAND_REVIEW_INTERRUPT,
+                    prompt_text=command_text,
+                    status="WAITING",
+                    options_json=options,
+                    proposal_json={"command": command_text, "reason": reason},
+                    expires_at=run.deadline_at,
+                )
+            )
+            run.status, run.lease_owner, run.lease_until, run.update_time = (
+                RunStatus.WAITING_INPUT,
+                None,
+                None,
+                now,
+            )
+            writer = EventWriter(session)
+            event_id = uuid4()
+            expires_at = run.deadline_at
+            card = command_review_confirmation(
+                submission_id=str(interrupt_id),
+                source_event_id=str(interrupt_id),
+                command_text=command_text,
+                reason=reason,
+                expires_at=expires_at,
+            )
+            payload: dict[str, Any] = {
+                "text_prompt": card["prompt"],
+                "prompt": card["prompt"],
+                "options": [item["label"] for item in options],
+                "confirmation": card,
+            }
+            event_type, stream_type = "INTERRUPT_REQUIRED", "interrupt.required"
+            if expires_at is None:
+                payload = {"text": card["prompt"], "reply_generation": 0}
+                event_type, stream_type = "ASSISTANT_MESSAGE", "message.snapshot"
+            progress_row.context_upto_seq = await writer.append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                submission_id=self._submission,
+                event_type=event_type,
+                payload=payload,
+                event_id=event_id,
+                stream_type=stream_type,
+            )
+            await writer.append_run_stage(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                status=project_execution_status(run),
+            )
+            await _notify_waiting_confirmation(
+                session, run=run, interrupt_id=interrupt_id, event_id=event_id
             )
 
 
