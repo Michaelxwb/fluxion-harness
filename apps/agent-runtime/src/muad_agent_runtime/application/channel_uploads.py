@@ -126,7 +126,10 @@ def validate_upload_metadata(
     if size <= 0:
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     if size > limits.upload_max_bytes:
-        raise AppError(ErrorCode.ATTACHMENT_TOO_LARGE)
+        raise AppError(
+            ErrorCode.ATTACHMENT_TOO_LARGE,
+            message_args={"limit": limits.upload_max_bytes},
+        )
 
 
 def run_artifact_storage_key(*, run_id: uuid.UUID, upload_id: uuid.UUID) -> str:
@@ -294,7 +297,10 @@ async def resolve_message_uploads(
     if len(set(upload_ids)) != len(upload_ids):
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     if len(upload_ids) > limits.upload_max_per_message:
-        raise AppError(ErrorCode.ATTACHMENT_COUNT_EXCEEDED)
+        raise AppError(
+            ErrorCode.ATTACHMENT_COUNT_EXCEEDED,
+            message_args={"limit": limits.upload_max_per_message},
+        )
     now = await database_now(session)
     uploads: list[ChannelUpload] = []
     for upload_id in upload_ids:

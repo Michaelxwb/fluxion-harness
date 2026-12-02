@@ -3,7 +3,8 @@
 **四类数据各有自己的保留策略**，共用一条清理边界（每次清理开始时取一次平台设置）：
 
 - **流增量重放数据**（`webchat.stream_replay_retention_hours`）：候选是 `stream_type IS NOT NULL`
-  且超期的 canonical 行；**保护**活跃 Run 的重放数据与在飞 job 输入边界内的事件。
+  且超期的 canonical 行（**排除权威发布事实**，见下）；**保护**活跃 Run 的重放数据与在飞 job
+  输入边界内的事件。
 - **可见聊天历史**（`webchat.history_retention_days`，**0 = 不按时间删除**）：候选是被**最新摘要
   覆盖**的旧 `USER_MESSAGE`/`ASSISTANT_MESSAGE`；**保护**唯一摘要、摘要之后的重建必需事件、
   活跃 Run/job 引用。
@@ -23,6 +24,10 @@
   的 `through_seq` 覆盖的事件/消息是它的输入 ⇒ 不删。
 - **唯一上下文来源**：模型摘要（`CONTEXT_SUMMARY`）是压缩后重建的权威前缀，**永不进入候选**；
   只有被最新摘要 `covers_up_to_seq` 覆盖的旧可见消息才不是唯一来源，才可回收。
+- **权威发布事实**：`ARTIFACT_CREATED`（`stream_type = "artifact.created"`）虽带 `stream_type`，
+  却是历史读取渲染附件的**唯一来源**（`publication.py`："实时投影与历史读取都读这一份"），
+  与摘要同属权威历史，**永不进入流增量候选**——否则附件发布行被当过期重放数据回收后，
+  历史里那条消息只剩正文、附件凭空消失。
 - **孤儿宽限**：暂存文件的 `st_mtime` 在宽限期内视为"写入仍在进行"⇒ 本轮不动（与 Console
   产物清理同一口径：宽限期看文件、保留期看行）。
 
@@ -79,6 +84,10 @@ RETENTION_BATCH_SIZE = 200
 STAGING_GRACE_SECONDS = 3600.0
 #: 可见消息事件词表（历史保留的唯一候选类；摘要与流增量都不在其中）。
 VISIBLE_MESSAGE_EVENT_TYPES: tuple[str, ...] = ("USER_MESSAGE", "ASSISTANT_MESSAGE")
+#: 带 `stream_type` 却同时是**权威历史事实**的事件：发布事件是历史读取渲染附件的唯一来源
+#: （`publication.py` 的"发布事实唯一"），不是可再生的流增量，流增量清理**永不触碰**它们。
+#: 否则附件发布行会被当作过期的重放数据软删，历史里那条消息就只剩正文、附件凭空消失。
+PUBLISHED_FACT_EVENT_TYPES: tuple[str, ...] = ("ARTIFACT_CREATED",)
 #: 非终态 Run 状态：它们的重放数据与可见历史都还"被引用"。
 ACTIVE_RUN_STATUSES: tuple[str, ...] = ("CREATED", "RUNNING", "WAITING_TOOL", "WAITING_INPUT")
 #: 未结束的记忆提炼 job 状态：其输入边界（`through_seq`）内的事件/消息不得先淘汰。
@@ -283,7 +292,9 @@ async def cleanup_stream_replay(
 ) -> int:
     """回收保留期外的**流增量重放数据**（`stream_type IS NOT NULL` 的 canonical 行）。
 
-    候选只含流事件：可见消息（`stream_type IS NULL`）与模型摘要走各自策略，这里永不触碰。
+    候选只含流事件：可见消息（`stream_type IS NULL`）、模型摘要与**权威发布事实**
+    （`PUBLISHED_FACT_EVENT_TYPES`，如 `ARTIFACT_CREATED`——历史读取渲染附件的唯一来源）
+    走各自策略，这里永不触碰。
     活跃 Run 的重放数据必须保留到有安全快照/终态可接管；未结束 job 的输入边界内事件同样保留。
     行锁 + `SKIP LOCKED` 让并发清理者各自前进；软删让 seq 水位与唯一约束都不回退。
     """
@@ -296,6 +307,7 @@ async def cleanup_stream_replay(
             .where(
                 CanonicalEvent.is_deleted.is_(False),
                 CanonicalEvent.stream_type.is_not(None),
+                CanonicalEvent.event_type.not_in(PUBLISHED_FACT_EVENT_TYPES),
                 CanonicalEvent.create_time < cutoff,
                 *_tenant_scope(CanonicalEvent.tenant_id, tenant_id),
                 ~_active_run_reference().exists(),

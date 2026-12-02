@@ -47,6 +47,10 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
+from muad_agent_runtime.application.attachments.publication import (
+    PUBLISH_EVENT_TYPE,
+    PUBLISH_STREAM_TYPE,
+)
 from muad_agent_runtime.application.channel_delivery import (
     ChannelDeliveryService,
     DeliveryPolicy,
@@ -624,6 +628,54 @@ async def test_b269_stream_replay_cleanup_keeps_active_runs_and_inflight_job_inp
         assert rows[summary_seq][2] is False, "模型唯一摘要永远不是流增量清理的候选"
         active_rows = await _event_rows(session, c2)
         assert active_rows[active_seq][2] is False, "活跃 Run 的重放数据必须先保留"
+
+
+async def test_b269_stream_replay_cleanup_never_removes_published_attachment_facts(
+    retention_ctx: RetentionContext,
+) -> None:
+    """发布事件（`ARTIFACT_CREATED`）虽带 `stream_type`，却是历史渲染附件的唯一来源。
+
+    回归：它曾随流增量按 `stream_replay_retention_hours` 被软删，导致历史里那条助手消息
+    只剩正文、附件凭空消失（重新登录后看不到附件）。发布事实与摘要同属权威历史，永不进入
+    流增量候选；同一会话里一条真正的旧流增量（`ASSISTANT_DELTA`）仍可正常回收。
+    """
+    tenant = retention_ctx.tenant
+    async with get_session_factory()() as session:
+        conv = await _seed_conversation(session, tenant)
+        terminal = await _seed_run(session, tenant, conv, status=RunStatus.COMPLETED)
+        artifact_id = uuid.uuid4()
+        published_seq = await _append_event(
+            session,
+            tenant,
+            conv,
+            terminal,
+            event_type=PUBLISH_EVENT_TYPE,
+            stream_type=PUBLISH_STREAM_TYPE,
+            payload={"id": str(artifact_id), "name": "报告.pdf", "size": 12},
+        )
+        delta_seq = await _append_event(
+            session,
+            tenant,
+            conv,
+            terminal,
+            event_type="ASSISTANT_DELTA",
+            stream_type="message.delta",
+            payload={"delta": "可回收的老增量"},
+        )
+        await session.commit()
+
+    async with get_session_factory()() as session:
+        removed = await cleanup_stream_replay(
+            session, policy=_policy(), tenant_id=tenant.tenant_id
+        )
+        await session.commit()
+
+    assert removed == 1, "只有真正的旧流增量可回收，发布事实必须保留"
+    async with get_session_factory()() as session:
+        rows = await _event_rows(session, conv)
+        assert rows[published_seq][2] is False, "发布事件是历史附件的唯一来源，永不被流增量清理回收"
+        assert rows[published_seq][0] == PUBLISH_EVENT_TYPE
+        assert rows[delta_seq][2] is True, "同一会话的老流增量仍按保留期回收"
 
 
 async def test_b269_history_cleanup_never_deletes_the_only_context_source(

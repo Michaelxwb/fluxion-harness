@@ -228,6 +228,19 @@ def tool_event_outcome(outcome: ExecutionOutcome) -> ToolEventOutcome:
     )
 
 
+def strip_nul(text: str) -> str:
+    """去掉 NUL 字节（``\\x00``）——PostgreSQL 的 text/jsonb 列不接受它。
+
+    这是落库前必须做的清洗：``/proc/*/cmdline``、``/proc/*/environ``、``/dev/shm/*``
+    与二进制文件等输出天然带 ``\\x00``，原样写入 ``runtime.tool_call_audit`` 会抛
+    ``CharacterNotInRepertoireError: invalid byte sequence ... 0x00`` 并让整个 Run 失败
+    （见 docs/bugs/2026-11-27-run-common-internal-error-nul-audit.md）。
+
+    只清 ``\\x00``：换行/制表等控制字符在预览里有信息量，PostgreSQL 文本列唯一硬性拒绝的是 NUL。
+    """
+    return text.replace("\x00", "")
+
+
 def bounded_preview(
     text: str,
     *,
@@ -236,7 +249,7 @@ def bounded_preview(
     """头尾保留的脱敏预览；截断标记可见，不切断多字节字符。"""
     if limit_bytes <= 0:
         raise ValueError("preview limit must be positive")
-    redacted = redact_text(text).strip()
+    redacted = strip_nul(redact_text(text)).strip()
     data = redacted.encode("utf-8")
     if len(data) <= limit_bytes:
         return redacted

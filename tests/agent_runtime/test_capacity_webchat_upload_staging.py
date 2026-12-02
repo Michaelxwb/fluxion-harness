@@ -389,7 +389,10 @@ async def test_registration_rejects_unsafe_keys_bad_checksum_and_oversize(
     assert (await attempt(kind="VIDEO")).code == ErrorCode.COMMON_VALIDATION_ERROR
     assert (await attempt(media_type="not-a-mime")).code == ErrorCode.COMMON_VALIDATION_ERROR
     assert (await attempt(size=0)).code == ErrorCode.COMMON_VALIDATION_ERROR
-    assert (await attempt(size=len(DOC_BYTES) + 1)).code == ErrorCode.ATTACHMENT_TOO_LARGE
+    too_large = await attempt(size=len(DOC_BYTES) + 1)
+    assert too_large.code == ErrorCode.ATTACHMENT_TOO_LARGE
+    # 文案模板带 {limit}：必须回传单文件上限，否则用户看到未渲染的占位符
+    assert too_large.message_args == {"limit": limits.upload_max_bytes}
 
     # 恰好等于上限是允许的（边界值语义与既有附件门控一致）
     exact = await _register(
@@ -549,6 +552,8 @@ async def test_admission_rejects_expired_count_and_empty_content(
         _resolve(tenant, entry_id=entry, upload_ids=[u.id for u in uploads], limits=limits)
     )
     assert error.code == ErrorCode.ATTACHMENT_COUNT_EXCEEDED
+    # 文案模板带 {limit}：必须回传单条消息附件上限，否则用户看到未渲染的占位符
+    assert error.message_args == {"limit": limits.upload_max_per_message}
 
     # 重复 upload_id 是非法输入（与 API-06 契约一致）
     error = await _rejects(

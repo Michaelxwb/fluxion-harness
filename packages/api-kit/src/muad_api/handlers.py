@@ -40,6 +40,7 @@ def install_exception_handlers(app: FastAPI, catalog: MessageCatalog) -> None:
             code=exc.code,
             data=exc.data,
             message_args=exc.message_args,
+            rendered_message=exc.rendered_message,
         )
         return _json_response(body, spec.http_status)
 
