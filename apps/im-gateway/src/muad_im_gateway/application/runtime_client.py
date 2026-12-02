@@ -41,7 +41,7 @@ from .envelope import (
     decode_json,
     error_code_from_payload,
     error_data_from_payload,
-    message_args_from_payload,
+    rendered_message_from_payload,
     require_data_dict,
 )
 
@@ -316,7 +316,7 @@ class RuntimeClient:
                     payload = await decode_error_payload(response)
                     raise AppError(
                         error_code_from_payload(payload),
-                        message_args=message_args_from_payload(payload),
+                        rendered_message=rendered_message_from_payload(payload),
                     )
                 # 分片文本（非行原子）：解析器自行切行，跨 chunk 的帧不丢
                 async for event in iter_sse_events(response.aiter_text()):
@@ -347,7 +347,7 @@ class RuntimeClient:
                     payload = await decode_error_payload(response)
                     raise AppError(
                         error_code_from_payload(payload),
-                        message_args=message_args_from_payload(payload),
+                        rendered_message=rendered_message_from_payload(payload),
                     )
                 async for event in iter_sse_events(response.aiter_text()):
                     yield event
@@ -395,7 +395,7 @@ class RuntimeClient:
                     raise AppError(
                         code,
                         data=error_data_from_payload(payload),
-                        message_args=message_args_from_payload(payload),
+                        rendered_message=rendered_message_from_payload(payload),
                     )
                 yield iter_sse_events(response.aiter_text())
         except httpx.HTTPError as exc:
@@ -765,7 +765,7 @@ class RuntimeClient:
                     error_payload = await decode_error_payload(response)
                     raise AppError(
                         error_code_from_payload(error_payload),
-                        message_args=message_args_from_payload(error_payload),
+                        rendered_message=rendered_message_from_payload(error_payload),
                     )
                 admission = _admission_from_headers(response.headers)
                 if admission is None:
@@ -802,7 +802,7 @@ class RuntimeClient:
                 "gateway_owner_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},
             )
-            raise AppError(code, message_args=message_args_from_payload(body))
+            raise AppError(code, rendered_message=rendered_message_from_payload(body))
         return require_data_dict(body)
 
     async def _get_internal_json(
@@ -831,7 +831,7 @@ class RuntimeClient:
             raise AppError(
                 error_code_from_payload(body),
                 data=data,
-                message_args=message_args_from_payload(body),
+                rendered_message=rendered_message_from_payload(body),
             )
         return require_data_dict(body)
 
@@ -851,7 +851,7 @@ class RuntimeClient:
                 "gateway_runtime_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},
             )
-            raise AppError(code, message_args=message_args_from_payload(body))
+            raise AppError(code, rendered_message=rendered_message_from_payload(body))
         return require_data_dict(body)
 
     async def _post_internal_json(
@@ -875,7 +875,7 @@ class RuntimeClient:
         if response.status_code >= 400:
             raise AppError(
                 error_code_from_payload(body),
-                message_args=message_args_from_payload(body),
+                rendered_message=rendered_message_from_payload(body),
             )
         return require_data_dict(body)
 
@@ -915,7 +915,7 @@ class RuntimeClient:
         if response.status_code >= 400:
             raise AppError(
                 error_code_from_payload(body),
-                message_args=message_args_from_payload(body),
+                rendered_message=rendered_message_from_payload(body),
             )
         return require_data_dict(body)
 

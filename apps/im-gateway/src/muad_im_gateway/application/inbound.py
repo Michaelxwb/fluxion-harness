@@ -1974,7 +1974,8 @@ class InboundPipeline:
         metrics.inc_counter(RUNTIME_ERRORS_METRIC, 1, {"code": exc.code}, help="Runtime error codes observed")
         metrics.inc_counter(MESSAGE_FAILURES_METRIC, 1, {"reason": exc.code}, help="IM message failures")
         logger.warning("inbound_dependency_error code=%s", exc.code)
-        text = self._catalog.message(exc.code, locale or self._locale, exc.message_args)
+        # 优先用上游已渲染好的文案（转发 Owner 错误时），避免用 code 重渲染含占位符模板丢参。
+        text = exc.rendered_message or self._catalog.message(exc.code, locale or self._locale)
         if reply is None:
             await self._send_text(adapter, route, text)
         else:

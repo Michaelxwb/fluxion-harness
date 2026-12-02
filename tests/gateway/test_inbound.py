@@ -397,12 +397,16 @@ async def test_run_busy_error_envelope_replies_catalog_text(catalog: MessageCata
     assert _sent_texts(adapter) == ["当前会话已有任务执行中，可发送 /stop 停止"]
 
 
-async def test_error_with_message_args_renders_limit_not_placeholder(catalog: MessageCatalog) -> None:
-    """外部平台通道回执必须用错误携带的模板参数渲染，不能把 `{limit}` 原样发给用户。"""
+async def test_error_with_rendered_message_uses_it_not_placeholder(catalog: MessageCatalog) -> None:
+    """外部平台通道回执必须透传上游已渲染好的文案，不能重渲染 `{limit}` 原样发给用户。"""
     console = FakeConsoleClient()
     console.resolve_response = resolved_response()
     runtime = FakeRuntimeClient()
-    runtime.run_error = AppError(ErrorCode.ATTACHMENT_COUNT_EXCEEDED, message_args={"limit": 5})
+    # runtime 转发错误时带的是已渲染 msg（rendered_message），而非裸 code + 参数
+    runtime.run_error = AppError(
+        ErrorCode.ATTACHMENT_COUNT_EXCEEDED,
+        rendered_message="一次最多接收 5 个附件，请分批重新发送；本次未处理",
+    )
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 

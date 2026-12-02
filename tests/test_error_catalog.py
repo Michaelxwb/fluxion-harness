@@ -174,11 +174,8 @@ def test_runner_terminal_codes_are_registered() -> None:
         assert catalog.has(code), f"{code} 必须在消息目录里"
 
 
-def test_build_response_emits_message_args_when_present():
-    """错误响应需带上模板参数，让转发方（im-gateway）用同一目录渲染出一致文案。
-
-    否则 gateway 只取 code 重渲染 `{limit}` 模板时 format 失败，把占位符原样给到用户。
-    """
+def test_build_response_renders_message_args_without_leaking_to_data():
+    """message_args 只用于渲染 msg，绝不下发到 wire（`data` 保持原样、封套 6 字段不变）。"""
     from muad_api.response import build_response
 
     catalog = _catalog()
@@ -189,15 +186,25 @@ def test_build_response_emits_message_args_when_present():
     )
     assert "{limit}" not in body.msg
     assert body.msg == catalog.message("ATTACHMENT_COUNT_EXCEEDED", "zh-CN", {"limit": 5})
-    assert body.message_args == {"limit": 5}
-    assert body.model_dump(mode="json")["message_args"] == {"limit": 5}
+    assert body.data is None
+    assert set(body.model_dump(mode="json")) == {
+        "code", "msg", "data", "trace_id", "request_id", "timestamp",
+    }
 
 
-def test_build_response_omits_message_args_when_absent():
-    """无参数时省略 message_args 字段，保持既有响应体形状不变。"""
+def test_build_response_passes_through_rendered_message():
+    """转发场景：上游已渲染好的文案（rendered_message）原样作为 msg，不再用 code 重渲染。
+
+    这是 im-gateway 转发 runtime 错误时避免 `{limit}` 占位符泄漏的关键路径。
+    """
     from muad_api.response import build_response
 
     catalog = _catalog()
-    body = build_response(catalog, code="COMMON_INTERNAL_ERROR")
-    assert body.message_args is None
-    assert "message_args" not in body.model_dump(mode="json", exclude_none=True)
+    body = build_response(
+        catalog,
+        code="ATTACHMENT_COUNT_EXCEEDED",
+        rendered_message="一次最多接收 5 个附件，请分批重新发送；本次未处理",
+    )
+    assert body.msg == "一次最多接收 5 个附件，请分批重新发送；本次未处理"
+    assert "{limit}" not in body.msg
+    assert body.data is None

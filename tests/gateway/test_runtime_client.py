@@ -83,11 +83,12 @@ async def test_create_run_maps_error_envelope() -> None:
     assert excinfo.value.code == "RUN_BUSY"
 
 
-async def test_create_run_forwards_message_args_from_error_envelope() -> None:
-    """Owner 渲染文案用的模板参数（如 `{limit}`）必须原样透传。
+async def test_create_run_forwards_rendered_message_from_error_envelope() -> None:
+    """Owner 已渲染好的文案（`msg`）必须原样透传为 rendered_message。
 
-    缺了它，gateway 用自己的 catalog 重渲染 `ATTACHMENT_COUNT_EXCEEDED` 时 format 失败，
-    会把 `{limit}` 原样暴露给用户——线上实测的缺陷。
+    缺了它，gateway 用自己 catalog 重渲染 `ATTACHMENT_COUNT_EXCEEDED` 时丢参、format 失败，
+    会把 `{limit}` 原样暴露给用户——线上实测的缺陷。参数本身不下发到 wire（安全约束），
+    `msg` 是唯一既已正确渲染又可安全携带的形态。
     """
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -96,7 +97,6 @@ async def test_create_run_forwards_message_args_from_error_envelope() -> None:
             json={
                 "code": "ATTACHMENT_COUNT_EXCEEDED",
                 "msg": "一次最多接收 5 个附件，请分批重新发送；本次未处理",
-                "message_args": {"limit": 5},
                 "data": None,
             },
         )
@@ -109,7 +109,8 @@ async def test_create_run_forwards_message_args_from_error_envelope() -> None:
     finally:
         await client.aclose()
     assert excinfo.value.code == "ATTACHMENT_COUNT_EXCEEDED"
-    assert excinfo.value.message_args == {"limit": 5}
+    assert excinfo.value.rendered_message == "一次最多接收 5 个附件，请分批重新发送；本次未处理"
+    assert excinfo.value.data is None
 
 
 async def test_create_run_maps_transport_error() -> None:

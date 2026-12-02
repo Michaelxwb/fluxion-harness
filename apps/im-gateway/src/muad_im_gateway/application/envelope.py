@@ -32,16 +32,23 @@ def error_data_from_payload(payload: Any) -> Any:
     return None
 
 
-def message_args_from_payload(payload: Any) -> dict[str, Any] | None:
-    """错误封套的模板参数（如 `{limit}`）：Owner 渲染文案时用的同一组参数，原样带回。
+def rendered_message_from_payload(payload: Any) -> str | None:
+    """错误封套里 Owner 已渲染好的文案（`msg`），供本层直接透传、不再重渲染。
 
-    两个服务共用同一份 catalog（`settings.api_messages_file`），因此 gateway 用这组参数
-    重渲染即可得到与 Owner 完全一致的文案；缺失时返回 None，退回不带参数的既有行为。
+    背景：`build_response` 用 `message_args` 渲染 `msg` 后，参数本身**绝不下发到 wire**
+    （安全约束，b207 护栏守护）；`msg` 是唯一既已正确渲染、又可安全携带的形态。若 gateway
+    只取 code 用自己 catalog 重渲染含 `{limit}` 的模板，就会丢参、把占位符暴露给用户——线上
+    实测的缺陷即由此产生。缺失时返回 None，退回 catalog 现渲染的既有行为。
     """
     if isinstance(payload, dict):
-        args = payload.get("message_args")
-        if isinstance(args, dict) and args:
-            return args
+        error = payload.get("error")
+        if isinstance(error, dict):
+            msg = error.get("msg")
+            if isinstance(msg, str) and msg:
+                return msg
+        msg = payload.get("msg")
+        if isinstance(msg, str) and msg:
+            return msg
     return None
 
 
