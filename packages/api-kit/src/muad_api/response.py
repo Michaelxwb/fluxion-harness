@@ -23,6 +23,11 @@ class ApiResponse[T](BaseModel):
     trace_id: str
     request_id: str
     timestamp: str
+    #: 文案模板参数（如 `{limit}`）。仅在错误码模板带占位符且调用方显式提供时出现，
+    #: 让下游服务（如 im-gateway）转发错误时能用同一份 catalog 渲染出与 Owner 一致的文案，
+    #: 而不是丢掉参数后 format 失败、把 `{limit}` 原样暴露给用户。无参数时省略字段以保持
+    #: 既有响应体形状不变。
+    message_args: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,7 @@ def build_response(
         trace_id=current_trace_id(),
         request_id=current_request_id(),
         timestamp=datetime.now(UTC).isoformat(),
+        message_args=message_args or None,
     )
 
 

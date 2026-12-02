@@ -32,6 +32,19 @@ def error_data_from_payload(payload: Any) -> Any:
     return None
 
 
+def message_args_from_payload(payload: Any) -> dict[str, Any] | None:
+    """错误封套的模板参数（如 `{limit}`）：Owner 渲染文案时用的同一组参数，原样带回。
+
+    两个服务共用同一份 catalog（`settings.api_messages_file`），因此 gateway 用这组参数
+    重渲染即可得到与 Owner 完全一致的文案；缺失时返回 None，退回不带参数的既有行为。
+    """
+    if isinstance(payload, dict):
+        args = payload.get("message_args")
+        if isinstance(args, dict) and args:
+            return args
+    return None
+
+
 async def decode_error_payload(response: httpx.Response) -> Any:
     await response.aread()
     try:
