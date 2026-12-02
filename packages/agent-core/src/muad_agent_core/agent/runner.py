@@ -1133,11 +1133,25 @@ class AgentRunner:
                     or bool(call.write_targets & last_failure.write_targets)
                 )
             )
+            # `unresolved_other` 兜底拦截"有未解决失败时继续做无关 effectful 动作"，
+            # 但只针对**有明确责任方**的失败（`action_owner ∈ {USER, ADMIN, NONE}`，
+            # 例如缺少定时配置=USER、平台拒绝=ADMIN）：这类失败模型无法自行纠正，
+            # 继续做别的写操作没有意义，应停下来交给人处理。
+            #
+            # 反之，模型**可自纠**的失败（`action_owner is None`，如 `SCHEMA_INVALID`
+            # 参数残缺、工具根本没执行）不连坐——模型下一轮补全参数即可继续。否则一条
+            # 空参数的 schema 失败就会把后续合法调用一路 BLOCK 成
+            # `RUN_TOOL_FAILURE_UNRESOLVED`。真正的写重叠仍由上面的 `unknown`
+            # （`unverified_write_sources`）精确判定并拦截，安全语义不打折。
+            owner_owned = (
+                last_failure is not None and last_failure.action_owner is not None
+            )
             unresolved_other = bool(
                 failure_state.failure_pending
                 and effectful
                 and last_failure is not None
                 and not same_operation
+                and owner_owned
             )
             if not blocked and not unknown and not unresolved_other and not host_owned_interaction:
                 return None
