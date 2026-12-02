@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from muad_agent_core.tools import ReviewRequired, ToolPolicyDecision
+from muad_agent_core.tools import ToolPolicyDecision
 
 from .contracts import AdjudicationVerdict
 from .signal import ReviewSignal

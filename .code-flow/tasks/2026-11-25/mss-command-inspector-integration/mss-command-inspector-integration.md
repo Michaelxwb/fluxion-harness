@@ -402,13 +402,16 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 [
   {"id":"write","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_audit_write.py","-q"],"timeout":180,"parallel":false},
   {"id":"hash_assert","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_hash_assert_failclosed.py","-q"],"timeout":180,"parallel":false},
-  {"id":"audit_failure","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_audit_failure_no_block.py","-q"],"timeout":180,"parallel":false}
+  {"id":"audit_failure","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_audit_failure_no_block.py","-q"],"timeout":180,"parallel":false},
+  {"id":"wiring","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_audit_wiring.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
 ### Description
 
 写 tool_call_audit 三列（adjudication_decision/adjudicator_ref 不含 secret/final_command_hash）+ diagnostic_json.adjudication + human_review；审核 MCP 调用写 egress_audit（target_type=MCP、operation=审核工具、business_trace_id=command_id）。审跑一致断言：final_command_hash==sha256(下发文本)，不等 fail-closed+告警。审计写失败打告警/指标不阻断裁决。不承接审核工具附加信息。
+
+接线（2026-12-01 补齐）：`AdjudicationPolicy` 产出的 `ToolPolicyDecision.audit` 携带三列 + adjudication 诊断，经 `ToolExecutionPipeline` 透传至 `ToolExecutionAudit.audit`；runtime `AuditWriter.record_tool_call` 新增 `adjudication_decision/adjudicator_ref/final_command_hash` 三列，由 `adjudication_columns()`/`merge_adjudication_diagnostic()`（`adjudication/audit.py`，纯函数）在 `executor` 的 `record()`/`_flush_audit()` 两处组装。allow/block 两路径均由 `test_audit_wiring.py` 覆盖。
 
 ### Checklist
 

@@ -112,6 +112,11 @@ class RunQueryService:
                     "has_artifact": event.has_artifact,
                     "create_time": format_console_time(event.create_time),
                     **({"egress": event.egress} if event.egress is not None else {}),
+                    **(
+                        {"adjudication": event.adjudication}
+                        if event.adjudication is not None
+                        else {}
+                    ),
                 }
                 for event in events
             ],

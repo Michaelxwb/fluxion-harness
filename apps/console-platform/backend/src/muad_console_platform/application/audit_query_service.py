@@ -127,6 +127,11 @@ def _detail_extras(audit_type: str, extras: dict[str, Any]) -> dict[str, Any]:
             "tool_kind": extras.get("tool_kind"),
             "prepared_args_hash": extras.get("prepared_args_hash"),
             "error_code": extras.get("error_code"),
+            # 命令审核（TASK-008）：审核官裁决、审核官标识、下发命令 hash、审核诊断。
+            "adjudication_decision": extras.get("adjudication_decision"),
+            "adjudicator_ref": extras.get("adjudicator_ref"),
+            "final_command_hash": extras.get("final_command_hash"),
+            "diagnostic_json": extras.get("diagnostic_json"),
         }
     if audit_type == "EGRESS":
         return {

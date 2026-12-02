@@ -58,6 +58,12 @@ export interface RunTimelineEvent {
     status_code?: number | null;
     latency_ms?: number | null;
   };
+  /** 工具调用被命令审核时的摘要（由审计表关联得出）；未审核时缺省。 */
+  adjudication?: {
+    decision: string | null;
+    adjudicator_ref: string | null;
+    final_command_hash: string | null;
+  };
 }
 
 export const EVENT_DETAIL_FIELDS = [

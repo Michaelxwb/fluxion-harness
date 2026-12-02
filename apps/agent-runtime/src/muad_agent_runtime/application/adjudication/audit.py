@@ -13,9 +13,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
-from collections.abc import Callable
 from typing import Any
 
 #: 审计中禁止出现的审核工具附加信息字段（防误承接）。
@@ -166,3 +166,36 @@ def build_egress(
         "status_code": status_code,
         "error_code": error_code,
     }
+
+
+def adjudication_columns(audit: Mapping[str, Any] | None) -> dict[str, Any]:
+    """从 policy 透传的审核元数据里取 `tool_call_audit` 三列（无审核时返回空 dict）。
+
+    纯函数、无 I/O：把"审核元数据 → 审计列 kwargs"的映射集中在一处，供
+    runtime 审计写入器直接展开为 `record_tool_call(**adjudication_columns(m))`。
+    """
+    if not audit:
+        return {}
+    return {
+        "adjudication_decision": audit.get("adjudication_decision"),
+        "adjudicator_ref": audit.get("adjudicator_ref"),
+        "final_command_hash": audit.get("final_command_hash"),
+    }
+
+
+def merge_adjudication_diagnostic(
+    diagnostic: Mapping[str, Any] | None, audit: Mapping[str, Any] | None
+) -> Mapping[str, Any] | None:
+    """把审核诊断（`diagnostic_json` 内的 `adjudication`/`human_review`）并入通用诊断。
+
+    不覆盖通用诊断既有的键；无审核或无审核诊断时原样返回。
+    """
+    if not audit:
+        return diagnostic
+    adjudication_diagnostic = audit.get("diagnostic_json")
+    if not adjudication_diagnostic:
+        return diagnostic
+    merged = dict(diagnostic or {})
+    for key, value in adjudication_diagnostic.items():
+        merged.setdefault(key, value)
+    return merged

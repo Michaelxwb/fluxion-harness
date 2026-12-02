@@ -13,8 +13,8 @@ from .audit import (
 )
 from .backend import AdjudicationBackend, build_backend
 from .card import (
-    COMMAND_REVIEW_INTERRUPT,
     APPROVE_REJECT_OPTIONS,
+    COMMAND_REVIEW_INTERRUPT,
     command_review_confirmation,
     normalize_decision,
 )

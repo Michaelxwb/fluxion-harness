@@ -10,14 +10,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from time import monotonic
 
 from muad_agent_core.tools import PreparedToolCall, ToolDefinition, ToolEffect, ToolPolicy, ToolPolicyDecision
 from muad_contracts.tool_runtime import ToolRetrySafety
 
+from .audit import AdjudicationDiagnostic, build_audit
 from .backend import AdjudicationBackend
 from .contracts import AdjudicationRequest, AdjudicationVerdict
 from .heuristics import classify as _classify_script
-from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
+from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED
 from .settings import (
     AdjudicationAction,
     AdjudicationMode,
@@ -40,6 +42,30 @@ def _effective_effect(call: PreparedToolCall, definition: ToolDefinition) -> Too
     if call.tool_name.startswith("mcp::") and definition.retry_safety != ToolRetrySafety.READ_ONLY:
         return ToolEffect.EXTERNAL
     return definition.effect
+
+
+def _adjudicator_server_key(adjudicator_ref: str) -> str | None:
+    """从 `adjudicator_ref`（形如 `mcp:<server_key>@<rev>`）解析出审核官 MCP server key。
+
+    非 MCP 后端（如内联函数形态 `core:...`）返回 None——这类没有"自身出站调用"，无需排除。
+    """
+    if not adjudicator_ref.startswith("mcp:"):
+        return None
+    body = adjudicator_ref[len("mcp:") :]
+    server_key = body.split("@", 1)[0]
+    return server_key or None
+
+
+def _is_adjudicator_self_call(call: PreparedToolCall, adjudicator_ref: str) -> bool:
+    """判断这次工具调用是否就是"审核官后端"自己的出站调用（`mcp::<server>::<tool>`）。
+
+    自适应、按配置：仅当审核官本身是 MCP 后端、且调用工具名归属同一 server 时判定为其自身调用。
+    这样审核器执行审核的 MCP 调用不会被再次送审（避免自审自己），且不依赖任何具体工具名。
+    """
+    server_key = _adjudicator_server_key(adjudicator_ref)
+    if server_key is None:
+        return False
+    return call.tool_name.startswith(f"mcp::{server_key}::")
 
 
 def _should_adjudicate(call: PreparedToolCall, definition: ToolDefinition | None) -> bool:
@@ -79,6 +105,16 @@ def _review_verdict(verdict: AdjudicationVerdict, reason: str, ref: str) -> Adju
     """启发式把放行升级为 review 时构造的裁决（覆盖后端 reason，保留 ref）。"""
     del verdict
     return AdjudicationVerdict("review", reason, ref)
+
+
+def _elapsed_ms(started: float) -> int:
+    """从 `monotonic()` 起点到现在的毫秒数。"""
+    return int((monotonic() - started) * 1000)
+
+
+def _controlled_reason(verdict: AdjudicationVerdict) -> str:
+    """诊断里的受控原因：仅回传审核官给定的 `reason`（不回传附加信息/命令原文）。"""
+    return verdict.reason
 
 
 @dataclass(slots=True)
@@ -136,12 +172,18 @@ class AdjudicationPolicy:
         # 无 resolve_definition（单测/退化）→ 一律审核；否则按定义判定。
         if self.resolve_definition is None:
             return True
+        # 自适应排除"审核官自身的调用"：审核器（MCP 后端）执行审核时的出站调用不再二次送审，
+        # 否则会自审自己（递归/噪声）。判定依据是 `adjudicator_ref` 解析出的 server key，
+        # 与调用工具名前缀 `mcp::<server_key>::` 比对——纯配置驱动，不写死任何工具名。
+        if _is_adjudicator_self_call(call, self.adjudicator_ref):
+            return False
         return _should_adjudicate(call, definition)
 
     async def _adjudicate(
         self, call: PreparedToolCall, definition: ToolDefinition | None
     ) -> ToolPolicyDecision:
         request = _build_request(call, definition)
+        started = monotonic()
         # 启发式兜底（FEAT-09）：仅 ENFORCE 生效；block 链直接拦、不进后端；review 作为下限。
         script_floor = (
             _classify_script(request.command_text)
@@ -149,10 +191,17 @@ class AdjudicationPolicy:
             else None
         )
         if script_floor == "block":
-            return ToolPolicyDecision(False, "阻塞式命令链（内容不可见）", COMMAND_BLOCKED)
+            return self._apply(
+                AdjudicationAction.BLOCK,
+                AdjudicationVerdict("block", "阻塞式命令链（内容不可见）", self.adjudicator_ref),
+                request,
+                _elapsed_ms(started),
+            )
         if self.backend is None:
             outcome = BackendOutcome.UNAVAILABLE
-            verdict = AdjudicationVerdict("unavailable", "command adjudicator unavailable", self.adjudicator_ref)
+            verdict = AdjudicationVerdict(
+                "unavailable", "command adjudicator unavailable", self.adjudicator_ref
+            )
         else:
             try:
                 verdict = await self.backend.adjudicate(request)
@@ -169,25 +218,30 @@ class AdjudicationPolicy:
         }:
             action = AdjudicationAction.REVIEW
             verdict = _review_verdict(verdict, "执行已有脚本/内容不可见，需人工确认", self.adjudicator_ref)
-        return self._apply(action, verdict, request)
+        return self._apply(action, verdict, request, _elapsed_ms(started))
 
     def _apply(
         self,
         action: AdjudicationAction,
         verdict: AdjudicationVerdict,
         request: AdjudicationRequest,
+        latency_ms: int,
     ) -> ToolPolicyDecision:
+        # 审核元数据：policy 是唯一审计组装点，executor 只透传落库（TASK-008）。
+        audit = self._audit_meta(verdict, request, latency_ms)
         if action is AdjudicationAction.EXECUTE:
-            return ToolPolicyDecision(True)
+            return ToolPolicyDecision(True, audit=audit)
         if action is AdjudicationAction.EXECUTE_UNREVIEWED:
-            # 放行但"未审核"（OFF/OBSERVE/FAIL_OPEN）：审计/告警由 TASK-008 落。
-            return ToolPolicyDecision(True)
+            # 放行但"未审核"（OFF/OBSERVE/FAIL_OPEN）：审计由 TASK-008 落；decision 记实际裁决。
+            return ToolPolicyDecision(True, audit=audit)
         if action is AdjudicationAction.BLOCK:
-            return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED)
+            return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED, audit=audit)
         if action is AdjudicationAction.REVIEW:
             if self.unattended:
                 # 无人值守：review 一律 deny 不挂起（design §3.5.2 情况 B）。
-                return ToolPolicyDecision(False, verdict.reason or "command requires review", COMMAND_BLOCKED)
+                return ToolPolicyDecision(
+                    False, verdict.reason or "command requires review", COMMAND_BLOCKED, audit=audit
+                )
             raise ReviewSignal(
                 verdict,
                 command_id=request.command_id,
@@ -197,4 +251,23 @@ class AdjudicationPolicy:
             False,
             verdict.reason or "command adjudicator unavailable",
             COMMAND_ADJUDICATOR_UNAVAILABLE,
+            audit=audit,
         )
+
+    def _audit_meta(
+        self, verdict: AdjudicationVerdict, request: AdjudicationRequest, latency_ms: int
+    ) -> dict:
+        diagnostic = AdjudicationDiagnostic(
+            decision=verdict.decision,
+            reason=_controlled_reason(verdict),
+            latency_ms=latency_ms,
+            mode=self.settings.mode.value,
+            on_unavailable=self.settings.on_unavailable.value,
+            adjudicator=self.adjudicator_ref,
+        )
+        return build_audit(
+            decision=verdict.decision,
+            adjudicator_ref=self.adjudicator_ref,
+            command_text=request.command_text,
+            diagnostic=diagnostic,
+        ).columns()

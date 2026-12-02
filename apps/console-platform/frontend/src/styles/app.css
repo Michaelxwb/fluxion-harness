@@ -1396,6 +1396,10 @@ body {
 .run-timeline-step { color: var(--semi-color-text-2); font-size: 12px; }
 .run-timeline-category { padding: 0 6px; border-radius: 4px; background: var(--semi-color-fill-0); color: var(--event-color); font-size: 12px; line-height: 20px; }
 .run-timeline-artifact { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--semi-color-primary); }
+.run-timeline-adjudication { display: inline-flex; align-items: center; padding: 0 6px; border-radius: 4px; font-size: 12px; line-height: 18px; color: var(--semi-color-white); background: var(--semi-color-primary); flex-shrink: 0; }
+.run-timeline-adjudication-block { background: var(--semi-color-danger); }
+.run-timeline-adjudication-review { background: var(--semi-color-warning); }
+.run-timeline-adjudication-unavailable { background: var(--semi-color-text-2); }
 .run-timeline-timing { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 4px; color: var(--semi-color-text-2); font-size: 12px; line-height: 18px; }
 @media (max-width: 600px) { .run-timeline-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .detail-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }

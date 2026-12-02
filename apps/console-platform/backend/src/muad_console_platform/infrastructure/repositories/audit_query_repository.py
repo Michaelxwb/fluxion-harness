@@ -268,7 +268,9 @@ _DETAIL_EXTRAS_SQL = {
     """,
     "TOOL": """
         SELECT run_id, task_id, tool_call_id, tool_kind, prepared_args_hash,
-               args_preview_json, error_code
+               args_preview_json, error_code,
+               adjudication_decision, adjudicator_ref, final_command_hash,
+               diagnostic_json
           FROM runtime.tool_call_audit
          WHERE id = :audit_id
            AND tenant_id = :tenant_id

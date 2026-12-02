@@ -9,7 +9,6 @@ from muad_agent_core.tools import (
     PreparedToolCall,
     ToolDefinition,
     ToolEffect,
-    ToolPolicyDecision,
 )
 from muad_agent_runtime.application.adjudication import (
     AdjudicationPolicy,
@@ -51,7 +50,9 @@ def _call(command: str = "ls") -> PreparedToolCall:
     return PreparedToolCall(call_id="c1", tool_name="execute", arguments={"command": command}, args_hash="h")
 
 
-def _policy(backend: _Backend, *, unattended: bool, settings: AdjudicationSettings | None = None) -> AdjudicationPolicy:
+def _policy(
+    backend: _Backend, *, unattended: bool, settings: AdjudicationSettings | None = None
+) -> AdjudicationPolicy:
     return AdjudicationPolicy(
         base_policy=None,
         backend=backend,
@@ -70,9 +71,8 @@ async def test_unattended_review_is_denied_not_suspended() -> None:
 
 
 async def test_attended_review_suspends() -> None:
-    from muad_agent_core.tools import ReviewRequired
-
     import pytest
+    from muad_agent_core.tools import ReviewRequired
 
     backend = _Backend(AdjudicationVerdict("review", "needs human"))
     with pytest.raises(ReviewRequired):
@@ -87,9 +87,8 @@ async def test_heuristic_block_short_circuits_backend() -> None:
 
 
 async def test_heuristic_review_floor_overrides_backend_allow() -> None:
-    from muad_agent_core.tools import ReviewRequired
-
     import pytest
+    from muad_agent_core.tools import ReviewRequired
 
     backend = _Backend(AdjudicationVerdict("allow"))
     with pytest.raises(ReviewRequired):
@@ -106,4 +105,7 @@ async def test_heuristic_review_in_unattended_denies() -> None:
 async def test_benign_uses_backend_allow() -> None:
     backend = _Backend(AdjudicationVerdict("allow"))
     decision = await _policy(backend, unattended=False)(_call("git status"))
-    assert decision == ToolPolicyDecision(True)
+    assert decision.allowed is True
+    # allow 也携带审核元数据（TASK-008 接线）：供审计记录"已审核放行"。
+    assert decision.audit is not None
+    assert decision.audit["adjudication_decision"] == "allow"

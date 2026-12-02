@@ -124,6 +124,9 @@ class RuntimeAuditWriter:
         retry_disposition: str | None = None,
         agent_disposition: str | None = None,
         diagnostic_json: Mapping[str, Any] | None = None,
+        adjudication_decision: str | None = None,
+        adjudicator_ref: str | None = None,
+        final_command_hash: str | None = None,
     ) -> None:
         """写一条工具审计；同一 Run 内同一 `tool_call_id` 只保留**首次**行（幂等重放）。
 
@@ -161,6 +164,9 @@ class RuntimeAuditWriter:
             retry_disposition=retry_disposition,
             agent_disposition=agent_disposition,
             diagnostic_json=diagnostic_json,
+            adjudication_decision=adjudication_decision,
+            adjudicator_ref=adjudicator_ref,
+            final_command_hash=final_command_hash,
         )
         if inserted is None:
             record_outcome(TOOL_AUDIT_METRIC, "replay_skipped")
@@ -195,6 +201,9 @@ class RuntimeAuditWriter:
         retry_disposition: str | None,
         agent_disposition: str | None,
         diagnostic_json: Mapping[str, Any] | None,
+        adjudication_decision: str | None,
+        adjudicator_ref: str | None,
+        final_command_hash: str | None,
     ) -> uuid.UUID | None:
         """幂等插入：命中原行（重放）返回 None，新行返回其 id。"""
         async with self._session_factory()() as session:
@@ -227,6 +236,9 @@ class RuntimeAuditWriter:
                     retry_disposition=retry_disposition,
                     agent_disposition=agent_disposition,
                     diagnostic_json=bounded_diagnostic(diagnostic_json),
+                    adjudication_decision=adjudication_decision,
+                    adjudicator_ref=adjudicator_ref,
+                    final_command_hash=final_command_hash,
                 )
                 .on_conflict_do_nothing(
                     index_elements=["run_id", "tool_call_id"],

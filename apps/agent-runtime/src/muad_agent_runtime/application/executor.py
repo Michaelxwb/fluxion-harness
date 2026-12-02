@@ -135,6 +135,14 @@ from ..metrics import (
     record_latency,
     record_outcome,
 )
+from .adjudication import (
+    COMMAND_ADJUDICATOR,
+    AdjudicationPolicy,
+    AdjudicationSettings,
+    McpAdjudicationBackend,
+    find_role,
+)
+from .adjudication.audit import adjudication_columns, merge_adjudication_diagnostic
 from .async_tools.continuation_service import ExecutionIdentity
 from .attachments.archive_tools import ArchiveToolSet
 from .attachments.output_service import (
@@ -154,13 +162,6 @@ from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
 from .human_question import HumanQuestion
-from .adjudication import (
-    COMMAND_ADJUDICATOR,
-    AdjudicationPolicy,
-    AdjudicationSettings,
-    McpAdjudicationBackend,
-    find_role,
-)
 from .mcp_runtime_adapter import (
     McpRuntimeAdapter,
     McpServerDefinition,
@@ -1876,6 +1877,8 @@ class _RoundCall:
     args_hash: str
     args_preview: dict[str, Any]
     outcome: ExecutionOutcome | None = None
+    #: 审核元数据（来自 `ToolExecutionAudit.audit`）：审计三列 + adjudication 诊断。
+    audit: Mapping[str, Any] | None = None
 
 
 class ToolCallRecorder:
@@ -1949,6 +1952,8 @@ class ToolCallRecorder:
                 retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(
                     event.outcome
                 )
+                adjudication = adjudication_columns(event.audit)
+                diagnostic = merge_adjudication_diagnostic(diagnostic, event.audit)
                 await self._audit.record_tool_call(
                     tool_call_id=call.call_id,
                     tool_name=call.tool_name,
@@ -1977,6 +1982,7 @@ class ToolCallRecorder:
                     retry_disposition=retry_disposition,
                     agent_disposition=agent_disposition,
                     diagnostic_json=diagnostic,
+                    **adjudication,
                 )
             return
         self._round[call.call_id] = _RoundCall(
@@ -1988,6 +1994,7 @@ class ToolCallRecorder:
             args_hash=call.args_hash,
             args_preview=preview,
             outcome=event.outcome,
+            audit=event.audit,
         )
 
     async def finish_round(self, results: Sequence[ToolResult]) -> Sequence[ToolResult]:
@@ -2089,6 +2096,8 @@ class ToolCallRecorder:
             reference = references.get(call_id)
             outcome = record.outcome
             retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(outcome)
+            adjudication = adjudication_columns(record.audit)
+            diagnostic = merge_adjudication_diagnostic(diagnostic, record.audit)
             await self._audit.record_tool_call(
                 tool_call_id=call_id,
                 tool_name=record.definition.name,
@@ -2113,6 +2122,7 @@ class ToolCallRecorder:
                 retry_disposition=retry_disposition,
                 agent_disposition=agent_disposition,
                 diagnostic_json=diagnostic,
+                **adjudication,
             )
 
 

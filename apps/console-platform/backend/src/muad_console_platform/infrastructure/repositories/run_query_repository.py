@@ -115,12 +115,24 @@ SELECT
 
 _TIMELINE_SQL = """
 WITH canonical AS (
-    SELECT seq, event_type, stream_type, create_time,
-           artifact_id IS NOT NULL AS has_artifact,
-           NULL::jsonb AS egress
-      FROM runtime.canonical_event
-     WHERE tenant_id = :tenant_id AND run_id = :run_id
-       AND is_deleted = false AND event_type <> ALL(:streaming_event_types)
+    SELECT e.seq, e.event_type, e.stream_type, e.create_time,
+           e.artifact_id IS NOT NULL AS has_artifact,
+           NULL::jsonb AS egress,
+           adj.detail AS adjudication
+      FROM runtime.canonical_event e
+      LEFT JOIN LATERAL (
+        SELECT jsonb_build_object(
+            'decision', a.adjudication_decision,
+            'adjudicator_ref', a.adjudicator_ref,
+            'final_command_hash', a.final_command_hash) AS detail
+          FROM runtime.tool_call_audit a
+         WHERE a.tenant_id = e.tenant_id AND a.run_id = e.run_id AND NOT a.is_deleted
+           AND a.adjudication_decision IS NOT NULL
+           AND a.tool_call_id = e.payload_json->>'tool_call_id'
+         ORDER BY a.create_time DESC, a.id LIMIT 1
+      ) adj ON true
+     WHERE e.tenant_id = :tenant_id AND e.run_id = :run_id
+       AND e.is_deleted = false AND e.event_type <> ALL(:streaming_event_types)
 ), request_egress AS (
     SELECT (-row_number() OVER (ORDER BY g.create_time, g.id))::bigint AS seq,
            CASE WHEN g.result_status = 'BLOCKED' THEN 'EGRESS_BLOCKED'
@@ -134,7 +146,8 @@ WITH canonical AS (
              'policy_decision', g.policy_decision, 'audit_id', g.id::text,
              'business_trace_id', g.business_trace_id, 'status_code', g.status_code,
              'latency_ms', g.latency_ms
-           ) AS egress
+           ) AS egress,
+           NULL::jsonb AS adjudication
       FROM runtime.egress_audit g
      WHERE g.tenant_id = :tenant_id AND g.run_id = :run_id
        AND g.is_deleted = false
@@ -144,7 +157,7 @@ WITH canonical AS (
     UNION ALL
     SELECT * FROM request_egress
 )
-SELECT seq, event_type, stream_type, create_time, has_artifact, egress
+SELECT seq, event_type, stream_type, create_time, has_artifact, egress, adjudication
   FROM all_events
  ORDER BY create_time, seq
  LIMIT :limit
@@ -269,6 +282,8 @@ class RunEventRow:
     has_artifact: bool
     create_time: datetime
     egress: dict[str, object] | None = None
+    #: 工具调用事件的审核摘要（decision/adjudicator_ref/final_command_hash）；未审核为 None。
+    adjudication: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
