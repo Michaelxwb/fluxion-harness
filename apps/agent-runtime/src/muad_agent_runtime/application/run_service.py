@@ -1554,7 +1554,7 @@ class RunService:
 
     async def cancel_run(self, run_id: uuid.UUID, tenant_id: str) -> RunRecord:
         run = await self._load_run(run_id, tenant_id)
-        return await self._cancel(run)
+        return await self._cancel(run, origin="api.cancel_run")
 
     async def cancel_active(
         self,
@@ -1572,7 +1572,7 @@ class RunService:
         run = await self._active_run_for(agent_id, platform_user_id, tenant_id, source)
         if run is None:
             raise AppError(ErrorCode.NO_ACTIVE_RUN)
-        return await self._cancel(run)
+        return await self._cancel(run, origin=f"api.cancel_active:{source.entry_id}")
 
     async def _active_run_for(
         self,
@@ -2698,13 +2698,26 @@ class RunService:
             return None
         return resolved.model
 
-    async def _cancel(self, run: RunRecord) -> RunRecord:
+    async def _cancel(self, run: RunRecord, *, origin: str = "unknown") -> RunRecord:
         from .async_tools.operations import cancel_operations
         from .tool_result_receipts import lock_run_source
 
         run, _ = await lock_run_source(self._session, run.tenant_id, run)
         if run.status in TERMINAL_RUN_STATUSES:
             return run
+        # 取消是可观测性关键点：记录「谁在什么状态下取消」是定位「确认后被兜底逻辑误取消」
+        # 这类竞态的唯一抓手——上游看到的只是一个终态，没有这条日志就无法区分是用户主动
+        # 取消、API 取消，还是续跑泵在 WAITING_INPUT→RUNNING 的接管窗口里误杀。
+        logger.info(
+            "run_cancelled",
+            extra={
+                "run_id": str(run.id),
+                "conversation_id": str(run.conversation_id),
+                "tenant_id": run.tenant_id,
+                "status_before": str(run.status),
+                "origin": origin,
+            },
+        )
         await cancel_operations(self._session, run)
         now = await database_now(self._session)
         # 未开始执行（CREATED 排队 / WAITING_*）：直接 CAS 终态并释放份额；执行中才走协作取消。

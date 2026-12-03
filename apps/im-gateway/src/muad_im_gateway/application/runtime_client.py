@@ -41,6 +41,7 @@ from .envelope import (
     decode_json,
     error_code_from_payload,
     error_data_from_payload,
+    rendered_message_from_payload,
     require_data_dict,
 )
 
@@ -313,7 +314,10 @@ class RuntimeClient:
             ) as response:
                 if response.status_code >= 400:
                     payload = await decode_error_payload(response)
-                    raise AppError(error_code_from_payload(payload))
+                    raise AppError(
+                        error_code_from_payload(payload),
+                        rendered_message=rendered_message_from_payload(payload),
+                    )
                 # 分片文本（非行原子）：解析器自行切行，跨 chunk 的帧不丢
                 async for event in iter_sse_events(response.aiter_text()):
                     yield event
@@ -341,7 +345,10 @@ class RuntimeClient:
             ) as response:
                 if response.status_code >= 400:
                     payload = await decode_error_payload(response)
-                    raise AppError(error_code_from_payload(payload))
+                    raise AppError(
+                        error_code_from_payload(payload),
+                        rendered_message=rendered_message_from_payload(payload),
+                    )
                 async for event in iter_sse_events(response.aiter_text()):
                     yield event
         except httpx.HTTPError as exc:
@@ -385,7 +392,11 @@ class RuntimeClient:
                             "body": raw[:200].decode("utf-8", "replace"),
                         },
                     )
-                    raise AppError(code, data=error_data_from_payload(payload))
+                    raise AppError(
+                        code,
+                        data=error_data_from_payload(payload),
+                        rendered_message=rendered_message_from_payload(payload),
+                    )
                 yield iter_sse_events(response.aiter_text())
         except httpx.HTTPError as exc:
             raise _transport_failure(exc, "egress") from exc
@@ -752,7 +763,10 @@ class RuntimeClient:
             ) as response:
                 if response.status_code >= 400:
                     error_payload = await decode_error_payload(response)
-                    raise AppError(error_code_from_payload(error_payload))
+                    raise AppError(
+                        error_code_from_payload(error_payload),
+                        rendered_message=rendered_message_from_payload(error_payload),
+                    )
                 admission = _admission_from_headers(response.headers)
                 if admission is None:
                     # 受理裁决必须完整（Run/会话/状态/阶段）：缺失就是坏封套，显式失败——
@@ -788,7 +802,7 @@ class RuntimeClient:
                 "gateway_owner_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},
             )
-            raise AppError(code)
+            raise AppError(code, rendered_message=rendered_message_from_payload(body))
         return require_data_dict(body)
 
     async def _get_internal_json(
@@ -814,7 +828,11 @@ class RuntimeClient:
         body = decode_json(response)
         if response.status_code >= 400:
             data = error_data_from_payload(body) if with_error_data else None
-            raise AppError(error_code_from_payload(body), data=data)
+            raise AppError(
+                error_code_from_payload(body),
+                data=data,
+                rendered_message=rendered_message_from_payload(body),
+            )
         return require_data_dict(body)
 
     async def _delete_internal_json(
@@ -833,7 +851,7 @@ class RuntimeClient:
                 "gateway_runtime_http_error",
                 extra={"path": path, "status": response.status_code, "code": code},
             )
-            raise AppError(code)
+            raise AppError(code, rendered_message=rendered_message_from_payload(body))
         return require_data_dict(body)
 
     async def _post_internal_json(
@@ -855,7 +873,10 @@ class RuntimeClient:
             raise _transport_failure(exc, "egress") from exc
         body = decode_json(response)
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(body))
+            raise AppError(
+                error_code_from_payload(body),
+                rendered_message=rendered_message_from_payload(body),
+            )
         return require_data_dict(body)
 
     async def cancel_active(
@@ -892,7 +913,10 @@ class RuntimeClient:
             raise _transport_failure(exc, "egress") from exc
         body = decode_json(response)
         if response.status_code >= 400:
-            raise AppError(error_code_from_payload(body))
+            raise AppError(
+                error_code_from_payload(body),
+                rendered_message=rendered_message_from_payload(body),
+            )
         return require_data_dict(body)
 
     async def aclose(self) -> None:

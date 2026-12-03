@@ -59,10 +59,16 @@ def build_response(
     code: str,
     data: Any = None,
     message_args: dict[str, Any] | None = None,
+    rendered_message: str | None = None,
 ) -> ApiResponse[Any]:
+    # rendered_message：上游已渲染好的文案（转发场景，如 im-gateway 转发 runtime 的错误）。
+    # 有则直接作为 msg 透传，避免本层用 code 重渲染含占位符的模板时丢参、把 `{limit}`
+    # 原样暴露给用户。不改变响应体结构（仍是标准 6 字段）。
     return ApiResponse(
         code=code,
-        msg=catalog.message(code, current_locale(), message_args),
+        msg=rendered_message if rendered_message is not None else catalog.message(
+            code, current_locale(), message_args
+        ),
         data=data,
         trace_id=current_trace_id(),
         request_id=current_request_id(),

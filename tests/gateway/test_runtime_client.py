@@ -83,6 +83,36 @@ async def test_create_run_maps_error_envelope() -> None:
     assert excinfo.value.code == "RUN_BUSY"
 
 
+async def test_create_run_forwards_rendered_message_from_error_envelope() -> None:
+    """Owner 已渲染好的文案（`msg`）必须原样透传为 rendered_message。
+
+    缺了它，gateway 用自己 catalog 重渲染 `ATTACHMENT_COUNT_EXCEEDED` 时丢参、format 失败，
+    会把 `{limit}` 原样暴露给用户——线上实测的缺陷。参数本身不下发到 wire（安全约束），
+    `msg` 是唯一既已正确渲染又可安全携带的形态。
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "code": "ATTACHMENT_COUNT_EXCEEDED",
+                "msg": "一次最多接收 5 个附件，请分批重新发送；本次未处理",
+                "data": None,
+            },
+        )
+
+    client = RuntimeClient("http://runtime.test", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(AppError) as excinfo:
+            async for _ in client.create_run(_run_request(), tenant_id="tenant-1"):
+                pass
+    finally:
+        await client.aclose()
+    assert excinfo.value.code == "ATTACHMENT_COUNT_EXCEEDED"
+    assert excinfo.value.rendered_message == "一次最多接收 5 个附件，请分批重新发送；本次未处理"
+    assert excinfo.value.data is None
+
+
 async def test_create_run_maps_transport_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
