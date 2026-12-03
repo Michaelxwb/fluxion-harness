@@ -818,8 +818,8 @@ codes:
   ATTACHMENT_TYPE_NOT_ALLOWED:
     http_status: 400
     messages:
-      zh-CN: 不支持该附件类型（{type}），仅支持：{allowed}
-      en-US: Unsupported attachment type ({type}). Accepted types are {allowed}.
+      zh-CN: 不支持该附件类型（{type}）
+      en-US: Unsupported attachment type ({type}).
 
   ATTACHMENT_TOO_LARGE:
     http_status: 400
