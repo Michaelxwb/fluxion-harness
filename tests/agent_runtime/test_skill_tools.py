@@ -370,6 +370,25 @@ async def test_node_skill_runs_through_runtime_tool(tmp_path: Path) -> None:
     assert payload["result"] == {"message": "你好，见到你很高兴"}
 
 
+async def test_execute_skill_parses_indented_multi_line_result(tmp_path: Path) -> None:
+    """端到端：脚本用 indent=2 打印结果，工具层仍应拿到结构化 result。"""
+    env = _env_for(
+        tmp_path,
+        {
+            "SKILL.md": SKILL_MD,
+            "scripts/main.py": (
+                "import json\n"
+                "print(json.dumps({'ok': True, 'created': 2}, ensure_ascii=False, indent=2))\n"
+            ),
+        },
+    )
+
+    payload = await _call(env.registry, EXECUTE_SKILL_TOOL, {"skill_key": SKILL_KEY})
+
+    assert payload["status"] == "SUCCEEDED", payload
+    assert payload["result"] == {"ok": True, "created": 2}
+
+
 async def test_execute_skill_passes_cli_args_without_shell(tmp_path: Path) -> None:
     env = _env_for(
         tmp_path,

@@ -350,6 +350,34 @@ async def test_result_json_survives_trailing_log_line(tmp_path: Path) -> None:
     assert result.result == {"ok": True}
 
 
+async def test_indented_multi_line_result_json_is_parsed(tmp_path: Path) -> None:
+    root = _package(
+        tmp_path / "skill",
+        "import json\npayload = {'ok': True, 'created': 2}\n"
+        "print(json.dumps(payload, indent=2))\n",
+    )
+
+    result = await _executor().execute(_request(root))
+
+    assert result.result == {"ok": True, "created": 2}
+
+
+@pytest.mark.parametrize(("stdout", "expected"), [
+    ('{\n  "ok": true\n}\n', {"ok": True}),
+    ('{"ok": true}\n', {"ok": True}),
+    ('log line\n{"ok": true}\n', {"ok": True}),
+    ('[1, 2]\n', None),
+    ('"done"\n', None),
+    ('{"ok": tr\n', None),
+])
+def test_parse_result_accepts_whole_document_and_single_line(
+    stdout: str, expected: dict[str, object] | None
+) -> None:
+    from muad_agent_core.skill.executor import parse_result
+
+    assert parse_result(stdout) == expected
+
+
 @pytest.mark.parametrize(("exit_code", "receipt", "truncated", "expected"), [
     (79, "current", False, True),
     (79, "different", False, False),
