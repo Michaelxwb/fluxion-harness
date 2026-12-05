@@ -117,7 +117,10 @@ def completed_message(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
             "--platform=node",
             f"--outfile={tmp_path / 'bundle.mjs'}",
             "--log-level=warning",
-            "--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url); globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };",
+            "--banner:js=import { createRequire as __cr } from 'module'; "
+            "const require = __cr(import.meta.url); "
+            "globalThis.localStorage = { getItem: () => null, setItem: () => {}, "
+            "removeItem: () => {} };",
         ],
         capture_output=True,
         text=True,

@@ -12,12 +12,10 @@ from .webchat import (
     ChatCount,
     ChatPositiveCount,
     WebchatAttachment,
-    WebchatConfirmation,
     WebchatContract,
     WebchatExecutionStatus,
     WebchatHistoryMessage,
     WebchatPage,
-    WebchatScheduleDraftReady,
 )
 
 
@@ -105,11 +103,6 @@ class WebchatErrorEvent(WebchatEventIdentity):
     data: WebchatSafeError
 
 
-class WebchatConfirmationEvent(WebchatEventIdentity):
-    type: Literal["confirmation.required"]
-    data: WebchatConfirmation
-
-
 class WebchatCompletedMessageEvent(WebchatEventIdentity):
     """一条已完成的普通助手消息：与历史消息同形，不做卡片/中断专有投影。
 
@@ -131,11 +124,6 @@ class WebchatArtifactEvent(WebchatEventIdentity):
     data: WebchatAttachment
 
 
-class WebchatScheduleDraftReadyEvent(WebchatEventIdentity):
-    type: Literal["schedule.draft.ready"]
-    data: WebchatScheduleDraftReady
-
-
 class WebchatCheckpointData(WebchatContract):
     """A checkpoint changes no visible message content."""
 
@@ -151,9 +139,8 @@ class WebchatCheckpoint(WebchatContract):
 
 PublicWebchatEvent = Annotated[
     WebchatDeltaEvent | WebchatSnapshotEvent | WebchatStageEvent | WebchatToolEvent
-    | WebchatTerminalEvent | WebchatErrorEvent | WebchatConfirmationEvent | WebchatArtifactEvent
-    | WebchatScheduleDraftReadyEvent | WebchatCompletedMessageEvent
-    | WebchatCheckpoint,
+    | WebchatTerminalEvent | WebchatErrorEvent | WebchatArtifactEvent
+    | WebchatCompletedMessageEvent | WebchatCheckpoint,
     Field(discriminator="type"),
 ]
 _event_adapter: TypeAdapter[PublicWebchatEvent] = TypeAdapter(

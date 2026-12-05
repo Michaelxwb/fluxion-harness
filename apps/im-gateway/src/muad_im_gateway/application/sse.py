@@ -49,8 +49,6 @@ KNOWN_EVENT_TYPES = frozenset(
         "run.resumed",
         "task.accepted",
         "artifact.created",
-        "interrupt.required",
-        "memory.confirmation_required",
         "run.completed",
         "run.failed",
     }

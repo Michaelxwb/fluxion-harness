@@ -8,10 +8,10 @@
 
 1. 三种模式都经 Draft：REMINDER/SKILL/AGENTIC 只写一条 PENDING Draft，Schedule/Revision/
    Fire/Execution 一条都不多；Skill 与 allowlist 只认本 Run 的有效 skill。
-2. 同回合写一条 canonical `schedule.draft.ready`（draft_id/hash/预览/过期），重复工具调用
-   重放同一条持久事件。
-3. 模型面没有任何 create/confirm 入口：确认只能由 surface 带用户动作来源调用 API-27，
-   同轮自确认在协议层被拒绝（E-14）。
+2. 同回合写一条普通助手消息（`ASSISTANT_MESSAGE` + `message.completed`，payload 带
+   draft_id/hash/过期），重复工具调用重放同一条持久事件。
+3. 模型面没有任何 create/confirm 入口：确认只能由用户下一轮回复「确认」触发受门禁工具
+   （API-27），网关/模型都没有绕过入口，同轮自确认在协议层被拒绝（E-14）。
 4. 缺时区就问用户（`SCHEDULE_TIMEZONE_REQUIRED`），多客户参数必须拆成多条 Draft（B-07）。
 5. 生命周期目标按名字匹配：多条 = `SCHEDULE_AMBIGUOUS` + 候选，绝不静默挑一个；终态任务
    只能新建；同一次工具调用的重试携带同一个幂等身份。

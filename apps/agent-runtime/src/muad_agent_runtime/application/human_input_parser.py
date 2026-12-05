@@ -42,53 +42,6 @@ class ParsedHumanInput:
         return "、".join(parts)
 
 
-@dataclass(frozen=True, slots=True)
-class StructuredHumanAnswer:
-    """WebChat 卡片提交的结构化答案：选项 id 与自定义原文永不互相解释。"""
-
-    option_ids: tuple[str, ...] = ()
-    custom_text: str | None = None
-
-
-def parse_structured_answer(
-    answer: StructuredHumanAnswer,
-    options: Sequence[HumanOption],
-    *,
-    allow_custom: bool,
-    multi_select: bool,
-) -> ParsedHumanInput:
-    """按结构化字段回答；不经过编号/`答` 前缀/逗号等文本语法。"""
-    if not options:
-        custom = (answer.custom_text.strip(),) if answer.custom_text else ()
-        if not custom:
-            raise HumanInputInvalid("EMPTY")
-        return ParsedHumanInput(custom=custom, free_text=True)
-
-    selections: list[HumanOption] = []
-    seen: set[str] = set()
-    for option_id in answer.option_ids:
-        matched = next((option for option in options if option.id == option_id), None)
-        if matched is None:
-            raise HumanInputInvalid("NOT_AN_OPTION")
-        if matched.id in seen:
-            raise HumanInputInvalid("DUPLICATE")
-        seen.add(matched.id)
-        selections.append(matched)
-
-    custom_text = answer.custom_text.strip() if answer.custom_text else ""
-    custom = (custom_text,) if custom_text else ()
-    if custom and not allow_custom:
-        raise HumanInputInvalid("CUSTOM_NOT_ALLOWED")
-    if not selections and not custom:
-        raise HumanInputInvalid("EMPTY")
-    if not multi_select:
-        if len(selections) > 1:
-            raise HumanInputInvalid("NOT_SINGLE")
-        if selections and custom:
-            raise HumanInputInvalid("OPTION_AND_CUSTOM")
-    return ParsedHumanInput(selections=tuple(selections), custom=custom)
-
-
 class HumanInputInvalid(ValueError):
     """The text does not answer the current question; the interrupt stays open."""
 
@@ -295,10 +248,8 @@ __all__ = [
     "HumanInputInvalid",
     "HumanOption",
     "ParsedHumanInput",
-    "StructuredHumanAnswer",
     "human_input_closed_data",
     "human_input_invalid_data",
     "options_of",
     "parse_human_input",
-    "parse_structured_answer",
 ]

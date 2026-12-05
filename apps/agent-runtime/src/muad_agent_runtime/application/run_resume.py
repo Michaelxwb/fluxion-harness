@@ -14,12 +14,10 @@ from ..infrastructure.models.runtime import Conversation, RunInterrupt, RunRecor
 from .human_input_parser import (
     HumanInputInvalid,
     ParsedHumanInput,
-    StructuredHumanAnswer,
     human_input_closed_data,
     human_input_invalid_data,
     options_of,
     parse_human_input,
-    parse_structured_answer,
 )
 from .human_input_resolution import ANSWERED, append_human_input_resolved
 from .run_admission import QUEUE_STAGE_WAITING_RUNTIME
@@ -142,7 +140,6 @@ async def resolve_generic_interrupts(
     *,
     submission_id: UUID | None = None,
     accept_option_ids: bool = False,
-    structured: StructuredHumanAnswer | None = None,
 ) -> None:
     now = await database_now(session)
     for row in rows:
@@ -158,39 +155,24 @@ async def resolve_generic_interrupts(
         options = options_of(row.options_json)
         meta = row.proposal_json or {}
         try:
-            if structured is not None:
-                parsed = parse_structured_answer(
-                    structured,
-                    options,
-                    allow_custom=bool(meta.get("allow_custom")),
-                    multi_select=bool(meta.get("multi_select")),
-                )
-                answer_text = parsed.display_text()
-            else:
-                try:
-                    parsed = parse_human_input(
-                        text,
-                        options,
-                        allow_custom=bool(meta.get("allow_custom")),
-                        multi_select=bool(meta.get("multi_select")),
-                        accept_option_ids=accept_option_ids,
-                    )
-                    answer_text = text
-                except HumanInputInvalid as exc:
-                    # 普通提问宽松消费：任何非空文本都是回答，标记 free_text 让模型
-                    # 结合题干解释，而不是当成与选项无关的字面量。
-                    if not text.strip():
-                        raise AppError(
-                            ErrorCode.HUMAN_INPUT_INVALID,
-                            data=human_input_invalid_data(row),
-                        ) from exc
-                    parsed = ParsedHumanInput(custom=(text.strip(),), free_text=True)
-                    answer_text = text
+            parsed = parse_human_input(
+                text,
+                options,
+                allow_custom=bool(meta.get("allow_custom")),
+                multi_select=bool(meta.get("multi_select")),
+                accept_option_ids=accept_option_ids,
+            )
+            answer_text = text
         except HumanInputInvalid as exc:
-            raise AppError(
-                ErrorCode.HUMAN_INPUT_INVALID,
-                data=human_input_invalid_data(row),
-            ) from exc
+            # 普通提问宽松消费：任何非空文本都是回答，标记 free_text 让模型
+            # 结合题干解释，而不是当成与选项无关的字面量。
+            if not text.strip():
+                raise AppError(
+                    ErrorCode.HUMAN_INPUT_INVALID,
+                    data=human_input_invalid_data(row),
+                ) from exc
+            parsed = ParsedHumanInput(custom=(text.strip(),), free_text=True)
+            answer_text = text
         selections = [
             {"number": item.number, "id": item.id, "label": item.label}
             for item in parsed.selections

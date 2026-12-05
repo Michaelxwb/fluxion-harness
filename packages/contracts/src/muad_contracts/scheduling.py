@@ -68,9 +68,6 @@ from .tasks import ContractModel, DeliveryRouteInput
 from .tool_runtime import TaskToolOperationOwner
 
 SNAPSHOT_HASH_PATTERN = r"^sha256:[0-9a-f]{64}$"
-#: 聊天入口的用户确认动作：用户显式回复 `/confirm <draft_id>`，由 Gateway 核验后代理 API-31。
-#: 放在契约里是因为 Runtime 要把它写进工具回执（让模型原样告诉用户），Gateway 要解析它。
-SCHEDULE_CONFIRM_COMMAND = "/confirm"
 #: Revision 的 tool_allowlist 条目来源：MCP 或 Skill 工具。
 ToolSource = Literal["MCP", "SKILL"]
 

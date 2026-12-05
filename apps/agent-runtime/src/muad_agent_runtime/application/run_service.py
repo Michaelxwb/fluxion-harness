@@ -214,12 +214,10 @@ from .finalization import (
 from .finalization.maintenance import frozen_run_locale, partial_submission_reply, write_maintenance_failure
 from .human_input_parser import (
     HumanInputInvalid,
-    StructuredHumanAnswer,
     human_input_closed_data,
     human_input_invalid_data,
     options_of,
     parse_human_input,
-    parse_structured_answer,
 )
 from .human_input_resolution import (
     ANSWERED,
@@ -229,7 +227,6 @@ from .human_input_resolution import (
 )
 from .memory_confirmation_outcome import confirmation_result_text
 from .memory_confirmation_resume import (
-    ConfirmationBinding,
     consume_confirmation,
     prepare_confirmation,
 )
@@ -261,12 +258,10 @@ from .run_resume import (
 from .run_submission import (
     ENDPOINT_CREATE_CONVERSATION,
     ENDPOINT_CREATE_RUN,
-    ENDPOINT_RESUME_RUN,
     SUBMISSION_CLOSED,
     SUBMISSION_REJECTED,
     ReplayedRunRejection,
     RunSubmissionService,
-    require_resume_idempotency,
     submission_fingerprint,
 )
 from .task_family import read_run_task_family
@@ -276,49 +271,6 @@ logger = get_logger(__name__)
 
 ACTIVE_RUN_STATUSES = (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.WAITING_INPUT, RunStatus.WAITING_TOOL)
 TERMINAL_RUN_STATUSES = (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
-QUESTION_STREAM_TYPES = ("interrupt.required", "memory.confirmation_required")
-
-
-def _question_interrupt_id(row: CanonicalEventView) -> uuid.UUID | None:
-    payload = row.payload_json or {}
-    for key in ("proposal_id", "interrupt_id"):
-        value = payload.get(key)
-        if isinstance(value, str):
-            try:
-                return uuid.UUID(value)
-            except ValueError:
-                continue
-    confirmation = payload.get("confirmation")
-    if isinstance(confirmation, dict):
-        value = confirmation.get("submission_id") or confirmation.get("source_event_id")
-        if isinstance(value, str):
-            try:
-                return uuid.UUID(value)
-            except ValueError:
-                return None
-    return None
-
-
-def _matches_human_binding(row: RunInterrupt, confirmation: ConfirmationBinding) -> bool:
-    return confirmation.submission_id == row.id and confirmation.source_event_id == row.id
-
-
-def _interrupt_matches_confirmation(
-    row: RunInterrupt, confirmation: ConfirmationBinding
-) -> bool:
-    if row.interrupt_type == "HUMAN_INPUT":
-        return _matches_human_binding(row, confirmation)
-    if row.interrupt_type != "MEMORY_CONFIRMATION":
-        return False
-    proposal = row.proposal_json or {}
-    evidence = proposal.get("evidence")
-    return (
-        str(proposal.get("submission_id")) == str(confirmation.submission_id)
-        and isinstance(evidence, Mapping)
-        and str(evidence.get("source_event_id")) == str(confirmation.source_event_id)
-    )
-
-
 def _effective_waiting(
     rows: Sequence[RunInterrupt], now: datetime
 ) -> list[RunInterrupt]:
@@ -363,60 +315,6 @@ def _raise_expected_interrupt_closed(
     )
 
 
-def _reject_closed_human_binding(
-    interrupts: list[RunInterrupt],
-    confirmation: ConfirmationBinding,
-    *,
-    now: datetime | None = None,
-) -> None:
-    """A card binds one interrupt; an old card never consumes the next question."""
-    pending = [
-        row
-        for row in interrupts
-        if row.interrupt_type == "HUMAN_INPUT"
-        and row.status == "WAITING"
-        and (now is None or row.expires_at is None or row.expires_at > now)
-    ]
-    if pending:
-        if any(_matches_human_binding(row, confirmation) for row in pending):
-            return
-        # 旧卡不能消费当前题；如果旧卡的 row 仍在，返回它真实的关闭原因（已回答/取消/过期），
-        # 不能拿当前题冒充“已回答”。row 已不可见时才退化为 SUPERSEDED。
-        closed = next(
-            (
-                row
-                for row in interrupts
-                if row.interrupt_type == "HUMAN_INPUT"
-                and _matches_human_binding(row, confirmation)
-            ),
-            None,
-        )
-        if closed is not None:
-            raise AppError(
-                ErrorCode.HUMAN_INPUT_CLOSED,
-                data=human_input_closed_data(
-                    closed, _human_input_closed_outcome(closed, now)
-                ),
-            )
-        raise AppError(
-            ErrorCode.HUMAN_INPUT_CLOSED,
-            data=human_input_closed_data(pending[0], "SUPERSEDED"),
-        )
-    for row in interrupts:
-        if row.interrupt_type == "HUMAN_INPUT" and _matches_human_binding(row, confirmation):
-            raise AppError(
-                ErrorCode.HUMAN_INPUT_CLOSED,
-                data=human_input_closed_data(
-                    row, _human_input_closed_outcome(row, now)
-                ),
-            )
-    if any(row.interrupt_type == "MEMORY_CONFIRMATION" for row in interrupts):
-        # 记忆确认（含已撤销/已过期）继续由专用 dispatcher 给出 MEMORY_* 错误。
-        return
-    raise AppError(
-        ErrorCode.HUMAN_INPUT_CLOSED,
-        data={"reason": "SUPERSEDED", "question": ""},
-    )
 PROMPT_TEMPLATE_VERSION = "1"
 
 
@@ -1102,41 +1000,6 @@ def _creation_fingerprint(request: RunRequest, tenant_id: str) -> str:
             },
         },
         message_id=request.message.id,
-    )
-
-
-def _resume_fingerprint(
-    run_id: uuid.UUID,
-    tenant_id: str,
-    platform_user_id: uuid.UUID,
-    input_text: str,
-    message_id: str | None,
-    confirmation: ConfirmationBinding | None,
-    structured: StructuredHumanAnswer | None = None,
-) -> str:
-    """resume 幂等指纹：原提议绑定（submission/source）是**请求语义的一部分**。
-
-    同键换了绑定就是另一个请求（`IDEMPOTENCY_MISMATCH`），而不是把新绑定悄悄丢给旧回执。
-    结构化答案的 option id / 自定义原文也必须进指纹：同一个 message_id 不能换个选项重放。
-    """
-    payload: dict[str, object] = {
-        "tenant_id": tenant_id,
-        "platform_user_id": str(platform_user_id),
-        "type": "text",
-        "text": input_text,
-        "submission_id": str(confirmation.submission_id) if confirmation else None,
-        "source_event_id": str(confirmation.source_event_id) if confirmation else None,
-    }
-    if structured is not None:
-        payload["selection"] = {
-            "option_ids": list(structured.option_ids),
-            "custom_text": structured.custom_text,
-        }
-    return submission_fingerprint(
-        endpoint=ENDPOINT_RESUME_RUN,
-        run_id=run_id,
-        key_payload=payload,
-        message_id=message_id,
     )
 
 
@@ -1865,84 +1728,6 @@ class RunService:
                 )
             )
         return None if raw is None else RunStatus(raw)
-
-    async def resume(
-        self,
-        run_id: uuid.UUID,
-        input_text: str,
-        tenant_id: str,
-        *,
-        platform_user_id: uuid.UUID,
-        idempotency_key: str | None = None,
-        input_id: str | None = None,
-        confirmation: ConfirmationBinding | None = None,
-        structured: StructuredHumanAnswer | None = None,
-    ) -> RunStart:
-        """续跑/确认入口：路径绑定原 Run、身份核属原用户、`confirmation` 绑定原提议身份。
-
-        网页 resume 的 `submission_id`+`source_event_id` 是**请求语义的一部分**（进幂等指纹）：
-        同键换了绑定就是另一个请求（`IDEMPOTENCY_MISMATCH`），而不是把新绑定悄悄丢给旧回执。
-        """
-        run = await self._load_run(run_id, tenant_id)
-        if run.user_id != platform_user_id:
-            raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        key = require_resume_idempotency(idempotency_key=idempotency_key, input_id=input_id)
-        fingerprint = _resume_fingerprint(
-            run_id,
-            tenant_id,
-            platform_user_id,
-            input_text,
-            input_id,
-            confirmation,
-            structured,
-        )
-        replay = await self._submissions.find_replay_in(
-            self._session,
-            tenant_id=tenant_id,
-            idempotency_key=key,
-            endpoint=ENDPOINT_RESUME_RUN,
-            fingerprint=fingerprint,
-        )
-        if replay is not None:
-            self._assert_replay_owner(replay, run.user_id, run.conversation_id)
-            return await self._replay_start(replay)
-        if run.status in TERMINAL_RUN_STATUSES:
-            # 同键重放已在上面返回。带**卡片绑定**的新键提交旧卡不能拿到 200：旧题已结束，
-            # 必须显式告诉客户端卡片失效。没有卡片绑定的普通 resume 仍按 API-02 幂等返回
-            # 当前终态，供调用方补拉状态。
-            if confirmation is not None:
-                for row in await self._run_interrupts(run):
-                    if not _interrupt_matches_confirmation(row, confirmation):
-                        continue
-                    if row.interrupt_type == "MEMORY_CONFIRMATION":
-                        raise AppError(ErrorCode.MEMORY_CONFIRMATION_EXPIRED)
-                    raise AppError(
-                        ErrorCode.HUMAN_INPUT_CLOSED,
-                        data=human_input_closed_data(
-                            row, _human_input_closed_outcome(row)
-                        ),
-                    )
-                raise AppError(ErrorCode.EXECUTION_NOT_RESUMABLE)
-            return self._terminal_start(run)
-        if run.status == RunStatus.WAITING_TOOL:
-            # 工具等待由结果驱动接续（ContinuationPump），不能靠显式人类 resume 绕过：
-            # 这是"会话仍有一个活跃 Run"的明确拒绝（RUN_BUSY），而不是把它解释成唤醒。
-            raise AppError(ErrorCode.RUN_BUSY)
-        if run.status != RunStatus.WAITING_INPUT:
-            raise AppError(ErrorCode.REVISION_CONFLICT)
-        return await self._resume_run(
-            run,
-            input_text,
-            message_id=input_id,
-            submission_key=key,
-            request_fingerprint=fingerprint,
-            endpoint=ENDPOINT_RESUME_RUN,
-            confirmation=confirmation,
-            accept_option_ids=True,
-            structured=structured,
-            # 显式 resume 就是在回答当前卡片：不是"受理时没题"的普通消息。
-            admitted_has_question=True,
-        )
 
     async def tail_run_events(
         self,
@@ -2727,9 +2512,7 @@ class RunService:
         request_fingerprint: str,
         endpoint: str,
         message_id: str | None,
-        confirmation: ConfirmationBinding | None = None,
         accept_option_ids: bool = False,
-        structured: StructuredHumanAnswer | None = None,
         admitted_has_question: bool = False,
         expected_interrupt_id: uuid.UUID | None = None,
         upload_request: RunRequest | None = None,
@@ -2758,10 +2541,7 @@ class RunService:
             run,
             input_text,
             interrupts=interrupts,
-            confirmation=confirmation,
             accept_option_ids=accept_option_ids,
-            structured=structured,
-            require_structured=endpoint == ENDPOINT_RESUME_RUN,
             expected_interrupt_id=expected_interrupt_id,
         )
         # 快照/原 Run 已读进内存：后面的凭据解析是网络调用，不得让连接停在 idle-in-tx。
@@ -2799,9 +2579,7 @@ class RunService:
                 endpoint=endpoint,
                 settings=execution_defaults_of(snapshot.policy_json).memory_policy,
                 credential_canaries=canaries,
-                confirmation=confirmation,
                 accept_option_ids=accept_option_ids,
-                structured=structured,
                 admitted_has_question=admitted_has_question,
                 expected_human_id=expected_human_id,
                 expected_interrupt_id=expected_interrupt_id,
@@ -2917,10 +2695,7 @@ class RunService:
         input_text: str,
         *,
         interrupts: list[RunInterrupt],
-        confirmation: ConfirmationBinding | None,
         accept_option_ids: bool,
-        structured: StructuredHumanAnswer | None = None,
-        require_structured: bool = False,
         expected_interrupt_id: uuid.UUID | None = None,
     ) -> uuid.UUID | None:
         """Validate the answer and return the exact human interrupt it was written for."""
@@ -2966,47 +2741,23 @@ class RunService:
                     data=human_input_invalid_data(pending[0]),
                 )
             row = pending[0]
-            if confirmation is not None and not _matches_human_binding(row, confirmation):
-                # 旧卡提交：先按旧卡自己的状态给出关闭原因；找不到旧卡时 SUPERSEDED。
-                _reject_closed_human_binding(interrupts, confirmation, now=now)
-                raise AppError(
-                    ErrorCode.HUMAN_INPUT_CLOSED,
-                    data=human_input_closed_data(row, "SUPERSEDED"),
-                )
-            if structured is None and require_structured:
-                raise AppError(
-                    ErrorCode.COMMON_VALIDATION_ERROR,
-                    data={"reason": "SELECTION_REQUIRED"},
-                )
             meta = row.proposal_json or {}
-            options = options_of(row.options_json)
             try:
-                if structured is not None:
-                    parse_structured_answer(
-                        structured,
-                        options,
-                        allow_custom=bool(meta.get("allow_custom")),
-                        multi_select=bool(meta.get("multi_select")),
-                    )
-                else:
-                    parse_human_input(
-                        input_text,
-                        options,
-                        allow_custom=bool(meta.get("allow_custom")),
-                        multi_select=bool(meta.get("multi_select")),
-                        accept_option_ids=accept_option_ids,
-                    )
+                parse_human_input(
+                    input_text,
+                    options_of(row.options_json),
+                    allow_custom=bool(meta.get("allow_custom")),
+                    multi_select=bool(meta.get("multi_select")),
+                    accept_option_ids=accept_option_ids,
+                )
             except HumanInputInvalid as exc:
                 # 普通提问宽松消费：任何非空文本都是回答，由模型结合题干解释。
-                # 结构化卡片提交（旧 /resume）仍保持严格。
-                if structured is not None or not input_text.strip():
+                if not input_text.strip():
                     raise AppError(
                         ErrorCode.HUMAN_INPUT_INVALID,
                         data=human_input_invalid_data(row),
                     ) from exc
             return row.id
-        if confirmation is not None:
-            _reject_closed_human_binding(interrupts, confirmation, now=now)
         return None
 
     @staticmethod
@@ -3033,9 +2784,7 @@ class RunService:
         message_id: str | None,
         settings: MemoryPolicySettings,
         credential_canaries: tuple[str, ...],
-        confirmation: ConfirmationBinding | None = None,
         accept_option_ids: bool = False,
-        structured: StructuredHumanAnswer | None = None,
         admitted_has_question: bool = False,
         expected_human_id: uuid.UUID | None = None,
         expected_interrupt_id: uuid.UUID | None = None,
@@ -3069,8 +2818,6 @@ class RunService:
                 or (expected.expires_at is not None and expected.expires_at <= now)
             ):
                 _raise_expected_interrupt_closed(expected, now)
-        if confirmation is not None:
-            _reject_closed_human_binding(interrupts, confirmation, now=now)
         pending_human = [
             row
             for row in interrupts
@@ -3138,29 +2885,6 @@ class RunService:
                 data=human_input_closed_data(pending_human[0], "SUPERSEDED"),
             )
         answer_text = input_text
-        if structured is not None:
-            human = expected_human
-            if human is None:
-                if any(
-                    row.interrupt_type == "MEMORY_CONFIRMATION" and row.status == "WAITING"
-                    for row in interrupts
-                ):
-                    raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
-                raise AppError(ErrorCode.EXECUTION_NOT_RESUMABLE)
-            meta = human.proposal_json or {}
-            try:
-                parsed = parse_structured_answer(
-                    structured,
-                    options_of(human.options_json),
-                    allow_custom=bool(meta.get("allow_custom")),
-                    multi_select=bool(meta.get("multi_select")),
-                )
-            except HumanInputInvalid as exc:
-                raise AppError(
-                    ErrorCode.HUMAN_INPUT_INVALID,
-                    data=human_input_invalid_data(human),
-                ) from exc
-            answer_text = parsed.display_text()
         # 续跑输入也是“当前 submission 的消息”：终态投递必须收尾**这条新消息**的回复流。
         # `run` 在凭据解析前已被 detach，赋值不会落库；这里显式 UPDATE 并同步内存态。
         await self._session.execute(
@@ -3178,9 +2902,7 @@ class RunService:
         pending = (
             None
             if expected_human_id is not None
-            else prepare_confirmation(
-                interrupts, input_text, confirmation=confirmation, now=now
-            )
+            else prepare_confirmation(interrupts, input_text, now=now)
         )
         if (
             expected_interrupt_id is not None
@@ -3249,7 +2971,6 @@ class RunService:
                 answer_text,
                 submission_id=submission.id,
                 accept_option_ids=accept_option_ids,
-                structured=structured,
             )
         await transition_human_resume(self._session, run)
         # 续聊也是真实可见用户消息：会话活动时间在同一事务内更新（design §3.3）；
@@ -4649,7 +4370,7 @@ class RunService:
         return RunStart(
             run_id=submission.run_id,
             conversation_id=submission.conversation_id,
-            resumed=submission.endpoint == ENDPOINT_RESUME_RUN,
+            resumed=False,
             status=RunStatus(run.status),
             events=self._replay_events(submission),
             execution_status=project_execution_status(run),
@@ -4717,29 +4438,6 @@ class RunService:
             if row.id not in explicitly_delivered
         ]
 
-    def _terminal_start(self, run: RunRecord) -> RunStart:
-        # 事件生成器在响应开始后才消费，此时请求级 Session 已释放：先把身份抄成普通值，
-        # 否则读已过期的 ORM 属性会抛 DetachedInstanceError（终态恢复的回归）。
-        run_id, conversation_id = run.id, run.conversation_id
-        status = RunStatus(run.status)
-        execution_status = project_execution_status(run)
-
-        async def events() -> AsyncIterator[ExecutorEvent]:
-            async with get_session_factory()() as session:
-                row = await session.scalar(sa.select(RunRecord).where(RunRecord.id == run_id))
-                if row is None:
-                    raise AppError(ErrorCode.COMMON_NOT_FOUND)
-                yield await self._terminal_event(session, row)
-
-        return RunStart(
-            run_id=run_id,
-            conversation_id=conversation_id,
-            resumed=True,
-            status=status,
-            events=events(),
-            execution_status=execution_status,
-        )
-
     def _replay_events(self, submission: RunSubmission) -> AsyncIterator[ExecutorEvent]:
         """重放已持久化事件并接续未结束流；不调用 LLM/Tool，不分配新序号。
 
@@ -4797,14 +4495,7 @@ class RunService:
             after_seq=max(0, after_seq),
         ):
             rows = [row for row in batch.rows if row.run_id == run_id and row.stream_type is not None]
-            question_rows = [row for row in rows if row.stream_type in QUESTION_STREAM_TYPES]
-            live_questions = (
-                await self._question_rows_live(question_rows) if question_rows else set()
-            )
             for row in rows:
-                if row.stream_type in QUESTION_STREAM_TYPES and row.id not in live_questions:
-                    # 重放不能复活已撤销/已消费的问题：中断不再是 WAITING 时跳过这一帧。
-                    continue
                 yield _executor_event(row)
                 if row.stream_type in TERMINAL_STREAM_TYPES:
                     return
@@ -4815,34 +4506,6 @@ class RunService:
                 yield stop.event
             if stop.stop:
                 return
-
-    async def _question_rows_live(
-        self, rows: list[CanonicalEventView]
-    ) -> set[uuid.UUID]:
-        """One bounded tenant-scoped lookup for all question frames in this batch."""
-        identities: dict[uuid.UUID, uuid.UUID | None] = {
-            row.id: _question_interrupt_id(row) for row in rows
-        }
-        wanted = {identity for identity in identities.values() if identity is not None}
-        if not wanted:
-            return set(identities)
-        tenant_id = rows[0].tenant_id
-        async with get_session_factory()() as session:
-            live = set(
-                await session.scalars(
-                    sa.select(RunInterrupt.id).where(
-                        RunInterrupt.tenant_id == tenant_id,
-                        RunInterrupt.id.in_(wanted),
-                        RunInterrupt.status == "WAITING",
-                        RunInterrupt.is_deleted.is_(False),
-                    )
-                )
-            )
-        return {
-            row_id
-            for row_id, identity in identities.items()
-            if identity is None or identity in live
-        }
 
     async def _tail_stop(self, batch: TailBatch, run_id: uuid.UUID, tenant_id: str) -> _TailStop:
         """本批没有本 Run 的行：按 Run 行事实判定停止（只在空闲轮/无关行批次上查一次）。

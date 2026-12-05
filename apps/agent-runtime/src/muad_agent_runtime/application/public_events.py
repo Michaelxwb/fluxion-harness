@@ -5,13 +5,12 @@
   端点消费）都从这里取事实，不各自维护第二份白名单与附件规则。
 - **白名单**：`USER_MESSAGE`/`ASSISTANT_MESSAGE` → 公开消息（角色 USER/ASSISTANT，仅此两种）；
   公开流事件词表见 `PUBLIC_STREAM_EVENT_TYPES`（正文 delta、正文 snapshot 替换边界、业务阶段、
-  终态、安全错误、附件引用、真实用户确认）。工具参数/结果、模型请求、SYSTEM、原始推理、
-  记忆/未知内部事件默认不公开——过滤后 canonical seq 可以不连续，不补号、不重排。
+  终态、安全错误、附件引用）。工具参数/结果、模型请求、SYSTEM、原始推理、记忆/未知内部
+  事件默认不公开——过滤后 canonical seq 可以不连续，不补号、不重排。
 - **附件安全**：只投影权威 `artifact` 行的元信息；失效（软删）附件显式 `available=false`；
   无权威行/尺寸不可投影/内部留档（`TRANSCRIPT`）的引用不伪造、不出现在公开投影里；
   `storage_key` 与内部载荷字段永不进入公开事实。
-- **错误显式**：已知公开事件类型的坏载荷显式失败（`COMMON_INTERNAL_ERROR`），不静默当过滤；
-  记忆确认仅公开载荷中完整安全 DTO，不公开内部 proposal 数据。
+- **错误显式**：已知公开事件类型的坏载荷显式失败（`COMMON_INTERNAL_ERROR`），不静默当过滤。
 """
 
 from __future__ import annotations
@@ -25,21 +24,17 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts.webchat import (
     WebchatAttachment,
-    WebchatConfirmation,
     WebchatExecutionStatus,
     WebchatHistoryMessage,
-    WebchatScheduleDraftReady,
 )
 from muad_contracts.webchat_events import (
     PublicWebchatEvent,
     WebchatArtifactEvent,
-    WebchatConfirmationEvent,
     WebchatDeltaEvent,
     WebchatErrorEvent,
     WebchatReplyDelta,
     WebchatReplySnapshot,
     WebchatSafeError,
-    WebchatScheduleDraftReadyEvent,
     WebchatSnapshotEvent,
     WebchatStageEvent,
     WebchatTerminal,
@@ -71,9 +66,6 @@ PUBLIC_STREAM_EVENT_TYPES: dict[str, str] = {
     "run.completed": "run.terminal",
     "run.failed": "run.error",
     "artifact.created": "artifact.created",
-    "interrupt.required": "confirmation.required",
-    "memory.confirmation_required": "confirmation.required",
-    "schedule.draft.ready": "schedule.draft.ready",
 }
 
 
@@ -246,10 +238,6 @@ def _project_stream_event(
         return _error_event(row, run_id)
     if public_type == "artifact.created":
         return _artifact_event(row, run_id, artifacts)
-    if public_type == "confirmation.required":
-        return _confirmation_event(row, run_id)
-    if public_type == "schedule.draft.ready":
-        return _schedule_draft_event(row, run_id)
     return None
 
 
@@ -353,32 +341,3 @@ def _artifact_event(
     return WebchatArtifactEvent(type="artifact.created", data=attachment, **_identity(row, run_id))
 
 
-def _schedule_draft_event(row: CanonicalRow, run_id: uuid.UUID) -> WebchatScheduleDraftReadyEvent:
-    """Draft 确认卡片：载荷本身就是卡片公开 DTO（写入方同源），坏形状显式失败。
-
-    它不是 `confirmation.required`：这张卡片的确认按钮调的是 Draft 确认端点，与 Run 的
-    resume 无关；坏载荷静默丢弃会让用户点不到确认，因此按已知公开事件的坏载荷处理。
-    """
-    try:
-        data = WebchatScheduleDraftReady.model_validate(_payload(row))
-    except ValidationError as exc:
-        raise _malformed(row) from exc
-    return WebchatScheduleDraftReadyEvent(
-        type="schedule.draft.ready", data=data, **_identity(row, run_id)
-    )
-
-
-def _confirmation_event(row: CanonicalRow, run_id: uuid.UUID) -> WebchatConfirmationEvent | None:
-    """真实用户确认：载荷本身是完整安全 DTO 才公开。
-
-    记忆确认的当前载荷（proposal_id/proposal_hash/…）不是公开 DTO：**不公开、不合成选项**；
-    完整候选投影属 TASK-056。坏形状不报错也不透传，避免内部载荷借确认事件外泄。
-    """
-    try:
-        payload = _payload(row)
-        data = WebchatConfirmation.model_validate(payload.get("confirmation", payload))
-    except ValidationError:
-        return None
-    return WebchatConfirmationEvent(
-        type="confirmation.required", data=data, **_identity(row, run_id)
-    )

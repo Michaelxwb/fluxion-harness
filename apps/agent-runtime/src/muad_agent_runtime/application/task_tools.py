@@ -2,9 +2,9 @@
 
 **模型侧只有一条写路径：产 Draft。** `draft_schedule` / `draft_schedule_update` 把候选配置交给
 Worker 的 Draft API（API-01），回执只有 `draft_id / draft_hash / preview / expires_at`；同一
-回合 Runtime 再写一条 canonical `schedule.draft.ready`，聊天流据此渲染确认卡片。生效只能由
-用户在 surface 上显式确认（API-31 → API-27）——这里没有确认端点，也没有「同轮自确认」的工具；
-任何把 Draft 当创建用的调用在网络协议层就不可达（`SCHEDULE_CONFIRMATION_REQUIRED`）。
+回合 Runtime 再写一条普通助手消息（`message.completed`），聊天流按普通文本展示预览。生效只能
+由用户后续回复「确认」触发本回合的受门禁确认工具（API-27）——这里没有 surface 的用户动作来源，
+「同轮自确认」在网络协议层不可达（`SCHEDULE_CONFIRMATION_REQUIRED`）。
 
 **查询与生命周期**走已授权的 Worker 生命周期 API。目标用 `schedule_id` 精确定位，或用名字/
 目标描述匹配：命中多条一律 `SCHEDULE_AMBIGUOUS` 并回候选，绝不静默挑一个；零命中是
@@ -54,7 +54,6 @@ from muad_contracts import (
 )
 from muad_contracts.enums import ScheduleStatus
 from muad_contracts.platform_settings import PlatformSettingsError, parse_platform_settings
-from muad_contracts.webchat import WebchatScheduleDraftReady
 from muad_logging import get_logger
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -71,7 +70,7 @@ from .schedule_authoring import (
     ScheduleAuthoringResult,
     compile_schedule_plan,
 )
-from .schedule_draft_events import publish_schedule_draft_preview
+from .schedule_draft_events import ScheduleDraftPreview, publish_schedule_draft_preview
 from .schedule_promotion import (
     PromotionError,
     PromotionFacts,
@@ -1024,22 +1023,21 @@ class BackgroundTaskToolSet:
             locale=self._context.locale,
         )
         card = _draft_card(response, kind=kind)
-        card = card.model_copy(
-            update={
-                "preview": card.preview.model_copy(
-                    update={
-                        "confidence": authoring.confidence,
-                        "reason": authoring.reason,
-                    }
-                )
-            }
+        card = replace(
+            card,
+            preview=card.preview.model_copy(
+                update={
+                    "confidence": authoring.confidence,
+                    "reason": authoring.reason,
+                }
+            ),
         )
         seq = await self._publish_preview(card)
         return self._draft_receipt(card, response, authoring=authoring, seq=seq, extra=extra)
 
     def _draft_receipt(
         self,
-        card: WebchatScheduleDraftReady,
+        card: ScheduleDraftPreview,
         response: Mapping[str, Any],
         *,
         authoring: ScheduleAuthoringResult,
@@ -1052,8 +1050,8 @@ class BackgroundTaskToolSet:
             "draft_id": str(card.draft_id),
             "draft_hash": card.draft_hash,
             "status": response.get("status"),
-            "kind": card.kind.value,
-            "mode": card.mode.value,
+            "kind": str(card.kind),
+            "mode": str(card.preview.mode),
             "preview": card.preview.model_dump(mode="json"),
             "resolved_plan": plan.model_dump(mode="json"),
             "resolved_payload": plan.payload.model_dump(mode="json"),
@@ -1203,7 +1201,7 @@ class BackgroundTaskToolSet:
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
         return f"run:{self._context.source_run_id or 'ad-hoc'}:schedule-draft:{digest}"
 
-    async def _publish_preview(self, card: WebchatScheduleDraftReady) -> int | None:
+    async def _publish_preview(self, card: ScheduleDraftPreview) -> int | None:
         """同回合写一条预览助手消息；没有事件 sink 时显式降级并留痕。"""
         context = self._context
         run_id = context.source_run_id
@@ -1569,17 +1567,16 @@ def _readable_moment(value: Any) -> str | None:
     return moment.strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _draft_card(response: Mapping[str, Any], *, kind: DraftKind) -> WebchatScheduleDraftReady:
-    """Worker 的 Draft 回执 → 卡片公开 DTO；坏回执显式失败（不把半张卡片写进会话）。"""
+def _draft_card(response: Mapping[str, Any], *, kind: DraftKind) -> ScheduleDraftPreview:
+    """Worker 的 Draft 回执 → 预览事实；坏回执显式失败（不把半条预览写进会话）。"""
     try:
         preview = response["preview"]
-        return WebchatScheduleDraftReady(
+        return ScheduleDraftPreview(
             draft_id=uuid.UUID(str(response["draft_id"])),
             draft_hash=response["draft_hash"],
-            kind=kind,
-            mode=preview["mode"],
+            kind=str(kind),
             preview=SchedulePreview.model_validate(preview),
-            expires_at=response["expires_at"],
+            expires_at=datetime.fromisoformat(str(response["expires_at"]).replace("Z", "+00:00")),
         )
     except (KeyError, TypeError, ValueError, ValidationError) as exc:
         raise TaskToolError(

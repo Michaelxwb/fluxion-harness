@@ -146,7 +146,6 @@ from .runtime import CancelSource, ChannelContext, MessageInput, RunRequest
 from .scheduling import (
     FORBIDDEN_SNAPSHOT_KEYS,
     PAYLOAD_MODE,
-    SCHEDULE_CONFIRM_COMMAND,
     SCHEDULE_SNAPSHOT_SCHEMA_VERSION,
     SNAPSHOT_HASH_PATTERN,
     AgenticBudget,
@@ -524,7 +523,6 @@ __all__ = [
     "TaskToolOperationRecoveryView",
     "TaskToolOperationSubmitRequest",
     "FORBIDDEN_SNAPSHOT_KEYS",
-    "SCHEDULE_CONFIRM_COMMAND",
     "SCHEDULE_SNAPSHOT_SCHEMA_VERSION",
     "SnapshotAgent",
     "SnapshotBudget",

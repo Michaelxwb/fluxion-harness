@@ -32,7 +32,6 @@ from muad_contracts.webchat import (
     WebchatHistoryQuery,
     WebchatMarkReadRequest,
     WebchatMessageRequest,
-    WebchatResumeRequest,
 )
 from muad_contracts.webchat_events import WebchatNotification
 from muad_im_core import BotSnapshotCache
@@ -497,19 +496,6 @@ async def cancel_run(
     """API-08：精确取消原 Run（可重放；终态重放不再产生副作用）。"""
     result = await service.cancel_run(chat, run_id)
     return ok(request.app.state.message_catalog, result.model_dump(mode="json"))
-
-
-@router.post("/runs/{run_id}/resume")
-async def resume_run(
-    run_id: uuid.UUID,
-    payload: WebchatResumeRequest,
-    request: Request,
-    chat: ChatIdentityDep,
-    service: WebchatServiceDep,
-) -> ApiResponse[Any]:
-    """API-08：显式绑定 WAITING_INPUT 的原 Run/submission/source 恢复。"""
-    receipt = await service.resume_run(chat, run_id, payload)
-    return ok(request.app.state.message_catalog, receipt.model_dump(mode="json"))
 
 
 @router.get("/runs/{run_id}/events")

@@ -7,7 +7,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from math import ceil
-from typing import Any
 from uuid import UUID
 
 from muad_api import AppError, metrics
@@ -18,7 +17,6 @@ from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
 from muad_contracts import (
     DEFAULT_PAGE_SIZE,
     OUTBOUND_CHANNELS,
-    SCHEDULE_CONFIRM_COMMAND,
     AttachmentRef,
     CancelSource,
     ChannelBindRequest,
@@ -71,7 +69,6 @@ from .channel_delivery import (
 )
 from .console_client import ConsoleClientPort
 from .inbound_attachments import AttachmentConflictError, InboundAttachmentStore
-from .inbound_schedules import ChatScheduleService
 from .platform_settings import ReplySettings, resolve_reply_settings
 from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .progress import (
@@ -116,7 +113,6 @@ DEFAULT_REPLY_LOCALE = "zh-CN"
 RUN_CREATED_EVENT = "run.created"
 MESSAGE_DELTA_EVENT = "message.delta"
 TASK_ACCEPTED_EVENT = "task.accepted"
-INTERRUPT_REQUIRED_EVENT = "interrupt.required"
 RUN_COMPLETED_EVENT = "run.completed"
 RUN_FAILED_EVENT = "run.failed"
 
@@ -164,7 +160,7 @@ SKILLS_COMMAND = "/skills"
 SKILLS_MAX_PAGES = 20
 SKILLS_PAGE_INTERVAL_SEC = 0.05  # 页间节流：有界读取不形成紧循环
 
-COMMAND_PREFIXES = ("/bind", "/new", "/stop", "/skills", "/memory", SCHEDULE_CONFIRM_COMMAND)
+COMMAND_PREFIXES = ("/bind", "/new", "/stop", "/skills", "/memory")
 
 
 def _is_command(text: str) -> bool:
@@ -403,14 +399,6 @@ def format_skills(skills: Sequence[ChannelSkillItem], *, activity: ActivityMessa
     return "\n\n".join(blocks)
 
 
-def _confirm_text(confirmed: dict[str, Any], *, activity: ActivityMessages) -> str:
-    """确认回执：生效事实只来自 Owner 的响应（next_fire_at 缺失就不编一个）。"""
-    next_fire_at = confirmed.get("next_fire_at")
-    if isinstance(next_fire_at, str) and next_fire_at:
-        return activity.fixed("confirm_done_with_fire", next_fire_at=next_fire_at)
-    return activity.fixed("confirm_done")
-
-
 async def fetch_skill_catalog(
     console: ConsoleClientPort,
     agent_id: UUID,
@@ -505,7 +493,6 @@ class InboundPipeline:
         max_pending_handlers: int = MAX_PENDING_HANDLERS,
         max_pending_per_route: int = MAX_PENDING_PER_ROUTE,
         max_pending_commands: int = MAX_PENDING_COMMANDS,
-        schedules: ChatScheduleService | None = None,
     ) -> None:
         if max_concurrent_handlers < 1:
             raise ValueError("handler concurrency must be at least one")
@@ -527,8 +514,6 @@ class InboundPipeline:
         self._tenant_id = tenant_id
         # 生产装配注入真实 HTTP client；直构调用点默认「该租户无记录」⇒ schema 默认。
         self._settings_client: PlatformSettingsClient = settings_client or NullPlatformSettingsClient()
-        #: 聊天入口的 Draft 确认与 Human 回答分流（TASK-025）；未装配时两条路径显式不可用。
-        self._schedules = schedules
         self._route_locks: dict[RouteKey, asyncio.Lock] = {}
         #: **在飞受理**的并发闸（排队等锁的不算）：封顶同时进行的入站处理。**只覆盖受理**——
         #: 长流（SSE 订阅/正文渲染）在受理裁决处归还名额，不占它（设计 §3.2 / §1.3）。
@@ -817,8 +802,6 @@ class InboundPipeline:
                 return await self._handle_stop(adapter, route, envelope)
             if text == SKILLS_COMMAND:
                 return await self._handle_skills(adapter, route, envelope)
-            if text == SCHEDULE_CONFIRM_COMMAND or text.startswith(f"{SCHEDULE_CONFIRM_COMMAND} "):
-                return await self._handle_confirm(adapter, route, envelope, text)
             return await self._handle_message(
                 adapter, route, envelope, slot, on_admitted=on_admitted
             )
@@ -1130,55 +1113,6 @@ class InboundPipeline:
             adapter,
             route,
             format_skills(catalog, activity=self._activity_messages(self._locale)),
-        )
-        return True
-
-    async def _handle_confirm(
-        self,
-        adapter: ChannelAdapter,
-        route: DeliveryRouteInput,
-        envelope: ChannelEnvelope,
-        text: str,
-    ) -> bool:
-        """`/confirm <draft_id>`：聊天里的显式用户动作（design §3.2.8；API-31 → API-27）。
-
-        hash 由服务端按 Draft 读出，用户只给 id；确认引用就是这条入站消息 id，所以同一条
-        消息被平台重投时 Owner 的幂等台账重放首次结果，不会确认两次。
-        """
-        if self._schedules is None:
-            await self._send_text(adapter, route, self._fixed("confirm_unsupported"))
-            return True
-        raw = text[len(SCHEDULE_CONFIRM_COMMAND) :].strip()
-        try:
-            draft_id = UUID(raw)
-        except ValueError:
-            await self._send_text(adapter, route, self._fixed("confirm_usage"))
-            return True
-        resolved = await self._resolve(adapter, route, envelope)
-        if resolved is None:
-            return False
-        if resolved.platform_user_id is None or resolved.agent_id is None:
-            await self._send_text(adapter, route, self._fixed("unbound"))
-            return True
-        if not resolved.authorized:
-            await self._send_text(adapter, route, self._fixed("no_permission"))
-            return True
-        try:
-            confirmed = await self._schedules.confirm(
-                user_id=resolved.platform_user_id,
-                agent_id=resolved.agent_id,
-                channel=envelope.channel,
-                draft_id=draft_id,
-                message_id=envelope.message_id,
-            )
-        except AppError as exc:
-            # 业务拒绝与依赖失败都让平台按同一消息重试：确认是幂等的（同键重放首次结果）。
-            await self._reply_error(adapter, route, exc)
-            return False
-        await self._send_text(
-            adapter,
-            route,
-            _confirm_text(confirmed, activity=self._activity_messages(self._locale)),
         )
         return True
 
@@ -1534,11 +1468,7 @@ class InboundPipeline:
         **受理与订阅解耦**：提交之后先等**受理裁决**（首帧到达 / 流已结束 / 明确拒绝），裁决一到
         就归还受理名额，随后整段长流（订阅、状态、正文）都不占它。
         """
-        state = _RunStreamState(
-            self._build_renderer(
-                question_via_pump=route.channel in OUTBOUND_CHANNELS
-            )
-        )
+        state = _RunStreamState(self._build_renderer())
         # 会话由 `handle` 在入站那一刻固定（`_REPLY_SESSION`）：本条消息的所有回复——回执、错误、
         # 状态、正文——都回到**它自己的**回调上，不受同会话后续消息影响。
         state.reply = _REPLY_SESSION.get()
@@ -1836,12 +1766,11 @@ class InboundPipeline:
             state.reply_lost = True
             logger.warning("channel_reply_failed channel=%s", route.channel, exc_info=True)
 
-    def _build_renderer(self, *, question_via_pump: bool) -> StreamRenderer:
+    def _build_renderer(self) -> StreamRenderer:
         return StreamRenderer(
             flush_interval_sec=self._delta_flush_interval_sec,
             message_for=lambda code: self._catalog.message(code, self._locale),
             system_text=self._activity_messages(self._locale).fixed,
-            question_via_pump=question_via_pump,
         )
 
     async def _apply_run_event(
@@ -1891,10 +1820,7 @@ class InboundPipeline:
             # 留在 renderer 缓冲里，随后被旧终态正文覆盖。
             actions = (*actions, *state.renderer.flush())
         await self._run_actions(adapter, route, state, actions, force=force)
-        if (
-            is_waiting_input_stage(event)
-            or event.type in (INTERRUPT_REQUIRED_EVENT, "memory.confirmation_required")
-        ):
+        if is_waiting_input_stage(event):
             state.awaiting_input = True
         if event.type == TASK_ACCEPTED_EVENT:
             # 任务受理回执是本轮自己的内容（不是 Run 终态正文），保留既有发送与收尾。

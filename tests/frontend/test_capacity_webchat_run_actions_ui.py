@@ -1,9 +1,9 @@
 """[B-283] 停止、排队状态与原 Run 确认交互（design frontend §3.3 组件设计、§3.4 组件接口契约、§3.6 UI 状态）。
 
-真实边界：真实组件 `modules/webchat/components/RunActions.tsx`、`ConfirmationCard.tsx`、真实停止/确认
-状态机（同文件导出的 `createRunStopController`/`createConfirmationController`）、真实 Run 订阅状态机
-（`runState.ts`，TASK-082）、真实 typed DTO（`modules/webchat/types.ts`）、真实模块 service
-（`services/webchatApi.ts` 的 `WebchatClient.cancel/resume`）、真实共享传输（`src/api/client.ts` 的 axios
+真实边界：真实组件 `modules/webchat/components/RunActions.tsx`、真实停止状态机（同文件导出的
+`createRunStopController`）、真实 Run 订阅状态机（`runState.ts`，TASK-082）、真实 typed DTO
+（`modules/webchat/types.ts`）、真实模块 service（`services/webchatApi.ts` 的 `WebchatClient.cancel`）、
+真实共享传输（`src/api/client.ts` 的 axios
 实例与拦截器、`src/api/authScope.ts` 的 CHAT 域接缝）——由仓库内真实 esbuild 打成 ESM 编译产物、由真实
 node 执行（HTTP 经真实 axios 实例的 adapter 观测，SSE 经真实 `fetch` 出口由脚本化字节流驱动）；真实组件
 另经真实 React `renderToStaticMarkup`（真实 Semi + 真实 i18n 词条）静态渲染成真实编译产物，DOM 交互
@@ -27,19 +27,12 @@ node 执行（HTTP 经真实 axios 实例的 adapter 观测，SSE 经真实 `fet
   名次/预计耗时），等待与执行计时分开；连接状态是独立事实（不拿连接状态推断执行结果）。
 - **停止后恢复显式**：真实 `runState` 订阅在停止受理后断流 → `failed` + 显式 `retry` 恢复要求，零自动
   重连；显式 `retry()`（组件按钮的同一出口）才重开一条 GET；停止状态机自身从不自动补拉/自动恢复。
-- **确认只认服务端权威候选**：创建/渲染确认交互零请求（不自动消费）；非候选 selection、缺失消息号、
-  已过期确认都在发请求前显式失败且零 HTTP；显式确认唯一请求是 `POST /webchat/runs/{runId}/resume`，
-  请求体恰为 `{submission_id, source_event_id, message_id, selection}`——submission/source 只取服务端
-  投影（不伪造）、selection 是候选值逐字（不重新编号/不自行解释授权）、message_id 由调用方固定。
-- **提交单飞与重试不换号**：在途重复提交只发一次；传输失败后显式重试的请求体与首次**逐字节相同**
-  （同一 message_id/selection/submission/source）；终态失败（过期/无效/无权限）不给重试动作（零请求）。
 - **渲染**：排队/模型等待/执行/终态与连接状态分别落到 DOM；排队期限经 `DateTimeText` 展示（运行阶段不再
-  展示过期期限）；停止四态（可停止/待确认/停止中/已停止/失败/未知）与显式恢复动作可见；确认卡片完整展示
-  候选（服务端顺序与文案原样、不重新编号）、prompt 只作文本（HTML 转义）、带真实 run/submission/source
-  身份、过期/提交中/失败状态禁用重复提交。
-- **源码契约**：两个组件都是无状态展示单元（不持有 React 状态/定时器/持久存储，不裸用 axios/fetch，
+  展示过期期限）；停止四态（可停止/待确认/停止中/已停止/失败/未知）与显式恢复动作可见。确认卡已删除，
+  用户回答是普通文本消息。
+- **源码契约**：组件是无状态展示单元（不持有 React 状态/定时器/持久存储，不裸用 axios/fetch，
   不拼传输头，不出现管理列表构件与色值字面量，文案只走 i18n）；停止只经注入端口 `cancel`（无
-  `cancel-active`、无按用户/Agent 取消）；确认绑定只从服务端投影取 submission/source。
+  `cancel-active`、无按用户/Agent 取消）。
 
 词条齐平（RULE-i18n-001）：新增 `chat.run.*` 词条 zh-CN 与 en-US 双侧齐备、非空且都被源码引用。
 """
@@ -61,7 +54,6 @@ FRONTEND = ROOT / "apps/console-platform/frontend"
 SRC = FRONTEND / "src"
 MODULE = SRC / "modules/webchat"
 RUN_ACTIONS_TSX = MODULE / "components/RunActions.tsx"
-CONFIRMATION_TSX = MODULE / "components/ConfirmationCard.tsx"
 CHAT_PAGE_TSX = MODULE / "ChatPage.tsx"
 RUN_STATE_TS = MODULE / "runState.ts"
 CONVERSATION_STATE_TS = MODULE / "conversationState.ts"
@@ -94,9 +86,6 @@ NOW_ISO = "2026-10-19T00:00:00Z"
 EXPIRES_AT = "2026-10-19T01:00:00Z"
 EXPIRED_AT = "2026-10-18T00:00:00Z"
 
-CONFIRM_PROMPT = "检测到记忆写入冲突：把「偏好颜色」更新为 blue 吗？"
-OPTION_CONFIRM = f"确认 {PROPOSAL_A}"
-OPTION_REJECT = f"拒绝 {PROPOSAL_A}"
 
 #: 传输头只允许由 `src/api/` 设置；组件与状态层不得自行拼装。
 TRANSPORT_HEADERS = ("X-Locale", "X-Request-Id", "X-CSRF-Token", "X-Chat-Context")
@@ -161,18 +150,6 @@ REQUIRED_KEYS = (
     "chat.run.stop.error.forbidden",
     "chat.run.stop.error.busy",
     "chat.run.stop.error.network",
-    "chat.run.confirm.label",
-    "chat.run.confirm.expiresAt",
-    "chat.run.confirm.expired",
-    "chat.run.confirm.submitting",
-    "chat.run.confirm.error.expired",
-    "chat.run.confirm.error.invalid",
-    "chat.run.confirm.error.pending",
-    "chat.run.confirm.error.busy",
-    "chat.run.confirm.error.unavailable",
-    "chat.run.confirm.error.forbidden",
-    "chat.run.confirm.error.network",
-    "chat.run.confirm.error.failed",
 )
 #: 复用既有词条（不复制文案）。
 REUSED_KEYS = ("common.cancel", "common.retry")
@@ -218,7 +195,6 @@ export const Upload = () => null;
 """
 
 LOGIC_ENTRY = """export * from '__RUN_ACTIONS__';
-export * from '__CONFIRMATION__';
 export * from '__RUN_STATE__';
 export * from '__STATE__';
 export * from '__CONFIG__';
@@ -246,11 +222,6 @@ const {
   runStopView,
   runActivityView,
   runStopErrorKey,
-  createConfirmationController,
-  confirmationResumeInput,
-  confirmationExpired,
-  confirmationErrorKey,
-  isConfirmationFailureFinal,
   setChatContextId
 } = mod;
 
@@ -452,25 +423,6 @@ const frameOf = (runId, conversationId, seq, event, data) =>
 const terminalFrame = (runId, conversationId, seq, status) =>
   frameOf(runId, conversationId, seq, 'run.terminal', { status });
 
-const CONFIRMATION_A = {
-  submission_id: SUBMISSION_A,
-  source_event_id: SOURCE_EVENT_A,
-  kind: 'MEMORY',
-  prompt: '__CONFIRM_PROMPT__',
-  options: [
-    { value: '确认 ' + PROPOSAL_A, label: '确认' },
-    { value: '拒绝 ' + PROPOSAL_A, label: '拒绝' }
-  ],
-  expires_at: EXPIRES_AT
-};
-const EXPIRED_CONFIRMATION = {
-  ...CONFIRMATION_A,
-  options: [
-    { value: '确认 ' + PROPOSAL_A, label: '确认' },
-    { value: '拒绝 ' + PROPOSAL_A, label: '拒绝' }
-  ],
-  expires_at: EXPIRED_AT
-};
 const idleStop = { phase: 'IDLE', runId: null, errorCode: null, receipt: null };
 const stopState = (overrides) => ({ ...idleStop, ...overrides });
 
@@ -481,15 +433,8 @@ const compactStop = (state) => ({
   errorCode: state.errorCode,
   receipt: state.receipt
 });
-const compactConfirm = (state) => ({
-  phase: state.phase,
-  runId: state.runId,
-  errorCode: state.errorCode,
-  receipt: state.receipt
-});
 const urlsOf = () => http.requests.map((entry) => entry.method + ' ' + entry.url);
 const cancels = () => http.requests.filter((entry) => entry.url.endsWith('/cancel'));
-const resumes = () => http.requests.filter((entry) => entry.url.endsWith('/resume'));
 const conversationWrites = () => http.requests.filter((entry) => entry.url.includes('/conversations'));
 const clientOf = () => {
   resetHttp();
@@ -497,7 +442,6 @@ const clientOf = () => {
   setChatContextId(CONTEXT_A);
   return createWebchatClient();
 };
-const confirmationOf = (value) => ({ ...CONFIRMATION_A, options: CONFIRMATION_A.options, expires_at: value });
 
 const obs = {};
 
@@ -679,162 +623,6 @@ const obs = {};
   };
 }
 
-// ---- 8) 确认只认服务端权威候选：不自动消费、不伪造候选、过期不发请求 ------------------------------
-{
-  const client = clientOf();
-  const confirm = createConfirmationController({ port: client, now: () => NOW_MS });
-  const beforeAny = http.requests.length;
-  confirm.confirm(RUN_A, CONFIRMATION_A, { selection: '不是候选', messageId: MESSAGE_ID_A });
-  const invalidSelection = confirm.snapshot();
-  confirm.confirm(RUN_A, CONFIRMATION_A, { selection: CONFIRMATION_A.options[0].value, messageId: '   ' });
-  const missingMessageId = confirm.snapshot();
-  confirm.confirm(RUN_A, EXPIRED_CONFIRMATION, {
-    selection: EXPIRED_CONFIRMATION.options[0].value,
-    messageId: MESSAGE_ID_A
-  });
-  const expired = confirm.snapshot();
-  confirm.confirm('   ', CONFIRMATION_A, { selection: CONFIRMATION_A.options[0].value, messageId: MESSAGE_ID_A });
-  const bareRun = confirm.snapshot();
-  await settle(10);
-  obs.confirmGate = {
-    beforeAny,
-    invalidSelection: compactConfirm(invalidSelection),
-    invalidKey: confirmationErrorKey(invalidSelection.errorCode),
-    missingMessageId: compactConfirm(missingMessageId),
-    expired: compactConfirm(expired),
-    expiredKey: confirmationErrorKey(expired.errorCode),
-    bareRun: compactConfirm(bareRun),
-    expiredFlags: [confirmationExpired(EXPIRED_AT, NOW_MS), confirmationExpired(EXPIRES_AT, NOW_MS)],
-    requests: urlsOf()
-  };
-}
-
-// ---- 9) 提交绑定原 Run/submission/source（选项值原样），不擅自新建会话 ---------------------------
-{
-  const client = clientOf();
-  const confirm = createConfirmationController({ port: client, now: () => NOW_MS });
-  const states = [];
-  confirm.subscribe((state) => states.push(state.phase));
-  const input = { selection: CONFIRMATION_A.options[1].value, messageId: MESSAGE_ID_A };
-  planHttp([
-    {
-      status: 200,
-      data: {
-        run_id: RUN_A,
-        submission_id: SUBMISSION_A,
-        status: 'RUNNING',
-        execution_status: stageOf('RUNNING', { started_at: STARTED_AT })
-      }
-    }
-  ]);
-  confirm.confirm(RUN_A, CONFIRMATION_A, input);
-  await until('提交完成', () => confirm.snapshot().phase === 'SUBMITTED');
-  obs.confirmSubmit = {
-    states,
-    state: compactConfirm(confirm.snapshot()),
-    requests: http.requests.map((entry) => ({ method: entry.method, url: entry.url, body: entry.body })),
-    resumeInput: confirmationResumeInput(CONFIRMATION_A, input),
-    optionValues: CONFIRMATION_A.options.map((option) => option.value),
-    conversations: conversationWrites().length,
-    confirmations: confirmationOf(EXPIRES_AT).options.map((option) => option.value)
-  };
-}
-
-// ---- 9b) 普通 ask_user：选项 ID 与自定义原文分开提交，不被数字/答/逗号重新解释 -------------------
-{
-  const generic = {
-    submission_id: SUBMISSION_A,
-    source_event_id: SOURCE_EVENT_A,
-    kind: 'HUMAN_INPUT',
-    prompt: '选择客户',
-    options: [
-      { value: 'a', label: '客户 A' },
-      { value: 'b', label: '客户 B' }
-    ],
-    expires_at: EXPIRES_AT,
-    allow_custom: true,
-    multi_select: true
-  };
-  obs.genericResume = confirmationResumeInput(generic, {
-    selection: 'a\nb\n华东,华南',
-    optionIds: ['a', 'b'],
-    customText: '华东,华南',
-    messageId: MESSAGE_ID_A
-  });
-  obs.genericNumericCustom = confirmationResumeInput(generic, {
-    selection: '2',
-    optionIds: [],
-    customText: '2',
-    messageId: MESSAGE_ID_A
-  });
-}
-
-// ---- 10) 提交单飞与重试不换号（同一 message_id/selection/submission/source） ---------------------
-{
-  const client = clientOf();
-  const confirm = createConfirmationController({ port: client, now: () => NOW_MS });
-  const input = { selection: CONFIRMATION_A.options[0].value, messageId: MESSAGE_ID_A };
-  planHttp([{ defer: true }]);
-  confirm.confirm(RUN_A, CONFIRMATION_A, input);
-  confirm.confirm(RUN_A, CONFIRMATION_A, { selection: CONFIRMATION_A.options[1].value, messageId: 'msg-283-other' });
-  await settle(10);
-  const inFlight = compactConfirm(confirm.snapshot());
-  const inFlightRequests = resumes().length;
-  settlePending({ transport: true });
-  await until('失败', () => confirm.snapshot().phase === 'FAILED');
-  const failed = compactConfirm(confirm.snapshot());
-  planHttp([
-    {
-      status: 200,
-      data: {
-        run_id: RUN_A,
-        submission_id: SUBMISSION_A,
-        status: 'RUNNING',
-        execution_status: stageOf('RUNNING', {})
-      }
-    }
-  ]);
-  confirm.retry();
-  await until('重试成功', () => confirm.snapshot().phase === 'SUBMITTED');
-  obs.confirmRetry = {
-    inFlight,
-    inFlightRequests,
-    failed,
-    failedKey: confirmationErrorKey(failed.errorCode),
-    bodies: resumes().map((entry) => entry.body),
-    urls: resumes().map((entry) => entry.url),
-    states: [confirm.snapshot().phase]
-  };
-}
-
-// ---- 11) 终态失败（过期/无效/无权限）：不给重试动作，显式码供本地化 ------------------------------
-{
-  const client = clientOf();
-  const confirm = createConfirmationController({ port: client, now: () => NOW_MS });
-  planHttp([{ status: 400, body: { code: 'MEMORY_CONFIRMATION_EXPIRED', msg: 'expired', data: null } }]);
-  confirm.confirm(RUN_A, CONFIRMATION_A, {
-    selection: CONFIRMATION_A.options[0].value,
-    messageId: MESSAGE_ID_A
-  });
-  await until('终态失败', () => confirm.snapshot().phase === 'FAILED');
-  const finalFailed = confirm.snapshot();
-  const beforeRetry = resumes().length;
-  confirm.retry();
-  await settle(10);
-  obs.confirmFinal = {
-    state: compactConfirm(finalFailed),
-    key: confirmationErrorKey(finalFailed.errorCode),
-    finalFlags: [
-      isConfirmationFailureFinal('MEMORY_CONFIRMATION_EXPIRED'),
-      isConfirmationFailureFinal('MEMORY_CONFIRMATION_INVALID'),
-      isConfirmationFailureFinal('NETWORK_ERROR'),
-      isConfirmationFailureFinal('RUN_BUSY'),
-      isConfirmationFailureFinal(null)
-    ],
-    retryRequests: resumes().length - beforeRetry
-  };
-}
-
 // ---- 12) 停止后恢复显式：真实 runState 断流后零自动重连，显式 retry 才重开一条 GET ---------------
 {
   resetHttp();
@@ -910,23 +698,15 @@ import { initReactI18next, I18nextProvider } from 'react-i18next';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { RunActions, RunStopRegion, runStopView } from '__RUN_ACTIONS__';
-import { ConfirmationCard } from '__CONFIRMATION__';
 import { api } from '__CLIENT__';
 import zh from '__ZH__';
 import en from '__EN__';
 
 const RUN_A = '__RUN_A__';
-const SUBMISSION_A = '__SUBMISSION_A__';
-const SOURCE_EVENT_A = '__SOURCE_EVENT_A__';
-const PROPOSAL_A = '__PROPOSAL_A__';
-const MESSAGE_ID_A = '__MESSAGE_ID_A__';
 const QUEUED_AT = '__QUEUED_AT__';
 const DEADLINE_AT = '__DEADLINE_AT__';
 const STARTED_AT = '__STARTED_AT__';
 const NOW_MS = Date.parse('__NOW_ISO__');
-const EXPIRES_AT = '__EXPIRES_AT__';
-const EXPIRED_AT = '__EXPIRED_AT__';
-const CONFIRM_PROMPT = '__CONFIRM_PROMPT__';
 
 const renderRequests = [];
 api.defaults.adapter = async (config) => {
@@ -958,19 +738,6 @@ const connectionOf = (state, extra = {}) => ({
 });
 const idleStop = { phase: 'IDLE', runId: null, errorCode: null, receipt: null };
 const stopState = (overrides) => ({ ...idleStop, ...overrides });
-const CONFIRMATION_A = {
-  submission_id: SUBMISSION_A,
-  source_event_id: SOURCE_EVENT_A,
-  kind: 'MEMORY',
-  prompt: CONFIRM_PROMPT,
-  options: [
-    { value: '确认 ' + PROPOSAL_A, label: '确认（保留）' },
-    { value: '拒绝 ' + PROPOSAL_A, label: '拒绝' },
-    { value: '稍后再说 ' + PROPOSAL_A, label: '稍后再说' }
-  ],
-  expires_at: EXPIRES_AT
-};
-
 /** 展示组件只吃 typed props 与事件：渲染场景逐项注入，未给出的用显式缺省。 */
 function runActionsProps(scenario) {
   return {
@@ -992,21 +759,6 @@ function stopRegionProps(scenario) {
   };
 }
 
-function confirmationProps(scenario) {
-  return {
-    runId: RUN_A,
-    confirmation:
-      scenario.expiresAt === 'EXPIRED'
-        ? { ...CONFIRMATION_A, expires_at: EXPIRED_AT }
-        : CONFIRMATION_A,
-    messageId: MESSAGE_ID_A,
-    submitting: scenario.submitting === true,
-    errorCode: scenario.errorCode ?? null,
-    nowMs: NOW_MS,
-    onConfirm: () => {}
-  };
-}
-
 async function i18nFor(locale) {
   const i18n = createInstance();
   await i18n.use(initReactI18next).init({
@@ -1023,11 +775,9 @@ export async function renderScenarios(scenarios) {
   for (const scenario of scenarios) {
     const i18n = await i18nFor(scenario.locale);
     const node =
-      scenario.kind === 'confirmation'
-        ? React.createElement(ConfirmationCard, confirmationProps(scenario))
-        : scenario.kind === 'stop'
-          ? React.createElement(RunStopRegion, stopRegionProps(scenario))
-          : React.createElement(RunActions, runActionsProps(scenario));
+      scenario.kind === 'stop'
+        ? React.createElement(RunStopRegion, stopRegionProps(scenario))
+        : React.createElement(RunActions, runActionsProps(scenario));
     markup[scenario.id] = renderToStaticMarkup(React.createElement(I18nextProvider, { i18n }, node));
   }
   return { markup, requests: renderRequests };
@@ -1180,45 +930,6 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "connectionExtra": {"lastError": "UNAUTHORIZED"},
         "stop": {"phase": "IDLE"},
     },
-    {
-        "id": "confirm-zh",
-        "locale": "zh-CN",
-        "kind": "confirmation",
-        "expiresAt": EXPIRES_AT,
-    },
-    {
-        "id": "confirm-en",
-        "locale": "en-US",
-        "kind": "confirmation",
-        "expiresAt": EXPIRES_AT,
-    },
-    {
-        "id": "confirm-expired-zh",
-        "locale": "zh-CN",
-        "kind": "confirmation",
-        "expiresAt": "EXPIRED",
-    },
-    {
-        "id": "confirm-submitting-zh",
-        "locale": "zh-CN",
-        "kind": "confirmation",
-        "expiresAt": EXPIRES_AT,
-        "submitting": True,
-    },
-    {
-        "id": "confirm-error-final-zh",
-        "locale": "zh-CN",
-        "kind": "confirmation",
-        "expiresAt": EXPIRES_AT,
-        "errorCode": "MEMORY_CONFIRMATION_EXPIRED",
-    },
-    {
-        "id": "confirm-error-retry-zh",
-        "locale": "zh-CN",
-        "kind": "confirmation",
-        "expiresAt": EXPIRES_AT,
-        "errorCode": "NETWORK_ERROR",
-    },
 )
 
 PLACEHOLDERS: dict[str, str] = {
@@ -1239,7 +950,6 @@ PLACEHOLDERS: dict[str, str] = {
     "__NOW_ISO__": NOW_ISO,
     "__EXPIRES_AT__": EXPIRES_AT,
     "__EXPIRED_AT__": EXPIRED_AT,
-    "__CONFIRM_PROMPT__": CONFIRM_PROMPT,
 }
 
 
@@ -1302,7 +1012,6 @@ def actions_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     entry = tmp_path / "actions.entry.ts"
     entry.write_text(
         LOGIC_ENTRY.replace("__RUN_ACTIONS__", str(RUN_ACTIONS_TSX))
-        .replace("__CONFIRMATION__", str(CONFIRMATION_TSX))
         .replace("__RUN_STATE__", str(RUN_STATE_TS))
         .replace("__STATE__", str(CONVERSATION_STATE_TS))
         .replace("__CONFIG__", str(CLIENT_CONFIG_TS))
@@ -1343,7 +1052,6 @@ def actions_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     entry.write_text(
         _fill(
             RENDER_ENTRY.replace("__RUN_ACTIONS__", str(RUN_ACTIONS_TSX))
-            .replace("__CONFIRMATION__", str(CONFIRMATION_TSX))
             .replace("__CLIENT__", str(CLIENT_TS))
             .replace("__ZH__", str(LOCALES / "zh-CN.json"))
             .replace("__EN__", str(LOCALES / "en-US.json")),
@@ -1551,103 +1259,6 @@ def test_b283_queue_model_wait_and_execution_stay_separate_from_connection(
     assert activity["completed"]["queueDeadlineAt"] is None
 
 
-# --------------------------------------------------------------------------- 原 Run 确认交互
-
-
-def test_b283_confirmation_never_consumes_without_explicit_selection(
-    actions_logic: dict[str, Any],
-) -> None:
-    """确认交互不自动消费：非候选/缺消息号/已过期都在发请求前显式失败且零 HTTP。"""
-    observed = actions_logic["confirmGate"]
-    assert observed["beforeAny"] == 0, "创建确认交互不得自动提交（不自动消费确认）"
-    assert observed["invalidSelection"] == {
-        "phase": "FAILED",
-        "runId": RUN_A,
-        "errorCode": "CONFIRMATION_SELECTION_INVALID",
-        "receipt": None,
-    }, "selection 必须是服务端候选值（不伪造候选、不自行解释授权）"
-    assert observed["invalidKey"] == "chat.run.confirm.error.invalid"
-    assert observed["missingMessageId"]["errorCode"] == "CONFIRMATION_MESSAGE_ID_REQUIRED"
-    assert observed["expired"] == {
-        "phase": "FAILED",
-        "runId": RUN_A,
-        "errorCode": "CONFIRMATION_EXPIRED",
-        "receipt": None,
-    }, "已过期确认在本地显式失败（服务端仍权威）"
-    assert observed["expiredKey"] == "chat.run.confirm.error.expired"
-    assert observed["bareRun"]["errorCode"] == "CONFIRMATION_RUN_REQUIRED"
-    assert observed["expiredFlags"] == [True, False], "过期判定只按服务端 expires_at"
-    assert observed["requests"] == [], f"以上失败分支零请求：{observed['requests']}"
-
-
-def test_b283_confirmation_binds_the_authoritative_submission_and_source(
-    actions_logic: dict[str, Any],
-) -> None:
-    """显式确认唯一请求是精确 Run 的 resume；请求体绑定服务端 submission/source 与候选值。"""
-    observed = actions_logic["confirmSubmit"]
-    assert observed["states"] == ["SUBMITTING", "SUBMITTED"], (
-        f"提交状态机必须显式经过提交中：{observed['states']}"
-    )
-    assert len(observed["requests"]) == 1, f"显式确认恰有一条请求：{observed['requests']}"
-    request = observed["requests"][0]
-    assert request["method"] == "POST"
-    assert request["url"] == f"/webchat/runs/{RUN_A}/resume", "恢复绑定原 Run"
-    assert request["body"] == {
-        "submission_id": SUBMISSION_A,
-        "source_event_id": SOURCE_EVENT_A,
-        "message_id": MESSAGE_ID_A,
-        "answer_kind": "TEXT",
-        "selection": OPTION_REJECT,
-    }, f"请求体必须绑定服务端 submission/source 与候选值：{request['body']}"
-    assert observed["resumeInput"] == request["body"], "纯绑定函数与服务调用同一份事实"
-    assert observed["optionValues"] == [OPTION_CONFIRM, OPTION_REJECT], "候选值原样（不重新编号）"
-    assert observed["state"]["receipt"] == {
-        "run_id": RUN_A,
-        "submission_id": SUBMISSION_A,
-        "status": "RUNNING",
-        "execution_status": {
-            "stage": "RUNNING",
-            "reason": None,
-            "queued_at": None,
-            "deadline_at": None,
-            "started_at": STARTED_AT,
-        },
-    }, "恢复回执原样保存（真实阶段，不伪造进度）"
-    assert observed["conversations"] == 0, "忙碌时不得擅自新建会话"
-
-
-def test_b283_confirmation_single_flight_and_retry_keep_the_same_identity(
-    actions_logic: dict[str, Any],
-) -> None:
-    """在途单飞；失败重试的请求体与首次逐字节相同（不换消息号、不换候选）。"""
-    observed = actions_logic["confirmRetry"]
-    assert observed["inFlight"]["phase"] == "SUBMITTING"
-    assert observed["inFlightRequests"] == 1, "在途重复提交不得并发"
-    assert observed["failed"]["phase"] == "FAILED"
-    assert observed["failed"]["errorCode"] == "NETWORK_ERROR", "无确定响应是结果未知（可重试）"
-    assert observed["failedKey"] == "chat.run.confirm.error.network"
-    assert len(observed["bodies"]) == 2, "重试只重放一次"
-    assert observed["bodies"][0] == observed["bodies"][1], (
-        f"重试必须沿用同一身份（同一 message_id/selection/submission/source）：{observed['bodies']}"
-    )
-    assert observed["bodies"][0]["message_id"] == MESSAGE_ID_A
-    assert observed["bodies"][0]["selection"] == OPTION_CONFIRM, "重试不得改用第二个候选"
-    assert observed["urls"] == [f"/webchat/runs/{RUN_A}/resume"] * 2
-
-
-def test_b283_confirmation_final_failures_have_no_retry_action(
-    actions_logic: dict[str, Any],
-) -> None:
-    """过期/无效/无权限是终态失败：不给重试动作（零请求），显式码供本地化。"""
-    observed = actions_logic["confirmFinal"]
-    assert observed["state"]["errorCode"] == "MEMORY_CONFIRMATION_EXPIRED"
-    assert observed["key"] == "chat.run.confirm.error.expired"
-    assert observed["finalFlags"] == [True, True, False, False, False], (
-        f"终态失败集合必须只含真正的终态码：{observed['finalFlags']}"
-    )
-    assert observed["retryRequests"] == 0, "终态失败不得重试（零请求）"
-
-
 def test_b283_explicit_recovery_after_stop_never_auto_reconnects(
     actions_logic: dict[str, Any],
 ) -> None:
@@ -1766,62 +1377,12 @@ def test_b283_run_actions_render_phases_connection_and_stop_states(
     assert actions_render["requests"] == [], "静态渲染不得产生任何 HTTP 请求（不自动消费/不自动恢复）"
 
 
-def test_b283_confirmation_card_renders_complete_candidates_and_states(
-    actions_render: dict[str, Any],
-) -> None:
-    """确认卡片完整展示候选（原顺序/文案/不重新编号）、身份、期限与各状态。"""
-    markup = actions_render["markup"]
-    card = markup["confirm-zh"]
-    tag = _tag(card, "chat-confirmation-card")
-    assert f'data-run-id="{RUN_A}"' in tag, "确认绑定原 Run 身份"
-    assert f'data-submission-id="{SUBMISSION_A}"' in tag, "带真实 submission"
-    assert f'data-source-event-id="{SOURCE_EVENT_A}"' in tag, "带真实 source"
-    assert _count(card, 'data-testid="chat-confirmation-option"') == 3, "完整候选逐项渲染"
-    assert card.index("确认（保留）") < card.index("拒绝") < card.index("稍后再说"), (
-        "候选按服务端顺序展示（不重新编号）"
-    )
-    visible_text = re.sub(r"<[^>]+>", "", card)
-    assert "1." not in visible_text and "2." not in visible_text, "不得自行编号"
-    assert CONFIRM_PROMPT in card, "prompt 原样展示"
-    assert '<h3' in card and '待确认操作' in card, "确认卡需要清晰的标题"
-    assert "请在此时间前确认" in card
-    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", card), "期限经 DateTimeText 展示"
-    assert not _is_disabled(card, "chat-confirmation-choose"), "未过期可确认"
-    assert not _contains(card, "chat-confirmation-expired")
-    assert not _contains(card, "chat-confirmation-error")
-
-    english = markup["confirm-en"]
-    assert "Confirm before" in english, "英文词条即时渲染"
-    assert "确认（保留）" in english, "候选文案来自服务端（不翻译、不重新编号）"
-
-    expired = markup["confirm-expired-zh"]
-    assert 'data-expired="true"' in _tag(expired, "chat-confirmation-card")
-    assert "本次确认已过期" in expired
-    assert _is_disabled(expired, "chat-confirmation-choose"), "过期不得再提交"
-
-    submitting = markup["confirm-submitting-zh"]
-    assert "正在提交确认" in submitting
-    assert _is_disabled(submitting, "chat-confirmation-choose"), "提交中防重复"
-
-    final_error = markup["confirm-error-final-zh"]
-    assert 'data-error-code="MEMORY_CONFIRMATION_EXPIRED"' in _tag(final_error, "chat-confirmation-error")
-    assert "确认已过期" in final_error
-    assert _is_disabled(final_error, "chat-confirmation-choose"), "终态失败不得再提交"
-
-    retry_error = markup["confirm-error-retry-zh"]
-    assert 'data-error-code="NETWORK_ERROR"' in _tag(retry_error, "chat-confirmation-error")
-    assert "网络异常" in retry_error
-    assert not _is_disabled(retry_error, "chat-confirmation-choose"), "可重试失败仍可再次选择"
-
-    assert actions_render["requests"] == [], "确认卡片渲染零请求（不自动消费确认）"
-
-
 # --------------------------------------------------------------------------- 源码契约与词条
 
 
 def test_b283_components_are_stateless_typed_display_units() -> None:
-    """两个组件是无状态展示单元：不发 HTTP、不拼传输头、不落持久存储、无定时器/松散类型。"""
-    for path in (RUN_ACTIONS_TSX, CONFIRMATION_TSX):
+    """组件是无状态展示单元：不发 HTTP、不拼传输头、不落持久存储、无定时器/松散类型。"""
+    for path in (RUN_ACTIONS_TSX,):
         source = _read(path)
         stripped = _strip_comments(source)
         assert not BARE_HTTP.search(stripped), f"{path.name} 不得裸用 axios/fetch/EventSource"
@@ -1847,54 +1408,16 @@ def test_b283_components_are_stateless_typed_display_units() -> None:
     for banned in CREATE_CONVERSATION:
         assert banned not in run_actions, f"停止面不得新建会话：{banned}"
     assert "port.cancel(" in run_actions, "取消只经注入端口"
-    confirmation = _strip_comments(_read(CONFIRMATION_TSX))
-    for banned in CREATE_CONVERSATION:
-        assert banned not in confirmation, f"确认面不得新建会话：{banned}"
-    assert "port.resume(" in confirmation, "恢复只经注入端口"
     assert "export function createRunStopController" in run_actions
     assert "export function runStopView" in run_actions
     assert "export function runActivityView" in run_actions
-    assert "export function createConfirmationController" in confirmation
-    assert "export function confirmationResumeInput" in confirmation
-    assert "export function confirmationExpired" in confirmation
-
-
-def test_b283_confirmation_binding_takes_only_authoritative_identity() -> None:
-    """恢复绑定只从服务端投影取 submission/source，候选值原样透传（不自行解释授权）。"""
-    source = _compact(_read(CONFIRMATION_TSX))
-    assert (
-        "submission_id:confirmation.submission_id" in source
-        and "source_event_id:confirmation.source_event_id" in source
-    ), "submission/source 只能来自服务端确认投影"
-    assert "answer_kind:'TEXT'" in source and "answer_kind:'SELECTION'" in source, (
-        "记忆确认与普通答题必须走不同恢复契约"
-    )
-    assert "confirmation.kind==='MEMORY'" in source, "记忆卡片只发服务端动词命令"
-    assert "options.some((option)=>option.value===value)" in source, (
-        "选项值必须来自服务端候选"
-    )
-    assert "resume(runId,input)" in source or "port.resume(" in source
-    chat_page = _compact(_read(CHAT_PAGE_TSX))
-    assert "run?.confirmation?.submission_id" in chat_page, (
-        "同一 Run 的下一题必须换新的提交键（按题目身份，不按 Run）"
-    )
-    assert "isConfirmationFailureFinal" in chat_page and "failed:" in chat_page, (
-        "旧卡失效后必须刷新一次详情，不能停留在过期卡片"
-    )
-    assert "confirmation.controller.reset()" in chat_page, (
-        "同一 Run 的新题必须清掉上一题的回执/终态失败"
-    )
-    assert "HUMAN_INPUT_CLOSED" in source, "旧卡终态错误必须进入前端失效分型"
-    stop_source = _compact(_read(RUN_ACTIONS_TSX))
-    assert "cancel(runId" in stop_source, "取消只带精确 Run"
-    assert "visibleRunId" in stop_source, "停止必须按当前可见 Run 围栏"
 
 
 def test_b283_run_actions_keys_are_localized_on_both_sides() -> None:
     """新增 `chat.run.*` 词条 zh/en 齐备、非空，且源码里的键都已定义（无死键/缺键）。"""
     zh = json.loads((LOCALES / "zh-CN.json").read_text(encoding="utf-8"))
     en = json.loads((LOCALES / "en-US.json").read_text(encoding="utf-8"))
-    sources = _read(RUN_ACTIONS_TSX) + _read(CONFIRMATION_TSX)
+    sources = _read(RUN_ACTIONS_TSX)
     referenced = sorted(set(re.findall(r"'(chat\.run\.[A-Za-z0-9.]+)'", sources)))
     assert set(REQUIRED_KEYS) <= set(referenced), (
         f"契约要求词条未被源码引用：{sorted(set(REQUIRED_KEYS) - set(referenced))}"
@@ -1911,25 +1434,3 @@ def test_b283_run_actions_keys_are_localized_on_both_sides() -> None:
         assert key in zh and key in en, f"复用词条缺失：{key}"
 
 
-def test_b283_generic_confirmation_separates_option_ids_and_literal_custom(
-    actions_logic: dict[str, Any],
-) -> None:
-    """普通 ask_user 的选项 ID 与自定义原文分开提交，数字/逗号不能被运行时再解释。"""
-    observed = actions_logic["genericResume"]
-    assert observed["answer_kind"] == "SELECTION"
-    assert observed["option_ids"] == ["a", "b"]
-    assert observed["custom_text"] == "华东,华南"
-    assert "selection" not in observed
-    numeric = actions_logic["genericNumericCustom"]
-    assert numeric["option_ids"] == []
-    assert numeric["custom_text"] == "2"
-
-
-def test_b283_expired_card_restores_plain_input_without_unlocking_a_live_card() -> None:
-    """只有已失效卡片才恢复普通输入；有效卡片仍拦住发送/上传并保留停止。"""
-    page = _read(CHAT_PAGE_TSX)
-    assert "confirmationExpired(confirmation.expires_at, now)" in page
-    assert "cardExpiredOnly" in page
-    assert "cardPending={cardPending}" in page
-    assert "runActive={stopPrimary}" in page
-    assert "nowMs={now}" in page, "卡片过期判定必须随真实时钟推进"

@@ -168,29 +168,14 @@ def test_task_accepted_writes_receipt_before_finalizing() -> None:
     assert renderer.finalized
 
 
-def test_interrupt_renders_prompt_when_the_channel_has_no_durable_push() -> None:
-    from muad_im_gateway.application.stream_renderer import TEXT_KIND
-
+def test_legacy_interrupt_events_are_filtered() -> None:
+    """卡片协议已删除：旧中断事件不再渲染提示，也不进入等待态。"""
     renderer = StreamRenderer(flush_interval_sec=0.0)
-    actions = renderer.apply(
-        SseEvent("interrupt.required", {"text_prompt": "是否继续？", "options": ["继续", "取消"]})
-    )
-
-    assert actions == (
-        RenderAction(TEXT_KIND, "是否继续？"),
-        RenderAction(TEXT_KIND, "继续\n取消"),
-    )
-    assert renderer.awaiting_input
-
-
-def test_interrupt_only_flushes_when_the_pump_owns_the_question() -> None:
-    renderer = StreamRenderer(flush_interval_sec=0.0, question_via_pump=True)
-    actions = renderer.apply(
-        SseEvent("interrupt.required", {"text_prompt": "是否继续？", "options": ["继续"]})
-    )
-
-    assert actions == ()
-    assert renderer.awaiting_input
+    for event_type in ("interrupt.required", "memory.confirmation_required"):
+        actions = renderer.apply(
+            SseEvent(event_type, {"text_prompt": "是否继续？", "options": ["继续", "取消"]})
+        )
+        assert actions == ()
 
 
 async def _run_once(
@@ -255,34 +240,10 @@ async def test_b115_stream_tail_is_complete_without_gateway_finalize(
     assert not any(_stream_finished(frame) for frame in stream_frames), stream_frames
 
 
-async def test_b115_interrupt_copy_stays_on_the_live_stream(
+async def test_b115_completed_question_is_not_replayed_on_the_live_stream(
     adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
 ) -> None:
-    """中断/等待输入只停段并 flush 已输出正文；问题正文由持久出站发送。"""
-    interrupted = await _run_once(
-        adapter,
-        probe,
-        catalog,
-        [
-            ("run.created", {"run_id": "run-b115"}),
-            ("message.delta", {"delta": "分析中"}),
-            (
-                "interrupt.required",
-                {"prompt": "是否继续？", "options": ["继续", "取消"]},
-            ),
-        ],
-        expect="分析中",
-    )
-    joined = "".join(_frame_text(frame) for frame in interrupted)
-    assert "分析中" in joined
-    assert "是否继续？" not in joined
-    assert "取消" not in joined
-
-
-async def test_b115_memory_confirmation_prefers_runtime_text_prompt(
-    adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
-) -> None:
-    """记忆确认正文也不走 SSE；只 flush 已输出正文，持久出站唯一发送。"""
+    """题干是普通完成消息：由持久投递唯一发送，实时流只 flush 已输出正文。"""
     frames = await _run_once(
         adapter,
         probe,
@@ -291,19 +252,16 @@ async def test_b115_memory_confirmation_prefers_runtime_text_prompt(
             ("run.created", {"run_id": "run-b115"}),
             ("message.delta", {"delta": "分析中"}),
             (
-                "memory.confirmation_required",
-                {
-                    "prompt": "CANONICAL_PROMPT_SHOULD_NOT_RENDER",
-                    "text_prompt": "待保存记忆\n\n- 键：user.name\n\n请回复“确认”或“拒绝”。",
-                },
+                "message.completed",
+                {"text": "请选择要发布的版本：\n1. 咖啡\n2. 茶\n\n回复编号或选项内容。"},
             ),
         ],
         expect="分析中",
     )
     rendered = "".join(_frame_text(frame) for frame in frames)
     assert "分析中" in rendered
-    assert "- 键：user.name" not in rendered
-    assert "CANONICAL_PROMPT_SHOULD_NOT_RENDER" not in rendered
+    assert "请选择要发布的版本" not in rendered
+    assert "回复编号或选项内容" not in rendered
 
 
 async def test_b115_artifact_summary_has_no_links_or_internal_info(

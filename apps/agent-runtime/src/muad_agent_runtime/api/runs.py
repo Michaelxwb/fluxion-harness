@@ -22,7 +22,6 @@ from muad_contracts.webchat import (
 from ..application.dto import (
     CancelActiveRequest,
     CreateConversationRequest,
-    ResumeRunRequest,
     conversation_view,
     run_cancel_view,
     run_view,
@@ -86,28 +85,6 @@ async def create_run(
         )
         if run is None:
             raise
-    return await _sse_response(service, run, request)
-
-
-@router.post("/runs/{run_id}/resume")
-async def resume_run(
-    run_id: uuid.UUID,
-    payload: ResumeRunRequest,
-    request: Request,
-    tenant_id: TenantDep,
-    service: RunServiceDep,
-    idempotency_key: IdempotencyKey = None,
-) -> StreamingResponse:
-    run = await service.resume(
-        run_id,
-        payload.input.text,
-        tenant_id,
-        platform_user_id=payload.platform_user_id,
-        idempotency_key=idempotency_key,
-        input_id=payload.input.id,
-        confirmation=payload.confirmation_binding(),
-        structured=payload.structured_answer(),
-    )
     return await _sse_response(service, run, request)
 
 

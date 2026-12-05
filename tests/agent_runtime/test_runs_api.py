@@ -593,93 +593,6 @@ async def test_create_run_auto_resumes_waiting_input_run(
         assert conversation.last_seq == len(rows)
 
 
-async def test_resume_terminal_run_returns_current_state_idempotently(
-    client: AsyncClient,
-    tenant: TenantContext,
-) -> None:
-    """API-02：已终态 Run 返回当前终态（幂等），不再执行。"""
-    _, run_id = await _insert_run(tenant, "COMPLETED")
-    response = await client.post(
-        f"/v1/runs/{run_id}/resume",
-        json={
-            "platform_user_id": str(tenant.platform_user_id),
-            "input": {"type": "text", "text": "answer"},
-        },
-        headers={**_headers(tenant), "Idempotency-Key": "resume-terminal-1"},
-    )
-    assert response.status_code == 200
-    events = parse_sse(response.text)
-    assert events[-1]["type"] == "run.completed"
-    assert events[-1]["data"]["status"] == "COMPLETED"
-
-
-async def test_resume_endpoint_rejects_running_run(
-    client: AsyncClient,
-    tenant: TenantContext,
-) -> None:
-    _, run_id = await _insert_run(tenant, "RUNNING")
-    response = await client.post(
-        f"/v1/runs/{run_id}/resume",
-        json={
-            "platform_user_id": str(tenant.platform_user_id),
-            "input": {"type": "text", "text": "answer"},
-        },
-        headers={**_headers(tenant), "Idempotency-Key": "resume-running-1"},
-    )
-    assert response.status_code == 409
-    assert response.json()["code"] == "REVISION_CONFLICT"
-
-
-async def test_resume_without_key_or_input_id_is_validation_error(
-    client: AsyncClient,
-    tenant: TenantContext,
-) -> None:
-    _, run_id = await _insert_run(tenant, "WAITING_INPUT")
-    response = await client.post(
-        f"/v1/runs/{run_id}/resume",
-        json={
-            "platform_user_id": str(tenant.platform_user_id),
-            "input": {"type": "text", "text": "answer"},
-        },
-        headers=_headers(tenant),
-    )
-    assert response.status_code == 422
-    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
-
-
-async def test_resume_endpoint_completes_waiting_input_run(
-    client: AsyncClient,
-    tenant: TenantContext,
-    resolved: ResolveDefinitionResponse,
-) -> None:
-    _, run_id = await _insert_run(
-        tenant,
-        "WAITING_INPUT",
-        with_interrupt=True,
-        human_options=HUMAN_OPTIONS,
-        resolved=resolved,
-    )
-    response = await client.post(
-        f"/v1/runs/{run_id}/resume",
-        json={
-            "platform_user_id": str(tenant.platform_user_id),
-            "input": {"id": "reply-1", "type": "text", "text": "设备一"},
-            "answer_kind": "SELECTION",
-            "option_ids": ["device-1"],
-        },
-        headers=_headers(tenant),
-    )
-    assert response.status_code == 200
-    events = parse_sse(response.text)
-    assert events[0]["data"]["resumed"] is True
-    assert events[-1]["data"]["status"] == "COMPLETED"
-
-    async with get_session_factory()() as session:
-        interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
-        assert interrupt is not None
-        assert interrupt.status == "RESOLVED"
-
-
 HUMAN_OPTIONS = [
     {"id": "device-1", "name": "设备一"},
     {"id": "device-2", "name": "设备二"},
@@ -748,37 +661,6 @@ async def test_waiting_input_position_answer_resolves_with_selections(
             "input": "选 2",
             "selections": [{"number": 2, "id": "device-2", "label": "设备二"}],
         }
-
-
-async def test_old_card_binding_cannot_consume_the_current_question(
-    client: AsyncClient,
-    tenant: TenantContext,
-    resolved: ResolveDefinitionResponse,
-) -> None:
-    _, run_id = await _insert_run(
-        tenant,
-        "WAITING_INPUT",
-        with_interrupt=True,
-        human_options=HUMAN_OPTIONS,
-        resolved=resolved,
-    )
-
-    response = await client.post(
-        f"/v1/runs/{run_id}/resume",
-        json={
-            "platform_user_id": str(tenant.platform_user_id),
-            "input": {"id": "reply-old", "type": "text", "text": "选 1"},
-            "submission_id": str(uuid.uuid4()),
-            "source_event_id": str(uuid.uuid4()),
-        },
-        headers=_headers(tenant),
-    )
-
-    assert response.status_code == 409
-    assert response.json()["code"] == "HUMAN_INPUT_CLOSED"
-    async with get_session_factory()() as session:
-        interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
-        assert interrupt is not None and interrupt.status == "WAITING"
 
 
 async def test_create_run_idempotency_key_replays_persisted_stream(
@@ -1246,32 +1128,6 @@ async def test_run_events_endpoint_is_tenant_scoped_and_validates_after_seq(
 
     negative = await client.get(f"/v1/runs/{run_id}/events?after_seq=-1", headers=_headers(tenant))
     assert negative.status_code == 422
-
-
-async def test_resume_endpoint_rejects_waiting_tool_run_with_run_busy(
-    client: AsyncClient,
-    tenant: TenantContext,
-) -> None:
-    """显式人类 resume 只接受 WAITING_INPUT；工具等待由结果驱动接续，明确 RUN_BUSY。"""
-    _, run_id = await _insert_run(tenant, "WAITING_TOOL")
-    response = await client.post(
-        f"/v1/runs/{run_id}/resume",
-        json={
-            "platform_user_id": str(tenant.platform_user_id),
-            "input": {"type": "text", "text": "answer"},
-        },
-        headers={
-            **_headers(tenant),
-            "Idempotency-Key": f"resume-waiting-tool-{uuid.uuid4().hex[:6]}",
-        },
-    )
-    assert response.status_code == 409
-    assert response.json()["code"] == "RUN_BUSY"
-
-
-# --------------------------------------------------------------------------------------
-# TASK-010 / S-15：WebChat 读路径（lean scope ≤2 SQL、202 后不 get_run、无 dead queue）
-# --------------------------------------------------------------------------------------
 
 
 async def _capture_sql(statements: list[str], call: Any) -> Any:

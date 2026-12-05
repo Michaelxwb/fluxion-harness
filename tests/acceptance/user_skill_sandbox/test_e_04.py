@@ -247,10 +247,7 @@ async def test_e04_gateway_client_sends_identity_on_every_v1_call() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        if request.method == "POST" and request.url.path in {
-            "/v1/runs",
-            f"/v1/runs/{request.url.path.split('/')[-2]}/resume",
-        }:
+        if request.method == "POST" and request.url.path == "/v1/runs":
             return _sse_response(admission)
         if request.url.path.endswith("/events"):
             return _sse_response()
@@ -266,12 +263,6 @@ async def test_e04_gateway_client_sends_identity_on_every_v1_call() -> None:
         async for _ in client.create_run(request, tenant_id=TENANT):
             pass
         await client.submit_run(request, tenant_id=TENANT, idempotency_key="idem-e04-1")
-        await client.resume_run(
-            uuid.uuid4(),
-            {"input": {"text": "继续"}},
-            tenant_id=TENANT,
-            idempotency_key="idem-e04-2",
-        )
         async for _ in client.open_events(str(uuid.uuid4()), tenant_id=TENANT):
             pass
         async with client.open_event_stream(uuid.uuid4(), tenant_id=TENANT) as events:
@@ -290,7 +281,7 @@ async def test_e04_gateway_client_sends_identity_on_every_v1_call() -> None:
         await client.aclose()
 
     paths = [request.url.path for request in captured]
-    assert len(paths) == 10, paths
+    assert len(paths) == 9, paths
     assert paths.count("/v1/runs") == 2, paths
     assert "/v1/conversations" in paths
     assert sum(path.endswith("/events") for path in paths) == 2, paths
@@ -302,7 +293,6 @@ async def test_e04_gateway_client_sends_identity_on_every_v1_call() -> None:
     for name in (
         "create_run",
         "submit_run",
-        "resume_run",
         "open_events",
         "open_event_stream",
         "get_run",

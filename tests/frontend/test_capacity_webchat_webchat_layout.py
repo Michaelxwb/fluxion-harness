@@ -1,7 +1,7 @@
 """[B-291] 主题、窄屏与可访问性布局（design frontend §3.7 样式方案、§3.8 可访问性；TASK-091）。
 
 真实边界：真实聊天模块组件（`modules/webchat/components/*.tsx`、`ChatPage.tsx`）、真实 typed DTO
-（`modules/webchat/types.ts` 的 `WebchatHistoryMessage`/`WebchatAttachment`/`WebchatConfirmation`…）、
+（`modules/webchat/types.ts` 的 `WebchatHistoryMessage`/`WebchatAttachment`…）、
 真实会话状态与控制器（`conversationState.ts` 经 TASK-078 的控制器形状）、真实模块 service
 （`services/webchatApi.ts` 的 `WebchatClient`）、真实共享传输（`src/api/client.ts` 的 axios 实例、
 `src/api/authScope.ts` 的 CHAT 域接缝）、真实 Semi 组件与真实 i18n 词条——组件经真实 esbuild 打成
@@ -50,22 +50,6 @@ COMPONENTS = MODULE / "components"
 WEBCHAT_CSS = MODULE / "webchat.css"
 
 
-def test_confirmation_prompt_preserves_server_line_breaks() -> None:
-    css = WEBCHAT_CSS.read_text(encoding="utf-8")
-    prompt = re.search(r"\.chat-confirmation-prompt\s*\{([^}]*)\}", css)
-    assert prompt is not None
-    assert "white-space: pre-wrap" in prompt.group(1)
-    assert "overflow-wrap: anywhere" in prompt.group(1)
-
-
-def test_confirmation_card_appearance_keeps_viewport_pinned_to_bottom() -> None:
-    """确认卡不在 history 里：它出现/消失也必须触发底部跟随，否则会被顶到视口下方。"""
-    page = (MODULE / "ChatPage.tsx").read_text(encoding="utf-8")
-    assert "const confirmationKey = state.run?.confirmation?.submission_id ?? '';" in page
-    assert "confirmationAppeared" in page and "seenConfirmation" in page
-    assert "[viewportRef, streamingText, messageCount, loadingOlder, confirmationKey]" in page
-
-
 APP_CSS = SRC / "styles/app.css"
 MAIN_TSX = SRC / "main.tsx"
 MENU_TS = SRC / "config/menu.ts"
@@ -75,7 +59,6 @@ SHELL_TSX = COMPONENTS / "WebchatShell.tsx"
 MESSAGE_THREAD_TSX = COMPONENTS / "MessageThread.tsx"
 COMPOSER_TSX = COMPONENTS / "ChatComposer.tsx"
 RUN_ACTIONS_TSX = COMPONENTS / "RunActions.tsx"
-CONFIRMATION_TSX = COMPONENTS / "ConfirmationCard.tsx"
 SIDEBAR_TSX = COMPONENTS / "ConversationSidebar.tsx"
 
 CONVERSATION_STATE_TS = MODULE / "conversationState.ts"
@@ -304,8 +287,7 @@ script = [
           queued_at: null,
           deadline_at: null,
           started_at: '2026-10-18T17:30:01Z'
-        },
-        confirmation: null
+        }
       }
     }
   },
@@ -335,7 +317,6 @@ import { WebchatShell } from '__SHELL__';
 import { MessageThread } from '__MESSAGE_THREAD__';
 import { ChatComposer } from '__COMPOSER__';
 import { RunActions } from '__RUN_ACTIONS__';
-import { ConfirmationCard } from '__CONFIRMATION__';
 import { createConversationState } from '__STATE__';
 import { createClientConfigService } from '__CONFIG__';
 import { createWebchatClient } from '__SERVICE__';
@@ -459,8 +440,7 @@ async function controllerFor() {
             queued_at: null,
             deadline_at: null,
             started_at: '2026-10-18T17:30:01Z'
-          },
-          confirmation: null
+          }
         }
       }
     },
@@ -596,28 +576,7 @@ export async function renderScenarios(scenarios) {
         onRecover: NOOP
       })
     );
-    const confirmation = renderTree(
-      i18n,
-      React.createElement(ConfirmationCard, {
-        runId: RUN_1,
-        confirmation: {
-          submission_id: SUBMISSION_1,
-          source_event_id: EVENT_ASSISTANT,
-          prompt: '是否继续执行？',
-          options: [
-            { value: 'continue', label: '继续' },
-            { value: 'abort', label: '终止' }
-          ],
-          expires_at: CONFIRM_EXPIRES_AT
-        },
-        messageId: EVENT_USER,
-        submitting: false,
-        errorCode: null,
-        nowMs: NOW_MS,
-        onConfirm: NOOP
-      })
-    );
-    markup[scenario.id] = { shell, thread, composer, runActions, confirmation };
+    markup[scenario.id] = { shell, thread, composer, runActions };
   }
   return markup;
 }
@@ -861,7 +820,6 @@ def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
             .replace("__MESSAGE_THREAD__", str(MESSAGE_THREAD_TSX))
             .replace("__COMPOSER__", str(COMPOSER_TSX))
             .replace("__RUN_ACTIONS__", str(RUN_ACTIONS_TSX))
-            .replace("__CONFIRMATION__", str(CONFIRMATION_TSX))
             .replace("__STATE__", str(CONVERSATION_STATE_TS))
             .replace("__CONFIG__", str(CLIENT_CONFIG_TS))
             .replace("__SERVICE__", str(SERVICE_TS))
@@ -1052,7 +1010,6 @@ def test_b291_narrow_screen_keeps_composer_and_run_actions_visible(module_css: d
         ".chat-composer",
         ".chat-run-actions",
         ".chat-run-stop",
-        ".chat-confirmation-card",
     ):
         assert re.search(rf"{re.escape(selector)}\s*\{{[^}}]*display:\s*none", css) is None, (
             f"任何断点都不得隐藏 {selector}"
@@ -1076,7 +1033,6 @@ def test_b291_focus_visible_outlines_cover_chat_interactions(module_css: dict[st
         ".chat-sidebar-item-button:focus-visible",
         ".chat-composer-input:focus-visible",
         ".webchat-shell-sidebar-toggle:focus-visible",
-        ".chat-confirmation-choose:focus-visible",
     ):
         assert selector in css, f"缺少键盘焦点样式：{selector}"
     assert "@media (prefers-reduced-motion: reduce)" in css, "动效需尊重系统减弱动效设置"
@@ -1218,7 +1174,6 @@ def test_b291_rendered_message_and_run_surfaces_keep_labels_without_live_noise(
         assert 'class="chat-run-stop"' not in surface["runActions"], (
             f"{locale}: 停止动作已移到输入区，状态卡不再有独立停止区"
         )
-        assert "chat-confirmation-card" in surface["confirmation"], f"{locale}: 确认卡稳定类名"
         assert "webchat-shell-notifications" not in surface["shell"], (
             f"{locale}: 通知面板已移除，侧栏只保留会话/未读标记"
         )

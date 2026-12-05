@@ -580,7 +580,7 @@ class RunInterrupt(StandardColumnsMixin, Base):
 
 
 class RunSubmission(StandardColumnsMixin, Base):
-    """Run 创建/resume 的持久化幂等记录（B-01/RULE-api-002）。"""
+    """Run 创建/续跑的持久化幂等记录（B-01/RULE-api-002）。"""
 
     __tablename__ = "run_submission"
     __table_args__ = (

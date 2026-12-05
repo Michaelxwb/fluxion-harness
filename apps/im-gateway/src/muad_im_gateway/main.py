@@ -44,7 +44,6 @@ from .application.connector_outbound import ConnectorOutboundCommands
 from .application.console_client import ConsoleClient
 from .application.inbound import InboundPipeline
 from .application.inbound_attachments import InboundAttachmentStore
-from .application.inbound_schedules import ChatScheduleService
 from .application.inbound_streams import InboundStreamConsumer
 from .application.notification_streams import NotificationStreamHub
 from .application.runtime_client import RuntimeClient
@@ -277,9 +276,6 @@ def _build_inbound(
         # Run 终态交付的同键协调（设计 §3.6）：活跃会话收尾与兜底主动交付共用
         # `run:{run_id}:terminal`，经 Runtime 的受信 API-18 端口 reserve/ack（网关不持库）。
         channel_delivery=ActiveChannelDelivery(runtime, permission=ConsoleDeliveryPermission(console)),
-        # 聊天入口的用户动作：Draft 确认走 Worker 的 API-27。普通文本只进聊天 Run，
-        # 任务异常 Human 由聊天 Agent 的 answer_task 处理，Gateway 不再逐条消息查询待答。
-        schedules=ChatScheduleService(owner=worker, tenant_id=settings.default_tenant_id),
         # 在飞受理上限：每进程启动预算（§3.7 GATEWAY_MAX_CONCURRENT_HANDLERS）。
         max_concurrent_handlers=settings.gateway_max_concurrent_handlers,
         # 排队上限（全局/每路由/命令三条）：同一处启动预算（§3.7 GATEWAY_MAX_PENDING_*）。

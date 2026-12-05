@@ -562,19 +562,19 @@ def test_b309_driver_produces_real_http_sse_load_and_collects_real_metrics(
     assert boundary.detail, "失败必须带可核对的细节（不静默吞掉）"
 
 
-def test_b309_control_probes_cancel_confirm_renew_are_independent_and_classified(
+def test_b309_control_probes_cancel_and_renew_are_independent_and_classified(
     load_run: LoadReport,
 ) -> None:
-    """断言⑥（边界分支）：取消/确认/续租在负载中独立探测，结局显式分类且真实生效。
+    """断言⑥（边界分支）：取消/续租在负载中独立探测，结局显式分类且真实生效。
 
-    断言位置：三类探测各至少一次；取消在 PG 行上真实生效；确认给出稳定错误码或真实回执；
+    断言位置：两类探测各至少一次；取消在 PG 行上真实生效；
     续租核 epoch 且 `lease_until` 不缩短、结算落 SETTLED。
     """
     report = load_run
     probes = report.control_probes
     kinds = {probe.kind for probe in probes}
-    assert kinds == {ControlProbeKind.CANCEL, ControlProbeKind.CONFIRM, ControlProbeKind.RENEW}, (
-        "三类控制探测都必须真实执行（不是只跑其中一类）"
+    assert kinds == {ControlProbeKind.CANCEL, ControlProbeKind.RENEW}, (
+        "两类控制探测都必须真实执行（不是只跑其中一类）"
     )
     assert all(probe.latency_ms > 0 for probe in probes)
     assert all(probe.latency_ms < 15000 for probe in probes), "控制面在负载下仍被服务（不排长流队尾）"
@@ -592,12 +592,6 @@ def test_b309_control_probes_cancel_confirm_renew_are_independent_and_classified
     ]
     assert cancelled, "取消必须在 PG 行上真实生效（cancel_requested 或 CANCELLED）"
 
-    confirms = [probe for probe in probes if probe.kind is ControlProbeKind.CONFIRM]
-    assert confirms
-    for probe in confirms:
-        if probe.outcome is ProbeOutcome.REJECTED:
-            assert probe.error_code, "拒绝必须带稳定错误码（不静默）"
-
     renews = [probe for probe in probes if probe.kind is ControlProbeKind.RENEW]
     assert renews and all(probe.outcome is ProbeOutcome.OK for probe in renews)
     for probe in renews:
@@ -606,7 +600,7 @@ def test_b309_control_probes_cancel_confirm_renew_are_independent_and_classified
         assert lease.lease_until_after_epoch >= lease.lease_until_before_epoch, "续租不得缩短租约"
         assert lease.settled_state == "SETTLED", "结算落真实终态"
 
-    # 独立性：三类控制探测都在负载窗口内（与长流并行），不是负载跑完后的补测
+    # 独立性：控制探测都在负载窗口内（与长流并行），不是负载跑完后的补测
     assert all(
         report.first_start_sec <= probe.started_at <= report.finished_at for probe in probes
     ), "控制探测必须发生在负载窗口内（满载下仍可服务）"

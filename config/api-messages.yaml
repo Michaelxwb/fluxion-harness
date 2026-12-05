@@ -1133,18 +1133,6 @@ activity_messages:
     skills_header:
       zh-CN: '**可用技能（{count}）**'
       en-US: '**Available skills ({count})**'
-    confirm_usage:
-      zh-CN: '用法：/confirm <草稿编号>'
-      en-US: 'Usage: /confirm <draft-id>'
-    confirm_unsupported:
-      zh-CN: 当前入口不支持确认定时任务
-      en-US: This entry does not support confirming scheduled tasks.
-    confirm_done:
-      zh-CN: 已确认，定时任务已生效
-      en-US: Confirmed. The scheduled task is now active.
-    confirm_done_with_fire:
-      zh-CN: '已确认，定时任务首次触发：{next_fire_at}'
-      en-US: 'Confirmed. The scheduled task first fires at {next_fire_at}.'
     schedule_draft_preview_title:
       zh-CN: "定时任务预览（待确认）"
       en-US: "Scheduled task preview (pending confirmation)"

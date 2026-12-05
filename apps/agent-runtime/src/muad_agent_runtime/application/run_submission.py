@@ -1,4 +1,4 @@
-"""Run 创建/resume 提交幂等：run_submission 表的记录与重放查询。
+"""Run 创建/续跑提交幂等：run_submission 表的记录与重放查询。
 
 同键同指纹返回已提交记录（200 SSE 重放）；同键异指纹 IDEMPOTENCY_MISMATCH；
 指纹包含 run_id（resume 语义）/message 文本/message.id。
@@ -25,7 +25,6 @@ SUBMISSION_OPEN = "OPEN"
 SUBMISSION_CLOSED = "CLOSED"
 SUBMISSION_REJECTED = "REJECTED"
 ENDPOINT_CREATE_RUN = "create-run"
-ENDPOINT_RESUME_RUN = "resume-run"
 ENDPOINT_CREATE_CONVERSATION = "create-conversation"
 
 
@@ -302,11 +301,3 @@ def _now() -> Any:
     from datetime import UTC, datetime
 
     return datetime.now(UTC)
-
-
-def require_resume_idempotency(*, idempotency_key: str | None, input_id: str | None) -> str:
-    """resume 幂等键：显式 Idempotency-Key 优先，缺省取 input.id；均缺失 → COMMON_VALIDATION_ERROR。"""
-    resolved = idempotency_key or input_id
-    if not resolved:
-        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-    return resolved

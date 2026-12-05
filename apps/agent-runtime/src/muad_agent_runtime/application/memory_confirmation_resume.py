@@ -20,7 +20,7 @@ from muad_contracts.memory import (
 from muad_contracts.platform_settings import MemoryPolicySettings
 from muad_contracts.tasks import ContractModel
 from muad_logging import get_logger
-from pydantic import AwareDatetime, StrictBool, ValidationError
+from pydantic import AwareDatetime, StrictBool
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,18 +50,6 @@ _SHORT_ANSWER = re.compile(rf"({CONFIRM_VERB}|{REJECT_VERB})[。.!！]?", re.I)
 
 
 @dataclass(frozen=True, slots=True)
-class ConfirmationBinding:
-    """网页 resume 携带的原提议身份（API-08 `submission_id` + `source_event_id` 两个判别键）。
-
-    两个都要：半个绑定不是请求语义（`ResumeRunRequest` 在校验层拒绝），应用层因此不用处理
-    「只有一半」的中间态。
-    """
-
-    submission_id: UUID
-    source_event_id: UUID
-
-
-@dataclass(frozen=True, slots=True)
 class PendingConfirmation:
     interrupt: RunInterrupt
     answer: MemoryConfirmationInput
@@ -79,15 +67,9 @@ def prepare_confirmation(
     interrupts: list[RunInterrupt],
     text: str,
     *,
-    confirmation: ConfirmationBinding | None = None,
     now: datetime | None = None,
 ) -> PendingConfirmation | None:
-    """`interrupts` 是该 Run 的全部中断：终态提议的确认必须被拒，不得静默降级为普通消息。
-
-    `confirmation` 是网页 resume 的原提议身份（API-08）：给出时必须与**锁内读到的**原提议逐项
-    一致 —— 别的 submission/source 的确认不能消费本 Run 的待确认（RISK-F03），不一致即显式
-    `MEMORY_CONFIRMATION_INVALID` 且不消费 source。
-    """
+    """`interrupts` 是该 Run 的全部中断：终态提议的确认必须被拒，不得静默降级为普通消息。"""
     pending = [
         row
         for row in interrupts
@@ -127,17 +109,6 @@ def prepare_confirmation(
                 )
             observe("memory_confirmation_total", labels={"outcome": "EXPIRED"})
             raise AppError(ErrorCode.MEMORY_CONFIRMATION_EXPIRED)
-        if confirmation is not None:
-            # 带候选的 `ask_user`（HUMAN_INPUT）也经网页确认卡片 resume：它的 binding 不是记忆
-            # 提议身份，放行给 generic 路径消费（`resolve_generic_interrupts` 按 id 严格匹配）。
-            # 没有这类待问答时，binding 仍是「确认了别的东西」的显式过期，不静默降级。
-            if _has_pending_human_input(interrupts):
-                return None
-            # 网页 resume 带了原提议身份，就不能再把它当普通消息：没有可消费的中断只能显式
-            # 过期，否则模型会替一次「确认」生成新回复，用户看到的正文和真实写入事实相反。
-            observe("memory_confirmation_total", labels={"outcome": "EXPIRED"})
-            logger.warning("memory_confirmation_binding_without_pending")
-            raise AppError(ErrorCode.MEMORY_CONFIRMATION_EXPIRED)
         return None
     if len(pending) != 1:
         observe("memory_confirmation_total", labels={"outcome": "INVALID"})
@@ -156,39 +127,10 @@ def prepare_confirmation(
     else:
         observe("memory_confirmation_total", labels={"outcome": "INVALID"})
         raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
-    _assert_binding(pending[0], confirmation)
     return PendingConfirmation(
         pending[0],
         MemoryConfirmationInput(proposal_id=pending[0].id, action=action),
     )
-
-
-def _has_pending_human_input(interrupts: list[RunInterrupt]) -> bool:
-    """是否存在等待用户回答的 `ask_user` 挂起（网页确认卡片的消费对象）。
-
-    带候选（点选）与纯自由文本（`options_json` 为空）都属于网页可消费的 `HUMAN_INPUT`，
-    因此不按 `options_json` 非空过滤——否则 free_text 问询会被误判为「确认了别的东西」而过期。
-    """
-    return any(
-        row.interrupt_type == "HUMAN_INPUT" and row.status == "WAITING" for row in interrupts
-    )
-
-
-def _assert_binding(interrupt: RunInterrupt, confirmation: ConfirmationBinding | None) -> None:
-    """原提议身份逐项复核（锁内、消费之前）：坏提议或不一致一律 INVALID，不消费 source。"""
-    if confirmation is None:
-        return
-    try:
-        proposal = MemoryConfirmationProposal.model_validate(interrupt.proposal_json)
-    except ValidationError as exc:
-        observe("memory_confirmation_total", labels={"outcome": "INVALID"})
-        raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID) from exc
-    if (
-        proposal.submission_id != confirmation.submission_id
-        or proposal.evidence.source_event_id != confirmation.source_event_id
-    ):
-        observe("memory_confirmation_total", labels={"outcome": "INVALID"})
-        raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
 
 
 async def consume_confirmation(

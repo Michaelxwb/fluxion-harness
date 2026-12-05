@@ -251,7 +251,7 @@ def test_b401_replay_restores_elapsed_and_wait_does_not_grow():
     state = ExecutionProgress(clock=lambda: now[0])
     state.apply(SseEvent("run.created", {}, timestamp=timestamp))
     assert state.elapsed_seconds == 5
-    state.apply(SseEvent("interrupt.required", {}))
+    state.apply(SseEvent("run.stage", {"stage": "WAITING_INPUT"}))
     now[0] += 3600
     assert state.elapsed_seconds == 5
     resumed = ExecutionProgress(clock=lambda: now[0])

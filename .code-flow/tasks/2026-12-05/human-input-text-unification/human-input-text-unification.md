@@ -381,7 +381,7 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
   - webchat-typecheck PASS exit=0
 ## TASK-006: 删除卡片与 resume 公共协议
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005
 - **Source**: human-input-text-unification.backend.design.md#42-删除的公共契约, human-input-text-unification.backend.design.md#44-删除的-runtimegateway-路由, human-input-text-unification.prd.md#FEAT-05
 - **Scenarios**: S-13, S-14, E-06, B-04
@@ -417,12 +417,12 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
 
 ### Checklist
 
-- [ ] 契约中的确认卡/Draft 卡/resume DTO 与事件类型全部删除
-- [ ] Runtime `/resume` 路由与方法删除，普通消息续接不受影响
-- [ ] Gateway resume 路由与旧事件分支删除，`run.stage` 仍驱动等待状态
-- [ ] `/confirm <draft_id>` 命令分支与 `ChatScheduleService` 装配删除；`HUMAN_INPUT_INVALID` 纠错分支保留且文案与新口径一致
-- [ ] `api/harness-api` 的 SSE 契约说明去掉 `/v1/runs/{id}/resume`；文档与配置清单同步，代码检索无残留
-- [ ] 声明测试通过
+- [x] 契约中的确认卡/Draft 卡/resume DTO 与事件类型全部删除
+- [x] Runtime `/resume` 路由与方法删除，普通消息续接不受影响
+- [x] Gateway resume 路由与旧事件分支删除，`run.stage` 仍驱动等待状态
+- [x] `/confirm <draft_id>` 命令分支与 `ChatScheduleService` 装配删除；`HUMAN_INPUT_INVALID` 纠错分支保留且文案与新口径一致
+- [x] `api/harness-api` 的 SSE 契约说明去掉 `/v1/runs/{id}/resume`；文档与配置清单同步，代码检索无残留
+- [x] 声明测试通过
 
 ### Spec Delta
 
@@ -433,11 +433,13 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
 ### Log
 
 - [2026-12-05] created
+- [2026-12-05T14:41:34.420Z] started tests=bf76f3e146a6
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-05T14:42:36.552Z PASS commands=1/1 executed=1 deduped=0 elapsed=52979ms tests=bf76f3e146a6 head=b8911e3e9ae7 dirty=1
+  - card-protocol-removed PASS exit=0
 ## TASK-007: 全链路回归与规范收口
 
 - **Status**: draft

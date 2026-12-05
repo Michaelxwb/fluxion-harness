@@ -29,24 +29,21 @@ from typing import Any
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts import MAX_PAGE_SIZE, DraftStatus, RunStatus
+from muad_contracts import MAX_PAGE_SIZE, RunStatus
 from muad_contracts.webchat import (
     ActiveRunStatus,
     ConversationStatus,
     WebchatActiveRun,
     WebchatAttachment,
-    WebchatConfirmation,
     WebchatConversationDetail,
     WebchatConversationItem,
     WebchatConversationPage,
     WebchatConversationScope,
     WebchatHistoryMessage,
     WebchatMessagePage,
-    WebchatScheduleDraftReady,
 )
 from muad_logging import get_logger
 from pydantic import ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
@@ -67,10 +64,6 @@ from .channel_conversations import (
 from .conversation_policy import ConversationPolicy, assert_conversation_live
 from .execution_status import project_execution_status
 from .public_events import PUBLIC_MESSAGE_EVENT_TYPES, project_public_fact, visible_attachment_ids
-from .schedule_draft_events import (
-    SCHEDULE_DRAFT_READY_EVENT,
-    SCHEDULE_DRAFT_READY_STREAM_TYPE,
-)
 
 logger = get_logger(__name__)
 
@@ -184,17 +177,8 @@ def _message_conditions(
     return [
         CanonicalEvent.tenant_id == scope.tenant_id,
         CanonicalEvent.conversation_id == conversation_id,
-        # 发布事实与 Draft 卡片都是**可见条目**（承载文件/待确认配置）：它们参加分页与
-        # 总量，总水位因此自洽；刷新后确认卡片仍然在这里，而不是只存在于当次的 SSE。
-        # 卡片按 `event_type + stream_type` 这一对判定：只有事件名相同、流类型不同的私有行
-        # 不能借历史查询冒充成一张可确认的卡片。
-        sa.or_(
-            CanonicalEvent.event_type.in_((*PUBLIC_MESSAGE_EVENT_TYPES, PUBLISH_EVENT_TYPE)),
-            sa.and_(
-                CanonicalEvent.event_type == SCHEDULE_DRAFT_READY_EVENT,
-                CanonicalEvent.stream_type == SCHEDULE_DRAFT_READY_STREAM_TYPE,
-            ),
-        ),
+        # 发布事实是可见条目（承载文件）：它们参加分页与总量，总水位因此自洽。
+        CanonicalEvent.event_type.in_((*PUBLIC_MESSAGE_EVENT_TYPES, PUBLISH_EVENT_TYPE)),
         ~_hidden_confirmation_receipt(watermark),
         # 无 Run 归属的历史事件无法证实来源，不冒认成网页历史（与「无法证实归属保留审计」同口径）。
         CanonicalEvent.run_id.is_not(None),
@@ -318,43 +302,6 @@ def _publication_message(
     )
 
 
-def _draft_ids(rows: Sequence[Any]) -> list[uuid.UUID]:
-    """本页卡片引用的 Draft 身份（坏载荷不在这里裁决，留给 `_draft_message` 显式失败）。"""
-    ids: list[uuid.UUID] = []
-    for row in rows:
-        if row.event_type != SCHEDULE_DRAFT_READY_EVENT:
-            continue
-        try:
-            ids.append(WebchatScheduleDraftReady.model_validate(row.payload_json).draft_id)
-        except ValidationError:
-            continue
-    return ids
-
-
-def _draft_message(
-    row: Any, statuses: Mapping[uuid.UUID, DraftStatus]
-) -> WebchatHistoryMessage:
-    """Draft 卡片 → 一条空正文助手条目（载荷本身就是卡片公开 DTO）。
-
-    坏载荷是已知公开事件的内部错误：显式失败，不静默当过滤（否则用户会以为任务已建好）。
-    确认状态按本页批量读出的 `statuses` 挂上；查不到就是不可知（客户端不得确认）。
-    """
-    try:
-        draft = WebchatScheduleDraftReady.model_validate(row.payload_json)
-    except ValidationError as exc:
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-    return WebchatHistoryMessage(
-        event_id=row.id,
-        seq=row.seq,
-        run_id=row.run_id,
-        role="ASSISTANT",
-        text="",
-        draft=draft,
-        draft_status=statuses.get(draft.draft_id),
-        created_at=row.create_time,
-    )
-
-
 class WebchatHistoryService:
     """历史读取服务：真实 PG 查询 + 安全公开投影（读取路径不做任何写入）。"""
 
@@ -391,11 +338,10 @@ class WebchatHistoryService:
         *,
         policy: ConversationPolicy | None = None,
     ) -> WebchatConversationDetail:
-        """API-15：核属后的会话详情（活跃 Run 供打开历史后的恢复，不暴露内部快照）。
+        """API-15：核属后的会话详情（活跃 Run 只给状态与阶段，不暴露内部快照）。
 
-        `active_run.confirmation` 是**待确认恢复**（TASK-056）：完整候选（prompt 含键/类别/
-        内容/来源原话/有效期）加 resume 语义的选项值 —— 客户端回传的 `selection` 就是这里的
-        `value`，绑定用的 `submission_id`/`source_event_id` 也是这里的字段。
+        题干/预览/回执都是普通历史消息；`active_run.status == WAITING_INPUT` 只表示等待回答，
+        客户端用普通消息接口回答，不再有确认卡或恢复身份。
         """
         conversation = await load_explicit_conversation(
             self._session, _conversation_scope(scope), conversation_id
@@ -470,8 +416,7 @@ class WebchatHistoryService:
             scope, conversation.id, watermark, page=page, page_size=page_size
         )
         artifacts = await self._artifacts_for(scope, rows)
-        draft_statuses = await self._draft_statuses(scope, rows)
-        items = self._message_items(rows, artifacts, draft_statuses)
+        items = self._message_items(rows, artifacts)
         return WebchatMessagePage(
             items=items, page=page, page_size=page_size, total=total, through_seq=watermark
         )
@@ -585,16 +530,7 @@ class WebchatHistoryService:
             id=run.id,
             status=_active_run_status(run.status),
             execution_status=project_execution_status(run),
-            confirmation=await self._confirmation_view(run),
         )
-
-    async def _confirmation_view(self, run: RunRecord) -> WebchatConfirmation | None:
-        """人工确认已文本化：题干/预览都是普通消息，等待态不再投影卡片。
-
-        `WebchatActiveRun.confirmation` 字段与旧卡片投影随本需求删除；这里保留函数只为
-        兼容当前响应形状（字段在修改 Run 的公共契约时移除）。
-        """
-        return None
 
     async def _message_page(
         self,
@@ -632,7 +568,6 @@ class WebchatHistoryService:
         self,
         rows: Sequence[Any],
         artifacts: Mapping[uuid.UUID, Artifact],
-        draft_statuses: Mapping[uuid.UUID, DraftStatus],
     ) -> list[WebchatHistoryMessage]:
         """页内条目：可见消息 + 发布事实。
 
@@ -644,10 +579,6 @@ class WebchatHistoryService:
         entries: list[tuple[int, WebchatHistoryMessage]] = []
         answers: set[int] = set()
         for row in reversed(rows):
-            if row.event_type == SCHEDULE_DRAFT_READY_EVENT:
-                card = _draft_message(row, draft_statuses)
-                entries.append((card.seq, card))
-                continue
             if row.event_type == PUBLISH_EVENT_TYPE:
                 published = _publication_message(row, artifacts)
                 publications.setdefault(published.run_id, []).append(published)
@@ -674,47 +605,6 @@ class WebchatHistoryService:
             entries.extend((message.seq, message) for message in messages)
         entries.sort(key=lambda pair: pair[0])
         return [item for _, item in entries]
-
-    async def _draft_statuses(
-        self, scope: HistoryScope, rows: Sequence[Any]
-    ) -> dict[uuid.UUID, DraftStatus]:
-        """本页 Draft 卡片的确认状态：跨 Owner Schema 只读聚合（harness-data 同条约定）。
-
-        只读、带 `tenant_id`/`owner_user_id`/`is_deleted = false`、页内**一次**批量查询
-        （不做逐卡关联）。`task.task_schedule_draft` 的所有权仍在 Worker，这里只读状态
-        与身份三列。读取失败降级为空：卡片按「状态不可知」渲染，不失败整页。
-        """
-        draft_ids = _draft_ids(rows)
-        if not draft_ids:
-            return {}
-        statement = sa.text(
-            "SELECT id, status FROM task.task_schedule_draft "
-            "WHERE id IN :draft_ids AND tenant_id = :tenant_id "
-            "AND owner_user_id = :owner_user_id AND is_deleted = false"
-        ).bindparams(sa.bindparam("draft_ids", expanding=True))
-        try:
-            result = await self._session.execute(
-                statement,
-                {
-                    "draft_ids": draft_ids,
-                    "tenant_id": scope.tenant_id,
-                    "owner_user_id": scope.user_id,
-                },
-            )
-        except SQLAlchemyError:
-            logger.warning("webchat_draft_status_unavailable", exc_info=True)
-            return {}
-        statuses: dict[uuid.UUID, DraftStatus] = {}
-        for row in result:
-            try:
-                statuses[row.id] = DraftStatus(row.status)
-            except ValueError:
-                # 词表外的取值只让这一张卡片变成"状态不可知"，不失败整页。
-                logger.warning(
-                    "webchat_draft_status_unrecognized",
-                    extra={"status": str(row.status)},
-                )
-        return statuses
 
     async def _artifacts_for(
         self, scope: HistoryScope, rows: Sequence[Any]

@@ -17,9 +17,8 @@ from pydantic import (
 
 from .attachments import SUPPORTED_UPLOAD_FORMATS, AttachmentFormat
 from .channel import MAX_PAGE_SIZE, AttachmentKind
-from .enums import DraftKind, DraftStatus, RunStatus, ScheduleMode
+from .enums import RunStatus
 from .platform_settings import WebchatSettings, parse_platform_settings
-from .scheduling import SchedulePreview
 from .tasks import ContractModel
 
 
@@ -294,23 +293,6 @@ class WebchatAttachment(WebchatFileMetadata):
     available: StrictBool
 
 
-class WebchatScheduleDraftReady(WebchatContract):
-    """定时任务 Draft 的确认卡片事实（design §3.2.8 / §3.5.10）。
-
-    它**不是** Run 的 `confirmation.required`：后者绑定同一次 Run 的 interrupt + resume，
-    确认的是「这个 Run 是否继续」；这里是一个跨 Run 存在的待确认配置，确认走 surface 的
-    确认端点（API-31 → API-27），与 Run 生命周期无关。两者共用一个词表会让客户端调错端点。
-    载荷只含卡片要展示的事实：身份/hash/模式/脱敏预览/过期时刻，没有 Secret 位置。
-    """
-
-    draft_id: UUID
-    draft_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    kind: DraftKind
-    mode: ScheduleMode
-    preview: SchedulePreview
-    expires_at: AwareDatetime
-
-
 class WebchatHistoryMessage(WebchatContract):
     event_id: UUID
     seq: ChatPositiveCount
@@ -318,18 +300,6 @@ class WebchatHistoryMessage(WebchatContract):
     role: Literal["USER", "ASSISTANT"]
     text: StrictStr
     attachments: list[WebchatAttachment] = Field(default_factory=list)
-    #: 定时任务卡片：Draft 事件不是普通消息，但它必须能以同一条持久事实回到历史里
-    #: （刷新后仍可确认），因此挂在助手条目上而不是另造一种历史条目。只有卡片条目带这个键，
-    #: 普通消息的线格式不因此多一个 `draft: null`。
-    draft: WebchatScheduleDraftReady | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    #: 卡片的确认状态：历史投影按跨 Owner Schema 只读聚合从 `task.task_schedule_draft.status`
-    #: 读出，刷新后直接据它渲染（不需要客户端再单独查一次）。缺省表示状态不可知——
-    #: 客户端必须按不可确认处理，不得当成 PENDING。
-    draft_status: DraftStatus | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     #: canonical 事件落库时间（消息发送/接收的权威时刻，页面只展示不推算）。
     created_at: AwareDatetime
 
@@ -365,69 +335,10 @@ class WebchatExecutionStatus(WebchatContract):
         return self
 
 
-class WebchatConfirmationOption(WebchatContract):
-    value: ChatText
-    label: ChatText
-
-
-class WebchatConfirmation(WebchatContract):
-    submission_id: UUID
-    source_event_id: UUID
-    #: 两类确认卡的消费语义不同：自定义记忆确认是服务端动词命令，普通 ask_user 是选项 id/自定义原文。
-    #: 前端按此选择 TEXT / SELECTION 恢复契约，不从选项文案反推。
-    kind: Literal["MEMORY", "HUMAN_INPUT"]
-    prompt: ChatText
-    #: 候选选项；可为空——为空表示纯自由文本问询（见 `free_text`）。
-    options: list[WebchatConfirmationOption] = Field(default_factory=list)
-    expires_at: AwareDatetime
-    #: 是否允许「选项之外自由输入」。默认否——是/否、审核批准/拒绝这类场景只允许点选，
-    #: 避免用户绕过固定选项乱填。仅当模型显式声明时前端才在按钮外再给一个输入框。
-    allow_custom: bool = False
-    #: 是否多选（一次可勾多个选项）。默认否——单选，`selection` 是单个 option.value。
-    #: 多选时前端可勾多个，`selection` 以换行分隔的多个 value 提交，后端逐个校验。
-    multi_select: bool = False
-    #: 纯自由文本问询（无候选选项，用户直接打字回答）。此类 `options` 必为空。
-    free_text: bool = False
-
-    @model_validator(mode="after")
-    def _distinct_options(self) -> Self:
-        values = [option.value for option in self.options]
-        if len(set(values)) != len(values):
-            raise ValueError("confirmation option values must be distinct")
-        return self
-
-
-class WebchatResumeRequest(WebchatContract):
-    submission_id: UUID
-    source_event_id: UUID
-    message_id: ChatText
-    #: TEXT：服务端给文本渠道的动词命令（记忆确认）；SELECTION：普通 ask_user 的
-    #: 选项 id 与自定义原文分开提交。两者不共用文本解析器。
-    answer_kind: Literal["TEXT", "SELECTION"] = "TEXT"
-    selection: ChatText | None = None
-    option_ids: list[ChatText] = Field(default_factory=list)
-    custom_text: ChatText | None = None
-
-    @model_validator(mode="after")
-    def _answer_shape(self) -> Self:
-        if self.answer_kind == "TEXT":
-            if self.selection is None:
-                raise ValueError("TEXT answer requires selection")
-            if self.option_ids or self.custom_text is not None:
-                raise ValueError("TEXT answer cannot carry option_ids/custom_text")
-            return self
-        if self.selection is not None:
-            raise ValueError("SELECTION answer cannot carry selection")
-        if not self.option_ids and self.custom_text is None:
-            raise ValueError("SELECTION answer requires option_ids or custom_text")
-        return self
-
-
 class WebchatActiveRun(WebchatContract):
     id: UUID
     status: ActiveRunStatus
     execution_status: WebchatExecutionStatus
-    confirmation: WebchatConfirmation | None = None
 
 
 #: 受理响应头：Runtime 在 202/SSE 响应头里带回受理裁决与阶段投影，Gateway 不必再读首帧/重查 Run。
@@ -465,15 +376,6 @@ class WebchatRunCancelResult(WebchatContract):
     run_id: UUID
     status: RunDisplayStatus
     cancel_requested: StrictBool
-
-
-class WebchatResumeReceipt(WebchatContract):
-    """API-08 恢复回执：原 Run 继续执行后的真实阶段（不伪造进度）。"""
-
-    run_id: UUID
-    submission_id: UUID
-    status: RunStatus
-    execution_status: WebchatExecutionStatus
 
 
 class WebchatConversationDeletion(WebchatContract):

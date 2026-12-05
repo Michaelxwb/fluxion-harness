@@ -1,4 +1,4 @@
-"""B-15: real Gateway routing, Runtime API/resume, PG and model request capture."""
+"""B-15: real Gateway routing, Runtime create_run continuation, PG and model request capture."""
 
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -181,60 +181,6 @@ def test_short_confirmation_without_pending_is_a_normal_message() -> None:
 
     assert prepare_confirmation([], "确认") is None
     assert prepare_confirmation([], "拒绝") is None
-
-
-def _human_input_interrupt(*, options: list[dict[str, str]], status: str = "WAITING"):
-    from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt
-
-    return RunInterrupt(
-        tenant_id="t",
-        run_id=uuid4(),
-        conversation_id=uuid4(),
-        interrupt_type="HUMAN_INPUT",
-        prompt_text="pick one",
-        options_json=options,
-        status=status,
-    )
-
-
-def test_binding_with_pending_option_human_input_resumes_generically() -> None:
-    """带候选的 ask_user 也经网页卡片 resume：binding 放行给 generic 路径，不报记忆过期。"""
-    from muad_agent_runtime.application.dto import ConfirmationBinding
-    from muad_agent_runtime.application.memory_confirmation_resume import prepare_confirmation
-
-    interrupt = _human_input_interrupt(options=[{"id": "approve", "name": "批准"}])
-    binding = ConfirmationBinding(submission_id=uuid4(), source_event_id=uuid4())
-    # 没有 MEMORY_CONFIRMATION 待确认，但有带候选的 HUMAN_INPUT → 不报过期，交由 generic 处理。
-    assert prepare_confirmation([interrupt], "approve", confirmation=binding) is None
-
-
-def test_binding_with_pending_free_text_human_input_resumes_generically() -> None:
-    """无候选的自由问答（free_text）也是待回答的 HUMAN_INPUT：binding 放行给 generic，不报过期。
-
-    自由问答的 `options_json` 是空数组，但它是网页可消费的 `HUMAN_INPUT`；不能因为候选为空就
-    误判为「确认了别的东西」而过期（否则 free_text 卡片提交必然 410）。
-    """
-    from muad_agent_runtime.application.dto import ConfirmationBinding
-    from muad_agent_runtime.application.memory_confirmation_resume import prepare_confirmation
-
-    binding = ConfirmationBinding(submission_id=uuid4(), source_event_id=uuid4())
-    interrupt = _human_input_interrupt(options=[])  # 无候选的自由问答
-    assert prepare_confirmation([interrupt], "anything", confirmation=binding) is None
-
-
-def test_binding_without_any_pending_is_still_expired() -> None:
-    """真正没有待回答的中断时，带 binding 的 resume 仍显式过期（不静默降级）。"""
-    from muad_agent_runtime.application.dto import ConfirmationBinding
-    from muad_agent_runtime.application.memory_confirmation_resume import prepare_confirmation
-    from muad_api import AppError
-    from muad_api.error_codes import ErrorCode
-
-    binding = ConfirmationBinding(submission_id=uuid4(), source_event_id=uuid4())
-    # 已 RESOLVED 的 HUMAN_INPUT 不再等待回答，等价于没有 pending。
-    interrupt = _human_input_interrupt(options=[], status="RESOLVED")
-    with pytest.raises(AppError) as excinfo:
-        prepare_confirmation([interrupt], "anything", confirmation=binding)
-    assert excinfo.value.code == ErrorCode.MEMORY_CONFIRMATION_EXPIRED
 
 
 def test_parse_options_validates_and_normalizes() -> None:
@@ -506,36 +452,33 @@ async def test_local_b15_expired_absolute_run_deadline_prevents_save_and_resume(
         assert await rows(stack, UserMemory) == [] and stack.captured == []
 
 
-async def test_local_b15_bound_resume_without_pending_confirmation_is_expired_not_a_normal_message(
+async def test_local_b15_confirmation_for_a_closed_proposal_is_expired_not_a_normal_message(
     async_tool_database, monkeypatch
 ):
-    """网页 resume 带原提议身份时，没有可消费中断只能显式过期，不得降级成普通消息执行模型。"""
+    """点名一个已结束的提议：显式过期，不得降级成普通消息执行模型。"""
     async with confirmation_stack(async_tool_database, monkeypatch) as stack:
         async with stack.factory.begin() as session:
             interrupt = await session.get(RunInterrupt, stack.proposal_id)
             interrupt.status = "RESOLVED"
-        response = await stack.explicit(
-            f"确认 {stack.proposal_id}", confirmation=(uuid4(), uuid4())
-        )
-        assert response.status_code == 410
-        assert response.json()["code"] == "MEMORY_CONFIRMATION_EXPIRED"
+        with pytest.raises(AppError) as exc:
+            await stack.submit(f"确认 {stack.proposal_id}")
+        assert exc.value.code == ErrorCode.MEMORY_CONFIRMATION_EXPIRED
         assert (await rows(stack, RunRecord))[0].status == "WAITING_INPUT"
         assert await rows(stack, UserMemory) == [] and stack.captured == []
 
 
-async def test_local_b15_other_user_cannot_confirm_in_gateway_or_explicit_resume(
+async def test_local_b15_other_user_cannot_confirm_in_gateway(
     async_tool_database, monkeypatch
 ):
     async with confirmation_stack(async_tool_database, monkeypatch) as stack:
         wrong = uuid4()
-        with pytest.raises(AppError):
+        with pytest.raises(AppError) as exc:
             await stack.submit(f"确认 {stack.proposal_id}", user=wrong)
-        response = await stack.explicit(f"确认 {stack.proposal_id}", user=wrong)
-        assert response.status_code == 404
+        assert exc.value.code == ErrorCode.COMMON_NOT_FOUND
         assert (await rows(stack, RunInterrupt))[0].status == "WAITING"
         assert await rows(stack, UserMemory) == [] and stack.captured == []
-        response = await stack.explicit(f"确认 {stack.proposal_id}")
-        assert response.status_code == 200 and len(await rows(stack, UserMemory)) == 1
+        await stack.submit(f"确认 {stack.proposal_id}")
+        assert len(await rows(stack, UserMemory)) == 1
 
 
 async def test_local_b15_repeated_message_replays_and_changed_payload_is_rejected(
@@ -696,96 +639,6 @@ async def test_local_b15_confirmation_reports_and_uses_frozen_ttl(async_tool_dat
         assert datetime.fromisoformat(resolved.payload_json["expires_at"]) == memory.expires_at
 
 
-async def test_local_b15_explicit_resume_keeps_real_input_id_distinct_from_transport_key(
-    async_tool_database, monkeypatch
-):
-    async with confirmation_stack(async_tool_database, monkeypatch) as stack:
-        response = await stack.explicit(
-            f"确认 {stack.proposal_id}", message_id="real-input-id", key="transport-key"
-        )
-        assert response.status_code == 200
-        memory = (await rows(stack, UserMemory))[0]
-        user = next(
-            row for row in await rows(stack, CanonicalEvent) if row.id == memory.confirmation_event_id
-        )
-        assert user.payload_json["message_id"] == "real-input-id"
-        assert (await rows(stack, RunRecord))[0].input_message_id == "real-input-id"
-        submission = next(row for row in await rows(stack, RunSubmission) if row.id == user.submission_id)
-        assert submission.idempotency_key == "transport-key"
-
-
-@pytest.mark.parametrize("terminal", ["COMPLETED", "FAILED", "CANCELLED"])
-async def test_local_b15_terminal_run_takes_priority_over_confirmation(
-    async_tool_database, monkeypatch, terminal
-):
-    async with confirmation_stack(async_tool_database, monkeypatch) as stack:
-        async with stack.factory.begin() as session:
-            await session.execute(
-                sa.update(RunRecord).where(RunRecord.id == stack.run.id).values(status=terminal)
-            )
-        before = len(await rows(stack, CanonicalEvent)), len(await rows(stack, RunSubmission))
-        response = await stack.explicit(f"确认 {stack.proposal_id}")
-        assert response.status_code == 200 and terminal in response.text
-        assert (await rows(stack, RunRecord))[0].status == terminal
-        assert (await rows(stack, RunInterrupt))[0].status == "WAITING"
-        assert before == (len(await rows(stack, CanonicalEvent)), len(await rows(stack, RunSubmission)))
-        assert await rows(stack, UserMemory) == [] and stack.captured == []
-
-
-async def test_generic_option_human_input_has_no_confirmation_card(async_tool_database):
-    """ask_user 已文本化：带候选的挂起也不再投影确认卡片。"""
-    from muad_agent_runtime.application.webchat_history import WebchatHistoryService
-
-    from tests.agent_runtime.memory_confirmation_support import source
-
-    factory, run, _identity, _submission = await source(async_tool_database)
-    run.status = "WAITING_INPUT"
-    async with factory.begin() as session:
-        (await session.get(RunRecord, run.id)).status = "WAITING_INPUT"
-        session.add(
-            RunInterrupt(
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                conversation_id=run.conversation_id,
-                interrupt_type="HUMAN_INPUT",
-                prompt_text="是否执行该审批命令？",
-                options_json=[{"id": "approve", "name": "批准"}, {"id": "reject", "name": "拒绝"}],
-                status="WAITING",
-                expires_at=datetime.now(UTC) + timedelta(minutes=5),
-            )
-        )
-    async with factory() as session:
-        card = await WebchatHistoryService(session)._confirmation_view(run)
-    assert card is None
-
-
-async def test_free_form_human_input_has_no_confirmation_card(async_tool_database):
-    """无候选的 ask_user 挂起同样不投影卡片：题干已经是普通消息。"""
-    from muad_agent_runtime.application.webchat_history import WebchatHistoryService
-
-    from tests.agent_runtime.memory_confirmation_support import source
-
-    factory, run, _identity, _submission = await source(async_tool_database)
-    run.status = "WAITING_INPUT"
-    async with factory.begin() as session:
-        (await session.get(RunRecord, run.id)).status = "WAITING_INPUT"
-        session.add(
-            RunInterrupt(
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                conversation_id=run.conversation_id,
-                interrupt_type="HUMAN_INPUT",
-                prompt_text="请提供 ticket",
-                options_json=[],
-                status="WAITING",
-                expires_at=datetime.now(UTC) + timedelta(minutes=5),
-            )
-        )
-    async with factory() as session:
-        card = await WebchatHistoryService(session)._confirmation_view(run)
-    assert card is None
-
-
 def _option_interrupt(*, allow_custom: bool | None, run=None):
     from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt
 
@@ -934,31 +787,3 @@ async def test_resume_multi_select_allows_custom_when_enabled(async_tool_databas
     }
 
 
-async def test_expired_generic_human_input_is_not_projected_as_an_active_card(
-    async_tool_database,
-):
-    """过期但仍为 WAITING 的普通问答不能在详情里继续显示成可操作卡片。"""
-    from muad_agent_runtime.application.webchat_history import WebchatHistoryService
-
-    from tests.agent_runtime.memory_confirmation_support import source
-
-    factory, run, _identity, _submission = await source(async_tool_database)
-    async with factory.begin() as session:
-        current = await session.get(RunRecord, run.id)
-        assert current is not None
-        current.status = "WAITING_INPUT"
-        session.add(
-            RunInterrupt(
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                conversation_id=run.conversation_id,
-                interrupt_type="HUMAN_INPUT",
-                prompt_text="选一个",
-                options_json=[{"id": "a", "name": "A"}],
-                status="WAITING",
-                expires_at=datetime.now(UTC) - timedelta(seconds=1),
-            )
-        )
-    async with factory() as session:
-        card = await WebchatHistoryService(session)._confirmation_view(run)
-    assert card is None

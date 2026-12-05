@@ -3,15 +3,13 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, Self
+from typing import Any
 
 from muad_contracts import CancelSource, ChannelContext, RunStatus, WaitReason
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict
 
 from ..infrastructure.models.runtime import Conversation, RunRecord, RuntimeSnapshot
 from .execution_status import project_execution_status
-from .human_input_parser import StructuredHumanAnswer
-from .memory_confirmation_resume import ConfirmationBinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,55 +21,6 @@ class RunWaitSummary:
     pending_join_count: int
     pending_submission_count: int
     continuation_count: int
-
-
-class ResumeInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str | None = None
-    type: Literal["text"] = "text"
-    text: str = ""
-
-
-class ResumeRunRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    platform_user_id: uuid.UUID
-    input: ResumeInput
-    #: 待确认恢复的原提议身份（API-08 `WebchatResumeRequest` 的两个判别键）：要么都给、要么都
-    #: 不给 —— 半个绑定不是请求语义，显式拒绝；给了就在锁内逐项复核（`ConfirmationBinding`）。
-    submission_id: uuid.UUID | None = None
-    source_event_id: uuid.UUID | None = None
-    #: 普通 ask_user 卡片的提交载荷：选项 id 与自定义原文分开，禁止再用文本语法解释。
-    answer_kind: Literal["TEXT", "SELECTION"] = "TEXT"
-    option_ids: list[str] = []
-    custom_text: str | None = None
-
-    @model_validator(mode="after")
-    def _confirmation_binding_is_complete(self) -> Self:
-        if (self.submission_id is None) != (self.source_event_id is None):
-            raise ValueError("confirmation binding requires both submission_id and source_event_id")
-        if self.answer_kind == "TEXT":
-            if self.option_ids or self.custom_text is not None:
-                raise ValueError("TEXT answer cannot carry option_ids/custom_text")
-        elif not self.option_ids and self.custom_text is None:
-            raise ValueError("SELECTION answer requires option_ids or custom_text")
-        return self
-
-    def confirmation_binding(self) -> ConfirmationBinding | None:
-        """请求字段 → 应用层绑定对象（无绑定返回 None；半个绑定在校验层已被拒）。"""
-        if self.submission_id is None or self.source_event_id is None:
-            return None
-        return ConfirmationBinding(
-            submission_id=self.submission_id, source_event_id=self.source_event_id
-        )
-
-    def structured_answer(self) -> StructuredHumanAnswer | None:
-        if self.answer_kind != "SELECTION":
-            return None
-        return StructuredHumanAnswer(
-            option_ids=tuple(self.option_ids), custom_text=self.custom_text
-        )
 
 
 class CancelActiveRequest(BaseModel):

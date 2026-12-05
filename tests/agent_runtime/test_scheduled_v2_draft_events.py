@@ -26,6 +26,7 @@ from muad_agent_runtime.application.public_events import (
 )
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.schedule_draft_events import (
+    ScheduleDraftPreview,
     publish_schedule_draft_preview,
 )
 from muad_agent_runtime.application.webchat_history import HistoryScope, WebchatHistoryService
@@ -37,8 +38,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
 )
 from muad_contracts.enums import RunStatus
-from muad_contracts.scheduling import ScheduleDiffEntry
-from muad_contracts.webchat import WebchatHistoryMessage, WebchatScheduleDraftReady
+from muad_contracts.scheduling import ScheduleDiffEntry, SchedulePreview
+from muad_contracts.webchat import WebchatHistoryMessage
 
 from agent_runtime.conftest import TenantContext
 
@@ -105,37 +106,38 @@ async def run_id(tenant: TenantContext, conversation: uuid.UUID) -> uuid.UUID:
     return await _seed_run(tenant, conversation)
 
 
-def _card(**overrides: object) -> WebchatScheduleDraftReady:
+def _card(**overrides: object) -> ScheduleDraftPreview:
     payload: dict[str, object] = {
         "draft_id": uuid.uuid4(),
         "draft_hash": "sha256:" + "a" * 64,
         "kind": "CREATE",
-        "mode": "REMINDER",
-        "preview": {
-            "mode": "REMINDER",
-            "payload": {"kind": "REMINDER", "text": "开周会"},
-            "session_target": "isolated",
-            "what": "开周会",
-            "when": "CRON 0 9 * * * (Asia/Shanghai)",
-            "first_fire_at": "2026-11-16T01:00:00+00:00",
-            "delivery": "NONE",
-            "tools_allow": [],
-            "budget_source": "NONE",
-            "dependencies": [],
-            "budget": {},
-            "diff": [],
-        },
-        "expires_at": "2026-11-16T01:00:00+00:00",
+        "expires_at": datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC),
+        "preview": SchedulePreview.model_validate(
+            {
+                "mode": "REMINDER",
+                "payload": {"kind": "REMINDER", "text": "开周会"},
+                "session_target": "isolated",
+                "what": "开周会",
+                "when": "CRON 0 9 * * * (Asia/Shanghai)",
+                "first_fire_at": "2026-11-16T01:00:00+00:00",
+                "delivery": "NONE",
+                "tools_allow": [],
+                "budget_source": "NONE",
+                "dependencies": [],
+                "budget": {},
+                "diff": [],
+            }
+        ),
     }
     payload.update(overrides)
-    return WebchatScheduleDraftReady.model_validate(payload)
+    return ScheduleDraftPreview(**payload)
 
 
 async def _publish(
     tenant: TenantContext,
     conversation_id: uuid.UUID,
     run_id: uuid.UUID,
-    card: WebchatScheduleDraftReady,
+    card: ScheduleDraftPreview,
 ) -> int:
     return await publish_schedule_draft_preview(
         get_session_factory,
@@ -195,7 +197,6 @@ async def test_draft_preview_is_a_persisted_assistant_message(
     history_fact = project_public_fact(row, {})
     assert isinstance(history_fact, WebchatHistoryMessage)
     assert history_fact.text == text
-    assert history_fact.draft is None
     # 消息行归历史；SSE 侧不重复投影同一条消息。
     assert project_public_stream_event(row, {}) is None
 
@@ -206,7 +207,6 @@ async def test_draft_preview_is_a_persisted_assistant_message(
     assert item.seq == seq
     assert item.role == "ASSISTANT"
     assert item.text == text
-    assert item.draft is None
 
 
 async def test_update_preview_shows_the_diff(
@@ -283,7 +283,7 @@ async def test_private_lookalike_stream_is_never_projected(
             run_id=run_id,
             event_type="SCHEDULE_DRAFT_READY",
             stream_type="schedule.draft.private",
-            payload=_card().model_dump(mode="json"),
+            payload={"draft_id": str(uuid.uuid4()), "text": "私有预览"},
         )
         await session.commit()
 

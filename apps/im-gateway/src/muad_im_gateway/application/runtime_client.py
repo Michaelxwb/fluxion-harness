@@ -56,7 +56,6 @@ logger = get_logger(__name__)
 RUNS_PATH = "/v1/runs"
 RUN_PATH = "/v1/runs/{run_id}"
 RUN_CANCEL_PATH = "/v1/runs/{run_id}/cancel"
-RUN_RESUME_PATH = "/v1/runs/{run_id}/resume"
 RUN_EVENTS_PATH = "/v1/runs/{run_id}/events"
 #: 打开公开流的一次归属解析（Run + 会话入口/Agent）：与 `RUN_PATH` + `INTERNAL_SCOPE_PATH` 同义。
 RUN_SCOPE_PATH = "/v1/runs/{run_id}/scope"
@@ -441,23 +440,6 @@ class RuntimeClient:
             "POST",
             RUNS_PATH,
             request.model_dump(mode="json"),
-            tenant_id=tenant_id,
-            idempotency_key=idempotency_key,
-        )
-
-    async def resume_run(
-        self,
-        run_id: UUID,
-        payload: dict[str, Any],
-        *,
-        tenant_id: str,
-        idempotency_key: str,
-    ) -> RunAdmission:
-        """API-08 恢复：显式绑定原 Run/submission/source；同样只等到受理裁决。"""
-        return await self._admit_stream(
-            "POST",
-            RUN_RESUME_PATH.format(run_id=run_id),
-            payload,
             tenant_id=tenant_id,
             idempotency_key=idempotency_key,
         )

@@ -1260,7 +1260,6 @@ def test_b261_stream_modules_hold_no_database_and_only_speak_the_public_contract
         "run.terminal",
         "run.error",
         "artifact.created",
-        "confirmation.required",
         # 已完成的普通助手消息（题干/预览/回执）：历史同形，不是卡片专有事件。
         "message.completed",
     }
@@ -1313,7 +1312,10 @@ def test_canonical_tool_statuses_project_onto_the_public_triplet() -> None:
 
 
 def test_optional_public_facts_are_never_dropped_silently(caplog: object) -> None:
-    """确认/附件坏形状仍按过滤处理，但必须留痕：计数 + 告警（不静默丢用户可见事实）。"""
+    """附件坏形状仍按过滤处理，但必须留痕：计数 + 告警（不静默丢用户可见事实）。
+
+    旧的确认中断事件已从公开词表删除：它按未知类型过滤，不再产生可选事实计数。
+    """
     import logging
     from uuid import uuid4
 
@@ -1323,28 +1325,26 @@ def test_optional_public_facts_are_never_dropped_silently(caplog: object) -> Non
     run_id, conversation_id = uuid4(), uuid4()
     projector = WebchatPublicProjector(run_id=run_id, conversation_id=conversation_id)
 
-    def dropped(seq: int, event_type: str) -> object:
+    def dropped(seq: int, event_type: str, data: dict[str, object]) -> object:
         return projector.project(
             SseEvent(
                 type=event_type,
-                data={"confirmation": {"prompt": "?"}} if event_type == "interrupt.required" else {},
+                data=data,
                 run_id=str(run_id),
                 seq=seq,
                 timestamp="2026-11-09T05:03:56+00:00",
             )
         )
 
-    before_confirmation = _optional_dropped("confirmation.required")
     before_artifact = _optional_dropped("artifact.created")
     with caplog.at_level(  # type: ignore[attr-defined]
         logging.WARNING, logger="muad_im_gateway.application.webchat_streams"
     ):
-        assert dropped(3, "interrupt.required") is None
-        assert dropped(4, "artifact.created") is None
-    assert _optional_dropped("confirmation.required") == before_confirmation + 1
+        assert dropped(3, "interrupt.required", {"confirmation": {"prompt": "?"}}) is None
+        assert dropped(4, "artifact.created", {}) is None
     assert _optional_dropped("artifact.created") == before_artifact + 1
     messages = [record.getMessage() for record in caplog.records]  # type: ignore[attr-defined]
-    assert sum("webchat_sse_optional_frame_dropped" in message for message in messages) == 2
+    assert sum("webchat_sse_optional_frame_dropped" in message for message in messages) == 1
 
 
 def test_b261_failed_run_with_a_conclusion_marks_has_reply() -> None:

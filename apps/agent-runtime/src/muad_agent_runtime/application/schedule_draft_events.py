@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from muad_contracts.webchat import WebchatScheduleDraftReady
+from muad_contracts.scheduling import SchedulePreview
 from muad_logging import get_logger
 
 from ..infrastructure.db import SessionFactoryProvider
@@ -29,16 +30,23 @@ from .run_events import EventWriter
 
 logger = get_logger(__name__)
 
-#: 旧卡片词表：只保留给历史读取清理前的兼容投影（TASK-006 删除）。
-SCHEDULE_DRAFT_READY_EVENT = "SCHEDULE_DRAFT_READY"
-SCHEDULE_DRAFT_READY_STREAM_TYPE = "schedule.draft.ready"
-
 #: 预览是普通助手消息：canonical 身份与公开流词表都不再引入新事件类型。
 SCHEDULE_DRAFT_PREVIEW_EVENT = "ASSISTANT_MESSAGE"
 SCHEDULE_DRAFT_PREVIEW_STREAM_TYPE = "message.completed"
 
 #: `source_event_id` 的命名空间（固定值：换命名空间等于换一套幂等身份）。
 DRAFT_PREVIEW_NAMESPACE = uuid.UUID("0c8f5d2e-76b4-4a19-9e63-1f9a7c2d5b08")
+
+@dataclass(frozen=True, slots=True)
+class ScheduleDraftPreview:
+    """预览渲染所需的 Draft 事实（不是公开卡片 DTO）。"""
+
+    draft_id: uuid.UUID
+    draft_hash: str
+    kind: str
+    expires_at: datetime
+    preview: SchedulePreview
+
 
 #: UPDATE 差异的字段 → 文案 key；未知字段回落原键名（不隐藏差异）。
 DIFF_LABEL_KEYS: dict[str, str] = {
@@ -70,7 +78,7 @@ def _format_moment(value: datetime) -> str:
     return value.strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _delivery_text(card: WebchatScheduleDraftReady, locale: str) -> str:
+def _delivery_text(card: ScheduleDraftPreview, locale: str) -> str:
     activity = activity_messages(locale)
     preview = card.preview
     if str(preview.delivery) != "PUSH":
@@ -80,7 +88,7 @@ def _delivery_text(card: WebchatScheduleDraftReady, locale: str) -> str:
     return activity.fixed("schedule_draft_delivery_push_current")
 
 
-def _budget_text(card: WebchatScheduleDraftReady, locale: str) -> str:
+def _budget_text(card: ScheduleDraftPreview, locale: str) -> str:
     activity = activity_messages(locale)
     if card.preview.budget_source == "PLATFORM":
         return activity.fixed("schedule_draft_budget_platform")
@@ -88,7 +96,7 @@ def _budget_text(card: WebchatScheduleDraftReady, locale: str) -> str:
 
 
 def render_schedule_draft_preview(
-    card: WebchatScheduleDraftReady, *, locale: str
+    card: ScheduleDraftPreview, *, locale: str
 ) -> str:
     """Draft DTO → 普通消息正文：做什么/何时/首次触发/结果去哪看/依赖/预算/UPDATE 差异。"""
     activity = activity_messages(locale)
@@ -143,7 +151,7 @@ async def publish_schedule_draft_preview(
     tenant_id: str,
     conversation_id: uuid.UUID,
     run_id: uuid.UUID,
-    card: WebchatScheduleDraftReady,
+    card: ScheduleDraftPreview,
     locale: str,
 ) -> int:
     """写入 Draft 预览消息并返回持久 `seq`；同一 (Run, Draft, hash) 重放原行。"""
@@ -184,8 +192,6 @@ async def _wake(*, tenant_id: str, conversation_id: uuid.UUID) -> None:
 __all__ = [
     "SCHEDULE_DRAFT_PREVIEW_EVENT",
     "SCHEDULE_DRAFT_PREVIEW_STREAM_TYPE",
-    "SCHEDULE_DRAFT_READY_EVENT",
-    "SCHEDULE_DRAFT_READY_STREAM_TYPE",
     "draft_preview_source_event_id",
     "publish_schedule_draft_preview",
     "render_schedule_draft_preview",

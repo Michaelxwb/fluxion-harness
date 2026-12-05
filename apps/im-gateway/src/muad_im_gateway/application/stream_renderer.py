@@ -2,8 +2,8 @@
 
 规则：
 - `message.delta` 按 SDK 最小发送间隔节流合并（时间维度，不按字符数硬切）；
-- `interrupt.required` 只 flush 已缓冲正文并停段；有持久出站能力的通道由投递泵唯一发送
-  问题正文，其余通道仍由这里发送 Runtime 给的 `text_prompt`/`options`；
+- 提问是普通助手文本：正文经 `message.delta` 或完成消息写入当前回复，不再有独立的
+  中断事件；`run.stage=WAITING_INPUT` 只表示等待态；
 - `task.accepted` / `run.completed` / `run.failed` 只 finalize 一次；
 - `run.completed(status=CANCELLED)` 显示已停止；`run.failed(RUN_ABANDONED)` 用终态文案；
 - `artifact.created` 只给摘要（不提供 IM 下载入口），不展示内部 Tool/Secret。
@@ -53,19 +53,15 @@ class StreamRenderer:
         clock: Callable[[], float] = time.monotonic,
         message_for: Callable[[str], str] | None = None,
         system_text: Callable[[str], str] | None = None,
-        question_via_pump: bool = False,
     ) -> None:
         self._flush_interval_sec = flush_interval_sec
         self._clock = clock
         self._message_for = message_for
         self._system_text = system_text
-        #: 该通道有持久出站能力时，问题正文只由 Runtime 投递泵发送，SSE 只停段。
-        self._question_via_pump = question_via_pump
         self._buffer: list[str] = []
         self._last_flush_at = 0.0
         self._has_output = False
         self._finalized = False
-        self.awaiting_input = False
 
     @property
     def has_output(self) -> bool:
@@ -78,8 +74,6 @@ class StreamRenderer:
     def apply(self, event: SseEvent) -> tuple[RenderAction, ...]:
         handlers = {
             "message.delta": self._on_delta,
-            "interrupt.required": self._on_interrupt,
-            "memory.confirmation_required": self._on_interrupt,
             "task.accepted": self._on_task_accepted,
             "artifact.created": self._on_artifact,
             "run.completed": self._on_completed,
@@ -118,28 +112,6 @@ class StreamRenderer:
         if self._clock() - self._last_flush_at < self._flush_interval_sec:
             return ()
         return self.flush()
-
-    def _on_interrupt(self, event: SseEvent) -> tuple[RenderAction, ...]:
-        self.awaiting_input = True
-        if self._question_via_pump:
-            # 有持久出站能力：问题正文由 Runtime 投递泵按稳定交付键唯一发送。
-            return self.flush()
-        data = event.data or {}
-        actions = list(self.flush())
-        # 文本渠道优先用 Runtime 给的排版版本（字段空行分隔）；旧事件/普通中断回落到 prompt。
-        prompt = str(data.get("text_prompt") or data.get("prompt") or "").strip()
-        if prompt:
-            actions.append(RenderAction(TEXT_KIND, prompt))
-        raw_options = data.get("options")
-        options = (
-            [str(option) for option in raw_options if str(option).strip()]
-            if isinstance(raw_options, (list, tuple))
-            else []
-        )
-        if options:
-            actions.append(RenderAction(TEXT_KIND, "\n".join(options)))
-        self._has_output = self._has_output or bool(prompt or options)
-        return tuple(actions)
 
     def _on_task_accepted(self, event: SseEvent) -> tuple[RenderAction, ...]:
         message = str((event.data or {}).get("message") or "").strip() or self._system(

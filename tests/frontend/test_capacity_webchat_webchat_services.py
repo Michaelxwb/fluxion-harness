@@ -9,7 +9,7 @@
 
 - **HTTP 面**：认证（exchange/me/logout）、配置（API-19）、入口（API-05）、会话（API-08 新建/API-14
   列表/API-15 详情）、消息（API-06 提交/API-09 历史）、附件（API-10 上传/下载）、通知（API-11 列表/已读）、
-  控制（API-08 cancel/resume）全部经模块 service 与共享实例发出，URL/参数/体与 design §3.4 的 API 表一致。
+  控制（API-08 cancel）全部经模块 service 与共享实例发出，URL/参数/体与 design §3.4 的 API 表一致。
 - **提交身份显式**：`submit` 必须显式携带 `conversation_id`（类型必填 + 运行期前置校验），幂等键与
   `message_id` 由调用方持有，service 不重新生成；缺参在发请求前以 typed 错误失败。
 - **认证域接缝**：CHAT 上下文只由 `authScope` 的 `setChatContextId` 写入（service 不拼装传输头），
@@ -72,7 +72,6 @@ CLIENT_METHODS = (
     "deleteConversation",
     "submit",
     "cancel",
-    "resume",
     "history",
     "upload",
     "download",
@@ -345,16 +344,6 @@ const conversationDetail = {
       deadline_at: null,
       started_at: '2026-10-18T08:00:01Z'
     },
-    confirmation: {
-      submission_id: SUBMISSION_ID,
-      source_event_id: SOURCE_EVENT_ID,
-      prompt: '是否保存这条记忆？',
-      options: [
-        { value: 'CONFIRM', label: '保存' },
-        { value: 'REJECT', label: '不保存' }
-      ],
-      expires_at: '2026-10-18T09:00:00Z'
-    }
   }
 };
 const messagePage = {
@@ -535,36 +524,10 @@ payload = { id: NOTIFICATION_ID, read_at: '2026-10-18T08:05:00Z' };
 observations.read = { result: await client.read(NOTIFICATION_ID, signalOption) };
 observations.read.request = observed();
 
-// 13) API-08 控制：精确 Run 取消与待确认恢复
+// 13) API-08 控制：精确 Run 取消（确认卡/恢复通道已删除）
 payload = { run_id: RUN_ID, status: 'CANCELLING', cancel_requested: true };
 observations.cancel = { result: await client.cancel(RUN_ID, signalOption) };
 observations.cancel.request = observed();
-payload = {
-  run_id: RUN_ID,
-  submission_id: SUBMISSION_ID,
-  status: 'RUNNING',
-  execution_status: {
-    stage: 'RUNNING',
-    reason: null,
-    queued_at: null,
-    deadline_at: null,
-    started_at: '2026-10-18T08:06:00Z'
-  }
-};
-observations.resume = {
-  result: await client.resume(
-    RUN_ID,
-    {
-      submission_id: SUBMISSION_ID,
-      source_event_id: SOURCE_EVENT_ID,
-      message_id: MESSAGE_ID,
-      answer_kind: 'TEXT',
-      selection: 'CONFIRM'
-    },
-    signalOption
-  )
-};
-observations.resume.request = observed();
 
 // 14) API-04 登出（只撤本 CHAT 会话）
 payload = { logged_out: true };
@@ -599,15 +562,6 @@ observations.guards = {
     )
   ),
   createWithoutKey: await capture(() => client.createConversation(ENTRY_ID, '   ')),
-  resumeWithoutSelection: await capture(() =>
-    client.resume(RUN_ID, {
-      submission_id: SUBMISSION_ID,
-      source_event_id: SOURCE_EVENT_ID,
-      message_id: MESSAGE_ID,
-      answer_kind: 'TEXT',
-      selection: ' '
-    })
-  ),
   requestsSent: requests.length - beforeGuards
 };
 
@@ -808,10 +762,6 @@ def test_real_client_covers_the_documented_http_surface(webchat: dict[str, Any])
         f"/webchat/runs/{RUN_ID}/cancel",
     )
     assert webchat["cancel"]["result"]["cancel_requested"] is True
-    assert (webchat["resume"]["request"]["method"], webchat["resume"]["request"]["url"]) == (
-        "POST",
-        f"/webchat/runs/{RUN_ID}/resume",
-    )
 
 
 def test_real_client_keeps_the_chat_token_out_of_everything_but_the_exchange_body(
@@ -892,7 +842,6 @@ def test_real_client_submits_with_explicit_conversation_and_caller_held_idempote
     assert guards["submitWithoutMessageId"] == "MESSAGE_ID_REQUIRED"
     assert guards["submitWithoutKey"] == "IDEMPOTENCY_KEY_REQUIRED"
     assert guards["createWithoutKey"] == "IDEMPOTENCY_KEY_REQUIRED"
-    assert guards["resumeWithoutSelection"] == "SELECTION_REQUIRED"
 
     compact = _compact(_read(TYPES_TS))
     assert "conversation_id:string;" in compact, "WebchatSubmitInput 的 conversation_id 必须是必填"
@@ -917,11 +866,7 @@ def test_real_client_maps_conversation_message_and_control_routes(webchat: dict[
     assert detail["url"] == f"/webchat/conversations/{CONVERSATION_ID}"
     active_run = webchat["detail"]["result"]["active_run"]
     assert active_run["status"] == "WAITING_INPUT"
-    assert active_run["confirmation"]["submission_id"] == SUBMISSION_ID
-    assert [option["value"] for option in active_run["confirmation"]["options"]] == [
-        "CONFIRM",
-        "REJECT",
-    ], "候选必须完整展示：service 不重新编号、不裁剪"
+    assert "confirmation" not in active_run, "确认卡协议已删除：详情只给 Run 状态与阶段"
 
     first = webchat["historyFirst"]["request"]
     assert first["url"] == f"/webchat/conversations/{CONVERSATION_ID}/messages"
@@ -931,16 +876,6 @@ def test_real_client_maps_conversation_message_and_control_routes(webchat: dict[
         "向前加载必须沿用冻结水位，不能用数值连续性替代"
     )
     assert webchat["historyOlder"]["result"]["through_seq"] == 40
-
-    resume = webchat["resume"]["request"]
-    assert resume["body"] == {
-        "submission_id": SUBMISSION_ID,
-        "source_event_id": SOURCE_EVENT_ID,
-        "message_id": MESSAGE_ID,
-        "answer_kind": "TEXT",
-        "selection": "CONFIRM",
-    }, "恢复必须显式绑定原 Run/submission/source，不改用会话最新指针"
-    assert webchat["resume"]["result"]["status"] == "RUNNING"
 
 
 def test_real_client_streams_upload_and_authorized_download(webchat: dict[str, Any]) -> None:
@@ -1075,13 +1010,6 @@ def test_module_source_keeps_dtos_and_client_contract_strict() -> None:
             "deadline_at: string | null;",
             "started_at: string | null;",
         ),
-        "WebchatConfirmation": (
-            "submission_id: string;",
-            "source_event_id: string;",
-            "prompt: string;",
-            "options: WebchatConfirmationOption[];",
-            "expires_at: string;",
-        ),
         "WebchatConversationCreated": (
             "last_seq: 0;",
             "active_run: null;",
@@ -1144,17 +1072,9 @@ def test_module_source_keeps_dtos_and_client_contract_strict() -> None:
     for method in CLIENT_METHODS:
         assert re.search(rf"\b{method}\(", types), f"WebchatClient 端口缺少方法：{method}"
     assert "signal?: AbortSignal" in types, "端口必须支持 AbortSignal"
-    assert "export interface WebchatResumeInput {" in types
-    for field in (
-        "submission_id: string;",
-        "source_event_id: string;",
-        "message_id: string;",
-        "answer_kind: 'TEXT' | 'SELECTION';",
-        "selection?: string;",
-        "option_ids?: string[];",
-        "custom_text?: string | null;",
-    ):
-        assert field in types, f"WebchatResumeInput 缺少字段：{field}"
+    assert "WebchatResumeInput" not in types and "WebchatConfirmation" not in types, (
+        "确认卡与恢复 DTO 必须从前端契约删除"
+    )
 
     for loose in (": any", "as any", "<any", "any[]", "any |", "any>"):
         assert loose not in types and loose not in service, f"DTO/service 不得出现松散类型：{loose}"

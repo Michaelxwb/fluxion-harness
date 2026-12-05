@@ -1,4 +1,4 @@
-"""WebChat question cards bind one interrupt and never replay a closed one."""
+"""WebChat 题干是普通完成消息：作为历史事实重放，不随中断状态消失。"""
 
 from __future__ import annotations
 
@@ -65,18 +65,9 @@ async def _seed_question_run(tenant: TenantContext) -> tuple[uuid.UUID, uuid.UUI
             tenant_id=tenant.tenant_id,
             conversation_id=conversation.id,
             run_id=run.id,
-            event_type="INTERRUPT_REQUIRED",
-            stream_type="interrupt.required",
-            payload={
-                "interrupt_id": str(interrupt_id),
-                "prompt": "选择设备",
-                "text_prompt": "选择设备\n\n1. 设备一\n\n/stop",
-                "options": ["设备一"],
-                "confirmation": {
-                    "submission_id": str(interrupt_id),
-                    "source_event_id": str(interrupt_id),
-                },
-            },
+            event_type="ASSISTANT_MESSAGE",
+            stream_type="message.completed",
+            payload={"text": "选择设备\n\n1. 设备一\n\n回复编号或选项内容。"},
         )
         await writer.append(
             tenant_id=tenant.tenant_id,
@@ -95,16 +86,10 @@ async def _event_types(client: AsyncClient, tenant: TenantContext, run_id: uuid.
     return [str(event["type"]) for event in parse_sse(response.text)]
 
 
-async def test_open_generic_question_is_replayed(
+async def test_completed_question_message_is_replayed_independently_of_interrupt_state(
     client: AsyncClient, tenant: TenantContext
 ) -> None:
-    run_id, _interrupt_id = await _seed_question_run(tenant)
-    assert "interrupt.required" in await _event_types(client, tenant, run_id)
-
-
-async def test_closed_generic_question_is_not_replayed(
-    client: AsyncClient, tenant: TenantContext
-) -> None:
+    """题干已经是一条历史消息：中断被回答后仍然重放，不再靠中断存活态过滤。"""
     run_id, interrupt_id = await _seed_question_run(tenant)
     async with get_session_factory()() as session, session.begin():
         row = await session.get(RunInterrupt, interrupt_id)
@@ -113,5 +98,5 @@ async def test_closed_generic_question_is_not_replayed(
         row.resolution_json = {"input": "选 1", "selections": []}
 
     events = await _event_types(client, tenant, run_id)
-    assert "interrupt.required" not in events
+    assert "message.completed" in events
     assert "run.completed" in events

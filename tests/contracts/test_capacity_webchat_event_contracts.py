@@ -40,10 +40,6 @@ def _notification(seq: int, **changes: object) -> dict[str, object]:
     ("run.tool", {"name": "workspace_shell", "phase": "STARTED", "status": None}),
     ("run.terminal", {"status": "COMPLETED"}),
     ("run.error", {"code": "MODEL_CAPACITY_UNAVAILABLE", "retryable": True}),
-    ("confirmation.required", {"submission_id": str(uuid4()), "source_event_id": str(uuid4()),
-                               "kind": "HUMAN_INPUT",
-                               "prompt": "请选择", "options": [{"value": "17", "label": "原始选项"}],
-                               "expires_at": STAMP.isoformat()}),
     ("artifact.created", {"artifact_id": str(uuid4()), "kind": "DOCUMENT", "media_type": "application/pdf",
                           "size": 10, "filename": "报告.pdf", "checksum": "sha256:" + "a" * 64,
                           "available": True}),
@@ -75,7 +71,6 @@ def test_completed_message_is_history_shaped_and_assistant_only() -> None:
     assert parsed is not None and parsed.type == "message.completed"
     assert parsed.data.role == "ASSISTANT"
     assert parsed.data.text == data["text"]
-    assert parsed.data.draft is None and parsed.data.draft_status is None
     wire = json.loads(parsed.model_dump_json())
     assert set(wire["data"]) == {
         "event_id", "seq", "run_id", "role", "text", "attachments", "created_at",
@@ -256,7 +251,7 @@ def test_b206_notification_page_rejects_ambiguous_order_or_cursor_and_task_witho
 
 @pytest.mark.parametrize("event_type", [
     "message.delta", "message.snapshot", "run.stage", "run.tool", "run.terminal",
-    "run.error", "confirmation.required", "artifact.created", "checkpoint",
+    "run.error", "artifact.created", "checkpoint",
 ])
 def test_b206_every_public_payload_forbids_additional_fields(event_type: str) -> None:
     with pytest.raises(ValidationError, match="private_canary") as error:

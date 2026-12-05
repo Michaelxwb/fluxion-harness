@@ -291,7 +291,8 @@ async def test_task_accepted_path_sends_message_and_ends(catalog: MessageCatalog
     assert _sent_texts(adapter) == ["任务已受理，完成后会通知你"]
 
 
-async def test_interrupt_required_flushes_and_sends_prompt(catalog: MessageCatalog) -> None:
+async def test_waiting_stage_flushes_delta_without_prompt_copy(catalog: MessageCatalog) -> None:
+    """等待态由 `run.stage` 驱动；旧中断事件被忽略，问题正文由持久投递唯一发送。"""
     console = FakeConsoleClient()
     console.resolve_response = resolved_response()
     runtime = FakeRuntimeClient(
@@ -300,13 +301,9 @@ async def test_interrupt_required_flushes_and_sends_prompt(catalog: MessageCatal
             SseEvent(type="message.delta", data={"delta": "分析中"}),
             SseEvent(
                 type="interrupt.required",
-                data={
-                    "interrupt_id": "int-1",
-                    "kind": "CONFIRM",
-                    "prompt": "将对 2 台设备执行策略检查，是否继续？",
-                    "options": ["继续", "取消"],
-                },
+                data={"prompt": "是否继续？", "options": ["继续", "取消"]},
             ),
+            SseEvent(type="run.stage", data={"stage": "WAITING_INPUT"}),
         ]
     )
     adapter = FakeChannelAdapter()
@@ -315,33 +312,7 @@ async def test_interrupt_required_flushes_and_sends_prompt(catalog: MessageCatal
     await pipeline.handle(adapter, make_envelope())
 
     assert _streamed_chunks(adapter) == [("分析中",)]
-    # design §2：问题正文只由 Runtime 持久出站发送；SSE 只 flush 已输出正文并停段。
     assert _sent_texts(adapter) == []
-
-
-async def test_interrupt_required_renders_prompt_without_durable_push(
-    catalog: MessageCatalog,
-) -> None:
-    """没有持久投递泵的通道仍需由本轮回复把问题正文送达，不能静默丢掉。"""
-    console = FakeConsoleClient()
-    console.resolve_response = resolved_response()
-    runtime = FakeRuntimeClient(
-        [
-            SseEvent(type="run.created", data={"run_id": "run-hook"}),
-            SseEvent(type="message.delta", data={"delta": "分析中"}),
-            SseEvent(
-                type="interrupt.required",
-                data={"text_prompt": "是否继续？", "options": ["继续", "取消"]},
-            ),
-        ]
-    )
-    adapter = FakeChannelAdapter("HOOK")
-    pipeline = _pipeline(console, runtime, catalog=catalog)
-
-    await pipeline.handle(adapter, make_envelope(channel="HOOK"))
-
-    assert _streamed_chunks(adapter) == [("分析中",)]
-    assert _sent_texts(adapter) == ["是否继续？", "继续\n取消"]
 
 
 async def test_stream_ending_without_terminal_event_replies_broken(catalog: MessageCatalog) -> None:
@@ -421,7 +392,7 @@ async def test_routed_waiting_input_leaves_stream_open_for_durable_question(
     runtime = FakeRuntimeClient([
         SseEvent(type="run.created", data={"run_id": "run-question"}),
         SseEvent(type="message.delta", data={"delta": "半句"}),
-        SseEvent(type="interrupt.required", data={"prompt": "请确认"}),
+        SseEvent(type="run.stage", data={"stage": "WAITING_INPUT"}),
     ])
     adapter = _RoutedAdapter()
 
@@ -531,7 +502,7 @@ async def test_human_input_invalid_consumes_the_message_after_clarify_reply(
         "我还在等你回答：周末去公园还是看电影？（严格单选，只能选 1 或 2）\n"
         "1. 去公园\n"
         "2. 看电影\n"
-        "回复「选 <编号>」。\n"
+        "回复编号或选项内容；也可以直接说你的答案。\n"
         "发「/stop」可结束本次操作，然后继续提问。"
     ]
 

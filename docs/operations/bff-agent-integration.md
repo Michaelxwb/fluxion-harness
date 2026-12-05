@@ -48,7 +48,7 @@
 - 上传文件：`POST /entries/{entry_id}/attachments`，把返回的 `upload_id` 放进消息；
 - 下载文件：`GET /artifacts/{artifact_id}/content`；
 - 停止生成：`POST /runs/{run_id}/cancel`；
-- 确认后继续：SSE `confirmation.required` / `active_run.confirmation` → `POST /runs/{run_id}/resume`（例如保存记忆）；
+- 回答 Agent 的提问：题干/预览是普通助手消息（SSE `message.completed` 或历史消息），直接 `POST /entries/{entry_id}/messages` 发送普通文本即可（记忆确认回复「确认 / 拒绝」）；
 - 最近会话红点：会话列表/详情返回的 `has_unread` + `POST /conversations/{id}/read` 清除。
 
 ---
@@ -79,7 +79,7 @@ soc-token: <业务平台签发的 JWT>
 
 > 401 和 503 要分开处理：401 是用户身份问题，503 是我方配置/服务问题。
 
-授权变更成功后直接对资源生效，BFF 不需要通过刷新身份、等缓存到期或要求用户重新登录来触发生效。解绑入口只影响从该入口新建/发送/上传；用户仍有效且有 Agent 授权时，同用户同 Agent 的旧资源继续按共享规则访问。Agent 撤权后禁止读/发送/续流/resume；用户仍有效时可取消、删除及标读，用户停用不保留这些例外。
+授权变更成功后直接对资源生效，BFF 不需要通过刷新身份、等缓存到期或要求用户重新登录来触发生效。解绑入口只影响从该入口新建/发送/上传；用户仍有效且有 Agent 授权时，同用户同 Agent 的旧资源继续按共享规则访问。Agent 撤权后禁止读/发送/续流；用户仍有效时可取消、删除及标读，用户停用不保留这些例外。
 
 > 我方会缓存断言验签结果以减少重复校验，但**授权始终独立读取**：撤权、停用、解绑在管理操作成功返回前即已失效，下一次请求立刻反映，不依赖缓存过期。因此 BFF 不需要做任何缓存规避动作。
 
@@ -524,37 +524,14 @@ BFF 用它做「该入口的最近会话」即可；涉及同一 Agent 的多个
 
 ---
 
-### 4.13 `POST /runs/{run_id}/resume` — 继续等待输入
+### 4.13 已删除：Run 恢复接口
 
-当 SSE 收到 `confirmation.required`，或会话详情 `active_run.confirmation` 非空时使用。典型场景：Agent 请求“保存记忆”或普通 `ask_user`，BFF 展示选项，用户选择后 resume 继续同一个 Run。
+人工提问统一为普通文本问答：题干/预览是普通助手消息，用户的回答就是普通用户消息。BFF 不再有确认卡、`active_run.confirmation` 或 `POST /runs/{run_id}/resume`：
 
-`confirmation` 是同一份 DTO 的两条获取路径（SSE 事件 / 详情），字段包括：`kind`（`MEMORY` / `HUMAN_INPUT`）、`submission_id`、`source_event_id`、`prompt`、`options[]`（`{value,label}`）、`allow_custom`、`multi_select`、`free_text`、`expires_at`。`options[].value` 是提交时 `option_ids` 的唯一合法取值，不要传 label 或展示序号。
-
-**Body**
-
-| 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
-| `submission_id` | string | 是 | 确认事件里的 `submission_id` |
-| `source_event_id` | string | 是 | 确认事件里的 `source_event_id` |
-| `message_id` | string | 是 | 本次恢复的客户端消息 id |
-| `answer_kind` | `"TEXT"` \| `"SELECTION"` | 是 | `confirmation.kind=MEMORY` 用 `TEXT`；`HUMAN_INPUT` 用 `SELECTION` |
-| `option_ids` | string[] | `SELECTION` 且无 `custom_text` 时至少一项 | 用户点选的候选 `value` 列表；不得从文本反推 |
-| `custom_text` | string \| null | 否 | 用户自由输入原文（仅 `allow_custom`/`free_text`） |
-| `selection` | string | `TEXT` 时必填 | 记忆确认的服务端候选 `value`（如 `确认 <proposal_id>`）；`SELECTION` 时不得出现 |
-
-按 `confirmation.kind` 的提交规则：
-
-- `MEMORY`：`answer_kind="TEXT"`，`selection` 为服务端候选 `value`；
-- `HUMAN_INPUT`：`answer_kind="SELECTION"`，`option_ids` 为用户点选的 `options[].value` 列表；`custom_text` 为用户自由输入原文（仅 `allow_custom` 或 `free_text` 时）。两者不得互相解释，也不要用 `selection` 传选项。
-- `multi_select=true`：`option_ids` 可以有多项；`multi_select=false` 时最多一项（服务端会拒绝多项）。
-- 旧卡/过期卡提交返回 `HUMAN_INPUT_CLOSED`（`MEMORY` 卡过期后提交返回 410 `MEMORY_CONFIRMATION_EXPIRED`）；BFF 应就地提示并刷新详情，不要自动回答下一题。
-- 重试沿用同一个 `message_id`（也是幂等键），不要换号。
-
-有效卡片存在期间，普通消息接口返回 422 `COMMON_VALIDATION_ERROR`，`data.reason` 为 `CARD_REQUIRED`。BFF 此时保留草稿和停止操作，卡片到期或服务端关闭后恢复普通发送和上传。
-
-**返回 `data`**：`{run_id, submission_id, status, execution_status}`
-
-**错误**：404 `NO_ACTIVE_RUN`（没有可恢复的活跃 Run）、409 `RUN_BUSY`；422 `COMMON_VALIDATION_ERROR`，其中 `data.reason` 可能是 `SELECTION_REQUIRED`（等待 `HUMAN_INPUT` 卡却按 `TEXT` 提交），也可能表示提交字段形状非法；400 `HUMAN_INPUT_INVALID`（答案不符合当前题的选项约束）；409 `HUMAN_INPUT_CLOSED`（旧卡/过期卡）；410 `MEMORY_CONFIRMATION_EXPIRED`（记忆确认已过期）；Agent 授权被撤销时 403/409（取消仍可用）。
+- 等待输入时，直接向原会话 `POST /entries/{entry_id}/messages`，正文就是用户的回答（编号、选项内容、自由文本，或记忆确认的「确认 / 拒绝」）；
+- 记忆确认只接受精确动词：`确认`、`拒绝`、`确认 <id>`；
+- 普通提问宽松消费：任何非空文本都是回答；暂缓作答也会关闭问题，BFF 不需要禁用输入或要求 `/stop`；
+- 过期/关闭的提问由 Runtime 按文本事实收尾，BFF 刷新历史即可。
 
 ---
 
@@ -576,11 +553,11 @@ data: {"event_id":"...","conversation_id":"...","run_id":"...","seq":42,"timesta
 |---|---|---|---|
 | `message.delta` | `reply_generation`, `text` | 正文增量 | 追加到当前回答 |
 | `message.snapshot` | `reply_generation`, `text`, `part_index`, `part_count` | 正文分片快照 | 同组收齐并校验后原子替换，不逐片追加 |
-| `run.stage` | `stage`, `reason`, `queued_at`, `deadline_at`, `started_at` | 阶段变化（排队/执行/等待工具等） | 更新状态提示 |
+| `run.stage` | `stage`, `reason`, `queued_at`, `deadline_at`, `started_at` | 阶段变化（排队/执行/等待工具等） | 更新状态提示；`WAITING_INPUT` 表示等待用户回答 |
+| `message.completed` | 与历史消息同形（`event_id`, `seq`, `run_id`, `role`, `text`, `attachments`, `created_at`） | 已完成的助手消息（题干/预览/回执） | 按 `(run_id, seq)` 追加为历史同形消息；后续 delta 开新气泡 |
 | `run.tool` | `name`, `phase`, `status` | 工具开始/结束 | 显示“正在执行 X” |
 | `run.terminal` | `status` | 回答结束（完成/失败/取消） | 关闭流，刷新历史 |
 | `run.error` | `code`, `retryable`, `has_reply` | 失败 | 按 `code` 提示；`retryable` 决定是否可重试 |
-| `confirmation.required` | `kind`, `submission_id`, `source_event_id`, `prompt`, `options[]`, `allow_custom`, `multi_select`, `free_text`, `expires_at` | 需要用户确认 | 按 `kind` 渲染并提交，按 §4.13 恢复 |
 | `artifact.created` | 附件对象（见 §4.15） | 产生文件 | 展示附件卡片，按 §4.15 下载 |
 | `checkpoint` | 无 | 已扫描的安全水位 | 前面没有未完整应用的事件/分片时才推进应用游标 |
 
@@ -670,7 +647,7 @@ data: {"event_id":"...","conversation_id":"...","run_id":"...","seq":42,"timesta
 - [ ] 停止生成后 SSE 结束，历史显示取消。
 - [ ] 最近会话（`GET /entries/{entry_id}/conversations`）顺序正确，`entry_id` 与请求路径一致。
 - [ ] 同一用户同一 Agent 的 WebChat 会话在 MSSWWEB 可见，反之亦然；不同用户不可见。
-- [ ] 确认事件出现后，BFF 能展示选项并调用 resume 继续同一个 Run；Agent 撤权后 resume 被拒绝。
+- [ ] 收到 `message.completed` 题干后，BFF 用普通消息回答即可继续同一个 Run；记忆确认只回复「确认 / 拒绝」；Agent 撤权后普通消息被拒绝。
 - [ ] 上传图片/PDF/Excel 成功；不支持类型/超限有明确错误。
 - [ ] Agent 产出的文件能下载；`checksum` 错误时 404。
 - [ ] BFF 断线重连带 `Last-Event-ID` 能续读，不重复/不丢正文。

@@ -265,36 +265,3 @@ async def test_closed_fact_note_does_not_promise_an_answer(async_tool_database) 
     assert "ANSWERED" not in note
 
 
-async def test_resolve_generic_interrupts_uses_structured_ids_and_literal_custom(
-    async_tool_database,
-) -> None:
-    from muad_agent_runtime.application.human_input_parser import StructuredHumanAnswer
-
-    factory, run, _identity, submission_id = await source(async_tool_database)
-    row = _interrupt(run)
-    row.proposal_json = {"allow_custom": True, "multi_select": True}
-
-    async with factory() as session:
-        await resolve_generic_interrupts(
-            session,
-            run,
-            [row],
-            "",
-            submission_id=submission_id,
-            structured=StructuredHumanAnswer(
-                option_ids=("c1", "c2"), custom_text="华东,华南"
-            ),
-        )
-        await session.commit()
-
-    async with factory() as session:
-        event = await session.scalar(
-            select(CanonicalEvent).where(
-                CanonicalEvent.run_id == run.id,
-                CanonicalEvent.event_type == "HUMAN_INPUT_RESOLVED",
-            )
-        )
-    assert event is not None
-    assert [item["id"] for item in event.payload_json["selections"]] == ["c1", "c2"]
-    assert event.payload_json["custom"] == ["华东,华南"]
-    assert event.payload_json["input_text"] == "客户一、客户二、华东,华南"

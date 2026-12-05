@@ -1,4 +1,4 @@
-"""TASK-011 auxiliary B-15 evidence; final Gateway/resume scenario remains TASK-017's."""
+"""TASK-011 auxiliary B-15 evidence; final Gateway continuation scenario remains TASK-017's."""
 
 import asyncio
 import json

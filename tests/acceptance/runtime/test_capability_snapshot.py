@@ -225,12 +225,16 @@ def test_s02_snapshot_freeze_and_api09_credentials_on_resume(
     os.environ["OPENAI_PROBE_REQUIRE_AUTH"] = ROTATED_API_KEY
     try:
         resumed = http.post(
-            f"{live_stack.runtime_url}/v1/runs/{waiting_run_id}/resume",
+            f"{live_stack.runtime_url}/v1/runs",
             json={
-                "platform_user_id": str(live_stack.platform_user_id),
-                "input": {"id": "reply-1", "type": "text", "text": "yes"},
+                **_run_payload(live_stack, "yes"),
+                "conversation_id": str(conversation_id),
+                "message": {"id": "reply-1", "type": "text", "text": "yes"},
             },
-            headers=live_stack.runtime_headers(),
+            headers={
+                **live_stack.runtime_headers(),
+                "Idempotency-Key": "reply-1",
+            },
         )
     finally:
         os.environ.pop("OPENAI_PROBE_REQUIRE_AUTH", None)
