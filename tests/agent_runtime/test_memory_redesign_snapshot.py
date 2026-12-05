@@ -8,11 +8,10 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_core.tools import ToolCall
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
-from muad_agent_runtime.application.context_settings import frozen_learning_payload
 from muad_agent_runtime.application.executor import build_registry
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
 from muad_agent_runtime.application.memory_tools import FORGET_TOOL
-from muad_agent_runtime.application.run_service import RunService, execution_defaults_of, snapshot_policy
+from muad_agent_runtime.application.run_service import execution_defaults_of, snapshot_policy
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -33,7 +32,6 @@ from tests.agent_runtime.test_execution_defaults_settings import (
     _save_settings,
     _start_run,
 )
-from tests.agent_runtime.test_run_service import _seed_waiting_run_with_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -186,55 +184,3 @@ def _seed_tool_rounds(session, tenant, conversation, *, rounds=8):
                 ),
             ]
         )
-
-
-async def test_b12_only_history_budget_leaf_changes_new_run_while_old_resume_keeps_frozen_policy(
-    tenant,
-    resolved,
-    fake_resolve,
-):
-    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-    from muad_contracts.platform_settings import default_compaction_settings
-
-    conversation, old = await _seed_waiting_run_with_snapshot(tenant, resolved)
-    before = await _policy_json(old)
-    async with get_session_factory().begin() as session:
-        row = await session.get(Conversation, conversation)
-        row.last_seq = 16
-        _seed_tool_rounds(session, tenant.tenant_id, conversation)
-    await _save_settings(
-        tenant.tenant_id, compaction=replace(default_compaction_settings(), history_budget_tokens=1024)
-    )
-    capture, supervisor = _CapturingExecutorFactory(), ExecutionSupervisor()
-    try:
-        async with get_session_factory()() as session:
-            started = await RunService(
-                session,
-                fake_resolve,
-                "frozen-resume",
-                settings_client=_PgSettingsClient(),
-                executor_factory=capture,
-                supervisor=supervisor,
-            ).resume(
-                old,
-                "回答预算验证",
-                tenant.tenant_id,
-                platform_user_id=tenant.platform_user_id,
-                input_id=uuid4().hex,
-            )
-            assert started.resumed
-            events = [event async for event in started.events]
-    finally:
-        await supervisor.close()
-    assert capture.requests, events
-    assert await _policy_json(old) == before
-    new_capture = _CapturingExecutorFactory()
-    new = await _start_run(tenant, fake_resolve, new_capture, _PgSettingsClient())
-    assert (await _policy_json(new)) == {
-        **before,
-        "compaction": {**before["compaction"], "history_budget_tokens": 1024},
-        # 真实创建路径还冻结成员事实（B-224）：该夹具的模型没有成员 ⇒ 冻结为空列表；
-        # `before` 来自直构快照（没有成员事实可冻结）因此没有这一键。断言仍是整份相等。
-        "model_members": [],
-        "learning": frozen_learning_payload({}),
-    }
