@@ -19,6 +19,7 @@ from muad_agent_core.agent import (
     AgentRunner,
     AgentRunRequest,
     RunnerCancelled,
+    RunnerEmptyReply,
 )
 from muad_agent_core.agent.continuation import ExecutionEventPort, RunnerCheckpoint
 from muad_agent_core.agent.runner import AgentRunResult, AgentRunStatus
@@ -768,6 +769,19 @@ class AgentRunnerExecutor:
             # 终态前 flush：已产生的正文必须先落库，终态行（含失败终态）才排在它之后。
             yield merged
         if failure is not None:
+            if isinstance(failure, RunnerEmptyReply) and emitter.receipt_text.strip():
+                # 确认/拒绝工具已经产出用户可见回执；模型最后一轮空正文不能把回执丢掉。
+                # 这不是“成功但没说话”：回执就是本轮的可见结论。
+                yield ExecutorEvent(
+                    type="runner.outcome",
+                    data={
+                        "status": str(AgentRunStatus.COMPLETED),
+                        "final_text": emitter.receipt_text,
+                        "termination": None,
+                        "receipt_text": emitter.receipt_text,
+                    },
+                )
+                return
             raise failure
         if (
             result is not None
