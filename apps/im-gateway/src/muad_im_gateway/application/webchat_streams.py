@@ -35,12 +35,18 @@ from uuid import UUID
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts.webchat import WebchatAttachment, WebchatConfirmation, WebchatExecutionStatus
+from muad_contracts.webchat import (
+    WebchatAttachment,
+    WebchatConfirmation,
+    WebchatExecutionStatus,
+    WebchatHistoryMessage,
+)
 from muad_contracts.webchat_events import (
     PublicWebchatEvent,
     WebchatArtifactEvent,
     WebchatCheckpoint,
     WebchatCheckpointData,
+    WebchatCompletedMessageEvent,
     WebchatConfirmationEvent,
     WebchatDeltaEvent,
     WebchatErrorEvent,
@@ -80,6 +86,7 @@ logger = get_logger(__name__)
 PUBLIC_STREAM_EVENT_TYPES: dict[str, str] = {
     "message.delta": "message.delta",
     "message.snapshot": "message.snapshot",
+    "message.completed": "message.completed",
     "run.stage": "run.stage",
     "run.completed": "run.terminal",
     "run.failed": "run.error",
@@ -312,6 +319,22 @@ class WebchatPublicProjector:
                         "reply_generation": payload.get("reply_generation", 0),
                         "text": payload.get("delta"),
                     }
+                ),
+                **identity,
+            )
+        if public_type == "message.completed":
+            text = payload.get("text")
+            if not isinstance(text, str):
+                raise MalformedPublicEvent(f"stream_type=message.completed seq={seq} text")
+            return WebchatCompletedMessageEvent(
+                type="message.completed",
+                data=WebchatHistoryMessage(
+                    event_id=identity["event_id"],
+                    seq=seq,
+                    run_id=self._run_id,
+                    role="ASSISTANT",
+                    text=text,
+                    created_at=timestamp,
                 ),
                 **identity,
             )

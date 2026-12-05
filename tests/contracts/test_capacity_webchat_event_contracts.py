@@ -1,5 +1,6 @@
 """B-206: public event whitelist, snapshot parts, feed views and typed cursors."""
 
+import json
 from datetime import UTC, datetime
 from importlib import import_module
 from uuid import uuid4
@@ -56,6 +57,35 @@ def test_b206_whitelisted_events_parse_to_typed_public_payloads_and_round_trip(
     assert str(parsed.run_id) == wire["run_id"] and str(parsed.event_id) == wire["event_id"]
     assert isinstance(parsed.data, BaseModel)
     assert _module().decode_public_event_json(parsed.model_dump_json()) == parsed
+
+
+def test_completed_message_is_history_shaped_and_assistant_only() -> None:
+    """完成消息是通用助手消息：与历史同形、只接受 ASSISTANT、不携带卡片字段。"""
+    module = _module()
+    data = {
+        "event_id": str(uuid4()),
+        "seq": 17,
+        "run_id": str(uuid4()),
+        "role": "ASSISTANT",
+        "text": "请选择要发布的版本：\n1. 咖啡\n2. 茶",
+        "attachments": [],
+        "created_at": STAMP.isoformat(),
+    }
+    parsed = module.parse_public_event(_envelope("message.completed", data))
+    assert parsed is not None and parsed.type == "message.completed"
+    assert parsed.data.role == "ASSISTANT"
+    assert parsed.data.text == data["text"]
+    assert parsed.data.draft is None and parsed.data.draft_status is None
+    wire = json.loads(parsed.model_dump_json())
+    assert set(wire["data"]) == {
+        "event_id", "seq", "run_id", "role", "text", "attachments", "created_at",
+    }
+    with pytest.raises(ValidationError):
+        module.parse_public_event(_envelope("message.completed", {**data, "role": "USER"}))
+    with pytest.raises(ValidationError):
+        module.parse_public_event(_envelope(
+            "message.completed", {key: value for key, value in data.items() if key != "text"},
+        ))
 
 
 def test_tool_progress_exposes_only_name_phase_and_status() -> None:
