@@ -8,6 +8,7 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_core.tools import ToolCall
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
+from muad_agent_runtime.application.context_settings import frozen_learning_payload
 from muad_agent_runtime.application.executor import build_registry
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
 from muad_agent_runtime.application.memory_tools import FORGET_TOOL
@@ -31,6 +32,10 @@ from tests.agent_runtime.test_execution_defaults_settings import (
     _policy_json,
     _save_settings,
     _start_run,
+)
+from tests.agent_runtime.test_run_service import (
+    ENTRY_ID,
+    _seed_waiting_run_with_snapshot,
 )
 
 pytestmark = pytest.mark.integration
@@ -184,3 +189,65 @@ def _seed_tool_rounds(session, tenant, conversation, *, rounds=8):
                 ),
             ]
         )
+
+
+async def test_b12_only_history_budget_leaf_changes_new_run_while_continuation_keeps_frozen_policy(
+    tenant,
+    resolved,
+    fake_resolve,
+):
+    """等待中的 Run 由普通消息续接：历史预算读冻结值，新 Run 才读新设置。"""
+    from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+    from muad_agent_runtime.application.run_service import RunService
+    from muad_contracts import ChannelContext, MessageInput, RunRequest
+    from muad_contracts.platform_settings import default_compaction_settings
+
+    conversation, old = await _seed_waiting_run_with_snapshot(tenant, resolved)
+    before = await _policy_json(old)
+    async with get_session_factory().begin() as session:
+        row = await session.get(Conversation, conversation)
+        row.last_seq = 16
+        _seed_tool_rounds(session, tenant.tenant_id, conversation)
+    await _save_settings(
+        tenant.tenant_id,
+        compaction=replace(default_compaction_settings(), history_budget_tokens=1024),
+    )
+    capture, supervisor = _CapturingExecutorFactory(), ExecutionSupervisor()
+    try:
+        async with get_session_factory()() as session:
+            started = await RunService(
+                session,
+                fake_resolve,
+                "frozen-resume",
+                settings_client=_PgSettingsClient(),
+                executor_factory=capture,
+                supervisor=supervisor,
+            ).start(
+                RunRequest(
+                    agent_id=tenant.agent_id,
+                    platform_user_id=tenant.platform_user_id,
+                    conversation_id=conversation,
+                    channel=ChannelContext(
+                        type="WECOM", entry_id=ENTRY_ID, bot_id="bot-1"
+                    ),
+                    message=MessageInput(id=f"msg-{uuid4()}", text="回答预算验证"),
+                ),
+                tenant.tenant_id,
+                idempotency_key=uuid4().hex,
+            )
+            assert started.resumed
+            events = [event async for event in started.events]
+    finally:
+        await supervisor.close()
+    assert capture.requests, events
+    assert await _policy_json(old) == before
+    new_capture = _CapturingExecutorFactory()
+    new = await _start_run(tenant, fake_resolve, new_capture, _PgSettingsClient())
+    assert (await _policy_json(new)) == {
+        **before,
+        "compaction": {**before["compaction"], "history_budget_tokens": 1024},
+        # 真实创建路径还冻结成员事实（B-224）：该夹具的模型没有成员 ⇒ 冻结为空列表；
+        # `before` 来自直构快照（没有成员事实可冻结）因此没有这一键。断言仍是整份相等。
+        "model_members": [],
+        "learning": frozen_learning_payload({}),
+    }
