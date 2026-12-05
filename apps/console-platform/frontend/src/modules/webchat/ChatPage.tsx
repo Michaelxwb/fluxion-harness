@@ -63,6 +63,7 @@ import {
   type RunStopController,
   type RunStopState
 } from './components/RunActions';
+import { composerPrimaryAction } from './stopCommand';
 import { TokenAccess } from './components/TokenAccess';
 import { WebchatWorkspaceTabs } from './components/WebchatWorkspaceTabs';
 import { useWorkspaceTabs } from './hooks/useWorkspaceTabs';
@@ -1040,7 +1041,14 @@ function ChatComposerSurface(props: {
         inputFrozen={pendingSend.snapshot.inputFrozen}
         onAddFiles={pendingSend.addFiles}
         onRemoveAttachment={pendingSend.removeAttachment}
-        onSend={props.onSend}
+        onSend={() => {
+          if (composerPrimaryAction({ text: pendingSend.snapshot.text, runActive }) === 'STOP') {
+            props.onTextChange('');
+            handleStop();
+            return;
+          }
+          props.onSend();
+        }}
         onRetry={() => {
           fireAndForget(pendingSend.retry());
         }}
