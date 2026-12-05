@@ -49,12 +49,12 @@ async def test_invalid_text_lists_numbers_labels_and_instructions(
     assert "我还在等你回答：选择客户" in text
     assert "1. 客户一" in text
     assert "3. 建长任务" in text
-    assert "回复「选 <编号>」" in text
+    assert "回复编号或选项内容；也可以直接说你的答案" in text
     assert "/stop" in text
     assert "interrupt-1" not in text
 
 
-async def test_multi_custom_footer_mentions_both_forms(catalog: MessageCatalog) -> None:
+async def test_multi_footer_mentions_numbers_and_natural_choice(catalog: MessageCatalog) -> None:
     text = await _reply(
         AppError(
             ErrorCode.HUMAN_INPUT_INVALID,
@@ -63,8 +63,8 @@ async def test_multi_custom_footer_mentions_both_forms(catalog: MessageCatalog) 
         catalog,
     )
 
-    assert "选 1,3" in text
-    assert "答 <文本>" in text
+    assert "1,3" in text
+    assert "也可以直接说你的选择" in text
     assert "/stop" in text
 
 

@@ -78,12 +78,12 @@
   - completed-event-contract PASS exit=0
 ## TASK-002: ask_user 题干文本化与宽松回答
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: human-input-text-unification.backend.design.md#31-ask_user, human-input-text-unification.backend.design.md#61-等待与回答, human-input-text-unification.prd.md#FEAT-02
 - **Scenarios**: S-01, S-02, S-14, S-16, E-01, B-01, B-02, B-03
 - **Spec-Refs**: api/harness-api, im/harness-im, test/harness-test
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, apps/agent-runtime/src/muad_agent_runtime/application/human_input_parser.py, apps/agent-runtime/src/muad_agent_runtime/application/human_input_outcome.py, apps/agent-runtime/src/muad_agent_runtime/application/run_resume.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, config/api-messages.yaml, .code-flow/specs/im/harness-im.md, tests/agent_runtime/test_human_input_parser.py, tests/agent_runtime/test_interrupt_checkpoint.py, tests/agent_runtime/test_human_input_resolution_context.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_runs_api.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, apps/agent-runtime/src/muad_agent_runtime/application/human_input_parser.py, apps/agent-runtime/src/muad_agent_runtime/application/human_input_outcome.py, apps/agent-runtime/src/muad_agent_runtime/application/run_resume.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, config/api-messages.yaml, .code-flow/specs/im/harness-im.md, tests/gateway/test_human_input_error_render.py, tests/agent_runtime/test_human_input_parser.py, tests/agent_runtime/test_interrupt_checkpoint.py, tests/agent_runtime/test_human_input_resolution_context.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_runs_api.py
 - **E2E**:
 - **Skip-Tests**: false
 - **Skip-Reason**:
@@ -117,14 +117,14 @@
 
 ### Checklist
 
-- [ ] 题干只有 `ASSISTANT_MESSAGE` + `message.completed` 一条写入路径，不再产生 `INTERRUPT_REQUIRED`
-- [ ] 编号/选项内容/`答 X`/自然语言（含多选）都被消费；空文本与过期/关闭仍显式失败
-- [ ] `CARD_REQUIRED` 分支删除，网页等待中输入普通消息能续接原 Run
-- [ ] 结构化答案/卡片绑定不再是续接前提，既有身份/幂等校验保留
-- [ ] `ask_user` 工具取消 `allow_custom` 严格门，选项只作建议
-- [ ] 暂缓/稍后再答被消费为回答：问题关闭、简短确认、不重复追问、不要求 `/stop`
-- [ ] 题干提示与 i18n 词条中英文同步
-- [ ] 声明测试通过
+- [x] 题干只有 `ASSISTANT_MESSAGE` + `message.completed` 一条写入路径，不再产生 `INTERRUPT_REQUIRED`
+- [x] 编号/选项内容/`答 X`/自然语言（含多选）都被消费；空文本与过期/关闭仍显式失败
+- [x] `CARD_REQUIRED` 分支删除，网页等待中输入普通消息能续接原 Run
+- [x] 结构化答案/卡片绑定不再是续接前提，既有身份/幂等校验保留
+- [x] `ask_user` 工具取消 `allow_custom` 严格门，选项只作建议
+- [x] 暂缓/稍后再答被消费为回答：问题关闭、简短确认、不重复追问、不要求 `/stop`
+- [x] 题干提示与 i18n 词条中英文同步
+- [x] 声明测试通过
 
 ### Spec Delta
 
@@ -143,11 +143,13 @@
 ### Log
 
 - [2026-12-05] created
+- [2026-12-05T13:15:59.550Z] started tests=b6768c2e5e41
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-05T13:21:04.627Z PASS commands=1/1 executed=1 deduped=0 elapsed=48811ms tests=b6768c2e5e41 head=9c689ba541fd dirty=1
+  - ask-user-text PASS exit=0
 ## TASK-003: 记忆确认题干文本化
 
 - **Status**: draft

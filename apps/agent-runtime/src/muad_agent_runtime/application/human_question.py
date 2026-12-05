@@ -11,7 +11,6 @@ from muad_agent_core.agent.suspension import SuspensionRequest
 from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolResult
 from muad_api import AppError
 from muad_contracts import RunStatus
-from muad_contracts.webchat import WebchatConfirmation, WebchatConfirmationOption
 from muad_logging.redaction import redact_text
 
 from ..infrastructure.db import SessionFactory
@@ -44,10 +43,8 @@ class HumanQuestion:
         self._slot = suspension_slot
         self._locale = locale
         self._question: SuspensionRequest | None = None
-        #: 模型自带的候选项（`[{id, label}]`）；非空时落库为 `options_json` 并投影成确认卡片。
-        #: 默认只允许选择其中之一（严格匹配 id）；`allow_custom` 为真时也接受选项外的自定义文本。
+        #: 模型自带的候选项（`[{id, label}]`）；只作建议，任何非空回答都由模型结合题干解释。
         self._options: list[dict[str, str]] = []
-        self._allow_custom: bool = False
         self._multi_select: bool = False
 
     @property
@@ -61,17 +58,17 @@ class HumanQuestion:
             name="ask_user",
             description=(
                 "Pause and ask the user for information required to continue. Provide `options` "
-                "(id + label) when the user should pick one of a few choices. The interface adds "
+                "(id + label) as suggestions when a few choices are likely; the interface adds "
                 "position numbers, so write each label as the answer itself. Omit `options` for a "
-                "free-form typed answer. When `options` are given the user may only pick one of them "
-                "unless you also set `allow_custom` to true — for yes/no or approve/reject questions "
-                "keep `allow_custom` false so the answer stays within the offered choices. Set "
-                "multi_select` true when the user may pick several options at once (submitted "
-                "newline-separated). This channel does not accept an `input_schema`. After the "
-                "user's answer is available, continue the original task with it; do not ask the "
-                "same question again. If the user already confirmed the pending action, execute it "
-                "immediately; do not ask for another confirmation. A custom answer prefixed with "
-                "「答」 is literal text; a numeric custom answer is never an option number."
+                "free-form typed answer. The user may reply with a number, an option label, or "
+                "their own answer: every non-empty reply is accepted and you must interpret it "
+                "against the question. Set `multi_select` true when the user may pick several "
+                "options at once. This channel does not accept an `input_schema`. After the "
+                "answer is available, continue the original task with it. If the user defers or "
+                "declines to answer now, acknowledge briefly and end this turn: the question is "
+                "closed; do not repeat it and do not tell the user to send /stop. If the answer "
+                "confirms a pending action, execute it immediately; do not ask for another "
+                "confirmation."
             ),
             input_schema={
                 "type": "object",
@@ -93,7 +90,6 @@ class HumanQuestion:
                             },
                         },
                     },
-                    "allow_custom": {"type": "boolean", "default": False},
                     "multi_select": {"type": "boolean", "default": False},
                 },
             },
@@ -106,9 +102,6 @@ class HumanQuestion:
         if not isinstance(question, str) or not question.strip() or len(question) > 1500:
             raise ToolError("COMMON_VALIDATION_ERROR", "Provide a short question.")
         options = _parse_options(arguments.get("options"))
-        raw_allow_custom = arguments.get("allow_custom", False)
-        if not isinstance(raw_allow_custom, bool):
-            raise ToolError("COMMON_VALIDATION_ERROR", "allow_custom must be a boolean")
         raw_multi_select = arguments.get("multi_select", False)
         if not isinstance(raw_multi_select, bool):
             raise ToolError("COMMON_VALIDATION_ERROR", "multi_select must be a boolean")
@@ -122,8 +115,7 @@ class HumanQuestion:
                     str(exc.code), "A request for user input is already staged."
                 ) from exc
         self._options = options
-        # allow_custom / multi_select 只有在给了选项时才有意义；无选项本就是自由文本。
-        self._allow_custom = bool(raw_allow_custom) and bool(options)
+        # multi_select 只有在给了选项时才有意义；无选项本就是自由文本。
         self._multi_select = bool(raw_multi_select) and bool(options)
         self._question = SuspensionRequest(uuid4(), "HUMAN_INPUT", redact_text(question.strip()))
         return ToolResult('{"waiting_for_user":true}')
@@ -148,7 +140,6 @@ class HumanQuestion:
             prompt = _question_with_options(
                 request.prompt,
                 options,
-                allow_custom=self._allow_custom,
                 multi_select=self._multi_select,
                 locale=self._locale,
             )
@@ -162,10 +153,9 @@ class HumanQuestion:
                     prompt_text=prompt,
                     status="WAITING",
                     options_json=options,
-                    # HUMAN_INPUT 不用 proposal；借该列存 allow_custom / multi_select，
+                    # HUMAN_INPUT 不用 proposal；借该列存 multi_select 与原始问题，
                     # 零迁移且不污染 options 结构。
                     proposal_json={
-                        "allow_custom": self._allow_custom,
                         "multi_select": self._multi_select,
                         # 存原始问题；纠错回执只应重复问题本身，不能再带一遍已渲染的选项。
                         "question": request.prompt,
@@ -181,46 +171,17 @@ class HumanQuestion:
             )
             writer = EventWriter(session)
             event_id = uuid4()
-            expires_at = run.deadline_at
-            payload: dict[str, Any]
-            if expires_at is not None:
-                # 每次挂起都出「确认卡 / 输入卡」：写 `INTERRUPT_REQUIRED`（→ webchat
-                # `confirmation.required`），payload 同时给文本渠道用的 `text_prompt` 和 webchat 用的
-                # 完整 `confirmation` DTO。无候选选项时是纯自由文本问询（`free_text=True`、`options=[]`），
-                # 前端渲染成一个输入框。只写纯文本消息会让前端停在 WAITING_INPUT 却无处回答。
-                free_text = not options
-                payload = {
-                    "text_prompt": prompt,
-                    "prompt": request.prompt,
-                    "options": [item["name"] for item in options],
-                    "confirmation": WebchatConfirmation(
-                        submission_id=request.interrupt_id,
-                        source_event_id=request.interrupt_id,
-                        kind="HUMAN_INPUT",
-                        prompt=prompt,
-                        options=[
-                            WebchatConfirmationOption(value=item["id"], label=item["name"])
-                            for item in options
-                        ],
-                        expires_at=expires_at,
-                        allow_custom=self._allow_custom or free_text,
-                        multi_select=self._multi_select,
-                        free_text=free_text,
-                    ).model_dump(mode="json"),
-                }
-                event_type, stream_type = "INTERRUPT_REQUIRED", "interrupt.required"
-            else:
-                payload = {"text": prompt, "reply_generation": 0}
-                event_type, stream_type = "ASSISTANT_MESSAGE", "message.snapshot"
+            # 题干就是一条普通助手消息：历史与 SSE 读同一份 canonical 事实，
+            # 客户端不需要解析卡片或调用 Run 专有 resume 接口。
             progress_row.context_upto_seq = await writer.append(
                 tenant_id=run.tenant_id,
                 conversation_id=run.conversation_id,
                 run_id=run.id,
                 submission_id=self._submission,
-                event_type=event_type,
-                payload=payload,
+                event_type="ASSISTANT_MESSAGE",
+                payload={"text": prompt},
                 event_id=event_id,
-                stream_type=stream_type,
+                stream_type="message.completed",
             )
             await writer.append_run_stage(
                 tenant_id=run.tenant_id,
@@ -267,7 +228,6 @@ def _question_with_options(
     prompt: str,
     options: list[dict[str, str]],
     *,
-    allow_custom: bool,
     multi_select: bool,
     locale: str,
 ) -> str:
@@ -282,12 +242,8 @@ def _question_with_options(
     lines.append("")
     if not options:
         lines.append(activity.fixed("human_input_clarify_free"))
-    elif multi_select and allow_custom:
-        lines.append(activity.fixed("human_input_clarify_multi_custom"))
     elif multi_select:
         lines.append(activity.fixed("human_input_clarify_multi"))
-    elif allow_custom:
-        lines.append(activity.fixed("human_input_clarify_select_custom"))
     else:
         lines.append(activity.fixed("human_input_clarify_select"))
     lines.append(activity.fixed("human_input_clarify_stop"))

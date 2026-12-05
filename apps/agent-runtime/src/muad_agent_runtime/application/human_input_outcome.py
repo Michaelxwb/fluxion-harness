@@ -46,7 +46,27 @@ def human_input_context_note(payload: Mapping[str, Any]) -> str | None:
             if isinstance(custom, list)
             else []
         )
-        # 纯自定义回答没有可回指的选项：不要把原题/选项再放进模型上下文，
+        if payload.get("free_text") is True:
+            # 宽松回答：保留原题与原文，让模型把回答映射到选项或当作自定义答案；
+            # 暂缓/拒绝现在作答同样是回答——确认后结束本轮，不再重复追问。
+            parts = [question_part]
+            input_text = _short(payload.get("input_text"), MAX_CUSTOM_CHARS)
+            if input_text:
+                parts.append(f'input="{input_text}"')
+            parts.append("free_text=true")
+            parts.append(
+                "interpret the answer against the question and options; "
+                "if it does not match an option, treat it as the user's own answer; "
+                "if the user defers or declines to answer now, acknowledge briefly and end this "
+                "turn: the question is closed; do not repeat it and do not tell the user to send /stop"
+            )
+            return (
+                "[Human input result: ANSWERED; "
+                + "; ".join(parts)
+                + "; use this answer to continue the original task unless the user defers; "
+                "do not ask the same question again; not a new user request]"
+            )
+        # 纯显式自定义回答（「答 X」）没有可回指的选项：不要把原题/选项再放进模型上下文，
         # 否则数字型自定义值（如「答 3」）会被模型误读成第 3 个选项。
         parts = [] if custom_items and not selected else [question_part]
         if selected:
@@ -57,8 +77,6 @@ def human_input_context_note(payload: Mapping[str, Any]) -> str | None:
             if input_text:
                 parts.append(f'input="{input_text}"')
             parts.append("the answer is exactly this custom text; do not map it to an option or label")
-        if not selected and not custom_items and payload.get("free_text"):
-            parts.append("free_text=true")
         return (
             "[Human input result: ANSWERED; "
             + "; ".join(parts)

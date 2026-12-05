@@ -47,7 +47,7 @@
 
 **记忆命令与确认事件**：
 
-- **记忆命令只在 Gateway 分类，权威意图由 Runtime 验证**：`/memory` 使用独立命令容量、不等待普通流 route 锁；完整 message/身份仍原样送 Runtime，RUNNING/WAITING_TOOL 返回 `RUN_BUSY`，WAITING_INPUT 只走合法 resume。✅ Runtime 把当前 canonical `USER_MESSAGE` 的 `/memory remember ...` 与工具全部参数精确比对后，经同一事务 writer 保存 USER；❌ Gateway 解析 value、模型自报来源或只匹配部分参数即授权。
+- **记忆命令只在 Gateway 分类，权威意图由 Runtime 验证**：`/memory` 使用独立命令容量、不等待普通流 route 锁；完整 message/身份仍原样送 Runtime，RUNNING/WAITING_TOOL 返回 `RUN_BUSY`，WAITING_INPUT 时普通消息即作为答案并续接原 Run（任何非空文本由模型结合题干解释）。✅ Runtime 把当前 canonical `USER_MESSAGE` 的 `/memory remember ...` 与工具全部参数精确比对后，经同一事务 writer 保存 USER；❌ Gateway 解析 value、模型自报来源或只匹配部分参数即授权。
 - **待确认事件完整投递到本条 ReplySession**：SSE 白名单、StreamRenderer 与 Progress 都识别 Runtime 持久化的 `memory.confirmation_required`，直接显示完整内容/候选编号并结束本条等待输入的回复；重放仍读 canonical 事件。✅ 该事件停止执行计时；❌ 当未知帧丢弃再把 EOF 当断流，或把确认结果写回旧回复会话。续接 options 由 Runtime 的 `message.delta` 原文投递，Gateway 不重新编号。
 
 **入站、绑定与幂等**：

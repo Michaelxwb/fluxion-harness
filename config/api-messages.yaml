@@ -1152,17 +1152,17 @@ activity_messages:
       zh-CN: "{number}. {label}"
       en-US: "{number}. {label}"
     human_input_clarify_select:
-      zh-CN: "回复「选 <编号>」。"
-      en-US: "Reply with \"select <number>\"."
+      zh-CN: "回复编号或选项内容；也可以直接说你的答案。"
+      en-US: "Reply with a number or an option label, or just say your own answer."
     human_input_clarify_select_custom:
-      zh-CN: "回复「选 <编号>」；自定义回答请用「答 <文本>」。"
-      en-US: "Reply with \"select <number>\"; for a custom answer use \"answer <text>\"."
+      zh-CN: "回复编号或选项内容；也可以直接说你的答案。"
+      en-US: "Reply with a number or an option label, or just say your own answer."
     human_input_clarify_multi:
-      zh-CN: "回复「选 1,3」选择多个编号。"
-      en-US: "Reply with \"select 1,3\" to select multiple numbers."
+      zh-CN: "回复编号（多个用逗号分隔，如 1,3）；也可以直接说你的选择。"
+      en-US: "Reply with numbers (comma-separated, e.g. 1,3), or just say your choice."
     human_input_clarify_multi_custom:
-      zh-CN: "回复「选 1,3」选择多个编号；自定义回答请另起一行「答 <文本>」。"
-      en-US: "Reply with \"select 1,3\" to select multiple numbers; put a custom answer on its own line as \"answer <text>\"."
+      zh-CN: "回复编号（多个用逗号分隔，如 1,3）；也可以直接说你的选择。"
+      en-US: "Reply with numbers (comma-separated, e.g. 1,3), or just say your choice."
     human_input_clarify_free:
       zh-CN: "直接发送你的回答。"
       en-US: "Send your answer as a normal message."

@@ -1756,12 +1756,6 @@ class RunService:
                 raise AppError(ErrorCode.RUN_BUSY)
             now = await database_now(self._session)
             effective = _effective_waiting(await self._run_interrupts(active), now)
-            if web_surface and effective:
-                # 网页面等待输入时只能走绑定卡片的 /resume；普通消息入口不再消费卡片。
-                raise AppError(
-                    ErrorCode.COMMON_VALIDATION_ERROR,
-                    data={"reason": "CARD_REQUIRED"},
-                )
             if not admitted_has_question and effective:
                 # 受理时没有可答题；等待期间才出现的问题不能消费这条消息。
                 raise AppError(ErrorCode.RUN_BUSY)
@@ -3001,10 +2995,13 @@ class RunService:
                         accept_option_ids=accept_option_ids,
                     )
             except HumanInputInvalid as exc:
-                raise AppError(
-                    ErrorCode.HUMAN_INPUT_INVALID,
-                    data=human_input_invalid_data(row),
-                ) from exc
+                # 普通提问宽松消费：任何非空文本都是回答，由模型结合题干解释。
+                # 结构化卡片提交（旧 /resume）仍保持严格。
+                if structured is not None or not input_text.strip():
+                    raise AppError(
+                        ErrorCode.HUMAN_INPUT_INVALID,
+                        data=human_input_invalid_data(row),
+                    ) from exc
             return row.id
         if confirmation is not None:
             _reject_closed_human_binding(interrupts, confirmation, now=now)

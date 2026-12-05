@@ -13,6 +13,7 @@ from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.runtime import Conversation, RunInterrupt, RunRecord
 from .human_input_parser import (
     HumanInputInvalid,
+    ParsedHumanInput,
     StructuredHumanAnswer,
     human_input_closed_data,
     human_input_invalid_data,
@@ -166,14 +167,25 @@ async def resolve_generic_interrupts(
                 )
                 answer_text = parsed.display_text()
             else:
-                parsed = parse_human_input(
-                    text,
-                    options,
-                    allow_custom=bool(meta.get("allow_custom")),
-                    multi_select=bool(meta.get("multi_select")),
-                    accept_option_ids=accept_option_ids,
-                )
-                answer_text = text
+                try:
+                    parsed = parse_human_input(
+                        text,
+                        options,
+                        allow_custom=bool(meta.get("allow_custom")),
+                        multi_select=bool(meta.get("multi_select")),
+                        accept_option_ids=accept_option_ids,
+                    )
+                    answer_text = text
+                except HumanInputInvalid as exc:
+                    # 普通提问宽松消费：任何非空文本都是回答，标记 free_text 让模型
+                    # 结合题干解释，而不是当成与选项无关的字面量。
+                    if not text.strip():
+                        raise AppError(
+                            ErrorCode.HUMAN_INPUT_INVALID,
+                            data=human_input_invalid_data(row),
+                        ) from exc
+                    parsed = ParsedHumanInput(custom=(text.strip(),), free_text=True)
+                    answer_text = text
         except HumanInputInvalid as exc:
             raise AppError(
                 ErrorCode.HUMAN_INPUT_INVALID,

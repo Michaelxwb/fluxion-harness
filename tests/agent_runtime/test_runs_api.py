@@ -686,11 +686,12 @@ HUMAN_OPTIONS = [
 ]
 
 
-async def test_waiting_input_invalid_answer_returns_correction_without_consuming(
+async def test_waiting_input_ordinary_text_is_consumed_as_a_lenient_answer(
     client: AsyncClient,
     tenant: TenantContext,
     resolved: ResolveDefinitionResponse,
 ) -> None:
+    """普通提问不因“不是合法选项”拒绝：任何非空文本都消费中断，交给模型解释。"""
     _, run_id = await _insert_run(
         tenant,
         "WAITING_INPUT",
@@ -705,26 +706,17 @@ async def test_waiting_input_invalid_answer_returns_correction_without_consuming
         headers=_headers(tenant),
     )
 
-    assert response.status_code == 400
-    body = response.json()
-    assert body["code"] == "HUMAN_INPUT_INVALID"
-    assert body["data"]["question"] == "choose device"
-    assert body["data"]["options"] == [
-        {"number": 1, "label": "设备一"},
-        {"number": 2, "label": "设备二"},
-    ]
+    assert response.status_code == 200, response.text
+    events = parse_sse(response.text)
+    assert events[0]["data"]["resumed"] is True
     async with get_session_factory()() as session:
         interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
-        assert interrupt is not None and interrupt.status == "WAITING"
-        users = await session.scalar(
-            select(sa.func.count())
-            .select_from(CanonicalEvent)
-            .where(
-                CanonicalEvent.run_id == run_id,
-                CanonicalEvent.event_type == "USER_MESSAGE",
-            )
-        )
-        assert users == 0
+        assert interrupt is not None and interrupt.status == "RESOLVED"
+        assert interrupt.resolution_json == {
+            "input": "设备四",
+            "selections": [],
+            "custom": ["设备四"],
+        }
 
 
 async def test_waiting_input_position_answer_resolves_with_selections(
@@ -1475,14 +1467,14 @@ async def test_s15_webchat_adapter_has_no_dead_inbound_queue() -> None:
 
 
 @pytest.mark.parametrize("channel_type", ["WEBCHAT", "MSSWWEB"])
-async def test_web_plain_message_cannot_consume_a_waiting_card(
+async def test_web_plain_message_consumes_a_waiting_question(
     client: AsyncClient,
     tenant: TenantContext,
     resolved: ResolveDefinitionResponse,
     monkeypatch: pytest.MonkeyPatch,
     channel_type: str,
 ) -> None:
-    """WEBCHAT/MSSWWEB 的普通 /v1/runs 消息不能替代绑定卡片的 /resume。"""
+    """WEBCHAT/MSSWWEB 的普通 /v1/runs 消息就是答案，不再要求绑定卡片的 /resume。"""
     from muad_agent_runtime.application import run_service as run_service_module
 
     monkeypatch.setattr(
@@ -1512,9 +1504,13 @@ async def test_web_plain_message_cannot_consume_a_waiting_card(
         },
         headers=_headers(tenant),
     )
-    assert response.status_code == 422, response.text
-    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
-    assert response.json()["data"] == {"reason": "CARD_REQUIRED"}
+    assert response.status_code == 200, response.text
+    events = parse_sse(response.text)
+    assert events[0]["data"]["resumed"] is True
     async with get_session_factory()() as session:
         interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
-        assert interrupt is not None and interrupt.status == "WAITING"
+        assert interrupt is not None and interrupt.status == "RESOLVED"
+        assert interrupt.resolution_json == {
+            "input": "2",
+            "selections": [{"number": 2, "id": "device-2", "label": "设备二"}],
+        }

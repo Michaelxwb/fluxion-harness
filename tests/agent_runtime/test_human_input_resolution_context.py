@@ -62,6 +62,28 @@ def test_resolved_payload_bounds_the_fact_input_text() -> None:
     assert payload["input_text"] == "x" * MAX_PAYLOAD_INPUT_CHARS
 
 
+def test_free_text_answer_note_keeps_the_question_and_defers_gracefully() -> None:
+    """宽松回答要能看到原题与原文；暂缓作答按已回答处理，不再重复追问。"""
+    note = human_input_context_note(
+        {
+            "outcome": "ANSWERED",
+            "raw_question": "选择设备",
+            "selections": [],
+            "custom": ["我先去开个会，等会儿再选"],
+            "input_text": "我先去开个会，等会儿再选",
+            "free_text": True,
+        }
+    )
+    assert note is not None
+    assert 'question="选择设备"' in note
+    assert 'input="我先去开个会，等会儿再选"' in note
+    assert "free_text=true" in note
+    assert "interpret the answer against the question and options" in note
+    assert "defers or declines" in note
+    assert "do not repeat it" in note
+    assert "exactly this custom text" not in note
+
+
 def test_human_input_context_note_is_conditional() -> None:
     answered = human_input_context_note(
         {
@@ -169,7 +191,37 @@ async def test_ask_user_without_options_stays_free_text_with_prior_needs_input(
         row = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id))
     assert row is not None
     assert row.options_json == [], "没有 options 的自由问答不能被历史工具结果改成选择题"
-    assert row.proposal_json["allow_custom"] is False
+    assert "allow_custom" not in row.proposal_json
+    assert row.proposal_json["multi_select"] is False
+
+
+async def test_ask_user_writes_one_completed_assistant_message(async_tool_database) -> None:
+    """题干只落一条 `ASSISTANT_MESSAGE + message.completed`，不再产生确认卡事件。"""
+    factory, run, identity, submission_id = await source(async_tool_database)
+    question = HumanQuestion(factory, identity, submission_id, None)
+    await question.ask(
+        {
+            "question": "选择设备",
+            "options": [
+                {"id": "d1", "label": "设备一"},
+                {"id": "d2", "label": "设备二"},
+            ],
+        },
+        call=ToolCall("call-1", "ask_user", {}),
+    )
+    await question.suspend(RunnerCheckpoint())
+
+    async with factory() as session:
+        rows = (
+            await session.scalars(select(CanonicalEvent).where(CanonicalEvent.run_id == run.id))
+        ).all()
+    prompts = [row for row in rows if row.event_type == "ASSISTANT_MESSAGE"]
+    assert len(prompts) == 1
+    assert prompts[0].stream_type == "message.completed"
+    text = prompts[0].payload_json["text"]
+    assert "1. 设备一" in text and "2. 设备二" in text
+    assert "回复编号或选项内容" in text
+    assert all(row.event_type != "INTERRUPT_REQUIRED" for row in rows)
 
 
 async def test_human_question_refuses_when_memory_already_owns_slot() -> None:
