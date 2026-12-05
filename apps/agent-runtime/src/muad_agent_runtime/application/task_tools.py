@@ -803,7 +803,7 @@ class BackgroundTaskToolSet:
                 None,
             ),
         ]
-        authorization = self._context.draft_action
+        authorization = getattr(self._context, "draft_action", None)
         if authorization is not None and authorization.action == "CONFIRM":
             specs.append(
                 (

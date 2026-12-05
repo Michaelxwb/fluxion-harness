@@ -522,7 +522,7 @@ async def test_b123_draft_tool_uses_run_actor_and_never_creates_a_schedule(
         await client.aclose()
 
     assert first["draft_id"] == replay["draft_id"]
-    assert first["card"] == "UNPUBLISHED", "没有会话事件 sink 时必须显式降级"
+    assert first["preview_publication"] == "UNPUBLISHED", "没有会话事件 sink 时必须显式降级"
     assert listed["items"] == [], "Draft 不生效：确认前不得出现 Schedule"
     async with worker_session_factory()() as session:
         draft = await session.get(TaskScheduleDraft, uuid.UUID(first["draft_id"]))
