@@ -189,7 +189,11 @@ from .conversation_policy import (
     conversation_policy_from_settings,
 )
 from .delivery_routes import delivery_route_of
-from .draft_authorization import DraftActionAuthorization, resolve_draft_action
+from .draft_authorization import (
+    UNDELIVERED_PREVIEW_HINT,
+    DraftActionAuthorization,
+    resolve_draft_action,
+)
 from .dto import RunWaitSummary
 from .event_batcher import EventBatchEntry, get_event_batcher
 from .event_tail_hub import CanonicalEventView, EventTailHub, TailBatch, get_event_tail_hub
@@ -3480,6 +3484,7 @@ class RunService:
         current_attachments: tuple[PersistedAttachment, ...] | None = None,
         submission_id: uuid.UUID | None = None,
         draft_action: DraftActionAuthorization | None = None,
+        draft_notice: str | None = None,
         memory_resume_ref: MemoryResumeRef | None = None,
         resume_hint: str | None = None,
         pool: PoolExecutionPolicy | None = None,
@@ -3510,6 +3515,7 @@ class RunService:
                 input_text=text,
                 input_message_id=run.input_message_id,
                 draft_action=draft_action,
+                draft_notice=draft_notice,
                 # 无附件时 build_current_content 原样返回文本，故无需额外判空分支
                 input_content=build_current_content(
                     text,
@@ -3624,7 +3630,7 @@ class RunService:
             yield start_event
             with db_stage("turn:resume"):
                 resume = await resume_decision(get_session_factory(), run, submission_id=submission_id)
-            draft_action = await resolve_draft_action(
+            draft_resolution = await resolve_draft_action(
                 get_session_factory,
                 tenant_id=run.tenant_id,
                 conversation_id=run.conversation_id,
@@ -3632,6 +3638,11 @@ class RunService:
                 submission_id=submission_id,
                 input_text=run.input_text if current_text is None else current_text,
                 input_message_id=run.input_message_id,
+                route=delivery_route_of(run.channel_json),
+            )
+            draft_action = draft_resolution.authorization
+            draft_notice = (
+                UNDELIVERED_PREVIEW_HINT if draft_resolution.preview_undelivered else None
             )
 
             async def build() -> RunExecutor:
@@ -3651,6 +3662,7 @@ class RunService:
                         current_attachments=current_attachments,
                         submission_id=submission_id,
                         draft_action=draft_action,
+                        draft_notice=draft_notice,
                         memory_resume_ref=resume.reference,
                         resume_hint=resume.hint,
                         pool=pool,

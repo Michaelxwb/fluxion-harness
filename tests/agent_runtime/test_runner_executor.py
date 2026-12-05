@@ -11,6 +11,7 @@ from muad_agent_core.model import (
     ModelProvider,
     ModelRequest,
     ModelResponse,
+    ModelRole,
     ModelUnavailableError,
 )
 from muad_agent_core.prompt import (
@@ -22,6 +23,7 @@ from muad_agent_core.prompt import (
 )
 from muad_agent_core.tools import ToolRegistry
 from muad_agent_runtime.api.deps import get_executor_factory
+from muad_agent_runtime.application.draft_authorization import UNDELIVERED_PREVIEW_HINT
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
     ExecutorFactory,
@@ -277,6 +279,36 @@ def test_effective_skills_enter_the_model_prompt() -> None:
     )
     assert "## Available skills" in system
     assert "demo-skill" in system and "做演示用" in system
+
+
+def test_draft_preview_notice_reaches_the_model_as_a_system_message() -> None:
+    """预览未送达的提示只解释事实：以 SYSTEM 消息进入本轮，不授予确认权限。"""
+
+    async def _never_cancelled() -> bool:
+        return False
+
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="demo", revision=1, instructions=""),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="确认",
+        is_cancel_requested=_never_cancelled,
+        draft_notice=UNDELIVERED_PREVIEW_HINT,
+    )
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=StaticProvider(content="ok"), registry=ToolRegistry()),
+        request=request,
+    )
+
+    messages = executor._build_run_request().messages
+
+    assert messages[0].role is ModelRole.SYSTEM
+    assert messages[0].content == UNDELIVERED_PREVIEW_HINT
+    assert messages[-1].content == "确认"
 
 
 def test_skill_catalog_is_bounded_and_the_drop_is_reported(

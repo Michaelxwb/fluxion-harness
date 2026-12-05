@@ -324,6 +324,8 @@ class ExecutorRequest:
     input_message_id: str | None = None
     #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
     draft_action: DraftActionAuthorization | None = None
+    #: 预览未送达时给模型的系统提示：只解释事实，不授予确认权限。
+    draft_notice: str | None = None
     skills: tuple[ResolvedSkill, ...] = ()
     mcp_servers: tuple[ResolvedMcpServer, ...] = ()
     history: tuple[ModelMessage, ...] = ()
@@ -845,9 +847,14 @@ class AgentRunnerExecutor:
             origin=MessageOrigin.USER_INPUT.value,
         )
         messages = _with_current_turn(tuple(self._request.history), current)
-        if self._request.resume_hint:
+        hints = tuple(
+            hint
+            for hint in (self._request.resume_hint, self._request.draft_notice)
+            if hint
+        )
+        if hints:
             messages = (
-                ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint),
+                *(ModelMessage(role=ModelRole.SYSTEM, content=hint) for hint in hints),
                 *messages,
             )
         run_input = (
