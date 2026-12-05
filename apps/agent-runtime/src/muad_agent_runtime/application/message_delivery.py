@@ -63,11 +63,13 @@ MESSAGE_DELIVERY_STATES = (
 )
 
 MessageOwnerType = Literal["RUN", "TASK"]
-MessageKind = Literal["TERMINAL", "ARTIFACT", "HUMAN_QUESTION", "TASK_RESULT"]
+MessageKind = Literal["TERMINAL", "ARTIFACT", "HUMAN_QUESTION", "TASK_RESULT", "ASSISTANT"]
 MESSAGE_KIND_TERMINAL: MessageKind = "TERMINAL"
 MESSAGE_KIND_ARTIFACT: MessageKind = "ARTIFACT"
 MESSAGE_KIND_HUMAN_QUESTION: MessageKind = "HUMAN_QUESTION"
 MESSAGE_KIND_TASK_RESULT: MessageKind = "TASK_RESULT"
+#: Run 自己产生的一条普通助手消息（例如 Schedule Draft 预览）。
+MESSAGE_KIND_ASSISTANT: MessageKind = "ASSISTANT"
 
 #: 消息级回执语义：DEGRADED 是降级成功，可重放；UNKNOWN/FAILED 保留，不再授租约。
 _MESSAGE_STATES = DeliveryStates(

@@ -278,7 +278,7 @@ class MessageDelivery(StandardColumnsMixin, Base):
         ),
         sa.CheckConstraint("owner_type IN ('RUN','TASK')", name="owner_type"),
         sa.CheckConstraint(
-            "kind IN ('TERMINAL','ARTIFACT','HUMAN_QUESTION','TASK_RESULT')", name="kind"
+            "kind IN ('TERMINAL','ARTIFACT','HUMAN_QUESTION','TASK_RESULT','ASSISTANT')", name="kind"
         ),
         sa.CheckConstraint(
             "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED')",

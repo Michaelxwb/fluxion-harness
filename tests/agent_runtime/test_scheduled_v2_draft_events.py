@@ -27,6 +27,7 @@ from muad_agent_runtime.application.public_events import (
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.schedule_draft_events import (
     ScheduleDraftPreview,
+    draft_preview_source_event_id,
     publish_schedule_draft_preview,
 )
 from muad_agent_runtime.application.webchat_history import HistoryScope, WebchatHistoryService
@@ -34,9 +35,11 @@ from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     Conversation,
+    MessageDelivery,
     RunInterrupt,
     RunRecord,
 )
+from muad_contracts import DeliveryRouteInput, delivery_target_key
 from muad_contracts.enums import RunStatus
 from muad_contracts.scheduling import ScheduleDiffEntry, SchedulePreview
 from muad_contracts.webchat import WebchatHistoryMessage
@@ -138,6 +141,8 @@ async def _publish(
     conversation_id: uuid.UUID,
     run_id: uuid.UUID,
     card: ScheduleDraftPreview,
+    *,
+    route: DeliveryRouteInput | None = None,
 ) -> int:
     return await publish_schedule_draft_preview(
         get_session_factory,
@@ -146,6 +151,9 @@ async def _publish(
         run_id=run_id,
         card=card,
         locale="zh-CN",
+        route=route,
+        agent_id=tenant.agent_id,
+        platform_user_id=tenant.platform_user_id,
     )
 
 
@@ -207,6 +215,82 @@ async def test_draft_preview_is_a_persisted_assistant_message(
     assert item.seq == seq
     assert item.role == "ASSISTANT"
     assert item.text == text
+
+
+WECOM_ROUTE = DeliveryRouteInput(
+    channel="WECOM",
+    bot_id="bot-preview",
+    external_user_id="external-user-preview",
+    external_conversation_id="external-conversation-preview",
+)
+
+
+async def _deliveries(tenant_id: str) -> list[MessageDelivery]:
+    async with get_session_factory()() as session:
+        return list(
+            await session.scalars(
+                sa.select(MessageDelivery).where(MessageDelivery.tenant_id == tenant_id)
+            )
+        )
+
+
+async def test_preview_is_enqueued_on_the_conversation_route(
+    tenant: TenantContext, conversation: uuid.UUID, run_id: uuid.UUID
+) -> None:
+    card = _card()
+    await _publish(tenant, conversation, run_id, card, route=WECOM_ROUTE)
+
+    (delivery,) = await _deliveries(tenant.tenant_id)
+    (event,) = await _rows(tenant.tenant_id)
+    assert delivery.owner_type == "RUN" and delivery.owner_id == run_id
+    assert delivery.kind == "ASSISTANT"
+    assert delivery.target_key == delivery_target_key(WECOM_ROUTE)
+    assert delivery.payload_json["text"] == event.payload_json["text"]
+    assert delivery.status == "PENDING"
+    assert delivery.route_json["channel"] == "WECOM"
+
+
+async def test_webchat_preview_is_not_pushed_outbound(
+    tenant: TenantContext, conversation: uuid.UUID, run_id: uuid.UUID
+) -> None:
+    await _publish(tenant, conversation, run_id, _card())
+
+    assert await _deliveries(tenant.tenant_id) == []
+
+
+async def test_republishing_replays_the_same_delivery_row(
+    tenant: TenantContext, conversation: uuid.UUID, run_id: uuid.UUID
+) -> None:
+    card = _card()
+    await _publish(tenant, conversation, run_id, card, route=WECOM_ROUTE)
+    await _publish(tenant, conversation, run_id, card, route=WECOM_ROUTE)
+
+    (delivery,) = await _deliveries(tenant.tenant_id)
+    assert delivery.kind == "ASSISTANT"
+    assert len(await _rows(tenant.tenant_id)) == 1
+
+
+async def test_each_preview_gets_its_own_delivery_key(
+    tenant: TenantContext, conversation: uuid.UUID, run_id: uuid.UUID
+) -> None:
+    first = _card()
+    second = _card(draft_id=uuid.uuid4())
+    await _publish(tenant, conversation, run_id, first, route=WECOM_ROUTE)
+    await _publish(tenant, conversation, run_id, second, route=WECOM_ROUTE)
+
+    rows = await _deliveries(tenant.tenant_id)
+    assert len(rows) == 2
+    assert {row.message_key for row in rows} == {
+        f"run:{run_id}:message:{draft_id}"
+        for draft_id in (
+            draft_preview_source_event_id(
+                run_id=run_id, draft_id=first.draft_id, draft_hash=first.draft_hash
+            ),
+            draft_preview_source_event_id(
+                run_id=run_id, draft_id=second.draft_id, draft_hash=second.draft_hash
+            ),
+        )
+    }
 
 
 async def test_update_preview_shows_the_diff(

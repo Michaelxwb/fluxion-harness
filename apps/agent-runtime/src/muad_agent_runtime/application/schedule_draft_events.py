@@ -20,12 +20,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput, delivery_target_key
 from muad_contracts.scheduling import SchedulePreview
 from muad_logging import get_logger
 
 from ..infrastructure.db import SessionFactoryProvider
+from ..metrics import CHANNEL_DELIVERY_FAILURE_METRIC, record_reason
 from .activity_messages import activity_messages
 from .event_tail_hub import get_event_tail_hub
+from .message_delivery import (
+    MAX_DELIVERY_TEXT_CHARS,
+    MESSAGE_KIND_ASSISTANT,
+    MessageDeliveryPayload,
+    enqueue_message_delivery,
+    run_message_key,
+)
 from .run_events import EventWriter
 
 logger = get_logger(__name__)
@@ -153,14 +162,26 @@ async def publish_schedule_draft_preview(
     run_id: uuid.UUID,
     card: ScheduleDraftPreview,
     locale: str,
+    route: DeliveryRouteInput | None = None,
+    agent_id: uuid.UUID | None = None,
+    platform_user_id: uuid.UUID | None = None,
 ) -> int:
-    """写入 Draft 预览消息并返回持久 `seq`；同一 (Run, Draft, hash) 重放原行。"""
+    """写入 Draft 预览消息并返回持久 `seq`；同一 (Run, Draft, hash) 重放原行。
+
+    有出站路由时，预览正文在同一事务里写进统一的 `message_delivery`（kind=ASSISTANT），
+    由既有投递泵发往该会话的 IM 通道；没有出站路由（WebChat）时只留 canonical 消息。
+    投递入队失败只降级（日志 + 指标），不回滚已经写好的预览。
+    """
+    text = render_schedule_draft_preview(card, locale=locale)
     payload = {
-        "text": render_schedule_draft_preview(card, locale=locale),
+        "text": text,
         "draft_id": str(card.draft_id),
         "draft_hash": card.draft_hash,
         "expires_at": card.expires_at.isoformat(),
     }
+    source_event_id = draft_preview_source_event_id(
+        run_id=run_id, draft_id=card.draft_id, draft_hash=card.draft_hash
+    )
     async with session_factory()() as session, session.begin():
         seq = await EventWriter(session).append(
             tenant_id=tenant_id,
@@ -169,10 +190,37 @@ async def publish_schedule_draft_preview(
             event_type=SCHEDULE_DRAFT_PREVIEW_EVENT,
             stream_type=SCHEDULE_DRAFT_PREVIEW_STREAM_TYPE,
             payload=payload,
-            source_event_id=draft_preview_source_event_id(
-                run_id=run_id, draft_id=card.draft_id, draft_hash=card.draft_hash
-            ),
+            source_event_id=source_event_id,
         )
+        if route is not None and route.channel in OUTBOUND_CHANNELS:
+            delivery_text = text
+            if len(delivery_text) > MAX_DELIVERY_TEXT_CHARS:
+                logger.warning(
+                    "schedule_draft_preview_delivery_truncated draft_id=%s", card.draft_id
+                )
+                delivery_text = delivery_text[:MAX_DELIVERY_TEXT_CHARS]
+            try:
+                async with session.begin_nested():
+                    await enqueue_message_delivery(
+                        session,
+                        tenant_id=tenant_id,
+                        owner_type="RUN",
+                        owner_id=run_id,
+                        message_key=run_message_key(run_id, source_event_id),
+                        kind=MESSAGE_KIND_ASSISTANT,
+                        target_key=delivery_target_key(route),
+                        route=route,
+                        payload=MessageDeliveryPayload(text=delivery_text),
+                        agent_id=agent_id,
+                        platform_user_id=platform_user_id,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 入队失败不能丢已写好的预览
+                record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "draft_preview_enqueue_failed")
+                logger.warning(
+                    "schedule_draft_preview_delivery_failed draft_id=%s error=%s",
+                    card.draft_id,
+                    type(exc).__name__,
+                )
     await _wake(tenant_id=tenant_id, conversation_id=conversation_id)
     return seq
 

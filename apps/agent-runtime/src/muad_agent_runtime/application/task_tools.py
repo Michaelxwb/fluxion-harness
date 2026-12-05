@@ -1200,6 +1200,9 @@ class BackgroundTaskToolSet:
                 run_id=run_id,
                 card=card,
                 locale=context.locale,
+                route=context.delivery_route,
+                agent_id=context.agent.id,
+                platform_user_id=context.actor_user_id,
             )
         except Exception as exc:  # noqa: BLE001 - 预览写失败不能把已落库的 Draft 报成失败
             logger.warning(
