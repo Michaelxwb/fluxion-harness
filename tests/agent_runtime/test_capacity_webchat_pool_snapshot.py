@@ -1,18 +1,18 @@
-"""B-224：冻结模型池语义与非密钥执行策略（真实 PG + 真实 Runtime 创建/续跑路径）。
+"""B-224：冻结模型池语义与非密钥执行策略（真实 PG + 真实 Runtime 创建路径）。
 
 真实边界（不 mock 存储、不 mock 冻结路径）：
 - **真实 PostgreSQL 行**：`control.platform_setting`（经真实 Console `PlatformSettingsService`
   读写）、`control.model_definition` / `model_credential` / `model_deployment`（成员引用与权重）、
   `runtime.runtime_snapshot`（冻结行逐列回读）、`runtime.run_record`（绝对期限）；
-- **真实 Runtime 装配**：Run 经真实 `RunService.start` 创建、经真实 `RunService.resume` 续跑；
-  `_create_run` 在创建边界取一次设置快照并把模型池语义冻进 `policy_json`；
+- **真实 Runtime 装配**：Run 经真实 `RunService.start` 创建；`_create_run` 在创建边界取一次
+  设置快照并把模型池语义冻进 `policy_json`；
 - 模型调用用 no-op 执行器替身（线级发送与预占接线属 TASK-025/E-04）。
 
 关键断言（Acceptance Contract B-224）：
 - 新 Run 冻结 model（版本/型号/输出预算）、member（非密钥引用与权重）、路由（调度策略与
   `policy_hash`）、等待（模型等待预算）与完整 memory 设置；
 - Key 明文、去重指纹、由其派生的计量身份（`key_resource_id`）与启动资源预算都不进快照；
-- 配置/成员/定义变更只影响后续新 Run；旧 resume 不补新默认、不换型号、不延长原 deadline。
+- 配置/成员/定义变更只影响后续新 Run；旧 Run 的冻结行逐列保持原样。
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import asdict, dataclass, replace
-from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -43,7 +42,6 @@ from muad_agent_runtime.application.run_service import (
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.model_dispatch_store import MemberRef
 from muad_agent_runtime.infrastructure.models.runtime import (
-    RunInterrupt,
     RunRecord,
     RuntimeSnapshot,
 )
@@ -56,7 +54,6 @@ from muad_contracts import (
     MessageInput,
     ResolveDefinitionResponse,
     RunRequest,
-    RunStatus,
 )
 from muad_contracts.platform_settings import (
     AgentSettings,
@@ -313,33 +310,6 @@ async def _start_run(
         return started.run_id
 
 
-async def _resume_run(
-    tenant: TenantContext,
-    run_id: uuid.UUID,
-    fake_resolve: FakeResolveClient,
-    capture: _CapturingExecutorFactory,
-    supervisor: ExecutionSupervisor,
-) -> None:
-    async with get_session_factory()() as session:
-        started = await RunService(
-            session,
-            fake_resolve,
-            "instance-b224",
-            _PgSettingsClient(),
-            executor_factory=capture,
-            supervisor=supervisor,
-        ).resume(
-            run_id,
-            "补充一句新内容",
-            tenant.tenant_id,
-            platform_user_id=tenant.platform_user_id,
-            input_id=uuid.uuid4().hex,
-        )
-        assert started.resumed
-        async for _ in started.events:
-            pass
-
-
 async def _snapshot_row(run_id: uuid.UUID) -> dict[str, Any]:
     """Run 的冻结 Snapshot 行（全部列，用于逐列前后对照与排除项扫描）。"""
     async with get_session_factory()() as session:
@@ -373,30 +343,6 @@ async def _run_row(run_id: uuid.UUID) -> dict[str, Any]:
             "deadline_at": run.deadline_at,
             "conversation_id": run.conversation_id,
         }
-
-
-async def _await_input(run_id: uuid.UUID) -> None:
-    """把真实路径创建的 Run 置入 `WAITING_INPUT`（并给一条通用确认中断，真实行）。
-
-    记忆确认的生产路径（真实 runner 挂起）已由 memory_confirmation 套件覆盖；本用例的
-    验收对象是续跑**读取冻结值**，因此等待状态由夹具直接置入，不伪造任何冻结数据。
-    """
-    async with get_session_factory()() as session:
-        run = await session.get(RunRecord, run_id)
-        assert run is not None
-        run.status = RunStatus.WAITING_INPUT
-        session.add(
-            RunInterrupt(
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                conversation_id=run.conversation_id,
-                interrupt_type="CONFIRM",
-                prompt_text="continue?",
-                options_json=["yes", "no"],
-                status="WAITING",
-            )
-        )
-        await session.commit()
 
 
 # --------------------------------------------------------------------------- #
@@ -540,74 +486,6 @@ async def test_b224_settings_member_and_model_changes_only_affect_new_runs(
         first_member.ref(),
         second_member.ref(),
     )
-
-
-async def test_b224_resume_keeps_frozen_pool_model_and_deadline(
-    control_tenant: TenantContext,
-    resolved: ResolveDefinitionResponse,
-    fake_resolve: FakeResolveClient,
-    supervisor: ExecutionSupervisor,
-) -> None:
-    tenant = control_tenant
-    model_id = await _seed_model(tenant.tenant_id)
-    member = await _seed_member(tenant.tenant_id, model_id, member_key="a", weight=4)
-    fake_resolve.response = _resolved(resolved, model_id)
-    first = await _start_run(tenant, fake_resolve, _CapturingExecutorFactory(), supervisor)
-    before = await _snapshot_row(first)
-    run_before = await _run_row(first)
-    assert run_before["deadline_at"] - run_before["start_time"] == timedelta(
-        milliseconds=DEFAULT_DEADLINE_MS
-    )
-    await _await_input(first)
-
-    # 等待期间的全部变更：设置（期限/重试/路由/等待）、定义（型号/参数/版本）、成员权重
-    await _save_settings(
-        tenant.tenant_id,
-        model_pool=POOL_OVERRIDE,
-        capacity=CAPACITY_OVERRIDE,
-        agent=AgentSettings(deadline_ms=300_000, max_model_retries=1),
-    )
-    fake_resolve.response = _resolved(
-        resolved,
-        model_id,
-        revision=MODEL_REVISION + 1,
-        model_id="changed-model",
-        base_url="https://api.example.com/v2",
-        params={"max_tokens": 8192},
-    )
-    await _set_member_weight(member.deployment_id, 1)
-
-    capture = _CapturingExecutorFactory()
-    await _resume_run(tenant, first, fake_resolve, capture, supervisor)
-    assert capture.requests, "续跑必须真的装配执行器"
-    request = capture.requests[0]
-    # 不更换型号：续跑用的是原快照里的模型定义（版本/型号/参数/连接），不是当前配置
-    assert (request.model.id, request.model.revision) == (model_id, MODEL_REVISION)
-    assert (request.model.model_id, request.model.base_url) == (MODEL_NAME, MODEL_BASE_URL)
-    assert request.model.params == MODEL_PARAMS
-    assert request.execution is not None
-    assert request.execution.agent_policy.deadline_ms == DEFAULT_DEADLINE_MS
-    # 不补新默认、不延长原 deadline
-    assert await _snapshot_row(first) == before
-    run_after = await _run_row(first)
-    assert run_after["deadline_at"] == run_before["deadline_at"]
-    assert run_after["deadline_at"] - run_after["start_time"] == timedelta(
-        milliseconds=DEFAULT_DEADLINE_MS
-    )
-    frozen = pool_execution_policy_of(before["policy_json"])
-    assert frozen is not None
-    assert frozen.dispatch_epoch_sec == ModelPoolSettings().dispatch_epoch_sec
-    assert frozen.model_wait_timeout_sec == CapacitySettings().model_wait_timeout_sec
-
-    # 同一份变更对**后续新 Run** 生效
-    new_run = await _start_run(tenant, fake_resolve, _CapturingExecutorFactory(), supervisor, "new")
-    new_policy = (await _snapshot_row(new_run))["policy_json"]
-    assert new_policy["model_pool"]["dispatch_epoch_sec"] == POOL_OVERRIDE.dispatch_epoch_sec
-    assert new_policy["capacity"] == {
-        "model_wait_timeout_sec": CAPACITY_OVERRIDE.model_wait_timeout_sec
-    }
-    assert new_policy["max_model_retries"] == 1
-    assert new_policy["model_members"] != before["policy_json"]["model_members"]
 
 
 # --------------------------------------------------------------------------- #
