@@ -152,7 +152,7 @@
   - ask-user-text PASS exit=0
 ## TASK-003: 记忆确认题干文本化
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: human-input-text-unification.backend.design.md#32-记忆确认, human-input-text-unification.prd.md#FEAT-03
 - **Scenarios**: S-05, S-06, S-12, E-02
@@ -188,12 +188,12 @@
 
 ### Checklist
 
-- [ ] 记忆题干以 `ASSISTANT_MESSAGE` + `message.completed` 写入，候选内容完整可见
-- [ ] `MEMORY_CONFIRMATION_REQUIRED` 仅内部行（`stream_type=NULL`），`validated_proposal` 仍通过
-- [ ] 通知/企微投递指向题干事件，正文只发送一次
-- [ ] 精确动词不变；无效动词、过期、已撤销显式失败且不保存记忆
-- [ ] `im/harness-im` 旧 convention 改写
-- [ ] 声明测试通过
+- [x] 记忆题干以 `ASSISTANT_MESSAGE` + `message.completed` 写入，候选内容完整可见
+- [x] `MEMORY_CONFIRMATION_REQUIRED` 仅内部行（`stream_type=NULL`），`validated_proposal` 仍通过
+- [x] 通知/企微投递指向题干事件，正文只发送一次
+- [x] 精确动词不变；无效动词、过期、已撤销显式失败且不保存记忆
+- [x] `im/harness-im` 旧 convention 改写
+- [x] 声明测试通过
 
 ### Spec Delta
 
@@ -212,11 +212,13 @@
 ### Log
 
 - [2026-12-05] created
+- [2026-12-05T13:40:33.011Z] started tests=caedf7ac9fb4
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-05T13:41:52.125Z PASS commands=1/1 executed=1 deduped=0 elapsed=77500ms tests=caedf7ac9fb4 head=b02e7dff0e69 dirty=1
+  - memory-confirmation-text PASS exit=0
 ## TASK-004: Draft 预览文本化与受门禁确认/拒绝工具
 
 - **Status**: draft

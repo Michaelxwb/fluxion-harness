@@ -36,7 +36,6 @@ from muad_contracts.webchat import (
     WebchatActiveRun,
     WebchatAttachment,
     WebchatConfirmation,
-    WebchatConfirmationOption,
     WebchatConversationDetail,
     WebchatConversationItem,
     WebchatConversationPage,
@@ -56,7 +55,6 @@ from ..infrastructure.models.runtime import (
     CanonicalEvent,
     ChannelNotification,
     Conversation,
-    RunInterrupt,
     RunRecord,
 )
 from .attachments.publication import PUBLISH_EVENT_TYPE
@@ -68,10 +66,6 @@ from .channel_conversations import (
 )
 from .conversation_policy import ConversationPolicy, assert_conversation_live
 from .execution_status import project_execution_status
-from .memory_confirmation_resume import (
-    confirmation_view,
-    validated_proposal,
-)
 from .public_events import PUBLIC_MESSAGE_EVENT_TYPES, project_public_fact, visible_attachment_ids
 from .schedule_draft_events import (
     SCHEDULE_DRAFT_READY_EVENT,
@@ -595,74 +589,12 @@ class WebchatHistoryService:
         )
 
     async def _confirmation_view(self, run: RunRecord) -> WebchatConfirmation | None:
-        """待确认恢复：WAITING_INPUT 的**完整候选**投影（`WebchatActiveRun.confirmation`）。
+        """人工确认已文本化：题干/预览都是普通消息，等待态不再投影卡片。
 
-        只有 `MEMORY_CONFIRMATION` 的 WAITING 中断是可确认的（别的等待态不是记忆确认）；
-        候选必须与它展示过的 canonical 证据一致（`validated_proposal` 与消费路径同一份校验）——
-        投影一份确认不了、或确认了别的来源的候选，比显式失败更糟。选项值取自 resume 语义
-        （`confirmation_selection`），不在这里另拼一份文本。
+        `WebchatActiveRun.confirmation` 字段与旧卡片投影随本需求删除；这里保留函数只为
+        兼容当前响应形状（字段在修改 Run 的公共契约时移除）。
         """
-        if run.status != RunStatus.WAITING_INPUT:
-            return None
-        interrupt = await self._session.scalar(
-            sa.select(RunInterrupt).where(
-                RunInterrupt.tenant_id == run.tenant_id,
-                RunInterrupt.run_id == run.id,
-                RunInterrupt.conversation_id == run.conversation_id,
-                RunInterrupt.interrupt_type == "MEMORY_CONFIRMATION",
-                RunInterrupt.status == "WAITING",
-                RunInterrupt.is_deleted.is_(False),
-            )
-        )
-        if interrupt is None:
-            return await self._generic_option_confirmation(run)
-        proposal = await validated_proposal(self._session, run, interrupt)
-        if proposal is None or interrupt.expires_at is None:
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        if interrupt.expires_at <= await database_now(self._session):
-            return None
-        return confirmation_view(proposal, interrupt.id, interrupt.prompt_text, interrupt.expires_at)
-
-    async def _generic_option_confirmation(self, run: RunRecord) -> WebchatConfirmation | None:
-        """把 `HUMAN_INPUT` 挂起（`ask_user`）投影成确认卡片。
-
-        记忆确认优先（`_confirmation_view` 先查 MEMORY_CONFIRMATION）。带候选 → 选项卡；
-        无候选 → 纯自由文本问询（`free_text=True`、`options=[]`），前端渲染成输入框。
-        候选值 = 落库 `id`（与 `resolve_generic_interrupts` 同源），标签 = `name`。
-        submission/source 取该中断 id：generic resume 不据它消费，仅为满足卡片契约的权威身份。
-        """
-        interrupt = await self._session.scalar(
-            sa.select(RunInterrupt).where(
-                RunInterrupt.tenant_id == run.tenant_id,
-                RunInterrupt.run_id == run.id,
-                RunInterrupt.conversation_id == run.conversation_id,
-                RunInterrupt.interrupt_type == "HUMAN_INPUT",
-                RunInterrupt.status == "WAITING",
-                RunInterrupt.is_deleted.is_(False),
-            )
-        )
-        if interrupt is None or interrupt.expires_at is None:
-            return None
-        if interrupt.expires_at <= await database_now(self._session):
-            return None
-        options = [
-            WebchatConfirmationOption(value=item["id"], label=item["name"])
-            for item in (interrupt.options_json or [])
-            if isinstance(item, dict) and "id" in item and "name" in item
-        ]
-        meta = interrupt.proposal_json or {}
-        free_text = not options
-        return WebchatConfirmation(
-            submission_id=interrupt.id,
-            source_event_id=interrupt.id,
-            kind="HUMAN_INPUT",
-            prompt=interrupt.prompt_text,
-            options=options,
-            expires_at=interrupt.expires_at,
-            allow_custom=bool(meta.get("allow_custom")) or free_text,
-            multi_select=bool(meta.get("multi_select")),
-            free_text=free_text,
-        )
+        return None
 
     async def _message_page(
         self,

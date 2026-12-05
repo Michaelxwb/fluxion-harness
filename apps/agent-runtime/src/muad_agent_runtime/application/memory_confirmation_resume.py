@@ -19,7 +19,6 @@ from muad_contracts.memory import (
 )
 from muad_contracts.platform_settings import MemoryPolicySettings
 from muad_contracts.tasks import ContractModel
-from muad_contracts.webchat import WebchatConfirmation, WebchatConfirmationOption
 from muad_logging import get_logger
 from pydantic import AwareDatetime, StrictBool, ValidationError
 from sqlalchemy import select
@@ -40,8 +39,7 @@ from .memory_service import MemoryService
 from .run_events import EventWriter
 
 logger = get_logger(__name__)
-#: 用户确认/拒绝的动词：文本解析（`_ANSWER`）与 API-15 的选项值（`confirmation_selection`）
-#: 共用 `memory_proposals` 的那一份——投影出来的选项就是 resume 能消费的文本，两处各拼一份就会漂移。
+#: 用户确认/拒绝的动词只来自 `memory_proposals` 的那一份，避免各处另拼。
 _ANSWER = re.compile(
     rf"({CONFIRM_VERB}|{REJECT_VERB})\s+"
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[。.!！]?",
@@ -67,47 +65,6 @@ class ConfirmationBinding:
 class PendingConfirmation:
     interrupt: RunInterrupt
     answer: MemoryConfirmationInput
-
-
-def confirmation_selection(action: Literal["CONFIRM", "REJECT"], proposal_id: UUID) -> str:
-    """选项值 = resume 能消费的文本：动词与编号格式与 `_ANSWER` 同源（不另拼一份）。"""
-    return f"{CONFIRM_VERB if action == 'CONFIRM' else REJECT_VERB} {proposal_id}"
-
-
-def confirmation_view(
-    proposal: MemoryConfirmationProposal, proposal_id: UUID, prompt: str, expires_at: datetime
-) -> WebchatConfirmation:
-    return WebchatConfirmation(
-        submission_id=proposal.submission_id,
-        source_event_id=proposal.evidence.source_event_id,
-        kind="MEMORY",
-        prompt=_webchat_prompt(prompt, proposal_id),
-        options=[
-            WebchatConfirmationOption(
-                value=confirmation_selection("CONFIRM", proposal_id), label=CONFIRM_VERB
-            ),
-            WebchatConfirmationOption(value=confirmation_selection("REJECT", proposal_id), label=REJECT_VERB),
-        ],
-        expires_at=expires_at,
-    )
-
-
-def _webchat_prompt(prompt: str, proposal_id: UUID) -> str:
-    """WebChat 卡片已有独立期限与按钮：去掉文本渠道的期限行与回复指令。
-
-    用 rsplit 取**最后一个** `有效至：`：候选内容本身若包含同样文本，不会被误当成期限行。
-    兼容旧事件的 `\\n有效至：` 与新的 `\\n\\n有效至：` 两种排版。
-    """
-    for marker in ("\n\n有效至：", "\n有效至："):
-        if marker in prompt:
-            return prompt.rsplit(marker, 1)[0].rstrip()
-    return (
-        prompt.removesuffix(f"\n请回复“{CONFIRM_VERB}”或“{REJECT_VERB}”。")
-        .removesuffix(
-            f"\n请回复“{CONFIRM_VERB} {proposal_id}”或“{REJECT_VERB} {proposal_id}”。"
-        )
-        .rstrip()
-    )
 
 
 class ConfirmationResult(ContractModel):
