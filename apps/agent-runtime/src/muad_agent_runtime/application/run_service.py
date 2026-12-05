@@ -3625,7 +3625,7 @@ class RunService:
             with db_stage("turn:resume"):
                 resume = await resume_decision(get_session_factory(), run, submission_id=submission_id)
             draft_action = await resolve_draft_action(
-                get_session_factory(),
+                get_session_factory,
                 tenant_id=run.tenant_id,
                 conversation_id=run.conversation_id,
                 run_id=run.id,
