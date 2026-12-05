@@ -310,9 +310,9 @@ async def test_suspension_is_persisted_through_the_runtime_owner(
         event for event in canonical if event.event_type == "MEMORY_CONFIRMATION_REQUIRED"
     ]
     assert len(evidence) == 1 and evidence[0].stream_type is None
-    # 事件封套与序号不漂移：等待阶段行先于确认题干，题干先于内部证据。
+    # 事件封套与序号不漂移：确认题干先于等待阶段行，题干先于内部证据。
     stage = [event for event in canonical if event.stream_type == "run.stage"]
-    assert stage and max(event.seq for event in stage) < prompts[0].seq
+    assert stage and prompts[0].seq < max(event.seq for event in stage)
     payload = evidence[0].payload_json
     assert set(payload) >= {"proposal_id", "prompt", "expires_at", "proposal_hash"}
     assert payload["prompt"] == runtime_adapter.prompt
