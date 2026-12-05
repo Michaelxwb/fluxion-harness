@@ -302,13 +302,19 @@ async def test_suspension_is_persisted_through_the_runtime_owner(
     # 恢复用冻结的那份 Snapshot：挂起不改写快照，检查点也钉在同一个 snapshot_id 上。
     assert saved.snapshot_id == runtime_adapter.run_record.snapshot_id
     assert current.snapshot_id == runtime_adapter.run_record.snapshot_id
-    confirmation = [event for event in canonical if event.stream_type == "memory.confirmation_required"]
-    assert len(confirmation) == 1
-    # 事件封套与序号不漂移：等待阶段行先于确认事件，且确认事件带本项目冻结的封套字段。
+    prompts = [event for event in canonical if event.stream_type == "message.completed"]
+    assert len(prompts) == 1
+    text = prompts[0].payload_json["text"]
+    assert "待保存记忆" in text and "确认" in text and "拒绝" in text
+    evidence = [
+        event for event in canonical if event.event_type == "MEMORY_CONFIRMATION_REQUIRED"
+    ]
+    assert len(evidence) == 1 and evidence[0].stream_type is None
+    # 事件封套与序号不漂移：等待阶段行先于确认题干，题干先于内部证据。
     stage = [event for event in canonical if event.stream_type == "run.stage"]
-    assert stage and max(event.seq for event in stage) < confirmation[0].seq
-    payload = confirmation[0].payload_json
-    assert set(payload) >= {"proposal_id", "prompt", "text_prompt", "expires_at", "confirmation"}
+    assert stage and max(event.seq for event in stage) < prompts[0].seq
+    payload = evidence[0].payload_json
+    assert set(payload) >= {"proposal_id", "prompt", "expires_at", "proposal_hash"}
     assert payload["prompt"] == runtime_adapter.prompt
 
 
@@ -360,7 +366,11 @@ async def test_production_factory_run_pauses_on_the_neutral_port(
     assert current.status == "WAITING_INPUT" and current.lease_owner is None
     assert [row.interrupt_type for row in interrupts] == ["MEMORY_CONFIRMATION"]
     assert checkpoint is not None and (checkpoint.turns, checkpoint.tool_calls) == (1, 1)
-    assert any(event.stream_type == "memory.confirmation_required" for event in canonical)
+    assert any(event.stream_type == "message.completed" for event in canonical)
+    assert any(
+        event.event_type == "MEMORY_CONFIRMATION_REQUIRED" and event.stream_type is None
+        for event in canonical
+    )
 
 
 async def test_bootstrap_builds_the_single_production_factory() -> None:

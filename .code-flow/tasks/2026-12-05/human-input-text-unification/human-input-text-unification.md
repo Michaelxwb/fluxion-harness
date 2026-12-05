@@ -221,12 +221,12 @@
   - memory-confirmation-text PASS exit=0
 ## TASK-004: Draft 预览文本化与受门禁确认/拒绝工具
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003
 - **Source**: human-input-text-unification.backend.design.md#33-定时任务-draft, human-input-text-unification.backend.design.md#43-runtime--worker, human-input-text-unification.prd.md#FEAT-04
 - **Scenarios**: S-07, S-08, S-09, S-11, S-15, E-03, E-04, E-05
 - **Spec-Refs**: worker/harness-worker, api/harness-api, im/harness-im, test/harness-test
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/task_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py, apps/agent-runtime/src/muad_agent_runtime/application/task_client.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py, apps/agent-worker/src/muad_agent_worker/api/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, packages/contracts/src/muad_contracts/scheduling.py, tests/agent_runtime/test_scheduled_v2_draft_events.py, tests/agent_runtime/test_scheduled_v2_intent_tools.py, tests/agent_runtime/test_scheduled_v2_runtime_adapter.py, tests/agent_worker/test_scheduled_v2_drafts.py, tests/agent_worker/test_scheduled_v2_confirm.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/task_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py, apps/agent-runtime/src/muad_agent_runtime/application/task_client.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py, apps/agent-worker/src/muad_agent_worker/api/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, packages/contracts/src/muad_contracts/scheduling.py, tests/agent_runtime/test_scheduled_v2_draft_events.py, tests/agent_runtime/test_scheduled_v2_intent_tools.py, tests/agent_runtime/test_scheduled_v2_runtime_adapter.py, tests/agent_runtime/test_run_empty_reply.py, tests/agent_worker/test_scheduled_v2_drafts.py, tests/agent_worker/test_scheduled_v2_confirm.py, config/api-messages.yaml
 - **E2E**:
 - **Skip-Tests**: false
 - **Skip-Reason**:
@@ -237,7 +237,7 @@
 [
   {
     "id": "draft-text-confirm",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_scheduled_v2_draft_events.py", "tests/agent_runtime/test_scheduled_v2_intent_tools.py", "tests/agent_runtime/test_scheduled_v2_runtime_adapter.py", "tests/agent_worker/test_scheduled_v2_drafts.py", "tests/agent_worker/test_scheduled_v2_confirm.py"],
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_scheduled_v2_draft_events.py", "tests/agent_runtime/test_scheduled_v2_intent_tools.py", "tests/agent_runtime/test_scheduled_v2_runtime_adapter.py", "tests/agent_runtime/test_run_empty_reply.py", "tests/agent_worker/test_scheduled_v2_drafts.py", "tests/agent_worker/test_scheduled_v2_confirm.py"],
     "timeout": 420,
     "parallel": true
   }
@@ -260,13 +260,13 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
 
 ### Checklist
 
-- [ ] 预览是普通消息，正文含关键信息，payload 带内部 `draft_id` 且公开投影只含 `text`
-- [ ] 确认/拒绝工具只在对应意图下启用，取最近一条“上一轮 Run”的预览，同轮预览不可确认
-- [ ] 确认/拒绝经 Worker 接口生效，`confirmation_ref` 幂等；拒绝立即置 `REJECTED`
-- [ ] 拒绝后再“确认”走重新生成预览路径，不确认旧 Draft、不直接创建
-- [ ] 最近预览已确认/已拒绝/已过期或无待确认时返回显式结果且不回退
-- [ ] 最终正文为空时补回执消息
-- [ ] 声明测试通过
+- [x] 预览是普通消息，正文含关键信息，payload 带内部 `draft_id` 且公开投影只含 `text`
+- [x] 确认/拒绝工具只在对应意图下启用，取最近一条“上一轮 Run”的预览，同轮预览不可确认
+- [x] 确认/拒绝经 Worker 接口生效，`confirmation_ref` 幂等；拒绝立即置 `REJECTED`
+- [x] 拒绝后再“确认”走重新生成预览路径，不确认旧 Draft、不直接创建
+- [x] 最近预览已确认/已拒绝/已过期或无待确认时返回显式结果且不回退
+- [x] 最终正文为空时补回执消息
+- [x] 声明测试通过
 
 ### Spec Delta
 
@@ -285,11 +285,13 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
 ### Log
 
 - [2026-12-05] created
+- [2026-12-05T13:50:39.338Z] started tests=cc1047ddf030
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-05T13:51:29.621Z PASS commands=1/1 executed=1 deduped=0 elapsed=48762ms tests=cc1047ddf030 head=a43255e5b7a1 dirty=1
+  - draft-text-confirm PASS exit=0
 ## TASK-005: Console 完成消息渲染与等待输入发送
 
 - **Status**: draft

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -44,6 +45,8 @@ ACTOR_HEADER = "X-Actor-User-Id"
 AGENT_HEADER = "X-Agent-Id"
 #: 入口 surface：Draft 的投递意图由它决定（Worker 用共享通道词表判能力，Runtime 不点名渠道）。
 ENTRY_CHANNEL_HEADER = "X-Entry-Channel"
+CONFIRMATION_SURFACE_HEADER = "X-Confirmation-Surface"
+CONFIRMATION_REF_HEADER = "X-Confirmation-Ref"
 
 logger = get_logger(__name__)
 
@@ -68,6 +71,12 @@ class TaskSubmissionContext:
     entry_id: uuid.UUID | None = None
     trace_id: str = ""
     locale: str = "zh-CN"
+    #: 当前 Run 的用户消息：Draft 预览门禁与确认来源（`ref`）都只用这份可信事实。
+    input_text: str = ""
+    input_message_id: str | None = None
+    #: 只有当前用户消息恰是确认/拒绝词时才为真；工具按它决定是否注册。
+    confirmation_intent: bool = False
+    rejection_intent: bool = False
     execution_timeout_sec: int = field(default_factory=lambda: TaskSettings().execution_timeout_sec)
     egress_enabled: bool = False
 
@@ -96,6 +105,12 @@ def submission_idempotency_key(context: TaskSubmissionContext, call_id: str) -> 
     """A standalone submission retries one explicit call, never merges equal inputs."""
     run_part = str(context.source_run_id) if context.source_run_id else "ad-hoc"
     return f"run:{run_part}:call:{call_id}"
+
+
+def scheduled_draft_action_key(action: str, confirmation_ref: str) -> str:
+    """同一条用户消息重放同一次确认/拒绝；摘要避免平台消息 id 超过键长。"""
+    digest = hashlib.sha256(confirmation_ref.encode("utf-8")).hexdigest()[:32]
+    return f"schedule-draft:{action}:{digest}"
 
 
 class WorkerTaskClient:
@@ -270,6 +285,79 @@ class WorkerTaskClient:
             entry_channel=entry_channel,
         )
 
+    async def get_schedule_draft(
+        self,
+        *,
+        tenant_id: str,
+        actor_user_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        draft_id: uuid.UUID,
+        trace_id: str = "",
+        locale: str = "zh-CN",
+    ) -> dict[str, Any]:
+        """API-01 读面：确认/拒绝前按 id 核验 owner/agent/status/expiry。"""
+        return await self._request(
+            "GET",
+            f"{SCHEDULE_DRAFTS_PATH}/{draft_id}",
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            locale=locale,
+            actor_user_id=actor_user_id,
+            agent_id=agent_id,
+        )
+
+    async def confirm_schedule_draft(
+        self,
+        *,
+        tenant_id: str,
+        actor_user_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        draft_id: uuid.UUID,
+        draft_hash: str,
+        entry_channel: str,
+        confirmation_ref: str,
+        trace_id: str = "",
+        locale: str = "zh-CN",
+    ) -> dict[str, Any]:
+        """API-27：用户确认即生效；`ref` 是当前用户消息 id，重放同一条消息幂等。"""
+        return await self._request(
+            "POST",
+            f"{SCHEDULE_DRAFTS_PATH}/{draft_id}/confirm",
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            locale=locale,
+            json_body={"draft_hash": draft_hash},
+            idempotency_key=scheduled_draft_action_key("confirm", confirmation_ref),
+            actor_user_id=actor_user_id,
+            agent_id=agent_id,
+            confirmation=(entry_channel, confirmation_ref),
+        )
+
+    async def reject_schedule_draft(
+        self,
+        *,
+        tenant_id: str,
+        actor_user_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        draft_id: uuid.UUID,
+        entry_channel: str,
+        confirmation_ref: str,
+        trace_id: str = "",
+        locale: str = "zh-CN",
+    ) -> dict[str, Any]:
+        """API-28：用户拒绝立即失效；同一用户消息 id 重放首次结果。"""
+        return await self._request(
+            "POST",
+            f"{SCHEDULE_DRAFTS_PATH}/{draft_id}/reject",
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            locale=locale,
+            idempotency_key=scheduled_draft_action_key("reject", confirmation_ref),
+            actor_user_id=actor_user_id,
+            agent_id=agent_id,
+            confirmation=(entry_channel, confirmation_ref),
+        )
+
     async def get_schedule(
         self,
         *,
@@ -386,6 +474,7 @@ class WorkerTaskClient:
         actor_user_id: uuid.UUID | None = None,
         agent_id: uuid.UUID | None = None,
         entry_channel: str | None = None,
+        confirmation: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         headers = {TENANT_HEADER: tenant_id, "Accept-Language": locale}
         if actor_user_id is not None:
@@ -394,6 +483,10 @@ class WorkerTaskClient:
             headers[AGENT_HEADER] = str(agent_id)
         if entry_channel:
             headers[ENTRY_CHANNEL_HEADER] = entry_channel
+        if confirmation is not None:
+            surface, ref = confirmation
+            headers[CONFIRMATION_SURFACE_HEADER] = surface.upper()
+            headers[CONFIRMATION_REF_HEADER] = ref
         if self._service_token:
             headers[INTERNAL_SERVICE_HEADER] = self._service_token
         if trace_id:

@@ -24,7 +24,8 @@ import hashlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from muad_agent_core.failures import failure_hint
@@ -44,7 +45,6 @@ from muad_agent_core.tools.outcome import AgentDisposition, ExecutionOutcome
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
-    SCHEDULE_CONFIRM_COMMAND,
     DeliveryRouteInput,
     DraftKind,
     ResolveDefinitionRequest,
@@ -52,13 +52,17 @@ from muad_contracts import (
     SchedulePreview,
     SkillInvocationContract,
 )
-from muad_contracts.enums import OUTBOUND_CHANNELS, ScheduleStatus
+from muad_contracts.enums import ScheduleStatus
 from muad_contracts.platform_settings import PlatformSettingsError, parse_platform_settings
 from muad_contracts.webchat import WebchatScheduleDraftReady
 from muad_logging import get_logger
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from ..infrastructure.db import SessionFactoryProvider
+from ..infrastructure.models.runtime import CanonicalEvent
+from .activity_messages import activity_messages
+from .memory_proposals import CONFIRM_VERB, REJECT_VERB
 from .ports import PlatformSettingsClient, ResolveClient
 from .schedule_authoring import (
     DeliveryTargetOption,
@@ -67,7 +71,7 @@ from .schedule_authoring import (
     ScheduleAuthoringResult,
     compile_schedule_plan,
 )
-from .schedule_draft_events import publish_schedule_draft_ready
+from .schedule_draft_events import publish_schedule_draft_preview
 from .schedule_promotion import (
     PromotionError,
     PromotionFacts,
@@ -97,6 +101,18 @@ GET_TASK_TOOL = "get_task"
 LIST_TASKS_TOOL = "list_tasks"
 CANCEL_TASK_TOOL = "cancel_task"
 ANSWER_TASK_TOOL = "answer_task"
+CONFIRM_SCHEDULE_DRAFT_TOOL = "confirm_schedule_draft"
+REJECT_SCHEDULE_DRAFT_TOOL = "reject_schedule_draft"
+DRAFT_STATUS_PENDING = "PENDING"
+
+
+@dataclass(frozen=True, slots=True)
+class _DraftPreview:
+    """会话里最近一条已展示的 Draft 预览（确认/拒绝的唯一合法对象）。"""
+
+    run_id: uuid.UUID
+    draft_id: uuid.UUID
+    draft_hash: str
 
 #: 终态任务：只能新建，不能改时间也不能恢复（design §3.2.10 / E-13）。
 TERMINAL_SCHEDULE_STATUSES = frozenset({ScheduleStatus.ENDED.value, ScheduleStatus.CANCELLED.value})
@@ -477,6 +493,16 @@ def _authoring_context(
     )
 
 
+def schedule_draft_confirmation_intent(text: str) -> str | None:
+    """当前用户消息是否恰是 Draft 的确认/拒绝词（允许句末标点）。"""
+    normalized = text.strip().rstrip("。.!！")
+    if normalized == CONFIRM_VERB:
+        return "CONFIRM"
+    if normalized == REJECT_VERB:
+        return "REJECT"
+    return None
+
+
 class BackgroundTaskToolSet:
     """注册任务/定时任务工具。`session_factory` 只用于同回合写 Draft 确认卡片事件。"""
 
@@ -671,7 +697,7 @@ class BackgroundTaskToolSet:
             ),
         )
         update_schema["required"] = ["instruction", "payload", "timezone", "recurrence"]
-        return (
+        specs: list[ToolSpec] = [
             (
                 LIST_DELIVERY_TARGETS_TOOL,
                 "List the user's safe outbound push targets. Call it only when the user "
@@ -798,7 +824,38 @@ class BackgroundTaskToolSet:
                 ToolConcurrency.SERIAL,
                 None,
             ),
-        )
+        ]
+        if self._context.confirmation_intent:
+            specs.append(
+                (
+                    CONFIRM_SCHEDULE_DRAFT_TOOL,
+                    "Apply the scheduled-task draft the user just saw. Only available when the "
+                    "user's current message is exactly the confirmation word. It takes no draft id; "
+                    "the server uses the latest preview from the previous turn. Call it once, then "
+                    "tell the user the result.",
+                    _schema({}, ()),
+                    ToolEffect.WRITE,
+                    self._confirm_schedule_draft,
+                    ToolConcurrency.SERIAL,
+                    None,
+                )
+            )
+        if self._context.rejection_intent:
+            specs.append(
+                (
+                    REJECT_SCHEDULE_DRAFT_TOOL,
+                    "Discard the scheduled-task draft the user just saw. Only available when the "
+                    "user's current message is exactly the rejection word. It takes no draft id; "
+                    "the server uses the latest preview from the previous turn and immediately "
+                    "invalidates it. Call it once, then tell the user the result.",
+                    _schema({}, ()),
+                    ToolEffect.WRITE,
+                    self._reject_schedule_draft,
+                    ToolConcurrency.SERIAL,
+                    None,
+                )
+            )
+        return tuple(specs)
 
     def _task_specs(self) -> tuple[ToolSpec, ...]:
         return (
@@ -977,7 +1034,7 @@ class BackgroundTaskToolSet:
                 )
             }
         )
-        seq = await self._publish_card(card)
+        seq = await self._publish_preview(card)
         return self._draft_receipt(card, response, authoring=authoring, seq=seq, extra=extra)
 
     def _draft_receipt(
@@ -1007,14 +1064,9 @@ class BackgroundTaskToolSet:
             "delivery": str(plan.delivery.intent),
             "tools_allow": authoring.tools_allow,
             "expires_at": response.get("expires_at"),
-            "card_event_seq": seq,
-            "card": "PUBLISHED" if seq is not None else "UNPUBLISHED",
-            "next_step": self._next_step(card),
-            "confirm_command": (
-                f"{SCHEDULE_CONFIRM_COMMAND} {card.draft_id}"
-                if self._is_push_surface()
-                else None
-            ),
+            "preview_event_seq": seq,
+            "preview_publication": "PUBLISHED" if seq is not None else "UNPUBLISHED",
+            "next_step": self._next_step(),
         }
         if extra:
             receipt.update(extra)
@@ -1095,20 +1147,11 @@ class BackgroundTaskToolSet:
             ),
         }
 
-    def _is_push_surface(self) -> bool:
-        """聊天入口（能在创建会话里回复用户）才用文本确认；站内入口用卡片。"""
-        return (self._context.entry_channel or "") in OUTBOUND_CHANNELS
-
-    def _next_step(self, card: WebchatScheduleDraftReady) -> str:
-        if self._is_push_surface():
-            return (
-                "Present this preview to the user. It only becomes a schedule when the user "
-                f"replies `{SCHEDULE_CONFIRM_COMMAND} {card.draft_id}` in this chat; show them "
-                "that exact command. You cannot confirm or create it yourself."
-            )
+    def _next_step(self) -> str:
         return (
-            "Present this preview to the user; it only becomes a schedule when the user "
-            "confirms it in the chat card. You cannot confirm or create it yourself."
+            "The preview has already been sent to the user as a normal assistant message. It "
+            "only becomes a schedule when the user replies `确认` in this chat (or `拒绝` to "
+            "discard it). You cannot confirm or create it yourself."
         )
 
     def _draft_body(
@@ -1160,30 +1203,190 @@ class BackgroundTaskToolSet:
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
         return f"run:{self._context.source_run_id or 'ad-hoc'}:schedule-draft:{digest}"
 
-    async def _publish_card(self, card: WebchatScheduleDraftReady) -> int | None:
-        """同回合写 canonical `schedule.draft.ready`；没有事件sink 时显式降级并留痕。"""
+    async def _publish_preview(self, card: WebchatScheduleDraftReady) -> int | None:
+        """同回合写一条预览助手消息；没有事件 sink 时显式降级并留痕。"""
         context = self._context
         run_id = context.source_run_id
         if self._session_factory is None or run_id is None or context.conversation_id is None:
             logger.warning(
-                "schedule_draft_card_unpublished draft_id=%s reason=no_event_sink", card.draft_id
+                "schedule_draft_preview_unpublished draft_id=%s reason=no_event_sink",
+                card.draft_id,
             )
             return None
         try:
-            return await publish_schedule_draft_ready(
+            return await publish_schedule_draft_preview(
                 self._session_factory,
                 tenant_id=context.tenant_id,
                 conversation_id=context.conversation_id,
                 run_id=run_id,
                 card=card,
+                locale=context.locale,
             )
-        except Exception as exc:  # noqa: BLE001 - 卡片写失败不能把已落库的 Draft 报成失败
+        except Exception as exc:  # noqa: BLE001 - 预览写失败不能把已落库的 Draft 报成失败
             logger.warning(
-                "schedule_draft_card_unpublished draft_id=%s error=%s",
+                "schedule_draft_preview_unpublished draft_id=%s error=%s",
                 card.draft_id,
                 type(exc).__name__,
             )
             return None
+
+    async def _confirm_schedule_draft(
+        self, arguments: Mapping[str, Any], *, call_id: str
+    ) -> dict[str, Any]:
+        return await self._act_on_latest_draft("CONFIRM")
+
+    async def _reject_schedule_draft(
+        self, arguments: Mapping[str, Any], *, call_id: str
+    ) -> dict[str, Any]:
+        return await self._act_on_latest_draft("REJECT")
+
+    async def _act_on_latest_draft(self, action: str) -> dict[str, Any]:
+        """只处理上一轮 Run 展示过的最近预览；模型不能自报 draft id，也不能回退。"""
+        context = self._context
+        ref = context.input_message_id
+        if not ref:
+            return self._draft_action_blocked("NOT_READY")
+        preview = await self._latest_draft_preview()
+        if preview is None:
+            return self._draft_action_blocked("NO_PREVIEW")
+        if preview.run_id == context.source_run_id:
+            return self._draft_action_blocked("SAME_RUN")
+        draft = await self._client.get_schedule_draft(
+            tenant_id=context.tenant_id,
+            actor_user_id=context.actor_user_id,
+            agent_id=context.agent.id,
+            draft_id=preview.draft_id,
+            trace_id=context.trace_id,
+            locale=context.locale,
+        )
+        status = str(draft.get("status") or "")
+        if status != DRAFT_STATUS_PENDING:
+            return self._draft_state_result(status)
+        if not self._draft_is_live(draft):
+            return self._draft_state_result("EXPIRED")
+        entry_channel = context.entry_channel or ""
+        if action == "CONFIRM":
+            response = await self._client.confirm_schedule_draft(
+                tenant_id=context.tenant_id,
+                actor_user_id=context.actor_user_id,
+                agent_id=context.agent.id,
+                draft_id=preview.draft_id,
+                draft_hash=str(draft.get("draft_hash") or preview.draft_hash),
+                entry_channel=entry_channel,
+                confirmation_ref=ref,
+                trace_id=context.trace_id,
+                locale=context.locale,
+            )
+            return self._confirmed_result(preview.draft_id, response)
+        response = await self._client.reject_schedule_draft(
+            tenant_id=context.tenant_id,
+            actor_user_id=context.actor_user_id,
+            agent_id=context.agent.id,
+            draft_id=preview.draft_id,
+            entry_channel=entry_channel,
+            confirmation_ref=ref,
+            trace_id=context.trace_id,
+            locale=context.locale,
+        )
+        return self._rejected_result(preview.draft_id, response)
+
+    def _draft_is_live(self, draft: Mapping[str, Any]) -> bool:
+        expires_at = draft.get("expires_at")
+        if not isinstance(expires_at, str):
+            raise TaskToolError(
+                ErrorCode.COMMON_INTERNAL_ERROR.value, "draft expiry is missing"
+            )
+        try:
+            moment = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise TaskToolError(
+                ErrorCode.COMMON_INTERNAL_ERROR.value, "draft expiry is invalid"
+            ) from exc
+        return moment > datetime.now(UTC)
+
+    async def _latest_draft_preview(self) -> _DraftPreview | None:
+        """按 (conversation_id, seq) 反向取最近一条带 `draft_id` 的助手消息。"""
+        context = self._context
+        if self._session_factory is None or context.conversation_id is None:
+            return None
+        async with self._session_factory()() as session:
+            row = await session.scalar(
+                select(CanonicalEvent)
+                .where(
+                    CanonicalEvent.tenant_id == context.tenant_id,
+                    CanonicalEvent.conversation_id == context.conversation_id,
+                    CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+                    CanonicalEvent.is_deleted.is_(False),
+                    CanonicalEvent.payload_json["draft_id"].astext.isnot(None),
+                )
+                .order_by(CanonicalEvent.seq.desc())
+                .limit(1)
+            )
+        if row is None or row.run_id is None:
+            return None
+        payload = row.payload_json if isinstance(row.payload_json, dict) else {}
+        try:
+            draft_id = uuid.UUID(str(payload["draft_id"]))
+            draft_hash = str(payload["draft_hash"])
+        except (KeyError, TypeError, ValueError):
+            logger.warning("schedule_draft_preview_unreadable seq=%s", row.seq)
+            return None
+        return _DraftPreview(run_id=row.run_id, draft_id=draft_id, draft_hash=draft_hash)
+
+    def _draft_action_blocked(self, reason: str) -> dict[str, Any]:
+        keys = {
+            "NO_PREVIEW": "schedule_draft_no_preview",
+            "SAME_RUN": "schedule_draft_same_run",
+            "NOT_READY": "schedule_draft_not_ready",
+        }
+        key = keys.get(reason, "schedule_draft_not_ready")
+        return {
+            "status": reason,
+            "message": activity_messages(self._context.locale).fixed(key),
+        }
+
+    def _draft_state_result(self, status: str) -> dict[str, Any]:
+        keys = {
+            "CONFIRMED": "schedule_draft_state_confirmed",
+            "REJECTED": "schedule_draft_state_rejected",
+            "EXPIRED": "schedule_draft_state_expired",
+        }
+        key = keys.get(status, "schedule_draft_state_unavailable")
+        return {
+            "status": status or "UNAVAILABLE",
+            "message": activity_messages(self._context.locale).fixed(key),
+        }
+
+    def _confirmed_result(
+        self, draft_id: uuid.UUID, response: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        activity = activity_messages(self._context.locale)
+        next_fire_at = _readable_moment(response.get("next_fire_at"))
+        message = (
+            activity.fixed("schedule_draft_receipt_confirmed", first_fire_at=next_fire_at)
+            if next_fire_at is not None
+            else activity.fixed("schedule_draft_receipt_confirmed_no_fire")
+        )
+        return {
+            "status": "CONFIRMED",
+            "draft_id": str(draft_id),
+            "schedule_id": response.get("schedule_id"),
+            "schedule_status": response.get("status"),
+            "next_fire_at": response.get("next_fire_at"),
+            "message": message,
+        }
+
+    def _rejected_result(
+        self, draft_id: uuid.UUID, response: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "status": "REJECTED",
+            "draft_id": str(draft_id),
+            "rejected_at": response.get("rejected_at"),
+            "message": activity_messages(self._context.locale).fixed(
+                "schedule_draft_receipt_rejected"
+            ),
+        }
 
     # ------------------------------------------------------------ Lifecycle
 
@@ -1353,6 +1556,17 @@ class BackgroundTaskToolSet:
                 "task_id does not match the interaction",
             )
         return data
+
+
+def _readable_moment(value: Any) -> str | None:
+    """回执里的触发时刻转成用户可读文本；缺失/坏值不猜，交给通用文案。"""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.strftime("%Y-%m-%d %H:%M %Z")
 
 
 def _draft_card(response: Mapping[str, Any], *, kind: DraftKind) -> WebchatScheduleDraftReady:

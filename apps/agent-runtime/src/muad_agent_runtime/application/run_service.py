@@ -745,6 +745,8 @@ class SegmentResult:
     terminal_seen: bool = True
     #: Kernel 的终止事实；异常出口从 `RunnerError.termination` 取同一份快照。
     snapshot: TerminationSnapshot | None = None
+    #: 确认/拒绝工具的用户可见回执：模型没有正文时兜底成一条可见回答。
+    receipt_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -4018,6 +4020,7 @@ class RunService:
         text, outcome = "", AgentRunStatus.COMPLETED
         terminal_seen = False
         snapshot: TerminationSnapshot | None = None
+        receipt_text = ""
         consume_started = time.monotonic()
         first_event = True
         first_delta_ms: int | None = None
@@ -4042,6 +4045,7 @@ class RunService:
                     outcome = AgentRunStatus(event.data["status"])
                     text = str(event.data.get("final_text", text))
                     snapshot = TerminationSnapshot.from_payload(event.data.get("termination"))
+                    receipt_text = str(event.data.get("receipt_text") or "")
                     terminal_seen = True
                     continue
                 is_first_delta = event.type == "message.delta" and first_delta_ms is None
@@ -4073,7 +4077,11 @@ class RunService:
             record_latency(RUN_CONSUME_SECONDS, persist_seconds, {"stage": "persist"})
             record_latency(RUN_CONSUME_SECONDS, max(0.0, total - persist_seconds), {"stage": "wait"})
         return SegmentResult(
-            outcome, text, terminal_seen=terminal_seen, snapshot=snapshot,
+            outcome,
+            text,
+            terminal_seen=terminal_seen,
+            snapshot=snapshot,
+            receipt_text=receipt_text,
         )
 
     async def _timed_finalize(self, finalize: Awaitable[ExecutorEvent]) -> ExecutorEvent:
@@ -4133,6 +4141,7 @@ class RunService:
             result.outcome == AgentRunStatus.COMPLETED
             and result.terminal_seen
             and not result.final_text.strip()
+            and not result.receipt_text.strip()
         ):
             # 成功必须有可见正文。空回复从产生端已被 RunnerEmptyReply 拦住，这里是同一不变量
             # 的持久化边界断言（resume 等旁路仍可能直接给出空正文）——绝不能落一条空
@@ -4146,7 +4155,9 @@ class RunService:
                     snapshot=result.snapshot,
                 )
             )
-        final_text = result.final_text
+        final_text = (
+            result.final_text if result.final_text.strip() else result.receipt_text
+        )
         if result.outcome == AgentRunStatus.COMPLETED:
             final_text = await self._apply_final_media(run, final_text)
         return await self._timed_finalize(

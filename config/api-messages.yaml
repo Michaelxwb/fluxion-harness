@@ -1145,6 +1145,105 @@ activity_messages:
     confirm_done_with_fire:
       zh-CN: '已确认，定时任务首次触发：{next_fire_at}'
       en-US: 'Confirmed. The scheduled task first fires at {next_fire_at}.'
+    schedule_draft_preview_title:
+      zh-CN: "定时任务预览（待确认）"
+      en-US: "Scheduled task preview (pending confirmation)"
+    schedule_draft_preview_title_update:
+      zh-CN: "定时任务变更预览（待确认）"
+      en-US: "Scheduled task change preview (pending confirmation)"
+    schedule_draft_what:
+      zh-CN: "执行内容：{value}"
+      en-US: "What it does: {value}"
+    schedule_draft_when:
+      zh-CN: "执行计划：{value}"
+      en-US: "Schedule: {value}"
+    schedule_draft_first_fire:
+      zh-CN: "首次触发：{value}"
+      en-US: "First run: {value}"
+    schedule_draft_delivery:
+      zh-CN: "结果投递：{value}"
+      en-US: "Delivery: {value}"
+    schedule_draft_delivery_push:
+      zh-CN: "推送到 {target}"
+      en-US: "Push to {target}"
+    schedule_draft_delivery_push_current:
+      zh-CN: "推送到当前会话"
+      en-US: "Push to this conversation"
+    schedule_draft_delivery_none:
+      zh-CN: "不主动推送，结果留在任务中心/会话里"
+      en-US: "No active push; results stay in the task center / conversation"
+    schedule_draft_dependencies:
+      zh-CN: "依赖：{value}"
+      en-US: "Depends on: {value}"
+    schedule_draft_budget:
+      zh-CN: "预算：{value}"
+      en-US: "Budget: {value}"
+    schedule_draft_budget_platform:
+      zh-CN: "按平台设置"
+      en-US: "platform settings"
+    schedule_draft_budget_none:
+      zh-CN: "不消耗模型预算"
+      en-US: "no model budget used"
+    schedule_draft_diff_header:
+      zh-CN: "变更："
+      en-US: "Changes:"
+    schedule_draft_diff_line:
+      zh-CN: "- {field}：{before} → {after}"
+      en-US: "- {field}: {before} → {after}"
+    schedule_draft_diff_name:
+      zh-CN: 名称
+      en-US: name
+    schedule_draft_diff_payload:
+      zh-CN: 参数
+      en-US: parameters
+    schedule_draft_diff_recurrence:
+      zh-CN: 执行计划
+      en-US: schedule
+    schedule_draft_diff_delivery:
+      zh-CN: 投递方式
+      en-US: delivery
+    schedule_draft_diff_tools:
+      zh-CN: 工具
+      en-US: tools
+    schedule_draft_diff_session_target:
+      zh-CN: 会话位置
+      en-US: session target
+    schedule_draft_diff_context:
+      zh-CN: 上下文
+      en-US: context
+    schedule_draft_preview_footer:
+      zh-CN: "回复「确认」使其生效；回复「拒绝」放弃，之后可以重新生成预览。"
+      en-US: 'Reply "确认" to apply it, or "拒绝" to discard it; you can ask for a new preview later.'
+    schedule_draft_receipt_confirmed:
+      zh-CN: "已确认，定时任务已生效。首次触发：{first_fire_at}"
+      en-US: "Confirmed. The scheduled task is now active. First run: {first_fire_at}"
+    schedule_draft_receipt_confirmed_no_fire:
+      zh-CN: 已确认，定时任务已生效。
+      en-US: Confirmed. The scheduled task is now active.
+    schedule_draft_receipt_rejected:
+      zh-CN: 已拒绝该定时任务预览，未创建或修改定时任务。
+      en-US: The scheduled-task draft was rejected; no scheduled task was created or changed.
+    schedule_draft_state_confirmed:
+      zh-CN: 这个定时任务预览已经确认过了，不能再次操作。
+      en-US: This draft was already confirmed and cannot be used again.
+    schedule_draft_state_rejected:
+      zh-CN: 这个定时任务预览已经被拒绝，不能再次操作。
+      en-US: This draft was rejected and cannot be used again.
+    schedule_draft_state_expired:
+      zh-CN: 这个定时任务预览已过期；需要的话我可以重新生成预览。
+      en-US: This draft has expired; I can generate a new preview if you want.
+    schedule_draft_state_unavailable:
+      zh-CN: 这个定时任务预览当前不可操作；需要的话我可以重新生成预览。
+      en-US: This draft cannot be used right now; I can generate a new preview if you want.
+    schedule_draft_no_preview:
+      zh-CN: 当前没有待确认的定时任务预览。
+      en-US: There is no scheduled-task draft waiting for confirmation.
+    schedule_draft_same_run:
+      zh-CN: 预览刚在本轮生成，需要用户在下一条消息里确认。
+      en-US: The preview was created in this same turn; the user must confirm it in the next message.
+    schedule_draft_not_ready:
+      zh-CN: 暂时无法执行这个确认或拒绝动作。
+      en-US: This confirmation or rejection cannot be performed right now.
     human_input_clarify_header:
       zh-CN: "我还在等你回答：{question}"
       en-US: "I'm still waiting for your answer: {question}"

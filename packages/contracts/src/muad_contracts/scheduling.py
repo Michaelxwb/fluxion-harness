@@ -524,6 +524,14 @@ class ScheduleDraftConfirmResponse(ContractModel):
     next_fire_at: AwareDatetime | None
 
 
+class ScheduleDraftRejectResponse(ContractModel):
+    """API-28：用户拒绝 Draft 的首次结果（同一确认来源重放同一份事实）。"""
+
+    draft_id: UUID
+    status: Literal["REJECTED"]
+    rejected_at: AwareDatetime
+
+
 class ScheduleActionRequest(ContractModel):
     """API-04/05/06（内部）与 API-19（surface）共用的动作请求。"""
 
@@ -1231,6 +1239,7 @@ __all__ = [
     "ScheduleDispatchCheck",
     "ScheduleDraftConfirmRequest",
     "ScheduleDraftConfirmResponse",
+    "ScheduleDraftRejectResponse",
     "ScheduleDraftRequest",
     "ScheduleDraftResponse",
     "ScheduleDiffEntry",

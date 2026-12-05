@@ -184,7 +184,12 @@ from .skill_tools import (
 from .suspension_slot import SuspensionSlot
 from .task_client import TaskSubmissionContext, WorkerTaskClient
 from .task_family import SKILL_TOOLS, skill_key_for_call
-from .task_tools import BackgroundTaskToolSet
+from .task_tools import (
+    CONFIRM_SCHEDULE_DRAFT_TOOL,
+    REJECT_SCHEDULE_DRAFT_TOOL,
+    BackgroundTaskToolSet,
+    schedule_draft_confirmation_intent,
+)
 from .time_tools import TimeToolSet, resolve_zone
 from .workspace_shell import build_workspace_shell_runner, build_workspace_store
 
@@ -413,6 +418,8 @@ class _ExecutorEventEmitter:
         self.delta_emitted = False
         # call_id -> skill key：只在对应工具成功完成后切换任务族（与 Run 族判定同源）。
         self._skill_keys: dict[str, str] = {}
+        #: 确认/拒绝工具的用户可见回执：模型最终正文为空时由它兜底，不能落空气泡。
+        self.receipt_text: str = ""
 
     @property
     def generation(self) -> int:
@@ -591,7 +598,22 @@ class _ExecutorEventEmitter:
                 head_bytes=settings.preview_head_bytes,
                 tail_bytes=settings.preview_tail_bytes,
             )
+        if (
+            completed.tool_name in {CONFIRM_SCHEDULE_DRAFT_TOOL, REJECT_SCHEDULE_DRAFT_TOOL}
+            and completed.status == "OK"
+        ):
+            self.receipt_text = _receipt_message(completed.content)
         await self.emit(ExecutorEvent(type=TOOL_COMPLETED_EVENT, data=data))
+
+
+def _receipt_message(content: str) -> str:
+    """Draft 确认/拒绝工具回执里的用户可见文本；坏形状不猜测。"""
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return ""
+    message = payload.get("message") if isinstance(payload, dict) else None
+    return message if isinstance(message, str) else ""
 
 
 def _reference_artifact_id(content: str) -> str | None:
@@ -761,6 +783,7 @@ class AgentRunnerExecutor:
                     "termination": (
                         result.termination.as_payload() if result.termination is not None else None
                     ),
+                    "receipt_text": emitter.receipt_text,
                 },
             )
 
@@ -2179,6 +2202,16 @@ def _task_submission_context(request: ExecutorRequest) -> TaskSubmissionContext 
         entry_id=context.entry_id,
         trace_id=current_trace_id(),
         locale=current_locale(),
+        input_text=request.input_text,
+        input_message_id=request.input_message_id,
+        confirmation_intent=(
+            schedule_draft_confirmation_intent(request.input_text) == "CONFIRM"
+            and bool(request.input_message_id)
+        ),
+        rejection_intent=(
+            schedule_draft_confirmation_intent(request.input_text) == "REJECT"
+            and bool(request.input_message_id)
+        ),
         execution_timeout_sec=execution_defaults_for(request).task_execution_timeout_sec,
         egress_enabled=execution_defaults_for(request).egress_enabled,
     )

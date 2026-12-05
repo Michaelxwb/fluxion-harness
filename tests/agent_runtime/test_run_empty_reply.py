@@ -18,7 +18,9 @@ from sqlalchemy import select
 from tests.async_tool_continuations import running_source
 
 
-async def _stream_empty_outcome(async_tool_database, monkeypatch, fake_resolve):
+async def _stream_empty_outcome(
+    async_tool_database, monkeypatch, fake_resolve, *, receipt_text: str = ""
+):
     factory, context, _, run, identity = await running_source(async_tool_database)
     monkeypatch.setattr(run_service, "get_session_factory", lambda: factory)
 
@@ -27,7 +29,12 @@ async def _stream_empty_outcome(async_tool_database, monkeypatch, fake_resolve):
 
         async def run(self):
             yield ExecutorEvent(
-                type="runner.outcome", data={"status": "COMPLETED", "final_text": ""}
+                type="runner.outcome",
+                data={
+                    "status": "COMPLETED",
+                    "final_text": "",
+                    "receipt_text": receipt_text,
+                },
             )
 
     async def executor_factory(request):
@@ -96,3 +103,26 @@ async def test_completed_run_without_visible_text_fails_with_platform_finalizati
         )
         assert message is not None, "失败也要有平台直出的可见结论"
         assert message.payload_json["text"] == events[-1].data["final_text"]
+
+
+async def test_completed_run_without_text_uses_the_schedule_confirm_receipt(
+    async_tool_database, monkeypatch, fake_resolve
+):
+    """确认/拒绝工具已给出用户可见回执时，模型没写正文也不算失败：回执就是正文。"""
+    receipt = "已确认，定时任务已生效。"
+    factory, run, events = await _stream_empty_outcome(
+        async_tool_database, monkeypatch, fake_resolve, receipt_text=receipt
+    )
+
+    assert events[-1].type == "run.completed"
+    async with factory() as session:
+        saved = await session.get(RunRecord, run.id)
+        assert saved.status == RunStatus.COMPLETED
+        message = await session.scalar(
+            select(CanonicalEvent).where(
+                CanonicalEvent.run_id == run.id,
+                CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+            )
+        )
+        assert message is not None
+        assert message.payload_json["text"] == receipt
