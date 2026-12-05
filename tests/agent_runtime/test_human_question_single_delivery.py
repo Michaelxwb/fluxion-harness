@@ -62,7 +62,6 @@ def test_question_text_is_numbered_and_has_no_raw_option_ids() -> None:
     text = _question_with_options(
         "选择任务方式",
         [{"id": "internal-id-1", "name": "一次性任务"}, {"id": "internal-id-2", "name": "长任务"}],
-        allow_custom=False,
         multi_select=False,
         locale="zh-CN",
     )
@@ -70,7 +69,7 @@ def test_question_text_is_numbered_and_has_no_raw_option_ids() -> None:
     assert "1. 一次性任务" in text
     assert "2. 长任务" in text
     assert "internal-id-1" not in text
-    assert "选 <编号>" in text
+    assert "回复编号或选项内容" in text
     assert "/stop" in text
 
 
@@ -90,7 +89,6 @@ def test_rendering_adds_positions_without_rewriting_answer_labels() -> None:
     text = _question_with_options(
         "这个后台任务你想用哪种方式？请回复编号（1 / 2 / 3）",
         [{"id": item["id"], "name": item["label"]} for item in parsed],
-        allow_custom=False,
         multi_select=False,
         locale="zh-CN",
     )
