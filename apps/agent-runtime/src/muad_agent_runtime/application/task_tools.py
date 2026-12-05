@@ -24,7 +24,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -56,12 +56,9 @@ from muad_contracts.enums import ScheduleStatus
 from muad_contracts.platform_settings import PlatformSettingsError, parse_platform_settings
 from muad_logging import get_logger
 from pydantic import ValidationError
-from sqlalchemy import select
 
 from ..infrastructure.db import SessionFactoryProvider
-from ..infrastructure.models.runtime import CanonicalEvent
 from .activity_messages import activity_messages
-from .memory_proposals import CONFIRM_VERB, REJECT_VERB
 from .ports import PlatformSettingsClient, ResolveClient
 from .schedule_authoring import (
     DeliveryTargetOption,
@@ -104,14 +101,6 @@ CONFIRM_SCHEDULE_DRAFT_TOOL = "confirm_schedule_draft"
 REJECT_SCHEDULE_DRAFT_TOOL = "reject_schedule_draft"
 DRAFT_STATUS_PENDING = "PENDING"
 
-
-@dataclass(frozen=True, slots=True)
-class _DraftPreview:
-    """会话里最近一条已展示的 Draft 预览（确认/拒绝的唯一合法对象）。"""
-
-    run_id: uuid.UUID
-    draft_id: uuid.UUID
-    draft_hash: str
 
 #: 终态任务：只能新建，不能改时间也不能恢复（design §3.2.10 / E-13）。
 TERMINAL_SCHEDULE_STATUSES = frozenset({ScheduleStatus.ENDED.value, ScheduleStatus.CANCELLED.value})
@@ -492,16 +481,6 @@ def _authoring_context(
     )
 
 
-def schedule_draft_confirmation_intent(text: str) -> str | None:
-    """当前用户消息是否恰是 Draft 的确认/拒绝词（允许句末标点）。"""
-    normalized = text.strip().rstrip("。.!！")
-    if normalized == CONFIRM_VERB:
-        return "CONFIRM"
-    if normalized == REJECT_VERB:
-        return "REJECT"
-    return None
-
-
 class BackgroundTaskToolSet:
     """注册任务/定时任务工具。`session_factory` 只用于同回合写 Draft 确认卡片事件。"""
 
@@ -824,14 +803,15 @@ class BackgroundTaskToolSet:
                 None,
             ),
         ]
-        if self._context.confirmation_intent:
+        authorization = self._context.draft_action
+        if authorization is not None and authorization.action == "CONFIRM":
             specs.append(
                 (
                     CONFIRM_SCHEDULE_DRAFT_TOOL,
                     "Apply the scheduled-task draft the user just saw. Only available when the "
-                    "user's current message is exactly the confirmation word. It takes no draft id; "
-                    "the server uses the latest preview from the previous turn. Call it once, then "
-                    "tell the user the result.",
+                    "user's current message is exactly the confirmation word. The server binds "
+                    "this action to the exact preview and draft hash admitted with that message; "
+                    "it takes no draft id. Call it once, then tell the user the result.",
                     _schema({}, ()),
                     ToolEffect.WRITE,
                     self._confirm_schedule_draft,
@@ -839,14 +819,15 @@ class BackgroundTaskToolSet:
                     None,
                 )
             )
-        if self._context.rejection_intent:
+        if authorization is not None and authorization.action == "REJECT":
             specs.append(
                 (
                     REJECT_SCHEDULE_DRAFT_TOOL,
                     "Discard the scheduled-task draft the user just saw. Only available when the "
-                    "user's current message is exactly the rejection word. It takes no draft id; "
-                    "the server uses the latest preview from the previous turn and immediately "
-                    "invalidates it. Call it once, then tell the user the result.",
+                    "user's current message is exactly the rejection word. The server binds this "
+                    "action to the exact preview admitted with that message and immediately "
+                    "invalidates it. It takes no draft id. Call it once, then tell the user the "
+                    "result.",
                     _schema({}, ()),
                     ToolEffect.WRITE,
                     self._reject_schedule_draft,
@@ -1231,29 +1212,26 @@ class BackgroundTaskToolSet:
     async def _confirm_schedule_draft(
         self, arguments: Mapping[str, Any], *, call_id: str
     ) -> dict[str, Any]:
-        return await self._act_on_latest_draft("CONFIRM")
+        return await self._act_on_bound_draft("CONFIRM")
 
     async def _reject_schedule_draft(
         self, arguments: Mapping[str, Any], *, call_id: str
     ) -> dict[str, Any]:
-        return await self._act_on_latest_draft("REJECT")
+        return await self._act_on_bound_draft("REJECT")
 
-    async def _act_on_latest_draft(self, action: str) -> dict[str, Any]:
-        """只处理上一轮 Run 展示过的最近预览；模型不能自报 draft id，也不能回退。"""
+    async def _act_on_bound_draft(self, action: str) -> dict[str, Any]:
+        """只处理受理时绑定的那一条预览；模型不能自报 draft id，也不能回退。"""
         context = self._context
-        ref = context.input_message_id
-        if not ref:
+        authorization = context.draft_action
+        if authorization is None or authorization.action != action:
             return self._draft_action_blocked("NOT_READY")
-        preview = await self._latest_draft_preview()
-        if preview is None:
-            return self._draft_action_blocked("NO_PREVIEW")
-        if preview.run_id == context.source_run_id:
-            return self._draft_action_blocked("SAME_RUN")
+        ref = authorization.confirmation_ref
+        draft_id = authorization.draft_id
         draft = await self._client.get_schedule_draft(
             tenant_id=context.tenant_id,
             actor_user_id=context.actor_user_id,
             agent_id=context.agent.id,
-            draft_id=preview.draft_id,
+            draft_id=draft_id,
             trace_id=context.trace_id,
             locale=context.locale,
         )
@@ -1262,31 +1240,33 @@ class BackgroundTaskToolSet:
             return self._draft_state_result(status)
         if not self._draft_is_live(draft):
             return self._draft_state_result("EXPIRED")
+        if str(draft.get("draft_hash") or "") != authorization.draft_hash:
+            return self._draft_action_blocked("STALE")
         entry_channel = context.entry_channel or ""
         if action == "CONFIRM":
             response = await self._client.confirm_schedule_draft(
                 tenant_id=context.tenant_id,
                 actor_user_id=context.actor_user_id,
                 agent_id=context.agent.id,
-                draft_id=preview.draft_id,
-                draft_hash=str(draft.get("draft_hash") or preview.draft_hash),
+                draft_id=draft_id,
+                draft_hash=authorization.draft_hash,
                 entry_channel=entry_channel,
                 confirmation_ref=ref,
                 trace_id=context.trace_id,
                 locale=context.locale,
             )
-            return self._confirmed_result(preview.draft_id, response)
+            return self._confirmed_result(draft_id, response)
         response = await self._client.reject_schedule_draft(
             tenant_id=context.tenant_id,
             actor_user_id=context.actor_user_id,
             agent_id=context.agent.id,
-            draft_id=preview.draft_id,
+            draft_id=draft_id,
             entry_channel=entry_channel,
             confirmation_ref=ref,
             trace_id=context.trace_id,
             locale=context.locale,
         )
-        return self._rejected_result(preview.draft_id, response)
+        return self._rejected_result(draft_id, response)
 
     def _draft_is_live(self, draft: Mapping[str, Any]) -> bool:
         expires_at = draft.get("expires_at")
@@ -1302,39 +1282,9 @@ class BackgroundTaskToolSet:
             ) from exc
         return moment > datetime.now(UTC)
 
-    async def _latest_draft_preview(self) -> _DraftPreview | None:
-        """按 (conversation_id, seq) 反向取最近一条带 `draft_id` 的助手消息。"""
-        context = self._context
-        if self._session_factory is None or context.conversation_id is None:
-            return None
-        async with self._session_factory()() as session:
-            row = await session.scalar(
-                select(CanonicalEvent)
-                .where(
-                    CanonicalEvent.tenant_id == context.tenant_id,
-                    CanonicalEvent.conversation_id == context.conversation_id,
-                    CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
-                    CanonicalEvent.is_deleted.is_(False),
-                    CanonicalEvent.payload_json["draft_id"].astext.isnot(None),
-                )
-                .order_by(CanonicalEvent.seq.desc())
-                .limit(1)
-            )
-        if row is None or row.run_id is None:
-            return None
-        payload = row.payload_json if isinstance(row.payload_json, dict) else {}
-        try:
-            draft_id = uuid.UUID(str(payload["draft_id"]))
-            draft_hash = str(payload["draft_hash"])
-        except (KeyError, TypeError, ValueError):
-            logger.warning("schedule_draft_preview_unreadable seq=%s", row.seq)
-            return None
-        return _DraftPreview(run_id=row.run_id, draft_id=draft_id, draft_hash=draft_hash)
-
     def _draft_action_blocked(self, reason: str) -> dict[str, Any]:
         keys = {
-            "NO_PREVIEW": "schedule_draft_no_preview",
-            "SAME_RUN": "schedule_draft_same_run",
+            "STALE": "schedule_draft_stale",
             "NOT_READY": "schedule_draft_not_ready",
         }
         key = keys.get(reason, "schedule_draft_not_ready")

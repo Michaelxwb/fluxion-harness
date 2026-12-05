@@ -12,7 +12,7 @@ import hashlib
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from muad_contracts import (
@@ -31,6 +31,9 @@ from muad_contracts.platform_settings import TaskSettings
 from muad_logging import get_logger
 
 from .worker_errors import WorkerResponseError
+
+if TYPE_CHECKING:
+    from .draft_authorization import DraftActionAuthorization
 
 TASKS_PATH = "/internal/tasks"
 SCHEDULES_PATH = "/internal/schedules"
@@ -74,9 +77,8 @@ class TaskSubmissionContext:
     #: 当前 Run 的用户消息：Draft 预览门禁与确认来源（`ref`）都只用这份可信事实。
     input_text: str = ""
     input_message_id: str | None = None
-    #: 只有当前用户消息恰是确认/拒绝词时才为真；工具按它决定是否注册。
-    confirmation_intent: bool = False
-    rejection_intent: bool = False
+    #: 受理事实绑定的一次确认/拒绝：工具是否注册、作用于哪条 Draft 都只由它决定。
+    draft_action: DraftActionAuthorization | None = None
     execution_timeout_sec: int = field(default_factory=lambda: TaskSettings().execution_timeout_sec)
     egress_enabled: bool = False
 

@@ -148,6 +148,7 @@ from .attachments.tool_results import (
 from .attachments.tools import AttachmentToolSet
 from .context_compaction import RuntimeContextCompactor, SummaryRunner, make_summary_runner
 from .context_settings import FrozenLearning, PoolExecutionPolicy
+from .draft_authorization import DraftActionAuthorization
 from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
@@ -188,7 +189,6 @@ from .task_tools import (
     CONFIRM_SCHEDULE_DRAFT_TOOL,
     REJECT_SCHEDULE_DRAFT_TOOL,
     BackgroundTaskToolSet,
-    schedule_draft_confirmation_intent,
 )
 from .time_tools import TimeToolSet, resolve_zone
 from .workspace_shell import build_workspace_shell_runner, build_workspace_store
@@ -321,6 +321,8 @@ class ExecutorRequest:
     input_content: ModelContent | None = None
     #: 本轮入站消息的稳定身份；历史 USER_MESSAGE 与 ContextPlan 的 run_input 共用它。
     input_message_id: str | None = None
+    #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
+    draft_action: DraftActionAuthorization | None = None
     skills: tuple[ResolvedSkill, ...] = ()
     mcp_servers: tuple[ResolvedMcpServer, ...] = ()
     history: tuple[ModelMessage, ...] = ()
@@ -2204,14 +2206,7 @@ def _task_submission_context(request: ExecutorRequest) -> TaskSubmissionContext 
         locale=current_locale(),
         input_text=request.input_text,
         input_message_id=request.input_message_id,
-        confirmation_intent=(
-            schedule_draft_confirmation_intent(request.input_text) == "CONFIRM"
-            and bool(request.input_message_id)
-        ),
-        rejection_intent=(
-            schedule_draft_confirmation_intent(request.input_text) == "REJECT"
-            and bool(request.input_message_id)
-        ),
+        draft_action=request.draft_action,
         execution_timeout_sec=execution_defaults_for(request).task_execution_timeout_sec,
         egress_enabled=execution_defaults_for(request).egress_enabled,
     )

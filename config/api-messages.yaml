@@ -1223,12 +1223,9 @@ activity_messages:
     schedule_draft_state_unavailable:
       zh-CN: 这个定时任务预览当前不可操作；需要的话我可以重新生成预览。
       en-US: This draft cannot be used right now; I can generate a new preview if you want.
-    schedule_draft_no_preview:
-      zh-CN: 当前没有待确认的定时任务预览。
-      en-US: There is no scheduled-task draft waiting for confirmation.
-    schedule_draft_same_run:
-      zh-CN: 预览刚在本轮生成，需要用户在下一条消息里确认。
-      en-US: The preview was created in this same turn; the user must confirm it in the next message.
+    schedule_draft_stale:
+      zh-CN: 这个定时任务预览已经变化，请重新生成预览后再确认。
+      en-US: This draft preview has changed; generate a new preview before confirming.
     schedule_draft_not_ready:
       zh-CN: 暂时无法执行这个确认或拒绝动作。
       en-US: This confirmation or rejection cannot be performed right now.
