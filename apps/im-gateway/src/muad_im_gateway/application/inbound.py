@@ -1604,9 +1604,7 @@ class InboundPipeline:
         async with aclosing(iter_with_ticks(stream, interval=self._tick_interval_sec)) as events:
             if first is not None:
                 await self._apply_run_event(adapter, route, platform_user_id, state, first)
-                if state.terminal or (
-                    state.awaiting_input and first.type != "run.stage"
-                ):
+                if state.terminal or state.awaiting_input:
                     return
             async for event in events:
                 if event is None:
@@ -1617,9 +1615,10 @@ class InboundPipeline:
                     await self._update_progress(route, state)
                     continue
                 await self._apply_run_event(adapter, route, platform_user_id, state, event)
-                if state.terminal or (
-                    state.awaiting_input and event.type != "run.stage"
-                ):
+                # 等待提问的正文先于 `run.stage` 写入（两条路径同序）：处理到 stage 时
+                # 题干已经落到会话里，立即退订即可；再等“下一条非 stage 事件”会把空闲的
+                # SSE 一直挂在这里。
+                if state.terminal or state.awaiting_input:
                     break
 
     async def _reconnect_until_terminal(

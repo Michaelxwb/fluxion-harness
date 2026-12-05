@@ -49,7 +49,7 @@ async def test_pending_memory_emits_completed_prompt_and_internal_evidence(async
         evidence = next(
             event for event in events if event.event_type == "MEMORY_CONFIRMATION_REQUIRED"
         )
-        assert stage.seq < prompt.seq < evidence.seq
+        assert prompt.seq < stage.seq < evidence.seq
         assert prompt.event_type == "ASSISTANT_MESSAGE"
         text = prompt.payload_json["text"]
         assert "- 谓词：" in text, "候选按列表逐行展示"
@@ -86,6 +86,9 @@ async def test_waiting_stream_remains_open_until_confirmation_resumes(async_tool
             async for event in stream:
                 if event.type == "message.completed":
                     break
+            stage = await asyncio.wait_for(anext(stream), timeout=1)
+            assert stage.type == "run.stage"
+            assert stage.data["stage"] == "WAITING_INPUT"
             next_event = asyncio.create_task(anext(stream))
             try:
                 done, _ = await asyncio.wait({next_event}, timeout=0.3)

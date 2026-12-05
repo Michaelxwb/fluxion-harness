@@ -315,6 +315,37 @@ async def test_waiting_stage_flushes_delta_without_prompt_copy(catalog: MessageC
     assert _sent_texts(adapter) == []
 
 
+class _HangingWaitingRuntime(FakeRuntimeClient):
+    """等待输入后流保持打开：旧实现会在 stage 后继续等“下一条非 stage 事件”。"""
+
+    async def create_run(self, request, **kwargs):  # type: ignore[no-untyped-def]
+        for event in self.events:
+            yield event
+        await asyncio.Event().wait()
+
+
+async def test_waiting_input_stage_unsubscribes_immediately_after_the_prompt(
+    catalog: MessageCatalog,
+) -> None:
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = _HangingWaitingRuntime(
+        [
+            SseEvent(type="run.created", data={"run_id": "run-waiting-prompt"}),
+            SseEvent(type="message.completed", data={"text": "请选择", "seq": 2}),
+            SseEvent(type="run.stage", data={"stage": "WAITING_INPUT"}),
+        ]
+    )
+    adapter = FakeChannelAdapter()
+
+    await asyncio.wait_for(
+        _pipeline(console, runtime, catalog=catalog).handle(adapter, make_envelope()),
+        timeout=1.0,
+    )
+
+    assert _sent_texts(adapter) == [], "等待阶段不抢发问题正文；持久投递负责它"
+
+
 async def test_stream_ending_without_terminal_event_replies_broken(catalog: MessageCatalog) -> None:
     console = FakeConsoleClient()
     console.resolve_response = resolved_response()

@@ -64,10 +64,8 @@ async def suspend_memory_confirmation(
             )
         )
         run.status, run.lease_owner, run.lease_until, run.update_time = STATUS_WAITING_INPUT, None, None, now
-        await EventWriter(session).append_run_stage(
-            tenant_id=run.tenant_id, conversation_id=run.conversation_id,
-            run_id=run.id, status=project_execution_status(run),
-        )
+        # 题干先于 `run.stage` 写入（与 ask_user 同序）：订阅方看到等待阶段时，正文已经在
+        # 会话里，可以立即退订；反过来会让网关多等一条永不发生的“非 stage”事件。
         prompt_event_id = uuid.uuid4()
         saved.context_upto_seq = await EventWriter(session).append(
             tenant_id=run.tenant_id,
@@ -78,6 +76,10 @@ async def suspend_memory_confirmation(
             stream_type="message.completed",
             payload={"text": request.text_prompt or request.prompt},
             event_id=prompt_event_id,
+        )
+        await EventWriter(session).append_run_stage(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id,
+            run_id=run.id, status=project_execution_status(run),
         )
         # 内部证据行：校验 propose 时展示过的事实；stream_type 为空，不投影公开事件。
         await EventWriter(session).append(
