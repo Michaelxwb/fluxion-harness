@@ -20,7 +20,7 @@
  * 4. **工作区装配**：入口/会话核验落地后，在同一编排接缝上装配七个关注点——认证
  *    （`useChatAuth`）、配置（`useClientConfig`）、历史（`useConversations` + `useMessages`）、
  *    输入（`usePendingSend` + `ChatComposer`）、回复（`useRunEvents` + 流式正文）、控制
- *    （`createRunStopController`/`createConfirmationController` + `RunActions`/`ConfirmationCard`）、
+ *    （`createRunStopController` + `RunActions`）、
  *    通知（`useNotifications` 的未读/自动已读；面板已移除）。控制器由页面持有（一个页面一个实例）：
  *    身份边界经真实 `registerIdentityCleanup` 清场，卸载时 `dispose()` 释放；页面不复制状态、
  *    不裸用传输、不落持久缓存、不持有任何后端默认值。
@@ -45,14 +45,6 @@ import { newRequestId } from '../../api/client';
 import { Tips } from '../../components/common/Tips';
 import { ChatComposer } from './components/ChatComposer';
 import {
-  ConfirmationCard,
-  confirmationExpired,
-  createConfirmationController,
-  isConfirmationFailureFinal,
-  type ConfirmationController,
-  type ConfirmationState
-} from './components/ConfirmationCard';
-import {
   ATTACHMENT_UNAVAILABLE,
   AttachmentUnavailableError,
   MESSAGE_ROLE_KEYS,
@@ -72,13 +64,6 @@ import {
   type RunStopState
 } from './components/RunActions';
 import { TokenAccess } from './components/TokenAccess';
-import {
-  DraftCard,
-  IDLE_DRAFT_CONFIRM,
-  createDraftConfirmController,
-  type DraftConfirmationBinding,
-  type DraftConfirmState
-} from './components/DraftCard';
 import { WebchatWorkspaceTabs } from './components/WebchatWorkspaceTabs';
 import { useWorkspaceTabs } from './hooks/useWorkspaceTabs';
 import { chatTabsVisible } from './workspaceTabs';
@@ -105,16 +90,14 @@ import {
   type PendingSendLimitsPort,
   type PendingSendViewPort
 } from './hooks/usePendingSend';
-import { useRunClock } from './hooks/useRunClock';
 import { useRunEvents, type RunEventsController } from './hooks/useRunEvents';
 import { useSmoothStreamingText } from './hooks/useSmoothStreamingText';
 import { createNotificationStreamPort } from './services/notificationStream';
 import { createWebchatClient, webchatErrorCode } from './services/webchatApi';
-import { createTaskCenterClient } from './services/taskCenterApi';
 import type { ChatAuthenticationSnapshot, ChatIdentityCleanup } from './authenticationState';
 import type { ClientConfigSnapshot } from './clientConfig';
 import type { ConversationLimitsPort, ConversationSelectionSnapshot } from './conversationState';
-import { isTerminalRunStatus, withoutPersistedReply } from './runState';
+import { isTerminalRunStatus, mergeMessages, withoutPersistedReply } from './runState';
 import type { ActiveRunState, RunConnectionSnapshot, StreamingReplyProps } from './runState';
 import type {
   WebchatAttachment,
@@ -123,10 +106,9 @@ import type {
   WebchatConversationItem,
   WebchatEntry,
   WebchatEntryPage,
+  WebchatHistoryMessage,
   WebchatMessageAccepted,
-  WebchatRequestOptions,
-  WebchatResumeReceipt,
-  WebchatScheduleDraftReady
+  WebchatRequestOptions
 } from './types';
 
 /** 本地稳定码：URL 里的会话标识非法（不是服务端目录码；不静默换成新会话）。 */
@@ -746,116 +728,6 @@ function useRunStopBinding(
   return { snapshot, controller: service };
 }
 
-/** 确认状态机的 React 绑定：同一份身份清场/卸载释放语义（提交单飞由状态机持有）。 */
-export interface ConfirmationBinding {
-  snapshot: ConfirmationState;
-  controller: ConfirmationController;
-}
-
-function useConfirmationBinding(client: WebchatClient, auth: ChatAuthController): ConfirmationBinding {
-  const service = useMemo(() => createConfirmationController({ port: client }), [client]);
-  const snapshot = useSyncExternalStore(service.subscribe, service.snapshot, service.snapshot);
-  const registerIdentityCleanup = auth.registerIdentityCleanup;
-
-  useEffect(() => {
-    const unregister = registerIdentityCleanup(() => {
-      service.reset();
-    });
-    return () => {
-      unregister();
-    };
-  }, [registerIdentityCleanup, service]);
-
-  useEffect(
-    () => () => {
-      service.dispose();
-    },
-    [service]
-  );
-
-  return { snapshot, controller: service };
-}
-
-/** 确认恢复的固定消息号：一个**题目**一个号，重试沿用原值；同一 Run 的下一题必须换号。 */
-function useConfirmationMessageId(
-  runId: string | null,
-  confirmationId: string | null
-): string | null {
-  return useMemo(
-    () => (runId === null || confirmationId === null ? null : newRequestId()),
-    [runId, confirmationId]
-  );
-}
-
-/**
- * Draft 确认绑定：typed 任务中心 client（`services/taskCenterApi`）只提供 `confirmDraft`，
- * 结构上没有 Run resume 能力；控制器在身份边界清空、卸载释放。
- *
- * 卡片状态按 `draft_id` 持有在页面工作区里：历史与当前流共用同一份状态，切 Tab 不丢。
- */
-function useDraftConfirmationBinding(auth: ChatAuthController): {
-  snapshot: DraftConfirmState;
-  binding: DraftConfirmationBinding;
-} {
-  const taskCenter = useMemo(() => createTaskCenterClient(), []);
-  const draftService = useMemo(
-    () => createDraftConfirmController({ port: taskCenter }),
-    [taskCenter]
-  );
-  const snapshot = useSyncExternalStore(draftService.subscribe, draftService.snapshot, draftService.snapshot);
-  const registerIdentityCleanup = auth.registerIdentityCleanup;
-
-  useEffect(() => {
-    const unregister = registerIdentityCleanup(() => {
-      draftService.reset();
-    });
-    return () => {
-      unregister();
-    };
-  }, [registerIdentityCleanup, draftService]);
-
-  useEffect(
-    () => () => {
-      draftService.dispose();
-    },
-    [draftService]
-  );
-
-  const binding = useMemo<DraftConfirmationBinding>(
-    () => ({
-      entry: draftService.entry,
-      confirm: draftService.confirm,
-      retry: draftService.retry
-    }),
-    [draftService]
-  );
-  return { snapshot, binding };
-}
-
-/**
- * 确认成功后刷新服务端真相：重读当前会话（历史里同一 Draft 卡片的持久事实 + Run 收敛）。
- * 不乐观伪造 Schedule 状态——页面只展示回执里的真实字段。
- */
-function useDraftConfirmedRefresh(input: {
-  conversationId: string | null;
-  state: DraftConfirmState;
-  conversations: ConversationsController;
-}): void {
-  const handled = useRef<Set<string>>(new Set());
-  const { conversationId, state, conversations } = input;
-  const select = conversations.select;
-  useEffect(() => {
-    if (conversationId === null) return;
-    for (const [draftId, entry] of Object.entries(state.entries)) {
-      if (entry.phase !== 'SUBMITTED' || entry.receipt === null) continue;
-      const key = `${draftId}:${entry.receipt.schedule_id}`;
-      if (handled.current.has(key)) continue;
-      handled.current.add(key);
-      fireAndForget(select(conversationId));
-    }
-  }, [conversationId, state, select]);
-}
-
 interface AcceptedRunInput {
   accepted: WebchatMessageAccepted | null;
   conversations: ConversationsController;
@@ -880,10 +752,8 @@ function useAcceptedRun(input: AcceptedRunInput): void {
       conversationId: accepted.conversation_id,
       runId: accepted.run_id,
       submissionId: null,
-      detailSeq: 0,
       status: accepted.status,
-      executionStatus: accepted.execution_status,
-      confirmation: null
+      executionStatus: accepted.execution_status
     };
     // 先重读详情（同步中止旧视图信号），详情落地后再订阅受理的 Run：不先开一条马上被关的流。
     // 受理回执是服务端事实：索引（派生标题/最近活动/活跃状态）随之重读；详情读取成败不影响这一点。
@@ -934,42 +804,9 @@ function useScopedDraft(input: ScopedDraftInput): (value: string) => void {
   );
 }
 
-interface ConfirmationRefreshInput {
-  conversationId: string | null;
-  confirmationId: string | null;
-  state: ConfirmationState;
-  conversations: ConversationsController;
-}
-
-/** 确认提交成功：重读权威详情（Run 阶段/确认事实的唯一来源），同一回执只刷新一次。 */
-function useConfirmationRefresh(input: ConfirmationRefreshInput): void {
-  const { conversationId, confirmationId, state, conversations } = input;
-  const receipt: WebchatResumeReceipt | null = state.phase === 'SUBMITTED' ? state.receipt : null;
-  const finalFailure =
-    state.phase === 'FAILED' && isConfirmationFailureFinal(state.errorCode)
-      ? `failed:${confirmationId ?? ''}:${state.runId ?? ''}:${state.errorCode ?? ''}`
-      : null;
-  const refreshToken: WebchatResumeReceipt | string | null = receipt ?? finalFailure;
-  const handled = useRef<WebchatResumeReceipt | string | null>(null);
-  const select = conversations.select;
-
-  useEffect(() => {
-    if (refreshToken === null || handled.current === refreshToken || conversationId === null) return;
-    handled.current = refreshToken;
-    fireAndForget(select(conversationId));
-  }, [refreshToken, conversationId, select]);
-}
-
-/**
- * 流式正文：把上游较大的 delta 块按固定节拍平滑吐字，并复用最终消息的 Markdown 渲染。
- *
- * Draft 卡片与正文/附件一样是本 Run 的发布事实：正文还没到也要立即展示（用户要确认的是
- * 配置，不是文字）。历史里已回放的同一 Draft 由调用方过滤，避免刷新后出现两张卡。
- */
+/** 流式正文：把上游较大的 delta 块按固定节拍平滑吐字，并复用最终消息的 Markdown 渲染。 */
 function ChatStreamingReply(props: {
   streaming: StreamingReplyProps | null;
-  drafts: readonly WebchatScheduleDraftReady[];
-  draftConfirmation?: DraftConfirmationBinding;
   onDownloadAttachment(attachment: WebchatAttachment): void;
 }) {
   const { t } = useTranslation();
@@ -977,11 +814,8 @@ function ChatStreamingReply(props: {
   const target = streaming?.text ?? '';
   const runId = streaming?.runId ?? '';
   const visible = useSmoothStreamingText(target, runId);
-  // 附件/草稿可能在正文之前就发布：没有正文也要把卡片显示出来。
-  if (
-    streaming === null ||
-    (target === '' && streaming.attachments.length === 0 && props.drafts.length === 0)
-  ) {
+  // 附件可能在正文之前就发布：没有正文也要把附件卡显示出来。
+  if (streaming === null || (target === '' && streaming.attachments.length === 0)) {
     return null;
   }
   const clockSource = streaming.startedAt ?? streaming.queuedAt;
@@ -1020,16 +854,6 @@ function ChatStreamingReply(props: {
             ))}
           </div>
         )}
-        {props.drafts.map((draft) => (
-          <DraftCard
-            key={draft.draft_id}
-            draft={draft}
-            entry={props.draftConfirmation?.entry(draft.draft_id) ?? IDLE_DRAFT_CONFIRM}
-            nowMs={Date.now()}
-            onConfirm={(target) => props.draftConfirmation?.confirm(target)}
-            onRetry={(draftId) => props.draftConfirmation?.retry(draftId)}
-          />
-        ))}
       </div>
     </div>
   );
@@ -1067,53 +891,6 @@ function ChatRunActions(props: ChatRunActionsProps) {
   );
 }
 
-interface ChatConfirmationProps {
-  run: ActiveRunState | null;
-  messageId: string | null;
-  binding: ConfirmationBinding;
-}
-
-/** 原 Run 确认卡：完整候选 + 服务端 submission/source 原样带出；无待确认不占位。
- *
- * 多选勾选与自定义输入的状态由本层持有（卡片是无状态展示单元），Run 切换时清空（不把 A 的选择
- * 带进 B）。
- */
-function ChatConfirmation(props: ChatConfirmationProps) {
-  const run = props.run;
-  const projection = run === null ? null : run.confirmation;
-  const messageId = props.messageId;
-  const runId = run === null ? null : run.runId;
-  const [selectedValues, setSelectedValues] = useState<readonly string[]>([]);
-  const [customText, setCustomText] = useState('');
-  const confirmationId = projection?.submission_id ?? null;
-  const now = useRunClock(run !== null);
-  useEffect(() => {
-    setSelectedValues([]);
-    setCustomText('');
-  }, [runId, confirmationId]);
-  if (run === null || projection === null || messageId === null) return null;
-  const controller = props.binding.controller;
-  return (
-    <ConfirmationCard
-      runId={run.runId}
-      confirmation={projection}
-      messageId={messageId}
-      submitting={props.binding.snapshot.phase === 'SUBMITTING'}
-      errorCode={props.binding.snapshot.errorCode}
-      nowMs={now}
-      selectedValues={selectedValues}
-      customText={customText}
-      onToggleOption={(value) =>
-        setSelectedValues((cur) =>
-          cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value]
-        )
-      }
-      onCustomChange={setCustomText}
-      onConfirm={(input) => controller.confirm(run.runId, projection, input)}
-    />
-  );
-}
-
 interface ChatMessageAreaProps {
   conversationId: string | null;
   loading: boolean;
@@ -1121,30 +898,22 @@ interface ChatMessageAreaProps {
   run: ActiveRunState | null;
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
-  confirmation: ConfirmationBinding;
-  confirmationMessageId: string | null;
-  draftConfirmation: DraftConfirmationBinding;
   runEvents: RunEventsController;
   onRetryHistory(): void;
   onDownloadAttachment(attachment: WebchatAttachment): void;
 }
 
-/** 消息区装配：新对话提示 + 消息线程 + 流式正文 + 运行面 + 确认卡（同一滚动视口）。 */
+/** 消息区装配：新对话提示 + 消息线程 + 流式正文 + 运行面（同一滚动视口）。 */
 function ChatMessageArea(props: ChatMessageAreaProps) {
-  const { t } = useTranslation();
   const history = props.messages.history;
-  const hasMessages = history.items.length > 0;
   const run = props.run;
-  // 历史已回放的 Draft 只渲染一次：流式卡片按 draft_id 去重（刷新后历史与流表示同一事实）。
-  const historyDraftIds = new Set<string>();
-  for (const message of history.items) {
-    if (message.draft !== null && message.draft !== undefined) {
-      historyDraftIds.add(message.draft.draft_id);
-    }
-  }
-  const liveDrafts = (props.streaming?.drafts ?? []).filter(
-    (draft) => !historyDraftIds.has(draft.draft_id)
+  const completedMessages = run?.completedMessages ?? [];
+  // 历史已按 seq 有序，完成消息也已按到达顺序；两段用双指针合并，按 (run_id, seq) 去重。
+  const messages = useMemo(
+    () => mergeMessages(history.items, completedMessages),
+    [history.items, completedMessages]
   );
+  const hasMessages = messages.length > 0;
   const thinkingAnchor =
     run === null
       ? undefined
@@ -1152,14 +921,15 @@ function ChatMessageArea(props: ChatMessageAreaProps) {
           runStatus: run.status,
           executionStatus: run.executionStatus,
           hasVisibleContent:
-            props.streaming !== null &&
-            (props.streaming.text !== '' || props.streaming.attachments.length > 0)
+            completedMessages.length > 0 ||
+            (props.streaming !== null &&
+              (props.streaming.text !== '' || props.streaming.attachments.length > 0))
         });
   return (
     <div className="chat-message-column">
       {props.conversationId === null ? <ChatNewConversationNotice /> : null}
       <MessageThread
-        messages={history.items}
+        messages={messages}
         loading={props.loading && !hasMessages}
         loadingOlder={history.loadingOlder}
         hasOlder={history.hasOlder}
@@ -1168,24 +938,16 @@ function ChatMessageArea(props: ChatMessageAreaProps) {
         onLoadOlder={props.messages.loadOlder}
         onRetry={props.onRetryHistory}
         onDownloadAttachment={props.onDownloadAttachment}
-        draftConfirmation={props.draftConfirmation}
       />
       {thinkingAnchor === undefined ? null : <ChatThinking />}
       <ChatStreamingReply
-        streaming={withoutPersistedReply(props.streaming, history.items)}
-        drafts={liveDrafts}
-        draftConfirmation={props.draftConfirmation}
+        streaming={withoutPersistedReply(props.streaming, messages)}
         onDownloadAttachment={props.onDownloadAttachment}
       />
       <ChatRunActions
         run={props.run}
         connection={props.connection}
         runEvents={props.runEvents}
-      />
-      <ChatConfirmation
-        run={props.run}
-        messageId={props.confirmationMessageId}
-        binding={props.confirmation}
       />
     </div>
   );
@@ -1226,17 +988,8 @@ function ChatComposerSurface(props: {
   const pendingSend = props.pendingSend;
   const run = props.run;
   const runActive = run !== null && !isTerminalRunStatus(run.status);
-  const now = useRunClock(runActive);
-  const confirmation = run?.confirmation ?? null;
-  const cardPending =
-    runActive &&
-    confirmation !== null &&
-    !confirmationExpired(confirmation.expires_at, now);
-  // 只有已失效的卡片（或详情已隐藏卡片）时恢复普通输入：发送/上传重新可用，
-  // 主操作回到发送。RUNNING 等其它活跃态仍只保留停止。
-  const cardExpiredOnly =
-    runActive && run?.status === 'WAITING_INPUT' && !cardPending;
-  const stopPrimary = runActive && !cardExpiredOnly;
+  // 等待输入是普通对话：发送是主操作；其余活跃态主操作仍是停止。
+  const stopPrimary = runActive && run?.status !== 'WAITING_INPUT';
   const stopView = run === null ? null : runStopView(run.status, props.stop.snapshot);
   const stopDisabled =
     stopView !== null &&
@@ -1294,7 +1047,6 @@ function ChatComposerSurface(props: {
         onDiscard={pendingSend.discard}
         onCancel={pendingSend.cancel}
         runActive={stopPrimary}
-        cardPending={cardPending}
         stopDisabled={stopDisabled}
         stopNotice={stopNotice}
         onStop={handleStop}
@@ -1362,9 +1114,6 @@ interface ChatWorkspaceState {
   streaming: StreamingReplyProps | null;
   connection: RunConnectionSnapshot;
   stop: RunStopBinding;
-  confirmation: ConfirmationBinding;
-  confirmationMessageId: string | null;
-  draftConfirmation: DraftConfirmationBinding;
   changeDraft(value: string): void;
   actions: ChatWorkspaceActions;
 }
@@ -1382,17 +1131,6 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
   const messages = useMessages(conversations, conversationId, selection.generation);
   const run = runEvents.run;
   const stop = useRunStopBinding(client, auth, run === null ? null : run.runId);
-  const confirmation = useConfirmationBinding(client, auth);
-  const confirmationId = run?.confirmation?.submission_id ?? null;
-  const confirmationMessageId = useConfirmationMessageId(
-    run === null ? null : run.runId,
-    confirmationId
-  );
-  useEffect(() => {
-    // 同一 Run 的下一题是新的提交身份：上一题的终态失败/回执不能锁住新卡。
-    confirmation.controller.reset();
-  }, [confirmationId, confirmation.controller]);
-  const draft = useDraftConfirmationBinding(auth);
   const changeDraft = useScopedDraft({ conversationId, conversations, pendingSend });
   const actions = useChatWorkspaceActions({
     conversationId,
@@ -1403,17 +1141,6 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
   });
 
   useAcceptedRun({ accepted: pendingSend.snapshot.accepted, conversations, runEvents });
-  useConfirmationRefresh({
-    conversationId,
-    confirmationId,
-    state: confirmation.snapshot,
-    conversations
-  });
-  useDraftConfirmedRefresh({
-    conversationId,
-    state: draft.snapshot,
-    conversations
-  });
 
   return {
     selection,
@@ -1423,9 +1150,6 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
     streaming: runEvents.streaming,
     connection: runEvents.connection,
     stop,
-    confirmation,
-    confirmationMessageId,
-    draftConfirmation: draft.binding,
     changeDraft,
     actions
   };
@@ -1491,11 +1215,9 @@ function useStickToBottom(
   viewportRef: RefObject<HTMLDivElement>,
   streamingText: string,
   messageCount: number,
-  loadingOlder: boolean,
-  confirmationKey: string
+  loadingOlder: boolean
 ): void {
   const stick = useRef(true);
-  const seenConfirmation = useRef('');
   useLayoutEffect(() => {
     const element = viewportRef.current;
     if (element === null) return;
@@ -1510,16 +1232,9 @@ function useStickToBottom(
 
   useLayoutEffect(() => {
     const element = viewportRef.current;
-    const confirmationAppeared =
-      confirmationKey !== '' && seenConfirmation.current !== confirmationKey;
-    seenConfirmation.current = confirmationKey;
-    if (loadingOlder || element === null) return;
-    // 新确认卡是阻塞交互：即使读者上翻过，也要把它带进视口；其余内容只在底部跟随时滚动。
-    if (!confirmationAppeared && !stick.current) return;
+    if (loadingOlder || element === null || !stick.current) return;
     element.scrollTop = element.scrollHeight;
-    // 确认卡出现/消失也是内容变化：卡片不在 history.items 里，只靠 streamingText/messageCount
-    // 无法触发滚动，会把新卡片顶到视口下方。用 submission_id 作为内容键，保持底部跟随。
-  }, [viewportRef, streamingText, messageCount, loadingOlder, confirmationKey]);
+  }, [viewportRef, streamingText, messageCount, loadingOlder]);
 }
 
 /**
@@ -1549,13 +1264,12 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
   };
   useActiveConversationRead(props.notifications, state.conversationId);
   useTerminalRunRefresh(state.conversationId, state.run, props.conversations);
-  const confirmationKey = state.run?.confirmation?.submission_id ?? '';
+  const completedCount = state.run === null ? 0 : state.run.completedMessages.length;
   useStickToBottom(
     state.messages.viewportRef,
     state.streaming?.text ?? '',
-    state.messages.history.items.length,
-    state.messages.history.loadingOlder,
-    confirmationKey
+    state.messages.history.items.length + completedCount,
+    state.messages.history.loadingOlder
   );
   const selectionLoading =
     state.selection.loading ||
@@ -1576,9 +1290,6 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
             run={state.run}
             streaming={state.streaming}
             connection={state.connection}
-            confirmation={state.confirmation}
-            confirmationMessageId={state.confirmationMessageId}
-            draftConfirmation={state.draftConfirmation}
             runEvents={props.runEvents}
             onRetryHistory={state.actions.retryHistory}
             onDownloadAttachment={state.actions.downloadAttachment}

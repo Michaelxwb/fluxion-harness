@@ -6,11 +6,10 @@
 
 断言覆盖：
 
-- **HTTP 面完整**：列表/详情/Fire/Execution/待处理/徽标/回答/动作/下载/Draft 确认/Draft 状态
-  十一个方法逐一落在 design §3.9 的路由与动词上；查询参数只发送调用方给出的值（不补默认值）。
-- **写操作幂等**：回答/动作/Draft 确认都携带调用方持有的 `Idempotency-Key`；GET 不带。
-- **Draft 确认是独立 surface 动作**：唯一请求是 `POST /webchat/schedule-drafts/{id}/confirm`，
-  请求体只含 `draft_hash`；全量请求里没有 Run resume 通道。
+- **HTTP 面完整**：列表/详情/Fire/Execution/待处理/徽标/回答/动作/下载九个方法逐一落在
+  design §3.9 的路由与动词上；查询参数只发送调用方给出的值（不补默认值）。
+- **写操作幂等**：回答/动作都携带调用方持有的 `Idempotency-Key`；GET 不带。
+- **没有确认/恢复通道**：任务中心 client 不暴露 Draft 确认或 Run resume（确认由后续 Run 的模型工具完成）。
 - **认证/传输头只来自共享客户端**：语言、追踪、CSRF 与 CHAT 上下文由拦截器注入；service 不拼头、
   不读 Cookie。
 - **本地前置校验零 HTTP**：缺 id/哈希/幂等键/动作非法都在发请求前以稳定码失败。
@@ -45,15 +44,12 @@ SCHEDULE_ID = "22222222-2222-4222-8222-222222222222"
 EXECUTION_ID = "33333333-3333-4333-8333-333333333333"
 INTERACTION_ID = "44444444-4444-4444-8444-444444444444"
 ARTIFACT_ID = "55555555-5555-4555-8555-555555555555"
-DRAFT_ID = "66666666-6666-4666-8666-666666666666"
 AGENT_ID = "77777777-7777-4777-8777-777777777777"
 SESSION_ID = "88888888-8888-4888-8888-888888888888"
-DRAFT_HASH = "sha256:" + "a" * 64
 CHECKSUM = "sha256:" + "b" * 64
 VERSION = "v3"
 
 CLIENT_METHODS = (
-    "confirmDraft",
     "downloadArtifact",
     "getBadges",
     "getExecution",
@@ -125,10 +121,8 @@ const SCHEDULE_ID = '__SCHEDULE_ID__';
 const EXECUTION_ID = '__EXECUTION_ID__';
 const INTERACTION_ID = '__INTERACTION_ID__';
 const ARTIFACT_ID = '__ARTIFACT_ID__';
-const DRAFT_ID = '__DRAFT_ID__';
 const AGENT_ID = '__AGENT_ID__';
 const SESSION_ID = '__SESSION_ID__';
-const DRAFT_HASH = '__DRAFT_HASH__';
 const CHECKSUM = '__CHECKSUM__';
 const VERSION = '__VERSION__';
 
@@ -307,13 +301,6 @@ const humanReceipt = {
   execution_id: EXECUTION_ID,
   execution_status: 'RUNNING'
 };
-const confirmReceipt = {
-  schedule_id: SCHEDULE_ID,
-  status: 'ACTIVE',
-  revision_no: 1,
-  config_version: 1,
-  next_fire_at: '2026-11-17T01:00:00Z'
-};
 
 const controller = new AbortController();
 globalThis.__signal = controller.signal;
@@ -417,17 +404,6 @@ observations.download = {
 };
 mode = 'ok';
 
-// 11) API-31 Draft 确认：surface 路由 + 幂等键
-payload = confirmReceipt;
-observations.confirm = {
-  result: await client.confirmDraft(
-    DRAFT_ID,
-    { draft_hash: DRAFT_HASH },
-    { ...writeBase, idempotencyKey: 'idem-confirm-282' }
-  )
-};
-observations.confirm.request = observed();
-
 // 12) 本地前置校验：零 HTTP
 const beforeGuards = requests.length;
 observations.guards = {
@@ -442,13 +418,6 @@ observations.guards = {
   ),
   blankActionKey: await capture(() =>
     client.scheduleAction(SCHEDULE_ID, { action: 'resume' }, { idempotencyKey: '' })
-  ),
-  blankDraft: await capture(() => client.confirmDraft(' ', { draft_hash: DRAFT_HASH }, writeBase)),
-  blankHash: await capture(() =>
-    client.confirmDraft(DRAFT_ID, { draft_hash: '  ' }, writeBase)
-  ),
-  blankConfirmKey: await capture(() =>
-    client.confirmDraft(DRAFT_ID, { draft_hash: DRAFT_HASH }, { idempotencyKey: ' ' })
   ),
   blankArtifact: await capture(() => client.downloadArtifact(' ', VERSION, CHECKSUM)),
   blankVersion: await capture(() => client.downloadArtifact(ARTIFACT_ID, ' ', CHECKSUM)),
@@ -495,7 +464,7 @@ mode = 'network';
 mapped.network = taskCenterErrorCode(await callSchedule());
 mode = 'ok';
 mapped.unknown = taskCenterErrorCode(new Error('boom'));
-mapped.local = taskCenterErrorCode(new TaskCenterRequestError('DRAFT_HASH_REQUIRED'));
+mapped.local = taskCenterErrorCode(new TaskCenterRequestError('SCHEDULE_ID_REQUIRED'));
 observations.errors = mapped;
 
 observations.methods = Object.keys(client).sort();
@@ -541,10 +510,8 @@ def _run_harness(tmp_path: Path) -> dict[str, Any]:
         ("__EXECUTION_ID__", EXECUTION_ID),
         ("__INTERACTION_ID__", INTERACTION_ID),
         ("__ARTIFACT_ID__", ARTIFACT_ID),
-        ("__DRAFT_ID__", DRAFT_ID),
         ("__AGENT_ID__", AGENT_ID),
         ("__SESSION_ID__", SESSION_ID),
-        ("__DRAFT_HASH__", DRAFT_HASH),
         ("__CHECKSUM__", CHECKSUM),
         ("__VERSION__", VERSION),
     ):
@@ -581,7 +548,7 @@ def task_center(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 
 def test_client_surface_matches_design_3_9(task_center: dict[str, Any]) -> None:
-    """design §3.9 的方法名齐备；Draft 确认是单独的 surface 动作。"""
+    """design §3.9 的方法名齐备；没有 Draft 确认或 Run resume 通道。"""
     assert tuple(task_center["methods"]) == tuple(sorted(CLIENT_METHODS))
 
 
@@ -627,7 +594,7 @@ def test_reads_use_task_center_routes_and_only_caller_query(task_center: dict[st
     assert badges["params"] == {}
 
 
-def test_writes_carry_idempotency_and_the_draft_surface_body(task_center: dict[str, Any]) -> None:
+def test_writes_carry_idempotency(task_center: dict[str, Any]) -> None:
     respond = task_center["respond"]
     assert (respond["request"]["method"], respond["request"]["url"]) == (
         "POST",
@@ -654,14 +621,6 @@ def test_writes_carry_idempotency_and_the_draft_surface_body(task_center: dict[s
     assert cancel["body"] == {"action": "cancel", "scope": "ALL_ACTIVE"}
     assert cancel["idempotencyKey"] == "idem-cancel-282"
 
-    confirm = task_center["confirm"]["request"]
-    assert (confirm["method"], confirm["url"]) == (
-        "POST",
-        f"/webchat/schedule-drafts/{DRAFT_ID}/confirm",
-    )
-    assert confirm["body"] == {"draft_hash": DRAFT_HASH}, "确认体只绑定 draft_hash"
-    assert confirm["idempotencyKey"] == "idem-confirm-282"
-    assert task_center["confirm"]["result"]["schedule_id"] == SCHEDULE_ID
 
 
 def test_download_selects_the_named_version(task_center: dict[str, Any]) -> None:
@@ -707,9 +666,6 @@ def test_local_guards_fail_before_http(task_center: dict[str, Any]) -> None:
     assert guards["blankRespondKey"] == "IDEMPOTENCY_KEY_REQUIRED"
     assert guards["invalidAction"] == "ACTION_INVALID"
     assert guards["blankActionKey"] == "IDEMPOTENCY_KEY_REQUIRED"
-    assert guards["blankDraft"] == "DRAFT_ID_REQUIRED"
-    assert guards["blankHash"] == "DRAFT_HASH_REQUIRED"
-    assert guards["blankConfirmKey"] == "IDEMPOTENCY_KEY_REQUIRED"
     assert guards["blankArtifact"] == "ARTIFACT_ID_REQUIRED"
     assert guards["blankVersion"] == "VERSION_REQUIRED"
     assert guards["blankChecksum"] == "CHECKSUM_REQUIRED"
@@ -723,7 +679,7 @@ def test_errors_keep_stable_catalog_codes(task_center: dict[str, Any]) -> None:
     assert errors["unauthorized"] == "UNAUTHORIZED"
     assert errors["network"] == "NETWORK_ERROR"
     assert errors["unknown"] == "UNKNOWN"
-    assert errors["local"] == "DRAFT_HASH_REQUIRED"
+    assert errors["local"] == "SCHEDULE_ID_REQUIRED"
 
 
 def test_service_source_has_no_second_transport_or_resume_path() -> None:
@@ -733,8 +689,8 @@ def test_service_source_has_no_second_transport_or_resume_path() -> None:
     assert "document.cookie" not in source
     for header in TRANSPORT_HEADERS:
         assert header not in source, f"service 不得自行拼装 {header}"
-    assert "/runs/" not in source and "confirmation.required" not in source, (
-        "Draft 确认必须与 Run resume 通道分开"
+    assert "/runs/" not in source and "confirmation.required" not in source
+    assert "schedule-drafts" not in source and "confirmDraft" not in source, (
+        "确认由后续 Run 的模型工具完成，client 不再有确认通道"
     )
-    assert "/webchat/schedule-drafts/" in source
     assert "/webchat/task-center" in source

@@ -175,16 +175,6 @@ function ComposerPhaseNote(props: { phase: PendingSendPhase }) {
   );
 }
 
-/** 有效待答卡片存在时：输入区只保留草稿与停止，提示用户去卡片回答。 */
-function ComposerCardNote() {
-  const { t } = useTranslation();
-  return (
-    <p className="chat-composer-card-note" data-testid="chat-composer-card-note">
-      {t('chat.composer.answerPending')}
-    </p>
-  );
-}
-
 /** 输入侧预检失败：就地提示（与发送失败分开呈现）。 */
 function ComposerInputError(props: { code: string }) {
   const { t } = useTranslation();
@@ -260,7 +250,7 @@ interface ComposerActionsProps {
 /** 动作行：文件选择 + 在途取消 + 发送/停止/重试主操作（发送与停止共用同一图标位）。 */
 function ComposerActions(props: ComposerActionsProps) {
   const { t } = useTranslation();
-  // 卡片回答走 /resume；普通输入区在有活跃 Run 时只保留草稿与停止。
+  // 普通输入区在活跃 Run 里只保留草稿与停止；等待输入时由页面把发送设为主操作。
   const stopPrimary = props.runActive;
   const handleFiles = (event: ChangeEvent<HTMLInputElement>): void => {
     const selected = event.target.files;
@@ -356,7 +346,6 @@ function ComposerTextArea(props: ComposerTextAreaProps) {
 interface ComposerNoticesProps {
   phase: PendingSendPhase;
   policy: ComposerAttachmentPolicy | null;
-  cardPending: boolean;
   inputErrorCode: string | null;
   errorCode: string | null;
   outcomeUnknown: boolean;
@@ -368,7 +357,6 @@ function ComposerNotices(props: ComposerNoticesProps) {
   return (
     <>
       {props.policy === null ? null : <ComposerHints policy={props.policy} />}
-      {props.cardPending ? <ComposerCardNote /> : null}
       <ComposerPhaseNote phase={props.phase} />
       {props.inputErrorCode === null ? null : (
         <ComposerInputError code={props.inputErrorCode} />
@@ -447,10 +435,8 @@ export interface ChatComposerProps {
   outcomeUnknown: boolean;
   /** 输入冻结：在途发送或已提交待重试。 */
   inputFrozen: boolean;
-  /** 有活跃 Run 时主操作切换为停止；等待输入由确认卡片回答，普通输入只保留草稿。 */
+  /** 有活跃 Run 时主操作切换为停止；等待输入时页面传 false，发送恢复可用。 */
   runActive: boolean;
-  /** 存在**有效**待答卡片：拦住上传与发送；过期卡片由调用方传 false，恢复普通输入。 */
-  cardPending: boolean;
   stopDisabled: boolean;
   /** 停止确认/停止中/失败提示；由页面持有的停止状态机投影。 */
   stopNotice?: ReactNode;
@@ -478,7 +464,7 @@ export function ChatComposer(props: ChatComposerProps) {
       : acceptedExtensions(props.attachmentPolicy.upload_formats).join(',');
   const flags = composerFlags(props);
   const handleKeyDown = composerKeyHandler(flags);
-  const attachmentsDisabled = flags.inputDisabled || props.cardPending;
+  const attachmentsDisabled = flags.inputDisabled;
   const handlePaste = (event: ClipboardEvent<HTMLElement>): void => {
     if (attachmentsDisabled) return;
     const files = clipboardFiles(event.clipboardData);
@@ -529,7 +515,6 @@ export function ChatComposer(props: ChatComposerProps) {
       <ComposerNotices
         phase={props.phase}
         policy={props.attachmentPolicy}
-        cardPending={props.cardPending}
         inputErrorCode={props.inputErrorCode}
         errorCode={props.errorCode}
         outcomeUnknown={props.outcomeUnknown}

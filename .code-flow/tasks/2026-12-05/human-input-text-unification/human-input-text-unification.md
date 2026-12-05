@@ -294,12 +294,12 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
   - draft-text-confirm PASS exit=0
 ## TASK-005: Console 完成消息渲染与等待输入发送
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: human-input-text-unification.frontend.design.md#42-流事件处理, human-input-text-unification.frontend.design.md#43-消息合并, human-input-text-unification.frontend.design.md#7-代码落点, human-input-text-unification.prd.md#FEAT-01, human-input-text-unification.prd.md#FEAT-05
 - **Scenarios**: S-10, S-14, S-03
 - **Spec-Refs**: frontend/harness-frontend, i18n/harness-i18n, im/harness-im, test/harness-test
-- **Paths**: apps/console-platform/frontend/src/api/stream.ts, apps/console-platform/frontend/src/modules/webchat/runState.ts, apps/console-platform/frontend/src/modules/webchat/ChatPage.tsx, apps/console-platform/frontend/src/modules/webchat/types.ts, apps/console-platform/frontend/src/modules/webchat/components/ChatComposer.tsx, apps/console-platform/frontend/src/modules/webchat/components/MessageThread.tsx, apps/console-platform/frontend/src/modules/webchat/components/ConfirmationCard.tsx, apps/console-platform/frontend/src/modules/webchat/components/DraftCard.tsx, apps/console-platform/frontend/src/modules/webchat/components/RunActions.tsx, apps/console-platform/frontend/src/modules/webchat/services/webchatApi.ts, apps/console-platform/frontend/src/modules/webchat/task-center/ScheduleDetailPanel.tsx, apps/console-platform/frontend/src/modules/webchat/webchat.css, apps/console-platform/frontend/src/locales/**, .code-flow/specs/frontend/harness-frontend.md, tests/frontend/test_capacity_webchat_reply_stream_state.py, tests/frontend/test_capacity_webchat_chat_route.py, tests/frontend/test_capacity_webchat_composer_uploads.py, tests/frontend/test_capacity_webchat_message_history_ui.py, tests/frontend/test_scheduled_v2_draft_card.py, tests/frontend/test_scheduled_v2_webchat_client.py
+- **Paths**: apps/console-platform/frontend/src/api/stream.ts, apps/console-platform/frontend/src/modules/webchat/runState.ts, apps/console-platform/frontend/src/modules/webchat/ChatPage.tsx, apps/console-platform/frontend/src/modules/webchat/types.ts, apps/console-platform/frontend/src/modules/webchat/components/ChatComposer.tsx, apps/console-platform/frontend/src/modules/webchat/components/MessageThread.tsx, apps/console-platform/frontend/src/modules/webchat/components/ConfirmationCard.tsx, apps/console-platform/frontend/src/modules/webchat/components/DraftCard.tsx, apps/console-platform/frontend/src/modules/webchat/components/RunActions.tsx, apps/console-platform/frontend/src/modules/webchat/services/webchatApi.ts, apps/console-platform/frontend/src/modules/webchat/task-center/ScheduleDetailPanel.tsx, apps/console-platform/frontend/src/modules/webchat/task-center/budget.ts, apps/console-platform/frontend/src/modules/webchat/webchat.css, apps/console-platform/frontend/src/locales/**, .code-flow/specs/frontend/harness-frontend.md, tests/frontend/test_capacity_webchat_reply_stream_state.py, tests/frontend/test_capacity_webchat_chat_route.py, tests/frontend/test_capacity_webchat_composer_uploads.py, tests/frontend/test_capacity_webchat_message_history_ui.py, tests/frontend/test_webchat_completed_message.py, tests/frontend/test_scheduled_v2_webchat_client.py
 - **E2E**:
 - **Skip-Tests**: false
 - **Skip-Reason**:
@@ -310,7 +310,7 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
 [
   {
     "id": "webchat-completed-message-ui",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/frontend/test_capacity_webchat_reply_stream_state.py", "tests/frontend/test_capacity_webchat_chat_route.py", "tests/frontend/test_capacity_webchat_composer_uploads.py", "tests/frontend/test_capacity_webchat_message_history_ui.py", "tests/frontend/test_scheduled_v2_draft_card.py", "tests/frontend/test_scheduled_v2_webchat_client.py"],
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/frontend/test_capacity_webchat_reply_stream_state.py", "tests/frontend/test_capacity_webchat_chat_route.py", "tests/frontend/test_capacity_webchat_composer_uploads.py", "tests/frontend/test_capacity_webchat_message_history_ui.py", "tests/frontend/test_webchat_completed_message.py", "tests/frontend/test_scheduled_v2_webchat_client.py"],
     "timeout": 420,
     "parallel": true
   },
@@ -337,13 +337,13 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
 
 ### Checklist
 
-- [ ] `message.completed` 解析、`resetReply` 与非法载荷失败
-- [ ] 完成消息按 `(run_id, seq)` 去重，与历史合并后只出现一次；合并结果 `useMemo`、题干到达即撤思考占位、切会话清空
-- [ ] 回答从新气泡开始，不与题干粘连
-- [ ] `WAITING_INPUT` 可发送，发送为主操作，无卡片拦截
-- [ ] `ConfirmationCard`/`DraftCard`/确认控制器/`cardPending`/`resumeRun`/相关类型样式删除
-- [ ] `budgetEntries` 移出待删模块，任务中心不受影响
-- [ ] 前端契约测试与 `npm run typecheck` 通过
+- [x] `message.completed` 解析、`resetReply` 与非法载荷失败
+- [x] 完成消息按 `(run_id, seq)` 去重，与历史合并后只出现一次；合并结果 `useMemo`、题干到达即撤思考占位、切会话清空
+- [x] 回答从新气泡开始，不与题干粘连
+- [x] `WAITING_INPUT` 可发送，发送为主操作，无卡片拦截
+- [x] `ConfirmationCard`/`DraftCard`/确认控制器/`cardPending`/`resumeRun`/相关类型样式删除
+- [x] `budgetEntries` 移出待删模块，任务中心不受影响
+- [x] 前端契约测试与 `npm run typecheck` 通过
 
 ### Spec Delta
 
@@ -371,11 +371,14 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
 ### Log
 
 - [2026-12-05] created
+- [2026-12-05T13:58:57.037Z] started tests=6fa99fd2b190
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-05T13:59:38.875Z PASS commands=2/2 executed=2 deduped=0 elapsed=40449ms tests=6fa99fd2b190 head=321695f68640 dirty=1
+  - webchat-completed-message-ui PASS exit=0
+  - webchat-typecheck PASS exit=0
 ## TASK-006: 删除卡片与 resume 公共协议
 
 - **Status**: draft

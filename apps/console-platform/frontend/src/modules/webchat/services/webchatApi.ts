@@ -33,8 +33,6 @@ import type {
   WebchatPageQuery,
   WebchatRequestErrorCode,
   WebchatRequestOptions,
-  WebchatResumeInput,
-  WebchatResumeReceipt,
   WebchatRunCancelResult,
   WebchatSessionInfo,
   WebchatSubmitInput,
@@ -328,47 +326,6 @@ export async function cancelRun(
   );
 }
 
-/** API-08 恢复体的精确形状（与 `muad_contracts.webchat.WebchatResumeRequest` 一致）。 */
-interface WebchatResumeBody {
-  submission_id: string;
-  source_event_id: string;
-  message_id: string;
-  answer_kind: 'TEXT' | 'SELECTION';
-  selection?: string;
-  option_ids?: string[];
-  custom_text?: string | null;
-}
-
-function resumeBody(input: WebchatResumeInput): WebchatResumeBody {
-  return {
-    submission_id: requireText(input.submission_id, 'SUBMISSION_REQUIRED'),
-    source_event_id: requireText(input.source_event_id, 'SOURCE_EVENT_REQUIRED'),
-    message_id: requireText(input.message_id, 'MESSAGE_ID_REQUIRED'),
-    answer_kind: input.answer_kind,
-    ...(input.answer_kind === 'TEXT'
-      ? { selection: requireText(input.selection ?? '', 'SELECTION_REQUIRED') }
-      : {
-          option_ids: input.option_ids ?? [],
-          custom_text: input.custom_text ?? null
-        })
-  };
-}
-
-/** API-08：显式绑定 WAITING_INPUT 的原 Run/submission/source 恢复；不自动互换 Cookie。 */
-export async function resumeRun(
-  runId: string,
-  input: WebchatResumeInput,
-  options: WebchatRequestOptions = {}
-): Promise<WebchatResumeReceipt> {
-  return unwrap(
-    await api.post<ApiResponse<WebchatResumeReceipt>>(
-      `${WEBCHAT_BASE}/runs/${requireText(runId, 'RUN_REQUIRED')}/resume`,
-      resumeBody(input),
-      { signal: options.signal }
-    )
-  );
-}
-
 /** API-10：multipart 流式上传；只带真实文件，不带自报归属。 */
 export async function uploadAttachment(
   entryId: string,
@@ -454,7 +411,6 @@ export function createWebchatClient(): WebchatClient {
     deleteConversation,
     submit: submitMessage,
     cancel: cancelRun,
-    resume: resumeRun,
     history: listMessages,
     upload: uploadAttachment,
     download: downloadArtifact,

@@ -25,8 +25,6 @@ import type {
   PendingPage,
   ScheduleActionInput,
   ScheduleDetail,
-  ScheduleDraftConfirmInput,
-  ScheduleDraftConfirmReceipt,
   ScheduleListPage,
   TaskCenterAgentQuery,
   TaskCenterBadges,
@@ -280,25 +278,6 @@ export async function downloadArtifact(
   return response.data;
 }
 
-/** API-31 → API-27：surface 侧的用户确认；`Idempotency-Key` 同时是一次用户动作的稳定引用。 */
-export async function confirmScheduleDraft(
-  draftId: string,
-  input: ScheduleDraftConfirmInput,
-  options: WebchatWriteOptions
-): Promise<ScheduleDraftConfirmReceipt> {
-  const body: ScheduleDraftConfirmInput = {
-    draft_hash: requireText(input.draft_hash, 'DRAFT_HASH_REQUIRED')
-  };
-  if (input.name !== undefined) body.name = requireText(input.name, 'DRAFT_NAME_INVALID');
-  return unwrap(
-    await api.post<ApiResponse<ScheduleDraftConfirmReceipt>>(
-      `/webchat/schedule-drafts/${requireText(draftId, 'DRAFT_ID_REQUIRED')}/confirm`,
-      body,
-      { headers: { 'Idempotency-Key': requireKey(options) }, signal: options.signal }
-    )
-  );
-}
-
 /** 构造任务中心 typed 客户端；页面只消费这个端口，不自行拼请求。 */
 export function createTaskCenterClient(): TaskCenterClient {
   return {
@@ -311,7 +290,6 @@ export function createTaskCenterClient(): TaskCenterClient {
     getBadges,
     respondHuman,
     scheduleAction,
-    downloadArtifact,
-    confirmDraft: confirmScheduleDraft
+    downloadArtifact
   };
 }

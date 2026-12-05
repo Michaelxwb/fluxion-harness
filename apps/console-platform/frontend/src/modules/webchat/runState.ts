@@ -37,11 +37,9 @@ import type {
   RunStatus,
   WebchatAttachment,
   WebchatClientConfig,
-  WebchatConfirmation,
   WebchatConversationDetail,
   WebchatExecutionStatus,
-  WebchatHistoryMessage,
-  WebchatScheduleDraftReady
+  WebchatHistoryMessage
 } from './types';
 
 /** 本地稳定码：目标非法/暂存上界非法时显式失败（不构造无归属的订阅）。 */
@@ -98,10 +96,9 @@ export interface ActiveRunState {
   submissionId: string | null;
   status: RunStatus;
   executionStatus: WebchatExecutionStatus | null;
-  confirmation: WebchatConfirmation | null;
   attachments: WebchatAttachment[];
-  /** 本 Run 已发布的 Draft 确认卡片（`schedule.draft.ready`，按 draft_id 去重）。 */
-  drafts: WebchatScheduleDraftReady[];
+  /** 本 Run 已完成、但可能还没进入历史页的助手消息（`message.completed`，按 run+seq 去重）。 */
+  completedMessages: WebchatHistoryMessage[];
   /** 已应用水位：只在事件应用成功后单调推进（checkpoint 不推进）。 */
   lastAppliedSeq: number;
   replyGeneration: number | null;
@@ -133,8 +130,6 @@ export interface StreamingReplyProps {
   replySeq: number | null;
   /** 本 Run 已发布的附件（实时卡片）：与历史读取同一份发布事实。 */
   attachments: WebchatAttachment[];
-  /** 本 Run 已发布的定时任务 Draft 卡片（持久事件；刷新后历史里同一份事实还在）。 */
-  drafts: WebchatScheduleDraftReady[];
   phase: RunReplyPhase;
   queuedAt: string | null;
   queueReason: string | null;
@@ -148,11 +143,8 @@ export interface RunSubscriptionTarget {
   conversationId: string;
   runId: string;
   submissionId: string | null;
-  /** 详情快照的持久水位；用于判断它是否已经覆盖流上已应用的 confirmation。 */
-  detailSeq: number;
   status: RunStatus;
   executionStatus: WebchatExecutionStatus | null;
-  confirmation: WebchatConfirmation | null;
 }
 
 export interface RunEventsSnapshot {
@@ -225,9 +217,8 @@ type AppliedUpdate = Extract<
       | 'tool'
       | 'terminal'
       | 'error'
-      | 'confirmation'
       | 'artifact'
-      | 'schedule-draft';
+      | 'completed-message';
   }
 >;
 
@@ -263,7 +254,6 @@ export function streamingReply(
     text: run.text,
     replySeq: run.replySeq,
     attachments: run.attachments,
-    drafts: run.drafts,
     phase: replyPhase(run.status, status),
     queuedAt: status === null ? null : status.queued_at,
     queueReason: status === null ? null : status.reason,
@@ -307,10 +297,8 @@ export function visibleRunTarget(selection: {
     conversationId,
     runId: active.id,
     submissionId: null,
-    detailSeq: conversation.last_seq,
     status: active.status,
-    executionStatus: active.execution_status,
-    confirmation: active.confirmation
+    executionStatus: active.execution_status
   };
 }
 
@@ -339,9 +327,8 @@ function initialRunState(target: RunSubscriptionTarget): ActiveRunState {
     submissionId: target.submissionId,
     status: target.status,
     executionStatus: target.executionStatus,
-    confirmation: target.confirmation,
     attachments: [],
-    drafts: [],
+    completedMessages: [],
     lastAppliedSeq: 0,
     replyGeneration: null,
     replySeq: null,
@@ -364,11 +351,45 @@ function refreshRunFacts(run: ActiveRunState, target: RunSubscriptionTarget): vo
   if (run.lastAppliedSeq === 0 && target.executionStatus !== null) {
     run.executionStatus = target.executionStatus;
   }
-  // API-15 详情带自己的持久水位：水位覆盖流上已应用的事实（包括权威 null / 下一题）时，
-  // 必须用它替换旧卡；更旧的详情（如选取会话瞬间的快照）不能擦掉流里刚落地的确认。
-  if (run.lastAppliedSeq === 0 || target.detailSeq >= run.lastAppliedSeq) {
-    run.confirmation = target.confirmation;
+}
+
+/**
+ * 历史页与流内完成消息合并：按 `(run_id, seq)` 去重，历史条目优先；两段都已按 seq 有序，
+ * 用双指针合并（不排序、不重建对象）。历史刷新后同一消息只出现一次。
+ */
+export function mergeMessages(
+  history: readonly WebchatHistoryMessage[],
+  completed: readonly WebchatHistoryMessage[]
+): WebchatHistoryMessage[] {
+  if (completed.length === 0) return history as WebchatHistoryMessage[];
+  const seen = new Set(history.map((item) => `${item.run_id}:${item.seq}`));
+  const extra: WebchatHistoryMessage[] = [];
+  for (const item of completed) {
+    const key = `${item.run_id}:${item.seq}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extra.push(item);
   }
+  if (extra.length === 0) return history as WebchatHistoryMessage[];
+  const merged: WebchatHistoryMessage[] = [];
+  let left = 0;
+  let right = 0;
+  while (left < history.length && right < extra.length) {
+    merged.push(history[left].seq <= extra[right].seq ? history[left++] : extra[right++]);
+  }
+  while (left < history.length) merged.push(history[left++]);
+  while (right < extra.length) merged.push(extra[right++]);
+  return merged;
+}
+
+/** 完成消息按 `(run_id, seq)` 去重：重连/重放不重复追加同一条消息。 */
+export function mergeCompletedMessages(
+  existing: readonly WebchatHistoryMessage[],
+  incoming: WebchatHistoryMessage
+): WebchatHistoryMessage[] {
+  const key = `${incoming.run_id}:${incoming.seq}`;
+  const found = existing.some((item) => `${item.run_id}:${item.seq}` === key);
+  return found ? [...existing] : [...existing, incoming];
 }
 
 /** 附件按 `artifact_id` 身份合并（重复事件不重复累计，新版本覆盖旧版本）。 */
@@ -388,22 +409,10 @@ export function attachmentVersionKey(attachment: WebchatAttachment): string {
   return `${attachment.artifact_id}:${attachment.checksum}`;
 }
 
-/** Draft 卡片按 `draft_id` 身份合并（同一 Draft 的重试重放不重复长出第二张卡）。 */
-function mergeDrafts(
-  existing: readonly WebchatScheduleDraftReady[],
-  incoming: WebchatScheduleDraftReady
-): WebchatScheduleDraftReady[] {
-  const byId = new Map<string, WebchatScheduleDraftReady>();
-  for (const draft of existing) byId.set(draft.draft_id, draft);
-  byId.set(incoming.draft_id, incoming);
-  return [...byId.values()];
-}
-
 /** 阶段事件：持久阶段同时驱动业务状态（等待输入与终态才改变状态，排队不假装执行）。 */
 function applyStage(run: ActiveRunState, status: WebchatExecutionStatus): void {
   run.executionStatus = status;
   if (TERMINAL_STAGES.has(status.stage)) run.tool = null;
-  if (status.stage !== 'WAITING_INPUT') run.confirmation = null; // 确认只在等待输入阶段有效
   if (TERMINAL_STAGES.has(status.stage)) run.status = status.stage as RunStatus;
   else if (status.stage === 'WAITING_INPUT' || status.stage === 'WAITING_TOOL') {
     run.status = status.stage;
@@ -575,17 +584,19 @@ function applyApplied(
     run.tool = null;
   } else if (update.kind === 'error') {
     run.status = 'FAILED';
-    run.confirmation = null;
     run.tool = null;
     run.errorCode = update.code;
     run.retryable = update.retryable;
     run.hasReply = update.hasReply;
-  } else if (update.kind === 'confirmation') {
-    run.confirmation = update.data;
   } else if (update.kind === 'artifact') {
     run.attachments = mergeAttachments(run.attachments, update.data);
   } else {
-    run.drafts = mergeDrafts(run.drafts, update.data);
+    run.completedMessages = mergeCompletedMessages(run.completedMessages, update.data);
+    if (update.resetReply) {
+      run.text = '';
+      run.replyGeneration = null;
+      run.replySeq = null;
+    }
   }
   noteApplied(runtime, sub, run, update.seq);
 }
@@ -640,7 +651,6 @@ function applyStop(runtime: RunEventsRuntime, generation: number, stop: WebchatR
         // run.error 是持久终态：即使错误帧没进入 onUpdate（连接在帧后立即结束），
         // 停止原因也必须把 Run 收敛为 FAILED，不能让它停在 RUNNING。
         run.status = 'FAILED';
-        run.confirmation = null;
         run.errorCode = stop.code;
         run.retryable = stop.retryable;
       }
