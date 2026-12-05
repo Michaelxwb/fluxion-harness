@@ -149,14 +149,12 @@ class InboundStreamConsumer:
             event = InboundEvent.model_validate_json(fields.get("event", ""))
         except Exception as exc:  # noqa: BLE001 - 坏载荷必须进 dead letter
             await self._dead_letter(stream, entry_id, fields, f"BAD_PAYLOAD: {type(exc).__name__}")
-            await self._ack(stream, entry_id)
             _count("bad_payload")
             return
         try:
             adapter = self._registry.get(event.channel)
         except UnknownChannelAdapterError:
             await self._dead_letter(stream, entry_id, fields, f"UNKNOWN_CHANNEL: {event.channel}")
-            await self._ack(stream, entry_id)
             _count("unknown_channel")
             return
         try:
@@ -177,9 +175,12 @@ class InboundStreamConsumer:
             _count("handle_failed")
             if attempts >= MAX_ATTEMPTS:
                 await self._dead_letter(stream, entry_id, fields, f"HANDLE_FAILED: {type(exc).__name__}")
-                await self._ack(stream, entry_id)
             return
-        if not accepted:
+        if accepted is None:
+            # 重投用于确认占位/补回执，不能耗尽业务受理重试预算。
+            _count("admission_pending")
+            return
+        if accepted is False:
             # 依赖暂不可用/入口明确拒绝：handle 已释放去重占位并给用户反馈；不能 ACK，
             # 让 XAUTOCLAIM 在空闲窗口后重试（否则消息永久丢失，E-19 重启窗口实测）。
             attempts = await self._bump_attempts(entry_id)
@@ -192,7 +193,6 @@ class InboundStreamConsumer:
             _count("not_accepted")
             if attempts >= MAX_ATTEMPTS:
                 await self._dead_letter(stream, entry_id, fields, "NOT_ACCEPTED")
-                await self._ack(stream, entry_id)
             return
         await self._ack(stream, entry_id)
 
@@ -248,6 +248,8 @@ class InboundStreamConsumer:
             )
         except (redis.RedisError, RedisClusterException) as exc:
             logger.error("inbound_dead_letter_failed entry=%s error=%s", entry_id, type(exc).__name__)
+            return
+        await self._ack(stream, entry_id)
 
     async def _trim_due(self) -> None:
         """按时间窗口裁剪已投递历史；不越过 last-delivered-id 与最早 pending。"""

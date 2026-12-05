@@ -80,6 +80,7 @@ def confirmation_view(
     return WebchatConfirmation(
         submission_id=proposal.submission_id,
         source_event_id=proposal.evidence.source_event_id,
+        kind="MEMORY",
         prompt=_webchat_prompt(prompt, proposal_id),
         options=[
             WebchatConfirmationOption(
@@ -122,6 +123,7 @@ def prepare_confirmation(
     text: str,
     *,
     confirmation: ConfirmationBinding | None = None,
+    now: datetime | None = None,
 ) -> PendingConfirmation | None:
     """`interrupts` 是该 Run 的全部中断：终态提议的确认必须被拒，不得静默降级为普通消息。
 
@@ -132,7 +134,9 @@ def prepare_confirmation(
     pending = [
         row
         for row in interrupts
-        if row.interrupt_type == "MEMORY_CONFIRMATION" and row.status == "WAITING"
+        if row.interrupt_type == "MEMORY_CONFIRMATION"
+        and row.status == "WAITING"
+        and (now is None or row.expires_at is None or row.expires_at > now)
     ]
     stripped = text.strip()
     match = _ANSWER.fullmatch(stripped)
@@ -145,6 +149,25 @@ def prepare_confirmation(
             if row.interrupt_type == "MEMORY_CONFIRMATION" and row.id == reference
         ]
         if revoked:
+            row = revoked[0]
+            if (
+                match is not None
+                and row.status == "WAITING"
+                and now is not None
+                and row.expires_at is not None
+                and row.expires_at <= now
+            ):
+                # 明确点名一条已过期候选：消费它，让 `_confirm` 按提议期限判 STALE；
+                # 不能把这次点名降级成普通消息（模型会替一次"确认"生成反向事实）。
+                return PendingConfirmation(
+                    row,
+                    MemoryConfirmationInput(
+                        proposal_id=row.id,
+                        action=(
+                            "CONFIRM" if match.group(1) == CONFIRM_VERB else "REJECT"
+                        ),
+                    ),
+                )
             observe("memory_confirmation_total", labels={"outcome": "EXPIRED"})
             raise AppError(ErrorCode.MEMORY_CONFIRMATION_EXPIRED)
         if confirmation is not None:

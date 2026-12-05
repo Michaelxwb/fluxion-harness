@@ -2,15 +2,15 @@
  * 原 Run 待确认卡片（design frontend §3.3 `ConfirmationCard`、§3.4 组件接口契约、§3.6 UI 状态确认、
  * §3.7 样式方案、§3.8 可访问性；TASK-083）。
  *
- * WAITING_INPUT 的**原 Run 确认交互**：完整展示服务端投影的候选（prompt/选项/有效期）与身份
- * （run/submission/source），用户显式选择候选后经 API-08 `resume` 提交——恢复请求只绑定服务端权威的
- * `submission_id`/`source_event_id`，`selection` 就是被选择的候选值逐字（不重新编号、不自行解释授权）。
+ * WAITING_INPUT 的**原 Run 确认交互**：完整展示服务端投影的候选（kind/prompt/选项/有效期）与身份
+ * （run/submission/source），用户显式选择候选后经 API-08 `resume` 提交。MEMORY 卡片提交服务端动词命令
+ * （TEXT）；HUMAN_INPUT 卡片提交结构化 `option_ids`/`custom_text`，不再从文本反推候选。
  *
  * 1. **不自动消费**：`createConfirmationController` 创建与组件渲染都不发请求；`confirm` 是唯一提交入口
  *    （必须由用户显式选择候选），在途单飞（提交中不得重复提交），组件渲染只读 typed props。
- * 2. **只认服务端权威候选**：`confirmationResumeInput` 校验 selection 必须是 `confirmation.options` 里的
- *    真实值（否则 `CONFIRMATION_SELECTION_INVALID`，零 HTTP），submission/source 只从确认投影取；缺
- *    Run/消息号/已过期都在发请求前显式失败（服务端仍是权威，本地判定只做提前反馈）。
+ * 2. **只认服务端权威候选**：`confirmationResumeInput` 校验结构化的选项/自定义原文必须来自
+ *    `confirmation.options` 与 `allow_custom` 声明（否则 `CONFIRMATION_SELECTION_INVALID`，零 HTTP）；
+ *    submission/source 只从确认投影取；缺 Run/消息号/已过期都在发请求前显式失败。
  * 3. **失败分型**：终态失败（过期/无效/已消费/无权限）不给重试动作；可重试失败（网络/忙碌）显式重试且
  *    **沿用同一身份**（同一 Run/submission/source/selection/message_id，不换号）。
  * 4. **忙碌不改投**：确认交互没有任何新建会话能力（端口只有 `resume`），本层不创建新会话、不自动重发；
@@ -60,6 +60,10 @@ export const CONFIRMATION_ERROR_KEYS: Record<string, string> = {
   MEMORY_CONFIRMATION_EXPIRED: 'chat.run.confirm.error.expired',
   MEMORY_CONFIRMATION_INVALID: 'chat.run.confirm.error.invalid',
   MEMORY_CONFIRMATION_PENDING: 'chat.run.confirm.error.pending',
+  HUMAN_INPUT_CLOSED: 'chat.run.confirm.error.expired',
+  HUMAN_INPUT_INVALID: 'chat.run.confirm.error.invalid',
+  HUMAN_INPUT_SCHEMA_INVALID: 'chat.run.confirm.error.invalid',
+  EXECUTION_NOT_RESUMABLE: 'chat.run.confirm.error.unavailable',
   RUN_BUSY: 'chat.run.confirm.error.busy',
   COMMON_NOT_FOUND: 'chat.run.confirm.error.unavailable',
   FORBIDDEN: 'chat.run.confirm.error.forbidden',
@@ -78,6 +82,10 @@ const FINAL_CONFIRMATION_FAILURES: ReadonlySet<string> = new Set<string>([
   'CONFIRMATION_SELECTION_INVALID',
   'MEMORY_CONFIRMATION_EXPIRED',
   'MEMORY_CONFIRMATION_INVALID',
+  'HUMAN_INPUT_CLOSED',
+  'HUMAN_INPUT_INVALID',
+  'HUMAN_INPUT_SCHEMA_INVALID',
+  'EXECUTION_NOT_RESUMABLE',
   'COMMON_NOT_FOUND',
   'FORBIDDEN',
   'UNAUTHORIZED'
@@ -94,35 +102,74 @@ export function confirmationExpired(expiresAt: string, nowMs: number): boolean {
   return Number.isFinite(deadline) && deadline <= nowMs;
 }
 
+export interface ConfirmationAnswerInput {
+  /** 展示文本 / 记忆确认的服务端动词命令；普通 ask_user 的选项与自定义原文在下面分开。 */
+  selection: string;
+  messageId: string;
+  optionIds?: readonly string[];
+  customText?: string | null;
+}
+
+/** 记忆卡片用服务端动词命令；普通卡片只认显式 optionIds/customText，不再反推文本。 */
+function selectedAnswer(confirmation: WebchatConfirmation, input: ConfirmationAnswerInput) {
+  if (confirmation.kind === 'MEMORY') {
+    const isOption = (value: string) =>
+      confirmation.options.some((option) => option.value === value);
+    if (!isOption(input.selection)) throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
+    return { optionIds: [] as string[], customText: null as string | null };
+  }
+  return {
+    optionIds: [...(input.optionIds ?? [])],
+    customText: input.customText?.trim() ? input.customText.trim() : null
+  };
+}
+
 /**
  * 恢复请求体：submission/source 只取服务端权威确认。
- * selection 默认必须是真实候选值；仅当 `allow_custom` 为真时额外接受非空的自由输入文本。
+ * MEMORY 走服务端动词命令；HUMAN_INPUT 把选项 id 与自定义原文分开，不再让运行时猜。
  */
 export function confirmationResumeInput(
   confirmation: WebchatConfirmation,
-  input: { selection: string; messageId: string }
+  input: ConfirmationAnswerInput
 ): WebchatResumeInput {
-  const isOption = (value: string) => confirmation.options.some((option) => option.value === value);
-  const valid = confirmation.multi_select
-    ? (() => {
-        const tokens = input.selection.split('\n').map((t) => t.trim()).filter(Boolean);
-        return (
-          tokens.length > 0 &&
-          tokens.every((token) => isOption(token) || confirmation.allow_custom)
-        );
-      })()
-    : confirmation.options.some((option) => option.value === input.selection) ||
-      Boolean(confirmation.allow_custom && input.selection.trim() !== '');
-  if (!valid) {
-    throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
-  }
   const messageId = input.messageId.trim();
   if (messageId === '') throw new ConfirmationError('CONFIRMATION_MESSAGE_ID_REQUIRED');
+  const selected = selectedAnswer(confirmation, input);
+  if (confirmation.kind === 'MEMORY') {
+    return {
+      submission_id: confirmation.submission_id,
+      source_event_id: confirmation.source_event_id,
+      message_id: messageId,
+      answer_kind: 'TEXT',
+      selection: input.selection
+    };
+  }
+  const available = new Set(confirmation.options.map((option) => option.value));
+  if (selected.optionIds.some((value) => !available.has(value))) {
+    throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
+  }
+  if (new Set(selected.optionIds).size !== selected.optionIds.length) {
+    throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
+  }
+  if (selected.customText !== null && !confirmation.allow_custom) {
+    throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
+  }
+  if (selected.optionIds.length === 0 && selected.customText === null) {
+    throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
+  }
+  if (!confirmation.multi_select && selected.optionIds.length > 1) {
+    throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
+  }
+  if (!confirmation.multi_select && selected.optionIds.length > 0 && selected.customText !== null) {
+    throw new ConfirmationError('CONFIRMATION_SELECTION_INVALID');
+  }
   return {
     submission_id: confirmation.submission_id,
     source_event_id: confirmation.source_event_id,
     message_id: messageId,
-    selection: input.selection
+    answer_kind: 'SELECTION',
+    option_ids: selected.optionIds,
+    custom_text: selected.customText
   };
 }
 
@@ -151,7 +198,7 @@ export interface ConfirmationController {
   confirm(
     runId: string,
     confirmation: WebchatConfirmation,
-    input: { selection: string; messageId: string }
+    input: ConfirmationAnswerInput
   ): void;
   /** 可重试失败的显式重试：沿用同一身份（不换号、不改投）。 */
   retry(): void;
@@ -206,7 +253,7 @@ type BoundResumeInput =
 
 function boundResumeInput(
   confirmation: WebchatConfirmation,
-  input: { selection: string; messageId: string }
+  input: ConfirmationAnswerInput
 ): BoundResumeInput {
   try {
     return { code: null, input: confirmationResumeInput(confirmation, input) };
@@ -261,7 +308,7 @@ function confirm(
   runtime: ConfirmationRuntime,
   runId: string,
   confirmation: WebchatConfirmation,
-  input: { selection: string; messageId: string }
+  input: ConfirmationAnswerInput
 ): void {
   if (runtime.state.phase === 'SUBMITTING') return;
   const target = runId.trim();
@@ -339,7 +386,7 @@ export interface ConfirmationCardProps {
   selectedValues?: readonly string[];
   /** 自定义输入文本（受控，状态由调用方持有）。 */
   customText?: string;
-  onConfirm(input: { selection: string; messageId: string }): void;
+  onConfirm(input: ConfirmationAnswerInput): void;
   /** 多选切换（调用方更新 `selectedValues`）。 */
   onToggleOption?(value: string): void;
   /** 自定义输入变更（调用方更新 `customText`）。 */
@@ -353,7 +400,7 @@ interface ConfirmationOptionListProps {
   multiSelect: boolean;
   /** 多选已勾选的候选 value（状态由调用方持有，组件只作受控展示）。 */
   selectedValues: readonly string[];
-  onConfirm(input: { selection: string; messageId: string }): void;
+  onConfirm(input: ConfirmationAnswerInput): void;
   onToggleOption(value: string): void;
 }
 
@@ -376,7 +423,14 @@ function ConfirmationOptionList(props: ConfirmationOptionListProps) {
               className="chat-confirmation-choose"
               data-testid="chat-confirmation-choose"
               disabled={props.locked}
-              onClick={() => props.onConfirm({ selection: option.value, messageId: props.messageId })}
+              onClick={() =>
+                props.onConfirm({
+                  selection: option.value,
+                  optionIds: [option.value],
+                  customText: null,
+                  messageId: props.messageId
+                })
+              }
             >
               {option.label}
             </Button>
@@ -420,7 +474,14 @@ function ConfirmationOptionList(props: ConfirmationOptionListProps) {
         className="chat-confirmation-submit"
         data-testid="chat-confirmation-submit"
         disabled={props.locked || chosen.length === 0}
-        onClick={() => props.onConfirm({ selection: chosen.join('\n'), messageId: props.messageId })}
+        onClick={() =>
+          props.onConfirm({
+            selection: chosen.join('\n'),
+            optionIds: chosen,
+            customText: null,
+            messageId: props.messageId
+          })
+        }
       >
         {t('chat.run.confirm.multiSubmit')}
       </Button>
@@ -432,8 +493,10 @@ interface ConfirmationCustomInputProps {
   locked: boolean;
   messageId: string;
   value: string;
+  selectedValues: readonly string[];
+  combineSelected: boolean;
   onValueChange(value: string): void;
-  onConfirm(input: { selection: string; messageId: string }): void;
+  onConfirm(input: ConfirmationAnswerInput): void;
 }
 
 /** 允许自定义时的自由输入（受控）：回车或点「提交」把原文作为 selection 提交（仅 allow_custom 时出现）。 */
@@ -442,7 +505,16 @@ function ConfirmationCustomInput(props: ConfirmationCustomInputProps) {
   const trimmed = props.value.trim();
   const submit = () => {
     if (props.locked || trimmed === '') return;
-    props.onConfirm({ selection: trimmed, messageId: props.messageId });
+    const selection =
+      props.combineSelected && props.selectedValues.length > 0
+        ? [...props.selectedValues, trimmed].join('\n')
+        : trimmed;
+    props.onConfirm({
+      selection,
+      optionIds: props.combineSelected ? [...props.selectedValues] : [],
+      customText: trimmed,
+      messageId: props.messageId
+    });
   };
   return (
     <div className="chat-confirmation-custom" data-testid="chat-confirmation-custom">
@@ -543,6 +615,8 @@ export function ConfirmationCard(props: ConfirmationCardProps) {
           locked={locked}
           messageId={props.messageId}
           value={props.customText ?? ''}
+          selectedValues={props.selectedValues ?? []}
+          combineSelected={confirmation.multi_select ?? false}
           onValueChange={props.onCustomChange ?? (() => {})}
           onConfirm={props.onConfirm}
         />

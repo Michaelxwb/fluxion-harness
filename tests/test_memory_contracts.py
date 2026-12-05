@@ -60,6 +60,36 @@ def test_v2_input_rejects_invalid_taxonomy_or_scope(overrides):
         RememberMemoryInput.model_validate(_preference(**overrides))
 
 
+def test_general_preference_is_a_set_preference():
+    candidate = RememberMemoryInput.model_validate(
+        {
+            "memory_kind": "PREFERENCE",
+            "predicate": "preference",
+            "content": {"value": "蓝色"},
+            "title": "喜欢蓝色",
+            "summary": "用户喜欢蓝色",
+            "source_quote": "我喜欢蓝色",
+        }
+    ).normalized(taxonomy_version=1)
+    assert candidate.cardinality == "SET"
+    assert candidate.priority == "OPTIONAL"
+
+
+def test_how_to_address_is_a_single_required_preference():
+    candidate = RememberMemoryInput.model_validate(
+        {
+            "memory_kind": "PREFERENCE",
+            "predicate": "how_to_address",
+            "content": {"value": "Bingo"},
+            "title": "称呼：Bingo",
+            "summary": "以后与该用户交流时使用 Bingo 作为称呼",
+            "source_quote": "请以后叫我 Bingo",
+        }
+    ).normalized(taxonomy_version=1)
+    assert candidate.cardinality == "SINGLE"
+    assert candidate.priority == "REQUIRED"
+
+
 def test_v2_input_rejects_unknown_fields_and_empty_content():
     with pytest.raises(ValueError):
         RememberMemoryInput.model_validate({**_preference(), "memory_key": "client.key"})

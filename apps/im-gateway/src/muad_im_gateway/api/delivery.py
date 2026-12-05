@@ -443,7 +443,7 @@ async def _build_command(
         settings_client=settings_client,
         tenant_id=body.tenant_id,
     )
-    if message.type == "terminal":
+    if message.type in ("terminal", "question"):
         kind = DeliveryKind.TERMINAL
     else:
         kind = DeliveryKind.ARTIFACT if artifact is not None else DeliveryKind.TEXT
@@ -458,6 +458,7 @@ async def _build_command(
         external_user_id=body.route.external_user_id,
         kind=kind,
         text=message.text,
+        payload={"question": True} if message.type == "question" else {},
         artifact=artifact,
         attachments=tuple(message.attachments),
         delivery_key=body.delivery_key,
@@ -800,8 +801,13 @@ async def _deliver(
     )
     if message.attachments:
         return await _deliver_with_attachments(adapter, body, message)
-    if message.type in ("text", "terminal"):
-        await adapter.send(body.route, message)
+    if message.type in ("text", "terminal", "question"):
+        local = (
+            message.model_copy(update={"type": "text"})
+            if message.type == "question"
+            else message
+        )
+        await adapter.send(body.route, local)
         return None
     artifact = message.artifact
     if artifact is None:  # 契约已保证 type != text 时 artifact 必填；这里是纵深防御

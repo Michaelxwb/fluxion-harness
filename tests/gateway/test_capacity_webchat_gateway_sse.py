@@ -1335,3 +1335,37 @@ def test_b261_failed_run_with_a_conclusion_marks_has_reply() -> None:
 
     assert with_conclusion is not None and with_conclusion.data.has_reply is True
     assert without_conclusion is not None and without_conclusion.data.has_reply is False
+
+
+def test_expired_confirmation_is_not_replayed_on_sse() -> None:
+    """已过期的 WAITING 中断不应再被 SSE 重放成可操作卡片。"""
+    from uuid import uuid4
+
+    from muad_im_gateway.application.sse import SseEvent
+    from muad_im_gateway.application.webchat_streams import WebchatPublicProjector
+
+    run_id, conversation_id = uuid4(), uuid4()
+    projector = WebchatPublicProjector(run_id=run_id, conversation_id=conversation_id)
+    confirmation = {
+        "submission_id": str(uuid4()),
+        "source_event_id": str(uuid4()),
+        "kind": "HUMAN_INPUT",
+        "prompt": "选一个",
+        "options": [{"value": "a", "label": "A"}],
+        "expires_at": (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+        "allow_custom": False,
+        "multi_select": False,
+        "free_text": False,
+    }
+
+    projected = projector.project(
+        SseEvent(
+            type="interrupt.required",
+            data={"confirmation": confirmation},
+            run_id=str(run_id),
+            seq=1,
+            timestamp="2026-11-09T05:03:56+00:00",
+        )
+    )
+
+    assert projected is None

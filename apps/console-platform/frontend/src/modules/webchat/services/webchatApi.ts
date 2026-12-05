@@ -333,7 +333,10 @@ interface WebchatResumeBody {
   submission_id: string;
   source_event_id: string;
   message_id: string;
-  selection: string;
+  answer_kind: 'TEXT' | 'SELECTION';
+  selection?: string;
+  option_ids?: string[];
+  custom_text?: string | null;
 }
 
 function resumeBody(input: WebchatResumeInput): WebchatResumeBody {
@@ -341,7 +344,13 @@ function resumeBody(input: WebchatResumeInput): WebchatResumeBody {
     submission_id: requireText(input.submission_id, 'SUBMISSION_REQUIRED'),
     source_event_id: requireText(input.source_event_id, 'SOURCE_EVENT_REQUIRED'),
     message_id: requireText(input.message_id, 'MESSAGE_ID_REQUIRED'),
-    selection: requireText(input.selection, 'SELECTION_REQUIRED')
+    answer_kind: input.answer_kind,
+    ...(input.answer_kind === 'TEXT'
+      ? { selection: requireText(input.selection ?? '', 'SELECTION_REQUIRED') }
+      : {
+          option_ids: input.option_ids ?? [],
+          custom_text: input.custom_text ?? null
+        })
   };
 }
 

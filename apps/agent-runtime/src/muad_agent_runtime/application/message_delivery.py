@@ -44,6 +44,7 @@ from .delivery_lease import (
     LeaseGrant,
     LeaseSnapshot,
 )
+from .message_delivery_wake import notify_message_delivery_on_commit
 
 #: `message_delivery.status` 词表（数据库 CHECK 是权威）。
 MESSAGE_PENDING = "PENDING"
@@ -252,6 +253,7 @@ async def enqueue_message_delivery(
     )
     if row is None:
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    notify_message_delivery_on_commit(session)
     return MessageDeliveryReceipt(
         id=row.id,
         created=inserted is not None,

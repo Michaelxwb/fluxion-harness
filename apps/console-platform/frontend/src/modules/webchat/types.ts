@@ -122,6 +122,8 @@ export interface WebchatConfirmationOption {
 export interface WebchatConfirmation {
   submission_id: string;
   source_event_id: string;
+  /** MEMORY 走服务端动词命令；HUMAN_INPUT 走选项 id/自定义原文的结构化提交。 */
+  kind: 'MEMORY' | 'HUMAN_INPUT';
   prompt: string;
   options: WebchatConfirmationOption[];
   expires_at: string;
@@ -352,7 +354,10 @@ export interface WebchatResumeInput {
   submission_id: string;
   source_event_id: string;
   message_id: string;
-  selection: string;
+  answer_kind: 'TEXT' | 'SELECTION';
+  selection?: string;
+  option_ids?: string[];
+  custom_text?: string | null;
 }
 
 /** 连接资源经 AbortController 管理：调用方持有信号，service 原样透传。 */

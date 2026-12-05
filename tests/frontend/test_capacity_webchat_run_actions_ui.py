@@ -62,6 +62,7 @@ SRC = FRONTEND / "src"
 MODULE = SRC / "modules/webchat"
 RUN_ACTIONS_TSX = MODULE / "components/RunActions.tsx"
 CONFIRMATION_TSX = MODULE / "components/ConfirmationCard.tsx"
+CHAT_PAGE_TSX = MODULE / "ChatPage.tsx"
 RUN_STATE_TS = MODULE / "runState.ts"
 CONVERSATION_STATE_TS = MODULE / "conversationState.ts"
 CLIENT_CONFIG_TS = MODULE / "clientConfig.ts"
@@ -454,6 +455,7 @@ const terminalFrame = (runId, conversationId, seq, status) =>
 const CONFIRMATION_A = {
   submission_id: SUBMISSION_A,
   source_event_id: SOURCE_EVENT_A,
+  kind: 'MEMORY',
   prompt: '__CONFIRM_PROMPT__',
   options: [
     { value: '确认 ' + PROPOSAL_A, label: '确认' },
@@ -738,6 +740,35 @@ const obs = {};
   };
 }
 
+// ---- 9b) 普通 ask_user：选项 ID 与自定义原文分开提交，不被数字/答/逗号重新解释 -------------------
+{
+  const generic = {
+    submission_id: SUBMISSION_A,
+    source_event_id: SOURCE_EVENT_A,
+    kind: 'HUMAN_INPUT',
+    prompt: '选择客户',
+    options: [
+      { value: 'a', label: '客户 A' },
+      { value: 'b', label: '客户 B' }
+    ],
+    expires_at: EXPIRES_AT,
+    allow_custom: true,
+    multi_select: true
+  };
+  obs.genericResume = confirmationResumeInput(generic, {
+    selection: 'a\nb\n华东,华南',
+    optionIds: ['a', 'b'],
+    customText: '华东,华南',
+    messageId: MESSAGE_ID_A
+  });
+  obs.genericNumericCustom = confirmationResumeInput(generic, {
+    selection: '2',
+    optionIds: [],
+    customText: '2',
+    messageId: MESSAGE_ID_A
+  });
+}
+
 // ---- 10) 提交单飞与重试不换号（同一 message_id/selection/submission/source） ---------------------
 {
   const client = clientOf();
@@ -930,6 +961,7 @@ const stopState = (overrides) => ({ ...idleStop, ...overrides });
 const CONFIRMATION_A = {
   submission_id: SUBMISSION_A,
   source_event_id: SOURCE_EVENT_A,
+  kind: 'MEMORY',
   prompt: CONFIRM_PROMPT,
   options: [
     { value: '确认 ' + PROPOSAL_A, label: '确认（保留）' },
@@ -1564,6 +1596,7 @@ def test_b283_confirmation_binds_the_authoritative_submission_and_source(
         "submission_id": SUBMISSION_A,
         "source_event_id": SOURCE_EVENT_A,
         "message_id": MESSAGE_ID_A,
+        "answer_kind": "TEXT",
         "selection": OPTION_REJECT,
     }, f"请求体必须绑定服务端 submission/source 与候选值：{request['body']}"
     assert observed["resumeInput"] == request["body"], "纯绑定函数与服务调用同一份事实"
@@ -1833,11 +1866,25 @@ def test_b283_confirmation_binding_takes_only_authoritative_identity() -> None:
         "submission_id:confirmation.submission_id" in source
         and "source_event_id:confirmation.source_event_id" in source
     ), "submission/source 只能来自服务端确认投影"
-    assert "selection:input.selection" in source, "selection 原样透传（不重写候选文本）"
-    assert "options.some((option)=>option.value===input.selection)" in source, (
-        "selection 必须是服务端候选值"
+    assert "answer_kind:'TEXT'" in source and "answer_kind:'SELECTION'" in source, (
+        "记忆确认与普通答题必须走不同恢复契约"
+    )
+    assert "confirmation.kind==='MEMORY'" in source, "记忆卡片只发服务端动词命令"
+    assert "options.some((option)=>option.value===value)" in source, (
+        "选项值必须来自服务端候选"
     )
     assert "resume(runId,input)" in source or "port.resume(" in source
+    chat_page = _compact(_read(CHAT_PAGE_TSX))
+    assert "run?.confirmation?.submission_id" in chat_page, (
+        "同一 Run 的下一题必须换新的提交键（按题目身份，不按 Run）"
+    )
+    assert "isConfirmationFailureFinal" in chat_page and "failed:" in chat_page, (
+        "旧卡失效后必须刷新一次详情，不能停留在过期卡片"
+    )
+    assert "confirmation.controller.reset()" in chat_page, (
+        "同一 Run 的新题必须清掉上一题的回执/终态失败"
+    )
+    assert "HUMAN_INPUT_CLOSED" in source, "旧卡终态错误必须进入前端失效分型"
     stop_source = _compact(_read(RUN_ACTIONS_TSX))
     assert "cancel(runId" in stop_source, "取消只带精确 Run"
     assert "visibleRunId" in stop_source, "停止必须按当前可见 Run 围栏"
@@ -1862,3 +1909,27 @@ def test_b283_run_actions_keys_are_localized_on_both_sides() -> None:
     assert set(zh) == set(en), "两侧词条键集必须齐平"
     for key in REUSED_KEYS:
         assert key in zh and key in en, f"复用词条缺失：{key}"
+
+
+def test_b283_generic_confirmation_separates_option_ids_and_literal_custom(
+    actions_logic: dict[str, Any],
+) -> None:
+    """普通 ask_user 的选项 ID 与自定义原文分开提交，数字/逗号不能被运行时再解释。"""
+    observed = actions_logic["genericResume"]
+    assert observed["answer_kind"] == "SELECTION"
+    assert observed["option_ids"] == ["a", "b"]
+    assert observed["custom_text"] == "华东,华南"
+    assert "selection" not in observed
+    numeric = actions_logic["genericNumericCustom"]
+    assert numeric["option_ids"] == []
+    assert numeric["custom_text"] == "2"
+
+
+def test_b283_expired_card_restores_plain_input_without_unlocking_a_live_card() -> None:
+    """只有已失效卡片才恢复普通输入；有效卡片仍拦住发送/上传并保留停止。"""
+    page = _read(CHAT_PAGE_TSX)
+    assert "confirmationExpired(confirmation.expires_at, now)" in page
+    assert "cardExpiredOnly" in page
+    assert "cardPending={cardPending}" in page
+    assert "runActive={stopPrimary}" in page
+    assert "nowMs={now}" in page, "卡片过期判定必须随真实时钟推进"

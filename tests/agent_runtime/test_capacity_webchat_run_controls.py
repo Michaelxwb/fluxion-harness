@@ -608,6 +608,7 @@ async def test_b256_pending_confirmation_projects_the_complete_candidate(
         # 投影的候选就是**能被确认的那一份**：绑定字段与展示候选逐项对齐。
         assert confirmation.submission_id == submission_id
         assert confirmation.source_event_id == source_event_id
+        assert confirmation.kind == "MEMORY"
         # WebChat 已有确认/拒绝按钮：卡片不展示文本渠道的回复指令与期限行（期限单独展示），
         # 但候选内容必须与中断里持久化的那份一致。
         assert "output_style" in confirmation.prompt and "blue" in confirmation.prompt
@@ -655,6 +656,9 @@ async def _resume(
     source_event_id: uuid.UUID | None,
     key: str | None = None,
     input_id: str | None = None,
+    answer_kind: str | None = None,
+    option_ids: list[str] | None = None,
+    custom_text: str | None = None,
 ) -> httpx.Response:
     payload: dict[str, Any] = {
         "platform_user_id": str(run.user_id),
@@ -664,6 +668,12 @@ async def _resume(
         payload["submission_id"] = str(submission_id)
     if source_event_id is not None:
         payload["source_event_id"] = str(source_event_id)
+    if answer_kind is not None:
+        payload["answer_kind"] = answer_kind
+    if option_ids is not None:
+        payload["option_ids"] = option_ids
+    if custom_text is not None:
+        payload["custom_text"] = custom_text
     return await _post(
         url,
         f"/v1/runs/{run.id}/resume",
@@ -752,7 +762,7 @@ async def test_b256_resume_consumes_source_once_and_replays_the_same_receipt(
 async def test_b256_source_cannot_be_consumed_twice_after_resolution(
     async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """已消费的 source 不会第二次消费：再次确认只回放终态，不复活、不双写。"""
+    """已消费的 source 不会第二次消费：新幂等键提交旧卡显式失效，不复活、不双写。"""
     factory, run, _, proposal_id = await _pending_confirmation(async_tool_database)
     await _attach_entry(factory, run, entry_id=ENTRY_A, thread=THREAD_A)
     binding = await _pending_binding(factory, run)
@@ -763,16 +773,14 @@ async def test_b256_source_cannot_be_consumed_twice_after_resolution(
             source_event_id=binding.source_event_id, key=f"resume:{uuid.uuid4().hex}",
         )
         assert accepted.status_code == 200, accepted.text
-        # 另一条消息（新幂等键）再次确认同一个 source：Run 已是终态，只回放终态（旧 Run 不重开）。
+        # 另一条消息（新幂等键）再次确认同一个 source：旧卡已结束，不能再拿 200 终态回执。
         again = await _resume(
             url, run, text=f"确认 {proposal_id}", submission_id=binding.submission_id,
             source_event_id=binding.source_event_id, key=f"resume:{uuid.uuid4().hex}",
         )
 
-    assert again.status_code == 200, again.text
-    terminal = _sse_events(again.text)[-1]
-    assert terminal["type"] == "run.completed"
-    assert terminal["data"]["status"] == str(RunStatus.COMPLETED)
+    assert again.status_code == 410, again.text
+    assert again.json()["code"] == "MEMORY_CONFIRMATION_EXPIRED"
     await _assert_single_confirmation_write(factory, run.id, proposal_id)  # 仍然只有一次写入
 
 
@@ -961,3 +969,243 @@ async def test_b256_confirmation_receipt_matches_the_persisted_proposal(
         stored = (await session.scalars(sa.select(UserMemory))).one()
     assert stored.memory_key.startswith("v1.slot.preference.output_style.")
     assert stored.version == 1
+
+
+async def test_terminal_run_rejects_a_generic_old_card_with_new_idempotency_key(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """终态 Run 上的旧普通问答卡片必须显式失效，不能拿新键换一个 200 终态回执。"""
+    factory, run, _identity, _submission = await source(async_tool_database)
+    await _attach_entry(factory, run, entry_id=ENTRY_A, thread=THREAD_A)
+    interrupt_id = uuid.uuid4()
+    async with factory.begin() as session:
+        current = await session.get(RunRecord, run.id)
+        assert current is not None
+        current.status = "WAITING_INPUT"
+        session.add(
+            RunInterrupt(
+                id=interrupt_id,
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                interrupt_type="HUMAN_INPUT",
+                prompt_text="选择客户",
+                options_json=[{"id": "c1", "name": "客户一"}],
+                proposal_json={"allow_custom": True, "multi_select": False},
+                status="WAITING",
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+    async with factory.begin() as session:
+        current = await session.get(RunRecord, run.id)
+        assert current is not None
+        current.status = "COMPLETED"
+
+    async with _runtime_app(factory, monkeypatch) as url:
+        response = await _resume(
+            url,
+            run,
+            text="选 1",
+            submission_id=interrupt_id,
+            source_event_id=interrupt_id,
+            key=f"resume:{uuid.uuid4().hex}",
+        )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "HUMAN_INPUT_CLOSED"
+
+
+def test_resume_fingerprint_includes_structured_selection() -> None:
+    """同一个 message_id 换选项/自定义原文必须换指纹，不能重放第一次回执。"""
+    from muad_agent_runtime.application.human_input_parser import StructuredHumanAnswer
+    from muad_agent_runtime.application.run_service import _resume_fingerprint
+
+    run_id, user_id = uuid.uuid4(), uuid.uuid4()
+    binding = ConfirmationBinding(submission_id=uuid.uuid4(), source_event_id=uuid.uuid4())
+    first = _resume_fingerprint(
+        run_id,
+        "tenant",
+        user_id,
+        "",
+        "message-1",
+        binding,
+        StructuredHumanAnswer(option_ids=("c1",)),
+    )
+    second = _resume_fingerprint(
+        run_id,
+        "tenant",
+        user_id,
+        "",
+        "message-1",
+        binding,
+        StructuredHumanAnswer(option_ids=("c2",)),
+    )
+    assert first != second
+
+
+async def test_web_resume_accepts_structured_selection(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """网页/MSSWWEB 的统一协议：SELECTION + option_ids 直接消费卡片，不经过文本解析。"""
+    factory, run, _identity, _submission = await source(async_tool_database)
+    await _attach_entry(factory, run, entry_id=ENTRY_A, thread=THREAD_A)
+    interrupt_id = uuid.uuid4()
+    async with factory.begin() as session:
+        current = await session.get(RunRecord, run.id)
+        assert current is not None
+        current.status = "WAITING_INPUT"
+        session.add(
+            RunInterrupt(
+                id=interrupt_id,
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                interrupt_type="HUMAN_INPUT",
+                prompt_text="选择客户",
+                options_json=[{"id": "c1", "name": "客户一"}],
+                proposal_json={"allow_custom": True, "multi_select": False},
+                status="WAITING",
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+
+    await frozen_snapshot(factory, run, MODEL_URL, MemoryPolicySettings())
+    async with _runtime_app(factory, monkeypatch) as url:
+        response = await _resume(
+            url,
+            run,
+            text="",
+            submission_id=interrupt_id,
+            source_event_id=interrupt_id,
+            key=f"resume:{uuid.uuid4().hex}",
+            answer_kind="SELECTION",
+            option_ids=["c1"],
+        )
+
+    assert response.status_code == 200, response.text
+    interrupt = (await _interrupt_rows(factory, run.id))[0]
+    assert interrupt.status == "RESOLVED"
+    assert interrupt.resolution_json is not None
+    assert interrupt.resolution_json["selections"] == [
+        {"number": 1, "id": "c1", "label": "客户一"}
+    ]
+
+
+async def test_web_resume_rejects_text_only_generic_answer(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """网页卡片必须用 SELECTION；文本编号不能再从 resume 端点绕过结构化契约。"""
+    factory, run, _identity, _submission = await source(async_tool_database)
+    await _attach_entry(factory, run, entry_id=ENTRY_A, thread=THREAD_A)
+    interrupt_id = uuid.uuid4()
+    async with factory.begin() as session:
+        current = await session.get(RunRecord, run.id)
+        assert current is not None
+        current.status = "WAITING_INPUT"
+        session.add(
+            RunInterrupt(
+                id=interrupt_id,
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                interrupt_type="HUMAN_INPUT",
+                prompt_text="选择客户",
+                options_json=[{"id": "c1", "name": "客户一"}],
+                proposal_json={"allow_custom": False, "multi_select": False},
+                status="WAITING",
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+
+    async with _runtime_app(factory, monkeypatch) as url:
+        response = await _resume(
+            url,
+            run,
+            text="选 1",
+            submission_id=interrupt_id,
+            source_event_id=interrupt_id,
+            key=f"resume:{uuid.uuid4().hex}",
+        )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
+    assert response.json()["data"]["reason"] == "SELECTION_REQUIRED"
+
+
+async def test_resume_rejects_a_question_that_replaced_the_preflight_target(
+    async_tool_database: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """预检后 A 被答完、B 挂起：旧答案不能落到 B。"""
+    factory, run, _identity, _submission = await source(async_tool_database)
+    await frozen_snapshot(factory, run, MODEL_URL, MemoryPolicySettings())
+    await _attach_entry(factory, run, entry_id=ENTRY_A, thread=THREAD_A)
+    interrupt_a = uuid.uuid4()
+    async with factory.begin() as session:
+        current = await session.get(RunRecord, run.id)
+        assert current is not None
+        current.status = "WAITING_INPUT"
+        session.add(
+            RunInterrupt(
+                id=interrupt_a,
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                interrupt_type="HUMAN_INPUT",
+                prompt_text="题 A",
+                options_json=[{"id": "a1", "name": "A1"}, {"id": "a2", "name": "A2"}],
+                proposal_json={"allow_custom": False, "multi_select": False},
+                status="WAITING",
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+
+    original = RunService._preflight_human_resume
+
+    async def preflight_then_swap(self, *args, **kwargs):
+        result = await original(self, *args, **kwargs)
+        async with factory.begin() as session:
+            a = await session.get(RunInterrupt, interrupt_a)
+            assert a is not None
+            a.status = "RESOLVED"
+            a.resolution_json = {"input": "选 1", "selections": [{"id": "a1"}]}
+            session.add(
+                RunInterrupt(
+                    tenant_id=run.tenant_id,
+                    run_id=run.id,
+                    conversation_id=run.conversation_id,
+                    interrupt_type="HUMAN_INPUT",
+                    prompt_text="题 B",
+                    options_json=[{"id": "b1", "name": "B1"}, {"id": "b2", "name": "B2"}],
+                    proposal_json={"allow_custom": False, "multi_select": False},
+                    status="WAITING",
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+        return result
+
+    monkeypatch.setattr(RunService, "_preflight_human_resume", preflight_then_swap)
+
+    async with _runtime_app(factory, monkeypatch) as url:
+        response = await _resume(
+            url,
+            run,
+            text="",
+            submission_id=interrupt_a,
+            source_event_id=interrupt_a,
+            key=f"resume:{uuid.uuid4().hex}",
+            answer_kind="SELECTION",
+            option_ids=["a1"],
+        )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "HUMAN_INPUT_CLOSED"
+    async with factory() as session:
+        rows = list(
+            await session.scalars(
+                sa.select(RunInterrupt)
+                .where(RunInterrupt.run_id == run.id)
+                .order_by(RunInterrupt.create_time)
+            )
+        )
+    assert [row.status for row in rows] == ["RESOLVED", "WAITING"]
+    assert rows[1].resolution_json is None

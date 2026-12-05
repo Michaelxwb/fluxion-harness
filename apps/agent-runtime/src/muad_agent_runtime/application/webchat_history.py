@@ -619,6 +619,8 @@ class WebchatHistoryService:
         proposal = await validated_proposal(self._session, run, interrupt)
         if proposal is None or interrupt.expires_at is None:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+        if interrupt.expires_at <= await database_now(self._session):
+            return None
         return confirmation_view(proposal, interrupt.id, interrupt.prompt_text, interrupt.expires_at)
 
     async def _generic_option_confirmation(self, run: RunRecord) -> WebchatConfirmation | None:
@@ -641,6 +643,8 @@ class WebchatHistoryService:
         )
         if interrupt is None or interrupt.expires_at is None:
             return None
+        if interrupt.expires_at <= await database_now(self._session):
+            return None
         options = [
             WebchatConfirmationOption(value=item["id"], label=item["name"])
             for item in (interrupt.options_json or [])
@@ -651,6 +655,7 @@ class WebchatHistoryService:
         return WebchatConfirmation(
             submission_id=interrupt.id,
             source_event_id=interrupt.id,
+            kind="HUMAN_INPUT",
             prompt=interrupt.prompt_text,
             options=options,
             expires_at=interrupt.expires_at,

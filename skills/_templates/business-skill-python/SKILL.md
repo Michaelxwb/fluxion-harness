@@ -1,6 +1,13 @@
 ---
 name: business-skill-python-template
 description: Python 业务 Skill 模板：session-manager 取登录态，requests 调业务接口，交付物写 SKILL_OUTPUT_DIR。
+invocation_contract:
+  version: 1
+  invocation: stdin
+  schema:
+    type: object
+    properties: {}
+    additionalProperties: false
 ---
 
 # Python 业务 Skill 模板

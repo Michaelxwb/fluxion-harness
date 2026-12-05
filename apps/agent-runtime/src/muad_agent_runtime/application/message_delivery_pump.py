@@ -41,7 +41,7 @@ from ..infrastructure.gateway_delivery_client import (
     DeliveryNotSentError,
     DeliveryUnavailableError,
 )
-from ..infrastructure.models.runtime import MessageDelivery
+from ..infrastructure.models.runtime import MessageDelivery, RunInterrupt, RunRecord
 from ..metrics import (
     CHANNEL_DELIVERY_FAILURE_METRIC,
     CHANNEL_DELIVERY_METRIC,
@@ -65,6 +65,7 @@ from .message_delivery import (
     delivery_route_of_row,
     message_delivery_due_statement,
 )
+from .message_delivery_wake import message_delivery_wake_hub
 
 logger = get_logger(__name__)
 
@@ -169,6 +170,7 @@ class MessageDeliveryPump:
         self._sender = sender
         self._policy = policy
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+        self._wake = message_delivery_wake_hub().register()
 
     @property
     def policy(self) -> DeliveryPumpPolicy:
@@ -255,7 +257,16 @@ class MessageDeliveryPump:
                 logger.exception("message_delivery_pump_failed")
             else:
                 record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "delivery"})
-            await asyncio.sleep(self._policy.poll_sec)
+            await self._wait_for_wake()
+
+    async def _wait_for_wake(self) -> None:
+        """Sleep until the poll interval or a committed delivery hint, whichever comes first."""
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout=self._policy.poll_sec)
+        except TimeoutError:
+            pass
+        finally:
+            self._wake.clear()
 
     async def drain(self) -> None:
         while self._tasks:
@@ -326,6 +337,24 @@ class MessageDeliveryPump:
         if lease.lease_until is None:
             record_outcome(CHANNEL_DELIVERY_METRIC, "SKIPPED")
             return
+        if intent.kind == MESSAGE_KIND_HUMAN_QUESTION and not await self._human_question_open(intent):
+            outcome = MessageSendOutcome(
+                outcome=MESSAGE_FAILED,
+                result={"reason": "HUMAN_QUESTION_CLOSED"},
+            )
+            await self._protocol.ack(
+                tenant_id=intent.tenant_id,
+                delivery_id=intent.delivery_id,
+                message_key=intent.message_key,
+                target_key=intent.target_key,
+                attempt_id=attempt_id,
+                epoch=lease.lease_epoch,
+                outcome=outcome.outcome,
+                result=outcome.result,
+            )
+            record_outcome(CHANNEL_DELIVERY_METRIC, outcome.outcome)
+            record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "human_question_closed")
+            return
         send = asyncio.create_task(
             self._send_within_budget(
                 intent, attempt_id=attempt_id, lease_epoch=lease.lease_epoch
@@ -375,6 +404,38 @@ class MessageDeliveryPump:
             return MessageSendOutcome(
                 outcome=MESSAGE_UNKNOWN, result={"reason": "timeout"}
             )
+
+    async def _human_question_open(self, intent: MessageDeliveryIntent) -> bool:
+        parts = intent.message_key.split(":")
+        if len(parts) < 2 or parts[0] != "run":
+            return False
+        try:
+            run_id = uuid.UUID(parts[1])
+            interrupt_id = uuid.UUID(parts[-1])
+        except ValueError:
+            return False
+        if run_id != intent.owner_id:
+            return False
+        async with self._sessions()() as session:
+            now = await database_now(session)
+            found = await session.scalar(
+                sa.select(RunInterrupt.id)
+                .join(RunRecord, RunRecord.id == RunInterrupt.run_id)
+                .where(
+                    RunInterrupt.id == interrupt_id,
+                    RunInterrupt.tenant_id == intent.tenant_id,
+                    RunInterrupt.run_id == run_id,
+                    RunInterrupt.status == "WAITING",
+                    RunInterrupt.is_deleted.is_(False),
+                    RunRecord.tenant_id == intent.tenant_id,
+                    RunRecord.status == "WAITING_INPUT",
+                    RunRecord.cancel_requested.is_(False),
+                    RunRecord.is_deleted.is_(False),
+                    RunRecord.deadline_at > now,
+                    RunInterrupt.expires_at > now,
+                )
+            )
+        return found is not None
 
     async def _keep_lease(
         self, intent: MessageDeliveryIntent, attempt_id: uuid.UUID, epoch: int
@@ -427,9 +488,9 @@ class GatewayMessageDeliverySender:
                 for attachment in payload.attachments
                 if attachment.artifact_id is not None
             ],
-            # A human question is an independent message to the original conversation.
-            # The connector drops ordinary text addressed to an already finished reply stream.
-            message_id=None if intent.kind == MESSAGE_KIND_HUMAN_QUESTION else intent.message_id,
+            # A human question is addressed to the original message stream: the connector
+            # finishes that stream with the question, replacing the transient status bubble.
+            message_id=intent.message_id,
             delivery_attempt_id=attempt_id,
             delivery_epoch=lease_epoch,
             target_key=intent.target_key,
@@ -513,6 +574,8 @@ def _delivery_message(
             text=payload.text,
             attachments=list(payload.attachments),
         )
+    if intent.kind == MESSAGE_KIND_HUMAN_QUESTION:
+        return DeliveryMessage(type="question", text=payload.text)
     return DeliveryMessage(type="text", text=payload.text)
 
 

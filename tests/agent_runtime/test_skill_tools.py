@@ -89,6 +89,31 @@ ARGV_CONTRACT = {
         "additionalProperties": False,
     },
 }
+STDIN_CONTRACT = {
+    "version": 1,
+    "invocation": "stdin",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "question": {"type": "string"},
+            "demo": {"type": "boolean"},
+        },
+        "additionalProperties": False,
+    },
+}
+CLI_CONTRACT = {
+    "version": 1,
+    "invocation": "argv",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "company-id": {"type": "string"},
+            "start": {"type": "string"},
+            "notify-no-event": {"type": "boolean"},
+        },
+        "additionalProperties": False,
+    },
+}
 
 
 def _skill_md_with_body(body: str) -> str:
@@ -182,6 +207,7 @@ def skill_env(tmp_path: Path) -> SkillEnv:
             "assets/overview.txt": "asset body",
             "references/big.txt": "x" * (MAX_RESOURCE_BYTES + 256),
         },
+        contract=STDIN_CONTRACT,
     )
 
 
@@ -221,6 +247,7 @@ async def test_load_skill_returns_manifest_and_instructions(skill_env: SkillEnv)
         "execution": "SYNC",
         "platform_label": "Demo",
         "entrypoint": "scripts/main.py",
+        "invocation_contract": STDIN_CONTRACT,
     }
     assert payload["instructions"].startswith("# Demo Skill")
     assert "Run scripts/main.py" in payload["instructions"]
@@ -363,6 +390,7 @@ async def test_node_skill_runs_through_runtime_tool(tmp_path: Path) -> None:
             "muad.skill.json": json.dumps({"runtime": "script", "entrypoint": "scripts/run.mjs"}),
             "scripts/run.mjs": 'console.log(JSON.stringify({message: "你好，见到你很高兴"}));',
         },
+        contract=STDIN_CONTRACT,
     )
     arguments = {"skill_key": SKILL_KEY}
     payload = await _call(env.registry, EXECUTE_SKILL_TOOL, arguments)
@@ -377,16 +405,17 @@ async def test_execute_skill_passes_cli_args_without_shell(tmp_path: Path) -> No
             "SKILL.md": SKILL_MD,
             "scripts/main.py": "import json, sys\nprint(json.dumps({'argv': sys.argv[1:]}))\n",
         },
+        contract=CLI_CONTRACT,
     )
 
     payload = await _call(
         env.registry,
         EXECUTE_SKILL_TOOL,
-        {"skill_key": SKILL_KEY, "argv": ["--company-id", "42", "a b; echo not-executed"]},
+        {"skill_key": SKILL_KEY, "argv": ["--company-id", "a b; echo not-executed"]},
     )
 
     assert payload["status"] == "SUCCEEDED"
-    assert payload["result"] == {"argv": ["--company-id", "42", "a b; echo not-executed"]}
+    assert payload["result"] == {"argv": ["--company-id", "a b; echo not-executed"]}
 
 
 
@@ -519,6 +548,7 @@ async def test_execute_skill_accepts_call_timeout(tmp_path: Path) -> None:
             "SKILL.md": SKILL_MD,
             "scripts/main.py": "import json\nprint(json.dumps({'ok': True}))\n",
         },
+        contract=STDIN_CONTRACT,
     )
 
     payload = await _call(
@@ -538,6 +568,7 @@ async def test_execute_skill_honours_a_shorter_call_timeout(tmp_path: Path) -> N
             "SKILL.md": SKILL_MD,
             "scripts/main.py": "import time\ntime.sleep(5)\n",
         },
+        contract=STDIN_CONTRACT,
     )
 
     payload = await _call(
@@ -564,6 +595,7 @@ async def test_async_skill_rejects_call_timeout(tmp_path: Path) -> None:
         tmp_path,
         {"SKILL.md": SKILL_MD, "scripts/main.py": MAIN_SCRIPT},
         execution_mode="ASYNC",
+        contract=STDIN_CONTRACT,
     )
 
     payload = await _call(
@@ -810,6 +842,7 @@ def test_execute_description_guides_list_and_skill_paths(tmp_path: Path) -> None
     assert "get-state" in description
     assert "do not run list first" in description
     assert "fail-closed" in description
+    assert "do not ask for another confirmation" in description
 
 
 class _RejectingExecutor:

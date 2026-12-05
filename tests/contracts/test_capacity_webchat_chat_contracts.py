@@ -239,7 +239,8 @@ def test_b205_accepted_run_and_resume_do_not_guess_an_implicit_target() -> None:
     )
     assert accepted.execution_status.stage == "WAITING_RUNTIME"
     confirmation = _contract("WebchatConfirmation")(
-        submission_id=submission_id, source_event_id=source_id, prompt="请选择",
+        submission_id=submission_id, source_event_id=source_id, kind="HUMAN_INPUT",
+        prompt="请选择",
         options=[{"value": "original-17", "label": "保留原编号"}], expires_at=ISSUED,
     )
     active = _contract("WebchatActiveRun")(
@@ -248,9 +249,27 @@ def test_b205_accepted_run_and_resume_do_not_guess_an_implicit_target() -> None:
     )
     resume = _contract("WebchatResumeRequest")(
         submission_id=submission_id, source_event_id=source_id,
-        message_id=str(uuid4()), selection="original-17",
+        message_id=str(uuid4()), answer_kind="SELECTION", option_ids=["original-17"],
     )
-    assert resume.selection == active.confirmation.options[0].value
+    assert resume.option_ids == [active.confirmation.options[0].value]
+    assert resume.selection is None
+    with pytest.raises(ValidationError, match="SELECTION answer cannot carry selection"):
+        _contract("WebchatResumeRequest")(
+            submission_id=submission_id, source_event_id=source_id,
+            message_id=str(uuid4()), answer_kind="SELECTION",
+            option_ids=["original-17"], selection="original-17",
+        )
+    with pytest.raises(ValidationError, match="TEXT answer cannot carry"):
+        _contract("WebchatResumeRequest")(
+            submission_id=submission_id, source_event_id=source_id,
+            message_id=str(uuid4()), answer_kind="TEXT",
+            selection="selected", option_ids=["original-17"],
+        )
+    with pytest.raises(ValidationError, match="TEXT answer requires selection"):
+        _contract("WebchatResumeRequest")(
+            submission_id=submission_id, source_event_id=source_id,
+            message_id=str(uuid4()), answer_kind="TEXT",
+        )
     with pytest.raises(ValidationError, match="status"):
         _contract("WebchatActiveRun")(id=run_id, status="COMPLETED", execution_status={"stage": "COMPLETED"})
     with pytest.raises(ValidationError, match="queued_at"):
@@ -330,7 +349,8 @@ def test_b205_response_invariants_reject_ambiguous_restoration_or_pages() -> Non
         )
     with pytest.raises(ValidationError, match="option values"):
         _contract("WebchatConfirmation")(
-            submission_id=uuid4(), source_event_id=uuid4(), prompt="choose", expires_at=ISSUED,
+            submission_id=uuid4(), source_event_id=uuid4(), kind="HUMAN_INPUT",
+            prompt="choose", expires_at=ISSUED,
             options=[{"value": "same", "label": "first"}, {"value": "same", "label": "second"}],
         )
 

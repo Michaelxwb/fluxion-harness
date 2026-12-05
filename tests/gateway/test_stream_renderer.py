@@ -168,6 +168,31 @@ def test_task_accepted_writes_receipt_before_finalizing() -> None:
     assert renderer.finalized
 
 
+def test_interrupt_renders_prompt_when_the_channel_has_no_durable_push() -> None:
+    from muad_im_gateway.application.stream_renderer import TEXT_KIND
+
+    renderer = StreamRenderer(flush_interval_sec=0.0)
+    actions = renderer.apply(
+        SseEvent("interrupt.required", {"text_prompt": "是否继续？", "options": ["继续", "取消"]})
+    )
+
+    assert actions == (
+        RenderAction(TEXT_KIND, "是否继续？"),
+        RenderAction(TEXT_KIND, "继续\n取消"),
+    )
+    assert renderer.awaiting_input
+
+
+def test_interrupt_only_flushes_when_the_pump_owns_the_question() -> None:
+    renderer = StreamRenderer(flush_interval_sec=0.0, question_via_pump=True)
+    actions = renderer.apply(
+        SseEvent("interrupt.required", {"text_prompt": "是否继续？", "options": ["继续"]})
+    )
+
+    assert actions == ()
+    assert renderer.awaiting_input
+
+
 async def _run_once(
     adapter: WeComAdapter,
     probe: WeComProbe,
@@ -233,7 +258,7 @@ async def test_b115_stream_tail_is_complete_without_gateway_finalize(
 async def test_b115_interrupt_copy_stays_on_the_live_stream(
     adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
 ) -> None:
-    """中断/等待输入是**非 Run 终态**：仍由活跃回复流展示（终态正文另有单发送者）。"""
+    """中断/等待输入只停段并 flush 已输出正文；问题正文由持久出站发送。"""
     interrupted = await _run_once(
         adapter,
         probe,
@@ -246,22 +271,25 @@ async def test_b115_interrupt_copy_stays_on_the_live_stream(
                 {"prompt": "是否继续？", "options": ["继续", "取消"]},
             ),
         ],
-        expect="取消",
+        expect="分析中",
     )
     joined = "".join(_frame_text(frame) for frame in interrupted)
-    assert "分析中" in joined and "是否继续？" in joined and "取消" in joined
+    assert "分析中" in joined
+    assert "是否继续？" not in joined
+    assert "取消" not in joined
 
 
 async def test_b115_memory_confirmation_prefers_runtime_text_prompt(
     adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
 ) -> None:
-    """企微优先用 Runtime 给的 `text_prompt`（列表 + 短指令），不展示 canonical prompt。"""
+    """记忆确认正文也不走 SSE；只 flush 已输出正文，持久出站唯一发送。"""
     frames = await _run_once(
         adapter,
         probe,
         catalog,
         [
             ("run.created", {"run_id": "run-b115"}),
+            ("message.delta", {"delta": "分析中"}),
             (
                 "memory.confirmation_required",
                 {
@@ -270,10 +298,11 @@ async def test_b115_memory_confirmation_prefers_runtime_text_prompt(
                 },
             ),
         ],
-        expect="请回复“确认”或“拒绝”。",
+        expect="分析中",
     )
     rendered = "".join(_frame_text(frame) for frame in frames)
-    assert "- 键：user.name" in rendered
+    assert "分析中" in rendered
+    assert "- 键：user.name" not in rendered
     assert "CANONICAL_PROMPT_SHOULD_NOT_RENDER" not in rendered
 
 

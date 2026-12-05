@@ -249,6 +249,14 @@ async def test_local_b15_verified_quote_remains_evidence_and_expiry_is_at_most_f
     assert before < proposal.expires_at <= datetime.now(UTC) + timedelta(seconds=300)
     assert proposal.evidence.source_quote == proposal.candidate.source_quote == "记住蓝色"
     assert "来源原话：记住蓝色" in memory.suspend_request.prompt
+    from muad_agent_runtime.application.memory_proposals import _prompt
+
+    english = _prompt(
+        uuid4(), proposal, proposal.expires_at, for_text_channel=True, locale="en-US"
+    )
+    assert "Pending memory, candidate id:" in english
+    assert "Source quote: 记住蓝色" in english
+    assert "待保存记忆" not in english
     assert proposal.candidate_hash == memory_hash(proposal.candidate.model_dump(mode="json"))
     async with factory() as session:
         assert await session.scalar(sa.select(sa.func.count()).select_from(UserMemory)) == 0

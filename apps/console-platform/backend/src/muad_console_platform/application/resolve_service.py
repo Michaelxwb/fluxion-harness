@@ -45,6 +45,7 @@ from ..infrastructure.repositories.agent_access_grant_repository import AgentAcc
 from ..infrastructure.repositories.agent_repository import AgentRepository
 from ..infrastructure.repositories.model_deployment_repository import ModelDeploymentRepository
 from ..infrastructure.repositories.skill_repository import SkillRepository
+from ..infrastructure.skill_validator import VALIDATION_READY
 from .agent_mcp_service import AgentMcpService
 from .platform_settings_service import PlatformSettingsService
 from .runtime_credentials import selected_credential
@@ -462,6 +463,10 @@ class ScheduleResolveService:
         if artifact is None:
             raise _admission_error(
                 ErrorCode.SCHEDULE_DEPENDENCY_MISSING, "ARTIFACT_MISSING", REPAIR_REIMPORT_SKILL
+            )
+        if artifact.validation_status != VALIDATION_READY:
+            raise _admission_error(
+                ErrorCode.SCHEDULE_DEPENDENCY_MISSING, "ARTIFACT_INVALID", REPAIR_REIMPORT_SKILL
             )
         if skill.id not in {item.id for item, _artifact in effective}:
             raise _admission_error(

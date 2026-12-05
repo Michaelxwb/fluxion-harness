@@ -106,6 +106,7 @@ REQUIRED_KEYS = (
     "chat.composer.hint.text",
     "chat.composer.hint.paste",
     "chat.composer.hint.formats",
+    "chat.composer.answerPending",
     "chat.composer.error.empty",
     "chat.composer.error.entryRequired",
     "chat.composer.error.conversationRequired",
@@ -988,7 +989,7 @@ const PROPS_KEYS = [
   'outcomeUnknown',
   'inputFrozen',
   'runActive',
-  'waitingInput',
+  'cardPending',
   'stopDisabled'
 ];
 
@@ -1006,7 +1007,7 @@ function composerProps(scenario) {
     outcomeUnknown: false,
     inputFrozen: false,
     runActive: false,
-    waitingInput: false,
+    cardPending: false,
     stopDisabled: false
   };
   for (const key of PROPS_KEYS) {
@@ -1151,7 +1152,16 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         "text": SEND_TEXT,
         "attachments": [],
         "runActive": True,
-        "waitingInput": True,
+        "cardPending": True,
+    },
+    {
+        "id": "card-expired-zh",
+        "locale": "zh-CN",
+        "phase": "IDLE",
+        "text": SEND_TEXT,
+        "attachments": [],
+        "runActive": False,
+        "cardPending": False,
     },
     {
         "id": "disabled-zh",
@@ -1862,14 +1872,24 @@ def test_stop_action_is_the_same_icon_button_as_send(composer_render: dict[str, 
     assert not _is_disabled(markup, "chat-composer-stop")
 
 
-def test_waiting_input_keeps_send_enabled_and_stop_secondary(composer_render: dict[str, Any]) -> None:
-    """等待用户回答不是"运行中"：主操作必须是发送，停止保留为次要动作。"""
+def test_waiting_input_keeps_draft_and_stop_but_blocks_plain_send(composer_render: dict[str, Any]) -> None:
+    """等待输入时卡片负责回答；普通输入只保留草稿和停止，不能绕过 /resume。"""
     markup = composer_render["markup"]["waiting-input-zh"]
-    send = _tag(markup, "chat-composer-send")
+    assert 'data-testid="chat-composer-send"' not in markup
     stop = _tag(markup, "chat-composer-stop")
-    assert 'data-mode="send"' in send
-    assert 'aria-label="发送"' in send
-    assert not _is_disabled(markup, "chat-composer-send"), "有待发送文本时必须能提交答案"
     assert 'data-mode="stop"' in stop
     assert 'aria-label="停止生成"' in stop
     assert 'data-testid="chat-composer-input"' in markup
+    assert SEND_TEXT in markup, "草稿必须保留"
+    assert 'data-testid="chat-composer-card-note"' in markup
+    assert "请在上方回答" in markup
+    assert _is_disabled(markup, "chat-composer-attach"), "有效卡片存在时上传也应拦住"
+
+
+def test_expired_card_restores_plain_send_and_upload(composer_render: dict[str, Any]) -> None:
+    """只有已失效卡片时恢复普通输入：发送/上传可用，不再显示卡片提示。"""
+    markup = composer_render["markup"]["card-expired-zh"]
+    assert 'data-testid="chat-composer-send"' in markup
+    assert not _is_disabled(markup, "chat-composer-send")
+    assert not _is_disabled(markup, "chat-composer-attach")
+    assert 'data-testid="chat-composer-card-note"' not in markup

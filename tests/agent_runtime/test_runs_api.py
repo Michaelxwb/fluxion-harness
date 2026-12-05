@@ -92,6 +92,7 @@ async def _insert_run(
     *,
     lease_until: datetime | None = None,
     with_interrupt: bool = False,
+    human_options: list[dict[str, str]] | None = None,
     resolved: ResolveDefinitionResponse | None = None,
     entry_id: uuid.UUID = ENTRY_ID,
 ) -> tuple[uuid.UUID, uuid.UUID]:
@@ -150,10 +151,13 @@ async def _insert_run(
                     tenant_id=tenant.tenant_id,
                     run_id=run.id,
                     conversation_id=conversation.id,
-                    interrupt_type="CONFIRM",
-                    prompt_text="continue?",
-                    options_json=["yes", "no"],
+                    # 应用只写 HUMAN_INPUT / MEMORY_CONFIRMATION；旧 `CONFIRM` 夹具已不再出现。
+                    interrupt_type="HUMAN_INPUT",
+                    prompt_text="choose device",
+                    options_json=human_options if human_options is not None else ["yes", "no"],
+                    proposal_json={"allow_custom": False} if human_options is not None else None,
                     status="WAITING",
+                    expires_at=run.deadline_at,
                 )
             )
         await session.commit()
@@ -312,6 +316,236 @@ async def test_same_key_retry_replays_even_when_winner_commits_after_claim(
     assert misses["left"] == 0, "两次开环查询必须都已发生（否则没有覆盖并发次序）"
 
 
+async def test_memory_candidate_appearing_during_credentials_is_not_consumed(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """受理时没有题，凭据读取期间才出现的记忆候选不能被这条消息拒绝掉。"""
+    from muad_agent_runtime.application.run_service import RunService
+
+    conversation_id, run_id = await _insert_run(tenant, "WAITING_INPUT", resolved=resolved)
+    candidate_id = uuid.uuid4()
+    original = RunService._runtime_credentials
+
+    async def insert_candidate(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        async with get_session_factory()() as session:
+            session.add(
+                RunInterrupt(
+                    id=candidate_id,
+                    tenant_id=tenant.tenant_id,
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    interrupt_type="MEMORY_CONFIRMATION",
+                    prompt_text="保存这条记忆？",
+                    options_json=[],
+                    proposal_json={},
+                    status="WAITING",
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+            await session.commit()
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RunService, "_runtime_credentials", insert_candidate)
+    response = await client.post(
+        "/v1/runs",
+        json=_payload(tenant, "拒绝"),
+        headers=_headers(tenant),
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "RUN_BUSY"
+    async with get_session_factory()() as session:
+        candidate = await session.get(RunInterrupt, candidate_id)
+        assert candidate is not None and candidate.status == "WAITING"
+
+
+@pytest.mark.parametrize("channel_type", ["WEBCHAT", "MSSWWEB"])
+async def test_expired_run_and_card_are_finalized_before_new_message(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+    monkeypatch: pytest.MonkeyPatch,
+    channel_type: str,
+) -> None:
+    """卡片与 Run 都已到期、清理任务未跑：先按既有到期收尾，再按新消息受理。"""
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(
+        run_service_module,
+        "process_web_surface_channels",
+        lambda: ("WEBCHAT", "MSSWWEB"),
+    )
+    conversation_id, old_run_id = await _insert_run(
+        tenant,
+        "WAITING_INPUT",
+        with_interrupt=True,
+        human_options=HUMAN_OPTIONS,
+        resolved=resolved,
+    )
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, old_run_id)
+        interrupt = await session.scalar(
+            select(RunInterrupt).where(RunInterrupt.run_id == old_run_id)
+        )
+        assert run is not None and interrupt is not None
+        run.deadline_at = datetime.now(UTC) - timedelta(seconds=1)
+        interrupt.expires_at = datetime.now(UTC) - timedelta(seconds=2)
+        await session.commit()
+
+    response = await client.post(
+        "/v1/runs",
+        json={
+            "agent_id": str(tenant.agent_id),
+            "platform_user_id": str(tenant.platform_user_id),
+            "conversation_id": str(conversation_id),
+            "channel": {
+                "type": channel_type,
+                "entry_id": str(ENTRY_ID),
+                "bot_id": "bot-1",
+            },
+            "message": {"id": "expired-run-new-1", "type": "text", "text": "换个说法继续"},
+        },
+        headers=_headers(tenant),
+    )
+
+    assert response.status_code == 200, response.text
+    events = parse_sse(response.text)
+    assert events[0]["data"]["resumed"] is False
+    assert uuid.UUID(events[0]["run_id"]) != old_run_id
+    async with get_session_factory()() as session:
+        old = await session.get(RunRecord, old_run_id)
+        assert old is not None
+        assert old.status == "FAILED"
+        assert old.error_code == "RUN_DEADLINE_EXCEEDED"
+
+
+@pytest.mark.parametrize("channel_type", ["WEBCHAT", "MSSWWEB"])
+async def test_expired_web_card_restores_ordinary_input(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+    monkeypatch: pytest.MonkeyPatch,
+    channel_type: str,
+) -> None:
+    """卡片已过期：普通消息不再是"答题"，必须恢复为普通输入。"""
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(
+        run_service_module,
+        "process_web_surface_channels",
+        lambda: ("WEBCHAT", "MSSWWEB"),
+    )
+    conversation_id, run_id = await _insert_run(
+        tenant,
+        "WAITING_INPUT",
+        with_interrupt=True,
+        human_options=HUMAN_OPTIONS,
+        resolved=resolved,
+    )
+    async with get_session_factory()() as session:
+        interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
+        assert interrupt is not None
+        interrupt.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+
+    response = await client.post(
+        "/v1/runs",
+        json={
+            "agent_id": str(tenant.agent_id),
+            "platform_user_id": str(tenant.platform_user_id),
+            "conversation_id": str(conversation_id),
+            "channel": {
+                "type": channel_type,
+                "entry_id": str(ENTRY_ID),
+                "bot_id": "bot-1",
+            },
+            "message": {"id": "web-expired-card-1", "type": "text", "text": "换个说法继续"},
+        },
+        headers=_headers(tenant),
+    )
+
+    assert response.status_code == 200, response.text
+    events = parse_sse(response.text)
+    assert events[0]["data"]["resumed"] is True
+    assert events[0]["run_id"] == str(run_id)
+    assert events[-1]["type"] == "run.completed"
+
+
+async def test_memory_proposal_swap_between_precheck_and_write_is_not_answered(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """受理时看到的记忆候选 A 在写事务前被 B 顶替：原消息不能拒绝 B。"""
+    from muad_agent_runtime.application.run_service import RunService
+
+    conversation_id, run_id = await _insert_run(tenant, "WAITING_INPUT", resolved=resolved)
+    async with get_session_factory()() as session:
+        first = RunInterrupt(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            conversation_id=conversation_id,
+            interrupt_type="MEMORY_CONFIRMATION",
+            prompt_text="保存这条记忆？",
+            options_json=[],
+            proposal_json={
+                "submission_id": str(uuid.uuid4()),
+                "evidence": {"source_event_id": str(uuid.uuid4())},
+            },
+            status="WAITING",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        session.add(first)
+        await session.commit()
+        first_id = first.id
+    second_id = uuid.uuid4()
+
+    original_resume_active = RunService._resume_active
+
+    async def swap_before_write(self, active, *args, **kwargs):  # type: ignore[no-untyped-def]
+        async with get_session_factory()() as session:
+            row = await session.get(RunInterrupt, first_id)
+            assert row is not None
+            row.status = "RESOLVED"
+            row.resolution_json = {"outcome": "REJECTED"}
+            session.add(
+                RunInterrupt(
+                    id=second_id,
+                    tenant_id=tenant.tenant_id,
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    interrupt_type="MEMORY_CONFIRMATION",
+                    prompt_text="保存这条新记忆？",
+                    options_json=[],
+                    proposal_json={
+                        "submission_id": str(uuid.uuid4()),
+                        "evidence": {"source_event_id": str(uuid.uuid4())},
+                    },
+                    status="WAITING",
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+            await session.commit()
+        return await original_resume_active(self, active, *args, **kwargs)
+
+    monkeypatch.setattr(RunService, "_resume_active", swap_before_write)
+    response = await client.post(
+        "/v1/runs",
+        json=_payload(tenant, "拒绝"),
+        headers=_headers(tenant),
+    )
+
+    assert response.status_code == 410, response.text
+    assert response.json()["code"] == "MEMORY_CONFIRMATION_EXPIRED"
+    async with get_session_factory()() as session:
+        second = await session.get(RunInterrupt, second_id)
+        assert second is not None and second.status == "WAITING", "候选 B 不能被 A 的答案消费"
+
+
 async def test_create_run_auto_resumes_waiting_input_run(
     client: AsyncClient,
     tenant: TenantContext,
@@ -325,7 +559,7 @@ async def test_create_run_auto_resumes_waiting_input_run(
         json=_payload(tenant, "choose device 1"),
         headers=_headers(tenant),
     )
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     events = parse_sse(response.text)
     assert events[0]["type"] == "run.created"
     assert events[0]["data"]["resumed"] is True
@@ -341,7 +575,10 @@ async def test_create_run_auto_resumes_waiting_input_run(
         interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
         assert interrupt is not None
         assert interrupt.status == "RESOLVED"
-        assert interrupt.resolution_json == {"input": "choose device 1"}
+        assert interrupt.resolution_json == {
+            "input": "choose device 1",
+            "selections": [],
+        }
         assert interrupt.resolved_at is not None
 
         rows = (
@@ -415,12 +652,20 @@ async def test_resume_endpoint_completes_waiting_input_run(
     tenant: TenantContext,
     resolved: ResolveDefinitionResponse,
 ) -> None:
-    _, run_id = await _insert_run(tenant, "WAITING_INPUT", with_interrupt=True, resolved=resolved)
+    _, run_id = await _insert_run(
+        tenant,
+        "WAITING_INPUT",
+        with_interrupt=True,
+        human_options=HUMAN_OPTIONS,
+        resolved=resolved,
+    )
     response = await client.post(
         f"/v1/runs/{run_id}/resume",
         json={
             "platform_user_id": str(tenant.platform_user_id),
-            "input": {"id": "reply-1", "type": "text", "text": "device 1"},
+            "input": {"id": "reply-1", "type": "text", "text": "设备一"},
+            "answer_kind": "SELECTION",
+            "option_ids": ["device-1"],
         },
         headers=_headers(tenant),
     )
@@ -433,6 +678,115 @@ async def test_resume_endpoint_completes_waiting_input_run(
         interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
         assert interrupt is not None
         assert interrupt.status == "RESOLVED"
+
+
+HUMAN_OPTIONS = [
+    {"id": "device-1", "name": "设备一"},
+    {"id": "device-2", "name": "设备二"},
+]
+
+
+async def test_waiting_input_invalid_answer_returns_correction_without_consuming(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+) -> None:
+    _, run_id = await _insert_run(
+        tenant,
+        "WAITING_INPUT",
+        with_interrupt=True,
+        human_options=HUMAN_OPTIONS,
+        resolved=resolved,
+    )
+
+    response = await client.post(
+        "/v1/runs",
+        json=_payload(tenant, "设备四"),
+        headers=_headers(tenant),
+    )
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["code"] == "HUMAN_INPUT_INVALID"
+    assert body["data"]["question"] == "choose device"
+    assert body["data"]["options"] == [
+        {"number": 1, "label": "设备一"},
+        {"number": 2, "label": "设备二"},
+    ]
+    async with get_session_factory()() as session:
+        interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
+        assert interrupt is not None and interrupt.status == "WAITING"
+        users = await session.scalar(
+            select(sa.func.count())
+            .select_from(CanonicalEvent)
+            .where(
+                CanonicalEvent.run_id == run_id,
+                CanonicalEvent.event_type == "USER_MESSAGE",
+            )
+        )
+        assert users == 0
+
+
+async def test_waiting_input_position_answer_resolves_with_selections(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+) -> None:
+    _, run_id = await _insert_run(
+        tenant,
+        "WAITING_INPUT",
+        with_interrupt=True,
+        human_options=HUMAN_OPTIONS,
+        resolved=resolved,
+    )
+
+    response = await client.post(
+        "/v1/runs",
+        json=_payload(tenant, "选 2"),
+        headers=_headers(tenant),
+    )
+
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert events[0]["data"]["resumed"] is True
+    async with get_session_factory()() as session:
+        interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
+        assert interrupt is not None and interrupt.status == "RESOLVED"
+        assert interrupt.resolution_json == {
+            "input": "选 2",
+            "selections": [{"number": 2, "id": "device-2", "label": "设备二"}],
+        }
+
+
+async def test_old_card_binding_cannot_consume_the_current_question(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+) -> None:
+    _, run_id = await _insert_run(
+        tenant,
+        "WAITING_INPUT",
+        with_interrupt=True,
+        human_options=HUMAN_OPTIONS,
+        resolved=resolved,
+    )
+
+    response = await client.post(
+        f"/v1/runs/{run_id}/resume",
+        json={
+            "platform_user_id": str(tenant.platform_user_id),
+            "input": {"id": "reply-old", "type": "text", "text": "选 1"},
+            "submission_id": str(uuid.uuid4()),
+            "source_event_id": str(uuid.uuid4()),
+        },
+        headers=_headers(tenant),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "HUMAN_INPUT_CLOSED"
+    async with get_session_factory()() as session:
+        interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
+        assert interrupt is not None and interrupt.status == "WAITING"
 
 
 async def test_create_run_idempotency_key_replays_persisted_stream(
@@ -1118,3 +1472,49 @@ async def test_s15_webchat_adapter_has_no_dead_inbound_queue() -> None:
             assert not hasattr(adapter, attribute), attribute
     finally:
         await adapter.stop()
+
+
+@pytest.mark.parametrize("channel_type", ["WEBCHAT", "MSSWWEB"])
+async def test_web_plain_message_cannot_consume_a_waiting_card(
+    client: AsyncClient,
+    tenant: TenantContext,
+    resolved: ResolveDefinitionResponse,
+    monkeypatch: pytest.MonkeyPatch,
+    channel_type: str,
+) -> None:
+    """WEBCHAT/MSSWWEB 的普通 /v1/runs 消息不能替代绑定卡片的 /resume。"""
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(
+        run_service_module,
+        "process_web_surface_channels",
+        lambda: ("WEBCHAT", "MSSWWEB"),
+    )
+    conversation_id, run_id = await _insert_run(
+        tenant,
+        "WAITING_INPUT",
+        with_interrupt=True,
+        human_options=HUMAN_OPTIONS,
+        resolved=resolved,
+    )
+    response = await client.post(
+        "/v1/runs",
+        json={
+            "agent_id": str(tenant.agent_id),
+            "platform_user_id": str(tenant.platform_user_id),
+            "conversation_id": str(conversation_id),
+            "channel": {
+                "type": channel_type,
+                "entry_id": str(ENTRY_ID),
+                "bot_id": "bot-1",
+            },
+            "message": {"id": "web-plain-1", "type": "text", "text": "2"},
+        },
+        headers=_headers(tenant),
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
+    assert response.json()["data"] == {"reason": "CARD_REQUIRED"}
+    async with get_session_factory()() as session:
+        interrupt = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
+        assert interrupt is not None and interrupt.status == "WAITING"

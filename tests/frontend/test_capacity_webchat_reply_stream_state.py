@@ -345,10 +345,18 @@ const detailOf = (conversationId, runId, status, executionStatus, confirmation =
         }
 });
 const messagePage = (items) => ({ items, page: 1, page_size: 20, total: items.length, through_seq: 10 });
-const targetOf = (conversationId, runId, status = 'RUNNING', executionStatus = null, confirmation = null) => ({
+const targetOf = (
+  conversationId,
+  runId,
+  status = 'RUNNING',
+  executionStatus = null,
+  confirmation = null,
+  detailSeq = 0
+) => ({
   conversationId,
   runId,
   submissionId: null,
+  detailSeq,
   status,
   executionStatus,
   confirmation
@@ -982,6 +990,23 @@ const obs = {};
     options: controller.snapshot().run.confirmation.options.length,
     phase: controller.snapshot().streaming.phase
   };
+  const nextConfirmation = {
+    submission_id: 'SUB_B',
+    source_event_id: 'SRC_B',
+    kind: 'HUMAN_INPUT',
+    prompt: '下一题',
+    options: [{ value: 'next', label: '下一项' }],
+    expires_at: '2026-10-18T01:00:00Z'
+  };
+  controller.watch(
+    targetOf(CONVERSATION_1, RUN_A, 'WAITING_INPUT', null, nextConfirmation, 10)
+  );
+  obs.confirmationAfterFreshDetail =
+    controller.snapshot().run.confirmation === null
+      ? null
+      : controller.snapshot().run.confirmation.submission_id;
+  controller.watch(targetOf(CONVERSATION_1, RUN_A, 'WAITING_INPUT', null, null, 11));
+  obs.confirmationAfterNullDetail = controller.snapshot().run.confirmation;
   pushFrame('a1', stageFrame(RUN_A, CONVERSATION_1, 5, stageOf('RUNNING')));
   await until('确认后恢复执行', () => controller.snapshot().run.status === 'RUNNING');
   obs.resumedAfterConfirmation = {
@@ -1446,6 +1471,12 @@ def test_b282_streaming_projection_carries_persistent_phases_and_confirmation(
     assert events["confirmationAfterStaleDetail"] is True, (
         "同一 Run 重复观察不得用选取瞬间的旧详情擦掉流里已落地的确认"
     )
+    assert events["confirmationAfterFreshDetail"] == "SUB_B", (
+        "详情水位已覆盖流事实时，刷新必须能替换成下一题"
+    )
+    assert events["confirmationAfterNullDetail"] is None, (
+        "详情水位已覆盖流事实时，权威 null 必须清掉旧卡"
+    )
     waiting_input = events["phaseWaitingInput"]
     assert waiting_input["phase"] == "waiting-input"
     assert events["resumedAfterConfirmation"] == {"phase": "running", "confirmation": None}
@@ -1471,6 +1502,7 @@ def test_b282_visible_target_derives_from_the_visible_selection(events: dict[str
         "conversationId": CONVERSATION_1,
         "runId": RUN_A,
         "submissionId": None,
+        "detailSeq": 10,
         "status": "WAITING_INPUT",
         "executionStatus": {
             "stage": "WAITING_INPUT",

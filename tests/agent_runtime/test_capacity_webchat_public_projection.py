@@ -653,6 +653,7 @@ async def test_b251_stream_seam_projects_the_complete_safe_confirmation_only(
         payload={
             "submission_id": str(submission_id),
             "source_event_id": str(source_event_id),
+            "kind": "MEMORY",
             "prompt": "请选择",
             "options": [{"value": "17", "label": "原始选项"}],
             "expires_at": expires_at.isoformat(),

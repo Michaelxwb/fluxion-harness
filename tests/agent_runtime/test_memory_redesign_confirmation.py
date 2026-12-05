@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_runtime.application.run_submission import SUBMISSION_REJECTED
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     MemoryCommandReceipt,
@@ -51,7 +52,8 @@ async def test_pending_memory_emits_live_public_confirmation(async_tool_database
         text_prompt = event.payload_json["text_prompt"]
         assert "有效至：" not in text_prompt, "文本渠道不重复展示期限字段"
         assert "- 谓词：" in text_prompt, "文本渠道按列表逐行展示候选"
-        assert "\n\n请回复“确认”或“拒绝”。" in text_prompt, "回复指令单独成行"
+        assert "请回复「确认」或「拒绝」" in text_prompt, "回复指令单独成行"
+        assert "/stop" in text_prompt, "文本渠道必须给出退出方式"
         projector = WebchatPublicProjector(run_id=stack.run.id, conversation_id=stack.run.conversation_id)
         projected = projector.project(
             SseEvent(type=event.stream_type, data=event.payload_json, run_id=str(stack.run.id),
@@ -102,13 +104,11 @@ async def test_b15_gateway_replay_delivers_exact_persisted_prompt_and_confirmati
             for event in await rows(stack, CanonicalEvent)
             if event.event_type == "MEMORY_CONFIRMATION_REQUIRED"
         )
-        assert reply.texts == [shown.payload_json["text_prompt"]]
+        assert reply.texts == []
         assert shown.payload_json["text_prompt"] != shown.payload_json["prompt"]
         assert "- 谓词：" in shown.payload_json["text_prompt"], "企微按列表逐行展示字段"
         assert "有效至：" not in shown.payload_json["text_prompt"], "文本渠道不重复展示期限字段"
-        assert "\n\n请回复“确认”或“拒绝”。" in shown.payload_json["text_prompt"], (
-            "回复指令必须单独成行"
-        )
+        assert "/stop" in shown.payload_json["text_prompt"], "文本渠道必须给出退出方式"
         displayed = tuple(reply.texts)
         assert reply.finished == 1 and await rows(stack, UserMemory) == []
         incoming = envelope(f"确认 {stack.proposal_id}")
@@ -146,7 +146,7 @@ async def test_b15_gateway_invalid_answer_preserves_waiting_and_exact_pending_co
 ):
     async with confirmation_stack(async_tool_database, monkeypatch) as stack:
         gateway, adapter = pipeline(stack), Adapter()
-        assert await gateway.handle(adapter, envelope(answer)) is False
+        assert await gateway.handle(adapter, envelope(answer)) is True
         assert (await rows(stack, RunInterrupt))[0].status == "WAITING"
         assert (await rows(stack, RunRecord))[0].status == "WAITING_INPUT"
         assert await rows(stack, UserMemory) == [] and stack.captured == []
@@ -285,7 +285,7 @@ async def test_memory_command_bypasses_gateway_stream_lock_but_runtime_busy_cann
                 assert incoming.message_id in adapter.replies
                 reply = adapter.replies[incoming.message_id]
                 assert reply.finished == 1 and reply.texts
-                assert "/stop" in "".join(reply.texts) and "已有任务执行中" in "".join(reply.texts)
+                assert "/stop" in "".join(reply.texts) and "暂未处理" in "".join(reply.texts)
         finally:
             consumer.cancel()
             with suppress(asyncio.CancelledError):
@@ -427,7 +427,14 @@ async def test_local_b15_invalid_input_keeps_waiting_and_writes_nothing(
         assert exc.value.code == ErrorCode.MEMORY_CONFIRMATION_INVALID
         assert (await rows(stack, RunRecord))[0].status == "WAITING_INPUT"
         assert (await rows(stack, RunInterrupt))[0].status == "WAITING"
-        assert before == (len(await rows(stack, CanonicalEvent)), len(await rows(stack, RunSubmission)))
+        events, submissions = before
+        assert events == len(await rows(stack, CanonicalEvent))
+        after = await rows(stack, RunSubmission)
+        rejected = [row for row in after if row.status == SUBMISSION_REJECTED]
+        assert len(after) == submissions + 1
+        assert [row.terminal_result_json["code"] for row in rejected] == [
+            ErrorCode.MEMORY_CONFIRMATION_INVALID.value
+        ]
         assert stack.captured == [] and await rows(stack, UserMemory) == []
 
 
@@ -695,6 +702,7 @@ async def test_local_b15_explicit_resume_keeps_real_input_id_distinct_from_trans
             row for row in await rows(stack, CanonicalEvent) if row.id == memory.confirmation_event_id
         )
         assert user.payload_json["message_id"] == "real-input-id"
+        assert (await rows(stack, RunRecord))[0].input_message_id == "real-input-id"
         submission = next(row for row in await rows(stack, RunSubmission) if row.id == user.submission_id)
         assert submission.idempotency_key == "transport-key"
 
@@ -779,13 +787,14 @@ async def test_free_form_human_input_has_no_confirmation_card(async_tool_databas
     assert card.allow_custom is True
 
 
-def _option_interrupt(*, allow_custom: bool | None):
+def _option_interrupt(*, allow_custom: bool | None, run=None):
     from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt
 
     return RunInterrupt(
-        tenant_id="t",
-        run_id=uuid4(),
-        conversation_id=uuid4(),
+        id=uuid4(),
+        tenant_id=run.tenant_id if run is not None else "t",
+        run_id=run.id if run is not None else uuid4(),
+        conversation_id=run.conversation_id if run is not None else uuid4(),
         interrupt_type="HUMAN_INPUT",
         prompt_text="选择客户",
         options_json=[{"id": "c1", "name": "客户一"}, {"id": "c2", "name": "客户二"}],
@@ -795,24 +804,31 @@ def _option_interrupt(*, allow_custom: bool | None):
 
 
 async def test_resume_rejects_free_text_when_custom_not_allowed(async_tool_database):
-    """默认（allow_custom 缺省/false）带选项时只接受候选 id，自定义文本被拒。"""
+    """默认（allow_custom 缺省/false）带选项时只接受位置或唯一 label，自定义文本被拒。"""
     from muad_agent_runtime.application.run_resume import resolve_generic_interrupts
     from muad_api import AppError
     from muad_api.error_codes import ErrorCode
 
     from tests.agent_runtime.memory_confirmation_support import source
 
-    factory, _run, _identity, _submission = await source(async_tool_database)
+    factory, run, _identity, submission_id = await source(async_tool_database)
     for allow_custom in (None, False):
-        row = _option_interrupt(allow_custom=allow_custom)
+        row = _option_interrupt(allow_custom=allow_custom, run=run)
         async with factory() as session:
             with pytest.raises(AppError) as excinfo:
-                await resolve_generic_interrupts(session, [row], "客户三")
-            assert excinfo.value.code == ErrorCode.COMMON_VALIDATION_ERROR
-            # 命中候选 id 仍然可以
+                await resolve_generic_interrupts(
+                    session, run, [row], "客户三", submission_id=submission_id
+                )
+            assert excinfo.value.code == ErrorCode.HUMAN_INPUT_INVALID
+            # 位置和 label 仍然可以
             row.status = "WAITING"
-            await resolve_generic_interrupts(session, [row], "c1")
-            assert row.resolution_json == {"input": "c1"}
+            await resolve_generic_interrupts(
+                session, run, [row], "选 1", submission_id=submission_id
+            )
+            assert row.resolution_json == {
+                "input": "选 1",
+                "selections": [{"number": 1, "id": "c1", "label": "客户一"}],
+            }
 
 
 async def test_resume_accepts_free_text_when_custom_allowed(async_tool_database):
@@ -821,21 +837,28 @@ async def test_resume_accepts_free_text_when_custom_allowed(async_tool_database)
 
     from tests.agent_runtime.memory_confirmation_support import source
 
-    factory, _run, _identity, _submission = await source(async_tool_database)
-    row = _option_interrupt(allow_custom=True)
+    factory, run, _identity, submission_id = await source(async_tool_database)
+    row = _option_interrupt(allow_custom=True, run=run)
     async with factory() as session:
-        await resolve_generic_interrupts(session, [row], "以上都不对，用客户四")
+        await resolve_generic_interrupts(
+            session, run, [row], "以上都不对，用客户四", submission_id=submission_id
+        )
     assert row.status == "RESOLVED"
-    assert row.resolution_json == {"input": "以上都不对，用客户四"}
+    assert row.resolution_json == {
+        "input": "以上都不对，用客户四",
+        "selections": [],
+        "custom": ["以上都不对，用客户四"],
+    }
 
 
-def _multi_interrupt(*, allow_custom: bool = False):
+def _multi_interrupt(*, allow_custom: bool = False, run=None):
     from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt
 
     return RunInterrupt(
-        tenant_id="t",
-        run_id=uuid4(),
-        conversation_id=uuid4(),
+        id=uuid4(),
+        tenant_id=run.tenant_id if run is not None else "t",
+        run_id=run.id if run is not None else uuid4(),
+        conversation_id=run.conversation_id if run is not None else uuid4(),
         interrupt_type="HUMAN_INPUT",
         prompt_text="选择客户（可多选）",
         options_json=[
@@ -849,17 +872,25 @@ def _multi_interrupt(*, allow_custom: bool = False):
 
 
 async def test_resume_multi_select_accepts_multiple_ids(async_tool_database):
-    """多选：换行分隔的多个 id 全部命中候选时接受，回灌含 selections。"""
+    """多选：换行分隔的多个位置全部命中候选时接受，回灌含 selections。"""
     from muad_agent_runtime.application.run_resume import resolve_generic_interrupts
 
     from tests.agent_runtime.memory_confirmation_support import source
 
-    factory, _run, _identity, _submission = await source(async_tool_database)
-    row = _multi_interrupt()
+    factory, run, _identity, submission_id = await source(async_tool_database)
+    row = _multi_interrupt(run=run)
     async with factory() as session:
-        await resolve_generic_interrupts(session, [row], "c1\nc3")
+        await resolve_generic_interrupts(
+            session, run, [row], "选 1\n3", submission_id=submission_id
+        )
     assert row.status == "RESOLVED"
-    assert row.resolution_json == {"input": "c1\nc3", "selections": ["c1", "c3"]}
+    assert row.resolution_json == {
+        "input": "选 1\n3",
+        "selections": [
+            {"number": 1, "id": "c1", "label": "客户一"},
+            {"number": 3, "id": "c3", "label": "客户三"},
+        ],
+    }
 
 
 async def test_resume_multi_select_rejects_unknown_id(async_tool_database):
@@ -870,23 +901,61 @@ async def test_resume_multi_select_rejects_unknown_id(async_tool_database):
 
     from tests.agent_runtime.memory_confirmation_support import source
 
-    factory, _run, _identity, _submission = await source(async_tool_database)
-    row = _multi_interrupt()
+    factory, run, _identity, submission_id = await source(async_tool_database)
+    row = _multi_interrupt(run=run)
     async with factory() as session:
         with pytest.raises(AppError) as excinfo:
-            await resolve_generic_interrupts(session, [row], "c1\ncX")
-        assert excinfo.value.code == ErrorCode.COMMON_VALIDATION_ERROR
+            await resolve_generic_interrupts(
+                session, run, [row], "选 1\ncX", submission_id=submission_id
+            )
+        assert excinfo.value.code == ErrorCode.HUMAN_INPUT_INVALID
 
 
 async def test_resume_multi_select_allows_custom_when_enabled(async_tool_database):
-    """多选 + allow_custom：混入未知项也接受（自由补充），并保留全部。"""
+    """多选 + allow_custom：另起一行「答 ...」作为自定义，编号仍作为选择。"""
     from muad_agent_runtime.application.run_resume import resolve_generic_interrupts
 
     from tests.agent_runtime.memory_confirmation_support import source
 
-    factory, _run, _identity, _submission = await source(async_tool_database)
-    row = _multi_interrupt(allow_custom=True)
+    factory, run, _identity, submission_id = await source(async_tool_database)
+    row = _multi_interrupt(allow_custom=True, run=run)
     async with factory() as session:
-        await resolve_generic_interrupts(session, [row], "c1\n客户四")
+        await resolve_generic_interrupts(
+            session, run, [row], "选 1\n答 客户四", submission_id=submission_id
+        )
     assert row.status == "RESOLVED"
-    assert row.resolution_json == {"input": "c1\n客户四", "selections": ["c1", "客户四"]}
+    assert row.resolution_json == {
+        "input": "选 1\n答 客户四",
+        "selections": [{"number": 1, "id": "c1", "label": "客户一"}],
+        "custom": ["客户四"],
+    }
+
+
+async def test_expired_generic_human_input_is_not_projected_as_an_active_card(
+    async_tool_database,
+):
+    """过期但仍为 WAITING 的普通问答不能在详情里继续显示成可操作卡片。"""
+    from muad_agent_runtime.application.webchat_history import WebchatHistoryService
+
+    from tests.agent_runtime.memory_confirmation_support import source
+
+    factory, run, _identity, _submission = await source(async_tool_database)
+    async with factory.begin() as session:
+        current = await session.get(RunRecord, run.id)
+        assert current is not None
+        current.status = "WAITING_INPUT"
+        session.add(
+            RunInterrupt(
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                interrupt_type="HUMAN_INPUT",
+                prompt_text="选一个",
+                options_json=[{"id": "a", "name": "A"}],
+                status="WAITING",
+                expires_at=datetime.now(UTC) - timedelta(seconds=1),
+            )
+        )
+    async with factory() as session:
+        card = await WebchatHistoryService(session)._confirmation_view(run)
+    assert card is None

@@ -30,7 +30,6 @@ logger = get_logger(__name__)
 DEDUPE_VALUE = "1"
 IN_FLIGHT_PREFIX = "in-flight:"
 DELIVERED_PREFIX = "delivered:"
-
 #: 比较值再删除：释放占位只对**自己的**占位生效。
 _RELEASE_SCRIPT = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then

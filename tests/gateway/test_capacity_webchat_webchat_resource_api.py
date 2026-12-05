@@ -1100,6 +1100,9 @@ async def test_b252_cancel_and_resume_bind_the_original_run_and_replay(
         "input": {"id": RESUME_MESSAGE_ID, "type": "text", "text": f"确认 {SUBMISSION_ID}"},
         "submission_id": str(SUBMISSION_ID),
         "source_event_id": str(SOURCE_EVENT_ID),
+        "answer_kind": "TEXT",
+        "option_ids": [],
+        "custom_text": None,
     }
     assert resume_call.headers["idempotency-key"] == RESUME_MESSAGE_ID
 
@@ -1167,3 +1170,31 @@ def test_b252_resource_api_modules_hold_no_database() -> None:
                 assert all("sqlalchemy" not in alias.name for alias in node.names), relative
             elif isinstance(node, ast.ImportFrom):
                 assert "sqlalchemy" not in (node.module or ""), relative
+
+
+async def test_resume_forwards_structured_selection_to_runtime(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+) -> None:
+    """普通 ask_user 的选项 ID 与自定义原文分开转发，网关不再拼成一条文本。"""
+    async with _gateway_client(stub_console, runtime_probe) as client:
+        response = await client.post(
+            RESUME_URL,
+            headers=_chat_headers(),
+            json={
+                "submission_id": str(SUBMISSION_ID),
+                "source_event_id": str(SOURCE_EVENT_ID),
+                "message_id": "structured-resume-1",
+                "answer_kind": "SELECTION",
+                "option_ids": ["c1", "c2"],
+                "custom_text": "2",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    body = runtime_probe.calls[f"/v1/runs/{RUN_ID}/resume"][0].body
+    assert body["answer_kind"] == "SELECTION"
+    assert body["option_ids"] == ["c1", "c2"]
+    assert body["custom_text"] == "2"
+    assert body["input"]["text"] == ""

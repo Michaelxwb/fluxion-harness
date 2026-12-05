@@ -46,6 +46,7 @@ class _Replies:
     def __init__(self) -> None:
         self.streams: list[tuple[str, str]] = []
         self.finished: list[str] = []
+        self.finished_flag = False
 
     async def resolve_message(self, **_: object) -> _Target:
         return _Target()
@@ -54,7 +55,7 @@ class _Replies:
         return None
 
     async def is_finished(self, **_: object) -> bool:
-        return False
+        return self.finished_flag
 
     async def remember_stream(self, *, stream_id: str, last_text: str, **_: object) -> None:
         self.streams.append((stream_id, last_text))
@@ -241,3 +242,58 @@ async def test_delivery_terminal_keeps_newer_buffer_text() -> None:
         )
     )
     assert channel.frames[-1] == ("记忆已保存。请确认是否保存这条偏好。", True)
+
+
+async def test_late_question_after_finished_stream_is_actively_sent_not_false_success() -> None:
+    """原回复流已关闭时，迟到提问必须走主动发送；不能返回 DELIVERED 而实际零发送。"""
+    now = [100.0]
+    executor, channel, replies = _executor(now)
+    replies.finished_flag = True
+
+    result = await executor.execute(
+        _command(
+            DeliveryKind.TERMINAL,
+            text="请选择导出范围",
+            payload={"question": True},
+        )
+    )
+
+    assert result.status is CommandStatus.DEGRADED
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.actives == ["请选择导出范围"]
+    assert channel.frames == []
+
+
+async def test_late_text_after_finished_stream_is_actively_sent_not_dropped() -> None:
+    """独立文本在流关闭后必须主动发送；静默 ACCEPTED 会让 Gateway 误 ACK。"""
+    now = [100.0]
+    executor, channel, replies = _executor(now)
+    replies.finished_flag = True
+
+    result = await executor.execute(
+        _command(DeliveryKind.TEXT, text="这次回答没有生效：问题已结束")
+    )
+
+    assert result.status is CommandStatus.DEGRADED
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.actives == ["这次回答没有生效：问题已结束"]
+
+
+async def test_late_receipt_after_finished_stream_is_actively_sent() -> None:
+    """错误回执在流关闭后也要主动发送，并如实返回 DEGRADED。"""
+    now = [100.0]
+    executor, channel, replies = _executor(now)
+    replies.finished_flag = True
+
+    result = await executor.execute(
+        _command(
+            DeliveryKind.TERMINAL,
+            text="这次回答没有生效",
+            delivery_key="gateway:error:m-1",
+            payload={"receipt": True},
+        )
+    )
+
+    assert result.status is CommandStatus.DEGRADED
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.actives == ["这次回答没有生效"]

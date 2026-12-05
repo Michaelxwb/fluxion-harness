@@ -3,26 +3,33 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import pytest
 from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
 from muad_api import AppError
 from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
 from muad_contracts import ChannelResolveRequest, ChannelResolveResponse, DeliveryMessage, DeliveryRouteInput
+from muad_contracts.im import DeliveryKind, InboundEvent
 from muad_im_gateway.application.inbound import (
+    DEDUPE_TTL_SEC,
     DELTA_FLUSH_INTERVAL_SEC,
     InboundPipeline,
 )
+from muad_im_gateway.application.inbound_streams import MAX_ATTEMPTS, InboundStreamConsumer
 from muad_im_gateway.application.ports import (
     NullPlatformSettingsClient,
     PlatformSettingsSnapshot,
 )
 from muad_im_gateway.application.runtime_client import SseEvent
-from muad_im_gateway.channels.base import ChannelAdapterUnavailable
+from muad_im_gateway.channels.base import ChannelAdapterUnavailable, ChannelRegistry
 from muad_im_gateway.channels.fake import FakeChannelAdapter
+from muad_im_gateway.channels.routed import OutboundReplySession
 from muad_im_gateway.infrastructure.dedupe import (
     DEDUPE_VALUE,
     DedupeStore,
@@ -308,8 +315,33 @@ async def test_interrupt_required_flushes_and_sends_prompt(catalog: MessageCatal
     await pipeline.handle(adapter, make_envelope())
 
     assert _streamed_chunks(adapter) == [("分析中",)]
-    # design §3.4.1：中断先 flush 已缓冲文本，再把 prompt 与 options 发给用户
-    assert _sent_texts(adapter) == ["将对 2 台设备执行策略检查，是否继续？", "继续\n取消"]
+    # design §2：问题正文只由 Runtime 持久出站发送；SSE 只 flush 已输出正文并停段。
+    assert _sent_texts(adapter) == []
+
+
+async def test_interrupt_required_renders_prompt_without_durable_push(
+    catalog: MessageCatalog,
+) -> None:
+    """没有持久投递泵的通道仍需由本轮回复把问题正文送达，不能静默丢掉。"""
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = FakeRuntimeClient(
+        [
+            SseEvent(type="run.created", data={"run_id": "run-hook"}),
+            SseEvent(type="message.delta", data={"delta": "分析中"}),
+            SseEvent(
+                type="interrupt.required",
+                data={"text_prompt": "是否继续？", "options": ["继续", "取消"]},
+            ),
+        ]
+    )
+    adapter = FakeChannelAdapter("HOOK")
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+
+    await pipeline.handle(adapter, make_envelope(channel="HOOK"))
+
+    assert _streamed_chunks(adapter) == [("分析中",)]
+    assert _sent_texts(adapter) == ["是否继续？", "继续\n取消"]
 
 
 async def test_stream_ending_without_terminal_event_replies_broken(catalog: MessageCatalog) -> None:
@@ -343,6 +375,61 @@ async def test_persisted_waiting_stage_does_not_emit_a_broken_stream_notice(cata
     await _pipeline(console, runtime, catalog=catalog).handle(adapter, make_envelope())
 
     assert _sent_texts(adapter) == []
+
+
+class _RecordingOutboundSink:
+    def __init__(self) -> None:
+        self.commands: list[dict[str, Any]] = []
+
+    async def enqueue(self, **kwargs: Any) -> Any:
+        self.commands.append(kwargs)
+        return uuid4()
+
+    async def await_result(self, command_id: Any, *, timeout_sec: float) -> dict[str, str]:
+        return {"status": "DELIVERED"}
+
+
+class _BrokenReceiptSink(_RecordingOutboundSink):
+    """回执入队失败开关：用来验证业务拒绝已确定时只重试回执、不重跑业务。"""
+
+    broken = True
+
+    async def enqueue(self, **kwargs: Any) -> Any:
+        if kwargs.get("receipt") is True and self.broken:
+            raise RuntimeError("delivery store down")
+        return await super().enqueue(**kwargs)
+
+
+class _RoutedAdapter(FakeChannelAdapter):
+    def __init__(self, *, sink: _RecordingOutboundSink | None = None) -> None:
+        super().__init__("WECOM")
+        self.sink = sink or _RecordingOutboundSink()
+        self.sessions: list[OutboundReplySession] = []
+
+    def open_reply(self, route: DeliveryRouteInput, message_id: str) -> OutboundReplySession:
+        session = OutboundReplySession(self.sink, route, message_id=message_id)
+        self.sessions.append(session)
+        return session
+
+
+async def test_routed_waiting_input_leaves_stream_open_for_durable_question(
+    catalog: MessageCatalog,
+) -> None:
+    """问题正文由持久投递替换同一条流；Gateway 不能抢先 finish，否则问题会被丢弃。"""
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = FakeRuntimeClient([
+        SseEvent(type="run.created", data={"run_id": "run-question"}),
+        SseEvent(type="message.delta", data={"delta": "半句"}),
+        SseEvent(type="interrupt.required", data={"prompt": "请确认"}),
+    ])
+    adapter = _RoutedAdapter()
+
+    await _pipeline(console, runtime, catalog=catalog).handle(adapter, make_envelope())
+
+    kinds = [command["kind"] for command in adapter.sink.commands]
+    assert DeliveryKind.TERMINAL not in kinds
+    assert adapter.sessions and adapter.sessions[0]._closed  # noqa: SLF001 - 断言本地会话已释放
 
 
 async def test_run_failed_uses_catalog_error_code(tmp_path: Path) -> None:
@@ -392,9 +479,82 @@ async def test_run_busy_error_envelope_replies_catalog_text(catalog: MessageCata
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    await pipeline.handle(adapter, make_envelope())
+    accepted = await pipeline.handle(adapter, make_envelope())
 
-    assert _sent_texts(adapter) == ["当前会话已有任务执行中，可发送 /stop 停止"]
+    assert accepted is True, "已回复 RUN_BUSY 的消息必须消费，不能靠平台重投再处理一次"
+    assert _sent_texts(adapter) == [
+        "上一条还在处理，这条暂未处理。稍后回复可能和新问题无关；可稍后重发，或发 /stop 停止。"
+    ]
+
+
+async def test_run_busy_reply_failure_keeps_the_message_retryable(
+    catalog: MessageCatalog,
+) -> None:
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = FakeRuntimeClient()
+    runtime.run_error = AppError(ErrorCode.RUN_BUSY)
+    adapter = _BrokenSendAdapter()
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+
+    accepted = await pipeline.handle(adapter, make_envelope())
+
+    assert accepted is None, "RUN_BUSY 文案没发出去时必须保留重投资格"
+
+
+async def test_human_input_invalid_consumes_the_message_after_clarify_reply(
+    catalog: MessageCatalog,
+) -> None:
+    """E-01：等待中的严格问题收到普通文本，回执本身必须被消费（否则会重投到死信）。"""
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = FakeRuntimeClient()
+    runtime.run_error = AppError(
+        ErrorCode.HUMAN_INPUT_INVALID,
+        data={
+            "question": "周末去公园还是看电影？（严格单选，只能选 1 或 2）",
+            "options": [
+                {"number": 1, "label": "去公园"},
+                {"number": 2, "label": "看电影"},
+            ],
+            "allow_custom": False,
+            "multi_select": False,
+        },
+    )
+    adapter = FakeChannelAdapter()
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+
+    accepted = await pipeline.handle(adapter, make_envelope())
+
+    assert accepted is True
+    assert _sent_texts(adapter) == [
+        "我还在等你回答：周末去公园还是看电影？（严格单选，只能选 1 或 2）\n"
+        "1. 去公园\n"
+        "2. 看电影\n"
+        "回复「选 <编号>」。\n"
+        "发「/stop」可结束本次操作，然后继续提问。"
+    ]
+
+
+async def test_human_input_clarify_send_failure_keeps_the_message_retryable(
+    catalog: MessageCatalog,
+) -> None:
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = FakeRuntimeClient()
+    runtime.run_error = AppError(
+        ErrorCode.HUMAN_INPUT_INVALID,
+        data={
+            "question": "周末去公园还是看电影？",
+            "options": [{"number": 1, "label": "去公园"}],
+        },
+    )
+    adapter = _BrokenSendAdapter()
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+
+    accepted = await pipeline.handle(adapter, make_envelope())
+
+    assert accepted is None
 
 
 async def test_error_with_rendered_message_uses_it_not_placeholder(catalog: MessageCatalog) -> None:
@@ -794,8 +954,9 @@ async def test_dependency_failure_before_acceptance_keeps_the_message_retryable(
     )
     envelope = make_envelope(message_id="transient")
 
-    await pipeline.handle(adapter, envelope)
+    accepted = await pipeline.handle(adapter, envelope)
 
+    assert accepted is False, "受理前的依赖故障必须保持可重投"
     assert runtime.run_requests == []
     assert _sent_texts(adapter), "依赖故障也必须让用户看见（此前只落一条 unexpected 日志）"
 
@@ -851,3 +1012,91 @@ async def test_idle_tick_flushes_the_buffered_delta(catalog: MessageCatalog) -> 
         gate.set()
         if not task.done():
             await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.parametrize("release_unavailable", [False, True])
+async def test_reclaimed_receipt_replays_original_admission_key(
+    catalog: MessageCatalog, monkeypatch: pytest.MonkeyPatch, release_unavailable: bool,
+) -> None:
+    from muad_im_gateway.channels import routed
+
+    monkeypatch.setattr(routed, "FINISH_ATTEMPTS", 1)
+    now = 0.0
+
+    class UnavailableDedupe(InMemoryDedupeStore):
+        async def release(self, key: str, owner: str) -> bool:
+            if release_unavailable and now == 0:
+                raise DedupeStoreError("release unavailable")
+            return await super().release(key, owner)
+
+        async def get_value(self, key: str) -> str | None:
+            if now == 1:
+                raise DedupeStoreError("read unavailable")
+            return await super().get_value(key)
+
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = FakeRuntimeClient()
+    runtime.run_error = AppError(ErrorCode.RUN_BUSY)
+    adapter = _RoutedAdapter(sink=_BrokenReceiptSink())
+    pipeline = _pipeline(
+        console, runtime, catalog=catalog, dedupe=UnavailableDedupe(clock=lambda: now),
+    )
+    redis = AsyncMock()
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    consumer = InboundStreamConsumer(
+        redis, registry=registry, pipeline=pipeline, shards=1, max_inflight=1,
+    )
+    event = InboundEvent(
+        event_id=uuid4(), channel=adapter.name, tenant_id="tenant-1", bot_id="bot-1",
+        external_message_id="receipt-reclaim", external_user_id="user-1",
+        text="请处理", received_at=datetime.now(UTC),
+    )
+    entry = {"event": event.model_dump_json()}
+    await consumer._process("inbound", "1-0", entry)
+    redis.xack.assert_not_awaited()
+    adapter.sink.broken = False
+    if release_unavailable:
+        for attempt in range(MAX_ATTEMPTS + 1):
+            now = float(attempt + 1)
+            await consumer._process("inbound", "1-0", entry)
+        assert runtime.run_keys == [event.external_message_id]
+        redis.xack.assert_not_awaited()
+        redis.xadd.assert_not_awaited()
+
+    now = DEDUPE_TTL_SEC + 1
+    await consumer._process("inbound", "1-0", entry)
+    redis.xack.assert_awaited_once()
+    redis.incr.assert_not_awaited()
+    assert runtime.run_keys == [event.external_message_id] * 2
+    receipts = [command for command in adapter.sink.commands if command.get("receipt")]
+    assert len(receipts) == 1
+    assert receipts[0]["delivery_key"] == f"gateway:error:{event.external_message_id}"
+
+
+async def test_run_busy_receipt_is_persisted_terminally_with_a_stable_delivery_key(
+    catalog: MessageCatalog,
+) -> None:
+    """业务拒绝已确定：终态回执入队即 ACK，Connector 重试/去重，不回跑原消息。"""
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    runtime = FakeRuntimeClient()
+    runtime.run_error = AppError(ErrorCode.RUN_BUSY)
+    adapter = _RoutedAdapter()
+    pipeline = _pipeline(console, runtime, catalog=catalog)
+    envelope = make_envelope(message_id="busy-receipt-1")
+
+    accepted = await pipeline.handle(adapter, envelope)
+
+    assert accepted is True
+    assert adapter.sink.commands, "RUN_BUSY 回执必须入队"
+    command = adapter.sink.commands[-1]
+    assert command["kind"] is DeliveryKind.TERMINAL
+    assert command["receipt"] is True
+    assert command["delivery_key"] == "gateway:error:busy-receipt-1"
+    assert command["text"].startswith("上一条还在处理")
+
+    calls = len(runtime.run_requests)
+    await pipeline.handle(adapter, envelope)
+    assert len(runtime.run_requests) == calls, "已 ACK 的同一条消息不能再次执行"

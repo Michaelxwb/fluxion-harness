@@ -44,6 +44,9 @@ class SharedSettings(BaseSettings):
     inbound_stream_lost_after_sec: int = Field(default=60, ge=1)
     #: 投递 facade 等待 Connector 结果的有界窗口（超时回可重试错误，不把占位当成功）。
     delivery_stream_wait_sec: float = Field(default=10.0, gt=0)
+    #: 同一会话已有活跃 Run 时，新消息在返回 RUN_BUSY 前等待终态提交的有界预算。
+    #: 只覆盖“正文已展示、RUN_COMPLETED 尚未提交”的窗口；不排队、不写历史。
+    run_finalization_wait_ms: int = Field(default=1000, ge=0, le=5000)
 
     artifact_root: str = "./.data/artifacts"
     skill_cache_root: str = "./.data/skill-cache"

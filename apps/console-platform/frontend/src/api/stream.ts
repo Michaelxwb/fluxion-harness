@@ -837,6 +837,7 @@ function readConfirmation(source: Record<string, unknown>): WebchatConfirmation 
   return {
     submission_id: readString(source, 'submission_id'),
     source_event_id: readString(source, 'source_event_id'),
+    kind: source['kind'] === 'MEMORY' ? 'MEMORY' : 'HUMAN_INPUT',
     prompt: readString(source, 'prompt'),
     options: parsed,
     expires_at: readString(source, 'expires_at'),

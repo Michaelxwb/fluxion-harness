@@ -31,7 +31,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Protocol, cast
@@ -345,18 +345,25 @@ def _consume_task_exception(task: asyncio.Task[None]) -> None:
         task.exception()
 
 
-def _hint_payload(tenant_id: str, conversation_id: uuid.UUID) -> str:
-    return f"{tenant_id}|{conversation_id}"
+def _hint_payload(
+    tenant_id: str, conversation_id: uuid.UUID, *, state_change: bool
+) -> str:
+    return f"{tenant_id}|{conversation_id}|{'1' if state_change else '0'}"
 
 
-def _parse_hint(payload: str) -> tuple[str, uuid.UUID] | None:
-    tenant_id, _, raw = payload.partition("|")
-    if not tenant_id or not raw:
+def _parse_hint(payload: str) -> tuple[str, uuid.UUID, bool] | None:
+    """解析提示；缺失状态标记的旧发布方按“状态变化”处理（宁可多唤醒，不丢终态）。"""
+    tenant_id, _, rest = payload.partition("|")
+    if not tenant_id or not rest:
         return None
+    raw, _, flag = rest.rpartition("|")
+    if not raw:
+        raw, flag = rest, ""
     try:
-        return tenant_id, uuid.UUID(raw)
+        conversation_id = uuid.UUID(raw)
     except ValueError:
         return None
+    return tenant_id, conversation_id, flag != "0"
 
 
 def _tail_queries(
@@ -401,6 +408,28 @@ def _tail_queries(
     return watermark, page, page_with_watermark
 
 
+@dataclass(eq=False)
+class ChangeWaiter:
+    """受理边界的一次性等待者：先登记再读状态，读与等待之间到的提示不会丢。"""
+
+    _event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def wake(self) -> None:
+        self._event.set()
+
+    def reset(self) -> None:
+        self._event.clear()
+
+    async def wait(self, timeout_sec: float) -> bool:
+        if self._event.is_set():
+            return True
+        try:
+            await asyncio.wait_for(self._event.wait(), timeout=max(0.0, timeout_sec))
+            return True
+        except TimeoutError:
+            return False
+
+
 class EventTailHub:
     """进程内共享追尾协调器：按会话共享上游读取，提交后唤醒，超时按 PG 有界补查。"""
 
@@ -423,6 +452,8 @@ class EventTailHub:
         self._window_rows = window_rows
         self._hint: WakeupHint = hint or NullWakeupHint()
         self._channels: dict[tuple[str, uuid.UUID], _Channel] = {}
+        #: 一次性状态等待者（受理边界等终态）：只等状态变化提示，不建立 SSE 订阅。
+        self._waiters: dict[tuple[str, uuid.UUID], set[ChangeWaiter]] = {}
         self._stats = TailHubStats()
         self._listener: asyncio.Task[None] | None = None
         #: 进程级补查调度：一次批量水位查询覆盖所有活跃会话，避免每流一个超时查询。
@@ -436,8 +467,17 @@ class EventTailHub:
 
     # ---------------------------------------------------------------- 提交后唤醒
 
-    async def publish(self, *, tenant_id: str, conversation_id: uuid.UUID) -> None:
+    async def publish(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: uuid.UUID,
+        state_change: bool = False,
+    ) -> None:
         """提交后唤醒（调用点必须在事务提交之后）：先本地唤醒，再尽力发跨进程提示。
+
+        `state_change` 只唤醒受理边界的状态等待者；普通流事件只唤醒 SSE 订阅者，
+        避免逐条增量都把准入复核放大成一次 Run 状态查询。
 
         提示是可选加速：失败只计数并降级为 PG 有界补查（`hint_failures`/`hint_degraded`），
         绝不把失败抛回写入路径，也不改写任何事实。
@@ -445,10 +485,16 @@ class EventTailHub:
         channel = self._channels.get((tenant_id, conversation_id))
         if channel is not None:
             self._wake(channel)
+        if state_change:
+            self._wake_waiters((tenant_id, conversation_id))
         if not self._hint.enabled:
             return
         try:
-            await self._hint.publish(_hint_payload(tenant_id, conversation_id))
+            await self._hint.publish(
+                _hint_payload(
+                    tenant_id, conversation_id, state_change=state_change
+                )
+            )
         except Exception:  # noqa: BLE001 —— hint 只影响唤醒时延，不影响事实与结果
             self._stats.hint_failures += 1
             record_tail_outcome("hint_failure")
@@ -461,6 +507,28 @@ class EventTailHub:
         record_tail_outcome("wakeup")
         for subscriber in channel.subscribers:
             subscriber.waiter.set()
+
+    def _wake_waiters(self, key: tuple[str, uuid.UUID]) -> None:
+        for waiter in self._waiters.get(key, ()):
+            waiter.wake()
+
+    @asynccontextmanager
+    async def change_waiter(
+        self, *, tenant_id: str, conversation_id: uuid.UUID
+    ) -> AsyncIterator[ChangeWaiter]:
+        """登记状态等待者；调用方在登记**之后**才读状态，再等这个 waiter。"""
+        self._ensure_listener()
+        key = (tenant_id, conversation_id)
+        waiter = ChangeWaiter()
+        self._waiters.setdefault(key, set()).add(waiter)
+        try:
+            yield waiter
+        finally:
+            waiters = self._waiters.get(key)
+            if waiters is not None:
+                waiters.discard(waiter)
+                if not waiters:
+                    self._waiters.pop(key, None)
 
     # ------------------------------------------------------------------- 追尾
 
@@ -770,10 +838,16 @@ class EventTailHub:
         while True:
             try:
                 async for payload in self._hint.listen():
-                    key = _parse_hint(payload)
-                    channel = self._channels.get(key) if key is not None else None
+                    parsed = _parse_hint(payload)
+                    if parsed is None:
+                        continue
+                    tenant_id, conversation_id, state_change = parsed
+                    key = (tenant_id, conversation_id)
+                    channel = self._channels.get(key)
                     if channel is not None:
                         self._wake(channel)
+                    if state_change:
+                        self._wake_waiters(key)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 —— hint 只影响时延，退避后重试

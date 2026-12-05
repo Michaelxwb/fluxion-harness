@@ -1,8 +1,22 @@
 from typing import Any, cast
 
+import pytest
 from httpx import AsyncClient
+from muad_api import AppError
+from muad_console_platform.application.resolve_service import ScheduleResolveService
+from muad_console_platform.application.skill_artifact_validation import (
+    CONTRACT_INVALID,
+    require_activation_contract,
+    revalidate_skill_versions,
+)
+from muad_console_platform.infrastructure.db import get_session_factory
+from muad_console_platform.infrastructure.models.control import Skill, SkillArtifact
+from muad_console_platform.infrastructure.skill_artifact_store import write_artifact
+from muad_console_platform.infrastructure.skill_validator import checksum_of
+from sqlalchemy import select
 
 from console_skill.conftest import ARTIFACT_CHECKSUM, SkillContext
+from console_skill.packages import skill_md, zip_bytes
 from tests.internal_service import internal_service_token, service_headers  # noqa: F401  (fixture 注册)
 
 RESOLVE_URL = "/internal/runtime/resolve-definition"
@@ -110,3 +124,55 @@ async def test_resolve_excludes_other_tenant_skill(
 ) -> None:
     keys = {skill["key"] for skill in (await _resolve(client, skill_env))["skills"]}
     assert "skill-other-tenant" not in keys
+
+
+async def test_revalidation_excludes_legacy_executables_and_preserves_instructions(
+    client: AsyncClient, skill_env: SkillContext, tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ARTIFACT_ROOT", str(tmp_path))
+    async with get_session_factory()() as session, session.begin():
+        rows = await session.execute(
+            select(Skill.key, SkillArtifact)
+            .join(SkillArtifact, SkillArtifact.id == Skill.current_artifact_id)
+            .where(Skill.tenant_id == skill_env.tenant_id)
+        )
+        for skill_key, artifact in rows:
+            files = {"SKILL.md": skill_md("Legacy Skill")}
+            if skill_key == "skill-all":
+                files["muad.skill.json"] = '{"entrypoint":"bin/start.py"}'
+                files["bin/start.py"] = "print('run')\n"
+            content = zip_bytes(files)
+            artifact.checksum = checksum_of(content)
+            write_artifact(artifact.storage_key, content)
+
+    async with get_session_factory()() as session, session.begin():
+        invalid = await revalidate_skill_versions(session, skill_env.tenant_id)
+        assert [version.artifact_id for version in invalid] == [skill_env.artifact_all_id]
+        invalid_artifact = await session.get(SkillArtifact, skill_env.artifact_all_id)
+        assert invalid_artifact is not None
+        with pytest.raises(AppError, match="SKILL_PACKAGE_INVALID"):
+            await require_activation_contract(invalid_artifact)
+        with pytest.raises(AppError, match="SCHEDULE_DEPENDENCY_MISSING") as rejected:
+            await ScheduleResolveService(session)._require_skill(
+                skill_env.tenant_id, skill_env.skill_all_id, []
+            )
+        assert rejected.value.data == {
+            "admission_code": "ARTIFACT_INVALID", "repair": "REIMPORT_SKILL"
+        }
+
+    skills = (await _resolve(client, skill_env))["skills"]
+    assert {skill["key"] for skill in skills} == {"skill-granted"}
+
+
+async def test_revalidation_records_unreadable_archives(
+    skill_env: SkillContext, tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """归档文件缺失/不可读也必须被记录为不可用，而不是让整个清单中断。"""
+    monkeypatch.setenv("ARTIFACT_ROOT", str(tmp_path))
+    async with get_session_factory()() as session, session.begin():
+        invalid = await revalidate_skill_versions(session, skill_env.tenant_id)
+        assert skill_env.artifact_all_id in {version.artifact_id for version in invalid}
+        artifact = await session.get(SkillArtifact, skill_env.artifact_all_id)
+        assert artifact is not None
+        assert artifact.validation_status == "INVALID"
+        assert artifact.validation_message == CONTRACT_INVALID

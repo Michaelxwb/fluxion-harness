@@ -558,6 +558,7 @@ observations.resume = {
       submission_id: SUBMISSION_ID,
       source_event_id: SOURCE_EVENT_ID,
       message_id: MESSAGE_ID,
+      answer_kind: 'TEXT',
       selection: 'CONFIRM'
     },
     signalOption
@@ -603,6 +604,7 @@ observations.guards = {
       submission_id: SUBMISSION_ID,
       source_event_id: SOURCE_EVENT_ID,
       message_id: MESSAGE_ID,
+      answer_kind: 'TEXT',
       selection: ' '
     })
   ),
@@ -935,6 +937,7 @@ def test_real_client_maps_conversation_message_and_control_routes(webchat: dict[
         "submission_id": SUBMISSION_ID,
         "source_event_id": SOURCE_EVENT_ID,
         "message_id": MESSAGE_ID,
+        "answer_kind": "TEXT",
         "selection": "CONFIRM",
     }, "恢复必须显式绑定原 Run/submission/source，不改用会话最新指针"
     assert webchat["resume"]["result"]["status"] == "RUNNING"
@@ -1146,7 +1149,10 @@ def test_module_source_keeps_dtos_and_client_contract_strict() -> None:
         "submission_id: string;",
         "source_event_id: string;",
         "message_id: string;",
-        "selection: string;",
+        "answer_kind: 'TEXT' | 'SELECTION';",
+        "selection?: string;",
+        "option_ids?: string[];",
+        "custom_text?: string | null;",
     ):
         assert field in types, f"WebchatResumeInput 缺少字段：{field}"
 

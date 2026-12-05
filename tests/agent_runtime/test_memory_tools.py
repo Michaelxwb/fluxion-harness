@@ -253,6 +253,11 @@ async def test_remember_schema_enumerates_taxonomy_predicates(async_tool_databas
     tools(async_tool_database, context()).register(registry)
     schema = registry.get("remember").input_schema
     assert schema["properties"]["predicate"]["enum"] == sorted(PREDICATES_BY_KEY)
+    description = schema["properties"]["predicate"]["description"]
+    assert "PREFERENCE:" in description and "FACT:" in description and "NOTE:" in description
+    assert "how_to_address" in description and "preference" in description
+    assert "arbitrary likes/dislikes" in description
+    assert "predicate=preference" in registry.get("remember").description
     assert "content" in schema["properties"]
 
 
@@ -271,3 +276,8 @@ async def test_remember_rejects_invented_predicate_with_taxonomy_code(async_tool
             call=ToolCall(call_id="invented-predicate", name="remember"),
         )
     assert exc.value.code == "MEMORY_TAXONOMY_INVALID"
+    assert exc.value.detail is not None
+    assert exc.value.detail["memory_kind"] == "FACT"
+    assert exc.value.detail["predicate"] == "name"
+    assert "role" in exc.value.detail["allowed_by_kind"]["FACT"]
+    assert "NOTE" in exc.value.detail["hint"]

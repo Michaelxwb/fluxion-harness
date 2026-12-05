@@ -496,7 +496,7 @@ class CanonicalEvent(StandardColumnsMixin, Base):
             postgresql_where=sa.text(
                 "is_deleted = false AND event_type IN ("
                 "'USER_MESSAGE','ASSISTANT_MESSAGE','MEMORY_CONFIRMATION_RESOLVED',"
-                "'TOOL_CALL','ASSISTANT_TURN','TOOL_TASK_ACCEPTED',"
+                "'HUMAN_INPUT_RESOLVED','TOOL_CALL','ASSISTANT_TURN','TOOL_TASK_ACCEPTED',"
                 "'BACKGROUND_RESULT','TOOL_SUBMISSION_FAILED')"
             ),
         ),

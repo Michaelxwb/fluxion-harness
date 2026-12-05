@@ -96,6 +96,7 @@ DELETE_SCHEDULE_TOOL = "delete_schedule"
 GET_TASK_TOOL = "get_task"
 LIST_TASKS_TOOL = "list_tasks"
 CANCEL_TASK_TOOL = "cancel_task"
+ANSWER_TASK_TOOL = "answer_task"
 
 #: 终态任务：只能新建，不能改时间也不能恢复（design §3.2.10 / E-13）。
 TERMINAL_SCHEDULE_STATUSES = frozenset({ScheduleStatus.ENDED.value, ScheduleStatus.CANCELLED.value})
@@ -356,6 +357,11 @@ def _uuid_arg(arguments: Mapping[str, Any], key: str) -> uuid.UUID:
         raise TaskToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, f"{key} must be a UUID") from exc
 
 
+def _answer_idempotency_key(context: TaskSubmissionContext, call_id: str) -> str:
+    source = str(context.source_run_id) if context.source_run_id else "adhoc"
+    return f"answer:{source}:{call_id[:120]}"
+
+
 def _object_arg(arguments: Mapping[str, Any], key: str) -> dict[str, Any] | None:
     value = arguments.get(key)
     if value is None:
@@ -376,6 +382,13 @@ def _query(arguments: Mapping[str, Any]) -> dict[str, Any]:
 
 def _task_summary(data: Mapping[str, Any]) -> dict[str, Any]:
     return {key: data.get(key) for key in TASK_SUMMARY_KEYS}
+
+
+def _task_detail(data: Mapping[str, Any]) -> dict[str, Any]:
+    detail = _task_summary(data)
+    pending = data.get("pending_human")
+    detail["pending_human"] = dict(pending) if isinstance(pending, Mapping) else None
+    return detail
 
 
 Handler = Callable[..., Awaitable[Any]]
@@ -817,6 +830,26 @@ class BackgroundTaskToolSet:
                 _schema({"task_id": _STRING}, ("task_id",)),
                 ToolEffect.WRITE,
                 self._cancel_task,
+                ToolConcurrency.SERIAL,
+                None,
+            ),
+            (
+                ANSWER_TASK_TOOL,
+                "Answer the human question of a WAITING_HUMAN background task. First call "
+                "get_task; pass its task_id and pending_human.interaction_id, plus a response "
+                "object that matches pending_human.input_schema. If the schema is empty, use "
+                '{"answer": "<free text>"}. The task_id is cross-checked before any task state '
+                "changes, so a wrong id is rejected without resuming another task.",
+                _schema(
+                    {
+                        "interaction_id": _STRING,
+                        "response": _OBJECT,
+                        "task_id": _STRING,
+                    },
+                    ("interaction_id", "response", "task_id"),
+                ),
+                ToolEffect.WRITE,
+                self._answer_task,
                 ToolConcurrency.SERIAL,
                 None,
             ),
@@ -1275,7 +1308,7 @@ class BackgroundTaskToolSet:
             trace_id=self._context.trace_id,
             actor_user_id=self._context.actor_user_id,
         )
-        return _task_summary(data)
+        return _task_detail(data)
 
     async def _list_tasks(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
         data = await self._client.list_tasks(
@@ -1294,6 +1327,32 @@ class BackgroundTaskToolSet:
             trace_id=self._context.trace_id,
             actor_user_id=self._context.actor_user_id,
         )
+
+    async def _answer_task(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
+        interaction_id = _uuid_arg(arguments, "interaction_id")
+        expected_task = _uuid_arg(arguments, "task_id")
+        response = _object_arg(arguments, "response")
+        if response is None:
+            raise TaskToolError(
+                ErrorCode.COMMON_VALIDATION_ERROR.value,
+                "response must be a JSON object",
+            )
+        data = await self._client.respond_human(
+            tenant_id=self._context.tenant_id,
+            actor_user_id=self._context.actor_user_id,
+            agent_id=self._context.agent.id,
+            interaction_id=interaction_id,
+            response=response,
+            expected_task_id=expected_task,
+            idempotency_key=_answer_idempotency_key(self._context, call_id),
+            trace_id=self._context.trace_id,
+        )
+        if str(data.get("execution_id")) != str(expected_task):
+            raise TaskToolError(
+                ErrorCode.COMMON_VALIDATION_ERROR.value,
+                "task_id does not match the interaction",
+            )
+        return data
 
 
 def _draft_card(response: Mapping[str, Any], *, kind: DraftKind) -> WebchatScheduleDraftReady:
@@ -1328,6 +1387,7 @@ def _editable_target(target: Mapping[str, Any]) -> None:
 
 
 __all__ = [
+    "ANSWER_TASK_TOOL",
     "CANCEL_SCHEDULE_TOOL",
     "CANCEL_TASK_TOOL",
     "DRAFT_SCHEDULE_TOOL",

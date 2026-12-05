@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from ..infrastructure.models.runtime import Conversation, RunRecord, RuntimeSnapshot
 from .execution_status import project_execution_status
+from .human_input_parser import StructuredHumanAnswer
 from .memory_confirmation_resume import ConfirmationBinding
 
 
@@ -41,11 +42,20 @@ class ResumeRunRequest(BaseModel):
     #: 不给 —— 半个绑定不是请求语义，显式拒绝；给了就在锁内逐项复核（`ConfirmationBinding`）。
     submission_id: uuid.UUID | None = None
     source_event_id: uuid.UUID | None = None
+    #: 普通 ask_user 卡片的提交载荷：选项 id 与自定义原文分开，禁止再用文本语法解释。
+    answer_kind: Literal["TEXT", "SELECTION"] = "TEXT"
+    option_ids: list[str] = []
+    custom_text: str | None = None
 
     @model_validator(mode="after")
     def _confirmation_binding_is_complete(self) -> Self:
         if (self.submission_id is None) != (self.source_event_id is None):
             raise ValueError("confirmation binding requires both submission_id and source_event_id")
+        if self.answer_kind == "TEXT":
+            if self.option_ids or self.custom_text is not None:
+                raise ValueError("TEXT answer cannot carry option_ids/custom_text")
+        elif not self.option_ids and self.custom_text is None:
+            raise ValueError("SELECTION answer requires option_ids or custom_text")
         return self
 
     def confirmation_binding(self) -> ConfirmationBinding | None:
@@ -54,6 +64,13 @@ class ResumeRunRequest(BaseModel):
             return None
         return ConfirmationBinding(
             submission_id=self.submission_id, source_event_id=self.source_event_id
+        )
+
+    def structured_answer(self) -> StructuredHumanAnswer | None:
+        if self.answer_kind != "SELECTION":
+            return None
+        return StructuredHumanAnswer(
+            option_ids=tuple(self.option_ids), custom_text=self.custom_text
         )
 
 

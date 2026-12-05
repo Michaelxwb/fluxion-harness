@@ -277,9 +277,9 @@ def _build_inbound(
         # Run 终态交付的同键协调（设计 §3.6）：活跃会话收尾与兜底主动交付共用
         # `run:{run_id}:terminal`，经 Runtime 的受信 API-18 端口 reserve/ack（网关不持库）。
         channel_delivery=ActiveChannelDelivery(runtime, permission=ConsoleDeliveryPermission(console)),
-        # 聊天入口的用户动作（TASK-025）：Draft 确认走 Worker 的 API-27，Human 回答先由
-        # Runtime 按 user+agent+会话裁决——Gateway 不直接改 Execution，也不猜是哪一个问题。
-        schedules=ChatScheduleService(owner=worker, routes=runtime, tenant_id=settings.default_tenant_id),
+        # 聊天入口的用户动作：Draft 确认走 Worker 的 API-27。普通文本只进聊天 Run，
+        # 任务异常 Human 由聊天 Agent 的 answer_task 处理，Gateway 不再逐条消息查询待答。
+        schedules=ChatScheduleService(owner=worker, tenant_id=settings.default_tenant_id),
         # 在飞受理上限：每进程启动预算（§3.7 GATEWAY_MAX_CONCURRENT_HANDLERS）。
         max_concurrent_handlers=settings.gateway_max_concurrent_handlers,
         # 排队上限（全局/每路由/命令三条）：同一处启动预算（§3.7 GATEWAY_MAX_PENDING_*）。

@@ -52,6 +52,8 @@ class ConnectorCommandSink(Protocol):
         stream_id: str | None = None,
         status: bool = False,
         priority: bool = False,
+        delivery_key: str | None = None,
+        receipt: bool = False,
     ) -> uuid.UUID: ...
 
     async def await_result(
@@ -152,10 +154,14 @@ class OutboundReplySession:
         self._sent = True
 
     async def reply_once(self, text: str) -> None:
+        """独立文本：入队后**有界等待 Connector 的真实结论**，不能“入队即送达”。
+
+        错误回执的 ACK 依赖这个结论：发送失败必须让调用方保留可重投，而不是静默消费。
+        """
         if not text:
             return
         try:
-            await self._sink.enqueue(
+            command_id = await self._sink.enqueue(
                 channel=self._route.channel,
                 route=self._route,
                 kind=DeliveryKind.TEXT,
@@ -164,8 +170,38 @@ class OutboundReplySession:
                 run_id=self._run_id,
                 stream_id=self._stream_id,
             )
+            result = await self._sink.await_result(
+                command_id, timeout_sec=self._wait_sec
+            )
         except Exception as exc:  # noqa: BLE001 - 统一翻译成渠道不可用
             raise ChannelAdapterUnavailable("reply text enqueue failed") from exc
+        if result is None or str(result.get("status")) not in ("DELIVERED", "DEGRADED"):
+            raise ChannelAdapterUnavailable("reply text not confirmed")
+
+    async def fail_receipt(self, text: str, *, delivery_key: str) -> None:
+        """终态错误回执：稳定交付键 + TERMINAL，关闭原状态流，不等待 Connector。"""
+        if not text:
+            return
+        for attempt in range(FINISH_ATTEMPTS):
+            try:
+                await self._sink.enqueue(
+                    channel=self._route.channel,
+                    route=self._route,
+                    kind=DeliveryKind.TERMINAL,
+                    text=text,
+                    message_id=self._message_id,
+                    run_id=self._run_id,
+                    stream_id=self._stream_id,
+                    delivery_key=delivery_key,
+                    receipt=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - 入队失败先做有界重试
+                if attempt + 1 >= FINISH_ATTEMPTS:
+                    raise ChannelAdapterUnavailable("receipt enqueue failed") from exc
+                await asyncio.sleep(FINISH_RETRY_DELAY_SEC)
+                continue
+            self._closed = True
+            return
 
     async def flush_now(self) -> None:
         """本实现的每次 `stream` 都已入队（无内部缓冲），无需强制刷新。"""

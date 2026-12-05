@@ -407,9 +407,17 @@ class CommandExecutor:
             bot_id=command.bot_id,
             message_id=command.message_id,
         ):
-            # 该消息的流已经由终态/收尾关闭：迟到文本不得重新打开气泡。
+            # 该消息的流已经关闭：独立文本不能假装送达，也不重开原气泡；用主动发送
+            # 落一条新消息，并如实标记 DEGRADED（回执 ACK 依赖这个真实结论）。
+            await self._adapter.send_active(
+                route, DeliveryMessage(text=command.text)
+            )
             return self._result(
-                command, CommandStatus.ACCEPTED, detail="stream already finished", epoch=lease.epoch
+                command,
+                CommandStatus.DEGRADED,
+                code=RESULT_CODE_REPLY_EXPIRED,
+                detail="text active send (stream already finished)",
+                epoch=lease.epoch,
             )
         if reply_ref is not None:
             try:
@@ -490,7 +498,19 @@ class CommandExecutor:
             bot_id=command.bot_id,
             message_id=command.message_id,
         ):
-            # 活跃会话已经收过尾（任务受理/等待输入等）：持久链不得再发一帧覆盖气泡。
+            # 活跃会话已经收过尾：普通终态不得再开一帧覆盖气泡；但**提问/错误回执**不能
+            # 因此被静默判成功——原流关闭时改用主动发送，并如实标 DEGRADED。
+            if (command.payload.get("question") or command.payload.get("receipt")) and command.text:
+                await self._adapter.send_active(
+                    route, DeliveryMessage(text=command.text)
+                )
+                return self._result(
+                    command,
+                    CommandStatus.DEGRADED,
+                    code=RESULT_CODE_REPLY_EXPIRED,
+                    detail="question active send (stream already finished)",
+                    epoch=lease.epoch,
+                )
             return self._result(
                 command, CommandStatus.DELIVERED, detail="stream already finished", epoch=lease.epoch
             )
@@ -499,7 +519,14 @@ class CommandExecutor:
         # 持久投递链的终态是**完整替换**（不能把 final_text 追加到已流出的增量后面，
         # 否则正文会重复）；空正文时用已流出的增量收尾。Gateway 自己的收尾命令仍沿用
         # “缓冲 + 命令正文”的既有口径（等待输入等非终态场景）。
-        if command.delivery_key:
+        if command.payload.get("question"):
+            # 问题要在同一条流里替换临时状态，但问题之前已经流出的正文不能丢。
+            text = (
+                f"{buffered}\n\n{command.text}"
+                if buffered and command.text and command.text not in buffered
+                else (command.text or buffered)
+            )
+        elif command.delivery_key:
             text = (
                 buffered
                 if buffered and command.text and command.text in buffered

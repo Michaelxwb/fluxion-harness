@@ -35,7 +35,7 @@ from muad_contracts.memory import (
     RememberMemoryInput,
     ScopeState,
 )
-from muad_contracts.memory_taxonomy import PREDICATES_BY_KEY
+from muad_contracts.memory_taxonomy import CORE_PREDICATES, PREDICATES_BY_KEY
 from muad_contracts.tasks import ContractModel
 from muad_logging import get_logger
 from pydantic import ValidationError
@@ -58,7 +58,10 @@ REMEMBER_TOOL, RECALL_TOOL, FORGET_TOOL = "remember", "recall", "forget"
 REMEMBER_DESCRIPTION = (
     "Propose a durable fact or preference for the current user to confirm. This does not save it: "
     "the user must confirm the complete candidate shown by Runtime. Never claim it is saved from "
-    "this tool's confirmation_required receipt. Do not propose secrets or temporary task state."
+    "this tool's confirmation_required receipt. Do not propose secrets or temporary task state. "
+    "Likes, dislikes and general preferences must use memory_kind=PREFERENCE with "
+    "predicate=preference; use memory_kind=NOTE with predicate=general only for free-form notes "
+    "that are not preferences."
 )
 RECALL_DESCRIPTION = (
     "Retrieve the current user's memory using a text query, optional category or exact memory_key. "
@@ -189,15 +192,40 @@ def _recall_payload(
     return json.dumps(document, ensure_ascii=False)
 
 
+def _predicate_description() -> str:
+    groups: dict[str, list[str]] = {}
+    for item in CORE_PREDICATES:
+        groups.setdefault(item.kind, []).append(item.key)
+    listing = "; ".join(f"{kind}: {', '.join(sorted(keys))}" for kind, keys in sorted(groups.items()))
+    return (
+        f"Taxonomy predicate code; it must match memory_kind ({listing}). "
+        "Use how_to_address when the user says how to address them (for example a nickname). "
+        "Use preference for arbitrary likes/dislikes that do not match a specific predicate."
+    )
+
+
+def _taxonomy_detail(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    allowed: dict[str, list[str]] = {}
+    for item in CORE_PREDICATES:
+        allowed.setdefault(item.kind, []).append(item.key)
+    return {
+        "memory_kind": arguments.get("memory_kind"),
+        "predicate": arguments.get("predicate"),
+        "allowed_by_kind": {kind: sorted(keys) for kind, keys in allowed.items()},
+        "hint": (
+            "PREFERENCE requires a specific preference predicate; for free-form notes "
+            "use memory_kind=NOTE with predicate=general."
+        ),
+    }
+
+
 def _remember_schema() -> dict[str, Any]:
     """The model must pick a taxonomy predicate; an invented one is a schema violation."""
 
     schema = RememberMemoryInput.model_json_schema()
     properties = schema.setdefault("properties", {})
     properties.setdefault("predicate", {})["enum"] = sorted(PREDICATES_BY_KEY)
-    properties["predicate"]["description"] = (
-        "Taxonomy predicate code; it must match memory_kind."
-    )
+    properties["predicate"]["description"] = _predicate_description()
     properties.setdefault("content", {})["description"] = (
         'Structured value object, e.g. {"value": "Bingo"} for FACT/PREFERENCE or '
         '{"text": "..."} for NOTE.'
@@ -270,7 +298,12 @@ class MemoryToolSet:
                 raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
             receipt = await self._confirmation.propose(candidate, call_id=call.call_id)
         except AppError as exc:
-            raise ToolError(str(exc.code), str(exc.code), retryable=True) from exc
+            detail = (
+                _taxonomy_detail(arguments)
+                if str(exc.code) == str(ErrorCode.MEMORY_TAXONOMY_INVALID)
+                else None
+            )
+            raise ToolError(str(exc.code), str(exc.code), detail=detail, retryable=True) from exc
         logger.info("memory_confirmation_proposed", extra={"run_id": str(self._loader.cache.run_id)})
         return ToolResult(receipt.model_dump_json())
 

@@ -40,6 +40,7 @@ def _notification(seq: int, **changes: object) -> dict[str, object]:
     ("run.terminal", {"status": "COMPLETED"}),
     ("run.error", {"code": "MODEL_CAPACITY_UNAVAILABLE", "retryable": True}),
     ("confirmation.required", {"submission_id": str(uuid4()), "source_event_id": str(uuid4()),
+                               "kind": "HUMAN_INPUT",
                                "prompt": "请选择", "options": [{"value": "17", "label": "原始选项"}],
                                "expires_at": STAMP.isoformat()}),
     ("artifact.created", {"artifact_id": str(uuid4()), "kind": "DOCUMENT", "media_type": "application/pdf",

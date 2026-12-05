@@ -34,6 +34,7 @@ from ..infrastructure.skill_artifact_store import (
     write_artifact,
 )
 from ..infrastructure.skill_validator import (
+    VALIDATION_READY,
     ValidatedSkillPackage,
     checksum_of,
     invalid_package,
@@ -50,6 +51,7 @@ from .dto import (
     SkillUpdateRequest,
     SkillUserGrantItem,
 )
+from .skill_artifact_validation import require_activation_contract
 from .skill_audit import SkillAuditAction, SkillAuditEvent
 
 AUDIT_SKILL = "SKILL"
@@ -59,7 +61,6 @@ AUDIT_ARTIFACT = "SKILL_ARTIFACT"
 AUDIT_GRANT = "SKILL_USER_GRANT"
 AUDIT_BINDING = "AGENT_SKILL_BINDING"
 USER_SCOPE_SELECTED = "SELECTED"
-VALIDATION_READY = "READY"
 
 
 def skill_snapshot(skill: Skill) -> dict[str, Any]:
@@ -287,6 +288,10 @@ class SkillService:
     ) -> SkillDetail:
         skill = await self.get_skill(tenant_id, skill_id)
         self._require_skill_mutable(skill, actor)
+        if payload.enabled is True and not skill.enabled:
+            artifact = await self._skills.get_current_artifact(skill)
+            if artifact is not None:
+                await require_activation_contract(artifact)
         before = skill_snapshot(skill)
         for field, value in payload.model_dump(exclude_unset=True).items():
             setattr(skill, field, value)

@@ -181,6 +181,7 @@ from .skill_tools import (
     build_default_skill_cache,
     build_skill_registry,
 )
+from .suspension_slot import SuspensionSlot
 from .task_client import TaskSubmissionContext, WorkerTaskClient
 from .task_family import SKILL_TOOLS, skill_key_for_call
 from .task_tools import BackgroundTaskToolSet
@@ -2398,7 +2399,9 @@ def skill_family_from_tool_calls(tool_calls: Sequence[ModelToolCall]) -> str | N
     return None
 
 
-def _memory_runtime_for(request: ExecutorRequest) -> RunMemory | None:
+def _memory_runtime_for(
+    request: ExecutorRequest, *, suspension_slot: SuspensionSlot | None = None
+) -> RunMemory | None:
     context = request.run_context
     if context is None:
         return None
@@ -2428,6 +2431,8 @@ def _memory_runtime_for(request: ExecutorRequest) -> RunMemory | None:
         initial_task_family=f"agent:{request.agent.id}",
         timezone=defaults.timezone,
         recent_user_texts=_recent_user_texts(request.history),
+        suspension_slot=suspension_slot,
+        locale=defaults.locale or "zh-CN",
     )
 
 
@@ -2610,14 +2615,22 @@ def _agent_runner(
     registry: ToolRegistry,
     recorder: ToolCallRecorder | None,
     memory: RunMemory | None,
+    *,
+    suspension_slot: SuspensionSlot | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
     memory_confirmation = memory.confirmation if memory is not None else None
     context = request.run_context
+    locale = execution_defaults_for(request).locale or "zh-CN"
     question = None
     if request.execution_identity is not None and context is not None and context.submission_id is not None:
         question = HumanQuestion(
-            get_session_factory(), request.execution_identity, context.submission_id, memory_confirmation,
+            get_session_factory(),
+            request.execution_identity,
+            context.submission_id,
+            memory_confirmation,
+            suspension_slot=suspension_slot,
+            locale=locale,
         )
         registry.register(question.definition())
     return AgentRunner(
@@ -2672,7 +2685,8 @@ async def default_executor_factory(
         )
         task, delivery = _control_clients(request, inputs, stack)
         recorder = _recorder_for(request, models.audit, artifact_writer)
-        memory = _memory_runtime_for(request)
+        suspension_slot = SuspensionSlot()
+        memory = _memory_runtime_for(request, suspension_slot=suspension_slot)
         registry = build_registry(
             request=request,
             cache=skill_cache or build_default_skill_cache(),
@@ -2687,7 +2701,9 @@ async def default_executor_factory(
             egress=egress,
         )
         return AgentRunnerExecutor(
-            runner=_agent_runner(request, models, registry, recorder, memory),
+            runner=_agent_runner(
+                request, models, registry, recorder, memory, suspension_slot=suspension_slot
+            ),
             request=request,
             close=stack.aclose,
             model_trace=models.trace,

@@ -43,7 +43,6 @@ from .enums import (
     FailureClass,
     FireStatus,
     HumanInteractionStatus,
-    HumanRouteOutcome,
     MemoryMode,
     OperationStatus,
     PayloadKind,
@@ -791,6 +790,8 @@ class HumanRespondRequest(ContractModel):
     """API-10 / API-18：回答 Human 提问，服务端按 input_schema 二次校验。"""
 
     response: dict[str, Any]
+    #: 聊天工具路径携带的预期 Task ID：Owner 在变更执行状态前交叉核对，防止串 ID 先恢复后报错。
+    expected_task_id: UUID | None = None
 
     @field_validator("response", mode="before")
     @classmethod
@@ -803,46 +804,6 @@ class HumanRespondResponse(ContractModel):
     status: HumanInteractionStatus
     execution_id: UUID
     execution_status: TaskStatus
-
-
-class ChannelHumanRouteRequest(ContractModel):
-    """IM 入口的一条文本消息：**先生成路由裁决，再决定要不要建 Run**（design §3.2.6）。
-
-    身份与匹配范围只来自受信调用方：actor/agent 由 Gateway 的 Console 核验给出，
-    `channel/bot_id/external_user_id/external_conversation_id` 是这条消息所属的精确来源。
-    刻意不接收任何渠道私有字段（reply_id、媒体令牌…），未知键直接 422。
-    """
-
-    agent_id: UUID
-    platform_user_id: UUID
-    #: 同源消息的重投幂等身份（入站消息 id = Worker 回答台账的幂等键）。
-    message_id: str = Field(min_length=1, max_length=256)
-    text: str = Field(min_length=1, max_length=4000)
-    channel: str = Field(min_length=1, max_length=32)
-    bot_id: str = Field(min_length=1, max_length=256)
-    external_user_id: str | None = Field(default=None, max_length=256)
-    external_conversation_id: str | None = Field(default=None, max_length=256)
-
-
-class HumanRouteCandidate(ContractModel):
-    """`CLARIFY` 时候选问题的可读事实：用户据此指定要回答哪一个任务。"""
-
-    interaction_id: UUID
-    schedule_id: UUID
-    execution_id: UUID
-    schedule_name: str
-    question: str
-    deadline_at: AwareDatetime
-
-
-class ChannelHumanRouteResponse(ContractModel):
-    outcome: HumanRouteOutcome
-    #: `ANSWERED` / `REJECTED` 时命中的那一个提问。
-    interaction_id: UUID | None = None
-    #: `CLARIFY` 的完整候选集（为空表示不是澄清）。
-    candidates: list[HumanRouteCandidate] = Field(default_factory=list)
-    #: `REJECTED` 的稳定原因码（来自 Owner 的错误码/原因），不是自由文本。
-    reason: str | None = Field(default=None, max_length=64)
 
 
 class ConfirmScope(ContractModel):

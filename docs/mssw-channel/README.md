@@ -77,7 +77,7 @@ sequenceDiagram
     end
     opt 收到 confirmation.required（ask_user 待确认）
         Note over BFF: 渲染卡片：prompt / options[] / expires_at
-        BFF->>GW: POST /api/v1/msswweb/runs/{run_id}/resume<br/>{submission_id, source_event_id, message_id, selection}
+        BFF->>GW: POST /api/v1/msswweb/runs/{run_id}/resume<br/>{submission_id, source_event_id, message_id, answer_kind, option_ids/custom_text}
         GW-->>BFF: 200
     end
     end
@@ -126,8 +126,12 @@ sequenceDiagram
 **详情不含消息列表，确认卡在 `active_run.confirmation`**：`GET /conversations/{id}` 只返回会话元信息与当前活跃 Run（`active_run`），**不返回 `messages[]`**——历史消息要走 `/conversations/{id}/messages` 分页单独拉。未确认的 `ask_user`（人工确认/选项提问）不是一条历史消息，而是挂在 `active_run.confirmation` 上：
 
 - `active_run` 为 `null`：没有进行中的 Run（可据此判断"无待确认项"）。
-- `active_run.status == "WAITING_INPUT"` 且 `active_run.confirmation != null`：存在未确认的提问，BFF 按 `confirmation.prompt` / `confirmation.options[]`（`{value,label}`）/ `expires_at` 渲染卡片。
-- 答复走 `POST /runs/{run_id}/resume`，请求体为 `{submission_id, source_event_id, message_id, selection}`——`submission_id`/`source_event_id` 原样取自 `confirmation`，`selection` 为用户所选（或 `allow_custom`/`free_text` 时的自由文本）；`expires_at` 过期后该字段不再出现。
+- `active_run.status == "WAITING_INPUT"` 且 `active_run.confirmation != null`：存在未确认的提问，BFF 按 `confirmation.kind` / `confirmation.prompt` / `confirmation.options[]`（`{value,label}`）/ `allow_custom` / `multi_select` / `free_text` / `expires_at` 渲染卡片。
+- 答复走 `POST /runs/{run_id}/resume`，`submission_id`/`source_event_id` 原样取自 `confirmation`。按 `confirmation.kind` 区分：
+  - `kind == "MEMORY"`：`answer_kind: "TEXT"`，`selection` 为服务端候选 `value`（例如 `确认 <proposal_id>`）；
+  - `kind == "HUMAN_INPUT"`：`answer_kind: "SELECTION"`，`option_ids` 为用户点选的候选 `value` 列表（多选可多项），`custom_text` 为自由输入原文（仅 `allow_custom`/`free_text` 时）；`SELECTION` 不得再带 `selection`，两者不得互相解释。
+- `expires_at` 过期后该字段不再出现；普通聊天消息不能替代卡片回答。等待输入时 BFF 应禁用普通发送/上传，只保留草稿和停止；卡片过期后才恢复普通输入。
+- 旧卡/过期卡提交返回 `HUMAN_INPUT_CLOSED`（`MEMORY` 卡过期后提交返回 410 `MEMORY_CONFIRMATION_EXPIRED`），BFF 提示并刷新详情，不自动回答下一题；重试沿用同一个 `message_id`。
 - 实时流里的确认卡是 SSE 帧 `event: confirmation.required`（`data` 即同一份 `confirmation` 结构），与详情里的 `active_run.confirmation` 是**同一份数据的两条获取路径**：流式在线时用事件，重进历史会话时用详情。
 
 **`CURSOR_EXPIRED` 是正常情况**：用户关页面一整天再回来，游标过期是预期行为，BFF 应当作"重新拉历史"的信号，不要弹错误框。

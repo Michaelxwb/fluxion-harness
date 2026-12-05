@@ -1,6 +1,13 @@
 ---
 name: smoke-platform-sample
 description: 验证 smoke_platform 登录态与业务请求链路的示例 Skill（健康检查 + CSRF 业务接口 + Traceid）。
+invocation_contract:
+  version: 1
+  invocation: stdin
+  schema:
+    type: object
+    properties: {}
+    additionalProperties: false
 ---
 
 # smoke-platform-sample

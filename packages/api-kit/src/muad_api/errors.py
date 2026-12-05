@@ -4,6 +4,17 @@ from typing import Any
 
 from .error_codes import ErrorCode
 
+TERMINAL_RUN_ADMISSION_ERRORS = frozenset(
+    str(code)
+    for code in (
+        ErrorCode.RUN_BUSY,
+        ErrorCode.MEMORY_CONFIRMATION_INVALID,
+        ErrorCode.MEMORY_CONFIRMATION_EXPIRED,
+        ErrorCode.HUMAN_INPUT_INVALID,
+        ErrorCode.HUMAN_INPUT_CLOSED,
+    )
+)
+
 
 class AppError(Exception):
     # 业务异常只携带 code + 可选模板参数，绝不携带用户可见 message。

@@ -138,7 +138,7 @@ def test_b401_budget_caps_refreshes_and_refills_without_backlog():
     [
         # Run 终态（completed/failed）不再由 Gateway 收尾：机器人通道的终态正文与
         # finish 由持久投递泵发送（见 test_capacity_webchat_gateway_delivery 的单发送者用例）。
-        ("interrupt.required", {"prompt": "请确认", "options": ["继续", "停止"]}, "继续"),
+        ("interrupt.required", {"prompt": "请确认", "options": ["继续", "停止"]}, "思考中"),
         ("task.accepted", {}, "任务已受理"),
     ],
 )

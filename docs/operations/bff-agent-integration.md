@@ -526,7 +526,9 @@ BFF 用它做「该入口的最近会话」即可；涉及同一 Agent 的多个
 
 ### 4.13 `POST /runs/{run_id}/resume` — 继续等待输入
 
-当 SSE 收到 `confirmation.required`，或会话详情 `active_run.confirmation` 非空时使用。典型场景：Agent 请求“保存记忆”，BFF 展示选项，用户选择后 resume 继续同一个 Run。
+当 SSE 收到 `confirmation.required`，或会话详情 `active_run.confirmation` 非空时使用。典型场景：Agent 请求“保存记忆”或普通 `ask_user`，BFF 展示选项，用户选择后 resume 继续同一个 Run。
+
+`confirmation` 是同一份 DTO 的两条获取路径（SSE 事件 / 详情），字段包括：`kind`（`MEMORY` / `HUMAN_INPUT`）、`submission_id`、`source_event_id`、`prompt`、`options[]`（`{value,label}`）、`allow_custom`、`multi_select`、`free_text`、`expires_at`。`options[].value` 是提交时 `option_ids` 的唯一合法取值，不要传 label 或展示序号。
 
 **Body**
 
@@ -535,11 +537,24 @@ BFF 用它做「该入口的最近会话」即可；涉及同一 Agent 的多个
 | `submission_id` | string | 是 | 确认事件里的 `submission_id` |
 | `source_event_id` | string | 是 | 确认事件里的 `source_event_id` |
 | `message_id` | string | 是 | 本次恢复的客户端消息 id |
-| `selection` | string | 是 | 用户选择的选项 `value` |
+| `answer_kind` | `"TEXT"` \| `"SELECTION"` | 是 | `confirmation.kind=MEMORY` 用 `TEXT`；`HUMAN_INPUT` 用 `SELECTION` |
+| `option_ids` | string[] | `SELECTION` 且无 `custom_text` 时至少一项 | 用户点选的候选 `value` 列表；不得从文本反推 |
+| `custom_text` | string \| null | 否 | 用户自由输入原文（仅 `allow_custom`/`free_text`） |
+| `selection` | string | `TEXT` 时必填 | 记忆确认的服务端候选 `value`（如 `确认 <proposal_id>`）；`SELECTION` 时不得出现 |
+
+按 `confirmation.kind` 的提交规则：
+
+- `MEMORY`：`answer_kind="TEXT"`，`selection` 为服务端候选 `value`；
+- `HUMAN_INPUT`：`answer_kind="SELECTION"`，`option_ids` 为用户点选的 `options[].value` 列表；`custom_text` 为用户自由输入原文（仅 `allow_custom` 或 `free_text` 时）。两者不得互相解释，也不要用 `selection` 传选项。
+- `multi_select=true`：`option_ids` 可以有多项；`multi_select=false` 时最多一项（服务端会拒绝多项）。
+- 旧卡/过期卡提交返回 `HUMAN_INPUT_CLOSED`（`MEMORY` 卡过期后提交返回 410 `MEMORY_CONFIRMATION_EXPIRED`）；BFF 应就地提示并刷新详情，不要自动回答下一题。
+- 重试沿用同一个 `message_id`（也是幂等键），不要换号。
+
+有效卡片存在期间，普通消息接口返回 422 `COMMON_VALIDATION_ERROR`，`data.reason` 为 `CARD_REQUIRED`。BFF 此时保留草稿和停止操作，卡片到期或服务端关闭后恢复普通发送和上传。
 
 **返回 `data`**：`{run_id, submission_id, status, execution_status}`
 
-**错误**：404 `NO_ACTIVE_RUN`（没有可恢复的活跃 Run）、409 `RUN_BUSY`；422 选项非法；Agent 授权被撤销时 403/409（取消仍可用）。
+**错误**：404 `NO_ACTIVE_RUN`（没有可恢复的活跃 Run）、409 `RUN_BUSY`；422 `COMMON_VALIDATION_ERROR`，其中 `data.reason` 可能是 `SELECTION_REQUIRED`（等待 `HUMAN_INPUT` 卡却按 `TEXT` 提交），也可能表示提交字段形状非法；400 `HUMAN_INPUT_INVALID`（答案不符合当前题的选项约束）；409 `HUMAN_INPUT_CLOSED`（旧卡/过期卡）；410 `MEMORY_CONFIRMATION_EXPIRED`（记忆确认已过期）；Agent 授权被撤销时 403/409（取消仍可用）。
 
 ---
 
@@ -565,7 +580,7 @@ data: {"event_id":"...","conversation_id":"...","run_id":"...","seq":42,"timesta
 | `run.tool` | `name`, `phase`, `status` | 工具开始/结束 | 显示“正在执行 X” |
 | `run.terminal` | `status` | 回答结束（完成/失败/取消） | 关闭流，刷新历史 |
 | `run.error` | `code`, `retryable`, `has_reply` | 失败 | 按 `code` 提示；`retryable` 决定是否可重试 |
-| `confirmation.required` | `submission_id`, `source_event_id`, `prompt`, `options[]`, `expires_at` | 需要用户确认 | 展示选项，按 §4.13 恢复 |
+| `confirmation.required` | `kind`, `submission_id`, `source_event_id`, `prompt`, `options[]`, `allow_custom`, `multi_select`, `free_text`, `expires_at` | 需要用户确认 | 按 `kind` 渲染并提交，按 §4.13 恢复 |
 | `artifact.created` | 附件对象（见 §4.15） | 产生文件 | 展示附件卡片，按 §4.15 下载 |
 | `checkpoint` | 无 | 已扫描的安全水位 | 前面没有未完整应用的事件/分片时才推进应用游标 |
 

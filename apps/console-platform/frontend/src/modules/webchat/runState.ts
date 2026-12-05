@@ -148,6 +148,8 @@ export interface RunSubscriptionTarget {
   conversationId: string;
   runId: string;
   submissionId: string | null;
+  /** 详情快照的持久水位；用于判断它是否已经覆盖流上已应用的 confirmation。 */
+  detailSeq: number;
   status: RunStatus;
   executionStatus: WebchatExecutionStatus | null;
   confirmation: WebchatConfirmation | null;
@@ -305,6 +307,7 @@ export function visibleRunTarget(selection: {
     conversationId,
     runId: active.id,
     submissionId: null,
+    detailSeq: conversation.last_seq,
     status: active.status,
     executionStatus: active.execution_status,
     confirmation: active.confirmation
@@ -361,11 +364,11 @@ function refreshRunFacts(run: ActiveRunState, target: RunSubscriptionTarget): vo
   if (run.lastAppliedSeq === 0 && target.executionStatus !== null) {
     run.executionStatus = target.executionStatus;
   }
-  // API-15 详情是首次观察（重开会话，还没有流事实）时的确认权威投影：服务端返回 null 必须清掉
-  // 旧确认，否则记忆被删除/提议被撤销后，旧确认卡会在重开会话时复活。已经应用过流事实的同一 Run
-  // 不能再用详情覆盖——重复观察常带着选取会话那一刻的旧详情（confirmation 仍为 null），用它覆盖
-  // 会把流里刚落地的确认擦掉（记忆确认卡刚出现就消失）。
-  if (run.lastAppliedSeq === 0) run.confirmation = target.confirmation;
+  // API-15 详情带自己的持久水位：水位覆盖流上已应用的事实（包括权威 null / 下一题）时，
+  // 必须用它替换旧卡；更旧的详情（如选取会话瞬间的快照）不能擦掉流里刚落地的确认。
+  if (run.lastAppliedSeq === 0 || target.detailSeq >= run.lastAppliedSeq) {
+    run.confirmation = target.confirmation;
+  }
 }
 
 /** 附件按 `artifact_id` 身份合并（重复事件不重复累计，新版本覆盖旧版本）。 */

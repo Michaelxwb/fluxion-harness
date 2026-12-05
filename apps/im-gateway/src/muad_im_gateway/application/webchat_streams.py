@@ -426,9 +426,15 @@ class WebchatPublicProjector:
         )
         try:
             if public_type == "confirmation.required":
+                confirmation = WebchatConfirmation.model_validate(
+                    payload.get("confirmation", payload)
+                )
+                if confirmation.expires_at <= datetime.now(UTC):
+                    self._note_optional_drop("confirmation.expired", seq)
+                    return None
                 return WebchatConfirmationEvent(
                     type="confirmation.required",
-                    data=WebchatConfirmation.model_validate(payload.get("confirmation", payload)),
+                    data=confirmation,
                     **identity,
                 )
             return WebchatArtifactEvent(

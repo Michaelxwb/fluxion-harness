@@ -46,7 +46,9 @@ import { Tips } from '../../components/common/Tips';
 import { ChatComposer } from './components/ChatComposer';
 import {
   ConfirmationCard,
+  confirmationExpired,
   createConfirmationController,
+  isConfirmationFailureFinal,
   type ConfirmationController,
   type ConfirmationState
 } from './components/ConfirmationCard';
@@ -103,6 +105,7 @@ import {
   type PendingSendLimitsPort,
   type PendingSendViewPort
 } from './hooks/usePendingSend';
+import { useRunClock } from './hooks/useRunClock';
 import { useRunEvents, type RunEventsController } from './hooks/useRunEvents';
 import { useSmoothStreamingText } from './hooks/useSmoothStreamingText';
 import { createNotificationStreamPort } from './services/notificationStream';
@@ -773,9 +776,15 @@ function useConfirmationBinding(client: WebchatClient, auth: ChatAuthController)
   return { snapshot, controller: service };
 }
 
-/** 确认恢复的固定消息号：一个 Run 一个号，重试沿用原值（不换号、不改投）。 */
-function useConfirmationMessageId(runId: string | null): string | null {
-  return useMemo(() => (runId === null ? null : newRequestId()), [runId]);
+/** 确认恢复的固定消息号：一个**题目**一个号，重试沿用原值；同一 Run 的下一题必须换号。 */
+function useConfirmationMessageId(
+  runId: string | null,
+  confirmationId: string | null
+): string | null {
+  return useMemo(
+    () => (runId === null || confirmationId === null ? null : newRequestId()),
+    [runId, confirmationId]
+  );
 }
 
 /**
@@ -871,6 +880,7 @@ function useAcceptedRun(input: AcceptedRunInput): void {
       conversationId: accepted.conversation_id,
       runId: accepted.run_id,
       submissionId: null,
+      detailSeq: 0,
       status: accepted.status,
       executionStatus: accepted.execution_status,
       confirmation: null
@@ -926,22 +936,28 @@ function useScopedDraft(input: ScopedDraftInput): (value: string) => void {
 
 interface ConfirmationRefreshInput {
   conversationId: string | null;
+  confirmationId: string | null;
   state: ConfirmationState;
   conversations: ConversationsController;
 }
 
 /** 确认提交成功：重读权威详情（Run 阶段/确认事实的唯一来源），同一回执只刷新一次。 */
 function useConfirmationRefresh(input: ConfirmationRefreshInput): void {
-  const { conversationId, state, conversations } = input;
+  const { conversationId, confirmationId, state, conversations } = input;
   const receipt: WebchatResumeReceipt | null = state.phase === 'SUBMITTED' ? state.receipt : null;
-  const handled = useRef<WebchatResumeReceipt | null>(null);
+  const finalFailure =
+    state.phase === 'FAILED' && isConfirmationFailureFinal(state.errorCode)
+      ? `failed:${confirmationId ?? ''}:${state.runId ?? ''}:${state.errorCode ?? ''}`
+      : null;
+  const refreshToken: WebchatResumeReceipt | string | null = receipt ?? finalFailure;
+  const handled = useRef<WebchatResumeReceipt | string | null>(null);
   const select = conversations.select;
 
   useEffect(() => {
-    if (receipt === null || handled.current === receipt || conversationId === null) return;
-    handled.current = receipt;
+    if (refreshToken === null || handled.current === refreshToken || conversationId === null) return;
+    handled.current = refreshToken;
     fireAndForget(select(conversationId));
-  }, [receipt, conversationId, select]);
+  }, [refreshToken, conversationId, select]);
 }
 
 /**
@@ -1069,10 +1085,12 @@ function ChatConfirmation(props: ChatConfirmationProps) {
   const runId = run === null ? null : run.runId;
   const [selectedValues, setSelectedValues] = useState<readonly string[]>([]);
   const [customText, setCustomText] = useState('');
+  const confirmationId = projection?.submission_id ?? null;
+  const now = useRunClock(run !== null);
   useEffect(() => {
     setSelectedValues([]);
     setCustomText('');
-  }, [runId]);
+  }, [runId, confirmationId]);
   if (run === null || projection === null || messageId === null) return null;
   const controller = props.binding.controller;
   return (
@@ -1082,7 +1100,7 @@ function ChatConfirmation(props: ChatConfirmationProps) {
       messageId={messageId}
       submitting={props.binding.snapshot.phase === 'SUBMITTING'}
       errorCode={props.binding.snapshot.errorCode}
-      nowMs={Date.now()}
+      nowMs={now}
       selectedValues={selectedValues}
       customText={customText}
       onToggleOption={(value) =>
@@ -1208,8 +1226,17 @@ function ChatComposerSurface(props: {
   const pendingSend = props.pendingSend;
   const run = props.run;
   const runActive = run !== null && !isTerminalRunStatus(run.status);
-  const waitingInput =
-    run !== null && runActivityPhase(run.status, run.executionStatus) === 'waiting-input';
+  const now = useRunClock(runActive);
+  const confirmation = run?.confirmation ?? null;
+  const cardPending =
+    runActive &&
+    confirmation !== null &&
+    !confirmationExpired(confirmation.expires_at, now);
+  // 只有已失效的卡片（或详情已隐藏卡片）时恢复普通输入：发送/上传重新可用，
+  // 主操作回到发送。RUNNING 等其它活跃态仍只保留停止。
+  const cardExpiredOnly =
+    runActive && run?.status === 'WAITING_INPUT' && !cardPending;
+  const stopPrimary = runActive && !cardExpiredOnly;
   const stopView = run === null ? null : runStopView(run.status, props.stop.snapshot);
   const stopDisabled =
     stopView !== null &&
@@ -1266,8 +1293,8 @@ function ChatComposerSurface(props: {
         }}
         onDiscard={pendingSend.discard}
         onCancel={pendingSend.cancel}
-        runActive={runActive}
-        waitingInput={waitingInput}
+        runActive={stopPrimary}
+        cardPending={cardPending}
         stopDisabled={stopDisabled}
         stopNotice={stopNotice}
         onStop={handleStop}
@@ -1356,7 +1383,15 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
   const run = runEvents.run;
   const stop = useRunStopBinding(client, auth, run === null ? null : run.runId);
   const confirmation = useConfirmationBinding(client, auth);
-  const confirmationMessageId = useConfirmationMessageId(run === null ? null : run.runId);
+  const confirmationId = run?.confirmation?.submission_id ?? null;
+  const confirmationMessageId = useConfirmationMessageId(
+    run === null ? null : run.runId,
+    confirmationId
+  );
+  useEffect(() => {
+    // 同一 Run 的下一题是新的提交身份：上一题的终态失败/回执不能锁住新卡。
+    confirmation.controller.reset();
+  }, [confirmationId, confirmation.controller]);
   const draft = useDraftConfirmationBinding(auth);
   const changeDraft = useScopedDraft({ conversationId, conversations, pendingSend });
   const actions = useChatWorkspaceActions({
@@ -1368,7 +1403,12 @@ function useChatWorkspaceState(props: ChatWorkspaceProps): ChatWorkspaceState {
   });
 
   useAcceptedRun({ accepted: pendingSend.snapshot.accepted, conversations, runEvents });
-  useConfirmationRefresh({ conversationId, state: confirmation.snapshot, conversations });
+  useConfirmationRefresh({
+    conversationId,
+    confirmationId,
+    state: confirmation.snapshot,
+    conversations
+  });
   useDraftConfirmedRefresh({
     conversationId,
     state: draft.snapshot,

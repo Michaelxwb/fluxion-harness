@@ -1,19 +1,14 @@
-"""聊天入口的 Schedule 用户动作：Draft 确认与 Human 回答分流（design §3.2.6、§3.2.8、§3.4.4）。
+"""聊天入口的 Schedule 用户动作：Draft 确认（design §3.2.8、§3.4.4）。
 
-两条边界：
+用户在聊天里显式回复 `/confirm <draft_id>`（或由卡片按钮解析出同一动作）。Gateway 用
+Console 已核验的 actor 读出 Draft 的 **服务端** `draft_hash`，再以 `surface=入口通道`、
+`ref=入站消息 id` 代理 API-31 → API-27。客户端自报 hash 没有入口，模型工具上下文也没有
+这条通路，所以"模型同轮自确认"在协议层不可达。
 
-- **确认**：用户在聊天里显式回复 `/confirm <draft_id>`（或由卡片按钮解析出同一动作）。Gateway
-  用 Console 已核验的 actor 读出 Draft 的 **服务端** `draft_hash`，再以
-  `surface=入口通道`、`ref=入站消息 id` 代理 API-31 → API-27。客户端自报 hash 没有入口，
-  模型工具上下文也没有这条通路，所以"模型同轮自确认"在协议层不可达。
-- **回答**：入站文本先问 Runtime「这是不是某个待回答问题的回答」。Runtime 按
-  `user+agent+这条消息的来源会话` 匹配 OPEN 提问；Gateway 只把结论变成用户可见文本，
-  不写 Execution，也不为已经受理的回复新建 Run。
+普通文本只进入聊天 Run；任务异常 Human 的回答走聊天 Agent 的 `answer_task` 工具，
+Gateway 不再逐条消息向 Runtime/Worker 查询待答问题。
 
-契约形状：
-
-- `ScheduleOwnerPort` 由 Agent Worker 的受信内部面实现（`WorkerClient`）；
-- `HumanRoutePort` 由 Runtime 的会话路由端点实现（`RuntimeClient`）。
+契约形状：`ScheduleOwnerPort` 由 Agent Worker 的受信内部面实现（`WorkerClient`）。
 """
 
 from __future__ import annotations
@@ -23,13 +18,8 @@ from uuid import UUID
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts import (
-    ChannelHumanRouteRequest,
-    ChannelHumanRouteResponse,
-    ConfirmationSurface,
-)
+from muad_contracts import ConfirmationSurface
 from muad_logging import get_logger
-from pydantic import ValidationError
 
 logger = get_logger(__name__)
 
@@ -59,14 +49,6 @@ class ScheduleOwnerPort(Protocol):
     ) -> dict[str, Any]: ...
 
 
-class HumanRoutePort(Protocol):
-    """Human 回答路由的裁决面（Agent Runtime）。"""
-
-    async def resolve_human_route(
-        self, request: ChannelHumanRouteRequest, *, tenant_id: str, trace_id: str = ""
-    ) -> dict[str, Any]: ...
-
-
 def confirmation_surface(channel: str) -> ConfirmationSurface | None:
     """入口通道能否作确认来源；未登记的 surface 显式不支持（不猜、不复用别的来源）。"""
     try:
@@ -78,11 +60,8 @@ def confirmation_surface(channel: str) -> ConfirmationSurface | None:
 class ChatScheduleService:
     """聊天入口的 Schedule 动作；身份与租户只来自调用方已核验的主体。"""
 
-    def __init__(
-        self, *, owner: ScheduleOwnerPort, routes: HumanRoutePort, tenant_id: str
-    ) -> None:
+    def __init__(self, *, owner: ScheduleOwnerPort, tenant_id: str) -> None:
         self._owner = owner
-        self._routes = routes
         self._tenant_id = tenant_id
 
     async def confirm(
@@ -121,23 +100,8 @@ class ChatScheduleService:
             idempotency_key=message_id,
         )
 
-    async def route_human(
-        self, request: ChannelHumanRouteRequest, *, trace_id: str = ""
-    ) -> ChannelHumanRouteResponse:
-        """把 Runtime 的裁决投影成契约；形状不符显式失败，不猜结果。"""
-        data = await self._routes.resolve_human_route(
-            request, tenant_id=self._tenant_id, trace_id=trace_id
-        )
-        try:
-            return ChannelHumanRouteResponse.model_validate(data)
-        except ValidationError as exc:
-            logger.warning("chat_human_route_projection_failed")
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-
-
 __all__ = [
     "ChatScheduleService",
-    "HumanRoutePort",
     "ScheduleOwnerPort",
     "confirmation_surface",
 ]

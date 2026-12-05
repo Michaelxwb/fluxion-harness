@@ -373,6 +373,9 @@ class WebchatConfirmationOption(WebchatContract):
 class WebchatConfirmation(WebchatContract):
     submission_id: UUID
     source_event_id: UUID
+    #: 两类确认卡的消费语义不同：自定义记忆确认是服务端动词命令，普通 ask_user 是选项 id/自定义原文。
+    #: 前端按此选择 TEXT / SELECTION 恢复契约，不从选项文案反推。
+    kind: Literal["MEMORY", "HUMAN_INPUT"]
     prompt: ChatText
     #: 候选选项；可为空——为空表示纯自由文本问询（见 `free_text`）。
     options: list[WebchatConfirmationOption] = Field(default_factory=list)
@@ -398,7 +401,26 @@ class WebchatResumeRequest(WebchatContract):
     submission_id: UUID
     source_event_id: UUID
     message_id: ChatText
-    selection: ChatText
+    #: TEXT：服务端给文本渠道的动词命令（记忆确认）；SELECTION：普通 ask_user 的
+    #: 选项 id 与自定义原文分开提交。两者不共用文本解析器。
+    answer_kind: Literal["TEXT", "SELECTION"] = "TEXT"
+    selection: ChatText | None = None
+    option_ids: list[ChatText] = Field(default_factory=list)
+    custom_text: ChatText | None = None
+
+    @model_validator(mode="after")
+    def _answer_shape(self) -> Self:
+        if self.answer_kind == "TEXT":
+            if self.selection is None:
+                raise ValueError("TEXT answer requires selection")
+            if self.option_ids or self.custom_text is not None:
+                raise ValueError("TEXT answer cannot carry option_ids/custom_text")
+            return self
+        if self.selection is not None:
+            raise ValueError("SELECTION answer cannot carry selection")
+        if not self.option_ids and self.custom_text is None:
+            raise ValueError("SELECTION answer requires option_ids or custom_text")
+        return self
 
 
 class WebchatActiveRun(WebchatContract):

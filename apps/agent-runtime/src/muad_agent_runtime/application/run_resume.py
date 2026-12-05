@@ -1,6 +1,7 @@
 """Conversation → Run → Interrupt locks and post-lock absolute deadline fences."""
 
 from datetime import datetime
+from uuid import UUID
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -10,13 +11,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.runtime import Conversation, RunInterrupt, RunRecord
+from .human_input_parser import (
+    HumanInputInvalid,
+    StructuredHumanAnswer,
+    human_input_closed_data,
+    human_input_invalid_data,
+    options_of,
+    parse_human_input,
+    parse_structured_answer,
+)
+from .human_input_resolution import ANSWERED, append_human_input_resolved
 from .run_admission import QUEUE_STAGE_WAITING_RUNTIME
 
 
-def ensure_human_resume(run: RunRecord, now: datetime) -> None:
+def ensure_human_resume(
+    run: RunRecord, now: datetime, *, human_input_pending: bool = False
+) -> None:
     if run.status != RunStatus.WAITING_INPUT or run.cancel_requested:
         raise AppError(ErrorCode.RUN_BUSY)
     if run.deadline_at is None or run.deadline_at <= now:
+        if human_input_pending:
+            raise AppError(ErrorCode.HUMAN_INPUT_CLOSED, data={"reason": "EXPIRED"})
         raise AppError(ErrorCode.MEMORY_CONFIRMATION_EXPIRED)
 
 
@@ -52,8 +67,7 @@ async def lock_human_resume(session: AsyncSession, run: RunRecord) -> list[RunIn
     )
     if locked is None:
         raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    ensure_human_resume(locked, await database_now(session))
-    return list(
+    locked_interrupts = list(
         await session.scalars(
             select(RunInterrupt)
             .where(
@@ -66,6 +80,15 @@ async def lock_human_resume(session: AsyncSession, run: RunRecord) -> list[RunIn
             .with_for_update()
         )
     )
+    ensure_human_resume(
+        locked,
+        await database_now(session),
+        human_input_pending=any(
+            row.interrupt_type == "HUMAN_INPUT" and row.status == "WAITING"
+            for row in locked_interrupts
+        ),
+    )
+    return locked_interrupts
 
 
 async def transition_human_resume(session: AsyncSession, run: RunRecord) -> None:
@@ -110,39 +133,73 @@ async def transition_human_resume(session: AsyncSession, run: RunRecord) -> None
     run.queue_deadline_at = deadline_at
 
 
-async def resolve_generic_interrupts(session: AsyncSession, rows: list[RunInterrupt], text: str) -> None:
+async def resolve_generic_interrupts(
+    session: AsyncSession,
+    run: RunRecord,
+    rows: list[RunInterrupt],
+    text: str,
+    *,
+    submission_id: UUID | None = None,
+    accept_option_ids: bool = False,
+    structured: StructuredHumanAnswer | None = None,
+) -> None:
     now = await database_now(session)
     for row in rows:
         if row.status != "WAITING":
             continue
         if row.interrupt_type == "MEMORY_CONFIRMATION":
             raise RuntimeError("memory confirmation must use the dedicated dispatcher")
-        selections: list[str] | None = None
-        if row.interrupt_type == "HUMAN_INPUT":
-            if row.expires_at is not None and row.expires_at <= now:
-                raise AppError(ErrorCode.REVISION_CONFLICT)
-            options = row.options_json
-            meta = row.proposal_json or {}
-            allow_custom = bool(meta.get("allow_custom"))
-            multi_select = bool(meta.get("multi_select"))
-            option_ids = {item["id"] for item in options}
-            if multi_select:
-                # 多选：回答是换行分隔的多个值，逐个校验；允许自定义时容忍非 id 的自由文本项。
-                chunks = [part.strip() for part in text.split("\n") if part.strip()]
-                if not chunks or (
-                    options
-                    and not allow_custom
-                    and any(chunk not in option_ids for chunk in chunks)
-                ):
-                    raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-                selections = chunks
-            elif not text.strip() or (
-                options and not allow_custom and text.strip() not in option_ids
-            ):
-                # 单选：带选项且不允许自定义时，回答必须命中某个 id。
-                raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+        if row.expires_at is not None and row.expires_at <= now:
+            raise AppError(
+                ErrorCode.HUMAN_INPUT_CLOSED,
+                data=human_input_closed_data(row, "EXPIRED"),
+            )
+        options = options_of(row.options_json)
+        meta = row.proposal_json or {}
+        try:
+            if structured is not None:
+                parsed = parse_structured_answer(
+                    structured,
+                    options,
+                    allow_custom=bool(meta.get("allow_custom")),
+                    multi_select=bool(meta.get("multi_select")),
+                )
+                answer_text = parsed.display_text()
+            else:
+                parsed = parse_human_input(
+                    text,
+                    options,
+                    allow_custom=bool(meta.get("allow_custom")),
+                    multi_select=bool(meta.get("multi_select")),
+                    accept_option_ids=accept_option_ids,
+                )
+                answer_text = text
+        except HumanInputInvalid as exc:
+            raise AppError(
+                ErrorCode.HUMAN_INPUT_INVALID,
+                data=human_input_invalid_data(row),
+            ) from exc
+        selections = [
+            {"number": item.number, "id": item.id, "label": item.label}
+            for item in parsed.selections
+        ]
+        custom = list(parsed.custom)
         row.status, row.resolved_at, row.update_time = "RESOLVED", now, now
-        if selections is not None:
-            row.resolution_json = {"input": text, "selections": selections}
-        else:
-            row.resolution_json = {"input": text}
+        resolution: dict[str, object] = {
+            "input": answer_text,
+            "selections": selections,
+        }
+        if custom:
+            resolution["custom"] = custom
+        row.resolution_json = resolution
+        await append_human_input_resolved(
+            session,
+            run,
+            row,
+            outcome=ANSWERED,
+            selections=selections,
+            custom=custom,
+            input_text=answer_text,
+            free_text=parsed.free_text,
+            submission_id=submission_id,
+        )
