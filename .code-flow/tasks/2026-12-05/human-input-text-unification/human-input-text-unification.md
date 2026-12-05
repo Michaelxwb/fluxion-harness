@@ -442,7 +442,7 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
   - card-protocol-removed PASS exit=0
 ## TASK-007: 全链路回归与规范收口
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-006
 - **Source**: human-input-text-unification.backend.design.md#8-测试设计, human-input-text-unification.frontend.design.md#8-测试设计, human-input-text-unification.prd.md#FEAT-06, human-input-text-unification.prd.md#FEAT-07
 - **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, S-08, S-09, S-10, S-11, S-12, S-13, S-14, S-15, S-16, E-01, E-02, E-03, E-04, E-05, E-06, B-01, B-02, B-03, B-04
@@ -476,11 +476,11 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
 
 ### Checklist
 
-- [ ] Runtime/Gateway/Console 接线测试通过
-- [ ] 通道中立与配置清单检查通过
-- [ ] 卡片/resume 活协议检索无残留
-- [ ] 场景清单已交接人工验收，实际结果如实登记
-- [ ] 声明测试通过
+- [x] Runtime/Gateway/Console 接线测试通过
+- [x] 通道中立与配置清单检查通过
+- [x] 卡片/resume 活协议检索无残留
+- [x] 场景清单已交接人工验收，实际结果如实登记
+- [x] 声明测试通过
 
 ### Spec Delta
 
@@ -491,7 +491,11 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
 ### Log
 
 - [2026-12-05] created
+- [2026-12-05T14:46:22.708Z] started tests=259718e95f70
+- [2026-12-05] 浏览器场景（S-01…S-16、E-01…E-06、B-01…B-04）已交接用户人工验收，`scenarios.md` 的「实际结果」保持「待执行」，本 TASK 未伪造浏览器结果。
 
 ### Verification
 
 - 尚未执行
+- 2026-12-05T15:08:58.268Z PASS commands=1/1 executed=1 deduped=0 elapsed=34683ms tests=259718e95f70 head=94cd1498cca5 dirty=1
+  - cross-service-regression PASS exit=0
