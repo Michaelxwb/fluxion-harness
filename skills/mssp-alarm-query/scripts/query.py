@@ -13,16 +13,17 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_NAME = "mssp-alarm-query"
 TZ = timezone(timedelta(hours=8))
-EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 INPUT_KEYS = {
     "customer", "start_time", "end_time", "event_status", "alarm_source",
     "service_status", "emergency_degree", "attack_direction",
@@ -78,7 +79,7 @@ def timestamp_ms(value: object, *, end: bool) -> int:
         moment += timedelta(days=1, milliseconds=-1)
     elif end and re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?", raw):
         moment += timedelta(minutes=1, milliseconds=-1)
-    return (moment.astimezone(timezone.utc) - EPOCH) // timedelta(milliseconds=1)
+    return (moment.astimezone(UTC) - EPOCH) // timedelta(milliseconds=1)
 
 
 def validate_input(payload: object, config: dict[str, Any]) -> tuple[str | list[str], dict[str, Any]]:
@@ -379,7 +380,9 @@ def collect_pages(post: Post, path: str, body: dict[str, Any], config: dict[str,
                 fail("TOTAL_CHANGED", "分页期间总数发生变化，请重新查询")
             result.total = total
             result.pages += 1
-            digest = hashlib.sha256(json.dumps(batch, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            digest = hashlib.sha256(
+                json.dumps(batch, sort_keys=True, ensure_ascii=False).encode()
+            ).hexdigest()
             if batch and digest in seen_pages:
                 fail("PAGINATION_STALLED", "接口重复返回相同页面，分页未完成")
             seen_pages.add(digest)
@@ -417,7 +420,10 @@ def first_field(row: dict[str, Any], fields: list[str]) -> Any:
 def customer_item(row: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
     identity = first_field(row, config["customer_id_fields"])
     name = first_field(row, config["customer_name_fields"])
-    if not isinstance(identity, (str, int)) or isinstance(identity, bool) or not isinstance(name, str) or not name:
+    if (
+        not isinstance(identity, (str, int)) or isinstance(identity, bool)
+        or not isinstance(name, str) or not name
+    ):
         fail("CUSTOMER_SCHEMA_UNSUPPORTED", "客户目录名称或ID字段不匹配，请维护接入配置")
     return {"id": str(identity), "name": name}
 
@@ -434,7 +440,10 @@ def resolve_customer(customer: str, post: Post, config: dict[str, Any]) -> dict[
     candidates = exact or [item for item in unique.values() if customer.casefold() in item["name"].casefold()]
     if not candidates:
         fail("CUSTOMER_NOT_FOUND", "当前账号可见的客户目录中未找到匹配客户，请核对名称或ID")
-    return {"status": "NEEDS_INPUT", "candidates": sorted(candidates, key=lambda item: (item["name"], item["id"]))}
+    return {
+        "status": "NEEDS_INPUT",
+        "candidates": sorted(candidates, key=lambda item: (item["name"], item["id"])),
+    }
 
 
 def plain(value: Any) -> str:
@@ -492,7 +501,9 @@ def threat_text(value: Any) -> str:
     return re.sub(r"\s*(?:（字段\s*manage_sub_type_cn）|\(字段\s*manage_sub_type_cn\))\s*$", "", text)
 
 
-def render_row(index: int, row: dict[str, Any], config: dict[str, Any], customer_name: str | None = None) -> str:
+def render_row(
+    index: int, row: dict[str, Any], config: dict[str, Any], customer_name: str | None = None,
+) -> str:
     values = {key: first_field(row, names) for key, names in config["row_fields"].items()}
     maps = config["maps"]
     columns = [index, plain(values["name"]), mapped(values["sync"], maps["sync"]),
@@ -550,11 +561,15 @@ def render_result(customer: dict[str, str], body: dict[str, Any], pages: Collect
     return result
 
 
-def customer_alarms(customer: dict[str, str], body: dict[str, Any], post: Post, config: dict[str, Any]) -> Collected:
+def customer_alarms(
+    customer: dict[str, str], body: dict[str, Any], post: Post, config: dict[str, Any],
+) -> Collected:
     return collect_pages(post, config["alarm_path"], {**body, "company_id": [customer["id"]]}, config)
 
 
-def query_many(requested: list[str], body: dict[str, Any], post: Post, config: dict[str, Any]) -> dict[str, Any]:
+def query_many(
+    requested: list[str], body: dict[str, Any], post: Post, config: dict[str, Any],
+) -> dict[str, Any]:
     reports = []
     records = []
     seen_ids = set()
@@ -654,12 +669,20 @@ def main() -> int:
         print(json.dumps(error.payload(), ensure_ascii=False), file=sys.stderr)
         return 1
     except (ValueError, OSError):
-        print(json.dumps({"ok": False, "error": {"code": "INPUT_OR_CONFIG_INVALID",
-                         "message": "输入JSON或技能配置不可读取", "retryable": False}}, ensure_ascii=False), file=sys.stderr)
+        error = {
+            "code": "INPUT_OR_CONFIG_INVALID",
+            "message": "输入JSON或技能配置不可读取",
+            "retryable": False,
+        }
+        print(json.dumps({"ok": False, "error": error}, ensure_ascii=False), file=sys.stderr)
         return 1
     except Exception:
-        print(json.dumps({"ok": False, "error": {"code": "SKILL_EXECUTION_FAILED",
-                         "message": "技能执行异常，请检查运行依赖及接入配置", "retryable": False}}, ensure_ascii=False), file=sys.stderr)
+        error = {
+            "code": "SKILL_EXECUTION_FAILED",
+            "message": "技能执行异常，请检查运行依赖及接入配置",
+            "retryable": False,
+        }
+        print(json.dumps({"ok": False, "error": error}, ensure_ascii=False), file=sys.stderr)
         return 1
     finally:
         if client is not None:
