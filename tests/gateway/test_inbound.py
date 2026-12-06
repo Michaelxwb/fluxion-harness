@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
 from muad_api import AppError
 from muad_api.catalog import MessageCatalog
@@ -519,6 +520,49 @@ async def test_bind_expired_code(catalog: MessageCatalog) -> None:
     await pipeline.handle(adapter, make_envelope(text="/bind OLD"))
 
     assert _sent_texts(adapter) == ["绑定码已过期"]
+
+
+class _LostBindReservation(InMemoryDedupeStore):
+    async def mark(self, key: str, owner: str, value: str, ttl_sec: int) -> bool:
+        return False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("store", [NullDedupeStore, _BrokenDedupeStore, _LostBindReservation])
+async def test_bind_rejection_does_not_reply_without_confirmed_dedupe(
+    catalog: MessageCatalog, store: type[DedupeStore],
+) -> None:
+    console = FakeConsoleClient()
+    console.bind_error = AppError(ErrorCode.BIND_CODE_EXPIRED)
+    adapter = FakeChannelAdapter()
+    pipeline = _pipeline(console, FakeRuntimeClient(), catalog=catalog, dedupe=store())
+
+    assert not await pipeline.handle(adapter, make_envelope(text="/bind OLD"))
+    assert _sent_texts(adapter) == []
+
+
+@pytest.mark.unit
+async def test_bind_rejection_send_failure_keeps_business_terminal(
+    catalog: MessageCatalog, caplog: pytest.LogCaptureFixture,
+) -> None:
+    console = FakeConsoleClient()
+    console.bind_error = AppError(ErrorCode.BIND_CODE_INVALID)
+    runtime = FakeRuntimeClient()
+    dedupe = InMemoryDedupeStore()
+    first = _pipeline(console, runtime, catalog=catalog, dedupe=dedupe)
+    second = _pipeline(console, runtime, catalog=catalog, dedupe=dedupe)
+    message = make_envelope(text="/bind BAD", message_id="bind-with-lost-reply")
+    adapter = FakeChannelAdapter()
+
+    assert await first.handle(_BrokenSendAdapter(), message)
+    assert "channel_send_unavailable" in caplog.text
+    assert await second.handle(adapter, message)
+    assert len(console.bind_calls) == 1
+    assert _sent_texts(adapter) == []
+
+    console.bind_error = None
+    assert await second.handle(adapter, make_envelope(text="/bind NEW", message_id="new-bind"))
+    assert _sent_texts(adapter) == ["绑定成功"]
 
 
 async def test_bind_without_code_shows_usage(catalog: MessageCatalog) -> None:
