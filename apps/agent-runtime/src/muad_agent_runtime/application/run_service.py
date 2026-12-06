@@ -197,7 +197,13 @@ from .delivery_routes import delivery_route_of
 from .draft_authorization import DraftActionAuthorization, resolve_draft_action
 from .dto import RunWaitSummary
 from .event_batcher import EventBatchEntry, get_event_batcher
-from .event_tail_hub import CanonicalEventView, EventTailHub, TailBatch, get_event_tail_hub
+from .event_tail_hub import (
+    CanonicalEventView,
+    EventTailHub,
+    TailBatch,
+    event_view,
+    get_event_tail_hub,
+)
 from .execution_status import project_execution_status
 from .executor import (
     ExecutionDefaults,
@@ -2996,6 +3002,8 @@ class RunService:
         submission.first_seq = seq
         await self._append_submission_start(self._session, run, submission.id, resumed=True)
         if clarify:
+            # `clarify` 只在 `expected_interrupt_id is not None` 的分支置真（见上方 except）。
+            assert expected_interrupt_id is not None
             await self._append_memory_clarify(
                 run, submission, interrupt_id=expected_interrupt_id
             )
@@ -4675,7 +4683,7 @@ class RunService:
                 )
             )
         for row in rows:
-            yield _executor_event(row)
+            yield _executor_event(event_view(row))
 
     async def _tail_events(
         self,

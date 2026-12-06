@@ -143,7 +143,7 @@ async def resolve_draft_action(
 
 
 async def _latest_preview(session: AsyncSession, user: CanonicalEvent) -> CanonicalEvent | None:
-    return await session.scalar(
+    row: CanonicalEvent | None = await session.scalar(
         select(CanonicalEvent)
         .where(
             CanonicalEvent.tenant_id == user.tenant_id,
@@ -156,6 +156,7 @@ async def _latest_preview(session: AsyncSession, user: CanonicalEvent) -> Canoni
         .order_by(CanonicalEvent.seq.desc())
         .limit(1)
     )
+    return row
 
 
 async def _admitted_user(

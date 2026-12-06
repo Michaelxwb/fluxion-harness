@@ -269,7 +269,7 @@ class CanonicalEventView:
     create_time: datetime
 
 
-def _view(row: CanonicalEvent) -> CanonicalEventView:
+def event_view(row: CanonicalEvent) -> CanonicalEventView:
     return CanonicalEventView(
         id=row.id,
         tenant_id=row.tenant_id,
@@ -810,7 +810,7 @@ class EventTailHub:
         rows = result.tuples().all()
         if not rows:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        return rows[0][0], [_view(row) for _, row in rows if row is not None]
+        return rows[0][0], [event_view(row) for _, row in rows if row is not None]
 
     async def _page_in(
         self, session: AsyncSession, channel: _Channel, *, after_seq: int
@@ -824,7 +824,7 @@ class EventTailHub:
                 "after_seq": after_seq,
             },
         )
-        return [_view(row) for row in rows.scalars().all()]
+        return [event_view(row) for row in rows.scalars().all()]
 
     # ------------------------------------------------------------------- 监听
 
