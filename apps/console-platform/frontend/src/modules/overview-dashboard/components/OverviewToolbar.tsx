@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { DateTimeText } from '../../../components/common/DateTimeText';
 import type { OverviewData } from '../types';
 interface Props { days: number; onDaysChange(days: number): void; loading: boolean;
-  data: OverviewData | null; onRefresh(): void; }
+  data: Pick<OverviewData, 'generatedAt' | 'timezone'> | null; onRefresh(): void; }
 export function OverviewToolbar(props: Props) {
   const { t } = useTranslation();
   const ranges = [{ value: 1, label: t('overview.range.today') },

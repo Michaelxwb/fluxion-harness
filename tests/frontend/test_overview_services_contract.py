@@ -55,10 +55,20 @@ def test_no_obsolete_list_or_second_metric_types() -> None:
 
 def test_egress_columns_keep_platform_method_and_full_url_separate() -> None:
     component = source("components/EgressSummary.tsx")
-    assert 'dataIndex="platformName"' in component
-    assert 'dataIndex="method"' in component
-    assert 'dataIndex="url"' in component
-    assert 'dataIndex="routeId"' not in component
-    service = source("services/overviewService.ts")
+    assert "dataIndex: 'platformName'" in component
+    assert "dataIndex: 'method'" in component
+    assert "dataIndex: 'url'" in component
+    assert "dataIndex: 'routeId'" not in component
+    service = source("services/egressTargets.ts")
     assert "platformName: row.platform_name" in service
     assert "method: row.method" in service and "url: row.url" in service
+
+
+def test_egress_monitor_uses_server_pagination() -> None:
+    service = source("services/egressTargets.ts")
+    assert "'/egress/targets'" in service and "params: { days, page, page_size: pageSize }" in service
+    hook = source("hooks/useEgressTargets.ts")
+    assert "pageSize: 10" in hook and "controller.abort()" in hook
+    summary = source("components/EgressSummary.tsx")
+    assert "[10, 20, 50, 100]" in summary and "total={egress.total}" in summary
+    assert "topTargets" not in summary

@@ -16,6 +16,7 @@ class AuthPlatformServer(ThreadingHTTPServer):
         self.ak, self.sk = ak, sk
         self.nonces: set[str] = set()
         self.sessions: set[str] = set()
+        self.request_trace_headers: list[list[str]] = []
         self.csrf_token = secrets.token_urlsafe(24)
         self.issue_login_cookie = True
         # 失败响应可定制（detail 断言用）：默认保持 MSSP 形状 HTTP 200 + code 9348。
@@ -46,6 +47,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
+        self.server.request_trace_headers.append(self.headers.get_all("TraceId", []))
         path = urlsplit(self.path).path
         if path == "/v1/certification/get_token":
             self.reply(200, 0, [f"csrf_token={self.server.csrf_token}; Path=/; HttpOnly"])
@@ -60,6 +62,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200 if valid else 401, 0 if valid else 9348)
 
     def do_POST(self) -> None:
+        self.server.request_trace_headers.append(self.headers.get_all("TraceId", []))
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.last_login_headers = dict(self.headers)
         self.server.last_login_raw = raw

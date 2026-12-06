@@ -88,14 +88,35 @@ class OverviewEgressTop(OverviewModel):
     blocked_count: int
 
 
-class OverviewEgress(OverviewModel):
+class EgressSummary(OverviewModel):
     request_count: int
     sent_count: int
     completed_count: int
     failed_count: int
     blocked_count: int
     average_latency_ms: float | None
+
+
+class OverviewEgress(EgressSummary):
     top_targets: list[OverviewEgressTop]
+
+
+class EgressTargets(EgressSummary):
+    """Aggregate response independent of the Overview's cross-domain metrics."""
+
+    days: int
+    generated_at: str
+    timezone: str
+    page: int
+    page_size: int
+    total: int
+    items: list[OverviewEgressTop]
+
+
+class EgressTargetAggregate(OverviewModel):
+    summary: EgressSummary
+    total: int
+    items: list[OverviewEgressTop]
 
 
 class OverviewMetrics(OverviewModel):

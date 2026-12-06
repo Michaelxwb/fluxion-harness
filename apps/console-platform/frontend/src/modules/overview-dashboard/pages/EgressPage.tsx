@@ -1,33 +1,33 @@
 import { Banner, Button } from '@douyinfe/semi-ui';
-import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ErrorState } from '../../../components/common/ErrorState';
 import { PageSection } from '../../../components/common/ConsolePage';
 import { EgressSummary } from '../components/EgressSummary';
 import { OverviewSkeleton } from '../components/KpiCards';
 import { OverviewToolbar } from '../components/OverviewToolbar';
-import { useOverview } from '../hooks/useOverview';
+import { useEgressTargets } from '../hooks/useEgressTargets';
 
 export function EgressMonitor() {
   const { t } = useTranslation();
-  const [days, setDays] = useState(7);
-  const overview = useOverview(days);
-  const firstLoadFailed = overview.error && overview.data === null;
+  const targets = useEgressTargets();
+  const { query, change, data, failed, loading, reload } = targets;
   return (
     <div className="overview-dashboard egress-monitoring-page" data-testid="egress-monitoring-page">
-      <OverviewToolbar days={days} onDaysChange={setDays} loading={overview.loading}
-        data={overview.data} onRefresh={overview.reload} />
-      {overview.error && overview.data !== null ? (
+      <OverviewToolbar days={query.days} onDaysChange={(days) => { if (days !== query.days) change({ days, page: 1 }); }}
+        loading={loading} data={data} onRefresh={reload} />
+      {failed && data ? (
         <Banner type="warning" description={<>{t('overview.refreshFailed')}{' '}
-          <Button type="primary" theme="borderless" onClick={overview.reload}>{t('common.retry')}</Button>
+          <Button type="primary" theme="borderless" onClick={reload}>{t('common.retry')}</Button>
         </>} />
       ) : null}
-      {firstLoadFailed ? (
-        <PageSection><ErrorState description={t('overview.loadFailed')} onRetry={overview.reload} /></PageSection>
-      ) : overview.data === null ? (
-        <PageSection><OverviewSkeleton /></PageSection>
+      {data ? (
+        <EgressSummary egress={data} items={targets.items} loading={loading} page={query.page} pageSize={query.pageSize}
+          onPageChange={(page) => change({ page })}
+          onPageSizeChange={(pageSize) => { if (pageSize !== query.pageSize) change({ page: 1, pageSize }); }} />
+      ) : failed ? (
+        <PageSection><ErrorState description={t('overview.loadFailed')} onRetry={reload} /></PageSection>
       ) : (
-        <EgressSummary egress={overview.data.egress} />
+        <PageSection><OverviewSkeleton /></PageSection>
       )}
     </div>
   );
