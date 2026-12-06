@@ -232,7 +232,9 @@ async def test_memory_command_bypasses_gateway_stream_lock_but_runtime_busy_cann
         try:
             async with gateway._route_lock(incoming):
                 await adapter.push(incoming)
-                for _ in range(100):
+                # CI 上事件循环调度可能远超 1s（本机 <0.1s）；这是等待回复的预算，
+                # 不是被断言的行为——回复内容与 finished 仍严格断言。
+                for _ in range(500):
                     if (
                         incoming.message_id in adapter.replies
                         and adapter.replies[incoming.message_id].finished
@@ -241,7 +243,7 @@ async def test_memory_command_bypasses_gateway_stream_lock_but_runtime_busy_cann
                     await asyncio.sleep(0.01)
                 assert incoming.message_id in adapter.replies
                 reply = adapter.replies[incoming.message_id]
-                assert reply.finished == 1 and reply.texts
+                assert reply.finished == 1 and reply.texts, reply
                 assert "/stop" in "".join(reply.texts) and "暂未处理" in "".join(reply.texts)
         finally:
             consumer.cancel()

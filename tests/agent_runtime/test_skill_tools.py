@@ -409,6 +409,7 @@ async def test_execute_skill_parses_indented_multi_line_result(tmp_path: Path) -
                 "print(json.dumps({'ok': True, 'created': 2}, ensure_ascii=False, indent=2))\n"
             ),
         },
+        contract=STDIN_CONTRACT,
     )
 
     payload = await _call(env.registry, EXECUTE_SKILL_TOOL, {"skill_key": SKILL_KEY})
