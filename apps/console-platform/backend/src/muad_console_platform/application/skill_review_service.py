@@ -19,6 +19,7 @@ from ..infrastructure.repositories.skill_repository import SkillRepository
 from ..metrics import SkillReviewAction, record_skill_review
 from .audit_service import AuditActor, AuditService
 from .dto import SkillDetail
+from .skill_artifact_validation import require_activation_contract
 from .skill_audit import SkillAuditAction, SkillAuditEvent
 from .skill_service import SkillService
 
@@ -101,6 +102,7 @@ class SkillReviewService:
     ) -> None:
         submitter_id = artifact.submitted_by_user_id or skill.owner_user_id
         await self._require_agent_access(tenant_id, artifact, submitter_id)
+        await require_activation_contract(artifact)
         artifact.review_status = SkillReviewStatus.APPROVED
         artifact.review_note = (review_note or "").strip() or None
         artifact.reviewed_by = actor.account_id

@@ -9,6 +9,7 @@ from typing import Any
 CONFIRMATION_OUTCOME_TEXT: dict[str, str] = {
     "CONFIRMED": "记忆已保存。",
     "REJECTED": "已拒绝保存该记忆。",
+    "CANCELLED": "记忆提议已取消，未保存；可以继续对话或重新提出记忆请求。",
     "STALE": "原提议已失效，未保存记忆；请重新展示候选后确认。",
     "EXPIRED": "记忆提议已过期，未保存；可以继续对话或重新提出记忆请求。",
 }

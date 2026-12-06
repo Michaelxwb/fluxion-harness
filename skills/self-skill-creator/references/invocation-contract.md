@@ -3,7 +3,7 @@
 可执行 Skill 在 `SKILL.md` frontmatter 声明 `invocation_contract`，告诉平台默认入口怎么收参数。
 它只描述调用形状，不描述业务结果；定时任务和对话直接调用共用同一份契约。
 
-纯指令 / MCP-only Skill 不需要写。
+**本平台默认创建的 Skill 都是可执行 Python Skill（有 `entrypoint`），因此默认必须写契约。** 导入/激活会强制校验：缺失或非法会直接失败，不会进入可执行目录。只有明确的纯指令 / MCP-only Skill 不需要写。
 
 ## 最小格式
 

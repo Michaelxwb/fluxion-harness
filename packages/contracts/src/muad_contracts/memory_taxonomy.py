@@ -37,6 +37,12 @@ CORE_PREDICATES: tuple[PredicateSpec, ...] = (
     PredicateSpec("data_format", "PREFERENCE", "SINGLE", ("audience",), ("数据格式",), "OPTIONAL"),
     PredicateSpec("notification_channel", "PREFERENCE", "SINGLE", (), ("通知方式",), "OPTIONAL"),
     PredicateSpec("working_hours", "PREFERENCE", "SINGLE", (), ("工作时间",), "OPTIONAL"),
+    PredicateSpec(
+        "how_to_address", "PREFERENCE", "SINGLE", (), ("称呼", "叫我", "姓名", "名字"), "REQUIRED"
+    ),
+    PredicateSpec(
+        "preference", "PREFERENCE", "SET", (), ("偏好", "喜欢", "喜好"), "OPTIONAL"
+    ),
     PredicateSpec("default_priority", "PREFERENCE", "SINGLE", (), ("默认优先级",), "OPTIONAL"),
     PredicateSpec("role", "FACT", "SINGLE", (), ("职位", "角色"), "REQUIRED"),
     PredicateSpec("team", "FACT", "SINGLE", (), ("团队", "部门"), "OPTIONAL"),

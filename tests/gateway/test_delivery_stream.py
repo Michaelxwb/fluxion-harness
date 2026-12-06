@@ -237,15 +237,15 @@ async def test_non_local_adapter_uses_the_stream() -> None:
     assert len(streams.commands) == 1
 
 
-async def test_stream_timeout_returns_retryable_error_and_releases_placeholder() -> None:
+async def test_stream_timeout_returns_unknown_outcome_and_releases_placeholder() -> None:
     dedupe = InMemoryDedupeStore()
     streams = _Streams(timeout=True)
     body = _body()
     async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client:
         response = await client.post(DELIVERIES_URL, json=body)
 
-    assert response.status_code == 500
-    assert response.json()["code"] == "COMMON_INTERNAL_ERROR"
+    assert response.status_code == 504
+    assert response.json()["code"] == "IM_DELIVERY_OUTCOME_UNKNOWN"
     assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False
 
 

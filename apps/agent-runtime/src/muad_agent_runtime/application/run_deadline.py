@@ -5,6 +5,7 @@
 """
 
 from datetime import datetime
+from uuid import UUID
 
 from muad_contracts import RunStatus
 from muad_logging import get_logger
@@ -17,7 +18,10 @@ from ..infrastructure.models.runtime import RunInterrupt, RunRecord, RunSubmissi
 from .async_tools.operations import cancel_operations
 from .event_tail_hub import get_event_tail_hub
 from .finalization.maintenance import write_maintenance_failure
+from .human_input_resolution import EXPIRED, append_human_input_resolved
+from .memory_confirmation_outcome import confirmation_result_text
 from .run_admission import release_admission_in
+from .run_events import EventWriter
 from .tool_result_receipts import lock_run_source
 
 ACTIVE_STATUSES = (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.WAITING_INPUT, RunStatus.WAITING_TOOL)
@@ -53,6 +57,28 @@ async def expire_runs(factory: SessionFactory, *, now: datetime | None = None, l
     return expired
 
 
+async def expire_run(
+    factory: SessionFactory,
+    *,
+    tenant_id: str,
+    run_id: UUID,
+    now: datetime | None = None,
+) -> bool:
+    """按绝对期限收尾**一条** Run（受理边界遇到过期 Run 时复用同一收尾）。
+
+    返回 `True` 表示本次完成了收尾；`False` 表示 Run 已不存在/不属于该租户/已不需要收尾。
+    """
+    async with factory() as session:
+        candidate = await session.get(RunRecord, run_id)
+        if (
+            candidate is None
+            or candidate.tenant_id != tenant_id
+            or candidate.is_deleted
+        ):
+            return False
+    return bool(await _expire_one(factory, candidate, now))
+
+
 async def _expire_one(
     factory: SessionFactory, candidate: RunRecord, now: datetime | None
 ) -> int:
@@ -78,17 +104,56 @@ async def _expire_one(
     # 提交后唤醒追尾订阅者：和其它事件写入方一致。提示失败只降级为 5s PG 补查，
     # 不影响已经提交的终态；否则正在看的 UI 只能等下一次补查/用户下次发消息才发现 Run 已失败。
     await get_event_tail_hub().publish(
-        tenant_id=run.tenant_id, conversation_id=run.conversation_id
+        tenant_id=run.tenant_id,
+        conversation_id=run.conversation_id,
+        state_change=True,
     )
     return 1
 
 
 async def _close_waits(session: AsyncSession, run: RunRecord, seq: int, now: datetime) -> None:
-    await session.execute(update(RunInterrupt).where(
-        RunInterrupt.tenant_id == run.tenant_id, RunInterrupt.run_id == run.id,
-        RunInterrupt.is_deleted.is_(False), RunInterrupt.status == "WAITING",
-    ).values(status="CANCELLED", resolution_json={"reason": "RUN_DEADLINE_EXCEEDED"},
-        resolved_at=now, update_time=now))
+    rows = list(
+        await session.scalars(
+            select(RunInterrupt)
+            .where(
+                RunInterrupt.tenant_id == run.tenant_id,
+                RunInterrupt.run_id == run.id,
+                RunInterrupt.is_deleted.is_(False),
+                RunInterrupt.status == "WAITING",
+            )
+            .with_for_update()
+        )
+    )
+    writer = EventWriter(session)
+    for row in rows:
+        row.status = "CANCELLED"
+        row.resolution_json = {"reason": "RUN_DEADLINE_EXCEEDED"}
+        row.resolved_at = now
+        row.update_time = now
+        if row.interrupt_type == "HUMAN_INPUT":
+            await append_human_input_resolved(
+                session,
+                run,
+                row,
+                outcome=EXPIRED,
+            )
+        elif row.interrupt_type == "MEMORY_CONFIRMATION":
+            text = confirmation_result_text(EXPIRED) or ""
+            await writer.append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                event_type="MEMORY_CONFIRMATION_RESOLVED",
+                payload={
+                    "proposal_id": str(row.id),
+                    "outcome": EXPIRED,
+                    "saved": False,
+                    "text": text,
+                    "delta": text,
+                    "reason": "RUN_DEADLINE_EXCEEDED",
+                },
+                source_event_id=row.id,
+            )
     await session.execute(update(RunSubmission).where(
         RunSubmission.tenant_id == run.tenant_id, RunSubmission.run_id == run.id,
         RunSubmission.is_deleted.is_(False), RunSubmission.status == "OPEN",

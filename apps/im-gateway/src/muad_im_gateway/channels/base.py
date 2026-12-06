@@ -86,6 +86,14 @@ class ChannelReplySession(Protocol):
         """
         ...
 
+    async def fail_receipt(self, text: str, *, delivery_key: str) -> None:
+        """用稳定的交付键发送终态错误回执，并关闭原状态流。
+
+        与 `reply_once` 的区别：这里不等待 Connector 结果，入队成功即视为业务拒绝已持久化；
+        Connector 按交付键重试/去重，不能因为回执发送失败重跑原业务。
+        """
+        ...
+
     async def finish(self) -> None: ...
 
 

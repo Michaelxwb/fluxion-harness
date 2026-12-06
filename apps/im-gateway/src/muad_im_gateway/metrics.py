@@ -58,7 +58,7 @@ SSE_REJECTED_METRIC: Final = "gateway_sse_subscribers_rejected_total"
 SSE_FRAMES_METRIC: Final = "gateway_sse_frames_total"
 #: 纯进度帧投影失败的降级计数（按公开事件类型；正文/终态不走这条路径，仍显式关闭）。
 SSE_PROGRESS_SKIPPED_METRIC: Final = "gateway_sse_progress_frame_skipped_total"
-#: 可选公开事实（确认/附件）坏形状被过滤的计数：不关订阅，但绝不静默丢。
+#: 可选公开事实（附件）坏形状被过滤的计数：不关订阅，但绝不静默丢。
 SSE_OPTIONAL_DROPPED_METRIC: Final = "gateway_sse_optional_frame_dropped_total"
 #: 出站池等待超时（按真实池名，与模型/上传/控制/业务分池同源）。
 HTTP_POOL_WAIT_METRIC: Final = "gateway_http_pool_wait_total"
@@ -80,7 +80,7 @@ SseFrameKind = Literal["event", "checkpoint", "heartbeat", "snapshot_part", "fil
 #: 纯进度类公开事件的封闭词表（`gateway_sse_progress_frame_skipped_total` 的 label 取值）。
 SseProgressEvent = Literal["run.tool", "run.stage"]
 #: 可选公开事实的封闭词表（`gateway_sse_optional_frame_dropped_total` 的 label 取值）。
-SseOptionalEvent = Literal["confirmation.required", "artifact.created"]
+SseOptionalEvent = Literal["artifact.created"]
 #: 账本水位范围的封闭词表（`gateway_sse_ledger` 的 label 取值）。
 SseLedgerScope = Literal["active_subscribers", "pending_bytes"]
 #: 渠道交付结局的封闭词表（`gateway_channel_delivery_total` 的 label 取值）。

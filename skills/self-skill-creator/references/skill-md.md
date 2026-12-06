@@ -4,14 +4,21 @@ SKILL.md 是 Skill 的入口，frontmatter 决定何时触发，body 决定怎�
 
 ## frontmatter（YAML）
 
-至少写 `name` 和 `description`；后台执行加 `execution: ASYNC`；可执行 Skill 还要写 `invocation_contract`（见 [`invocation-contract.md`](invocation-contract.md)）：
+至少写 `name` 和 `description`；后台执行加 `execution: ASYNC`。**默认创建的 Skill 是可执行 Python Skill（`entrypoint: scripts/run.py`），必须写 `invocation_contract`**；只有用户明确要求纯指令 / MCP-only Skill 时才省略。示例是可执行 Skill 的最小形状，`properties` / `required` 要按真实入口替换：
 
 ```yaml
 ---
 name: <skill名>
 description: "MANDATORY before calling <工具/场景>. Trigger on: <触发场景>。"
 # execution: ASYNC  # 长耗时才加
-# invocation_contract:  # 可执行 Skill 才加；格式见 invocation-contract.md
+invocation_contract:   # 默认可执行 Skill 必填；纯指令/MCP-only 才省略
+  version: 1
+  invocation: stdin    # 按真实入口改成 argv 或保留 stdin
+  schema:
+    type: object
+    properties: {}
+    required: []
+    additionalProperties: false
 ---
 ```
 

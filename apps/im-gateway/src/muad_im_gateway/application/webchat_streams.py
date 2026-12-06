@@ -35,13 +35,17 @@ from uuid import UUID
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts.webchat import WebchatAttachment, WebchatConfirmation, WebchatExecutionStatus
+from muad_contracts.webchat import (
+    WebchatAttachment,
+    WebchatExecutionStatus,
+    WebchatHistoryMessage,
+)
 from muad_contracts.webchat_events import (
     PublicWebchatEvent,
     WebchatArtifactEvent,
     WebchatCheckpoint,
     WebchatCheckpointData,
-    WebchatConfirmationEvent,
+    WebchatCompletedMessageEvent,
     WebchatDeltaEvent,
     WebchatErrorEvent,
     WebchatReplyDelta,
@@ -80,12 +84,11 @@ logger = get_logger(__name__)
 PUBLIC_STREAM_EVENT_TYPES: dict[str, str] = {
     "message.delta": "message.delta",
     "message.snapshot": "message.snapshot",
+    "message.completed": "message.completed",
     "run.stage": "run.stage",
     "run.completed": "run.terminal",
     "run.failed": "run.error",
     "artifact.created": "artifact.created",
-    "interrupt.required": "confirmation.required",
-    "memory.confirmation_required": "confirmation.required",
     "tool.started": "run.tool",
     "tool.completed": "run.tool",
 }
@@ -99,8 +102,8 @@ PUBLIC_TOOL_STATUSES: dict[str, str] = {
     "NOT_FOUND": "ERROR",
 }
 #: 纯进度类公开事件：载荷不可投影时跳过并让游标继续推进（告警 + 计数）。
-#: 正文/终态（`message.*`、`run.terminal`/`run.error`）与可交付/可操作事件
-#: （`artifact.created`、`confirmation.required`）不在其中——它们不可投影必须显式关闭。
+#: 正文/终态（`message.*`、`run.terminal`/`run.error`）与可交付事件
+#: （`artifact.created`）不在其中——它们不可投影必须显式关闭。
 PROGRESS_PUBLIC_EVENT_TYPES: frozenset[str] = frozenset({"run.tool", "run.stage"})
 #: 公开事件身份的派生命名空间：canonical 行 id 不在 Owner 流封套里，公开身份只由 (run, seq) 派生。
 PUBLIC_IDENTITY_NAMESPACE = uuid.UUID("2c9d4f6a-5b18-4e73-9a20-7d1f3b8c6e54")
@@ -273,7 +276,7 @@ class WebchatPublicProjector:
         timestamp = _aware_timestamp(event.timestamp)
         if public_type == "message.snapshot":
             return self._snapshot(payload, event.seq, timestamp)
-        if public_type in ("confirmation.required", "artifact.created"):
+        if public_type == "artifact.created":
             return self._optional(public_type, payload, event.seq, timestamp)
         try:
             return self._build(public_type, payload, event.seq, timestamp, source=event.type)
@@ -312,6 +315,22 @@ class WebchatPublicProjector:
                         "reply_generation": payload.get("reply_generation", 0),
                         "text": payload.get("delta"),
                     }
+                ),
+                **identity,
+            )
+        if public_type == "message.completed":
+            text = payload.get("text")
+            if not isinstance(text, str):
+                raise MalformedPublicEvent(f"stream_type=message.completed seq={seq} text")
+            return WebchatCompletedMessageEvent(
+                type="message.completed",
+                data=WebchatHistoryMessage(
+                    event_id=identity["event_id"],
+                    seq=seq,
+                    run_id=self._run_id,
+                    role="ASSISTANT",
+                    text=text,
+                    created_at=timestamp,
                 ),
                 **identity,
             )
@@ -425,12 +444,6 @@ class WebchatPublicProjector:
             timestamp=timestamp,
         )
         try:
-            if public_type == "confirmation.required":
-                return WebchatConfirmationEvent(
-                    type="confirmation.required",
-                    data=WebchatConfirmation.model_validate(payload.get("confirmation", payload)),
-                    **identity,
-                )
             return WebchatArtifactEvent(
                 type="artifact.created",
                 data=WebchatAttachment.model_validate(payload),

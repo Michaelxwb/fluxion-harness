@@ -14,6 +14,7 @@ from sqlalchemy import text
 from .application.artifact_cleanup_service import ArtifactCleanupService
 from .application.auth_service import AuthService
 from .application.platform_settings_service import PlatformSettingsService
+from .application.skill_artifact_validation import revalidate_skill_versions
 from .infrastructure.db import dispose_engine, get_session_factory
 from .infrastructure.models.auth import ROLE_ADMIN, ROLE_BUILDER
 
@@ -46,6 +47,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="remove artifact files without a DB record (crash leftovers)",
     )
     cleanup_orphans.add_argument("--grace-seconds", type=float, default=3600.0)
+    revalidate_skills = subparsers.add_parser(
+        "revalidate-skill-contracts", help="revalidate current and pending Skill versions"
+    )
+    revalidate_skills.add_argument("--tenant", default=DEFAULT_TENANT)
     cleanup_artifacts = subparsers.add_parser(
         "cleanup-artifacts",
         help="delete artifacts past their retention window (files + rows)",
@@ -233,6 +238,15 @@ async def _cleanup_artifacts(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _revalidate_skill_contracts(tenant_id: str) -> int:
+    async with get_session_factory()() as session, session.begin():
+        invalid = await revalidate_skill_versions(session, tenant_id)
+    for version in invalid:
+        print(f"skill={version.skill_key} version={version.version} artifact={version.artifact_id}")
+    print(f"revalidate-skill-contracts: {len(invalid)} version(s) require reimport")
+    return 1 if invalid else 0
+
+
 async def _run(args: argparse.Namespace) -> int:
     try:
         if args.command == "backfill-secrets":
@@ -241,6 +255,8 @@ async def _run(args: argparse.Namespace) -> int:
             return await _cleanup_skill_orphans(args)
         if args.command == "cleanup-artifacts":
             return await _cleanup_artifacts(args)
+        if args.command == "revalidate-skill-contracts":
+            return await _revalidate_skill_contracts(args.tenant)
         return await _create_admin(args)
     finally:
         await dispose_engine()

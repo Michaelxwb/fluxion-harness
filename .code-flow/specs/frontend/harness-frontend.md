@@ -1,7 +1,7 @@
 ---
 {
   "description": "前端服务层与拦截器",
-  "next_rule": 5
+  "next_rule": 6
 }
 ---
 
@@ -15,7 +15,9 @@
 
 - [RULE-front-003] 长等待必须有可见占位：Run 受理后、首个正文增量到达前，消息流里给出「正在思考」与已等待时长；首字到达即撤占位、不再显示耗时。计时锚点取服务端时间戳，走秒只发生在专用时钟钩子（清理时清除定时器），展示组件保持无状态、不自带定时器，流式输出期间不得有周期性重渲染。
 
-- [RULE-004] 聊天工作区切换到任务中心时必须保留当前对话控制器及流式执行，任务中心请求以身份与查询 generation 隔离，旧响应不得覆盖新视图。调度 Draft 使用独立的持久确认事件与 surface 确认动作，不能复用 Run interrupt/resume。任务中心只主动读取列表、详情与待处理，隐藏时停止刷新；所有 HTTP 与认证仍走共享客户端和模块服务层，成功操作后刷新服务端真相，不伪造最终状态。
+- [RULE-004] 聊天工作区切换到任务中心时必须保留当前对话控制器及流式执行，任务中心请求以身份与查询 generation 隔离，旧响应不得覆盖新视图。调度 Draft 的预览是普通助手消息，确认/拒绝由后续 Run 的受门禁工具执行，用户只回复文本，不使用独立确认事件、卡片动作或 Run resume。任务中心只主动读取列表、详情与待处理，隐藏时停止刷新；所有 HTTP 与认证仍走共享客户端和模块服务层，成功操作后刷新服务端真相，不伪造最终状态。
+
+- [RULE-005] 完成消息与历史同源合并：聊天完成消息（题干/预览/回执）经 `message.completed` 追加到消息列表，与历史消息按 `(run_id, seq)` 去重；刷新、重连与重放都不得重复渲染；收到完成消息后当前流式正文重置，后续增量从新气泡开始。
 
 ## Conventions
 
@@ -105,3 +107,7 @@ const tabs =
 - {"source":"2026-11-12/webchat-conversation-delete-and-attachment-formats/webchat-conversation-delete-and-attachment-formats.md#TASK-010#DELTA-001","op":"add","rule":"RULE-002","payload_sha256":"20a858aebf5fdca6adf167f444f0d842e681b728243c90237805ba60d3c30271","at":"2026-11-12T16:21:37.942Z"}
 
 - {"source":"2026-11-15/scheduled-task-v2/scheduled-task-v2.md#TASK-026#DELTA-001","op":"add","rule":"RULE-004","payload_sha256":"a672b7a4c95e9decd1bbf79dac8bab2561db9544cf284cb31676bd7a48ef0493","at":"2026-11-16T05:09:15.752Z"}
+
+- {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-005#DELTA-001","op":"update","rule":"RULE-004","payload_sha256":"fbc2d0c12f84310059fba167db945d8b43fe4b96ad5810ad3b6113000569130c","at":"2026-12-06T05:54:12.484Z"}
+
+- {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-005#DELTA-002","op":"add","rule":"RULE-005","payload_sha256":"f24b51920607de261079933c1394694fff4af0fb05ffd8a18049d64b52c6193c","at":"2026-12-06T05:54:12.484Z"}

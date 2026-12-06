@@ -205,7 +205,7 @@
 | 权限接口 | `GET /api/v1/msswweb/identity`；未绑定 `platform_user_id=null` |
 | 数据共享 | user+agent 跨入口；entry/channel 只做来源 |
 | 未读 | 通知用户级 + 会话 `has_unread` + 水位 mark-read |
-| 确认 | `confirmation.required` + `POST /runs/{id}/resume`；Agent 授权边界 |
+| 确认 | 题干是普通助手消息；用户回复普通文本即回答（记忆确认用「确认 / 拒绝」）；Agent 授权边界 |
 | 入口键 | 管理员填写 `bot_id`；BFF 只见 `entry_id` |
 | 入口代理 | `muad-nginx` → Gateway；`build/nginx-build/nginx.conf` |
 

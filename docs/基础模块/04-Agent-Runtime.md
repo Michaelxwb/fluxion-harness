@@ -177,7 +177,7 @@ flowchart LR
 | 接口/主题 | 类型 | 调用方向 | 用途 |
 | --------- | ---- | -------- | ---- |
 | `POST /v1/runs` | HTTP | Gateway → Runtime | 创建 Run、返回事件流 |
-| `/v1/runs/{id}`、`/cancel-active`、`/resume` | HTTP | Gateway → Runtime | 查询、取消、恢复 |
+| `/v1/runs/{id}`、`/cancel-active` | HTTP | Gateway → Runtime | 查询、取消 |
 | SSE 事件流 | SSE | Runtime → Gateway | 持久事件按 seq 输出/回放 |
 | `/internal/artifacts/{id}` | Internal HTTP | Gateway/Worker → Runtime | 产物归属与元信息解析 |
 | `/internal/tool-operations/*` | Internal HTTP | Worker → Runtime | Task-owned 异步操作提交/结果/取消 |

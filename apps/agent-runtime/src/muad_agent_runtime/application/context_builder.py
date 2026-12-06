@@ -25,12 +25,14 @@ from ..infrastructure.models.runtime import Artifact, CanonicalEvent, Conversati
 from .attachments.inbound import attachments_from_payload, render_attachment_reference
 from .attachments.tool_results import reference_payload
 from .context_events import covered_up_to, latest_summary, protected_event_ids
+from .human_input_outcome import human_input_context_note
 from .memory_confirmation_outcome import confirmation_context_note
 
 HISTORY_EVENT_TYPES = (
     "USER_MESSAGE",
     "ASSISTANT_MESSAGE",
     "MEMORY_CONFIRMATION_RESOLVED",
+    "HUMAN_INPUT_RESOLVED",
     "TOOL_CALL",
     "ASSISTANT_TURN",
     "TOOL_TASK_ACCEPTED",
@@ -663,7 +665,6 @@ def _history_entries(
 ) -> list[tuple[int, ModelMessage]]:
     entries: list[tuple[int, ModelMessage]] = []
     round_no = 0
-    previous_event_type: str | None = None
     for event in events:
         if event.event_type == "ASSISTANT_TURN":
             exchange = _tool_exchange(event, results.get(event.seq, {}))
@@ -673,12 +674,15 @@ def _history_entries(
         elif event.event_type == "MEMORY_CONFIRMATION_RESOLVED":
             note = confirmation_context_note(event.payload_json or {})
             if note is not None:
-                _append_confirmation(entries, note, previous_event_type)
+                _append_confirmation(entries, note)
+        elif event.event_type == "HUMAN_INPUT_RESOLVED":
+            note = human_input_context_note(event.payload_json or {})
+            if note is not None:
+                _append_confirmation(entries, note)
         else:
             message = _ordinary_message(event)
             if message is not None:
                 entries.append((0, message))
-        previous_event_type = event.event_type
     return entries
 
 
@@ -740,12 +744,11 @@ def _ordinary_message(event: CanonicalEvent) -> ModelMessage | None:
 
 
 def _append_confirmation(
-    entries: list[tuple[int, ModelMessage]], note: str, previous_event_type: str | None
+    entries: list[tuple[int, ModelMessage]], note: str
 ) -> None:
     """确认是引用事实，紧邻真实用户消息时合并，使请求仍以 user 结尾。"""
     if (
-        previous_event_type == "USER_MESSAGE"
-        and entries
+        entries
         and entries[-1][0] == 0
         and entries[-1][1].role is ModelRole.USER
     ):

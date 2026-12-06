@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
 from .enums import DEFAULT_CHANNEL, ChannelName
 from .tasks import ContractModel
@@ -88,6 +88,7 @@ class ChannelEnvelope(ContractModel):
     external_user_id: str = Field(min_length=1)
     external_conversation_id: str | None = None
     message_id: str = Field(min_length=1)
+    received_at: AwareDatetime | None = None
     text: str = ""
     # 渠道适配器产出的附件引用，与 Runtime 侧 MessageInput.attachments 同型（零转换）
     attachments: list[AttachmentRef] = Field(default_factory=list)

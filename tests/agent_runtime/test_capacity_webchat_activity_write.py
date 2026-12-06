@@ -690,7 +690,7 @@ async def _staged_confirmation(tenant: ActivityTenant) -> StagedConfirmation:
 
 
 async def test_b263_waiting_input_notifies_in_pause_transaction(activity_tenant: ActivityTenant):
-    """待确认与通知同事务：WAITING_INPUT、中断、确认事件与通知行同时可见。"""
+    """待确认与通知同事务：WAITING_INPUT、中断、确认问题消息与通知行同时可见。"""
     tenant = activity_tenant
     staged = await _staged_confirmation(tenant)
     factory, run = staged.factory, staged.run
@@ -712,13 +712,20 @@ async def test_b263_waiting_input_notifies_in_pause_transaction(activity_tenant:
     feed = await _feed(tenant.tenant_id, tenant.platform_user_id)
     assert feed is not None and feed.last_seq == 1 and row.seq == 1
     async with factory() as session:
-        event = await session.scalar(
+        prompt_event = await session.scalar(
+            sa.select(CanonicalEvent).where(
+                CanonicalEvent.run_id == run.id,
+                CanonicalEvent.stream_type == "message.completed",
+            )
+        )
+        assert prompt_event is not None and row.event_id == prompt_event.id
+        evidence = await session.scalar(
             sa.select(CanonicalEvent).where(
                 CanonicalEvent.run_id == run.id,
                 CanonicalEvent.event_type == "MEMORY_CONFIRMATION_REQUIRED",
             )
         )
-        assert event is not None and row.event_id == event.id
+        assert evidence is not None and evidence.id != prompt_event.id
 
 
 async def test_b263_waiting_input_notification_failure_rolls_back_pause(

@@ -1,7 +1,7 @@
 """S-01/S-02 新增存储与 Prompt 出口安全（真实 Gateway/Runtime/Console/PG/模型探针）。
 
 不得 Mock 的真实边界
-- S-01：真实 WS 探针 → 真实 Gateway → 真实 Runtime HTTP（`/v1/runs`、`/v1/runs/{id}/resume`、
+- S-01：真实 WS 探针 → 真实 Gateway → 真实 Runtime HTTP（`/v1/runs`、
   `/internal/admin/users/{id}/memory/commands`）→ 真实 Console HTTP（会话 + CSRF + RBAC）→ 真实 PG。
 - S-02：真实 Runtime 装配（凭据 canary = 模型 api_key，来自真实 `resolve-credentials`）→
   真实 PG 新增表/历史/回执/提案/job → 真实模型探针请求体（consolidation Prompt）→ 真实服务日志文件。
@@ -373,7 +373,7 @@ async def test_s01_memory_redesign_internal_calls_require_real_service_identity(
 async def test_s01_memory_redesign_cross_user_confirmation_is_refused(
     gateway_stack: GatewayStack,
 ) -> None:
-    """跨用户确认拒绝：真实提案停在 WAITING_INPUT，他人/他租户 resume 均 404 且不产生 USER 事实。"""
+    """跨用户确认拒绝：真实提案停在 WAITING_INPUT，他人/他租户的普通消息均 404 且不产生 USER 事实。"""
     title = f"security.confirm.{uuid.uuid4().hex[:6]}"
     other_user = uuid.uuid4()
     await _seed_platform_user(gateway_stack.tenant_id, other_user)
@@ -393,25 +393,39 @@ async def test_s01_memory_redesign_cross_user_confirmation_is_refused(
         what="真实 Run 未停在待确认的记忆提案",
         timeout=REPLY_TIMEOUT_SEC,
     )
+    run_conversation = await _scalar(
+        "SELECT conversation_id FROM runtime.run_record WHERE id = :run_id",
+        {"run_id": uuid.UUID(run_id)},
+    )
+    message_id = f"cross-{uuid.uuid4().hex[:8]}"
     body = {
+        "agent_id": str(gateway_stack.agent_id),
         "platform_user_id": str(other_user),
-        "input": {"id": f"cross-{uuid.uuid4().hex[:8]}", "type": "text", "text": "确认"},
+        "conversation_id": str(run_conversation),
+        "channel": {
+            "type": "WECOM",
+            "entry_id": str(gateway_stack.bot_account_id),
+            "bot_id": gateway_stack.bot_id,
+            "external_user_id": BOUND_EXTERNAL_USER_ID,
+            "external_conversation_id": CHAT_ID,
+        },
+        "message": {"id": message_id, "type": "text", "text": "确认"},
     }
     async with httpx.AsyncClient(timeout=30.0) as client:
         cross_user = await client.post(
-            f"{gateway_stack.runtime_url}/v1/runs/{run_id}/resume", json=body,
+            f"{gateway_stack.runtime_url}/v1/runs", json=body,
             headers={
                 "X-Tenant-Id": gateway_stack.tenant_id,
                 "X-Internal-Service": INTERNAL_TOKEN,
-                "Idempotency-Key": uuid.uuid4().hex,
+                "Idempotency-Key": message_id,
             },
         )
         assert cross_user.status_code == 404, cross_user.text
         cross_tenant = await client.post(
-            f"{gateway_stack.runtime_url}/v1/runs/{run_id}/resume", json=body,
+            f"{gateway_stack.runtime_url}/v1/runs", json=body,
             headers={"X-Tenant-Id": f"e2e-im-other-{uuid.uuid4().hex[:8]}",
                      "X-Internal-Service": INTERNAL_TOKEN,
-                     "Idempotency-Key": uuid.uuid4().hex},
+                     "Idempotency-Key": message_id},
         )
         assert cross_tenant.status_code == 404, cross_tenant.text
     assert await _run_status(run_id) == "WAITING_INPUT"

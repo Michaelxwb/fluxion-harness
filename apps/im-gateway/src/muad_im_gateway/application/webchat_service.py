@@ -54,8 +54,6 @@ from muad_contracts.webchat import (
     WebchatMessageAccepted,
     WebchatMessagePage,
     WebchatMessageRequest,
-    WebchatResumeReceipt,
-    WebchatResumeRequest,
     WebchatRunCancelResult,
 )
 from muad_contracts.webchat_events import (
@@ -85,15 +83,6 @@ class WebchatOwnerPort(Protocol):
 
     async def submit_run(
         self, request: RunRequest, *, tenant_id: str, idempotency_key: str
-    ) -> RunAdmission: ...
-
-    async def resume_run(
-        self,
-        run_id: UUID,
-        payload: dict[str, Any],
-        *,
-        tenant_id: str,
-        idempotency_key: str,
     ) -> RunAdmission: ...
 
     async def get_run(self, run_id: UUID, *, tenant_id: str) -> dict[str, Any]: ...
@@ -378,41 +367,6 @@ class WebchatResourceService:
         await self._owned_run(identity, run_id)
         data = await self._runtime.cancel_run(run_id, tenant_id=self._tenant_id)
         return _project(WebchatRunCancelResult, data)
-
-    async def resume_run(
-        self, identity: ChatIdentity, run_id: UUID, request: WebchatResumeRequest
-    ) -> WebchatResumeReceipt:
-        """待确认恢复：显式绑定原 Run/submission/source；回执取恢复后的**受理投影**。
-
-        恢复要求原用户仍有该 Run 所属 Agent 的**当前**授权（撤权后不可续跑）；Run 归属按 user
-        核验，用户是否可用由签发身份的认证层保证（停用用户拿不到可用身份）。
-        """
-        state = await self._owned_run(identity, run_id)
-        authorized = {agent.agent_id for agent in identity.agents}
-        if UUID(str(state.get("agent_id"))) not in authorized:
-            raise AppError(ErrorCode.FORBIDDEN)
-        principal = identity.principal
-        admission = await self._runtime.resume_run(
-            run_id,
-            {
-                "platform_user_id": str(principal.platform_user_id),
-                "input": {
-                    "id": request.message_id,
-                    "type": "text",
-                    "text": request.selection,
-                },
-                "submission_id": str(request.submission_id),
-                "source_event_id": str(request.source_event_id),
-            },
-            tenant_id=self._tenant_id,
-            idempotency_key=request.message_id,
-        )
-        return WebchatResumeReceipt(
-            run_id=admission.run_id,
-            submission_id=request.submission_id,
-            status=admission.status,
-            execution_status=admission.execution_status,
-        )
 
     # --- API-09/14/15 ---------------------------------------------------------------
     async def list_conversations(

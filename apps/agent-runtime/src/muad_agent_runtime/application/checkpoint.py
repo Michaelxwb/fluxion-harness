@@ -23,7 +23,6 @@ from .channel_notifications import (
     write_run_notification,
 )
 from .execution_status import project_execution_status
-from .memory_confirmation_resume import confirmation_view
 from .memory_proposals import (
     confirmation_source,
     ensure_no_memory_confirmation,
@@ -65,35 +64,43 @@ async def suspend_memory_confirmation(
             )
         )
         run.status, run.lease_owner, run.lease_until, run.update_time = STATUS_WAITING_INPUT, None, None, now
-        await EventWriter(session).append_run_stage(
-            tenant_id=run.tenant_id, conversation_id=run.conversation_id,
-            run_id=run.id, status=project_execution_status(run),
-        )
-        confirmation_event_id = uuid.uuid4()
+        # 题干先于 `run.stage` 写入（与 ask_user 同序）：订阅方看到等待阶段时，正文已经在
+        # 会话里，可以立即退订；反过来会让网关多等一条永不发生的“非 stage”事件。
+        prompt_event_id = uuid.uuid4()
         saved.context_upto_seq = await EventWriter(session).append(
             tenant_id=run.tenant_id,
             conversation_id=run.conversation_id,
             run_id=run.id,
             submission_id=proposal.submission_id,
+            event_type="ASSISTANT_MESSAGE",
+            stream_type="message.completed",
+            payload={"text": request.text_prompt or request.prompt},
+            event_id=prompt_event_id,
+        )
+        await EventWriter(session).append_run_stage(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id,
+            run_id=run.id, status=project_execution_status(run),
+        )
+        # 内部证据行：校验 propose 时展示过的事实；stream_type 为空，不投影公开事件。
+        await EventWriter(session).append(
+            tenant_id=run.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            submission_id=proposal.submission_id,
             event_type="MEMORY_CONFIRMATION_REQUIRED",
-            stream_type="memory.confirmation_required",
+            stream_type=None,
             payload={
                 "proposal_id": str(request.interrupt_id),
                 "prompt": request.prompt,
-                "text_prompt": request.text_prompt or request.prompt,
                 "expires_at": proposal.expires_at.isoformat(),
                 "proposal_hash": memory_hash(proposal.model_dump(mode="json")),
-                "confirmation": confirmation_view(
-                    proposal, request.interrupt_id, request.prompt, proposal.expires_at
-                ).model_dump(mode="json"),
             },
-            event_id=confirmation_event_id,
         )
         await _notify_waiting_confirmation(
             session,
             run=run,
             interrupt_id=request.interrupt_id,
-            event_id=confirmation_event_id,
+            event_id=prompt_event_id,
         )
 
 

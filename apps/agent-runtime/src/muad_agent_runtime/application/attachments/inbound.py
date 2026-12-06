@@ -9,6 +9,7 @@ Runtime 只负责**落 DB 行**与**在上下文里呈现** —— 不搬字节�
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import uuid
 from collections.abc import Callable, Sequence
@@ -199,6 +200,21 @@ async def persist_staged_inbound_attachments(
     if written is not None:
         written.extend(published)
     return tuple(persisted)
+
+
+async def commit_inbound_attachments(session: AsyncSession, written: list[str]) -> None:
+    """Keep the files when the database commits after the request was cancelled."""
+    if not written:
+        await session.commit()
+        return
+    commit = asyncio.create_task(session.commit())
+    try:
+        await asyncio.shield(commit)
+    except asyncio.CancelledError:
+        await commit
+        written.clear()
+        raise
+    written.clear()
 
 
 def attachment_payload(attachments: Sequence[PersistedAttachment]) -> list[dict[str, object]]:

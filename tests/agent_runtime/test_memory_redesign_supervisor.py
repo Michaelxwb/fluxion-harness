@@ -194,10 +194,20 @@ async def test_local_expired_confirmation_sweep_never_saves_and_remains_resumabl
     from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt
 
     async with confirmation_stack(async_tool_database, monkeypatch) as stack:
+        published: list[tuple[str, object, bool]] = []
+
+        class _Hub:
+            async def publish(
+                self, *, tenant_id: str, conversation_id: object, state_change: bool = False
+            ) -> None:
+                published.append((tenant_id, conversation_id, state_change))
+
+        monkeypatch.setattr(module, "get_event_tail_hub", lambda: _Hub())
         async with stack.factory.begin() as session:
             row = await session.get(RunInterrupt, stack.proposal_id)
             row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
         assert await module.expire_confirmations(stack.factory) == 1
+        assert published == [(stack.run.tenant_id, stack.run.conversation_id, True)]
         assert await module.expire_confirmations(stack.factory) == 0
         interrupt = (await rows(stack, RunInterrupt))[0]
         assert interrupt.status == "EXPIRED" and interrupt.resolution_json["saved"] is False

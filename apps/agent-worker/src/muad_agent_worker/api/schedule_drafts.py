@@ -261,3 +261,57 @@ async def confirm_schedule_draft(
         raise
     await session.commit()
     return ok(request.app.state.message_catalog, response)
+
+
+@router.post("/{draft_id}/reject")
+async def reject_schedule_draft(
+    draft_id: uuid.UUID,
+    request: Request,
+    tenant_id: TenantId,
+    session: Session,
+    actor_user_id: RequiredActorUserId,
+    agent_id: RequiredAgentId,
+    scope: ConfirmationScope,
+) -> ApiResponse[Any]:
+    """API-28：用户拒绝 Draft。只置 `REJECTED`，不创建/修改 Schedule。"""
+    idempotency_key = resolve_idempotency_key(
+        request.headers.get(IDEMPOTENCY_HEADER), None
+    )
+    fingerprint = submission_fingerprint(
+        endpoint=SubmissionEndpoint.SCHEDULE_REJECT,
+        tenant_id=tenant_id,
+        actor_user_id=actor_user_id,
+        target_id=draft_id,
+        action={
+            "confirmation_surface": str(scope.surface) if scope is not None else None,
+            "confirmation_ref": scope.ref if scope is not None else None,
+        },
+    )
+    submissions = TaskSubmissionService(session)
+    first = await submissions.admit(
+        tenant_id=tenant_id,
+        idempotency_key=idempotency_key,
+        endpoint=SubmissionEndpoint.SCHEDULE_REJECT,
+        fingerprint=fingerprint,
+    )
+    if first is not None:
+        return ok(request.app.state.message_catalog, first.response_json)
+    service = ScheduleConfirmService(
+        session,
+        submissions=submissions,
+        now=await database_now(session),
+    )
+    response = await service.reject(
+        draft_id,
+        identity=ConfirmIdentity(
+            tenant_id=tenant_id,
+            actor_user_id=actor_user_id,
+            surface=scope.surface if scope is not None else None,
+            ref=scope.ref if scope is not None else None,
+            agent_id=agent_id,
+        ),
+        idempotency_key=idempotency_key,
+        fingerprint=fingerprint,
+    )
+    await session.commit()
+    return ok(request.app.state.message_catalog, response)

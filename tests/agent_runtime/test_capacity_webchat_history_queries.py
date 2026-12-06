@@ -838,7 +838,6 @@ async def test_b250_active_run_keeps_visible_body_and_recovery_identity(
     assert detail.active_run is not None
     assert detail.active_run.id == run_id and detail.active_run.status == "RUNNING"
     assert detail.active_run.execution_status.stage == "RUNNING"
-    assert detail.active_run.confirmation is None
 
 
 async def test_b250_memory_confirmation_result_is_visible_after_terminal_refresh(

@@ -61,6 +61,7 @@ from muad_agent_runtime.application.event_tail_hub import (
     WAKEUP_CHANNEL,
     CanonicalEventView,
     EventTailHub,
+    NullWakeupHint,
     RedisWakeupHint,
     TailBatch,
 )
@@ -686,6 +687,37 @@ async def _measure_shared_rounds(
         for recorder in recorders:
             _assert_complete_and_unique(recorder, watermark)
         return hub.stats().upstream_rounds - before, watermark
+
+
+async def test_change_waiter_wakes_only_on_state_change() -> None:
+    """受理等待者只被状态变化提示唤醒；普通流事件不放大准入复核。"""
+    hub = EventTailHub(fallback_poll_sec=FAR_FALLBACK_SEC, hint=NullWakeupHint())
+    tenant = "tenant-change-waiter"
+    conversation_id = uuid.uuid4()
+    try:
+        async with hub.change_waiter(
+            tenant_id=tenant, conversation_id=conversation_id
+        ) as waiter:
+            await hub.publish(tenant_id=tenant, conversation_id=conversation_id)
+            assert await waiter.wait(0.05) is False, "普通事件不得唤醒受理等待者"
+
+            await hub.publish(
+                tenant_id=tenant,
+                conversation_id=conversation_id,
+                state_change=True,
+            )
+            assert await waiter.wait(0.5) is True
+
+            # 登记后、等待前到达的状态提示同样不能丢。
+            waiter.reset()
+            await hub.publish(
+                tenant_id=tenant,
+                conversation_id=conversation_id,
+                state_change=True,
+            )
+            assert await waiter.wait(0.05) is True
+    finally:
+        await hub.aclose()
 
 
 async def test_b260_shared_tail_reads_do_not_grow_with_observers(

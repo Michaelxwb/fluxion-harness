@@ -267,6 +267,7 @@ async def _enqueue_run_push(
         logger.error("run_push_event_not_found run_id=%s event_id=%s", run.id, event_id)
         return False
     payload = event.payload_json or {}
+    interrupt_id: uuid.UUID | None = None
     if kind == KIND_RUN_WAITING_INPUT:
         try:
             interrupt_id = uuid.UUID(delivery_key.rsplit(":", 1)[-1])
@@ -303,6 +304,7 @@ async def _enqueue_run_push(
             attachments=attachments,
             status=status,
             error_code=error_code,
+            interrupt_id=str(interrupt_id) if interrupt_id is not None else None,
         )
     except ValueError:
         logger.error("run_push_payload_invalid run_id=%s kind=%s", run.id, kind)

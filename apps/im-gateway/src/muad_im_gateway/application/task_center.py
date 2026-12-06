@@ -400,7 +400,7 @@ class TaskCenterService:
             user_id=identity.principal.platform_user_id,
             agent_id=declared,
             interaction_id=interaction_id,
-            payload=request.model_dump(mode="json"),
+            payload=request.model_dump(mode="json", exclude_none=True),
             idempotency_key=idempotency_key,
         )
         return _project(HumanRespondResponse, data).model_dump(mode="json")

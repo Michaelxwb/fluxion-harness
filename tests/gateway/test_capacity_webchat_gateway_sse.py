@@ -875,6 +875,42 @@ async def test_tool_progress_is_projected_without_arguments_or_results(
     assert "call_1" not in body
 
 
+async def test_completed_message_is_projected_as_a_history_shaped_assistant_message(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+) -> None:
+    """canonical `message.completed` → 公开同形助手消息：题干/预览不再走卡片专有事件。"""
+    prompt = "请选择要发布的版本：\n1. 咖啡\n2. 茶\n\n回复编号或选项内容；也可以直接说你的答案。"
+    runtime_probe.plan = _StreamPlan(
+        frames=[
+            (3, "message.completed", {"text": prompt, "draft_id": "private-draft-canary"}),
+            (4, "run.completed", {"status": "COMPLETED", "final_text": "done"}),
+        ],
+        watermark=4,
+    )
+    async with _gateway_env(stub_console, runtime_probe) as env:
+        async with _chat_client(env) as client:
+            response = await client.get(
+                EVENTS_URL, headers=_chat_headers(), params={"after_seq": 2}
+            )
+            assert response.status_code == 200, response.text
+            body = response.text
+
+    events = _public_events([frame for frame in _parse_sse(body) if not frame.is_heartbeat])
+    completed = [event for event in events if event["type"] == "message.completed"]
+    assert len(completed) == 1
+    data = completed[0]["data"]
+    assert set(data) == {
+        "event_id", "seq", "run_id", "role", "text", "attachments", "created_at",
+    }
+    assert data["role"] == "ASSISTANT"
+    assert data["text"] == prompt
+    assert data["seq"] == 3
+    assert data["attachments"] == []
+    assert "private-draft-canary" not in body
+
+
 async def test_internal_tool_terminal_statuses_keep_the_stream_open(
     stub_console: StubConsole,
     console_probe: _ConsoleProbe,
@@ -1224,7 +1260,8 @@ def test_b261_stream_modules_hold_no_database_and_only_speak_the_public_contract
         "run.terminal",
         "run.error",
         "artifact.created",
-        "confirmation.required",
+        # 已完成的普通助手消息（题干/预览/回执）：历史同形，不是卡片专有事件。
+        "message.completed",
     }
     internal = {
         "tool.result",
@@ -1275,7 +1312,10 @@ def test_canonical_tool_statuses_project_onto_the_public_triplet() -> None:
 
 
 def test_optional_public_facts_are_never_dropped_silently(caplog: object) -> None:
-    """确认/附件坏形状仍按过滤处理，但必须留痕：计数 + 告警（不静默丢用户可见事实）。"""
+    """附件坏形状仍按过滤处理，但必须留痕：计数 + 告警（不静默丢用户可见事实）。
+
+    旧的确认中断事件已从公开词表删除：它按未知类型过滤，不再产生可选事实计数。
+    """
     import logging
     from uuid import uuid4
 
@@ -1285,28 +1325,26 @@ def test_optional_public_facts_are_never_dropped_silently(caplog: object) -> Non
     run_id, conversation_id = uuid4(), uuid4()
     projector = WebchatPublicProjector(run_id=run_id, conversation_id=conversation_id)
 
-    def dropped(seq: int, event_type: str) -> object:
+    def dropped(seq: int, event_type: str, data: dict[str, object]) -> object:
         return projector.project(
             SseEvent(
                 type=event_type,
-                data={"confirmation": {"prompt": "?"}} if event_type == "interrupt.required" else {},
+                data=data,
                 run_id=str(run_id),
                 seq=seq,
                 timestamp="2026-11-09T05:03:56+00:00",
             )
         )
 
-    before_confirmation = _optional_dropped("confirmation.required")
     before_artifact = _optional_dropped("artifact.created")
     with caplog.at_level(  # type: ignore[attr-defined]
         logging.WARNING, logger="muad_im_gateway.application.webchat_streams"
     ):
-        assert dropped(3, "interrupt.required") is None
-        assert dropped(4, "artifact.created") is None
-    assert _optional_dropped("confirmation.required") == before_confirmation + 1
+        assert dropped(3, "interrupt.required", {"confirmation": {"prompt": "?"}}) is None
+        assert dropped(4, "artifact.created", {}) is None
     assert _optional_dropped("artifact.created") == before_artifact + 1
     messages = [record.getMessage() for record in caplog.records]  # type: ignore[attr-defined]
-    assert sum("webchat_sse_optional_frame_dropped" in message for message in messages) == 2
+    assert sum("webchat_sse_optional_frame_dropped" in message for message in messages) == 1
 
 
 def test_b261_failed_run_with_a_conclusion_marks_has_reply() -> None:
@@ -1335,3 +1373,37 @@ def test_b261_failed_run_with_a_conclusion_marks_has_reply() -> None:
 
     assert with_conclusion is not None and with_conclusion.data.has_reply is True
     assert without_conclusion is not None and without_conclusion.data.has_reply is False
+
+
+def test_expired_confirmation_is_not_replayed_on_sse() -> None:
+    """已过期的 WAITING 中断不应再被 SSE 重放成可操作卡片。"""
+    from uuid import uuid4
+
+    from muad_im_gateway.application.sse import SseEvent
+    from muad_im_gateway.application.webchat_streams import WebchatPublicProjector
+
+    run_id, conversation_id = uuid4(), uuid4()
+    projector = WebchatPublicProjector(run_id=run_id, conversation_id=conversation_id)
+    confirmation = {
+        "submission_id": str(uuid4()),
+        "source_event_id": str(uuid4()),
+        "kind": "HUMAN_INPUT",
+        "prompt": "选一个",
+        "options": [{"value": "a", "label": "A"}],
+        "expires_at": (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+        "allow_custom": False,
+        "multi_select": False,
+        "free_text": False,
+    }
+
+    projected = projector.project(
+        SseEvent(
+            type="interrupt.required",
+            data={"confirmation": confirmation},
+            run_id=str(run_id),
+            seq=1,
+            timestamp="2026-11-09T05:03:56+00:00",
+        )
+    )
+
+    assert projected is None

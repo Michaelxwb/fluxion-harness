@@ -113,7 +113,8 @@ VERIFICATION_SCALE = LoadScale(
     users=6, ramp_sec=1, steady_sec=2, turns_per_user=1, think_time_scale=0.05
 )
 #: 真实模型探针首块延迟：让在飞窗口足够长，模型容量上限能被真实触到。
-PROBE_LATENCY_MS = 800
+#: 800ms 在 CI 负载下不足以让 6 个用户的在飞请求稳定重叠（实测偶发观测不到上限）。
+PROBE_LATENCY_MS = 2000
 PROBE_KEY = "sk-capacity-report-probe"
 #: 物理 Key 的真实在飞上限（PG 行 `control.model_credential.max_inflight`）。
 MODEL_MAX_INFLIGHT = 4
@@ -969,7 +970,7 @@ def test_b317_real_bounded_load_yields_evidence_backed_report(report_harness: Re
     assert report.model_boundary.observed_max_concurrency >= 1, "真实推理并发必须被观测到"
     assert any("探针" in note for note in report.notes)
 
-    # 瓶颈：6 用户 × 800ms 探针延迟 + 凭据上限 4 ⇒ 模型池上限必然被触到
+    # 瓶颈：6 用户 × 真实探针延迟 + 凭据上限 4 ⇒ 模型池上限必然被触到
     model_bottlenecks = [
         bottleneck
         for bottleneck in report.bottlenecks

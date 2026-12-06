@@ -66,7 +66,7 @@ class DeliveryMessage(ContractModel):
     `status`/`error_code` 用消息目录渲染），但必须给出终态 `status`。
     """
 
-    type: Literal["text", "artifact", "image", "terminal", "message"] = "text"
+    type: Literal["text", "artifact", "image", "terminal", "message", "question"] = "text"
     text: str = ""
     artifact: AttachmentRef | None = None
     #: 一条消息多个附件；Web pull 与 push 共用同一列表。
@@ -78,9 +78,9 @@ class DeliveryMessage(ContractModel):
 
     @model_validator(mode="after")
     def _payload_matches_type(self) -> Self:
-        if self.type == "text":
+        if self.type in ("text", "question"):
             if not self.text:
-                raise ValueError("type=text 时 text 必填且非空")
+                raise ValueError(f"type={self.type} 时 text 必填且非空")
         elif self.type == "terminal":
             if not self.status:
                 raise ValueError("type=terminal 时 status 必填")

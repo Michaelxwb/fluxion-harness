@@ -287,6 +287,23 @@ export function pendingSendErrorKey(code: string | null): string {
   return PENDING_SEND_ERROR_KEYS[code] ?? 'chat.composer.error.failed';
 }
 
+/**
+ * 业务拒绝：服务端已收到这条消息、但按规则拒绝（记忆确认动词无效/已过期、问题已关闭、
+ * 已有记忆候选等待确认等）。重放同一消息号不会改变结论，因此不能进入"重试同一消息"的
+ * 发送失败态；把消息退回可编辑输入，用户改完再发会生成新的消息号。
+ */
+const REJECTED_MESSAGE_CODES = new Set([
+  'MEMORY_CONFIRMATION_INVALID',
+  'MEMORY_CONFIRMATION_EXPIRED',
+  'MEMORY_CONFIRMATION_PENDING',
+  'HUMAN_INPUT_INVALID',
+  'HUMAN_INPUT_CLOSED'
+]);
+
+function isRejectedMessage(error: unknown, aborted: boolean): boolean {
+  return !aborted && REJECTED_MESSAGE_CODES.has(webchatErrorCode(error));
+}
+
 /** 稳定错误码：本地显式错误原样上抛，其余（服务端/传输）交给模块 service 收敛。 */
 function stableErrorCode(error: unknown): string {
   if (error instanceof ClientConfigError) return error.code;
@@ -689,7 +706,14 @@ async function submitAttempt(
     const accepted = await runtime.deps.client.submit(runtime.deps.entryId, input, write);
     if (runtime.epoch === epoch) applyAccepted(runtime, attempt, accepted);
   } catch (error) {
-    if (runtime.epoch === epoch) applySubmitFailure(runtime, attempt, error, state);
+    if (runtime.epoch === epoch) {
+      if (isRejectedMessage(error, state.controller.signal.aborted)) {
+        // 退回可编辑输入：服务端文案已由全局错误提示呈现，不伪造一次可重试的失败。
+        discard(runtime);
+      } else {
+        applySubmitFailure(runtime, attempt, error, state);
+      }
+    }
   }
   return currentSnapshot(runtime);
 }

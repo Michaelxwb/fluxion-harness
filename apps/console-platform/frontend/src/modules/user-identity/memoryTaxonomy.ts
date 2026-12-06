@@ -28,6 +28,8 @@ export const MEMORY_PREDICATES: readonly MemoryPredicateOption[] = [
   { key: 'data_format', kind: 'PREFERENCE', cardinality: 'SINGLE', scopeDimensions: ['audience'], labelZh: '数据格式', labelEn: 'Data format' },
   { key: 'notification_channel', kind: 'PREFERENCE', cardinality: 'SINGLE', scopeDimensions: [], labelZh: '通知方式', labelEn: 'Notification channel' },
   { key: 'working_hours', kind: 'PREFERENCE', cardinality: 'SINGLE', scopeDimensions: [], labelZh: '工作时间', labelEn: 'Working hours' },
+  { key: 'how_to_address', kind: 'PREFERENCE', cardinality: 'SINGLE', scopeDimensions: [], labelZh: '称呼方式', labelEn: 'How to address' },
+  { key: 'preference', kind: 'PREFERENCE', cardinality: 'SET', scopeDimensions: [], labelZh: '通用偏好', labelEn: 'General preference' },
   { key: 'default_priority', kind: 'PREFERENCE', cardinality: 'SINGLE', scopeDimensions: [], labelZh: '默认优先级', labelEn: 'Default priority' },
   { key: 'role', kind: 'FACT', cardinality: 'SINGLE', scopeDimensions: [], labelZh: '职位', labelEn: 'Role' },
   { key: 'team', kind: 'FACT', cardinality: 'SINGLE', scopeDimensions: [], labelZh: '团队', labelEn: 'Team' },

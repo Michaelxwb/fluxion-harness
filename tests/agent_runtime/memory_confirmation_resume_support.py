@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-import httpx
 import sqlalchemy as sa
 import uvicorn
 from fastapi import FastAPI, Request
@@ -44,7 +43,6 @@ from tests.agent_runtime.memory_confirmation_support import (
     source,
 )
 from tests.agent_runtime.memory_gateway_support import ENTRY_ID
-from tests.internal_service import TOKEN as INTERNAL_SERVICE_TOKEN
 
 
 class FrozenOnlyResolver:
@@ -99,26 +97,6 @@ class ConfirmationStack:
                 self.request(text, message_id=message_id, user=user), tenant_id=self.run.tenant_id
             )
         ]
-
-    async def explicit(self, text, *, user=None, message_id=None, key=None, confirmation=None):
-        body = {
-            "platform_user_id": str(user or self.run.user_id),
-            "input": {"id": message_id or uuid4().hex, "text": text},
-        }
-        if confirmation is not None:
-            body["submission_id"] = str(confirmation[0])
-            body["source_event_id"] = str(confirmation[1])
-        async with httpx.AsyncClient() as client:
-            return await client.post(
-                f"{self.url}/v1/runs/{self.run.id}/resume",
-                headers={
-                    "X-Tenant-Id": self.run.tenant_id,
-                    "X-Internal-Service": INTERNAL_SERVICE_TOKEN,
-                    **({"Idempotency-Key": key} if key else {}),
-                },
-                json=body,
-            )
-
 
 @asynccontextmanager
 async def serve(app):

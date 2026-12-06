@@ -46,7 +46,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests.async_tool_continuations import operation, receipt, running_source
-from tests.async_tool_submissions import seed_submission
+from tests.async_tool_submissions import EMPTY_STDIN_CONTRACT, seed_submission
 
 pytestmark = pytest.mark.integration
 
@@ -62,6 +62,7 @@ def _async_skill() -> ResolvedSkill:
         checksum="sha256:" + "a" * 64,
         storage_key="skills/async-report.zip",
         execution_mode=SkillExecutionMode.ASYNC,
+        frontmatter={"invocation_contract": EMPTY_STDIN_CONTRACT},
         source="ADMIN",
     )
 

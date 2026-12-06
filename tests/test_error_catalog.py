@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 from muad_api import AppError, ErrorCode, paginate
 from muad_api.catalog import MessageCatalog
 
@@ -208,3 +209,20 @@ def test_build_response_passes_through_rendered_message():
     assert body.msg == "一次最多接收 5 个附件，请分批重新发送；本次未处理"
     assert "{limit}" not in body.msg
     assert body.data is None
+
+
+def test_run_busy_im_activity_copy_explains_unhandled_message():
+    """RUN_BUSY 的 IM 专用文案必须说明：上一轮未结束、新消息未处理、后续内容可能无关。"""
+    raw = yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8")) or {}
+    fixed = raw["activity_messages"]["fixed"]
+    text = fixed["run_busy_new_message"]
+
+    assert text["zh-CN"].strip()
+    assert text["en-US"].strip()
+    assert "上一条" in text["zh-CN"]
+    assert "暂未处理" in text["zh-CN"]
+    assert "无关" in text["zh-CN"]
+    assert "/stop" in text["zh-CN"]
+    assert "Previous" in text["en-US"]
+    assert "isn't handled" in text["en-US"]
+    assert "/stop" in text["en-US"]

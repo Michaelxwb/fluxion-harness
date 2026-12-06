@@ -41,7 +41,21 @@ def seed_review_skill(stack, db):
             "profile": "skill-review",
             "checksum": checksum,
             "entrypoint": "scripts/check.py",
-        }
+        },
+        "invocation_contract": {
+            "version": 1,
+            "invocation": "argv",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string"},
+                    "format": {"type": "string"},
+                    "output": {"type": "string"},
+                },
+                "required": ["target"],
+                "additionalProperties": False,
+            },
+        },
     }
 
     async def insert(factory):
@@ -67,7 +81,7 @@ def seed_review_skill(stack, db):
                     frontmatter_json=frontmatter,
                     execution_mode="SYNC",
                     package_size=len(data),
-                    validation_status="VALID",
+                    validation_status="READY",
                     created_by=stack.platform_user_id,
                 )
             )

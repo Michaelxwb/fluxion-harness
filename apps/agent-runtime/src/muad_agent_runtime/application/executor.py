@@ -19,6 +19,7 @@ from muad_agent_core.agent import (
     AgentRunner,
     AgentRunRequest,
     RunnerCancelled,
+    RunnerEmptyReply,
 )
 from muad_agent_core.agent.continuation import ExecutionEventPort, RunnerCheckpoint
 from muad_agent_core.agent.runner import AgentRunResult, AgentRunStatus
@@ -148,6 +149,7 @@ from .attachments.tool_results import (
 from .attachments.tools import AttachmentToolSet
 from .context_compaction import RuntimeContextCompactor, SummaryRunner, make_summary_runner
 from .context_settings import FrozenLearning, PoolExecutionPolicy
+from .draft_authorization import DraftActionAuthorization, draft_action_hint
 from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
@@ -181,9 +183,14 @@ from .skill_tools import (
     build_default_skill_cache,
     build_skill_registry,
 )
+from .suspension_slot import SuspensionSlot
 from .task_client import TaskSubmissionContext, WorkerTaskClient
 from .task_family import SKILL_TOOLS, skill_key_for_call
-from .task_tools import BackgroundTaskToolSet
+from .task_tools import (
+    CONFIRM_SCHEDULE_DRAFT_TOOL,
+    REJECT_SCHEDULE_DRAFT_TOOL,
+    BackgroundTaskToolSet,
+)
 from .time_tools import TimeToolSet, resolve_zone
 from .workspace_shell import build_workspace_shell_runner, build_workspace_store
 
@@ -315,6 +322,8 @@ class ExecutorRequest:
     input_content: ModelContent | None = None
     #: 本轮入站消息的稳定身份；历史 USER_MESSAGE 与 ContextPlan 的 run_input 共用它。
     input_message_id: str | None = None
+    #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
+    draft_action: DraftActionAuthorization | None = None
     skills: tuple[ResolvedSkill, ...] = ()
     mcp_servers: tuple[ResolvedMcpServer, ...] = ()
     history: tuple[ModelMessage, ...] = ()
@@ -412,6 +421,8 @@ class _ExecutorEventEmitter:
         self.delta_emitted = False
         # call_id -> skill key：只在对应工具成功完成后切换任务族（与 Run 族判定同源）。
         self._skill_keys: dict[str, str] = {}
+        #: 确认/拒绝工具的用户可见回执：模型最终正文为空时由它兜底，不能落空气泡。
+        self.receipt_text: str = ""
 
     @property
     def generation(self) -> int:
@@ -590,7 +601,22 @@ class _ExecutorEventEmitter:
                 head_bytes=settings.preview_head_bytes,
                 tail_bytes=settings.preview_tail_bytes,
             )
+        if (
+            completed.tool_name in {CONFIRM_SCHEDULE_DRAFT_TOOL, REJECT_SCHEDULE_DRAFT_TOOL}
+            and completed.status == "OK"
+        ):
+            self.receipt_text = _receipt_message(completed.content)
         await self.emit(ExecutorEvent(type=TOOL_COMPLETED_EVENT, data=data))
+
+
+def _receipt_message(content: str) -> str:
+    """Draft 确认/拒绝工具回执里的用户可见文本；坏形状不猜测。"""
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return ""
+    message = payload.get("message") if isinstance(payload, dict) else None
+    return message if isinstance(message, str) else ""
 
 
 def _reference_artifact_id(content: str) -> str | None:
@@ -743,6 +769,19 @@ class AgentRunnerExecutor:
             # 终态前 flush：已产生的正文必须先落库，终态行（含失败终态）才排在它之后。
             yield merged
         if failure is not None:
+            if isinstance(failure, RunnerEmptyReply) and emitter.receipt_text.strip():
+                # 确认/拒绝工具已经产出用户可见回执；模型最后一轮空正文不能把回执丢掉。
+                # 这不是“成功但没说话”：回执就是本轮的可见结论。
+                yield ExecutorEvent(
+                    type="runner.outcome",
+                    data={
+                        "status": str(AgentRunStatus.COMPLETED),
+                        "final_text": emitter.receipt_text,
+                        "termination": None,
+                        "receipt_text": emitter.receipt_text,
+                    },
+                )
+                return
             raise failure
         if (
             result is not None
@@ -760,6 +799,7 @@ class AgentRunnerExecutor:
                     "termination": (
                         result.termination.as_payload() if result.termination is not None else None
                     ),
+                    "receipt_text": emitter.receipt_text,
                 },
             )
 
@@ -804,12 +844,19 @@ class AgentRunnerExecutor:
             message_id=message_id,
             origin=MessageOrigin.USER_INPUT.value,
         )
-        messages = _with_current_turn(tuple(self._request.history), current)
+        hints: list[ModelMessage] = []
         if self._request.resume_hint:
-            messages = (
-                ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint),
-                *messages,
+            hints.append(ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint))
+        if self._request.draft_action is not None:
+            hints.append(
+                ModelMessage(
+                    role=ModelRole.SYSTEM,
+                    content=draft_action_hint(self._request.draft_action.action),
+                )
             )
+        messages = _with_current_turn(tuple(self._request.history), current)
+        if hints:
+            messages = (*hints, *messages)
         run_input = (
             RunInput(
                 message_id=message_id,
@@ -2178,6 +2225,9 @@ def _task_submission_context(request: ExecutorRequest) -> TaskSubmissionContext 
         entry_id=context.entry_id,
         trace_id=current_trace_id(),
         locale=current_locale(),
+        input_text=request.input_text,
+        input_message_id=request.input_message_id,
+        draft_action=request.draft_action,
         execution_timeout_sec=execution_defaults_for(request).task_execution_timeout_sec,
         egress_enabled=execution_defaults_for(request).egress_enabled,
     )
@@ -2398,7 +2448,9 @@ def skill_family_from_tool_calls(tool_calls: Sequence[ModelToolCall]) -> str | N
     return None
 
 
-def _memory_runtime_for(request: ExecutorRequest) -> RunMemory | None:
+def _memory_runtime_for(
+    request: ExecutorRequest, *, suspension_slot: SuspensionSlot | None = None
+) -> RunMemory | None:
     context = request.run_context
     if context is None:
         return None
@@ -2428,6 +2480,8 @@ def _memory_runtime_for(request: ExecutorRequest) -> RunMemory | None:
         initial_task_family=f"agent:{request.agent.id}",
         timezone=defaults.timezone,
         recent_user_texts=_recent_user_texts(request.history),
+        suspension_slot=suspension_slot,
+        locale=defaults.locale or "zh-CN",
     )
 
 
@@ -2610,14 +2664,22 @@ def _agent_runner(
     registry: ToolRegistry,
     recorder: ToolCallRecorder | None,
     memory: RunMemory | None,
+    *,
+    suspension_slot: SuspensionSlot | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
     memory_confirmation = memory.confirmation if memory is not None else None
     context = request.run_context
+    locale = execution_defaults_for(request).locale or "zh-CN"
     question = None
     if request.execution_identity is not None and context is not None and context.submission_id is not None:
         question = HumanQuestion(
-            get_session_factory(), request.execution_identity, context.submission_id, memory_confirmation,
+            get_session_factory(),
+            request.execution_identity,
+            context.submission_id,
+            memory_confirmation,
+            suspension_slot=suspension_slot,
+            locale=locale,
         )
         registry.register(question.definition())
     return AgentRunner(
@@ -2672,7 +2734,8 @@ async def default_executor_factory(
         )
         task, delivery = _control_clients(request, inputs, stack)
         recorder = _recorder_for(request, models.audit, artifact_writer)
-        memory = _memory_runtime_for(request)
+        suspension_slot = SuspensionSlot()
+        memory = _memory_runtime_for(request, suspension_slot=suspension_slot)
         registry = build_registry(
             request=request,
             cache=skill_cache or build_default_skill_cache(),
@@ -2687,7 +2750,9 @@ async def default_executor_factory(
             egress=egress,
         )
         return AgentRunnerExecutor(
-            runner=_agent_runner(request, models, registry, recorder, memory),
+            runner=_agent_runner(
+                request, models, registry, recorder, memory, suspension_slot=suspension_slot
+            ),
             request=request,
             close=stack.aclose,
             model_trace=models.trace,

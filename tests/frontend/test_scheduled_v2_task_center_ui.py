@@ -45,7 +45,6 @@ AUTH_SCOPE_TS = SRC / "api/authScope.ts"
 DATETIME_TSX = SRC / "components/common/DateTimeText.tsx"
 PAGINATION_TSX = SRC / "components/common/PaginationFooter.tsx"
 STATUS_TAG_TSX = SRC / "components/common/StatusTag.tsx"
-DRAFT_TSX = MODULE / "components/DraftCard.tsx"
 LOCALES = SRC / "locales"
 
 ESBUILD = FRONTEND / "node_modules/.bin/esbuild"

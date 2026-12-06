@@ -12,7 +12,7 @@ from muad_agent_runtime.application.context_settings import frozen_learning_payl
 from muad_agent_runtime.application.executor import build_registry
 from muad_agent_runtime.application.memory_queries import MemoryQueries, MemoryReadScope
 from muad_agent_runtime.application.memory_tools import FORGET_TOOL
-from muad_agent_runtime.application.run_service import RunService, execution_defaults_of, snapshot_policy
+from muad_agent_runtime.application.run_service import execution_defaults_of, snapshot_policy
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -33,7 +33,10 @@ from tests.agent_runtime.test_execution_defaults_settings import (
     _save_settings,
     _start_run,
 )
-from tests.agent_runtime.test_run_service import _seed_waiting_run_with_snapshot
+from tests.agent_runtime.test_run_service import (
+    ENTRY_ID,
+    _seed_waiting_run_with_snapshot,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -188,12 +191,15 @@ def _seed_tool_rounds(session, tenant, conversation, *, rounds=8):
         )
 
 
-async def test_b12_only_history_budget_leaf_changes_new_run_while_old_resume_keeps_frozen_policy(
+async def test_b12_only_history_budget_leaf_changes_new_run_while_continuation_keeps_frozen_policy(
     tenant,
     resolved,
     fake_resolve,
 ):
+    """等待中的 Run 由普通消息续接：历史预算读冻结值，新 Run 才读新设置。"""
     from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+    from muad_agent_runtime.application.run_service import RunService
+    from muad_contracts import ChannelContext, MessageInput, RunRequest
     from muad_contracts.platform_settings import default_compaction_settings
 
     conversation, old = await _seed_waiting_run_with_snapshot(tenant, resolved)
@@ -203,7 +209,8 @@ async def test_b12_only_history_budget_leaf_changes_new_run_while_old_resume_kee
         row.last_seq = 16
         _seed_tool_rounds(session, tenant.tenant_id, conversation)
     await _save_settings(
-        tenant.tenant_id, compaction=replace(default_compaction_settings(), history_budget_tokens=1024)
+        tenant.tenant_id,
+        compaction=replace(default_compaction_settings(), history_budget_tokens=1024),
     )
     capture, supervisor = _CapturingExecutorFactory(), ExecutionSupervisor()
     try:
@@ -215,12 +222,18 @@ async def test_b12_only_history_budget_leaf_changes_new_run_while_old_resume_kee
                 settings_client=_PgSettingsClient(),
                 executor_factory=capture,
                 supervisor=supervisor,
-            ).resume(
-                old,
-                "回答预算验证",
+            ).start(
+                RunRequest(
+                    agent_id=tenant.agent_id,
+                    platform_user_id=tenant.platform_user_id,
+                    conversation_id=conversation,
+                    channel=ChannelContext(
+                        type="WECOM", entry_id=ENTRY_ID, bot_id="bot-1"
+                    ),
+                    message=MessageInput(id=f"msg-{uuid4()}", text="回答预算验证"),
+                ),
                 tenant.tenant_id,
-                platform_user_id=tenant.platform_user_id,
-                input_id=uuid4().hex,
+                idempotency_key=uuid4().hex,
             )
             assert started.resumed
             events = [event async for event in started.events]

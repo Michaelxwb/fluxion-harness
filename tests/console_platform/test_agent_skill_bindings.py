@@ -23,7 +23,10 @@ async def _make_skill(client: AsyncClient, tenant: TenantContext) -> str:
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr(
             "SKILL.md",
-            "---\nname: Bind Skill\ndescription: binding test.\n---\n\n# Bind\n",
+            "---\nname: Bind Skill\ndescription: binding test.\n"
+            "invocation_contract:\n  version: 1\n  invocation: argv\n  schema:\n"
+            "    type: object\n    properties: {}\n    additionalProperties: false\n"
+            "---\n\n# Bind\n",
         )
         archive.writestr("scripts/run.py", "print(1)\n")
     response = await client.post(

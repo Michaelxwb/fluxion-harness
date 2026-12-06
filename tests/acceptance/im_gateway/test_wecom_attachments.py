@@ -157,6 +157,18 @@ async def _audit_rows(tenant_id: str, message_id: str) -> list[tuple[Any, ...]]:
     )
 
 
+async def _wait_audit_rows(
+    tenant_id: str, message_id: str, *, expected: int = 1, timeout_sec: float = 5.0
+) -> list[tuple[Any, ...]]:
+    """审计在回复之后异步写入：有界等待它出现，避免把发送快慢当成事实差异。"""
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        rows = await _audit_rows(tenant_id, message_id)
+        if len(rows) >= expected or time.monotonic() >= deadline:
+            return rows
+        await asyncio.sleep(0.05)
+
+
 def _new_message() -> tuple[str, str]:
     token = uuid.uuid4().hex[:8]
     return f"att-{token}", f"req-att-{token}"
@@ -223,7 +235,7 @@ async def test_s04_three_attachments_land_and_are_readable_separately(
         assert media_type == ("image/png" if index < 2 else "text/plain")
 
     # ③ 审计：带载荷的消息一行，数字与落盘事实一致
-    audits = await _audit_rows(gateway_stack.tenant_id, message_id)
+    audits = await _wait_audit_rows(gateway_stack.tenant_id, message_id)
     assert len(audits) == 1
     outcome, reason_code, count, accepted, total = audits[0]
     assert (outcome, reason_code) == ("RECEIVED", "")
@@ -249,7 +261,7 @@ async def test_e01_unsupported_type_is_explained_and_audited(
     assert reply == catalog.message("UNSUPPORTED_MEDIA", "zh-CN")
     assert _stored(gateway_stack.artifact_root, message_id) == {}
 
-    audits = await _audit_rows(gateway_stack.tenant_id, message_id)
+    audits = await _wait_audit_rows(gateway_stack.tenant_id, message_id)
     assert len(audits) == 1
     assert audits[0][0] == "REJECTED" and audits[0][1] == "UNSUPPORTED_MEDIA"
     assert audits[0][2] == 0 and audits[0][3] == 0
@@ -284,7 +296,7 @@ async def test_e02_oversized_file_reply_carries_the_limit_and_an_audit(
         assert str(MAX_ATTACHMENT_BYTES) in reply, "上限数值必须出现在用户可见回复里"
         assert _stored(gateway_stack.artifact_root, message_id) == {}
 
-        audits = await _audit_rows(gateway_stack.tenant_id, message_id)
+        audits = await _wait_audit_rows(gateway_stack.tenant_id, message_id)
         assert len(audits) == 1
         assert audits[0][0] == "FAILED" and audits[0][1] == "ATTACHMENT_TOO_LARGE"
         assert audits[0][3] == 0  # 一个也没收下
@@ -321,7 +333,7 @@ async def test_e03_take_failure_is_explained_and_audited(
     assert reply == catalog.message("ATTACHMENT_FETCH_FAILED", "zh-CN")
     assert _stored(gateway_stack.artifact_root, message_id) == {}
 
-    audits = await _audit_rows(gateway_stack.tenant_id, message_id)
+    audits = await _wait_audit_rows(gateway_stack.tenant_id, message_id)
     assert len(audits) == 1
     assert audits[0][0] == "FAILED" and audits[0][1] == "ATTACHMENT_FETCH_FAILED"
     assert audits[0][2] == 1 and audits[0][3] == 0
@@ -362,4 +374,4 @@ async def test_e07_redelivered_message_produces_no_duplicate_artifact(
         {"t": gateway_stack.tenant_id, "k": f"inbound/{message_id}/%"},
     )
     assert rows[0][0] == 1, f"重投产生了重复的 artifact 行：{rows}"
-    assert len(await _audit_rows(gateway_stack.tenant_id, message_id)) == 1
+    assert len(await _wait_audit_rows(gateway_stack.tenant_id, message_id)) == 1

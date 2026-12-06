@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from muad_im_gateway.application.inbound_streams import (
     INBOUND_GROUP,
     InboundStreamConsumer,
 )
-from redis.exceptions import RedisClusterException
+from redis.exceptions import RedisClusterException, RedisError
 
 KEY = "muad:im.inbound:{inbound}:0"
 
@@ -76,6 +77,19 @@ def _consumer(redis: Any, *, maxlen: int = 5_000) -> InboundStreamConsumer:
 
 def _entries(*ids: str) -> dict[str, list[tuple[str, dict[str, str]]]]:
     return {KEY: [(entry_id, {"event": "{}"}) for entry_id in ids]}
+
+
+async def test_dead_letter_write_failure_leaves_entry_pending() -> None:
+    redis = AsyncMock()
+    redis.xadd.side_effect = RedisError("outage")
+    consumer = _consumer(redis)
+
+    await consumer._process(KEY, "1000-0", {"event": "{}"})
+    redis.xack.assert_not_awaited()
+
+    redis.xadd.side_effect = None
+    await consumer._process(KEY, "1000-0", {"event": "{}"})
+    redis.xack.assert_awaited_once_with(KEY, INBOUND_GROUP, "1000-0")
 
 
 async def test_trim_respects_pending_boundary() -> None:

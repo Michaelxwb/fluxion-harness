@@ -251,8 +251,16 @@ const stageFrame = (runId, conversationId, seq, data) =>
   frameOf(runId, conversationId, seq, 'run.stage', data);
 const terminalFrame = (runId, conversationId, seq, status) =>
   frameOf(runId, conversationId, seq, 'run.terminal', { status });
-const confirmationFrame = (runId, conversationId, seq, data) =>
-  frameOf(runId, conversationId, seq, 'confirmation.required', data);
+const completedFrame = (runId, conversationId, seq, text) =>
+  frameOf(runId, conversationId, seq, 'message.completed', {
+    event_id: `completed-${seq}`,
+    seq,
+    run_id: runId,
+    role: 'ASSISTANT',
+    text,
+    attachments: [],
+    created_at: '2026-10-18T00:00:04Z'
+  });
 const artifactFrame = (runId, conversationId, seq, data) =>
   frameOf(runId, conversationId, seq, 'artifact.created', data);
 
@@ -326,7 +334,7 @@ const conversationItem = (conversationId, lastMessageAt) => ({
   active_run_status: 'RUNNING'
 });
 const conversationPage = (items) => ({ items, page: 1, page_size: 20, total: items.length });
-const detailOf = (conversationId, runId, status, executionStatus, confirmation = null) => ({
+const detailOf = (conversationId, runId, status, executionStatus) => ({
   conversation_id: conversationId,
   entry_id: ENTRY_A,
   agent_id: AGENT_A,
@@ -340,18 +348,21 @@ const detailOf = (conversationId, runId, status, executionStatus, confirmation =
       : {
           id: runId,
           status,
-          execution_status: executionStatus ?? stageOf('RUNNING'),
-          confirmation
+          execution_status: executionStatus ?? stageOf('RUNNING')
         }
 });
 const messagePage = (items) => ({ items, page: 1, page_size: 20, total: items.length, through_seq: 10 });
-const targetOf = (conversationId, runId, status = 'RUNNING', executionStatus = null, confirmation = null) => ({
+const targetOf = (
+  conversationId,
+  runId,
+  status = 'RUNNING',
+  executionStatus = null
+) => ({
   conversationId,
   runId,
   submissionId: null,
   status,
-  executionStatus,
-  confirmation
+  executionStatus
 });
 
 // ---- 控制器与观测 ------------------------------------------------------------------------------
@@ -961,32 +972,25 @@ const obs = {};
   );
   await until('等待输入', () => controller.snapshot().streaming.phase === 'waiting-input');
   obs.phaseWaitingInput = controller.snapshot().streaming;
-  pushFrame(
-    'a1',
-    confirmationFrame(RUN_A, CONVERSATION_1, 4, {
-      submission_id: SUBMISSION_A,
-      source_event_id: SOURCE_EVENT_A,
-      prompt: '继续吗',
-      options: [{ value: 'yes', label: '是' }],
-      expires_at: '2026-10-18T01:00:00Z'
-    })
-  );
-  await until('确认落地', () => controller.snapshot().run.confirmation !== null);
-  // 同一 Run 被重复观察时，详情可能还是选取会话那一刻的旧投影（confirmation 为 null）：
-  // 它不得擦掉流里已经落地的确认，否则确认卡刚出现就消失。
-  controller.watch(targetOf(CONVERSATION_1, RUN_A, 'RUNNING', null, null));
-  obs.confirmationAfterStaleDetail = controller.snapshot().run.confirmation !== null;
-  obs.confirmation = {
-    submissionId: controller.snapshot().run.confirmation.submission_id,
-    sourceEventId: controller.snapshot().run.confirmation.source_event_id,
-    options: controller.snapshot().run.confirmation.options.length,
-    phase: controller.snapshot().streaming.phase
+  pushFrame('a1', completedFrame(RUN_A, CONVERSATION_1, 4, '请确认：继续吗？'));
+  await until('完成消息落地', () => controller.snapshot().run.completedMessages.length === 1);
+  // 同一 Run 被重复观察时，详情可能是选取会话那一刻的旧投影：它不得擦掉流里的完成消息。
+  controller.watch(targetOf(CONVERSATION_1, RUN_A, 'RUNNING', null));
+  obs.completedAfterStaleDetail = controller.snapshot().run.completedMessages.length;
+  // 旧详情也不能把「等待输入」降级回「执行中」：主按钮据此在发送/停止之间切换。
+  obs.statusAfterStaleDetail = controller.snapshot().run.status;
+  obs.completed = {
+    count: controller.snapshot().run.completedMessages.length,
+    text: controller.snapshot().run.completedMessages[0].text,
+    seq: controller.snapshot().run.completedMessages[0].seq,
+    phase: controller.snapshot().streaming.phase,
+    textAfter: controller.snapshot().streaming.text
   };
   pushFrame('a1', stageFrame(RUN_A, CONVERSATION_1, 5, stageOf('RUNNING')));
   await until('确认后恢复执行', () => controller.snapshot().run.status === 'RUNNING');
-  obs.resumedAfterConfirmation = {
+  obs.resumedAfterCompleted = {
     phase: controller.snapshot().streaming.phase,
-    confirmation: controller.snapshot().run.confirmation
+    completedCount: controller.snapshot().run.completedMessages.length
   };
   pushFrame('a1', stageFrame(RUN_A, CONVERSATION_1, 6, stageOf('COMPLETED')));
   await until('终态阶段', () => controller.snapshot().streaming.phase === 'terminal');
@@ -1037,13 +1041,7 @@ const obs = {};
     }),
     active: visibleRunTarget({
       conversationId: CONVERSATION_1,
-      conversation: detailOf(CONVERSATION_1, RUN_A, 'WAITING_INPUT', stageOf('WAITING_INPUT'), {
-        submission_id: SUBMISSION_A,
-        source_event_id: SOURCE_EVENT_A,
-        prompt: '继续吗',
-        options: [{ value: 'yes', label: '是' }],
-        expires_at: '2026-10-18T01:00:00Z'
-      })
+      conversation: detailOf(CONVERSATION_1, RUN_A, 'WAITING_INPUT', stageOf('WAITING_INPUT'))
     }),
     invalidLimit: invalid,
     chatContext: chatContextForScope('CHAT')
@@ -1421,7 +1419,7 @@ def test_b282_transport_revision_is_frozen_for_the_active_connection(events: dic
     assert observed["fresh"]["text"] == "新版本正文", "新版本预算下同一正文必须可正常应用"
 
 
-def test_b282_streaming_projection_carries_persistent_phases_and_confirmation(
+def test_b282_streaming_projection_carries_persistent_phases_and_completed_messages(
     events: dict[str, Any],
 ) -> None:
     """StreamingReply 投影：排队/执行/等待输入/终态只由持久状态与阶段派生，无空占位正文。"""
@@ -1437,18 +1435,22 @@ def test_b282_streaming_projection_carries_persistent_phases_and_confirmation(
     assert running["phase"] == "running" and running["startedAt"] == "2026-10-18T00:00:03Z", (
         "等待与执行计时分开"
     )
-    assert events["confirmation"] == {
-        "submissionId": SUBMISSION_A,
-        "sourceEventId": SOURCE_EVENT_A,
-        "options": 1,
+    assert events["completed"] == {
+        "count": 1,
+        "text": "请确认：继续吗？",
+        "seq": 4,
         "phase": "waiting-input",
-    }, "确认事件必须完整落地（原 submission/source，不重新编号）"
-    assert events["confirmationAfterStaleDetail"] is True, (
-        "同一 Run 重复观察不得用选取瞬间的旧详情擦掉流里已落地的确认"
+        "textAfter": "",
+    }, "完成消息是普通消息：进入列表、不进入流式正文"
+    assert events["completedAfterStaleDetail"] == 1, (
+        "同一 Run 重复观察不得用旧详情擦掉流里已落地的完成消息"
+    )
+    assert events["statusAfterStaleDetail"] == "WAITING_INPUT", (
+        "同一 Run 重复观察不得用旧详情把等待输入降级回执行中"
     )
     waiting_input = events["phaseWaitingInput"]
     assert waiting_input["phase"] == "waiting-input"
-    assert events["resumedAfterConfirmation"] == {"phase": "running", "confirmation": None}
+    assert events["resumedAfterCompleted"] == {"phase": "running", "completedCount": 1}
     terminal = events["phaseTerminal"]
     assert terminal["streaming"]["phase"] == "terminal" and terminal["status"] == "COMPLETED"
     assert terminal["recovery"] is None, "终态收敛不留下恢复要求"
@@ -1479,14 +1481,7 @@ def test_b282_visible_target_derives_from_the_visible_selection(events: dict[str
             "deadline_at": None,
             "started_at": None,
         },
-        "confirmation": {
-            "submission_id": SUBMISSION_A,
-            "source_event_id": SOURCE_EVENT_A,
-            "prompt": "继续吗",
-            "options": [{"value": "yes", "label": "是"}],
-            "expires_at": "2026-10-18T01:00:00Z",
-        },
-    }, "活跃 Run 目标必须原样携带持久状态/阶段/确认"
+    }, "活跃 Run 目标必须原样携带持久状态/阶段"
     assert observed["invalidLimit"] == "RUN_SCOPE_LIMIT_INVALID", "暂存上界非法必须显式失败"
     assert observed["chatContext"] == CONTEXT_A
 

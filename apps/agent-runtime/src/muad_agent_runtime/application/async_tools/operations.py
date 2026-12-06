@@ -8,6 +8,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from muad_agent_core.tools import ToolError
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
@@ -39,6 +40,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
 from ...infrastructure.models.runtime import RunRecord, RuntimeSnapshot
+from ..run_events import EventWriter
+from ..skill_invocation_guard import SkillContractError, guard_skill_invocation
 from ..task_client import TaskSubmissionContext, build_task_snapshot
 from ..tool_result_receipts import OP_TERMINAL, lock_run_source
 from ..worker_errors import WorkerResponseError
@@ -167,6 +170,15 @@ async def reserve_operation(
     argv: tuple[str, ...] = (),
 ) -> ToolOperation:
     data = JSON_OBJECT.validate_python(ensure_strict_json(dict(input_data)))
+    try:
+        guard_skill_invocation(skill.frontmatter, input_data=data, argv=argv)
+    except SkillContractError as exc:
+        raise ToolError(
+            "SKILL_INVOCATION_INVALID",
+            exc.message,
+            detail=exc.detail,
+            retryable=exc.retryable,
+        ) from exc
     argv = validate_skill_argv(argv)
     fingerprint = _input_hash(skill, data, completion_mode, argv=argv)
     async with factory() as session, session.begin():
@@ -356,7 +368,6 @@ async def _record_pending(
 ) -> None:
     from uuid import NAMESPACE_URL, uuid5
 
-    from ..run_events import EventWriter
 
     async with factory() as session, session.begin():
         run, _ = await _source(session, context)

@@ -55,6 +55,7 @@ from .task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 
 DRAFT_STATUS_PENDING = str(DraftStatus.PENDING)
 DRAFT_STATUS_CONFIRMED = str(DraftStatus.CONFIRMED)
+DRAFT_STATUS_REJECTED = str(DraftStatus.REJECTED)
 SCHEDULE_STATUS_ACTIVE = str(ScheduleStatus.ACTIVE)
 #: 终态 Schedule 不可再修改（ONCE 准入失败/已完成只能新建）。
 TERMINAL_SCHEDULE_STATUSES = (str(ScheduleStatus.ENDED), str(ScheduleStatus.CANCELLED))
@@ -68,6 +69,8 @@ class ConfirmIdentity:
     actor_user_id: uuid.UUID
     surface: ConfirmationSurface | None = None
     ref: str | None = None
+    #: 拒绝入口同时核属 Agent；确认沿用它现有的 owner-only 口径。
+    agent_id: uuid.UUID | None = None
 
 
 def payload_request(draft: TaskScheduleDraft) -> ScheduleDraftRequest:
@@ -210,6 +213,15 @@ def confirm_response(schedule: TaskSchedule, revision: TaskScheduleRevision) -> 
     }
 
 
+def reject_response(draft: TaskScheduleDraft, now: datetime) -> dict[str, Any]:
+    """API-28 响应体（`ScheduleDraftRejectResponse` 同形）。"""
+    return {
+        "draft_id": str(draft.id),
+        "status": DRAFT_STATUS_REJECTED,
+        "rejected_at": now.isoformat(),
+    }
+
+
 class ScheduleConfirmService:
     """确认事务的应用服务：调用方负责提交或回滚，本服务不 commit。"""
 
@@ -256,6 +268,35 @@ class ScheduleConfirmService:
         draft.schedule_id = schedule.id
         response = confirm_response(schedule, revision)
         await self._record(draft, schedule, response, identity, idempotency_key, fingerprint)
+        return response
+
+    async def reject(
+        self,
+        draft_id: uuid.UUID,
+        *,
+        identity: ConfirmIdentity,
+        idempotency_key: str,
+        fingerprint: str,
+    ) -> dict[str, Any]:
+        """用户拒绝：只把 PENDING 且未过期的 Draft 置 REJECTED，不创建/修改 Schedule。"""
+        self._confirmation_scope(identity)
+        draft = await self._locked_draft(draft_id, identity)
+        if identity.agent_id is not None and draft.agent_id != identity.agent_id:
+            raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+        self._check_state(draft)
+        draft.status = DRAFT_STATUS_REJECTED
+        draft.update_time = self._now
+        response = reject_response(draft, self._now)
+        await self._submissions.record_in(
+            tenant_id=identity.tenant_id,
+            idempotency_key=idempotency_key,
+            endpoint=SubmissionEndpoint.SCHEDULE_REJECT,
+            actor_user_id=identity.actor_user_id,
+            request_fingerprint=fingerprint,
+            response=response,
+            schedule_draft_id=draft.id,
+        )
+        # surface/ref 留在响应指纹里即可：拒绝不占用确认机会，不写 confirmed_*。
         return response
 
     async def _delivery_route_id(
@@ -662,6 +703,7 @@ __all__ = [
     "ConfirmIdentity",
     "ScheduleConfirmService",
     "confirm_response",
+    "reject_response",
     "create_name",
     "ensure_delivery_supported",
     "execution_affecting",

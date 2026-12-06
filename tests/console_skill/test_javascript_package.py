@@ -22,7 +22,7 @@ async def test_greeting_zip_import_cache_and_node_execution(tmp_path: Path, wrap
     prefix = "greeting/" if wrapped else ""
     data = zip_bytes(
         {
-            prefix + "SKILL.md": skill_md("greeting"),
+            prefix + "SKILL.md": skill_md("greeting", invocation="stdin"),
             prefix + "muad.skill.json": json.dumps({"runtime": "script", "entrypoint": "scripts/run.mjs"}),
             prefix + "scripts/run.mjs": 'process.stdout.write("你好，见到你很高兴\\n");',
         }
@@ -80,7 +80,12 @@ def test_failed_script_stdout_is_not_a_completed_result() -> None:
 @pytest.mark.parametrize("extension", ["mjs", "cjs"])
 def test_javascript_secret_scan_remains_active(extension: str) -> None:
     secret = "AKIAIOSFODNN7EXAMPLE"
-    data = zip_bytes({"SKILL.md": skill_md(), f"scripts/run.{extension}": f'const key="{secret}"; '})
+    data = zip_bytes(
+        {
+            "SKILL.md": skill_md(invocation="stdin"),
+            f"scripts/run.{extension}": f'const key="{secret}"; ',
+        }
+    )
     with pytest.raises(AppError) as error:
         with validated_package(data):
             pass

@@ -41,6 +41,14 @@ TenantId = Annotated[str, Depends(get_tenant_id)]
 Session = Annotated[AsyncSession, Depends(get_session)]
 
 
+def respond_fingerprint_action(body: HumanRespondRequest) -> dict[str, Any]:
+    """幂等指纹只纳入实际提供的业务字段；默认 None 不改变旧请求的指纹。"""
+    action: dict[str, Any] = {"response": body.response}
+    if body.expected_task_id is not None:
+        action["expected_task_id"] = str(body.expected_task_id)
+    return action
+
+
 @router.post("/{interaction_id}/respond")
 async def respond(
     interaction_id: uuid.UUID,
@@ -58,7 +66,7 @@ async def respond(
         tenant_id=tenant_id,
         actor_user_id=actor_user_id,
         target_id=interaction_id,
-        action=body,
+        action=respond_fingerprint_action(body),
     )
     submissions = TaskSubmissionService(session)
     first = await submissions.admit(
@@ -77,6 +85,7 @@ async def respond(
         actor_user_id=actor_user_id,
         agent_id=agent_id,
         response=body.response,
+        expected_task_id=body.expected_task_id,
     )
     payload = HumanRespondResponse(
         interaction_id=closed_id,

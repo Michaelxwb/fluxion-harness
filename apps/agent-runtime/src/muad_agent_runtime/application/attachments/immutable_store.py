@@ -14,6 +14,9 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from muad_artifact_store import publish_if_absent
+from muad_logging import get_logger
+
+logger = get_logger(__name__)
 
 
 def write_immutable(path: Path, data: bytes) -> None:
@@ -26,8 +29,11 @@ def discard_written(root: Path, keys: Sequence[str]) -> None:
     for key in keys:
         try:
             (root / key).unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning(
+                "artifact_rollback_unlink_failed",
+                extra={"storage_key": key, "error_type": type(exc).__name__},
+            )
 
 
 __all__ = ["discard_written", "write_immutable"]

@@ -100,6 +100,7 @@ from muad_contracts import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_runtime.conftest import FakeResolveClient
+from tests.async_tool_submissions import EMPTY_STDIN_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
 
@@ -168,6 +169,7 @@ def _async_skill() -> ResolvedSkill:
         checksum="sha256:" + "a" * 64,
         storage_key="skills/async.zip",
         execution_mode=SkillExecutionMode.ASYNC,
+        frontmatter={"invocation_contract": EMPTY_STDIN_CONTRACT},
         source="ADMIN",
     )
 

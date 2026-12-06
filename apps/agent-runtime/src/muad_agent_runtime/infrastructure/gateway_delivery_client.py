@@ -1,7 +1,7 @@
 """运行期把产物交给用户的客户端（设计 §3.6 跳 2）。
 
 **为什么是同步调用而不是发 SSE 事件**（设计 §3.1 ADR）：网关是 SSE 的**纯消费方**——
-runtime 只有 `/runs`、`/resume`、`/cancel`、`GET /runs/{id}`，**没有回执通道**。异步化会让
+runtime 只有 `/runs`、`/cancel`、`GET /runs/{id}`，**没有回执通道**。异步化会让
 模型拿不到交付结论，"失败可重试 / 降级为链接"都无法诚实表达（RULE-03）。
 
 **超时按失败（未知）处理，绝不拆成成功**：超时只说明**没拿到结论**，不说明没发出去。
@@ -23,6 +23,7 @@ runtime 只有 `/runs`、`/resume`、`/cancel`、`GET /runs/{id}`，**没有回�
 from __future__ import annotations
 
 import httpx
+from muad_api.error_codes import ErrorCode
 from muad_api.security import INTERNAL_SERVICE_HEADER
 from muad_contracts import DeliveryRequest, DeliveryResponse
 
@@ -98,7 +99,6 @@ class GatewayDeliveryClient:
             # 连接之后的超时/传输错误：都没拿到结论 ⇒ 未知 ⇒ 失败可重试（但不得声称未发送）。
             raise DeliveryUnavailableError(type(exc).__name__) from exc
         if response.status_code != 200:
-            # 网关显式拒绝（如 BOT_NOT_FOUND / ARTIFACT_DELIVERY_FAILED）：这是**确定的失败**
             raise _error_from(response)
         payload = response.json()
         data = payload.get("data")
@@ -107,7 +107,7 @@ class GatewayDeliveryClient:
         return DeliveryResponse.model_validate(data)
 
 
-def _error_from(response: httpx.Response) -> DeliveryNotSentError:
+def _error_from(response: httpx.Response) -> DeliveryUnavailableError:
     """把网关的封套错误映射成调用方能用的原因码（**不带正文**，正文可能含渠道细节）。
 
     **唯一例外是入参校验错误**：422 的 `data.errors` 里只有**我们自己契约的字段名**（没有渠道
@@ -123,6 +123,8 @@ def _error_from(response: httpx.Response) -> DeliveryNotSentError:
     candidate = payload.get("code") if isinstance(payload, dict) else None
     if isinstance(candidate, str) and candidate:
         code = candidate
+    if code == ErrorCode.IM_DELIVERY_OUTCOME_UNKNOWN:
+        return DeliveryUnavailableError(code)
     if code == "COMMON_VALIDATION_ERROR" and isinstance(payload, dict):
         data = payload.get("data")
         fields = [

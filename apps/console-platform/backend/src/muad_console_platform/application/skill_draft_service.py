@@ -43,6 +43,7 @@ from ..infrastructure.skill_draft_store import (
     validate_draft_key,
 )
 from ..infrastructure.skill_validator import (
+    VALIDATION_READY,
     ValidatedSkillPackage,
     checksum_of,
     invalid_package,
@@ -55,7 +56,6 @@ AUDIT_DRAFT = "SKILL_DRAFT"
 AUDIT_ARTIFACT = "SKILL_ARTIFACT"
 AUDIT_SKILL = "SKILL"
 ENDPOINT_SUBMIT = "draft_submit"
-VALIDATION_READY = "READY"
 DRAFT_NOT_FOUND_REPAIR = (
     "check draft_id for this tenant, owner and agent; create the draft again with action=create key=<key> "
     "if it was deleted"

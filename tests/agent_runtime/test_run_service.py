@@ -312,64 +312,19 @@ class RecordingCredentialsClient:
         mcp_ids = payload.get("mcp_server_ids") or []
         return {
             "model": {"id": str(payload.get("model_id")), "api_key": self.api_key},
-            "mcp_servers": [{"mcp_server_id": str(mcp_id), "auth_secret": self.secret} for mcp_id in mcp_ids],
+            "mcp_servers": [
+                {"mcp_server_id": str(mcp_id), "auth_secret": self.secret}
+                for mcp_id in mcp_ids
+            ],
         }
-
-
-async def test_resume_uses_api09_credentials_in_memory(
-    tenant: TenantContext,
-    fake_resolve: FakeResolveClient,
-) -> None:
-    """resume 按冻结主键走 API-09；密钥只进内存 ExecutorRequest，不落 Snapshot。"""
-    from muad_agent_runtime.application.executor import ExecutorRequest, RunExecutor
-
-    from agent_runtime.conftest import FakeExecutor
-
-    resolved = fake_resolve.response
-    _, run_id = await _seed_waiting_run_with_snapshot(tenant, resolved)
-    seen: list[ExecutorRequest] = []
-
-    async def factory(request: ExecutorRequest) -> RunExecutor:
-        seen.append(request)
-        return FakeExecutor(request)
-
-    credentials = RecordingCredentialsClient()
-    async with get_session_factory()() as session:
-        service = RunService(
-            session,
-            fake_resolve,
-            "instance-a",
-            NullPlatformSettingsClient(),
-            executor_factory=factory,
-            credentials_client=credentials,
-            supervisor=ExecutionSupervisor(),
-        )
-        started = await service.resume(
-            run_id, "answer", tenant.tenant_id,
-            platform_user_id=tenant.platform_user_id, idempotency_key="k-1",
-        )
-        [event async for event in started.events]
-
-    assert seen[0].model.api_key == "sk-api09"
-    assert seen[0].credentials.mcp_secrets == {str(resolved.mcp_servers[0].mcp_server_id): "mcp-secret"}
-    payload = credentials.payloads[0]
-    assert payload["execution_ref"] == {"type": "RUN", "id": str(run_id)}
-    assert payload["model_id"] == str(resolved.model.id)
-
-    async with get_session_factory()() as session:
-        from muad_agent_runtime.infrastructure.models.runtime import RuntimeSnapshot
-
-        snapshot = await session.scalar(select(RuntimeSnapshot).where(RuntimeSnapshot.run_id == run_id))
-        assert snapshot is not None
-        assert "api_key" not in snapshot.model_json
 
 
 async def _seed_waiting_run_with_snapshot(
     tenant: TenantContext,
     resolved: Any,
 ) -> tuple[uuid.UUID, uuid.UUID]:
+    """真实等待 Run + 它自己的冻结快照；续接走普通消息入口（`RunService.start`）。"""
     from muad_agent_runtime.application.run_service import build_snapshot
-    from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt
 
     conv_id, run_id = uuid.uuid4(), uuid.uuid4()
     async with get_session_factory()() as session:
@@ -381,6 +336,8 @@ async def _seed_waiting_run_with_snapshot(
                 agent_id=tenant.agent_id,
                 status="ACTIVE",
                 last_seq=0,
+                # 显式会话核属（IM 通道严格）：请求入口必须与会话入口一致。
+                channel_account_id=ENTRY_ID,
             )
         )
         run = RunRecord(
@@ -402,19 +359,72 @@ async def _seed_waiting_run_with_snapshot(
         session.add(snapshot)
         await session.flush()
         run.snapshot_id = snapshot.id
-        session.add(
-            RunInterrupt(
-                tenant_id=tenant.tenant_id,
-                run_id=run_id,
-                conversation_id=conv_id,
-                interrupt_type="CONFIRM",
-                prompt_text="continue?",
-                options_json=["yes", "no"],
-                status="WAITING",
-            )
-        )
         await session.commit()
     return conv_id, run_id
+
+
+def _continuation_request(
+    tenant: TenantContext, conversation_id: uuid.UUID, text: str = "answer"
+) -> RunRequest:
+    return RunRequest(
+        agent_id=tenant.agent_id,
+        platform_user_id=tenant.platform_user_id,
+        conversation_id=conversation_id,
+        channel=ChannelContext(type="WECOM", entry_id=ENTRY_ID, bot_id="bot-1"),
+        message=MessageInput(id=f"msg-{uuid.uuid4()}", text=text),
+    )
+
+
+async def test_continuation_uses_api09_credentials_in_memory(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+) -> None:
+    """普通消息续接等待中的 Run：凭据按冻结主键走 API-09，密钥只进内存。"""
+    from muad_agent_runtime.application.executor import ExecutorRequest, RunExecutor
+    from muad_agent_runtime.infrastructure.models.runtime import RuntimeSnapshot
+
+    from agent_runtime.conftest import FakeExecutor
+
+    resolved = fake_resolve.response
+    conversation_id, run_id = await _seed_waiting_run_with_snapshot(tenant, resolved)
+    seen: list[ExecutorRequest] = []
+
+    async def factory(request: ExecutorRequest) -> RunExecutor:
+        seen.append(request)
+        return FakeExecutor(request)
+
+    credentials = RecordingCredentialsClient()
+    async with get_session_factory()() as session:
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            executor_factory=factory,
+            credentials_client=credentials,
+            supervisor=ExecutionSupervisor(),
+        )
+        started = await service.start(
+            _continuation_request(tenant, conversation_id),
+            tenant.tenant_id,
+            idempotency_key=uuid.uuid4().hex,
+        )
+        [event async for event in started.events]
+
+    assert seen[0].model.api_key == "sk-api09"
+    assert seen[0].credentials.mcp_secrets == {
+        str(resolved.mcp_servers[0].mcp_server_id): "mcp-secret"
+    }
+    payload = credentials.payloads[0]
+    assert payload["execution_ref"] == {"type": "RUN", "id": str(run_id)}
+    assert payload["model_id"] == str(resolved.model.id)
+
+    async with get_session_factory()() as session:
+        snapshot = await session.scalar(
+            select(RuntimeSnapshot).where(RuntimeSnapshot.run_id == run_id)
+        )
+        assert snapshot is not None
+        assert "api_key" not in snapshot.model_json
 
 
 async def test_inbound_channel_reaches_executor_as_delivery_route(
@@ -853,3 +863,45 @@ def test_no_progress_maps_to_run_no_progress() -> None:
     from muad_agent_runtime.application.run_service import RunnerNoProgress, _error_code_for
 
     assert _error_code_for(RunnerNoProgress("identical failures")) == "RUN_NO_PROGRESS"
+
+
+async def test_repeated_preview_text_is_replaced_with_a_short_prompt(
+    tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> None:
+    """工具已发布的预览被模型逐字复述时，最终正文收成一句确认提示。"""
+    from muad_agent_runtime.application.activity_messages import activity_messages
+
+    run_id = await _insert_run(tenant, status="RUNNING")
+    activity = activity_messages("zh-CN")
+    preview_text = (
+        activity.fixed("schedule_draft_preview_title")
+        + "\n\n执行内容：该做周复盘了（每周四晚上 21:00）。"
+    )
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run_id,
+            event_type="ASSISTANT_MESSAGE",
+            stream_type="message.completed",
+            payload={"text": preview_text, "draft_id": str(uuid.uuid4())},
+        )
+        await session.commit()
+
+    async with get_session_factory()() as session:
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        replaced = await service._drop_repeated_preview(run, preview_text)
+        untouched = await service._drop_repeated_preview(run, preview_text + "\n补充一句")
+
+    assert replaced == activity.fixed("schedule_draft_preview_sent")
+    assert untouched.endswith("补充一句")

@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import httpx
 from muad_agent_runtime.application.task_client import WorkerTaskClient
+from muad_contracts import DeliveryRouteInput, delivery_target_key
 from sqlalchemy import text
 
 from .environment import INTERNAL_TOKEN, TENANT, LiveStack, run_async, run_db
@@ -115,6 +116,12 @@ def test_s03_final_delivery_reaches_probe_once_and_is_deduped(
     assert len(deliveries) == 1, deliveries
 
     # 同一 delivery_key 重放：真实 Gateway + 真实 Redis 去重，不重复触达渠道
+    route = {
+        "channel": "WECOM",
+        "bot_id": live_stack.bot_id,
+        "external_user_id": "e2e-external-user",
+        "external_conversation_id": "e2e-conversation",
+    }
     replay = http.post(
         f"{live_stack.gateway_url}/internal/deliveries",
         headers=live_stack.service_headers(),
@@ -123,12 +130,9 @@ def test_s03_final_delivery_reaches_probe_once_and_is_deduped(
             "tenant_id": TENANT,
             "task_id": task_id,
             "delivery_key": delivery_key,
-            "route": {
-                "channel": "WECOM",
-                "bot_id": live_stack.bot_id,
-                "external_user_id": "e2e-external-user",
-                "external_conversation_id": "e2e-conversation",
-            },
+            # 去重身份是 (delivery_key, target_key)：重放必须带同一条路由的目标键。
+            "target_key": delivery_target_key(DeliveryRouteInput.model_validate(route)),
+            "route": route,
             "message": {"type": "text", "text": "replay"},
             "artifact_ids": [],
         },

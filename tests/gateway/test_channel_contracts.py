@@ -127,6 +127,10 @@ def test_b101_skills_response_is_typed_and_paged() -> None:
 def test_b101_delivery_message_type_is_text_only() -> None:
     message = DeliveryMessage(type="text", text="done")
     assert message.type == "text"
+    question = DeliveryMessage(type="question", text="请确认")
+    assert question.type == "question"
+    with pytest.raises(ValidationError):
+        DeliveryMessage(type="question", text="")
     with pytest.raises(ValidationError):
         DeliveryMessage(type="image", text="done")
     with pytest.raises(ValidationError):

@@ -2,8 +2,8 @@
 §3.5 状态与数据流；TASK-093）。
 
 真实边界：真实页面装配（`modules/webchat/ChatPage.tsx` 导出的 `ChatWorkspace` 组合）、真实模块组件
-（`components/WebchatShell.tsx`/`MessageThread.tsx`/`ChatComposer.tsx`/`RunActions.tsx`/
-`ConfirmationCard.tsx`）、真实模块 service（`services/webchatApi.ts` 的
+（`components/WebchatShell.tsx`/`MessageThread.tsx`/`ChatComposer.tsx`/`RunActions.tsx`）、
+真实模块 service（`services/webchatApi.ts` 的
 `WebchatClient`）、真实 typed DTO（`modules/webchat/types.ts`）、真实共享传输（`src/api/client.ts`
 的 axios 实例与拦截器、`src/api/authScope.ts` 的 CHAT 域接缝）、真实共享流层（`src/api/stream.ts`
 的真实 `openReplyStream`）、真实状态层（`conversationState.ts`/`runState.ts`/`clientConfig.ts`/
@@ -17,8 +17,8 @@ E2E（S-101/S-F05/S-F13，TASK-112/113/114）。
 
 - **B-293 页面实际挂接认证/配置/历史/输入/回复/控制/通知并正确清理**：七个关注点都由页面持有的控制器
   接入同一编排接缝（`useConversations`/`useMessages`/`usePendingSend`/`useRunEvents`/
-  `useNotifications` + `createRunStopController`/`createConfirmationController`），工作区经真实
-  `ChatWorkspace` 组合渲染出侧栏/消息线程/流式正文/运行面/确认卡/输入区/通知面板；清理语义=身份边界经
+  `useNotifications` + `createRunStopController`），工作区经真实
+  `ChatWorkspace` 组合渲染出侧栏/消息线程/流式正文/运行面/输入区；清理语义=身份边界经
   真实 `registerIdentityCleanup` 清场 + 卸载 `dispose()` 释放（源码契约 + 编译产物 + 真实控制器快照）。
 - **B-293 管理卡片由原详情页进入（真实路由可达）**：`App.tsx` 的真实路由（`/users`/`/models`/
   `/settings` 在管理守卫内，CHAT 独立路由不进管理分支）→ 页面 → 卡片/面板的引用链，并由真实编译产物
@@ -55,7 +55,6 @@ SHELL_TSX = COMPONENTS / "WebchatShell.tsx"
 MESSAGE_THREAD_TSX = COMPONENTS / "MessageThread.tsx"
 COMPOSER_TSX = COMPONENTS / "ChatComposer.tsx"
 RUN_ACTIONS_TSX = COMPONENTS / "RunActions.tsx"
-CONFIRMATION_TSX = COMPONENTS / "ConfirmationCard.tsx"
 SIDEBAR_TSX = COMPONENTS / "ConversationSidebar.tsx"
 
 CONVERSATION_STATE_TS = MODULE / "conversationState.ts"
@@ -104,7 +103,6 @@ NOTIFICATION_1 = "abababab-abab-4bab-8bab-abababababab"
 USER_MESSAGE_TEXT = "第一条消息"
 ASSISTANT_MESSAGE_TEXT = "助手回复正文"
 STREAM_TEXT = "流式正文增量"
-CONFIRM_PROMPT = "是否继续执行？"
 DRAFT_TEXT = "尚未发送的草稿"
 
 #: 页面装配引用的词条（含新增失败映射）：两侧必须齐备且非空。
@@ -134,14 +132,12 @@ SURFACE_MARKERS = (
     "MessageThread",
     "ChatComposer",
     "RunActions",
-    "ConfirmationCard",
     "useConversations",
     "useMessages",
     "usePendingSend",
     "useRunEvents",
     "useNotifications",
     "createRunStopController",
-    "createConfirmationController",
     "createAttachmentDownloader",
 )
 
@@ -152,7 +148,6 @@ RENDERED_TESTIDS = (
     "chat-message-thread",
     "chat-composer",
     "chat-run-actions",
-    "chat-confirmation-card",
 )
 
 SEMI_STUB = """export const Toast = {
@@ -689,7 +684,6 @@ const NOTIFICATION_1 = '__NOTIFICATION_1__';
 const USER_MESSAGE_TEXT = '__USER_MESSAGE_TEXT__';
 const ASSISTANT_MESSAGE_TEXT = '__ASSISTANT_MESSAGE_TEXT__';
 const STREAM_TEXT = '__STREAM_TEXT__';
-const CONFIRM_PROMPT = '__CONFIRM_PROMPT__';
 const DRAFT_TEXT = '__DRAFT_TEXT__';
 const MESSAGE_ID = '__MESSAGE_ID__';
 
@@ -731,17 +725,6 @@ const EXECUTION_STATUS = {
   queued_at: null,
   deadline_at: null,
   started_at: '2026-10-18T17:30:01Z'
-};
-
-const CONFIRMATION = {
-  submission_id: SUBMISSION_1,
-  source_event_id: EVENT_ASSISTANT,
-  prompt: CONFIRM_PROMPT,
-  options: [
-    { value: 'continue', label: '继续' },
-    { value: 'abort', label: '终止' }
-  ],
-  expires_at: '2026-10-20T06:00:00Z'
 };
 
 const ENCODER = new TextEncoder();
@@ -936,8 +919,7 @@ async function buildScenario(scenario) {
           active_run: {
             id: RUN_1,
             status: 'WAITING_INPUT',
-            execution_status: EXECUTION_STATUS,
-            confirmation: CONFIRMATION
+            execution_status: EXECUTION_STATUS
           }
         }
       },
@@ -1033,8 +1015,7 @@ async function buildScenario(scenario) {
       runId: RUN_1,
       submissionId: SUBMISSION_1,
       status: 'WAITING_INPUT',
-      executionStatus: EXECUTION_STATUS,
-      confirmation: CONFIRMATION
+      executionStatus: EXECUTION_STATUS
     });
     await until('订阅建立', () => sse.handles.has('run-293'));
     pushFrame('run-293', frameOf(RUN_1, CONVERSATION_1, 1, 'message.delta', {
@@ -1244,7 +1225,6 @@ IDS: dict[str, str] = {
     "__USER_MESSAGE_TEXT__": USER_MESSAGE_TEXT,
     "__ASSISTANT_MESSAGE_TEXT__": ASSISTANT_MESSAGE_TEXT,
     "__STREAM_TEXT__": STREAM_TEXT,
-    "__CONFIRM_PROMPT__": CONFIRM_PROMPT,
     "__DRAFT_TEXT__": DRAFT_TEXT,
     "__MESSAGE_ID__": "11111111-1111-4111-8111-111111111111",
 }
@@ -1446,8 +1426,7 @@ def test_b293_page_wires_seven_concerns_on_one_orchestration_seam() -> None:
         "useNotifications(",
     ):
         assert hook in compact, f"页面必须挂接真实控制器：{hook}"
-    for controller in ("createRunStopController(", "createConfirmationController("):
-        assert controller in compact, f"页面必须持有控制状态机：{controller}"
+    assert "createRunStopController(" in compact, "页面必须持有停止状态机"
     assert "createAttachmentDownloader(" in compact, "附件取件必须绑到授权下载面"
 
     # 端口只暴露稳定引用：状态服务不在每渲染重建（分页/上限只来自 API-19 投影）。
@@ -1478,7 +1457,6 @@ def test_b293_page_mounts_every_surface_and_cleans_up() -> None:
         "<MessageThread",
         "<ChatComposer",
         "<RunActions",
-        "<ConfirmationCard",
         "<TokenAccess",
     ):
         assert surface in source, f"工作区必须渲染真实展示组件：{surface}"
@@ -1498,8 +1476,8 @@ def test_b293_page_mounts_every_surface_and_cleans_up() -> None:
 
     # 清理：身份边界清场（bootstrap + 两个页面持有的状态机）与卸载释放。
     assert compact.count("registerIdentityCleanup(") >= 3, "身份边界必须登记到每个页面持有的控制器"
-    assert compact.count("service.reset();") == 2, "两个状态机都必须在身份边界复位"
-    assert compact.count("service.dispose();") == 2, "两个状态机都必须在卸载时释放"
+    assert compact.count("service.reset();") == 1, "停止状态机必须在身份边界复位"
+    assert compact.count("service.dispose();") == 1, "停止状态机必须在卸载时释放"
     assert "unregister();" in compact, "身份边界登记必须可注销（不泄漏监听）"
     assert "setActionFailure(webchatErrorCode(error))" in compact, (
         "非附件动作失败仍走显式失败面（绝不静默）"
@@ -1523,7 +1501,6 @@ def test_b293_workspace_renders_every_surface_from_real_controllers(
         assert USER_MESSAGE_TEXT in markup, f"{scenario}: 历史消息未渲染"
         assert ASSISTANT_MESSAGE_TEXT in markup, f"{scenario}: 助手消息未渲染"
         assert STREAM_TEXT in markup, f"{scenario}: 流式正文未渲染"
-        assert CONFIRM_PROMPT in markup, f"{scenario}: 确认卡未渲染服务端投影"
         assert "甲会话" in markup, f"{scenario}: 侧栏标题未渲染"
         assert "chat-sidebar-item-unread" in markup, f"{scenario}: 未读标记未渲染"
         assert DRAFT_TEXT in markup, f"{scenario}: 输入区未渲染按会话草稿"
@@ -1546,7 +1523,6 @@ def test_b102_empty_lists_and_empty_children_render_explicit_states(
     assert "notification-panel" not in empty, "通知面板已移除"
     assert "chat-notifications" not in empty, "通知面板不再挂在工作区里"
     assert 'data-testid="chat-run-actions"' not in empty, "无可见 Run 不得渲染运行面占位"
-    assert 'data-testid="chat-confirmation-card"' not in empty, "无待确认不得渲染确认卡"
     assert 'data-testid="chat-streaming-reply"' not in empty, "无正文不得渲染空占位助手正文"
     assert "chat-sidebar-empty" in empty, "空会话列表必须显示显式空态"
 

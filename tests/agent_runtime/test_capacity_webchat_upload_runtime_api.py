@@ -27,24 +27,36 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
 from muad_agent_runtime.api.deps import get_platform_settings_client
+from muad_agent_runtime.application.attachments.inbound import commit_inbound_attachments
 from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.models.runtime import Artifact, ChannelUpload, Conversation
+from muad_agent_runtime.infrastructure.models.runtime import (
+    Artifact,
+    CanonicalEvent,
+    ChannelUpload,
+    Conversation,
+    RunInterrupt,
+    RunRecord,
+)
 from muad_common import SharedSettings
 from muad_contracts.webchat import WebchatUpload
 
-from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
+from agent_runtime.conftest import CLEANUP_ORDER, TenantContext, parse_sse
 
 pytestmark = pytest.mark.integration
 
@@ -776,3 +788,160 @@ async def test_b258_expired_registration_blocks_new_admission_only(
     assert len(artifacts) == 1
     assert artifacts[0].storage_key.endswith(f"/attachments/{fresh}")
     assert (await _upload_row(stale)).expires_at <= (await _upload_row(fresh)).expires_at
+
+
+async def _seed_expired_card(
+    client: AsyncClient, tenant: TenantContext, entry: uuid.UUID,
+) -> tuple[uuid.UUID, uuid.UUID]:
+    conversation_id = await _seed_conversation(tenant, entry_id=entry)
+
+    first = await _submit_run(
+        client,
+        tenant,
+        _run_payload(tenant, conversation_id=conversation_id, entry_id=entry),
+    )
+    assert first.status_code == 200, first.text
+    run_id = uuid.UUID(parse_sse(first.text)[0]["run_id"])
+
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        run.status = "WAITING_INPUT"
+        run.lease_owner = None
+        run.lease_until = None
+        run.deadline_at = datetime.now(UTC) + timedelta(minutes=5)
+        session.add(
+            RunInterrupt(
+                tenant_id=tenant.tenant_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+                interrupt_type="HUMAN_INPUT",
+                prompt_text="选一个",
+                options_json=[],
+                proposal_json={"allow_custom": False},
+                status="WAITING",
+                expires_at=datetime.now(UTC) - timedelta(seconds=1),
+            )
+        )
+        await session.commit()
+    return conversation_id, run_id
+
+
+async def test_ordinary_message_after_expired_card_persists_staged_upload(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path
+) -> None:
+    tenant = upload_tenant
+    _install_settings(upload_staging_ttl_sec=600)
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    upload_id = await _register(client, tenant, isolated_artifact_root, entry_id=entry)
+    conversation_id, run_id = await _seed_expired_card(client, tenant, entry)
+
+    resumed = await _submit_run(
+        client,
+        tenant,
+        _run_payload(
+            tenant,
+            conversation_id=conversation_id,
+            entry_id=entry,
+            upload_ids=[upload_id],
+        ),
+    )
+    assert resumed.status_code == 200, resumed.text
+    events = parse_sse(resumed.text)
+    assert events[0]["data"]["resumed"] is True
+    assert uuid.UUID(events[0]["run_id"]) == run_id
+
+    artifacts = [row for row in await _artifact_rows(tenant.tenant_id) if row.run_id == run_id]
+    assert len(artifacts) == 1
+    assert artifacts[0].checksum == DOC_CHECKSUM
+    assert (isolated_artifact_root / artifacts[0].storage_key).read_bytes() == DOC_BYTES
+
+    async with get_session_factory()() as session:
+        inbound = await session.scalar(
+            sa.select(CanonicalEvent)
+            .where(
+                CanonicalEvent.run_id == run_id,
+                CanonicalEvent.event_type == "USER_MESSAGE",
+            )
+            .order_by(CanonicalEvent.seq.desc())
+        )
+    assert inbound is not None
+    assert inbound.payload_json["attachments"], "续跑的入站事件必须带上已落库的附件"
+
+
+async def test_cross_web_entry_resume_checks_current_upload_scope(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import channel_conversations, run_service
+
+    for module in (channel_conversations, run_service):
+        monkeypatch.setattr(module, "process_web_surface_channels", lambda: ("WEBCHAT", "MSSWWEB"))
+    tenant = upload_tenant
+    _install_settings(upload_staging_ttl_sec=600)
+    original_entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    current_entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    original_upload = await _register(client, tenant, isolated_artifact_root, entry_id=original_entry)
+    current_upload = await _register(client, tenant, isolated_artifact_root, entry_id=current_entry)
+    conversation_id, run_id = await _seed_expired_card(client, tenant, original_entry)
+
+    for upload_id, expected in ((original_upload, 403), (current_upload, 200)):
+        body = _run_payload(
+            tenant, conversation_id=conversation_id, entry_id=current_entry, upload_ids=[upload_id],
+        )
+        body["channel"]["type"] = "MSSWWEB"
+        response = await _submit_run(client, tenant, body)
+        assert response.status_code == expected, response.text
+    rows = await _artifact_rows(tenant.tenant_id)
+    assert len(rows) == 1
+    assert rows[0].run_id == run_id
+    assert rows[0].storage_key.endswith(str(current_upload))
+    assert rows[0].metadata_json["source"] == "MSSWWEB"
+
+
+async def test_cancelled_resume_can_retry_same_staged_upload(
+    client: AsyncClient, upload_tenant: TenantContext, isolated_artifact_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = upload_tenant
+    _install_settings(upload_staging_ttl_sec=600)
+    entry = await _seed_entry(tenant.tenant_id, agent_id=tenant.agent_id)
+    upload_id = await _register(client, tenant, isolated_artifact_root, entry_id=entry)
+    conversation_id, run_id = await _seed_expired_card(client, tenant, entry)
+    body = _run_payload(tenant, conversation_id=conversation_id, entry_id=entry, upload_ids=[upload_id])
+
+    async def cancel_before_commit(*_args: object, **_kwargs: object) -> None:
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RunService, "_append_submission_start", cancel_before_commit)
+        with pytest.raises(RuntimeError, match="No response returned"):
+            await _submit_run(client, tenant, body)
+
+    assert await _artifact_rows(tenant.tenant_id) == []
+    assert not (isolated_artifact_root / "runs" / str(run_id) / "attachments" / str(upload_id)).exists()
+    resumed = await _submit_run(client, tenant, body)
+    assert resumed.status_code == 200, resumed.text
+    assert uuid.UUID(parse_sse(resumed.text)[0]["run_id"]) == run_id
+
+
+async def test_cancellation_during_commit_preserves_committed_uploads() -> None:
+    committing = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def commit() -> None:
+        committing.set()
+        await finish.wait()
+
+    session = AsyncMock()
+    session.commit.side_effect = commit
+    uncommitted_files = ["attachment"]
+    operation = asyncio.create_task(commit_inbound_attachments(session, uncommitted_files))
+    await committing.wait()
+    operation.cancel()
+    finish.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await operation
+    assert uncommitted_files == []
+    session.commit.assert_awaited_once()

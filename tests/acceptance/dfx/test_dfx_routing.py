@@ -238,7 +238,12 @@ def _build_sync_zip(root: Path, storage_key: str) -> str:
     with zipfile.ZipFile(target, "w") as archive:
         archive.writestr(
             "SKILL.md",
-            "---\nname: e2e sync probe\ndescription: e2e sync routing probe\nexecution: SYNC\n---\n"
+            "---\nname: e2e sync probe\ndescription: e2e sync routing probe\nexecution: SYNC\n"
+            "invocation_contract:\n  version: 1\n  invocation: stdin\n"
+            "  schema:\n    type: object\n    properties:\n"
+            "      side_effect_path: {type: string}\n"
+            "    additionalProperties: false\n"
+            "---\n"
             "\nE2E SYNC routing probe.\n",
         )
         archive.writestr("scripts/main.py", SIDE_EFFECT_SCRIPT)
@@ -276,6 +281,20 @@ def _seed_sync_skill(stack: LiveStack) -> str:
                 storage_key=storage_key,
                 execution_mode="SYNC",
                 instructions="",
+                frontmatter_json={
+                    "name": "e2e sync probe",
+                    "description": "e2e sync routing probe",
+                    "execution": "SYNC",
+                    "invocation_contract": {
+                        "version": 1,
+                        "invocation": "stdin",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"side_effect_path": {"type": "string"}},
+                            "additionalProperties": False,
+                        },
+                    },
+                },
                 package_size=(stack.artifact_root / storage_key).stat().st_size,
                 validation_status="READY",
                 created_by=stack.platform_user_id,

@@ -1,4 +1,4 @@
-"""TASK-011 auxiliary B-15 evidence; final Gateway/resume scenario remains TASK-017's."""
+"""TASK-011 auxiliary B-15 evidence; final Gateway continuation scenario remains TASK-017's."""
 
 import asyncio
 import json
@@ -114,7 +114,8 @@ async def test_local_b15_complete_checkpoint_persists_pending_once_and_leaves_to
         and interrupts[0].expires_at == proposal.proposal.expires_at
     )
     assert saved.turns == saved.tool_calls == 1 and saved.input_tokens == 3
-    assert saved.context_upto_seq == events[-1].seq
+    prompt_events = [event for event in events if event.stream_type == "message.completed"]
+    assert prompt_events and saved.context_upto_seq == prompt_events[-1].seq
     assert events[-1].event_type == "MEMORY_CONFIRMATION_REQUIRED"
     assert [event.payload_json["preview"] for event in events if event.event_type == "TOOL_CALL"] == [
         '{"saved":false}'
@@ -229,7 +230,8 @@ async def test_local_b15_real_runner_finishes_all_tools_and_audits_then_stops_mo
         assert json.loads(by_call["remember-2"]["preview"])["error"]["code"] == "MEMORY_CONFIRMATION_PENDING"
     else:
         assert by_call["remember-2"]["preview"] == by_call["echo"]["preview"] == "tool call budget exhausted"
-    assert len(interrupts) == 1 and saved.context_upto_seq == events[-1].seq
+    prompt_events = [event for event in events if event.stream_type == "message.completed"]
+    assert len(interrupts) == 1 and prompt_events and saved.context_upto_seq == prompt_events[-1].seq
     async with factory() as session:
         audits = list(await session.scalars(sa.select(ToolCallAudit).where(ToolCallAudit.run_id == run.id)))
     assert sorted(item.status for item in audits) == (["ERROR", "OK", "OK"] if tool_budget == 3 else ["OK"])
@@ -249,6 +251,14 @@ async def test_local_b15_verified_quote_remains_evidence_and_expiry_is_at_most_f
     assert before < proposal.expires_at <= datetime.now(UTC) + timedelta(seconds=300)
     assert proposal.evidence.source_quote == proposal.candidate.source_quote == "记住蓝色"
     assert "来源原话：记住蓝色" in memory.suspend_request.prompt
+    from muad_agent_runtime.application.memory_proposals import _prompt
+
+    english = _prompt(
+        uuid4(), proposal, proposal.expires_at, for_text_channel=True, locale="en-US"
+    )
+    assert "Pending memory, candidate id:" in english
+    assert "Source quote: 记住蓝色" in english
+    assert "待保存记忆" not in english
     assert proposal.candidate_hash == memory_hash(proposal.candidate.model_dump(mode="json"))
     async with factory() as session:
         assert await session.scalar(sa.select(sa.func.count()).select_from(UserMemory)) == 0

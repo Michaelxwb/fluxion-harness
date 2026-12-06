@@ -13,7 +13,7 @@ import { useTranslation } from 'react-i18next';
 
 import { DateTimeText } from '../../../components/common/DateTimeText';
 import { PaginationFooter } from '../../../components/common/PaginationFooter';
-import { budgetEntries } from '../components/DraftCard';
+import { budgetEntries } from './budget';
 import type {
   DstEvent,
   ExecutionDetail,

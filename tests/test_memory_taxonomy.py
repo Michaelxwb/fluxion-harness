@@ -18,11 +18,11 @@ from muad_contracts.memory_taxonomy import (
 pytestmark = pytest.mark.unit
 
 
-def test_core_taxonomy_has_13_unique_predicates_with_expected_kinds():
-    assert len(CORE_PREDICATES) == 13
-    assert len(PREDICATES_BY_KEY) == 13
+def test_core_taxonomy_has_15_unique_predicates_with_expected_kinds():
+    assert len(CORE_PREDICATES) == 15
+    assert len(PREDICATES_BY_KEY) == 15
     assert Counter(item.kind for item in CORE_PREDICATES) == {
-        "PREFERENCE": 9,
+        "PREFERENCE": 11,
         "FACT": 3,
         "NOTE": 1,
     }
@@ -30,6 +30,8 @@ def test_core_taxonomy_has_13_unique_predicates_with_expected_kinds():
         "report_format",
         "language",
         "timezone",
+        "how_to_address",
+        "preference",
         "role",
         "team",
         "owned_system",

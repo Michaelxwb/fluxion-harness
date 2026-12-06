@@ -30,6 +30,10 @@ from console_skill.packages import (
         (zip_bytes({"SKILL.md": "# no frontmatter\n"}), "MANIFEST_INVALID"),
         (zip_bytes({"SKILL.md": "---\nname: Only Name\n---\n"}), "MANIFEST_INVALID"),
         (
+            zip_bytes({"SKILL.md": skill_md(), "scripts/run.py": "print('run')\n"}),
+            "MANIFEST_INVALID",
+        ),
+        (
             zip_bytes({"SKILL.md": skill_md(), "../evil.py": "print('traversal')\n"}),
             "PATH_INVALID",
         ),
@@ -114,7 +118,10 @@ async def test_platform_declarations_persist_and_are_exposed(
 ) -> None:
     package = zip_bytes({
         "SKILL.md": "---\nname: platform-display\ndescription: example\n"
-        f"platforms: {json.dumps(platforms)}\n---\n",
+        f"platforms: {json.dumps(platforms)}\n"
+        "invocation_contract:\n  version: 1\n  invocation: stdin\n"
+        "  schema: {type: object, properties: {}, additionalProperties: false}\n"
+        "---\n",
         "scripts/run.py": "print('{}')\n",
     })
     response = await import_skill(client, skill_env, package)
@@ -166,7 +173,10 @@ async def test_platform_display_follows_current_version_without_overwriting_hist
     initial = first.json()["data"]
     skill_id, artifact_id = initial["id"], initial["current_artifact_id"]
     package = zip_bytes({
-        "SKILL.md": "---\nname: version-platforms\ndescription: next\nplatforms: [mssp, mssw]\n---\n",
+        "SKILL.md": "---\nname: version-platforms\ndescription: next\nplatforms: [mssp, mssw]\n"
+        "invocation_contract:\n  version: 1\n  invocation: stdin\n"
+        "  schema: {type: object, properties: {}, additionalProperties: false}\n"
+        "---\n",
         "scripts/run.py": "print('{}')\n",
     })
     changed = await client.post(
@@ -214,6 +224,15 @@ async def test_import_creates_skill_and_artifact(
         "description": "Imported description.",
         "execution": "SYNC",
         "platform_label": None,
+        "invocation_contract": {
+            "version": 1,
+            "invocation": "stdin",
+            "schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
     }
     manifest_paths = {entry["path"] for entry in artifact["manifest"]["files"]}
     assert manifest_paths == {"SKILL.md", "scripts/run.py", "references/notes.md"}
@@ -490,7 +509,17 @@ async def test_review_contract_imports_without_release_checksum(
     files = {
         "SKILL.md": (
             "---\nname: self-skill-review\ndescription: Review a Skill\n"
-            "result_contract: {version: 1, profile: skill-review}\n---\n"
+            "result_contract: {version: 1, profile: skill-review}\n"
+            "invocation_contract:\n"
+            "  version: 1\n"
+            "  invocation: argv\n"
+            "  schema:\n"
+            "    type: object\n"
+            "    properties:\n"
+            "      target: {type: string}\n"
+            "    required: [target]\n"
+            "    additionalProperties: false\n"
+            "---\n"
         ),
         "muad.skill.json": '{"author":"fluxion-harness","entrypoint":"scripts/check.py"}',
         "scripts/check.py": "print('example')\n",

@@ -2,6 +2,26 @@
 name: self-skill-review
 result_contract: {version: 1, profile: skill-review}
 description: "提交或审批自建 Skill 前必须执行。触发场景：审查 skill / review skill / 检查 skill 是否符合规范 / skill 合规检查。只读确定性审查一个 Skill 目录，不执行目标代码。"
+invocation_contract:
+  version: 1
+  invocation: argv
+  schema:
+    type: object
+    properties:
+      target:
+        type: string
+        minLength: 1
+        description: "要审查的 Skill 目录（工作区相对路径或草稿路径）。"
+      format:
+        type: string
+        enum: ["markdown", "json"]
+        default: markdown
+      output:
+        type: string
+        default: ""
+        description: "报告写入路径；留空输出到 stdout。"
+    required: ["target"]
+    additionalProperties: false
 ---
 
 # 自建 Skill 审查

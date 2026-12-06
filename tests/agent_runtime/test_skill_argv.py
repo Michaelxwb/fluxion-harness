@@ -13,7 +13,7 @@ from muad_agent_runtime.application.skill_tools import SkillToolSet
 from muad_agent_runtime.application.task_client import WorkerTaskClient, build_task_snapshot
 from muad_contracts import CompletionMode, SkillExecutionMode, snapshot_hash
 
-from agent_runtime.test_skill_tools import SKILL_MD, _call, _env_for
+from agent_runtime.test_skill_tools import CLI_CONTRACT, SKILL_MD, _call, _env_for
 from agent_runtime.test_task_handoff import _submission_context
 
 CLI_SCRIPT = (
@@ -24,43 +24,55 @@ CLI_SCRIPT = (
     "p.add_argument('--notify-no-event', action='store_true')\n"
     "print(json.dumps({'args': vars(p.parse_args()), 'stdin': json.load(sys.stdin)}))\n"
 )
-ARGV = ["--company-id", "123", "--company-id", "456", "--start", "2026-11-07 10:00", "--notify-no-event"]
+ARGV = ["--company-id", "123", "--start", "2026-11-07 10:00", "--notify-no-event"]
 
 
 async def test_tools_run_unmodified_cli_scripts(tmp_path: Path) -> None:
-    env = _env_for(tmp_path, {"SKILL.md": SKILL_MD, "scripts/main.py": CLI_SCRIPT})
-    arguments = {"skill_key": env.skill.key, "argv": ARGV, "input": {"unrelated": "stdin"}}
+    env = _env_for(
+        tmp_path,
+        {"SKILL.md": SKILL_MD, "scripts/main.py": CLI_SCRIPT},
+        contract=CLI_CONTRACT,
+    )
+    arguments = {"skill_key": env.skill.key, "argv": ARGV}
     result = await _call(env.registry, "execute_skill", arguments)
     assert result["status"] == "SUCCEEDED", result
     assert result["result"] == {
-        "args": {"company_id": ["123", "456"], "start": "2026-11-07 10:00", "notify_no_event": True},
-        "stdin": {"unrelated": "stdin"},
+        "args": {"company_id": ["123"], "start": "2026-11-07 10:00", "notify_no_event": True},
+        "stdin": {},
     }
 
 
 @pytest.mark.parametrize("argv", [None, "--company-id 123", [123], ["bad\0argument"]])
 async def test_tool_rejects_invalid_argv_before_execution(tmp_path: Path, argv: object) -> None:
-    env = _env_for(tmp_path, {"SKILL.md": SKILL_MD, "scripts/main.py": "raise RuntimeError('executed')"})
+    env = _env_for(
+        tmp_path,
+        {"SKILL.md": SKILL_MD, "scripts/main.py": "raise RuntimeError('executed')"},
+        contract=CLI_CONTRACT,
+    )
     result = await _call(env.registry, "execute_skill", {"skill_key": env.skill.key, "argv": argv})
     assert result["error"]["code"] == "COMMON_VALIDATION_ERROR"
 
 
 async def test_background_tool_freezes_argv_separately_from_stdin(tmp_path: Path) -> None:
-    env = _env_for(tmp_path, {"SKILL.md": SKILL_MD, "scripts/main.py": CLI_SCRIPT})
+    env = _env_for(
+        tmp_path,
+        {"SKILL.md": SKILL_MD, "scripts/main.py": CLI_SCRIPT},
+        contract=CLI_CONTRACT,
+    )
     skill = env.skill.model_copy(update={"execution_mode": SkillExecutionMode.ASYNC})
     context = _submission_context(actor_user_id=uuid4(), skill=skill, delivery_route=None)
     submitter = AsyncMock()
     submitter.submit_task.return_value = {"status": "SUBMISSION_PENDING"}
     tools = SkillToolSet(cache=env.cache, skills=[skill], timeout_sec=10,
                          task_client=submitter, task_context=context)
-    arguments = {"target": "skill", "skill_key": skill.key, "argv": ARGV, "input": {"x": 1}}
+    arguments = {"target": "skill", "skill_key": skill.key, "argv": ARGV}
     await tools.execute(
         arguments,
         call=ToolCall(call_id="cli", name="execute", arguments=arguments),
     )
     submitted = submitter.submit_task.call_args.kwargs
     assert submitted["argv"] == tuple(ARGV)
-    assert submitted["input_data"] == {"x": 1}
+    assert submitted["input_data"] == {}
     snapshot, digest = build_task_snapshot(context, skill, argv=submitted["argv"])
     assert snapshot["argv"] == ARGV
     assert digest == snapshot_hash(snapshot)

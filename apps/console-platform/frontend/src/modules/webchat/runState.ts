@@ -37,11 +37,9 @@ import type {
   RunStatus,
   WebchatAttachment,
   WebchatClientConfig,
-  WebchatConfirmation,
   WebchatConversationDetail,
   WebchatExecutionStatus,
-  WebchatHistoryMessage,
-  WebchatScheduleDraftReady
+  WebchatHistoryMessage
 } from './types';
 
 /** 本地稳定码：目标非法/暂存上界非法时显式失败（不构造无归属的订阅）。 */
@@ -98,10 +96,9 @@ export interface ActiveRunState {
   submissionId: string | null;
   status: RunStatus;
   executionStatus: WebchatExecutionStatus | null;
-  confirmation: WebchatConfirmation | null;
   attachments: WebchatAttachment[];
-  /** 本 Run 已发布的 Draft 确认卡片（`schedule.draft.ready`，按 draft_id 去重）。 */
-  drafts: WebchatScheduleDraftReady[];
+  /** 本 Run 已完成、但可能还没进入历史页的助手消息（`message.completed`，按 run+seq 去重）。 */
+  completedMessages: WebchatHistoryMessage[];
   /** 已应用水位：只在事件应用成功后单调推进（checkpoint 不推进）。 */
   lastAppliedSeq: number;
   replyGeneration: number | null;
@@ -133,8 +130,6 @@ export interface StreamingReplyProps {
   replySeq: number | null;
   /** 本 Run 已发布的附件（实时卡片）：与历史读取同一份发布事实。 */
   attachments: WebchatAttachment[];
-  /** 本 Run 已发布的定时任务 Draft 卡片（持久事件；刷新后历史里同一份事实还在）。 */
-  drafts: WebchatScheduleDraftReady[];
   phase: RunReplyPhase;
   queuedAt: string | null;
   queueReason: string | null;
@@ -150,7 +145,6 @@ export interface RunSubscriptionTarget {
   submissionId: string | null;
   status: RunStatus;
   executionStatus: WebchatExecutionStatus | null;
-  confirmation: WebchatConfirmation | null;
 }
 
 export interface RunEventsSnapshot {
@@ -223,9 +217,8 @@ type AppliedUpdate = Extract<
       | 'tool'
       | 'terminal'
       | 'error'
-      | 'confirmation'
       | 'artifact'
-      | 'schedule-draft';
+      | 'completed-message';
   }
 >;
 
@@ -261,7 +254,6 @@ export function streamingReply(
     text: run.text,
     replySeq: run.replySeq,
     attachments: run.attachments,
-    drafts: run.drafts,
     phase: replyPhase(run.status, status),
     queuedAt: status === null ? null : status.queued_at,
     queueReason: status === null ? null : status.reason,
@@ -306,8 +298,7 @@ export function visibleRunTarget(selection: {
     runId: active.id,
     submissionId: null,
     status: active.status,
-    executionStatus: active.execution_status,
-    confirmation: active.confirmation
+    executionStatus: active.execution_status
   };
 }
 
@@ -336,9 +327,8 @@ function initialRunState(target: RunSubscriptionTarget): ActiveRunState {
     submissionId: target.submissionId,
     status: target.status,
     executionStatus: target.executionStatus,
-    confirmation: target.confirmation,
     attachments: [],
-    drafts: [],
+    completedMessages: [],
     lastAppliedSeq: 0,
     replyGeneration: null,
     replySeq: null,
@@ -354,18 +344,58 @@ function initialRunState(target: RunSubscriptionTarget): ActiveRunState {
 /** 同一 Run 再次被观察：只刷新更权威的事实，绝不把已收敛的终态降级回活跃。 */
 function refreshRunFacts(run: ActiveRunState, target: RunSubscriptionTarget): void {
   if (target.submissionId !== null) run.submissionId = target.submissionId;
-  if (!isTerminalRunStatus(run.status) && target.status !== run.status) run.status = target.status;
-  // 已从流里应用过事件 ⇒ 阶段以流为权威：重新观察时带回来的详情快照可能是受理瞬间抓的旧值
-  // （受理回执 WAITING_RUNTIME），覆盖会把「正在执行/正在调工具」打回「排队」。
+  // 已从流里应用过事件 ⇒ 状态与阶段都以流为权威：重新观察时带回来的受理回执/详情快照
+  // 可能是旧值，覆盖会把「等待输入」打回「执行中」（主按钮随之从发送变回停止）、
+  // 或把「正在执行」打回「排队」。终态仍允许由快照收敛（流可能停在终态之前）。
   // 新 Run（lastAppliedSeq 仍为 0，例如重开会话）没有流事实，才取目标快照。
+  if (
+    target.status !== run.status &&
+    (run.lastAppliedSeq === 0 || isTerminalRunStatus(target.status))
+  ) {
+    run.status = target.status;
+  }
   if (run.lastAppliedSeq === 0 && target.executionStatus !== null) {
     run.executionStatus = target.executionStatus;
   }
-  // API-15 详情是首次观察（重开会话，还没有流事实）时的确认权威投影：服务端返回 null 必须清掉
-  // 旧确认，否则记忆被删除/提议被撤销后，旧确认卡会在重开会话时复活。已经应用过流事实的同一 Run
-  // 不能再用详情覆盖——重复观察常带着选取会话那一刻的旧详情（confirmation 仍为 null），用它覆盖
-  // 会把流里刚落地的确认擦掉（记忆确认卡刚出现就消失）。
-  if (run.lastAppliedSeq === 0) run.confirmation = target.confirmation;
+}
+
+/**
+ * 历史页与流内完成消息合并：按 `(run_id, seq)` 去重，历史条目优先；两段都已按 seq 有序，
+ * 用双指针合并（不排序、不重建对象）。历史刷新后同一消息只出现一次。
+ */
+export function mergeMessages(
+  history: readonly WebchatHistoryMessage[],
+  completed: readonly WebchatHistoryMessage[]
+): WebchatHistoryMessage[] {
+  if (completed.length === 0) return history as WebchatHistoryMessage[];
+  const seen = new Set(history.map((item) => `${item.run_id}:${item.seq}`));
+  const extra: WebchatHistoryMessage[] = [];
+  for (const item of completed) {
+    const key = `${item.run_id}:${item.seq}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extra.push(item);
+  }
+  if (extra.length === 0) return history as WebchatHistoryMessage[];
+  const merged: WebchatHistoryMessage[] = [];
+  let left = 0;
+  let right = 0;
+  while (left < history.length && right < extra.length) {
+    merged.push(history[left].seq <= extra[right].seq ? history[left++] : extra[right++]);
+  }
+  while (left < history.length) merged.push(history[left++]);
+  while (right < extra.length) merged.push(extra[right++]);
+  return merged;
+}
+
+/** 完成消息按 `(run_id, seq)` 去重：重连/重放不重复追加同一条消息。 */
+export function mergeCompletedMessages(
+  existing: readonly WebchatHistoryMessage[],
+  incoming: WebchatHistoryMessage
+): WebchatHistoryMessage[] {
+  const key = `${incoming.run_id}:${incoming.seq}`;
+  const found = existing.some((item) => `${item.run_id}:${item.seq}` === key);
+  return found ? [...existing] : [...existing, incoming];
 }
 
 /** 附件按 `artifact_id` 身份合并（重复事件不重复累计，新版本覆盖旧版本）。 */
@@ -385,22 +415,10 @@ export function attachmentVersionKey(attachment: WebchatAttachment): string {
   return `${attachment.artifact_id}:${attachment.checksum}`;
 }
 
-/** Draft 卡片按 `draft_id` 身份合并（同一 Draft 的重试重放不重复长出第二张卡）。 */
-function mergeDrafts(
-  existing: readonly WebchatScheduleDraftReady[],
-  incoming: WebchatScheduleDraftReady
-): WebchatScheduleDraftReady[] {
-  const byId = new Map<string, WebchatScheduleDraftReady>();
-  for (const draft of existing) byId.set(draft.draft_id, draft);
-  byId.set(incoming.draft_id, incoming);
-  return [...byId.values()];
-}
-
 /** 阶段事件：持久阶段同时驱动业务状态（等待输入与终态才改变状态，排队不假装执行）。 */
 function applyStage(run: ActiveRunState, status: WebchatExecutionStatus): void {
   run.executionStatus = status;
   if (TERMINAL_STAGES.has(status.stage)) run.tool = null;
-  if (status.stage !== 'WAITING_INPUT') run.confirmation = null; // 确认只在等待输入阶段有效
   if (TERMINAL_STAGES.has(status.stage)) run.status = status.stage as RunStatus;
   else if (status.stage === 'WAITING_INPUT' || status.stage === 'WAITING_TOOL') {
     run.status = status.stage;
@@ -572,17 +590,19 @@ function applyApplied(
     run.tool = null;
   } else if (update.kind === 'error') {
     run.status = 'FAILED';
-    run.confirmation = null;
     run.tool = null;
     run.errorCode = update.code;
     run.retryable = update.retryable;
     run.hasReply = update.hasReply;
-  } else if (update.kind === 'confirmation') {
-    run.confirmation = update.data;
   } else if (update.kind === 'artifact') {
     run.attachments = mergeAttachments(run.attachments, update.data);
   } else {
-    run.drafts = mergeDrafts(run.drafts, update.data);
+    run.completedMessages = mergeCompletedMessages(run.completedMessages, update.data);
+    if (update.resetReply) {
+      run.text = '';
+      run.replyGeneration = null;
+      run.replySeq = null;
+    }
   }
   noteApplied(runtime, sub, run, update.seq);
 }
@@ -637,7 +657,6 @@ function applyStop(runtime: RunEventsRuntime, generation: number, stop: WebchatR
         // run.error 是持久终态：即使错误帧没进入 onUpdate（连接在帧后立即结束），
         // 停止原因也必须把 Run 收敛为 FAILED，不能让它停在 RUNNING。
         run.status = 'FAILED';
-        run.confirmation = null;
         run.errorCode = stop.code;
         run.retryable = stop.retryable;
       }

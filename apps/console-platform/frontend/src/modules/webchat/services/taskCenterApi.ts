@@ -11,9 +11,8 @@
  *
  * 分页默认值与上限来自服务端；service 只发送调用方给出的查询参数，不复制默认常量。
  *
- * Draft 确认（API-31）是**独立的用户确认动作**：它确认的是「这条配置是否生效」，调 surface 路由
- * `/schedule-drafts/{id}/confirm`，与 Run 的 `confirmation.required`/resume 通道无关。两者共用
- * 一个词表会让客户端调错端点，所以本模块不提供任何 Run resume 能力。
+ * 任务中心不提供任何聊天确认卡或 Run resume 能力：聊天里的 Draft 确认是普通文本，由 Runtime
+ * 的受门禁工具执行；任务中心只读取任务/执行/待处理事实并提交显式控制动作。
  */
 
 import { api, type ApiResponse } from '../../../api/client';
@@ -25,8 +24,6 @@ import type {
   PendingPage,
   ScheduleActionInput,
   ScheduleDetail,
-  ScheduleDraftConfirmInput,
-  ScheduleDraftConfirmReceipt,
   ScheduleListPage,
   TaskCenterAgentQuery,
   TaskCenterBadges,
@@ -280,25 +277,6 @@ export async function downloadArtifact(
   return response.data;
 }
 
-/** API-31 → API-27：surface 侧的用户确认；`Idempotency-Key` 同时是一次用户动作的稳定引用。 */
-export async function confirmScheduleDraft(
-  draftId: string,
-  input: ScheduleDraftConfirmInput,
-  options: WebchatWriteOptions
-): Promise<ScheduleDraftConfirmReceipt> {
-  const body: ScheduleDraftConfirmInput = {
-    draft_hash: requireText(input.draft_hash, 'DRAFT_HASH_REQUIRED')
-  };
-  if (input.name !== undefined) body.name = requireText(input.name, 'DRAFT_NAME_INVALID');
-  return unwrap(
-    await api.post<ApiResponse<ScheduleDraftConfirmReceipt>>(
-      `/webchat/schedule-drafts/${requireText(draftId, 'DRAFT_ID_REQUIRED')}/confirm`,
-      body,
-      { headers: { 'Idempotency-Key': requireKey(options) }, signal: options.signal }
-    )
-  );
-}
-
 /** 构造任务中心 typed 客户端；页面只消费这个端口，不自行拼请求。 */
 export function createTaskCenterClient(): TaskCenterClient {
   return {
@@ -311,7 +289,6 @@ export function createTaskCenterClient(): TaskCenterClient {
     getBadges,
     respondHuman,
     scheduleAction,
-    downloadArtifact,
-    confirmDraft: confirmScheduleDraft
+    downloadArtifact
   };
 }

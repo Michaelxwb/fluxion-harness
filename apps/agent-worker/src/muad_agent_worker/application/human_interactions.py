@@ -97,10 +97,20 @@ class HumanInteractionService:
         actor_user_id: uuid.UUID,
         agent_id: uuid.UUID | None,
         response: Mapping[str, Any],
+        expected_task_id: uuid.UUID | None = None,
     ) -> tuple[uuid.UUID, uuid.UUID, str]:
         """返回 `(interaction_id, execution_id, execution_status)`；重放返回首次结果。"""
         interaction = await self._load(interaction_id, tenant_id)
         self._check_owner(interaction, actor_user_id=actor_user_id, agent_id=agent_id)
+        if (
+            expected_task_id is not None
+            and interaction.execution_id != expected_task_id
+        ):
+            # 交叉核对必须发生在任何状态变更之前：否则模型串 ID 会先恢复错的 Task。
+            raise AppError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                data={"reason": "EXPECTED_TASK_MISMATCH"},
+            )
         if interaction.status != OPEN:
             return self._settled(interaction, response)
         execution = await self._load_execution(interaction)

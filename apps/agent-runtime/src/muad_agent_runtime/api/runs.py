@@ -6,10 +6,11 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
-from muad_api import ApiResponse, ok
+from muad_api import ApiResponse, AppError, ok
+from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
 from muad_api.security import require_internal_service
 from muad_common import process_settings
-from muad_contracts import RunRequest
+from muad_contracts import OUTBOUND_CHANNELS, RunRequest
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
     ADMISSION_EXECUTION_STATUS_HEADER,
@@ -21,12 +22,12 @@ from muad_contracts.webchat import (
 from ..application.dto import (
     CancelActiveRequest,
     CreateConversationRequest,
-    ResumeRunRequest,
     conversation_view,
     run_cancel_view,
     run_view,
 )
 from ..application.run_service import RunService, RunStart
+from ..application.run_submission import ReplayedRunRejection
 from ..application.sse import SSE_HEADERS, SSE_MEDIA_TYPE, iter_sse_frames
 from .deps import RunServiceDep, TenantDep
 
@@ -71,28 +72,19 @@ async def create_run(
     service: RunServiceDep,
     idempotency_key: IdempotencyKey = None,
 ) -> StreamingResponse:
-    run = await service.start(payload, tenant_id, idempotency_key=idempotency_key)
-    return await _sse_response(service, run, request)
-
-
-@router.post("/runs/{run_id}/resume")
-async def resume_run(
-    run_id: uuid.UUID,
-    payload: ResumeRunRequest,
-    request: Request,
-    tenant_id: TenantDep,
-    service: RunServiceDep,
-    idempotency_key: IdempotencyKey = None,
-) -> StreamingResponse:
-    run = await service.resume(
-        run_id,
-        payload.input.text,
-        tenant_id,
-        platform_user_id=payload.platform_user_id,
-        idempotency_key=idempotency_key,
-        input_id=payload.input.id,
-        confirmation=payload.confirmation_binding(),
-    )
+    try:
+        run = await service.start(payload, tenant_id, idempotency_key=idempotency_key)
+    except ReplayedRunRejection:
+        raise
+    except AppError as exc:
+        if payload.channel.type not in OUTBOUND_CHANNELS or exc.code not in TERMINAL_RUN_ADMISSION_ERRORS:
+            raise
+        catalog = request.app.state.message_catalog
+        run = await service.record_rejected_admission(
+            payload, tenant_id, idempotency_key, exc, catalog.spec(exc.code).http_status
+        )
+        if run is None:
+            raise
     return await _sse_response(service, run, request)
 
 

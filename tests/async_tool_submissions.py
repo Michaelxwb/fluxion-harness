@@ -8,6 +8,39 @@ from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRe
 from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill, RunStatus, SkillExecutionMode
 from muad_contracts.platform_settings import compaction_payload, default_compaction_settings
 
+#: The fixture skill accepts the arbitrary test payloads used by reservation tests.
+FIXTURE_CONTRACT = {
+    "version": 1,
+    "invocation": "stdin",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "same": {"type": "boolean"},
+            "x": {"type": "integer"},
+            "probe": {"type": "string"},
+            "case": {"type": "string"},
+            "sleep_sec": {"type": "integer"},
+            "retry_sleep_sec": {"type": "integer"},
+            "pid_file": {"type": "string"},
+            "side_effect_path": {"type": "string"},
+            "customers": {"type": "array", "items": {"type": "string"}},
+            "targets": {"type": "array", "items": {"type": "string"}},
+            "offline": {"type": "boolean"},
+        },
+        "additionalProperties": False,
+    },
+}
+
+EMPTY_STDIN_CONTRACT = {
+    "version": 1,
+    "invocation": "stdin",
+    "schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+}
+
 
 async def seed_submission(factory, *, pending_limit=1, resolved=None, tenant=None, actor=None, run_id=None):
     agent = (
@@ -35,6 +68,7 @@ async def seed_submission(factory, *, pending_limit=1, resolved=None, tenant=Non
             checksum="sha256:" + "a" * 64,
             storage_key="skills/async.zip",
             execution_mode=SkillExecutionMode.ASYNC,
+            frontmatter={"invocation_contract": FIXTURE_CONTRACT},
             source="ADMIN",
         )
     )

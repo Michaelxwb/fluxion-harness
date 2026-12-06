@@ -65,6 +65,16 @@ def test_b401_real_elapsed_and_parallel_tools():
     assert not state.active
 
 
+def test_progress_stays_visible_while_the_answer_streams():
+    """正文开始后状态仍按节拍刷新：企微的「正在回复」动画靠未收尾的流帧维持。"""
+    state = ExecutionProgress(clock=lambda: 0.0)
+    state.apply(SseEvent("run.created", {}))
+    state.apply(SseEvent("model.started", {}))
+    state.apply(SseEvent("message.delta", {"delta": "答案"}))
+    assert state.visible
+    assert state.phase == ProgressPhase.THINKING
+
+
 async def test_b401_ticks_do_not_cancel_slow_event_or_leak_reader():
     closed = asyncio.Event()
 
@@ -138,7 +148,7 @@ def test_b401_budget_caps_refreshes_and_refills_without_backlog():
     [
         # Run 终态（completed/failed）不再由 Gateway 收尾：机器人通道的终态正文与
         # finish 由持久投递泵发送（见 test_capacity_webchat_gateway_delivery 的单发送者用例）。
-        ("interrupt.required", {"prompt": "请确认", "options": ["继续", "停止"]}, "继续"),
+        ("interrupt.required", {"prompt": "请确认", "options": ["继续", "停止"]}, "思考中"),
         ("task.accepted", {}, "任务已受理"),
     ],
 )
@@ -251,7 +261,7 @@ def test_b401_replay_restores_elapsed_and_wait_does_not_grow():
     state = ExecutionProgress(clock=lambda: now[0])
     state.apply(SseEvent("run.created", {}, timestamp=timestamp))
     assert state.elapsed_seconds == 5
-    state.apply(SseEvent("interrupt.required", {}))
+    state.apply(SseEvent("run.stage", {"stage": "WAITING_INPUT"}))
     now[0] += 3600
     assert state.elapsed_seconds == 5
     resumed = ExecutionProgress(clock=lambda: now[0])

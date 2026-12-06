@@ -435,6 +435,9 @@ def cleanup(database_url: str) -> None:
 #: Redis 的栈级工作状态同样要清；只删工作键，不碰其它键。
 _STACK_REDIS_PATTERNS = (
     "muad:im.inbound:*",
+    # 入站死信是栈级工作状态：不随 Redis 实例重建而消失（集群 db0 常驻），
+    # 残留会让「死信为空」的断言在本地/复跑时假红。
+    "muad:im:inbound:dead",
     "muad:im.outbound:*",
     "muad:im:outbound:result:*",
     "muad:im:dedupe:*",

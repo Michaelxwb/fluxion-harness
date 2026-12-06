@@ -106,8 +106,6 @@ class ExecutionProgress:
             else:
                 self._tools.discard(call_id)
             self._execution_phase()
-        elif event.type == "message.delta":
-            self.visible = False
         elif event.type in _STOP_PHASES or is_waiting_input_stage(event):
             self._stop_segment(self._moment(event))
             self.phase = _STOP_PHASES.get(event.type, ProgressPhase.WAITING_INPUT)
@@ -143,8 +141,6 @@ class ExecutionProgress:
 
 
 _STOP_PHASES = {
-    "interrupt.required": ProgressPhase.WAITING_INPUT,
-    "memory.confirmation_required": ProgressPhase.WAITING_INPUT,
     "task.accepted": ProgressPhase.ACCEPTED,
     "run.completed": ProgressPhase.COMPLETED,
     "run.failed": ProgressPhase.FAILED,

@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 from muad_common import SharedSettings
+from muad_contracts import DeliveryRouteInput, delivery_target_key
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -142,16 +143,19 @@ async def test_s04_worker_delivers_to_route_with_7d_dedupe(
 
     # 重放同一 delivery_key：200 + deduplicated，且不再次发送
     before = len(_delivered_texts(gateway_stack))
+    route = {
+        "channel": "WECOM",
+        "bot_id": BOT_ID,
+        "external_user_id": BOUND_EXTERNAL_USER_ID,
+        "external_conversation_id": CHAT_ID,
+    }
     body = {
         "tenant_id": gateway_stack.tenant_id,
         "task_id": str(seeded["task_id"]),
         "delivery_key": seeded["delivery_key"],
-        "route": {
-            "channel": "WECOM",
-            "bot_id": BOT_ID,
-            "external_user_id": BOUND_EXTERNAL_USER_ID,
-            "external_conversation_id": CHAT_ID,
-        },
+        # 去重身份是 (delivery_key, target_key)：重放必须带同一条路由的目标键。
+        "target_key": delivery_target_key(DeliveryRouteInput.model_validate(route)),
+        "route": route,
         "message": {"type": "text", "text": "重放投递"},
     }
     # 直投也要带服务身份：`/internal/deliveries` 与 resolve-credentials 同门控（2026-10-06）
@@ -173,8 +177,11 @@ async def test_s04_worker_delivers_to_route_with_7d_dedupe(
     redis_url = settings.redis_url
     assert redis_url, "REDIS_URL 未配置"
     redis_client = redis.asyncio.Redis.from_url(redis_url)
+    target_key = delivery_target_key(DeliveryRouteInput.model_validate(route))
     try:
-        ttl = await redis_client.ttl(f"muad:delivery:dedupe:{seeded['delivery_key']}")
+        ttl = await redis_client.ttl(
+            f"muad:delivery:dedupe:{seeded['delivery_key']}:{target_key}"
+        )
     finally:
         await redis_client.aclose()
     assert DELIVERY_TTL_SEC - 120 < ttl <= DELIVERY_TTL_SEC, ttl
