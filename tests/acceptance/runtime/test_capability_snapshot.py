@@ -212,7 +212,7 @@ def test_s02_snapshot_freeze_and_api09_credentials_on_resume(
                     tenant_id=live_stack.tenant_id,
                     run_id=waiting_run_id,
                     conversation_id=conversation_id,
-                    interrupt_type="CONFIRM",
+                    interrupt_type="HUMAN_INPUT",
                     prompt_text="continue?",
                     options_json=["yes", "no"],
                     status="WAITING",

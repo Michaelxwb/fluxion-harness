@@ -188,7 +188,7 @@ def _seed_console(database_url: str, llm_url: str, mcp_url: str, artifact_root: 
                 storage_key=f"skills/{enabled_skill.id}/acc.zip",
                 execution_mode="SYNC",
                 package_size=128,
-                validation_status="VALID",
+                validation_status="READY",
                 created_by=user.id,
             )
             session.add(artifact)

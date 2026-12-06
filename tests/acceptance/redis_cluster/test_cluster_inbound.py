@@ -35,7 +35,9 @@ def _event(stack: GatewayStack, message_id: str) -> InboundEvent:
         bot_id=BOT_ID,
         external_message_id=message_id,
         external_user_id=stack.bound_external_user_id,
-        external_conversation_id=stack.chat_id,
+        # 每条事件独立会话：同一会话的第二条消息在设计上收到 RUN_BUSY（E-05），
+        # 本用例验证的是 32 个 shard 的消费与 exactly-once，不叠加同路由并发语义。
+        external_conversation_id=f"{stack.chat_id}-{message_id}",
         text="cluster probe",
         received_at=datetime.now(UTC),
         reply_ref=f"req-{message_id}",
@@ -52,7 +54,9 @@ async def _publish(client: RedisClient, stack: GatewayStack, prefix: str, count:
         )
 
 
-async def _wait_runs(expected: int, *, timeout: float = 180.0) -> int:
+async def _wait_runs(expected: int, *, timeout: float = 600.0) -> int:
+    # 32 条事件共用同一路由（按来源串行），每条都要走完真实 Run + 持久投递链；
+    # 180s 是旧链路的预算，真实投递下单个 Run 约 5-8s，必须按串行工作量给足。
     deadline = time.monotonic() + timeout
     current = 0
     while time.monotonic() < deadline:

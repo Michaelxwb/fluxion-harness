@@ -28,6 +28,7 @@ import pytest
 import redis.asyncio
 import sqlalchemy as sa
 from muad_common import SharedSettings
+from muad_contracts import DeliveryRouteInput, delivery_target_key
 from muad_im_gateway.api.delivery import DELIVERY_DEDUPE_PREFIX, DELIVERY_DEDUPE_TTL_SEC
 
 from .environment import (
@@ -340,13 +341,20 @@ def count_delivery_events(task_id: uuid.UUID, event_type: str) -> int:
     return sum(1 for kind, _ts, _payload in _delivery_events(task_id) if kind == event_type)
 
 
-def _dedupe_ttl(delivery_key: str) -> int:
+def _dedupe_ttl(delivery_key: str, bot_id: str) -> int:
     """真实 Redis 上去重键的剩余 TTL（秒；键不存在返回 -2）。"""
 
     async def query() -> int:
+        target_key = delivery_target_key(
+            DeliveryRouteInput.model_validate(_route(bot_id))
+        )
         client = redis.asyncio.Redis.from_url(SharedSettings().require_redis_url())
         try:
-            return int(await client.ttl(f"{DELIVERY_DEDUPE_PREFIX}:{delivery_key}"))
+            return int(
+                await client.ttl(
+                    f"{DELIVERY_DEDUPE_PREFIX}:{delivery_key}:{target_key}"
+                )
+            )
         finally:
             await client.aclose()
 
@@ -367,6 +375,7 @@ def _replay(
     `tenant_id` 是**交付契约的必填字段**（交付审计的幂等键 `(tenant_id, artifact_id, route_key)`
     要靠它）；重放必须带**原租户**，否则审计会落到另一个租户名下。
     """
+    route = _route(bot_id)
     response = http.post(
         f"{gateway_url}/internal/deliveries",
         headers={"X-Tenant-Id": tenant_id, "X-Internal-Service": INTERNAL_TOKEN},
@@ -374,7 +383,9 @@ def _replay(
             "tenant_id": tenant_id,
             "task_id": str(task_id),
             "delivery_key": delivery_key,
-            "route": _route(bot_id),
+            # 去重身份是 (delivery_key, target_key)：重放必须带同一条路由的目标键。
+            "target_key": delivery_target_key(DeliveryRouteInput.model_validate(route)),
+            "route": route,
             "message": {"type": "text", "text": "dfx delivery replay"},
             "artifact_ids": [],
         },
@@ -451,7 +462,7 @@ def test_s11_final_delivery_dedupes_replay_and_persists_before_send(
         assert replay["duplicate"] is True, replay
         assert replay["deduplicated"] is True and replay["delivered"] is True, replay
         _assert_quiet(probe_url, bot_id, records)
-        ttl = _dedupe_ttl(str(sent["delivery_key"]))
+        ttl = _dedupe_ttl(str(sent["delivery_key"]), bot_id)
         assert DELIVERY_DEDUPE_TTL_SEC - 120 < ttl <= DELIVERY_DEDUPE_TTL_SEC, ttl
         # 重放不得改写 Worker 侧事实
         after = read_task_row(task_id)

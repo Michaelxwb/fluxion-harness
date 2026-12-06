@@ -157,7 +157,7 @@ def _seed_waiting(
                     tenant_id=stack.tenant_id,
                     run_id=run_id,
                     conversation_id=conv_id,
-                    interrupt_type="CONFIRM",
+                    interrupt_type="HUMAN_INPUT",
                     prompt_text="continue?",
                     options_json=["yes", "no"],
                     status="WAITING",

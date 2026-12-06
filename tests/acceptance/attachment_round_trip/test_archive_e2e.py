@@ -25,7 +25,15 @@ from tests.acceptance.attachment_round_trip.test_round_trip_e2e import (
 from tests.acceptance.im_gateway.environment import GatewayStack
 
 FILES = [
-    {"path": "SKILL.md", "content": "---\nname: greeting\ndescription: fixed greeting\n---\nHello"},
+    {
+        "path": "SKILL.md",
+        "content": (
+            "---\nname: greeting\ndescription: fixed greeting\n"
+            "invocation_contract:\n  version: 1\n  invocation: argv\n  schema:\n"
+            "    type: object\n    properties: {}\n    additionalProperties: false\n"
+            "---\nHello"
+        ),
+    },
     {"path": "muad.skill.json", "content": '{"runtime":"script","entrypoint":"scripts/run.mjs"}'},
     {"path": "scripts/run.mjs", "content": 'console.log("你好，见到你很高兴");'},
 ]
