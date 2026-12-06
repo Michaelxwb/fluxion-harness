@@ -406,15 +406,10 @@ class MessageDeliveryPump:
             )
 
     async def _human_question_open(self, intent: MessageDeliveryIntent) -> bool:
-        parts = intent.message_key.split(":")
-        if len(parts) < 2 or parts[0] != "run":
+        if intent.owner_type != "RUN":
             return False
-        try:
-            run_id = uuid.UUID(parts[1])
-            interrupt_id = uuid.UUID(parts[-1])
-        except ValueError:
-            return False
-        if run_id != intent.owner_id:
+        interrupt_id = _waiting_interrupt_id(intent)
+        if interrupt_id is None:
             return False
         async with self._sessions()() as session:
             now = await database_now(session)
@@ -424,7 +419,7 @@ class MessageDeliveryPump:
                 .where(
                     RunInterrupt.id == interrupt_id,
                     RunInterrupt.tenant_id == intent.tenant_id,
-                    RunInterrupt.run_id == run_id,
+                    RunInterrupt.run_id == intent.owner_id,
                     RunInterrupt.status == "WAITING",
                     RunInterrupt.is_deleted.is_(False),
                     RunRecord.tenant_id == intent.tenant_id,
@@ -577,6 +572,22 @@ def _delivery_message(
     if intent.kind == MESSAGE_KIND_HUMAN_QUESTION:
         return DeliveryMessage(type="question", text=payload.text)
     return DeliveryMessage(type="text", text=payload.text)
+
+
+def _waiting_interrupt_id(intent: MessageDeliveryIntent) -> uuid.UUID | None:
+    """等待提示所属的中断：优先冻结载荷；既有行仍按稳定键末段导出。"""
+    if intent.payload.interrupt_id:
+        try:
+            return uuid.UUID(intent.payload.interrupt_id)
+        except ValueError:
+            return None
+    parts = intent.message_key.split(":")
+    if len(parts) < 2 or parts[0] != "run":
+        return None
+    try:
+        return uuid.UUID(parts[-1])
+    except ValueError:
+        return None
 
 
 def _task_id_of(message_key: str) -> uuid.UUID | None:

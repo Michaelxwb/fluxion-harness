@@ -66,6 +66,7 @@ class RecordingDraftClient:
                 "what": payload.get("text") or payload.get("prompt") or draft["instruction"],
                 "when": "CRON 0 9 * * * (Asia/Shanghai)",
                 "first_fire_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                "timezone": "Asia/Shanghai",
                 "delivery": draft["delivery"]["intent"],
                 "tools_allow": tools,
                 "budget_source": "PLATFORM" if mode.value == "AGENTIC" else "NONE",

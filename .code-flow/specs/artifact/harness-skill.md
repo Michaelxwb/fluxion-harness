@@ -1,7 +1,7 @@
 ---
 {
   "description": "Skill 产物、缓存与子进程",
-  "next_rule": 11
+  "next_rule": 12
 }
 ---
 
@@ -17,9 +17,9 @@
 
 - [RULE-003] `NfsArtifactStore.resolve` 必须校验解析路径落在 `root` 内且不等于 `root`，否则抛 `ValueError(invalid storage_key)`；禁止用 `root / storage_key` 直接拼接。
 
-- [RULE-004] 可执行 Skill 可在 SKILL.md frontmatter 声明 invocation_contract（version、invocation=argv|stdin、参数 schema）；定时任务新 Draft 必须声明，对话直接调用有声明时校验；契约随不可变 artifact 版本冻结，导入链路必须保留，缺失或非法时不得进入调度。
+- [RULE-004] 可执行 Skill 必须在 SKILL.md frontmatter 声明 invocation_contract（version、invocation=argv|stdin、参数 schema）；定时任务新 Draft 和对话直接调用（含 ASYNC）都必须声明并校验；契约随不可变 artifact 版本冻结，导入链路必须保留；缺失或非法时不得进入可执行目录或调度。纯指令/MCP-only Skill 不执行，不需要契约。
 
-- [RULE-005] 对话直接调用 Skill 时，若默认入口声明 invocation_contract，必须在启动子进程或提交异步操作前按同一通道/参数 schema 校验；失败返回 SKILL_INVOCATION_INVALID（retryable=true）且不启动执行；load_skill.manifest 返回 entrypoint 与 invocation_contract；无契约时保持现有行为。不存在辅助脚本绕过入口。
+- [RULE-005] 对话直接调用 Skill 时，必须在启动子进程或提交异步操作前按同一通道/参数 schema 校验；失败返回 SKILL_INVOCATION_INVALID（retryable=true）且不启动执行；load_skill.manifest 返回 entrypoint 与 invocation_contract；可执行 Skill 无契约或契约非法时一律失败，不再保持无契约行为。不存在辅助脚本绕过入口。
 
 - [RULE-006] 可执行 Skill 的结果契约绑定不可变 artifact 及确定的默认入口，在导入时校验并随执行冻结。共享执行器独立记录真实退出事实、执行判定与业务结论。仅当受信 profile 允许且本次结果通过校验，才能将非零退出判为已完成的业务结果。宿主停止事实优先，结果声明不授予工具权限或重试安全性。
 
@@ -30,6 +30,8 @@
 - [RULE-009] 模型唯一执行入口是 execute(target=...)；删除 ToolRegistry 兼容命名空间与 execute_skill/run_skill_script/workspace_shell/skill_draft_shell 隐藏别名；能力声明与注册在装配期校验，提示词承诺不得无工具。
 
 - [RULE-010] read_attachment/view_image 由共享工具实现；文本/图片读取按 tenant + task execution 限定；跨 Task/租户 404；非文本明确不支持；不得用租户级引用端点替代 owner scope。
+
+- [RULE-011] 生效版本在导入或审批时验证调用契约。存量版本发版前重验并记录版本校验结果，目录和执行材料只读取通过验证的版本，修复时按不可变制品流程导入新版本。
 
 ## Conventions
 
@@ -101,3 +103,9 @@
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-007#DELTA-001","op":"add","rule":"RULE-009","payload_sha256":"9da849aa2e477595b51b404faec388cfc8a727f18a5ec24d3b235f19cf271f5b","at":"2026-11-28T01:04:28.948Z"}
 
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-010#DELTA-001","op":"add","rule":"RULE-010","payload_sha256":"3ec257d164edf7ab679c63ea4b5bcfa786b45ba76f03bf17f31f328ad4426c8e","at":"2026-11-28T01:04:28.948Z"}
+
+- {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-004#DELTA-001","op":"update","rule":"RULE-004","payload_sha256":"d6d0f4b9a1626f7578c8b66c54f50d86a9aef94ec0a2f06f46aea6336f7b882b","at":"2026-12-05T13:09:14.715Z"}
+
+- {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-004#DELTA-002","op":"update","rule":"RULE-005","payload_sha256":"f198b2ccd21cb497260fe1dad81735dc9b4a365aaf42d4ef0bae889051414f40","at":"2026-12-05T13:09:14.715Z"}
+
+- {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-010#DELTA-003","op":"add","rule":"RULE-011","payload_sha256":"6fcd89538dce68824912de5a66746796d3e57fd27a5ad899b3dda86cc43e9664","at":"2026-12-05T13:09:14.716Z"}

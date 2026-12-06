@@ -247,6 +247,11 @@ export interface ChatPageBootstrap {
   ): Promise<ChatPageBootstrapSnapshot>;
   /** 失败后的独立重试：重发当前选择，不交换 Token、不重发消息。 */
   retry(options?: WebchatRequestOptions): Promise<ChatPageBootstrapSnapshot>;
+  /**
+   * 记录"工作区已经选中的会话"：懒创建/侧栏切换后 URL 会补上 `conversation`，但详情
+   * 已经由会话控制器加载，页面不需要再按 URL 解析一次（避免一次无谓的加载态与重复请求）。
+   */
+  noteConversation(conversationId: string): void;
   /** 身份边界清场：回到未解析态并 fence 边界之后完成的迟到响应。 */
   reset(): void;
 }
@@ -556,6 +561,21 @@ export function createChatPageBootstrap(deps: ChatPageBootstrapDeps): ChatPageBo
       const selection = runtime.core.appliedSelection;
       if (selection === null) return Promise.resolve(currentSnapshot(runtime));
       return resolve(selection, options);
+    },
+    noteConversation(conversationId) {
+      const { core } = runtime;
+      const applied = core.appliedSelection;
+      if (applied === null) return;
+      if (applied.conversationParam === conversationId && applied.conversationId === conversationId) {
+        return;
+      }
+      // 入口标识保持 URL 原样（无入口的 `/chat` 仍是 null），只把会话写进已应用选择。
+      core.appliedSelection = {
+        entryId: applied.entryId,
+        conversationParam: conversationId,
+        conversationId
+      };
+      emit(runtime);
     },
     reset() {
       resetResolution(runtime);
@@ -1518,6 +1538,22 @@ export default function ChatPage() {
     bootstrap.snapshot
   );
   const [searchParams, setSearchParams] = useSearchParams();
+  const handleConversationSelected = useCallback(
+    (conversationId: string): void => {
+      // 先记录已应用选择，再写 URL：URL 变化不会触发一次多余的重解析/加载态。
+      bootstrap.noteConversation(conversationId);
+      setSearchParams(
+        (previous) => {
+          if (previous.get('conversation') === conversationId) return previous;
+          const next = new URLSearchParams(previous);
+          next.set('conversation', conversationId);
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [bootstrap, setSearchParams]
+  );
   const handleConversationDeleted = useCallback(
     (conversationId: string): void => {
       // 删除成功后清掉 URL 参数：否则刷新会回到「会话不存在」的报错面。
@@ -1585,6 +1621,12 @@ export default function ChatPage() {
   );
   const pendingSend = usePendingSend(pendingSendDeps);
   const runEvents = useRunEvents(conversations, config, auth, MAX_SCOPED_RUNS);
+  // 懒创建/侧栏切换后把所选会话写回 URL：普通刷新（不带参数）也能回到同一会话。
+  const selectedConversationId = conversations.snapshot.selection.conversationId;
+  useEffect(() => {
+    if (selectedConversationId === null) return;
+    handleConversationSelected(selectedConversationId);
+  }, [selectedConversationId, handleConversationSelected]);
 
   const [actionFailure, setActionFailure] = useState<string | null>(null);
   const onActionFailure = useCallback(

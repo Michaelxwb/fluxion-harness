@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from muad_agent_core.failures import failure_hint
 from muad_agent_core.tools import (
@@ -1128,9 +1129,11 @@ class BackgroundTaskToolSet:
 
     def _next_step(self) -> str:
         return (
-            "The preview has already been sent to the user as a normal assistant message. It "
-            "only becomes a schedule when the user replies `确认` in this chat (or `拒绝` to "
-            "discard it). You cannot confirm or create it yourself."
+            "The preview has already been published to the chat as a normal assistant message, "
+            "so the user can see it right now. Do not repeat, quote, re-render or summarize the "
+            "preview text; the user already has it. Reply with one short sentence asking the "
+            "user to reply `确认` to create it or `拒绝` to discard it; you cannot confirm or "
+            "create it yourself."
         )
 
     def _draft_body(
@@ -1240,9 +1243,9 @@ class BackgroundTaskToolSet:
         )
         status = str(draft.get("status") or "")
         if status != DRAFT_STATUS_PENDING:
-            return self._draft_state_result(status)
+            return self._draft_state_result(status, action)
         if not self._draft_is_live(draft):
-            return self._draft_state_result("EXPIRED")
+            return self._draft_state_result("EXPIRED", action)
         if str(draft.get("draft_hash") or "") != authorization.draft_hash:
             return self._draft_action_blocked("STALE")
         entry_channel = context.entry_channel or ""
@@ -1258,7 +1261,15 @@ class BackgroundTaskToolSet:
                 trace_id=context.trace_id,
                 locale=context.locale,
             )
-            return self._confirmed_result(draft_id, response)
+            preview = draft.get("preview")
+            timezone_name = (
+                preview.get("timezone") if isinstance(preview, Mapping) else None
+            )
+            return self._confirmed_result(
+                draft_id,
+                response,
+                timezone_name=timezone_name if isinstance(timezone_name, str) else None,
+            )
         response = await self._client.reject_schedule_draft(
             tenant_id=context.tenant_id,
             actor_user_id=context.actor_user_id,
@@ -1296,23 +1307,31 @@ class BackgroundTaskToolSet:
             "message": activity_messages(self._context.locale).fixed(key),
         }
 
-    def _draft_state_result(self, status: str) -> dict[str, Any]:
-        keys = {
-            "CONFIRMED": "schedule_draft_state_confirmed",
-            "REJECTED": "schedule_draft_state_rejected",
-            "EXPIRED": "schedule_draft_state_expired",
-        }
-        key = keys.get(status, "schedule_draft_state_unavailable")
+    def _draft_state_result(self, status: str, action: str) -> dict[str, Any]:
+        if status == "REJECTED" and action == "REJECT":
+            # 对已拒绝的预览再拒绝：事实已成立，不需要也不应该重新生成。
+            key = "schedule_draft_receipt_rejected"
+        else:
+            keys = {
+                "CONFIRMED": "schedule_draft_state_confirmed",
+                "REJECTED": "schedule_draft_state_rejected",
+                "EXPIRED": "schedule_draft_state_expired",
+            }
+            key = keys.get(status, "schedule_draft_state_unavailable")
         return {
             "status": status or "UNAVAILABLE",
             "message": activity_messages(self._context.locale).fixed(key),
         }
 
     def _confirmed_result(
-        self, draft_id: uuid.UUID, response: Mapping[str, Any]
+        self,
+        draft_id: uuid.UUID,
+        response: Mapping[str, Any],
+        *,
+        timezone_name: str | None,
     ) -> dict[str, Any]:
         activity = activity_messages(self._context.locale)
-        next_fire_at = _readable_moment(response.get("next_fire_at"))
+        next_fire_at = _readable_moment(response.get("next_fire_at"), timezone_name)
         message = (
             activity.fixed("schedule_draft_receipt_confirmed", first_fire_at=next_fire_at)
             if next_fire_at is not None
@@ -1509,15 +1528,16 @@ class BackgroundTaskToolSet:
         return data
 
 
-def _readable_moment(value: Any) -> str | None:
-    """回执里的触发时刻转成用户可读文本；缺失/坏值不猜，交给通用文案。"""
-    if not isinstance(value, str) or not value:
+def _readable_moment(value: Any, timezone_name: str | None) -> str | None:
+    """回执里的触发时刻按调度时区转成用户可读文本；缺失/坏值不猜，交给通用文案。"""
+    if not isinstance(value, str) or not value or not timezone_name:
         return None
     try:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        zone = ZoneInfo(timezone_name)
+    except (ValueError, ZoneInfoNotFoundError):
         return None
-    return moment.strftime("%Y-%m-%d %H:%M %Z")
+    return f"{moment.astimezone(zone).strftime('%Y-%m-%d %H:%M')} ({timezone_name})"
 
 
 def _draft_card(response: Mapping[str, Any], *, kind: DraftKind) -> ScheduleDraftPreview:

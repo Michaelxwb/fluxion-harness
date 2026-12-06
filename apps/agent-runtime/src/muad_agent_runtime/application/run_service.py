@@ -27,13 +27,14 @@ from muad_agent_core.agent.termination import TerminationReason, TerminationSnap
 from muad_agent_core.model import ModelMessage
 from muad_agent_core.sandbox.workspace import workspace_layout_from_settings
 from muad_api import AppError
-from muad_api.context import current_trace_id
+from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
 from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
 from muad_artifact_store import NfsArtifactStore
 from muad_common import process_settings
 from muad_common.db_counters import db_stage, db_stage_scope
 from muad_contracts import (
+    OUTBOUND_CHANNELS,
     AsyncToolPolicy,
     AttachmentRef,
     CancelSource,
@@ -49,6 +50,7 @@ from muad_contracts import (
     ResolveModelRequest,
     RunRequest,
     RunStatus,
+    delivery_target_key,
     tool_waiting_reason,
 )
 from muad_contracts.egress_budget import EffectiveEgressBudget, resolve_egress_budget
@@ -95,6 +97,7 @@ from ..infrastructure.models.runtime import (
 from ..infrastructure.notification_publisher import get_notification_publisher
 from ..metrics import (
     AGENT_RUNS_METRIC,
+    CHANNEL_DELIVERY_FAILURE_METRIC,
     CONTEXT_SUMMARY_METRIC,
     RUN_ADMISSION_CREATE_STAGE_SECONDS,
     RUN_ADMISSION_METRIC,
@@ -110,7 +113,9 @@ from ..metrics import (
     record_counter,
     record_latency,
     record_outcome,
+    record_reason,
 )
+from .activity_messages import activity_messages
 from .async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLeaseLost,
@@ -189,11 +194,7 @@ from .conversation_policy import (
     conversation_policy_from_settings,
 )
 from .delivery_routes import delivery_route_of
-from .draft_authorization import (
-    UNDELIVERED_PREVIEW_HINT,
-    DraftActionAuthorization,
-    resolve_draft_action,
-)
+from .draft_authorization import DraftActionAuthorization, resolve_draft_action
 from .dto import RunWaitSummary
 from .event_batcher import EventBatchEntry, get_event_batcher
 from .event_tail_hub import CanonicalEventView, EventTailHub, TailBatch, get_event_tail_hub
@@ -236,6 +237,12 @@ from .memory_confirmation_resume import (
     prepare_confirmation,
 )
 from .memory_resume import MemoryResumeService, resume_decision
+from .message_delivery import (
+    MESSAGE_KIND_HUMAN_QUESTION,
+    MessageDeliveryPayload,
+    enqueue_message_delivery,
+    run_message_key,
+)
 from .ports import (
     AdmissionMaterialsClient,
     ComposedAdmissionMaterialsClient,
@@ -2362,6 +2369,10 @@ class RunService:
                 payload={
                     "message_id": request.message.id,
                     "attachments": attachment_payload(persisted),
+                    **(
+                        {"received_at": request.message.received_at.isoformat()}
+                        if request.message.received_at is not None else {}
+                    ),
                 },
                 submission_id=submission.id,
             )
@@ -2574,7 +2585,7 @@ class RunService:
             )
         staged_written: list[str] = []
         try:
-            submission, persisted, replayed = await self._persist_human_resume(
+            submission, persisted, replayed, clarify = await self._persist_human_resume(
                 run,
                 input_text,
                 message_id=message_id,
@@ -2625,6 +2636,16 @@ class RunService:
         if replayed:
             return await self._replay_start(submission)
         await self._wake_tail(run.tenant_id, run.conversation_id, state_change=True)
+        if clarify:
+            # 无效确认动词不消费候选、不启动执行器：Run 仍是等待态，回执只带本次提交的事件。
+            return RunStart(
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                resumed=True,
+                status=RunStatus.WAITING_INPUT,
+                events=self._submission_events(submission),
+                execution_status=project_execution_status(run),
+            )
 
         compaction = compaction_settings_of(snapshot.policy_json)
 
@@ -2796,7 +2817,12 @@ class RunService:
         staged_uploads: Sequence[ChannelUpload] = (),
         upload_channel: str | None = None,
         staged_written: list[str] | None = None,
-    ) -> tuple[RunSubmission, tuple[PersistedAttachment, ...], bool]:
+    ) -> tuple[RunSubmission, tuple[PersistedAttachment, ...], bool, bool]:
+        """返回 (submission, 附件, 是否重放, 是否只是一次无效动词的普通回复)。
+
+        `clarify=True` 时候选与中断都不消费、Run 保持 `WAITING_INPUT`：本次提交只追加
+        用户原话和一条指引用普通助手消息。
+        """
         await self._submissions.lock_identity(
             self._session, tenant_id=run.tenant_id, idempotency_key=submission_key, endpoint=endpoint
         )
@@ -2810,7 +2836,7 @@ class RunService:
         )
         if replay is not None:
             self._assert_replay_owner(replay, run.user_id, run.conversation_id)
-            return replay, (), True
+            return replay, (), True, False
         interrupts = await lock_human_resume(self._session, run)
         now = await database_now(self._session)
         if expected_interrupt_id is not None:
@@ -2904,13 +2930,25 @@ class RunService:
         run.input_message_id = message_id
         # 绑定复核在行锁之后：原提议身份必须与**锁内读到的**那一份一致，否则显式拒绝且不消费。
         # 这条消息是 HUMAN_INPUT 的答案时绝不能再去消费记忆候选（两种题型互不解释）。
-        pending = (
-            None
-            if expected_human_id is not None
-            else prepare_confirmation(interrupts, input_text, now=now)
-        )
+        clarify = False
+        try:
+            pending = (
+                None
+                if expected_human_id is not None
+                else prepare_confirmation(interrupts, input_text, now=now)
+            )
+        except AppError as exc:
+            # 受理时观察到的就是这条待确认：动词无法识别不是协议错误，而是一次普通回复。
+            if (
+                exc.code != ErrorCode.MEMORY_CONFIRMATION_INVALID
+                or expected_human_id is not None
+                or expected_interrupt_id is None
+            ):
+                raise
+            pending, clarify = None, True
         if (
-            expected_interrupt_id is not None
+            not clarify
+            and expected_interrupt_id is not None
             and (pending is None or pending.interrupt.id != expected_interrupt_id)
             and any(
                 row.interrupt_type == "MEMORY_CONFIRMATION"
@@ -2957,7 +2995,11 @@ class RunService:
         )
         submission.first_seq = seq
         await self._append_submission_start(self._session, run, submission.id, resumed=True)
-        if pending is not None:
+        if clarify:
+            await self._append_memory_clarify(
+                run, submission, interrupt_id=expected_interrupt_id
+            )
+        elif pending is not None:
             await consume_confirmation(
                 self._session,
                 run,
@@ -2977,7 +3019,8 @@ class RunService:
                 submission_id=submission.id,
                 accept_option_ids=accept_option_ids,
             )
-        await transition_human_resume(self._session, run)
+        if not clarify:
+            await transition_human_resume(self._session, run)
         # 续聊也是真实可见用户消息：会话活动时间在同一事务内更新（design §3.3）；
         # 首条标题不在这里改写（首条消息在创建路径已定稿，空标题由读取层显示占位）。
         await self._session.execute(
@@ -2985,7 +3028,7 @@ class RunService:
             .where(Conversation.id == run.conversation_id)
             .values(last_message_at=sa.func.now())
         )
-        return submission, tuple(persisted), False
+        return submission, tuple(persisted), False, clarify
 
     def _start_launch_task(self, run: RunRecord, stream: AsyncIterator[ExecutorEvent]) -> None:
         """后台启动本地领取/消费：claim 与执行槽排队不计入受理响应时间。
@@ -3053,6 +3096,62 @@ class RunService:
                     "claimed": admitted,
                 },
             )
+
+    async def _append_memory_clarify(
+        self, run: RunRecord, submission: RunSubmission, *, interrupt_id: uuid.UUID
+    ) -> None:
+        """无效确认动词：等待态不变，只回一条指引用回复。
+
+        有持久出站能力的入口把这条指引当作**等待提示**投递：同事务写一条
+        `message_delivery`（问题形态，绑定发起本次提交的入站消息），由投递泵替换临时状态
+        气泡并收尾该消息的回复流；入队失败只降级为日志+指标，不回滚已经写好的回复。
+        """
+        text = activity_messages(current_locale()).fixed("memory_confirmation_clarify")
+        source_event_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"muad:memory-clarify:{submission.id}"
+        )
+        await EventWriter(self._session).append(
+            tenant_id=run.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            submission_id=submission.id,
+            event_type="ASSISTANT_MESSAGE",
+            stream_type="message.completed",
+            payload={"text": text},
+            source_event_id=source_event_id,
+        )
+        # 状态没变，也要把当前阶段写回持久投影：文本入口的订阅循环靠 `run.stage` 判定
+        # 「仍在等待」并退订，否则会一直重连 tail 一条不会再动的等待态 Run。
+        await EventWriter(self._session).append_run_stage(
+            tenant_id=run.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            status=project_execution_status(run),
+        )
+        route = delivery_route_of(run.channel_json)
+        if route is None or route.channel not in OUTBOUND_CHANNELS:
+            return
+        try:
+            async with self._session.begin_nested():
+                await enqueue_message_delivery(
+                    self._session,
+                    tenant_id=run.tenant_id,
+                    owner_type="RUN",
+                    owner_id=run.id,
+                    message_key=run_message_key(run.id, source_event_id),
+                    kind=MESSAGE_KIND_HUMAN_QUESTION,
+                    target_key=delivery_target_key(route),
+                    route=route,
+                    payload=MessageDeliveryPayload(
+                        text=text, interrupt_id=str(interrupt_id)
+                    ),
+                    message_id=run.input_message_id,
+                    agent_id=run.agent_id,
+                    platform_user_id=run.user_id,
+                )
+        except Exception:  # noqa: BLE001 - 入队失败不能把已受理的消息回滚
+            record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "memory_clarify_enqueue_failed")
+            logger.warning("memory_clarify_delivery_failed run_id=%s", run.id, exc_info=True)
 
     async def _append_submission_start(
         self, session: AsyncSession, run: RunRecord, submission_id: uuid.UUID, *, resumed: bool
@@ -3484,7 +3583,6 @@ class RunService:
         current_attachments: tuple[PersistedAttachment, ...] | None = None,
         submission_id: uuid.UUID | None = None,
         draft_action: DraftActionAuthorization | None = None,
-        draft_notice: str | None = None,
         memory_resume_ref: MemoryResumeRef | None = None,
         resume_hint: str | None = None,
         pool: PoolExecutionPolicy | None = None,
@@ -3515,7 +3613,6 @@ class RunService:
                 input_text=text,
                 input_message_id=run.input_message_id,
                 draft_action=draft_action,
-                draft_notice=draft_notice,
                 # 无附件时 build_current_content 原样返回文本，故无需额外判空分支
                 input_content=build_current_content(
                     text,
@@ -3628,22 +3725,31 @@ class RunService:
             with db_stage("turn:start"):
                 start_event = await self._start_segment_event(run, submission_id, resumed)
             yield start_event
+            try:
+                draft_resolution = await resolve_draft_action(
+                    get_session_factory,
+                    tenant_id=run.tenant_id,
+                    conversation_id=run.conversation_id,
+                    run_id=run.id,
+                    submission_id=submission_id,
+                    input_text=run.input_text if current_text is None else current_text,
+                    input_message_id=run.input_message_id,
+                    channel=entry_channel_of(run.channel_json),
+                    route=delivery_route_of(run.channel_json),
+                )
+            except SQLAlchemyError as exc:
+                yield await self._timed_finalize(
+                    self._finalize_failed(run, submission_id, exc, agent_key=agent.key)
+                )
+                return
+            if draft_resolution.preview_blocked:
+                text = activity_messages(current_locale()).fixed("schedule_draft_preview_blocked")
+                yield await self._timed_finalize(
+                    self._finalize_run(run, submission_id, text, agent_key=agent.key)
+                )
+                return
             with db_stage("turn:resume"):
                 resume = await resume_decision(get_session_factory(), run, submission_id=submission_id)
-            draft_resolution = await resolve_draft_action(
-                get_session_factory,
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                submission_id=submission_id,
-                input_text=run.input_text if current_text is None else current_text,
-                input_message_id=run.input_message_id,
-                route=delivery_route_of(run.channel_json),
-            )
-            draft_action = draft_resolution.authorization
-            draft_notice = (
-                UNDELIVERED_PREVIEW_HINT if draft_resolution.preview_undelivered else None
-            )
 
             async def build() -> RunExecutor:
                 with db_stage("turn:build"):
@@ -3661,8 +3767,7 @@ class RunService:
                         current_text=current_text,
                         current_attachments=current_attachments,
                         submission_id=submission_id,
-                        draft_action=draft_action,
-                        draft_notice=draft_notice,
+                        draft_action=draft_resolution.authorization,
                         memory_resume_ref=resume.reference,
                         resume_hint=resume.hint,
                         pool=pool,
@@ -3906,6 +4011,7 @@ class RunService:
         )
         if result.outcome == AgentRunStatus.COMPLETED:
             final_text = await self._apply_final_media(run, final_text)
+            final_text = await self._drop_repeated_preview(run, final_text)
         return await self._timed_finalize(
             self._finalize_run(run, submission_id, final_text, agent_key=agent_key)
         )
@@ -4401,6 +4507,37 @@ class RunService:
             execution_status=project_execution_status(run),
         )
 
+    async def _drop_repeated_preview(self, run: RunRecord, text: str) -> str:
+        """预览已作为独立消息发布；模型复述同一段预览时收成一句确认提示。
+
+        预览正文由工具侧按同一份卡片渲染并落库，模型拿到的回执里带着预览字段，偶尔会
+        整段复述。这里只在正文**逐字等于**本 Run 已发布的预览时替换，不做相似度猜测。
+        """
+        activity = activity_messages(current_locale())
+        titles = (
+            activity.fixed("schedule_draft_preview_title"),
+            activity.fixed("schedule_draft_preview_title_update"),
+        )
+        if not text.strip().startswith(titles):
+            return text
+        async with get_session_factory()() as session:
+            published = await session.scalar(
+                sa.select(CanonicalEvent.id)
+                .where(
+                    CanonicalEvent.tenant_id == run.tenant_id,
+                    CanonicalEvent.run_id == run.id,
+                    CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+                    CanonicalEvent.stream_type == "message.completed",
+                    CanonicalEvent.payload_json["draft_id"].astext.isnot(None),
+                    CanonicalEvent.payload_json["text"].astext == text,
+                    CanonicalEvent.is_deleted.is_(False),
+                )
+                .limit(1)
+            )
+        if published is None:
+            return text
+        return activity.fixed("schedule_draft_preview_sent")
+
     async def _apply_final_media(self, run: RunRecord, text: str) -> str:
         """只处理最终助手文本；工具/Skill stdout 不经过这里。"""
         settings = self._settings
@@ -4498,6 +4635,47 @@ class RunService:
             after_seq=(first_seq or 1) - 1,
         ):
             yield event
+
+    def _submission_events(self, submission: RunSubmission) -> AsyncIterator[ExecutorEvent]:
+        """只回放本次提交已持久的事件。
+
+        `clarify` 提交不改变 Run 状态（仍是 `WAITING_INPUT`），按 `_replay_events` 那样
+        tail 会一直等到用户下一次确认；这里读到本提交的持久行就结束。
+        """
+        return self._persisted_submission_events(
+            tenant_id=submission.tenant_id,
+            conversation_id=submission.conversation_id,
+            run_id=submission.run_id,
+            submission_id=submission.id,
+        )
+
+    async def _persisted_submission_events(
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: uuid.UUID | None,
+        run_id: uuid.UUID | None,
+        submission_id: uuid.UUID,
+    ) -> AsyncIterator[ExecutorEvent]:
+        if conversation_id is None or run_id is None:
+            return
+        async with get_session_factory()() as session:
+            rows = list(
+                await session.scalars(
+                    sa.select(CanonicalEvent)
+                    .where(
+                        CanonicalEvent.tenant_id == tenant_id,
+                        CanonicalEvent.conversation_id == conversation_id,
+                        CanonicalEvent.run_id == run_id,
+                        CanonicalEvent.submission_id == submission_id,
+                        CanonicalEvent.stream_type.is_not(None),
+                        CanonicalEvent.is_deleted.is_(False),
+                    )
+                    .order_by(CanonicalEvent.seq)
+                )
+            )
+        for row in rows:
+            yield _executor_event(row)
 
     async def _tail_events(
         self,

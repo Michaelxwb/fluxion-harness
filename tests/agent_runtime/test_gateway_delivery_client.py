@@ -16,6 +16,7 @@ import httpx
 import pytest
 from muad_agent_runtime.infrastructure.gateway_delivery_client import (
     DELIVERIES_PATH,
+    DeliveryNotSentError,
     DeliveryUnavailableError,
     GatewayDeliveryClient,
 )
@@ -86,6 +87,21 @@ async def test_transport_error_is_a_failure_not_a_success() -> None:
 
     with pytest.raises(DeliveryUnavailableError):
         await _client(handler).deliver(_request())
+
+
+async def test_gateway_timeout_cannot_be_retried_as_not_sent() -> None:
+    client = _client(
+        lambda _request: httpx.Response(504, json={"code": "IM_DELIVERY_OUTCOME_UNKNOWN"})
+    )
+
+    try:
+        with pytest.raises(DeliveryUnavailableError) as exc:
+            await client.deliver(_request())
+    finally:
+        await client.aclose()
+
+    assert str(exc.value) == "IM_DELIVERY_OUTCOME_UNKNOWN"
+    assert not isinstance(exc.value, DeliveryNotSentError)
 
 
 async def test_malformed_success_payload_is_a_failure() -> None:

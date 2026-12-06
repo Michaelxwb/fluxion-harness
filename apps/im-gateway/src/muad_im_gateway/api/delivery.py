@@ -345,7 +345,7 @@ async def _deliver_via_stream(
         logger.warning("delivery_stream_result_timeout delivery_key=%s", body.delivery_key)
         await _release(held, body.delivery_key)
         _count_delivery("failed")
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+        raise AppError(ErrorCode.IM_DELIVERY_OUTCOME_UNKNOWN)
     outcome, reason = _stream_outcome(result)
     artifact = verified.message.artifact
     if outcome is None and reason:

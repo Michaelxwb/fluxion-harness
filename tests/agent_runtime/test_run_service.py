@@ -863,3 +863,45 @@ def test_no_progress_maps_to_run_no_progress() -> None:
     from muad_agent_runtime.application.run_service import RunnerNoProgress, _error_code_for
 
     assert _error_code_for(RunnerNoProgress("identical failures")) == "RUN_NO_PROGRESS"
+
+
+async def test_repeated_preview_text_is_replaced_with_a_short_prompt(
+    tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> None:
+    """工具已发布的预览被模型逐字复述时，最终正文收成一句确认提示。"""
+    from muad_agent_runtime.application.activity_messages import activity_messages
+
+    run_id = await _insert_run(tenant, status="RUNNING")
+    activity = activity_messages("zh-CN")
+    preview_text = (
+        activity.fixed("schedule_draft_preview_title")
+        + "\n\n执行内容：该做周复盘了（每周四晚上 21:00）。"
+    )
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run_id,
+            event_type="ASSISTANT_MESSAGE",
+            stream_type="message.completed",
+            payload={"text": preview_text, "draft_id": str(uuid.uuid4())},
+        )
+        await session.commit()
+
+    async with get_session_factory()() as session:
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        replaced = await service._drop_repeated_preview(run, preview_text)
+        untouched = await service._drop_repeated_preview(run, preview_text + "\n补充一句")
+
+    assert replaced == activity.fixed("schedule_draft_preview_sent")
+    assert untouched.endswith("补充一句")

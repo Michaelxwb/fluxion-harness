@@ -65,6 +65,7 @@ def _preview(**overrides: Any) -> dict[str, Any]:
         "what": "生成昨日日报",
         "when": "CRON 0 9 * * * (Asia/Shanghai)",
         "first_fire_at": "2026-11-19T01:00:00Z",
+        "timezone": "Asia/Shanghai",
         "delivery": "NONE",
         "tools_allow": [],
         "budget_source": "NONE",
@@ -89,6 +90,17 @@ def test_preview_round_trips_dispatch_check() -> None:
     assert preview.dispatch_check.rendered["argv"] == ["--company-id", "22921947"]
     dumped = preview.model_dump(mode="json")
     assert set(dumped["dispatch_check"]) == set(DISPATCH_FIELDS)
+
+
+def test_preview_carries_the_display_timezone() -> None:
+    preview = SchedulePreview.model_validate(_preview())
+
+    assert preview.timezone == "Asia/Shanghai"
+    missing = {k: v for k, v in _preview().items() if k != "timezone"}
+    with pytest.raises(ValidationError):
+        SchedulePreview.model_validate(missing)
+    with pytest.raises(ValidationError):
+        SchedulePreview.model_validate(_preview(timezone="Mars/Olympus"))
 
 
 def test_dispatch_check_model_round_trips() -> None:

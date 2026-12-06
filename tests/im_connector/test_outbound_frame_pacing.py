@@ -184,6 +184,47 @@ async def test_terminal_is_never_merged_and_carries_the_full_text() -> None:
     assert replies.finished == ["m-1"]
 
 
+async def test_body_frames_keep_the_latest_status_line_until_terminal() -> None:
+    """正文帧也带上状态行：否则「正在回复」随正文出现就消失，只剩最后一片状态。"""
+    now = [100.0]
+    executor, channel, _ = _executor(now)
+
+    await executor.execute(
+        _command(DeliveryKind.DELTA, payload={"status": True}, text="🔵 思考中 · 已执行 00:00")
+    )
+    now[0] += 2.0
+    await executor.execute(_command(DeliveryKind.DELTA, text="正文"))
+    assert channel.frames[-1] == ("🔵 思考中 · 已执行 00:00\n\n正文", False)
+
+    terminal = await executor.execute(
+        _command(DeliveryKind.TERMINAL, text="正文", delivery_key="run:x:terminal")
+    )
+    assert terminal.status is CommandStatus.DELIVERED
+    assert channel.frames[-1] == ("正文", True), "终态是完整替换，不能把状态行留在回答里"
+
+
+async def test_coalesced_status_still_updates_the_next_body_frame() -> None:
+    """被合并的状态帧也要更新缓存：下一帧正文带最新计时，而不是冻结在旧值。"""
+    now = [100.0]
+    executor, channel, _ = _executor(now)
+
+    await executor.execute(
+        _command(DeliveryKind.DELTA, payload={"status": True}, text="🔵 思考中 · 已执行 00:00")
+    )
+    now[0] += 1.0
+    await executor.execute(_command(DeliveryKind.DELTA, text="正文"))
+    now[0] += 0.5
+    await executor.execute(
+        _command(DeliveryKind.DELTA, payload={"status": True}, text="🔵 思考中 · 已执行 00:01")
+    )
+    now[0] += 0.5
+    await executor.execute(_command(DeliveryKind.DELTA, text="续"))
+    assert channel.frames[-1] == (
+        "🔵 思考中 · 已执行 00:01\n\n正文续",
+        False,
+    )
+
+
 async def test_different_messages_do_not_share_the_budget() -> None:
     now = [100.0]
     executor, channel, _ = _executor(now)

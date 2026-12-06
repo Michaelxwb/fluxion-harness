@@ -344,10 +344,16 @@ function initialRunState(target: RunSubscriptionTarget): ActiveRunState {
 /** 同一 Run 再次被观察：只刷新更权威的事实，绝不把已收敛的终态降级回活跃。 */
 function refreshRunFacts(run: ActiveRunState, target: RunSubscriptionTarget): void {
   if (target.submissionId !== null) run.submissionId = target.submissionId;
-  if (!isTerminalRunStatus(run.status) && target.status !== run.status) run.status = target.status;
-  // 已从流里应用过事件 ⇒ 阶段以流为权威：重新观察时带回来的详情快照可能是受理瞬间抓的旧值
-  // （受理回执 WAITING_RUNTIME），覆盖会把「正在执行/正在调工具」打回「排队」。
+  // 已从流里应用过事件 ⇒ 状态与阶段都以流为权威：重新观察时带回来的受理回执/详情快照
+  // 可能是旧值，覆盖会把「等待输入」打回「执行中」（主按钮随之从发送变回停止）、
+  // 或把「正在执行」打回「排队」。终态仍允许由快照收敛（流可能停在终态之前）。
   // 新 Run（lastAppliedSeq 仍为 0，例如重开会话）没有流事实，才取目标快照。
+  if (
+    target.status !== run.status &&
+    (run.lastAppliedSeq === 0 || isTerminalRunStatus(target.status))
+  ) {
+    run.status = target.status;
+  }
   if (run.lastAppliedSeq === 0 && target.executionStatus !== null) {
     run.executionStatus = target.executionStatus;
   }

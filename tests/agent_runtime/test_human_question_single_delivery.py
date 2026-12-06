@@ -12,6 +12,7 @@ from muad_agent_runtime.application.message_delivery import (
     MESSAGE_KIND_HUMAN_QUESTION,
     MessageDeliveryPayload,
     enqueue_message_delivery,
+    run_message_key,
     run_waiting_message_key,
 )
 from muad_agent_runtime.application.message_delivery_pump import (
@@ -220,6 +221,63 @@ async def test_closed_or_expired_question_is_not_sent(async_tool_database) -> No
         interrupt = await session.get(RunInterrupt, interrupt_id)
         assert interrupt is not None
         interrupt.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    assert await pump._human_question_open(intent) is False
+
+
+async def test_clarify_prompt_payload_finds_the_same_waiting_interrupt(
+    async_tool_database,
+) -> None:
+    """指引消息一行一提示，同时按冻结的中断身份复核它仍在等待。"""
+    factory = async_sessionmaker(async_tool_database, expire_on_commit=False)
+    _context, run, _ = await _seed(factory)
+    interrupt_id = uuid.uuid4()
+    async with factory.begin() as session:
+        session.add(
+            RunInterrupt(
+                id=interrupt_id,
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                conversation_id=run.conversation_id,
+                interrupt_type="MEMORY_CONFIRMATION",
+                prompt_text="确认记忆",
+                options_json=[],
+                status="WAITING",
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+        row = await session.get(RunRecord, run.id)
+        assert row is not None
+        row.status = "WAITING_INPUT"
+        row.deadline_at = datetime.now(UTC) + timedelta(minutes=5)
+
+    pump = MessageDeliveryPump(lambda: factory, None, None, _policy())  # type: ignore[arg-type]
+    prompt_id = uuid.uuid4()
+    intent = MessageDeliveryIntent(
+        delivery_id=uuid.uuid4(),
+        tenant_id=run.tenant_id,
+        message_key=run_message_key(run.id, prompt_id),
+        target_key="wecom:test",
+        kind=MESSAGE_KIND_HUMAN_QUESTION,
+        owner_type="RUN",
+        owner_id=run.id,
+        route=ROUTE,
+        payload=MessageDeliveryPayload(
+            text="请回复确认或拒绝", interrupt_id=str(interrupt_id)
+        ),
+        attempt=0,
+        message_id="inbound-1",
+        agent_id=run.agent_id,
+        platform_user_id=run.user_id,
+    )
+    assert await pump._human_question_open(intent) is True
+    assert run_message_key(run.id, prompt_id) != run_waiting_message_key(
+        run.id, interrupt_id
+    )
+
+    async with factory.begin() as session:
+        interrupt = await session.get(RunInterrupt, interrupt_id)
+        assert interrupt is not None
+        interrupt.status = "RESOLVED"
     assert await pump._human_question_open(intent) is False
 
 

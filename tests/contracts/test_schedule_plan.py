@@ -116,6 +116,7 @@ class TestPreviewAuthoringFacts:
             "what": "开会",
             "when": "CRON 0 9 * * * (Asia/Shanghai)",
             "first_fire_at": datetime.now(UTC) + timedelta(hours=1),
+            "timezone": "Asia/Shanghai",
             "delivery": "NONE",
             "tools_allow": [],
             "budget_source": "NONE",
@@ -146,6 +147,7 @@ class TestPreviewAuthoringFacts:
                         "what": "开会",
                         "when": "CRON",
                         "first_fire_at": datetime.now(UTC),
+                        "timezone": "Asia/Shanghai",
                         "delivery": "NONE",
                         "confidence": value,
                     }

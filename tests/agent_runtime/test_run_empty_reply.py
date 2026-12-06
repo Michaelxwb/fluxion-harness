@@ -7,8 +7,10 @@ import pytest
 from muad_agent_core.agent import RunnerEmptyReply
 from muad_agent_core.tools import ToolCompleted, not_applicable_outcome
 from muad_agent_runtime.application import run_service
+from muad_agent_runtime.application.activity_messages import activity_messages
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
+from muad_agent_runtime.application.draft_authorization import DraftActionResolution
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
     ExecutorEvent,
@@ -29,10 +31,15 @@ from tests.async_tool_continuations import running_source
 
 
 async def _stream_empty_outcome(
-    async_tool_database, monkeypatch, fake_resolve, *, receipt_text: str = ""
+    async_tool_database, monkeypatch, fake_resolve, *, receipt_text: str = "", blocked: bool = False
 ):
     factory, context, _, run, identity = await running_source(async_tool_database)
     monkeypatch.setattr(run_service, "get_session_factory", lambda: factory)
+    if blocked:
+        async def resolve_blocked(*args, **kwargs):
+            return DraftActionResolution(preview_blocked=True)
+
+        monkeypatch.setattr(run_service, "resolve_draft_action", resolve_blocked)
 
     class EmptyReplyExecutor:
         """绕开 Runner 直接给出 COMPLETED + 空正文：模拟 resume 等旁路。"""
@@ -48,6 +55,7 @@ async def _stream_empty_outcome(
             )
 
     async def executor_factory(request):
+        assert not blocked, "a refused Draft confirmation must not reach the model"
         return EmptyReplyExecutor()
 
     supervisor = ExecutionSupervisor()
@@ -89,6 +97,18 @@ async def _stream_empty_outcome(
         ]
     await supervisor.close()
     return factory, run, events
+
+
+async def test_blocked_draft_uses_a_durable_reply_without_building_an_executor(
+    async_tool_database, monkeypatch, fake_resolve
+) -> None:
+    _, _, events = await _stream_empty_outcome(
+        async_tool_database, monkeypatch, fake_resolve, blocked=True
+    )
+    assert events[-1].type == "run.completed"
+    assert events[-1].data["final_text"] == activity_messages("zh-CN").fixed(
+        "schedule_draft_preview_blocked"
+    )
 
 
 async def _never_cancelled() -> bool:

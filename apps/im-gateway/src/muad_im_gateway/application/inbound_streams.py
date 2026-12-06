@@ -339,6 +339,7 @@ def _envelope(event: InboundEvent, adapter: ChannelAdapter) -> ChannelEnvelope:
         external_user_id=event.external_user_id,
         external_conversation_id=event.external_conversation_id,
         message_id=event.external_message_id,
+        received_at=event.received_at,
         text=event.text,
         attachments=list(event.attachments),
         attachment_failures=list(event.attachment_failures),

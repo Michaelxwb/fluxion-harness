@@ -112,8 +112,9 @@ sequenceDiagram
 - 预览正文由 Runtime 从 Draft 卡片 DTO 渲染（做什么/何时/首次触发/结果去哪看/依赖/预算/UPDATE 差异），不再由 `DraftCard` 渲染。
 - 预览消息的 canonical payload 额外带 `draft_id`、`draft_hash`、`expires_at`；历史投影只暴露 `text`，公开 `message.completed` 不带 draft 元数据。
 - 当前 Run 的 `input_text` 是确认词时只启用 `confirm_schedule_draft`；是拒绝词时只启用 `reject_schedule_draft`。工具不接受模型自报 draft id。
-- 工具只处理**上一轮 Run 已展示**的预览：预览事件的 `run_id` 必须不同于当前 Run。轮次之间可以隔着一次记忆确认（S-12），因此不设“上一条用户消息”下界；出站渠道（企微）还要求该预览的 `message_delivery` 已有成功回执，否则不启用工具并给模型“预览未送达”的系统提示——用户看不到的预览不能被他的“确认”消费。
+- 工具只处理**上一轮 Run 已展示**的预览：预览事件的 `run_id` 必须不同于当前 Run。轮次之间可以隔着一次记忆确认（S-12），因此不设“上一条用户消息”下界；出站渠道要求最新预览在受信入口收到该用户消息前已确认送达同一目标。若另一条预览的发送与其重叠、晚到或结果未明，无法证明用户最后看到的是最新预览。Runtime 直接给出原会话重建预览的提示，不调用模型或 Worker。
 - 工具取**会话内最近一条**带 `draft_id` 的预览消息；不向更早的 Draft 回退。多个 Draft 时“最近一条”是唯一可操作对象，旧 Draft 到期作废。
+- Gateway 等待 Connector 回执超时只说明送达结果未知，命令仍可能迟到。Runtime 保留该投递待核实；发生在用户回复前、送达结果仍未知的同目标预览会阻止确认或拒绝，即使它更早超时。重建后仍无法确认时提示联系管理员检查投递。
 - 工具先 `GET /internal/schedule-drafts/{id}` 核验 owner/agent/status/expiry，再 `POST .../confirm` 或 `POST .../reject`；`confirmation_surface=入站通道`、`ref=当前用户消息 id`，重放幂等。
 - **拒绝立即失效**：`reject` 把 Draft 置为 `REJECTED`，之后“确认”不会命中它；旧 Draft 不再可操作。
 - 拒绝后用户再回复“确认”：没有待确认 Draft，模型按对话上下文重新生成 Draft 并展示新预览；新预览属于当前 Run，不能在同一轮被确认，用户需在下一轮再次回复“确认”。
@@ -228,7 +229,7 @@ do not ask the same question again]
 |------|------|
 | 用户消息是确认词，无活跃 Run，最近预览属于上一轮 Run、PENDING 且已送达当前渠道 | 工具确认；Worker 返回创建/更新回执 |
 | 用户消息是拒绝词，无活跃 Run，最近预览属于上一轮 Run、PENDING 且已送达当前渠道 | 工具拒绝；Worker 置 `REJECTED`，立即失效 |
-| 出站渠道最近预览无成功送达回执 | 不启用工具；模型告知用户预览未送达，可重新生成或在 WebChat 查看后再确认 |
+| 出站渠道最近预览在消息入站前无成功回执，或送达顺序不能确定 | Runtime 提示在同一会话重新生成预览并在看到后回复；不执行确认/拒绝 |
 | 最近预览已 CONFIRMED/REJECTED/EXPIRED | 工具返回显式结果；不回退到更早 Draft |
 | 拒绝后用户再回复“确认” | 无待确认 Draft；模型按上下文重新生成预览，下一轮再确认 |
 | 当前 Run 内刚创建的预览 | 工具拒绝（预览 `run_id` 与当前 Run 相同），禁止自确认 |

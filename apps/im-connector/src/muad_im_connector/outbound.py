@@ -195,6 +195,8 @@ class CommandExecutor:
         self._replies = replies
         self._owner_id = owner_id
         self._buffers: dict[str, list[str]] = {}
+        #: 每条流最近一次状态行：正文帧也要带上它，否则「正在回复」行会随正文帧消失。
+        self._statuses: dict[str, str] = {}
         self._frame_min_interval_sec = frame_min_interval_sec
         self._clock = clock
         self._last_frame_at: dict[tuple[str, str, str], float] = {}
@@ -372,12 +374,14 @@ class CommandExecutor:
             return self._result(
                 command, CommandStatus.ACCEPTED, detail="stream already finished", epoch=lease.epoch
             )
+        key = self._buffer_key(command)
+        body = "".join(self._buffers.get(key, ()))
+        # 状态被节拍合并时也要更新缓存：下一帧正文会带上最新的状态行。
+        self._statuses[key] = command.text
         if not self._paced(command, force=bool(command.payload.get("priority"))):
             return self._result(
                 command, CommandStatus.DELIVERED, detail="status coalesced", epoch=lease.epoch
             )
-        key = self._buffer_key(command)
-        body = "".join(self._buffers.get(key, ()))
         try:
             await self._adapter.send_status(
                 route, reply_ref, command.stream_id or key, command.text, body
@@ -461,12 +465,14 @@ class CommandExecutor:
                 return self._result(
                     command, CommandStatus.DELIVERED, detail="delta coalesced", epoch=lease.epoch
                 )
+            body = "".join(self._buffers[key])
+            status = self._statuses.get(key, "")
             try:
                 await self._adapter.send_reply_stream(
                     route,
                     reply_ref,
                     command.stream_id or key,
-                    "".join(self._buffers[key]),
+                    f"{status}\n\n{body}" if status else body,
                     finish=False,
                 )
                 return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
@@ -515,6 +521,7 @@ class CommandExecutor:
                 command, CommandStatus.DELIVERED, detail="stream already finished", epoch=lease.epoch
             )
         key = self._buffer_key(command)
+        self._statuses.pop(key, None)
         buffered = "".join(self._buffers.pop(key, []))
         # 持久投递链的终态是**完整替换**（不能把 final_text 追加到已流出的增量后面，
         # 否则正文会重复）；空正文时用已流出的增量收尾。Gateway 自己的收尾命令仍沿用

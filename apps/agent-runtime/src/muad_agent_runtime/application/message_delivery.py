@@ -125,6 +125,8 @@ class MessageDeliveryPayload:
     attachments: tuple[AttachmentRef, ...] = field(default_factory=tuple)
     status: str = ""
     error_code: str | None = None
+    #: 等待提示所属的中断：投递前据此复核中断仍在等待（普通消息为空）。
+    interrupt_id: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.text) > MAX_DELIVERY_TEXT_CHARS:
@@ -145,6 +147,8 @@ class MessageDeliveryPayload:
             payload["status"] = self.status
         if self.error_code:
             payload["error_code"] = self.error_code
+        if self.interrupt_id:
+            payload["interrupt_id"] = self.interrupt_id
         return ensure_strict_json(payload)
 
     @classmethod
@@ -157,6 +161,9 @@ class MessageDeliveryPayload:
             error_code = value.get("error_code")
             if error_code is not None and not isinstance(error_code, str):
                 raise ValueError("error_code must be a string")
+            interrupt_id = value.get("interrupt_id")
+            if interrupt_id is not None and not isinstance(interrupt_id, str):
+                raise ValueError("interrupt_id must be a string")
             raw_attachments = value.get("attachments") or []
             if not isinstance(raw_attachments, list):
                 raise ValueError("attachments must be a list")
@@ -171,6 +178,7 @@ class MessageDeliveryPayload:
                 attachments=attachments,
                 status=status,
                 error_code=error_code,
+                interrupt_id=interrupt_id,
             )
         except ValueError as exc:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc

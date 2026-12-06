@@ -154,6 +154,7 @@ async def seed_draft(
             "what": "发周报",
             "when": f"CRON {payload['recurrence']['cron']} ({TZ})",
             "first_fire_at": (now + timedelta(hours=1)).isoformat(),
+            "timezone": TZ,
             "delivery": "NONE",
             "tools_allow": [],
             "budget_source": "NONE",

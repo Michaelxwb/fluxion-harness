@@ -977,6 +977,8 @@ const obs = {};
   // 同一 Run 被重复观察时，详情可能是选取会话那一刻的旧投影：它不得擦掉流里的完成消息。
   controller.watch(targetOf(CONVERSATION_1, RUN_A, 'RUNNING', null));
   obs.completedAfterStaleDetail = controller.snapshot().run.completedMessages.length;
+  // 旧详情也不能把「等待输入」降级回「执行中」：主按钮据此在发送/停止之间切换。
+  obs.statusAfterStaleDetail = controller.snapshot().run.status;
   obs.completed = {
     count: controller.snapshot().run.completedMessages.length,
     text: controller.snapshot().run.completedMessages[0].text,
@@ -1442,6 +1444,9 @@ def test_b282_streaming_projection_carries_persistent_phases_and_completed_messa
     }, "完成消息是普通消息：进入列表、不进入流式正文"
     assert events["completedAfterStaleDetail"] == 1, (
         "同一 Run 重复观察不得用旧详情擦掉流里已落地的完成消息"
+    )
+    assert events["statusAfterStaleDetail"] == "WAITING_INPUT", (
+        "同一 Run 重复观察不得用旧详情把等待输入降级回执行中"
     )
     waiting_input = events["phaseWaitingInput"]
     assert waiting_input["phase"] == "waiting-input"

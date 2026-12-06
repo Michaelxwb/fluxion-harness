@@ -110,6 +110,7 @@ async def seed_draft(
             "what": "开会",
             "when": f"CRON 0 8 * * * ({TZ})",
             "first_fire_at": (now + timedelta(hours=1)).isoformat(),
+            "timezone": TZ,
             "delivery": "NONE",
             "tools_allow": [],
             "budget_source": "NONE",

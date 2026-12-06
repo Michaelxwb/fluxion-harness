@@ -1155,6 +1155,7 @@ class InboundPipeline:
             channel=channel_context_of(envelope, resolved),
             message=MessageInput(
                 id=envelope.message_id,
+                received_at=envelope.received_at,
                 type="attachment" if collected.refs else "text",
                 text=envelope.text,
                 attachments=list(collected.refs),

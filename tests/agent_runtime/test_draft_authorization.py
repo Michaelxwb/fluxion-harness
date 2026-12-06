@@ -8,18 +8,22 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.draft_authorization import (
     DraftActionResolution,
+    draft_action_hint,
     resolve_draft_action,
 )
 from muad_agent_runtime.application.message_delivery import run_message_key
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.models.runtime import (
+    CanonicalEvent,
     MessageDelivery,
+    MessageDeliveryAttempt,
     RunRecord,
     RunSubmission,
 )
@@ -29,6 +33,20 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from tests.async_tool_submissions import seed_submission
 
 pytestmark = pytest.mark.integration
+INGRESS = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def test_draft_action_hint_names_the_bound_tool() -> None:
+    """绑定后模型必须先执行工具；提示里不得留出“凭对话印象回答”的空间。"""
+    confirm = draft_action_hint("CONFIRM")
+    reject = draft_action_hint("REJECT")
+
+    assert "confirm_schedule_draft" in confirm
+    assert "reject_schedule_draft" not in confirm
+    assert "reject_schedule_draft" in reject
+    assert "confirm_schedule_draft" not in reject
+    for hint in (confirm, reject):
+        assert "不要凭对话印象回答" in hint
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +70,7 @@ async def _seed(
     second_preview: bool = False,
     persisted_text: str = "确认",
     persisted_message_id: str = "msg-current",
+    received_at: datetime | None = INGRESS,
 ) -> _Seeded:
     factory = async_sessionmaker(engine, expire_on_commit=False)
     _context, _skill, run = await seed_submission(factory)
@@ -65,7 +84,10 @@ async def _seed(
             conversation_id=run.conversation_id,
             run_id=run.id,
             event_type="USER_MESSAGE",
-            payload={"message_id": message_id, "text": text},
+            payload={
+                "message_id": message_id, "text": text,
+                **({"received_at": received_at.isoformat()} if received_at is not None else {}),
+            },
         )
 
     preview_run_id = uuid.uuid4()
@@ -136,6 +158,7 @@ async def _resolve_resolution(
     message_id: str = "msg-current",
     submission_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
+    channel: str | None = None,
     route: DeliveryRouteInput | None = None,
 ) -> DraftActionResolution:
     return await resolve_draft_action(
@@ -146,6 +169,7 @@ async def _resolve_resolution(
         submission_id=seeded.submission_id if submission_id is None else submission_id,
         input_text=text,
         input_message_id=message_id,
+        channel=route.channel if route is not None else channel,
         route=route,
     )
 
@@ -269,10 +293,17 @@ async def test_missing_submission_fails_closed(async_tool_database) -> None:
     assert await _resolve(seeded, submission_id=uuid.uuid4()) is None
 
 
-async def test_non_confirm_text_is_not_an_action(async_tool_database) -> None:
-    seeded = await _seed(async_tool_database)
+async def test_non_confirm_text_does_not_open_a_database_session() -> None:
+    def no_session():
+        pytest.fail("ordinary messages must not query Drafts")
 
-    assert await _resolve(seeded, text="你好") is None
+    resolution = await resolve_draft_action(
+        no_session, tenant_id="tenant", conversation_id=uuid.uuid4(), run_id=uuid.uuid4(),
+        submission_id=uuid.uuid4(), input_text="你好", input_message_id="msg-current",
+        channel="WECOM", route=None,
+    )
+
+    assert resolution.authorization is None
 
 
 WECOM_ROUTE = DeliveryRouteInput(
@@ -281,24 +312,44 @@ WECOM_ROUTE = DeliveryRouteInput(
 
 
 async def _seed_delivery(
-    seeded: _Seeded, *, status: str, route: DeliveryRouteInput = WECOM_ROUTE
+    seeded: _Seeded,
+    *,
+    status: str,
+    route: DeliveryRouteInput = WECOM_ROUTE,
+    started_at: datetime = INGRESS - timedelta(seconds=5),
+    finished_at: datetime = INGRESS - timedelta(seconds=3),
+    preview_key: tuple[uuid.UUID, uuid.UUID] | None = None,
+    delivered: bool = True,
 ) -> None:
+    run_id, source = preview_key or (seeded.preview_run_id, seeded.preview_source_event_id)
+    success = status in {"DELIVERED", "DEGRADED"}
     async with seeded.factory.begin() as session:
-        session.add(
-            MessageDelivery(
-                tenant_id=seeded.run.tenant_id,
-                owner_type="RUN",
-                owner_id=seeded.preview_run_id,
-                message_key=run_message_key(
-                    seeded.preview_run_id, seeded.preview_source_event_id
-                ),
-                kind="ASSISTANT",
-                target_key=delivery_target_key(route),
-                route_json=route.model_dump(mode="json"),
-                payload_json={"text": "草稿预览"},
-                status=status,
-            )
+        row = MessageDelivery(
+            tenant_id=seeded.run.tenant_id,
+            owner_type="RUN",
+            owner_id=run_id,
+            message_key=run_message_key(run_id, source),
+            kind="ASSISTANT",
+            target_key=delivery_target_key(route),
+            route_json=route.model_dump(mode="json"),
+            payload_json={"text": "草稿预览"},
+            status=status,
+            attempt_count=int(status != "PENDING"),
+            delivered_at=finished_at if success else None,
         )
+        session.add(row)
+        if status != "PENDING":
+            await session.flush()
+            session.add(MessageDeliveryAttempt(
+                tenant_id=row.tenant_id,
+                delivery_id=row.id,
+                attempt_no=1,
+                lease_epoch=1,
+                status=status,
+                started_at=started_at,
+                finished_at=None if status == "DELIVERING" else finished_at,
+                result_json={"delivered": delivered},
+            ))
 
 
 async def test_webchat_confirmation_needs_no_delivery_receipt(async_tool_database) -> None:
@@ -313,7 +364,7 @@ async def test_outbound_preview_without_a_receipt_is_not_authorized(async_tool_d
     resolution = await _resolve_resolution(seeded, route=WECOM_ROUTE)
 
     assert resolution.authorization is None
-    assert resolution.preview_undelivered is True
+    assert resolution.preview_blocked is True
 
 
 @pytest.mark.parametrize("status", ["PENDING", "DELIVERING", "UNKNOWN", "FAILED"])
@@ -326,7 +377,7 @@ async def test_outbound_preview_requires_a_successful_receipt(
     resolution = await _resolve_resolution(seeded, route=WECOM_ROUTE)
 
     assert resolution.authorization is None
-    assert resolution.preview_undelivered is True
+    assert resolution.preview_blocked is True
 
 
 @pytest.mark.parametrize("status", ["DELIVERED", "DEGRADED"])
@@ -340,7 +391,7 @@ async def test_outbound_preview_with_a_successful_receipt_is_authorized(
 
     assert resolution.authorization is not None
     assert resolution.authorization.draft_id == seeded.draft_id
-    assert resolution.preview_undelivered is False
+    assert resolution.preview_blocked is False
 
 
 async def test_receipt_on_another_target_does_not_count(async_tool_database) -> None:
@@ -353,7 +404,79 @@ async def test_receipt_on_another_target_does_not_count(async_tool_database) -> 
     resolution = await _resolve_resolution(seeded, route=WECOM_ROUTE)
 
     assert resolution.authorization is None
-    assert resolution.preview_undelivered is True
+    assert resolution.preview_blocked is True
+
+
+async def test_receipt_after_ingress_cannot_authorize_an_existing_reply(async_tool_database) -> None:
+    seeded = await _seed(async_tool_database)
+    await _seed_delivery(seeded, status="DELIVERED", finished_at=INGRESS + timedelta(seconds=1))
+
+    assert (await _resolve_resolution(seeded, route=WECOM_ROUTE)).preview_blocked
+
+
+async def test_outbound_confirmation_needs_trusted_ingress_time(async_tool_database) -> None:
+    seeded = await _seed(async_tool_database, received_at=None)
+    await _seed_delivery(seeded, status="DELIVERED")
+
+    assert (await _resolve_resolution(seeded, route=WECOM_ROUTE)).preview_blocked
+
+
+async def test_outbound_confirmation_needs_a_route(async_tool_database) -> None:
+    seeded = await _seed(async_tool_database)
+
+    assert (await _resolve_resolution(seeded, channel="WECOM")).preview_blocked
+
+
+async def test_degraded_without_delivery_does_not_authorize(async_tool_database) -> None:
+    seeded = await _seed(async_tool_database)
+    await _seed_delivery(seeded, status="DEGRADED", delivered=False)
+
+    assert (await _resolve_resolution(seeded, route=WECOM_ROUTE)).preview_blocked
+
+
+@pytest.mark.parametrize(
+    ("older_status", "start_offset", "finish_offset", "authorized"),
+    [
+        ("DELIVERED", -3, -2, True),
+        ("DELIVERED", -3, 1, False),
+        ("DELIVERED", -3, 0, False),
+        ("DELIVERING", -3, 0, False),
+        ("UNKNOWN", -3, 0, False),
+        ("UNKNOWN", -3, -2, False),  # A timeout cannot prove it was sent before the new preview.
+        ("DELIVERED", 6, 7, True),  # Started after the user replied.
+    ],
+)
+async def test_outbound_preview_only_authorized_when_certain_it_appeared_last(
+    async_tool_database, older_status: str, start_offset: int, finish_offset: int,
+    authorized: bool,
+) -> None:
+    seeded = await _seed(async_tool_database, second_preview=True)
+    new_run_id, new_source = uuid.uuid4(), uuid.uuid4()
+    async with seeded.factory.begin() as session:
+        latest = await session.scalar(
+            sa.select(CanonicalEvent).where(
+                CanonicalEvent.conversation_id == seeded.run.conversation_id,
+                CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+            ).order_by(CanonicalEvent.seq.desc()).limit(1)
+        )
+        latest.source_event_id = new_source
+        latest.run_id = new_run_id
+        latest.payload_json = {**latest.payload_json, "draft_id": str(uuid.uuid4())}
+        latest_draft_id = uuid.UUID(latest.payload_json["draft_id"])
+    started_at = INGRESS - timedelta(seconds=5)
+    await _seed_delivery(
+        seeded, status=older_status, started_at=started_at + timedelta(seconds=start_offset),
+        finished_at=started_at + timedelta(seconds=finish_offset),
+    )
+    await _seed_delivery(seeded, status="DELIVERED", preview_key=(new_run_id, new_source))
+
+    resolution = await _resolve_resolution(seeded, route=WECOM_ROUTE)
+
+    if authorized:
+        assert resolution.authorization is not None
+        assert resolution.authorization.draft_id == latest_draft_id
+    else:
+        assert resolution.preview_blocked and resolution.authorization is None
 
 
 async def _append_run(
@@ -364,8 +487,6 @@ async def _append_run(
     resumed: bool,
 ) -> tuple[uuid.UUID, uuid.UUID]:
     """同一个会话里再起一条 Run（第二条“确认”走新建 Run，而不是续跑）。"""
-    from datetime import UTC, datetime, timedelta
-
     run_id, submission_id = uuid.uuid4(), uuid.uuid4()
     async with seeded.factory.begin() as session:
         run = seeded.run

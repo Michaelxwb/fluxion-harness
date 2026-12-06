@@ -604,7 +604,7 @@ WebChat 卡片从实时事件和详情恢复同一待答投影；普通提问的
 
 ## TASK-010: 第三轮 review 修复：回执恢复、上传归属、终态唤醒与 Skill 准入
 
-- **Status**: in-progress
+- **Status**: done
 - **Depends**: TASK-009
 - **Scenarios**: E-04, E-05, B-02, S-05
 - **Spec-Refs**: api/harness-api, im/harness-im, artifact/harness-skill, persistence/harness-data, test/harness-test, worker/harness-worker
@@ -677,3 +677,7 @@ WebChat 卡片从实时事件和详情恢复同一待答投影；普通提问的
 - 尚未执行
 - 2026-12-05T12:00:16.586Z FAIL commands=0/1 executed=1 deduped=0 elapsed=213920ms tests=c4f984df7f55 head=bbb59caa3f6d dirty=1 tests-changed
   - review-3 FAIL exit=1
+- 2026-12-05T12:55:50.873Z FAIL commands=0/1 executed=1 deduped=0 elapsed=227440ms tests=c4f984df7f55 head=1376adc5132f dirty=0 tests-changed
+  - review-3 FAIL exit=1
+- 2026-12-05T12:59:58.015Z PASS commands=1/1 executed=1 deduped=0 elapsed=222554ms tests=c4f984df7f55 head=1376adc5132f dirty=0 tests-changed
+  - review-3 PASS exit=0

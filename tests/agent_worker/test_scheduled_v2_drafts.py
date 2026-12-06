@@ -362,6 +362,7 @@ async def test_create_draft_is_pending_with_a_preview_and_no_side_effects(
     assert data["preview"]["mode"] == "REMINDER"
     assert data["preview"]["what"] == "开会"
     assert data["preview"]["when"] == f"CRON 0 8 * * * ({TZ})"
+    assert data["preview"]["timezone"] == TZ
     assert data["preview"]["delivery"] == "NONE"
     assert datetime.fromisoformat(data["preview"]["first_fire_at"]) > datetime.now(UTC)
     assert materials.calls[0][0] == tenant.tenant_id

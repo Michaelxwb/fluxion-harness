@@ -412,6 +412,8 @@ obs.joinReplay = {
     markdown: parseMessageBlocks('## 标题\n\n- 一\n- 二\n\n1. A\n2. B\n\n> 引用\n\n| A | B |\n| --- | --- |\n| 1 | 2 |'),
     inline: parseInlineTokens('**粗** *斜* ~~删~~ [x](https://e.com)'),
     taskKey: parseInlineTokens(`任务 ${TASK_KEY} 结束`),
+    // 通配 cron 的 `* * *` 不能被当成斜体；整行必须是一段普通文本（S-07/S-15 的预览）。
+    cron: parseInlineTokens('执行计划：CRON 0 12 * * * (Asia/Shanghai)'),
     blank: parseMessageBlocks(''),
     sizes: [0, -5, 512, 2048, 1572864].map(formatAttachmentSize)
   };
@@ -1355,6 +1357,9 @@ def test_b280_text_stays_text_and_links_need_safe_protocols(message_logic: dict[
         {"kind": "code", "value": "task." + "a" * 32},
         {"kind": "text", "value": " 结束"},
     ], "任务 key 自动使用行内代码样式，不混在正文里"
+    assert observed["cron"] == [
+        {"kind": "text", "value": "执行计划：CRON 0 12 * * * (Asia/Shanghai)"},
+    ], "cron 通配符是普通文本，不能被解析成斜体标记"
     assert observed["blank"] == [], "空文本不产出任何块"
     assert observed["sizes"] == ["0 B", "0 B", "512 B", "2.0 KB", "1.5 MB"], "附件大小按字节展示"
 

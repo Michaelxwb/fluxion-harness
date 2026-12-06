@@ -197,7 +197,7 @@ async def _seed_run(
                         "INSERT INTO runtime.run_interrupt "
                         "(tenant_id, run_id, conversation_id, interrupt_type, prompt_text, "
                         "options_json, status) "
-                        "VALUES (:t, :r, :c, 'CONFIRM', 'continue?', '[]'::jsonb, 'WAITING')"
+                        "VALUES (:t, :r, :c, 'HUMAN_INPUT', 'continue?', '[]'::jsonb, 'WAITING')"
                     ),
                     {"t": stack.tenant_id, "r": run_id, "c": conversation_id},
                 )

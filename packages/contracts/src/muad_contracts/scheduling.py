@@ -480,6 +480,8 @@ class SchedulePreview(ContractModel):
     what: str = Field(min_length=1)
     when: str = Field(min_length=1)
     first_fire_at: AwareDatetime
+    #: `first_fire_at` 展示所用的 IANA 时区（与调度时区一致，用户看到的是本地墙钟）。
+    timezone: str = Field(min_length=1, max_length=64)
     delivery: DeliveryIntent
     #: PUSH 的安全目标标签（不暴露内部 route id）；NONE 为 null。
     push_target_label: str | None = Field(default=None, max_length=320)
@@ -496,6 +498,15 @@ class SchedulePreview(ContractModel):
     diff: list[ScheduleDiffEntry] = Field(default_factory=list)
     #: 调度预检事实；预检失败不会落 Draft，因此成功卡片只会看到 PASSED。
     dispatch_check: ScheduleDispatchCheck | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("timezone must be a known IANA zone") from exc
+        return value
 
 
 class ScheduleDraftResponse(ContractModel):

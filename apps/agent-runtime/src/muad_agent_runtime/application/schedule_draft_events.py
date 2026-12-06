@@ -19,6 +19,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput, delivery_target_key
 from muad_contracts.scheduling import SchedulePreview
@@ -83,8 +84,10 @@ def _short(value: Any, *, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _format_moment(value: datetime) -> str:
-    return value.strftime("%Y-%m-%d %H:%M %Z")
+def _format_moment(value: datetime, timezone_name: str) -> str:
+    """按调度时区展示墙钟时间；时区名与 `when` 行一致，避免 UTC 误读。"""
+    local = value.astimezone(ZoneInfo(timezone_name))
+    return f"{local.strftime('%Y-%m-%d %H:%M')} ({timezone_name})"
 
 
 def _delivery_text(card: ScheduleDraftPreview, locale: str) -> str:
@@ -121,7 +124,8 @@ def render_schedule_draft_preview(
         activity.fixed("schedule_draft_what", value=preview.what),
         activity.fixed("schedule_draft_when", value=preview.when),
         activity.fixed(
-            "schedule_draft_first_fire", value=_format_moment(preview.first_fire_at)
+            "schedule_draft_first_fire",
+            value=_format_moment(preview.first_fire_at, preview.timezone),
         ),
         activity.fixed("schedule_draft_delivery", value=_delivery_text(card, locale)),
     ]

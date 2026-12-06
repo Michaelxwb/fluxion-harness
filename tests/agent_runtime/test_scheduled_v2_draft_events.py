@@ -123,6 +123,7 @@ def _card(**overrides: object) -> ScheduleDraftPreview:
                 "what": "开周会",
                 "when": "CRON 0 9 * * * (Asia/Shanghai)",
                 "first_fire_at": "2026-11-16T01:00:00+00:00",
+                "timezone": "Asia/Shanghai",
                 "delivery": "NONE",
                 "tools_allow": [],
                 "budget_source": "NONE",
@@ -196,6 +197,8 @@ async def test_draft_preview_is_a_persisted_assistant_message(
     assert "开周会" in text
     assert "CRON 0 9 * * *" in text
     assert "首次触发" in text
+    # 01:00Z 是上海 09:00；展示必须落在调度时区的墙钟上，而不是 UTC。
+    assert "2026-11-16 09:00 (Asia/Shanghai)" in text
     assert "回复「确认」" in text
     # 内部确认元数据只留在 canonical 载荷里，公开投影只取正文。
     assert row.payload_json["draft_id"] == str(card.draft_id)

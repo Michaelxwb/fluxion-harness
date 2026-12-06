@@ -276,6 +276,14 @@ class MessageDelivery(StandardColumnsMixin, Base):
         sa.Index(
             "ix_message_delivery_owner", "tenant_id", "owner_type", "owner_id"
         ),
+        sa.Index(
+            "ix_message_delivery_assistant_target_time",
+            "tenant_id", "target_key", "delivered_at",
+            postgresql_where=sa.text(
+                "is_deleted IS FALSE AND kind = 'ASSISTANT' AND "
+                "(delivered_at IS NOT NULL OR status IN ('DELIVERING','UNKNOWN'))"
+            ),
+        ),
         sa.CheckConstraint("owner_type IN ('RUN','TASK')", name="owner_type"),
         sa.CheckConstraint(
             "kind IN ('TERMINAL','ARTIFACT','HUMAN_QUESTION','TASK_RESULT','ASSISTANT')", name="kind"

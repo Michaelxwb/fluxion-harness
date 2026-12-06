@@ -155,7 +155,7 @@
 - **Status**: done
 - **Depends**: TASK-002
 - **Source**: human-input-text-unification.backend.design.md#32-记忆确认, human-input-text-unification.prd.md#FEAT-03
-- **Scenarios**: S-05, S-06, S-12, E-02
+- **Scenarios**: S-03, S-05, S-06, S-12, E-02, E-05
 - **Spec-Refs**: memory/harness-memory, im/harness-im, test/harness-test
 - **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/checkpoint.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_confirmation_resume.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_confirmation.py, apps/agent-runtime/src/muad_agent_runtime/application/channel_notifications.py, apps/agent-runtime/src/muad_agent_runtime/application/webchat_history.py, .code-flow/specs/im/harness-im.md, tests/agent_runtime/test_memory_confirmation_stream_type.py, tests/agent_runtime/test_memory_redesign_confirmation.py, tests/agent_runtime/test_memory_redesign_resume.py
 - **E2E**:
@@ -224,9 +224,9 @@
 - **Status**: done
 - **Depends**: TASK-003
 - **Source**: human-input-text-unification.backend.design.md#33-定时任务-draft, human-input-text-unification.backend.design.md#43-runtime--worker, human-input-text-unification.prd.md#FEAT-04
-- **Scenarios**: S-07, S-08, S-09, S-11, S-15, E-03, E-04, E-05
+- **Scenarios**: S-03, S-07, S-08, S-09, S-11, S-12, S-15, E-03, E-04, E-05, E-07, E-08, E-09
 - **Spec-Refs**: worker/harness-worker, api/harness-api, im/harness-im, test/harness-test
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/task_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py, apps/agent-runtime/src/muad_agent_runtime/application/task_client.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py, apps/agent-worker/src/muad_agent_worker/api/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, packages/contracts/src/muad_contracts/scheduling.py, tests/agent_runtime/test_scheduled_v2_draft_events.py, tests/agent_runtime/test_scheduled_v2_intent_tools.py, tests/agent_runtime/test_scheduled_v2_runtime_adapter.py, tests/agent_runtime/test_run_empty_reply.py, tests/agent_worker/test_scheduled_v2_drafts.py, tests/agent_worker/test_scheduled_v2_confirm.py, config/api-messages.yaml
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/draft_authorization.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, apps/im-connector/src/muad_im_connector/channels/wecom/sdk_port.py, apps/im-connector/src/muad_im_connector/runtime.py, apps/im-gateway/src/muad_im_gateway/application/inbound.py, apps/im-gateway/src/muad_im_gateway/application/inbound_streams.py, packages/contracts/src/muad_contracts/channel.py, packages/contracts/src/muad_contracts/runtime.py, migrations/versions/0066_message_delivery_assistant_target_time.py, apps/agent-runtime/src/muad_agent_runtime/application/task_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py, apps/agent-runtime/src/muad_agent_runtime/application/task_client.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py, apps/agent-worker/src/muad_agent_worker/api/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, packages/contracts/src/muad_contracts/scheduling.py, tests/agent_runtime/test_draft_authorization.py, tests/gateway/test_scheduled_v2_wecom_flow.py, tests/im_connector/test_runtime_inbound.py, tests/agent_runtime/test_scheduled_v2_draft_events.py, tests/agent_runtime/test_scheduled_v2_intent_tools.py, tests/agent_runtime/test_scheduled_v2_runtime_adapter.py, tests/agent_runtime/test_run_empty_reply.py, tests/agent_worker/test_scheduled_v2_drafts.py, tests/agent_worker/test_scheduled_v2_confirm.py, tests/agent_runtime/test_runner_executor.py, tests/migrations/test_message_delivery_assistant_kind.py, apps/im-gateway/src/muad_im_gateway/api/delivery.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/gateway_delivery_client.py, packages/api-kit/src/muad_api/error_codes.py, tests/gateway/test_delivery_stream.py, tests/agent_runtime/test_gateway_delivery_client.py, config/api-messages.yaml
 - **E2E**:
 - **Skip-Tests**: false
 - **Skip-Reason**:
@@ -237,7 +237,13 @@
 [
   {
     "id": "draft-text-confirm",
-    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_scheduled_v2_draft_events.py", "tests/agent_runtime/test_scheduled_v2_intent_tools.py", "tests/agent_runtime/test_scheduled_v2_runtime_adapter.py", "tests/agent_runtime/test_run_empty_reply.py", "tests/agent_worker/test_scheduled_v2_drafts.py", "tests/agent_worker/test_scheduled_v2_confirm.py"],
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/agent_runtime/test_draft_authorization.py", "tests/gateway/test_scheduled_v2_wecom_flow.py", "tests/im_connector/test_runtime_inbound.py", "tests/agent_runtime/test_scheduled_v2_draft_events.py", "tests/agent_runtime/test_scheduled_v2_intent_tools.py", "tests/agent_runtime/test_scheduled_v2_runtime_adapter.py", "tests/agent_runtime/test_run_empty_reply.py", "tests/agent_worker/test_scheduled_v2_drafts.py", "tests/agent_worker/test_scheduled_v2_confirm.py", "tests/agent_runtime/test_runner_executor.py", "tests/architecture/test_channel_neutrality.py", "tests/test_configuration_inventory.py", "tests/gateway/test_delivery_stream.py", "tests/agent_runtime/test_gateway_delivery_client.py"],
+    "timeout": 420,
+    "parallel": true
+  },
+  {
+    "id": "draft-preview-migration",
+    "argv": ["uv", "run", "python", "-m", "pytest", "-q", "tests/migrations/test_message_delivery_assistant_kind.py"],
     "timeout": 420,
     "parallel": true
   }
@@ -251,7 +257,7 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
 - 预览：Runtime 从 Draft DTO 渲染正文（做什么、何时、首次触发、结果去哪看、依赖、预算、UPDATE 差异）写 `ASSISTANT_MESSAGE` + `message.completed`；canonical payload 额外保存 `draft_id`/`draft_hash`/`expires_at`，公开投影只取 `text`；不再写 `schedule.draft.ready`，回执不再暴露 `confirm_command`。
 - 工具：新增 `confirm_schedule_draft()` 与 `reject_schedule_draft()`，只在当前用户消息是确认词/拒绝词时分别启用；工具不接受模型自报 draft id。
 - 门禁：取会话内最近一条带 `draft_id` 的预览消息，且预览事件的 `run_id` 必须不同于当前 Run（禁止同轮自确认）；不回退到更早 Draft。门禁不满足时工具不可用，按普通对话处理。
-- 查询复用会话 canonical history 的 `(conversation_id, seq)` 索引反向扫描，遇到第一条带 `draft_id` 的预览即停；不新增表/索引，也不轮询。
+- 会话预览以原有索引反向定位。出站确认复用受信入口时间、投递回执与发送尝试；同一目标的竞争预览按送达时间和无回执状态分别查索引，只复核候选的发送尝试，不轮询。普通消息不查 Draft。
 - 调用：`task_client` 新增 `get/confirm/reject_schedule_draft`；确认前读 owner/agent/status/expiry，再以当前用户消息 id 作 `confirmation_ref` 调 Worker，重放幂等。
 - Worker 新增 `POST /internal/schedule-drafts/{draft_id}/reject`：按 owner/agent 核属，仅 `PENDING` 且未过期可拒绝，置 `REJECTED`；同一 `confirmation_ref` 重放首次结果；不创建/修改 Schedule。
 - 拒绝立即失效；之后“确认”命中不到旧 Draft，模型按上下文重新生成预览（新预览属于当前 Run，需下一轮再确认）。
@@ -266,6 +272,7 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
 - [x] 拒绝后再“确认”走重新生成预览路径，不确认旧 Draft、不直接创建
 - [x] 最近预览已确认/已拒绝/已过期或无待确认时返回显式结果且不回退
 - [x] 最终正文为空时补回执消息
+- [x] 出站消息入站后才收到回执、或存在可能乱序的预览时，拒绝绑定并在原会话直接提示，不调用模型或 Worker
 - [x] 声明测试通过
 
 ### Spec Delta
@@ -276,8 +283,8 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
     "id": "DELTA-001",
     "op": "add",
     "target": "worker/harness-worker",
-    "rule": "Draft 的确认/拒绝是用户动作，只能由真实用户消息的确认来源驱动（`confirmation_surface` + `ref=用户消息 id`），模型或同轮创建不能自确认；只处理会话内最近一条、且属于上一轮 Run 的已展示预览，不回退到更早 Draft。拒绝立即把 `PENDING` Draft 置 `REJECTED`，不创建/修改 Schedule；同一确认来源重放返回首次结果。拒绝后再“确认”时没有待确认 Draft，必须重新生成预览并再次请求确认。",
-    "evidence": "后端设计 §3.3/§4.3/§6.2，PRD FEAT-04/NFR-IDEM-01，场景 S-09/S-15/E-03"
+    "rule": "Draft 的确认/拒绝是用户动作，只能由真实用户消息的确认来源驱动（`confirmation_surface` + `ref=用户消息 id`），模型或同轮创建不能自确认；只处理会话内最近一条、且属于上一轮 Run 的已展示预览，不回退到更早 Draft。出站入口须能证明最新预览在用户动作到达前已送达同一目标，且其他预览没有歧义地抢占最后展示位置。✅ 回执早于动作、较早预览的送达早于最新预览的发送。❌ 用执行期间才写入的回执授权旧消息，把等待回执超时当成发送结束，或在乱序/顺序不明时回退。拒绝立即把 `PENDING` Draft 置 `REJECTED`，不创建/修改 Schedule；同一确认来源重放返回首次结果。拒绝后再“确认”时没有待确认 Draft，必须重新生成预览并再次请求确认。",
+    "evidence": "后端设计 §3.3/§4.3/§6.2，PRD FEAT-04/NFR-IDEM-01，场景 S-09/S-15/E-03/E-07/E-08/E-09"
   }
 ]
 ```
@@ -286,12 +293,28 @@ Draft 预览成为普通助手消息；用户回复 `确认`/`拒绝` 由后续 
 
 - [2026-12-05] created
 - [2026-12-05T13:50:39.338Z] started tests=cc1047ddf030
+- [2026-12-05T18:03:32.618Z] reopen: Review follow-up: fence outbound Draft confirmation by ingress time and delivery order
+- [2026-12-05T18:11:10.376Z] reopen: Verify and bound the competing preview lookup using the PostgreSQL route and receipt time index
+- [2026-12-05T18:15:40.623Z] reopen: Do not use the Gateway timeout as an upper bound for an unresolved preview send
 
 ### Verification
 
 - 尚未执行
 - 2026-12-05T13:51:29.621Z PASS commands=1/1 executed=1 deduped=0 elapsed=48762ms tests=cc1047ddf030 head=a43255e5b7a1 dirty=1
   - draft-text-confirm PASS exit=0
+- 2026-12-05T18:08:00.366Z PASS commands=1/1 executed=1 deduped=0 elapsed=59999ms tests=6335b23365c3 head=5458f4d44f41 dirty=1 tests-changed
+  - draft-text-confirm PASS exit=0
+- 2026-12-05T18:13:16.556Z FAIL commands=0/1 executed=1 deduped=0 elapsed=28555ms tests=0c765068d09f head=5458f4d44f41 dirty=1 tests-changed
+  - draft-text-confirm FAIL exit=1
+- 2026-12-05T18:13:57.152Z FAIL commands=0/2 executed=2 deduped=0 elapsed=755ms tests=f72da399dace head=5458f4d44f41 dirty=1 tests-changed
+  - draft-text-confirm FAIL exit=4
+  - draft-preview-migration CANCELLED exit=143
+- 2026-12-05T18:15:17.795Z PASS commands=2/2 executed=2 deduped=0 elapsed=72489ms tests=f72da399dace head=5458f4d44f41 dirty=1 tests-changed
+  - draft-text-confirm PASS exit=0
+  - draft-preview-migration PASS exit=0
+- 2026-12-05T18:18:11.197Z PASS commands=2/2 executed=2 deduped=0 elapsed=78143ms tests=13f898bbf62d head=5458f4d44f41 dirty=1 tests-changed
+  - draft-text-confirm PASS exit=0
+  - draft-preview-migration PASS exit=0
 ## TASK-005: Console 完成消息渲染与等待输入发送
 
 - **Status**: done
@@ -445,7 +468,7 @@ Console 把完成消息当普通消息追加，等待输入时输入框直接发
 - **Status**: done
 - **Depends**: TASK-006
 - **Source**: human-input-text-unification.backend.design.md#8-测试设计, human-input-text-unification.frontend.design.md#8-测试设计, human-input-text-unification.prd.md#FEAT-06, human-input-text-unification.prd.md#FEAT-07
-- **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, S-08, S-09, S-10, S-11, S-12, S-13, S-14, S-15, S-16, E-01, E-02, E-03, E-04, E-05, E-06, B-01, B-02, B-03, B-04
+- **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, S-08, S-09, S-10, S-11, S-12, S-13, S-14, S-15, S-16, E-01, E-02, E-03, E-04, E-05, E-06, E-07, E-08, E-09, B-01, B-02, B-03, B-04
 - **Spec-Refs**: api/harness-api, im/harness-im, memory/harness-memory, worker/harness-worker, frontend/harness-frontend, test/harness-test, arch/harness-arch
 - **Paths**: tests/agent_runtime/test_capacity_webchat_runtime_wiring.py, tests/gateway/test_capacity_webchat_gateway_wiring.py, tests/frontend/test_capacity_webchat_frontend_wiring.py, tests/architecture/test_channel_neutrality.py, tests/test_configuration_inventory.py
 - **E2E**:

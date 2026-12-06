@@ -656,12 +656,25 @@ const obs = {};
   await auth.restore();
   await config.load({ signal: auth.identitySignal() });
   await drivePage({ auth, config, bootstrap, selection });
+  const beforeNote = requests.length;
+  bootstrap.noteConversation(CONVERSATION_A);
+  const appliedAfterNote = bootstrap.snapshot().appliedSelection;
   obs.newConversation = {
     view: viewOf({ auth, config, bootstrap }),
     bootstrap: bootstrapOf(bootstrap.snapshot()),
     order: requestLog(start),
     conversationGets: countGets(start, '/conversations/'),
-    sse: sseFetches.length
+    sse: sseFetches.length,
+    note: {
+      applied: appliedAfterNote,
+      neededAfterNote: chatPageResolutionNeeded({
+        auth: auth.snapshot(),
+        config: config.snapshot(),
+        bootstrap: bootstrap.snapshot(),
+        selection: parseChatRoute(undefined, '?conversation=' + CONVERSATION_A)
+      }),
+      requestsAfterNote: requests.length - beforeNote
+    }
   };
 }
 
@@ -1383,6 +1396,14 @@ def test_b277_missing_conversation_id_shows_the_new_conversation_state(
     assert view["kind"] == "workspace"
     assert view["conversationId"] is None and view["conversation"] is None, "新对话必须是空态"
     assert observed["sse"] == 0
+    note = observed["note"]
+    assert note["applied"] == {
+        "entryId": None,
+        "conversationParam": CONVERSATION_A,
+        "conversationId": CONVERSATION_A,
+    }, "已选会话要记为已应用选择（入口保持 URL 原样），URL 补参不触发重解析"
+    assert note["neededAfterNote"] is False, "URL 补上已选会话后不得再次解析"
+    assert note["requestsAfterNote"] == 0, "补 URL 参数不产生任何请求"
 
 
 def test_b277_entry_selection_never_guesses_between_authorized_entries(

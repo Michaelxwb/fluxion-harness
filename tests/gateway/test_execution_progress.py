@@ -65,6 +65,16 @@ def test_b401_real_elapsed_and_parallel_tools():
     assert not state.active
 
 
+def test_progress_stays_visible_while_the_answer_streams():
+    """正文开始后状态仍按节拍刷新：企微的「正在回复」动画靠未收尾的流帧维持。"""
+    state = ExecutionProgress(clock=lambda: 0.0)
+    state.apply(SseEvent("run.created", {}))
+    state.apply(SseEvent("model.started", {}))
+    state.apply(SseEvent("message.delta", {"delta": "答案"}))
+    assert state.visible
+    assert state.phase == ProgressPhase.THINKING
+
+
 async def test_b401_ticks_do_not_cancel_slow_event_or_leak_reader():
     closed = asyncio.Event()
 

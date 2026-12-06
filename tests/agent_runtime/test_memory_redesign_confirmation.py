@@ -11,6 +11,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     MemoryCommandReceipt,
     MemoryScope,
+    MessageDelivery,
     RunInterrupt,
     RunRecord,
     RunSubmission,
@@ -373,25 +374,66 @@ async def test_local_b15_reject_consumes_only_memory_interrupt_and_resumes_witho
 
 
 @pytest.mark.parametrize("text", ["确认 2", "yes", "不要确认 {id}", "确认 {id} 吗", '{"action":"CONFIRM"}'])
-async def test_local_b15_invalid_input_keeps_waiting_and_writes_nothing(
+async def test_local_b15_invalid_input_keeps_waiting_and_answers_in_chat(
     async_tool_database, monkeypatch, text
 ):
+    """E-02：动词无效不是协议错误；用户原话被受理，等待态不变，只回一条指引消息。"""
     async with confirmation_stack(async_tool_database, monkeypatch) as stack:
-        before = len(await rows(stack, CanonicalEvent)), len(await rows(stack, RunSubmission))
-        with pytest.raises(AppError) as exc:
-            await stack.submit(text.format(id=stack.proposal_id) if "{id}" in text else text)
-        assert exc.value.code == ErrorCode.MEMORY_CONFIRMATION_INVALID
+        # 企微等有持久出站能力的入口：指引必须作为等待提示投递，收尾发起提交的回复流。
+        async with stack.factory.begin() as session:
+            run_row = await session.get(RunRecord, stack.run.id)
+            run_row.channel_json = {
+                "type": "WECOM",
+                "entry_id": str(uuid4()),
+                "bot_id": "fixture",
+                "external_user_id": "external",
+                "external_conversation_id": "conversation",
+            }
+        answer = text.format(id=stack.proposal_id) if "{id}" in text else text
+        message_id = uuid4().hex
+        events = await stack.submit(answer, message_id=message_id)
+
         assert (await rows(stack, RunRecord))[0].status == "WAITING_INPUT"
         assert (await rows(stack, RunInterrupt))[0].status == "WAITING"
-        events, submissions = before
-        assert events == len(await rows(stack, CanonicalEvent))
-        after = await rows(stack, RunSubmission)
-        rejected = [row for row in after if row.status == SUBMISSION_REJECTED]
-        assert len(after) == submissions + 1
-        assert [row.terminal_result_json["code"] for row in rejected] == [
-            ErrorCode.MEMORY_CONFIRMATION_INVALID.value
-        ]
         assert stack.captured == [] and await rows(stack, UserMemory) == []
+        assert await rows(stack, MemoryCommandReceipt) == []
+
+        canonical = sorted(await rows(stack, CanonicalEvent), key=lambda event: event.seq)
+        user_messages = [
+            event
+            for event in canonical
+            if event.event_type == "USER_MESSAGE" and event.payload_json["text"] == answer
+        ]
+        assert len(user_messages) == 1, "无效动词也是一条真实的用户消息，必须留在历史里"
+        replies = [
+            event
+            for event in canonical
+            if event.event_type == "ASSISTANT_MESSAGE"
+            and event.stream_type == "message.completed"
+            and "没有识别到确认或拒绝" in event.payload_json["text"]
+        ]
+        assert len(replies) == 1
+        assert events[-1].type == "message.completed"
+        assert events[-1].data["text"] == replies[0].payload_json["text"]
+
+        submission = (await rows(stack, RunSubmission))[0]
+        assert submission.status != SUBMISSION_REJECTED
+
+        deliveries = await rows(stack, MessageDelivery)
+        assert len(deliveries) == 1
+        delivery = deliveries[0]
+        assert delivery.kind == "HUMAN_QUESTION", "指引是等待提示：投递泵据此收尾回复流"
+        assert delivery.message_id == message_id, "必须绑定发起本次提交的入站消息"
+        key_parts = delivery.message_key.split(":")
+        assert key_parts[:2] == ["run", str(stack.run.id)]
+        assert key_parts[2] == "message"
+        assert key_parts[-1] == str(replies[0].source_event_id), (
+            "一次提示一行：投递键就是这条回复消息的稳定身份"
+        )
+        assert delivery.payload_json["interrupt_id"] == str(stack.proposal_id), (
+            "投递前按冻结的中断身份复核它仍在等待"
+        )
+        assert delivery.status == "PENDING"
 
 
 @pytest.mark.parametrize("stale", ["expiry", "version", "epoch", "hash", "hash_recomputed", "user"])

@@ -1,7 +1,7 @@
 ---
 {
   "description": "任务、调度与投递",
-  "next_rule": 10
+  "next_rule": 12
 }
 ---
 
@@ -28,6 +28,10 @@
 - [RULE-008] Agentic 恢复必须按 assistant 声明逐个 call 对账，覆盖 declared-only、prepared-partial、prepared-only、operation pending/without-child、denied-before-prepared、sync-unknown；不得把声明窗口当首次执行，不得从原始 assistant 参数重放。
 
 - [RULE-009] Worker 的 execute(target=skill) 必须通过 SkillExecutionRouter 映射 SnapshotSkill.key + tool → 冻结 allowlist/schema/retry_safety；只有说明的 Skill 返回 SKILL_NOT_EXECUTABLE；结果映射 typed ToolResult，ASYNC 子 Task 冻结所选工具 retry_safety。
+
+- [RULE-010] 聊天触发的 ASYNC SKILL 只在运行中异常决策时保留 Human 交互；参数问题必须在触发前由 invocation_contract preflight 拦截。任务详情向聊天暴露最小 pending_human（interaction_id、question、input_schema、deadline_at）；聊天回答通过 answer_task 复用既有 respond CAS/幂等，恢复同一个 Execution，不新建 Task。IM 入口不得投递完整后台问题，只保留任务中心或短提醒。
+
+- [RULE-011] Draft 的确认/拒绝是用户动作，只能由真实用户消息的确认来源驱动（`confirmation_surface` + `ref=用户消息 id`），模型或同轮创建不能自确认；只处理会话内最近一条、且属于上一轮 Run 的已展示预览，不回退到更早 Draft。出站入口须能证明最新预览在用户动作到达前已送达同一目标，且其他预览没有歧义地抢占最后展示位置。✅ 回执早于动作、较早预览的送达早于最新预览的发送。❌ 用执行期间才写入的回执授权旧消息，把等待回执超时当成发送结束，或在乱序/顺序不明时回退。拒绝立即把 `PENDING` Draft 置 `REJECTED`，不创建/修改 Schedule；同一确认来源重放返回首次结果。拒绝后再“确认”时没有待确认 Draft，必须重新生成预览并再次请求确认。
 
 ## Conventions
 
@@ -84,3 +88,7 @@
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-003#DELTA-001","op":"add","rule":"RULE-008","payload_sha256":"d002637124e6bffb2884fd217bffc012b75eb0ab0dc80efd2c9ffc96038deae4","at":"2026-11-28T01:04:28.947Z"}
 
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-009#DELTA-001","op":"add","rule":"RULE-009","payload_sha256":"a54acfe70f961e725c837ba8cbcce57e783930efbba7866959de80c9e47d6182","at":"2026-11-28T01:04:28.948Z"}
+
+- {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-006#DELTA-001","op":"add","rule":"RULE-010","payload_sha256":"07a303825b3c55adbc8b26b2f184e300fd6d3f12013162e5e53fc02acf72c444","at":"2026-12-05T13:09:14.716Z"}
+
+- {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-004#DELTA-001","op":"add","rule":"RULE-011","payload_sha256":"2da8229a8ec737da1741ce83c298a90374430bf25925fe25bd122a3a656f39f4","at":"2026-12-06T05:54:12.483Z"}

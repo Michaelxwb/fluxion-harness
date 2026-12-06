@@ -829,6 +829,38 @@ const obs = {};
   };
 }
 
+// ---- 9) 业务拒绝（记忆确认无效）：退回可编辑输入，下一次发送换新消息号 ----------------------------
+{
+  const h = await makeController();
+  h.view.conversationId = CONVERSATION_1;
+  h.controller.setText('行');
+  const start = requests.length;
+  script = [{ status: 400, body: { code: 'MEMORY_CONFIRMATION_INVALID', msg: '记忆确认无效' } }];
+  const rejected = await h.controller.send();
+  const rejectedView = {
+    phase: rejected.phase,
+    errorCode: rejected.errorCode,
+    outcomeUnknown: rejected.outcomeUnknown,
+    attempt: rejected.attempt,
+    text: rejected.text,
+    attachments: rejected.attachments.length
+  };
+  h.controller.setText('确认');
+  script = [{ status: 202, data: ACCEPTED }];
+  const resent = await h.controller.send();
+  const described = await describeRequests(requests.slice(start));
+  obs.rejected = {
+    rejected: rejectedView,
+    messageIds: [...h.messageIds],
+    submits: described.filter(isSubmit).map((entry) => entry.body),
+    resent: {
+      phase: resent.phase,
+      accepted: resent.accepted === null ? null : resent.accepted.run_id,
+      text: resent.text
+    }
+  };
+}
+
 {
   const pasted = { name: 'pasted.png', size: 3, type: 'image/png' };
   obs.paste = {
@@ -1614,6 +1646,29 @@ def test_b281_upload_failure_retries_the_same_attempt(composer_logic: dict[str, 
 
 
 # --------------------------------------------------------------------------- 真实组件渲染
+
+
+def test_b281_rejected_message_returns_to_editable_input_with_a_new_identity(
+    composer_logic: dict[str, Any],
+) -> None:
+    """业务拒绝（记忆确认无效）不是"可重试的发送失败"：输入退回可编辑，重发用新消息号。"""
+    observed = composer_logic["rejected"]
+    rejected = observed["rejected"]
+    assert rejected["phase"] == "IDLE", "业务拒绝不进入 FAILED/重试态"
+    assert rejected["errorCode"] is None, "不显示通用'发送失败'文案（服务端文案走全局提示）"
+    assert rejected["outcomeUnknown"] is False
+    assert rejected["attempt"] is None, "原尝试已丢弃，不保留可重放身份"
+    assert rejected["text"] == "行", "输入保留，用户可改成合法动词再发"
+
+    submits = observed["submits"]
+    assert len(submits) == 2
+    assert submits[0]["text"] == "行"
+    assert submits[1]["text"] == "确认"
+    assert submits[0]["message_id"] != submits[1]["message_id"], (
+        "拒绝后的重发是新消息，不重放被拒的消息号"
+    )
+    assert observed["resent"]["phase"] == "IDLE" and observed["resent"]["accepted"] is not None
+    assert len(observed["messageIds"]) == 2
 
 
 def test_b281_clipboard_files_are_extracted_from_items_or_files(

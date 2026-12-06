@@ -653,6 +653,12 @@ codes:
       zh-CN: Bot 账号不存在或已禁用
       en-US: The bot account does not exist or is disabled
 
+  IM_DELIVERY_OUTCOME_UNKNOWN:
+    http_status: 504
+    messages:
+      zh-CN: 等待投递回执超时，送达状态未知
+      en-US: The delivery receipt timed out and the delivery status is unknown
+
   # 出站产物交付（attachment-round-trip TASK-006）。文案由**模型转达给用户**，
   # 所以要说清"东西没送到"以及"能不能重试"，不能只给一个冷冰冰的码。
   ARTIFACT_DELIVERY_UNAVAILABLE:
@@ -1199,6 +1205,9 @@ activity_messages:
     schedule_draft_diff_context:
       zh-CN: 上下文
       en-US: context
+    schedule_draft_preview_sent:
+      zh-CN: "定时任务预览已发送，请在当前会话回复「确认」创建，或回复「拒绝」放弃。"
+      en-US: 'The schedule preview has been sent. Reply "确认" here to create it, or "拒绝" to discard it.'
     schedule_draft_preview_footer:
       zh-CN: "回复「确认」使其生效；回复「拒绝」放弃，之后可以重新生成预览。"
       en-US: 'Reply "确认" to apply it, or "拒绝" to discard it; you can ask for a new preview later.'
@@ -1215,8 +1224,8 @@ activity_messages:
       zh-CN: 这个定时任务预览已经确认过了，不能再次操作。
       en-US: This draft was already confirmed and cannot be used again.
     schedule_draft_state_rejected:
-      zh-CN: 这个定时任务预览已经被拒绝，不能再次操作。
-      en-US: This draft was rejected and cannot be used again.
+      zh-CN: "这个定时任务预览已经被拒绝，不能再次确认。用户这声「确认」表示仍要创建：你必须立即按上文同样的配置调用 draft_schedule 重新生成一条新的预览；工具会自动把预览作为普通消息发给用户，你的回复不要重复预览正文，只请用户再次回复「确认」。不要要求用户重复描述，也不要声称没有待确认对象。"
+      en-US: "This draft was rejected and cannot be confirmed. The user's confirmation means they still want it: immediately call draft_schedule with the same configuration from the conversation to create a fresh preview. The tool publishes the preview to the chat itself, so do not repeat the preview text; just ask the user to confirm again. Do not ask the user to restate the request or claim there is nothing to confirm."
     schedule_draft_state_expired:
       zh-CN: 这个定时任务预览已过期；需要的话我可以重新生成预览。
       en-US: This draft has expired; I can generate a new preview if you want.
@@ -1226,6 +1235,9 @@ activity_messages:
     schedule_draft_stale:
       zh-CN: 这个定时任务预览已经变化，请重新生成预览后再确认。
       en-US: This draft preview has changed; generate a new preview before confirming.
+    schedule_draft_preview_blocked:
+      zh-CN: 无法确认你回复时看到的是哪条定时任务预览。请在本会话重新生成预览，看到后再回复。若仍无法确认，请联系管理员检查投递状态。
+      en-US: I couldn't verify which schedule preview you saw before replying. Generate a new preview in this chat and reply after you see it. If confirmation still fails, ask your administrator to check the delivery status.
     schedule_draft_not_ready:
       zh-CN: 暂时无法执行这个确认或拒绝动作。
       en-US: This confirmation or rejection cannot be performed right now.
@@ -1268,6 +1280,9 @@ activity_messages:
     memory_confirm_footer:
       zh-CN: "请回复「确认」或「拒绝」；发「/stop」可结束本次操作，然后继续提问。"
       en-US: "Reply \"确认\" or \"拒绝\"; send /stop to end this request, then continue chatting."
+    memory_confirmation_clarify:
+      zh-CN: "没有识别到确认或拒绝，这条记忆还在等你回复：请回复「确认」保存，或回复「拒绝」放弃。"
+      en-US: "I didn't recognise a confirmation. The memory candidate is still waiting: reply \"确认\" to save it or \"拒绝\" to discard it."
     memory_confirm_header:
       zh-CN: "待保存记忆，候选编号：{proposal_id}"
       en-US: "Pending memory, candidate id: {proposal_id}"

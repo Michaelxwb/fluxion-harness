@@ -25,6 +25,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -433,6 +434,7 @@ async def test_reminder_draft_has_no_side_effects_and_publishes_one_preview(
     assert result["mode"] == "REMINDER"
     assert result["preview"]["what"] == "开周会"
     assert TZ in result["preview"]["when"]
+    assert result["preview"]["timezone"] == TZ
     assert result["preview"]["delivery"] == "NONE", "WebChat 入口不承诺主动推送"
     assert uuid.UUID(result["draft_id"])
 
@@ -936,7 +938,8 @@ async def test_confirm_applies_the_bound_preview(
 
     assert receipt["status"] == "CONFIRMED"
     assert receipt["schedule_id"]
-    assert receipt["message"]
+    next_fire = datetime.fromisoformat(receipt["next_fire_at"]).astimezone(ZoneInfo(TZ))
+    assert f"{next_fire.strftime('%Y-%m-%d %H:%M')} ({TZ})" in receipt["message"]
     assert await _count("task_schedule", tenant.tenant_id) == 1
     assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "CONFIRMED"
 
@@ -960,6 +963,26 @@ async def test_reject_invalidates_the_bound_preview_immediately(
         tenant, conversation, text="确认", message_id=f"msg-{uuid.uuid4()}", draft=draft
     )
     assert follow_up["status"] == "REJECTED"
+    assert await _count("task_schedule", tenant.tenant_id) == 0
+    # 回执必须把“仍要创建”变成动作：要求模型立即重新生成预览，而不是让用户重述。
+    assert "draft_schedule" in follow_up["message"]
+    assert "不要要求用户重复描述" in follow_up["message"]
+
+
+async def test_rejecting_an_already_rejected_preview_states_the_fact_only(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    draft = await _create_draft(tenant, conversation)
+    await _invoke_action(
+        tenant, conversation, text="拒绝", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+
+    outcome = await _invoke_action(
+        tenant, conversation, text="拒绝", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+
+    assert outcome["status"] == "REJECTED"
+    assert "draft_schedule" not in outcome["message"]
     assert await _count("task_schedule", tenant.tenant_id) == 0
 
 

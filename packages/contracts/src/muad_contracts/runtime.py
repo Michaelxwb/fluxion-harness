@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
 from .channel import AttachmentRef
 from .enums import ChannelName
@@ -44,6 +44,8 @@ class CancelSource(ContractModel):
 
 class MessageInput(ContractModel):
     id: str = Field(min_length=1)
+    # 由受信入口提供；客户端消息接口不接收此字段。
+    received_at: AwareDatetime | None = None
     # 缺省仍为 "text"：既有只发文本的调用方无需改动（向后兼容）
     type: Literal["text", "attachment"] = "text"
     text: str = ""

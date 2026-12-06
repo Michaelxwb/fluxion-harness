@@ -1,4 +1,4 @@
-"""Migration 0065: the ASSISTANT kind survives an upgrade → rollback round trip."""
+"""ASSISTANT deliveries survive upgrades and rollbacks of the kind and lookup index."""
 
 from __future__ import annotations
 
@@ -24,10 +24,10 @@ def test_0065_keeps_the_widened_kind_check_on_downgrade() -> None:
 
 
 @pytest.mark.asyncio
-async def test_0065_upgrade_insert_and_downgrade_preserves_assistant_rows(
+async def test_upgrade_insert_and_downgrade_preserves_assistant_rows(
     datastore_at_revision, tmp_path
 ) -> None:
-    """真实 0064→0065→0064：先插一条 ASSISTANT 投递，降级后记录原样保留。"""
+    """插入 ASSISTANT 投递后建索引，再回滚两个迁移，记录原样保留。"""
     info = datastore_at_revision("0064")
     dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
     ini = tmp_path / "alembic.ini"
@@ -64,6 +64,16 @@ async def test_0065_upgrade_insert_and_downgrade_preserves_assistant_rows(
     finally:
         await conn.close()
 
+    migrate("upgrade", "0066")
+    index_name = "runtime.ix_message_delivery_assistant_target_time"
+    conn = await asyncpg.connect(dsn)
+    try:
+        assert await conn.fetchval(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)", index_name
+        ) is True
+    finally:
+        await conn.close()
+
     migrate("downgrade", "0064")
     conn = await asyncpg.connect(dsn)
     try:
@@ -71,6 +81,7 @@ async def test_0065_upgrade_insert_and_downgrade_preserves_assistant_rows(
             "SELECT kind FROM runtime.message_delivery WHERE tenant_id = $1",
             "tenant-assistant-rollback",
         )
+        assert await conn.fetchval("SELECT to_regclass($1)", index_name) is None
     finally:
         await conn.close()
 

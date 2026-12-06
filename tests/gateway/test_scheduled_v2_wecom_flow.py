@@ -7,14 +7,17 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
-from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
+from fakes import FakeConsoleClient, FakeRuntimeClient, resolved_response
 from muad_api.catalog import MessageCatalog
+from muad_contracts import InboundEvent
 from muad_im_gateway.application import inbound as inbound_module
 from muad_im_gateway.application.inbound import InboundPipeline
+from muad_im_gateway.application.inbound_streams import _envelope
 from muad_im_gateway.application.runtime_client import SseEvent
 from muad_im_gateway.channels.fake import FakeChannelAdapter
 from muad_im_gateway.infrastructure.dedupe import InMemoryDedupeStore
@@ -62,10 +65,16 @@ async def test_confirm_text_is_routed_as_a_normal_run_message(
     adapter = FakeChannelAdapter()
     pipeline = _pipeline(console, runtime, catalog=catalog)
 
-    accepted = await pipeline.handle(adapter, make_envelope(text))
+    received_at = datetime(2026, 1, 1, tzinfo=UTC)
+    event = InboundEvent(
+        event_id=uuid4(), channel="WECOM", tenant_id=TENANT, bot_id="bot-1",
+        external_message_id="msg-1", external_user_id="user-1", text=text, received_at=received_at,
+    )
+    accepted = await pipeline.handle_stream_event(adapter, _envelope(event, adapter))
 
     assert accepted is True
     assert len(runtime.run_requests) == 1
     assert runtime.run_requests[0].message.text == text
+    assert runtime.run_requests[0].message.received_at == received_at
     assert not hasattr(inbound_module, "SCHEDULE_CONFIRM_COMMAND")
     assert not hasattr(inbound_module, "ChatScheduleService")

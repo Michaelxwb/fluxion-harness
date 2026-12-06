@@ -149,7 +149,7 @@ from .attachments.tool_results import (
 from .attachments.tools import AttachmentToolSet
 from .context_compaction import RuntimeContextCompactor, SummaryRunner, make_summary_runner
 from .context_settings import FrozenLearning, PoolExecutionPolicy
-from .draft_authorization import DraftActionAuthorization
+from .draft_authorization import DraftActionAuthorization, draft_action_hint
 from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
@@ -324,8 +324,6 @@ class ExecutorRequest:
     input_message_id: str | None = None
     #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
     draft_action: DraftActionAuthorization | None = None
-    #: 预览未送达时给模型的系统提示：只解释事实，不授予确认权限。
-    draft_notice: str | None = None
     skills: tuple[ResolvedSkill, ...] = ()
     mcp_servers: tuple[ResolvedMcpServer, ...] = ()
     history: tuple[ModelMessage, ...] = ()
@@ -846,17 +844,19 @@ class AgentRunnerExecutor:
             message_id=message_id,
             origin=MessageOrigin.USER_INPUT.value,
         )
-        messages = _with_current_turn(tuple(self._request.history), current)
-        hints = tuple(
-            hint
-            for hint in (self._request.resume_hint, self._request.draft_notice)
-            if hint
-        )
-        if hints:
-            messages = (
-                *(ModelMessage(role=ModelRole.SYSTEM, content=hint) for hint in hints),
-                *messages,
+        hints: list[ModelMessage] = []
+        if self._request.resume_hint:
+            hints.append(ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint))
+        if self._request.draft_action is not None:
+            hints.append(
+                ModelMessage(
+                    role=ModelRole.SYSTEM,
+                    content=draft_action_hint(self._request.draft_action.action),
+                )
             )
+        messages = _with_current_turn(tuple(self._request.history), current)
+        if hints:
+            messages = (*hints, *messages)
         run_input = (
             RunInput(
                 message_id=message_id,

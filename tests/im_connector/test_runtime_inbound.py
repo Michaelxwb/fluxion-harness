@@ -107,10 +107,12 @@ async def test_command_message_publishes_without_a_coroutine_frame() -> None:
 async def test_text_message_is_batched_then_published() -> None:
     runtime, _replies, publisher = _runtime(batch_journal=_MemoryJournal())
 
-    await runtime._publish_inbound(_message("text-1", "你好"))
+    message = _message("text-1", "你好")
+    await runtime._publish_inbound(message)
     await asyncio.sleep(0.05)
 
     assert [event.external_message_id for event in publisher.events] == ["text-1"]
+    assert publisher.events[0].received_at == message.received_at
 
 
 async def test_inbound_loop_keeps_consuming_after_one_bad_message() -> None:
