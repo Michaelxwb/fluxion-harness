@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 export interface PaginationFooterProps {
   page: number;
   pageSize: number;
+  pageSizeOptions?: readonly number[];
   total: number;
   onPageChange(page: number): void;
   onPageSizeChange?(pageSize: number): void;
@@ -29,7 +30,7 @@ export function PaginationFooter(props: PaginationFooterProps) {
               size="small"
               value={props.pageSize}
               style={{ width: 78 }}
-              optionList={PAGE_SIZE_OPTIONS.map((size) => ({ value: size, label: String(size) }))}
+              optionList={(props.pageSizeOptions ?? PAGE_SIZE_OPTIONS).map((size) => ({ value: size, label: String(size) }))}
               onChange={(value) => props.onPageSizeChange?.(Number(value))}
             />
             {t('common.items')}

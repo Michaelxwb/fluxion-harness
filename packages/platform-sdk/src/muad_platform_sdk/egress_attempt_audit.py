@@ -14,6 +14,8 @@ from .shared_redis import MeteringUnavailable, SharedLimitExceeded
 
 logger = get_logger(__name__)
 
+BUSINESS_TRACE_EXTENSION = "muad_business_trace_id"
+
 
 @dataclass(frozen=True, slots=True)
 class EgressAttempt:

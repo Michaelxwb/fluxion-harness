@@ -13,12 +13,13 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from uuid import UUID
 
 import httpx
 from muad_contracts.shared_egress import SharedEgressPolicy, TrustedInvocation
 from muad_logging import get_logger
 
-from .egress_attempt_audit import AttemptAudit, AttemptObserver
+from .egress_attempt_audit import BUSINESS_TRACE_EXTENSION, AttemptAudit, AttemptObserver
 from .shared_redis import MeteringUnavailable, SharedPermit, SharedRedisMeter
 
 logger = get_logger(__name__)
@@ -92,6 +93,9 @@ class SharedHTTPTransport:
             self._observe, origin=origin, method=request.method,
             path=request.url.raw_path.split(b"?", 1)[0].decode("ascii"),
         )
+        trace_id = request.extensions.get(BUSINESS_TRACE_EXTENSION)
+        if isinstance(trace_id, UUID):
+            audit.business_trace_id = trace_id
         error: BaseException | None = None
         permit: SharedPermit | None = None
         response: httpx.Response | None = None

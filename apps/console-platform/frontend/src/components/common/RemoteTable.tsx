@@ -17,6 +17,7 @@ export interface RemoteTableProps<T extends object> {
   loading?: boolean;
   page: number;
   pageSize: number;
+  pageSizeOptions?: readonly number[];
   total: number;
   onPageChange(page: number): void;
   onPageSizeChange?(pageSize: number): void;
@@ -45,6 +46,7 @@ export function RemoteTable<T extends object>(props: RemoteTableProps<T>) {
       <PaginationFooter
         page={props.page}
         pageSize={props.pageSize}
+        pageSizeOptions={props.pageSizeOptions}
         total={props.total}
         onPageChange={props.onPageChange}
         onPageSizeChange={props.onPageSizeChange}

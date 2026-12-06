@@ -8,9 +8,12 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import httpx
+from muad_logging import get_logger
 
+from ..egress_attempt_audit import BUSINESS_TRACE_EXTENSION
 from ..platform_transport import PlatformBudgetScope
 from ..types import (
     PlatformConfig,
@@ -31,6 +34,8 @@ from .mss_config import (
 )
 from .mss_signing import login_authorization
 
+logger = get_logger(__name__)
+
 MAX_RESPONSE = 1024 * 1024
 #: 平台失败原文的展示上限：够定位原因，又不把整页错误灌进工具结果/模型上下文。
 MAX_ERROR_DETAIL_CHARS = 512
@@ -39,11 +44,12 @@ MAX_ERROR_DETAIL_CHARS = 512
 async def send(
     client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str], body: str | None = None,
     *, platform_key: str = "", budget: PlatformBudgetScope | None = None,
+    business_trace_id: uuid.UUID | None = None,
 ) -> httpx.Response:
     if budget is None or budget.controller is None:
-        return await _send(client, method, url, headers, body)
+        return await _send(client, method, url, headers, body, business_trace_id=business_trace_id)
     async with budget.attempt(platform_key, method, url) as lease:
-        response = await _send(client, method, url, headers, body)
+        response = await _send(client, method, url, headers, body, business_trace_id=business_trace_id)
         if lease is not None:
             if response.status_code == 429:
                 lease.outcome = "proxy_rate_limited"
@@ -54,10 +60,12 @@ async def send(
 
 async def _send(
     client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str], body: str | None,
+    *, business_trace_id: uuid.UUID | None,
 ) -> httpx.Response:
     try:
         async with client.stream(
-            method, url, headers=headers, content=body if body is not None else b"", follow_redirects=False
+            method, url, headers=headers, content=body if body is not None else b"", follow_redirects=False,
+            extensions={BUSINESS_TRACE_EXTENSION: business_trace_id} if business_trace_id else None,
         ) as response:
             content = bytearray()
             async for chunk in response.aiter_bytes():
@@ -233,9 +241,19 @@ class MSSAdapter:
         self._transport_factory = transport_factory
 
     async def _send(self, platform: PlatformConfig, client: httpx.AsyncClient, method: str,
-                    url: str, headers: dict[str, str], body: str | None = None) -> httpx.Response:
-        return await send(client, method, url, headers, body,
-                          platform_key=platform.key, budget=self._budget)
+                    url: str, headers: dict[str, str], body: str | None = None, *,
+                    stage: Literal["csrf", "login", "health"]) -> httpx.Response:
+        trace_id = uuid.uuid4()
+        request_headers = {key: value for key, value in headers.items() if key.lower() != "traceid"}
+        request_headers["TraceId"] = str(trace_id)
+        logger.info(
+            "mss_session_request platform=%s stage=%s business_trace_id=%s",
+            platform.key, stage, trace_id,
+        )
+        return await send(
+            client, method, url, request_headers, body,
+            platform_key=platform.key, budget=self._budget, business_trace_id=trace_id,
+        )
 
     def _client(self, config: MSSSettings) -> httpx.AsyncClient:
         context = ssl.create_default_context(cafile=config.ca_bundle or None)
@@ -254,7 +272,8 @@ class MSSAdapter:
             csrf = ""
             if config.csrf_enabled:
                 response = await self._send(
-                    platform, client, "GET", platform_url(platform, config.csrf_endpoint), headers
+                    platform, client, "GET", platform_url(platform, config.csrf_endpoint), headers,
+                    stage="csrf",
                 )
                 _checked(response, secret, extra_values=_response_cookie_values(response))
                 csrf = next(((c.value or "") for c in client.cookies.jar if c.name == "csrf_token"), "")
@@ -275,7 +294,7 @@ class MSSAdapter:
                     url, signing.ak.get_secret_value(), signing.sk.get_secret_value(), int(time.time()), body,
                     branch_tag=config.branch_tag,
                 )
-            response = await self._send(platform, client, "POST", url, headers, body)
+            response = await self._send(platform, client, "POST", url, headers, body, stage="login")
             _checked(
                 response,
                 secret,
@@ -337,7 +356,7 @@ class MSSAdapter:
         try:
             headers = self._headers(platform, session, url)
             async with self._client(config) as client:
-                check(await self._send(platform, client, "GET", url, headers))
+                check(await self._send(platform, client, "GET", url, headers, stage="health"))
             return True
         except PlatformAuthError as exc:
             if exc.code in {

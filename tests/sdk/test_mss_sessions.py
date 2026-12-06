@@ -3,6 +3,7 @@ import json
 import secrets
 import threading
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 import pytest
@@ -50,15 +51,24 @@ async def test_real_login_validate_query_revoke(platform_server, profile):
     server, platform, credential = platform_server
     platform = platform.model_copy(
         update={
-            "adapter_config": {**platform.adapter_config, "branch_tag": profile[0], "csrf_header": profile[1]}
+            "adapter_config": {**platform.adapter_config, "branch_tag": profile[0], "csrf_header": profile[1],
+                "login_headers": {"traceid": "old-trace"},}
         }
     )
     adapter = MSSAdapter()
     session = await adapter.authenticate(platform, credential)
+    session_trace_ids = [UUID(trace) for [trace] in server.request_trace_headers]
+    assert len(session_trace_ids) == 2
+    assert len(set(session_trace_ids)) == 2
+    assert all(trace.version == 4 for trace in session_trace_ids)
     assert server.last_branch_tag == profile[0]
     assert server.last_login_raw == b""
     assert json.loads(credential.value)["sk"] not in server.last_login_raw.decode()
     assert await adapter.validate(platform, session)
+    [trace] = server.request_trace_headers[-1]
+    health_trace = UUID(trace)
+    assert health_trace.version == 4
+    assert health_trace not in session_trace_ids
     request = PlatformRequest(
         target=PlatformTarget(method="GET", path="/events"), payload={"company_id": "123"}
     )
@@ -92,7 +102,7 @@ async def test_changed_platform_and_cross_origin_refused(platform_server):
         await adapter.prepare_request(platform, session, request, None)
 
 
-async def test_failed_login_carries_the_platform_reason(platform_server):
+async def test_failed_login_carries_the_platform_reason(platform_server, caplog):
     """业务 code≠0（HTTP 200）：失败原因要带回 http_status/business_code/平台 msg。"""
     server, platform, credential = platform_server
     server.reject_message = "签名校验失败"
@@ -100,6 +110,10 @@ async def test_failed_login_carries_the_platform_reason(platform_server):
     data["sk"] = secrets.token_hex(24)
     with pytest.raises(PlatformAuthError) as caught:
         await MSSAdapter().authenticate(platform, SecretValue(value=json.dumps(data), version="2"))
+    [trace] = server.request_trace_headers[-1]
+    assert UUID(trace).version == 4
+    assert f"stage=login business_trace_id={trace}" in caplog.text
+    assert data["sk"] not in caplog.text
     assert caught.value.code == "PLATFORM_AUTH_REJECTED"
     assert caught.value.detail == {
         "http_status": 200,

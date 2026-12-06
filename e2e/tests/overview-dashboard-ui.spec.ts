@@ -317,3 +317,43 @@ test('E-08 没有运行或请求时显示真实零值和无样本状态', async 
   await expect(page.getByTestId('overview-agent-ranking')).toHaveCount(0);
   await expect(page.getByTestId('overview-token-card').locator('canvas')).toHaveCount(0);
 });
+
+test('出站监控分页覆盖 Top 10 之外的目标，切换大小和时间范围回到第一页', async ({ page }) => {
+  await mockApi(page, mockState());
+  await page.route('**/api/v1/egress/targets?*', (route) => {
+    const filters = new URL(route.request().url()).searchParams;
+    const days = Number(filters.get('days'));
+    const currentPage = Number(filters.get('page'));
+    const pageSize = Number(filters.get('page_size'));
+    const total = days === 1 ? 0 : 103;
+    const offset = (currentPage - 1) * pageSize;
+    const items = Array.from({ length: Math.max(0, Math.min(pageSize, total - offset)) }, (_, index) => ({
+      url: `https://example.test/target-${offset + index + 1}`, method: 'GET',
+      platform_name: 'MSSP', request_count: 1, blocked_count: 0
+    }));
+    return route.fulfill({ json: envelope({
+      days, total, items, timezone: 'Asia/Shanghai', generated_at: '2026-10-11 18:00:00+08:00',
+      request_count: total, sent_count: total, completed_count: total,
+      failed_count: 0, blocked_count: 0, average_latency_ms: null
+    }) });
+  });
+  await page.goto('/egress');
+  const monitor = page.getByTestId('egress-monitoring-page');
+  await expect(monitor.getByText('https://example.test/target-10', { exact: true })).toBeVisible();
+  await expect(monitor.getByText('1 / 11', { exact: true })).toBeVisible();
+  await monitor.getByRole('button', { name: 'next-page' }).click();
+  await expect(monitor.getByText('https://example.test/target-11', { exact: true })).toBeVisible();
+  await expect(monitor.getByText('2 / 11', { exact: true })).toBeVisible();
+  await monitor.locator('.app-pagination-size .semi-select').click();
+  const pageSizeOptions = page.getByRole('listbox').getByRole('option');
+  await expect(pageSizeOptions).toHaveText(['10', '20', '50', '100']);
+  await pageSizeOptions.filter({ hasText: /^20$/ }).click();
+  await expect(monitor.getByText('1 / 6', { exact: true })).toBeVisible();
+  await expect(monitor.getByText('https://example.test/target-20', { exact: true })).toBeVisible();
+  await monitor.getByRole('button', { name: 'next-page' }).click();
+  await expect(monitor.getByText('https://example.test/target-21', { exact: true })).toBeVisible();
+  await monitor.getByTestId('overview-range-1').click();
+  await expect(monitor.getByText('1 / 1', { exact: true })).toBeVisible();
+  await expect(monitor.getByText('https://example.test/target-21', { exact: true })).toHaveCount(0);
+  await expect(monitor.getByRole('button', { name: 'next-page' })).toBeDisabled();
+});
