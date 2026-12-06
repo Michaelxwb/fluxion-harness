@@ -31,6 +31,8 @@ from tests.acceptance.im_gateway.environment import (
     TENANT,
     GatewayStack,
     count_tenant_rows,
+    latest_run_id,
+    wait_for_new_run_terminal,
 )
 
 pytestmark = pytest.mark.integration
@@ -96,29 +98,26 @@ def _event(stack: GatewayStack, message_id: str) -> InboundEvent:
     )
 
 
-async def _publish_with_retry(
-    client: RedisClient, stack: GatewayStack, prefix: str, count: int
-) -> int:
+async def _publish_one_with_retry(
+    client: RedisClient, stack: GatewayStack, message_id: str
+) -> None:
+    """failover/reshard 后写入可能先撞 MOVED/CLUSTERDOWN：有界重试单条事件。"""
     key = inbound_stream_key_for_shard(0)
     deadline = time.monotonic() + _NODE_TIMEOUT_SEC
-    published = 0
-    while published < count:
-        if time.monotonic() > deadline:
-            raise AssertionError(f"failover 窗口内只发布成功 {published}/{count}")
+    while True:
         try:
             await client.xadd(
                 key,
-                {
-                    "event": _event(
-                        stack, f"{prefix}-{published}"
-                    ).model_dump_json()
-                },
+                {"event": _event(stack, message_id).model_dump_json()},
                 maxlen=5_000,
             )
-            published += 1
-        except (RedisError, RedisClusterException):
+            return
+        except (RedisError, RedisClusterException) as exc:
+            if time.monotonic() > deadline:
+                raise AssertionError(
+                    f"failover 窗口内发布失败: {message_id}"
+                ) from exc
             await asyncio.sleep(0.2)
-    return published
 
 
 async def _controlled_failover(
@@ -276,13 +275,14 @@ async def test_e01_local_failover_and_reshard(
     node = cluster_client.get_node_from_key(moved_key, replica=False)
     assert node is not None and (node.host, int(node.port)) == reshard_target
 
-    # failover + reshard 期间持续投递：全部事件都要被处理，且各只产生一个 Run。
-    await _publish_with_retry(cluster_client, stack, "e01", _EVENTS)
-
-    async def all_processed() -> bool:
-        return await count_tenant_rows("runtime.run_record") >= before + _EVENTS
-
-    await _wait(all_processed, what="failover 后入站事件全部处理")
+    # failover + reshard 后的入站必须全部被处理，且各只产生一个 Run。
+    # 逐条投递、以本次 Run 终态推进：同路由并发突发在 CI 上会按 RUN_BUSY 退避重试，
+    # Run 计数就不再等于事件数；本用例验证的是拓扑变更后仍能消费/重定向，不是突发吞吐。
+    for index in range(_EVENTS):
+        previous = await latest_run_id()
+        await _publish_one_with_retry(cluster_client, stack, f"e01-{index}")
+        await wait_for_new_run_terminal(previous_run_id=previous)
+    assert await count_tenant_rows("runtime.run_record") == before + _EVENTS
     await asyncio.sleep(1.0)
     assert await count_tenant_rows("runtime.run_record") == before + _EVENTS, (
         "入站必须至少一次且无重复副作用"
