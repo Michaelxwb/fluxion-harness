@@ -21,7 +21,7 @@ from muad_console_platform.infrastructure.models.channel import BindCode, Channe
 from muad_im_gateway.application.console_client import ConsoleClient
 from muad_im_gateway.application.inbound import InboundPipeline
 from muad_im_gateway.channels.fake import FakeChannelAdapter
-from muad_im_gateway.infrastructure.dedupe import NullDedupeStore
+from muad_im_gateway.infrastructure.dedupe import DedupeStore, InMemoryDedupeStore, NullDedupeStore
 from sqlalchemy import func, select
 
 # tests/ 需在 sys.path 上才能复用 console_channel 的真实 Console 夹具
@@ -52,10 +52,11 @@ def _pipeline(
     runtime: FakeRuntimeClient,
     catalog: MessageCatalog,
     channel_ctx: ChannelContext,
+    dedupe: DedupeStore | None = None,
 ) -> tuple[InboundPipeline, FakeChannelAdapter]:
     adapter = FakeChannelAdapter()
     pipeline = InboundPipeline(
-        dedupe=NullDedupeStore(),
+        dedupe=dedupe if dedupe is not None else NullDedupeStore(),
         console=console,
         runtime=runtime,
         catalog=catalog,
@@ -181,7 +182,8 @@ async def test_b110_error_branches_use_catalog_texts(
     runtime = FakeRuntimeClient()
     console = ConsoleClient(console_server.url)
     pipeline, adapter = _pipeline(
-        console=console, runtime=runtime, catalog=catalog, channel_ctx=channel
+        console=console, runtime=runtime, catalog=catalog, channel_ctx=channel,
+        dedupe=InMemoryDedupeStore(),
     )
     try:
         # 缺参数：本地提示，不发请求

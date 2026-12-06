@@ -530,6 +530,8 @@ async def test_b248_http_redelivery_reuses_message_identity_and_explicit_convers
         first, second = runtime_probe.requests
         assert first["message"] == second["message"] == {
             "id": MESSAGE_A,
+            # 受信入口的到达时间：WebChat 同步提交路径没有稳定值，契约字段保持 None。
+            "received_at": None,
             "type": "text",
             "text": TEXT_A,
             "attachments": [],

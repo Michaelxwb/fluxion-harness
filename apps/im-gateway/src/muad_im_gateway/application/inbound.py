@@ -49,7 +49,7 @@ from ..channels.base import (
     StreamFinalizer,
 )
 from ..channels.routed import OutboundReplySession
-from ..infrastructure.dedupe import DEDUPE_VALUE, DedupeStore, DedupeStoreError
+from ..infrastructure.dedupe import DEDUPE_VALUE, DedupeStore, DedupeStoreError, NullDedupeStore
 from .attachment_gate import (
     ATTACHMENT_BATCH_INCOMPLETE,
     ATTACHMENT_COUNT_EXCEEDED,
@@ -153,6 +153,9 @@ FINAL_DELIVERY_METRIC = "im_final_delivery_total"
 METRIC_HELP = "IM gateway runtime metric"
 
 BIND_COMMAND = "/bind"
+_BIND_REJECTION_CODES = frozenset(
+    {ErrorCode.BIND_CODE_INVALID, ErrorCode.BIND_CODE_EXPIRED, ErrorCode.IDENTITY_ALREADY_BOUND}
+)
 NEW_COMMAND = "/new"
 STOP_COMMAND = "/stop"
 SKILLS_COMMAND = "/skills"
@@ -345,7 +348,7 @@ class _Backlog:
             self.by_route.pop(key, None)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _SeenReservation:
     """入站去重的占位句柄。
 
@@ -356,6 +359,7 @@ class _SeenReservation:
     key: str
     owner: str | None
     undecided: bool = False
+    accepted: bool = False
 
 
 def _attachment_count(adapter: ChannelAdapter, envelope: ChannelEnvelope) -> int:
@@ -743,7 +747,7 @@ class InboundPipeline:
         session_token = _REPLY_SESSION.set(session)
         try:
             result = await self._dispatch(
-                adapter, envelope, admission, on_admitted=mark_admitted
+                adapter, envelope, admission, seen, on_admitted=mark_admitted
             )
         except BaseException:
             await self._release_seen(seen, envelope)
@@ -751,9 +755,9 @@ class InboundPipeline:
         finally:
             _REPLY_SESSION.reset(session_token)
             await self._close_reply_session(session, envelope)
-        if result:
+        if result and not seen.accepted:
             await mark_admitted()
-        else:
+        elif not result:
             await self._release_seen(seen, envelope)
         return result
 
@@ -762,6 +766,7 @@ class InboundPipeline:
         adapter: ChannelAdapter,
         envelope: ChannelEnvelope,
         slot: _AdmissionSlot,
+        seen: _SeenReservation,
         *,
         on_admitted: Callable[[], Awaitable[None]] | None = None,
     ) -> bool | None:
@@ -795,7 +800,7 @@ class InboundPipeline:
         token = _REPLY_SETTINGS.set(settings)
         try:
             if text == BIND_COMMAND or text.startswith(f"{BIND_COMMAND} "):
-                return await self._handle_bind(adapter, route, envelope, text)
+                return await self._handle_bind(adapter, route, envelope, text, seen)
             if text == NEW_COMMAND:
                 return await self._handle_new(adapter, route, envelope)
             if text == STOP_COMMAND:
@@ -940,14 +945,20 @@ class InboundPipeline:
             return None
         return _SeenReservation(key=key, owner=owner)
 
-    async def _mark_accepted(self, seen: _SeenReservation, envelope: ChannelEnvelope) -> None:
-        """把占位升级成"已受理"（TTL 600s）。此后同 `message_id` 的重投不再重复处理。"""
-        if seen.owner is None:  # 去重存储不可用：没有可升级的键
-            return
+    async def _mark_accepted(self, seen: _SeenReservation, envelope: ChannelEnvelope) -> bool:
+        """确认共享去重终态已写入，同一消息的重投可据此跳过处理。"""
+        if seen.owner is None:
+            return False
         try:
-            await self._dedupe.mark(seen.key, seen.owner, DEDUPE_VALUE, DEDUPE_TTL_SEC)
+            seen.accepted = await self._dedupe.mark(
+                seen.key, seen.owner, DEDUPE_VALUE, DEDUPE_TTL_SEC
+            )
         except DedupeStoreError as exc:
-            logger.warning("dedupe_mark_failed message_id=%s error=%s", envelope.message_id, exc)
+            logger.warning(
+                "dedupe_mark_failed",
+                extra={"message_id": envelope.message_id, "error": type(exc).__name__},
+            )
+        return seen.accepted
 
     async def _release_seen(self, seen: _SeenReservation, envelope: ChannelEnvelope) -> None:
         """**未受理就释放占位**，让平台的重投能真正重试（CAS：只释放属于自己的占位）。"""
@@ -982,6 +993,7 @@ class InboundPipeline:
         route: DeliveryRouteInput,
         envelope: ChannelEnvelope,
         text: str,
+        seen: _SeenReservation,
     ) -> bool:
         code = text[len(BIND_COMMAND) :].strip()
         if not code:
@@ -1000,9 +1012,27 @@ class InboundPipeline:
                 idempotency_key=envelope.message_id,
             )
         except AppError as exc:
+            if exc.code not in _BIND_REJECTION_CODES:
+                logger.warning(
+                    "bind_request_retry",
+                    extra={"message_id": envelope.message_id, "code": exc.code},
+                )
+                return False
+            # 先确认终态，避免回复之后、确认入站消费之前退出导致重复提示。
+            if isinstance(self._dedupe, NullDedupeStore) or not await self._mark_accepted(
+                seen, envelope
+            ):
+                logger.warning(
+                    "bind_rejection_dedupe_unconfirmed",
+                    extra={"message_id": envelope.message_id, "code": exc.code},
+                )
+                return False
+            logger.info(
+                "bind_rejection_accepted",
+                extra={"message_id": envelope.message_id, "code": exc.code},
+            )
             await self._reply_error(adapter, route, exc)
-            # 依赖调用没成功 ⇒ **未受理**：平台重投时重跑（Console 侧幂等键=message_id，不会重复绑定）
-            return False
+            return True
         await self._send_text(adapter, route, self._fixed("bind_success"))
         return True
 

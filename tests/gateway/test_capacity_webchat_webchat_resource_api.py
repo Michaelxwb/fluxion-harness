@@ -736,6 +736,8 @@ async def test_b252_message_submit_returns_real_accepted_run_without_holding_the
     }
     assert create.body["message"] == {
         "id": MESSAGE_ID,
+        # 受信入口的到达时间：WebChat 同步提交路径没有稳定值，契约字段保持 None。
+        "received_at": None,
         "type": "attachment",
         "text": "帮我总结附件",
         "attachments": [],
