@@ -1628,15 +1628,16 @@ apps/im-gateway/src/muad_im_gateway/application/inbound.py,156,RUNTIME_REQUEST_L
 apps/im-gateway/src/muad_im_gateway/application/inbound.py,157,FINAL_DELIVERY_METRIC,'im_final_delivery_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/inbound.py,158,METRIC_HELP,'IM gateway runtime metric',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/inbound.py,160,BIND_COMMAND,'/bind',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,161,NEW_COMMAND,'/new',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,162,STOP_COMMAND,'/stop',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,163,SKILLS_COMMAND,'/skills',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,165,SKILLS_MAX_PAGES,20,python-constant,environment,网络、缓存、资源上限或服务节拍；启动时注入
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,166,SKILLS_PAGE_INTERVAL_SEC,0.05,python-constant,environment,网络、缓存、资源上限或服务节拍；启动时注入
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,169,HUMAN_REJECT_KEYS,"{'HUMAN_INTERACTION_EXPIRED': 'human_interaction_expired', 'HUMAN_RESPONSE_INVALID': 'human_response_invalid', 'HUMAN_INPUT_SCHEMA_INVALID': 'human_input_schema_invalid', 'EXECUTION_NOT_RESUMABLE': 'human_execution_not_resumable', 'IDEMPOTENCY_MISMATCH': 'human_idempotency_mismatch'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,176,HUMAN_REJECT_FALLBACK_KEY,'human_reject_fallback',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,179,COMMAND_PREFIXES,"('/bind', '/new', '/stop', '/skills', '/memory', SCHEDULE_CONFIRM_COMMAND)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/application/inbound.py,493,_FEEDBACK_PRIORITY,"(ATTACHMENT_TOO_LARGE, ATTACHMENT_TYPE_NOT_ALLOWED, ATTACHMENT_COUNT_EXCEEDED)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,161,_BIND_REJECTION_CODES,"frozenset({ErrorCode.BIND_CODE_INVALID, ErrorCode.BIND_CODE_EXPIRED, ErrorCode.IDENTITY_ALREADY_BOUND})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,164,NEW_COMMAND,'/new',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,165,STOP_COMMAND,'/stop',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,166,SKILLS_COMMAND,'/skills',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,168,SKILLS_MAX_PAGES,20,python-constant,environment,网络、缓存、资源上限或服务节拍；启动时注入
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,169,SKILLS_PAGE_INTERVAL_SEC,0.05,python-constant,environment,网络、缓存、资源上限或服务节拍；启动时注入
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,172,HUMAN_REJECT_KEYS,"{'HUMAN_INTERACTION_EXPIRED': 'human_interaction_expired', 'HUMAN_RESPONSE_INVALID': 'human_response_invalid', 'HUMAN_INPUT_SCHEMA_INVALID': 'human_input_schema_invalid', 'EXECUTION_NOT_RESUMABLE': 'human_execution_not_resumable', 'IDEMPOTENCY_MISMATCH': 'human_idempotency_mismatch'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,179,HUMAN_REJECT_FALLBACK_KEY,'human_reject_fallback',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,182,COMMAND_PREFIXES,"('/bind', '/new', '/stop', '/skills', '/memory', SCHEDULE_CONFIRM_COMMAND)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/application/inbound.py,497,_FEEDBACK_PRIORITY,"(ATTACHMENT_TOO_LARGE, ATTACHMENT_TYPE_NOT_ALLOWED, ATTACHMENT_COUNT_EXCEEDED)",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/inbound_streams.py,37,INBOUND_GROUP,'im-ingress',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/inbound_streams.py,38,INBOUND_DEAD_STREAM,'muad:im:inbound:dead',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/inbound_streams.py,39,DEAD_STREAM_MAXLEN,10000,python-constant,code,协议标识、枚举、schema、文本或实现常量
