@@ -90,6 +90,7 @@ from muad_contracts.webchat_events import (
 )
 
 from agent_runtime.conftest import FakeResolveClient
+from tests.async_tool_submissions import FIXTURE_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
 
@@ -345,6 +346,7 @@ def _async_skill() -> ResolvedSkill:
         checksum="sha256:" + "a" * 64,
         storage_key=f"skills/{SKILL_KEY}.zip",
         execution_mode="ASYNC",
+        frontmatter={"invocation_contract": FIXTURE_CONTRACT},
         source="ADMIN",
     )
 

@@ -39,7 +39,7 @@ def test_confirmation_merge_preserves_current_input_identity() -> None:
         source_event_seq=10,
     )
     entries = [(0, original)]
-    _append_confirmation(entries, "[confirmed]", "USER_MESSAGE")
+    _append_confirmation(entries, "[confirmed]")
     merged = entries[0][1]
     assert merged.message_id == original.message_id
     assert merged.source_event_id == original.source_event_id

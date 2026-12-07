@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -29,6 +30,7 @@ from ..infrastructure.models.runtime import (
     RunSubmission,
     UserMemory,
 )
+from .activity_messages import activity_messages
 from .async_tools.continuation_service import ExecutionIdentity, ensure_execution, lock_execution
 from .memory_identity import memory_key as build_memory_key
 
@@ -167,39 +169,51 @@ def _prompt(
     target: UserMemory | None = None,
     timezone: str = "UTC",
     for_text_channel: bool = False,
+    locale: str = "zh-CN",
 ) -> str:
+    activity = activity_messages(locale)
     candidate = proposal.candidate
     fields = [
-        f"待保存记忆，候选编号：{proposal_id}",
-        f"类型：{candidate.memory_kind}",
-        f"谓词：{candidate.predicate}",
-        f"标题：{candidate.title}",
-        f"内容：{canonical_json(candidate.content)}",
+        activity.fixed("memory_confirm_header", proposal_id=proposal_id),
+        activity.fixed("memory_confirm_kind", value=candidate.memory_kind),
+        activity.fixed("memory_confirm_predicate", value=candidate.predicate),
+        activity.fixed("memory_confirm_title", value=candidate.title),
+        activity.fixed("memory_confirm_content", value=canonical_json(candidate.content)),
     ]
     if candidate.summary:
-        fields.append(f"摘要：{candidate.summary}")
+        fields.append(activity.fixed("memory_confirm_summary", value=candidate.summary))
     if candidate.tags:
-        fields.append("标签：" + "、".join(candidate.tags))
+        fields.append(
+            activity.fixed("memory_confirm_tags", value=_join_values(candidate.tags, locale))
+        )
     if candidate.scope_state.value == "EXPLICIT" and candidate.scope:
-        fields.append("范围：" + canonical_json(candidate.scope))
+        fields.append(
+            activity.fixed("memory_confirm_scope", value=canonical_json(candidate.scope))
+        )
     if target is not None:
         # 覆盖既有槽位前先把当前状态告诉用户，确认才生效。
         if target.is_deleted:
-            fields.append("当前状态：已删除；确认会重新记住")
+            fields.append(activity.fixed("memory_confirm_deleted"))
         elif not target.enabled:
-            fields.append("当前状态：已禁用；确认会重新启用")
+            fields.append(activity.fixed("memory_confirm_disabled"))
         if target.expires_at is not None and target.expires_at <= now:
-            fields.append("当前状态：已过期；确认将重新设置有效期")
+            fields.append(activity.fixed("memory_confirm_expired"))
     if candidate.source_quote is not None:
-        fields.append(f"来源原话：{candidate.source_quote}")
+        fields.append(activity.fixed("memory_confirm_source", value=candidate.source_quote))
     if for_text_channel:
         body = "\n".join(f"- {field}" for field in fields[1:])
-        return f"{fields[0]}\n\n{body}\n\n请回复“{CONFIRM_VERB}”或“{REJECT_VERB}”。"
+        return f"{fields[0]}\n\n{body}\n\n{activity.fixed('memory_confirm_footer')}"
     body = fields[0] + "\n\n" + "\n".join(fields[1:])
-    return (
-        f"{body}\n\n有效至：{_format_expiry(proposal.expires_at, timezone)}\n"
-        f"请回复“{CONFIRM_VERB}”或“{REJECT_VERB}”。"
+    expiry = activity.fixed(
+        "memory_confirm_expiry", at=_format_expiry(proposal.expires_at, timezone)
     )
+    reply = activity.fixed("memory_confirm_reply", confirm=CONFIRM_VERB, reject=REJECT_VERB)
+    return f"{body}\n\n{expiry}\n{reply}"
+
+
+def _join_values(values: Sequence[str], locale: str) -> str:
+    separator = "、" if locale.lower().startswith("zh") else ", "
+    return separator.join(values)
 
 
 def _format_expiry(expires_at: datetime, timezone: str) -> str:

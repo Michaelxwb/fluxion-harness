@@ -31,7 +31,12 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
-from muad_contracts import HumanInteractionStatus, TaskStatus, TerminalStatus
+from muad_contracts import (
+    HumanInteractionStatus,
+    TaskStatus,
+    TerminalStatus,
+    delivery_target_key,
+)
 from muad_contracts.platform_settings import parse_platform_settings
 from sqlalchemy import select
 
@@ -269,6 +274,20 @@ async def test_terminal_creates_the_final_delivery_with_the_stable_key(
     assert (await fetch_task(tenant, execution.id)).status == "COMPLETED"
 
 
+async def test_final_delivery_carries_the_route_target_key(tenant: TenantContext) -> None:
+    """同一 delivery_key 扇出到多个 bot 时，Gateway 靠 target_key 区分收件目标。"""
+    route_id = await _route(tenant)
+    schedule, revision = await seed_schedule(tenant, route_id=route_id)
+    execution = await scheduled_execution(tenant, schedule, revision)
+    assert await finish(tenant, execution) is True
+
+    loop, calls = _loop(tenant, _handler(200))
+    assert await loop.run_once() is not None
+
+    body = json.loads(calls[0].content)
+    assert body["target_key"] == delivery_target_key(sample_route())
+
+
 async def test_webchat_none_intent_creates_no_delivery_and_never_pushes(
     tenant: TenantContext,
 ) -> None:
@@ -308,10 +327,12 @@ async def test_human_question_is_pushed_to_the_creation_route(tenant: TenantCont
     assert len(calls) == 1
     body = json.loads(calls[0].content)
     assert body["delivery_key"] == f"human:{interaction.id}"
+    assert body["target_key"] == delivery_target_key(sample_route())
     assert body["route"]["channel"] == "WECOM"
     assert body["route"]["bot_id"] == sample_route().bot_id
-    assert "请选择客户 A 还是 B" in body["message"]["text"]
-    assert "A 客户周报" in body["message"]["text"], "正文必须带上任务名"
+    assert "请选择客户 A 还是 B" not in body["message"]["text"]
+    assert "A 客户周报" in body["message"]["text"], "短提醒必须带上任务名"
+    assert "任务中心" in body["message"]["text"]
     delivery = await _delivery_by_key(tenant, human_delivery_key(interaction.id))
     assert delivery is not None and delivery.status == "SENT"
     assert delivery.delivery_kind == str(DeliveryKind.HUMAN_QUESTION)

@@ -157,7 +157,7 @@ def _seed_waiting(
                     tenant_id=stack.tenant_id,
                     run_id=run_id,
                     conversation_id=conv_id,
-                    interrupt_type="CONFIRM",
+                    interrupt_type="HUMAN_INPUT",
                     prompt_text="continue?",
                     options_json=["yes", "no"],
                     status="WAITING",
@@ -227,30 +227,6 @@ def test_s07_waiting_input_auto_resume_continues_seq(
             return run.status, interrupt.status
 
     assert run_db(verify) == ("COMPLETED", "RESOLVED")
-
-
-def test_s07_terminal_resume_is_idempotent(live_stack: LiveStack, http: httpx.Client) -> None:
-    created = http.post(
-        f"{live_stack.runtime_url}/v1/runs",
-        json=_payload(live_stack, conversation_id=_fresh_conversation(http, live_stack)),
-        headers=_headers(live_stack),
-    )
-    events = _stream_events(http, created)
-    assert events[-1]["data"]["status"] == "COMPLETED"
-    run_id = events[0]["run_id"]
-
-    resumed = http.post(
-        f"{live_stack.runtime_url}/v1/runs/{run_id}/resume",
-        json={
-            "platform_user_id": str(live_stack.platform_user_id),
-            "input": {"id": "terminal-replay", "type": "text", "text": "again"},
-        },
-        headers=_headers(live_stack),
-    )
-    assert resumed.status_code == 200
-    replay = _stream_events(http, resumed)
-    assert replay[-1]["type"] == "run.completed"
-    assert replay[-1]["data"]["status"] == "COMPLETED"
 
 
 def test_e02_cancel_requested_waiting_input_writes_events(

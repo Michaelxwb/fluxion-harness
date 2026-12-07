@@ -1,7 +1,7 @@
 ---
 {
   "description": "IM 网关、通道与 WebChat",
-  "next_rule": 16
+  "next_rule": 21
 }
 ---
 
@@ -41,14 +41,24 @@
 
 - [RULE-015] 业务执行、产物生成和渠道交付必须是可独立对账的事实。交付可重试时沿用稳定交付身份，不得重跑业务；发送结果未知时不得自动重发。DEGRADED 只有在实际交付替代形式时成立，未交付不得渲染为已送达。
 
+- [RULE-016] 有持久出站能力的入口，待确认正文只由 Runtime 投递泵按稳定交付键发送并负责最终收尾；SSE/StreamRenderer 只停段、flush 已输出正文并 abort，不得写、补发问题正文或抢先 finish。普通文本只进入聊天 Run，不恢复隐式后台回答分流。固定提示仍按 RULE-012 本地化。
+
+- [RULE-017] 有持久出站能力的入口，可终结拒绝由 Runtime 按原提交身份持久化并重放。Gateway 只在回执交付链受理后确认拒绝消息；未决占位、读不到去重状态、待补回执均保留待处理，死信也须先持久化再确认。
+
+- [RULE-018] 普通消息中的暂存上传以本次受信入口、租户和用户为核属依据，创建和续跑采用同一套发布与事务回滚规则。终态等待在读取状态前登记并保留已到达提示，只有状态变化才唤醒受理等待者。候选原文随题目冻结，展示序号由投影生成。
+
+- [RULE-019] 已完成助手消息以通用公共事件交付：题干/预览等已完成的 `ASSISTANT_MESSAGE` 通过 `message.completed` 事件投影给 Web surface，payload 与历史消息同形（`role=ASSISTANT`、`text`、`run_id`、`seq`、`attachments`、`created_at`），客户端按 `(run_id, seq)` 去重；不得为人工提问/确认新增专有事件类型，也不得用 `message.delta`/`message.snapshot` 承载完整题干。Push surface 的正文仍由持久投递泵按 canonical 事件唯一发送，流渲染器不因该事件重复发送。
+
+- [RULE-020] 人工提问是普通对话：`ask_user` 的题干作为普通助手消息（`message.completed`）展示，选项只是建议，等待状态只由 `run.stage=WAITING_INPUT` 表达；用户回答走普通发消息接口，任何非空文本（含“先去开会、等会儿再选”这类暂缓作答）都作为答案交给模型结合题干解释，不得因“不是合法选项”拒绝。暂缓或拒绝现在作答时，模型简短确认并结束本轮，不重复追问、不要求用户发送 `/stop`；只有空文本、已过期/已关闭与记忆确认动词不合法才显式拒绝；客户端不得被要求解析确认卡或调用 Run resume 专有接口来答题。
+
 ## Conventions
 
 - **执行与交付分别对账**（RULE-015）：✅ 已完成的任务保留产物，仅以原交付身份重试确定未发出的投递；❌ 把已入队标成已送达，或者在发送结果未知时自动重发。
 
 **记忆命令与确认事件**：
 
-- **记忆命令只在 Gateway 分类，权威意图由 Runtime 验证**：`/memory` 使用独立命令容量、不等待普通流 route 锁；完整 message/身份仍原样送 Runtime，RUNNING/WAITING_TOOL 返回 `RUN_BUSY`，WAITING_INPUT 只走合法 resume。✅ Runtime 把当前 canonical `USER_MESSAGE` 的 `/memory remember ...` 与工具全部参数精确比对后，经同一事务 writer 保存 USER；❌ Gateway 解析 value、模型自报来源或只匹配部分参数即授权。
-- **待确认事件完整投递到本条 ReplySession**：SSE 白名单、StreamRenderer 与 Progress 都识别 Runtime 持久化的 `memory.confirmation_required`，直接显示完整内容/候选编号并结束本条等待输入的回复；重放仍读 canonical 事件。✅ 该事件停止执行计时；❌ 当未知帧丢弃再把 EOF 当断流，或把确认结果写回旧回复会话。续接 options 由 Runtime 的 `message.delta` 原文投递，Gateway 不重新编号。
+- **记忆命令只在 Gateway 分类，权威意图由 Runtime 验证**：`/memory` 使用独立命令容量、不等待普通流 route 锁；完整 message/身份仍原样送 Runtime，RUNNING/WAITING_TOOL 返回 `RUN_BUSY`，WAITING_INPUT 时普通消息即作为答案并续接原 Run（任何非空文本由模型结合题干解释）。✅ Runtime 把当前 canonical `USER_MESSAGE` 的 `/memory remember ...` 与工具全部参数精确比对后，经同一事务 writer 保存 USER；❌ Gateway 解析 value、模型自报来源或只匹配部分参数即授权。
+- **待确认是普通助手文本，内部证据不对外投影**：Runtime 以 `ASSISTANT_MESSAGE + message.completed` 持久化确认正文（完整内容/候选编号），并另存 `MEMORY_CONFIRMATION_REQUIRED` 作为内部证据、不进公开事件白名单；有持久出站能力的入口由投递泵按稳定交付键发送该正文并收尾，SSE 与 StreamRenderer 只显示 `message.completed` 文本。✅ 用户在聊天里回复 `确认` / `拒绝` / `确认 <id>` 由 Runtime 精确解析；❌ 把内部证据当公开帧丢弃再把 EOF 当断流，或把确认结果写回旧回复会话。
 
 **入站、绑定与幂等**：
 
@@ -140,3 +150,13 @@
 - {"source":"2026-11-13/mssw-external-im-channel/mssw-external-im-channel.md#TASK-014#DELTA-014","op":"add","rule":"RULE-014","payload_sha256":"23ceed2672500e8e54ae33d36f9e8f351fe8523108d908fc51385e13006a960e","at":"2026-11-24T03:55:12.849Z"}
 
 - {"source":"2026-11-26/agent-tool-failure-recovery/agent-tool-failure-recovery.md#TASK-004#DELTA-004","op":"add","rule":"RULE-015","payload_sha256":"8ebe63b58d664f4b4db36c2384c495399828588b3492dfc7ed7f03bd4152fd52","at":"2026-11-26T12:11:20.731Z"}
+
+- {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-003#DELTA-001","op":"add","rule":"RULE-016","payload_sha256":"58ccbeee92e028bfde7fcba460d75e57cbe1da38934fdecd30164ecddde94597","at":"2026-12-05T13:09:14.715Z"}
+
+- {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-010#DELTA-001","op":"add","rule":"RULE-017","payload_sha256":"08042c6f0610ddd10c12efb303036ea08877cf1f97dab37962865a48450125b7","at":"2026-12-05T13:09:14.716Z"}
+
+- {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-010#DELTA-002","op":"add","rule":"RULE-018","payload_sha256":"4697dbbec5b154a0dc780bb6700c03585d01375d23e5f658770011b9cf7ef5c9","at":"2026-12-05T13:09:14.716Z"}
+
+- {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-001#DELTA-001","op":"add","rule":"RULE-019","payload_sha256":"5efb9e3b8d65c4feb2b8f0ba591831461b64a29e8e5564403b506aad581cd380","at":"2026-12-06T05:54:12.482Z"}
+
+- {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-002#DELTA-001","op":"add","rule":"RULE-020","payload_sha256":"a96e380c0b06f6f53714611a5d3fce5de2589b857a64da55a6cbb1785be44b21","at":"2026-12-06T05:54:12.483Z"}

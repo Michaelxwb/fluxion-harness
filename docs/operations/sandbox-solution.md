@@ -1106,7 +1106,7 @@ GPT 的复查结论成立：**bwrap 技术选型可以保留，但不能把当�
 不透传浏览器传入的服务身份头，也不把服务 Token 发给浏览器或沙箱。
 
 Gateway 当前有服务 Token 字段，但以下请求仍未携带：`create_run`、`submit_run`、
-`resume_run`、`open_events`、`open_event_stream`、`get_run`、`cancel_run`、
+`open_events`、`open_event_stream`、`get_run`、`cancel_run`、
 `cancel_active`、`create_conversation`。`get_run_scope` 和内部 webchat 请求已有门控头。
 Worker 的内部结果投递等调用已携带 Token；仍需回归 Console/Worker 内部客户端，
 并同步修改直接访问 Runtime 的验收/容量/调试客户端，避免只覆盖首个 POST 而漏掉 SSE 重连。

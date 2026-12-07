@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["customer", "start_time", "end_time"],
+  "properties": {
+    "customer": {
+      "description": "一家客户传名称或ID，多家客户传名称或ID的数组。每项独立查询客户目录。",
+      "oneOf": [
+        {"$ref": "#/$defs/customerTerm"},
+        {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/customerTerm"}}
+      ]
+    },
+    "start_time": {"type": "string", "minLength": 1, "description": "北京时间ISO日期或日期时间，如2026-12-01或2026-12-01 09:00"},
+    "end_time": {"type": "string", "minLength": 1, "description": "包含截止时刻；日期和分钟精度分别覆盖整天和整分钟"},
+    "event_status": {"type": "array", "items": {"type": "string", "enum": ["event", "auto_event", "finished"]}, "description": "省略时默认event、auto_event；明确查询所有状态时传[]"},
+    "alarm_source": {"type": "array", "items": {"type": "string", "enum": ["xdr_incident", "mssp"]}, "description": "省略时默认两个已确认来源；明确所有来源时传[]"},
+    "service_status": {"type": "array", "items": {"type": "integer"}, "description": "省略时默认[0]；明确全部服务状态时传[]；未确认的新中文值不可猜编码"},
+    "emergency_degree": {"type": "string", "enum": ["all", "critical", "high", "middle", "low"]},
+    "attack_direction": {"type": "integer", "enum": [-1, 0, 1, 2]}
+  },
+  "$defs": {"customerTerm": {"type": "string", "minLength": 1, "maxLength": 200, "pattern": "\\S"}}
+}

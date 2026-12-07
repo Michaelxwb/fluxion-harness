@@ -776,6 +776,7 @@ def build_preview(
         "what": draft_what(body),
         "when": draft_when(body, result.first_fire_at),
         "first_fire_at": result.first_fire_at.isoformat(),
+        "timezone": body.recurrence.timezone,
         "delivery": str(result.delivery),
         "push_target_label": delivery_target_label(body),
         "tools_allow": list(tools.tools_allow),

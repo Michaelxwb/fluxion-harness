@@ -11,6 +11,7 @@ from ..models.control import (
     SkillImportIdempotency,
     SkillUserGrant,
 )
+from ..skill_validator import VALIDATION_READY
 
 USER_SCOPE_ALL = "ALL"
 SKILL_SOURCE_SYSTEM = "SYSTEM"
@@ -103,6 +104,7 @@ def _effective_conditions(
     return (
         Skill.tenant_id == tenant_id,
         Skill.enabled.is_(True),
+        SkillArtifact.validation_status == VALIDATION_READY,
         Skill.is_deleted.is_(False),
         or_(Skill.source == SKILL_SOURCE_SYSTEM, bound_and_authorized),
     )

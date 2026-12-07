@@ -41,7 +41,7 @@ description: 指导用户写一个符合本平台格式的自建 Skill。用户�
 1. **`muad.skill.json` 清单文件**：声明 name/author/platforms/version 等元数据。`author` 必填，写作者姓名/工号/用户名，便于追溯。详见 [`references/skill-manifest.md`](references/skill-manifest.md)。
 2. **对接平台 → 先取登录态，再用 requests 发请求**：脚本先用 `session-manager get-state --skill-name <skill>` 获取登录态（单平台/多平台都用这一种；平台集合由 Console 中该 Skill 关联的 `platforms` 决定），再从返回的 `sessionStateFile` 读取 `platforms.<平台名>.cookies` 和 `requestProfile`（`baseUrl` / `hostHeader` / `staticHeaders`），用 `requests` 发请求。平台名按字面量写，必须与 `muad.skill.json` 的 `platforms` 一致；`--platform` 是 agent 工作区/排查工具的单平台入口，不用于 Skill 脚本。取登录态失败时，从 CLI 的 `platform_sessions` 读实际失败平台，不要写死平台名。详见 [`references/http-headers.md`](references/http-headers.md) 与 [`references/session-manager.md`](references/session-manager.md)。
 3. **状态和结果分开保存**：跨轮次状态写到平台提供的 `SKILL_DATA_DIR`；报告、单次运行结果写到 `SKILL_OUTPUT_DIR`。不要覆盖这两个环境变量，也不要把持久状态写到 Skill 根目录或 `/tmp`。详见 [`references/skill-output-dir.md`](references/skill-output-dir.md)。
-4. **调用契约**：可执行 Skill 在 `SKILL.md` frontmatter 声明 `invocation_contract`，写明默认入口用 `argv` 还是 `stdin`，以及参数 schema。定时任务新 Draft 必须有契约；对话直接调用有契约时也会校验。详见 [`references/invocation-contract.md`](references/invocation-contract.md)。
+4. **调用契约（默认可执行 Skill 必填）**：本流程默认创建带 `scripts/run.py` 的可执行 Python Skill，因此 `SKILL.md` frontmatter 必须声明 `invocation_contract`，写明默认入口用 `argv` 还是 `stdin`，以及参数 schema。只有用户明确要求纯指令 / MCP-only Skill 且不生成脚本时才省略；缺失或非法契约会在导入/激活期直接失败。详见 [`references/invocation-contract.md`](references/invocation-contract.md)。
 
 ## 创作流程
 
@@ -94,6 +94,8 @@ skill_draft {"action": "import", "key": "<skill名>", "artifact_id": "<附件id>
 
 字段含义详见 [`references/skill-manifest.md`](references/skill-manifest.md)。**不对接平台时 `platforms` 设为 `[]` 或省略**。
 
+模板带 `entrypoint`，因此默认就是可执行 Skill：Step 4 的 `invocation_contract` 必填。
+
 用 `skill_draft`（action=`write`） 写入：
 
 ```
@@ -102,13 +104,13 @@ skill_draft {"action": "write", "draft_id": "<draft_id>", "path": "muad.skill.js
 
 ### Step 4：写 `SKILL.md`
 
-frontmatter 至少写 `name`、`description`；后台执行加 `execution: ASYNC`；可执行 Skill 还要写 `invocation_contract`：
+frontmatter 至少写 `name`、`description`；后台执行加 `execution: ASYNC`。**默认可执行 Skill 必须写 `invocation_contract`**（本流程默认生成 `scripts/run.py`，所以默认必填）；只有用户明确要求纯指令 / MCP-only Skill 时才省略：
 
 ```yaml
 ---
 name: <skill名>
 description: "MANDATORY before calling <工具/场景>. Trigger on: <触发场景>。"
-# 可执行 Skill 才需要；纯指令/MCP-only Skill 省略。
+# 默认必填；只有纯指令/MCP-only Skill 才省略。
 invocation_contract:
   version: 1
   invocation: argv        # argv | stdin
@@ -147,7 +149,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - [ ] 脚本用 `requests` 发业务请求；没有手工拼装凭据/内部 URL
 - [ ] 持久状态写 `SKILL_DATA_DIR`，运行结果写 `SKILL_OUTPUT_DIR`，不写 Skill 根目录或覆盖平台目录变量
 - [ ] 失败路径写 stderr 且 exit 非 0；成功 stdout 只有一个机器可读结果
-- [ ] `SKILL.md` frontmatter 至少 `name`/`description`；可执行 Skill 有 `invocation_contract`，且只描述默认入口
+- [ ] `SKILL.md` frontmatter 至少 `name`/`description`；默认可执行 Skill 必须有 `invocation_contract`（缺失会被导入拒绝），且只描述默认入口
 - [ ] 契约 `invocation` 与实际入口一致：`argparse` → `argv`，读 stdin → `stdin`
 - [ ] 契约 `required` 与脚本必填参数一致；未知参数会被拒绝；`additionalProperties: false`
 - [ ] 布尔参数按存在型开关写：true 传裸 flag，false 省略，不用 `--flag=true`
@@ -176,6 +178,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - **不要**写 README.md / INSTALLATION_GUIDE.md / CHANGELOG.md 等辅助文档，草稿只放 AI 干活必需的文件。
 - **不要**在 `muad.skill.json` 里写密钥、Token、内部 URL。
 - **不要**生成非 Python 脚本或手工拼装平台请求头。
+- **不要**省略 `invocation_contract`：本流程默认生成可执行 Python Skill，导入/激活会强制校验；只有明确的纯指令 / MCP-only Skill 才不写。
 - **不要**用 `--help` 反推契约；契约要按真实入口写。
 - **不要**给辅助脚本写主入口契约，也不要把两条通道（argv + stdin）都写进同一契约。
 

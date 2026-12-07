@@ -135,7 +135,6 @@ def test_both_surfaces_mount_chat_routes() -> None:
         assert f"{prefix}/entries/{{entry_id}}/messages" in paths
         assert f"{prefix}/entries/{{entry_id}}/conversations" in paths
         assert f"{prefix}/runs/{{run_id}}/cancel" in paths
-        assert f"{prefix}/runs/{{run_id}}/resume" in paths
 
 
 def test_external_prefix_keeps_msswweb_quirk_and_derives_others() -> None:

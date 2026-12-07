@@ -34,9 +34,7 @@ from muad_agent_core.skill import (
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
-    SkillInvocationError,
     build_sandboxed_skill_executor,
-    validate_skill_invocation,
 )
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import review_target
@@ -68,7 +66,6 @@ from muad_contracts import (
     DeliveryRouteInput,
     ResolvedSkill,
     SkillExecutionMode,
-    SkillInvocationContract,
     ToolRetrySafety,
 )
 from muad_contracts.egress_identity import egress_operation_key
@@ -98,12 +95,12 @@ from ..metrics import (
     SANDBOX_TIMEOUT_METRIC,
     SKILL_EXECUTION_DURATION_SECONDS,
     SKILL_EXECUTION_METRIC,
-    SKILL_INVOCATION_GUARD_METRIC,
     SKILL_LOAD_METRIC,
     record_latency,
     record_outcome,
 )
 from .draft_tools import SkillDraftTools
+from .skill_invocation_guard import SkillContractError, guard_skill_invocation
 from .task_client import TaskSubmissionContext
 from .worker_errors import WorkerResponseError
 
@@ -461,6 +458,11 @@ class SkillToolSet:
                 "Execute a skill with target=skill, skill_key, JSON input and optional literal argv. "
                 "SYNC skills accept timeout_sec. ASYNC skills return a background task receipt; "
                 "their results appear in the task center and are delivered to the conversation. "
+                "For an ASYNC skill, present the resolved argument summary and ask the user to "
+                "confirm with ask_user before calling execute; call it only after the user agrees. "
+                "Once the user has confirmed the summary, call execute immediately; do not ask for "
+                "another confirmation, even if you fill in optional defaults. "
+                "Invalid arguments return a fixable error before any task is created. "
                 "For instructions-only or MCP-only skills, load the skill and use its MCP tools directly. "
                 "For a Skill use session-manager get-state directly; do not run list first."
             ),
@@ -518,14 +520,16 @@ class SkillToolSet:
         skill = self._require_skill(arguments)
         input_data = _require_input(arguments)
         argv = _require_argv(arguments)
-        _guard_invocation(skill, input_data=input_data, argv=argv)
         if skill.execution_mode is SkillExecutionMode.ASYNC:
             if "timeout_sec" in arguments:
                 raise SkillToolError(
                     ErrorCode.COMMON_VALIDATION_ERROR.value,
                     "async Skill does not accept timeout_sec; the Task deadline governs",
                 )
+            # ASYNC 的契约校验放在真正的执行边界 `reserve_operation`（创建 Operation/Task 前），
+            # 这里不再重复一次；SYNC 才需要在本进程启动前校验。
             return await self._submit_background(skill, input_data, call.call_id, argv=argv)
+        _guard_invocation(skill, input_data=input_data, argv=argv)
         package = await self._package(skill)
         return await self._execute(
             package.root,
@@ -1266,43 +1270,19 @@ def _guard_invocation(
     argv: Sequence[str],
 ) -> None:
     """Validate the default-entrypoint contract before starting a skill process."""
-    frontmatter = skill.frontmatter if isinstance(skill.frontmatter, Mapping) else {}
-    raw = frontmatter.get("invocation_contract")
-    if raw is None:
-        record_outcome(
-            SKILL_INVOCATION_GUARD_METRIC, "SKIPPED", {"code": "CONTRACT_MISSING"}
-        )
-        return
     try:
-        contract = SkillInvocationContract.model_validate(raw)
-    except ValidationError as exc:
-        record_outcome(
-            SKILL_INVOCATION_GUARD_METRIC, "FAILED", {"code": "CONTRACT_INVALID"}
-        )
-        raise SkillToolError(
-            "SKILL_INVOCATION_INVALID",
-            "Skill invocation contract is invalid",
-            {"reason": "CONTRACT_INVALID", "repair": "REIMPORT_SKILL"},
-            retryable=False,
-        ) from exc
-    try:
-        validate_skill_invocation(
-            contract,
+        guard_skill_invocation(
+            skill.frontmatter if isinstance(skill.frontmatter, Mapping) else {},
             input_data=input_data,
             argv=argv,
-            phase="rendered",
         )
-    except SkillInvocationError as exc:
-        record_outcome(
-            SKILL_INVOCATION_GUARD_METRIC, "FAILED", {"code": exc.reason}
-        )
+    except SkillContractError as exc:
         raise SkillToolError(
             "SKILL_INVOCATION_INVALID",
-            f"{exc.field}: {exc.reason}",
-            exc.as_detail(),
-            retryable=True,
+            exc.message,
+            dict(exc.detail),
+            retryable=exc.retryable,
         ) from exc
-    record_outcome(SKILL_INVOCATION_GUARD_METRIC, "PASSED", {"code": "OK"})
 
 
 def _manifest_payload(package: SkillPackage) -> dict[str, Any]:

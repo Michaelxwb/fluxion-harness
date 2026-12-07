@@ -1,4 +1,4 @@
-"""Run 创建/resume 提交幂等：run_submission 表的记录与重放查询。
+"""Run 创建/续跑提交幂等：run_submission 表的记录与重放查询。
 
 同键同指纹返回已提交记录（200 SSE 重放）；同键异指纹 IDEMPOTENCY_MISMATCH；
 指纹包含 run_id（resume 语义）/message 文本/message.id。
@@ -15,6 +15,7 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import NonCanonicalJsonError, canonical_json
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactoryProvider
@@ -22,9 +23,13 @@ from ..infrastructure.models.runtime import RunSubmission
 
 SUBMISSION_OPEN = "OPEN"
 SUBMISSION_CLOSED = "CLOSED"
+SUBMISSION_REJECTED = "REJECTED"
 ENDPOINT_CREATE_RUN = "create-run"
-ENDPOINT_RESUME_RUN = "resume-run"
 ENDPOINT_CREATE_CONVERSATION = "create-conversation"
+
+
+class ReplayedRunRejection(AppError):
+    """The admission decision was already committed for this submission."""
 
 
 def submission_fingerprint(
@@ -187,6 +192,52 @@ class RunSubmissionService:
             if owns:
                 await active.close()
 
+    async def record_rejection_in(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        key: str,
+        actor_user_id: uuid.UUID,
+        conversation_id: uuid.UUID | None,
+        fingerprint: str,
+        error: AppError,
+        response_status: int,
+    ) -> RunSubmission | None:
+        """Persist the first rejected admission under the same identity as an accepted Run."""
+        statement = (
+            insert(RunSubmission)
+            .values(
+                tenant_id=tenant_id,
+                idempotency_key=key,
+                endpoint=ENDPOINT_CREATE_RUN,
+                actor_user_id=actor_user_id,
+                conversation_id=conversation_id,
+                request_fingerprint=fingerprint,
+                status=SUBMISSION_REJECTED,
+                response_status=response_status,
+                terminal_result_json={
+                    "code": error.code,
+                    "data": error.data,
+                    "message_args": error.message_args,
+                },
+            )
+            .on_conflict_do_nothing(
+                index_elements=["tenant_id", "idempotency_key", "endpoint"],
+                index_where=sa.text("is_deleted = false"),
+            )
+            .returning(RunSubmission.id)
+        )
+        if await session.scalar(statement) is not None:
+            return None
+        return await self.find_replay_in(
+            session,
+            tenant_id=tenant_id,
+            idempotency_key=key,
+            endpoint=ENDPOINT_CREATE_RUN,
+            fingerprint=fingerprint,
+        )
+
     async def find_replay_in(
         self,
         session: AsyncSession,
@@ -250,11 +301,3 @@ def _now() -> Any:
     from datetime import UTC, datetime
 
     return datetime.now(UTC)
-
-
-def require_resume_idempotency(*, idempotency_key: str | None, input_id: str | None) -> str:
-    """resume 幂等键：显式 Idempotency-Key 优先，缺省取 input.id；均缺失 → COMMON_VALIDATION_ERROR。"""
-    resolved = idempotency_key or input_id
-    if not resolved:
-        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
-    return resolved

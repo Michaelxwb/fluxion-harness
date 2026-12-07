@@ -704,8 +704,9 @@ DEFAULT_LOCALE
 
 ## 3. 安装顺序
 
-前置资源就绪后（namespace、Secret、`muad-common` ConfigMap、PVC），
-5 个服务没有顺序依赖，可以任意顺序安装，也可以并行。
+新环境的前置资源就绪后（namespace、Secret、`muad-common` ConfigMap、PVC），
+5 个服务可并行安装。已有环境升级企微问答版本时，按发布预检说明完成存量 Skill 复验、
+Worker 未决投递核对和 Runtime/Gateway 切换。 [企微问答版本切换](../deploy/k8s/README.md#企微问答版本切换)
 
 ```text
 muad-console-platform

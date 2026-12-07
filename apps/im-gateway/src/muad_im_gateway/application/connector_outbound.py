@@ -36,10 +36,14 @@ class ConnectorOutboundCommands:
         stream_id: str | None = None,
         status: bool = False,
         priority: bool = False,
+        delivery_key: str | None = None,
+        receipt: bool = False,
     ) -> uuid.UUID:
         payload: dict[str, bool] = {"status": True} if status else {}
         if priority:
             payload["priority"] = True
+        if receipt:
+            payload["receipt"] = True
         command = DeliveryCommand(
             command_id=uuid.uuid4(),
             channel=channel,
@@ -53,6 +57,7 @@ class ConnectorOutboundCommands:
             text=text,
             payload=payload,
             stream_id=stream_id,
+            delivery_key=delivery_key,
             created_at=datetime.now(UTC),
         )
         await self._streams.enqueue(command)

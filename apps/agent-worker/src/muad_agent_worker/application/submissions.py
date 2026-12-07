@@ -36,6 +36,7 @@ class SubmissionEndpoint(StrEnum):
     TASKS = "tasks"
     SCHEDULE_DRAFTS = "schedule-drafts"
     SCHEDULE_CONFIRM = "schedule-confirm"
+    SCHEDULE_REJECT = "schedule-reject"
     SCHEDULE_ACTIONS = "schedule-actions"
     EXECUTION_CANCEL = "execution-cancel"
     HUMAN_RESPOND = "human-respond"

@@ -1,0 +1,49 @@
+{
+  "platform_key": "mssp",
+  "alarm_path": "/gateway/alarm-mgr/v1/alarm_table/alarm_list",
+  "customer_path": "/order/v1/user/company_simple_info",
+  "rows_paths": ["data.list", "data.items", "data.records", "data.rows", "data"],
+  "total_paths": ["data.total", "data.total_count"],
+  "customer_id_fields": ["company_id"],
+  "customer_name_fields": ["company_name"],
+  "page_size": 10,
+  "customer_page_size": 100,
+  "max_pages": 500,
+  "max_elapsed_seconds": 180,
+  "request_timeout_seconds": 20,
+  "page_interval_seconds": 0.1,
+  "max_response_bytes": 8388608,
+  "row_fields": {
+    "name": ["alarm_name"],
+    "sync": ["sip_sync_status"],
+    "priority": ["emergency_degree"],
+    "host_ip": ["host_ip"],
+    "tags": ["tag", "tags", "alarm_tags"],
+    "direction": ["attack_direction"],
+    "threat": ["manage_sub_type_cn"],
+    "status": ["event_status"],
+    "source": ["alarm_source"],
+    "created": ["create_time"],
+    "latest": ["latest_time"]
+  },
+  "maps": {
+    "priority": {"critical": "紧急", "high": "高", "middle": "中", "low": "低"},
+    "direction": {"0": "未知", "1": "内-外", "2": "外-内"},
+    "status": {"event": "生成时间（手动）", "auto_event": "生成事件（自动）", "finished": "已完成"},
+    "service": {"0": "服务内（7*24H）"},
+    "source": {},
+    "sync": {}
+  },
+  "body": {
+    "order": {"latest_time": "desc"}, "offset": 0, "limit": 10,
+    "alarm_id": "", "alarm_name": "", "alarm_source": ["xdr_incident", "mssp"],
+    "asset_type": -1, "attack_direction": -1, "attack_state": "all", "certainty_level": "all",
+    "company_id": [], "create_time": [], "current_operator": "", "dependability": "all",
+    "dst_ip": "", "emergency_degree": "all", "event_id": "", "event_status": ["event", "auto_event"],
+    "examine_uid": "", "host_ip": "", "hostname": "", "hw_status": -1, "ioc_value": "",
+    "is_default": 0, "latest_time": [], "manage_type": [], "more_search": "", "my_customer": 0,
+    "principal_filter": "all", "protection_type": [], "risk_level": "all", "rule_id": "",
+    "screen_tag": "", "service_group_id_list": [], "service_status": [0], "sip_sync_status": "all",
+    "source": [], "src_ip": "", "tag": "", "task_name": "", "usecase_id": ""
+  }
+}

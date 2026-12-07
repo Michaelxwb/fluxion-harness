@@ -14,6 +14,7 @@ from typing import Any
 
 from muad_common import SharedSettings
 from muad_contracts import ChannelContext, MessageInput, RunRequest
+from muad_im_gateway.application.progress import ActivityMessages
 from muad_im_gateway.application.runtime_client import RuntimeClient
 from muad_im_gateway.main import app as gateway_app
 from sqlalchemy import text
@@ -34,8 +35,8 @@ from tests.acceptance.im_gateway.environment import (
 from tests.e2e.wecom_probe_app import frame_text
 
 
-def _catalog_message(code: str) -> str:
-    return str(gateway_app.state.message_catalog.message(code, "zh-CN"))
+def _activity_message(key: str) -> str:
+    return ActivityMessages(gateway_app.state.message_catalog.file_path, "zh-CN").fixed(key)
 WAIT_TIMEOUT_SEC = 150.0
 REPLY_TIMEOUT_SEC = 120.0
 
@@ -196,7 +197,7 @@ async def _seed_run(
                         "INSERT INTO runtime.run_interrupt "
                         "(tenant_id, run_id, conversation_id, interrupt_type, prompt_text, "
                         "options_json, status) "
-                        "VALUES (:t, :r, :c, 'CONFIRM', 'continue?', '[]'::jsonb, 'WAITING')"
+                        "VALUES (:t, :r, :c, 'HUMAN_INPUT', 'continue?', '[]'::jsonb, 'WAITING')"
                     ),
                     {"t": stack.tenant_id, "r": run_id, "c": conversation_id},
                 )
@@ -421,7 +422,7 @@ async def test_e04_busy_run_is_rejected_without_new_run(gateway_stack: GatewaySt
     )
     before = len(_replies(gateway_stack))
     await _push(gateway_stack, text="忙碌时的普通消息")
-    expected = _catalog_message("RUN_BUSY")
+    expected = _activity_message("run_busy_new_message")
     await _wait_for(
         lambda: any(expected in text for text in _replies(gateway_stack)[before:]),
         what="忙碌未被拒绝为 RUN_BUSY 文案",
@@ -429,6 +430,7 @@ async def test_e04_busy_run_is_rejected_without_new_run(gateway_stack: GatewaySt
     )
     replies = "".join(_replies(gateway_stack)[before:])
     assert "/stop" in replies, replies  # 文案提示可用 /stop
+    assert "上一条" in replies, replies  # 明确说明上一条还在处理
     after_runs = await _scalar(
         "SELECT count(*) FROM runtime.run_record WHERE tenant_id = :t", {"t": gateway_stack.tenant_id}
     )

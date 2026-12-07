@@ -46,6 +46,7 @@ class _Replies:
     def __init__(self) -> None:
         self.streams: list[tuple[str, str]] = []
         self.finished: list[str] = []
+        self.finished_flag = False
 
     async def resolve_message(self, **_: object) -> _Target:
         return _Target()
@@ -54,7 +55,7 @@ class _Replies:
         return None
 
     async def is_finished(self, **_: object) -> bool:
-        return False
+        return self.finished_flag
 
     async def remember_stream(self, *, stream_id: str, last_text: str, **_: object) -> None:
         self.streams.append((stream_id, last_text))
@@ -183,6 +184,47 @@ async def test_terminal_is_never_merged_and_carries_the_full_text() -> None:
     assert replies.finished == ["m-1"]
 
 
+async def test_body_frames_keep_the_latest_status_line_until_terminal() -> None:
+    """正文帧也带上状态行：否则「正在回复」随正文出现就消失，只剩最后一片状态。"""
+    now = [100.0]
+    executor, channel, _ = _executor(now)
+
+    await executor.execute(
+        _command(DeliveryKind.DELTA, payload={"status": True}, text="🔵 思考中 · 已执行 00:00")
+    )
+    now[0] += 2.0
+    await executor.execute(_command(DeliveryKind.DELTA, text="正文"))
+    assert channel.frames[-1] == ("🔵 思考中 · 已执行 00:00\n\n正文", False)
+
+    terminal = await executor.execute(
+        _command(DeliveryKind.TERMINAL, text="正文", delivery_key="run:x:terminal")
+    )
+    assert terminal.status is CommandStatus.DELIVERED
+    assert channel.frames[-1] == ("正文", True), "终态是完整替换，不能把状态行留在回答里"
+
+
+async def test_coalesced_status_still_updates_the_next_body_frame() -> None:
+    """被合并的状态帧也要更新缓存：下一帧正文带最新计时，而不是冻结在旧值。"""
+    now = [100.0]
+    executor, channel, _ = _executor(now)
+
+    await executor.execute(
+        _command(DeliveryKind.DELTA, payload={"status": True}, text="🔵 思考中 · 已执行 00:00")
+    )
+    now[0] += 1.0
+    await executor.execute(_command(DeliveryKind.DELTA, text="正文"))
+    now[0] += 0.5
+    await executor.execute(
+        _command(DeliveryKind.DELTA, payload={"status": True}, text="🔵 思考中 · 已执行 00:01")
+    )
+    now[0] += 0.5
+    await executor.execute(_command(DeliveryKind.DELTA, text="续"))
+    assert channel.frames[-1] == (
+        "🔵 思考中 · 已执行 00:01\n\n正文续",
+        False,
+    )
+
+
 async def test_different_messages_do_not_share_the_budget() -> None:
     now = [100.0]
     executor, channel, _ = _executor(now)
@@ -241,3 +283,58 @@ async def test_delivery_terminal_keeps_newer_buffer_text() -> None:
         )
     )
     assert channel.frames[-1] == ("记忆已保存。请确认是否保存这条偏好。", True)
+
+
+async def test_late_question_after_finished_stream_is_actively_sent_not_false_success() -> None:
+    """原回复流已关闭时，迟到提问必须走主动发送；不能返回 DELIVERED 而实际零发送。"""
+    now = [100.0]
+    executor, channel, replies = _executor(now)
+    replies.finished_flag = True
+
+    result = await executor.execute(
+        _command(
+            DeliveryKind.TERMINAL,
+            text="请选择导出范围",
+            payload={"question": True},
+        )
+    )
+
+    assert result.status is CommandStatus.DEGRADED
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.actives == ["请选择导出范围"]
+    assert channel.frames == []
+
+
+async def test_late_text_after_finished_stream_is_actively_sent_not_dropped() -> None:
+    """独立文本在流关闭后必须主动发送；静默 ACCEPTED 会让 Gateway 误 ACK。"""
+    now = [100.0]
+    executor, channel, replies = _executor(now)
+    replies.finished_flag = True
+
+    result = await executor.execute(
+        _command(DeliveryKind.TEXT, text="这次回答没有生效：问题已结束")
+    )
+
+    assert result.status is CommandStatus.DEGRADED
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.actives == ["这次回答没有生效：问题已结束"]
+
+
+async def test_late_receipt_after_finished_stream_is_actively_sent() -> None:
+    """错误回执在流关闭后也要主动发送，并如实返回 DEGRADED。"""
+    now = [100.0]
+    executor, channel, replies = _executor(now)
+    replies.finished_flag = True
+
+    result = await executor.execute(
+        _command(
+            DeliveryKind.TERMINAL,
+            text="这次回答没有生效",
+            delivery_key="gateway:error:m-1",
+            payload={"receipt": True},
+        )
+    )
+
+    assert result.status is CommandStatus.DEGRADED
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.actives == ["这次回答没有生效"]

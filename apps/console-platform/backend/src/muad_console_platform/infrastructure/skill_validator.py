@@ -27,6 +27,8 @@ from pydantic import ValidationError
 ZIP_BYTES_LIMIT = 50 * 1024 * 1024
 UNPACKED_BYTES_LIMIT = 200 * 1024 * 1024
 ENTRY_LIMIT = 2000
+VALIDATION_READY = "READY"
+VALIDATION_INVALID = "INVALID"
 SKILL_FILE_NAME = "SKILL.md"
 ARCHIVE_EXTENSIONS = frozenset({".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"})
 ALLOWED_EXTENSIONS = frozenset(
@@ -281,9 +283,10 @@ def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
     package_root, inner_dir = _locate_package_root(temp_root)
     package = _load_package(package_root)
     _scan_secrets(package_root)
+    entrypoint = _declared_entrypoint(package_root)
+    _require_invocation_contract(package, entrypoint)
     author = _package_author(package_root)
     frontmatter = _frontmatter(package.manifest)
-    entrypoint = _declared_entrypoint(package_root)
     bound_contract = _bind_result_contract(package.manifest, entrypoint, data)
     if bound_contract is not None:
         frontmatter["result_contract"] = bound_contract.model_dump(mode="json")
@@ -304,6 +307,19 @@ def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
 def require_result_entrypoint(value: str | None, package: ValidatedSkillPackage) -> None:
     if package.manifest.result_contract is not None and value not in (None, package.entrypoint):
         raise invalid_package("RESULT_CONTRACT_ENTRYPOINT_MISMATCH")
+
+
+def _require_invocation_contract(
+    package: SkillPackage, entrypoint: str | None
+) -> None:
+    """Executable Skills must declare how their default entrypoint receives arguments."""
+    if entrypoint is None and not package.scripts():
+        return
+    if package.manifest.invocation_contract is None:
+        raise invalid_package(
+            "MANIFEST_INVALID",
+            detail="executable Skills must declare invocation_contract",
+        )
 
 
 def _bind_result_contract(

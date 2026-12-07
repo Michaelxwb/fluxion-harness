@@ -1,5 +1,8 @@
 ---
-{"description": "长期记忆协议", "next_rule": 1}
+{
+  "description": "长期记忆协议",
+  "next_rule": 2
+}
 ---
 
 # harness-memory
@@ -15,6 +18,8 @@
 
 - [RULE-memory-005] 只有 COMPLETED Run 可入队持久 consolidation job；唯一 job、claim epoch/lease 和终态共同 fence 提交权。输入事件 through_seq、摘要自身 seq/覆盖边界、hash、scope revision 与来源 Run 策略首次冻结后重试不刷新；独立 provider 使用冻结主模型、实时凭据并显式关闭。模型调用次数不保证一次，持久效果/历史/完成事件/job 终态必须同事务最多一次；失败整批回滚，warning/metric 可见，主 Run 终态不变。
 - [RULE-memory-006] 新 Run/job 冻结完整 memory 设置、工具历史预算及提炼能力；设置执行期不重读，在线硬额度只提高，降低必须维护窗口排空。迁移需排空所有旧在途 Run/Task/job。开发阶段无历史数据，v2 允许原地重建 user_memory/history：不保留 legacy incarnation 或 legacy_snapshots_json，不伪造确认来源。迁移和 ORM 约束/索引同构；移除旧 ratio/source_type 协议，不新增兼容写层：v2 行只写 memory_kind，legacy 行（经验/TASK_STATE）仍以 category 判别，二者不互相填充。
+
+- [RULE-001] 记忆确认的展示与消费：候选提示以普通助手消息（`message.completed`）展示并进入历史，`MEMORY_CONFIRMATION_REQUIRED` 只作为内部证据行保留（不投影公开事件、不携带卡片 DTO）；只有真实用户文本 `确认`/`拒绝`/`确认 <id>` 能消费候选，无效或缺失动词不得保存记忆，也不得由模型从自然语言推断同意。
 
 ## Conventions
 
@@ -48,3 +53,5 @@
 - {"source":"2026-11-14/user-memory-retrieval-optimization/user-memory-retrieval-optimization.md#TASK-006#DELTA-001","op":"update","rule":"RULE-memory-003","payload_sha256":"01c40a092c2bf7779cf60c5eab413e65fca569a683616d82e69cb4b53be88a6f","at":"2026-11-14T19:02:02.474Z"}
 
 - {"source":"2026-11-15/scheduled-task-v2/scheduled-task-v2.md#TASK-010#DELTA-002","op":"update","rule":"RULE-memory-003","payload_sha256":"9dc9a162f72f5c2907f0d513c27ef2184bfe9dcafa80166c1f35307c628abe39","at":"2026-11-16T05:09:15.751Z"}
+
+- {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-003#DELTA-001","op":"add","rule":"RULE-001","payload_sha256":"a90b03419b6b9522a53632467352845b83f76995bde7c6afb143b9219f47946f","at":"2026-12-06T05:54:12.483Z"}

@@ -9,8 +9,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from muad_agent_runtime.infrastructure.models.runtime import EgressAudit
 from muad_console_platform.application.audit_query_service import format_console_time
-from muad_console_platform.infrastructure.repositories.overview_models import OverviewPayload
+from muad_console_platform.infrastructure.db import get_session_factory
+from muad_console_platform.infrastructure.repositories.overview_models import EgressTargets, OverviewPayload
 from muad_console_platform.main import app
 
 from console_platform.conftest import TenantContext
@@ -326,3 +328,57 @@ def test_console_time_formatter_uses_explicit_display_timezone(zone: str, expect
 def test_console_time_formatter_default_uses_utc_offset() -> None:
     value = datetime(2026, 10, 11, 10, tzinfo=UTC)
     assert format_console_time(value) == "2026-10-11 10:00:00+00:00"
+
+
+async def test_egress_targets_paginates_groups_with_the_same_window_and_totals(
+    client: AsyncClient, overview_tenant: TenantContext,
+) -> None:
+    tenant = overview_tenant.tenant_id
+    user, task = uuid.uuid4(), uuid.uuid4()
+
+    def attempt(path: str, **overrides: object) -> EgressAudit:
+        values = dict(
+            tenant_id=tenant, user_id=user, task_id=task, target_type="HTTP", target="https://example.test",
+            operation=f"GET /{path}", method="GET", policy_decision="ALLOW",
+            result_status="COMPLETED", create_time=NOW,
+        )
+        return EgressAudit(**(values | overrides))
+
+    async with get_session_factory()() as session:
+        session.add_all([attempt(f"v{index:03}") for index in range(103)])
+        session.add_all([
+            attempt("v010", result_status="BLOCKED", policy_decision="DENY"),
+            attempt("other-tenant", tenant_id=f"{tenant}-other"),
+            attempt("deleted", is_deleted=True),
+            attempt("in-progress", phase="started"),
+            attempt("outside-today", create_time=NOW - timedelta(days=2)),
+        ])
+        await session.commit()
+
+    pages = {}
+    for options in ({}, {"page": 2}, {"page": 12}, *({"page_size": size} for size in (20, 50, 100))):
+        response = await client.get("/api/v1/egress/targets", params={"days": 1, **options})
+        assert response.status_code == 200, response.text
+        data = EgressTargets.model_validate(response.json()["data"])
+        assert data.total == 103 and data.request_count == 104 and data.blocked_count == 1
+        pages[data.page, data.page_size] = data.items
+    first, second = pages[1, 10], pages[2, 10]
+    assert len(first) == len(second) == 10
+    assert first[0].url == "https://example.test/v010"
+    assert first[0].request_count == 2 and first[0].blocked_count == 1
+    assert {row.url for row in first}.isdisjoint(row.url for row in second)
+    assert pages[12, 10] == []
+    assert all(len(pages[1, size]) == size for size in (20, 50, 100))
+    assert (await _overview(client, days=1)).egress.top_targets == first
+    assert (await client.get("/api/v1/egress/targets", params={"page_size": 101})).status_code == 422
+
+
+async def test_egress_targets_empty_and_authentication(
+    client: AsyncClient, overview_tenant: TenantContext,
+) -> None:
+    response = await client.get("/api/v1/egress/targets")
+    data = EgressTargets.model_validate(response.json()["data"])
+    assert data.total == data.request_count == 0
+    assert data.items == []
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as anonymous:
+        assert (await anonymous.get("/api/v1/egress/targets")).status_code == 401

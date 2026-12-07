@@ -1,7 +1,81 @@
 # ruff: noqa: E501
 """One read-only SQL snapshot: aggregate before joining to avoid multiplying facts."""
 
-OVERVIEW_SQL = """
+_EGRESS_REQUESTS = """
+egress_requests AS MATERIALIZED (
+  SELECT CASE WHEN method IS NOT NULL AND left(operation, length(method) + 2) = method || ' /'
+    THEN target || substring(operation FROM length(method) + 2) ELSE target END AS url,
+    method, platform_id, result_status, policy_decision, latency_ms
+  FROM runtime.egress_audit
+  WHERE tenant_id = :tenant_id AND NOT is_deleted
+    AND target_type = 'HTTP' AND phase = 'completed'
+    AND create_time >= :start AND create_time <= :now
+)
+"""
+
+_EGRESS_GROUPS = """
+egress_groups AS (
+  SELECT url, method, platform_id, count(*) AS request_count,
+    count(*) FILTER (WHERE policy_decision IN ('DENY','BLOCKED') OR result_status = 'BLOCKED') AS blocked_count
+  FROM egress_requests GROUP BY url, method, platform_id
+)
+"""
+
+_EGRESS_ORDER = "request_count DESC, url, method, platform_id"
+
+_EGRESS_PLATFORMS = """
+egress_platforms AS (
+  SELECT e.*, matched.platform_name FROM egress_page e
+  LEFT JOIN LATERAL (
+    SELECT CASE WHEN count(*) = 1 THEN min(name) END AS platform_name FROM (
+      SELECT p.name, dense_rank() OVER (ORDER BY
+        (p.id = e.platform_id) DESC NULLS LAST,
+        length(rtrim(p.resolver_config_json->>'base_url', '/')) DESC NULLS LAST) AS priority
+      FROM control.project_platform p
+      WHERE p.tenant_id = :tenant_id AND NOT p.is_deleted AND (
+        p.id = e.platform_id OR (e.platform_id IS NULL AND (
+          e.url = rtrim(p.resolver_config_json->>'base_url', '/') OR
+          left(e.url, length(rtrim(p.resolver_config_json->>'base_url', '/')) + 1) =
+            rtrim(p.resolver_config_json->>'base_url', '/') || '/')))
+    ) candidates WHERE priority = 1
+  ) matched ON true
+)
+"""
+
+_EGRESS_SUMMARY = """
+jsonb_build_object(
+    'request_count', (SELECT count(*) FROM egress_requests),
+    'sent_count', (SELECT count(*) FROM egress_requests WHERE policy_decision IN ('ALLOW','ALLOWED')),
+    'completed_count', (SELECT count(*) FROM egress_requests WHERE result_status IN ('OK','COMPLETED','SUCCESS')),
+    'failed_count', (SELECT count(*) FROM egress_requests WHERE result_status IN ('FAILED','ERROR','TIMEOUT')),
+    'blocked_count', (SELECT count(*) FROM egress_requests WHERE policy_decision IN ('DENY','BLOCKED') OR result_status = 'BLOCKED'),
+    'average_latency_ms', (SELECT avg(latency_ms) FROM egress_requests WHERE latency_ms IS NOT NULL)
+)
+"""
+
+_EGRESS_ROWS = f"""
+coalesce((SELECT jsonb_agg(jsonb_build_object(
+      'url', url, 'method', method, 'platform_name', platform_name,
+      'request_count', request_count, 'blocked_count', blocked_count
+    ) ORDER BY {_EGRESS_ORDER}) FROM egress_platforms), '[]'::jsonb)
+"""
+
+EGRESS_TARGETS_SQL = f"""
+WITH {_EGRESS_REQUESTS}, {_EGRESS_GROUPS}, totals AS (
+  SELECT count(*) AS total FROM egress_groups
+), egress_page AS (
+  SELECT * FROM egress_groups
+  ORDER BY {_EGRESS_ORDER} LIMIT :page_size OFFSET :offset
+), {_EGRESS_PLATFORMS}
+SELECT jsonb_build_object(
+  'summary', {_EGRESS_SUMMARY},
+  'items', {_EGRESS_ROWS},
+  'total', total
+)
+FROM totals
+"""
+
+OVERVIEW_SQL = f"""
 WITH all_runs AS MATERIALIZED (
   SELECT id, tenant_id, agent_id, user_id, status, create_time, start_time, end_time
   FROM runtime.run_record
@@ -31,35 +105,9 @@ WITH all_runs AS MATERIALIZED (
     (CAST(:now AS timestamptz) AT TIME ZONE :tz)::date,
     interval '1 day'
   ) AS day
-), egress_requests AS MATERIALIZED (
-  SELECT CASE WHEN method IS NOT NULL AND left(operation, length(method) + 2) = method || ' /'
-    THEN target || substring(operation FROM length(method) + 2) ELSE target END AS url,
-    method, platform_id, result_status, policy_decision, latency_ms
-  FROM runtime.egress_audit
-  WHERE tenant_id = :tenant_id AND NOT is_deleted
-    AND target_type = 'HTTP' AND phase = 'completed'
-    AND create_time >= :start AND create_time <= :now
-), egress_top AS (
-  SELECT url, method, platform_id, count(*) AS request_count,
-    count(*) FILTER (WHERE policy_decision IN ('DENY','BLOCKED') OR result_status = 'BLOCKED') AS blocked_count
-  FROM egress_requests GROUP BY url, method, platform_id
-  ORDER BY request_count DESC, url, method, platform_id LIMIT 10
-), egress_platforms AS (
-  SELECT e.*, matched.platform_name FROM egress_top e
-  LEFT JOIN LATERAL (
-    SELECT CASE WHEN count(*) = 1 THEN min(name) END AS platform_name FROM (
-      SELECT p.name, dense_rank() OVER (ORDER BY
-        (p.id = e.platform_id) DESC NULLS LAST,
-        length(rtrim(p.resolver_config_json->>'base_url', '/')) DESC NULLS LAST) AS priority
-      FROM control.project_platform p
-      WHERE p.tenant_id = :tenant_id AND NOT p.is_deleted AND (
-        p.id = e.platform_id OR (e.platform_id IS NULL AND (
-          e.url = rtrim(p.resolver_config_json->>'base_url', '/') OR
-          left(e.url, length(rtrim(p.resolver_config_json->>'base_url', '/')) + 1) =
-            rtrim(p.resolver_config_json->>'base_url', '/') || '/')))
-    ) candidates WHERE priority = 1
-  ) matched ON true
-), run_stats AS (
+), {_EGRESS_REQUESTS}, {_EGRESS_GROUPS}, egress_page AS (
+  SELECT * FROM egress_groups ORDER BY {_EGRESS_ORDER} LIMIT 10
+), {_EGRESS_PLATFORMS}, run_stats AS (
   SELECT count(*) AS total, count(DISTINCT user_id) AS active_users,
     count(*) FILTER (WHERE status = 'FAILED') AS failed,
     100.0 * count(*) FILTER (WHERE status = 'COMPLETED') /
@@ -161,9 +209,9 @@ SELECT jsonb_build_object(
   ),
   'status', jsonb_build_object(
     'runs', coalesce((SELECT jsonb_object_agg(status, total) FROM
-      (SELECT status, count(*) AS total FROM period_runs GROUP BY status) s), '{}'::jsonb),
+      (SELECT status, count(*) AS total FROM period_runs GROUP BY status) s), '{{}}'::jsonb),
     'tasks', coalesce((SELECT jsonb_object_agg(status, total) FROM
-      (SELECT status, count(*) AS total FROM period_tasks GROUP BY status) s), '{}'::jsonb)
+      (SELECT status, count(*) AS total FROM period_tasks GROUP BY status) s), '{{}}'::jsonb)
   ),
   'agent_ranking', coalesce((SELECT jsonb_agg(jsonb_build_object(
     'agent_id', agent_id, 'agent_name', agent_name, 'run_count', run_count)

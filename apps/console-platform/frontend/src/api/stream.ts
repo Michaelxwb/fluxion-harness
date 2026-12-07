@@ -25,13 +25,11 @@
 import { currentLocale } from '../i18n';
 import type {
   RunStatus,
-  SchedulePreview,
   WebchatAttachment,
   WebchatClientConfig,
   WebchatClientTransport,
-  WebchatConfirmation,
   WebchatExecutionStatus,
-  WebchatScheduleDraftReady,
+  WebchatHistoryMessage,
   WebchatToolProgress
 } from '../modules/webchat/types';
 
@@ -309,9 +307,14 @@ export type ReplyStreamUpdate =
     }
   | { kind: 'terminal'; seq: number; status: RunStatus }
   | { kind: 'error'; seq: number; code: string; retryable: boolean; hasReply: boolean }
-  | { kind: 'confirmation'; seq: number; data: WebchatConfirmation }
   | { kind: 'artifact'; seq: number; data: WebchatAttachment }
-  | { kind: 'schedule-draft'; seq: number; data: WebchatScheduleDraftReady }
+  | {
+      kind: 'completed-message';
+      seq: number;
+      data: WebchatHistoryMessage;
+      /** 已完成消息是新的气泡：调用方清空当前流式正文与回复代。 */
+      resetReply: true;
+    }
   | { kind: 'checkpoint'; cursor: number }
   | { kind: 'ignored'; seq: number; reason: ReplyIgnoreReason };
 
@@ -631,20 +634,18 @@ function applyDataFrameEvent(
     state.applied = parsed.seq;
     return { kind: 'error', seq: parsed.seq, code, retryable, hasReply };
   }
-  if (frame.event === 'confirmation.required') {
-    const data = readConfirmation(parsed.data);
-    state.applied = parsed.seq;
-    return { kind: 'confirmation', seq: parsed.seq, data };
-  }
   if (frame.event === 'artifact.created') {
     const data = readAttachment(parsed.data);
     state.applied = parsed.seq;
     return { kind: 'artifact', seq: parsed.seq, data };
   }
-  if (frame.event === 'schedule.draft.ready') {
-    const data = readScheduleDraft(parsed.data);
+  if (frame.event === 'message.completed') {
+    const data = readCompletedMessage(parsed.data);
     state.applied = parsed.seq;
-    return { kind: 'schedule-draft', seq: parsed.seq, data };
+    // 新消息已落消息列表；后续增量从新气泡开始，重连也不能把旧正文再拼回来。
+    state.text = '';
+    state.generation = null;
+    return { kind: 'completed-message', seq: parsed.seq, data, resetReply: true };
   }
   throw new WebchatStreamError('MALFORMED_FRAME', `unknown public event type: ${frame.event}`);
 }
@@ -706,101 +707,30 @@ export function createReplyStreamCollector(
 
 /** 工具进度：只认公开契约的三种取值，坏载荷显式失败（不静默当成正常事件）。 */
 
-const SCHEDULE_MODES = new Set<string>(['REMINDER', 'SKILL', 'AGENTIC']);
-const DELIVERY_INTENTS = new Set<string>(['PUSH', 'NONE']);
-const PAYLOAD_KINDS = new Set<string>(['REMINDER', 'SKILL_PLAN', 'AGENT_TURN']);
-const BUDGET_SOURCES = new Set<string>(['PLATFORM', 'NONE']);
-
-function readStringList(source: Record<string, unknown>, key: string): string[] {
-  const value = source[key];
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', `payload.${key} must be an array`);
+/** `message.completed` 的载荷与历史消息同形：校验身份/角色/正文，附件走同一投影。 */
+function readCompletedMessage(source: Record<string, unknown>): WebchatHistoryMessage {
+  const role = readString(source, 'role');
+  if (role !== 'ASSISTANT') {
+    throw new WebchatStreamError('MALFORMED_FRAME', 'message.completed must carry an assistant message');
   }
-  return value.map((item) => {
-    if (typeof item !== 'string' || item === '') {
-      throw new WebchatStreamError('MALFORMED_FRAME', `payload.${key} entries must be non-empty strings`);
+  const rawAttachments = source['attachments'];
+  if (rawAttachments !== undefined && rawAttachments !== null && !Array.isArray(rawAttachments)) {
+    throw new WebchatStreamError('MALFORMED_FRAME', 'message.completed attachments must be an array');
+  }
+  const attachments = (rawAttachments ?? []).map((item) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new WebchatStreamError('MALFORMED_FRAME', 'message.completed attachment must be an object');
     }
-    return item;
+    return readAttachment(item as Record<string, unknown>);
   });
-}
-
-function readScheduleDiff(source: Record<string, unknown>): SchedulePreview['diff'] {
-  const value = source['diff'];
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', 'schedule draft preview.diff must be an array');
-  }
-  return value.map((entry) => {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-      throw new WebchatStreamError('MALFORMED_FRAME', 'schedule draft diff entry must be an object');
-    }
-    const record = entry as Record<string, unknown>;
-    return { field: readString(record, 'field'), before: record['before'], after: record['after'] };
-  });
-}
-
-/** `schedule.draft.ready` 的卡片载荷：与 `muad_contracts.webchat.WebchatScheduleDraftReady` 同形。 */
-function readScheduleDraft(source: Record<string, unknown>): WebchatScheduleDraftReady {
-  const kind = readString(source, 'kind');
-  if (kind !== 'CREATE' && kind !== 'UPDATE') {
-    throw new WebchatStreamError('MALFORMED_FRAME', `unknown schedule draft kind: ${kind}`);
-  }
-  const mode = readString(source, 'mode');
-  if (!SCHEDULE_MODES.has(mode)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', `unknown schedule mode: ${mode}`);
-  }
-  const previewSource = readObject(source, 'preview');
-  const previewMode = readString(previewSource, 'mode');
-  if (!SCHEDULE_MODES.has(previewMode)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', `unknown preview mode: ${previewMode}`);
-  }
-  const delivery = readString(previewSource, 'delivery');
-  if (!DELIVERY_INTENTS.has(delivery)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', `unknown delivery intent: ${delivery}`);
-  }
-  const payload = readObject(previewSource, 'payload');
-  const payloadKind = readString(payload, 'kind');
-  if (!PAYLOAD_KINDS.has(payloadKind)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', `unknown schedule payload kind: ${payloadKind}`);
-  }
-  const sessionTarget = readString(previewSource, 'session_target');
-  if (!['isolated', 'current', 'main'].includes(sessionTarget) && !sessionTarget.startsWith('session:')) {
-    throw new WebchatStreamError('MALFORMED_FRAME', `unknown session target: ${sessionTarget}`);
-  }
-  const toolsAllow = readStringList(previewSource, 'tools_allow');
-  const budgetSourceLabel = readString(previewSource, 'budget_source');
-  if (!BUDGET_SOURCES.has(budgetSourceLabel)) {
-    throw new WebchatStreamError(
-      'MALFORMED_FRAME',
-      `unknown schedule budget source: ${budgetSourceLabel}`
-    );
-  }
-  const dependencies = readStringList(previewSource, 'dependencies');
-  const budgetSource = previewSource['budget'];
-  if (typeof budgetSource !== 'object' || budgetSource === null || Array.isArray(budgetSource)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', 'schedule draft preview.budget must be an object');
-  }
   return {
-    draft_id: readString(source, 'draft_id'),
-    draft_hash: readString(source, 'draft_hash'),
-    kind,
-    mode: mode as WebchatScheduleDraftReady['mode'],
-    preview: {
-      mode: previewMode as WebchatScheduleDraftReady['mode'],
-      payload: payload as WebchatScheduleDraftReady['preview']['payload'],
-      session_target: sessionTarget as WebchatScheduleDraftReady['preview']['session_target'],
-      what: readString(previewSource, 'what'),
-      when: readString(previewSource, 'when'),
-      first_fire_at: readString(previewSource, 'first_fire_at'),
-      delivery: delivery as WebchatScheduleDraftReady['preview']['delivery'],
-      tools_allow: toolsAllow,
-      budget_source: budgetSourceLabel as WebchatScheduleDraftReady['preview']['budget_source'],
-      dependencies,
-      budget: budgetSource as Record<string, unknown>,
-      diff: readScheduleDiff(previewSource)
-    },
-    expires_at: readString(source, 'expires_at')
+    event_id: readString(source, 'event_id'),
+    seq: readCount(source, 'seq', 1),
+    run_id: readString(source, 'run_id'),
+    role,
+    text: readString(source, 'text'),
+    attachments,
+    created_at: readString(source, 'created_at')
   };
 }
 
@@ -818,32 +748,6 @@ function readToolProgress(source: Record<string, unknown>): WebchatToolProgress 
     name,
     phase,
     status: status === 'OK' || status === 'ERROR' ? status : null
-  };
-}
-
-function readConfirmation(source: Record<string, unknown>): WebchatConfirmation {
-  const options = source['options'];
-  // options 允许为空（纯自由文本问询 free_text）：此时不解析选项，由卡片渲染成输入框。
-  if (!Array.isArray(options)) {
-    throw new WebchatStreamError('MALFORMED_FRAME', 'confirmation options must be an array');
-  }
-  const parsed = options.map((option) => {
-    if (typeof option !== 'object' || option === null) {
-      throw new WebchatStreamError('MALFORMED_FRAME', 'confirmation option must be an object');
-    }
-    const record = option as Record<string, unknown>;
-    return { value: readString(record, 'value'), label: readString(record, 'label') };
-  });
-  return {
-    submission_id: readString(source, 'submission_id'),
-    source_event_id: readString(source, 'source_event_id'),
-    prompt: readString(source, 'prompt'),
-    options: parsed,
-    expires_at: readString(source, 'expires_at'),
-    // 必须原样透传，否则卡片拿不到这些标志（allow_custom 决定是否显示输入框、multi_select 决定多选、free_text 决定纯文本问询）。
-    allow_custom: source['allow_custom'] === true,
-    multi_select: source['multi_select'] === true,
-    free_text: source['free_text'] === true
   };
 }
 

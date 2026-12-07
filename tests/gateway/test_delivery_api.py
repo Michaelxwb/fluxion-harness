@@ -23,8 +23,9 @@ from muad_contracts import (
     DeliveryRequest,
     DeliveryResponse,
 )
+from muad_contracts.im import DeliveryKind
 from muad_im_connector.channels.wecom.adapter import ConnectionState, WeComAdapter
-from muad_im_gateway.api.delivery import _dedupe_key
+from muad_im_gateway.api.delivery import _build_command, _dedupe_key
 from muad_im_gateway.api.deps import (
     get_artifact_resolver,
     get_console_client,
@@ -1191,6 +1192,22 @@ async def test_terminal_delivery_renders_abandoned_as_broken_stream_text() -> No
         )
     assert response.status_code == 200, response.text
     assert "中断" in adapter.sent[0][1].text
+
+
+async def test_question_delivery_targets_the_original_reply_stream(catalog) -> None:
+    body = DeliveryRequest.model_validate(
+        delivery_body()
+        | {
+            "message": {"type": "question", "text": "请确认"},
+            "message_id": "inbound-1",
+        }
+    )
+
+    command = await _build_command(body, catalog, None)
+
+    assert command.kind is DeliveryKind.TERMINAL
+    assert command.message_id == "inbound-1"
+    assert command.payload == {"question": True}
 
 
 def test_dedupe_key_is_partitioned_by_target() -> None:

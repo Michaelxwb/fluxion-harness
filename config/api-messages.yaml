@@ -224,6 +224,16 @@ codes:
     messages:
       zh-CN: "记忆确认无效，请回复“确认”或“拒绝”（也可使用展示的候选编号）"
       en-US: "Invalid memory confirmation; reply “确认” or “拒绝” (or use the displayed candidate number)"
+  HUMAN_INPUT_INVALID:
+    http_status: 400
+    messages:
+      zh-CN: "这个回答无效，请按当前问题的编号或格式回复"
+      en-US: "That answer is invalid; reply with one of the displayed numbers or the requested format"
+  HUMAN_INPUT_CLOSED:
+    http_status: 409
+    messages:
+      zh-CN: "这个问题已经结束，请直接发送新的问题"
+      en-US: "This question is already closed; send a new message instead"
   MEMORY_CONFIRMATION_PENDING:
     http_status: 409
     messages:
@@ -643,6 +653,12 @@ codes:
       zh-CN: Bot 账号不存在或已禁用
       en-US: The bot account does not exist or is disabled
 
+  IM_DELIVERY_OUTCOME_UNKNOWN:
+    http_status: 504
+    messages:
+      zh-CN: 等待投递回执超时，送达状态未知
+      en-US: The delivery receipt timed out and the delivery status is unknown
+
   # 出站产物交付（attachment-round-trip TASK-006）。文案由**模型转达给用户**，
   # 所以要说清"东西没送到"以及"能不能重试"，不能只给一个冷冰冰的码。
   ARTIFACT_DELIVERY_UNAVAILABLE:
@@ -780,8 +796,8 @@ codes:
   RUN_BUSY:
     http_status: 409
     messages:
-      zh-CN: 当前会话已有任务执行中，可发送 /stop 停止
-      en-US: This conversation already has a running task. Send /stop to cancel.
+      zh-CN: 当前还在处理上一条消息，请稍后重试；要换话题请先发 /stop。
+      en-US: The previous message is still being processed. Retry later, or send /stop before switching topics.
 
   NO_ACTIVE_RUN:
     http_status: 404
@@ -818,8 +834,8 @@ codes:
   ATTACHMENT_TYPE_NOT_ALLOWED:
     http_status: 400
     messages:
-      zh-CN: 不支持该附件类型（{type}），仅支持：{allowed}
-      en-US: Unsupported attachment type ({type}). Accepted types are {allowed}.
+      zh-CN: 不支持该附件类型（{type}）
+      en-US: Unsupported attachment type ({type}).
 
   ATTACHMENT_TOO_LARGE:
     http_status: 400
@@ -1111,6 +1127,9 @@ activity_messages:
     stop_cancelled:
       zh-CN: 当前任务已停止
       en-US: The current task has been stopped.
+    run_busy_new_message:
+      zh-CN: 上一条还在处理，这条暂未处理。稍后回复可能和新问题无关；可稍后重发，或发 /stop 停止。
+      en-US: Previous message still processing; this one isn't handled. Any later reply may not match your new question. Resend later or send /stop.
     skills_unavailable:
       zh-CN: 技能列表暂不可用
       en-US: The skill list is temporarily unavailable.
@@ -1120,18 +1139,192 @@ activity_messages:
     skills_header:
       zh-CN: '**可用技能（{count}）**'
       en-US: '**Available skills ({count})**'
-    confirm_usage:
-      zh-CN: '用法：/confirm <草稿编号>'
-      en-US: 'Usage: /confirm <draft-id>'
-    confirm_unsupported:
-      zh-CN: 当前入口不支持确认定时任务
-      en-US: This entry does not support confirming scheduled tasks.
-    confirm_done:
-      zh-CN: 已确认，定时任务已生效
+    schedule_draft_preview_title:
+      zh-CN: "定时任务预览（待确认）"
+      en-US: "Scheduled task preview (pending confirmation)"
+    schedule_draft_preview_title_update:
+      zh-CN: "定时任务变更预览（待确认）"
+      en-US: "Scheduled task change preview (pending confirmation)"
+    schedule_draft_what:
+      zh-CN: "执行内容：{value}"
+      en-US: "What it does: {value}"
+    schedule_draft_when:
+      zh-CN: "执行计划：{value}"
+      en-US: "Schedule: {value}"
+    schedule_draft_first_fire:
+      zh-CN: "首次触发：{value}"
+      en-US: "First run: {value}"
+    schedule_draft_delivery:
+      zh-CN: "结果投递：{value}"
+      en-US: "Delivery: {value}"
+    schedule_draft_delivery_push:
+      zh-CN: "推送到 {target}"
+      en-US: "Push to {target}"
+    schedule_draft_delivery_push_current:
+      zh-CN: "推送到当前会话"
+      en-US: "Push to this conversation"
+    schedule_draft_delivery_none:
+      zh-CN: "不主动推送，结果留在任务中心/会话里"
+      en-US: "No active push; results stay in the task center / conversation"
+    schedule_draft_dependencies:
+      zh-CN: "依赖：{value}"
+      en-US: "Depends on: {value}"
+    schedule_draft_budget:
+      zh-CN: "预算：{value}"
+      en-US: "Budget: {value}"
+    schedule_draft_budget_platform:
+      zh-CN: "按平台设置"
+      en-US: "platform settings"
+    schedule_draft_budget_none:
+      zh-CN: "不消耗模型预算"
+      en-US: "no model budget used"
+    schedule_draft_diff_header:
+      zh-CN: "变更："
+      en-US: "Changes:"
+    schedule_draft_diff_line:
+      zh-CN: "- {field}：{before} → {after}"
+      en-US: "- {field}: {before} → {after}"
+    schedule_draft_diff_name:
+      zh-CN: 名称
+      en-US: name
+    schedule_draft_diff_payload:
+      zh-CN: 参数
+      en-US: parameters
+    schedule_draft_diff_recurrence:
+      zh-CN: 执行计划
+      en-US: schedule
+    schedule_draft_diff_delivery:
+      zh-CN: 投递方式
+      en-US: delivery
+    schedule_draft_diff_tools:
+      zh-CN: 工具
+      en-US: tools
+    schedule_draft_diff_session_target:
+      zh-CN: 会话位置
+      en-US: session target
+    schedule_draft_diff_context:
+      zh-CN: 上下文
+      en-US: context
+    schedule_draft_preview_sent:
+      zh-CN: "定时任务预览已发送，请在当前会话回复「确认」创建，或回复「拒绝」放弃。"
+      en-US: 'The schedule preview has been sent. Reply "确认" here to create it, or "拒绝" to discard it.'
+    schedule_draft_preview_footer:
+      zh-CN: "回复「确认」使其生效；回复「拒绝」放弃，之后可以重新生成预览。"
+      en-US: 'Reply "确认" to apply it, or "拒绝" to discard it; you can ask for a new preview later.'
+    schedule_draft_receipt_confirmed:
+      zh-CN: "已确认，定时任务已生效。首次触发：{first_fire_at}"
+      en-US: "Confirmed. The scheduled task is now active. First run: {first_fire_at}"
+    schedule_draft_receipt_confirmed_no_fire:
+      zh-CN: 已确认，定时任务已生效。
       en-US: Confirmed. The scheduled task is now active.
-    confirm_done_with_fire:
-      zh-CN: '已确认，定时任务首次触发：{next_fire_at}'
-      en-US: 'Confirmed. The scheduled task first fires at {next_fire_at}.'
+    schedule_draft_receipt_rejected:
+      zh-CN: 已拒绝该定时任务预览，未创建或修改定时任务。
+      en-US: The scheduled-task draft was rejected; no scheduled task was created or changed.
+    schedule_draft_state_confirmed:
+      zh-CN: 这个定时任务预览已经确认过了，不能再次操作。
+      en-US: This draft was already confirmed and cannot be used again.
+    schedule_draft_state_rejected:
+      zh-CN: "这个定时任务预览已经被拒绝，不能再次确认。用户这声「确认」表示仍要创建：你必须立即按上文同样的配置调用 draft_schedule 重新生成一条新的预览；工具会自动把预览作为普通消息发给用户，你的回复不要重复预览正文，只请用户再次回复「确认」。不要要求用户重复描述，也不要声称没有待确认对象。"
+      en-US: "This draft was rejected and cannot be confirmed. The user's confirmation means they still want it: immediately call draft_schedule with the same configuration from the conversation to create a fresh preview. The tool publishes the preview to the chat itself, so do not repeat the preview text; just ask the user to confirm again. Do not ask the user to restate the request or claim there is nothing to confirm."
+    schedule_draft_state_expired:
+      zh-CN: 这个定时任务预览已过期；需要的话我可以重新生成预览。
+      en-US: This draft has expired; I can generate a new preview if you want.
+    schedule_draft_state_unavailable:
+      zh-CN: 这个定时任务预览当前不可操作；需要的话我可以重新生成预览。
+      en-US: This draft cannot be used right now; I can generate a new preview if you want.
+    schedule_draft_stale:
+      zh-CN: 这个定时任务预览已经变化，请重新生成预览后再确认。
+      en-US: This draft preview has changed; generate a new preview before confirming.
+    schedule_draft_preview_blocked:
+      zh-CN: 无法确认你回复时看到的是哪条定时任务预览。请在本会话重新生成预览，看到后再回复。若仍无法确认，请联系管理员检查投递状态。
+      en-US: I couldn't verify which schedule preview you saw before replying. Generate a new preview in this chat and reply after you see it. If confirmation still fails, ask your administrator to check the delivery status.
+    schedule_draft_not_ready:
+      zh-CN: 暂时无法执行这个确认或拒绝动作。
+      en-US: This confirmation or rejection cannot be performed right now.
+    human_input_clarify_header:
+      zh-CN: "我还在等你回答：{question}"
+      en-US: "I'm still waiting for your answer: {question}"
+    human_input_clarify_item:
+      zh-CN: "{number}. {label}"
+      en-US: "{number}. {label}"
+    human_input_clarify_select:
+      zh-CN: "回复编号或选项内容；也可以直接说你的答案。"
+      en-US: "Reply with a number or an option label, or just say your own answer."
+    human_input_clarify_select_custom:
+      zh-CN: "回复编号或选项内容；也可以直接说你的答案。"
+      en-US: "Reply with a number or an option label, or just say your own answer."
+    human_input_clarify_multi:
+      zh-CN: "回复编号（多个用逗号分隔，如 1,3）；也可以直接说你的选择。"
+      en-US: "Reply with numbers (comma-separated, e.g. 1,3), or just say your choice."
+    human_input_clarify_multi_custom:
+      zh-CN: "回复编号（多个用逗号分隔，如 1,3）；也可以直接说你的选择。"
+      en-US: "Reply with numbers (comma-separated, e.g. 1,3), or just say your choice."
+    human_input_clarify_free:
+      zh-CN: "直接发送你的回答。"
+      en-US: "Send your answer as a normal message."
+    human_input_clarify_stop:
+      zh-CN: "发「/stop」可结束本次操作，然后继续提问。"
+      en-US: "Send /stop to end this request, then continue chatting."
+    human_input_closed:
+      zh-CN: "这个问题已经结束（{reason}），请直接发送新的问题。"
+      en-US: "This question is already closed ({reason}); send a new message instead."
+    human_input_closed_cancelled:
+      zh-CN: 已取消
+      en-US: cancelled
+    human_input_closed_expired:
+      zh-CN: 已过期
+      en-US: expired
+    human_input_closed_answered:
+      zh-CN: 已回答
+      en-US: answered
+    memory_confirm_footer:
+      zh-CN: "请回复「确认」或「拒绝」；发「/stop」可结束本次操作，然后继续提问。"
+      en-US: "Reply \"确认\" or \"拒绝\"; send /stop to end this request, then continue chatting."
+    memory_confirmation_clarify:
+      zh-CN: "没有识别到确认或拒绝，这条记忆还在等你回复：请回复「确认」保存，或回复「拒绝」放弃。"
+      en-US: "I didn't recognise a confirmation. The memory candidate is still waiting: reply \"确认\" to save it or \"拒绝\" to discard it."
+    memory_confirm_header:
+      zh-CN: "待保存记忆，候选编号：{proposal_id}"
+      en-US: "Pending memory, candidate id: {proposal_id}"
+    memory_confirm_kind:
+      zh-CN: "类型：{value}"
+      en-US: "Kind: {value}"
+    memory_confirm_predicate:
+      zh-CN: "谓词：{value}"
+      en-US: "Predicate: {value}"
+    memory_confirm_title:
+      zh-CN: "标题：{value}"
+      en-US: "Title: {value}"
+    memory_confirm_content:
+      zh-CN: "内容：{value}"
+      en-US: "Content: {value}"
+    memory_confirm_summary:
+      zh-CN: "摘要：{value}"
+      en-US: "Summary: {value}"
+    memory_confirm_tags:
+      zh-CN: "标签：{value}"
+      en-US: "Tags: {value}"
+    memory_confirm_scope:
+      zh-CN: "范围：{value}"
+      en-US: "Scope: {value}"
+    memory_confirm_deleted:
+      zh-CN: "当前状态：已删除；确认会重新记住"
+      en-US: "Current state: deleted; confirming will remember it again"
+    memory_confirm_disabled:
+      zh-CN: "当前状态：已禁用；确认会重新启用"
+      en-US: "Current state: disabled; confirming will enable it again"
+    memory_confirm_expired:
+      zh-CN: "当前状态：已过期；确认将重新设置有效期"
+      en-US: "Current state: expired; confirming will reset its expiry"
+    memory_confirm_source:
+      zh-CN: "来源原话：{value}"
+      en-US: "Source quote: {value}"
+    memory_confirm_expiry:
+      zh-CN: "有效至：{at}"
+      en-US: "Valid until: {at}"
+    memory_confirm_reply:
+      zh-CN: "请回复“{confirm}”或“{reject}”。"
+      en-US: "Reply \"{confirm}\" or \"{reject}\"."
     human_answer_accepted:
       zh-CN: 已收到你的回答，任务将继续执行
       en-US: Your answer was received. The task will continue.

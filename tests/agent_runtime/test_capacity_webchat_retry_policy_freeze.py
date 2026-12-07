@@ -74,17 +74,39 @@ pytestmark = pytest.mark.integration
 TOKEN = "retry-policy-freeze-internal-token"
 CALL_ID = "call-freeze-1"
 
+STDIN_CONTRACT = {
+    "version": 1,
+    "invocation": "stdin",
+    "schema": {
+        "type": "object",
+        "properties": {"x": {"type": "integer"}},
+        "additionalProperties": False,
+    },
+}
+ARGV_CONTRACT = {
+    "version": 1,
+    "invocation": "argv",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "company-id": {"type": "string"},
+            "start": {"type": "string"},
+        },
+        "additionalProperties": False,
+    },
+}
+
 
 async def test_cli_arguments_are_durable_and_part_of_operation_identity(
     isolated_stack: async_sessionmaker[AsyncSession], tmp_path: Path,
 ) -> None:
     factory = isolated_stack
-    context, skill, _ = await _seed_run(factory)
+    context, skill, _ = await _seed_run(factory, contract=ARGV_CONTRACT)
     argv = ["--company-id", "123", "--start", "2026-11-07 10:00"]
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=worker_app)) as client:
         tools = _tool_set(context=context, factory=factory, client=client, tmp_path=tmp_path,
                           declaration=ToolRetrySafety.NON_RETRYABLE)
-        arguments = {"skill_key": skill.key, "input": {"x": 1}, "argv": argv}
+        arguments = {"skill_key": skill.key, "argv": argv}
         receipt = json.loads(
             (
                 await tools.execute_skill(
@@ -97,14 +119,14 @@ async def test_cli_arguments_are_durable_and_part_of_operation_identity(
     task = await _task(factory, uuid.UUID(receipt["task_id"]))
     assert operation.submission_json["execution_snapshot"]["argv"] == argv
     assert task.execution_snapshot_json["argv"] == argv
-    assert task.input_json == {"x": 1}
+    assert task.input_json == {}
     assert task.snapshot_hash == snapshot_hash(task.execution_snapshot_json)
-    replay = await reserve_operation(factory, context, skill=skill, input_data={"x": 1},
+    replay = await reserve_operation(factory, context, skill=skill, input_data={},
                                      call_id="cli-call", completion_mode=CompletionMode.DETACH,
                                      argv=tuple(argv))
     assert replay.id == operation.id
     with pytest.raises(AppError) as error:
-        await reserve_operation(factory, context, skill=skill, input_data={"x": 1},
+        await reserve_operation(factory, context, skill=skill, input_data={},
                                 call_id="cli-call", completion_mode=CompletionMode.DETACH,
                                 argv=("--company-id", "456"))
     assert str(error.value.code) == "IDEMPOTENCY_MISMATCH"
@@ -139,7 +161,7 @@ async def isolated_stack(
 # --------------------------------------------------------------------------- #
 
 
-def _async_skill() -> ResolvedSkill:
+def _async_skill(contract: dict[str, Any] | None = None) -> ResolvedSkill:
     return ResolvedSkill(
         skill_id=uuid.uuid4(),
         artifact_id=uuid.uuid4(),
@@ -150,6 +172,7 @@ def _async_skill() -> ResolvedSkill:
         checksum="sha256:" + "a" * 64,
         storage_key="skills/async_effect.zip",
         execution_mode=SkillExecutionMode.ASYNC,
+        frontmatter={"invocation_contract": contract or STDIN_CONTRACT},
         source="ADMIN",
     )
 
@@ -158,6 +181,7 @@ async def _seed_run(
     factory: async_sessionmaker[AsyncSession],
     *,
     injected_budget: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
 ) -> tuple[TaskSubmissionContext, ResolvedSkill, uuid.UUID]:
     """真实 Run 来源；`injected_budget` 模拟 agent runtime_config 里混入的 budget 键。"""
     runtime_config = {"budget": dict(injected_budget)} if injected_budget is not None else {}
@@ -168,7 +192,7 @@ async def _seed_run(
         model=ResolvedModel(
             id=uuid.uuid4(), revision=1, model_id="probe", base_url="http://model.invalid/v1", params={}
         ),
-        skills=[_async_skill()],
+        skills=[_async_skill(contract)],
         mcp_servers=[],
     )
     context, skill, run = await seed_submission(factory, pending_limit=4, resolved=resolved)

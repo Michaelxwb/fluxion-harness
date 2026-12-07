@@ -468,7 +468,7 @@ async def capability(tenant: TenantContext) -> AsyncIterator[CapabilityGraph]:
                 checksum="sha256:" + hashlib.sha256(f"{skill.key}-v1".encode()).hexdigest(),
                 storage_key=f"skills/{skill.key}.zip",
                 package_size=1024,
-                validation_status="VALIDATED",
+                validation_status="READY",
                 created_by=tenant.other_actor_user_id,
             )
             session.add(artifact)

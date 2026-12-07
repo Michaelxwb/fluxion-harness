@@ -32,7 +32,8 @@ pytestmark = pytest.mark.integration
 
 
 def shared_transport(
-    counter, policy, origin, *, verify=True, timeout=2, max_bytes=1024 * 1024, invocation=None, client=None
+    counter, policy, origin, *, verify=True, timeout=2, max_bytes=1024 * 1024,
+    invocation=None, client=None, observe=None
 ):
     module = importlib.import_module("muad_platform_sdk.shared_host_transport")
     from muad_platform_sdk.shared_http_transport import RequestLifetime
@@ -50,6 +51,7 @@ def shared_transport(
         verify=verify,
         invocation=invocation,
         client=client,
+        observe=observe,
         lifetime=RequestLifetime(timeout_seconds=timeout, cleanup_seconds=0.5, renewal_interval_seconds=0.05),
     )
 
@@ -93,8 +95,15 @@ async def test_s_05_mss_auth_validate_business_and_retry_count_every_send(meter,
     origin = platform.resolver_config["base_url"]
     policy = await policy_limit(counter, 8)
     record_requests(server)
+    attempts = []
+
+    async def observe(record):
+        attempts.append(record)
+
     adapter = MSSAdapter(
-        transport_factory=lambda context: shared_transport(counter, policy, origin, verify=context)
+        transport_factory=lambda context: shared_transport(
+            counter, policy, origin, verify=context, observe=observe
+        )
     )
     state = await adapter.authenticate(platform, credential)
     assert await adapter.validate(platform, state)
@@ -111,6 +120,9 @@ async def test_s_05_mss_auth_validate_business_and_retry_count_every_send(meter,
         with pytest.raises(SharedLimitExceeded):
             await sender.send(prepared)
     assert len(server.requests) == 8
+    sent_session_traces = [trace for headers in server.request_trace_headers for trace in headers]
+    assert len(set(sent_session_traces)) == len(sent_session_traces) == 5
+    assert [str(record.business_trace_id) for record in attempts] == sent_session_traces
     assert await redis.get(counter._bucket("stream", "total")) == "8"
 
 

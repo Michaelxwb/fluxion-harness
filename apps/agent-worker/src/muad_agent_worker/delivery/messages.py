@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from muad_contracts import AttachmentRef, DeliveryMessage, TaskStatus
@@ -41,10 +40,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "failed": "后台任务失败：{title}\n原因：{code} {message}",
         "deadline": "后台任务超过截止时间未完成：{title}",
         "cancelled": "后台任务已取消：{title}",
-        "question": (
-            "任务「{title}」需要你的回复：\n{question}\n"
-            "请在 {deadline} 前直接回复本消息；同时有多个待处理任务时请注明任务名。"
-        ),
+        "question_short": "任务「{title}」需要你确认；请到任务中心查看并回答，也可以直接问我任务进展。",
     },
     "en-US": {
         "fallback_title": "Background task",
@@ -54,9 +50,9 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "failed": "Background task failed: {title}\nReason: {code} {message}",
         "deadline": "Background task missed its deadline: {title}",
         "cancelled": "Background task cancelled: {title}",
-        "question": (
-            'Task "{title}" needs your reply:\n{question}\n'
-            "Reply to this message before {deadline}; if several tasks are waiting, name the task."
+        "question_short": (
+            'Task "{title}" needs your attention; open the task center to review and answer '
+            "it, or ask me for its status."
         ),
     },
 }
@@ -135,19 +131,11 @@ def build_delivery_message(
 
 def build_human_question_message(
     *,
-    question: str,
     title: str,
-    deadline_at: datetime,
     locale: str,
 ) -> DeliveryMessage:
-    """Human 问题正文：任务名、问题、截止时间与回复方式（design §3.5.9）。"""
-    return DeliveryMessage(
-        text=_texts(locale)["question"].format(
-            title=title,
-            question=_truncate(question.strip(), MAX_RESULT_CHARS),
-            deadline=deadline_at.isoformat(),
-        )
-    )
+    """IM 短提醒：完整问题只留任务中心，渠道不投问题正文（design §3.7）。"""
+    return DeliveryMessage(text=_texts(locale)["question_short"].format(title=title))
 
 
 __all__ = ["build_delivery_message", "build_human_question_message", "task_title"]

@@ -141,18 +141,3 @@ async def test_b119_resume_idempotency_key_scopes_by_run_and_input() -> None:
     assert exc.value.code == ErrorCode.IDEMPOTENCY_MISMATCH
 
 
-async def test_b119_missing_idempotency_key_and_input_id_is_validation_error() -> None:
-    """[B-119] 显式 Idempotency-Key 与 input.id 均缺失 → COMMON_VALIDATION_ERROR。"""
-    from muad_agent_runtime.application.run_submission import (
-        require_resume_idempotency,
-    )
-    from muad_api import AppError
-    from muad_api.error_codes import ErrorCode
-
-    with pytest.raises(AppError) as exc:
-        require_resume_idempotency(idempotency_key=None, input_id=None)
-    assert exc.value.code == ErrorCode.COMMON_VALIDATION_ERROR
-
-    # 任一存在即可
-    assert require_resume_idempotency(idempotency_key="k", input_id=None) == "k"
-    assert require_resume_idempotency(idempotency_key=None, input_id="msg-1") == "msg-1"

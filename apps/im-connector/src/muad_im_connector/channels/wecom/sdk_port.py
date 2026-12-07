@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Protocol
 
 from muad_contracts import UnsupportedMedia
@@ -86,6 +87,7 @@ class WeComInboundMessage:
     reply_id: str
     media: tuple[WeComMediaRef, ...] = ()
     unsupported_media: UnsupportedMedia | None = None
+    received_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass(frozen=True, slots=True)

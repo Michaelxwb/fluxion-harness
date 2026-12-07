@@ -864,7 +864,7 @@ async def test_run_waiting_push_is_human_question_with_stable_key(
     assert row.status == MESSAGE_PENDING
 
 
-async def test_human_question_remains_deliverable_after_the_original_reply_stream() -> None:
+async def test_human_question_finishes_the_original_reply_stream() -> None:
     requests: list[DeliveryRequest] = []
 
     class Transport:
@@ -877,7 +877,7 @@ async def test_human_question_remains_deliverable_after_the_original_reply_strea
     key = f"run:{run_id}:message:{interrupt_id}"
     intent = MessageDeliveryIntent(
         uuid.uuid4(), "test", key, delivery_target_key(route), "HUMAN_QUESTION", "RUN", run_id,
-        route, MessageDeliveryPayload(text="请回复客户 ID"), 0, "closed-stream", None, None,
+        route, MessageDeliveryPayload(text="请回复客户 ID"), 0, "original-stream", None, None,
     )
 
     sender = GatewayMessageDeliverySender(Transport())
@@ -885,5 +885,6 @@ async def test_human_question_remains_deliverable_after_the_original_reply_strea
 
     assert result.outcome == MESSAGE_DELIVERED
     assert requests[0].delivery_key == key
-    assert requests[0].message_id is None
+    assert requests[0].message_id == "original-stream"
+    assert requests[0].message.type == "question"
     assert requests[0].message.text == "请回复客户 ID"

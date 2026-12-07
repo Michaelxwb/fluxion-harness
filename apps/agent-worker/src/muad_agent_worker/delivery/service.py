@@ -34,6 +34,7 @@ from muad_contracts import (
     DeliveryRouteInput,
     HumanInteractionStatus,
     TaskStatus,
+    delivery_target_key,
     is_local_stream_channel,
     web_surface_channels_from_settings,
 )
@@ -663,15 +664,15 @@ class DeliveryLoop:
                 False,
             )
         question_title = task_title(context.execution, context.schedule_name, locale)
+        route_input = _route_input(route)
         return DeliveryRequest(
             tenant_id=reserved.tenant_id,
             task_id=context.execution.id,
             delivery_key=reserved.delivery_key,
-            route=_route_input(route),
+            target_key=delivery_target_key(route_input),
+            route=route_input,
             message=build_human_question_message(
-                question=interaction.question,
                 title=question_title,
-                deadline_at=interaction.deadline_at,
                 locale=locale,
             ),
             agent_id=context.execution.agent_id,
@@ -690,11 +691,13 @@ class DeliveryLoop:
             artifact = await self._resolve_artifact(execution)
         except ArtifactResolveError as exc:
             return _Failure("DELIVERY_ARTIFACT_UNRESOLVED", f"artifact resolve: {exc}", True)
+        route_input = _route_input(route)
         return DeliveryRequest(
             tenant_id=reserved.tenant_id,
             task_id=execution.id,
             delivery_key=reserved.delivery_key,
-            route=_route_input(route),
+            target_key=delivery_target_key(route_input),
+            route=route_input,
             message=build_delivery_message(
                 execution,
                 locale,

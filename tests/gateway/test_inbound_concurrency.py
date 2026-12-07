@@ -22,8 +22,6 @@ from muad_api.error_codes import ErrorCode
 from muad_contracts import BotSnapshotItem, RunRequest
 from muad_im_connector.channels.wecom.adapter import ConnectionState, WeComAdapter
 from muad_im_gateway.application.inbound import (
-    CHANNEL_BUSY,
-    DEFAULT_REPLY_LOCALE,
     MAX_PENDING_PER_ROUTE,
     InboundPipeline,
 )
@@ -32,6 +30,7 @@ from muad_im_gateway.infrastructure.dedupe import NullDedupeStore
 
 from tests.e2e.wecom_probe_app import WeComProbe
 from tests.e2e.wecom_probe_app import frame_text as probe_frame_text
+from tests.gateway.test_run_busy_activity_copy import RUN_BUSY_COPY
 
 B116_BOT = "bot-b116"
 B116_SECRET = "b116-secret"
@@ -53,6 +52,7 @@ class GatedRuntimeClient:
         self.started: list[str] = []
         self._gates: dict[str, asyncio.Event] = {}
         self._errors: dict[str, AppError] = {}
+        self.active: set[tuple[uuid.UUID, str | None, str | None]] = set()
         self.cancel_calls = 0
 
     def gate(self, text: str) -> asyncio.Event:
@@ -66,18 +66,30 @@ class GatedRuntimeClient:
         self, request: RunRequest, *, tenant_id: str, trace_id: str = "", idempotency_key: str | None = None
     ) -> AsyncIterator[SseEvent]:
         text = request.message.text
+        # 真实 Runtime 的会话内单活跃 Run：同一入口/用户/会话首条未终态时，第二条返回 RUN_BUSY。
+        key = (
+            request.platform_user_id,
+            request.channel.external_user_id,
+            request.channel.external_conversation_id,
+        )
+        if key in self.active:
+            raise AppError(ErrorCode.RUN_BUSY)
+        self.active.add(key)
         self.calls.append(request)
         self.started.append(text)
-        error = self._errors.get(text)
-        if error is not None:
-            raise error
-        yield SseEvent(
-            type="run.created",
-            data={"run_id": f"run-{text}", "conversation_id": str(uuid.uuid4()), "resumed": False},
-        )
-        yield SseEvent(type="message.delta", data={"delta": text})
-        await self.gate(text).wait()
-        yield SseEvent(type="run.completed", data={"status": "COMPLETED", "final_text": text})
+        try:
+            error = self._errors.get(text)
+            if error is not None:
+                raise error
+            yield SseEvent(
+                type="run.created",
+                data={"run_id": f"run-{text}", "conversation_id": str(uuid.uuid4()), "resumed": False},
+            )
+            yield SseEvent(type="message.delta", data={"delta": text})
+            await self.gate(text).wait()
+            yield SseEvent(type="run.completed", data={"status": "COMPLETED", "final_text": text})
+        finally:
+            self.active.discard(key)
 
     async def cancel_active(
         self,
@@ -225,9 +237,10 @@ async def test_b116_long_stream_does_not_block_other_user_or_stop(
             await consumer
 
 
-async def test_b116_same_route_streams_are_serialized(
+async def test_b116_same_route_second_message_gets_run_busy(
     adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
 ) -> None:
+    """同会话首条未终态时，第二条由 Runtime 判 RUN_BUSY，不另开一条流。"""
     runtime = GatedRuntimeClient()
     pipeline = _pipeline(runtime, catalog)
     consumer = asyncio.create_task(pipeline.consume(adapter))
@@ -236,27 +249,20 @@ async def test_b116_same_route_streams_are_serialized(
         await _push(probe, external_user_id=USER_A, text="first", chat_id=CHAT_A)
         await _wait_for(lambda: "first" in runtime.started, what="首个流未开始")
         await _push(probe, external_user_id=USER_A, text="second", chat_id=CHAT_A)
-        # 同 route 的第二条必须等待首条流结束（不交叉）
-        await asyncio.sleep(0.5)
+
+        await _wait_for(
+            lambda: RUN_BUSY_COPY in _outbound_texts(probe, since),
+            what="同会话第二条没有收到 RUN_BUSY 文案",
+        )
         assert runtime.started == ["first"], runtime.started
 
         runtime.gate("first").set()
-        await _wait_for(lambda: "second" in runtime.started, what="首条流结束后第二条未开始")
-        runtime.gate("second").set()
         await _wait_for(
-            lambda: any(text == "second" for text in _outbound_texts(probe, since)),
-            what="第二条流未出站",
+            lambda: any(text == "first" for text in _outbound_texts(probe, since)),
+            what="首条流未正常出站",
         )
-        # 同一流的 flush 帧与 finish 帧都携带累积全文 → 按"连续去重"判定不交叉
-        ordered = [text for text in _outbound_texts(probe, since) if text in ("first", "second")]
-        distinct: list[str] = []
-        for text in ordered:
-            if not distinct or distinct[-1] != text:
-                distinct.append(text)
-        assert distinct == ["first", "second"], ordered
     finally:
         runtime.gate("first").set()
-        runtime.gate("second").set()
         consumer.cancel()
         with suppress(asyncio.CancelledError):
             await consumer
@@ -272,7 +278,7 @@ async def test_b116_runtime_decides_run_busy(
     since = len(probe.received)
     try:
         await _push(probe, external_user_id=USER_A, text="busy", chat_id=CHAT_A)
-        expected = catalog.message(str(ErrorCode.RUN_BUSY), "zh-CN")
+        expected = RUN_BUSY_COPY
         await _wait_for(
             lambda: expected in _outbound_texts(probe, since),
             what=f"未按 catalog 回 RUN_BUSY 文案（{expected}）",
@@ -283,49 +289,10 @@ async def test_b116_runtime_decides_run_busy(
             await consumer
 
 
-def _route_waiters(pipeline: InboundPipeline) -> int:
-    """同路由上"已进来、还在等锁"的消息数（白盒但精确：断言的是**排队**这件事本身）。"""
-    return max((len(lock._waiters or []) for lock in pipeline._route_locks.values()), default=0)
-
-
 async def test_b116_same_route_backlog_does_not_starve_stop(
     adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
 ) -> None:
-    """同路由排队消息**不得**堵住 `/stop`（2026-10-06）。
-
-    原实现里读取循环在"活跃任务满 8 个"时 `await asyncio.wait(...)`，而**排队等锁的任务同样
-    算活跃任务** ⇒ 一条长流 + 7 条排队消息就把 8 个槽占满，读取循环再也读不到 /stop（实测：
-    取消接口的调用次数恒为 0，直到人工放行长流）。现在等待发生在任务内部，读循环只做计数。
-    """
-    runtime = GatedRuntimeClient()
-    pipeline = _pipeline(runtime, catalog)
-    consumer = asyncio.create_task(pipeline.consume(adapter))
-    try:
-        await _push(probe, external_user_id=USER_A, text="长任务", chat_id=CHAT_A)
-        await _wait_for(lambda: "长任务" in runtime.started, what="长流未开始")
-        for index in range(7):
-            await _push(probe, external_user_id=USER_A, text=f"排队{index}", chat_id=CHAT_A)
-        await _wait_for(lambda: _route_waiters(pipeline) >= 7, what="7 条消息未排到路由锁上")
-        assert runtime.started == ["长任务"], "长流未放行时同路由不该有第二条流开跑"
-
-        await _push(probe, external_user_id=USER_A, text="/stop", chat_id=CHAT_A)
-
-        # 关键断言：**长流仍然没放行**，而 /stop 已经被处理了
-        await _wait_for(lambda: runtime.cancel_calls >= 1, what="/stop 被同路由排队消息堵住了")
-        assert runtime.started == ["长任务"], "断言前提：长流始终没放行"
-    finally:
-        runtime.gate("长任务").set()
-        for index in range(7):
-            runtime.gate(f"排队{index}").set()
-        consumer.cancel()
-        with suppress(asyncio.CancelledError):
-            await consumer
-
-
-async def test_b116_backlog_overflow_is_refused_visibly(
-    adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
-) -> None:
-    """排队积压时**可见拒绝**（CHANNEL_BUSY），不静默丢：用户至少知道该重发。"""
+    """长流期间同会话消息得到 RUN_BUSY，读循环仍能处理 `/stop`。"""
     runtime = GatedRuntimeClient()
     pipeline = _pipeline(runtime, catalog)
     consumer = asyncio.create_task(pipeline.consume(adapter))
@@ -333,24 +300,48 @@ async def test_b116_backlog_overflow_is_refused_visibly(
     try:
         await _push(probe, external_user_id=USER_A, text="长任务", chat_id=CHAT_A)
         await _wait_for(lambda: "长任务" in runtime.started, what="长流未开始")
-        # 跑到**刚好占满**该路由的排队上限（在跑的那条也算一个名额）
+        for index in range(7):
+            await _push(probe, external_user_id=USER_A, text=f"排队{index}", chat_id=CHAT_A)
+        await _wait_for(
+            lambda: _outbound_texts(probe, since).count(RUN_BUSY_COPY) >= 7,
+            what="同会话消息没有及时得到 RUN_BUSY",
+        )
+        assert runtime.started == ["长任务"], "长流未放行时同路由不该有第二条流开跑"
+
+        await _push(probe, external_user_id=USER_A, text="/stop", chat_id=CHAT_A)
+
+        await _wait_for(lambda: runtime.cancel_calls >= 1, what="/stop 被同路由消息堵住了")
+        assert runtime.started == ["长任务"], "断言前提：长流始终没放行"
+    finally:
+        runtime.gate("长任务").set()
+        consumer.cancel()
+        with suppress(asyncio.CancelledError):
+            await consumer
+
+
+async def test_b116_many_same_route_messages_get_busy(
+    adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
+) -> None:
+    """长流期间同会话的每条后续消息都得到可见 RUN_BUSY，不静默丢、不排队。"""
+    runtime = GatedRuntimeClient()
+    pipeline = _pipeline(runtime, catalog)
+    consumer = asyncio.create_task(pipeline.consume(adapter))
+    since = len(probe.received)
+    try:
+        await _push(probe, external_user_id=USER_A, text="长任务", chat_id=CHAT_A)
+        await _wait_for(lambda: "长任务" in runtime.started, what="长流未开始")
+        # 长流本身占一个 per-route 名额，最多还能再接纳 MAX_PENDING_PER_ROUTE-1 条；
+        # 再多一条会由网关有界积压显式拒绝（不是静默丢），不在本断言范围内。
         for index in range(MAX_PENDING_PER_ROUTE - 1):
             await _push(probe, external_user_id=USER_A, text=f"排队{index}", chat_id=CHAT_A)
         await _wait_for(
-            lambda: _route_waiters(pipeline) >= MAX_PENDING_PER_ROUTE - 1, what="排队未填满"
+            lambda: _outbound_texts(probe, since).count(RUN_BUSY_COPY)
+            >= MAX_PENDING_PER_ROUTE - 1,
+            what="后续消息没有逐条得到 RUN_BUSY",
         )
-
-        await _push(probe, external_user_id=USER_A, text="再一条", chat_id=CHAT_A)
-
-        expected = catalog.message(CHANNEL_BUSY, DEFAULT_REPLY_LOCALE)
-        await _wait_for(
-            lambda: expected in _outbound_texts(probe, since), what="溢出未被可见拒绝"
-        )
-        assert "再一条" not in runtime.started
+        assert runtime.started == ["长任务"]
     finally:
         runtime.gate("长任务").set()
-        for index in range(MAX_PENDING_PER_ROUTE - 1):
-            runtime.gate(f"排队{index}").set()
         consumer.cancel()
         with suppress(asyncio.CancelledError):
             await consumer
@@ -359,7 +350,7 @@ async def test_b116_backlog_overflow_is_refused_visibly(
 async def test_b116_another_user_is_not_blocked_by_a_full_route(
     adapter: WeComAdapter, probe: WeComProbe, catalog: MessageCatalog
 ) -> None:
-    """一个路由排满**不影响别的用户**：排队上限是**每路由**的。"""
+    """一个用户的长流与后续 busy 不影响别的用户。"""
     runtime = GatedRuntimeClient()
     pipeline = _pipeline(runtime, catalog)
     consumer = asyncio.create_task(pipeline.consume(adapter))
@@ -368,18 +359,28 @@ async def test_b116_another_user_is_not_blocked_by_a_full_route(
         await _wait_for(lambda: "长任务" in runtime.started, what="长流未开始")
         for index in range(MAX_PENDING_PER_ROUTE - 1):
             await _push(probe, external_user_id=USER_A, text=f"排队{index}", chat_id=CHAT_A)
-        await _wait_for(
-            lambda: _route_waiters(pipeline) >= MAX_PENDING_PER_ROUTE - 1, what="排队未填满"
-        )
 
         await _push(probe, external_user_id=USER_B, text="B 的问题", chat_id=CHAT_B)
 
-        await _wait_for(lambda: "B 的问题" in runtime.started, what="另一用户被别家的积压挡住")
+        await _wait_for(lambda: "B 的问题" in runtime.started, what="另一用户被别家的长流挡住")
     finally:
         runtime.gate("长任务").set()
         runtime.gate("B 的问题").set()
-        for index in range(MAX_PENDING_PER_ROUTE - 1):
-            runtime.gate(f"排队{index}").set()
         consumer.cancel()
         with suppress(asyncio.CancelledError):
             await consumer
+
+
+async def test_route_lock_lease_does_not_release_a_later_holder() -> None:
+    """A 受理后释放、B 取得锁时，A 的收尾 finally 不能再释放 B 的锁。"""
+    from muad_im_gateway.application.inbound import _RouteLockLease
+
+    lock = asyncio.Lock()
+    await lock.acquire()
+    lease_a = _RouteLockLease(lock)
+    lease_a.release()
+    await lock.acquire()  # B
+    lease_a.release()  # A 的迟到 finally
+    assert lock.locked(), "A 的幂等释放误伤了 B 的锁"
+    _RouteLockLease(lock).release()
+    assert not lock.locked()

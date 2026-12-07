@@ -19,9 +19,8 @@ from muad_contracts.memory import (
 )
 from muad_contracts.platform_settings import MemoryPolicySettings
 from muad_contracts.tasks import ContractModel
-from muad_contracts.webchat import WebchatConfirmation, WebchatConfirmationOption
 from muad_logging import get_logger
-from pydantic import AwareDatetime, StrictBool, ValidationError
+from pydantic import AwareDatetime, StrictBool
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,8 +39,7 @@ from .memory_service import MemoryService
 from .run_events import EventWriter
 
 logger = get_logger(__name__)
-#: 用户确认/拒绝的动词：文本解析（`_ANSWER`）与 API-15 的选项值（`confirmation_selection`）
-#: 共用 `memory_proposals` 的那一份——投影出来的选项就是 resume 能消费的文本，两处各拼一份就会漂移。
+#: 用户确认/拒绝的动词只来自 `memory_proposals` 的那一份，避免各处另拼。
 _ANSWER = re.compile(
     rf"({CONFIRM_VERB}|{REJECT_VERB})\s+"
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[。.!！]?",
@@ -52,61 +50,9 @@ _SHORT_ANSWER = re.compile(rf"({CONFIRM_VERB}|{REJECT_VERB})[。.!！]?", re.I)
 
 
 @dataclass(frozen=True, slots=True)
-class ConfirmationBinding:
-    """网页 resume 携带的原提议身份（API-08 `submission_id` + `source_event_id` 两个判别键）。
-
-    两个都要：半个绑定不是请求语义（`ResumeRunRequest` 在校验层拒绝），应用层因此不用处理
-    「只有一半」的中间态。
-    """
-
-    submission_id: UUID
-    source_event_id: UUID
-
-
-@dataclass(frozen=True, slots=True)
 class PendingConfirmation:
     interrupt: RunInterrupt
     answer: MemoryConfirmationInput
-
-
-def confirmation_selection(action: Literal["CONFIRM", "REJECT"], proposal_id: UUID) -> str:
-    """选项值 = resume 能消费的文本：动词与编号格式与 `_ANSWER` 同源（不另拼一份）。"""
-    return f"{CONFIRM_VERB if action == 'CONFIRM' else REJECT_VERB} {proposal_id}"
-
-
-def confirmation_view(
-    proposal: MemoryConfirmationProposal, proposal_id: UUID, prompt: str, expires_at: datetime
-) -> WebchatConfirmation:
-    return WebchatConfirmation(
-        submission_id=proposal.submission_id,
-        source_event_id=proposal.evidence.source_event_id,
-        prompt=_webchat_prompt(prompt, proposal_id),
-        options=[
-            WebchatConfirmationOption(
-                value=confirmation_selection("CONFIRM", proposal_id), label=CONFIRM_VERB
-            ),
-            WebchatConfirmationOption(value=confirmation_selection("REJECT", proposal_id), label=REJECT_VERB),
-        ],
-        expires_at=expires_at,
-    )
-
-
-def _webchat_prompt(prompt: str, proposal_id: UUID) -> str:
-    """WebChat 卡片已有独立期限与按钮：去掉文本渠道的期限行与回复指令。
-
-    用 rsplit 取**最后一个** `有效至：`：候选内容本身若包含同样文本，不会被误当成期限行。
-    兼容旧事件的 `\\n有效至：` 与新的 `\\n\\n有效至：` 两种排版。
-    """
-    for marker in ("\n\n有效至：", "\n有效至："):
-        if marker in prompt:
-            return prompt.rsplit(marker, 1)[0].rstrip()
-    return (
-        prompt.removesuffix(f"\n请回复“{CONFIRM_VERB}”或“{REJECT_VERB}”。")
-        .removesuffix(
-            f"\n请回复“{CONFIRM_VERB} {proposal_id}”或“{REJECT_VERB} {proposal_id}”。"
-        )
-        .rstrip()
-    )
 
 
 class ConfirmationResult(ContractModel):
@@ -121,18 +67,15 @@ def prepare_confirmation(
     interrupts: list[RunInterrupt],
     text: str,
     *,
-    confirmation: ConfirmationBinding | None = None,
+    now: datetime | None = None,
 ) -> PendingConfirmation | None:
-    """`interrupts` 是该 Run 的全部中断：终态提议的确认必须被拒，不得静默降级为普通消息。
-
-    `confirmation` 是网页 resume 的原提议身份（API-08）：给出时必须与**锁内读到的**原提议逐项
-    一致 —— 别的 submission/source 的确认不能消费本 Run 的待确认（RISK-F03），不一致即显式
-    `MEMORY_CONFIRMATION_INVALID` 且不消费 source。
-    """
+    """`interrupts` 是该 Run 的全部中断：终态提议的确认必须被拒，不得静默降级为普通消息。"""
     pending = [
         row
         for row in interrupts
-        if row.interrupt_type == "MEMORY_CONFIRMATION" and row.status == "WAITING"
+        if row.interrupt_type == "MEMORY_CONFIRMATION"
+        and row.status == "WAITING"
+        and (now is None or row.expires_at is None or row.expires_at > now)
     ]
     stripped = text.strip()
     match = _ANSWER.fullmatch(stripped)
@@ -145,18 +88,26 @@ def prepare_confirmation(
             if row.interrupt_type == "MEMORY_CONFIRMATION" and row.id == reference
         ]
         if revoked:
+            row = revoked[0]
+            if (
+                match is not None
+                and row.status == "WAITING"
+                and now is not None
+                and row.expires_at is not None
+                and row.expires_at <= now
+            ):
+                # 明确点名一条已过期候选：消费它，让 `_confirm` 按提议期限判 STALE；
+                # 不能把这次点名降级成普通消息（模型会替一次"确认"生成反向事实）。
+                return PendingConfirmation(
+                    row,
+                    MemoryConfirmationInput(
+                        proposal_id=row.id,
+                        action=(
+                            "CONFIRM" if match.group(1) == CONFIRM_VERB else "REJECT"
+                        ),
+                    ),
+                )
             observe("memory_confirmation_total", labels={"outcome": "EXPIRED"})
-            raise AppError(ErrorCode.MEMORY_CONFIRMATION_EXPIRED)
-        if confirmation is not None:
-            # 带候选的 `ask_user`（HUMAN_INPUT）也经网页确认卡片 resume：它的 binding 不是记忆
-            # 提议身份，放行给 generic 路径消费（`resolve_generic_interrupts` 按 id 严格匹配）。
-            # 没有这类待问答时，binding 仍是「确认了别的东西」的显式过期，不静默降级。
-            if _has_pending_human_input(interrupts):
-                return None
-            # 网页 resume 带了原提议身份，就不能再把它当普通消息：没有可消费的中断只能显式
-            # 过期，否则模型会替一次「确认」生成新回复，用户看到的正文和真实写入事实相反。
-            observe("memory_confirmation_total", labels={"outcome": "EXPIRED"})
-            logger.warning("memory_confirmation_binding_without_pending")
             raise AppError(ErrorCode.MEMORY_CONFIRMATION_EXPIRED)
         return None
     if len(pending) != 1:
@@ -176,39 +127,10 @@ def prepare_confirmation(
     else:
         observe("memory_confirmation_total", labels={"outcome": "INVALID"})
         raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
-    _assert_binding(pending[0], confirmation)
     return PendingConfirmation(
         pending[0],
         MemoryConfirmationInput(proposal_id=pending[0].id, action=action),
     )
-
-
-def _has_pending_human_input(interrupts: list[RunInterrupt]) -> bool:
-    """是否存在等待用户回答的 `ask_user` 挂起（网页确认卡片的消费对象）。
-
-    带候选（点选）与纯自由文本（`options_json` 为空）都属于网页可消费的 `HUMAN_INPUT`，
-    因此不按 `options_json` 非空过滤——否则 free_text 问询会被误判为「确认了别的东西」而过期。
-    """
-    return any(
-        row.interrupt_type == "HUMAN_INPUT" and row.status == "WAITING" for row in interrupts
-    )
-
-
-def _assert_binding(interrupt: RunInterrupt, confirmation: ConfirmationBinding | None) -> None:
-    """原提议身份逐项复核（锁内、消费之前）：坏提议或不一致一律 INVALID，不消费 source。"""
-    if confirmation is None:
-        return
-    try:
-        proposal = MemoryConfirmationProposal.model_validate(interrupt.proposal_json)
-    except ValidationError as exc:
-        observe("memory_confirmation_total", labels={"outcome": "INVALID"})
-        raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID) from exc
-    if (
-        proposal.submission_id != confirmation.submission_id
-        or proposal.evidence.source_event_id != confirmation.source_event_id
-    ):
-        observe("memory_confirmation_total", labels={"outcome": "INVALID"})
-        raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
 
 
 async def consume_confirmation(

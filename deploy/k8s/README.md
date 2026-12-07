@@ -75,6 +75,31 @@ Secret 的 `REDIS_URL` 用 `redis://:<password>@<seed>:6393/0`（只支持 db 0�
 
 ## 发布前预检（渲染清单 → typed 容量配置，失败阻断发布）
 
+### 企微问答版本切换
+
+- 用新 Console 镜像连接目标租户数据库并挂载共享制品卷，执行
+  `python -m muad_console_platform.cli revalidate-skill-contracts --tenant <租户>`。
+  命令会记录存量版本的校验结果并列出需重新导入的版本。为可执行 Skill 补齐调用契约后，
+  按正常发布流程导入新版本，再运行同一命令确认目录准入。
+- 在维护窗口停止产生旧版投递，保留旧 Worker、Gateway 和 Connector 处理余量。
+  按租户核对 `task.task_delivery` 中 `status = 'PENDING'`、
+  `attempt_count > 0`、未软删的行，逐条确认原路由与原 `delivery_key` 对应的送达结论。
+  旧回执已送达的行由旧 Worker 按原键重试并确认成 `SENT`。送达未知的行先人工核实，
+  待已尝试的未决投递收口后再切换到带 `target_key` 的版本。
+- 外部 MSSWWeb BFF 按 [会话恢复协议 §4.13](../../docs/operations/bff-agent-integration.md#413-post-runsrun_idresume--继续等待输入)
+  验证普通问答选项提交和过期卡片处理。Runtime 先于 Gateway 完成滚动更新，使新 Gateway
+  的回执重投能读取已经持久化的拒绝结论。
+
+在 `psql` 用 `-v tenant_id=<租户>` 设定核对范围，再查询已尝试过的未决投递。
+
+```sql
+SELECT id, delivery_key, delivery_route_id, attempt_count, last_error_code
+FROM task.task_delivery
+WHERE tenant_id = :'tenant_id' AND NOT is_deleted
+  AND status = 'PENDING' AND attempt_count > 0
+ORDER BY update_time, id;
+```
+
 压测拓扑：**Console 1 Pod（容量口径）、Gateway/Connector N 副本（按 profile 声明）、Runtime/Worker 可多副本**。
 清单预检不会自动核对集群中的手动扩容；每轮施压前额外执行实际拓扑检查：
 

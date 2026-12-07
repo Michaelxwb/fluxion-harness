@@ -114,7 +114,7 @@ def _zip_at_total_size(target: int) -> bytes:
     def build(pad_size: int) -> bytes:
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("SKILL.md", skill_md())
+            archive.writestr("SKILL.md", skill_md(invocation="stdin"))
             archive.writestr("scripts/run.py", "print('run')\n")
             if pad_size:
                 info = zipfile.ZipInfo("assets/pad.txt")
@@ -142,7 +142,7 @@ def test_b02_unpacked_size_exact_boundary_pass_and_reject() -> None:
     """[B-02] 解压后恰为 200MiB 通过；200MiB+1 拒绝（deflate 零填充控制 zip 体积）。"""
     limit = skill_validator.UNPACKED_BYTES_LIMIT
     base = {
-        "SKILL.md": skill_md().encode(),
+        "SKILL.md": skill_md(invocation="stdin").encode(),
         "scripts/run.py": b"print('run')\n",
     }
     base_size = len(base["SKILL.md"]) + len(base["scripts/run.py"])
@@ -166,7 +166,7 @@ def test_b03_entry_count_exact_boundary_pass_and_reject() -> None:
     limit = skill_validator.ENTRY_LIMIT
     for count, expect_ok in ((limit, True), (limit + 1, False)):
         files = {f"assets/file-{index}.txt": "x" for index in range(count - 2)}
-        files["SKILL.md"] = skill_md()
+        files["SKILL.md"] = skill_md(invocation="stdin")
         files["scripts/run.py"] = "print('run')\n"
         package = _zip_deflated({name: content.encode() for name, content in files.items()})
         if expect_ok:

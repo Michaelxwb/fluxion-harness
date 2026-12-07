@@ -257,15 +257,27 @@ def decode_capped(data: bytes) -> str:
 
 
 def parse_result(stdout: str) -> Mapping[str, object] | None:
-    """从**末尾往前**找第一个可解析为 JSON 对象的非空行。
+    """解析脚本结果，接受两种合法写法：整段 JSON 文档，或末尾往前的一个 JSON 对象行。
 
-    结果行**不必是最后一行**：脚本常会在结果之后再打印一行日志。旧实现只看最后一行、
-    解析失败就 `return None`，而 `interpret_execution` 在 `result is None` 时会把**整坨
-    stdout**（含那行日志）当成 `{"text": ...}` 交给模型——结构化结果被日志吞掉，且失败
-    语义从"空结果"悄悄变成"一坨日志文本"（2026-10-03 review）。
+    脚本常用 ``json.dumps(payload, indent=2)`` 打印多行缩进 JSON。这种输出逐行看都
+    不是完整对象，只按行解析会返回 ``None``，``interpret_execution`` 随后把整坨 stdout
+    当成 ``{"text": ...}``，结构化结果丢失、成功语义退化成"结果未知"（2026-12-04）。
 
-    跳过非 JSON 行**不会**放宽成功路径：旧行为能解析出的最后一行，新行为第一个就命中它。
+    因此**先整段解析**：整个 stdout 是合法 JSON 对象时直接采用。失败再回退到逐行——
+    从末尾往前找第一个可解析为 JSON 对象的非空行，保持"结果行之后还能打日志"的既有
+    契约（2026-10-03 review）。
+
+    两条路径都只接受对象，不接受数组或标量；整段可解析时不再用逐行结果覆盖，避免把
+    末尾那行 JSON 日志顶替成业务结果。
     """
+    text = stdout.strip()
+    if text:
+        try:
+            whole = json.loads(text)
+        except ValueError:
+            whole = None
+        if isinstance(whole, dict):
+            return whole
     for line in reversed(stdout.splitlines()):
         stripped = line.strip()
         if not stripped:

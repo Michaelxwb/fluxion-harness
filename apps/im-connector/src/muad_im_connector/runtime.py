@@ -20,7 +20,6 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Protocol
 
 from muad_contracts import AttachmentFailure, AttachmentRef, BotSnapshotItem, ChannelEnvelope
@@ -546,7 +545,7 @@ class ConnectorRuntime:
             attachment_failures=failures,
             unsupported_media=message.unsupported_media,
             reply_ref=message.reply_id or None,
-            received_at=datetime.now(UTC),
+            received_at=message.received_at,
         )
 
     async def _publish_event(

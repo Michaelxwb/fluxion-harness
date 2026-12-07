@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import ssl
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -87,17 +88,20 @@ def test_sdk_message_frame_maps_to_inbound_message() -> None:
     build_port(raw).on_message(received.append)
     raw.handlers["message"](TEXT_FRAME)
 
-    assert received == [
-        WeComInboundMessage(
-            bot_id="bot-1",
-            message_id="m-1",
-            external_user_id="ext-1",
-            external_conversation_id="conv-1",
-            message_type="text",
-            text="hi",
-            reply_id="req-1",
-        )
-    ]
+    assert len(received) == 1
+    message = received[0]
+    assert message.received_at.tzinfo is not None
+    assert abs((datetime.now(UTC) - message.received_at).total_seconds()) < 5
+    assert message == WeComInboundMessage(
+        bot_id="bot-1",
+        message_id="m-1",
+        external_user_id="ext-1",
+        external_conversation_id="conv-1",
+        message_type="text",
+        text="hi",
+        reply_id="req-1",
+        received_at=message.received_at,
+    )
 
 
 @pytest.mark.parametrize(

@@ -101,7 +101,7 @@ async def materials(tenant: TenantContext) -> AsyncIterator[Materials]:
                     manifest_json={"entry": "main.py"},
                     execution_mode="ASYNC",
                     package_size=1024,
-                    validation_status="VALID",
+                    validation_status="READY",
                     created_by=tenant.actor_user_id,
                     review_status="APPROVED",
                     source="ADMIN",

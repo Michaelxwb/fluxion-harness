@@ -142,7 +142,6 @@ CHANNEL_SURFACE: dict[str, set[str]] = {
     "/v1/runs/{run_id}/scope": {"GET"},
     "/v1/runs/{run_id}/events": {"GET"},
     "/v1/runs/{run_id}/cancel": {"POST"},
-    "/v1/runs/{run_id}/resume": {"POST"},
     "/v1/runs/cancel-active": {"POST"},
     "/v1/conversations": {"POST"},
     "/internal/webchat/entries/{entry_id}/conversations": {"GET"},

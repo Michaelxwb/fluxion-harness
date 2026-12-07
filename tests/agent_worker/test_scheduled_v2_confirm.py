@@ -110,6 +110,7 @@ async def seed_draft(
             "what": "开会",
             "when": f"CRON 0 8 * * * ({TZ})",
             "first_fire_at": (now + timedelta(hours=1)).isoformat(),
+            "timezone": TZ,
             "delivery": "NONE",
             "tools_allow": [],
             "budget_source": "NONE",
@@ -701,3 +702,157 @@ async def test_confirmation_consumes_the_draft_produced_by_api_01(
     assert materials.calls == 2  # Draft create preflight + Confirm re-preflight
     assert await count_rows(tenant, TaskSchedule) == 1
     assert (await load_draft(tenant, draft.id)).status == "CONFIRMED"
+
+
+# --------------------------------------------------------------------------------------
+# API-28：用户拒绝 Draft
+# --------------------------------------------------------------------------------------
+
+
+async def reject(
+    client: AsyncClient,
+    tenant: TenantContext,
+    draft: TaskScheduleDraft,
+    *,
+    actor: uuid.UUID,
+    agent: uuid.UUID,
+    key: str | None = None,
+    surface: str | None = "WEBCHAT",
+    ref: str | None = None,
+) -> Any:
+    values: dict[str, str] = {
+        "X-Actor-User-Id": str(actor),
+        "X-Agent-Id": str(agent),
+        "Idempotency-Key": key or f"reject-{uuid.uuid4()}",
+    }
+    if surface is not None:
+        values["X-Confirmation-Surface"] = surface
+    if ref is not None:
+        values["X-Confirmation-Ref"] = ref
+    return await client.post(
+        f"/internal/schedule-drafts/{draft.id}/reject",
+        headers=internal_service_headers(tenant.tenant_id, **values),
+    )
+
+
+async def _reject_counts(tenant: TenantContext) -> tuple[int, int, int]:
+    return (
+        await count_rows(tenant, TaskSchedule),
+        await count_rows(tenant, TaskScheduleRevision),
+        await count_rows(tenant, TaskExecution),
+    )
+
+
+async def test_reject_marks_the_draft_rejected_without_touching_schedules(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    draft = await seed_draft(tenant, owner=owner, agent=agent)
+
+    response = await reject(
+        client, tenant, draft, actor=owner, agent=agent, ref="webchat-message-reject"
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["draft_id"] == str(draft.id)
+    assert data["status"] == "REJECTED"
+    assert data["rejected_at"]
+    rejected = await load_draft(tenant, draft.id)
+    assert rejected.status == "REJECTED"
+    assert rejected.confirmed_at is None and rejected.confirmed_by_user_id is None
+    assert rejected.confirmation_surface is None and rejected.schedule_id is None
+    assert await _reject_counts(tenant) == (0, 0, 0)
+
+
+async def test_reject_replays_the_first_result_for_the_same_confirmation_source(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    draft = await seed_draft(tenant, owner=owner, agent=agent)
+    ref = "webchat-message-replay"
+
+    first = await reject(
+        client, tenant, draft, actor=owner, agent=agent, key=f"key-{ref}", ref=ref
+    )
+    retry = await reject(
+        client, tenant, draft, actor=owner, agent=agent, key=f"key-{ref}", ref=ref
+    )
+
+    assert first.status_code == 200, first.text
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["data"] == first.json()["data"]
+    assert await _reject_counts(tenant) == (0, 0, 0)
+
+
+async def test_reject_requires_a_user_action_source(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    draft = await seed_draft(tenant, owner=owner, agent=agent)
+
+    response = await reject(
+        client, tenant, draft, actor=owner, agent=agent, surface=None, ref=None
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "SCHEDULE_CONFIRMATION_REQUIRED"
+    assert (await load_draft(tenant, draft.id)).status == "PENDING"
+
+
+@pytest.mark.parametrize(
+    ("expires_in", "status"),
+    [(-5, "PENDING"), (600, "CONFIRMED"), (600, "CANCELLED"), (600, "REJECTED")],
+)
+async def test_only_a_live_pending_draft_can_be_rejected(
+    client: AsyncClient,
+    tenant: TenantContext,
+    expires_in: int,
+    status: str,
+) -> None:
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    draft = await seed_draft(
+        tenant, owner=owner, agent=agent, expires_in=expires_in, status=status
+    )
+
+    response = await reject(client, tenant, draft, actor=owner, agent=agent, ref="ref-1")
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "SCHEDULE_DRAFT_EXPIRED"
+    assert (await load_draft(tenant, draft.id)).status == status
+
+
+async def test_another_user_or_agent_cannot_reject_the_draft(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    draft = await seed_draft(tenant, owner=owner, agent=agent)
+
+    foreign_user = await reject(
+        client, tenant, draft, actor=uuid.uuid4(), agent=agent, ref="ref-1"
+    )
+    foreign_agent = await reject(
+        client, tenant, draft, actor=owner, agent=uuid.uuid4(), ref="ref-2"
+    )
+
+    assert foreign_user.status_code == 404
+    assert foreign_user.json()["code"] == "SCHEDULE_NOT_FOUND"
+    assert foreign_agent.status_code == 404
+    assert foreign_agent.json()["code"] == "SCHEDULE_NOT_FOUND"
+    assert (await load_draft(tenant, draft.id)).status == "PENDING"
+
+
+async def test_after_reject_confirm_is_already_used(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    draft = await seed_draft(tenant, owner=owner, agent=agent)
+
+    rejected = await reject(client, tenant, draft, actor=owner, agent=agent, ref="ref-reject")
+    assert rejected.status_code == 200, rejected.text
+
+    confirmed = await confirm(client, tenant, draft, actor=owner, ref="ref-confirm")
+
+    assert confirmed.status_code == 409
+    assert confirmed.json()["code"] == "SCHEDULE_DRAFT_EXPIRED"
+    assert await _reject_counts(tenant) == (0, 0, 0)

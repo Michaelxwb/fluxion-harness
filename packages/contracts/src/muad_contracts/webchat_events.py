@@ -12,11 +12,10 @@ from .webchat import (
     ChatCount,
     ChatPositiveCount,
     WebchatAttachment,
-    WebchatConfirmation,
     WebchatContract,
     WebchatExecutionStatus,
+    WebchatHistoryMessage,
     WebchatPage,
-    WebchatScheduleDraftReady,
 )
 
 
@@ -104,19 +103,25 @@ class WebchatErrorEvent(WebchatEventIdentity):
     data: WebchatSafeError
 
 
-class WebchatConfirmationEvent(WebchatEventIdentity):
-    type: Literal["confirmation.required"]
-    data: WebchatConfirmation
+class WebchatCompletedMessageEvent(WebchatEventIdentity):
+    """一条已完成的普通助手消息：与历史消息同形，不做卡片/中断专有投影。
+
+    题干、Draft 预览与工具回执都走这一条通用事件；客户端按 `(run_id, seq)` 与历史去重。
+    """
+
+    type: Literal["message.completed"]
+    data: WebchatHistoryMessage
+
+    @model_validator(mode="after")
+    def _assistant_message_only(self) -> Self:
+        if self.data.role != "ASSISTANT":
+            raise ValueError("message.completed must carry an assistant message")
+        return self
 
 
 class WebchatArtifactEvent(WebchatEventIdentity):
     type: Literal["artifact.created"]
     data: WebchatAttachment
-
-
-class WebchatScheduleDraftReadyEvent(WebchatEventIdentity):
-    type: Literal["schedule.draft.ready"]
-    data: WebchatScheduleDraftReady
 
 
 class WebchatCheckpointData(WebchatContract):
@@ -134,9 +139,8 @@ class WebchatCheckpoint(WebchatContract):
 
 PublicWebchatEvent = Annotated[
     WebchatDeltaEvent | WebchatSnapshotEvent | WebchatStageEvent | WebchatToolEvent
-    | WebchatTerminalEvent | WebchatErrorEvent | WebchatConfirmationEvent | WebchatArtifactEvent
-    | WebchatScheduleDraftReadyEvent
-    | WebchatCheckpoint,
+    | WebchatTerminalEvent | WebchatErrorEvent | WebchatArtifactEvent
+    | WebchatCompletedMessageEvent | WebchatCheckpoint,
     Field(discriminator="type"),
 ]
 _event_adapter: TypeAdapter[PublicWebchatEvent] = TypeAdapter(

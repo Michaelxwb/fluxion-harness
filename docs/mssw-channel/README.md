@@ -62,7 +62,7 @@ sequenceDiagram
     GW->>CON: 复核 user + agent + expires_at
     GW->>RT: 订阅 canonical 事件流
     loop 每个事件
-        RT-->>GW: delta / confirmation / terminal
+        RT-->>GW: delta / message.completed / terminal
         Note over GW: yield 前复核到期与授权
         GW-->>BFF: event: delta  id: [seq]<br/>data: {text}
     end
@@ -75,10 +75,11 @@ sequenceDiagram
         BFF->>GW: POST /api/v1/msswweb/runs/{run_id}/cancel
         GW-->>BFF: 200
     end
-    opt 收到 confirmation.required（ask_user 待确认）
-        Note over BFF: 渲染卡片：prompt / options[] / expires_at
-        BFF->>GW: POST /api/v1/msswweb/runs/{run_id}/resume<br/>{submission_id, source_event_id, message_id, selection}
-        GW-->>BFF: 200
+    opt 等待用户回答（题干/预览已是普通消息）
+        GW-->>BFF: message.completed + run.stage=WAITING_INPUT
+        Note over BFF: 按普通助手消息展示；选项只是建议
+        BFF->>GW: POST /api/v1/msswweb/entries/{entry_id}/messages<br/>{conversation_id, message_id, text}
+        GW-->>BFF: 202
     end
     end
 
@@ -87,7 +88,7 @@ sequenceDiagram
     BFF->>GW: GET /api/v1/msswweb/entries/{entry_id}/conversations<br/>Cookie: soc-token=[JWT]
     GW-->>BFF: 200 {items:[{conversation_id, entry_id, has_unread, ...}]}
     BFF->>GW: GET /api/v1/msswweb/conversations/{id}
-    GW-->>BFF: 200 {conversation_id, status, last_run_id, has_unread,<br/>active_run:{id, status, confirmation:{prompt, options[], ...}|null} | null}
+    GW-->>BFF: 200 {conversation_id, status, last_run_id, has_unread,<br/>active_run:{id, status, execution_status} | null}
     BFF->>GW: GET /api/v1/msswweb/conversations/{id}/messages<br/>?page=1&page_size=20&through_seq=[冻结水位]
     GW-->>BFF: 200 {items[], through_seq}
     BFF->>GW: POST /api/v1/msswweb/conversations/{id}/read<br/>{through_seq: [通知水位]}
@@ -123,12 +124,12 @@ sequenceDiagram
 
 消息序号与通知序号是**两套不同的序列**，**不能互相比较**。
 
-**详情不含消息列表，确认卡在 `active_run.confirmation`**：`GET /conversations/{id}` 只返回会话元信息与当前活跃 Run（`active_run`），**不返回 `messages[]`**——历史消息要走 `/conversations/{id}/messages` 分页单独拉。未确认的 `ask_user`（人工确认/选项提问）不是一条历史消息，而是挂在 `active_run.confirmation` 上：
+**详情不含消息列表，提问就是普通历史消息**：`GET /conversations/{id}` 只返回会话元信息与当前活跃 Run（`active_run`），**不返回 `messages[]`**——历史消息要走 `/conversations/{id}/messages` 分页单独拉。人工提问、Draft 预览与确认回执都是普通助手消息（SSE `message.completed`，与历史同形），不再有确认卡或 `active_run.confirmation`：
 
-- `active_run` 为 `null`：没有进行中的 Run（可据此判断"无待确认项"）。
-- `active_run.status == "WAITING_INPUT"` 且 `active_run.confirmation != null`：存在未确认的提问，BFF 按 `confirmation.prompt` / `confirmation.options[]`（`{value,label}`）/ `expires_at` 渲染卡片。
-- 答复走 `POST /runs/{run_id}/resume`，请求体为 `{submission_id, source_event_id, message_id, selection}`——`submission_id`/`source_event_id` 原样取自 `confirmation`，`selection` 为用户所选（或 `allow_custom`/`free_text` 时的自由文本）；`expires_at` 过期后该字段不再出现。
-- 实时流里的确认卡是 SSE 帧 `event: confirmation.required`（`data` 即同一份 `confirmation` 结构），与详情里的 `active_run.confirmation` 是**同一份数据的两条获取路径**：流式在线时用事件，重进历史会话时用详情。
+- `active_run` 为 `null`：没有进行中的 Run。
+- `active_run.status == "WAITING_INPUT"`：Run 正在等待用户回答；题干在历史消息里（按 `(run_id, seq)` 去重）。
+- 回答就是普通消息：`POST /entries/{entry_id}/messages`，正文可以是编号、选项内容、自由文本；记忆确认只回复 `确认` / `拒绝` / `确认 <id>`。
+- 普通提问宽松消费：任何非空文本都是回答；暂缓作答也会关闭问题，BFF 不需要禁用输入或要求 `/stop`。
 
 **`CURSOR_EXPIRED` 是正常情况**：用户关页面一整天再回来，游标过期是预期行为，BFF 应当作"重新拉历史"的信号，不要弹错误框。
 

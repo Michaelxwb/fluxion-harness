@@ -11,6 +11,7 @@ from muad_api.security import require_internal_service
 from muad_contracts import CreateTaskRequest, TaskStatus, TaskType, TriggerType
 from muad_logging import get_logger
 from pydantic import JsonValue
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +24,7 @@ from ..application.submissions import (
 )
 from ..application.task_service import TERMINAL_STATUSES, TaskService
 from ..infrastructure.db import get_session
-from ..infrastructure.models.task import TaskEvent, TaskExecution
+from ..infrastructure.models.task import TaskEvent, TaskExecution, TaskHumanInteraction
 from .deps import (
     ActorUserId,
     PlatformSettingsClientDep,
@@ -174,7 +175,11 @@ def _child_payload(task: TaskExecution) -> dict[str, Any]:
 
 
 def detail_payload(
-    task: TaskExecution, events: list[TaskEvent], children: list[TaskExecution]
+    task: TaskExecution,
+    events: list[TaskEvent],
+    children: list[TaskExecution],
+    *,
+    pending_human: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Task 详情 = 摘要 + 设计 §3.4「Task 详情额外字段」+ Timeline + 子任务。"""
     payload = _payload(
@@ -194,6 +199,7 @@ def detail_payload(
         heartbeat_at=_iso(task.heartbeat_at),
         timeline=[_event_payload(event) for event in events],
         children=[_child_payload(child) for child in children],
+        pending_human=pending_human,
     )
     return payload
 
@@ -366,7 +372,27 @@ async def get_task(
     caller_actor: ActorUserId,
 ) -> ApiResponse[Any]:
     task, events, children = await TaskService(session).detail(tenant_id, task_id, actor_user_id=caller_actor)
-    return ok(request.app.state.message_catalog, detail_payload(task, events, children))
+    pending_human = None
+    if task.status == str(TaskStatus.WAITING_HUMAN):
+        interaction = await session.scalar(
+            select(TaskHumanInteraction).where(
+                TaskHumanInteraction.execution_id == task.id,
+                TaskHumanInteraction.tenant_id == tenant_id,
+                TaskHumanInteraction.status == "OPEN",
+                TaskHumanInteraction.is_deleted.is_(False),
+            )
+        )
+        if interaction is not None:
+            pending_human = {
+                "interaction_id": str(interaction.id),
+                "question": interaction.question,
+                "input_schema": interaction.input_schema,
+                "deadline_at": interaction.deadline_at.isoformat(),
+            }
+    return ok(
+        request.app.state.message_catalog,
+        detail_payload(task, events, children, pending_human=pending_human),
+    )
 
 
 @router.post("/{task_id}/cancel")

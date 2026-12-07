@@ -102,6 +102,7 @@ from muad_contracts.webchat_events import WebchatStageEvent, parse_public_event
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from agent_runtime.conftest import CLEANUP_ORDER, FakeResolveClient, TenantContext
+from tests.async_tool_submissions import EMPTY_STDIN_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
 
@@ -1259,6 +1260,7 @@ async def test_b236_tool_wait_stage_is_persisted_and_recovered_from_persisted_fa
         checksum="sha256:" + "a" * 64,
         storage_key="skills/async.zip",
         execution_mode=SkillExecutionMode.ASYNC,
+        frontmatter={"invocation_contract": EMPTY_STDIN_CONTRACT},
         source="ADMIN",
     )
     seeded = await _seed_claimable_run(tenant, skill)

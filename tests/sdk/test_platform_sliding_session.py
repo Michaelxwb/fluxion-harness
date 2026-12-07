@@ -276,7 +276,18 @@ async def test_runtime_skill_tool_path_uses_platform_context(tmp_path, execution
         version="1",
         checksum="test",
         storage_key="test",
-        frontmatter={"platforms": ["platform_server"]},
+        frontmatter={
+            "platforms": ["platform_server"],
+            "invocation_contract": {
+                "version": 1,
+                "invocation": "stdin",
+                "schema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+        },
         source="ADMIN",
     )
 

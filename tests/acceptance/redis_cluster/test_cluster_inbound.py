@@ -20,11 +20,14 @@ from tests.acceptance.im_gateway.environment import (
     TENANT,
     GatewayStack,
     count_tenant_rows,
+    latest_run_id,
     restart_process,
+    wait_for_new_run_terminal,
 )
 
 INBOUND_GROUP = "im-ingress"
 DEAD_STREAM = "muad:im:inbound:dead"
+SHARD_COUNT = 32
 
 
 def _event(stack: GatewayStack, message_id: str) -> InboundEvent:
@@ -35,32 +38,22 @@ def _event(stack: GatewayStack, message_id: str) -> InboundEvent:
         bot_id=BOT_ID,
         external_message_id=message_id,
         external_user_id=stack.bound_external_user_id,
-        external_conversation_id=stack.chat_id,
+        external_conversation_id=f"{stack.chat_id}-{message_id}",
         text="cluster probe",
         received_at=datetime.now(UTC),
         reply_ref=f"req-{message_id}",
     )
 
 
-async def _publish(client: RedisClient, stack: GatewayStack, prefix: str, count: int) -> None:
-    for shard in range(count):
-        await client.xadd(
-            inbound_stream_key_for_shard(shard),
-            {"event": _event(stack, f"{prefix}-{shard}").model_dump_json()},
-            maxlen=5_000,
-            approximate=True,
-        )
-
-
-async def _wait_runs(expected: int, *, timeout: float = 180.0) -> int:
-    deadline = time.monotonic() + timeout
-    current = 0
-    while time.monotonic() < deadline:
-        current = await count_tenant_rows("runtime.run_record")
-        if current >= expected:
-            return current
-        await asyncio.sleep(2.0)
-    return current
+async def _publish_shard(
+    client: RedisClient, stack: GatewayStack, prefix: str, shard: int
+) -> None:
+    await client.xadd(
+        inbound_stream_key_for_shard(shard),
+        {"event": _event(stack, f"{prefix}-{shard}").model_dump_json()},
+        maxlen=5_000,
+        approximate=True,
+    )
 
 
 async def _pending(client: RedisClient, shard: int) -> int:
@@ -70,23 +63,46 @@ async def _pending(client: RedisClient, shard: int) -> int:
     return 0
 
 
+async def _wait_pending_zero(client: RedisClient, *, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all([await _pending(client, shard) == 0 for shard in range(SHARD_COUNT)]):
+            return
+        await asyncio.sleep(1.0)
+    raise AssertionError("入站 stream 仍有未确认条目（有 shard 未消费完）")
+
+
+async def _publish_and_wait(
+    client: RedisClient, stack: GatewayStack, prefix: str, shard: int
+) -> None:
+    """逐 shard 投递，并用**本次新建 Run 的终态**做同步点。
+
+    不能一次突发 32 条：同一用户的并发 Run 受准入上限约束（超出即
+    RUN_CAPACITY_EXCEEDED），同一路由的并发消息按 E-05 收到 RUN_BUSY——两种情况下
+    每次突发都只有一部分事件变成 Run，Run 计数就不再等于「每个 shard 恰好消费一次」。
+    本用例验证的是 shard 可达与 exactly-once 消费，逐条投递由真实 Run 终态推进。
+    """
+    previous = await latest_run_id()
+    await _publish_shard(client, stack, prefix, shard)
+    await wait_for_new_run_terminal(previous_run_id=previous)
+
+
 async def test_s02_cluster_inbound(
     cluster_client: RedisClient, gateway_stack: GatewayStack
 ) -> None:
     stack = gateway_stack
-    keys = [inbound_stream_key_for_shard(shard) for shard in range(32)]
+    keys = [inbound_stream_key_for_shard(shard) for shard in range(SHARD_COUNT)]
     assert len({key_slot(key.encode()) for key in keys}) == 1
 
     before = await count_tenant_rows("runtime.run_record")
-    await _publish(cluster_client, stack, "s02", 32)
-
-    current = await _wait_runs(before + 32)
-    await asyncio.sleep(2.0)
-    assert await count_tenant_rows("runtime.run_record") == before + 32, (
-        f"入站事件必须各处理一次（含重复检查）；当前 {current}"
+    for shard in range(SHARD_COUNT):
+        await _publish_and_wait(cluster_client, stack, "s02", shard)
+    await _wait_pending_zero(cluster_client)
+    assert await count_tenant_rows("runtime.run_record") == before + SHARD_COUNT, (
+        "入站事件必须各处理一次（含重复检查）"
     )
 
-    assert all([await _pending(cluster_client, shard) == 0 for shard in range(32)])
+    assert all([await _pending(cluster_client, shard) == 0 for shard in range(SHARD_COUNT)])
     assert await cluster_client.xlen(DEAD_STREAM) == 0
 
     log = stack.processes["gateway"].log_path.read_text(errors="replace")
@@ -95,9 +111,9 @@ async def test_s02_cluster_inbound(
 
     # 重启后继续消费同一消费组，pending 归零。
     restart_process(stack.processes["gateway"])
-    await _publish(cluster_client, stack, "s02-restart", 1)
-    await _wait_runs(before + 33)
-    assert all([await _pending(cluster_client, shard) == 0 for shard in range(32)])
+    await _publish_and_wait(cluster_client, stack, "s02-restart", 0)
+    await _wait_pending_zero(cluster_client)
+    assert await count_tenant_rows("runtime.run_record") == before + SHARD_COUNT + 1
 
     # RULE-09：pub/sub 走普通连接，发布端与订阅端可以分布在不同节点。
     primaries = cluster_client.get_primaries()
@@ -131,4 +147,4 @@ async def test_s02_cluster_inbound(
             break
         await asyncio.sleep(5.0)
     assert sum([await cluster_client.xlen(key) for key in keys]) == 0
-    assert all([await _pending(cluster_client, shard) == 0 for shard in range(32)])
+    assert all([await _pending(cluster_client, shard) == 0 for shard in range(SHARD_COUNT)])

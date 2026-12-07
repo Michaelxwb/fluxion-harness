@@ -8,10 +8,10 @@
 
 1. 三种模式都经 Draft：REMINDER/SKILL/AGENTIC 只写一条 PENDING Draft，Schedule/Revision/
    Fire/Execution 一条都不多；Skill 与 allowlist 只认本 Run 的有效 skill。
-2. 同回合写一条 canonical `schedule.draft.ready`（draft_id/hash/预览/过期），重复工具调用
-   重放同一条持久事件。
-3. 模型面没有任何 create/confirm 入口：确认只能由 surface 带用户动作来源调用 API-27，
-   同轮自确认在协议层被拒绝（E-14）。
+2. 同回合写一条普通助手消息（`ASSISTANT_MESSAGE` + `message.completed`，payload 带
+   draft_id/hash/过期），重复工具调用重放同一条持久事件。
+3. 模型面没有任何 create/confirm 入口：确认只能由用户下一轮回复「确认」触发受门禁工具
+   （API-27），网关/模型都没有绕过入口，同轮自确认在协议层被拒绝（E-14）。
 4. 缺时区就问用户（`SCHEDULE_TIMEZONE_REQUIRED`），多客户参数必须拆成多条 Draft（B-07）。
 5. 生命周期目标按名字匹配：多条 = `SCHEDULE_AMBIGUOUS` + 候选，绝不静默挑一个；终态任务
    只能新建；同一次工具调用的重试携带同一个幂等身份。
@@ -25,18 +25,22 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 import sqlalchemy as sa
 from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
+from muad_agent_runtime.application.draft_authorization import DraftActionAuthorization
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
 from muad_agent_runtime.application.task_tools import (
+    CONFIRM_SCHEDULE_DRAFT_TOOL,
     DELETE_SCHEDULE_TOOL,
     DRAFT_SCHEDULE_TOOL,
     DRAFT_SCHEDULE_UPDATE_TOOL,
     LIST_DELIVERY_TARGETS_TOOL,
     PAUSE_SCHEDULE_TOOL,
+    REJECT_SCHEDULE_DRAFT_TOOL,
     RESUME_SCHEDULE_TOOL,
     BackgroundTaskToolSet,
 )
@@ -253,6 +257,9 @@ def _context(
     *,
     entry_channel: str | None = "WEBCHAT",
     run_id: uuid.UUID | None = None,
+    input_text: str = "",
+    input_message_id: str | None = None,
+    draft_action: DraftActionAuthorization | None = None,
 ) -> TaskSubmissionContext:
     return TaskSubmissionContext(
         tenant_id=tenant.tenant_id,
@@ -289,6 +296,9 @@ def _context(
             else None
         ),
         entry_id=uuid.uuid4(),
+        input_text=input_text,
+        input_message_id=input_message_id,
+        draft_action=draft_action,
     )
 
 
@@ -394,7 +404,7 @@ async def _draft_payloads(tenant_id: str) -> list[dict[str, Any]]:
         return [dict(row) for row in rows.all()]
 
 
-async def _card_events(tenant_id: str) -> list[CanonicalEvent]:
+async def _events(tenant_id: str) -> list[CanonicalEvent]:
     async with runtime_session_factory()() as session:
         rows = await session.scalars(
             sa.select(CanonicalEvent)
@@ -409,7 +419,7 @@ async def _card_events(tenant_id: str) -> list[CanonicalEvent]:
 # --------------------------------------------------------------------------------------
 
 
-async def test_reminder_draft_has_no_side_effects_and_publishes_one_card(
+async def test_reminder_draft_has_no_side_effects_and_publishes_one_preview(
     tenant: TenantContext, conversation: uuid.UUID
 ) -> None:
     client = _client()
@@ -424,6 +434,7 @@ async def test_reminder_draft_has_no_side_effects_and_publishes_one_card(
     assert result["mode"] == "REMINDER"
     assert result["preview"]["what"] == "开周会"
     assert TZ in result["preview"]["when"]
+    assert result["preview"]["timezone"] == TZ
     assert result["preview"]["delivery"] == "NONE", "WebChat 入口不承诺主动推送"
     assert uuid.UUID(result["draft_id"])
 
@@ -431,19 +442,22 @@ async def test_reminder_draft_has_no_side_effects_and_publishes_one_card(
         assert await _count(table, tenant.tenant_id) == 0, f"draft must not create {table}"
     assert await _count("task_schedule_draft", tenant.tenant_id) == 1
 
-    rows = await _card_events(tenant.tenant_id)
+    rows = await _events(tenant.tenant_id)
     assert len(rows) == 1
-    assert rows[0].stream_type == "schedule.draft.ready"
-    assert rows[0].event_type == "SCHEDULE_DRAFT_READY"
-    assert rows[0].run_id is not None
-    assert rows[0].seq == result["card_event_seq"]
-    assert rows[0].payload_json["draft_id"] == result["draft_id"]
-    assert rows[0].payload_json["draft_hash"] == result["draft_hash"]
-    expires_at = rows[0].payload_json["expires_at"].replace("Z", "+00:00")
+    row = rows[0]
+    assert row.event_type == "ASSISTANT_MESSAGE"
+    assert row.stream_type == "message.completed"
+    assert row.run_id is not None
+    assert row.seq == result["preview_event_seq"]
+    assert row.payload_json["draft_id"] == result["draft_id"]
+    assert row.payload_json["draft_hash"] == result["draft_hash"]
+    assert "开周会" in row.payload_json["text"]
+    assert "回复「确认」" in row.payload_json["text"]
+    expires_at = row.payload_json["expires_at"].replace("Z", "+00:00")
     assert datetime.fromisoformat(expires_at) == datetime.fromisoformat(result["expires_at"])
 
 
-async def test_repeated_draft_call_replays_the_same_draft_and_card(
+async def test_repeated_draft_call_replays_the_same_draft_and_preview(
     tenant: TenantContext, conversation: uuid.UUID
 ) -> None:
     """重复工具调用（同参数）不能长出第二条 Draft 或第二张卡。"""
@@ -457,9 +471,9 @@ async def test_repeated_draft_call_replays_the_same_draft_and_card(
         await client.aclose()
 
     assert second["draft_id"] == first["draft_id"]
-    assert second["card_event_seq"] == first["card_event_seq"]
+    assert second["preview_event_seq"] == first["preview_event_seq"]
     assert await _count("task_schedule_draft", tenant.tenant_id) == 1
-    assert len(await _card_events(tenant.tenant_id)) == 1
+    assert len(await _events(tenant.tenant_id)) == 1
 
 
 async def test_skill_draft_resolves_the_effective_skill(
@@ -620,7 +634,7 @@ async def test_web_entry_can_push_to_an_explicit_owner_target(
     assert draft["delivery"]["route"] == route
 
 
-async def test_chat_entry_tells_the_model_the_confirm_command(
+async def test_chat_entry_tells_the_model_to_ask_for_a_plain_confirmation(
     tenant: TenantContext, conversation: uuid.UUID
 ) -> None:
     client = _client()
@@ -630,8 +644,9 @@ async def test_chat_entry_tells_the_model_the_confirm_command(
     finally:
         await client.aclose()
 
-    assert result["confirm_command"] == f"/confirm {result['draft_id']}"
-    assert f"/confirm {result['draft_id']}" in result["next_step"]
+    assert "confirm_command" not in result
+    assert "确认" in result["next_step"] and "拒绝" in result["next_step"]
+    assert "/confirm" not in result["next_step"]
 
 
 # --------------------------------------------------------------------------------------
@@ -693,7 +708,7 @@ async def test_settings_unavailable_fails_without_creating_a_draft(
 
     assert result["error"]["code"] == "PLATFORM_SETTINGS_UNAVAILABLE"
     assert await _count("task_schedule_draft", tenant.tenant_id) == 0
-    assert await _card_events(tenant.tenant_id) == []
+    assert await _events(tenant.tenant_id) == []
 
 
 async def test_missing_timezone_asks_the_user_instead_of_defaulting(
@@ -713,7 +728,7 @@ async def test_missing_timezone_asks_the_user_instead_of_defaulting(
     assert invalid["error"]["retryable"] is True
     assert invalid["error"]["detail"]["reason"] == "INVALID_TIMEZONE"
     assert await _count("task_schedule_draft", tenant.tenant_id) == 0
-    assert await _card_events(tenant.tenant_id) == []
+    assert await _events(tenant.tenant_id) == []
 
 
 async def test_multi_customer_parameters_must_be_split_into_separate_drafts(
@@ -742,34 +757,164 @@ async def test_multi_customer_parameters_must_be_split_into_separate_drafts(
 # --------------------------------------------------------------------------------------
 
 
-async def test_model_surface_exposes_no_create_or_confirm_tool(
+async def _create_draft(
+    tenant: TenantContext,
+    conversation: uuid.UUID,
+    *,
+    run_id: uuid.UUID | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    client = _client()
+    try:
+        registry = _registry(_context(tenant, conversation, run_id=run_id), client)
+        draft = await _invoke(registry, DRAFT_SCHEDULE_TOOL, _draft_args(**overrides))
+    finally:
+        await client.aclose()
+    assert "error" not in draft, draft
+    return draft
+
+
+def _authorization(
+    action: str,
+    draft: dict[str, Any],
+    *,
+    message_id: str,
+    draft_hash: str | None = None,
+) -> DraftActionAuthorization:
+    return DraftActionAuthorization(
+        action=action,  # type: ignore[arg-type]
+        draft_id=uuid.UUID(draft["draft_id"]),
+        draft_hash=draft_hash or str(draft["draft_hash"]),
+        confirmation_ref=message_id,
+        preview_seq=1,
+    )
+
+
+def _action_context(
+    tenant: TenantContext,
+    conversation: uuid.UUID,
+    *,
+    text: str,
+    message_id: str,
+    draft: dict[str, Any] | None = None,
+    draft_hash: str | None = None,
+    action: str | None = None,
+) -> TaskSubmissionContext:
+    intent = action or ("CONFIRM" if text == "确认" else "REJECT")
+    authorization = (
+        _authorization(intent, draft, message_id=message_id, draft_hash=draft_hash)
+        if draft is not None
+        else None
+    )
+    return _context(
+        tenant,
+        conversation,
+        run_id=uuid.uuid4(),
+        input_text=text,
+        input_message_id=message_id,
+        draft_action=authorization,
+    )
+
+
+async def _draft_status(tenant_id: str, draft_id: str) -> str | None:
+    async with worker_session_factory()() as session:
+        return await session.scalar(
+            text("SELECT status FROM task.task_schedule_draft WHERE tenant_id = :t AND id = :id"),
+            {"t": tenant_id, "id": uuid.UUID(draft_id)},
+        )
+
+
+async def _invoke_action(
+    tenant: TenantContext,
+    conversation: uuid.UUID,
+    *,
+    text: str,
+    message_id: str,
+    draft: dict[str, Any] | None = None,
+    draft_hash: str | None = None,
+) -> dict[str, Any]:
+    client = _client()
+    try:
+        registry = _registry(
+            _action_context(
+                tenant,
+                conversation,
+                text=text,
+                message_id=message_id,
+                draft=draft,
+                draft_hash=draft_hash,
+            ),
+            client,
+        )
+        tool = CONFIRM_SCHEDULE_DRAFT_TOOL if text == "确认" else REJECT_SCHEDULE_DRAFT_TOOL
+        return await _invoke(registry, tool, {})
+    finally:
+        await client.aclose()
+
+
+def _dummy_draft() -> dict[str, Any]:
+    return {"draft_id": str(uuid.uuid4()), "draft_hash": "sha256:" + "d" * 64}
+
+
+async def test_confirm_and_reject_tools_exist_only_for_the_matching_intent(
     tenant: TenantContext, conversation: uuid.UUID
 ) -> None:
     client = _client()
+    dummy = _dummy_draft()
     try:
-        registry = _registry(_context(tenant, conversation), client)
+        plain = {
+            tool.name for tool in _registry(_context(tenant, conversation), client).model_tools()
+        }
+        confirming = {
+            tool.name
+            for tool in _registry(
+                _action_context(
+                    tenant, conversation, text="确认", message_id="msg-confirm", draft=dummy
+                ),
+                client,
+            ).model_tools()
+        }
+        rejecting = {
+            tool.name
+            for tool in _registry(
+                _action_context(
+                    tenant, conversation, text="拒绝", message_id="msg-reject", draft=dummy
+                ),
+                client,
+            ).model_tools()
+        }
+    finally:
+        await client.aclose()
+
+    assert DRAFT_SCHEDULE_TOOL in plain and DRAFT_SCHEDULE_UPDATE_TOOL in plain
+    assert CONFIRM_SCHEDULE_DRAFT_TOOL not in plain
+    assert REJECT_SCHEDULE_DRAFT_TOOL not in plain
+    assert CONFIRM_SCHEDULE_DRAFT_TOOL in confirming
+    assert REJECT_SCHEDULE_DRAFT_TOOL not in confirming
+    assert REJECT_SCHEDULE_DRAFT_TOOL in rejecting
+    assert CONFIRM_SCHEDULE_DRAFT_TOOL not in rejecting
+    assert hasattr(WorkerTaskClient, "confirm_schedule_draft")
+    assert hasattr(WorkerTaskClient, "reject_schedule_draft")
+
+
+async def test_preview_without_admission_binding_cannot_be_confirmed(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    run_id = uuid.uuid4()
+    client = _client()
+    try:
+        registry = _registry(_context(tenant, conversation, run_id=run_id), client)
+        draft = await _invoke(registry, DRAFT_SCHEDULE_TOOL, _draft_args())
         names = {tool.name for tool in registry.model_tools()}
     finally:
         await client.aclose()
 
-    assert DRAFT_SCHEDULE_TOOL in names and DRAFT_SCHEDULE_UPDATE_TOOL in names
-    forbidden = {"create_schedule", "confirm_schedule", "confirm_schedule_draft", "activate_schedule"}
-    assert names.isdisjoint(forbidden)
-    # 客户端也没有确认能力：确认只能由 surface 走另一个端点。
-    assert not hasattr(WorkerTaskClient, "confirm_schedule_draft")
+    assert CONFIRM_SCHEDULE_DRAFT_TOOL not in names
+    assert REJECT_SCHEDULE_DRAFT_TOOL not in names
+    assert await _count("task_schedule", tenant.tenant_id) == 0
+    assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "PENDING"
 
-
-async def test_self_confirmation_is_rejected_and_the_draft_stays_pending(
-    tenant: TenantContext, conversation: uuid.UUID
-) -> None:
-    client = _client()
-    try:
-        registry = _registry(_context(tenant, conversation), client)
-        draft = await _invoke(registry, DRAFT_SCHEDULE_TOOL, _draft_args())
-        assert "cannot confirm" in draft["next_step"]
-    finally:
-        await client.aclose()
-
+    # 协议层仍然拒绝没有用户动作来源的直接确认（模型工具上下文没有这条通路）。
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=worker_app), base_url="http://worker"
     ) as http:
@@ -778,16 +923,136 @@ async def test_self_confirmation_is_rejected_and_the_draft_stays_pending(
             json={"draft_hash": draft["draft_hash"]},
             headers=_internal_headers(tenant, **{"Idempotency-Key": f"self-{uuid.uuid4()}"}),
         )
-
     assert response.status_code == 409
     assert response.json()["code"] == "SCHEDULE_CONFIRMATION_REQUIRED"
+
+
+async def test_confirm_applies_the_bound_preview(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    draft = await _create_draft(tenant, conversation)
+
+    receipt = await _invoke_action(
+        tenant, conversation, text="确认", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+
+    assert receipt["status"] == "CONFIRMED"
+    assert receipt["schedule_id"]
+    next_fire = datetime.fromisoformat(receipt["next_fire_at"]).astimezone(ZoneInfo(TZ))
+    assert f"{next_fire.strftime('%Y-%m-%d %H:%M')} ({TZ})" in receipt["message"]
+    assert await _count("task_schedule", tenant.tenant_id) == 1
+    assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "CONFIRMED"
+
+
+async def test_reject_invalidates_the_bound_preview_immediately(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    draft = await _create_draft(tenant, conversation)
+
+    rejected = await _invoke_action(
+        tenant, conversation, text="拒绝", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+
+    assert rejected["status"] == "REJECTED"
+    assert rejected["message"]
+    assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "REJECTED"
     assert await _count("task_schedule", tenant.tenant_id) == 0
-    async with worker_session_factory()() as session:
-        status = await session.scalar(
-            text("SELECT status FROM task.task_schedule_draft WHERE tenant_id = :t"),
-            {"t": tenant.tenant_id},
+
+    # 拒绝之后再说“确认”：绑定仍在，但 Draft 已拒绝，显式返回且不回退、不创建任务。
+    follow_up = await _invoke_action(
+        tenant, conversation, text="确认", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+    assert follow_up["status"] == "REJECTED"
+    assert await _count("task_schedule", tenant.tenant_id) == 0
+    # 回执必须把“仍要创建”变成动作：要求模型立即重新生成预览，而不是让用户重述。
+    assert "draft_schedule" in follow_up["message"]
+    assert "不要要求用户重复描述" in follow_up["message"]
+
+
+async def test_rejecting_an_already_rejected_preview_states_the_fact_only(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    draft = await _create_draft(tenant, conversation)
+    await _invoke_action(
+        tenant, conversation, text="拒绝", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+
+    outcome = await _invoke_action(
+        tenant, conversation, text="拒绝", message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+
+    assert outcome["status"] == "REJECTED"
+    assert "draft_schedule" not in outcome["message"]
+    assert await _count("task_schedule", tenant.tenant_id) == 0
+
+
+async def test_bound_target_wins_over_a_newer_preview(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    first = await _create_draft(
+        tenant,
+        conversation,
+        run_id=uuid.uuid4(),
+        instruction="每天 9 点提醒我开会",
+        name="提醒A",
+        payload={"kind": "REMINDER", "text": "开会"},
+    )
+    latest = await _create_draft(
+        tenant,
+        conversation,
+        run_id=uuid.uuid4(),
+        instruction="每天 10 点提醒我喝水",
+        name="提醒B",
+        payload={"kind": "REMINDER", "text": "喝水"},
+        recurrence={"kind": "CRON", "cron": "0 10 * * *"},
+    )
+
+    receipt = await _invoke_action(
+        tenant, conversation, text="确认", message_id=f"msg-{uuid.uuid4()}", draft=first
+    )
+
+    assert receipt["status"] == "CONFIRMED"
+    assert await _draft_status(tenant.tenant_id, first["draft_id"]) == "CONFIRMED"
+    assert await _draft_status(tenant.tenant_id, latest["draft_id"]) == "PENDING"
+
+
+async def test_stale_draft_hash_is_rejected_without_side_effects(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    draft = await _create_draft(tenant, conversation)
+
+    outcome = await _invoke_action(
+        tenant,
+        conversation,
+        text="确认",
+        message_id=f"msg-{uuid.uuid4()}",
+        draft=draft,
+        draft_hash="sha256:" + "e" * 64,
+    )
+
+    assert outcome["status"] == "STALE"
+    assert outcome["message"]
+    assert await _count("task_schedule", tenant.tenant_id) == 0
+    assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "PENDING"
+
+
+async def test_confirm_tool_requires_an_admitted_preview(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    client = _client()
+    try:
+        registry = _registry(
+            _action_context(
+                tenant, conversation, text="确认", message_id=f"msg-{uuid.uuid4()}"
+            ),
+            client,
         )
-    assert status == "PENDING"
+        names = {tool.name for tool in registry.model_tools()}
+    finally:
+        await client.aclose()
+
+    assert CONFIRM_SCHEDULE_DRAFT_TOOL not in names
+    assert await _count("task_schedule", tenant.tenant_id) == 0
 
 
 # --------------------------------------------------------------------------------------

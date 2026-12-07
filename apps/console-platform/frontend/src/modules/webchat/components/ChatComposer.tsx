@@ -176,17 +176,15 @@ function ComposerPhaseNote(props: { phase: PendingSendPhase }) {
 }
 
 /** 输入侧预检失败：就地提示（与发送失败分开呈现）。 */
-function ComposerInputError(props: { code: string; allowed?: string }) {
+function ComposerInputError(props: { code: string }) {
   const { t } = useTranslation();
-  // 附件类型不支持时把「仅支持 xxx」一并显示，让用户知道可选范围。
-  const vars = props.code === 'ATTACHMENT_TYPE_NOT_ALLOWED' ? { allowed: props.allowed ?? '' } : undefined;
   return (
     <div
       className="chat-composer-input-error"
       data-testid="chat-composer-input-error"
       data-error-code={props.code}
     >
-      {t(pendingSendErrorKey(props.code), vars)}
+      {t(pendingSendErrorKey(props.code))}
     </div>
   );
 }
@@ -232,11 +230,10 @@ function ComposerSendError(props: ComposerSendErrorProps) {
 
 interface ComposerActionsProps {
   busy: boolean;
-  disabled: boolean;
+  /** 附件选择/上传动作禁用；有效卡片存在时只拦上传，不拦草稿。 */
+  attachmentsDisabled: boolean;
   canSend: boolean;
   runActive: boolean;
-  /** Waiting for user input: the primary action is send, with stop kept available. */
-  waitingInput: boolean;
   stopDisabled: boolean;
   /** 主操作文案词条（与 `onPrimary` 同一处推导，标签与行为不会分叉）。 */
   primaryLabel: string;
@@ -253,8 +250,8 @@ interface ComposerActionsProps {
 /** 动作行：文件选择 + 在途取消 + 发送/停止/重试主操作（发送与停止共用同一图标位）。 */
 function ComposerActions(props: ComposerActionsProps) {
   const { t } = useTranslation();
-  // Waiting for input is non-terminal, but send is the primary action there; stop stays secondary.
-  const stopPrimary = props.runActive && !props.waitingInput;
+  // 普通输入区在活跃 Run 里只保留草稿与停止；等待输入时由页面把发送设为主操作。
+  const stopPrimary = props.runActive;
   const handleFiles = (event: ChangeEvent<HTMLInputElement>): void => {
     const selected = event.target.files;
     if (selected !== null && selected.length > 0) props.onAddFiles(Array.from(selected));
@@ -270,7 +267,7 @@ function ComposerActions(props: ComposerActionsProps) {
         accept={props.accept}
         multiple
         aria-label={t('chat.composer.attach')}
-        disabled={props.disabled}
+        disabled={props.attachmentsDisabled}
         onChange={handleFiles}
       />
       {props.busy ? (
@@ -291,23 +288,9 @@ function ComposerActions(props: ComposerActionsProps) {
         data-testid="chat-composer-attach"
         icon={<IconPaperclip />}
         aria-label={t('chat.composer.attach')}
-        disabled={props.disabled}
+        disabled={props.attachmentsDisabled}
         onClick={() => props.fileInputRef.current?.click()}
       />
-      {props.waitingInput ? (
-        <Button
-          size="small"
-          theme="borderless"
-          className="chat-composer-waiting-stop"
-          data-testid="chat-composer-stop"
-          data-mode="stop"
-          icon={<IconStop />}
-          aria-label={t('chat.composer.stop')}
-          title={t('chat.composer.stop')}
-          disabled={props.stopDisabled}
-          onClick={props.onStop}
-        />
-      ) : null}
       {props.frozenRetry ? (
         <Button
           className="chat-composer-send chat-composer-retry"
@@ -376,10 +359,7 @@ function ComposerNotices(props: ComposerNoticesProps) {
       {props.policy === null ? null : <ComposerHints policy={props.policy} />}
       <ComposerPhaseNote phase={props.phase} />
       {props.inputErrorCode === null ? null : (
-        <ComposerInputError
-          code={props.inputErrorCode}
-          allowed={props.policy === null ? undefined : formatAcceptedExtensions(props.policy.upload_formats)}
-        />
+        <ComposerInputError code={props.inputErrorCode} />
       )}
       {props.errorCode === null ? null : (
         <ComposerSendError
@@ -411,7 +391,7 @@ function composerFlags(props: ChatComposerProps): ComposerFlags {
   const empty = props.text.trim() === '' && props.attachments.length === 0;
   // A run waiting for user input is still non-terminal, but the composer is the answer
   // channel (the backend resumes the original run from the same conversation message).
-  const blockedByRun = props.runActive && !props.waitingInput;
+  const blockedByRun = props.runActive;
   const canSubmit =
     !blockedByRun &&
     !props.disabled &&
@@ -455,10 +435,8 @@ export interface ChatComposerProps {
   outcomeUnknown: boolean;
   /** 输入冻结：在途发送或已提交待重试。 */
   inputFrozen: boolean;
-  /** 有活跃 Run 时主操作切换为停止；等待用户输入时主操作仍是发送，停止降为次要操作。 */
+  /** 有活跃 Run 时主操作切换为停止；等待输入时页面传 false，发送恢复可用。 */
   runActive: boolean;
-  /** Run 正在等待用户回答：输入区必须可提交，不能显示成只能停止。 */
-  waitingInput: boolean;
   stopDisabled: boolean;
   /** 停止确认/停止中/失败提示；由页面持有的停止状态机投影。 */
   stopNotice?: ReactNode;
@@ -486,8 +464,9 @@ export function ChatComposer(props: ChatComposerProps) {
       : acceptedExtensions(props.attachmentPolicy.upload_formats).join(',');
   const flags = composerFlags(props);
   const handleKeyDown = composerKeyHandler(flags);
+  const attachmentsDisabled = flags.inputDisabled;
   const handlePaste = (event: ClipboardEvent<HTMLElement>): void => {
-    if (flags.inputDisabled) return;
+    if (attachmentsDisabled) return;
     const files = clipboardFiles(event.clipboardData);
     if (files.length === 0) return;
     // 有文件就交给附件通道：阻止默认粘贴，避免把图片作为 blob/HTML 塞进正文。
@@ -518,10 +497,9 @@ export function ChatComposer(props: ChatComposerProps) {
         />
         <ComposerActions
           busy={flags.busy}
-          disabled={flags.inputDisabled}
+          attachmentsDisabled={attachmentsDisabled}
           canSend={flags.canSubmit}
           runActive={props.runActive}
-          waitingInput={props.waitingInput}
           stopDisabled={props.stopDisabled}
           primaryLabel={flags.primaryLabel}
           frozenRetry={flags.frozenRetry}

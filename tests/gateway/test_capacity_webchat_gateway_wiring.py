@@ -762,7 +762,10 @@ async def test_b296_production_app_registers_webchat_wecom_recheck_and_public_ss
             }
             assert _route_methods("/api/v1/webchat/runs/{run_id}/events") == {"GET"}
             assert _route_methods("/api/v1/webchat/runs/{run_id}/cancel") == {"POST"}
-            assert _route_methods("/api/v1/webchat/runs/{run_id}/resume") == {"POST"}
+            assert all(
+                getattr(route, "path", None) != "/api/v1/webchat/runs/{run_id}/resume"
+                for route in _effective_routes()
+            ), "卡片/恢复协议已删除，网关不得再暴露 Run resume 路由"
             assert _route_methods("/api/v1/webchat/artifacts/{artifact_id}/content") == {"GET"}
             assert "get_chat_identity" in _route_dependencies(
                 "/api/v1/webchat/entries", "GET"

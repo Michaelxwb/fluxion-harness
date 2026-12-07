@@ -44,6 +44,7 @@ from .delivery_lease import (
     LeaseGrant,
     LeaseSnapshot,
 )
+from .message_delivery_wake import notify_message_delivery_on_commit
 
 #: `message_delivery.status` 词表（数据库 CHECK 是权威）。
 MESSAGE_PENDING = "PENDING"
@@ -62,11 +63,13 @@ MESSAGE_DELIVERY_STATES = (
 )
 
 MessageOwnerType = Literal["RUN", "TASK"]
-MessageKind = Literal["TERMINAL", "ARTIFACT", "HUMAN_QUESTION", "TASK_RESULT"]
+MessageKind = Literal["TERMINAL", "ARTIFACT", "HUMAN_QUESTION", "TASK_RESULT", "ASSISTANT"]
 MESSAGE_KIND_TERMINAL: MessageKind = "TERMINAL"
 MESSAGE_KIND_ARTIFACT: MessageKind = "ARTIFACT"
 MESSAGE_KIND_HUMAN_QUESTION: MessageKind = "HUMAN_QUESTION"
 MESSAGE_KIND_TASK_RESULT: MessageKind = "TASK_RESULT"
+#: Run 自己产生的一条普通助手消息（例如 Schedule Draft 预览）。
+MESSAGE_KIND_ASSISTANT: MessageKind = "ASSISTANT"
 
 #: 消息级回执语义：DEGRADED 是降级成功，可重放；UNKNOWN/FAILED 保留，不再授租约。
 _MESSAGE_STATES = DeliveryStates(
@@ -122,6 +125,8 @@ class MessageDeliveryPayload:
     attachments: tuple[AttachmentRef, ...] = field(default_factory=tuple)
     status: str = ""
     error_code: str | None = None
+    #: 等待提示所属的中断：投递前据此复核中断仍在等待（普通消息为空）。
+    interrupt_id: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.text) > MAX_DELIVERY_TEXT_CHARS:
@@ -142,6 +147,8 @@ class MessageDeliveryPayload:
             payload["status"] = self.status
         if self.error_code:
             payload["error_code"] = self.error_code
+        if self.interrupt_id:
+            payload["interrupt_id"] = self.interrupt_id
         return ensure_strict_json(payload)
 
     @classmethod
@@ -154,6 +161,9 @@ class MessageDeliveryPayload:
             error_code = value.get("error_code")
             if error_code is not None and not isinstance(error_code, str):
                 raise ValueError("error_code must be a string")
+            interrupt_id = value.get("interrupt_id")
+            if interrupt_id is not None and not isinstance(interrupt_id, str):
+                raise ValueError("interrupt_id must be a string")
             raw_attachments = value.get("attachments") or []
             if not isinstance(raw_attachments, list):
                 raise ValueError("attachments must be a list")
@@ -168,6 +178,7 @@ class MessageDeliveryPayload:
                 attachments=attachments,
                 status=status,
                 error_code=error_code,
+                interrupt_id=interrupt_id,
             )
         except ValueError as exc:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
@@ -252,6 +263,7 @@ async def enqueue_message_delivery(
     )
     if row is None:
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    notify_message_delivery_on_commit(session)
     return MessageDeliveryReceipt(
         id=row.id,
         created=inserted is not None,

@@ -107,6 +107,10 @@ async def _restore_and_run(service: RunService, run: RunRecord, submission_id: U
         summary_model=summary_model_of(snapshot.policy_json),
     )
     text, attachments = await _current_input(service, run, submission_id)
+    # 续跑的 `resumed` 只取受理时持久化的 RUN_CREATED；`execution_epoch > 1` 不是授权事实，
+    # 也不能替它发言。事件缺失时授权侧 fail closed（见 `draft_authorization`）；这里仅保留
+    # 展示用的“这是一段续跑”默认值。
+    persisted_resumed = await _persisted_resumed(run, submission_id)
     # 队列领取（continuation pump）执行的 Run 也是**同一个 Run 的冻结快照**：模型池策略与
     # 非密钥成员引用必须一并带进 executor。漏传会让这条路径静默退回直连 provider——
     # 不预占容量、不计调度、没有租约（双实例下偶发“某次调用凭空少一条 dispatch/lease”）。
@@ -119,7 +123,7 @@ async def _restore_and_run(service: RunService, run: RunRecord, submission_id: U
         mcp_secrets=secrets,
         history=(),
         submission_id=submission_id,
-        resumed=run.execution_epoch > 1,
+        resumed=True if persisted_resumed is None else persisted_resumed,
         compaction=compaction_settings_of(snapshot.policy_json),
         execution=execution_defaults_of(snapshot.policy_json),
         summary_model=summary,
@@ -131,6 +135,25 @@ async def _restore_and_run(service: RunService, run: RunRecord, submission_id: U
     )
     async for _ in stream:
         pass
+
+
+async def _persisted_resumed(run: RunRecord, submission_id: UUID) -> bool | None:
+    """受理时写入的段起点事实；缺失或形状不对都返回 None，不猜。"""
+    async with get_session_factory()() as session:
+        payload = await session.scalar(
+            select(CanonicalEvent.payload_json)
+            .where(
+                CanonicalEvent.tenant_id == run.tenant_id,
+                CanonicalEvent.run_id == run.id,
+                CanonicalEvent.submission_id == submission_id,
+                CanonicalEvent.event_type == "RUN_CREATED",
+                CanonicalEvent.is_deleted.is_(False),
+            )
+            .order_by(CanonicalEvent.seq)
+            .limit(1)
+        )
+    value = payload.get("resumed") if isinstance(payload, dict) else None
+    return value if isinstance(value, bool) else None
 
 
 async def _current_input(

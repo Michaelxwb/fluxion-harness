@@ -41,7 +41,7 @@ from muad_agent_worker.worker.human_timeouts import (
     HUMAN_TIMEOUT_CODE,
     HumanTimeoutSweeper,
 )
-from muad_contracts import CancelScope
+from muad_contracts import CancelScope, HumanRespondRequest
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import fetch_events, fetch_task, internal_service_headers, persist_task
@@ -241,6 +241,25 @@ async def test_same_answer_replays_first_result_and_changed_answer_conflicts(
     execution = await read_execution(tenant, seed.execution_id)
     assert execution.lease_epoch == epoch, "重放/冲突都不推进 epoch"
     assert (await read_interaction(tenant, seed.interaction_id)).response_json == ANSWER
+
+
+async def test_answer_rejects_expected_task_mismatch_before_resuming(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    seed = await seed_human(tenant)
+    response = await client.post(
+        f"/internal/human-interactions/{seed.interaction_id}/respond",
+        json={"response": ANSWER, "expected_task_id": str(uuid.uuid4())},
+        headers=respond_headers(tenant),
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
+    assert response.json()["data"] == {"reason": "EXPECTED_TASK_MISMATCH"}
+    execution = await read_execution(tenant, seed.execution_id)
+    assert execution.status == WAITING_HUMAN
+    assert execution.resume_count == 0
+    interaction = await read_interaction(tenant, seed.interaction_id)
+    assert interaction.status == OPEN and interaction.response_json is None
 
 
 async def test_answer_requires_owner_and_agent(client: AsyncClient, tenant: TenantContext) -> None:
@@ -589,3 +608,47 @@ async def test_two_executions_keep_independent_questions(
     assert (await answer(client, tenant, second, response={"customer": "B"})).status_code == 200
     assert (await read_interaction(tenant, first.interaction_id)).response_json == {"customer": "A"}
     assert (await read_interaction(tenant, second.interaction_id)).response_json == {"customer": "B"}
+
+
+async def test_detail_exposes_only_minimal_pending_human(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    schema = {
+        "type": "object",
+        "properties": {"customer": {"type": "string"}},
+        "required": ["customer"],
+    }
+    seed = await seed_human(tenant, input_schema=schema)
+
+    response = await client.get(
+        f"/internal/tasks/{seed.execution_id}", headers=internal_service_headers(tenant.tenant_id)
+    )
+
+    assert response.status_code == 200, response.text
+    pending = response.json()["data"]["pending_human"]
+    assert pending == {
+        "interaction_id": str(seed.interaction_id),
+        "question": "请确认客户名单",
+        "input_schema": schema,
+        "deadline_at": pending["deadline_at"],
+    }
+
+    done = await persist_task(tenant, status="COMPLETED")
+    finished = await client.get(
+        f"/internal/tasks/{done.id}", headers=internal_service_headers(tenant.tenant_id)
+    )
+    assert finished.status_code == 200
+    assert finished.json()["data"]["pending_human"] is None
+
+
+def test_respond_fingerprint_action_ignores_absent_default_task_id() -> None:
+    """旧请求没有 expected_task_id 时指纹载荷必须保持原样，升级后同键重放不能冲突。"""
+    from muad_agent_worker.api.human_interactions import respond_fingerprint_action
+
+    old = respond_fingerprint_action(HumanRespondRequest(response=ANSWER))
+    assert old == {"response": ANSWER}
+    expected = uuid.uuid4()
+    current = respond_fingerprint_action(
+        HumanRespondRequest(response=ANSWER, expected_task_id=expected)
+    )
+    assert current == {"response": ANSWER, "expected_task_id": str(expected)}

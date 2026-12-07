@@ -88,7 +88,7 @@ MODEL_IN_USE:
 raise AppError(ErrorCode.COMMON_CONFLICT, message_args={"agent_count": 3})
 ```
 
-SSE 流式接口（Runtime `/v1/runs`、`/v1/runs/{id}/resume`）契约：
+SSE 流式接口（Runtime `/v1/runs`）契约（等待中的 Run 由普通 `POST /v1/runs` 消息作为答案续跑）：
 
 - 事件先写入 `canonical_event` 再输出，SSE 帧沿用已持久化的 `seq`/`timestamp`（禁止按连接自增）；`run.created` 同样先落库。
 - 按 submission 重放：同 `Idempotency-Key` 命中时按已落库事件重放，不分配新序号、不重新执行；未结束的流可续订，重放结束于持久化终态事件。

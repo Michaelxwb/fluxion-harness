@@ -82,7 +82,6 @@ SUBMISSION_ID = UUID("d6e7f8a9-b0c1-4d2e-9f3a-4b5c6d7e8f90")
 SOURCE_EVENT_ID = UUID("e7f8a9b0-c1d2-4e3f-8a4b-5c6d7e8f9012")
 MESSAGE_ID = "webchat-b252-message-1"
 IDEMPOTENCY_KEY = "webchat-b252-idem-1"
-RESUME_MESSAGE_ID = "webchat-b252-resume-1"
 #: CHAT 会话原文 canary：只允许出现在发往 Console 的请求体里。
 SESSION_TOKEN = f"chat-session-{uuid.uuid4().hex}"
 
@@ -92,7 +91,6 @@ CONVERSATIONS_URL = f"/api/v1/webchat/entries/{ENTRY_ID}/conversations"
 CONVERSATION_URL = f"/api/v1/webchat/conversations/{CONVERSATION_ID}"
 HISTORY_URL = f"{CONVERSATION_URL}/messages"
 CANCEL_URL = f"/api/v1/webchat/runs/{RUN_ID}/cancel"
-RESUME_URL = f"/api/v1/webchat/runs/{RUN_ID}/resume"
 
 PRINCIPAL_FIELDS = {"tenant_id", "platform_user_id", "session_id", "auth_method"}
 CONSOLE_ROLE_FIELDS = {"role", "roles", "permissions", "username", "account_id", "user_code"}
@@ -221,7 +219,7 @@ class _Call:
 class _RuntimeProbe:
     """Runtime Owner 端点桩：真实 HTTP/SSE；记录调用并可按脚本裁决。
 
-    `POST /v1/runs` 与 `.../resume` 是**真实长流**：受理帧发出后保持打开，直到测试放行——
+    `POST /v1/runs` 是**真实长流**：受理帧发出后保持打开，直到测试放行——
     网关若持流等待终态，202 就不会返回（B-252 的"受理与订阅解耦"由它裁决）。
     """
 
@@ -323,16 +321,6 @@ class _RuntimeProbe:
             self._record(f"/v1/runs/{run_id}/cancel", request)
             return _json({"run_id": run_id, "status": "CANCELLING", "cancel_requested": True})
 
-        @runtime_app.post("/v1/runs/{run_id}/resume")
-        async def _resume(run_id: str, request: Request) -> Response:
-            body = json.loads(await request.body() or b"{}")
-            self._record(f"/v1/runs/{run_id}/resume", request, body)
-            return StreamingResponse(
-                self._run_stream(UUID(run_id)),
-                media_type="text/event-stream",
-                headers=self._admission_headers(UUID(run_id), resumed=True),
-            )
-
         @runtime_app.post("/v1/conversations")
         async def _conversation(request: Request) -> Response:
             body = json.loads(await request.body() or b"{}")
@@ -422,7 +410,6 @@ class _RuntimeProbe:
                             "deadline_at": None,
                             "started_at": None,
                         },
-                        "confirmation": None,
                     },
                 }
             )
@@ -749,6 +736,8 @@ async def test_b252_message_submit_returns_real_accepted_run_without_holding_the
     }
     assert create.body["message"] == {
         "id": MESSAGE_ID,
+        # 受信入口的到达时间：WebChat 同步提交路径没有稳定值，契约字段保持 None。
+        "received_at": None,
         "type": "attachment",
         "text": "帮我总结附件",
         "attachments": [],
@@ -970,7 +959,6 @@ async def test_b252_conversation_detail_and_history_resolve_scope_then_read_entr
                 "deadline_at": None,
                 "started_at": None,
             },
-            "confirmation": None,
         },
     }
     assert history.status_code == 200, history.text
@@ -1058,25 +1046,15 @@ async def test_b252_conversation_delete_sends_only_the_trusted_subject(
     assert "cookie" not in calls[0].headers and "x-chat-context" not in calls[0].headers
 
 
-async def test_b252_cancel_and_resume_bind_the_original_run_and_replay(
+async def test_b252_cancel_binds_the_original_run_and_replays(
     stub_console: StubConsole,
     console_probe: _ConsoleProbe,
     runtime_probe: _RuntimeProbe,
 ) -> None:
-    """取消/恢复：先核 Run 归属（他人 Run 不可见），再按原 Run/绑定转 Owner；可重放。"""
+    """取消：先核 Run 归属（他人 Run 不可见），再按原 Run 转 Owner；可重放。"""
     async with _gateway_client(stub_console, runtime_probe) as client:
         cancelled = await client.post(CANCEL_URL, headers=_chat_headers())
         replayed = await client.post(CANCEL_URL, headers=_chat_headers())
-        resumed = await client.post(
-            RESUME_URL,
-            headers=_chat_headers(),
-            json={
-                "submission_id": str(SUBMISSION_ID),
-                "source_event_id": str(SOURCE_EVENT_ID),
-                "message_id": RESUME_MESSAGE_ID,
-                "selection": f"确认 {SUBMISSION_ID}",
-            },
-        )
 
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["data"] == {
@@ -1087,41 +1065,13 @@ async def test_b252_cancel_and_resume_bind_the_original_run_and_replay(
     assert replayed.status_code == 200 and replayed.json()["data"] == cancelled.json()["data"]
     assert len(runtime_probe.calls[f"/v1/runs/{RUN_ID}/cancel"]) == 2, "取消可重放"
 
-    assert resumed.status_code == 200, resumed.text
-    assert resumed.json()["data"] == {
-        "run_id": str(RUN_ID),
-        "submission_id": str(SUBMISSION_ID),
-        "status": "RUNNING",
-        "execution_status": EXECUTION_STATUS,
-    }
-    resume_call = runtime_probe.calls[f"/v1/runs/{RUN_ID}/resume"][0]
-    assert resume_call.body == {
-        "platform_user_id": str(PLATFORM_USER_ID),
-        "input": {"id": RESUME_MESSAGE_ID, "type": "text", "text": f"确认 {SUBMISSION_ID}"},
-        "submission_id": str(SUBMISSION_ID),
-        "source_event_id": str(SOURCE_EVENT_ID),
-    }
-    assert resume_call.headers["idempotency-key"] == RESUME_MESSAGE_ID
-
-    # 他人的 Run：归属核验先拒（404 不泄露存在性），取消/恢复零触达。
+    # 他人的 Run：归属核验先拒（404 不泄露存在性），取消零触达。
     runtime_probe.run_owner = uuid.uuid4()
     async with _gateway_client(stub_console, runtime_probe) as client:
         foreign_cancel = await client.post(CANCEL_URL, headers=_chat_headers())
-        foreign_resume = await client.post(
-            RESUME_URL,
-            headers=_chat_headers(),
-            json={
-                "submission_id": str(SUBMISSION_ID),
-                "source_event_id": str(SOURCE_EVENT_ID),
-                "message_id": RESUME_MESSAGE_ID,
-                "selection": f"确认 {SUBMISSION_ID}",
-            },
-        )
     assert foreign_cancel.status_code == 404 and foreign_cancel.json()["code"] == "COMMON_NOT_FOUND"
-    assert foreign_resume.status_code == 404 and foreign_resume.json()["code"] == "COMMON_NOT_FOUND"
     assert len(runtime_probe.calls[f"/v1/runs/{RUN_ID}/cancel"]) == 2, "他人 Run 不得被取消"
-    assert len(runtime_probe.calls[f"/v1/runs/{RUN_ID}/resume"]) == 1, "他人 Run 不得被恢复"
-    assert SESSION_TOKEN not in foreign_cancel.text + foreign_resume.text
+    assert SESSION_TOKEN not in foreign_cancel.text
 
 
 # --- B-252：凭据卫生与不持库 ----------------------------------------------------------------

@@ -1,5 +1,6 @@
 """Parent-first expiration of a proposal; no synthetic user confirmation."""
 
+import asyncio
 from uuid import UUID
 
 from muad_logging import get_logger
@@ -11,6 +12,7 @@ from ..infrastructure.db import SessionFactory
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.async_tools import RunContinuation
 from ..infrastructure.models.runtime import Conversation, RunInterrupt, RunRecord
+from .event_tail_hub import get_event_tail_hub
 from .memory_commands import MemoryWriteContext
 from .memory_observability import after_commit, observe
 from .memory_service import MemoryService
@@ -39,10 +41,13 @@ async def expire_confirmations(factory: SessionFactory, *, batch_size: int = 100
             )
         ).all()
     count = 0
+    changed_conversations: dict[tuple[str, UUID], None] = {}
     for interrupt_id, tenant, run_id, conversation_id in references:
         try:
             async with factory.begin() as session:
                 changed = await _expire(session, interrupt_id, tenant, run_id, conversation_id)
+            if changed:
+                changed_conversations[(tenant, conversation_id)] = None
             count += int(changed)
         except SQLAlchemyError as exc:
             logger.warning(
@@ -50,6 +55,18 @@ async def expire_confirmations(factory: SessionFactory, *, batch_size: int = 100
                 extra={"proposal_id": str(interrupt_id), "error_type": type(exc).__name__},
             )
             observe("memory_confirmation_total", labels={"outcome": "ERROR"})
+    # 提交后按会话合并唤醒，避免逐条等待跨进程通知；提示失败只降级为周期补查。
+    if changed_conversations:
+        await asyncio.gather(
+            *(
+                get_event_tail_hub().publish(
+                    tenant_id=tenant,
+                    conversation_id=conversation_id,
+                    state_change=True,
+                )
+                for tenant, conversation_id in changed_conversations
+            )
+        )
     return count
 
 

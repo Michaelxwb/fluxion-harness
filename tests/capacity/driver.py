@@ -290,7 +290,6 @@ class TurnResult:
 
 class ControlProbeKind(StrEnum):
     CANCEL = "CANCEL"
-    CONFIRM = "CONFIRM"
     RENEW = "RENEW"
 
 
@@ -1219,7 +1218,6 @@ class LoadDriver:
         await asyncio.sleep(self._target.control_start_sec)
         for _ in range(self._target.control_rounds):
             self._control_results.append(await self._probe_cancel())
-            self._control_results.append(await self._probe_confirm())
             self._control_results.append(await self._probe_renew())
             await asyncio.sleep(self._target.control_interval_sec)
 
@@ -1254,41 +1252,6 @@ class LoadDriver:
             "取消已在 PG 行上取证" if state else "Run 行不可见",
             run_id=run_id,
             run_state=state,
-        )
-
-    async def _probe_confirm(self) -> ControlProbeResult:
-        client = self._require_client(self._control_client)
-        started = time.monotonic()
-        run_id = await self._submit_probe_run(client)
-        if run_id is None:
-            return self._probe_result(
-                ControlProbeKind.CONFIRM, started, ProbeOutcome.REJECTED, None, None,
-                "控制探测的提交未被受理（没有可确认的 Run）",
-            )
-        body = {
-            "submission_id": str(uuid.uuid4()),
-            "source_event_id": str(uuid.uuid4()),
-            "message_id": f"confirm-{uuid.uuid4().hex[:8]}",
-            "selection": "确认",
-        }
-        try:
-            response = await client.post(self._url(f"{WEBCHAT_RUN_PREFIX}/{run_id}/resume"), json=body)
-        except httpx.HTTPError as exc:
-            return self._probe_result(
-                ControlProbeKind.CONFIRM, started, ProbeOutcome.TRANSPORT_ERROR, None, None,
-                type(exc).__name__, run_id=run_id,
-            )
-        outcome = ProbeOutcome.OK if response.status_code == 200 else ProbeOutcome.REJECTED
-        await self._cleanup_probe_run(client, run_id)
-        await self._await_terminal(run_id)
-        return self._probe_result(
-            ControlProbeKind.CONFIRM,
-            started,
-            outcome,
-            response.status_code,
-            _error_code(response),
-            "确认请求已按真实状态裁决",
-            run_id=run_id,
         )
 
     async def _probe_renew(self) -> ControlProbeResult:

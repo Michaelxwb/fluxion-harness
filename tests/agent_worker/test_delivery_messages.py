@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
 
 from muad_agent_worker.delivery.messages import (
     MAX_RESULT_CHARS,
@@ -74,13 +73,9 @@ def test_task_title_prefers_schedule_name_then_reminder_text() -> None:
     assert task_title(_task(), None, "en-US") == "Background task"
 
 
-def test_human_question_message_carries_name_question_deadline_and_reply_hint() -> None:
-    deadline = datetime(2026, 11, 16, 10, 0, tzinfo=UTC)
-    text = build_human_question_message(
-        question="请选择客户", title="A 客户周报", deadline_at=deadline, locale="zh-CN"
-    ).text
+def test_human_question_message_is_a_short_task_center_pointer() -> None:
+    text = build_human_question_message(title="A 客户周报", locale="zh-CN").text
     assert "A 客户周报" in text
-    assert "请选择客户" in text
-    assert deadline.isoformat() in text
-    assert "直接回复本消息" in text
+    assert "任务中心" in text
+    assert "请选择客户" not in text
     assert "message_id" not in text and "secret" not in text.lower()

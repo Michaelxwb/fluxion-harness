@@ -1,9 +1,7 @@
-"""Card contract: dispatch preflight facts are visible; authoring metadata is not frozen."""
+"""Preview contract: dispatch preflight facts are visible; authoring metadata is not frozen."""
 
 from __future__ import annotations
 
-import json
-import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -20,10 +18,6 @@ from pydantic import ValidationError
 pytestmark = pytest.mark.contract
 
 ROOT = Path(__file__).resolve().parents[2]
-TYPES_TS = ROOT / "apps/console-platform/frontend/src/modules/webchat/types.ts"
-DRAFT_CARD_TSX = ROOT / "apps/console-platform/frontend/src/modules/webchat/components/DraftCard.tsx"
-LOCALES = ROOT / "apps/console-platform/frontend/src/locales"
-
 DISPATCH_FIELDS = (
     "status",
     "checked_at",
@@ -71,6 +65,7 @@ def _preview(**overrides: Any) -> dict[str, Any]:
         "what": "生成昨日日报",
         "when": "CRON 0 9 * * * (Asia/Shanghai)",
         "first_fire_at": "2026-11-19T01:00:00Z",
+        "timezone": "Asia/Shanghai",
         "delivery": "NONE",
         "tools_allow": [],
         "budget_source": "NONE",
@@ -95,6 +90,17 @@ def test_preview_round_trips_dispatch_check() -> None:
     assert preview.dispatch_check.rendered["argv"] == ["--company-id", "22921947"]
     dumped = preview.model_dump(mode="json")
     assert set(dumped["dispatch_check"]) == set(DISPATCH_FIELDS)
+
+
+def test_preview_carries_the_display_timezone() -> None:
+    preview = SchedulePreview.model_validate(_preview())
+
+    assert preview.timezone == "Asia/Shanghai"
+    missing = {k: v for k, v in _preview().items() if k != "timezone"}
+    with pytest.raises(ValidationError):
+        SchedulePreview.model_validate(missing)
+    with pytest.raises(ValidationError):
+        SchedulePreview.model_validate(_preview(timezone="Mars/Olympus"))
 
 
 def test_dispatch_check_model_round_trips() -> None:
@@ -130,41 +136,3 @@ def test_frozen_job_rejects_authoring_only_facts() -> None:
     assert "dispatch_check" not in draft_fields
     assert "confidence" not in draft_fields
     assert "reason" not in draft_fields
-
-
-def test_ts_preview_contract_matches_the_python_fact_block() -> None:
-    source = TYPES_TS.read_text(encoding="utf-8")
-    block = re.search(r"export interface ScheduleDispatchCheck \{(.*?)\n\}", source, re.S)
-    assert block, "ScheduleDispatchCheck must exist in the WebChat types"
-    for field in DISPATCH_FIELDS:
-        assert re.search(rf"\b{field}\??:", block.group(1)), f"missing TS field {field}"
-    assert re.search(r"dispatch_check\?: ScheduleDispatchCheck \| null;", source)
-
-
-def test_draft_card_reads_dispatch_check_facts() -> None:
-    source = DRAFT_CARD_TSX.read_text(encoding="utf-8")
-    assert "preview.dispatch_check ?" in source
-    assert "<DraftDispatchCheck check={preview.dispatch_check} />" in source
-    assert 'data-testid="chat-draft-dispatch"' in source
-    for token in (
-        "check.status",
-        "check.invocation",
-        "check.dependencies",
-        "check.occurrence_at",
-        "preview.budget_source",
-    ):
-        assert token in source, f"DraftCard must display {token}"
-
-    for locale in ("zh-CN", "en-US"):
-        data = json.loads((LOCALES / f"{locale}.json").read_text(encoding="utf-8"))
-        for key in (
-            "chat.draft.dispatch.title",
-            "chat.draft.dispatch.status",
-            "chat.draft.dispatch.invocation",
-            "chat.draft.dispatch.dependencies",
-            "chat.draft.dispatch.occurrence",
-            "chat.draft.budgetSource",
-            "chat.draft.budgetSource.PLATFORM",
-            "chat.draft.budgetSource.NONE",
-        ):
-            assert data.get(key), f"{locale} is missing {key}"

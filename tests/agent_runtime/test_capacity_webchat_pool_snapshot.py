@@ -1,18 +1,18 @@
-"""B-224：冻结模型池语义与非密钥执行策略（真实 PG + 真实 Runtime 创建/续跑路径）。
+"""B-224：冻结模型池语义与非密钥执行策略（真实 PG + 真实 Runtime 创建路径）。
 
 真实边界（不 mock 存储、不 mock 冻结路径）：
 - **真实 PostgreSQL 行**：`control.platform_setting`（经真实 Console `PlatformSettingsService`
   读写）、`control.model_definition` / `model_credential` / `model_deployment`（成员引用与权重）、
   `runtime.runtime_snapshot`（冻结行逐列回读）、`runtime.run_record`（绝对期限）；
-- **真实 Runtime 装配**：Run 经真实 `RunService.start` 创建、经真实 `RunService.resume` 续跑；
-  `_create_run` 在创建边界取一次设置快照并把模型池语义冻进 `policy_json`；
+- **真实 Runtime 装配**：Run 经真实 `RunService.start` 创建；`_create_run` 在创建边界取一次
+  设置快照并把模型池语义冻进 `policy_json`；
 - 模型调用用 no-op 执行器替身（线级发送与预占接线属 TASK-025/E-04）。
 
 关键断言（Acceptance Contract B-224）：
 - 新 Run 冻结 model（版本/型号/输出预算）、member（非密钥引用与权重）、路由（调度策略与
   `policy_hash`）、等待（模型等待预算）与完整 memory 设置；
 - Key 明文、去重指纹、由其派生的计量身份（`key_resource_id`）与启动资源预算都不进快照；
-- 配置/成员/定义变更只影响后续新 Run；旧 resume 不补新默认、不换型号、不延长原 deadline。
+- 配置/成员/定义变更只影响后续新 Run；旧 Run 的冻结行与绝对期限逐列保持原样。
 """
 
 from __future__ import annotations
@@ -43,7 +43,6 @@ from muad_agent_runtime.application.run_service import (
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.model_dispatch_store import MemberRef
 from muad_agent_runtime.infrastructure.models.runtime import (
-    RunInterrupt,
     RunRecord,
     RuntimeSnapshot,
 )
@@ -313,13 +312,31 @@ async def _start_run(
         return started.run_id
 
 
-async def _resume_run(
+async def _await_input(run_id: uuid.UUID) -> None:
+    """把真实路径创建的 Run 置入 `WAITING_INPUT`。
+
+    记忆确认的生产路径（真实 runner 挂起）已由 memory_confirmation 套件覆盖；本用例的
+    验收对象是续接**读取冻结值**，因此等待状态由夹具直接置入，不伪造任何冻结数据。
+    """
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        run.status = RunStatus.WAITING_INPUT
+        run.lease_owner = None
+        run.lease_until = None
+        await session.commit()
+
+
+async def _continue_run(
     tenant: TenantContext,
     run_id: uuid.UUID,
     fake_resolve: FakeResolveClient,
     capture: _CapturingExecutorFactory,
     supervisor: ExecutionSupervisor,
+    text: str = "补充一句新内容",
 ) -> None:
+    """普通消息续接等待中的 Run：与用户直接发消息是同一条受理入口。"""
+    conversation_id = (await _run_row(run_id))["conversation_id"]
     async with get_session_factory()() as session:
         started = await RunService(
             session,
@@ -328,12 +345,16 @@ async def _resume_run(
             _PgSettingsClient(),
             executor_factory=capture,
             supervisor=supervisor,
-        ).resume(
-            run_id,
-            "补充一句新内容",
+        ).start(
+            RunRequest(
+                agent_id=tenant.agent_id,
+                platform_user_id=tenant.platform_user_id,
+                conversation_id=conversation_id,
+                channel=ChannelContext(type="WECOM", entry_id=ENTRY_ID, bot_id="bot-1"),
+                message=MessageInput(id=f"msg-{uuid.uuid4()}", text=text),
+            ),
             tenant.tenant_id,
-            platform_user_id=tenant.platform_user_id,
-            input_id=uuid.uuid4().hex,
+            idempotency_key=uuid.uuid4().hex,
         )
         assert started.resumed
         async for _ in started.events:
@@ -373,30 +394,6 @@ async def _run_row(run_id: uuid.UUID) -> dict[str, Any]:
             "deadline_at": run.deadline_at,
             "conversation_id": run.conversation_id,
         }
-
-
-async def _await_input(run_id: uuid.UUID) -> None:
-    """把真实路径创建的 Run 置入 `WAITING_INPUT`（并给一条通用确认中断，真实行）。
-
-    记忆确认的生产路径（真实 runner 挂起）已由 memory_confirmation 套件覆盖；本用例的
-    验收对象是续跑**读取冻结值**，因此等待状态由夹具直接置入，不伪造任何冻结数据。
-    """
-    async with get_session_factory()() as session:
-        run = await session.get(RunRecord, run_id)
-        assert run is not None
-        run.status = RunStatus.WAITING_INPUT
-        session.add(
-            RunInterrupt(
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                conversation_id=run.conversation_id,
-                interrupt_type="CONFIRM",
-                prompt_text="continue?",
-                options_json=["yes", "no"],
-                status="WAITING",
-            )
-        )
-        await session.commit()
 
 
 # --------------------------------------------------------------------------- #
@@ -542,7 +539,7 @@ async def test_b224_settings_member_and_model_changes_only_affect_new_runs(
     )
 
 
-async def test_b224_resume_keeps_frozen_pool_model_and_deadline(
+async def test_b224_continuation_keeps_frozen_pool_model_and_deadline(
     control_tenant: TenantContext,
     resolved: ResolveDefinitionResponse,
     fake_resolve: FakeResolveClient,
@@ -578,10 +575,10 @@ async def test_b224_resume_keeps_frozen_pool_model_and_deadline(
     await _set_member_weight(member.deployment_id, 1)
 
     capture = _CapturingExecutorFactory()
-    await _resume_run(tenant, first, fake_resolve, capture, supervisor)
-    assert capture.requests, "续跑必须真的装配执行器"
+    await _continue_run(tenant, first, fake_resolve, capture, supervisor)
+    assert capture.requests, "续接必须真的装配执行器"
     request = capture.requests[0]
-    # 不更换型号：续跑用的是原快照里的模型定义（版本/型号/参数/连接），不是当前配置
+    # 不更换型号：续接用的是原快照里的模型定义（版本/型号/参数/连接），不是当前配置
     assert (request.model.id, request.model.revision) == (model_id, MODEL_REVISION)
     assert (request.model.model_id, request.model.base_url) == (MODEL_NAME, MODEL_BASE_URL)
     assert request.model.params == MODEL_PARAMS
@@ -600,7 +597,9 @@ async def test_b224_resume_keeps_frozen_pool_model_and_deadline(
     assert frozen.model_wait_timeout_sec == CapacitySettings().model_wait_timeout_sec
 
     # 同一份变更对**后续新 Run** 生效
-    new_run = await _start_run(tenant, fake_resolve, _CapturingExecutorFactory(), supervisor, "new")
+    new_run = await _start_run(
+        tenant, fake_resolve, _CapturingExecutorFactory(), supervisor, "new"
+    )
     new_policy = (await _snapshot_row(new_run))["policy_json"]
     assert new_policy["model_pool"]["dispatch_epoch_sec"] == POOL_OVERRIDE.dispatch_epoch_sec
     assert new_policy["capacity"] == {

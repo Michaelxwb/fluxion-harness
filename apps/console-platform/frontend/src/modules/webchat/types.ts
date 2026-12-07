@@ -113,32 +113,11 @@ export interface WebchatToolProgress {
   status: 'OK' | 'ERROR' | null;
 }
 
-export interface WebchatConfirmationOption {
-  value: string;
-  label: string;
-}
-
-/** 待确认引用：完整候选 + 原 submission/source，前端不重新编号、不自行解释授权。 */
-export interface WebchatConfirmation {
-  submission_id: string;
-  source_event_id: string;
-  prompt: string;
-  options: WebchatConfirmationOption[];
-  expires_at: string;
-  /** 允许在选项之外自由输入（默认 false：是/否、审核类只允许点选）。 */
-  allow_custom?: boolean;
-  /** 多选：可勾多个选项，提交时以换行分隔的多个 value（默认 false 单选）。 */
-  multi_select?: boolean;
-  /** 纯自由文本问询（无候选选项，用户直接打字回答）。 */
-  free_text?: boolean;
-}
-
 /** 会话详情里的活跃 Run（API-15）；终态 Run 不出现在这里。 */
 export interface WebchatActiveRun {
   id: string;
   status: ActiveRunStatus;
   execution_status: WebchatExecutionStatus;
-  confirmation: WebchatConfirmation | null;
 }
 
 /** API-08 新建回执：身份与标题由服务端持有，空会话水位固定为 0。 */
@@ -219,16 +198,6 @@ export interface WebchatHistoryMessage {
   role: WebchatMessageRole;
   text: string;
   attachments: WebchatAttachment[];
-  /**
-   * 定时任务 Draft 卡片（`schedule.draft.ready` 的持久投影）：它不是普通消息，但必须以同一条
-   * 持久事实回到历史里，刷新/重连后仍可确认。普通消息线格式不带这个键。
-   */
-  draft?: WebchatScheduleDraftReady | null;
-  /**
-   * 卡片的确认状态（服务端按 Owner Schema 只读投影出来）：刷新后直接据它渲染。
-   * 缺省/未知一律按「不可确认」处理——不得当成 PENDING。
-   */
-  draft_status?: ScheduleDraftStatus | null;
   /** canonical 事件落库时间（消息发送/接收的权威时刻）。 */
   created_at: string;
 }
@@ -273,14 +242,6 @@ export interface WebchatRunCancelResult {
   run_id: string;
   status: WebchatRunDisplayStatus;
   cancel_requested: boolean;
-}
-
-/** API-08 恢复回执：原 Run 继续执行后的真实阶段（不伪造进度）。 */
-export interface WebchatResumeReceipt {
-  run_id: string;
-  submission_id: string;
-  status: RunStatus;
-  execution_status: WebchatExecutionStatus;
 }
 
 /** 一个可上传格式的浏览器投影：媒体类型 + 用户可见扩展名（含点）。 */
@@ -347,14 +308,6 @@ export interface WebchatSubmitInput {
   upload_ids?: string[];
 }
 
-/** API-08 恢复体：显式绑定 WAITING_INPUT 的原 Run/submission/source。 */
-export interface WebchatResumeInput {
-  submission_id: string;
-  source_event_id: string;
-  message_id: string;
-  selection: string;
-}
-
 /** 连接资源经 AbortController 管理：调用方持有信号，service 原样透传。 */
 export interface WebchatRequestOptions {
   signal?: AbortSignal;
@@ -401,11 +354,6 @@ export interface WebchatClient {
     options: WebchatWriteOptions
   ): Promise<WebchatMessageAccepted>;
   cancel(runId: string, options?: WebchatRequestOptions): Promise<WebchatRunCancelResult>;
-  resume(
-    runId: string,
-    input: WebchatResumeInput,
-    options?: WebchatRequestOptions
-  ): Promise<WebchatResumeReceipt>;
   history(
     conversationId: string,
     query?: WebchatHistoryQuery,
@@ -437,7 +385,6 @@ export interface WebchatClient {
 export type ScheduleMode = 'REMINDER' | 'SKILL' | 'AGENTIC';
 export type ScheduleStatus = 'ACTIVE' | 'PAUSED' | 'NEEDS_ATTENTION' | 'ENDED' | 'CANCELLED';
 export type CancelScope = 'FUTURE_ONLY' | 'ALL_ACTIVE';
-export type ScheduleDraftKind = 'CREATE' | 'UPDATE';
 export type DeliveryIntent = 'PUSH' | 'NONE';
 export type FireStatus =
   | 'CREATED'
@@ -466,80 +413,6 @@ export interface TaskResultCounts {
   cancelled: number;
 }
 
-/** UPDATE 预览的一项前后差异（`field` 是载荷里的顶层键，值原样取自 Revision 与 Draft）。 */
-export interface ScheduleDiffEntry {
-  field: string;
-  before: unknown;
-  after: unknown;
-}
-
-/** 确认前的调度可调用性事实（Draft 卡片展示；不是执行结果）。 */
-export interface ScheduleDispatchCheck {
-  status: 'PASSED';
-  checked_at: string;
-  occurrence_at: string;
-  invocation: 'argv' | 'stdin' | null;
-  contract_version: number | null;
-  dependencies: string[];
-  rendered: Record<string, unknown>;
-  snapshot_hash: string | null;
-  snapshot_bytes: number;
-}
-
-/** 确认卡片事实：做什么、何时（含 IANA 时区）、结果去哪看、依赖（AGENTIC 即工具 allowlist）、预算。 */
-export interface SchedulePreview {
-  mode: ScheduleMode;
-  payload: Record<string, unknown> & { kind: 'REMINDER' | 'SKILL_PLAN' | 'AGENT_TURN' };
-  session_target: 'isolated' | 'current' | 'main' | `session:${string}`;
-  what: string;
-  when: string;
-  first_fire_at: string;
-  delivery: DeliveryIntent;
-  push_target_label?: string | null;
-  tools_allow: string[];
-  /** `PLATFORM` = 平台设置；`NONE` = 该 payload 不消费模型预算。 */
-  budget_source: 'PLATFORM' | 'NONE';
-  dependencies: string[];
-  budget: Record<string, unknown>;
-  /** 只有 UPDATE Draft 才有：CREATE 没有「之前」，空列表就是没有旧配置可比。 */
-  diff: ScheduleDiffEntry[];
-  /** 调度预检事实；预检失败不会出卡片，因此成功卡片只会看到 PASSED。 */
-  dispatch_check?: ScheduleDispatchCheck | null;
-}
-
-/**
- * `schedule.draft.ready` 的卡片公开 DTO。
- *
- * 它**不是** Run 的 `confirmation.required`：后者绑定同一次 Run 的 interrupt + resume，
- * 确认的是「这个 Run 是否继续」；这张卡片确认的是「这条配置是否生效」，按钮调 surface 的
- * Draft 确认端点（API-31 → API-27），与 Run 生命周期无关。
- */
-export interface WebchatScheduleDraftReady {
-  draft_id: string;
-  draft_hash: string;
-  kind: ScheduleDraftKind;
-  mode: ScheduleMode;
-  preview: SchedulePreview;
-  expires_at: string;
-}
-
-/** API-27 / API-31 确认请求：`name` 只在 CREATE 时生效，缺省由服务端从 instruction 派生。 */
-export interface ScheduleDraftConfirmInput {
-  draft_hash: string;
-  name?: string;
-}
-
-/** Draft 的确认状态：历史卡片刷新后据此决定还能不能确认。 */
-export type ScheduleDraftStatus = 'PENDING' | 'CONFIRMED' | 'CANCELLED' | 'EXPIRED' | 'REJECTED';
-
-/** API-27 确认回执：确认即生效后的真实 Schedule 事实。 */
-export interface ScheduleDraftConfirmReceipt {
-  schedule_id: string;
-  status: ScheduleStatus;
-  revision_no: number;
-  config_version: number;
-  next_fire_at: string | null;
-}
 
 export interface ScheduleLastFire {
   scheduled_at: string;
@@ -839,10 +712,4 @@ export interface TaskCenterClient {
     checksum: string,
     options?: WebchatRequestOptions
   ): Promise<Blob>;
-  /** API-31：surface 侧的用户确认（带可信 actor 与确认来源），不走 Run resume。 */
-  confirmDraft(
-    draftId: string,
-    input: ScheduleDraftConfirmInput,
-    options: WebchatWriteOptions
-  ): Promise<ScheduleDraftConfirmReceipt>;
 }

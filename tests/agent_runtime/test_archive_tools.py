@@ -36,7 +36,23 @@ from agent_runtime.test_attachment_tools import _seed_run
 TOOL_RESULT_ARTIFACT_BYTES = ToolResultSettings().persist_threshold_bytes
 
 FILES = [
-    {"path": "SKILL.md", "content": "---\nname: greeting\ndescription: fixed greeting\n---\nHello"},
+    {
+        "path": "SKILL.md",
+        "content": (
+            "---\n"
+            "name: greeting\n"
+            "description: fixed greeting\n"
+            "invocation_contract:\n"
+            "  version: 1\n"
+            "  invocation: stdin\n"
+            "  schema:\n"
+            "    type: object\n"
+            "    properties: {}\n"
+            "    additionalProperties: false\n"
+            "---\n"
+            "Hello"
+        ),
+    },
     {"path": "muad.skill.json", "content": '{"runtime":"script","entrypoint":"scripts/run.mjs"}'},
     {"path": "scripts/run.mjs", "content": 'console.log("你好，见到你很高兴");'},
 ]

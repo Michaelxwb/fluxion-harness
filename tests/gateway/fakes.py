@@ -396,9 +396,10 @@ def make_envelope(
     *,
     message_id: str = "msg-1",
     external_user_id: str = "ext-1",
+    channel: str = "WECOM",
 ) -> ChannelEnvelope:
     return ChannelEnvelope(
-        channel="WECOM",
+        channel=channel,
         bot_id="bot-1",
         external_user_id=external_user_id,
         external_conversation_id="conv-1",

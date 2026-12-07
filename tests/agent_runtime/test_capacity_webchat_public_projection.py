@@ -46,7 +46,6 @@ from muad_contracts.enums import RunStatus
 from muad_contracts.webchat import WebchatExecutionStatus, WebchatHistoryMessage, WebchatMessagePage
 from muad_contracts.webchat_events import (
     WebchatArtifactEvent,
-    WebchatConfirmationEvent,
     WebchatDeltaEvent,
     WebchatErrorEvent,
     WebchatStageEvent,
@@ -635,43 +634,38 @@ async def test_b251_stream_seam_filters_unknown_and_internal_events_by_default(
         assert canary in wire, canary
 
 
-async def test_b251_stream_seam_projects_the_complete_safe_confirmation_only(
+async def test_b251_legacy_memory_confirmation_stream_is_not_public(
     projection_tenant: TenantContext,
 ) -> None:
+    """记忆确认已改为普通助手消息：旧 `memory.confirmation_required` 行不再公开投影。"""
     tenant = projection_tenant
     conversation_id = await _seed_conversation(tenant)
     run_id = await _seed_run(tenant, conversation_id)
-    submission_id = uuid.uuid4()
-    source_event_id = uuid.uuid4()
     expires_at = BASE_TIME + timedelta(minutes=5)
-    await _append_event(
-        tenant.tenant_id,
-        conversation_id,
-        run_id=run_id,
-        event_type="MEMORY_CONFIRMATION_REQUIRED",
-        stream_type="memory.confirmation_required",
-        payload={
-            "submission_id": str(submission_id),
-            "source_event_id": str(source_event_id),
+    for payload in (
+        {
+            "submission_id": str(uuid.uuid4()),
+            "source_event_id": str(uuid.uuid4()),
+            "kind": "MEMORY",
             "prompt": "请选择",
             "options": [{"value": "17", "label": "原始选项"}],
             "expires_at": expires_at.isoformat(),
         },
-    )
-    # 记忆确认的内部载荷（proposal_id/proposal_hash/…）：不合成、不编造选项，不公开内部键。
-    await _append_event(
-        tenant.tenant_id,
-        conversation_id,
-        run_id=run_id,
-        event_type="MEMORY_CONFIRMATION_REQUIRED",
-        stream_type="memory.confirmation_required",
-        payload={
+        {
             "proposal_id": str(uuid.uuid4()),
             "prompt": "内部提示",
             "expires_at": expires_at.isoformat(),
             "proposal_hash": "CANARY_PROPOSAL_HASH",
         },
-    )
+    ):
+        await _append_event(
+            tenant.tenant_id,
+            conversation_id,
+            run_id=run_id,
+            event_type="MEMORY_CONFIRMATION_REQUIRED",
+            stream_type="memory.confirmation_required",
+            payload=payload,
+        )
 
     rows = await _load_rows(tenant.tenant_id, conversation_id)
     stream_events = [
@@ -679,18 +673,9 @@ async def test_b251_stream_seam_projects_the_complete_safe_confirmation_only(
         for row in rows
         if (stream_event := public_events.project_public_stream_event(row, {})) is not None
     ]
-    assert [type(stream_event).__name__ for stream_event in stream_events] == [
-        "WebchatConfirmationEvent"
-    ]
-    confirmation = stream_events[0]
-    assert isinstance(confirmation, WebchatConfirmationEvent)
-    assert confirmation.seq == 1
-    assert confirmation.data.submission_id == submission_id
-    assert confirmation.data.source_event_id == source_event_id
-    assert confirmation.data.prompt == "请选择"
-    assert [(option.value, option.label) for option in confirmation.data.options] == [("17", "原始选项")]
-    wire = _safe_wire(stream_events)
-    assert "CANARY_PROPOSAL_HASH" not in wire and "proposal_hash" not in wire
+    assert stream_events == []
+    wire = json.dumps([row.payload_json for row in rows], ensure_ascii=False)
+    assert "CANARY_PROPOSAL_HASH" in wire
 
 
 # --------------------------------------------------------------------------------------

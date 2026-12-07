@@ -17,12 +17,25 @@ def skill_md(
     description: str = "A demo skill.",
     execution: str | None = None,
     platform_label: str | None = None,
+    invocation: str | None = None,
 ) -> str:
     lines = ["---", f"name: {name}", f"description: {description}"]
     if execution is not None:
         lines.append(f"execution: {execution}")
     if platform_label is not None:
         lines.append(f"platform_label: {platform_label}")
+    if invocation is not None:
+        lines.extend(
+            [
+                "invocation_contract:",
+                "  version: 1",
+                f"  invocation: {invocation}",
+                "  schema:",
+                "    type: object",
+                "    properties: {}",
+                "    additionalProperties: false",
+            ]
+        )
     lines.extend(["---", "", f"# {name}", "", "Follow the instructions.", ""])
     return "\n".join(lines)
 
@@ -37,7 +50,9 @@ def demo_package(
 ) -> bytes:
     prefix = f"{top_dir}/" if top_dir else ""
     files: dict[str, str | bytes] = {
-        f"{prefix}SKILL.md": skill_md(name, description, execution, platform_label),
+        f"{prefix}SKILL.md": skill_md(
+            name, description, execution, platform_label, invocation="stdin"
+        ),
         f"{prefix}scripts/run.py": "print('run')\n",
         f"{prefix}references/notes.md": "# Notes\n",
     }
