@@ -538,11 +538,21 @@ body {
   gap: 4px;
 }
 
-.copyable-text > span {
+.copyable-text > span,
+.copyable-text > a {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.copyable-text > a {
+  color: var(--semi-color-link);
+  text-decoration: none;
+}
+
+.copyable-text > a:hover {
+  text-decoration: underline;
 }
 
 .copyable-text .copy-button {

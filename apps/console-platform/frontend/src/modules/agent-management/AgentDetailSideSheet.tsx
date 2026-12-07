@@ -556,10 +556,11 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
                   title: t('agent.relation.chatLink'),
                   dataIndex: 'channel_account_id',
                   render: (_: unknown, record: AgentChannelItem) =>
-                    record.channel === 'WEBCHAT' ? (
+                    record.channel === 'WEBCHAT' && record.channel_account_id ? (
                       <CopyableText
                         display={`/chat/${record.channel_account_id}`}
                         full={`${window.location.origin}/chat/${record.channel_account_id}`}
+                        href={`${window.location.origin}/chat/${record.channel_account_id}`}
                         copyLabel={t('agent.channel.copyChatLink')}
                       />
                     ) : (
