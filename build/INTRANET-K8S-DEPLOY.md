@@ -332,20 +332,13 @@ kubectl -n muad create secret docker-registry regcred \
 
 每个服务一份，直接交给发布平台对应的 release。
 
-> **参数块里不写镜像仓库、服务名和 tag。** 发布平台会从 `release-<service>.env`
-> 自动注入 `--set image.repository=<完整仓库，含服务名>` 和 `--set image.tag=<tag>`；
-> `image.repository` 已经是完整仓库，不要再拆成 `global.imageRegistry` + `service.image`。
-> 手工执行 `helm` 时自己补 `--set image.repository=... --set image.tag=<tag>`。
+> **参数块用完整 `image.repository`。** 每个参数块显式写
+> `--set image.repository=docker.sangfor.com/mss-release/muad-<service>`，其中已经包含
+> 服务名；`image.tag` 由发布平台从 `release-<service>.env` 注入，手工执行时自己补
+> `--set image.tag=<tag>`。如果发布平台也注入 `image.repository`，以后注入的值为准。
 >
 > `global.imageRegistry` / `global.imageTag` / `service.image` / `service.tag` 仍保留为
 > chart 默认值，只用于本地 `helm template` 或调试，不作为发布参数。
->
-> 手工执行时镜像参数的标准写法（以 console 为例）：
->
-> ```bash
-> --set image.repository=docker.sangfor.com/mss-release/muad-console-platform \
-> --set image.tag=<tag> \
-> ```
 >
 > 实际镜像名以 `build/docker-build/build-image.sh` 生成的
 > `docker.sangfor.com/mss-release/muad-<service>` 为准。
@@ -364,6 +357,7 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.1 muad-console-platform
 
 ```bash
+--set image.repository=docker.sangfor.com/mss-release/muad-console-platform \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -388,6 +382,7 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.2 muad-agent-runtime
 
 ```bash
+--set image.repository=docker.sangfor.com/mss-release/muad-agent-runtime \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -411,6 +406,7 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.3 muad-agent-worker
 
 ```bash
+--set image.repository=docker.sangfor.com/mss-release/muad-agent-worker \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -434,6 +430,7 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.4 muad-im-gateway
 
 ```bash
+--set image.repository=docker.sangfor.com/mss-release/muad-im-gateway \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -456,6 +453,7 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.5 muad-im-connector
 
 ```bash
+--set image.repository=docker.sangfor.com/mss-release/muad-im-connector \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -959,6 +957,7 @@ release: muad-nginx
 和 2.x 的服务一样，把下面整块交给发布平台的 nginx release：
 
 ```bash
+--set image.repository=docker.sangfor.com/mss-release/muad-nginx \
 --set global.imagePullPolicy=Always \
 --set service.port=8080 \
 --set service.type=NodePort \
