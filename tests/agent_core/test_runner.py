@@ -45,6 +45,8 @@ from muad_agent_core.tools import (
     ToolRegistry,
     ToolResult,
 )
+from muad_agent_core.tools.identity import PreparedCall, ReadOperation
+from muad_agent_core.tools.outcome import BusinessStatus, ExecutionOutcome, FailureScope, SecurityDisposition
 
 
 class _MemoryLoader:
@@ -1640,6 +1642,52 @@ async def test_retry_gate_names_the_blocked_attempt_source() -> None:
     }
 
 
+async def test_scoped_read_denial_blocks_changed_parameters_and_allows_another_resource() -> None:
+    invoked: list[str] = []
+    completed: list[ToolCompleted] = []
+    prepared: list[PreparedCall] = []
+
+    async def query(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        resource = arguments["resource"]
+        invoked.append(resource)
+        if resource != "denied":
+            return ToolResult("ok", outcome=ExecutionOutcome(business_status=BusinessStatus.SUCCEEDED))
+        failed = ToolError("PLATFORM_QUERY_DENIED", "Denied", retryable=False, sent=True).to_result()
+        return replace(failed, outcome=replace(failed.outcome, control=replace(
+            failed.outcome.control, scope=FailureScope.OPERATION,
+            security_disposition=SecurityDisposition.DENIED,
+        )))
+
+    async def on_prepared(event: PreparedCall) -> None:
+        prepared.append(event)
+
+    async def on_completed(event: ToolCompleted) -> None:
+        completed.append(event)
+
+    async def read_operation(args: Mapping[str, Any]) -> ReadOperation:
+        return ReadOperation(f"read:platform:authorization:{args['resource']}", str(args["window"]))
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition(
+        "query", "read platform", {"type": "object"}, ToolEffect.EXTERNAL, query,
+        read_operation=read_operation,
+    ))
+    provider = ScriptedModelProvider([
+        _tool_call("c1", "query", {"resource": "denied", "window": 1}),
+        _tool_call("c2", "query", {"resource": "denied", "window": 2}),
+        _tool_call("c3", "query", {"resource": "other", "window": 1}),
+        _text("one query succeeded"),
+    ])
+    await AgentRunner(provider=provider, registry=registry).run(
+        _request(), on_tool_prepared=on_prepared, on_tool_completed=on_completed,
+    )
+    assert invoked == ["denied", "other"]
+    assert [event.effect for event in prepared] == ["READ", "READ"]
+    assert completed[1].status == "BLOCKED"
+    assert completed[1].read_scope == "read:platform:authorization:denied"
+    assert (completed[1].outcome.evidence.diagnostic or {})["source_tool_call_id"] == "c1"
+
+
 async def test_unresolved_write_failure_blocks_other_effectful_targets() -> None:
     invoked: list[tuple[str, str]] = []
     completed: list[ToolCompleted] = []
@@ -1775,3 +1823,70 @@ async def test_no_progress_direct_failure_is_its_own_source() -> None:
     failure = result.termination.failure_state
     assert failure.no_progress_trigger_call_id == "c2"
     assert failure.no_progress_source_call_id == "c2"
+
+
+async def test_alternating_failures_still_stop_as_a_failure_loop() -> None:
+    provider = ScriptedModelProvider([
+        _tool_call("c1", "failing", {"code": "FAIL_A"}),
+        _tool_call("c2", "failing", {"code": "FAIL_B"}),
+        _tool_call("c3", "failing", {"code": "FAIL_A"}),
+        _text("done"),
+    ])
+    registry = ToolRegistry()
+    _failing_tool(registry)
+
+    result = await AgentRunner(provider=provider, registry=registry).run(
+        _request(AgentPolicy(max_turns=20, max_tool_calls=20, max_identical_failures=2))
+    )
+
+    assert result.status in {AgentRunStatus.NO_PROGRESS, AgentRunStatus.TOOL_FAILURE}
+    assert result.termination is not None
+    assert result.termination.failure_state.last_failure is not None
+    assert result.termination.failure_state.no_progress is True
+
+
+async def test_repeated_successful_calls_do_not_stop_a_correct_loop() -> None:
+    provider = ScriptedModelProvider([
+        _tool_call("c1", "echo", {"text": "same"}),
+        _tool_call("c2", "echo", {"text": "same"}),
+        _tool_call("c3", "echo", {"text": "same"}),
+        _text("done"),
+    ])
+    registry = ToolRegistry()
+    calls: list[dict[str, Any]] = []
+    _echo_tool(registry, calls)
+
+    result = await AgentRunner(provider=provider, registry=registry).run(
+        _request(AgentPolicy(max_turns=20, max_tool_calls=20, max_identical_failures=2))
+    )
+
+    assert result.status is AgentRunStatus.COMPLETED
+    assert len(calls) == 3
+
+
+async def test_repeated_successful_calls_with_changing_results_do_not_stop() -> None:
+    seen: list[dict[str, Any]] = []
+
+    async def counting(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        seen.append(dict(arguments))
+        return ToolResult(json.dumps({"n": len(seen)}))
+
+    provider = ScriptedModelProvider([
+        *[_tool_call(f"c{i}", "count") for i in range(5)],
+        _text("done"),
+    ])
+    registry = ToolRegistry()
+    registry.register(ToolDefinition(
+        name="count",
+        description="returns a changing value",
+        input_schema={"type": "object"},
+        effect=ToolEffect.READ,
+        handler=counting,
+    ))
+
+    result = await AgentRunner(provider=provider, registry=registry).run(
+        _request(AgentPolicy(max_turns=20, max_tool_calls=20, max_identical_failures=2))
+    )
+
+    assert result.status is AgentRunStatus.COMPLETED
+    assert len(seen) == 5

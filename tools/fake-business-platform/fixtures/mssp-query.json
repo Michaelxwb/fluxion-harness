@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "report_date": "2026-11-18",
+  "defaults": {},
+  "companies": {
+    "1001": {
+      "name": "河北机电职业技术学院（测试）",
+      "events": [
+        {"count": 8, "manage_type": "INTERNET_THREAT", "manage_sub_type": "暴力破解"},
+        {"count": 5, "manage_type": "INTERNET_THREAT", "manage_sub_type": "可疑外联"},
+        {"count": 1, "manage_sub_type": "历史样本", "day_offset": -1}
+      ]
+    },
+    "1002": {
+      "name": "华南零售集团（测试）",
+      "events": [{"count": 2, "manage_sub_type": "可疑外联"}]
+    },
+    "1003": {"name": "空集客户（测试）"},
+    "1004": {"name": "事件受限客户（测试）", "deny_event_query": true}
+  }
+}

@@ -244,6 +244,8 @@ class BusinessFailureFacts:
     source_tool_call_id: str | None = None
     #: Audit row matching the frozen source ID; None means the root cause is unproven.
     decisive_failure: FailureSummary | None = None
+    #: How many times this same failure signature was counted before stopping.
+    repeat_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +315,7 @@ class FinalizationFacts:
                     if failures.decisive_failure
                     else None
                 ),
+                "repeat_count": failures.repeat_count,
             },
             "evidence_status": self.evidence_status,
             "evidence_incomplete": self.evidence_incomplete,
@@ -364,6 +367,16 @@ def build_finalization_facts(
                 # and only when it is the frozen source itself.
                 if last_failure.tool_call_id == source_id:
                     decisive = last_failure
+    counted = decisive or last_failure
+    repeat_count = 0
+    if snapshot is not None and counted is not None:
+        code = (
+            "TOOL_RETRY_BLOCKED"
+            if counted.error_code == "TOOL_RETRY_UNSAFE"
+            else counted.error_code
+        )
+        key = f"{counted.tool}:{code}:{counted.failure_layer}"
+        repeat_count = snapshot.failure_state.identical_failures.get(key, 0)
     return FinalizationFacts(
         termination=termination,
         usage=UsageFacts.of(snapshot),
@@ -374,6 +387,7 @@ def build_finalization_facts(
             trigger_tool_call_id=trigger_id,
             source_tool_call_id=source_id,
             decisive_failure=decisive,
+            repeat_count=repeat_count,
         ),
         evidence_status=_evidence_status(records, bool(failures) or snapshot_failure is not None),
         evidence_incomplete=any(record.output_truncated is True for record in records),

@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "scenarios": {
+    "http_unauthorized": {"http_status": 401, "business_code": 0},
+    "http_denied": {"http_status": 403, "business_code": 0},
+    "html_error": {
+      "http_status": 502,
+      "text": "<html><body><h1>502 Bad Gateway</h1></body></html>",
+      "content_type": "text/html; charset=utf-8"
+    },
+    "text_error": {
+      "http_status": 403,
+      "text": "permission denied",
+      "content_type": "text/plain; charset=utf-8"
+    },
+    "empty_body": {"http_status": 200, "text": ""},
+    "http_unavailable": {"http_status": 503, "business_code": 0},
+    "business_denied": {"business_code": 9002, "msg": "权限不足"},
+    "missing_code": {"body": {"data": {"total": 1, "list": []}}},
+    "invalid_code": {"body": {"code": false}},
+    "string_code": {"body": {"code": "0"}},
+    "invalid_shape": {"body": {"code": 0, "data": {"total": 0}}},
+    "page_unavailable": {"offset": 100, "http_status": 503, "business_code": 0},
+    "page_denied": {"offset": 100, "business_code": 9002, "msg": "权限不足"},
+    "event_total_conflict": {
+      "body": {
+        "code": 0,
+        "data": {
+          "total": 0,
+          "list": [{"event_id": "evt-1001-0000", "manage_type": "INTERNET_THREAT"}]
+        }
+      }
+    },
+    "total_conflict": {
+      "body": {
+        "code": 0,
+        "data": {
+          "total": 0,
+          "list": [{"company_id": "1001", "company_name": "河北机电职业技术学院（测试）"}]
+        }
+      }
+    },
+    "slow": {"delay_ms": 1000}
+  }
+}

@@ -159,7 +159,7 @@ PLATFORM_WECOM_WRITE=1 ./tools/fake-business-platform/services.sh restart platfo
 | `Host` | 必填 | 默认 `soar-inner.sangfor.com.cn`，可用 `--mssp-host-header` 改；不匹配返回 HTTP 404 / `code=4004` |
 | `X-CSRFToken` | POST 必填 | 固定值 `6c5c52cd-3ebb-47e2-946c-15c2569836e7`（可用 `--mssp-csrf-token` 改）；缺失/错误返回 HTTP 403 / `code=9451` |
 | `X-MSSW-Company-Id` | api-proxy 必填 | `/gateway/api-proxy/*` 缺失返回 HTTP 400 / `code=1003` |
-| `Cookie` | 不需要 | fake 只模拟只读业务面，不实现 MSSP 登录态 |
+| `Cookie` | 查询验收模式必填 | 默认冒烟模式直接访问业务端点；查询验收模式校验登录下发的会话和 CSRF |
 
 业务码与 HTTP 状态分离：参数类错误用 HTTP 200 + `code=9064/9001/1001`；
 网关/路由/鉴权失败才用 4xx。apex/linkage 成功码是字符串 `"Success"`，XDR 响应没有
@@ -215,17 +215,66 @@ fixtures 的 `report_date` 固定为 `2026-11-18`（上期 `2026-11-17`）。场
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/__stats` | 按路径请求计数、上传/发送/重复发送记录 |
-| GET | `/__fixtures` | fixture 客户清单 |
-| POST | `/__control/faults` | 注入 `{path, http_status, business_code, msg, delay_ms, times}`；`times=-1` 常驻 |
-| POST | `/__control/wecom` | `{"enabled": true/false}` 运行时开关企微写操作 |
+| GET | `/__stats` | 按路径请求计数、目录与事件的 `queries` 计数、上传/发送/重复发送记录 |
+| GET | `/__fixtures` | fixture 客户清单与可用 `failure_scenarios` |
+| POST | `/__control/faults` | 注入 `{path, company_id, offset, http_status, business_code, msg, body, delay_ms, times}`；也可用 `scenario` 选择 `fixtures/failure-scenarios.json` 的具名场景，`path`/`company_id`/`offset`/`times` 仍可覆盖。路径可用操作名。仅提供业务码时 HTTP 默认为 200，`body` 可直接指定响应封套。默认一次，`times=-1` 持续生效 |
 | POST | `/__control/reset` | 清空计数、fault、上传/发送记录 |
+| POST | `/__control/wecom` | `{"enabled": true/false}` 运行时开关企微写操作 |
+
+失败场景点统一放在 `fixtures/failure-scenarios.json`，由假平台构造，不在生产代码里写死：
+
+| 场景 | 覆盖点 |
+|---|---|
+| `http_unauthorized` | HTTP 401 + `code=0` |
+| `http_denied` | HTTP 403 + `code=0` |
+| `http_unavailable` | HTTP 503 + `code=0` |
+| `html_error` / `text_error` | 非 JSON 的 HTML 502 / 纯文本 403 |
+| `empty_body` | HTTP 200 空 body |
+| `business_denied` | HTTP 200 + `code=9002` |
+| `missing_code` | HTTP 200，响应缺 `code` |
+| `invalid_code` / `string_code` | `code=false` / 字符串 `"0"` |
+| `invalid_shape` | `code=0` 但 `data` 缺 `list` |
+| `event_total_conflict` | 事件 `total=0` 但 `list` 非空 |
+| `page_unavailable` / `page_denied` | 第 2 页（offset 100）HTTP 503 / `9002` |
+| `total_conflict` | 目录 `total=0` 但 `list` 非空 |
+| `slow` | 延迟 1 秒，驱动客户端超时 |
+
+事件分页客户 `9003` 有 150 条事件，可用来触发第 2 页故障：
+
+```bash
+curl -fsS -X POST http://127.0.0.1:18081/__control/faults \
+  -H 'Content-Type: application/json' \
+  -d '{"scenario":"page_denied","path":"event_table","company_id":"9003"}'
+```
 
 写操作默认关闭：企微 query/upload/send 都返回 HTTP 403 / `code=40300`。开启后：
 
 - 上传按内容 sha256 去重，同一文件重复上传返回同一个 `_id`；
 - 发送按 `Traceid`（优先）或 payload 指纹幂等，同一键只记录一次发送；
 - 发送响应里的 `code=0` 只代表平台受理，不代表已送达。
+
+### 非标查询验收实例
+
+在隔离环境启动独立实例。用环境变量传入本次测试用的 AK/SK。
+
+```bash
+uv run python tools/fake-business-platform/server.py --platform mssw --mssp-query-acceptance \
+  --host 127.0.0.1 --port 18081 --ak "$MSSP_TEST_AK" --sk "$MSSP_TEST_SK"
+```
+
+在 Console 新建使用 `mss-session` 的项目平台，按下方示例配置认证及共享凭据。Base URL 指向 Console 和 Runtime 可访问的测试地址，`host_header` 填启动信息中的 `mssp.hostHeader`，`branch_tag` 填 `MSSP-ADAPTER`。容器环境使用隔离网络中可达的地址。连接测试通过后，将平台绑定到验收 Skill。查询验收模式使用登录签发的 Cookie 和 CSRF 请求头。
+
+默认样本日期为北京时间 2026-11-18。河北机电（`1001`）有 13 条事件，按 10 条分页可核对暴力破解 8 条和可疑外联 5 条。华南零售（`1002`）可独立查询，`1003` 是完整空集，`1004` 可在目录找到且事件查询返回业务码 `9002`。人工使用“今天”提问时，可复制 `fixtures/mssp-query.json`，将 `report_date` 改为验收日期，再通过 `--mssp-fixtures` 启动。
+
+```bash
+curl -fsS -X POST http://127.0.0.1:18081/__control/reset
+curl -fsS -X POST http://127.0.0.1:18081/__control/faults \
+  -H 'Content-Type: application/json' \
+  -d '{"scenario":"page_denied","path":"event_table","company_id":"9003"}'
+curl -fsS http://127.0.0.1:18081/__stats
+```
+
+调用前后比较 `queries` 里操作、客户和页偏移的计数。上例仅拒绝 `9003` 的第二页。每次切换场景先复位故障和计数。目录筛选唯一命中时按该客户计数，其他目录查询归入空客户。统计容量用满时以 `queryCountOverflow` 计数，验收前应清零。
 
 ## mssw 端点
 

@@ -4,9 +4,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from muad_agent_core.agent.termination import TerminationSnapshot
+from muad_agent_runtime.application import run_service as run_service_module
 from muad_agent_runtime.application.async_tools.continuation_service import ExecutionLeaseLost
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import ExecutorEvent, ExecutorFactory
+from muad_agent_runtime.application.finalization import ToolCallRecord, build_finalization_facts
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import (
@@ -905,3 +908,56 @@ async def test_repeated_preview_text_is_replaced_with_a_short_prompt(
 
     assert replaced == activity.fixed("schedule_draft_preview_sent")
     assert untouched.endswith("补充一句")
+
+
+async def test_append_pending_failure_wires_disclosure_and_dedup(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = await _insert_run(tenant, "COMPLETED")
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        record = ToolCallRecord(
+            tool_name="execute",
+            tool_call_id="c1",
+            status="OK",
+            business_status="FAILED",
+            failure_layer="CONTENT",
+            error_code="SKILL_EXECUTION_FAILED",
+            evidence_preview=(
+                '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+                '"message": "平台取数失败", '
+                '"platform": {"code": "9002", "message": "权限不足"}}}'
+            ),
+        )
+        facts = build_finalization_facts(
+            error_code=None, snapshot=None, tool_calls=[record],
+        )
+
+        async def fake_facts(*args: Any, **kwargs: Any) -> Any:
+            return facts
+
+        async def fake_locale(*args: Any, **kwargs: Any) -> str:
+            return "zh-CN"
+
+        monkeypatch.setattr(service, "_finalization_facts", fake_facts)
+        monkeypatch.setattr(run_service_module, "frozen_run_locale", fake_locale)
+        snapshot = TerminationSnapshot(status="COMPLETED")
+
+        text = await service._append_pending_failure(run, snapshot, "已完成。")
+        assert "已完成。" in text
+        assert "补充说明" in text
+        assert "9002" in text
+        assert "权限不足" in text
+
+        again = await service._append_pending_failure(run, snapshot, text)
+        assert again == text

@@ -14,7 +14,7 @@ from .facts import (
     build_finalization_facts,
     tool_call_record,
 )
-from .render import render_cancelled, render_finalization
+from .render import render_cancelled, render_finalization, render_pending_failure
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -30,5 +30,6 @@ __all__ = [
     "build_finalization_facts",
     "render_cancelled",
     "render_finalization",
+    "render_pending_failure",
     "tool_call_record",
 ]

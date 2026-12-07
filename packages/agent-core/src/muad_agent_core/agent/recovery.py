@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from ..model.provider import ModelMessage, ModelRole, ModelToolCall
+from ..tools.identity import ReadOperation
 from .failure import (
     FailureSignal,
     attempt_identity,
@@ -79,6 +80,7 @@ class PreparedFact:
     effect: str = "EXTERNAL"
     write_targets: frozenset[str] = frozenset()
     write_operation_key: str | None = None
+    read_operation: ReadOperation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +105,7 @@ class CompletedFact:
     outcome_known: bool = True
     handler_entered: bool | None = None
     attempt: str | None = None
+    read_scope: str | None = None
     source_tool_call_id: str = ""
     action_owner: str | None = None
     hint_known: bool | None = None
@@ -265,12 +268,15 @@ def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> 
             continue
         if completed.error_code in {NOT_EXECUTED_CODE, "TOOL_BUDGET_EXHAUSTED"}:
             continue
-        scope = failure_scope(
+        read = prepared.read_operation if prepared else None
+        read_scope = read.scope if read else completed.read_scope
+        scope = read_scope or failure_scope(
             completed.tool_name or call.declaration.tool_name,
             skill_key=prepared.skill_key if prepared else None,
             skill_id=prepared.skill_id if prepared else None,
         )
-        attempt = completed.attempt or (attempt_identity(scope, prepared.args_hash) if prepared else None)
+        args_hash = read.parameters_hash if read else prepared.args_hash if prepared else None
+        attempt = completed.attempt or (attempt_identity(scope, args_hash) if args_hash else None)
         state = update_failure_state(
             state,
             FailureSignal(
@@ -283,6 +289,7 @@ def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> 
                 security_disposition=completed.security_disposition,
                 stop_confirmed=completed.stop_confirmed,
                 attempt=attempt,
+                read_scope=read_scope,
                 source_call_id=completed.source_tool_call_id,
                 action_owner=completed.action_owner,
                 hint_known=completed.hint_known,
@@ -408,6 +415,7 @@ def turn_state(calls: Sequence[CallFacts], *, async_tools: Collection[str] = ())
 def prepared_fact(call_id: str, payload: Mapping[str, Any]) -> PreparedFact:
     targets = payload.get("write_targets")
     operation_key = payload.get("write_operation_key")
+    read_scope, read_hash = payload.get("read_scope"), payload.get("read_parameters_hash")
     source = str(payload.get("source") or "PLATFORM")
     retry_safety = str(payload.get("retry_safety") or "NON_RETRYABLE")
     effect = str(payload.get("effect") or "EXTERNAL")
@@ -430,6 +438,8 @@ def prepared_fact(call_id: str, payload: Mapping[str, Any]) -> PreparedFact:
         write_targets=frozenset(v for v in targets if isinstance(v, str))
         if isinstance(targets, list | tuple) else frozenset(),
         write_operation_key=operation_key if isinstance(operation_key, str) and operation_key else None,
+        read_operation=ReadOperation(read_scope, read_hash)
+        if isinstance(read_scope, str) and isinstance(read_hash, str) else None,
     )
 
 
@@ -473,6 +483,7 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
         outcome_known=outcome_map.get("outcome_known") is not False,
         handler_entered=phase if isinstance(phase, bool) else None,
         attempt=attempt if isinstance(attempt, str) else None,
+        read_scope=payload["read_scope"] if isinstance(payload.get("read_scope"), str) else None,
         source_tool_call_id=(
             source
             if isinstance(source := outcome_map.get("source_tool_call_id"), str)

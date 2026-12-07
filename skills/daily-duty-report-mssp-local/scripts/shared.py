@@ -27,6 +27,41 @@ DEFAULT_TIMEOUT = 30
 class FetchError(RuntimeError):
     """A read failed. The message never contains credentials or internal hosts."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        message_key: str = "",
+        message_args: dict[str, str] | None = None,
+        platform_code: str = "",
+        platform_message: str = "",
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.message_key = message_key.strip()
+        self.message_args = dict(message_args or {})
+        self.platform_code = platform_code.strip()
+        self.platform_message = platform_message.strip()
+        self.retryable = retryable
+
+    def envelope(self) -> dict[str, Any]:
+        error: dict[str, Any] = {
+            "code": "SKILL_EXECUTION_FAILED",
+            "message": self.message,
+            "retryable": self.retryable,
+        }
+        if self.message_key:
+            error["message_key"] = self.message_key
+        if self.message_args:
+            error["message_args"] = self.message_args
+        if self.platform_code or self.platform_message:
+            error["platform"] = {
+                "code": self.platform_code,
+                "message": self.platform_message,
+            }
+        return {"error": error}
+
 
 def load_config() -> dict[str, Any]:
     with CONFIG_PATH.open(encoding="utf-8") as handle:
@@ -100,16 +135,30 @@ def _request(
         status = int(exc.code)
         raw = exc.read()
     except (urllib.error.URLError, TimeoutError) as exc:
-        raise FetchError("网络请求失败") from exc
+        raise FetchError(
+            "网络请求失败", message_key="skill.error.network",
+        ) from exc
     except OSError as exc:
-        raise FetchError("网络请求失败") from exc
+        raise FetchError(
+            "网络请求失败", message_key="skill.error.network",
+        ) from exc
 
     try:
         payload = json.loads(raw.decode("utf-8")) if raw else {}
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise FetchError(f"接口返回非 JSON（HTTP {status}）") from exc
+        raise FetchError(
+            f"接口返回非 JSON（HTTP {status}）",
+            message_key="skill.error.invalid_response",
+            platform_code=f"HTTP {status}",
+            platform_message="响应不是 JSON",
+        ) from exc
     if not isinstance(payload, dict):
-        raise FetchError(f"接口返回结构不是对象（HTTP {status}）")
+        raise FetchError(
+            f"接口返回结构不是对象（HTTP {status}）",
+            message_key="skill.error.invalid_response",
+            platform_code=f"HTTP {status}",
+            platform_message="响应不是对象",
+        )
     return status, payload
 
 
@@ -118,6 +167,11 @@ def _detail(payload: dict[str, Any]) -> str:
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()[:120]
+        if isinstance(value, dict):
+            for nested_key in ("msg", "message", "code"):
+                nested = value.get(nested_key)
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()[:120]
     return ""
 
 
@@ -130,18 +184,43 @@ def post_json(
     check_code: bool = True,
 ) -> dict[str, Any]:
     status, payload = _request("POST", endpoint(key), body, company_id, timeout)
-    if status in (401, 403):
-        raise FetchError(f"网关拒绝访问（HTTP {status}）")
+    if status == 401:
+        raise FetchError(
+            "登录态失效或认证失败",
+            message_key="skill.error.fetch_failed",
+            platform_code="HTTP 401",
+            platform_message=_detail(payload),
+        )
+    if status == 403:
+        raise FetchError(
+            "网关拒绝访问",
+            message_key="skill.error.fetch_failed",
+            platform_code="HTTP 403",
+            platform_message=_detail(payload),
+        )
     if status != 200:
-        detail = _detail(payload)
-        suffix = f"（{detail}）" if detail else ""
-        raise FetchError(f"接口返回 HTTP {status}{suffix}")
+        raise FetchError(
+            f"接口返回 HTTP {status}",
+            message_key="skill.error.fetch_failed",
+            platform_code=f"HTTP {status}",
+            platform_message=_detail(payload),
+        )
     if check_code:
         code = payload.get("code")
-        if code not in (0, "Success"):
+        if isinstance(code, bool) or code not in (0, "Success"):
             detail = _detail(payload)
-            suffix = f"（{detail}）" if detail else ""
-            raise FetchError(f"接口返回错误 code={code}{suffix}")
+            if code is None:
+                raise FetchError(
+                    "平台响应缺少业务码",
+                    message_key="skill.error.missing_code",
+                    platform_message=detail,
+                )
+            raise FetchError(
+                "接口返回错误",
+                message_key="skill.error.fetch_failed",
+                platform_code=str(code),
+                platform_message=detail,
+            )
     return payload
 
 
@@ -157,12 +236,27 @@ def get_json(
     "service not enabled" state, not as a transport failure.
     """
     status, payload = _request("GET", endpoint(key), None, company_id, timeout)
-    if status in (401, 403):
-        raise FetchError(f"网关拒绝访问（HTTP {status}）")
+    if status == 401:
+        raise FetchError(
+            "登录态失效或认证失败",
+            message_key="skill.error.fetch_failed",
+            platform_code="HTTP 401",
+            platform_message=_detail(payload),
+        )
+    if status == 403:
+        raise FetchError(
+            "网关拒绝访问",
+            message_key="skill.error.fetch_failed",
+            platform_code="HTTP 403",
+            platform_message=_detail(payload),
+        )
     if status != 200:
-        detail = _detail(payload)
-        suffix = f"（{detail}）" if detail else ""
-        raise FetchError(f"接口返回 HTTP {status}{suffix}")
+        raise FetchError(
+            f"接口返回 HTTP {status}",
+            message_key="skill.error.fetch_failed",
+            platform_code=f"HTTP {status}",
+            platform_message=_detail(payload),
+        )
     return payload
 
 

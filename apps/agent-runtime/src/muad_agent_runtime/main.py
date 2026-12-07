@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any, cast
 
 from fastapi import FastAPI, Request, Response
+from muad_agent_core.messages import configure_agent_messages
 from muad_api import (
     database_readiness,
     install_api_foundation,
@@ -582,6 +583,7 @@ async def _close_resources(app: FastAPI, outbound: _Outbound) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = process_settings()
+    configure_agent_messages(settings.agent_messages_file)
     # 启动快照：内部服务门控等热路径只读这一份，不逐请求重读 env/.env。
     app.state.settings = settings
     app.state.workspace_policy = workspace_policy_from_settings(settings)

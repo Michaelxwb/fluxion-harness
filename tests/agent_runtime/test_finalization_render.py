@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
 from muad_agent_core.agent.termination import (
     BudgetKind,
     FailureEvidence,
@@ -16,7 +17,15 @@ from muad_agent_runtime.application.finalization import (
     build_finalization_facts,
     render_cancelled,
     render_finalization,
+    render_pending_failure,
 )
+
+
+def test_pending_non_query_failure_is_disclosed_after_completion() -> None:
+    facts = _facts(reason_status="COMPLETED", error_code=None, records=[_auth_failure()])
+    disclosure = render_pending_failure(facts)
+    assert "补充说明" in disclosure and "登录" in disclosure
+    assert "PLATFORM_AUTH_REJECTED" not in disclosure
 
 
 def _facts(*, reason_status="NO_PROGRESS", error_code="RUN_NO_PROGRESS", records=(), snapshot=None):
@@ -65,7 +74,7 @@ def _auth_failure(*, retryable: bool = False) -> ToolCallRecord:
     )
 
 
-def test_platform_failure_has_a_plain_cause_and_technical_details() -> None:
+def test_platform_failure_has_a_plain_hint_and_technical_details() -> None:
     text = render_finalization(_facts(records=[_auth_failure()]), run_id="run-1")
 
     assert "平台登录失败" in text
@@ -562,7 +571,8 @@ def test_deterministic_closeout_for_unknown_code_without_detail() -> None:
     body, _, technical = text.partition("技术信息")
 
     assert "工具 execute 执行失败" in body
-    assert "具体原因尚未确定" in body
+    assert "请根据返回的信息处理" in body
+    assert "运行记录" in body
     assert "SOME_NEW_TOOL_ERROR" not in body
     assert "SOME_NEW_TOOL_ERROR" in technical
 
@@ -603,3 +613,431 @@ def test_english_contract_copy_has_same_semantics() -> None:
     assert "This draft did not pass preflight" in body
     assert "SCHEDULE_INVOCATION_CONTRACT_MISSING" in technical
     assert "REIMPORT_SKILL" in technical
+
+
+def test_budget_stop_reports_the_actual_blocker_and_error_message() -> None:
+    facts = _facts(
+        reason_status="BUDGET_EXCEEDED", error_code="RUN_BUDGET_EXCEEDED",
+        records=[_auth_failure()],
+    )
+    body = render_finalization(facts, include_technical=False)
+    assert "达到最大轮次" in body
+    assert "阻塞：" in body and "登录" in body
+    assert "PLATFORM_AUTH_REJECTED" not in body
+    assert "PLATFORM_AUTH_REJECTED" in render_finalization(facts)
+
+
+def test_repeated_failure_shows_count_and_platform_detail() -> None:
+    failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="c1",
+        status="FAILED",
+        code="SKILL_EXECUTION_FAILED",
+        message="平台取数失败",
+        failure_layer="TOOL",
+        evidence_preview=(
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"message": "平台取数失败", '
+            '"platform": {"code": "9002", "message": "权限不足"}}}'
+        ),
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            last_failure=failure,
+            failure_pending=True,
+            no_progress=True,
+            no_progress_trigger_call_id="c1",
+            no_progress_source_call_id="c1",
+            identical_failures={"execute:SKILL_EXECUTION_FAILED:TOOL": 2},
+        ),
+    )
+    facts = build_finalization_facts(error_code="RUN_NO_PROGRESS", snapshot=snapshot)
+    body = render_finalization(facts, include_technical=False)
+    assert "同类失败已出现 2 次" in body
+    assert "权限" in body and "9002" in body
+    assert "阻塞：" not in body
+    assert "SKILL_EXECUTION_FAILED" not in body
+
+
+@pytest.mark.parametrize(
+    ("preview", "expected"),
+    [
+        (
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"message": "permission denied"}}',
+            "permission denied",
+        ),
+        (
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"message": "token expired"}}',
+            "token expired",
+        ),
+        (
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"message": "request timeout"}}',
+            "request timeout",
+        ),
+    ],
+)
+def test_failure_without_platform_detail_shows_adapter_message(
+    preview: str, expected: str,
+) -> None:
+    failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="c1",
+        status="FAILED",
+        code="SKILL_EXECUTION_FAILED",
+        message="platform fetch failed",
+        failure_layer="TOOL",
+        evidence_preview=preview,
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            last_failure=failure,
+            failure_pending=True,
+            no_progress=True,
+            no_progress_trigger_call_id="c1",
+            no_progress_source_call_id="c1",
+        ),
+    )
+    facts = build_finalization_facts(error_code="RUN_NO_PROGRESS", snapshot=snapshot)
+    body = render_finalization(facts, include_technical=False)
+    assert expected in body
+    assert "SKILL_EXECUTION_FAILED" not in body
+
+
+def test_agent_internal_code_has_plain_text_and_stays_in_technical_details() -> None:
+    record = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="SCHEMA_INVALID",
+        evidence_preview="invalid tool arguments: missing required field(s) target",
+    )
+    facts = _facts(records=[record])
+    body = render_finalization(facts, include_technical=False)
+    assert "SCHEMA_INVALID" not in body
+    assert "请求信息" in body
+    assert "SCHEMA_INVALID" in render_finalization(facts)
+
+
+@pytest.mark.parametrize(
+    ("preview", "visible", "hidden"),
+    [
+        (
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", "message": "", '
+            '"platform": {"code": "InternalError.InvalidParameter", '
+            '"message": "bad page size"}}}',
+            "InternalError.InvalidParameter",
+            "SKILL_EXECUTION_FAILED",
+        ),
+        (
+            '{"error": {"code": "PLATFORM_AUTH_REJECTED", "message": "denied"}}',
+            "denied",
+            "PLATFORM_AUTH_REJECTED",
+        ),
+        (
+            '{"error": {"code": "SCHEMA_INVALID", "message": "invalid tool arguments"}}',
+            "invalid tool arguments",
+            "SCHEMA_INVALID",
+        ),
+    ],
+)
+def test_error_code_is_hidden_but_adapter_message_or_platform_detail_is_visible(
+    preview: str, visible: str, hidden: str,
+) -> None:
+    failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="c1",
+        status="FAILED",
+        code="SKILL_EXECUTION_FAILED",
+        message="platform fetch failed",
+        failure_layer="TOOL",
+        evidence_preview=preview,
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            last_failure=failure,
+            failure_pending=True,
+            no_progress=True,
+            no_progress_trigger_call_id="c1",
+            no_progress_source_call_id="c1",
+        ),
+    )
+    body = render_finalization(
+        build_finalization_facts(error_code="RUN_NO_PROGRESS", snapshot=snapshot),
+        include_technical=False,
+    )
+    assert visible in body and hidden not in body
+
+
+def test_pending_generic_failure_without_a_concrete_cause_is_not_shown() -> None:
+    record = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="TOOL_FAILED",
+        evidence_preview="",
+    )
+    facts = _facts(reason_status="COMPLETED", error_code=None, records=[record])
+    assert render_pending_failure(facts) == ""
+
+
+def test_single_confirmed_failure_is_not_hidden_when_gate_source_mismatches() -> None:
+    record = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="UNKNOWN_PLATFORM_FAILURE",
+        evidence_preview=(
+            '{"error": {"code": "UNKNOWN_PLATFORM_FAILURE", '
+            '"message": "接口返回错误 code=9002（权限不足）"}}'
+        ),
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            no_progress=True,
+            no_progress_trigger_call_id="other",
+            no_progress_source_call_id="other",
+        ),
+    )
+    facts = build_finalization_facts(
+        error_code="RUN_NO_PROGRESS", snapshot=snapshot, tool_calls=[record],
+    )
+    body = render_finalization(facts, include_technical=False)
+    assert "9002" in body and "权限" in body
+    assert "UNKNOWN_PLATFORM_FAILURE" not in body
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "登录态失效或认证失败（HTTP 401）",
+        "网关拒绝访问（HTTP 403）",
+        "接口返回 HTTP 503（服务内部错误）",
+        "平台响应缺少业务码",
+        "平台事件响应缺少事件列表",
+        "平台事件分页超出声明总数",
+        "接口返回错误 code=9001（请求参数错误）",
+    ],
+)
+def test_platform_failure_message_is_shown_with_generic_next_step(message: str) -> None:
+    record = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="UNKNOWN_PLATFORM_FAILURE",
+        evidence_preview=f'{{"error": {{"code": "UNKNOWN_PLATFORM_FAILURE", "message": "{message}"}}}}',
+    )
+    facts = _facts(records=[record])
+    body = render_finalization(facts, include_technical=False)
+    assert message in body
+    assert "请根据返回的信息处理" in body
+    assert "UNKNOWN_PLATFORM_FAILURE" not in body
+
+
+def test_generic_platform_message_uses_the_english_catalog() -> None:
+    record = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="SKILL_EXECUTION_FAILED",
+        evidence_preview=(
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"message": "platform fetch failed", '
+            '"platform": {"code": "9002", "message": "permission denied"}}}'
+        ),
+    )
+    body = render_finalization(
+        _facts(records=[record]), locale="en-US", include_technical=False
+    )
+    assert "The run did not complete." in body
+    assert "The skill execution failed." in body
+    assert "Platform response: code=9002, permission denied" in body
+    assert "Use the returned information" in body
+    assert "permission denied" in body
+
+
+def test_skill_stderr_logs_before_the_envelope_are_ignored() -> None:
+    record = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="CONTENT",
+        error_code="SKILL_EXECUTION_FAILED",
+        evidence_preview=(
+            '{"status": "FAILED", "stderr": "[log] querying\\n'
+            '{\\"error\\": {\\"code\\": \\"SKILL_EXECUTION_FAILED\\", '
+            '\\"message\\": \\"平台取数失败\\", '
+            '\\"platform\\": {\\"code\\": \\"9002\\", \\"message\\": \\"权限不足\\"}}}"}'
+        ),
+    )
+    body = render_finalization(_facts(records=[record]), include_technical=False)
+    assert "9002" in body
+    assert "权限不足" in body
+
+
+def test_message_key_is_localized_by_run_locale() -> None:
+    failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="c1",
+        status="FAILED",
+        code="SKILL_EXECUTION_FAILED",
+        message="平台响应缺少业务码",
+        failure_layer="TOOL",
+        evidence_preview=(
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"message": "中文兜底", '
+            '"message_key": "skill.error.missing_code"}}'
+        ),
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            last_failure=failure,
+            failure_pending=True,
+            no_progress=True,
+            no_progress_trigger_call_id="c1",
+            no_progress_source_call_id="c1",
+        ),
+    )
+    facts = build_finalization_facts(error_code="RUN_NO_PROGRESS", snapshot=snapshot)
+    zh = render_finalization(facts, locale="zh-CN", include_technical=False)
+    en = render_finalization(facts, locale="en-US", include_technical=False)
+    assert "平台响应缺少业务码" in zh
+    assert "The platform response is missing its business code." in en
+    assert "中文兜底" not in zh and "中文兜底" not in en
+
+
+def test_unknown_message_key_falls_back_to_safe_message() -> None:
+    failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="c1",
+        status="FAILED",
+        code="SKILL_EXECUTION_FAILED",
+        message="safe fallback",
+        failure_layer="TOOL",
+        evidence_preview=(
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"message": "safe fallback", '
+            '"message_key": "skill.error.not_registered"}}'
+        ),
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            last_failure=failure,
+            failure_pending=True,
+            no_progress=True,
+            no_progress_trigger_call_id="c1",
+            no_progress_source_call_id="c1",
+        ),
+    )
+    body = render_finalization(
+        build_finalization_facts(error_code="RUN_NO_PROGRESS", snapshot=snapshot),
+        include_technical=False,
+    )
+    assert "safe fallback" in body
+    assert "消息暂不可用" not in body
+
+
+def test_numeric_platform_code_and_missing_platform_message_are_shown() -> None:
+    failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="c1",
+        status="FAILED",
+        code="SKILL_EXECUTION_FAILED",
+        message="platform failure",
+        failure_layer="TOOL",
+        evidence_preview=(
+            '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"platform": {"code": 9002, "message": null}}}'
+        ),
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            last_failure=failure,
+            failure_pending=True,
+            no_progress=True,
+            no_progress_trigger_call_id="c1",
+            no_progress_source_call_id="c1",
+        ),
+    )
+    body = render_finalization(
+        build_finalization_facts(error_code="RUN_NO_PROGRESS", snapshot=snapshot),
+        include_technical=False,
+    )
+    assert "code=9002" in body
+
+
+def test_business_payload_error_object_is_not_treated_as_platform_error() -> None:
+    record = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="TOOL_FAILED",
+        evidence_preview=(
+            '{"data": {"error": {"code": "SKILL_EXECUTION_FAILED", '
+            '"platform": {"code": "9002", "message": "权限不足"}}}}'
+        ),
+    )
+    body = render_finalization(_facts(records=[record]), include_technical=False)
+    assert "9002" not in body
+    assert "权限不足" not in body
+
+
+def test_platform_error_is_preferred_over_skill_invocation_noise() -> None:
+    invalid = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c0",
+        status="ERROR",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="SKILL_INVOCATION_INVALID",
+        evidence_preview="payload.input: CHANNEL_MISMATCH",
+    )
+    denied = ToolCallRecord(
+        tool_name="execute",
+        tool_call_id="c1",
+        status="OK",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="UNKNOWN_PLATFORM_FAILURE",
+        evidence_preview=(
+            '{"error": {"code": "UNKNOWN_PLATFORM_FAILURE", '
+            '"message": "接口返回错误 code=9002（权限不足）"}}'
+        ),
+    )
+    snapshot = TerminationSnapshot(
+        status="NO_PROGRESS",
+        failure_state=FailureState(
+            no_progress=True,
+            no_progress_trigger_call_id="other",
+            no_progress_source_call_id="other",
+        ),
+    )
+    facts = build_finalization_facts(
+        error_code="RUN_NO_PROGRESS", snapshot=snapshot, tool_calls=[invalid, denied],
+    )
+    body = render_finalization(facts, include_technical=False)
+    assert "9002" in body and "权限" in body
+    assert "CHANNEL_MISMATCH" not in body
+    assert "具体原因尚无法确认" not in body

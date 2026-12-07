@@ -19,6 +19,7 @@ class SharedSettings(BaseSettings):
     log_level: str = "INFO"
     default_tenant_id: str = "default"
     api_messages_file: str = "./config/api-messages.yaml"
+    agent_messages_file: str = "./config/agent-messages.yaml"
 
     database_url: str | None = Field(default=None, repr=False)
     redis_url: str | None = Field(default=None, repr=False)

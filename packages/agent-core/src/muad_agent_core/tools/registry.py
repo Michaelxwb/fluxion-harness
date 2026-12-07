@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Protocol
 
 from muad_contracts import DEFAULT_TOOL_RETRY_SAFETY, ToolRetrySafety
 
-from .identity import ToolCall
+from .identity import ReadOperation, ToolCall
 from .result import ToolResult
 
 MCP_TOOL_NAMESPACE = "mcp"
@@ -106,6 +106,8 @@ class ToolDefinition:
     write_targets: Callable[[Mapping[str, Any]], frozenset[str]] | None = None
     #: Optional host-owned resolver for a canonical business operation key across entry points.
     write_operation_key: Callable[[Mapping[str, Any]], str | None] | None = None
+    #: Only trusted input validation may identify a call as a scoped read.
+    read_operation: Callable[[Mapping[str, Any]], Awaitable[ReadOperation | None]] | None = None
 
 
 class ToolNotFoundError(LookupError):

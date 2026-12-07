@@ -76,7 +76,7 @@ def test_ready_advertises_host_csrf_and_fixture_catalog() -> None:
         assert mssp["endpoints"]["company_list"] == PATH_COMPANY_LIST
         assert mssp["endpoints"]["xdr_alert_table"] == PATH_XDR_ALERT_TABLE
         companies = {row["company_id"] for row in mssp["companies"]}
-        assert {"1001", "1002", "1003", "1004", "9001"} <= companies
+        assert {"1001", "1002", "1003", "1004", "9001", "9003"} <= companies
         assert {f"21{index:02d}" for index in range(1, 12)} <= companies
 
 

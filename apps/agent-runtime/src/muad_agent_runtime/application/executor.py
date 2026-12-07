@@ -516,6 +516,8 @@ class _ExecutorEventEmitter:
             effect=prepared.effect,
             write_targets=tuple(sorted(prepared.write_targets)),
             write_operation_key=prepared.write_operation_key,
+            read_scope=prepared.read_operation.scope if prepared.read_operation else None,
+            read_parameters_hash=prepared.read_operation.parameters_hash if prepared.read_operation else None,
         ).model_dump(mode="json")
         await self.emit(ExecutorEvent(type=TOOL_STARTED_EVENT, data=data))
 
@@ -562,6 +564,7 @@ class _ExecutorEventEmitter:
             status=completed.status,
             handler_entered=completed.handler_entered,
             attempt=completed.attempt,
+            read_scope=completed.read_scope,
             outcome=tool_event_outcome(completed.outcome),
             content=completed.content,
             artifacts=[

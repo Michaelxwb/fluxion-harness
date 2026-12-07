@@ -86,8 +86,8 @@ class AgentSettings:
     max_tool_calls: int = 30
     deadline_ms: int = 3_600_000
     max_model_retries: int = 3
-    #: 同一 (工具, 错误码) 连续失败达到该次数即停止 Run：防止模型对确定性失败反复尝试，
-    #: 让用户误以为卡住。成功的同一工具调用清零计数。
+    #: 同一 (工具, 错误码, 失败层) 失败累计（含交替）达到该次数即停止 Run：防止模型对
+    #: 确定性失败反复尝试，让用户误以为卡住。成功的同一工具调用清零计数。
     max_identical_failures: int = MIN_IDENTICAL_FAILURES
 
 

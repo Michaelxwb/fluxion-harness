@@ -1,4 +1,4 @@
-.PHONY: check compile test acceptance cluster-acceptance acceptance-clean acceptance-e2e smoke capacity-smoke capacity-load capacity-soak capacity-wecom e2e-changed e2e-changed-plan i18n-check error-message-check lint typecheck base-images export-requirements verify-build-assets docs-check
+.PHONY: check compile test acceptance cluster-acceptance acceptance-clean acceptance-e2e smoke capacity-smoke capacity-load capacity-soak capacity-wecom e2e-changed e2e-changed-plan i18n-check error-message-check agent-message-check lint typecheck base-images export-requirements verify-build-assets docs-check
 
 # 内网底座镜像（Python 3.12.13 / Python 3.12.13 + Node 24）；发布需显式 PUSH=1。
 base-images:
@@ -84,13 +84,16 @@ i18n-check:
 error-message-check:
 	uv run python scripts/check_error_message_hardcode.py
 
+agent-message-check:
+	uv run python scripts/check_agent_message_hardcode.py
+
 lint:
 	uv run ruff check .
 
 typecheck:
 	uv run mypy apps packages
 
-check: compile test i18n-check error-message-check lint typecheck
+check: compile test i18n-check error-message-check agent-message-check lint typecheck
 
 
 # 文档体系检查：结构/链接/旧路径/模块模板章节/总设配图。

@@ -465,3 +465,31 @@ def test_fixture_responses_repeat_byte_for_byte() -> None:
         first = platform.post(PATH_XDR_ALERT_TABLE, xdr_query_body(REPORT_DATE))
         second = platform.post(PATH_XDR_ALERT_TABLE, xdr_query_body(REPORT_DATE))
         assert first.json() == second.json()
+
+
+@pytest.mark.parametrize("mode", [(), ("--platform", "mssw")])
+def test_named_failure_scenarios_are_loaded_and_selectable(mode: tuple[str, ...]) -> None:
+    with running_mssp(*mode) as fake:
+        summary = fake.get("/__fixtures").json()
+        assert "business_denied" in summary["failure_scenarios"]
+        assert "event_total_conflict" in summary["failure_scenarios"]
+        fake.inject(scenario="business_denied", path="event_table", company_id="1001")
+        assert payload(fake.post(
+            PATH_EVENT_TABLE, event_query_body("1001", REPORT_DATE)
+        ))["code"] == 9002
+        assert payload(fake.post(
+            PATH_EVENT_TABLE, event_query_body("1002", REPORT_DATE)
+        ))["code"] == 0
+        fake.inject(scenario="page_unavailable", path="event_table", company_id="1001", times=-1)
+        assert fake.post(
+            PATH_EVENT_TABLE, event_query_body("1001", REPORT_DATE, offset=0)
+        ).status_code == 200
+        assert fake.post(
+            PATH_EVENT_TABLE, event_query_body("1001", REPORT_DATE, offset=100)
+        ).status_code == 503
+        fake.inject(scenario="invalid_shape", path="company_list")
+        assert fake.post(PATH_COMPANY_LIST, {"keyword": "华南"}).json() == {
+            "code": 0, "data": {"total": 0},
+        }
+        with pytest.raises(httpx.HTTPStatusError):
+            fake.control("/__control/faults", {"scenario": "missing", "path": "event_table"})

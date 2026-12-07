@@ -1,12 +1,12 @@
 {
   "name": "daily-duty-report-mssp-local",
   "author": "fluxion-harness",
-  "description": "每日值守总结（Smoke 测试平台 MSSP 端点）。用户只需给出客户 ID 和日期；平台定时任务按已绑定企微身份默认投递，Skill 不自己发企微。输出正文和 xlsx 附件。",
+  "description": "按客户名称或 ID 和日期查询安全事件数量、二级类型并生成日报（Smoke 测试平台 MSSP 端点）。支持只查事件数量和二级类型、不生成附件；平台定时任务按已绑定企微身份默认投递，Skill 不自己发企微。",
   "platforms": [
     "smoke_platform"
   ],
   "runtime": "script",
-  "version": "0.1.2",
+  "version": "0.1.10",
   "capabilities": [],
   "longTask": false,
   "entrypoint": "scripts/run.py"

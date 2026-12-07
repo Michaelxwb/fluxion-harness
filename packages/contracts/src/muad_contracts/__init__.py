@@ -1,3 +1,4 @@
+from .agent_error import AgentErrorEnvelope, PlatformErrorDetail
 from .attachments import (
     ALLOWED_ATTACHMENT_MEDIA_TYPES,
     ARCHIVE_MEDIA_TYPES,
@@ -287,6 +288,8 @@ __all__ = [
     "SUPPORTED_LOCALES",
     "normalize_locale",
     "AdmissionMaterialsRequest",
+    "AgentErrorEnvelope",
+    "PlatformErrorDetail",
     "AsyncToolPolicy",
     "CancelOperationRequest",
     "CancelOperationResponse",

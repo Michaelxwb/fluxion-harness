@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -43,6 +44,11 @@ DEFAULT_HOST_HEADER = "soar-inner.sangfor.com.cn"
 FIXED_CSRF_TOKEN = "6c5c52cd-3ebb-47e2-946c-15c2569836e7"
 DEFAULT_COMPANY_ID = "1001"
 FIXTURES_PATH = Path(__file__).resolve().parent / "fixtures" / "mssp.json"
+FAILURE_SCENARIOS_PATH = Path(__file__).resolve().parent / "fixtures" / "failure-scenarios.json"
+QUERY_FIXTURES_PATH = FIXTURES_PATH.with_name("mssp-query.json")
+MAX_QUERY_COUNT_KEYS = 256
+MAX_FAULTS = 64
+MAX_FAULT_BYTES = 64 * 1024
 
 CODE_SUCCESS = 0
 CODE_PARAMS_ERR = 1001
@@ -165,6 +171,75 @@ class MsspResponse:
     status: int
     payload: dict[str, Any]
     headers: tuple[tuple[str, str], ...] = ()
+    text: str | None = None
+    content_type: str = "application/json"
+
+
+@dataclass
+class MsspFault:
+    path: str
+    company_id: str | None
+    offset: int | None
+    delay_ms: int
+    times: int
+    response: MsspResponse | None
+
+    def matches(self, path: str, company_id: str, offset: int | None) -> bool:
+        return (
+            self.path == path
+            and (self.company_id is None or self.company_id == company_id)
+            and (self.offset is None or self.offset == offset)
+        )
+
+
+def parse_fault(
+    payload: Mapping[str, object], scenarios: Mapping[str, Mapping[str, object]] | None = None,
+) -> MsspFault:
+    name = payload.get("scenario")
+    if name is not None:
+        if not isinstance(name, str) or scenarios is None or name not in scenarios:
+            raise MsspBadRequest(CODE_PARAMS_ERR, "fault scenario 无效")
+        payload = {**scenarios[name], **{key: value for key, value in payload.items() if key != "scenario"}}
+    path = payload.get("path")
+    company_id = payload.get("company_id")
+    offset = payload.get("offset")
+    times = payload.get("times", 1)
+    delay = payload.get("delay_ms", 0)
+    status = payload.get("http_status", 200)
+    code = payload.get("business_code", CODE_AUTH_FAILED if status == 401 else CODE_INTERNAL)
+    message = payload.get("msg", "登录态失效" if status == 401 else "服务内部错误")
+    if not isinstance(path, str) or path not in ENDPOINTS and path not in PATH_TO_KEY:
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault path 无效")
+    if company_id is not None and not isinstance(company_id, str):
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault company_id 必须是字符串")
+    if offset is not None and (not isinstance(offset, int) or isinstance(offset, bool) or offset < 0):
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault offset 必须是非负整数")
+    if not isinstance(times, int) or isinstance(times, bool) or times != -1 and times < 1:
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault times 必须是 -1 或正整数")
+    if not isinstance(delay, int) or isinstance(delay, bool) or not 0 <= delay <= 10_000:
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault delay_ms 超出范围")
+    if not isinstance(status, int) or not 200 <= status <= 599:
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault http_status 无效")
+    if not isinstance(code, int) or isinstance(code, bool) or not isinstance(message, str):
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault 业务封套无效")
+    text = payload.get("text")
+    if text is not None and not isinstance(text, str):
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault text 必须是字符串")
+    if text is None:
+        body = payload.get("body", {"code": code, "msg": message})
+        if not isinstance(body, dict):
+            raise MsspBadRequest(CODE_PARAMS_ERR, "fault body 必须是 JSON 对象")
+    else:
+        body = {}
+    content_type = payload.get("content_type", "application/json")
+    if not isinstance(content_type, str):
+        raise MsspBadRequest(CODE_PARAMS_ERR, "fault content_type 必须是字符串")
+    response = None
+    if {"http_status", "business_code", "body", "text"} & payload.keys():
+        response = MsspResponse(
+            status, body, text=text, content_type=content_type,
+        )
+    return MsspFault(ENDPOINTS.get(path, path), company_id, offset, delay, times, response)
 
 
 def load_fixtures(path: str | Path | None = None) -> dict[str, Any]:
@@ -181,6 +256,19 @@ def load_fixtures(path: str | Path | None = None) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("companies"), dict):
         raise MsspFixtureError("MSSP fixtures 缺少 companies 对象")
     return data
+
+
+def load_failure_scenarios(path: str | Path | None = None) -> dict[str, dict[str, object]]:
+    """Load named failure scenarios once; scenario bodies stay test data, not code."""
+    scenario_path = Path(path) if path else FAILURE_SCENARIOS_PATH
+    try:
+        data = json.loads(scenario_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MsspFixtureError(f"无法读取 failure scenarios：{scenario_path}") from exc
+    scenarios = data.get("scenarios") if isinstance(data, dict) else None
+    if not isinstance(scenarios, dict) or not all(isinstance(item, dict) for item in scenarios.values()):
+        raise MsspFixtureError("failure scenarios 缺少 scenarios 对象")
+    return scenarios
 
 
 def parse_iso(value: Any) -> int | None:
@@ -241,14 +329,20 @@ class MsspService:
         csrf_token: str = FIXED_CSRF_TOKEN,
         default_company: str = DEFAULT_COMPANY_ID,
         wecom_write: bool = False,
+        query_acceptance: bool = False,
     ):
         self.fixtures = load_fixtures(fixtures_path)
+        self.failure_scenarios = load_failure_scenarios()
         self.host_header = host_header
         self.csrf_token = csrf_token
         self.default_company = default_company
         self.wecom_write = wecom_write
+        self.query_acceptance = query_acceptance
         self.request_counts: dict[str, int] = {}
-        self.faults: list[dict[str, Any]] = []
+        self.query_counts: dict[tuple[str, str, int | None], int] = {}
+        self.query_count_overflow = 0
+        self.faults: list[MsspFault] = []
+        self._request_lock = Lock()
         self.faults_served = 0
         self.uploads: dict[str, dict[str, Any]] = {}
         self.sent: dict[str, dict[str, Any]] = {}
@@ -267,12 +361,14 @@ class MsspService:
         query: str,
         headers: Mapping[str, str],
         body: bytes,
+        *,
+        session_error: MsspResponse | None = None,
     ) -> MsspResponse:
         del query
         try:
             if path.startswith("/__"):
                 return self._handle_control(method, path, headers, body)
-            return self._handle_business(method, path, headers, body)
+            return self._handle_business(method, path, headers, body, session_error)
         except MsspBadRequest as exc:
             return business_error(exc.code, exc.message)
         except Exception:  # noqa: BLE001 - a fake must not take down the server
@@ -280,11 +376,12 @@ class MsspService:
             return business_error(CODE_INTERNAL, "服务内部错误", status=500)
 
     def _handle_business(
-        self, method: str, path: str, headers: Mapping[str, str], body: bytes
+        self, method: str, path: str, headers: Mapping[str, str], body: bytes,
+        session_error: MsspResponse | None,
     ) -> MsspResponse:
         if not self._host_allowed(headers):
             return business_error(4004, f"unknown host: {headers.get('host', '')}", status=404)
-        if method == "POST" and not self._csrf_allowed(headers):
+        if not self.query_acceptance and method == "POST" and not self._csrf_allowed(headers):
             return business_error(CODE_ILLEGAL_OPERATION, "非法操作", status=403)
 
         key = PATH_TO_KEY.get(path)
@@ -301,10 +398,23 @@ class MsspService:
             else {}
         )
         company_id = self._resolve_company_id(headers, payload)
-        self.request_counts[path] = self.request_counts.get(path, 0) + 1
-        fault = self._fault_for(key, path, company_id)
+        if key == "company_list":
+            matches = self._matching_companies(payload)
+            company_id = next(iter(matches)) if len(matches) == 1 else ""
+        offset = payload.get("offset", 0)
+        offset = offset if type(offset) is int and offset >= 0 else None
+        with self._request_lock:
+            self.request_counts[path] = self.request_counts.get(path, 0) + 1
+            if key in {"company_list", "event_table"}:
+                self._count_query(key, company_id, offset)
+            if session_error is not None:
+                return session_error
+            fault = self._take_fault(path, company_id, offset)
         if fault is not None:
-            return fault
+            if fault.delay_ms:
+                time.sleep(fault.delay_ms / 1000)
+            if fault.response is not None:
+                return fault.response
         return self._dispatch(key, payload, headers, body, company_id)
 
     def _dispatch(
@@ -426,23 +536,22 @@ class MsspService:
     # Company / service / data lake
     # ------------------------------------------------------------------ #
 
-    def _company_list(self, payload: dict[str, Any]) -> MsspResponse:
+    def _matching_companies(self, payload: dict[str, Any]) -> dict[str, str]:
         keyword = str(payload.get("keyword") or "").strip().lower()
+        matches = {}
+        for cid, fixture in self.fixtures["companies"].items():
+            name = str(fixture.get("name") or cid)
+            if not keyword or keyword in name.lower() or keyword in cid:
+                matches[cid] = name
+        return matches
+
+    def _company_list(self, payload: dict[str, Any]) -> MsspResponse:
         offset = max(0, int(payload.get("offset") or 0))
         limit = max(1, int(payload.get("limit") or 100))
-        rows = []
-        for cid, fixture in (self.fixtures.get("companies") or {}).items():
-            name = str(fixture.get("name") or cid)
-            if keyword and keyword not in name.lower() and keyword not in str(cid):
-                continue
-            rows.append(
-                {
-                    "company_id": str(cid),
-                    "company_name": name,
-                    "company_simple_name": name,
-                    "status": 1,
-                }
-            )
+        rows = [
+            {"company_id": cid, "company_name": name, "company_simple_name": name, "status": 1}
+            for cid, name in self._matching_companies(payload).items()
+        ]
         return success({"total": len(rows), "list": rows[offset : offset + limit]})
 
     def _service_info(
@@ -527,6 +636,8 @@ class MsspService:
     def _event_table(
         self, payload: dict[str, Any], company: dict[str, Any]
     ) -> MsspResponse:
+        if self.query_acceptance and company.get("deny_event_query"):
+            return business_error(9002, "权限不足")
         for required in ("order", "offset", "limit", "event_grading_tags"):
             if required not in payload:
                 raise MsspBadRequest(CODE_BUSY, f"缺少参数 {required}")
@@ -622,6 +733,8 @@ class MsspService:
         plans = list(company.get("events") or [])
         total = sum(max(1, int(plan.get("count") or 1)) for plan in plans)
         window = payload.get("create_time")
+        if self.query_acceptance:
+            window = None
         if isinstance(window, list) and len(window) == 2:
             start_ms, end_ms = int(window[0]), int(window[1])
         else:
@@ -635,6 +748,8 @@ class MsspService:
             for _ in range(count):
                 event_id = f"evt-{company['company_id']}-{index:04d}"
                 ts = start_ms + span * (index + 1) // (total + 1)
+                if self.query_acceptance:
+                    ts += int(plan.get("day_offset", 0)) * 86_400_000
                 risk = str(plan.get("risk_level") or "medium")
                 host_ip = str(plan.get("host_ip") or "10.10.1.11")
                 row = {
@@ -668,6 +783,10 @@ class MsspService:
         self, payload: dict[str, Any], company: dict[str, Any]
     ) -> list[dict[str, Any]]:
         rows = self._expanded_events(company, payload)
+        window = payload.get("create_time")
+        if self.query_acceptance and isinstance(window, list) and len(window) == 2:
+            start, end = window
+            rows = [row for row in rows if start <= parse_iso(row["create_time"]) * 1000 <= end]
         company_filter = payload.get("company_id")
         if company_filter:
             allowed = {str(item) for item in company_filter}
@@ -1285,32 +1404,26 @@ class MsspService:
     # Faults / stats control plane
     # ------------------------------------------------------------------ #
 
-    def _fault_for(self, key: str, path: str, company_id: str) -> MsspResponse | None:
-        for fault in list(self.faults):
-            target = str(fault.get("path") or "")
-            if target not in (key, path):
+    def _take_fault(self, path: str, company_id: str, offset: int | None) -> MsspFault | None:
+        for index, fault in enumerate(self.faults):
+            if not fault.matches(path, company_id, offset):
                 continue
-            if fault.get("company_id") and str(fault["company_id"]) != company_id:
-                continue
-            delay_ms = int(fault.get("delay_ms") or 0)
-            if delay_ms > 0:
-                time.sleep(min(delay_ms, 10_000) / 1000)
-            times = int(fault.get("times", 1))
-            if times > 0:
-                fault["times"] = times - 1
-                if fault["times"] <= 0:
-                    self.faults.remove(fault)
-            if not fault.get("http_status") and not fault.get("body"):
-                return None
-            self.faults_served += 1
-            status = int(fault.get("http_status") or 200)
-            body = fault.get("body")
-            if isinstance(body, dict):
-                return MsspResponse(status, body)
-            code = int(fault.get("business_code") or (CODE_AUTH_FAILED if status == 401 else CODE_INTERNAL))
-            message = str(fault.get("msg") or ("登录态失效" if status == 401 else "服务内部错误"))
-            return MsspResponse(status, {"code": code, "msg": message})
+            if fault.times > 0:
+                fault.times -= 1
+                if fault.times == 0:
+                    self.faults.pop(index)
+            if fault.response is not None:
+                self.faults_served += 1
+            return fault
         return None
+
+    def _count_query(self, operation: str, company_id: str, offset: int | None) -> None:
+        known_company = company_id if company_id in self.fixtures["companies"] else ""
+        scope = (operation, known_company, offset)
+        if scope in self.query_counts or len(self.query_counts) < MAX_QUERY_COUNT_KEYS:
+            self.query_counts[scope] = self.query_counts.get(scope, 0) + 1
+        else:
+            self.query_count_overflow += 1
 
     def _handle_control(
         self, method: str, path: str, headers: Mapping[str, str], body: bytes
@@ -1321,36 +1434,59 @@ class MsspService:
         if method == "GET" and path == "/__fixtures":
             return MsspResponse(200, self.fixture_summary())
         if method == "POST" and path == "/__control/faults":
-            payload = self._json_body(body)
-            if not payload.get("path"):
-                raise MsspBadRequest(CODE_PARAMS_ERR, "fault 需要 path")
-            self.faults.append(dict(payload))
-            return MsspResponse(200, {"ok": True, "faults": self.faults})
+            return self._add_fault(body)
         if method == "POST" and path == "/__control/wecom":
             payload = self._json_body(body)
             self.wecom_write = bool(payload.get("enabled"))
             return MsspResponse(200, {"ok": True, "wecomWrite": self.wecom_write})
         if method == "POST" and path == "/__control/reset":
-            self.request_counts.clear()
-            self.faults.clear()
-            self.faults_served = 0
+            with self._request_lock:
+                self.request_counts.clear()
+                self.query_counts.clear()
+                self.query_count_overflow = 0
+                self.faults.clear()
+                self.faults_served = 0
             self.uploads.clear()
             self.sent.clear()
             self.duplicate_sends = 0
             return MsspResponse(200, {"ok": True})
         return MsspResponse(404, {"code": 4004, "msg": "not found"})
 
+    def _add_fault(self, body: bytes) -> MsspResponse:
+        if len(body) > MAX_FAULT_BYTES:
+            return business_error(CODE_PARAMS_ERR, "fault 响应过大", status=413)
+        try:
+            fault = parse_fault(self._json_body(body), self.failure_scenarios)
+        except MsspBadRequest as exc:
+            return business_error(exc.code, exc.message, status=400)
+        with self._request_lock:
+            if len(self.faults) >= MAX_FAULTS:
+                return business_error(CODE_PARAMS_ERR, "fault 已满", status=409)
+            self.faults.append(fault)
+        return MsspResponse(200, {"ok": True})
+
     def stats(self) -> dict[str, Any]:
+        with self._request_lock:
+            counts = dict(self.request_counts)
+            queries = [
+                {"operation": operation, "company_id": company_id, "offset": offset, "count": count}
+                for (operation, company_id, offset), count in self.query_counts.items()
+            ]
+            overflow = self.query_count_overflow
+            active_faults = len(self.faults)
+            faults_served = self.faults_served
         return {
-            "counts": dict(self.request_counts),
+            "counts": counts,
+            "queries": queries,
+            "queryCountOverflow": overflow,
             "writes": {
                 "uploads": len(self.uploads),
                 "sends": len(self.sent),
                 "duplicates": self.duplicate_sends,
             },
             "sent": list(self.sent.values()),
-            "faults": list(self.faults),
-            "faultsServed": self.faults_served,
+            "activeFaults": active_faults,
+            "faultsServed": faults_served,
             "wecomWrite": self.wecom_write,
         }
 
@@ -1365,7 +1501,11 @@ class MsspService:
                     "entities_mode": (fixture.get("entities") or {}).get("mode", "security"),
                 }
             )
-        return {"report_date": self._report_date, "companies": companies}
+        return {
+            "report_date": self._report_date,
+            "companies": companies,
+            "failure_scenarios": sorted(self.failure_scenarios),
+        }
 
     def _fixed_now(self) -> int:
         return parse_iso(f"{self._report_date}T12:00:00+08:00") or int(time.time())

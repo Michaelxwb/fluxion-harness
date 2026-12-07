@@ -13,6 +13,7 @@ import datetime as dt
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,41 @@ def resolve_company_name(company_id: str) -> str:
         if str(row.get("company_id")) == str(company_id):
             return str(row.get("company_name") or company_id)
     return company_id
+
+
+def resolve_customer_id(value: str) -> str:
+    """Accept a numeric customer ID or resolve a customer name via the directory."""
+    value = str(value).strip()
+    if not value:
+        raise FetchError("缺少客户名称或数字客户 ID", message_key="skill.error.input_invalid")
+    if value.isdigit():
+        return value
+    data = shared.post_json(
+        "company_list", {"keyword": value, "offset": 0, "limit": PAGE_LIMIT}
+    )
+    rows = list((data.get("data") or {}).get("list") or [])
+    exact = [
+        row for row in rows
+        if value in {
+            str(row.get("company_name") or "").strip(),
+            str(row.get("company_simple_name") or "").strip(),
+        }
+    ]
+    candidates = exact or rows
+    if len(candidates) == 1:
+        company_id = str(candidates[0].get("company_id") or "").strip()
+        if company_id:
+            return company_id
+    if not candidates:
+        raise FetchError(f"未找到客户：{value}", message_key="skill.error.input_invalid")
+    names = "、".join(
+        f"{row.get('company_name') or row.get('company_id')}({row.get('company_id')})"
+        for row in candidates[:5]
+    )
+    raise FetchError(
+        f"客户 {value} 匹配到多个候选：{names}，请提供数字客户 ID",
+        message_key="skill.error.input_invalid",
+    )
 
 
 def is_full_asset(company_id: str) -> bool:
@@ -573,6 +609,37 @@ def _event_body(
     }
 
 
+def _checked_event_page(
+    data: dict[str, Any], *, offset: int, expected_total: int | None, seen: set[str],
+) -> tuple[int, list[dict[str, Any]]]:
+    page = data.get("data")
+    if not isinstance(page, dict):
+        raise FetchError("平台事件响应缺少 data 对象", message_key="skill.error.invalid_response")
+    total = page.get("total")
+    rows = page.get("list")
+    if type(total) is not int or total < 0:
+        raise FetchError("平台事件响应缺少有效的 total", message_key="skill.error.invalid_response")
+    if not isinstance(rows, list):
+        raise FetchError("平台事件响应缺少事件列表", message_key="skill.error.invalid_response")
+    if expected_total is not None and total != expected_total:
+        raise FetchError("平台事件总数在分页间不一致", message_key="skill.error.invalid_response")
+    if len(rows) > PAGE_LIMIT:
+        raise FetchError("平台事件单页超过限制", message_key="skill.error.invalid_response")
+    ids = [
+        str(row.get("event_id") or "").strip() if isinstance(row, dict) else ""
+        for row in rows
+    ]
+    if any(not event_id for event_id in ids):
+        raise FetchError("平台事件记录缺少 event_id", message_key="skill.error.invalid_response")
+    if len(set(ids)) != len(ids) or seen.intersection(ids):
+        raise FetchError("平台事件分页出现重复记录", message_key="skill.error.invalid_response")
+    if offset + len(rows) > total:
+        raise FetchError("平台事件分页超出声明总数", message_key="skill.error.invalid_response")
+    if len(rows) < PAGE_LIMIT and offset + len(rows) < total:
+        raise FetchError("平台事件分页提前结束", message_key="skill.error.invalid_response")
+    return total, rows
+
+
 def _fetch_event_pages(
     company_id: str,
     date_str: str,
@@ -581,6 +648,8 @@ def _fetch_event_pages(
     service_status: list[int],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    total: int | None = None
     offset = 0
     for _ in range(MAX_PAGES):
         data = shared.post_json(
@@ -594,12 +663,15 @@ def _fetch_event_pages(
             ),
             company_id=company_id,
         )
-        page = ((data.get("data") or {}).get("list") or [])
+        total, page = _checked_event_page(
+            data, offset=offset, expected_total=total, seen=seen,
+        )
         rows.extend(page)
-        if len(page) < PAGE_LIMIT:
-            break
-        offset += PAGE_LIMIT
-    return rows
+        seen.update(str(row.get("event_id") or "").strip() for row in page)
+        offset += len(page)
+        if offset >= total:
+            return rows
+    raise FetchError("平台事件分页超过上限", message_key="skill.error.invalid_response")
 
 
 def _event_valid(row: dict[str, Any], full_asset: bool) -> bool:
@@ -990,6 +1062,26 @@ def _write_outputs(
     return report_path, attachment_path
 
 
+def event_stats(company_id: str, date_str: str | None = None) -> str:
+    """Compact event count/type answer for ad-hoc questions; fails on fetch errors."""
+    date_str = date_str or yesterday()
+    company_name = resolve_company_name(company_id)
+    full_asset = is_full_asset(company_id)
+    rows = fetch_events(company_id, date_str, full_asset)
+    counts: Counter[str] = Counter()
+    for row in rows:
+        name = str(row.get("manage_sub_type") or row.get("manage_type") or "未分类").strip()
+        counts[name or "未分类"] += 1
+    types = "；".join(f"{name} {count}" for name, count in counts.most_common()) or "无"
+    return "\n".join((
+        "【安全事件统计】",
+        f"客户：{company_name}（{company_id}）",
+        f"日期：{date_str}",
+        f"安全事件总数：{len(rows)}",
+        f"二级类型：{types}",
+    ))
+
+
 def generate(
     company_id: str,
     date_str: str | None = None,
@@ -1002,7 +1094,12 @@ def generate(
     try:
         full_asset = is_full_asset(company_id)
     except FetchError as exc:
-        raise FetchError(f"客户服务项查询失败：{exc}") from exc
+        raise FetchError(
+            f"客户服务项查询失败：{exc}",
+            platform_code=exc.platform_code,
+            platform_message=exc.platform_message,
+            retryable=exc.retryable,
+        ) from exc
     log(f"[客户] {company_name} → {'全资产' if full_asset else '非全资产'}")
 
     missing: list[str] = []
@@ -1144,18 +1241,18 @@ def build_body(
     return "\n".join(parts)
 
 
-def fatal(message: str) -> int:
-    sys.stderr.write(
-        json.dumps(
-            {
-                "error": {
-                    "code": "MSSP_FETCH_FAILED",
-                    "message": message,
-                    "retryable": False,
-                }
-            },
-            ensure_ascii=False,
-        )
-        + "\n"
+def fatal(error: FetchError | str) -> int:
+    envelope = (
+        error.envelope()
+        if isinstance(error, FetchError)
+        else {
+            "error": {
+                "code": "SKILL_EXECUTION_FAILED",
+                "message": str(error),
+                "message_key": "skill.error.fetch_failed",
+                "retryable": False,
+            }
+        }
     )
+    sys.stderr.write(json.dumps(envelope, ensure_ascii=False) + "\n")
     return 2

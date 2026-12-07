@@ -1,7 +1,7 @@
 ---
 {
   "description": "部署单元、边界与容量",
-  "next_rule": 10
+  "next_rule": 13
 }
 ---
 
@@ -28,6 +28,12 @@
 - [RULE-008] 上下文压缩边界统一由 ContextPlan 计算：显式当前 Run 输入/来源/活跃 Skill；pinned 不受压缩；older 可摘要；working 可 tail 压缩；受保护预算按 UTF-8 字节且超限可见。
 
 - [RULE-009] 开发阶段 cutover 是破坏性切换：暂停调度生产/停止 claim/收口 RUNNING/处置 WAITING_* 后删除旧 canonical_event/task_event 或重置开发库；不迁移、不保留 v1 分支；cutover 后只向前修复，回滚需重置开发库。
+
+- [RULE-010] 同一失败签名（tool + error_code + failure_layer）重复达到阈值时，Run 必须停止并保留最后一次失败证据；交替失败同样累计。成功调用/结果不得触发重复收敛，该判定不得依赖具体平台的响应字段。
+
+- [RULE-011] 预算、期限、无进展和正常完成收尾必须包含实际阻塞的直白原因；原始平台报文、完整技术码和诊断只进入运行详情。
+
+- [RULE-012] Skill/平台适配层必须把任意平台错误归一化为 AgentErrorEnvelope（通用 code、安全 message、可选 platform.code/message）；agent-runtime 只展示归一化后的 platform 或 message，不得递归猜测平台响应结构，也不得识别平台/Skill 专属错误码。
 
 ## Conventions
 - **限流与失败收尾**（RULE-004、RULE-005）
@@ -113,3 +119,9 @@
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-005#DELTA-001","op":"add","rule":"RULE-008","payload_sha256":"ba2b1176bfc8cfb66bbede78958b70de3f5042fc5fea6036322ed94fc6472e1a","at":"2026-11-28T01:04:28.947Z"}
 
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-013#DELTA-001","op":"add","rule":"RULE-009","payload_sha256":"be9661699a4605ee8ccd30055ead95110e9d048787992a63a1fb6c6edbdd25dd","at":"2026-11-28T01:04:28.949Z"}
+
+- {"source":"2026-12-07/agent-failure-convergence/agent-failure-convergence.md#TASK-001#DELTA-001","op":"add","rule":"RULE-010","payload_sha256":"8c9d3f88bdf363d661ebcf7cc86166f72794a49801815febb01fd407ead359a8","at":"2026-12-07T06:30:22.298Z"}
+
+- {"source":"2026-12-07/agent-failure-convergence/agent-failure-convergence.md#TASK-002#DELTA-001","op":"add","rule":"RULE-011","payload_sha256":"4866399e90671709f49904afe4ec2563607d352bd52afd320fc496d3e74a81de","at":"2026-12-07T06:30:22.299Z"}
+
+- {"source":"2026-12-07/agent-failure-convergence/agent-failure-convergence.md#TASK-002#DELTA-003","op":"add","rule":"RULE-012","payload_sha256":"8200390e1fa5fc71a40c3f2514e0df6a3b9a5337a0b39b4495b4bd230284f7ad","at":"2026-12-07T06:30:22.299Z"}

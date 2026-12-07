@@ -19,7 +19,7 @@ from muad_logging.redaction import redact_value
 from pydantic import JsonValue, TypeAdapter
 
 from ..hooks.pipeline import HookEvent, HookPipeline
-from .identity import PreparedCall, ToolCall
+from .identity import PreparedCall, ReadOperation, ToolCall
 from .outcome import (
     ExecutionOutcome,
     RetryDisposition,
@@ -97,6 +97,7 @@ class PreparedToolCall:
     arguments: dict[str, JsonValue]
     args_hash: str
     model_name: str = ""
+    read_operation: ReadOperation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +180,7 @@ def build_prepared_call(
         prepared.tool_name, prepared.arguments
     )
     effect = definition.effect
+    read = prepared.read_operation
     if source == "MCP" and definition.retry_safety is not ToolRetrySafety.READ_ONLY:
         effect = ToolEffect.EXTERNAL
     targets = (
@@ -203,6 +205,7 @@ def build_prepared_call(
             name=prepared.tool_name,
             model_name=prepared.model_name or prepared.tool_name,
             arguments=prepared.arguments,
+            read_operation=read,
         ),
         args_hash=prepared.args_hash,
         args_preview=_bounded_args_preview(prepared.arguments),
@@ -211,10 +214,13 @@ def build_prepared_call(
         skill_key=skill_key,
         tool_name=tool_name,
         execution_mode=definition.execution_mode,
-        retry_safety=definition.retry_safety,
-        effect=effect.value,
-        write_targets=frozenset(target for target in targets if isinstance(target, str) and target),
-        write_operation_key=operation_key if isinstance(operation_key, str) and operation_key else None,
+        retry_safety=ToolRetrySafety.READ_ONLY if read is not None else definition.retry_safety,
+        effect=ToolEffect.READ.value if read is not None else effect.value,
+        write_targets=frozenset(target for target in targets if isinstance(target, str) and target)
+        if read is None else frozenset(),
+        write_operation_key=operation_key if read is None and isinstance(operation_key, str) and operation_key
+        else None,
+        read_operation=read,
     )
 
 
@@ -310,6 +316,9 @@ class ToolExecutionPipeline:
             if self._audit is not None:
                 self._audit.prepare(prepared)
             jsonschema.validate(instance=prepared.arguments, schema=definition.input_schema)
+            if definition.read_operation is not None:
+                read_operation = await definition.read_operation(prepared.arguments)
+                prepared = replace(prepared, read_operation=read_operation)
             execution = gate(prepared, definition) if gate is not None else None
             if execution is None:
                 execution, audit = await self._blocked(prepared, definition)
@@ -539,6 +548,7 @@ class ToolExecutionPipeline:
             name=prepared.tool_name,
             model_name=prepared.model_name or prepared.tool_name,
             arguments=prepared.arguments,
+            read_operation=prepared.read_operation,
         )
 
     def _failure(

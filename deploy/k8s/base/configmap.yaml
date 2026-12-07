@@ -25,6 +25,7 @@ data:
   SANDBOX_MODE: bwrap
   SKILL_CACHE_ROOT: /var/cache/muad/skills
   API_MESSAGES_FILE: /app/config/api-messages.yaml
+  AGENT_MESSAGES_FILE: /app/config/agent-messages.yaml
   # 服务间接线：**必须显式给**。缺了应用会回落到 `SharedSettings` 的 `http://127.0.0.1:8000`
   # 这类本机默认值，而 Pod 里的 127.0.0.1 是它自己 ⇒ 集群内必然连不上对端。
   # 名字即 Service 名（见各 *-platform.yaml / agent-*.yaml 的 Service）。

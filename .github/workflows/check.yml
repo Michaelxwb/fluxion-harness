@@ -41,6 +41,7 @@ jobs:
       - run: uv run make compile
       - run: uv run make i18n-check
       - run: uv run make error-message-check
+      - run: uv run make agent-message-check
       - run: uv run make lint
       - run: uv run make typecheck
 

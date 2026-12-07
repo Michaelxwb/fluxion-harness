@@ -95,6 +95,8 @@ class PreparedCallEvent(_ToolEventModel):
     effect: str = "EXTERNAL"
     write_targets: tuple[str, ...] = ()
     write_operation_key: str | None = None
+    read_scope: str | None = None
+    read_parameters_hash: str | None = None
 
 
 class ToolCompletedEvent(_ToolEventModel):
@@ -109,6 +111,7 @@ class ToolCompletedEvent(_ToolEventModel):
     follow_ups: list[ToolEventFollowUp] = Field(default_factory=list)
     handler_entered: bool | None = None
     attempt: str | None = None
+    read_scope: str | None = None
 
 
 __all__ = [

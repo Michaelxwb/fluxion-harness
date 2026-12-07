@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
-from muad_agent_core.context.compactor import LayerOutcome
+from muad_agent_core.context.compactor import LayerOutcome, estimate_messages_tokens
 from muad_agent_core.context.layers import SummaryAttempt, SummaryCache, compact_plan_layered
 from muad_agent_core.context.plan import ContextPlan
 from muad_agent_core.context.summary import SummaryFields, try_parse_summary
@@ -147,6 +147,11 @@ class RuntimeContextCompactor:
                 summary_cache=self._summary_cache,
                 budget_ratio=budget_ratio,
             )
+            body = compacted.all_messages()[len(compacted.prefix):]
+            budget = max(1, int(self._settings.history_budget_tokens * budget_ratio))
+            if estimate_messages_tokens(body) > budget:
+                record_outcome(CONTEXT_COMPACTION_METRIC, "OVER_BUDGET", {"layer": "budget"})
+                logger.warning("context_protected_budget_exceeded", extra={"run_id": str(self._run_id)})
             for layer in layers:
                 if layer.fired:
                     record_outcome(CONTEXT_COMPACTION_METRIC, "FIRED", {"layer": layer.layer})

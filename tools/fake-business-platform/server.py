@@ -72,6 +72,8 @@ SENSITIVE_HEADER_NAMES = frozenset({
     "set-cookie",
     "x-api-key",
     "x-auth-token",
+    "x-csrftoken",
+    "x-csrf-token",
 })
 
 MCP_TOOLS: tuple[dict[str, Any], ...] = (
@@ -166,8 +168,8 @@ class FakeBusinessPlatform(ThreadingHTTPServer):
         # validates the header against this set; business calls validate the
         # cookie/header pair on the session.
         self.csrf_tokens: set[str] = set()
-        # token -> (expires_at, username)
-        self.sessions: dict[str, tuple[float, str]] = {}
+        # token -> (expires_at, username, csrf)
+        self.sessions: dict[str, tuple[float, str, str]] = {}
         # Streamable HTTP MCP state (independent of the platform mode).
         self.mcp_path: str = args.mcp_path
         self.mcp_auth: str = args.mcp_auth
@@ -186,6 +188,7 @@ class FakeBusinessPlatform(ThreadingHTTPServer):
             csrf_token=args.mssp_csrf_token,
             default_company=args.mssp_default_company,
             wecom_write=args.enable_wecom_write,
+            query_acceptance=args.mssp_query_acceptance,
         )
 
 
@@ -238,7 +241,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         token = secrets.token_urlsafe(24)
         expires_at = time.time() + self.server.session_ttl
-        self.server.sessions[token] = (expires_at, username)
+        self.server.sessions[token] = (expires_at, username, "")
         self._send_json(
             200,
             {
@@ -263,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
             self._mssp_request("GET")
             return
         if path == "/__stats":
-            if self.server.platform == "mssw":
+            if self.server.platform == "mssw" and not self.server.mssp.query_acceptance:
                 self._mssw_get(path)
             else:
                 self._mssp_request("GET")
@@ -398,11 +401,28 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = raw
         headers = {key.lower(): value for key, value in self.headers.items()}
-        assert self.server.mssp is not None
+        session_error = None
+        if self.server.mssp.query_acceptance and not parsed.path.startswith("/__"):
+            session_error = self._mssp_session_error()
         response = self.server.mssp.handle(
-            method, parsed.path, parsed.query, headers, body
+            method, parsed.path, parsed.query, headers, body, session_error=session_error
         )
-        self._send_json(response.status, response.payload, list(response.headers))
+        if response.text is not None:
+            self._send_raw(response.status, response.text, response.content_type)
+        else:
+            self._send_json(response.status, response.payload, list(response.headers))
+
+    def _mssp_session_error(self) -> mssp_platform.MsspResponse | None:
+        identity = self._session_identity()
+        if identity is None:
+            return mssp_platform.business_error(CODE_AUTH_FAILED, "登录态失效", status=401)
+        expected = self.server.sessions[identity[0]][2]
+        provided = self.headers.get("X-CSRFToken") or self.headers.get("X-CSRF-Token", "")
+        if not expected or not constant_time_equals(provided, expected) or not constant_time_equals(
+            self._cookie_value("csrf_token"), expected
+        ):
+            return mssp_platform.business_error(mssp_platform.CODE_ILLEGAL_OPERATION, "非法操作", status=403)
+        return None
 
     # ------------------------------------------------------------------ #
     # MSSW mode
@@ -425,10 +445,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         token = secrets.token_urlsafe(24)
         expires_at = time.time() + self.server.session_ttl
-        self.server.sessions[token] = (expires_at, "demo")
         if not csrf:
             csrf = secrets.token_urlsafe(16)
             self.server.csrf_tokens.add(csrf)
+        self.server.sessions[token] = (expires_at, "demo", csrf)
         headers = [
             ("Set-Cookie", self._session_cookie(token)),
             ("Set-Cookie", self._csrf_cookie(csrf)),
@@ -635,13 +655,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _send_html(self, status: int, body: str) -> None:
+    def _send_raw(self, status: int, body: str, content_type: str) -> None:
         encoded = body.encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+    def _send_html(self, status: int, body: str) -> None:
+        self._send_raw(status, body, "text/html; charset=utf-8")
 
 
 class UnknownMcpToolError(Exception):
@@ -748,9 +771,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--mssp-host-header", default=mssp_platform.DEFAULT_HOST_HEADER)
     parser.add_argument("--mssp-csrf-token", default=mssp_platform.FIXED_CSRF_TOKEN)
+    parser.add_argument("--mssp-query-acceptance", action="store_true")
     parser.add_argument(
         "--mssp-fixtures",
-        default=str(mssp_platform.FIXTURES_PATH),
         help="Deterministic MSSP fixture JSON",
     )
     parser.add_argument("--mssp-default-company", default=mssp_platform.DEFAULT_COMPANY_ID)
@@ -804,6 +827,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     args.mcp_headers = parse_header_options(args.mcp_header, parser)
     validate_mcp_options(args, parser)
+    if args.mssp_query_acceptance and (args.platform != "mssw" or args.no_csrf):
+        parser.error("--mssp-query-acceptance requires mssw mode with CSRF enabled")
+    if args.mssp_fixtures is None:
+        args.mssp_fixtures = str(
+            mssp_platform.QUERY_FIXTURES_PATH if args.mssp_query_acceptance else mssp_platform.FIXTURES_PATH
+        )
     return args
 
 
@@ -825,9 +854,9 @@ def main() -> int:
         "mcpTools": [str(tool["name"]) for tool in MCP_TOOLS],
     }
     if args.platform == "mssw":
+        if not args.mssp_query_acceptance:
+            ready.update({"ak": args.ak, "sk": args.sk})
         ready.update({
-            "ak": args.ak,
-            "sk": args.sk,
             "csrfEnabled": not args.no_csrf,
             "sessionEndpoint": MSSW_LOGIN_PATH,
             "healthEndpoint": MSSW_HEALTH_PATH,
@@ -836,13 +865,14 @@ def main() -> int:
     ready["mssp"] = {
         "hostHeader": args.mssp_host_header,
         "csrfHeader": "X-CSRFToken",
-        "csrfToken": args.mssp_csrf_token,
         "companyHeader": "X-MSSW-Company-Id",
         "fixtures": args.mssp_fixtures,
         "companies": server.mssp.fixture_summary()["companies"],
         "wecomWrite": args.enable_wecom_write,
         "endpoints": dict(mssp_platform.ENDPOINTS),
     }
+    if not args.mssp_query_acceptance:
+        ready["mssp"]["csrfToken"] = args.mssp_csrf_token
     print(json.dumps(ready), flush=True)
     try:
         server.serve_forever()

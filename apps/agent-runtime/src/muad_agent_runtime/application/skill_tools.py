@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import json
 import mimetypes
 import uuid
@@ -109,9 +110,9 @@ READ_SKILL_RESOURCE_TOOL = "read_skill_resource"
 EXECUTE_SKILL_TOOL = "execute_skill"
 SEARCH_SKILLS_TOOL = "search_skills"
 EXECUTE_TOOL = "execute"
-LOAD_SKILL_DESCRIPTION = "Load a skill's manifest and full SKILL.md instructions by skill key."
+LOAD_SKILL_DESCRIPTION = "Load a skill manifest and its SKILL.md instructions with a reference if shortened."
 READ_SKILL_RESOURCE_TOOL_DESCRIPTION = (
-    "Read a file shipped inside a skill package (references/assets) by skill key and path."
+    "Read a file in a skill package by key and path. Continue a truncated result using next_offset_bytes."
 )
 # 工具描述写清何时用；省略 query 列出全部（2026-11-21：空 query 曾把 Run 首轮判死）。
 SEARCH_SKILLS_DESCRIPTION = (
@@ -122,6 +123,7 @@ SEARCH_SKILLS_DESCRIPTION = (
 )
 
 MAX_RESOURCE_BYTES = 256 * 1024
+MAX_INLINE_SKILL_BYTES = 32 * 1024
 SKILL_RESOURCE_NOT_FOUND = "SKILL_RESOURCE_NOT_FOUND"
 SKILL_EXECUTION_FAILED = "SKILL_EXECUTION_FAILED"
 BACKGROUND_SUBMIT_FAILED = "BACKGROUND_SUBMIT_FAILED"
@@ -484,18 +486,27 @@ class SkillToolSet:
         parts = [descriptions[target] for target in targets]
         if "draft" in targets and "workspace" in targets:
             parts.append("Test draft code with target=draft. Do not write under skill-drafts/ in workspace.")
+        parts.append(
+            "Tool output may report a failure even when the command exits successfully. "
+            "When an output reports an error or permission denial, tell the user what failed "
+            "and the next step; do not repeat the same call."
+        )
         parts.append("Platform access is fail-closed. Do not output credentials.")
         return " ".join(parts)
 
     async def load_skill(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         skill = self._require_skill(arguments)
         package = await self._package(skill)
-        return ToolResult(
-            json.dumps(
-                {"manifest": _manifest_payload(package), "instructions": package.instructions},
-                ensure_ascii=False,
-            )
-        )
+        raw = package.instructions.encode("utf-8")
+        data: dict[str, object] = {
+            "manifest": _manifest_payload(package),
+            "instructions": raw[:MAX_INLINE_SKILL_BYTES].decode("utf-8", errors="ignore"),
+        }
+        if len(raw) > MAX_INLINE_SKILL_BYTES:
+            data["instructions_ref"] = {"skill_key": skill.key, "path": "SKILL.md"}
+            data["instructions_truncated"] = True
+            logger.info("skill_instructions_truncated", extra={"skill_key": skill.key, "bytes": len(raw)})
+        return ToolResult(json.dumps(data, ensure_ascii=False))
 
     async def read_skill_resource(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -504,15 +515,25 @@ class SkillToolSet:
         relative = _require_string(arguments, "path")
         package = await self._package(skill)
         target = _resolve_resource(package.root, relative)
+        offset = arguments.get("offset_bytes", 0)
         try:
             with target.open("rb") as stream:
-                data = stream.read(MAX_RESOURCE_BYTES)
+                if type(offset) is not int or not 0 <= offset <= target.stat().st_size:
+                    raise SkillToolError("COMMON_VALIDATION_ERROR", "offset_bytes is outside the resource.")
+                stream.seek(offset)
+                data = stream.read(MAX_RESOURCE_BYTES + 1)
         except OSError as exc:
             raise SkillToolError(
                 SKILL_RESOURCE_NOT_FOUND, f"resource is not readable: {relative}"
             ) from exc
-        content = data.decode("utf-8", errors="replace")
-        return ToolResult(json.dumps({"path": relative, "content": content}, ensure_ascii=False))
+        truncated = len(data) > MAX_RESOURCE_BYTES
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        content = decoder.decode(data[:MAX_RESOURCE_BYTES], final=not truncated)
+        result: dict[str, object] = {"path": relative, "content": content}
+        if truncated:
+            result["next_offset_bytes"] = offset + MAX_RESOURCE_BYTES - len(decoder.getstate()[0])
+            result["truncated"] = True
+        return ToolResult(json.dumps(result, ensure_ascii=False))
 
     async def execute_skill(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -603,7 +624,7 @@ class SkillToolSet:
                     cwd=cwd.strip(),
                     timeout_sec=timeout_sec,
                     run_id=context.run_id,
-                    platform_context=self._platform_context,
+                    platform_context=self._workspace_session_context(),
                 )
             )
         except SandboxError as exc:
@@ -616,13 +637,18 @@ class SkillToolSet:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
         return _workspace_result(result)
 
+    def _workspace_session_context(self) -> SkillPlatformContext | None:
+        if self._platform_context is None:
+            return None
+        return self._platform_context
+
     async def _workspace_shell_with_platforms(
         self, arguments: Mapping[str, Any], *, call_id: str
     ) -> ToolResult:
         """Run a command in the same workspace with explicitly selected platform sessions."""
         runner = self._workspace_shell
         context = self._workspace_shell_context
-        platform = self._platform_context
+        platform = self._workspace_session_context()
         if runner is None or context is None or platform is None:
             raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
         try:
@@ -795,7 +821,10 @@ class SkillToolSet:
                 name=READ_SKILL_RESOURCE_TOOL,
                 description=READ_SKILL_RESOURCE_TOOL_DESCRIPTION,
                 input_schema=_input_schema(
-                    {"skill_key": _STRING_SCHEMA, "path": _STRING_SCHEMA},
+                    {
+                        "skill_key": _STRING_SCHEMA, "path": _STRING_SCHEMA,
+                        "offset_bytes": {"type": "integer", "minimum": 0},
+                    },
                     ("skill_key", "path"),
                 ),
                 effect=ToolEffect.READ,

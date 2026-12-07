@@ -1,0 +1,593 @@
+version: 1
+messages:
+  # Finalization: structure and generic fallbacks. Platform code/message is data,
+  # never a key here.
+  finalization.run_incomplete:
+    zh-CN: "执行未完成。"
+    en-US: "The run did not complete."
+  finalization.cause_label:
+    zh-CN: "原因："
+    en-US: "Cause: "
+  finalization.verify_previous:
+    zh-CN: "请先核对上一次操作的结果。"
+    en-US: "Verify the previous operation first."
+  finalization.impact_label:
+    zh-CN: "影响："
+    en-US: "Impact: "
+  finalization.next_step_label:
+    zh-CN: "下一步："
+    en-US: "Next step: "
+  finalization.platform_response_label:
+    zh-CN: "平台返回："
+    en-US: "Platform response: "
+  finalization.note_label:
+    zh-CN: "说明："
+    en-US: "Note: "
+  finalization.additional_note_label:
+    zh-CN: "补充说明："
+    en-US: "Additional note: "
+  finalization.cancelled_title:
+    zh-CN: "执行已被用户停止。"
+    en-US: "The run was stopped by the user."
+  finalization.cancelled_body:
+    zh-CN: "没有生成最终结论；停止前已完成的工具结果仍可在运行记录中查看。"
+    en-US: "No final conclusion was produced; completed tool results remain available in the run record."
+  finalization.technical.header:
+    zh-CN: "技术信息（提供给开发排查）："
+    en-US: "Technical details (for support):"
+  finalization.technical.run_id:
+    zh-CN: "- Run ID：{id}"
+    en-US: "- Run ID: {id}"
+  finalization.platform_code_message:
+    zh-CN: "code={code}，{message}"
+    en-US: "code={code}, {message}"
+  finalization.platform_code_only:
+    zh-CN: "code={code}"
+    en-US: "code={code}"
+  finalization.blocked_label:
+    zh-CN: "阻塞："
+    en-US: "Blocked: "
+  finalization.turn_budget.title:
+    zh-CN: "本轮执行达到最大轮次上限，已停止。"
+    en-US: "The run reached its turn limit and stopped."
+  finalization.turn_budget.next:
+    zh-CN: "请拆分任务或减少排查轮次后重试；已完成的结果保留在会话中，可回复“继续”接着执行。"
+    en-US: "Split the task or reduce diagnosis turns, then retry; completed results remain in the conversation, or reply \"continue\" to resume."
+  finalization.tool_budget.title:
+    zh-CN: "本轮执行达到工具调用上限，已停止。"
+    en-US: "The run reached its tool-call limit and stopped."
+  finalization.tool_budget.next:
+    zh-CN: "请缩小任务后重试；已完成的工具结果保留在会话中，可回复“继续”接着执行。"
+    en-US: "Narrow the task, then retry; completed tool results remain in the conversation, or reply \"continue\" to resume."
+  finalization.deadline.title:
+    zh-CN: "本轮执行超过期限，已停止。"
+    en-US: "The run exceeded its deadline and stopped."
+  finalization.deadline.next:
+    zh-CN: "请缩小范围或延长期限后重试。"
+    en-US: "Narrow the task or extend the deadline, then retry."
+  finalization.no_primary.title:
+    zh-CN: "执行未能继续，具体原因尚无法确认。"
+    en-US: "The run could not continue, and the specific cause is not confirmed."
+  finalization.generic_error:
+    zh-CN: "执行过程中发生错误，已停止。"
+    en-US: "The run stopped after an error."
+  finalization.generic_error_next:
+    zh-CN: "请根据技术信息修正后重试；若持续失败，请联系管理员。"
+    en-US: "Fix the cause using the technical details; if it persists, contact an administrator."
+  finalization.generic_next_step:
+    zh-CN: "请根据返回的信息处理；若持续失败，请联系管理员查看运行记录。"
+    en-US: "Use the returned information to resolve the issue; if it persists, ask an administrator to check the run record."
+  finalization.repeated_failure:
+    zh-CN: "说明：同类失败已出现 {count} 次，请补充更明确的参数或调整操作后重试。"
+    en-US: "Note: the same failure occurred {count} times; provide clearer parameters or adjust the operation and retry."
+  finalization.impact_unverified_write:
+    zh-CN: "上一次操作是否已经生效尚未确认，请先核对结果。"
+    en-US: "Whether the earlier operation took effect is not confirmed; verify it first."
+  finalization.preflight_failed:
+    zh-CN: "本次草稿未通过预检。"
+    en-US: "This draft did not pass preflight."
+  finalization.technical.termination:
+    zh-CN: "- 终止原因：{reason}（{code}）"
+    en-US: "- Termination reason: {reason} ({code})"
+  finalization.technical.trigger_call:
+    zh-CN: "- 触发调用：{id}"
+    en-US: "- Trigger call: {id}"
+  finalization.technical.source_call:
+    zh-CN: "- 来源调用：{id}"
+    en-US: "- Source call: {id}"
+  finalization.technical.error_code:
+    zh-CN: "- 错误码：{code}"
+    en-US: "- Error code: {code}"
+  finalization.technical.tool:
+    zh-CN: "- 工具：{tool}"
+    en-US: "- Tool: {tool}"
+  finalization.technical.exit_code:
+    zh-CN: "- 退出码：{code}"
+    en-US: "- Exit code: {code}"
+  finalization.technical.replayable:
+    zh-CN: "- 原调用可重放：{value}"
+    en-US: "- Original call replayable: {value}"
+  finalization.technical.retry_disposition:
+    zh-CN: "- 重试处置：{value}"
+    en-US: "- Retry disposition: {value}"
+  finalization.technical.agent_disposition:
+    zh-CN: "- Agent 处置：{value}"
+    en-US: "- Agent disposition: {value}"
+  finalization.technical.action_owner:
+    zh-CN: "- 修复责任方：{value}"
+    en-US: "- Action owner: {value}"
+  finalization.technical.message_source:
+    zh-CN: "- 消息来源：{value}"
+    en-US: "- Message source: {value}"
+  finalization.technical.gate_reason:
+    zh-CN: "- 门禁原因：{value}"
+    en-US: "- Gate reason: {value}"
+  finalization.technical.protection:
+    zh-CN: "- 保护动作：{value}"
+    en-US: "- Protection: {value}"
+  finalization.technical.pending_calls:
+    zh-CN: "- 未执行调用：{count} 个（{names}）"
+    en-US: "- Calls not executed: {count} ({names})"
+  finalization.list_separator:
+    zh-CN: "、"
+    en-US: ", "
+  finalization.detail.field:
+    zh-CN: "- 字段："
+    en-US: "- Field: "
+  finalization.detail.fields:
+    zh-CN: "- 字段："
+    en-US: "- Fields: "
+  finalization.detail.reason:
+    zh-CN: "- 原因："
+    en-US: "- Reason: "
+  finalization.detail.repair:
+    zh-CN: "- 修复动作："
+    en-US: "- Repair: "
+  finalization.detail.allowed_values:
+    zh-CN: "- 可选值："
+    en-US: "- Allowed values: "
+  finalization.detail.entry:
+    zh-CN: "- 入口："
+    en-US: "- Entry: "
+  finalization.message.platform:
+    zh-CN: "- 平台返回："
+    en-US: "- Platform response: "
+  finalization.message.local:
+    zh-CN: "- 工具描述："
+    en-US: "- Tool description: "
+  finalization.message.catalog:
+    zh-CN: "- 诊断摘要："
+    en-US: "- Diagnostic summary: "
+  finalization.message.evidence:
+    zh-CN: "- 证据摘要："
+    en-US: "- Evidence summary: "
+  finalization.boolean.yes:
+    zh-CN: "是"
+    en-US: "yes"
+  finalization.boolean.no:
+    zh-CN: "否"
+    en-US: "no"
+  finalization.boolean.unknown:
+    zh-CN: "未知"
+    en-US: "unknown"
+  finalization.gate.retry_guarded:
+    zh-CN: "已阻止未核对的原样重试"
+    en-US: "guarded retry blocked"
+  finalization.gate.unverified_write:
+    zh-CN: "已阻止未核对写入的其他操作"
+    en-US: "other operations blocked until the write is verified"
+  finalization.gate.blocked_attempt:
+    zh-CN: "已阻止已失败的相同尝试"
+    en-US: "blocked the failed attempt"
+  finalization.gate.unsafe:
+    zh-CN: "已阻止不安全的继续执行"
+    en-US: "unsafe continuation blocked"
+  finalization.gate.suffix:
+    zh-CN: "（{value}）"
+    en-US: " ({value})"
+  finalization.usage:
+    zh-CN: "用量：轮次 {turns}，工具 {tools}，耗时 {elapsed}"
+    en-US: "Usage: turns {turns}, tools {tools}, elapsed {elapsed}"
+  finalization.evidence.header:
+    zh-CN: "证据状态：{status}"
+    en-US: "Evidence: {status}"
+  finalization.evidence.confirmed_failure:
+    zh-CN: "已确认失败"
+    en-US: "failure confirmed"
+  finalization.evidence.confirmed_none:
+    zh-CN: "已确认无业务失败"
+    en-US: "no business failure confirmed"
+  finalization.evidence.not_observed:
+    zh-CN: "未观察到业务执行结果"
+    en-US: "no business execution observed"
+  finalization.evidence.unknown:
+    zh-CN: "无法确认业务结果"
+    en-US: "business result unknown"
+  finalization.evidence.truncated:
+    zh-CN: "；输出被截断，证据可能不完整"
+    en-US: "; output was truncated, evidence may be incomplete"
+  finalization.completion.unknown_with_results:
+    zh-CN: "完成情况：已取得 {count} 个工具结果，但未形成最终结论。"
+    en-US: "Completion: {count} tool result(s) were obtained, but no final conclusion was formed."
+  finalization.completion.unknown:
+    zh-CN: "完成情况：无法确认（没有交付物或输出契约可核对）。"
+    en-US: "Completion: unknown (no deliverable or output contract to verify)."
+  finalization.completion.verified:
+    zh-CN: "完成情况：输出契约已通过。"
+    en-US: "Completion: output contract verified."
+  finalization.completion.failed:
+    zh-CN: "完成情况：输出契约未通过。"
+    en-US: "Completion: output contract failed."
+
+  agent.generic_error:
+    zh-CN: "消息暂不可用。"
+    en-US: "The message is unavailable."
+  skill.error.fetch_failed:
+    zh-CN: "平台取数失败。"
+    en-US: "The platform data fetch failed."
+  skill.error.missing_code:
+    zh-CN: "平台响应缺少业务码。"
+    en-US: "The platform response is missing its business code."
+  skill.error.invalid_response:
+    zh-CN: "平台返回了无法识别的响应。"
+    en-US: "The platform returned an unrecognized response."
+  skill.error.network:
+    zh-CN: "网络请求失败。"
+    en-US: "The network request failed."
+  skill.error.input_invalid:
+    zh-CN: "客户或日期参数不正确。"
+    en-US: "The customer or date parameter is invalid."
+
+  # Failure hints. Keys mirror the failure code family, so adding a new code only
+  # adds an entry here; no agent-code branch is needed.
+  failure.COMMON_VALIDATION_ERROR.title:
+    zh-CN: "请求信息不完整或格式不正确。"
+    en-US: "The request is incomplete or malformed."
+  failure.COMMON_VALIDATION_ERROR.next:
+    zh-CN: "请补充或修正后重试。"
+    en-US: "Complete or correct it, then retry."
+  failure.SKILL_RESOURCE_NOT_FOUND.title:
+    zh-CN: "Skill 资源文件不存在或不可读。"
+    en-US: "A skill resource file is missing or unreadable."
+  failure.SKILL_RESOURCE_NOT_FOUND.next:
+    zh-CN: "请检查 Skill 包中的文件路径，或让维护者修复后重试。"
+    en-US: "Check the resource path in the skill package or ask its maintainer to fix it."
+  failure.FORBIDDEN.title:
+    zh-CN: "当前账号无权执行该操作。"
+    en-US: "The current account does not have permission to perform this action."
+  failure.FORBIDDEN.next:
+    zh-CN: "请联系管理员确认权限。"
+    en-US: "Ask an administrator to check the permissions."
+  failure.COMMON_NOT_FOUND.title:
+    zh-CN: "目标不存在或当前不可见。"
+    en-US: "The target does not exist or is not visible."
+  failure.COMMON_NOT_FOUND.next:
+    zh-CN: "请确认目标后重试。"
+    en-US: "Check the target, then retry."
+  failure.COMMON_CONFLICT.title:
+    zh-CN: "目标状态已经变化。"
+    en-US: "The target state has changed."
+  failure.COMMON_CONFLICT.next:
+    zh-CN: "请刷新后重试。"
+    en-US: "Refresh, then retry."
+  failure.COMMON_INTERNAL_ERROR.title:
+    zh-CN: "系统内部错误。"
+    en-US: "Internal system error."
+  failure.COMMON_INTERNAL_ERROR.next:
+    zh-CN: "请稍后重试；若持续失败，请联系管理员。"
+    en-US: "Retry later; if it persists, contact an administrator."
+  failure.PLATFORM_AUTH_REJECTED.title:
+    zh-CN: "平台登录失败，通常是凭据失效、签名不正确或账号无权限。"
+    en-US: "Platform sign-in failed, usually because the credential is invalid, the signature is incorrect, or the account lacks permission."
+  failure.PLATFORM_AUTH_REJECTED.next:
+    zh-CN: "请联系管理员检查该平台凭据后重试。"
+    en-US: "Ask an administrator to check the platform credential, then retry."
+  failure.PLATFORM_ADAPTER_NOT_FOUND.title:
+    zh-CN: "平台适配器不存在或未启用。"
+    en-US: "The platform adapter is missing or disabled."
+  failure.PLATFORM_ADAPTER_NOT_FOUND.next:
+    zh-CN: "请联系管理员检查平台接入配置。"
+    en-US: "Ask an administrator to check the platform integration."
+  failure.PLATFORM_SESSION_REQUIRED.title:
+    zh-CN: "平台登录态缺失，当前无法访问该平台。"
+    en-US: "The platform session is missing, so the platform cannot be accessed."
+  failure.PLATFORM_SESSION_REQUIRED.next:
+    zh-CN: "请先完成平台登录或授权后重试。"
+    en-US: "Sign in or authorize the platform, then retry."
+  failure.CREDENTIAL_MISSING.title:
+    zh-CN: "平台凭据未配置。"
+    en-US: "The platform credential is not configured."
+  failure.CREDENTIAL_MISSING.next:
+    zh-CN: "请联系管理员在项目平台补充凭据。"
+    en-US: "Ask an administrator to add the platform credential."
+  failure.PLATFORM_SETTINGS_UNAVAILABLE.title:
+    zh-CN: "平台设置暂时不可读。"
+    en-US: "Platform settings are temporarily unavailable."
+  failure.PLATFORM_SETTINGS_UNAVAILABLE.next:
+    zh-CN: "请稍后重试；若持续失败，请联系管理员。"
+    en-US: "Retry later; if it persists, contact an administrator."
+  failure.PLATFORM_BUSINESS_ERROR.title:
+    zh-CN: "平台返回业务错误。"
+    en-US: "The platform returned a business error."
+  failure.PLATFORM_BUSINESS_ERROR.next:
+    zh-CN: "请核对业务参数或平台返回的业务码后重试。"
+    en-US: "Check the business arguments or the platform business code, then retry."
+  failure.CONTROL_OR_CREDENTIAL.title:
+    zh-CN: "平台控制面或凭据校验拒绝了本次请求。"
+    en-US: "The platform control plane or credential check rejected the request."
+  failure.CONTROL_OR_CREDENTIAL.next:
+    zh-CN: "请联系管理员核对平台配置与凭据。"
+    en-US: "Ask an administrator to check the platform configuration and credential."
+  failure.SKILL_NOT_EFFECTIVE.title:
+    zh-CN: "所需技能在本次运行中不可用，可能已停用、未绑定或未授权。"
+    en-US: "The required skill is unavailable. It may be disabled, unbound, or unauthorized."
+  failure.SKILL_NOT_EFFECTIVE.next:
+    zh-CN: "请联系管理员检查技能状态、绑定和授权。"
+    en-US: "Ask an administrator to check the skill status, bindings, and access."
+  failure.MODEL.title:
+    zh-CN: "模型服务不可用或调用失败。"
+    en-US: "The model service is unavailable or the call failed."
+  failure.MODEL.next:
+    zh-CN: "请稍后重试；若持续失败，请联系管理员检查模型配置。"
+    en-US: "Retry later; if it persists, ask an administrator to check the model configuration."
+  failure.EXECUTION_ENVIRONMENT.title:
+    zh-CN: "执行环境不可用、超时或超出限制。"
+    en-US: "The execution environment is unavailable, timed out, or exceeded a limit."
+  failure.EXECUTION_ENVIRONMENT.next:
+    zh-CN: "请缩小任务范围或稍后重试。"
+    en-US: "Narrow the task or retry later."
+  failure.SKILL_EXECUTION_FAILED.title:
+    zh-CN: "技能执行失败。"
+    en-US: "The skill execution failed."
+  failure.SKILL_EXECUTION_FAILED.next:
+    zh-CN: "请根据返回的信息处理；若持续失败，请联系管理员查看运行记录。"
+    en-US: "Use the returned information to resolve the issue; if it persists, ask an administrator to check the run record."
+  failure.TOOL.title:
+    zh-CN: "工具执行失败。"
+    en-US: "A tool failed."
+  failure.TOOL_NAMED.title:
+    zh-CN: "工具 {tool} 执行失败。"
+    en-US: "Tool {tool} failed."
+  failure.TOOL.next:
+    zh-CN: "请根据技术信息修正输入；若持续失败，请把技术信息提供给管理员。"
+    en-US: "Fix the input using the technical details; if it persists, provide them to an administrator."
+  failure.RUN_BUDGET_EXCEEDED.title:
+    zh-CN: "本轮执行达到轮次或工具调用上限，已停止。"
+    en-US: "The run reached its turn or tool-call limit and stopped."
+  failure.RUN_BUDGET_EXCEEDED.next:
+    zh-CN: "请拆分任务或减少排查轮次后重试。"
+    en-US: "Split the task or reduce diagnosis turns, then retry."
+  failure.RUN_DEADLINE_EXCEEDED.title:
+    zh-CN: "本轮执行超过期限，已停止。"
+    en-US: "The run exceeded its deadline and stopped."
+  failure.RUN_DEADLINE_EXCEEDED.next:
+    zh-CN: "请缩小范围或延长期限后重试。"
+    en-US: "Narrow the task or extend the deadline, then retry."
+  failure.RUN_EVENT_PERSISTENCE_FAILED.title:
+    zh-CN: "无法保存本轮执行记录，已停止。"
+    en-US: "The run stopped because its execution record could not be saved."
+  failure.RUN_EVENT_PERSISTENCE_FAILED.next:
+    zh-CN: "请稍后重试；如涉及写入，请先核对是否已生效。"
+    en-US: "Retry later. Check whether any changes took effect before retrying."
+  failure.RUN_ABANDONED.title:
+    zh-CN: "本轮与执行服务失去连接，已停止。"
+    en-US: "The run lost its execution service and stopped."
+  failure.RUN_ABANDONED.next:
+    zh-CN: "可在当前对话继续；如涉及写入，请先核对是否已生效。"
+    en-US: "Continue in this chat. Check whether any changes took effect before retrying."
+  failure.RUN_NO_PROGRESS.title:
+    zh-CN: "执行失败且无法继续，已停止。"
+    en-US: "The run failed and could not continue, so it stopped."
+  failure.RUN_NO_PROGRESS.next:
+    zh-CN: "请根据技术信息修正后重试。"
+    en-US: "Fix the cause using the technical details, then retry."
+  failure.RUN_TOOL_FAILURE_UNRESOLVED.title:
+    zh-CN: "工具失败尚未解决，已停止继续执行。"
+    en-US: "The tool failure is unresolved, so the run stopped."
+  failure.RUN_TOOL_FAILURE_UNRESOLVED.next:
+    zh-CN: "请先处理该失败，或向用户确认下一步。"
+    en-US: "Resolve the failure or ask the user for the next step."
+  failure.PROMOTION_SOURCE_INVALID.title:
+    zh-CN: "这条运行记录不能提升为定时任务。"
+    en-US: "This run record cannot be promoted to a schedule."
+  failure.PROMOTION_SOURCE_INVALID.next:
+    zh-CN: "请选择一次成功的 Skill 执行记录。"
+    en-US: "Choose a successful skill execution record."
+  failure.RUN_NOT_COMPLETED.title:
+    zh-CN: "只有已完成的运行才能提升为定时任务。"
+    en-US: "Only a completed run can be promoted to a schedule."
+  failure.RUN_NOT_COMPLETED.next:
+    zh-CN: "请选择已完成的运行。"
+    en-US: "Choose a completed run."
+  failure.RUN_SKILL_CALL_MISSING.title:
+    zh-CN: "这条运行没有可提升的成功 Skill 调用。"
+    en-US: "This run has no successful skill call to promote."
+  failure.RUN_SKILL_CALL_MISSING.next:
+    zh-CN: "请选择包含成功 Skill 调用的运行。"
+    en-US: "Choose a run that contains a successful skill call."
+  failure.RUN_CAPACITY.title:
+    zh-CN: "当前执行容量不足或排队超时。"
+    en-US: "Execution capacity is unavailable or the queue timed out."
+  failure.RUN_CAPACITY.next:
+    zh-CN: "请稍后重试。"
+    en-US: "Retry later."
+  failure.TASK.title:
+    zh-CN: "后台任务超时、预算耗尽或失败无法继续。"
+    en-US: "The background task timed out, ran out of budget, or could not continue."
+  failure.TASK.next:
+    zh-CN: "请缩小任务范围或稍后重试。"
+    en-US: "Narrow the task or retry later."
+  failure.UNKNOWN.title:
+    zh-CN: "工具执行失败。"
+    en-US: "A tool failed."
+  failure.UNKNOWN_NAMED.title:
+    zh-CN: "工具 {tool} 执行失败。"
+    en-US: "Tool {tool} failed."
+  failure.UNKNOWN.next:
+    zh-CN: "具体原因尚未确定。"
+    en-US: "The specific cause is undetermined."
+  failure.TOOL_RETRY_UNSAFE.UNVERIFIED_WRITE.title:
+    zh-CN: "上一次操作的结果尚未核对。"
+    en-US: "The earlier operation has not been verified."
+  failure.TOOL_RETRY_UNSAFE.UNVERIFIED_WRITE.next:
+    zh-CN: "请先核对上次操作是否已经生效。"
+    en-US: "Verify whether the earlier operation took effect."
+  failure.TOOL_RETRY_UNSAFE.FAILURE_UNRESOLVED.title:
+    zh-CN: "上一次失败尚未解决。"
+    en-US: "The earlier failure is still unresolved."
+  failure.TOOL_RETRY_UNSAFE.FAILURE_UNRESOLVED.next:
+    zh-CN: "请先处理该失败，或向用户确认下一步；不要改用其他执行方式。"
+    en-US: "Resolve it or ask the user first; do not switch to another execution path."
+  failure.TOOL_RETRY_UNSAFE.default.title:
+    zh-CN: "当前操作不能原样重做。"
+    en-US: "This operation cannot be repeated as submitted."
+  failure.TOOL_RETRY_UNSAFE.default.next:
+    zh-CN: "重试已受保护；请先查看上一次调用的结果。"
+    en-US: "The retry is guarded; review the previous result first."
+  failure.SCHEDULE_INVOCATION_CONTRACT_MISSING.CONTRACT_MISSING.title:
+    zh-CN: "技能缺少定时执行配置。"
+    en-US: "The skill lacks scheduling configuration."
+  failure.SCHEDULE_INVOCATION_CONTRACT_MISSING.CONTRACT_INVALID.title:
+    zh-CN: "技能的定时执行配置无效。"
+    en-US: "The skill scheduling configuration is invalid."
+  failure.SCHEDULE_INVOCATION_CONTRACT_MISSING.REIMPORT.next:
+    zh-CN: "这是平台侧配置问题。管理员重新导入技能后可再试。"
+    en-US: "An administrator can reimport the skill, after which you can try again."
+  failure.SCHEDULE_INVOCATION_CONTRACT_MISSING.UNDETERMINED.next:
+    zh-CN: "这是平台侧配置问题；具体修复动作尚未确定。"
+    en-US: "This is a platform configuration issue; the repair action is undetermined."
+  failure.SCHEDULE_INVOCATION_CONTRACT_MISSING.default.title:
+    zh-CN: "定时任务预检未通过。"
+    en-US: "The schedule preflight did not pass."
+  failure.SCHEDULE_INVOCATION_CONTRACT_MISSING.default.next:
+    zh-CN: "具体配置原因尚未确定。"
+    en-US: "The specific configuration cause is undetermined."
+  failure.SCHEDULE_TIMEZONE_REQUIRED.title:
+    zh-CN: "定时任务缺少时区。"
+    en-US: "The schedule needs a time zone."
+  failure.SCHEDULE_TIMEZONE_REQUIRED.next:
+    zh-CN: "请提供定时任务的时区。"
+    en-US: "Provide the schedule time zone."
+  failure.SCHEDULE_PARAMETER_INCOMPLETE.title:
+    zh-CN: "定时任务缺少必填信息。"
+    en-US: "The schedule is missing required information."
+  failure.SCHEDULE_PARAMETER_INCOMPLETE.next:
+    zh-CN: "请补充缺失的任务信息。"
+    en-US: "Provide the missing schedule information."
+  failure.SCHEDULE_DRAFT_INVALID.title:
+    zh-CN: "定时任务信息不合法。"
+    en-US: "The schedule information is invalid."
+  failure.SCHEDULE_DRAFT_INVALID.next:
+    zh-CN: "请按提示修正后重试。"
+    en-US: "Correct the information and try again."
+  failure.SCHEDULE_NO_FUTURE_OCCURRENCE.title:
+    zh-CN: "触发时间已经过去。"
+    en-US: "The trigger time has passed."
+  failure.SCHEDULE_NO_FUTURE_OCCURRENCE.next:
+    zh-CN: "请重新选择未来的时间。"
+    en-US: "Choose a future time."
+  failure.SCHEDULE_DEPENDENCY_MISSING.title:
+    zh-CN: "定时任务依赖的技能或工具不可用。"
+    en-US: "A skill or tool required by the schedule is unavailable."
+  failure.SCHEDULE_DEPENDENCY_MISSING.next:
+    zh-CN: "请联系管理员检查依赖配置。"
+    en-US: "Ask an administrator to check the dependency."
+  failure.SCHEDULE_ARGV_INVALID.title:
+    zh-CN: "技能命令行参数不符合要求。"
+    en-US: "The skill command-line arguments are invalid."
+  failure.SCHEDULE_ARGV_INVALID.next:
+    zh-CN: "请按技能声明的参数格式修正后重试。"
+    en-US: "Correct them to match the skill contract and try again."
+  failure.SCHEDULE_INPUT_INVALID.title:
+    zh-CN: "技能输入参数不符合要求。"
+    en-US: "The skill input is invalid."
+  failure.SCHEDULE_INPUT_INVALID.next:
+    zh-CN: "请按技能声明的参数格式修正后重试。"
+    en-US: "Correct it to match the skill contract and try again."
+  failure.SCHEDULE_GRANT_DENIED.title:
+    zh-CN: "没有使用该 Agent 或工具的授权。"
+    en-US: "The agent or tool is not authorized."
+  failure.SCHEDULE_GRANT_DENIED.next:
+    zh-CN: "请联系管理员恢复授权。"
+    en-US: "Ask an administrator to restore access."
+  failure.SCHEDULE_DRAFT_EXPIRED.title:
+    zh-CN: "定时任务草稿已过期或已使用。"
+    en-US: "The schedule draft expired or was already used."
+  failure.SCHEDULE_DRAFT_EXPIRED.next:
+    zh-CN: "请重新创建草稿。"
+    en-US: "Create the draft again."
+  failure.SCHEDULE_CONFIRMATION_REQUIRED.title:
+    zh-CN: "这条草稿需要你本人确认。"
+    en-US: "This draft must be confirmed by you."
+  failure.SCHEDULE_CONFIRMATION_REQUIRED.next:
+    zh-CN: "请在聊天中确认后再继续。"
+    en-US: "Confirm it in the chat to continue."
+  failure.SCHEDULE_CONFIRMATION_REPLAY.title:
+    zh-CN: "这次确认已经处理过。"
+    en-US: "This confirmation was already processed."
+  failure.SCHEDULE_CONFIRMATION_REPLAY.next:
+    zh-CN: "请刷新后查看任务状态。"
+    en-US: "Refresh to see the schedule state."
+  failure.SCHEDULE_VERSION_CONFLICT.title:
+    zh-CN: "任务配置已经变化。"
+    en-US: "The schedule configuration changed."
+  failure.SCHEDULE_VERSION_CONFLICT.next:
+    zh-CN: "请刷新后重试。"
+    en-US: "Refresh and try again."
+  failure.SCHEDULE_NOT_FOUND.title:
+    zh-CN: "定时任务不存在或当前不可见。"
+    en-US: "The schedule does not exist or is not visible."
+  failure.SCHEDULE_NOT_FOUND.next:
+    zh-CN: "请确认任务后重试。"
+    en-US: "Check the schedule and try again."
+  failure.SCHEDULE_STATE_INVALID.title:
+    zh-CN: "当前状态不允许这个操作。"
+    en-US: "The current state does not allow this action."
+  failure.SCHEDULE_STATE_INVALID.next:
+    zh-CN: "请查看任务状态后重试。"
+    en-US: "Review the schedule state and try again."
+  failure.SCHEDULE_AMBIGUOUS.title:
+    zh-CN: "匹配到多个定时任务。"
+    en-US: "Several schedules match."
+  failure.SCHEDULE_AMBIGUOUS.next:
+    zh-CN: "请说明是哪一个。"
+    en-US: "Say which one you mean."
+  failure.SCHEDULE_OCCURRENCE_DUPLICATE.title:
+    zh-CN: "这个触发时间已经存在。"
+    en-US: "This occurrence already exists."
+  failure.SCHEDULE_OCCURRENCE_DUPLICATE.next:
+    zh-CN: "请选择其他时间。"
+    en-US: "Choose a different time."
+  failure.SCHEDULE_ADMISSION_FAILED.title:
+    zh-CN: "定时任务在触发时未通过校验，任务没有执行。"
+    en-US: "The schedule failed admission and did not run."
+  failure.SCHEDULE_ADMISSION_FAILED.next:
+    zh-CN: "请稍后重试；若持续失败，请联系管理员。"
+    en-US: "Retry later; if it persists, contact an administrator."
+  failure.SCHEDULE_QUOTA_EXCEEDED.title:
+    zh-CN: "已达到定时任务数量或触发频率限制。"
+    en-US: "The schedule quota or minimum interval limit was reached."
+  failure.SCHEDULE_QUOTA_EXCEEDED.next:
+    zh-CN: "请减少任务或调整触发间隔。"
+    en-US: "Reduce schedules or increase the interval."
+  failure.SCHEDULE_DELIVERY_UNSUPPORTED.title:
+    zh-CN: "当前入口不支持这种主动投递。"
+    en-US: "This surface does not support that push delivery."
+  failure.SCHEDULE_DELIVERY_UNSUPPORTED.next:
+    zh-CN: "请调整投递方式后重试。"
+    en-US: "Change the delivery route and try again."
+  failure.SCHEDULE_TOOL_WILDCARD_UNSUPPORTED.title:
+    zh-CN: "该技能不支持工具通配。"
+    en-US: "This skill does not support tool wildcards."
+  failure.SCHEDULE_TOOL_WILDCARD_UNSUPPORTED.next:
+    zh-CN: "请指定具体工具后重试。"
+    en-US: "Name the tool explicitly and try again."
+  failure.SCHEDULE_UNKNOWN.title:
+    zh-CN: "定时任务操作未完成。"
+    en-US: "The scheduling operation did not complete."
+  failure.SCHEDULE_UNKNOWN.next:
+    zh-CN: "具体原因尚未确定。"
+    en-US: "The specific cause is undetermined."
+  failure.SKILL_NOT_EFFECTIVE_MESSAGE:
+    zh-CN: "Skill '{skill}' 在本次执行中不可用。它可能已停用、未绑定或未授权。请使用本次执行可用的技能，或联系管理员确认。"
+    en-US: "Skill '{skill}' is not available in this execution. It may be disabled, unbound, or unauthorized. Use the skills available in this execution or ask an administrator to verify."

@@ -133,6 +133,7 @@ pydantic==2.13.5
     #   muad-api
     #   muad-common
     #   muad-contracts
+    #   muad-im-core
     #   muad-platform-sdk
     #   muad-skill-sdk
     #   pydantic-settings
@@ -144,6 +145,8 @@ pydantic-settings==2.15.0
     #   muad-common
 pyee==14.0.0
     # via wecom-aibot-python-sdk
+pymysql==1.2.4
+    # via fluxion-harness
 pypdf==6.19.0
     # via muad-agent-runtime
 python-dateutil==2.9.0.post0
@@ -162,6 +165,7 @@ pytz==2026.3.post1
     # via croniter
 pyyaml==6.0.3
     # via
+    #   muad-agent-core
     #   muad-api
     #   muad-skill-sdk
     #   uvicorn
@@ -179,7 +183,9 @@ referencing==0.37.0
     #   jsonschema
     #   jsonschema-specifications
 requests==2.34.2
-    # via muad-agent-core
+    # via
+    #   muad-agent-core
+    #   muad-platform-sdk
 rpds-py==2026.6.3
     # via
     #   jsonschema
@@ -194,6 +200,7 @@ sqlalchemy==2.0.52
     #   muad-agent-worker
     #   muad-api
     #   muad-console-platform
+    #   muad-platform-sdk
 starlette==1.6.0
     # via fastapi
 types-croniter==6.2.4.20260711
@@ -223,7 +230,9 @@ typing-inspection==0.4.4
 tzdata==2026.3 ; sys_platform == 'win32'
     # via psycopg
 urllib3==2.8.0
-    # via requests
+    # via
+    #   muad-platform-sdk
+    #   requests
 uvicorn==0.52.4
     # via
     #   fluxion-harness
