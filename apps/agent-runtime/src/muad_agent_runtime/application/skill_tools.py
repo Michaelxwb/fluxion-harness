@@ -1338,21 +1338,19 @@ def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
 def _skill_tool_result(result: SkillExecutionResult, outputs: Sequence[Mapping[str, Any]]) -> ToolResult:
     if result.platform_window_limited:
         return _window_limited_result(result, outputs)
-    return ToolResult(
-        content=_execution_payload(result, outputs),
-        outcome=skill_result_outcome(
-            status=str(result.status),
-            stdout=result.stdout,
-            stderr=result.stderr,
-            result=result.result,
-            exit_code=result.exit_code,
-            output_truncated=result.output_truncated,
-            execution_status=result.execution_status,
-            business_conclusion=result.business_conclusion,
-            result_error_code=result.result_error_code,
-            execution_started=result.execution_started,
-        ),
+    outcome = skill_result_outcome(
+        status=str(result.status),
+        stdout=result.stdout,
+        stderr=result.stderr,
+        result=result.result,
+        exit_code=result.exit_code,
+        output_truncated=result.output_truncated,
+        execution_status=result.execution_status,
+        business_conclusion=result.business_conclusion,
+        result_error_code=result.result_error_code,
+        execution_started=result.execution_started,
     )
+    return ToolResult(content=_execution_payload(result, outputs, outcome), outcome=outcome)
 
 
 def _window_limited_result(
@@ -1385,7 +1383,11 @@ def _window_limited_result(
     )
 
 
-def _execution_payload(result: SkillExecutionResult, outputs: Sequence[Mapping[str, Any]] = ()) -> str:
+def _execution_payload(
+    result: SkillExecutionResult,
+    outputs: Sequence[Mapping[str, Any]] = (),
+    outcome: ExecutionOutcome | None = None,
+) -> str:
     payload: dict[str, Any] = {
         "status": result.status.value,
         "stdout": result.stdout,
@@ -1397,6 +1399,13 @@ def _execution_payload(result: SkillExecutionResult, outputs: Sequence[Mapping[s
         "output_notice": result.output_notice,
         "output_truncated": result.output_truncated,
     }
+    if outcome is not None and outcome.error_code:
+        # 失败分类回给模型：只有 stderr 自然语言时，模型容易把同一调用原样重发。
+        payload["error"] = {
+            "code": outcome.error_code,
+            "message": outcome.error_message,
+            "retryable": outcome.retryable,
+        }
     if result.execution_status is not None:
         payload["execution_status"] = result.execution_status.value
     if result.business_conclusion is not None:

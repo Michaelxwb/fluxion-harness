@@ -991,6 +991,89 @@ async def test_chat_skill_projects_only_registered_outputs_on_confirmed_window_l
     ]
 
 
+@pytest.mark.unit
+async def test_failed_skill_without_failure_envelope_reports_the_contract_violation(
+    skill_env: SkillEnv, tmp_path: Path,
+) -> None:
+    """技能非零退出却没写信封：模型必须看到「结果不可核对」，而不是一句自然语言。"""
+    from unittest.mock import AsyncMock
+
+    from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
+
+    executor = AsyncMock()
+    executor.execute.return_value = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        exit_code=1,
+        stderr="执行失败: 客户查询接口返回 HTTP 401\n",
+    )
+    registry = build_skill_registry(
+        cache=skill_env.cache, skills=(skill_env.skill,), policy=AgentPolicy(deadline_ms=30_000),
+        executor=executor, workspace_dir=tmp_path / "workspace",
+    )
+    handler = registry.get(EXECUTE_TOOL).handler
+    arguments = {"target": "skill", "skill_key": SKILL_KEY, "input": {"question": "hi"}}
+    call = ToolCall(
+        call_id="missing-envelope", name=EXECUTE_TOOL, model_name=EXECUTE_TOOL, arguments=arguments,
+    )
+
+    result = await handler(arguments, call=call)
+
+    payload = json.loads(result.content)
+    assert payload["error"] == {
+        "code": "SKILL_OUTPUT_CONTRACT_VIOLATION",
+        "message": (
+            "Skill exited non-zero without a failure envelope "
+            "(code/message/retryable) as the last stderr line; "
+            "the result cannot be verified."
+        ),
+        "retryable": False,
+    }
+    assert "HTTP 401" in payload["stderr"]
+    assert result.outcome.control.outcome_known is False
+
+
+@pytest.mark.unit
+async def test_failed_skill_with_envelope_projects_the_business_error(
+    skill_env: SkillEnv, tmp_path: Path,
+) -> None:
+    """有信封时回传业务错误码与可重试性，模型据此决定换参数还是告知用户。"""
+    from unittest.mock import AsyncMock
+
+    from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
+
+    executor = AsyncMock()
+    executor.execute.return_value = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        exit_code=1,
+        stderr=json.dumps(
+            {
+                "ok": False,
+                "code": "MSSW_HTTP_401",
+                "message": "客户查询接口返回 HTTP 401",
+                "retryable": False,
+            },
+            ensure_ascii=False,
+        ),
+    )
+    registry = build_skill_registry(
+        cache=skill_env.cache, skills=(skill_env.skill,), policy=AgentPolicy(deadline_ms=30_000),
+        executor=executor, workspace_dir=tmp_path / "workspace",
+    )
+    handler = registry.get(EXECUTE_TOOL).handler
+    arguments = {"target": "skill", "skill_key": SKILL_KEY, "input": {"question": "hi"}}
+    call = ToolCall(call_id="envelope", name=EXECUTE_TOOL, model_name=EXECUTE_TOOL, arguments=arguments)
+
+    result = await handler(arguments, call=call)
+
+    payload = json.loads(result.content)
+    assert payload["error"] == {
+        "code": "MSSW_HTTP_401",
+        "message": "客户查询接口返回 HTTP 401",
+        "retryable": False,
+    }
+    assert result.outcome.control.outcome_known is True
+
+
 @pytest.mark.parametrize(("draft_key", "conclusion", "exit_code"), [
     ("violating-skill", "FAILED", 1),
     ("compliant-skill", "SUCCEEDED", 0),
