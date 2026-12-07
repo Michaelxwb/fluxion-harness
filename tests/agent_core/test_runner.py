@@ -1048,7 +1048,8 @@ async def test_parallel_success_cannot_reopen_a_stopped_run() -> None:
     assert len(provider.requests) == 2
 
 
-async def test_host_owned_gate_stops_before_a_model_explanation() -> None:
+async def test_repeated_host_owned_failure_stops_on_the_identical_failure_threshold() -> None:
+    """门禁关闭后，重复失败不再被预派发拦截，由同类失败阈值收口。"""
     provider = ScriptedModelProvider(
         [
             _tool_call("c1", "rejecting"), _tool_call("c2", "rejecting"),
@@ -1060,22 +1061,22 @@ async def test_host_owned_gate_stops_before_a_model_explanation() -> None:
 
     result = await AgentRunner(provider=provider, registry=registry).run(_request())
 
-    assert result.status is AgentRunStatus.TOOL_FAILURE
+    assert result.status is AgentRunStatus.NO_PROGRESS
     assert len(provider.requests) == 2
     assert result.final_text == ""
     assert result.reply_append is None
     assert result.last_failure is not None
-    assert result.last_failure["code"] == "TOOL_RETRY_UNSAFE"
+    assert result.last_failure["code"] == "PLATFORM_AUTH_REJECTED"
 
 
-@pytest.mark.parametrize("known", [True, False])
-async def test_write_retry_gate_uses_result_and_frozen_target(known: bool) -> None:
+async def test_write_failure_no_longer_blocks_other_effectful_targets() -> None:
+    """未验证写不再阻断执行：后续调用照常执行，失败交给阈值收口。"""
     invoked: list[str] = []
 
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         invoked.append(call.name)
         if call.name == "first":
-            raise ToolError("FORBIDDEN", "write failed", retryable=True, sent=not known, outcome_known=known)
+            raise ToolError("FORBIDDEN", "write failed", retryable=True, sent=True, outcome_known=False)
         return ToolResult("completed")
 
     registry = ToolRegistry()
@@ -1093,12 +1094,8 @@ async def test_write_retry_gate_uses_result_and_frozen_target(known: bool) -> No
 
     result = await AgentRunner(provider=provider, registry=registry).run(_request())
 
-    if known:
-        assert result.status is AgentRunStatus.COMPLETED
-        assert invoked == ["first", "alias", "independent"]
-    else:
-        assert result.status is AgentRunStatus.TOOL_FAILURE
-        assert invoked == ["first"], "unverified writes block other effectful targets"
+    assert result.status is AgentRunStatus.COMPLETED
+    assert invoked == ["first", "alias", "independent"]
 
 
 async def test_hard_tool_budget_stop_skips_failure_explanation() -> None:
@@ -1117,7 +1114,7 @@ async def test_hard_tool_budget_stop_skips_failure_explanation() -> None:
     _tool_call("c3", "echo"), _text(""), _text('<｜｜DSML｜｜invoke name="echo">'),
     ModelUnavailableError("down"),
 ])
-async def test_host_owned_failure_does_not_consume_a_fallback_response(
+async def test_identical_failures_stop_before_a_fallback_response(
     response: ModelResponse | Exception,
 ) -> None:
     provider = ScriptedModelProvider([
@@ -1133,13 +1130,13 @@ async def test_host_owned_failure_does_not_consume_a_fallback_response(
 
     result = await AgentRunner(provider=provider, registry=registry).run(_request())
 
-    assert result.status is AgentRunStatus.TOOL_FAILURE
+    assert result.status is AgentRunStatus.NO_PROGRESS
     assert not result.reply_append
     assert len(provider.requests) == 2
     assert not calls
 
 
-async def test_policy_denied_shape_is_gated_before_policy_runs_again() -> None:
+async def test_policy_denied_shape_reaches_policy_again_and_stops_on_threshold() -> None:
     decisions = 0
 
     def policy(_call: PreparedToolCall) -> ToolPolicyDecision:
@@ -1160,10 +1157,8 @@ async def test_policy_denied_shape_is_gated_before_policy_runs_again() -> None:
         provider=provider, registry=registry, tool_pipeline=pipeline
     ).run(_request())
 
-    assert decisions == 1, "second identical call must be blocked before policy"
-    assert result.status is AgentRunStatus.TOOL_FAILURE
-    assert result.last_failure is not None
-    assert result.last_failure["code"] == "TOOL_RETRY_UNSAFE"
+    assert decisions == 2, "同形状调用不再在 policy 之前被拦截"
+    assert result.status is AgentRunStatus.NO_PROGRESS
 
 
 async def test_policy_denied_tool_gets_a_structured_failure() -> None:
@@ -1563,7 +1558,7 @@ async def test_agent_correctable_schema_failure_does_not_block_unrelated_effectf
     assert result.status is not AgentRunStatus.TOOL_FAILURE
 
 
-async def test_unresolved_failure_blocks_another_effectful_tool() -> None:
+async def test_unresolved_failure_no_longer_blocks_another_effectful_tool() -> None:
     calls: list[str] = []
 
     async def first(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
@@ -1600,15 +1595,11 @@ async def test_unresolved_failure_blocks_another_effectful_tool() -> None:
 
     result = await AgentRunner(provider=provider, registry=registry).run(_request())
 
-    assert calls == []
-    assert result.status is AgentRunStatus.TOOL_FAILURE
-    assert result.termination is not None
-    assert result.termination.failure_state.last_failure is not None
-    assert result.termination.failure_state.last_failure.code == "TOOL_RETRY_UNSAFE"
-    assert result.termination.failure_state.last_failure.evidence_preview
+    assert calls == ["other"]
+    assert result.status is not AgentRunStatus.TOOL_FAILURE
 
 
-async def test_retry_gate_names_the_blocked_attempt_source() -> None:
+async def test_repeated_failure_stops_on_the_identical_failure_threshold() -> None:
     completed: list[ToolCompleted] = []
 
     async def on_completed(item: ToolCompleted) -> None:
@@ -1628,18 +1619,12 @@ async def test_retry_gate_names_the_blocked_attempt_source() -> None:
         _request(), on_tool_completed=on_completed
     )
 
-    assert result.status is AgentRunStatus.TOOL_FAILURE
-    assert completed[1].status == "BLOCKED"
-    assert completed[1].outcome.error_code == "TOOL_RETRY_UNSAFE"
-    diagnostic = completed[1].outcome.evidence.diagnostic or {}
-    assert diagnostic["gate_reason"] == "BLOCKED_ATTEMPT"
-    assert diagnostic["trigger_tool_call_id"] == "c2"
-    assert diagnostic["source_tool_call_id"] == "c1"
-    assert diagnostic["source_attempt"] is not None
-    assert result.termination is not None
-    assert result.termination.failure_state.blocked_attempt_sources == {
-        diagnostic["source_attempt"]: "c1"
-    }
+    assert result.status is AgentRunStatus.NO_PROGRESS
+    assert [item.status for item in completed] == ["ERROR", "ERROR"]
+    assert [item.outcome.error_code for item in completed] == [
+        "PLATFORM_AUTH_REJECTED",
+        "PLATFORM_AUTH_REJECTED",
+    ]
 
 
 async def test_scoped_read_denial_blocks_changed_parameters_and_allows_another_resource() -> None:
@@ -1688,7 +1673,7 @@ async def test_scoped_read_denial_blocks_changed_parameters_and_allows_another_r
     assert (completed[1].outcome.evidence.diagnostic or {})["source_tool_call_id"] == "c1"
 
 
-async def test_unresolved_write_failure_blocks_other_effectful_targets() -> None:
+async def test_unverified_write_no_longer_blocks_changed_or_other_targets() -> None:
     invoked: list[tuple[str, str]] = []
     completed: list[ToolCompleted] = []
 
@@ -1728,20 +1713,15 @@ async def test_unresolved_write_failure_blocks_other_effectful_targets() -> None
         _request(), on_tool_completed=on_completed
     )
 
-    assert result.status is AgentRunStatus.TOOL_FAILURE
-    assert invoked == [("c1", "a")]
-    assert completed[1].status == "BLOCKED"
-    diagnostic = completed[1].outcome.evidence.diagnostic or {}
-    assert diagnostic["gate_reason"] == "UNVERIFIED_WRITE"
-    assert diagnostic["source_tool_call_id"] == "c1"
-    assert diagnostic["trigger_tool_call_id"] == "c2"
+    assert result.status is AgentRunStatus.NO_PROGRESS
+    assert invoked == [("c1", "a"), ("c2", "a")]
     assert [item.outcome.error_code for item in completed] == [
         "REMOTE_TIMEOUT",
-        "TOOL_RETRY_UNSAFE",
+        "REMOTE_TIMEOUT",
     ]
 
 
-async def test_retry_gate_reports_guarded_when_both_reasons_hold() -> None:
+async def test_unknown_write_retry_runs_and_stops_on_the_threshold() -> None:
     completed: list[ToolCompleted] = []
 
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
@@ -1773,13 +1753,14 @@ async def test_retry_gate_reports_guarded_when_both_reasons_hold() -> None:
         _request(), on_tool_completed=on_completed
     )
 
-    assert result.status is AgentRunStatus.TOOL_FAILURE
-    diagnostic = completed[1].outcome.evidence.diagnostic or {}
-    assert diagnostic["gate_reason"] == "RETRY_GUARDED"
-    assert diagnostic["source_tool_call_id"] == "c1"
+    assert result.status is AgentRunStatus.NO_PROGRESS
+    assert [item.outcome.error_code for item in completed] == [
+        "REMOTE_TIMEOUT",
+        "REMOTE_TIMEOUT",
+    ]
 
 
-async def test_tool_failure_gate_trigger_points_at_the_original_business_failure() -> None:
+async def test_identical_failure_threshold_uses_the_latest_call_as_source() -> None:
     provider = ScriptedModelProvider(
         [
             _tool_call("c1", "failing", {"code": "PLATFORM_AUTH_REJECTED"}),
@@ -1795,12 +1776,12 @@ async def test_tool_failure_gate_trigger_points_at_the_original_business_failure
         _request(AgentPolicy(max_identical_failures=2))
     )
 
-    assert result.status is AgentRunStatus.TOOL_FAILURE
+    assert result.status is AgentRunStatus.NO_PROGRESS
     assert len(provider.requests) == 2
     assert result.termination is not None
     failure = result.termination.failure_state
     assert failure.no_progress_trigger_call_id == "c2"
-    assert failure.no_progress_source_call_id == "c1"
+    assert failure.no_progress_source_call_id == "c2"
 
 
 async def test_no_progress_direct_failure_is_its_own_source() -> None:

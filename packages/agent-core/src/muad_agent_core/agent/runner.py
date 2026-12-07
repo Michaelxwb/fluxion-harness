@@ -100,14 +100,11 @@ from ..tools.round_results import ToolResultRoundPort
 from .continuation import ExecutionEventPort, RunnerCheckpoint, WaitDecision
 from .failure import (
     RETRY_GATE_BLOCKED_ATTEMPT,
-    RETRY_GATE_GUARDED,
-    RETRY_GATE_UNVERIFIED_WRITE,
     FailureSignal,
     attempt_identity,
     denied_read_attempt,
     failure_scope,
     is_effectful,
-    unverified_write_sources,
     update_failure_state,
 )
 from .suspension import SuspensionKind, SuspensionRequest, ToolSuspensionPort
@@ -1123,102 +1120,38 @@ class AgentRunner:
     def _dispatch_gate(self, state: AgentRunState) -> Callable[
         [PreparedToolCall, ToolDefinition], ToolExecutionResult | None
     ]:
-        """Single pre-policy gate for blocked attempts and unverified writes."""
+        """Pre-policy gate: security read denials and host-owned interaction only.
+
+        重放与未验证写不再在此拦截：失败由 `max_identical_failures` 收口。未验证写仍由
+        `update_failure_state` 记录，只用于收尾提示与跨 Run 恢复，不再阻断执行。
+        """
         failure_state = _failure_state_of(state)
 
         def gate(prepared: PreparedToolCall, definition: ToolDefinition) -> ToolExecutionResult | None:
             call = build_prepared_call(prepared, definition)
-            attempt = _attempt_of(call)
-            blocked_read = _blocked_read(call, failure_state, attempt)
+            blocked_read = _blocked_read(call, failure_state, _attempt_of(call))
             if blocked_read is not None:
                 return blocked_read
-            effectful = is_effectful(call.effect, call.retry_safety.value)
-            blocked = attempt in failure_state.blocked_attempts
-            unknown_sources = (
-                unverified_write_sources(
-                    failure_state,
-                    call.write_targets,
-                    call.write_operation_key,
-                    fallback_target=f"tool:{call.tool_name or call.call.name}",
-                    retry_safety=call.retry_safety.value,
-                )
-                if effectful
-                else None
-            )
-            unknown = unknown_sources is not None
             last_failure = failure_state.last_failure
-            scope = failure_scope(
-                call.call.name, skill_key=call.skill_key, skill_id=call.skill_id
-            )
             host_owned_interaction = bool(
                 failure_state.failure_pending
                 and last_failure is not None
                 and last_failure.action_owner in {"ADMIN", "NONE"}
                 and call.call.name == "ask_user"
             )
-            same_operation = bool(
-                last_failure is not None
-                and (
-                    scope == last_failure.tool
-                    or (
-                        call.write_operation_key is not None
-                        and call.write_operation_key == last_failure.write_operation_key
-                    )
-                    or bool(call.write_targets & last_failure.write_targets)
-                )
-            )
-            # `unresolved_other` 兜底拦截"有未解决失败时继续做无关 effectful 动作"，
-            # 但只针对**有明确责任方**的失败（`action_owner ∈ {USER, ADMIN, NONE}`，
-            # 例如缺少定时配置=USER、平台拒绝=ADMIN）：这类失败模型无法自行纠正，
-            # 继续做别的写操作没有意义，应停下来交给人处理。
-            #
-            # 反之，模型**可自纠**的失败（`action_owner is None`，如 `SCHEMA_INVALID`
-            # 参数残缺、工具根本没执行）不连坐——模型下一轮补全参数即可继续。否则一条
-            # 空参数的 schema 失败就会把后续合法调用一路 BLOCK 成
-            # `RUN_TOOL_FAILURE_UNRESOLVED`。真正的写重叠仍由上面的 `unknown`
-            # （`unverified_write_sources`）精确判定并拦截，安全语义不打折。
-            owner_owned = (
-                last_failure is not None and last_failure.action_owner is not None
-            )
-            unresolved_other = bool(
-                failure_state.failure_pending
-                and effectful
-                and last_failure is not None
-                and not same_operation
-                and owner_owned
-            )
-            if not blocked and not unknown and not unresolved_other and not host_owned_interaction:
+            if not host_owned_interaction:
                 return None
-            blocked_source = failure_state.blocked_attempt_sources.get(attempt, "")
-            unknown_source = (
-                next(iter(unknown_sources))
-                if unknown_sources is not None and len(unknown_sources) == 1
-                else ""
-            )
-            if blocked and unknown:
-                # Two safety reasons hold. They still share one root cause when both
-                # point at the same earlier call; otherwise the relation is ambiguous.
-                reason = RETRY_GATE_GUARDED
-                source = blocked_source if blocked_source == unknown_source else ""
-            elif blocked:
-                reason = RETRY_GATE_BLOCKED_ATTEMPT
-                source = blocked_source
-            elif unknown:
-                reason = RETRY_GATE_UNVERIFIED_WRITE
-                source = unknown_source
-            else:
-                reason = "FAILURE_UNRESOLVED"
-                source = last_failure.tool_call_id if last_failure is not None else ""
-            detail: dict[str, object] = {"gate_reason": reason}
+            effectful = is_effectful(call.effect, call.retry_safety.value)
+            detail: dict[str, object] = {"gate_reason": "FAILURE_UNRESOLVED"}
+            source = last_failure.tool_call_id if last_failure is not None else ""
             if source:
                 detail["source_tool_call_id"] = source
-            if reason == "FAILURE_UNRESOLVED" and last_failure is not None:
+            if last_failure is not None:
                 detail["failure_code"] = last_failure.code
             diagnostic: dict[str, object] = {
-                "gate_reason": reason,
+                "gate_reason": "FAILURE_UNRESOLVED",
                 "trigger_tool_call_id": call.call.call_id,
                 "source_tool_call_id": source or None,
-                "source_attempt": attempt if blocked else None,
                 "write_operation_key": call.write_operation_key if effectful else None,
                 "write_targets": sorted(call.write_targets) if effectful else [],
                 # A safety gate is host-owned; the model must not narrate a guessed cause.
