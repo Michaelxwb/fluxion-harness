@@ -332,10 +332,23 @@ kubectl -n muad create secret docker-registry regcred \
 
 每个服务一份，直接交给发布平台对应的 release。
 
-> **参数块里不写镜像 tag。** 发布平台会从 `release-<service>.env` 自动注入
-> `--set image.repository=... --set image.tag=...`，chart 里 `image.tag` 优先于
-> `global.imageTag` 和 `service.tag`。手工执行 `helm` 时自己补
-> `--set image.tag=<tag>`。
+> **参数块里不写镜像仓库、服务名和 tag。** 发布平台会从 `release-<service>.env`
+> 自动注入 `--set image.repository=<完整仓库，含服务名>` 和 `--set image.tag=<tag>`；
+> `image.repository` 已经是完整仓库，不要再拆成 `global.imageRegistry` + `service.image`。
+> 手工执行 `helm` 时自己补 `--set image.repository=... --set image.tag=<tag>`。
+>
+> `global.imageRegistry` / `global.imageTag` / `service.image` / `service.tag` 仍保留为
+> chart 默认值，只用于本地 `helm template` 或调试，不作为发布参数。
+>
+> 手工执行时镜像参数的标准写法（以 console 为例）：
+>
+> ```bash
+> --set image.repository=docker.sangfor.com/mss-release/muad-console-platform \
+> --set image.tag=<tag> \
+> ```
+>
+> 实际镜像名以 `build/docker-build/build-image.sh` 生成的
+> `docker.sangfor.com/mss-release/muad-<service>` 为准。
 >
 > 也不要在参数块里写 `$TAG`：平台生成的脚本是 `set -euo pipefail`，未定义的变量会
 > 直接退出（`bash: line 22: TAG: unbound variable`），命令一行都不会执行。
@@ -351,7 +364,6 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.1 muad-console-platform
 
 ```bash
---set global.imageRegistry=docker.sangfor.com/mss-release \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -359,7 +371,6 @@ kubectl -n muad create secret docker-registry regcred \
 --set global.artifacts.existingClaim=muad-artifacts-rwx \
 --set global.artifacts.mountPath=/mnt/muad-artifacts \
 --set serviceAccount.create=true \
---set service.image=muad-console-platform \
 --set service.port=8000 \
 --set autoscaling.minReplicas=2 \
 --set autoscaling.maxReplicas=2 \
@@ -377,7 +388,6 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.2 muad-agent-runtime
 
 ```bash
---set global.imageRegistry=docker.sangfor.com/mss-release \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -387,7 +397,6 @@ kubectl -n muad create secret docker-registry regcred \
 --set global.workspaces.existingClaim=muad-workspaces-rwx \
 --set global.workspaces.mountPath=/mnt/muad-workspaces \
 --set serviceAccount.create=true \
---set service.image=muad-agent-runtime \
 --set service.port=8001 \
 --set service.executionConcurrency=8 \
 --set autoscaling.minReplicas=8 \
@@ -402,7 +411,6 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.3 muad-agent-worker
 
 ```bash
---set global.imageRegistry=docker.sangfor.com/mss-release \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -412,7 +420,6 @@ kubectl -n muad create secret docker-registry regcred \
 --set global.workspaces.existingClaim=muad-workspaces-rwx \
 --set global.workspaces.mountPath=/mnt/muad-workspaces \
 --set serviceAccount.create=true \
---set service.image=muad-agent-worker \
 --set service.port=8002 \
 --set service.executionConcurrency=8 \
 --set autoscaling.minReplicas=4 \
@@ -427,7 +434,6 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.4 muad-im-gateway
 
 ```bash
---set global.imageRegistry=docker.sangfor.com/mss-release \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -435,7 +441,6 @@ kubectl -n muad create secret docker-registry regcred \
 --set global.artifacts.existingClaim=muad-artifacts-rwx \
 --set global.artifacts.mountPath=/mnt/muad-artifacts \
 --set serviceAccount.create=true \
---set service.image=muad-im-gateway \
 --set service.port=8003 \
 --set autoscaling.minReplicas=2 \
 --set autoscaling.maxReplicas=2 \
@@ -451,7 +456,6 @@ kubectl -n muad create secret docker-registry regcred \
 ### 2.5 muad-im-connector
 
 ```bash
---set global.imageRegistry=docker.sangfor.com/mss-release \
 --set global.imagePullPolicy=Always \
 --set global.nodeSelector.app=openclaw \
 --set global.existingSecret=muad-external \
@@ -459,7 +463,6 @@ kubectl -n muad create secret docker-registry regcred \
 --set global.artifacts.existingClaim=muad-artifacts-rwx \
 --set global.artifacts.mountPath=/mnt/muad-artifacts \
 --set serviceAccount.create=true \
---set service.image=muad-im-connector \
 --set service.port=8004 \
 --set autoscaling.minReplicas=2 \
 --set autoscaling.maxReplicas=2 \
@@ -817,8 +820,6 @@ im-connector     8004
 |---|---|
 | `nodeSelector.app` | `global.nodeSelector.app` |
 | `workerNodeSelector.app` | agent-worker 的 `service.nodeSelector.app` |
-| `image.repository` | `global.imageRegistry` |
-| `image.tag` | `global.imageTag` |
 | `image.pullPolicy` | `global.imagePullPolicy` |
 | `imagePullSecrets[0].name` | `global.imagePullSecrets[0].name` |
 | `serviceAccount.create` | `serviceAccount.create` |
@@ -829,6 +830,8 @@ im-connector     8004
 
 `autoscaling.enabled` 默认：runtime/worker 为 true，console/gateway/connector 为 false。
 平台只传 `minReplicas` / `maxReplicas` 即可；非 HPA 服务的 `maxReplicas` 不生效。
+
+镜像参数统一用 `image.repository`（完整仓库，含服务名）+ `image.tag`；`global.imageRegistry` / `service.image` 只是 chart 默认值，不再作为发布参数。
 
 删除这些老参数：
 
@@ -956,9 +959,7 @@ release: muad-nginx
 和 2.x 的服务一样，把下面整块交给发布平台的 nginx release：
 
 ```bash
---set global.imageRegistry=docker.sangfor.com/mss-release \
 --set global.imagePullPolicy=Always \
---set service.image=muad-nginx \
 --set service.port=8080 \
 --set service.type=NodePort \
 --set service.nodePort=30090 \
@@ -975,12 +976,10 @@ release: muad-nginx
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `global.imageRegistry` | `docker.sangfor.com/mss-dev` | 镜像仓库，生产填 `mss-release` |
-| `global.imageTag` | `latest` | 平台注入 `image.tag` 后不生效；手工执行时用它或 `image.tag` |
+| `image.repository` | `''` | 完整仓库，含服务名；发布平台自动注入 |
+| `image.tag` | `''` | 发布平台自动注入；手工执行时填 |
 | `global.imagePullPolicy` | `IfNotPresent` | 生产建议 `Always` |
 | `global.imagePullSecrets` | `[]` | 内网匿名拉取，不用配；私有仓库才填 Secret 名（如 `regcred`） |
-| `service.image` | `muad-nginx` | 镜像名 |
-| `service.tag` | `''` | 单独覆盖 `global.imageTag`，一般不用 |
 | `service.port` | `8080` | 容器和 Service 端口，镜像固定 8080 |
 | `service.type` | `NodePort` | 统一入口用 `NodePort`；走 Ingress 改 `ClusterIP` |
 | `service.nodePort` | `30090` | 对外端口 |
@@ -991,8 +990,9 @@ release: muad-nginx
 | `probes.path` | `/healthz` | 就绪/存活探针路径 |
 | `global.nodeSelector` | `{}` | 不限制节点；要固定时加 `--set global.nodeSelector.app=openclaw` |
 
-镜像 tag 的优先级是 `image.tag` > `service.tag` > `global.imageTag`，填其中一个即可。
-发布平台走 `image.tag`，所以参数块里不用写 `global.imageTag`。
+镜像统一由 `image.repository`（完整仓库，含服务名）+ `image.tag` 指定；发布平台自动注入，
+参数块里不用写镜像仓库、服务名或 tag。`global.imageRegistry` / `global.imageTag` /
+`service.image` / `service.tag` 只作为 chart 默认值，供本地 `helm template` 使用。
 
 命令行安装时，把上面整块 `--set` 接在下面这条命令后面：
 
