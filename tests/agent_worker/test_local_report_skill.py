@@ -13,6 +13,7 @@ from muad_skill_sdk.skill_package import SkillPackage
 
 from tests.tools.mssp_support import (
     PATH_ATTACHMENT_UPLOAD,
+    PATH_EVENT_TABLE,
     PATH_SERVICE_INFO,
     PATH_WECOM_MESSAGE,
     PATH_WECOM_QUERY,
@@ -83,6 +84,213 @@ def run_hybrid(
         timeout=60,
         check=False,
     )
+
+
+def run_events_only(
+    platform,
+    tmp_path: Path,
+    *args: str,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["MSSP_BASE_URL"] = platform.base_url
+    env["SKILL_OUTPUT_DIR"] = str(tmp_path)
+    return subprocess.run(
+        [
+            sys.executable,
+            str(RUN),
+            *args,
+            "--date",
+            REPORT_DATE,
+            "--events-only",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+
+
+def failure_error(
+    completed: subprocess.CompletedProcess[str],
+) -> tuple[dict[str, object], str]:
+    assert completed.returncode == 2, completed.stderr
+    envelope = json.loads(completed.stderr.strip().splitlines()[-1])
+    error = envelope["error"]
+    assert error["code"] == "SKILL_EXECUTION_FAILED"
+    assert error["retryable"] is False
+    return error, completed.stdout
+
+
+def test_company_id_and_customer_are_mutually_exclusive(tmp_path: Path) -> None:
+    with running_mssp() as platform:
+        completed = run_events_only(
+            platform, tmp_path, "--company-id", "1001", "--customer", "华东制造",
+        )
+    error, stdout = failure_error(completed)
+    assert error["message_key"] == "skill.error.input_invalid"
+    assert stdout == ""
+
+
+def test_events_only_reports_counts_and_resolves_customer_name(
+    tmp_path: Path,
+) -> None:
+    with running_mssp() as platform:
+        completed = run_events_only(platform, tmp_path, "--customer", "华东制造")
+    assert completed.returncode == 0, completed.stderr
+    assert "客户：华东制造集团（1001）" in completed.stdout
+    assert "安全事件总数：5" in completed.stdout
+    assert "INTERNET_THREAT 3" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    ("fault", "message", "platform_code", "platform_message"),
+    [
+        (
+            {"path": "event_table", "http_status": 401},
+            "登录态失效或认证失败",
+            "HTTP 401",
+            "登录态失效",
+        ),
+        (
+            {"path": "event_table", "http_status": 403},
+            "网关拒绝访问",
+            "HTTP 403",
+            "服务内部错误",
+        ),
+        (
+            {"path": "event_table", "http_status": 503},
+            "接口返回 HTTP 503",
+            "HTTP 503",
+            "服务内部错误",
+        ),
+        (
+            {"path": "event_table", "scenario": "html_error"},
+            "接口返回非 JSON（HTTP 502）",
+            "HTTP 502",
+            "响应不是 JSON",
+        ),
+        (
+            {"path": "event_table", "scenario": "text_error"},
+            "接口返回非 JSON（HTTP 403）",
+            "HTTP 403",
+            "响应不是 JSON",
+        ),
+        (
+            {"path": "event_table", "scenario": "empty_body"},
+            "平台响应缺少业务码",
+            "",
+            "",
+        ),
+        (
+            {"path": "event_table", "scenario": "invalid_code"},
+            "接口返回错误",
+            "False",
+            "",
+        ),
+        (
+            {"path": "event_table", "scenario": "business_denied"},
+            "接口返回错误",
+            "9002",
+            "权限不足",
+        ),
+        (
+            {"path": "event_table", "business_code": 9001, "msg": "请求参数错误"},
+            "接口返回错误",
+            "9001",
+            "请求参数错误",
+        ),
+        (
+            {"path": "event_table", "scenario": "missing_code"},
+            "平台响应缺少业务码",
+            "",
+            "",
+        ),
+        (
+            {"path": "event_table", "scenario": "invalid_shape"},
+            "平台事件响应缺少事件列表",
+            "",
+            "",
+        ),
+        (
+            {"path": "event_table", "scenario": "event_total_conflict"},
+            "平台事件分页超出声明总数",
+            "",
+            "",
+        ),
+    ],
+)
+def test_events_only_surfaces_platform_failures(
+    tmp_path: Path,
+    fault: dict[str, object],
+    message: str,
+    platform_code: str,
+    platform_message: str,
+) -> None:
+    with running_mssp() as platform:
+        platform.inject(**fault)
+        completed = run_events_only(platform, tmp_path, "--company-id", "1001")
+    error, stdout = failure_error(completed)
+    assert error["message"] == message
+    platform = error.get("platform") or {}
+    assert platform.get("code", "") == platform_code
+    assert platform.get("message", "") == platform_message
+    assert stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("fault", "message_key"),
+    [
+        (
+            {"path": "event_table", "scenario": "business_denied"},
+            "skill.error.fetch_failed",
+        ),
+        (
+            {"path": "event_table", "scenario": "missing_code"},
+            "skill.error.missing_code",
+        ),
+        (
+            {"path": "event_table", "scenario": "html_error"},
+            "skill.error.invalid_response",
+        ),
+    ],
+)
+def test_events_only_emits_a_localized_message_key(
+    tmp_path: Path, fault: dict[str, object], message_key: str,
+) -> None:
+    with running_mssp() as platform:
+        platform.inject(**fault)
+        completed = run_events_only(platform, tmp_path, "--company-id", "1001")
+    error, stdout = failure_error(completed)
+    assert error["message_key"] == message_key
+    assert stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("scenario", "message", "platform_code", "platform_message"),
+    [
+        ("page_unavailable", "接口返回 HTTP 503", "HTTP 503", "服务内部错误"),
+        ("page_denied", "接口返回错误", "9002", "权限不足"),
+    ],
+)
+def test_events_only_surfaces_failure_on_later_page(
+    tmp_path: Path,
+    scenario: str,
+    message: str,
+    platform_code: str,
+    platform_message: str,
+) -> None:
+    with running_mssp() as platform:
+        platform.inject(path="event_table", scenario=scenario)
+        completed = run_events_only(platform, tmp_path, "--company-id", "9003")
+        counts = platform.stats()["counts"]
+    error, stdout = failure_error(completed)
+    assert error["message"] == message
+    platform = error.get("platform") or {}
+    assert platform.get("code", "") == platform_code
+    assert platform.get("message", "") == platform_message
+    assert stdout == ""
+    assert counts[PATH_EVENT_TABLE] == 2
 
 
 def test_argv_entry_renders_counts_scene_entities_events_and_attachment(
@@ -214,9 +422,11 @@ def test_401_on_service_info_is_a_structured_fatal_error(tmp_path: Path) -> None
     assert completed.returncode == 2
     assert completed.stdout == ""
     envelope = json.loads(completed.stderr.strip().splitlines()[-1])
-    assert envelope["error"]["code"] == "MSSP_FETCH_FAILED"
-    assert "客户服务项查询失败" in envelope["error"]["message"]
-    assert envelope["error"]["retryable"] is False
+    error = envelope["error"]
+    assert error["code"] == "SKILL_EXECUTION_FAILED"
+    assert "客户服务项查询失败" in error["message"]
+    assert error["platform"]["code"] == "HTTP 401"
+    assert error["retryable"] is False
 
 
 def test_500_on_event_table_degrades_and_keeps_the_report(tmp_path: Path) -> None:
@@ -312,5 +522,6 @@ def test_skill_package_shape() -> None:
     contract = SkillPackage.load(SKILL_ROOT).manifest.invocation_contract
     assert contract is not None
     assert contract.invocation == "argv"
-    assert contract.contract_schema["required"] == ["company-id"]
+    assert contract.contract_schema["properties"]["customer"]["type"] == "string"
+    assert contract.contract_schema["properties"]["events-only"]["type"] == "boolean"
     assert contract.contract_schema["properties"]["no-wecom-push"]["type"] == "boolean"

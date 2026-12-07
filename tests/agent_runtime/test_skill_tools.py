@@ -368,6 +368,21 @@ async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
     content = payload["content"]
     assert isinstance(content, str)
     assert len(content) == MAX_RESOURCE_BYTES
+    second = await _call(
+        skill_env.registry, READ_SKILL_RESOURCE_TOOL,
+        {"skill_key": SKILL_KEY, "path": "references/big.txt", "offset_bytes": payload["next_offset_bytes"]},
+    )
+    assert second["content"] == "x" * 256
+    assert "next_offset_bytes" not in second
+
+
+async def test_oversized_skill_instructions_link_to_complete_resource(tmp_path: Path) -> None:
+    body = "# Demo Skill\n\n" + "操作说明\n" * 5_000 + "END-OF-INSTRUCTIONS"
+    env = _env_for(tmp_path, {"SKILL.md": _skill_md_with_body(body)})
+    preview = await _call(env.registry, LOAD_SKILL_TOOL, {"skill_key": SKILL_KEY})
+    assert preview["instructions_truncated"] is True
+    resource = await _call(env.registry, READ_SKILL_RESOURCE_TOOL, preview["instructions_ref"])
+    assert resource["content"].rstrip().endswith("END-OF-INSTRUCTIONS")
 
 
 async def test_execute_skill_runs_entry_script(skill_env: SkillEnv) -> None:
@@ -863,6 +878,7 @@ def test_execute_description_guides_list_and_skill_paths(tmp_path: Path) -> None
     assert "do not run list first" in description
     assert "fail-closed" in description
     assert "do not ask for another confirmation" in description
+    assert "exits successfully" in description and "do not repeat the same call" in description
 
 
 class _RejectingExecutor:

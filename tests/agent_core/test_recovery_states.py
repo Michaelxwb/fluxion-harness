@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from muad_agent_core.agent.failure import denied_read_attempt
 from muad_agent_core.agent.recovery import (
     NOT_EXECUTED_CODE,
     OUTCOME_UNKNOWN_CODE,
@@ -176,6 +177,24 @@ def test_replay_tracks_pre_dispatch_denial_and_unverified_write_separately() -> 
     assert failure.blocked_attempts == {"skill:missing:sha256:x"}
     assert failure.unknown_write_targets == {"platform:x"}
     assert not failure.no_progress
+
+
+def test_replay_restores_permission_scope_from_trusted_read_preparation() -> None:
+    denied = _completed("c1", "denied", code="PLATFORM_QUERY_DENIED")
+    denied["outcome"].update({"security_disposition": "DENIED", "scope": "OPERATION"})
+    folded = fold_events(_events(
+        calls=[_declaration("c1", "execute"), _declaration("c2", "execute")],
+        prepared=[
+            {**_prepared("c1", mode="SYNC"), "effect": "READ", "retry_safety": "READ_ONLY",
+             "read_scope": "read:platform:customer", "read_parameters_hash": "query-one"},
+            {**_prepared("c2", mode="SYNC"), "effect": "READ", "retry_safety": "READ_ONLY",
+             "read_scope": "read:other", "read_parameters_hash": "query-two"},
+        ],
+        completed=[denied, _completed("c2", "ok")],
+    ))
+    state = replay_failure_state(folded, max_identical_failures=2)
+    assert state.blocked_attempt_sources == {denied_read_attempt("read:platform:customer"): "c1"}
+    assert state.failure_pending and not state.no_progress
 
 
 def test_prepared_async_with_accepted_operation_is_not_an_unknown_write() -> None:

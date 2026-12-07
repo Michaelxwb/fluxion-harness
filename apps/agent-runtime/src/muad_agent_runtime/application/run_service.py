@@ -221,6 +221,7 @@ from .finalization import (
     build_finalization_facts,
     render_cancelled,
     render_finalization,
+    render_pending_failure,
     tool_call_record,
 )
 from .finalization.maintenance import frozen_run_locale, partial_submission_reply, write_maintenance_failure
@@ -4020,9 +4021,30 @@ class RunService:
         if result.outcome == AgentRunStatus.COMPLETED:
             final_text = await self._apply_final_media(run, final_text)
             final_text = await self._drop_repeated_preview(run, final_text)
+            if result.snapshot is not None and result.snapshot.failure_state.failure_pending:
+                final_text = await self._append_pending_failure(run, result.snapshot, final_text)
         return await self._timed_finalize(
             self._finalize_run(run, submission_id, final_text, agent_key=agent_key)
         )
+
+    async def _append_pending_failure(
+        self, run: RunRecord, snapshot: TerminationSnapshot, final_text: str,
+    ) -> str:
+        """正常完成时仍有未解决失败：宿主补一段确定性说明，不信任模型一定会写。"""
+        async with get_session_factory()() as session:
+            facts = await self._finalization_facts(
+                session,
+                tenant_id=run.tenant_id,
+                run_id=run.id,
+                error_code=None,
+                snapshot=snapshot,
+            )
+            locale = await frozen_run_locale(session, run)
+        disclosure = render_pending_failure(facts, locale=locale)
+        if not disclosure or disclosure in final_text:
+            return final_text
+        base = final_text.rstrip()
+        return f"{base}\n\n{disclosure}" if base else disclosure
 
     async def _wake_tail(
         self,
@@ -4261,7 +4283,7 @@ class RunService:
         *,
         tenant_id: str,
         run_id: uuid.UUID,
-        error_code: str,
+        error_code: str | None,
         snapshot: TerminationSnapshot | None,
     ) -> FinalizationFacts:
         """读取本 Run 的审计事实并构建 facts；读取失败标记 UNKNOWN，不伪造「无失败」。"""

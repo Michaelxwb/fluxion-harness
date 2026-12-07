@@ -25,6 +25,7 @@ class ToolCall:
     name: str
     model_name: str = ""
     arguments: Mapping[str, Any] = field(default_factory=dict)
+    read_operation: ReadOperation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +34,14 @@ class AssistantTurn:
 
     message: ModelMessage
     calls: tuple[ToolCall, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReadOperation:
+    """Host-verified resource scope and canonical query parameters."""
+
+    scope: str
+    parameters_hash: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,3 +60,4 @@ class PreparedCall:
     effect: str = "EXTERNAL"
     write_targets: frozenset[str] = frozenset()
     write_operation_key: str | None = None
+    read_operation: ReadOperation | None = None

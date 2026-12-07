@@ -1,6 +1,6 @@
 ---
 name: daily-duty-report-mssp-local
-description: "每日值守总结（Smoke 测试平台 MSSP 端点）。用户只需给出客户 ID 和日期；平台定时任务按已绑定企微身份默认投递，Skill 不自己发企微。输出正文和 xlsx 附件。"
+description: "按客户名称或 ID 和日期查询安全事件数量、二级类型并生成日报（Smoke 测试平台 MSSP 端点）。支持只查事件数量和二级类型、不生成附件；平台定时任务按已绑定企微身份默认投递，Skill 不自己发企微。"
 invocation_contract:
   version: 1
   invocation: argv
@@ -10,7 +10,10 @@ invocation_contract:
       company-id:
         type: string
         pattern: "^[0-9]+$"
-        description: "客户 ID，例如 22921947"
+        description: "客户数字 ID，例如 22921947；与 customer 二选一"
+      customer:
+        type: string
+        description: "客户名称或数字 ID，例如 河北机电；与 company-id 二选一"
       date:
         type: string
         format: date
@@ -18,7 +21,9 @@ invocation_contract:
       no-wecom-push:
         type: boolean
         description: "存在时跳过企微群查询"
-    required: [company-id]
+      events-only:
+        type: boolean
+        description: "只输出客户、日期、安全事件总数和二级类型，不生成日报/附件；取数失败时以平台错误退出"
     additionalProperties: false
 ---
 
@@ -64,9 +69,25 @@ python3 scripts/run.py --company-id 1001 --date 2026-11-18 --no-wecom-push
 
 参数：
 
-- `--company-id`：必填，fixture 客户 ID（`1001`/`1002`/`1003`/`1004`/`2101`..`2111`）。
+- `--company-id` / `--customer`：二选一。`--company-id` 为数字客户 ID；`--customer` 支持客户名称，脚本会查客户目录解析 ID，多候选时返回候选列表。
 - `--date`：`YYYY-MM-DD`，缺省昨天。
 - `--no-wecom-push`：跳过只读的企微群查询。
+- `--events-only`：只输出客户、日期、安全事件总数和二级类型；不生成日报正文和附件。事件接口失败时直接以平台错误退出，便于上游展示真实业务码。
+
+```bash
+MSSP_BASE_URL=http://127.0.0.1:18080 \
+python3 scripts/run.py --customer 河北机电 --date 2026-11-18 --events-only
+```
+
+输出示例：
+
+```text
+【安全事件统计】
+客户：河北机电职业技术学院（1001）
+日期：2026-11-18
+安全事件总数：13
+二级类型：暴力破解 8；可疑外联 5
+```
 
 ## 入口 2：stdin
 
@@ -82,7 +103,8 @@ echo '{"company_id":"1001","date":"2026-11-18","no_wecom_push":true}' \
 ```
 
 业务字段优先级：`input` > `context` > 顶层。缺 `company_id` 时退出码 2，
-stderr 输出 `{"error":{"code":"MSSP_FETCH_FAILED",...}}`。
+stderr 输出通用错误封套；平台细节放在 `platform`，例如：
+`{"error":{"code":"SKILL_EXECUTION_FAILED","message":"接口返回错误","message_key":"skill.error.fetch_failed","platform":{"code":"9002","message":"权限不足"}}}`。
 
 ## 输出
 
@@ -113,99 +135,15 @@ stdout 只有正文；诊断走 stderr。正文结构：
 | 用户说法 | 参数 |
 |---|---|
 | “客户 1001” | `company_id=1001` |
+| “河北机电” | `customer=河北机电`（自动解析客户 ID） |
 | “2026-11-18 的值守日报” / “昨天的日报” | `date=2026-11-18` |
+| “只看今天的事件数量/二级类型” | 加 `events_only=true`，不生成日报 |
 | “按默认方式发我” | 平台按已绑定 IM 身份默认投递；Skill 不自己发企微 |
 
 平台调度会设置 `MUAD_TASK_ID`，此时 `run.py` / `cron_entry.py` 自动跳过 Skill
 自己的企微查群/推送，避免和平台投递重复。手工 CLI 仍可显式测试 `--no-wecom-push`
 之外的行为。
 
-## 手动导入平台做定时任务验证
+## 手动验证和故障排查
 
-```bash
-./skills/package.sh daily-duty-report-mssp-local
-# 产物：skills/daily-duty-report-mssp-local.zip
-```
-
-### 1. 启动依赖
-
-```bash
-# 共享 platform 服务（Skill 取数；Console 里就是 Smoke 测试平台那个 base URL）
-./tools/fake-business-platform/services.sh start platform
-./tools/fake-business-platform/services.sh status
-
-# 需要验证「Skill 自己经 MSSP 发企微」时才开写；平台 PUSH 不需要它
-PLATFORM_WECOM_WRITE=1 ./tools/fake-business-platform/services.sh restart platform
-```
-
-Fake 平台默认绑定 `127.0.0.1:18080`，本机 Worker 可直接访问；Worker 在容器/别的机器时，
-把 `MSSP_BASE_URL` 或 `config/api_config.json` 的 `base_url` 改成该网络内可达的地址。
-
-### 2. 导入并绑定
-
-在 Console「Skill」页导入 `skills/daily-duty-report-mssp-local.zip`、完成审批/启用，并把
-Skill 绑到测试 Agent，平台选已有的 **Smoke 测试平台（key=`smoke_platform`）**；不要新建
-MSSP 平台。`argv` 示例（fixture 固定为 `2026-11-18`）：
-
-```json
-["--company-id", "1001", "--date", "2026-11-18", "--no-wecom-push"]
-```
-
-平台既可以用上面的 `argv`，也可以只传 `input`（`run.py` 在没有 `--company-id` 时从
-stdin 读同样的业务字段）：
-
-```json
-{"company_id": "1001", "date": "2026-11-18", "no_wecom_push": true}
-```
-
-两者都没有时退出码 2。`--no-wecom-push` 表示**不**让 Skill 自己经 MSSP 查群/发企微，
-避免和平台投递重复。
-
-### 3. 验证 WebChat 展示 + 附件
-
-1. 在 WebChat 会话里创建 `SKILL_PLAN`，交付位置选站内（`NONE`），触发时间设为 2 分钟后。
-2. 触发后在原会话应看到日报正文；任务中心应能看到同一次执行。
-3. 打开附件应能下载 `report.txt` 与 `安全事件及威胁实体封堵列表-20261118.xlsx`。
-
-### 4. 验证 WECOM 主动 push
-
-1. 选择已绑定的企微入口，创建 `SKILL_PLAN`，交付位置选 `WECOM`（`PUSH`）。
-2. 触发后企业微信会话应收到日报正文和 xlsx 附件。
-3. 数据库/日志核对：
-   - `runtime.message_delivery` 的 `status=DELIVERED`、`attempt_count` 合理；
-   - Gateway 日志出现 `im_background_delivery_total` 对应的成功路径；
-   - Connector 日志里对应 bot 仍是 `CONNECTED`。
-
-> 注意：Fake MSSP 的 `--enable-wecom-write` 只控制 **Skill 自己**经 MSSP 的查群/上传/
-> 发送接口，不会真的发到企业微信；真实主动 push 由平台的 WECOM 投递链路完成。
-
-### 5. 全部场景
-
-平台链路先各验一次 WebChat 和 WECOM 投递即可；11 个业务场景的逐条口径用真实包验证：
-
-```bash
-uv run python tools/fake-business-platform/real_skill_smoke.py --company-id 2101 --date 2026-11-18
-# 2101..2111，以及 1001..1004
-```
-
-> 这只是**平台链路**的手动验证版：场景 1-11 的完整内网口径请用
-> `tools/fake-business-platform/real_skill_smoke.py` 直接跑真实 Skill 包，不要用本
-> 简化版冒充真实 Skill 的逐场景结果。
-
-## Fixtures
-
-| 客户 | 场景 |
-|---|---|
-| `1001` | 全资产，安全告警由 12 → 24，security 威胁实体 |
-| `1002` | 非全资产，企微观测模式（mock） |
-| `1003` | 空数据：日志/告警/事件/实体全 0 |
-| `1004` | 智能对抗未开通（disabled） |
-| `2101`..`2111` | 场景 1-11 的确定性输入（新增资产/组件、原有/新增源、平稳、类型变化、离线、白名单、下降、上期为零、原因不足） |
-
-## 失败行为
-
-- `service_info` 失败是致命错误（无法判断全资产/非全资产），退出码 2。
-- 日志/告警/事件/威胁实体任一失败：报告仍生成，正文追加
-  `本期以下项目取数暂不可用：…。`，退出码 0。
-- 企微只做只读查群；**不会上传或发送**。查群失败显示
-  `未获取到企业微信群，请联系管理员处理`。
+平台启动、具名失败场景、故障注入和复位步骤见 `tools/fake-business-platform/README.md`。

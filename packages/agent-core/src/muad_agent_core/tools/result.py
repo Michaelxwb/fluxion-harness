@@ -74,6 +74,7 @@ class ToolCompleted:
     follow_ups: tuple[ToolFollowUp, ...] = ()
     handler_entered: bool = False
     attempt: str | None = None
+    read_scope: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

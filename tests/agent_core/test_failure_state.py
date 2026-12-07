@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from muad_agent_core.agent.failure import (
     RETRY_GATE_UNVERIFIED_WRITE,
     FailureSignal,
+    denied_read_attempt,
     has_unverified_write,
     overlaps_unknown_write,
     record_unverified_write,
@@ -54,6 +57,19 @@ def test_threshold_still_stops_after_repeated_failures_without_success() -> None
 
     assert state.no_progress is True
     assert sum(state.identical_failures.values()) == 2
+
+
+def test_known_read_denial_blocks_the_resource_and_preserves_an_unrelated_success() -> None:
+    denied = replace(
+        _failure(retryable=False), tool="read:customer1", read_scope="read:customer1",
+        attempt="read:customer1:query1", security_disposition="DENIED",
+    )
+    previous = update_failure_state(FailureState(), denied, max_identical_failures=2)
+    independent = update_failure_state(previous, replace(_success(), tool="read:customer2"),
+                                       max_identical_failures=2)
+    assert previous == independent
+    assert independent.blocked_attempt_sources == {denied_read_attempt("read:customer1"): "call-1"}
+    assert independent.failure_pending and not independent.no_progress
 
 
 def test_non_retryable_failure_preserves_a_chance_to_respond() -> None:

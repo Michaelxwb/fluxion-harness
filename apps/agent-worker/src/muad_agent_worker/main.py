@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI
+from muad_agent_core.messages import configure_agent_messages
 from muad_agent_core.sandbox import workspace_layout_from_settings
 from muad_api import (
     database_readiness,
@@ -81,6 +82,7 @@ logger = get_logger("muad_agent_worker.main")
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings = SharedSettings()
+    configure_agent_messages(settings.agent_messages_file)
     # 启动快照：内部服务门控等热路径只读这一份，不逐请求重读 env/.env。
     app.state.settings = settings
     app.state.workspace_policy = workspace_policy_from_settings(settings)

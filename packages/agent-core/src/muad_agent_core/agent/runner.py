@@ -104,6 +104,7 @@ from .failure import (
     RETRY_GATE_UNVERIFIED_WRITE,
     FailureSignal,
     attempt_identity,
+    denied_read_attempt,
     failure_scope,
     is_effectful,
     unverified_write_sources,
@@ -441,8 +442,37 @@ def _failure_state_of(state: AgentRunState) -> FailureState:
 
 
 def _attempt_of(prepared: PreparedCall) -> str:
+    if prepared.read_operation is not None:
+        return attempt_identity(prepared.read_operation.scope, prepared.read_operation.parameters_hash)
     scope = failure_scope(prepared.call.name, skill_key=prepared.skill_key, skill_id=prepared.skill_id)
     return attempt_identity(scope, prepared.args_hash)
+
+
+def _blocked_read(call: PreparedCall, state: FailureState, attempt: str) -> ToolExecutionResult | None:
+    read = call.read_operation
+    if read is None:
+        return None
+    candidates = (denied_read_attempt(read.scope), attempt)
+    blocked = next((key for key in candidates if key in state.blocked_attempts), None)
+    if blocked is None:
+        return None
+    source = state.blocked_attempt_sources.get(blocked)
+    return failure_result(
+        call.call,
+        ToolError(
+            "TOOL_RETRY_UNSAFE",
+            "The previous platform query still blocks this operation. Other authorized queries can continue.",
+            retryable=False,
+            diagnostic={
+                "gate_reason": RETRY_GATE_BLOCKED_ATTEMPT,
+                "trigger_tool_call_id": call.call.call_id,
+                "source_tool_call_id": source,
+                "source_attempt": blocked,
+                "hint_known": True,
+            },
+        ),
+        status="BLOCKED",
+    )
 
 
 def _diagnostic_source(diagnostic: Mapping[str, object] | None) -> str:
@@ -1080,6 +1110,7 @@ class AgentRunner:
                     prepared,
                     arguments=arguments,
                     args_hash=compute_args_hash(arguments),
+                    read_operation=outcome.call.read_operation,
                 ), replace(definition, write_operation_key=None))
             return _CallOutcome(
                 outcome.call,
@@ -1098,6 +1129,9 @@ class AgentRunner:
         def gate(prepared: PreparedToolCall, definition: ToolDefinition) -> ToolExecutionResult | None:
             call = build_prepared_call(prepared, definition)
             attempt = _attempt_of(call)
+            blocked_read = _blocked_read(call, failure_state, attempt)
+            if blocked_read is not None:
+                return blocked_read
             effectful = is_effectful(call.effect, call.retry_safety.value)
             blocked = attempt in failure_state.blocked_attempts
             unknown_sources = (
@@ -1337,7 +1371,8 @@ class AgentRunner:
             state["window_limited"] = True
             return
         prepared = outcome.prepared
-        scope = failure_scope(
+        read_scope = prepared.read_operation.scope if prepared and prepared.read_operation else None
+        scope = read_scope or failure_scope(
             execution.tool_name or tool_name,
             skill_key=prepared.skill_key if prepared else None,
             skill_id=prepared.skill_id if prepared else None,
@@ -1345,6 +1380,7 @@ class AgentRunner:
         signal = FailureSignal(
             tool=scope,
             attempt=_attempt_of(prepared) if prepared else None,
+            read_scope=read_scope,
             external_started=bool(
                 outcome.handler_entered and prepared
                 and is_effectful(prepared.effect, prepared.retry_safety.value)
@@ -1440,6 +1476,10 @@ class AgentRunner:
                 completed_from_result(outcome.call, result, outcome.status),
                 handler_entered=outcome.handler_entered,
                 attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
+                read_scope=(
+                    outcome.prepared.read_operation.scope
+                    if outcome.prepared and outcome.prepared.read_operation else None
+                ),
             )
             await self._notify_tool_completed(
                 state,

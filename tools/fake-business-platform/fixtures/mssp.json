@@ -44,6 +44,23 @@
       "asset_bulk": {"count": 40, "prefix": "10.70"},
       "asset_page_fault": {"duplicate_offset": 0, "drop_positions": [5, 25]}
     },
+    "9003": {
+      "name": "事件分页客户",
+      "full_asset": true,
+      "logs": {"network": 0, "endpoint": 0},
+      "events": [
+        {
+          "count": 150,
+          "event_name": "外部攻击",
+          "manage_type": "INTERNET_THREAT",
+          "manage_sub_type": "外部威胁",
+          "event_status": "finished",
+          "service_status": 0,
+          "host_ip": "10.80.0.1"
+        }
+      ],
+      "alerts": {"default": {"count": 0}}
+    },
     "1001": {
       "name": "华东制造集团",
       "full_asset": true,

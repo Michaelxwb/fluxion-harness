@@ -62,10 +62,14 @@ def business_input(payload: dict[str, Any]) -> dict[str, Any]:
 def parse_business(payload: dict[str, Any]) -> tuple[str, str | None, bool]:
     data = business_input(payload)
     company_id = str(
-        data.get("company_id") or data.get("companyId") or data.get("cid") or ""
+        data.get("company_id") or data.get("companyId") or data.get("cid")
+        or data.get("customer") or data.get("company_name") or ""
     ).strip()
     if not company_id:
-        raise shared.FetchError("缺少 company_id（Fire input 或顶层字段）")
+        raise shared.FetchError(
+            "缺少 company_id 或 customer（Fire input 或顶层字段）",
+            message_key="skill.error.input_invalid",
+        )
     date = data.get("date") or data.get("report_date")
     date = str(date).strip() if date not in (None, "") else None
     if data.get("no_wecom_push") or data.get("no_push"):
@@ -83,10 +87,11 @@ def parse_business(payload: dict[str, Any]) -> tuple[str, str | None, bool]:
 def main() -> int:
     try:
         payload = _read_stdin_json()
-        company_id, date, no_push = parse_business(payload)
+        customer, date, no_push = parse_business(payload)
+        company_id = report.resolve_customer_id(customer)
         result = report.generate(company_id, date, no_wecom_push=no_push)
     except shared.FetchError as exc:
-        return report.fatal(str(exc))
+        return report.fatal(exc)
     sys.stdout.write(result["body"] + "\n")
     if result["tail"]:
         sys.stdout.write(result["tail"] + "\n")

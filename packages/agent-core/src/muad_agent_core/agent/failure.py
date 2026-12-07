@@ -48,6 +48,7 @@ class FailureSignal:
     hint_known: bool | None = None
     occurred_at: str = ""
     attempt: str | None = None
+    read_scope: str | None = None
     #: The call that originally produced the failure this gate/signal points at.
     source_call_id: str = ""
     external_started: bool = False
@@ -69,6 +70,10 @@ def failure_scope(tool: str, *, skill_key: str | None = None, skill_id: object =
 
 def attempt_identity(scope: str, args_hash: str) -> str:
     return f"{scope}:{args_hash}"
+
+
+def denied_read_attempt(scope: str) -> str:
+    return attempt_identity(scope, "permission")
 
 
 def overlaps_unknown_write(unknown: frozenset[str], targets: frozenset[str]) -> bool:
@@ -248,14 +253,7 @@ def update_failure_state(
             return replace(state, identical_failures=counts, failure_pending=pending)
         return state
 
-    blocked = state.blocked_attempts
-    attempt_sources = state.blocked_attempt_sources
-    if not signal.retryable and signal.attempt is not None:
-        if signal.attempt not in blocked:
-            blocked = blocked | {signal.attempt}
-        if signal.attempt not in attempt_sources and signal.tool_call_id:
-            # Repeated failures of the same unresolved attempt keep the first source.
-            attempt_sources = {**attempt_sources, signal.attempt: signal.tool_call_id}
+    blocked, attempt_sources = _blocked_attempts(state, signal)
     key_code = signal.error_code or "TOOL_FAILED"
     if key_code == "TOOL_RETRY_UNSAFE":
         key_code = "TOOL_RETRY_BLOCKED"
@@ -269,6 +267,18 @@ def update_failure_state(
         blocked_attempt_sources=attempt_sources,
         failure_pending=True,
     )
+
+
+def _blocked_attempts(state: FailureState, signal: FailureSignal) -> tuple[frozenset[str], Mapping[str, str]]:
+    blocked, sources = state.blocked_attempts, state.blocked_attempt_sources
+    attempt = signal.attempt
+    if signal.read_scope is not None and signal.security_disposition == SecurityDisposition.DENIED:
+        attempt = denied_read_attempt(signal.read_scope)
+    if signal.retryable or attempt is None or signal.read_scope is not None and signal.source_call_id:
+        return blocked, sources
+    if attempt not in sources and signal.tool_call_id:
+        sources = {**sources, attempt: signal.tool_call_id}
+    return blocked | {attempt}, sources
 
 
 def _evidence(signal: FailureSignal) -> FailureEvidence:
