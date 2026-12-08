@@ -21,6 +21,7 @@ from muad_agent_core.skill.draft_shell import (
 )
 from muad_agent_core.tools import ArtifactRef
 from muad_agent_tools.ports import (
+    DeliveryReceipt,
     DraftArchive,
     PackageArchive,
     PortError,
@@ -32,6 +33,7 @@ from muad_contracts import ResolvedSkill, RunStatus
 from ..infrastructure.db import SessionFactoryProvider
 from ..infrastructure.models.runtime import Artifact, RunRecord
 from .attachments.output_service import OutputArtifactWriter, OutputKind
+from .attachments.tools import AttachmentToolSet
 from .draft_tools import SkillDraftTools
 from .skill_tools import DraftShellContext
 
@@ -85,6 +87,14 @@ class RuntimeArtifactWritePort:
         return await self._writer.find_registered(
             relative_path=relative_path, checksum=checksum
         )
+
+
+class RuntimeDeliveryPort:
+    def __init__(self, attachments: AttachmentToolSet) -> None:
+        self._attachments = attachments
+
+    async def deliver_registered(self, artifact: ArtifactRef) -> DeliveryReceipt:
+        return await self._attachments.deliver_registered_by_id(artifact.artifact_id)
 
 
 class RuntimeExecutionLookupPort:
@@ -191,6 +201,7 @@ class RuntimeDraftPort:
 
 __all__ = [
     "RuntimeArtifactWritePort",
+    "RuntimeDeliveryPort",
     "RuntimeDraftPort",
     "RuntimeExecutionLookupPort",
     "RuntimeSkillCatalogPort",

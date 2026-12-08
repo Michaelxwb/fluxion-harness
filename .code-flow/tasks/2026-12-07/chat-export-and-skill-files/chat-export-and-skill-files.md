@@ -59,7 +59,7 @@
   - package-and-ports PASS exit=0
 ## TASK-002: 交付收据与 deliver_registered
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#5.4 交付`
 - **Scenarios**: E-05, B-02
@@ -88,12 +88,12 @@
 
 ### Checklist
 
-- [ ] 新增 `DeliveryReceipt` 与 `deliver_registered`
-- [ ] `deliver_artifact` 改为调用同一实现，文案/outcome 逐字保持
-- [ ] Runtime `DeliveryPort` adapter 调用 `deliver_registered`，返回 `DeliveryReceipt`
-- [ ] 测试覆盖 DELIVERED/DEGRADED/FAILED/UNCONFIRMED
-- [ ] 测试覆盖同一 artifact 重复交付不重复发送
-- [ ] 不引入新交付通道、不改 Gateway 契约
+- [x] 新增 `DeliveryReceipt` 与 `deliver_registered`
+- [x] `deliver_artifact` 改为调用同一实现，文案/outcome 逐字保持
+- [x] Runtime `DeliveryPort` adapter 调用 `deliver_registered`，返回 `DeliveryReceipt`
+- [x] 测试覆盖 DELIVERED/DEGRADED/FAILED/UNCONFIRMED
+- [x] 测试覆盖同一 artifact 重复交付不重复发送
+- [x] 不引入新交付通道、不改 Gateway 契约
 
 ### Spec Delta
 
@@ -104,11 +104,17 @@
 ### Log
 
 - [2026-12-08] created
+- [2026-12-08T02:48:35.207Z] started tests=d32ef82c7c6f
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T02:51:53.028Z FAIL commands=0/1 executed=1 deduped=0 elapsed=12032ms tests=d32ef82c7c6f head=26a7febe3aa5 dirty=1
+  - delivery-receipt FAIL exit=1
+- 2026-12-08T02:52:18.935Z FAIL commands=0/1 executed=1 deduped=0 elapsed=12261ms tests=d32ef82c7c6f head=26a7febe3aa5 dirty=1
+  - delivery-receipt FAIL exit=1
+- 2026-12-08T02:52:51.339Z PASS commands=1/1 executed=1 deduped=0 elapsed=12239ms tests=d32ef82c7c6f head=26a7febe3aa5 dirty=1
+  - delivery-receipt PASS exit=0
 ## TASK-003: Console 内部执行导出端点与 Runtime 客户端
 
 - **Status**: draft
