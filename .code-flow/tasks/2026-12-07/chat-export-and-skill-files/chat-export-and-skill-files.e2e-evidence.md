@@ -145,3 +145,19 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - **B-04 / B-05**：Console 中 `self-skill-creator` / `self-skill-review` 仍为 0.1.5（本地已升 0.1.6 并重新打包），且未绑定 demo01；需要先导入/绑定 0.1.6 才能验证审查器和自检。
 - **B-03**：现有可导出草稿不含二进制；需要构造含 PNG/zip 的草稿。
 - **E-05**：需要 Gateway/Connector 故障注入；当前只有单元测试覆盖，未做真实故障注入。
+
+## 企业微信实测（2026-12-08）
+
+环境：本地企微客户端“fluxion测试 BOT”，平台用户 Jahan（外部身份 XuWenBin），Agent demo01；WeCom conversation `9db38e41-07e2-4b06-b613-cf22ef8fa613`。通过 macOS UI 自动化发送消息并检查企微文件卡片。
+
+| 场景 | 结果 | 证据 |
+|---|---|---|
+| S-01 导出失败 Run | PASS | 文件 `run-5dcfac3c-d63f-4642-ad0a-b6ee3cfca154-failed.zip`，12,277 bytes，4 事件，`total=4/omitted=0`，`DELIVERED` |
+| S-02 Task 导出 | PASS | 文件 `task-4ebb54c0-7016-4c7e-870c-0d71df33acac-succeeded.zip`，4,708 bytes，3 事件，`DELIVERED` |
+| S-03 Skill 包导出 | PASS | 文件 `weather-query-1.0.3.zip`，4,081 bytes，checksum `eaa60ee041baaf15...`，与本地构建一致 |
+| S-04 key 路径导出草稿 | PASS | 文件 `draft-a9be09c1-4793-4190-a2da-55c12627004c-r8.zip`，4,081 bytes，checksum 同上 |
+| S-04 draft_id 路径导出草稿 | PASS | 同一 artifact，metadata `draft_id=a9be...`，revision 8，`DELIVERED` |
+| B-01 截断导出 | PASS | 独立会话构造 10,001 事件失败 Run，显式 ID 导出；企微回复 `truncated=true`、`complete=false`、包内 10,000、省略 1、373 KB、`DELIVERED`；seed 数据已清理 |
+| B-02 同 Run 重复导出 | PASS | 同一次回复两次调用返回同一 artifact `001cbe35-e8d3-41ef-84ae-0271cac9112d`，`deduplicated=false` → `true`，企微只新增一个文件 |
+
+未执行：E-01/E-02/E-03/E-04/E-05、B-03、B-04、B-05、S-05 正式 Skill 复跑；E-01 需要第二个平台用户，B-04/B-05 需要把 self-skill-review/creator 0.1.6 导入企微 Agent。
