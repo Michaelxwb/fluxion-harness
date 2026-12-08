@@ -179,7 +179,16 @@ class SchedulerLoop:
         """到期 Schedule 扫描与执行：独立循环（监督器按自己的心跳看停顿）。"""
         while True:
             try:
-                await self.run_due()
+                moment = await self._pg_clock()
+                settings_cache: dict[str, PlatformSettings] = {}
+                while True:
+                    processed = await self.run_due(
+                        now=moment, settings_cache=settings_cache
+                    )
+                    if processed == 0:
+                        break
+                    # 同一 moment 继续清积压；每批仍是独立短事务，不长时间占用。
+                    record_loop_tick("worker.scheduler.fire", "ok")
             except Exception:
                 logger.exception("scheduler_loop_tick_failed")
                 record_loop_tick("worker.scheduler.fire", "failed")
@@ -217,7 +226,12 @@ class SchedulerLoop:
         self._last_sweep_at = moment
         return await self._deadline_sweeper.sweep(now=moment)
 
-    async def run_due(self, *, now: datetime | None = None) -> int:
+    async def run_due(
+        self,
+        *,
+        now: datetime | None = None,
+        settings_cache: dict[str, PlatformSettings] | None = None,
+    ) -> int:
         """一轮内连续处理全部到期 Schedule（上限 `scheduler_batch_size`），返回处理数。
 
         每轮只处理一条时，同一分钟到期的 Schedule 一多就会排队超过 `misfire_grace_sec`
@@ -232,7 +246,7 @@ class SchedulerLoop:
                 break
             seen.add(due.id)
             try:
-                await self._process(due, moment)
+                await self._process(due, moment, settings_cache=settings_cache)
             except Exception:
                 logger.exception("schedule_trigger_failed", extra={"schedule_id": str(due.id)})
         return len(seen)
@@ -377,7 +391,13 @@ class SchedulerLoop:
 
     # ----------------------------------------------------------------- 本次 occurrence
 
-    async def _process(self, due: DueSchedule, moment: datetime) -> uuid.UUID | None:
+    async def _process(
+        self,
+        due: DueSchedule,
+        moment: datetime,
+        *,
+        settings_cache: dict[str, PlatformSettings] | None = None,
+    ) -> uuid.UUID | None:
         revision = await self._revision(due)
         if revision is None:
             logger.warning(
@@ -385,7 +405,11 @@ class SchedulerLoop:
                 extra={"schedule_id": str(due.id), "revision_id": str(due.current_revision_id)},
             )
             return None
-        settings = await self._task_settings(due.tenant_id)
+        settings = None if settings_cache is None else settings_cache.get(due.tenant_id)
+        if settings is None:
+            settings = await self._task_settings(due.tenant_id)
+            if settings_cache is not None:
+                settings_cache[due.tenant_id] = settings
         policy = self._policy(revision)
         plan = self._plan(due, revision, moment, settings.task.misfire_grace_sec, policy)
         if plan is None:

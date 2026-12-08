@@ -94,6 +94,26 @@ class TestWallClockSlots:
         assert event.type == "DST_GAP_SKIPPED"
         assert (event.local_date, event.local_time) == ("2026-03-08", "02:30:00")
 
+    def test_hourly_cron_keeps_the_0300_slot_across_spring_forward(self) -> None:
+        rule = _cron("0 * * * *", timezone=NEW_YORK)
+        first = initial_fire_at(rule, datetime(2026, 3, 8, 6, 0, tzinfo=UTC))
+        assert first.next_fire_at == datetime(2026, 3, 8, 7, 0, tzinfo=UTC)  # 03:00 EDT
+        plan = plan_occurrence(
+            rule=rule,
+            next_fire_at=first.next_fire_at,
+            now=first.next_fire_at,
+            grace_sec=300,
+            occurrence_count=0,
+        )
+        assert plan.action is PlanAction.FIRE
+        assert plan.next_fire_at == datetime(2026, 3, 8, 8, 0, tzinfo=UTC)  # 04:00 EDT
+
+    def test_cron_at_0200_and_0300_fires_the_0300_slot(self) -> None:
+        rule = _cron("0 2,3 * * *", timezone=NEW_YORK)
+        advance = initial_fire_at(rule, datetime(2026, 3, 8, 6, 0, tzinfo=UTC))
+        assert advance.next_fire_at == datetime(2026, 3, 8, 7, 0, tzinfo=UTC)
+        assert [event.local_time for event in advance.gap_events] == ["02:00:00"]
+
     def test_fold_slot_fires_once_and_audits_the_second_mapping(self) -> None:
         rule = _cron("30 1 * * *")
         # 2026-11-01 01:30 美东出现两次：第一次 05:30Z（EDT），第二次 06:30Z（EST）。

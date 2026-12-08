@@ -16,10 +16,12 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from muad_agent_worker.infrastructure.models.task import TaskExecution
+import sqlalchemy as sa
+from muad_agent_worker.infrastructure.models.task import ScheduleFire, TaskExecution
 from muad_agent_worker.scheduler.service import TASK_DEADLINE_EXCEEDED, SchedulerLoop
 from muad_common import SharedSettings
 from muad_contracts import load_schedule_snapshot
+from muad_contracts.platform_settings import PlatformSettings
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import fetch_task, persist_task
@@ -51,6 +53,37 @@ async def test_run_due_fires_every_due_schedule_in_one_tick(tenant: TenantContex
         rows = await fires(tenant, item.schedule_id)
         assert [row.status for row in rows] == ["EXECUTION_CREATED"]
         assert len(await _executions(tenant, item.schedule_id)) == 1
+
+
+async def test_due_backlog_drains_at_one_moment_with_one_settings_fetch(
+    tenant: TenantContext,
+) -> None:
+    """1,000 条同一时刻到期：用同一 moment 连续小批次清空，不把尾部误判 MISFIRE。"""
+    for _ in range(1000):
+        await seed(tenant, next_fire_at=SLOT)
+    settings = SettingsClient({"schedule": {"max_fires_per_day_per_user": 2000}})
+    loop = loop_for(tenant, MaterialsClient(materials_for()), settings_client=settings)
+    cache: dict[str, PlatformSettings] = {}
+    batches: list[int] = []
+    while True:
+        processed = await loop.run_due(now=SLOT, settings_cache=cache)
+        batches.append(processed)
+        if processed == 0:
+            break
+
+    assert sum(batches) == 1000
+    assert batches[0] == 100, "每批仍受 scheduler_batch_size 限制"
+    assert settings.calls == 1, "drain cycle 内按 tenant 复用设置"
+    async with tenant.session_factory() as session:
+        statuses = list(
+            await session.scalars(
+                sa.select(ScheduleFire.status).where(
+                    ScheduleFire.tenant_id == tenant.tenant_id
+                )
+            )
+        )
+    assert statuses.count("EXECUTION_CREATED") == 1000
+    assert "MISFIRE" not in statuses
 
 
 async def test_cron_advances_next_fire_at_on_the_schedule_timezone(

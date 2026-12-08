@@ -417,7 +417,7 @@ Outbox：`_ClaimedOutbox` 记录 `attempts_before`；设置不可用时 CAS 恢�
   - delivery-reliability PASS exit=0
 ## TASK-008: 调度 DST 与到期积压
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#5.6-dst-gap-跳过下一个真实触发点、#5.7-到期积压被误判-misfire
 - **Scenarios**: S-09
@@ -448,11 +448,11 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
 
 ### Checklist
 
-- [ ] 纽约 2026-03-08 每小时 cron 在 03:00 触发（01:00 → 03:00 → 04:00）。
-- [ ] `0 2,3 * * *` 的 03:00 触发。
-- [ ] 1,000 条 09:00 due 全部产生 Fire，没有 MISFIRE；settings 调用次数 = tenant 数。
-- [ ] `occurrence_count` 和 `max_occurrences` 在 gap 场景不偏移。
-- [ ] 单条失败不影响同轮其他 Schedule。
+- [x] 纽约 2026-03-08 每小时 cron 在 03:00 触发（01:00 → 03:00 → 04:00）。
+- [x] `0 2,3 * * *` 的 03:00 触发。
+- [x] 1,000 条 09:00 due 全部产生 Fire，没有 MISFIRE；settings 调用次数 = tenant 数。
+- [x] `occurrence_count` 和 `max_occurrences` 在 gap 场景不偏移。
+- [x] 单条失败不影响同轮其他 Schedule。
 
 ### Spec Delta
 
@@ -464,11 +464,13 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：DST 仍 UTC 游标；`run_due` 仍 100 条/轮 + 10s poll，1,000 条尾部必 MISFIRE；每条 due 重新取 settings
+- [2026-12-08T20:25:49.944Z] started tests=714a645c785b
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:26:34.606Z PASS commands=1/1 executed=1 deduped=0 elapsed=44532ms tests=714a645c785b head=ae5630374321 dirty=1
+  - scheduler-dst-and-backlog PASS exit=0
 ## TASK-009: 嵌套 Batch 与混合消息
 
 - **Status**: draft
