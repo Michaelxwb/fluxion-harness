@@ -285,7 +285,7 @@
   - skill-package-export PASS exit=0
 ## TASK-006: Skill 过程文件与交付物分离
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#6 Skill 过程文件与交付物分离`
 - **Scenarios**: S-05, B-04, B-05
@@ -314,14 +314,14 @@
 
 ### Checklist
 
-- [ ] `self-skill-creator` Step 5/6：DATA/OUTPUT 分离、输出目录自检、出现过程文件判失败
-- [ ] `references/skill-output-dir.md`：禁止文件示例、交付前自检
-- [ ] `self-skill-review` SS-R010：DATA/OUTPUT 都允许；`/tmp` 仅临时；其他绝对路径/未使用目录报错
-- [ ] `business-skill-python/scripts/run.py`：DATA 状态示例，OUTPUT 只写 `result.json`
-- [ ] 模板 README/SKILL.md、`skills/README.md` 同步
-- [ ] 测试覆盖 DATA 写入通过、`/tmp` warning、绝对路径报错、模板运行后 OUTPUT 只有 `result.json`
-- [ ] 不新增 `outputs` 白名单，不改 `collect_outputs`
-- [ ] `asset-discovery` 平台草稿按 S-05 单独验收
+- [x] `self-skill-creator` Step 5/6：DATA/OUTPUT 分离、输出目录自检、出现过程文件判失败
+- [x] `references/skill-output-dir.md`：禁止文件示例、交付前自检
+- [x] `self-skill-review` SS-R010：DATA/OUTPUT 都允许；`/tmp` 仅临时；其他绝对路径/未使用目录报错
+- [x] `business-skill-python/scripts/run.py`：DATA 状态示例，OUTPUT 只写 `result.json`
+- [x] 模板 README/SKILL.md、`skills/README.md` 同步
+- [x] 测试覆盖 DATA 写入通过、`/tmp` warning、绝对路径报错、模板运行后 OUTPUT 只有 `result.json`
+- [x] 不新增 `outputs` 白名单，不改 `collect_outputs`
+- [x] `asset-discovery` 平台草稿按 S-05 单独验收
 
 ### Spec Delta
 
@@ -340,7 +340,12 @@
 ### Log
 
 - [2026-12-08] created
+- [2026-12-08T03:03:49.099Z] started tests=7e24bc183c03
 
 ### Verification
 
 - 尚未执行
+- 2026-12-08T03:05:41.536Z FAIL commands=0/1 executed=1 deduped=0 elapsed=11232ms tests=7e24bc183c03 head=f17d80c338a0 dirty=1
+  - skill-file-separation FAIL exit=1
+- 2026-12-08T03:06:13.907Z PASS commands=1/1 executed=1 deduped=0 elapsed=10512ms tests=7e24bc183c03 head=f17d80c338a0 dirty=1
+  - skill-file-separation PASS exit=0

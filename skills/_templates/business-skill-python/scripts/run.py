@@ -139,6 +139,13 @@ def main() -> int:
         raise RuntimeError(f"{PLATFORM} returned HTTP {response.status_code}")
 
     result = {"ok": True, "status": response.status_code}
+    data_root = os.environ.get("SKILL_DATA_DIR", "").strip()
+    if data_root:
+        state_dir = Path(data_root) / SKILL_NAME
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "last-run.json").write_text(
+            json.dumps(result, ensure_ascii=False), encoding="utf-8"
+        )
     out_dir = os.environ.get("SKILL_OUTPUT_DIR", "").strip()
     if out_dir:
         target = Path(out_dir)

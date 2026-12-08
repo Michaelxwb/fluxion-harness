@@ -135,7 +135,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 若 Step 1 确认要对接平台或有确定性逻辑，在 `scripts/` 下写 Python 脚本（默认入口 `scripts/run.py`）。脚本里三件事必须做对：
 
 1. **登录态与业务请求拆分**：先调用 `session-manager get-state --skill-name <skill>`（`<skill>` 硬编码且等于 manifest `name`；单平台/多平台都用这一种），从返回的 `sessionStateFile` 读取平台 `cookies` 与 `requestProfile`（`baseUrl` / `hostHeader` / `staticHeaders`），再用 `requests` 发请求。平台名按字面量写，必须与 `muad.skill.json` 的 `platforms` 一致（不是 skill 名）。`--platform` 是 agent 工作区/排查工具的单平台入口，不用于 Skill 脚本。不要用 `subprocess` 调 `curl`/`wget` 发业务请求。
-2. **写文件路径用 `os.environ.get("SKILL_OUTPUT_DIR")`**；为空时不要写文件。
+2. **状态与交付物分开**：跨调用状态、缓存、原始响应、过程 JSON 写 `SKILL_DATA_DIR/<skill-name>/`；本次最终交付物写 `SKILL_OUTPUT_DIR`；临时文件只写 `/tmp`。不要覆盖这两个变量，也不要把过程文件写进输出目录。
 3. **真实执行失败写 stderr 并 exit 非 0**（fail loud）。成功 stdout 只保留一个机器可读结果。接入 `customer-devices` 契约时，有效空结果和需要选择使用对应的结构化业务结果并正常退出。
 
 每个文件都用 `skill_draft`（action=`write`） 写；每次 write 成功后 revision 会递增，下一次写入必须用新 revision。
@@ -148,6 +148,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - [ ] 若声明了 `platforms`：脚本调用 `session-manager get-state`，从状态文件取 cookies/baseUrl；平台名与 `platforms` 一致
 - [ ] 脚本用 `requests` 发业务请求；没有手工拼装凭据/内部 URL
 - [ ] 持久状态写 `SKILL_DATA_DIR`，运行结果写 `SKILL_OUTPUT_DIR`，不写 Skill 根目录或覆盖平台目录变量
+- [ ] 跑完后列出 `SKILL_OUTPUT_DIR`：只允许最终交付物；出现 `last_session.json`、`*_raw.json`、时间戳过程 JSON、`*.tmp`、`__pycache__` 判失败，移到 `SKILL_DATA_DIR` 或 `/tmp`
 - [ ] 失败路径写 stderr 且 exit 非 0；成功 stdout 只有一个机器可读结果
 - [ ] `SKILL.md` frontmatter 至少 `name`/`description`；默认可执行 Skill 必须有 `invocation_contract`（缺失会被导入拒绝），且只描述默认入口
 - [ ] 契约 `invocation` 与实际入口一致：`argparse` → `argv`，读 stdin → `stdin`

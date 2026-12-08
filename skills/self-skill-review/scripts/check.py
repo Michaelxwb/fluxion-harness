@@ -470,17 +470,27 @@ def _check_output_dir(path: Path, target: Path, source: str, tree, parents) -> l
             continue
         literals = _string_constants(node)
         if any(value.startswith("/") for value in literals):
+            temporary = all(
+                value == "/tmp" or value.startswith("/tmp/")
+                for value in literals
+                if value.startswith("/")
+            )
             findings.append(_finding(
                 "SS-R010", path, target, node.lineno,
-                "file write uses an absolute path; write under SKILL_OUTPUT_DIR",
+                (
+                    "/tmp is only for disposable temporary files; do not persist state there"
+                    if temporary
+                    else "file write uses an absolute path; write under SKILL_OUTPUT_DIR or SKILL_DATA_DIR"
+                ),
+                severity="warning" if temporary else "error",
             ))
             continue
         function = _enclosing_function(node, parents)
         scope = ast.get_source_segment(source, function) if function else source
-        if "SKILL_OUTPUT_DIR" not in (scope or ""):
+        if "SKILL_OUTPUT_DIR" not in (scope or "") and "SKILL_DATA_DIR" not in (scope or ""):
             findings.append(_finding(
                 "SS-R010", path, target, node.lineno,
-                "file write does not use SKILL_OUTPUT_DIR",
+                "file write does not use SKILL_OUTPUT_DIR or SKILL_DATA_DIR",
             ))
     return findings
 
