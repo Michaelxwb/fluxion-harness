@@ -53,6 +53,8 @@ class RenderedExport:
     truncated: bool = False
     complete: bool = True
     event_count: int = 0
+    omitted_events: int = 0
+    total_events: int = 0
 
     @property
     def filename(self) -> str:
@@ -402,9 +404,11 @@ def render_zip(report: Mapping[str, Any]) -> bytes:
     return buffer.getvalue()
 
 
-def _mark_truncated(result: dict[str, Any]) -> None:
+def _mark_truncated(result: dict[str, Any], *, omitted_events: int = 0) -> None:
     truncation = dict(result.get("truncation") or {})
     truncation["truncated"] = True
+    if omitted_events:
+        truncation["omitted_events"] = int(truncation.get("omitted_events") or 0) + omitted_events
     result["truncation"] = truncation
     quality = dict(result.get("data_quality") or {})
     quality["export_truncated"] = True
@@ -412,32 +416,41 @@ def _mark_truncated(result: dict[str, Any]) -> None:
     result["data_quality"] = quality
 
 
-def fit_report(report: Mapping[str, Any], max_bytes: int, *, max_events: int | None = None) -> dict[str, Any]:
-    """Keep the package bounded while preserving the primary failure and a timeline window."""
-    result = dict(report)
+def _trim_timeline(result: dict[str, Any], limit: int) -> None:
     timeline = _list(result.get("timeline"))
-    limit = max_events or max(40, len(timeline) // 2)
-    if len(timeline) > limit:
-        primary = (result.get("diagnosis") or {}).get("primary_failure") or {}
-        primary_seq = primary.get("seq") if isinstance(primary, Mapping) else None
-        keep: list[Any] = timeline[:20]
-        if primary_seq is not None:
-            keep.extend(
-                item for item in timeline if isinstance(item, Mapping) and item.get("seq") == primary_seq
-            )
-        keep.extend(timeline[-20:])
-        deduped: list[Any] = []
-        seen: set[Any] = set()
-        for item in keep:
-            marker = item.get("seq") if isinstance(item, Mapping) else id(item)
-            if marker not in seen:
-                seen.add(marker)
-                deduped.append(item)
-        result["timeline"] = deduped
-        truncation = dict(result.get("truncation") or {})
-        truncation.update(omitted_events=len(timeline) - len(deduped))
-        result["truncation"] = truncation
-        _mark_truncated(result)
+    if len(timeline) <= limit:
+        return
+    primary = (result.get("diagnosis") or {}).get("primary_failure") or {}
+    primary_seq = primary.get("seq") if isinstance(primary, Mapping) else None
+    keep: list[Any] = timeline[:20]
+    if primary_seq is not None:
+        keep.extend(
+            item for item in timeline if isinstance(item, Mapping) and item.get("seq") == primary_seq
+        )
+    keep.extend(timeline[-20:])
+    deduped: list[Any] = []
+    seen: set[Any] = set()
+    for item in keep:
+        marker = item.get("seq") if isinstance(item, Mapping) else id(item)
+        if marker not in seen:
+            seen.add(marker)
+            deduped.append(item)
+    result["timeline"] = deduped
+    _mark_truncated(result, omitted_events=len(timeline) - len(deduped))
+
+
+def fit_report(report: Mapping[str, Any], max_bytes: int, *, max_events: int | None = None) -> dict[str, Any]:
+    """Keep the package bounded without an arbitrary 50% timeline cut.
+
+    ``max_events`` is the configured event budget (the repository already enforces it).
+    Timeline trimming here only happens for a caller-supplied budget or as a last
+    resort after dropping non-core sections to satisfy ``max_bytes``.
+    """
+    result = dict(report)
+    if max_events is not None and len(_list(result.get("timeline"))) > max_events:
+        _trim_timeline(result, max_events)
+    if len(render_json(result)) <= max_bytes:
+        return result
     while len(render_json(result)) > max_bytes and isinstance(result.get("supplemental"), Mapping):
         supplemental = _mapping(result.get("supplemental"))
         if not supplemental:
@@ -445,15 +458,34 @@ def fit_report(report: Mapping[str, Any], max_bytes: int, *, max_events: int | N
         supplemental.pop(next(iter(supplemental)))
         result["supplemental"] = supplemental
         _mark_truncated(result)
+    if len(render_json(result)) > max_bytes:
+        _trim_timeline(result, 40)
     return result
 
 
-def render_report(report: Mapping[str, Any], store_format: str, *, max_bytes: int) -> RenderedExport:
-    fitted = fit_report(report, max_bytes)
+def render_report(
+    report: Mapping[str, Any],
+    store_format: str,
+    *,
+    max_bytes: int,
+    max_events: int | None = None,
+) -> RenderedExport:
+    fitted = fit_report(report, max_bytes, max_events=max_events)
+    timeline = _list(fitted.get("timeline"))
+    truncation = _mapping(fitted.get("truncation"))
+    reported_total = truncation.get("total_events")
+    total_events = (
+        int(reported_total)
+        if isinstance(reported_total, int) and not isinstance(reported_total, bool)
+        else len(timeline) + int(truncation.get("omitted_events") or 0)
+    )
+    omitted_events = max(0, total_events - len(timeline))
     flags = {
-        "truncated": bool(_mapping(fitted.get("truncation")).get("truncated")),
+        "truncated": bool(truncation.get("truncated")),
         "complete": bool(_mapping(fitted.get("data_quality")).get("complete")),
-        "event_count": len(_list(fitted.get("timeline"))),
+        "event_count": len(timeline),
+        "omitted_events": omitted_events,
+        "total_events": total_events,
     }
     if store_format.upper() == "JSON":
         return RenderedExport(render_json(fitted), "application/json", "json", **flags)

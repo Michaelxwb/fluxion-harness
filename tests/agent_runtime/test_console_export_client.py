@@ -24,6 +24,8 @@ async def test_export_run_sends_identity_and_parses_headers() -> None:
                 "X-Export-Truncated": "false",
                 "X-Export-Complete": "true",
                 "X-Export-Event-Count": "7",
+                "X-Export-Omitted-Events": "2",
+                "X-Export-Total-Events": "9",
             },
         )
 
@@ -43,6 +45,8 @@ async def test_export_run_sends_identity_and_parses_headers() -> None:
     assert result.content == b"zip-bytes"
     assert result.filename == "run-1-failed.zip"
     assert result.event_count == 7
+    assert result.omitted_events == 2
+    assert result.total_events == 9
     headers = captured["headers"]
     assert headers["x-internal-service"] == "svc"
     assert headers["x-tenant-id"] == "tenant"

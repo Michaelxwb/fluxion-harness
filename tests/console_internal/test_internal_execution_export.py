@@ -8,12 +8,14 @@ import zipfile
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from muad_console_platform.application.execution_export_settings import ExecutionExportSettings
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.main import app
 from sqlalchemy import text
 
 from console_internal.conftest import TenantContext
 from tests.console_platform.execution_export_fixtures import (
+    RunSeed,
     _run,
     repo_session,
     seed_event_payload,
@@ -88,13 +90,11 @@ async def test_internal_run_export_without_admin_session(tenant: TenantContext) 
         assert "report.json" in archive.namelist()
 
 
-async def test_internal_run_export_truncation_flags_match_package(
-    tenant: TenantContext,
-) -> None:
+async def _seed_events(tenant: TenantContext, count: int) -> RunSeed:
     seed = await _run(tenant, status="FAILED", error_code="RUN_NO_PROGRESS")
     async with repo_session()() as session:
         async with session.begin():
-            for seq in range(1, 121):
+            for seq in range(1, count + 1):
                 await seed_event_payload(
                     session,
                     tenant,
@@ -103,6 +103,43 @@ async def test_internal_run_export_truncation_flags_match_package(
                     event_type="RUN_STAGE",
                     payload='{"status": "RUNNING"}',
                 )
+    return seed
+
+
+async def test_internal_run_export_does_not_truncate_within_budget(
+    tenant: TenantContext,
+) -> None:
+    seed = await _seed_events(tenant, 120)
+
+    async with _anonymous_client() as client:
+        response = await client.get(
+            f"/internal/runtime/runs/{seed.run_id}/export",
+            headers=service_headers(tenant.tenant_id),
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["x-export-truncated"] == "false"
+    assert response.headers["x-export-complete"] == "true"
+    assert response.headers["x-export-event-count"] == "120"
+    assert response.headers["x-export-omitted-events"] == "0"
+    assert response.headers["x-export-total-events"] == "120"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        report = json.loads(archive.read("report.json"))
+    assert report["truncation"]["truncated"] is False
+    assert report["data_quality"]["complete"] is True
+    assert len(report["timeline"]) == 120
+
+
+async def test_internal_run_export_truncation_flags_match_package(
+    tenant: TenantContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ExecutionExportSettings,
+        "from_shared",
+        classmethod(lambda cls, settings=None: ExecutionExportSettings(max_events=40)),
+    )
+    seed = await _seed_events(tenant, 120)
 
     async with _anonymous_client() as client:
         response = await client.get(
@@ -113,10 +150,14 @@ async def test_internal_run_export_truncation_flags_match_package(
     assert response.status_code == 200, response.text
     assert response.headers["x-export-truncated"] == "true"
     assert response.headers["x-export-complete"] == "false"
+    assert response.headers["x-export-event-count"] == "40"
+    assert response.headers["x-export-omitted-events"] == "80"
+    assert response.headers["x-export-total-events"] == "120"
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         report = json.loads(archive.read("report.json"))
     assert report["truncation"]["truncated"] is True
-    assert report["truncation"]["omitted_events"] > 0
+    assert report["truncation"]["omitted_events"] == 80
+    assert report["truncation"]["total_events"] == 120
     assert report["data_quality"]["complete"] is False
     assert int(response.headers["x-export-event-count"]) == len(report["timeline"])
 

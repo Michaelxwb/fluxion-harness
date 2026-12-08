@@ -122,7 +122,7 @@
 - **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#4.1 Console 内部端点`, `#4.2 Runtime 客户端`
 - **Scenarios**: E-04, B-01
 - **Spec-Refs**: api/harness-api, im/harness-im
-- **Paths**: apps/console-platform/backend/src/muad_console_platform/api/internal_runtime.py, apps/console-platform/backend/src/muad_console_platform/api/execution_export.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/console_client.py, tests/console_internal/test_internal_execution_export.py, tests/agent_runtime/test_console_export_client.py
+- **Paths**: apps/console-platform/backend/src/muad_console_platform/api/internal_runtime.py, apps/console-platform/backend/src/muad_console_platform/api/execution_export.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/execution_export_repository.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/console_client.py, tests/console_internal/test_internal_execution_export.py, tests/agent_runtime/test_console_export_client.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -133,7 +133,7 @@
 [
   {
     "id": "internal-export-api",
-    "argv": ["uv", "run", "pytest", "-q", "tests/console_internal/test_internal_execution_export.py", "tests/agent_runtime/test_console_export_client.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/console_internal/test_internal_execution_export.py", "tests/agent_runtime/test_console_export_client.py", "tests/console_platform/test_execution_export_render.py", "tests/console_platform/test_execution_export_business_fields.py"],
     "timeout": 300,
     "parallel": true
   }
@@ -148,6 +148,7 @@
 
 - [x] Console 两个内部端点：服务身份、HeaderTenantId、无 AdminAccount、复用 `ExecutionExportService`
 - [x] `execution_export_response` 增加 `X-Export-Filename`，公开端点保持兼容
+- [x] E2E B-01：事件截断只认 `max_events`；不再按 `len/2` 二次裁剪；`truncated`/`complete`/`event_count`/`omitted_events`/`total_events` 从最终渲染结果计算
 - [x] 非法格式/跨租户/不存在按现有错误处理
 - [x] Runtime `ConsoleExecutionExportClient` 读取 bytes、Content-Type、X-Export-*，带服务身份/tenant/locale/trace
 - [x] `ConsoleExportPort` adapter 只做委托，不新增 I/O
@@ -164,6 +165,7 @@
 - [2026-12-08] created
 - [2026-12-08T02:53:02.047Z] started tests=bf205f8379bc
 - [2026-12-08T03:57:04.709Z] reopen: E2E B-01: truncation flags must match rendered package
+- [2026-12-08T05:25:54.669Z] reopen: E2E B-01: remove arbitrary timeline truncation and expose omitted totals
 
 ### Verification
 
@@ -176,6 +178,8 @@
   - internal-export-api PASS exit=0
 - 2026-12-08T03:58:10.029Z PASS commands=1/1 executed=1 deduped=0 elapsed=7001ms tests=bf205f8379bc head=f1e66cb69083 dirty=1
   - internal-export-api PASS exit=0
+- 2026-12-08T05:34:05.537Z PASS commands=1/1 executed=1 deduped=0 elapsed=11075ms tests=3ce54655cb03 head=8440ff3c1d61 dirty=1 tests-changed
+  - internal-export-api PASS exit=0
 ## TASK-004: execution-export Skill 与 export_execution_record
 
 - **Status**: done
@@ -183,7 +187,7 @@
 - **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#3 授权与工具注册`, `#4.3 工具契约`, `#4.4 默认 Run 查询落点`
 - **Scenarios**: S-01, S-02, E-01, E-02, E-03, B-01, B-02
 - **Spec-Refs**: snapshot/harness-snapshot, im/harness-im, artifact/harness-skill
-- **Paths**: skills/execution-export, packages/agent-tools/src/muad_agent_tools/runtime/exports.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, tests/agent_runtime/test_export_tools.py, tests/skills/test_execution_export_skill.py
+- **Paths**: skills/execution-export, packages/agent-tools/src/muad_agent_tools/runtime/exports.py, packages/agent-tools/src/muad_agent_tools/ports.py, apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, tests/agent_runtime/test_export_tools.py, tests/agent_runtime/test_export_ports.py, tests/skills/test_execution_export_skill.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -194,7 +198,7 @@
 [
   {
     "id": "execution-export-tool",
-    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_tools.py", "tests/skills/test_execution_export_skill.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_tools.py", "tests/agent_runtime/test_export_ports.py", "tests/skills/test_execution_export_skill.py"],
     "timeout": 300,
     "parallel": true
   }
@@ -213,6 +217,7 @@
 - [x] Task 缺 execution ID 返回校验错误；Skill 指令先 `list_tasks`/`get_task`
 - [x] Console 调用使用冻结 locale；截断/完整/事件数如实返回
 - [x] 一个 artifact；同 Run 同 `(kind, execution_id, format)` 复用；不重复交付
+- [x] E2E B-02：`ArtifactWritePort.find_or_create` 端口级 singleflight，同 Run 并发导出复用同一 artifact
 - [x] `DEGRADED`/`FAILED`/`UNCONFIRMED` 保留 artifact，不回退链接
 - [x] 测试覆盖授权、默认 Run、outcome、Task ID、截断、重复、交付状态
 
@@ -226,11 +231,14 @@
 
 - [2026-12-08] created
 - [2026-12-08T03:01:28.842Z] started tests=91132084ae08
+- [2026-12-08T03:58:18.615Z] reopen: E2E B-02: same-run export must reuse one artifact
 
 ### Verification
 
 - 尚未执行
 - 2026-12-08T03:01:36.181Z PASS commands=1/1 executed=1 deduped=0 elapsed=7225ms tests=91132084ae08 head=e92ff7a745c4 dirty=1
+  - execution-export-tool PASS exit=0
+- 2026-12-08T05:34:17.850Z PASS commands=1/1 executed=1 deduped=0 elapsed=8875ms tests=088242569732 head=8440ff3c1d61 dirty=1 tests-changed
   - execution-export-tool PASS exit=0
 ## TASK-005: export_skill_package（平台版 + 草稿）
 

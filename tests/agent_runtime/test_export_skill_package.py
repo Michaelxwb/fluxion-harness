@@ -59,6 +59,43 @@ class FakeWriter:
             size=len(data),
         )
 
+    async def find_or_create(
+        self,
+        data: bytes,
+        *,
+        filename: str,
+        media_type: str,
+        kind: str,
+        metadata: object,
+        relative_path: str,
+        checksum: str,
+    ) -> tuple[ArtifactRef, bool]:
+        existing = await self.find_registered(
+            relative_path=relative_path,
+            checksum=checksum,
+        )
+        if existing is not None:
+            return (
+                ArtifactRef(
+                    artifact_id=str(existing),
+                    media_type=media_type,
+                    filename=filename,
+                    checksum=checksum,
+                    size=len(data),
+                ),
+                True,
+            )
+        return (
+            await self.save(
+                data,
+                filename=filename,
+                media_type=media_type,
+                kind=kind,
+                metadata=metadata,
+            ),
+            False,
+        )
+
 
 class FakeDelivery:
     def __init__(self, outcome: DeliveryOutcome = DeliveryOutcome.DELIVERED) -> None:

@@ -194,6 +194,12 @@ _TASK_SOURCE_RUN_SQL = """
      WHERE r.tenant_id = :tenant_id AND r.id = :run_id AND r.is_deleted = false
 """
 
+_RUN_EVENT_COUNT_SQL = """
+    SELECT count(*) AS total FROM runtime.canonical_event e
+     WHERE e.tenant_id = :tenant_id AND e.run_id = :run_id AND e.is_deleted = false
+       AND e.event_type <> 'ASSISTANT_DELTA'
+"""
+
 _TASK_SOURCE_EVENT_SQL = """
     SELECT to_jsonb(e) AS record FROM runtime.canonical_event e
      WHERE e.tenant_id = :tenant_id AND e.run_id = :run_id AND e.is_deleted = false
@@ -290,6 +296,14 @@ class ExecutionExportRepository:
             rows=tuple(dict(row["record"]) for row in rows),
         )
 
+    async def _count(self, sql: str, params: dict[str, Any]) -> int | None:
+        try:
+            async with self._session.begin_nested():
+                value = (await self._session.execute(text(sql), params)).scalar_one()
+        except SQLAlchemyError:
+            return None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     async def _snapshot(self) -> dict[str, str]:
         row = (await self._session.execute(_SNAPSHOT_SQL)).mappings().one()
         return {key: str(row[key]) for key in row}
@@ -325,11 +339,18 @@ class ExecutionExportRepository:
             sections["runtime.canonical_event"] = ExportSection(
                 status="ok", rows=events.rows[: self._settings.max_events]
             )
+            total_events = await self._count(_RUN_EVENT_COUNT_SQL, params)
             truncation.update(
                 truncated=True,
-                omitted_events=len(events.rows) - self._settings.max_events,
+                omitted_events=(
+                    max(0, total_events - self._settings.max_events)
+                    if total_events is not None
+                    else len(events.rows) - self._settings.max_events
+                ),
                 max_events=self._settings.max_events,
             )
+            if total_events is not None:
+                truncation["total_events"] = total_events
 
         operations = sections.get("runtime.tool_operation")
         operation_rows = operations.rows if operations and operations.status == "ok" else ()

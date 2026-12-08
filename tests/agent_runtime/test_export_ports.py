@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 from uuid import uuid4
@@ -33,6 +34,29 @@ class _FakeWriter:
 
     async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
         return uuid.UUID(int=1)
+
+
+class _RacyWriter:
+    def __init__(self) -> None:
+        self.saved: list[dict[str, object]] = []
+        self.existing: uuid.UUID | None = None
+
+    async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
+        await asyncio.sleep(0)
+        return self.existing
+
+    async def save(self, data: bytes, **kwargs: object) -> SimpleNamespace:
+        await asyncio.sleep(0)
+        row = SimpleNamespace(
+            id=uuid.uuid4(),
+            media_type=str(kwargs["media_type"]),
+            metadata_json={"filename": kwargs["filename"]},
+            checksum="sha256:" + "a" * 64,
+            size=len(data),
+        )
+        self.saved.append({"data": data, **kwargs})
+        self.existing = row.id
+        return row
 
 
 class _FakeDraftShell:
@@ -81,6 +105,29 @@ async def test_artifact_write_port_delegates_find_registered() -> None:
     found = await port.find_registered(relative_path="exports/run.zip", checksum="sha256:x")
 
     assert found == uuid.UUID(int=1)
+
+
+@pytest.mark.asyncio
+async def test_artifact_find_or_create_is_singleflight() -> None:
+    writer = _RacyWriter()
+    port = RuntimeArtifactWritePort(writer)  # type: ignore[arg-type]
+    call = dict(
+        filename="run.zip",
+        media_type="application/zip",
+        kind="DOCUMENT",
+        metadata={"source": "execution-export"},
+        relative_path="exports/run.zip",
+        checksum="sha256:" + "b" * 64,
+    )
+
+    results = await asyncio.gather(
+        port.find_or_create(b"payload", **call),  # type: ignore[arg-type]
+        port.find_or_create(b"payload", **call),  # type: ignore[arg-type]
+    )
+
+    assert len(writer.saved) == 1
+    assert sorted(deduplicated for _, deduplicated in results) == [False, True]
+    assert len({artifact.artifact_id for artifact, _ in results}) == 1
 
 
 @pytest.mark.asyncio

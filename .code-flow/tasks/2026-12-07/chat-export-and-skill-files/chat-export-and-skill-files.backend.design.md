@@ -146,7 +146,7 @@ Headers:
 - `ExecutionExportService` 的 `tenant_id` 谓词保证跨租户按 `COMMON_NOT_FOUND` 处理，不暴露存在性；
 - 继续使用现有日志和 `EXECUTION_EXPORT_METRIC`，不新增数据表。
 
-`execution_export_response` 增加一个 `X-Export-Filename` 响应头，值来自 `ExportedExecution.filename`，供内部客户端读取；`Content-Disposition` 保持不变，浏览器下载不受影响。
+`execution_export_response` 增加 `X-Export-Filename`、`X-Export-Omitted-Events`、`X-Export-Total-Events`，值来自最终渲染结果；`X-Export-Truncated`/`X-Export-Complete`/`X-Export-Event-Count` 也必须从同一份渲染结果计算，不能读取裁剪前的报告。`Content-Disposition` 保持不变，浏览器下载不受影响。
 
 ### 4.2 Runtime 客户端
 
@@ -154,7 +154,7 @@ Headers:
 
 - 绝对 URL 拼 Console `base_url`；
 - 带 `X-Internal-Service`、`X-Tenant-Id`、`X-Locale`、`X-Trace-Id`；
-- 读取 `content`、`content-type`、`X-Export-Filename`、`X-Export-Truncated`、`X-Export-Complete`、`X-Export-Event-Count`；
+- 读取 `content`、`content-type`、`X-Export-Filename`、`X-Export-Truncated`、`X-Export-Complete`、`X-Export-Event-Count`、`X-Export-Omitted-Events`、`X-Export-Total-Events`；
 - 超时是有界值，且不超过本次 Run 的剩余 deadline；导出是同步内存操作，不新增队列/任务；
 - 非 2xx 时按响应封套的 `error.code` 转换；无法解析时回 `COMMON_INTERNAL_ERROR`；
 - 只传 `kind`/`execution_id`/`format`/`locale`，不传用户或 Agent 身份。
@@ -181,6 +181,8 @@ Headers:
   "truncated": false,
   "complete": true,
   "event_count": 42,
+  "omitted_events": 0,
+  "total_events": 42,
   "deduplicated": false,
   "delivery": "DELIVERED | UNCONFIRMED | FAILED"
 }
@@ -199,7 +201,8 @@ Headers:
 - `format` 只接受 `zip`/`json`，默认 `zip`。
 - 导出结果只登记一个 artifact；媒体类型和文件名以 Console 返回为准。
 - 包大小超过产物上限时明确失败，不截断、不拆包。
-- 同一 Run 内以 `(kind, execution_id, format)` 生成逻辑 `relative_path`，先算 checksum，再用 `OutputArtifactWriter.find_registered(relative_path, checksum)` 复用已登记 artifact；命中时不再写新文件。交付仍走现有 `run:{run_id}:{artifact_id}` 交付键和 `source_event_id` 幂等，checkpoint 恢复后重复调用也不会产生第二个文件。
+- 事件截断只认 `ExecutionExportSettings.max_events`（repository 负责裁剪并记录精确的 omitted/total）；`render_report` 不再按 `len/2` 做任意二次裁剪。`max_bytes` 只是包大小兜底：先丢非核心 supplemental 段，仍未收敛时才做确定性时间线裁剪；所有 `truncated`/`complete`/`event_count`/`omitted_events`/`total_events` 从最终渲染结果计算。
+- 同一 Run 内以 `(kind, execution_id, format)` 生成逻辑 `relative_path`，先算 checksum，再通过 `ArtifactWritePort.find_or_create` 以 `(relative_path, checksum)` 做端口级 singleflight；命中时不再写新文件。执行所有权保证一个 Run 只在一个 Runtime 进程执行；若未来允许跨进程并发执行，再下沉到 DB advisory lock/唯一约束。交付仍走现有 `run:{run_id}:{artifact_id}` 交付键和 `source_event_id` 幂等，checkpoint 恢复后重复调用也不会产生第二个文件。
 - `UNCONFIRMED` 不自动重发；返回 artifact_id，让用户确认后再决定。用户明确要求重试时才再次调用交付。
 - 交付失败时 artifact 保留，可显式重试；不得回退成 Console 链接。
 
@@ -270,7 +273,7 @@ SELECT id FROM runtime.run_record
 ```text
 ConsoleExportPort      # 调 Console 内部导出端点，返回 bytes + headers
 ExecutionLookupPort    # 默认 Run：tenant + conversation + outcome -> run_id
-ArtifactWritePort      # save / find_registered
+ArtifactWritePort      # save / find_registered / find_or_create
 DeliveryPort           # deliver_registered(row) -> DeliveryReceipt
 SkillCatalogPort       # 当前生效 Skill 的原始 zip + checksum
 DraftPort              # 草稿 archive
@@ -329,7 +332,7 @@ SKILL_OUTPUT_DIR/              本次要交付给用户的最终文件
 | `run_id` / `conversation_id` / `agent_id` / `user_id` | 当前 Run 的归属 |
 | `media_type` | Console 返回的 zip/json；Skill 包固定 `application/zip` |
 | `storage_key` | 沿用 `OutputArtifactWriter` 的 `outbound/` 用户产物前缀，不复用 `skills/`，不新增 `exports/` 写入路径 |
-| `metadata_json` | `kind`、`filename`、`source=execution-export/skill-export`、`relative_path`（复用 `find_registered`）、目标 id、format、truncated/complete/event_count、skill_key/draft_id/revision |
+| `metadata_json` | `kind`、`filename`、`source=execution-export/skill-export`、`relative_path`（`find_or_create` 去重键）、目标 id、format、truncated/complete/event_count/omitted_events/total_events、skill_key/draft_id/revision |
 
 `ExecutionExportService` 继续使用 `execution_export_settings` 的预算；本设计不新增配置叶子。
 
@@ -369,7 +372,7 @@ API-01/02 返回二进制，沿用现有导出的二进制响应例外，不套 
 - 无 `X-Internal-Service` → 拒绝；
 - 有服务身份、无管理员会话 → 成功；
 - `tenant_id` 只来自 `X-Tenant-Id`，跨租户 Run/Task → `COMMON_NOT_FOUND`；
-- zip/json 的 `Content-Type`、`Content-Disposition`、`X-Export-Filename`、`X-Export-Truncated`、`X-Export-Complete`、`X-Export-Event-Count` 与现有服务一致；
+- zip/json 的 `Content-Type`、`Content-Disposition`、`X-Export-Filename`、`X-Export-Truncated`、`X-Export-Complete`、`X-Export-Event-Count`、`X-Export-Omitted-Events`、`X-Export-Total-Events` 与最终渲染结果一致；
 - 非法格式 → 校验错误；
 - 不查询目标 Run/Task 的 `user_id`/`agent_id`（构造同租户其他用户的数据也能导出，证明这是有意边界）。
 

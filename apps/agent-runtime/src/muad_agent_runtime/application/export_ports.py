@@ -7,6 +7,7 @@ change session boundaries, caching or delivery semantics.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
@@ -66,6 +67,7 @@ def _artifact_ref(row: Artifact) -> ArtifactRef:
 class RuntimeArtifactWritePort:
     def __init__(self, writer: OutputArtifactWriter) -> None:
         self._writer = writer
+        self._artifact_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     async def save(
         self,
@@ -89,6 +91,45 @@ class RuntimeArtifactWritePort:
         return await self._writer.find_registered(
             relative_path=relative_path, checksum=checksum
         )
+
+    async def find_or_create(
+        self,
+        data: bytes,
+        *,
+        filename: str,
+        media_type: str,
+        kind: str,
+        metadata: Mapping[str, object],
+        relative_path: str,
+        checksum: str,
+    ) -> tuple[ArtifactRef, bool]:
+        # A Run is owned by one Runtime process; this singleflight closes the
+        # find-then-save race between concurrent tool calls in the same Run.
+        key = (relative_path, checksum)
+        lock = self._artifact_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            existing = await self._writer.find_registered(
+                relative_path=relative_path, checksum=checksum
+            )
+            if existing is not None:
+                return (
+                    ArtifactRef(
+                        artifact_id=str(existing),
+                        media_type=media_type,
+                        filename=filename,
+                        checksum=checksum,
+                        size=len(data),
+                    ),
+                    True,
+                )
+            row = await self._writer.save(
+                data,
+                filename=filename,
+                media_type=media_type,
+                kind=cast(OutputKind, kind),
+                metadata=dict(metadata),
+            )
+            return _artifact_ref(row), False
 
 
 class RuntimeConsoleExportPort:

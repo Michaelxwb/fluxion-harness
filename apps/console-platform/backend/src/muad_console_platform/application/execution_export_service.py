@@ -34,6 +34,8 @@ class ExportedExecution:
     truncated: bool
     complete: bool
     event_count: int
+    omitted_events: int
+    total_events: int
 
 
 def _format(value: str) -> str:
@@ -100,7 +102,12 @@ class ExecutionExportService:
                 raise AppError(ErrorCode.COMMON_NOT_FOUND)
             diagnosis = build_diagnosis(bundle)
             report = build_report(bundle, diagnosis, locale=locale)
-            rendered: RenderedExport = render_report(report, normalized, max_bytes=self._settings.max_bytes)
+            rendered: RenderedExport = render_report(
+                report,
+                normalized,
+                max_bytes=self._settings.max_bytes,
+                max_events=self._settings.max_events,
+            )
             filename = f"{kind.lower()}-{execution_id}-{diagnosis.outcome.lower()}.{rendered.extension}"
             logger.info(
                 "execution_export",
@@ -109,6 +116,8 @@ class ExecutionExportService:
                     "execution_id": str(execution_id),
                     "format": normalized,
                     "event_count": rendered.event_count,
+                    "omitted_events": rendered.omitted_events,
+                    "total_events": rendered.total_events,
                     "truncated": rendered.truncated,
                     "complete": rendered.complete,
                     "size_bytes": len(rendered.content),
@@ -140,4 +149,6 @@ class ExecutionExportService:
             truncated=rendered.truncated,
             complete=rendered.complete,
             event_count=rendered.event_count,
+            omitted_events=rendered.omitted_events,
+            total_events=rendered.total_events,
         )

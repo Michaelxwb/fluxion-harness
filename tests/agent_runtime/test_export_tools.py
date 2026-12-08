@@ -37,6 +37,8 @@ class FakeConsole:
             truncated=True,
             complete=False,
             event_count=9,
+            omitted_events=25,
+            total_events=34,
         )
 
     async def export_task(self, **kwargs: object) -> ConsoleExportResult:
@@ -79,6 +81,43 @@ class FakeWriter:
             filename=str(kwargs["filename"]),
             checksum="sha256:" + "a" * 64,
             size=len(data),
+        )
+
+    async def find_or_create(
+        self,
+        data: bytes,
+        *,
+        filename: str,
+        media_type: str,
+        kind: str,
+        metadata: object,
+        relative_path: str,
+        checksum: str,
+    ) -> tuple[ArtifactRef, bool]:
+        existing = await self.find_registered(
+            relative_path=relative_path,
+            checksum=checksum,
+        )
+        if existing is not None:
+            return (
+                ArtifactRef(
+                    artifact_id=str(existing),
+                    media_type=media_type,
+                    filename=filename,
+                    checksum=checksum,
+                    size=len(data),
+                ),
+                True,
+            )
+        return (
+            await self.save(
+                data,
+                filename=filename,
+                media_type=media_type,
+                kind=kind,
+                metadata=metadata,
+            ),
+            False,
         )
 
 
@@ -130,6 +169,8 @@ async def test_default_run_exports_and_delivers_one_artifact() -> None:
     assert '"deduplicated": false' in result.content
     assert '"truncated": true' in result.content
     assert '"complete": false' in result.content
+    assert '"omitted_events": 25' in result.content
+    assert '"total_events": 34' in result.content
 
 
 @pytest.mark.asyncio

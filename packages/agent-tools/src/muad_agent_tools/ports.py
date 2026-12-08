@@ -26,6 +26,8 @@ class ConsoleExportResult:
     truncated: bool
     complete: bool
     event_count: int
+    omitted_events: int = 0
+    total_events: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +115,18 @@ class ArtifactWritePort(Protocol):
     ) -> ArtifactRef: ...
 
     async def find_registered(self, *, relative_path: str, checksum: str) -> UUID | None: ...
+
+    async def find_or_create(
+        self,
+        data: bytes,
+        *,
+        filename: str,
+        media_type: str,
+        kind: str,
+        metadata: Mapping[str, object],
+        relative_path: str,
+        checksum: str,
+    ) -> tuple[ArtifactRef, bool]: ...
 
 
 class DeliveryPort(Protocol):

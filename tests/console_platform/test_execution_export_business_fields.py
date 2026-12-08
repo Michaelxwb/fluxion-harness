@@ -315,7 +315,7 @@ def test_calls_csv_keeps_transport_status_next_to_business_fields() -> None:
 
 def test_truncation_keeps_failure_evidence_and_finalization() -> None:
     report = build_report(_bundle(timeline_size=200), build_diagnosis(_bundle(timeline_size=200)))
-    fitted = fit_report(report, max_bytes=200_000)
+    fitted = fit_report(report, max_bytes=200_000, max_events=100)
 
     assert fitted["truncation"]["truncated"] is True
     assert fitted["failure_evidence"] == report["failure_evidence"]

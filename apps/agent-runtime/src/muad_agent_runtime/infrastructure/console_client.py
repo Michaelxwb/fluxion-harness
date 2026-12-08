@@ -311,6 +311,12 @@ class ConsoleExecutionExportClient:
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
         try:
             event_count = int(response.headers.get("X-Export-Event-Count", "0"))
+            omitted_events = int(response.headers.get("X-Export-Omitted-Events", "0"))
+            total_events = int(
+                response.headers.get(
+                    "X-Export-Total-Events", str(event_count + omitted_events)
+                )
+            )
         except ValueError as exc:
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR)) from exc
         return ConsoleExportResult(
@@ -320,6 +326,8 @@ class ConsoleExecutionExportClient:
             truncated=response.headers.get("X-Export-Truncated", "false") == "true",
             complete=response.headers.get("X-Export-Complete", "false") == "true",
             event_count=event_count,
+            omitted_events=omitted_events,
+            total_events=total_events,
         )
 
     async def aclose(self) -> None:

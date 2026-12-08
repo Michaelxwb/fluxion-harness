@@ -16,7 +16,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from muad_agent_core.tools import (
-    ArtifactRef,
     ToolCall,
     ToolCapability,
     ToolConcurrency,
@@ -217,39 +216,29 @@ class ExecutionExportTool:
 
         relative_path = f"exports/{kind}/{execution_id}.{store_format}"
         checksum = "sha256:" + hashlib.sha256(exported.content).hexdigest()
-        existing = await self._writer.find_registered(
-            relative_path=relative_path,
-            checksum=checksum,
-        )
-        deduplicated = existing is not None
-        if existing is not None:
-            artifact = ArtifactRef(
-                artifact_id=str(existing),
-                media_type=exported.media_type,
+        try:
+            artifact, deduplicated = await self._writer.find_or_create(
+                exported.content,
                 filename=exported.filename,
+                media_type=exported.media_type,
+                kind="DOCUMENT",
+                metadata={
+                    "relative_path": relative_path,
+                    "source": "execution-export",
+                    "target_kind": kind,
+                    "target_id": str(execution_id),
+                    "format": store_format,
+                    "truncated": exported.truncated,
+                    "complete": exported.complete,
+                    "event_count": exported.event_count,
+                    "omitted_events": exported.omitted_events,
+                    "total_events": exported.total_events,
+                },
+                relative_path=relative_path,
                 checksum=checksum,
-                size=len(exported.content),
             )
-        else:
-            try:
-                artifact = await self._writer.save(
-                    exported.content,
-                    filename=exported.filename,
-                    media_type=exported.media_type,
-                    kind="DOCUMENT",
-                    metadata={
-                        "relative_path": relative_path,
-                        "source": "execution-export",
-                        "target_kind": kind,
-                        "target_id": str(execution_id),
-                        "format": store_format,
-                        "truncated": exported.truncated,
-                        "complete": exported.complete,
-                        "event_count": exported.event_count,
-                    },
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
 
         receipt = await self._delivery.deliver_registered(artifact)
         delivery, delivery_detail = _delivery_payload(receipt)
@@ -261,6 +250,8 @@ class ExecutionExportTool:
             "truncated": exported.truncated,
             "complete": exported.complete,
             "event_count": exported.event_count,
+            "omitted_events": exported.omitted_events,
+            "total_events": exported.total_events,
             "deduplicated": deduplicated,
             "delivery": delivery,
             "delivery_detail": delivery_detail,
@@ -395,30 +386,18 @@ class SkillPackageExportTool:
                 "revision": archive.revision,
             }
 
-        existing = await self._writer.find_registered(
-            relative_path=relative_path,
-            checksum=checksum,
-        )
-        deduplicated = existing is not None
-        if existing is not None:
-            artifact = ArtifactRef(
-                artifact_id=str(existing),
-                media_type=media_type,
+        try:
+            artifact, deduplicated = await self._writer.find_or_create(
+                content,
                 filename=filename,
+                media_type=media_type,
+                kind="DOCUMENT",
+                metadata=metadata,
+                relative_path=relative_path,
                 checksum=checksum,
-                size=len(content),
             )
-        else:
-            try:
-                artifact = await self._writer.save(
-                    content,
-                    filename=filename,
-                    media_type=media_type,
-                    kind="DOCUMENT",
-                    metadata=metadata,
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
 
         receipt = await self._delivery.deliver_registered(artifact)
         delivery, delivery_detail = _delivery_payload(receipt)
