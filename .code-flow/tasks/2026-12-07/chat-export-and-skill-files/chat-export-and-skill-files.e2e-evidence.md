@@ -161,3 +161,19 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 | B-02 同 Run 重复导出 | PASS | 同一次回复两次调用返回同一 artifact `001cbe35-e8d3-41ef-84ae-0271cac9112d`，`deduplicated=false` → `true`，企微只新增一个文件 |
 
 未执行：E-01/E-02/E-03/E-04/E-05、B-03、B-04、B-05、S-05 正式 Skill 复跑；E-01 需要第二个平台用户，B-04/B-05 需要把 self-skill-review/creator 0.1.6 导入企微 Agent。
+
+## E-01 其他平台用户未授权验证（WebChat，2026-12-08）
+
+前置：`execution-export` Skill 为 `user_scope=SELECTED`，仅 Jahan（`3d1a4df0-...`）持有 `skill_user_grant`；创建第二个平台用户 `e2e-no-grant-a7ec9e10`（显示名 E2E NoGrant），仅授予 demo01 Agent 访问权，不授予 `execution-export`。
+
+步骤与结果：
+
+1. 该用户通过 WebChat token 交换成功，entries 中 demo01 `allowed=true`。
+2. 第一轮发“导出最近的运行记录”，Agent 用 `ask_user` 追问数据源。
+3. 回复“本助手历史会话/执行记录，直接导出最近一次失败的 Run，调用 export_execution_record”，同一 Run 恢复并完成。
+4. Agent 回复：当前可用工具里没有 `export_execution_record`，不会伪造记录；只执行了 `list_tasks` / `list_schedules` / `search_skills` / `execute`，没有任何导出调用。
+5. DB 证据：Run `1f7f7ef9-3ebe-47c2-adf4-43c174cf9c4f` 状态 COMPLETED；`runtime_snapshot.skill_catalog_json` 不含 `execution-export`；`tool_call_audit` 无 `export_execution_record`；`artifact` 0 条；回复无附件。
+
+结论：PASS。未授权用户既看不到也调不到执行导出工具，不能拿到其他用户的执行记录。测试用户、会话、Run 与 token 已在验证后清理。
+
+跨租户场景（E-04）按用户要求本轮不验证。
