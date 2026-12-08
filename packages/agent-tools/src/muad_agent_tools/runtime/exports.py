@@ -244,8 +244,8 @@ class ExecutionExportTool:
         delivery, delivery_detail = _delivery_payload(receipt)
         payload = {
             "artifact_id": artifact.artifact_id,
-            "filename": exported.filename,
-            "size": len(exported.content),
+            "filename": artifact.filename or exported.filename,
+            "size": artifact.size,
             "format": store_format,
             "truncated": exported.truncated,
             "complete": exported.complete,
@@ -403,8 +403,8 @@ class SkillPackageExportTool:
         delivery, delivery_detail = _delivery_payload(receipt)
         payload = {
             "artifact_id": artifact.artifact_id,
-            "filename": filename,
-            "size": len(content),
+            "filename": artifact.filename or filename,
+            "size": artifact.size,
             **payload_extra,
             "deduplicated": deduplicated,
             "delivery": delivery,

@@ -105,23 +105,13 @@ class RuntimeArtifactWritePort:
     ) -> tuple[ArtifactRef, bool]:
         # A Run is owned by one Runtime process; this singleflight closes the
         # find-then-save race between concurrent tool calls in the same Run.
-        key = (relative_path, checksum)
-        lock = self._artifact_locks.setdefault(key, asyncio.Lock())
+        # The key is the logical export path, not the content checksum: two
+        # renders of the same Run can embed different generated_at/timestamps.
+        lock = self._artifact_locks.setdefault(relative_path, asyncio.Lock())
         async with lock:
-            existing = await self._writer.find_registered(
-                relative_path=relative_path, checksum=checksum
-            )
+            existing = await self._writer.find_artifact(relative_path=relative_path)
             if existing is not None:
-                return (
-                    ArtifactRef(
-                        artifact_id=str(existing),
-                        media_type=media_type,
-                        filename=filename,
-                        checksum=checksum,
-                        size=len(data),
-                    ),
-                    True,
-                )
+                return _artifact_ref(existing), True
             row = await self._writer.save(
                 data,
                 filename=filename,

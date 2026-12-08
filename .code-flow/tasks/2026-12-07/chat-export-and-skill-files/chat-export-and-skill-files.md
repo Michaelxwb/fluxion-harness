@@ -232,6 +232,7 @@
 - [2026-12-08] created
 - [2026-12-08T03:01:28.842Z] started tests=91132084ae08
 - [2026-12-08T03:58:18.615Z] reopen: E2E B-02: same-run export must reuse one artifact
+- [2026-12-08T05:39:33.464Z] reopen: B-02: dedupe by logical path, not volatile content checksum
 
 ### Verification
 
@@ -239,6 +240,8 @@
 - 2026-12-08T03:01:36.181Z PASS commands=1/1 executed=1 deduped=0 elapsed=7225ms tests=91132084ae08 head=e92ff7a745c4 dirty=1
   - execution-export-tool PASS exit=0
 - 2026-12-08T05:34:17.850Z PASS commands=1/1 executed=1 deduped=0 elapsed=8875ms tests=088242569732 head=8440ff3c1d61 dirty=1 tests-changed
+  - execution-export-tool PASS exit=0
+- 2026-12-08T05:39:43.012Z PASS commands=1/1 executed=1 deduped=0 elapsed=9370ms tests=088242569732 head=5b514aea282f dirty=1 tests-changed
   - execution-export-tool PASS exit=0
 ## TASK-005: export_skill_package（平台版 + 草稿）
 

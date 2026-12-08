@@ -35,15 +35,23 @@ class _FakeWriter:
     async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
         return uuid.UUID(int=1)
 
+    async def find_artifact(self, *, relative_path: str) -> None:
+        return None
+
 
 class _RacyWriter:
     def __init__(self) -> None:
         self.saved: list[dict[str, object]] = []
         self.existing: uuid.UUID | None = None
+        self.row: SimpleNamespace | None = None
 
     async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
         await asyncio.sleep(0)
         return self.existing
+
+    async def find_artifact(self, *, relative_path: str) -> SimpleNamespace | None:
+        await asyncio.sleep(0)
+        return self.row
 
     async def save(self, data: bytes, **kwargs: object) -> SimpleNamespace:
         await asyncio.sleep(0)
@@ -56,6 +64,7 @@ class _RacyWriter:
         )
         self.saved.append({"data": data, **kwargs})
         self.existing = row.id
+        self.row = row
         return row
 
 
@@ -120,9 +129,11 @@ async def test_artifact_find_or_create_is_singleflight() -> None:
         checksum="sha256:" + "b" * 64,
     )
 
+    # Two renders of the same export can embed different generated_at/timestamps,
+    # so the logical path (not the content checksum) must be the dedupe key.
     results = await asyncio.gather(
-        port.find_or_create(b"payload", **call),  # type: ignore[arg-type]
-        port.find_or_create(b"payload", **call),  # type: ignore[arg-type]
+        port.find_or_create(b"payload", **{**call, "checksum": "sha256:first"}),  # type: ignore[arg-type]
+        port.find_or_create(b"payload", **{**call, "checksum": "sha256:second"}),  # type: ignore[arg-type]
     )
 
     assert len(writer.saved) == 1
