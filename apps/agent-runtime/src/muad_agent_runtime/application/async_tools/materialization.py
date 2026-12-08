@@ -1,7 +1,7 @@
 """Bounded immutable inbox batches become append-only model context facts."""
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from muad_agent_core.tools.result_budget import (
@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactory
+from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolOperation, ToolResultInbox
 from ...infrastructure.models.runtime import (
     CanonicalEvent,
@@ -65,7 +66,7 @@ async def _read_batch(
         )
         if run is None:
             raise ExecutionLeaseLost("materialization source missing")
-        ensure_execution(run, identity, datetime.now(UTC))
+        ensure_execution(run, identity, await database_now(session))
         rows = tuple(
             await session.scalars(
                 select(ToolResultInbox)
@@ -176,7 +177,8 @@ async def _commit(
     prepared: PreparedToolResults,
 ) -> tuple[CanonicalEvent, ...]:
     async with factory() as session, session.begin():
-        run, _ = await lock_execution(session, identity, datetime.now(UTC))
+        now = await database_now(session)
+        run, _ = await lock_execution(session, identity, now)
         ops = {
             row.id: row
             for row in await session.scalars(
@@ -215,7 +217,12 @@ async def _commit(
         for row in rows:
             result.append(
                 await _append_result(
-                    session, run, row, ops[row.operation_id], prepared.references.get(str(row.id))
+                    session,
+                    run,
+                    row,
+                    ops[row.operation_id],
+                    prepared.references.get(str(row.id)),
+                    now=now,
                 )
             )
     return tuple(result)
@@ -228,6 +235,7 @@ async def _append_result(
     op: ToolOperation,
     ref: dict[str, JsonValue] | None,
     *,
+    now: datetime,
     mark_operation: bool = True,
 ) -> CanonicalEvent:
     payload: dict[str, JsonValue] = {
@@ -261,9 +269,9 @@ async def _append_result(
             )
         )
     ).one()
-    inbox.materialized, inbox.canonical_event_id, inbox.update_time = True, event.id, datetime.now(UTC)
+    inbox.materialized, inbox.canonical_event_id, inbox.update_time = True, event.id, now
     if mark_operation:
-        op.status, op.update_time = OperationStatus.MATERIALIZED, datetime.now(UTC)
+        op.status, op.update_time = OperationStatus.MATERIALIZED, now
     return event
 
 async def _late_batch(
@@ -311,6 +319,7 @@ async def _commit_late(
     prepared: PreparedToolResults,
 ) -> int:
     async with factory() as session, session.begin():
+        now = await database_now(session)
         locked_run = await session.scalar(
             select(RunRecord)
             .where(
@@ -374,6 +383,7 @@ async def _commit_late(
                 row,
                 ops[row.operation_id],
                 prepared.references.get(str(row.id)),
+                now=now,
                 mark_operation=False,
             )
             committed += 1

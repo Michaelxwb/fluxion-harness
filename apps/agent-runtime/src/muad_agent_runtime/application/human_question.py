@@ -128,7 +128,9 @@ class HumanQuestion:
         if request is None:
             raise RuntimeError("question was not staged")
         async with self._factory.begin() as session:
-            run, saved, now = await locked_confirmation_execution(session, self._identity)
+            run, saved, now, cancelled = await locked_confirmation_execution(session, self._identity)
+            if cancelled:
+                return
             progress_row = await _write_checkpoint(session, run, saved, progress, now)
             # 题型只由本次 `ask_user` 参数决定：没有 options 就是自由文本，绝不从同一
             # submission 的历史工具结果里推断候选（那会把自由问答悄悄变成严格选择题）。

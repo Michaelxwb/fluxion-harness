@@ -236,9 +236,7 @@ from .human_input_resolution import (
     ANSWERED,
     CANCELLED,
     EXPIRED,
-    append_human_input_resolved,
 )
-from .memory_confirmation_outcome import confirmation_result_text
 from .memory_confirmation_resume import (
     consume_confirmation,
     prepare_confirmation,
@@ -265,6 +263,11 @@ from .run_admission import (
     parse_capacity,
     queue_deadline,
     release_admission_in,
+)
+from .run_cancellation import (
+    CANCEL_EVENT,
+    RUN_COMPLETED_EVENT,
+    finalize_cancelled_run,
 )
 from .run_deadline import expire_run
 from .run_events import RUN_STAGE_EVENT, RUN_STAGE_STREAM_TYPE, EventAppend, EventWriter
@@ -581,13 +584,9 @@ RUN_ABANDONED = "RUN_ABANDONED"
 #: 初始排队期限到期（与领取竞争同一状态 CAS）：超时后不得再调用模型。
 RUN_QUEUE_TIMEOUT = "RUN_QUEUE_TIMEOUT"
 ASSISTANT_MESSAGE_EVENT = "ASSISTANT_MESSAGE"
-CANCEL_EVENT = "CANCEL"
 RUN_CREATED_EVENT = "run.created"
-RUN_COMPLETED_EVENT = "run.completed"
 RUN_FAILED_EVENT = "run.failed"
-INTERRUPT_WAITING = "WAITING"
 INTERRUPT_RESOLVED = "RESOLVED"
-INTERRUPT_CANCELLED = "CANCELLED"
 TERMINAL_STREAM_TYPES = (RUN_COMPLETED_EVENT, RUN_FAILED_EVENT)
 
 
@@ -3333,7 +3332,9 @@ class RunService:
                 .values(cancel_requested=True, update_time=now)
             )
         else:
-            await self._cancel_not_started(run, now)
+            await finalize_cancelled_run(
+                self._session, run, now, expected_status=run.status
+            )
         await self._session.commit()
         if not cooperative:
             # 提交后唤醒：未开始执行的取消写入了取消事件（同事务），订阅方立即看到。
@@ -3344,114 +3345,6 @@ class RunService:
             await self._safe_set_cancel_hint(run.id)
         await self._session.refresh(run)
         return run
-
-    async def _cancel_not_started(self, run: RunRecord, now: datetime) -> None:
-        """未开始执行的 Run：CAS 置 CANCELLED、释放准入份额、写取消事件（同一事务）。
-
-        与「领取」「排队过期」竞争同一行状态 CAS：只有一个终态，`admission_released_at` 只被
-        赢家置位一次，落败者不释放（不双扣）。调用方已持有 Run 行锁（`lock_run_source`）。
-        """
-        changed = await self._session.scalar(
-            sa.update(RunRecord)
-            .where(
-                RunRecord.id == run.id,
-                RunRecord.tenant_id == run.tenant_id,
-                RunRecord.is_deleted.is_(False),
-                RunRecord.status == run.status,
-            )
-            .values(
-                status=RunStatus.CANCELLED,
-                cancel_requested=True,
-                end_time=now,
-                lease_owner=None,
-                lease_until=None,
-                queue_stage=None,
-                update_time=now,
-            )
-            .returning(RunRecord.id)
-        )
-        if changed is None:
-            raise AppError(ErrorCode.RUN_BUSY)
-        await release_admission_in(self._session, run=run)
-        await self._close_waiting_interrupts(run, now)
-        await self._append_cancelled_events(run)
-
-    async def _close_waiting_interrupts(self, run: RunRecord, now: datetime) -> None:
-        """把仍在 WAITING 的中断标为取消，并写下可重放的关闭事实。"""
-        rows = list(
-            await self._session.scalars(
-                sa.select(RunInterrupt)
-                .where(
-                    RunInterrupt.run_id == run.id,
-                    RunInterrupt.tenant_id == run.tenant_id,
-                    RunInterrupt.status == INTERRUPT_WAITING,
-                    RunInterrupt.is_deleted.is_(False),
-                )
-                .with_for_update()
-            )
-        )
-        writer = EventWriter(self._session)
-        for row in rows:
-            row.status = INTERRUPT_CANCELLED
-            row.resolution_json = {"reason": "cancelled"}
-            row.resolved_at = now
-            row.update_time = now
-            if row.interrupt_type == "HUMAN_INPUT":
-                await append_human_input_resolved(
-                    self._session,
-                    run,
-                    row,
-                    outcome=CANCELLED,
-                )
-            elif row.interrupt_type == "MEMORY_CONFIRMATION":
-                text = confirmation_result_text(CANCELLED) or ""
-                await writer.append(
-                    tenant_id=run.tenant_id,
-                    conversation_id=run.conversation_id,
-                    run_id=run.id,
-                    event_type="MEMORY_CONFIRMATION_RESOLVED",
-                    payload={
-                        "proposal_id": str(row.id),
-                        "outcome": CANCELLED,
-                        "saved": False,
-                        "text": text,
-                        "delta": text,
-                        "reason": "cancelled",
-                    },
-                    source_event_id=row.id,
-                )
-
-    async def _append_cancelled_events(self, run: RunRecord) -> None:
-        """取消的持久事件：CANCEL 业务事实 + 终态 `RUN_COMPLETED(CANCELLED)`（SSE 排空）。
-
-        取消是用户可见的终态：用户通知与这两行**同一事务**（design §3.6）。
-        """
-        writer = self._event_writer()
-        await writer.append(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            event_type=CANCEL_EVENT,
-            payload={"reason": "cancelled"},
-        )
-        terminal_event_id = uuid.uuid4()
-        await writer.append(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            event_type="RUN_COMPLETED",
-            stream_type=RUN_COMPLETED_EVENT,
-            payload={"status": str(RunStatus.CANCELLED), "final_text": "", "reason": "cancelled"},
-            event_id=terminal_event_id,
-        )
-        await write_run_notification(
-            self._session,
-            run=run,
-            kind=KIND_RUN_COMPLETED,
-            delivery_key=run_terminal_delivery_key(run.id),
-            event_id=terminal_event_id,
-            push_messages=True,
-        )
 
     async def _safe_set_cancel_hint(self, run_id: uuid.UUID) -> None:
         try:

@@ -224,7 +224,7 @@ Gateway 已发送 `X-Internal-Service`，不改协议。测试删除 `tests/cons
   - platform-scope PASS exit=0
 ## TASK-005: Run 取消/park 与 DB 时钟
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#5.1-取消与-park-竞争、#5.10-租约迟到判定使用宿主时钟
 - **Scenarios**: S-06
@@ -255,10 +255,10 @@ DB 时钟：`materialization._read_batch/_commit` 每个事务取一次 `databas
 
 ### Checklist
 
-- [ ] 取消与 park 竞争时 Run 终态为 `CANCELLED`，不进入 `WAITING_TOOL`/`WAITING_INPUT`，会话可立即接收新消息。
-- [ ] Human Question / memory confirmation suspend 同样处理。
-- [ ] 迟到/materialization/operations 使用 PG 时钟；宿主时钟偏差测试通过。
-- [ ] 现有取消、流取消、等待状态机测试不回归。
+- [x] 取消与 park 竞争时 Run 终态为 `CANCELLED`，不进入 `WAITING_TOOL`/`WAITING_INPUT`，会话可立即接收新消息。
+- [x] Human Question / memory confirmation suspend 同样处理。
+- [x] 迟到/materialization/operations 使用 PG 时钟；宿主时钟偏差测试通过。
+- [x] 现有取消、流取消、等待状态机测试不回归。
 
 ### Spec Delta
 
@@ -278,11 +278,13 @@ DB 时钟：`materialization._read_batch/_commit` 每个事务取一次 `databas
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：`try_wait`/`locked_confirmation_execution` 仍不检查取消；PG 时钟已在部分路径落地，materialization/receipts/operations 仍用宿主时钟
+- [2026-12-08T20:09:28.727Z] started tests=daeb4002f2df
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:10:50.586Z PASS commands=1/1 executed=1 deduped=0 elapsed=81731ms tests=daeb4002f2df head=2404cb02ddc5 dirty=1
+  - run-cancel-and-clock PASS exit=0
 ## TASK-006: 迟到结果物化泄漏与锁序
 
 - **Status**: draft

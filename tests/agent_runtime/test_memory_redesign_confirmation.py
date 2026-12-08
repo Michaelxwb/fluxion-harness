@@ -253,6 +253,36 @@ async def test_memory_command_bypasses_gateway_stream_lock_but_runtime_busy_cann
         assert (await rows(stack, RunRecord))[0].status == status
 
 
+async def test_b15_cancelled_run_does_not_write_waiting_confirmation(
+    async_tool_database,
+):
+    from muad_agent_core.agent.continuation import RunnerCheckpoint
+
+    from tests.agent_runtime.memory_confirmation_support import (
+        candidate,
+        service,
+        source,
+        state,
+    )
+
+    factory, run, identity, submission = await source(async_tool_database)
+    memory = service(factory, identity, submission)
+    receipt = await memory.propose(candidate(), call_id="cancel-before-suspend")
+    assert receipt.saved is False
+
+    async with factory.begin() as session:
+        row = await session.get(RunRecord, run.id)
+        row.cancel_requested = True
+
+    await memory.suspend(RunnerCheckpoint())
+
+    current, interrupts, saved, events = await state(factory, run)
+    assert current.status == "CANCELLED"
+    assert interrupts == []
+    assert saved is None
+    assert not any(event.stream_type == "run.stage" for event in events)
+
+
 async def test_b15_runtime_only_exact_real_memory_command_can_authorize_candidate_without_prompt(
     async_tool_database,
 ):

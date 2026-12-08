@@ -90,7 +90,7 @@ class MemoryConfirmationService:
             try:
                 async with self._factory.begin() as session:
                     await ensure_no_memory_confirmation(session, self._identity)
-                    run, _, now = await locked_confirmation_execution(session, self._identity)
+                    run, _, now, _cancelled = await locked_confirmation_execution(session, self._identity)
                     event = await confirmation_source(session, run, self._submission_id)
                     if matches_user_command(event, candidate):
                         after_commit(

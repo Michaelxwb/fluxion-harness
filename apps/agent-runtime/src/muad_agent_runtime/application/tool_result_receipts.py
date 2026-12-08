@@ -1,6 +1,6 @@
 """Persist result facts and receipt metadata before acknowledging Worker delivery."""
 
-from datetime import UTC, datetime
+from datetime import datetime
 from hashlib import sha256
 from typing import cast
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -19,6 +19,7 @@ from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.async_tools import RunContinuation, ToolOperation, ToolResultInbox
 from ..infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
 from .async_tools.task_facts import (
@@ -204,7 +205,8 @@ async def receive_result(session: AsyncSession, tenant: str, request: ToolResult
     _verify(operation, request)
     task_owned = operation.owner_type == TASK_OWNER
     task_event_id = await _verify_task_receipt(session, tenant, request) if task_owned else None
-    late = _is_late(run, operation, datetime.now(UTC))
+    now = await database_now(session)
+    late = _is_late(run, operation, now)
     receipt = None if run is None else await _append_receipt(session, tenant, run, operation, request, late)
     _add_inbox(session, tenant, run, operation, request, receipt, task_event_id, fingerprint, body, late)
     operation.task_id, operation.terminal_event_id = request.task_id, request.event_id
@@ -212,9 +214,9 @@ async def receive_result(session: AsyncSession, tenant: str, request: ToolResult
         # Task owner 没有提交快照：结果到达时以子 Task 的冻结快照为准（已在上方校验）。
         operation.task_snapshot_hash = request.task_snapshot_hash
     operation.status = OperationStatus.LATE if late else OperationStatus.RESULT_RECEIVED
-    operation.completed_at, operation.update_time = request.completed_at, datetime.now(UTC)
+    operation.completed_at, operation.update_time = request.completed_at, now
     if continuation is not None and not late:
-        continuation.ready, continuation.update_time = True, datetime.now(UTC)
+        continuation.ready, continuation.update_time = True, now
     await session.flush()
     return ToolResultReceipt(event_id=request.event_id, persisted=True, duplicate=False)
 
