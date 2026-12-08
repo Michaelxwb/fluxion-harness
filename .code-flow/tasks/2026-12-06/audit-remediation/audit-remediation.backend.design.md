@@ -1,10 +1,13 @@
-# 审计修复设计（2026-12-06，2026-12-08 复核）
+# 审计修复设计（2026-12-06，2026-12-09 补充）
 
 状态：复核稿，待用户确认后作为实施基线。  
-日期：2026-12-06；复核 2026-12-08。  
+日期：2026-12-06；复核 2026-12-08，补充 2026-12-09。
+
 代码基线：原设计 `aa8ed42f`；本次复核 `9be595a8`（`aa8ed42f..9be595a8` 共 52 个提交）。
 
 复核结论：11 个 TASK（TASK-004 已移除）仍是 `draft`，没有一项完全落地；7 项已有部分基础，4 项未实现，其中 TASK-012 按部署条件暂缓。逐项证据见 §13。
+
+2026-12-09 补充生产沙箱事故修复，以及 Worker 槽位补位、队列深度采样和共享 PVC 产物登记三项吞吐改造。现场证据、实现边界和验收口径见 §16。
 
 ## 1. 背景与目标
 
@@ -49,6 +52,8 @@
 | B 正确性 | 19 | 长 Run 丢失 WeCom 回复目标 |
 | C 上下文 | 20 | Skill 内容读取无上限；改为索引 + 分页 + 搜索 |
 | 条件项 | 15 | Webhook 先读完整 body 再做大小检查 |
+
+平台补充范围见 §16。沙箱范围包含 PID 限额、16 MiB tmpfs、启动状态与失败审计。吞吐范围包含 Worker 槽位补位、周期队列深度采样和共享 PVC 产物登记。
 
 ### 2.2 不纳入（接受风险）
 
@@ -761,3 +766,73 @@
 5. TASK-007/008/009：outbox 预算/心跳/耗尽 + 调度 drain/DST + 嵌套 batch/混合消息。
 6. TASK-011/010：Skill 索引/分行/搜索/上限 + ReplyStore TTL/刷新。
 7. TASK-012：继续观察；暴露 `/channels` 前实施。
+
+## 16. 生产沙箱可靠性与执行吞吐
+
+### 16.1 事故证据与范围
+
+- 北京时间 2026-12-08 22:30:47.545，[生产事故记录](production-bwrap-fork-incident.md)中的首次启动失败定位到节点 `xos-539d890a`、Runtime Pod `muad-agent-runtime-547946bb47-sng64`。Trace ID 为 `510c23d9-8101-47b0-9c68-7739e769bc62`，Run ID 为 `ebd90f4f-e7ce-4834-804e-77555c02ba09`。执行耗时 70 ms、退出码 1。重试保护随后发生在 22:30:49。以日志时间为准。
+- 同一容器从事故前一直运行，容器、Pod 和各祖先 PID cgroup 的 `pids.events` 均为 `max 0`，唯一有限额的祖先当下占用 18,178 / 4,194,304。宿主真实 UID `10001` 事后采样有 1,022 个线程。旧记录中的 `ps -eLf -u 10001` 选中了全节点进程，真实 UID 计数以 `ps -L -U 10001 -o lwp=` 为准。
+- 同一 Pod 串行执行同一 bwrap `/bin/true` 探针。继承无限额成功，施加 `RLIMIT_NPROC=1024` 后在创建 namespace 的 `clone()` 处得到 `EAGAIN`。原事故的 bwrap 报错出现在下一阶段的 `fork()`。对照支持 UID 限额触顶的高置信度归因，事故当秒的 UID 线程数缺少历史样本。
+- 本轮复用现有 Run/Task 执行槽。沙箱独立并发闸门、单沙箱进程树硬内存配额、Redis 候选队列、工作区增量计量暂缓。业务 Skill 路径、同步/异步选择、临时文件用法留待统一约束。现有审计范围与原条件项沿用 §2。
+- 沙箱修复顺序为 TASK-013 → TASK-014 → TASK-015。当前生产 kubelet `podPidsLimit=-1` 且不能修改，因此 TASK-015 采用 **4096 + `SANDBOX_MAX_PROCESSES` 配置**，保留 `RLIMIT_NPROC`；Pod PID 限额作为后续可选硬化，不作为本次发布前置。
+
+### 16.2 PID 限额和 tmpfs
+
+1. **Pod PID 限额作为后续硬化，不作为本轮前置。** kubelet `podPidsLimit` 是更完整的 Pod 进程预算，但当前全部节点为 `-1`，生产不能修改。TASK-015 不依赖它；后续具备节点配置窗口时，再按服务常驻线程、真实沙箱进程树峰值和运维余量定额，并用隔离 Pod 验证 `pids.events` 拒绝。
+2. **保留 `RLIMIT_NPROC`，把默认值从 1024 调整为 4096，并接入 `SANDBOX_MAX_PROCESSES` 配置。** 当前事故 Pod 的 UID 10001 为 1,022 线程，1024 只差 2 个余量；4096 给当前 8 节点和未来缩到 3 节点留出余量。`RLIMIT_NPROC` 仍按真实 UID 统计，不是单沙箱进程树配额；CPU、最大文件、文件描述符沿用现有策略并标明定义来源。`RLIMIT_AS` 保持未设置，Pod 内存 cgroup 继续承担总量兜底。
+3. **在共享 bwrap 装配读取 `SharedSettings.sandbox_tmpfs_bytes`。** 把同一个生效值传到 bwrap 的 `--size`，统一 Runtime、Worker、草稿和工作区入口。更新 Python 默认和 `.env.example`，标称默认 **16 MiB**。清点生产 profile 是否仍显式覆盖为 64 MiB。单测断言默认值和自定义值都进入 argv。灰度跑代表性大文件输出，核对 tmpfs 用量、inode、`ENOSPC` 以及既有产物字节和下载。
+
+代码落点为 `packages/common/src/muad_common/settings.py` 和 `packages/agent-core/src/muad_agent_core/sandbox/{spec,factory,runner,bwrap}.py`。节点侧证据记录实际配置、Pod 父级 `pids.max` 和灰度观察窗口。4096 是当前过渡值，不是最终 Pod 进程预算；如果未来 3 节点实测 UID 线程数 + Skill 进程峰值接近 4096，再评估 8192 或 Pod 级限额。
+
+### 16.3 启动事实、重试与审计
+
+**状态来源。** 共享 bwrap runner 产生类型化启动结果。父进程 `create_subprocess_exec` 返回明确的启动错误时，可以确认 Skill 未启动。镜像已固定 bwrap v0.13.1，先在同版镜像核验 `--json-status-fd` 对正常执行、`clone()` 失败、内部 `fork()` 失败、exec 失败、超时和取消的行为。宿主独立读取、有界解析状态 FD，沙箱脚本不能继承该 FD。`child-pid` 只说明命名空间子进程存在。空白、截断或矛盾的状态保持未知。若现有状态协议无法确认某个失败发生在入口之前，优先验证 bwrap 的最小结构化启动失败信号，再决定该分支是否能进入重试判定。stdout、stderr 和退出码仅作诊断佐证。
+
+| 宿主确认的事实 | `execution_started` | 对外处理 |
+| --- | --- | --- |
+| 启动阶段明确拒绝，尚未到业务入口 | `False` | 结构化 `SANDBOX_START_FAILED`，用受控阶段与原因细分 `spawn`、`namespace_clone`、`child_fork`、`exec` |
+| 已交给沙箱内的执行入口 | `True` | 按现有执行、业务结果和副作用规则归类 |
+| 中断、状态流不完整或无法判断入口是否执行 | `None` | 保留未知结果与既有重试保护 |
+
+Runtime/Worker 及 Worker 的 Agentic 调用都传递受信的错误分类和启动事实。启动前失败与可重试性分别判断。仅在受信事实确认未启动、原因短暂且现有调用门禁允许时，向调用方提供安全重试提示。原调用身份、预算、取消、租约与截止时间照常生效。确定的配置错误、状态未知、脚本自己打印类似 bwrap 的错误均沿用通用保护。首版使用一个外部错误码，具体阶段留给结构化诊断。
+
+**观测与保留。** Runtime 和 Worker 的指标目录分别声明 `sandbox_start_failed_total`，标签采用固定 `reason` 值域。启动失败 warning 关联 `trace_id`、`run_id`/`task_id`、`tool_call_id`、`pod_name`、`node_name`、`instance_id`、退出码和阶段。Pod/节点名由部署身份注入，实例 ID 复用进程启动身份。日志与审计只保存平台产生的限长脱敏消息，任意 Skill stderr 继续走现有受限证据路径。Runtime 的审计模型已有 `error_message` 列，直写与回合缓冲两条写入路径都补齐它。节点和实例信息进入现有受控 `diagnostic_json`，沿用审计幂等键。Worker 后台执行在 Task 的失败记录和日志中保存同样的受信事实，Runtime 的提交回执仍表示提交本身。已有 Run 审计视图应能区分原始失败和后续 `RETRY_GUARDED`，沿用管理员可见边界。
+
+### 16.4 Worker 槽位释放后立即补位
+
+- **现状。** `TaskSlotSupervisor._finished()` 移除本地任务。`WorkerService.run_forever()` 在本轮未领到任务时等待 Redis `muad:task:wakeup` 或下个轮询周期。提交事件会触发 Redis 通知，已入库的积压不会因为本地槽位释放而再发通知。
+- **改法。** 任务完成、失败或取消，且现有监督片段已收尾并实际释放槽位后，设置本地唤醒信号。领取循环同时等待本地信号、已有 Redis 通知或现有轮询兜底。本地信号允许多个释放合并，先消费既有信号再尝试领取，本轮检查期间新到的信号保留至下一轮。满槽或暂无可领任务时进入等待，关闭时取消等待并沿用现有收尾。
+- **正确性。** 只改变何时再次调用现有 PG 领取，保留顺序、租户范围、取消和期限检查、等待续接、锁序与租约 CAS。Redis 继续传递唤醒通知，PG 持有任务状态。验证一批任务提交完成后停止发 Redis 通知，持续积压期间每次释放都能继续补位。附测 Redis 中断、通知重复、关闭竞态，以及两个 Worker 争同一任务。
+- **收益与边界。** 测量「仍有可领积压时槽空闲的时间」、领取到执行的时间和每秒完成数。如果改后仍存在空槽且 PG 领取耗时高，再用执行计划核对候选扫描与锁争用。Redis 候选队列留待该证据出现后另议。
+
+### 16.5 队列深度移出领取热路径
+
+- `TaskClaimer.claim_one()` 当前每次先执行 `_claimable_depth()` 再选候选。将深度读到独立的周期观察路径，复用 Worker 现有监测循环的节拍和 PG 时钟。领取数据库事务只执行必要的候选、复检、状态和事件操作。
+- 复用 `_claimable_conditions()` 和 `_slot_available()` 的业务谓词，并保留 `task_queue_depth` 的跨 Pod 采样口径、指标名及现有 HPA 适配。启动后尽快取得首份样本，PG 读取失败记录独立告警，保留上次成功值并让样本过期可见。监测失败与任务领取独立。
+- 验证命令计数证明 `claim_one()` 无队列深度查询，周期采样仍覆盖过期、取消、外部等待、调度槽位等筛选。对照副本数与 HPA 的采样/扩缩节奏，记录观测滞后。
+
+### 16.6 共享 PVC 产物登记
+
+**数据流。** Runtime 与 Worker 在现有 Helm 中均挂载工作区及产物两块 RWX PVC。Skill 将产物写到自己的 `SKILL_OUTPUT_DIR`，Worker 提交登记元数据，Runtime 从 workspace PVC 安全读取一次，在产物 PVC 中发布不可变文件并返回现有附件引用。HTTP 不传该文件正文。MCP、Agentic 输出工具等只持有字节的现有调用仍经原有上传接口，两者共用归属、版本和发布原语。
+
+1. **接口与身份。** 增加明确的内部工作区文件登记操作。请求包括 Task 执行 ID、规范化的相对输出名、当前执行凭据（现有 attempt/lease epoch）和必要的媒体类型、版本及幂等元数据。禁止绝对路径、外部指定的 `storage_key` 和业务提供的宿主根路径。服务间鉴权沿用 Internal Service 门禁。Runtime 从 PG 的可信 Task 行推导 tenant、actor、agent 和该次 output 根，使用现有 workspace 布局。
+2. **文件边界。** 与 §4.1 路径安全共用原语。对可信根以下每一级做无符号链接打开，拒绝越界、非常规文件、根或子路径被替换。通过已打开的文件描述符读取和校验，避免先校验路径再用路径重开。在产物 PVC 按块写入独占临时文件，同时按实际字节计算 size/checksum 和执行现有上限。调用方摘要只用于对照。该路径完成一次受控的跨 PVC 复制，产物字节不与可变 workspace 共用 inode。
+3. **发布与重放。** 大文件复制阶段不持有 PG 事务或产物标识锁。提交阶段在短事务内锁定 Task 行，用 PG 时间复检 attempt、lease epoch、期限和取消状态，再取现有逻辑文件/版本锁。涉及同一批锁的路径统一按 Task → 产物顺序。按同 attempt、同 purpose、同路径的原有语义比对内容摘要，重放返回同一个附件，冲突显式失败。使用产物 PVC 内的原子不覆盖发布，落库成功后才返回可下载引用。取消、回收或身份失效后，只能解析已经提交的版本，不能再次发布。Worker 在登记响应后按现有顺序完成结算与释放 workspace 租约。
+4. **回滚与清理。** 超限、摘要不符、复制失败或明确事务回滚时清理本次临时文件及本次占有的未引用发布字节。提交结果未知时先核对已提交版本再做清理。进程退出留下的暂存文件按受控前缀和宽限期收敛，清理前校验无活跃登记或版本引用，沿用现有维护轮询。失败沿用现有产物登记诊断和 Task 结果控制，交付仅引用已提交的有效产物。
+5. **部署与兼容。** 先发布支持登记操作的 Runtime，再发布使用元数据登记的 Worker。回滚先回 Worker，再回 Runtime。已有产物的 storage key、附件 ID、版本、授权和下载契约保持一致。需要候选节点同时具备两块 PVC 的挂载与权限，使用现有 PVC 布局，无需迁移旧数据。
+
+正常输出、并发登记、超限、断开重试、租约被回收、路径替换、部分复制失败、提交结果不明确和 workspace 清理后仍可下载都要有覆盖。验证 Worker 请求只含元数据，Runtime 内存峰值随受控缓冲而非报告体积增长，并分别记录工作区读取、产物写盘和短事务耗时。
+
+### 16.7 验收、混部验证与上线顺序
+
+| 验收项 | 建议复用的测试或验收入口 | 合格证据 |
+| --- | --- | --- |
+| 16 MiB 与进程上限 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_core/test_sandboxed_skill_executor.py`，生产同版镜像的隔离验证 | 默认和覆盖值均进入 bwrap argv。`RLIMIT_NPROC` 默认 4096、可配置，事故 Pod 的 1,022 UID 线程下 bwrap 可启动；代表性大产物可交付。Pod PID 限额只作为后续可选硬化 |
+| 启动判定与失败可定位 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_runtime/test_skill_tools.py`、`tests/agent_runtime/test_tool_audit_business.py`、`tests/agent_runtime/test_tool_audit_control_projection.py`，补充 Worker 真实调用路径 | 可信启动失败与普通退出可区分，伪造 stderr 与丢失状态均无法获得重试许可，Runtime/Worker 能关联到首次失败和 Pod |
+| 槽位补位与周期采样 | `tests/agent_worker/test_capacity_webchat_worker_slots.py`、`tests/agent_worker/test_scheduled_v2_claim.py`、`tests/agent_worker/test_worker_metrics.py` | 无新 Redis 通知时继续补位；无重复领取；取消、超期和续接照常；领取热路径 SQL 数下降，指标仍可扩缩容 |
+| PVC 登记与产物交付 | `tests/agent_runtime/test_scheduled_v2_task_artifacts.py`、`tests/agent_runtime/test_webchat_task_artifact_delivery.py` 与 Worker 登记测试 | 元数据请求、同版本重放、失败与取消收尾、隔离、回滚及附件下载通过 |
+
+- **上线顺序。** 先灰度 16 MiB、启动诊断和 `RLIMIT_NPROC=4096` 配置；Pod PID 限额作为后续可选硬化，不阻塞本轮。槽位补位和周期采样可独立验证。共享 PVC 登记以 §4.1 的文件边界为前置，按 Runtime 再 Worker 的顺序发布。
+- **同机对照。** 在同一混部节点、相同旧服务负载、同样的 Runtime/Worker 副本和任务槽位下，使用同一报告样本做改前改后对照。记录队列有积压时槽位空档、领取 P95 与 PG 查询量、槽位完整占用时长、共享盘 I/O、CPU/内存/PID 峰值、每秒实际交付份数，以及旧服务延迟与错误率。单独拆分 MSSP、渲染、产物登记和工作区计量耗时。
+- **容量口径。** 用现有容量驱动验证 500 用户持续交互叠加 300 份报告突发提交的压力模型，同时报告聊天首帧、报告受理、排队与实际交付。300 份在 120 秒内全部完成对应 2.5 份/秒，仅用于换算，报告时延门槛需结合实测确定。分别记录受控探针和真实上游额度，保留实际副本数、配置和旧服务负载，按实测余量估算节点需求。浏览器与真实交付场景按项目规则人工核验。

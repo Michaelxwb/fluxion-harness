@@ -1,7 +1,7 @@
 ---
 {"version":1,"requirement":"audit-remediation"}
 ---
-# Tasks: 审计修复（2026-12-06，2026-12-08 复核）
+# Tasks: 审计修复（2026-12-06，2026-12-09 补充）
 
 > 设计：`audit-remediation.backend.design.md`。场景：`audit-remediation.scenarios.md`。  
 > 当前代码基线：`9be595a8`。原设计基线 `aa8ed42f`。  
@@ -9,11 +9,16 @@
 > TASK-004（WeCom SDK 日志脱敏）按用户决定不修，已移除；编号保留空缺，不重排。  
 > 2026-12-08 复核：11 个 TASK 仍全部 `draft`；0 个完成，7 个部分具备基础，4 个未实现。逐项证据见设计 §13。
 
+2026-12-09 新增 TASK-013 至 TASK-018，覆盖生产沙箱事故与三项吞吐改造。现场证据和验收口径见设计 §16。沙箱并发闸门、Redis 候选队列、工作区增量计量及单沙箱硬内存限额暂缓。
+
 ## 依赖批次
 
 - **第一批（可并行）**：TASK-001、002、003、005、007、008、009、010。
 - **第二批**：TASK-006（依赖 TASK-005，同一 `materialization.py`）、TASK-011（依赖 TASK-001/003，同一 Skill 包/工具面）。
 - **条件项**：TASK-012 暂缓，不进入本轮发布；暴露 `/channels` 前实施。
+- **沙箱修复**：TASK-013 → TASK-014 → TASK-015。TASK-015 采用默认 4096 + `SANDBOX_MAX_PROCESSES` 配置，保留 `RLIMIT_NPROC`；Pod PID 限额作为后续可选硬化，不作为本轮发布前置。
+- **Worker 吞吐**：TASK-016 和 TASK-017 可独立实施。TASK-018 依赖 TASK-001 的文件路径安全边界。TASK-014/018 涉及同一个 Worker 执行器，合入时协调。TASK-018 先发布 Runtime，再发布 Worker。
+- **混部容量验证**：TASK-016/017/018 共用 B-01 记录改造前后的吞吐、聊天延迟和旧服务表现。
 
 ## TASK-001: Skill 输出与草稿路径安全
 
@@ -688,6 +693,367 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：仍先读完整 body；基础 ingress 未暴露 `/channels`；本轮标记 deferred，增加 ingress 安全阀测试
+
+### Verification
+
+- 尚未执行
+
+## TASK-013: 接通沙箱临时空间配置
+
+- **Status**: draft
+- **Depends**:
+- **Source**: audit-remediation.backend.design.md#162-pid-限额和-tmpfs
+- **Scenarios**: S-13
+- **Spec-Refs**: artifact/harness-skill, arch/harness-arch
+- **Paths**: .env.example, docs/configuration-inventory.csv, packages/common/src/muad_common/settings.py, packages/agent-core/src/muad_agent_core/sandbox/spec.py, packages/agent-core/src/muad_agent_core/sandbox/factory.py, packages/agent-core/src/muad_agent_core/sandbox/bwrap.py, tests/agent_core/test_sandbox_runner.py, tests/agent_core/test_sandboxed_skill_executor.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "task-013-regression",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_sandbox_runner.py", "tests/agent_core/test_sandboxed_skill_executor.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+在共享 bwrap 装配读取 `SharedSettings.sandbox_tmpfs_bytes`，把生效值接到 `--size`。默认 16 MiB，同步更新环境变量示例和配置清单。Runtime、Worker、草稿和工作区入口使用同一配置来源。灰度部署核对现有变量覆盖，人工场景使用生产同版镜像验证代表性大文档。
+
+### Checklist
+
+- [ ] 默认值和显式覆盖都反映到 bwrap `--size`。
+- [ ] Runtime、Worker、草稿和工作区的常规配置接线一致。
+- [ ] 临时目录配置覆盖保持合法值校验，原有挂载及输出目录契约通过回归。
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "artifact/harness-skill",
+    "rule": "各 Skill 沙箱入口使用部署侧 SharedSettings 提供的临时空间上限，编译实际命令时使用该生效值。",
+    "evidence": "以正式 Skill 和其他沙箱入口的真实启动参数验证配置传递。"
+  }
+]
+```
+
+### Log
+
+- [2026-12-09] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-014: 沙箱启动事实与失败诊断
+
+- **Status**: draft
+- **Depends**: TASK-013
+- **Source**: audit-remediation.backend.design.md#163-启动事实重试与审计
+- **Scenarios**: S-14
+- **Spec-Refs**: artifact/harness-skill, arch/harness-arch, logging/harness-log, worker/harness-worker, api/harness-api
+- **Paths**: packages/agent-core/src/muad_agent_core/sandbox/, packages/agent-core/src/muad_agent_core/skill/, packages/agent-core/src/muad_agent_core/tools/outcome.py, packages/api-kit/src/muad_api/error_codes.py, config/api-messages.yaml, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/audit_writer.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-runtime/src/muad_agent_runtime/main.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/agent-worker/src/muad_agent_worker/main.py, build/docker-build/base/Dockerfile.python-node, build/helm-build/muad-agent-runtime/templates/agent-runtime.yaml, build/helm-build/muad-agent-worker/templates/agent-worker.yaml, tests/agent_core/test_sandbox_runner.py, tests/agent_runtime/test_skill_tools.py, tests/agent_runtime/test_tool_audit_business.py, tests/agent_runtime/test_tool_audit_control_projection.py, tests/agent_worker/test_task_executor.py, tests/agent_worker/test_agentic_skill_argv.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "task-014-regression",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_sandbox_runner.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_runtime/test_tool_audit_business.py", "tests/agent_runtime/test_tool_audit_control_projection.py", "tests/agent_worker/test_task_executor.py", "tests/agent_worker/test_agentic_skill_argv.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+先验证固定 bwrap 版本的独立状态通道。将受信的启动失败归一为 `SANDBOX_START_FAILED`，携带有界阶段和原因。只有宿主确认未交给 Skill 入口才记 `execution_started=False`；未知保留原保护。瞬时错误的安全重试提示沿用原调用身份、次数、期限与门禁。
+
+Runtime 两条工具审计写入路径补写已有的 `error_message`，受控诊断中关联 Pod、节点和实例。Worker 记录 Task 失败与日志，Runtime 提交审计保留提交含义。两端新增低基数启动失败指标，并复用现有 trace/Run/Task 关联。
+
+### Checklist
+
+- [ ] 宿主启动异常、namespace clone、内部 fork、exec、脚本普通非零退出、超时及取消各有回归。
+- [ ] 伪造 bwrap stderr 或丢失、截断的控制状态不会授予重试许可。
+- [ ] Runtime 直写和回合缓冲都能定位首次失败，Worker 直接执行和 Agentic 调用保留启动事实。
+- [ ] 错误消息及诊断有界脱敏，审计重放仍幂等，指标标签只使用固定原因。
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "artifact/harness-skill",
+    "rule": "脚本是否启动由宿主产生的可信启动事实确定；输出正文、错误文本或退出码不能单独证明脚本未执行。启动事实未知时沿用既有副作用和重试约束。",
+    "evidence": "类型化沙箱启动结果及 Runtime、Worker 的失败映射回归。"
+  },
+  {
+    "id": "DELTA-002",
+    "op": "add",
+    "target": "logging/harness-log",
+    "rule": "沙箱启动失败应以受控原因记录关联身份并计量；工具审计应能追溯初次失败，同时对错误诊断做脱敏及限长。",
+    "evidence": "覆盖两条 Runtime 审计写入和 Worker 失败诊断。"
+  }
+]
+```
+
+### Log
+
+- [2026-12-09] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-015: 沙箱进程上限默认 4096 与配置化
+
+- **Status**: draft
+- **Depends**: TASK-014
+- **Source**: audit-remediation.backend.design.md#162-pid-限额和-tmpfs
+- **Scenarios**: S-15
+- **Spec-Refs**: arch/harness-arch, artifact/harness-skill
+- **Paths**: .env.example, docs/configuration-inventory.csv, packages/common/src/muad_common/settings.py, packages/agent-core/src/muad_agent_core/sandbox/spec.py, packages/agent-core/src/muad_agent_core/sandbox/factory.py, packages/agent-core/src/muad_agent_core/sandbox/runner.py, packages/agent-core/src/muad_agent_core/skill/sandboxed.py, tests/agent_core/test_sandbox_runner.py, tests/agent_core/test_sandboxed_skill_executor.py, tests/test_configuration_inventory.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "task-015-regression",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_sandbox_runner.py", "tests/agent_core/test_sandboxed_skill_executor.py", "tests/test_configuration_inventory.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+保留应用 `RLIMIT_NPROC`，把默认值从 1024 调整为 **4096**，并接入 `SANDBOX_MAX_PROCESSES` 配置。当前生产 kubelet `podPidsLimit=-1` 且不能修改，本轮不依赖 Pod PID 限额；4096 用来覆盖事故 Pod 的 1,022 UID 线程并给 8→3 节点缩容留余量。Runtime、Worker、草稿和工作区入口共享同一配置来源。
+
+4096 仍是 per-UID 上限，不是单沙箱进程树配额；Pod PID 限额作为后续可选硬化。CPU、文件大小、文件描述符沿用现有策略；`RLIMIT_AS` 保持未设置。
+
+### Checklist
+
+- [ ] `RLIMIT_NPROC` 默认值为 4096，`SANDBOX_MAX_PROCESSES` 可显式覆盖。
+- [ ] 事故 Pod 的 1,022 UID 线程下 bwrap 可启动；1024 不再作为默认。
+- [ ] CPU、文件大小和文件描述符的现有限制仍生效。
+- [ ] `podPidsLimit` 不作为本轮前置；后续启用时再单独验证 Pod 级拒绝。
+- [ ] 配置清单和环境变量示例同步，新增配置有 inventory 回归。
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "arch/harness-arch",
+    "rule": "沙箱启动的进程上限必须有安全默认值并可配置；当前生产使用 per-UID 上限 4096，不依赖 kubelet Pod PID 限额；Pod PID 限额作为后续可选硬化。",
+    "evidence": "事故 Pod 1,022 UID 线程下 4096 可启动、1024 触发 EAGAIN；配置覆盖和 inventory 回归。"
+  }
+]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09] 现场：15 个节点 `podPidsLimit=-1`，Runtime Pod `pids.max=max`
+- [2026-12-09] decision：不删除 RLIMIT；默认 1024→4096，接 `SANDBOX_MAX_PROCESSES`；Pod PID 限额后续可选
+
+### Verification
+
+- 尚未执行
+
+## TASK-016: Worker 槽位释放后即时补位
+
+- **Status**: draft
+- **Depends**:
+- **Source**: audit-remediation.backend.design.md#164-worker-槽位释放后立即补位
+- **Scenarios**: S-16, B-01
+- **Spec-Refs**: worker/harness-worker, time/harness-time
+- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/infrastructure/wakeup_hint.py, tests/agent_worker/test_capacity_webchat_worker_slots.py, tests/agent_worker/test_scheduled_v2_claim.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "task-016-regression",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_worker/test_capacity_webchat_worker_slots.py", "tests/agent_worker/test_scheduled_v2_claim.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+实际释放任务槽位后触发本地信号，让领取循环立即用现有 PG 入口尝试补位。保留 Redis 提交通知和轮询兜底，复用当前槽数、调度顺序、锁序和租约语义。处理信号合并、检查期间释放、空队列等待及关闭时取消。
+
+### Checklist
+
+- [ ] 一批任务提交完且无新 Redis 消息时，有积压和空槽即可继续领任务。
+- [ ] 完成、异常和取消收尾都会唤醒，满槽和空队列仍能等待。
+- [ ] 覆盖信号竞态、并发副本领取、取消、超期与退出清理。
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "worker/harness-worker",
+    "rule": "Worker 释放本地执行槽后应唤醒既有任务领取入口。唤醒信号只负责调度，领取仍以持久状态、服务端时钟与租约为准。",
+    "evidence": "无新增 Redis 消息的积压补位和并发领取回归。"
+  }
+]
+```
+
+### Log
+
+- [2026-12-09] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-017: 队列深度改用周期采样
+
+- **Status**: draft
+- **Depends**:
+- **Source**: audit-remediation.backend.design.md#165-队列深度移出领取热路径
+- **Scenarios**: S-17, B-01
+- **Spec-Refs**: worker/harness-worker, arch/harness-arch, time/harness-time
+- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/claimer.py, apps/agent-worker/src/muad_agent_worker/main.py, apps/agent-worker/src/muad_agent_worker/metrics.py, tests/agent_worker/test_worker_metrics.py, tests/agent_worker/test_scheduled_v2_claim.py, tests/architecture/test_capacity_webchat_worker_console_metrics.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "task-017-regression",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_worker/test_worker_metrics.py", "tests/agent_worker/test_scheduled_v2_claim.py", "tests/architecture/test_capacity_webchat_worker_console_metrics.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+移除 `claim_one()` 内的深度查询。通过 Worker 周期观察路径重新采样，复用领取资格谓词和 PG 时钟，保持 `task_queue_depth` 的语义和现有 HPA 接线。失败告警并保留上次成功值，让样本过期可见。
+
+### Checklist
+
+- [ ] 领取热路径的 SQL 不包含队列深度查询。
+- [ ] 周期采样筛选与真实领取一致，覆盖取消、过期、等待和调度槽限制。
+- [ ] 启动首样本、采样失败和恢复可观测，故障不阻断领取或伪造零值。
+- [ ] 保留指标原有 HPA 口径，实测记录采样延迟。
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "worker/harness-worker",
+    "rule": "队列深度观测复用领取资格的业务谓词，并与任务领取的事务和故障路径独立。采样失败不发布失真的队列值。",
+    "evidence": "SQL 查询计数、指标口径和采样失败回归。"
+  }
+]
+```
+
+### Log
+
+- [2026-12-09] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-018: 共享 PVC 产物元数据登记
+
+- **Status**: draft
+- **Depends**: TASK-001
+- **Source**: audit-remediation.backend.design.md#166-共享-pvc-产物登记
+- **Scenarios**: S-18, B-01
+- **Spec-Refs**: artifact/harness-skill, api/harness-api, auth/harness-auth, worker/harness-worker, time/harness-time
+- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/infrastructure/task_artifact_client.py, apps/agent-runtime/src/muad_agent_runtime/api/artifacts.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py, apps/agent-runtime/src/muad_agent_runtime/application/task_artifact_retention.py, packages/contracts/src/muad_contracts/scheduling.py, packages/artifact-store/src/muad_artifact_store/, tests/agent_worker/test_task_executor.py, tests/agent_runtime/test_scheduled_v2_task_artifacts.py, tests/agent_runtime/test_webchat_task_artifact_delivery.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "task-018-regression",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_worker/test_task_executor.py", "tests/agent_runtime/test_scheduled_v2_task_artifacts.py", "tests/agent_runtime/test_webchat_task_artifact_delivery.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+后台 Skill 工作区文件通过内部操作传执行 ID、相对输出名、当前执行身份及所需元数据。Runtime 根据可信 Task 所有权重新定位工作区，复用 TASK-001 的安全文件打开边界，在两个现有 PVC 之间有界复制并校验，复用不可变产物发布和附件版本。纯字节来源保留现有上传能力。按 Runtime → Worker 发布，逆序回滚。
+
+### Checklist
+
+- [ ] Worker 的工作区登记请求只传元数据；产物字节不经 HTTP 上传，保持现有大小、摘要、权限与下载契约。
+- [ ] 块复制阶段不持 PG 事务；发布前在短事务复检 PG 时间、租约代次和取消状态，保持 Task → 产物锁序。
+- [ ] 覆盖同版本幂等、并发、越界或路径替换、跨租户、取消及失约。
+- [ ] 覆盖复制失败、事务回滚、结果未知和暂存文件回收，已发布附件独立于 workspace 清理。
+- [ ] Worker 内存不因登记将整份文件读入；Runtime 按受控缓冲读取；记录混部同负载的实际产物耗时。
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "artifact/harness-skill",
+    "rule": "登记共享工作区输出时，宿主基于可信执行归属和有效租约定位相对输出文件，经受控读取发布为独立不可变版本；只有版本提交后才产生可下载引用。",
+    "evidence": "真实任务元数据登记、租约复检、版本幂等与工作区清理后的下载回归。"
+  }
+]
+```
+
+### Log
+
+- [2026-12-09] created
 
 ### Verification
 
