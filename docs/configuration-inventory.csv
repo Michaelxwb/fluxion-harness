@@ -2004,6 +2004,8 @@ packages/agent-core/src/muad_agent_core/skill/draft_shell.py,87,ZIP_SYMLINK_MODE
 packages/agent-core/src/muad_agent_core/skill/executor.py,32,TERMINATE_GRACE_SEC,2.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/executor.py,33,ENV_ALLOWLIST,"('PATH', 'HOME', 'LANG')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/executor.py,35,PLATFORM_SUMMARY_LIMIT,300,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/invocation.py,225,_INTEGER_TEXT,re.compile('[+-]?[0-9]+'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/invocation.py,226,_NUMBER_TEXT,re.compile('[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?'),python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,25,REVIEW_ROOT,'/tmp/muad-skill-review',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,26,REVIEW_TARGET,"re.compile('skill-drafts/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,27,RESULT_INVALID,'SKILL_RESULT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2813,6 +2815,7 @@ packages/contracts/src/muad_contracts/skill_invocation.py,12,MAX_SKILL_ARGV_ITEM
 packages/contracts/src/muad_contracts/skill_invocation.py,13,MAX_SKILL_ARGV_BYTES,64 * 1024,python-constant,code,执行参数校验与工具契约的代码常量
 packages/contracts/src/muad_contracts/skill_invocation.py,16,ARGV_OPTION_NAME_PATTERN,re.compile('^[A-Za-z0-9][A-Za-z0-9_-]*$'),python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/skill_invocation.py,17,RESERVED_ARGV_OPTIONS,"frozenset({'help', 'version'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/skill_invocation.py,19,ARGV_SCALAR_TYPES,"frozenset({'string', 'integer', 'number', 'boolean'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/skill_results.py,14,SKILL_REVIEW,'skill-review',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/skill_results.py,15,CUSTOMER_DEVICES,'customer-devices',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/skill_results.py,58,COMPLETED,'COMPLETED',python-constant,code,状态或错误码，不是时间参数
