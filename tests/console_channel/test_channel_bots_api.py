@@ -7,6 +7,7 @@ from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.channel import BotAccount
 
 from console_channel.conftest import CHANNEL, ChannelContext
+from tests.internal_service import service_headers
 
 BOTS_URL = "/internal/channel/bots"
 REVISION_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -14,7 +15,7 @@ ITEM_KEYS = {"bot_account_id", "bot_id", "secret", "agent_id", "enabled", "chann
 
 
 def _headers(channel: ChannelContext, tenant_id: str | None = None) -> dict[str, str]:
-    return {"X-Tenant-Id": tenant_id or channel.tenant_id}
+    return service_headers(tenant_id or channel.tenant_id)
 
 
 async def _bots(

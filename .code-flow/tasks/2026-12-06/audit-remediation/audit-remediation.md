@@ -88,7 +88,7 @@ Draft：`SkillDraftStore` 使用 `muad_skill_sdk.path_safety` 的统一根链校
   - skill-path-security PASS exit=0
 ## TASK-002: Internal Channel 服务身份与 token 比较
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#4.3-internal-channel-三个端点缺少服务身份、#4.6-内部服务-token-非常量时间比较
 - **Scenarios**: S-03
@@ -121,11 +121,11 @@ Gateway 已发送 `X-Internal-Service`，不改协议。测试删除 `tests/cons
 
 ### Checklist
 
-- [ ] `resolve`、`bind`、`skills` 不带 `X-Internal-Service` 返回 403。
-- [ ] 错误 token 返回 403，正确 token 保持现有行为。
-- [ ] `require_service_identity` 使用常量时间比较，空 token/空 expected 拒绝。
-- [ ] 测试显式传 header，不依赖 conftest 全局注入；`targets`/`bots`/bind 幂等测试同步改。
-- [ ] `auth/harness-auth` 受控端点清单加入 `/internal/channel/*`，由 Spec Delta 落为规则。
+- [x] `resolve`、`bind`、`skills` 不带 `X-Internal-Service` 返回 403。
+- [x] 错误 token 返回 403，正确 token 保持现有行为。
+- [x] `require_service_identity` 使用常量时间比较，空 token/空 expected 拒绝。
+- [x] 测试显式传 header，不依赖 conftest 全局注入；`targets`/`bots`/bind 幂等测试同步改。
+- [x] `auth/harness-auth` 受控端点清单加入 `/internal/channel/*`，由 Spec Delta 落为规则。
 
 ### Spec Delta
 
@@ -145,11 +145,13 @@ Gateway 已发送 `X-Internal-Service`，不改协议。测试删除 `tests/cons
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：三个端点仍无门控，`require_service_identity` 仍是非常量时间；确认这是 `api/harness-api` 现有规则的违规
+- [2026-12-08T19:56:07.331Z] started tests=b7ad22fa5f58
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T19:56:33.363Z PASS commands=1/1 executed=1 deduped=0 elapsed=21972ms tests=b7ad22fa5f58 head=af0380130a35 dirty=1
+  - internal-service-auth PASS exit=0
 ## TASK-003: 空 platforms 默认关闭平台会话
 
 - **Status**: draft

@@ -14,7 +14,7 @@ TARGETS_URL = "/internal/channel/targets"
 
 
 def _headers(channel: ChannelContext, tenant_id: str | None = None) -> dict[str, str]:
-    return {"X-Tenant-Id": tenant_id or channel.tenant_id}
+    return service_headers(tenant_id or channel.tenant_id)
 
 
 def _payload(bot_id: str, external_user_id: str, channel_name: str = CHANNEL) -> dict[str, str]:
@@ -57,6 +57,19 @@ async def _resolve_error(
         json=_payload(bot_id, external_user_id),
         headers=_headers(channel),
     )
+
+
+async def test_resolve_requires_internal_service(
+    client: AsyncClient, channel: ChannelContext
+) -> None:
+    payload = _payload(channel.bot_id, channel.bound_external_user_id)
+    for headers in (
+        {"X-Tenant-Id": channel.tenant_id},
+        {"X-Tenant-Id": channel.tenant_id, "X-Internal-Service": "wrong-token"},
+    ):
+        response = await client.post(RESOLVE_URL, json=payload, headers=headers)
+        assert response.status_code == 403
+        assert response.json()["code"] == "FORBIDDEN"
 
 
 async def test_unknown_bot_returns_bot_not_found(

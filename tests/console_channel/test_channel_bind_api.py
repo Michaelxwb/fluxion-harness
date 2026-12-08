@@ -7,12 +7,13 @@ from muad_console_platform.infrastructure.models.channel import BindCode, Channe
 from sqlalchemy import func, select
 
 from console_channel.conftest import CHANNEL, ChannelContext
+from tests.internal_service import service_headers
 
 BIND_URL = "/internal/channel/bind"
 
 
 def _headers(channel: ChannelContext, tenant_id: str | None = None) -> dict[str, str]:
-    return {"X-Tenant-Id": tenant_id or channel.tenant_id}
+    return service_headers(tenant_id or channel.tenant_id)
 
 
 def _payload(bot_id: str, external_user_id: str, bind_code: str) -> dict[str, str]:
@@ -27,6 +28,18 @@ def _payload(bot_id: str, external_user_id: str, bind_code: str) -> dict[str, st
 def _assert_error(response: Response, status_code: int, code: str) -> None:
     assert response.status_code == status_code
     assert response.json()["code"] == code
+
+
+async def test_bind_requires_internal_service(
+    client: AsyncClient, channel: ChannelContext
+) -> None:
+    payload = _payload(channel.bot_id, channel.unbound_external_user_id, channel.valid_bind_code)
+    for headers in (
+        {"X-Tenant-Id": channel.tenant_id},
+        {"X-Tenant-Id": channel.tenant_id, "X-Internal-Service": "wrong-token"},
+    ):
+        response = await client.post(BIND_URL, json=payload, headers=headers)
+        _assert_error(response, 403, "FORBIDDEN")
 
 
 async def _fetch_code(channel: ChannelContext, plain_code: str) -> BindCode | None:

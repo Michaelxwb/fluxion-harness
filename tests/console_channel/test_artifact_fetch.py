@@ -45,6 +45,7 @@ from muad_console_platform.infrastructure.models.auth import ConsoleSession
 from muad_console_platform.main import app
 
 from console_channel.conftest import ChannelContext
+from tests.internal_service import service_headers
 
 ISSUE_PATH = "/internal/artifacts/{artifact_id}/fetch-link"
 MEDIA_TYPE = "text/plain"
@@ -162,7 +163,7 @@ async def _issue_link(
 ) -> httpx.Response:
     return await client.post(
         ISSUE_PATH.format(artifact_id=artifact_id),
-        headers={"X-Tenant-Id": tenant_id or channel.tenant_id},
+        headers=service_headers(tenant_id or channel.tenant_id),
     )
 
 

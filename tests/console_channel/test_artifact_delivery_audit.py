@@ -22,6 +22,7 @@ from muad_console_platform.infrastructure.models.control import ArtifactDelivery
 from sqlalchemy.dialects.postgresql import JSONB
 
 from console_channel.conftest import ChannelContext
+from tests.internal_service import service_headers
 
 DELIVERY_AUDIT_URL = "/internal/channel/artifact-delivery"
 
@@ -40,7 +41,7 @@ STANDARD_COLUMNS = {"id", "is_deleted", "create_time", "update_time"}
 
 
 def _headers(channel: ChannelContext, tenant_id: str | None = None) -> dict[str, str]:
-    return {"X-Tenant-Id": tenant_id or channel.tenant_id}
+    return service_headers(tenant_id or channel.tenant_id)
 
 
 def _target() -> tuple[str, str]:
