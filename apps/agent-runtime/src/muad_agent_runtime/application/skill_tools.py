@@ -527,8 +527,15 @@ class SkillToolSet:
                 SKILL_RESOURCE_NOT_FOUND, f"resource is not readable: {relative}"
             ) from exc
         truncated = len(data) > MAX_RESOURCE_BYTES
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        content = decoder.decode(data[:MAX_RESOURCE_BYTES], final=not truncated)
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        try:
+            content = decoder.decode(data[:MAX_RESOURCE_BYTES], final=not truncated)
+        except UnicodeDecodeError as exc:
+            raise SkillToolError(
+                "SKILL_RESOURCE_NOT_TEXT",
+                f"resource is not UTF-8 text: {relative}; "
+                "copy the package instead of reading binary members",
+            ) from exc
         result: dict[str, object] = {"path": relative, "content": content}
         if truncated:
             result["next_offset_bytes"] = offset + MAX_RESOURCE_BYTES - len(decoder.getstate()[0])

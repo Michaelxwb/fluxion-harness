@@ -429,3 +429,63 @@
 - 2026-12-08T06:30:03.759Z PASS commands=2/2 executed=2 deduped=0 elapsed=44402ms tests=7a717380ba48 head=f23ba73d7a39 dirty=1 tests-changed
   - review-remediation PASS exit=0
   - typecheck PASS exit=0
+
+## TASK-008: 验收反馈修复（Task 计数 / get_task 404 / 基于生效 Skill 建草稿）
+
+- **Status**: in_progress
+- **Depends**: TASK-004, TASK-005, TASK-007
+- **Source**: 2026-12-08 手动验收反馈
+- **Scenarios**: S-02, S-06, B-06, E-06
+- **Spec-Refs**: arch/harness-arch, artifact/harness-skill, api/harness-api, snapshot/harness-snapshot
+- **Paths**: apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/execution_export_repository.py, apps/agent-runtime/src/muad_agent_runtime/application/task_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, packages/agent-core/src/muad_agent_core/failures.py, packages/agent-tools/src/muad_agent_tools/runtime/exports.py, config/agent-messages.yaml, skills/execution-export, skills/self-skill-creator, tests/console_platform/test_execution_export_repository.py, tests/console_platform/test_execution_export_task_events.py, tests/agent_runtime/test_export_tools.py, tests/agent_runtime/test_finalization_render.py, tests/agent_runtime/test_worker_error_contract.py, tests/agent_runtime/test_draft_tools.py, tests/agent_runtime/test_draft_import.py, tests/agent_runtime/test_skill_tools.py, tests/agent_core/test_failure_hints.py, tests/skills/test_execution_export_skill.py, tests/skills/test_self_skill_creator_guidance.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "acceptance-remediation",
+    "argv": ["uv", "run", "pytest", "-q", "tests/console_platform/test_execution_export_api.py", "tests/console_platform/test_execution_export_render.py", "tests/console_platform/test_execution_export_repository.py", "tests/console_platform/test_execution_export_task_events.py", "tests/agent_runtime/test_export_tools.py", "tests/agent_runtime/test_finalization_render.py", "tests/agent_runtime/test_worker_error_contract.py", "tests/agent_runtime/test_draft_tools.py", "tests/agent_runtime/test_draft_import.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_core/test_failure_hints.py", "tests/skills/test_execution_export_skill.py", "tests/skills/test_self_skill_creator_guidance.py"],
+    "timeout": 300,
+    "parallel": false
+  },
+  {
+    "id": "typecheck",
+    "argv": ["uv", "run", "mypy", "apps", "packages"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+收口 2026-12-08 手动验收反馈：
+
+- TASK 导出根任务事件重复、`summary.event_count` 与 timeline/CSV/metadata 不一致；修复为根事件只取一次、summary 取最终 timeline 长度。
+- `get_task` 只读 404 被当成 STOP，阻断同轮 `export_execution_record`；改为普通工具失败，并增加用户可见的“当前用户任务列表中没有这个任务”专用文案。
+- 用户基于当前 Run 已生效 Skill 建草稿时，不再依赖 `export_skill_package`；`skill_draft import` 新增 `skill_key`，直接按快照原始包字节导入；`read_skill_resource` 对二进制显式拒绝，避免静默替换。
+
+### Checklist
+
+- [x] TASK 导出 `tasks[].events` 不再包含根任务重复事件
+- [x] `summary.event_count` 与 timeline / events.csv / metadata 一致
+- [x] `get_task` 只读 404 不再单独硬停止，导出可继续
+- [x] `get_task` 404 文案区分“当前用户看不到”和“目标不存在”
+- [x] `skill_draft import` 支持 `skill_key`，按当前 Run 快照原始包字节导入
+- [x] 基于生效 Skill 建草稿不依赖 `execution-export` grant
+- [x] `read_skill_resource` 非 UTF-8 资源返回 `SKILL_RESOURCE_NOT_TEXT`，不再替换字节
+- [x] PRD / 后端设计 / scenarios 同步更新
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+### Verification

@@ -67,6 +67,19 @@
   - 聊天里只收到最终交付物，不收到过程文件。
 - **边界/owner**：Skill 作者 + 研发；草稿和正式 Skill 各验一次。
 
+## S-06 基于已生效 Skill 建草稿
+
+- **前置**：当前 Run 生效一个带 `scripts/`、`references/` 和至少一个二进制成员的 Skill；用户可以使用 `self-skill-creator`，不需要 `execution-export` grant。
+- **步骤**：
+  1. 用户发：“基于 `<原 Skill key>` 建一个草稿，加一个 `<功能>`。”
+  2. 观察工具调用和草稿文件。
+- **预期**：
+  - Agent 调用 `skill_draft action=import, key="<新 skill 名>", skill_key="<原 Skill key>"`。
+  - 不调用 `export_skill_package`，也不靠 `read_skill_resource` 逐文件重建。
+  - 草稿包含原包全部成员，脚本/二进制 SHA256 与原包一致。
+  - 不发送 Console 链接，不需要额外执行导出授权。
+- **边界/owner**：研发；二进制用真实 PNG/zip 或脚本文件对比。
+
 ## E-01 未授权用户看不到执行导出工具
 
 - **前置**：一个没有 `execution-export` grant 的平台用户，绑定到同一 Agent。
@@ -120,6 +133,18 @@
   - Agent 说明“暂无法确认是否送达，请先确认，不要重复发送”。
   - 系统没有自动再发一个文件。
 - **边界/owner**：研发；故障注入或单元测试覆盖，人工确认文案。
+
+## E-06 get_task 预检失败不阻断导出
+
+- **前置**：一个属于其他平台用户的 Task execution ID；当前用户有 `execution-export` grant。
+- **步骤**：
+  1. 用户发：“导出后台任务 `<task execution id>` 执行记录。”
+  2. 如果模型先调用 `get_task`，观察后续是否仍执行导出。
+- **预期**：
+  - `get_task` 的 `COMMON_NOT_FOUND` 只作为普通工具失败，不单独硬停止 Run。
+  - 同轮 `export_execution_record` 仍执行并交付文件。
+  - 若展示原因，文案说明“当前用户的任务列表中没有这个任务”，并说明其他用户的执行记录可按 ID 直接导出；不把“目标不存在或当前不可见”当成唯一解释。
+- **边界/owner**：研发。
 
 ## B-01 截断的导出包
 
@@ -176,3 +201,16 @@
   - 自检明确判失败，指出 `last_session.json` 应写 `SKILL_DATA_DIR`。
   - 修正后重新执行，OUTPUT 只剩最终交付物。
 - **边界/owner**：Skill 作者。
+
+## B-06 Task 导出不重复根事件
+
+- **前置**：一个无子任务、恰好 3 条 task_event 的 Task（如 QUEUED/CLAIMED/COMPLETED）。
+- **步骤**：
+  1. 导出该 Task。
+  2. 检查 `tasks.csv`、`report.json` 的 `tasks[0].events`、`events.csv` 和 artifact metadata。
+- **预期**：
+  - `tasks[].events` 恰好 3 条，seq 1/2/3 不重复。
+  - `summary.event_count=3`，与 `timeline`、`events.csv`、artifact `event_count/total_events` 一致。
+  - 无截断时 `omitted=0`。
+- **边界/owner**：研发。
+

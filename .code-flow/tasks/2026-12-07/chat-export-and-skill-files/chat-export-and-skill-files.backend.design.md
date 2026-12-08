@@ -18,9 +18,10 @@ design_template: full
 
 1. 被授权的平台用户在聊天/企微里导出 Run/Task 执行记录；
 2. 所有平台用户在聊天/企微里导出当前可用的 Skill 包和自己的草稿；
-3. Skill 过程文件与最终交付物分离，更新 `self-skill-creator` 和 `_templates`。
+3. 基于当前 Run 已生效 Skill 直接建草稿，保留完整包字节；
+4. Skill 过程文件与最终交付物分离，更新 `self-skill-creator` 和 `_templates`。
 
-不在范围：新 Agent、新授权 API/UI、跨租户导出、按定时任务导出全部历史、任意历史 Skill 版本、Console 下载链接、外链降级、运行时 `outputs` 白名单。
+不在范围：新 Agent、新授权 API/UI、跨租户导出、按定时任务导出全部历史、任意历史 Skill 版本、Console 下载链接、外链降级、运行时 `outputs` 白名单、把 `read_skill_resource` 改成二进制读取器或整包写入工具。
 
 | 决策 | 放弃的方案 | 理由 |
 |---|---|---|
@@ -28,6 +29,9 @@ design_template: full
 | Console 新增服务身份内部导出端点 | 让 Runtime 带管理员会话调公开端点 | Runtime 没有 Console 会话；内部端点与现有 `internal_runtime` 同一服务身份门控。 |
 | `execution-export` Skill 的 grant 控制工具可见性 | 工具全局注册后在工具内查用户 | 未授权用户连工具都看不到；撤销 grant 后下一次 Run 立即失效；不写死用户/Agent。 |
 | Skill 包读取原始 artifact 字节 | `read_skill_resource` 文本读取再写文件 | 文本读取会 decode/replace，zip 二进制必然损坏。 |
+| `skill_draft import skill_key` 直接复制当前 Run 快照包 | 先 `export_skill_package` 再导入草稿 | 导出是面向聊天的文件交付路径，authoring 不应依赖它或额外 grant；直接复制保持字节、归属和草稿 CAS。 |
+| `read_skill_resource` 严格 UTF-8，非文本显式拒绝 | `errors=replace` 静默替换 | 静默替换会让模型拿到损坏内容却以为读取成功；显式拒绝并指向整包导入。 |
+| 只读查询 404 不单独硬停止 Run | 所有 `COMMON_NOT_FOUND` 都映射 STOP | 只读查询失败只是普通工具事实；同轮独立的导出仍可继续，符合 RULE-003/005。 |
 | 直接复用现有产物交付链路 | 返回 Console 下载链接或外链 | Runtime 在内网，外链不可用；企业微信支持文件消息。 |
 | 过程文件靠约定 + 模板 + 自检 | 运行时 `outputs` 白名单 | 本次明确选方案 A；白名单会动运行时契约和存量 Skill，单独排期。 |
 
@@ -114,7 +118,8 @@ tenant + enabled + 未软删 + artifact VALIDATION_READY
 | 工具 | 注册条件 | 说明 |
 |---|---|---|
 | `export_execution_record` | `request.skills` 包含 `key == "execution-export"` | 只有被 grant 的用户才会命中；来源/scope 由管理员配置 |
-| `export_skill_package` | 始终注册（有 Run 上下文与交付路由） | 受“当前 Run 生效 Skill + 自己的草稿”限制 |
+| `export_skill_package` | 始终注册（有 Run 上下文与交付路由） | 受“当前 Run 生效 Skill + 自己的草稿”限制；不是基于 Skill 建草稿的前置 |
+| `skill_draft import` 的 `skill_key` | 草稿工具装配了当前 Run 的 `SkillCatalogPort` | 直接读快照原始包；不需要 `execution-export` grant，也不产生聊天文件 |
 
 `export_execution_record` 的 handler 入口再检查一次当前 Run 的 Skill key 集合；这是防装配错误的二次校验，不替代授权。未注册时模型看不到工具；伪造调用不会进入 handler。
 
@@ -201,6 +206,8 @@ Headers:
 - `format` 只接受 `zip`/`json`，默认 `zip`。
 - 导出结果只登记一个 artifact；媒体类型和文件名以 Console 返回为准。
 - 包大小超过产物上限时明确失败，不截断、不拆包。
+- TASK 导出：根 Task 事件只从 `task.task_event` 取一次；`task.task_event.children` 查询必须排除根 Task ID。`tasks[].events` 按 `entity_id` 归组，不得重复；`summary.event_count` 取最终 `timeline` 长度，必须与 `events.csv`、JSON timeline、artifact metadata 的 `event_count` 一致。
+- 只读查询失败（如 `get_task` 的 `COMMON_NOT_FOUND`）是普通工具失败，不单独触发 Run 硬停止；同轮独立的 `export_execution_record` 仍应执行。该失败的 `get_task` 专用文案说明“当前用户任务列表中没有该任务”，不把通用“目标不存在或当前不可见”当成唯一解释。
 - 事件截断只认 `ExecutionExportSettings.max_events`（repository 负责裁剪并记录精确的 omitted/total）；`render_report` 不再按 `len/2` 做任意二次裁剪。`max_bytes` 只是包大小兜底：先丢非核心 supplemental 段，仍未收敛时才做确定性时间线裁剪；所有 `truncated`/`complete`/`event_count`/`omitted_events`/`total_events` 从最终渲染结果计算。
 - 同一 Run 内以 `(kind, execution_id, format)` 生成逻辑 `relative_path` + `source`。调用 Console 前先 `ArtifactWritePort.find`；命中直接交付 artifact 并按 artifact 里保存的 manifest 返回计数，不重渲染、不重写文件。未命中才导出并 `save`。工具是 WRITE/SERIAL，planner 已串行化同 Run 调用，不需要进程内 singleflight；执行所有权保证一个 Run 只在一个 Runtime 进程执行。交付仍走现有 `run:{run_id}:{artifact_id}` 交付键和 `source_event_id` 幂等，checkpoint 恢复后重复调用也不会产生第二个文件。
 - `UNCONFIRMED` 不自动重发；返回 artifact_id，让用户确认后再决定。用户明确要求重试时才再次调用交付。
@@ -289,6 +296,14 @@ DraftPort              # 草稿 archive
 
 现有 `deliver_artifact` 的工具结果文案和 `ToolResult.outcome` 必须保持不变；抽取 `deliver_registered` 只是把同一段逻辑给两个调用方复用，不改变既有语义。
 
+### 5.5 基于当前 Run 生效 Skill 建草稿
+
+- `skill_draft` 的 `import` 动作接受 `artifact_id` 或 `skill_key`，两者互斥；`artifact_id` 用于上传/导出的归档，`skill_key` 用于当前 Run 快照中的生效 Skill。
+- `skill_key` 走 `SkillCatalogPort.raw_package` 读取**原始包字节**并校验 checksum，按成员字节级写入草稿；不经过 `export_skill_package`、不产生聊天文件、不依赖 `execution-export` grant。
+- Skill 不在当前 Run 或包不可读 → `SKILL_NOT_EFFECTIVE` / `SKILL_ARTIFACT_UNAVAILABLE` / `SKILL_ARTIFACT_INTEGRITY_ERROR`；`artifact_id` 与 `skill_key` 同时给出 → `COMMON_VALIDATION_ERROR`。
+- `read_skill_resource` 保持文本读取契约；遇到非 UTF-8 成员必须返回 `SKILL_RESOURCE_NOT_TEXT`，不再用替换字符伪装成功。整包复制走 draft import，不能靠逐文件读取重建。
+- `self-skill-creator` 的 Step 2c 使用 `skill_draft import skill_key=<原 Skill key>`，导入后再改 `muad.skill.json` / `SKILL.md`。
+
 ## 6. Skill 过程文件与交付物分离
 
 ### 6.1 规则
@@ -357,7 +372,9 @@ API-01/02 返回二进制，沿用现有导出的二进制响应例外，不套 
 | Task 缺 execution ID | `COMMON_VALIDATION_ERROR`，提示提供 task execution ID |
 | 格式非法 | `COMMON_VALIDATION_ERROR` |
 | 导出包超过上限 | `ATTACHMENT_TOO_LARGE` / 导出错误，不截断 |
-| Skill 不在当前快照 | `SKILL_NOT_EFFECTIVE` |
+| Skill 不在当前快照 | `SKILL_NOT_EFFECTIVE`（导出与 `skill_draft import skill_key` 同口径） |
+| `get_task` 查不到当前用户可见的任务 | `COMMON_NOT_FOUND` + `TASK_NOT_VISIBLE` 文案；普通工具失败，不单独硬停止；导出可继续 |
+| `read_skill_resource` 读到非 UTF-8 成员 | `SKILL_RESOURCE_NOT_TEXT`，提示按整包复制，不返回替换字符 |
 | Skill artifact 缺失/校验失败 | `SKILL_ARTIFACT_UNAVAILABLE` / `SKILL_ARTIFACT_INTEGRITY_ERROR` |
 | 草稿不存在/不属于当前用户 | 现有草稿 not found/forbidden，不泄漏存在性 |
 | 渠道不支持直发文件 | `DELIVERY_UNSUPPORTED`，保留 artifact，不返回链接 |
@@ -393,6 +410,8 @@ API-01/02 返回二进制，沿用现有导出的二进制响应例外，不套 
 
 - 已批准 Skill：读取的字节 checksum 与 `ResolvedSkill.checksum` 一致；zip 二进制可完整解开；未生效 key → `SKILL_NOT_EFFECTIVE`；版本含 `/`、控制字符或为空时文件名安全回退；
 - 草稿：archive 字节与 Console 返回逐字节一致，包含 `references/` 和二进制文件；其他用户草稿不可见；`draft_id` 与 `key` 指向不同草稿时拒绝；
+- 基于生效 Skill 建草稿：`skill_draft import skill_key` 的字节与当前 Run 快照包逐字节一致（含二进制）；不需要 `execution-export` grant；`skill_key` 缺失 → `SKILL_NOT_EFFECTIVE`；与 `artifact_id` 同给 → 校验错误；
+- `read_skill_resource` 对二进制成员返回 `SKILL_RESOURCE_NOT_TEXT`，不回退到替换字符；
 - 重复调用 → 同一 artifact，不重复交付；
 - 交付失败 → artifact 保留，不发送损坏/半个文件。
 
@@ -430,6 +449,9 @@ API-01/02 返回二进制，沿用现有导出的二进制响应例外，不套 
 | FEAT-06 | §5.4 交付 | 8.2 / 8.3 |
 
 ## 11. Spec 影响
+
+- 不新增规则，沿用 `arch/harness-arch#RULE-003/005`（工具失败与硬停止边界）、`artifact/harness-skill#RULE-008/010`（产物登记与 owner scope）、`snapshot/harness-snapshot#RULE-snapshot-001`（快照冻结）。
+- `read_skill_resource` 的非文本显式拒绝和 `skill_draft import skill_key` 是既有文本读取/草稿导入契约的落地，不改变外部契约；若后续要支持任意历史 Skill 版本，另开需求并补规则。
 
 实现不改变现有 Spec 的硬规则。建议在 archive 时给 `artifact/harness-skill` 补一条 convention：
 

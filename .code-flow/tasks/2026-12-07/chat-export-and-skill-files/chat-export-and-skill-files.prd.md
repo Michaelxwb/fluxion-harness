@@ -1,6 +1,6 @@
 # 聊天导出与 Skill 文件分离 PRD
 
-2026-12-07 · v0.1 · 待评审
+2026-12-08 · v0.2 · 验收补充
 
 ## 背景与目标
 
@@ -17,17 +17,21 @@ Runtime 部署在内网，Console 的下载链接对聊天用户不可用。平�
 - **US-03** 作为平台用户，我希望在聊天里导出当前可用的 Skill 包，拿到与平台存储逐字节一致的 zip。
 - **US-04** 作为平台用户，我希望导出自己的 Skill 草稿，包含 `SKILL.md`、`references/`、`scripts/` 和二进制文件。
 - **US-05** 作为 Skill 作者，我希望过程状态写入 `SKILL_DATA_DIR`，`SKILL_OUTPUT_DIR` 只保留最终交付物，避免用户收到一堆中间文件。
+- **US-06** 作为 Skill 作者，我希望直接基于当前 Run 已生效的平台 Skill 建草稿并加功能，脚本、二进制和其它成员都不丢失，不需要先导出文件，也不依赖额外的执行导出授权。
+- **US-07** 作为被授权用户，我希望导出 Run/Task 不被无关的只读查询失败阻断，失败文案能区分“当前用户看不到”和“目标不存在”。
 
 ## 功能与验收
 
 | 编号 | 要求 | 通过条件 |
 | --- | --- | --- |
-| FEAT-01 | 被授权用户在聊天里导出 Run/Task 执行记录 | 复用 Console 现有 `ExecutionExportService`；Run 可省略 ID，默认当前会话最近一次终态 Run，可用 `outcome=failed/completed/cancelled/any` 过滤；Task 必须给 execution ID；支持 zip/json；文件直接回到当前会话 |
+| FEAT-01 | 被授权用户在聊天里导出 Run/Task 执行记录 | 复用 Console 现有 `ExecutionExportService`；Run 可省略 ID，默认当前会话最近一次终态 Run，可用 `outcome=failed/completed/cancelled/any` 过滤；Task 必须给 execution ID；支持 zip/json；文件直接回到当前会话。Task 的事件数、子任务数、CSV/JSON/metadata 必须一致；根 Task 事件不得在 `tasks[].events` 重复 |
 | FEAT-02 | 执行导出只对指定平台用户开放 | 通过现有 `execution-export` Skill 的 `user_scope=SELECTED` + `SkillUserGrant` 控制；未授权用户看不到也调不到工具；不新建 Agent，不写死用户或 Agent；来源/scope 由管理员配置，平台不做特殊兼容 |
-| FEAT-03 | 平台用户导出 Skill 包 | 已批准 Skill 读取当前 Run 快照中的原始 artifact 字节；草稿读取现有草稿 archive；二进制逐字节一致；只允许导出当前可用的 Skill 和自己的草稿 |
+| FEAT-03 | 平台用户导出 Skill 包 | 已批准 Skill 读取当前 Run 快照中的原始 artifact 字节；草稿读取现有草稿 archive；二进制逐字节一致；只允许导出当前可用的 Skill 和自己的草稿。该工具用于把包发到聊天，不作为基于 Skill 建草稿的前置 |
 | FEAT-04 | 一次导出只发一个文件 | 同一 Run 内重复调用复用同一 artifact，不重复发送；交付结果未确认时不自动重发 |
 | FEAT-05 | Skill 过程文件与交付物分离 | `SKILL_DATA_DIR` 放状态/缓存/原始响应/过程 JSON；`SKILL_OUTPUT_DIR` 只放最终交付物；更新 `self-skill-creator`、`self-skill-review` 与 `business-skill-python` 模板；运行时暂不加 `outputs` 白名单 |
 | FEAT-06 | 不走 Console 链接、不降级为外链 | 执行记录和 Skill 包都作为企微/聊天文件消息交付；渠道不支持直发文件时明确失败并保留 artifact，不返回下载链接 |
+| FEAT-07 | 基于当前 Run 已生效 Skill 建草稿 | `skill_draft action=import` 支持 `skill_key`：直接读当前 Run 快照的原始包，字节级写入草稿（含二进制/脚本/其它成员）；不需要先 `export_skill_package`，不依赖 `execution-export` 授权；`read_skill_resource` 仍是文本读取器，遇到非 UTF-8 资源必须显式拒绝而不是替换字节 |
+| FEAT-08 | 只读查询失败不阻断导出 | `get_task` 等只读查询的 `COMMON_NOT_FOUND` 是普通工具失败，不得单独触发 Run 硬停止；同轮独立的 `export_execution_record` 仍可继续。用户文案说明“当前用户任务列表中没有该任务”，其他用户的执行记录可按 ID 直接导出；其它资源的通用 404 仍保持非枚举口径 |
 
 ## 非功能与安全
 
@@ -41,8 +45,8 @@ Runtime 部署在内网，Console 的下载链接对聊天用户不可用。平�
 
 ## 范围与边界
 
-- **范围**：Console 内部执行导出端点；Runtime `export_execution_record` 工具；Runtime `export_skill_package` 工具；`execution-export` 说明型 Skill；`self-skill-creator` / `self-skill-review` 规则与 `business-skill-python` 模板。
-- **非范围**：新 Agent；新授权 API/UI；跨租户导出；按定时任务导出全部历史；导出任意历史 Skill 版本；Console 下载链接；外链降级；运行时 `outputs` 白名单。
+- **范围**：Console 内部执行导出端点；Runtime `export_execution_record` 工具；Runtime `export_skill_package` 工具；`execution-export` 说明型 Skill；`skill_draft import skill_key` 自建 Skill 路径；`read_skill_resource` 的二进制显式拒绝；`self-skill-creator` / `self-skill-review` 规则与 `business-skill-python` 模板。
+- **非范围**：新 Agent；新授权 API/UI；跨租户导出；按定时任务导出全部历史；导出任意历史 Skill 版本；Console 下载链接；外链降级；运行时 `outputs` 白名单；把 `read_skill_resource` 改成二进制读取器或整包写入工具。
 - **前置假设**：Console 与 Runtime 共用 artifact 存储；企微通道支持文件消息；admin 会在 Console 完成 Skill 导入、绑定和逐个用户 grant。
 - **已知缺口**：`asset-discovery` 不在本仓库，需在平台草稿里单独修正过程文件路径，本文只提供验收步骤。
 
@@ -64,7 +68,10 @@ Runtime 部署在内网，Console 的下载链接对聊天用户不可用。平�
 | --- | --- |
 | `artifact/harness-skill#RULE-002` | 非 Skill 产物不得复用 `skills/` 前缀 |
 | `artifact/harness-skill#RULE-008` | 程序产物通过既有工作区或产物入口登记，沿用归属和不可变版本 |
+| `artifact/harness-skill#RULE-008` | 程序产物通过既有工作区或产物入口登记，沿用归属和不可变版本 |
 | `artifact/harness-skill#RULE-010` | 附件读取按 owner scope；不用租户级引用端点替代 |
+| `arch/harness-arch#RULE-003` | 单次工具失败交给正常 Agent 回合；不因不可重试失败原样重做，也不单独推出 Run 终止 |
+| `arch/harness-arch#RULE-005` | 工具失败控制区分继续/重试/等待/作用域/硬停止；只读 404 不满足硬停止条件 |
 | `im/harness-im#RULE-im-002` | 渠道差异只在适配器层；核心域不出现企微专有取件形状 |
 | `im/harness-im#RULE-007` | 内部交付只接受服务身份；产物按 `artifact_id` 解析 |
 | `im/harness-im#RULE-015` | 执行与交付分别对账；结果未知不得自动重发 |

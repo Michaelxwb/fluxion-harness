@@ -146,7 +146,7 @@ class SkillEnv:
     cache: SkillArtifactCache
 
 
-def _zip_bytes(files: Mapping[str, str]) -> bytes:
+def _zip_bytes(files: Mapping[str, str | bytes]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name, content in files.items():
@@ -156,7 +156,7 @@ def _zip_bytes(files: Mapping[str, str]) -> bytes:
 
 def _env_for(
     tmp_path: Path,
-    files: Mapping[str, str],
+    files: Mapping[str, str | bytes],
     *,
     execution_mode: str = "SYNC",
     contract: dict[str, Any] | None = None,
@@ -347,6 +347,27 @@ async def test_read_skill_resource_reads_references_and_assets(skill_env: SkillE
 
     assert guide == {"path": "references/guide.md", "content": "guide body"}
     assert asset == {"path": "assets/overview.txt", "content": "asset body"}
+
+
+async def test_read_skill_resource_rejects_binary_instead_of_replacing_bytes(
+    tmp_path: Path,
+) -> None:
+    env = _env_for(
+        tmp_path,
+        {
+            "SKILL.md": SKILL_MD,
+            "assets/logo.png": bytes(range(256)),
+        },
+    )
+
+    payload = await _call(
+        env.registry,
+        READ_SKILL_RESOURCE_TOOL,
+        {"skill_key": SKILL_KEY, "path": "assets/logo.png"},
+    )
+
+    assert _error_code(payload) == "SKILL_RESOURCE_NOT_TEXT"
+    assert "copy the package" in payload["error"]["message"]
 
 
 async def test_read_skill_resource_rejects_traversal(skill_env: SkillEnv) -> None:
