@@ -9,7 +9,7 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 
 | 场景 | 结果 | 说明 |
 |---|---|---|
-| S-01 导出最近失败 Run | PASS（文件/正文） | 一个 zip，正文说明范围；见 B-01 截断问题 |
+| S-01 导出最近失败 Run | PASS（文件/正文） | 一个 zip，正文说明范围；修复后预算内导出完整，历史截断包见 B-01 |
 | S-02 按 Task Execution ID 导出 | PASS | `execution.kind=TASK`，attempt/事件可见；该 Task 无来源 Run |
 | S-03 导出当前可用 Skill 包 | PASS | weather-query 1.0.3，zip 与本地构建字节一致 |
 | S-04 导出自己的 Skill 草稿 | PASS（基础） | draft id/revision 正确，文件齐全；该草稿无二进制 |
@@ -19,8 +19,8 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 | E-03 只有成功 Run 时要求失败导出 | PASS（工具行为） | 未误导出成功 Run，未生成文件；Agent 文案把失败归因于当前 Run，措辞需优化 |
 | E-04 跨租户目标按不存在处理 | PASS | 返回不存在，无文件，无跨租户内容 |
 | E-05 交付未确认不自动重发 | 未执行 | 需要 Gateway 故障注入；单元测试覆盖 |
-| B-01 截断的导出包 | **FAIL** | 报告实际截断，工具结果/响应头却声明完整；Agent 回复“完整未截断” |
-| B-02 同一 Run 内重复导出不重复发文件 | **FAIL** | 同一 Run 两次调用生成两个 artifact，两份文件均交付 |
+| B-01 截断的导出包 | PASS（修复后） | 预算内不再任意裁剪；超过 `max_events` 时头部/工具/报告一致，省略数精确；见修复验证 |
+| B-02 同一 Run 内重复导出不重复发文件 | PASS（修复后） | 同一 Run 并发两次返回同一 artifact_id，第二次 `deduplicated=true`，只发一个文件 |
 | B-03 草稿里的二进制文件不丢失 | 未执行 | 当前测试草稿无二进制 |
 | B-04 self-skill-review 接受 DATA 写入 | 未执行 | Console 中 self-skill-review 仍 0.1.5，未绑定 demo01 |
 | B-05 输出目录过程文件自检失败 | 未执行 | self-skill-creator 仍 0.1.5，未绑定 demo01 |
@@ -52,6 +52,13 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - `execution_export_service.py` 返回 `ExportedExecution` 时读取的是渲染前的 `report`，因此 `truncated`/`complete`/`event_count` 与最终 zip 内的报告不一致。
 
 影响：B-01 和 S-01 的“如实说明截断/完整性”验收不通过；用户会拿到实际缺失事件但被正文告知完整的包。
+
+修复后：
+
+- 事件预算只认 `ExecutionExportSettings.max_events`，`fit_report` 不再按 `len/2` 任意裁剪；`max_bytes` 只做最后兜底。
+- `truncated`/`complete`/`event_count`/`omitted_events`/`total_events` 从最终渲染结果计算，头部与包内 `report.json` 一致。
+- 集成测试：120 条事件、`max_events=40` 时头部为 `40/80/120`，`truncated=true`、`complete=false`；默认预算下 120 条完整导出。
+- 当前 dev 库该 Run 已因保留策略只剩 6 条事件；修复后重新调用接口返回 `6/0/6`、`truncated=false`、`complete=true`，不再无故裁剪。
 
 ### S-02 Task 导出
 
@@ -113,7 +120,22 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
   - artifact `f1b99a44-d076-47a5-b73e-8a43a33e1939`，`deduplicated=false`
   - artifact `4dcb428d-7408-4d6f-bb28-e0a692976938`，`deduplicated=false`
   - 两个 artifact 的 `metadata.relative_path` 均为 `exports/run/acc5bead-68a4-4e28-82b9-c19c87a4b48f.zip`，size 均 68,284 bytes，均已交付。
-- 根因：`find_registered`（先查）与 `save`（后写）非原子；并发调用都查到空结果，各自写入并交付。`ToolConcurrency.SERIAL` 未阻止该并发路径。
+- 根因有两层：
+  1. `find_registered`（先查）与 `save`（后写）非原子；并发调用都查到空结果。
+  2. 更关键的是 Console 每次渲染都会写入不同的 `generated_at`/ZIP 时间戳，同一逻辑导出每次 checksum 都不同；按 checksum 去重永远不可能命中。
+- 修复后浏览器复跑（13:38）：
+  - 两次调用返回同一个 artifact `a3b3ad5e-c502-4bc0-8e20-5a366478f9e6`；
+  - 第 1 次 `deduplicated=false`，第 2 次 `deduplicated=true`；
+  - 会话中只新增一个附件。
+- 最终方案：`ArtifactWritePort.find_or_create` 以**逻辑路径**（`kind + execution_id + format`）为幂等键，在当前 Run 内做端口级 singleflight；校验和只用于产物内容事实，不作为去重键。
+
+## 修复验证
+
+- `8440ff3c`：截断标志/事件数从最终渲染结果计算（B-01 第一层）。
+- `5b514aea`：移除任意 50% 时间线裁剪；事件预算只认 `max_events`，增加 omitted/total；`ArtifactWritePort.find_or_create` 端口级 singleflight（B-01 第二层 + B-02 第一层）。
+- `e5cdde81`：去重键改为逻辑路径，不再依赖会随渲染时间变化的 checksum（B-02 最终修复）。
+- 测试：Console 截断/渲染/内部端点 + Runtime ports/tools/client 共 61 passed；TASK-003 finish 23 passed；TASK-004 finish 19 passed。
+- 浏览器 B-02 复跑通过；B-01 的正常预算内导出通过，超预算截断由集成测试覆盖（dev 库旧 Run 事件已被保留策略清理，无法再用原 65 事件复现）。
 
 ## 未执行项的原因
 
