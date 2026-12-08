@@ -22,12 +22,12 @@ description: "导出当前会话的 Run/Task 执行记录，或把平台 Skill �
 用户说“把某个 Skill 的包导给我”“导出我的草稿”时：
 
 1. 调用 `export_skill_package`。
-2. 已批准 Skill 用 `source=skill` + `skill_key`；自己的草稿用 `source=draft` + `draft_id` 或 `key`。
+2. 当前 Run 生效的 Skill 用 `source=skill` + `skill_key`；自己的草稿用 `source=draft` + `draft_id` 或 `key`。
 3. 不要用 `read_skill_resource` 读 zip；它只读文本，二进制会损坏。
 4. 不要发送 Console 链接；工具会直接发文件。
 
 ## 边界
 
-- 只导出当前 tenant 内、当前用户可见/有权限的数据。
+- 只导出当前 tenant 内的数据；Run 默认只取当前会话的最近终态，只有用户明确给出 ID 时才按 ID 导出，不要主动跨会话查找或猜测。
 - 不把导出内容打印到正文；工具负责交付。
-- 结果被截断或被交付为 `UNCONFIRMED` 时，必须告诉用户真实状态。
+- 结果被截断、`complete=false`、`delivery=FAILED` 或 `delivery=UNCONFIRMED` 时，必须告诉用户真实状态；`FAILED` 就是未送达。

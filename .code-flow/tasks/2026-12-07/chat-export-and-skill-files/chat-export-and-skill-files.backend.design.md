@@ -100,7 +100,7 @@ tenant + enabled + 未软删 + artifact VALIDATION_READY
 
 - 本 Skill 是纯指令 Skill，没有脚本；不要用 `execute(target=skill)` 执行它，直接调用 `export_execution_record`；
 - 只在用户明确要求“导出执行记录”时调用 `export_execution_record`；
-- 用户说“刚才那次失败的运行”时可省略 `run_id`，传 `outcome=failed`；用户说“刚才那次运行”用默认 `any`；无法确定时问用户；
+- 用户说“刚才那次失败的运行”时可省略 `execution_id`，传 `outcome=failed`；用户说“刚才那次运行”用默认 `any`；无法确定时问用户；
 - 导出 Task 必须让用户提供 task execution ID；用户不知道时先用 `list_tasks`/`get_task` 找到，不按 schedule 猜；
 - 不把 Console 链接或外链发给用户，工具会直接把文件发到当前会话；
 - 工具返回 `truncated=true` / `complete=false` 时如实说明，不声称完整；
