@@ -1,0 +1,123 @@
+# 聊天导出与 Skill 文件分离 · 浏览器 E2E 证据
+
+日期：2026-12-08  
+执行方式：kimi-webbridge 控制本地 Chrome，真实浏览器 + 本地 dev 服务（Console 8000 / Gateway 8003 / Runtime 8001 / Worker 8002 / 前端 5173）。  
+聊天面：Fluxion WebChat entry `2ebfbf9b-d7fd-46e9-be91-a867c4fb5494`，平台用户 Jahan（`3d1a4df0-7fba-482e-bcd9-8a619ef30eb2`），Agent demo01（`f069722a-3752-4316-9613-d1e4e606393c`）。  
+Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已绑定 demo01。self skills 当前仍为 0.1.5。
+
+## 结果总览
+
+| 场景 | 结果 | 说明 |
+|---|---|---|
+| S-01 导出最近失败 Run | PASS（文件/正文） | 一个 zip，正文说明范围；见 B-01 截断问题 |
+| S-02 按 Task Execution ID 导出 | PASS | `execution.kind=TASK`，attempt/事件可见；该 Task 无来源 Run |
+| S-03 导出当前可用 Skill 包 | PASS | weather-query 1.0.3，zip 与本地构建字节一致 |
+| S-04 导出自己的 Skill 草稿 | PASS（基础） | draft id/revision 正确，文件齐全；该草稿无二进制 |
+| S-05 Skill 过程文件不进入交付 | PASS（草稿级） | DATA 有 state.json，OUTPUT 只有 result.json；正式 Skill 未单独复跑 |
+| E-01 未授权用户看不到工具 | 未执行 | 需要第二个平台用户且绑定同一 Agent |
+| E-02 没有终态 Run 时要求 Run ID | PASS | 工具返回 `EXPORT_TARGET_REQUIRED`，Agent 请用户提供 ID，不导出当前 Run |
+| E-03 只有成功 Run 时要求失败导出 | PASS（工具行为） | 未误导出成功 Run，未生成文件；Agent 文案把失败归因于当前 Run，措辞需优化 |
+| E-04 跨租户目标按不存在处理 | PASS | 返回不存在，无文件，无跨租户内容 |
+| E-05 交付未确认不自动重发 | 未执行 | 需要 Gateway 故障注入；单元测试覆盖 |
+| B-01 截断的导出包 | **FAIL** | 报告实际截断，工具结果/响应头却声明完整；Agent 回复“完整未截断” |
+| B-02 同一 Run 内重复导出不重复发文件 | **FAIL** | 同一 Run 两次调用生成两个 artifact，两份文件均交付 |
+| B-03 草稿里的二进制文件不丢失 | 未执行 | 当前测试草稿无二进制 |
+| B-04 self-skill-review 接受 DATA 写入 | 未执行 | Console 中 self-skill-review 仍 0.1.5，未绑定 demo01 |
+| B-05 输出目录过程文件自检失败 | 未执行 | self-skill-creator 仍 0.1.5，未绑定 demo01 |
+
+## 详细证据
+
+### S-01 / B-01 截断声明不一致
+
+- 对话：`7d23aa33-2ba8-4c9c-97c8-6e5c6cda1271`
+- 目标 Run：`acc5bead-68a4-4e28-82b9-c19c87a4b48f`（`FAILED`，`RUN_NO_PROGRESS`）
+- 导出 Run：`47ebd3f0-33ed-4c10-a934-2415e34f2b3b`
+- artifact：`bb11e04f-b25b-42d2-ac8e-dce61f0e8eed`
+- 文件名：`run-acc5bead-68a4-4e28-82b9-c19c87a4b48f-failed.zip`（68,284 bytes）
+- 工具结果（seq 77）：
+  - `truncated=false`
+  - `complete=true`
+  - `event_count=65`
+  - `delivery=DELIVERED`
+- HTTP 响应头：`X-Export-Truncated=false`，`X-Export-Complete=true`，`X-Export-Event-Count=65`
+- zip 内 `report.json`：
+  - `truncation={"truncated": true, "omitted_events": 25}`
+  - `data_quality={"complete": false, "db_complete": true, "export_truncated": true, ...}`
+  - `timeline` 实际 40 条
+- Agent 正文声称“完整未截断”。
+
+根因（Console）：
+
+- `execution_export_render.py` 的 `_mark_truncated()` / 时间线裁剪发生在渲染阶段，修改的是渲染副本；
+- `execution_export_service.py` 返回 `ExportedExecution` 时读取的是渲染前的 `report`，因此 `truncated`/`complete`/`event_count` 与最终 zip 内的报告不一致。
+
+影响：B-01 和 S-01 的“如实说明截断/完整性”验收不通过；用户会拿到实际缺失事件但被正文告知完整的包。
+
+### S-02 Task 导出
+
+- 对话：`7d23aa33-2ba8-4c9c-97c8-6e5c6cda1271`
+- Task execution：`4ebb54c0-7016-4c7e-870c-0d71df33acac`（`COMPLETED`）
+- 文件名：`task-4ebb54c0-7016-4c7e-870c-0d71df33acac-succeeded.zip`（4,707 bytes）
+- `report.json`：`execution.kind=TASK`，`status=COMPLETED`，`outcome=SUCCEEDED`，3 个时间线事件，`tasks[0].attempt=1/max_attempts=5`。
+- 该 Task 的 `source_run_id=null`，因此“来源 Run 上下文可见”不适用；另有带 `source_run_id` 的 Task 可用于补充。
+
+### S-03 Skill 包字节一致
+
+- 请求：`把这个 Skill 的包导给我：weather-query`
+- 文件：`weather-query-1.0.3.zip`（4,081 bytes）
+- SHA256：`eaa60ee041baaf15e1c168e9f1c5c710da3d799ac83e6890591d586cbbb3a3a1`
+- 与本地 `skills/weather-query.zip` 的 SHA256 完全一致；未经过文本读取/转写。
+
+### S-04 草稿导出
+
+- 请求：`导出我的 weather-query 草稿。`
+- 文件：`draft-a9be09c1-4793-4190-a2da-55c12627004c-r8.zip`（4,081 bytes）
+- 内容：`SKILL.md`、`muad.skill.json`、`scripts/main.py`
+- 文件名包含 draft id 和 revision 8；草稿测试 data 未进入包（符合当前 archive 边界）。该草稿不含二进制文件。
+
+### S-05 草稿级验证
+
+- 对话：`2830ecaf-752e-4cd2-a138-e51ae8376f6f`，Run `6b39d13a-1c75-4866-8856-206f98d86712`（COMPLETED）
+- 测试草稿：`e2e-datasep-20261208`，draft_id `c48e6615-21bc-4f75-a0b0-284915987ba1`，revision 4。
+- 脚本执行：`exit_code=0`，stdout `{"ok":true}`，stderr 空。
+- DATA 目录：`e2e-datasep-20261208/state.json`（286 B）。
+- OUTPUT 目录：只有 `result.json`（192 B），无状态/缓存/临时文件。
+- 边界：本次验证的是草稿 `execute(target=draft)`；正式 Skill 未单独复跑，任务文档记录 `asset-discovery` 平台草稿已单独验收。
+
+### E-02 无终态 Run
+
+- 新会话：`9f9ad017-c4f9-4b4e-842a-4786476c9a2b`
+- 请求：`导出刚才那次运行记录。`
+- 工具结果：`EXPORT_TARGET_REQUIRED`；没有生成文件。
+- Agent 请用户提供 Run ID/任务 ID；Run 进入 `WAITING_INPUT`。
+
+### E-03 只有成功 Run
+
+- 对话：`e254cb75-4734-4a47-8edb-1ecc22664352`
+- 当时唯一终态 Run 为 `COMPLETED`（`uat-fail-retryable` 执行后 Agent 恢复完成）。
+- 请求：`把最近一次失败的运行导给我。`
+- 工具返回 `EXPORT_TARGET_REQUIRED`，没有生成文件，没有把成功 Run 当失败导出。
+- 文案问题：Agent 说失败发生在“本次正在进行的 Run”，没有明确说明上一终态 Run 是成功；不影响工具结果，但建议优化 prompt。
+
+### E-04 跨租户
+
+- 请求：导出 `test-other-tenant` 的 Task `4b9eb164-4c75-4908-9fef-8c2cb6fc2bb6`
+- 结果：目标不存在/不可见，没有文件，没有跨租户内容；导出 Run `69751f2b-34fd-48f6-a257-3ccbdcb6d24b` 以 `FAILED` 收尾（宿主收尾，符合“不补发模型调用”语义）。
+
+### B-02 同一 Run 重复导出
+
+- 对话：`7d23aa33-2ba8-4c9c-97c8-6e5c6cda1271`
+- Run：`65446a12-234e-4c5d-a960-387e847b19c9`（COMPLETED）
+- 模型在同一回复中连续调用两次 `export_execution_record`，目标 Run 都是 `acc5bead-68a4-4e28-82b9-c19c87a4b48f`。
+- 结果：
+  - artifact `f1b99a44-d076-47a5-b73e-8a43a33e1939`，`deduplicated=false`
+  - artifact `4dcb428d-7408-4d6f-bb28-e0a692976938`，`deduplicated=false`
+  - 两个 artifact 的 `metadata.relative_path` 均为 `exports/run/acc5bead-68a4-4e28-82b9-c19c87a4b48f.zip`，size 均 68,284 bytes，均已交付。
+- 根因：`find_registered`（先查）与 `save`（后写）非原子；并发调用都查到空结果，各自写入并交付。`ToolConcurrency.SERIAL` 未阻止该并发路径。
+
+## 未执行项的原因
+
+- **E-01**：当前 Agent 只有 Jahan 一个平台用户，需要第二个用户绑定同一 Agent 且不 grant，才能验证“看不到工具”。
+- **B-04 / B-05**：Console 中 `self-skill-creator` / `self-skill-review` 仍为 0.1.5（本地已升 0.1.6 并重新打包），且未绑定 demo01；需要先导入/绑定 0.1.6 才能验证审查器和自检。
+- **B-03**：现有可导出草稿不含二进制；需要构造含 PNG/zip 的草稿。
+- **E-05**：需要 Gateway/Connector 故障注入；当前只有单元测试覆盖，未做真实故障注入。
