@@ -1,8 +1,10 @@
-# 审计修复设计（2026-12-06）
+# 审计修复设计（2026-12-06，2026-12-08 复核）
 
-状态：设计稿，待评审。本文只描述设计与验收口径，不修改代码。  
-日期：2026-12-06。  
-代码基线：`aa8ed42f`。工作区存在其他未提交改动，本设计不修改这些文件。
+状态：复核稿，待用户确认后作为实施基线。  
+日期：2026-12-06；复核 2026-12-08。  
+代码基线：原设计 `aa8ed42f`；本次复核 `9be595a8`（`aa8ed42f..9be595a8` 共 52 个提交）。
+
+复核结论：11 个 TASK（TASK-004 已移除）仍是 `draft`，没有一项完全落地；7 项已有部分基础，4 项未实现，其中 TASK-012 按部署条件暂缓。逐项证据见 §13。
 
 ## 1. 背景与目标
 
@@ -15,7 +17,12 @@
 - 不新增部署单元、不新增依赖、不新增数据表、不做兼容性双写；
 - 所有“失败”显式可见：错误码、指标、日志至少有一处，不静默吞掉。
 
-假设负载与审计报告一致：约 1,000 个 WebChat 并发用户，Console 1 Pod、Gateway 2 副本、Runtime 8、Worker 4；单个 WeCom bot 服务 1,000 个私聊；任务结果可能带附件。
+复核后补充约束：
+
+- **最优实现优先**：直接改到正确形状，不保留旧签名、旧参数、旧分支或兼容 re-export；调用方和测试一起改。
+- **性能不降**：新增校验只做必要的 `lstat`/`openat`，不增加热路径网络或逐条 DB 查询；批量缓存只活一个 tick。
+- **规范跟随事实**：如果现有 Spec 与最优设计冲突，先修正 Spec；本设计 §14 列出必须新增/更新的规则。
+- **不做超范围重构**：每个 TASK 只触达声明路径；发现同类问题先记录，不在本 TASK 顺手重写无关模块。
 
 ## 2. 范围与决策
 
@@ -58,7 +65,7 @@
 
 | 编号 | 条件 | 决策 |
 | --- | --- | --- |
-| 15 | webhook 路由是否在内网之外可达 | 对外则修；只在内网且未暴露可暂缓 |
+| 15 | webhook 路由是否在内网之外可达 | 当前基础 ingress 没有 `/channels`，**暂缓**；任何部署把 `/channels` 暴露到不可信网络前必须实施，并加一条架构测试防止 ingress 悄悄放开 |
 
 ## 3. 总体原则
 
@@ -68,449 +75,398 @@
 4. **时钟唯一**：业务期限、租约、排队到期一律使用 PostgreSQL `now()`；宿主时钟只用于计时、退避和展示。
 5. **租户谓词**：所有读写都带 `tenant_id`；不信任客户端可改写的 `X-Tenant-Id`。
 6. **上下文有界**：进入模型 prompt 的内容必须有字节上限；大文件用索引、分页、搜索，不整包塞入。
+7. **不保留兼容路径**：内部 API、工具 schema、测试夹具直接切到新形状；不增加“旧参数仍可用”的分支。
+8. **性能预算**：每个 TASK 在设计里写清新增的 syscall/SQL/Redis 次数；不能把每请求成本变成每行成本。
+9. **没有生产样本时不做“实测校准”前置**：安全上限用固定默认值 + 可配置覆盖；默认值是策略选择，不是生产统计结果。
 
 ## 4. A 批：安全
 
 ### 4.1 Skill 输出目录 symlink 逃逸（编号 1）
 
-**现状**
+**当前代码（复核）**
 
-- `collect_outputs` 先 `root.resolve(strict=True)`，再 `os.walk`。
-- `_register_outputs` 也先 `(workspace / "outputs" / execution_id).resolve()`，再按相对路径读文件。
-- 输出目录在 Skill 的 `/workspace` 内，Skill 有读写权限。
-
-**问题**
-
-Skill 可以把 `SKILL_OUTPUT_DIR` 换成指向宿主机路径的 symlink。沙箱退出后，宿主进程按真实路径遍历，把 `/var/run/secrets/...` 或别的租户 workspace 登记为 Skill 输出并上传。
+- `packages/agent-core/src/muad_agent_core/skill/contracts.py` 的 `collect_outputs(output_dir, limits)` 先 `root.resolve(strict=True)`，再 `os.walk`；子项 symlink 会被跳过，但 **output 根自身** 被替换成 symlink 时，`resolved_root` 会指向宿主机任意目录。
+- `apps/agent-worker/src/muad_agent_worker/worker/executor.py` 的 `_register_outputs` 又执行 `(workspace / "outputs" / task.id).resolve()`，没有从 workspace 根校验链路。
+- `apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py` 直接按 `OutputFile.path` 打开文件；Runtime 的 `skill_tools._register_outputs` 也没有根校验。
+- `SKILL_OUTPUT_PATH_INVALID` 不存在；`skill_output_path_invalid_total` 不存在。
 
 **设计**
 
-1. 在共享的 `collect_outputs` 增加 `workspace_root` 参数；生产调用必须传入。
-2. 新增 `assert_no_symlink_chain(workspace_root, output_dir)`：
-   - 从 `workspace_root` 开始，对每一级使用 `os.lstat`；
-   - 任何一级是 symlink 即抛 `SKILL_OUTPUT_PATH_INVALID`；
-   - `output_dir` 必须是 `workspace_root/outputs/<execution_id>` 的规范形状。
-3. 通过检查后再 `resolve(strict=True)` 并遍历；遍历本身继续 `followlinks=False`，继续跳过 symlink 子项。
-4. `_register_outputs` 复用同一个已校验根，不再自行 `resolve` 出一个新根。
-5. 失败时：Run/Task 标记失败或输出登记失败；写 warning + 指标 `skill_output_path_invalid_total`；不登记任何 artifact。
-
-**接口与错误码**
-
-- 新增工具/任务错误码 `SKILL_OUTPUT_PATH_INVALID`；若该错误会进入 API 响应，再在 `config/api-messages.yaml` 登记文案，避免前端出现未知 code。
-- 不新增 HTTP 状态；按现有工具错误映射。
+1. `collect_outputs` 增加**必填** keyword `workspace_root`（不设默认值，不保留旧签名）。生产调用方传入宿主机创建的 workspace；测试一起改。
+2. `workspace_root` 先 `resolvestrict=True` 一次；之后只对子路径 `lstat`，避免 macOS `/tmp -> /private/tmp` 之类的根 symlink 误判。
+3. 校验 `output_dir` 的规范形状：必须是 `workspace_root/outputs/<execution_id>` 两级；从 `outputs` 到目标逐级 `lstat`，任何一级是 symlink 即抛 `SkillExecutionError(code="SKILL_OUTPUT_PATH_INVALID")`。
+4. 通过校验后 `os.walk(followlinks=False)`；遍历中继续跳过 symlink 子项。**移除每个文件的 `candidate.resolve()`**：根已校验、子项 symlink 已跳过，逐文件 resolve 只增加 syscall。
+5. 输出登记不再重新 resolve 根：
+   - Worker `_register_outputs` 直接使用 `output.path`（由 `collect_outputs` 产生），只检查 `is_file()`、大小与 checksum；
+   - Runtime `SkillOutputArtifactRegistrar` 同样直接读 `output.path`；
+   - 读取时若大小/checksum 变化，按现有 `ARTIFACT_WRITE_FAILED`/`ATTACHMENT_NOT_FOUND` 失败，不登记。
+6. `SKILL_OUTPUT_PATH_INVALID` 作为 `SkillExecutionError`/工具错误码常量登记；若进入 API 响应，再在 `ErrorCode` 与 `config/api-messages.yaml` 登记。失败在调用方记 warning + `skill_output_path_invalid_total`，不登记任何 artifact。
+7. `SandboxedSkillExecutor.collect_outputs` 若保留，必须同样接收 `workspace_root`；没有调用方就删除，避免第二套入口。
 
 **测试**
 
-- 在临时 workspace 创建 `outputs/<id>`，替换为指向含 secret 文件的目录的 symlink；调用 `collect_outputs` 断言抛错且没有 `OutputFile`。
-- 正常目录仍能登记文件。
-- 子目录里放 symlink 仍被跳过（现有行为不回归）。
+- 在临时 workspace 建 `outputs/<id>`，把 `<id>` 替换为指向含 secret 文件的目录的 symlink；断言抛 `SKILL_OUTPUT_PATH_INVALID` 且没有 `OutputFile`。
+- 子目录 symlink 仍被跳过（现有行为不回归）。
+- 正常目录登记文件不回归。
+- 新增 `tests/agent_core/test_skill_output_path.py`；TASK-001 的声明测试当前引用该文件但文件不存在。
+
+**性能**
+
+- 从“每个文件一次 `resolve`”改为“根链一次 `lstat` + 逐文件 stat/checksum”，正常输出更少 syscall。
+- 失败路径在 sandbox 退出后执行，不在模型热路径。
 
 ### 4.2 Skill 草稿目录 symlink 写入（编号 2）
 
-**现状**
+**当前代码（复核）**
 
-- 草稿落在 `workspace_root/{tenant}/{user}/{agent}/skill-drafts/{key}`，与 Skill 的 `/workspace` 共用同一个 RWX 卷。
-- `_safe_target` 检查 `relative` 的每一段，但没有检查 `base`；`ensure` 只检查最终目录。
-- 写入发生在检查之后，存在检查与使用之间的窗口。
-
-**问题**
-
-Skill 可以把 `skill-drafts/<key>` 换成 symlink。Console 后续写草稿时，`base.resolve()` 跟随 symlink，写入落到草稿根目录之外，可能覆盖别的租户 workspace。
+- `apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_draft_store.py` 已检查 `<key>` 叶子（`ensure`）和相对路径每一段（`_safe_target`），但 **没有检查 `draft_dir` 的祖先**；`base.resolve()` 会跟随祖先 symlink，containment 测试仍然通过。
+- 写入使用 `tempfile.mkstemp` + `os.replace`，没有 `O_NOFOLLOW`/`dir_fd`；`restore_zip`、`export_zip`、`_entries` 同样只做检查后使用。
 
 **设计**
 
-1. `_safe_target` 先校验 `draft_dir` 及其每一级祖先不是 symlink（从 `workspace_root` 起 `lstat`），不通过即抛 `DRAFT_PATH_INVALID`。
-2. 写文件使用 `os.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)`；目录创建/遍历尽量使用 `dir_fd` + `O_DIRECTORY | O_NOFOLLOW`，避免“检查后替换”的窗口。
-3. `ensure`、`_entries`、`export_zip`、`restore_zip` 共用同一套路径校验，不允许只有写路径检查。
-4. 本次不改变卷布局；更强方案是把草稿移到只挂 Console 的独立卷，作为后续硬化项记录在风险中。
-
-**接口与错误码**
-
-- 复用 `DRAFT_PATH_INVALID`；不新增 code。
+1. 在 `muad_skill_sdk` 增加一个很小的路径安全原语（`path_safety.py`），供 agent-core/console 共用（两边都已依赖 skill-sdk，不新增依赖）：
+   - `canonical_root(root)`：只 resolve 根一次；
+   - `assert_no_symlink_chain(root, target)`：从根到目标逐级 `lstat`；
+   - `open_dir_no_follow(root, relative_parts)` / `open_file_no_follow(...)`：用 `os.open(..., O_DIRECTORY|O_NOFOLLOW)` 逐级打开，返回 `dir_fd`/fd。
+2. `SkillDraftStore` 的所有入口（`ensure`、`read`、`write_bytes`、`remove_file`、`remove_draft`、`existing_size`、`restore_zip`、`export_zip`、`_entries`）统一走这套原语；不再使用 `base.resolve()` 做安全判断。
+3. 写入使用 `O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY` 的临时文件（同目录随机名），`os.replace(..., src_dir_fd=..., dst_dir_fd=...)`；目录创建用 `O_DIRECTORY|O_NOFOLLOW`。
+4. 失败复用 `DRAFT_PATH_INVALID`；不新增 code。失败记 warning + `skill_draft_path_invalid_total`。
+5. 卷布局不变；把草稿移到独立卷是后续硬化项，不在本次范围。
 
 **测试**
 
-- 把 `skill-drafts/<key>` 换成 symlink，断言 `ensure`/写文件失败，目标文件未变化。
-- 正常草稿读写、导出 zip 不回归。
+- `<key>` symlink、`skill-drafts/` symlink、`agent/` 祖先 symlink 三种都要返回 `DRAFT_PATH_INVALID`，目标文件不变。
+- 正常读写、导出 zip、restore 不回归。
+- 现有 `tests/console_platform/test_skill_draft_diagnostics.py` 没有 symlink 测试，需要新增。
+
+**性能**
+
+- `lstat`/`openat` 只增加 O(depth) 次 syscall；草稿读写本来就要 open/mkdir，成本同阶。
+- 不在 Skill 执行热路径；不增加 DB/网络。
 
 ### 4.3 Internal Channel 三个端点缺少服务身份（编号 3）
 
-**现状**
+**当前代码（复核）**
 
-- `/internal/channel/resolve`、`/bind`、`/skills` 没有 `InternalServiceDep`。
-- `/internal/channel/targets`、`/bots` 等已有。
-- 租户来自 `X-Tenant-Id`；ingress 的 `/` 兜底会把 `/internal/*` 发给 Console。
-
-**问题**
-
-任何可达 Console 的调用方都能对任意租户读取绑定关系和 Skill 目录；`bind` 是未认证写路径，只受 12 位绑定码约束。
+- `apps/console-platform/backend/src/muad_console_platform/api/internal_channel.py` 的 `resolve`、`bind`、`skills` 没有 `InternalServiceDep`；`targets`、`bots`、`audit` 等有。
+- `api/router.py` 直接 `include_router(internal_channel_router)`，没有父级依赖。
+- `application/runtime_credentials.py` 的 `require_service_identity` 仍是 `token != expected`。
+- 这已经违反 `api/harness-api` 的现有约定：`/internal/*` 每个业务路由都必须有服务身份门控，“不能有例外”。
 
 **设计**
 
-1. 在三个 handler 增加 `internal_service: InternalServiceDep`，或把 `require_internal_service` 提到 router 级依赖。
-2. 网关客户端已经发送 `X-Internal-Service`，不需要改调用方。
-3. 补一条契约测试：不带 header → 403；带错误 token → 403；带正确 token → 现有行为。
+1. 在 `internal_channel.py` 的 `APIRouter` 上挂**路由器级**依赖 `dependencies=[Depends(require_internal_service)]`；删除该文件内逐端点的 `internal_service: InternalServiceDep` 参数（包括 `targets`、`bots`、`audit` 等），避免重复检查。
+2. `require_service_identity` 改为：缺失/空 token、缺失/空 expected 先拒绝；否则 `hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))`。不改变调用方和错误码。
+3. Gateway 已经发送 `X-Internal-Service`（`im-gateway/application/console_client.py` 的 `_headers`），不需要改协议。
+4. 测试去掉 `tests/console_channel/conftest.py` 的全局 header 注入；所有请求显式带 header。补 `resolve`/`bind`/`skills` 的无 header、错 token、正确 token 测试；`test_runtime_credentials.py` 补空 token/空 expected。
+5. `auth/harness-auth` 新增规则：`/internal/channel/*` 与其他 `/internal/*` 业务路由一样必须挂服务身份门控；`require_service_identity` 使用常量时间比较。由 TASK-002 的 Spec Delta 落地。
 
-**接口与错误码**
+**性能**
 
-- 复用 `FORBIDDEN`；不新增 code。
+- 路由器级依赖每请求执行一次；`require_internal_service` 读启动缓存，`compare_digest` O(token length)，没有 I/O。
+- 删除重复的逐端点检查，不会变慢。
 
-**测试**
+**风险**
 
-- 三个端点各一条无 header 测试；一条正确 token 测试。
-- 现有 `tests/console_channel/*` 去掉全局 header 依赖后仍能显式传入。
+- 测试 conftest 的全局 header 被移除后，`targets`/`bots`/bind 幂等测试也要显式带 header；这是测试改动，不是兼容层。
+- 若部署没有配置 `INTERNAL_SERVICE_TOKEN`，现有门控和新增门控都会拒绝；保持 fail-closed。
 
 ### 4.4 空 `platforms` 获得全部平台会话（编号 4）
 
-**现状**
+**当前代码（复核）**
 
-- `SkillPlatformContext.scope` 默认 `AUTO`；只有 `platform_keys` 非空时才改成 `SELECTED`。
-- `session-manager get-state` 不带平台时走 `list_platforms()` + `collect_batch(all keys)`，写入全部平台 cookie。
-- 仓库现有 11 个 Skill 没有声明 `platforms`，需要逐个确认是否使用平台会话。
-
-**问题**
-
-没有声明 `platforms` 的 Skill 能拿到调用者所有平台的会话；这与导入提示“未声明 platforms 不会获得平台登录态”相反。对于授权给其他用户的 Skill，会收割每个调用者的凭据。
+- `packages/platform-sdk/src/muad_platform_sdk/skill_access.py` 的 `SkillPlatformContext` 默认 `scope=AUTO`；只有 `platform_keys` 非空才改 `SELECTED`。空 keys + AUTO 会走 `_discover_keys()` / `list_platforms()` 拿全部平台。
+- `skill_bridge._write_state` 在 `platform_key is None` 时，`legacy=True` 会 `list_platforms()` + `collect_batch(all keys)`；`legacy` 由沙箱 CLI 自己设置，不是受信宿主 opt-in。
+- Runtime `executor.py` 先建一个 `platform_keys=()` 的 run-level context，`skill_tools` 再用 `dataclasses.replace(..., platform_keys=declared)`；如果只在 `__post_init__` 里改“空 + AUTO → NONE”，`replace()` 重跑时 scope 已经是 NONE，声明了平台的 Skill 会被误压成 NONE。
+- `tests/platform_sdk/test_unified_session_contract.py` 当前明确断言空 keys → AUTO，是把旧行为固化成了测试。
 
 **设计**
 
-先明确边界：**空 `platforms` 只表示“不要平台登录态”，不表示 Skill 不能执行。** `execute`、`workspace`、脚本、MCP 工具和普通文件读写都不依赖 `platforms`；只有 `session-manager` / 平台会话相关调用会受影响。
+1. **删除 AUTO 发现全部平台的生产路径**。`PlatformScope` 只保留 `SELECTED`/`NONE`；`SkillPlatformContext.__post_init__` 只按 keys 归一到 `SELECTED if platform_keys else NONE`，不再看传入的 scope。这样 `dataclasses.replace` 带非空 keys 会自然变成 `SELECTED`，空 keys 永远是 `NONE`。
+2. `SkillPlatformAccess.resolve()` 在 `NONE` 下直接 `PLATFORM_ACCESS_UNAVAILABLE`；`allowed_keys()` 在 `NONE` 下同样抛 `PLATFORM_ACCESS_UNAVAILABLE`（不是返回空 tuple 让调用方猜）。删除 `_discover_keys()`。
+3. `skill_bridge._write_state` 不再用 `legacy` 做授权分支：
+   - `scope=NONE` → `PLATFORM_ACCESS_UNAVAILABLE`，不 `list_platforms`；
+   - `scope=SELECTED` → 只处理 `context.platform_keys`；
+   - `legacy` 只影响响应 `version`/形状，不影响能拿哪些平台。
+4. `SkillPlatformAccess.list_platforms()` 在 `SELECTED` 下把 Console 返回的候选目录过滤到声明 keys；`NONE` 返回空/拒绝。Skill 永远看不到未声明平台的名称和可用性。
+5. 执行装配保持现有 `replace()` 用法即可，但测试要覆盖：
+   - 空 `platforms` 的 Skill 仍能执行 `execute`/`workspace`/脚本；
+   - `session-manager get-state` 返回 `PLATFORM_ACCESS_UNAVAILABLE`；
+   - 声明一个平台 key（如 `platforms: ["<platform-key>"]`）的 Skill 只拿到该 key；
+   - `execute(target=workspace, platforms=[...])` 显式选择仍可用；
+   - 更新 `test_unified_session_contract.py` 的 AUTO 断言。
+6. 发布前只审计“使用 `session-manager` 且未声明 `platforms`”的生产 Skill；仓库当前未声明 platforms 的 Skill 里没有运行期平台调用（模板和 self-skill-review 的引用是文档/静态检查）。
 
-1. `SkillPlatformContext.__post_init__`：`platform_keys` 为空且 `scope=AUTO` 时，把 `scope` 设为 `NONE`。
-2. `allowed_keys` / `resolve` 在 `NONE` 下直接返回 `PLATFORM_ACCESS_UNAVAILABLE`，不调用 `list_platforms`；这是**平台会话工具的错误**，不是 Skill 执行失败。
-3. 显式 `legacy_mode` / 宿主 opt-in 才保留“发现全部”的行为；该 opt-in 不能由模型参数触发。
-4. Draft shell、Runtime `execute(target=workspace)`、Worker agentic 路径统一从 Skill 声明构造 `platform_keys`；空声明不传 platform context，但执行装配照常进行。
-5. 迁移只针对“未声明 `platforms` 且实际使用 `session-manager` / 平台会话”的 Skill：补上真实平台 key。**不使用平台会话的 Skill 不需要补**；仓库现有 11 个未声明 `platforms` 的 Skill 逐个确认即可，不能一概加 key。
+**不采用的方案**
 
-**接口与错误码**
+- 不新增 `legacy_mode`/`allow_all_platforms` 配置：生产没有“发现全部平台”的合法需求，保留它只会留下第二个授权入口。
+- 不在模型参数上开 opt-in：模型不能扩大自己的凭据范围。
 
-- 复用 `PLATFORM_ACCESS_UNAVAILABLE` / `PLATFORM_SESSION_REQUIRED`。
-- 不新增 code。
+**性能**
 
-**测试**
+- 空声明和 `get-state` 不再先拉全平台目录；声明场景只处理声明的 keys。整体是减少 Console 调用。
 
-- 空 `platforms` 的 Skill **仍能正常执行** `execute` / `workspace`；调 `get-state` → `PLATFORM_ACCESS_UNAVAILABLE`。
-- 不使用平台会话的空 `platforms` Skill 执行不受影响。
-- 声明一个平台的 Skill 只拿到该平台；声明不存在/无权的平台返回明确错误。
-- `legacy_mode` 显式开启时保持旧行为（仅测试/受控运维）。
+**风险**
 
-### 4.5 WeCom SDK 日志脱敏（编号 5，不纳入）
-
-用户决定不修：Connector 日志访问受控，当前接受 SDK debug 打印媒体 `url`/`aeskey` 的风险。本设计不修改 `LocalTimeSdkLogger`，也不新增脱敏测试。该风险记录在 §2.2 与 §11；如果未来日志访问面扩大，再按原方案处理。
+- `PlatformScope` 是内部 SDK 类型；删除 AUTO 会影响测试和调用方，但仓库内可一次改完，不做兼容分支。
+- `list-platforms` 仍需要 Console 返回候选目录做 display name；过滤发生在 SDK 侧，不改变 Console API。
 
 ### 4.6 内部服务 token 非常量时间比较（认证-2）
 
-**现状**
+**当前代码（复核）**
 
 - `require_service_identity` 使用 `token != expected`。
-- `api-kit` 的同类原语已经使用 `hmac.compare_digest`。
+- `api-kit` 的 `require_internal_service` 已使用 `hmac.compare_digest`；Console 的 `require_service_identity` 没有。
 
 **设计**
 
 - 改为 `hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))`；缺失/空值先拒绝。
 - 不改变调用方、不改变错误码。
-
-**测试**
-
-- 现有 accept/reject 测试；补错误 token、空 token、未配置 expected 的用例。
+- 测试覆盖错误 token、空 token、未配置 expected、正确 token。
 
 ## 5. B 批：Run / Task 正确性
 
 ### 5.1 取消与 park 竞争（编号 6）
 
-**现状**
+**当前代码（复核）**
 
-- `_cancel` 对 `RUNNING` 只设置 `cancel_requested`，不直接终态。
-- `try_wait` 在 `lock_execution` 后不检查 `cancel_requested`，直接把 Run 改成 `WAITING_TOOL` 并释放租约。
-- `claim_continuation` 排除带 `cancel_requested` 的 Run；`expire_queued_runs` 只看 `CREATED`；reaper 只看 `RUNNING`。
-- 因此 `WAITING_TOOL`/`WAITING_INPUT` 只能等绝对 deadline 收尾。
+- `_cancel` 已经把 `CREATED/WAITING_INPUT/WAITING_TOOL` 直接收尾为 `CANCELLED`；真正剩下的窗口是：`RUNNING` 收到取消只写 `cancel_requested`，随后 `try_wait` 行锁后不检查该标记，直接把 Run 改成 `WAITING_TOOL`。
+- `continuation_service.try_wait` 行锁后没有 `run.cancel_requested` 检查。
+- `memory_proposals.locked_confirmation_execution` 行锁后也没有取消检查；Human Question / memory confirmation 仍会写 `WAITING_INPUT`。
+- 这些 `WAITING_*` 行不会被 `claim_continuation`、`expire_queued_runs` 或 `reap_abandoned_runs` 收尾，只能等绝对 deadline；`deadline_at` 可空时可能永久悬挂。
 
 **设计**
 
-1. 在 `try_wait` 的行锁之后检查 `run.cancel_requested`；有标记则调用统一的“取消终态”收尾：
-   - 状态 `CANCELLED`，释放准入份额；
-   - 写 `RUN_CANCELLED` 事件；
-   - 返回一个明确的 `CANCELLED` 结果，让 runner 停止。
-2. `locked_confirmation_execution`（Human Question / memory confirmation）同样检查。
-3. 不改变 `claim_continuation` 的排除逻辑；它仍然是“已取消不再续跑”的第二道保险。
-4. 复用现有取消最终化代码，不复制两套状态写入。
+1. 抽出模块级 `finalize_cancelled_run(session, run, now, reason)`（建议 `application/run_cancellation.py`），复用现有取消收尾的同一组写入：状态 `CANCELLED`、释放准入、`RUN_CANCELLED`/`RUN_COMPLETED(CANCELLED)` 事件、关闭等待中的 interrupt。`RunService._cancel_not_started` 改为调用它，避免两套逻辑。
+2. `try_wait`：`lock_execution` 之后、写 checkpoint/等待之前检查 `run.cancel_requested`；为真则同事务调用 `finalize_cancelled_run`，返回 `WaitDecision.FINISH`。`_finalize_run` 对终态短路，不会再写第二遍。
+3. `locked_confirmation_execution`：行锁后检查；为真则同事务收尾，并返回 `cancelled=True`（或在返回的 run 上让调用方看到 `CANCELLED`）。调用方 `human_question.suspend` / memory confirmation 看到 cancelled 就直接返回，不再写 `WAITING_INPUT`。
+4. 不扩展 `WaitDecision` 枚举，不新增事件类型；复用现有终态。
+5. 测试：在 checkpoint 之后、`try_wait` 之前设置 `cancel_requested`；Human Question/memory suspend 同理；断言 `CANCELLED`、没有 `WAITING_*`、会话可以立即接新消息。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code；使用现有 `CANCELLED` 状态与取消事件。
-
-**测试**
-
-- 在 checkpoint 之后、`try_wait` 之前设置 `cancel_requested`；断言 Run 终态 `CANCELLED`，不进入 `WAITING_TOOL`，会话不被占用。
-- Human Question suspend 同样覆盖。
+- 取消检查复用已有行锁事务，不新增查询；只在命中取消时多一次终态写入（本来就要写）。
 
 ### 5.2 平台设置故障耗尽 outbox 重试（编号 7）
 
-**现状**
+**当前代码（复核）**
 
-- `message_outbox._claim` 每次领取都把 `attempts` 加一。
-- 设置读取失败时 `_platform_for` 返回 `None`，`_schedule_retry` 只把 `next_attempt_at` 推后 30 秒，不退还 attempts。
-- `attempts > delivery_max_attempts` 时 `_mark_failed`，并且旧的 `TaskDelivery` 行已被 outbox 取消，没有兜底。
+- `message_outbox._claim` 每次领取 `row.attempts += 1`；设置不可用时 `_schedule_retry` 只推后 `next_attempt_at`，不恢复 attempts。
+- 设置恢复后 `claimed.attempts > delivery_max_attempts` 直接 `_mark_failed`，消息被错误判死；设置故障不应走到 `MESSAGE_OUTBOX_ATTEMPTS_EXHAUSTED`，真实发送失败耗尽仍可用该 code。
 
 **设计**
 
-1. 明确区分“配置不可用”和“投递失败”：`SETTINGS_UNAVAILABLE` 不消耗投递 attempts。
-2. 领取时记录本次 `claim_attempts`；`_schedule_retry` 在 settings 错误下用 CAS 把 `attempts` 恢复到领取前的值，并设置 `next_attempt_at`。
-3. 新增独立计数/指标 `message_outbox_settings_failures`（按 tenant/连续次数）；连续失败超过阈值时 warning/告警，但不把消息判死。
-4. 设置恢复后按正常重试继续投递；旧的 `TaskDelivery` 取消逻辑不变。
-5. 如果未来需要“设置长期不可用也要可见失败”，再加独立的 `settings_failures` 列；本次不新增迁移。
-
-**接口与错误码**
-
-- 复用 `CODE_SETTINGS_UNAVAILABLE`；不新增 API code。
+1. `_ClaimedOutbox` 增加 `attempts_before`；`_claim` 在自增前记录。
+2. 设置不可用时走独立 `_schedule_settings_retry`：CAS 条件 `id/status=PENDING/lease_owner=this_owner/attempts=claimed.attempts`，把 `attempts` 恢复为 `attempts_before`，清 lease，写 `next_attempt_at` 和 `PLATFORM_SETTINGS_UNAVAILABLE`。CAS 失败说明租约已丢，直接放弃本次，让新 owner 处理。
+3. 真实发送失败继续走 `_retry_or_fail`，按 `claimed.attempts` 消耗预算。
+4. 指标 `message_outbox_settings_failures` 每次设置失败 +1；连续失败达阈值时 warning（进程内 `tenant -> consecutive` 计数，成功即清零；不新增列、不跨进程持久化）。
+5. 不把 `TaskDelivery` 旧取消逻辑改回；它保持现状。
 
 **测试**
 
-- 设置连续失败 10 次：`attempts` 不增长；设置恢复后成功投递。
-- 真正的发送失败仍按原预算消耗 attempts。
+- 设置连续失败 10 次：attempts 不增长；恢复后成功投递。
+- 真正发送失败仍消耗 attempts。
+- 设置失败指标/ warning 可见；CAS 竞争不重复恢复。
+
+**性能**
+
+- 设置失败路径多一次 UPDATE；正常路径不变。
+- 不新增轮询频率或网络调用。
 
 ### 5.3 迟到结果物化泄漏文件（编号 8）
 
-**现状**
+**当前代码（复核）**
 
-- `materialize_late_results` 先 `_prepare` 写文件，再 `_commit_late`。
-- 两个副本并发时，赢家提交；输家的 `_commit_late` 看到行已物化，返回 0，不抛异常。
-- 只有 `except` 分支会 `discard_prepared`，返回 0 的路径不会。
+- `materialize_late_results` 只有 `except` 分支 `discard_prepared`；`_commit_late` 返回 0（run/conversation 已删、行已被另一个副本物化）时不丢弃，临时 artifact 留在 NFS。
+- 没有 `background_result_late_discarded_total`。
 
 **设计**
 
-1. `materialize_late_results` 使用 `committed = False`：
-   - `_prepare` 后调用 `_commit_late`；
-   - 返回 0 或抛异常时，在 `finally` 中 `discard_prepared`；
-   - 返回 >0 时保留文件。
-2. 对 soft-deleted conversation / missing run 的 0 返回同样处理。
-3. 增加 warning + 指标 `background_result_late_discarded_total`，让泄漏/丢弃可见。
+1. `_commit_late` 返回**已提交的 inbox id 集合**（不是裸 int），并在内部用 `lock_run_source` 固定 Conversation → Run 顺序；run 缺失/会话删除返回空集合。
+2. `materialize_late_results` 计算 `uncommitted = group_inbox_ids - committed`；把 `prepared.rows`/`references` 中只属于 uncommitted 的部分 `discard_prepared`；正常提交的保留。
+3. 异常路径仍丢弃整批；0 提交/部分提交同样走丢弃，记 warning + `background_result_late_discarded_total`。
+4. 不新增表/列；不改 `_late_batch` 的批量大小。
+5. 测试：两个并发副本同一批只提交一个，输家不留下无 artifact 行的文件；soft-deleted conversation 且 payload 超过外置阈值也不留文件；部分提交只丢未提交部分；无死锁。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code。
-
-**测试**
-
-- 两个并发 `materialize_late_results`；断言只有一个提交，输家不留下文件。
-- soft-deleted 会话路径同样不留下文件。
+- 每个 late batch 多一次 Conversation 行锁；与 event batcher 同序，不增加锁数量。
+- 丢弃只对未提交的临时文件执行，正常路径无额外 I/O。
 
 ### 5.4 嵌套 BATCH 父任务不结算（编号 9）
 
-**现状**
+**当前代码（复核）**
 
-- `batch_fanin._cas_parent` 写完父任务终态后直接返回，没有调用 `settle_child`。
-- 其他终态写入方（worker、human timeout、schedule lifecycle）都会调用。
-- 没有地方禁止 BATCH 子任务再返回 batch plan。
+- `batch_fanin._cas_parent` 在 `write_terminal` 成功后直接返回，不调用 `settle_child`；外层 BATCH 不会向上聚合。
+- `settle_child` 已存在，并被 worker/scheduler/human-timeout 等终态写入方使用。
 
 **设计**
 
-1. `_cas_parent` 在 `write_terminal` 成功后调用 `await settle_child(session, parent, moment)`；对根任务是 no-op。
-2. 递归向上传播；`settle_child` 内部的 `_cas_parent` 也会继续调用，直到根或非 BATCH。
-3. 保留现有“父任务终态不再聚合”的短路，避免重复。
+1. `_cas_parent` 在 `write_terminal` 成功后 `await settle_child(session, parent, moment)`；`settle_child` 会对 `parent.parent` 继续聚合，递归到根或非 BATCH。
+2. 保留 `settle_child` 对“父任务已终态”的短路，避免重复写。
+3. 不新增事件类型；嵌套聚合的 payload 仍按现有 `_aggregate`。
+4. 测试：外层 BATCH → 子 BATCH → 孙任务完成；断言外层 `COMPLETED`，不停在 `WAITING_EXTERNAL`；单层 BATCH 不回归。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code。
-
-**测试**
-
-- 外层 BATCH P → 子 C1 自身 fan-out → 所有孙任务完成；断言 P 最终 COMPLETED，不停在 `WAITING_EXTERNAL`。
-- 单层 BATCH 不回归。
+- 每个 BATCH 终态多一次父行锁和一次 `settle_child`；与现有 fan-in 同阶，深度通常 ≤ 2。
 
 ### 5.5 混合消息文字丢失（编号 10）
 
-**现状**
+**当前代码（复核）**
 
-- `_merge` 使用 `primary.frame.text`；`primary()` 只优先 `FRAME_TEXT`。
-- 混合消息（文字 + 图片）在 connector 侧是 `FRAME_MEDIA`；它的文字不会进入合并事件。
-- `register` 只在“新帧是 FRAME_TEXT 且批次已有文字”时 flush；媒体帧带文字不会触发。
+- `packages/im-core/src/muad_im_core/inbound_batch.py` 的 `_merge` 仍 `text=primary.frame.text`；媒体帧的 caption 不会进入合并事件。
+- `primary()` 继续用于 route/metadata 是对的；问题只在 text 投影。
 
 **设计**
 
-1. `_merge` 把批次内所有成员的非空 `text` 按插入顺序拼接（用换行分隔），不再只取 primary。
-2. `primary` 仍用于 route/metadata，不改变来源语义。
-3. 保持现有“第二条文字消息触发 flush”的行为；媒体帧带文字时也可以选择 flush，但拼接是更小的改动。
-4. 对纯媒体、纯文字、文字+媒体、多条媒体四种组合补测试。
+1. `_merge` 按 `batch.members.values()` 插入顺序拼接所有非空 `frame.text`，用 `"\n"` 分隔；不改变 attachments/reply_ref/route 的来源。
+2. 保持现有“第二条文字触发 flush”的行为；媒体帧带文字不额外触发 flush。
+3. 测试：纯文字、纯媒体、文字+媒体、多条媒体四种组合；重点覆盖“先 hello，再 look at this + 图片”合并后两段文字都在、附件完整。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code。
-
-**测试**
-
-- 先发“hello”，再发“look at this”+图片；断言合并事件的 `text` 同时包含两段，媒体引用完整。
+- 拼接只在 flush 时做一次，O(members)；没有额外网络/DB。
 
 ### 5.6 DST gap 跳过下一个真实触发点（编号 11）
 
-**现状**
+**当前代码（复核）**
 
-- `_next_fireable` 遇到 GAP 时 `cursor = slot.utc`。
-- GAP 的 UTC 对应“跳变后的本地时刻”（纽约 02:00 → 03:00），下一次 `next_slot` 从 03:00 开始，直接返回 04:00。
-- 复现：纽约 2026-03-08 每小时 cron，01:00 之后是 04:00，03:00 永不触发。
+- `scheduler/recurrence.py` 的 `_next_fireable`/`_walk` 仍用 UTC 游标；GAP 时 `cursor = slot.utc`，纽约 2026-03-08 每小时会 01:00 → 04:00，03:00 被跳过。
+- `occurrence_count`/`slots_consumed` 用同一游标，gap 场景会偏移。
 
 **设计**
 
-1. `_next_fireable` 改为本地壁钟游标：
-   - 从 `after.astimezone(rule.timezone).replace(tzinfo=None)` 开始；
-   - 用 `_next_local(rule, cursor_local)` 逐槽前进；
-   - GAP 时 `cursor_local = slot.local`，继续；
-   - NORMAL/FOLD 时返回 `slot.utc`。
-2. `_walk` 同样用本地游标，避免 misfire 聚合时重复跳过。
-3. `slot_for_pointer` 保持不变：已有 `next_fire_at` 是 UTC 指针，还原后仍按本地槽判定。
-4. `occurrence_count` 的 gap 计数与 `slots_consumed` 用同一个游标循环，确保 `max_occurrences` 不偏移。
+1. `_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用本地壁钟游标：
+   - `cursor_local = after.astimezone(rule.timezone).replace(tzinfo=None)`；
+   - `next_slot` 按本地游标前进；
+   - GAP 时 `cursor_local = slot.local` 继续；
+   - NORMAL/FOLD 返回 `slot.utc`。
+2. `slot_for_pointer` 保持：已有 `next_fire_at` 是 UTC 指针，还原后仍按本地槽判定。
+3. `occurrence_count`/`max_occurrences` 与 `slots_consumed` 使用同一循环，不另算。
+4. 测试：纽约 2026-03-08 每小时 01:00 → 03:00 → 04:00；`0 2,3 * * *` 的 03:00 必须触发；`* * * * *` gap 窗口计数正确。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code。
-
-**测试**
-
-- 纽约 2026-03-08 每小时：01:00 → 03:00 → 04:00。
-- `0 2,3 * * *`：03:00 必须触发。
-- `* * * * *` 在 gap 窗口的 `occurrence_count` 正确。
+- 纯计算，无额外 DB/网络；循环次数与现在相同。
 
 ### 5.7 到期积压被误判 MISFIRE（编号 12）
 
-**现状**
+**当前代码（复核）**
 
-- `run_due` 每个 tick 取一个 `moment`，最多处理 `scheduler_batch_size` 条，然后 sleep。
-- 下一 tick 用新的 `moment`；当 09:00 的积压超过 `misfire_grace_sec` 时，尾部被标成 `SKIPPED(MISFIRE)`。
-- 每条 due schedule 还会做一次 settings 读取和 admission，成本不低。
+- `run_due` 一个 tick 固定 `moment`，但只循环 `scheduler_batch_size` 条就返回；默认 100 条/轮、poll 10s、`misfire_grace_sec` 60s。1,000 条 09:00 due 的尾部在后续 tick 用新 `moment`，会被判 MISFIRE。
+- 每条 due 都调用 `_task_settings` 重新取平台设置（真实 HTTP）。
 
 **设计**
 
-1. 一个 tick 内固定 `moment`，持续 drain 直到没有 due；不要每 100 条换新 `moment`。
-2. 用一个时间预算（小于 `misfire_grace_sec`）在极端积压时让出，但下一 tick 仍在 grace 内；正常情况下 1,000 条在一个 tick 内完成。
-3. 本轮按 tenant 缓存 `TaskSettings`，避免每条 due schedule 重复读平台设置；缓存只活一个 tick。
-4. 保留单条失败不影响同轮其他 schedule 的语义。
-5. 如果未来积压超过一个 grace 窗口，再考虑持久化 `due_since`；本次不新增列。
+1. `run_fire_forever` 负责“drain cycle”：取一次 `moment` 和一个 `settings_cache`，循环调用 `run_due(now=moment, settings_cache=cache)`；只要返回非 0 就**不 sleep**，用同一个 `moment` 继续下一批；返回 0 后再 sleep 并进入下一个 cycle。
+2. `run_due` 保持“一批最多 `scheduler_batch_size` 条”的查询上限，不做长时间占用；每批持续处理到没有 due 或本批取空。这样 1,000 条积压由 10 个立即连续的小批次完成，`moment` 始终不变，不会把尾部推到新 tick。
+3. `settings_cache: dict[tenant_id, TaskSettings]` 只活一个 drain cycle；`_process`/`_admit` 共用。
+4. 单条失败仍只记日志，不影响同轮其他 Schedule。
+5. 不新增配置，也不引入时间预算：drain cycle 的让出点就是每批 `run_due` 返回；其他 supervisor loop 仍可调度。
+6. 测试：1,000 条 09:00 due + 慢 settings/admission，全部 FIRE、零 MISFIRE；settings 调用次数 = tenant 数而不是 due 数；单条失败隔离。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code；现有 `SKIPPED(MISFIRE)` 保留给真正错过的场景。
-
-**测试**
-
-- 1,000 条 09:00 due + 慢 settings/admission；断言全部产生 Fire，没有 MISFIRE。
-- 单条失败仍不影响其他条。
+- 减少每条 due 的设置读取（按 tenant 缓存）；drain 期间不 sleep，提前清空积压。
+- 单 tick 可能变长，但仍在独立 supervisor loop；其他 loop 不受影响。
 
 ### 5.8 投递监督器中途取消批次（编号 14）
 
-**现状**
+**当前代码（复核）**
 
-- `delivery.run_forever` / `message_outbox.run_forever` 每个 tick 连续处理 `delivery_batch_size` 条，整批结束才 `record_loop_tick`。
-- `network_stale_sec` 只覆盖一次网络调用（约 50 秒）；20 条慢调用可能 200 秒，监督器会取消正在发送的循环。
-- attempt 已经提交，消息可能已经到 Connector，重试会重复或失败。
+- `DeliveryLoop.run_forever` / `TaskMessageOutboxLoop.run_forever` 都只在整批 `delivery_batch_size` 结束后 `record_loop_tick`；`network_stale_sec` 只覆盖一次网络调用（约 50s）。20 条慢投递可能 200s，监督器会杀掉正在发送的循环，造成重复/失败。
 
 **设计**
 
-1. 每完成一条投递就 `record_loop_tick`，让监督器看到循环仍在推进；整批结束再记录一次也可以。
-2. `stale_after_sec` 至少覆盖“单次调用预算”，不作为整批预算；如果保留整批语义，就设成 `batch_size × 单次预算`。
-3. 不改变发送串行/并发的现有语义；本次只修监督器误判。
-4. 对 `delivery` 和 `message_outbox` 两条循环同时生效。
+1. 两个循环每完成一条 `run_once` 就 `record_loop_tick(..., "ok")`；无工作时 break，外层仍记录一次。
+2. 异常仍 `record_loop_tick(..., "failed")`。
+3. `network_stale_sec` 保持“单次调用预算”，不再按整批放大；逐条心跳已经足够。
+4. 测试：20 条接近单次预算的慢投递，监督器不取消；没有重复发送/失败记录。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code。
-
-**测试**
-
-- 20 条慢投递（每条接近单次预算）；断言监督器不取消，没有重复发送/失败记录。
+- 每条多一次内存指标更新；不增加 DB/网络。
 
 ### 5.9 late materialization 与 event batcher 锁序相反（编号 16）
 
-**现状**
+**当前代码（复核）**
 
-- `_commit_late` 先 `SELECT Run FOR UPDATE`，再 `EventWriter.append` 更新 Conversation（隐式锁 Conversation）。
-- `event_batcher` 先按 conversation 排序 `FOR UPDATE`，再锁 Run。
-- 并发时可能死锁；batcher 成为牺牲者时整批 Run 失败。
+- `_commit_late` 先 `SELECT Run FOR UPDATE`，随后 `EventWriter.append` 隐式更新 Conversation；即 Run → Conversation。
+- `event_batcher` 是 Conversation → Run。并发时是真实死锁配对。
 
 **设计**
 
-1. `_commit_late` 改用 `lock_run_source(session, tenant, run)`，固定 Conversation → Run 的顺序；与 `lock_execution`、其他 event writer 一致。
-2. 不新增锁、不改变事务边界；只是改变获取顺序。
-3. 如果 `_commit_late` 不需要 Conversation 锁，也可以在释放 Run 锁后再 append；但 `lock_run_source` 更简单、与现有代码一致。
-
-**接口与错误码**
-
-- 不新增 code。
-
-**测试**
-
-- 并发终态事件 + late result；断言无死锁、批内其他 Run 不失败。
-- 单条 late result 正常物化。
+- `_commit_late` 改用现有 `lock_run_source(session, tenant, run)`，固定 Conversation → Run（必要时 continuation）顺序；与 `lock_execution`/event writer 一致。
+- `lock_run_source` 在 run 不存在时抛 `TOOL_RESULT_BINDING_MISMATCH`；`_commit_late` 捕获该 code 并返回空集合，保持“已删除 = 0 提交”的语义。
+- 不新增锁、不改事务边界。
+- 测试：并发终态事件 + late result，无死锁、批内其他 Run 不失败；单条 late 正常物化。
 
 ### 5.10 租约/迟到判定使用宿主时钟（编号 17）
 
-**现状**
+**当前代码（复核）**
 
-- `materialization._read_batch` / `_commit` 把 `datetime.now(UTC)` 传给 `ensure_execution` / `lock_execution`。
-- `tool_result_receipts._is_late` 用 `datetime.now(UTC)` 和 `run.deadline_at` 比较。
-- 项目规则是 PostgreSQL `now()`；宿主时钟偏差会把及时结果判成迟到，Run 不唤醒。
+- `try_wait`、`claim_continuation`、`renew_execution`、`memory_proposals` 已使用 `database_now(session)`。
+- `async_tools/materialization.py` 的 `_prepare` / `_commit` 仍把 `datetime.now(UTC)` 传给 `ensure_execution`/`lock_execution`。
+- `tool_result_receipts.py` 的 `_is_late` 已接收 moment，但调用方 `receive_result` 仍传 `datetime.now(UTC)`。
+- `async_tools/operations.py` 的 deadline 判断仍用 `datetime.now(UTC)`。
+- `locked_confirmation_execution` 两次调用 `database_now`。
 
 **设计**
 
-1. 在这些路径使用现有 `database_now(session)`（`statement_timestamp()`），每个事务/批次取一次，传给批内所有判定。
-2. `_is_late` 增加 `now` 参数，由调用方传入 DB 时钟；不要在函数内部再取一次。
-3. 不读取平台设置，不使用设置页的时区/语言；时区只服务 schedule 本地槽和展示。
-4. 如果某个事务已经取了 `now`，复用同一个值，避免重复 SQL。
+1. 每个事务/批次取一次 `database_now(session)`，传给 `ensure_execution`/`lock_execution`/`_is_late`/deadline 判断和同一批的 `update_time`；不在函数内部重复取。
+2. `_is_late(run, operation, now)` 保持调用方传时钟；`receive_result` 只取一次。
+3. `locked_confirmation_execution` 复用同一个 `now`。
+4. 不读取平台设置时区；时区只服务 schedule 本地槽和展示。
+5. 测试：宿主时钟快/慢时，迟到判定和 materialization lease 仍以 PG 为准；正常时钟不回归。
 
-**接口与错误码**
+**性能**
 
-- 不新增 code。
-
-**测试**
-
-- 模拟宿主时钟快/慢；断言迟到判定以 DB 时钟为准。
-- 正常时钟下行为不回归。
+- 每个批次/事务最多多一次 `statement_timestamp()`；没有逐行查询、没有网络。
 
 ### 5.11 达到重试上限的投递永久 PENDING（编号 18）
 
-**现状**
+**当前代码（复核）**
 
-- `message_delivery_due_statement` 只选 `attempt_count < max_attempts`。
-- 最后一次尝试后如果仍是 `PENDING`（例如 Gateway 一直返回占位结果），没有查询会领取，也没有路径标 `FAILED`。
+- `TaskDelivery._settle_stranded` 已存在，但只结算“有 lease 且过期”的耗尽行；无 lease 的耗尽 PENDING 仍永久悬挂。
+- Runtime `message_delivery_due_statement` 只选 `attempt_count < max_attempts`；`claim_due` 没有耗尽结算。
+- `tests/agent_runtime/test_capacity_webchat_delivery_pump.py` 当前还断言“耗尽仍 PENDING”的旧行为。
 
 **设计**
 
-1. `claim_due` 在选候选前，先结算“耗尽的 PENDING”：
-   - `status=PENDING`、`attempt_count >= max_attempts`、`lease_until IS NULL` 或已过期；
-   - 更新为 `FAILED`，`last_error_code=DELIVERY_ATTEMPTS_EXHAUSTED`；
-   - 记录指标/日志。
-2. `TaskDelivery` 的 `_settle_stranded` 同样去掉“必须有 lease”的限制：耗尽的 PENDING 无论有没有 lease 都要终态；没有 lease 的用 `DELIVERY_ATTEMPTS_EXHAUSTED`，有 lease 的保留 `DELIVERY_ATTEMPT_ABANDONED`。
-3. 不新增列。
+1. `TaskDelivery._settle_stranded` 分两类：
+   - `attempt_count >= max` 且 `lease_until IS NULL` → `FAILED`，`DELIVERY_ATTEMPTS_EXHAUSTED`；
+   - `attempt_count >= max` 且 `lease_until < stale_before` → `FAILED`，`DELIVERY_ATTEMPT_ABANDONED`（保留现有崩溃语义）。
+2. Runtime `MessageDeliveryPump.claim_due` 在选候选前执行一次 `settle_exhausted`：
+   - `status=PENDING`、`attempt_count >= max`、`lease_until IS NULL OR lease_until < now` → `FAILED`，`DELIVERY_ATTEMPTS_EXHAUSTED`；
+   - 记 `message_delivery_attempts_exhausted_total` 和 warning。
+3. 不新增列；复用现有 `last_error_code`。
+4. 测试：无 lease 耗尽 → FAILED；有 lease 崩溃 → 原 ABANDONED；更新旧的“仍 PENDING”断言。
 
-**接口与错误码**
+**性能**
 
-- 复用 `DELIVERY_ATTEMPTS_EXHAUSTED` / `DELIVERY_ATTEMPT_ABANDONED`。
-
-**测试**
-
-- 行到上限且无 lease → `FAILED`，不再永久 PENDING。
-- 有 lease 的崩溃预留仍按原逻辑结算。
+- 每个 claim 批次一次有界 UPDATE（命中索引/状态过滤）；正常无耗尽行时成本接近一次空更新。
 
 ### 5.12 长 Run 丢失 WeCom 回复目标（编号 19）
 
-**现状**
+**当前代码（复核）**
 
-- `ReplyStore` 的 message target TTL 是 300 秒。
-- 超过 5 分钟的 Run，终端命令找不到 target，退回 `send_active`，最终答案变成新消息；原 stream 不 finish。
+- `ReplyStore` 的 `DEFAULT_MESSAGE_TTL_SEC=300`、`DEFAULT_STREAM_TTL_SEC=300`；`main.py` 构造 `ReplyStore(redis)` 用默认值。
+- `_resolve_hash` 读取不刷新 TTL；message target 过期时 `outbound._usable_reply` 返回空 reason，只走 `send_active`，不 `mark_finished`。
+- `test_reply_store_ttl.py` 不存在。
 
 **设计**
 
-1. `ReplyStore` TTL 至少覆盖最大 run/task 期限，并留一点余量；用现有 settings 的 run/task deadline 计算，不新增独立配置（或新增一个 `reply_target_ttl_sec`，默认等于最大 run 窗口）。
-2. 每次使用 target 发送 delta/terminal 时刷新 TTL；长 Run 不会因为闲置而过期。
-3. 如果 target 已经丢失，仍保留 `send_active` 兜底，但要显式记录 `REPLY_REF_EXPIRED` 指标，并尝试 finish 原 stream（如果还能定位）。
-4. 不改变 WebChat 的回复目标语义。
+1. `ConnectorSettings` 增加 `connector_reply_target_ttl_sec`，默认覆盖最大 task/run 期限并留余量；具体默认值由设置层按当前配置的最大期限计算，不在业务代码写死。`ReplyStore` 用这一个 TTL 初始化 message/run/stream/ref，不再保留四个独立默认值。同步 `.env.example` 与 `docs/configuration-inventory.csv`。
+2. 每次成功 `resolve_message`/`resolve_ref`/`resolve_run`/`resolve_stream` 时刷新对应 key 的 TTL 和 `expires_at` 字段（Redis pipeline，一次往返）。
+3. `resolve_message` 返回 `None` 时，`_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal` 走 `send_active` 兜底前，用已知 `message_id` 调 `mark_finished`（如果还能定位），避免迟到 delta 重开气泡。
+4. 不改变 WebChat 语义；不新增回复目标类型。
+5. 测试：6 分钟 Run 最终答案复用原 stream；原 stream 被 finish；无新气泡/悬挂；target 丢失时 `REPLY_REF_EXPIRED` 和兜底可见；TTL 刷新可通过 Redis TTL 断言。
 
-**接口与错误码**
+**性能**
 
-- 复用 `REPLY_REF_EXPIRED`；不新增 API code。
-
-**测试**
-
-- 6 分钟长 Run：最终答案复用同一回复目标，原 stream 被 finish；没有新气泡或卡住的流。
+- 每次使用多一次 Redis `expire`/`hset` pipeline；相对一次发送可忽略。
+- 长 TTL 的 key 只保留 reply_ref/epoch/expires_at；按实际会话量估算内存，不缓存正文。
 
 ## 6. C 批：Skill 上下文（编号 20）
 
@@ -519,25 +475,22 @@ Skill 可以把 `skill-drafts/<key>` 换成 symlink。Console 后续写草稿时
 - Skill 包大小限制不变：zip 50 MB、解压后 200 MB。
 - 本次限制的是“一次进入模型上下文的内容”，不是包大小。
 - `scripts/`、`assets/` 不读进 prompt；沙箱执行时脚本自己读。
-- `SKILL.md` 是每轮 instructions，必须有上限。
-- `references/` 是可选资料，用索引 + 分页 + 搜索。
+- `SKILL.md` 是每轮 instructions，必须有读取上限。
+- `references/` 用索引 + 行分页 + 字面量搜索。
 
 ### 6.2 共享上限
 
-在 `muad_skill_sdk`（或 `muad_contracts`）定义并导出：
+在 `muad_skill_sdk` 定义并导出，Runtime / Worker / Console 共用：
 
-- `MAX_INSTRUCTION_BYTES`：`SKILL.md` 硬安全上限，**默认 1 MiB，可配置**；具体值按生产最大 `SKILL.md` 实测设定。
-- `WARN_INSTRUCTION_BYTES`：告警线，默认 **64 KiB**；超过只 warning，不阻断。
-- `MAX_RESOURCE_BYTES`：单次 resource 读取上限，复用 Runtime 现有的 256 KiB。
-- `RESOURCE_PAGE_BYTES`：默认页大小，建议 64 KiB。
-
-为什么不再拍 64 KiB：仓库样本最大只有 14 KiB，不能代表生产。生产如果本来就有几百 KB 的 `SKILL.md`，64 KiB 会直接挡掉现有 Skill。硬上限的作用是防 OOM 和防 10 MB 级异常，不是强迫现有 Skill 重写；因此默认给 1 MiB 的安全网，64 KiB 只做告警。生产实测后，把硬上限设为 `max(实测最大 × 2, 256 KiB)`，并保持 64 KiB 告警，再逐步把长知识迁到 `references/`。
-
-Console 导入、Runtime、Worker 共用这几个常量，不各自复制。
+- `MAX_INSTRUCTION_BYTES`：`SKILL.md` 读取硬上限，默认 1 MiB；这是固定安全网（当前 32 KiB 内联上限的 32 倍，远低于 200 MB 解压包上限），不是生产实测值。`SkillPackage.load` 超过时只保留前缀并标 `instructions_truncated`；调用方可通过 `max_instruction_bytes` 覆盖。
+- `WARN_INSTRUCTION_BYTES`：64 KiB；导入时超过只 warning，不阻断。
+- `MAX_INLINE_SKILL_BYTES`：32 KiB；`load_skill` 返回给模型的 instructions 内联上限，超过用 `instructions_ref` 指向 `SKILL.md`。
+- `MAX_RESOURCE_BYTES`：256 KiB；单次 `read_skill_resource` 返回正文的字节上限（行分页仍受行数限制）。
+- `RESOURCE_PAGE_LINES`：默认 200，最大 2000；`search_skill_resource` 默认 `max_hits=20`、最大 50，`context_lines=2`。
 
 ### 6.3 `load_skill` 返回资源索引
 
-`load_skill` 输出增加 `resources`：
+`load_skill` 输出：
 
 ```json
 {
@@ -557,20 +510,16 @@ Console 导入、Runtime、Worker 共用这几个常量，不各自复制。
 }
 ```
 
-- 索引来源：导入时写入 artifact `manifest_json.resource_index`，或 legacy artifact 首次加载时生成。
-- 生成索引只读每个文件的前 4 KiB 和 Markdown 标题，不读整份 10 MB。
-- 最多 100 个条目、总 preview 32 KiB；超出时 `resource_index_truncated=true`。
-- 二进制文件只列 `path`/`size`/`kind`，不读内容。
-- 现有 Skill 没有 `resource_index` 时，至少列出文件路径和大小；不阻塞。
+- 索引来源：`SkillPackage.read_resource_index()` 首次 `load_skill` 时生成，进程内按 artifact checksum 缓存（有界 LRU，避免无限增长）；不新增表/列。
+- 只读每个文件前 4 KiB 和 Markdown 标题；文本文件给 200 字 preview，二进制只给 `path/size/kind`。
+- 最多 100 个条目、总 preview 32 KiB；超出 `resource_index_truncated=true`。
+- `scripts/`、`assets/` 不进索引正文；`assets/` 二进制只列 path/size/kind；`scripts/` 完全跳过。
+- 现有 Skill 没有索引时即时生成，不阻塞。
 
-### 6.4 `read_skill_resource` 分页
+### 6.4 `read_skill_resource` 按行分页
 
-新增可选参数：
-
-- `offset_line`：0-based 行号，默认 0。
-- `limit_lines`：默认 200，最大 2000。
-
-返回：
+- 参数：`offset_line`（0-based，默认 0）、`limit_lines`（默认 200，最大 2000）。**删除 `offset_bytes`**，不做兼容参数。
+- 返回：
 
 ```json
 {
@@ -583,82 +532,85 @@ Console 导入、Runtime、Worker 共用这几个常量，不各自复制。
 }
 ```
 
-- 小文件（总行数 ≤ limit）一次返回全文，`truncated=false`，行为与现在一致。
-- 按行读取，避免 UTF-8 多字节被截断；流式逐行，不把整份文件读进内存。
-- 文件不存在/越界仍返回 `SKILL_RESOURCE_NOT_FOUND`；参数非法返回 `COMMON_VALIDATION_ERROR` 或 `SKILL_RESOURCE_ARGUMENT_INVALID`。
+- 小文件（总行数 ≤ limit）一次返回全文，`truncated=false`，`next_offset_line` 省略或等于 `total_lines`。
+- 逐行流式读取；UTF-8 解码只在完整行边界；单次正文不超过 `MAX_RESOURCE_BYTES`（如果 200 行超过 256 KiB，`limit_lines` 实际生效为更小值并在 `truncated=true` 说明）。
+- `total_lines` 在首次读取时扫描一次并按 artifact checksum + path 缓存（有界 LRU）；后续分页复用，不重复全文件扫描。
+- 二进制资源仍返回 `SKILL_RESOURCE_NOT_TEXT`；缺失/越界 `SKILL_RESOURCE_NOT_FOUND`；参数非法 `COMMON_VALIDATION_ERROR`。
 
-### 6.5 `search_skill_resource` 搜索
+### 6.5 `search_skill_resource`
 
-新增工具：
-
-- 输入：`skill_key`、`path`、`query`、可选 `max_hits`（默认 20，最大 50）、`context_lines`（默认 2）。
-- 语义：大小写不敏感的**字面量**子串搜索；不启用正则，避免 ReDoS。
-- 返回：`matches: [{line, text}]`、`truncated`（是否因 max_hits 截断）、`total_lines`。
-- 实现：逐行扫描，命中即收集；不整包读入内存。
-
-工具描述要明确告诉模型：先用 `load_skill` 看 `resources`，不确定内容时用 `search_skill_resource`，再按 `offset_line` 读需要的页。
+- 新工具：`skill_key`、`path`、`query`、`max_hits`（默认 20，最大 50）、`context_lines`（默认 2）。
+- 大小写不敏感的字面量子串搜索；不启用正则。
+- 逐行扫描，命中收集；不整包读入内存。
+- 返回 `matches: [{line, text}]`、`truncated`、`total_lines`。
+- 工具描述明确：先 `load_skill` 看 `resources`，不确定用 `search_skill_resource`，再按 `offset_line` 读页。
 
 ### 6.6 `SKILL.md` 上限与历史兼容
 
-- `SkillPackage.load` 增加 `max_instruction_bytes`（默认 1 MiB，可配置），读取 `cap+1`；超过时返回 `instructions_truncated=true` 和前缀（或抛 `SkillInstructionsTooLarge`，由调用方决定）。
-- 新导入：`skill_validator` 检查 `instructions_truncated`；超过硬安全上限直接 `SKILL_PACKAGE_INVALID`，提示把细节移到 `references/`；超过 **64 KiB** 只 warning，不阻断。
-- 历史 artifact：Runtime/Worker 返回前缀 + `instructions_truncated=true` + warning/指标，不 OOM；作者需要拆分后才能恢复完整 instructions。
-- 生产发布前先统计现网 `SKILL.md` 的最大值和 P95；硬上限取 `max(实测最大 × 2, 256 KiB)`，确保现有 Skill 不被挡。仓库样本最大 14 KB，不代表生产。
+- `SkillPackage.load` 增加 `max_instruction_bytes=MAX_INSTRUCTION_BYTES`，读取 `cap+1`；超过时返回前缀 + `instructions_truncated=true`，不 OOM。
+- 新导入：`skill_validator` **先 `stat` `SKILL.md` 判断原始字节数**（不要依赖 `SkillPackage.load` 的截断结果），超过硬上限直接 `SKILL_PACKAGE_INVALID`，reason `SKILL_INSTRUCTIONS_TOO_LARGE`，提示把细节移到 `references/`；超过 64 KiB 只 warning。
+- 历史 artifact：Runtime/Worker `load_skill` 返回 32 KiB 内联 + `instructions_truncated=true` + warning；作者需要拆分或通过 `read_skill_resource("SKILL.md", offset_line=...)` 继续读。
+- 没有生产样本时直接采用固定默认值（1 MiB 硬上限、64 KiB 告警），不把“统计现网最大/P95”作为发布前置；如果确有更大的合法 Skill，通过 `max_instruction_bytes` 覆盖或拆分到 `references/`。
 
-### 6.7 可选 `always_load`
+### 6.7 不做 `always_load`
 
-如果某个 Skill 有必须每轮看到的小段规则，可在 manifest 声明 `always_load`（文件 + 行范围），导入时校验总预算；`load_skill` 把这些片段并入 instructions。不是本次必需项，先留接口，不做大而全的 RAG。
+`always_load` 不是本次必需项；不引入行范围合并、RAG 或额外缓存。需要每轮看到的小规则直接留在 `SKILL.md` 的 32 KiB 内联区，长知识放 `references/`。
 
 ### 6.8 测试
 
-- 小 Skill：`load_skill` 输出与现在一致（多一个 `resources` 字段）；`read_skill_resource` 不带分页参数时返回全文。
-- 10 MB reference：`load_skill` 在有限时间内返回索引；`search_skill_resource` 找到关键词；`read_skill_resource` 分页读到完整内容；内存不随文件大小线性增长。
+- 小 Skill：`load_skill` 多一个 `resources` 字段；`read_skill_resource` 不传分页返回全文。
+- 10 MB reference：索引在有限时间返回；`search_skill_resource` 命中；`read_skill_resource` 按页读完整；内存不随文件大小线性增长。
 - 超大 `SKILL.md`：新导入拒绝；历史只返回前缀 + `truncated=true`。
 - 二进制 asset 不被当文本读。
 - 索引条目/预览超限时 `resource_index_truncated=true`。
+- Worker `agentic_skills` 与 Runtime 同一套行为；新增 `tests/agent_core/test_skill_context_window.py`。
+
+### 6.9 性能
+
+- 索引最多读 100 × 4 KiB = 400 KiB，不读 10 MB 正文。
+- 分页/搜索逐行，命中数有上限；不整包读入。
+- `total_lines` 首次扫描后按 artifact checksum + path 缓存（有界 LRU）；后续分页不重复扫描全文件。
+- 进程内索引缓存按 artifact checksum，使用有界 LRU，避免重复 load 重复扫描和无限增长。
 
 ## 7. 条件项：Webhook body（编号 15）
 
-**现状**
+**当前代码（复核）**
 
-- `api/webhook.py` 先 `await request.body()`，再检查 `MAX_EVENT_BODY_BYTES`。
-- 基础 ingress 没有 `/channels` 路由；若部署方另外暴露 webhook，未认证调用者可以先打满内存。
+- `apps/im-gateway/src/muad_im_gateway/api/webhook.py` 仍 `raw = await request.body()`，然后 `len(raw) > MAX_EVENT_BODY_BYTES`；超大 body 会先完整缓冲。
+- `/channels` 路由在 `main.py` 无条件挂载；基础 ingress 没有 `/channels` 路径，所以当前“未对外暴露”的条件成立。
+- 没有 Content-Length/chunked 超限测试。
 
-**设计**
+**决策**
 
-1. 先读 `Content-Length`：超过上限直接 413/校验错误，不读 body。
-2. 无 `Content-Length` 或 chunked：用 `request.stream()` 逐块累加，超过上限立即中止并返回 413/校验错误。
-3. 保持 1 MB 上限；如果真实提供方有更大文本，把它做成配置，不要取消上限。
-4. 只在内网且未暴露时可暂缓；对外必须修。
-
-**测试**
-
-- `Content-Length` 超限：不读 body，直接拒绝。
-- chunked 超限：读到上限即中止，内存不增长。
-- 正常 payload 不变。
+- **暂缓（deferred）**，不进入本轮发布。触发条件：任何部署把 `/channels` 暴露到不可信网络，或 ingress 增加 `/channels` 路由。
+- 在架构测试中断言基础 ingress 不包含 `/channels`；有人放开时测试直接红，逼着先实现。
+- 实施时的形状（不在本轮）：先读 `Content-Length`，超限不读 body；无 Content-Length/chunked 用 `request.stream()` 逐块累加，达到 `MAX_EVENT_BODY_BYTES` 立即中止并返回 `COMMON_VALIDATION_ERROR`/413；正常签名请求不变；保持 1 MB 上限。
 
 ## 8. 兼容性、性能与可观测性
 
 ### 8.1 兼容性
 
-| 变更 | 兼容性 |
+| 变更 | 处理 |
 | --- | --- |
-| `load_skill` 增加 `resources` | 向后兼容；旧模型忽略新字段 |
-| `read_skill_resource` 增加可选分页 | 不传参数时保持全文/现有行为 |
-| 新增 `search_skill_resource` | 新工具；模型按描述使用 |
-| 空 `platforms` = 无平台会话 | **只影响平台会话**；Skill 仍可执行。发布前只审计“使用 `session-manager` 且未声明 platforms”的 Skill |
-| `SKILL.md` 上限 | 硬上限按生产实测配置（默认 1 MiB）；64 KiB 告警；历史前缀 + 标记 |
-| Internal Channel 加服务身份 | 网关已带 header；外部自定义客户端需补 |
-| 调度 drain | 单个 tick 可能变长；不改变最终结果 |
-| 投递 outbox 设置重试 | 设置故障期间消息延迟，但不丢失 |
+| `collect_outputs` 新增必填 `workspace_root` | 直接改所有调用方/测试；不保留旧参数 |
+| `read_skill_resource` 删除 `offset_bytes`，改 `offset_line/limit_lines` | 工具 schema 和模型描述一起换；不保留双参数 |
+| `PlatformScope` 删除 AUTO | 内部 SDK/测试一起改；无外部 Skill 依赖 Python enum |
+| `load_skill` 增加 `resources` | 增量字段；旧模型忽略 |
+| `SKILL.md` 上限 | 新导入硬拒绝；历史前缀 + 标记 |
+| Internal Channel 路由器级门控 | Gateway 已带 header；测试显式 header |
+| 投递 attempts 语义 | 真实失败仍消耗；设置失败不消耗；旧测试改断言 |
+| 调度 drain | 单 tick 可能变长；不改变最终结果 |
+| ReplyStore TTL | 新配置项；旧 5 分钟行为删除 |
 
 ### 8.2 性能
 
-- DB 时钟：每个 late batch 一次 `statement_timestamp()`，不在热路径。
-- 调度：本轮缓存 tenant settings，减少每条 due 的 HTTP/设置读取；drain 增加单 tick 时长，但减少 misfire。
-- Skill 索引：导入时只读文件头/标题；10 MB reference 不整包进内存。
-- 搜索：逐行扫描，命中数有上限。
-- 死锁修复：不新增锁，只改顺序；可能多一次 Conversation 的 `SELECT ... FOR UPDATE`，每 late batch 一次。
+- 路径安全：O(depth) `lstat`/`openat`；移除逐文件 `resolve`，正常输出更快。
+- DB 时钟：每事务/批次一次 `statement_timestamp()`，不在热路径逐行。
+- 调度：tenant settings 缓存 + 同一 moment drain，减少重复 HTTP 和误判。
+- Skill 索引：只读文件头/标题；分页/搜索逐行且命中上限。
+- 死锁修复：不新增锁，只改顺序；每 late batch 多一次 Conversation 锁。
+- 投递：逐条心跳是内存操作；设置失败多一次 UPDATE；耗尽结算每批一次有界 UPDATE。
+- ReplyStore：每次使用多一次 Redis pipeline；TTL 延长只影响少量小 key。
 
 ### 8.3 可观测性
 
@@ -678,9 +630,8 @@ Console 导入、Runtime、Worker 共用这几个常量，不各自复制。
 
 - `SKILL_OUTPUT_PATH_INVALID`
 - `SKILL_INSTRUCTIONS_TOO_LARGE`
-- `SKILL_RESOURCE_TOO_LARGE`
-- `SKILL_RESOURCE_ARGUMENT_INVALID`
-- 复用 `DRAFT_PATH_INVALID`、`DELIVERY_ATTEMPTS_EXHAUSTED`、`PLATFORM_ACCESS_UNAVAILABLE`、`FORBIDDEN`
+- `DELIVERY_ATTEMPTS_EXHAUSTED`（投递错误码；可在 worker/runtime 各自的 delivery 模块定义，不要求进入 API catalog）
+- 复用 `DRAFT_PATH_INVALID`、`PLATFORM_ACCESS_UNAVAILABLE`、`FORBIDDEN`、`COMMON_VALIDATION_ERROR`
 
 ## 9. 测试与验收
 
@@ -691,7 +642,7 @@ Console 导入、Runtime、Worker 共用这几个常量，不各自复制。
 | A | symlink 输出/草稿、internal 403、空 platforms、compare_digest |
 | B | 取消/park、outbox 设置重试、late 物化并发、嵌套 batch、混合消息、DST、调度积压、投递监督器、锁序、DB 时钟、耗尽投递、长 Run 回复 |
 | C | 索引、分页、搜索、超大 `SKILL.md`、10 MB reference、二进制 asset |
-| 条件 | Content-Length / chunked webhook |
+| 条件 | Content-Length / chunked webhook（暂缓，暴露前补） |
 
 ### 9.2 验收命令
 
@@ -711,49 +662,100 @@ Console 导入、Runtime、Worker 共用这几个常量，不各自复制。
 
 ## 10. 发布顺序与回滚
 
-1. A 批先发：安全修复不依赖其他批次；注意 internal channel 的客户端已带 header。
-2. B 批再发：先发调度/投递/取消（影响面大），再发锁序/时钟。
-3. C 批最后发：工具契约变化需要同步更新模型工具描述和前端/文档。
-4. 条件项 15 按暴露情况单独发。
+1. **A 批先发**：TASK-002（当前 Spec 违规，最小）→ TASK-001（输出逃逸优先，草稿祖先链）→ TASK-003（需要 context 归一化）。
+2. **B 批再发**：TASK-005/006（Run 卡死/泄漏）→ TASK-007/008/009（投递/调度/Batch）。
+3. **C 批最后发**：TASK-011（工具契约变化，同步模型描述）。
+4. **TASK-010** 随 IM 批次；**TASK-012** 暂缓，暴露前单独发。
 
 回滚：
 
-- 每个修复保持小提交，可单独 revert；无数据库迁移，无新表。
-- `load_skill` 的 `resources` 是增量字段，回滚不影响旧客户端。
-- `read_skill_resource` 分页是可选参数，回滚后旧调用仍可用。
-- 调度 drain 回滚后恢复逐批处理；需要观察 misfire 指标。
+- 每个 TASK 保持小提交，可单独 revert；无数据库迁移，无新表。
+- `load_skill` 的 `resources` 是增量字段；`read_skill_resource` 分页是新 schema，回滚后旧调用不可用（不保留兼容参数）。
+- 调度 drain 回滚后恢复逐批处理；观察 misfire 指标。
+- ReplyStore TTL 回滚后恢复 300s；只影响回复目标复用。
 
 ## 11. 风险与未决
 
-1. **空 platforms 行为变更**：当前 11 个仓库 Skill 未声明 `platforms`；空声明只关闭平台会话，不影响 `execute` / `workspace` / 脚本 / MCP。发布前只审计“使用 `session-manager` 且未声明 platforms”的 Skill，补真实 key；不使用平台会话的 Skill 不需要改。误配时的表现是平台工具返回 `PLATFORM_ACCESS_UNAVAILABLE`，不是 Skill 不能执行。
-2. **`SKILL.md` 上限值**：不能按仓库样本拍 64 KiB。生产 Skill 可能更大；发布前统计现网 `SKILL.md` 最大值和 P95，硬上限取 `max(实测最大 × 2, 256 KiB)`，默认安全网 1 MiB；64 KiB 只做告警。目标是防 10 MB 级 OOM，不挡现有 Skill。
-3. **10 MB reference**：分页/搜索会增加工具调用次数；对特别大的文档，关键词搜索可能不如语义检索，后续可加 embedding/RAG，但不属于本次。
-4. **调度 drain**：单个 tick 变长可能延迟同一 worker 的其他维护循环；需要观察 tick 时长指标，必要时把 drain 拆到独立任务。
-5. **Outbox 设置长期故障**：修复后消息会一直重试并告警；需要运维在设置恢复后确认积压清零。
-6. **未修项**：13、认证-1/3/4/5 的风险仍在；创建第一个 BUILDER 前必须补认证-1 的守卫。
-7. **WeCom SDK 日志（不修）**：SDK debug 仍可能打印媒体 `url`/`aeskey`；依赖 Connector 日志访问控制，日志面扩大时需重新评估。
+1. **TASK-003 context 归一化**：必须按 keys 归一，而不是只看传入 scope；否则 `replace()` 会把声明平台的 Skill 压成 NONE。测试要覆盖 Runtime 声明平台和 workspace 显式 platforms。
+2. **`SKILL.md` 上限值**：没有生产样本时使用固定默认（1 MiB 硬上限、64 KiB 告警），不依赖统计；硬上限可通过 `max_instruction_bytes` 覆盖。默认值的作用是防 OOM，不是强迫现有 Skill 重写；如果误伤合法大文件，调整配置而不是取消上限。
+3. **10 MB reference**：分页/搜索增加工具调用次数；特别大的文档后续可加 embedding/RAG，不属于本次。
+4. **调度 drain**：单 tick 可能变长；用同一 moment + 时间预算，必要时拆独立任务。
+5. **Outbox 设置长期故障**：消息会一直重试并告警；需要运维在设置恢复后确认积压清零。
+6. **ReplyStore TTL**：长 TTL 的小 key 在现有会话量级可接受；如果消息量级大幅上升，再按实际估算调整，不缓存正文。
+7. **TASK-012 暂缓**：基础 ingress 当前不暴露 `/channels`；任何自定义 ingress 暴露前必须实现 bounded body。
+8. **未修项**：13、认证-1/3/4/5 的风险仍在；创建第一个 BUILDER 前必须补认证-1 的守卫。
+9. **WeCom SDK 日志（不修）**：SDK debug 仍可能打印媒体 `url`/`aeskey`；依赖 Connector 日志访问控制。
 
 ## 12. 追溯矩阵
 
-| 编号 | 代码落点 | 测试 |
+| 编号 | 代码落点 | 测试 | 当前状态 |
+| --- | --- | --- | --- |
+| 1 | `skill-sdk/path_safety.py`；`agent-core/skill/contracts.py` `collect_outputs`；worker `_register_outputs`；runtime `output_service` | `test_skill_output_path.py` | 部分 |
+| 2 | `console-platform/infrastructure/skill_draft_store.py` | 草稿 symlink 测试 | 部分 |
+| 3 | `console-platform/api/internal_channel.py` router 级门控；`runtime_credentials.py` | channel 403 测试 | 未实现 |
+| 4 | `platform-sdk/skill_access.py`；`skill_bridge.py` | 空 platforms/get-state | 部分 |
+| 5 | 不修 | — | 接受风险 |
+| 6 | `run_service.py`、`continuation_service.py`、`human_question.py`、`run_cancellation.py` | 取消/park、Human suspend | 部分 |
+| 7 | `agent-worker/delivery/message_outbox.py` | 设置失败不耗 attempts、逐条心跳 | 部分 |
+| 8 | `agent-runtime/async_tools/materialization.py` | 并发 late 物化、0 提交丢弃 | 部分 |
+| 9 | `agent-worker/application/batch_fanin.py` `_cas_parent` | 嵌套 batch | 未实现 |
+| 10 | `im-core/inbound_batch.py` `_merge` | 混合消息 | 未实现 |
+| 11 | `agent-worker/scheduler/recurrence.py` | DST 相邻槽 | 部分 |
+| 12 | `agent-worker/scheduler/service.py` `run_due` | 1,000 条积压 | 部分 |
+| 14 | `agent-worker/delivery/service.py`/`message_outbox.py`/`main.py` | 慢批次不取消 | 部分 |
+| 15 | `im-gateway/api/webhook.py` | 暂缓；暴露前补 | 条件暂缓 |
+| 16 | `materialization.py`；`event_batcher.py` | 锁序/并发 | 部分 |
+| 17 | `materialization.py`；`tool_result_receipts.py`；`operations.py` | DB 时钟 | 部分 |
+| 18 | `message_delivery.py`/`message_delivery_pump.py`；worker delivery | 耗尽 FAILED | 部分 |
+| 19 | `im-connector/reply_store.py`；`outbound.py` | 6 分钟 Run/TTL | 未实现 |
+| 20 | `skill-sdk/skill_package.py`；`agent-core/skill`；worker `agentic_skills.py`；`skill_validator.py` | 索引/分行/搜索/上限 | 部分 |
+| 认证-2 | `console-platform/application/runtime_credentials.py` | compare_digest | 未实现 |
+
+## 13. 当前代码复核（2026-12-08）
+
+| TASK | 状态 | 当前事实 |
 | --- | --- | --- |
-| 1 | `agent-core/skill/contracts.py` `collect_outputs`；worker `_register_outputs`；runtime `output_service` | symlink 输出根 |
-| 2 | `console-platform/infrastructure/skill_draft_store.py` `_safe_target` / 写路径 | symlink 草稿目录 |
-| 3 | `console-platform/api/internal_channel.py` 三个 handler | 无 header 403 |
-| 4 | `platform-sdk/skill_access.py` `SkillPlatformContext`；`skill_bridge` | 空 platforms 仅禁平台会话，执行不回归 |
-| 5 | `im-connector/channels/wecom/sdk_logging.py` | 不纳入（用户决定不修） |
-| 6 | `agent-runtime/application/run_service.py` `_cancel`；`async_tools/continuation_service.py` `try_wait`；`human_question.py` | 取消/park 竞争 |
-| 7 | `agent-worker/delivery/message_outbox.py` | 设置故障不耗 attempts |
-| 8 | `agent-runtime/application/async_tools/materialization.py` | 并发 late 物化 |
-| 9 | `agent-worker/application/batch_fanin.py` `_cas_parent` | 嵌套 batch |
-| 10 | `im-core/inbound_batch.py` `_merge` | 混合消息 |
-| 11 | `agent-worker/scheduler/recurrence.py` `_next_fireable` / `_walk` | DST 相邻槽 |
-| 12 | `agent-worker/scheduler/service.py` `run_due` | 1,000 条积压 |
-| 14 | `agent-worker/delivery/service.py` / `message_outbox.py` `run_forever`；`main.py` 监督器 | 慢批次不取消 |
-| 15 | `im-gateway/api/webhook.py` | chunked 超限 |
-| 16 | `materialization.py` `_commit_late`；`event_batcher.py` | 锁序/并发 |
-| 17 | `materialization.py`；`tool_result_receipts.py` | DB 时钟 |
-| 18 | `agent-runtime/application/message_delivery.py` / `message_delivery_pump.py` | 耗尽转 FAILED |
-| 19 | `im-connector/reply_store.py`；`outbound.py` | 6 分钟长 Run |
-| 20 | `agent-core/skill` / `skill-sdk` / worker `agentic_skills.py` | 索引/分页/搜索/上限 |
-| 认证-2 | `console-platform/application/runtime_credentials.py` | compare_digest |
+| 001 | 部分 | 输出侧无 workspace 根链校验；草稿只查叶子和相对路径；无错误码/指标；`test_skill_output_path.py` 不存在 |
+| 002 | 未实现 | `resolve`/`bind`/`skills` 无门控；`require_service_identity` 非 compare_digest；测试全局注入 header |
+| 003 | 部分 | `NONE` 原语存在但空 keys 仍 AUTO；`legacy` 可触发发现全部；run-level 空 context 被 `replace()` 复用 |
+| 005 | 部分 | `try_wait`/`locked_confirmation_execution` 不检查取消；materialization/receipts/operations 仍有宿主时钟 |
+| 006 | 部分 | 异常路径丢弃已有；0 提交不丢弃；Run→Conversation 锁序仍反；并发测试文件不存在 |
+| 007 | 部分 | 设置失败仍消耗 attempts；整批结束才心跳；有 lease 耗尽才结算；无 lease 耗尽仍悬挂 |
+| 008 | 部分 | DST 仍 UTC 游标；`run_due` 仍 100 条/轮 + 10s poll；每条 due 重取 settings；失败隔离已有 |
+| 009 | 未实现 | `_cas_parent` 不 `settle_child`；`_merge` 只取 primary text |
+| 010 | 未实现 | message/stream TTL 300s；不刷新；message target 过期无 `REPLY_REF_EXPIRED`；`test_reply_store_ttl.py` 不存在 |
+| 011 | 部分 | Runtime 已有 32 KiB inline + 256 KiB 字节分页 + 二进制拒绝；但 `SkillPackage.load` 整份读，无索引/行分页/搜索/导入上限；Worker 无界 |
+| 012 | 条件暂缓 | `request.body()` 先读后查；`/channels` 已挂载；基础 ingress 未暴露；无超限测试 |
+
+## 14. Spec 影响
+
+本设计的实施需要以下 Spec 变更（由相应 TASK 的 Spec Delta 落地）：
+
+- `artifact/harness-skill`
+  - 新增路径安全规则：输出/草稿从受信 workspace 根逐级校验，拒绝 symlink；登记复用已校验路径。
+  - 新增 Skill 内容有界规则：`SKILL.md` 硬上限/告警、资源索引、按行分页、字面量搜索、二进制不按文本读。
+- `platform/harness-project-platform`
+  - 新增平台会话范围规则：只由 manifest `platforms` 决定；空声明不获得任何平台会话；禁止 legacy/发现接口扩大到未声明平台；`list-platforms` 只返回声明范围。
+- `worker/harness-worker`
+  - 新增投递预算规则：attempts 只由真实发送失败消耗；设置不可用不消耗并单独计量；耗尽 PENDING 必须 FAILED；逐条心跳。
+  - 更新 fan-in 规则：嵌套 BATCH 父任务终态后继续向上 `settle_child`。
+- `im/harness-im`
+  - 新增回复目标规则：WeCom reply target TTL 覆盖 Run/Task 最大期限并刷新；丢失显式 `REPLY_REF_EXPIRED`/收尾原 stream。
+- `time/harness-time`
+  - 新增 DB 时钟规则：租约、迟到、排队期限、取消判定统一 PostgreSQL `now()`；宿主时钟只用于计时/退避/展示。
+- `snapshot/harness-snapshot`
+  - 新增迟到物化规则：未提交/失败必须丢弃临时产物并显式计量；锁序 Conversation → Run 与 event batcher 一致。
+- `auth/harness-auth`
+  - 新增规则：`/internal/channel/*` 与其他 `/internal/*` 业务路由一样必须挂服务身份门控；`require_service_identity` 使用常量时间比较。
+- `api/harness-api`
+  - 无需新增规则；TASK-002 是现有“每个 `/internal/*` 业务路由必须门控”的落实。
+
+## 15. 参考实现顺序
+
+1. TASK-002：router 级门控 + `compare_digest` + 测试显式 header。
+2. TASK-001：`collect_outputs` 根链校验 + 草稿 secure open；共享 path helper。
+3. TASK-003：`PlatformScope` 归一化 + bridge/list 过滤 + 测试。
+4. TASK-005/006：取消 finalizer + DB 时钟 + late 物化提交集合/锁序。
+5. TASK-007/008/009：outbox 预算/心跳/耗尽 + 调度 drain/DST + 嵌套 batch/混合消息。
+6. TASK-011/010：Skill 索引/分行/搜索/上限 + ReplyStore TTL/刷新。
+7. TASK-012：继续观察；暴露 `/channels` 前实施。

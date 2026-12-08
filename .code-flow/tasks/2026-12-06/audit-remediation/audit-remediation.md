@@ -1,16 +1,19 @@
 ---
 {"version":1,"requirement":"audit-remediation"}
 ---
-# Tasks: 审计修复（2026-12-06）
+# Tasks: 审计修复（2026-12-06，2026-12-08 复核）
 
 > 设计：`audit-remediation.backend.design.md`。场景：`audit-remediation.scenarios.md`。  
-> 本任务文档只覆盖已确认范围；不修项见设计 §2.2。TASK-012 是条件项。  
-> 原 TASK-004（WeCom SDK 日志脱敏）按用户决定不修，已移除；编号保留空缺，不重排。
+> 当前代码基线：`9be595a8`。原设计基线 `aa8ed42f`。  
+> 本任务文档只覆盖已确认范围；不修项见设计 §2.2。TASK-012 是条件项，当前**暂缓**。  
+> TASK-004（WeCom SDK 日志脱敏）按用户决定不修，已移除；编号保留空缺，不重排。  
+> 2026-12-08 复核：11 个 TASK 仍全部 `draft`；0 个完成，7 个部分具备基础，4 个未实现。逐项证据见设计 §13。
 
 ## 依赖批次
 
-- **第一批（可并行）**：TASK-001、002、003、005、007、008、009、010、012。
+- **第一批（可并行）**：TASK-001、002、003、005、007、008、009、010。
 - **第二批**：TASK-006（依赖 TASK-005，同一 `materialization.py`）、TASK-011（依赖 TASK-001/003，同一 Skill 包/工具面）。
+- **条件项**：TASK-012 暂缓，不进入本轮发布；暴露 `/channels` 前实施。
 
 ## TASK-001: Skill 输出与草稿路径安全
 
@@ -19,7 +22,7 @@
 - **Source**: audit-remediation.backend.design.md#4.1-skill-输出目录-symlink-逃逸、#4.2-skill-草稿目录-symlink-写入
 - **Scenarios**: S-01, S-02
 - **Spec-Refs**: artifact/harness-skill, secret/harness-secret
-- **Paths**: packages/agent-core/src/muad_agent_core/skill/contracts.py, packages/agent-core/src/muad_agent_core/skill/draft_shell.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_draft_store.py, tests/agent_core/test_sandboxed_skill_executor.py, tests/console_platform/test_skill_draft_diagnostics.py
+- **Paths**: packages/skill-sdk/src/muad_skill_sdk/path_safety.py, packages/api-kit/src/muad_api/error_codes.py, config/api-messages.yaml, packages/agent-core/src/muad_agent_core/skill/contracts.py, packages/agent-core/src/muad_agent_core/skill/sandboxed.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_draft_store.py, tests/agent_core/test_sandboxed_skill_executor.py, tests/agent_core/test_skill_output_path.py, tests/console_platform/test_skill_draft_diagnostics.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -30,7 +33,7 @@
 [
   {
     "id": "skill-path-security",
-    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_sandboxed_skill_executor.py", "tests/console_platform/test_skill_draft_diagnostics.py", "tests/agent_core/test_skill_output_path.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_sandboxed_skill_executor.py", "tests/agent_core/test_skill_output_path.py", "tests/console_platform/test_skill_draft_diagnostics.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -39,24 +42,38 @@
 
 ### Description
 
-给 `collect_outputs` 和 `_register_outputs` 增加可信 workspace 根校验：从 workspace 根到输出目录逐级 `lstat`，拒绝任何 symlink；resolve 后必须等于宿主机创建的预期路径。草稿存储同样校验 `draft_dir` 及其祖先，写文件使用 `O_NOFOLLOW`。正常输出、正常草稿读写和现有测试不回归；失败路径返回明确错误码并记指标。
+Output：`collect_outputs` 增加必填 `workspace_root`，从受信 workspace 根到 `outputs/<execution_id>` 逐级 `lstat`，拒绝任何 symlink；通过后 `os.walk(followlinks=False)`，不再逐文件 `resolve`。Worker/Runtime 登记直接使用 `output.path`，不重新 resolve 根；失败记 `SKILL_OUTPUT_PATH_INVALID`、warning 和 `skill_output_path_invalid_total`，不登记 artifact。
+
+Draft：`SkillDraftStore` 使用 `muad_skill_sdk.path_safety` 的统一根链校验和 `O_NOFOLLOW`/`dir_fd` 安全打开；`ensure/read/write/delete/export/restore/existing_size/_entries` 全部覆盖；`base.resolve()` 不再作为安全判断。失败复用 `DRAFT_PATH_INVALID` + `skill_draft_path_invalid_total`。
+
+不保留旧 `collect_outputs(output_dir, limits)` 签名；调用方和测试一起改。
 
 ### Checklist
 
 - [ ] symlink 输出根被拒绝，canary 文件不登记为 artifact。
-- [ ] symlink 草稿目录写入返回 `DRAFT_PATH_INVALID`，目标文件不变。
-- [ ] 正常 Skill 输出和正常草稿读写不回归。
-- [ ] 新增测试覆盖目录根 symlink、子项 symlink 和正常路径。
+- [ ] 子目录/子项 symlink 仍被跳过，正常输出不回归。
+- [ ] `<key>`、`skill-drafts/`、`agent/` 祖先 symlink 写入返回 `DRAFT_PATH_INVALID`，目标文件不变。
+- [ ] 正常草稿读写、导出 zip、restore 不回归。
+- [ ] 新增 `tests/agent_core/test_skill_output_path.py`，覆盖根 symlink、子项 symlink、正常路径。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "artifact/harness-skill",
+    "rule": "Skill 输出与草稿路径必须从受信 workspace 根逐级校验，拒绝任何 symlink 组件；输出登记复用已校验路径，不重新解析根；草稿读写/导出必须使用不跟随 symlink 的安全打开。",
+    "evidence": "TASK-001 修复输出根 symlink 逃逸和草稿祖先 symlink 写入；正常路径复用已校验根。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated against 9be595a8：output 侧未实现，draft 仅叶级检查；补充 path_safety 与缺失测试文件
 
 ### Verification
 
@@ -69,7 +86,7 @@
 - **Source**: audit-remediation.backend.design.md#4.3-internal-channel-三个端点缺少服务身份、#4.6-内部服务-token-非常量时间比较
 - **Scenarios**: S-03
 - **Spec-Refs**: api/harness-api, auth/harness-auth
-- **Paths**: apps/console-platform/backend/src/muad_console_platform/api/internal_channel.py, apps/console-platform/backend/src/muad_console_platform/application/runtime_credentials.py, tests/console_channel/test_channel_resolve_api.py, tests/console_channel/test_channel_bind_api.py, tests/console_channel/test_channel_skills_api.py, tests/console_internal/test_runtime_credentials.py
+- **Paths**: apps/console-platform/backend/src/muad_console_platform/api/internal_channel.py, apps/console-platform/backend/src/muad_console_platform/application/runtime_credentials.py, apps/im-gateway/src/muad_im_gateway/application/console_client.py, tests/console_channel/conftest.py, tests/console_channel/test_channel_resolve_api.py, tests/console_channel/test_channel_bind_api.py, tests/console_channel/test_channel_skills_api.py, tests/console_internal/test_runtime_credentials.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -89,24 +106,38 @@
 
 ### Description
 
-给 `resolve`、`bind`、`skills` 三个内部端点加 `InternalServiceDep`（或 router 级依赖）；`require_service_identity` 改用 `hmac.compare_digest`。真实 Gateway 已经发送 `X-Internal-Service`，不改调用协议。补无 header、错误 token、正确 token 三种测试。
+`internal_channel.py` 的 `APIRouter` 挂路由器级 `dependencies=[Depends(require_internal_service)]`，删除该文件内逐端点的 `internal_service` 参数；`resolve`、`bind`、`skills` 以及同文件其他端点统一受门控。`require_service_identity` 改为 `hmac.compare_digest`，空 token/空 expected 先拒绝。
+
+Gateway 已发送 `X-Internal-Service`，不改协议。测试删除 `tests/console_channel/conftest.py` 的全局 header 注入，所有请求显式带 header；补三个端点的无 header/错 token/正确 token 用例。
+
+这是当前 Spec 违规：`api/harness-api` 要求每个 `/internal/*` 业务路由都有服务身份门控，不能有例外。
 
 ### Checklist
 
-- [ ] 三个端点不带 `X-Internal-Service` 返回 403。
+- [ ] `resolve`、`bind`、`skills` 不带 `X-Internal-Service` 返回 403。
 - [ ] 错误 token 返回 403，正确 token 保持现有行为。
-- [ ] `require_service_identity` 使用常量时间比较。
-- [ ] 现有 Channel 测试显式传 header，不依赖 conftest 全局注入。
+- [ ] `require_service_identity` 使用常量时间比较，空 token/空 expected 拒绝。
+- [ ] 测试显式传 header，不依赖 conftest 全局注入；`targets`/`bots`/bind 幂等测试同步改。
+- [ ] `auth/harness-auth` 受控端点清单加入 `/internal/channel/*`，由 Spec Delta 落为规则。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "auth/harness-auth",
+    "rule": "Console 的 `/internal/channel/*` 与其他 `/internal/*` 业务路由一样必须挂服务身份门控；`require_service_identity` 必须使用常量时间比较，缺失/空 token 与空 expected 一律拒绝。",
+    "evidence": "TASK-002 修复三个内部 Channel 端点无服务身份、token 非常量时间比较；Gateway 已带 header。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：三个端点仍无门控，`require_service_identity` 仍是非常量时间；确认这是 `api/harness-api` 现有规则的违规
 
 ### Verification
 
@@ -119,7 +150,7 @@
 - **Source**: audit-remediation.backend.design.md#4.4-空-platforms-获得全部平台会话
 - **Scenarios**: S-04
 - **Spec-Refs**: platform/harness-project-platform, artifact/harness-skill
-- **Paths**: packages/platform-sdk/src/muad_platform_sdk/skill_access.py, packages/platform-sdk/src/muad_platform_sdk/skill_bridge.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, tests/platform_sdk/test_skill_bridge.py, tests/agent_runtime/test_skill_tools.py, tests/agent_runtime/test_draft_shell_platform_identity.py
+- **Paths**: packages/platform-sdk/src/muad_platform_sdk/skill_access.py, packages/platform-sdk/src/muad_platform_sdk/skill_bridge.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, tests/platform_sdk/test_skill_bridge.py, tests/platform_sdk/test_unified_session_contract.py, tests/agent_runtime/test_skill_tools.py, tests/agent_runtime/test_draft_shell_platform_identity.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -130,7 +161,7 @@
 [
   {
     "id": "platform-scope",
-    "argv": ["uv", "run", "pytest", "-q", "tests/platform_sdk/test_skill_bridge.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_runtime/test_draft_shell_platform_identity.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/platform_sdk/test_skill_bridge.py", "tests/platform_sdk/test_unified_session_contract.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_runtime/test_draft_shell_platform_identity.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -139,24 +170,42 @@
 
 ### Description
 
-`SkillPlatformContext` 在 `platform_keys` 为空且 `scope=AUTO` 时改为 `NONE`。空 `platforms` 只关闭平台会话，不影响 `execute`/`workspace`/脚本/MCP。显式 `legacy_mode` 才保留发现全部的行为；模型参数不能触发。发布前只审计“使用 `session-manager` 且未声明 platforms”的 Skill。
+删除平台会话的 AUTO/legacy 全量发现：
+
+- `PlatformScope` 只保留 `SELECTED`/`NONE`；
+- `SkillPlatformContext.__post_init__` 只按 `platform_keys` 归一为 `SELECTED if keys else NONE`，不看传入 scope；这样 `dataclasses.replace(..., platform_keys=declared)` 会自然提升为 SELECTED，不会把声明平台的 Skill 压成 NONE；
+- `resolve()`/`allowed_keys()` 在 `NONE` 下统一 `PLATFORM_ACCESS_UNAVAILABLE`，删除 `_discover_keys()`；
+- `skill_bridge._write_state` 不用 `legacy` 做授权分支，`legacy` 只影响响应形状；
+- `list_platforms()` 在 SELECTED 下过滤到声明 keys，NONE 返回空/拒绝。
+
+空 `platforms` 只关闭平台会话，不影响 `execute`/`workspace`/脚本/MCP。发布前只审计“使用 `session-manager` 且未声明 platforms”的生产 Skill；仓库当前未声明 platforms 的 Skill 没有运行期平台调用。
 
 ### Checklist
 
 - [ ] 空 `platforms` 的 Skill 仍能执行 workspace/execute。
 - [ ] 空 `platforms` 调 `session-manager get-state` 返回 `PLATFORM_ACCESS_UNAVAILABLE`。
-- [ ] 声明了平台的 Skill 只拿到声明范围内的平台。
-- [ ] `legacy_mode` 测试保持旧行为，不进入生产默认路径。
+- [ ] 声明了平台的 Skill 只拿到声明范围；`list-platforms` 不泄露未声明平台。
+- [ ] `execute(target=workspace, platforms=[...])` 显式选择仍可用。
+- [ ] 更新 `test_unified_session_contract.py` 的 AUTO 断言，补空平台执行/拒绝用例。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "platform/harness-project-platform",
+    "rule": "Skill 的平台会话范围只由 manifest 声明的 platforms 决定：空声明不获得任何平台会话，调用 session-manager 返回 PLATFORM_ACCESS_UNAVAILABLE；不得通过 legacy/发现接口扩大到未声明平台；list-platforms 只返回声明范围。",
+    "evidence": "TASK-003 关闭空 platforms 获得全部平台会话；legacy CLI 只影响响应形状。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：`NONE` 原语存在但空 keys 仍 AUTO；确认 `replace()` 会重跑 `__post_init__`，不能只改一行默认值
 
 ### Verification
 
@@ -169,7 +218,7 @@
 - **Source**: audit-remediation.backend.design.md#5.1-取消与-park-竞争、#5.10-租约迟到判定使用宿主时钟
 - **Scenarios**: S-06
 - **Spec-Refs**: snapshot/harness-snapshot, time/harness-time
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, apps/agent-runtime/src/muad_agent_runtime/application/tool_result_receipts.py, tests/agent_runtime/test_cancellation.py, tests/agent_runtime/test_stream_cancel_midway.py, tests/agent_runtime/test_late_background_result.py, tests/agent_runtime/test_tool_result_materialization.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_cancellation.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_proposals.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/operations.py, apps/agent-runtime/src/muad_agent_runtime/application/tool_result_receipts.py, tests/agent_runtime/test_cancellation.py, tests/agent_runtime/test_stream_cancel_midway.py, tests/agent_runtime/test_tool_wait_state_machine.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_memory_redesign_confirmation.py, tests/agent_runtime/test_late_background_result.py, tests/agent_runtime/test_tool_result_materialization.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -180,7 +229,7 @@
 [
   {
     "id": "run-cancel-and-clock",
-    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_cancellation.py", "tests/agent_runtime/test_stream_cancel_midway.py", "tests/agent_runtime/test_late_background_result.py", "tests/agent_runtime/test_tool_result_materialization.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_cancellation.py", "tests/agent_runtime/test_stream_cancel_midway.py", "tests/agent_runtime/test_tool_wait_state_machine.py", "tests/agent_runtime/test_capacity_webchat_clock_lease.py", "tests/agent_runtime/test_memory_redesign_confirmation.py", "tests/agent_runtime/test_late_background_result.py", "tests/agent_runtime/test_tool_result_materialization.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -189,24 +238,35 @@
 
 ### Description
 
-`try_wait` 和 `locked_confirmation_execution` 在行锁后检查 `cancel_requested`，有标记就直接收尾为 `CANCELLED`，不进入 `WAITING_*`。租约和迟到判定改用 `database_now(session)`，每个事务/批次取一次，不读平台设置、不增加每请求查询。
+取消：抽出模块级 `finalize_cancelled_run(session, run, now, reason)`，复用现有取消终态/准入释放/事件/关闭 interrupt 的写入。`try_wait` 行锁后检查 `cancel_requested`，为真则同事务收尾并返回 `FINISH`；`locked_confirmation_execution` 同样检查，返回 `cancelled` 信号，Human Question / memory confirmation 不再写 `WAITING_INPUT`。不扩展 `WaitDecision`，不新增事件类型。
+
+DB 时钟：`materialization._read_batch/_commit` 每个事务取一次 `database_now`，传给 `ensure_execution`/`lock_execution`；`tool_result_receipts.receive_result` 取一次传给 `_is_late`；`operations.py` 的 deadline 判断改用 `database_now`；`locked_confirmation_execution` 复用同一个 now。
 
 ### Checklist
 
-- [ ] 取消与 park 竞争时 Run 终态为 `CANCELLED`，会话可立即接收新消息。
-- [ ] Human Question suspend 同样处理。
-- [ ] 迟到判定使用 PG 时钟；宿主时钟偏差测试通过。
-- [ ] 现有取消、流取消、迟到结果测试不回归。
+- [ ] 取消与 park 竞争时 Run 终态为 `CANCELLED`，不进入 `WAITING_TOOL`/`WAITING_INPUT`，会话可立即接收新消息。
+- [ ] Human Question / memory confirmation suspend 同样处理。
+- [ ] 迟到/materialization/operations 使用 PG 时钟；宿主时钟偏差测试通过。
+- [ ] 现有取消、流取消、等待状态机测试不回归。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "time/harness-time",
+    "rule": "Run/Task 的租约、迟到、排队期限判断统一使用 PostgreSQL now()/statement_timestamp；取消检查在同一行锁事务内完成；宿主时钟只用于计时、退避和展示。",
+    "evidence": "TASK-005 修复 materialization/receipt/operations 的宿主时钟判定；每事务/批次取一次 PG 时钟。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：`try_wait`/`locked_confirmation_execution` 仍不检查取消；PG 时钟已在部分路径落地，materialization/receipts/operations 仍用宿主时钟
 
 ### Verification
 
@@ -219,7 +279,7 @@
 - **Source**: audit-remediation.backend.design.md#5.3-迟到结果物化泄漏文件、#5.9-late-materialization-与-event-batcher-锁序相反
 - **Scenarios**: S-07
 - **Spec-Refs**: snapshot/harness-snapshot, worker/harness-worker
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, apps/agent-runtime/src/muad_agent_runtime/application/event_batcher.py, tests/agent_runtime/test_late_background_result.py, tests/agent_runtime/test_tool_result_materialization.py, tests/agent_runtime/test_late_materialization_concurrency.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, apps/agent-runtime/src/muad_agent_runtime/application/event_batcher.py, apps/agent-runtime/src/muad_agent_runtime/application/tool_result_receipts.py, tests/agent_runtime/test_late_background_result.py, tests/agent_runtime/test_tool_result_materialization.py, tests/agent_runtime/test_late_materialization_concurrency.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -239,24 +299,36 @@
 
 ### Description
 
-`materialize_late_results` 在 `_commit_late` 返回 0 或抛异常时都 `discard_prepared`，并记 warning/指标。`_commit_late` 改用 `lock_run_source`（Conversation → Run），与 event batcher 同序，消除死锁。并发测试覆盖两个副本争抢同一批迟到结果。
+`_commit_late` 改用 `lock_run_source`（Conversation → Run），返回已提交的 inbox id 集合；run 缺失/会话删除返回空集合。`materialize_late_results` 对未提交部分丢弃 `prepared`，正常提交保留；0 提交、部分提交、异常都记 warning + `background_result_late_discarded_total`。
+
+`_late_batch` 仍不 `SKIP LOCKED`；两个副本可以并发准备，靠提交集合和丢弃收口。
 
 ### Checklist
 
-- [ ] 输家不留下没有 artifact 行的临时文件。
+- [ ] 输家不留下没有 artifact 行的临时文件；部分提交只丢未提交部分。
+- [ ] soft-deleted conversation 且 payload 超过外置阈值时不留下文件。
 - [ ] 非 late 物化和正常 late 物化不回归。
 - [ ] 并发终态事件与 late result 不死锁，批内其他 Run 不失败。
-- [ ] 丢弃路径有 warning 或指标。
+- [ ] 新增 `tests/agent_runtime/test_late_materialization_concurrency.py`。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "snapshot/harness-snapshot",
+    "rule": "迟到结果物化失败或未提交必须丢弃临时产物并显式计量；物化锁序与 event batcher 一致（Conversation → Run）。",
+    "evidence": "TASK-006 修复 0 提交泄漏和 Run→Conversation 反向锁序。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：异常路径已有丢弃；0 提交泄漏和锁序仍存在；并发测试文件不存在
 
 ### Verification
 
@@ -289,24 +361,38 @@
 
 ### Description
 
-设置故障不消耗 outbox attempts；连续失败用独立指标/告警。投递循环每完成一条就 `record_loop_tick`，避免监督器把整批慢投递当停摆。耗尽的 `PENDING` 投递结算为 `FAILED`，带明确错误码，不再永久悬挂。
+Outbox：`_ClaimedOutbox` 记录 `attempts_before`；设置不可用时 CAS 恢复 attempts 并清 lease；真实发送失败仍消耗 attempts。新增 `message_outbox_settings_failures` 和进程内连续失败 warning；不新增列。
+
+监督器：`DeliveryLoop` 和 `TaskMessageOutboxLoop` 每完成一条就 `record_loop_tick`，整批结束的 tick 保留；`network_stale_sec` 保持单次调用预算。
+
+耗尽：`TaskDelivery._settle_stranded` 对无 lease 的耗尽 PENDING 结算 `DELIVERY_ATTEMPTS_EXHAUSTED`，有 lease 的过期仍 `DELIVERY_ATTEMPT_ABANDONED`；Runtime `MessageDeliveryPump.claim_due` 在选候选前结算耗尽 PENDING，记 `message_delivery_attempts_exhausted_total`。
 
 ### Checklist
 
 - [ ] 设置故障 10 次后 attempts 不增长；恢复后成功投递。
 - [ ] 20 条慢投递不被监督器中途取消，不重复发送。
-- [ ] 达到 attempts 上限的 PENDING 行变为 FAILED，指标可见。
-- [ ] 有 lease 的崩溃预留仍按原逻辑结算。
+- [ ] 无 lease 的耗尽 PENDING 变 FAILED；有 lease 的崩溃预留仍按原逻辑结算。
+- [ ] 更新 `test_b266_attempt_budget_bounds_the_claim_set` 的旧“耗尽仍 PENDING”断言。
+- [ ] 真实发送失败仍按预算消耗 attempts。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "worker/harness-worker",
+    "rule": "投递 attempts 只由真实发送失败消耗；平台设置不可用不消耗并单独计量；耗尽的 PENDING 必须结算为 FAILED；投递循环按单条推进心跳，监督器不得把慢批次当停摆。",
+    "evidence": "TASK-007 修复设置故障耗尽、监督器误杀和耗尽 PENDING 永久悬挂。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：设置失败仍消耗 attempts；整批结束才心跳；无 lease 耗尽仍悬挂；现有 runtime pump 测试断言旧行为
 
 ### Verification
 
@@ -339,12 +425,15 @@
 
 ### Description
 
-`_next_fireable`/`_walk` 改用本地壁钟游标，DST gap 不再吞掉下一个真实本地槽。`run_due` 固定本轮 `moment` 持续 drain，避免积压尾部在后续 tick 被误判 MISFIRE；本轮缓存 tenant settings，减少重复读取。
+DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用本地壁钟游标；GAP 时 `cursor_local = slot.local` 继续，NORMAL/FOLD 返回 `slot.utc`；`occurrence_count`/`max_occurrences`/`slots_consumed` 用同一循环。
+
+积压：`run_fire_forever` 取一次 `moment` 和一个 `settings_cache`，循环调用 `run_due(now=moment, settings_cache=...)`；返回非 0 时不 sleep，用同一 moment 继续下一批，返回 0 后再 sleep。`run_due` 保持每批最多 `scheduler_batch_size` 条，不做长时间占用；`settings_cache` 只活一个 drain cycle，按 tenant 缓存。不新增配置/时间预算。
 
 ### Checklist
 
-- [ ] 纽约 2026-03-08 每小时 cron 在 03:00 触发。
-- [ ] 1,000 条 09:00 due 全部产生 Fire，没有 MISFIRE。
+- [ ] 纽约 2026-03-08 每小时 cron 在 03:00 触发（01:00 → 03:00 → 04:00）。
+- [ ] `0 2,3 * * *` 的 03:00 触发。
+- [ ] 1,000 条 09:00 due 全部产生 Fire，没有 MISFIRE；settings 调用次数 = tenant 数。
 - [ ] `occurrence_count` 和 `max_occurrences` 在 gap 场景不偏移。
 - [ ] 单条失败不影响同轮其他 Schedule。
 
@@ -357,6 +446,7 @@
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：DST 仍 UTC 游标；`run_due` 仍 100 条/轮 + 10s poll，1,000 条尾部必 MISFIRE；每条 due 重新取 settings
 
 ### Verification
 
@@ -389,23 +479,36 @@
 
 ### Description
 
-`_cas_parent` 成功后调用 `settle_child`，让嵌套 BATCH 聚合向上传播。`inbound_batch._merge` 合并批次内所有非空文字，不再只取 primary；混合消息的 caption 不再丢失。
+嵌套 BATCH：`_cas_parent` 在 `write_terminal` 成功后调用 `settle_child(session, parent, moment)`，递归向上聚合到根或非 BATCH；保留父任务已终态的短路。
+
+混合消息：`_merge` 按插入顺序拼接所有非空 `frame.text`，用换行分隔；`primary` 继续只负责 route/metadata，attachments 保持全量。保持现有“第二条文字触发 flush”。
 
 ### Checklist
 
-- [ ] 嵌套 BATCH 外层父任务最终 COMPLETED。
-- [ ] 先文字、后“文字+图片”的合并事件包含两段文字。
-- [ ] 单层 batch 和纯媒体消息不回归。
+- [ ] 嵌套 BATCH 外层父任务最终 COMPLETED，不停在 `WAITING_EXTERNAL`。
+- [ ] 先文字、后“文字+图片”的合并事件包含两段文字，媒体引用完整。
+- [ ] 单层 batch、纯文字、纯媒体不回归。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "update",
+    "target": "worker/harness-worker",
+    "ref": "RULE-005",
+    "before": "fan-in 只对 BATCH 父执行生效；请求取消的父任务必须由取消路径收尾为 `CANCELLED`，不得被扇入改写成成功或失败；Agentic ASYNC Skill 子 Task 不是 BATCH 子任务，父 Execution 必须继续等待 operation 结果。",
+    "rule": "fan-in 只对 BATCH 父执行生效；BATCH 父执行写终态后必须继续调用 `settle_child` 向上聚合，直到根或非 BATCH；请求取消的父任务必须由取消路径收尾为 `CANCELLED`，不得被扇入改写成成功或失败；Agentic ASYNC Skill 子 Task 不是 BATCH 子任务，父 Execution 必须继续等待 operation 结果。",
+    "evidence": "TASK-009 修复嵌套 BATCH 父任务不向上结算；单层 fan-in 语义不变。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：`_cas_parent` 仍不调用 `settle_child`；`_merge` 仍只取 primary text
 
 ### Verification
 
@@ -418,7 +521,7 @@
 - **Source**: audit-remediation.backend.design.md#5.12-长-run-丢失-wecom-回复目标
 - **Scenarios**: S-11
 - **Spec-Refs**: im/harness-im
-- **Paths**: apps/im-connector/src/muad_im_connector/reply_store.py, apps/im-connector/src/muad_im_connector/outbound.py, tests/im_connector/test_outbound_frame_pacing.py, tests/im_connector/test_reply_store_ttl.py
+- **Paths**: apps/im-connector/src/muad_im_connector/settings.py, apps/im-connector/src/muad_im_connector/main.py, apps/im-connector/src/muad_im_connector/reply_store.py, apps/im-connector/src/muad_im_connector/outbound.py, .env.example, docs/configuration-inventory.csv, tests/im_connector/test_outbound_frame_pacing.py, tests/im_connector/test_reply_store_ttl.py, tests/test_configuration_inventory.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -429,7 +532,7 @@
 [
   {
     "id": "wecom-reply-target-ttl",
-    "argv": ["uv", "run", "pytest", "-q", "tests/im_connector/test_outbound_frame_pacing.py", "tests/im_connector/test_reply_store_ttl.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/im_connector/test_outbound_frame_pacing.py", "tests/im_connector/test_reply_store_ttl.py", "tests/test_configuration_inventory.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -438,23 +541,35 @@
 
 ### Description
 
-`ReplyStore` 的 message target TTL 至少覆盖最大 run/task 期限，并在每次 delta/terminal 使用时刷新。超过 5 分钟的长 Run 仍复用原回复目标；target 丢失时保留 `send_active` 兜底但显式记 `REPLY_REF_EXPIRED`。
+`ConnectorSettings` 增加 `connector_reply_target_ttl_sec`，默认覆盖最大 Run/Task 期限并留余量（具体默认值由设置层校准，不在业务代码写死）；`ReplyStore` 用这一个 TTL 初始化 message/run/stream/ref。每次成功 `resolve_message`/`resolve_ref`/`resolve_run`/`resolve_stream` 刷新对应 key 的 TTL 和 `expires_at`。
+
+message target 丢失时 `_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal` 走 `send_active` 前用已知 `message_id` 调 `mark_finished`，避免迟到 delta 重开气泡。不改变 WebChat 语义。
 
 ### Checklist
 
 - [ ] 6 分钟 Run 的最终答案复用原 stream。
 - [ ] 原 stream 被 finish，没有悬挂气泡。
-- [ ] target 丢失时兜底和指标仍可见。
+- [ ] message target 丢失时 `REPLY_REF_EXPIRED`、兜底和指标可见。
+- [ ] TTL 刷新可通过 Redis TTL 断言；`test_reply_store_ttl.py` 新增。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "im/harness-im",
+    "rule": "WeCom 回复目标的保留期必须覆盖 Run/Task 最大期限并在每次 delta/terminal 使用时刷新；目标丢失时显式记 REPLY_REF_EXPIRED、尽量收尾原 stream，再走 send_active 兜底。",
+    "evidence": "TASK-010 修复 5 分钟 TTL 导致长 Run 丢原 stream；不改变 WebChat 语义。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：message/stream TTL 仍 300s，不刷新；message target 过期无 `REPLY_REF_EXPIRED`；测试文件不存在
 
 ### Verification
 
@@ -464,10 +579,10 @@
 
 - **Status**: draft
 - **Depends**: TASK-001, TASK-003
-- **Source**: audit-remediation.backend.design.md#6-c-批skill-上下文编号-20 的 6.1–6.8
+- **Source**: audit-remediation.backend.design.md#6-c-批skill-上下文编号-20
 - **Scenarios**: S-11
 - **Spec-Refs**: artifact/harness-skill
-- **Paths**: packages/skill-sdk/src/muad_skill_sdk/skill_package.py, packages/agent-core/src/muad_agent_core/skill/, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_validator.py, tests/agent_runtime/test_skill_tools.py, tests/agent_worker/test_agentic_skill_argv.py, tests/console_skill/test_validator_boundaries.py, tests/agent_core/test_skill_context_window.py
+- **Paths**: packages/skill-sdk/src/muad_skill_sdk/skill_package.py, packages/skill-sdk/src/muad_skill_sdk/skill_resources.py, packages/api-kit/src/muad_api/error_codes.py, config/api-messages.yaml, packages/agent-core/src/muad_agent_core/skill/, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_validator.py, tests/agent_runtime/test_skill_tools.py, tests/agent_worker/test_agentic_skill_argv.py, tests/console_skill/test_validator_boundaries.py, tests/agent_core/test_skill_context_window.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -487,40 +602,54 @@
 
 ### Description
 
-`load_skill` 增加有界资源索引（path/size/kind/headings/preview）；`read_skill_resource` 增加按行分页，返回 `truncated`/`next_offset_line`/`total_lines`；新增 `search_skill_resource` 字面量搜索。`SKILL.md` 使用可配置硬安全上限（默认 1 MiB），64 KiB 告警；新导入超限拒绝，历史 artifact 返回前缀 + `truncated`。包大小限制不变。
+共享常量放 `muad_skill_sdk`：`MAX_INSTRUCTION_BYTES`、`WARN_INSTRUCTION_BYTES`、`MAX_INLINE_SKILL_BYTES`、`MAX_RESOURCE_BYTES`、`RESOURCE_PAGE_LINES`；使用固定安全默认，不依赖生产统计，调用方可通过 `max_instruction_bytes` 覆盖。`SkillPackage.load` 读取 `cap+1`，超过返回前缀 + `instructions_truncated=true`，不 OOM。
+
+`load_skill` 增加有界 `resources` 索引（path/size/kind/headings/preview；条目数和 preview 预算由 `muad_skill_sdk` 常量约束；二进制只列 path/size/kind；`resource_index_truncated`）。`read_skill_resource` 删除 `offset_bytes`，改 `offset_line`/`limit_lines`，返回 `next_offset_line`/`truncated`/`total_lines`（行数首次扫描后按 artifact+path 缓存）；新增 `search_skill_resource` 字面量搜索（`max_hits`/`context_lines`）。Runtime 和 Worker 共用 `muad_skill_sdk.skill_resources`，Worker 不再整份读 `SKILL.md`/资源。
+
+Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入超过 `MAX_INSTRUCTION_BYTES` 拒绝 `SKILL_INSTRUCTIONS_TOO_LARGE`，超过 64 KiB 只 warning。历史 artifact 返回前缀 + 标记，不阻断加载。
 
 ### Checklist
 
 - [ ] 10 MB reference 返回索引，搜索命中，分页读完整。
-- [ ] 小 Skill 的 `load_skill`/`read_skill_resource` 行为与现在一致。
+- [ ] 小 Skill 的 `load_skill`/`read_skill_resource` 行为与现在一致（多 `resources` 字段）。
 - [ ] 超大 `SKILL.md` 新导入拒绝；历史不 OOM。
-- [ ] 二进制 asset 不被当文本读；索引有界。
+- [ ] 二进制 asset 不被当文本读；索引有界，`resource_index_truncated` 可见。
+- [ ] Runtime 与 Worker 行为一致；新增 `tests/agent_core/test_skill_context_window.py`。
 
 ### Spec Delta
 
 ```json
-[]
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "artifact/harness-skill",
+    "rule": "Skill 内容读取必须有界：SKILL.md 有硬上限与告警线；load_skill 返回有界资源索引；read_skill_resource 按行分页；search_skill_resource 只做字面量搜索；二进制资源不得按文本读取。",
+    "evidence": "TASK-011 用索引/行分页/字面量搜索替代整包读取；Runtime 与 Worker 共用上限。"
+  }
+]
 ```
 
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：Runtime 已有 32 KiB inline + 256 KiB 字节分页 + 二进制拒绝；但 `SkillPackage.load` 整份读，无索引/行分页/搜索/导入上限；Worker 无界；测试文件不存在
 
 ### Verification
 
 - 尚未执行
 
-## TASK-012: Webhook body 有界读取（条件）
+## TASK-012: Webhook body 有界读取（条件，暂缓）
 
 - **Status**: draft
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#7-条件项webhook-body编号-15
 - **Scenarios**: S-12
 - **Spec-Refs**: im/harness-im, api/harness-api
-- **Paths**: apps/im-gateway/src/muad_im_gateway/api/webhook.py, tests/gateway/test_webhook_channel.py
+- **Paths**: apps/im-gateway/src/muad_im_gateway/api/webhook.py, apps/im-gateway/src/muad_im_gateway/channels/webhook.py, deploy/k8s/base/ingress.yaml, tests/gateway/test_webhook_channel.py, tests/architecture/test_k8s_deploy_manifests.py
 - **E2E**:
 - **Skip-Tests**:
-- **Skip-Reason**:
+- **Skip-Reason**: 当前基础 ingress 不暴露 `/channels`；按设计 §7 暂缓，暴露前实施
 
 ### Tests
 
@@ -528,7 +657,7 @@
 [
   {
     "id": "webhook-body-limit",
-    "argv": ["uv", "run", "pytest", "-q", "tests/gateway/test_webhook_channel.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/gateway/test_webhook_channel.py", "tests/architecture/test_k8s_deploy_manifests.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -537,14 +666,15 @@
 
 ### Description
 
-条件项：只有 webhook 路由对外暴露时才实施。先检查 `Content-Length`，再分块读取；达到 `MAX_EVENT_BODY_BYTES` 立即中止并返回 413/校验错误。保持 1 MB 默认上限；如果真实提供方更大，做成配置。正常签名请求不回归。
+当前 `request.body()` 先缓冲再检查大小；`/channels` 路由已挂载，基础 ingress 没有该路径，所以条件未触发。本轮**暂缓**，不进入发布。
+
+安全阀：在 `tests/architecture/test_k8s_deploy_manifests.py` 断言基础 ingress 不含 `/channels`；任何部署放开前，必须先实现：先读 `Content-Length` 超限不读 body；无 Content-Length/chunked 用 `request.stream()` 达到上限立即中止并返回 413/校验错误；正常签名请求不变。
 
 ### Checklist
 
-- [ ] `Content-Length` 超限不读 body，直接拒绝。
-- [ ] chunked 超限在达到上限时中止，内存不增长。
-- [ ] 正常 payload 仍被接受。
-- [ ] 未对外暴露时可标记为 blocked/deferred，不进入第一批发布。
+- [ ] 基础 ingress 不含 `/channels` 的架构断言存在。
+- [ ] 暴露 `/channels` 前实现 Content-Length 预检 + chunked 上限。
+- [ ] 正常 payload 不回归；未暴露时标记 deferred，不进入发布。
 
 ### Spec Delta
 
@@ -555,6 +685,7 @@
 ### Log
 
 - [2026-12-06] created
+- [2026-12-08] revalidated：仍先读完整 body；基础 ingress 未暴露 `/channels`；本轮标记 deferred，增加 ingress 安全阀测试
 
 ### Verification
 
