@@ -119,6 +119,7 @@ CODE_EXECUTION_MISSING = "DELIVERY_EXECUTION_MISSING"
 CODE_INTERACTION_MISSING = "DELIVERY_INTERACTION_MISSING"
 CODE_INTERACTION_CLOSED = "HUMAN_INTERACTION_CLOSED"
 CODE_ATTEMPT_ABANDONED = "DELIVERY_ATTEMPT_ABANDONED"
+CODE_ATTEMPTS_EXHAUSTED = "DELIVERY_ATTEMPTS_EXHAUSTED"
 CODE_TRANSPORT = "DELIVERY_TRANSPORT_ERROR"
 CODE_UNCONFIRMED = "DELIVERY_UNCONFIRMED"
 CODE_INBOX_UNAVAILABLE = "WEBCHAT_INBOX_UNAVAILABLE"
@@ -200,8 +201,11 @@ class DeliveryLoop:
         while True:
             try:
                 for _ in range(self._settings.delivery_batch_size):
-                    if await self.run_once() is None:
+                    outcome = await self.run_once()
+                    if outcome is None:
                         break
+                    # 单条完成即心跳：慢投递不能等整批结束才证明循环还活着。
+                    record_loop_tick("worker.delivery", "ok")
             except Exception:
                 logger.exception("delivery_loop_tick_failed")
                 record_loop_tick("worker.delivery", "failed")
@@ -309,58 +313,110 @@ class DeliveryLoop:
     async def _settle_stranded(
         self, moment: datetime, tenant_id: str, task_settings: TaskSettings
     ) -> int:
-        """结算「预留后崩溃」的滞留记录。
+        """结算无法再投递的 PENDING：无租约且耗尽 → EXPIRED；过期预留 → ABANDONED。
 
         预留在实际发送**之前**就自增 `attempt_count` 并提交（崩溃不丢退避进度，这是对的），
         但状态留在 PENDING：若这次正好用掉最后一次预算，候选条件 `attempt_count < max`
-        永远为假——既不重投，也没有任何路径把它结算成 FAILED。超过预留租约仍未回执的，
-        判定为「那次尝试随进程没了」，直接终态失败。
+        永远为假——既不重投，也没有任何路径把它结算成 FAILED。
         """
         stale_before = moment - timedelta(seconds=DELIVERY_RESERVATION_LEASE_SEC)
         async with self._session_factory() as session:
             async with session.begin():
-                settled = (
-                    await session.execute(
-                        update(TaskDelivery)
-                        .where(
-                            TaskDelivery.tenant_id == tenant_id,
-                            TaskDelivery.status == PENDING,
-                            TaskDelivery.is_deleted.is_(False),
-                            TaskDelivery.attempt_count >= task_settings.delivery_max_attempts,
-                            TaskDelivery.lease_until.is_not(None),
-                            TaskDelivery.lease_until < stale_before,
+                exhausted = list(
+                    (
+                        await session.execute(
+                            update(TaskDelivery)
+                            .where(
+                                TaskDelivery.tenant_id == tenant_id,
+                                TaskDelivery.status == PENDING,
+                                TaskDelivery.is_deleted.is_(False),
+                                TaskDelivery.attempt_count >= task_settings.delivery_max_attempts,
+                                TaskDelivery.lease_until.is_(None),
+                            )
+                            .values(
+                                status=FAILED,
+                                last_error_code=CODE_ATTEMPTS_EXHAUSTED,
+                                last_error_message="delivery attempts exhausted",
+                                lease_owner=None,
+                                lease_until=None,
+                                update_time=moment,
+                            )
+                            .returning(TaskDelivery.id, TaskDelivery.attempt_count)
+                            .execution_options(synchronize_session=False)
                         )
-                        .values(
-                            status=FAILED,
-                            last_error_code=CODE_ATTEMPT_ABANDONED,
-                            last_error_message="delivery attempt reservation expired",
-                            lease_owner=None,
-                            lease_until=None,
-                            update_time=moment,
+                    ).all()
+                )
+                abandoned = list(
+                    (
+                        await session.execute(
+                            update(TaskDelivery)
+                            .where(
+                                TaskDelivery.tenant_id == tenant_id,
+                                TaskDelivery.status == PENDING,
+                                TaskDelivery.is_deleted.is_(False),
+                                TaskDelivery.attempt_count >= task_settings.delivery_max_attempts,
+                                TaskDelivery.lease_until.is_not(None),
+                                TaskDelivery.lease_until < stale_before,
+                            )
+                            .values(
+                                status=FAILED,
+                                last_error_code=CODE_ATTEMPT_ABANDONED,
+                                last_error_message="delivery attempt reservation expired",
+                                lease_owner=None,
+                                lease_until=None,
+                                update_time=moment,
+                            )
+                            .returning(TaskDelivery.id, TaskDelivery.attempt_count)
+                            .execution_options(synchronize_session=False)
                         )
-                        .returning(TaskDelivery.id, TaskDelivery.attempt_count)
-                        .execution_options(synchronize_session=False)
+                    ).all()
+                )
+                if exhausted:
+                    await self._record_settled(
+                        session,
+                        exhausted,
+                        tenant_id=tenant_id,
+                        now=moment,
+                        code=CODE_ATTEMPTS_EXHAUSTED,
+                        reason="attempts_exhausted",
                     )
-                ).all()
+                if abandoned:
+                    await self._record_settled(
+                        session,
+                        abandoned,
+                        tenant_id=tenant_id,
+                        now=moment,
+                        code=CODE_ATTEMPT_ABANDONED,
+                        reason="reservation_abandoned",
+                    )
+                settled = exhausted + abandoned
                 if not settled:
                     return 0
-                await self._record_abandoned(session, settled, tenant_id=tenant_id, now=moment)
         increment(DELIVERY_FAILED_METRIC, len(settled))
         record_outcome(DELIVERY_METRIC, FAILED)
-        logger.warning(
-            "delivery_reservation_abandoned tenant_id=%s count=%d", tenant_id, len(settled)
-        )
+        if exhausted:
+            logger.warning(
+                "delivery_attempts_exhausted tenant_id=%s count=%d", tenant_id, len(exhausted)
+            )
+        if abandoned:
+            logger.warning(
+                "delivery_reservation_abandoned tenant_id=%s count=%d",
+                tenant_id,
+                len(abandoned),
+            )
         return len(settled)
 
-    async def _record_abandoned(
+    async def _record_settled(
         self,
         session: AsyncSession,
         settled: Any,
         *,
         tenant_id: str,
         now: datetime,
+        code: str,
+        reason: str,
     ) -> None:
-        """把滞留预留的 attempt 行与终态事件补上（与状态改写同一事务）。"""
+        """把滞留行的 attempt 行与终态事件补上（与状态改写同一事务）。"""
         for delivery_id, attempt_no in settled:
             await self._finish_attempt(
                 session,
@@ -368,7 +424,7 @@ class DeliveryLoop:
                 tenant_id=tenant_id,
                 attempt_no=attempt_no,
                 status=FAILED,
-                code=CODE_ATTEMPT_ABANDONED,
+                code=code,
                 now=now,
             )
         await append_events(
@@ -380,7 +436,7 @@ class DeliveryLoop:
                     entity_id=delivery_id,
                     event_type=TaskEventType.FAILED,
                     occurred_at=now,
-                    payload={"reason": "reservation_abandoned", "terminal": True},
+                    payload={"reason": reason, "terminal": True},
                 )
                 for delivery_id, _attempt_no in settled
             ],

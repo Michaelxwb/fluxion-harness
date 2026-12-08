@@ -351,7 +351,7 @@ DB 时钟：`materialization._read_batch/_commit` 每个事务取一次 `databas
   - late-materialization PASS exit=0
 ## TASK-007: 投递 outbox、监督器与耗尽状态
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#5.2-平台设置故障耗尽-outbox-重试、#5.8-投递监督器中途取消批次、#5.11-达到重试上限的投递永久-pending
 - **Scenarios**: S-08
@@ -384,11 +384,11 @@ Outbox：`_ClaimedOutbox` 记录 `attempts_before`；设置不可用时 CAS 恢�
 
 ### Checklist
 
-- [ ] 设置故障 10 次后 attempts 不增长；恢复后成功投递。
-- [ ] 20 条慢投递不被监督器中途取消，不重复发送。
-- [ ] 无 lease 的耗尽 PENDING 变 FAILED；有 lease 的崩溃预留仍按原逻辑结算。
-- [ ] 更新 `test_b266_attempt_budget_bounds_the_claim_set` 的旧“耗尽仍 PENDING”断言。
-- [ ] 真实发送失败仍按预算消耗 attempts。
+- [x] 设置故障 10 次后 attempts 不增长；恢复后成功投递。
+- [x] 20 条慢投递不被监督器中途取消，不重复发送。
+- [x] 无 lease 的耗尽 PENDING 变 FAILED；有 lease 的崩溃预留仍按原逻辑结算。
+- [x] 更新 `test_b266_attempt_budget_bounds_the_claim_set` 的旧“耗尽仍 PENDING”断言。
+- [x] 真实发送失败仍按预算消耗 attempts。
 
 ### Spec Delta
 
@@ -408,11 +408,13 @@ Outbox：`_ClaimedOutbox` 记录 `attempts_before`；设置不可用时 CAS 恢�
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：设置失败仍消耗 attempts；整批结束才心跳；无 lease 耗尽仍悬挂；现有 runtime pump 测试断言旧行为
+- [2026-12-08T20:20:30.857Z] started tests=d56b82ad1d48
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:21:12.089Z PASS commands=1/1 executed=1 deduped=0 elapsed=41101ms tests=d56b82ad1d48 head=72accee436c2 dirty=1
+  - delivery-reliability PASS exit=0
 ## TASK-008: 调度 DST 与到期积压
 
 - **Status**: draft

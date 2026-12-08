@@ -135,6 +135,8 @@ TOOL_AUDIT_METRIC: Final = "tool_call_audit_total"
 # --- 交付与清理（TASK-066/069） -----------------------------------------------------------
 #: 交付结局按**实际发送结果**分档：`DELIVERED`/`NOT_SENT`/`UNKNOWN` 不互相冒充。
 CHANNEL_DELIVERY_METRIC: Final = "channel_delivery_total"
+#: 投递耗尽后由 claim 前结算为 FAILED 的条数；无租约/过期租约都算。
+MESSAGE_DELIVERY_ATTEMPTS_EXHAUSTED_METRIC: Final = "message_delivery_attempts_exhausted_total"
 #: 泵失败/尝试失败/单条崩溃是三种不同的失败面。
 CHANNEL_DELIVERY_FAILURE_METRIC: Final = "channel_delivery_failure_total"
 #: 任务产物下载（design §3.5.12）：下载面由 Runtime 解析指定版本（Gateway 只转发），
@@ -568,6 +570,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("status",),
         "Channel deliveries by honest outcome (DELIVERED/NOT_SENT/UNKNOWN)",
+    ),
+    (
+        MESSAGE_DELIVERY_ATTEMPTS_EXHAUSTED_METRIC,
+        COUNTER,
+        (),
+        "Exhausted pending message deliveries settled to FAILED before claiming",
     ),
     (
         CHANNEL_DELIVERY_FAILURE_METRIC,

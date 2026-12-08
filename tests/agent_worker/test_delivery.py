@@ -774,6 +774,21 @@ async def test_exhausted_deliveries_leave_the_cross_tenant_scan(tenant: TenantCo
     assert await _loop(tenant)._pending_tenants() == []
 
 
+async def test_exhausted_pending_without_lease_is_settled_failed(
+    tenant: TenantContext,
+) -> None:
+    _, delivery = await _seed_delivery(
+        tenant, status="PENDING", attempt_count=5, lease_until=None
+    )
+
+    assert await _loop(tenant).run_once() is None
+
+    stored = await _fetch_delivery(tenant, delivery.id)
+    assert stored.status == "FAILED"
+    assert stored.last_error_code == "DELIVERY_ATTEMPTS_EXHAUSTED"
+    assert stored.lease_until is None
+
+
 async def test_tenant_cursor_reaches_tenants_behind_a_backlogged_prefix(
     tenant: TenantContext,
 ) -> None:
