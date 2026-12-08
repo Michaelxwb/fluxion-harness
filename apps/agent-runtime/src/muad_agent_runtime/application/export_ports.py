@@ -7,7 +7,6 @@ change session boundaries, caching or delivery semantics.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
@@ -15,11 +14,7 @@ from pathlib import Path
 from typing import cast
 
 import sqlalchemy as sa
-from muad_agent_core.skill.draft_shell import (
-    DraftShellArchive,
-    DraftShellRequest,
-    DraftShellRunner,
-)
+from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.tools import ArtifactRef
 from muad_agent_tools.ports import (
     ConsoleExportResult,
@@ -27,6 +22,7 @@ from muad_agent_tools.ports import (
     DraftArchive,
     PackageArchive,
     PortError,
+    RegisteredArtifact,
     TerminalRunOutcome,
 )
 from muad_artifact_store import NfsArtifactStore
@@ -38,7 +34,6 @@ from ..infrastructure.models.runtime import Artifact, RunRecord
 from .attachments.output_service import OutputArtifactWriter, OutputKind
 from .attachments.tools import AttachmentToolSet
 from .draft_tools import SkillDraftTools
-from .skill_tools import DraftShellContext
 
 _TERMINAL_STATUSES: dict[TerminalRunOutcome, tuple[str, ...]] = {
     "any": (
@@ -67,7 +62,19 @@ def _artifact_ref(row: Artifact) -> ArtifactRef:
 class RuntimeArtifactWritePort:
     def __init__(self, writer: OutputArtifactWriter) -> None:
         self._writer = writer
-        self._artifact_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    async def find(
+        self, *, relative_path: str, source: str
+    ) -> RegisteredArtifact | None:
+        row = await self._writer.find_artifact(
+            relative_path=relative_path, source=source
+        )
+        if row is None:
+            return None
+        return RegisteredArtifact(
+            ref=_artifact_ref(row),
+            metadata=dict(row.metadata_json or {}),
+        )
 
     async def save(
         self,
@@ -76,50 +83,16 @@ class RuntimeArtifactWritePort:
         filename: str,
         media_type: str,
         kind: str,
-        metadata: Mapping[str, object] | None = None,
-    ) -> ArtifactRef:
+        metadata: Mapping[str, object],
+    ) -> RegisteredArtifact:
         row = await self._writer.save(
             data,
             filename=filename,
             media_type=media_type,
             kind=cast(OutputKind, kind),
-            metadata=dict(metadata or {}),
+            metadata=dict(metadata),
         )
-        return _artifact_ref(row)
-
-    async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
-        return await self._writer.find_registered(
-            relative_path=relative_path, checksum=checksum
-        )
-
-    async def find_or_create(
-        self,
-        data: bytes,
-        *,
-        filename: str,
-        media_type: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        relative_path: str,
-        checksum: str,
-    ) -> tuple[ArtifactRef, bool]:
-        # A Run is owned by one Runtime process; this singleflight closes the
-        # find-then-save race between concurrent tool calls in the same Run.
-        # The key is the logical export path, not the content checksum: two
-        # renders of the same Run can embed different generated_at/timestamps.
-        lock = self._artifact_locks.setdefault(relative_path, asyncio.Lock())
-        async with lock:
-            existing = await self._writer.find_artifact(relative_path=relative_path)
-            if existing is not None:
-                return _artifact_ref(existing), True
-            row = await self._writer.save(
-                data,
-                filename=filename,
-                media_type=media_type,
-                kind=cast(OutputKind, kind),
-                metadata=dict(metadata),
-            )
-            return _artifact_ref(row), False
+        return RegisteredArtifact(ref=_artifact_ref(row), metadata=dict(metadata))
 
 
 class RuntimeConsoleExportPort:
@@ -228,16 +201,8 @@ class RuntimeSkillCatalogPort:
 
 
 class RuntimeDraftPort:
-    def __init__(
-        self,
-        *,
-        draft_shell: DraftShellRunner | None,
-        draft_tools: SkillDraftTools | None,
-        context: DraftShellContext,
-    ) -> None:
-        self._draft_shell = draft_shell
+    def __init__(self, *, draft_tools: SkillDraftTools | None) -> None:
         self._draft_tools = draft_tools
-        self._context = context
 
     async def archive(
         self,
@@ -247,23 +212,13 @@ class RuntimeDraftPort:
     ) -> DraftArchive | None:
         if bool(draft_id) == bool(key):
             raise ValueError("exactly one of draft_id or key is required")
-        archive: DraftShellArchive
-        if draft_id is not None:
-            if self._draft_shell is None:
-                raise PortError("DRAFT_ARCHIVE_UNAVAILABLE", "draft shell is not configured")
-            archive = await self._draft_shell.fetch_archive(
-                DraftShellRequest(
-                    tenant_id=self._context.tenant_id,
-                    owner_user_id=self._context.owner_user_id,
-                    agent_id=self._context.agent_id,
-                    draft_id=draft_id,
-                    command="archive",
-                )
-            )
-        else:
-            if self._draft_tools is None:
-                raise PortError("DRAFT_ARCHIVE_UNAVAILABLE", "draft tools are not configured")
-            archive = await self._draft_tools.review_archive(str(key))
+        if self._draft_tools is None:
+            raise PortError("DRAFT_ARCHIVE_UNAVAILABLE", "draft tools are not configured")
+        archive: DraftShellArchive = (
+            await self._draft_tools.review_archive_by_id(str(draft_id))
+            if draft_id is not None
+            else await self._draft_tools.review_archive(str(key))
+        )
         return DraftArchive(
             content=archive.zip_bytes,
             revision=archive.revision,

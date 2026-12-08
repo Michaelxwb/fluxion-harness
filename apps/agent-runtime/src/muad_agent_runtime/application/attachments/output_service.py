@@ -8,7 +8,7 @@ import mimetypes
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import sqlalchemy as sa
 from muad_agent_core.skill import OutputFile
@@ -103,20 +103,24 @@ class OutputArtifactWriter:
             )
         return found
 
-    async def find_artifact(self, *, relative_path: str) -> Artifact | None:
-        """本 Run 里同一逻辑路径的产物；导出幂等键不依赖可变内容哈希。"""
+    async def find_artifact(self, *, relative_path: str, source: str) -> Artifact | None:
+        """本 Run 里同一逻辑路径、同一来源的产物；导出幂等键不依赖可变内容哈希。"""
         if self.scope.run_id is None:
             return None
         async with self._session_factory()() as session:
-            return await session.scalar(
-                sa.select(Artifact)
-                .where(
-                    Artifact.tenant_id == self.scope.tenant_id,
-                    Artifact.run_id == self.scope.run_id,
-                    Artifact.is_deleted.is_(False),
-                    Artifact.metadata_json["relative_path"].astext == relative_path,
-                )
-                .limit(1)
+            return cast(
+                Artifact | None,
+                await session.scalar(
+                    sa.select(Artifact)
+                    .where(
+                        Artifact.tenant_id == self.scope.tenant_id,
+                        Artifact.run_id == self.scope.run_id,
+                        Artifact.is_deleted.is_(False),
+                        Artifact.metadata_json["relative_path"].astext == relative_path,
+                        Artifact.metadata_json["source"].astext == source,
+                    )
+                    .limit(1)
+                ),
             )
 
     def _row(

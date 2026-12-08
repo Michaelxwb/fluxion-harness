@@ -8,7 +8,6 @@ link or a fallback URL.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import uuid
@@ -18,7 +17,6 @@ from typing import Any
 from muad_agent_core.tools import (
     ToolCall,
     ToolCapability,
-    ToolConcurrency,
     ToolDefinition,
     ToolEffect,
     ToolError,
@@ -26,7 +24,7 @@ from muad_agent_core.tools import (
     ToolResult,
     static_write_targets,
 )
-from muad_agent_core.tools.outcome import BusinessStatus, ExecutionOutcome, FailureControl
+from muad_agent_core.tools.outcome import unconfirmed_delivery_outcome
 from muad_contracts.tool_runtime import ToolRetrySafety
 
 from ..ports import (
@@ -37,6 +35,7 @@ from ..ports import (
     DraftPort,
     ExecutionLookupPort,
     PortError,
+    RegisteredArtifact,
     SkillCatalogPort,
     TerminalRunOutcome,
 )
@@ -63,13 +62,6 @@ def _code_of(exc: BaseException, fallback: str) -> str:
     return code if isinstance(code, str) and code else fallback
 
 
-def _unconfirmed_outcome() -> ExecutionOutcome:
-    return ExecutionOutcome(
-        business_status=BusinessStatus.NOT_APPLICABLE,
-        control=FailureControl(sent=True, outcome_known=False),
-    )
-
-
 def _delivery_payload(receipt: Any) -> tuple[str, str]:
     delivery = {
         DeliveryOutcome.DELIVERED: "DELIVERED",
@@ -90,6 +82,16 @@ def _safe_component(value: str, *, fallback: str) -> str:
     return safe or fallback
 
 
+def _int_field(metadata: Mapping[str, object], key: str) -> int:
+    value = metadata.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _text_field(metadata: Mapping[str, object], key: str) -> str:
+    value = metadata.get(key)
+    return value if isinstance(value, str) else ""
+
+
 class ExecutionExportTool:
     def __init__(
         self,
@@ -102,6 +104,7 @@ class ExecutionExportTool:
         lookup: ExecutionLookupPort,
         writer: ArtifactWritePort,
         delivery: DeliveryPort,
+        trace_id: str = "",
     ) -> None:
         self._tenant_id = tenant_id
         self._conversation_id = conversation_id
@@ -111,6 +114,7 @@ class ExecutionExportTool:
         self._lookup = lookup
         self._writer = writer
         self._delivery = delivery
+        self._trace_id = trace_id
 
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -120,9 +124,10 @@ class ExecutionExportTool:
                 "and send it to the current conversation. Use kind=run and omit execution_id "
                 "for the current conversation's latest terminal Run; pass outcome=failed when "
                 "the user asks for the failed one. Task export requires a task execution id. "
-                "Never send a Console link; this tool delivers the file itself. If the result "
-                "says truncated=true or complete=false, tell the user what is incomplete. If "
-                "delivery=UNCONFIRMED, tell the user to check before asking again."
+                "Pass outcome only when execution_id is omitted. Never send a Console link; "
+                "this tool delivers the file itself. If the result says truncated=true or "
+                "complete=false, tell the user what is incomplete. If delivery=UNCONFIRMED, "
+                "tell the user to check before asking again."
             ),
             input_schema={
                 "type": "object",
@@ -144,7 +149,6 @@ class ExecutionExportTool:
             handler=self.call,
             capabilities=frozenset({ToolCapability.ATTACHMENT_WRITE}),
             externalizable_result=False,
-            concurrency=ToolConcurrency.SERIAL,
         )
 
     def register(self, registry: ToolRegistry) -> None:
@@ -170,6 +174,8 @@ class ExecutionExportTool:
             raise _invalid("task export requires execution_id (task execution id)")
         if kind == "task" and "outcome" in arguments:
             raise _invalid("outcome is only valid for kind=run without execution_id")
+        if kind == "run" and execution_id is not None and "outcome" in arguments:
+            raise _invalid("outcome is only valid when execution_id is omitted")
         raw_outcome = arguments.get("outcome", "any")
         if not isinstance(raw_outcome, str) or raw_outcome not in _OUTCOMES:
             raise _invalid("outcome must be any, failed, completed or cancelled")
@@ -193,6 +199,13 @@ class ExecutionExportTool:
                 )
 
         assert execution_id is not None
+        relative_path = f"exports/{kind}/{execution_id}.{store_format}"
+        existing = await self._writer.find(
+            relative_path=relative_path, source="execution-export"
+        )
+        if existing is not None:
+            return await self._deliver(existing, deduplicated=True)
+
         try:
             exported = (
                 await self._console.export_run(
@@ -200,7 +213,7 @@ class ExecutionExportTool:
                     run_id=execution_id,
                     store_format=store_format,
                     locale=self._locale,
-                    trace_id="",
+                    trace_id=self._trace_id,
                 )
                 if kind == "run"
                 else await self._console.export_task(
@@ -208,59 +221,60 @@ class ExecutionExportTool:
                     task_id=execution_id,
                     store_format=store_format,
                     locale=self._locale,
-                    trace_id="",
+                    trace_id=self._trace_id,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - host/Console errors become typed tool errors
             raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
 
-        relative_path = f"exports/{kind}/{execution_id}.{store_format}"
-        checksum = "sha256:" + hashlib.sha256(exported.content).hexdigest()
-        try:
-            artifact, deduplicated = await self._writer.find_or_create(
-                exported.content,
-                filename=exported.filename,
-                media_type=exported.media_type,
-                kind="DOCUMENT",
-                metadata={
-                    "relative_path": relative_path,
-                    "source": "execution-export",
-                    "target_kind": kind,
-                    "target_id": str(execution_id),
-                    "format": store_format,
-                    "truncated": exported.truncated,
-                    "complete": exported.complete,
-                    "event_count": exported.event_count,
-                    "omitted_events": exported.omitted_events,
-                    "total_events": exported.total_events,
-                },
-                relative_path=relative_path,
-                checksum=checksum,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
-
-        receipt = await self._delivery.deliver_registered(artifact)
-        delivery, delivery_detail = _delivery_payload(receipt)
-        payload = {
-            "artifact_id": artifact.artifact_id,
-            "filename": artifact.filename or exported.filename,
-            "size": artifact.size,
+        metadata: dict[str, object] = {
+            "relative_path": relative_path,
+            "source": "execution-export",
+            "target_kind": kind,
+            "target_id": str(execution_id),
             "format": store_format,
             "truncated": exported.truncated,
             "complete": exported.complete,
             "event_count": exported.event_count,
             "omitted_events": exported.omitted_events,
             "total_events": exported.total_events,
+        }
+        try:
+            record = await self._writer.save(
+                exported.content,
+                filename=exported.filename,
+                media_type=exported.media_type,
+                kind="DOCUMENT",
+                metadata=metadata,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
+        return await self._deliver(record, deduplicated=False)
+
+    async def _deliver(
+        self, record: RegisteredArtifact, *, deduplicated: bool
+    ) -> ToolResult:
+        receipt = await self._delivery.deliver_registered(record.ref)
+        delivery, delivery_detail = _delivery_payload(receipt)
+        metadata = record.metadata
+        payload = {
+            "artifact_id": record.ref.artifact_id,
+            "filename": record.ref.filename or _text_field(metadata, "filename"),
+            "size": record.ref.size,
+            "format": _text_field(metadata, "format") or "zip",
+            "truncated": bool(metadata.get("truncated", False)),
+            "complete": bool(metadata.get("complete", True)),
+            "event_count": _int_field(metadata, "event_count"),
+            "omitted_events": _int_field(metadata, "omitted_events"),
+            "total_events": _int_field(metadata, "total_events"),
             "deduplicated": deduplicated,
             "delivery": delivery,
             "delivery_detail": delivery_detail,
         }
-        outcome_value = _unconfirmed_outcome() if delivery == "UNCONFIRMED" else None
-        return ToolResult(
-            json.dumps(payload, ensure_ascii=False),
-            **({"outcome": outcome_value} if outcome_value is not None else {}),
-        )
+        body = json.dumps(payload, ensure_ascii=False)
+        if delivery == "UNCONFIRMED":
+            return ToolResult(body, outcome=unconfirmed_delivery_outcome())
+        return ToolResult(body)
 
 
 class SkillPackageExportTool:
@@ -305,13 +319,15 @@ class SkillPackageExportTool:
             handler=self.call,
             capabilities=frozenset({ToolCapability.ATTACHMENT_WRITE}),
             externalizable_result=False,
-            concurrency=ToolConcurrency.SERIAL,
         )
 
     def register(self, registry: ToolRegistry) -> None:
         registry.register(self.definition())
 
     async def call(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        unknown = set(arguments) - {"source", "skill_key", "draft_id", "key"}
+        if unknown:
+            raise _invalid(f"unsupported arguments: {', '.join(sorted(unknown))}")
         source = arguments.get("source", "skill")
         if source not in {"skill", "draft"}:
             raise _invalid("source must be skill or draft")
@@ -319,29 +335,33 @@ class SkillPackageExportTool:
             skill_key = arguments.get("skill_key")
             if not isinstance(skill_key, str) or not skill_key.strip():
                 raise _invalid("skill_key is required for source=skill")
-            for key in ("draft_id", "key"):
-                if key in arguments:
-                    raise _invalid(f"{key} is not valid for source=skill")
+            for forbidden in ("draft_id", "key"):
+                if forbidden in arguments:
+                    raise _invalid(f"{forbidden} is not valid for source=skill")
+            skill_key = skill_key.strip()
+            safe_key = _safe_component(skill_key, fallback="skill")
+            relative_path = f"exports/skill/{safe_key}.zip"
+            existing = await self._writer.find(
+                relative_path=relative_path, source="skill-export"
+            )
+            if existing is not None:
+                return await self._deliver(existing, deduplicated=True)
             try:
-                package = await self._catalog.raw_package(skill_key.strip())
+                package = await self._catalog.raw_package(skill_key)
             except PortError as exc:
                 raise ToolError(exc.code, exc.message) from exc
             if package is None:
                 raise ToolError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
-            content = package.content
-            checksum = package.checksum
-            media_type = package.media_type
-            safe_key = _safe_component(skill_key, fallback="skill")
             safe_version = _safe_component(package.version, fallback="skill")
-            filename = f"{safe_key}-{safe_version}.zip"
-            relative_path = f"exports/skill/{safe_key}.zip"
-            metadata = {
+            filename = package.filename or f"{safe_key}-{safe_version}.zip"
+            metadata: dict[str, object] = {
                 "relative_path": relative_path,
                 "source": "skill-export",
                 "skill_key": skill_key,
                 "version": package.version,
             }
-            payload_extra: dict[str, object] = {"source": "skill", "skill_key": skill_key}
+            content = package.content
+            media_type = package.media_type
         else:
             draft_id = arguments.get("draft_id")
             key = arguments.get("key")
@@ -364,14 +384,15 @@ class SkillPackageExportTool:
                 raise ToolError(exc.code, exc.message) from exc
             if archive is None:
                 raise ToolError("COMMON_NOT_FOUND", "draft archive was not found")
-            content = archive.content
-            checksum = "sha256:" + hashlib.sha256(content).hexdigest()
-            media_type = "application/zip"
             fallback = str(draft_id or key)
-            safe_fallback = _safe_component(fallback, fallback="draft")
-            filename = archive.filename or f"draft-{safe_fallback}-r{archive.revision}.zip"
             safe_draft = _safe_component(fallback, fallback="draft")
             relative_path = f"exports/draft/{safe_draft}-r{archive.revision}.zip"
+            existing = await self._writer.find(
+                relative_path=relative_path, source="draft-export"
+            )
+            if existing is not None:
+                return await self._deliver(existing, deduplicated=True)
+            filename = archive.filename or f"draft-{safe_draft}-r{archive.revision}.zip"
             metadata = {
                 "relative_path": relative_path,
                 "source": "draft-export",
@@ -379,42 +400,50 @@ class SkillPackageExportTool:
                 "key": key,
                 "revision": archive.revision,
             }
-            payload_extra = {
-                "source": "draft",
-                "draft_id": draft_id,
-                "key": key,
-                "revision": archive.revision,
-            }
+            content = archive.content
+            media_type = "application/zip"
 
         try:
-            artifact, deduplicated = await self._writer.find_or_create(
+            record = await self._writer.save(
                 content,
                 filename=filename,
                 media_type=media_type,
                 kind="DOCUMENT",
                 metadata=metadata,
-                relative_path=relative_path,
-                checksum=checksum,
             )
         except Exception as exc:  # noqa: BLE001
             raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
+        return await self._deliver(record, deduplicated=False)
 
-        receipt = await self._delivery.deliver_registered(artifact)
+    async def _deliver(
+        self, record: RegisteredArtifact, *, deduplicated: bool
+    ) -> ToolResult:
+        receipt = await self._delivery.deliver_registered(record.ref)
         delivery, delivery_detail = _delivery_payload(receipt)
+        metadata = record.metadata
+        payload_source = (
+            "skill" if _text_field(metadata, "source") == "skill-export" else "draft"
+        )
         payload = {
-            "artifact_id": artifact.artifact_id,
-            "filename": artifact.filename or filename,
-            "size": artifact.size,
-            **payload_extra,
+            "artifact_id": record.ref.artifact_id,
+            "filename": record.ref.filename or _text_field(metadata, "filename"),
+            "size": record.ref.size,
+            "source": payload_source,
             "deduplicated": deduplicated,
             "delivery": delivery,
             "delivery_detail": delivery_detail,
         }
-        outcome_value = _unconfirmed_outcome() if delivery == "UNCONFIRMED" else None
-        return ToolResult(
-            json.dumps(payload, ensure_ascii=False),
-            **({"outcome": outcome_value} if outcome_value is not None else {}),
-        )
+        if payload_source == "skill":
+            payload["skill_key"] = _text_field(metadata, "skill_key")
+            payload["version"] = _text_field(metadata, "version")
+        else:
+            payload["draft_id"] = _text_field(metadata, "draft_id")
+            payload["key"] = _text_field(metadata, "key")
+            payload["revision"] = _int_field(metadata, "revision")
+        body = json.dumps(payload, ensure_ascii=False)
+        if delivery == "UNCONFIRMED":
+            return ToolResult(body, outcome=unconfirmed_delivery_outcome())
+        return ToolResult(body)
 
 
 def register_skill_package_export_tool(
@@ -447,6 +476,7 @@ def register_execution_export_tool(
     lookup: ExecutionLookupPort,
     writer: ArtifactWritePort,
     delivery: DeliveryPort,
+    trace_id: str = "",
 ) -> bool:
     if not execution_export_enabled(skills):
         return False
@@ -459,5 +489,6 @@ def register_execution_export_tool(
         lookup=lookup,
         writer=writer,
         delivery=delivery,
+        trace_id=trace_id,
     ).register(registry)
     return True

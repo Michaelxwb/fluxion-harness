@@ -303,6 +303,11 @@ class ConsoleExecutionExportClient:
             f"{self._base_url}{path}",
             params={"format": store_format},
             headers=headers,
+            timeout=httpx.Timeout(
+                EXPORT_TIMEOUT_SEC,
+                connect=self._client.timeout.connect,
+                pool=self._client.timeout.pool,
+            ),
         )
         if response.status_code >= 400:
             raise AppError(error_code_from_payload(ConsoleResolveClient._decode(response)))

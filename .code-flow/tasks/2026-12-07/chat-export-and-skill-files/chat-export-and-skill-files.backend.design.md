@@ -133,7 +133,7 @@ Headers:
   X-Internal-Service: <service token>
   X-Tenant-Id: <tenant>
   X-Locale: <Run 冻结 locale，可选>
-  X-Trace-Id: <trace，可选>
+  X-Trace-Id: <current_trace_id，必带；缺失时为空串>
 ```
 
 行为：
@@ -202,7 +202,7 @@ Headers:
 - 导出结果只登记一个 artifact；媒体类型和文件名以 Console 返回为准。
 - 包大小超过产物上限时明确失败，不截断、不拆包。
 - 事件截断只认 `ExecutionExportSettings.max_events`（repository 负责裁剪并记录精确的 omitted/total）；`render_report` 不再按 `len/2` 做任意二次裁剪。`max_bytes` 只是包大小兜底：先丢非核心 supplemental 段，仍未收敛时才做确定性时间线裁剪；所有 `truncated`/`complete`/`event_count`/`omitted_events`/`total_events` 从最终渲染结果计算。
-- 同一 Run 内以 `(kind, execution_id, format)` 生成逻辑 `relative_path`，先算 checksum，再通过 `ArtifactWritePort.find_or_create` 以 `(relative_path, checksum)` 做端口级 singleflight；命中时不再写新文件。执行所有权保证一个 Run 只在一个 Runtime 进程执行；若未来允许跨进程并发执行，再下沉到 DB advisory lock/唯一约束。交付仍走现有 `run:{run_id}:{artifact_id}` 交付键和 `source_event_id` 幂等，checkpoint 恢复后重复调用也不会产生第二个文件。
+- 同一 Run 内以 `(kind, execution_id, format)` 生成逻辑 `relative_path` + `source`。调用 Console 前先 `ArtifactWritePort.find`；命中直接交付 artifact 并按 artifact 里保存的 manifest 返回计数，不重渲染、不重写文件。未命中才导出并 `save`。工具是 WRITE/SERIAL，planner 已串行化同 Run 调用，不需要进程内 singleflight；执行所有权保证一个 Run 只在一个 Runtime 进程执行。交付仍走现有 `run:{run_id}:{artifact_id}` 交付键和 `source_event_id` 幂等，checkpoint 恢复后重复调用也不会产生第二个文件。
 - `UNCONFIRMED` 不自动重发；返回 artifact_id，让用户确认后再决定。用户明确要求重试时才再次调用交付。
 - 交付失败时 artifact 保留，可显式重试；不得回退成 Console 链接。
 
@@ -260,7 +260,7 @@ SELECT id FROM runtime.run_record
 
 ### 5.3 草稿
 
-- 只允许当前 Run 的 `tenant + owner_user_id + agent_id` 对应的草稿；复用现有 `ConsoleSkillDraftClient` / `DraftShellRunner.fetch_archive`，不新增 Console 端点。
+- 只允许当前 Run 的 `tenant + owner_user_id + agent_id` 对应的草稿；`draft_id` 先经 `ConsoleSkillDraftClient.metadata(draft_id)` 取 key，再走 `review_archive(key)`（`SkillDraftTools.review_archive_by_id`），不新增 Console 端点，也不使用不存在的 `DraftShellRunner.fetch_archive`。
 - `draft_id` 或 `key` 二选一；同时给出时必须指向同一份草稿，否则校验失败。
 - `SkillDraftService.archive` 已经用 `export_zip` 读取草稿目录下所有文件（`SKILL.md`、`references/`、`scripts/`、二进制文件），逐字节打包；不包含草稿测试 data。
 - 文件名 `draft-{draft_id}-r{revision}.zip`，响应头里的 revision/agent 继续由现有客户端校验。
@@ -273,7 +273,7 @@ SELECT id FROM runtime.run_record
 ```text
 ConsoleExportPort      # 调 Console 内部导出端点，返回 bytes + headers
 ExecutionLookupPort    # 默认 Run：tenant + conversation + outcome -> run_id
-ArtifactWritePort      # save / find_registered / find_or_create
+ArtifactWritePort      # find(relative_path, source) / save
 DeliveryPort           # deliver_registered(row) -> DeliveryReceipt
 SkillCatalogPort       # 当前生效 Skill 的原始 zip + checksum
 DraftPort              # 草稿 archive
@@ -332,7 +332,7 @@ SKILL_OUTPUT_DIR/              本次要交付给用户的最终文件
 | `run_id` / `conversation_id` / `agent_id` / `user_id` | 当前 Run 的归属 |
 | `media_type` | Console 返回的 zip/json；Skill 包固定 `application/zip` |
 | `storage_key` | 沿用 `OutputArtifactWriter` 的 `outbound/` 用户产物前缀，不复用 `skills/`，不新增 `exports/` 写入路径 |
-| `metadata_json` | `kind`、`filename`、`source=execution-export/skill-export`、`relative_path`（`find_or_create` 去重键）、目标 id、format、truncated/complete/event_count/omitted_events/total_events、skill_key/draft_id/revision |
+| `metadata_json` | `kind`、`filename`、`source=execution-export/skill-export`、`relative_path`（`find(relative_path, source)` 幂等键）、目标 id、format、truncated/complete/event_count/omitted_events/total_events、skill_key/draft_id/revision |
 
 `ExecutionExportService` 继续使用 `execution_export_settings` 的预算；本设计不新增配置叶子。
 

@@ -24,9 +24,6 @@ import sqlalchemy as sa
 from muad_agent_core.model import ImagePart, ModelMessage, ModelRole
 from muad_agent_core.skill import OutputFile, checksum_file
 from muad_agent_core.tools import (
-    BusinessStatus,
-    ExecutionOutcome,
-    FailureControl,
     ToolCall,
     ToolCapability,
     ToolDefinition,
@@ -37,6 +34,7 @@ from muad_agent_core.tools import (
     static_write_targets,
 )
 from muad_agent_core.tools.attachments import TextCursor, decode_cursor, encode_cursor, read_text_segment
+from muad_agent_core.tools.outcome import unconfirmed_delivery_outcome
 from muad_agent_tools.ports import DeliveryOutcome, DeliveryReceipt
 from muad_artifact_store import NfsArtifactStore
 from muad_common import process_settings
@@ -129,13 +127,6 @@ DELIVERY_RESULT_DELIVERED = "已交付产物 {artifact_id} 到当前会话（{fi
 DELIVERY_RESULT_DEGRADED = "已发送取件链接（当前渠道不支持直发文件）：{url}"
 DELIVERY_RESULT_FAILED = "交付失败（{reason}）：产物已保留（id={artifact_id}），可重试"
 DELIVERY_RESULT_UNCONFIRMED = "暂无法确认产物是否送达（id={artifact_id}），请勿重复发送"
-
-def _unconfirmed_delivery_outcome() -> ExecutionOutcome:
-    return ExecutionOutcome(
-        business_status=BusinessStatus.NOT_APPLICABLE,
-        control=FailureControl(sent=True, outcome_known=False),
-    )
-
 
 def _artifact_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
     artifact_id = arguments.get("artifact_id")
@@ -1094,7 +1085,7 @@ class AttachmentToolSet:
     @staticmethod
     def _delivery_tool_result(receipt: DeliveryReceipt) -> ToolResult:
         if receipt.outcome is DeliveryOutcome.UNCONFIRMED:
-            return ToolResult(receipt.text, outcome=_unconfirmed_delivery_outcome())
+            return ToolResult(receipt.text, outcome=unconfirmed_delivery_outcome())
         return ToolResult(receipt.text)
 
     async def _publish_to_conversation(

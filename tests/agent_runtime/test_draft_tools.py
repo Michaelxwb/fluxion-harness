@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from muad_agent_core.skill.draft_shell import DraftShellChange, DraftShellError
+from muad_agent_core.skill.draft_shell import DraftShellArchive, DraftShellChange, DraftShellError
 from muad_agent_core.tools import ToolCall, ToolError
 from muad_agent_runtime.application.draft_tools import DRAFT_TOOL_NAMES, SkillDraftTools
 from muad_agent_runtime.application.skill_draft_client import ConsoleSkillDraftClient
@@ -494,3 +494,28 @@ async def test_import_without_reader_is_an_explicit_error() -> None:
         )
     )
     assert payload["error"]["code"] == "COMMON_INTERNAL_ERROR"
+
+
+class _ArchiveClient(_FakeClient):
+    async def metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("metadata", args, kwargs))
+        return {"id": "draft-1", "key": "demo"}
+
+    async def review_archive(self, *args: Any, **kwargs: Any) -> DraftShellArchive:
+        self.calls.append(("review_archive", args, kwargs))
+        return DraftShellArchive(
+            draft_id="draft-1", revision=4, zip_bytes=b"zip", agent_id="agent-1"
+        )
+
+
+async def test_review_archive_by_id_resolves_key_through_metadata() -> None:
+    client = _ArchiveClient()
+    tools = SkillDraftTools(client, _Context())
+
+    archive = await tools.review_archive_by_id("draft-1")
+
+    assert archive.zip_bytes == b"zip"
+    assert client.calls[0][0] == "metadata"
+    assert client.calls[0][1] == ("draft-1",)
+    assert client.calls[1][0] == "review_archive"
+    assert client.calls[1][1] == ("demo",)

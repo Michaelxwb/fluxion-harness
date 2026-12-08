@@ -395,6 +395,14 @@ def not_applicable_outcome(*, transport_status: str = "OK") -> ExecutionOutcome:
     )
 
 
+def unconfirmed_delivery_outcome() -> ExecutionOutcome:
+    """交付结果未知：产物已写出，但不能声称已送达。"""
+    return ExecutionOutcome(
+        business_status=BusinessStatus.NOT_APPLICABLE,
+        control=FailureControl(sent=True, outcome_known=False),
+    )
+
+
 def shell_outcome(
     *,
     stdout: str = "",

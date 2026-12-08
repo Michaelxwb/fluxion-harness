@@ -147,6 +147,23 @@ class SkillDraftTools:
             agent_id=str(self._context.agent_id),
         )
 
+    async def review_archive_by_id(self, draft_id: str) -> DraftShellArchive:
+        """Console 只有 by-key review-archive；先按受信身份取 key，再走同一取件口径。"""
+        tenant_id, owner_user_id = self._identity
+        metadata = await self._client.metadata(
+            draft_id,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            agent_id=str(self._context.agent_id),
+        )
+        key = metadata.get("key")
+        if not isinstance(key, str) or not key.strip():
+            raise DraftShellError(
+                "COMMON_VALIDATION_ERROR",
+                f"draft {draft_id} has no key",
+            )
+        return await self.review_archive(key)
+
     def definitions(self) -> tuple[ToolDefinition, ...]:
         """单一入口：模型用 action 选择操作，不再暴露 8 个独立工具。"""
         return (

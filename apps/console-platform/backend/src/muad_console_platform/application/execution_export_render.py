@@ -473,22 +473,45 @@ def render_report(
     fitted = fit_report(report, max_bytes, max_events=max_events)
     timeline = _list(fitted.get("timeline"))
     truncation = _mapping(fitted.get("truncation"))
-    reported_total = truncation.get("total_events")
+    kind = str(_mapping(fitted.get("execution")).get("kind") or "").upper()
+    omitted_key = "omitted_task_events" if kind == "TASK" else "omitted_events"
+    total_key = "total_task_events" if kind == "TASK" else "total_events"
+    raw_omitted = truncation.get(omitted_key)
+    omitted = (
+        int(raw_omitted)
+        if isinstance(raw_omitted, int) and not isinstance(raw_omitted, bool)
+        else 0
+    )
+    reported_total = truncation.get(total_key)
     total_events = (
         int(reported_total)
         if isinstance(reported_total, int) and not isinstance(reported_total, bool)
-        else len(timeline) + int(truncation.get("omitted_events") or 0)
+        else len(timeline) + omitted
     )
-    omitted_events = max(0, total_events - len(timeline))
-    flags = {
-        "truncated": bool(truncation.get("truncated")),
-        "complete": bool(_mapping(fitted.get("data_quality")).get("complete")),
-        "event_count": len(timeline),
-        "omitted_events": omitted_events,
-        "total_events": total_events,
-    }
+    event_count = len(timeline)
+    omitted_events = max(0, total_events - event_count)
+    truncated = bool(truncation.get("truncated"))
+    complete = bool(_mapping(fitted.get("data_quality")).get("complete"))
     if store_format.upper() == "JSON":
-        return RenderedExport(render_json(fitted), "application/json", "json", **flags)
+        return RenderedExport(
+            render_json(fitted),
+            "application/json",
+            "json",
+            truncated=truncated,
+            complete=complete,
+            event_count=event_count,
+            omitted_events=omitted_events,
+            total_events=total_events,
+        )
     if store_format.upper() == "ZIP":
-        return RenderedExport(render_zip(fitted), "application/zip", "zip", **flags)
+        return RenderedExport(
+            render_zip(fitted),
+            "application/zip",
+            "zip",
+            truncated=truncated,
+            complete=complete,
+            event_count=event_count,
+            omitted_events=omitted_events,
+            total_events=total_events,
+        )
     raise ValueError(f"unsupported execution export format: {store_format}")

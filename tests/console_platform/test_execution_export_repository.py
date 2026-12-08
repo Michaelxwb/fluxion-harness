@@ -12,6 +12,10 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from muad_console_platform.application.execution_diagnosis import build_diagnosis
+from muad_console_platform.application.execution_export_render import render_report
+from muad_console_platform.application.execution_export_settings import ExecutionExportSettings
+from muad_console_platform.application.execution_export_view import build_report
 from muad_console_platform.infrastructure.repositories.execution_export_repository import (
     ExecutionExportRepository,
     ExportSection,
@@ -215,3 +219,47 @@ async def test_e04_optional_section_failure_is_visible_not_silent(
     assert bundle.sections["runtime.canonical_event"].status == "ok"
     assert bundle.record["id"] == str(seed.run_id) or bundle.record["id"] == seed.run_id
     assert any(item["section"] == "runtime.run_continuation" for item in bundle.warnings)
+
+
+@pytest.mark.asyncio
+async def test_task_bundle_truncation_reports_actual_omitted_and_total(
+    tenant: TenantContext,
+) -> None:
+    seed = await _run(tenant, status="FAILED", error_code="TASK_NO_PROGRESS")
+    async with repo_session()() as seed_session:
+        async with seed_session.begin():
+            task_id = await _seed_task(seed_session, tenant, seed, status="FAILED")
+            await seed_session.execute(
+                sa.text("UPDATE task.task_execution SET source_run_id = NULL WHERE id = :id"),
+                {"id": task_id},
+            )
+            for seq in range(1, 6):
+                await seed_task_event(
+                    seed_session,
+                    tenant,
+                    task_id=task_id,
+                    seq=seq,
+                    event_type="TOOL_CALL",
+                )
+
+    settings = ExecutionExportSettings(max_task_events=2, max_task_children=2)
+    async with repo_session()() as session:
+        bundle = await ExecutionExportRepository(session, settings).task_bundle(
+            tenant.tenant_id, task_id
+        )
+
+    assert bundle is not None
+    assert bundle.truncation["truncated"] is True
+    assert bundle.truncation["omitted_task_events"] == 3
+    assert bundle.truncation["total_task_events"] == 5
+    rendered = render_report(
+        build_report(bundle, build_diagnosis(bundle)),
+        "zip",
+        max_bytes=20 * 1024 * 1024,
+        max_events=10_000,
+    )
+    assert rendered.truncated is True
+    assert rendered.complete is False
+    assert rendered.event_count == 2
+    assert rendered.omitted_events == 3
+    assert rendered.total_events == 5

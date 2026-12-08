@@ -5,7 +5,10 @@ import uuid
 
 import httpx
 import pytest
-from muad_agent_runtime.infrastructure.console_client import ConsoleExecutionExportClient
+from muad_agent_runtime.infrastructure.console_client import (
+    EXPORT_TIMEOUT_SEC,
+    ConsoleExecutionExportClient,
+)
 from muad_api import AppError
 
 
@@ -15,6 +18,7 @@ async def test_export_run_sends_identity_and_parses_headers() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
         captured["headers"] = dict(request.headers)
+        captured["timeout"] = request.extensions.get("timeout")
         return httpx.Response(
             200,
             content=b"zip-bytes",
@@ -53,6 +57,7 @@ async def test_export_run_sends_identity_and_parses_headers() -> None:
     assert headers["x-locale"] == "zh-CN"
     assert headers["x-trace-id"] == "trace"
     assert "format=zip" in str(captured["url"])
+    assert captured["timeout"]["read"] == EXPORT_TIMEOUT_SEC
 
 
 async def test_export_task_uses_task_path() -> None:

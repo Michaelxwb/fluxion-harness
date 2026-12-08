@@ -73,6 +73,10 @@ from muad_agent_core.tools.result_budget import (
     derive_tool_result_budget,
     select_round_persists,
 )
+from muad_agent_tools.runtime.exports import (
+    register_execution_export_tool,
+    register_skill_package_export_tool,
+)
 from muad_api import AppError
 from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
@@ -154,6 +158,14 @@ from .draft_authorization import DraftActionAuthorization, draft_action_hint
 from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
+from .export_ports import (
+    RuntimeArtifactWritePort,
+    RuntimeConsoleExportPort,
+    RuntimeDeliveryPort,
+    RuntimeDraftPort,
+    RuntimeExecutionLookupPort,
+    RuntimeSkillCatalogPort,
+)
 from .human_question import HumanQuestion
 from .mcp_runtime_adapter import (
     McpRuntimeAdapter,
@@ -2374,28 +2386,8 @@ def _register_export_tools(
     context = request.run_context
     if context is None or context.delivery_route is None:
         return
-    from muad_agent_tools.runtime.exports import (
-        register_execution_export_tool,
-        register_skill_package_export_tool,
-    )
-
-    from .export_ports import (
-        RuntimeArtifactWritePort,
-        RuntimeConsoleExportPort,
-        RuntimeDeliveryPort,
-        RuntimeDraftPort,
-        RuntimeExecutionLookupPort,
-        RuntimeSkillCatalogPort,
-    )
-
     artifact_writer = RuntimeArtifactWritePort(writer)
     delivery = RuntimeDeliveryPort(attachments)
-    draft_context = bindings.draft_context or DraftShellContext(
-        tenant_id=context.tenant_id,
-        owner_user_id=str(context.user_id),
-        agent_id=str(request.agent.id),
-        run_id=str(context.run_id),
-    )
     register_skill_package_export_tool(
         registry,
         tenant_id=context.tenant_id,
@@ -2403,11 +2395,7 @@ def _register_export_tools(
             skills=request.skills,
             artifact_root=process_settings().artifact_root,
         ),
-        drafts=RuntimeDraftPort(
-            draft_shell=bindings.draft,
-            draft_tools=bindings.draft_tools,
-            context=draft_context,
-        ),
+        drafts=RuntimeDraftPort(draft_tools=bindings.draft_tools),
         writer=artifact_writer,
         delivery=delivery,
     )
@@ -2424,6 +2412,7 @@ def _register_export_tools(
         lookup=RuntimeExecutionLookupPort(get_session_factory),
         writer=artifact_writer,
         delivery=delivery,
+        trace_id=current_trace_id() or "",
     )
 
 
@@ -2500,12 +2489,12 @@ def build_registry(
     )
     artifacts = _register_run_artifacts(registry, request, delivery_client)
     if artifacts is not None:
-        attachments, artifact_writer = artifacts
+        attachments, output_writer = artifacts
         _register_export_tools(
             registry,
             request,
             attachments,
-            artifact_writer,
+            output_writer,
             export_client,
             bindings,
         )

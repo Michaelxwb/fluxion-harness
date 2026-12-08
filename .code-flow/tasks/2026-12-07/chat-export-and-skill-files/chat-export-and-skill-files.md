@@ -198,7 +198,7 @@
 [
   {
     "id": "execution-export-tool",
-    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_tools.py", "tests/agent_runtime/test_export_ports.py", "tests/skills/test_execution_export_skill.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_tools.py", "tests/agent_runtime/test_export_ports.py", "tests/skills/test_execution_export_skill.py", "tests/architecture/test_capacity_webchat_worker_console_metrics.py"],
     "timeout": 300,
     "parallel": true
   }
@@ -366,3 +366,66 @@
   - skill-file-separation PASS exit=0
 - 2026-12-08T03:10:10.556Z PASS commands=1/1 executed=1 deduped=0 elapsed=10527ms tests=7e24bc183c03 head=8ec0d248bf37 dirty=1
   - skill-file-separation PASS exit=0
+
+## TASK-007: Claude review 收口（P0/P1/P2）
+
+- **Status**: done
+- **Depends**: TASK-003, TASK-004, TASK-005
+- **Source**: 本次 Claude 深度 review 的已确认问题；对齐结论见对话
+- **Scenarios**: S-01, S-02, S-04, B-01, B-02
+- **Spec-Refs**: arch/harness-arch, artifact/harness-skill, im/harness-im, api/harness-api, snapshot/harness-snapshot
+- **Paths**: packages/agent-tools/src/muad_agent_tools/ports.py, packages/agent-tools/src/muad_agent_tools/runtime/exports.py, apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/console_client.py, apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/execution_export_repository.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_service.py, apps/console-platform/backend/src/muad_console_platform/api/execution_export.py, tests/agent_runtime/test_export_tools.py, tests/agent_runtime/test_export_skill_package.py, tests/agent_runtime/test_export_ports.py, tests/agent_runtime/test_console_export_client.py, tests/agent_runtime/test_draft_tools.py, tests/agent_runtime/test_output_artifacts.py, tests/console_internal/test_internal_execution_export.py, tests/console_platform/test_execution_export_api.py, tests/console_platform/test_execution_export_render.py, tests/console_platform/test_execution_export_business_fields.py, tests/console_platform/test_execution_export_repository.py, tests/skills/test_execution_export_skill.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "review-remediation",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_tools.py", "tests/agent_runtime/test_export_skill_package.py", "tests/agent_runtime/test_export_ports.py", "tests/agent_runtime/test_console_export_client.py", "tests/agent_runtime/test_draft_tools.py", "tests/agent_runtime/test_output_artifacts.py", "tests/console_internal/test_internal_execution_export.py", "tests/console_platform/test_execution_export_api.py", "tests/console_platform/test_execution_export_render.py", "tests/console_platform/test_execution_export_business_fields.py", "tests/console_platform/test_execution_export_repository.py", "tests/skills/test_execution_export_skill.py", "tests/architecture/test_capacity_webchat_worker_console_metrics.py"],
+    "timeout": 300,
+    "parallel": false
+  },
+  {
+    "id": "typecheck",
+    "argv": ["uv", "run", "mypy", "apps", "packages"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+收口 Claude review 确认的问题：mypy strict；draft_id 路径；导出 60s 请求级 timeout；先查 artifact manifest、命中不重渲染；TASK 截断计数；count 降级可见；trace_id；去重锁/死 checksum/死 port 方法；参数契约与 source 命名空间。
+
+### Checklist
+
+- [x] mypy `apps packages` 0 error
+- [x] `draft_id` 走 `metadata(draft_id) -> review_archive(key)`，不再调用不存在的 `DraftShellRunner.fetch_archive`
+- [x] 导出请求级 60s timeout，仍使用 control 池
+- [x] 先按逻辑路径 + source 查 artifact；命中直接返回 manifest，不调用 Console、不重渲染
+- [x] TASK 截断先算 omitted 再截断；TASK event/children 计数与 report/header 一致
+- [x] `_count` 失败 warning + metric，不静默
+- [x] 导出传 `current_trace_id()`
+- [x] 删除 singleflight 锁、死 checksum、port 死方法；参数契约一致；source 隔离
+- [x] 补 draft_id、不同 checksum、TASK 截断用例；Fake 与生产同形
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-08T06:06:07.461Z] started tests=c94a23040db7
+
+### Verification
+
+- 2026-12-08T06:30:03.759Z PASS commands=2/2 executed=2 deduped=0 elapsed=44402ms tests=7a717380ba48 head=f23ba73d7a39 dirty=1 tests-changed
+  - review-remediation PASS exit=0
+  - typecheck PASS exit=0

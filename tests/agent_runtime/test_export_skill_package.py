@@ -9,6 +9,7 @@ from muad_agent_tools.ports import (
     DeliveryReceipt,
     DraftArchive,
     PackageArchive,
+    RegisteredArtifact,
 )
 from muad_agent_tools.runtime.exports import (
     EXPORT_SKILL_PACKAGE_TOOL,
@@ -43,23 +44,31 @@ class FakeDrafts:
 
 class FakeWriter:
     def __init__(self, *, existing: UUID | None = None) -> None:
-        self.existing = existing
+        self.existing_id = existing
         self.saved: list[dict[str, object]] = []
 
-    async def find_registered(self, *, relative_path: str, checksum: str) -> UUID | None:
-        return self.existing
-
-    async def save(self, data: bytes, **kwargs: object) -> ArtifactRef:
-        self.saved.append({"data": data, **kwargs})
-        return ArtifactRef(
-            artifact_id=str(UUID(int=9)),
-            media_type=str(kwargs["media_type"]),
-            filename=str(kwargs["filename"]),
-            checksum="sha256:" + "b" * 64,
-            size=len(data),
+    async def find(
+        self, *, relative_path: str, source: str
+    ) -> RegisteredArtifact | None:
+        if self.existing_id is None:
+            return None
+        return RegisteredArtifact(
+            ref=ArtifactRef(
+                artifact_id=str(self.existing_id),
+                media_type="application/zip",
+                filename="demo-1.0.0.zip",
+                checksum="sha256:" + "b" * 64,
+                size=4100,
+            ),
+            metadata={
+                "relative_path": relative_path,
+                "source": source,
+                "skill_key": "demo",
+                "version": "1.0.0",
+            },
         )
 
-    async def find_or_create(
+    async def save(
         self,
         data: bytes,
         *,
@@ -67,33 +76,25 @@ class FakeWriter:
         media_type: str,
         kind: str,
         metadata: object,
-        relative_path: str,
-        checksum: str,
-    ) -> tuple[ArtifactRef, bool]:
-        existing = await self.find_registered(
-            relative_path=relative_path,
-            checksum=checksum,
+    ) -> RegisteredArtifact:
+        self.saved.append(
+            {
+                "data": data,
+                "filename": filename,
+                "media_type": media_type,
+                "kind": kind,
+                "metadata": metadata,
+            }
         )
-        if existing is not None:
-            return (
-                ArtifactRef(
-                    artifact_id=str(existing),
-                    media_type=media_type,
-                    filename=filename,
-                    checksum=checksum,
-                    size=len(data),
-                ),
-                True,
-            )
-        return (
-            await self.save(
-                data,
-                filename=filename,
+        return RegisteredArtifact(
+            ref=ArtifactRef(
+                artifact_id=str(UUID(int=9)),
                 media_type=media_type,
-                kind=kind,
-                metadata=metadata,
+                filename=filename,
+                checksum="sha256:" + "b" * 64,
+                size=len(data),
             ),
-            False,
+            metadata=dict(metadata),  # type: ignore[arg-type]
         )
 
 
@@ -146,6 +147,16 @@ async def test_skill_package_exports_raw_zip_and_safe_filename() -> None:
     assert writer.saved[0]["filename"] == "demo-.._1.0.zip"
     assert delivery.artifacts[0].artifact_id == str(UUID(int=9))
     assert '"source": "skill"' in result.content
+
+
+@pytest.mark.asyncio
+async def test_unknown_arguments_are_rejected() -> None:
+    tool = _toolset(catalog=FakeCatalog(PackageArchive(content=b"zip", checksum="sha256:x")))
+
+    with pytest.raises(ToolError) as caught:
+        await tool.call({"source": "skill", "skill_key": "demo", "format": "json"}, call=_call())
+
+    assert caught.value.code == "COMMON_VALIDATION_ERROR"
 
 
 @pytest.mark.asyncio

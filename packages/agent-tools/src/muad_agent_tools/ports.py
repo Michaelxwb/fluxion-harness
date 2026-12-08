@@ -103,7 +103,17 @@ class ExecutionLookupPort(Protocol):
     ) -> UUID | None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class RegisteredArtifact:
+    ref: ArtifactRef
+    metadata: Mapping[str, object]
+
+
 class ArtifactWritePort(Protocol):
+    async def find(
+        self, *, relative_path: str, source: str
+    ) -> RegisteredArtifact | None: ...
+
     async def save(
         self,
         data: bytes,
@@ -111,22 +121,8 @@ class ArtifactWritePort(Protocol):
         filename: str,
         media_type: str,
         kind: str,
-        metadata: Mapping[str, object] | None = None,
-    ) -> ArtifactRef: ...
-
-    async def find_registered(self, *, relative_path: str, checksum: str) -> UUID | None: ...
-
-    async def find_or_create(
-        self,
-        data: bytes,
-        *,
-        filename: str,
-        media_type: str,
-        kind: str,
         metadata: Mapping[str, object],
-        relative_path: str,
-        checksum: str,
-    ) -> tuple[ArtifactRef, bool]: ...
+    ) -> RegisteredArtifact: ...
 
 
 class DeliveryPort(Protocol):
@@ -158,6 +154,7 @@ __all__ = [
     "ExecutionLookupPort",
     "PackageArchive",
     "PortError",
+    "RegisteredArtifact",
     "SkillCatalogPort",
     "TerminalRunOutcome",
 ]

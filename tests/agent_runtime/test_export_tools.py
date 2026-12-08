@@ -10,6 +10,7 @@ from muad_agent_tools.ports import (
     ConsoleExportResult,
     DeliveryOutcome,
     DeliveryReceipt,
+    RegisteredArtifact,
 )
 from muad_agent_tools.runtime.exports import (
     EXECUTION_EXPORT_SKILL_KEY,
@@ -65,25 +66,37 @@ class FakeLookup:
 
 class FakeWriter:
     def __init__(self, *, existing: UUID | None = None) -> None:
-        self.existing = existing
+        self.existing_id = existing
         self.saved: list[dict[str, object]] = []
         self.find_calls: list[dict[str, object]] = []
 
-    async def find_registered(self, *, relative_path: str, checksum: str) -> UUID | None:
-        self.find_calls.append({"relative_path": relative_path, "checksum": checksum})
-        return self.existing
-
-    async def save(self, data: bytes, **kwargs: object) -> ArtifactRef:
-        self.saved.append({"data": data, **kwargs})
-        return ArtifactRef(
-            artifact_id=str(UUID(int=7)),
-            media_type=str(kwargs["media_type"]),
-            filename=str(kwargs["filename"]),
-            checksum="sha256:" + "a" * 64,
-            size=len(data),
+    async def find(
+        self, *, relative_path: str, source: str
+    ) -> RegisteredArtifact | None:
+        self.find_calls.append({"relative_path": relative_path, "source": source})
+        if self.existing_id is None:
+            return None
+        return RegisteredArtifact(
+            ref=ArtifactRef(
+                artifact_id=str(self.existing_id),
+                media_type="application/zip",
+                filename="run-existing.zip",
+                checksum="sha256:" + "a" * 64,
+                size=6800,
+            ),
+            metadata={
+                "relative_path": relative_path,
+                "source": source,
+                "format": "zip",
+                "truncated": True,
+                "complete": False,
+                "event_count": 9,
+                "omitted_events": 25,
+                "total_events": 34,
+            },
         )
 
-    async def find_or_create(
+    async def save(
         self,
         data: bytes,
         *,
@@ -91,33 +104,25 @@ class FakeWriter:
         media_type: str,
         kind: str,
         metadata: object,
-        relative_path: str,
-        checksum: str,
-    ) -> tuple[ArtifactRef, bool]:
-        existing = await self.find_registered(
-            relative_path=relative_path,
-            checksum=checksum,
+    ) -> RegisteredArtifact:
+        self.saved.append(
+            {
+                "data": data,
+                "filename": filename,
+                "media_type": media_type,
+                "kind": kind,
+                "metadata": metadata,
+            }
         )
-        if existing is not None:
-            return (
-                ArtifactRef(
-                    artifact_id=str(existing),
-                    media_type=media_type,
-                    filename=filename,
-                    checksum=checksum,
-                    size=len(data),
-                ),
-                True,
-            )
-        return (
-            await self.save(
-                data,
-                filename=filename,
+        return RegisteredArtifact(
+            ref=ArtifactRef(
+                artifact_id=str(UUID(int=7)),
                 media_type=media_type,
-                kind=kind,
-                metadata=metadata,
+                filename=filename,
+                checksum="sha256:" + "a" * 64,
+                size=len(data),
             ),
-            False,
+            metadata=dict(metadata),  # type: ignore[arg-type]
         )
 
 
@@ -142,6 +147,7 @@ def _toolset(
     lookup: FakeLookup | None = None,
     writer: FakeWriter | None = None,
     delivery: FakeDelivery | None = None,
+    trace_id: str = "",
 ) -> ExecutionExportTool:
     return ExecutionExportTool(
         tenant_id="tenant",
@@ -152,7 +158,18 @@ def _toolset(
         lookup=lookup or FakeLookup(UUID(int=3)),  # type: ignore[arg-type]
         writer=writer or FakeWriter(),  # type: ignore[arg-type]
         delivery=delivery or FakeDelivery(),  # type: ignore[arg-type]
+        trace_id=trace_id,
     )
+
+
+@pytest.mark.asyncio
+async def test_trace_id_is_forwarded_to_console() -> None:
+    console = FakeConsole()
+    tool = _toolset(console=console, trace_id="trace-1")
+
+    await tool.call({"kind": "run", "execution_id": str(UUID(int=6))}, call=_call())
+
+    assert console.run_calls[0]["trace_id"] == "trace-1"
 
 
 @pytest.mark.asyncio
@@ -171,6 +188,19 @@ async def test_default_run_exports_and_delivers_one_artifact() -> None:
     assert '"complete": false' in result.content
     assert '"omitted_events": 25' in result.content
     assert '"total_events": 34' in result.content
+
+
+@pytest.mark.asyncio
+async def test_run_outcome_with_explicit_id_is_rejected() -> None:
+    tool = _toolset()
+
+    with pytest.raises(ToolError) as caught:
+        await tool.call(
+            {"kind": "run", "execution_id": str(uuid.uuid4()), "outcome": "failed"},
+            call=_call(),
+        )
+
+    assert caught.value.code == "COMMON_VALIDATION_ERROR"
 
 
 @pytest.mark.asyncio
@@ -216,15 +246,20 @@ async def test_explicit_run_id_skips_lookup() -> None:
 
 
 @pytest.mark.asyncio
-async def test_same_run_checksum_reuses_artifact() -> None:
+async def test_existing_logical_path_reuses_artifact_without_console_export() -> None:
+    console = FakeConsole()
     writer, delivery = FakeWriter(existing=UUID(int=5)), FakeDelivery()
-    tool = _toolset(writer=writer, delivery=delivery)
+    tool = _toolset(console=console, writer=writer, delivery=delivery)
 
     result = await tool.call({"kind": "run", "execution_id": str(UUID(int=6))}, call=_call())
 
+    assert console.run_calls == []
+    assert writer.find_calls[0]["source"] == "execution-export"
     assert writer.saved == []
     assert delivery.artifacts[0].artifact_id == str(UUID(int=5))
     assert '"deduplicated": true' in result.content
+    assert '"omitted_events": 25' in result.content
+    assert '"total_events": 34' in result.content
 
 
 @pytest.mark.asyncio

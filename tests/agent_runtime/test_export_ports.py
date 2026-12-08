@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import uuid
 from types import SimpleNamespace
 from uuid import uuid4
@@ -12,7 +11,6 @@ from muad_agent_runtime.application.export_ports import (
     RuntimeDraftPort,
     RuntimeSkillCatalogPort,
 )
-from muad_agent_runtime.application.skill_tools import DraftShellContext
 from muad_agent_tools.ports import PortError
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import ResolvedSkill, SkillSource
@@ -21,65 +19,42 @@ from muad_contracts import ResolvedSkill, SkillSource
 class _FakeWriter:
     def __init__(self) -> None:
         self.saved: list[dict[str, object]] = []
+        self.found: SimpleNamespace | None = None
 
     async def save(self, data: bytes, **kwargs: object) -> SimpleNamespace:
+        metadata = kwargs.get("metadata") or {}
+        source = metadata.get("source", "agent") if isinstance(metadata, dict) else "agent"
         self.saved.append({"data": data, **kwargs})
         return SimpleNamespace(
             id=uuid.uuid4(),
             media_type=str(kwargs["media_type"]),
-            metadata_json={"filename": kwargs["filename"]},
+            metadata_json={"filename": kwargs["filename"], "source": source},
             checksum="sha256:" + "a" * 64,
             size=len(data),
         )
 
-    async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
-        return uuid.UUID(int=1)
-
-    async def find_artifact(self, *, relative_path: str) -> None:
-        return None
-
-
-class _RacyWriter:
-    def __init__(self) -> None:
-        self.saved: list[dict[str, object]] = []
-        self.existing: uuid.UUID | None = None
-        self.row: SimpleNamespace | None = None
-
-    async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
-        await asyncio.sleep(0)
-        return self.existing
-
-    async def find_artifact(self, *, relative_path: str) -> SimpleNamespace | None:
-        await asyncio.sleep(0)
-        return self.row
-
-    async def save(self, data: bytes, **kwargs: object) -> SimpleNamespace:
-        await asyncio.sleep(0)
-        row = SimpleNamespace(
-            id=uuid.uuid4(),
-            media_type=str(kwargs["media_type"]),
-            metadata_json={"filename": kwargs["filename"]},
-            checksum="sha256:" + "a" * 64,
-            size=len(data),
-        )
-        self.saved.append({"data": data, **kwargs})
-        self.existing = row.id
-        self.row = row
-        return row
-
-
-class _FakeDraftShell:
-    async def fetch_archive(self, request: object) -> DraftShellArchive:
-        return DraftShellArchive(
-            draft_id="draft-1",
-            revision=3,
-            zip_bytes=b"draft-zip",
-            agent_id="agent-1",
-        )
+    async def find_artifact(
+        self, *, relative_path: str, source: str
+    ) -> SimpleNamespace | None:
+        return self.found
 
 
 class _FakeDraftTools:
+    def __init__(self) -> None:
+        self.by_id: list[str] = []
+        self.by_key: list[str] = []
+
+    async def review_archive_by_id(self, draft_id: str) -> DraftShellArchive:
+        self.by_id.append(draft_id)
+        return DraftShellArchive(
+            draft_id=draft_id,
+            revision=3,
+            zip_bytes=b"draft-id-zip",
+            agent_id="agent-1",
+        )
+
     async def review_archive(self, key: str) -> DraftShellArchive:
+        self.by_key.append(key)
         return DraftShellArchive(
             draft_id="draft-key",
             revision=4,
@@ -93,7 +68,7 @@ async def test_artifact_write_port_maps_writer_result() -> None:
     writer = _FakeWriter()
     port = RuntimeArtifactWritePort(writer)  # type: ignore[arg-type]
 
-    ref = await port.save(
+    record = await port.save(
         b"payload",
         filename="run.zip",
         media_type="application/zip",
@@ -101,44 +76,33 @@ async def test_artifact_write_port_maps_writer_result() -> None:
         metadata={"source": "execution-export"},
     )
 
-    assert ref.media_type == "application/zip"
-    assert ref.filename == "run.zip"
-    assert ref.size == 7
+    assert record.ref.media_type == "application/zip"
+    assert record.ref.filename == "run.zip"
+    assert record.ref.size == 7
+    assert record.metadata["source"] == "execution-export"
     assert writer.saved[0]["data"] == b"payload"
 
 
 @pytest.mark.asyncio
-async def test_artifact_write_port_delegates_find_registered() -> None:
-    port = RuntimeArtifactWritePort(_FakeWriter())  # type: ignore[arg-type]
-
-    found = await port.find_registered(relative_path="exports/run.zip", checksum="sha256:x")
-
-    assert found == uuid.UUID(int=1)
-
-
-@pytest.mark.asyncio
-async def test_artifact_find_or_create_is_singleflight() -> None:
-    writer = _RacyWriter()
-    port = RuntimeArtifactWritePort(writer)  # type: ignore[arg-type]
-    call = dict(
-        filename="run.zip",
+async def test_artifact_write_port_finds_artifact() -> None:
+    writer = _FakeWriter()
+    writer.found = SimpleNamespace(
+        id=uuid.UUID(int=1),
         media_type="application/zip",
-        kind="DOCUMENT",
-        metadata={"source": "execution-export"},
-        relative_path="exports/run.zip",
-        checksum="sha256:" + "b" * 64,
+        metadata_json={"filename": "run.zip", "source": "execution-export"},
+        checksum="sha256:" + "a" * 64,
+        size=6800,
+    )
+    port = RuntimeArtifactWritePort(writer)  # type: ignore[arg-type]
+
+    record = await port.find(
+        relative_path="exports/run/run.zip", source="execution-export"
     )
 
-    # Two renders of the same export can embed different generated_at/timestamps,
-    # so the logical path (not the content checksum) must be the dedupe key.
-    results = await asyncio.gather(
-        port.find_or_create(b"payload", **{**call, "checksum": "sha256:first"}),  # type: ignore[arg-type]
-        port.find_or_create(b"payload", **{**call, "checksum": "sha256:second"}),  # type: ignore[arg-type]
-    )
-
-    assert len(writer.saved) == 1
-    assert sorted(deduplicated for _, deduplicated in results) == [False, True]
-    assert len({artifact.artifact_id for artifact, _ in results}) == 1
+    assert record is not None
+    assert record.ref.artifact_id == str(uuid.UUID(int=1))
+    assert record.ref.filename == "run.zip"
+    assert record.metadata["source"] == "execution-export"
 
 
 @pytest.mark.asyncio
@@ -189,20 +153,13 @@ async def test_skill_catalog_port_rejects_checksum_mismatch(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_draft_port_supports_draft_id_and_key() -> None:
-    context = DraftShellContext(
-        tenant_id="tenant",
-        owner_user_id=str(uuid4()),
-        agent_id=str(uuid4()),
-        run_id=str(uuid4()),
-    )
-    port = RuntimeDraftPort(
-        draft_shell=_FakeDraftShell(),  # type: ignore[arg-type]
-        draft_tools=_FakeDraftTools(),  # type: ignore[arg-type]
-        context=context,
-    )
+    tools = _FakeDraftTools()
+    port = RuntimeDraftPort(draft_tools=tools)  # type: ignore[arg-type]
 
     by_id = await port.archive(draft_id="draft-1")
     by_key = await port.archive(key="demo")
 
-    assert by_id is not None and by_id.content == b"draft-zip" and by_id.revision == 3
+    assert by_id is not None and by_id.content == b"draft-id-zip" and by_id.revision == 3
     assert by_key is not None and by_key.content == b"key-zip" and by_key.revision == 4
+    assert tools.by_id == ["draft-1"]
+    assert tools.by_key == ["demo"]
