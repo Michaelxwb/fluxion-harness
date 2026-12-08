@@ -507,6 +507,34 @@ def test_tool_failure_reason_uses_the_configured_business_cause() -> None:
     assert "终止原因：TOOL_FAILURE" in technical
 
 
+def test_get_task_not_found_is_explained_as_user_scope() -> None:
+    record = ToolCallRecord(
+        tool_name="get_task",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="COMMON_NOT_FOUND",
+        retryable=False,
+        retry_disposition="BLOCK",
+        agent_disposition="CONTINUE",
+        evidence_preview="请求的资源不存在",
+    )
+    facts = _facts(
+        reason_status="TOOL_FAILURE",
+        error_code="RUN_TOOL_FAILURE_UNRESOLVED",
+        records=[record],
+    )
+
+    text = render_finalization(facts)
+    body, _, technical = text.partition("技术信息")
+
+    assert "当前用户的任务列表中没有这个任务" in body
+    assert "其他用户" in body
+    assert "按 ID 导出" in body
+    assert "目标不存在或当前不可见" not in body
+    assert "COMMON_NOT_FOUND" not in body
+    assert "错误码：COMMON_NOT_FOUND" in technical
+
+
 def test_contract_without_detail_does_not_guess_or_claim_untouched_schedules() -> None:
     facts = _contract_facts(reason=None, code="SCHEDULE_INVOCATION_CONTRACT_MISSING")
 

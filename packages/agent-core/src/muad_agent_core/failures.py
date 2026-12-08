@@ -63,7 +63,7 @@ def failure_hint(
     if special is not None:
         return _localize(special, resolved)
     hint = (
-        _common_hint(normalized)
+        _common_hint(normalized, tool)
         or _platform_hint(normalized)
         or _run_hint(normalized)
         or _execution_hint(normalized, tool)
@@ -93,7 +93,7 @@ def _localize(hint: _Hint, locale: str) -> FailureHint:
     )
 
 
-def _common_hint(code: str) -> _Hint | None:
+def _common_hint(code: str, tool: str | None = None) -> _Hint | None:
     if code in {"COMMON_VALIDATION_ERROR", "COMMON_BAD_REQUEST", "SCHEMA_INVALID"}:
         return _Hint("failure.COMMON_VALIDATION_ERROR", action_owner="USER")
     if code == "SKILL_RESOURCE_NOT_FOUND":
@@ -101,6 +101,8 @@ def _common_hint(code: str) -> _Hint | None:
     if code == "FORBIDDEN":
         return _Hint("failure.FORBIDDEN", action_owner="ADMIN")
     if code == "COMMON_NOT_FOUND":
+        if tool == "get_task":
+            return _Hint("failure.TASK_NOT_VISIBLE")
         return _Hint("failure.COMMON_NOT_FOUND")
     if code == "COMMON_CONFLICT":
         return _Hint("failure.COMMON_CONFLICT", action_owner="USER")

@@ -23,3 +23,4 @@ def test_execution_export_instructions_point_to_both_tools() -> None:
     assert "outcome=failed" in package.instructions
     assert "read_skill_resource" in package.instructions
     assert "Console" in package.instructions
+    assert "不要用 `get_task` 预检" in package.instructions

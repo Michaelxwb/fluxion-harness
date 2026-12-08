@@ -218,3 +218,17 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - 08:35:39 重新导出成功：artifact `5dbaa40b-f452-4d5e-9a58-ab54c5aa8e6e`，4,730 bytes，sha256 `0303bc45...`，`tasks.csv` 与 `report.json.tasks[0].events` 均为 3 条（seq 1/2/3），`summary.event_count=3`，`DELIVERED`。证明根任务事件去重与 TASK event_count 修复生效。
 - 08:36:05 在 `/new` 新会话再次导出失败：模型同一轮同时调用 `get_task` 与 `export_execution_record`；`get_task` 按当前用户范围查不到 Jahan02 的 Task，返回 `COMMON_NOT_FOUND`，被映射为 STOP，宿主按确定性失败跳过同轮 `export_execution_record`（`TOOL_NOT_EXECUTED`），Run 以 `RUN_TOOL_FAILURE_UNRESOLVED` 结束。
 - 结论：失败不在导出渲染/Console API；导出工具是 tenant 范围，本身可以导出 Jahan02 的 Task（08:35 已证明）。这是模型多做了 `get_task` 预检，而任务中心是当前用户范围。临时规避：明确要求“直接调用 export_execution_record，不要先查 get_task”。
+
+## 验收反馈修复：get_task 预检阻断导出与错误文案（2026-12-08）
+
+问题：用户已给出 Task 执行 ID 时，模型仍会先调 `get_task` 预检；任务中心只返回当前用户可见任务，跨用户 Task 返回 `COMMON_NOT_FOUND`，被映射为 STOP，宿主跳过同轮 `export_execution_record`，用户看到统一的“目标不存在或当前不可见”。
+
+修复：
+
+- `export_execution_record` 工具说明和 `skills/execution-export/SKILL.md` 明确：用户已给出 task execution ID 时直接导出，不要用 `get_task` 预检；导出按 tenant 解析。Skill 版本 1.0.1，zip 已重建。
+- `BackgroundTaskToolSet` 中只读 `get_task` 的 `COMMON_NOT_FOUND` 不再映射为外部动作/STOP；它是普通工具失败，允许同轮后续独立调用继续。
+- 失败文案新增 `get_task` 专用提示：`当前用户的任务列表中没有这个任务`，下一步说明任务中心只显示当前用户任务、其他用户的执行记录可按 ID 直接导出；其他工具的 `COMMON_NOT_FOUND` 仍保留统一的非枚举文案。
+- 回归测试：`test_get_task_not_found_does_not_hard_stop_the_run`、`test_get_task_not_found_is_explained_as_user_scope`、`test_get_task_not_found_explains_user_scope_instead_of_generic_absence`、导出工具描述与 Skill 文案断言。
+- 验证：相关 pytest 690 passed；mypy 3 个源文件 0 error；ruff clean。
+
+注意：Skill 文案更新需要重新导入 `execution-export` 1.0.1 并在 Console 重新绑定/审批；工具说明与 `get_task` 处置修改在服务重启后生效。

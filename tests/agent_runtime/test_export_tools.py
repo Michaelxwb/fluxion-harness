@@ -162,6 +162,11 @@ def _toolset(
     )
 
 
+def test_tool_description_does_not_ask_the_model_to_precheck_with_get_task() -> None:
+    description = _toolset().definition().description
+    assert "instead of pre-checking with get_task" in description
+
+
 @pytest.mark.asyncio
 async def test_trace_id_is_forwarded_to_console() -> None:
     console = FakeConsole()

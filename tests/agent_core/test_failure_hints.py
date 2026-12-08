@@ -57,6 +57,20 @@ def test_execution_environment_and_tool_codes() -> None:
     assert "工具" in mcp.title
 
 
+def test_get_task_not_found_explains_user_scope_instead_of_generic_absence() -> None:
+    zh = failure_hint("COMMON_NOT_FOUND", locale="zh-CN", tool="get_task")
+    en = failure_hint("COMMON_NOT_FOUND", locale="en-US", tool="get_task")
+    generic = failure_hint("COMMON_NOT_FOUND", locale="zh-CN", tool="execute")
+
+    assert zh.known and en.known and generic.known
+    assert "当前用户" in zh.title
+    assert "其他用户" in zh.next_step
+    assert "按 ID" in zh.next_step
+    assert "current user" in en.title
+    assert "another user" in en.next_step
+    assert zh.title != generic.title
+
+
 def test_run_and_task_codes_have_next_steps() -> None:
     budget = failure_hint("RUN_BUDGET_EXCEEDED", locale="zh-CN")
     deadline = failure_hint("RUN_DEADLINE_EXCEEDED", locale="en-US")

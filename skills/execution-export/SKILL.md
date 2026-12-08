@@ -13,7 +13,7 @@ description: "导出当前会话的 Run/Task 执行记录，或把平台 Skill �
 
 1. 调用 `export_execution_record`。
 2. Run 可省略 `execution_id`；用户说“失败的那次”时传 `outcome=failed`，说“刚才那次运行”时用默认 `any`。
-3. Task 必须让用户提供 task execution ID；用户不知道时先用 `list_tasks`/`get_task` 找到，不按 schedule 猜。
+3. Task 必须让用户提供 task execution ID；用户不知道时先用 `list_tasks`/`get_task` 找到，不按 schedule 猜。用户已经给出 ID 时直接调用 `export_execution_record`，不要用 `get_task` 预检——任务中心只显示当前用户的任务，导出按 tenant 解析。
 4. 不要发送 Console 链接；工具会把 zip/json 直接发到当前会话。
 5. 工具返回 `truncated=true` 或 `complete=false` 时如实说明不完整；返回 `delivery=UNCONFIRMED` 时提示用户先确认，不自动重试。
 

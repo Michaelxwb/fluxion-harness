@@ -522,8 +522,11 @@ class BackgroundTaskToolSet:
                     exc.code,
                     exc.public_message,
                     data,
+                    # A read-only lookup miss is a normal tool failure, not a reason to
+                    # hard-stop the run; only action-owning tools need an external owner.
                     needs_external_action=(
-                        hint.action_owner == "ADMIN" or (not data and exc.retryable is not True)
+                        call.name != GET_TASK_TOOL
+                        and (hint.action_owner == "ADMIN" or (not data and exc.retryable is not True))
                     ),
                     retryable=exc.retryable,
                     sent=exc.sent,

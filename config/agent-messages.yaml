@@ -264,6 +264,12 @@ messages:
   failure.COMMON_NOT_FOUND.next:
     zh-CN: "请确认目标后重试。"
     en-US: "Check the target, then retry."
+  failure.TASK_NOT_VISIBLE.title:
+    zh-CN: "当前用户的任务列表中没有这个任务。"
+    en-US: "This task is not in the current user's task list."
+  failure.TASK_NOT_VISIBLE.next:
+    zh-CN: "任务中心只显示当前用户的任务；如果是其他用户的任务执行 ID，可以直接按 ID 导出执行记录，不需要先查询。"
+    en-US: "The task center only shows the current user's tasks; if this is another user's task execution ID, export the execution record directly by ID instead of looking it up here."
   failure.COMMON_CONFLICT.title:
     zh-CN: "目标状态已经变化。"
     en-US: "The target state has changed."
