@@ -12,6 +12,7 @@ members = [
     "fluxion-harness",
     "muad-agent-core",
     "muad-agent-runtime",
+    "muad-agent-tools",
     "muad-agent-worker",
     "muad-api",
     "muad-artifact-store",
@@ -649,6 +650,7 @@ dependencies = [
 dev = [
     { name = "muad-agent-core" },
     { name = "muad-agent-runtime" },
+    { name = "muad-agent-tools" },
     { name = "muad-agent-worker" },
     { name = "muad-api" },
     { name = "muad-artifact-store" },
@@ -681,6 +683,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "muad-agent-core", marker = "extra == 'dev'", editable = "packages/agent-core" },
     { name = "muad-agent-runtime", marker = "extra == 'dev'", editable = "apps/agent-runtime" },
+    { name = "muad-agent-tools", marker = "extra == 'dev'", editable = "packages/agent-tools" },
     { name = "muad-agent-worker", marker = "extra == 'dev'", editable = "apps/agent-worker" },
     { name = "muad-api", marker = "extra == 'dev'", editable = "packages/api-kit" },
     { name = "muad-artifact-store", marker = "extra == 'dev'", editable = "packages/artifact-store" },
@@ -1307,6 +1310,7 @@ dependencies = [
     { name = "asyncpg" },
     { name = "fastapi" },
     { name = "muad-agent-core" },
+    { name = "muad-agent-tools" },
     { name = "muad-api" },
     { name = "muad-artifact-store" },
     { name = "muad-common" },
@@ -1328,6 +1332,7 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.30,<1" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "muad-agent-core", editable = "packages/agent-core" },
+    { name = "muad-agent-tools", editable = "packages/agent-tools" },
     { name = "muad-api", editable = "packages/api-kit" },
     { name = "muad-artifact-store", editable = "packages/artifact-store" },
     { name = "muad-common", editable = "packages/common" },
@@ -1345,6 +1350,23 @@ requires-dist = [
 ]
 
 [[package]]
+name = "muad-agent-tools"
+version = "0.1.0"
+source = { editable = "packages/agent-tools" }
+dependencies = [
+    { name = "muad-agent-core" },
+    { name = "muad-contracts" },
+    { name = "muad-logging" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "muad-agent-core", editable = "packages/agent-core" },
+    { name = "muad-contracts", editable = "packages/contracts" },
+    { name = "muad-logging", editable = "packages/logging-kit" },
+]
+
+[[package]]
 name = "muad-agent-worker"
 version = "0.1.0"
 source = { editable = "apps/agent-worker" }
@@ -1354,6 +1376,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "muad-agent-core" },
+    { name = "muad-agent-tools" },
     { name = "muad-api" },
     { name = "muad-artifact-store" },
     { name = "muad-common" },
@@ -1372,6 +1395,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "muad-agent-core", editable = "packages/agent-core" },
+    { name = "muad-agent-tools", editable = "packages/agent-tools" },
     { name = "muad-api", editable = "packages/api-kit" },
     { name = "muad-artifact-store", editable = "packages/artifact-store" },
     { name = "muad-common", editable = "packages/common" },

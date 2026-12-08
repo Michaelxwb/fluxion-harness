@@ -1,0 +1,178 @@
+# 聊天导出与 Skill 文件分离 · 验收场景
+
+2026-12-07 · v0.1
+
+> 人工验收按本文件在真实构建产物、真实企微机器人和真实 Console 上执行；自动化测试在任务文档声明。场景只记录步骤与可观察结果，不替代单元/集成测试。
+
+## S-01 导出最近一次失败 Run（企微）
+
+- **前置**：admin 已导入 `execution-export`，`user_scope=SELECTED`，绑定到测试 Agent，并 grant 测试 platform-user；该用户已通过企微绑定该 Agent。
+- **步骤**：
+  1. 在企微触发一次会失败的 Run，等它进入终态。
+  2. 再发一条新消息：“把这之前那次失败的运行记录导给我”；Agent 应使用 `outcome=failed`（或显式 Run ID）。
+  3. 等 Agent 回复并检查企微文件消息。
+- **预期**：
+  - 只收到一个 zip 文件，文件名形如 `run-<id>-failed.zip`。
+  - 解压后包含 `report.json`、`report.md`、`events.csv`、`failures.csv` 等现有导出结构。
+  - Agent 的正文说明导出的是哪次 Run，并说明是否截断/完整。
+  - 没有 Console 链接，没有多个 zip。
+- **边界/owner**：产品 + 研发；企微真实客户端。
+
+## S-02 按 task execution ID 导出后台任务
+
+- **前置**：同 S-01；准备一个已完成的 Task execution ID。
+- **步骤**：
+  1. 在企微发送：“导出 task execution `<id>` 的执行记录”。
+  2. 检查文件。
+- **预期**：
+  - 收到一个任务记录 zip，文件名形如 `task-<id>-succeeded.zip`（或失败结论）。
+  - 报告里的 `execution.kind=TASK`，任务时间线、attempt、子任务与来源 Run 上下文可见。
+  - 不要求用户提供 Tenant/User/Agent。
+- **边界/owner**：研发；真实 Console 数据。
+
+## S-03 导出当前可用的 Skill 包
+
+- **前置**：当前 Agent 已绑定一个含 `references/` 和二进制文件的测试 Skill。
+- **步骤**：
+  1. 在企微发送：“把这个 Skill 的包导给我：`<skill_key>`”。
+  2. 下载 zip，解压。
+- **预期**：
+  - 收到一个 zip，文件名包含 skill key 和版本。
+  - 解压后的目录与 Console 上该版本的包逐字节一致；二进制文件可正常打开。
+  - Agent 没有使用 `read_skill_resource` 之类的文本读取；没有内容被替换成 `�`。
+- **边界/owner**：研发；测试 Skill 需包含至少一个二进制文件。
+
+## S-04 导出自己的 Skill 草稿
+
+- **前置**：测试用户在 Console 有一个带 `SKILL.md`、`references/`、`scripts/` 和二进制附件的草稿。
+- **步骤**：
+  1. 在企微发送：“导出我的 `<draft_key>` 草稿”。
+  2. 解压收到的 zip。
+- **预期**：
+  - 收到一个 zip，文件名包含 draft id 和 revision。
+  - 草稿目录里的文件全部存在，二进制文件逐字节一致。
+  - 草稿测试 data 不在包里（这是当前草稿 archive 的边界）。
+- **边界/owner**：研发；草稿需属于当前用户 + 当前 Agent。
+
+## S-05 Skill 过程文件不进入交付
+
+- **前置**：更新后的 `self-skill-creator` 与 `business-skill-python` 模板；准备一个会写状态/缓存的测试 Skill。
+- **步骤**：
+  1. 用模板创建一个测试 Skill，让它写状态、缓存和一份最终报告。
+  2. 执行该 Skill。
+  3. 检查 Run 产物和聊天附件。
+- **预期**：
+  - `SKILL_DATA_DIR` 下出现状态/缓存文件。
+  - `SKILL_OUTPUT_DIR` 下只有最终报告（例如 `result.json`），没有 `last_session.json`、原始响应、时间戳过程 JSON、`*.tmp`、`__pycache__`。
+  - 聊天里只收到最终交付物，不收到过程文件。
+- **边界/owner**：Skill 作者 + 研发；草稿和正式 Skill 各验一次。
+
+## E-01 未授权用户看不到执行导出工具
+
+- **前置**：一个没有 `execution-export` grant 的平台用户，绑定到同一 Agent。
+- **步骤**：
+  1. 该用户发：“导出最近的运行记录”。
+  2. 观察 Agent 是否提及/调用 `export_execution_record`。
+- **预期**：
+  - 工具不在该用户 Run 的快照/工具列表中。
+  - Agent 不能导出，最多说明没有该能力；不能返回其他用户的执行记录。
+  - 直接构造工具调用也不会成功。
+- **边界/owner**：研发；用两个不同平台用户验证。
+
+## E-02 没有终态 Run 时要求提供 Run ID
+
+- **前置**：新会话里还没有任何终态 Run。
+- **步骤**：
+  1. 被授权用户发：“导出刚才那次运行记录”。
+- **预期**：
+  - 工具返回 `EXPORT_TARGET_REQUIRED`。
+  - Agent 请用户提供 Run ID，不猜测、不导出当前导出 Run。
+- **边界/owner**：研发。
+
+## E-03 只有成功 Run 时要求失败导出
+
+- **前置**：当前会话最近一次终态 Run 是成功，没有失败 Run。
+- **步骤**：
+  1. 被授权用户发：“把最近一次失败的运行导给我”。
+- **预期**：
+  - 工具用 `outcome=failed` 找不到目标，返回 `EXPORT_TARGET_REQUIRED`。
+  - Agent 说明最近一次是成功，请用户给失败 Run ID 或确认导出成功那次；不能把成功 Run 当成失败导出。
+- **边界/owner**：研发。
+
+## E-04 跨租户目标按不存在处理
+
+- **前置**：准备另一个 tenant 的 Run/Task ID。
+- **步骤**：
+  1. 被授权用户显式提供该 ID 让 Agent 导出。
+- **预期**：
+  - 返回 not found，不暴露该 ID 是否存在。
+  - 不生成文件，不发送任何跨租户内容。
+- **边界/owner**：研发；需要两个租户的测试数据。
+
+## E-05 交付未确认不自动重发
+
+- **前置**：模拟 Gateway/Connector 超时或返回 `UNCONFIRMED`。
+- **步骤**：
+  1. 触发一次执行导出。
+  2. 观察 Agent 回复和企微消息。
+- **预期**：
+  - 工具结果 `delivery=UNCONFIRMED`，带 artifact_id。
+  - Agent 说明“暂无法确认是否送达，请先确认，不要重复发送”。
+  - 系统没有自动再发一个文件。
+- **边界/owner**：研发；故障注入或单元测试覆盖，人工确认文案。
+
+## B-01 截断的导出包
+
+- **前置**：构造一个事件数超过导出上限的 Run。
+- **步骤**：
+  1. 导出该 Run。
+  2. 检查响应头/工具结果和报告。
+- **预期**：
+  - `truncated=true`，`complete=false`（或按实际分段的完整度）。
+  - 报告里有 `truncation` 事实和省略数量。
+  - Agent 正文明确告知用户“导出被截断”，不声称完整。
+- **边界/owner**：研发。
+
+## B-02 同一 Run 内重复导出不重复发文件
+
+- **前置**：同 S-01。
+- **步骤**：
+  1. 让 Agent 连续两次执行同一 Run 的导出（例如用户说“再发一次”）。
+- **预期**：
+  - 第二次返回同一 artifact_id，`deduplicated=true`。
+  - 企微只收到一个文件，或第二次明确提示“已发送，不重复发送”。
+- **边界/owner**：研发。
+
+## B-03 草稿里的二进制文件不丢失
+
+- **前置**：草稿包含一张 PNG、一个 zip 或一个二进制脚本。
+- **步骤**：
+  1. 导出草稿。
+  2. 比较导出 zip 中二进制文件的 SHA256 与草稿原文件。
+- **预期**：
+  - checksum 一致，文件可打开。
+  - 不出现 UTF-8 替换字符或截断。
+- **边界/owner**：研发。
+
+## B-04 `self-skill-review` 接受 DATA 写入
+
+- **前置**：一个同时写 `SKILL_DATA_DIR/state.json` 和 `SKILL_OUTPUT_DIR/result.json` 的测试 Skill。
+- **步骤**：
+  1. 运行 `self-skill-review`。
+  2. 检查 SS-R010 结果。
+- **预期**：
+  - DATA 写入不再报错。
+  - 只写 DATA 不写 OUTPUT 的 Skill 不被误判为“文件写入位置不安全”。
+  - 写任意绝对路径（`/etc/...` 等）仍然报错；`/tmp` 只提示临时文件，不作为持久状态。
+- **边界/owner**：研发。
+
+## B-05 输出目录出现过程文件时自检失败
+
+- **前置**：故意在一个测试 Skill 里把 `last_session.json` 写到 `SKILL_OUTPUT_DIR`。
+- **步骤**：
+  1. 按 `self-skill-creator` 的 Step 6 自检执行。
+  2. 观察自检结论。
+- **预期**：
+  - 自检明确判失败，指出 `last_session.json` 应写 `SKILL_DATA_DIR`。
+  - 修正后重新执行，OUTPUT 只剩最终交付物。
+- **边界/owner**：Skill 作者。

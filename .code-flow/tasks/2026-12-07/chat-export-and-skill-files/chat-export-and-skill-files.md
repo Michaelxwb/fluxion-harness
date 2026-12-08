@@ -1,0 +1,330 @@
+---
+{"version":1,"requirement":"chat-export-and-skill-files"}
+---
+# Tasks: chat-export-and-skill-files
+
+## TASK-001: agent-tools 最小骨架与导出 ports
+
+- **Status**: done
+- **Depends**:
+- **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#2 调用链`, `#5.4 交付`
+- **Scenarios**: S-01, S-03
+- **Spec-Refs**: arch/harness-arch, artifact/harness-skill
+- **Paths**: packages/agent-tools, apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py, pyproject.toml, tests/architecture/test_agent_tools_boundaries.py, tests/agent_runtime/test_export_ports.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "package-and-ports",
+    "argv": ["uv", "run", "pytest", "-q", "tests/architecture/test_agent_tools_boundaries.py", "tests/agent_runtime/test_export_ports.py"],
+    "timeout": 300,
+    "parallel": true
+  }
+]
+```
+
+### Description
+
+建立 `packages/agent-tools`（`muad_agent_tools`）最小垂直切片：只放导出所需的 ports 和 Runtime adapter，不搬现有工具、不注册导出工具。`agent-tools` 不得 import app 模块、SQLAlchemy/FastAPI/Redis/httpx 或抽取库；Runtime adapter 负责包装现有服务。
+
+### Checklist
+
+- [x] 新增 workspace package `packages/agent-tools`、`pyproject.toml`、根 workspace 与 runtime/worker 依赖
+- [x] `ports.py` 定义 `ConsoleExportPort`、`ExecutionLookupPort`、`ArtifactWritePort`、`DeliveryPort`、`SkillCatalogPort`、`DraftPort`
+- [x] Runtime adapter 实现 `ArtifactWritePort`、`ExecutionLookupPort`、`SkillCatalogPort`、`DraftPort`；`DeliveryPort` 只定义协议，adapter 在 TASK-002；`ConsoleExportPort` adapter 在 TASK-003
+- [x] 架构测试断言 package 不 import app/IO 模块，import 方向单向
+- [x] 端口行为测试用 fake adapter 验证调用/返回形状，不启动真实 DB
+- [x] 不注册任何工具、不改现有工具行为
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-08] created
+- [2026-12-08T02:41:55.605Z] started tests=c7a22f17c746
+
+### Verification
+
+- 尚未执行
+- 2026-12-08T02:48:17.603Z PASS commands=1/1 executed=1 deduped=0 elapsed=6301ms tests=c7a22f17c746 head=ef81725469f6 dirty=1
+  - package-and-ports PASS exit=0
+## TASK-002: 交付收据与 deliver_registered
+
+- **Status**: draft
+- **Depends**: TASK-001
+- **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#5.4 交付`
+- **Scenarios**: E-05, B-02
+- **Spec-Refs**: im/harness-im, artifact/harness-skill
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py, apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py, tests/agent_runtime/test_export_delivery.py, tests/agent_runtime/test_attachment_tools.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "delivery-receipt",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_delivery.py", "tests/agent_runtime/test_attachment_tools.py", "-k", "deliver or export"],
+    "timeout": 300,
+    "parallel": true
+  }
+]
+```
+
+### Description
+
+从 `AttachmentToolSet` 抽取公共 `deliver_registered(row)`，返回 `DeliveryReceipt`（`DELIVERED`/`DEGRADED`/`FAILED`/`UNCONFIRMED`），供导出工具和现有 `deliver_artifact` 共用。现有 `deliver_artifact` 的工具结果文案、`ToolResult.outcome`、路径模式、站内发布和 Gateway 行为必须不变。
+
+### Checklist
+
+- [ ] 新增 `DeliveryReceipt` 与 `deliver_registered`
+- [ ] `deliver_artifact` 改为调用同一实现，文案/outcome 逐字保持
+- [ ] Runtime `DeliveryPort` adapter 调用 `deliver_registered`，返回 `DeliveryReceipt`
+- [ ] 测试覆盖 DELIVERED/DEGRADED/FAILED/UNCONFIRMED
+- [ ] 测试覆盖同一 artifact 重复交付不重复发送
+- [ ] 不引入新交付通道、不改 Gateway 契约
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-08] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-003: Console 内部执行导出端点与 Runtime 客户端
+
+- **Status**: draft
+- **Depends**: TASK-001
+- **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#4.1 Console 内部端点`, `#4.2 Runtime 客户端`
+- **Scenarios**: E-04, B-01
+- **Spec-Refs**: api/harness-api, im/harness-im
+- **Paths**: apps/console-platform/backend/src/muad_console_platform/api/internal_runtime.py, apps/console-platform/backend/src/muad_console_platform/api/execution_export.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/console_client.py, tests/console_internal/test_internal_execution_export.py, tests/agent_runtime/test_console_export_client.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "internal-export-api",
+    "argv": ["uv", "run", "pytest", "-q", "tests/console_internal/test_internal_execution_export.py", "tests/agent_runtime/test_console_export_client.py"],
+    "timeout": 300,
+    "parallel": true
+  }
+]
+```
+
+### Description
+
+新增 `GET /internal/runtime/runs/{run_id}/export` 与 `GET /internal/runtime/tasks/{task_id}/export`：服务身份 + `X-Tenant-Id`，不使用 `AdminAccount`，复用 `ExecutionExportService`。响应增加 `X-Export-Filename`，保留现有截断/完整/事件数头。Runtime 新增 `ConsoleExecutionExportClient` 和 `ConsoleExportPort` adapter。
+
+### Checklist
+
+- [ ] Console 两个内部端点：服务身份、HeaderTenantId、无 AdminAccount、复用 `ExecutionExportService`
+- [ ] `execution_export_response` 增加 `X-Export-Filename`，公开端点保持兼容
+- [ ] 非法格式/跨租户/不存在按现有错误处理
+- [ ] Runtime `ConsoleExecutionExportClient` 读取 bytes、Content-Type、X-Export-*，带服务身份/tenant/locale/trace
+- [ ] `ConsoleExportPort` adapter 只做委托，不新增 I/O
+- [ ] 测试覆盖鉴权、跨租户、zip/json、headers、客户端错误映射
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-08] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-004: execution-export Skill 与 export_execution_record
+
+- **Status**: draft
+- **Depends**: TASK-002, TASK-003
+- **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#3 授权与工具注册`, `#4.3 工具契约`, `#4.4 默认 Run 查询落点`
+- **Scenarios**: S-01, S-02, E-01, E-02, E-03, B-01, B-02
+- **Spec-Refs**: snapshot/harness-snapshot, im/harness-im, artifact/harness-skill
+- **Paths**: skills/execution-export, packages/agent-tools/src/muad_agent_tools/runtime/exports.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, tests/agent_runtime/test_export_tools.py, tests/skills/test_execution_export_skill.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "execution-export-tool",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_tools.py", "tests/skills/test_execution_export_skill.py"],
+    "timeout": 300,
+    "parallel": true
+  }
+]
+```
+
+### Description
+
+新增纯指令 Skill `skills/execution-export`（无 entrypoint）和 `export_execution_record`：只在 Run 快照包含该 Skill key 时注册；支持 `kind=run|task`、`outcome=any|failed|completed|cancelled`、`format=zip|json`；默认 Run 查当前会话最近终态，Task 必须给 execution ID；复用 Console 内部端点，登记一个 artifact，走 `DeliveryPort`，不返回链接。
+
+### Checklist
+
+- [ ] 新增 `execution-export` Skill 包与说明，无脚本、无 entrypoint
+- [ ] `export_execution_record` 只在 Skill key 在快照时注册，handler 二次校验
+- [ ] `outcome` 默认 any；failed/completed/cancelled 只选对应 Run；无匹配返回 `EXPORT_TARGET_REQUIRED`
+- [ ] Task 缺 execution ID 返回校验错误；Skill 指令先 `list_tasks`/`get_task`
+- [ ] Console 调用使用冻结 locale；截断/完整/事件数如实返回
+- [ ] 一个 artifact；同 Run 同 `(kind, execution_id, format)` 复用；不重复交付
+- [ ] `DEGRADED`/`FAILED`/`UNCONFIRMED` 保留 artifact，不回退链接
+- [ ] 测试覆盖授权、默认 Run、outcome、Task ID、截断、重复、交付状态
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-08] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-005: export_skill_package（平台版 + 草稿）
+
+- **Status**: draft
+- **Depends**: TASK-001, TASK-002
+- **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#5 Skill 包导出`
+- **Scenarios**: S-03, S-04, B-03
+- **Spec-Refs**: artifact/harness-skill
+- **Paths**: packages/agent-tools/src/muad_agent_tools/runtime/exports.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py, tests/agent_runtime/test_export_skill_package.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "skill-package-export",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_runtime/test_export_skill_package.py"],
+    "timeout": 300,
+    "parallel": true
+  }
+]
+```
+
+### Description
+
+新增 `export_skill_package`：`source=skill` 读当前 Run 生效 Skill 的原始 zip，校验 checksum；`source=draft` 读当前用户/Agent 的草稿 archive；二进制逐字节一致；文件名安全处理；登记 artifact、走 `DeliveryPort`、同 Run 去重；只允许当前可见 Skill + 自己的草稿。
+
+### Checklist
+
+- [ ] `source=skill` 通过 `SkillCatalogPort` 读原始 artifact 字节，校验 checksum
+- [ ] `source=draft` 通过 `DraftPort` 读 archive，`draft_id`/`key` 二选一且一致
+- [ ] 文件名 `safe_key`/`safe_version`，非法/空 version 回退 artifact_id
+- [ ] 只允许当前 Run 生效 Skill / 当前 tenant+owner+agent 草稿
+- [ ] 一个 artifact；同 Run 重复调用复用；交付状态如实返回
+- [ ] 测试覆盖 approved/draft、二进制、checksum、越权、文件名、重复、交付失败
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-08] created
+
+### Verification
+
+- 尚未执行
+
+## TASK-006: Skill 过程文件与交付物分离
+
+- **Status**: draft
+- **Depends**:
+- **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#6 Skill 过程文件与交付物分离`
+- **Scenarios**: S-05, B-04, B-05
+- **Spec-Refs**: artifact/harness-skill
+- **Paths**: skills/self-skill-creator, skills/self-skill-review, skills/_templates, skills/README.md, tests/skills/test_self_skill_creator_guidance.py, tests/skills/self_skill_review/test_check.py, tests/skills/test_smoke_platform.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "skill-file-separation",
+    "argv": ["uv", "run", "pytest", "-q", "tests/skills/test_self_skill_creator_guidance.py", "tests/skills/self_skill_review/test_check.py", "tests/skills/test_smoke_platform.py"],
+    "timeout": 300,
+    "parallel": true
+  }
+]
+```
+
+### Description
+
+把 Skill 过程文件与最终交付物分开：`SKILL_DATA_DIR` 放状态/缓存/原始响应/过程 JSON，`SKILL_OUTPUT_DIR` 只放最终交付物。更新 `self-skill-creator`、`self-skill-review` SS-R010、`business-skill-python` 模板与 README；不加运行时 `outputs` 白名单，不改 `collect_outputs`。
+
+### Checklist
+
+- [ ] `self-skill-creator` Step 5/6：DATA/OUTPUT 分离、输出目录自检、出现过程文件判失败
+- [ ] `references/skill-output-dir.md`：禁止文件示例、交付前自检
+- [ ] `self-skill-review` SS-R010：DATA/OUTPUT 都允许；`/tmp` 仅临时；其他绝对路径/未使用目录报错
+- [ ] `business-skill-python/scripts/run.py`：DATA 状态示例，OUTPUT 只写 `result.json`
+- [ ] 模板 README/SKILL.md、`skills/README.md` 同步
+- [ ] 测试覆盖 DATA 写入通过、`/tmp` warning、绝对路径报错、模板运行后 OUTPUT 只有 `result.json`
+- [ ] 不新增 `outputs` 白名单，不改 `collect_outputs`
+- [ ] `asset-discovery` 平台草稿按 S-05 单独验收
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "add",
+    "target": "artifact/harness-skill",
+    "rule": "Skill 过程状态、缓存、原始响应和临时文件不得写入 SKILL_OUTPUT_DIR；输出目录只放本次交付物。导出 Skill 包必须读取原始 artifact/草稿 archive 字节，禁止经文本读取或模型转写。",
+    "evidence": "chat-export-and-skill-files.backend.design.md §5.2/§6；方案 A 不加运行时 outputs 白名单"
+  }
+]
+```
+
+### Log
+
+- [2026-12-08] created
+
+### Verification
+
+- 尚未执行
