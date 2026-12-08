@@ -212,3 +212,9 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - 验证：`tests/console_platform/test_execution_export*.py` 33 passed；mypy 2 files clean；ruff clean。
 
 说明：用户下载的现有 zip 是修复前生成的，仍显示 6 条重复事件和 `summary.event_count=0`；服务重载后重新导出应恢复为 3 条。`report.md` 耗时 dict 与 agent/actor 名称为 null 的既有展示问题按用户要求暂缓。
+
+## 任务导出修复后的企微复验（2026-12-08 08:35/08:36 UTC）
+
+- 08:35:39 重新导出成功：artifact `5dbaa40b-f452-4d5e-9a58-ab54c5aa8e6e`，4,730 bytes，sha256 `0303bc45...`，`tasks.csv` 与 `report.json.tasks[0].events` 均为 3 条（seq 1/2/3），`summary.event_count=3`，`DELIVERED`。证明根任务事件去重与 TASK event_count 修复生效。
+- 08:36:05 在 `/new` 新会话再次导出失败：模型同一轮同时调用 `get_task` 与 `export_execution_record`；`get_task` 按当前用户范围查不到 Jahan02 的 Task，返回 `COMMON_NOT_FOUND`，被映射为 STOP，宿主按确定性失败跳过同轮 `export_execution_record`（`TOOL_NOT_EXECUTED`），Run 以 `RUN_TOOL_FAILURE_UNRESOLVED` 结束。
+- 结论：失败不在导出渲染/Console API；导出工具是 tenant 范围，本身可以导出 Jahan02 的 Task（08:35 已证明）。这是模型多做了 `get_task` 预检，而任务中心是当前用户范围。临时规避：明确要求“直接调用 export_execution_record，不要先查 get_task”。
