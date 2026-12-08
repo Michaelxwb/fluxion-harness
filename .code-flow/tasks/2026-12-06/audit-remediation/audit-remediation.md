@@ -722,7 +722,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ## TASK-013: 接通沙箱临时空间配置
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#162-pid-限额和-tmpfs
 - **Scenarios**: S-13
@@ -751,9 +751,9 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Checklist
 
-- [ ] 默认值和显式覆盖都反映到 bwrap `--size`。
-- [ ] Runtime、Worker、草稿和工作区的常规配置接线一致。
-- [ ] 临时目录配置覆盖保持合法值校验，原有挂载及输出目录契约通过回归。
+- [x] 默认值和显式覆盖都反映到 bwrap `--size`。
+- [x] Runtime、Worker、草稿和工作区的常规配置接线一致。
+- [x] 临时目录配置覆盖保持合法值校验，原有挂载及输出目录契约通过回归。
 
 ### Spec Delta
 
@@ -772,11 +772,13 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 ### Log
 
 - [2026-12-09] created
+- [2026-12-08T21:01:33.565Z] started tests=d58bca2b9f47
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T21:01:39.058Z PASS commands=1/1 executed=1 deduped=0 elapsed=5363ms tests=d58bca2b9f47 head=fa81a9069a5a dirty=1
+  - task-013-regression PASS exit=0
 ## TASK-014: 沙箱启动事实与失败诊断
 
 - **Status**: draft

@@ -70,7 +70,7 @@ class SharedSettings(BaseSettings):
     #: bwrap 可执行文件路径；空 = 从 PATH 查找。探测失败/版本过旧一律 fail closed。
     sandbox_bwrap_path: str | None = None
     #: 单次执行的 /tmp tmpfs 上限（字节）。
-    sandbox_tmpfs_bytes: int = Field(default=64 * 1024 * 1024, ge=1024 * 1024)
+    sandbox_tmpfs_bytes: int = Field(default=16 * 1024 * 1024, ge=1024 * 1024)
     #: stdout/stderr 单流上限（字节）；超限终止并返回 SANDBOX_OUTPUT_LIMIT。
     sandbox_output_limit_bytes: int = Field(default=64 * 1024, ge=1024)
     #: SKILL_OUTPUT_DIR 的产物登记边界：文件数、单文件、总大小（MiB）。

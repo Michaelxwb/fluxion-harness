@@ -29,6 +29,7 @@ from redis.exceptions import RedisClusterException, RedisError
 from ..sandbox import (
     SandboxCancelled,
     SandboxError,
+    SandboxLimits,
     SandboxMount,
     SandboxOutputLimit,
     SandboxPolicy,
@@ -38,6 +39,7 @@ from ..sandbox import (
     SandboxTimeout,
     SandboxUnavailable,
     build_sandbox_runner_from_settings,
+    sandbox_limits_from_settings,
 )
 from .contracts import (
     MAX_OUTPUT_BYTES,
@@ -158,12 +160,14 @@ def _sandbox_environment(request: SkillExecutionRequest, workspace: Path, output
 def _sandbox_spec(request: SkillExecutionRequest, source: str, package_root: Path, script: Path,
                   workspace: Path, output_dir: Path, execution_id: str, dev_unsafe: bool,
                   session: PlatformSessionEnvironment, egress: ScriptEgressEnvironment,
-                  *, allow_dev_unsafe: bool, stdout_limit_bytes: int) -> SandboxSpec:
+                  *, allow_dev_unsafe: bool, stdout_limit_bytes: int,
+                  limits: SandboxLimits) -> SandboxSpec:
     return SandboxSpec(
         policy=replace(
             SandboxPolicy.for_source(
                 source,
                 dev_unsafe=allow_dev_unsafe,
+                limits=limits,
                 env_inject=(*session.env, *egress.env),
             ),
             network=request.review_target is None,
@@ -258,6 +262,7 @@ class SandboxedSkillExecutor:
         dev_unsafe: bool = False,
         output_limits: OutputLimits | None = None,
         stdout_limit_bytes: int = MAX_OUTPUT_BYTES,
+        sandbox_limits: SandboxLimits | None = None,
         observer: SkillExecutionObserver | None = None,
     ) -> None:
         if runner is not None and runner_factory is not None:
@@ -269,6 +274,7 @@ class SandboxedSkillExecutor:
         self._dev_unsafe = dev_unsafe
         self._output_limits = output_limits or OutputLimits()
         self._stdout_limit_bytes = stdout_limit_bytes
+        self._sandbox_limits = sandbox_limits or SandboxLimits()
         self._observer = observer
 
     async def execute(self, request: SkillExecutionRequest) -> SkillExecutionResult:
@@ -380,7 +386,8 @@ class SandboxedSkillExecutor:
     ) -> SkillExecutionResult:
         spec = _sandbox_spec(request, source, package_root, script, workspace, output_dir,
                              execution_id, dev_unsafe, session, egress, allow_dev_unsafe=self._dev_unsafe,
-                             stdout_limit_bytes=self._stdout_limit_bytes)
+                             stdout_limit_bytes=self._stdout_limit_bytes,
+                             limits=self._sandbox_limits)
         started = time.monotonic()
         try:
             sandbox_result, status, output_notice, limited, execution_started = await _sandbox_outcome(
@@ -539,6 +546,7 @@ def build_sandboxed_skill_executor(
         dev_unsafe=str(getattr(settings, "sandbox_mode", "bwrap")) == "dev-unsafe",
         output_limits=output_limits,
         stdout_limit_bytes=int(getattr(settings, "sandbox_output_limit_bytes", MAX_OUTPUT_BYTES)),
+        sandbox_limits=sandbox_limits_from_settings(settings),
         observer=observer,
     )
 

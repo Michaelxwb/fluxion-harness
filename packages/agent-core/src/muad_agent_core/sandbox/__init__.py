@@ -19,6 +19,7 @@ from .factory import (
     SandboxObserver,
     build_sandbox_runner,
     build_sandbox_runner_from_settings,
+    sandbox_limits_from_settings,
 )
 from .runner import (
     DevUnsafeRunner,
@@ -120,6 +121,7 @@ __all__ = [
     "build_bwrap_argv",
     "build_sandbox_runner",
     "build_sandbox_runner_from_settings",
+    "sandbox_limits_from_settings",
     "probe_bwrap",
     "sanitize_env",
     "scan_workspace_usage",

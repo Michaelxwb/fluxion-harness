@@ -63,6 +63,7 @@ def build_draft_shell_runner(
         max_total_bytes=resolved.skill_draft_quota_mib * 1024 * 1024,
         max_files=resolved.skill_draft_file_limit,
         output_limit_bytes=resolved.sandbox_output_limit_bytes,
+        tmpfs_bytes=resolved.sandbox_tmpfs_bytes,
         platform_context_factory=platform_context,
     )
 

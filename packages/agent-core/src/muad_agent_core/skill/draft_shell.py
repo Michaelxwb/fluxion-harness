@@ -39,8 +39,10 @@ from redis.exceptions import RedisClusterException, RedisError
 
 from ..sandbox import (
     SANDBOX_DEFAULT_PATH,
+    SANDBOX_TMPFS_BYTES,
     SandboxCancelled,
     SandboxError,
+    SandboxLimits,
     SandboxMount,
     SandboxOutputLimit,
     SandboxPolicy,
@@ -212,6 +214,7 @@ class DraftShellRunner:
         max_total_bytes: int,
         max_files: int,
         output_limit_bytes: int,
+        tmpfs_bytes: int = SANDBOX_TMPFS_BYTES,
         platform_context_factory: PlatformContextFactory | None = None,
         temp_root: str | None = None,
     ) -> None:
@@ -220,6 +223,7 @@ class DraftShellRunner:
             ("max_total_bytes", max_total_bytes),
             ("max_files", max_files),
             ("output_limit_bytes", output_limit_bytes),
+            ("tmpfs_bytes", tmpfs_bytes),
         ):
             if value <= 0:
                 raise ValueError(f"draft shell {name} must be positive")
@@ -230,6 +234,7 @@ class DraftShellRunner:
         self._max_total_bytes = max_total_bytes
         self._max_files = max_files
         self._output_limit_bytes = output_limit_bytes
+        self._tmpfs_bytes = tmpfs_bytes
         self._platform_context_factory = platform_context_factory
         self._temp_root = temp_root
 
@@ -379,6 +384,7 @@ class DraftShellRunner:
                     session_env=session.env,
                     session_mounts=session.mounts,
                     output_limit_bytes=self._output_limit_bytes,
+                    tmpfs_bytes=self._tmpfs_bytes,
                 )
             )
             return result, session.report
@@ -511,6 +517,7 @@ def _sandbox_spec(
     session_env: Mapping[str, str],
     session_mounts: Sequence[SessionMount],
     output_limit_bytes: int,
+    tmpfs_bytes: int,
 ) -> SandboxSpec:
     env, dev_unsafe_cwd = _sandbox_environment(
         request, draft_root, cwd_rel, data_dir, output_dir, dev_unsafe, session_env
@@ -528,6 +535,7 @@ def _sandbox_spec(
             network=True,
             dev_unsafe=dev_unsafe,
             env_inject=("MUAD_SESSION_SOCKET",) if session_env else (),
+            limits=SandboxLimits(tmpfs_bytes=tmpfs_bytes),
         ),
         command=("sh", "-c", request.command),
         workspace_dir=workspace,

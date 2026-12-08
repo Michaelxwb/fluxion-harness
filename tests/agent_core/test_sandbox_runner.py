@@ -19,6 +19,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -36,6 +37,7 @@ from muad_agent_core.sandbox import (
     build_bwrap_argv,
     build_sandbox_runner,
     probe_bwrap,
+    sandbox_limits_from_settings,
     sanitize_env,
     workspace_layout_from_settings,
 )
@@ -111,6 +113,15 @@ def _pair_index(argv: list[str], *sequence: str) -> int:
         if tuple(argv[index : index + len(sequence)]) == sequence:
             return index
     raise AssertionError(f"argv 缺少序列 {sequence!r}: {argv!r}")
+
+
+def test_settings_tmpfs_limit_reaches_bwrap_size(tmp_path: Path) -> None:
+    limits = sandbox_limits_from_settings(SimpleNamespace(sandbox_tmpfs_bytes=16 * 1024 * 1024))
+    spec = _spec(tmp_path, limits=limits)
+
+    argv = build_bwrap_argv(spec, "/usr/bin/bwrap")
+
+    assert _flag_value(argv, "--size") == "16777216"
 
 
 def test_missing_bwrap_fails_closed_with_visible_event(
