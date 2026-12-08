@@ -4,7 +4,7 @@ design_template: full
 
 # 聊天导出与 Skill 文件分离 · 后端设计
 
-> v0.1 · 2026-12-07 · 待评审
+> v0.2 · 2026-12-08 · 验收补充
 >
 > 需求来源：[PRD](chat-export-and-skill-files.prd.md)
 >
