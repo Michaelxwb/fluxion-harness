@@ -18,9 +18,9 @@ from typing import Any, cast
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
-DEFAULT_MESSAGE_TTL_SEC = 300
+DEFAULT_MESSAGE_TTL_SEC = 3600
 DEFAULT_RUN_TTL_SEC = 3600
-DEFAULT_STREAM_TTL_SEC = 300
+DEFAULT_STREAM_TTL_SEC = 3600
 #: 逻辑投递键（终态）回执的保留期：与 Gateway 的 delivery dedupe 同口径（7 天）。
 DEFAULT_DELIVERY_TTL_SEC = 604800
 
@@ -32,6 +32,7 @@ class ReplyTarget:
     reply_ref: str
     epoch: int
     expires_at: float
+    ttl_sec: int = DEFAULT_MESSAGE_TTL_SEC
 
 
 def _now() -> float:
@@ -92,34 +93,58 @@ class ReplyStore:
         message_id: str,
         reply_ref: str | None,
         epoch: int,
+        ttl_sec: int | None = None,
     ) -> None:
         if not reply_ref:
             return
-        expires_at = _now() + self._message_ttl
+        effective = ttl_sec or self._message_ttl
+        expires_at = _now() + effective
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
                 self.message_key(tenant_id, bot_id, message_id),
-                mapping={"reply_ref": reply_ref, "epoch": epoch, "expires_at": expires_at},
+                mapping={
+                    "reply_ref": reply_ref,
+                    "epoch": epoch,
+                    "expires_at": expires_at,
+                    "ttl_sec": effective,
+                },
             )
-            pipe.expire(self.message_key(tenant_id, bot_id, message_id), self._message_ttl)
+            pipe.expire(self.message_key(tenant_id, bot_id, message_id), effective)
             pipe.hset(
                 self.ref_key(tenant_id, bot_id, reply_ref),
-                mapping={"epoch": epoch, "expires_at": expires_at, "message_id": message_id},
+                mapping={
+                    "epoch": epoch,
+                    "expires_at": expires_at,
+                    "message_id": message_id,
+                    "ttl_sec": effective,
+                },
             )
-            pipe.expire(self.ref_key(tenant_id, bot_id, reply_ref), self._message_ttl)
+            pipe.expire(self.ref_key(tenant_id, bot_id, reply_ref), effective)
             await pipe.execute()
 
-    async def mark_finished(self, *, tenant_id: str, bot_id: str, message_id: str) -> None:
+    async def mark_finished(
+        self,
+        *,
+        tenant_id: str,
+        bot_id: str,
+        message_id: str,
+        ttl_sec: int | None = None,
+    ) -> None:
         """终态已收尾该消息的流：迟到的 delta/status 必须被拒绝，不能重新打开气泡。"""
-        await cast(
-            Awaitable[Any],
-            self._redis.hset(
-                self.message_key(tenant_id, bot_id, message_id), "finished", "1"
-            ),
-        )
-        await self._redis.expire(
-            self.message_key(tenant_id, bot_id, message_id), self._message_ttl
-        )
+        key = self.message_key(tenant_id, bot_id, message_id)
+        raw_ttl = await cast(Awaitable[Any], self._redis.hget(key, "ttl_sec"))
+        effective = ttl_sec or _int(raw_ttl) or self._message_ttl
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.hset(
+                key,
+                mapping={
+                    "finished": "1",
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
+                },
+            )
+            pipe.expire(key, effective)
+            await pipe.execute()
 
     async def is_finished(self, *, tenant_id: str, bot_id: str, message_id: str) -> bool:
         value = await cast(
@@ -193,9 +218,11 @@ class ReplyStore:
         external_conversation_id: str | None,
         reply_ref: str | None,
         epoch: int,
+        ttl_sec: int | None = None,
     ) -> None:
         if not reply_ref:
             return
+        effective = ttl_sec or self._message_ttl
         key = self.route_key(tenant_id, bot_id, external_user_id, external_conversation_id)
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
@@ -203,10 +230,11 @@ class ReplyStore:
                 mapping={
                     "reply_ref": reply_ref,
                     "epoch": epoch,
-                    "expires_at": _now() + self._message_ttl,
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
                 },
             )
-            pipe.expire(key, self._message_ttl)
+            pipe.expire(key, effective)
             await pipe.execute()
 
     async def bind_run(
@@ -219,9 +247,11 @@ class ReplyStore:
         bot_id: str,
         external_user_id: str,
         external_conversation_id: str | None,
+        ttl_sec: int | None = None,
     ) -> None:
         if not reply_ref:
             return
+        effective = ttl_sec or self._run_ttl
         key = self.run_key(tenant_id, run_id)
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
@@ -232,10 +262,11 @@ class ReplyStore:
                     "bot_id": bot_id,
                     "external_user_id": external_user_id,
                     "external_conversation_id": external_conversation_id or "",
-                    "expires_at": _now() + self._run_ttl,
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
                 },
             )
-            pipe.expire(key, self._run_ttl)
+            pipe.expire(key, effective)
             await pipe.execute()
 
     async def remember_stream(
@@ -246,7 +277,9 @@ class ReplyStore:
         stream_id: str,
         last_text: str,
         epoch: int,
+        ttl_sec: int | None = None,
     ) -> None:
+        effective = ttl_sec or self._stream_ttl
         key = self.stream_key(tenant_id, run_id)
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
@@ -255,10 +288,11 @@ class ReplyStore:
                     "stream_id": stream_id,
                     "last_text": last_text,
                     "epoch": epoch,
-                    "expires_at": _now() + self._stream_ttl,
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
                 },
             )
-            pipe.expire(key, self._stream_ttl)
+            pipe.expire(key, effective)
             await pipe.execute()
 
     # ---- reads ----------------------------------------------------------------
@@ -266,11 +300,17 @@ class ReplyStore:
         self, *, tenant_id: str, bot_id: str, message_id: str
     ) -> ReplyTarget | None:
         return await self._resolve_hash(
-            self.message_key(tenant_id, bot_id, message_id), field="reply_ref"
+            self.message_key(tenant_id, bot_id, message_id),
+            field="reply_ref",
+            default_ttl=self._message_ttl,
         )
 
     async def resolve_run(self, *, tenant_id: str, run_id: str) -> ReplyTarget | None:
-        return await self._resolve_hash(self.run_key(tenant_id, run_id), field="reply_target")
+        return await self._resolve_hash(
+            self.run_key(tenant_id, run_id),
+            field="reply_target",
+            default_ttl=self._run_ttl,
+        )
 
     async def resolve_route(
         self,
@@ -281,23 +321,49 @@ class ReplyStore:
         external_conversation_id: str | None,
     ) -> ReplyTarget | None:
         key = self.route_key(tenant_id, bot_id, external_user_id, external_conversation_id)
-        return await self._resolve_hash(key, field="reply_ref")
+        return await self._resolve_hash(
+            key, field="reply_ref", default_ttl=self._message_ttl
+        )
 
     async def resolve_ref(
         self, *, tenant_id: str, bot_id: str, reply_ref: str
     ) -> ReplyTarget | None:
         return await self._resolve_hash(
-            self.ref_key(tenant_id, bot_id, reply_ref), field="reply_ref", fallback=reply_ref
+            self.ref_key(tenant_id, bot_id, reply_ref),
+            field="reply_ref",
+            fallback=reply_ref,
+            default_ttl=self._message_ttl,
         )
 
     async def resolve_stream(self, *, tenant_id: str, run_id: str) -> dict[str, str]:
-        raw = await cast(
-            Awaitable[Any], self._redis.hgetall(self.stream_key(tenant_id, run_id))
-        )
-        return {_text(key): _text(value) for key, value in raw.items()}
+        key = self.stream_key(tenant_id, run_id)
+        raw = await cast(Awaitable[Any], self._redis.hgetall(key))
+        if not raw:
+            return {}
+        data = {_text(name): _text(value) for name, value in raw.items()}
+        now = _now()
+        stored_expires = _float(data.get("expires_at"))
+        if stored_expires and stored_expires <= now:
+            return {}
+        ttl = _int(data.get("ttl_sec")) or self._stream_ttl
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.hset(
+                key,
+                mapping={"expires_at": now + ttl, "ttl_sec": ttl},
+            )
+            pipe.expire(key, ttl)
+            await pipe.execute()
+        data["expires_at"] = _text(now + ttl)
+        data["ttl_sec"] = _text(ttl)
+        return data
 
     async def _resolve_hash(
-        self, key: str, *, field: str, fallback: str | None = None
+        self,
+        key: str,
+        *,
+        field: str,
+        fallback: str | None = None,
+        default_ttl: int = DEFAULT_MESSAGE_TTL_SEC,
     ) -> ReplyTarget | None:
         raw = await cast(Awaitable[Any], self._redis.hgetall(key))
         if not raw:
@@ -306,13 +372,21 @@ class ReplyStore:
         reply_ref = data.get(field) or fallback
         if not reply_ref:
             return None
-        expires_at = _float(data.get("expires_at"))
-        if expires_at and expires_at <= _now():
+        now = _now()
+        stored_expires = _float(data.get("expires_at"))
+        if stored_expires and stored_expires <= now:
             return None
+        ttl = _int(data.get("ttl_sec")) or default_ttl
+        expires_at = now + ttl
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.hset(key, mapping={"expires_at": expires_at, "ttl_sec": ttl})
+            pipe.expire(key, ttl)
+            await pipe.execute()
         return ReplyTarget(
             reply_ref=reply_ref,
             epoch=_int(data.get("epoch")),
             expires_at=expires_at,
+            ttl_sec=ttl,
         )
 
 

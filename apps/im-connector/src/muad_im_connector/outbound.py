@@ -342,6 +342,7 @@ class CommandExecutor:
             )
             if target is not None:
                 return target.reply_ref, ""
+            return None, RESULT_CODE_REPLY_EXPIRED
         if not command.reply_ref:
             # **没有原消息/显式回调就不借用“本路由最新回调”**：那会把后台投递挂到同会话
             # 后来的那条消息上（甚至开出第二个气泡）。确认原目标不可用 ⇒ 只走主动发送。
@@ -583,6 +584,13 @@ class CommandExecutor:
                 )
                 reply_problem = RESULT_CODE_REPLY_FAILED
         if text:
+            if reply_problem == RESULT_CODE_REPLY_EXPIRED and command.message_id:
+                # 原目标已过期：先关掉已知消息的流，再主动发送，迟到 delta 不能重开气泡。
+                await self._replies.mark_finished(
+                    tenant_id=command.tenant_id,
+                    bot_id=command.bot_id,
+                    message_id=command.message_id,
+                )
             await self._adapter.send_active(route, DeliveryMessage(text=text))
         if command.message_id:
             await self._replies.mark_finished(

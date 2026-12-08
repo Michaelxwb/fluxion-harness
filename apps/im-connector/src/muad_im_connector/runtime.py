@@ -59,7 +59,11 @@ from .channels.wecom.sdk_port import (
 from .lease import BotLease, RedisLeaseManager
 from .metrics import record_inbound, record_lease, record_snapshot, set_owned_bots
 from .outbound import ConnectorChannelPort, OutboundRunner
-from .platform_settings import ConnectorPlatformSettings, default_batch_settings
+from .platform_settings import (
+    ConnectorBatchSettings,
+    ConnectorPlatformSettings,
+    default_batch_settings,
+)
 from .reply_store import ReplyStore
 
 logger = get_logger(__name__)
@@ -402,12 +406,14 @@ class ConnectorRuntime:
                            message.bot_id, message.message_id)
             return
         epoch = owned.lease.epoch
+        values = await self._platform_values()
         await self._replies.remember_message(
             tenant_id=self._tenant_id,
             bot_id=message.bot_id,
             message_id=message.message_id,
             reply_ref=message.reply_id or None,
             epoch=epoch,
+            ttl_sec=values.reply_target_ttl_sec,
         )
         await self._replies.remember_route(
             tenant_id=self._tenant_id,
@@ -416,6 +422,7 @@ class ConnectorRuntime:
             external_conversation_id=message.external_conversation_id,
             reply_ref=message.reply_id or None,
             epoch=epoch,
+            ttl_sec=values.reply_target_ttl_sec,
         )
         coordinator = self._batch_coordinator
         if coordinator is None:
@@ -428,7 +435,11 @@ class ConnectorRuntime:
             await coordinator.flush_route(frame, "command")
             await self._publish_event(await self._event_for(message))
             return
-        settings = await self._batch_settings()
+        settings = BatchSettings(
+            quiet_ms=values.quiet_ms,
+            max_wait_ms=values.max_wait_ms,
+            max_attachments=values.max_attachments,
+        )
         if not await coordinator.register(frame, settings):
             record_inbound("duplicate")
             return
@@ -515,19 +526,10 @@ class ConnectorRuntime:
             media_count=len(message.media),
         )
 
-    async def _batch_settings(self) -> BatchSettings:
+    async def _platform_values(self) -> ConnectorBatchSettings:
         if self._platform_settings is None:
-            return BatchSettings(
-                quiet_ms=default_batch_settings().quiet_ms,
-                max_wait_ms=default_batch_settings().max_wait_ms,
-                max_attachments=default_batch_settings().max_attachments,
-            )
-        resolved = await self._platform_settings.batch(self._tenant_id)
-        return BatchSettings(
-            quiet_ms=resolved.quiet_ms,
-            max_wait_ms=resolved.max_wait_ms,
-            max_attachments=resolved.max_attachments,
-        )
+            return default_batch_settings()
+        return await self._platform_settings.batch(self._tenant_id)
 
     async def _event_for(self, message: WeComInboundMessage) -> InboundEvent:
         attachments, failures = await self._materialize_attachments(message)

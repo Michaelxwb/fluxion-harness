@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from muad_api import AppError
 from muad_contracts.platform_settings import (
-    ImSettings,
+    PlatformSettings,
     PlatformSettingsError,
     default_platform_settings,
     parse_platform_settings,
@@ -24,6 +24,8 @@ from muad_logging import get_logger
 logger = get_logger(__name__)
 
 PLATFORM_SETTINGS_CACHE_TTL_SEC = 60.0
+#: 回复目标比 Run/Task 最大期限多留的余量；只覆盖投递/收尾窗口，不是新配置项。
+REPLY_TARGET_TTL_MARGIN_SEC = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,18 +33,30 @@ class ConnectorBatchSettings:
     quiet_ms: int
     max_wait_ms: int
     max_attachments: int
+    reply_target_ttl_sec: int
 
     @classmethod
-    def from_im(cls, im: ImSettings) -> ConnectorBatchSettings:
+    def from_settings(cls, settings: PlatformSettings) -> ConnectorBatchSettings:
         return cls(
-            quiet_ms=im.inbound_batch_quiet_ms,
-            max_wait_ms=im.inbound_batch_max_wait_ms,
-            max_attachments=im.inbound_batch_max_attachments,
+            quiet_ms=settings.im.inbound_batch_quiet_ms,
+            max_wait_ms=settings.im.inbound_batch_max_wait_ms,
+            max_attachments=settings.im.inbound_batch_max_attachments,
+            reply_target_ttl_sec=reply_target_ttl_sec(settings),
         )
 
 
+def reply_target_ttl_sec(settings: PlatformSettings) -> int:
+    """回复目标保留期覆盖 Run/Task 最大期限；复用既有执行期限，不新增配置。"""
+    deadline_sec = max(
+        settings.agent.deadline_ms / 1000,
+        settings.task.execution_timeout_sec,
+        settings.task.default_deadline_hours * 3600,
+    )
+    return int(deadline_sec) + REPLY_TARGET_TTL_MARGIN_SEC
+
+
 def default_batch_settings() -> ConnectorBatchSettings:
-    return ConnectorBatchSettings.from_im(default_platform_settings().im)
+    return ConnectorBatchSettings.from_settings(default_platform_settings())
 
 
 class ConnectorPlatformSettings:
@@ -69,8 +83,8 @@ class ConnectorPlatformSettings:
             return cached[1]
         try:
             snapshot = await self._client.fetch_snapshot(tenant_id=tenant_id)
-            settings = parse_platform_settings(snapshot.settings).im
-            resolved = ConnectorBatchSettings.from_im(settings)
+            settings = parse_platform_settings(snapshot.settings)
+            resolved = ConnectorBatchSettings.from_settings(settings)
         except (AppError, PlatformSettingsError) as exc:
             if cached is not None:
                 logger.warning(
@@ -98,5 +112,7 @@ __all__ = [
     "ConnectorBatchSettings",
     "ConnectorPlatformSettings",
     "PLATFORM_SETTINGS_CACHE_TTL_SEC",
+    "REPLY_TARGET_TTL_MARGIN_SEC",
     "default_batch_settings",
+    "reply_target_ttl_sec",
 ]

@@ -36,11 +36,28 @@ async def test_defaults_and_tenant_values() -> None:
     assert default_batch_settings().quiet_ms == 300
     assert default_batch_settings().max_wait_ms == 5000
     assert default_batch_settings().max_attachments == 5
+    assert default_batch_settings().reply_target_ttl_sec == 86700
 
     client = _FakeClient([_snapshot(inbound_batch_quiet_ms=500, inbound_batch_max_wait_ms=6000)])
     settings = ConnectorPlatformSettings(client)
     resolved = await settings.batch("tenant-a")
     assert (resolved.quiet_ms, resolved.max_wait_ms, resolved.max_attachments) == (500, 6000, 5)
+    assert resolved.reply_target_ttl_sec == 86700
+
+
+async def test_reply_target_ttl_uses_existing_execution_limits() -> None:
+    snapshot = PlatformSettingsSnapshot(
+        revision=1,
+        settings={
+            "agent": {"deadline_ms": 400_000},
+            "task": {"execution_timeout_sec": 7200, "default_deadline_hours": 1},
+        },
+    )
+    settings = ConnectorPlatformSettings(_FakeClient([snapshot]))
+
+    resolved = await settings.batch("tenant-a")
+
+    assert resolved.reply_target_ttl_sec == 7500
 
 
 async def test_cache_hit_and_expiry() -> None:

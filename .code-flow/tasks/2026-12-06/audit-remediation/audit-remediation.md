@@ -539,7 +539,7 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
   - batch-and-mixed-message PASS exit=0
 ## TASK-010: 长 Run 的 WeCom 回复目标
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#5.12-长-run-丢失-wecom-回复目标
 - **Scenarios**: S-11
@@ -570,11 +570,11 @@ message target 丢失时 `_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal
 
 ### Checklist
 
-- [ ] 6 分钟 Run 的最终答案复用原 stream。
-- [ ] 原 stream 被 finish，没有悬挂气泡。
-- [ ] message target 丢失时 `REPLY_REF_EXPIRED`、兜底和指标可见。
-- [ ] TTL 来自现有 `agent.deadline_ms` / `task.execution_timeout_sec` / `task.default_deadline_hours`，不新增系统配置项。
-- [ ] TTL 刷新可通过 Redis TTL 断言；`test_reply_store_ttl.py` 新增。
+- [x] 6 分钟 Run 的最终答案复用原 stream。
+- [x] 原 stream 被 finish，没有悬挂气泡。
+- [x] message target 丢失时 `REPLY_REF_EXPIRED`、兜底和指标可见。
+- [x] TTL 来自现有 `agent.deadline_ms` / `task.execution_timeout_sec` / `task.default_deadline_hours`，不新增系统配置项。
+- [x] TTL 刷新可通过 Redis TTL 断言；`test_reply_store_ttl.py` 新增。
 
 ### Spec Delta
 
@@ -595,11 +595,13 @@ message target 丢失时 `_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal
 - [2026-12-06] created
 - [2026-12-08] revalidated：message/stream TTL 仍 300s，不刷新；message target 过期无 `REPLY_REF_EXPIRED`；测试文件不存在
 - [2026-12-08] 调整：不新增 `connector_reply_target_ttl_sec`，复用现有 `agent.deadline_ms` / `task.execution_timeout_sec` / `task.default_deadline_hours`
+- [2026-12-08T20:51:04.173Z] started tests=9b38b7e14da8
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:51:15.962Z PASS commands=1/1 executed=1 deduped=0 elapsed=11661ms tests=9b38b7e14da8 head=4c45767c63d7 dirty=1
+  - wecom-reply-target-ttl PASS exit=0
 ## TASK-011: Skill 上下文索引、分页与搜索
 
 - **Status**: draft

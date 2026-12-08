@@ -8,8 +8,8 @@ from typing import Any
 
 import pytest
 from muad_im_connector.channels.wecom.sdk_port import WeComInboundMessage
+from muad_im_connector.platform_settings import ConnectorBatchSettings
 from muad_im_connector.runtime import ConnectorRuntime
-from muad_im_core.inbound_batch import BatchSettings
 from muad_im_core.ingress import PublishOutcome
 
 from tests.im_core.test_inbound_batch import MemoryJournal as _MemoryJournal
@@ -50,8 +50,10 @@ class _Publisher:
 
 
 class _PlatformSettings:
-    async def batch(self, tenant_id: str) -> BatchSettings:
-        return BatchSettings(quiet_ms=1, max_wait_ms=20, max_attachments=5)
+    async def batch(self, tenant_id: str) -> ConnectorBatchSettings:
+        return ConnectorBatchSettings(
+            quiet_ms=1, max_wait_ms=20, max_attachments=5, reply_target_ttl_sec=600
+        )
 
 
 class _Adapter:
