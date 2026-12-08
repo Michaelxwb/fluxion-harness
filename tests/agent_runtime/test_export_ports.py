@@ -5,10 +5,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_runtime.application.export_ports import (
     RuntimeArtifactWritePort,
-    RuntimeDraftPort,
     RuntimeSkillCatalogPort,
 )
 from muad_agent_tools.ports import PortError
@@ -37,30 +35,6 @@ class _FakeWriter:
         self, *, relative_path: str, source: str
     ) -> SimpleNamespace | None:
         return self.found
-
-
-class _FakeDraftTools:
-    def __init__(self) -> None:
-        self.by_id: list[str] = []
-        self.by_key: list[str] = []
-
-    async def review_archive_by_id(self, draft_id: str) -> DraftShellArchive:
-        self.by_id.append(draft_id)
-        return DraftShellArchive(
-            draft_id=draft_id,
-            revision=3,
-            zip_bytes=b"draft-id-zip",
-            agent_id="agent-1",
-        )
-
-    async def review_archive(self, key: str) -> DraftShellArchive:
-        self.by_key.append(key)
-        return DraftShellArchive(
-            draft_id="draft-key",
-            revision=4,
-            zip_bytes=b"key-zip",
-            agent_id="agent-1",
-        )
 
 
 @pytest.mark.asyncio
@@ -129,6 +103,7 @@ async def test_skill_catalog_port_reads_raw_zip_and_checksum(tmp_path) -> None:
     assert package.content == data
     assert package.checksum == checksum
     assert package.version == "1.0.0"
+    assert port.artifact_id("demo") == str(skill.artifact_id)
 
 
 @pytest.mark.asyncio
@@ -149,17 +124,3 @@ async def test_skill_catalog_port_rejects_checksum_mismatch(tmp_path) -> None:
     port = RuntimeSkillCatalogPort(skills=[skill], artifact_root=tmp_path)
     with pytest.raises(PortError, match="checksum"):
         await port.raw_package("demo")
-
-
-@pytest.mark.asyncio
-async def test_draft_port_supports_draft_id_and_key() -> None:
-    tools = _FakeDraftTools()
-    port = RuntimeDraftPort(draft_tools=tools)  # type: ignore[arg-type]
-
-    by_id = await port.archive(draft_id="draft-1")
-    by_key = await port.archive(key="demo")
-
-    assert by_id is not None and by_id.content == b"draft-id-zip" and by_id.revision == 3
-    assert by_key is not None and by_key.content == b"key-zip" and by_key.revision == 4
-    assert tools.by_id == ["draft-1"]
-    assert tools.by_key == ["demo"]

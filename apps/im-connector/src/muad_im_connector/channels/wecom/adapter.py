@@ -983,13 +983,19 @@ class WeComAdapter:
         tenant_id: str,
         run_id: str | None,
         reply_ref: str | None,
+        file_only: bool = False,
     ) -> tuple[str, str | None]:
         """显式目标交付产物：`reply_ref=None` 表示主动发送（不猜最新回调）。
 
         返回 `(outcome, fallback_url)`；outcome 是契约的 `DELIVERED`/`DEGRADED`。
         """
         outcome = await self._deliver_artifact_to_target(
-            route, artifact, tenant_id=tenant_id, run_id=run_id, reply_ref=reply_ref
+            route,
+            artifact,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            reply_ref=reply_ref,
+            file_only=file_only,
         )
         return outcome.outcome, outcome.fallback_url
 
@@ -1001,6 +1007,7 @@ class WeComAdapter:
         tenant_id: str,
         run_id: str | None,
         reply_ref: str | None,
+        file_only: bool = False,
     ) -> ArtifactDeliveryOutcome:
         self._ensure_started()
         store = self._artifact_store
@@ -1020,6 +1027,9 @@ class WeComAdapter:
                 data, media_type=media_type, filename=artifact.filename or f"artifact.{media_type}"
             )
         except WeComMediaUploadTooLargeError:
+            if file_only:
+                logger.warning("wecom_artifact_over_cap_file_only bot_id=%s", route.bot_id)
+                raise ArtifactDeliveryError(ATTACHMENT_TOO_LARGE) from None
             logger.info("wecom_artifact_over_cap_degrading bot_id=%s", route.bot_id)
             return await self._degrade_to_fetch_link_to_target(
                 route, artifact, tenant_id=tenant_id, run_id=run_id, reply_ref=reply_ref
@@ -1061,6 +1071,7 @@ class WeComAdapter:
         *,
         tenant_id: str,
         run_id: str | None = None,
+        file_only: bool = False,
     ) -> ArtifactDeliveryOutcome:
         """把产物发给用户（`OutboundArtifactDelivery` 的实现，AD-8 的对称接缝）。
 
@@ -1078,6 +1089,7 @@ class WeComAdapter:
             tenant_id=tenant_id,
             run_id=run_id,
             reply_ref=self._reply_target(route, run_id),
+            file_only=file_only,
         )
 
     def _reply_target(self, route: DeliveryRouteInput, run_id: str | None) -> str | None:

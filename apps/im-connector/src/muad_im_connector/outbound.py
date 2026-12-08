@@ -39,6 +39,7 @@ from muad_contracts.im import (
     outbound_dead_stream_key,
     outbound_stream_key_for,
 )
+from muad_im_gateway.channels.base import ATTACHMENT_TOO_LARGE, ArtifactDeliveryError
 from muad_logging import get_logger
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
@@ -159,6 +160,7 @@ class ConnectorChannelPort(Protocol):
         tenant_id: str,
         run_id: str | None,
         reply_ref: str | None,
+        file_only: bool = False,
     ) -> tuple[str, str | None]:
         """返回 `(outcome, fallback_url)`；outcome 是渠道中立的 DELIVERED/DEGRADED。"""
         ...
@@ -292,6 +294,10 @@ class CommandExecutor:
                 return await self._terminal(command, route, reply_ref, reply_problem, lease)
             if command.kind is DeliveryKind.ARTIFACT:
                 return await self._artifact(command, route, reply_ref, reply_problem, lease)
+        except ArtifactDeliveryError as exc:
+            return self._result(
+                command, CommandStatus.FAILED, code=exc.code, epoch=lease.epoch
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 渠道任意异常都要变成诚实失败
@@ -671,6 +677,7 @@ class CommandExecutor:
             tenant_id=command.tenant_id,
             run_id=str(command.run_id) if command.run_id else None,
             reply_ref=reply_ref,
+            file_only=command.file_only,
         )
         if outcome == "DEGRADED":
             return self._result(
@@ -687,7 +694,7 @@ class CommandExecutor:
             )
         status = (
             CommandStatus.DEGRADED
-            if reply_problem
+            if reply_problem and not command.file_only
             else CommandStatus.DELIVERED
         )
         return self._result(
@@ -900,7 +907,11 @@ class OutboundRunner:
             self._attempts.pop(attempt_key, None)
             record_outbound(result.status.value, result.code)
             return "advance"
-        if result.status is CommandStatus.FAILED and attempts < self._max_attempts:
+        if (
+            result.status is CommandStatus.FAILED
+            and result.code != ATTACHMENT_TOO_LARGE
+            and attempts < self._max_attempts
+        ):
             logger.warning(
                 "connector_outbound_retry command_id=%s attempt=%s code=%s",
                 command.command_id,

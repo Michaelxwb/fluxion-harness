@@ -18,7 +18,11 @@ def execution_export_response(result: ExportedExecution) -> Response:
             "X-Export-Truncated": "true" if result.truncated else "false",
             "X-Export-Complete": "true" if result.complete else "false",
             "X-Export-Event-Count": str(result.event_count),
-            "X-Export-Omitted-Events": str(result.omitted_events),
-            "X-Export-Total-Events": str(result.total_events),
+            "X-Export-Omitted-Events": (
+                str(result.omitted_events) if result.omitted_events is not None else "unknown"
+            ),
+            "X-Export-Total-Events": (
+                str(result.total_events) if result.total_events is not None else "unknown"
+            ),
         },
     )

@@ -157,6 +157,30 @@ def test_argv_number_option_accepts_float_token() -> None:
     )
 
 
+def test_argv_integer_option_rejects_overflowing_decimal() -> None:
+    with pytest.raises(SkillInvocationError) as error:
+        validate_skill_invocation(
+            _argv_contract(),
+            input_data={},
+            argv=["--company-id", "22921947", "--days", "1" + "0" * 5000],
+            phase="rendered",
+        )
+    assert error.value.field == "payload.argv.days"
+    assert error.value.reason == "INVALID_VALUE"
+
+
+def test_argv_number_option_rejects_non_finite_value() -> None:
+    with pytest.raises(SkillInvocationError) as error:
+        validate_skill_invocation(
+            _argv_contract(),
+            input_data={},
+            argv=["--company-id", "22921947", "--ratio", "1e999"],
+            phase="rendered",
+        )
+    assert error.value.field == "payload.argv.ratio"
+    assert error.value.reason == "INVALID_VALUE"
+
+
 def test_argv_number_option_rejects_malformed_token() -> None:
     error = _assert_error(
         _argv_contract(),

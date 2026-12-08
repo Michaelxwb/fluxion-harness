@@ -1069,8 +1069,8 @@ async def test_repeated_host_owned_failure_stops_on_the_identical_failure_thresh
     assert result.last_failure["code"] == "PLATFORM_AUTH_REJECTED"
 
 
-async def test_write_failure_no_longer_blocks_other_effectful_targets() -> None:
-    """未验证写不再阻断执行：后续调用照常执行，失败交给阈值收口。"""
+async def test_write_failure_blocks_overlapping_target_but_allows_independent_target() -> None:
+    """未验证写只阻断重叠目标；独立目标照常执行，未解决失败由收尾处理。"""
     invoked: list[str] = []
 
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
@@ -1094,8 +1094,8 @@ async def test_write_failure_no_longer_blocks_other_effectful_targets() -> None:
 
     result = await AgentRunner(provider=provider, registry=registry).run(_request())
 
-    assert result.status is AgentRunStatus.COMPLETED
-    assert invoked == ["first", "alias", "independent"]
+    assert result.status is AgentRunStatus.TOOL_FAILURE
+    assert invoked == ["first", "independent"]
 
 
 async def test_hard_tool_budget_stop_skips_failure_explanation() -> None:
@@ -1673,7 +1673,7 @@ async def test_scoped_read_denial_blocks_changed_parameters_and_allows_another_r
     assert (completed[1].outcome.evidence.diagnostic or {})["source_tool_call_id"] == "c1"
 
 
-async def test_unverified_write_no_longer_blocks_changed_or_other_targets() -> None:
+async def test_unverified_write_blocks_same_target_but_allows_independent_target() -> None:
     invoked: list[tuple[str, str]] = []
     completed: list[ToolCompleted] = []
 
@@ -1709,22 +1709,26 @@ async def test_unverified_write_no_longer_blocks_changed_or_other_targets() -> N
         ]
     )
 
-    result = await AgentRunner(provider=provider, registry=registry).run(
+    await AgentRunner(provider=provider, registry=registry).run(
         _request(), on_tool_completed=on_completed
     )
 
-    assert result.status is AgentRunStatus.NO_PROGRESS
-    assert invoked == [("c1", "a"), ("c2", "a")]
-    assert [item.outcome.error_code for item in completed] == [
-        "REMOTE_TIMEOUT",
-        "REMOTE_TIMEOUT",
-    ]
+    assert invoked == [("c1", "a"), ("c3", "b")]
+    assert completed[1].status == "BLOCKED"
+    assert completed[1].outcome.error_code == "TOOL_RETRY_UNSAFE"
+    diagnostic = completed[1].outcome.evidence.diagnostic or {}
+    assert diagnostic["gate_reason"] == "UNVERIFIED_WRITE"
+    assert diagnostic["source_tool_call_id"] == "c1"
+    assert diagnostic["trigger_tool_call_id"] == "c2"
+    assert completed[2].status == "OK"
 
 
-async def test_unknown_write_retry_runs_and_stops_on_the_threshold() -> None:
+async def test_unknown_write_retry_is_blocked_before_handler() -> None:
+    invoked: list[str] = []
     completed: list[ToolCompleted] = []
 
     async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        invoked.append(call.call_id)
         raise ToolError("REMOTE_TIMEOUT", "write outcome unknown", sent=True, outcome_known=False)
 
     async def on_completed(item: ToolCompleted) -> None:
@@ -1749,15 +1753,18 @@ async def test_unknown_write_retry_runs_and_stops_on_the_threshold() -> None:
         ]
     )
 
-    result = await AgentRunner(provider=provider, registry=registry).run(
+    await AgentRunner(provider=provider, registry=registry).run(
         _request(), on_tool_completed=on_completed
     )
 
-    assert result.status is AgentRunStatus.NO_PROGRESS
+    assert invoked == ["c1"]
     assert [item.outcome.error_code for item in completed] == [
         "REMOTE_TIMEOUT",
-        "REMOTE_TIMEOUT",
+        "TOOL_RETRY_UNSAFE",
     ]
+    diagnostic = completed[1].outcome.evidence.diagnostic or {}
+    assert diagnostic["gate_reason"] == "UNVERIFIED_WRITE"
+    assert diagnostic["source_tool_call_id"] == "c1"
 
 
 async def test_identical_failure_threshold_uses_the_latest_call_as_source() -> None:

@@ -269,7 +269,7 @@ def _build_executor_factory(
         export_client=ConsoleExecutionExportClient(
             settings.console_platform_url,
             service_token=settings.internal_service_token,
-            client=pools.control,
+            client=pools.egress,
         ),
     )
 

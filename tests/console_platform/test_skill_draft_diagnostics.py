@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import shutil
 import uuid
@@ -119,6 +120,39 @@ async def _create_draft(
     created = await service.create(tenant, owner, agent, key)
     await session.flush()
     return service, tenant, owner, agent, uuid.UUID(created["id"])
+
+
+async def test_draft_archive_binds_zip_to_the_locked_revision(
+    session: AsyncSession, draft_roots: Path,
+) -> None:
+    service, tenant, owner, agent, draft_id = await _create_draft(session)
+    view, _, etag = await service.archive(tenant, owner, agent, draft_id)
+    await session.commit()
+    unchanged, data, current_etag = await service.review_archive_by_key(
+        tenant, owner, agent, "diag-skill", if_none_match=etag
+    )
+    assert data is None and current_etag == etag
+    assert unchanged["id"] == view["id"]
+    await session.commit()
+
+    await service.write(
+        tenant, owner, agent, draft_id, path="SKILL.md",
+        content="# Updated", expected_revision=view["revision"],
+    )
+    async with get_session_factory()() as reader:
+        pending = asyncio.create_task(
+            SkillDraftService(reader).archive(tenant, owner, agent, draft_id, if_none_match=etag)
+        )
+        try:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(pending), timeout=0.1)
+        finally:
+            await session.commit()
+        updated, archive, next_etag = await pending
+    assert updated["revision"] == view["revision"] + 1
+    assert archive is not None and next_etag != etag
+    with zipfile.ZipFile(io.BytesIO(archive)) as package:
+        assert package.read("SKILL.md") == b"# Updated"
 
 
 async def test_get_and_status_report_changes_and_effective_artifact(

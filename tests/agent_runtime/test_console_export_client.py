@@ -74,6 +74,8 @@ async def test_export_task_uses_task_path() -> None:
                 "X-Export-Truncated": "false",
                 "X-Export-Complete": "true",
                 "X-Export-Event-Count": "1",
+                "X-Export-Omitted-Events": "unknown",
+                "X-Export-Total-Events": "unknown",
             },
         )
 
@@ -81,7 +83,7 @@ async def test_export_task_uses_task_path() -> None:
         "http://console",
         client=httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://console"),
     )
-    await client.export_task(
+    result = await client.export_task(
         tenant_id="tenant",
         task_id=uuid.uuid4(),
         store_format="json",
@@ -90,6 +92,7 @@ async def test_export_task_uses_task_path() -> None:
 
     assert "/internal/runtime/tasks/" in captured["url"]
     assert "format=json" in captured["url"]
+    assert result.omitted_events is None and result.total_events is None
 
 
 async def test_export_maps_console_error_envelope() -> None:

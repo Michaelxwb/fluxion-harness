@@ -311,25 +311,31 @@ class ConsoleExecutionExportClient:
         )
         if response.status_code >= 400:
             raise AppError(error_code_from_payload(ConsoleResolveClient._decode(response)))
-        filename = response.headers.get("X-Export-Filename", "")
-        if not filename:
+        required = (
+            "X-Export-Filename",
+            "X-Export-Truncated",
+            "X-Export-Complete",
+            "X-Export-Event-Count",
+            "X-Export-Omitted-Events",
+            "X-Export-Total-Events",
+            "Content-Type",
+        )
+        if any(not response.headers.get(name) for name in required):
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
         try:
-            event_count = int(response.headers.get("X-Export-Event-Count", "0"))
-            omitted_events = int(response.headers.get("X-Export-Omitted-Events", "0"))
-            total_events = int(
-                response.headers.get(
-                    "X-Export-Total-Events", str(event_count + omitted_events)
-                )
-            )
+            event_count = int(response.headers["X-Export-Event-Count"])
+            omitted = response.headers["X-Export-Omitted-Events"]
+            total = response.headers["X-Export-Total-Events"]
+            omitted_events = None if omitted == "unknown" else int(omitted)
+            total_events = None if total == "unknown" else int(total)
         except ValueError as exc:
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR)) from exc
         return ConsoleExportResult(
             content=response.content,
-            media_type=response.headers.get("Content-Type", "application/octet-stream").split(";", 1)[0],
-            filename=filename,
-            truncated=response.headers.get("X-Export-Truncated", "false") == "true",
-            complete=response.headers.get("X-Export-Complete", "false") == "true",
+            media_type=response.headers["Content-Type"].split(";", 1)[0],
+            filename=response.headers["X-Export-Filename"],
+            truncated=response.headers["X-Export-Truncated"] == "true",
+            complete=response.headers["X-Export-Complete"] == "true",
             event_count=event_count,
             omitted_events=omitted_events,
             total_events=total_events,

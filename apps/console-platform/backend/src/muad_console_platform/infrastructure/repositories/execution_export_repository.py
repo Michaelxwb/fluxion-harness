@@ -313,6 +313,19 @@ def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _record_truncation(
+    result: dict[str, int | bool], name: str, limit: int, total: int | None, observed: int
+) -> None:
+    result["truncated"] = True
+    limit_name = "task_events" if name == "task_child_events" else name
+    result[f"max_{limit_name}"] = limit
+    if total is None:
+        result[f"omitted_{name}_lower_bound"] = observed - limit
+    else:
+        result[f"omitted_{name}"] = total - limit
+        result[f"total_{name}"] = total
+
+
 class ExecutionExportRepository:
     def __init__(self, session: AsyncSession, settings: ExecutionExportSettings | None = None) -> None:
         self._session = session
@@ -375,6 +388,10 @@ class ExecutionExportRepository:
         row = (await self._session.execute(_SNAPSHOT_SQL)).mappings().one()
         return {key: str(row[key]) for key in row}
 
+    async def release(self) -> None:
+        """Release the read connection before CPU-heavy rendering."""
+        await self._session.close()
+
     async def run_bundle(self, tenant_id: str, run_id: uuid.UUID) -> ExecutionExportBundle | None:
         await self._begin_snapshot()
         run_row = (
@@ -407,17 +424,9 @@ class ExecutionExportRepository:
                 status="ok", rows=events.rows[: self._settings.max_events]
             )
             total_events = await self._count(_RUN_EVENT_COUNT_SQL, params, section="canonical_event")
-            truncation.update(
-                truncated=True,
-                omitted_events=(
-                    max(0, total_events - self._settings.max_events)
-                    if total_events is not None
-                    else len(events.rows) - self._settings.max_events
-                ),
-                max_events=self._settings.max_events,
+            _record_truncation(
+                truncation, "events", self._settings.max_events, total_events, len(events.rows)
             )
-            if total_events is not None:
-                truncation["total_events"] = total_events
 
         operations = sections.get("runtime.tool_operation")
         operation_rows = operations.rows if operations and operations.status == "ok" else ()
@@ -444,19 +453,10 @@ class ExecutionExportRepository:
                 },
                 section="task_children",
             )
-            omitted = (
-                max(0, total_children - self._settings.max_task_children)
-                if total_children is not None
-                else len(tasks.rows) - self._settings.max_task_children
+            _record_truncation(
+                truncation, "task_children", self._settings.max_task_children, total_children, len(tasks.rows)
             )
             tasks = ExportSection(status="ok", rows=tasks.rows[: self._settings.max_task_children])
-            truncation.update(
-                truncated=True,
-                omitted_task_children=omitted,
-                max_task_children=self._settings.max_task_children,
-            )
-            if total_children is not None:
-                truncation["total_task_children"] = total_children
         sections["task.task_execution"] = tasks
         if tasks.status != "ok":
             warnings.append(
@@ -480,19 +480,11 @@ class ExecutionExportRepository:
                 {"tenant_id": tenant_id, "task_ids": task_ids},
                 section="task_events",
             )
-            omitted = (
-                max(0, total_task_events - self._settings.max_task_events)
-                if total_task_events is not None
-                else len(task_events.rows) - self._settings.max_task_events
+            _record_truncation(
+                truncation, "task_events", self._settings.max_task_events,
+                total_task_events, len(task_events.rows),
             )
             task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
-            truncation.update(
-                truncated=True,
-                omitted_task_events=omitted,
-                max_task_events=self._settings.max_task_events,
-            )
-            if total_task_events is not None:
-                truncation["total_task_events"] = total_task_events
         sections["task.task_event"] = task_events
         if task_events.status != "ok":
             warnings.append(
@@ -583,19 +575,11 @@ class ExecutionExportRepository:
                 {"tenant_id": tenant_id, "task_ids": [task_id]},
                 section="task_events",
             )
-            omitted = (
-                max(0, total_task_events - self._settings.max_task_events)
-                if total_task_events is not None
-                else len(task_events.rows) - self._settings.max_task_events
+            _record_truncation(
+                truncation, "task_events", self._settings.max_task_events,
+                total_task_events, len(task_events.rows),
             )
             task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
-            truncation.update(
-                truncated=True,
-                omitted_task_events=omitted,
-                max_task_events=self._settings.max_task_events,
-            )
-            if total_task_events is not None:
-                truncation["total_task_events"] = total_task_events
         sections["task.task_event"] = task_events
 
         children = await self._read(
@@ -610,19 +594,11 @@ class ExecutionExportRepository:
                 {**params, "task_id": task_id},
                 section="task_children",
             )
-            omitted = (
-                max(0, total_children - self._settings.max_task_children)
-                if total_children is not None
-                else len(children.rows) - self._settings.max_task_children
+            _record_truncation(
+                truncation, "task_children", self._settings.max_task_children,
+                total_children, len(children.rows),
             )
             children = ExportSection(status="ok", rows=children.rows[: self._settings.max_task_children])
-            truncation.update(
-                truncated=True,
-                omitted_task_children=omitted,
-                max_task_children=self._settings.max_task_children,
-            )
-            if total_children is not None:
-                truncation["total_task_children"] = total_children
         sections["task.task_execution"] = children
 
         child_ids = _ids(children.rows, "id") if children.status == "ok" else []
@@ -641,21 +617,13 @@ class ExecutionExportRepository:
                 {"tenant_id": tenant_id, "task_ids": child_ids},
                 section="task_events",
             )
-            omitted = (
-                max(0, total_task_events - self._settings.max_task_events)
-                if total_task_events is not None
-                else len(child_events.rows) - self._settings.max_task_events
+            _record_truncation(
+                truncation, "task_child_events", self._settings.max_task_events,
+                total_task_events, len(child_events.rows),
             )
             child_events = ExportSection(
                 status="ok", rows=child_events.rows[: self._settings.max_task_events]
             )
-            truncation.update(
-                truncated=True,
-                omitted_task_child_events=omitted,
-                max_task_events=self._settings.max_task_events,
-            )
-            if total_task_events is not None:
-                truncation["total_task_child_events"] = total_task_events
         sections["task.task_event.children"] = child_events
 
         # TASK 自己的审计/操作/产物不依赖 source_run_id：定时任务没有来源 Run 也要可复盘。

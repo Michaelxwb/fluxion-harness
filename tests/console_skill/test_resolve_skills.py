@@ -13,6 +13,7 @@ from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.control import Skill, SkillArtifact
 from muad_console_platform.infrastructure.skill_artifact_store import write_artifact
 from muad_console_platform.infrastructure.skill_validator import checksum_of
+from muad_contracts.resolve import EXECUTION_EXPORT_SKILL_KEY
 from sqlalchemy import select
 
 from console_skill.conftest import ARTIFACT_CHECKSUM, SkillContext
@@ -84,6 +85,32 @@ async def test_resolve_excludes_selected_for_ungranted_user(
 ) -> None:
     data = await _resolve(client, skill_env, actor_user_id=str(skill_env.other_user_id))
     assert {skill["key"] for skill in data["skills"]} == {"skill-all"}
+
+
+@pytest.mark.parametrize(
+    ("source", "scope", "enabled"),
+    [
+        ("ADMIN", "SELECTED", True),
+        ("ADMIN", "ALL", False),
+        ("SYSTEM", "ALL", False),
+        ("USER", "SELECTED", False),
+    ],
+)
+async def test_execution_export_requires_an_explicit_grant(
+    client: AsyncClient, skill_env: SkillContext, source: str, scope: str, enabled: bool,
+) -> None:
+    async with get_session_factory()() as session:
+        skill = await session.get(Skill, skill_env.skill_selected_granted_id)
+        assert skill is not None
+        skill.key = EXECUTION_EXPORT_SKILL_KEY
+        skill.source = source
+        skill.user_scope = scope
+        await session.commit()
+
+    authorized = await _resolve(client, skill_env)
+    ungranted = await _resolve(client, skill_env, actor_user_id=str(skill_env.other_user_id))
+    assert any(skill["key"] == EXECUTION_EXPORT_SKILL_KEY for skill in authorized["skills"]) is enabled
+    assert all(skill["key"] != EXECUTION_EXPORT_SKILL_KEY for skill in ungranted["skills"])
 
 
 async def test_resolve_excludes_disabled_skill(

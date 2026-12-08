@@ -230,7 +230,7 @@ def _fingerprint(body: DeliveryRequest) -> str:
     `IDEMPOTENCY_MISMATCH`，而不是拿上一次的成功冒充这一次。
     """
     artifact = body.message.artifact
-    identity = {
+    identity: dict[str, object] = {
         "endpoint": DELIVERY_ENDPOINT,
         "tenant_id": body.tenant_id,
         "delivery_key": body.delivery_key,
@@ -250,6 +250,8 @@ def _fingerprint(body: DeliveryRequest) -> str:
             for item in body.message.attachments
         ),
     }
+    if body.file_only:
+        identity["file_only"] = True
     canonical = canonical_json(identity)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -461,6 +463,7 @@ async def _build_command(
         payload={"question": True} if message.type == "question" else {},
         artifact=artifact,
         attachments=tuple(message.attachments),
+        file_only=body.file_only,
         delivery_key=body.delivery_key,
         target_key=body.target_key,
         delivery_attempt_id=body.delivery_attempt_id,
@@ -815,7 +818,11 @@ async def _deliver(
     if not isinstance(adapter, OutboundArtifactDelivery):
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
     return await adapter.deliver_artifact(
-        body.route, artifact, tenant_id=body.tenant_id, run_id=body.run_id
+        body.route,
+        artifact,
+        tenant_id=body.tenant_id,
+        run_id=body.run_id,
+        file_only=body.file_only,
     )
 
 
@@ -846,6 +853,7 @@ async def _deliver_with_attachments(
             attachment,
             tenant_id=body.tenant_id,
             run_id=body.run_id,
+            file_only=body.file_only,
         )
         if outcome.outcome == "DEGRADED":
             degraded.append(outcome)

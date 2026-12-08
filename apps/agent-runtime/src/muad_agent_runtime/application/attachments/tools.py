@@ -35,7 +35,7 @@ from muad_agent_core.tools import (
 )
 from muad_agent_core.tools.attachments import TextCursor, decode_cursor, encode_cursor, read_text_segment
 from muad_agent_core.tools.outcome import unconfirmed_delivery_outcome
-from muad_agent_tools.ports import DeliveryOutcome, DeliveryReceipt
+from muad_agent_tools.ports import DeliveryOutcome, DeliveryReceipt, ExportArtifactSource
 from muad_artifact_store import NfsArtifactStore
 from muad_common import process_settings
 from muad_contracts import (
@@ -1053,11 +1053,15 @@ class AttachmentToolSet:
         return self._delivery_tool_result(receipt)
 
     async def deliver_registered_by_id(
-        self, artifact_id: str, *, allow_internal: bool = False
+        self,
+        artifact_id: str,
+        *,
+        allow_internal: bool = False,
     ) -> DeliveryReceipt:
         """Public adapter entry for tools that already hold an artifact id."""
         return await self.deliver_registered(
-            await self._load(artifact_id), allow_internal=allow_internal
+            await self._load(artifact_id),
+            allow_internal=allow_internal,
         )
 
     async def deliver_registered(
@@ -1131,12 +1135,14 @@ class AttachmentToolSet:
         """外部推送通道的交付：网关负责真实发送，结论只认它回来的真实结局。"""
         if self._delivery_client is None or self._delivery_route is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前会话没有可交付的通道，产物发不出去")
+        source = (row.metadata_json or {}).get("source")
         request = DeliveryRequest(
             tenant_id=self._tenant_id,
             delivery_key=f"run:{self._run_id}:{row.id}",
             route=self._delivery_route,
             agent_id=self._agent_id,
             platform_user_id=self._user_id,
+            file_only=isinstance(source, str) and source in ExportArtifactSource,
             message=DeliveryMessage(
                 type="image" if artifact_kind(row) == "IMAGE" else "artifact",
                 artifact=attachment_ref(row),

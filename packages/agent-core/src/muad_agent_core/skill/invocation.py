@@ -6,6 +6,7 @@ script is the default entrypoint. This module has no I/O and does not execute th
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
@@ -273,7 +274,27 @@ def _coerce_number(
             allowed_values=allowed_values,
             detail={"validator": "type", "expected": declared},
         )
-    return int(text) if declared == "integer" else float(text)
+    try:
+        value = int(text) if declared == "integer" else float(text)
+    except (ValueError, OverflowError) as exc:
+        raise SkillInvocationError(
+            field=field,
+            reason="INVALID_VALUE",
+            repair="FIX_SKILL_ARGV",
+            invocation="argv",
+            allowed_values=allowed_values,
+            detail={"validator": "type", "expected": declared},
+        ) from exc
+    if isinstance(value, float) and not math.isfinite(value):
+        raise SkillInvocationError(
+            field=field,
+            reason="INVALID_VALUE",
+            repair="FIX_SKILL_ARGV",
+            invocation="argv",
+            allowed_values=allowed_values,
+            detail={"validator": "type", "expected": declared},
+        )
+    return value
 
 
 def _check_required(

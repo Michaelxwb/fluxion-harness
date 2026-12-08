@@ -250,6 +250,7 @@ class RecordingChannel:
         tenant_id: str,
         run_id: str | None,
         reply_ref: str | None,
+        file_only: bool = False,
     ) -> tuple[str, str | None]:
         assert self.artifacts is not None
         self.artifacts.append((artifact, reply_ref))

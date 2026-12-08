@@ -54,6 +54,26 @@ def test_members_keep_bytes_and_skip_directories() -> None:
     assert members[2].data == bytes(range(256))
 
 
+def test_wrapped_package_root_is_normalized_to_the_package_root() -> None:
+    members = extract_package_members(
+        _zip(
+            [
+                ("README.md", b"Metadata outside the Skill root"),
+                ("sample/SKILL.md", b"# wrapped"),
+                ("sample/scripts/run.py", b"print(1)\n"),
+                ("sample/assets/logo.png", bytes(range(16))),
+            ]
+        )
+    )
+
+    assert [member.path for member in members] == [
+        "SKILL.md",
+        "scripts/run.py",
+        "assets/logo.png",
+    ]
+    assert members[2].data == bytes(range(16))
+
+
 def test_empty_archive_yields_no_members() -> None:
     assert extract_package_members(_zip([])) == ()
 

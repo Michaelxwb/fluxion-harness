@@ -24,7 +24,12 @@ from muad_agent_core.tools import (
     ToolResult,
     static_write_targets,
 )
-from muad_agent_core.tools.outcome import unconfirmed_delivery_outcome
+from muad_agent_core.tools.outcome import (
+    tool_exception_outcome,
+    unconfirmed_delivery_outcome,
+)
+from muad_contracts import SkillSource
+from muad_contracts.resolve import EXECUTION_EXPORT_SKILL_KEY as EXECUTION_EXPORT_SKILL_KEY
 from muad_contracts.tool_runtime import ToolRetrySafety
 
 from ..ports import (
@@ -32,15 +37,17 @@ from ..ports import (
     ConsoleExportPort,
     DeliveryOutcome,
     DeliveryPort,
+    DeliveryReceipt,
+    DraftArchive,
     DraftPort,
     ExecutionLookupPort,
+    ExportArtifactSource,
     PortError,
     RegisteredArtifact,
     SkillCatalogPort,
     TerminalRunOutcome,
 )
 
-EXECUTION_EXPORT_SKILL_KEY = "execution-export"
 EXPORT_EXECUTION_RECORD_TOOL = "export_execution_record"
 EXPORT_SKILL_PACKAGE_TOOL = "export_skill_package"
 
@@ -50,7 +57,16 @@ _ALLOWED_ARGUMENTS = frozenset({"kind", "execution_id", "outcome", "format"})
 
 
 def execution_export_enabled(skills: Sequence[object]) -> bool:
-    return any(getattr(skill, "key", None) == EXECUTION_EXPORT_SKILL_KEY for skill in skills)
+    """Only the administrator-managed execution-export Skill opens this capability.
+
+    A user-owned draft with a colliding key must never inherit tenant-wide execution
+    export authority. Console resolves the ADMIN Skill only through an explicit grant.
+    """
+    return any(
+        getattr(skill, "key", None) == EXECUTION_EXPORT_SKILL_KEY
+        and getattr(skill, "source", None) == SkillSource.ADMIN
+        for skill in skills
+    )
 
 
 def _invalid(message: str) -> ToolError:
@@ -62,19 +78,29 @@ def _code_of(exc: BaseException, fallback: str) -> str:
     return code if isinstance(code, str) and code else fallback
 
 
-def _delivery_payload(receipt: Any) -> tuple[str, str]:
-    delivery = {
-        DeliveryOutcome.DELIVERED: "DELIVERED",
-        DeliveryOutcome.UNCONFIRMED: "UNCONFIRMED",
-        DeliveryOutcome.FAILED: "FAILED",
-        DeliveryOutcome.DEGRADED: "FAILED",
-    }[receipt.outcome]
-    detail = (
-        "channel does not support direct file delivery"
-        if receipt.outcome is DeliveryOutcome.DEGRADED
-        else receipt.text
-    )
-    return delivery, detail
+def _delivery_payload(receipt: DeliveryReceipt) -> tuple[str, str]:
+    if receipt.outcome is DeliveryOutcome.DEGRADED:
+        return "FAILED", "channel does not support direct file delivery"
+    return receipt.outcome.value, receipt.text
+
+
+def _delivery_result(
+    payload: Mapping[str, object], receipt: DeliveryReceipt, delivery_detail: str,
+) -> ToolResult:
+    body = json.dumps(payload, ensure_ascii=False)
+    if receipt.outcome is DeliveryOutcome.UNCONFIRMED:
+        return ToolResult(body, outcome=unconfirmed_delivery_outcome())
+    if receipt.outcome in {DeliveryOutcome.FAILED, DeliveryOutcome.DEGRADED}:
+        return ToolResult(
+            body,
+            outcome=tool_exception_outcome(
+                code="DELIVERY_FAILED",
+                message=delivery_detail,
+                retryable=False,
+                sent=receipt.outcome is DeliveryOutcome.DEGRADED,
+            ),
+        )
+    return ToolResult(body)
 
 
 def _safe_component(value: str, *, fallback: str) -> str:
@@ -82,9 +108,9 @@ def _safe_component(value: str, *, fallback: str) -> str:
     return safe or fallback
 
 
-def _int_field(metadata: Mapping[str, object], key: str) -> int:
+def _int_field(metadata: Mapping[str, object], key: str) -> int | None:
     value = metadata.get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _text_field(metadata: Mapping[str, object], key: str) -> str:
@@ -203,7 +229,7 @@ class ExecutionExportTool:
         assert execution_id is not None
         relative_path = f"exports/{kind}/{execution_id}.{store_format}"
         existing = await self._writer.find(
-            relative_path=relative_path, source="execution-export"
+            relative_path=relative_path, source=ExportArtifactSource.EXECUTION
         )
         if existing is not None:
             return await self._deliver(existing, deduplicated=True)
@@ -231,7 +257,7 @@ class ExecutionExportTool:
 
         metadata: dict[str, object] = {
             "relative_path": relative_path,
-            "source": "execution-export",
+            "source": ExportArtifactSource.EXECUTION,
             "target_kind": kind,
             "target_id": str(execution_id),
             "format": store_format,
@@ -273,10 +299,29 @@ class ExecutionExportTool:
             "delivery": delivery,
             "delivery_detail": delivery_detail,
         }
-        body = json.dumps(payload, ensure_ascii=False)
-        if delivery == "UNCONFIRMED":
-            return ToolResult(body, outcome=unconfirmed_delivery_outcome())
-        return ToolResult(body)
+        return _delivery_result(payload, receipt, delivery_detail)
+
+
+def _draft_selector(arguments: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    if "skill_key" in arguments:
+        raise _invalid("skill_key is not valid for source=draft")
+    draft_id, key = arguments.get("draft_id"), arguments.get("key")
+    if (draft_id is None) == (key is None):
+        raise _invalid("exactly one of draft_id or key is required for source=draft")
+    if draft_id is not None:
+        if not isinstance(draft_id, str) or not draft_id.strip():
+            raise _invalid("draft_id must be a non-empty string")
+        try:
+            return str(uuid.UUID(draft_id.strip())), None
+        except ValueError as exc:
+            raise _invalid("draft_id must be a valid UUID") from exc
+    if not isinstance(key, str) or not key.strip():
+        raise _invalid("key must be a non-empty string")
+    return None, key.strip()
+
+
+def _draft_path(archive: DraftArchive) -> str:
+    return f"exports/draft/{archive.draft_id}-r{archive.revision}.zip"
 
 
 class SkillPackageExportTool:
@@ -294,6 +339,7 @@ class SkillPackageExportTool:
         self._drafts = drafts
         self._writer = writer
         self._delivery = delivery
+        self._draft_etags: dict[tuple[str, str], str] = {}
 
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -333,89 +379,94 @@ class SkillPackageExportTool:
         source = arguments.get("source", "skill")
         if source not in {"skill", "draft"}:
             raise _invalid("source must be skill or draft")
-        if source == "skill":
-            skill_key = arguments.get("skill_key")
-            if not isinstance(skill_key, str) or not skill_key.strip():
-                raise _invalid("skill_key is required for source=skill")
-            for forbidden in ("draft_id", "key"):
-                if forbidden in arguments:
-                    raise _invalid(f"{forbidden} is not valid for source=skill")
-            skill_key = skill_key.strip()
-            safe_key = _safe_component(skill_key, fallback="skill")
-            relative_path = f"exports/skill/{safe_key}.zip"
-            existing = await self._writer.find(
-                relative_path=relative_path, source="skill-export"
-            )
-            if existing is not None:
-                return await self._deliver(existing, deduplicated=True)
-            try:
-                package = await self._catalog.raw_package(skill_key)
-            except PortError as exc:
-                raise ToolError(exc.code, exc.message) from exc
-            if package is None:
-                raise ToolError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
-            safe_version = _safe_component(package.version, fallback="skill")
-            filename = package.filename or f"{safe_key}-{safe_version}.zip"
-            metadata: dict[str, object] = {
-                "relative_path": relative_path,
-                "source": "skill-export",
-                "skill_key": skill_key,
-                "version": package.version,
-            }
-            content = package.content
-            media_type = package.media_type
-        else:
-            draft_id = arguments.get("draft_id")
-            key = arguments.get("key")
-            if "skill_key" in arguments:
-                raise _invalid("skill_key is not valid for source=draft")
-            if draft_id is not None and (
-                not isinstance(draft_id, str) or not draft_id.strip()
-            ):
-                raise _invalid("draft_id must be a non-empty string")
-            if key is not None and (not isinstance(key, str) or not key.strip()):
-                raise _invalid("key must be a non-empty string")
-            if (draft_id is None) == (key is None):
-                raise _invalid("exactly one of draft_id or key is required for source=draft")
-            try:
-                archive = await self._drafts.archive(
-                    draft_id=draft_id if isinstance(draft_id, str) else None,
-                    key=key if isinstance(key, str) else None,
-                )
-            except PortError as exc:
-                raise ToolError(exc.code, exc.message) from exc
-            if archive is None:
-                raise ToolError("COMMON_NOT_FOUND", "draft archive was not found")
-            fallback = str(draft_id or key)
-            safe_draft = _safe_component(fallback, fallback="draft")
-            relative_path = f"exports/draft/{safe_draft}-r{archive.revision}.zip"
-            existing = await self._writer.find(
-                relative_path=relative_path, source="draft-export"
-            )
-            if existing is not None:
-                return await self._deliver(existing, deduplicated=True)
-            filename = archive.filename or f"draft-{safe_draft}-r{archive.revision}.zip"
-            metadata = {
-                "relative_path": relative_path,
-                "source": "draft-export",
-                "draft_id": draft_id,
-                "key": key,
-                "revision": archive.revision,
-            }
-            content = archive.content
-            media_type = "application/zip"
-
         try:
-            record = await self._writer.save(
-                content,
-                filename=filename,
-                media_type=media_type,
-                kind="DOCUMENT",
-                metadata=metadata,
+            if source == "skill":
+                return await self._export_skill(arguments)
+            return await self._export_draft(arguments)
+        except PortError as exc:
+            raise ToolError(exc.code, exc.message) from exc
+
+    async def _export_skill(self, arguments: Mapping[str, Any]) -> ToolResult:
+        skill_key = arguments.get("skill_key")
+        if not isinstance(skill_key, str) or not skill_key.strip():
+            raise _invalid("skill_key is required for source=skill")
+        for forbidden in ("draft_id", "key"):
+            if forbidden in arguments:
+                raise _invalid(f"{forbidden} is not valid for source=skill")
+        skill_key = skill_key.strip()
+        artifact_id = self._catalog.artifact_id(skill_key)
+        if artifact_id is None:
+            raise ToolError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
+        relative_path = f"exports/skill/{artifact_id}.zip"
+        existing = await self._writer.find(relative_path=relative_path, source=ExportArtifactSource.SKILL)
+        if existing is not None:
+            return await self._deliver(existing, deduplicated=True)
+
+        package = await self._catalog.raw_package(skill_key)
+        if package is None:
+            raise ToolError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
+        safe_key = _safe_component(skill_key, fallback="skill")
+        safe_version = _safe_component(package.version, fallback=artifact_id)
+        record = await self._save_package(
+            package.content,
+            filename=package.filename or f"{safe_key}-{safe_version}.zip",
+            media_type=package.media_type,
+            metadata={
+                "relative_path": relative_path,
+                "source": ExportArtifactSource.SKILL,
+                "skill_key": skill_key,
+                "skill_artifact_id": artifact_id,
+                "version": package.version,
+            },
+        )
+        return await self._deliver(record, deduplicated=False)
+
+    async def _export_draft(self, arguments: Mapping[str, Any]) -> ToolResult:
+        draft_id, key = _draft_selector(arguments)
+        selector = ("id", draft_id) if draft_id is not None else ("key", str(key))
+        archive = await self._drafts.archive(
+            draft_id=draft_id, key=key, if_none_match=self._draft_etags.get(selector)
+        )
+        existing = await self._writer.find(
+            relative_path=_draft_path(archive), source=ExportArtifactSource.DRAFT
+        )
+        if existing is not None:
+            self._remember_draft(archive)
+            return await self._deliver(existing, deduplicated=True)
+
+        if archive.content is None:
+            archive = await self._drafts.archive(draft_id=draft_id, key=key)
+            if archive.content is None:
+                raise ToolError("DRAFT_ARCHIVE_UNAVAILABLE", "draft archive body is missing")
+
+        record = await self._save_package(
+            archive.content,
+            filename=f"draft-{archive.draft_id}-r{archive.revision}.zip",
+            media_type="application/zip",
+            metadata={
+                "relative_path": _draft_path(archive),
+                "source": ExportArtifactSource.DRAFT,
+                "draft_id": archive.draft_id,
+                "key": archive.key,
+                "revision": archive.revision,
+            },
+        )
+        self._remember_draft(archive)
+        return await self._deliver(record, deduplicated=False)
+
+    def _remember_draft(self, archive: DraftArchive) -> None:
+        self._draft_etags[("id", archive.draft_id)] = archive.etag
+        self._draft_etags[("key", archive.key)] = archive.etag
+
+    async def _save_package(
+        self, content: bytes, *, filename: str, media_type: str, metadata: Mapping[str, object],
+    ) -> RegisteredArtifact:
+        try:
+            return await self._writer.save(
+                content, filename=filename, media_type=media_type, kind="DOCUMENT", metadata=metadata
             )
         except Exception as exc:  # noqa: BLE001
             raise ToolError(_code_of(exc, "EXPORT_FAILED"), str(exc)) from exc
-        return await self._deliver(record, deduplicated=False)
 
     async def _deliver(
         self, record: RegisteredArtifact, *, deduplicated: bool
@@ -424,7 +475,7 @@ class SkillPackageExportTool:
         delivery, delivery_detail = _delivery_payload(receipt)
         metadata = record.metadata
         payload_source = (
-            "skill" if _text_field(metadata, "source") == "skill-export" else "draft"
+            "skill" if _text_field(metadata, "source") == ExportArtifactSource.SKILL else "draft"
         )
         payload = {
             "artifact_id": record.ref.artifact_id,
@@ -442,10 +493,7 @@ class SkillPackageExportTool:
             payload["draft_id"] = _text_field(metadata, "draft_id")
             payload["key"] = _text_field(metadata, "key")
             payload["revision"] = _int_field(metadata, "revision")
-        body = json.dumps(payload, ensure_ascii=False)
-        if delivery == "UNCONFIRMED":
-            return ToolResult(body, outcome=unconfirmed_delivery_outcome())
-        return ToolResult(body)
+        return _delivery_result(payload, receipt, delivery_detail)
 
 
 def register_skill_package_export_tool(

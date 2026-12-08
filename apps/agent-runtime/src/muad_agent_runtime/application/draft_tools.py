@@ -22,7 +22,7 @@ from typing import Any, NoReturn
 
 from muad_agent_core.skill.draft_shell import DraftShellArchive, DraftShellChange, DraftShellError
 from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolResult
-from muad_agent_tools.ports import PortError, SkillCatalogPort
+from muad_agent_tools.ports import DraftArchive, PortError, SkillCatalogPort
 
 from .draft_import import ArtifactPackageReader, PackageImportError, extract_package_members
 from .skill_draft_client import ConsoleSkillDraftClient
@@ -146,29 +146,30 @@ class SkillDraftTools:
     def _identity(self) -> tuple[str, str]:
         return str(self._context.tenant_id), str(self._context.owner_user_id)
 
-    async def review_archive(self, key: str) -> DraftShellArchive:
+    async def archive(
+        self, *, draft_id: str | None = None, key: str | None = None,
+        if_none_match: str | None = None,
+    ) -> DraftArchive:
         tenant_id, owner_user_id = self._identity
-        return await self._client.review_archive(
-            key, tenant_id=tenant_id, owner_user_id=owner_user_id,
-            agent_id=str(self._context.agent_id),
-        )
-
-    async def review_archive_by_id(self, draft_id: str) -> DraftShellArchive:
-        """Console 只有 by-key review-archive；先按受信身份取 key，再走同一取件口径。"""
-        tenant_id, owner_user_id = self._identity
-        metadata = await self._client.metadata(
-            draft_id,
+        return await self._client.export_archive(
+            draft_id=draft_id,
+            key=key,
             tenant_id=tenant_id,
             owner_user_id=owner_user_id,
             agent_id=str(self._context.agent_id),
+            if_none_match=if_none_match,
         )
-        key = metadata.get("key")
-        if not isinstance(key, str) or not key.strip():
-            raise DraftShellError(
-                "COMMON_VALIDATION_ERROR",
-                f"draft {draft_id} has no key",
-            )
-        return await self.review_archive(key)
+
+    async def review_archive(self, key: str) -> DraftShellArchive:
+        archive = await self.archive(key=key)
+        if archive.content is None:
+            raise DraftShellError("COMMON_INTERNAL_ERROR", "draft review archive body is missing")
+        return DraftShellArchive(
+            draft_id=archive.draft_id,
+            revision=archive.revision,
+            zip_bytes=archive.content,
+            agent_id=str(self._context.agent_id),
+        )
 
     def definitions(self) -> tuple[ToolDefinition, ...]:
         """单一入口：模型用 action 选择操作，不再暴露 8 个独立工具。"""
@@ -416,15 +417,6 @@ class SkillDraftTools:
                 raise DraftShellError(
                     "COMMON_VALIDATION_ERROR", "artifact_id and skill_key are mutually exclusive"
                 )
-            draft_id, resolved = await self._resolve_draft(arguments)
-            revision = _optional_int(arguments, "expected_revision") or resolved
-            if revision is None:
-                revision = await self._current_revision(
-                    draft_id,
-                    tenant_id,
-                    owner_user_id,
-                    str(self._context.agent_id),
-                )
             package_version = ""
             if skill_key:
                 if self._catalog is None:
@@ -451,6 +443,12 @@ class SkillDraftTools:
                     artifact_id, tenant_id=tenant_id, owner_user_id=owner_user_id
                 )
             members = extract_package_members(raw)
+            draft_id, resolved = await self._resolve_draft(arguments)
+            revision = _optional_int(arguments, "expected_revision") or resolved
+            if revision is None:
+                revision = await self._current_revision(
+                    draft_id, tenant_id, owner_user_id, str(self._context.agent_id)
+                )
             source = (
                 {"skill_key": skill_key, "version": package_version}
                 if skill_key

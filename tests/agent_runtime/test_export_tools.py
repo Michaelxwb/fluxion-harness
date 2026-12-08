@@ -18,6 +18,7 @@ from muad_agent_tools.runtime.exports import (
     execution_export_enabled,
     register_execution_export_tool,
 )
+from muad_contracts import SkillSource
 
 
 def _call(**arguments: object) -> ToolCall:
@@ -51,6 +52,8 @@ class FakeConsole:
             truncated=False,
             complete=True,
             event_count=2,
+            omitted_events=0,
+            total_events=2,
         )
 
 
@@ -286,6 +289,9 @@ async def test_degraded_delivery_fails_without_link() -> None:
     assert '"delivery": "FAILED"' in result.content
     assert "https://" not in result.content
     assert "does not support direct file" in result.content
+    assert result.outcome is not None
+    assert result.outcome.error_code == "DELIVERY_FAILED"
+    assert result.outcome.business_status.value == "FAILED"
 
 
 @pytest.mark.asyncio
@@ -301,9 +307,17 @@ async def test_json_format_is_forwarded() -> None:
     assert console.task_calls[0]["store_format"] == "json"
 
 
-def test_execution_export_gate_uses_skill_key() -> None:
-    assert execution_export_enabled([SimpleNamespace(key=EXECUTION_EXPORT_SKILL_KEY)])
-    assert not execution_export_enabled([SimpleNamespace(key="other")])
+def test_execution_export_gate_requires_the_admin_managed_skill() -> None:
+    assert execution_export_enabled(
+        [SimpleNamespace(key=EXECUTION_EXPORT_SKILL_KEY, source=SkillSource.ADMIN)]
+    )
+    assert not execution_export_enabled(
+        [SimpleNamespace(key=EXECUTION_EXPORT_SKILL_KEY, source=SkillSource.USER)]
+    )
+    assert not execution_export_enabled(
+        [SimpleNamespace(key=EXECUTION_EXPORT_SKILL_KEY, source=SkillSource.SYSTEM)]
+    )
+    assert not execution_export_enabled([SimpleNamespace(key="other", source=SkillSource.ADMIN)])
 
 
 def test_register_execution_export_tool_is_gated() -> None:
@@ -323,7 +337,7 @@ def test_register_execution_export_tool_is_gated() -> None:
     assert not registry.list()
     assert register_execution_export_tool(
         registry,
-        skills=[SimpleNamespace(key=EXECUTION_EXPORT_SKILL_KEY)],
+        skills=[SimpleNamespace(key=EXECUTION_EXPORT_SKILL_KEY, source=SkillSource.ADMIN)],
         **common,  # type: ignore[arg-type]
     )
     assert [item.name for item in registry.list()] == ["export_execution_record"]

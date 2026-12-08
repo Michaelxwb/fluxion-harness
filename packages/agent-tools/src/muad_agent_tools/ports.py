@@ -26,8 +26,8 @@ class ConsoleExportResult:
     truncated: bool
     complete: bool
     event_count: int
-    omitted_events: int = 0
-    total_events: int = 0
+    omitted_events: int | None
+    total_events: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,15 +35,18 @@ class PackageArchive:
     content: bytes
     checksum: str
     version: str = ""
+    artifact_id: str = ""
     media_type: str = "application/zip"
     filename: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class DraftArchive:
-    content: bytes
+    content: bytes | None
     revision: int
-    filename: str = ""
+    draft_id: str
+    key: str
+    etag: str
 
 
 class PortError(RuntimeError):
@@ -53,6 +56,12 @@ class PortError(RuntimeError):
         self.code = code
         self.message = message
         super().__init__(message)
+
+
+class ExportArtifactSource(StrEnum):
+    EXECUTION = "execution-export"
+    SKILL = "skill-export"
+    DRAFT = "draft-export"
 
 
 class DeliveryOutcome(StrEnum):
@@ -130,6 +139,8 @@ class DeliveryPort(Protocol):
 
 
 class SkillCatalogPort(Protocol):
+    def artifact_id(self, skill_key: str) -> str | None: ...
+
     async def raw_package(self, skill_key: str) -> PackageArchive | None: ...
 
 
@@ -139,7 +150,8 @@ class DraftPort(Protocol):
         *,
         draft_id: str | None = None,
         key: str | None = None,
-    ) -> DraftArchive | None: ...
+        if_none_match: str | None = None,
+    ) -> DraftArchive: ...
 
 
 __all__ = [
@@ -152,6 +164,7 @@ __all__ = [
     "DraftArchive",
     "DraftPort",
     "ExecutionLookupPort",
+    "ExportArtifactSource",
     "PackageArchive",
     "PortError",
     "RegisteredArtifact",

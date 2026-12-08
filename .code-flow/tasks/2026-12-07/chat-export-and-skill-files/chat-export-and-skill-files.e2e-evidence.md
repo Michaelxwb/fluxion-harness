@@ -253,3 +253,19 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - 回归测试：`test_import_from_effective_skill_reads_the_snapshot_package`、缺失 Skill、互斥参数、catalog 装配；相关 61 passed；`mypy apps packages` 736 files clean。
 
 注意：`self-skill-creator` 0.1.6 zip 已重建，需要重新导入 Console；Runtime 需要重启加载 `skill_draft` 新参数。
+
+## GPT review 修复复检（2026-12-08，未提交）
+
+按 review 结论复检并修复：
+
+- 授权身份：`execution_export_enabled` 要求 `key=execution-export` 且 `source == ADMIN 且 user_scope == SELECTED`；USER 同名 Skill 不再生效。
+- 未知写门禁：同操作/重叠写目标在派发前返回 `TOOL_RETRY_UNSAFE`；独立目标继续，重复失败仍由阈值收口。
+- 交付语义：`DeliveryRequest.file_only` 传到 gateway/WeCom；超限不签发/发送取件链接；导出工具对 `FAILED/DEGRADED` 返回 typed `DELIVERY_FAILED`。
+- 导出最终化：max_events 精确、max_bytes 硬上限、非终态 complete=false、TASK 计数使用 task event 键；本地复现 max_events=3 返回 3、TASK 65→40 summary/header 一致、1024 字节预算明确报错。
+- 去重：正式包路径用冻结 artifact_id，草稿用实际 draft_id + revision；草稿按 ID 直接取 archive，不走 key 转查。
+- 包根：单层包装 `sample/SKILL.md` 导入归一化为 `SKILL.md`。
+- argv：超长整数/非有限数返回 `SKILL_INVOCATION_INVALID`。
+- 性能：读快照后释放 DB 连接，渲染转线程，导出客户端复用 egress 非控制池。
+- 配置清单：`regen_config_inventory.py` 重生成，AST 门禁通过。
+
+验证：TASK-009 声明 pytest 315 passed；`mypy apps packages` 736 files 0 error；spec delta dry-run 通过（RULE-013/RULE-007/RULE-021）。工作区保留未提交改动。

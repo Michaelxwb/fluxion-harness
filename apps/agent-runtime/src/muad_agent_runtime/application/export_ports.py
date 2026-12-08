@@ -7,6 +7,7 @@ change session boundaries, caching or delivery semantics.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
@@ -14,12 +15,9 @@ from pathlib import Path
 from typing import cast
 
 import sqlalchemy as sa
-from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.tools import ArtifactRef
 from muad_agent_tools.ports import (
-    ConsoleExportResult,
     DeliveryReceipt,
-    DraftArchive,
     PackageArchive,
     PortError,
     RegisteredArtifact,
@@ -28,12 +26,10 @@ from muad_agent_tools.ports import (
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import ResolvedSkill, RunStatus
 
-from ..infrastructure.console_client import ConsoleExecutionExportClient
 from ..infrastructure.db import SessionFactoryProvider
 from ..infrastructure.models.runtime import Artifact, RunRecord
 from .attachments.output_service import OutputArtifactWriter, OutputKind
 from .attachments.tools import AttachmentToolSet
-from .draft_tools import SkillDraftTools
 
 _TERMINAL_STATUSES: dict[TerminalRunOutcome, tuple[str, ...]] = {
     "any": (
@@ -95,45 +91,6 @@ class RuntimeArtifactWritePort:
         return RegisteredArtifact(ref=_artifact_ref(row), metadata=dict(metadata))
 
 
-class RuntimeConsoleExportPort:
-    def __init__(self, client: ConsoleExecutionExportClient) -> None:
-        self._client = client
-
-    async def export_run(
-        self,
-        *,
-        tenant_id: str,
-        run_id: uuid.UUID,
-        store_format: str,
-        locale: str,
-        trace_id: str = "",
-    ) -> ConsoleExportResult:
-        return await self._client.export_run(
-            tenant_id=tenant_id,
-            run_id=run_id,
-            store_format=store_format,
-            locale=locale,
-            trace_id=trace_id,
-        )
-
-    async def export_task(
-        self,
-        *,
-        tenant_id: str,
-        task_id: uuid.UUID,
-        store_format: str,
-        locale: str,
-        trace_id: str = "",
-    ) -> ConsoleExportResult:
-        return await self._client.export_task(
-            tenant_id=tenant_id,
-            task_id=task_id,
-            store_format=store_format,
-            locale=locale,
-            trace_id=trace_id,
-        )
-
-
 class RuntimeDeliveryPort:
     def __init__(self, attachments: AttachmentToolSet) -> None:
         self._attachments = attachments
@@ -179,17 +136,21 @@ class RuntimeSkillCatalogPort:
         self._skills = {skill.key: skill for skill in skills}
         self._store = NfsArtifactStore(artifact_root)
 
+    def artifact_id(self, skill_key: str) -> str | None:
+        skill = self._skills.get(skill_key)
+        return str(skill.artifact_id) if skill is not None else None
+
     async def raw_package(self, skill_key: str) -> PackageArchive | None:
         skill = self._skills.get(skill_key)
-        if skill is None:
-            return None
+        return await asyncio.to_thread(self._read_package, skill) if skill is not None else None
+
+    def _read_package(self, skill: ResolvedSkill) -> PackageArchive:
         try:
-            path = self._store.resolve(skill.storage_key)
+            data = self._store.resolve(skill.storage_key).read_bytes()
         except ValueError as exc:
             raise PortError("SKILL_ARTIFACT_UNAVAILABLE", "invalid skill storage key") from exc
-        if not path.is_file():
-            raise PortError("SKILL_ARTIFACT_UNAVAILABLE", "skill artifact is missing")
-        data = path.read_bytes()
+        except OSError as exc:
+            raise PortError("SKILL_ARTIFACT_UNAVAILABLE", "skill artifact is unreadable") from exc
         expected = skill.checksum.removeprefix("sha256:")
         if hashlib.sha256(data).hexdigest() != expected:
             raise PortError("SKILL_ARTIFACT_INTEGRITY_ERROR", "skill artifact checksum mismatch")
@@ -197,40 +158,13 @@ class RuntimeSkillCatalogPort:
             content=data,
             checksum=skill.checksum,
             version=skill.version,
-        )
-
-
-class RuntimeDraftPort:
-    def __init__(self, *, draft_tools: SkillDraftTools | None) -> None:
-        self._draft_tools = draft_tools
-
-    async def archive(
-        self,
-        *,
-        draft_id: str | None = None,
-        key: str | None = None,
-    ) -> DraftArchive | None:
-        if bool(draft_id) == bool(key):
-            raise ValueError("exactly one of draft_id or key is required")
-        if self._draft_tools is None:
-            raise PortError("DRAFT_ARCHIVE_UNAVAILABLE", "draft tools are not configured")
-        archive: DraftShellArchive = (
-            await self._draft_tools.review_archive_by_id(str(draft_id))
-            if draft_id is not None
-            else await self._draft_tools.review_archive(str(key))
-        )
-        return DraftArchive(
-            content=archive.zip_bytes,
-            revision=archive.revision,
-            filename=f"draft-{archive.draft_id}-r{archive.revision}.zip",
+            artifact_id=str(skill.artifact_id),
         )
 
 
 __all__ = [
     "RuntimeArtifactWritePort",
-    "RuntimeConsoleExportPort",
     "RuntimeDeliveryPort",
-    "RuntimeDraftPort",
     "RuntimeExecutionLookupPort",
     "RuntimeSkillCatalogPort",
 ]

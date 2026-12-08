@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -16,8 +17,8 @@ from ..infrastructure.repositories.execution_export_repository import (
     ExecutionExportRepository,
 )
 from ..metrics import EXECUTION_EXPORT_METRIC, FAILED_STATUS, SUCCESS_STATUS, record_outcome
-from .execution_diagnosis import build_diagnosis
-from .execution_export_render import RenderedExport, render_report
+from .execution_diagnosis import Diagnosis, build_diagnosis
+from .execution_export_render import ExecutionExportTooLarge, RenderedExport, render_report
 from .execution_export_settings import ExecutionExportSettings
 from .execution_export_view import build_report
 
@@ -34,8 +35,8 @@ class ExportedExecution:
     truncated: bool
     complete: bool
     event_count: int
-    omitted_events: int
-    total_events: int
+    omitted_events: int | None
+    total_events: int | None
 
 
 def _format(value: str) -> str:
@@ -98,16 +99,20 @@ class ExecutionExportService:
         normalized = _format(store_format)
         try:
             bundle: ExecutionExportBundle | None = await bundle_factory()
+            await self._repository.release()
             if bundle is None:
                 raise AppError(ErrorCode.COMMON_NOT_FOUND)
-            diagnosis = build_diagnosis(bundle)
-            report = build_report(bundle, diagnosis, locale=locale)
-            rendered: RenderedExport = render_report(
-                report,
-                normalized,
-                max_bytes=self._settings.max_bytes,
-                max_events=self._settings.max_events,
-            )
+            def _render() -> tuple[Diagnosis, RenderedExport]:
+                diagnosis = build_diagnosis(bundle)
+                report = build_report(bundle, diagnosis, locale=locale)
+                return diagnosis, render_report(
+                    report,
+                    normalized,
+                    max_bytes=self._settings.max_bytes,
+                    max_events=self._settings.max_events,
+                )
+
+            diagnosis, rendered = await asyncio.to_thread(_render)
             filename = f"{kind.lower()}-{execution_id}-{diagnosis.outcome.lower()}.{rendered.extension}"
             logger.info(
                 "execution_export",
@@ -128,6 +133,13 @@ class ExecutionExportService:
                 SUCCESS_STATUS,
                 {"kind": kind, "format": normalized},
             )
+        except ExecutionExportTooLarge as exc:
+            record_outcome(
+                EXECUTION_EXPORT_METRIC,
+                "ATTACHMENT_TOO_LARGE",
+                {"kind": kind, "format": normalized},
+            )
+            raise AppError(ErrorCode.ATTACHMENT_TOO_LARGE) from exc
         except AppError as error:
             record_outcome(
                 EXECUTION_EXPORT_METRIC,

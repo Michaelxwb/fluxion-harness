@@ -12,7 +12,7 @@ import io
 import json
 import re
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,16 +45,20 @@ ZIP_FILES = (
 )
 
 
+class ExecutionExportTooLarge(RuntimeError):
+    """The final package cannot satisfy the byte budget without losing required facts."""
+
+
 @dataclass(frozen=True)
 class RenderedExport:
     content: bytes
     media_type: str
     extension: str
-    truncated: bool = False
-    complete: bool = True
-    event_count: int = 0
-    omitted_events: int = 0
-    total_events: int = 0
+    truncated: bool
+    complete: bool
+    event_count: int
+    omitted_events: int | None
+    total_events: int | None
 
     @property
     def filename(self) -> str:
@@ -113,8 +117,11 @@ def _json_text(value: Any) -> str:
 
 
 def render_json(report: Mapping[str, Any]) -> bytes:
-    masked = mask_credentials(dict(report))
-    return (json.dumps(masked, ensure_ascii=False, indent=2, default=str) + "\n").encode("utf-8")
+    return _encode_json(mask_credentials(report))
+
+
+def _encode_json(report: Mapping[str, Any]) -> bytes:
+    return (json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n").encode("utf-8")
 
 
 _NOT_A_FAILURE = frozenset({"UNKNOWN", "NOT_APPLICABLE"})
@@ -140,7 +147,10 @@ def _failure_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
-    report = mask_credentials(dict(report))
+    return _render_markdown(mask_credentials(report))
+
+
+def _render_markdown(report: Mapping[str, Any]) -> str:
     execution = _mapping(report.get("execution"))
     diagnosis = _mapping(report.get("diagnosis"))
     summary = _mapping(report.get("summary"))
@@ -246,8 +256,7 @@ def _csv(rows: list[dict[str, Any]], fields: list[str]) -> str:
     return buffer.getvalue()
 
 
-def render_events_csv(report: Mapping[str, Any]) -> str:
-    report = mask_credentials(dict(report))
+def _render_events_csv(report: Mapping[str, Any]) -> str:
     rows = []
     for event in _list(report.get("timeline")):
         if not isinstance(event, Mapping):
@@ -279,7 +288,10 @@ def render_events_csv(report: Mapping[str, Any]) -> str:
 
 
 def render_failures_csv(report: Mapping[str, Any]) -> str:
-    report = mask_credentials(dict(report))
+    return _render_failures_csv(mask_credentials(report))
+
+
+def _render_failures_csv(report: Mapping[str, Any]) -> str:
     return _csv(
         _failure_rows(report),
         [
@@ -307,7 +319,10 @@ def render_failures_csv(report: Mapping[str, Any]) -> str:
 
 
 def render_calls_csv(report: Mapping[str, Any]) -> str:
-    report = mask_credentials(dict(report))
+    return _render_calls_csv(mask_credentials(report))
+
+
+def _render_calls_csv(report: Mapping[str, Any]) -> str:
     rows: list[dict[str, Any]] = []
     for name in ("model_calls", "tool_calls", "egress_calls"):
         for item in _list(report.get(name)):
@@ -342,8 +357,7 @@ def render_calls_csv(report: Mapping[str, Any]) -> str:
     )
 
 
-def render_tasks_csv(report: Mapping[str, Any]) -> str:
-    report = mask_credentials(dict(report))
+def _render_tasks_csv(report: Mapping[str, Any]) -> str:
     rows = []
     for task in _list(report.get("tasks")):
         if isinstance(task, Mapping):
@@ -394,8 +408,7 @@ def _timing_lines(timing: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def render_readme(report: Mapping[str, Any]) -> str:
-    report = mask_credentials(dict(report))
+def _render_readme(report: Mapping[str, Any]) -> str:
     policy = _mapping(report.get("data_policy"))
     return (
         "# 执行链路分析包说明\n\n"
@@ -415,15 +428,15 @@ def render_readme(report: Mapping[str, Any]) -> str:
 
 
 def render_zip(report: Mapping[str, Any]) -> bytes:
-    masked = mask_credentials(dict(report))
+    report = mask_credentials(report)
     payloads = {
-        "report.json": render_json(masked),
-        "report.md": render_markdown(masked).encode("utf-8"),
-        "events.csv": render_events_csv(masked).encode("utf-8"),
-        "failures.csv": render_failures_csv(masked).encode("utf-8"),
-        "calls.csv": render_calls_csv(masked).encode("utf-8"),
-        "tasks.csv": render_tasks_csv(masked).encode("utf-8"),
-        "README.md": render_readme(masked).encode("utf-8"),
+        "report.json": _encode_json(report),
+        "report.md": _render_markdown(report).encode("utf-8"),
+        "events.csv": _render_events_csv(report).encode("utf-8"),
+        "failures.csv": _render_failures_csv(report).encode("utf-8"),
+        "calls.csv": _render_calls_csv(report).encode("utf-8"),
+        "tasks.csv": _render_tasks_csv(report).encode("utf-8"),
+        "README.md": _render_readme(report).encode("utf-8"),
     }
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -432,15 +445,49 @@ def render_zip(report: Mapping[str, Any]) -> bytes:
     return buffer.getvalue()
 
 
-def _mark_truncated(result: dict[str, Any], *, omitted_events: int = 0) -> None:
+def _int_value(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _execution_terminal(result: Mapping[str, Any]) -> bool:
+    status = str(_mapping(result.get("execution")).get("status") or "").upper()
+    return status in {"COMPLETED", "FAILED", "CANCELLED", "CANCELED", "TIMED_OUT"}
+
+
+def _finalize_report(
+    result: dict[str, Any], *, total_events: int, counts_exact: bool
+) -> None:
+    """Derive every count and completeness flag from the final timeline.
+
+    Repository truncation and render-time trimming previously computed counts
+    independently; this is the single place that writes the final report's counts.
+    """
+    kind = str(_mapping(result.get("execution")).get("kind") or "").upper()
+    total_key = "total_task_events" if kind == "TASK" else "total_events"
+    omitted_key = "omitted_task_events" if kind == "TASK" else "omitted_events"
+    timeline = _list(result.get("timeline"))
+    event_count = len(timeline)
+    omitted_events = max(0, total_events - event_count)
     truncation = dict(result.get("truncation") or {})
-    truncation["truncated"] = True
-    if omitted_events:
-        truncation["omitted_events"] = int(truncation.get("omitted_events") or 0) + omitted_events
+    truncation["truncated"] = bool(truncation.get("truncated") or omitted_events)
+    truncation[total_key] = total_events if counts_exact else None
+    truncation[omitted_key] = omitted_events if counts_exact else None
+    if not counts_exact:
+        truncation[f"{omitted_key}_lower_bound"] = omitted_events
     result["truncation"] = truncation
+    summary = dict(result.get("summary") or {})
+    summary["event_count"] = event_count
+    result["summary"] = summary
     quality = dict(result.get("data_quality") or {})
-    quality["export_truncated"] = True
-    quality["complete"] = False
+    export_truncated = bool(truncation.get("truncated"))
+    execution_terminal = _execution_terminal(result)
+    quality["export_truncated"] = export_truncated
+    quality["execution_terminal"] = execution_terminal
+    quality["complete"] = (
+        bool(quality.get("db_complete", True))
+        and not export_truncated
+        and execution_terminal
+    )
     result["data_quality"] = quality
 
 
@@ -448,47 +495,78 @@ def _trim_timeline(result: dict[str, Any], limit: int) -> None:
     timeline = _list(result.get("timeline"))
     if len(timeline) <= limit:
         return
-    primary = (result.get("diagnosis") or {}).get("primary_failure") or {}
+    head = (limit + 1) // 2
+    tail = limit - head
+    indices = list(range(head)) + list(range(len(timeline) - tail, len(timeline)))
+    primary = _mapping(result.get("diagnosis")).get("primary_failure")
     primary_seq = primary.get("seq") if isinstance(primary, Mapping) else None
-    keep: list[Any] = timeline[:20]
-    if primary_seq is not None:
-        keep.extend(
-            item for item in timeline if isinstance(item, Mapping) and item.get("seq") == primary_seq
-        )
-    keep.extend(timeline[-20:])
-    deduped: list[Any] = []
-    seen: set[Any] = set()
-    for item in keep:
-        marker = item.get("seq") if isinstance(item, Mapping) else id(item)
-        if marker not in seen:
-            seen.add(marker)
-            deduped.append(item)
-    result["timeline"] = deduped
-    _mark_truncated(result, omitted_events=len(timeline) - len(deduped))
+    if indices and primary_seq is not None:
+        for index, event in enumerate(timeline):
+            if isinstance(event, Mapping) and event.get("seq") == primary_seq:
+                if index not in indices:
+                    indices[head - 1] = index
+                break
+    selected = [timeline[index] for index in sorted(indices)]
+    result["timeline"] = selected
+    _trim_event_references(result, {row["seq"] for row in selected if "seq" in row})
+
+
+def _trim_event_references(result: dict[str, Any], sequences: set[object]) -> None:
+    retained = {f"event:{sequence}" for sequence in sequences}
+    if "links" in result:
+        result["links"] = [
+            link for link in _list(result.get("links"))
+            if all(
+                not reference.startswith("event:") or reference in retained
+                for reference in (str(link.get("from")), str(link.get("to")))
+            )
+        ]
+    execution = _mapping(result.get("execution"))
+    if execution.get("kind") == "TASK" and "tasks" in result:
+        result["tasks"] = [
+            {**task, "events": [row for row in task["events"] if row.get("seq") in sequences]}
+            if task.get("task_id") == execution.get("id") else task
+            for task in _list(result.get("tasks"))
+        ]
+
+
+def _fit_and_render(
+    report: Mapping[str, Any],
+    max_bytes: int,
+    max_events: int | None,
+    render: Callable[[Mapping[str, Any]], bytes],
+) -> tuple[dict[str, Any], bytes]:
+    result = dict(report)
+    truncation = _mapping(result.get("truncation"))
+    kind = _mapping(result.get("execution")).get("kind")
+    suffix = "task_events" if kind == "TASK" else "events"
+    lower_bound = _int_value(truncation.get(f"omitted_{suffix}_lower_bound"))
+    total = _int_value(truncation.get(f"total_{suffix}"))
+    if total is None:
+        omitted = lower_bound if lower_bound is not None else _int_value(truncation.get(f"omitted_{suffix}"))
+        total = len(_list(result.get("timeline"))) + (omitted or 0)
+    if max_events is not None:
+        _trim_timeline(result, max(0, max_events))
+
+    while True:
+        _finalize_report(result, total_events=total, counts_exact=lower_bound is None)
+        content = render(result)
+        if len(content) <= max_bytes:
+            return result, content
+        supplemental = _mapping(result.get("supplemental"))
+        if supplemental:
+            supplemental.pop(next(iter(supplemental)))
+            result["supplemental"] = supplemental
+            result["truncation"]["truncated"] = True
+            continue
+        event_count = result["summary"]["event_count"]
+        if event_count <= 1:
+            raise ExecutionExportTooLarge(f"export exceeds max_bytes={max_bytes} after trimming")
+        _trim_timeline(result, event_count // 2)
 
 
 def fit_report(report: Mapping[str, Any], max_bytes: int, *, max_events: int | None = None) -> dict[str, Any]:
-    """Keep the package bounded without an arbitrary 50% timeline cut.
-
-    ``max_events`` is the configured event budget (the repository already enforces it).
-    Timeline trimming here only happens for a caller-supplied budget or as a last
-    resort after dropping non-core sections to satisfy ``max_bytes``.
-    """
-    result = dict(report)
-    if max_events is not None and len(_list(result.get("timeline"))) > max_events:
-        _trim_timeline(result, max_events)
-    if len(render_json(result)) <= max_bytes:
-        return result
-    while len(render_json(result)) > max_bytes and isinstance(result.get("supplemental"), Mapping):
-        supplemental = _mapping(result.get("supplemental"))
-        if not supplemental:
-            break
-        supplemental.pop(next(iter(supplemental)))
-        result["supplemental"] = supplemental
-        _mark_truncated(result)
-    if len(render_json(result)) > max_bytes:
-        _trim_timeline(result, 40)
-    return result
+    return _fit_and_render(report, max_bytes, max_events, render_json)[0]
 
 
 def render_report(
@@ -498,48 +576,24 @@ def render_report(
     max_bytes: int,
     max_events: int | None = None,
 ) -> RenderedExport:
-    fitted = fit_report(report, max_bytes, max_events=max_events)
-    timeline = _list(fitted.get("timeline"))
-    truncation = _mapping(fitted.get("truncation"))
-    kind = str(_mapping(fitted.get("execution")).get("kind") or "").upper()
-    omitted_key = "omitted_task_events" if kind == "TASK" else "omitted_events"
-    total_key = "total_task_events" if kind == "TASK" else "total_events"
-    raw_omitted = truncation.get(omitted_key)
-    omitted = (
-        int(raw_omitted)
-        if isinstance(raw_omitted, int) and not isinstance(raw_omitted, bool)
-        else 0
+    extension = store_format.lower()
+    if extension == "json":
+        render = render_json
+    elif extension == "zip":
+        render = render_zip
+    else:
+        raise ValueError(f"unsupported execution export format: {store_format}")
+    fitted, content = _fit_and_render(report, max_bytes, max_events, render)
+    kind = _mapping(fitted.get("execution")).get("kind")
+    suffix = "task_events" if kind == "TASK" else "events"
+    truncation = fitted["truncation"]
+    return RenderedExport(
+        content,
+        f"application/{extension}",
+        extension,
+        truncated=truncation["truncated"],
+        complete=fitted["data_quality"]["complete"],
+        event_count=fitted["summary"]["event_count"],
+        omitted_events=truncation[f"omitted_{suffix}"],
+        total_events=truncation[f"total_{suffix}"],
     )
-    reported_total = truncation.get(total_key)
-    total_events = (
-        int(reported_total)
-        if isinstance(reported_total, int) and not isinstance(reported_total, bool)
-        else len(timeline) + omitted
-    )
-    event_count = len(timeline)
-    omitted_events = max(0, total_events - event_count)
-    truncated = bool(truncation.get("truncated"))
-    complete = bool(_mapping(fitted.get("data_quality")).get("complete"))
-    if store_format.upper() == "JSON":
-        return RenderedExport(
-            render_json(fitted),
-            "application/json",
-            "json",
-            truncated=truncated,
-            complete=complete,
-            event_count=event_count,
-            omitted_events=omitted_events,
-            total_events=total_events,
-        )
-    if store_format.upper() == "ZIP":
-        return RenderedExport(
-            render_zip(fitted),
-            "application/zip",
-            "zip",
-            truncated=truncated,
-            complete=complete,
-            event_count=event_count,
-            omitted_events=omitted_events,
-            total_events=total_events,
-        )
-    raise ValueError(f"unsupported execution export format: {store_format}")

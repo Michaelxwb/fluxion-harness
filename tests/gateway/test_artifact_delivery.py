@@ -71,9 +71,15 @@ class _ArtifactAdapter(FakeChannelAdapter):
         return f"{route.bot_id}:{route.external_user_id}"
 
     async def deliver_artifact(
-        self, route: Any, artifact: AttachmentRef, *, tenant_id: str, run_id: str | None = None
+        self,
+        route: Any,
+        artifact: AttachmentRef,
+        *,
+        tenant_id: str,
+        run_id: str | None = None,
+        file_only: bool = False,
     ) -> ArtifactDeliveryOutcome:
-        self.received.append((route, artifact, run_id))
+        self.received.append((route, artifact, run_id, file_only))
         return self.outcome
 
 
@@ -84,7 +90,13 @@ class _FailingArtifactAdapter(FakeChannelAdapter):
         return f"{route.bot_id}:{route.external_user_id}"
 
     async def deliver_artifact(
-        self, route: Any, artifact: AttachmentRef, *, tenant_id: str, run_id: str | None = None
+        self,
+        route: Any,
+        artifact: AttachmentRef,
+        *,
+        tenant_id: str,
+        run_id: str | None = None,
+        file_only: bool = False,
     ) -> ArtifactDeliveryOutcome:
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
 
@@ -171,6 +183,18 @@ def _body(
     }
 
 
+async def test_file_only_is_forwarded_to_the_channel_adapter() -> None:
+    artifact_id = uuid.uuid4()
+    adapter = _ArtifactAdapter(ArtifactDeliveryOutcome(outcome=ARTIFACT_DELIVERED))
+    body = {**_body(artifact_id), "file_only": True}
+
+    async with _client(adapter) as client:
+        response = await client.post(DELIVERIES_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    assert adapter.received[0][3] is True
+
+
 async def test_a_storage_key_that_is_not_the_artifacts_is_refused() -> None:
     """**调用方不能自己指定存储键**（2026-10-06 加固）。
 
@@ -234,7 +258,7 @@ async def test_artifact_message_goes_through_the_optional_capability() -> None:
     assert not adapter.sent, "产物形态不得退化成一段文本"
 
     assert len(adapter.received) == 1
-    _route, reference, received_run_id = adapter.received[0]
+    _route, reference, received_run_id, _file_only = adapter.received[0]
     assert reference.artifact_id == artifact_id, "适配器必须拿到 artifact_id：降级直链要它来拼"
     assert reference.source_channel is None, "出站方向没有「来源渠道」这个概念"
     assert received_run_id == str(run_id), (

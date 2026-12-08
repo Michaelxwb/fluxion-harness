@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from muad_agent_core.skill.draft_shell import DraftShellArchive, DraftShellChange, DraftShellError
+from muad_agent_core.skill.draft_shell import DraftShellChange, DraftShellError
 from muad_agent_core.tools import ToolCall, ToolError
 from muad_agent_runtime.application.draft_tools import DRAFT_TOOL_NAMES, SkillDraftTools
 from muad_agent_runtime.application.skill_draft_client import ConsoleSkillDraftClient
@@ -556,7 +556,7 @@ async def test_import_surfaces_reader_errors_without_writing() -> None:
     )
     assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
     assert "压缩包" in payload["error"]["message"]
-    assert [call[0] for call in client.calls] == ["create"]
+    assert client.calls == []
 
 
 async def test_import_rejects_an_illegal_member_before_any_write() -> None:
@@ -568,7 +568,7 @@ async def test_import_rejects_an_illegal_member_before_any_write() -> None:
         )
     )
     assert payload["error"]["code"] == "DRAFT_PATH_INVALID"
-    assert [call[0] for call in client.calls] == ["create"]
+    assert client.calls == []
 
 
 async def test_import_without_reader_is_an_explicit_error() -> None:
@@ -580,26 +580,39 @@ async def test_import_without_reader_is_an_explicit_error() -> None:
     assert payload["error"]["code"] == "COMMON_INTERNAL_ERROR"
 
 
-class _ArchiveClient(_FakeClient):
-    async def metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        self.calls.append(("metadata", args, kwargs))
-        return {"id": "draft-1", "key": "demo"}
+async def test_archive_by_id_and_key_use_the_same_conditional_contract() -> None:
+    draft_id = "00000000-0000-0000-0000-000000000021"
+    etag = f'"{draft_id}-r4"'
+    context = _Context()
+    requests: list[httpx.Request] = []
 
-    async def review_archive(self, *args: Any, **kwargs: Any) -> DraftShellArchive:
-        self.calls.append(("review_archive", args, kwargs))
-        return DraftShellArchive(
-            draft_id="draft-1", revision=4, zip_bytes=b"zip", agent_id="agent-1"
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        unchanged = request.headers.get("If-None-Match") == etag
+        return httpx.Response(
+            304 if unchanged else 200,
+            content=b"" if unchanged else b"zip",
+            headers={
+                "X-Draft-Id": draft_id,
+                "X-Draft-Key": "demo",
+                "X-Draft-Agent-Id": context.agent_id,
+                "X-Draft-Revision": "4",
+                "ETag": etag,
+            },
         )
 
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = ConsoleSkillDraftClient("http://console.test", client=http)
+        tools = SkillDraftTools(client, context)
+        archive = await tools.archive(draft_id=draft_id)
+        unchanged = await tools.archive(key="demo", if_none_match=archive.etag)
+        reviewed = await tools.review_archive("demo")
 
-async def test_review_archive_by_id_resolves_key_through_metadata() -> None:
-    client = _ArchiveClient()
-    tools = SkillDraftTools(client, _Context())
-
-    archive = await tools.review_archive_by_id("draft-1")
-
-    assert archive.zip_bytes == b"zip"
-    assert client.calls[0][0] == "metadata"
-    assert client.calls[0][1] == ("draft-1",)
-    assert client.calls[1][0] == "review_archive"
-    assert client.calls[1][1] == ("demo",)
+    assert archive.content == b"zip"
+    assert unchanged.content is None
+    assert unchanged.draft_id == archive.draft_id == draft_id
+    assert unchanged.revision == archive.revision == 4
+    assert reviewed.zip_bytes == archive.content and reviewed.revision == archive.revision
+    assert requests[0].url.path.endswith(f"/{draft_id}/archive")
+    assert requests[1].url.path.endswith("/by-key/demo/review-archive")
+    assert requests[1].url.params["owner_user_id"] == context.owner_user_id

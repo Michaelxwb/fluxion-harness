@@ -108,19 +108,12 @@ async def review_archive_draft(
     tenant_id: Annotated[str, Query(min_length=1, max_length=64)],
     owner_user_id: Annotated[uuid.UUID, Query()],
     agent_id: Annotated[uuid.UUID, Query()],
+    if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
-    view, data = await SkillDraftService(session).review_archive_by_key(
-        tenant_id, owner_user_id, agent_id, key
+    archive = await SkillDraftService(session).review_archive_by_key(
+        tenant_id, owner_user_id, agent_id, key, if_none_match=if_none_match
     )
-    return Response(
-        content=data,
-        media_type="application/zip",
-        headers={
-            "X-Draft-Id": str(view["id"]),
-            "X-Draft-Revision": str(view["revision"]),
-            "X-Draft-Agent-Id": str(view["agent_id"]),
-        },
-    )
+    return _archive_response(*archive)
 
 
 @router.get("/{draft_id}/archive")
@@ -131,20 +124,29 @@ async def archive_draft(
     tenant_id: Annotated[str, Query(min_length=1, max_length=64)],
     owner_user_id: Annotated[uuid.UUID, Query()],
     agent_id: Annotated[uuid.UUID, Query()],
+    if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
     """草稿 Shell 取件：zip 与 revision 同一响应，revision 走响应头。"""
-    view, data = await SkillDraftService(session).archive(
-        tenant_id, owner_user_id, agent_id, draft_id
+    archive = await SkillDraftService(session).archive(
+        tenant_id, owner_user_id, agent_id, draft_id, if_none_match=if_none_match
     )
+    return _archive_response(*archive)
+
+
+def _archive_response(view: dict[str, Any], data: bytes | None, etag: str) -> Response:
     return Response(
         content=data,
+        status_code=304 if data is None else 200,
         media_type="application/zip",
         headers={
+            "ETag": etag,
+            "X-Draft-Id": str(view["id"]),
+            "X-Draft-Key": str(view["key"]),
             "X-Draft-Revision": str(view["revision"]),
             "X-Draft-Agent-Id": str(view["agent_id"]),
             "X-Draft-File-Count": str(view["file_count"]),
             "X-Draft-Total-Size": str(view["total_size"]),
-            "Content-Disposition": f'attachment; filename="draft-{draft_id}-r{view["revision"]}.zip"',
+            "Content-Disposition": f'attachment; filename="draft-{view["id"]}-r{view["revision"]}.zip"',
         },
     )
 

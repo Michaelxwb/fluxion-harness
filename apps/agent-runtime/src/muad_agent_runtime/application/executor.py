@@ -160,9 +160,7 @@ from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
 from .export_ports import (
     RuntimeArtifactWritePort,
-    RuntimeConsoleExportPort,
     RuntimeDeliveryPort,
-    RuntimeDraftPort,
     RuntimeExecutionLookupPort,
     RuntimeSkillCatalogPort,
 )
@@ -2285,6 +2283,7 @@ class _RegistryWorkspace:
     draft: DraftShellRunner | None = None
     draft_context: DraftShellContext | None = None
     draft_tools: SkillDraftTools | None = None
+    catalog: RuntimeSkillCatalogPort | None = None
 
 
 def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
@@ -2304,20 +2303,18 @@ def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
         agent_id=str(request.agent.id),
         run_id=str(context.run_id),
     )
+    catalog = RuntimeSkillCatalogPort(
+        skills=request.skills,
+        artifact_root=settings.artifact_root,
+    )
     return _RegistryWorkspace(
         shell=build_workspace_shell_runner(settings),
         context=workspace,
         store=build_workspace_store(settings),
         draft=build_draft_shell_runner(settings),
         draft_context=draft,
-        draft_tools=build_draft_tools(
-            settings,
-            context=draft,
-            catalog=RuntimeSkillCatalogPort(
-                skills=request.skills,
-                artifact_root=settings.artifact_root,
-            ),
-        ),
+        draft_tools=build_draft_tools(settings, context=draft, catalog=catalog),
+        catalog=catalog,
     )
 
 
@@ -2395,17 +2392,15 @@ def _register_export_tools(
         return
     artifact_writer = RuntimeArtifactWritePort(writer)
     delivery = RuntimeDeliveryPort(attachments)
-    register_skill_package_export_tool(
-        registry,
-        tenant_id=context.tenant_id,
-        catalog=RuntimeSkillCatalogPort(
-            skills=request.skills,
-            artifact_root=process_settings().artifact_root,
-        ),
-        drafts=RuntimeDraftPort(draft_tools=bindings.draft_tools),
-        writer=artifact_writer,
-        delivery=delivery,
-    )
+    if bindings.catalog is not None and bindings.draft_tools is not None:
+        register_skill_package_export_tool(
+            registry,
+            tenant_id=context.tenant_id,
+            catalog=bindings.catalog,
+            drafts=bindings.draft_tools,
+            writer=artifact_writer,
+            delivery=delivery,
+        )
     if export_client is None:
         return
     register_execution_export_tool(
@@ -2415,7 +2410,7 @@ def _register_export_tools(
         conversation_id=context.conversation_id,
         current_run_id=context.run_id,
         locale=execution_defaults_for(request).locale or "zh-CN",
-        console=RuntimeConsoleExportPort(export_client),
+        console=export_client,
         lookup=RuntimeExecutionLookupPort(get_session_factory),
         writer=artifact_writer,
         delivery=delivery,

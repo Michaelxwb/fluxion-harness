@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from uuid import UUID
 
 import pytest
@@ -9,6 +10,7 @@ from muad_agent_tools.ports import (
     DeliveryReceipt,
     DraftArchive,
     PackageArchive,
+    PortError,
     RegisteredArtifact,
 )
 from muad_agent_tools.runtime.exports import (
@@ -16,6 +18,8 @@ from muad_agent_tools.runtime.exports import (
     SkillPackageExportTool,
     register_skill_package_export_tool,
 )
+
+DRAFT_ID = str(UUID(int=21))
 
 
 def _call(**arguments: object) -> ToolCall:
@@ -27,6 +31,9 @@ class FakeCatalog:
         self.package = package
         self.calls: list[str] = []
 
+    def artifact_id(self, skill_key: str) -> str | None:
+        return self.package.artifact_id if self.package else None
+
     async def raw_package(self, skill_key: str) -> PackageArchive | None:
         self.calls.append(skill_key)
         return self.package
@@ -37,8 +44,15 @@ class FakeDrafts:
         self.archive_value = archive
         self.calls: list[dict[str, object]] = []
 
-    async def archive(self, *, draft_id: str | None = None, key: str | None = None) -> DraftArchive | None:
-        self.calls.append({"draft_id": draft_id, "key": key})
+    async def archive(
+        self, *, draft_id: str | None = None, key: str | None = None,
+        if_none_match: str | None = None,
+    ) -> DraftArchive:
+        self.calls.append({"draft_id": draft_id, "key": key, "if_none_match": if_none_match})
+        if self.archive_value is None:
+            raise PortError("COMMON_NOT_FOUND", "draft unavailable")
+        if self.archive_value.etag == if_none_match:
+            return replace(self.archive_value, content=None)
         return self.archive_value
 
 
@@ -46,12 +60,13 @@ class FakeWriter:
     def __init__(self, *, existing: UUID | None = None) -> None:
         self.existing_id = existing
         self.saved: list[dict[str, object]] = []
+        self.records: dict[tuple[object, object], RegisteredArtifact] = {}
 
     async def find(
         self, *, relative_path: str, source: str
     ) -> RegisteredArtifact | None:
         if self.existing_id is None:
-            return None
+            return self.records.get((relative_path, source))
         return RegisteredArtifact(
             ref=ArtifactRef(
                 artifact_id=str(self.existing_id),
@@ -86,7 +101,7 @@ class FakeWriter:
                 "metadata": metadata,
             }
         )
-        return RegisteredArtifact(
+        record = RegisteredArtifact(
             ref=ArtifactRef(
                 artifact_id=str(UUID(int=9)),
                 media_type=media_type,
@@ -96,6 +111,8 @@ class FakeWriter:
             ),
             metadata=dict(metadata),  # type: ignore[arg-type]
         )
+        self.records[record.metadata["relative_path"], record.metadata["source"]] = record
+        return record
 
 
 class FakeDelivery:
@@ -136,6 +153,7 @@ async def test_skill_package_exports_raw_zip_and_safe_filename() -> None:
             content=b"raw-skill-zip",
             checksum="sha256:" + "c" * 64,
             version="../1.0",
+            artifact_id="skill-artifact-1",
         )
     )
     writer, delivery = FakeWriter(), FakeDelivery()
@@ -145,13 +163,20 @@ async def test_skill_package_exports_raw_zip_and_safe_filename() -> None:
 
     assert catalog.calls == ["demo"]
     assert writer.saved[0]["filename"] == "demo-.._1.0.zip"
+    assert writer.saved[0]["metadata"]["relative_path"] == "exports/skill/skill-artifact-1.zip"
     assert delivery.artifacts[0].artifact_id == str(UUID(int=9))
     assert '"source": "skill"' in result.content
 
 
 @pytest.mark.asyncio
 async def test_unknown_arguments_are_rejected() -> None:
-    tool = _toolset(catalog=FakeCatalog(PackageArchive(content=b"zip", checksum="sha256:x")))
+    tool = _toolset(
+        catalog=FakeCatalog(
+            PackageArchive(
+                content=b"zip", checksum="sha256:x", artifact_id="skill-artifact-1"
+            )
+        )
+    )
 
     with pytest.raises(ToolError) as caught:
         await tool.call({"source": "skill", "skill_key": "demo", "format": "json"}, call=_call())
@@ -171,20 +196,36 @@ async def test_missing_skill_is_not_effective() -> None:
 
 @pytest.mark.asyncio
 async def test_draft_package_uses_archive_revision() -> None:
-    drafts = FakeDrafts(DraftArchive(content=b"draft-zip", revision=4, filename="draft-1-r4.zip"))
+    drafts = FakeDrafts(
+        DraftArchive(
+            content=b"draft-zip",
+            revision=4,
+            draft_id=DRAFT_ID,
+            key="demo",
+            etag="r4",
+        )
+    )
     writer = FakeWriter()
     tool = _toolset(drafts=drafts, writer=writer)
 
-    result = await tool.call({"source": "draft", "draft_id": "draft-1"}, call=_call())
+    result = await tool.call({"source": "draft", "draft_id": DRAFT_ID}, call=_call())
 
-    assert drafts.calls[0]["draft_id"] == "draft-1"
-    assert writer.saved[0]["filename"] == "draft-1-r4.zip"
+    assert drafts.calls[0]["draft_id"] == DRAFT_ID
+    assert writer.saved[0]["filename"] == f"draft-{DRAFT_ID}-r4.zip"
+    assert writer.saved[0]["metadata"]["relative_path"] == f"exports/draft/{DRAFT_ID}-r4.zip"
+    assert writer.saved[0]["metadata"]["draft_id"] == DRAFT_ID
     assert '"revision": 4' in result.content
 
 
 @pytest.mark.asyncio
 async def test_draft_requires_exactly_one_identity() -> None:
-    tool = _toolset(drafts=FakeDrafts(DraftArchive(content=b"x", revision=1)))
+    tool = _toolset(
+        drafts=FakeDrafts(
+            DraftArchive(
+                content=b"x", revision=1, draft_id=DRAFT_ID, key="demo", etag="r1"
+            )
+        )
+    )
 
     with pytest.raises(ToolError):
         await tool.call({"source": "draft"}, call=_call())
@@ -206,23 +247,83 @@ async def test_missing_draft_is_not_found() -> None:
 async def test_skill_package_reuses_same_artifact() -> None:
     writer = FakeWriter(existing=UUID(int=10))
     delivery = FakeDelivery()
-    tool = _toolset(
-        catalog=FakeCatalog(PackageArchive(content=b"zip", checksum="sha256:" + "d" * 64)),
-        writer=writer,
-        delivery=delivery,
+    catalog = FakeCatalog(
+        PackageArchive(
+            content=b"zip", checksum="sha256:" + "d" * 64, artifact_id="skill-artifact-1",
+        )
     )
+    tool = _toolset(catalog=catalog, writer=writer, delivery=delivery)
 
     result = await tool.call({"source": "skill", "skill_key": "demo"}, call=_call())
 
+    assert catalog.calls == []
     assert writer.saved == []
     assert delivery.artifacts[0].artifact_id == str(UUID(int=10))
     assert '"deduplicated": true' in result.content
 
 
 @pytest.mark.asyncio
+async def test_same_draft_revision_uses_one_logical_path_for_id_and_key() -> None:
+    writer = FakeWriter()
+    drafts = FakeDrafts(
+        DraftArchive(content=b"draft-zip", revision=4, draft_id=DRAFT_ID, key="demo", etag="r4")
+    )
+    tool = _toolset(drafts=drafts, writer=writer)
+
+    first = await tool.call({"source": "draft", "draft_id": DRAFT_ID}, call=_call())
+    second = await tool.call({"source": "draft", "key": "demo"}, call=_call())
+
+    assert [item["metadata"]["relative_path"] for item in writer.saved] == [
+        f"exports/draft/{DRAFT_ID}-r4.zip"
+    ]
+    assert drafts.calls[1]["if_none_match"] == "r4"
+    assert '"deduplicated": true' in second.content
+    assert '"deduplicated": false' in first.content
+    assert drafts.archive_value is not None
+    drafts.archive_value = replace(drafts.archive_value, revision=5, etag="r5", content=b"new")
+    await tool.call({"source": "draft", "key": "demo"}, call=_call())
+    assert [item["data"] for item in writer.saved] == [b"draft-zip", b"new"]
+
+
+@pytest.mark.asyncio
+async def test_skill_version_uses_artifact_identity_not_display_key() -> None:
+    class VersionedCatalog:
+        def __init__(self) -> None:
+            self.packages = {
+                "demo": PackageArchive(
+                    content=b"v1", checksum="sha256:" + "1" * 64,
+                    artifact_id="artifact-v1", version="1.0.0",
+                ),
+                "demo-renamed": PackageArchive(
+                    content=b"v2", checksum="sha256:" + "2" * 64,
+                    artifact_id="artifact-v2", version="2.0.0",
+                ),
+            }
+
+        def artifact_id(self, skill_key: str) -> str | None:
+            package = self.packages.get(skill_key)
+            return package.artifact_id if package else None
+
+        async def raw_package(self, skill_key: str) -> PackageArchive | None:
+            return self.packages.get(skill_key)
+
+    writer = FakeWriter()
+    tool = _toolset(catalog=VersionedCatalog(), writer=writer)  # type: ignore[arg-type]
+
+    await tool.call({"source": "skill", "skill_key": "demo"}, call=_call())
+    await tool.call({"source": "skill", "skill_key": "demo-renamed"}, call=_call())
+
+    paths = [item["metadata"]["relative_path"] for item in writer.saved]
+    assert paths == [
+        "exports/skill/artifact-v1.zip",
+        "exports/skill/artifact-v2.zip",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_draft_degraded_delivery_has_no_link() -> None:
     tool = _toolset(
-        drafts=FakeDrafts(DraftArchive(content=b"zip", revision=1)),
+        drafts=FakeDrafts(DraftArchive(content=b"zip", revision=1, draft_id=DRAFT_ID, key="demo", etag="r1")),
         delivery=FakeDelivery(DeliveryOutcome.DEGRADED),
     )
 
@@ -230,6 +331,8 @@ async def test_draft_degraded_delivery_has_no_link() -> None:
 
     assert '"delivery": "FAILED"' in result.content
     assert "https://" not in result.content
+    assert result.outcome is not None
+    assert result.outcome.error_code == "DELIVERY_FAILED"
 
 
 def test_skill_package_tool_registers_without_skill_gate() -> None:

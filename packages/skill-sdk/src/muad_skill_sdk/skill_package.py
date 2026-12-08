@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,15 @@ class SkillPackageError(ValueError):
         super().__init__(message)
 
 
+def wrapped_package_root(
+    directories: Collection[str], is_file: Callable[[str], bool]
+) -> str | None:
+    if len(directories) != 1:
+        return None
+    directory = next(iter(directories))
+    return directory if is_file(f"{directory}/{SKILL_FILE_NAME}") else None
+
+
 def locate_package_root(base: str | Path) -> tuple[Path, str]:
     """定位包根：→ `(包根, 包装目录名)`；`SKILL.md` 在 base 根下时包装名为空串。
 
@@ -69,9 +78,12 @@ def locate_package_root(base: str | Path) -> tuple[Path, str]:
     # 只数**目录**：运行时的缓存目录里还躺着 `READY` 这类元数据文件，若按"恰好一个条目"
     # 判定，带包装层的包会被这个标记文件挤掉（2026-10-01 实测）。根下多几个非目录文件
     # 不影响包根判定；但出现第二个目录仍视为无法定位。
-    directories = [entry for entry in root.iterdir() if entry.is_dir()]
-    if len(directories) == 1 and (directories[0] / SKILL_FILE_NAME).is_file():
-        return directories[0], directories[0].name
+    wrapper = wrapped_package_root(
+        [entry.name for entry in root.iterdir() if entry.is_dir()],
+        lambda path: (root / path).is_file(),
+    )
+    if wrapper is not None:
+        return root / wrapper, wrapper
     raise SkillPackageError(f"missing {SKILL_FILE_NAME}")
 
 

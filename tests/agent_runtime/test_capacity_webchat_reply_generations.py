@@ -1045,8 +1045,10 @@ async def test_b262_committed_tool_operation_business_key_survives_model_retry(
 
     run = await _run_row(run_id)
     assert run is not None and run.status == RunStatus.FAILED
-    # 门禁关闭后同参重试会真正执行：已提交操作按业务键复用同一身份，同一次失败连续出现由阈值收口。
-    assert run.error_code == "RUN_NO_PROGRESS"
+    # 未知回执的同参重试被门禁拦住；已知拒绝按业务键复用同一身份并由阈值收口。
+    assert run.error_code == (
+        "RUN_TOOL_FAILURE_UNRESOLVED" if not confirmed else "RUN_NO_PROGRESS"
+    )
     rows = await _canonical_rows(run_id)
     terminal = [row for row in rows if row.stream_type == "run.failed"][-1]
     final_text = str(_payload(terminal).get("final_text") or "")

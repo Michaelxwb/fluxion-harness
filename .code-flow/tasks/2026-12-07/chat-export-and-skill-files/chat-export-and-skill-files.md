@@ -212,12 +212,12 @@
 ### Checklist
 
 - [x] 新增 `execution-export` Skill 包与说明，无脚本、无 entrypoint
-- [x] `export_execution_record` 只在 Skill key 在快照时注册，handler 二次校验
+- [x] `export_execution_record` 只在快照包含通过 Console 授权解析的正式 Skill 时注册
 - [x] `outcome` 默认 any；failed/completed/cancelled 只选对应 Run；无匹配返回 `EXPORT_TARGET_REQUIRED`
 - [x] Task 缺 execution ID 返回校验错误；Skill 指令先 `list_tasks`/`get_task`
 - [x] Console 调用使用冻结 locale；截断/完整/事件数如实返回
 - [x] 一个 artifact；同 Run 同 `(kind, execution_id, format)` 复用；不重复交付
-- [x] E2E B-02：`ArtifactWritePort.find_or_create` 端口级 singleflight，同 Run 并发导出复用同一 artifact
+- [x] E2E B-02：逻辑路径 `find` 命中复用，未命中才 `save`；不新增进程内 singleflight，执行所有权保证同 Run 串行
 - [x] `DEGRADED`/`FAILED`/`UNCONFIRMED` 保留 artifact，不回退链接
 - [x] 测试覆盖授权、默认 Run、outcome、Task ID、截断、重复、交付状态
 
@@ -499,4 +499,131 @@
   - typecheck PASS exit=0
 - 2026-12-08T09:09:30.045Z PASS commands=2/2 executed=2 deduped=0 elapsed=6476ms tests=347b411bbd42 head=464a3f985d76 dirty=1
   - acceptance-remediation PASS exit=0
+  - typecheck PASS exit=0
+
+## TASK-009: GPT review P1/P2 修复
+
+- **Status**: done
+- **Depends**: TASK-004, TASK-005, TASK-007, TASK-008
+- **Source**: 2026-12-08 GPT review（暂缓归档结论）
+- **Scenarios**: E-07, E-08, E-09, E-10, B-08, B-09, B-10
+- **Spec-Refs**: arch/harness-arch, artifact/harness-skill, api/harness-api, im/harness-im, snapshot/harness-snapshot
+- **Paths**: packages/agent-tools/src/muad_agent_tools/ports.py, packages/agent-tools/src/muad_agent_tools/runtime/exports.py, packages/agent-core/src/muad_agent_core/agent/runner.py, packages/agent-core/src/muad_agent_core/skill/invocation.py, packages/contracts/src/muad_contracts/delivery.py, apps/agent-runtime/src/muad_agent_runtime/application/attachment*/**, apps/agent-runtime/src/muad_agent_runtime/application/draft_import.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_draft_client.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_*.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/execution_export_repository.py, apps/im-gateway/src/muad_im_gateway/api/delivery.py, apps/im-gateway/src/muad_im_gateway/channels/base.py, apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py, packages/contracts/src/muad_contracts/im.py, packages/contracts/src/muad_contracts/resolve.py, packages/skill-sdk/src/muad_skill_sdk/skill_package.py, apps/im-connector/src/muad_im_connector/outbound.py, apps/console-platform/backend/src/muad_console_platform/application/skill_draft_service.py, apps/console-platform/backend/src/muad_console_platform/api/internal_skill_drafts.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/skill_draft_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/skill_repository.py, docs/configuration-inventory.csv, tests/agent_runtime, tests/agent_core, tests/gateway, tests/console_platform
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "review-remediation",
+    "argv": ["uv", "run", "pytest", "-q", "tests/console_platform/test_execution_export_api.py", "tests/console_platform/test_execution_export_render.py", "tests/console_platform/test_execution_export_repository.py", "tests/console_platform/test_execution_export_task_events.py", "tests/agent_runtime/test_export_tools.py", "tests/agent_runtime/test_export_skill_package.py", "tests/agent_runtime/test_export_ports.py", "tests/agent_runtime/test_draft_tools.py", "tests/agent_runtime/test_draft_import.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_runtime/test_capacity_webchat_reply_generations.py", "tests/agent_runtime/test_capacity_webchat_runtime_wiring.py", "tests/agent_runtime/test_console_export_client.py", "tests/agent_runtime/test_scheduled_v2_runtime_adapter.py", "tests/agent_core/test_runner.py", "tests/agent_core/test_agent_skill_invocation.py", "tests/gateway/test_artifact_delivery.py", "tests/gateway/test_delivery_protocol.py", "tests/gateway/test_wecom_outbound_upload.py", "tests/test_configuration_inventory.py", "tests/console_skill/test_resolve_skills.py", "tests/console_platform/test_skill_draft_diagnostics.py", "tests/console_platform/test_execution_export_e02.py", "tests/console_platform/test_execution_export_e03.py", "tests/console_platform/test_execution_export_business_fields.py", "tests/console_internal/test_internal_execution_export.py", "tests/agent_runtime/test_export_delivery.py", "tests/gateway/test_delivery_api.py", "tests/gateway/test_delivery_stream.py"],
+    "timeout": 300,
+    "parallel": false
+  },
+  {
+    "id": "typecheck",
+    "argv": ["uv", "run", "mypy", "apps", "packages"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+修复 GPT review 确认的 P1/P2：
+
+- 执行导出要求正式 ADMIN Skill 身份及逐用户 grant，USER 同名 Skill 不生效。
+- 恢复未知写重叠门禁，独立目标继续执行。
+- 导出 only-file 交付，渠道不降级链接；导出工具返回 typed `DELIVERY_FAILED`。
+- 最终报告统一生成计数/字节/完整性；max_events 精确、max_bytes 硬上限、非终态 complete=false。
+- 正式 Skill 按 artifact_id、草稿按实际 draft_id+revision 去重；按 ID 直接取草稿包。
+- 单层包装 Skill 包导入按包根归一化。
+- argv 数值转换异常/非有限值统一映射。
+- 渲染前释放 DB 连接并转线程；重生成配置清单。
+
+### Checklist
+
+- [x] Console 仅为绑定 Agent 且获显式授权的用户解析 ADMIN / SELECTED `execution-export`
+- [x] 未知写重叠目标派发前阻断，独立目标继续
+- [x] 导出 only-file，企微超限不发链接
+- [x] 导出工具 FAILED/DEGRADED 返回 typed 失败
+- [x] 最终报告统一计数/字节/完整性，非终态 complete=false
+- [x] 正式包 artifact_id 去重、草稿 draft_id+revision 去重
+- [x] 草稿按 ID 直接取包，不走 key 转查
+- [x] 单层包装包按包根导入
+- [x] argv 数值异常/非有限值拒绝
+- [x] 配置清单门禁通过
+
+- [x] 企微仅直传意图随持久出站命令到适配器，普通投递指纹保持规范化身份
+- [x] 裁剪后 Task 根事件及拓扑一致，按实际 ZIP/JSON 字节校验上限，未知精确总数显式标出
+- [x] 两种草稿取包方式共用锁和版本，命中条件请求跳过重打包
+- [x] 正式 Skill 产物命中时跳过原包读取与哈希
+- [x] 导入使用 SDK 包根规则，保留包根内成员字节
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "execution-export-identity",
+    "op": "add",
+    "target": "artifact/harness-skill",
+    "evidence": "GPT review P1: USER 同名 execution-export 获批后会继承租户级执行导出能力；Console 只向获显式授权的主体解析正式 Skill，Runtime 使用冻结结果。",
+    "rule": "租户级执行导出能力只对正式 ADMIN Skill、当前 Agent 绑定及显式用户 grant 同时生效的冻结执行开放。系统级或全员可用的 Skill 可见性不得授予该能力。"
+  },
+  {
+    "id": "binary-export-finalization",
+    "op": "add",
+    "target": "api/harness-api",
+    "evidence": "GPT review P1: 本地复现 max_events=3 返回 6 条、TASK 65→40 时 summary/header 不一致、1024 字节预算仍返回超大 JSON、RUNNING Run complete=true。",
+    "rule": "二进制执行导出必须先完成最终裁剪，并由同一份最终报告生成 summary、CSV 与响应头；事件预算和所请求格式的成品字节预算以导出设置为准。精确总量不可得时显式标未知，已观察到的遗漏只能作为下界。执行未终结或包被截断时标记不完整。"
+  },
+  {
+    "id": "file-only-artifact-delivery",
+    "op": "add",
+    "target": "im/harness-im",
+    "evidence": "GPT review P1: 企微超限先发送取件链接再返回 DEGRADED，导出工具随后只把 FAILED 写进正文，结构化 ToolResult 未表达失败。",
+    "rule": "仅直传文件由受信产物或交付事实声明，随出站命令传给渠道。渠道无法直传时在发送前失败、保留产物，以类型化失败回应。交付指纹只计入实际约束，省略与默认等价的字段。"
+  }
+]
+```
+
+### Log
+- [2026-12-08T09:54:45.585Z] reopen: final review remediation verification
+- [2026-12-08T09:57:34.961Z] reopen: delivery fingerprint final check
+- [2026-12-08T10:19:49.677Z] reopen: 复审确认的交付、授权、报告、草稿和性能回归
+- [2026-12-08T12:08:57.140Z] reopen: 复用已登记的产物来源约束所有导出交付入口
+- [2026-12-08T12:47:16.121Z] reopen: final pre-commit verification
+
+### Verification
+- 2026-12-08T09:51:53.856Z PASS commands=2/2 executed=2 deduped=0 elapsed=17099ms tests=638e134ae629 head=40b4fd966f1a dirty=1
+  - review-remediation PASS exit=0
+  - typecheck PASS exit=0
+- 2026-12-08T09:55:18.361Z FAIL commands=0/2 executed=1 deduped=0 elapsed=30285ms tests=7d4150817922 head=40b4fd966f1a dirty=1
+  - review-remediation FAIL exit=1
+  - typecheck NOT-RUN
+- 2026-12-08T09:55:52.933Z PASS commands=2/2 executed=2 deduped=0 elapsed=30755ms tests=655e59cadb6a head=40b4fd966f1a dirty=1
+  - review-remediation PASS exit=0
+  - typecheck PASS exit=0
+- 2026-12-08T09:58:05.437Z PASS commands=2/2 executed=2 deduped=0 elapsed=30370ms tests=655e59cadb6a head=40b4fd966f1a dirty=1
+  - review-remediation PASS exit=0
+  - typecheck PASS exit=0
+- 2026-12-08T12:05:10.918Z FAIL commands=0/2 executed=1 deduped=0 elapsed=47859ms tests=d140b248113e head=40b4fd966f1a dirty=1
+  - review-remediation FAIL exit=1
+  - typecheck NOT-RUN
+- 2026-12-08T12:06:51.817Z FAIL commands=1/2 executed=2 deduped=0 elapsed=49709ms tests=d140b248113e head=40b4fd966f1a dirty=1
+  - review-remediation PASS exit=0
+  - typecheck FAIL exit=1
+- 2026-12-08T12:08:23.218Z PASS commands=2/2 executed=2 deduped=0 elapsed=49130ms tests=d140b248113e head=40b4fd966f1a dirty=1
+  - review-remediation PASS exit=0
+  - typecheck PASS exit=0
+- 2026-12-08T12:10:14.319Z PASS commands=2/2 executed=2 deduped=0 elapsed=48739ms tests=d140b248113e head=40b4fd966f1a dirty=1
+  - review-remediation PASS exit=0
+  - typecheck PASS exit=0
+- 2026-12-08T12:48:04.887Z PASS commands=2/2 executed=2 deduped=0 elapsed=48654ms tests=d140b248113e head=40b4fd966f1a dirty=1
+  - review-remediation PASS exit=0
   - typecheck PASS exit=0

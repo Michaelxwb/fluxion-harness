@@ -18,7 +18,8 @@ from typing import Any
 
 from fakes import FakeConsoleClient
 from httpx import ASGITransport, AsyncClient
-from muad_contracts import AttachmentRef, ChannelResolveResponse
+from muad_contracts import AttachmentRef, ChannelResolveResponse, DeliveryRequest
+from muad_im_gateway.api.delivery import _fingerprint
 from muad_im_gateway.api.deps import (
     get_artifact_resolver,
     get_console_client,
@@ -104,7 +105,13 @@ class _ArtifactAdapter(FakeChannelAdapter):
         return f"{route.bot_id}:{route.external_user_id}"
 
     async def deliver_artifact(
-        self, route: Any, artifact: AttachmentRef, *, tenant_id: str, run_id: str | None = None
+        self,
+        route: Any,
+        artifact: AttachmentRef,
+        *,
+        tenant_id: str,
+        run_id: str | None = None,
+        file_only: bool = False,
     ) -> ArtifactDeliveryOutcome:
         self.received.append(artifact)
         return self._outcomes.pop(0) if self._outcomes else ArtifactDeliveryOutcome(
@@ -114,7 +121,13 @@ class _ArtifactAdapter(FakeChannelAdapter):
 
 class _FailingArtifactAdapter(_ArtifactAdapter):
     async def deliver_artifact(
-        self, route: Any, artifact: AttachmentRef, *, tenant_id: str, run_id: str | None = None
+        self,
+        route: Any,
+        artifact: AttachmentRef,
+        *,
+        tenant_id: str,
+        run_id: str | None = None,
+        file_only: bool = False,
     ) -> ArtifactDeliveryOutcome:
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
 
@@ -250,6 +263,16 @@ async def test_stream_command_carries_attachments_and_degraded_outcome() -> None
         second.artifact_id,
     ]
     assert command.text == "结果正文"
+
+
+def test_default_delivery_keeps_its_canonical_fingerprint() -> None:
+    delivery = DeliveryRequest.model_validate({
+        "tenant_id": GATEWAY_TENANT,
+        "delivery_key": "run:00000000-0000-0000-0000-000000000001:terminal",
+        "route": ROUTE,
+        "message": {"type": "terminal", "text": "fixture", "status": "COMPLETED"},
+    })
+    assert _fingerprint(delivery) == "b406273b20d090a9e3b2330f3fc276408339e79a1f58ce158a55b09e496536d4"
 
 
 async def test_storage_key_must_match_the_resolved_attachment() -> None:

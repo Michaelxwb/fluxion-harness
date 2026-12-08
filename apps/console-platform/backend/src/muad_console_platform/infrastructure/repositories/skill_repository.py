@@ -1,5 +1,7 @@
 import uuid
 
+from muad_contracts.enums import SkillSource, UserScope
+from muad_contracts.resolve import EXECUTION_EXPORT_SKILL_KEY
 from sqlalchemy import ColumnElement, ScalarSelect, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -106,6 +108,10 @@ def _effective_conditions(
         Skill.enabled.is_(True),
         SkillArtifact.validation_status == VALIDATION_READY,
         Skill.is_deleted.is_(False),
+        or_(
+            Skill.key != EXECUTION_EXPORT_SKILL_KEY,
+            and_(Skill.source == SkillSource.ADMIN, Skill.user_scope == UserScope.SELECTED),
+        ),
         or_(Skill.source == SKILL_SOURCE_SYSTEM, bound_and_authorized),
     )
 
