@@ -269,3 +269,9 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - 配置清单：`regen_config_inventory.py` 重生成，AST 门禁通过。
 
 验证：TASK-009 声明 pytest 315 passed；`mypy apps packages` 736 files 0 error；spec delta dry-run 通过（RULE-013/RULE-007/RULE-021）。工作区保留未提交改动。
+
+## CI runtime 验收修复（run 48063873255，2026-12-08）
+
+- 失败：`tests/acceptance/runtime/test_skill_results_conversation.py::test_real_review_findings_then_repaired_draft` 在 create 后立即写文件时 404。根因是 create 响应先返回、`get_session` 的提交在响应 teardown 才执行，随后请求读不到新草稿。
+- 修复：内部草稿 create/apply/write/delete/submit 端点在返回前显式 `session.commit()`，保证顺序请求可见；read/archive 仍保持事务内锁语义。
+- 复验：该 acceptance 用例通过；draft diagnostics/draft tools/draft import 53 passed；mypy/ruff 通过。

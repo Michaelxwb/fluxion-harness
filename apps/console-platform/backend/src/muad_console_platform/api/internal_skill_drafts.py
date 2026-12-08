@@ -81,6 +81,7 @@ async def create_draft(
     data = await SkillDraftService(session).create(
         payload.tenant_id, payload.owner_user_id, payload.agent_id, payload.key
     )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
@@ -169,6 +170,7 @@ async def apply_draft_changes(
         changes=[_decode_change(change) for change in payload.changes],
         deletions=payload.deletions,
     )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
@@ -219,6 +221,7 @@ async def write_draft_file(
         content=payload.content,
         expected_revision=payload.expected_revision,
     )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
@@ -242,6 +245,7 @@ async def delete_draft_file(
         path=path,
         expected_revision=expected_revision,
     )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
@@ -258,6 +262,7 @@ async def delete_draft(
     data = await SkillDraftService(session).delete_draft(
         tenant_id, owner_user_id, agent_id, draft_id
     )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
@@ -300,6 +305,7 @@ async def submit_draft(
         submitted_channel=payload.submitted_channel,
         idempotency_key=idempotency_key,
     )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
