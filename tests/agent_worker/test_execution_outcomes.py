@@ -80,10 +80,11 @@ def test_failed_skill_uses_the_failure_envelope() -> None:
 
 
 def test_failed_skill_without_envelope_is_deterministic() -> None:
+    """非零退出但没有失败信封：确定性失败，按输出契约违规收口。"""
     outcome = interpret_execution(_execution("FAILED", stderr="boom"), now=_now())
 
     assert outcome.kind is OutcomeKind.RETRYABLE_FAILURE
-    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
     assert outcome.retryable is False
 
 

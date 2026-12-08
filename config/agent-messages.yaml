@@ -342,6 +342,12 @@ messages:
   failure.SKILL_EXECUTION_FAILED.next:
     zh-CN: "请根据返回的信息处理；若持续失败，请联系管理员查看运行记录。"
     en-US: "Use the returned information to resolve the issue; if it persists, ask an administrator to check the run record."
+  failure.SKILL_OUTPUT_CONTRACT_VIOLATION.title:
+    zh-CN: "技能未按约定报告失败原因。"
+    en-US: "The skill did not report its failure as required."
+  failure.SKILL_OUTPUT_CONTRACT_VIOLATION.next:
+    zh-CN: "请联系管理员检查该技能的失败输出；在此之前不要重复同一调用。"
+    en-US: "Ask an administrator to check the skill's failure output; do not repeat the same call until then."
   failure.TOOL.title:
     zh-CN: "工具执行失败。"
     en-US: "A tool failed."

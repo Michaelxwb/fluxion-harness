@@ -21,6 +21,8 @@ from muad_logging.redaction import redact_text
 
 TOOL_FAILED_CODE = "TOOL_FAILED"
 SKILL_FAILED_CODE = "SKILL_EXECUTION_FAILED"
+#: 非零退出但 stderr 没有失败信封：技能违反输出协议，平台无法核对结果。
+SKILL_CONTRACT_VIOLATION = "SKILL_OUTPUT_CONTRACT_VIOLATION"
 #: 证据 preview 的默认上限：头尾各保留一段，尾部优先（失败原因通常在最后）。
 DEFAULT_EVIDENCE_PREVIEW_BYTES = 1024
 #: 属于"环境/平台"的失败前缀：这类失败再试也不会成功，Run 第一次即停。
@@ -537,16 +539,36 @@ def skill_result_outcome(
             or review is not None
             or (not partial and code is not None)
         )
+        # 非零退出却没有失败信封：技能违反了输出协议，平台无法核对结果。
+        # 截断/超时已有专门边界，不再套用契约违规语义。
+        missing_envelope = (
+            result_error_code is None
+            and code is None
+            and not partial
+            and review is None
+            and execution_started is not False
+        )
         return ExecutionOutcome(
             business_status=(
                 BusinessStatus.TIMED_OUT if status == "TIMED_OUT" else BusinessStatus.FAILED
             ),
             execution_status=execution_status,
             failure_layer=FailureLayer.TOOL if result_error_code else FailureLayer.CONTENT,
-            error_code=result_error_code or code or SKILL_FAILED_CODE,
+            error_code=(
+                result_error_code
+                or code
+                or (SKILL_CONTRACT_VIOLATION if missing_envelope else SKILL_FAILED_CODE)
+            ),
             error_message=(
                 "Skill did not produce a verifiable result."
-                if result_error_code else message or stderr.strip()[:500]
+                if result_error_code
+                else (
+                    "Skill exited non-zero without a failure envelope "
+                    "(code/message/retryable) as the last stderr line; "
+                    "the result cannot be verified."
+                    if missing_envelope
+                    else message or stderr.strip()[:500]
+                )
             ),
             exit_code=exit_code,
             retryable=retryable,
