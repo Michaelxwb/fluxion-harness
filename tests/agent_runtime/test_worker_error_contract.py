@@ -134,6 +134,9 @@ async def test_get_task_not_found_does_not_hard_stop_the_run() -> None:
     finally:
         await client.aclose()
 
+    error = _error(execution)
+    assert "当前用户" in error["cause"]
+    assert "其他用户" in error["next_step"]
     outcome = execution.result.outcome
     assert outcome is not None
     assert outcome.error_code == "COMMON_NOT_FOUND"

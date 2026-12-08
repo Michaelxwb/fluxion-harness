@@ -517,7 +517,9 @@ class BackgroundTaskToolSet:
                 raise
             except WorkerResponseError as exc:
                 data = await self._validated_worker_detail(exc, arguments)
-                hint = failure_hint(exc.code, locale=self._context.locale, detail=data)
+                hint = failure_hint(
+                    exc.code, locale=self._context.locale, tool=call.name, detail=data
+                )
                 raise TaskToolError(
                     exc.code,
                     exc.public_message,
@@ -541,7 +543,7 @@ class BackgroundTaskToolSet:
                     },
                 ) from exc
             except AppError as exc:
-                hint = failure_hint(exc.code, locale=self._context.locale)
+                hint = failure_hint(exc.code, locale=self._context.locale, tool=call.name)
                 raise TaskToolError(
                     exc.code,
                     public_message(exc.code, self._context.locale),

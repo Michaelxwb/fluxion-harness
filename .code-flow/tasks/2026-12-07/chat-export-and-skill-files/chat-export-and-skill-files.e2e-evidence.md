@@ -227,7 +227,7 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 
 - `export_execution_record` 工具说明和 `skills/execution-export/SKILL.md` 明确：用户已给出 task execution ID 时直接导出，不要用 `get_task` 预检；导出按 tenant 解析。Skill 版本 1.0.1，zip 已重建。
 - `BackgroundTaskToolSet` 中只读 `get_task` 的 `COMMON_NOT_FOUND` 不再映射为外部动作/STOP；它是普通工具失败，允许同轮后续独立调用继续。
-- 失败文案新增 `get_task` 专用提示：`当前用户的任务列表中没有这个任务`，下一步说明任务中心只显示当前用户任务、其他用户的执行记录可按 ID 直接导出；其他工具的 `COMMON_NOT_FOUND` 仍保留统一的非枚举文案。
+- 失败文案新增 `get_task` 专用提示：`当前用户的任务列表中没有这个任务`，下一步说明任务中心只显示当前用户任务、其他用户的执行记录可按 ID 直接导出；该提示同时进入模型可见的工具错误 cause/next_step 和最终用户文案。其他工具的 `COMMON_NOT_FOUND` 仍保留统一的非枚举文案。
 - 回归测试：`test_get_task_not_found_does_not_hard_stop_the_run`、`test_get_task_not_found_is_explained_as_user_scope`、`test_get_task_not_found_explains_user_scope_instead_of_generic_absence`、导出工具描述与 Skill 文案断言。
 - 验证：相关 pytest 690 passed；mypy 3 个源文件 0 error；ruff clean。
 
