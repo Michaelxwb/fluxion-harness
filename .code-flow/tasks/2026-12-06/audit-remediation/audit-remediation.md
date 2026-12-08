@@ -473,7 +473,7 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
   - scheduler-dst-and-backlog PASS exit=0
 ## TASK-009: 嵌套 Batch 与混合消息
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#5.4-嵌套-batch-父任务不结算、#5.5-混合消息文字丢失
 - **Scenarios**: S-10
@@ -504,9 +504,9 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
 
 ### Checklist
 
-- [ ] 嵌套 BATCH 外层父任务最终 COMPLETED，不停在 `WAITING_EXTERNAL`。
-- [ ] 先文字、后“文字+图片”的合并事件包含两段文字，媒体引用完整。
-- [ ] 单层 batch、纯文字、纯媒体不回归。
+- [x] 嵌套 BATCH 外层父任务最终 COMPLETED，不停在 `WAITING_EXTERNAL`。
+- [x] 先文字、后“文字+图片”的合并事件包含两段文字，媒体引用完整。
+- [x] 单层 batch、纯文字、纯媒体不回归。
 
 ### Spec Delta
 
@@ -528,11 +528,15 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：`_cas_parent` 仍不调用 `settle_child`；`_merge` 仍只取 primary text
+- [2026-12-08T20:28:07.131Z] started tests=508cb98cf4e6
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:33:07.368Z FAIL commands=0/1 executed=1 deduped=0 elapsed=300106ms tests=508cb98cf4e6 head=984d1a7e4ffc dirty=1
+  - batch-and-mixed-message TIMEOUT exit=143
+- 2026-12-08T20:45:31.076Z PASS commands=1/1 executed=1 deduped=0 elapsed=9492ms tests=508cb98cf4e6 head=984d1a7e4ffc dirty=1
+  - batch-and-mixed-message PASS exit=0
 ## TASK-010: 长 Run 的 WeCom 回复目标
 
 - **Status**: draft

@@ -180,6 +180,9 @@ async def _cas_parent(
         # 聚合不是独立事件类型（§3.5.10 的 EXECUTION 事件就是状态本身）；聚合明细进 payload。
         event_payload=cast(dict[str, JsonValue], result),
     )
+    if written:
+        # 外层 BATCH 继续向上聚合；settle_child 对已终态/非 BATCH 短路。
+        await settle_child(session, parent, moment)
     return int(written)
 
 

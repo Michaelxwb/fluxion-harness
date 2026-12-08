@@ -322,9 +322,18 @@ async def test_b119_last_two_children_race_aggregates_once(tenant: TenantContext
     now = datetime.now(UTC)
 
     assert await first.run_once(now=now) == parent.id
-    raced = await asyncio.gather(
-        first.run_once(now=now + timedelta(seconds=1)),
-        second.run_once(now=now + timedelta(seconds=1)),
+
+    async def _claim_and_run(worker: WorkerLoop) -> uuid.UUID | None:
+        for _ in range(100):
+            task_id = await worker.run_once(now=now + timedelta(seconds=1))
+            if task_id is not None:
+                return task_id
+            await asyncio.sleep(0.01)
+        return None
+
+    raced = await asyncio.wait_for(
+        asyncio.gather(_claim_and_run(first), _claim_and_run(second)),
+        timeout=30,
     )
     assert all(task_id is not None for task_id in raced)
 
@@ -338,6 +347,35 @@ async def test_b119_last_two_children_race_aggregates_once(tenant: TenantContext
         "cancelled": 0,
     }
     assert await _fan_in_events(tenant, parent.id) == 1, "并发终态只允许聚合一次"
+    tmpdir.cleanup()
+
+
+async def test_nested_batch_settles_outer_parent(tenant: TenantContext) -> None:
+    """外层 BATCH → 内层 BATCH → 子任务：内层终态后继续向上聚合到根。"""
+    tmpdir, cache, inner = await _stack(
+        tenant, customers=("A", "B"), mode=AGGREGATE_ALL, concurrency=2
+    )
+    outer = await persist_task(
+        tenant,
+        task_type="BATCH",
+        status="WAITING_EXTERNAL",
+        wait_kind="BATCH_FANIN",
+        wait_payload_json={"batch_ref": str(uuid.uuid4())},
+    )
+    async with tenant.session_factory() as session, session.begin():
+        row = await session.get(TaskExecution, inner.id)
+        assert row is not None
+        row.parent_id = outer.id
+    worker = _worker(tenant, cache, instance_id="w-nested")
+    now = datetime.now(UTC)
+
+    await _drain(worker, now=now)
+
+    assert (await fetch_task(tenant, inner.id)).status == "COMPLETED"
+    settled = await fetch_task(tenant, outer.id)
+    assert settled.status == "COMPLETED", "外层 BATCH 不得停在 WAITING_EXTERNAL"
+    assert settled.result_json is not None
+    assert await _fan_in_events(tenant, outer.id) == 1
     tmpdir.cleanup()
 
 
