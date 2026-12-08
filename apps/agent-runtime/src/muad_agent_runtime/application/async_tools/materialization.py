@@ -10,6 +10,8 @@ from muad_agent_core.tools.result_budget import (
     derive_tool_result_budget,
     select_round_persists,
 )
+from muad_api import AppError, inc_counter
+from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
 from muad_contracts import OperationStatus, canonical_json
 from muad_logging import get_logger
@@ -26,7 +28,11 @@ from ...infrastructure.models.runtime import (
     RunRecord,
     RuntimeSnapshot,
 )
-from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
+from ...metrics import (
+    BACKGROUND_RESULT_LATE_DISCARDED_METRIC,
+    CONTEXT_COMPACTION_METRIC,
+    record_outcome,
+)
 from ..attachments.tool_results import (
     ArtifactResultWriter,
     PreparedToolResults,
@@ -34,6 +40,7 @@ from ..attachments.tool_results import (
 )
 from ..context_settings import compaction_settings_of
 from ..run_events import EventWriter
+from ..tool_result_receipts import lock_run_source
 from .continuation_service import ExecutionIdentity, ExecutionLeaseLost, ensure_execution, lock_execution
 
 logger = get_logger(__name__)
@@ -317,20 +324,15 @@ async def _commit_late(
     run: RunRecord,
     original: tuple[ToolResultInbox, ...],
     prepared: PreparedToolResults,
-) -> int:
+) -> set[str]:
     async with factory() as session, session.begin():
         now = await database_now(session)
-        locked_run = await session.scalar(
-            select(RunRecord)
-            .where(
-                RunRecord.id == run.id,
-                RunRecord.tenant_id == run.tenant_id,
-                RunRecord.is_deleted.is_(False),
-            )
-            .with_for_update()
-        )
-        if locked_run is None:
-            return 0
+        try:
+            locked_run, _ = await lock_run_source(session, run.tenant_id, run)
+        except AppError as exc:
+            if str(exc.code) == str(ErrorCode.TOOL_RESULT_BINDING_MISMATCH):
+                return set()
+            raise
         conversation = await session.scalar(
             select(Conversation.id).where(
                 Conversation.id == run.conversation_id,
@@ -339,7 +341,7 @@ async def _commit_late(
             )
         )
         if conversation is None:
-            return 0
+            return set()
         rows = tuple(
             await session.scalars(
                 select(ToolResultInbox)
@@ -356,7 +358,7 @@ async def _commit_late(
             )
         )
         if not rows:
-            return 0
+            return set()
         ops = {
             row.id: row
             for row in await session.scalars(
@@ -375,7 +377,7 @@ async def _commit_late(
             [row for row in prepared.rows if str((row.metadata_json or {}).get("tool_call_id")) in ids]
         )
         await session.flush()
-        committed = 0
+        committed: set[str] = set()
         for row in rows:
             await _append_result(
                 session,
@@ -386,8 +388,19 @@ async def _commit_late(
                 now=now,
                 mark_operation=False,
             )
-            committed += 1
+            committed.add(str(row.id))
     return committed
+
+
+def _prepared_subset(prepared: PreparedToolResults, ids: set[str]) -> PreparedToolResults:
+    return PreparedToolResults(
+        rows=tuple(
+            row
+            for row in prepared.rows
+            if str((row.metadata_json or {}).get("tool_call_id")) in ids
+        ),
+        references={key: value for key, value in prepared.references.items() if key in ids},
+    )
 
 
 async def materialize_late_results(
@@ -406,14 +419,29 @@ async def materialize_late_results(
         prepared = PreparedToolResults()
         try:
             prepared = await _prepare(publisher, run, rows, derive_tool_result_budget())
-            committed += await _commit_late(factory, run, rows, prepared)
+            committed_ids = await _commit_late(factory, run, rows, prepared)
+            committed += len(committed_ids)
+            uncommitted = {str(row.id) for row in rows} - committed_ids
+            if uncommitted:
+                logger.warning(
+                    "background_result_late_partially_discarded",
+                    extra={
+                        "run_id": str(run.id),
+                        "committed": len(committed_ids),
+                        "discarded": len(uncommitted),
+                    },
+                )
+                inc_counter(BACKGROUND_RESULT_LATE_DISCARDED_METRIC, len(uncommitted))
+                await publisher.discard_prepared(_prepared_subset(prepared, uncommitted))
         except Exception as exc:  # noqa: BLE001 - 物化失败退化为内联，不丢事实
             logger.warning(
                 "background_result_late_externalization_failed",
                 extra={"run_id": str(run.id), "error_type": type(exc).__name__},
             )
             record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "background_results_late"})
+            inc_counter(BACKGROUND_RESULT_LATE_DISCARDED_METRIC, 1)
             await publisher.discard_prepared(prepared)
             prepared = PreparedToolResults()
-            committed += await _commit_late(factory, run, rows, prepared)
+            committed_ids = await _commit_late(factory, run, rows, prepared)
+            committed += len(committed_ids)
     return committed

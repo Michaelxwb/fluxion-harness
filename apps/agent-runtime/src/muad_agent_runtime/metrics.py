@@ -74,6 +74,8 @@ LEARNING_SCHEDULER_METRIC: Final = "learning_scheduler_total"
 MEMORY_WRITE_CONFLICTS_METRIC: Final = "memory_write_conflicts_total"
 CONTEXT_COMPACTION_METRIC: Final = "context_compaction_total"
 CONTEXT_COMPACTION_BYTES_SAVED_METRIC: Final = "context_compaction_bytes_saved_total"
+#: 迟到结果物化未提交/失败而丢弃的临时产物；必须可见，不能静默泄漏。
+BACKGROUND_RESULT_LATE_DISCARDED_METRIC: Final = "background_result_late_discarded_total"
 CONTEXT_SUMMARY_METRIC: Final = "context_summary_total"
 CONTEXT_SUMMARY_TOKENS_METRIC: Final = "context_summary_tokens_total"
 #: 失败文案遇到未登记的码族：通用描述仍会输出，但这条降级必须可见。
@@ -435,6 +437,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("layer", "status"),
         "Context compaction layers by layer and status",
+    ),
+    (
+        BACKGROUND_RESULT_LATE_DISCARDED_METRIC,
+        COUNTER,
+        (),
+        "Late tool results whose prepared artifacts were discarded after a failed or partial commit",
     ),
     (
         FINALIZATION_FAILURE_HINT_MISSING_METRIC,

@@ -287,7 +287,7 @@ DB 时钟：`materialization._read_batch/_commit` 每个事务取一次 `databas
   - run-cancel-and-clock PASS exit=0
 ## TASK-006: 迟到结果物化泄漏与锁序
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005
 - **Source**: audit-remediation.backend.design.md#5.3-迟到结果物化泄漏文件、#5.9-late-materialization-与-event-batcher-锁序相反
 - **Scenarios**: S-07
@@ -318,11 +318,11 @@ DB 时钟：`materialization._read_batch/_commit` 每个事务取一次 `databas
 
 ### Checklist
 
-- [ ] 输家不留下没有 artifact 行的临时文件；部分提交只丢未提交部分。
-- [ ] soft-deleted conversation 且 payload 超过外置阈值时不留下文件。
-- [ ] 非 late 物化和正常 late 物化不回归。
-- [ ] 并发终态事件与 late result 不死锁，批内其他 Run 不失败。
-- [ ] 新增 `tests/agent_runtime/test_late_materialization_concurrency.py`。
+- [x] 输家不留下没有 artifact 行的临时文件；部分提交只丢未提交部分。
+- [x] soft-deleted conversation 且 payload 超过外置阈值时不留下文件。
+- [x] 非 late 物化和正常 late 物化不回归。
+- [x] 并发终态事件与 late result 不死锁，批内其他 Run 不失败。
+- [x] 新增 `tests/agent_runtime/test_late_materialization_concurrency.py`。
 
 ### Spec Delta
 
@@ -342,11 +342,13 @@ DB 时钟：`materialization._read_batch/_commit` 每个事务取一次 `databas
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：异常路径已有丢弃；0 提交泄漏和锁序仍存在；并发测试文件不存在
+- [2026-12-08T20:13:48.620Z] started tests=de950151eed9
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:13:57.642Z PASS commands=1/1 executed=1 deduped=0 elapsed=8900ms tests=de950151eed9 head=4fd5a2451b54 dirty=1
+  - late-materialization PASS exit=0
 ## TASK-007: 投递 outbox、监督器与耗尽状态
 
 - **Status**: draft
