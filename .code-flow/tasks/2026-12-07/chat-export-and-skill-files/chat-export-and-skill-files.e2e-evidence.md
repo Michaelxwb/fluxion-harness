@@ -232,3 +232,10 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - 验证：相关 pytest 690 passed；mypy 3 个源文件 0 error；ruff clean。
 
 注意：Skill 文案更新需要重新导入 `execution-export` 1.0.1 并在 Console 重新绑定/审批；工具说明与 `get_task` 处置修改在服务重启后生效。
+
+## 修复后重新导出复验（2026-12-08 08:47 UTC）
+
+- Run `1f54bb20-5080-458f-8299-a31cc8fe1811` COMPLETED；工具只有 `export_execution_record`（OK）与 `deliver_artifact`（OK），本次没有再调用 `get_task`。
+- 新 artifact `77b0f915-c08a-4b75-bdc5-6f0a79c44e60`，4,732 bytes，sha256 `46280304...`；用户下载目录 7 个文件的 SHA256 与该 artifact zip 内文件逐一一致。
+- `tasks.csv` 与 `report.json.tasks[0].events` 均为 3 条（seq 1/2/3），`summary.event_count=3`，无重复、无截断。
+- `report.md` 耗时行仍是 Python dict 字面量；`agent.name` / `actor.name` 仍为 null。两项既有展示问题按用户要求暂缓。
