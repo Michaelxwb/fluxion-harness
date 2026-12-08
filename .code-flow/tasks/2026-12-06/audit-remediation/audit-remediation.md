@@ -848,7 +848,7 @@ Runtime 两条工具审计写入路径补写已有的 `error_message`，受控�
 
 ## TASK-015: 沙箱进程上限默认 4096 与配置化
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-014
 - **Source**: audit-remediation.backend.design.md#162-pid-限额和-tmpfs
 - **Scenarios**: S-15
@@ -879,11 +879,11 @@ Runtime 两条工具审计写入路径补写已有的 `error_message`，受控�
 
 ### Checklist
 
-- [ ] `RLIMIT_NPROC` 默认值为 4096，`SANDBOX_MAX_PROCESSES` 可显式覆盖。
-- [ ] 事故 Pod 的 1,022 UID 线程下 bwrap 可启动；1024 不再作为默认。
-- [ ] CPU、文件大小和文件描述符的现有限制仍生效。
-- [ ] `podPidsLimit` 不作为本轮前置；后续启用时再单独验证 Pod 级拒绝。
-- [ ] 配置清单和环境变量示例同步，新增配置有 inventory 回归。
+- [x] `RLIMIT_NPROC` 默认值为 4096，`SANDBOX_MAX_PROCESSES` 可显式覆盖。
+- [x] 事故 Pod 的 1,022 UID 线程下 bwrap 可启动；1024 不再作为默认。
+- [x] CPU、文件大小和文件描述符的现有限制仍生效。
+- [x] `podPidsLimit` 不作为本轮前置；后续启用时再单独验证 Pod 级拒绝。
+- [x] 配置清单和环境变量示例同步，新增配置有 inventory 回归。
 
 ### Spec Delta
 
@@ -904,11 +904,13 @@ Runtime 两条工具审计写入路径补写已有的 `error_message`，受控�
 - [2026-12-09] created
 - [2026-12-09] 现场：15 个节点 `podPidsLimit=-1`，Runtime Pod `pids.max=max`
 - [2026-12-09] decision：不删除 RLIMIT；默认 1024→4096，接 `SANDBOX_MAX_PROCESSES`；Pod PID 限额后续可选
+- [2026-12-08T21:02:57.871Z] started tests=8658edc03e13
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T21:03:05.500Z PASS commands=1/1 executed=1 deduped=0 elapsed=7505ms tests=8658edc03e13 head=14490d183389 dirty=1
+  - task-015-regression PASS exit=0
 ## TASK-016: Worker 槽位释放后即时补位
 
 - **Status**: draft

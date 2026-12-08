@@ -116,12 +116,18 @@ def _pair_index(argv: list[str], *sequence: str) -> int:
 
 
 def test_settings_tmpfs_limit_reaches_bwrap_size(tmp_path: Path) -> None:
-    limits = sandbox_limits_from_settings(SimpleNamespace(sandbox_tmpfs_bytes=16 * 1024 * 1024))
+    limits = sandbox_limits_from_settings(
+        SimpleNamespace(
+            sandbox_tmpfs_bytes=16 * 1024 * 1024,
+            sandbox_max_processes=4096,
+        )
+    )
     spec = _spec(tmp_path, limits=limits)
 
     argv = build_bwrap_argv(spec, "/usr/bin/bwrap")
 
     assert _flag_value(argv, "--size") == "16777216"
+    assert limits.max_processes == 4096
 
 
 def test_missing_bwrap_fails_closed_with_visible_event(
@@ -406,7 +412,7 @@ async def test_rlimits_are_applied_to_the_child(tmp_path: Path) -> None:
         tmpfs_bytes=8 * 1024 * 1024,
         address_space_bytes=512 * 1024 * 1024,
         cpu_seconds=30,
-        max_processes=None,
+        max_processes=4096,
         max_file_bytes=1024 * 1024,
         open_files=64,
     )
@@ -419,6 +425,7 @@ async def test_rlimits_are_applied_to_the_child(tmp_path: Path) -> None:
             "import resource\n"
             "print('fsize', resource.getrlimit(resource.RLIMIT_FSIZE))\n"
             "print('nofile', resource.getrlimit(resource.RLIMIT_NOFILE))\n"
+            "print('nproc', resource.getrlimit(resource.RLIMIT_NPROC))\n"
             "print('as', resource.getrlimit(resource.RLIMIT_AS))\n",
         ),
         limits=limits,
@@ -429,6 +436,7 @@ async def test_rlimits_are_applied_to_the_child(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "fsize (1048576, 1048576)" in result.stdout
     assert "nofile (64, 64)" in result.stdout
+    assert "nproc (4096, 4096)" in result.stdout
     if sys.platform.startswith("linux"):
         # macOS 的内核不接受 RLIMIT_AS（EINVAL）；Linux 上必须真实生效。
         assert "as (536870912, 536870912)" in result.stdout

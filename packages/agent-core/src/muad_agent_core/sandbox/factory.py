@@ -119,9 +119,10 @@ def build_sandbox_runner(
 
 
 def sandbox_limits_from_settings(settings: object) -> SandboxLimits:
-    """共享沙箱限制：临时空间上限来自部署配置，其余沿用安全默认。"""
+    """共享沙箱限制：临时空间与进程上限来自部署配置，其余沿用安全默认。"""
     tmpfs_bytes = int(getattr(settings, "sandbox_tmpfs_bytes", SANDBOX_TMPFS_BYTES))
-    return SandboxLimits(tmpfs_bytes=tmpfs_bytes)
+    max_processes = int(getattr(settings, "sandbox_max_processes", 4096))
+    return SandboxLimits(tmpfs_bytes=tmpfs_bytes, max_processes=max_processes)
 
 
 def build_sandbox_runner_from_settings(

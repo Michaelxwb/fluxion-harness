@@ -71,6 +71,8 @@ class SharedSettings(BaseSettings):
     sandbox_bwrap_path: str | None = None
     #: 单次执行的 /tmp tmpfs 上限（字节）。
     sandbox_tmpfs_bytes: int = Field(default=16 * 1024 * 1024, ge=1024 * 1024)
+    #: 单次执行的真实 UID 进程上限（RLIMIT_NPROC）；per-UID，不是单沙箱进程树配额。
+    sandbox_max_processes: int = Field(default=4096, ge=1)
     #: stdout/stderr 单流上限（字节）；超限终止并返回 SANDBOX_OUTPUT_LIMIT。
     sandbox_output_limit_bytes: int = Field(default=64 * 1024, ge=1024)
     #: SKILL_OUTPUT_DIR 的产物登记边界：文件数、单文件、总大小（MiB）。

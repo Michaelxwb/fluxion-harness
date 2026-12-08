@@ -183,7 +183,7 @@ class SandboxLimits:
     tmpfs_bytes: int = SANDBOX_TMPFS_BYTES
     address_space_bytes: int | None = None
     cpu_seconds: int | None = 60
-    max_processes: int | None = 1024
+    max_processes: int | None = 4096
     max_file_bytes: int | None = 64 * 1024 * 1024
     open_files: int | None = 256
 
