@@ -66,7 +66,11 @@ from .application.run_service import expire_queued_runs, reap_abandoned_runs
 from .application.task_artifact_retention import run_task_artifact_retention
 from .application.task_client import WorkerTaskClient
 from .infrastructure.cancel_hint import CancelHintStore, create_cancel_hint_store
-from .infrastructure.console_client import ConsoleCredentialsClient, ConsoleResolveClient
+from .infrastructure.console_client import (
+    ConsoleCredentialsClient,
+    ConsoleExecutionExportClient,
+    ConsoleResolveClient,
+)
 from .infrastructure.db import dispose_engine, get_engine, get_session_factory
 from .infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from .infrastructure.http_clients import RuntimeHttpPools, build_runtime_http_pools
@@ -261,6 +265,11 @@ def _build_executor_factory(
             settings.im_gateway_url,
             service_token=settings.internal_service_token,
             client=pools.egress,
+        ),
+        export_client=ConsoleExecutionExportClient(
+            settings.console_platform_url,
+            service_token=settings.internal_service_token,
+            client=pools.control,
         ),
     )
 

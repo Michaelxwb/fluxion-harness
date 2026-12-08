@@ -119,6 +119,7 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..infrastructure.audit_writer import RuntimeAuditWriter
+from ..infrastructure.console_client import ConsoleExecutionExportClient
 from ..infrastructure.db import SessionFactoryProvider, get_session_factory
 from ..infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from ..infrastructure.model_dispatch_store import MemberRef, ModelDispatchStore
@@ -2322,13 +2323,13 @@ def _skill_platform_context(request: ExecutorRequest) -> SkillPlatformContext | 
 
 def _register_run_artifacts(
     registry: ToolRegistry, request: ExecutorRequest, delivery_client: GatewayDeliveryClient | None
-) -> None:
+) -> tuple[AttachmentToolSet, OutputArtifactWriter] | None:
     context = request.run_context
     if context is None:
-        return
+        return None
     settings, execution = process_settings(), execution_defaults_for(request)
     workspace, registrar = _skill_execution_scope(request)
-    AttachmentToolSet(
+    attachments = AttachmentToolSet(
         session_factory=get_session_factory,
         artifact_root=settings.artifact_root,
         tenant_id=context.tenant_id,
@@ -2341,7 +2342,8 @@ def _register_run_artifacts(
         delivery_client=delivery_client,
         workspace_dir=workspace,
         output_registrar=registrar,
-    ).register(registry)
+    )
+    attachments.register(registry)
     writer = OutputArtifactWriter(
         artifact_root=settings.artifact_root,
         session_factory=get_session_factory,
@@ -2358,6 +2360,40 @@ def _register_run_artifacts(
         max_archive_files=execution.max_archive_files,
         writer=writer,
     ).register(registry)
+    return attachments, writer
+
+
+def _register_export_tools(
+    registry: ToolRegistry,
+    request: ExecutorRequest,
+    attachments: AttachmentToolSet,
+    writer: OutputArtifactWriter,
+    export_client: ConsoleExecutionExportClient | None,
+) -> None:
+    context = request.run_context
+    if context is None or context.delivery_route is None or export_client is None:
+        return
+    from muad_agent_tools.runtime.exports import register_execution_export_tool
+
+    from .export_ports import (
+        RuntimeArtifactWritePort,
+        RuntimeConsoleExportPort,
+        RuntimeDeliveryPort,
+        RuntimeExecutionLookupPort,
+    )
+
+    register_execution_export_tool(
+        registry,
+        skills=request.skills,
+        tenant_id=context.tenant_id,
+        conversation_id=context.conversation_id,
+        current_run_id=context.run_id,
+        locale=execution_defaults_for(request).locale or "zh-CN",
+        console=RuntimeConsoleExportPort(export_client),
+        lookup=RuntimeExecutionLookupPort(get_session_factory),
+        writer=RuntimeArtifactWritePort(writer),
+        delivery=RuntimeDeliveryPort(attachments),
+    )
 
 
 def _register_other_tools(
@@ -2403,6 +2439,7 @@ def build_registry(
     task_client: WorkerTaskClient | None = None,
     task_submitter: TaskSubmissionProtocol | None = None,
     delivery_client: GatewayDeliveryClient | None = None,
+    export_client: ConsoleExecutionExportClient | None = None,
     recorder: ToolCallRecorder | None = None,
     memory: RunMemory | None = None,
     egress: HostEgressExecution | None = None,
@@ -2430,7 +2467,16 @@ def build_registry(
         trace_observer=run_trace_observer(request),
         load_platform_base_urls=run_platform_trace_loader(request),
     )
-    _register_run_artifacts(registry, request, delivery_client)
+    artifacts = _register_run_artifacts(registry, request, delivery_client)
+    if artifacts is not None:
+        attachments, artifact_writer = artifacts
+        _register_export_tools(
+            registry,
+            request,
+            attachments,
+            artifact_writer,
+            export_client,
+        )
     _register_other_tools(registry, request, task_client=task_client, mcp_adapter=mcp_adapter, memory=memory)
     return registry
 
@@ -2509,6 +2555,7 @@ class _ExecutorInputs:
     artifact_writer: ArtifactResultWriter | None
     task_client: WorkerTaskClient | None
     delivery_client: GatewayDeliveryClient | None
+    export_client: ConsoleExecutionExportClient | None
     model_transport: httpx.AsyncBaseTransport | None
     model_client: httpx.AsyncClient | None
     mcp_client: httpx.AsyncClient | None
@@ -2715,12 +2762,20 @@ async def default_executor_factory(
     artifact_writer: ArtifactResultWriter | None = None,
     task_client: WorkerTaskClient | None = None,
     delivery_client: GatewayDeliveryClient | None = None,
+    export_client: ConsoleExecutionExportClient | None = None,
     model_transport: httpx.AsyncBaseTransport | None = None,
     model_client: httpx.AsyncClient | None = None,
     mcp_client: httpx.AsyncClient | None = None,
 ) -> RunExecutor:
     inputs = _ExecutorInputs(
-        skill_cache, artifact_writer, task_client, delivery_client, model_transport, model_client, mcp_client
+        skill_cache,
+        artifact_writer,
+        task_client,
+        delivery_client,
+        export_client,
+        model_transport,
+        model_client,
+        mcp_client,
     )
     stack = contextlib.AsyncExitStack()
     cancel_event = asyncio.Event()
@@ -2748,6 +2803,7 @@ async def default_executor_factory(
             task_client=task,
             task_submitter=_durable_submitter(process_settings(), request),
             delivery_client=delivery,
+            export_client=export_client,
             recorder=recorder,
             memory=memory,
             egress=egress,

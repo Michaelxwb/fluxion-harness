@@ -175,7 +175,7 @@
   - internal-export-api PASS exit=0
 ## TASK-004: execution-export Skill 与 export_execution_record
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002, TASK-003
 - **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#3 授权与工具注册`, `#4.3 工具契约`, `#4.4 默认 Run 查询落点`
 - **Scenarios**: S-01, S-02, E-01, E-02, E-03, B-01, B-02
@@ -204,14 +204,14 @@
 
 ### Checklist
 
-- [ ] 新增 `execution-export` Skill 包与说明，无脚本、无 entrypoint
-- [ ] `export_execution_record` 只在 Skill key 在快照时注册，handler 二次校验
-- [ ] `outcome` 默认 any；failed/completed/cancelled 只选对应 Run；无匹配返回 `EXPORT_TARGET_REQUIRED`
-- [ ] Task 缺 execution ID 返回校验错误；Skill 指令先 `list_tasks`/`get_task`
-- [ ] Console 调用使用冻结 locale；截断/完整/事件数如实返回
-- [ ] 一个 artifact；同 Run 同 `(kind, execution_id, format)` 复用；不重复交付
-- [ ] `DEGRADED`/`FAILED`/`UNCONFIRMED` 保留 artifact，不回退链接
-- [ ] 测试覆盖授权、默认 Run、outcome、Task ID、截断、重复、交付状态
+- [x] 新增 `execution-export` Skill 包与说明，无脚本、无 entrypoint
+- [x] `export_execution_record` 只在 Skill key 在快照时注册，handler 二次校验
+- [x] `outcome` 默认 any；failed/completed/cancelled 只选对应 Run；无匹配返回 `EXPORT_TARGET_REQUIRED`
+- [x] Task 缺 execution ID 返回校验错误；Skill 指令先 `list_tasks`/`get_task`
+- [x] Console 调用使用冻结 locale；截断/完整/事件数如实返回
+- [x] 一个 artifact；同 Run 同 `(kind, execution_id, format)` 复用；不重复交付
+- [x] `DEGRADED`/`FAILED`/`UNCONFIRMED` 保留 artifact，不回退链接
+- [x] 测试覆盖授权、默认 Run、outcome、Task ID、截断、重复、交付状态
 
 ### Spec Delta
 
@@ -222,11 +222,13 @@
 ### Log
 
 - [2026-12-08] created
+- [2026-12-08T03:01:28.842Z] started tests=91132084ae08
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T03:01:36.181Z PASS commands=1/1 executed=1 deduped=0 elapsed=7225ms tests=91132084ae08 head=e92ff7a745c4 dirty=1
+  - execution-export-tool PASS exit=0
 ## TASK-005: export_skill_package（平台版 + 草稿）
 
 - **Status**: draft
