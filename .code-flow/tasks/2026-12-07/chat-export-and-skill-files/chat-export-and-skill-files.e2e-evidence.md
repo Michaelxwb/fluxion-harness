@@ -177,3 +177,20 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 结论：PASS。未授权用户既看不到也调不到执行导出工具，不能拿到其他用户的执行记录。测试用户、会话、Run 与 token 已在验证后清理。
 
 跨租户场景（E-04）按用户要求本轮不验证。
+
+## 同租户其他用户 Run 的授权导出（企微手工，2026-12-08）
+
+操作：Jahan 在企微对话中手工导出 Jahan02 的 Run `f7dd0b23-ce88-4d40-9de3-5881881843ef`（Jahan02 仅绑定 demo01，无 `execution-export` grant）。
+
+结果：PASS（数据准确，包完整）。
+
+- 文件 `run-f7dd0b23-ce88-4d40-9de3-5881881843ef-succeeded.zip`，12,038 bytes，sha256 `3e1e89f7...`，与 DB artifact `c2bfb6ca-...` 的 size/checksum 一致。
+- 包内 7 个文件：`report.json`、`report.md`、`events.csv`、`failures.csv`、`calls.csv`、`tasks.csv`、`README.md`。
+- 与 DB 逐项核对一致：Run ID / trace / COMPLETED / 起止时间；10 条非 delta 事件（14 条 `ASSISTANT_DELTA` 按设计排除）；2 次模型调用（1603ms、1034ms）；0 tool / 0 task / 0 failure；snapshot hash 与 10 个 Skill 列表一致，且不含 `execution-export`（目标用户无授权）；`truncated=false`、`complete=true`。
+- 结论：同租户跨用户导出是设计边界（不查询目标 Run 的 user_id/agent_id），包内容属于目标 Run，不是当前导出 Run。
+
+待确认的小问题（不影响数据准确性）：
+
+1. `report.md` 的“耗时”行直接渲染了 Python dict 字面量（`{'elapsed_seconds': ...}`），人读格式不美观。
+2. `execution.agent.name` / `execution.actor.name` 为 null，只有 ID；Console 审计列表能显示 demo01 / Jahan02。
+3. 包内没有说明 `ASSISTANT_DELTA` 被排除，导致 DB 24 条事件、包内 `event_count=10` 看起来像少数据；实际是流式增量去重。
