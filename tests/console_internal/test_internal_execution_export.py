@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import pytest
@@ -12,6 +13,11 @@ from muad_console_platform.main import app
 from sqlalchemy import text
 
 from console_internal.conftest import TenantContext
+from tests.console_platform.execution_export_fixtures import (
+    _run,
+    repo_session,
+    seed_event_payload,
+)
 from tests.console_platform.test_execution_export_api import _seed_failed_run
 from tests.internal_service import internal_service_token, service_headers  # noqa: F401
 
@@ -80,6 +86,39 @@ async def test_internal_run_export_without_admin_session(tenant: TenantContext) 
     assert int(response.headers["x-export-event-count"]) >= 1
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         assert "report.json" in archive.namelist()
+
+
+async def test_internal_run_export_truncation_flags_match_package(
+    tenant: TenantContext,
+) -> None:
+    seed = await _run(tenant, status="FAILED", error_code="RUN_NO_PROGRESS")
+    async with repo_session()() as session:
+        async with session.begin():
+            for seq in range(1, 121):
+                await seed_event_payload(
+                    session,
+                    tenant,
+                    seed,
+                    seq=seq,
+                    event_type="RUN_STAGE",
+                    payload='{"status": "RUNNING"}',
+                )
+
+    async with _anonymous_client() as client:
+        response = await client.get(
+            f"/internal/runtime/runs/{seed.run_id}/export",
+            headers=service_headers(tenant.tenant_id),
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["x-export-truncated"] == "true"
+    assert response.headers["x-export-complete"] == "false"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        report = json.loads(archive.read("report.json"))
+    assert report["truncation"]["truncated"] is True
+    assert report["truncation"]["omitted_events"] > 0
+    assert report["data_quality"]["complete"] is False
+    assert int(response.headers["x-export-event-count"]) == len(report["timeline"])
 
 
 async def test_internal_task_export_without_admin_session(tenant: TenantContext) -> None:

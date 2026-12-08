@@ -163,6 +163,7 @@
 
 - [2026-12-08] created
 - [2026-12-08T02:53:02.047Z] started tests=bf205f8379bc
+- [2026-12-08T03:57:04.709Z] reopen: E2E B-01: truncation flags must match rendered package
 
 ### Verification
 
@@ -172,6 +173,8 @@
 - 2026-12-08T02:56:45.055Z FAIL commands=0/1 executed=1 deduped=0 elapsed=7187ms tests=bf205f8379bc head=7234fa198ebb dirty=1
   - internal-export-api FAIL exit=1
 - 2026-12-08T02:57:23.709Z PASS commands=1/1 executed=1 deduped=0 elapsed=6671ms tests=bf205f8379bc head=7234fa198ebb dirty=1
+  - internal-export-api PASS exit=0
+- 2026-12-08T03:58:10.029Z PASS commands=1/1 executed=1 deduped=0 elapsed=7001ms tests=bf205f8379bc head=f1e66cb69083 dirty=1
   - internal-export-api PASS exit=0
 ## TASK-004: execution-export Skill 与 export_execution_record
 

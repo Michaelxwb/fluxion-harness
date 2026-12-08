@@ -50,6 +50,9 @@ class RenderedExport:
     content: bytes
     media_type: str
     extension: str
+    truncated: bool = False
+    complete: bool = True
+    event_count: int = 0
 
     @property
     def filename(self) -> str:
@@ -447,8 +450,13 @@ def fit_report(report: Mapping[str, Any], max_bytes: int, *, max_events: int | N
 
 def render_report(report: Mapping[str, Any], store_format: str, *, max_bytes: int) -> RenderedExport:
     fitted = fit_report(report, max_bytes)
+    flags = {
+        "truncated": bool(_mapping(fitted.get("truncation")).get("truncated")),
+        "complete": bool(_mapping(fitted.get("data_quality")).get("complete")),
+        "event_count": len(_list(fitted.get("timeline"))),
+    }
     if store_format.upper() == "JSON":
-        return RenderedExport(render_json(fitted), "application/json", "json")
+        return RenderedExport(render_json(fitted), "application/json", "json", **flags)
     if store_format.upper() == "ZIP":
-        return RenderedExport(render_zip(fitted), "application/zip", "zip")
+        return RenderedExport(render_zip(fitted), "application/zip", "zip", **flags)
     raise ValueError(f"unsupported execution export format: {store_format}")

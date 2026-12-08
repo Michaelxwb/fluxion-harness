@@ -108,9 +108,9 @@ class ExecutionExportService:
                     "kind": kind,
                     "execution_id": str(execution_id),
                     "format": normalized,
-                    "event_count": len(report.get("timeline", [])),
-                    "truncated": bool(report.get("truncation", {}).get("truncated")),
-                    "complete": bool(report.get("data_quality", {}).get("complete")),
+                    "event_count": rendered.event_count,
+                    "truncated": rendered.truncated,
+                    "complete": rendered.complete,
                     "size_bytes": len(rendered.content),
                 },
             )
@@ -137,7 +137,7 @@ class ExecutionExportService:
             content=rendered.content,
             media_type=rendered.media_type,
             filename=filename,
-            truncated=bool(report.get("truncation", {}).get("truncated")),
-            complete=bool(report.get("data_quality", {}).get("complete")),
-            event_count=len(report.get("timeline", [])),
+            truncated=rendered.truncated,
+            complete=rendered.complete,
+            event_count=rendered.event_count,
         )
