@@ -140,7 +140,6 @@ class PlatformSessionReport:
 
 
 class PlatformScope(StrEnum):
-    AUTO = "AUTO"
     SELECTED = "SELECTED"
     NONE = "NONE"
 
@@ -162,11 +161,15 @@ class SkillPlatformContext:
     transport_factory: Callable[[ssl.SSLContext], httpx.AsyncBaseTransport] | None = field(
         default=None, repr=False,
     )
-    scope: PlatformScope = PlatformScope.AUTO
+    scope: PlatformScope = PlatformScope.NONE
 
     def __post_init__(self) -> None:
-        if self.platform_keys and self.scope is PlatformScope.AUTO:
-            object.__setattr__(self, "scope", PlatformScope.SELECTED)
+        # 平台范围只由 manifest 声明的 keys 决定；不信任传入的 scope。
+        object.__setattr__(
+            self,
+            "scope",
+            PlatformScope.SELECTED if self.platform_keys else PlatformScope.NONE,
+        )
         if self.budget_scope is not None and self.transport_factory is not None:
             raise ValueError("shared transport and local budget cannot be combined")
 
@@ -204,9 +207,12 @@ class SkillPlatformAccess:
         self, key: str, method: str, path: str
     ) -> tuple[PlatformConfig, SessionRequest, RedisPlatformSessionManager]:
         ctx = self.context
-        if ctx.scope is PlatformScope.NONE or (
-            ctx.scope is PlatformScope.SELECTED and key not in ctx.platform_keys
-        ) or not ctx.service_token or self.redis is None:
+        if (
+            ctx.scope is PlatformScope.NONE
+            or key not in ctx.platform_keys
+            or not ctx.service_token
+            or self.redis is None
+        ):
             raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
         data = await self._resolve_http(key, method)
         return self._resolved(key, data)
@@ -226,12 +232,11 @@ class SkillPlatformAccess:
 
         Skill 声明的 ``platforms`` 只是候选上界；凭据模式与平台权限由 Console 判定。
         全部被拒绝时按契约返回 ``PLATFORM_SESSION_REQUIRED``，部分拒绝只收敛该平台。
+        空声明不获得任何平台会话。
         """
         if self.context.scope is PlatformScope.NONE:
-            return ()
-        keys = self.context.platform_keys
-        if self.context.scope is PlatformScope.AUTO and not keys:
-            keys = await self._discover_keys()
+            raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
+        keys = tuple(dict.fromkeys(self.context.platform_keys))
         allowed: list[str] = []
         for key in keys:
             try:
@@ -243,12 +248,9 @@ class SkillPlatformAccess:
                     continue
                 raise
             allowed.append(key)
-        if not allowed and self.context.scope is PlatformScope.SELECTED:
+        if not allowed:
             raise PlatformAuthError("PLATFORM_SESSION_REQUIRED")
         return tuple(allowed)
-
-    async def _discover_keys(self) -> tuple[str, ...]:
-        return tuple(item["key"] for item in await self.list_platforms() if item.get("available"))
 
     def _mark_not_checked(
         self,
@@ -392,7 +394,7 @@ class SkillPlatformAccess:
 
     async def list_platforms(self) -> list[dict[str, Any]]:
         ctx = self.context
-        if not ctx.service_token:
+        if ctx.scope is PlatformScope.NONE or not ctx.service_token:
             raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
         payload = {
             "execution_ref": {"type": ctx.execution_type, "id": ctx.execution_id},
@@ -415,7 +417,14 @@ class SkillPlatformAccess:
         platforms = data.get("platforms") if isinstance(data, dict) else None
         if not isinstance(platforms, list):
             raise PlatformAuthError("PLATFORM_RESOLVE_INVALID")
-        return [item for item in platforms if isinstance(item, dict) and item.get("key")]
+        declared = frozenset(ctx.platform_keys)
+        return [
+            item
+            for item in platforms
+            if isinstance(item, dict)
+            and item.get("key")
+            and item["key"] in declared
+        ]
 
     async def _resolve_http(self, key: str, method: str) -> dict[str, Any]:
         ctx = self.context

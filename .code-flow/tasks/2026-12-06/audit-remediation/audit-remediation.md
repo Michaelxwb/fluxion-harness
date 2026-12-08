@@ -154,7 +154,7 @@ Gateway 已发送 `X-Internal-Service`，不改协议。测试删除 `tests/cons
   - internal-service-auth PASS exit=0
 ## TASK-003: 空 platforms 默认关闭平台会话
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#4.4-空-platforms-获得全部平台会话
 - **Scenarios**: S-04
@@ -191,11 +191,11 @@ Gateway 已发送 `X-Internal-Service`，不改协议。测试删除 `tests/cons
 
 ### Checklist
 
-- [ ] 空 `platforms` 的 Skill 仍能执行 workspace/execute。
-- [ ] 空 `platforms` 调 `session-manager get-state` 返回 `PLATFORM_ACCESS_UNAVAILABLE`。
-- [ ] 声明了平台的 Skill 只拿到声明范围；`list-platforms` 不泄露未声明平台。
-- [ ] `execute(target=workspace, platforms=[...])` 显式选择仍可用。
-- [ ] 更新 `test_unified_session_contract.py` 的 AUTO 断言，补空平台执行/拒绝用例。
+- [x] 空 `platforms` 的 Skill 仍能执行 workspace/execute。
+- [x] 空 `platforms` 调 `session-manager get-state` 返回 `PLATFORM_ACCESS_UNAVAILABLE`。
+- [x] 声明了平台的 Skill 只拿到声明范围；`list-platforms` 不泄露未声明平台。
+- [x] `execute(target=workspace, platforms=[...])` 显式选择仍可用。
+- [x] 更新 `test_unified_session_contract.py` 的 AUTO 断言，补空平台执行/拒绝用例。
 
 ### Spec Delta
 
@@ -215,11 +215,13 @@ Gateway 已发送 `X-Internal-Service`，不改协议。测试删除 `tests/cons
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：`NONE` 原语存在但空 keys 仍 AUTO；确认 `replace()` 会重跑 `__post_init__`，不能只改一行默认值
+- [2026-12-08T19:59:43.783Z] started tests=6dc6b7dba3fc
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:00:04.963Z PASS commands=1/1 executed=1 deduped=0 elapsed=21040ms tests=6dc6b7dba3fc head=4d400eddee26 dirty=1
+  - platform-scope PASS exit=0
 ## TASK-005: Run 取消/park 与 DB 时钟
 
 - **Status**: draft
