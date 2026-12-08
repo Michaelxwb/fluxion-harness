@@ -40,17 +40,15 @@ Skill 根目录在正式执行中只读，不承载状态或结果。
 from pathlib import Path
 
 output_files = sorted(p.name for p in Path(os.environ["SKILL_OUTPUT_DIR"]).iterdir())
-# 只允许最终报告/图片/结果文件
+# 逐个确认每个文件都是要交付给用户的结果
 ```
 
-出现以下任一文件即判失败，必须移到 `SKILL_DATA_DIR` 或 `/tmp`：
+判断标准是用途，不是文件名或格式：逐个问“这个文件是不是用户这次要拿到的最终结果？”
 
-- `last_session.json`、`state.json`、`cache.json` 等跨轮次状态；
-- `*_raw.json`、原始平台响应、调试日志；
-- 带时间戳的过程 JSON；
-- `*.tmp`、`__pycache__`、`.pyc`。
+- 是：留在 `SKILL_OUTPUT_DIR`。
+- 不是：只要是为状态、缓存、分页游标、原始响应、调试日志、重试或临时过渡而写，就移到 `SKILL_DATA_DIR/<skill-name>/`（需要跨轮次保留）或 `/tmp`（一次性）。
 
-交付物示例：`report.md`、`report.xlsx`、`result.json`、最终图片。过程数据示例：会话缓存、分页游标、原始响应、重试记录。
+同一个文件名在不同 Skill 里可能是交付物，也可能只是过程数据；不要用文件名清单判断。
 
 ## 草稿测试
 

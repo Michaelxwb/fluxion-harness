@@ -10,7 +10,7 @@ def test_default_executable_skill_template_declares_the_contract() -> None:
     assert "默认可执行 Skill 必须写 `invocation_contract`" in skill_md
     assert "不要**省略 `invocation_contract`" in skill_md
     assert "跨调用状态、缓存、原始响应、过程 JSON 写 `SKILL_DATA_DIR" in skill_md
-    assert "跑完后列出 `SKILL_OUTPUT_DIR`" in skill_md
+    assert "每个文件都是用户要拿到的最终结果" in skill_md
 
     template = (SKILL_ROOT / "references" / "skill-md.md").read_text(encoding="utf-8")
     assert "\ninvocation_contract:" in template

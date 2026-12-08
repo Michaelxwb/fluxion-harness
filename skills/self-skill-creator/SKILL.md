@@ -148,7 +148,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - [ ] 若声明了 `platforms`：脚本调用 `session-manager get-state`，从状态文件取 cookies/baseUrl；平台名与 `platforms` 一致
 - [ ] 脚本用 `requests` 发业务请求；没有手工拼装凭据/内部 URL
 - [ ] 持久状态写 `SKILL_DATA_DIR`，运行结果写 `SKILL_OUTPUT_DIR`，不写 Skill 根目录或覆盖平台目录变量
-- [ ] 跑完后列出 `SKILL_OUTPUT_DIR`：只允许最终交付物；出现 `last_session.json`、`*_raw.json`、时间戳过程 JSON、`*.tmp`、`__pycache__` 判失败，移到 `SKILL_DATA_DIR` 或 `/tmp`
+- [ ] 跑完后逐个确认 `SKILL_OUTPUT_DIR` 里每个文件都是用户要拿到的最终结果；状态、缓存、原始响应、调试日志、临时文件无论名字都移到 `SKILL_DATA_DIR` 或 `/tmp`
 - [ ] 失败路径写 stderr 且 exit 非 0；成功 stdout 只有一个机器可读结果
 - [ ] `SKILL.md` frontmatter 至少 `name`/`description`；默认可执行 Skill 必须有 `invocation_contract`（缺失会被导入拒绝），且只描述默认入口
 - [ ] 契约 `invocation` 与实际入口一致：`argparse` → `argv`，读 stdin → `stdin`

@@ -341,6 +341,7 @@
 
 - [2026-12-08] created
 - [2026-12-08T03:03:49.099Z] started tests=7e24bc183c03
+- [2026-12-08T03:09:59.837Z] reopen: review: judge process files by purpose, not filename
 
 ### Verification
 
@@ -348,4 +349,6 @@
 - 2026-12-08T03:05:41.536Z FAIL commands=0/1 executed=1 deduped=0 elapsed=11232ms tests=7e24bc183c03 head=f17d80c338a0 dirty=1
   - skill-file-separation FAIL exit=1
 - 2026-12-08T03:06:13.907Z PASS commands=1/1 executed=1 deduped=0 elapsed=10512ms tests=7e24bc183c03 head=f17d80c338a0 dirty=1
+  - skill-file-separation PASS exit=0
+- 2026-12-08T03:10:10.556Z PASS commands=1/1 executed=1 deduped=0 elapsed=10527ms tests=7e24bc183c03 head=8ec0d248bf37 dirty=1
   - skill-file-separation PASS exit=0
