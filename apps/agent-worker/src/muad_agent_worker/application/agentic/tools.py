@@ -46,6 +46,7 @@ from muad_contracts import (
     ToolRetrySafety,
 )
 from muad_contracts.skill_invocation import validate_skill_argv
+from muad_skill_sdk.skill_resources import RESOURCE_PAGE_LINES
 
 from .mcp import (
     McpToolBox,
@@ -544,7 +545,17 @@ def _register_execute(
             path = arguments.get("path")
             if not isinstance(key, str) or not key or not isinstance(path, str) or not path:
                 raise ToolError("COMMON_VALIDATION_ERROR", "skill_key and path are required")
-            return ToolResult(await instruction_skills.read_skill_resource(key, path))
+            offset_line = arguments.get("offset_line", 0)
+            limit_lines = arguments.get("limit_lines", RESOURCE_PAGE_LINES)
+            if type(offset_line) is not int or offset_line < 0:
+                raise ToolError("COMMON_VALIDATION_ERROR", "offset_line must be non-negative")
+            if type(limit_lines) is not int or limit_lines < 1:
+                raise ToolError("COMMON_VALIDATION_ERROR", "limit_lines must be positive")
+            return ToolResult(
+                await instruction_skills.read_skill_resource(
+                    key, path, offset_line=offset_line, limit_lines=limit_lines
+                )
+            )
 
         async def search(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
             query = arguments.get("query", "")
@@ -576,7 +587,12 @@ def _register_execute(
                     "type": "object",
                     "required": ["skill_key", "path"],
                     "additionalProperties": False,
-                    "properties": {"skill_key": {"type": "string"}, "path": {"type": "string"}},
+                    "properties": {
+                        "skill_key": {"type": "string"},
+                        "path": {"type": "string"},
+                        "offset_line": {"type": "integer", "minimum": 0},
+                        "limit_lines": {"type": "integer", "minimum": 1},
+                    },
                 },
                 effect=ToolEffect.READ,
                 handler=read_resource,

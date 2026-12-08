@@ -53,6 +53,8 @@ class ErrorCode(StrEnum):
     SKILL_REVIEW_CONFLICT = "SKILL_REVIEW_CONFLICT"
     AGENT_ACCESS_REVOKED = "AGENT_ACCESS_REVOKED"
     SKILL_PACKAGE_INVALID = "SKILL_PACKAGE_INVALID"
+    #: SKILL.md 超过一次进入模型上下文的硬上限；导入拒绝，历史 artifact 只读前缀。
+    SKILL_INSTRUCTIONS_TOO_LARGE = "SKILL_INSTRUCTIONS_TOO_LARGE"
     SKILL_VERSION_EXISTS = "SKILL_VERSION_EXISTS"
     # 用户 Skill 草稿（user-skill-sandbox TASK-008）
     #: 草稿元数据不存在（draft_id/tenant/owner/agent 不匹配或已删除）。

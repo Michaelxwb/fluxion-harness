@@ -15,6 +15,7 @@ from typing import Any
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts.skill_results import FrozenSkillResultContract
+from muad_logging import get_logger
 from muad_skill_sdk import (
     SkillManifest,
     SkillPackage,
@@ -22,6 +23,7 @@ from muad_skill_sdk import (
     declared_entrypoint,
     locate_package_root,
 )
+from muad_skill_sdk.skill_resources import MAX_INSTRUCTION_BYTES, WARN_INSTRUCTION_BYTES
 from pydantic import ValidationError
 
 ZIP_BYTES_LIMIT = 50 * 1024 * 1024
@@ -30,6 +32,7 @@ ENTRY_LIMIT = 2000
 VALIDATION_READY = "READY"
 VALIDATION_INVALID = "INVALID"
 SKILL_FILE_NAME = "SKILL.md"
+logger = get_logger(__name__)
 ARCHIVE_EXTENSIONS = frozenset({".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"})
 ALLOWED_EXTENSIONS = frozenset(
     {
@@ -281,6 +284,19 @@ def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
         _extract(archive, temp_root)
     _scan_nested_archives(temp_root)
     package_root, inner_dir = _locate_package_root(temp_root)
+    instruction_bytes = (package_root / SKILL_FILE_NAME).stat().st_size
+    if instruction_bytes > MAX_INSTRUCTION_BYTES:
+        raise AppError(
+            ErrorCode.SKILL_INSTRUCTIONS_TOO_LARGE,
+            data={"reason": "INSTRUCTIONS_TOO_LARGE", "limit": MAX_INSTRUCTION_BYTES},
+        )
+    if instruction_bytes > WARN_INSTRUCTION_BYTES:
+        logger.warning(
+            "skill_instructions_large size=%d limit=%d package=%s",
+            instruction_bytes,
+            WARN_INSTRUCTION_BYTES,
+            package_root.name,
+        )
     package = _load_package(package_root)
     _scan_secrets(package_root)
     entrypoint = _declared_entrypoint(package_root)

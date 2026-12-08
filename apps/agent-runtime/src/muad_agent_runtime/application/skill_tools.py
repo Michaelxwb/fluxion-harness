@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import codecs
+import asyncio
 import json
 import mimetypes
 import uuid
@@ -88,6 +88,18 @@ from muad_skill_sdk.skill_package import (
     SkillPackageError,
     locate_package_root,
 )
+from muad_skill_sdk.skill_resources import (
+    DEFAULT_CONTEXT_LINES,
+    DEFAULT_SEARCH_HITS,
+    MAX_INLINE_SKILL_BYTES,
+    MAX_RESOURCE_PAGE_LINES,
+    MAX_SEARCH_HITS,
+    RESOURCE_PAGE_LINES,
+    ResourceNotTextError,
+    line_page,
+    resource_index,
+    search_literal,
+)
 from pydantic import JsonValue, ValidationError
 from redis.exceptions import RedisClusterException, RedisError
 
@@ -108,12 +120,20 @@ from .worker_errors import WorkerResponseError
 
 LOAD_SKILL_TOOL = "load_skill"
 READ_SKILL_RESOURCE_TOOL = "read_skill_resource"
+SEARCH_SKILL_RESOURCE_TOOL = "search_skill_resource"
 EXECUTE_SKILL_TOOL = "execute_skill"
 SEARCH_SKILLS_TOOL = "search_skills"
 EXECUTE_TOOL = "execute"
-LOAD_SKILL_DESCRIPTION = "Load a skill manifest and its SKILL.md instructions with a reference if shortened."
+LOAD_SKILL_DESCRIPTION = (
+    "Load a skill manifest, its SKILL.md instructions and a bounded resource index. "
+    "Use read_skill_resource or search_skill_resource for references."
+)
 READ_SKILL_RESOURCE_TOOL_DESCRIPTION = (
-    "Read a file in a skill package by key and path. Continue a truncated result using next_offset_bytes."
+    "Read a text file in a skill package by key and path, page by line. "
+    "Continue with next_offset_line while truncated."
+)
+SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION = (
+    "Literal search inside one skill package text resource; returns line hits with optional context."
 )
 # 工具描述写清何时用；省略 query 列出全部（2026-11-21：空 query 曾把 Run 首轮判死）。
 SEARCH_SKILLS_DESCRIPTION = (
@@ -123,8 +143,6 @@ SEARCH_SKILLS_DESCRIPTION = (
     "entries, so a match can be passed straight to load_skill or execute target=skill."
 )
 
-MAX_RESOURCE_BYTES = 256 * 1024
-MAX_INLINE_SKILL_BYTES = 32 * 1024
 SKILL_RESOURCE_NOT_FOUND = "SKILL_RESOURCE_NOT_FOUND"
 SKILL_EXECUTION_FAILED = "SKILL_EXECUTION_FAILED"
 BACKGROUND_SUBMIT_FAILED = "BACKGROUND_SUBMIT_FAILED"
@@ -499,14 +517,21 @@ class SkillToolSet:
         skill = self._require_skill(arguments)
         package = await self._package(skill)
         raw = package.instructions.encode("utf-8")
+        resources, index_truncated = resource_index(package.root)
         data: dict[str, object] = {
             "manifest": _manifest_payload(package),
             "instructions": raw[:MAX_INLINE_SKILL_BYTES].decode("utf-8", errors="ignore"),
+            "resources": resources,
         }
-        if len(raw) > MAX_INLINE_SKILL_BYTES:
+        if len(raw) > MAX_INLINE_SKILL_BYTES or package.instructions_truncated:
             data["instructions_ref"] = {"skill_key": skill.key, "path": "SKILL.md"}
             data["instructions_truncated"] = True
-            logger.info("skill_instructions_truncated", extra={"skill_key": skill.key, "bytes": len(raw)})
+            logger.info(
+                "skill_instructions_truncated",
+                extra={"skill_key": skill.key, "bytes": len(raw)},
+            )
+        if index_truncated:
+            data["resource_index_truncated"] = True
         return ToolResult(json.dumps(data, ensure_ascii=False))
 
     async def read_skill_resource(
@@ -516,32 +541,88 @@ class SkillToolSet:
         relative = _require_string(arguments, "path")
         package = await self._package(skill)
         target = _resolve_resource(package.root, relative)
-        offset = arguments.get("offset_bytes", 0)
-        try:
-            with target.open("rb") as stream:
-                if type(offset) is not int or not 0 <= offset <= target.stat().st_size:
-                    raise SkillToolError("COMMON_VALIDATION_ERROR", "offset_bytes is outside the resource.")
-                stream.seek(offset)
-                data = stream.read(MAX_RESOURCE_BYTES + 1)
-        except OSError as exc:
+        offset_line = arguments.get("offset_line", 0)
+        limit_lines = arguments.get("limit_lines", RESOURCE_PAGE_LINES)
+        if type(offset_line) is not int or offset_line < 0:
             raise SkillToolError(
-                SKILL_RESOURCE_NOT_FOUND, f"resource is not readable: {relative}"
-            ) from exc
-        truncated = len(data) > MAX_RESOURCE_BYTES
-        decoder = codecs.getincrementaldecoder("utf-8")()
+                "COMMON_VALIDATION_ERROR", "offset_line must be a non-negative integer."
+            )
+        if (
+            type(limit_lines) is not int
+            or limit_lines < 1
+            or limit_lines > MAX_RESOURCE_PAGE_LINES
+        ):
+            raise SkillToolError(
+                "COMMON_VALIDATION_ERROR",
+                f"limit_lines must be in 1..{MAX_RESOURCE_PAGE_LINES}.",
+            )
         try:
-            content = decoder.decode(data[:MAX_RESOURCE_BYTES], final=not truncated)
-        except UnicodeDecodeError as exc:
+            content, next_line, truncated, total_lines = await asyncio.to_thread(
+                line_page,
+                target,
+                offset_line=offset_line,
+                limit_lines=limit_lines,
+            )
+        except ResourceNotTextError as exc:
             raise SkillToolError(
                 "SKILL_RESOURCE_NOT_TEXT",
                 f"resource is not UTF-8 text: {relative}; "
                 "copy the package instead of reading binary members",
             ) from exc
-        result: dict[str, object] = {"path": relative, "content": content}
-        if truncated:
-            result["next_offset_bytes"] = offset + MAX_RESOURCE_BYTES - len(decoder.getstate()[0])
-            result["truncated"] = True
+        except OSError as exc:
+            raise SkillToolError(
+                SKILL_RESOURCE_NOT_FOUND, f"resource is not readable: {relative}"
+            ) from exc
+        result: dict[str, object] = {
+            "path": relative,
+            "content": content,
+            "next_offset_line": next_line,
+            "truncated": truncated,
+            "total_lines": total_lines,
+        }
         return ToolResult(json.dumps(result, ensure_ascii=False))
+
+    async def search_skill_resource(
+        self, arguments: Mapping[str, Any], *, call: ToolCall
+    ) -> ToolResult:
+        skill = self._require_skill(arguments)
+        relative = _require_string(arguments, "path")
+        query = _require_string(arguments, "query")
+        max_hits = arguments.get("max_hits", DEFAULT_SEARCH_HITS)
+        context_lines = arguments.get("context_lines", DEFAULT_CONTEXT_LINES)
+        if type(max_hits) is not int or not 1 <= max_hits <= MAX_SEARCH_HITS:
+            raise SkillToolError(
+                "COMMON_VALIDATION_ERROR", f"max_hits must be in 1..{MAX_SEARCH_HITS}."
+            )
+        if type(context_lines) is not int or context_lines < 0:
+            raise SkillToolError(
+                "COMMON_VALIDATION_ERROR", "context_lines must be a non-negative integer."
+            )
+        package = await self._package(skill)
+        target = _resolve_resource(package.root, relative)
+        try:
+            hits, truncated = await asyncio.to_thread(
+                search_literal,
+                target,
+                query,
+                max_hits=max_hits,
+                context_lines=context_lines,
+            )
+        except ResourceNotTextError as exc:
+            raise SkillToolError(
+                "SKILL_RESOURCE_NOT_TEXT",
+                f"resource is not UTF-8 text: {relative}",
+            ) from exc
+        except OSError as exc:
+            raise SkillToolError(
+                SKILL_RESOURCE_NOT_FOUND, f"resource is not readable: {relative}"
+            ) from exc
+        return ToolResult(
+            json.dumps(
+                {"path": relative, "query": query, "hits": hits, "truncated": truncated},
+                ensure_ascii=False,
+            )
+        )
 
     async def execute_skill(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -831,7 +912,12 @@ class SkillToolSet:
                 input_schema=_input_schema(
                     {
                         "skill_key": _STRING_SCHEMA, "path": _STRING_SCHEMA,
-                        "offset_bytes": {"type": "integer", "minimum": 0},
+                        "offset_line": {"type": "integer", "minimum": 0},
+                        "limit_lines": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_RESOURCE_PAGE_LINES,
+                        },
                     },
                     ("skill_key", "path"),
                 ),
@@ -841,6 +927,30 @@ class SkillToolSet:
                 # 同上：references 正文同样属于内容投递
                 externalizable_result=False,
                 # 只读文件读取：按 skill_key 隔离资源锁（会写本工具的包缓存，异技能才可重叠）。
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=_skill_resource_key,
+            ),
+            ToolDefinition(
+                name=SEARCH_SKILL_RESOURCE_TOOL,
+                description=SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION,
+                input_schema=_input_schema(
+                    {
+                        "skill_key": _STRING_SCHEMA,
+                        "path": _STRING_SCHEMA,
+                        "query": _STRING_SCHEMA,
+                        "max_hits": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_SEARCH_HITS,
+                        },
+                        "context_lines": {"type": "integer", "minimum": 0},
+                    },
+                    ("skill_key", "path", "query"),
+                ),
+                effect=ToolEffect.READ,
+                handler=self.search_skill_resource,
+                capabilities=frozenset({ToolCapability.SKILL_RESOURCE}),
+                externalizable_result=False,
                 concurrency=ToolConcurrency.PARALLEL_READ,
                 resource_key=_skill_resource_key,
             ),

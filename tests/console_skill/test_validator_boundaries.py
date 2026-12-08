@@ -9,6 +9,7 @@ import zipfile
 import pytest
 from muad_api import AppError
 from muad_console_platform.infrastructure import skill_validator
+from muad_skill_sdk.skill_resources import MAX_INSTRUCTION_BYTES
 
 from console_skill.packages import demo_package, skill_md, zip_bytes
 
@@ -225,3 +226,16 @@ def test_review_warns_only_when_nothing_declares_an_entrypoint() -> None:
     review = skill_validator.review_package(demo_package())
     entrypoint = next(check for check in review.checks if check.code == "ENTRYPOINT")
     assert entrypoint.status == "warn"
+
+
+def test_import_rejects_oversized_skill_md() -> None:
+    data = zip_bytes(
+        {
+            "SKILL.md": "---\nname: demo\ndescription: demo\n---\n"
+            + "x" * (MAX_INSTRUCTION_BYTES + 1)
+        }
+    )
+    with pytest.raises(AppError) as reject:
+        with skill_validator.validated_package(data):
+            pass
+    assert reject.value.code == "SKILL_INSTRUCTIONS_TOO_LARGE"

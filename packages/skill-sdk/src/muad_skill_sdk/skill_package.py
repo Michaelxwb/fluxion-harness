@@ -13,6 +13,8 @@ from muad_contracts.skill_results import SkillResultContract
 from muad_logging import get_logger
 from pydantic import ValidationError
 
+from .skill_resources import MAX_INSTRUCTION_BYTES
+
 logger = get_logger(__name__)
 
 FRONTMATTER_FENCE = "---"
@@ -106,6 +108,7 @@ class SkillPackage:
     root: Path
     manifest: SkillManifest
     instructions: str = ""
+    instructions_truncated: bool = False
 
     @classmethod
     def load(cls, root: str | Path) -> SkillPackage:
@@ -114,7 +117,13 @@ class SkillPackage:
         if not skill_md.is_file():
             raise SkillPackageError(f"missing {SKILL_FILE_NAME}")
         try:
-            text = skill_md.read_text(encoding="utf-8")
+            with skill_md.open("rb") as stream:
+                raw = stream.read(MAX_INSTRUCTION_BYTES + 1)
+        except OSError as exc:
+            raise SkillPackageError(f"{SKILL_FILE_NAME} is not readable") from exc
+        truncated = len(raw) > MAX_INSTRUCTION_BYTES
+        try:
+            text = raw[:MAX_INSTRUCTION_BYTES].decode("utf-8")
         except UnicodeDecodeError as exc:
             raise SkillPackageError(f"{SKILL_FILE_NAME} is not valid UTF-8") from exc
         frontmatter, body = _split_frontmatter(text)
@@ -134,7 +143,12 @@ class SkillPackage:
         manifest = _build_manifest(frontmatter)
         if manifest.result_contract is not None and entrypoint is None:
             raise SkillPackageError("result_contract requires a declared, existing entrypoint")
-        return cls(root=base, manifest=manifest, instructions=body.strip())
+        return cls(
+            root=base,
+            manifest=manifest,
+            instructions=body.strip(),
+            instructions_truncated=truncated,
+        )
 
     def scripts(self) -> tuple[Path, ...]:
         directory = self.root / SCRIPTS_DIR

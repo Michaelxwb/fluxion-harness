@@ -604,7 +604,7 @@ message target 丢失时 `_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal
   - wecom-reply-target-ttl PASS exit=0
 ## TASK-011: Skill 上下文索引、分页与搜索
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-003
 - **Source**: audit-remediation.backend.design.md#6-c-批skill-上下文编号-20
 - **Scenarios**: S-11
@@ -637,11 +637,11 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Checklist
 
-- [ ] 10 MB reference 返回索引，搜索命中，分页读完整。
-- [ ] 小 Skill 的 `load_skill`/`read_skill_resource` 行为与现在一致（多 `resources` 字段）。
-- [ ] 超大 `SKILL.md` 新导入拒绝；历史不 OOM。
-- [ ] 二进制 asset 不被当文本读；索引有界，`resource_index_truncated` 可见。
-- [ ] Runtime 与 Worker 行为一致；新增 `tests/agent_core/test_skill_context_window.py`。
+- [x] 10 MB reference 返回索引，搜索命中，分页读完整。
+- [x] 小 Skill 的 `load_skill`/`read_skill_resource` 行为与现在一致（多 `resources` 字段）。
+- [x] 超大 `SKILL.md` 新导入拒绝；历史不 OOM。
+- [x] 二进制 asset 不被当文本读；索引有界，`resource_index_truncated` 可见。
+- [x] Runtime 与 Worker 行为一致；新增 `tests/agent_core/test_skill_context_window.py`。
 
 ### Spec Delta
 
@@ -661,11 +661,13 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：Runtime 已有 32 KiB inline + 256 KiB 字节分页 + 二进制拒绝；但 `SkillPackage.load` 整份读，无索引/行分页/搜索/导入上限；Worker 无界；测试文件不存在
+- [2026-12-08T20:58:15.392Z] started tests=073d36a8ff5e
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T20:58:25.541Z PASS commands=1/1 executed=1 deduped=0 elapsed=10016ms tests=073d36a8ff5e head=ddc9bc3ed834 dirty=1
+  - skill-context PASS exit=0
 ## TASK-012: Webhook body 有界读取（条件，暂缓）
 
 - **Status**: draft

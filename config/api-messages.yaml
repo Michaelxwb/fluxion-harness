@@ -424,6 +424,12 @@ codes:
       zh-CN: Skill 包校验失败
       en-US: Skill package validation failed
 
+  SKILL_INSTRUCTIONS_TOO_LARGE:
+    http_status: 413
+    messages:
+      zh-CN: SKILL.md 超过允许的大小，请拆分到 references
+      en-US: SKILL.md exceeds the allowed size; move long material to references
+
   SKILL_VERSION_EXISTS:
     http_status: 409
     messages:

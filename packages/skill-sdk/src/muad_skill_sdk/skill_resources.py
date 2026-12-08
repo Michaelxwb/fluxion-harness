@@ -1,0 +1,214 @@
+"""Skill 内容窗口：固定安全上限、资源索引与行分页/字面量搜索。
+
+这些上限是**一次进入模型上下文**的硬边界，不是 Skill 包大小限制（包大小仍由导入侧校验）。
+Runtime / Worker / Console 共用本模块，避免三处各自定义阈值。
+"""
+
+from __future__ import annotations
+
+import codecs
+from pathlib import Path
+
+MAX_INSTRUCTION_BYTES = 1024 * 1024
+WARN_INSTRUCTION_BYTES = 64 * 1024
+MAX_INLINE_SKILL_BYTES = 32 * 1024
+MAX_RESOURCE_BYTES = 256 * 1024
+RESOURCE_PAGE_LINES = 200
+MAX_RESOURCE_PAGE_LINES = 2000
+MAX_RESOURCE_INDEX_ENTRIES = 200
+RESOURCE_INDEX_PREVIEW_BYTES = 64 * 1024
+MAX_SEARCH_HITS = 50
+DEFAULT_SEARCH_HITS = 20
+DEFAULT_CONTEXT_LINES = 2
+MAX_CONTEXT_LINES = 10
+
+
+class ResourceNotTextError(ValueError):
+    """资源不是 UTF-8 文本，不能按正文读取/搜索。"""
+
+
+class ResourceNotFoundError(ValueError):
+    """资源不存在或越出 Skill 包根。"""
+
+
+def resolve_resource(root: Path | str, relative: str) -> Path:
+    base = Path(root).resolve()
+    candidate = (base / relative).resolve()
+    if candidate != base and base not in candidate.parents:
+        raise ResourceNotFoundError(relative)
+    if not candidate.is_file():
+        raise ResourceNotFoundError(relative)
+    return candidate
+
+
+def read_text_prefix(path: Path, limit: int) -> tuple[str, bool]:
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    truncated = len(data) > limit
+    try:
+        return data[:limit].decode("utf-8"), truncated
+    except UnicodeDecodeError as exc:
+        raise ResourceNotTextError(str(path)) from exc
+
+
+def is_binary_bytes(data: bytes) -> bool:
+    if b"\x00" in data:
+        return True
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def resource_index(root: Path | str) -> tuple[list[dict[str, object]], bool]:
+    """有界资源索引；二进制只给 path/size/kind，不读取正文。"""
+    base = Path(root)
+    entries: list[dict[str, object]] = []
+    preview_budget = RESOURCE_INDEX_PREVIEW_BYTES
+    truncated = False
+    for directory in ("references", "assets"):
+        parent = base / directory
+        if not parent.is_dir():
+            continue
+        for path in sorted(item for item in parent.rglob("*") if item.is_file()):
+            if len(entries) >= MAX_RESOURCE_INDEX_ENTRIES:
+                truncated = True
+                break
+            relative = path.relative_to(base).as_posix()
+            entry: dict[str, object] = {
+                "path": relative,
+                "size": path.stat().st_size,
+                "kind": "reference" if directory == "references" else "asset",
+            }
+            try:
+                with path.open("rb") as stream:
+                    head = stream.read(4096)
+            except OSError:
+                entries.append(entry)
+                continue
+            if not is_binary_bytes(head):
+                text = head.decode("utf-8", errors="replace")
+                headings = [
+                    line.strip()
+                    for line in text.splitlines()
+                    if line.lstrip().startswith("#")
+                ][:10]
+                preview = " ".join(text.split())[:200]
+                cost = len(preview.encode("utf-8")) + sum(len(item.encode("utf-8")) for item in headings)
+                if preview_budget >= cost:
+                    entry["headings"] = headings
+                    entry["preview"] = preview
+                    preview_budget -= cost
+                else:
+                    truncated = True
+            entries.append(entry)
+        if truncated:
+            break
+    return entries, truncated
+
+
+def line_page(
+    path: Path,
+    *,
+    offset_line: int,
+    limit_lines: int,
+    byte_limit: int = MAX_RESOURCE_BYTES,
+) -> tuple[str, int, bool, int]:
+    """按行读取；返回 (content, next_offset_line, truncated, total_lines)。"""
+    if offset_line < 0 or limit_lines < 1:
+        raise ValueError("offset_line must be >= 0 and limit_lines must be positive")
+    selected: list[str] = []
+    total = 0
+    bytes_used = 0
+    with path.open("rb") as stream:
+        for raw in stream:
+            total += 1
+            if total <= offset_line:
+                continue
+            if len(selected) >= limit_lines:
+                continue
+            if bytes_used + len(raw) > byte_limit:
+                continue
+            try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ResourceNotTextError(str(path)) from exc
+            selected.append(line)
+            bytes_used += len(raw)
+    next_offset = offset_line + len(selected)
+    truncated = next_offset < total
+    if not selected and offset_line >= total:
+        return "", total, False, total
+    return "".join(selected), next_offset, truncated, total
+
+
+def search_literal(
+    path: Path,
+    query: str,
+    *,
+    max_hits: int = DEFAULT_SEARCH_HITS,
+    context_lines: int = DEFAULT_CONTEXT_LINES,
+) -> tuple[list[dict[str, object]], bool]:
+    if not query:
+        raise ValueError("query must not be empty")
+    if not 1 <= max_hits <= MAX_SEARCH_HITS:
+        raise ValueError(f"max_hits must be in 1..{MAX_SEARCH_HITS}")
+    if not 0 <= context_lines <= MAX_CONTEXT_LINES:
+        raise ValueError(f"context_lines must be in 0..{MAX_CONTEXT_LINES}")
+    needle = query.casefold()
+    hits: list[dict[str, object]] = []
+    total_hits = 0
+    window: list[str] = []
+    context_after = 0
+    with path.open("rb") as stream:
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        for number, raw in enumerate(stream, start=1):
+            try:
+                line = decoder.decode(raw)
+            except UnicodeDecodeError as exc:
+                raise ResourceNotTextError(str(path)) from exc
+            window.append(line)
+            if context_after > 0:
+                context_after -= 1
+                if context_after == 0:
+                    window.clear()
+            if needle in line.casefold():
+                total_hits += 1
+                if len(hits) < max_hits:
+                    before = window[-(context_lines + 1):-1]
+                    hits.append(
+                        {
+                            "line": number,
+                            "text": line.rstrip("\r\n"),
+                            "before": [item.rstrip("\r\n") for item in before],
+                        }
+                    )
+                    context_after = context_lines
+            if len(window) > max(context_lines + 1, 2):
+                window.pop(0)
+    return hits, total_hits > len(hits)
+
+
+__all__ = [
+    "DEFAULT_CONTEXT_LINES",
+    "DEFAULT_SEARCH_HITS",
+    "MAX_CONTEXT_LINES",
+    "MAX_INLINE_SKILL_BYTES",
+    "MAX_INSTRUCTION_BYTES",
+    "MAX_RESOURCE_BYTES",
+    "MAX_RESOURCE_INDEX_ENTRIES",
+    "MAX_RESOURCE_PAGE_LINES",
+    "MAX_SEARCH_HITS",
+    "RESOURCE_INDEX_PREVIEW_BYTES",
+    "RESOURCE_PAGE_LINES",
+    "ResourceNotFoundError",
+    "ResourceNotTextError",
+    "WARN_INSTRUCTION_BYTES",
+    "is_binary_bytes",
+    "line_page",
+    "read_text_prefix",
+    "resolve_resource",
+    "resource_index",
+    "search_literal",
+]

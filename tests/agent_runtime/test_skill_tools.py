@@ -39,8 +39,8 @@ from muad_agent_runtime.application.skill_tools import (
     EXECUTE_SKILL_TOOL,
     EXECUTE_TOOL,
     LOAD_SKILL_TOOL,
-    MAX_RESOURCE_BYTES,
     READ_SKILL_RESOURCE_TOOL,
+    SEARCH_SKILL_RESOURCE_TOOL,
     SEARCH_SKILLS_TOOL,
     build_skill_registry,
 )
@@ -48,6 +48,7 @@ from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill
 from muad_contracts.platform_settings import ToolResultSettings
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
+from muad_skill_sdk.skill_resources import RESOURCE_PAGE_LINES
 
 #: 外置阈值只从 schema 取（TASK-011 收敛：源码里不再有第二套默认常量）。
 TOOL_RESULT_ARTIFACT_BYTES = ToolResultSettings().persist_threshold_bytes
@@ -206,7 +207,7 @@ def skill_env(tmp_path: Path) -> SkillEnv:
             "scripts/other.py": OTHER_SCRIPT,
             "references/guide.md": "guide body",
             "assets/overview.txt": "asset body",
-            "references/big.txt": "x" * (MAX_RESOURCE_BYTES + 256),
+            "references/big.txt": ("x" * 1000 + "\n") * 300,
         },
         contract=STDIN_CONTRACT,
     )
@@ -253,6 +254,14 @@ async def test_load_skill_returns_manifest_and_instructions(skill_env: SkillEnv)
     assert payload["instructions"].startswith("# Demo Skill")
     assert "Run scripts/main.py" in payload["instructions"]
     assert "name: demo-skill" not in payload["instructions"]
+    assert {item["path"] for item in payload["resources"]} == {
+        "references/guide.md",
+        "references/big.txt",
+        "assets/overview.txt",
+    }
+    by_path = {item["path"]: item for item in payload["resources"]}
+    assert by_path["references/guide.md"]["preview"] == "guide body"
+    assert by_path["assets/overview.txt"]["kind"] == "asset"
 
 
 async def test_load_skill_full_body_survives_tool_result_wrapper(tmp_path: Path) -> None:
@@ -330,7 +339,9 @@ async def test_wrapped_package_loads_from_runtime_cache(tmp_path: Path) -> None:
         READ_SKILL_RESOURCE_TOOL,
         {"skill_key": SKILL_KEY, "path": "references/guide.md"},
     )
-    assert guide == {"path": "references/guide.md", "content": "guide body"}
+    assert guide["path"] == "references/guide.md"
+    assert guide["content"] == "guide body"
+    assert guide["truncated"] is False
 
 
 async def test_read_skill_resource_reads_references_and_assets(skill_env: SkillEnv) -> None:
@@ -345,8 +356,8 @@ async def test_read_skill_resource_reads_references_and_assets(skill_env: SkillE
         {"skill_key": SKILL_KEY, "path": "assets/overview.txt"},
     )
 
-    assert guide == {"path": "references/guide.md", "content": "guide body"}
-    assert asset == {"path": "assets/overview.txt", "content": "asset body"}
+    assert guide["path"] == "references/guide.md" and guide["content"] == "guide body"
+    assert asset["path"] == "assets/overview.txt" and asset["content"] == "asset body"
 
 
 async def test_read_skill_resource_rejects_binary_instead_of_replacing_bytes(
@@ -380,6 +391,19 @@ async def test_read_skill_resource_rejects_traversal(skill_env: SkillEnv) -> Non
         assert _error_code(payload) == "COMMON_VALIDATION_ERROR"
 
 
+async def test_search_skill_resource_returns_literal_hits(skill_env: SkillEnv) -> None:
+    payload = await _call(
+        skill_env.registry,
+        SEARCH_SKILL_RESOURCE_TOOL,
+        {"skill_key": SKILL_KEY, "path": "references/guide.md", "query": "guide"},
+    )
+
+    assert payload["query"] == "guide"
+    assert payload["hits"][0]["line"] == 1
+    assert payload["hits"][0]["text"] == "guide body"
+    assert payload["truncated"] is False
+
+
 async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
     payload = await _call(
         skill_env.registry,
@@ -389,13 +413,23 @@ async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
 
     content = payload["content"]
     assert isinstance(content, str)
-    assert len(content) == MAX_RESOURCE_BYTES
+    assert payload["total_lines"] == 300
+    assert payload["next_offset_line"] == RESOURCE_PAGE_LINES
+    assert payload["truncated"] is True
+    assert content.count("\n") == RESOURCE_PAGE_LINES
     second = await _call(
-        skill_env.registry, READ_SKILL_RESOURCE_TOOL,
-        {"skill_key": SKILL_KEY, "path": "references/big.txt", "offset_bytes": payload["next_offset_bytes"]},
+        skill_env.registry,
+        READ_SKILL_RESOURCE_TOOL,
+        {
+            "skill_key": SKILL_KEY,
+            "path": "references/big.txt",
+            "offset_line": payload["next_offset_line"],
+            "limit_lines": RESOURCE_PAGE_LINES,
+        },
     )
-    assert second["content"] == "x" * 256
-    assert "next_offset_bytes" not in second
+    assert second["content"].count("\n") == 100
+    assert second["truncated"] is False
+    assert "next_offset_line" not in second or second["next_offset_line"] == 300
 
 
 async def test_oversized_skill_instructions_link_to_complete_resource(tmp_path: Path) -> None:
@@ -403,8 +437,24 @@ async def test_oversized_skill_instructions_link_to_complete_resource(tmp_path: 
     env = _env_for(tmp_path, {"SKILL.md": _skill_md_with_body(body)})
     preview = await _call(env.registry, LOAD_SKILL_TOOL, {"skill_key": SKILL_KEY})
     assert preview["instructions_truncated"] is True
-    resource = await _call(env.registry, READ_SKILL_RESOURCE_TOOL, preview["instructions_ref"])
-    assert resource["content"].rstrip().endswith("END-OF-INSTRUCTIONS")
+    content = ""
+    offset = 0
+    while True:
+        page = await _call(
+            env.registry,
+            READ_SKILL_RESOURCE_TOOL,
+            {
+                "skill_key": SKILL_KEY,
+                "path": "SKILL.md",
+                "offset_line": offset,
+                "limit_lines": RESOURCE_PAGE_LINES,
+            },
+        )
+        content += page["content"]
+        if not page["truncated"]:
+            break
+        offset = page["next_offset_line"]
+    assert content.rstrip().endswith("END-OF-INSTRUCTIONS")
 
 
 async def test_execute_skill_runs_entry_script(skill_env: SkillEnv) -> None:
@@ -756,6 +806,7 @@ async def test_full_run_executes_skill_tool_and_feeds_result_to_model(skill_env:
         SEARCH_SKILLS_TOOL,
         LOAD_SKILL_TOOL,
         READ_SKILL_RESOURCE_TOOL,
+        SEARCH_SKILL_RESOURCE_TOOL,
     ]
     tool_message = provider.requests[1].messages[-1]
     assert tool_message.role is ModelRole.TOOL
