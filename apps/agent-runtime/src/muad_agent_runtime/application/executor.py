@@ -2369,19 +2369,50 @@ def _register_export_tools(
     attachments: AttachmentToolSet,
     writer: OutputArtifactWriter,
     export_client: ConsoleExecutionExportClient | None,
+    bindings: _RegistryWorkspace,
 ) -> None:
     context = request.run_context
-    if context is None or context.delivery_route is None or export_client is None:
+    if context is None or context.delivery_route is None:
         return
-    from muad_agent_tools.runtime.exports import register_execution_export_tool
+    from muad_agent_tools.runtime.exports import (
+        register_execution_export_tool,
+        register_skill_package_export_tool,
+    )
 
     from .export_ports import (
         RuntimeArtifactWritePort,
         RuntimeConsoleExportPort,
         RuntimeDeliveryPort,
+        RuntimeDraftPort,
         RuntimeExecutionLookupPort,
+        RuntimeSkillCatalogPort,
     )
 
+    artifact_writer = RuntimeArtifactWritePort(writer)
+    delivery = RuntimeDeliveryPort(attachments)
+    draft_context = bindings.draft_context or DraftShellContext(
+        tenant_id=context.tenant_id,
+        owner_user_id=str(context.user_id),
+        agent_id=str(request.agent.id),
+        run_id=str(context.run_id),
+    )
+    register_skill_package_export_tool(
+        registry,
+        tenant_id=context.tenant_id,
+        catalog=RuntimeSkillCatalogPort(
+            skills=request.skills,
+            artifact_root=process_settings().artifact_root,
+        ),
+        drafts=RuntimeDraftPort(
+            draft_shell=bindings.draft,
+            draft_tools=bindings.draft_tools,
+            context=draft_context,
+        ),
+        writer=artifact_writer,
+        delivery=delivery,
+    )
+    if export_client is None:
+        return
     register_execution_export_tool(
         registry,
         skills=request.skills,
@@ -2391,8 +2422,8 @@ def _register_export_tools(
         locale=execution_defaults_for(request).locale or "zh-CN",
         console=RuntimeConsoleExportPort(export_client),
         lookup=RuntimeExecutionLookupPort(get_session_factory),
-        writer=RuntimeArtifactWritePort(writer),
-        delivery=RuntimeDeliveryPort(attachments),
+        writer=artifact_writer,
+        delivery=delivery,
     )
 
 
@@ -2476,6 +2507,7 @@ def build_registry(
             attachments,
             artifact_writer,
             export_client,
+            bindings,
         )
     _register_other_tools(registry, request, task_client=task_client, mcp_adapter=mcp_adapter, memory=memory)
     return registry

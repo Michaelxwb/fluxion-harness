@@ -231,7 +231,7 @@
   - execution-export-tool PASS exit=0
 ## TASK-005: export_skill_package（平台版 + 草稿）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-002
 - **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#5 Skill 包导出`
 - **Scenarios**: S-03, S-04, B-03
@@ -260,12 +260,12 @@
 
 ### Checklist
 
-- [ ] `source=skill` 通过 `SkillCatalogPort` 读原始 artifact 字节，校验 checksum
-- [ ] `source=draft` 通过 `DraftPort` 读 archive，`draft_id`/`key` 二选一且一致
-- [ ] 文件名 `safe_key`/`safe_version`，非法/空 version 回退 artifact_id
-- [ ] 只允许当前 Run 生效 Skill / 当前 tenant+owner+agent 草稿
-- [ ] 一个 artifact；同 Run 重复调用复用；交付状态如实返回
-- [ ] 测试覆盖 approved/draft、二进制、checksum、越权、文件名、重复、交付失败
+- [x] `source=skill` 通过 `SkillCatalogPort` 读原始 artifact 字节，校验 checksum
+- [x] `source=draft` 通过 `DraftPort` 读 archive，`draft_id`/`key` 二选一且一致
+- [x] 文件名 `safe_key`/`safe_version`，非法/空 version 回退 artifact_id
+- [x] 只允许当前 Run 生效 Skill / 当前 tenant+owner+agent 草稿
+- [x] 一个 artifact；同 Run 重复调用复用；交付状态如实返回
+- [x] 测试覆盖 approved/draft、二进制、checksum、越权、文件名、重复、交付失败
 
 ### Spec Delta
 
@@ -276,11 +276,13 @@
 ### Log
 
 - [2026-12-08] created
+- [2026-12-08T03:03:33.227Z] started tests=81e78f5a31ff
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T03:03:39.147Z PASS commands=1/1 executed=1 deduped=0 elapsed=5805ms tests=81e78f5a31ff head=5b25526975d9 dirty=1
+  - skill-package-export PASS exit=0
 ## TASK-006: Skill 过程文件与交付物分离
 
 - **Status**: draft
