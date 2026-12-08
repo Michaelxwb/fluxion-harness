@@ -457,16 +457,18 @@
 
 **设计**
 
-1. `ConnectorSettings` 增加 `connector_reply_target_ttl_sec`，默认覆盖最大 task/run 期限并留余量；具体默认值由设置层按当前配置的最大期限计算，不在业务代码写死。`ReplyStore` 用这一个 TTL 初始化 message/run/stream/ref，不再保留四个独立默认值。同步 `.env.example` 与 `docs/configuration-inventory.csv`。
-2. 每次成功 `resolve_message`/`resolve_ref`/`resolve_run`/`resolve_stream` 时刷新对应 key 的 TTL 和 `expires_at` 字段（Redis pipeline，一次往返）。
-3. `resolve_message` 返回 `None` 时，`_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal` 走 `send_active` 兜底前，用已知 `message_id` 调 `mark_finished`（如果还能定位），避免迟到 delta 重开气泡。
-4. 不改变 WebChat 语义；不新增回复目标类型。
-5. 测试：6 分钟 Run 最终答案复用原 stream；原 stream 被 finish；无新气泡/悬挂；target 丢失时 `REPLY_REF_EXPIRED` 和兜底可见；TTL 刷新可通过 Redis TTL 断言。
+1. 复用现有平台设置的执行期限，不新增 Connector 配置项：`ConnectorPlatformSettings` 在现有按租户缓存里增加 `reply_target_ttl_sec = max(agent.deadline_ms / 1000, task.execution_timeout_sec, task.default_deadline_hours * 3600) + 余量`；`ConnectorRuntime` 在入站 `remember_message`/`remember_route` 时把该值传给 `ReplyStore`。平台设置不可用时用契约默认值计算并 warning，不回退到 300s，也不加 `.env` 项。
+2. `ReplyStore` 用每个目标自己的 `ttl_sec`（随 hash 保存）初始化 message/run/stream/ref，不再保留四个独立默认值；旧目标没有 `ttl_sec` 时用安全默认。
+3. 每次成功 `resolve_message`/`resolve_ref`/`resolve_run`/`resolve_stream` 时用该目标保存的 TTL 刷新对应 key 的 TTL 和 `expires_at` 字段（Redis pipeline，一次往返）。
+4. `resolve_message` 返回 `None` 时，`_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal` 走 `send_active` 兜底前，用已知 `message_id` 调 `mark_finished`（如果还能定位），避免迟到 delta 重开气泡。
+5. 不改变 WebChat 语义；不新增回复目标类型。
+6. 测试：6 分钟 Run 最终答案复用原 stream；原 stream 被 finish；无新气泡/悬挂；target 丢失时 `REPLY_REF_EXPIRED` 和兜底可见；TTL 来自现有平台设置并可通过 Redis TTL 断言；设置不可用走默认值。
 
 **性能**
 
+- 复用现有 `ConnectorPlatformSettings` 的按租户缓存；入站批次本来就要读同一份设置，命中缓存时不增加网络。
 - 每次使用多一次 Redis `expire`/`hset` pipeline；相对一次发送可忽略。
-- 长 TTL 的 key 只保留 reply_ref/epoch/expires_at；按实际会话量估算内存，不缓存正文。
+- 长 TTL 的 key 只保留 reply_ref/epoch/expires_at/ttl_sec；按实际会话量估算内存，不缓存正文。
 
 ## 6. C 批：Skill 上下文（编号 20）
 
@@ -600,7 +602,7 @@
 | Internal Channel 路由器级门控 | Gateway 已带 header；测试显式 header |
 | 投递 attempts 语义 | 真实失败仍消耗；设置失败不消耗；旧测试改断言 |
 | 调度 drain | 单 tick 可能变长；不改变最终结果 |
-| ReplyStore TTL | 新配置项；旧 5 分钟行为删除 |
+| ReplyStore TTL | 来源改为现有平台设置的执行期限；旧 5 分钟行为删除；不新增 env |
 
 ### 8.2 性能
 
@@ -707,7 +709,7 @@
 | 16 | `materialization.py`；`event_batcher.py` | 锁序/并发 | 部分 |
 | 17 | `materialization.py`；`tool_result_receipts.py`；`operations.py` | DB 时钟 | 部分 |
 | 18 | `message_delivery.py`/`message_delivery_pump.py`；worker delivery | 耗尽 FAILED | 部分 |
-| 19 | `im-connector/reply_store.py`；`outbound.py` | 6 分钟 Run/TTL | 未实现 |
+| 19 | `im-connector/platform_settings.py`；`runtime.py`；`reply_store.py`；`outbound.py` | 6 分钟 Run/TTL | 未实现 |
 | 20 | `skill-sdk/skill_package.py`；`agent-core/skill`；worker `agentic_skills.py`；`skill_validator.py` | 索引/分行/搜索/上限 | 部分 |
 | 认证-2 | `console-platform/application/runtime_credentials.py` | compare_digest | 未实现 |
 

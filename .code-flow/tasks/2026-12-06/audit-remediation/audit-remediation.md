@@ -521,7 +521,7 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
 - **Source**: audit-remediation.backend.design.md#5.12-长-run-丢失-wecom-回复目标
 - **Scenarios**: S-11
 - **Spec-Refs**: im/harness-im
-- **Paths**: apps/im-connector/src/muad_im_connector/settings.py, apps/im-connector/src/muad_im_connector/main.py, apps/im-connector/src/muad_im_connector/reply_store.py, apps/im-connector/src/muad_im_connector/outbound.py, .env.example, docs/configuration-inventory.csv, tests/im_connector/test_outbound_frame_pacing.py, tests/im_connector/test_reply_store_ttl.py, tests/test_configuration_inventory.py
+- **Paths**: apps/im-connector/src/muad_im_connector/platform_settings.py, apps/im-connector/src/muad_im_connector/runtime.py, apps/im-connector/src/muad_im_connector/reply_store.py, apps/im-connector/src/muad_im_connector/outbound.py, tests/im_connector/test_platform_settings_client.py, tests/im_connector/test_outbound_frame_pacing.py, tests/im_connector/test_reply_store_ttl.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -532,7 +532,7 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
 [
   {
     "id": "wecom-reply-target-ttl",
-    "argv": ["uv", "run", "pytest", "-q", "tests/im_connector/test_outbound_frame_pacing.py", "tests/im_connector/test_reply_store_ttl.py", "tests/test_configuration_inventory.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/im_connector/test_platform_settings_client.py", "tests/im_connector/test_outbound_frame_pacing.py", "tests/im_connector/test_reply_store_ttl.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -541,7 +541,7 @@ DST：`_next_fireable`/`_walk`/`plan_occurrence` 的 following-slot 循环改用
 
 ### Description
 
-`ConnectorSettings` 增加 `connector_reply_target_ttl_sec`，默认覆盖最大 Run/Task 期限并留余量（具体默认值由设置层校准，不在业务代码写死）；`ReplyStore` 用这一个 TTL 初始化 message/run/stream/ref。每次成功 `resolve_message`/`resolve_ref`/`resolve_run`/`resolve_stream` 刷新对应 key 的 TTL 和 `expires_at`。
+`ConnectorPlatformSettings` 在现有按租户缓存里增加 `reply_target_ttl_sec = max(agent.deadline_ms / 1000, task.execution_timeout_sec, task.default_deadline_hours * 3600) + 余量`；`ConnectorRuntime` 在入站 `remember_message`/`remember_route` 时传入该 TTL。不新增系统配置项，`ReplyStore` 用每个目标自己的 `ttl_sec` 初始化/刷新 message/run/stream/ref；旧目标没有 `ttl_sec` 时用安全默认。平台设置不可用时用契约默认值计算并 warning。
 
 message target 丢失时 `_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal` 走 `send_active` 前用已知 `message_id` 调 `mark_finished`，避免迟到 delta 重开气泡。不改变 WebChat 语义。
 
@@ -550,6 +550,7 @@ message target 丢失时 `_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal
 - [ ] 6 分钟 Run 的最终答案复用原 stream。
 - [ ] 原 stream 被 finish，没有悬挂气泡。
 - [ ] message target 丢失时 `REPLY_REF_EXPIRED`、兜底和指标可见。
+- [ ] TTL 来自现有 `agent.deadline_ms` / `task.execution_timeout_sec` / `task.default_deadline_hours`，不新增系统配置项。
 - [ ] TTL 刷新可通过 Redis TTL 断言；`test_reply_store_ttl.py` 新增。
 
 ### Spec Delta
@@ -570,6 +571,7 @@ message target 丢失时 `_usable_reply` 返回 `REPLY_REF_EXPIRED`；`_terminal
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：message/stream TTL 仍 300s，不刷新；message target 过期无 `REPLY_REF_EXPIRED`；测试文件不存在
+- [2026-12-08] 调整：不新增 `connector_reply_target_ttl_sec`，复用现有 `agent.deadline_ms` / `task.execution_timeout_sec` / `task.default_deadline_hours`
 
 ### Verification
 
