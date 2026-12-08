@@ -85,6 +85,8 @@ class ValidatedSkillPackage:
     files: tuple[dict[str, Any], ...]
     total_size: int
     default_key: str
+    #: SKILL.md 超过硬上限时只保留前缀；导入侧已拒绝，历史制品读取时标出。
+    instructions_truncated: bool = False
     author: str | None = None
     #: `muad.skill.json` 声明的入口（包内相对路径）；未声明或声明但文件缺失时为 None。
     entrypoint: str | None = None
@@ -311,6 +313,7 @@ def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
     return ValidatedSkillPackage(
         manifest=package.manifest,
         instructions=package.instructions,
+        instructions_truncated=package.instructions_truncated,
         frontmatter=frontmatter,
         files=_file_listing(package_root, inner_dir),
         total_size=total_size,
