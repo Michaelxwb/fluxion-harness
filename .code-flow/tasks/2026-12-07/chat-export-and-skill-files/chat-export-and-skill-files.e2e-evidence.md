@@ -189,8 +189,8 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - 与 DB 逐项核对一致：Run ID / trace / COMPLETED / 起止时间；10 条非 delta 事件（14 条 `ASSISTANT_DELTA` 按设计排除）；2 次模型调用（1603ms、1034ms）；0 tool / 0 task / 0 failure；snapshot hash 与 10 个 Skill 列表一致，且不含 `execution-export`（目标用户无授权）；`truncated=false`、`complete=true`。
 - 结论：同租户跨用户导出是设计边界（不查询目标 Run 的 user_id/agent_id），包内容属于目标 Run，不是当前导出 Run。
 
-待确认的小问题（不影响数据准确性）：
+待确认的小问题（不影响数据准确性，均非本需求引入）：
 
-1. `report.md` 的“耗时”行直接渲染了 Python dict 字面量（`{'elapsed_seconds': ...}`），人读格式不美观。
-2. `execution.agent.name` / `execution.actor.name` 为 null，只有 ID；Console 审计列表能显示 demo01 / Jahan02。
-3. 包内没有说明 `ASSISTANT_DELTA` 被排除，导致 DB 24 条事件、包内 `event_count=10` 看起来像少数据；实际是流式增量去重。
+1. `report.md` 的“耗时”行直接渲染了 Python dict 字面量（`{'elapsed_seconds': ...}`），人读格式不美观。该行来自 origin/main 既有 Console 导出渲染（`ca1bfba4`），本需求未改动。
+2. `execution.agent.name` / `execution.actor.name` 为 null，只有 ID；Console 审计列表能显示 demo01 / Jahan02。该视图来自 origin/main 既有 Console 导出（`ca1bfba4`），本需求未改动。
+3. 包内没有说明 `ASSISTANT_DELTA` 被排除，导致 DB 24 条事件、包内 `event_count=10` 看起来像少数据；实际是流式增量去重，原导出查询即排除 delta。
