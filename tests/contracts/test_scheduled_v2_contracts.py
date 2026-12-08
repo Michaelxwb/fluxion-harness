@@ -692,6 +692,62 @@ class TestSkillInvocationContract:
         with pytest.raises(ValidationError):
             SkillInvocationContract.model_validate(self._argv(unexpected=True))
 
+    @pytest.mark.parametrize(
+        "definition",
+        [
+            {"type": "array"},
+            {"type": "object"},
+            {"type": "null"},
+            {"type": ["integer", "null"]},
+        ],
+    )
+    def test_argv_option_with_structured_type_is_rejected(
+        self, definition: dict[str, Any]
+    ) -> None:
+        with pytest.raises(ValidationError):
+            SkillInvocationContract.model_validate(
+                {
+                    "invocation": "argv",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"filters": definition},
+                        "additionalProperties": False,
+                    },
+                }
+            )
+
+    @pytest.mark.parametrize(
+        "definition",
+        [{"type": "string"}, {"type": "integer"}, {"type": "number"}, {"type": "boolean"}, {}],
+    )
+    def test_argv_option_with_scalar_type_is_accepted(self, definition: dict[str, Any]) -> None:
+        contract = SkillInvocationContract.model_validate(
+            {
+                "invocation": "argv",
+                "schema": {
+                    "type": "object",
+                    "properties": {"days": definition},
+                    "additionalProperties": False,
+                },
+            }
+        )
+
+        assert contract.invocation == "argv"
+
+    def test_stdin_contract_allows_structured_types(self) -> None:
+        contract = SkillInvocationContract.model_validate(
+            {
+                "invocation": "stdin",
+                "schema": {
+                    "type": "object",
+                    "properties": {"targets": {"type": "array", "items": {"type": "string"}}},
+                    "additionalProperties": False,
+                },
+            }
+        )
+
+        assert contract.contract_schema["properties"]["targets"]["type"] == "array"
+
 
 class TestVocabulary:
     def test_schedule_status_has_no_legacy_terminal_states(self) -> None:

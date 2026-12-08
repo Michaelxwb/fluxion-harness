@@ -17,6 +17,8 @@ def _argv_contract(**schema_overrides: Any) -> SkillInvocationContract:
             "company-id": {"type": "string", "pattern": "^[0-9]+$"},
             "date": {"type": "string", "format": "date"},
             "no-wecom-push": {"type": "boolean"},
+            "days": {"type": "integer", "minimum": 1},
+            "ratio": {"type": "number"},
         },
         "required": ["company-id"],
         "additionalProperties": False,
@@ -95,6 +97,75 @@ def test_argv_rendered_rejects_invalid_date() -> None:
         reason="INVALID_FORMAT",
     )
     assert "date" in error.field
+
+
+def test_argv_integer_option_accepts_decimal_token() -> None:
+    validate_skill_invocation(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "22921947", "--days", "30"],
+        phase="rendered",
+    )
+
+
+def test_argv_integer_option_accepts_equals_form() -> None:
+    validate_skill_invocation(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "22921947", "--days=30"],
+        phase="rendered",
+    )
+
+
+def test_argv_integer_option_rejects_non_numeric_token() -> None:
+    error = _assert_error(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "22921947", "--days", "abc"],
+        phase="rendered",
+        reason="INVALID_VALUE",
+    )
+    assert error.field == "payload.argv.days"
+
+
+def test_argv_integer_option_enforces_minimum() -> None:
+    error = _assert_error(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "22921947", "--days", "0"],
+        phase="rendered",
+        reason="INVALID_VALUE",
+    )
+    assert error.field == "payload.argv.days"
+
+
+def test_argv_shape_keeps_templates_for_integer_option() -> None:
+    validate_skill_invocation(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "22921947", "--days", "{{days}}"],
+        phase="shape",
+    )
+
+
+def test_argv_number_option_accepts_float_token() -> None:
+    validate_skill_invocation(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "22921947", "--ratio", "1.5"],
+        phase="rendered",
+    )
+
+
+def test_argv_number_option_rejects_malformed_token() -> None:
+    error = _assert_error(
+        _argv_contract(),
+        input_data={},
+        argv=["--company-id", "22921947", "--ratio", "1.5.2"],
+        phase="rendered",
+        reason="INVALID_VALUE",
+    )
+    assert error.field == "payload.argv.ratio"
 
 
 def test_argv_unknown_option_returns_allowed_values() -> None:

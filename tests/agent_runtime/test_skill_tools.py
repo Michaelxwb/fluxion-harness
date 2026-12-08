@@ -84,6 +84,7 @@ ARGV_CONTRACT = {
         "properties": {
             "company-id": {"type": "string", "pattern": "^[0-9]+$"},
             "no-wecom-push": {"type": "boolean"},
+            "days": {"type": "integer", "minimum": 1},
         },
         "required": ["company-id"],
         "additionalProperties": False,
@@ -505,6 +506,22 @@ async def test_execute_skill_guard_accepts_declared_argv(tmp_path: Path) -> None
         env.registry,
         EXECUTE_SKILL_TOOL,
         {"skill_key": SKILL_KEY, "argv": ["--company-id", "1"]},
+    )
+
+    assert payload["status"] == "SUCCEEDED"
+
+
+async def test_execute_skill_guard_accepts_integer_argv(tmp_path: Path) -> None:
+    env = _env_for(
+        tmp_path,
+        {"SKILL.md": SKILL_MD, "scripts/main.py": MAIN_SCRIPT},
+        contract=ARGV_CONTRACT,
+    )
+
+    payload = await _call(
+        env.registry,
+        EXECUTE_SKILL_TOOL,
+        {"skill_key": SKILL_KEY, "argv": ["--company-id", "1", "--days", "30"]},
     )
 
     assert payload["status"] == "SUCCEEDED"
