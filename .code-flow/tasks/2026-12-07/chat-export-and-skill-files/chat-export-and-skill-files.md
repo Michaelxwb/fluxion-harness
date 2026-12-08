@@ -432,7 +432,7 @@
 
 ## TASK-008: 验收反馈修复（Task 计数 / get_task 404 / 基于生效 Skill 建草稿）
 
-- **Status**: in_progress
+- **Status**: done
 - **Depends**: TASK-004, TASK-005, TASK-007
 - **Source**: 2026-12-08 手动验收反馈
 - **Scenarios**: S-02, S-06, B-06, E-06
@@ -489,3 +489,6 @@
 ### Log
 
 ### Verification
+- 2026-12-08T09:05:07.489Z PASS commands=2/2 executed=2 deduped=0 elapsed=6338ms tests=347b411bbd42 head=ebe35d62eb77 dirty=0
+  - acceptance-remediation PASS exit=0
+  - typecheck PASS exit=0
