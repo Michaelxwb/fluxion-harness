@@ -24,7 +24,7 @@ Runtime 部署在内网，Console 的下载链接对聊天用户不可用。平�
 
 | 编号 | 要求 | 通过条件 |
 | --- | --- | --- |
-| FEAT-01 | 被授权用户在聊天里导出 Run/Task 执行记录 | 复用 Console 现有 `ExecutionExportService`；Run 可省略 ID，默认当前会话最近一次终态 Run，可用 `outcome=failed/completed/cancelled/any` 过滤；Task 必须给 execution ID；支持 zip/json；文件直接回到当前会话。Task 的事件数、子任务数、CSV/JSON/metadata 必须一致；根 Task 事件不得在 `tasks[].events` 重复 |
+| FEAT-01 | 被授权用户在聊天里导出 Run/Task 执行记录 | 复用 Console 现有 `ExecutionExportService`；Run 可省略 ID，默认当前会话最近一次终态 Run，可用 `outcome=failed/completed/cancelled/any` 过滤；Task 必须给 execution ID；支持 zip/json；文件直接回到当前会话。Task 的事件数、子任务数、CSV/JSON/metadata 必须一致；根 Task 事件不得在 `tasks[].events` 重复。报告的人读摘要使用明确字段（耗时/排队/截止/主体名称），不输出 Python 字面量；包内说明 `ASSISTANT_DELTA` 排除口径 |
 | FEAT-02 | 执行导出只对指定平台用户开放 | 通过现有 `execution-export` Skill 的 `user_scope=SELECTED` + `SkillUserGrant` 控制；未授权用户看不到也调不到工具；不新建 Agent，不写死用户或 Agent；来源/scope 由管理员配置，平台不做特殊兼容 |
 | FEAT-03 | 平台用户导出 Skill 包 | 已批准 Skill 读取当前 Run 快照中的原始 artifact 字节；草稿读取现有草稿 archive；二进制逐字节一致；只允许导出当前可用的 Skill 和自己的草稿。该工具用于把包发到聊天，不作为基于 Skill 建草稿的前置 |
 | FEAT-04 | 一次导出只发一个文件 | 同一 Run 内重复调用复用同一 artifact，不重复发送；交付结果未确认时不自动重发 |

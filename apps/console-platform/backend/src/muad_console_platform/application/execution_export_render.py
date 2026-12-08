@@ -210,8 +210,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 )
     lines.extend(["", "## 耗时", ""])
     timing = _mapping(summary.get("timing"))
-    if timing:
-        lines.append(f"- {timing}")
+    lines.extend(_timing_lines(timing))
     slow = _list(summary.get("slowest_steps"))
     for item in slow:
         if isinstance(item, Mapping):
@@ -230,6 +229,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"- 数据库完整: {quality.get('db_complete')}")
     lines.append(f"- 导出包截断: {quality.get('export_truncated')}")
     lines.append(f"- 证据可能不完整: {quality.get('evidence_incomplete')}")
+    lines.append("- 事件口径: ASSISTANT_DELTA 流式增量已排除，不计入 event_count")
     if truncation.get("truncated"):
         lines.append(f"- 截断详情: {truncation}")
     warnings = _list(quality.get("warnings"))
@@ -370,6 +370,30 @@ def render_tasks_csv(report: Mapping[str, Any]) -> str:
     )
 
 
+def _timing_lines(timing: Mapping[str, Any]) -> list[str]:
+    """Render the timing facts as human-readable Markdown instead of a Python dict."""
+    labels = (
+        ("elapsed_seconds", "总耗时", "s"),
+        ("queue_wait_ms", "排队等待", "ms"),
+        ("seconds_before_absolute_deadline", "距绝对截止", "s"),
+    )
+    lines: list[str] = []
+    known: set[str] = set()
+    for key, label, unit in labels:
+        known.add(key)
+        value = timing.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            lines.append(f"- {label}: {value}{unit}")
+    known.add("ended_before_absolute_deadline")
+    ended = timing.get("ended_before_absolute_deadline")
+    if isinstance(ended, bool):
+        lines.append(f"- 截止前结束: {'是' if ended else '否'}")
+    for key, value in timing.items():
+        if key not in known:
+            lines.append(f"- {key}: {value}")
+    return lines
+
+
 def render_readme(report: Mapping[str, Any]) -> str:
     report = mask_credentials(dict(report))
     policy = _mapping(report.get("data_policy"))
@@ -381,7 +405,11 @@ def render_readme(report: Mapping[str, Any]) -> str:
         f"- 对话正文: {policy.get('conversation_text')}\n"
         f"- 仅管理员: {policy.get('admin_only')}\n\n"
         "report.json 是完整结构化数据；report.md 是人读摘要；"
-        "events.csv/failures.csv/calls.csv/tasks.csv 供表格分析。\n"
+        "events.csv/failures.csv/calls.csv/tasks.csv 供表格分析。\n\n"
+        "## 事件口径\n\n"
+        "- `ASSISTANT_DELTA` 是流式增量，最终正文已包含在 `ASSISTANT_MESSAGE` 中；"
+        "导出时排除，不计入 `event_count`。\n"
+        "- 因此包内事件数可能小于数据库原始 `canonical_event` 行数。\n\n"
         "Secret、Authorization、Cookie、api_key、access_token、password、私钥和 DSN 不会以原文出现。\n"
     )
 

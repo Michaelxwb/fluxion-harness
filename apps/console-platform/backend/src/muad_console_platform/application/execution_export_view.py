@@ -243,10 +243,13 @@ def _execution(bundle: ExecutionExportBundle) -> dict[str, Any]:
         "end_time": _time_text(end),
         "duration_ms": _duration_ms(start, end),
         "deadline_at": _time_text(record.get("deadline_at")),
-        "agent": {"id": str(record.get("agent_id")) if record.get("agent_id") else None, "name": None},
+        "agent": {
+            "id": str(record.get("agent_id")) if record.get("agent_id") else None,
+            "name": record.get("agent_name"),
+        },
         "actor": {
             "id": str(record.get("user_id") or record.get("actor_user_id") or "") or None,
-            "name": None,
+            "name": record.get("actor_name"),
         },
         "attempt": record.get("attempt") if task else None,
         "max_attempts": record.get("max_attempts") if task else None,

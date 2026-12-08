@@ -467,7 +467,8 @@
 
 - TASK 导出根任务事件重复、`summary.event_count` 与 timeline/CSV/metadata 不一致；修复为根事件只取一次、summary 取最终 timeline 长度。
 - `get_task` 只读 404 被当成 STOP，阻断同轮 `export_execution_record`；改为普通工具失败，并增加用户可见的“当前用户任务列表中没有这个任务”专用文案。
-- 用户基于当前 Run 已生效 Skill 建草稿时，不再依赖 `export_skill_package`；`skill_draft import` 新增 `skill_key`，直接按快照原始包字节导入；`read_skill_resource` 对二进制显式拒绝，避免静默替换。
+- 用户基于当前 Run 已生效 Skill 建草稿时，不再依赖 `export_skill_package`；`skill_draft import` 新增 `skill_key`，直接按快照原始包字节导入。`read_skill_resource` 对二进制显式拒绝，避免静默替换。
+- 导出报告可读性：timing 字段化、Agent/用户名称补齐、包内说明 `ASSISTANT_DELTA` 排除口径。
 
 ### Checklist
 
@@ -478,6 +479,9 @@
 - [x] `skill_draft import` 支持 `skill_key`，按当前 Run 快照原始包字节导入
 - [x] 基于生效 Skill 建草稿不依赖 `execution-export` grant
 - [x] `read_skill_resource` 非 UTF-8 资源返回 `SKILL_RESOURCE_NOT_TEXT`，不再替换字节
+- [x] `report.md` 耗时字段可读，不输出 Python dict
+- [x] `execution.agent.name` / `actor.name` 从控制面补齐
+- [x] 包内说明 `ASSISTANT_DELTA` 排除口径
 - [x] PRD / 后端设计 / scenarios 同步更新
 
 ### Spec Delta
@@ -487,8 +491,12 @@
 ```
 
 ### Log
+- [2026-12-08T09:09:23.464Z] reopen: export report readability fixes
 
 ### Verification
 - 2026-12-08T09:05:07.489Z PASS commands=2/2 executed=2 deduped=0 elapsed=6338ms tests=347b411bbd42 head=ebe35d62eb77 dirty=0
+  - acceptance-remediation PASS exit=0
+  - typecheck PASS exit=0
+- 2026-12-08T09:09:30.045Z PASS commands=2/2 executed=2 deduped=0 elapsed=6476ms tests=347b411bbd42 head=464a3f985d76 dirty=1
   - acceptance-remediation PASS exit=0
   - typecheck PASS exit=0

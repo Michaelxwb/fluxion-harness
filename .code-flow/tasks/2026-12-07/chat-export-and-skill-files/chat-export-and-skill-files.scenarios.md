@@ -214,3 +214,15 @@
   - 无截断时 `omitted=0`。
 - **边界/owner**：研发。
 
+## B-07 导出报告可读性与事件口径
+
+- **前置**：一个包含 Agent/用户名称、且带 `ASSISTANT_DELTA` 的 Run。
+- **步骤**：
+  1. 导出该 Run 的 zip。
+  2. 检查 `report.md`、`report.json` 和 `README.md`。
+- **预期**：
+  - `report.md` 的耗时行是“总耗时/排队等待/距绝对截止/截止前结束”等可读字段，不出现 `{'elapsed_seconds'` 之类的 Python 字面量。
+  - `execution.agent.name` / `execution.actor.name` 显示对应名称，不再只有 UUID。
+  - `README.md` 和 `report.md` 说明 `ASSISTANT_DELTA` 流式增量已排除、不计入 `event_count`。
+- **边界/owner**：研发；用真实导出包检查。
+

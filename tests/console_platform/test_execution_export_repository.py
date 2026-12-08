@@ -257,6 +257,29 @@ async def test_task_bundle_keeps_root_events_out_of_child_events(
 
 
 @pytest.mark.asyncio
+async def test_run_and_task_reports_include_agent_and_actor_names(
+    tenant: TenantContext,
+) -> None:
+    seed = await _run(tenant, status="FAILED", error_code="RUN_NO_PROGRESS")
+    async with repo_session()() as seed_session:
+        async with seed_session.begin():
+            task_id = await _seed_task(seed_session, tenant, seed, status="FAILED")
+
+    async with repo_session()() as session:
+        repository = ExecutionExportRepository(session)
+        run_bundle = await repository.run_bundle(tenant.tenant_id, seed.run_id)
+        task_bundle = await repository.task_bundle(tenant.tenant_id, task_id)
+
+    assert run_bundle is not None and task_bundle is not None
+    run_report = build_report(run_bundle, build_diagnosis(run_bundle))
+    task_report = build_report(task_bundle, build_diagnosis(task_bundle))
+    assert run_report["execution"]["agent"]["name"] == seed.agent_name
+    assert run_report["execution"]["actor"]["name"] == seed.user_name
+    assert task_report["execution"]["agent"]["name"] == seed.agent_name
+    assert task_report["execution"]["actor"]["name"] == seed.user_name
+
+
+@pytest.mark.asyncio
 async def test_task_bundle_truncation_reports_actual_omitted_and_total(
     tenant: TenantContext,
 ) -> None:

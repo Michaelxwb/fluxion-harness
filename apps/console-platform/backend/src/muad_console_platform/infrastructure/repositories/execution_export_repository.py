@@ -48,7 +48,16 @@ class ExecutionExportBundle:
 
 _RUN_SQL = text(
     """
-    SELECT to_jsonb(r) AS record
+    SELECT to_jsonb(r) || jsonb_build_object(
+               'agent_name', (SELECT COALESCE(a.name, a.key)
+                                FROM control.agent_definition a
+                               WHERE a.id = r.agent_id AND a.tenant_id = r.tenant_id
+                                 AND a.is_deleted = false),
+               'actor_name', (SELECT COALESCE(u.display_name, u.user_code)
+                                FROM control.platform_user u
+                               WHERE u.id = r.user_id AND u.tenant_id = r.tenant_id
+                                 AND u.is_deleted = false)
+           ) AS record
       FROM runtime.run_record r
      WHERE r.tenant_id = :tenant_id
        AND r.id = :run_id
@@ -58,7 +67,16 @@ _RUN_SQL = text(
 
 _TASK_SQL = text(
     """
-    SELECT to_jsonb(t) AS record
+    SELECT to_jsonb(t) || jsonb_build_object(
+               'agent_name', (SELECT COALESCE(a.name, a.key)
+                                FROM control.agent_definition a
+                               WHERE a.id = t.agent_id AND a.tenant_id = t.tenant_id
+                                 AND a.is_deleted = false),
+               'actor_name', (SELECT COALESCE(u.display_name, u.user_code)
+                                FROM control.platform_user u
+                               WHERE u.id = t.actor_user_id AND u.tenant_id = t.tenant_id
+                                 AND u.is_deleted = false)
+           ) AS record
       FROM task.task_execution t
      WHERE t.tenant_id = :tenant_id
        AND t.id = :task_id

@@ -207,6 +207,7 @@ Headers:
 - 导出结果只登记一个 artifact；媒体类型和文件名以 Console 返回为准。
 - 包大小超过产物上限时明确失败，不截断、不拆包。
 - TASK 导出：根 Task 事件只从 `task.task_event` 取一次；`task.task_event.children` 查询必须排除根 Task ID。`tasks[].events` 按 `entity_id` 归组，不得重复；`summary.event_count` 取最终 `timeline` 长度，必须与 `events.csv`、JSON timeline、artifact metadata 的 `event_count` 一致。
+- 报告可读性：`report.md` 的 timing 渲染为 `总耗时/排队等待/距绝对截止/截止前结束` 等明确字段，不输出 Python dict 字面量；`execution.agent.name` / `execution.actor.name` 从 `agent_definition` / `platform_user` 补齐（ID 保留）；README 和 `report.md` 说明 `ASSISTANT_DELTA` 已排除、不计入 `event_count`。
 - 只读查询失败（如 `get_task` 的 `COMMON_NOT_FOUND`）是普通工具失败，不单独触发 Run 硬停止；同轮独立的 `export_execution_record` 仍应执行。该失败的 `get_task` 专用文案说明“当前用户任务列表中没有该任务”，不把通用“目标不存在或当前不可见”当成唯一解释。
 - 事件截断只认 `ExecutionExportSettings.max_events`（repository 负责裁剪并记录精确的 omitted/total）；`render_report` 不再按 `len/2` 做任意二次裁剪。`max_bytes` 只是包大小兜底：先丢非核心 supplemental 段，仍未收敛时才做确定性时间线裁剪；所有 `truncated`/`complete`/`event_count`/`omitted_events`/`total_events` 从最终渲染结果计算。
 - 同一 Run 内以 `(kind, execution_id, format)` 生成逻辑 `relative_path` + `source`。调用 Console 前先 `ArtifactWritePort.find`；命中直接交付 artifact 并按 artifact 里保存的 manifest 返回计数，不重渲染、不重写文件。未命中才导出并 `save`。工具是 WRITE/SERIAL，planner 已串行化同 Run 调用，不需要进程内 singleflight；执行所有权保证一个 Run 只在一个 Runtime 进程执行。交付仍走现有 `run:{run_id}:{artifact_id}` 交付键和 `source_event_id` 幂等，checkpoint 恢复后重复调用也不会产生第二个文件。

@@ -58,10 +58,30 @@ def test_zip_contains_fixed_files_and_markdown_summary() -> None:
     assert payload["schema_version"] == 1
     assert "失败定位" in markdown
     assert "muad-agent-worker" in markdown
+    assert "总耗时:" in markdown
+    assert "{'elapsed_seconds'" not in markdown
+    assert "ASSISTANT_DELTA" in markdown
+    assert "ASSISTANT_DELTA" in readme
+    assert "event_count" in readme
     assert "诊断字段: raw" in readme
     assert "seq,event_type" in events
     assert "node_type,node_id" in failures
     assert "call_type" in calls
+
+
+def test_markdown_timing_is_readable_for_task_facts() -> None:
+    bundle = _run_bundle(status="FAILED", error_code="RUN_NO_PROGRESS")
+    report = build_report(bundle, build_diagnosis(bundle))
+    report["summary"]["timing"] = {
+        "seconds_before_absolute_deadline": 10.5,
+        "ended_before_absolute_deadline": True,
+    }
+
+    markdown = render_markdown(report)
+
+    assert "距绝对截止: 10.5s" in markdown
+    assert "截止前结束: 是" in markdown
+    assert "{'seconds_before_absolute_deadline'" not in markdown
 
 
 def test_e02_fit_report_keeps_primary_failure_and_marks_truncation() -> None:
