@@ -127,14 +127,16 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
   - 两次调用返回同一个 artifact `a3b3ad5e-c502-4bc0-8e20-5a366478f9e6`；
   - 第 1 次 `deduplicated=false`，第 2 次 `deduplicated=true`；
   - 会话中只新增一个附件。
-- 最终方案：`ArtifactWritePort.find_or_create` 以**逻辑路径**（`kind + execution_id + format`）为幂等键，在当前 Run 内做端口级 singleflight；校验和只用于产物内容事实，不作为去重键。
+- 最终方案：`ArtifactWritePort.find(relative_path, source)` 在调用 Console 前按**逻辑路径 + source** 查当前 Run 的 artifact；命中直接交付并按 artifact manifest（truncated/complete/event_count/omitted/total）返回，不重渲染、不重写；未命中才导出并 save。文件系统事实仍由 artifact checksum 承载，但不再作为去重键。
+- Review 收口后的浏览器复跑（14:30）：两次调用返回同一 artifact `b6e703a6-5ab6-4b5e-b0f1-89179ec1ab6e`，第 2 次 `deduplicated=true`；第一次新建后第二次命中 manifest，不再调用 Console。
 
 ## 修复验证
 
 - `8440ff3c`：截断标志/事件数从最终渲染结果计算（B-01 第一层）。
 - `5b514aea`：移除任意 50% 时间线裁剪；事件预算只认 `max_events`，增加 omitted/total；`ArtifactWritePort.find_or_create` 端口级 singleflight（B-01 第二层 + B-02 第一层）。
-- `e5cdde81`：去重键改为逻辑路径，不再依赖会随渲染时间变化的 checksum（B-02 最终修复）。
-- 测试：Console 截断/渲染/内部端点 + Runtime ports/tools/client 共 61 passed；TASK-003 finish 23 passed；TASK-004 finish 19 passed。
+- `e5cdde81`：去重键改为逻辑路径，不再依赖会随渲染时间变化的 checksum（B-02 第一版）。
+- `ba38804e`：Claude review 收口——manifest 预查、60s 请求级 timeout、draft_id metadata 解析、TASK 截断计数、count 降级指标、trace、参数契约、source 隔离；TASK-007 finish 112 passed + mypy 0 error。
+- 测试：TASK-003 finish 23 passed；TASK-004 finish 19 passed；TASK-007 review-remediation 112 passed；`uv run mypy apps packages` 0 error。
 - 浏览器 B-02 复跑通过；B-01 的正常预算内导出通过，超预算截断由集成测试覆盖（dev 库旧 Run 事件已被保留策略清理，无法再用原 65 事件复现）。
 
 ## 未执行项的原因
