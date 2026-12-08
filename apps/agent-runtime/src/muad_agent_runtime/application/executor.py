@@ -2310,7 +2310,14 @@ def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
         store=build_workspace_store(settings),
         draft=build_draft_shell_runner(settings),
         draft_context=draft,
-        draft_tools=build_draft_tools(settings, context=draft),
+        draft_tools=build_draft_tools(
+            settings,
+            context=draft,
+            catalog=RuntimeSkillCatalogPort(
+                skills=request.skills,
+                artifact_root=settings.artifact_root,
+            ),
+        ),
     )
 
 

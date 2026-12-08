@@ -13,6 +13,7 @@ from muad_agent_core.skill.draft_shell import DraftShellArchive, DraftShellChang
 from muad_agent_core.tools import ToolCall, ToolError
 from muad_agent_runtime.application.draft_tools import DRAFT_TOOL_NAMES, SkillDraftTools
 from muad_agent_runtime.application.skill_draft_client import ConsoleSkillDraftClient
+from muad_agent_tools.ports import PackageArchive
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,7 @@ def test_definitions_expose_one_action_tool() -> None:
         "import",
     }
     assert "artifact_id" in schema["properties"]
+    assert "skill_key" in schema["properties"]
     assert schema["additionalProperties"] is False
 
 
@@ -207,6 +209,8 @@ def test_description_states_path_base_and_submit_keeps_the_draft() -> None:
     assert "relative to the draft root" in description
     assert 'path=""' in description
     assert "does not release or delete" in description
+    assert "skill_key" in description
+    assert "read_skill_resource" in description
 
 
 async def test_read_defaults_to_the_draft_root_listing() -> None:
@@ -407,6 +411,16 @@ class _FakePackages:
         return self._data
 
 
+class _FakeCatalog:
+    def __init__(self, package: PackageArchive | None) -> None:
+        self._package = package
+        self.calls: list[str] = []
+
+    async def raw_package(self, skill_key: str) -> PackageArchive | None:
+        self.calls.append(skill_key)
+        return self._package
+
+
 def _zip_bytes(members: list[tuple[str, bytes]]) -> bytes:
     import io
     import zipfile
@@ -446,6 +460,76 @@ async def test_import_writes_every_member_in_one_cas() -> None:
     assert payload["artifact_id"] == "artifact-1"
     assert payload["imported_files"] == ["SKILL.md", "scripts/run.py"]
     assert payload["revision"] == 5
+
+
+async def test_import_from_effective_skill_reads_the_snapshot_package() -> None:
+    """基于已生效 Skill 建草稿：直接取当前 Run 快照包，不经过导出工具/授权。"""
+    client = _FakeClient()
+    catalog = _FakeCatalog(
+        PackageArchive(
+            content=_zip_bytes(
+                [
+                    ("SKILL.md", b"# base\n"),
+                    ("scripts/run.py", b"print(1)\n"),
+                    ("assets/logo.png", bytes(range(16))),
+                ]
+            ),
+            checksum="sha256:" + "a" * 64,
+            version="1.2.3",
+        )
+    )
+    tools = SkillDraftTools(client, _Context(), catalog=catalog)
+
+    payload = json.loads(
+        await tools.import_package(
+            {"key": "base-copy", "skill_key": "base-skill"}, call_id="c1"
+        )
+    )
+
+    assert catalog.calls == ["base-skill"]
+    assert [call[0] for call in client.calls] == ["create", "apply"]
+    assert [change.path for change in client.calls[1][2]["changes"]] == [
+        "SKILL.md",
+        "scripts/run.py",
+        "assets/logo.png",
+    ]
+    assert payload["skill_key"] == "base-skill"
+    assert payload["version"] == "1.2.3"
+    assert payload["imported_files"] == ["SKILL.md", "scripts/run.py", "assets/logo.png"]
+    assert "artifact_id" not in payload
+
+
+async def test_import_from_missing_effective_skill_reports_not_effective() -> None:
+    client = _FakeClient()
+    tools = SkillDraftTools(client, _Context(), catalog=_FakeCatalog(None))
+
+    payload = await _payload(
+        tools.import_package({"key": "base-copy", "skill_key": "missing"}, call_id="c1")
+    )
+
+    assert payload["error"]["code"] == "SKILL_NOT_EFFECTIVE"
+    assert not [call for call in client.calls if call[0] == "apply"]
+
+
+async def test_import_rejects_artifact_id_and_skill_key_together() -> None:
+    client = _FakeClient()
+    tools = SkillDraftTools(
+        client,
+        _Context(),
+        packages=_FakePackages(_zip_bytes([("SKILL.md", b"x")])),
+        catalog=_FakeCatalog(None),
+    )
+
+    payload = await _payload(
+        tools.import_package(
+            {"key": "base-copy", "artifact_id": "artifact-1", "skill_key": "base"},
+            call_id="c1",
+        )
+    )
+
+    assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert "mutually exclusive" in payload["error"]["message"]
+    assert client.calls == []
 
 
 async def test_import_with_draft_id_fetches_the_current_revision() -> None:

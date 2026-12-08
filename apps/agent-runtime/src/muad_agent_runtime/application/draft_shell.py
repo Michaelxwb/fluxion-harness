@@ -6,6 +6,7 @@ from typing import Any
 
 from muad_agent_core.sandbox import SandboxRunner, build_sandbox_runner_from_settings
 from muad_agent_core.skill.draft_shell import DraftShellRequest, DraftShellRunner
+from muad_agent_tools.ports import SkillCatalogPort
 from muad_common import SharedSettings, process_settings
 from muad_platform_sdk.skill_access import SkillPlatformContext
 
@@ -72,6 +73,7 @@ def build_draft_tools(
     context: Any,
     client: ConsoleSkillDraftClient | None = None,
     packages: ArtifactPackageReader | None = None,
+    catalog: SkillCatalogPort | None = None,
     session_factory_provider: SessionFactoryProvider = get_session_factory,
 ) -> SkillDraftTools:
     """草稿 CRUD/校验/提交工具的装配点；身份来自 Run 上下文。
@@ -87,7 +89,7 @@ def build_draft_tools(
     reader = packages or ArtifactPackageReader(
         session_factory_provider, resolved.artifact_root
     )
-    return SkillDraftTools(draft_client, context, packages=reader)
+    return SkillDraftTools(draft_client, context, packages=reader, catalog=catalog)
 
 
 __all__ = ["build_draft_shell_runner", "build_draft_tools"]

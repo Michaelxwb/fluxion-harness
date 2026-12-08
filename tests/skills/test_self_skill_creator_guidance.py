@@ -18,6 +18,16 @@ def test_default_executable_skill_template_declares_the_contract() -> None:
     assert "必须写 `invocation_contract`" in template
 
 
+def test_platform_skill_fork_imports_the_effective_package_directly() -> None:
+    skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+
+    assert "skill_draft`（action=`import`" in skill_md
+    assert "skill_key=" in skill_md
+    assert "不要用 `read_skill_resource` 逐个读文件重建" in skill_md
+    assert "只读文本" in skill_md
+    assert "不需要 `execution-export` 授权" in skill_md
+
+
 def test_contract_reference_explains_the_import_gate() -> None:
     reference = (SKILL_ROOT / "references" / "invocation-contract.md").read_text(
         encoding="utf-8"

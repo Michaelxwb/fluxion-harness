@@ -153,6 +153,7 @@ async def _seed_artifact(
     owner_user_id: uuid.UUID | None = None,
     run_owned: bool = False,
     deleted: bool = False,
+    artifact_type: str = "INBOUND_ARCHIVE",
 ) -> uuid.UUID:
     owner = owner_user_id or tenant.platform_user_id
     async with get_session_factory()() as session:
@@ -186,7 +187,7 @@ async def _seed_artifact(
             tenant_id=tenant.tenant_id,
             run_id=run.id,
             conversation_id=None if run_owned else conversation.id,
-            artifact_type="INBOUND_ARCHIVE",
+            artifact_type=artifact_type,
             storage_key=storage_key,
             media_type="application/zip",
             size=len(data),
@@ -214,6 +215,29 @@ async def test_reader_reads_conversation_and_run_owned_artifacts(
             tenant_id=tenant.tenant_id,
             owner_user_id=str(tenant.platform_user_id),
         ) == data
+
+
+async def test_reader_accepts_exported_skill_package_artifacts(
+    tenant: TenantContext, artifact_root
+) -> None:
+    """export_skill_package 生成的是当前 Run 的 OUTPUT artifact，也应可直接导入草稿。"""
+    data = _zip(
+        [
+            ("SKILL.md", b"# base skill\n"),
+            ("scripts/run.py", b"print(1)\n"),
+            ("assets/logo.png", bytes(range(256))),
+        ]
+    )
+    artifact_id = await _seed_artifact(
+        tenant, artifact_root, data, run_owned=True, artifact_type="OUTPUT"
+    )
+
+    reader = ArtifactPackageReader(get_session_factory, artifact_root)
+    assert await reader.read(
+        str(artifact_id),
+        tenant_id=tenant.tenant_id,
+        owner_user_id=str(tenant.platform_user_id),
+    ) == data
 
 
 async def test_reader_hides_cross_tenant_other_user_and_soft_deleted_artifacts(

@@ -22,6 +22,7 @@ from typing import Any, NoReturn
 
 from muad_agent_core.skill.draft_shell import DraftShellArchive, DraftShellChange, DraftShellError
 from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolResult
+from muad_agent_tools.ports import PortError, SkillCatalogPort
 
 from .draft_import import ArtifactPackageReader, PackageImportError, extract_package_members
 from .skill_draft_client import ConsoleSkillDraftClient
@@ -49,14 +50,16 @@ DRAFT_TOOL_DESCRIPTION = (
     "Actions: create(key), get(draft_id|key), read(draft_id|key, path), "
     "write(draft_id|key, path, content[, expected_revision]), delete(draft_id|key[, path]), "
     "review(draft_id|key), status(draft_id|key), "
-    "import(draft_id|key, artifact_id[, expected_revision]), "
+    "import(draft_id|key, artifact_id|skill_key[, expected_revision]), "
     "submit(draft_id|key[, expected_revision, version, default_script]). "
     "All paths are relative to the draft root (the directory that holds SKILL.md); "
     'read with path="" (or no path) lists the draft root. get/status report '
     "has_unsubmitted_changes and the effective artifact id/version. "
-    "import copies an uploaded archive (zip) into the draft from the artifact, byte for byte: "
-    "use it only when the user explicitly asks to create or modify a skill from an uploaded "
-    "package (binary files included; upload and extraction limits still apply). "
+    "import copies an uploaded archive (zip) or the current Run's effective Skill package "
+    "into the draft, byte for byte: use artifact_id for an uploaded/exported archive, or "
+    "skill_key to base a draft on an effective platform Skill (binary files included). "
+    "Do not use read_skill_resource to reconstruct a package; it is text-only and misses "
+    "binary or non-text members. "
     "Never import a plain upload (image, PDF, data "
     "file) — those are read with read_attachment and do not belong in a draft; non-archive "
     "attachments are rejected. import adds or overwrites the package's files and leaves other "
@@ -130,11 +133,14 @@ class SkillDraftTools:
         context: Any,
         *,
         packages: ArtifactPackageReader | None = None,
+        catalog: SkillCatalogPort | None = None,
     ) -> None:
         self._client = client
         self._context = context
         #: 导入用：按 Run 上下文读归档附件字节；没有装配时导入动作明确报不可用。
         self._packages = packages
+        #: 当前 Run 生效 Skill 的原始包；用于基于已有 Skill 建草稿，不依赖导出授权。
+        self._catalog = catalog
 
     @property
     def _identity(self) -> tuple[str, str]:
@@ -178,6 +184,7 @@ class SkillDraftTools:
                         "path": _STRING,
                         "content": _STRING,
                         "artifact_id": _STRING,
+                        "skill_key": _STRING,
                         "expected_revision": _INT,
                         "version": _STRING,
                         "default_script": _STRING,
@@ -394,14 +401,21 @@ class SkillDraftTools:
         return json.dumps(data, ensure_ascii=False)
 
     async def import_package(self, arguments: Mapping[str, Any], *, call_id: str) -> str:
-        """把一个上传的代码包按成员写进草稿；只在用户明确要求基于该包写 skill 时调用。"""
+        """把一个上传的包或当前 Run 生效 Skill 的原始包按成员写进草稿。"""
         try:
             tenant_id, owner_user_id = self._identity
-            if self._packages is None:
+            artifact_id = _optional_string(arguments, "artifact_id")
+            artifact_id = artifact_id.strip() if artifact_id is not None else None
+            skill_key = _optional_string(arguments, "skill_key")
+            skill_key = skill_key.strip() if skill_key is not None else None
+            if not artifact_id and not skill_key:
                 raise DraftShellError(
-                    "COMMON_INTERNAL_ERROR", "package import is unavailable"
+                    "COMMON_VALIDATION_ERROR", "one of artifact_id or skill_key is required"
                 )
-            artifact_id = _require_string(arguments, "artifact_id")
+            if artifact_id and skill_key:
+                raise DraftShellError(
+                    "COMMON_VALIDATION_ERROR", "artifact_id and skill_key are mutually exclusive"
+                )
             draft_id, resolved = await self._resolve_draft(arguments)
             revision = _optional_int(arguments, "expected_revision") or resolved
             if revision is None:
@@ -411,15 +425,42 @@ class SkillDraftTools:
                     owner_user_id,
                     str(self._context.agent_id),
                 )
-            raw = await self._packages.read(
-                artifact_id, tenant_id=tenant_id, owner_user_id=owner_user_id
-            )
+            package_version = ""
+            if skill_key:
+                if self._catalog is None:
+                    raise DraftShellError(
+                        "COMMON_INTERNAL_ERROR", "skill package import is unavailable"
+                    )
+                try:
+                    package = await self._catalog.raw_package(skill_key)
+                except PortError as exc:
+                    raise DraftShellError(exc.code, exc.message) from exc
+                if package is None:
+                    raise DraftShellError(
+                        "SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}"
+                    )
+                raw = package.content
+                package_version = package.version
+            else:
+                if self._packages is None:
+                    raise DraftShellError(
+                        "COMMON_INTERNAL_ERROR", "package import is unavailable"
+                    )
+                assert artifact_id is not None
+                raw = await self._packages.read(
+                    artifact_id, tenant_id=tenant_id, owner_user_id=owner_user_id
+                )
             members = extract_package_members(raw)
+            source = (
+                {"skill_key": skill_key, "version": package_version}
+                if skill_key
+                else {"artifact_id": artifact_id}
+            )
             if not members:
                 return json.dumps(
                     {
                         "draft_id": draft_id,
-                        "artifact_id": artifact_id,
+                        **source,
                         "revision": revision,
                         "imported_files": [],
                         "message": "压缩包内没有文件，草稿未改动",
@@ -443,7 +484,7 @@ class SkillDraftTools:
             {
                 **data,
                 "draft_id": draft_id,
-                "artifact_id": artifact_id,
+                **source,
                 "imported_files": [member.path for member in members],
             },
             ensure_ascii=False,

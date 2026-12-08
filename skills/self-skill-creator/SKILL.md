@@ -22,7 +22,7 @@ description: 指导用户写一个符合本平台格式的自建 Skill。用户�
 |---|---|
 | `skill_draft`（action=`create`） | 按 `key` 创建（或复用）当前用户的草稿，返回 `draft_id` 与 `revision` |
 | `skill_draft`（action=`write`） | 写一个文件；必须带当前 `expected_revision`（revision CAS） |
-| `skill_draft`（action=`import`） | 把用户上传的代码包（zip）整个导入草稿：字节级复制，含二进制成员，不经模型转写 |
+| `skill_draft`（action=`import`） | 把用户上传的代码包或当前 Run 生效 Skill 的原始包整个导入草稿：字节级复制，含二进制成员，不经模型转写 |
 | `skill_draft`（action=`read`） | 读文件或列目录 |
 | `skill_draft`（action=`delete`） | 删文件；不带 `path` 时删整个草稿 |
 | `skill_draft`（action=`review`） | 只读确定性校验，返回 pass/warn/error 明细 |
@@ -77,6 +77,15 @@ skill_draft {"action": "import", "key": "<skill名>", "artifact_id": "<附件id>
 - 包内文件原样进草稿（含二进制成员），同名文件被覆盖，草稿里其它文件保留；
 - 非压缩包附件会被拒绝——那不是「基于代码写 skill」的场景；
 - 导入后从 `muad.skill.json` / `SKILL.md` 起按下面的步骤修改，不要重写整个包。
+
+### Step 2c：基于当前 Run 已生效的平台 Skill 加功能
+
+用户想基于某个已经在当前 Run 生效的 Skill 改功能时，**不要用 `read_skill_resource` 逐个读文件重建**——它只读文本，脚本、二进制资源和包内其它成员会遗漏。直接把完整包导入草稿：
+
+1. 调用 `skill_draft`（action=`import`），`key="<新 skill 名>"`、`skill_key="<原 Skill key>"`；包内文件按字节原样进入草稿，含二进制成员。
+2. 从 `muad.skill.json` / `SKILL.md` 起改需要改的文件，不要把整包重写。
+
+前提：原 Skill 在当前 Run 生效。`skill_draft import` 直接读当前 Run 的快照包，不需要 `execution-export` 授权，也不需要先导出文件。
 
 ### Step 3：写 `muad.skill.json`
 

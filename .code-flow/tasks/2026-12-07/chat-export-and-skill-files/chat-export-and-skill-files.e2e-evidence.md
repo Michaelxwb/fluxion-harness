@@ -239,3 +239,17 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 - 新 artifact `77b0f915-c08a-4b75-bdc5-6f0a79c44e60`，4,732 bytes，sha256 `46280304...`；用户下载目录 7 个文件的 SHA256 与该 artifact zip 内文件逐一一致。
 - `tasks.csv` 与 `report.json.tasks[0].events` 均为 3 条（seq 1/2/3），`summary.event_count=3`，无重复、无截断。
 - `report.md` 耗时行仍是 Python dict 字面量；`agent.name` / `actor.name` 仍为 null。两项既有展示问题按用户要求暂缓。
+
+## 基于已生效 Skill 建草稿的路径修正（2026-12-08）
+
+问题：`read_skill_resource` 是文本资源读取器，按 SKILL.md 逐文件重建会漏掉脚本、二进制和其它包成员；而把 `export_skill_package` 当成自建 Skill 的必经步骤也不合适——那是导出到聊天文件的路径，不是普通用户改草稿的底层能力。
+
+修正：
+
+- `skill_draft`（action=`import`）新增 `skill_key`：直接按当前 Run 生效 Skill 的原始包读取，字节级导入草稿，不依赖 `execution-export` 授权，也不需要先导出文件。
+- `skill_key` 与 `artifact_id` 互斥；`skill_key` 不存在或不在当前 Run 时返回 `SKILL_NOT_EFFECTIVE`。
+- `self-skill-creator` 的 Step 2c 改为直接 `skill_draft import skill_key=<原 Skill key>`；明确不要用 `read_skill_resource` 逐个读文件重建。
+- `read_skill_resource` 保持文本读取契约不变；整包复制走 draft import，避免二进制被 UTF-8 解码损坏。
+- 回归测试：`test_import_from_effective_skill_reads_the_snapshot_package`、缺失 Skill、互斥参数、catalog 装配；相关 61 passed；`mypy apps packages` 736 files clean。
+
+注意：`self-skill-creator` 0.1.6 zip 已重建，需要重新导入 Console；Runtime 需要重启加载 `skill_draft` 新参数。
