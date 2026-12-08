@@ -222,6 +222,41 @@ async def test_e04_optional_section_failure_is_visible_not_silent(
 
 
 @pytest.mark.asyncio
+async def test_task_bundle_keeps_root_events_out_of_child_events(
+    tenant: TenantContext,
+) -> None:
+    """The root task is part of the task tree, but its events belong to task.task_event."""
+    seed = await _run(tenant, status="FAILED", error_code="TASK_NO_PROGRESS")
+    async with repo_session()() as seed_session:
+        async with seed_session.begin():
+            root_id = await _seed_task(seed_session, tenant, seed, status="COMPLETED")
+            await seed_session.execute(
+                sa.text("UPDATE task.task_execution SET source_run_id = NULL WHERE id = :id"),
+                {"id": root_id},
+            )
+            child_id = await seed_child_task(
+                seed_session, tenant, seed, parent_id=root_id, status="COMPLETED"
+            )
+            for seq in (1, 2):
+                await seed_task_event(
+                    seed_session, tenant, task_id=root_id, seq=seq, event_type="QUEUED"
+                )
+            await seed_task_event(
+                seed_session, tenant, task_id=child_id, seq=1, event_type="COMPLETED"
+            )
+
+    async with repo_session()() as session:
+        bundle = await ExecutionExportRepository(session).task_bundle(tenant.tenant_id, root_id)
+
+    assert bundle is not None
+    report = build_report(bundle, build_diagnosis(bundle))
+    by_id = {item["task_id"]: item for item in report["tasks"]}
+    assert len(by_id[str(root_id)]["events"]) == 2
+    assert len(by_id[str(child_id)]["events"]) == 1
+    assert report["summary"]["event_count"] == 2
+
+
+@pytest.mark.asyncio
 async def test_task_bundle_truncation_reports_actual_omitted_and_total(
     tenant: TenantContext,
 ) -> None:
@@ -252,8 +287,11 @@ async def test_task_bundle_truncation_reports_actual_omitted_and_total(
     assert bundle.truncation["truncated"] is True
     assert bundle.truncation["omitted_task_events"] == 3
     assert bundle.truncation["total_task_events"] == 5
+    report = build_report(bundle, build_diagnosis(bundle))
+    assert len(report["tasks"][0]["events"]) == 2
+    assert report["summary"]["event_count"] == 2
     rendered = render_report(
-        build_report(bundle, build_diagnosis(bundle)),
+        report,
         "zip",
         max_bytes=20 * 1024 * 1024,
         max_events=10_000,

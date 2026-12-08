@@ -608,6 +608,9 @@ class ExecutionExportRepository:
         sections["task.task_execution"] = children
 
         child_ids = _ids(children.rows, "id") if children.status == "ok" else []
+        # The recursive task query always includes the root; its events are already
+        # collected in task.task_event. Only child events belong in the child section.
+        child_ids = [child_id for child_id in child_ids if child_id != task_id]
         child_events = await self._read(
             "task.task_event.children",
             _TASK_EVENT_SQL,

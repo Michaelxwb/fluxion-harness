@@ -74,9 +74,10 @@ def _duration_ms(start: Any, end: Any) -> int | None:
     return max(0, int((last - first).total_seconds() * 1000))
 
 
-def _summary(bundle: ExecutionExportBundle, diagnosis: Diagnosis) -> dict[str, Any]:
+def _summary(
+    bundle: ExecutionExportBundle, diagnosis: Diagnosis, timeline: list[dict[str, Any]]
+) -> dict[str, Any]:
     record = bundle.record
-    events = _section_rows(bundle, "runtime.canonical_event")
     models = _section_rows(bundle, "runtime.model_invocation_audit")
     tools = _section_rows(bundle, "runtime.tool_call_audit")
     egress = _section_rows(bundle, "runtime.egress_audit")
@@ -134,7 +135,7 @@ def _summary(bundle: ExecutionExportBundle, diagnosis: Diagnosis) -> dict[str, A
             )
     slow.sort(key=lambda item: item["duration_ms"], reverse=True)
     return {
-        "event_count": len(events),
+        "event_count": len(timeline),
         "model_call_count": len(models),
         "tool_call_count": len(tools),
         "egress_call_count": len(egress),
@@ -582,7 +583,7 @@ def build_report(
         "generated_at": format_console_time(datetime.now(UTC)),
         "locale": locale,
         "execution": execution,
-        "summary": _summary(bundle, diagnosis),
+        "summary": _summary(bundle, diagnosis, timeline),
         "diagnosis": diagnosis.as_dict(),
         "timeline": timeline,
         "model_calls": _model_calls(bundle),

@@ -194,3 +194,21 @@ Skill：`execution-export` 1.0.0，`user_scope=SELECTED`，已 grant Jahan，已
 1. `report.md` 的“耗时”行直接渲染了 Python dict 字面量（`{'elapsed_seconds': ...}`），人读格式不美观。该行来自 origin/main 既有 Console 导出渲染（`ca1bfba4`），本需求未改动。
 2. `execution.agent.name` / `execution.actor.name` 为 null，只有 ID；Console 审计列表能显示 demo01 / Jahan02。该视图来自 origin/main 既有 Console 导出（`ca1bfba4`），本需求未改动。
 3. 包内没有说明 `ASSISTANT_DELTA` 被排除，导致 DB 24 条事件、包内 `event_count=10` 看起来像少数据；实际是流式增量去重，原导出查询即排除 delta。
+
+## 企微手工导出 Jahan02 后台任务（2026-12-08）
+
+操作：Jahan 在企微对话中手工导出 Jahan02 的 Task `f42614bf-013d-413c-8b57-9e01b85479ed`（REMINDER，3 条 task_event，无子任务）。
+
+发现两个真实数据问题（已修复）：
+
+1. `report.json.tasks[0].events` 与 `tasks.csv` 的 events 列重复：DB 只有 3 条（QUEUED/CLAIMED/COMPLETED），导出为 6 条（seq 1/2/3 各出现两次）。根因是 `_TASK_CHILD_SQL` 递归包含根 Task，`task_bundle` 又用同一批 ID 查 `task.task_event.children`，根事件被重复归组。
+2. `report.json.summary.event_count` 为 0，但 `timeline`、`events.csv`、artifact metadata 都是 3。TASK 的 timeline 来自 `task.task_event`，`_summary` 却只数 `runtime.canonical_event`。
+
+修复：
+
+- `task_bundle` 查询子任务事件前排除根 Task ID；根事件只来自 `task.task_event`。
+- `_summary` 的 `event_count` 改用最终 `timeline` 长度，与渲染元数据一致。
+- 回归测试：`test_task_bundle_keeps_root_events_out_of_child_events`，并扩展截断测试断言 `tasks[].events` 与 `summary.event_count`。
+- 验证：`tests/console_platform/test_execution_export*.py` 33 passed；mypy 2 files clean；ruff clean。
+
+说明：用户下载的现有 zip 是修复前生成的，仍显示 6 条重复事件和 `summary.event_count=0`；服务重载后重新导出应恢复为 3 条。`report.md` 耗时 dict 与 agent/actor 名称为 null 的既有展示问题按用户要求暂缓。
