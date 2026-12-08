@@ -10,6 +10,7 @@ def test_execution_export_is_instruction_only() -> None:
 
     assert package.manifest.name == "execution-export"
     assert package.manifest.platforms == ()
+    assert package.manifest.invocation_contract is None
     assert package.scripts() == ()
     assert declared_entrypoint(SKILL) is None
 
