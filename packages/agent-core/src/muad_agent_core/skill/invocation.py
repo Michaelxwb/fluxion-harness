@@ -6,6 +6,7 @@ script is the default entrypoint. This module has no I/O and does not execute th
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -88,7 +89,12 @@ def validate_skill_invocation(
         )
         if phase == "rendered":
             _validate_values(
-                parsed,
+                _coerce_argv_values(
+                    parsed,
+                    properties,
+                    field="payload.argv",
+                    allowed_values=_argv_allowed_values(properties),
+                ),
                 schema,
                 field="payload.argv",
                 invocation="argv",
@@ -214,6 +220,60 @@ def _parse_argv(argv: Sequence[str], properties: Mapping[str, Any]) -> dict[str,
             parsed[name] = tokens[index]
         index += 1
     return parsed
+
+
+_INTEGER_TEXT = re.compile(r"[+-]?[0-9]+")
+_NUMBER_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _coerce_argv_values(
+    values: Mapping[str, Any],
+    properties: Mapping[str, Any],
+    *,
+    field: str,
+    allowed_values: Sequence[str],
+) -> dict[str, Any]:
+    """按契约声明把 argv 的 text 归一成标量，再交给值校验。
+
+    argv 的每个 token 都是字符串（命令行只有字节，没有类型），契约却可以声明
+    `integer`/`number`。不归一时这类选项在 argv 通道下无解：模型只能给字符串，
+    字符串必然对不上类型声明。归一**只在 rendered 阶段做**——shape 阶段的值可能是
+    `{{previous_day}}` 这类模板；归一结果**只用于校验**，执行时传给子进程的仍是原始 token。
+    """
+    coerced: dict[str, Any] = {}
+    for name, value in values.items():
+        definition = properties.get(name)
+        declared = definition.get("type") if isinstance(definition, Mapping) else None
+        if isinstance(value, str) and declared in {"integer", "number"}:
+            coerced[name] = _coerce_number(
+                value,
+                declared,
+                field=f"{field}.{name}",
+                allowed_values=allowed_values,
+            )
+        else:
+            coerced[name] = value
+    return coerced
+
+
+def _coerce_number(
+    text: str,
+    declared: str,
+    *,
+    field: str,
+    allowed_values: Sequence[str],
+) -> int | float:
+    pattern = _INTEGER_TEXT if declared == "integer" else _NUMBER_TEXT
+    if pattern.fullmatch(text) is None:
+        raise SkillInvocationError(
+            field=field,
+            reason="INVALID_VALUE",
+            repair="FIX_SKILL_ARGV",
+            invocation="argv",
+            allowed_values=allowed_values,
+            detail={"validator": "type", "expected": declared},
+        )
+    return int(text) if declared == "integer" else float(text)
 
 
 def _check_required(
