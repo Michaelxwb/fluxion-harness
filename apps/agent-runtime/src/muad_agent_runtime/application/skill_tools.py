@@ -97,6 +97,7 @@ from ..metrics import (
     SKILL_EXECUTION_DURATION_SECONDS,
     SKILL_EXECUTION_METRIC,
     SKILL_LOAD_METRIC,
+    SKILL_OUTPUT_PATH_INVALID_METRIC,
     record_latency,
     record_outcome,
 )
@@ -1152,7 +1153,12 @@ class SkillToolSet:
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
         record_latency(SKILL_EXECUTION_DURATION_SECONDS, result.duration_ms / 1000.0, labels)
         if result.output_notice:
-            record_outcome(SANDBOX_OUTPUT_LIMIT_METRIC, result.output_notice, labels)
+            metric = (
+                SKILL_OUTPUT_PATH_INVALID_METRIC
+                if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"
+                else SANDBOX_OUTPUT_LIMIT_METRIC
+            )
+            record_outcome(metric, result.output_notice, labels)
         if result.status is SkillExecutionStatus.TIMED_OUT:
             record_outcome(SANDBOX_TIMEOUT_METRIC, result.status.value, labels)
         # 执行日志只带关联字段与封闭状态；trace/request/tenant/user/agent/run 由 logging-kit

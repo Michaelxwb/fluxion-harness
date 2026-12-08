@@ -531,6 +531,12 @@ codes:
       zh-CN: 脚本输出超过大小限制
       en-US: Script output exceeded the size limit
 
+  SKILL_OUTPUT_PATH_INVALID:
+    http_status: 422
+    messages:
+      zh-CN: 脚本输出路径不安全，已拒绝登记产物
+      en-US: The script output path is unsafe; artifacts were not registered
+
   WORKSPACE_QUOTA_EXCEEDED:
     http_status: 413
     messages:

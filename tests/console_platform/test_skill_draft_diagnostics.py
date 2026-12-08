@@ -368,3 +368,47 @@ async def test_get_and_read_refresh_the_draft_activity_marker(
     marker.unlink()
     await service.read(tenant, owner, agent, draft_id, "")
     assert marker.exists()
+
+
+@pytest.mark.parametrize("component", ["key", "skill-drafts", "agent"])
+async def test_draft_write_rejects_symlinked_path_components(
+    session: AsyncSession, draft_roots: Path, component: str
+) -> None:
+    service, tenant, owner, agent, draft_id = await _create_draft(session)
+    draft = await SkillDraftRepository(session).get(tenant, owner, agent, draft_id)
+    assert draft is not None
+    directory = service._store.draft_dir(draft)
+    outside = draft_roots / f"outside-{component}"
+
+    if component == "key":
+        outside.mkdir()
+        victim = outside / "SKILL.md"
+        shutil.rmtree(directory)
+        directory.symlink_to(outside, target_is_directory=True)
+    elif component == "skill-drafts":
+        victim_dir = outside / draft.key
+        victim_dir.mkdir(parents=True)
+        victim = victim_dir / "SKILL.md"
+        shutil.rmtree(directory.parent)
+        directory.parent.symlink_to(outside, target_is_directory=True)
+    else:
+        victim_dir = outside / "skill-drafts" / draft.key
+        victim_dir.mkdir(parents=True)
+        victim = victim_dir / "SKILL.md"
+        shutil.rmtree(directory.parent.parent)
+        directory.parent.parent.symlink_to(outside, target_is_directory=True)
+    victim.write_text("original", encoding="utf-8")
+
+    with pytest.raises(AppError) as caught:
+        await service.write(
+            tenant,
+            owner,
+            agent,
+            draft_id,
+            path="SKILL.md",
+            content="pwned",
+            expected_revision=1,
+        )
+
+    assert caught.value.code == "DRAFT_PATH_INVALID"
+    assert victim.read_text(encoding="utf-8") == "original"

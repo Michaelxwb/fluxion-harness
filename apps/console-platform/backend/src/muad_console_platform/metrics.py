@@ -46,6 +46,8 @@ EXECUTION_EXPORT_METRIC: Final = "execution_export_total"
 EXECUTION_EXPORT_COUNT_FALLBACK_METRIC: Final = "execution_export_count_fallback_total"
 # 认证缓存同步失效（设计 §管理变更的同步失效协议）：按结局计数，失败必须可见。
 AUTH_CACHE_INVALIDATION_METRIC: Final = "auth_cache_invalidation_total"
+# 草稿路径被 symlink/越界拒绝：攻击尝试或损坏目录必须可见。
+SKILL_DRAFT_PATH_INVALID_METRIC: Final = "skill_draft_path_invalid_total"
 
 #: Console 出站池名（封闭枚举；`batch` 是既有批量测试自建客户端的池）。
 ConsolePool = Literal["control", "model", "batch"]
@@ -120,6 +122,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("reason",),
         "Auth-cache synchronous invalidation outcomes by bounded reason",
+    ),
+    (
+        SKILL_DRAFT_PATH_INVALID_METRIC,
+        COUNTER,
+        (),
+        "Skill draft path rejections for symlink or out-of-root targets",
     ),
 )
 

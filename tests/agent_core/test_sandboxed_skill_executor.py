@@ -223,13 +223,14 @@ async def test_workspace_inside_package_is_rejected(tmp_path: Path) -> None:
 
 
 def test_collect_outputs_registers_relative_path_size_and_checksum(tmp_path: Path) -> None:
-    output = tmp_path / "out"
+    workspace = tmp_path / "workspace"
+    output = workspace / "outputs" / "exec-1"
     (output / "reports").mkdir(parents=True)
     (output / "reports" / "a.txt").write_text("hello", encoding="utf-8")
     (output / "empty").write_bytes(b"")
     (output / "link.txt").symlink_to(output / "reports" / "a.txt")
 
-    files = collect_outputs(output)
+    files = collect_outputs(output, workspace_root=workspace)
 
     by_path = {item.relative_path: item for item in files}
     assert set(by_path) == {"reports/a.txt", "empty"}
@@ -242,11 +243,12 @@ def test_collect_outputs_skips_symlinked_directories(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.txt").write_text("secret", encoding="utf-8")
-    output = tmp_path / "out"
-    output.mkdir()
+    workspace = tmp_path / "workspace"
+    output = workspace / "outputs" / "exec-1"
+    output.mkdir(parents=True)
     (output / "escape").symlink_to(outside)
 
-    files = collect_outputs(output)
+    files = collect_outputs(output, workspace_root=workspace)
 
     assert files == ()
 

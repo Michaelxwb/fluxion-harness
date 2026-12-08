@@ -22,7 +22,7 @@
 
 ## TASK-001: Skill 输出与草稿路径安全
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#4.1-skill-输出目录-symlink-逃逸、#4.2-skill-草稿目录-symlink-写入
 - **Scenarios**: S-01, S-02
@@ -55,11 +55,11 @@ Draft：`SkillDraftStore` 使用 `muad_skill_sdk.path_safety` 的统一根链校
 
 ### Checklist
 
-- [ ] symlink 输出根被拒绝，canary 文件不登记为 artifact。
-- [ ] 子目录/子项 symlink 仍被跳过，正常输出不回归。
-- [ ] `<key>`、`skill-drafts/`、`agent/` 祖先 symlink 写入返回 `DRAFT_PATH_INVALID`，目标文件不变。
-- [ ] 正常草稿读写、导出 zip、restore 不回归。
-- [ ] 新增 `tests/agent_core/test_skill_output_path.py`，覆盖根 symlink、子项 symlink、正常路径。
+- [x] symlink 输出根被拒绝，canary 文件不登记为 artifact。
+- [x] 子目录/子项 symlink 仍被跳过，正常输出不回归。
+- [x] `<key>`、`skill-drafts/`、`agent/` 祖先 symlink 写入返回 `DRAFT_PATH_INVALID`，目标文件不变。
+- [x] 正常草稿读写、导出 zip、restore 不回归。
+- [x] 新增 `tests/agent_core/test_skill_output_path.py`，覆盖根 symlink、子项 symlink、正常路径。
 
 ### Spec Delta
 
@@ -79,11 +79,13 @@ Draft：`SkillDraftStore` 使用 `muad_skill_sdk.path_safety` 的统一根链校
 
 - [2026-12-06] created
 - [2026-12-08] revalidated against 9be595a8：output 侧未实现，draft 仅叶级检查；补充 path_safety 与缺失测试文件
+- [2026-12-08T19:38:15.719Z] started tests=8a88dbe4ad5e
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T19:52:16.892Z PASS commands=1/1 executed=1 deduped=0 elapsed=4671ms tests=8a88dbe4ad5e head=04ffcb6b45e0 dirty=1
+  - skill-path-security PASS exit=0
 ## TASK-002: Internal Channel 服务身份与 token 比较
 
 - **Status**: draft

@@ -41,6 +41,8 @@ DELIVERY_ARTIFACT_GONE_METRIC: Final = "delivery_artifact_gone_total"
 #: Skill 沙箱执行结局：与 Runtime 同口径（source/status），Worker 侧单独目录可见。
 SKILL_EXECUTION_METRIC: Final = "skill_execution_total"
 SANDBOX_OUTPUT_LIMIT_METRIC: Final = "sandbox_output_limit_total"
+#: 输出根链被 symlink/越界拒绝：不登记 artifact，但必须可见。
+SKILL_OUTPUT_PATH_INVALID_METRIC: Final = "skill_output_path_invalid_total"
 SANDBOX_TIMEOUT_METRIC: Final = "sandbox_timeout_total"
 #: 取平台设置快照的失败计数在**调用方**侧（Console 端点不可达时 Console 收不到请求）。
 PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
@@ -217,6 +219,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("source",),
         "Skill executions terminated or rejected by an output limit",
+    ),
+    (
+        SKILL_OUTPUT_PATH_INVALID_METRIC,
+        COUNTER,
+        ("source",),
+        "Skill outputs rejected because the output path chain is unsafe",
     ),
     (
         SANDBOX_TIMEOUT_METRIC,

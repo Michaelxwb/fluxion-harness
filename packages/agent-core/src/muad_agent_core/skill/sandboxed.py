@@ -50,6 +50,7 @@ from .contracts import (
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillOutputLimitError,
+    SkillOutputPathError,
     collect_outputs_async,
 )
 from .executor import attach_platform_report, parse_result
@@ -393,9 +394,20 @@ class SandboxedSkillExecutor:
 
         outputs: tuple[OutputFile, ...] = ()
         try:
-            outputs = await collect_outputs_async(output_dir, request.output_limits)
+            outputs = await collect_outputs_async(
+                output_dir, request.output_limits, workspace_root=workspace
+            )
         except SkillOutputLimitError as exc:
             outputs = exc.partial
+            output_notice = exc.code
+        except SkillOutputPathError as exc:
+            logger.warning(
+                "skill_output_path_invalid workspace=%s output=%s error=%s",
+                workspace,
+                output_dir,
+                type(exc).__name__,
+            )
+            outputs = ()
             output_notice = exc.code
         duration_ms = sandbox_result.duration_ms or int((time.monotonic() - started) * 1000)
         result = SkillExecutionResult(
@@ -425,11 +437,6 @@ class SandboxedSkillExecutor:
             source=source, status=result.status, duration_ms=result.duration_ms,
             exit_code=result.exit_code, output_count=len(result.outputs), output_notice=result.output_notice,
         ))
-
-    async def collect_outputs(
-        self, output_dir: Path | str | None, limits: OutputLimits | None = None
-    ) -> tuple[OutputFile, ...]:
-        return await collect_outputs_async(output_dir, limits or self._output_limits)
 
     def _require_runner(self) -> SandboxRunner:
         if self._runner is None:

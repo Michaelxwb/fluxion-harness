@@ -43,6 +43,8 @@ SKILL_EXECUTION_METRIC: Final = "skill_execution_total"
 SKILL_EXECUTION_DURATION_SECONDS: Final = "skill_execution_duration_seconds"
 #: stdout 洪泛被终止、或 SKILL_OUTPUT_DIR 超限被拒绝/截断：两种输出边界都要可见。
 SANDBOX_OUTPUT_LIMIT_METRIC: Final = "sandbox_output_limit_total"
+#: 输出根链被 symlink/越界拒绝：不登记 artifact，但必须可见。
+SKILL_OUTPUT_PATH_INVALID_METRIC: Final = "skill_output_path_invalid_total"
 SANDBOX_TIMEOUT_METRIC: Final = "sandbox_timeout_total"
 #: workspace 配额拒绝：与 Worker 目录同名，按进程各自暴露；无 label（拒绝即唯一维度）。
 WORKSPACE_QUOTA_REJECTED_METRIC: Final = "workspace_quota_rejected_total"
@@ -358,6 +360,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("source",),
         "Skill executions terminated or rejected by an output limit",
+    ),
+    (
+        SKILL_OUTPUT_PATH_INVALID_METRIC,
+        COUNTER,
+        ("source",),
+        "Skill outputs rejected because the output path chain is unsafe",
     ),
     (
         SANDBOX_TIMEOUT_METRIC,
