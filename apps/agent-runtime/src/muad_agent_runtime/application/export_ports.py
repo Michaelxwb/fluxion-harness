@@ -21,6 +21,7 @@ from muad_agent_core.skill.draft_shell import (
 )
 from muad_agent_core.tools import ArtifactRef
 from muad_agent_tools.ports import (
+    ConsoleExportResult,
     DeliveryReceipt,
     DraftArchive,
     PackageArchive,
@@ -30,6 +31,7 @@ from muad_agent_tools.ports import (
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import ResolvedSkill, RunStatus
 
+from ..infrastructure.console_client import ConsoleExecutionExportClient
 from ..infrastructure.db import SessionFactoryProvider
 from ..infrastructure.models.runtime import Artifact, RunRecord
 from .attachments.output_service import OutputArtifactWriter, OutputKind
@@ -86,6 +88,45 @@ class RuntimeArtifactWritePort:
     async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
         return await self._writer.find_registered(
             relative_path=relative_path, checksum=checksum
+        )
+
+
+class RuntimeConsoleExportPort:
+    def __init__(self, client: ConsoleExecutionExportClient) -> None:
+        self._client = client
+
+    async def export_run(
+        self,
+        *,
+        tenant_id: str,
+        run_id: uuid.UUID,
+        store_format: str,
+        locale: str,
+        trace_id: str = "",
+    ) -> ConsoleExportResult:
+        return await self._client.export_run(
+            tenant_id=tenant_id,
+            run_id=run_id,
+            store_format=store_format,
+            locale=locale,
+            trace_id=trace_id,
+        )
+
+    async def export_task(
+        self,
+        *,
+        tenant_id: str,
+        task_id: uuid.UUID,
+        store_format: str,
+        locale: str,
+        trace_id: str = "",
+    ) -> ConsoleExportResult:
+        return await self._client.export_task(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            store_format=store_format,
+            locale=locale,
+            trace_id=trace_id,
         )
 
 
@@ -201,6 +242,7 @@ class RuntimeDraftPort:
 
 __all__ = [
     "RuntimeArtifactWritePort",
+    "RuntimeConsoleExportPort",
     "RuntimeDeliveryPort",
     "RuntimeDraftPort",
     "RuntimeExecutionLookupPort",

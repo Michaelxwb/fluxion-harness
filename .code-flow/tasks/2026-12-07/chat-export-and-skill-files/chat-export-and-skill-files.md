@@ -117,7 +117,7 @@
   - delivery-receipt PASS exit=0
 ## TASK-003: Console 内部执行导出端点与 Runtime 客户端
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: `.code-flow/tasks/2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.backend.design.md#4.1 Console 内部端点`, `#4.2 Runtime 客户端`
 - **Scenarios**: E-04, B-01
@@ -146,12 +146,12 @@
 
 ### Checklist
 
-- [ ] Console 两个内部端点：服务身份、HeaderTenantId、无 AdminAccount、复用 `ExecutionExportService`
-- [ ] `execution_export_response` 增加 `X-Export-Filename`，公开端点保持兼容
-- [ ] 非法格式/跨租户/不存在按现有错误处理
-- [ ] Runtime `ConsoleExecutionExportClient` 读取 bytes、Content-Type、X-Export-*，带服务身份/tenant/locale/trace
-- [ ] `ConsoleExportPort` adapter 只做委托，不新增 I/O
-- [ ] 测试覆盖鉴权、跨租户、zip/json、headers、客户端错误映射
+- [x] Console 两个内部端点：服务身份、HeaderTenantId、无 AdminAccount、复用 `ExecutionExportService`
+- [x] `execution_export_response` 增加 `X-Export-Filename`，公开端点保持兼容
+- [x] 非法格式/跨租户/不存在按现有错误处理
+- [x] Runtime `ConsoleExecutionExportClient` 读取 bytes、Content-Type、X-Export-*，带服务身份/tenant/locale/trace
+- [x] `ConsoleExportPort` adapter 只做委托，不新增 I/O
+- [x] 测试覆盖鉴权、跨租户、zip/json、headers、客户端错误映射
 
 ### Spec Delta
 
@@ -162,11 +162,17 @@
 ### Log
 
 - [2026-12-08] created
+- [2026-12-08T02:53:02.047Z] started tests=bf205f8379bc
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-08T02:56:20.285Z FAIL commands=0/1 executed=1 deduped=0 elapsed=6201ms tests=bf205f8379bc head=7234fa198ebb dirty=1
+  - internal-export-api FAIL exit=1
+- 2026-12-08T02:56:45.055Z FAIL commands=0/1 executed=1 deduped=0 elapsed=7187ms tests=bf205f8379bc head=7234fa198ebb dirty=1
+  - internal-export-api FAIL exit=1
+- 2026-12-08T02:57:23.709Z PASS commands=1/1 executed=1 deduped=0 elapsed=6671ms tests=bf205f8379bc head=7234fa198ebb dirty=1
+  - internal-export-api PASS exit=0
 ## TASK-004: execution-export Skill 与 export_execution_record
 
 - **Status**: draft

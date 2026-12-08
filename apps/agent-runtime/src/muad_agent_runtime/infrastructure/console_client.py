@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+from muad_agent_tools.ports import ConsoleExportResult
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
@@ -19,7 +20,10 @@ RESOLVE_DEFINITION_PATH = "/internal/runtime/resolve-definition"
 ADMISSION_MATERIALS_PATH = "/internal/runtime/admission-materials"
 RESOLVE_MODEL_PATH = "/internal/runtime/resolve-model"
 RESOLVE_CREDENTIALS_PATH = "/internal/runtime/resolve-credentials"
+RUN_EXPORT_PATH = "/internal/runtime/runs/{run_id}/export"
+TASK_EXPORT_PATH = "/internal/runtime/tasks/{task_id}/export"
 RESOLVE_TIMEOUT_SEC = 5.0
+EXPORT_TIMEOUT_SEC = 60.0
 
 
 def error_code_from_payload(payload: Any) -> str:
@@ -219,6 +223,104 @@ class ConsoleCredentialsClient:
         if not isinstance(data, dict):
             raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
         return data
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+
+class ConsoleExecutionExportClient:
+    """Runtime → Console internal execution export (binary, service identity)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        service_token: str | None = None,
+        timeout_sec: float = EXPORT_TIMEOUT_SEC,
+        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._service_token = service_token
+        self._base_url = base_url.rstrip("/")
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=base_url, timeout=timeout_sec, transport=transport
+        )
+
+    async def export_run(
+        self,
+        *,
+        tenant_id: str,
+        run_id: UUID,
+        store_format: str,
+        locale: str,
+        trace_id: str = "",
+    ) -> ConsoleExportResult:
+        return await self._export(
+            RUN_EXPORT_PATH.format(run_id=run_id),
+            tenant_id=tenant_id,
+            store_format=store_format,
+            locale=locale,
+            trace_id=trace_id,
+        )
+
+    async def export_task(
+        self,
+        *,
+        tenant_id: str,
+        task_id: UUID,
+        store_format: str,
+        locale: str,
+        trace_id: str = "",
+    ) -> ConsoleExportResult:
+        return await self._export(
+            TASK_EXPORT_PATH.format(task_id=task_id),
+            tenant_id=tenant_id,
+            store_format=store_format,
+            locale=locale,
+            trace_id=trace_id,
+        )
+
+    async def _export(
+        self,
+        path: str,
+        *,
+        tenant_id: str,
+        store_format: str,
+        locale: str,
+        trace_id: str,
+    ) -> ConsoleExportResult:
+        headers = {
+            "X-Tenant-Id": tenant_id,
+            "X-Locale": locale,
+        }
+        if self._service_token:
+            headers["X-Internal-Service"] = self._service_token
+        if trace_id:
+            headers["X-Trace-Id"] = trace_id
+        response = await self._client.get(
+            f"{self._base_url}{path}",
+            params={"format": store_format},
+            headers=headers,
+        )
+        if response.status_code >= 400:
+            raise AppError(error_code_from_payload(ConsoleResolveClient._decode(response)))
+        filename = response.headers.get("X-Export-Filename", "")
+        if not filename:
+            raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
+        try:
+            event_count = int(response.headers.get("X-Export-Event-Count", "0"))
+        except ValueError as exc:
+            raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR)) from exc
+        return ConsoleExportResult(
+            content=response.content,
+            media_type=response.headers.get("Content-Type", "application/octet-stream").split(";", 1)[0],
+            filename=filename,
+            truncated=response.headers.get("X-Export-Truncated", "false") == "true",
+            complete=response.headers.get("X-Export-Complete", "false") == "true",
+            event_count=event_count,
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
