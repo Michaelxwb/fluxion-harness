@@ -1,7 +1,7 @@
 ---
 {
   "description": "Skill 产物、缓存与子进程",
-  "next_rule": 12
+  "next_rule": 14
 }
 ---
 
@@ -32,6 +32,10 @@
 - [RULE-010] read_attachment/view_image 由共享工具实现；文本/图片读取按 tenant + task execution 限定；跨 Task/租户 404；非文本明确不支持；不得用租户级引用端点替代 owner scope。
 
 - [RULE-011] 生效版本在导入或审批时验证调用契约。存量版本发版前重验并记录版本校验结果，目录和执行材料只读取通过验证的版本，修复时按不可变制品流程导入新版本。
+
+- [RULE-012] Skill 过程状态、缓存、原始响应和临时文件不得写入 SKILL_OUTPUT_DIR；输出目录只放本次交付物。导出 Skill 包必须读取原始 artifact/草稿 archive 字节，禁止经文本读取或模型转写。
+
+- [RULE-013] 租户级执行导出能力只对正式 ADMIN Skill、当前 Agent 绑定及显式用户 grant 同时生效的冻结执行开放。系统级或全员可用的 Skill 可见性不得授予该能力。
 
 ## Conventions
 
@@ -110,3 +114,7 @@
 - {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-004#DELTA-002","op":"update","rule":"RULE-005","payload_sha256":"f198b2ccd21cb497260fe1dad81735dc9b4a365aaf42d4ef0bae889051414f40","at":"2026-12-05T13:09:14.715Z"}
 
 - {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-010#DELTA-003","op":"add","rule":"RULE-011","payload_sha256":"6fcd89538dce68824912de5a66746796d3e57fd27a5ad899b3dda86cc43e9664","at":"2026-12-05T13:09:14.716Z"}
+
+- {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-006#DELTA-001","op":"add","rule":"RULE-012","payload_sha256":"2d72862c47ce223603834303313ea3ccbb01902a99d2cce77e051ae7ceabca3a","at":"2026-12-08T13:14:28.201Z"}
+
+- {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#execution-export-identity","op":"add","rule":"RULE-013","payload_sha256":"5e8b12ea1c0fbae5c520384e6e334987778dda230cc83ed74d2d3e44d049da13","at":"2026-12-08T13:14:28.201Z"}

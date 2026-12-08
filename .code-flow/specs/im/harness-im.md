@@ -1,7 +1,7 @@
 ---
 {
   "description": "IM 网关、通道与 WebChat",
-  "next_rule": 21
+  "next_rule": 22
 }
 ---
 
@@ -50,6 +50,8 @@
 - [RULE-019] 已完成助手消息以通用公共事件交付：题干/预览等已完成的 `ASSISTANT_MESSAGE` 通过 `message.completed` 事件投影给 Web surface，payload 与历史消息同形（`role=ASSISTANT`、`text`、`run_id`、`seq`、`attachments`、`created_at`），客户端按 `(run_id, seq)` 去重；不得为人工提问/确认新增专有事件类型，也不得用 `message.delta`/`message.snapshot` 承载完整题干。Push surface 的正文仍由持久投递泵按 canonical 事件唯一发送，流渲染器不因该事件重复发送。
 
 - [RULE-020] 人工提问是普通对话：`ask_user` 的题干作为普通助手消息（`message.completed`）展示，选项只是建议，等待状态只由 `run.stage=WAITING_INPUT` 表达；用户回答走普通发消息接口，任何非空文本（含“先去开会、等会儿再选”这类暂缓作答）都作为答案交给模型结合题干解释，不得因“不是合法选项”拒绝。暂缓或拒绝现在作答时，模型简短确认并结束本轮，不重复追问、不要求用户发送 `/stop`；只有空文本、已过期/已关闭与记忆确认动词不合法才显式拒绝；客户端不得被要求解析确认卡或调用 Run resume 专有接口来答题。
+
+- [RULE-021] 仅直传文件由受信产物或交付事实声明，随出站命令传给渠道。渠道无法直传时在发送前失败、保留产物，以类型化失败回应。交付指纹只计入实际约束，省略与默认等价的字段。
 
 ## Conventions
 
@@ -160,3 +162,5 @@
 - {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-001#DELTA-001","op":"add","rule":"RULE-019","payload_sha256":"5efb9e3b8d65c4feb2b8f0ba591831461b64a29e8e5564403b506aad581cd380","at":"2026-12-06T05:54:12.482Z"}
 
 - {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-002#DELTA-001","op":"add","rule":"RULE-020","payload_sha256":"a96e380c0b06f6f53714611a5d3fce5de2589b857a64da55a6cbb1785be44b21","at":"2026-12-06T05:54:12.483Z"}
+
+- {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#file-only-artifact-delivery","op":"add","rule":"RULE-021","payload_sha256":"7487db35133646113261c5ea7015b110a9969579bf93802bf8f35654975ebec3","at":"2026-12-08T13:14:28.202Z"}

@@ -1,7 +1,7 @@
 ---
 {
   "description": "API 封套、错误码与幂等",
-  "next_rule": 7
+  "next_rule": 8
 }
 ---
 
@@ -23,6 +23,8 @@
 - [RULE-005] Authoring 必须按 Skill invocation_contract 生成 SKILL_PLAN 并选择 argv/stdin 通道；缺必填业务值只向用户提一个业务问题，禁止静默降级为 AGENT_TURN；技术参数错误必须作为结构化字段错误返回给 agent。
 
 - [RULE-006] Operation owner 恢复视图按 tenant + execution + call_id 返回冻结 arguments/input_hash/status/task_id；只对受信内部调用方开放；缺失/越权 404；用于幂等补齐执行载体。
+
+- [RULE-007] 二进制执行导出必须先完成最终裁剪，并由同一份最终报告生成 summary、CSV 与响应头；事件预算和所请求格式的成品字节预算以导出设置为准。精确总量不可得时显式标未知，已观察到的遗漏只能作为下界。执行未终结或包被截断时标记不完整。
 
 ## Conventions
 
@@ -220,3 +222,5 @@ if len(password) < policy.min_password_length:
 - {"source":"2026-11-20/scheduled-skill-invocation/scheduled-skill-invocation.md#TASK-006#DELTA-006","op":"add","rule":"RULE-005","payload_sha256":"acc7708c02737f260b09d8b9ea3a57422cee78f00e55935845eabe9125fa8a6c","at":"2026-11-20T13:18:06.407Z"}
 
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-004#DELTA-001","op":"add","rule":"RULE-006","payload_sha256":"e3df33851fea6eed5d4f5fef3ee82fb4d1977d1014b23b1ba6777598f4affcf5","at":"2026-11-28T01:04:28.947Z"}
+
+- {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#binary-export-finalization","op":"add","rule":"RULE-007","payload_sha256":"13173b291506004a70634c1ae2eb7f32cbd4dcaf08a73e82663873d586affe65","at":"2026-12-08T13:14:28.201Z"}
