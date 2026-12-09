@@ -31,7 +31,7 @@ from ..infrastructure.models.runtime import (
     UserMemory,
 )
 from .activity_messages import activity_messages
-from .async_tools.continuation_service import ExecutionIdentity, lock_execution
+from .async_tools.continuation_service import ExecutionIdentity, ensure_execution, lock_execution
 from .memory_identity import memory_key as build_memory_key
 from .run_cancellation import finalize_cancelled_run
 
@@ -46,6 +46,9 @@ async def locked_confirmation_execution(
 ) -> tuple[RunRecord, RunContinuation | None, datetime, bool]:
     now = await database_now(session)
     run, saved = await lock_execution(session, identity, now)
+    # 行锁等待可能跨过租约/期限边界：锁后用新的 statement_timestamp 再 fence 一次。
+    now = await database_now(session)
+    ensure_execution(run, identity, now)
     if run.cancel_requested:
         await finalize_cancelled_run(session, run, now, expected_status=run.status)
         return run, saved, now, True

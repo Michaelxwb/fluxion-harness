@@ -1243,3 +1243,59 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - 2026-12-09T11:11:07.955Z PASS commands=2/2 executed=2 deduped=0 elapsed=43684ms tests=dcbe68dc2c4d head=e91d564ea4c2 dirty=1 tests-changed
   - review-p1-skill-pagination PASS exit=0
   - review-p1-scheduler-drain PASS exit=0
+
+## TASK-021: Review P2（草稿沙箱限制、内存确认取消、资源搜索上限、锁后时钟）
+
+- **Status**: done
+- **Depends**: TASK-020
+- **Source**: 2026-12-09 review follow-up
+- **Scenarios**: S-11, S-15, S-06
+- **Spec-Refs**: artifact/harness-skill, snapshot/harness-snapshot, time/harness-time
+- **Paths**: packages/agent-core/src/muad_agent_core/skill/draft_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_confirmation.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_proposals.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, tests/agent_runtime/test_draft_tools.py, tests/agent_runtime/test_memory_redesign_confirmation.py, tests/agent_runtime/test_skill_tools.py, tests/agent_worker/test_agentic_skill_argv.py, tests/agent_runtime/test_cancellation.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_tool_result_materialization.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "review-p2-correctness",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_draft_shell_limits.py", "tests/agent_runtime/test_draft_tools.py", "tests/agent_runtime/test_memory_redesign_confirmation.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_worker/test_agentic_skill_argv.py", "tests/agent_runtime/test_cancellation.py", "tests/agent_runtime/test_capacity_webchat_clock_lease.py", "tests/agent_runtime/test_tool_result_materialization.py"],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+- `DraftShellRunner` 改收完整 `SandboxLimits`，Runtime 草稿入口用 `sandbox_limits_from_settings` 装配，`SANDBOX_MAX_PROCESSES` 对草稿生效。
+- `MemoryConfirmationService.propose` 在 `locked_confirmation_execution` 返回 `cancelled=True` 时终止本次记忆写入并释放 suspend slot，不再保存记忆或生成确认。
+- Runtime `search_skill_resource` 的 `context_lines` 增加 `MAX_CONTEXT_LINES` 上限并返回 `COMMON_VALIDATION_ERROR`；Worker `read_skill_resource` 的 `limit_lines` 增加 `MAX_RESOURCE_PAGE_LINES` 上限，schema 同步 `maximum`。
+- `locked_confirmation_execution`、`try_wait`、`materialization._commit` 在行锁后重新取 `statement_timestamp` 做二次 fence；锁等待跨过租约/期限时拒绝过期执行。代价是每条锁路径一次轻量 PG 查询，不在 delta/token 热路径。
+
+### Checklist
+
+- [x] 草稿 shell 使用同一 `SandboxLimits`（含 `max_processes`），配置覆盖生效。
+- [x] 已取消 Run 的 `propose` 不保存记忆、不生成确认、不占 slot。
+- [x] Runtime/Worker 资源读取上限与 schema 一致；超限返回明确参数错误。
+- [x] 锁后二次 fence 生效；现有取消/租约/materialization 回归通过。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09T11:22:27.731Z] started tests=1f203b0b52b0
+
+### Verification
+
+- 尚未执行
+- 2026-12-09T11:33:26.564Z PASS commands=1/1 executed=1 deduped=0 elapsed=69766ms tests=13be056f637c head=242fa3bf0d6d dirty=1 tests-changed
+  - review-p2-correctness PASS exit=0

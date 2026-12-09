@@ -53,7 +53,7 @@ from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill
 from muad_contracts.platform_settings import ToolResultSettings
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
-from muad_skill_sdk.skill_resources import RESOURCE_PAGE_LINES
+from muad_skill_sdk.skill_resources import MAX_CONTEXT_LINES, RESOURCE_PAGE_LINES
 
 #: 外置阈值只从 schema 取（TASK-011 收敛：源码里不再有第二套默认常量）。
 TOOL_RESULT_ARTIFACT_BYTES = ToolResultSettings().persist_threshold_bytes
@@ -407,6 +407,23 @@ async def test_search_skill_resource_returns_literal_hits(skill_env: SkillEnv) -
     assert payload["hits"][0]["line"] == 1
     assert payload["hits"][0]["text"] == "guide body"
     assert payload["truncated"] is False
+
+
+async def test_search_skill_resource_rejects_context_lines_over_max(
+    skill_env: SkillEnv,
+) -> None:
+    payload = await _call(
+        skill_env.registry,
+        SEARCH_SKILL_RESOURCE_TOOL,
+        {
+            "skill_key": SKILL_KEY,
+            "path": "references/guide.md",
+            "query": "guide",
+            "context_lines": MAX_CONTEXT_LINES + 1,
+        },
+    )
+
+    assert _error_code(payload) == "COMMON_VALIDATION_ERROR"
 
 
 async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:

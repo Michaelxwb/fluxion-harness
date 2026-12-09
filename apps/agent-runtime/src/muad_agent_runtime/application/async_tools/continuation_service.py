@@ -287,6 +287,9 @@ async def try_wait(
     async with factory() as session, session.begin():
         instant = now if now is not None else await database_now(session)
         run, saved = await lock_execution(session, identity, instant)
+        # 行锁后二次 fence：锁等待跨过租约/期限时拒绝已过期执行。
+        instant = now if now is not None else await database_now(session)
+        ensure_execution(run, identity, instant)
         if run.cancel_requested:
             await finalize_cancelled_run(session, run, instant, expected_status=run.status)
             return WaitDecision.FINISH

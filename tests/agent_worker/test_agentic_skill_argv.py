@@ -22,6 +22,7 @@ from muad_contracts import (
     TaskToolOperationRecoveryView,
     TaskToolOperationView,
 )
+from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES
 
 from agent_worker.conftest import TenantContext
 from agent_worker.test_scheduled_v2_agentic_adapter import (
@@ -99,6 +100,39 @@ async def test_skill_tool_schema_separates_input_from_argv(tenant: TenantContext
     assert runner.calls == [
         (STAGING_TOOL, {"q": "本周"}, ("--date", "2026-03-07"), "call-1")
     ]
+
+
+class _ReadSkills:
+    async def load_skill(self, key: str) -> str:
+        return "{}"
+
+    async def read_skill_resource(self, *args: Any, **kwargs: Any) -> str:
+        raise AssertionError("over-limit read must not reach the skill")
+
+    async def search_skills(self, query: str) -> str:
+        return "{}"
+
+
+async def test_read_skill_resource_rejects_limit_over_max(tenant: TenantContext) -> None:
+    snapshot = agentic_snapshot()
+    task = await insert_task(tenant, snapshot)
+    frozen = load_frozen_execution(task)
+    definition = build_registry(frozen, mcp=None, skills=_ReadSkills()).registry.get(
+        "read_skill_resource"
+    )
+    assert definition is not None and definition.handler is not None
+
+    with pytest.raises(ToolError) as excinfo:
+        await definition.handler(
+            {
+                "skill_key": "deliver",
+                "path": "references/guide.md",
+                "limit_lines": MAX_RESOURCE_PAGE_LINES + 1,
+            },
+            call=ToolCall(call_id="call-read", name=definition.name),
+        )
+
+    assert excinfo.value.code == "COMMON_VALIDATION_ERROR"
 
 
 async def test_invalid_argv_or_input_never_reaches_the_skill(tenant: TenantContext) -> None:

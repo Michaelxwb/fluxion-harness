@@ -91,6 +91,7 @@ from muad_skill_sdk.skill_package import (
 from muad_skill_sdk.skill_resources import (
     DEFAULT_CONTEXT_LINES,
     DEFAULT_SEARCH_HITS,
+    MAX_CONTEXT_LINES,
     MAX_INLINE_SKILL_BYTES,
     MAX_RESOURCE_PAGE_LINES,
     MAX_SEARCH_HITS,
@@ -594,9 +595,10 @@ class SkillToolSet:
             raise SkillToolError(
                 "COMMON_VALIDATION_ERROR", f"max_hits must be in 1..{MAX_SEARCH_HITS}."
             )
-        if type(context_lines) is not int or context_lines < 0:
+        if type(context_lines) is not int or not 0 <= context_lines <= MAX_CONTEXT_LINES:
             raise SkillToolError(
-                "COMMON_VALIDATION_ERROR", "context_lines must be a non-negative integer."
+                "COMMON_VALIDATION_ERROR",
+                f"context_lines must be in 0..{MAX_CONTEXT_LINES}.",
             )
         package = await self._package(skill)
         target = _resolve_resource(package.root, relative)
@@ -943,7 +945,11 @@ class SkillToolSet:
                             "minimum": 1,
                             "maximum": MAX_SEARCH_HITS,
                         },
-                        "context_lines": {"type": "integer", "minimum": 0},
+                        "context_lines": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": MAX_CONTEXT_LINES,
+                        },
                     },
                     ("skill_key", "path", "query"),
                 ),

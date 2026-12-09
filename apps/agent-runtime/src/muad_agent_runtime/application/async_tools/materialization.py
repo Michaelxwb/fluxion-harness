@@ -186,6 +186,9 @@ async def _commit(
     async with factory() as session, session.begin():
         now = await database_now(session)
         run, _ = await lock_execution(session, identity, now)
+        # 行锁后二次 fence：锁等待跨过租约/期限时拒绝已过期执行。
+        now = await database_now(session)
+        ensure_execution(run, identity, now)
         ops = {
             row.id: row
             for row in await session.scalars(

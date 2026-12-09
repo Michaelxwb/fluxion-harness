@@ -283,6 +283,78 @@ async def test_b15_cancelled_run_does_not_write_waiting_confirmation(
     assert not any(event.stream_type == "run.stage" for event in events)
 
 
+async def test_b15_cancelled_before_propose_does_not_write_memory(async_tool_database):
+    from muad_agent_runtime.application.memory_confirmation import MemoryConfirmationService
+
+    from tests.agent_runtime.memory_confirmation_support import candidate, source
+
+    class _Slot:
+        def __init__(self) -> None:
+            self.claimed: list[str] = []
+            self.released: list[str] = []
+
+        async def claim(self, kind: str) -> None:
+            self.claimed.append(kind)
+
+        async def release(self, kind: str) -> None:
+            self.released.append(kind)
+
+    factory, run, identity, submission = await source(async_tool_database)
+    async with factory.begin() as session:
+        row = await session.get(RunRecord, run.id)
+        row.cancel_requested = True
+    slot = _Slot()
+    memory = MemoryConfirmationService(
+        factory, identity, submission_id=submission, suspension_slot=slot  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(AppError) as excinfo:
+        await memory.propose(candidate(), call_id="cancel-before-propose")
+
+    assert str(excinfo.value.code) == str(ErrorCode.TASK_OPERATION_CANCELLED)
+    assert slot.claimed == ["memory_confirmation"]
+    assert slot.released == ["memory_confirmation"]
+    async with factory() as session:
+        current = await session.get(RunRecord, run.id)
+        memories = list(
+            await session.scalars(
+                sa.select(UserMemory).where(UserMemory.tenant_id == run.tenant_id)
+            )
+        )
+        interrupts = list(
+            await session.scalars(sa.select(RunInterrupt).where(RunInterrupt.run_id == run.id))
+        )
+    assert current.status == "CANCELLED"
+    assert memories == []
+    assert interrupts == []
+
+
+async def test_locked_confirmation_execution_rechecks_clock_after_lock(
+    async_tool_database, monkeypatch
+):
+    from muad_agent_runtime.application import memory_proposals
+    from muad_agent_runtime.application.async_tools.continuation_service import (
+        ExecutionLeaseLost,
+    )
+
+    from tests.agent_runtime.memory_confirmation_support import source
+
+    factory, run, identity, submission = await source(async_tool_database)
+    now = datetime.now(UTC)
+    async with factory.begin() as session:
+        row = await session.get(RunRecord, run.id)
+        row.lease_until = now + timedelta(seconds=1)
+    times = iter([now, now + timedelta(seconds=2)])
+
+    async def fake_now(session):
+        return next(times)
+
+    monkeypatch.setattr(memory_proposals, "database_now", fake_now)
+    async with factory() as session, session.begin():
+        with pytest.raises(ExecutionLeaseLost):
+            await memory_proposals.locked_confirmation_execution(session, identity)
+
+
 async def test_b15_runtime_only_exact_real_memory_command_can_authorize_candidate_without_prompt(
     async_tool_database,
 ):

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from muad_agent_core.sandbox import SandboxRunner, build_sandbox_runner_from_settings
+from muad_agent_core.sandbox import (
+    SandboxRunner,
+    build_sandbox_runner_from_settings,
+    sandbox_limits_from_settings,
+)
 from muad_agent_core.skill.draft_shell import DraftShellRequest, DraftShellRunner
 from muad_agent_tools.ports import SkillCatalogPort
 from muad_common import SharedSettings, process_settings
@@ -63,7 +67,7 @@ def build_draft_shell_runner(
         max_total_bytes=resolved.skill_draft_quota_mib * 1024 * 1024,
         max_files=resolved.skill_draft_file_limit,
         output_limit_bytes=resolved.sandbox_output_limit_bytes,
-        tmpfs_bytes=resolved.sandbox_tmpfs_bytes,
+        sandbox_limits=sandbox_limits_from_settings(resolved),
         platform_context_factory=platform_context,
     )
 
