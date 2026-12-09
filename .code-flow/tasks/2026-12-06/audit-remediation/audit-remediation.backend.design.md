@@ -551,6 +551,7 @@
 - 逐行扫描，命中收集；不整包读入内存。
 - 返回 `matches: [{line, text}]`、`truncated`、`total_lines`。
 - 工具描述明确：先 `load_skill` 看 `resources`，不确定用 `search_skill_resource`，再按 `offset_line` 读页。
+- 该工具属于 Runtime 交互工具集；Worker 的 `agentic_skills` 只提供 `load_skill` / `read_skill_resource` 分页，不注册资源搜索。定时任务如确需资源检索，另立需求。
 
 ### 6.6 `SKILL.md` 上限与历史兼容
 
@@ -570,7 +571,7 @@
 - 超大 `SKILL.md`：新导入拒绝；历史只返回前缀 + `truncated=true`。
 - 二进制 asset 不被当文本读。
 - 索引条目/预览超限时 `resource_index_truncated=true`。
-- Worker `agentic_skills` 与 Runtime 同一套行为；新增 `tests/agent_core/test_skill_context_window.py`。
+- Worker `agentic_skills` 与 Runtime 共用 `skill_resources` 的分页/上限行为；`search_skill_resource` 是 Runtime 工具能力，Worker 不提供资源搜索；新增 `tests/agent_core/test_skill_context_window.py`。
 
 ### 6.9 性能
 

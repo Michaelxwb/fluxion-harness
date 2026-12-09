@@ -641,7 +641,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - [x] 小 Skill 的 `load_skill`/`read_skill_resource` 行为与现在一致（多 `resources` 字段）。
 - [x] 超大 `SKILL.md` 新导入拒绝；历史不 OOM。
 - [x] 二进制 asset 不被当文本读；索引有界，`resource_index_truncated` 可见。
-- [x] Runtime 与 Worker 行为一致；新增 `tests/agent_core/test_skill_context_window.py`。
+- [x] Runtime 与 Worker 共用 `muad_skill_sdk` 的上限与 `read_skill_resource` 行分页；`search_skill_resource` 仅 Runtime 交互入口提供（Worker 不提供资源搜索）；新增 `tests/agent_core/test_skill_context_window.py`。
 
 ### Spec Delta
 
@@ -662,6 +662,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - [2026-12-06] created
 - [2026-12-08] revalidated：Runtime 已有 32 KiB inline + 256 KiB 字节分页 + 二进制拒绝；但 `SkillPackage.load` 整份读，无索引/行分页/搜索/导入上限；Worker 无界；测试文件不存在
 - [2026-12-08T20:58:15.392Z] started tests=073d36a8ff5e
+- [2026-12-09] review 对齐：Worker 不提供 `search_skill_resource`；checklist 收窄为共享上限与 `read_skill_resource` 行分页，设计 §6.5/§6.8 同步。
 
 ### Verification
 
