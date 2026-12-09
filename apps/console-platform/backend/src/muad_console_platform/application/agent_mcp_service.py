@@ -85,6 +85,23 @@ class AgentMcpService:
         rows, total = await self._bindings.list_for_agent(tenant_id, agent_id, page, page_size)
         return [binding_item(binding, server) for binding, server in rows], total
 
+    async def list_available_for_agent(
+        self,
+        tenant_id: str,
+        agent_id: uuid.UUID,
+        keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        await self._require_agent(tenant_id, agent_id)
+        rows, total = await self._bindings.list_available_for_agent(
+            tenant_id, agent_id, keyword, page, page_size
+        )
+        return [
+            {"mcp_id": str(server.id), "key": server.key, "name": server.name}
+            for server in rows
+        ], total
+
     async def bind(
         self, tenant_id: str, agent_id: uuid.UUID, mcp_id: uuid.UUID, actor: AuditActor
     ) -> dict[str, Any]:

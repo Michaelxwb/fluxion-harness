@@ -44,11 +44,51 @@ class AgentMcpBindingRepository:
             select(AgentMcpBinding, McpServer)
             .join(McpServer, McpServer.id == AgentMcpBinding.mcp_server_id)
             .where(*conditions)
-            .order_by(AgentMcpBinding.create_time)
+            .order_by(AgentMcpBinding.create_time, AgentMcpBinding.id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
         return [(binding, server) for binding, server in result.all()], int(total or 0)
+
+    async def list_available_for_agent(
+        self,
+        tenant_id: str,
+        agent_id: uuid.UUID,
+        keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[McpServer], int]:
+        """Agent 可绑定但尚未绑定的 MCP：排除 active binding。"""
+        bound = (
+            select(AgentMcpBinding.id)
+            .where(
+                AgentMcpBinding.agent_id == agent_id,
+                AgentMcpBinding.mcp_server_id == McpServer.id,
+                AgentMcpBinding.is_deleted.is_(False),
+            )
+            .exists()
+        )
+        conditions = [
+            McpServer.tenant_id == tenant_id,
+            McpServer.is_deleted.is_(False),
+            ~bound,
+        ]
+        if keyword:
+            pattern = f"%{keyword}%"
+            conditions.append(
+                McpServer.key.ilike(pattern) | McpServer.name.ilike(pattern)
+            )
+        total = await self._session.scalar(
+            select(func.count()).select_from(McpServer).where(*conditions)
+        )
+        rows = await self._session.scalars(
+            select(McpServer)
+            .where(*conditions)
+            .order_by(McpServer.create_time.desc(), McpServer.id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        return list(rows), int(total or 0)
 
     async def count_active(self, tenant_id: str) -> int:
         total = await self._session.scalar(

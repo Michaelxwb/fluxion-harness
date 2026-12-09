@@ -165,6 +165,25 @@ async def list_agent_skills(
     )
 
 
+@router.get("/{agent_id}/available-skills")
+async def list_available_skills(
+    agent_id: uuid.UUID,
+    request: Request,
+    tenant_id: TenantId,
+    session: Session,
+    keyword: str | None = Query(default=None, max_length=128),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=15, ge=1, le=100),
+) -> ApiResponse[Any]:
+    items, total = await SkillService(session).list_available_for_agent(
+        tenant_id, agent_id, keyword, page, page_size
+    )
+    return ok(
+        request.app.state.message_catalog,
+        paginate(items=items, page=page, page_size=page_size, total=total),
+    )
+
+
 @router.post("/{agent_id}/skills/{skill_id}")
 async def bind_agent_skill(
     agent_id: uuid.UUID,
@@ -214,6 +233,25 @@ async def list_agent_mcp_servers(
 ) -> ApiResponse[Any]:
     items, total = await AgentMcpService(session).list_bindings(
         tenant_id, agent_id, page, page_size
+    )
+    return ok(
+        request.app.state.message_catalog,
+        paginate(items=items, page=page, page_size=page_size, total=total),
+    )
+
+
+@router.get("/{agent_id}/available-mcps")
+async def list_available_mcps(
+    agent_id: uuid.UUID,
+    request: Request,
+    tenant_id: TenantId,
+    session: Session,
+    keyword: str | None = Query(default=None, max_length=128),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=15, ge=1, le=100),
+) -> ApiResponse[Any]:
+    items, total = await AgentMcpService(session).list_available_for_agent(
+        tenant_id, agent_id, keyword, page, page_size
     )
     return ok(
         request.app.state.message_catalog,
@@ -281,6 +319,27 @@ async def list_agent_users(
             page_size=page_size,
             total=total,
         ),
+    )
+
+
+@router.get("/{agent_id}/available-users")
+async def list_available_users(
+    agent_id: uuid.UUID,
+    request: Request,
+    account: AdminAccount,
+    tenant_id: TenantId,
+    session: Session,
+    keyword: str | None = Query(default=None, max_length=128),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=15, ge=1, le=100),
+) -> ApiResponse[Any]:
+    del account
+    items, total = await GrantService(session).list_available_users(
+        tenant_id, agent_id, keyword, page, page_size
+    )
+    return ok(
+        request.app.state.message_catalog,
+        paginate(items=items, page=page, page_size=page_size, total=total),
     )
 
 

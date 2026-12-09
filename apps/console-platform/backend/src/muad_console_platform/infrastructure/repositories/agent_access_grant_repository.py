@@ -166,7 +166,7 @@ class AgentAccessGrantRepository:
             select(AgentAccessGrant, PlatformUser)
             .join(PlatformUser, PlatformUser.id == AgentAccessGrant.user_id)
             .where(*conditions)
-            .order_by(AgentAccessGrant.create_time.desc())
+            .order_by(AgentAccessGrant.create_time.desc(), AgentAccessGrant.user_id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -183,3 +183,44 @@ class AgentAccessGrantRepository:
             for grant, user in rows.all()
         ]
         return items, int(total or 0)
+
+    async def list_available_users(
+        self,
+        tenant_id: str,
+        agent_id: uuid.UUID,
+        keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[PlatformUser], int]:
+        """当前租户可授权但尚未授权给该 Agent 的用户。"""
+        bound = (
+            select(AgentAccessGrant.id)
+            .where(
+                AgentAccessGrant.agent_id == agent_id,
+                AgentAccessGrant.user_id == PlatformUser.id,
+                AgentAccessGrant.is_deleted.is_(False),
+            )
+            .exists()
+        )
+        conditions = [
+            PlatformUser.tenant_id == tenant_id,
+            PlatformUser.is_deleted.is_(False),
+            ~bound,
+        ]
+        if keyword:
+            pattern = f"%{keyword}%"
+            conditions.append(
+                PlatformUser.user_code.ilike(pattern)
+                | PlatformUser.display_name.ilike(pattern)
+            )
+        total = await self._session.scalar(
+            select(func.count()).select_from(PlatformUser).where(*conditions)
+        )
+        rows = await self._session.scalars(
+            select(PlatformUser)
+            .where(*conditions)
+            .order_by(PlatformUser.create_time.desc(), PlatformUser.id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        return list(rows), int(total or 0)
