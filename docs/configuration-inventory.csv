@@ -1982,8 +1982,8 @@ packages/agent-core/src/muad_agent_core/sandbox/bwrap.py,26,_PROBE_TIMEOUT_SEC,5
 packages/agent-core/src/muad_agent_core/sandbox/factory.py,20,BWRAP,'bwrap',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/factory.py,21,DEV_UNSAFE,'dev-unsafe',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/factory.py,22,DISABLED,'disabled',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/sandbox/runner.py,36,_OUTPUT_CHUNK_BYTES,64 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/sandbox/runner.py,37,_PR_SET_PDEATHSIG,1,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/sandbox/runner.py,37,_OUTPUT_CHUNK_BYTES,64 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/sandbox/runner.py,38,_PR_SET_PDEATHSIG,1,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/spec.py,16,SANDBOX_ENV_ALLOWLIST,"('PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/spec.py,17,SANDBOX_ENV_PREFIXES,"('SKILL_', 'MUAD_SKILL_', 'MUAD_TASK_')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/spec.py,19,SANDBOX_FORBIDDEN_ENV_PARTS,"('TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'CREDENTIAL', 'API_KEY', 'COOKIE', 'PRIVATE_KEY', 'DATABASE_URL', 'REDIS_URL', 'AWS_', 'KUBERNETES', 'SA_TOKEN')",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2030,12 +2030,12 @@ packages/agent-core/src/muad_agent_core/skill/result_profiles.py,25,REVIEW_ROOT,
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,26,REVIEW_TARGET,"re.compile('skill-drafts/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,27,RESULT_INVALID,'SKILL_RESULT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/result_profiles.py,107,_CUSTOMER_RESULT,TypeAdapter(_CustomerSelection | _DeviceResult),python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/skill/sandboxed.py,64,VALID_SOURCES,"frozenset({'SYSTEM', 'ADMIN', 'USER'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/skill/sandboxed.py,65,_SAFE_COMPONENT_RE,re.compile('^[A-Za-z0-9._-]+$'),python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/skill/sandboxed.py,66,_WORKSPACE_DATA,'data',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/skill/sandboxed.py,67,_WORKSPACE_OUTPUTS,'outputs',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/skill/sandboxed.py,68,_OUTPUT_LIMIT_NOTICE,'SANDBOX_OUTPUT_LIMIT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/skill/sandboxed.py,70,SESSION_SANDBOX_ROOT,'/tmp/fx-session',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/sandboxed.py,65,VALID_SOURCES,"frozenset({'SYSTEM', 'ADMIN', 'USER'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/sandboxed.py,66,_SAFE_COMPONENT_RE,re.compile('^[A-Za-z0-9._-]+$'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/sandboxed.py,67,_WORKSPACE_DATA,'data',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/sandboxed.py,68,_WORKSPACE_OUTPUTS,'outputs',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/sandboxed.py,69,_OUTPUT_LIMIT_NOTICE,'SANDBOX_OUTPUT_LIMIT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/skill/sandboxed.py,71,SESSION_SANDBOX_ROOT,'/tmp/fx-session',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/selection.py,23,SCRIPTS_DIR,'scripts',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/selection.py,24,MAIN_SCRIPT,'main.py',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/selection.py,25,SKILL_FILE,'SKILL.md',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2203,144 +2203,145 @@ packages/api-kit/src/muad_api/error_codes.py,71,SKILL_APPROVED_LOCKED,'SKILL_APP
 packages/api-kit/src/muad_api/error_codes.py,73,SANDBOX_UNAVAILABLE,'SANDBOX_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/api-kit/src/muad_api/error_codes.py,74,SANDBOX_TIMEOUT,'SANDBOX_TIMEOUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/api-kit/src/muad_api/error_codes.py,75,SANDBOX_OUTPUT_LIMIT,'SANDBOX_OUTPUT_LIMIT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,77,SKILL_OUTPUT_PATH_INVALID,'SKILL_OUTPUT_PATH_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,78,WORKSPACE_QUOTA_EXCEEDED,'WORKSPACE_QUOTA_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,79,WORKSPACE_UNAVAILABLE,'WORKSPACE_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,80,WORKSPACE_DELETING,'WORKSPACE_DELETING',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,81,PLATFORM_SESSION_REQUIRED,'PLATFORM_SESSION_REQUIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,82,PLATFORM_SESSION_STORE_UNAVAILABLE,'PLATFORM_SESSION_STORE_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,83,MCP_DISCOVERY_FAILED,'MCP_DISCOVERY_FAILED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,84,MCP_CONFIG_INVALID,'MCP_CONFIG_INVALID',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,85,BIND_CODE_INVALID,'BIND_CODE_INVALID',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,86,BIND_CODE_EXPIRED,'BIND_CODE_EXPIRED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,87,IDENTITY_ALREADY_BOUND,'IDENTITY_ALREADY_BOUND',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,88,BOT_NOT_FOUND,'BOT_NOT_FOUND',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,89,IM_DELIVERY_OUTCOME_UNKNOWN,'IM_DELIVERY_OUTCOME_UNKNOWN',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,91,ARTIFACT_DELIVERY_UNAVAILABLE,'ARTIFACT_DELIVERY_UNAVAILABLE',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,92,ARTIFACT_DELIVERY_FAILED,'ARTIFACT_DELIVERY_FAILED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,93,CREDENTIAL_MISSING,'CREDENTIAL_MISSING',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,94,PLATFORM_ADAPTER_NOT_FOUND,'PLATFORM_ADAPTER_NOT_FOUND',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,95,RUN_BUSY,'RUN_BUSY',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,96,NO_ACTIVE_RUN,'NO_ACTIVE_RUN',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,97,MEMORY_KEY_INVALID,'MEMORY_KEY_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,98,MEMORY_VALUE_INVALID,'MEMORY_VALUE_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,99,MEMORY_CATEGORY_NOT_ALLOWED,'MEMORY_CATEGORY_NOT_ALLOWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,100,MEMORY_QUERY_INVALID,'MEMORY_QUERY_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,101,MEMORY_LIMIT_INVALID,'MEMORY_LIMIT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,102,MEMORY_READ_FAILED,'MEMORY_READ_FAILED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,103,MEMORY_QUOTA_EXCEEDED,'MEMORY_QUOTA_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,104,MEMORY_FORBIDDEN_CONTENT,'MEMORY_FORBIDDEN_CONTENT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,105,MEMORY_NOT_FOUND,'MEMORY_NOT_FOUND',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,106,MEMORY_VERSION_CONFLICT,'MEMORY_VERSION_CONFLICT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,107,MEMORY_CONFIRMATION_EXPIRED,'MEMORY_CONFIRMATION_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,108,MEMORY_CONFIRMATION_INVALID,'MEMORY_CONFIRMATION_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,109,MEMORY_CONFIRMATION_PENDING,'MEMORY_CONFIRMATION_PENDING',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,111,HUMAN_INPUT_INVALID,'HUMAN_INPUT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,112,HUMAN_INPUT_CLOSED,'HUMAN_INPUT_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,113,MEMORY_QUOTA_REDUCTION_REQUIRES_MAINTENANCE,'MEMORY_QUOTA_REDUCTION_REQUIRES_MAINTENANCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,114,MEMORY_RESULT_BUDGET_EXCEEDED,'MEMORY_RESULT_BUDGET_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,115,MEMORY_SCOPE_INVALID,'MEMORY_SCOPE_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,116,MEMORY_SCOPE_UNKNOWN,'MEMORY_SCOPE_UNKNOWN',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,117,MEMORY_IDENTITY_IMMUTABLE,'MEMORY_IDENTITY_IMMUTABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,118,MEMORY_ALREADY_EXISTS,'MEMORY_ALREADY_EXISTS',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,119,MEMORY_IDEMPOTENCY_CONFLICT,'MEMORY_IDEMPOTENCY_CONFLICT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,120,MEMORY_CANDIDATE_STALE,'MEMORY_CANDIDATE_STALE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,121,MEMORY_CANDIDATE_NOT_FOUND,'MEMORY_CANDIDATE_NOT_FOUND',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,122,MEMORY_PENDING_QUOTA,'MEMORY_PENDING_QUOTA',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,123,MEMORY_TAXONOMY_INVALID,'MEMORY_TAXONOMY_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,124,MEMORY_TAXONOMY_IMMUTABLE_FIELD,'MEMORY_TAXONOMY_IMMUTABLE_FIELD',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,125,MEMORY_STORE_UNAVAILABLE,'MEMORY_STORE_UNAVAILABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,127,LEARNING_EXPERIENCE_NOT_FOUND,'LEARNING_EXPERIENCE_NOT_FOUND',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
-packages/api-kit/src/muad_api/error_codes.py,128,LEARNING_INVALID_TRANSITION,'LEARNING_INVALID_TRANSITION',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
-packages/api-kit/src/muad_api/error_codes.py,129,LEARNING_REPLAY_GATE_FAILED,'LEARNING_REPLAY_GATE_FAILED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
-packages/api-kit/src/muad_api/error_codes.py,130,LEARNING_DISABLED,'LEARNING_DISABLED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
-packages/api-kit/src/muad_api/error_codes.py,132,CHANNEL_BUSY,'CHANNEL_BUSY',python-constant,code,排队积压时给用户的可见拒绝码（RULE-01：不静默丢消息）
-packages/api-kit/src/muad_api/error_codes.py,135,UNSUPPORTED_MEDIA,'UNSUPPORTED_MEDIA',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,136,ATTACHMENT_COUNT_EXCEEDED,'ATTACHMENT_COUNT_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,137,ATTACHMENT_TYPE_NOT_ALLOWED,'ATTACHMENT_TYPE_NOT_ALLOWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,138,ATTACHMENT_TOO_LARGE,'ATTACHMENT_TOO_LARGE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,139,ATTACHMENT_FETCH_FAILED,'ATTACHMENT_FETCH_FAILED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,140,ATTACHMENT_FETCH_TIMEOUT,'ATTACHMENT_FETCH_TIMEOUT',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,141,ATTACHMENT_DECRYPT_FAILED,'ATTACHMENT_DECRYPT_FAILED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,145,ATTACHMENT_BATCH_INCOMPLETE,'ATTACHMENT_BATCH_INCOMPLETE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,146,ATTACHMENT_RECEIPT_ALL,'ATTACHMENT_RECEIPT_ALL',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,147,ATTACHMENT_RECEIPT_PARTIAL,'ATTACHMENT_RECEIPT_PARTIAL',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,149,PLATFORM_SETTINGS_UNAVAILABLE,'PLATFORM_SETTINGS_UNAVAILABLE',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,150,CHAT_TOKEN_INVALID,'CHAT_TOKEN_INVALID',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,151,CHAT_TOKEN_EXPIRED,'CHAT_TOKEN_EXPIRED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,152,CHAT_TOKEN_REVOKED,'CHAT_TOKEN_REVOKED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,153,CHAT_SESSION_EXPIRED,'CHAT_SESSION_EXPIRED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,154,CHAT_SESSION_REVOKED,'CHAT_SESSION_REVOKED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,155,AUTH_CONTEXT_CHANGED,'AUTH_CONTEXT_CHANGED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,156,CHAT_AUTH_RATE_LIMITED,'CHAT_AUTH_RATE_LIMITED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,157,REQUEST_BODY_TOO_LARGE,'REQUEST_BODY_TOO_LARGE',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,158,RUN_CAPACITY_EXCEEDED,'RUN_CAPACITY_EXCEEDED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,159,RUN_QUEUE_TIMEOUT,'RUN_QUEUE_TIMEOUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,160,RUN_DEADLINE_EXCEEDED,'RUN_DEADLINE_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,161,RUN_EVENT_PERSISTENCE_FAILED,'RUN_EVENT_PERSISTENCE_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,163,RUN_BUDGET_EXCEEDED,'RUN_BUDGET_EXCEEDED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
-packages/api-kit/src/muad_api/error_codes.py,165,RUN_NO_PROGRESS,'RUN_NO_PROGRESS',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
-packages/api-kit/src/muad_api/error_codes.py,167,RUN_TOOL_FAILURE_UNRESOLVED,'RUN_TOOL_FAILURE_UNRESOLVED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,168,MODEL_CAPACITY_UNAVAILABLE,'MODEL_CAPACITY_UNAVAILABLE',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,169,MODEL_WAIT_TIMEOUT,'MODEL_WAIT_TIMEOUT',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,170,MODEL_CAPACITY_DRAIN_REQUIRED,'MODEL_CAPACITY_DRAIN_REQUIRED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,171,MODEL_CALL_OUTCOME_UNKNOWN,'MODEL_CALL_OUTCOME_UNKNOWN',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,172,MODEL_CREDENTIAL_EXISTS,'MODEL_CREDENTIAL_EXISTS',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,173,MODEL_CREDENTIAL_IN_USE,'MODEL_CREDENTIAL_IN_USE',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,174,MODEL_DEPLOYMENT_EXISTS,'MODEL_DEPLOYMENT_EXISTS',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,175,MODEL_QUOTA_GROUP_EXISTS,'MODEL_QUOTA_GROUP_EXISTS',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,176,MODEL_QUOTA_GROUP_IN_USE,'MODEL_QUOTA_GROUP_IN_USE',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,177,MODEL_PROVIDER_MISMATCH,'MODEL_PROVIDER_MISMATCH',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,178,MODEL_CREDENTIAL_CHANGED,'MODEL_CREDENTIAL_CHANGED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,179,MODEL_CALL_LEASE_LOST,'MODEL_CALL_LEASE_LOST',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,180,CONVERSATION_MODEL_MISMATCH,'CONVERSATION_MODEL_MISMATCH',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,181,CONVERSATION_EXPIRED,'CONVERSATION_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,182,CONVERSATION_LIMIT_REACHED,'CONVERSATION_LIMIT_REACHED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,183,CURSOR_EXPIRED,'CURSOR_EXPIRED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,184,CURSOR_AHEAD,'CURSOR_AHEAD',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,185,CURSOR_RUN_MISMATCH,'CURSOR_RUN_MISMATCH',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,186,UPLOAD_EXPIRED,'UPLOAD_EXPIRED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,187,DELIVERY_RECEIPT_EXPIRED,'DELIVERY_RECEIPT_EXPIRED',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,188,DELIVERY_LEASE_LOST,'DELIVERY_LEASE_LOST',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,189,EXECUTION_OUTCOME_UNKNOWN,'EXECUTION_OUTCOME_UNKNOWN',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,190,SKILL_IN_USE,'SKILL_IN_USE',python-constant,code,状态或错误码，不是时间参数
-packages/api-kit/src/muad_api/error_codes.py,192,EXTERNAL_ASSERTION_INVALID,'EXTERNAL_ASSERTION_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,193,EXTERNAL_ASSERTION_EXPIRED,'EXTERNAL_ASSERTION_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,194,EXTERNAL_ASSERTION_UNBOUND,'EXTERNAL_ASSERTION_UNBOUND',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,195,EXTERNAL_ASSERTION_NOT_GRANTED,'EXTERNAL_ASSERTION_NOT_GRANTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,196,EXTERNAL_ASSERTION_USER_DISABLED,'EXTERNAL_ASSERTION_USER_DISABLED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,197,EXTERNAL_PLATFORM_UNAVAILABLE,'EXTERNAL_PLATFORM_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,199,EXTERNAL_PLATFORM_NOT_CONFIGURED,'EXTERNAL_PLATFORM_NOT_CONFIGURED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,200,IDENTITY_KEYS_MISMATCH,'IDENTITY_KEYS_MISMATCH',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,203,SCHEDULE_DRAFT_INVALID,'SCHEDULE_DRAFT_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,204,SCHEDULE_NO_FUTURE_OCCURRENCE,'SCHEDULE_NO_FUTURE_OCCURRENCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,205,SCHEDULE_TIMEZONE_REQUIRED,'SCHEDULE_TIMEZONE_REQUIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,206,SCHEDULE_DEPENDENCY_MISSING,'SCHEDULE_DEPENDENCY_MISSING',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,207,SCHEDULE_INVOCATION_CONTRACT_MISSING,'SCHEDULE_INVOCATION_CONTRACT_MISSING',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,208,SCHEDULE_ARGV_INVALID,'SCHEDULE_ARGV_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,209,SCHEDULE_INPUT_INVALID,'SCHEDULE_INPUT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,210,SCHEDULE_GRANT_DENIED,'SCHEDULE_GRANT_DENIED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,211,SCHEDULE_PARAMETER_INCOMPLETE,'SCHEDULE_PARAMETER_INCOMPLETE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,212,SCHEDULE_DRAFT_EXPIRED,'SCHEDULE_DRAFT_EXPIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,213,SCHEDULE_CONFIRMATION_REQUIRED,'SCHEDULE_CONFIRMATION_REQUIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,214,SCHEDULE_VERSION_CONFLICT,'SCHEDULE_VERSION_CONFLICT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,215,SCHEDULE_NOT_FOUND,'SCHEDULE_NOT_FOUND',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,216,SCHEDULE_STATE_INVALID,'SCHEDULE_STATE_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,217,SCHEDULE_AMBIGUOUS,'SCHEDULE_AMBIGUOUS',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,218,SCHEDULE_OCCURRENCE_DUPLICATE,'SCHEDULE_OCCURRENCE_DUPLICATE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,219,SCHEDULE_ADMISSION_FAILED,'SCHEDULE_ADMISSION_FAILED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,220,SCHEDULE_QUOTA_EXCEEDED,'SCHEDULE_QUOTA_EXCEEDED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,221,SCHEDULE_DELIVERY_UNSUPPORTED,'SCHEDULE_DELIVERY_UNSUPPORTED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,222,SCHEDULE_TOOL_WILDCARD_UNSUPPORTED,'SCHEDULE_TOOL_WILDCARD_UNSUPPORTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/api-kit/src/muad_api/error_codes.py,223,SNAPSHOT_TOO_LARGE,'SNAPSHOT_TOO_LARGE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,224,ASYNC_OPERATION_UNAVAILABLE,'ASYNC_OPERATION_UNAVAILABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,225,TASK_ARTIFACT_NOT_FOUND,'TASK_ARTIFACT_NOT_FOUND',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,226,ARTIFACT_VERSION_CONFLICT,'ARTIFACT_VERSION_CONFLICT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,227,SCHEDULE_CONFIRMATION_REPLAY,'SCHEDULE_CONFIRMATION_REPLAY',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,228,TOOL_OPERATION_INPUT_MISMATCH,'TOOL_OPERATION_INPUT_MISMATCH',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,229,EXECUTION_NOT_RESUMABLE,'EXECUTION_NOT_RESUMABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,230,HUMAN_INTERACTION_EXPIRED,'HUMAN_INTERACTION_EXPIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-packages/api-kit/src/muad_api/error_codes.py,231,TASK_ACCESS_DENIED,'TASK_ACCESS_DENIED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,77,SANDBOX_START_FAILED,'SANDBOX_START_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,79,SKILL_OUTPUT_PATH_INVALID,'SKILL_OUTPUT_PATH_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,80,WORKSPACE_QUOTA_EXCEEDED,'WORKSPACE_QUOTA_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,81,WORKSPACE_UNAVAILABLE,'WORKSPACE_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,82,WORKSPACE_DELETING,'WORKSPACE_DELETING',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,83,PLATFORM_SESSION_REQUIRED,'PLATFORM_SESSION_REQUIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,84,PLATFORM_SESSION_STORE_UNAVAILABLE,'PLATFORM_SESSION_STORE_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,85,MCP_DISCOVERY_FAILED,'MCP_DISCOVERY_FAILED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,86,MCP_CONFIG_INVALID,'MCP_CONFIG_INVALID',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,87,BIND_CODE_INVALID,'BIND_CODE_INVALID',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,88,BIND_CODE_EXPIRED,'BIND_CODE_EXPIRED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,89,IDENTITY_ALREADY_BOUND,'IDENTITY_ALREADY_BOUND',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,90,BOT_NOT_FOUND,'BOT_NOT_FOUND',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,91,IM_DELIVERY_OUTCOME_UNKNOWN,'IM_DELIVERY_OUTCOME_UNKNOWN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,93,ARTIFACT_DELIVERY_UNAVAILABLE,'ARTIFACT_DELIVERY_UNAVAILABLE',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,94,ARTIFACT_DELIVERY_FAILED,'ARTIFACT_DELIVERY_FAILED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,95,CREDENTIAL_MISSING,'CREDENTIAL_MISSING',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,96,PLATFORM_ADAPTER_NOT_FOUND,'PLATFORM_ADAPTER_NOT_FOUND',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,97,RUN_BUSY,'RUN_BUSY',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,98,NO_ACTIVE_RUN,'NO_ACTIVE_RUN',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,99,MEMORY_KEY_INVALID,'MEMORY_KEY_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,100,MEMORY_VALUE_INVALID,'MEMORY_VALUE_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,101,MEMORY_CATEGORY_NOT_ALLOWED,'MEMORY_CATEGORY_NOT_ALLOWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,102,MEMORY_QUERY_INVALID,'MEMORY_QUERY_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,103,MEMORY_LIMIT_INVALID,'MEMORY_LIMIT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,104,MEMORY_READ_FAILED,'MEMORY_READ_FAILED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,105,MEMORY_QUOTA_EXCEEDED,'MEMORY_QUOTA_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,106,MEMORY_FORBIDDEN_CONTENT,'MEMORY_FORBIDDEN_CONTENT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,107,MEMORY_NOT_FOUND,'MEMORY_NOT_FOUND',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,108,MEMORY_VERSION_CONFLICT,'MEMORY_VERSION_CONFLICT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,109,MEMORY_CONFIRMATION_EXPIRED,'MEMORY_CONFIRMATION_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,110,MEMORY_CONFIRMATION_INVALID,'MEMORY_CONFIRMATION_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,111,MEMORY_CONFIRMATION_PENDING,'MEMORY_CONFIRMATION_PENDING',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,113,HUMAN_INPUT_INVALID,'HUMAN_INPUT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,114,HUMAN_INPUT_CLOSED,'HUMAN_INPUT_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,115,MEMORY_QUOTA_REDUCTION_REQUIRES_MAINTENANCE,'MEMORY_QUOTA_REDUCTION_REQUIRES_MAINTENANCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,116,MEMORY_RESULT_BUDGET_EXCEEDED,'MEMORY_RESULT_BUDGET_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,117,MEMORY_SCOPE_INVALID,'MEMORY_SCOPE_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,118,MEMORY_SCOPE_UNKNOWN,'MEMORY_SCOPE_UNKNOWN',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,119,MEMORY_IDENTITY_IMMUTABLE,'MEMORY_IDENTITY_IMMUTABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,120,MEMORY_ALREADY_EXISTS,'MEMORY_ALREADY_EXISTS',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,121,MEMORY_IDEMPOTENCY_CONFLICT,'MEMORY_IDEMPOTENCY_CONFLICT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,122,MEMORY_CANDIDATE_STALE,'MEMORY_CANDIDATE_STALE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,123,MEMORY_CANDIDATE_NOT_FOUND,'MEMORY_CANDIDATE_NOT_FOUND',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,124,MEMORY_PENDING_QUOTA,'MEMORY_PENDING_QUOTA',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,125,MEMORY_TAXONOMY_INVALID,'MEMORY_TAXONOMY_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,126,MEMORY_TAXONOMY_IMMUTABLE_FIELD,'MEMORY_TAXONOMY_IMMUTABLE_FIELD',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,127,MEMORY_STORE_UNAVAILABLE,'MEMORY_STORE_UNAVAILABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,129,LEARNING_EXPERIENCE_NOT_FOUND,'LEARNING_EXPERIENCE_NOT_FOUND',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
+packages/api-kit/src/muad_api/error_codes.py,130,LEARNING_INVALID_TRANSITION,'LEARNING_INVALID_TRANSITION',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
+packages/api-kit/src/muad_api/error_codes.py,131,LEARNING_REPLAY_GATE_FAILED,'LEARNING_REPLAY_GATE_FAILED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
+packages/api-kit/src/muad_api/error_codes.py,132,LEARNING_DISABLED,'LEARNING_DISABLED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
+packages/api-kit/src/muad_api/error_codes.py,134,CHANNEL_BUSY,'CHANNEL_BUSY',python-constant,code,排队积压时给用户的可见拒绝码（RULE-01：不静默丢消息）
+packages/api-kit/src/muad_api/error_codes.py,137,UNSUPPORTED_MEDIA,'UNSUPPORTED_MEDIA',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,138,ATTACHMENT_COUNT_EXCEEDED,'ATTACHMENT_COUNT_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,139,ATTACHMENT_TYPE_NOT_ALLOWED,'ATTACHMENT_TYPE_NOT_ALLOWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,140,ATTACHMENT_TOO_LARGE,'ATTACHMENT_TOO_LARGE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,141,ATTACHMENT_FETCH_FAILED,'ATTACHMENT_FETCH_FAILED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,142,ATTACHMENT_FETCH_TIMEOUT,'ATTACHMENT_FETCH_TIMEOUT',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,143,ATTACHMENT_DECRYPT_FAILED,'ATTACHMENT_DECRYPT_FAILED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,147,ATTACHMENT_BATCH_INCOMPLETE,'ATTACHMENT_BATCH_INCOMPLETE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,148,ATTACHMENT_RECEIPT_ALL,'ATTACHMENT_RECEIPT_ALL',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,149,ATTACHMENT_RECEIPT_PARTIAL,'ATTACHMENT_RECEIPT_PARTIAL',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,151,PLATFORM_SETTINGS_UNAVAILABLE,'PLATFORM_SETTINGS_UNAVAILABLE',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,152,CHAT_TOKEN_INVALID,'CHAT_TOKEN_INVALID',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,153,CHAT_TOKEN_EXPIRED,'CHAT_TOKEN_EXPIRED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,154,CHAT_TOKEN_REVOKED,'CHAT_TOKEN_REVOKED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,155,CHAT_SESSION_EXPIRED,'CHAT_SESSION_EXPIRED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,156,CHAT_SESSION_REVOKED,'CHAT_SESSION_REVOKED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,157,AUTH_CONTEXT_CHANGED,'AUTH_CONTEXT_CHANGED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,158,CHAT_AUTH_RATE_LIMITED,'CHAT_AUTH_RATE_LIMITED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,159,REQUEST_BODY_TOO_LARGE,'REQUEST_BODY_TOO_LARGE',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,160,RUN_CAPACITY_EXCEEDED,'RUN_CAPACITY_EXCEEDED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,161,RUN_QUEUE_TIMEOUT,'RUN_QUEUE_TIMEOUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,162,RUN_DEADLINE_EXCEEDED,'RUN_DEADLINE_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,163,RUN_EVENT_PERSISTENCE_FAILED,'RUN_EVENT_PERSISTENCE_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,165,RUN_BUDGET_EXCEEDED,'RUN_BUDGET_EXCEEDED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
+packages/api-kit/src/muad_api/error_codes.py,167,RUN_NO_PROGRESS,'RUN_NO_PROGRESS',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
+packages/api-kit/src/muad_api/error_codes.py,169,RUN_TOOL_FAILURE_UNRESOLVED,'RUN_TOOL_FAILURE_UNRESOLVED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,170,MODEL_CAPACITY_UNAVAILABLE,'MODEL_CAPACITY_UNAVAILABLE',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,171,MODEL_WAIT_TIMEOUT,'MODEL_WAIT_TIMEOUT',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,172,MODEL_CAPACITY_DRAIN_REQUIRED,'MODEL_CAPACITY_DRAIN_REQUIRED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,173,MODEL_CALL_OUTCOME_UNKNOWN,'MODEL_CALL_OUTCOME_UNKNOWN',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,174,MODEL_CREDENTIAL_EXISTS,'MODEL_CREDENTIAL_EXISTS',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,175,MODEL_CREDENTIAL_IN_USE,'MODEL_CREDENTIAL_IN_USE',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,176,MODEL_DEPLOYMENT_EXISTS,'MODEL_DEPLOYMENT_EXISTS',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,177,MODEL_QUOTA_GROUP_EXISTS,'MODEL_QUOTA_GROUP_EXISTS',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,178,MODEL_QUOTA_GROUP_IN_USE,'MODEL_QUOTA_GROUP_IN_USE',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,179,MODEL_PROVIDER_MISMATCH,'MODEL_PROVIDER_MISMATCH',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,180,MODEL_CREDENTIAL_CHANGED,'MODEL_CREDENTIAL_CHANGED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,181,MODEL_CALL_LEASE_LOST,'MODEL_CALL_LEASE_LOST',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,182,CONVERSATION_MODEL_MISMATCH,'CONVERSATION_MODEL_MISMATCH',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,183,CONVERSATION_EXPIRED,'CONVERSATION_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,184,CONVERSATION_LIMIT_REACHED,'CONVERSATION_LIMIT_REACHED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,185,CURSOR_EXPIRED,'CURSOR_EXPIRED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,186,CURSOR_AHEAD,'CURSOR_AHEAD',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,187,CURSOR_RUN_MISMATCH,'CURSOR_RUN_MISMATCH',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,188,UPLOAD_EXPIRED,'UPLOAD_EXPIRED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,189,DELIVERY_RECEIPT_EXPIRED,'DELIVERY_RECEIPT_EXPIRED',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,190,DELIVERY_LEASE_LOST,'DELIVERY_LEASE_LOST',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,191,EXECUTION_OUTCOME_UNKNOWN,'EXECUTION_OUTCOME_UNKNOWN',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,192,SKILL_IN_USE,'SKILL_IN_USE',python-constant,code,状态或错误码，不是时间参数
+packages/api-kit/src/muad_api/error_codes.py,194,EXTERNAL_ASSERTION_INVALID,'EXTERNAL_ASSERTION_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,195,EXTERNAL_ASSERTION_EXPIRED,'EXTERNAL_ASSERTION_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,196,EXTERNAL_ASSERTION_UNBOUND,'EXTERNAL_ASSERTION_UNBOUND',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,197,EXTERNAL_ASSERTION_NOT_GRANTED,'EXTERNAL_ASSERTION_NOT_GRANTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,198,EXTERNAL_ASSERTION_USER_DISABLED,'EXTERNAL_ASSERTION_USER_DISABLED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,199,EXTERNAL_PLATFORM_UNAVAILABLE,'EXTERNAL_PLATFORM_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,201,EXTERNAL_PLATFORM_NOT_CONFIGURED,'EXTERNAL_PLATFORM_NOT_CONFIGURED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,202,IDENTITY_KEYS_MISMATCH,'IDENTITY_KEYS_MISMATCH',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,205,SCHEDULE_DRAFT_INVALID,'SCHEDULE_DRAFT_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,206,SCHEDULE_NO_FUTURE_OCCURRENCE,'SCHEDULE_NO_FUTURE_OCCURRENCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,207,SCHEDULE_TIMEZONE_REQUIRED,'SCHEDULE_TIMEZONE_REQUIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,208,SCHEDULE_DEPENDENCY_MISSING,'SCHEDULE_DEPENDENCY_MISSING',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,209,SCHEDULE_INVOCATION_CONTRACT_MISSING,'SCHEDULE_INVOCATION_CONTRACT_MISSING',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,210,SCHEDULE_ARGV_INVALID,'SCHEDULE_ARGV_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,211,SCHEDULE_INPUT_INVALID,'SCHEDULE_INPUT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,212,SCHEDULE_GRANT_DENIED,'SCHEDULE_GRANT_DENIED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,213,SCHEDULE_PARAMETER_INCOMPLETE,'SCHEDULE_PARAMETER_INCOMPLETE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,214,SCHEDULE_DRAFT_EXPIRED,'SCHEDULE_DRAFT_EXPIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,215,SCHEDULE_CONFIRMATION_REQUIRED,'SCHEDULE_CONFIRMATION_REQUIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,216,SCHEDULE_VERSION_CONFLICT,'SCHEDULE_VERSION_CONFLICT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,217,SCHEDULE_NOT_FOUND,'SCHEDULE_NOT_FOUND',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,218,SCHEDULE_STATE_INVALID,'SCHEDULE_STATE_INVALID',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,219,SCHEDULE_AMBIGUOUS,'SCHEDULE_AMBIGUOUS',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,220,SCHEDULE_OCCURRENCE_DUPLICATE,'SCHEDULE_OCCURRENCE_DUPLICATE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,221,SCHEDULE_ADMISSION_FAILED,'SCHEDULE_ADMISSION_FAILED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,222,SCHEDULE_QUOTA_EXCEEDED,'SCHEDULE_QUOTA_EXCEEDED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,223,SCHEDULE_DELIVERY_UNSUPPORTED,'SCHEDULE_DELIVERY_UNSUPPORTED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,224,SCHEDULE_TOOL_WILDCARD_UNSUPPORTED,'SCHEDULE_TOOL_WILDCARD_UNSUPPORTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/api-kit/src/muad_api/error_codes.py,225,SNAPSHOT_TOO_LARGE,'SNAPSHOT_TOO_LARGE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,226,ASYNC_OPERATION_UNAVAILABLE,'ASYNC_OPERATION_UNAVAILABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,227,TASK_ARTIFACT_NOT_FOUND,'TASK_ARTIFACT_NOT_FOUND',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,228,ARTIFACT_VERSION_CONFLICT,'ARTIFACT_VERSION_CONFLICT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,229,SCHEDULE_CONFIRMATION_REPLAY,'SCHEDULE_CONFIRMATION_REPLAY',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,230,TOOL_OPERATION_INPUT_MISMATCH,'TOOL_OPERATION_INPUT_MISMATCH',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,231,EXECUTION_NOT_RESUMABLE,'EXECUTION_NOT_RESUMABLE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,232,HUMAN_INTERACTION_EXPIRED,'HUMAN_INTERACTION_EXPIRED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/api-kit/src/muad_api/error_codes.py,233,TASK_ACCESS_DENIED,'TASK_ACCESS_DENIED',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 packages/api-kit/src/muad_api/errors.py,7,TERMINAL_RUN_ADMISSION_ERRORS,"frozenset((str(code) for code in (ErrorCode.RUN_BUSY, ErrorCode.MEMORY_CONFIRMATION_INVALID, ErrorCode.MEMORY_CONFIRMATION_EXPIRED, ErrorCode.HUMAN_INPUT_INVALID, ErrorCode.HUMAN_INPUT_CLOSED)))",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/api-kit/src/muad_api/locale.py,1,SUPPORTED_LOCALES,"('zh-CN', 'en-US')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/api-kit/src/muad_api/metrics.py,37,PROMETHEUS_CONTENT_TYPE,'text/plain; version=0.0.4; charset=utf-8',python-constant,code,协议标识、枚举、schema、文本或实现常量

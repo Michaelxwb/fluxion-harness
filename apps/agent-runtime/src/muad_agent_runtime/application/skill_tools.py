@@ -1262,7 +1262,7 @@ class SkillToolSet:
         labels = {"source": str(skill.source)}
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
         record_latency(SKILL_EXECUTION_DURATION_SECONDS, result.duration_ms / 1000.0, labels)
-        if result.output_notice:
+        if result.output_notice in {"SKILL_OUTPUT_PATH_INVALID", "SANDBOX_OUTPUT_LIMIT"}:
             metric = (
                 SKILL_OUTPUT_PATH_INVALID_METRIC
                 if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"

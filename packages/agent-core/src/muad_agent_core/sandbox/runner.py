@@ -25,6 +25,7 @@ from .spec import (
     SandboxOutputLimit,
     SandboxResult,
     SandboxSpec,
+    SandboxStartFailed,
     SandboxTimeout,
     SandboxUnavailable,
     default_host_path,
@@ -266,7 +267,7 @@ async def _execute(
             preexec_fn=_preexec(spec.effective_limits),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise SandboxUnavailable(f"failed to start sandbox process: {exc}") from exc
+        raise SandboxStartFailed(f"failed to start sandbox process: {exc}") from exc
 
     assert process.stdout is not None and process.stderr is not None
     stdout = _Collector(spec.output_limit_bytes)

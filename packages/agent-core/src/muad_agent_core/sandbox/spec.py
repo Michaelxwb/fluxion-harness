@@ -97,6 +97,16 @@ class SandboxUnavailable(SandboxError):
     started = False
 
 
+class SandboxStartFailed(SandboxError):
+    """宿主确认父进程未启动 bwrap；只用于 spawn 失败。"""
+
+    code = "SANDBOX_START_FAILED"
+
+    def __init__(self, message: str, *, reason: str = "spawn") -> None:
+        self.reason = reason
+        super().__init__(message, started=False)
+
+
 class SandboxTimeout(SandboxError):
     code = "SANDBOX_TIMEOUT"
 

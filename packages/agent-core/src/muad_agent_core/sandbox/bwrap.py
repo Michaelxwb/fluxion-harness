@@ -132,7 +132,16 @@ class BwrapRunner:
         argv = build_bwrap_argv(spec, self._probe.path)
         # bwrap itself only needs a minimal env; --clearenv handles the sandboxed child.
         env = {"PATH": SANDBOX_DEFAULT_PATH, "HOME": "/tmp"}
-        return await _execute(spec, argv, cwd=None, env=env)
+        result = await _execute(spec, argv, cwd=None, env=env)
+        if result.exit_code not in (None, 0) and result.stderr.lstrip().startswith("bwrap:"):
+            head = result.stderr.lstrip().splitlines()[0][:300]
+            logger.warning(
+                "sandbox_start_unconfirmed name=%s exit_code=%s stderr_head=%s",
+                spec.name,
+                result.exit_code,
+                head,
+            )
+        return result
 
 
 __all__ = [

@@ -781,7 +781,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
   - task-013-regression PASS exit=0
 ## TASK-014: 沙箱启动事实与失败诊断
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-013
 - **Source**: audit-remediation.backend.design.md#163-启动事实重试与审计
 - **Scenarios**: S-14
@@ -812,11 +812,11 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Checklist
 
-- [ ] 父进程 `create_subprocess_exec` 失败返回 `SANDBOX_START_FAILED` / `spawn` / `started=False`。
-- [ ] bwrap 自身失败（`bwrap:` stderr）有 `sandbox_start_unconfirmed` warning，包含退出码和限长首行。
-- [ ] clone、内部 fork、exec、超时、取消保持未知，不改变现有重试处置。
-- [ ] 脚本普通非零退出、成功执行和伪造 `bwrap:` 文本不回归，不因文本授予重试。
-- [ ] 不新增镜像构建、状态 FD、wrapper、指标或审计字段。
+- [x] 父进程 `create_subprocess_exec` 失败返回 `SANDBOX_START_FAILED` / `spawn` / `started=False`。
+- [x] bwrap 自身失败（`bwrap:` stderr）有 `sandbox_start_unconfirmed` warning，包含退出码和限长首行。
+- [x] clone、内部 fork、exec、超时、取消保持未知，不改变现有重试处置。
+- [x] 脚本普通非零退出、成功执行和伪造 `bwrap:` 文本不回归，不因文本授予重试。
+- [x] 不新增镜像构建、状态 FD、wrapper、指标或审计字段。
 
 ### Spec Delta
 
@@ -844,11 +844,13 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - [2026-12-09] created
 - [2026-12-09] verified bwrap 0.13.1: normal writes exit-code; clone/fork/exec/timeout/cancel have no distinguishable public status
 - [2026-12-09] decision: 不构建镜像、不接状态 FD、不加 wrapper；仅 spawn 结构化 + bwrap: warning；其余保持 unknown
+- [2026-12-09T02:06:12.767Z] started tests=76324a08673e
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T02:06:18.280Z PASS commands=1/1 executed=1 deduped=0 elapsed=5352ms tests=76324a08673e head=97f11438a78d dirty=1
+  - task-014-regression PASS exit=0
 ## TASK-015: 沙箱进程上限默认 4096 与配置化
 
 - **Status**: done

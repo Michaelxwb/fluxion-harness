@@ -36,6 +36,7 @@ from ..sandbox import (
     SandboxResult,
     SandboxRunner,
     SandboxSpec,
+    SandboxStartFailed,
     SandboxTimeout,
     SandboxUnavailable,
     build_sandbox_runner_from_settings,
@@ -238,6 +239,13 @@ async def _sandbox_outcome(
         sandbox_result = exc.result or SandboxResult(exit_code=None, stdout="", stderr="", duration_ms=0)
         status = SkillExecutionStatus.CANCELLED
         output_notice = None
+    except SandboxStartFailed as exc:
+        sandbox_result = exc.result or SandboxResult(
+            exit_code=None, stdout="", stderr=str(exc), duration_ms=0
+        )
+        status = SkillExecutionStatus.FAILED
+        output_notice = exc.code
+        execution_started = False
     except SandboxUnavailable:
         raise
     except SandboxError as exc:

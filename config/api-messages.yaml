@@ -537,6 +537,13 @@ codes:
       zh-CN: 脚本输出超过大小限制
       en-US: Script output exceeded the size limit
 
+  SANDBOX_START_FAILED:
+    http_status: 503
+    retryable: false
+    messages:
+      zh-CN: 沙箱进程未能启动
+      en-US: The sandbox process could not be started
+
   SKILL_OUTPUT_PATH_INVALID:
     http_status: 422
     messages:

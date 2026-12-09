@@ -13,6 +13,7 @@ from muad_agent_core.sandbox import (
     DevUnsafeRunner,
     SandboxResult,
     SandboxSpec,
+    SandboxStartFailed,
     SandboxUnavailable,
 )
 from muad_agent_core.skill import (
@@ -78,6 +79,25 @@ async def test_sandbox_unavailable_carries_execution_boundary_fact(
         await executor.execute(_request(root))
 
     assert caught.value.outcome_known is known
+
+
+class _StartFailedRunner:
+    name = "bwrap"
+
+    async def run(self, _spec: SandboxSpec) -> SandboxResult:
+        raise SandboxStartFailed("failed to start sandbox process")
+
+
+async def test_sandbox_spawn_failure_marks_execution_not_started(tmp_path: Path) -> None:
+    root = _package(tmp_path / "skill", "print('unused')\n")
+    executor = SandboxedSkillExecutor(runner=_StartFailedRunner())
+
+    result = await executor.execute(_request(root))
+
+    assert result.status is SkillExecutionStatus.FAILED
+    assert result.execution_started is False
+    assert result.output_notice == "SANDBOX_START_FAILED"
+    assert "failed to start sandbox process" in result.stderr
 
 
 async def test_execute_uses_e_s_b_flags_and_imports_adjacent_module(tmp_path: Path) -> None:

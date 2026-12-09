@@ -548,7 +548,7 @@ class SkillTaskExecutor:
     def _record_result(self, source: str, result: SkillExecutionResult) -> None:
         labels = {"source": source}
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
-        if result.output_notice:
+        if result.output_notice in {"SKILL_OUTPUT_PATH_INVALID", "SANDBOX_OUTPUT_LIMIT"}:
             metric = (
                 SKILL_OUTPUT_PATH_INVALID_METRIC
                 if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"

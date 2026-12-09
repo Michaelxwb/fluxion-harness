@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from muad_agent_core.sandbox import (
+    BwrapProbe,
     BwrapRunner,
     DevUnsafeRunner,
     SandboxCancelled,
@@ -32,6 +33,7 @@ from muad_agent_core.sandbox import (
     SandboxPolicy,
     SandboxProfile,
     SandboxSpec,
+    SandboxStartFailed,
     SandboxTimeout,
     SandboxUnavailable,
     build_bwrap_argv,
@@ -128,6 +130,35 @@ def test_settings_tmpfs_limit_reaches_bwrap_size(tmp_path: Path) -> None:
 
     assert _flag_value(argv, "--size") == "16777216"
     assert limits.max_processes == 4096
+
+
+async def test_missing_bwrap_executable_is_a_typed_spawn_failure(tmp_path: Path) -> None:
+    runner = BwrapRunner(
+        BwrapProbe(path=str(tmp_path / "missing-bwrap"), version=(0, 13, 1), raw_version="0.13.1")
+    )
+
+    with pytest.raises(SandboxStartFailed) as excinfo:
+        await runner.run(_spec(tmp_path))
+
+    assert excinfo.value.code == "SANDBOX_START_FAILED"
+    assert excinfo.value.reason == "spawn"
+    assert excinfo.value.started is False
+
+
+async def test_bwrap_own_failure_is_logged_without_start_claim(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    bwrap = tmp_path / "fake-bwrap"
+    bwrap.write_text("#!/bin/sh\necho 'bwrap: fake startup failure' >&2\nexit 1\n", encoding="utf-8")
+    bwrap.chmod(0o755)
+    runner = BwrapRunner(BwrapProbe(path=str(bwrap), version=(0, 13, 1), raw_version="0.13.1"))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run(_spec(tmp_path))
+
+    assert result.exit_code == 1
+    assert "sandbox_start_unconfirmed" in caplog.text
+    assert "bwrap: fake startup failure" in caplog.text
 
 
 def test_missing_bwrap_fails_closed_with_visible_event(
