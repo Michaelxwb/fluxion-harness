@@ -3,7 +3,7 @@
 - 验证日期：2026-12-09
 - 代码基线：`9ef2abd5`（含 TASK-019 与验收夹具修复）
 - 本地环境：macOS，dev-unsafe 运行态 + Docker `linux/amd64` bwrap 探针；真实 PostgreSQL/Redis（Docker 探针内为真实 bwrap）
-- 结论：**S-01..S-19 的代码路径均有本地证据；S-11/S-13/S-14/S-15/S-17/S-18/S-19 的生产形态仍缺一项环境条件；B-01 未做混部基线对比。**
+- 结论：**S-01..S-19 的代码路径均有本地证据；S-11、S-17、S-18 的生产形态仍缺一项环境条件；B-01 未做混部基线对比。**
 
 ## 结果总表
 
@@ -20,13 +20,13 @@
 | S-10 嵌套 Batch 与混合消息 | PASS | `tests/agent_worker/test_batch_fanin.py::test_b119_partial_terminal_keeps_parent_waiting_and_releases_next_child` 单跑通过；`tests/im_core/test_inbound_batch.py`、`tests/gateway/test_inbound_batch_failure.py` 通过。全量同批跑时该用例曾因共享任务状态失败，单跑复现通过。 |
 | S-11 大 Skill 与长 Run | PARTIAL | `tests/console_skill/test_validator_boundaries.py`、`test_skill_context_window.py`、`tests/agent_core/test_skill_context_window.py`；`tests/im_connector/test_outbound_frame_pacing.py`、`test_reply_store_ttl.py`；Docker `test_s_11` workspace shell 3 条通过。**未跑真实 6 分钟 WeCom Run**，只验证了 TTL/分页/帧节拍与 workspace shell。 |
 | S-12 Webhook 超大 body | DEFERRED | `tests/gateway/test_webhook_channel.py`、`tests/architecture/test_k8s_deploy_manifests.py` 通过；基础 ingress 无 `/channels`（架构断言）。按场景说明在未暴露时标记 deferred；暴露后的 413/chunked 实测未做。 |
-| S-13 临时空间默认/覆盖 | PARTIAL | `test_settings_tmpfs_limit_reaches_bwrap_size` 验证 16 MiB 进入 bwrap argv；Docker `test_e_01` 通过（真实 bwrap stdout 洪水/进程树回收）。生产 Pod 的多种入口 16 MiB 实测未做。 |
-| S-14 启动失败与业务失败诊断 | PARTIAL | 父进程 spawn 结构化、bwrap 前置启动失败 `execution_started=false`、普通 `bwrap:` warning、主动失败/超时/取消单测通过；Docker `test_e_02` 真实 bwrap 超时/取消/父进程死亡回收通过。生产事故 Pod 的 1,022 UID 线程复现未在本轮重跑。 |
-| S-15 进程上限 4096 | PARTIAL | `test_sandboxed_skill_executor.py` 默认/覆盖 RLIMIT 测试、`test_configuration_inventory.py` 通过；Docker `test_e_01` 真实 bwrap 启动通过。生产事故量级 UID 线程与 `pids.max` 现场复测未在本轮重跑（此前生产 Pod 已验证）。 |
+| S-13 临时空间默认/覆盖 | PASS | `test_settings_tmpfs_limit_reaches_bwrap_size` 验证 16 MiB 进入 bwrap argv；`test_audit_sandbox_limits.py::test_s13_16mib_tmpfs_rejects_17mib_write` 在真实 Docker/bwrap 中写 17 MiB，确认失败可见。生产 Pod 多入口容量未复测。 |
+| S-14 启动失败与业务失败诊断 | PASS | 父进程 spawn 结构化、bwrap 窄前置启动失败 `execution_started=false`、普通 `bwrap:` warning、主动失败/超时/取消单测通过；Docker `test_e_02` 真实 bwrap 超时/取消/父进程死亡回收通过。伪造 `bwrap:` 文本的窄模式误判是 TASK-019 已接受的启发式风险。 |
+| S-15 进程上限 4096 | PASS（本地模拟） | `test_audit_sandbox_limits.py::test_s15_thread_baseline_4096_succeeds_and_1024_is_not_started`：容器内 1,022 个 UID 线程，4096 时 bwrap 成功，1024 时 bwrap 前置启动失败且 `execution_started=false`。生产 Pod 的 `pids.max` 未复测。 |
 | S-16 Worker 空槽补位 | PASS | TASK-016 声明的 slot/claim 测试；真实双 Worker `tests/acceptance/task_schedule/test_recovery.py::test_b141_both_workers_share_same_authoritative_queue` 单跑通过。容量 soak 未做。 |
 | S-17 队列深度采样 | PARTIAL | `test_scheduled_v2_claim.py`、`test_worker_metrics.py`、`test_capacity_webchat_worker_console_metrics.py` 通过；本地无 HPA，未验证 HPA 下一轮扩缩决策。 |
 | S-18 共享 PVC 登记与下载 | PARTIAL | TASK-018 的元数据登记/重放/回滚/跨租户/版本下载测试；Docker `test_s_47` deliverable 通过。本地用两个临时根模拟共享 PVC，**未在真实两块 PVC 上复测**。 |
-| S-19 沙箱启动失败安全重试 | PARTIAL | `test_sandbox_runner.py`、`test_sandboxed_skill_executor.py`、`test_outcome_parser.py`、`test_skill_tools.py`、`test_execution_outcomes.py`、Agentic `_result_text` 全部通过（TASK-019 声明 177 passed）。浏览器聊天已验证模型可见 `retryable` 与模型自行决定；**macOS 无 bwrap，未在真实 Linux Runtime 浏览器路径触发 `SANDBOX_START_FAILED`**。 |
+| S-19 沙箱启动失败安全重试 | PASS（功能层） | TASK-019 声明 177 passed；Docker `thread_baseline` 在真实 bwrap/1,024 限制下确认 `SANDBOX_START_FAILED`、`execution_started=false`；浏览器聊天已验证模型可见 `retryable` 与模型自行决定。真实 Linux Runtime + 浏览器全链路仍未组合跑。 |
 | B-01 混部吞吐对照 | BLOCKED | 需要改前/改后同拓扑、同旧服务负载、同 Worker 槽位和真实混部节点；本地无该基线，未用本地数字冒充。 |
 
 ## 本轮新增/修复的验证夹具

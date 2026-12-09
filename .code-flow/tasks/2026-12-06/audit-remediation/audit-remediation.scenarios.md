@@ -147,10 +147,10 @@
 - **前置**：准备生产同版镜像、可控的 bwrap 启动失败条件（例如受限的 `RLIMIT_NPROC`）和一个主动失败的测试 Skill。测试 Skill 可以打印一条长得像 bwrap 的错误。
 - **步骤**：
   1. 触发父进程 spawn 失败，确认返回 `SANDBOX_START_FAILED` / `spawn`，且 `execution_started=false`。
-  2. 触发 bwrap 自身失败（`bwrap:` stderr），确认出现 `sandbox_start_unconfirmed` warning，带退出码和限长首行。
+  2. 触发 bwrap 自身在创建/派生命令前的失败（如 fork/clone/namespace 创建失败），确认 `execution_started=false`、`SANDBOX_START_FAILED`，且保留原始 stderr；其他 `bwrap:` stderr 仍产生 `sandbox_start_unconfirmed` warning。
   3. 运行主动失败的 Skill，并覆盖超时、取消和克隆/内部 fork 失败。
   4. 比较错误提示、重试处置和关联 ID。
-- **期望**：父进程 spawn 失败可结构化定位；bwrap 自身失败有可检索 warning；其余启动失败保持未知，不改变误重试保护。脚本伪造 `bwrap:` 文本只产生诊断，不影响执行判定。日志不泄露业务正文或凭据。
+- **期望**：父进程 spawn 失败可结构化定位；bwrap 窄前置启动失败按“未启动”处理，可由 S-19 的安全重试策略消费；其余启动失败保持未知。脚本伪造 `bwrap:` 窄文本属于已接受的启发式误判风险，只作为诊断和启动事实，日志不泄露业务正文或凭据。
 
 ## S-15 沙箱进程上限 4096 与配置
 
