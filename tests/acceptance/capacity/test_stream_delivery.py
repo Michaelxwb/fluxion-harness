@@ -972,7 +972,9 @@ async def _await_delivered(
     what: str,
     timeout: float,
 ) -> Mapping[str, Any]:
-    """等持久意图真实送达，同时把可核实的非终态拨回可重试（退避到期/运维核实）。
+    """等持久意图真实送达；`DEGRADED` 是已送达的替代形式（回复目标失效改主动发送）。
+
+    同时把可核实的非终态拨回可重试（退避到期/运维核实）。
 
     产品语义：UNKNOWN 保留核实、过期租约不自动回收、退避按平台设置指数增长。本用例验证
     「意图已持久 + 恢复拓扑就绪后能真实送达」，所以恢复后允许等价于时间前进/运维核实的
@@ -983,7 +985,7 @@ async def _await_delivered(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         row = _wecom_notification(stack.database_url, run_id)
-        if row is not None and row["delivery_state"] == "DELIVERED":
+        if row is not None and row["delivery_state"] in ("DELIVERED", "DEGRADED"):
             return row
         db_execute(
             stack.database_url,
@@ -1014,8 +1016,8 @@ async def test_e19_gateway_restart_persistent_intent_delivers_proactively(
        增长、冻结回执的 outcome ≠ DELIVERED —— 不把占位/尝试当送达，且失败可追溯；
     ⑤ 恢复：替换 Runtime 副本与 Connector 进程（都没有内存订阅/回调记忆）+ 回复窗口失效
        → 起新 Gateway（新端口）→ 稳定入口重指新 Gateway。交付只能来自 PG 上的持久意图：
-       `aibot_send_msg` 真实帧到达探针、正文 = Run 终态正文、行落 DELIVERED 且首次结果为
-       DELIVERED；同键只真实送达一次；
+       `aibot_send_msg` 真实帧到达探针、正文 = Run 终态正文、行落成功态（DELIVERED，或原回复目标被删后主动
+       发送的 DEGRADED）、首次结果为 delivered=true；同键只真实送达一次；
     ⑥ 发送失败保持可追溯重试、不标送达：注入渠道发送失败 → 行回 PENDING（attempt 增长、无送达
        结果）；清除注入后重投成功（同一稳定键）。
     """

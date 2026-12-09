@@ -212,7 +212,11 @@ async def test_b126_endpoint_and_tenant_are_part_of_the_key(
                 "external_user_id": f"b126-ext-{uuid.uuid4().hex[:8]}",
                 "bind_code": bind_code,
             },
-            headers={"X-Tenant-Id": gateway_stack.tenant_id, "Idempotency-Key": key},
+            headers={
+                "X-Tenant-Id": gateway_stack.tenant_id,
+                "X-Internal-Service": INTERNAL_TOKEN,
+                "Idempotency-Key": key,
+            },
         )
     assert bind_response.status_code == 200, bind_response.text
 
@@ -246,7 +250,11 @@ async def test_b126_bind_and_new_replay_have_single_side_effect(
         "bind_code": bind_code,
     }
     async with httpx.AsyncClient(base_url=gateway_stack.console_url, timeout=10.0) as console:
-        headers = {"X-Tenant-Id": gateway_stack.tenant_id, "Idempotency-Key": key}
+        headers = {
+            "X-Tenant-Id": gateway_stack.tenant_id,
+            "X-Internal-Service": INTERNAL_TOKEN,
+            "Idempotency-Key": key,
+        }
         first = await console.post(BIND_PATH, json=payload, headers=headers)
         replay = await console.post(BIND_PATH, json=payload, headers=headers)
     assert first.status_code == 200, first.text
