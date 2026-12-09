@@ -234,6 +234,7 @@
 - [2026-12-09T08:03:48.180Z] started tests=730837c0e064
 - [2026-12-09] 浏览器 E2E 全部场景通过；1440×900/1280×800 检查发现关系 Tab footer 被表格推出可视区，已改为表格内部滚动（`.agent-relation-table`）；证据见 `agent-detail-relation-pagination.e2e-report.md`。
 - [2026-12-09] 按字段调整四个关系列表列宽（名称/标识/时间/操作等），并补列宽契约断言；四个表格适配抽屉内容宽度。
+- [2026-12-09] `DataTable` 在竖向滚动条出现时按 body 可用宽度分配列宽，消除详情表的 8px 横向滚动条。
 
 ### Verification
 

@@ -164,7 +164,7 @@ IM 接入激活:
 
 四个关系列表按字段重新分配列宽（`AgentRelationTabs.tsx`）：Skill/MCP 的名称与标识各 220 起步，用户标识 180 / 名称 220 / 授权时间 170，通道名称 130 / Bot ID 180 / 聊天地址 170；剩余宽度只分给主展示字段（`columnGrowth`），单操作列 90、通道双操作列 120。四个表格宽度与抽屉内容一致（872），字段不再全部落回默认 176。
 
-截图：`column-width-1440-skill.png`、`column-width-1440-mcp.png`、`column-width-1440-users.png`、`column-width-1440-channels.png`。四个表格在 1280×800 下会出现约 8px 的横向滚动条占位（来自竖向滚动条），不影响列内容；1440×900 下用户授权与 IM 接入无可见横向滚动。
+截图：`column-width-1440-skill.png`、`column-width-1440-mcp.png`、`column-width-1440-users.png`、`column-width-1440-channels.png`。`DataTable` 在竖向滚动条出现时按 body 可用宽度分配列宽，消除 8px 横向滚动条；1920×1080、1440×900、1280×800 实测 `body scrollWidth == clientWidth`。截图：`no-hscroll-1920x1080-skill.png`、`no-hscroll-1440x900-skill.png`、`no-hscroll-1280x800-channels.png`。
 
 ## 说明
 
