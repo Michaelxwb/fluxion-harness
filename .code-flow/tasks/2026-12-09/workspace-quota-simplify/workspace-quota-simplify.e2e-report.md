@@ -83,38 +83,129 @@
 
 **结论**: PASS（S-03）。企业微信真实渠道与 WebChat 使用同一套维护 Run/模型直接清理闭环，无需页面/深链。
 
-### S-06 中文默认 + 英文页面（部分）
+### S-05 英文默认 + 中文页面
 
-**步骤**: Console 页面右上角切到 English，打开 `/users`，用 Network 捕获真实请求。
+**准备**: 在 `control.platform_setting` 追加 revision 27（仅把 `locale.default_locale` 改为 `en-US`，其余设置不动），页面语言保持中文。
 
 **实际观察**:
-- 页面 UI 显示 `User Management`（页面语言 = English）。
-- 请求 `GET /api/v1/users?page=1&page_size=15` 的请求头为 `x-locale: zh-CN`（租户默认语言 = 中文）。
-- 说明：页面 i18n 与接口 `msg` 语言已解耦，符合“页面语言跟右上角，接口 `msg` 跟默认语言”。
+- 页面 UI 仍为中文（`用户管理`）。
+- 重新加载后 `GET /api/v1/users?page=1&page_size=15` 的请求头 `x-locale: en-US`，响应 `msg` 为 `Success`（英文）。
+- 在中文页面让 Agent 执行 workspace `pwd`（DB 准入记录超额）：工具返回
+  `Workspace quota exceeded: workspace storage uses 524288001 of 524288000. Reply "clean up workspace" to clean up.`
+  聊天固定回执为英文，页面 UI 不受影响。
+- Run `ae6ee19e-...`（COMPLETED）；TOOL_CALL 错误正文为上述英文。
 
-**未覆盖**: 只验证了页面 UI 与接口请求头；未在英文页面触发并核对聊天固定回执正文，未做英文默认 + 中文页面的 S-05 组合。合同/前端测试已覆盖默认语言来源。
+**结论**: PASS（S-05）。默认语言决定接口 `msg` 与聊天固定回执，页面右上角语言只决定页面文案。
+
+### S-06 中文默认 + 英文页面
+
+**准备**: 追加 revision 28 把 `locale.default_locale` 恢复 `zh-CN`，页面右上角切到 English。
+
+**实际观察**:
+- 页面 UI 为英文（`User Management`）。
+- 重新加载后 `GET /api/v1/users?page=1&page_size=15` 的请求头 `x-locale: zh-CN`，响应 `msg` 为 `成功`。
+- 在英文页面用新会话触发 workspace 超额：工具返回
+  `工作区已超限：工作区容量 已用 524288001，上限 524288000。回复“清理工作区”可进入清理。`
+  聊天固定回执为中文。
+- Run `89cbde91-...`（COMPLETED，新会话 `f456b17f-...`）。
+
+**结论**: PASS（S-06）。页面 i18n 与接口 `msg` / 聊天固定回执已完全解耦。
 
 ### B-04 旧管理页/入口
 
 浏览器聊天页只有对话/任务两个视图；没有“管理工作区”按钮、文件浏览弹窗或 `workspaceConversation` 入口。老管理页删除由 `tests/contracts/test_workspace_simplification_contract.py` 守卫。
 
-## 未执行 / 仅自动化覆盖
+### E-01 用户不确认/取消删除
 
-- **S-05 英文默认 + 中文页面**: 为避免改租户默认语言影响其他验证，未在真实浏览器执行。
-- **S-06 聊天固定回执**: 只验证了页面 UI 和接口请求头；未在英文页面触发并核对聊天固定回执正文。
-- **E-01/E-02 取消/中断**: 未执行（自动化覆盖了维护 lease/超限路径，未覆盖真实浏览器取消）。
-- **E-03 默认语言不可读**: 未做真实浏览器/服务故障注入；合同测试覆盖回落路径，未做 E2E。
-- **E-04 清理后扫描失败**: 未做浏览器注入；`tests/acceptance/user_skill_sandbox/test_workspace_cleanup_dialogue.py` 已覆盖扫描失败保留原记录。
-- **B-02 四维度**: 未在浏览器逐一制造用户总量/文件数超额；策略单测覆盖。
-- **B-03 非交互触发**: 未用定时任务重复；代码用 `input_message_id` 限制交互消息，单测覆盖触发词，未做真实定时 Run。
+**步骤**: DB 准入记录置为超额 `524288001`；WebChat 回复 `清理工作区`（Run `df9fdf10-...`，COMPLETED），Bot 列出可清理项并请求确认；随后回复 `先不删除，取消清理。`（Run `21c9c625-...`，COMPLETED）。
+
+**实际观察**: Bot 回复“好，已取消，未删除任何文件”，工作区文件全部保留（包括预置的 `cancel-test.zip`、`interrupt-test.zip`）；对话可继续，之后仍可再次发起清理。
+
+**结论**: PASS（E-01）。
+
+### E-02 维护对话被取消或中断
+
+**步骤**: 写入 `interrupt-test.zip` 并把 DB 准入记录置为超额；回复 `清理工作区`（Run `23d28435-...`），维护 Run 执行了一次工作区列举（execute OK），进入 `WAITING_INPUT`。在输入区输入 `/stop` 并确认“确认停止”。
+
+**实际观察**:
+- Run `23d28435-...` 状态变为 `CANCELLED`，`cancel_requested=true`（14:43:26）。
+- 停止后没有再派发新的删除或 shell 命令；`interrupt-test.zip` 仍存在（12 bytes），没有部分删除。
+- 之后新的维护 Run（`清理工作区`、`clean`、`clean up workspace`）仍能进入；普通任务在用量刷新后按实际用量恢复（`pwd` 退出码 0）。
+
+**结论**: PASS（E-02）。停止不会回滚已发生事实，也不会伪成功；下一次维护/普通任务可继续。
+
+### E-03 默认语言暂不可读
+
+**步骤**: 追加 revision 29，把 `locale.default_locale` 写为非法值 `xx-XX`，使设置解析抛 `PlatformSettingsError`；刷新聊天页并观察。
+
+**实际观察**:
+- 聊天页明确显示 `Failed to load the chat configuration. Please retry.`（带 Retry 按钮），没有空白页或未处理异常。
+- /auth/me 仍返回 200，`default_locale: zh-CN`（目录默认回退），页面可用。
+- Console 日志出现 `console_default_locale_unavailable ... error=PlatformSettingsError` 与 `chat_default_locale_unavailable ...`，均带 `locale=zh-CN` 回退 warning。
+- 恢复 revision 30（zh-CN）后点击 Retry，页面正常加载并恢复会话。
+
+**结论**: PASS（E-03）。设置源损坏显式失败并回退目录默认 + warning，不阻断页面/登录；本次未出现静默异常。
+
+### E-04 清理后统计失败
+
+**步骤**: 写入 `e04-delete-me.zip`；在真实工作区创建不可读目录 `e04-locked`（`chmod 000`）；删除文件后调用生产 `WorkspaceStore.refresh_usage`；再在 WebChat 回复 `清理工作区`。
+
+**实际观察**:
+- `refresh_usage` 抛 `WorkspaceUnavailable`（目录不可读），DB 准入记录保持 `524288001 / 3`，没有写入部分值。
+- 维护 Run `a0c8d5fe-...` 能列举文件并说明“实际占用 3.6 MB / 配额计数 500 MiB”，但刷新失败后记录仍为 `524288001 / 3`；回复“先不删”后 Run COMPLETED，没有删除。
+- 解除目录权限后再次回复 `清理工作区`（Run `c4995b15-...`），刷新成功，DB 变为 `2052171 / 516`；随后普通 `pwd` 的 execute 审计为 OK（`3a312a3b-...`，14:58:37）。
+- 最终清理测试文件并再次刷新：`2052150 / 514`。
+
+**结论**: PASS（E-04）。扫描失败保留原准入记录并显式可见；再次进入维护对话刷新成功后普通任务恢复。
+
+### B-02 四个配额维度
+
+分别用真实 `WorkspaceStore.metadata.record_usage` 制造超额，并让 Agent 执行 workspace `pwd`，实际返回的 TOOL_CALL 错误正文为：
+
+| 维度 | 实际返回 |
+| --- | --- |
+| 工作区容量 | `工作区已超限：工作区容量 已用 524288001，上限 524288000。` |
+| 工作区文件数 | `工作区已超限：工作区文件数 已用 5001，上限 5000。` |
+| 用户总容量 | `工作区已超限：用户总容量 已用 526340151，上限 524288000。` |
+| 用户总文件数 | `工作区已超限：用户总文件数 已用 5515，上限 5000。` |
+
+**说明**: 用户总量维度用一个临时 Agent 工作区叠加超额记录验证（`user_size = 524288001 + 2052150`），验证后已删除该临时工作区与目录；四个维度分别命中、没有互相误报。
+
+**结论**: PASS（B-02）。
+
+### B-03 触发词变体与不触发场景（交互部分）
+
+**触发变体**（每次先重置 DB 超额）:
+
+- `清理`：Run `1b062f00-...`，维护模式执行 workspace shell（execute OK），列出文件并请求确认。
+- `clean`：Run `31cd3d1e-...`，维护模式执行 workspace shell（execute OK），给出选项并等待回答；回答“先不删”后 COMPLETED，无删除。
+- `clean up workspace`：Run `eb778788-...`，维护模式执行 workspace shell（execute OK），给出选项并等待；回答“先不删除”后 COMPLETED，无删除。
+- `清理工作区`：S-02/S-03/E-01/E-04 多次验证，均进入维护 Run。
+
+**不触发文本**:
+
+- `清一下`：Run `1b99a40f-...` 按普通 Run 准入，execute 返回 `WORKSPACE_QUOTA_EXCEEDED`（`ERROR` 审计 14:48:46/51），没有进入维护模式。
+- `删除所有东西`：按普通 Run 处理，只询问删除范围；回答“取消，不删”（选项 4）后 COMPLETED，没有删除任何文件。
+
+**旁路观察**: 旧会话里一次 `clean` 在未执行任何 workspace 命令前就调用 ask_user；用户回答“先列出...”形成续跑时，`workspace_maintenance` 按消息判定未命中，execute 被配额拒绝，Run 以 `RUN_NO_PROGRESS` 失败。此时再回复 `清理工作区` 即可恢复（后续同类验证均通过）。这是“仅当前交互消息命中触发词才豁免”的既定口径，不是本次改动引入的回归。
+
+**定时/系统消息**: 本次未创建真实 AGENTIC 定时任务（dev 无现成任务，新建需 Draft+确认+等待触发）。代码路径上维护标记只在 Runtime executor 中由 `input_message_id` 非空的交互消息派生；Worker 的定时 Agentic 执行栈不经过该判定，也不能获得 `quota_exempt`。因此定时/系统消息不会进入维护模式，但这一条只做了代码路径核对，没有真实定时 Run 的 E2E。
+
+**结论**: 交互触发/不触发 PASS；定时/系统消息部分为代码路径核对（未跑真实定时任务）。
+
+## 未执行
+
+- **B-03 定时/系统消息的真实定时 Run**: 未创建真实 AGENTIC 定时任务；该条只做了代码路径核对（见 B-03）。其余场景均已执行。
 
 ## 证据
 
-- WebChat 截图: `.data/e2e/workspace-quota-simplify/chat-cleanup.png`
+- WebChat 截图: `.data/e2e/workspace-quota-simplify/chat-cleanup.png`、`webchat-e02-cancelled.png`、`webchat-e03-settings-invalid.png`
 - 企微截图: `.data/e2e/workspace-quota-simplify/wecom-quota.png`、`wecom-list.png`、`wecom-cleanup.png`
 - 真实工作区: 上述路径
-- 网络请求头: `x-locale: zh-CN`（页面 English）
-- 清理后工作区实际用量（外部脚本）: `WorkspaceUsage(size_bytes=2052150, file_count=514)`；`pwd` 退出码 0。
+- S-05 网络头: 页面中文时 `x-locale: en-US`，`msg: Success`（revision 27）
+- S-06 网络头: 页面英文时 `x-locale: zh-CN`，`msg: 成功`（revision 28）
+- 语言设置版本: 27（en-US）→ 28（zh-CN）→ 29（非法 xx-XX）→ 30（zh-CN 恢复）
+- 最终工作区实际用量（外部脚本）: `WorkspaceUsage(size_bytes=2052150, file_count=514)`；`pwd` 退出码 0。
 
 ## 关于“第一次 pwd 就失败 / 500 MiB 但实际只有 3.6 MB”的说明
 
@@ -135,5 +226,6 @@
 ## 备注
 
 - 真实浏览器首次进入 `/chat` 时，页面可能沿用已有的 Chat 会话；本次使用已登录的 `Jahan` 会话，未使用 Console admin 的 `E2E User 0001` token 重新交换。
-- 80%/79%/超额 DB 值由验收脚本写入；验证结束后已删除测试文件 `keep.txt` 并再次 `refresh_usage`，DB 用量回到真实扫描值。
-- 本次未改代码；E2E 发现的行为与设计一致，没有发现需要追加修复的阻塞问题。
+- 80%/79%/超额 DB 值由验收脚本写入；验证结束后已删除测试文件（`keep.txt`、`cancel-test.zip`、`interrupt-test.zip`、`e04-delete-me.zip`）并再次 `refresh_usage`，DB 用量回到真实扫描值 `2052150 / 514`；测试用临时 Agent 工作区已删除。
+- 平台设置按 append-only 追加 revision 27–30 完成语言切换与恢复，最终当前版本为 revision 30（`zh-CN`）；页面语言已恢复中文。
+- 本次未改代码；E2E 发现的行为与设计一致，除 B-03 中“维护 Run 在未扫描前调用 ask_user、续跑按新消息判定”的既定口径外，没有发现需要追加修复的阻塞问题。
