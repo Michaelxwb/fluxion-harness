@@ -977,7 +977,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
   - task-016-regression PASS exit=0
 ## TASK-017: 队列深度改用周期采样
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#165-队列深度移出领取热路径
 - **Scenarios**: S-17, B-01
@@ -1006,10 +1006,10 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Checklist
 
-- [ ] 领取热路径的 SQL 不包含队列深度查询。
-- [ ] 周期采样筛选与真实领取一致，覆盖取消、过期、等待和调度槽限制。
-- [ ] 启动首样本、采样失败和恢复可观测，故障不阻断领取或伪造零值。
-- [ ] 保留指标原有 HPA 口径，实测记录采样延迟。
+- [x] 领取热路径的 SQL 不包含队列深度查询。
+- [x] 周期采样筛选与真实领取一致，覆盖取消、过期、等待和调度槽限制。
+- [x] 启动首样本、采样失败和恢复可观测，故障不阻断领取或伪造零值。
+- [x] 保留指标原有 HPA 口径，实测记录采样延迟。
 
 ### Spec Delta
 
@@ -1028,11 +1028,13 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T02:11:31.933Z] started tests=9e401c33116e
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T02:11:53.765Z PASS commands=1/1 executed=1 deduped=0 elapsed=21705ms tests=9e401c33116e head=27774b345133 dirty=1
+  - task-017-regression PASS exit=0
 ## TASK-018: 共享 PVC 产物元数据登记
 
 - **Status**: draft

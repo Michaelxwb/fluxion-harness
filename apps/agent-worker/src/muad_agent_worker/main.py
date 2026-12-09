@@ -355,6 +355,7 @@ def _register_loops(
     )
 
     add("worker.claim", worker.run_forever, settings.worker_poll_interval_sec)
+    add("worker.queue_depth", worker.run_queue_depth_forever, settings.worker_poll_interval_sec)
     add("worker.maintenance", worker.run_maintenance_forever, settings.run_reaper_interval_sec)
     add("worker.async_sweep", worker.run_async_sweep_forever, settings.worker_poll_interval_sec)
     add("worker.scheduler.fire", scheduler.run_fire_forever, settings.scheduler_poll_interval_sec)

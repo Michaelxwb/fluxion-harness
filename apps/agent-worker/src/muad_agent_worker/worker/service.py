@@ -427,6 +427,18 @@ class WorkerLoop:
                     task.cancel()
             await asyncio.gather(hint, released, return_exceptions=True)
 
+    async def run_queue_depth_forever(self) -> None:
+        """周期采样可领取队列深度；与领取事务独立，失败保留上次成功值。"""
+        while True:
+            try:
+                await self._claimer.sample_queue_depth()
+            except Exception:
+                logger.exception("worker_queue_depth_sample_failed")
+                record_loop_tick("worker.queue_depth", "failed")
+            else:
+                record_loop_tick("worker.queue_depth", "ok")
+            await asyncio.sleep(self._settings.worker_poll_interval_sec)
+
     async def run_maintenance_forever(self) -> None:
         """维护循环：Task 租约回收的**独立节拍**（design §3.2「reclaim/调度/投递独立循环」）。
 

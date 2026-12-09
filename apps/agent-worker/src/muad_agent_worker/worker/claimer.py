@@ -232,7 +232,6 @@ class TaskClaimer:
         async with self._session_factory() as session:
             async with session.begin():
                 claimed_at = now if now is not None else await database_now(session)
-                record_gauge(TASK_QUEUE_DEPTH_METRIC, float(await _claimable_depth(session, claimed_at)))
                 candidate = await self._prefilter(session, claimed_at)
                 if candidate is None:
                     return None
@@ -244,6 +243,14 @@ class TaskClaimer:
                 await session.flush()
         increment(TASK_CLAIM_METRIC)
         return task
+
+    async def sample_queue_depth(self, *, now: datetime | None = None) -> int:
+        """周期采样可领取深度；与领取事务独立，失败不伪造零值。"""
+        async with self._session_factory() as session:
+            moment = now if now is not None else await database_now(session)
+            depth = await _claimable_depth(session, moment)
+        record_gauge(TASK_QUEUE_DEPTH_METRIC, float(depth))
+        return depth
 
     async def _prefilter(self, session: AsyncSession, moment: datetime) -> ClaimCandidate | None:
         """无锁预筛（**不**是正确性保证）：只挑一条"看起来领得到"的候选。

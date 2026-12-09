@@ -135,6 +135,22 @@ async def _state(tenant: TenantContext, task_id: uuid.UUID) -> dict[str, Any]:
 # --------------------------------------------------------------- QUEUE 的 FIFO 与槽位
 
 
+async def test_claim_hot_path_does_not_sample_queue_depth(
+    tenant: TenantContext, monkeypatch
+) -> None:
+    task = await persist_task(tenant, status="QUEUED", not_before=datetime.now(UTC))
+
+    async def _fail_depth(*_args: object, **_kwargs: object) -> int:
+        raise AssertionError("queue depth must not run in the claim transaction")
+
+    monkeypatch.setattr("muad_agent_worker.worker.claimer._claimable_depth", _fail_depth)
+    claimer = TaskClaimer(tenant.session_factory, tenant.settings)
+
+    claimed = await claimer.claim_one("worker-no-depth")
+
+    assert claimed is not None and claimed.id == task.id
+
+
 async def test_queue_claims_fifo_by_scheduled_at_then_create_time(tenant: TenantContext) -> None:
     """QUEUE 按 `(scheduled_at, create_time)` FIFO 领取，且同一 Schedule 不并行（B-05）。"""
     schedule, revision = await _schedule(tenant)
