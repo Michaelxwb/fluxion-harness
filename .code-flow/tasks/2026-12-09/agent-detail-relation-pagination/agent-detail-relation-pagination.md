@@ -187,7 +187,7 @@
 - **Scenarios**: S-01, S-04, E-01, B-01
 - **Spec-Refs**: ui/harness-ui, frontend/harness-frontend, im/harness-im
 - **Paths**: apps/console-platform/frontend/src/modules/agent-management/AgentDetailSideSheet.tsx, apps/console-platform/frontend/src/modules/agent-management/relation/AgentRelationTabs.tsx, apps/console-platform/frontend/src/modules/agent-management/services/agents.ts, apps/console-platform/frontend/src/modules/agent-management/ChannelFormModal.tsx, tests/frontend/test_agent_detail_relation_pagination_contract.py, tests/frontend/test_agent_detail_contract.py
-- **E2E**:
+- **E2E**: agent-detail-relation-pagination.e2e-report.md
 - **Skip-Tests**:
 - **Skip-Reason**:
 
@@ -232,6 +232,7 @@
 
 - [2026-12-09] created
 - [2026-12-09T08:03:48.180Z] started tests=730837c0e064
+- [2026-12-09] 浏览器 E2E 全部场景通过；1440×900/1280×800 检查发现关系 Tab footer 被表格推出可视区，已改为表格内部滚动（`.agent-relation-table`）；证据见 `agent-detail-relation-pagination.e2e-report.md`。
 
 ### Verification
 

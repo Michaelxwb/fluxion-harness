@@ -90,7 +90,7 @@ export function AgentSkillsTab(props: AgentRelationTabProps) {
   };
 
   return (
-    <>
+    <div className="agent-relation-table">
       <RemoteRelationPicker
         testId="bind-skill-select"
         refreshToken={pickerToken}
@@ -153,7 +153,7 @@ export function AgentSkillsTab(props: AgentRelationTabProps) {
           />
         </>
       )}
-    </>
+    </div>
   );
 }
 
@@ -190,7 +190,7 @@ export function AgentMcpTab(props: AgentRelationTabProps) {
   };
 
   return (
-    <>
+    <div className="agent-relation-table">
       <RemoteRelationPicker
         testId="bind-mcp-select"
         refreshToken={pickerToken}
@@ -253,7 +253,7 @@ export function AgentMcpTab(props: AgentRelationTabProps) {
           />
         </>
       )}
-    </>
+    </div>
   );
 }
 
@@ -292,7 +292,7 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
   };
 
   return (
-    <>
+    <div className="agent-relation-table">
       {isAdmin ? (
         <RemoteRelationPicker
           testId="grant-user-select"
@@ -353,7 +353,7 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
           />
         </>
       )}
-    </>
+    </div>
   );
 }
 
@@ -415,7 +415,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
     }));
 
   return (
-    <>
+    <div className="agent-relation-table">
       <Button
         theme="solid"
         data-testid="create-channel"
@@ -538,6 +538,6 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
           void mutate();
         }}
       />
-    </>
+    </div>
   );
 }

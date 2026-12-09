@@ -1354,6 +1354,11 @@ body {
 
 .app-detail-sheet .semi-banner { margin-bottom: 16px; border-radius: 6px; }
 .app-detail-sheet .semi-table { max-width: 100%; overflow-x: auto; }
+/* 关系 Tab：表格内部滚动，分页 footer 在 1440×900 / 1280×800 下保持可见。 */
+.app-detail-sheet .agent-relation-table .semi-table-body {
+  max-height: calc(100vh - 380px);
+  overflow-y: auto;
+}
 .app-detail-sheet .semi-sidesheet-close { flex-shrink: 0; }
 
 .app-detail-sheet pre {
