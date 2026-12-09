@@ -235,3 +235,55 @@
 - 尚未执行
 - 2026-12-09T14:06:02.901Z PASS commands=1/1 executed=1 deduped=0 elapsed=4809ms tests=a6a79fb2ab6a head=13d98f3a4bb4 dirty=1
   - workspace-cleanup-dialogue PASS exit=0
+
+## TASK-005: 清理旧管理提示文案与守卫
+
+- **Status**: done
+- **Depends**: TASK-004
+- **Source**: workspace-quota-simplify.backend.design.md#3.4、workspace-quota-simplify.frontend.design.md#3.5
+- **Scenarios**: S-02, B-04
+- **Spec-Refs**: api/harness-api, im/harness-im, i18n/harness-i18n
+- **Paths**: config/api-messages.yaml, tests/contracts/test_workspace_simplification_contract.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "workspace-quota-catalog",
+    "argv": ["uv", "run", "pytest", "-q", "tests/contracts/test_workspace_simplification_contract.py", "tests/agent_core/test_failure_hints.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+删除已不存在的“管理工作区/重新统计用量”配额提示，改为回复“清理工作区”；删除守卫同时检查目录中没有旧管理入口文案。
+
+### Checklist
+
+- [x] 配额目录不再出现管理工作区/重新统计用量。
+- [x] 默认语言提示指向“清理工作区”/“clean up workspace”。
+- [x] 守卫测试通过。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09T14:07:03.136Z] started tests=0e4ff01beba3
+
+### Verification
+
+- 尚未执行
+- 2026-12-09T14:07:06.420Z PASS commands=1/1 executed=1 deduped=0 elapsed=3165ms tests=0e4ff01beba3 head=e278c13faab7 dirty=1
+  - workspace-quota-catalog PASS exit=0

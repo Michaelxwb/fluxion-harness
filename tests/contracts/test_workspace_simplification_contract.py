@@ -99,6 +99,14 @@ def test_removed_management_symbols_are_absent_from_source() -> None:
     assert not hits, "workspace management surface reappeared:\n" + "\n".join(hits)
 
 
+def test_quota_catalog_points_to_dialogue_cleanup_only() -> None:
+    catalog = (ROOT / "config/api-messages.yaml").read_text(encoding="utf-8")
+    assert "管理工作区" not in catalog
+    assert "重新统计用量" not in catalog
+    assert "清理工作区" in catalog
+    assert "clean up workspace" in catalog
+
+
 def test_workspace_shell_and_quota_reads_still_exist() -> None:
     workspace_store = ROOT / "packages/agent-core/src/muad_agent_core/sandbox/workspace.py"
     workspace_shell = ROOT / "packages/agent-core/src/muad_agent_core/sandbox/workspace_shell.py"

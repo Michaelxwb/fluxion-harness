@@ -553,8 +553,8 @@ codes:
   WORKSPACE_QUOTA_EXCEEDED:
     http_status: 413
     messages:
-      zh-CN: 工作区超过配额。可回复“管理工作区”查看并清理文件，或回复“重新统计用量”刷新记录。
-      en-US: The workspace exceeded its quota; clean it up and retry
+      zh-CN: 工作区超过配额。回复“清理工作区”进入清理。
+      en-US: The workspace exceeded its quota. Reply "clean up workspace" to clean up.
 
   WORKSPACE_UNAVAILABLE:
     http_status: 503
