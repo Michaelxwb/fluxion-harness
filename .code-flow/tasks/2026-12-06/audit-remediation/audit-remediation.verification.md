@@ -3,7 +3,7 @@
 - 验证日期：2026-12-09
 - 代码基线：`9ef2abd5`（含 TASK-019 与验收夹具修复）
 - 本地环境：macOS，dev-unsafe 运行态 + Docker `linux/amd64` bwrap 探针；真实 PostgreSQL/Redis（Docker 探针内为真实 bwrap）
-- 结论：**S-01..S-19 的代码路径均有本地证据；S-11、S-17、S-18 的生产形态仍缺一项环境条件；B-01 未做混部基线对比。**
+- 结论：**S-01..S-19 的代码路径均有本地证据；S-17、S-18 的生产形态仍缺环境条件；B-01 未做混部基线对比。**
 
 ## 结果总表
 
@@ -18,7 +18,7 @@
 | S-08 平台设置故障与投递 | PASS | `tests/agent_runtime/test_message_delivery.py`、`test_capacity_webchat_delivery_pump.py`；Worker outbox/投递测试。设置故障保留 attempts、耗尽结算 FAILED、慢批次监督语义由单测覆盖。 |
 | S-09 DST 与 1,000 条积压 | PASS | `tests/agent_worker/test_scheduler_misfire.py`、`test_scheduled_v2_recurrence.py`；`test_scheduler.py::test_due_backlog_drains_at_one_moment_with_one_settings_fetch` 单跑通过（1,000 条同一时刻到期、一个 moment 清空）。全量同批跑时该用例曾受共享状态影响只跑到 516，单跑复现通过。 |
 | S-10 嵌套 Batch 与混合消息 | PASS | `tests/agent_worker/test_batch_fanin.py::test_b119_partial_terminal_keeps_parent_waiting_and_releases_next_child` 单跑通过；`tests/im_core/test_inbound_batch.py`、`tests/gateway/test_inbound_batch_failure.py` 通过。全量同批跑时该用例曾因共享任务状态失败，单跑复现通过。 |
-| S-11 大 Skill 与长 Run | PARTIAL | `tests/console_skill/test_validator_boundaries.py`、`test_skill_context_window.py`、`tests/agent_core/test_skill_context_window.py`；`tests/im_connector/test_outbound_frame_pacing.py`、`test_reply_store_ttl.py`；Docker `test_s_11` workspace shell 3 条通过。**未跑真实 6 分钟 WeCom Run**，只验证了 TTL/分页/帧节拍与 workspace shell。 |
+| S-11 大 Skill 与长 Run | PASS | `tests/console_skill/test_validator_boundaries.py`、`test_skill_context_window.py`；`tests/im_connector/test_outbound_frame_pacing.py`、`test_reply_store_ttl.py`；Docker `test_s_11` workspace shell 3 条通过。`test_s11_long_skill_run_reuses_the_original_stream[360]` 用真实 WeCom 栈和 SYNC 长 Skill 跑 **383.86s**，终态答案经 `aibot_respond_msg` 回到原 stream，`aibot_send_msg` 为空。 |
 | S-12 Webhook 超大 body | DEFERRED | `tests/gateway/test_webhook_channel.py`、`tests/architecture/test_k8s_deploy_manifests.py` 通过；基础 ingress 无 `/channels`（架构断言）。按场景说明在未暴露时标记 deferred；暴露后的 413/chunked 实测未做。 |
 | S-13 临时空间默认/覆盖 | PASS | `test_settings_tmpfs_limit_reaches_bwrap_size` 验证 16 MiB 进入 bwrap argv；`test_audit_sandbox_limits.py::test_s13_16mib_tmpfs_rejects_17mib_write` 在真实 Docker/bwrap 中写 17 MiB，确认失败可见。生产 Pod 多入口容量未复测。 |
 | S-14 启动失败与业务失败诊断 | PASS | 父进程 spawn 结构化、bwrap 窄前置启动失败 `execution_started=false`、普通 `bwrap:` warning、主动失败/超时/取消单测通过；Docker `test_e_02` 真实 bwrap 超时/取消/父进程死亡回收通过。伪造 `bwrap:` 文本的窄模式误判是 TASK-019 已接受的启发式风险。 |
@@ -53,4 +53,6 @@ uv run pytest -q tests/acceptance/im_gateway
 uv run pytest -q tests/acceptance/task_schedule/test_recovery.py::test_b141_both_workers_share_same_authoritative_queue
 # S-13/S-14 真实 bwrap Docker 探针
 uv run pytest -q tests/acceptance/user_skill_sandbox/test_e_01.py tests/acceptance/user_skill_sandbox/test_e_02.py
+# S-11 六分钟长 Skill Run（默认 acceptance 排除 capacity_load）
+uv run pytest -q 'tests/acceptance/capacity/test_stream_delivery.py::test_s11_long_skill_run_reuses_the_original_stream[360]'
 ```

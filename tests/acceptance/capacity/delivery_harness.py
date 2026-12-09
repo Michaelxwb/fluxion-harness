@@ -4,7 +4,7 @@
 
 - 种子写的是本栈独立库（`muad_acc_*`）里的真实 control/runtime 行：模型/凭据/Agent/网页入口
   （WEBCHAT）/企微机器人（WECOM）/用户/授权/Token；可选的 Skill 包是共享卷上的真 zip
-  （`build_skill_zip`，checksum 与 PG 登记一致）；
+  （`_capacity_skill_zip`，checksum 与 PG 登记一致）；
 - PG 读写走真实 asyncpg（参数化绑定）；Redis/PG 故障注入由调用方用 `probes.FaultProxy` 的
   真实 TCP 转发器完成，本模块不提供任何"假故障"；
 - 探针控制面、`/metrics` 抓取、网关/Runtime 的真实 HTTP 调用都是本模块的观测原语；
@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import tempfile
 import time
 import uuid
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -50,7 +52,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from tests.acceptance.capacity.stack import DatastoreHandle, run_async
 from tests.acceptance.datastores import create_datastore, seed_platform_settings
-from tests.acceptance.task_schedule.environment import build_skill_zip
 from tests.capacity.metrics import parse_prometheus_text
 from tests.capacity.profile import CapacityProfile
 
@@ -97,6 +98,64 @@ DEFAULT_SKILL_SCRIPT = (
     "print(json.dumps({'attempt': attempt, 'probe': payload.get('probe'),"
     " 'child': None if child is None else child.pid, 'pid': os.getpid()}))\n"
 )
+
+_CAPACITY_SKILL_CONTRACT: dict[str, Any] = {
+    "version": 1,
+    "invocation": "stdin",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "sleep_sec": {"type": "number"},
+            "retry_sleep_sec": {"type": "number"},
+            "pid_file": {"type": "string"},
+            "probe": {},
+        },
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+_CAPACITY_SKILL_FRONTMATTER: dict[str, Any] = {
+    "name": "capacity-probe",
+    "description": "capacity delivery probe skill",
+    "invocation_contract": _CAPACITY_SKILL_CONTRACT,
+}
+_CAPACITY_SKILL_MD = """---
+name: capacity-probe
+description: capacity delivery probe skill
+invocation_contract:
+  version: 1
+  invocation: stdin
+  schema:
+    type: object
+    properties:
+      sleep_sec:
+        type: number
+      retry_sleep_sec:
+        type: number
+      pid_file:
+        type: string
+      probe: {}
+    required: []
+    additionalProperties: false
+---
+
+Capacity delivery probe skill.
+"""
+
+
+def _capacity_skill_zip(root: Path, storage_key: str, *, body: str | None = None) -> str:
+    """容量 Skill 包：真 SKILL.md + invocation contract + 可注入 sleep 的脚本。"""
+    target = root / storage_key
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as staging:
+        package = Path(staging)
+        (package / "scripts").mkdir()
+        (package / "scripts" / "main.py").write_text(body or DEFAULT_SKILL_SCRIPT, encoding="utf-8")
+        (package / "SKILL.md").write_text(_CAPACITY_SKILL_MD, encoding="utf-8")
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.write(package / "scripts" / "main.py", "scripts/main.py")
+            archive.write(package / "SKILL.md", "SKILL.md")
+    return "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +259,7 @@ def seed_delivery_control(
     *,
     artifacts_root: Path | None = None,
     skill_script: str | None = None,
+    skill_execution_mode: str = "ASYNC",
     wecom: bool = False,
     wecom_users: int = 1,
     model_max_inflight: int = 16,
@@ -313,7 +373,7 @@ def seed_delivery_control(
                     session.add(skill)
                     await session.flush()
                     storage_key = f"skills/{skill.id}/1.0.0/skill.zip"
-                    checksum = build_skill_zip(
+                    checksum = _capacity_skill_zip(
                         artifacts_root, storage_key, body=skill_script or DEFAULT_SKILL_SCRIPT
                     )
                     artifact = SkillArtifact(
@@ -321,7 +381,8 @@ def seed_delivery_control(
                         version="1.0.0",
                         checksum=checksum,
                         storage_key=storage_key,
-                        execution_mode="ASYNC",
+                        frontmatter_json=dict(_CAPACITY_SKILL_FRONTMATTER),
+                        execution_mode=skill_execution_mode,
                         instructions="",
                         package_size=(artifacts_root / storage_key).stat().st_size,
                         validation_status="READY",
