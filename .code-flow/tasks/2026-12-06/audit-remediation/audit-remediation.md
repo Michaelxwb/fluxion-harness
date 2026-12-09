@@ -786,7 +786,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - **Source**: audit-remediation.backend.design.md#163-启动事实重试与审计
 - **Scenarios**: S-14
 - **Spec-Refs**: artifact/harness-skill, arch/harness-arch, logging/harness-log, worker/harness-worker, api/harness-api
-- **Paths**: packages/agent-core/src/muad_agent_core/sandbox/, packages/agent-core/src/muad_agent_core/skill/, packages/agent-core/src/muad_agent_core/tools/outcome.py, packages/api-kit/src/muad_api/error_codes.py, config/api-messages.yaml, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/audit_writer.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-runtime/src/muad_agent_runtime/main.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/agent-worker/src/muad_agent_worker/main.py, build/docker-build/base/Dockerfile.python-node, build/helm-build/muad-agent-runtime/templates/agent-runtime.yaml, build/helm-build/muad-agent-worker/templates/agent-worker.yaml, tests/agent_core/test_sandbox_runner.py, tests/agent_runtime/test_skill_tools.py, tests/agent_runtime/test_tool_audit_business.py, tests/agent_runtime/test_tool_audit_control_projection.py, tests/agent_worker/test_task_executor.py, tests/agent_worker/test_agentic_skill_argv.py
+- **Paths**: packages/agent-core/src/muad_agent_core/sandbox/spec.py, packages/agent-core/src/muad_agent_core/sandbox/runner.py, packages/agent-core/src/muad_agent_core/sandbox/bwrap.py, packages/agent-core/src/muad_agent_core/skill/sandboxed.py, packages/api-kit/src/muad_api/error_codes.py, config/api-messages.yaml, tests/agent_core/test_sandbox_runner.py, tests/agent_core/test_sandboxed_skill_executor.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -797,7 +797,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 [
   {
     "id": "task-014-regression",
-    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_sandbox_runner.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_runtime/test_tool_audit_business.py", "tests/agent_runtime/test_tool_audit_control_projection.py", "tests/agent_worker/test_task_executor.py", "tests/agent_worker/test_agentic_skill_argv.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_sandbox_runner.py", "tests/agent_core/test_sandboxed_skill_executor.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -806,16 +806,17 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Description
 
-先验证固定 bwrap 版本的独立状态通道。将受信的启动失败归一为 `SANDBOX_START_FAILED`，携带有界阶段和原因。只有宿主确认未交给 Skill 入口才记 `execution_started=False`；未知保留原保护。瞬时错误的安全重试提示沿用原调用身份、次数、期限与门禁。
+保持 bwrap 原样，不构建基础镜像、不接 `--json-status-fd`、不加 entry wrapper。仅把宿主确认的父进程启动失败归一为 `SANDBOX_START_FAILED`（`reason=spawn`，`execution_started=False`）；bwrap 非零退出且自身 stderr 以 `bwrap:` 开头时，记一条有界 warning `sandbox_start_unconfirmed`，只用于诊断，不授予重试。
 
-Runtime 两条工具审计写入路径补写已有的 `error_message`，受控诊断中关联 Pod、节点和实例。Worker 记录 Task 失败与日志，Runtime 提交审计保留提交含义。两端新增低基数启动失败指标，并复用现有 trace/Run/Task 关联。
+生产同版镜像实测：正常执行有 `exit-code`；clone、内部 fork、exec、超时、取消都没有可区分的公开状态。因此这些分支统一保持 `execution_started=None`，沿用现有未知结果与重试保护。不新增启动失败指标、审计字段或 Pod/节点诊断列；关联 ID 由现有日志上下文提供。
 
 ### Checklist
 
-- [ ] 宿主启动异常、namespace clone、内部 fork、exec、脚本普通非零退出、超时及取消各有回归。
-- [ ] 伪造 bwrap stderr 或丢失、截断的控制状态不会授予重试许可。
-- [ ] Runtime 直写和回合缓冲都能定位首次失败，Worker 直接执行和 Agentic 调用保留启动事实。
-- [ ] 错误消息及诊断有界脱敏，审计重放仍幂等，指标标签只使用固定原因。
+- [ ] 父进程 `create_subprocess_exec` 失败返回 `SANDBOX_START_FAILED` / `spawn` / `started=False`。
+- [ ] bwrap 自身失败（`bwrap:` stderr）有 `sandbox_start_unconfirmed` warning，包含退出码和限长首行。
+- [ ] clone、内部 fork、exec、超时、取消保持未知，不改变现有重试处置。
+- [ ] 脚本普通非零退出、成功执行和伪造 `bwrap:` 文本不回归，不因文本授予重试。
+- [ ] 不新增镜像构建、状态 FD、wrapper、指标或审计字段。
 
 ### Spec Delta
 
@@ -825,15 +826,15 @@ Runtime 两条工具审计写入路径补写已有的 `error_message`，受控�
     "id": "DELTA-001",
     "op": "add",
     "target": "artifact/harness-skill",
-    "rule": "脚本是否启动由宿主产生的可信启动事实确定；输出正文、错误文本或退出码不能单独证明脚本未执行。启动事实未知时沿用既有副作用和重试约束。",
-    "evidence": "类型化沙箱启动结果及 Runtime、Worker 的失败映射回归。"
+    "rule": "只有宿主确认沙箱进程未启动（父进程启动失败）才可以记 execution_started=False；bwrap 自身退出、stderr、退出码和公开状态 FD 不能单独证明脚本未执行。其余启动失败保持未知并沿用既有副作用和重试约束。",
+    "evidence": "生产同版 bwrap 0.13.1 的 status FD 实测；父进程 spawn 失败的回归。"
   },
   {
     "id": "DELTA-002",
     "op": "add",
     "target": "logging/harness-log",
-    "rule": "沙箱启动失败应以受控原因记录关联身份并计量；工具审计应能追溯初次失败，同时对错误诊断做脱敏及限长。",
-    "evidence": "覆盖两条 Runtime 审计写入和 Worker 失败诊断。"
+    "rule": "bwrap 自身启动失败应记录带关联身份的限长 warning 作为诊断；该记录不改变启动事实或重试判定。",
+    "evidence": "bwrap: 前缀 stderr 的 warning 回归；伪造文本不授予重试。"
   }
 ]
 ```
@@ -841,6 +842,8 @@ Runtime 两条工具审计写入路径补写已有的 `error_message`，受控�
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09] verified bwrap 0.13.1: normal writes exit-code; clone/fork/exec/timeout/cancel have no distinguishable public status
+- [2026-12-09] decision: 不构建镜像、不接状态 FD、不加 wrapper；仅 spawn 结构化 + bwrap: warning；其余保持 unknown
 
 ### Verification
 

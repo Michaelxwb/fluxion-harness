@@ -785,19 +785,27 @@
 
 代码落点为 `packages/common/src/muad_common/settings.py` 和 `packages/agent-core/src/muad_agent_core/sandbox/{spec,factory,runner,bwrap}.py`。节点侧证据记录实际配置、Pod 父级 `pids.max` 和灰度观察窗口。4096 是当前过渡值，不是最终 Pod 进程预算；如果未来 3 节点实测 UID 线程数 + Skill 进程峰值接近 4096，再评估 8192 或 Pod 级限额。
 
-### 16.3 启动事实、重试与审计
+### 16.3 启动事实、重试与诊断
 
-**状态来源。** 共享 bwrap runner 产生类型化启动结果。父进程 `create_subprocess_exec` 返回明确的启动错误时，可以确认 Skill 未启动。镜像已固定 bwrap v0.13.1，先在同版镜像核验 `--json-status-fd` 对正常执行、`clone()` 失败、内部 `fork()` 失败、exec 失败、超时和取消的行为。宿主独立读取、有界解析状态 FD，沙箱脚本不能继承该 FD。`child-pid` 只说明命名空间子进程存在。空白、截断或矛盾的状态保持未知。若现有状态协议无法确认某个失败发生在入口之前，优先验证 bwrap 的最小结构化启动失败信号，再决定该分支是否能进入重试判定。stdout、stderr 和退出码仅作诊断佐证。
+**验证结论。** 生产同版镜像 `python-node:3.12.13-node24-bwrap-20261106` 内的 bwrap 为 **0.13.1**。实测 `--json-status-fd`：
+
+- 正常执行：先写 `child-pid` + namespaces，结束时写 `exit-code`；
+- namespace clone 失败：status 为空；
+- 内部 fork 失败、exec 失败、超时、取消：都只写 `child-pid` + namespaces，**没有 `exit-code`**，彼此无法区分。
+
+bwrap 源码内部的 `setup_finished_pipe` 能区分 exec 前/后，但 0.13.1 不把这部分写进公开 status。因此本轮**不使用 `--json-status-fd`，不构建基础镜像，也不加 entry wrapper**；纯内网部署不为诊断引入额外进程层。
+
+**最小判定。**
 
 | 宿主确认的事实 | `execution_started` | 对外处理 |
 | --- | --- | --- |
-| 启动阶段明确拒绝，尚未到业务入口 | `False` | 结构化 `SANDBOX_START_FAILED`，用受控阶段与原因细分 `spawn`、`namespace_clone`、`child_fork`、`exec` |
-| 已交给沙箱内的执行入口 | `True` | 按现有执行、业务结果和副作用规则归类 |
-| 中断、状态流不完整或无法判断入口是否执行 | `None` | 保留未知结果与既有重试保护 |
+| 父进程 `create_subprocess_exec` 失败，bwrap 都未起来 | `False` | `SANDBOX_START_FAILED`，`reason=spawn` |
+| bwrap 非零退出且自身 stderr 以 `bwrap:` 开头 | `None` | 普通失败；记 warning `sandbox_start_unconfirmed`，不改重试判定 |
+| 已正常结束、普通脚本失败、超时或取消 | 按现有结果规则 | 沿用现有执行、业务结果和副作用规则 |
 
-Runtime/Worker 及 Worker 的 Agentic 调用都传递受信的错误分类和启动事实。启动前失败与可重试性分别判断。仅在受信事实确认未启动、原因短暂且现有调用门禁允许时，向调用方提供安全重试提示。原调用身份、预算、取消、租约与截止时间照常生效。确定的配置错误、状态未知、脚本自己打印类似 bwrap 的错误均沿用通用保护。首版使用一个外部错误码，具体阶段留给结构化诊断。
+`clone`、内部 `fork`、`exec`、超时和取消无法从现有公开信号区分，统一保持未知。未知状态沿用既有重试保护，不授予“未启动”许可。stdout、stderr 和退出码只作诊断佐证；脚本自己打印 `bwrap:` 只会产生一条可能误报的 warning，不影响执行事实或重试判定。
 
-**观测与保留。** Runtime 和 Worker 的指标目录分别声明 `sandbox_start_failed_total`，标签采用固定 `reason` 值域。启动失败 warning 关联 `trace_id`、`run_id`/`task_id`、`tool_call_id`、`pod_name`、`node_name`、`instance_id`、退出码和阶段。Pod/节点名由部署身份注入，实例 ID 复用进程启动身份。日志与审计只保存平台产生的限长脱敏消息，任意 Skill stderr 继续走现有受限证据路径。Runtime 的审计模型已有 `error_message` 列，直写与回合缓冲两条写入路径都补齐它。节点和实例信息进入现有受控 `diagnostic_json`，沿用审计幂等键。Worker 后台执行在 Task 的失败记录和日志中保存同样的受信事实，Runtime 的提交回执仍表示提交本身。已有 Run 审计视图应能区分原始失败和后续 `RETRY_GUARDED`，沿用管理员可见边界。
+**观测。** 本轮不新增 `sandbox_start_failed_total`，也不扩展审计字段或诊断 JSON。`sandbox_start_unconfirmed` warning 带受限长度的 stderr 首行和退出码；`trace_id`、`run_id`/`task_id`、`tool_call_id` 由现有日志上下文携带。Runtime/Worker 的现有工具结果仍保留 stderr 证据。后续若需要独立指标或审计列，再单独加；不以猜测 bwrap 阶段为前置。
 
 ### 16.4 Worker 槽位释放后立即补位
 
@@ -829,7 +837,7 @@ Runtime/Worker 及 Worker 的 Agentic 调用都传递受信的错误分类和启
 | 验收项 | 建议复用的测试或验收入口 | 合格证据 |
 | --- | --- | --- |
 | 16 MiB 与进程上限 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_core/test_sandboxed_skill_executor.py`，生产同版镜像的隔离验证 | 默认和覆盖值均进入 bwrap argv。`RLIMIT_NPROC` 默认 4096、可配置，事故 Pod 的 1,022 UID 线程下 bwrap 可启动；代表性大产物可交付。Pod PID 限额只作为后续可选硬化 |
-| 启动判定与失败可定位 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_runtime/test_skill_tools.py`、`tests/agent_runtime/test_tool_audit_business.py`、`tests/agent_runtime/test_tool_audit_control_projection.py`，补充 Worker 真实调用路径 | 可信启动失败与普通退出可区分，伪造 stderr 与丢失状态均无法获得重试许可，Runtime/Worker 能关联到首次失败和 Pod |
+| 启动判定与失败可定位 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_core/test_sandboxed_skill_executor.py` | 父进程 spawn 失败有结构化码；bwrap 自身失败有 `bwrap:` warning；clone/fork/exec/超时/取消保持未知，伪造 stderr 不授予重试 |
 | 槽位补位与周期采样 | `tests/agent_worker/test_capacity_webchat_worker_slots.py`、`tests/agent_worker/test_scheduled_v2_claim.py`、`tests/agent_worker/test_worker_metrics.py` | 无新 Redis 通知时继续补位；无重复领取；取消、超期和续接照常；领取热路径 SQL 数下降，指标仍可扩缩容 |
 | PVC 登记与产物交付 | `tests/agent_runtime/test_scheduled_v2_task_artifacts.py`、`tests/agent_runtime/test_webchat_task_artifact_delivery.py` 与 Worker 登记测试 | 元数据请求、同版本重放、失败与取消收尾、隔离、回滚及附件下载通过 |
 
