@@ -1,7 +1,7 @@
 ---
 {
   "description": "Run/Task 快照冻结",
-  "next_rule": 11
+  "next_rule": 12
 }
 ---
 
@@ -15,7 +15,7 @@
 
 - [RULE-002] Run 的 policy_json 冻结 locale.default_locale；旧行缺失时不追加语言段，失败文案回落默认语言。Draft 创建时读取当前 locale.default_timezone 属于 authoring 输入，不替代执行期冻结；Worker AGENTIC 在 admission 把用户 memory 的 language 偏好冻结进 SnapshotMemory.block.language，执行期与平台默认经同一 resolve_reply_locale 裁决，配置变化只影响后续新执行。
 
-- [RULE-003] 已完成工具调用以持久化的规范结果作为恢复事实。实时与恢复使用同一进展判定，并按调用与消费水位去重。已准备但没有可核实完成或未派发事实的调用视为结果未知。重试门禁基于冻结安全性、受信执行阶段和幂等身份，恢复及同一会话后续运行不能靠变参或换能力入口重做未核实的外部操作。
+- [RULE-003] 已完成工具调用以持久化的规范结果作为恢复事实。实时与恢复使用同一进展判定，并按调用与消费水位去重。已准备但没有可核实完成或未派发事实的调用视为结果未知。重试门禁基于冻结安全性、受信执行阶段和幂等身份，恢复及同一会话后续运行不能靠变参或换能力入口重做未核实的外部操作。识别到沙箱命令未启动（父进程 spawn 失败，或 bwrap 在创建/派生命令前失败；bwrap 按 stderr 前缀识别，子进程可伪造，产品接受该风险）是受信执行阶段事实，可作为安全重试例外：模型宿主把该事实以 retryable 暴露给模型决定，非模型宿主按任务重试预算重试；已进入命令后的失败仍按冻结安全性分流，除已知 bwrap 启动前缀外，不得从普通 stderr 推断未启动。
 
 - [RULE-004] 上下文压缩以 Run/Task 创建时冻结的 history_budget_tokens 作为唯一历史预算；装配只读且按预算分页读取，只有请求边界做一次保头保尾裁剪，任何未进入请求的历史必须带可见省略标记与审计。摘要只处理从 covered_seq 起的连续材料区间，替换只移除该材料区间并保留头部、独立尾部与 pinned；coverage 只推进到实际材料末条，不覆盖当前输入。冻结压缩配置严格解析，旧键、旧 policy、旧摘要和旧平台设置不保留兼容解析。
 
@@ -30,6 +30,8 @@
 - [RULE-009] Run/Task 工具事件使用版本化 v2 契约：assistant turn 同时保存模型名与内部名；外部执行前写 prepared/STARTED 事实（args_hash、脱敏预览、来源/技能/工具/retry_safety）；完成事件保存 outcome、artifacts role 与 follow-ups；恢复身份只用内部名。
 
 - [RULE-010] SnapshotSkill 必须冻结正式 key 字段（来自 ResolvedSkill.key），catalog/提示词/执行路由/子 Task 快照统一使用；不得从 frontmatter.key 推断。
+
+- [RULE-011] 迟到结果物化失败或未提交必须丢弃临时产物并显式计量；物化锁序与 event batcher 一致（Conversation → Run）。
 
 ## Conventions
 
@@ -80,3 +82,7 @@
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-002#DELTA-001","op":"add","rule":"RULE-009","payload_sha256":"5a2dc2a49e5f7d211b07eacbcf64daf3b267d472eaf63a1820f6018bb6b26b48","at":"2026-11-28T01:04:28.947Z"}
 
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-008#DELTA-001","op":"add","rule":"RULE-010","payload_sha256":"5c523609ec758497da21d78a5e4ac7d736a0b7fc506479381431e73c76c60258","at":"2026-11-28T01:04:28.948Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-006#DELTA-001","op":"add","rule":"RULE-011","payload_sha256":"3160dd045c114233ec6959f91c71519b283fff054bd759cdb64a6cb218bd3dba","at":"2026-12-09T15:44:42.147Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-019#DELTA-001","op":"update","rule":"RULE-003","payload_sha256":"c5db8a841929a2fb2c1b2c67d7cbaf1654649be53e4b0f7be88e05f405c976db","at":"2026-12-09T15:44:42.149Z"}

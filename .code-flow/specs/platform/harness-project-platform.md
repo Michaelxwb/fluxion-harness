@@ -1,7 +1,7 @@
 ---
 {
   "description": "项目平台与凭据",
-  "next_rule": 3
+  "next_rule": 4
 }
 ---
 
@@ -14,6 +14,8 @@
 - [RULE-001] 执行期 `session-manager list-platforms` 按本次查询范围逐平台检查实际登录态：返回实际 `available`、有效期或失败原因；CLI `available` 不再只表示有凭据配置；Console 内部目录仍只提供候选范围；`get-state`/`refresh` 的交付与失败出口保持。
 
 - [RULE-002] 平台失败的 detail 只进入技术信息；用户可见主句使用固定直白描述（平台登录、凭据缺失、业务错误等），错误码与脱敏平台原文保留供支持排查，不得把平台原文或内部平台 key 当作主文案。
+
+- [RULE-003] Skill 的平台会话范围只由 manifest 声明的 platforms 决定：空声明不获得任何平台会话，调用 session-manager 返回 PLATFORM_ACCESS_UNAVAILABLE；不得通过 legacy/发现接口扩大到未声明平台；list-platforms 只返回声明范围。
 
 ## Conventions
 
@@ -60,3 +62,5 @@
 - {"source":"2026-11-19/platform-session-reporting/platform-session-reporting.md#TASK-006#DELTA-001","op":"add","rule":"RULE-001","payload_sha256":"a0e5256fc543d536227c21a5bddddb3a648568b148733256602aff33c13f8a3a","at":"2026-11-20T06:07:25.510Z"}
 
 - {"source":"2026-11-21/agent-output-and-platform-defaults/agent-output-and-platform-defaults.md#TASK-007#DELTA-004","op":"add","rule":"RULE-002","payload_sha256":"fe6167bd3512b096e6ae6efb23f199433c59b80ccfbe081a2ce8de372e229910","at":"2026-11-21T07:54:54.594Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-003#DELTA-001","op":"add","rule":"RULE-003","payload_sha256":"aef219869575d5dc43cb0dc8fedb003b333ecb74ac48a8c74164929f934d3277","at":"2026-12-09T15:44:42.146Z"}

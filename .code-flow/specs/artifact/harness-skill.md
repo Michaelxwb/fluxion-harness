@@ -1,7 +1,7 @@
 ---
 {
   "description": "Skill 产物、缓存与子进程",
-  "next_rule": 14
+  "next_rule": 19
 }
 ---
 
@@ -36,6 +36,16 @@
 - [RULE-012] Skill 过程状态、缓存、原始响应和临时文件不得写入 SKILL_OUTPUT_DIR；输出目录只放本次交付物。导出 Skill 包必须读取原始 artifact/草稿 archive 字节，禁止经文本读取或模型转写。
 
 - [RULE-013] 租户级执行导出能力只对正式 ADMIN Skill、当前 Agent 绑定及显式用户 grant 同时生效的冻结执行开放。系统级或全员可用的 Skill 可见性不得授予该能力。
+
+- [RULE-014] Skill 输出与草稿路径必须从受信 workspace 根逐级校验，拒绝任何 symlink 组件；输出登记复用已校验路径，不重新解析根；草稿读写/导出必须使用不跟随 symlink 的安全打开。
+
+- [RULE-015] Skill 内容读取必须有界：SKILL.md 有硬上限与告警线；load_skill 返回有界资源索引；read_skill_resource 按行分页；search_skill_resource 只做字面量搜索；二进制资源不得按文本读取。
+
+- [RULE-016] 各 Skill 沙箱入口使用部署侧 SharedSettings 提供的临时空间上限，编译实际命令时使用该生效值。
+
+- [RULE-017] 只有识别到沙箱进程未启动（父进程 spawn 失败，或 bwrap 在创建/派生命令前的 fork/clone/namespace 失败；bwrap 按 stderr 前缀识别，子进程可伪造，产品接受该风险）才可以记 execution_started=False；bwrap 的其他退出、stderr 和退出码不能单独证明脚本未执行。其余启动失败保持未知并沿用既有副作用和重试约束。
+
+- [RULE-018] 登记共享工作区输出时，宿主基于可信执行归属和有效租约定位相对输出文件，经受控读取发布为独立不可变版本；只有版本提交后才产生可下载引用。
 
 ## Conventions
 
@@ -118,3 +128,13 @@
 - {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-006#DELTA-001","op":"add","rule":"RULE-012","payload_sha256":"2d72862c47ce223603834303313ea3ccbb01902a99d2cce77e051ae7ceabca3a","at":"2026-12-08T13:14:28.201Z"}
 
 - {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#execution-export-identity","op":"add","rule":"RULE-013","payload_sha256":"5e8b12ea1c0fbae5c520384e6e334987778dda230cc83ed74d2d3e44d049da13","at":"2026-12-08T13:14:28.201Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-001#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"59ca23fb50e7e4afe58efaa3a695e89bc8c87edd8ef1577e9355e45caeafbd66","at":"2026-12-09T15:44:42.145Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-011#DELTA-001","op":"add","rule":"RULE-015","payload_sha256":"2638d19949ada59bb8ceb8c689f43fa23ce42855cfdf98b16cebc8f2fdc3c7e8","at":"2026-12-09T15:44:42.147Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-013#DELTA-001","op":"add","rule":"RULE-016","payload_sha256":"25a721d84b4a5d8ee33a78f9841ad1d15918a2eb578fa9d81c9332e6b7dc13a6","at":"2026-12-09T15:44:42.148Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-014#DELTA-001","op":"add","rule":"RULE-017","payload_sha256":"b60078756c574e58d11b3d0b8176ddbe196b7f8620eb9710662e810c6ddfece8","at":"2026-12-09T15:44:42.148Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-018#DELTA-001","op":"add","rule":"RULE-018","payload_sha256":"c57f366cd772ac54799493ca481d07acfb4af0217340ff0191f5ba7b142725c4","at":"2026-12-09T15:44:42.149Z"}

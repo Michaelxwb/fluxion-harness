@@ -1,7 +1,7 @@
 ---
 {
   "description": "部署单元、边界与容量",
-  "next_rule": 13
+  "next_rule": 14
 }
 ---
 
@@ -34,6 +34,8 @@
 - [RULE-011] 预算、期限、无进展和正常完成收尾必须包含实际阻塞的直白原因；原始平台报文、完整技术码和诊断只进入运行详情。
 
 - [RULE-012] Skill/平台适配层必须把任意平台错误归一化为 AgentErrorEnvelope（通用 code、安全 message、可选 platform.code/message）；agent-runtime 只展示归一化后的 platform 或 message，不得递归猜测平台响应结构，也不得识别平台/Skill 专属错误码。
+
+- [RULE-013] 沙箱启动的进程上限必须有安全默认值并可配置；当前生产使用 per-UID 上限 4096，不依赖 kubelet Pod PID 限额；Pod PID 限额作为后续可选硬化。
 
 ## Conventions
 - **限流与失败收尾**（RULE-004、RULE-005）
@@ -125,3 +127,5 @@
 - {"source":"2026-12-07/agent-failure-convergence/agent-failure-convergence.md#TASK-002#DELTA-001","op":"add","rule":"RULE-011","payload_sha256":"4866399e90671709f49904afe4ec2563607d352bd52afd320fc496d3e74a81de","at":"2026-12-07T06:30:22.299Z"}
 
 - {"source":"2026-12-07/agent-failure-convergence/agent-failure-convergence.md#TASK-002#DELTA-003","op":"add","rule":"RULE-012","payload_sha256":"8200390e1fa5fc71a40c3f2514e0df6a3b9a5337a0b39b4495b4bd230284f7ad","at":"2026-12-07T06:30:22.299Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-015#DELTA-001","op":"add","rule":"RULE-013","payload_sha256":"d7f9d1b4b5e2d5729d769ad5617622e12b706d0f46598165212653f3d8eca2cc","at":"2026-12-09T15:44:42.148Z"}

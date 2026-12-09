@@ -1,7 +1,7 @@
 ---
 {
   "description": "IM 网关、通道与 WebChat",
-  "next_rule": 22
+  "next_rule": 23
 }
 ---
 
@@ -52,6 +52,8 @@
 - [RULE-020] 人工提问是普通对话：`ask_user` 的题干作为普通助手消息（`message.completed`）展示，选项只是建议，等待状态只由 `run.stage=WAITING_INPUT` 表达；用户回答走普通发消息接口，任何非空文本（含“先去开会、等会儿再选”这类暂缓作答）都作为答案交给模型结合题干解释，不得因“不是合法选项”拒绝。暂缓或拒绝现在作答时，模型简短确认并结束本轮，不重复追问、不要求用户发送 `/stop`；只有空文本、已过期/已关闭与记忆确认动词不合法才显式拒绝；客户端不得被要求解析确认卡或调用 Run resume 专有接口来答题。
 
 - [RULE-021] 仅直传文件由受信产物或交付事实声明，随出站命令传给渠道。渠道无法直传时在发送前失败、保留产物，以类型化失败回应。交付指纹只计入实际约束，省略与默认等价的字段。
+
+- [RULE-022] WeCom 回复目标的保留期必须覆盖 Run/Task 最大期限并在每次 delta/terminal 使用时刷新；目标丢失时显式记 REPLY_REF_EXPIRED、尽量收尾原 stream，再走 send_active 兜底。
 
 ## Conventions
 
@@ -166,3 +168,5 @@
 - {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#file-only-artifact-delivery","op":"add","rule":"RULE-021","payload_sha256":"7487db35133646113261c5ea7015b110a9969579bf93802bf8f35654975ebec3","at":"2026-12-08T13:14:28.202Z"}
 
 - {"source":"2026-12-09/english-reply/english-reply.md#TASK-001#DELTA-001","op":"update","rule":"RULE-012","payload_sha256":"a0b6c740d725e5b14f36bd80bf3ea872a97be35f6ecd2280eb375c2a62db0371","at":"2026-12-09T08:34:06.855Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-010#DELTA-001","op":"add","rule":"RULE-022","payload_sha256":"51892834cc3dc254d027e18151aaa885bf44ae99d0b17b26857057aac3ae6cc1","at":"2026-12-09T15:44:42.147Z"}
