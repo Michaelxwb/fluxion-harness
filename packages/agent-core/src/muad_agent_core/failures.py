@@ -62,6 +62,20 @@ def failure_hint(
     special = _schedule_or_gate(normalized, detail or {})
     if special is not None:
         return _localize(special, resolved)
+    if normalized == "WORKSPACE_QUOTA_EXCEEDED" and (detail or {}).get("reason"):
+        values = detail or {}
+        return _localize(
+            _Hint(
+                "failure.WORKSPACE_QUOTA",
+                action_owner="USER",
+                args={
+                    "reason": str(values.get("reason", "")),
+                    "used": str(values.get("used", "?")),
+                    "limit": str(values.get("limit", "?")),
+                },
+            ),
+            resolved,
+        )
     hint = (
         _common_hint(normalized, tool)
         or _platform_hint(normalized)

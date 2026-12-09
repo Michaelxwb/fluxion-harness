@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from muad_agent_core.agent import AgentPolicy
 from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_message
+from muad_agent_core.messages import agent_message
 from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill, render_skill_entry
 from muad_agent_core.sandbox import (
     WORKSPACE_MOUNT,
@@ -20,6 +21,7 @@ from muad_agent_core.sandbox import (
     WorkspaceError,
     WorkspaceLease,
     WorkspaceQuotaExceeded,
+    WorkspaceQuotaWarning,
     WorkspaceShellRequest,
     WorkspaceShellRunner,
     WorkspaceStore,
@@ -168,11 +170,15 @@ class WorkspaceShellContext:
     user_id: str
     agent_id: str
     run_id: str
+    quota_exempt: bool = False
+    locale: str = "zh-CN"
 
     def __post_init__(self) -> None:
         for field_name in ("tenant_id", "user_id", "agent_id", "run_id"):
             if not str(getattr(self, field_name)).strip():
                 raise ValueError(f"workspace shell {field_name} must not be empty")
+        if not self.locale.strip():
+            raise ValueError("workspace shell locale must not be empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,17 +722,20 @@ class SkillToolSet:
                     timeout_sec=timeout_sec,
                     run_id=context.run_id,
                     platform_context=self._workspace_session_context(),
+                    quota_exempt=context.quota_exempt,
                 )
             )
         except SandboxError as exc:
             raise ToolError(
                 exc.code, exc.message, outcome_known=not exc.started
             ) from exc
+        except WorkspaceQuotaExceeded as exc:
+            raise _workspace_quota_error(exc, context.locale) from exc
         except WorkspaceError as exc:
             raise ToolError(exc.code, exc.message) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result)
+        return _workspace_result(result, context.locale)
 
     def _workspace_session_context(self) -> SkillPlatformContext | None:
         if self._platform_context is None:
@@ -765,11 +774,14 @@ class SkillToolSet:
                 command=_require_string(arguments, "command"), cwd=cwd.strip(),
                 timeout_sec=timeout_sec,
                 platform_context=platform, egress_broker=broker,
+                quota_exempt=context.quota_exempt,
             ))
         except SandboxError as exc:
             raise ToolError(
                 exc.code, exc.message, outcome_known=not exc.started,
             ) from exc
+        except WorkspaceQuotaExceeded as exc:
+            raise _workspace_quota_error(exc, context.locale) from exc
         except (WorkspaceError, SkillExecutionError) as exc:
             raise ToolError(exc.code, exc.message) from exc
         except PlatformAuthError as exc:
@@ -795,7 +807,7 @@ class SkillToolSet:
             raise ToolError(code, str(exc)) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result)
+        return _workspace_result(result, context.locale)
 
     async def _workspace_platform_scope(
         self, platform: SkillPlatformContext, call_id: str, timeout_sec: float,
@@ -1237,9 +1249,25 @@ class SkillToolSet:
                 execution_id=execution_id,
                 run_id=context.run_id,
                 lease_sec=max(60.0, self._timeout_sec + 30.0),
+                quota_exempt=context.quota_exempt,
             )
         except WorkspaceQuotaExceeded as exc:
-            raise SkillToolError(ErrorCode.WORKSPACE_QUOTA_EXCEEDED.value, str(exc)) from exc
+            raise SkillToolError(
+                ErrorCode.WORKSPACE_QUOTA_EXCEEDED.value,
+                _quota_text(
+                    "workspace.quota_exceeded",
+                    exc.reason,
+                    *_quota_values(
+                        exc.reason,
+                        size_bytes=exc.size_bytes,
+                        file_count=exc.file_count,
+                        user_size_bytes=exc.user_size_bytes,
+                        user_file_count=exc.user_file_count,
+                        limits=exc.limits,
+                    ),
+                    context.locale,
+                ),
+            ) from exc
         except WorkspaceDeleting as exc:
             raise SkillToolError(ErrorCode.WORKSPACE_DELETING.value, str(exc)) from exc
         except WorkspaceUnavailable as exc:
@@ -1546,7 +1574,64 @@ def _execution_payload(
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _workspace_result(result: Any) -> ToolResult:
+def _quota_values(
+    reason: str,
+    *,
+    size_bytes: int,
+    file_count: int,
+    user_size_bytes: int,
+    user_file_count: int,
+    limits: Any,
+) -> tuple[int, int | str]:
+    if reason == "workspace_size":
+        return size_bytes, limits.workspace_bytes if limits is not None else "?"
+    if reason == "workspace_files":
+        return file_count, limits.file_limit if limits is not None else "?"
+    if reason == "user_size":
+        return user_size_bytes, limits.user_bytes if limits is not None else "?"
+    return user_file_count, limits.file_limit if limits is not None else "?"
+
+
+def _quota_text(
+    key: str,
+    reason: str,
+    used: int,
+    limit: int | str,
+    locale: str,
+) -> str:
+    return agent_message(
+        key,
+        locale,
+        reason=agent_message(f"workspace.quota_reason.{reason}", locale),
+        used=used,
+        limit=limit,
+        command=agent_message("workspace.quota_cleanup_command", locale),
+    )
+
+
+def _workspace_quota_error(exc: WorkspaceQuotaExceeded, locale: str) -> ToolError:
+    used, limit = _quota_values(
+        exc.reason,
+        size_bytes=exc.size_bytes,
+        file_count=exc.file_count,
+        user_size_bytes=exc.user_size_bytes,
+        user_file_count=exc.user_file_count,
+        limits=exc.limits,
+    )
+    detail = {
+        "reason": agent_message(f"workspace.quota_reason.{exc.reason}", locale),
+        "used": str(used),
+        "limit": str(limit),
+    }
+    return ToolError(
+        exc.code,
+        _quota_text("workspace.quota_exceeded", exc.reason, used, limit, locale),
+        detail=detail,
+        diagnostic={"detail": detail},
+    )
+
+
+def _workspace_result(result: Any, locale: str) -> ToolResult:
     payload: dict[str, Any] = {
         "stdout": result.stdout,
         "stderr": result.stderr,
@@ -1558,6 +1643,19 @@ def _workspace_result(result: Any) -> ToolResult:
     platform_sessions = getattr(result, "platform_sessions", None)
     if platform_sessions:
         payload["platform_sessions"] = platform_sessions
+    warning = getattr(result, "quota_warning", None)
+    if isinstance(warning, WorkspaceQuotaWarning):
+        used, limit = _quota_values(
+            warning.reason,
+            size_bytes=warning.workspace.size_bytes,
+            file_count=warning.workspace.file_count,
+            user_size_bytes=warning.user.size_bytes,
+            user_file_count=warning.user.file_count,
+            limits=warning.limits,
+        )
+        payload["quota_warning"] = _quota_text(
+            "workspace.quota_warning", warning.reason, used, limit, locale
+        )
     return ToolResult(
         content=json.dumps(payload, ensure_ascii=False),
         outcome=shell_outcome(

@@ -333,6 +333,8 @@ class ExecutorRequest:
     input_content: ModelContent | None = None
     #: 本轮入站消息的稳定身份；历史 USER_MESSAGE 与 ContextPlan 的 run_input 共用它。
     input_message_id: str | None = None
+    #: 交互用户消息命中工作区清理触发词：仅该 Run 跳过配额准入。
+    workspace_maintenance: bool = False
     #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
     draft_action: DraftActionAuthorization | None = None
     skills: tuple[ResolvedSkill, ...] = ()
@@ -401,6 +403,26 @@ class RunExecutor(Protocol):
 
 
 ExecutorFactory = Callable[[ExecutorRequest], Awaitable[RunExecutor]]
+
+#: 平台默认语言下的清理入口；只用于设置维护 Run，不解析具体文件。
+WORKSPACE_CLEANUP_TRIGGERS = frozenset(
+    {"清理", "清理工作区", "clean", "clean up workspace", "cleanup"}
+)
+
+#: 维护 Run 的系统提示：平台指令，不是用户可见文案。
+WORKSPACE_MAINTENANCE_HINT = (
+    "Workspace maintenance mode: the workspace is over quota. Use execute with "
+    "target=\"workspace\" to inspect and delete only files the user explicitly confirms. "
+    "List the files first and ask the user before deleting. Do not touch paths outside "
+    "the workspace, and do not run unrelated tasks in this run. Usage is refreshed when "
+    "the run ends."
+)
+
+
+def is_workspace_cleanup_trigger(text: str) -> bool:
+    """One explicit dialogue entry; no file paths/confirm syntax is parsed here."""
+    normalized = text.strip().rstrip("。.!！").casefold()
+    return normalized in WORKSPACE_CLEANUP_TRIGGERS
 
 
 class _ExecutorEventEmitter:
@@ -861,6 +883,8 @@ class AgentRunnerExecutor:
         hints: list[ModelMessage] = []
         if self._request.resume_hint:
             hints.append(ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint))
+        if self._request.workspace_maintenance:
+            hints.append(ModelMessage(role=ModelRole.SYSTEM, content=WORKSPACE_MAINTENANCE_HINT))
         if self._request.draft_action is not None:
             hints.append(
                 ModelMessage(
@@ -2296,6 +2320,8 @@ def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
         user_id=str(context.user_id),
         agent_id=str(request.agent.id),
         run_id=str(context.run_id),
+        quota_exempt=request.workspace_maintenance,
+        locale=execution_defaults_for(request).locale or "zh-CN",
     )
     draft = DraftShellContext(
         tenant_id=context.tenant_id,
@@ -2790,6 +2816,8 @@ async def default_executor_factory(
     model_client: httpx.AsyncClient | None = None,
     mcp_client: httpx.AsyncClient | None = None,
 ) -> RunExecutor:
+    if request.input_message_id and is_workspace_cleanup_trigger(request.input_text):
+        request = replace(request, workspace_maintenance=True)
     inputs = _ExecutorInputs(
         skill_cache,
         artifact_writer,

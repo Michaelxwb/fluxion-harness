@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 from .runner import SandboxRunner
 from .spec import SANDBOX_OUTPUT_LIMIT_BYTES, SandboxMount, SandboxPolicy, SandboxResult, SandboxSpec
-from .workspace import WORKSPACE_MOUNT, WorkspaceLease, WorkspaceStore
+from .workspace import WORKSPACE_MOUNT, WorkspaceLease, WorkspaceQuotaWarning, WorkspaceStore
 
 logger = get_logger("muad_agent_core.sandbox.workspace")
 
@@ -49,6 +49,7 @@ class WorkspaceShellRequest:
     task_id: str = ""
     platform_context: SkillPlatformContext | None = field(default=None, repr=False)
     egress_broker: InvocationEgressBroker | None = field(default=None, repr=False)
+    quota_exempt: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +65,8 @@ class WorkspaceShellResult:
     output_truncated: bool = False
     #: 有平台失败时附带的逐平台报告；正常成功为空。
     platform_sessions: dict[str, object] | None = None
+    #: 本次 lease 的配额告警（只读事实；工具层按默认语言渲染）。
+    quota_warning: WorkspaceQuotaWarning | None = None
 
 
 class WorkspaceShellRunner:
@@ -105,6 +108,7 @@ class WorkspaceShellRunner:
             run_id=request.run_id,
             task_id=request.task_id,
             lease_sec=max(self._lease_sec, request.timeout_sec + 30.0),
+            quota_exempt=request.quota_exempt,
         )
         try:
             cwd = self._resolve_cwd(request.cwd, lease)
@@ -137,6 +141,7 @@ class WorkspaceShellRunner:
                 platform_sessions=(
                     report.payload() if report is not None and report.has_failures else None
                 ),
+                quota_warning=lease.quota_warning,
             )
         finally:
             try:

@@ -66,7 +66,7 @@
   - workspace-simplify-removal PASS exit=0
 ## TASK-002: 配额告警、维护 Run 准入与模型直接清理
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: workspace-quota-simplify.backend.design.md#3.2、#3.4、#3.5
 - **Scenarios**: S-01, S-02, B-01, B-02, B-03, E-01, E-02, E-04
@@ -100,11 +100,11 @@
 
 ### Checklist
 
-- [ ] 80% 告警只复用已有读取，79% 不告警，普通任务不被阻塞。
-- [ ] 四个配额维度超额提示准确；触发词仅对交互消息生效。
-- [ ] 维护 Run 在超额时取得 lease；普通/定时任务仍被拒绝。
-- [ ] 模型可通过现有 workspace shell 查看/确认/删除；释放时刷新用量。
-- [ ] 平台提示/错误使用默认语言；Agent 正文不额外约束。
+- [x] 80% 告警只复用已有读取，79% 不告警，普通任务不被阻塞。
+- [x] 四个配额维度超额提示准确；触发词仅对交互消息生效。
+- [x] 维护 Run 在超额时取得 lease；普通/定时任务仍被拒绝。
+- [x] 模型可通过现有 workspace shell 查看/确认/删除；释放时刷新用量。
+- [x] 平台提示/错误使用默认语言；Agent 正文不额外约束。
 
 ### Spec Delta
 
@@ -115,11 +115,13 @@
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T13:55:08.366Z] started tests=9a403ec92b83
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T13:55:16.921Z PASS commands=1/1 executed=1 deduped=0 elapsed=4498ms tests=9a403ec92b83 head=60ba90191c37 dirty=1
+  - workspace-quota-maintenance PASS exit=0
 ## TASK-003: 平台消息与接口默认语言（Console / WebChat）
 
 - **Status**: draft

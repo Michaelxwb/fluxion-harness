@@ -50,6 +50,27 @@ messages:
   finalization.platform_code_only:
     zh-CN: "code={code}"
     en-US: "code={code}"
+  workspace.quota_reason.workspace_size:
+    zh-CN: "工作区容量"
+    en-US: "workspace storage"
+  workspace.quota_reason.workspace_files:
+    zh-CN: "工作区文件数"
+    en-US: "workspace file count"
+  workspace.quota_reason.user_size:
+    zh-CN: "用户总容量"
+    en-US: "user total storage"
+  workspace.quota_reason.user_files:
+    zh-CN: "用户总文件数"
+    en-US: "user total file count"
+  workspace.quota_cleanup_command:
+    zh-CN: "清理工作区"
+    en-US: "clean up workspace"
+  workspace.quota_warning:
+    zh-CN: "工作区接近上限：{reason} 已用 {used}，上限 {limit}。回复“{command}”可清理文件。"
+    en-US: "Workspace is close to its limit: {reason} uses {used} of {limit}. Reply \"{command}\" to clean up."
+  workspace.quota_exceeded:
+    zh-CN: "工作区已超限：{reason} 已用 {used}，上限 {limit}。回复“{command}”可进入清理。"
+    en-US: "Workspace quota exceeded: {reason} uses {used} of {limit}. Reply \"{command}\" to clean up."
   finalization.blocked_label:
     zh-CN: "阻塞："
     en-US: "Blocked: "
@@ -348,6 +369,12 @@ messages:
   failure.EXECUTION_ENVIRONMENT.next:
     zh-CN: "请缩小任务范围或稍后重试。"
     en-US: "Narrow the task or retry later."
+  failure.WORKSPACE_QUOTA.title:
+    zh-CN: "工作区已超限：{reason} 已用 {used}，上限 {limit}。"
+    en-US: "Workspace quota exceeded: {reason} uses {used} of {limit}."
+  failure.WORKSPACE_QUOTA.next:
+    zh-CN: "回复“清理工作区”可进入清理。"
+    en-US: "Reply \"clean up workspace\" to clean up."
   failure.SKILL_EXECUTION_FAILED.title:
     zh-CN: "技能执行失败。"
     en-US: "The skill execution failed."

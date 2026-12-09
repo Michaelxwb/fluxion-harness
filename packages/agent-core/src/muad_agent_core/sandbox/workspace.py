@@ -32,6 +32,8 @@ DAY_SECONDS = 24 * 60 * 60
 WORKSPACE_MOUNT = "/workspace"
 WORKSPACE_DATA_MOUNT = f"{WORKSPACE_MOUNT}/data"
 WORKSPACE_STATE_ACTIVE = "ACTIVE"
+#: 达到某个配额维度的 80% 时提示接近上限，不阻塞。
+WORKSPACE_QUOTA_WARNING_RATIO = 0.8
 
 logger = get_logger("muad_agent_core.sandbox.workspace")
 
@@ -87,13 +89,6 @@ class WorkspaceQuotaExceeded(WorkspaceError):
             f"workspace quota exceeded ({reason}): "
             f"size={size_bytes} files={file_count} "
             f"user_size={user_size_bytes} user_files={user_file_count}"
-            + (
-                f" limits: workspace={limits.workspace_bytes} user={limits.user_bytes}"
-                f" files={limits.file_limit}."
-                " 回复“管理工作区”可查看和清理文件，已删除文件可回复“重新统计用量”。"
-                if limits
-                else ""
-            )
         )
 
 
@@ -147,6 +142,38 @@ class WorkspaceQuotaPolicy:
                 user_size_bytes=user.size_bytes,
                 user_file_count=user.file_count, limits=self,
             )
+
+    def warning(
+        self, workspace: WorkspaceUsage, user: WorkspaceUsage
+    ) -> WorkspaceQuotaWarning | None:
+        """纯比较已有用量：达到任一维度的 80% 时返回告警，不新增读取。"""
+        candidates = (
+            ("workspace_size", workspace.size_bytes / self.workspace_bytes),
+            ("workspace_files", workspace.file_count / self.file_limit),
+            ("user_size", user.size_bytes / self.user_bytes),
+            ("user_files", user.file_count / self.file_limit),
+        )
+        reason, ratio = max(candidates, key=lambda item: item[1])
+        if ratio < WORKSPACE_QUOTA_WARNING_RATIO:
+            return None
+        return WorkspaceQuotaWarning(
+            reason=reason,
+            ratio=ratio,
+            workspace=workspace,
+            user=user,
+            limits=self,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceQuotaWarning:
+    """达到告警阈值时的只读事实；由工具层按默认语言渲染。"""
+
+    reason: str
+    ratio: float
+    workspace: WorkspaceUsage
+    user: WorkspaceUsage
+    limits: WorkspaceQuotaPolicy
 
 
 def scan_workspace_usage(
@@ -321,6 +348,7 @@ class WorkspaceLease:
     data_mount: str
     output_mount: str
     workspace_mount: str
+    quota_warning: WorkspaceQuotaWarning | None = None
 
 
 class WorkspaceStore:
@@ -356,6 +384,7 @@ class WorkspaceStore:
         task_id: str = "",
         lease_sec: float = 300.0,
         prepare: Callable[[Path], None] | None = None,
+        quota_exempt: bool = False,
     ) -> WorkspaceLease:
         if lease_sec <= 0:
             raise WorkspaceUnavailable("workspace lease_sec must be positive")
@@ -374,7 +403,9 @@ class WorkspaceStore:
         try:
             if prepare is not None:
                 await self._prepare_workspace(record.workspace_id, workspace_dir, prepare)
-            await self._ensure_quota(record, tenant_id, user_id, agent_id)
+            warning = await self._ensure_quota(
+                record, tenant_id, user_id, agent_id, quota_exempt=quota_exempt
+            )
             data_dir.mkdir(parents=True, exist_ok=True)
             output_dir.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError) as exc:
@@ -383,7 +414,7 @@ class WorkspaceStore:
         except BaseException:
             await self._release_quietly(record.id)
             raise
-        return self._lease(record, workspace_dir, data_dir, output_dir)
+        return self._lease(record, workspace_dir, data_dir, output_dir, quota_warning=warning)
 
     async def _prepare_workspace(
         self, workspace_id: uuid.UUID, directory: Path, prepare: Callable[[Path], None]
@@ -413,7 +444,13 @@ class WorkspaceStore:
             raise WorkspaceUnavailable(str(exc)) from exc
 
     def _lease(
-        self, record: WorkspaceLeaseRecord, workspace_dir: Path, data_dir: Path, output_dir: Path
+        self,
+        record: WorkspaceLeaseRecord,
+        workspace_dir: Path,
+        data_dir: Path,
+        output_dir: Path,
+        *,
+        quota_warning: WorkspaceQuotaWarning | None = None,
     ) -> WorkspaceLease:
         workspace_mount = self._mount or str(workspace_dir)
         if self._mount is None:
@@ -433,6 +470,7 @@ class WorkspaceStore:
             data_mount=data_mount,
             output_mount=output_mount,
             workspace_mount=workspace_mount,
+            quota_warning=quota_warning,
         )
 
     async def refresh_usage(self, lease: WorkspaceLease) -> WorkspaceUsage | None:
@@ -459,9 +497,11 @@ class WorkspaceStore:
         tenant_id: str,
         user_id: str,
         agent_id: str,
-    ) -> None:
-        if self._quota is None or self._usage is None:
-            return
+        *,
+        quota_exempt: bool = False,
+    ) -> WorkspaceQuotaWarning | None:
+        if quota_exempt or self._quota is None or self._usage is None:
+            return None
         try:
             workspace_usage = await self._usage.workspace_usage(record.workspace_id)
             user_usage = await self._usage.user_usage(tenant_id, str(user_id))
@@ -488,6 +528,19 @@ class WorkspaceStore:
             if self._on_quota_rejected is not None:
                 self._on_quota_rejected()
             raise
+        warning = self._quota.warning(workspace_usage, user_usage)
+        if warning is not None:
+            logger.info(
+                "workspace_quota_warning",
+                extra={
+                    "tenant_id": tenant_id,
+                    "user_id": str(user_id),
+                    "agent_id": str(agent_id),
+                    "reason": warning.reason,
+                    "ratio": warning.ratio,
+                },
+            )
+        return warning
 
     async def _release_quietly(self, lease_id: uuid.UUID) -> None:
         try:
@@ -512,6 +565,7 @@ __all__ = [
     "WorkspaceMetadataStore",
     "WorkspaceQuotaExceeded",
     "WorkspaceQuotaPolicy",
+    "WorkspaceQuotaWarning",
     "WorkspaceSettings",
     "WorkspaceStore",
     "WorkspaceUnavailable",
