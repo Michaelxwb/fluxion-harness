@@ -113,6 +113,22 @@
 - 网络请求头: `x-locale: zh-CN`（页面 English）
 - 清理后工作区实际用量（外部脚本）: `WorkspaceUsage(size_bytes=2052150, file_count=514)`；`pwd` 退出码 0。
 
+## 关于“第一次 pwd 就失败 / 500 MiB 但实际只有 3.6 MB”的说明
+
+这不是统计口径 bug，而是本次 S-04 验收的**故意测试数据**：
+
+1. 测试前用真实 `WorkspaceStore.metadata.record_usage` 把该 workspace 的准入记录写成：
+   - `size_bytes = 524288001`
+   - `file_count = 3`
+2. 正常 `pwd` 在 `_ensure_quota` 读取的是**数据库准入记录**，不是文件系统；看到 500 MiB + 1 字节即拒绝，符合“普通任务超额必须拒绝”的设计。
+3. 维护 Run 的 workspace shell 命令（列目录/删除）在 `WorkspaceShellRunner` 的 `finally` 中调用 `refresh_usage`，扫描真实文件并写回：
+   - `size_bytes = 2052150`
+   - `file_count = 514`
+4. 因此恢复不是“删掉 26 字节起作用”，而是 **refresh_usage 把陈旧准入记录校正了**。下一次正常 `pwd` 读到的就是 2 MB 级别，自然通过。
+5. 模型说的 `du -sk . = 3664 KB` 是**磁盘块占用**（514 个小文件按 4 KiB 块计）；`scan_workspace_usage` 的 2052150 是**逻辑文件字节**。两者都远低于 500 MiB，进一步说明原记录是陈旧/注入值，不是实际文件累计。
+
+生产语义：管理员在文件系统外部删除文件后，准入记录可能仍是旧值；普通任务会继续被拦，用户回复“清理工作区”进入维护 Run，任一维护 shell 命令释放时都会刷新记录。这就是 S-04 要验证的行为，不是误报。
+
 ## 备注
 
 - 真实浏览器首次进入 `/chat` 时，页面可能沿用已有的 Chat 会话；本次使用已登录的 `Jahan` 会话，未使用 Console admin 的 `E2E User 0001` token 重新交换。
