@@ -43,6 +43,7 @@ import { useParams, useSearchParams } from 'react-router-dom';
 
 import { newRequestId } from '../../api/client';
 import { Tips } from '../../components/common/Tips';
+import { WorkspaceRecovery } from './components/WorkspaceRecovery';
 import { ChatComposer } from './components/ChatComposer';
 import {
   ATTACHMENT_UNAVAILABLE,
@@ -996,6 +997,7 @@ export interface ChatWorkspaceProps extends ChatWorkspacePorts {
 
 /** 输入区装配：阶段/输入/附件/错误面全部来自 TASK-081 快照，限额只来自 API-19 投影。 */
 function ChatComposerSurface(props: {
+  replyLocale: WebchatEntry['reply_locale'];
   disabled: boolean;
   loading: boolean;
   policy: ComposerAttachmentPolicy | null;
@@ -1048,6 +1050,8 @@ function ChatComposerSurface(props: {
         </div>
       ) : null}
       <ChatComposer
+        replyLocale={props.replyLocale}
+        errorMessage={pendingSend.snapshot.errorMessage}
         disabled={props.disabled}
         phase={pendingSend.snapshot.phase}
         text={pendingSend.snapshot.text}
@@ -1325,6 +1329,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
         }
         composer={
           <ChatComposerSurface
+            replyLocale={props.entry.reply_locale}
             disabled={!props.config.ready}
             loading={selectionLoading && hasMessages}
             policy={props.config.snapshot.webchat}
@@ -1609,15 +1614,18 @@ export default function ChatPage() {
     []
   );
   const entryId = snapshot.entry?.entry_id ?? null;
+  const replyLocale = snapshot.entry?.reply_locale;
   const pendingSendDeps = useMemo<PendingSendDeps>(
     () => ({
       entryId: entryId ?? '',
+      replyLocale,
+      translateError: key => t(key, { lng: replyLocale }),
       client,
       limits: pendingSendLimits,
       view: pendingSendView,
       identity: { registerIdentityCleanup }
     }),
-    [entryId, client, pendingSendLimits, pendingSendView, registerIdentityCleanup]
+    [entryId, replyLocale, t, client, pendingSendLimits, pendingSendView, registerIdentityCleanup]
   );
   const pendingSend = usePendingSend(pendingSendDeps);
   const runEvents = useRunEvents(conversations, config, auth, MAX_SCOPED_RUNS);
@@ -1747,6 +1755,24 @@ export default function ChatPage() {
 
   return (
     <div className="chat-page" data-testid="chat-page" data-workspace-tab={onTasks ? 'tasks' : 'conversation'}>
+      {tabsVisible && (searchParams.get('workspaceConversation') || selectedConversationId) && (
+        <WorkspaceRecovery
+          key={searchParams.get('workspaceConversation') || selectedConversationId}
+          conversation={(searchParams.get('workspaceConversation') || selectedConversationId)!}
+          startOpen={Boolean(searchParams.get('workspaceConversation'))}
+          onReturn={() => {
+            const original = searchParams.get('workspaceConversation');
+            if (original) {
+              setSearchParams(previous => {
+                const next = new URLSearchParams(previous);
+                next.delete('workspaceConversation');
+                next.set('conversation', original);
+                return next;
+              });
+            }
+          }}
+        />
+      )}
       {actionFailure === null ? null : (
         <div className="chat-page-notice" data-testid="chat-action-failure">
           <Banner

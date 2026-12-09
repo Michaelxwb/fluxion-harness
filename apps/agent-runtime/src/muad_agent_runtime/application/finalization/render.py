@@ -222,14 +222,14 @@ def _platform_detail(preview: str, zh: bool) -> str:
     platform = envelope.platform
     if platform is not None:
         code = str(platform.code).strip() if platform.code is not None else ""
-        message = _clip(platform.message) if platform.message else ""
-        if code:
-            return (
-                _msg("finalization.platform_code_message", zh, code=code, message=message)
-                if message else _msg("finalization.platform_code_only", zh, code=code)
-            )
-        if message:
-            return message
+        if envelope.message_key and agent_message_has(envelope.message_key):
+            message = _clip(agent_message(envelope.message_key, "zh-CN" if zh else "en-US",
+                                         **(envelope.message_args or {})))
+        else:
+            key = ("finalization.platform_permission_denied" if code == "9002"
+                   else "finalization.platform_unknown_failure")
+            message = _msg(key, zh)
+        return _msg("finalization.platform_code_message", zh, code=code, message=message) if code else message
     locale = "zh-CN" if zh else "en-US"
     if envelope.message_key and agent_message_has(envelope.message_key):
         return _clip(agent_message(
@@ -456,7 +456,8 @@ def _technical_lines(
     lines.append("- " + _evidence_line(facts, zh))
     if primary is not None and primary.evidence_preview.strip():
         lines.append(
-            _message_label(primary, zh) + _clip(primary.evidence_preview)
+            _message_label(primary, zh)
+            + (_platform_detail(primary.evidence_preview, zh) or _clip(primary.evidence_preview))
         )
     if facts.pending_tool_calls:
         names = _msg("finalization.list_separator", zh).join(

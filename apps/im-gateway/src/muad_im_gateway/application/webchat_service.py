@@ -144,6 +144,9 @@ class WebchatOwnerPort(Protocol):
         channel_types: Sequence[str] | None = None,
     ) -> dict[str, Any]: ...
 
+    async def workspace_action(self, conversation_id: UUID, payload: dict[str, Any], *,
+                               tenant_id: str, user_id: UUID) -> dict[str, Any]: ...
+
     async def resolve_conversation_scope(
         self, conversation_id: UUID, *, tenant_id: str, user_id: UUID
     ) -> dict[str, Any]: ...
@@ -537,6 +540,13 @@ class WebchatResourceService:
         if scope.agent_id not in {agent.agent_id for agent in identity.agents}:
             raise AppError(ErrorCode.FORBIDDEN)
         return scope
+
+    async def workspace_action(self, identity: ChatIdentity, conversation_id: UUID,
+                               payload: dict[str, Any]) -> dict[str, Any]:
+        await self._resolve_scope(identity, conversation_id)
+        return await self._runtime.workspace_action(
+            conversation_id, payload, tenant_id=self._tenant_id, user_id=identity.principal.platform_user_id,
+        )
 
     async def _owned_run(self, identity: ChatIdentity, run_id: UUID) -> dict[str, Any]:
         """Run 归属核验（共用口径）：他主体的 Run 视同不存在（404 不泄露存在性）。"""

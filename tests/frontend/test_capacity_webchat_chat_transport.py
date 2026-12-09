@@ -186,6 +186,8 @@ await api.get('/agents');
 observations.console = observed(requests.at(-1));
 await api.get('/agents');
 observations.consoleSecond = observed(requests.at(-1));
+await api.post('/webchat/entries/test/messages', {}, {headers: {'X-Locale': 'en-US'}});
+observations.explicitReplyLocale = observed(requests.at(-1));
 
 window.location.pathname = '/chat/entry-1';
 setChatContextId(null);
@@ -399,6 +401,7 @@ def transport(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 def test_real_transport_keeps_each_scope_on_its_own_credentials(transport: dict[str, Any]) -> None:
     """CONSOLE 只发 Console CSRF；CHAT 的 `X-CSRF-Token` 只取自 `muad_chat_csrf`。"""
     console = transport["console"]
+    assert transport["explicitReplyLocale"]["locale"] == "en-US"
     assert console["locale"] == "zh-CN"
     assert console["csrf"] == "console-csrf-value", "CONSOLE 请求必须携带 muad_csrf 的 CSRF"
     assert console["chatContext"] is None, "CONSOLE 端点不得携带 X-Chat-Context"
@@ -519,7 +522,7 @@ def test_client_wires_the_scope_aware_transport() -> None:
     assert "chatContextForScope(scope)" in client, "CHAT 上下文必须按认证域取值"
     assert "config.headers[CHAT_CONTEXT_HEADER]=chatContext" in client
     assert "if(chatContext)" in client, "无验证上下文时不得写入空头"
-    assert "config.headers['X-Locale']=currentLocale()" in client
+    assert "if(config.headers['X-Locale']==null){config.headers['X-Locale']=currentLocale();" in client
     assert "config.headers['X-Request-Id']=newRequestId()" in client
 
 

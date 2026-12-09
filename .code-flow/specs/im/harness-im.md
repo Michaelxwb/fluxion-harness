@@ -33,7 +33,7 @@
 
 - [RULE-011] 附件枚举必须按 artifact_type 标注来源：INBOUND_* 为入站、OUTPUT 为自产、TOOL_RESULT 为工具结果、其他为内部产物；TOOL_RESULT 不得标成入站。显式访问保留，内部产物默认不交付，用户明确要求时按 owner 校验交付。
 
-- [RULE-012] 所有用户可见固定文案（任务受理、停止、断流、附件回执等）必须按回复 locale 从 config/api-messages.yaml 的 activity_messages 模板取，不得硬编码中文；终态正文为空时才读取租户 locale 兜底，读取失败回落目录默认并留 warning。
+- [RULE-012] 所有用户可见固定文案（任务受理、停止、断流、附件回执等）必须按回复 locale 从 config/api-messages.yaml 的 activity_messages 模板取，不得硬编码中文；终态正文为空时才读取租户 locale 兜底，设置读取失败时，入站错误与空正文终态优先使用同一租户最近有效语言，无可信语言线索时使用目录默认并留 warning。
 
 - [RULE-013] 外部 JWT 平台接入以 ChatSurface(channel, auth_kind, entry_resolver) 抽象复用同一套 router/service：新平台只注册 surface 与适配器，不复制 handler。通道名必须参数化——任何以字面量硬编码通道名决定 Run 落库、能力分组或路由的位置都必须改为取当前 surface 的 channel。
 
@@ -164,3 +164,5 @@
 - {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-002#DELTA-001","op":"add","rule":"RULE-020","payload_sha256":"a96e380c0b06f6f53714611a5d3fce5de2589b857a64da55a6cbb1785be44b21","at":"2026-12-06T05:54:12.483Z"}
 
 - {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#file-only-artifact-delivery","op":"add","rule":"RULE-021","payload_sha256":"7487db35133646113261c5ea7015b110a9969579bf93802bf8f35654975ebec3","at":"2026-12-08T13:14:28.202Z"}
+
+- {"source":"2026-12-09/english-reply/english-reply.md#TASK-001#DELTA-001","op":"update","rule":"RULE-012","payload_sha256":"a0b6c740d725e5b14f36bd80bf3ea872a97be35f6ecd2280eb375c2a62db0371","at":"2026-12-09T08:34:06.855Z"}

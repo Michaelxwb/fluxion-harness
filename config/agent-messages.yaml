@@ -38,6 +38,12 @@ messages:
   finalization.technical.run_id:
     zh-CN: "- Run ID：{id}"
     en-US: "- Run ID: {id}"
+  finalization.platform_permission_denied:
+    zh-CN: "权限不足"
+    en-US: "permission denied"
+  finalization.platform_unknown_failure:
+    zh-CN: "平台未能完成此操作"
+    en-US: "The platform could not complete this operation."
   finalization.platform_code_message:
     zh-CN: "code={code}，{message}"
     en-US: "code={code}, {message}"

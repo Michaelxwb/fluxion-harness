@@ -1028,6 +1028,11 @@ class WeComAdapter:
             )
         except WeComMediaUploadTooLargeError:
             if file_only:
+                notice = "单个附件过大，请重新分包。"
+                if reply_ref is not None:
+                    await client.reply_text(reply_ref, notice)
+                else:
+                    await client.send_text(_chat_id(route), notice)
                 logger.warning("wecom_artifact_over_cap_file_only bot_id=%s", route.bot_id)
                 raise ArtifactDeliveryError(ATTACHMENT_TOO_LARGE) from None
             logger.info("wecom_artifact_over_cap_degrading bot_id=%s", route.bot_id)

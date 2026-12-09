@@ -90,6 +90,7 @@ export interface WebchatLogoutReceipt {
 
 /** API-05 入口：仅当前用户获授权的 Agent 入口，不含指令/模型/授权明细。 */
 export interface WebchatEntry {
+  reply_locale: import('../../i18n').SupportedLocale;
   entry_id: string;
   agent_id: string;
   display_name: string;
@@ -310,6 +311,7 @@ export interface WebchatSubmitInput {
 
 /** 连接资源经 AbortController 管理：调用方持有信号，service 原样透传。 */
 export interface WebchatRequestOptions {
+  replyLocale?: import('../../i18n').SupportedLocale;
   signal?: AbortSignal;
 }
 

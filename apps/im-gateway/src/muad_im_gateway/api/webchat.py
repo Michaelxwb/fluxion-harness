@@ -34,11 +34,13 @@ from muad_contracts.webchat import (
     WebchatMessageRequest,
 )
 from muad_contracts.webchat_events import WebchatNotification
+from muad_contracts.workspace_recovery import RecoveryAction
 from muad_im_core import BotSnapshotCache
 from muad_logging import get_logger
 from pydantic import ValidationError
 
 from ..application.notification_streams import NotificationStreamHub
+from ..application.platform_settings import resolve_platform_settings
 from ..application.runtime_client import RuntimeClient
 from ..application.webchat_artifacts import (
     NOSNIFF_HEADER,
@@ -288,6 +290,12 @@ async def list_entries(
 ) -> ApiResponse[Any]:
     """API-05：仅列已启用且当前用户获 Agent 授权的入口。"""
     page = service.list_entries(chat)
+    if page.items:
+        snapshot = await request.app.state.settings_client.fetch_snapshot(tenant_id=chat.principal.tenant_id)
+        locale = resolve_platform_settings(snapshot).locale.default_locale
+        page = page.model_copy(update={"items": [
+            entry.model_copy(update={"reply_locale": locale}) for entry in page.items
+        ]})
     return ok(request.app.state.message_catalog, page.model_dump(mode="json"))
 
 
@@ -396,6 +404,13 @@ async def get_conversation(
     """API-15：核属后读取会话与活跃 Run（公共路径不带入口，由 Owner 解析归属）。"""
     detail = await service.get_conversation(chat, conversation_id)
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
+
+
+@router.post("/conversations/{conversation_id}/workspace")
+async def workspace_action(conversation_id: uuid.UUID, payload: RecoveryAction, request: Request,
+                           chat: ChatIdentityDep, service: WebchatServiceDep) -> ApiResponse[dict[str, Any]]:
+    result = await service.workspace_action(chat, conversation_id, payload.model_dump(mode="json"))
+    return ok(request.app.state.message_catalog, result)
 
 
 @router.delete("/conversations/{conversation_id}")

@@ -28,6 +28,7 @@ from ..application.channel_delivery import ConsoleDeliveryPermission
 from ..application.platform_settings import resolve_platform_settings
 from ..application.ports import PlatformSettingsClient
 from ..application.progress import ActivityMessages
+from ..application.reply_locale import ReplyLocaleSettings
 from ..channels.base import (
     ArtifactDeliveryError,
     ArtifactDeliveryOutcome,
@@ -418,6 +419,8 @@ async def _terminal_locale(
             tenant_id,
             code,
         )
+        if isinstance(settings_client, ReplyLocaleSettings):
+            return await settings_client.fallback(tenant_id, catalog.default_locale)
         return catalog.default_locale
 
 

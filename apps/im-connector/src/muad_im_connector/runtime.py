@@ -629,7 +629,7 @@ class ConnectorRuntime:
             key = f"{message.message_id}#{index}"
             code = rejected.get(position)
             if code is not None:
-                failures.append(AttachmentFailure(key=key, code=code))
+                failures.append(AttachmentFailure(key=key, code=code, media_type=content.media_type))
                 continue
             try:
                 refs.append(

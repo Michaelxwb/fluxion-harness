@@ -195,10 +195,11 @@ async def _resolve(
     ).authorization
 
 
-async def test_fresh_submission_binds_the_immediate_preview(async_tool_database) -> None:
-    seeded = await _seed(async_tool_database)
+@pytest.mark.parametrize("answer", ["确认", "Confirm!"])
+async def test_fresh_submission_binds_the_immediate_preview(async_tool_database, answer) -> None:
+    seeded = await _seed(async_tool_database, persisted_text=answer)
 
-    authorization = await _resolve(seeded)
+    authorization = await _resolve(seeded, text=answer)
 
     assert authorization is not None
     assert authorization.action == "CONFIRM"
@@ -208,10 +209,11 @@ async def test_fresh_submission_binds_the_immediate_preview(async_tool_database)
     assert authorization.preview_seq > 0
 
 
-async def test_reject_text_binds_the_same_preview(async_tool_database) -> None:
-    seeded = await _seed(async_tool_database, persisted_text="拒绝")
+@pytest.mark.parametrize("answer", ["拒绝", "reject"])
+async def test_reject_text_binds_the_same_preview(async_tool_database, answer) -> None:
+    seeded = await _seed(async_tool_database, persisted_text=answer)
 
-    authorization = await _resolve(seeded, text="拒绝")
+    authorization = await _resolve(seeded, text=answer)
 
     assert authorization is not None and authorization.action == "REJECT"
     assert authorization.draft_id == seeded.draft_id

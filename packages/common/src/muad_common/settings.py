@@ -57,6 +57,7 @@ class SharedSettings(BaseSettings):
     skill_draft_file_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
     skill_draft_file_limit: int = Field(default=2000, ge=1)
     #: Workspace 根目录（生产挂 muad-workspaces-rwx；dev 用本地目录）。
+    workspace_management_url: str | None = None
     workspace_root: str = "./.data/workspaces"
     #: workspace 配额：单 workspace / 单用户聚合（MiB）与文件数上限。
     workspace_quota_mib: int = Field(default=500, ge=1)
