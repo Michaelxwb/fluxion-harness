@@ -8,7 +8,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { setApiLocale } from '../../../api/client';
+import { setApiLocale } from '../../../api/locale';
 import { Tips } from '../../../components/common/Tips';
 import { useTranslation } from 'react-i18next';
 

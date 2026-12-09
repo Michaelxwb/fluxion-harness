@@ -962,7 +962,7 @@ def test_stream_module_keeps_the_shared_transport_contract() -> None:
     assert "from'./client'" in compact, "追踪 ID/CSRF 必须复用共享客户端接缝"
     assert "from'../modules/webchat/types'" in compact, "公开事件载荷必须复用模块 typed DTO"
     assert "csrfTokenForScope" in compact, "SSE 的 CSRF 必须与共享客户端同源"
-    assert "newRequestId" in compact and "currentLocale" in compact
+    assert "newRequestId" in compact and "currentApiLocale" in compact
     assert "chatContextForScope" in compact, "X-Chat-Context 只按认证域取值"
     assert "notifyChatUnauthorized" in compact, "CHAT 401 必须通知认证层"
 

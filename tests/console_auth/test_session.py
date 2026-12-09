@@ -57,6 +57,7 @@ async def test_me_resolves_session_cookie(client: AsyncClient, auth: AuthContext
         "username": auth.admin_username,
         "display_name": "Admin",
         "role": "ADMIN",
+        "default_locale": "zh-CN",
     }
 
 

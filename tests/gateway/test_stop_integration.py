@@ -85,7 +85,8 @@ async def runtime_rows(
 
 
 @pytest.fixture()
-async def console_server(tmp_path: Path) -> AsyncIterator[ConsoleProcess]:
+async def console_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ConsoleProcess]:
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", INTERNAL_TOKEN)
     server = ConsoleProcess()
     server.start(tmp_path)
     try:

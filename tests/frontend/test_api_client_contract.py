@@ -14,7 +14,7 @@ def _source() -> str:
 def test_e07_client_injects_locale_header() -> None:
     source = _source()
     assert "X-Locale" in source
-    assert "currentLocale()" in source
+    assert "currentApiLocale()" in source
 
 
 def test_e07_non_zero_code_uses_localized_backend_message() -> None:

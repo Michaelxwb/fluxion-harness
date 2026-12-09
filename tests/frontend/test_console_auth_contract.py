@@ -238,7 +238,7 @@ def test_request_interceptor_injects_three_headers() -> None:
     client = _compact(_read(CLIENT_TS))
     assert "constapi=axios.create({" in client, "缺少 axios 实例"
     assert "api.interceptors.request.use(" in client, "缺少请求拦截器"
-    assert "config.headers['X-Locale']=currentLocale()" in client, "未注入 X-Locale"
+    assert "config.headers['X-Locale']=currentApiLocale()" in client, "未注入 X-Locale"
     assert "config.headers['X-Request-Id']=newRequestId()" in client, "未注入 X-Request-Id"
     assert "config.headers[CSRF_HEADER]=csrfToken" in client, "未注入 X-CSRF-Token"
     assert "readCookie(CSRF_COOKIE)" in client, "CSRF 令牌须取自 Cookie"

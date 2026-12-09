@@ -124,6 +124,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         "Auth-cache synchronous invalidation outcomes by bounded reason",
     ),
     (
+        BIND_METRIC,
+        COUNTER,
+        ("status",),
+        "Channel bind outcomes by catalog status",
+    ),
+    (
         SKILL_DRAFT_PATH_INVALID_METRIC,
         COUNTER,
         (),

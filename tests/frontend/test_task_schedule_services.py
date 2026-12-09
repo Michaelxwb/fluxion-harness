@@ -68,7 +68,7 @@ def test_services_use_shared_api_client_only() -> None:
 def test_services_share_locale_and_request_id_headers() -> None:
     """X-Locale 由共享拦截器发送；写操作显式带 X-Request-Id。"""
     client_source = _source(API_CLIENT)
-    assert "config.headers['X-Locale'] = currentLocale()" in client_source
+    assert "config.headers['X-Locale'] = currentApiLocale()" in client_source
     assert "config.headers['X-Request-Id'] = newRequestId()" in client_source
     for path in (TASKS, SCHEDULES):
         source = _source(path)

@@ -1,8 +1,6 @@
 import axios, { type AxiosError, type AxiosRequestConfig } from 'axios';
 import { Tips } from '../components/common/Tips';
 
-import type { SupportedLocale } from '../i18n';
-
 import {
   CHAT_AUTH_SCOPE,
   CHAT_CONTEXT_HEADER,
@@ -12,6 +10,9 @@ import {
   notifyChatUnauthorized,
   type AuthScope
 } from './authScope';
+import { currentApiLocale } from './locale';
+
+export { currentApiLocale, setApiLocale } from './locale';
 
 export type ErrorTipMode = 'auto' | 'always' | 'never';
 
@@ -70,20 +71,6 @@ export const api = axios.create({
   baseURL: '/api/v1',
   timeout: 15000
 });
-
-/**
- * API `msg` 的语言来源：租户默认语言（登录/会话/入口快照），不是页面语言。
- * 页面 UI 的 i18n 仍读 `currentLocale()`；两者刻意分离。
- */
-let apiLocale: SupportedLocale | null = null;
-
-export function setApiLocale(locale: string | null | undefined): void {
-  apiLocale = locale === 'en-US' || locale === 'zh-CN' ? locale : null;
-}
-
-export function currentApiLocale(): SupportedLocale {
-  return apiLocale ?? 'zh-CN';
-}
 
 function readCookie(name: string): string | null {
   for (const part of document.cookie.split(';')) {

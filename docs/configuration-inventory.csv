@@ -251,10 +251,12 @@ apps/agent-runtime/src/muad_agent_runtime/application/executor.py,229,MCP_TOOL_P
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,231,POOL_RESELECTION_LIMIT,3,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,233,POOL_CAPACITY_RETRY_INTERVAL_SEC,0.25,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,235,MESSAGE_PROTOCOL_OVERHEAD_BYTES,32,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/executor.py,649,_OWNER_VALUES,"frozenset({'USER', 'ADMIN', 'NONE'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/executor.py,650,_MESSAGE_SOURCES,"frozenset({'PLATFORM', 'CATALOG', 'LOCAL'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/executor.py,651,_GATE_REASONS,"frozenset({'BLOCKED_ATTEMPT', 'UNVERIFIED_WRITE', 'RETRY_GUARDED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/executor.py,2507,SKILL_FAMILY_TOOLS,frozenset({'execute'}),python-constant,code,实现常量；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,408,WORKSPACE_CLEANUP_TRIGGERS,"frozenset({'清理', '清理工作区', 'clean', 'clean up workspace', 'cleanup'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,413,WORKSPACE_MAINTENANCE_HINT,"'Workspace maintenance mode: the workspace is over quota. Use execute with target=""workspace"" to inspect and delete only files the user explicitly confirms. List the files first and ask the user before deleting. Do not touch paths outside the workspace, and do not run unrelated tasks in this run. Usage is refreshed when the run ends.'",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,671,_OWNER_VALUES,"frozenset({'USER', 'ADMIN', 'NONE'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,672,_MESSAGE_SOURCES,"frozenset({'PLATFORM', 'CATALOG', 'LOCAL'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,673,_GATE_REASONS,"frozenset({'BLOCKED_ATTEMPT', 'UNVERIFIED_WRITE', 'RETRY_GUARDED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,2533,SKILL_FAMILY_TOOLS,frozenset({'execute'}),python-constant,code,实现常量；不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/experience_candidates.py,39,EXPERIENCE_TTL,timedelta(days=365),python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/experience_candidates.py,40,PROCEDURE,MemoryCategory.PROCEDURE,python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py,34,_TERMINAL_STATUSES,"{'any': (RunStatus.COMPLETED.value, RunStatus.FAILED.value, RunStatus.CANCELLED.value), 'failed': (RunStatus.FAILED.value,), 'completed': (RunStatus.COMPLETED.value,), 'cancelled': (RunStatus.CANCELLED.value,)}",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -430,24 +432,24 @@ apps/agent-runtime/src/muad_agent_runtime/application/skill_draft_client.py,29,R
 apps/agent-runtime/src/muad_agent_runtime/application/skill_draft_client.py,30,DEFAULT_TIMEOUT_SEC,30.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/skill_invocation_guard.py,14,CONTRACT_MISSING,'CONTRACT_MISSING',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/skill_invocation_guard.py,15,CONTRACT_INVALID,'CONTRACT_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,122,LOAD_SKILL_TOOL,'load_skill',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,123,READ_SKILL_RESOURCE_TOOL,'read_skill_resource',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,124,SEARCH_SKILL_RESOURCE_TOOL,'search_skill_resource',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,125,EXECUTE_SKILL_TOOL,'execute_skill',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,126,SEARCH_SKILLS_TOOL,'search_skills',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,127,EXECUTE_TOOL,'execute',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,128,LOAD_SKILL_DESCRIPTION,"'Load a skill manifest, its SKILL.md instructions and a bounded resource index. Use read_skill_resource or search_skill_resource for references.'",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,132,READ_SKILL_RESOURCE_TOOL_DESCRIPTION,"'Read a text file in a skill package by key and path, page by line. Continue with next_offset_line while truncated.'",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,136,SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION,'Literal search inside one skill package text resource; returns line hits with optional context.',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,140,SEARCH_SKILLS_DESCRIPTION,"'Search the available skills by keyword (matches key, name and description); omit query to list the catalog (bounded). The system prompt lists only the leading part of the catalog; use this to find any skill that is not listed there. Returns catalog entries, so a match can be passed straight to load_skill or execute target=skill.'",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,147,SKILL_RESOURCE_NOT_FOUND,'SKILL_RESOURCE_NOT_FOUND',python-constant,code,状态或错误码，不是时间参数
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,148,SKILL_EXECUTION_FAILED,'SKILL_EXECUTION_FAILED',python-constant,code,状态或错误码，不是时间参数
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,149,BACKGROUND_SUBMIT_FAILED,'BACKGROUND_SUBMIT_FAILED',python-constant,code,状态或错误码，不是时间参数
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,150,_STRING_SCHEMA,{'type': 'string'},python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,151,_OBJECT_SCHEMA,{'type': 'object'},python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,152,_ARGV_SCHEMA,"{'type': 'array', 'items': {'type': 'string'}, 'maxItems': MAX_SKILL_ARGV_ITEMS, 'description': 'Script arguments in order, preserving spaces and repeated flags as separate items.'}",python-constant,code,执行参数校验与工具契约的代码常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,158,_NUMBER_SCHEMA,"{'type': 'number', 'exclusiveMinimum': 0}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,159,_CATALOG_RESOURCE_KEY,'skills:catalog',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,124,LOAD_SKILL_TOOL,'load_skill',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,125,READ_SKILL_RESOURCE_TOOL,'read_skill_resource',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,126,SEARCH_SKILL_RESOURCE_TOOL,'search_skill_resource',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,127,EXECUTE_SKILL_TOOL,'execute_skill',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,128,SEARCH_SKILLS_TOOL,'search_skills',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,129,EXECUTE_TOOL,'execute',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,130,LOAD_SKILL_DESCRIPTION,"'Load a skill manifest, its SKILL.md instructions and a bounded resource index. Use read_skill_resource or search_skill_resource for references.'",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,134,READ_SKILL_RESOURCE_TOOL_DESCRIPTION,"'Read a text file in a skill package by key and path, page by line. Continue with next_offset_line while truncated.'",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,138,SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION,'Literal search inside one skill package text resource; returns line hits with optional context.',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,142,SEARCH_SKILLS_DESCRIPTION,"'Search the available skills by keyword (matches key, name and description); omit query to list the catalog (bounded). The system prompt lists only the leading part of the catalog; use this to find any skill that is not listed there. Returns catalog entries, so a match can be passed straight to load_skill or execute target=skill.'",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,149,SKILL_RESOURCE_NOT_FOUND,'SKILL_RESOURCE_NOT_FOUND',python-constant,code,状态或错误码，不是时间参数
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,150,SKILL_EXECUTION_FAILED,'SKILL_EXECUTION_FAILED',python-constant,code,状态或错误码，不是时间参数
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,151,BACKGROUND_SUBMIT_FAILED,'BACKGROUND_SUBMIT_FAILED',python-constant,code,状态或错误码，不是时间参数
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,152,_STRING_SCHEMA,{'type': 'string'},python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,153,_OBJECT_SCHEMA,{'type': 'object'},python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,154,_ARGV_SCHEMA,"{'type': 'array', 'items': {'type': 'string'}, 'maxItems': MAX_SKILL_ARGV_ITEMS, 'description': 'Script arguments in order, preserving spaces and repeated flags as separate items.'}",python-constant,code,执行参数校验与工具契约的代码常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,160,_NUMBER_SCHEMA,"{'type': 'number', 'exclusiveMinimum': 0}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py,161,_CATALOG_RESOURCE_KEY,'skills:catalog',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/sse.py,13,SSE_MEDIA_TYPE,'text/event-stream',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/sse.py,14,HEARTBEAT_FRAME,': heartbeat\n\n',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/sse.py,15,SSE_HEADERS,"{'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no', 'Connection': 'keep-alive'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1204,8 +1206,8 @@ apps/console-platform/backend/src/muad_console_platform/application/auth_cache_i
 apps/console-platform/backend/src/muad_console_platform/application/auth_service.py,24,ROLES,"(ROLE_ADMIN, ROLE_BUILDER)",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/auth_service.py,26,_PASSWORD_HASHER,PasswordHasher(),python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/auth_service.py,28,_DUMMY_HASH,_PASSWORD_HASHER.hash('muad-console-timing-equalizer'),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/console-platform/backend/src/muad_console_platform/application/auth_service.py,277,ACCOUNT_IDEMPOTENCY_ENDPOINT,'/api/v1/accounts',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/console-platform/backend/src/muad_console_platform/application/auth_service.py,278,FINGERPRINT_PREFIX,'sha256:',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/console-platform/backend/src/muad_console_platform/application/auth_service.py,290,ACCOUNT_IDEMPOTENCY_ENDPOINT,'/api/v1/accounts',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/console-platform/backend/src/muad_console_platform/application/auth_service.py,291,FINGERPRINT_PREFIX,'sha256:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/channel_admin_service.py,19,AUDIT_RESOURCE_TYPE,'AGENT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/channel_admin_service.py,21,WECOM_CHANNEL,'WECOM',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/channel_admin_service.py,23,WEBCHAT_CHANNEL,'WEBCHAT',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1220,8 +1222,8 @@ apps/console-platform/backend/src/muad_console_platform/application/channel_serv
 apps/console-platform/backend/src/muad_console_platform/application/channel_service.py,46,FINGERPRINT_PREFIX,'sha256:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/channel_service.py,47,AUDIT_RESOURCE_TYPE_BIND_CODE,'BIND_CODE',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/channel_service.py,48,AUDIT_RESOURCE_TYPE_IDENTITY,'CHANNEL_IDENTITY',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/console-platform/backend/src/muad_console_platform/application/chat_auth_service.py,50,PLATFORM_USER_STATUS_ACTIVE,'ACTIVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/console-platform/backend/src/muad_console_platform/application/chat_auth_service.py,53,AUTH_METHOD_USER_TOKEN,'USER_TOKEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/console-platform/backend/src/muad_console_platform/application/chat_auth_service.py,51,PLATFORM_USER_STATUS_ACTIVE,'ACTIVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/console-platform/backend/src/muad_console_platform/application/chat_auth_service.py,54,AUTH_METHOD_USER_TOKEN,'USER_TOKEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/chat_token_service.py,46,AUDIT_RESOURCE_TYPE,'CHAT_ACCESS_TOKEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/chat_token_service.py,47,ACTION_CREATE,'CREATE',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/chat_token_service.py,48,ACTION_UPDATE,'UPDATE',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1521,7 +1523,7 @@ apps/console-platform/backend/src/muad_console_platform/metrics.py,57,SUCCESS_ST
 apps/console-platform/backend/src/muad_console_platform/metrics.py,58,FAILED_STATUS,'FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/metrics.py,59,COUNTER,'counter',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/metrics.py,61,UNMATCHED_PATH,'unmatched',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/console-platform/backend/src/muad_console_platform/metrics.py,64,CATALOG,"((SKILL_REVIEW_METRIC, COUNTER, ('action',), 'Skill review decisions by action (APPROVE/REJECT)'), (PLATFORM_SETTINGS_SAVE_METRIC, COUNTER, ('result',), 'Platform settings saves by result (ok/validation_failed/conflict)'), (PLATFORM_SETTINGS_FETCH_METRIC, COUNTER, ('caller', 'result'), 'Platform settings snapshot fetches by caller and result'), (CHAT_AUTH_METRIC, COUNTER, ('operation', 'status'), 'CHAT auth outcomes by operation and result (SUCCESS or catalog error code)'), (MODEL_PROBE_METRIC, COUNTER, ('status',), 'Model probe results by status'), (MODEL_PROBE_FAILURE_METRIC, COUNTER, ('reason',), 'Model probe failures by bounded reason (pool wait separated from model failures)'), (HTTP_POOL_WAIT_METRIC, COUNTER, ('pool',), 'Outbound HTTP pool wait timeouts by pool (control/model/batch)'), (CONFIG_FAILURE_METRIC, COUNTER, ('component', 'reason'), 'Console outbound config failures by component and bounded reason'), (EXECUTION_EXPORT_METRIC, COUNTER, ('kind', 'format', 'status'), 'Single execution-chain exports by kind, format and outcome'), (EXECUTION_EXPORT_COUNT_FALLBACK_METRIC, COUNTER, ('section',), 'Execution export exact-count fallbacks by section'), (AUTH_CACHE_INVALIDATION_METRIC, COUNTER, ('reason',), 'Auth-cache synchronous invalidation outcomes by bounded reason'), (SKILL_DRAFT_PATH_INVALID_METRIC, COUNTER, (), 'Skill draft path rejections for symlink or out-of-root targets'))",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/console-platform/backend/src/muad_console_platform/metrics.py,64,CATALOG,"((SKILL_REVIEW_METRIC, COUNTER, ('action',), 'Skill review decisions by action (APPROVE/REJECT)'), (PLATFORM_SETTINGS_SAVE_METRIC, COUNTER, ('result',), 'Platform settings saves by result (ok/validation_failed/conflict)'), (PLATFORM_SETTINGS_FETCH_METRIC, COUNTER, ('caller', 'result'), 'Platform settings snapshot fetches by caller and result'), (CHAT_AUTH_METRIC, COUNTER, ('operation', 'status'), 'CHAT auth outcomes by operation and result (SUCCESS or catalog error code)'), (MODEL_PROBE_METRIC, COUNTER, ('status',), 'Model probe results by status'), (MODEL_PROBE_FAILURE_METRIC, COUNTER, ('reason',), 'Model probe failures by bounded reason (pool wait separated from model failures)'), (HTTP_POOL_WAIT_METRIC, COUNTER, ('pool',), 'Outbound HTTP pool wait timeouts by pool (control/model/batch)'), (CONFIG_FAILURE_METRIC, COUNTER, ('component', 'reason'), 'Console outbound config failures by component and bounded reason'), (EXECUTION_EXPORT_METRIC, COUNTER, ('kind', 'format', 'status'), 'Single execution-chain exports by kind, format and outcome'), (EXECUTION_EXPORT_COUNT_FALLBACK_METRIC, COUNTER, ('section',), 'Execution export exact-count fallbacks by section'), (AUTH_CACHE_INVALIDATION_METRIC, COUNTER, ('reason',), 'Auth-cache synchronous invalidation outcomes by bounded reason'), (BIND_METRIC, COUNTER, ('status',), 'Channel bind outcomes by catalog status'), (SKILL_DRAFT_PATH_INVALID_METRIC, COUNTER, (), 'Skill draft path rejections for symlink or out-of-root targets'))",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/spa.py,23,ASSETS_DIR_NAME,'assets',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/spa.py,25,ASSETS_CACHE_CONTROL,"'public, max-age=31536000, immutable'",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/spa.py,26,INDEX_CACHE_CONTROL,'no-cache',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1630,8 +1632,8 @@ apps/im-gateway/src/muad_im_gateway/api/delivery.py,78,DELIVERY_IN_FLIGHT_POLL_S
 apps/im-gateway/src/muad_im_gateway/api/health.py,17,DEDUPE_MODE_REDIS,'redis',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/api/health.py,18,DEDUPE_MODE_MEMORY,'memory',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/api/health.py,19,DEDUPE_MODE_DISABLED,'disabled',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/api/webchat.py,77,NO_STORE_CACHE_CONTROL,'no-store',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-gateway/src/muad_im_gateway/api/webchat.py,529,_NOTIFICATION_BACKFILL_PAGES,20,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/api/webchat.py,78,NO_STORE_CACHE_CONTROL,'no-store',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-gateway/src/muad_im_gateway/api/webchat.py,542,_NOTIFICATION_BACKFILL_PAGES,20,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/attachment_gate.py,24,MIB,1024 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/attachment_gate.py,31,MAX_ATTACHMENT_BYTES,50 * MIB,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/application/attachment_gate.py,33,MAX_ATTACHMENTS_PER_MESSAGE,5,python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1919,7 +1921,7 @@ packages/agent-core/src/muad_agent_core/context/summary.py,21,SUMMARY_MESSAGE_PR
 packages/agent-core/src/muad_agent_core/context/summary.py,30,_LIST_FIELDS,"('constraints', 'progress', 'open_items')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/context/summary.py,31,ARTIFACT_FIELDS,"('artifact_id', 'tool', 'note')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/failures.py,19,SKILL_NOT_EFFECTIVE,'SKILL_NOT_EFFECTIVE',python-constant,code,状态或错误码，不是时间参数
-packages/agent-core/src/muad_agent_core/failures.py,179,_SCHEDULE_HINT_OWNERS,"{'SCHEDULE_TIMEZONE_REQUIRED': 'USER', 'SCHEDULE_PARAMETER_INCOMPLETE': 'USER', 'SCHEDULE_DRAFT_INVALID': 'USER', 'SCHEDULE_NO_FUTURE_OCCURRENCE': 'USER', 'SCHEDULE_DEPENDENCY_MISSING': 'ADMIN', 'SCHEDULE_ARGV_INVALID': 'USER', 'SCHEDULE_INPUT_INVALID': 'USER', 'SCHEDULE_GRANT_DENIED': 'ADMIN', 'SCHEDULE_DRAFT_EXPIRED': 'USER', 'SCHEDULE_CONFIRMATION_REQUIRED': 'USER', 'SCHEDULE_CONFIRMATION_REPLAY': 'USER', 'SCHEDULE_VERSION_CONFLICT': 'USER', 'SCHEDULE_NOT_FOUND': 'USER', 'SCHEDULE_STATE_INVALID': 'USER', 'SCHEDULE_AMBIGUOUS': 'USER', 'SCHEDULE_OCCURRENCE_DUPLICATE': 'USER', 'SCHEDULE_ADMISSION_FAILED': None, 'SCHEDULE_QUOTA_EXCEEDED': 'USER', 'SCHEDULE_DELIVERY_UNSUPPORTED': 'USER', 'SCHEDULE_TOOL_WILDCARD_UNSUPPORTED': 'USER'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/failures.py,193,_SCHEDULE_HINT_OWNERS,"{'SCHEDULE_TIMEZONE_REQUIRED': 'USER', 'SCHEDULE_PARAMETER_INCOMPLETE': 'USER', 'SCHEDULE_DRAFT_INVALID': 'USER', 'SCHEDULE_NO_FUTURE_OCCURRENCE': 'USER', 'SCHEDULE_DEPENDENCY_MISSING': 'ADMIN', 'SCHEDULE_ARGV_INVALID': 'USER', 'SCHEDULE_INPUT_INVALID': 'USER', 'SCHEDULE_GRANT_DENIED': 'ADMIN', 'SCHEDULE_DRAFT_EXPIRED': 'USER', 'SCHEDULE_CONFIRMATION_REQUIRED': 'USER', 'SCHEDULE_CONFIRMATION_REPLAY': 'USER', 'SCHEDULE_VERSION_CONFLICT': 'USER', 'SCHEDULE_NOT_FOUND': 'USER', 'SCHEDULE_STATE_INVALID': 'USER', 'SCHEDULE_AMBIGUOUS': 'USER', 'SCHEDULE_OCCURRENCE_DUPLICATE': 'USER', 'SCHEDULE_ADMISSION_FAILED': None, 'SCHEDULE_QUOTA_EXCEEDED': 'USER', 'SCHEDULE_DELIVERY_UNSUPPORTED': 'USER', 'SCHEDULE_TOOL_WILDCARD_UNSUPPORTED': 'USER'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/hooks/pipeline.py,10,USER_PROMPT,'user_prompt',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/hooks/pipeline.py,11,PRE_MODEL,'pre_model',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/hooks/pipeline.py,12,POST_MODEL,'post_model',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2008,6 +2010,7 @@ packages/agent-core/src/muad_agent_core/sandbox/workspace.py,31,DAY_SECONDS,24 *
 packages/agent-core/src/muad_agent_core/sandbox/workspace.py,32,WORKSPACE_MOUNT,'/workspace',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/workspace.py,33,WORKSPACE_DATA_MOUNT,f'{WORKSPACE_MOUNT}/data',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/workspace.py,34,WORKSPACE_STATE_ACTIVE,'ACTIVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/sandbox/workspace.py,36,WORKSPACE_QUOTA_WARNING_RATIO,0.8,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/workspace_shell.py,34,DEFAULT_WORKSPACE_LEASE_SEC,300.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/sandbox/workspace_shell.py,35,DEFAULT_CHANGED_FILE_LIMIT,1000,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/skill/contracts.py,36,MAX_OUTPUT_BYTES,64 * 1024,python-constant,code,附件 / 工具限额实现常量（design §2.4 技术债③：留在各自服务，不迁入平台设置）
@@ -2890,11 +2893,11 @@ packages/contracts/src/muad_contracts/tool_runtime.py,31,READ_ONLY,'READ_ONLY',p
 packages/contracts/src/muad_contracts/tool_runtime.py,32,IDEMPOTENT,'IDEMPOTENT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/tool_runtime.py,33,NON_RETRYABLE,'NON_RETRYABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/tool_runtime.py,37,DEFAULT_TOOL_RETRY_SAFETY,ToolRetrySafety.NON_RETRYABLE,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/webchat.py,347,ADMISSION_RUN_ID_HEADER,'X-Muad-Run-Id',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/webchat.py,348,ADMISSION_CONVERSATION_ID_HEADER,'X-Muad-Conversation-Id',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/webchat.py,349,ADMISSION_RESUMED_HEADER,'X-Muad-Resumed',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/webchat.py,350,ADMISSION_EXECUTION_STATUS_HEADER,'X-Muad-Execution-Status',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/webchat.py,351,ADMISSION_RUN_STATUS_HEADER,'X-Muad-Run-Status',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/webchat.py,348,ADMISSION_RUN_ID_HEADER,'X-Muad-Run-Id',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/webchat.py,349,ADMISSION_CONVERSATION_ID_HEADER,'X-Muad-Conversation-Id',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/webchat.py,350,ADMISSION_RESUMED_HEADER,'X-Muad-Resumed',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/webchat.py,351,ADMISSION_EXECUTION_STATUS_HEADER,'X-Muad-Execution-Status',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/webchat.py,352,ADMISSION_RUN_STATUS_HEADER,'X-Muad-Run-Status',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/im-core/src/muad_im_core/inbound_batch_journal.py,18,BATCH_JOURNAL_TTL_SEC,86400,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/im-core/src/muad_im_core/inbound_batch_journal.py,19,BATCH_SCAN_LIMIT,10000,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/im-core/src/muad_im_core/inbound_batch_journal.py,20,BATCH_STATE_PENDING,'PENDING',python-constant,code,协议标识、枚举、schema、文本或实现常量

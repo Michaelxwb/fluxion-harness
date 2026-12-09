@@ -226,7 +226,10 @@ for (const theme of ['light', 'dark']) {
     await prepare(page, 2, theme, { relatedSkills: [relatedSkill] });
     await page.setViewportSize({ width: 800, height: 800 });
     await page.getByRole('tab', { name: 'Skill', exact: true }).click();
-    const table = page.getByRole('dialog').locator('.semi-table-wrapper');
+    const table = page
+      .getByRole('dialog')
+      .getByRole('tabpanel', { name: 'Skill' })
+      .locator('.semi-table-wrapper');
     await expect(table).toContainText('layout-skill');
     await expectTableSurfaces(table);
     await expectActionColors(table.locator('.table-actions-cell .semi-button'));

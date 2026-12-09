@@ -18,7 +18,7 @@ import {
   type ConsoleAccount,
   type ConsoleRole
 } from '../api/auth';
-import { setApiLocale } from '../api/client';
+import { setApiLocale } from '../api/locale';
 
 interface AuthContextValue {
   account: ConsoleAccount | null;

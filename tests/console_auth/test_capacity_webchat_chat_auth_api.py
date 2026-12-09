@@ -51,7 +51,7 @@ FOREIGN_ORIGIN = "https://evil.example"
 EXCHANGE_PATH = "/api/v1/webchat/auth/exchange"
 ME_PATH = "/api/v1/webchat/auth/me"
 LOGOUT_PATH = "/api/v1/webchat/auth/logout"
-#: API-04 的公开会话信息恰好这七个字段：多一个都是泄漏面。
+#: API-04 的公开会话信息恰好这八个字段：多一个都是泄漏面。
 CHAT_INFO_FIELDS = {
     "tenant_id",
     "user_id",
@@ -60,6 +60,7 @@ CHAT_INFO_FIELDS = {
     "expires_at",
     "auth_context_id",
     "auth_method",
+    "default_locale",
 }
 #: 管理角色的 Console 语义字段：CHAT principal 不得继承任何一个。
 CONSOLE_ROLE_FIELDS = {"role", "permissions", "username", "account_id"}

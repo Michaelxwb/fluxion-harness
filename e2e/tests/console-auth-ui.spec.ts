@@ -123,7 +123,7 @@ async function mockConsole(page: Page, state: MockState): Promise<void> {
   });
 }
 
-test('S-11 切换到 English 后登录失败的业务错误与页面文案均为 en-US，刷新后语言保持', async ({ page }) => {
+test('S-11 切换到 English 后页面文案 en-US，登录错误按租户默认语言 zh-CN', async ({ page }) => {
   const state = mockState(null);
   state.meFailure = '401';
   state.loginStatus = '401';
@@ -143,9 +143,9 @@ test('S-11 切换到 English 后登录失败的业务错误与页面文案均为
   await submit.click();
 
   const request = await loginRequest;
-  expect(request.headers()['x-locale']).toBe('en-US');
+  expect(request.headers()['x-locale']).toBe('zh-CN');
   await expect(
-    page.locator('.semi-toast-content', { hasText: 'Invalid username or password' })
+    page.locator('.semi-toast-content', { hasText: '用户名或密码错误' })
   ).toBeVisible();
   await expect(page).toHaveURL(/\/login/);
 

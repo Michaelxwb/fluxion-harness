@@ -42,9 +42,9 @@ import {
   CSRF_HEADER,
   UNAUTHORIZED_STATUS,
   csrfTokenForScope,
-  currentApiLocale,
   newRequestId
 } from './client';
+import { currentApiLocale } from './locale';
 
 /** 本地协议/配置边界码；服务端稳定目录码原样上抛，不翻译。 */
 export type WebchatStreamLocalCode =

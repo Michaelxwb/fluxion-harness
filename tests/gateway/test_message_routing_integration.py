@@ -39,6 +39,8 @@ from muad_im_gateway.application.runtime_client import RuntimeClient  # noqa: E4
 from muad_im_gateway.channels.fake import FakeChannelAdapter  # noqa: E402
 from muad_im_gateway.infrastructure.dedupe import NullDedupeStore  # noqa: E402
 
+from tests.internal_service import internal_service_token, service_headers  # noqa: E402, F401
+
 RESOLVE_URL = "/internal/channel/resolve"
 RUNS_PATH = "/v1/runs"
 READY_TIMEOUT_SEC = 15.0
@@ -132,7 +134,7 @@ async def _resolve_raw(
         return await client.post(
             RESOLVE_URL,
             json={"channel": "WECOM", "bot_id": bot_id, "external_user_id": user},
-            headers={"X-Tenant-Id": channel_ctx.tenant_id},
+            headers=service_headers(channel_ctx.tenant_id),
         )
 
 

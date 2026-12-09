@@ -258,6 +258,10 @@ class _FakeLoop:
         """补扫循环的 v2 入口名（异步结果/超时扫描），行为与 run_forever 一致。"""
         await self.run_forever()
 
+    async def run_queue_depth_forever(self) -> None:
+        """队列深度采样循环（RULE-worker-014）：与领取循环分开的一条后台任务。"""
+        await self.run_forever()
+
     async def run_maintenance_forever(self) -> None:
         """独立维护循环（TASK-095）：与领取循环分开的一条后台任务，退出同样要停。"""
         _FakeLoop.maintenance_instances.append(self)

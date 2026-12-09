@@ -703,9 +703,9 @@ async def test_b261_legal_cursor_resumes_by_after_seq_and_last_event_id(
     assert resumed.headers["cache-control"] == "no-store"
     assert resumed.headers["x-accel-buffering"] == "no"
     # 游标排他：after_seq=7 ⇒ 下一条是 9（已应用的水位不重投）。
-    assert [frame.cursor for frame in _parse_sse(resumed.text)] == ["9"]
+    assert [frame.cursor for frame in _parse_sse(resumed.text) if not frame.is_heartbeat] == ["9"]
     assert by_last_event_id.status_code == 200, by_last_event_id.text
-    assert [frame.cursor for frame in _parse_sse(by_last_event_id.text)] == ["9"]
+    assert [frame.cursor for frame in _parse_sse(by_last_event_id.text) if not frame.is_heartbeat] == ["9"]
     assert [call.query for call in runtime_probe.event_calls()] == [
         {"after_seq": "7"},
         {"after_seq": "7"},

@@ -41,7 +41,8 @@ import type { RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, useSearchParams } from 'react-router-dom';
 
-import { newRequestId, setApiLocale } from '../../api/client';
+import { newRequestId } from '../../api/client';
+import { setApiLocale } from '../../api/locale';
 import { Tips } from '../../components/common/Tips';
 import { ChatComposer } from './components/ChatComposer';
 import {
