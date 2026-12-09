@@ -70,6 +70,7 @@ from .channel_delivery import (
 from .console_client import ConsoleClientPort
 from .inbound_attachments import AttachmentConflictError, InboundAttachmentStore
 from .platform_settings import ReplySettings, resolve_reply_settings
+from .reply_locale import ReplyLocaleSettings
 from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .progress import (
     ActivityMessages,
@@ -108,7 +109,6 @@ UNSUPPORTED_MEDIA_CODE = "UNSUPPORTED_MEDIA"
 #: 排队积压时的用户可见反馈（RULE-01：不得静默丢）：网关过载时的**显式**拒绝。
 CHANNEL_BUSY = "CHANNEL_BUSY"
 #: 排队拒绝/设置读取失败发生在**回复设置快照之前**，此时只能用目录的默认语言（zh-CN）。
-DEFAULT_REPLY_LOCALE = "zh-CN"
 
 RUN_CREATED_EVENT = "run.created"
 MESSAGE_DELTA_EVENT = "message.delta"
@@ -517,7 +517,10 @@ class InboundPipeline:
         self._attachment_store = attachment_store
         self._tenant_id = tenant_id
         # 生产装配注入真实 HTTP client；直构调用点默认「该租户无记录」⇒ schema 默认。
-        self._settings_client: PlatformSettingsClient = settings_client or NullPlatformSettingsClient()
+        self._settings_client = (
+            settings_client if isinstance(settings_client, ReplyLocaleSettings)
+            else ReplyLocaleSettings(settings_client or NullPlatformSettingsClient())
+        )
         self._route_locks: dict[RouteKey, asyncio.Lock] = {}
         #: **在飞受理**的并发闸（排队等锁的不算）：封顶同时进行的入站处理。**只覆盖受理**——
         #: 长流（SSE 订阅/正文渲染）在受理裁决处归还名额，不占它（设计 §3.2 / §1.3）。
@@ -681,7 +684,9 @@ class InboundPipeline:
         await self._send_text(
             adapter,
             route_from_envelope(envelope),
-            self._catalog.message(CHANNEL_BUSY, DEFAULT_REPLY_LOCALE),
+            self._catalog.message(CHANNEL_BUSY, await self._settings_client.busy_locale(
+                self._tenant_id, self._catalog.default_locale
+            )),
         )
 
     def _route_lock(self, envelope: ChannelEnvelope) -> asyncio.Lock:
@@ -795,7 +800,8 @@ class InboundPipeline:
         except AppError as exc:
             # 设置读取失败也要**让用户看见**：此前它发生在业务异常处理之外，只落一条 unexpected
             # 日志（用户既不建 Run 也收不到任何提示），而消息却已被去重键标记成处理过。
-            await self._reply_error(adapter, route, exc, locale=DEFAULT_REPLY_LOCALE)
+            locale = await self._settings_client.fallback(self._tenant_id, self._catalog.default_locale)
+            await self._reply_error(adapter, route, exc, locale=locale)
             return False
         token = _REPLY_SETTINGS.set(settings)
         try:
@@ -1316,6 +1322,8 @@ class InboundPipeline:
                 self._receipt_text(
                     len(refs),
                     codes,
+                    media_type=next((graded[r.index][1].media_type for r in decision.rejected
+                                     if r.code == ATTACHMENT_TYPE_NOT_ALLOWED), None),
                     require_complete=envelope.require_complete_attachments,
                     limit=self._reply.inbound_batch_max_attachments,
                 ),
@@ -1359,6 +1367,8 @@ class InboundPipeline:
                 self._receipt_text(
                     len(refs),
                     codes,
+                    media_type=next((f.media_type for f in envelope.attachment_failures
+                                     if f.code == ATTACHMENT_TYPE_NOT_ALLOWED), None),
                     require_complete=envelope.require_complete_attachments,
                     limit=self._reply.inbound_batch_max_attachments,
                 ),
@@ -1395,10 +1405,14 @@ class InboundPipeline:
         )
         return _CollectedAttachments(audit_outcome="REJECTED", reason_code=code)
 
-    def _feedback_text(self, code: str, *, limit: int | None = None) -> str:
+    def _feedback_text(self, code: str, *, limit: int | None = None, media_type: str | None = None) -> str:
         """用户可见文案一律经消息目录取（RULE-i18n-001）；**数值只有一个来源**：门控常量或批次配置。"""
         args: dict[str, object] = {}
-        if code == ATTACHMENT_TOO_LARGE:
+        if code == ATTACHMENT_TYPE_NOT_ALLOWED:
+            if not media_type:
+                return self._fixed("attachment_type_unspecified")
+            args["type"] = media_type
+        elif code == ATTACHMENT_TOO_LARGE:
             args["limit"] = MAX_ATTACHMENT_BYTES
         elif code == ATTACHMENT_COUNT_EXCEEDED:
             args["limit"] = limit or MAX_ATTACHMENTS_PER_MESSAGE
@@ -1410,6 +1424,7 @@ class InboundPipeline:
         codes: Sequence[str],
         *,
         require_complete: bool = False,
+        media_type: str | None = None,
         limit: int | None = None,
     ) -> str:
         """一条回执，**至多一条**（RULE-04）。三种形态共用这一个出口：
@@ -1426,7 +1441,7 @@ class InboundPipeline:
             return self._catalog.message(
                 ATTACHMENT_BATCH_INCOMPLETE,
                 self._locale,
-                {"reason": self._feedback_text(_primary_code(codes), limit=limit)},
+                {"reason": self._feedback_text(_primary_code(codes), limit=limit, media_type=media_type)},
             )
         if rejected and accepted:
             return self._catalog.message(
@@ -1435,11 +1450,11 @@ class InboundPipeline:
                 {
                     "accepted": accepted,
                     "rejected": rejected,
-                    "reason": self._feedback_text(_primary_code(codes), limit=limit),
+                    "reason": self._feedback_text(_primary_code(codes), limit=limit, media_type=media_type),
                 },
             )
         if rejected:
-            return self._feedback_text(_primary_code(codes), limit=limit)
+            return self._feedback_text(_primary_code(codes), limit=limit, media_type=media_type)
         return self._catalog.message(ATTACHMENT_RECEIPT_ALL, self._locale, {"count": accepted})
 
     async def _audit(
@@ -1986,6 +2001,23 @@ class InboundPipeline:
         except ChannelAdapterUnavailable as exc:
             logger.warning("channel_stream_finalize_unavailable channel=%s error=%s", route.channel, exc)
 
+    def _upstream_count_limit(self, exc: AppError) -> int | None:
+        for args in (exc.message_args, exc.data):
+            value = args.get("limit") if isinstance(args, dict) else None
+            if type(value) is int and value >= 0:
+                return value
+        templates = self._catalog.spec(exc.code).messages.values()
+        for template in templates:
+            # Earlier producers sent just the first clause of the count-limit message.
+            for variant in (template, template.split("，", 1)[0]):
+                prefix, marker, suffix = variant.partition("{limit}")
+                message = exc.rendered_message or ""
+                if marker and message.startswith(prefix) and message.endswith(suffix):
+                    digits = message[len(prefix):len(message) - len(suffix)]
+                    if digits.isascii() and digits.isdecimal() and len(digits) <= 18:
+                        return int(digits)
+        return None
+
     async def _reply_error(
         self,
         adapter: ChannelAdapter,
@@ -2015,6 +2047,13 @@ class InboundPipeline:
             text = self._human_input_invalid_text(exc.data)
         elif exc.code == str(ErrorCode.HUMAN_INPUT_CLOSED):
             text = self._human_input_closed_text(exc.data)
+        elif exc.code == ATTACHMENT_COUNT_EXCEEDED:
+            reply_locale = locale or self._locale
+            limit = self._upstream_count_limit(exc)
+            text = (self._catalog.message(exc.code, reply_locale, {"limit": limit}) if limit is not None
+                    else self._activity_messages(reply_locale).fixed("attachment_count_unspecified"))
+        elif exc.code == str(ErrorCode.COMMON_VALIDATION_ERROR):
+            text = self._catalog.message(exc.code, locale or self._locale)
         elif exc.rendered_message:
             text = exc.rendered_message
         else:

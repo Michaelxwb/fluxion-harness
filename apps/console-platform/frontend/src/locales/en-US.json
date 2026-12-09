@@ -1910,6 +1910,7 @@
   "chat.composer.error.aborted": "This send was cancelled",
   "chat.composer.error.network": "Network error, the send did not complete, please retry",
   "chat.composer.error.capacity": "Capacity is full, please retry later",
+  "chat.composer.error.validation": "Request validation failed",
   "chat.composer.error.failed": "Send failed, please retry",
   "chat.run.label": "Run Status And Actions",
   "chat.run.phase.queued": "Received, waiting in queue",

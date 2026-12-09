@@ -31,8 +31,7 @@ from .memory_commands import MemoryWriteContext
 from .memory_identity import memory_key as build_memory_key
 from .memory_observability import after_commit, observe
 from .memory_proposals import (
-    CONFIRM_VERB,
-    REJECT_VERB,
+    CONFIRMATION_ACTIONS,
     confirmation_source,
 )
 from .memory_service import MemoryService
@@ -40,13 +39,14 @@ from .run_events import EventWriter
 
 logger = get_logger(__name__)
 #: 用户确认/拒绝的动词只来自 `memory_proposals` 的那一份，避免各处另拼。
+_VERBS = "|".join(map(re.escape, CONFIRMATION_ACTIONS))
 _ANSWER = re.compile(
-    rf"({CONFIRM_VERB}|{REJECT_VERB})\s+"
+    rf"({_VERBS})\s+"
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[。.!！]?",
     re.I,
 )
 #: 文本渠道的短回答：只回复动词（可带句末标点）。仅当 Run 恰有一个待确认候选时消费。
-_SHORT_ANSWER = re.compile(rf"({CONFIRM_VERB}|{REJECT_VERB})[。.!！]?", re.I)
+_SHORT_ANSWER = re.compile(rf"({_VERBS})[。.!！]?", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +103,7 @@ def prepare_confirmation(
                     MemoryConfirmationInput(
                         proposal_id=row.id,
                         action=(
-                            "CONFIRM" if match.group(1) == CONFIRM_VERB else "REJECT"
+                            CONFIRMATION_ACTIONS[match.group(1).casefold()]
                         ),
                     ),
                 )
@@ -120,10 +120,10 @@ def prepare_confirmation(
             observe("memory_confirmation_total", labels={"outcome": "INVALID"})
             raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)
         action: Literal["CONFIRM", "REJECT"] = (
-            "CONFIRM" if match.group(1) == CONFIRM_VERB else "REJECT"
+            CONFIRMATION_ACTIONS[match.group(1).casefold()]
         )
     elif short is not None:
-        action = "CONFIRM" if short.group(1) == CONFIRM_VERB else "REJECT"
+        action = CONFIRMATION_ACTIONS[short.group(1).casefold()]
     else:
         observe("memory_confirmation_total", labels={"outcome": "INVALID"})
         raise AppError(ErrorCode.MEMORY_CONFIRMATION_INVALID)

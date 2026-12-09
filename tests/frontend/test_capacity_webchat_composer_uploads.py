@@ -361,6 +361,7 @@ api.defaults.adapter = (config) => {
     method: (config.method || 'get').toUpperCase(),
     url: config.url,
     params: config.params ?? null,
+    locale: headerOf(config, 'X-Locale'),
     idempotencyKey: headerOf(config, 'Idempotency-Key'),
     hasSignal: Boolean(config.signal),
     body: jsonBody(config.data),
@@ -410,6 +411,7 @@ const describeRequests = async (entries) => {
     described.push({
       method: entry.method,
       url: entry.url,
+      locale: entry.locale,
       idempotencyKey: entry.idempotencyKey,
       hasSignal: entry.hasSignal,
       body: entry.body,
@@ -440,6 +442,7 @@ const makeController = async () => {
   const messageIds = [];
   let attachmentSeq = 0;
   const controller = createPendingSend({
+    replyLocale: 'en-US',
     entryId: ENTRY_A,
     client,
     limits: config,
@@ -1009,6 +1012,7 @@ async function shellPort() {
 }
 
 const PROPS_KEYS = [
+  'replyLocale',
   'disabled',
   'phase',
   'text',
@@ -1110,6 +1114,10 @@ console.log(JSON.stringify(markup));
 """
 
 SCENARIOS: tuple[dict[str, Any], ...] = (
+    {"id": "english-bot", "locale": "zh-CN", "replyLocale": "en-US",
+     "inputErrorCode": "ATTACHMENT_TYPE_NOT_ALLOWED", "errorCode": "COMMON_VALIDATION_ERROR"},
+    {"id": "chinese-bot", "locale": "en-US", "replyLocale": "zh-CN",
+     "inputErrorCode": "SEND_FILE_TOO_LARGE", "errorCode": "COMMON_VALIDATION_ERROR"},
     {
         "id": "composer-zh",
         "locale": "zh-CN",
@@ -1442,6 +1450,7 @@ def test_b281_attachments_stage_through_api10_and_submit_only_upload_ids(
     observed = composer_logic["stage"]
     uploads = _uploads(observed["requests"])
     submits = _submits(observed["requests"])
+    assert all(entry["locale"] == "en-US" for entry in uploads + submits)
     assert observed["uploads"] == 2 and len(submits) == 1, "两个附件各一次上传，提交一次"
     assert [entry["url"] for entry in uploads] == [
         f"/webchat/entries/{ENTRY_A}/attachments",
@@ -1924,3 +1933,12 @@ def test_waiting_input_sends_plain_text(composer_render: dict[str, Any]) -> None
     assert 'data-testid="chat-composer-input"' in markup
     assert SEND_TEXT in markup, "草稿必须保留"
     assert 'data-testid="chat-composer-card-note"' not in markup
+
+
+def test_composer_errors_follow_bot_and_buttons_follow_page(composer_render):
+    english = composer_render["markup"]["english-bot"]
+    chinese = composer_render["markup"]["chinese-bot"]
+    assert "Request validation failed" in english and "Unsupported attachment type" in english
+    assert "请求参数校验失败" in chinese
+    assert "Request validation failed" not in chinese
+    assert "发送" in english and "Send" in chinese

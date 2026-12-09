@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -35,8 +36,9 @@ from .async_tools.continuation_service import ExecutionIdentity, ensure_executio
 from .memory_identity import memory_key as build_memory_key
 
 #: 用户确认/拒绝的动词：文本解析、WebChat 选项值与文本渠道提示共用这一份。
-CONFIRM_VERB = "确认"
-REJECT_VERB = "拒绝"
+CONFIRMATION_ACTIONS: dict[str, Literal["CONFIRM", "REJECT"]] = {
+    "确认": "CONFIRM", "拒绝": "REJECT", "confirm": "CONFIRM", "reject": "REJECT",
+}
 
 
 async def locked_confirmation_execution(
@@ -207,7 +209,8 @@ def _prompt(
     expiry = activity.fixed(
         "memory_confirm_expiry", at=_format_expiry(proposal.expires_at, timezone)
     )
-    reply = activity.fixed("memory_confirm_reply", confirm=CONFIRM_VERB, reject=REJECT_VERB)
+    confirm, reject = ("确认", "拒绝") if locale.lower().startswith("zh") else ("confirm", "reject")
+    reply = activity.fixed("memory_confirm_reply", confirm=confirm, reject=reject)
     return f"{body}\n\n{expiry}\n{reply}"
 
 

@@ -523,7 +523,7 @@ async def _gateway_client(
     """真实 Gateway 应用 + 真实 Console/Runtime 客户端；只注入装配根会发布的状态值。"""
     previous: dict[str, Any] = {
         name: getattr(app.state, name, None)
-        for name in ("console_client", "runtime_client", "bot_snapshot", "tenant_id")
+        for name in ("console_client", "runtime_client", "bot_snapshot", "tenant_id", "settings_client")
     }
     console = ConsoleClient(stub_console.url)
     runtime = RuntimeClient(runtime_probe.url)
@@ -531,6 +531,14 @@ async def _gateway_client(
     app.state.console_client = console
     app.state.runtime_client = runtime
     app.state.bot_snapshot = snapshot
+    from muad_im_gateway.application.ports import PlatformSettingsSnapshot
+
+    class EnglishSettings:
+        async def fetch_snapshot(self, *, tenant_id: str) -> PlatformSettingsSnapshot:
+            assert tenant_id == GATEWAY_TENANT
+            return PlatformSettingsSnapshot(revision=1, settings={"locale": {"default_locale": "en-US"}})
+
+    app.state.settings_client = EnglishSettings()
     app.state.tenant_id = GATEWAY_TENANT
     try:
         await snapshot.refresh()
@@ -659,6 +667,7 @@ async def test_b252_entries_list_projects_only_enabled_authorized_webchat_entrie
             "entry_id": str(ENTRY_ID),
             "agent_id": str(AGENT_ID),
             "display_name": "网页助手",
+            "reply_locale": "en-US",
             "allowed": True,
             "reason": None,
         }
@@ -667,6 +676,7 @@ async def test_b252_entries_list_projects_only_enabled_authorized_webchat_entrie
         "entry_id",
         "agent_id",
         "display_name",
+        "reply_locale",
         "allowed",
         "reason",
     }
@@ -1117,3 +1127,13 @@ def test_b252_resource_api_modules_hold_no_database() -> None:
                 assert all("sqlalchemy" not in alias.name for alias in node.names), relative
             elif isinstance(node, ast.ImportFrom):
                 assert "sqlalchemy" not in (node.module or ""), relative
+
+
+async def test_invalid_chat_message_uses_reply_locale(stub_console, console_probe, runtime_probe):
+    async with _gateway_client(stub_console, runtime_probe) as client:
+        response = await client.post(MESSAGES_URL, json={"conversation_id": "abc"},
+                                     headers={**_chat_headers(), "X-Locale": "en-US"})
+    assert response.status_code == 422
+    assert response.headers["Content-Language"] == "en-US"
+    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
+    assert response.json()["msg"] == "Request validation failed"

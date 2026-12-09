@@ -4,6 +4,19 @@ import { useTranslation } from 'react-i18next';
 
 import { canRetry, workspaceAction, type Listing, type Plan, type Receipt, type UsageReport } from '../services/workspaceRecovery';
 
+const resultKeys: Record<Receipt['results'][string], string> = {
+  deleted: 'chat.space.deleted',
+  absent: 'chat.space.absent',
+  changed: 'chat.space.changed',
+  unavailable: 'chat.space.unavailable'
+};
+const reasonKeys: Record<NonNullable<UsageReport['reason']>, string> = {
+  user_size: 'chat.space.user_size',
+  user_files: 'chat.space.user_files',
+  workspace_size: 'chat.space.workspace_size',
+  workspace_files: 'chat.space.workspace_files'
+};
+
 interface Props { conversation: string; startOpen: boolean; onReturn: () => void }
 
 export function WorkspaceRecovery({ conversation, startOpen, onReturn }: Props) {
@@ -107,13 +120,13 @@ export function WorkspaceRecovery({ conversation, startOpen, onReturn }: Props) 
         <Button disabled={busy || !selection.length} onClick={() => void act('preview')}>{t('chat.space.preview')}</Button>
         <Button disabled={busy} onClick={() => void act('recount')}>{t('chat.space.recount')}</Button>
       </>}
-      {receipt && <ul>{Object.entries(receipt.results).map(([path, state]) => <li key={path}>{path} · {t('chat.space.' + state)}</li>)}</ul>}
+      {receipt && <ul>{Object.entries(receipt.results).map(([path, state]) => <li key={path}>{path} · {t(resultKeys[state])}</li>)}</ul>}
       {receipt?.usage_pending && <p role="status">{t('chat.space.pending')}</p>}
       {report && <>
         <p>{t('chat.space.usage', { before: report.before.size_bytes, current: report.current.size_bytes,
           limit: report.limits.workspace_bytes, oldCount: report.before.file_count, count: report.current.file_count,
           fileLimit: report.limits.file_limit, user: report.user.size_bytes, userLimit: report.limits.user_bytes, userCount: report.user.file_count })}</p>
-        {report.reason && <p role="status">{t('chat.space.' + report.reason)}</p>}
+        {report.reason && <p role="status">{t(reasonKeys[report.reason])}</p>}
         {canRetry(report) && <Button onClick={() => { close(); onReturn(); }}>{t('chat.space.retry')}</Button>}
       </>}
     </Modal>

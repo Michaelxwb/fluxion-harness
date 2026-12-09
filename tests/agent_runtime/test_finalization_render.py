@@ -876,7 +876,9 @@ def test_platform_failure_message_is_shown_with_generic_next_step(message: str) 
     assert "UNKNOWN_PLATFORM_FAILURE" not in body
 
 
-def test_generic_platform_message_uses_the_english_catalog() -> None:
+@pytest.mark.parametrize("technical", [False, True])
+@pytest.mark.parametrize("code, reason", [("9002", "permission denied"), ("9017", "The platform could not complete this operation.")])
+def test_generic_platform_message_uses_the_english_catalog(technical: bool, code: str, reason: str) -> None:
     record = ToolCallRecord(
         tool_name="execute",
         tool_call_id="c1",
@@ -887,17 +889,17 @@ def test_generic_platform_message_uses_the_english_catalog() -> None:
         evidence_preview=(
             '{"error": {"code": "SKILL_EXECUTION_FAILED", '
             '"message": "platform fetch failed", '
-            '"platform": {"code": "9002", "message": "permission denied"}}}'
-        ),
+            '"platform": {"code": "9002", "message": "权限不足"}}}'
+        ).replace("9002", code),
     )
     body = render_finalization(
-        _facts(records=[record]), locale="en-US", include_technical=False
+        _facts(records=[record]), locale="en-US", include_technical=technical
     )
     assert "The run did not complete." in body
     assert "The skill execution failed." in body
-    assert "Platform response: code=9002, permission denied" in body
+    assert f"Platform response: code={code}, {reason}" in body
     assert "Use the returned information" in body
-    assert "permission denied" in body
+    assert "权限不足" not in body
 
 
 def test_skill_stderr_logs_before_the_envelope_are_ignored() -> None:

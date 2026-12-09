@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from redis.asyncio import Redis
 
 from muad_api import AppError
 from muad_api.catalog import MessageCatalog
@@ -10,6 +15,7 @@ from muad_api.error_codes import ErrorCode
 from muad_contracts import DeliveryMessage
 from muad_im_gateway.api.delivery import _render_message
 from muad_im_gateway.application.ports import PlatformSettingsSnapshot
+from muad_im_gateway.application.reply_locale import ReplyLocaleSettings
 
 MESSAGES_FILE = Path(__file__).resolve().parents[2] / "config/api-messages.yaml"
 TENANT = "tenant-locale"
@@ -79,6 +85,19 @@ async def test_locale_read_failure_falls_back_to_catalog_default() -> None:
     assert message.text == "当前任务已停止"
 
 
+async def test_terminal_failure_uses_only_its_tenants_last_language() -> None:
+    client = ReplyLocaleSettings(_LocaleClient("en-US"))
+    await client.fetch_snapshot(tenant_id=TENANT)
+    client.source = _FailingLocaleClient()
+    catalog = MessageCatalog(MESSAGES_FILE)
+    for tenant, expected in [(TENANT, "This run has been stopped."), ("new", "当前任务已停止")]:
+        result = await _render_message(
+            DeliveryMessage(type="terminal", text="", status="CANCELLED"),
+            catalog, settings_client=client, tenant_id=tenant,
+        )
+        assert result.text == expected
+
+
 async def test_non_empty_or_non_terminal_message_does_not_read_settings() -> None:
     client = _LocaleClient("en-US")
     catalog = MessageCatalog(MESSAGES_FILE)
@@ -99,3 +118,32 @@ async def test_non_empty_or_non_terminal_message_does_not_read_settings() -> Non
     assert text_message.text == "already rendered"
     assert terminal_with_text.text == "already rendered"
     assert client.calls == 0
+
+async def test_shared_language_rejects_stale_revision_and_recovers() -> None:
+    url = os.environ.get("REDIS_URL")
+    if not url:
+        pytest.skip("requires isolated Redis")
+    tenant = str(uuid4())
+
+    class Settings(_LocaleClient):
+        revision = 1
+
+        async def fetch_snapshot(self, **kwargs: str) -> PlatformSettingsSnapshot:
+            return PlatformSettingsSnapshot(revision=self.revision, settings={"locale": {"default_locale": self.locale}})
+
+    async with Redis.from_url(url) as redis:
+        source = Settings("en-US")
+        writer = ReplyLocaleSettings(source, redis)
+        reader = ReplyLocaleSettings(_FailingLocaleClient(), redis)
+        try:
+            await writer.fetch_snapshot(tenant_id=tenant)
+            assert await reader.fallback(tenant, "zh-CN") == "en-US"
+            assert await reader.fallback(str(uuid4()), "zh-CN") == "zh-CN"
+            source.revision, source.locale = 0, "zh-CN"
+            await writer.fetch_snapshot(tenant_id=tenant)
+            assert await reader.fallback(tenant, "zh-CN") == "en-US"
+            source.revision = 2
+            await writer.fetch_snapshot(tenant_id=tenant)
+            assert await reader.fallback(tenant, "en-US") == "zh-CN"
+        finally:
+            await redis.delete(writer._key(tenant))

@@ -39,6 +39,7 @@ from muad_im_core import BotSnapshotCache
 from muad_logging import get_logger
 from pydantic import ValidationError
 
+from ..application.platform_settings import resolve_platform_settings
 from ..application.notification_streams import NotificationStreamHub
 from ..application.runtime_client import RuntimeClient
 from ..application.webchat_artifacts import (
@@ -289,6 +290,12 @@ async def list_entries(
 ) -> ApiResponse[Any]:
     """API-05：仅列已启用且当前用户获 Agent 授权的入口。"""
     page = service.list_entries(chat)
+    if page.items:
+        snapshot = await request.app.state.settings_client.fetch_snapshot(tenant_id=chat.principal.tenant_id)
+        locale = resolve_platform_settings(snapshot).locale.default_locale
+        page = page.model_copy(update={"items": [
+            entry.model_copy(update={"reply_locale": locale}) for entry in page.items
+        ]})
     return ok(request.app.state.message_catalog, page.model_dump(mode="json"))
 
 

@@ -191,6 +191,7 @@ class WebchatEntry(WebchatContract):
     entry_id: UUID
     agent_id: UUID
     display_name: ChatText
+    reply_locale: Literal["en-US", "zh-CN"] = "zh-CN"
     #: 该入口当前是否可用。断言面上「已授权但机器人停用」会以 `allowed=False` 出现，
     #: 供 BFF 展示但置灰（见 BFF 对接文档 §4.3）。
     allowed: StrictBool = True

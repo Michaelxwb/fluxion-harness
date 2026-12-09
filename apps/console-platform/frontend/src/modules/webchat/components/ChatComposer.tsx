@@ -133,12 +133,12 @@ function ComposerAttachments(props: ComposerAttachmentsProps) {
 }
 
 /** 限额提示：三个上限都来自 API-19 投影（未就绪时调用方不渲染，不显示猜测值）。 */
-function ComposerHints(props: { policy: ComposerAttachmentPolicy }) {
+function ComposerHints(props: { policy: ComposerAttachmentPolicy; replyLocale?: ChatErrorText['replyLocale'] }) {
   const { t } = useTranslation();
   return (
     <p className="chat-composer-hints" data-testid="chat-composer-hints">
       <span data-testid="chat-composer-hint-files">
-        {t('chat.composer.hint.files', { max: props.policy.upload_max_per_message })}
+        {t('chat.composer.hint.files', { lng: props.replyLocale, max: props.policy.upload_max_per_message })}
       </span>
       <span data-testid="chat-composer-hint-size">
         {t('chat.composer.hint.size', { size: formatAttachmentSize(props.policy.upload_max_bytes) })}
@@ -149,6 +149,7 @@ function ComposerHints(props: { policy: ComposerAttachmentPolicy }) {
       <span data-testid="chat-composer-hint-paste">{t('chat.composer.hint.paste')}</span>
       <span data-testid="chat-composer-hint-formats">
         {t('chat.composer.hint.formats', {
+          lng: props.replyLocale,
           formats: formatAcceptedExtensions(props.policy.upload_formats)
         })}
       </span>
@@ -176,7 +177,12 @@ function ComposerPhaseNote(props: { phase: PendingSendPhase }) {
 }
 
 /** 输入侧预检失败：就地提示（与发送失败分开呈现）。 */
-function ComposerInputError(props: { code: string }) {
+interface ChatErrorText {
+  replyLocale?: import('../../../i18n').SupportedLocale;
+  errorMessage?: string | null;
+}
+
+function ComposerInputError(props: ChatErrorText & { code: string }) {
   const { t } = useTranslation();
   return (
     <div
@@ -184,12 +190,12 @@ function ComposerInputError(props: { code: string }) {
       data-testid="chat-composer-input-error"
       data-error-code={props.code}
     >
-      {t(pendingSendErrorKey(props.code))}
+      {props.errorMessage ?? t(pendingSendErrorKey(props.code), { lng: props.replyLocale })}
     </div>
   );
 }
 
-interface ComposerSendErrorProps {
+interface ComposerSendErrorProps extends ChatErrorText {
   phase: PendingSendPhase;
   code: string;
   outcomeUnknown: boolean;
@@ -206,7 +212,7 @@ function ComposerSendError(props: ComposerSendErrorProps) {
       data-error-code={props.code}
     >
       <span className="chat-composer-error-message" data-testid="chat-composer-error-message">
-        {t(pendingSendErrorKey(props.code))}
+        {props.errorMessage ?? t(pendingSendErrorKey(props.code), { lng: props.replyLocale })}
       </span>
       {props.outcomeUnknown ? (
         <span className="chat-composer-unknown-outcome" data-testid="chat-composer-unknown-outcome">
@@ -343,7 +349,7 @@ function ComposerTextArea(props: ComposerTextAreaProps) {
   );
 }
 
-interface ComposerNoticesProps {
+interface ComposerNoticesProps extends ChatErrorText {
   phase: PendingSendPhase;
   policy: ComposerAttachmentPolicy | null;
   inputErrorCode: string | null;
@@ -356,13 +362,15 @@ interface ComposerNoticesProps {
 function ComposerNotices(props: ComposerNoticesProps) {
   return (
     <>
-      {props.policy === null ? null : <ComposerHints policy={props.policy} />}
+      {props.policy === null ? null : <ComposerHints policy={props.policy} replyLocale={props.replyLocale} />}
       <ComposerPhaseNote phase={props.phase} />
       {props.inputErrorCode === null ? null : (
-        <ComposerInputError code={props.inputErrorCode} />
+        <ComposerInputError code={props.inputErrorCode} replyLocale={props.replyLocale} errorMessage={props.errorMessage} />
       )}
       {props.errorCode === null ? null : (
         <ComposerSendError
+          replyLocale={props.replyLocale}
+          errorMessage={props.errorMessage}
           phase={props.phase}
           code={props.errorCode}
           outcomeUnknown={props.outcomeUnknown}
@@ -416,7 +424,7 @@ function composerKeyHandler(flags: ComposerFlags): (event: KeyboardEvent<HTMLTex
   };
 }
 
-export interface ChatComposerProps {
+export interface ChatComposerProps extends ChatErrorText {
   /** 配置/身份未就绪（API-19 首次成功前）：不开放发送/上传/附件选择。 */
   disabled: boolean;
   phase: PendingSendPhase;
@@ -513,6 +521,8 @@ export function ChatComposer(props: ChatComposerProps) {
       </div>
       {props.stopNotice}
       <ComposerNotices
+        replyLocale={props.replyLocale}
+        errorMessage={props.errorMessage}
         phase={props.phase}
         policy={props.attachmentPolicy}
         inputErrorCode={props.inputErrorCode}
