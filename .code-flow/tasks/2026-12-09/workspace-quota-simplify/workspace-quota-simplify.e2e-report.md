@@ -1,10 +1,11 @@
-# 工作区配额简化 · WebChat E2E 执行记录
+# 工作区配额简化 · WebChat + 企业微信 E2E 执行记录
 
 - **日期**: 2026-12-09
 - **代码**: `4b9e5e44`（dev 服务 `--reload`，运行中的 Console/Runtime/Worker/Gateway/Connector = 8000/8001/8002/8003/8004，前端 5173）
 - **浏览器**: kimi-webbridge 真实 Chrome；session `workspace-quota-e2e`
+- **企微客户端**: macOS 本地 UI 自动化（AppleScript/System Events/剪贴板），操作 `fluxion测试 BOT`；bot `企微`（`e149ef95-2e1d-4407-8942-f90c0adee42f`），外部用户 `XuWenBin`
 - **真实身份**: WebChat 会话 `Jahan`，platform user `3d1a4df0-7fba-482e-bcd9-8a619ef30eb2`
-- **入口/Agent**: 入口 `网页入口`（`2ebfbf9b-d7fd-46e9-be91-a867c4fb5494`），Agent `demo01`（`f069722a-3752-4316-9613-d1e4e606393c`）
+- **入口/Agent**: WebChat 入口 `网页入口`（`2ebfbf9b-d7fd-46e9-be91-a867c4fb5494`），Agent `demo01`（`f069722a-3752-4316-9613-d1e4e606393c`）
 - **真实工作区**: `/Users/jahan/workspace/fluxion-harness/.data/workspaces/default/3d1a4df0-7fba-482e-bcd9-8a619ef30eb2/f069722a-3752-4316-9613-d1e4e606393c`
 - **数据准备**: 工作区已有历史文件（约 2 MB / 514 files）；另写入 `old1.zip`、`old2.zip`、`keep.txt`。通过真实 `WorkspaceStore.metadata.record_usage` 分别设置：
   - 超额：`524288001` bytes（quota `524288000`）
@@ -46,6 +47,42 @@
 
 **外部旧值场景**: 上述超额值 `524288001` 是 DB 记录，而真实工作区约 2 MB；维护 Run 释放 lease 时 `refresh_usage` 扫描实际文件并写回，随后 `pwd` 正常通过。**结论**: PASS（S-02 + S-04）。
 
+### S-03 企业微信超额、对话清理与恢复
+
+**执行方式**: 用户明确授权后，通过 macOS 本地 UI 自动化（AppleScript + System Events + 剪贴板 + `screencapture`）操作已登录的企业微信客户端；测试对象为 `fluxion测试 BOT` / bot `企微`（`e149ef95-2e1d-4407-8942-f90c0adee42f`）/ 外部用户 `XuWenBin` / Agent `demo01`。
+
+**超额步骤**: 企业微信发送：
+
+> 请调用 execute 工具，在 workspace 执行 pwd，并告诉我真实输出。
+
+**实际观察**（`/tmp/wecom-reply1.png`，已复制到 `.data/e2e/workspace-quota-simplify/wecom-quota.png`）：
+
+> 执行失败了，没有拿到 `pwd` 的输出。真实返回是：
+> 错误码：`WORKSPACE_QUOTA_EXCEEDED`
+> 原因：工作区容量已超限 — 已用 524288001，上限 524288000（超出 1 字节）
+> 下一步：回复「清理工作区」即可进入清理流程
+
+**清理步骤**: 回复 `清理工作区`。实际观察（`/tmp/wecom-reply3.png`，已复制为 `wecom-list.png`）：Bot 列出可清理项，含 `wecom-old1.zip / wecom-old2.zip`，并说明只删除用户确认的部分、未选中一律保留。
+
+回复：
+
+> 只删除 wecom-old1.zip 和 wecom-old2.zip，保留其他所有文件。
+
+**最终实际观察**（`.data/e2e/workspace-quota-simplify/wecom-cleanup.png`）：
+
+> 已按你的要求只删除了这两个文件，其余全部保留。
+> 删除结果：`wecom-old1.zip`、`wecom-old2.zip` 已删除（各 13 字节）
+> 其余文件未动：`data/`、`draft-tests/`、`outbox/`、`outputs/`、`skill-drafts/`、5 个 `uat-*.txt`、`平台对接值守说明.txt`
+> `pwd` 正常返回，`exit_code 0`，之前的 `WORKSPACE_QUOTA_EXCEEDED` 没有再出现
+> 模型还如实说明：清空前 DB 的 524288001/524288000 是“超限 1 字节”，但当前实际工作区约 3.6 MB，提示计数口径可能包含历史/额外文件。
+
+**服务端核对**:
+- Run `235d925c-...`（pwd，COMPLETED）、`3f016d51-...`（清理，COMPLETED）。
+- 工具审计：14:29:05 `execute` = `ERROR / WORKSPACE_QUOTA_EXCEEDED`；14:29:32/35 `execute` = OK（维护会话）；14:30:30/32 `execute` = OK（清理后的 pwd）。
+- 工作区记录：`2052150` bytes / `514` files；`wecom-old1.zip`、`wecom-old2.zip` 已不存在。
+
+**结论**: PASS（S-03）。企业微信真实渠道与 WebChat 使用同一套维护 Run/模型直接清理闭环，无需页面/深链。
+
 ### S-05 页面语言与接口 `msg` 语言分离（部分）
 
 **步骤**: Console 页面右上角切到 English，打开 `/users`，用 Network 捕获真实请求。
@@ -63,7 +100,6 @@
 
 ## 未执行（需人工/其他环境）
 
-- **S-03 企业微信**: 当前浏览器没有可操作的真实企微会话；Connector 在跑，但不能替代真实渠道验收。
 - **S-06 中文页面 + en 默认语言**: 为避免改租户默认语言影响其他验证，未在真实浏览器执行。
 - **E-01/E-02 取消/中断**: 未执行（自动化覆盖了维护 lease/超限路径，未覆盖真实浏览器取消）。
 - **B-02 四维度**: 未在浏览器逐一制造用户总量/文件数超额；策略单测覆盖。
@@ -71,7 +107,8 @@
 
 ## 证据
 
-- 截图: `.data/e2e/workspace-quota-simplify/chat-cleanup.png`
+- WebChat 截图: `.data/e2e/workspace-quota-simplify/chat-cleanup.png`
+- 企微截图: `.data/e2e/workspace-quota-simplify/wecom-quota.png`、`wecom-list.png`、`wecom-cleanup.png`
 - 真实工作区: 上述路径
 - 网络请求头: `x-locale: zh-CN`（页面 English）
 - 清理后工作区实际用量（外部脚本）: `WorkspaceUsage(size_bytes=2052150, file_count=514)`；`pwd` 退出码 0。
