@@ -31,7 +31,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 )
 from muad_agent_runtime.main import app
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts import TaskArtifactWriteRequest
+from muad_common import SharedSettings
+from muad_contracts import TaskArtifactWriteRequest, TaskWorkspaceArtifactWriteRequest
 from sqlalchemy.exc import OperationalError
 
 from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
@@ -92,7 +93,7 @@ async def _seed_execution(
                 "INSERT INTO task.task_execution"
                 " (id, tenant_id, agent_id, actor_user_id, trigger_type, status, input_json,"
                 "  execution_snapshot_json, snapshot_hash, idempotency_key)"
-                " VALUES (:id, :tenant_id, :agent_id, :actor_user_id, 'SCHEDULED', 'COMPLETED',"
+                " VALUES (:id, :tenant_id, :agent_id, :actor_user_id, 'SCHEDULED', 'RUNNING',"
                 "  '{}'::jsonb, '{}'::jsonb, :snapshot_hash, :idempotency_key)"
             ),
             {
@@ -210,6 +211,106 @@ async def test_write_registers_task_owned_version_without_run(
     assert row.version == 1
     assert row.logical_file_id is not None
     assert (artifact_root / row.storage_key).read_bytes() == b"hello task"
+
+
+async def test_workspace_metadata_registration_reads_shared_output(
+    task_tenant: TenantContext,
+    artifact_root: Path,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker 只传元数据；Runtime 从共享 workspace 根读取并发布到产物根。"""
+    execution_id = await _seed_execution(task_tenant)
+    workspace_root = tmp_path / "workspaces"
+    output = (
+        workspace_root
+        / task_tenant.tenant_id
+        / str(task_tenant.platform_user_id)
+        / str(task_tenant.agent_id)
+        / "outputs"
+        / str(execution_id)
+    )
+    output.mkdir(parents=True)
+    content = b"from shared pvc"
+    (output / "report.md").write_bytes(content)
+    monkeypatch.setattr(
+        app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace_root)),
+        raising=False,
+    )
+    body = TaskWorkspaceArtifactWriteRequest(
+        task_execution_id=execution_id,
+        relative_path="report.md",
+        media_type="text/markdown",
+        size=len(content),
+        checksum=_checksum(content),
+        base_version=0,
+        attempt=0,
+        lease_epoch=0,
+    )
+
+    response = await client.post(
+        "/internal/artifacts/workspace",
+        json=body.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+
+    assert response.status_code == 200, response.text
+    data = _data(response)
+    rows = await _rows(task_tenant.tenant_id)
+    assert len(rows) == 1
+    assert rows[0].storage_key.startswith("tasks/")
+    assert (artifact_root / rows[0].storage_key).read_bytes() == content
+    assert data["checksum"] == body.checksum
+
+
+async def test_workspace_registration_rejects_checksum_mismatch(
+    task_tenant: TenantContext,
+    artifact_root: Path,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    execution_id = await _seed_execution(task_tenant)
+    workspace_root = tmp_path / "workspaces"
+    output = (
+        workspace_root
+        / task_tenant.tenant_id
+        / str(task_tenant.platform_user_id)
+        / str(task_tenant.agent_id)
+        / "outputs"
+        / str(execution_id)
+    )
+    output.mkdir(parents=True)
+    content = b"real bytes"
+    (output / "report.md").write_bytes(content)
+    monkeypatch.setattr(
+        app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace_root)),
+        raising=False,
+    )
+    body = TaskWorkspaceArtifactWriteRequest(
+        task_execution_id=execution_id,
+        relative_path="report.md",
+        media_type="text/markdown",
+        size=len(content),
+        checksum=_checksum(b"other bytes"),
+        base_version=0,
+        attempt=0,
+        lease_epoch=0,
+    )
+
+    response = await client.post(
+        "/internal/artifacts/workspace",
+        json=body.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+
+    assert response.status_code == 409
+    assert await _rows(task_tenant.tenant_id) == []
 
 
 async def test_replayed_write_returns_original_version(

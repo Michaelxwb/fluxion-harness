@@ -23,15 +23,19 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
+from muad_agent_core.sandbox import workspace_layout_from_settings
 from muad_api import ApiResponse, AppError, ErrorCode, InternalServiceDep, ok
-from muad_contracts import TaskArtifactWriteRequest
+from muad_common import process_settings
+from muad_contracts import TaskArtifactWriteRequest, TaskWorkspaceArtifactWriteRequest
 from pydantic import ValidationError
 
 from ..application.attachments.reference import attachment_ref
 from ..application.attachments.task_artifacts import (
     TASK_ARTIFACT_SIZE_LIMIT,
+    load_task_owner,
     resolve_task_artifact_version,
     write_task_artifact,
+    write_task_artifact_from_workspace,
 )
 from ..infrastructure.models.runtime import Artifact
 from .deps import ArtifactStoreDep, SessionDep, TenantDep
@@ -63,6 +67,39 @@ async def write_task_artifact_endpoint(
         raise AppError(ErrorCode.ATTACHMENT_TOO_LARGE)
     result = await write_task_artifact(
         session, tenant_id=tenant_id, request=body, content=data, store=store
+    )
+    return ok(request.app.state.message_catalog, result.model_dump(mode="json"))
+
+
+@router.post("/workspace")
+async def write_workspace_task_artifact_endpoint(
+    payload: TaskWorkspaceArtifactWriteRequest,
+    request: Request,
+    tenant_id: TenantDep,
+    session: SessionDep,
+    store: ArtifactStoreDep,
+    _guard: InternalServiceDep,
+) -> ApiResponse[Any]:
+    """从共享 workspace PVC 登记 Task 输出；请求只带元数据，不带字节。"""
+    owner = await load_task_owner(
+        session, tenant_id=tenant_id, execution_id=payload.task_execution_id
+    )
+    if owner is None:
+        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+    settings = getattr(request.app.state, "settings", None) or process_settings()
+    layout = workspace_layout_from_settings(settings)
+    output_root = layout.output_dir(
+        tenant_id=owner.tenant_id,
+        user_id=str(owner.actor_user_id),
+        agent_id=str(owner.agent_id),
+        execution_id=str(owner.execution_id),
+    )
+    result = await write_task_artifact_from_workspace(
+        session,
+        tenant_id=tenant_id,
+        request=payload,
+        output_root=output_root,
+        store=store,
     )
     return ok(request.app.state.message_catalog, result.model_dump(mode="json"))
 

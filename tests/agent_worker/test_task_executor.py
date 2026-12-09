@@ -420,7 +420,7 @@ class _RecordingArtifacts:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    async def write(self, **kwargs: Any) -> TaskArtifactWriteResponse:
+    async def write_from_workspace(self, **kwargs: Any) -> TaskArtifactWriteResponse:
         self.calls.append(kwargs)
         return TaskArtifactWriteResponse(
             artifact_id=uuid.uuid4(),
@@ -450,9 +450,10 @@ async def test_skill_outputs_are_registered_as_task_artifacts(tenant: TenantCont
     assert len(artifacts.calls) == 1
     call = artifacts.calls[0]
     assert call["tenant_id"] == task.tenant_id
-    assert call["execution_id"] == task.id
-    assert call["filename"] == "report.txt"
+    assert call["task_execution_id"] == task.id
+    assert call["relative_path"] == "report.txt"
     assert call["media_type"] == "text/plain"
-    assert call["content"] == b"hello"
+    assert call["size"] == 5
     assert call["checksum"].startswith("sha256:")
     assert call["base_version"] == 0
+    assert "content" not in call

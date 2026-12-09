@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import mimetypes
 from collections.abc import Mapping
@@ -456,39 +455,23 @@ class SkillTaskExecutor:
         if result.status is not SkillExecutionStatus.SUCCEEDED:
             return
         for output in result.outputs:
-            path = output.path
-            if not path.is_file():
+            if not output.path.is_file():
                 logger.warning(
                     "task_output_missing",
                     extra={"task_id": str(task.id), "relative_path": output.relative_path},
                 )
                 continue
             try:
-                content = path.read_bytes()
-            except OSError:
-                logger.warning(
-                    "task_output_missing",
-                    extra={"task_id": str(task.id), "relative_path": output.relative_path},
-                )
-                continue
-            if (
-                len(content) != output.size
-                or "sha256:" + hashlib.sha256(content).hexdigest() != output.checksum
-            ):
-                logger.warning(
-                    "task_output_changed",
-                    extra={"task_id": str(task.id), "relative_path": output.relative_path},
-                )
-                continue
-            try:
-                await self._artifacts.write(
+                await self._artifacts.write_from_workspace(
                     tenant_id=task.tenant_id,
-                    execution_id=task.id,
-                    filename=output.relative_path,
+                    task_execution_id=task.id,
+                    relative_path=output.relative_path,
                     media_type=mimetypes.guess_type(output.relative_path)[0]
                     or "application/octet-stream",
-                    content=content,
+                    size=output.size,
                     checksum=output.checksum,
+                    attempt=task.attempt,
+                    lease_epoch=task.lease_epoch,
                     base_version=0,
                 )
             except (OSError, TaskArtifactError) as exc:

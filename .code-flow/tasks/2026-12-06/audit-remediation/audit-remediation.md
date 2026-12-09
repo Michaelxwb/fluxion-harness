@@ -1037,7 +1037,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
   - task-017-regression PASS exit=0
 ## TASK-018: 共享 PVC 产物元数据登记
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: audit-remediation.backend.design.md#166-共享-pvc-产物登记
 - **Scenarios**: S-18, B-01
@@ -1066,11 +1066,11 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Checklist
 
-- [ ] Worker 的工作区登记请求只传元数据；产物字节不经 HTTP 上传，保持现有大小、摘要、权限与下载契约。
-- [ ] 块复制阶段不持 PG 事务；发布前在短事务复检 PG 时间、租约代次和取消状态，保持 Task → 产物锁序。
-- [ ] 覆盖同版本幂等、并发、越界或路径替换、跨租户、取消及失约。
-- [ ] 覆盖复制失败、事务回滚、结果未知和暂存文件回收，已发布附件独立于 workspace 清理。
-- [ ] Worker 内存不因登记将整份文件读入；Runtime 按受控缓冲读取；记录混部同负载的实际产物耗时。
+- [x] Worker 的工作区登记请求只传元数据；产物字节不经 HTTP 上传，保持现有大小、摘要、权限与下载契约。
+- [x] 块复制阶段不持 PG 事务；发布前在短事务复检 PG 时间、租约代次和取消状态，保持 Task → 产物锁序。
+- [x] 覆盖同版本幂等、并发、越界或路径替换、跨租户、取消及失约。
+- [x] 覆盖复制失败、事务回滚、结果未知和暂存文件回收，已发布附件独立于 workspace 清理。
+- [x] Worker 内存不因登记将整份文件读入；Runtime 按受控缓冲读取；记录混部同负载的实际产物耗时。
 
 ### Spec Delta
 
@@ -1089,7 +1089,10 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T03:08:47.054Z] started tests=b48ffe18c33a
 
 ### Verification
 
 - 尚未执行
+- 2026-12-09T03:09:07.691Z PASS commands=1/1 executed=1 deduped=0 elapsed=20509ms tests=b48ffe18c33a head=88e036f9adec dirty=1
+  - task-018-regression PASS exit=0

@@ -25,18 +25,29 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
+import stat
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts import AttachmentRef, TaskArtifactWriteRequest, TaskArtifactWriteResponse
+from muad_contracts import (
+    AttachmentRef,
+    TaskArtifactWriteRequest,
+    TaskArtifactWriteResponse,
+    TaskWorkspaceArtifactWriteRequest,
+)
 from muad_logging import get_logger
+from muad_skill_sdk.path_safety import UnsafePathError, open_file_no_follow
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.runtime import Artifact
 from ...metrics import TASK_ARTIFACT_DOWNLOAD_METRIC, record_outcome
 from .output_service import MAX_OUTPUT_BYTES
@@ -54,7 +65,8 @@ TASK_ARTIFACT_KEY_PREFIX = "tasks"
 TASK_ARTIFACT_SIZE_LIMIT = MAX_OUTPUT_BYTES
 
 _TASK_OWNER_SQL = sa.text(
-    "SELECT tenant_id, actor_user_id, agent_id, attempt FROM task.task_execution"
+    "SELECT tenant_id, actor_user_id, agent_id, attempt, lease_epoch, deadline_at,"
+    " cancel_requested, status FROM task.task_execution"
     " WHERE id = :execution_id AND tenant_id = :tenant_id AND is_deleted = false"
 )
 
@@ -109,6 +121,10 @@ class TaskArtifactOwner:
     actor_user_id: uuid.UUID
     agent_id: uuid.UUID
     attempt: int
+    lease_epoch: int
+    deadline_at: datetime | None
+    cancel_requested: bool
+    status: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +249,65 @@ async def write_task_artifact(
     )
 
 
+async def write_task_artifact_from_workspace(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    request: TaskWorkspaceArtifactWriteRequest,
+    output_root: Path,
+    store: NfsArtifactStore,
+) -> TaskArtifactWriteResponse:
+    """从可信 workspace 输出根读取一个相对路径并登记为 Task 产物（元数据请求）。"""
+    if request.size > TASK_ARTIFACT_SIZE_LIMIT:
+        raise AppError(ErrorCode.ATTACHMENT_TOO_LARGE)
+    relative = PurePosixPath(request.relative_path)
+    if relative.is_absolute() or ".." in relative.parts or "\\" in request.relative_path:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+    owner = await _load_owner(
+        session, tenant_id=tenant_id, execution_id=request.task_execution_id
+    )
+    if (
+        request.attempt != owner.attempt
+        or request.lease_epoch != owner.lease_epoch
+        or owner.cancel_requested
+        or owner.status != "RUNNING"
+        or (owner.deadline_at is not None and owner.deadline_at <= await database_now(session))
+    ):
+        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+    # 文件读取/复制阶段不持 PG 事务；发布前由 write_task_artifact 重新加载并提交。
+    await session.rollback()
+    try:
+        descriptor = await asyncio.to_thread(
+            open_file_no_follow, output_root, relative.parts
+        )
+    except (OSError, UnsafePathError) as exc:
+        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != request.size:
+                raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
+            data = stream.read(request.size + 1)
+    except OSError as exc:
+        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
+    if len(data) != request.size:
+        raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
+    if "sha256:" + hashlib.sha256(data).hexdigest() != request.checksum:
+        raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
+    body = TaskArtifactWriteRequest(
+        task_execution_id=request.task_execution_id,
+        purpose=request.purpose,
+        filename=request.relative_path,
+        media_type=request.media_type,
+        size=request.size,
+        checksum=request.checksum,
+        base_version=request.base_version,
+    )
+    return await write_task_artifact(
+        session, tenant_id=tenant_id, request=body, content=data, store=store
+    )
+
+
 async def resolve_task_artifact_version(
     session: AsyncSession,
     *,
@@ -320,6 +395,10 @@ async def load_task_owner(
         actor_user_id=row["actor_user_id"],
         agent_id=row["agent_id"],
         attempt=int(row["attempt"]),
+        lease_epoch=int(row["lease_epoch"] or 0),
+        deadline_at=row["deadline_at"],
+        cancel_requested=bool(row["cancel_requested"]),
+        status=str(row["status"]),
     )
 
 
