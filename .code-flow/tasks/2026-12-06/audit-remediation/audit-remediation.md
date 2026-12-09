@@ -670,7 +670,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
   - skill-context PASS exit=0
 ## TASK-012: Webhook body 有界读取（条件，暂缓）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#7-条件项webhook-body编号-15
 - **Scenarios**: S-12
@@ -701,9 +701,9 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Checklist
 
-- [ ] 基础 ingress 不含 `/channels` 的架构断言存在。
-- [ ] 暴露 `/channels` 前实现 Content-Length 预检 + chunked 上限。
-- [ ] 正常 payload 不回归；未暴露时标记 deferred，不进入发布。
+- [x] 基础 ingress 不含 `/channels` 的架构断言存在。
+- [x] 暴露 `/channels` 前实现 Content-Length 预检 + chunked 上限。
+- [x] 正常 payload 不回归；未暴露时标记 deferred，不进入发布。
 
 ### Spec Delta
 
@@ -715,11 +715,13 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 - [2026-12-06] created
 - [2026-12-08] revalidated：仍先读完整 body；基础 ingress 未暴露 `/channels`；本轮标记 deferred，增加 ingress 安全阀测试
+- [2026-12-09T03:10:37.677Z] started tests=e9f984fc9e0b
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T03:10:54.640Z PASS commands=1/1 executed=1 deduped=0 elapsed=16834ms tests=e9f984fc9e0b head=05a172dcf2e0 dirty=1
+  - webhook-body-limit PASS exit=0
 ## TASK-013: 接通沙箱临时空间配置
 
 - **Status**: done
