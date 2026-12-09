@@ -539,7 +539,7 @@ codes:
 
   SANDBOX_START_FAILED:
     http_status: 503
-    retryable: false
+    retryable: true
     messages:
       zh-CN: 沙箱进程未能启动
       en-US: The sandbox process could not be started

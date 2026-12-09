@@ -161,7 +161,11 @@ class BwrapRunner:
 
 
 def _start_failed(result: SandboxResult) -> bool:
-    """bwrap 自身在创建/派生命令前失败；其他非零退出仍按执行结果处理。"""
+    """bwrap 自身在创建/派生命令前失败；其他非零退出仍按执行结果处理。
+
+    识别依赖 bwrap 与子进程共用的 stderr 首行前缀；子进程理论上可伪造。
+    产品接受该启发式（启动类失败应重试），因此不为此引入 status FD。
+    """
     if result.exit_code in (None, 0):
         return False
     first = result.stderr.lstrip().splitlines()

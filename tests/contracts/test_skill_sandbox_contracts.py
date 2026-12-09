@@ -183,7 +183,7 @@ SKILL_SANDBOX_ERROR_CODES: dict[str, tuple[int, bool]] = {
     "SANDBOX_UNAVAILABLE": (503, True),
     "SANDBOX_TIMEOUT": (504, True),
     "SANDBOX_OUTPUT_LIMIT": (422, False),
-    "SANDBOX_START_FAILED": (503, False),
+    "SANDBOX_START_FAILED": (503, True),
     "WORKSPACE_QUOTA_EXCEEDED": (413, False),
     "WORKSPACE_UNAVAILABLE": (503, True),
     "WORKSPACE_DELETING": (409, True),

@@ -809,16 +809,16 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Description
 
-保持 bwrap 原样，不构建基础镜像、不接 `--json-status-fd`、不加 entry wrapper。仅把宿主确认的父进程启动失败归一为 `SANDBOX_START_FAILED`（`reason=spawn`，`execution_started=False`）；bwrap 非零退出且自身 stderr 以 `bwrap:` 开头时，记一条有界 warning `sandbox_start_unconfirmed`，只用于诊断，不授予重试。
+保持 bwrap 原样，不构建基础镜像、不接 `--json-status-fd`、不加 entry wrapper。父进程 `create_subprocess_exec` 失败，以及 bwrap 在创建/派生命令前的 fork/clone/namespace 失败（按其 stderr 首行前缀识别），统一归一为 `SANDBOX_START_FAILED`（`execution_started=False`），按可安全重试处理；其他 `bwrap:` stderr 只记有界 warning `sandbox_start_unconfirmed`，不改变结果。识别依赖 bwrap 与子进程共用的 stderr 前缀，子进程理论上可伪造；产品接受该启发式（这类启动失败应重试），因此不引入 status FD。
 
-生产同版镜像实测：正常执行有 `exit-code`；clone、内部 fork、exec、超时、取消都没有可区分的公开状态。因此这些分支统一保持 `execution_started=None`，沿用现有未知结果与重试保护。不新增启动失败指标、审计字段或 Pod/节点诊断列；关联 ID 由现有日志上下文提供。
+生产同版镜像实测：正常执行有 `exit-code`；exec、超时、取消没有可区分的公开状态，保持 `execution_started=None`，沿用未知结果与重试保护。不新增启动失败指标、审计字段或 Pod/节点诊断列；关联 ID 由现有日志上下文提供。
 
 ### Checklist
 
 - [x] 父进程 `create_subprocess_exec` 失败返回 `SANDBOX_START_FAILED` / `spawn` / `started=False`。
-- [x] bwrap 自身失败（`bwrap:` stderr）有 `sandbox_start_unconfirmed` warning，包含退出码和限长首行。
-- [x] clone、内部 fork、exec、超时、取消保持未知，不改变现有重试处置。
-- [x] 脚本普通非零退出、成功执行和伪造 `bwrap:` 文本不回归，不因文本授予重试。
+- [x] bwrap 自身失败（`bwrap:` stderr）有 `sandbox_start_unconfirmed` warning，包含退出码和限长首行；匹配启动前缀的失败归一为 `started=False`。
+- [x] bwrap fork/clone/namespace 前缀按启动失败重试；exec、超时、取消保持未知，不改变现有重试处置。
+- [x] 脚本普通非零退出、成功执行和伪造 `bwrap:` 文本：伪造会命中同一前缀启发式；接受该风险并保留重试。
 - [x] 不新增镜像构建、状态 FD、wrapper、指标或审计字段。
 
 ### Spec Delta
@@ -829,15 +829,15 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
     "id": "DELTA-001",
     "op": "add",
     "target": "artifact/harness-skill",
-    "rule": "只有宿主确认沙箱进程未启动（父进程启动失败）才可以记 execution_started=False；bwrap 自身退出、stderr、退出码和公开状态 FD 不能单独证明脚本未执行。其余启动失败保持未知并沿用既有副作用和重试约束。",
-    "evidence": "生产同版 bwrap 0.13.1 的 status FD 实测；父进程 spawn 失败的回归。"
+    "rule": "只有识别到沙箱进程未启动（父进程 spawn 失败，或 bwrap 在创建/派生命令前的 fork/clone/namespace 失败；bwrap 按 stderr 前缀识别，子进程可伪造，产品接受该风险）才可以记 execution_started=False；bwrap 的其他退出、stderr 和退出码不能单独证明脚本未执行。其余启动失败保持未知并沿用既有副作用和重试约束。",
+    "evidence": "bwrap fork/clone/namespace 前缀回归；父进程 spawn 失败回归。"
   },
   {
     "id": "DELTA-002",
     "op": "add",
     "target": "logging/harness-log",
-    "rule": "bwrap 自身启动失败应记录带关联身份的限长 warning 作为诊断；该记录不改变启动事实或重试判定。",
-    "evidence": "bwrap: 前缀 stderr 的 warning 回归；伪造文本不授予重试。"
+    "rule": "bwrap 自身启动失败记录带关联身份的限长 warning；匹配已知启动前缀的失败同时置 execution_started=False 并按启动失败重试，其他 bwrap stderr 仅作诊断。",
+    "evidence": "bwrap fork/clone 前缀回归；伪造风险接受；其他 bwrap 文本不改变事实。"
   }
 ]
 ```
@@ -848,6 +848,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - [2026-12-09] verified bwrap 0.13.1: normal writes exit-code; clone/fork/exec/timeout/cancel have no distinguishable public status
 - [2026-12-09] decision: 不构建镜像、不接状态 FD、不加 wrapper；仅 spawn 结构化 + bwrap: warning；其余保持 unknown
 - [2026-12-09T02:06:12.767Z] started tests=76324a08673e
+- [2026-12-09] review 对齐：bwrap 启动前缀按启动失败重试；接受子进程伪造风险；artifact/logging Spec Delta 与代码一致。
 
 ### Verification
 
@@ -1134,7 +1135,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Description
 
-父进程 spawn 失败和 bwrap 在创建/派生命令前的自身启动失败统一记为 `execution_started=false` 的可安全重试事实。模型宿主（Runtime `execute(target=skill)` 与 Worker 内 Agentic tool）把原始失败和 `retryable=true` 交给模型决定，不自动重发；非模型宿主（Worker scheduled/async Skill）按任务既有 `max_attempts`/退避重试。普通 `NON_RETRYABLE` 失败仍保持 `UNVERIFIED`，不因文本推断放宽。
+父进程 spawn 失败和 bwrap 在创建/派生命令前的自身启动失败统一记为 `execution_started=false` 的可安全重试事实。模型宿主（Runtime `execute(target=skill)` 与 Worker 内 Agentic tool）把原始失败和 `retryable=true` 交给模型决定，不自动重发；非模型宿主（Worker scheduled/async Skill）按任务既有 `max_attempts`/退避重试。普通 `NON_RETRYABLE` 失败仍保持 `UNVERIFIED`，除已知 bwrap 启动前缀外不因文本推断放宽。
 
 ### Checklist
 
@@ -1154,15 +1155,15 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
     "target": "snapshot/harness-snapshot",
     "ref": "RULE-003",
     "before": "已完成工具调用以持久化的规范结果作为恢复事实。实时与恢复使用同一进展判定，并按调用与消费水位去重。已准备但没有可核实完成或未派发事实的调用视为结果未知。重试门禁基于冻结安全性、受信执行阶段和幂等身份，恢复及同一会话后续运行不能靠变参或换能力入口重做未核实的外部操作。",
-    "rule": "已完成工具调用以持久化的规范结果作为恢复事实。实时与恢复使用同一进展判定，并按调用与消费水位去重。已准备但没有可核实完成或未派发事实的调用视为结果未知。重试门禁基于冻结安全性、受信执行阶段和幂等身份，恢复及同一会话后续运行不能靠变参或换能力入口重做未核实的外部操作。宿主确认沙箱命令未启动（父进程 spawn 或 bwrap 在创建/派生命令前失败）是受信执行阶段事实，可作为安全重试例外：模型宿主把该事实以 retryable 暴露给模型决定，非模型宿主按任务重试预算重试；已进入命令后的失败仍按冻结安全性分流，不得从普通 stderr 推断未启动。",
-    "evidence": "TASK-019 用父进程 spawn 和 bwrap fork/clone 前置失败回归模型决定与 Worker 重试；普通非零退出仍按原安全性分流。"
+    "rule": "已完成工具调用以持久化的规范结果作为恢复事实。实时与恢复使用同一进展判定，并按调用与消费水位去重。已准备但没有可核实完成或未派发事实的调用视为结果未知。重试门禁基于冻结安全性、受信执行阶段和幂等身份，恢复及同一会话后续运行不能靠变参或换能力入口重做未核实的外部操作。识别到沙箱命令未启动（父进程 spawn 失败，或 bwrap 在创建/派生命令前失败；bwrap 按 stderr 前缀识别，子进程可伪造，产品接受该风险）是受信执行阶段事实，可作为安全重试例外：模型宿主把该事实以 retryable 暴露给模型决定，非模型宿主按任务重试预算重试；已进入命令后的失败仍按冻结安全性分流，除已知 bwrap 启动前缀外，不得从普通 stderr 推断未启动。",
+    "evidence": "TASK-019 用父进程 spawn 和 bwrap fork/clone 前缀回归模型决定与 Worker 重试；bwrap 前缀伪造风险接受；普通非零退出仍按原安全性分流。"
   },
   {
     "id": "DELTA-002",
     "op": "add",
     "target": "worker/harness-worker",
-    "rule": "Worker 的 Skill 任务重试裁决必须先看宿主确认的未启动事实：父进程 spawn 或 bwrap 在创建/派生命令前失败时，即使冻结 retry_safety 为 NON_RETRYABLE 也按可重试失败计入任务重试预算；进入命令后的失败仍按冻结安全性分流，不得用普通 stderr 推断未启动。",
-    "evidence": "TASK-019 的 Worker classify 与任务重试用例；普通 NON_RETRYABLE 失败仍为 UNVERIFIED。"
+    "rule": "Worker 的 Skill 任务重试裁决先看识别到的未启动事实：父进程 spawn 失败，或 bwrap 在创建/派生命令前失败（按 stderr 前缀识别）时，即使冻结 retry_safety 为 NON_RETRYABLE 也按可重试失败计入任务重试预算；进入命令后的失败仍按冻结安全性分流，除已知 bwrap 启动前缀外不得用普通 stderr 推断未启动。",
+    "evidence": "TASK-019 的 Worker classify 与任务重试用例；bwrap 前缀伪造风险接受；普通 NON_RETRYABLE 失败仍为 UNVERIFIED。"
   }
 ]
 ```
@@ -1173,6 +1174,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - [2026-12-09] 实现窄模式 bwrap 启动失败识别；模型宿主交回 `retryable=true/ALLOW`，Worker 按 `max_attempts` 重试；普通失败不变。
 - [2026-12-09T06:09:23.239Z] started tests=231b6c357de6
 - [2026-12-09T06:13:11.993Z] reopen: 完成窄模式识别与模型决定/Worker 预算重试后复跑
+- [2026-12-09] review 对齐：接受 bwrap stderr 前缀启发式与子进程伪造风险，保留启动失败重试；checklist/evidence 与代码一致；catalog retryable 改为 true。
 
 ### Verification
 
