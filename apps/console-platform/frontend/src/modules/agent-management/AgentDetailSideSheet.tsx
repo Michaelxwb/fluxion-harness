@@ -1,11 +1,10 @@
 import { actionColumn } from '../../components/common/tableLayout';
 import { DataTable } from '../../components/common/DataTable';
-import { Button, Select, Spin, Tabs, Tag } from '@douyinfe/semi-ui';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Button, Spin, Tabs, Tag } from '@douyinfe/semi-ui';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
-import { useAuth } from '../../auth/AuthContext';
 import { ConfirmAction } from '../../components/common/ConfirmAction';
 import { CopyableText } from '../../components/common/CopyableText';
 import { DateTimeText } from '../../components/common/DateTimeText';
@@ -15,28 +14,18 @@ import { EmptyState } from '../../components/common/EmptyState';
 import { ErrorState } from '../../components/common/ErrorState';
 import {
   listExternalPlatforms,
-  listUsers,
   type ExternalPlatformItem
 } from '../user-identity/services/users';
 
 import { ChannelFormModal } from './ChannelFormModal';
-import { AgentSkillsTab } from './relation/AgentRelationTabs';
+import { AgentMcpTab, AgentSkillsTab, AgentUsersTab } from './relation/AgentRelationTabs';
 import {
-  bindMcp,
   getAgent,
-  grantAgentUser,
   listAgentChannels,
-  listAgentMcps,
-  listAgentUsers,
   listAudits,
-  loadAllRelationItems,
   removeAgentChannel,
-  revokeAgentUser,
-  unbindMcp,
   type AgentChannelItem,
   type AgentDetail,
-  type AgentGrantItem,
-  type AgentMcpItem,
   type AuditItem
 } from './services/agents';
 
@@ -125,109 +114,16 @@ function RecentActivity({ agentId }: { agentId: string }) {
   );
 }
 
-function RelationPicker({
-  onLoad,
-  onSelect,
-  testId,
-  refreshToken,
-  excludedValues,
-  disabled
-}: {
-  onLoad: () => Promise<Array<{ value: string; label: string }>>;
-  onSelect: (value: string) => Promise<void>;
-  testId: string;
-  refreshToken: number;
-  excludedValues: readonly string[];
-  disabled: boolean;
-}) {
-  const { t } = useTranslation();
-  const [options, setOptions] = useState<Array<{ value: string; label: string }>>([]);
-  const [picked, setPicked] = useState<string | undefined>(undefined);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const availableOptions = useMemo(() => {
-    const excluded = new Set(excludedValues);
-    return options.filter((option) => !excluded.has(option.value));
-  }, [options, excludedValues]);
-
-  useEffect(() => {
-    if (picked && !availableOptions.some((option) => option.value === picked)) {
-      setPicked(undefined);
-    }
-  }, [picked, availableOptions]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setFailed(false);
-    onLoad()
-      .then((loaded) => {
-        if (!cancelled) {
-          setOptions(loaded);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setOptions([]);
-          setFailed(true);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-    // onLoad 为父级内联函数，仅在挂载/候选刷新令牌变化时加载
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshToken]);
-
-  const add = async (): Promise<void> => {
-    if (!picked || disabled || !availableOptions.some((option) => option.value === picked)) {
-      return;
-    }
-    setBusy(true);
-    try {
-      await onSelect(picked);
-      setPicked(undefined);
-    } catch {
-      // [E-10] 目标资源不存在：Toast 由 ApiClient，保持当前 Tab
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="detail-toolbar">
-      <Select
-        data-testid={testId}
-        style={{ width: 300, maxWidth: '100%' }}
-        showClear
-        filter
-        placeholder={failed ? t('agent.relation.optionsFailed') : t('agent.relation.pickPlaceholder')}
-        optionList={availableOptions}
-        disabled={disabled || failed || busy}
-        value={picked}
-        onChange={(value) => setPicked(value ? String(value) : undefined)}
-      />
-      <Button theme="solid" loading={busy} disabled={disabled || failed || !picked} onClick={() => void add()}>
-        {t('agent.relation.add')}
-      </Button>
-    </div>
-  );
-}
-
 export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
   const { t } = useTranslation();
-  const { account } = useAuth();
-  const isAdmin = account?.role === 'ADMIN';
   const [detail, setDetail] = useState<AgentDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [mcps, setMcps] = useState<AgentMcpItem[]>([]);
-  const [grants, setGrants] = useState<AgentGrantItem[]>([]);
   const [channels, setChannels] = useState<AgentChannelItem[]>([]);
   // 外部断言平台（配置驱动）：其 `channel`/`display_name` 决定可建入口的通道与展示名。
   const [externalPlatforms, setExternalPlatforms] = useState<ExternalPlatformItem[]>([]);
   const [relationFailed, setRelationFailed] = useState(false);
   const [activeTab, setActiveTab] = useState('basic');
-  const [pickerToken, setPickerToken] = useState(0);
   const [channelFormVisible, setChannelFormVisible] = useState(false);
   const [editingChannel, setEditingChannel] = useState<AgentChannelItem | null>(null);
 
@@ -243,33 +139,23 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
       setLoading(false);
       return;
     }
-    const [mcpResult, grantResult, channelResult, platformResult] =
-      await Promise.allSettled([
-        loadAllRelationItems((params) => listAgentMcps(props.agentId, params)),
-        loadAllRelationItems((params) => listAgentUsers(props.agentId, params)),
-        listAgentChannels(props.agentId, { page: 1, page_size: 100 }),
-        listExternalPlatforms()
-      ]);
-    setMcps(mcpResult.status === 'fulfilled' ? mcpResult.value : []);
-    setGrants(grantResult.status === 'fulfilled' ? grantResult.value : []);
+    const [channelResult, platformResult] = await Promise.allSettled([
+      listAgentChannels(props.agentId, { page: 1, page_size: 100 }),
+      listExternalPlatforms()
+    ]);
     setChannels(channelResult.status === 'fulfilled' ? channelResult.value.items : []);
     // 平台列表缺失不应影响其它关系数据：失败时退化为「只有内置三通道」。
     setExternalPlatforms(platformResult.status === 'fulfilled' ? platformResult.value : []);
-    setRelationFailed(
-      [mcpResult, grantResult, channelResult].some(
-        (result) => result.status === 'rejected'
-      )
-    );
+    setRelationFailed(channelResult.status === 'rejected');
     setLoading(false);
   }, [props.agentId]);
 
   const mutate = async (): Promise<void> => {
     await reload();
-    setPickerToken((token) => token + 1);
     props.onMutated?.();
   };
 
-  // Skill Tab 自行分页/绑定；变更后只刷新详情计数与父级列表，不重拉其它关系全量。
+  // 三个关系 Tab 自行分页/绑定；变更后只刷新详情计数与父级列表，不重拉其它关系全量。
   const handleRelationChanged = useCallback(async (): Promise<void> => {
     try {
       setDetail(await getAgent(props.agentId));
@@ -366,114 +252,19 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
         </Tabs.TabPane>
         <Tabs.TabPane itemKey="mcp" tab={t('agent.detail.tabs.mcp')}>
           <div className="detail-section-title">{t('agent.detail.tabs.mcp')}</div>
-          {relationFailed ? <ErrorState onRetry={() => void reload()} /> : null}
-          <RelationPicker
-            testId="bind-mcp-select"
-            refreshToken={pickerToken}
-            excludedValues={mcps.map((mcp) => mcp.mcp_server_id)}
-            disabled={loading || relationFailed}
-            onLoad={async () => {
-              const { listMcpServers } = await import('../mcp-management/services/mcpServers');
-              const items = await loadAllRelationItems(listMcpServers);
-              return items.map((m) => ({ value: m.mcp_id, label: `${m.name}（${m.key}）` }));
-            }}
-            onSelect={async (value) => {
-              await bindMcp(props.agentId, value);
-              await mutate();
-            }}
+          <AgentMcpTab
+            agentId={props.agentId}
+            active={activeTab === 'mcp'}
+            onChanged={handleRelationChanged}
           />
-          {mcps.length === 0 ? (
-            <EmptyState title={t('common.empty')} />
-          ) : (
-            <DataTable<AgentMcpItem>
-              rowKey="mcp_server_id"
-              size="small"
-              pagination={false}
-              dataSource={mcps}
-              columns={[
-                { title: t('agent.relation.name'), dataIndex: 'name' },
-                { title: t('agent.relation.key'), dataIndex: 'key' },
-                { title: t('agent.relation.toolCount'), dataIndex: 'tool_count' },
-                {
-                  title: t('agent.relation.enabled'),
-                  dataIndex: 'enabled',
-                  render: (v: boolean) => (
-                    <Tag color={v ? 'green' : 'grey'}>{t(`common.status.${v ? 'enabled' : 'disabled'}`)}</Tag>
-                  )
-                },
-                {
-                  ...actionColumn(),
-                  title: t('agent.columns.actions'),
-                  render: (_: unknown, record: AgentMcpItem) => (
-                    <ConfirmAction
-                      title={t('agent.relation.confirmUnbind')}
-                      onConfirm={async () => {
-                        await unbindMcp(props.agentId, record.mcp_server_id);
-                        await mutate();
-                      }}
-                    >
-                      {t('agent.relation.unbind')}
-                    </ConfirmAction>
-                  )
-                }
-              ]}
-            />
-          )}
         </Tabs.TabPane>
         <Tabs.TabPane itemKey="users" tab={t('agent.detail.tabs.users')}>
           <div className="detail-section-title">{t('agent.detail.tabs.users')}</div>
-          {relationFailed ? <ErrorState onRetry={() => void reload()} /> : null}
-          {isAdmin ? <RelationPicker
-            testId="grant-user-select"
-            refreshToken={pickerToken}
-            excludedValues={grants.map((grant) => grant.user_id)}
-            disabled={loading || relationFailed}
-            onLoad={async () => {
-              const items = await loadAllRelationItems(listUsers);
-              return items.map((user) => ({
-                value: user.id,
-                label: `${user.display_name}（${user.user_code}）`
-              }));
-            }}
-            onSelect={async (value) => {
-              await grantAgentUser(props.agentId, value);
-              await mutate();
-            }}
-          /> : null}
-          {grants.length === 0 ? (
-            <EmptyState title={t('common.empty')} />
-          ) : (
-            <DataTable<AgentGrantItem>
-              rowKey="user_id"
-              size="small"
-              pagination={false}
-              dataSource={grants}
-              columns={[
-                { title: t('agent.relation.userCode'), dataIndex: 'user_code' },
-                { title: t('agent.relation.displayName'), dataIndex: 'display_name' },
-                {
-                  title: t('agent.relation.grantedAt'),
-                  dataIndex: 'granted_at',
-                  render: (v: string) => <DateTimeText value={v} />
-                },
-                {
-                  ...actionColumn(),
-                  title: t('agent.columns.actions'),
-                  render: (_: unknown, record: AgentGrantItem) => isAdmin ? (
-                    <ConfirmAction
-                      title={t('agent.relation.confirmRevoke')}
-                      onConfirm={async () => {
-                        await revokeAgentUser(props.agentId, record.user_id);
-                        await mutate();
-                      }}
-                    >
-                      {t('agent.relation.revoke')}
-                    </ConfirmAction>
-                  ) : null
-                }
-              ]}
-            />
-          )}
+          <AgentUsersTab
+            agentId={props.agentId}
+            active={activeTab === 'users'}
+            onChanged={handleRelationChanged}
+          />
         </Tabs.TabPane>
         <Tabs.TabPane itemKey="channels" tab={t('agent.detail.tabs.channels')}>
           <div className="detail-section-title">{t('agent.detail.tabs.channels')}</div>

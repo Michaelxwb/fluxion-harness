@@ -48,10 +48,34 @@ def test_skill_tab_is_paged_and_uses_available_endpoint() -> None:
     assert "listAvailableAgentSkills" in services
 
 
-def test_shell_no_longer_loads_all_skills() -> None:
-    """[B-01] Shell 不再全量加载 Skill；Skill Tab 首次激活才取数。"""
+def test_mcp_and_user_tabs_use_shared_pagination_and_available_endpoints() -> None:
+    """[S-01][S-02][S-03][E-02][B-03] MCP/用户授权 Tab 同一套分页与 available 查询。"""
+    tab = _source("relation/AgentRelationTabs.tsx")
+    for component in ("AgentMcpTab", "AgentUsersTab"):
+        assert component in tab
+    for service in ("listAvailableAgentMcps", "listAvailableAgentUsers"):
+        assert service in tab
+    assert "bind-mcp-select" in tab
+    assert "grant-user-select" in tab
+    assert "isAdmin" in tab  # 用户授权下拉仅 ADMIN 渲染
+    services = _source("services/agents.ts")
+    assert "/agents/${id}/available-mcps" in services
+    assert "/agents/${id}/available-users" in services
+
+
+def test_shell_no_longer_loads_all_relations() -> None:
+    """[B-01] Shell 不再全量加载 Skill/MCP/用户；三个 Tab 首次激活才取数。"""
     shell = _source("AgentDetailSideSheet.tsx")
-    assert "<AgentSkillsTab" in shell
-    assert "listAgentSkills" not in shell
-    assert "excludedValues={skills" not in shell
+    for component in ("<AgentSkillsTab", "<AgentMcpTab", "<AgentUsersTab"):
+        assert component in shell
+    for symbol in (
+        "listAgentSkills",
+        "listAgentMcps",
+        "listAgentUsers",
+        "loadAllRelationItems",
+        "excludedValues"
+    ):
+        assert symbol not in shell
     assert "active={activeTab === 'skills'}" in shell
+    assert "active={activeTab === 'mcp'}" in shell
+    assert "active={activeTab === 'users'}" in shell

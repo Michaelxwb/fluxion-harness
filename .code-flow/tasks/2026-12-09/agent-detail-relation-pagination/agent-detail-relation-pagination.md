@@ -121,7 +121,7 @@
   - frontend-typecheck PASS exit=0
 ## TASK-003: MCP 与用户授权 Tab
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-002
 - **Source**: agent-detail-relation-pagination.frontend.design.md#3.3-组件设计、#3.5-状态与数据流；backend design #3.3.2、#3.3.3
 - **Scenarios**: S-01, S-02, S-03, S-04, E-01, E-02, B-02, B-03
@@ -156,11 +156,11 @@
 
 ### Checklist
 
-- [ ] MCP Tab 默认 15 条，翻页/页大小/空页收敛正确；已绑定 MCP 不在下拉。
-- [ ] 用户授权 Tab 默认 15 条；ADMIN 下拉只显示未绑定用户，搜索可用，绑定后立即移除。
-- [ ] 非 ADMIN 不显示用户授权添加入口；跨租户/无权限返回明确结果。
-- [ ] 并发绑定/刷新后已绑定对象不会重新出现在下拉。
-- [ ] 类型检查与契约测试通过；MCP/用户列表不再全量加载。
+- [x] MCP Tab 默认 15 条，翻页/页大小/空页收敛正确；已绑定 MCP 不在下拉。
+- [x] 用户授权 Tab 默认 15 条；ADMIN 下拉只显示未绑定用户，搜索可用，绑定后立即移除。
+- [x] 非 ADMIN 不显示用户授权添加入口；跨租户/无权限返回明确结果。
+- [x] 并发绑定/刷新后已绑定对象不会重新出现在下拉。
+- [x] 类型检查与契约测试通过；MCP/用户列表不再全量加载。
 
 ### Spec Delta
 
@@ -171,11 +171,14 @@
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T08:00:54.877Z] started tests=f4821e581ead
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T08:03:22.568Z PASS commands=2/2 executed=2 deduped=0 elapsed=8647ms tests=f4821e581ead head=1f4929199857 dirty=1
+  - mcp-user-tabs PASS exit=0
+  - frontend-typecheck PASS exit=0
 ## TASK-004: IM 接入 Tab、Shell 收尾与完整回归
 
 - **Status**: draft
