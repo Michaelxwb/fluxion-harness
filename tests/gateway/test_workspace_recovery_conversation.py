@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from muad_api import AppError
-from muad_agent_runtime.application.workspace_conversation import parse_recovery, reply_text
+from muad_agent_runtime.application.workspace_conversation import parse_recovery, recovery_reply, reply_text
 from muad_im_gateway.application.webchat_service import WebchatResourceService
 
 
@@ -39,3 +39,21 @@ async def test_forwarded_workspace_link_requires_current_agent_grant():
     runtime.workspace_action.assert_awaited_once_with(
         conversation, {"action": "recount"}, tenant_id="demo", user_id=user,
     )
+
+
+@pytest.mark.parametrize("command", ["确认清理", "取消清理"])
+async def test_cleanup_without_manifest_requests_full_command(command, monkeypatch):
+    def unexpected_session():
+        pytest.fail("A command without a manifest must not open a cleanup session")
+
+    monkeypatch.setattr(
+        "muad_agent_runtime.application.workspace_conversation.get_session_factory", unexpected_session
+    )
+    action = parse_recovery(command)
+    assert action is not None and action.plan_id is None
+    from muad_agent_runtime.infrastructure.workspace_recovery import WorkspaceOwner
+
+    owner = WorkspaceOwner("demo", uuid.uuid4(), uuid.uuid4())
+    text = await recovery_reply(owner, uuid.uuid4(), action)
+    assert f"{command} 清单编号" in text
+    assert "过期" in text

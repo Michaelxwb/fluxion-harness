@@ -29,6 +29,8 @@ def parse_recovery(text: str) -> RecoveryAction | None:
     files = re.fullmatch(r"(?:只)?(?:删除|清理|删掉|删)\s*(.+?)\s*(?:中的|里的|下的)\s*(?:全部|所有|三个|3个)?\s*ZIP(?:文件|分包)?", text, re.I)
     if files:
         return RecoveryAction(action="list", directory=files[1].strip(), select_zip=True)
+    if text in {"确认清理", "取消清理"}:
+        return RecoveryAction(action="confirm" if text == "确认清理" else "cancel")
     decision = re.fullmatch(rf"(确认清理|取消清理)\s+({TOKEN})", text)
     if decision:
         return RecoveryAction(action="confirm" if decision[1] == "确认清理" else "cancel",
@@ -63,6 +65,10 @@ def reply_text(result: dict) -> str:
 
 
 async def recovery_reply(owner: WorkspaceOwner, conversation: UUID, action: RecoveryAction) -> str:
+    if action.action in {"confirm", "cancel"} and action.plan_id is None:
+        command = "确认清理" if action.action == "confirm" else "取消清理"
+        return (f"请从要操作的清单中复制完整的“{command} 清单编号”并发送。"
+                "如果清单已过期，请重新发送原清理请求，核对新清单后再操作。")
     try:
         async with get_session_factory()() as session:
             result = await run_action(session, owner, conversation, action)
