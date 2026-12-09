@@ -216,6 +216,8 @@ class TaskSlotSupervisor:
         self._lock = asyncio.Lock()
         self._closing = False
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+        #: 本地槽位释放信号：完成/异常/取消都唤醒领取循环；多个释放合并为一个事件。
+        self._released = asyncio.Event()
 
     @property
     def slot_limit(self) -> int:
@@ -248,6 +250,8 @@ class TaskSlotSupervisor:
     def _finished(self, task_id: uuid.UUID, slot: asyncio.Task[None]) -> None:
         """单槽独立回收：成功/异常/取消都只释放本槽，不触碰其它槽。"""
         self._tasks.pop(task_id, None)
+        # 释放后立即通知领取循环；合并多个释放，只保留“有槽空出来”这一事实。
+        self._released.set()
         if slot.cancelled():
             return
         error = slot.exception()
@@ -256,6 +260,16 @@ class TaskSlotSupervisor:
                 "worker_task_slot_failed",
                 extra={"task_id": str(task_id), "error_type": type(error).__name__},
             )
+
+    def consume_release(self) -> None:
+        """在尝试领取前消费既有释放信号；检查期间的新释放会保留到下一轮。"""
+        self._released.clear()
+
+    async def wait_release(self, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(self._released.wait(), timeout)
+        except TimeoutError:
+            pass
 
     async def wait_completion(self, task_id: uuid.UUID) -> None:
         """等待单个槽收尾（`run_once` 语义）；不取消、不影响其它槽。"""
@@ -384,6 +398,7 @@ class WorkerLoop:
         logger.info("execution_slots_configured", extra={"slots": self._slots.slot_limit})
         try:
             while True:
+                self._slots.consume_release()
                 started = 0
                 try:
                     started = await self.run_pending()
@@ -393,11 +408,24 @@ class WorkerLoop:
                 else:
                     record_loop_tick("worker.claim", "ok")
                 if started == 0:
-                    await self._wakeup.wait(self._settings.worker_poll_interval_sec)
+                    await self._wait_for_work()
         except asyncio.CancelledError:
             # 退出时叫停全部本地片段（执行器自己收尾整组子进程）；终止超时显式失败。
             await self.aclose()
             raise
+
+    async def _wait_for_work(self) -> None:
+        """等待本地槽位释放、Redis 提交 hint 或轮询兜底，三者任一即可。"""
+        timeout = self._settings.worker_poll_interval_sec
+        hint = asyncio.create_task(self._wakeup.wait(timeout))
+        released = asyncio.create_task(self._slots.wait_release(timeout))
+        try:
+            await asyncio.wait({hint, released}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (hint, released):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(hint, released, return_exceptions=True)
 
     async def run_maintenance_forever(self) -> None:
         """维护循环：Task 租约回收的**独立节拍**（design §3.2「reclaim/调度/投递独立循环」）。

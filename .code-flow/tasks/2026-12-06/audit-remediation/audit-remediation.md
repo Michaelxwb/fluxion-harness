@@ -918,7 +918,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
   - task-015-regression PASS exit=0
 ## TASK-016: Worker 槽位释放后即时补位
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-remediation.backend.design.md#164-worker-槽位释放后立即补位
 - **Scenarios**: S-16, B-01
@@ -947,9 +947,9 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Checklist
 
-- [ ] 一批任务提交完且无新 Redis 消息时，有积压和空槽即可继续领任务。
-- [ ] 完成、异常和取消收尾都会唤醒，满槽和空队列仍能等待。
-- [ ] 覆盖信号竞态、并发副本领取、取消、超期与退出清理。
+- [x] 一批任务提交完且无新 Redis 消息时，有积压和空槽即可继续领任务。
+- [x] 完成、异常和取消收尾都会唤醒，满槽和空队列仍能等待。
+- [x] 覆盖信号竞态、并发副本领取、取消、超期与退出清理。
 
 ### Spec Delta
 
@@ -968,11 +968,13 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T02:08:49.522Z] started tests=853a6efaaa5e
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T02:09:07.326Z PASS commands=1/1 executed=1 deduped=0 elapsed=17679ms tests=853a6efaaa5e head=3a25d1082ae7 dirty=1
+  - task-016-regression PASS exit=0
 ## TASK-017: 队列深度改用周期采样
 
 - **Status**: draft
