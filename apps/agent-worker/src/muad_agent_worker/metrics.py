@@ -39,7 +39,7 @@ DELIVERY_FAILED_METRIC: Final = "delivery_failed_total"
 #: 产物引用解析不到（404）：退文本形态的计数——**看得见**才不会被当成"本来就没产物"。
 DELIVERY_ARTIFACT_GONE_METRIC: Final = "delivery_artifact_gone_total"
 #: Task outbox 因平台设置不可用而推迟：不消耗 attempts，必须与真实发送失败分开可见。
-MESSAGE_OUTBOX_SETTINGS_FAILURES_METRIC: Final = "message_outbox_settings_failures"
+MESSAGE_OUTBOX_SETTINGS_FAILURES_METRIC: Final = "message_outbox_settings_failures_total"
 #: Skill 沙箱执行结局：与 Runtime 同口径（source/status），Worker 侧单独目录可见。
 SKILL_EXECUTION_METRIC: Final = "skill_execution_total"
 SANDBOX_OUTPUT_LIMIT_METRIC: Final = "sandbox_output_limit_total"

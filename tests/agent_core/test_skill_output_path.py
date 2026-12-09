@@ -72,3 +72,30 @@ def test_missing_output_directory_has_no_outputs(tmp_path: Path) -> None:
     workspace, output = _workspace(tmp_path)
 
     assert collect_outputs(output / "missing", workspace_root=workspace) == ()
+
+
+def test_absolute_target_under_symlinked_root_is_accepted(tmp_path: Path) -> None:
+    from muad_skill_sdk.path_safety import assert_no_symlink_chain
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    target = link / "sub"
+    target.mkdir()
+
+    assert assert_no_symlink_chain(link, target) == target
+
+
+def test_absolute_target_outside_symlinked_root_is_rejected(tmp_path: Path) -> None:
+    from muad_skill_sdk.path_safety import UnsafePathError, assert_no_symlink_chain
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    with pytest.raises(UnsafePathError):
+        assert_no_symlink_chain(link, outside)

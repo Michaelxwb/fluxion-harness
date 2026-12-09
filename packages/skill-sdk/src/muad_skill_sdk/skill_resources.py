@@ -71,7 +71,11 @@ def resource_index(root: Path | str) -> tuple[list[dict[str, object]], bool]:
         parent = base / directory
         if not parent.is_dir():
             continue
-        for path in sorted(item for item in parent.rglob("*") if item.is_file()):
+        for path in sorted(
+            item
+            for item in parent.rglob("*")
+            if item.is_file() and not item.is_symlink()
+        ):
             if len(entries) >= MAX_RESOURCE_INDEX_ENTRIES:
                 truncated = True
                 break

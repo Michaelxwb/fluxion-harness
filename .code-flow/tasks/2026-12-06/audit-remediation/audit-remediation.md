@@ -669,7 +669,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - 尚未执行
 - 2026-12-08T20:58:25.541Z PASS commands=1/1 executed=1 deduped=0 elapsed=10016ms tests=073d36a8ff5e head=ddc9bc3ed834 dirty=1
   - skill-context PASS exit=0
-## TASK-012: Webhook body 有界读取（条件，暂缓）
+## TASK-012: Webhook body 有界读取（已实现，基础 ingress 未暴露）
 
 - **Status**: done
 - **Depends**:
@@ -679,7 +679,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - **Paths**: apps/im-gateway/src/muad_im_gateway/api/webhook.py, apps/im-gateway/src/muad_im_gateway/channels/webhook.py, deploy/k8s/base/ingress.yaml, tests/gateway/test_webhook_channel.py, tests/architecture/test_k8s_deploy_manifests.py
 - **E2E**:
 - **Skip-Tests**:
-- **Skip-Reason**: 当前基础 ingress 不暴露 `/channels`；按设计 §7 暂缓，暴露前实施
+- **Skip-Reason**: 有界读取已实现；基础 ingress 不暴露 `/channels`，暂不进入发布路径
 
 ### Tests
 
@@ -696,7 +696,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 ### Description
 
-当前 `request.body()` 先缓冲再检查大小；`/channels` 路由已挂载，基础 ingress 没有该路径，所以条件未触发。本轮**暂缓**，不进入发布。
+`webhook` 路由已实现 Content-Length 预检 + `request.stream()` 上限；`/channels` 路由已挂载，基础 ingress 没有该路径，所以暂不进入发布路径。
 
 安全阀：在 `tests/architecture/test_k8s_deploy_manifests.py` 断言基础 ingress 不含 `/channels`；任何部署放开前，必须先实现：先读 `Content-Length` 超限不读 body；无 Content-Length/chunked 用 `request.stream()` 达到上限立即中止并返回 413/校验错误；正常签名请求不变。
 
@@ -704,7 +704,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 - [x] 基础 ingress 不含 `/channels` 的架构断言存在。
 - [x] 暴露 `/channels` 前实现 Content-Length 预检 + chunked 上限。
-- [x] 正常 payload 不回归；未暴露时标记 deferred，不进入发布。
+- [x] 正常 payload 不回归；代码已实现有界读取，基础 ingress 未暴露，不进入发布路径。
 
 ### Spec Delta
 
@@ -717,6 +717,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - [2026-12-06] created
 - [2026-12-08] revalidated：仍先读完整 body；基础 ingress 未暴露 `/channels`；本轮标记 deferred，增加 ingress 安全阀测试
 - [2026-12-09T03:10:37.677Z] started tests=e9f984fc9e0b
+- [2026-12-09] review 对齐：代码已实现 Content-Length 预检 + stream 上限；标题/Skip-Reason 改为“已实现，ingress 未暴露”。
 
 ### Verification
 
@@ -1352,3 +1353,61 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - 尚未执行
 - 2026-12-09T11:38:18.572Z PASS commands=1/1 executed=1 deduped=0 elapsed=20876ms tests=54467e03c1a0 head=d982aaccb664 dirty=1
   - review-p2-performance PASS exit=0
+
+## TASK-023: Review P3（路径安全、资源索引、指标与文档）
+
+- **Status**: done
+- **Depends**: TASK-022
+- **Source**: 2026-12-09 review follow-up
+- **Scenarios**: S-01, S-11, S-12
+- **Spec-Refs**: artifact/harness-skill, logging/harness-log, im/harness-im
+- **Paths**: packages/skill-sdk/src/muad_skill_sdk/path_safety.py, packages/skill-sdk/src/muad_skill_sdk/skill_resources.py, apps/agent-worker/src/muad_agent_worker/metrics.py, packages/common/src/muad_common/draft_testing.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_draft_store.py, .code-flow/tasks/2026-12-06/audit-remediation/audit-remediation.md, tests/agent_core/test_skill_output_path.py, tests/agent_core/test_skill_context_window.py, tests/agent_worker/test_metrics.py, tests/agent_worker/test_worker_metrics.py, tests/console_platform/test_skill_draft_diagnostics.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "review-p3",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_skill_output_path.py", "tests/agent_core/test_skill_context_window.py", "tests/agent_worker/test_metrics.py", "tests/agent_worker/test_worker_metrics.py", "tests/console_platform/test_skill_draft_diagnostics.py"],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+- `assert_no_symlink_chain` 先用未解析 root 计算绝对 target 的 relative，兼容 macOS `/var` → `/private/var` 等部署侧符号链接；越界仍拒绝。
+- `resource_index` 不跟随文件 symlink，索引只列普通文件；读取路径仍走 `resolve_resource`。
+- Worker 指标 `message_outbox_settings_failures_total` 补齐 `_total` 后缀。
+- `draft-tests` 字面量收敛到 `muad_common.draft_testing.DRAFT_TESTS_DIR`，Console 草稿存储引用同一常量。
+- TASK-012 文档标题/Skip-Reason 改为“已实现，基础 ingress 未暴露”，与 `webhook.py` 的有界读取一致。
+
+### Checklist
+
+- [x] 绝对 target 经部署侧符号链接 root 不误报越界；越界仍拒绝。
+- [x] 资源索引不跟随 symlink；Worker 指标命名与文档口径一致。
+- [x] `draft-tests` 常量单一来源；TASK-012 文档与代码一致。
+- [x] 相关回归测试通过。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09] 实现：路径 relative 兼容符号链接 root；索引跳过 symlink；指标 `_total`；draft-tests 常量；TASK-012 文档对齐。
+- [2026-12-09T11:42:28.714Z] started tests=d14c05196be5
+
+### Verification
+
+- 尚未执行
+- 2026-12-09T11:42:33.233Z PASS commands=1/1 executed=1 deduped=0 elapsed=4389ms tests=d14c05196be5 head=ffd242af2d5c dirty=1
+  - review-p3 PASS exit=0

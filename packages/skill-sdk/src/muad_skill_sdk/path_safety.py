@@ -46,11 +46,16 @@ def assert_no_symlink_chain(
     尚不存在，但已存在的祖先仍必须不是 symlink。
     """
     trusted = canonical_root(root)
+    root_path = Path(root).expanduser()
     candidate = Path(target)
-    if not candidate.is_absolute():
-        candidate = trusted / candidate
     try:
-        relative = candidate.relative_to(trusted)
+        if candidate.is_absolute():
+            try:
+                relative = candidate.relative_to(root_path)
+            except ValueError:
+                relative = candidate.relative_to(trusted)
+        else:
+            relative = candidate
     except ValueError as exc:
         raise UnsafePathError(f"path escapes trusted root: {candidate}") from exc
     current = trusted

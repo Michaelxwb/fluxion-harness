@@ -20,6 +20,7 @@ from typing import Any
 from muad_api import AppError, inc_counter
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings, process_settings
+from muad_common.draft_testing import DRAFT_TESTS_DIR
 from muad_common.workspaces import DRAFT_ACTIVITY_MARKER
 from muad_logging import get_logger
 from muad_skill_sdk.path_safety import (
@@ -48,7 +49,7 @@ STORAGE_MISSING_RECREATE_REPAIR = (
     "delete the draft (action=delete without path) and create it again with action=create key=<key>; "
     "files that were never submitted cannot be recovered"
 )
-_TEST_DATA_DIR = "draft-tests"
+_TEST_DATA_DIR = DRAFT_TESTS_DIR
 
 logger = get_logger("muad_console_platform.skill_draft_store")
 

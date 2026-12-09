@@ -104,3 +104,15 @@ def test_line_page_stops_before_an_overlong_line_without_skipping(tmp_path: Path
     assert next_offset == 1
     assert truncated is True
     assert total == 4
+
+
+def test_resource_index_does_not_follow_file_symlinks(tmp_path: Path) -> None:
+    root = _package(tmp_path / "skill")
+    references = root / "references"
+    references.mkdir()
+    (references / "real.txt").write_text("real", encoding="utf-8")
+    (references / "link.txt").symlink_to(references / "real.txt")
+
+    index, _ = resource_index(root)
+
+    assert [item["path"] for item in index] == ["references/real.txt"]
