@@ -3,7 +3,9 @@ from pathlib import Path
 import pytest
 from muad_agent_core.sandbox.workspace import WorkspaceUnavailable
 from muad_agent_runtime.infrastructure.workspace_files import (
-    delete_confirmed, list_directory, snapshot_file,
+    delete_confirmed,
+    list_directory,
+    snapshot_file,
 )
 
 pytestmark = pytest.mark.integration
@@ -42,6 +44,7 @@ async def test_scoped_confirmation_persists_and_refresh_can_be_retried(tmp_path,
     from muad_common import SharedSettings
     from sqlalchemy import delete
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
     from tests.acceptance.user_skill_sandbox.test_workspace_store import _cleanup, _layout, _store
 
     engine = create_async_engine(SharedSettings().require_database_url())
@@ -79,7 +82,9 @@ async def test_scoped_confirmation_persists_and_refresh_can_be_retried(tmp_path,
                 result = await cleanup.confirm_and_refresh(session, owner, conversation, layout, current)
             assert result == {"status": "deleted", "results": {"selected": "deleted"}, "usage_pending": True}
             (root / "selected").write_bytes(b"new")
-            assert (await cleanup.decide(session, owner, conversation, layout, current, confirm=True))["results"] == result["results"]
+            assert (await cleanup.decide(session, owner, conversation, layout, current, confirm=True))[
+                "results"
+            ] == result["results"]
             assert (root / "selected").read_bytes() == b"new"
             assert (await recount_workspace(session, owner, layout)).current.size_bytes == 7
     finally:

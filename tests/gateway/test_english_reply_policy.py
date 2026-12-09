@@ -68,14 +68,18 @@ async def test_overload_in_english(english_gateway):
     assert_english_feedback(_sent_texts(adapter))
 
 
-@pytest.mark.parametrize("locale, expected", [("en-US", "Request validation failed"), ("zh-CN", "请求参数校验失败")])
+@pytest.mark.parametrize(
+    "locale, expected", [("en-US", "Request validation failed"), ("zh-CN", "请求参数校验失败")]
+)
 async def test_upstream_validation_receipt(catalog, locale, expected):
     from muad_im_gateway.application.envelope import error_code_from_payload, rendered_message_from_payload
 
     payload = {"code": "COMMON_VALIDATION_ERROR", "msg": "请求参数校验失败", "data": {"errors": []}}
     console, runtime = FakeConsoleClient(), FakeRuntimeClient()
     console.resolve_response = resolved_response()
-    runtime.run_error = AppError(error_code_from_payload(payload), rendered_message=rendered_message_from_payload(payload))
+    runtime.run_error = AppError(
+        error_code_from_payload(payload), rendered_message=rendered_message_from_payload(payload)
+    )
     pipeline = _pipeline(console, runtime, catalog=catalog, settings_client=_LocaleSettingsClient(locale))
     adapter = FakeChannelAdapter()
     await pipeline.handle(adapter, make_envelope())
@@ -85,9 +89,14 @@ async def test_upstream_validation_receipt(catalog, locale, expected):
 @pytest.mark.parametrize("limit", [5, 17])
 async def test_legacy_count_limit_is_preserved(english_gateway, limit):
     pipeline, runtime, adapter = english_gateway
-    runtime.run_error = AppError(ErrorCode.ATTACHMENT_COUNT_EXCEEDED, rendered_message=f"一次最多接收 {limit} 个附件")
+    runtime.run_error = AppError(
+        ErrorCode.ATTACHMENT_COUNT_EXCEEDED, rendered_message=f"一次最多接收 {limit} 个附件"
+    )
     await pipeline.handle(adapter, make_envelope())
-    assert _sent_texts(adapter) == [f"At most {limit} attachments are accepted per batch. Please resend in smaller batches; nothing was processed."]
+    assert _sent_texts(adapter) == [
+        f"At most {limit} attachments are accepted per batch. "
+        "Please resend in smaller batches; nothing was processed."
+    ]
 
 
 @pytest.mark.parametrize("batch", [True, False])

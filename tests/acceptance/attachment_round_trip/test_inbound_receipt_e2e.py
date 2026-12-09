@@ -169,13 +169,13 @@ async def test_s04_partial_acceptance_sends_exactly_one_merged_receipt(
         {
             "accepted": 2,
             "rejected": 1,
-            "reason": CATALOG.message(TYPE_NOT_ALLOWED, LOCALE),
+            "reason": CATALOG.message(TYPE_NOT_ALLOWED, LOCALE, {"type": "application/octet-stream"}),
         },
     )
     assert texts.count(expected) == 1, f"合并回执恰好一条，实收：{texts!r}"
 
     # RULE-04：拒绝说明**不得单独成条**——它只能作为回执里的原因出现
-    standalone = CATALOG.message(TYPE_NOT_ALLOWED, LOCALE)
+    standalone = CATALOG.message(TYPE_NOT_ALLOWED, LOCALE, {"type": "application/octet-stream"})
     assert standalone not in texts, f"拒绝说明被单独发了一条，违反「至多一条」：{texts!r}"
 
     # 收下的两个真的落了盘（回执说"已收到 2 个"必须有实体对应）
@@ -205,7 +205,7 @@ async def test_e02_all_rejected_sends_only_the_rejection_not_a_receipt(
 
     texts = await _collect_after(probe, reply_id, "不支持")
 
-    rejection = CATALOG.message(TYPE_NOT_ALLOWED, LOCALE)
+    rejection = CATALOG.message(TYPE_NOT_ALLOWED, LOCALE, {"type": "application/octet-stream"})
     assert texts.count(rejection) == 1, f"拒绝说明恰好一条，实收：{texts!r}"
     for text in texts:
         assert not text.startswith("已收到"), f"全拒时不得叠加回执，实收：{texts!r}"

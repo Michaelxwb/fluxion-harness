@@ -164,7 +164,15 @@ async def test_b15_gateway_invalid_answer_preserves_waiting_and_exact_pending_co
 
 
 @pytest.mark.parametrize(
-    "answer,saved", [("确认", True), ("拒绝", False), ("确认。", True), ("拒绝！", False), ("Confirm!", True), ("reject", False)]
+    "answer,saved",
+    [
+        ("确认", True),
+        ("拒绝", False),
+        ("确认。", True),
+        ("拒绝！", False),
+        ("Confirm!", True),
+        ("reject", False),
+    ],
 )
 async def test_b15_gateway_short_verb_consumes_the_only_pending_confirmation(
     async_tool_database, monkeypatch, answer, saved

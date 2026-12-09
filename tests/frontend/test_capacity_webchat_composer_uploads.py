@@ -201,6 +201,7 @@ export * from '__SERVICE__';
 export * from '__TYPES__';
 export * from '__PASTE__';
 export { api } from '__CLIENT__';
+export { default as testI18n } from '__I18N__';
 export { setChatContextId, chatContextForScope } from '__AUTH_SCOPE__';
 """
 
@@ -443,6 +444,7 @@ const makeController = async () => {
   let attachmentSeq = 0;
   const controller = createPendingSend({
     replyLocale: 'en-US',
+    translateError: mod.testI18n.getFixedT('en-US'),
     entryId: ENTRY_A,
     client,
     limits: config,
@@ -1297,6 +1299,7 @@ def composer_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         .replace("__TYPES__", str(TYPES_TS))
         .replace("__PASTE__", str(COMPOSER_PASTE_TS))
         .replace("__CLIENT__", str(CLIENT_TS))
+        .replace("__I18N__", str(SRC / "i18n"))
         .replace("__AUTH_SCOPE__", str(AUTH_SCOPE_TS)),
         encoding="utf-8",
     )
@@ -1336,6 +1339,7 @@ def composer_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
             .replace("__CONFIG__", str(CLIENT_CONFIG_TS))
             .replace("__SERVICE__", str(SERVICE_TS))
             .replace("__CLIENT__", str(CLIENT_TS))
+        .replace("__I18N__", str(SRC / "i18n"))
             .replace("__AUTH_SCOPE__", str(AUTH_SCOPE_TS))
             .replace("__ZH__", str(LOCALES / "zh-CN.json"))
             .replace("__EN__", str(LOCALES / "en-US.json")),

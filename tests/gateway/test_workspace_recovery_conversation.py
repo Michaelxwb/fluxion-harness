@@ -3,8 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from muad_api import AppError
 from muad_agent_runtime.application.workspace_conversation import parse_recovery, recovery_reply, reply_text
+from muad_api import AppError
 from muad_im_gateway.application.webchat_service import WebchatResourceService
 
 

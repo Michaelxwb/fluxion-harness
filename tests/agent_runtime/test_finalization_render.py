@@ -877,7 +877,10 @@ def test_platform_failure_message_is_shown_with_generic_next_step(message: str) 
 
 
 @pytest.mark.parametrize("technical", [False, True])
-@pytest.mark.parametrize("code, reason", [("9002", "permission denied"), ("9017", "The platform could not complete this operation.")])
+@pytest.mark.parametrize(
+    "code, reason",
+    [("9002", "permission denied"), ("9017", "The platform could not complete this operation.")],
+)
 def test_generic_platform_message_uses_the_english_catalog(technical: bool, code: str, reason: str) -> None:
     record = ToolCallRecord(
         tool_name="execute",

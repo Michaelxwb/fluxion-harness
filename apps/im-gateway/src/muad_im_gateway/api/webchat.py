@@ -39,8 +39,8 @@ from muad_im_core import BotSnapshotCache
 from muad_logging import get_logger
 from pydantic import ValidationError
 
-from ..application.platform_settings import resolve_platform_settings
 from ..application.notification_streams import NotificationStreamHub
+from ..application.platform_settings import resolve_platform_settings
 from ..application.runtime_client import RuntimeClient
 from ..application.webchat_artifacts import (
     NOSNIFF_HEADER,

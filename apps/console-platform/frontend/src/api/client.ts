@@ -124,7 +124,9 @@ export function newRequestId(): string {
 
 api.interceptors.request.use((config) => {
   const scope = currentAuthScope();
-  config.headers['X-Locale'] ??= currentLocale();
+  if (config.headers['X-Locale'] == null) {
+    config.headers['X-Locale'] = currentLocale();
+  }
   config.headers['X-Request-Id'] = newRequestId();
   const csrfToken = csrfTokenForScope(scope);
   if (csrfToken) {

@@ -1,9 +1,11 @@
 """Workspace-relative file operations for user-confirmed cleanup on Linux."""
 import os
 import stat
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import TypedDict
 
 from muad_agent_core.sandbox.workspace import WorkspaceUnavailable
 
@@ -11,7 +13,7 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 @contextmanager
-def open_directory(root: Path, relative: str):
+def open_directory(root: Path, relative: str) -> Iterator[int]:
     path = PurePosixPath(relative)
     if path.is_absolute() or ".." in path.parts or "\x00" in relative:
         raise WorkspaceUnavailable("invalid workspace path")
@@ -76,8 +78,15 @@ def directory_bytes(fd: int) -> int:
     return total
 
 
-def list_directory(root: Path, relative: str) -> list[dict]:
-    rows = []
+class DirectoryItem(TypedDict):
+    path: str
+    size: int
+    kind: str
+    modified_ns: int
+
+
+def list_directory(root: Path, relative: str) -> list[DirectoryItem]:
+    rows: list[DirectoryItem] = []
     with open_directory(root, relative) as parent:
         for name in os.listdir(parent):
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -90,5 +99,5 @@ def list_directory(root: Path, relative: str) -> list[dict]:
                 size, kind = info.st_size, "file"
             else:
                 continue
-            rows.append(dict(path=path, size=size, kind=kind, modified_ns=info.st_mtime_ns))
+            rows.append(DirectoryItem(path=path, size=size, kind=kind, modified_ns=info.st_mtime_ns))
     return sorted(rows, key=lambda row: (-row["size"], row["path"]))

@@ -26,7 +26,6 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
 import { Tips } from '../../../components/common/Tips';
-import i18n from '../../../i18n';
 import { newRequestId } from '../../../api/client';
 
 import { ClientConfigError, acceptedExtensions } from '../clientConfig';
@@ -146,6 +145,7 @@ export interface PendingSendIdentityPort {
 }
 
 export interface PendingSendDeps {
+  translateError(key: string): string;
   replyLocale?: WebchatRequestOptions['replyLocale'];
   entryId: string;
   client: PendingSendClientPort;
@@ -764,7 +764,7 @@ async function runAttempt(
       runtime.phase = 'FAILED';
       runtime.errorCode = failed;
       if (!state.controller.signal.aborted) {
-        const message = runtime.errorMessage ?? i18n.t(pendingSendErrorKey(failed), { lng: runtime.deps.replyLocale });
+        const message = runtime.errorMessage ?? runtime.deps.translateError(pendingSendErrorKey(failed));
         Tips.error(message, { centered: true });
       }
       runtime.outcomeUnknown = false;

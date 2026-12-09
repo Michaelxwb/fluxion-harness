@@ -27,8 +27,8 @@ from muad_logging import get_logger
 from ..application.channel_delivery import ConsoleDeliveryPermission
 from ..application.platform_settings import resolve_platform_settings
 from ..application.ports import PlatformSettingsClient
-from ..application.reply_locale import ReplyLocaleSettings
 from ..application.progress import ActivityMessages
+from ..application.reply_locale import ReplyLocaleSettings
 from ..channels.base import (
     ArtifactDeliveryError,
     ArtifactDeliveryOutcome,

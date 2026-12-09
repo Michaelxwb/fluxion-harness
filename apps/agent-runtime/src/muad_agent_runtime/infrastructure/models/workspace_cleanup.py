@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
@@ -21,5 +22,5 @@ class CleanupPlan(StandardColumnsMixin, Base):
     agent_id: Mapped[uuid.UUID]
     status: Mapped[str] = mapped_column(sa.String(16))
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
-    files: Mapped[list[dict]] = mapped_column(JSONB)
+    files: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
     results: Mapped[dict[str, str]] = mapped_column(JSONB)

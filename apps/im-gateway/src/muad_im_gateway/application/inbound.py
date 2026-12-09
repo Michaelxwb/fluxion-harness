@@ -70,7 +70,6 @@ from .channel_delivery import (
 from .console_client import ConsoleClientPort
 from .inbound_attachments import AttachmentConflictError, InboundAttachmentStore
 from .platform_settings import ReplySettings, resolve_reply_settings
-from .reply_locale import ReplyLocaleSettings
 from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .progress import (
     ActivityMessages,
@@ -78,6 +77,7 @@ from .progress import (
     is_waiting_input_stage,
     iter_with_ticks,
 )
+from .reply_locale import ReplyLocaleSettings
 from .runtime_client import RuntimeClientPort, SseEvent
 from .stream_renderer import (
     DELTA_FLUSH_INTERVAL_SEC,

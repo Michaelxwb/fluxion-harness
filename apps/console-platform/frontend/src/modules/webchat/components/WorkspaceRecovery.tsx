@@ -1,5 +1,6 @@
 import { Button, Modal, Spin } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState } from 'react';
+import { DateTimeText } from '../../../components/common/DateTimeText';
 import { useTranslation } from 'react-i18next';
 
 import { canRetry, workspaceAction, type Listing, type Plan, type Receipt, type UsageReport } from '../services/workspaceRecovery';
@@ -97,7 +98,7 @@ export function WorkspaceRecovery({ conversation, startOpen, onReturn }: Props) 
     <Modal visible={open} title={t('chat.space.manage')} onCancel={close} footer={null}
       style={{ width: 'min(95vw, 680px)' }} bodyStyle={{ maxHeight: '70vh', overflow: 'auto', overflowWrap: 'anywhere' }}>
       {busy && <Spin />}
-      {error && <p role="alert">{t('chat.space.error')} <Button onClick={() => setRevision(n => n + 1)}>{t('common.refresh')}</Button></p>}
+      {error && <p>{t('chat.space.error')} <Button onClick={() => setRevision(n => n + 1)}>{t('common.refresh')}</Button></p>}
       {plan ? <>
         <p>{t('chat.space.confirmSummary', { count: plan.paths.length, size: plan.estimated_bytes })}</p>
         <ul>{plan.paths.map(path => <li key={path}>{path}</li>)}</ul>
@@ -111,7 +112,7 @@ export function WorkspaceRecovery({ conversation, startOpen, onReturn }: Props) 
             ? <Button theme="borderless" disabled={busy} onClick={() => navigate(file.path)}>{file.path}</Button>
             : <label><input type="checkbox" checked={selection.includes(file.path)} disabled={busy}
                 onChange={e => setSelection(e.target.checked ? [...selection, file.path] : selection.filter(p => p !== file.path))} /> {file.path}</label>}
-          {' · '}{file.size.toLocaleString()} B{' · '}{new Date(file.modified_ns / 1e6).toLocaleString()}
+          {' · '}{file.size.toLocaleString()} B{' · '}<DateTimeText value={file.modified_ns / 1e6} />
         </li>)}</ul>
         {listing && listing.total > listing.page_size && <>
           <Button disabled={busy || page === 1} onClick={() => setPage(page - 1)}>{t('chat.space.prev')}</Button>
@@ -121,12 +122,12 @@ export function WorkspaceRecovery({ conversation, startOpen, onReturn }: Props) 
         <Button disabled={busy} onClick={() => void act('recount')}>{t('chat.space.recount')}</Button>
       </>}
       {receipt && <ul>{Object.entries(receipt.results).map(([path, state]) => <li key={path}>{path} · {t(resultKeys[state])}</li>)}</ul>}
-      {receipt?.usage_pending && <p role="status">{t('chat.space.pending')}</p>}
+      {receipt?.usage_pending && <p>{t('chat.space.pending')}</p>}
       {report && <>
         <p>{t('chat.space.usage', { before: report.before.size_bytes, current: report.current.size_bytes,
           limit: report.limits.workspace_bytes, oldCount: report.before.file_count, count: report.current.file_count,
           fileLimit: report.limits.file_limit, user: report.user.size_bytes, userLimit: report.limits.user_bytes, userCount: report.user.file_count })}</p>
-        {report.reason && <p role="status">{t(reasonKeys[report.reason])}</p>}
+        {report.reason && <p>{t(reasonKeys[report.reason])}</p>}
         {canRetry(report) && <Button onClick={() => { close(); onReturn(); }}>{t('chat.space.retry')}</Button>}
       </>}
     </Modal>

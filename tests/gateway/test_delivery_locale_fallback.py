@@ -7,8 +7,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from redis.asyncio import Redis
-
 from muad_api import AppError
 from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
@@ -16,6 +14,7 @@ from muad_contracts import DeliveryMessage
 from muad_im_gateway.api.delivery import _render_message
 from muad_im_gateway.application.ports import PlatformSettingsSnapshot
 from muad_im_gateway.application.reply_locale import ReplyLocaleSettings
+from redis.asyncio import Redis
 
 MESSAGES_FILE = Path(__file__).resolve().parents[2] / "config/api-messages.yaml"
 TENANT = "tenant-locale"
@@ -129,7 +128,9 @@ async def test_shared_language_rejects_stale_revision_and_recovers() -> None:
         revision = 1
 
         async def fetch_snapshot(self, **kwargs: str) -> PlatformSettingsSnapshot:
-            return PlatformSettingsSnapshot(revision=self.revision, settings={"locale": {"default_locale": self.locale}})
+            return PlatformSettingsSnapshot(
+                revision=self.revision, settings={"locale": {"default_locale": self.locale}}
+            )
 
     async with Redis.from_url(url) as redis:
         source = Settings("en-US")

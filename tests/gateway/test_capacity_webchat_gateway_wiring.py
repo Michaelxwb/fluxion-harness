@@ -916,7 +916,7 @@ async def test_b296_assembly_root_injects_pools_handler_limit_and_lifecycle_loop
 
         # 调用方消费装配根注入的**同一实例**（不是各自再造一个池）
         assert app.state.console_client._client is pools.control
-        assert app.state.settings_client._client is pools.control
+        assert app.state.settings_client.source._client is pools.control
         assert app.state.runtime_client._stream_client is pools.stream
         assert app.state.runtime_client._upload_client is pools.upload
         assert app.state.runtime_client._client is pools.egress

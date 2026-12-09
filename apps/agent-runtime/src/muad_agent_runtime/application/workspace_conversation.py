@@ -1,10 +1,11 @@
 """Deterministic maintenance replies based solely on the current user turn."""
 import re
+from typing import Any
 from urllib.parse import urlencode
-from muad_common import process_settings
 from uuid import UUID
 
 from muad_agent_core.sandbox.workspace import WorkspaceUnavailable
+from muad_common import process_settings
 from muad_contracts.workspace_recovery import RecoveryAction
 
 from ..infrastructure.db import get_session_factory
@@ -26,7 +27,11 @@ def parse_recovery(text: str) -> RecoveryAction | None:
         return RecoveryAction(action="list", directory=text[5:].strip())
     if text.startswith("清理文件 "):
         return RecoveryAction(action="preview", paths=[x.strip() for x in text[5:].splitlines() if x.strip()])
-    files = re.fullmatch(r"(?:只)?(?:删除|清理|删掉|删)\s*(.+?)\s*(?:中的|里的|下的)\s*(?:全部|所有|三个|3个)?\s*ZIP(?:文件|分包)?", text, re.I)
+    files = re.fullmatch(
+        r"(?:只)?(?:删除|清理|删掉|删)\s*(.+?)\s*(?:中的|里的|下的)\s*(?:全部|所有|三个|3个)?\s*ZIP(?:文件|分包)?",
+        text,
+        re.I,
+    )
     if files:
         return RecoveryAction(action="list", directory=files[1].strip(), select_zip=True)
     if text in {"确认清理", "取消清理"}:
@@ -38,24 +43,38 @@ def parse_recovery(text: str) -> RecoveryAction | None:
     return None
 
 
-def usage_text(usage: dict) -> str:
+def usage_text(usage: dict[str, Any]) -> str:
     before, now, user, limits = (usage[k] for k in ("before", "current", "user", "limits"))
     status = REASONS[usage["reason"]] if usage["reason"] else "配额已恢复，可在本会话重试原操作。"
-    return (f"工作区 {before['size_bytes']} → {now['size_bytes']} 字节，上限 {limits['workspace_bytes']}；"
-            f"文件 {before['file_count']} → {now['file_count']}。用户总量 {user['size_bytes']} / "
-            f"{limits['user_bytes']} 字节。文件数上限 {limits['file_limit']}，用户文件数 {user['file_count']}。{status}")
+    return (
+        f"工作区 {before['size_bytes']} → {now['size_bytes']} 字节，上限 {limits['workspace_bytes']}；"
+        f"文件 {before['file_count']} → {now['file_count']}。用户总量 {user['size_bytes']} / "
+        f"{limits['user_bytes']} 字节。文件数上限 {limits['file_limit']}，"
+        f"用户文件数 {user['file_count']}。{status}"
+    )
 
 
-def reply_text(result: dict) -> str:
+def reply_text(result: dict[str, Any]) -> str:
     if "items" in result:
         rows = [f"{r['path']}  {r['size']} 字节" for r in result["items"]]
-        return "\n".join(["管理工作区", *rows, "可回复“查看目录 路径”或“清理文件 相对路径”（多个文件每行一个）。"
-                          "若文件已经删除，回复“重新统计用量”。"])
+        return "\n".join(
+            [
+                "管理工作区",
+                *rows,
+                "可回复“查看目录 路径”或“清理文件 相对路径”（多个文件每行一个）。"
+                "若文件已经删除，回复“重新统计用量”。",
+            ]
+        )
     if "plan_id" in result:
         return "\n".join([*result["paths"], f"共 {len(result['paths'])} 个文件，预计释放 "
                           f"{result['estimated_bytes']} 字节。回复“确认清理 {result['plan_id']}”"
                           f"或“取消清理 {result['plan_id']}”。"])
-    labels = {"deleted": "已删除", "absent": "已不存在", "changed": "文件已变化，已保留", "unavailable": "删除失败"}
+    labels = {
+        "deleted": "已删除",
+        "absent": "已不存在",
+        "changed": "文件已变化，已保留",
+        "unavailable": "删除失败",
+    }
     rows = [f"{path}  {labels[state]}" for path, state in result.get("results", {}).items()]
     if result.get("status") == "cancelled":
         return "已取消清理。"
@@ -75,14 +94,25 @@ async def recovery_reply(owner: WorkspaceOwner, conversation: UUID, action: Reco
             if action.select_zip:
                 if result["total"] > len(result["items"]):
                     return "该目录包含多页文件，请在管理工作区中选择需要清理的 ZIP。"
-                paths = [r["path"] for r in result["items"] if r["kind"] == "file" and r["path"].lower().endswith(".zip")]
+                paths = [
+                    r["path"]
+                    for r in result["items"]
+                    if r["kind"] == "file" and r["path"].lower().endswith(".zip")
+                ]
                 if not paths:
                     return "此目录中没有 ZIP 文件，请提供完整的工作区相对目录。"
-                result = await run_action(session, owner, conversation, RecoveryAction(action="preview", paths=paths))
+                result = await run_action(
+                    session, owner, conversation, RecoveryAction(action="preview", paths=paths)
+                )
         reply = reply_text(result)
         base = process_settings().workspace_management_url
         if base and action.action == "list":
-            reply += "\n管理工作区：" + base.rstrip("/") + "?" + urlencode({"workspaceConversation": str(conversation)})
+            reply += (
+                "\n管理工作区："
+                + base.rstrip("/")
+                + "?"
+                + urlencode({"workspaceConversation": str(conversation)})
+            )
         return reply
     except (OSError, WorkspaceUnavailable) as exc:
         if str(exc) == "workspace in use":

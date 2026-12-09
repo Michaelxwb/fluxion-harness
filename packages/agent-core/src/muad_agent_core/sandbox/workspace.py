@@ -87,8 +87,13 @@ class WorkspaceQuotaExceeded(WorkspaceError):
             f"workspace quota exceeded ({reason}): "
             f"size={size_bytes} files={file_count} "
             f"user_size={user_size_bytes} user_files={user_file_count}"
-            + (f" limits: workspace={limits.workspace_bytes} user={limits.user_bytes} files={limits.file_limit}."
-               " 回复“管理工作区”可查看和清理文件，已删除文件可回复“重新统计用量”。" if limits else "")
+            + (
+                f" limits: workspace={limits.workspace_bytes} user={limits.user_bytes}"
+                f" files={limits.file_limit}."
+                " 回复“管理工作区”可查看和清理文件，已删除文件可回复“重新统计用量”。"
+                if limits
+                else ""
+            )
         )
 
 

@@ -1,5 +1,4 @@
 from __future__ import annotations
-from muad_contracts.workspace_recovery import RecoveryAction
 
 import asyncio
 import contextlib
@@ -115,6 +114,7 @@ from muad_contracts.platform_settings import (
     MemoryPolicySettings,
     TaskSettings,
 )
+from muad_contracts.workspace_recovery import RecoveryAction
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
@@ -2785,8 +2785,8 @@ class WorkspaceRecoveryExecutor:
         self.action = action
 
     async def run(self) -> AsyncIterator[ExecutorEvent]:
-        from .workspace_conversation import recovery_reply
         from ..infrastructure.workspace_recovery import WorkspaceOwner
+        from .workspace_conversation import recovery_reply
 
         context = self.request.run_context
         assert context is not None

@@ -1619,12 +1619,13 @@ export default function ChatPage() {
     () => ({
       entryId: entryId ?? '',
       replyLocale,
+      translateError: key => t(key, { lng: replyLocale }),
       client,
       limits: pendingSendLimits,
       view: pendingSendView,
       identity: { registerIdentityCleanup }
     }),
-    [entryId, replyLocale, client, pendingSendLimits, pendingSendView, registerIdentityCleanup]
+    [entryId, replyLocale, t, client, pendingSendLimits, pendingSendView, registerIdentityCleanup]
   );
   const pendingSend = usePendingSend(pendingSendDeps);
   const runEvents = useRunEvents(conversations, config, auth, MAX_SCOPED_RUNS);

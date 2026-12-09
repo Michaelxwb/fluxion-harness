@@ -46,6 +46,7 @@ from .application.inbound import InboundPipeline
 from .application.inbound_attachments import InboundAttachmentStore
 from .application.inbound_streams import InboundStreamConsumer
 from .application.notification_streams import NotificationStreamHub
+from .application.reply_locale import ReplyLocaleSettings
 from .application.runtime_client import RuntimeClient
 from .application.task_center import WEBCHAT_SURFACE, TaskCenterSurface
 from .application.webchat_core import ChatSurface
@@ -59,7 +60,6 @@ from .infrastructure.artifact_resolver import HttpArtifactResolver
 from .infrastructure.dedupe import DedupeStore, build_dedupe_store
 from .infrastructure.http_clients import GatewayHttpPools, build_gateway_http_pools
 from .infrastructure.platform_settings_client import ConsolePlatformSettingsClient
-from .application.reply_locale import ReplyLocaleSettings
 from .infrastructure.streams import DeliveryStreams
 from .metrics import install_gateway_metrics
 

@@ -2,6 +2,7 @@
 import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import sqlalchemy as sa
 from muad_agent_core.sandbox.workspace import WorkspaceLayout, WorkspaceUnavailable
@@ -16,7 +17,9 @@ from ..infrastructure.workspace_recovery import WorkspaceOwner, idle_workspace, 
 PLAN_LIFETIME = timedelta(minutes=10)
 
 
-def scoped(plan_id: uuid.UUID, owner: WorkspaceOwner, conversation: uuid.UUID):
+def scoped(
+    plan_id: uuid.UUID, owner: WorkspaceOwner, conversation: uuid.UUID
+) -> sa.Select[tuple[CleanupPlan]]:
     return sa.select(CleanupPlan).where(
         CleanupPlan.id == plan_id, CleanupPlan.tenant_id == owner.tenant_id,
         CleanupPlan.agent_id == owner.agent_id, CleanupPlan.user_id == owner.user_id,
@@ -25,7 +28,7 @@ def scoped(plan_id: uuid.UUID, owner: WorkspaceOwner, conversation: uuid.UUID):
 
 
 async def preview(session: AsyncSession, owner: WorkspaceOwner, conversation: uuid.UUID,
-                  layout: WorkspaceLayout, paths: list[str]) -> dict:
+                  layout: WorkspaceLayout, paths: list[str]) -> dict[str, Any]:
     if not 1 <= len(paths) <= 100:
         raise WorkspaceUnavailable("select between one and 100 files")
     async with idle_workspace(session, owner):
@@ -50,7 +53,7 @@ async def preview(session: AsyncSession, owner: WorkspaceOwner, conversation: uu
 
 
 async def decide(session: AsyncSession, owner: WorkspaceOwner, conversation: uuid.UUID,
-                 layout: WorkspaceLayout, plan_id: uuid.UUID, *, confirm: bool) -> dict:
+                 layout: WorkspaceLayout, plan_id: uuid.UUID, *, confirm: bool) -> dict[str, Any]:
     async with idle_workspace(session, owner):
         plan = await session.scalar(scoped(plan_id, owner, conversation))
         if plan is None:
@@ -70,7 +73,7 @@ async def decide(session: AsyncSession, owner: WorkspaceOwner, conversation: uui
 
 
 async def confirm_and_refresh(session: AsyncSession, owner: WorkspaceOwner, conversation: uuid.UUID,
-                              layout: WorkspaceLayout, plan_id: uuid.UUID) -> dict:
+                              layout: WorkspaceLayout, plan_id: uuid.UUID) -> dict[str, Any]:
     result = await decide(session, owner, conversation, layout, plan_id, confirm=True)
     if result["status"] != "deleted":
         return result

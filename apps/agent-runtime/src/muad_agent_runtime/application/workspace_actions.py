@@ -1,6 +1,7 @@
 import asyncio
 import uuid
 from dataclasses import asdict
+from typing import Any
 
 from muad_agent_core.sandbox.workspace import WorkspaceUnavailable, workspace_layout_from_settings
 from muad_common import process_settings
@@ -13,7 +14,7 @@ from .workspace_cleanup import confirm_and_refresh, decide, preview
 
 
 async def run_action(session: AsyncSession, owner: WorkspaceOwner, conversation: uuid.UUID,
-                     action: RecoveryAction) -> dict:
+                     action: RecoveryAction) -> dict[str, Any]:
     layout = workspace_layout_from_settings(process_settings())
     if action.action == "list":
         rows = await asyncio.to_thread(list_directory, owner.directory(layout), action.directory)

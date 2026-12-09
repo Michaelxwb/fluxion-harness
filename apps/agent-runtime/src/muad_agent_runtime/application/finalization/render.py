@@ -456,7 +456,8 @@ def _technical_lines(
     lines.append("- " + _evidence_line(facts, zh))
     if primary is not None and primary.evidence_preview.strip():
         lines.append(
-            _message_label(primary, zh) + (_platform_detail(primary.evidence_preview, zh) or _clip(primary.evidence_preview))
+            _message_label(primary, zh)
+            + (_platform_detail(primary.evidence_preview, zh) or _clip(primary.evidence_preview))
         )
     if facts.pending_tool_calls:
         names = _msg("finalization.list_separator", zh).join(

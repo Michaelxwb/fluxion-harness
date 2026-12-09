@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 
 from muad_api import AppError
 from muad_common.redis_client import RedisClient
+from muad_logging import get_logger
 from redis.exceptions import RedisClusterException, RedisError
 
 from .platform_settings import resolve_platform_settings
 from .ports import PlatformSettingsClient, PlatformSettingsSnapshot
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _UPDATE = """
 local old = redis.call('HGET', KEYS[1], 'revision')
@@ -39,7 +39,9 @@ class ReplyLocaleSettings:
             self.recent[tenant_id] = current
         if self.redis is not None and self._synced.get(tenant_id) != current:
             try:
-                await self.redis.eval(_UPDATE, 1, self._key(tenant_id), snapshot.revision, locale)
+                await self.redis.execute_command(
+                    "EVAL", _UPDATE, 1, self._key(tenant_id), snapshot.revision, locale
+                )
                 self._synced[tenant_id] = current
             except (RedisClusterException, RedisError, OSError):
                 logger.warning("reply_locale_write_failed tenant=%s", tenant_id)
@@ -53,7 +55,9 @@ class ReplyLocaleSettings:
         latest = self.recent.get(tenant_id)
         if self.redis is not None:
             try:
-                revision, locale = await self.redis.hmget(self._key(tenant_id), "revision", "locale")
+                revision, locale = await self.redis.execute_command(
+                    "HMGET", self._key(tenant_id), "revision", "locale"
+                )
                 if isinstance(locale, bytes):
                     locale = locale.decode("ascii")
                 if locale in ("en-US", "zh-CN") and revision is not None:

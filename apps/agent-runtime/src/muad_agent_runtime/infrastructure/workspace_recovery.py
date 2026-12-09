@@ -10,8 +10,12 @@ from pathlib import Path
 
 import sqlalchemy as sa
 from muad_agent_core.sandbox.workspace import (
-    WorkspaceLayout, WorkspaceQuotaExceeded, WorkspaceQuotaPolicy, WorkspaceUnavailable,
-    WorkspaceUsage, scan_workspace_usage,
+    WorkspaceLayout,
+    WorkspaceQuotaExceeded,
+    WorkspaceQuotaPolicy,
+    WorkspaceUnavailable,
+    WorkspaceUsage,
+    scan_workspace_usage,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,7 +32,9 @@ class WorkspaceOwner:
         root = layout.workspace_dir(
             tenant_id=self.tenant_id, user_id=str(self.user_id), agent_id=str(self.agent_id)
         )
-        if not root.is_dir() or root.resolve(strict=True) != layout.root.resolve(strict=True) / root.relative_to(layout.root):
+        if not root.is_dir() or root.resolve(strict=True) != layout.root.resolve(
+            strict=True
+        ) / root.relative_to(layout.root):
             raise WorkspaceUnavailable("workspace directory unavailable")
         return root
 
