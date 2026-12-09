@@ -589,13 +589,6 @@ class RuntimeClient:
             client=self._upload_client,
         )
 
-    async def workspace_action(self, conversation_id: UUID, payload: dict[str, Any], *,
-                               tenant_id: str, user_id: UUID) -> dict[str, Any]:
-        return await self._post_internal_json(
-            f"/internal/webchat/conversations/{conversation_id}/workspace",
-            payload, tenant_id, params={"user_id": str(user_id)},
-        )
-
     async def resolve_webchat_artifact(
         self,
         artifact_id: UUID,

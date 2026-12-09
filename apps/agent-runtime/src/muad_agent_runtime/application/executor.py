@@ -114,7 +114,6 @@ from muad_contracts.platform_settings import (
     MemoryPolicySettings,
     TaskSettings,
 )
-from muad_contracts.workspace_recovery import RecoveryAction
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
@@ -2779,25 +2778,6 @@ def _agent_runner(
     )
 
 
-class WorkspaceRecoveryExecutor:
-    def __init__(self, request: ExecutorRequest, action: RecoveryAction) -> None:
-        self.request = request
-        self.action = action
-
-    async def run(self) -> AsyncIterator[ExecutorEvent]:
-        from ..infrastructure.workspace_recovery import WorkspaceOwner
-        from .workspace_conversation import recovery_reply
-
-        context = self.request.run_context
-        assert context is not None
-        owner = WorkspaceOwner(context.tenant_id, context.user_id, self.request.agent.id)
-        text = await recovery_reply(owner, context.conversation_id, self.action)
-        yield _delta_event(text, reply_generation=0)
-        yield ExecutorEvent(type="runner.outcome", data={
-            "status": str(AgentRunStatus.COMPLETED), "final_text": text, "termination": None,
-        })
-
-
 async def default_executor_factory(
     request: ExecutorRequest,
     *,
@@ -2810,17 +2790,6 @@ async def default_executor_factory(
     model_client: httpx.AsyncClient | None = None,
     mcp_client: httpx.AsyncClient | None = None,
 ) -> RunExecutor:
-    from .workspace_conversation import parse_recovery
-
-    # A newly claimed run already carries a checkpoint, including inherited failure facts.
-    first_execution = (
-        request.execution_identity.epoch == 1
-        if request.execution_identity is not None
-        else request.checkpoint is None
-    )
-    action = parse_recovery(request.input_text) if first_execution and request.input_message_id else None
-    if action is not None and request.run_context is not None:
-        return WorkspaceRecoveryExecutor(request, action)
     inputs = _ExecutorInputs(
         skill_cache,
         artifact_writer,

@@ -24,7 +24,6 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
-from muad_agent_core.sandbox.workspace import WorkspaceUnavailable
 from muad_api import ApiResponse, AppError, ok
 from muad_api.error_codes import ErrorCode
 from muad_api.security import require_internal_service
@@ -37,7 +36,6 @@ from muad_contracts.webchat import (
     WebchatUploadRegistration,
 )
 from muad_contracts.webchat_events import WebchatTaskResultRegistration
-from muad_contracts.workspace_recovery import RecoveryAction
 
 from ..application.channel_notification_queries import (
     ChannelNotificationQueryService,
@@ -54,9 +52,7 @@ from ..application.ports import PlatformSettingsClient
 from ..application.run_service import stream_scope_gate
 from ..application.webchat_artifacts import resolve_webchat_artifact
 from ..application.webchat_history import HistoryScope, WebchatHistoryService
-from ..application.workspace_actions import run_action
 from ..infrastructure.models.runtime import ChannelUpload
-from ..infrastructure.workspace_recovery import WorkspaceOwner
 from .deps import PlatformSettingsClientDep, RunServiceDep, SessionDep, TenantDep
 
 router = APIRouter(
@@ -337,27 +333,6 @@ async def get_conversation_scope(
         tenant_id=tenant_id, user_id=user_id, conversation_id=conversation_id
     )
     return ok(request.app.state.message_catalog, scope.model_dump(mode="json"))
-
-
-@router.post("/conversations/{conversation_id}/workspace")
-async def workspace_action(
-    conversation_id: uuid.UUID,
-    payload: RecoveryAction,
-    request: Request,
-    tenant_id: TenantDep,
-    session: SessionDep,
-    user_id: UserId,
-) -> ApiResponse[dict[str, Any]]:
-    async with session.begin():
-        scope = await WebchatHistoryService(session).resolve_conversation_scope(
-            tenant_id=tenant_id, user_id=user_id, conversation_id=conversation_id
-        )
-    owner = WorkspaceOwner(tenant_id, user_id, scope.agent_id)
-    try:
-        result = await run_action(session, owner, conversation_id, payload)
-    except (WorkspaceUnavailable, OSError) as exc:
-        raise AppError(ErrorCode.WORKSPACE_UNAVAILABLE) from exc
-    return ok(request.app.state.message_catalog, result)
 
 
 @router.get("/conversations/{conversation_id}/messages")
