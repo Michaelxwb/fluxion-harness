@@ -21,7 +21,8 @@ const reasonKeys: Record<NonNullable<UsageReport['reason']>, string> = {
 interface Props { conversation: string; startOpen: boolean; onReturn: () => void }
 
 export function WorkspaceRecovery({ conversation, startOpen, onReturn }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const numberFormat = new Intl.NumberFormat(i18n.resolvedLanguage);
   const [open, setOpen] = useState(startOpen);
   const [directory, setDirectory] = useState('.');
   const [page, setPage] = useState(1);
@@ -112,7 +113,7 @@ export function WorkspaceRecovery({ conversation, startOpen, onReturn }: Props) 
             ? <Button theme="borderless" disabled={busy} onClick={() => navigate(file.path)}>{file.path}</Button>
             : <label><input type="checkbox" checked={selection.includes(file.path)} disabled={busy}
                 onChange={e => setSelection(e.target.checked ? [...selection, file.path] : selection.filter(p => p !== file.path))} /> {file.path}</label>}
-          {' · '}{file.size.toLocaleString()} B{' · '}<DateTimeText value={file.modified_ns / 1e6} />
+          {' · '}{numberFormat.format(file.size)} B{' · '}<DateTimeText value={file.modified_ns / 1e6} />
         </li>)}</ul>
         {listing && listing.total > listing.page_size && <>
           <Button disabled={busy || page === 1} onClick={() => setPage(page - 1)}>{t('chat.space.prev')}</Button>
