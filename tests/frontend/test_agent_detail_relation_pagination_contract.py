@@ -74,6 +74,24 @@ def test_channels_tab_is_paged_and_keeps_channel_form() -> None:
     assert "agent.relation.noChannels" in tab
 
 
+def test_relation_tables_use_field_specific_column_widths() -> None:
+    """四个关系表格按字段分配列宽，不再全部落回默认 176。"""
+    tab = _source("relation/AgentRelationTabs.tsx")
+    for table in ("AgentSkillItem", "AgentMcpItem", "AgentGrantItem", "AgentChannelItem"):
+        assert f"<DataTable<{table}" in tab
+    assert tab.count("columnGrowth=") == 4
+    for fragment in (
+        "width: 220",
+        "width: 110",
+        "width: 180",
+        "width: 170",
+        "width: 130",
+        "actionColumn(90)",
+        "actionColumn(120)",
+    ):
+        assert fragment in tab
+
+
 def test_sheet_unmounts_on_close_so_pages_reset() -> None:
     """[S-01] 关闭重开：抽屉按 agentId 条件挂载，分页状态随卸载重置回第 1 页。"""
     page = _source("AgentPage.tsx")

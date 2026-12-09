@@ -110,17 +110,23 @@ export function AgentSkillsTab(props: AgentRelationTabProps) {
           <DataTable<AgentSkillItem>
             rowKey="skill_id"
             size="small"
+            columnGrowth={{ name: 0.5, key: 0.5 }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
             empty={<EmptyState title={t('common.empty')} />}
             columns={[
-              { title: t('agent.relation.name'), dataIndex: 'name' },
-              { title: t('agent.relation.key'), dataIndex: 'key' },
-              { title: t('agent.relation.version'), dataIndex: 'current_artifact_version' },
+              { title: t('agent.relation.name'), dataIndex: 'name', width: 220 },
+              { title: t('agent.relation.key'), dataIndex: 'key', width: 220 },
+              {
+                title: t('agent.relation.version'),
+                dataIndex: 'current_artifact_version',
+                width: 110
+              },
               {
                 title: t('agent.relation.enabled'),
                 dataIndex: 'enabled',
+                width: 100,
                 render: (value: boolean) => (
                   <Tag color={value ? 'green' : 'grey'}>
                     {t(`common.status.${value ? 'enabled' : 'disabled'}`)}
@@ -128,7 +134,7 @@ export function AgentSkillsTab(props: AgentRelationTabProps) {
                 )
               },
               {
-                ...actionColumn(),
+                ...actionColumn(90),
                 title: t('agent.columns.actions'),
                 render: (_: unknown, record: AgentSkillItem) => (
                   <ConfirmAction
@@ -210,17 +216,19 @@ export function AgentMcpTab(props: AgentRelationTabProps) {
           <DataTable<AgentMcpItem>
             rowKey="mcp_server_id"
             size="small"
+            columnGrowth={{ name: 0.5, key: 0.5 }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
             empty={<EmptyState title={t('common.empty')} />}
             columns={[
-              { title: t('agent.relation.name'), dataIndex: 'name' },
-              { title: t('agent.relation.key'), dataIndex: 'key' },
-              { title: t('agent.relation.toolCount'), dataIndex: 'tool_count' },
+              { title: t('agent.relation.name'), dataIndex: 'name', width: 220 },
+              { title: t('agent.relation.key'), dataIndex: 'key', width: 220 },
+              { title: t('agent.relation.toolCount'), dataIndex: 'tool_count', width: 80 },
               {
                 title: t('agent.relation.enabled'),
                 dataIndex: 'enabled',
+                width: 100,
                 render: (value: boolean) => (
                   <Tag color={value ? 'green' : 'grey'}>
                     {t(`common.status.${value ? 'enabled' : 'disabled'}`)}
@@ -228,7 +236,7 @@ export function AgentMcpTab(props: AgentRelationTabProps) {
                 )
               },
               {
-                ...actionColumn(),
+                ...actionColumn(90),
                 title: t('agent.columns.actions'),
                 render: (_: unknown, record: AgentMcpItem) => (
                   <ConfirmAction
@@ -314,20 +322,22 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
           <DataTable<AgentGrantItem>
             rowKey="user_id"
             size="small"
+            columnGrowth={{ user_code: 0.4, display_name: 0.6 }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
             empty={<EmptyState title={t('common.empty')} />}
             columns={[
-              { title: t('agent.relation.userCode'), dataIndex: 'user_code' },
-              { title: t('agent.relation.displayName'), dataIndex: 'display_name' },
+              { title: t('agent.relation.userCode'), dataIndex: 'user_code', width: 180 },
+              { title: t('agent.relation.displayName'), dataIndex: 'display_name', width: 220 },
               {
                 title: t('agent.relation.grantedAt'),
                 dataIndex: 'granted_at',
+                width: 170,
                 render: (value: string) => <DateTimeText value={value} />
               },
               {
-                ...actionColumn(),
+                ...actionColumn(90),
                 title: t('agent.columns.actions'),
                 render: (_: unknown, record: AgentGrantItem) =>
                   isAdmin ? (
@@ -434,6 +444,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
           <DataTable<AgentChannelItem>
             rowKey="channel_account_id"
             size="small"
+            columnGrowth={{ name: 0.3, bot_id: 0.4, channel_account_id: 0.3 }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
@@ -444,16 +455,18 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
               />
             }
             columns={[
-              { title: t('agent.relation.channelName'), dataIndex: 'name' },
-              { title: t('agent.relation.botId'), dataIndex: 'bot_id' },
+              { title: t('agent.relation.channelName'), dataIndex: 'name', width: 130 },
+              { title: t('agent.relation.botId'), dataIndex: 'bot_id', width: 180 },
               {
                 title: t('agent.relation.channel'),
                 dataIndex: 'channel',
+                width: 90,
                 render: (value: string) => channelLabelOf(value)
               },
               {
                 title: t('agent.relation.chatLink'),
                 dataIndex: 'channel_account_id',
+                width: 170,
                 render: (_: unknown, record: AgentChannelItem) =>
                   record.channel === 'WEBCHAT' ? (
                     <CopyableText
@@ -468,6 +481,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
               {
                 title: t('agent.relation.secretConfigured'),
                 dataIndex: 'secret_configured',
+                width: 70,
                 render: (value: boolean, record: AgentChannelItem) =>
                   record.channel === 'WEBCHAT' ? (
                     '-'
@@ -480,6 +494,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
               {
                 title: t('agent.relation.enabled'),
                 dataIndex: 'enabled',
+                width: 80,
                 render: (value: boolean) => (
                   <Tag color={value ? 'green' : 'grey'}>
                     {t(`common.status.${value ? 'enabled' : 'disabled'}`)}
@@ -487,7 +502,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
                 )
               },
               {
-                ...actionColumn(),
+                ...actionColumn(120),
                 title: t('agent.columns.actions'),
                 render: (_: unknown, record: AgentChannelItem) => (
                   <>
