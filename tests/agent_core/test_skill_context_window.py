@@ -82,3 +82,25 @@ def test_literal_search_finds_lines_and_binary_asset_has_no_preview(tmp_path: Pa
     index, _ = resource_index(root)
     binary = next(item for item in index if item["path"] == "assets/logo.png")
     assert "preview" not in binary and "headings" not in binary
+
+
+def test_line_page_stops_before_an_overlong_line_without_skipping(tmp_path: Path) -> None:
+    """放不进字节预算的行必须截断本页，不能让 C/D 被跳过或重复。"""
+    path = tmp_path / "long-line.txt"
+    path.write_bytes(b"A\n" + b"X" * 300_000 + b"\nC\nD\n")
+
+    page, next_offset, truncated, total = line_page(
+        path, offset_line=0, limit_lines=10, byte_limit=256
+    )
+    assert page == "A\n"
+    assert next_offset == 1
+    assert truncated is True
+    assert total == 4
+
+    page, next_offset, truncated, total = line_page(
+        path, offset_line=1, limit_lines=10, byte_limit=256
+    )
+    assert page == ""
+    assert next_offset == 1
+    assert truncated is True
+    assert total == 4

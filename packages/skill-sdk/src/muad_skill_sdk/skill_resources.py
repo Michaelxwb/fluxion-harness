@@ -115,20 +115,27 @@ def line_page(
     limit_lines: int,
     byte_limit: int = MAX_RESOURCE_BYTES,
 ) -> tuple[str, int, bool, int]:
-    """按行读取；返回 (content, next_offset_line, truncated, total_lines)。"""
+    """按行读取；返回 (content, next_offset_line, truncated, total_lines)。
+
+    单行放不进剩余字节预算时，本页到此为止；不跳过该行继续取后面的行。
+    `next_offset_line` 始终按**已消费（返回）的行数**推进，避免跨页丢失或重复。
+    """
     if offset_line < 0 or limit_lines < 1:
         raise ValueError("offset_line must be >= 0 and limit_lines must be positive")
     selected: list[str] = []
     total = 0
     bytes_used = 0
+    blocked = False
     with path.open("rb") as stream:
         for raw in stream:
             total += 1
             if total <= offset_line:
                 continue
-            if len(selected) >= limit_lines:
+            if len(selected) >= limit_lines or blocked:
                 continue
             if bytes_used + len(raw) > byte_limit:
+                # 当前行无法完整放入本页：截断本页，保留它在下一页的起点。
+                blocked = True
                 continue
             try:
                 line = raw.decode("utf-8")

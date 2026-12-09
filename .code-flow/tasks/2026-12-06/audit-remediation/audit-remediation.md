@@ -1183,3 +1183,63 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
   - task-019-regression PASS exit=0
 - 2026-12-09T06:13:20.920Z PASS commands=1/1 executed=1 deduped=0 elapsed=8738ms tests=231b6c357de6 head=3f2385487cdd dirty=1
   - task-019-regression PASS exit=0
+
+## TASK-020: Review P1（Skill 长行分页、调度 drain）
+
+- **Status**: done
+- **Depends**:
+- **Source**: 2026-12-09 review follow-up
+- **Scenarios**: S-11, S-08
+- **Spec-Refs**: artifact/harness-skill, worker/harness-worker
+- **Paths**: packages/skill-sdk/src/muad_skill_sdk/skill_resources.py, apps/agent-worker/src/muad_agent_worker/scheduler/service.py, tests/agent_core/test_skill_context_window.py, tests/agent_worker/test_scheduler.py, tests/agent_runtime/test_skill_tools.py, tests/agent_worker/test_agentic_skill_argv.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "review-p1-skill-pagination",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_skill_context_window.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_worker/test_agentic_skill_argv.py"],
+    "timeout": 600,
+    "parallel": false
+  },
+  {
+    "id": "review-p1-scheduler-drain",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_worker/test_scheduler.py"],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+修复 review P1：`line_page` 遇到放不进字节预算的行时直接跳过，但 `next_offset` 只按已返回行推进，导致丢行和跨页重复；改为遇到首个超限行即停止本页，`next_offset` 只按已消费行推进，后续页从该行继续，不跳过。调度 drain 的内层循环按 `run_due` 选中的行数判断进展，revision 缺失/非法 recurrence 的 `_process` 返回 None 时不推进 `next_fire_at`，会被同一 drain 反复选中；改为共享 exclude 集合 + 每轮实际处理数，保证无进展时退出本轮 drain，下个 poll 再记录一次，不形成热循环。补超长行和删除 revision/非法 recurrence 的回归。
+
+### Checklist
+
+- [x] 超长行不再静默跳过；`next_offset` 按已消费行推进，offset 0/1 不出现 C/D 丢失或重复。
+- [x] 调度 drain 使用共享 exclude，`run_due` 返回本轮新处理数；无进展 schedule 不会热循环。
+- [x] 回归测试通过。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09] 实现：line_page 遇到超限行截断本页；scheduler drain 共享 seen + 按本轮处理数退出；补超长行与 revision 缺失测试。
+- [2026-12-09T11:00:56.078Z] started tests=7881be6e6dc7
+
+### Verification
+
+- 尚未执行
+- 2026-12-09T11:11:07.955Z PASS commands=2/2 executed=2 deduped=0 elapsed=43684ms tests=dcbe68dc2c4d head=e91d564ea4c2 dirty=1 tests-changed
+  - review-p1-skill-pagination PASS exit=0
+  - review-p1-scheduler-drain PASS exit=0

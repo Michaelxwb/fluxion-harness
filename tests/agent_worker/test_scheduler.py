@@ -17,7 +17,12 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
-from muad_agent_worker.infrastructure.models.task import ScheduleFire, TaskExecution
+from muad_agent_worker.infrastructure.models.task import (
+    ScheduleFire,
+    TaskExecution,
+    TaskSchedule,
+    TaskScheduleRevision,
+)
 from muad_agent_worker.scheduler.service import TASK_DEADLINE_EXCEEDED, SchedulerLoop
 from muad_common import SharedSettings
 from muad_contracts import load_schedule_snapshot
@@ -84,6 +89,31 @@ async def test_due_backlog_drains_at_one_moment_with_one_settings_fetch(
         )
     assert statuses.count("EXECUTION_CREATED") == 1000
     assert "MISFIRE" not in statuses
+
+
+async def test_run_due_does_not_reclaim_non_advancing_schedule_in_same_drain(
+    tenant: TenantContext,
+) -> None:
+    """revision 缺失的 Schedule 在本轮 drain 只选中一次，不能靠重复选中热循环。"""
+    seeded = await seed(tenant, next_fire_at=SLOT)
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskScheduleRevision)
+            .where(TaskScheduleRevision.id == seeded.revision_id)
+            .values(is_deleted=True)
+        )
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+    seen: set[uuid.UUID] = set()
+
+    assert await loop.run_due(now=SLOT, seen=seen) == 1
+    assert await loop.run_due(now=SLOT, seen=seen) == 0
+
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskSchedule)
+            .where(TaskSchedule.id == seeded.schedule_id)
+            .values(is_deleted=True)
+        )
 
 
 async def test_cron_advances_next_fire_at_on_the_schedule_timezone(
