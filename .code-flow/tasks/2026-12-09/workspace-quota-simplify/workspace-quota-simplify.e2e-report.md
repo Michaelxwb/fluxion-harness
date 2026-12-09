@@ -189,17 +189,25 @@
 
 **旁路观察**: 旧会话里一次 `clean` 在未执行任何 workspace 命令前就调用 ask_user；用户回答“先列出...”形成续跑时，`workspace_maintenance` 按消息判定未命中，execute 被配额拒绝，Run 以 `RUN_NO_PROGRESS` 失败。此时再回复 `清理工作区` 即可恢复（后续同类验证均通过）。这是“仅当前交互消息命中触发词才豁免”的既定口径，不是本次改动引入的回归。
 
-**定时/系统消息**: 本次未创建真实 AGENTIC 定时任务（dev 无现成任务，新建需 Draft+确认+等待触发）。代码路径上维护标记只在 Runtime executor 中由 `input_message_id` 非空的交互消息派生；Worker 的定时 Agentic 执行栈不经过该判定，也不能获得 `quota_exempt`。因此定时/系统消息不会进入维护模式，但这一条只做了代码路径核对，没有真实定时 Run 的 E2E。
+**定时/系统消息（真实定时 Run）**:
 
-**结论**: 交互触发/不触发 PASS；定时/系统消息部分为代码路径核对（未跑真实定时任务）。
+- 通过聊天让 Agent 调用 `draft_schedule` 生成真实 Draft `c5e50631-...`：`mode=AGENTIC`、`payload.kind=AGENT_TURN`、`prompt` 恰为 `清理工作区`、`delivery.intent=NONE`、`ONCE 2026-12-09T23:37:00+08:00`。
+- 用户回复「确认」（Run `2a5b4843-...`），Draft 变为 `CONFIRMED`，创建 Schedule `16d0be91-...`（ACTIVE）。
+- 触发前把 DB 准入记录置为超额 `524288001` 并保持到触发：
+  - Fire `43b4bc98-...`（15:37:07 UTC）→ Task Execution `ede76654-...`，15:37:18 完成。
+  - 实际结果：`定时任务已触发，但本次「清理工作区」我没有执行任何删除操作，任务被阻塞……当前没有工作区清理能力……任务状态已记为 blocked`。
+  - 该执行没有 workspace shell `execute` 调用，没有删除、没有进入维护模式，也没有获得 `quota_exempt`；DB 准入记录保持 `524288001 / 3`（没有任何维护命令刷新它）。
+- 任务中心显示该条目：`创建一个一次性定时任务，到时执行清理工作区` / `智能体` / `已结束` / `2026-12-09 23:37:00` / `已创建执行` / `已完成`（截图 `webchat-b03-scheduled.png`）。
+
+**结论**: PASS（B-03 交互与真实定时 Run）。定时/系统消息即使正文与触发词完全相同，也不会进入维护模式。
 
 ## 未执行
 
-- **B-03 定时/系统消息的真实定时 Run**: 未创建真实 AGENTIC 定时任务；该条只做了代码路径核对（见 B-03）。其余场景均已执行。
+- 无；`scenarios.md` 中的场景均已执行（含 B-03 的真实定时 Run）。
 
 ## 证据
 
-- WebChat 截图: `.data/e2e/workspace-quota-simplify/chat-cleanup.png`、`webchat-e02-cancelled.png`、`webchat-e03-settings-invalid.png`
+- WebChat 截图: `.data/e2e/workspace-quota-simplify/chat-cleanup.png`、`webchat-e02-cancelled.png`、`webchat-e03-settings-invalid.png`、`webchat-b03-scheduled.png`
 - 企微截图: `.data/e2e/workspace-quota-simplify/wecom-quota.png`、`wecom-list.png`、`wecom-cleanup.png`
 - 真实工作区: 上述路径
 - S-05 网络头: 页面中文时 `x-locale: en-US`，`msg: Success`（revision 27）
