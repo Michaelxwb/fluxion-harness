@@ -874,6 +874,8 @@
   "agent.relation.add": "Add",
   "agent.relation.pickPlaceholder": "Select…",
   "agent.relation.optionsFailed": "Failed to load options",
+  "agent.relation.moreHint": "{{total}} total, type to narrow down",
+  "agent.relation.noOptions": "No matching results",
   "agent.relation.secretConfigured": "Secret",
   "agent.relation.editChannel": "Edit",
   "agent.relation.name": "Name",

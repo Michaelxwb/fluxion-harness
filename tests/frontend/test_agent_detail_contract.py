@@ -35,7 +35,7 @@ def test_recent_activity_readonly_with_empty_state() -> None:
 
 def test_relation_tabs_single_relation_and_no_switch() -> None:
     """[S-08][S-11][RULE-rel/auth 引用] 绑定选择器 + 行内解除；无绑定级启停开关。"""
-    source = _source("AgentDetailSideSheet.tsx")
+    source = _source("AgentDetailSideSheet.tsx") + _source("relation/AgentRelationTabs.tsx")
     for testid in ("bind-skill-select", "bind-mcp-select", "grant-user-select"):
         assert f'testId="{testid}"' in source
     for action in ("bindSkill", "unbindSkill", "bindMcp", "unbindMcp", "grantAgentUser", "revokeAgentUser"):
@@ -46,7 +46,7 @@ def test_relation_tabs_single_relation_and_no_switch() -> None:
 
 
 def test_e10_binding_failure_keeps_tab() -> None:
-    """[E-10] 绑定失败：RelationPicker catch 保持 Tab，Toast 由 ApiClient。"""
-    source = _source("AgentDetailSideSheet.tsx")
+    """[E-10] 绑定失败：RemoteRelationPicker catch 保持 Tab，Toast 由 ApiClient。"""
+    source = _source("relation/RemoteRelationPicker.tsx")
     picker = source.split("const add = async")[1].split("};")[0]
     assert "catch {" in picker

@@ -874,6 +874,8 @@
   "agent.relation.add": "添加",
   "agent.relation.pickPlaceholder": "选择…",
   "agent.relation.optionsFailed": "候选加载失败",
+  "agent.relation.moreHint": "共 {{total}} 个，输入关键字缩小范围",
+  "agent.relation.noOptions": "无匹配结果",
   "agent.relation.secretConfigured": "密钥",
   "agent.relation.editChannel": "编辑",
   "agent.relation.name": "名称",

@@ -47,8 +47,9 @@ def test_copy_icons_preserve_value_accessibility_and_errors() -> None:
 
 def test_relation_controls_and_run_refresh_remain_in_details() -> None:
     agent = (SRC / "modules/agent-management/AgentDetailSideSheet.tsx").read_text()
+    relation_tabs = (SRC / "modules/agent-management/relation/AgentRelationTabs.tsx").read_text()
     for control in ("bind-skill-select", "bind-mcp-select", "grant-user-select"):
-        assert control in agent
+        assert control in agent or control in relation_tabs
     platform = (SRC / "modules/project-platform/PlatformCredentialTab.tsx").read_text()
     assert "shared" in platform.lower()
     run = (SRC / "modules/run-observability/RunDetailSideSheet.tsx").read_text()

@@ -61,7 +61,7 @@
   - available-relations-api PASS exit=0
 ## TASK-002: Skill Tab 纵向切片（共享分页与远程下拉）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: agent-detail-relation-pagination.frontend.design.md#3.3-组件设计、#3.4-组件接口契约、#3.9-视觉基准与验证切片
 - **Scenarios**: S-01, S-03, S-04, E-01, B-01, B-03
@@ -96,11 +96,11 @@
 
 ### Checklist
 
-- [ ] Skill Tab 默认 15 条，翻页/切换页大小按需请求，footer 区间正确。
-- [ ] Skill 未绑定下拉默认 15、可搜索、已绑定/SYSTEM Skill 不出现；绑定后立即移除。
-- [ ] 空态、错误态、绑定/解除后的当前页刷新和空页收敛正确。
-- [ ] MCP/用户/IM 三个 Tab 仍能正常工作（暂保持原实现）。
-- [ ] `npm run typecheck` 通过；契约测试覆盖默认 15、`PaginationFooter`、`RemoteRelationPicker`、无 `loadAllRelationItems(listAgentSkills)`。
+- [x] Skill Tab 默认 15 条，翻页/切换页大小按需请求，footer 区间正确。
+- [x] Skill 未绑定下拉默认 15、可搜索、已绑定/SYSTEM Skill 不出现；绑定后立即移除。
+- [x] 空态、错误态、绑定/解除后的当前页刷新和空页收敛正确。
+- [x] MCP/用户/IM 三个 Tab 仍能正常工作（暂保持原实现）。
+- [x] `npm run typecheck` 通过；契约测试覆盖默认 15、`PaginationFooter`、`RemoteRelationPicker`、无 `loadAllRelationItems(listAgentSkills)`。
 
 ### Spec Delta
 
@@ -111,11 +111,14 @@
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T08:00:01.638Z] started tests=c4f22e738de2
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T08:00:25.166Z PASS commands=2/2 executed=2 deduped=0 elapsed=8407ms tests=c4f22e738de2 head=2508874ae282 dirty=1
+  - skill-tab-slice PASS exit=0
+  - frontend-typecheck PASS exit=0
 ## TASK-003: MCP 与用户授权 Tab
 
 - **Status**: draft

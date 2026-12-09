@@ -20,26 +20,23 @@ import {
 } from '../user-identity/services/users';
 
 import { ChannelFormModal } from './ChannelFormModal';
+import { AgentSkillsTab } from './relation/AgentRelationTabs';
 import {
   bindMcp,
-  bindSkill,
   getAgent,
   grantAgentUser,
   listAgentChannels,
   listAgentMcps,
-  listAgentSkills,
   listAgentUsers,
   listAudits,
   loadAllRelationItems,
   removeAgentChannel,
   revokeAgentUser,
   unbindMcp,
-  unbindSkill,
   type AgentChannelItem,
   type AgentDetail,
   type AgentGrantItem,
   type AgentMcpItem,
-  type AgentSkillItem,
   type AuditItem
 } from './services/agents';
 
@@ -223,7 +220,6 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
   const [detail, setDetail] = useState<AgentDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [skills, setSkills] = useState<AgentSkillItem[]>([]);
   const [mcps, setMcps] = useState<AgentMcpItem[]>([]);
   const [grants, setGrants] = useState<AgentGrantItem[]>([]);
   const [channels, setChannels] = useState<AgentChannelItem[]>([]);
@@ -247,22 +243,20 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
       setLoading(false);
       return;
     }
-    const [skillResult, mcpResult, grantResult, channelResult, platformResult] =
+    const [mcpResult, grantResult, channelResult, platformResult] =
       await Promise.allSettled([
-        loadAllRelationItems((params) => listAgentSkills(props.agentId, params)),
         loadAllRelationItems((params) => listAgentMcps(props.agentId, params)),
         loadAllRelationItems((params) => listAgentUsers(props.agentId, params)),
         listAgentChannels(props.agentId, { page: 1, page_size: 100 }),
         listExternalPlatforms()
       ]);
-    setSkills(skillResult.status === 'fulfilled' ? skillResult.value : []);
     setMcps(mcpResult.status === 'fulfilled' ? mcpResult.value : []);
     setGrants(grantResult.status === 'fulfilled' ? grantResult.value : []);
     setChannels(channelResult.status === 'fulfilled' ? channelResult.value.items : []);
     // 平台列表缺失不应影响其它关系数据：失败时退化为「只有内置三通道」。
     setExternalPlatforms(platformResult.status === 'fulfilled' ? platformResult.value : []);
     setRelationFailed(
-      [skillResult, mcpResult, grantResult, channelResult].some(
+      [mcpResult, grantResult, channelResult].some(
         (result) => result.status === 'rejected'
       )
     );
@@ -274,6 +268,16 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
     setPickerToken((token) => token + 1);
     props.onMutated?.();
   };
+
+  // Skill Tab 自行分页/绑定；变更后只刷新详情计数与父级列表，不重拉其它关系全量。
+  const handleRelationChanged = useCallback(async (): Promise<void> => {
+    try {
+      setDetail(await getAgent(props.agentId));
+    } catch {
+      // 详情计数刷新失败不阻断关系 Tab；Toast 由 ApiClient 展示。
+    }
+    props.onMutated?.();
+  }, [props.agentId, props.onMutated]);
 
   useEffect(() => {
     void reload();
@@ -354,62 +358,11 @@ export function AgentDetailSideSheet(props: AgentDetailSideSheetProps) {
         </Tabs.TabPane>
         <Tabs.TabPane itemKey="skills" tab={t('agent.detail.tabs.skills')}>
           <div className="detail-section-title">{t('agent.detail.tabs.skills')}</div>
-          {relationFailed ? <ErrorState onRetry={() => void reload()} /> : null}
-          <RelationPicker
-            testId="bind-skill-select"
-            refreshToken={pickerToken}
-            excludedValues={skills.map((skill) => skill.skill_id)}
-            disabled={loading || relationFailed}
-            onLoad={async () => {
-              const { listSkills } = await import('../skill-management/services/skills');
-              const items = await loadAllRelationItems(listSkills);
-              // 系统 Skill 全局生效，不需要（也不允许）绑定。
-              return items
-                .filter((s) => s.source !== 'SYSTEM')
-                .map((s) => ({ value: s.id, label: `${s.name}（${s.key}）` }));
-            }}
-            onSelect={async (value) => {
-              await bindSkill(props.agentId, value);
-              await mutate();
-            }}
+          <AgentSkillsTab
+            agentId={props.agentId}
+            active={activeTab === 'skills'}
+            onChanged={handleRelationChanged}
           />
-          {skills.length === 0 ? (
-            <EmptyState title={t('common.empty')} />
-          ) : (
-            <DataTable<AgentSkillItem>
-              rowKey="skill_id"
-              size="small"
-              pagination={false}
-              dataSource={skills}
-              columns={[
-                { title: t('agent.relation.name'), dataIndex: 'name' },
-                { title: t('agent.relation.key'), dataIndex: 'key' },
-                { title: t('agent.relation.version'), dataIndex: 'current_artifact_version' },
-                {
-                  title: t('agent.relation.enabled'),
-                  dataIndex: 'enabled',
-                  render: (v: boolean) => (
-                    <Tag color={v ? 'green' : 'grey'}>{t(`common.status.${v ? 'enabled' : 'disabled'}`)}</Tag>
-                  )
-                },
-                {
-                  ...actionColumn(),
-                  title: t('agent.columns.actions'),
-                  render: (_: unknown, record: AgentSkillItem) => (
-                    <ConfirmAction
-                      title={t('agent.relation.confirmUnbind')}
-                      onConfirm={async () => {
-                        await unbindSkill(props.agentId, record.skill_id);
-                        await mutate();
-                      }}
-                    >
-                      {t('agent.relation.unbind')}
-                    </ConfirmAction>
-                  )
-                }
-              ]}
-            />
-          )}
         </Tabs.TabPane>
         <Tabs.TabPane itemKey="mcp" tab={t('agent.detail.tabs.mcp')}>
           <div className="detail-section-title">{t('agent.detail.tabs.mcp')}</div>

@@ -172,6 +172,23 @@ export async function listAgentSkills(
   return unwrap(await api.get<ApiResponse<Page<AgentSkillItem>>>(`/agents/${id}/skills`, { params }));
 }
 
+export interface AgentAvailableSkillItem {
+  skill_id: string;
+  key: string;
+  name: string;
+}
+
+export async function listAvailableAgentSkills(
+  id: string,
+  params: { keyword?: string; page: number; page_size: number }
+): Promise<Page<AgentAvailableSkillItem>> {
+  return unwrap(
+    await api.get<ApiResponse<Page<AgentAvailableSkillItem>>>(`/agents/${id}/available-skills`, {
+      params
+    })
+  );
+}
+
 export async function bindSkill(agentId: string, skillId: string, sortOrder = 0): Promise<void> {
   await api.post(`/agents/${agentId}/skills/${skillId}`, { sort_order: sortOrder });
 }
