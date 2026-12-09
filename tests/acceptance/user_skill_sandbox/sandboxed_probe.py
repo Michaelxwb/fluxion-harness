@@ -17,6 +17,7 @@ import resource
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -27,13 +28,14 @@ for candidate in sorted((REPO_ROOT / "packages").glob("*/src")) + sorted((REPO_R
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
-from muad_agent_core.sandbox import build_sandbox_runner  # noqa: E402
+from muad_agent_core.sandbox import SandboxLimits, build_sandbox_runner  # noqa: E402
 from muad_agent_core.skill import (  # noqa: E402
     OutputLimits,
     SandboxedSkillExecutor,
     SkillExecutionEvent,
     SkillExecutionRequest,
     SkillExecutionResult,
+    SkillExecutionStatus,
 )
 
 SCRIPT_MAIN = """\
@@ -128,6 +130,7 @@ def _result_payload(result: SkillExecutionResult) -> dict[str, Any]:
         "result": dict(result.result) if result.result else None,
         "exit_code": result.exit_code,
         "duration_ms": result.duration_ms,
+        "execution_started": result.execution_started,
         "outputs": [
             {
                 "relative_path": item.relative_path,
@@ -528,6 +531,76 @@ async def scenario_s14() -> dict[str, Any]:
     }
 
 
+async def scenario_tmpfs_limit() -> dict[str, Any]:
+    """S-13：16 MiB bwrap tmpfs 在真实容器内写 17 MiB 必须失败。"""
+    base = Path(tempfile.mkdtemp(prefix="fx-tmpfs-"))
+    main = """\
+import sys
+try:
+    with open('/tmp/flood.bin', 'wb') as handle:
+        handle.write(b'x' * (17 * 1024 * 1024))
+except OSError as exc:
+    print(f'{type(exc).__name__}: {exc}', file=sys.stderr)
+    raise
+"""
+    root = _package(base, main=main)
+    executor = SandboxedSkillExecutor(
+        runner=_runner(),
+        sandbox_limits=SandboxLimits(tmpfs_bytes=16 * 1024 * 1024),
+    )
+    result = await executor.execute(_request(root, base / "workspace", "tmpfs-exec"))
+    return {
+        "ok": result.status is SkillExecutionStatus.FAILED
+        and "No space left" in result.stderr,
+        "result": _result_payload(result),
+        "tmpfs_bytes": 16 * 1024 * 1024,
+    }
+
+
+def _hold_threads(count: int) -> tuple[threading.Event, list[threading.Thread]]:
+    stop = threading.Event()
+    threads = [threading.Thread(target=stop.wait, daemon=True) for _ in range(count)]
+    for thread in threads:
+        thread.start()
+    return stop, threads
+
+
+async def _run_thread_case(
+    root: Path, base: Path, *, limit: int
+) -> dict[str, Any]:
+    stop, threads = _hold_threads(1022)
+    try:
+        executor = SandboxedSkillExecutor(
+            runner=_runner(),
+            sandbox_limits=SandboxLimits(max_processes=limit),
+        )
+        result = await executor.execute(
+            _request(root, base / f"ws-{limit}", f"thread-{limit}")
+        )
+        return _result_payload(result)
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=5)
+
+
+async def scenario_thread_baseline() -> dict[str, Any]:
+    """S-15/S-19：1,022 UID 线程下，4096 可启动；1024 是确认未启动的失败。"""
+    base = Path(tempfile.mkdtemp(prefix="fx-threads-"))
+    root = _package(base, main="print('thread-baseline-ok')\n")
+    ok = await _run_thread_case(root, base, limit=4096)
+    old = await _run_thread_case(root, base, limit=1024)
+    return {
+        "ok": ok["status"] == "SUCCEEDED"
+        and old["status"] == "FAILED"
+        and old.get("execution_started") is False
+        and old.get("output_notice") == "SANDBOX_START_FAILED",
+        "limit_4096": ok,
+        "limit_1024": old,
+        "held_threads": 1022,
+    }
+
+
 SCENARIOS = {
     "s03": scenario_s03,
     "s10": scenario_s10,
@@ -538,6 +611,8 @@ SCENARIOS = {
     "e01": scenario_e01,
     "e03": scenario_e03,
     "cache": scenario_cache,
+    "tmpfs_limit": scenario_tmpfs_limit,
+    "thread_baseline": scenario_thread_baseline,
 }
 
 
