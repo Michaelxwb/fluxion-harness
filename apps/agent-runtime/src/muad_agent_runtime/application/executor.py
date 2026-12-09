@@ -2812,7 +2812,13 @@ async def default_executor_factory(
 ) -> RunExecutor:
     from .workspace_conversation import parse_recovery
 
-    action = parse_recovery(request.input_text) if request.input_message_id and not request.checkpoint else None
+    # A newly claimed run already carries a checkpoint, including inherited failure facts.
+    first_execution = (
+        request.execution_identity.epoch == 1
+        if request.execution_identity is not None
+        else request.checkpoint is None
+    )
+    action = parse_recovery(request.input_text) if first_execution and request.input_message_id else None
     if action is not None and request.run_context is not None:
         return WorkspaceRecoveryExecutor(request, action)
     inputs = _ExecutorInputs(
