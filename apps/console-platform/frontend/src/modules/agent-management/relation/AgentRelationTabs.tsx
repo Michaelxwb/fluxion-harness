@@ -90,7 +90,7 @@ export function AgentSkillsTab(props: AgentRelationTabProps) {
   };
 
   return (
-    <div className="agent-relation-table">
+    <>
       <RemoteRelationPicker
         testId="bind-skill-select"
         refreshToken={pickerToken}
@@ -110,14 +110,14 @@ export function AgentSkillsTab(props: AgentRelationTabProps) {
           <DataTable<AgentSkillItem>
             rowKey="skill_id"
             size="small"
-            columnGrowth={{ name: 0.5, key: 0.5 }}
+            scroll={{ y: 'calc(100vh - 380px)' }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
             empty={<EmptyState title={t('common.empty')} />}
             columns={[
-              { title: t('agent.relation.name'), dataIndex: 'name', width: 220 },
-              { title: t('agent.relation.key'), dataIndex: 'key', width: 220 },
+              { title: t('agent.relation.name'), dataIndex: 'name', width: 286 },
+              { title: t('agent.relation.key'), dataIndex: 'key', width: 286 },
               {
                 title: t('agent.relation.version'),
                 dataIndex: 'current_artifact_version',
@@ -159,7 +159,7 @@ export function AgentSkillsTab(props: AgentRelationTabProps) {
           />
         </>
       )}
-    </div>
+    </>
   );
 }
 
@@ -196,7 +196,7 @@ export function AgentMcpTab(props: AgentRelationTabProps) {
   };
 
   return (
-    <div className="agent-relation-table">
+    <>
       <RemoteRelationPicker
         testId="bind-mcp-select"
         refreshToken={pickerToken}
@@ -216,14 +216,14 @@ export function AgentMcpTab(props: AgentRelationTabProps) {
           <DataTable<AgentMcpItem>
             rowKey="mcp_server_id"
             size="small"
-            columnGrowth={{ name: 0.5, key: 0.5 }}
+            scroll={{ y: 'calc(100vh - 380px)' }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
             empty={<EmptyState title={t('common.empty')} />}
             columns={[
-              { title: t('agent.relation.name'), dataIndex: 'name', width: 220 },
-              { title: t('agent.relation.key'), dataIndex: 'key', width: 220 },
+              { title: t('agent.relation.name'), dataIndex: 'name', width: 301 },
+              { title: t('agent.relation.key'), dataIndex: 'key', width: 301 },
               { title: t('agent.relation.toolCount'), dataIndex: 'tool_count', width: 80 },
               {
                 title: t('agent.relation.enabled'),
@@ -261,7 +261,7 @@ export function AgentMcpTab(props: AgentRelationTabProps) {
           />
         </>
       )}
-    </div>
+    </>
   );
 }
 
@@ -300,7 +300,7 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
   };
 
   return (
-    <div className="agent-relation-table">
+    <>
       {isAdmin ? (
         <RemoteRelationPicker
           testId="grant-user-select"
@@ -322,14 +322,14 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
           <DataTable<AgentGrantItem>
             rowKey="user_id"
             size="small"
-            columnGrowth={{ user_code: 0.4, display_name: 0.6 }}
+            scroll={{ y: 'calc(100vh - 380px)' }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
             empty={<EmptyState title={t('common.empty')} />}
             columns={[
-              { title: t('agent.relation.userCode'), dataIndex: 'user_code', width: 180 },
-              { title: t('agent.relation.displayName'), dataIndex: 'display_name', width: 220 },
+              { title: t('agent.relation.userCode'), dataIndex: 'user_code', width: 255 },
+              { title: t('agent.relation.displayName'), dataIndex: 'display_name', width: 337 },
               {
                 title: t('agent.relation.grantedAt'),
                 dataIndex: 'granted_at',
@@ -363,7 +363,7 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
           />
         </>
       )}
-    </div>
+    </>
   );
 }
 
@@ -425,7 +425,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
     }));
 
   return (
-    <div className="agent-relation-table">
+    <>
       <Button
         theme="solid"
         data-testid="create-channel"
@@ -444,7 +444,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
           <DataTable<AgentChannelItem>
             rowKey="channel_account_id"
             size="small"
-            columnGrowth={{ name: 0.3, bot_id: 0.4, channel_account_id: 0.3 }}
+            scroll={{ y: 'calc(100vh - 380px)' }}
             loading={relation.loading}
             pagination={false}
             dataSource={relation.items}
@@ -455,8 +455,8 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
               />
             }
             columns={[
-              { title: t('agent.relation.channelName'), dataIndex: 'name', width: 130 },
-              { title: t('agent.relation.botId'), dataIndex: 'bot_id', width: 180 },
+              { title: t('agent.relation.channelName'), dataIndex: 'name', width: 140 },
+              { title: t('agent.relation.botId'), dataIndex: 'bot_id', width: 190 },
               {
                 title: t('agent.relation.channel'),
                 dataIndex: 'channel',
@@ -466,7 +466,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
               {
                 title: t('agent.relation.chatLink'),
                 dataIndex: 'channel_account_id',
-                width: 170,
+                width: 175,
                 render: (_: unknown, record: AgentChannelItem) =>
                   record.channel === 'WEBCHAT' ? (
                     <CopyableText
@@ -494,7 +494,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
               {
                 title: t('agent.relation.enabled'),
                 dataIndex: 'enabled',
-                width: 80,
+                width: 77,
                 render: (value: boolean) => (
                   <Tag color={value ? 'green' : 'grey'}>
                     {t(`common.status.${value ? 'enabled' : 'disabled'}`)}
@@ -553,6 +553,6 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
           void mutate();
         }}
       />
-    </div>
+    </>
   );
 }

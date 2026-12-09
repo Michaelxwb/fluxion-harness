@@ -25,21 +25,12 @@ export function DataTable<T extends object>(props: DataTableProps<T>) {
   const { t } = useTranslation();
   const container = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
-  const [scrollbar, setScrollbar] = useState(0);
   useEffect(() => {
     if (!container.current) return;
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
     observer.observe(container.current);
     return () => observer.disconnect();
   }, []);
-  // 表格 body 出现竖向滚动条时，列宽按 body 的可用宽度分配，避免多出 8px 横向滚动条；
-  // 再预留 4px，防止多列小数四舍五入后重新溢出。
-  useEffect(() => {
-    const body = container.current?.querySelector<HTMLElement>('.semi-table-body');
-    if (!body) return;
-    const next = Math.max(0, body.offsetWidth - body.clientWidth);
-    setScrollbar((current) => (current === next ? current : next));
-  });
   const columns = props.columns?.map((column) => {
     if (column.key !== 'actions' || !collapseActions || width === 0 || width >= Number(column.width ?? 160) + 200) return column;
     return {
@@ -57,5 +48,5 @@ export function DataTable<T extends object>(props: DataTableProps<T>) {
       }
     };
   });
-  return <div ref={container}><Table<T> {...tableProps} {...tableLayout(columns, props.scroll, Math.max(0, width - scrollbar - 4), columnGrowth)} /></div>;
+  return <div ref={container}><Table<T> {...tableProps} {...tableLayout(columns, props.scroll, width, columnGrowth)} /></div>;
 }

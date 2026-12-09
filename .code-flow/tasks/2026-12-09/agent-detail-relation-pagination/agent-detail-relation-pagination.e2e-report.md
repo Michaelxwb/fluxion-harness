@@ -35,7 +35,7 @@
 | B-02 并发绑定与刷新 | 通过 | 窗口 A 绑定后窗口 B 总数 246 且候选无该用户；重复绑定幂等，总数不增加 |
 | B-03 SYSTEM/软删/页大小边界 | 通过 | SYSTEM Skill、已绑定 Skill/MCP 均不出现；软删/解除对象可重新选择；15/16 条分页正确 |
 | B-04 10k/9k 查询计划 | 通过 | 临时表实测 1.66ms / 3.39ms / 0.17ms / 0.15ms，Sort 全部 Memory |
-| 视觉基准 1440×900 / 1280×800 | 通过（修复后） | 四 Tab footer 均可见；表格内部滚动；无页面横向溢出 |
+| 视觉基准 1440×900 / 1280×800 | 通过（修复后） | 四 Tab footer 均可见；Semi 原生滚动 + 固定表头；无横向滚动条 |
 
 ## 明细
 
@@ -149,22 +149,30 @@ IM 接入激活:
 
 首次检查发现四个关系 Tab 的 footer 在两种分辨率下都被表格推到抽屉可视区之外（1440×900 时 footer 底部 917/925，1280×800 时 925；表格没有内部滚动），不满足“footer 可见、表格可滚动”。
 
-修复：四个关系 Tab 外层增加 `.agent-relation-table`，共享样式把表格 body 限制为 `calc(100vh - 380px)` 并内部滚动（`src/styles/app.css`），不改变表格列、页大小和 footer 结构。
+最终实现：四个 `DataTable` 直接使用 Semi `scroll={{ y: 'calc(100vh - 380px)' }}`，由 Semi 渲染固定表头与原生滚动条；删除 `app.css` 的 `.agent-relation-table .semi-table-body` max-height/overflow/gutter，以及 `DataTable` 的全局滚动条测量。列宽按 872px 内容宽度精确分配，不再使用 `columnGrowth`。
 
 修复后实测：
 
-| 分辨率 | 四 Tab footer | 页面横向溢出 | 表格滚动 |
-|--------|----------------|----------------|----------|
-| 1440×900 | 底部 786（可见） | 无（docScrollW=1440） | body 520 / 内容 651 |
-| 1280×800 | 底部 686（可见） | 无（docScrollW=1280） | body 420 / 内容 651 |
+| 分辨率 | 固定表头 | 表格横向溢出 | footer |
+|--------|----------|----------------|--------|
+| 1920×1080 | 是（header top 228） | 0（body scrollWidth=clientWidth=880） | 可见 |
+| 1800×952 | 是（header top 228） | 0（body scrollWidth=clientWidth=872） | 可见 |
+| 1280×800 | 是（header top 228） | 0（body scrollWidth=clientWidth=872） | 可见 |
 
-截图：`visual-1440x900-final.png`、`visual-1280x800-final.png`。
+截图：`scroll-y-1920x1080-channels.png`、`scroll-y-1800x952-skill.png`、`scroll-y-1280x800-channels.png`。
 
 ### 后续列宽调整
 
-四个关系列表按字段重新分配列宽（`AgentRelationTabs.tsx`）：Skill/MCP 的名称与标识各 220 起步，用户标识 180 / 名称 220 / 授权时间 170，通道名称 130 / Bot ID 180 / 聊天地址 170；剩余宽度只分给主展示字段（`columnGrowth`），单操作列 90、用户授权操作列 110、通道双操作列 130。四个表格宽度与抽屉内容一致（872），字段不再全部落回默认 176。
+四个关系列表按字段精确分配列宽（`AgentRelationTabs.tsx`）：
 
-截图：`column-width-1440-skill.png`、`column-width-1440-mcp.png`、`column-width-1440-users.png`、`column-width-1440-channels.png`。`DataTable` 在竖向滚动条出现时按 body 可用宽度分配列宽，并预留 4px 处理小数四舍五入；关系表 body 使用 `scrollbar-gutter: stable` 固定滚动条槽，用户授权/IM 操作列加宽到 110/130，避免按钮内容把表格撑出 5–7px。1920×1080、1800×952、1440×900、1280×800 实测四 Tab `body scrollWidth == clientWidth`。截图：`no-hscroll-1920x1080-skill.png`、`no-hscroll-1440x900-skill.png`、`no-hscroll-1280x800-channels.png`、`fix2-users.png`、`fix2-channels.png`。
+- Skill：名称 286、标识 286、当前版本 110、启用状态 100、操作 90
+- MCP：名称 301、标识 301、工具数 80、启用状态 100、操作 90
+- 用户授权：用户标识 255、用户名称 337、授权时间 170、操作 110
+- IM 接入：通道名称 140、Bot ID 190、渠道 90、聊天地址 175、密钥 70、启用状态 77、操作 130
+
+四张表内容宽度合计 872，与 Semi 原生滚动布局一致；不再使用 `columnGrowth`，也不再依赖 `DataTable` 的滚动条测量或 CSS `scrollbar-gutter`。1920×1080、1800×952、1280×800 实测四 Tab `body scrollWidth == clientWidth`，表头固定。
+
+截图：`scroll-y-1920x1080-channels.png`、`scroll-y-1800x952-skill.png`、`scroll-y-1280x800-channels.png`。
 
 ## 说明
 

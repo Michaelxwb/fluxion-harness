@@ -39,13 +39,6 @@ def test_remote_table_is_controlled_by_page_props() -> None:
     assert "onPageChange={props.onPageChange}" in source
 
 
-def test_data_table_accounts_for_vertical_scrollbar_width() -> None:
-    """表格 body 出现竖向滚动条时，按 body 可用宽度分列，避免多出横向滚动条。"""
-    source = _source("DataTable.tsx")
-    assert "body.offsetWidth - body.clientWidth" in source
-    assert "Math.max(0, width - scrollbar - 4)" in source
-
-
 def test_form_modal_wraps_semi_modal_and_form_with_submit_state() -> None:
     source = _source("FormModal.tsx")
     assert "Modal" in source and "Form" in source

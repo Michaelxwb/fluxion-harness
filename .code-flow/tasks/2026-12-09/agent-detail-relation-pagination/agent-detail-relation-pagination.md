@@ -243,3 +243,70 @@
 - 2026-12-09T08:12:11.994Z PASS commands=2/2 executed=2 deduped=0 elapsed=14003ms tests=730837c0e064 head=bb236f2e7703 dirty=1
   - agent-relation-final PASS exit=0
   - frontend-build PASS exit=0
+
+## TASK-005: 关系 Tab 改用 Semi 原生滚动与固定表头
+
+- **Status**: done
+- **Depends**: TASK-004
+- **Source**: agent-detail-relation-pagination.frontend.design.md#3.3-组件设计、#3.9-视觉基准与验证切片；2026-12-09 review #8/#9
+- **Scenarios**: S-01, E-01, B-01
+- **Spec-Refs**: ui/harness-ui, frontend/harness-frontend
+- **Paths**: apps/console-platform/frontend/src/modules/agent-management/relation/AgentRelationTabs.tsx, apps/console-platform/frontend/src/components/common/DataTable.tsx, apps/console-platform/frontend/src/styles/app.css, tests/frontend/test_agent_detail_relation_pagination_contract.py, tests/frontend/test_common_components_contract.py, .code-flow/tasks/2026-12-09/agent-detail-relation-pagination/agent-detail-relation-pagination.e2e-report.md
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "scroll-y-contract",
+    "argv": ["uv", "run", "pytest", "-q", "tests/frontend/test_agent_detail_relation_pagination_contract.py", "tests/frontend/test_common_components_contract.py"],
+    "timeout": 300,
+    "parallel": false
+  },
+  {
+    "id": "frontend-typecheck",
+    "argv": ["npm", "--prefix", "apps/console-platform/frontend", "run", "typecheck"],
+    "timeout": 300,
+    "parallel": false
+  },
+  {
+    "id": "frontend-build",
+    "argv": ["npm", "--prefix", "apps/console-platform/frontend", "run", "build"],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+关系 Tab 当前用 CSS `max-height` 给 `.semi-table-body` 造竖向滚动，导致 `<thead>` 进入滚动容器、表头随内容滚走，并需要 `DataTable` 全局扣减滚动条宽度。改为四个 `DataTable` 直接传 Semi `scroll={{ y: 'calc(100vh - 380px)' }}`：恢复固定表头与原生滚动条布局，删除 `app.css` 的 `.agent-relation-table .semi-table-body` max-height/overflow/gutter，撤销 `DataTable` 的无依赖滚动条测量；保留四个 Tab 的字段列宽/操作列宽与 `scrollbar-gutter` 之外的现有视觉。
+
+### Checklist
+
+- [x] 四个关系 Tab 表头在 body 滚动时保持固定，footer 仍可见。
+- [x] 1920×1080、1800×952、1440×900、1280×800 下无横向滚动条（`body scrollWidth == clientWidth`）。
+- [x] `DataTable` 不再全局测量/扣减滚动条；关系表列宽保持字段化。
+- [x] 契约测试、typecheck、build 通过。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09T11:12:28.071Z] started tests=5faf38304236
+
+### Verification
+
+- 尚未执行
+- 2026-12-09T11:18:34.378Z PASS commands=3/3 executed=3 deduped=0 elapsed=19760ms tests=5faf38304236 head=172aecba576e dirty=1
+  - scroll-y-contract PASS exit=0
+  - frontend-typecheck PASS exit=0
+  - frontend-build PASS exit=0

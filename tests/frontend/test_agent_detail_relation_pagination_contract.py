@@ -75,22 +75,31 @@ def test_channels_tab_is_paged_and_keeps_channel_form() -> None:
 
 
 def test_relation_tables_use_field_specific_column_widths() -> None:
-    """四个关系表格按字段分配列宽，不再全部落回默认 176。"""
+    """四个关系表格按字段分配列宽，不再全部落回默认 176；使用 Semi 原生滚动。"""
     tab = _source("relation/AgentRelationTabs.tsx")
     for table in ("AgentSkillItem", "AgentMcpItem", "AgentGrantItem", "AgentChannelItem"):
         assert f"<DataTable<{table}" in tab
-    assert tab.count("columnGrowth=") == 4
+    assert "columnGrowth=" not in tab
+    assert tab.count("scroll={{ y: 'calc(100vh - 380px)' }}") == 4
+    assert "agent-relation-table" not in tab
     for fragment in (
-        "width: 220",
-        "width: 110",
-        "width: 180",
-        "width: 170",
-        "width: 130",
+        "width: 286",
+        "width: 301",
+        "width: 255",
+        "width: 337",
+        "width: 140",
+        "width: 190",
+        "width: 175",
+        "width: 77",
         "actionColumn(90)",
         "actionColumn(110)",
         "actionColumn(130)",
     ):
         assert fragment in tab
+    styles = (ROOT / "apps/console-platform/frontend/src/styles/app.css").read_text(
+        encoding="utf-8"
+    )
+    assert ".agent-relation-table" not in styles
 
 
 def test_sheet_unmounts_on_close_so_pages_reset() -> None:
