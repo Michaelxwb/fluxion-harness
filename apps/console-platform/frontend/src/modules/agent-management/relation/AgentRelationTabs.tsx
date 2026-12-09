@@ -1,29 +1,38 @@
-import { Tag } from '@douyinfe/semi-ui';
-import { useCallback, useState } from 'react';
+import { Button, Tag } from '@douyinfe/semi-ui';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useAuth } from '../../../auth/AuthContext';
 import { ConfirmAction } from '../../../components/common/ConfirmAction';
+import { CopyableText } from '../../../components/common/CopyableText';
 import { DataTable } from '../../../components/common/DataTable';
 import { DateTimeText } from '../../../components/common/DateTimeText';
 import { EmptyState } from '../../../components/common/EmptyState';
 import { ErrorState } from '../../../components/common/ErrorState';
 import { PaginationFooter } from '../../../components/common/PaginationFooter';
 import { actionColumn } from '../../../components/common/tableLayout';
-import type { Page } from '../../user-identity/services/users';
+import {
+  listExternalPlatforms,
+  type ExternalPlatformItem,
+  type Page
+} from '../../user-identity/services/users';
+import { ChannelFormModal } from '../ChannelFormModal';
 import {
   bindMcp,
   bindSkill,
   grantAgentUser,
+  listAgentChannels,
   listAgentMcps,
   listAgentSkills,
   listAgentUsers,
   listAvailableAgentMcps,
   listAvailableAgentSkills,
   listAvailableAgentUsers,
+  removeAgentChannel,
   revokeAgentUser,
   unbindMcp,
   unbindSkill,
+  type AgentChannelItem,
   type AgentGrantItem,
   type AgentMcpItem,
   type AgentSkillItem
@@ -344,6 +353,191 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
           />
         </>
       )}
+    </>
+  );
+}
+
+export function AgentChannelsTab(props: AgentRelationTabProps) {
+  const { t } = useTranslation();
+  const [formVisible, setFormVisible] = useState(false);
+  const [editing, setEditing] = useState<AgentChannelItem | null>(null);
+  // null = 尚未加载；失败时退化为内置通道，不阻断列表。
+  const [externalPlatforms, setExternalPlatforms] = useState<ExternalPlatformItem[] | null>(null);
+
+  const loadPage = useCallback(
+    (page: number, pageSize: number) =>
+      listAgentChannels(props.agentId, { page, page_size: pageSize }),
+    [props.agentId]
+  );
+  const relation = usePagedRelation<AgentChannelItem>(loadPage, { enabled: props.active });
+
+  useEffect(() => {
+    if (!props.active || externalPlatforms !== null) {
+      return;
+    }
+    let cancelled = false;
+    listExternalPlatforms()
+      .then((platforms) => {
+        if (!cancelled) {
+          setExternalPlatforms(platforms);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setExternalPlatforms([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [props.active, externalPlatforms]);
+
+  const mutate = async (): Promise<void> => {
+    await relation.reload();
+    props.onChanged?.();
+  };
+
+  // 通道展示名：本地通道走 i18n；外部平台优先用 Secret 配置的 display_name。
+  const channelLabelOf = (value: string): string => {
+    const match = externalPlatforms?.find((p) => p.channel === value);
+    const label = match?.display_name?.trim();
+    if (label) return label;
+    if (value === 'WEBCHAT') return t('agent.channel.channelWebchat');
+    if (value === 'MSSWWEB') return t('agent.channel.channelMsswweb');
+    if (value === 'WECOM') return t('agent.channel.channelWecom');
+    return value;
+  };
+  const externalChannelOptions = (externalPlatforms ?? [])
+    .filter((platform) => platform.channel)
+    .map((platform) => ({
+      channel: platform.channel,
+      label: platform.display_name || platform.channel
+    }));
+
+  return (
+    <>
+      <Button
+        theme="solid"
+        data-testid="create-channel"
+        style={{ marginBottom: 12 }}
+        onClick={() => {
+          setEditing(null);
+          setFormVisible(true);
+        }}
+      >
+        {t('agent.channel.create')}
+      </Button>
+      {relation.failed ? (
+        <ErrorState onRetry={() => void relation.reload()} />
+      ) : (
+        <>
+          <DataTable<AgentChannelItem>
+            rowKey="channel_account_id"
+            size="small"
+            loading={relation.loading}
+            pagination={false}
+            dataSource={relation.items}
+            empty={
+              <EmptyState
+                title={t('common.empty')}
+                description={t('agent.relation.noChannels')}
+              />
+            }
+            columns={[
+              { title: t('agent.relation.channelName'), dataIndex: 'name' },
+              { title: t('agent.relation.botId'), dataIndex: 'bot_id' },
+              {
+                title: t('agent.relation.channel'),
+                dataIndex: 'channel',
+                render: (value: string) => channelLabelOf(value)
+              },
+              {
+                title: t('agent.relation.chatLink'),
+                dataIndex: 'channel_account_id',
+                render: (_: unknown, record: AgentChannelItem) =>
+                  record.channel === 'WEBCHAT' ? (
+                    <CopyableText
+                      display={`/chat/${record.channel_account_id}`}
+                      full={`${window.location.origin}/chat/${record.channel_account_id}`}
+                      copyLabel={t('agent.channel.copyChatLink')}
+                    />
+                  ) : (
+                    '-'
+                  )
+              },
+              {
+                title: t('agent.relation.secretConfigured'),
+                dataIndex: 'secret_configured',
+                render: (value: boolean, record: AgentChannelItem) =>
+                  record.channel === 'WEBCHAT' ? (
+                    '-'
+                  ) : (
+                    <Tag color={value ? 'green' : 'grey'}>
+                      {t(value ? 'agent.channel.secretConfigured' : 'agent.channel.secretMissing')}
+                    </Tag>
+                  )
+              },
+              {
+                title: t('agent.relation.enabled'),
+                dataIndex: 'enabled',
+                render: (value: boolean) => (
+                  <Tag color={value ? 'green' : 'grey'}>
+                    {t(`common.status.${value ? 'enabled' : 'disabled'}`)}
+                  </Tag>
+                )
+              },
+              {
+                ...actionColumn(),
+                title: t('agent.columns.actions'),
+                render: (_: unknown, record: AgentChannelItem) => (
+                  <>
+                    <Button
+                      theme="borderless"
+                      onClick={() => {
+                        setEditing(record);
+                        setFormVisible(true);
+                      }}
+                    >
+                      {t('agent.relation.editChannel')}
+                    </Button>
+                    <ConfirmAction
+                      title={t('agent.relation.confirmRemoveChannel')}
+                      onConfirm={async () => {
+                        await removeAgentChannel(props.agentId, record.channel_account_id);
+                        await mutate();
+                      }}
+                    >
+                      {t('agent.relation.remove')}
+                    </ConfirmAction>
+                  </>
+                )
+              }
+            ]}
+          />
+          <PaginationFooter
+            page={relation.page}
+            pageSize={relation.pageSize}
+            total={relation.total}
+            onPageChange={relation.setPage}
+            onPageSizeChange={relation.setPageSize}
+          />
+        </>
+      )}
+      <ChannelFormModal
+        visible={formVisible}
+        agentId={props.agentId}
+        channel={editing}
+        externalChannels={externalChannelOptions}
+        onCancel={() => {
+          setFormVisible(false);
+          setEditing(null);
+        }}
+        onSaved={() => {
+          setFormVisible(false);
+          setEditing(null);
+          void mutate();
+        }}
+      />
     </>
   );
 }

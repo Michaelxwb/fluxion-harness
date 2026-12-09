@@ -63,19 +63,45 @@ def test_mcp_and_user_tabs_use_shared_pagination_and_available_endpoints() -> No
     assert "/agents/${id}/available-users" in services
 
 
+def test_channels_tab_is_paged_and_keeps_channel_form() -> None:
+    """[S-01][S-04][E-01][B-01] IM 接入 Tab 分页；创建/编辑仍走 ChannelFormModal。"""
+    tab = _source("relation/AgentRelationTabs.tsx")
+    assert "AgentChannelsTab" in tab
+    assert "listAgentChannels" in tab
+    assert "ChannelFormModal" in tab
+    assert "create-channel" in tab
+    assert "PaginationFooter" in tab
+    assert "agent.relation.noChannels" in tab
+
+
+def test_sheet_unmounts_on_close_so_pages_reset() -> None:
+    """[S-01] 关闭重开：抽屉按 agentId 条件挂载，分页状态随卸载重置回第 1 页。"""
+    page = _source("AgentPage.tsx")
+    assert "{detailId ? (" in page
+    assert "key={detailId}" in page
+
+
 def test_shell_no_longer_loads_all_relations() -> None:
-    """[B-01] Shell 不再全量加载 Skill/MCP/用户；三个 Tab 首次激活才取数。"""
+    """[B-01] Shell 不再全量加载四个关系；四个 Tab 首次激活才取数。"""
     shell = _source("AgentDetailSideSheet.tsx")
-    for component in ("<AgentSkillsTab", "<AgentMcpTab", "<AgentUsersTab"):
+    for component in (
+        "<AgentSkillsTab",
+        "<AgentMcpTab",
+        "<AgentUsersTab",
+        "<AgentChannelsTab"
+    ):
         assert component in shell
     for symbol in (
         "listAgentSkills",
         "listAgentMcps",
         "listAgentUsers",
+        "listAgentChannels",
         "loadAllRelationItems",
-        "excludedValues"
+        "excludedValues",
+        "ChannelFormModal"
     ):
         assert symbol not in shell
-    assert "active={activeTab === 'skills'}" in shell
-    assert "active={activeTab === 'mcp'}" in shell
-    assert "active={activeTab === 'users'}" in shell
+    for tab in ("skills", "mcp", "users", "channels"):
+        assert f"active={{activeTab === '{tab}'}}" in shell
+    services = _source("services/agents.ts")
+    assert "loadAllRelationItems" not in services

@@ -181,7 +181,7 @@
   - frontend-typecheck PASS exit=0
 ## TASK-004: IM 接入 Tab、Shell 收尾与完整回归
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-003
 - **Source**: agent-detail-relation-pagination.frontend.design.md#3.3-组件设计、#3.5-状态与数据流、#3.9-视觉基准与验证切片
 - **Scenarios**: S-01, S-04, E-01, B-01
@@ -216,11 +216,11 @@
 
 ### Checklist
 
-- [ ] IM 接入 Tab 默认 15 条，翻页/页大小/空页收敛正确；创建/编辑通道不回归。
-- [ ] 四个 Tab 和三个下拉不再全量加载；打开详情只拉当前激活 Tab 的当前页。
-- [ ] 关闭重开回到第 1 页，打开期间切 Tab 保留页码。
-- [ ] 四个 Tab 的空态/错误态/footer 位置/抽屉高度通过 1440×900 与 1280×800 人工验收。
-- [ ] `npm run build` 通过；契约测试覆盖四 Tab 和三个 available service。
+- [x] IM 接入 Tab 默认 15 条，翻页/页大小/空页收敛正确；创建/编辑通道不回归。
+- [x] 四个 Tab 和三个下拉不再全量加载；打开详情只拉当前激活 Tab 的当前页。
+- [x] 关闭重开回到第 1 页，打开期间切 Tab 保留页码。
+- [x] 四个 Tab 的空态/错误态/footer 位置/抽屉高度通过 1440×900 与 1280×800 人工验收。
+- [x] `npm run build` 通过；契约测试覆盖四 Tab 和三个 available service。
 
 ### Spec Delta
 
@@ -231,7 +231,11 @@
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T08:03:48.180Z] started tests=730837c0e064
 
 ### Verification
 
 - 尚未执行
+- 2026-12-09T08:12:11.994Z PASS commands=2/2 executed=2 deduped=0 elapsed=14003ms tests=730837c0e064 head=bb236f2e7703 dirty=1
+  - agent-relation-final PASS exit=0
+  - frontend-build PASS exit=0
