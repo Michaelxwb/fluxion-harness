@@ -1521,6 +1521,10 @@ async def test_e02_get_session_does_not_commit_after_early_close() -> None:
 
 
 @pytest.mark.capacity_load
+@pytest.mark.skipif(
+    os.environ.get("MUAD_RUN_S11_SIX_MINUTE") != "1",
+    reason="6-minute WeCom soak；显式设置 MUAD_RUN_S11_SIX_MINUTE=1 才运行",
+)
 @pytest.mark.parametrize("sleep_sec", [2, 360])
 async def test_s11_long_skill_run_reuses_the_original_stream(
     wecom_harness: WeComHarness, sleep_sec: int

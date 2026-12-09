@@ -53,6 +53,6 @@ uv run pytest -q tests/acceptance/im_gateway
 uv run pytest -q tests/acceptance/task_schedule/test_recovery.py::test_b141_both_workers_share_same_authoritative_queue
 # S-13/S-14 真实 bwrap Docker 探针
 uv run pytest -q tests/acceptance/user_skill_sandbox/test_e_01.py tests/acceptance/user_skill_sandbox/test_e_02.py
-# S-11 六分钟长 Skill Run（默认 acceptance 排除 capacity_load）
-uv run pytest -q 'tests/acceptance/capacity/test_stream_delivery.py::test_s11_long_skill_run_reuses_the_original_stream[360]'
+# S-11 六分钟长 Skill Run（默认 acceptance/容量命令均跳过；显式开启）
+MUAD_RUN_S11_SIX_MINUTE=1 uv run pytest -q 'tests/acceptance/capacity/test_stream_delivery.py::test_s11_long_skill_run_reuses_the_original_stream[360]'
 ```
