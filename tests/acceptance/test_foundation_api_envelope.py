@@ -84,3 +84,17 @@ def test_s02_pagination_envelope_and_validation(client: TestClient) -> None:
     invalid = client.get("/items/invalid")
     assert invalid.status_code == 422
     assert invalid.json()["code"] == "COMMON_VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("headers,locale,msg", [
+    ({}, "zh-CN", "请求参数校验失败"),
+    ({"X-Locale": "en-US"}, "en-US", "Request validation failed"),
+    ({"Accept-Language": "en-US"}, "en-US", "Request validation failed"),
+    ({"X-Locale": "zh-CN", "Accept-Language": "en-US"}, "zh-CN", "请求参数校验失败"),
+])
+def test_validation_error_negotiates_language(client, headers, locale, msg):
+    response = client.get("/items?page=abc", headers=headers)
+    assert response.status_code == 422
+    assert response.headers["Content-Language"] == locale
+    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
+    assert response.json()["msg"] == msg

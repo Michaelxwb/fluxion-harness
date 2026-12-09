@@ -12,6 +12,7 @@ import type { ReactNode } from 'react';
 export interface TipOptions {
   /** 显示时长（秒）；缺省用统一值。 */
   duration?: number;
+  centered?: boolean;
   /**
    * 去重键：只在短窗口内抑制**同一键**的重复提示（如全局 API 拦截器与页面同时上报同一错误）。
    * 不传则每次调用都展示，动作反馈不会被误吞。
@@ -47,7 +48,10 @@ function show(
   const payload = {
     content,
     duration: options?.duration ?? DEFAULT_TIP_DURATION_SEC,
-    top: TIP_TOP_PX
+    top: TIP_TOP_PX,
+    ...(options?.centered && {
+      style: { position: 'fixed' as const, top: '50vh', left: '50vw', translate: '-50% -50%' }
+    })
   };
   if (kind === 'success') Toast.success(payload);
   else if (kind === 'error') Toast.error(payload);

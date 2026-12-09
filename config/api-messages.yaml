@@ -223,7 +223,7 @@ codes:
     http_status: 400
     messages:
       zh-CN: "记忆确认无效，请回复“确认”或“拒绝”（也可使用展示的候选编号）"
-      en-US: "Invalid memory confirmation; reply “确认” or “拒绝” (or use the displayed candidate number)"
+      en-US: "Invalid memory confirmation; reply “confirm” or “reject” (or use the displayed candidate number)"
   HUMAN_INPUT_INVALID:
     http_status: 400
     messages:
@@ -534,7 +534,7 @@ codes:
   WORKSPACE_QUOTA_EXCEEDED:
     http_status: 413
     messages:
-      zh-CN: 工作目录超过配额限制，请清理后重试
+      zh-CN: 工作区超过配额。可回复“管理工作区”查看并清理文件，或回复“重新统计用量”刷新记录。
       en-US: The workspace exceeded its quota; clean it up and retry
 
   WORKSPACE_UNAVAILABLE:
@@ -840,7 +840,7 @@ codes:
   ATTACHMENT_TOO_LARGE:
     http_status: 400
     messages:
-      zh-CN: 文件超过单个体积上限（{limit} 字节），未接收
+      zh-CN: 单个附件过大（上限 {limit} 字节），请重新分包。
       en-US: The file exceeds the per-file limit of {limit} bytes and was not accepted.
 
   ATTACHMENT_FETCH_FAILED:
@@ -1097,6 +1097,12 @@ codes:
 # Transient IM activity presentation; these are UI templates, not API error codes.
 activity_messages:
   fixed:
+    attachment_type_unspecified:
+      zh-CN: 不支持该附件类型。
+      en-US: Unsupported attachment type.
+    attachment_count_unspecified:
+      zh-CN: 附件数量超限，请分批重发；本次未处理。
+      en-US: Too many attachments. Please resend in smaller batches; nothing was processed.
     stopped:
       zh-CN: 当前任务已停止
       en-US: This run has been stopped.
@@ -1207,10 +1213,10 @@ activity_messages:
       en-US: context
     schedule_draft_preview_sent:
       zh-CN: "定时任务预览已发送，请在当前会话回复「确认」创建，或回复「拒绝」放弃。"
-      en-US: 'The schedule preview has been sent. Reply "确认" here to create it, or "拒绝" to discard it.'
+      en-US: 'The schedule preview has been sent. Reply "confirm" here to create it, or "reject" to discard it.'
     schedule_draft_preview_footer:
       zh-CN: "回复「确认」使其生效；回复「拒绝」放弃，之后可以重新生成预览。"
-      en-US: 'Reply "确认" to apply it, or "拒绝" to discard it; you can ask for a new preview later.'
+      en-US: 'Reply "confirm" to apply it, or "reject" to discard it; you can ask for a new preview later.'
     schedule_draft_receipt_confirmed:
       zh-CN: "已确认，定时任务已生效。首次触发：{first_fire_at}"
       en-US: "Confirmed. The scheduled task is now active. First run: {first_fire_at}"
@@ -1279,10 +1285,10 @@ activity_messages:
       en-US: answered
     memory_confirm_footer:
       zh-CN: "请回复「确认」或「拒绝」；发「/stop」可结束本次操作，然后继续提问。"
-      en-US: "Reply \"确认\" or \"拒绝\"; send /stop to end this request, then continue chatting."
+      en-US: "Reply \"confirm\" or \"reject\"; send /stop to end this request, then continue chatting."
     memory_confirmation_clarify:
       zh-CN: "没有识别到确认或拒绝，这条记忆还在等你回复：请回复「确认」保存，或回复「拒绝」放弃。"
-      en-US: "I didn't recognise a confirmation. The memory candidate is still waiting: reply \"确认\" to save it or \"拒绝\" to discard it."
+      en-US: "I didn't recognise a confirmation. The memory candidate is still waiting: reply \"confirm\" to save it or \"reject\" to discard it."
     memory_confirm_header:
       zh-CN: "待保存记忆，候选编号：{proposal_id}"
       en-US: "Pending memory, candidate id: {proposal_id}"

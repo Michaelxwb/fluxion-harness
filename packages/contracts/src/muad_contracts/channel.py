@@ -80,6 +80,7 @@ class AttachmentFailure(ContractModel):
 
     key: str = Field(min_length=1)
     code: str = Field(min_length=1)
+    media_type: str | None = None
 
 
 class ChannelEnvelope(ContractModel):

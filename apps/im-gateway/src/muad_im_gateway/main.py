@@ -46,6 +46,7 @@ from .application.inbound import InboundPipeline
 from .application.inbound_attachments import InboundAttachmentStore
 from .application.inbound_streams import InboundStreamConsumer
 from .application.notification_streams import NotificationStreamHub
+from .application.reply_locale import ReplyLocaleSettings
 from .application.runtime_client import RuntimeClient
 from .application.task_center import WEBCHAT_SURFACE, TaskCenterSurface
 from .application.webchat_core import ChatSurface
@@ -91,6 +92,7 @@ class _GatewayResources:
     console: ConsoleClient
     worker: WorkerClient
     settings_client: ConsolePlatformSettingsClient
+    reply_locale_settings: ReplyLocaleSettings
     runtime: RuntimeClient
     snapshot: BotSnapshotCache
     inbound: InboundPipeline
@@ -141,7 +143,7 @@ class _GatewayResources:
         # Webchat 路由（TASK-052/054/055/057/061）消费的状态值：装配根是唯一发布点，
         # 值来自同一个 SharedSettings（预算/上限的唯一来源，不在路由层另抄一份默认值）。
         app.state.settings = self.settings
-        app.state.settings_client = self.settings_client
+        app.state.settings_client = self.reply_locale_settings
         app.state.artifact_store = self.artifact_store
         app.state.http_pools = self.pools
         app.state.webchat_sse_ledger = self.sse_ledger
@@ -261,7 +263,7 @@ def _build_inbound(
     console: ConsoleClient,
     runtime: RuntimeClient,
     worker: WorkerClient,
-    settings_client: ConsolePlatformSettingsClient,
+    settings_client: ReplyLocaleSettings,
     artifact_store: NfsArtifactStore,
 ) -> InboundPipeline:
     """入站管线：附件落共享存储、终态交付同键协调、受理上限取启动预算（§3.6/§3.7）。"""
@@ -355,6 +357,7 @@ async def _build_resources(
         # 附件字节落共享 artifact store（RWX PVC，Runtime 同挂）：部署侧必须挂载 `artifact_root`，
         # 只注入环境变量而不挂卷会让网关写进容器临时盘并"成功"，Runtime 却什么都读不到。
         artifact_store = NfsArtifactStore(settings.artifact_root)
+        reply_locale_settings = ReplyLocaleSettings(settings_client, redis)
         inbound = _build_inbound(
             settings,
             catalog,
@@ -362,7 +365,7 @@ async def _build_resources(
             console=console,
             runtime=runtime,
             worker=worker,
-            settings_client=settings_client,
+            settings_client=reply_locale_settings,
             artifact_store=artifact_store,
         )
         # 公开 SSE 的进程级账本：单订阅、进程总缓冲与订阅者数量上限共用同一本账（TASK-061/096）。
@@ -397,6 +400,7 @@ async def _build_resources(
             console=console,
             worker=worker,
             settings_client=settings_client,
+            reply_locale_settings=reply_locale_settings,
             runtime=runtime,
             snapshot=snapshot,
             inbound=inbound,
