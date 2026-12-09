@@ -35,7 +35,7 @@
 
 - [RULE-012] Skill/平台适配层必须把任意平台错误归一化为 AgentErrorEnvelope（通用 code、安全 message、可选 platform.code/message）；agent-runtime 只展示归一化后的 platform 或 message，不得递归猜测平台响应结构，也不得识别平台/Skill 专属错误码。
 
-- [RULE-013] 沙箱启动的进程上限必须有安全默认值并可配置；当前生产使用 per-UID 上限 4096，不依赖 kubelet Pod PID 限额；Pod PID 限额作为后续可选硬化。
+- [RULE-013] 沙箱启动的进程上限必须有安全默认值并可配置（`SharedSettings.sandbox_max_processes`，按 per-UID `RLIMIT_NPROC` 生效）；不得依赖 kubelet Pod PID 限额，Pod PID 限额只作为后续可选硬化。
 
 ## Conventions
 - **限流与失败收尾**（RULE-004、RULE-005）
@@ -43,7 +43,7 @@
   - ❌ 因限流放行超限请求、重发结果未知的写入，或用限流提示覆盖独立故障。硬停止后不得继续派发工具。
 
 
-- **容量压测的副本基线由 profile 声明**：Console 固定 1 Pod；Gateway/Connector 的副本按目标 profile 的 `max_replica_counts`/`process_counts` 核算；Runtime/Worker 仍可横向扩展。✅ 每轮压测前执行 `check_agent_capacity_deployment.py --live-namespace`，核对期望/实际/就绪副本与 HPA，缩容结束再施压；❌ 清单写 1 却沿用多副本，或把非目标拓扑的完成率当目标容量。
+- **容量压测的副本基线由 profile 声明**：Console 的单副本基线由目标 profile 声明；Gateway/Connector 的副本按目标 profile 的 `max_replica_counts`/`process_counts` 核算；Runtime/Worker 仍可横向扩展。✅ 每轮压测前执行 `check_agent_capacity_deployment.py --live-namespace`，核对期望/实际/就绪副本与 HPA，缩容结束再施压；❌ 清单写 1 却沿用多副本，或把非目标拓扑的完成率当目标容量。
   - **单 Pod 出站并发同样按目标并发定容**：Gateway 的 `EGRESS_HTTP_MAX_CONNECTIONS × max_replicas` ≥ `workload.users × active_runs_per_user`——每个用户建会话/提交消息各占一条 Gateway→Runtime 连接，池不够时请求排队到 `PoolTimeout`（实测池不足会批量 `PoolTimeout`）。发布预检机检 `outbound-concurrency`。
 - **受理阈值以 Console 设置为唯一来源，Runtime 只做单调投影**（2026-10-27）：`capacity` 分组在 Console 配置；`runtime.run_admission_policy` 是 Runtime 侧的 PG 阈值投影，按 `source_settings_revision` **单调 upsert**（只升不降），事务内按 USER→TENANT 顺序锁行计数，达到有效阈值即拒且不新增占位。配置快照在短事务外取；读到更低版本要退出事务后重取一次，仍低即显式失败——绝不按旧阈值放行、不回落 schema 默认值。降额只影响新受理，已有 Run 与计数行不动；新 Run 的初始排队态是 `WAITING_RUNTIME`（`application/run_admission.py`、`infrastructure/run_admission_store.py`；受理指标；材料由 Console `/internal/runtime/admission-materials` 提供）。✅ 同一 PG 行跨实例计数；❌ 每 Pod 本地缓存独立判定。
 
@@ -59,7 +59,7 @@
 
 - **应用层可以按功能划分子包**：Runtime 附件与制品逻辑集中在 `application/attachments/`（`tools.py`、`inbound.py`、`reference.py`、`tool_results.py`、`archive_tools.py`、`output_service.py`、`transcripts.py`、`immutable_store.py`）；功能子包仍属于 application 层，数据库模型与存储实现归 infrastructure，执行器负责组装。✅ `application/attachments/tools.py` 引用 `infrastructure.models.runtime.Artifact`；❌ 在功能子包中复制数据库模型，或反向引用执行器和 Run 编排服务导致循环依赖。
 
-- **`py.typed` 只在 `packages/*`，五个 app 包里只有 Connector 例外**：9 个共享库（含 `muad_im_core`）都带 `py.typed`；四个既有 app 包（console/runtime/worker/gateway）不带，`muad_im_connector` **带**。后果：mypy 分析 **test 文件**时会把不带标记的 app 包当「已安装但未类型化」的库，报 `import-untyped`；**这是口径问题而非代码缺陷**，未改动目录同样复现。判定口径：`make typecheck` 只跑 `apps packages`，不含 tests；对 test 文件跑 mypy 时的失败按此折算，不要据此改实现。若要 test 文件也受严格检查，需先给四个 app 包补 `py.typed`（另立变更并评估新错误）。
+- **`py.typed` 只在 `packages/*`，五个 app 包里只有 Connector 例外**：所有共享库（含 `muad_im_core`）都带 `py.typed`；四个既有 app 包（console/runtime/worker/gateway）不带，`muad_im_connector` **带**。后果：mypy 分析 **test 文件**时会把不带标记的 app 包当「已安装但未类型化」的库，报 `import-untyped`；**这是口径问题而非代码缺陷**，未改动目录同样复现。判定口径：`make typecheck` 只跑 `apps packages`，不含 tests；对 test 文件跑 mypy 时的失败按此折算，不要据此改实现。若要 test 文件也受严格检查，需先给四个 app 包补 `py.typed`（另立变更并评估新错误）。
 
 - **Pod 绑定门禁是「文本标记扫描」而非语义分析**：`POD_MARKERS = ("pod_id", "agent_pod", "pod_mapping", "agent_to_pod")`，每个运行时角色（含 Connector）的任一 `*.py` 源码文本命中任一标记即红（`tests/architecture/test_im_gateway_boundaries.py` 的 `POD_MARKERS` 与强制用例）。因此该门禁只约束**命名**——✅ 用 `lease_owner`/`instance_id` 表达执行者归属；❌ 变量名写成 `pod_mapping` 之类，即便语义上并未做 Pod 绑定也会在运行时角色内触发红。
 
@@ -129,3 +129,5 @@
 - {"source":"2026-12-07/agent-failure-convergence/agent-failure-convergence.md#TASK-002#DELTA-003","op":"add","rule":"RULE-012","payload_sha256":"8200390e1fa5fc71a40c3f2514e0df6a3b9a5337a0b39b4495b4bd230284f7ad","at":"2026-12-07T06:30:22.299Z"}
 
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-015#DELTA-001","op":"add","rule":"RULE-013","payload_sha256":"d7f9d1b4b5e2d5729d769ad5617622e12b706d0f46598165212653f3d8eca2cc","at":"2026-12-09T15:44:42.148Z"}
+
+- {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-002","op":"update","rule":"RULE-013","payload_sha256":"6f69cf4ed42b4385bb4421da9e5ef6fc7258c8301e177b8893f90607e1f2fcb5","at":"2026-12-09T16:00:36.491Z"}

@@ -1,5 +1,5 @@
 ---
-{"description": "词条与语言协商", "next_rule": 1}
+{"description": "词条与语言协商", "next_rule": 2}
 ---
 
 # harness-i18n

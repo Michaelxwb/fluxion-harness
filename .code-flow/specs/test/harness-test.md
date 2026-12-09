@@ -31,7 +31,7 @@
   - ✅ 每轮建 `muad_acc_<uuid>` + `alembic upgrade head`（临时 ini + `migrations/db_migrate.py -c`），Redis 在独立号位里 `SET NX EX` 原子占位（收尾归还、占位 TTL 兜底、全占满显式失败）；pytest 由 `tests/acceptance/conftest.py` 自动完成，Playwright 由域配置自己建库。
   - ❌ 共用 dev 库再靠「跑前清残留」维持隔离；❌ 让使用者手动 `export DATABASE_URL/REDIS_URL`。
   - 清理要有界重试两类瞬时竞态：`DROP DATABASE ... WITH (FORCE)` 撞 autovacuum 的 `InsufficientPrivilegeError` 做有界重试；真实栈存活期 purge 撞并发写入时整个清理事务重试（`tests/acceptance/datastores.py`、`tests/acceptance/im_gateway/environment.py`）。
-- **验收栈的「可注入节拍」一律注入小值，测试侧常量必须读注入值**：轮询/扫描/退避不改变被测语义，只改变墙钟。生产默认 → 注入值：`WORKER_POLL_INTERVAL_SEC` 5→1、`SCHEDULER_POLL_INTERVAL_SEC` 10→2、`TASK_DEADLINE_SWEEP_INTERVAL_SEC` 30→2、`DELIVERY_POLL_INTERVAL_SEC` 5→1、`DELIVERY_BACKOFF_BASE_SEC` 5→1（或 2）。✅ 测试常量从注入值派生（`DEADLINE_SWEEP_SEC = TASK_DEADLINE_SWEEP_INTERVAL_SEC`）；❌ 写死生产默认（注入生效后断言与实际节拍静默脱节）；❌ 无差别压 `TASK_LEASE_SEC`（须显著大于心跳间隔，`dfx/environment.py`）。
+- **验收栈的「可注入节拍」一律注入小值，测试侧常量必须读注入值**：轮询/扫描/退避不改变被测语义，只改变墙钟。注入项（`WORKER_POLL_INTERVAL_SEC`、`SCHEDULER_POLL_INTERVAL_SEC`、`TASK_DEADLINE_SWEEP_INTERVAL_SEC`、`DELIVERY_POLL_INTERVAL_SEC`、`DELIVERY_BACKOFF_BASE_SEC`）的具体值由各域 `environment` 配置定义。✅ 测试常量从注入值派生（`DEADLINE_SWEEP_SEC = TASK_DEADLINE_SWEEP_INTERVAL_SEC`）；❌ 写死生产默认（注入生效后断言与实际节拍静默脱节）；❌ 无差别压 `TASK_LEASE_SEC`（须显著大于心跳间隔，`dfx/environment.py`）。
 - **「常量值」与「行为规律」分层验证**：等真实时间变慢的断言拆两层——集成/人工场景注入小参数验规律（几何增长、耗尽后写审计），生产默认值由毫秒级单测钉住（`tests/test_platform_settings_schema.py::test_other_groups_keep_designed_defaults`）。前提是常量可配置（设置项而非模块常量）；✅ 两侧证明的事实集合不变；❌ 让「生产默认是 X」只有一条长链路覆盖。
 - **验收耗时优化必须由 `--durations` 归因驱动**：`setup` 与 `call` 分开看，不要从「哪段看起来慢」推瓶颈；实测反例是「栈启动慢」与「轮询」都错，榜首是等退避窗口的用例。
 - **进程破坏型浏览器用例必须独立项目并最后跑**：SIGKILL/重启 Gateway 的用例把重启进程挂在自己的 Playwright worker 下；Playwright 在任一条用例失败后会停掉并重建 worker，看护进程随之退出，后续每条用例都会在入口快照阶段 502，把一条失败放大成整域雪崩。✅ `playwright.webchat-regression.config.ts` 用 `projects` 拆分，`capacity-recovery.spec.ts` 作为依赖项目最后执行；❌ 与只读回归混在同一 worker，靠「应该不会失败」保证顺序。
@@ -39,7 +39,7 @@
 - **运行前 Redis claim 预清理**：`make acceptance` 先跑 `scripts/clean_acceptance_claims.py`；仅当没有活跃 pytest/Playwright 进程时清独立号位 claim。`make acceptance-clean` 是显式 `--force` 入口；异常中断仍由占位 TTL 兜底。
 - **集群验收使用独立 3M3R，环境切换必须是模块作用域**：集群用例的环境覆盖只在集群模块内生效并在模块结束恢复，禁止 session 作用域（会把集群 URL 泄漏给后续模块）。集群不可达时以 `env_blocked` 失败而非 skip；测试写入的临时 key 必须有唯一前缀并在收尾清理。✅ 一条命令入口跑集群套件；❌ 用 DB 号位隔离集群（集群只有 db 0）。
 - **两步写不能等到第一步就断言第二步**：被测组件分两步写共享状态时，测试必须对第二步做有界等待；❌ 等到第一个事实出现就立即断言第二个（全量负载下偶发失败）。
-- **容量压测分层**：`tests/acceptance/capacity/test_capacity.py` 标记 `integration + capacity_load`，默认 `make acceptance` / `make test` 用 `-m "not capacity_load"` 排除；显式入口 `make capacity-smoke`（100 用户）、`make capacity-load`（200）、`make capacity-soak`（400，需 `MUAD_CAPACITY_SOAK=1`）。SLO 判定走 `tests/capacity/slo.py`，状态/速率由 `tests/capacity/metrics.py` 采集。1000 用户 × 8 轮是 manual/staging 未验证边界，不进默认验收。
+- **容量压测分层**：`tests/acceptance/capacity/test_capacity.py` 标记 `integration + capacity_load`，默认 `make acceptance` / `make test` 用 `-m "not capacity_load"` 排除；显式入口 `make capacity-smoke` / `make capacity-load` / `make capacity-soak`（soak 需 `MUAD_CAPACITY_SOAK=1`），用户规模由各入口配置定义。SLO 判定走 `tests/capacity/slo.py`，状态/速率由 `tests/capacity/metrics.py` 采集。大规模 soak 属 manual/staging 未验证边界，不进默认验收。
 
 **Runtime 真实环境与收口**：
 

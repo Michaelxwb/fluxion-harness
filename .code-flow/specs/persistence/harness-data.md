@@ -27,15 +27,13 @@
 
 - [RULE-005] 系统设置回滚将目标版本的系统设置与当前版本的出站配置合成，按现有并发保护追加新版本并写入审计。成功回滚保留当前出站总开关及规则。
 
-- [RULE-006] 外部身份与入口授权分为两张表：external_identity 为用户级（唯一 (tenant_id, platform_key, identity_hash) WHERE is_deleted=false），entry_access_grant 为入口授权（唯一 (tenant_id, external_identity_id, bot_account_id) WHERE is_deleted=false）。解绑只删 grant 不删身份，编辑身份保留历史会话归属。旧 channel_identity 表不改动。
-
 - [RULE-007] 摘要 coverage 只覆盖被摘要 older 的实际 seq 边界；摘要事件保存 protected_event_ids，重建时按 id 回载 pinned；连续摘要合并旧事实且水位单调；不得用会话最大 seq。
 
 ## Conventions
 
 - **稳定 key 不因软删除而重置**：`user_memory` 的 `(tenant_id,user_id,memory_key)` 与 `memory_scope` 的 `(tenant_id,user_id)` 使用完整唯一。历史对稳定 `origin_id` 建同 Owner FK，执行对象/actor/command 是逻辑审计引用；history/receipt/job 的 `is_deleted` CHECK 恒 false。同族的新注册表同样使用完整唯一（含 tombstone）：`runtime.model_capacity`（0022）、`runtime.run_admission_policy`（0023，另有 `is_deleted=false` CHECK）、`runtime.channel_notification_feed`（0026）。
   - ✅ 删除后保留原 id，下一次合法修改续增 version，并在同事务写完整历史；❌ 用 partial key 唯一建立第二个 incarnation，再从 version=1 开始。
-- **跨 Owner Schema 的只读聚合**：允许直接读取其它 Owner 的表（如 `task.*`、`runtime.*`）做**只读聚合投影**，条件是：① 只读、不写任何表；② 每条查询都带 `tenant_id` 与 `is_deleted = false`（或该表的软删等价条件）；③ 名称类字段在同一 SQL 内 JOIN 批量补齐，不做逐行关联（N+1）。既有三例：`audit_query_repository`（11-audit-observability）、`overview_query_repository`（12-overview-dashboard）与 webchat 历史投影（Runtime `webchat_history` 的 `_draft_statuses`，读 Worker 的 `task.task_schedule_draft` 取 Draft 确认状态）。**不建宽表、不建物化视图**，跨 Schema 一律逻辑引用（UUID）、不建物理 FK。
+- **跨 Owner Schema 的只读聚合**：允许直接读取其它 Owner 的表（如 `task.*`、`runtime.*`）做**只读聚合投影**，条件是：① 只读、不写任何表；② 每条查询都带 `tenant_id` 与 `is_deleted = false`（或该表的软删等价条件）；③ 名称类字段在同一 SQL 内 JOIN 批量补齐，不做逐行关联（N+1）。既有两例：`audit_query_repository`（11-audit-observability）与 `overview_query_repository`（12-overview-dashboard）。**不建宽表、不建物化视图**，跨 Schema 一律逻辑引用（UUID）、不建物理 FK。
   - **读别人的表要复刻对方的可见性谓词**：除 `tenant_id` 与软删外，被读表若有归属列（如 `owner_user_id`）必须一并带上，不得只按主键取；读不到或读取失败降级为"该事实不可知"，由投影层把它渲染成**不可操作**（如卡片不可确认），不得失败整页，也不得回落成某个默认值（把未知状态当 `PENDING` 就是伪造事实）。
   - ✅ `SELECT id, status FROM task.task_schedule_draft WHERE id IN (...) AND tenant_id = ? AND owner_user_id = ? AND is_deleted = false`，一页一次批量；缺失/失败 → 字段为空、客户端按不可操作渲染
   - ❌ 只按 `id` 读（跨用户泄露他人 Draft 状态）、逐条查（N+1）、读失败当默认 `PENDING`（历史卡片会把已确认的再次放开）
@@ -90,3 +88,5 @@
 - {"source":"2026-11-13/mssw-external-im-channel/mssw-external-im-channel.md#TASK-002#DELTA-004","op":"add","rule":"RULE-006","payload_sha256":"3197005e5b53c4424af0e75b3ebef868736ccb611a8cee76453e9c9120f917ad","at":"2026-11-24T03:55:12.848Z"}
 
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-006#DELTA-001","op":"add","rule":"RULE-007","payload_sha256":"df0f499fa1feb458e02bd749fadec76c26d6b289a045d1bd61506d8eb8327d2e","at":"2026-11-28T01:04:28.948Z"}
+
+- {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-003","op":"remove","rule":"RULE-006","payload_sha256":"c3e55dad751c2fb2e3af971f15a54cbfa404d82c8a5c614d7589249a81388e20","at":"2026-12-09T16:00:36.491Z"}
