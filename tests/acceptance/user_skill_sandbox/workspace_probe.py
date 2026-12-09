@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SRC = REPO_ROOT / "packages" / "agent-core" / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+for candidate in sorted((REPO_ROOT / "packages").glob("*/src")) + sorted((REPO_ROOT / "apps").glob("*/src")):
+    if str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
 
 from muad_agent_core.sandbox import (  # noqa: E402
     SANDBOX_OUTPUT_LIMIT_BYTES,
