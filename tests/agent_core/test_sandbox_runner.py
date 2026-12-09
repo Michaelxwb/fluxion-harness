@@ -157,8 +157,28 @@ async def test_bwrap_own_failure_is_logged_without_start_claim(
         result = await runner.run(_spec(tmp_path))
 
     assert result.exit_code == 1
+    assert result.start_failed is False
     assert "sandbox_start_unconfirmed" in caplog.text
     assert "bwrap: fake startup failure" in caplog.text
+
+
+async def test_bwrap_pre_exec_fork_failure_is_marked_not_started(tmp_path: Path) -> None:
+    """事故形态：bwrap 在为 pid 1 fork 时 EAGAIN，命令没有进入执行阶段。"""
+    bwrap = tmp_path / "fake-bwrap"
+    bwrap.write_text(
+        "#!/bin/sh\n"
+        "echo \"bwrap: Can't fork for pid 1: Resource temporarily unavailable\" >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    bwrap.chmod(0o755)
+    runner = BwrapRunner(BwrapProbe(path=str(bwrap), version=(0, 13, 1), raw_version="0.13.1"))
+
+    result = await runner.run(_spec(tmp_path))
+
+    assert result.exit_code == 1
+    assert result.start_failed is True
+    assert "Can't fork for pid 1" in result.stderr
 
 
 def test_missing_bwrap_fails_closed_with_visible_event(

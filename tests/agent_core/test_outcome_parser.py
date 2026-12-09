@@ -230,3 +230,19 @@ def test_skill_result_outcome_accepts_typed_facts_without_json_parsing() -> None
     )
     assert outcome.business_status is BusinessStatus.SUCCEEDED
     assert outcome.is_failure is False
+
+
+def test_confirmed_start_failure_allows_model_retry() -> None:
+    """父进程/bwrap 前置启动失败没有进入执行阶段：交给模型决定是否重试。"""
+    outcome = skill_result_outcome(
+        status="FAILED",
+        stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+        exit_code=1,
+        execution_started=False,
+    )
+
+    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.retryable is True
+    assert outcome.control.retry_disposition.value == "ALLOW"
+    assert outcome.control.agent_disposition.value == "CONTINUE"
+    assert outcome.control.outcome_known is True

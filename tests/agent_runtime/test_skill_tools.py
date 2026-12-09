@@ -20,7 +20,12 @@ from muad_agent_core.model import (
 )
 from muad_agent_core.prompt import MAX_CATALOG_ENTRIES
 from muad_agent_core.sandbox import DevUnsafeRunner
-from muad_agent_core.skill import SandboxedSkillExecutor, SkillExecutionError
+from muad_agent_core.skill import (
+    SandboxedSkillExecutor,
+    SkillExecutionError,
+    SkillExecutionResult,
+    SkillExecutionStatus,
+)
 from muad_agent_core.tools import (
     FailureLayer,
     ToolCall,
@@ -970,6 +975,20 @@ def test_execute_description_guides_list_and_skill_paths(tmp_path: Path) -> None
     assert "exits successfully" in description and "do not repeat the same call" in description
 
 
+class _StartFailedExecutor:
+    """沙箱前置启动失败：命令没有进入执行阶段。"""
+
+    async def execute(self, request: Any) -> Any:
+        return SkillExecutionResult(
+            status=SkillExecutionStatus.FAILED,
+            stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+            exit_code=1,
+            duration_ms=1,
+            output_notice="SANDBOX_START_FAILED",
+            execution_started=False,
+        )
+
+
 class _RejectingExecutor:
     """平台取登录态失败：执行器带 detail 抛出（与真实适配器同形状）。"""
 
@@ -1021,6 +1040,29 @@ async def test_execute_skill_surfaces_the_platform_reason(
     }
     assert payload["platform_sessions"]["platforms"][0]["available"] is True
     assert payload["platform_sessions"]["platforms"][1]["available"] is False
+
+
+async def test_execute_skill_start_failure_is_marked_retryable(
+    skill_env: SkillEnv, tmp_path: Path
+) -> None:
+    """确认未启动：模型拿到原始错误和 retryable=true，自己决定是否重试。"""
+    registry = build_skill_registry(
+        cache=skill_env.cache,
+        skills=(skill_env.skill,),
+        policy=AgentPolicy(deadline_ms=30_000),
+        executor=_StartFailedExecutor(),
+        workspace_dir=tmp_path / "workspace",
+        execution_id=f"exec-{uuid.uuid4()}",
+    )
+
+    payload = await _call(
+        registry, EXECUTE_SKILL_TOOL, {"skill_key": SKILL_KEY, "input": {"demo": True}}
+    )
+
+    assert payload["output_notice"] == "SANDBOX_START_FAILED"
+    assert "Can't fork for pid 1" in payload["stderr"]
+    assert payload["error"]["retryable"] is True
+    assert payload["error"]["code"] == "SKILL_EXECUTION_FAILED"
 
 
 async def test_retryable_skill_failure_carries_the_flag(skill_env: SkillEnv, tmp_path: Path) -> None:

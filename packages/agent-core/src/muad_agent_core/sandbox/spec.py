@@ -72,6 +72,9 @@ class SandboxResult:
     stderr: str
     duration_ms: int
     output_truncated: bool = False
+    #: 沙箱在创建/派生命令前失败（父进程 spawn 之外的 bwrap 自身启动失败）：
+    #: 命令没有进入执行阶段，可作为安全重试事实；只有 runner 可以设置。
+    start_failed: bool = False
 
 
 class SandboxError(RuntimeError):

@@ -28,7 +28,7 @@ from muad_agent_core.agent import AgentRunStatus
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.context.plan import RunInput, plan_context, render_context
 from muad_agent_core.model import ModelMessage, ModelResponse, ModelRole, ModelToolCall
-from muad_agent_core.skill import SkillExecutionStatus
+from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
 from muad_agent_core.tools import ToolResult
 from muad_agent_worker.application.agentic.checkpoints import (
     ExecutionIdentity,
@@ -51,7 +51,7 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskHumanInteraction,
 )
 from muad_agent_worker.worker.agentic_executor import AgenticTaskExecutor
-from muad_agent_worker.worker.agentic_skills import AgenticSkillTools
+from muad_agent_worker.worker.agentic_skills import AgenticSkillTools, _result_text
 from muad_agent_worker.worker.execution_outcomes import (
     OutcomeKind,
     interpret_execution,
@@ -1390,3 +1390,25 @@ async def test_degraded_memory_block_is_empty_and_non_blocking(
     envelope = await worker_adapter._executor.execute(task)  # noqa: SLF001
     assert envelope["status"] == str(SkillExecutionStatus.SUCCEEDED)
     assert envelope["result"]["text"] == "完成"
+
+
+def test_agentic_start_failure_is_returned_to_the_model_as_retryable() -> None:
+    """Agentic Skill 没有 result contract 时也要把启动失败交给模型，而不是直接抛任务错误。"""
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+        exit_code=1,
+        duration_ms=1,
+        output_notice="SANDBOX_START_FAILED",
+        execution_started=False,
+    )
+
+    rendered = _result_text(result)
+
+    assert isinstance(rendered, ToolResult)
+    assert rendered.outcome.retryable is True
+    assert rendered.outcome.control.retry_disposition.value == "ALLOW"
+    payload = json.loads(rendered.content)
+    assert payload["output_notice"] == "SANDBOX_START_FAILED"
+    assert payload["error"]["retryable"] is True
+    assert "Can't fork for pid 1" in payload["stderr"]

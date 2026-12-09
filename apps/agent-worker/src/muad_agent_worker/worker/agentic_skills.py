@@ -613,24 +613,42 @@ def _child_task_snapshot(
 
 
 def _result_text(result: SkillExecutionResult) -> str | ToolResult:
+    outcome = skill_result_outcome(
+        status=result.status.value,
+        exit_code=result.exit_code,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        result=result.result,
+        execution_status=result.execution_status,
+        business_conclusion=result.business_conclusion,
+        result_error_code=result.result_error_code,
+        output_truncated=result.output_truncated,
+        execution_started=result.execution_started,
+    )
+    if result.status is not SkillExecutionStatus.SUCCEEDED:
+        # 失败结果交给模型决定是否重试；不要在这里抛 TaskExecutionError，否则模型看不到。
+        payload: dict[str, Any] = {
+            "status": result.status.value,
+            **skill_result_facts(result),
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "result": result.result,
+            "output_notice": result.output_notice,
+        }
+        if outcome.error_code:
+            payload["error"] = {
+                "code": outcome.error_code,
+                "message": outcome.error_message,
+                "retryable": outcome.retryable,
+            }
+        return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
     if result.execution_status is not None:
         return ToolResult(
-            json.dumps({
-                **skill_result_facts(result), "status": result.status.value,
-                "result": result.result,
-            }, ensure_ascii=False),
-            outcome=skill_result_outcome(
-                status=result.status.value, exit_code=result.exit_code, stdout=result.stdout,
-                stderr=result.stderr, result=result.result,
-                execution_status=result.execution_status,
-                business_conclusion=result.business_conclusion, result_error_code=result.result_error_code,
-                output_truncated=result.output_truncated,
-                execution_started=result.execution_started,
+            json.dumps(
+                {**skill_result_facts(result), "status": result.status.value, "result": result.result},
+                ensure_ascii=False,
             ),
-        )
-    if result.status is not SkillExecutionStatus.SUCCEEDED:
-        raise TaskExecutionError(
-            "SKILL_EXECUTION_FAILED", result.stderr or f"skill finished with {result.status.value}"
+            outcome=outcome,
         )
     if result.result is not None:
         return json.dumps(dict(result.result), ensure_ascii=False)

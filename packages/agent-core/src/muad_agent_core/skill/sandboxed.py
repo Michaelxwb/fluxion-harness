@@ -215,16 +215,23 @@ async def _sandbox_outcome(
     execution_started: bool | None = True
     try:
         sandbox_result = await _run_controlled(runner, spec, request, egress)
-        status = (
-            SkillExecutionStatus.SUCCEEDED
-            if sandbox_result.exit_code == 0
-            else SkillExecutionStatus.FAILED
-        )
-        output_notice = None
-        limited = _confirmed_window_limit(sandbox_result, request)
-        if limited:
-            stderr = sandbox_result.stderr.rstrip("\n").rpartition("\n")[0]
-            sandbox_result = replace(sandbox_result, stderr=stderr.removesuffix("\n"))
+        if sandbox_result.start_failed:
+            # bwrap 自身在创建/派生命令前失败：命令没有进入执行阶段，可安全重试。
+            status = SkillExecutionStatus.FAILED
+            output_notice = "SANDBOX_START_FAILED"
+            execution_started = False
+            limited = False
+        else:
+            status = (
+                SkillExecutionStatus.SUCCEEDED
+                if sandbox_result.exit_code == 0
+                else SkillExecutionStatus.FAILED
+            )
+            output_notice = None
+            limited = _confirmed_window_limit(sandbox_result, request)
+            if limited:
+                stderr = sandbox_result.stderr.rstrip("\n").rpartition("\n")[0]
+                sandbox_result = replace(sandbox_result, stderr=stderr.removesuffix("\n"))
     except SandboxOutputLimit as exc:
         sandbox_result = exc.result or SandboxResult(
             exit_code=None, stdout="", stderr="", duration_ms=0, output_truncated=True

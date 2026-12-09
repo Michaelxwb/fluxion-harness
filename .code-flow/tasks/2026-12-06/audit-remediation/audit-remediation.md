@@ -1105,3 +1105,78 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
   - task-018-regression PASS exit=0
 - 2026-12-09T04:22:44.011Z PASS commands=1/1 executed=1 deduped=0 elapsed=21032ms tests=e0b657610fe3 head=27bc6c7a484f dirty=1 tests-changed
   - task-018-regression PASS exit=0
+
+## TASK-019: 沙箱启动失败的安全重试
+
+- **Status**: done
+- **Depends**: TASK-014, TASK-015
+- **Source**: audit-remediation.backend.design.md#168-沙箱启动失败的安全重试
+- **Scenarios**: S-19
+- **Spec-Refs**: snapshot/harness-snapshot, worker/harness-worker, artifact/harness-skill
+- **Paths**: packages/agent-core/src/muad_agent_core/sandbox/spec.py, packages/agent-core/src/muad_agent_core/sandbox/bwrap.py, packages/agent-core/src/muad_agent_core/skill/sandboxed.py, packages/agent-core/src/muad_agent_core/tools/outcome.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/execution_outcomes.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, tests/agent_core/test_outcome_parser.py, tests/agent_core/test_sandbox_runner.py, tests/agent_core/test_sandboxed_skill_executor.py, tests/agent_runtime/test_skill_tools.py, tests/agent_worker/test_execution_outcomes.py, tests/agent_worker/test_scheduled_v2_agentic_adapter.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "task-019-regression",
+    "argv": ["uv", "run", "pytest", "-q", "tests/agent_core/test_outcome_parser.py", "tests/agent_core/test_sandbox_runner.py", "tests/agent_core/test_sandboxed_skill_executor.py", "tests/agent_runtime/test_skill_tools.py", "tests/agent_worker/test_execution_outcomes.py", "tests/agent_worker/test_scheduled_v2_agentic_adapter.py"],
+    "timeout": 300,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+父进程 spawn 失败和 bwrap 在创建/派生命令前的自身启动失败统一记为 `execution_started=false` 的可安全重试事实。模型宿主（Runtime `execute(target=skill)` 与 Worker 内 Agentic tool）把原始失败和 `retryable=true` 交给模型决定，不自动重发；非模型宿主（Worker scheduled/async Skill）按任务既有 `max_attempts`/退避重试。普通 `NON_RETRYABLE` 失败仍保持 `UNVERIFIED`，不因文本推断放宽。
+
+### Checklist
+
+- [x] 父进程 spawn 与 bwrap 自身 fork/clone/namespace 启动失败标记为未启动；其他 `bwrap:` stderr 不改变事实。
+- [x] 模型宿主返回 `retryable=true`/`ALLOW` 和原始 stderr、`output_notice=SANDBOX_START_FAILED`，由模型决定是否重试；不自动重发。
+- [x] Worker scheduled/async 对确认未启动失败按既有任务重试预算重试；普通 `NON_RETRYABLE` 失败仍 `UNVERIFIED`。
+- [x] `execution_started` 始终随 Worker 结果上报；Agentic 失败结果作为 `ToolResult` 交给模型。
+- [x] 覆盖 bwrap 命中、Runtime payload、Worker classify、Agentic、非启动失败不变。
+
+### Spec Delta
+
+```json
+[
+  {
+    "id": "DELTA-001",
+    "op": "update",
+    "target": "snapshot/harness-snapshot",
+    "ref": "RULE-003",
+    "before": "已完成工具调用以持久化的规范结果作为恢复事实。实时与恢复使用同一进展判定，并按调用与消费水位去重。已准备但没有可核实完成或未派发事实的调用视为结果未知。重试门禁基于冻结安全性、受信执行阶段和幂等身份，恢复及同一会话后续运行不能靠变参或换能力入口重做未核实的外部操作。",
+    "rule": "已完成工具调用以持久化的规范结果作为恢复事实。实时与恢复使用同一进展判定，并按调用与消费水位去重。已准备但没有可核实完成或未派发事实的调用视为结果未知。重试门禁基于冻结安全性、受信执行阶段和幂等身份，恢复及同一会话后续运行不能靠变参或换能力入口重做未核实的外部操作。宿主确认沙箱命令未启动（父进程 spawn 或 bwrap 在创建/派生命令前失败）是受信执行阶段事实，可作为安全重试例外：模型宿主把该事实以 retryable 暴露给模型决定，非模型宿主按任务重试预算重试；已进入命令后的失败仍按冻结安全性分流，不得从普通 stderr 推断未启动。",
+    "evidence": "TASK-019 用父进程 spawn 和 bwrap fork/clone 前置失败回归模型决定与 Worker 重试；普通非零退出仍按原安全性分流。"
+  },
+  {
+    "id": "DELTA-002",
+    "op": "add",
+    "target": "worker/harness-worker",
+    "rule": "Worker 的 Skill 任务重试裁决必须先看宿主确认的未启动事实：父进程 spawn 或 bwrap 在创建/派生命令前失败时，即使冻结 retry_safety 为 NON_RETRYABLE 也按可重试失败计入任务重试预算；进入命令后的失败仍按冻结安全性分流，不得用普通 stderr 推断未启动。",
+    "evidence": "TASK-019 的 Worker classify 与任务重试用例；普通 NON_RETRYABLE 失败仍为 UNVERIFIED。"
+  }
+]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09] 实现窄模式 bwrap 启动失败识别；模型宿主交回 `retryable=true/ALLOW`，Worker 按 `max_attempts` 重试；普通失败不变。
+- [2026-12-09T06:09:23.239Z] started tests=231b6c357de6
+- [2026-12-09T06:13:11.993Z] reopen: 完成窄模式识别与模型决定/Worker 预算重试后复跑
+
+### Verification
+
+- 尚未执行
+- 2026-12-09T06:12:22.439Z PASS commands=1/1 executed=1 deduped=0 elapsed=9321ms tests=231b6c357de6 head=3f2385487cdd dirty=1
+  - task-019-regression PASS exit=0
+- 2026-12-09T06:13:20.920Z PASS commands=1/1 executed=1 deduped=0 elapsed=8738ms tests=231b6c357de6 head=3f2385487cdd dirty=1
+  - task-019-regression PASS exit=0

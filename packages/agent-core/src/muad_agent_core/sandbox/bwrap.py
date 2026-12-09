@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from muad_logging import get_logger
 
@@ -23,6 +23,13 @@ logger = get_logger("muad_agent_core.sandbox")
 
 MIN_BWRAP_VERSION: tuple[int, int, int] = (0, 13, 1)
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+#: bwrap 在创建/派生命令前的自身失败；只有这些窄模式按“未启动”处理。
+_START_FAILURE_PREFIXES = (
+    "bwrap: Can't fork for pid ",
+    "bwrap: Can't clone",
+    "bwrap: Creating new namespace failed",
+    "bwrap: No permissions to create new namespace",
+)
 _PROBE_TIMEOUT_SEC = 5.0
 
 
@@ -133,6 +140,15 @@ class BwrapRunner:
         # bwrap itself only needs a minimal env; --clearenv handles the sandboxed child.
         env = {"PATH": SANDBOX_DEFAULT_PATH, "HOME": "/tmp"}
         result = await _execute(spec, argv, cwd=None, env=env)
+        if _start_failed(result):
+            head = result.stderr.lstrip().splitlines()[0][:300]
+            logger.warning(
+                "sandbox_start_failed name=%s exit_code=%s stderr_head=%s",
+                spec.name,
+                result.exit_code,
+                head,
+            )
+            return replace(result, start_failed=True)
         if result.exit_code not in (None, 0) and result.stderr.lstrip().startswith("bwrap:"):
             head = result.stderr.lstrip().splitlines()[0][:300]
             logger.warning(
@@ -142,6 +158,14 @@ class BwrapRunner:
                 head,
             )
         return result
+
+
+def _start_failed(result: SandboxResult) -> bool:
+    """bwrap 自身在创建/派生命令前失败；其他非零退出仍按执行结果处理。"""
+    if result.exit_code in (None, 0):
+        return False
+    first = result.stderr.lstrip().splitlines()
+    return bool(first) and first[0].startswith(_START_FAILURE_PREFIXES)
 
 
 __all__ = [

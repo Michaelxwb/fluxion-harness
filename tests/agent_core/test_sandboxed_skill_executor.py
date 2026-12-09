@@ -100,6 +100,31 @@ async def test_sandbox_spawn_failure_marks_execution_not_started(tmp_path: Path)
     assert "failed to start sandbox process" in result.stderr
 
 
+class _BwrapStartFailedRunner:
+    name = "bwrap"
+
+    async def run(self, _spec: SandboxSpec) -> SandboxResult:
+        return SandboxResult(
+            exit_code=1,
+            stdout="",
+            stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+            duration_ms=1,
+            start_failed=True,
+        )
+
+
+async def test_bwrap_pre_exec_failure_marks_execution_not_started(tmp_path: Path) -> None:
+    root = _package(tmp_path / "skill", "print('unused')\n")
+    executor = SandboxedSkillExecutor(runner=_BwrapStartFailedRunner())
+
+    result = await executor.execute(_request(root))
+
+    assert result.status is SkillExecutionStatus.FAILED
+    assert result.execution_started is False
+    assert result.output_notice == "SANDBOX_START_FAILED"
+    assert "Can't fork for pid 1" in result.stderr
+
+
 async def test_execute_uses_e_s_b_flags_and_imports_adjacent_module(tmp_path: Path) -> None:
     root = _package(
         tmp_path / "skill",

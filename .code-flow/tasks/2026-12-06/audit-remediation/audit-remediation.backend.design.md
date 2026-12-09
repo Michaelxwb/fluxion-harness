@@ -837,10 +837,24 @@ bwrap 源码内部的 `setup_finished_pipe` 能区分 exec 前/后，但 0.13.1 
 | 验收项 | 建议复用的测试或验收入口 | 合格证据 |
 | --- | --- | --- |
 | 16 MiB 与进程上限 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_core/test_sandboxed_skill_executor.py`，生产同版镜像的隔离验证 | 默认和覆盖值均进入 bwrap argv。`RLIMIT_NPROC` 默认 4096、可配置，事故 Pod 的 1,022 UID 线程下 bwrap 可启动；代表性大产物可交付。Pod PID 限额只作为后续可选硬化 |
-| 启动判定与失败可定位 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_core/test_sandboxed_skill_executor.py` | 父进程 spawn 失败有结构化码；bwrap 自身失败有 `bwrap:` warning；clone/fork/exec/超时/取消保持未知，伪造 stderr 不授予重试 |
+| 启动判定与失败可定位 | `tests/agent_core/test_sandbox_runner.py`、`tests/agent_core/test_sandboxed_skill_executor.py` | 父进程 spawn 失败有结构化码；bwrap 自身 fork/clone/namespace 前置失败按未启动处理并授予安全重试；其他 `bwrap:` 失败保持 `sandbox_start_unconfirmed` warning，不授予重试 |
 | 槽位补位与周期采样 | `tests/agent_worker/test_capacity_webchat_worker_slots.py`、`tests/agent_worker/test_scheduled_v2_claim.py`、`tests/agent_worker/test_worker_metrics.py` | 无新 Redis 通知时继续补位；无重复领取；取消、超期和续接照常；领取热路径 SQL 数下降，指标仍可扩缩容 |
 | PVC 登记与产物交付 | `tests/agent_runtime/test_scheduled_v2_task_artifacts.py`、`tests/agent_runtime/test_webchat_task_artifact_delivery.py` 与 Worker 登记测试 | 元数据请求、同版本重放、失败与取消收尾、隔离、回滚及附件下载通过 |
 
 - **上线顺序。** 先灰度 16 MiB、启动诊断和 `RLIMIT_NPROC=4096` 配置；Pod PID 限额作为后续可选硬化，不阻塞本轮。槽位补位和周期采样可独立验证。共享 PVC 登记以 §4.1 的文件边界为前置，按 Runtime 再 Worker 的顺序发布。
 - **同机对照。** 在同一混部节点、相同旧服务负载、同样的 Runtime/Worker 副本和任务槽位下，使用同一报告样本做改前改后对照。记录队列有积压时槽位空档、领取 P95 与 PG 查询量、槽位完整占用时长、共享盘 I/O、CPU/内存/PID 峰值、每秒实际交付份数，以及旧服务延迟与错误率。单独拆分 MSSP、渲染、产物登记和工作区计量耗时。
 - **容量口径。** 用现有容量驱动验证 500 用户持续交互叠加 300 份报告突发提交的压力模型，同时报告聊天首帧、报告受理、排队与实际交付。300 份在 120 秒内全部完成对应 2.5 份/秒，仅用于换算，报告时延门槛需结合实测确定。分别记录受控探针和真实上游额度，保留实际副本数、配置和旧服务负载，按实测余量估算节点需求。浏览器与真实交付场景按项目规则人工核验。
+
+### 16.8 沙箱启动失败的安全重试
+
+**事实。** 父进程 spawn 失败已有 `SandboxStartFailed`；bwrap 自身在创建/派生命令前失败（如 `Can't fork for pid`、clone/namespace 创建失败）由 `BwrapRunner` 标记 `start_failed`。两者都表示命令没有进入执行阶段，`execution_started=false`，可以安全重试。其他 `bwrap:` stderr 仍只记 `sandbox_start_unconfirmed` warning，不改变未启动事实。
+
+**裁决。**
+
+- 模型宿主：Runtime `execute(target=skill)` 与 Worker 内 Agentic tool 把原始 stderr、`output_notice=SANDBOX_START_FAILED`、`retryable=true`、`retry_disposition=ALLOW` 交给模型；不自动重发，模型结合失败信息决定是否重试。同参数写重试门禁不拦。
+- 非模型宿主：Worker scheduled/async Skill 的 `classify_failure` 在看到 `execution_started=false` 时先于冻结 `retry_safety` 判为可重试，使用既有 `max_attempts`/退避；普通执行后失败仍按冻结 `retry_safety` 分流，`NON_RETRYABLE` 仍落 `TASK_RESULT_UNVERIFIED`。
+- 观测：`BwrapRunner` 记录 `sandbox_start_failed` warning；工具审计和执行结果保留 `retryable`/`retry_disposition` 与 `output_notice`，第一次失败不静默。
+
+**边界与风险。** 窄模式命中是启发式：Skill 自己打印同样文本再非零退出会被误判为未启动，自动重试可能重复外部副作用；父进程 spawn 失败没有这个风险。零误判只能依赖 wrapper/status FD，本轮不引入。只对确认未启动的失败放宽；已进入命令后的失败、超时、取消仍保持原来的未知/安全性判定。
+
+**影响面。** 只涉及 Skill 执行路径；workspace shell、MCP、draft、产物登记和投递保持不变。工作区输出登记仍要求任务处于 RUNNING/有效租约，不作为本节的启动事实来源。

@@ -662,6 +662,7 @@ class WorkerLoop:
             ),
             now=now,
             result=outcome.result,
+            execution_started=outcome.execution_started,
         )
         return False
 
@@ -1080,12 +1081,16 @@ class WorkerLoop:
         *,
         now: datetime | None,
         result: dict[str, Any] | None = None,
+        execution_started: bool | None = None,
     ) -> None:
         """失败的收尾裁决：确定性错误直接终态；可重试形状按**冻结** retry_safety 分流。
 
         冻结值来自 Task 的 execution snapshot（`budget.retry_safety`，未声明/未知一律
         NON_RETRYABLE）：非幂等效果在响应丢失后不得自动重做，落 `TASK_RESULT_UNVERIFIED`
         待核实，保留现场等待人工/业务确认（design §3.6「重试与外部副作用」）。
+
+        `execution_started=False` 是宿主确认命令未启动的例外：没有外部副作用，按可重试
+        失败计入任务预算；只有明确的 False 才放宽，None/True 保持原安全性分流。
         """
         error_code, error_message, retryable = _describe_error(exc)
         outcome = classify_failure(
@@ -1093,6 +1098,7 @@ class WorkerLoop:
             error_code=error_code,
             error_message=error_message,
             retryable=retryable,
+            execution_started=execution_started,
         )
         async with self._session_factory() as session:
             async with session.begin():

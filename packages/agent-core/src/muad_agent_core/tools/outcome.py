@@ -541,11 +541,20 @@ def skill_result_outcome(
         # A verified review report is a complete business result even though the
         # checker exits 1 to signal findings; it is not an unverified write.
         retryable = envelope_retryable is True
+        # 宿主确认沙箱命令未启动：没有进入执行阶段，安全重试不依赖脚本失败信封。
+        not_started = execution_started is False
+        if not_started:
+            retryable = True
         partial = output_truncated or status == "TIMED_OUT"
         known = (
             execution_started is False
             or review is not None
             or (not partial and code is not None)
+        )
+        retry_disposition = (
+            RetryDisposition.ALLOW
+            if not_started or (known and retryable)
+            else RetryDisposition.BLOCK
         )
         # 非零退出却没有失败信封：技能违反了输出协议，平台无法核对结果。
         # 截断/超时已有专门边界，不再套用契约违规语义。
@@ -581,11 +590,7 @@ def skill_result_outcome(
             exit_code=exit_code,
             retryable=retryable,
             control=FailureControl(
-                retry_disposition=(
-                    RetryDisposition.BLOCK
-                    if not known
-                    else (RetryDisposition.ALLOW if retryable else RetryDisposition.BLOCK)
-                ),
+                retry_disposition=retry_disposition,
                 outcome_known=known,
                 evidence_status=(
                     EvidenceStatus.PARTIAL if partial

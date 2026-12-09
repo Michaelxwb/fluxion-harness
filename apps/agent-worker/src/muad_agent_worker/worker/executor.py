@@ -288,17 +288,24 @@ async def apply_worker_result_contract(
 
 
 def skill_result_facts(result: SkillExecutionResult) -> dict[str, Any]:
+    facts: dict[str, Any] = {}
+    if result.execution_started is not None:
+        facts["execution_started"] = result.execution_started
     if result.execution_status is None:
-        return {}
-    return {
-        "execution_status": result.execution_status.value,
-        "business_status": (
-            result.business_conclusion.value if result.business_conclusion is not None else None
-        ),
-        "error_code": result.result_error_code,
-        "exit_code": result.exit_code,
-        "execution_started": result.execution_started,
-    }
+        return facts
+    facts.update(
+        {
+            "execution_status": result.execution_status.value,
+            "business_status": (
+                result.business_conclusion.value
+                if result.business_conclusion is not None
+                else None
+            ),
+            "error_code": result.result_error_code,
+            "exit_code": result.exit_code,
+        }
+    )
+    return facts
 
 
 class SkillTaskExecutor:

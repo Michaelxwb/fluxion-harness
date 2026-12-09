@@ -193,6 +193,16 @@
   3. 测试换租户访问、输出根或文件被替换、任务失效和写盘失败，再按现有清理流程移除工作区文件并复测已发布附件。
 - **期望**：成功时只发布一个可下载的不可变版本，工作区清理后仍可下载。越界、跨租户、失效任务和存储失败均有明确结果，没有半成品或无效引用交付。
 
+## S-19 沙箱启动失败的安全重试
+
+- **负责**：TASK-019，Runtime、Worker 研发与测试负责人。
+- **前置**：可替换 bwrap 可执行文件的隔离环境，准备一条精确输出 `bwrap: Can't fork for pid ...: Resource temporarily unavailable` 并退出的假 bwrap；准备一条普通非零退出、无失败信封的 Skill 作为对照。
+- **步骤**：
+  1. 在模型驱动的 Run 中调用 `execute(target=skill)`，让第一次执行命中假 bwrap 启动失败；确认工具结果带 `output_notice=SANDBOX_START_FAILED`、原始 stderr、`error.retryable=true`，且没有自动重发。让模型决定再调用一次并成功。
+  2. 在 scheduled/async Skill 任务中重复同一启动失败；观察任务按既有 `max_attempts`/退避重试并最终结算。把假 bwrap 换成普通非零退出，确认 `NON_RETRYABLE` 失败仍不自动重试并落 `TASK_RESULT_UNVERIFIED`。
+  3. 执行 workspace shell 与一个普通 Skill 成功路径，确认输出、审计和重试事实没有变化。
+- **期望**：确认未启动的失败是安全重试事实；模型宿主把失败信息交给模型决定，非模型宿主按任务预算重试。普通执行后失败不因文本推断放宽，其他工具不受影响。
+
 ## B-01 混部节点的吞吐对照
 
 - **负责**：TASK-016、TASK-017、TASK-018，平台运维和容量验收负责人。
