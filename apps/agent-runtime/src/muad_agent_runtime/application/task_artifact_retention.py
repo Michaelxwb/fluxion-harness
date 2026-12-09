@@ -48,6 +48,8 @@ logger = get_logger(__name__)
 TASK_ARTIFACT_RETENTION_BATCH_SIZE = 200
 #: 一轮最多推进几批：文件 IO 与数据库往返都要有上界。
 TASK_ARTIFACT_RETENTION_MAX_BATCHES = 5
+#: 共享产物根下 `.staging/` 的宽限期：保护进行中的复制，只收敛进程退出留下的暂存文件。
+TASK_ARTIFACT_STAGING_GRACE_SEC = 3600
 
 #: 仍需要恢复/重投的执行状态：命中的产物整行保留（与 Console 产物清理同口径）。
 NON_TERMINAL_TASK_STATUSES: tuple[str, ...] = (
@@ -278,6 +280,7 @@ __all__ = [
     "NON_TERMINAL_TASK_STATUSES",
     "TASK_ARTIFACT_RETENTION_BATCH_SIZE",
     "TASK_ARTIFACT_RETENTION_MAX_BATCHES",
+    "TASK_ARTIFACT_STAGING_GRACE_SEC",
     "TaskArtifactRetentionReport",
     "TaskArtifactRetentionService",
     "run_task_artifact_retention",

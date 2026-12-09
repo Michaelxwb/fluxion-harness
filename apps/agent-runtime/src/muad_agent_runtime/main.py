@@ -63,7 +63,10 @@ from .application.message_delivery_pump import (
 )
 from .application.run_deadline import expire_runs
 from .application.run_service import expire_queued_runs, reap_abandoned_runs
-from .application.task_artifact_retention import run_task_artifact_retention
+from .application.task_artifact_retention import (
+    TASK_ARTIFACT_STAGING_GRACE_SEC,
+    run_task_artifact_retention,
+)
 from .application.task_client import WorkerTaskClient
 from .infrastructure.cancel_hint import CancelHintStore, create_cancel_hint_store
 from .infrastructure.console_client import (
@@ -215,6 +218,22 @@ async def _retention_loop(
         record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "task_artifacts"})
         if artifacts.removed or artifacts.failed:
             logger.info("task_artifact_retention_tick", extra={"summary": artifacts.summary()})
+        # 进程退出留下的 `.staging/` 临时文件按宽限期收敛；进行中的复制 mtime 新，不会被删。
+        try:
+            staged_removed = await asyncio.to_thread(
+                NfsArtifactStore(artifact_root).cleanup_staged,
+                older_than_sec=TASK_ARTIFACT_STAGING_GRACE_SEC,
+            )
+        except Exception:
+            record_outcome(
+                RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "task_artifact_staging"}
+            )
+            logger.exception("task_artifact_staging_cleanup_failed")
+        else:
+            if staged_removed:
+                logger.info(
+                    "task_artifact_staging_cleaned", extra={"removed": staged_removed}
+                )
 
 
 def _mount_delivery_pump(

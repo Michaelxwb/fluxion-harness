@@ -28,6 +28,7 @@ import hashlib
 import os
 import stat
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -36,7 +37,7 @@ from typing import Any
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_artifact_store import NfsArtifactStore
+from muad_artifact_store import ArtifactContentMismatch, NfsArtifactStore
 from muad_contracts import (
     AttachmentRef,
     TaskArtifactWriteRequest,
@@ -64,11 +65,13 @@ TASK_ARTIFACT_KEY_PREFIX = "tasks"
 
 TASK_ARTIFACT_SIZE_LIMIT = MAX_OUTPUT_BYTES
 
-_TASK_OWNER_SQL = sa.text(
+_TASK_OWNER_COLUMNS = (
     "SELECT tenant_id, actor_user_id, agent_id, attempt, lease_epoch, deadline_at,"
     " cancel_requested, status FROM task.task_execution"
     " WHERE id = :execution_id AND tenant_id = :tenant_id AND is_deleted = false"
 )
+_TASK_OWNER_SQL = sa.text(_TASK_OWNER_COLUMNS)
+_TASK_OWNER_FOR_UPDATE_SQL = sa.text(_TASK_OWNER_COLUMNS + " FOR UPDATE")
 
 #: 轻量反射表：只用于在 `runtime.artifact` 查询里做 EXISTS 核属，不引入跨 schema ORM 模型。
 _TASK_EXECUTION_TABLE = sa.table(
@@ -185,16 +188,53 @@ async def write_task_artifact(
 ) -> TaskArtifactWriteResponse:
     """写入/追加一个不可变版本并提交；文件与行同成同败。"""
     _validate_content(request, content)
+    return await _commit_task_artifact(
+        session,
+        tenant_id=tenant_id,
+        request=request,
+        store=store,
+        publish=lambda storage_key: _publish(
+            store,
+            storage_key,
+            request.checksum,
+            lambda: store.write(storage_key, content),
+        ),
+    )
+
+
+async def _commit_task_artifact(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    request: TaskArtifactWriteRequest,
+    store: NfsArtifactStore,
+    publish: Callable[[str], None] | None = None,
+    staged: Path | None = None,
+    guard: TaskArtifactOwner | None = None,
+) -> TaskArtifactWriteResponse:
+    """完成版本规划、发布与落库；`guard` 存在时在短事务内先锁 Task 行并复核租约。"""
     artifact_type = _artifact_type_for_purpose(request.purpose)
+    owner = await _load_owner(
+        session,
+        tenant_id=tenant_id,
+        execution_id=request.task_execution_id,
+        for_update=guard is not None,
+    )
+    if guard is not None and (
+        owner.attempt != guard.attempt
+        or owner.lease_epoch != guard.lease_epoch
+        or owner.cancel_requested
+        or owner.status != "RUNNING"
+        or (owner.deadline_at is not None and owner.deadline_at <= await database_now(session))
+    ):
+        raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+    # 锁序 Task → 产物：先持 Task 行锁，再取产物逻辑键锁（design §16.6 item 3）。
     await _lock_artifact_identity(
         session,
         tenant_id=tenant_id,
         execution_id=request.task_execution_id,
         filename=request.filename,
         artifact_type=artifact_type,
-    )
-    owner = await _load_owner(
-        session, tenant_id=tenant_id, execution_id=request.task_execution_id
     )
     row = await _load_current(
         session,
@@ -225,7 +265,23 @@ async def write_task_artifact(
         version=target,
     )
     # 先落字节再落行：键是「产物+版本」的确定身份，崩溃后重试复用同一份字节（见 _publish）。
-    await asyncio.to_thread(_publish, store, storage_key, content, request.checksum)
+    if staged is not None:
+        try:
+            await asyncio.to_thread(store.publish_staged, staged, storage_key)
+        except FileExistsError:
+            if _stored_checksum(store, storage_key) != request.checksum:
+                raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from None
+        except OSError as exc:
+            logger.warning(
+                "task_artifact_write_failed key=%s error=%s",
+                storage_key,
+                type(exc).__name__,
+            )
+            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+    elif publish is not None:
+        await asyncio.to_thread(publish, storage_key)
+    else:
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
     try:
         session.add(
             _new_row(
@@ -283,29 +339,54 @@ async def write_task_artifact_from_workspace(
     except (OSError, UnsafePathError) as exc:
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
     try:
-        with os.fdopen(descriptor, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size != request.size:
-                raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
-            data = stream.read(request.size + 1)
+        stream = os.fdopen(descriptor, "rb")
     except OSError as exc:
+        os.close(descriptor)
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
-    if len(data) != request.size:
-        raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
-    if "sha256:" + hashlib.sha256(data).hexdigest() != request.checksum:
-        raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
-    body = TaskArtifactWriteRequest(
-        task_execution_id=request.task_execution_id,
-        purpose=request.purpose,
-        filename=request.relative_path,
-        media_type=request.media_type,
-        size=request.size,
-        checksum=request.checksum,
-        base_version=request.base_version,
-    )
-    return await write_task_artifact(
-        session, tenant_id=tenant_id, request=body, content=data, store=store
-    )
+    with stream:
+        try:
+            info = os.fstat(stream.fileno())
+        except OSError as exc:
+            raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_size != request.size:
+            raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
+        body = TaskArtifactWriteRequest(
+            task_execution_id=request.task_execution_id,
+            purpose=request.purpose,
+            filename=request.relative_path,
+            media_type=request.media_type,
+            size=request.size,
+            checksum=request.checksum,
+            base_version=request.base_version,
+        )
+        # 复制阶段不持 PG 事务；提交阶段在短事务内重新锁 Task 行并复核租约/期限/取消。
+        try:
+            staged = await asyncio.to_thread(
+                store.stage_stream,
+                stream,
+                expected_size=request.size,
+                expected_checksum=request.checksum,
+            )
+        except ArtifactContentMismatch:
+            raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from None
+        except OSError as exc:
+            logger.warning(
+                "task_artifact_stage_failed execution_id=%s error=%s",
+                request.task_execution_id,
+                type(exc).__name__,
+            )
+            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+        try:
+            return await _commit_task_artifact(
+                session,
+                tenant_id=tenant_id,
+                request=body,
+                store=store,
+                staged=staged,
+                guard=owner,
+            )
+        finally:
+            await asyncio.to_thread(store.discard_staged, staged)
 
 
 async def resolve_task_artifact_version(
@@ -379,12 +460,20 @@ async def _lock_artifact_identity(
 
 
 async def load_task_owner(
-    session: AsyncSession, *, tenant_id: str, execution_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    execution_id: uuid.UUID,
+    for_update: bool = False,
 ) -> TaskArtifactOwner | None:
-    """只读 Worker 拥有的 Execution 当前事实；跨租户/不存在/软删返回 None。"""
+    """只读 Worker 拥有的 Execution 当前事实；跨租户/不存在/软删返回 None。
+
+    `for_update=True` 时锁住 Task 行，供提交流程在同一短事务内复核租约与取消状态。
+    """
     row = (
         await session.execute(
-            _TASK_OWNER_SQL, {"tenant_id": tenant_id, "execution_id": execution_id}
+            _TASK_OWNER_FOR_UPDATE_SQL if for_update else _TASK_OWNER_SQL,
+            {"tenant_id": tenant_id, "execution_id": execution_id},
         )
     ).mappings().first()
     if row is None:
@@ -403,10 +492,17 @@ async def load_task_owner(
 
 
 async def _load_owner(
-    session: AsyncSession, *, tenant_id: str, execution_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    execution_id: uuid.UUID,
+    for_update: bool = False,
 ) -> TaskArtifactOwner:
     owner = await load_task_owner(
-        session, tenant_id=tenant_id, execution_id=execution_id
+        session,
+        tenant_id=tenant_id,
+        execution_id=execution_id,
+        for_update=for_update,
     )
     if owner is None:
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
@@ -498,13 +594,20 @@ def _kind_for(media_type: str) -> str:
     return "IMAGE" if media_type.startswith("image/") else "DOCUMENT"
 
 
-def _publish(store: NfsArtifactStore, key: str, content: bytes, checksum: str) -> None:
+def _publish(
+    store: NfsArtifactStore,
+    key: str,
+    checksum: str,
+    write: Callable[[], object],
+) -> None:
     """不可变发布；同键已有**同一份**字节时视为已发布（崩溃后重试），不同内容即冲突。"""
     try:
-        store.write(key, content)
+        write()
     except FileExistsError:
         if _stored_checksum(store, key) != checksum:
             raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from None
+    except ArtifactContentMismatch:
+        raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT) from None
     except OSError as exc:
         logger.warning("task_artifact_write_failed key=%s error=%s", key, type(exc).__name__)
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc

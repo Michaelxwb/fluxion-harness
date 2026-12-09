@@ -12,6 +12,7 @@ Execution 当前事实。
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -22,7 +23,11 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, Response
 from muad_agent_runtime.api.deps import get_artifact_store
-from muad_agent_runtime.application.attachments.task_artifacts import write_task_artifact
+from muad_agent_runtime.application.attachments.task_artifacts import (
+    _commit_task_artifact,
+    load_task_owner,
+    write_task_artifact,
+)
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
@@ -30,6 +35,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
 )
 from muad_agent_runtime.main import app
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_common import SharedSettings
 from muad_contracts import TaskArtifactWriteRequest, TaskWorkspaceArtifactWriteRequest
@@ -311,6 +318,50 @@ async def test_workspace_registration_rejects_checksum_mismatch(
 
     assert response.status_code == 409
     assert await _rows(task_tenant.tenant_id) == []
+
+
+async def test_workspace_commit_rechecks_lease_before_publishing(
+    task_tenant: TenantContext, artifact_root: Path
+) -> None:
+    """复制完成后租约已被回收：提交阶段必须拒绝，且不发布任何字节或行。"""
+    execution_id = await _seed_execution(task_tenant)
+    async with get_session_factory()() as session:
+        guard = await load_task_owner(
+            session, tenant_id=task_tenant.tenant_id, execution_id=execution_id
+        )
+    assert guard is not None
+    async with get_session_factory()() as session, session.begin():
+        await session.execute(
+            sa.text(
+                "UPDATE task.task_execution SET lease_epoch = lease_epoch + 1"
+                " WHERE id = :id"
+            ),
+            {"id": execution_id},
+        )
+
+    data = b"late bytes"
+    store = NfsArtifactStore(artifact_root)
+    staged = store.stage_stream(
+        io.BytesIO(data),
+        expected_size=len(data),
+        expected_checksum=_checksum(data),
+    )
+    body = _body(execution_id, filename="late.txt", data=data)
+    async with get_session_factory()() as session:
+        with pytest.raises(AppError) as error:
+            await _commit_task_artifact(
+                session,
+                tenant_id=task_tenant.tenant_id,
+                request=body,
+                store=store,
+                staged=staged,
+                guard=guard,
+            )
+    assert error.value.code == ErrorCode.TASK_ARTIFACT_NOT_FOUND
+    store.discard_staged(staged)
+
+    assert await _rows(task_tenant.tenant_id) == []
+    assert [path for path in artifact_root.rglob("*") if path.is_file()] == []
 
 
 async def test_replayed_write_returns_original_version(

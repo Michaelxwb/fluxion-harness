@@ -1055,7 +1055,7 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 [
   {
     "id": "task-018-regression",
-    "argv": ["uv", "run", "pytest", "-q", "tests/agent_worker/test_task_executor.py", "tests/agent_runtime/test_scheduled_v2_task_artifacts.py", "tests/agent_runtime/test_webchat_task_artifact_delivery.py"],
+    "argv": ["uv", "run", "pytest", "-q", "tests/test_artifact_store_immutable.py", "tests/agent_worker/test_task_executor.py", "tests/agent_runtime/test_scheduled_v2_task_artifacts.py", "tests/agent_runtime/test_webchat_task_artifact_delivery.py"],
     "timeout": 300,
     "parallel": false
   }
@@ -1092,9 +1092,16 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 
 - [2026-12-09] created
 - [2026-12-09T03:08:47.054Z] started tests=b48ffe18c33a
+- [2026-12-09] 补齐块复制与提交前租约复检：`.staging` 受控暂存 + 宽限期回收；Task 行锁先于产物锁；原始字节只经受控缓冲复制。
+- [2026-12-09T04:19:37.552Z] reopen: 补块复制、提交前租约复检与 .staging 宽限期回收
+- [2026-12-09T04:22:22.800Z] reopen: 补齐块复制、提交前租约复检与 .staging 宽限期回收后的最终验证
 
 ### Verification
 
 - 尚未执行
 - 2026-12-09T03:09:07.691Z PASS commands=1/1 executed=1 deduped=0 elapsed=20509ms tests=b48ffe18c33a head=88e036f9adec dirty=1
+  - task-018-regression PASS exit=0
+- 2026-12-09T04:20:01.415Z PASS commands=1/1 executed=1 deduped=0 elapsed=21372ms tests=e0b657610fe3 head=c0776bd11fa6 dirty=1 tests-changed
+  - task-018-regression PASS exit=0
+- 2026-12-09T04:22:44.011Z PASS commands=1/1 executed=1 deduped=0 elapsed=21032ms tests=e0b657610fe3 head=27bc6c7a484f dirty=1 tests-changed
   - task-018-regression PASS exit=0
