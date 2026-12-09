@@ -534,7 +534,7 @@ codes:
   WORKSPACE_QUOTA_EXCEEDED:
     http_status: 413
     messages:
-      zh-CN: 工作目录超过配额限制，请清理后重试
+      zh-CN: 工作区超过配额。可回复“管理工作区”查看并清理文件，或回复“重新统计用量”刷新记录。
       en-US: The workspace exceeded its quota; clean it up and retry
 
   WORKSPACE_UNAVAILABLE:
@@ -840,7 +840,7 @@ codes:
   ATTACHMENT_TOO_LARGE:
     http_status: 400
     messages:
-      zh-CN: 文件超过单个体积上限（{limit} 字节），未接收
+      zh-CN: 单个附件过大（上限 {limit} 字节），请重新分包。
       en-US: The file exceeds the per-file limit of {limit} bytes and was not accepted.
 
   ATTACHMENT_FETCH_FAILED:

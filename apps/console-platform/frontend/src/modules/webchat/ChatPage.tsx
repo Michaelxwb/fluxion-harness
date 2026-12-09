@@ -43,6 +43,7 @@ import { useParams, useSearchParams } from 'react-router-dom';
 
 import { newRequestId } from '../../api/client';
 import { Tips } from '../../components/common/Tips';
+import { WorkspaceRecovery } from './components/WorkspaceRecovery';
 import { ChatComposer } from './components/ChatComposer';
 import {
   ATTACHMENT_UNAVAILABLE,
@@ -1747,6 +1748,24 @@ export default function ChatPage() {
 
   return (
     <div className="chat-page" data-testid="chat-page" data-workspace-tab={onTasks ? 'tasks' : 'conversation'}>
+      {tabsVisible && (searchParams.get('workspaceConversation') || selectedConversationId) && (
+        <WorkspaceRecovery
+          key={searchParams.get('workspaceConversation') || selectedConversationId}
+          conversation={(searchParams.get('workspaceConversation') || selectedConversationId)!}
+          startOpen={Boolean(searchParams.get('workspaceConversation'))}
+          onReturn={() => {
+            const original = searchParams.get('workspaceConversation');
+            if (original) {
+              setSearchParams(previous => {
+                const next = new URLSearchParams(previous);
+                next.delete('workspaceConversation');
+                next.set('conversation', original);
+                return next;
+              });
+            }
+          }}
+        />
+      )}
       {actionFailure === null ? null : (
         <div className="chat-page-notice" data-testid="chat-action-failure">
           <Banner

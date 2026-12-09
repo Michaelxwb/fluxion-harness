@@ -75,7 +75,9 @@ class WorkspaceQuotaExceeded(WorkspaceError):
         file_count: int = 0,
         user_size_bytes: int = 0,
         user_file_count: int = 0,
+        limits: WorkspaceQuotaPolicy | None = None,
     ) -> None:
+        self.limits = limits
         self.reason = reason
         self.size_bytes = size_bytes
         self.file_count = file_count
@@ -85,6 +87,8 @@ class WorkspaceQuotaExceeded(WorkspaceError):
             f"workspace quota exceeded ({reason}): "
             f"size={size_bytes} files={file_count} "
             f"user_size={user_size_bytes} user_files={user_file_count}"
+            + (f" limits: workspace={limits.workspace_bytes} user={limits.user_bytes} files={limits.file_limit}."
+               " 回复“管理工作区”可查看和清理文件，已删除文件可回复“重新统计用量”。" if limits else "")
         )
 
 
@@ -136,7 +140,7 @@ class WorkspaceQuotaPolicy:
                 size_bytes=workspace.size_bytes,
                 file_count=workspace.file_count,
                 user_size_bytes=user.size_bytes,
-                user_file_count=user.file_count,
+                user_file_count=user.file_count, limits=self,
             )
 
 

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from muad_contracts.workspace_recovery import RecoveryAction
 
 import asyncio
 import contextlib
@@ -2778,6 +2779,25 @@ def _agent_runner(
     )
 
 
+class WorkspaceRecoveryExecutor:
+    def __init__(self, request: ExecutorRequest, action: RecoveryAction) -> None:
+        self.request = request
+        self.action = action
+
+    async def run(self) -> AsyncIterator[ExecutorEvent]:
+        from .workspace_conversation import recovery_reply
+        from ..infrastructure.workspace_recovery import WorkspaceOwner
+
+        context = self.request.run_context
+        assert context is not None
+        owner = WorkspaceOwner(context.tenant_id, context.user_id, self.request.agent.id)
+        text = await recovery_reply(owner, context.conversation_id, self.action)
+        yield _delta_event(text, reply_generation=0)
+        yield ExecutorEvent(type="runner.outcome", data={
+            "status": str(AgentRunStatus.COMPLETED), "final_text": text, "termination": None,
+        })
+
+
 async def default_executor_factory(
     request: ExecutorRequest,
     *,
@@ -2790,6 +2810,11 @@ async def default_executor_factory(
     model_client: httpx.AsyncClient | None = None,
     mcp_client: httpx.AsyncClient | None = None,
 ) -> RunExecutor:
+    from .workspace_conversation import parse_recovery
+
+    action = parse_recovery(request.input_text) if request.input_message_id and not request.checkpoint else None
+    if action is not None and request.run_context is not None:
+        return WorkspaceRecoveryExecutor(request, action)
     inputs = _ExecutorInputs(
         skill_cache,
         artifact_writer,

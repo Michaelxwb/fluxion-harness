@@ -342,7 +342,8 @@ async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
     assert result.status is CommandStatus.FAILED
     assert result.code == ATTACHMENT_TOO_LARGE
     assert issuer.asked == []
-    assert client.frames == []
+    assert len(client.frames) == 1
+    assert "单个附件过大，请重新分包" in str(client.frames[0])
 
 
 async def test_deliver_artifact_over_the_cap_without_an_issuer_fails_explicitly(
