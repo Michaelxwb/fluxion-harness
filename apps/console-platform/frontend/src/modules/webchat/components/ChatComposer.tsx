@@ -196,6 +196,7 @@ function ComposerInputError(props: ChatErrorText & { code: string }) {
 }
 
 interface ComposerSendErrorProps extends ChatErrorText {
+  uploadFailed: boolean;
   phase: PendingSendPhase;
   code: string;
   outcomeUnknown: boolean;
@@ -211,9 +212,11 @@ function ComposerSendError(props: ComposerSendErrorProps) {
       data-testid="chat-composer-error"
       data-error-code={props.code}
     >
-      <span className="chat-composer-error-message" data-testid="chat-composer-error-message">
-        {props.errorMessage ?? t(pendingSendErrorKey(props.code), { lng: props.replyLocale })}
-      </span>
+      {props.uploadFailed ? null : (
+        <span className="chat-composer-error-message" data-testid="chat-composer-error-message">
+          {props.errorMessage ?? t(pendingSendErrorKey(props.code), { lng: props.replyLocale })}
+        </span>
+      )}
       {props.outcomeUnknown ? (
         <span className="chat-composer-unknown-outcome" data-testid="chat-composer-unknown-outcome">
           {t('chat.composer.unknownOutcome')}
@@ -350,6 +353,7 @@ function ComposerTextArea(props: ComposerTextAreaProps) {
 }
 
 interface ComposerNoticesProps extends ChatErrorText {
+  uploadFailed: boolean;
   phase: PendingSendPhase;
   policy: ComposerAttachmentPolicy | null;
   inputErrorCode: string | null;
@@ -369,6 +373,7 @@ function ComposerNotices(props: ComposerNoticesProps) {
       )}
       {props.errorCode === null ? null : (
         <ComposerSendError
+          uploadFailed={props.uploadFailed}
           replyLocale={props.replyLocale}
           errorMessage={props.errorMessage}
           phase={props.phase}
@@ -521,6 +526,8 @@ export function ChatComposer(props: ChatComposerProps) {
       </div>
       {props.stopNotice}
       <ComposerNotices
+        uploadFailed={props.phase === 'FAILED' && props.attachments.some(file => file.status === 'FAILED')
+          && props.errorCode !== 'SEND_ABORTED' && props.errorCode !== 'SEND_VIEW_CHANGED'}
         replyLocale={props.replyLocale}
         errorMessage={props.errorMessage}
         phase={props.phase}

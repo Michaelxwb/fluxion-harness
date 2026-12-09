@@ -25,6 +25,8 @@
 
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
+import { Tips } from '../../../components/common/Tips';
+import i18n from '../../../i18n';
 import { newRequestId } from '../../../api/client';
 
 import { ClientConfigError, acceptedExtensions } from '../clientConfig';
@@ -761,6 +763,10 @@ async function runAttempt(
     if (failed !== null) {
       runtime.phase = 'FAILED';
       runtime.errorCode = failed;
+      if (!state.controller.signal.aborted) {
+        const message = runtime.errorMessage ?? i18n.t(pendingSendErrorKey(failed), { lng: runtime.deps.replyLocale });
+        Tips.error(message, { centered: true });
+      }
       runtime.outcomeUnknown = false;
       emit(runtime);
       return currentSnapshot(runtime);

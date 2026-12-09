@@ -158,7 +158,7 @@ SEMI_STUB = """export const Banner = () => null;
 export const Button = () => null;
 export const Empty = () => null;
 export const Spin = () => null;
-export const Toast = { error: () => {}, success: () => {} };
+export const Toast = { error: (tip) => { globalThis.lastTip = tip; }, success: () => {} };
 export const Typography = { Title: () => null, Text: () => null };
 export const Avatar = () => null;
 export const Card = () => null;
@@ -821,6 +821,7 @@ const obs = {};
   const retried = await h.controller.retry();
   const described = await describeRequests(requests.slice(start));
   obs.uploadFailure = {
+    tip: globalThis.lastTip,
     failed: failedView,
     uploads: described.filter(isUpload).length,
     submit: described.filter(isSubmit)[0],
@@ -1636,6 +1637,9 @@ def test_b281_view_change_aborts_the_send_and_never_redirects(
 def test_b281_upload_failure_retries_the_same_attempt(composer_logic: dict[str, Any]) -> None:
     """暂存失败保留同一尝试与消息号，重试只补传缺失附件后再提交。"""
     observed = composer_logic["uploadFailure"]
+    assert observed["tip"]["content"] == "Unsupported attachment type"
+    assert observed["tip"]["style"]["top"] == "50vh"
+    assert observed["tip"]["style"]["left"] == "50vw"
     failed = observed["failed"]
     assert failed["phase"] == "FAILED" and failed["errorCode"] == "ATTACHMENT_TYPE_NOT_ALLOWED", (
         "上传失败按服务端稳定码显式失败"
