@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import uuid
 
 import pytest
@@ -39,6 +40,7 @@ async def test_message_ttl_is_stored_and_refreshed_on_resolve(redis: Redis) -> N
     assert 500 < await redis.ttl(key) <= 600
 
     await redis.expire(key, 5)
+    await redis.hset(key, mapping={"expires_at": str(time.time() + 5)})
     target = await store.resolve_message(tenant_id=tenant, bot_id=bot, message_id=message)
 
     assert target is not None
@@ -60,6 +62,7 @@ async def test_route_ttl_is_stored_and_refreshed_on_resolve(redis: Redis) -> Non
     )
     key = ReplyStore.route_key(tenant, bot, user, "chat")
     await redis.expire(key, 5)
+    await redis.hset(key, mapping={"expires_at": str(time.time() + 5)})
 
     target = await store.resolve_route(
         tenant_id=tenant,
@@ -86,6 +89,7 @@ async def test_stream_ttl_is_stored_and_refreshed_on_resolve(redis: Redis) -> No
     )
     key = ReplyStore.stream_key(tenant, run)
     await redis.expire(key, 5)
+    await redis.hset(key, mapping={"expires_at": str(time.time() + 5)})
 
     state = await store.resolve_stream(tenant_id=tenant, run_id=run)
 
@@ -93,6 +97,26 @@ async def test_stream_ttl_is_stored_and_refreshed_on_resolve(redis: Redis) -> No
     assert state["last_text"] == "hello"
     assert int(state["ttl_sec"]) == 1200
     assert await redis.ttl(key) > 1100
+
+
+async def test_target_is_not_renewed_when_remaining_ttl_is_above_half(redis: Redis) -> None:
+    store = ReplyStore(redis)
+    tenant, bot, message = f"t-{uuid.uuid4()}", "bot", "hot-path"
+    await store.remember_message(
+        tenant_id=tenant,
+        bot_id=bot,
+        message_id=message,
+        reply_ref="req-hot",
+        epoch=1,
+        ttl_sec=600,
+    )
+    key = ReplyStore.message_key(tenant, bot, message)
+    await redis.expire(key, 500)
+
+    target = await store.resolve_message(tenant_id=tenant, bot_id=bot, message_id=message)
+
+    assert target is not None and target.reply_ref == "req-hot"
+    assert await redis.ttl(key) <= 501
 
 
 async def test_six_minute_run_target_survives_and_refreshes(

@@ -1299,3 +1299,56 @@ Console `skill_validator`：先 `stat` 原始 `SKILL.md` 字节数；新导入�
 - 尚未执行
 - 2026-12-09T11:33:26.564Z PASS commands=1/1 executed=1 deduped=0 elapsed=69766ms tests=13be056f637c head=242fa3bf0d6d dirty=1 tests-changed
   - review-p2-correctness PASS exit=0
+
+## TASK-022: Review P2 性能（ReplyStore 续期、耗尽结算节拍）
+
+- **Status**: done
+- **Depends**: TASK-021
+- **Source**: 2026-12-09 review follow-up
+- **Scenarios**: S-07, S-19
+- **Spec-Refs**: im/harness-im, worker/harness-worker
+- **Paths**: apps/im-connector/src/muad_im_connector/reply_store.py, apps/agent-runtime/src/muad_agent_runtime/application/message_delivery_pump.py, tests/im_connector/test_reply_store_ttl.py, tests/agent_runtime/test_message_delivery_settle_interval.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "review-p2-performance",
+    "argv": ["uv", "run", "pytest", "-q", "tests/im_connector/test_reply_store_ttl.py", "tests/agent_runtime/test_message_delivery_settle_interval.py", "tests/agent_runtime/test_message_delivery.py", "tests/agent_runtime/test_capacity_webchat_delivery_pump.py"],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+`ReplyStore` 的 `resolve_message/route/stream` 只在剩余 TTL 不超过一半（或旧记录缺 TTL）时续期，避免每个 delta 都额外 HSET+EXPIRE；`mark_finished` 的终态 HGET 保持。`MessageDeliveryPump.claim_due` 的 `settle_exhausted_deliveries` 改为 30 秒维护节拍，不再每个领取 tick 全量扫描 PENDING；领取语义、租约和结算结果不变。
+
+### Checklist
+
+- [x] TTL 高于一半时不续期；低于一半/缺 TTL 时仍续期。
+- [x] 投递泵耗尽结算按低频节拍运行，不随每次领取执行。
+- [x] 现有投递/ReplyStore 回归通过。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-09] created
+- [2026-12-09] 实现：ReplyStore 半 TTL 续期；耗尽结算 30s 维护节拍；补 TTL 边界与结算节拍测试。
+- [2026-12-09T11:37:48.416Z] started tests=54467e03c1a0
+
+### Verification
+
+- 尚未执行
+- 2026-12-09T11:38:18.572Z PASS commands=1/1 executed=1 deduped=0 elapsed=20876ms tests=54467e03c1a0 head=d982aaccb664 dirty=1
+  - review-p2-performance PASS exit=0

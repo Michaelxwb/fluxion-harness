@@ -39,6 +39,13 @@ def _now() -> float:
     return time.time()
 
 
+def _should_renew(stored_ttl: int, stored_expires: float, now: float) -> bool:
+    """只在剩余 TTL 低于一半（或旧记录缺 TTL）时续期，避免每个 delta 都写 Redis。"""
+    if stored_ttl <= 0 or stored_expires <= 0:
+        return True
+    return stored_expires - now <= stored_ttl / 2
+
+
 class ReplyStore:
     def __init__(
         self,
@@ -345,7 +352,10 @@ class ReplyStore:
         stored_expires = _float(data.get("expires_at"))
         if stored_expires and stored_expires <= now:
             return {}
-        ttl = _int(data.get("ttl_sec")) or self._stream_ttl
+        stored_ttl = _int(data.get("ttl_sec"))
+        ttl = stored_ttl or self._stream_ttl
+        if not _should_renew(stored_ttl, stored_expires, now):
+            return data
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
                 key,
@@ -376,7 +386,15 @@ class ReplyStore:
         stored_expires = _float(data.get("expires_at"))
         if stored_expires and stored_expires <= now:
             return None
-        ttl = _int(data.get("ttl_sec")) or default_ttl
+        stored_ttl = _int(data.get("ttl_sec"))
+        ttl = stored_ttl or default_ttl
+        if not _should_renew(stored_ttl, stored_expires, now):
+            return ReplyTarget(
+                reply_ref=reply_ref,
+                epoch=_int(data.get("epoch")),
+                expires_at=stored_expires,
+                ttl_sec=ttl,
+            )
         expires_at = now + ttl
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(key, mapping={"expires_at": expires_at, "ttl_sec": ttl})
