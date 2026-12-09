@@ -41,7 +41,7 @@ import type { RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, useSearchParams } from 'react-router-dom';
 
-import { newRequestId } from '../../api/client';
+import { newRequestId, setApiLocale } from '../../api/client';
 import { Tips } from '../../components/common/Tips';
 import { ChatComposer } from './components/ChatComposer';
 import {
@@ -1614,6 +1614,10 @@ export default function ChatPage() {
   );
   const entryId = snapshot.entry?.entry_id ?? null;
   const replyLocale = snapshot.entry?.reply_locale;
+  const authDefaultLocale = auth.snapshot.defaultLocale;
+  useEffect(() => {
+    setApiLocale(authDefaultLocale ?? replyLocale ?? null);
+  }, [authDefaultLocale, replyLocale]);
   const pendingSendDeps = useMemo<PendingSendDeps>(
     () => ({
       entryId: entryId ?? '',

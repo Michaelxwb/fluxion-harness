@@ -48,6 +48,8 @@ from fakes import StubConsole
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx import ASGITransport, AsyncClient
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_contracts import WEB_SURFACE_CHANNELS, BotSnapshotItem, BotSnapshotResponse
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
@@ -643,6 +645,23 @@ async def test_b252_chat_gate_and_entry_authorization_precede_every_owner_call(
     assert disabled.status_code == 404 and disabled.json()["code"] == "COMMON_NOT_FOUND"
     _chat_credentials_ok(runtime_probe)
     assert SESSION_TOKEN not in forbidden.text + unknown.text + disabled.text
+
+
+async def test_entries_locale_falls_back_to_catalog_when_settings_unavailable(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+) -> None:
+    async with _gateway_client(stub_console, runtime_probe) as client:
+        class FailingSettings:
+            async def fetch_snapshot(self, *, tenant_id: str) -> object:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+
+        app.state.settings_client = FailingSettings()
+        response = await client.get(ENTRIES_URL, headers=_chat_headers())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["items"][0]["reply_locale"] == "zh-CN"
 
 
 async def test_b252_entries_list_projects_only_enabled_authorized_webchat_entries(

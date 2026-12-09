@@ -100,6 +100,19 @@ class AuthService:
         snapshot = await PlatformSettingsService(self._session).read_current(tenant_id)
         return snapshot.settings.auth
 
+    async def default_locale(self, tenant_id: str) -> str:
+        """平台组装消息/接口 msg 的默认语言；读取失败回落目录默认，不阻断会话。"""
+        try:
+            snapshot = await PlatformSettingsService(self._session).read_current(tenant_id)
+        except Exception as exc:  # noqa: BLE001 - 语言读取失败不能阻断登录/恢复
+            _logger.warning(
+                "console_default_locale_unavailable tenant=%s error=%s",
+                tenant_id,
+                type(exc).__name__,
+            )
+            return "zh-CN"
+        return snapshot.settings.locale.default_locale
+
     def _require_tenant(self) -> str:
         if not self._tenant_id:
             raise RuntimeError("tenant is required for this operation")

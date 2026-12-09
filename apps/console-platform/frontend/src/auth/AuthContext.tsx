@@ -18,6 +18,7 @@ import {
   type ConsoleAccount,
   type ConsoleRole
 } from '../api/auth';
+import { setApiLocale } from '../api/client';
 
 interface AuthContextValue {
   account: ConsoleAccount | null;
@@ -36,7 +37,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let active = true;
     fetchCurrentAccount()
       .then((value) => {
-        if (active) setAccount(value);
+        if (active) {
+          setAccount(value);
+          setApiLocale(value.default_locale);
+        }
       })
       .catch(() => {
         if (active) setAccount(null);
@@ -50,7 +54,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const login = useCallback(async (username: string, password: string) => {
-    setAccount(await loginRequest(username, password));
+    const account = await loginRequest(username, password);
+    setApiLocale(account.default_locale);
+    setAccount(account);
   }, []);
 
   const logout = useCallback(async () => {
@@ -61,6 +67,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // 失败文案已由 ApiClient 响应拦截器统一 Toast；这里吞掉 rejection 是为了不留下未捕获异常。
       return;
     }
+    setApiLocale(null);
     setAccount(null);
   }, []);
 

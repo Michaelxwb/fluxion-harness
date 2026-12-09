@@ -171,6 +171,7 @@ class WebchatSessionInfo(WebchatContract):
     expires_at: AwareDatetime
     auth_context_id: UUID
     auth_method: ChatAuthMethod
+    default_locale: Literal["en-US", "zh-CN"] = "zh-CN"
 
     @model_validator(mode="after")
     def _session_context(self) -> Self:

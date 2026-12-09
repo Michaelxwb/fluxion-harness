@@ -124,12 +124,12 @@
   - workspace-quota-maintenance PASS exit=0
 ## TASK-003: 平台消息与接口默认语言（Console / WebChat）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: workspace-quota-simplify.frontend.design.md#3.5、workspace-quota-simplify.backend.design.md#3.4
 - **Scenarios**: S-05, S-06, E-03
 - **Spec-Refs**: i18n/harness-i18n, api/harness-api, frontend/harness-frontend, im/harness-im
-- **Paths**: apps/console-platform/backend/src/muad_console_platform/api/auth.py, apps/console-platform/backend/src/muad_console_platform/application/auth_service.py, apps/console-platform/backend/src/muad_console_platform/application/chat_auth_service.py, packages/contracts/src/muad_contracts/webchat.py, apps/console-platform/frontend/src/api/**, apps/console-platform/frontend/src/auth/**, apps/console-platform/frontend/src/modules/webchat/**, apps/im-gateway/src/muad_im_gateway/api/webchat.py, apps/im-gateway/src/muad_im_gateway/application/reply_locale.py, tests/console_platform/test_auth_default_locale.py, tests/frontend/test_api_default_locale.py, tests/gateway/test_capacity_webchat_webchat_resource_api.py, tests/frontend/test_capacity_webchat_chat_transport.py
+- **Paths**: apps/console-platform/backend/src/muad_console_platform/api/auth.py, apps/console-platform/backend/src/muad_console_platform/application/auth_service.py, apps/console-platform/backend/src/muad_console_platform/application/chat_auth_service.py, packages/contracts/src/muad_contracts/webchat.py, apps/console-platform/frontend/src/api/**, apps/console-platform/frontend/src/auth/**, apps/console-platform/frontend/src/modules/webchat/**, apps/console-platform/frontend/src/modules/settings/**, apps/im-gateway/src/muad_im_gateway/api/webchat.py, apps/im-gateway/src/muad_im_gateway/application/reply_locale.py, tests/console_platform/test_auth_default_locale.py, tests/frontend/test_api_default_locale.py, tests/gateway/test_capacity_webchat_webchat_resource_api.py, tests/frontend/test_capacity_webchat_chat_transport.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -157,10 +157,10 @@
 
 ### Checklist
 
-- [ ] Console 普通请求的 `X-Locale`/`msg` 使用租户默认语言。
-- [ ] WebChat 聊天/普通请求的 `X-Locale`/`msg` 使用入口默认语言。
-- [ ] 页面 UI 仍跟随右上角语言。
-- [ ] 默认语言读取失败有回落与 warning，不阻断页面/发送。
+- [x] Console 普通请求的 `X-Locale`/`msg` 使用租户默认语言。
+- [x] WebChat 聊天/普通请求的 `X-Locale`/`msg` 使用入口默认语言。
+- [x] 页面 UI 仍跟随右上角语言。
+- [x] 默认语言读取失败有回落与 warning，不阻断页面/发送。
 
 ### Spec Delta
 
@@ -171,11 +171,13 @@
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T14:03:56.041Z] started tests=db6f5dadefa5
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-09T14:04:23.050Z PASS commands=1/1 executed=1 deduped=0 elapsed=26845ms tests=db6f5dadefa5 head=397de4846174 dirty=1
+  - api-default-locale PASS exit=0
 ## TASK-004: 真实工作区维护 Run 清理与刷新验收
 
 - **Status**: draft

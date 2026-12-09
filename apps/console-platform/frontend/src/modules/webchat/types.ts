@@ -81,6 +81,7 @@ export interface WebchatSessionInfo {
   expires_at: string;
   auth_context_id: string;
   auth_method: ChatAuthMethod;
+  default_locale: import('../../i18n').SupportedLocale;
 }
 
 /** API-04 登出回执：只撤本 CHAT 会话，不撤销来源 Token。 */
