@@ -180,7 +180,7 @@
   - api-default-locale PASS exit=0
 ## TASK-004: 真实工作区维护 Run 清理与刷新验收
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: workspace-quota-simplify.backend.design.md#3.2、#3.5
 - **Scenarios**: S-02, S-03, S-04, E-04
@@ -214,10 +214,10 @@
 
 ### Checklist
 
-- [ ] 超额普通 acquire 拒绝；维护 acquire 通过。
-- [ ] 只删除选定文件；刷新后用量准确；下一次普通 acquire 通过。
-- [ ] 外部删除后维护刷新校正；扫描失败保留原记录。
-- [ ] 无管理页/旧命令/清单依赖。
+- [x] 超额普通 acquire 拒绝；维护 acquire 通过。
+- [x] 只删除选定文件；刷新后用量准确；下一次普通 acquire 通过。
+- [x] 外部删除后维护刷新校正；扫描失败保留原记录。
+- [x] 无管理页/旧命令/清单依赖。
 
 ### Spec Delta
 
@@ -228,7 +228,10 @@
 ### Log
 
 - [2026-12-09] created
+- [2026-12-09T14:05:57.982Z] started tests=a6a79fb2ab6a
 
 ### Verification
 
 - 尚未执行
+- 2026-12-09T14:06:02.901Z PASS commands=1/1 executed=1 deduped=0 elapsed=4809ms tests=a6a79fb2ab6a head=13d98f3a4bb4 dirty=1
+  - workspace-cleanup-dialogue PASS exit=0
