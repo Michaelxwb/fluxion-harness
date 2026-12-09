@@ -87,7 +87,8 @@ def test_relation_tables_use_field_specific_column_widths() -> None:
         "width: 170",
         "width: 130",
         "actionColumn(90)",
-        "actionColumn(120)",
+        "actionColumn(110)",
+        "actionColumn(130)",
     ):
         assert fragment in tab
 

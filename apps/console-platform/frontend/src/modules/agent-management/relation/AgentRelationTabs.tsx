@@ -337,7 +337,7 @@ export function AgentUsersTab(props: AgentRelationTabProps) {
                 render: (value: string) => <DateTimeText value={value} />
               },
               {
-                ...actionColumn(90),
+                ...actionColumn(110),
                 title: t('agent.columns.actions'),
                 render: (_: unknown, record: AgentGrantItem) =>
                   isAdmin ? (
@@ -502,7 +502,7 @@ export function AgentChannelsTab(props: AgentRelationTabProps) {
                 )
               },
               {
-                ...actionColumn(120),
+                ...actionColumn(130),
                 title: t('agent.columns.actions'),
                 render: (_: unknown, record: AgentChannelItem) => (
                   <>
