@@ -409,6 +409,7 @@ CAPABILITY_ADJUDICATOR = {
 }
 
 
+@pytest.mark.integration
 async def test_duplicate_command_adjudicator_returns_400(
     client: AsyncClient, env: dict[str, object]
 ) -> None:

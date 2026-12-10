@@ -67,12 +67,14 @@ def test_validate_tenant_uniqueness() -> None:
         validate_capabilities([cap], catalog_tool_names={"judge"}, other_adjudicator_exists=True)
 
 
+@pytest.mark.unit
 def test_validate_creation_skips_tool_catalog() -> None:
     """创建期尚无工具目录：catalog=None 时不校验 tool，只校验 role/唯一性。"""
     cap = McpCapabilityDTO.model_validate(VALID)
     validate_capabilities([cap], catalog_tool_names=None, other_adjudicator_exists=False)
 
 
+@pytest.mark.unit
 def test_validate_creation_still_enforces_uniqueness() -> None:
     cap = McpCapabilityDTO.model_validate(VALID)
     with pytest.raises(ValueError):

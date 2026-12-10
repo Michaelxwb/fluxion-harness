@@ -701,3 +701,52 @@ async def test_safe_record_audit_swallows_writer_failure(
         await executor._safe_record_audit(tool_call_id="call-2")
 
     assert "tool call audit write failed" in caplog.text
+
+
+def _mcp_request(enabled: bool) -> object:
+    from types import SimpleNamespace
+
+    from muad_agent_core.adjudication.settings import AdjudicationSettings
+
+    return SimpleNamespace(
+        adjudication=AdjudicationSettings(enabled=enabled),
+        mcp_servers=[],
+        credentials=SimpleNamespace(mcp_secrets={}),
+        checkpoint=None,
+        unattended=False,
+    )
+
+
+@pytest.mark.unit
+def test_mcp_adjudication_missing_adjudicator_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """审核已启用但无 adapter/servers：行为不变（返回 base），但必须打 WARN。"""
+    from muad_agent_runtime.application import executor as executor_module
+
+    monkeypatch.setattr(
+        executor_module, "_frozen_tool_policy", lambda request: (lambda call: None)
+    )
+    with caplog.at_level(logging.WARNING):
+        result = executor_module._adjudication_policy(
+            _mcp_request(enabled=True), registry=None, mcp_adapter=None  # type: ignore[arg-type]
+        )
+    assert callable(result)
+    assert "adjudication is inactive" in caplog.text
+
+
+@pytest.mark.unit
+def test_mcp_adjudication_disabled_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """审核总开关关闭时不打 WARN（避免误报）。"""
+    from muad_agent_runtime.application import executor as executor_module
+
+    monkeypatch.setattr(
+        executor_module, "_frozen_tool_policy", lambda request: (lambda call: None)
+    )
+    with caplog.at_level(logging.WARNING):
+        executor_module._adjudication_policy(
+            _mcp_request(enabled=False), registry=None, mcp_adapter=None  # type: ignore[arg-type]
+        )
+    assert "adjudication is inactive" not in caplog.text
