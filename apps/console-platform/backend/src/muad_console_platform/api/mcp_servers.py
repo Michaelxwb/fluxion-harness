@@ -1,7 +1,11 @@
 """MCP Server 管理 API（API-01~API-06；discover/tools 在 TASK-004，users 在 TASK-005）。"""
 
+import logging
 import uuid
 from typing import Annotated, Any, Literal
+
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from muad_api import ApiResponse, AppError, ok, paginate
@@ -81,9 +85,10 @@ async def create_server(
         data = await McpService(session).create_server(
             tenant_id, payload, _actor(account, request), idempotency_key=idempotency_key
         )
-    except ValueError:
-        # 能力声明非法（role / tool / adjudicator 唯一性）→ 400，而不是 500。
-        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from None
+    except ValueError as exc:
+        # 能力声明非法（role / tool / adjudicator 唯一性）→ 400，而不是 500；保留异常链排障。
+        logger.warning("mcp create rejected by validation: %s", exc)
+        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from exc
     return ok(request.app.state.message_catalog, data)
 
 
@@ -111,8 +116,9 @@ async def update_server(
         detail = await McpService(session).update_server(
             tenant_id, mcp_id, payload, _actor(account, request)
         )
-    except ValueError:
-        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from None
+    except ValueError as exc:
+        logger.warning("mcp update rejected by validation: %s", exc)
+        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from exc
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
 
 
