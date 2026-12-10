@@ -13,7 +13,7 @@ kind as a plain text message, so retaining the row is both lossless and behavior
 from alembic import op
 
 revision = "0065"
-down_revision = "0064_human_input_index"
+down_revision = "0064"
 branch_labels = None
 depends_on = None
 

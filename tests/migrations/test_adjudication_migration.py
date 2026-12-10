@@ -1,4 +1,4 @@
-"""Migration 0064: adjudication capability + audit fields, legacy rows stay NULL.
+"""Migration 0067: adjudication capability + audit fields, legacy rows stay NULL.
 
 - `control.mcp_server.capabilities` NOT NULL default empty array;
 - `runtime.tool_call_audit` gains `adjudication_decision`/`adjudicator_ref`/`final_command_hash`
@@ -29,7 +29,7 @@ _requires_db = pytest.mark.skipif(
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-MIGRATION = ROOT / "migrations/versions/0064_adjudication_fields.py"
+MIGRATION = ROOT / "migrations/versions/0067_adjudication_fields.py"
 
 AUDIT_COLUMNS = {"adjudication_decision", "adjudicator_ref", "final_command_hash"}
 
@@ -67,8 +67,8 @@ async def _audit_columns(engine: AsyncEngine) -> set[str]:
 
 def test_migration_revision_chain_and_columns() -> None:
     source = MIGRATION.read_text(encoding="utf-8")
-    assert 'revision = "0064"' in source
-    assert 'down_revision = "0063"' in source
+    assert 'revision = "0067"' in source
+    assert 'down_revision = "0066"' in source
     assert '"capabilities"' in source
     for column in AUDIT_COLUMNS:
         assert f'"{column}"' in source
@@ -103,7 +103,7 @@ async def test_upgrade_adds_capabilities_and_nullable_audit_columns(
                 },
             )
 
-        result = await _migrate(info, tmp_path, "upgrade", "0064")
+        result = await _migrate(info, tmp_path, "upgrade", "0067")
         assert result.returncode == 0, result.stderr
         assert AUDIT_COLUMNS <= await _audit_columns(engine)
 
@@ -129,22 +129,22 @@ async def test_upgrade_adds_capabilities_and_nullable_audit_columns(
         assert tuple(legacy) == (None, None, None)
         # 没有该租户的 mcp_server 行时标量为 None；有行时默认空数组。二者都不应报错。
         assert mcp_default in (None, [])
-        assert revision == "0064"
+        assert revision == "0067"
     finally:
         await engine.dispose()
 
 
 @_requires_db
 async def test_downgrade_removes_columns(datastore_at_revision, tmp_path: Path) -> None:
-    info = datastore_at_revision("0064")
+    info = datastore_at_revision("0067")
     engine = create_async_engine(info["database_url"])
     try:
         assert AUDIT_COLUMNS <= await _audit_columns(engine)
-        result = await _migrate(info, tmp_path, "downgrade", "0063")
+        result = await _migrate(info, tmp_path, "downgrade", "0066")
         assert result.returncode == 0, result.stderr
         assert not (AUDIT_COLUMNS & await _audit_columns(engine))
         async with engine.connect() as connection:
             revision = await connection.scalar(sa.text("SELECT version_num FROM alembic_version"))
-        assert revision == "0063"
+        assert revision == "0066"
     finally:
         await engine.dispose()
