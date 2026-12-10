@@ -19,6 +19,7 @@ from hashlib import sha256
 from typing import Any, cast
 
 import sqlalchemy as sa
+from muad_api.context import context_scope
 from muad_common import SharedSettings
 from muad_contracts import (
     MAX_TOOL_RESULT_BYTES,
@@ -512,13 +513,20 @@ class WorkerLoop:
         （design §3.1.5 第 2 条「ready → CONTINUE」）。这里因此没有第二个等待写入方，也不经过
         claim/续接——attempt、resume_count、Fire、Run 都不动。
         """
-        while True:
-            if not await self._supervise_segment(task, now=now):
-                return
-            refreshed = await self._reload_task(task.id)
-            if refreshed is None:
-                return
-            task = refreshed
+        with context_scope(
+            tenant_id=task.tenant_id, caller_service="agent-worker", trace_id=task.trace_id,
+            task_id=task.id, agent_id=task.agent_id, platform_user_id=task.actor_user_id,
+            schedule_id=task.schedule_id, skill_artifact_id=task.skill_artifact_id,
+            request_id="", run_id="", conversation_id="", snapshot_id="", tool_call_id="",
+        ):
+            logger.info("task_execution_started")
+            while True:
+                if not await self._supervise_segment(task, now=now):
+                    return
+                refreshed = await self._reload_task(task.id)
+                if refreshed is None:
+                    return
+                task = refreshed
 
     async def _reload_task(self, task_id: uuid.UUID) -> TaskExecution | None:
         """继续同一租约前重读执行行：checkpoint/状态以库里的为准，不用本地旧副本。"""

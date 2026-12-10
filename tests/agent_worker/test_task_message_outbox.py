@@ -375,7 +375,7 @@ async def test_completed_task_with_push_route_freezes_multi_attachment_message(
     assert (await fetch_task(tenant, execution.id)).status == "COMPLETED"
 
 
-async def test_two_bound_identities_each_get_an_outbox_row(
+async def test_scheduled_attachment_uses_only_the_configured_target(
     outbox_tenant: _Tenant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tenant = outbox_tenant.context
@@ -409,11 +409,8 @@ async def test_two_bound_identities_each_get_an_outbox_row(
     assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
 
     rows = await _outbox_rows(tenant, execution.id)
-    assert len(rows) == 2
-    assert {row.target_key for row in rows} == {
-        delivery_target_key(_sample_route()),
-        delivery_target_key(second_route),
-    }
+    assert len(rows) == 1
+    assert rows[0].target_key == delivery_target_key(_sample_route())
     assert {row.message_key for row in rows} == {f"execution:{execution.id}:final"}
 
 
@@ -512,63 +509,6 @@ async def test_task_without_attachments_keeps_existing_text_delivery(
 
     assert await _outbox_rows(tenant, execution.id) == []
     assert len(await _task_deliveries(tenant, execution.id)) == 1
-
-
-async def test_text_only_completed_task_fans_out_to_all_bound_identities(
-    outbox_tenant: _Tenant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tenant = outbox_tenant.context
-    owner, agent = uuid.uuid4(), uuid.uuid4()
-    first_route = _sample_route()
-    first_route_id = await _seed_route(tenant, platform_user_id=owner)
-    second_route = DeliveryRouteInput(
-        channel="WECOM", bot_id="bot-second", external_user_id=EXTERNAL_USER_ID
-    )
-    async with tenant.session_factory() as session, session.begin():
-        second_route_id = await upsert_delivery_route(
-            session,
-            tenant_id=tenant.tenant_id,
-            platform_user_id=owner,
-            route=second_route,
-        )
-    schedule, revision = await _seed_schedule(
-        tenant, owner=owner, agent=agent, route_id=first_route_id
-    )
-    execution = await _seed_execution(
-        tenant, schedule, revision, owner=owner, agent=agent
-    )
-
-    async def two_targets(session, task):
-        del session, task
-        return [
-            outbox_module._PushRoute(
-                route=first_route,
-                target_key=delivery_target_key(first_route),
-                route_id=first_route_id,
-            ),
-            outbox_module._PushRoute(
-                route=second_route,
-                target_key=delivery_target_key(second_route),
-                route_id=second_route_id,
-            ),
-        ]
-
-    monkeypatch.setattr(
-        "muad_agent_worker.application.terminal_tasks._identity_push_routes",
-        two_targets,
-    )
-    assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
-
-    assert await _outbox_rows(tenant, execution.id) == []
-    deliveries = await _task_deliveries(tenant, execution.id)
-    assert len(deliveries) == 2
-    assert {row.delivery_route_id for row in deliveries} == {
-        first_route_id,
-        second_route_id,
-    }
-    assert {row.delivery_key for row in deliveries} == {
-        f"execution:{execution.id}:final"
-    }
 
 
 async def test_child_task_never_writes_outbox_or_direct_delivery(

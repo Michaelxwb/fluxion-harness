@@ -448,7 +448,7 @@ class DeliveryLoop:
         不作废它们会永远留在 PENDING——既不会发，也永远占着扫描名额。这一步只看记录本身，
         不依赖任何租户设置，因此全局有界扫描；否则「租户不在候选里」会让这些行永远没人收。
         """
-        targets = _dead_delivery_targets()
+        targets = _dead_delivery_targets(moment)
         async with self._session_factory() as session:
             async with session.begin():
                 cancelled = (
@@ -602,6 +602,7 @@ class DeliveryLoop:
         return (
             TaskDelivery.status == PENDING,
             TaskDelivery.is_deleted.is_(False),
+            ~_unauthorized_scheduled_delivery(),
             or_(final_ready, question_ready),
         )
 
@@ -1224,7 +1225,34 @@ def _reserved_from_row(
     )
 
 
-def _dead_delivery_targets() -> ColumnElement[uuid.UUID]:
+def _unauthorized_scheduled_delivery() -> ColumnElement[bool]:
+    """Reject queued rows targeting anything other than the execution's frozen PUSH route."""
+    authorized_revision = (
+        select(TaskScheduleRevision.id)
+        .where(
+            TaskScheduleRevision.id == TaskExecution.schedule_revision_id,
+            TaskScheduleRevision.tenant_id == TaskExecution.tenant_id,
+            TaskScheduleRevision.is_deleted.is_(False),
+            TaskScheduleRevision.delivery_intent == PUSH_INTENT,
+            TaskScheduleRevision.delivery_route_id == TaskDelivery.delivery_route_id,
+        )
+        .correlate(TaskExecution, TaskDelivery)
+        .exists()
+    )
+    return (
+        select(TaskExecution.id)
+        .where(
+            TaskExecution.id == TaskDelivery.execution_id,
+            TaskExecution.tenant_id == TaskDelivery.tenant_id,
+            TaskExecution.schedule_revision_id.is_not(None),
+            ~authorized_revision,
+        )
+        .correlate(TaskDelivery)
+        .exists()
+    )
+
+
+def _dead_delivery_targets(moment: datetime) -> ColumnElement[uuid.UUID]:
     """已经不可能送达的投递：问题已关闭、执行已被清理（有界，按创建先后）。"""
     closed_question = sa.and_(
         TaskDelivery.delivery_kind == str(DeliveryKind.HUMAN_QUESTION),
@@ -1234,12 +1262,16 @@ def _dead_delivery_targets() -> ColumnElement[uuid.UUID]:
         TaskDelivery.delivery_kind == str(DeliveryKind.PUSH),
         ~_live_execution_exists(),
     )
+    unauthorized = sa.and_(
+        _unauthorized_scheduled_delivery(),
+        or_(TaskDelivery.lease_until.is_(None), TaskDelivery.lease_until < moment),
+    )
     return (
         select(TaskDelivery.id)
         .where(
             TaskDelivery.status == PENDING,
             TaskDelivery.is_deleted.is_(False),
-            or_(closed_question, dead_execution),
+            or_(closed_question, dead_execution, unauthorized),
         )
         .order_by(TaskDelivery.create_time.asc())
         .limit(MAX_DEAD_CANCELLATIONS_PER_TICK)
@@ -1277,6 +1309,7 @@ def _pending_question_query() -> Any:
             TaskScheduleRevision,
             sa.and_(
                 TaskScheduleRevision.id == TaskExecution.schedule_revision_id,
+                TaskScheduleRevision.tenant_id == TaskExecution.tenant_id,
                 TaskScheduleRevision.is_deleted.is_(False),
             ),
         )

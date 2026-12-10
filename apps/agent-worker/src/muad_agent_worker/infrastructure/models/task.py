@@ -367,6 +367,9 @@ class TaskExecution(StandardColumnsMixin, Base):
         sa.Uuid(), sa.ForeignKey("task.task_schedule_revision.id")
     )
     scheduled_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    trace_id: Mapped[str | None] = mapped_column(
+        sa.String(64), server_default=sa.text("gen_random_uuid()::text"),
+    )
     source_run_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     source_operation_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     source_tool_call_id: Mapped[str | None] = mapped_column(sa.String(256))

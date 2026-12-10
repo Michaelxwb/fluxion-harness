@@ -37,7 +37,7 @@ from muad_agent_worker.scheduler.service import SchedulerLoop
 from muad_contracts import ScheduleAdmissionMaterials, ScheduleAdmissionRequest, ScheduleMode
 
 from agent_worker.conftest import TenantContext
-from agent_worker.helpers import persist_task
+from agent_worker.helpers import fetch_events, persist_task
 from agent_worker.test_scheduled_v2_snapshot import make_materials
 
 pytestmark = pytest.mark.integration
@@ -330,6 +330,9 @@ async def test_fire_freezes_execution_and_advances_progress(tenant: TenantContex
 
     assert await event_types(tenant, fire.id, EntityType.FIRE) == ["EXECUTION_CREATED"]
     assert await event_types(tenant, execution_id, EntityType.EXECUTION) == ["QUEUED"]
+    [queued] = await fetch_events(tenant, execution_id)
+    assert execution.trace_id and uuid.UUID(execution.trace_id).version == 4
+    assert queued.trace_id == execution.trace_id
     assert [tenant_id for tenant_id, _payload in client.calls] == [tenant.tenant_id]
 
 

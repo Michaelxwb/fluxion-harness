@@ -21,10 +21,12 @@ from muad_agent_worker.worker.execution_outcomes import (
 )
 from muad_agent_worker.worker.executor import TaskExecutionError
 from muad_agent_worker.worker.service import WorkerLoop
+from muad_api.context import current_trace_id
 from muad_contracts import WaitKind
+from muad_logging.context import get_log_context
 
 from agent_worker.conftest import TenantContext
-from agent_worker.helpers import fetch_task, persist_task, retry_safe_snapshot
+from agent_worker.helpers import fetch_events, fetch_task, persist_task, retry_safe_snapshot
 
 
 def _now() -> datetime:
@@ -162,10 +164,12 @@ class _WaitThenFailExecutor:
     def __init__(self, waits: int) -> None:
         self.waits = waits
         self.seen_refs: list[dict[str, Any]] = []
+        self.trace_contexts: list[tuple[str, Any]] = []
 
     async def execute(self, task: TaskExecution) -> dict[str, Any]:
         payload = task.wait_payload_json if isinstance(task.wait_payload_json, dict) else {}
         self.seen_refs.append(dict(payload.get("external_ref") or {}))
+        self.trace_contexts.append((current_trace_id(), get_log_context()["trace_id"]))
         if len(self.seen_refs) <= self.waits:
             ref = {"external_task_id": "ext-1", "poll": len(self.seen_refs)}
             return _success({"wait": {"external_ref": ref, "not_before": None}})
@@ -188,6 +192,14 @@ async def test_repeated_waits_keep_retry_budget_for_real_failures(tenant: Tenant
     assert executor.seen_refs[1] == {"external_task_id": "ext-1", "poll": 1}, (
         "再次 claim 的执行必须看到上一轮 WAITING 落库的 external_ref"
     )
+    assert task.trace_id and uuid.UUID(task.trace_id).version == 4
+    assert task.trace_id != str(task.id)
+    assert executor.trace_contexts == [(task.trace_id, task.trace_id)] * 5
+    assert current_trace_id() == ""
+    assert (await fetch_task(tenant, task.id)).trace_id == task.trace_id
+    events = await fetch_events(tenant, task.id)
+    assert events and {event.trace_id for event in events} == {task.trace_id}
+
 
 
 async def test_deterministic_failure_is_not_retried(tenant: TenantContext) -> None:
