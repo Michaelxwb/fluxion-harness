@@ -78,6 +78,9 @@ CONTEXT_SUMMARY_TOKENS_METRIC: Final = "context_summary_tokens_total"
 FINALIZATION_FAILURE_HINT_MISSING_METRIC: Final = "finalization_failure_hint_missing_total"
 # 取平台设置快照的失败计数在**调用方**侧（Console 端点不可达时 Console 收不到请求）。
 PLATFORM_SETTINGS_FETCH_METRIC: Final = "platform_settings_fetch_total"
+#: 审核降级可见性（NFR-SEC-02）：宽松档（OBSERVE/FAIL_OPEN）放行但未审核的高危命令。
+#: 按实际裁决与档位分档计数，告警可对 `decision!="allow"`（或任意值）触发，不落命令正文。
+ADJUDICATION_UNREVIEWED_METRIC: Final = "adjudication_unreviewed_total"
 
 # --- 模型调用与容量（TASK-022/023；TASK-098 归口） ---------------------------------------
 #: 预占裁决按 workload（INTERACTIVE/BACKGROUND/PROBE）与结局计数：拒绝与放行都可区分。
@@ -448,6 +451,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("caller", "result"),
         "Platform settings snapshot fetches by caller and result (ok/failed)",
+    ),
+    (
+        ADJUDICATION_UNREVIEWED_METRIC,
+        COUNTER,
+        ("decision", "mode", "on_unavailable"),
+        "High-risk commands executed without review under OBSERVE/FAIL_OPEN, by decision and policy",
     ),
     # --- TASK-098：模型、准入、流与交付（此前只留日志的观测点） ---------------------------
     (

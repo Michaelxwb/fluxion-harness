@@ -15,6 +15,7 @@ from time import monotonic
 from muad_agent_core.tools import PreparedToolCall, ToolDefinition, ToolEffect, ToolPolicy, ToolPolicyDecision
 from muad_contracts.tool_runtime import ToolRetrySafety
 
+from ...metrics import ADJUDICATION_UNREVIEWED_METRIC, record_counter
 from .audit import AdjudicationDiagnostic, build_audit
 from .backend import AdjudicationBackend
 from .contracts import AdjudicationRequest, AdjudicationVerdict
@@ -239,7 +240,16 @@ class AdjudicationPolicy:
         if action is AdjudicationAction.EXECUTE:
             return ToolPolicyDecision(True, audit=audit)
         if action is AdjudicationAction.EXECUTE_UNREVIEWED:
-            # 放行但"未审核"（OFF/OBSERVE/FAIL_OPEN）：审计由 TASK-008 落；decision 记实际裁决。
+            # 放行但"未审核"（OBSERVE/FAIL_OPEN）：审计由 TASK-008 落；decision 记实际裁决。
+            # 降级可见性（NFR-SEC-02）：按裁决/档位计数，告警对 `decision!="allow"` 触发。
+            record_counter(
+                ADJUDICATION_UNREVIEWED_METRIC,
+                labels={
+                    "decision": verdict.decision,
+                    "mode": self.settings.mode.value,
+                    "on_unavailable": self.settings.on_unavailable.value,
+                },
+            )
             return ToolPolicyDecision(True, audit=audit)
         if action is AdjudicationAction.BLOCK:
             return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED, audit=audit)
