@@ -21,6 +21,16 @@ from typing import Any
 #: 审计中禁止出现的审核工具附加信息字段（防误承接）。
 _FORBIDDEN_EXTRAS = ("score", "findings", "trace", "evidence", "hits", "rules")
 
+#: 审核官自由文本（reason/deny_reason）进诊断前裁剪，避免注入控制字符或撑爆日志。
+_MAX_REASON_CHARS = 512
+
+
+def _sanitize_reason(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = "".join(ch for ch in value if ch.isprintable() or ch in "\t ")
+    return cleaned[:_MAX_REASON_CHARS]
+
 
 class AuditConsistencyError(RuntimeError):
     """审跑一致断言失败：记录的 `final_command_hash` 与下发文本 hash 不一致。"""
@@ -54,7 +64,7 @@ class AdjudicationDiagnostic:
     def as_dict(self) -> dict[str, Any]:
         return {
             "decision": self.decision,
-            "reason": self.reason,
+            "reason": _sanitize_reason(self.reason),
             "latency_ms": self.latency_ms,
             "mode": self.mode,
             "on_unavailable": self.on_unavailable,
@@ -75,7 +85,7 @@ class HumanReviewDiagnostic:
             "outcome": self.outcome,
             "reviewer_id": self.reviewer_id,
             "waited_ms": self.waited_ms,
-            "deny_reason": self.deny_reason,
+            "deny_reason": _sanitize_reason(self.deny_reason),
         }
 
 

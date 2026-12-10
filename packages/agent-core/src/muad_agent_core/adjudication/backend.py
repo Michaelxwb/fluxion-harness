@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from .contracts import AdjudicationRequest, AdjudicationVerdict
 
@@ -28,11 +28,3 @@ def backend_adjudicator_ref(backend: AdjudicationBackend) -> str:
     return ref if isinstance(ref, str) and ref else type(backend).__name__
 
 
-def build_backend(settings: Any, snapshot: Any) -> AdjudicationBackend | None:
-    """按配置选择后端实现。
-
-    TASK-001 只提供工厂骨架：尚未接入任何具体后端时返回 None，由 policy fail-closed。
-    TASK-003 在此按 `capabilities` role 解析出 `McpAdjudicationBackend`。
-    """
-    del settings, snapshot
-    return None

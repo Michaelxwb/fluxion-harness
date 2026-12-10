@@ -8,7 +8,6 @@ from muad_agent_runtime.application.adjudication import (
     AdjudicationBackend,
     AdjudicationRequest,
     AdjudicationVerdict,
-    build_backend,
     unavailable_verdict,
 )
 
@@ -72,8 +71,3 @@ async def test_protocol_is_runtime_checkable() -> None:
             return AdjudicationVerdict(decision="allow")
 
     assert isinstance(_Backend(), AdjudicationBackend)
-
-
-async def test_build_backend_placeholder_returns_none() -> None:
-    """TASK-001 工厂骨架：未接入具体后端时返回 None，交由 policy fail-closed。"""
-    assert build_backend(object(), object()) is None

@@ -510,6 +510,21 @@ class ToolExecutionPipeline:
                     outcome=policy_denied_outcome(error, decision.reason),
                 ).with_identity(identity)
                 return ToolExecutionResult(identity, result, "POLICY_DENIED"), audit
+            if audit and isinstance(audit.get("final_command_hash"), str):
+                # 延迟导入：adjudication 包会反向依赖 tools，模块级导入会成环。
+                from ..adjudication.audit import AuditConsistencyError, verify_command_hash
+
+                command = call.arguments.get("command")
+                if isinstance(command, str):
+                    try:
+                        verify_command_hash(audit["final_command_hash"], command)
+                    except AuditConsistencyError as exc:
+                        identity = self._call(call)
+                        result = ToolResult(
+                            content=ToolError("COMMAND_HASH_MISMATCH", str(exc)).content(),
+                            outcome=policy_denied_outcome("COMMAND_HASH_MISMATCH", str(exc)),
+                        ).with_identity(identity)
+                        return ToolExecutionResult(identity, result, "POLICY_DENIED"), audit
         if definition.handler is None:
             return (
                 self._failure(call, ToolError("NO_HANDLER", "no handler registered")),

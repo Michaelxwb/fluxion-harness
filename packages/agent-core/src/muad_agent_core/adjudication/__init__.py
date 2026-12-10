@@ -15,7 +15,7 @@ from .audit import (
     safe_write_audit,
     verify_command_hash,
 )
-from .backend import AdjudicationBackend, backend_adjudicator_ref, build_backend
+from .backend import AdjudicationBackend, backend_adjudicator_ref
 from .builtin_backend import (
     BuiltinVerifyAdjudicationBackend,
     build_verify_backend,
@@ -78,7 +78,6 @@ __all__ = [
     "ReviewSignal",
     "SoAdjudicationBackend",
     "build_audit",
-    "build_backend",
     "build_egress",
     "build_so_backend",
     "build_verify_backend",

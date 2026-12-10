@@ -135,3 +135,65 @@ async def test_builtin_backend_reports_source() -> None:
 
     verdict = await BuiltinVerifyAdjudicationBackend().adjudicate(_request())
     assert verdict.source == "builtin"
+
+
+@pytest.mark.asyncio
+async def test_so_backend_timeout_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from muad_agent_core.adjudication import so_backend as mod
+
+    backend = SoAdjudicationBackend("")
+    backend._lib = object()  # type: ignore[assignment]
+    monkeypatch.setattr(backend, "_invoke", lambda _p: time.sleep(0.2))
+    monkeypatch.setattr(mod, "_CALL_TIMEOUT_SECONDS", 0.01)
+    verdict = await backend.adjudicate(_request())
+    assert verdict.decision == "unavailable"
+    assert verdict.reason == "so_timeout"
+
+
+@pytest.mark.asyncio
+async def test_so_backend_result_too_large_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_core.adjudication import so_backend as mod
+
+    backend = SoAdjudicationBackend("")
+    backend._lib = object()  # type: ignore[assignment]
+    monkeypatch.setattr(backend, "_invoke", lambda _p: b"x" * (mod._MAX_RESULT_BYTES + 1))
+    verdict = await backend.adjudicate(_request())
+    assert verdict.decision == "unavailable"
+    assert verdict.reason == "result_too_large"
+
+
+@pytest.mark.asyncio
+async def test_so_backend_command_too_long_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_core.adjudication import so_backend as mod
+
+    backend = SoAdjudicationBackend("")
+    backend._lib = object()  # type: ignore[assignment]
+    request = AdjudicationRequest(
+        "c1", "x" * (mod._MAX_COMMAND_BYTES + 1), "execute", "workspace", "EXTERNAL"
+    )
+    verdict = await backend.adjudicate(request)
+    assert verdict.decision == "unavailable"
+    assert verdict.reason == "command_too_long"
+
+
+@pytest.mark.asyncio
+async def test_so_backend_missing_free_abi_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _adjudicate(_ptr: object) -> int:  # pragma: no cover - 仅作为符号存在
+        return 0
+
+    class _Lib:
+        muad_adjudicate = staticmethod(_adjudicate)  # 只导出裁决、不导出 muad_free
+
+    monkeypatch.setattr("ctypes.CDLL", lambda _path, *a, **k: _Lib())
+    backend = build_so_backend("/x.so")
+    verdict = await backend.adjudicate(_request())
+    assert verdict.decision == "unavailable"
+    assert verdict.reason == "so_abi_missing_free"

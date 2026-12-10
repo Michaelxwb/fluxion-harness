@@ -74,6 +74,9 @@ def _should_adjudicate(call: PreparedToolCall, definition: ToolDefinition | None
         return False
     if definition.retry_safety == ToolRetrySafety.READ_ONLY:
         return False
+    if call.read_operation is not None:
+        # 运行前已判定为只读操作：pipeline 会按 READ 执行，无需送审。
+        return False
     return _effective_effect(call, definition) == ToolEffect.EXTERNAL
 
 

@@ -121,7 +121,7 @@ class AdjudicationVerdict:
 
 - 接口层已支持任意形态可插拔；装配层现已内置 `builtin` 与 `so` 两种非 MCP 形态（见 §3）。
 - 要接**新的第三种形态**（如独立外部进程），扩展 `AdjudicationBackendKind` 枚举 + `_adjudication_policy` 的一个分支即可，上层无需改。
-- `packages/agent-core/src/muad_agent_core/adjudication/backend.py` 里的 `build_backend()` 工厂仍是**空骨架**，仅为预留位，不是必需路径。
+- 后端装配统一在 `executor.py` 的 `_adjudication_policy` 里完成；共享包只保留 `AdjudicationBackend` Protocol 与引用串辅助，不再提供独立工厂。
 
 ### 4.3 验证专用内置后端（仅验证，默认关闭）
 

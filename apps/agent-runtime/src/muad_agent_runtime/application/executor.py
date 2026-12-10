@@ -762,6 +762,15 @@ class AgentRunnerExecutor:
             delta_window if delta_window is not None else delta_window_from_settings(process_settings())
         )
 
+    async def _safe_record_audit(self, **kwargs: Any) -> None:
+        """审计写失败只告警，不能反过来影响工具执行结果。"""
+        if self._audit is None:
+            return
+        try:
+            await self._safe_record_audit(**kwargs)
+        except Exception:
+            logger.warning("tool call audit write failed", exc_info=True)
+
     async def run(self) -> AsyncIterator[ExecutorEvent]:
         queue: asyncio.Queue[ExecutorEvent] = asyncio.Queue()
         cancelled = self._cancel_event
@@ -2052,7 +2061,7 @@ class ToolCallRecorder:
                 )
                 adjudication = adjudication_columns(event.audit)
                 diagnostic = merge_adjudication_diagnostic(diagnostic, event.audit)
-                await self._audit.record_tool_call(
+                await self._safe_record_audit(
                     tool_call_id=call.call_id,
                     tool_name=call.tool_name,
                     tool_kind=_tool_kind(call.tool_name),
@@ -2196,7 +2205,7 @@ class ToolCallRecorder:
             retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(outcome)
             adjudication = adjudication_columns(record.audit)
             diagnostic = merge_adjudication_diagnostic(diagnostic, record.audit)
-            await self._audit.record_tool_call(
+            await self._safe_record_audit(
                 tool_call_id=call_id,
                 tool_name=record.definition.name,
                 tool_kind=_tool_kind(record.definition.name),

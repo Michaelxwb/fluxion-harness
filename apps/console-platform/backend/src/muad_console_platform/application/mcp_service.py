@@ -323,6 +323,14 @@ class McpService:
         if payload.transport is not None and payload.transport != VALID_TRANSPORT:
             raise _invalid_config()
         _validate_endpoint(payload.endpoint)
+        if payload.capabilities is not None:
+            validate_capabilities(
+                payload.capabilities,
+                catalog_tool_names=set(),
+                other_adjudicator_exists=await self._other_adjudicator_exists(
+                    tenant_id, exclude_id=uuid.uuid4()
+                ),
+            )
         server = McpServer(
             tenant_id=tenant_id,
             key=payload.key,

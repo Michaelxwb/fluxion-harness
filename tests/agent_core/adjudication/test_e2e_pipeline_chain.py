@@ -432,6 +432,28 @@ def test_e2e_hash_mismatch_is_fail_closed() -> None:
         verify_command_hash(recorded, "echo b")
 
 
+async def test_e2e_pipeline_rejects_audit_command_hash_mismatch() -> None:
+    """pipeline 自身在执行前校验审计 hash：allow + 不一致 → 拒绝且 handler 不跑。"""
+    from muad_agent_core.tools import ToolPolicyDecision
+
+    ran: list[dict[str, Any]] = []
+    registry = _execute_registry(ran)
+
+    class _BadHashPolicy:
+        def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
+            return ToolPolicyDecision(True, audit={"final_command_hash": command_hash("echo b")})
+
+    pipeline = ToolExecutionPipeline(registry=registry, policy=_BadHashPolicy())
+    prepared = pipeline.prepare(
+        call_id="c-mismatch", tool_name="execute", arguments={"command": "echo a"}
+    )
+    result = await pipeline.execute(prepared)
+
+    assert ran == []
+    assert result.status == "POLICY_DENIED"
+    assert result.result.outcome.error_code == "COMMAND_HASH_MISMATCH"
+
+
 # ---------------------------------------------------------------------------
 # 防御：prepare 阶段冻结事实里 effect 被提升为 EXTERNAL（与审核触发条件一致）
 # ---------------------------------------------------------------------------
