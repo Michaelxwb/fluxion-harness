@@ -115,7 +115,7 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 |----|------|------|---------|
 | RULE-01 | 业务规则 | 执行类调用（`effect=EXTERNAL` 且非只读）100% 经审核卡点 | S-01 |
 | RULE-02 | 系统约束 | 拿不到 allow（无后端/异常/超时/格式异常）默认不执行（fail-closed） | E-01 |
-| RULE-03 | 业务规则 | `review` 转人工，一条命令一次确认，批准后以同一 `tool_call_id`+冻结参数重放 | S-02 |
+| RULE-03 | 业务规则 | `review` 转人工，一条命令一次确认：批准后以同一 `tool_call_id`+冻结参数重放；同一命令（同 `final_command_hash`）本 Run 内再次出现直接执行、不再重复送审，失败回传真实错误 | S-02 / E-07 |
 | RULE-04 | 系统约束 | 送审文本 == 下发文本（逐字节），`final_command_hash` 不等则不执行+告警 | E-04 |
 | RULE-05 | 业务规则 | 含 review 命令的定时/批量任务建任务时即拒绝 | S-04 |
 | RULE-06 | 系统约束 | `auth_secret` 不进 auth_config/审计/Snapshot/API 响应 | E-05 |
@@ -474,7 +474,12 @@ sequenceDiagram
 
 **关键实现点**：
 - 需要一个「已批准冻结调用」的登记（按 `tool_call_id`），使重放时 policy 层识别"该调用已被人工批准 → 跳过 adjudication"。**该豁免仅作用于 adjudication，不豁免 `_preflight_gate`（gate）/ `prepare_execution` 其余校验 / hash 断言**。登记随 checkpoint 持久化，跨挂起/恢复不丢。
+- **批准记忆下沉到命令身份（`final_command_hash`）**：一次批准后，**同一命令串**在本 Run 内再次被模型提交（新的 `tool_call_id`、相同 `final_command_hash`）时**直接执行、不再二次送审**——避免"批准一次→执行失败/原样重试→又被拦→又要批准"的死循环（"不该出现多次审核"）。判定与持久化：`runner` 在重放批准时把 `final_command_hash` 记入本 Run 的 `approved_command_hashes`（随 checkpoint 持久化、恢复时读回）；`_prepare_call` 捕获 review 信号时若命中该集合则经 `prepare_execution(skip_policy=True)` **跳过 adjudication 卡点**、按模型本次真实入参直接执行，**真实结果/错误原文回传模型与用户**用于优化命令。命令一旦改动（hash 变化）即视为新命令，重新送审（审跑一致）。拒绝仍按 `tool_call_id` 处理，互不影响。
 - 重放**必须**使用 checkpoint 里的冻结参数原文与复用的 `final_command_hash`，禁止模型重新生成命令文本（否则违反 D5）。
+- **裁决器工具不向模型暴露（单一审核入口）**：`capabilities` 声明了 `role`（如 `COMMAND_ADJUDICATOR`）的工具属于**运行时审核能力**，`executor` 在构造"注册给模型的 MCP 工具清单"时把这些 role 工具摘除；裁决后端仍用完整 `request.mcp_servers`（`_make_policy`），审核能力不变。效果：模型看不到 inspector 工具、不会自行"预检→`ask_user`→再 `execute`"，命令审批只经运行时对 `execute` 的**那一次 `command_review`**（配合 `execute` 工具描述里的"直接执行、不要用 `ask_user` 预确认"指令）。同服务器的非 role 工具不受影响；若需连 sibling 检测工具也隐藏，把它在 `capabilities` 里也声明为 role，无需改代码。
+- **送审路由归策略层（skill 路由预留）**：某条工具/skill 是否送审，由 `AdjudicationPolicy` 依工具 `effect`/风险标记决定（高危 skill→`review`，未标记→`allow`）。这与"模型能否看到裁决工具"是两件事，互不影响；后续"高危 skill 强制审核"只需在策略层按 skill 风险标记路由，无需改动模型工具暴露。
+- **中期方向（库版 backend）**：`AdjudicationBackend` 已是 Protocol，policy 与之解耦；可新增进程内 `BuiltinAdjudicationBackend`（直接 import 审核逻辑）并用配置在 MCP / 库版之间切换。库版从结构上根除"模型误调审核器"问题，也不引入外部 MCP 的网络跳数；代价是审核逻辑与 runtime 发版耦合。
+- **配置面（Console UI）**：MCP 的 `capabilities` 声明输入框归入「高级设置」；其提示文案说明"声明了 `role` 的工具属运行时直接调用、不暴露给模型，以防模型自行发现并调用一次"，让配置者理解 role 工具为何对模型不可见。
 - 超时（D6）：挂起沿用 `RunInterrupt.expires_at`（= Run deadline），到时按 deny 处理并计入 Run deadline。
 
 **与快照规则的对应（A3，必须钉死——否则重启恢复会误判）**：

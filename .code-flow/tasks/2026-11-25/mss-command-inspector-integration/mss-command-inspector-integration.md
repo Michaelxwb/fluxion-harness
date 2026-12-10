@@ -233,7 +233,7 @@
   - mcp_allow_fix PASS exit=0
 ## TASK-005: review 重放机制：PENDING_REVIEW 与批准冻结重放
 
-- **Status**: done
+- **Status**: in_progress
 - **Depends**: TASK-004
 - **Source**: mss-command-inspector-integration.backend.design.md#3.2.4, #3.5.3
 - **Scenarios**: S-02, E-04, B-02
@@ -284,9 +284,11 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
   - restart PASS exit=0
 ## TASK-006: review 人工确认：COMMAND_REVIEW 中断与双通道
 
+> **⚠️ 接线缺失返工（2026-12-08）**：端到端验证发现 COMMAND_REVIEW 的"答复受理→批准登记→重放"链路未接线——`_persist_human_resume` 只认 `HUMAN_INPUT`（对 COMMAND_REVIEW 抛 `HUMAN_INPUT_CLOSED`），`resolve_generic_interrupts` 的 COMMAND_REVIEW 分支与 `approved_call_ids`/`policy.approved_reviews` 均已定义但无调用点（死代码）。原 checklist 勾 `[x]` 仅靠 `test_command_review_card.py` 单元测试，未覆盖端到端链路。现状回退 in_progress，补接线 + 超时处理 + 链路测试。
+
 > **⚠️ 呈现形态变更（2026-12-08）**：`ask_user` 已改为普通文本问题（提交 `b02e7dff`），`ConfirmationCard`/`WebchatConfirmation` 结构化确认卡形态**已废弃**、前端卡片组件已移除。review 待确认的**目标形态**为"待确认文本提示 + 用户文本回复批准/拒绝"（见 design §3.4.3、PRD FEAT-04）。下方任务描述与原 checklist 保留 2026-12-01 的卡片实现记录。**对齐已完成（2026-12-08）**：`human_question._suspend_command_review` 已改为发一条 `ASSISTANT_MESSAGE` 文本提示（`card.py` 的 `command_review_prompt`），不再产 `confirmation`/`INTERRUPT_REQUIRED` 卡片载荷；`run_resume` 侧仍用 `normalize_decision` 收敛 approve/reject。
 
-- **Status**: done
+- **Status**: in_progress
 - **Depends**: TASK-005
 - **Source**: mss-command-inspector-integration.backend.design.md#3.4.3
 - **Scenarios**: S-02, S-02b, B-02, E-03
