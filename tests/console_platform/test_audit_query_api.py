@@ -865,3 +865,97 @@ async def test_task_only_records_are_not_dropped(
     detail = await _page(client, tenant, view="detail", page_size=50)
     assert str(audit_id) in {str(item["audit_id"]).lower() for item in operation["items"]}
     assert str(task_id) in {str(item["task_id"]).lower() for item in detail["items"]}
+
+
+@pytest.fixture
+async def operation_groups(tenant: TenantContext, audit_seed: AuditSeed) -> AsyncIterator[AuditSeed]:
+    run_id = audit_seed.run_id
+    deleted_run = uuid.uuid4()
+    task_first, task_last = sorted([uuid.uuid4(), uuid.uuid4()])
+    other_tenant = f"test-{uuid.uuid4()}"
+    async with get_session_factory()() as session:
+        await session.execute(text("""
+            INSERT INTO runtime.run_record (id, tenant_id, conversation_id, user_id, agent_id,
+                                            status, input_text, trace_id, is_deleted)
+            SELECT :deleted_run, tenant_id, conversation_id, user_id, agent_id,
+                   status, input_text, trace_id, true
+              FROM runtime.run_record WHERE id = :run_id
+        """), {"deleted_run": deleted_run, "run_id": run_id})
+        await session.execute(text("""
+            INSERT INTO runtime.egress_audit
+                   (id, tenant_id, run_id, task_id, user_id, operation, result_status, is_deleted,
+                    target_type, target, policy_decision, create_time)
+            VALUES (:id, :tenant, :run, :task, :user, :action, :status, :deleted, 'HTTP', 'egress.test',
+                    :decision, now() + make_interval(mins => :offset))
+        """), [
+            {"id": audit_id, "tenant": owner, "run": run, "task": task, "user": audit_seed.user_id,
+             "action": action, "status": status, "deleted": deleted, "offset": offset,
+             "decision": "DENY" if status == "BLOCKED" else "ALLOW"}
+            for audit_id, owner, run, task, action, status, deleted, offset in [
+                (uuid.uuid4(), tenant.tenant_id, run_id, None, "WEBCHAT", "OK", False, 1),
+                (task_first, tenant.tenant_id, run_id, run_id, "task-blocked", "BLOCKED", False, 2),
+                (task_last, tenant.tenant_id, run_id, run_id, "task-latest", "OK", False, 2),
+                (uuid.uuid4(), tenant.tenant_id, deleted_run, None, "orphan", "OK", False, 3),
+                (uuid.uuid4(), tenant.tenant_id, run_id, None, "deleted", "BLOCKED", True, 4),
+                (uuid.uuid4(), other_tenant, run_id, None, "foreign", "BLOCKED", False, 4),
+            ]
+        ])
+        await session.commit()
+    try:
+        yield audit_seed
+    finally:
+        async with get_session_factory()() as session:
+            await session.execute(
+                text("DELETE FROM runtime.egress_audit WHERE tenant_id = :tenant_id"),
+                {"tenant_id": other_tenant},
+            )
+            await session.commit()
+
+
+@pytest.mark.integration
+async def test_operation_group_ownership_and_page_boundaries(
+    client: AsyncClient, tenant: TenantContext, operation_groups: AuditSeed
+) -> None:
+    first, second, empty = [
+        await _page(client, tenant, page=page, page_size=2) for page in (1, 2, 3)
+    ]
+    assert first["total"] == second["total"] == empty["total"] == 4
+    assert empty["items"] == []
+    orphan, task = first["items"]
+    run, config = second["items"]
+    assert (orphan["audit_type"], orphan["action"]) == ("EGRESS", "orphan")
+    assert (config["audit_type"], config["resource_id"]) == ("CONFIG", str(operation_groups.agent_id))
+    assert (run["audit_type"], run["result_status"]) == ("RUN", "SUCCESS")
+    assert run["audit_id"] == str(operation_groups.run_id)
+    assert task["run_id"] == task["task_id"] == run["audit_id"]
+    assert (task["audit_type"], task["action"], task["result_status"]) == ("EGRESS", "task-latest", "BLOCKED")
+    assert (task["egress_count"], task["egress_blocked_count"]) == (2, 1)
+    assert (run["egress_count"], run["egress_blocked_count"]) == (2, 1)
+
+    detail = {"view": "detail", "audit_type": "EGRESS"}
+    run_calls = await _page(client, tenant, run_id=run["audit_id"], **detail)
+    task_calls = await _page(client, tenant, task_id=task["task_id"], **detail)
+    assert [item["action"] for item in run_calls["items"]] == ["WEBCHAT", "mcp.tool"]
+    assert [item["action"] for item in task_calls["items"]] == ["task-latest", "task-blocked"]
+    assert task_calls["items"][0]["audit_id"] == task["audit_id"]
+
+
+@pytest.mark.integration
+async def test_operation_filters_apply_before_egress_aggregation(
+    client: AsyncClient, tenant: TenantContext, operation_groups: AuditSeed
+) -> None:
+    denied = await _page(client, tenant, keyword=operation_groups.egress_target)
+    (item,) = denied["items"]
+    assert denied["total"] == 1
+    assert (item["audit_type"], item["action"], item["result_status"]) == ("EGRESS", "mcp.tool", "DENIED")
+    assert "egress_count" not in item and "egress_blocked_count" not in item
+
+    webchat = await _page(client, tenant, action="WEBCHAT")
+    (run,) = webchat["items"]
+    assert webchat["total"] == 1 and run["audit_id"] == str(operation_groups.run_id)
+    assert (run["egress_count"], run["egress_blocked_count"]) == (1, 0)
+
+    blocked = await _page(client, tenant, result_status="BLOCKED")
+    (task,) = blocked["items"]
+    assert blocked["total"] == 1 and task["action"] == "task-blocked"
+    assert task["result_status"] == "BLOCKED" and "egress_count" not in task
