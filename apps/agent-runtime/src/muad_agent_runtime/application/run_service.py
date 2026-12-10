@@ -116,6 +116,8 @@ from ..metrics import (
     record_reason,
 )
 from .activity_messages import activity_messages
+from muad_agent_core.adjudication.settings import AdjudicationSettings
+
 from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .async_tools.continuation_service import (
     ExecutionIdentity,
@@ -339,6 +341,8 @@ def _raise_expected_interrupt_closed(
 
 
 PROMPT_TEMPLATE_VERSION = "1"
+#: `policy_json` 里冻结的审核开关段（mode/on_unavailable/enabled/backend），随 Run 冻结。
+ADJUDICATION_POLICY_KEY = "adjudication"
 
 
 def snapshot_policy(
@@ -348,6 +352,7 @@ def snapshot_policy(
     pool: PoolExecutionPolicy | None = None,
     members: Sequence[MemberRef] | None = None,
     summary_members: Sequence[MemberRef] | None = None,
+    adjudication: AdjudicationSettings | None = None,
 ) -> dict[str, Any]:
     """Run 侧 execution snapshot 的执行期策略——`policy_json` 的唯一构建口径。
 
@@ -412,6 +417,15 @@ def snapshot_policy(
         policy[SUMMARY_MODEL_MEMBERS_POLICY_KEY] = [
             frozen_member_payload(member) for member in summary_members
         ]
+    if adjudication is not None:
+        # 审核开关随 Run 冻结：只影响新 Run，之后改环境变量不影响已建/在飞 Run。
+        policy[ADJUDICATION_POLICY_KEY] = {
+            "adjudication_mode": adjudication.mode.value,
+            "on_unavailable": adjudication.on_unavailable.value,
+            "enabled": adjudication.enabled,
+            "adjudication_backend": adjudication.backend.value,
+            "adjudication_so_path": adjudication.so_path,
+        }
     return policy
 
 
@@ -735,7 +749,15 @@ def build_snapshot(
     effective = replace(defaults, agent_policy=AgentPolicy.from_runtime_config(
         resolved.agent.runtime_config, base=defaults.agent_policy,
     ))
-    policy = snapshot_policy(settings, effective, summary_model, pool, members, summary_members)
+    policy = snapshot_policy(
+        settings,
+        effective,
+        summary_model,
+        pool,
+        members,
+        summary_members,
+        adjudication=AdjudicationSettings.from_env(),
+    )
     policy["egress_budget"] = resolve_egress_budget(
         resolved.agent.runtime_config.get("egress_budget", {})
     ).model_dump(mode="json")
@@ -3533,6 +3555,7 @@ class RunService:
             if run.execution_epoch > 1 else ActiveSkillContext()
         )
         merged_messages = skill_context.merge(history.messages)
+        frozen_adjudication = (run.policy_json or {}).get(ADJUDICATION_POLICY_KEY)
         return await self._executor_factory(
             ExecutorRequest(
                 agent=agent,
@@ -3567,6 +3590,12 @@ class RunService:
                 runtime_events=port,
                 deadline_at=run.deadline_at,
                 unattended=run.unattended,
+                # 从 Run 快照读回审核开关；无冻结段（旧 Run）时回退 from_env。
+                adjudication=(
+                    AdjudicationSettings.parse(frozen_adjudication)
+                    if frozen_adjudication is not None
+                    else None
+                ),
                 event_batch_size=async_policy.event_batch_size,
                 parallel_limit=async_policy.parallel_limit,
                 execution_identity=ExecutionIdentity.of(run),
