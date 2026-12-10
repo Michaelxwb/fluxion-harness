@@ -30,6 +30,10 @@ COPY migrations /app/migrations
 COPY packages /app/packages
 COPY apps/agent-runtime /app/apps/agent-runtime
 
+# 审核 so 后端（产物见 deploy/artifacts/adjudication/README.md；二进制不入库）
+COPY deploy/artifacts/adjudication/libmuad_adjudicate.so /app/lib/libmuad_adjudicate.so
+RUN chmod 755 /app/lib/libmuad_adjudicate.so
+
 RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation \
       /app/packages/* \
       /app/apps/agent-runtime \
