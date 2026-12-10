@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from muad_agent_core.tools import PreparedToolCall, ToolPolicyDecision
 from muad_agent_worker.application.agentic.tools import (
@@ -12,15 +14,18 @@ from muad_agent_worker.application.agentic.tools import (
 
 
 class _Adjudication:
-    def __init__(self, allowed: bool) -> None:
+    def __init__(self, allowed: bool, audit: dict | None = None) -> None:
         self.allowed = allowed
+        self.audit = audit
         self.calls: list[PreparedToolCall] = []
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
         self.calls.append(call)
         if self.allowed:
-            return ToolPolicyDecision(True)
-        return ToolPolicyDecision(False, "blocked by task adjudication", "COMMAND_BLOCKED")
+            return ToolPolicyDecision(True, audit=self.audit)
+        return ToolPolicyDecision(
+            False, "blocked by task adjudication", "COMMAND_BLOCKED", audit=self.audit
+        )
 
 
 def _call(name: str) -> PreparedToolCall:
@@ -68,3 +73,37 @@ def test_without_adjudication_allowlisted_tool_is_allowed() -> None:
 
     assert isinstance(decision, ToolPolicyDecision)
     assert decision.allowed is True
+
+
+_AUDIT = {
+    "adjudication_decision": "review",
+    "adjudicator_ref": "so:libmuad_adjudicate.so@abc123",
+    "final_command_hash": "sha256:deadbeef",
+    "diagnostic_json": {"mode": "ENFORCE"},
+}
+
+
+async def test_denied_adjudication_logs_full_audit_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """阶段 1 日志审计：拒绝时记录 decision/mode/adjudicator/final_hash，但不含命令正文。"""
+    with caplog.at_level(logging.WARNING):
+        await _registry(_Adjudication(False, audit=_AUDIT)).policy(_call("execute"))
+
+    assert "task command adjudication denied" in caplog.text
+    assert "decision=review" in caplog.text
+    assert "mode=ENFORCE" in caplog.text
+    assert "adjudicator=so:libmuad_adjudicate.so@abc123" in caplog.text
+    assert "final_hash=sha256:deadbeef" in caplog.text
+
+
+async def test_allowed_adjudication_logs_audit_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """放行也要留审核痕迹，级别为 INFO。"""
+    audit = {**_AUDIT, "adjudication_decision": "allow"}
+    with caplog.at_level(logging.INFO):
+        await _registry(_Adjudication(True, audit=audit)).policy(_call("execute"))
+
+    assert "task command adjudication allowed" in caplog.text
+    assert "decision=allow" in caplog.text

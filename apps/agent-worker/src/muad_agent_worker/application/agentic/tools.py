@@ -177,12 +177,34 @@ class AgenticToolRegistry:
 
     async def _adjudicated(self, call: PreparedToolCall) -> ToolPolicyDecision:
         decision = await self.adjudication(call)  # type: ignore[misc]
-        if not decision.allowed:
-            # 阶段 1 只做结构化日志（审核审计落库另议）；不记录命令正文。
-            _LOGGER.warning(
-                "task command adjudication denied tool=%s code=%s reason=%s",
+        audit = decision.audit
+        if audit is None:
+            return decision
+        # 阶段 1 只做结构化日志（审计落库另议）；不记录命令正文，字段与 tool_call_audit 三列对齐。
+        diagnostic = audit.get("diagnostic_json") or {}
+        mode = diagnostic.get("mode") if isinstance(diagnostic, dict) else None
+        if decision.allowed:
+            _LOGGER.info(
+                "task command adjudication allowed tool=%s call_id=%s decision=%s mode=%s"
+                " adjudicator=%s final_hash=%s",
                 call.tool_name,
+                call.call_id,
+                audit.get("adjudication_decision"),
+                mode,
+                audit.get("adjudicator_ref"),
+                audit.get("final_command_hash"),
+            )
+        else:
+            _LOGGER.warning(
+                "task command adjudication denied tool=%s call_id=%s decision=%s mode=%s"
+                " code=%s adjudicator=%s final_hash=%s reason=%s",
+                call.tool_name,
+                call.call_id,
+                audit.get("adjudication_decision"),
+                mode,
                 decision.error_code,
+                audit.get("adjudicator_ref"),
+                audit.get("final_command_hash"),
                 decision.reason,
             )
         return decision
