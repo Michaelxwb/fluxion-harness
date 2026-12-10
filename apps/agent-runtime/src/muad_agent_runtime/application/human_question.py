@@ -30,6 +30,16 @@ from .suspension_slot import SuspensionSlot
 _REVIEW_PENDING_NAMESPACE = UUID("6f3b9c1e-2a47-4d8b-9e5a-0c7d3f1b2a90")
 
 
+def command_review_interrupt_id(run_id: object, call_id: str) -> UUID:
+    """命令审核中断的稳定 id：同一 Run 的同一条命令重入挂起时复用，避免重复中断。"""
+    return uuid5(_REVIEW_PENDING_NAMESPACE, f"command-review-interrupt:{run_id}:{call_id}")
+
+
+def command_review_prompt_event_id(run_id: object, call_id: str) -> UUID:
+    """命令审核提示事件的稳定 id/source_event_id：重入挂起时命中去重，不重复提示。"""
+    return uuid5(_REVIEW_PENDING_NAMESPACE, f"command-review-prompt:{run_id}:{call_id}")
+
+
 class HumanQuestion:
     def __init__(
         self,
@@ -212,9 +222,11 @@ class HumanQuestion:
             str(frozen.get("command", "")) if isinstance(frozen, Mapping) else ""
         )
         reason = str(review.get("reason", ""))
-        interrupt_id = uuid4()
         async with self._factory.begin() as session:
             run, saved, now = await locked_confirmation_execution(session, self._identity)
+            review_call_id = str(review.get("tool_call_id", ""))
+            # 稳定 id：同一 Run 的同一条待审批命令重入挂起时复用，避免重复中断/重复提示。
+            interrupt_id = command_review_interrupt_id(run.id, review_call_id)
             # 方案甲：转人工挂起前，为本回合每条被 review 拦下的命令补一条 canonical
             # TOOL_CALL 合成结果（待审批、未执行），让完整回合校验(声明:结果 1:1)通过，
             # 并把"故意未执行"变成可追踪状态。只写 canonical 事件、不写审计行——审计按
@@ -223,26 +235,27 @@ class HumanQuestion:
             await self._emit_review_pending_events(session, run, progress)
             progress_row = await _write_checkpoint(session, run, saved, progress, now)
             prompt = command_review_prompt(command_text, reason)
-            session.add(
-                RunInterrupt(
-                    id=interrupt_id,
-                    tenant_id=run.tenant_id,
-                    run_id=run.id,
-                    conversation_id=run.conversation_id,
-                    interrupt_type=COMMAND_REVIEW_INTERRUPT,
-                    prompt_text=prompt,
-                    status="WAITING",
-                    # 文本问答无固定选项；命令/原因/tool_call_id 存入 proposal。tool_call_id
-                    # 是"人工裁决 → 待重放命令"的稳定关联键，恢复时据此回填 review_outcome。
-                    options_json=[],
-                    proposal_json={
-                        "command": command_text,
-                        "reason": reason,
-                        "tool_call_id": str(review.get("tool_call_id", "")),
-                    },
-                    expires_at=run.deadline_at,
+            if await session.get(RunInterrupt, interrupt_id) is None:
+                session.add(
+                    RunInterrupt(
+                        id=interrupt_id,
+                        tenant_id=run.tenant_id,
+                        run_id=run.id,
+                        conversation_id=run.conversation_id,
+                        interrupt_type=COMMAND_REVIEW_INTERRUPT,
+                        prompt_text=prompt,
+                        status="WAITING",
+                        # 文本问答无固定选项；命令/原因/tool_call_id 存入 proposal。tool_call_id
+                        # 是"人工裁决 → 待重放命令"的稳定关联键，恢复时据此回填 review_outcome。
+                        options_json=[],
+                        proposal_json={
+                            "command": command_text,
+                            "reason": reason,
+                            "tool_call_id": str(review.get("tool_call_id", "")),
+                        },
+                        expires_at=run.deadline_at,
+                    )
                 )
-            )
             run.status, run.lease_owner, run.lease_until, run.update_time = (
                 RunStatus.WAITING_INPUT,
                 None,
@@ -250,9 +263,10 @@ class HumanQuestion:
                 now,
             )
             writer = EventWriter(session)
-            event_id = uuid4()
+            event_id = command_review_prompt_event_id(run.id, review_call_id)
             # 题干就是一条普通助手消息：与普通 ask_user 文本问答同构，历史与 SSE
             # 读同一份 canonical 事实，客户端不需要解析卡片或调用 Run 专有 resume 接口。
+            # source_event_id 复用同一稳定键：重入挂起时命中去重，不重复落提示。
             progress_row.context_upto_seq = await writer.append(
                 tenant_id=run.tenant_id,
                 conversation_id=run.conversation_id,
@@ -261,6 +275,7 @@ class HumanQuestion:
                 event_type="ASSISTANT_MESSAGE",
                 payload={"text": prompt},
                 event_id=event_id,
+                source_event_id=event_id,
                 stream_type="message.completed",
             )
             await writer.append_run_stage(

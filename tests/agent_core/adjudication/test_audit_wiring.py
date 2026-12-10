@@ -36,6 +36,7 @@ from muad_agent_core.adjudication.audit import (
     adjudication_columns,
     merge_adjudication_diagnostic,
 )
+from muad_agent_core.adjudication.settings import AdjudicationMode
 from muad_agent_runtime.application.mcp_runtime_adapter import (
     McpServerDefinition,
     McpToolDefinition,
@@ -127,7 +128,12 @@ def _catalog_server() -> McpServerDefinition:
     )
 
 
-def _pipeline(registry: ToolRegistry, audit: _RecordingAudit, payload: dict) -> ToolExecutionPipeline:
+def _pipeline(
+    registry: ToolRegistry,
+    audit: _RecordingAudit,
+    payload: dict,
+    settings: AdjudicationSettings | None = None,
+) -> ToolExecutionPipeline:
     resolved = find_role([_catalog_server()], COMMAND_ADJUDICATOR)
     assert resolved is not None
     backend = McpAdjudicationBackend(resolved, _Adapter(payload))
@@ -136,7 +142,7 @@ def _pipeline(registry: ToolRegistry, audit: _RecordingAudit, payload: dict) -> 
         backend=backend,
         adjudicator_ref=backend.adjudicator_ref,
         resolve_definition=registry.get,
-        settings=AdjudicationSettings(),
+        settings=settings or AdjudicationSettings(),
     )
     return ToolExecutionPipeline(registry=registry, audit=audit, policy=policy)
 
@@ -167,6 +173,27 @@ async def test_block_path_carries_adjudication_columns_to_audit() -> None:
     kwargs = adjudication_columns(audit.last.audit)
     assert kwargs["adjudication_decision"] == "block"
     assert kwargs["final_command_hash"] == command_hash("rm -rf /")
+
+
+async def test_observe_mode_allows_but_still_writes_block_audit() -> None:
+    """OBSERVE：放行执行，但审计仍记录真实裁决 block 与 mode=OBSERVE（高风险放行留痕）。"""
+    audit = _RecordingAudit()
+    pipeline = _pipeline(
+        _execute_registry(),
+        audit,
+        {"data": {"decision": "block", "reason": "danger"}},
+        settings=AdjudicationSettings(mode=AdjudicationMode.OBSERVE),
+    )
+    prepared = pipeline.prepare(
+        call_id="c-observe", tool_name="execute", arguments={"command": "rm -rf /"}
+    )
+    result = await pipeline.execute(prepared)
+    assert result.status == "SUCCEEDED"  # OBSERVE 下不拦截
+
+    kwargs = adjudication_columns(audit.last.audit)
+    assert kwargs["adjudication_decision"] == "block"
+    merged = merge_adjudication_diagnostic({}, audit.last.audit)
+    assert merged["adjudication"]["mode"] == "OBSERVE"
 
 
 def test_adjudicator_self_call_is_not_adjudicated() -> None:
