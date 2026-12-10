@@ -500,7 +500,10 @@ async def test_due_window_notice_uses_original_stream_and_live_run_state(
     )
     initial = _command(DeliveryKind.DELTA, text="visible text", **command_fields)
     assert (await executor.execute(initial)).status is CommandStatus.DELIVERED
-    notice = "企微流式回复即将达到 10 分钟上限，任务将在后台继续执行。完成后会在本会话发送结果。"
+    notice = (
+        "企微流式回复即将达到 10 分钟上限，任务将在后台继续执行，完成后会在本会话发送结果，"
+        "请勿重复发起新对话。如需终止，请发送 /stop"
+    )
     registration = _command(DeliveryKind.BIND_REPLY_WINDOW, text=notice, **command_fields)
     assert (await executor.execute(registration)).status is CommandStatus.ACCEPTED
     origin = int(await redis.hget(redis_key, "stream_started_ms"))
