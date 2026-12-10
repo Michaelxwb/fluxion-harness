@@ -5,8 +5,10 @@
 > 编写日期：2026-12-10
 > **部署状态（2026-12-10 20:02 已部署）**：代码已同步到 `/opt/muad`，DB 已迁移到 `0068`，
 > `/opt/muad/.env` 已设 `MUAD_ADJUDICATION_TASKS_ENABLED=1`，`agent-runtime`/`agent-worker` 已重建。
-> 注意：runtime 镜像缺 main 新增的 `muad_agent_tools` 包，因远端拉不到 base image 无法 rebuild，
-> 已在容器内 `pip install -e` 临时补装；后续 `--force-recreate` 前必须 rebuild 镜像，否则 runtime 会再次起不来。
+> 注意：合并 main 后 runtime 新增依赖 `muad_agent_tools`，旧镜像未包含。已在 `compose.mount.yaml`
+> 的 `PYTHONPATH` 补 `/app/packages/agent-tools/src`（bind mount 代码直接可见），无需重建镜像即可 import；
+> 同时把 `STATIC_DIR` 改为可由 `.env` 覆盖，指向 `apps/console-platform/frontend/dist`——否则 rsync
+> `--delete` 会清空镜像默认的 `/app/build/frontend/dist`，导致页面 404（`COMMON_NOT_FOUND`）。
 
 ## 1. 验收目标
 
