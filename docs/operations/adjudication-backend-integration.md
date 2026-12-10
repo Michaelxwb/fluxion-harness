@@ -390,17 +390,9 @@ docker run --rm -v "$PWD":/src -w /src \
 
 > 注意：`golang` 镜像里不要用 `bash -l`，login shell 会重置 PATH 导致 `go: command not found`；用绝对路径或 `bash -c`。
 
-**B. 仓库内 C 占位参考（仅打通链路）**
+**B. 参考实现位置**
 
-`scripts/adjudication-so/` 里的 C 实现只做一组保守危险片段匹配（命中即 `block`，否则 `allow`），**不是生产策略**，用于无 Go 环境时验证 ABI：
-
-| 内容 | 位置 |
-|---|---|
-| C 源码 | `scripts/adjudication-so/muad_adjudicate.c` |
-| 构建 | `scripts/adjudication-so/Makefile`、`build.sh`（用 docker gcc 镜像编译） |
-| ABI 自检 | `scripts/adjudication-so/verify_abi.py` |
-
-编译产物 `*.so` 不入库（`.gitignore` 已忽略），源码入库。
+so 的 ABI 与参考实现由 `cmdinspect-core` 仓库提供（`cmd/cshared`）。本仓不再内置 C 占位实现、构建脚本与 ABI 自检；本地没有 Go 产物时，用 `builtin` 后端验证上层链路。
 
 ### 7.3 切换步骤
 
@@ -413,6 +405,8 @@ docker run --rm -v "$PWD":/src -w /src \
 ### 7.4 把 so 编进镜像并长期维护
 
 生产镜像应**内置** so，不依赖宿主机挂载。维护分四件事：产物归谁、怎么进镜像、怎么升级回滚、内容与机制怎么分离。
+
+> 说明：当前实现采用**运行时挂载**（见 §7.3 第 5 点），镜像不再 `COPY` 制品；本节是制品库/镜像内建的目标方案留档。
 
 **1) 产物归属：core 仓库产出，fluxion 消费**
 
@@ -454,13 +448,13 @@ RUN chmod 755 /app/lib/libmuad_adjudicate.so
 
 so 只编机制；prompt（Catalog/Scene）、外部规则、模型参数都走配置（§6.2）。因此日常调判定口径**不改镜像、不重编 so**，只改配置/文件并重启进程即可。
 
-**5) 短期落地（当前采用）：产物放仓库**
+**5) 短期落地（当前采用）：运行时挂载，不打进镜像**
 
-正式接入制品库 / CI 之前，用最简做法：把 `cmdinspect-core` 编译产物放进本仓 `deploy/artifacts/adjudication/`，两个执行镜像直接 `COPY` 到 `/app/lib/`（`build/docker-build/Dockerfile.agent-runtime` 与 `Dockerfile.agent-worker` 已加好）。约定：
+制品不放进本仓、也不打进任何镜像。部署侧把 `cmdinspect-core` 编译出的 `libmuad_adjudicate.so` 放到宿主机，并挂载/拷贝到 `MUAD_ADJUDICATION_SO_PATH` 指向的路径即可：
 
-- `deploy/artifacts/adjudication/libmuad_adjudicate.so`（及 `.sha256`）由 core 编译后放入，**二进制不入库**（`.gitignore` 已忽略 `deploy/artifacts/adjudication/*.so`）；
-- 镜像构建前必须保证该文件存在，否则 `COPY` 失败——换机器 / CI 需按同目录 `README.md` 的命令重新生成；
-- 升级即替换该文件并重建镜像；回滚即换回旧文件（或回退镜像 tag）。后续再演进到方式 B（制品库）时，Dockerfile 只需把 `COPY` 换成 `RUN curl`。
+- 镜像里不再 `COPY` 该文件（`build/docker-build/Dockerfile.agent-runtime` 与 `apps/*/Dockerfile` 已移除）；
+- 文件缺失时 so 后端按 `unavailable` 收敛（受 `on_unavailable` 控制），不会因构建缺文件而失败；
+- 升级即替换宿主机上的文件并重启进程；回滚即换回旧文件。
 
 ---
 
@@ -503,11 +497,8 @@ export MUAD_ADJUDICATION_VERIFY_BUILTIN=1
 ### 8.5 so 后端专项
 
 ```bash
-# 配置选择 + so 契约（缺库不回落、非法返回收敛为 unavailable）
+# 配置选择 + so 契约（缺库/超时/超长/缺 muad_free 一律收敛为 unavailable）
 pytest tests/agent_core/adjudication/test_so_backend_and_selection.py -v
-
-# 真实 .so 的 ABI 冒烟（编译后）
-python3 scripts/adjudication-so/verify_abi.py path/to/libmuad_adjudicate.so
 ```
 
 **仍需接入方补的**：原生崩溃 / 段错误 / 超时的隔离与恢复目前无自动化覆盖。ctypes 能兜住 Python 侧异常，但进程内段错误无法完全隔离；生产若对稳定性要求高，建议在外部进程里跑审核逻辑再经 `so`/子进程形态调用，并自行补崩溃恢复用例。
@@ -562,7 +553,6 @@ pytest tests/agent_core/adjudication/test_task_channel_policy.py -v
 | 工具执行管线卡点 | `packages/agent-core/src/muad_agent_core/tools/pipeline.py` |
 | 任务通道审核装配 | `apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py`（`AgenticToolRegistry` / `_build_task_adjudication`） |
 | 任务通道专项测试 | `tests/agent_core/adjudication/test_task_channel_policy.py` |
-| 真实 so 源码与 C 壳 | `cmdinspect-core` 仓库（`cmd/cshared`，Go `-buildmode=c-shared`） |
-| so 参考实现（C 占位）/ 自检 | `scripts/adjudication-so/` |
+| 真实 so 源码与 C 壳 | `cmdinspect-core` 仓库（`cmd/cshared`，Go `-buildmode=c-shared`）；本仓不再内置占位实现与构建脚本 |
 | 契约测试（三形态） | `tests/agent_core/adjudication/test_backend_contract.py` |
 | so 后端与选择测试 | `tests/agent_core/adjudication/test_so_backend_and_selection.py` |

@@ -39,9 +39,4 @@ skills/*.zip
 .tmp_ci/
 devops/
 
-# 审核 so 参考实现：源码入库，编译产物不入库
-scripts/adjudication-so/*.so
-
-# 审核 so 生产产物（cmdinspect-core 编译产物，二进制不入库）
-deploy/artifacts/adjudication/*.so
 .claude/settings.json
