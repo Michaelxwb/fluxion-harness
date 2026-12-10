@@ -287,7 +287,7 @@ def _gateway_sse_headers() -> dict[str, str]:
 
 
 def _consumed_names() -> tuple[set[str], set[str]]:
-    """真实消费点：`settings.<field>`/`self.settings.<field>` 字段 + `os.getenv("NAME")` 环境键。"""
+    """收集直接读取或通过 getattr 读取的 settings 字段，以及 getenv 环境键。"""
     fields: set[str] = set()
     env_names: set[str] = set()
     for root in CONSUMER_SOURCES:
@@ -300,6 +300,11 @@ def _consumed_names() -> tuple[set[str], set[str]]:
                         isinstance(value, ast.Attribute) and value.attr == "settings"
                     ):
                         fields.add(node.attr)
+                match node:
+                    case ast.Call(func=ast.Name(id="getattr"), args=[
+                        ast.Name(id="settings"), ast.Constant(value=str(field)), *_
+                    ]):
+                        fields.add(field)
                 if (
                     isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)
@@ -379,6 +384,11 @@ def test_configmap_declares_entry_budgets_equal_to_typed_defaults() -> None:
             assert _manifest_number(key, raw) == float(declared), (
                 f"ConfigMap 的 {key}={raw!r} 必须等于 typed 默认 {declared}（改默认要同步清单）"
             )
+
+
+def test_configmap_declares_sandbox_process_limit() -> None:
+    default = SharedSettings.model_fields["sandbox_max_processes"].default
+    assert _configmap_data()["SANDBOX_MAX_PROCESSES"] == str(default)
 
 
 def test_declared_configmap_keys_have_real_consumption_points() -> None:
