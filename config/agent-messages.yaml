@@ -258,6 +258,18 @@ messages:
   failure.FORBIDDEN.next:
     zh-CN: "请联系管理员确认权限。"
     en-US: "Ask an administrator to check the permissions."
+  failure.COMMAND_BLOCKED.title:
+    zh-CN: "该命令被安全审核拦截。"
+    en-US: "The command was blocked by security review."
+  failure.COMMAND_BLOCKED.next:
+    zh-CN: "请调整命令，或联系管理员确认后可放行。"
+    en-US: "Adjust the command, or ask an administrator to approve it."
+  failure.COMMAND_ADJUDICATOR_UNAVAILABLE.title:
+    zh-CN: "命令安全审核暂不可用，已按保守策略拦截。"
+    en-US: "Security review is temporarily unavailable; the command was blocked by fail-safe policy."
+  failure.COMMAND_ADJUDICATOR_UNAVAILABLE.next:
+    zh-CN: "请稍后重试；若持续失败，请联系管理员检查审核服务。"
+    en-US: "Retry later; if it persists, ask an administrator to check the review service."
   failure.COMMON_NOT_FOUND.title:
     zh-CN: "目标不存在或当前不可见。"
     en-US: "The target does not exist or is not visible."

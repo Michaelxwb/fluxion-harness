@@ -204,6 +204,23 @@ def test_schedule_field_errors_are_user_owned() -> None:
     assert "required information" in incomplete.title
 
 
+def test_command_review_codes_have_actionable_hints() -> None:
+    blocked_zh = failure_hint("COMMAND_BLOCKED", locale="zh-CN")
+    blocked_en = failure_hint("COMMAND_BLOCKED", locale="en-US")
+    unavailable_zh = failure_hint("COMMAND_ADJUDICATOR_UNAVAILABLE", locale="zh-CN")
+    unavailable_en = failure_hint("COMMAND_ADJUDICATOR_UNAVAILABLE", locale="en-US")
+
+    assert blocked_zh.known and blocked_en.known
+    assert "审核拦截" in blocked_zh.title
+    assert "security review" in blocked_en.title.lower()
+    assert blocked_zh.action_owner == blocked_en.action_owner == "USER"
+
+    assert unavailable_zh.known and unavailable_en.known
+    assert "暂不可用" in unavailable_zh.title
+    assert "unavailable" in unavailable_en.title.lower()
+    assert unavailable_zh.action_owner == unavailable_en.action_owner == "ADMIN"
+
+
 TOOL_FACING_CODES = frozenset(
     {
         ErrorCode.COMMON_VALIDATION_ERROR.value,

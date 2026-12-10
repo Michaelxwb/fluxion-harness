@@ -144,6 +144,10 @@ def _execution_hint(code: str, tool: str | None) -> _Hint | None:
             next_key="failure.TOOL" if name else None,
             args={"tool": name},
         )
+    if code == "COMMAND_BLOCKED":
+        return _Hint("failure.COMMAND_BLOCKED", action_owner="USER")
+    if code == "COMMAND_ADJUDICATOR_UNAVAILABLE":
+        return _Hint("failure.COMMAND_ADJUDICATOR_UNAVAILABLE", action_owner="ADMIN")
     return None
 
 
