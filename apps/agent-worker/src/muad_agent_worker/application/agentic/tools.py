@@ -19,13 +19,23 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+import logging
+import os
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from muad_agent_core.adjudication import (
+    AdjudicationBackendKind,
+    AdjudicationPolicy,
+    AdjudicationSettings,
+    BuiltinVerifyAdjudicationBackend,
+    backend_adjudicator_ref,
+    build_so_backend,
+)
 from muad_agent_core.tools import (
     ArtifactRef,
     PreparedToolCall,
@@ -34,6 +44,7 @@ from muad_agent_core.tools import (
     ToolDefinition,
     ToolEffect,
     ToolError,
+    ToolNotFoundError,
     ToolPolicyDecision,
     ToolRegistry,
     ToolResult,
@@ -132,17 +143,48 @@ class RegisteredTool:
 
 
 class AgenticToolRegistry:
-    """装配结果：注册表 + 允许清单 + 每次调用的策略。"""
+    """装配结果：注册表 + 允许清单 + 每次调用的策略。
 
-    def __init__(self, registry: ToolRegistry, allowed: Mapping[str, RegisteredTool]) -> None:
+    任务通道的安全边界有两层：先过冻结白名单，再过命令审核（阶段 1 统一按无人值守
+    处理：命中 block/review/unavailable 一律拒绝，不挂起等人）。
+    """
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        allowed: Mapping[str, RegisteredTool],
+        adjudication: AdjudicationPolicy | None = None,
+    ) -> None:
         self.registry = registry
         self.allowed = dict(allowed)
+        self.adjudication = adjudication
 
-    def policy(self, call: PreparedToolCall) -> ToolPolicyDecision:
+    def allowlist_decision(self, call: PreparedToolCall) -> ToolPolicyDecision:
         entry = self.allowed.get(call.tool_name)
         if entry is None:
             return ToolPolicyDecision(False, "tool is not in the frozen allowlist", TOOL_NOT_ALLOWED)
         return ToolPolicyDecision(True)
+
+    def policy(
+        self, call: PreparedToolCall
+    ) -> ToolPolicyDecision | Awaitable[ToolPolicyDecision]:
+        # 白名单先于审核：不在冻结白名单里的工具绝不触达审核后端。
+        allowlist = self.allowlist_decision(call)
+        if not allowlist.allowed or self.adjudication is None:
+            return allowlist
+        return self._adjudicated(call)
+
+    async def _adjudicated(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        decision = await self.adjudication(call)  # type: ignore[misc]
+        if not decision.allowed:
+            # 阶段 1 只做结构化日志（审核审计落库另议）；不记录命令正文。
+            _LOGGER.warning(
+                "task command adjudication denied tool=%s code=%s reason=%s",
+                call.tool_name,
+                decision.error_code,
+                decision.reason,
+            )
+        return decision
 
 
 def _utc_now() -> datetime:
@@ -273,6 +315,70 @@ def _register_task_query(
         allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
 
 
+_LOGGER = logging.getLogger(__name__)
+
+#: 任务通道审核开关。默认关闭：不改变既有任务行为；显式开启后任务按无人值守全拒。
+TASK_ADJUDICATION_ENV = "MUAD_ADJUDICATION_TASKS_ENABLED"
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def task_adjudication_enabled() -> bool:
+    return os.environ.get(TASK_ADJUDICATION_ENV, "").strip().lower() in _TRUTHY
+
+
+def _build_task_adjudication(
+    registry: ToolRegistry,
+    *,
+    base_policy: Callable[[PreparedToolCall], ToolPolicyDecision],
+) -> AdjudicationPolicy | None:
+    """任务通道审核策略：白名单先过，再按无人值守收敛（review/block/unavailable → 拒）。"""
+    if not task_adjudication_enabled():
+        return None
+    settings = AdjudicationSettings.from_env()
+    if not settings.enabled:
+        return None
+    backend = None
+    if settings.backend is AdjudicationBackendKind.SO:
+        try:
+            backend = build_so_backend(settings.so_path)
+        except Exception:  # noqa: BLE001 - 加载失败按 unavailable 收敛，不阻断任务启动
+            _LOGGER.warning(
+                "task adjudication so backend unavailable path=%s", settings.so_path, exc_info=True
+            )
+    elif settings.backend is AdjudicationBackendKind.BUILTIN:
+        backend = BuiltinVerifyAdjudicationBackend()
+    else:
+        _LOGGER.warning(
+            "task adjudication backend=%s not wired; tasks fail closed", settings.backend.value
+        )
+
+    def resolve_definition(name: str) -> ToolDefinition | None:
+        try:
+            return registry.get(name)
+        except ToolNotFoundError:
+            return None
+
+    policy = AdjudicationPolicy(
+        base_policy=base_policy,
+        backend=backend,
+        adjudicator_ref=(
+            backend_adjudicator_ref(backend) if backend is not None else "task:unavailable"
+        ),
+        resolve_definition=resolve_definition,
+        settings=settings,
+        unattended=True,
+    )
+    _LOGGER.info(
+        "task adjudication enabled backend=%s ref=%s mode=%s on_unavailable=%s",
+        settings.backend.value,
+        policy.adjudicator_ref,
+        settings.mode.value,
+        settings.on_unavailable.value,
+    )
+    return policy
+
+
 def build_registry(
     frozen: FrozenAgenticExecution,
     *,
@@ -309,7 +415,11 @@ def build_registry(
         attachments.register(registry)
         for name in ("read_attachment", "view_image"):
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
-    return AgenticToolRegistry(registry, allowed)
+    result = AgenticToolRegistry(registry, allowed)
+    result.adjudication = _build_task_adjudication(
+        registry, base_policy=result.allowlist_decision
+    )
+    return result
 
 
 def _register_human(
