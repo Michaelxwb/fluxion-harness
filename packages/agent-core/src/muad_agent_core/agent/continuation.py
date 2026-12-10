@@ -34,6 +34,10 @@ class RunnerCheckpoint:
     #: 审核待确认命令的"已准备未派发"事实（design §3.2.4），恢复时据此重放或收终态。
     #: 每项含 tool_call_id、prepared_args_hash、frozen_args、final_command_hash、reason。
     pending_reviews: tuple[dict[str, Any], ...] = ()
+    #: 本 Run 内已人工批准的命令身份（`final_command_hash`）。同一命令（同 hash）再次被模型
+    #: 提交时直接执行、不再二次送审，避免"批准一次→执行失败→再次被拦→再次批准"的死循环。
+    #: 随挂起/恢复持久化，保证跨 worker 仍生效（design §3.2.4）。
+    approved_command_hashes: tuple[str, ...] = ()
     # Reconstructed by the host from completed tool events on takeover.
     recovered_window_limit: bool = False
     recovered_window_text: str = ""
@@ -77,6 +81,11 @@ class RunnerCheckpoint:
                 for watermark in self.pending_tool_calls
             ],
             "failure_state": self.failure_state,
+            # 审核待确认命令的"已准备未派发"事实（design §3.2.4）必须随 checkpoint 落库，
+            # 否则恢复/换 worker 后无法重放或收终态（as_payload 已产出纯 JSON 可序列化字段）。
+            "pending_reviews": [dict(item) for item in self.pending_reviews],
+            # 已批准命令 identity 同样落库：恢复后模型再提交同一命令应直接执行、不再送审。
+            "approved_command_hashes": list(self.approved_command_hashes),
         }
 
 

@@ -30,8 +30,8 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
-from uuid import uuid4
 from typing import Any, TypedDict, cast
+from uuid import uuid4
 
 from muad_contracts.platform_settings import MAX_IDENTICAL_FAILURES, MIN_IDENTICAL_FAILURES
 from muad_logging import get_logger
@@ -365,6 +365,8 @@ class AgentRunState(TypedDict):
     unexecuted_tool_calls: list[PendingToolCall]
     #: 本轮审核待确认命令（已准备未派发）：回合末挂起 + 落检查点（design §3.2.4）。
     pending_reviews: list[_ReviewPending]
+    #: 本 Run 内已人工批准的命令 hash（`sha256:...`）：同一命令再次出现时直接执行、不再送审。
+    approved_command_hashes: set[str]
     status: str
     started_at: float
     is_cancelled: Callable[[], bool] | None
@@ -427,6 +429,9 @@ def _restore_reviews(payloads: tuple[dict[str, Any], ...]) -> list[_ReviewPendin
                 prepared_args_hash=str(payload.get("prepared_args_hash", "")),
                 frozen_args=dict(frozen) if isinstance(frozen, dict) else None,
                 final_command_hash=str(payload.get("final_command_hash", "")),
+                tool_name=str(payload.get("tool_name", "")),
+                review_outcome=str(payload.get("review_outcome", "")),
+                dispatched=bool(payload.get("dispatched", False)),
             )
         )
     return restored
@@ -468,15 +473,24 @@ class _ReviewPending:
     prepared_args_hash: str = ""
     frozen_args: dict[str, object] | None = None
     final_command_hash: str = ""
+    #: 被拦命令的工具名（frozen_args 只含参数，不含工具名，重放需要它重建调用）。
+    tool_name: str = ""
+    #: 人工裁决："approved" / "rejected" / ""（未裁决）。由 host 从检查点回填。
+    review_outcome: str = ""
+    #: 是否已派发执行（approved 且已进入重放）；防止崩溃重启后重复执行。
+    dispatched: bool = False
 
     def as_payload(self) -> dict[str, object]:
         return {
             "tool_call_id": self.command_id,
             "adjudication": "review",
+            "tool_name": self.tool_name,
             "prepared_args_hash": self.prepared_args_hash,
             "frozen_args": self.frozen_args or {},
             "final_command_hash": self.final_command_hash,
             "reason": self.reason,
+            "review_outcome": self.review_outcome,
+            "dispatched": self.dispatched,
         }
 
 
@@ -823,6 +837,7 @@ class AgentRunner:
             last_failure=restored.last_failure,
             unexecuted_tool_calls=[],
             pending_reviews=_restore_reviews(progress.pending_reviews),
+            approved_command_hashes=set(progress.approved_command_hashes),
             status=str(AgentRunStatus.COMPLETED),
             started_at=time.monotonic(),
             is_cancelled=callbacks.is_cancelled,
@@ -850,6 +865,18 @@ class AgentRunner:
             return await self._finalize(state)
         while True:
             state = self._remember(await self._prepare_context(state))
+            # 恢复后、模型前：已人工裁决的待确认命令在此冻结派发（批准执行/拒绝拦截）一次。
+            # 正常新 Run 无 pending_reviews，此分支不触发；重放后已裁决项移除，也不会再次进入。
+            if any(
+                (r.review_outcome in ("approved", "rejected") and not r.dispatched)
+                for r in state["pending_reviews"]
+            ):
+                # 必须先 await 重放（会原地更新 state 的 pending_reviews/approved_command_hashes），
+                # 再展开 `{**state}` 快照；否则 `{**state, "messages": await ...}` 会先对 state 取
+                # 快照、再执行原地修改，导致"已批准"身份与"已派发"标记被丢弃——模型原样重试会再次
+                # 触发审核（历史 bug：批准后同一条命令反复要批准）。
+                replayed_messages = await self._replay_reviews(state, list(state["messages"]))
+                state = self._remember({**state, "messages": replayed_messages})
             prepared = self._route_after_prepare(state)
             if prepared == NODE_FINALIZE:
                 break
@@ -1175,6 +1202,10 @@ class AgentRunner:
                 prepared, gate=self._dispatch_gate(state)
             )
         except ReviewRequired as review:
+            # 同一命令（相同 `final_command_hash`）已被人工批准过：直接执行、不再二次送审，
+            # 真实结果/错误原样回给模型（"批准后应直接执行，报错就实际返回原因"）。
+            if _sha256_text(review.final_command_text) in state["approved_command_hashes"]:
+                return await self._execute_approved(state, prepared)
             return self._review_outcome(prepared, review)
         except Exception as exc:
             return self._exception_outcome(
@@ -1187,25 +1218,46 @@ class AgentRunner:
                 exc,
             )
         if isinstance(outcome, ToolExecutionResult):
-            try:
-                definition = self._registry.get(outcome.call.name)
-            except ToolNotFoundError:
-                rejected = None
-            else:
-                arguments = dict(outcome.call.arguments)
-                rejected = build_prepared_call(replace(
-                    prepared,
-                    arguments=arguments,
-                    args_hash=compute_args_hash(arguments),
-                    read_operation=outcome.call.read_operation,
-                ), replace(definition, write_operation_key=None))
-            return _CallOutcome(
-                outcome.call,
-                _TOOL_STATUSES.get(outcome.status, "ERROR"),
-                outcome.result,
-                rejected,
-            )
+            return self._wrap_execution_result(prepared, outcome)
         return outcome
+
+    async def _execute_approved(
+        self, state: AgentRunState, prepared: PreparedToolCall
+    ) -> _CallOutcome:
+        """已批准命令再次出现：跳过审核直接执行，真实结果/错误回给模型。
+
+        `skip_policy=True` 只跳过审核卡点，校验/钩子/gate 与审计照常；命令按模型这次的
+        真实入参执行（不再用冻结参数），故失败原因能如实反馈给用户用于优化命令。
+        """
+        outcome = await self._tool_pipeline.prepare_execution(
+            prepared, gate=self._dispatch_gate(state), skip_policy=True
+        )
+        if isinstance(outcome, ToolExecutionResult):
+            return self._wrap_execution_result(prepared, outcome)
+        return await self._run_prepared(state, outcome)
+
+    def _wrap_execution_result(
+        self, prepared: PreparedToolCall, outcome: ToolExecutionResult
+    ) -> _CallOutcome:
+        """把"未进入 handler 的终态结果"（被拒/校验失败/门禁拦截）包成调用结局。"""
+        try:
+            definition = self._registry.get(outcome.call.name)
+        except ToolNotFoundError:
+            rejected = None
+        else:
+            arguments = dict(outcome.call.arguments)
+            rejected = build_prepared_call(replace(
+                prepared,
+                arguments=arguments,
+                args_hash=compute_args_hash(arguments),
+                read_operation=outcome.call.read_operation,
+            ), replace(definition, write_operation_key=None))
+        return _CallOutcome(
+            outcome.call,
+            _TOOL_STATUSES.get(outcome.status, "ERROR"),
+            outcome.result,
+            rejected,
+        )
 
     def _dispatch_gate(self, state: AgentRunState) -> Callable[
         [PreparedToolCall, ToolDefinition], ToolExecutionResult | None
@@ -1402,8 +1454,14 @@ class AgentRunner:
             ),
         )
 
-    def _review_outcome(self, prepared: PreparedToolCall, review: ReviewRequired) -> _CallOutcome:
-        """审核待确认：收敛为 PENDING_REVIEW 终态，不调 handler，保留冻结 prepared 事实。"""
+    def _review_outcome(
+        self, prepared: PreparedToolCall, review: ReviewRequired
+    ) -> _CallOutcome:
+        """审核待确认：收敛为 PENDING_REVIEW 终态，不调 handler，保留冻结 prepared 事实。
+
+        首次提交的命令在此挂起等人工确认；批准后其 identity 记入 Run（`approved_command_hashes`），
+        同一命令再次出现时由 `_prepare_call` 直接执行、不再送审，从根上消除"反复批准"。
+        """
         try:
             definition = self._registry.get(prepared.tool_name)
         except Exception:
@@ -1437,6 +1495,7 @@ class AgentRunner:
                 prepared_args_hash=(frozen.args_hash if frozen is not None else ""),
                 frozen_args=(dict(frozen.call.arguments) if frozen is not None else None),
                 final_command_hash=_sha256_text(review.final_command_text),
+                tool_name=prepared.tool_name,
             ),
         )
 
@@ -1561,6 +1620,141 @@ class AgentRunner:
         state["no_progress_trigger_call_id"] = updated.no_progress_trigger_call_id
         state["no_progress_source_call_id"] = updated.no_progress_source_call_id
         self._latest_state = state
+
+    @staticmethod
+    def _upsert_tool_message(messages: list[ModelMessage], call_id: str, content: str) -> int:
+        """写入 tool 结果：若已有同 `tool_call_id` 的 TOOL 消息（恢复历史里"待审批"的合成结果），
+        就**就地替换**并删除多余重复，否则追加。返回该消息最终下标。
+
+        审核重放必须替换而非追加：恢复的历史已含被拦命令的合成 BLOCKED 结果，若再追加一条
+        真实结果，模型会看到同一 tool_call_id 两条 TOOL 消息（历史畸形），从而重新规划并重发
+        同一条命令，造成"批准后又问一次"的循环。
+        """
+        indices = [
+            i
+            for i, m in enumerate(messages)
+            if m.role == ModelRole.TOOL and m.tool_call_id == call_id
+        ]
+        if not indices:
+            messages.append(_tool_message(call_id, content))
+            return len(messages) - 1
+        keep = indices[0]
+        messages[keep] = replace(messages[keep], content=content)
+        for i in reversed(indices[1:]):
+            del messages[i]
+        return keep
+
+    async def _replay_reviews(
+        self, state: AgentRunState, messages: list[ModelMessage]
+    ) -> list[ModelMessage]:
+        """恢复后、模型前：对已裁决的待确认命令做一次冻结派发。
+
+        approved → policy（approved_reviews）放行，按冻结参数执行一次并回填真实结果；
+        rejected → policy（rejected_reviews）拦截，产出 COMMAND_BLOCKED 结果消息。
+        两者都走同一 `_run_batch`，由 policy 决定放行/拦截；处理完（含 dispatched 标记）
+        后从 pending_reviews 移除，未裁决项保留（后续继续挂起等待）。返回更新后的 messages。
+        """
+        reviews: list[_ReviewPending] = list(state["pending_reviews"])
+        actionable = [
+            r
+            for r in reviews
+            if r.review_outcome in ("approved", "rejected") and not r.dispatched
+        ]
+        if not actionable:
+            return messages
+        # 执行前先标记 dispatched 并落一次检查点：即便 handler 执行后崩溃，重启也不会二次执行
+        # （at-most-once 安全默认：宁可漏执行也不重复执行）。
+        acted_ids = {r.command_id for r in actionable}
+        state["pending_reviews"] = [
+            replace(r, dispatched=True) if r.command_id in acted_ids else r
+            for r in reviews
+        ]
+        # 已批准命令 identity 记入本 Run：模型若再次提交同一命令（新 tool_call_id、同 hash），
+        # `_prepare_call` 会直接执行、不再二次送审（design §3.2.4）。随检查点持久化以便跨轮生效。
+        approved_hashes = set(state["approved_command_hashes"])
+        for review in actionable:
+            if review.review_outcome == "approved" and review.final_command_hash:
+                approved_hashes.add(review.final_command_hash)
+        state["approved_command_hashes"] = approved_hashes
+        if self._runtime_events is not None:
+            await self._runtime_events.checkpoint(self._checkpoint(state))
+
+        planned = [
+            PlannedToolCall(r.command_id, r.tool_name or "execute", dict(r.frozen_args or {}))
+            for r in actionable
+        ]
+        executed: list[tuple[int, str, str, _CallOutcome]] = []
+        used = state["tool_calls_used"]
+        runnable: list[PlannedToolCall] = []
+        for call in planned:
+            if used >= state["policy"].max_tool_calls:
+                # 预算耗尽：按 TOOL_BUDGET_EXHAUSTED 收口，绝不放行执行。
+                out = self._exception_outcome(
+                    ToolCall(
+                        call_id=call.call_id,
+                        name=call.tool_name,
+                        model_name=call.tool_name,
+                        arguments=call.arguments,
+                    ),
+                    ToolError(TOOL_BUDGET_EXHAUSTED, TOOL_BUDGET_EXHAUSTED),
+                )
+                idx = self._upsert_tool_message(messages, call.call_id, out.content)
+                executed.append((idx, call.call_id, call.tool_name, out))
+                continue
+            runnable.append(call)
+            used += 1
+        state["tool_calls_used"] = used
+
+        if runnable:
+            batches = plan_tool_batches(
+                tuple(runnable),
+                registry=self._registry,
+                parallel_limit=self._parallel_limit,
+            )
+            for batch in batches:
+                outcomes = await self._run_batch(state, batch)
+                for planned_call, outcome in zip(batch.calls, outcomes, strict=True):
+                    idx = self._upsert_tool_message(
+                        messages, planned_call.call_id, outcome.content
+                    )
+                    executed.append(
+                        (idx, planned_call.call_id, planned_call.tool_name, outcome)
+                    )
+                    self._track_failure(state, planned_call.tool_name, outcome)
+
+        # 只保留未裁决项（已裁决项已 dispatched，不再挂起重复）。
+        state["pending_reviews"] = [r for r in state["pending_reviews"] if r.command_id not in acted_ids]
+
+        if executed:
+            results = [item[3].result for item in executed]
+            if self._round_results is not None:
+                replaced = await self._round_results_or_inline(tuple(results))
+                if replaced is not None:
+                    results = list(replaced)
+            for (index, call_id, name, outcome), result in zip(
+                executed, results, strict=True
+            ):
+                messages[index] = replace(messages[index], content=result.content)
+                completed = replace(
+                    completed_from_result(outcome.call, result, outcome.status),
+                    handler_entered=outcome.handler_entered,
+                    attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
+                    read_scope=(
+                        outcome.prepared.read_operation.scope
+                        if outcome.prepared and outcome.prepared.read_operation
+                        else None
+                    ),
+                )
+                await self._notify_tool_completed(
+                    state,
+                    call_id,
+                    name,
+                    completed.status,
+                    completed.content,
+                    completed.outcome,
+                    completed=completed,
+                )
+        return messages
 
     async def _finish_tool_round(
         self,
@@ -1852,6 +2046,7 @@ class AgentRunner:
             suspension.pending_tool_calls if suspension is not None else (),
             failure_state=failure_state.as_payload(),
             pending_reviews=tuple(r.as_payload() for r in state["pending_reviews"]),
+            approved_command_hashes=tuple(sorted(state["approved_command_hashes"])),
         )
 
     async def _drain_events(self, state: AgentRunState) -> AgentRunState:

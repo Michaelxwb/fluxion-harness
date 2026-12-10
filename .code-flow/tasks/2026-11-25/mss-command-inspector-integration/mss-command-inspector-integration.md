@@ -282,7 +282,9 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
   - call_outcome PASS exit=0
   - replay PASS exit=0
   - restart PASS exit=0
-## TASK-006: review 人工卡：COMMAND_REVIEW 中断与双通道
+## TASK-006: review 人工确认：COMMAND_REVIEW 中断与双通道
+
+> **⚠️ 呈现形态变更（2026-12-08）**：`ask_user` 已改为普通文本问题（提交 `b02e7dff`），`ConfirmationCard`/`WebchatConfirmation` 结构化确认卡形态**已废弃**、前端卡片组件已移除。review 待确认的**目标形态**为"待确认文本提示 + 用户文本回复批准/拒绝"（见 design §3.4.3、PRD FEAT-04）。下方任务描述与原 checklist 保留 2026-12-01 的卡片实现记录。**对齐已完成（2026-12-08）**：`human_question._suspend_command_review` 已改为发一条 `ASSISTANT_MESSAGE` 文本提示（`card.py` 的 `command_review_prompt`），不再产 `confirmation`/`INTERRUPT_REQUIRED` 卡片载荷；`run_resume` 侧仍用 `normalize_decision` 收敛 approve/reject。
 
 - **Status**: done
 - **Depends**: TASK-005
@@ -305,6 +307,8 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
 ```
 
 ### Description
+
+> **当前口径（2026-12-08 已对齐）**：待确认以**一条 `ASSISTANT_MESSAGE` 文本提示**（命令原文 + reason）呈现，用户**文本回复**批准/拒绝，`normalize_decision` 收敛（命中 approve/批准/同意 视为批准，其余拒绝）；**不再有 `WebchatConfirmation`/`ConfirmationCard` 卡片**。以下为 2026-12-01 卡片实现的历史记录，仅供追溯。
 
 review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+reason+approve/reject），WebChat 与所有外部 IM surface（本期 MSSW 验证）同构渲染。新 interrupt_type="COMMAND_REVIEW"，显式校验 approve/reject，非法视为拒绝。卡片不展示 score/findings/trace。通道侧无需特判（共享 stream 映射）。批量多 review 串行逐张、一次一张、不聚合。超时=Run deadline deny 计入。
 

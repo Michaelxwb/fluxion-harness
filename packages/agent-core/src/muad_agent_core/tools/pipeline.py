@@ -123,11 +123,20 @@ class ReviewRequired(Exception):
     `reason` 回给人工卡展示。
     """
 
-    def __init__(self, command_id: str, final_command_text: str, reason: str) -> None:
+    def __init__(
+        self,
+        command_id: str,
+        final_command_text: str,
+        reason: str,
+        *,
+        audit: dict[str, object] | None = None,
+    ) -> None:
         super().__init__(reason or "command requires human review")
         self.command_id = command_id
         self.final_command_text = final_command_text
         self.reason = reason
+        #: 审核裁决元数据（decision/adjudicator_ref 等），供审计落库（design §438）。
+        self.audit = audit
 
 
 async def _resolve_policy(policy: ToolPolicy, call: PreparedToolCall) -> ToolPolicyDecision:
@@ -296,12 +305,18 @@ class ToolExecutionPipeline:
         return await self.run_prepared(outcome)
 
     async def prepare_execution(
-        self, prepared: PreparedToolCall, *, gate: DispatchGate | None = None
+        self,
+        prepared: PreparedToolCall,
+        *,
+        gate: DispatchGate | None = None,
+        skip_policy: bool = False,
     ) -> RunnableToolCall | ToolExecutionResult:
         """校验/授权（不含 handler IO）；未通过时返回终态结果并写审计。
 
         并发编排用：按原调用序先跑完这一段，TaskGroup 里只放 `run_prepared` 的 handler IO。
         `gate` 在 policy 之前执行，保证 policy deny 不会绕过 blocked attempt / unknown write。
+        `skip_policy=True` 用于"命令已被人工批准"的再次执行：跳过审核卡点（不再二次送审）但
+        仍完整走 schema 校验、钩子与 gate，命令按本次真实入参执行。
         """
         started_at, started = datetime.now(UTC), monotonic()
         if self._audit is not None:
@@ -321,7 +336,9 @@ class ToolExecutionPipeline:
                 prepared = replace(prepared, read_operation=read_operation)
             execution = gate(prepared, definition) if gate is not None else None
             if execution is None:
-                execution, audit = await self._blocked(prepared, definition)
+                execution, audit = await self._blocked(
+                    prepared, definition, skip_policy=skip_policy
+                )
         except ToolNotFoundError:
             execution = self._failure(
                 prepared,
@@ -344,6 +361,24 @@ class ToolExecutionPipeline:
                 prepared,
                 ToolError("SCHEMA_INVALID", "invalid tool arguments", retryable=True),
             )
+        except ReviewRequired as review:
+            # 审核判需人工确认：不是执行失败，审计落 PENDING_REVIEW + 裁决（design §438），
+            # 供"事件轮廓"显示审核标签；随后交回 `_prepare_call` 收成 PENDING_REVIEW 终态挂起。
+            await self._record_audit(
+                prepared,
+                definition,
+                "PENDING_REVIEW",
+                "COMMAND_REVIEW_REQUIRED",
+                started_at,
+                started,
+                tool_exception_outcome(
+                    code="COMMAND_REVIEW_REQUIRED",
+                    message=review.reason or "command requires human review",
+                    retryable=False,
+                ),
+                review.audit,
+            )
+            raise
         except Exception as exc:
             error = str(getattr(exc, "code", "COMMON_INTERNAL_ERROR"))
             await self._record_audit(
@@ -452,11 +487,19 @@ class ToolExecutionPipeline:
         )
 
     async def _blocked(
-        self, call: PreparedToolCall, definition: ToolDefinition
+        self,
+        call: PreparedToolCall,
+        definition: ToolDefinition,
+        *,
+        skip_policy: bool = False,
     ) -> tuple[ToolExecutionResult | None, Mapping[str, JsonValue] | None]:
-        """返回 (终态结果, 审核元数据)。放行时结果为 None，审核元数据透传给审计写入。"""
+        """返回 (终态结果, 审核元数据)。放行时结果为 None，审核元数据透传给审计写入。
+
+        `skip_policy=True` 时不跑 policy（用于已人工批准命令的再次执行），但仍要求 tools
+        有 handler；无审核元数据（该次执行不是"审核裁决"）。
+        """
         audit: Mapping[str, JsonValue] | None = None
-        if self._policy is not None:
+        if self._policy is not None and not skip_policy:
             decision = await _resolve_policy(self._policy, call)
             audit = decision.audit
             if not decision.allowed:

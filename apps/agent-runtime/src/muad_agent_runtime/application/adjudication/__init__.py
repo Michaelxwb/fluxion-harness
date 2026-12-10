@@ -11,11 +11,15 @@ from .audit import (
     safe_write_audit,
     verify_command_hash,
 )
-from .backend import AdjudicationBackend, build_backend
+from .backend import AdjudicationBackend, backend_adjudicator_ref, build_backend
+from .builtin_backend import (
+    BuiltinVerifyAdjudicationBackend,
+    build_verify_backend,
+    verify_backend_enabled,
+)
 from .card import (
-    APPROVE_REJECT_OPTIONS,
     COMMAND_REVIEW_INTERRUPT,
-    command_review_confirmation,
+    command_review_prompt,
     normalize_decision,
 )
 from .contracts import (
@@ -47,7 +51,6 @@ from .settings import (
 from .signal import ReviewSignal
 
 __all__ = [
-    "APPROVE_REJECT_OPTIONS",
     "AdjudicationAudit",
     "AdjudicationDiagnostic",
     "AuditConsistencyError",
@@ -66,6 +69,8 @@ __all__ = [
     "AdjudicationSettings",
     "AdjudicationVerdict",
     "BackendOutcome",
+    "BuiltinVerifyAdjudicationBackend",
+    "backend_adjudicator_ref",
     "McpAdjudicationBackend",
     "McpCapability",
     "OnUnavailable",
@@ -75,9 +80,10 @@ __all__ = [
     "build_audit",
     "build_backend",
     "build_egress",
+    "build_verify_backend",
     "classify_script_command",
     "command_hash",
-    "command_review_confirmation",
+    "command_review_prompt",
     "verify_command_hash",
     "find_role",
     "map_verdict",
@@ -86,4 +92,5 @@ __all__ = [
     "safe_write_audit",
     "settle",
     "unavailable_verdict",
+    "verify_backend_enabled",
 ]

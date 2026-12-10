@@ -29,6 +29,7 @@ import pytest
 from muad_agent_core.tools import (
     PreparedToolCall,
     ReviewRequired,
+    RunnableToolCall,
     ToolDefinition,
     ToolEffect,
     ToolExecutionPipeline,
@@ -271,6 +272,43 @@ async def test_e2e_review_raises_signal_with_frozen_command() -> None:
     assert signal.final_command_text == "systemctl restart x"  # 与送审/下发同一份冻结串
     assert signal.reason == "touches prod"
     assert ran == []  # review 不在批次内执行
+
+
+async def test_e2e_skip_policy_executes_approved_command_without_rereview() -> None:
+    """已批准命令再次执行：skip_policy=True 跳过审核卡点直接跑 handler，不再送审。
+
+    这正是"批准后应直接执行、报错就实际返回"的底层保证：核对判定仍走校验/gate/审计，
+    但不会再次触发 review 挂起，也不产生新的审核后端调用。
+    """
+    ran: list[dict[str, Any]] = []
+    registry = _execute_registry(ran)
+    audit = _RecordingAudit()
+    pipeline, adapter = _pipeline(
+        registry,
+        audit=audit,
+        adapter=_ScriptedAdapter(
+            response=json.dumps({"data": {"decision": "review", "reason": "touches prod"}})
+        ),
+    )
+    prepared = pipeline.prepare(
+        call_id="c-approved", tool_name="execute", arguments={"command": "bash /tmp/a.sh"}
+    )
+
+    # 正常路径：先要求复核（未批准）
+    with pytest.raises(ReviewSignal):
+        await pipeline.execute(prepared)
+    assert ran == []
+    calls_before = len(adapter.calls)
+
+    # 已批准路径：跳过 policy，handler 真实执行，审核后端不被再次调用
+    outcome = await pipeline.prepare_execution(prepared, skip_policy=True)
+    assert isinstance(outcome, RunnableToolCall)
+    result = await pipeline.run_prepared(outcome)
+
+    assert ran == [{"command": "bash /tmp/a.sh"}]
+    assert result.status == "SUCCEEDED"
+    assert len(adapter.calls) == calls_before  # 没有二次送审
+    assert audit.last.status == "SUCCEEDED"
 
 
 async def test_e2e_unavailable_fails_closed() -> None:

@@ -22,7 +22,7 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 
 **ID 体系**: US/FEAT/NFR 引用 PRD；本文件新增 API（内部函数契约）、RULE（设计约束）、RISK、TC。场景编号 S-/E-/B- 见 scenarios 文件。
 
-**本设计以后端为主**：前端无新增页面/组件，review 人工卡片复用现有 `ask_user` 结构化确认卡（`ConfirmationCard.tsx` + `INTERRUPT_REQUIRED` 事件），故不单列 frontend.design。前端影响详见 §3.4.3「前端影响核结论」，可观测影响在 scenarios 的 S-/E- 场景里描述。
+**本设计以后端为主**：前端无新增页面/组件，review 待确认复用现有 `ask_user` 普通文本问答（一条助手文本消息 + 用户文本回复；`ConfirmationCard.tsx` 结构化确认卡已移除），故不单列 frontend.design。前端影响详见 §3.4.3「前端影响核结论」，可观测影响在 scenarios 的 S-/E- 场景里描述。
 
 ---
 
@@ -91,7 +91,7 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 | FEAT-01 | 唯一执行前审核卡点 | §3.2.1 卡点选型、§3.5.1 | US-01 |
 | FEAT-02 | 可插拔审核后端接口 | §3.2.2 AdjudicationBackend、§3.4.1 | US-02 |
 | FEAT-03 | 审核裁决分流 | §3.2.3 判定映射 | US-01/04 |
-| FEAT-04 | 人工审核卡（review） | §3.4.3 review 通道、§3.2.4 重放 | US-03 |
+| FEAT-04 | 人工审核确认（review） | §3.4.3 review 通道、§3.2.4 重放 | US-03 |
 | FEAT-05 | 审核开关与降级 | §3.3.3 配置、§3.2.5 降级链 | US-04 |
 | FEAT-06 | 无人值守拒高危 | §3.5.2 准入期拦截 | US-05 |
 | FEAT-07 | 审跑一致 | §3.5.3 冻结与 hash 断言 | US-01/06 |
@@ -102,9 +102,9 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 
 | 类别 | 内容 |
 |------|------|
-| **范围（In Scope）** | 承接 PRD 6「范围」：唯一卡点、可插拔后端 + MCP 实现、allow/block/review 分流、review 人工卡（复用 ask_user，逐条；**WebChat 与所有外部 IM surface 均支持，经共享 stream 同构复用，本期以 MSSW 为验证通道**）、审核开关与降级、无人值守拒高危、审跑一致、审核审计、执行已有脚本默认转人工 |
-| **非范围（Out of Scope）** | 承接 PRD 6「非范围」：多审核官/按 target 分流、翻译表高级表达（仅简单映射+一层嵌套）、开关的双人/多级审批、内建 core/so 实现本身（仅预留接口）、MCP stdio/SSE 传输（另立独立需求）、**批量/多机任务通用化（gaps §7：TaskItem/多机扇出/任务工作台）另立独立需求**（注：**所有外部 IM surface 的 review 本期纳入**，经共享 stream 与 WebChat 同构复用确认卡，本期以 MSSW 为验证通道，见 §3.4.3） |
-| **前置假设** | 审核能力可由外部 MCP 提供；Run 冻结快照机制可用；ask_user 结构化卡片 + 中断恢复机制可用（已核实，见 gaps 2.6） |
+| **范围（In Scope）** | 承接 PRD 6「范围」：唯一卡点、可插拔后端 + MCP 实现、allow/block/review 分流、review 人工文本确认（复用 ask_user 文本问答，逐条；**WebChat 与所有外部 IM surface 均支持，经共享 stream 同构复用，本期以 MSSW 为验证通道**）、审核开关与降级、无人值守拒高危、审跑一致、审核审计、执行已有脚本默认转人工 |
+| **非范围（Out of Scope）** | 承接 PRD 6「非范围」：多审核官/按 target 分流、翻译表高级表达（仅简单映射+一层嵌套）、开关的双人/多级审批、内建 core/so 实现本身（仅预留接口）、MCP stdio/SSE 传输（另立独立需求）、**批量/多机任务通用化（gaps §7：TaskItem/多机扇出/任务工作台）另立独立需求**（注：**所有外部 IM surface 的 review 本期纳入**，经共享 stream 与 WebChat 同构呈现待确认文本提示，本期以 MSSW 为验证通道，见 §3.4.3） |
+| **前置假设** | 审核能力可由外部 MCP 提供；Run 冻结快照机制可用；ask_user 普通文本问答 + 中断恢复机制可用（已核实，见 gaps 2.6） |
 | **有意妥协 / 技术债** | ① 翻译表只支持简单字段映射+一层路径（不为配置引入编程能力）；② 审计 `adjudicator_ref` 的 core/so 形态本期仅预留字符串约定，无对应实现；③ 执行已有脚本的启发式兜底黑名单由 fluxion 侧维护，需人工同步漂移（见 8.10 待讨论项），属已知技术债 |
 
 ### 2.5 验收条件
@@ -115,7 +115,7 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 |----|------|------|---------|
 | RULE-01 | 业务规则 | 执行类调用（`effect=EXTERNAL` 且非只读）100% 经审核卡点 | S-01 |
 | RULE-02 | 系统约束 | 拿不到 allow（无后端/异常/超时/格式异常）默认不执行（fail-closed） | E-01 |
-| RULE-03 | 业务规则 | `review` 转人工，一条命令一张卡，批准后以同一 `tool_call_id`+冻结参数重放 | S-02 |
+| RULE-03 | 业务规则 | `review` 转人工，一条命令一次确认，批准后以同一 `tool_call_id`+冻结参数重放 | S-02 |
 | RULE-04 | 系统约束 | 送审文本 == 下发文本（逐字节），`final_command_hash` 不等则不执行+告警 | E-04 |
 | RULE-05 | 业务规则 | 含 review 命令的定时/批量任务建任务时即拒绝 | S-04 |
 | RULE-06 | 系统约束 | `auth_secret` 不进 auth_config/审计/Snapshot/API 响应 | E-05 |
@@ -130,7 +130,7 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 | 场景ID | 设计影响 / 备注 |
 |--------|----------------|
 | S-01 | allow 正常执行；经 §3.2.1 卡点 + §3.2.2 MCP 后端；审计落 §3.3.4 |
-| S-02 | review 弹卡→批准→以冻结参数重放入 pipeline；涉及 §3.4.3 + §3.2.4 |
+| S-02 | review 待确认→文本回复批准→以冻结参数重放入 pipeline；涉及 §3.4.3 + §3.2.4 |
 | S-03 | block 不执行并回原因；§3.2.3 |
 | S-04 | 建定时任务含 review 命令被拒；§3.5.2 |
 | S-05 | 改 `adjudication_mode`/`on_unavailable` 只影响新 Run 且落审计；§3.3.3 |
@@ -173,7 +173,7 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 | policy 同步→异步 | `policy` 改为 `async Callable`，`_blocked` 处 `await` | 同步查缓存表 | MCP 调用是 async；缓存表有竞态且复杂（gaps 8.2） | 易 |
 | 后端抽象 | `AdjudicationBackend` Protocol + 工厂，MCP 为首个实现 | 直接绑定 MCP 客户端 | 未来 core/so 接入时上层零改动（FEAT-02/NFR-COMPAT-01） | 易 |
 | 审核方定位 | 能力角色 `COMMAND_ADJUDICATOR` + 配置映射 | 写死 server key / 工具名 | 换实现/改名只改配置（gaps 8.3） | 易 |
-| review 人工卡载体 | 复用 ask_user 中断恢复 | 新造阻塞式同步等待通道 | 复用已验证的挂起/恢复、结构化卡片与回传；不重复造轮子（D1/D3） | 中 |
+| review 人工确认载体 | 复用 ask_user 文本问答 + 中断恢复 | 新造阻塞式同步等待通道 | 复用已验证的挂起/恢复与文本回传；不重复造轮子（D1/D3） | 中 |
 | 审跑一致 | 送审用 pipeline 冻结的 `PreparedToolCall.arguments`，`final_command_hash` 断言 | 审核侧自行拼命令 | 杜绝审 A 跑 B（D5/8.11d） | 易 |
 
 #### 技术栈
@@ -207,7 +207,7 @@ graph TB
         SRV["审核 MCP Server（能力角色 COMMAND_ADJUDICATOR）"]
     end
     subgraph "人工与审计"
-        SUS["SuspensionRequest / ask_user 卡"]
+        SUS["SuspensionRequest / ask_user 文本问题"]
         TA["runtime.tool_call_audit"]
         EA["runtime.egress_audit"]
     end
@@ -339,8 +339,31 @@ cmdinspect 分内核 `cmdinspect-core`（Go，判定 + 审计记录结构）与�
 |----------|----------------|------|
 | `decision=allow` | `ToolPolicyDecision(allowed=True)` | handler 执行 |
 | `decision=block` | `ToolPolicyDecision(False, reason, "COMMAND_BLOCKED")` | handler 不执行，错误回模型（可纠正换写法） |
-| `decision=review` | 抛"需人工确认"中断信号（见 §3.4.3） | 本回合不执行，回合末挂起弹卡；批准后以冻结参数重放（§3.2.4） |
+| `decision=review` | 抛"需人工确认"中断信号（见 §3.4.3） | 本回合不执行，回合末挂起呈现待确认文本提示；批准后以冻结参数重放（§3.2.4） |
 | `decision=unavailable` / 无后端 / 异常 / 超时 / 格式异常 | 按 `on_unavailable`（§3.2.5） | 默认 `COMMAND_ADJUDICATOR_UNAVAILABLE` fail-closed |
+
+**单次执行类调用的判定主流程（含启发式下限，串起 §3.2.2 后端与 §3.2.5 降级）**：
+
+```mermaid
+flowchart TD
+    S["执行类调用（effect=EXTERNAL 且 retry_safety≠READ_ONLY）"] --> T{"mode"}
+    T -->|OFF| EX["直接执行 + 未审核标记审计"]
+    T -->|OBSERVE / ENFORCE| H{"启发式 classify（仅 ENFORCE 生效）"}
+    H -->|"命中 block（内容不可见/可变形链）"| BLK1["直接拦截 COMMAND_BLOCKED（不进后端）"]
+    H -->|review 或 None| BE["调用后端 backend.adjudicate"]
+    BE -->|异常 / 无后端| UN["unavailable"]
+    BE -->|allow / block / review| SET["settle(settings, outcome)"]
+    UN --> SET
+    SET -->|"ENFORCE+allow"| CHK{"启发式下限=review?"}
+    CHK -->|是| REV["升级为 review（不掩盖需确认）"]
+    CHK -->|否| EXE["执行"]
+    SET -->|block| BLK2["拦截回模型"]
+    SET -->|review| REV
+    SET -->|"OBSERVE 任意裁决"| EXE
+    REV --> SUS["回合末挂起 COMMAND_REVIEW 文本提示（§3.4.3）"]
+```
+
+图说明：该流程图回答"一次执行类调用在 policy 层被如何判定"。三个关键结论：① **启发式 `block` 链根本不进后端**（安全前置拦截）；② 后端放行也可能被**启发式 review 下限**升级为需确认（执行已有脚本不当放行）；③ `OBSERVE` 下任何裁决都不阻断，`ENFORCE` 下按 `settle` 收敛。与 §3.2.5 降级矩阵一一对应，图仅作主路径速览，全 9 组合以 §3.2.5 表为准。
 
 ### 3.2.4 review 重放机制（FEAT-04，技术要点）
 
@@ -352,8 +375,58 @@ cmdinspect 分内核 `cmdinspect-core`（Go，判定 + 审计记录结构）与�
 
 1. review 结果当作该工具的**终态「待人工」**（`_CallOutcome` 带 `PENDING_REVIEW` 语义），本回合不执行 handler。
 2. 回合末 `_checkpoint_tool_round` 检测到有待人工调用 → 用现有 `SuspensionRequest(kind=HUMAN_INPUT)` 机制挂起（`reason=COMMAND_REVIEW`），同时把**待审冻结调用**（`tool_call_id` + `prepared_args_hash` + `final_command_hash`）写入 checkpoint/`RunInterrupt.proposal_json`。
-3. 用户在卡片上批准/拒绝 → `resolve_generic_interrupts` 新增 `COMMAND_REVIEW` 分支（显式校验 input ∈ {approve, reject}，非法视为拒绝），标记 RESOLVED 并记 input。
+3. 用户文本回复"批准/拒绝" → `resolve_generic_interrupts` 的 `COMMAND_REVIEW` 分支用 `normalize_decision` 收敛（命中 approve/批准/同意 视为批准，其余一律视为拒绝），标记 RESOLVED 并记 input。
 4. **批准后重放**：runner 恢复时读取冻结调用，**仅跳过 adjudication 这一步**，以原冻结参数重放；拒绝则产出 `COMMAND_BLOCKED` 终态回模型并记录拒绝理由。
+
+**review 生命周期状态机（覆盖批准/拒绝/超时/重启四条出口）**：
+
+```mermaid
+stateDiagram-v2
+    [*] --> 判定中: 执行类调用进入 policy
+    判定中 --> 已放行: allow
+    判定中 --> 已拦截: block
+    判定中 --> 待人工: review（本回合不执行 handler）
+    判定中 --> 不可用: unavailable / 超时 / 异常
+    不可用 --> 已放行: FAIL_OPEN（强告警）
+    不可用 --> 已拦截: FAIL_CLOSED / REQUIRE_HUMAN 无人值守
+    不可用 --> 待人工: REQUIRE_HUMAN 有人值守
+    待人工 --> 已挂起: 回合末写 checkpoint（tool_call_id+prepared_args_hash+final_command_hash）
+    已挂起 --> 已批准: 文本回复命中 approve/批准/同意
+    已挂起 --> 已拒绝: 文本回复其它（fail-closed）
+    已挂起 --> 已拒绝: 超时 expires_at（计入 Run deadline）
+    已挂起 --> 已挂起: 进程重启（checkpoint 无 review_outcome，原样重挂起）
+    已批准 --> 已放行: 恢复重放（仅跳过 adjudication，其余校验照常）
+    已放行 --> [*]
+    已拦截 --> [*]
+    已拒绝 --> [*]
+```
+
+图说明：该状态机回答"一条 review 命令从判定到终态可能走的全部路径"，重点是四个非平凡出口——**批准放行、文本拒绝、超时拒绝、进程重启仍待人工**，以及 `unavailable` 在不同 `on_unavailable`/值守态下的分叉。它与 §3.2.5 降级矩阵一致：`已放行/已拦截` 对应最终 `ToolPolicyDecision`，`待人工` 对应 `ReviewSignal` 挂起。正文（上文 1–4 步）已完整描述每条迁移，图仅为阅读加速。
+
+**首轮挂起时序（review 判定 → 回合末挂起 → 文本呈现 → 等待回复）**：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as runner（本回合）
+    participant P as AdjudicationPolicy
+    participant CK as checkpoint
+    participant U as 用户
+    R->>P: prepare_execution 逐条送审
+    P-->>R: review → ReviewSignal（本回合不调 handler）
+    R->>R: _prepare_call 产 PENDING_REVIEW（不清计数/不报完成）
+    R->>CK: 回合末 _checkpoint_tool_round：写冻结调用 + adjudication=review
+    R->>U: COMMAND_REVIEW 文本提示（命令原文 + reason，串行逐条）
+    Note over U,R: 无人值守通道（CI/定时）不挂起，一律 deny（§3.5.2）
+    U-->>R: 文本回复（approve/批准/同意 或 其它）
+    alt 批准
+        R->>R: 登记已批准冻结调用 → 进入重放时序
+    else 其它 / 超时
+        R->>R: 产 COMMAND_BLOCKED 终态回模型 + 记 deny_reason
+    end
+```
+
+图说明：该时序图回答"review 首次发生这一回合里，谁在什么时机做了什么"，补状态机只画状态、不画交互的空缺。关键点：**挂起发生在回合末（不是批次内阻塞）**，文本提示串行逐条呈现，无人值守通道不进入等待分支。批准后转入「重放执行时序」，拒绝/超时直接落终态。
 
 **重放执行序列（SC-4，精确到 gate 与 policy 边界）**：重放**只豁免 adjudication**，其余校验照常。按以下顺序：
 
@@ -363,6 +436,41 @@ cmdinspect 分内核 `cmdinspect-core`（Go，判定 + 审计记录结构）与�
 4. 进入 `prepare_execution`（policy 卡点）时，`AdjudicationPolicy` 识别到该 `command_id` 在"已批准登记"中 → **只跳过 adjudication 二次审核，直接 allow**；同一 `prepare_execution` 里 `_preflight_gate` 的其它校验（blocked attempt / unknown write / skill 校验等）照常执行。
 5. 进入 handler 执行；执行前断言 `sha256(实际下发文本) == final_command_hash`，不等 → 不执行 + 告警。
 6. 写审计（含 `final_command_hash`、`human_review.outcome=approved`）。
+
+**重放执行时序（批准后恢复，展示"只豁免 adjudication"边界）**：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant R as runner（恢复）
+    participant CP as checkpoint
+    participant G as gate / _preflight_gate
+    participant P as AdjudicationPolicy
+    participant H as handler IO
+    participant A as 审计
+    U->>R: 文本回复"批准"
+    R->>CP: 读冻结调用（tool_call_id + prepared_args_hash + 参数原文 + final_command_hash）
+    R->>R: 校验 prepared_args_hash 与冻结值一致
+    alt hash 不一致（E-04）
+        R->>A: 记审跑不一致缺陷 + 告警，不执行
+    else hash 一致
+        R->>G: gate 正常重跑（blocked attempt / unknown write 不豁免）
+        G-->>R: 通过
+        R->>P: prepare_execution（policy 卡点）
+        P->>P: 命中"已批准登记"→ 只跳过 adjudication，直接 allow
+        P-->>R: allow
+        R->>H: 执行前断言 sha256(下发文本)==final_command_hash
+        alt 断言通过
+            H-->>R: 执行结果
+            R->>A: 写审计（final_command_hash, human_review.outcome=approved）
+        else 断言失败
+            R->>A: 不执行 + 告警
+        end
+    end
+```
+
+图说明：时序图回答"批准后重放时，哪些步骤被豁免、哪些照常"。结论是**只有 `AdjudicationPolicy` 的 adjudication 一步被跳过**（由已批准登记识别），`gate`/`_preflight_gate`/两次 hash 校验都照常执行——这正是审跑一致与 TOCTOU 防护的落点。参与者与职责见正文 1–6 步与「关键实现点」。
 
 **关键实现点**：
 - 需要一个「已批准冻结调用」的登记（按 `tool_call_id`），使重放时 policy 层识别"该调用已被人工批准 → 跳过 adjudication"。**该豁免仅作用于 adjudication，不豁免 `_preflight_gate`（gate）/ `prepare_execution` 其余校验 / hash 断言**。登记随 checkpoint 持久化，跨挂起/恢复不丢。
@@ -393,7 +501,60 @@ cmdinspect 分内核 `cmdinspect-core`（Go，判定 + 审计记录结构）与�
 | `_finish_tool_round` | `runner.py` 的 `_finish_tool_round` | **不得把 `PENDING_REVIEW` 当"已完成"发 `tool.completed`**（否则用户以为命令已跑）；改由挂起路径上报"待审核" | `tool.completed` 谎报执行完成 |
 | 回合末挂起判定（新增） | 在 `_checkpoint_tool_round` 前 | 检测到任一 `PENDING_REVIEW` → 用 `SuspensionRequest(HUMAN_INPUT, reason=COMMAND_REVIEW)` 挂起，并冻结调用写入 checkpoint | 待人工不挂起，Run 卡住无卡 |
 
+**`PENDING_REVIEW` 穿透各消费点（漏改一处即安全失效或谎报完成）**：
+
+```mermaid
+flowchart LR
+    PR(["review 裁决"])
+    PR --> C1["_prepare_call / _run_prepared<br/>产出 PENDING_REVIEW，不调 handler"]
+    C1 --> C2["_TOOL_STATUSES<br/>映射 PENDING_REVIEW"]
+    C2 --> C3["_track_failure<br/>排除：不清计数/不计失败/no_progress"]
+    C3 --> C4["_execute_tools<br/>区分 PENDING_REVIEW，本回合不执行"]
+    C4 --> C5["_finish_tool_round<br/>不发 tool.completed"]
+    C5 --> C6["回合末挂起判定（新增）<br/>SuspensionRequest(HUMAN_INPUT, COMMAND_REVIEW)"]
+    C6 --> WAIT(["挂起等待文本回复"])
+    C1 -.漏改.-> X1["review 命令被直接执行（安全失效）"]
+    C3 -.漏改.-> X3["待人工被当成功清零 / 误触发失败停止"]
+    C5 -.漏改.-> X5["谎报 tool.completed，用户以为已执行"]
+    C6 -.漏改.-> X6["不挂起，Run 卡死无提示"]
+```
+
+图说明：该图回答"新增 `PENDING_REVIEW` 终态必须流过哪些消费点、漏改各自后果"。结论：6 个消费点缺一不可，其中 `_prepare_call`（不调 handler）、`_track_failure`（不清计数/不计失败）、`_finish_tool_round`（不谎报完成）三处漏改会分别导致**安全失效、状态误判、谎报完成**。逐点正确语义以上表为准，图为漏改风险速览。
+
 **落地要求**：实现该 TASK 时，先把上表逐行核对改写，并补单测覆盖"PENDING_REVIEW 不清计数、不报完成、必挂起"，再写重放机制。这是本需求**语义最易出错**的地方，复杂度标「大」即源于此，不是代码量。
+
+#### 3.2.4.1 挂起完整性：为被拦命令补"待审批"合成结果（方案甲落地要点）
+
+**问题（缺陷根因）**：checkpoint 的完整回合校验 `continuation_service._ensure_complete_round` 要求「assistant 声明 + 每个声明的 tool 都有结果」必须 1:1 配对，否则抛 `ValueError`。而 review 挂起的语义恰恰是"已声明、**故意不执行、无结果**"，两者冲突 → **任何一条命令真正转 review，`_suspend_command_review` 写检查点即崩**。block/allow/unavailable(FAIL_CLOSED/FAIL_OPEN)/OFF 都不产生 `pending_reviews`，不触碰此路（`human_question.suspend` 仅在 `progress.pending_reviews` 非空时进该分支；`runner._track_failure` 对 `PENDING_REVIEW` 早退）。
+
+**方案（合成结果事件，模仿 `TOOL_BUDGET_EXHAUSTED`）**：挂起前，为每条被 review 拦下的命令补一条 canonical `TOOL_CALL` 结果事件，结果码 `COMMAND_REVIEW_PENDING`（语义=已声明、待人工、未执行）。目的是让完整回合校验通过，并把"故意未执行"变成**可追踪的正式状态**，恢复时能区分"待审批"与"漏执行"。
+
+**硬约束（方案落地必须满足，否则引入新缺陷）**：
+
+1. **只补 canonical/流事件，不补审计行**。审计按 `(run_id, tool_call_id)` 幂等（`infrastructure/audit_writer.py` `ON CONFLICT DO NOTHING`）；若挂起时写审计，人工批准后真实执行的第二次审计会被 `DO NOTHING` 吞掉，**丢失真实执行审计事实**。故合成结果不走 `record_tool_call`，审计仍只在真实 `tool.completed` 时落。
+2. **结果码纳入"合成/未执行"集中白名单**，且把现有分散字面量抽成单一常量入口。当前四处各自维护：`recovery.DENIED_BEFORE_PREPARED_CODES`、`recovery`（失败重算跳过）、`execution_checkpoint._recover_window_limit`、`finalization.render._GATE_FAILURE_CODES`。新码若漏纳，分别导致：恢复抛 `RecoveryConsistencyError`、被计为失败、占用限流窗口、被误当收尾决定性失败。
+3. **`recover_call` 一致性**：合成结果"有 completed、无 prepared"，须满足 `handler_entered=False` 或 `status` 归一为 `BLOCKED` 或结果码∈白名单之一，否则 `recover_call` 抛 `RecoveryConsistencyError`。本方案取"结果码∈白名单 + status 非 ERROR"。
+4. **不得计失败、不得谎报完成**：`runner._track_failure` 对 `PENDING_REVIEW` 继续早退（不进 no_progress/失败计数）；合成结果的 status 不可落成 `ERROR`（否则 `executor` 的 `TOOL_CALLS_METRIC` 计失败）。
+5. **重放不受影响**：批准重放只读 checkpoint 的 `adjudication=review`+`review_outcome=approved`（`adjudication/replay.py`、`policy.py`），**不读结果事件**；补结果不会让系统误判"已执行"而跳过重放。
+
+**渠道/前端**：im-gateway 公开状态对未知值返回 `None`（不误标失败），console 时间线不因错误码转错误色调；如需在 UI 正确显示"待审批"，在 `webchat_streams` 的公开状态映射与 console 事件详情状态白名单补 `COMMAND_REVIEW_PENDING` 条目。
+
+**验收**：转人工挂起能成功写检查点 → 重启恢复仍待人工 → 批准后按冻结参数重放 → **真实执行审计行存在且未被合成结果吞掉**；拒绝/超时落终态；关闭审核/block/unavailable 走原路径零影响。
+
+```mermaid
+flowchart TD
+    R["review 裁决（pending_reviews 非空）"] --> C["_suspend_command_review 挂起前"]
+    C --> E["为每条被拦命令补 canonical TOOL_CALL 结果<br/>COMMAND_REVIEW_PENDING（不写审计）"]
+    E --> V{"_ensure_complete_round 校验"}
+    V -->|声明:结果 1:1 配对| OK["写 checkpoint 成功，Run 挂起等待"]
+    V -->|缺结果| BAD["ValueError（修复前的崩溃点）"]
+    OK --> AP{"人工裁决"}
+    AP -->|批准| RP["按冻结参数重放 → 真实执行"]
+    RP --> AU["写审计（首次真实 tool.completed，未被吞）"]
+    AP -->|拒绝/超时| TERM["COMMAND_BLOCKED 终态"]
+```
+
+图说明：该图回答"方案甲的挂起→校验→重放→审计"全链。核心：合成结果只为过完整回合校验，**不写审计**；真实审计在批准重放执行时首次落库，避免被幂等 `DO NOTHING` 吞掉。
 
 ### 3.2.5 降级链与开关（FEAT-05）
 
@@ -405,7 +566,7 @@ flowchart LR
     M -->|ENFORCE（默认）| BE{"后端可用?"}
     BE -->|可用 allow| EXEC2["执行"]
     BE -->|可用 block| BLK["拦截"]
-    BE -->|可用 review| HUMAN["转人工卡"]
+    BE -->|可用 review| HUMAN["转人工文本确认"]
     BE -->|不可用/超时/异常| U{"on_unavailable"}
     U -->|FAIL_CLOSED（默认）| FC["快速失败 COMMAND_ADJUDICATOR_UNAVAILABLE"]
     U -->|REQUIRE_HUMAN| HUMAN
@@ -421,11 +582,11 @@ flowchart LR
 | mode ＼ 后端状态 | 后端可用且裁决=allow/block/review | 后端可用但裁决=review | 后端不可用（超时/异常/`decision=unavailable`） |
 |----------------|-----------------------------------|----------------------|----------------------------------------------|
 | **OFF** | 不调审核，直接执行 + "未审核"标记审计 | 同左（不调审核） | **无关**（不调审核），直接执行；`on_unavailable` 不生效 |
-| **OBSERVE** | 调审核+落审计，**不阻断**：allow 执行；block/review 均放行 + "未审核放行"高危审计+指标+告警 | 放行 + 高危审计；**不弹卡** | 放行 + 高危审计；`on_unavailable` 在 OBSERVE 下**不区分**，一律"只审不拦" |
-| **ENFORCE** | allow 执行 / block 拦截 / review 转人工卡（WebChat 与 MSSW 通道均可，见 §3.4.3）/ 无人值守通道（CI/定时）deny | 转人工卡（§3.4.3） | 按 `on_unavailable`：FAIL_CLOSED 快速失败 / REQUIRE_HUMAN 转人工卡 / FAIL_OPEN 放行+高危审计 |
+| **OBSERVE** | 调审核+落审计，**不阻断**：allow 执行；block/review 均放行 + "未审核放行"高危审计+指标+告警 | 放行 + 高危审计；**不出人工确认** | 放行 + 高危审计；`on_unavailable` 在 OBSERVE 下**不区分**，一律"只审不拦" |
+| **ENFORCE** | allow 执行 / block 拦截 / review 转人工确认（WebChat 与 MSSW 通道均可，见 §3.4.3）/ 无人值守通道（CI/定时）deny | 转人工确认（§3.4.3） | 按 `on_unavailable`：FAIL_CLOSED 快速失败 / REQUIRE_HUMAN 转人工确认 / FAIL_OPEN 放行+高危审计 |
 
 **写死的语义（消除歧义）**：
-- **OBSERVE 下 review 一律放行、不弹卡**，但必打"未审核放行"高危审计+指标+告警（NFR-SEC-02）。
+- **OBSERVE 下 review 一律放行、不出人工确认**，但必打"未审核放行"高危审计+指标+告警（NFR-SEC-02）。
 - **OFF 下 `on_unavailable` 无意义**（压根不调审核），配置仍冻结保存但不生效。
 - **FAIL_OPEN 仅在 ENFORCE 下有意义**（ENFORCE+过期后端时放行）；OBSERVE/OFF 本身已是放行，FAIL_OPEN 冗余。
 - FAIL_OPEN 与 OBSERVE 放行都必须强告警，不得静默。
@@ -443,7 +604,7 @@ flowchart LR
 
 ##### 页面如何配置 capabilities（需新增 Console 前端 + DTO + 接口）
 
-**现状（已核）**：Console 的 MCP 编辑弹窗 `McpFormModal.tsx` 当前字段只有 name/key/endpoint/headers_json/user_scope/enabled/timeout/cacheTtl；后端 `McpServerDetail`/`McpCreateRequest`/`McpUpdateRequest`**均无 capabilities**。所以"在页面配置 capabilities"是**本需求要新建的能力**，不是现成字段。注意：前文所说"前端零改动"**只指 review 审核卡**，不含配置页——配置页需要新增。
+**现状（已核）**：Console 的 MCP 编辑弹窗 `McpFormModal.tsx` 当前字段只有 name/key/endpoint/headers_json/user_scope/enabled/timeout/cacheTtl；后端 `McpServerDetail`/`McpCreateRequest`/`McpUpdateRequest`**均无 capabilities**。所以"在页面配置 capabilities"是**本需求要新建的能力**，不是现成字段。注意：前文所说"前端零改动"**只指 review 待确认**，不含配置页——配置页需要新增。
 
 **新增/改动清单（落在 mcp-management 模块）**：
 
@@ -512,7 +673,7 @@ flowchart LR
 
 ### 3.4 接口设计
 
-> 形态 C：函数 / 库接口（内部后端 API）。无新增对外 HTTP API；前端复用 ask_user 卡。
+> 形态 C：函数 / 库接口（内部后端 API）。无新增对外 HTTP API；前端复用 ask_user 文本问答。
 
 #### 3.4.1 AdjudicationBackend 与契约（FEAT-02）
 
@@ -528,48 +689,51 @@ flowchart LR
 |---------|------|------|---------|
 | `map_verdict(v, mode, on_unavailable) -> ToolPolicyDecision \| ReviewSignal` | 裁决 + 模式 | allow/block 的 `ToolPolicyDecision`，或 review 的 `ReviewSignal` | 不可用按策略；FAIL_OPEN 打高危审计后放行 |
 
-#### 3.4.3 review 人工卡通道（FEAT-04）
+#### 3.4.3 review 人工确认通道（FEAT-04）
 
-- **拍板（已定）**：采用**新类型 `interrupt_type="COMMAND_REVIEW"` + 显式校验 approve/reject**（不复用 HUMAN_INPUT 的选项校验，避免与已完成的 human-question 语义缠绕）。
-- 复用 `SuspensionRequest(kind=HUMAN_INPUT, reason="COMMAND_REVIEW")` + `RunInterrupt(interrupt_type="COMMAND_REVIEW")` + `INTERRUPT_REQUIRED` 事件（前端 `ConfirmationCard.tsx` 渲染）。
-- **卡片内容（收敛到最小契约口径，见 §3.2.3）**：命令原文（与 `args_preview_json` 同源）+ **`reason`（审核能力提供的一句话原因）** + 选项「批准」`value=approve` /「拒绝」`value=reject`（拒绝可留理由，`allow_custom=true` 走自由文本补理由）。**不展示 score/命中规则/风险类别/findings/trace 等附加信息**——那些归审核工具自己（如 cmdinspect `/audit` 页），fluxion 卡片只承载命令原文 + `reason`。
-- 一条命令一张卡，逐条审（D3「一条命令一张卡」）。
-- **批量并发多 EXTERNAL 调用的卡片体验（P-2）**：一个回合可能并发多条执行类调用被判 review。**本期定为串行逐张呈现**——回合末把所有 `PENDING_REVIEW` 调用按调用序排队，**一次只弹一张卡**，用户决策后弹下一张；全部决策完（批准的重放、拒绝的产出 `COMMAND_BLOCKED`）再进入下一回合。这样"一条命令一张卡 + 逐条审"语义清晰、无歧义。**不做聚合卡**（聚合会模糊"审跑一致"的逐条身份）。若并发量很大导致卡顿，plan 阶段可评估"分页/折叠展示"，但**决策粒度仍逐条**；本期最小实现为串行弹卡。
-- 恢复：`resolve_generic_interrupts` 对 `COMMAND_REVIEW` 标记 RESOLVED 并记 input（参考 `memory_confirmation_resume.py` 的框架主动发起确认 + resume 范例，见 `run_resume.py`）；`COMMAND_REVIEW` 分支需显式校验 input 命中 `approve`/`reject`，非法 input 视为拒绝。
+> **呈现形态变更（2026-12-08）**：`ask_user` 已改为普通文本问题（提交 `b02e7dff`：一条 `ASSISTANT_MESSAGE` / `message.completed`，不再下发 `confirmation` 卡、不再用 `INTERRUPT_REQUIRED` 承载问答）。原设计中的"复用 `ConfirmationCard.tsx` + `WebchatConfirmation` 结构化确认卡"形态**已废弃**——前端 `ConfirmationCard` 组件已移除。review 待确认与普通问答同构：**一条文本题干 + 用户文本回复**。
+
+- **拍板（已定）**：沿用 `interrupt_type="COMMAND_REVIEW"` 区分审核待确认与普通问答；用户输入经 `normalize_decision` 显式收敛为 approve/reject（输入命中 `approve/批准/同意` 视为批准，其余一律视为拒绝，fail-closed）。
+- 复用 `SuspensionRequest(kind=HUMAN_INPUT, reason="COMMAND_REVIEW")` + `RunInterrupt(interrupt_type="COMMAND_REVIEW")`；用户看到的是**一条待确认文本提示**（不再弹结构化卡片）。
+- **提示内容（收敛到最小契约口径，见 §3.2.3）**：命令原文（与 `args_preview_json` 同源）+ **`reason`（审核能力提供的一句话原因）**。**不展示 score/命中规则/风险类别/findings/trace 等附加信息**——那些归审核工具自己（如 cmdinspect `/audit` 页），fluxion 只承载命令原文 + `reason`。
+- 用户以文本回复"批准/拒绝/同意"等决策，不再点选按钮、不再走 `allow_custom` 自由文本补理由。
+- 一条命令一次确认，逐条审（D3「一条命令一次确认」）。
+- **批量并发多 EXTERNAL 调用的确认体验（P-2）**：一个回合可能并发多条执行类调用被判 review。**本期定为串行逐条呈现**——回合末把所有 `PENDING_REVIEW` 调用按调用序排队，**一次只呈现一条**，用户决策后呈现下一条；全部决策完（批准的重放、拒绝的产出 `COMMAND_BLOCKED`）再进入下一回合。这样"一条命令一次确认 + 逐条审"语义清晰、无歧义。**不做聚合**（聚合会模糊"审跑一致"的逐条身份）。决策粒度仍逐条；本期最小实现为串行逐条。
+- 恢复：`resolve_generic_interrupts` 对 `COMMAND_REVIEW` 标记 RESOLVED 并记 input（参考 `memory_confirmation_resume.py` 的框架主动发起确认 + resume 范例，见 `run_resume.py`）；`COMMAND_REVIEW` 分支用 `normalize_decision(text)` 收敛 approve/reject，非法 input 视为拒绝；已过期（`expires_at <= now`）直接判拒绝。
 
 ##### 通道适配（SC-1，MSSW 通道**本期纳入**，已按代码事实确认）
 
-review 人工卡依赖 `WebchatConfirmation` 事件载体（`interrupt.required` → `confirmation.required` 映射，见 `webchat_streams.py`）。**代码事实**：im-gateway 的 `ChatSurface` 明确"**WEBCHAT 与 MSSWWEB 共享同一套 router / service / core，差异只有 `channel` 名与鉴权头**"（`webchat_core.py`）。故 MSSW 通道与 WebChat 走**同一套 SSE 事件流**，`INTERRUPT_REQUIRED` + `WebchatConfirmation` 卡在 MSSW 通道**天然可用**，无需另做"IM 消息 + 回复批准"等价形态。
+review 待确认**不再依赖 `WebchatConfirmation` 卡片载体**。**代码事实**：im-gateway 的 `ChatSurface` 明确"**WEBCHAT 与 MSSWWEB 共享同一套 router / service / core，差异只有 `channel` 名与鉴权头**"（`webchat_core.py`）。故 MSSW 通道与 WebChat 走**同一套 SSE 事件流**，待确认文本提示在 MSSW 通道**天然可用**，无需另做"IM 消息 + 回复批准"等价形态——因为呈现本身就是文本消息、回复本身就是文本。
 
-| 发起通道 | review 卡能否呈现 | 本期处置 |
-|---------|------------------|---------|
-| Console WebChat（`WebchatConfirmation`） | 能（现有确认卡组件零改动复用） | 正常弹卡、批准后重放 |
-| **所有外部 IM surface（`MSSWWEB`/`WECOM` 等，按 `parse_external_platform_surfaces` 配置挂载）** | **能（同构复用同一套 router/SSE/确认卡，仅 channel/鉴权头不同）** | **与 WebChat 同等：正常弹卡、批准后重放（本期以 MSSW 为验证通道）** |
-| CI / 定时批量（无人值守） | 无人可批 | 同 SC-2：遇 review 一律 deny，不挂起 |
+| 发起通道 | review 待确认能否呈现 | 本期处置 |
+|---------|----------------------|---------|
+| Console WebChat（文本消息） | 能（一条助手文本消息，用户文本回复） | 正常呈现、回复批准后重放 |
+| **所有外部 IM surface（`MSSWWEB`/`WECOM` 等，按 `parse_external_platform_surfaces` 配置挂载）** | **能（同构复用同一套 router/SSE，仅 channel/鉴权头不同）** | **与 WebChat 同等：正常呈现、回复批准后重放（本期以 MSSW 为验证通道）** |
+| CI / 定时批量（无人值守） | 无人可答 | 同 SC-2：遇 review 一律 deny，不挂起 |
 
-> **落地约束**：`COMMAND_REVIEW` 只需产出标准 `interrupt.required` 事件 + `WebchatConfirmation` DTO，**通道侧无需特判**——所有外部 IM surface 由共享 stream 映射（`interrupt.required`→`confirmation.required`）自动渲染，"按 surface 通用"而非硬编码某个通道。测试需覆盖 **WebChat + 至少一个外部 IM surface（本期用 MSSWWEB）** 的 review 弹卡/批准重放。
+> **落地约束**：`COMMAND_REVIEW` 只需产出标准文本提示事件，**通道侧无需特判**——所有外部 IM surface 由共享 stream 自动传递，"按 surface 通用"而非硬编码某个通道。测试需覆盖 **WebChat + 至少一个外部 IM surface（本期用 MSSWWEB）** 的 review 呈现/回复批准重放。
 
 ```
 处理逻辑：执行类调用 → 审核
   allow → 执行
   block → 回错误
   decision=review → 派发 ReviewSignal
-      → 回合末挂起 → INTERRUPT_REQUIRED(COMMAND_REVIEW) → 卡片
-      → 批准：登记已批准冻结调用 → 恢复重放（同 tool_call_id+参数）→ 执行
-      → 拒绝：COMMAND_BLOCKED 回模型 + 记 deny_reason
+      → 回合末挂起 → COMMAND_REVIEW 待确认文本提示（命令原文 + reason）
+      → 用户文本回复"批准"：登记已批准冻结调用 → 恢复重放（同 tool_call_id+参数）→ 执行
+      → 用户文本回复"拒绝/其它"：COMMAND_BLOCKED 回模型 + 记 deny_reason
       → 超时：视同 deny + 计入 Run deadline
 ```
 
 ##### 前端影响核结论（已核对，前端零改动）
 
-**结论**：review 人工卡**不需要改前端**，只要后端按现有 `WebchatConfirmation` DTO 下发即可被现有卡片渲染。核对依据：
+**结论**：review 待确认**不需要改前端**。2026-12-08 复核：`ask_user` 已改为普通文本问题（`b02e7dff`），`ConfirmationCard.tsx` 组件已从仓库移除；review 待确认与普通问答走同一条文本消息链路，前端无需任何专门渲染。核对依据：
 
-- `ConfirmationCard`（`apps/console-platform/frontend/src/modules/webchat/components/ConfirmationCard.tsx`）的 props 完全数据驱动：只读 `WebchatConfirmation`（`prompt` + `options[{value,label}]` + `allow_custom`/`free_text`），**不读 `interrupt_type`**，因此新增 `COMMAND_REVIEW` 类型不会导致渲染失败或白屏。
-- 流解析 `readConfirmation`（`apps/console-platform/frontend/src/api/stream.ts`）只校验 `options` 为非空数组且每项含 `value`/`label`，**无 interrupt_type 白名单、无新增字段强制**。
+- 普通问答已以 `ASSISTANT_MESSAGE` / `message.completed` 形式落 canonical 消息，chat 历史与 SSE 读同一份事实，客户端无需解析卡片或调用 Run 专有 resume 接口（见 `human_question.py` `suspend`）。
+- 前端 `apps/console-platform/frontend/src` 中已无 `ConfirmationCard` 组件、无 `confirmation` 载荷渲染逻辑（grep 为零）；`INTERRUPT_REQUIRED` 仅在 run-observability 时间线作为事件类型展示，不承载交互。
 
-**约束（落到后端实现）**：卡片下发必须满足前端校验——`options` 非空数组，每项 `{value,label}`；批准=`value:"approve"`、拒绝=`value:"reject"`；命令原文与 `reason` 放进 `prompt`（或 info 文本），拒绝理由走 `allow_custom`/自由文本。**只要满足这些既有 DTO 约束，前端该卡即为"零代码改动复用"。**
+**约束（落到后端实现）**：review 待确认以文本题干（命令原文 + `reason`）呈现，用户文本回复由 `normalize_decision` 收敛 approve/reject。**只要后端把待确认表达为一条可读文本提示，前端即为"零代码改动"。**
 
-> 备注：如果产品要求"命令审核卡"与普通问答卡在视觉上区分（如加"高危命令"样式/图标），才需要前端改动；本期按 PRD「复用现有卡」不要求区分，故不纳入范围。若后续要区分，需另立前端改动。
+> 备注：如果产品要求"命令审核提示"与普通问答在视觉上区分（如加"高危命令"样式/图标），才需要前端改动；本期按 PRD「复用现有文本问答」不要求区分，故不纳入范围。
 
 ### 3.5 质量实现方案
 
@@ -665,7 +829,7 @@ review 人工卡依赖 `WebchatConfirmation` 事件载体（`interrupt.required`
 | 依赖模块/团队 | 依赖内容 | 状态 | 风险等级 |
 |-------------|---------|------|---------|
 | 外部审核能力（MCP） | adjudicate 工具 + allow/block/review 判定 | 待定 | 中 |
-| ask_user 卡片/中断恢复 | 结构化确认卡 + 恢复 | 已具备 | 低 |
+| ask_user 文本问答/中断恢复 | 普通文本问答 + 恢复 | 已具备 | 低 |
 | Run 快照冻结 | 审核后端与 catalog 冻结 | 已具备 | 低 |
 
 ### 5.2 风险识别

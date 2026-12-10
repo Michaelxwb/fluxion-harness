@@ -154,7 +154,13 @@ async def resolve_generic_interrupts(
             if row.expires_at is not None and row.expires_at <= now:
                 decision = "reject"
             row.status, row.resolved_at, row.update_time = "RESOLVED", now, now
-            row.resolution_json = {"input": decision, "raw_input": text}
+            proposal = row.proposal_json or {}
+            resolved_payload: dict[str, object] = {"input": decision, "raw_input": text}
+            call_id = proposal.get("tool_call_id") if isinstance(proposal, dict) else None
+            if isinstance(call_id, str) and call_id:
+                # 带出被裁决命令的 tool_call_id，供恢复时回填 checkpoint 的 review_outcome。
+                resolved_payload["tool_call_id"] = call_id
+            row.resolution_json = resolved_payload
             continue
         if row.expires_at is not None and row.expires_at <= now:
             raise AppError(

@@ -116,6 +116,7 @@ from ..metrics import (
     record_reason,
 )
 from .activity_messages import activity_messages
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLeaseLost,
@@ -2765,6 +2766,23 @@ class RunService:
                         ErrorCode.HUMAN_INPUT_INVALID,
                         data=human_input_invalid_data(pending[0]),
                     )
+            elif expected.interrupt_type == COMMAND_REVIEW_INTERRUPT:
+                # 审核转人工：`pending` 仅含 HUMAN_INPUT，不能用来判"唯一可答"（否则 COMMAND_REVIEW
+                # 自身永远 not pending 被误判为已结束）。只校验自身仍 WAITING 且未过期；若同时存在
+                # 未答的 HUMAN_INPUT 问答，说明不是当前唯一待答，予以拒绝。已受理/过期由 persistence 复核。
+                if (
+                    expected.status != INTERRUPT_WAITING
+                    or (expected.expires_at is not None and expected.expires_at <= now)
+                    or pending
+                ):
+                    raise AppError(
+                        ErrorCode.HUMAN_INPUT_CLOSED,
+                        data=human_input_closed_data(
+                            expected, _human_input_closed_outcome(expected, now)
+                        ),
+                    )
+                # 校验通过：返回该审核中断自身 id，供下游精确 resolve 这一条（而非全部 waiting）。
+                return expected.id
             else:
                 _raise_expected_interrupt_closed(expected, now)
         if pending:
@@ -2888,7 +2906,8 @@ class RunService:
         if expected_human_id is not None:
             if (
                 expected_human is None
-                or expected_human.interrupt_type != "HUMAN_INPUT"
+                or expected_human.interrupt_type
+                not in ("HUMAN_INPUT", COMMAND_REVIEW_INTERRUPT)
                 or expected_human.status != "WAITING"
                 or (
                     expected_human.expires_at is not None
@@ -2907,8 +2926,13 @@ class RunService:
                     ErrorCode.HUMAN_INPUT_CLOSED,
                     data={"reason": "SUPERSEDED", "question": ""},
                 )
-            if pending_human[0].id != expected_human_id:
+            if (
+                expected_human.interrupt_type == "HUMAN_INPUT"
+                and pending_human
+                and pending_human[0].id != expected_human_id
+            ):
                 # 旧的 A 题已结束，当前等待的是 B；旧答案绝不能落到 B。
+                # 仅对 HUMAN_INPUT 生效：COMMAND_REVIEW 不进 pending_human，自身已在上方校验。
                 raise AppError(
                     ErrorCode.HUMAN_INPUT_CLOSED,
                     data=human_input_closed_data(

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE
 from muad_agent_core.agent.suspension import SuspensionRequest
 from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolResult
 from muad_api import AppError
@@ -16,7 +17,7 @@ from muad_logging.redaction import redact_text
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.runtime import RunInterrupt
 from .activity_messages import activity_messages
-from .adjudication.card import COMMAND_REVIEW_INTERRUPT, command_review_confirmation
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT, command_review_prompt
 from .async_tools.continuation_service import ExecutionIdentity, _write_checkpoint
 from .checkpoint import _notify_waiting_confirmation
 from .execution_status import project_execution_status
@@ -24,6 +25,9 @@ from .memory_confirmation import MemoryConfirmationService
 from .memory_proposals import locked_confirmation_execution
 from .run_events import EventWriter
 from .suspension_slot import SuspensionSlot
+
+#: 待审批合成结果事件的 source_event_id 命名空间（固定，保证同一命令幂等）。
+_REVIEW_PENDING_NAMESPACE = UUID("6f3b9c1e-2a47-4d8b-9e5a-0c7d3f1b2a90")
 
 
 class HumanQuestion:
@@ -199,7 +203,7 @@ class HumanQuestion:
 
 
     async def _suspend_command_review(self, progress: RunnerCheckpoint) -> None:
-        """审核待确认挂起：串行逐张弹 COMMAND_REVIEW 卡（批准/拒绝），不聚合命令内容。"""
+        """审核待确认挂起：串行逐条呈现待确认文本提示（文本回复批准/拒绝），不聚合命令内容。"""
         review = progress.pending_reviews[0]
         frozen = review.get("frozen_args")
         command_text = (
@@ -209,10 +213,14 @@ class HumanQuestion:
         interrupt_id = uuid4()
         async with self._factory.begin() as session:
             run, saved, now = await locked_confirmation_execution(session, self._identity)
+            # 方案甲：转人工挂起前，为本回合每条被 review 拦下的命令补一条 canonical
+            # TOOL_CALL 合成结果（待审批、未执行），让完整回合校验(声明:结果 1:1)通过，
+            # 并把"故意未执行"变成可追踪状态。只写 canonical 事件、不写审计行——审计按
+            # (run_id, tool_call_id) 幂等(ON CONFLICT DO NOTHING)，此处写会吞掉批准重放后
+            # 真实执行的那条审计。结果码进"合成/未执行"集中白名单，恢复/计数/限流/收尾一致排除。
+            await self._emit_review_pending_events(session, run, progress)
             progress_row = await _write_checkpoint(session, run, saved, progress, now)
-            options = [{"id": APP, "name": "批准"} for APP in ("approve",)] + [
-                {"id": "reject", "name": "拒绝"}
-            ]
+            prompt = command_review_prompt(command_text, reason)
             session.add(
                 RunInterrupt(
                     id=interrupt_id,
@@ -220,10 +228,16 @@ class HumanQuestion:
                     run_id=run.id,
                     conversation_id=run.conversation_id,
                     interrupt_type=COMMAND_REVIEW_INTERRUPT,
-                    prompt_text=command_text,
+                    prompt_text=prompt,
                     status="WAITING",
-                    options_json=options,
-                    proposal_json={"command": command_text, "reason": reason},
+                    # 文本问答无固定选项；命令/原因/tool_call_id 存入 proposal。tool_call_id
+                    # 是"人工裁决 → 待重放命令"的稳定关联键，恢复时据此回填 review_outcome。
+                    options_json=[],
+                    proposal_json={
+                        "command": command_text,
+                        "reason": reason,
+                        "tool_call_id": str(review.get("tool_call_id", "")),
+                    },
                     expires_at=run.deadline_at,
                 )
             )
@@ -235,33 +249,17 @@ class HumanQuestion:
             )
             writer = EventWriter(session)
             event_id = uuid4()
-            expires_at = run.deadline_at
-            card = command_review_confirmation(
-                submission_id=str(interrupt_id),
-                source_event_id=str(interrupt_id),
-                command_text=command_text,
-                reason=reason,
-                expires_at=expires_at,
-            )
-            payload: dict[str, Any] = {
-                "text_prompt": card["prompt"],
-                "prompt": card["prompt"],
-                "options": [item["label"] for item in options],
-                "confirmation": card,
-            }
-            event_type, stream_type = "INTERRUPT_REQUIRED", "interrupt.required"
-            if expires_at is None:
-                payload = {"text": card["prompt"], "reply_generation": 0}
-                event_type, stream_type = "ASSISTANT_MESSAGE", "message.snapshot"
+            # 题干就是一条普通助手消息：与普通 ask_user 文本问答同构，历史与 SSE
+            # 读同一份 canonical 事实，客户端不需要解析卡片或调用 Run 专有 resume 接口。
             progress_row.context_upto_seq = await writer.append(
                 tenant_id=run.tenant_id,
                 conversation_id=run.conversation_id,
                 run_id=run.id,
                 submission_id=self._submission,
-                event_type=event_type,
-                payload=payload,
+                event_type="ASSISTANT_MESSAGE",
+                payload={"text": prompt},
                 event_id=event_id,
-                stream_type=stream_type,
+                stream_type="message.completed",
             )
             await writer.append_run_stage(
                 tenant_id=run.tenant_id,
@@ -273,6 +271,56 @@ class HumanQuestion:
                 session, run=run, interrupt_id=interrupt_id, event_id=event_id
             )
 
+    async def _emit_review_pending_events(
+        self, session: Any, run: Any, progress: RunnerCheckpoint
+    ) -> None:
+        """为每条待审批命令补一条 canonical TOOL_CALL 合成结果（待审批、未执行）。
+
+        review 挂起的语义是"已声明、故意不执行"，默认没有结果事件，会让完整回合校验
+        (声明:结果 1:1) 抛 ValueError。这里补一条结果：状态 BLOCKED、错误码
+        COMMAND_REVIEW_PENDING、handler_entered=False、不计失败/不进限流窗口/不作收尾
+        决定性失败（见 recovery 的集中集合）。**只写 canonical 事件，不写审计行**，避免
+        批准重放后真实执行的审计被幂等 ON CONFLICT 吞掉。
+        """
+        writer = EventWriter(session)
+        for review in progress.pending_reviews:
+            call_id = review.get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            frozen = review.get("frozen_args")
+            frozen_map = frozen if isinstance(frozen, Mapping) else {}
+            tool_name = str(review.get("tool_name") or frozen_map.get("tool_name") or "execute")
+            command = str(frozen_map.get("command", ""))
+            preview = redact_text(
+                f"[待人工审批] 命令未执行，等待确认：{command}"
+            )
+            await writer.append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                submission_id=self._submission,
+                event_type="TOOL_CALL",
+                # 稳定 source_event_id：同一命令重复挂起(多回合逐条呈现)时不重复落事件。
+                source_event_id=uuid5(_REVIEW_PENDING_NAMESPACE, call_id),
+                payload={
+                    "tool_call_id": call_id,
+                    "tool_name": tool_name,
+                    "state": "COMPLETED",
+                    "status": "BLOCKED",
+                    "handler_entered": False,
+                    "content": preview,
+                    "preview": preview,
+                    "outcome": {
+                        "business_status": "BLOCKED",
+                        "failure_layer": "NONE",
+                        "error_code": COMMAND_REVIEW_PENDING_CODE,
+                        "retryable": False,
+                    },
+                },
+                # 不设 stream_type：这是仅供完整性校验/恢复的内部 canonical 事实，
+                # 不作为 tool.completed 流事件推前端——前端"待审批"语义由同回合的
+                # ASSISTANT_MESSAGE 文本提示承载，避免把 BLOCKED 误渲染成执行失败。
+            )
 
 def _parse_options(raw: Any) -> list[dict[str, str]]:
     """校验并规范化模型传入的候选：`[{id, label}]` → `[{id, label}]`，id 必须唯一。

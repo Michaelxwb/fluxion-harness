@@ -34,7 +34,7 @@ fluxion 是命令真正执行与 Agent 交互的地方，所以**执行收口、
 
 - `allow` → 可执行（`suggestedAction=execute`, `requiresHuman=false`）
 - `block` → 禁止执行（`suggestedAction=refuse`, `requiresHuman=false`）
-- `review` → 需人工确认（`suggestedAction=ask_user`, `requiresHuman=true`）；具体弹卡须由 fluxion 调平台内置 `ask_user` 实现，详见需求 3「触发机制」
+- `review` → 需人工确认（`suggestedAction=ask_user`, `requiresHuman=true`）；具体呈现须由 fluxion 走平台内置 `ask_user` 文本问答实现（一条待确认文本 + 文本回复），详见需求 3「触发机制」
 
 fluxion 需要做的是：**在执行前调它、按结果决定执行/拦截/转人工、并把结果落审计**。
 
@@ -63,26 +63,26 @@ sequenceDiagram
 
     else 审核返回 review
         C-->>F: decision=review + reason
-        F-->>U: 出「命令审核卡」(命令原文 + reason；命中规则/类别等由审核工具侧展示)
-        U->>F: 点选 批准/拒绝
+        F-->>U: 出「待确认文本提示」(命令原文 + reason；命中规则/类别等由审核工具侧展示)
+        U->>F: 文本回复 批准/拒绝
         alt 批准
             F->>T: 执行命令
             T-->>F: 结果
             F-->>U: 回显结果
-        else 拒绝(填理由)
+        else 拒绝
             F-->>U: 拦截，理由回给 Agent
         end
 
     else 审核不可用(超时/连接/协议错)
         C--x F: 无有效裁决（fail-closed，不执行）
-        F-->>U: 出「命令审核卡」(降级人工)
+        F-->>U: 出「待确认文本提示」(降级人工)
         Note over U,F: 人工长时间无响应→超时 block
     end
 ```
 
-> 关键：**审核不可用时不是静默放行/拦截，而是降级为人工审核卡**；人工超时则 block（对应需求 2 与需求 4）。
+> 关键：**审核不可用时不是静默放行/拦截，而是降级为人工确认（文本提示 + 文本回复）**；人工超时则 block（对应需求 2 与需求 4）。
 >
-> **注（fluxion 落地取舍）**：上图"审核不可用→降级人工卡"是审核能力提供方的通用期望。**fluxion 落地默认 `on_unavailable=FAIL_CLOSED`（快速失败明确报错、不静默全转人工，见 design NFR-REL-01）；降级人工卡仅在 `on_unavailable=REQUIRE_HUMAN` 时发生。** 二者不矛盾，是"能力期望 vs 落地默认档位"的关系。
+> **注（fluxion 落地取舍）**：上图"审核不可用→降级人工卡"是审核能力提供方的通用期望。**fluxion 落地默认 `on_unavailable=FAIL_CLOSED`（快速失败明确报错、不静默全转人工，见 design NFR-REL-01）；降级转人工文本确认仅在 `on_unavailable=REQUIRE_HUMAN` 时发生。** 二者不矛盾，是"能力期望 vs 落地默认档位"的关系。
 
 ---
 
@@ -132,9 +132,21 @@ graph LR
 
 ---
 
-### 2.6 现状勘误：`ask_user` 已有"结构化卡片"载体（2026-11-30 复核更新）
+### 2.6 现状勘误：`ask_user` 现为普通文本问答（2026-12-08 复核更新）
 
-> **本节已按当前代码复核重写。** 原文档（2026-11-25）称"`ask_user` 只有纯文本、无卡片、无选项、无结构化回传"。**该前提已过期**——后续 ask_user 改造已补齐结构化问答载体。需求 3/4 的"前置载体"大部分已就绪，真正的缺口是"把审核结果接到该载体"，而非从零做卡片。
+> **⚠️ 更正（2026-12-08）**：本节 2026-11-30 版曾称"`ask_user` 已有结构化卡片载体（`ConfirmationCard` + `WebchatConfirmation`）"。**该结论已被后续代码推翻**——提交 `b02e7dff`「make ask_user a normal text question」把 ask_user 改为**普通文本问题**：一条 `ASSISTANT_MESSAGE`（`message.completed`），不再下发 `confirmation` 卡、不再用 `INTERRUPT_REQUIRED` 承载问答；前端 `ConfirmationCard.tsx` 组件已从仓库移除（`apps/console-platform/frontend/src` 内 grep 为零）。下方 2026-11-30 的细节**仅作历史记录保留**，与当前代码不符处以本更正段为准；真正的现状见 §2.6.1。
+
+#### 2.6.1 当前真实形态（`ask_user` 普通文本问答）
+
+1. `ask_user` 工具入参：`question`（必填）+ `options`（可选，`{id,label}` 仅作建议）+ `multi_select`（可选）；**不再有 `allow_custom`**。
+2. 挂起时把题干渲染成**一条助手文本消息**（`ASSISTANT_MESSAGE` / `message.completed`），用户以**普通文本回复**作答：可回编号、可回选项标签、也可自由作答，任何非空回复都被接受并由模型结合题干解释（`human_question.py` `suspend` + `run_resume` 宽松消费）。
+3. 不再有"点选卡片"交互；不再有 `confirmation` DTO 承载问答；`INTERRUPT_REQUIRED` 仅在 run-observability 时间线作为事件类型展示，不承载交互。
+4. **审核待确认（review）同构**：落到 `COMMAND_REVIEW` 时呈现为一条待确认文本提示（命令原文 + `reason`），用户文本回复"批准/拒绝"，由 `normalize_decision` 收敛为 approve/reject（非法一律视为拒绝）。
+5. `/task-center/pending` 仍不含 chat 的 `ask_user`（此项仍成立）。
+
+**对本需求的真实影响（2026-12-08）**：需求 3/4 的"前置载体"是**普通文本问答**（题干 + 文本回复），不是结构化卡片。待办：① 把审核 review 结果接到该文本问答链路（呈现命令原文 + `reason`，文本回复收敛 approve/reject）；② 补降级编排链；③ 若要在"任务 tab"统一展示 chat 审核待办，需扩展 pending 接口。
+
+> 以下为 2026-11-30 版历史记录（⚠️ 与当前代码不符，仅存档）：
 
 **`ask_user` 的真实产品形态（当前代码，已核 file:line）**：
 
@@ -150,16 +162,16 @@ graph LR
 - **`/task-center/pending` 仍不含 `ask_user`（此项仍成立）**：im-gateway `task_center.py` 的 `list_pending` 只走 `TaskCenterService`（定时任务的 HUMAN/NEEDS_ATTENTION），**不含 chat 的 `ask_user`**。所以 chat 内的 review 待办仍**不能**靠它汇总。
 - **"外部平台结构化接口" 仍缺**：`ask_user` 尚无对外（BFF/外部平台）的统一待回答列表接口。
 
-**对本需求的真实影响（更新后）**：
+**对本需求的真实影响（2026-11-30 版，⚠️ 已被 2026-12-08 更正推翻，仅存档）**：
 
-| 受影响处 | 更新后的现实 | 剩余缺口 |
+| 受影响处 | 当时的现实 | 剩余缺口 |
 |----------|-------------|----------|
-| 需求 3 触发机制 | `ask_user` **已能**弹结构化卡片（options=批准/拒绝），用户点选并经结构化回传 | **缺"审核结果驱动弹卡"的接线**：没有任何代码把审核裁决的 review/requires_human 转成 `ask_user` 调用（审核能力全未接入） |
-| 需求 4 降级链路 | 卡片载体已可复用 | **缺降级编排**：`source=unavailable`→fail-closed→人工→超时 block 整条链路无实现 |
-| 职责分工「chat 审核卡」 | fluxion 有可复用的结构化卡片/选项回传载体 | 无需"先补载体"，直接做"审核卡内容 + 审核联动"即可 |
-| `/task-center/pending` | 仍只含定时任务，不含 `ask_user` | 若需汇总 chat 的 review 待办，需另建统一 pending 视图（或扩展该接口合并 chat `ask_user`） |
+| 需求 3 触发机制 | `ask_user` 当时能弹结构化卡片（options=批准/拒绝），用户点选并经结构化回传 | 缺"审核结果驱动弹卡"的接线 |
+| 需求 4 降级链路 | 卡片载体已可复用 | 缺降级编排：不可用→fail-closed→人工→超时 block |
+| 职责分工「chat 审核卡」 | fluxion 有可复用的结构化卡片/选项回传载体 | 直接做"审核卡内容 + 审核联动" |
+| `/task-center/pending` | 仍只含定时任务，不含 `ask_user`（**此项仍成立**） | 若需汇总 chat 的 review 待办，需另建统一 pending 视图 |
 
-**结论（更新后）**：需求 3/4 的**前置载体已落地**（卡片 + 选项 + 结构化回传三者齐备）。真正的待办是：① 把审核裁决的 review/requires_human 结果接到 `ask_user`（新增"命令审核卡"内容与选项）；② 补降级编排链；③ 若要在"任务 tab"统一展示 chat 审核待办，需扩展 pending 接口（现有 `/task-center/pending` 不含 `ask_user`）。
+> 结论已过期：2026-12-08 起前置载体是**普通文本问答**（非结构化卡片），见 §2.6.1。
 
 ---
 
@@ -171,7 +183,7 @@ graph LR
 |------|------|----------|
 | 1. 执行前统一审核 | **未实现** | 内置执行类只有**一个** `EXECUTE_TOOL`（`skill_tools.py` 的 `execute`，单 `ToolDefinition`、`effect=EXTERNAL`，按 `target` 分 `workspace`/`draft`/`skill` 三支）**加 MCP 下发**，均无审核，**统一收口在 `ToolExecutionPipeline.prepare_execution`**；MCP 执行处硬编码 `policy_decision="ALLOW"`（`mcp_runtime_adapter.py` 的 tool-result 归一化处）；技能内自执行命令可绕过 |
 | 2. 审核失败 fail-closed | **未实现** | 无审核调用点，无"拿不到 allow 不执行"兜底；`mcp_runtime_adapter.py` 现有逻辑仅为 MCP 传输错误归一化 |
-| 3. chat 人工审核卡（review→确认） | **载体已具备，联动未接** | 载体：`WebchatConfirmation`（`muad_contracts/webchat.py`）、`human_question.py`、`ConfirmationCard.tsx`；联动：审核裁决未接入，无 review→ask_user 接线 |
+| 3. chat 人工审核确认（review→确认） | **载体已具备，联动未接** | 载体：`human_question.py` 普通文本问答（`b02e7dff` 后不再有 `ConfirmationCard`/`WebchatConfirmation` 卡片）；联动：审核裁决未接入，无 review→ask_user 接线 |
 | 4. 降级链路（不可用→fail-closed→人工→超时 block） | **未实现** | `source=unavailable`/`review` 字段零引用；`RunInterrupt.expires_at`（`human_question.py`）是问答超时，非审核超时 block |
 | 5. 后台/定时任务禁高危 | **未实现** | `schedule_promotion.py` 仅调度推导与变量绑定，无 `requiresHuman`/review 拦截 |
 | 6. MCP 多传输（stdio/SSE） | **仅 HTTP** | `mcp_client.py` 钉死 `httpx.AsyncClient`；`_decode_sse` 仅解析 HTTP 响应体 SSE，非独立传输；`stdio` 零命中 |
@@ -183,8 +195,8 @@ graph LR
 1. 在审核能力提供方（任意外部实现，经 `capabilities.role=COMMAND_ADJUDICATOR` 登记）上声明入口工具与 `request_map/verdict_paths`，进入 ToolRegistry；fluxion 代码不绑定具体 server/tool 名。
 2. 在 `ToolExecutionPipeline.prepare_execution`（所有执行类 handler 的统一收口）的 policy 处插入审核判定（按能力角色解析提供方），堵住技能自执行绕过（无需逐点改 `skill_tools.py`）。
 3. 审核调用 fail-closed：提供方异常/超时/未登记时，fluxion 侧兜底"拿不到 allow 不执行"。
-4. 把 `review` 接到 `ask_user`（用现有结构化卡片出"命令审核卡"：命令原文 + `reason` + 批准/拒绝）。**注：卡片仅取 `reason`，更丰富的风险摘要（命中规则/类别/AI意图/建议动作，对方能力支持时）由审核工具侧自行展示，fluxion 卡片不承接（P1-1，见 design §3.2.2）。**
-5. 补降级编排：不可用→人工卡→超时 block（与现有问答超时区分）。
+4. 把 `review` 接到 `ask_user`（用现有文本问答出"待确认文本提示"：命令原文 + `reason`，文本回复批准/拒绝）。**注：提示仅取 `reason`，更丰富的风险摘要（命中规则/类别/AI意图/建议动作，对方能力支持时）由审核工具侧自行展示，fluxion 不承接（P1-1，见 design §3.2.2）。**
+5. 补降级编排：不可用→转人工文本确认→超时 block（与现有问答超时区分）。
 6. 定时/无人值守任务遇 review 命令禁止下发。
 7. 生成并透传审核 `command_id`，供双层闸审计关联。
 8. （P1）扩展 MCP 客户端支持 stdio/SSE 传输。
@@ -222,35 +234,35 @@ graph LR
 
 ### 需求 3：chat 内的人工命令审核（P0，新增）
 
-**现状**：fluxion 已有通用结构化确认载体 `ask_user`（`WebchatConfirmation` 支持 `options`/`multi_select`/`allow_custom` + 前端 `ConfirmationCard`，见 2.6），但**尚无"chat 中逐条高危命令点选批准/拒绝"的业务联动**——即没有代码把审核结果转成确认卡。此外还有定时任务草稿确认（`ScheduleConfirmService`）、记忆确认（`MEMORY_CONFIRMATION`）；确认面为 `WEBCHAT / WECOM / MSSWWEB`。
+**现状**：fluxion 已有通用 `ask_user` 文本问答（题干 + 文本回复，见 2.6），但**尚无"chat 中逐条高危命令人工确认"的业务联动**——即没有代码把审核结果转成待确认提示。此外还有定时任务草稿确认（`ScheduleConfirmService`）、记忆确认（`MEMORY_CONFIRMATION`）；确认面为 `WEBCHAT / WECOM / MSSWWEB`。
 
 **要做**：
-- 审核结果为 `review` 时，在 chat 中出**命令审核卡**；
-- 卡片展示：命令原文 + `reason`（一句话审核原因）。**（注：这里"风险摘要"指审核能力侧可展示的富信息——命中规则/类别/AI意图/建议动作；fluxion 卡片仅取 `reason`，富信息由审核工具侧展示，不进入 fluxion 契约，见 design §3.2.2。）**
-- 用户**点选批准 / 拒绝**（拒绝须填理由）；
+- 审核结果为 `review` 时，在 chat 中出**待确认文本提示**；
+- 提示展示：命令原文 + `reason`（一句话审核原因）。**（注：这里"风险摘要"指审核能力侧可展示的富信息——命中规则/类别/AI意图/建议动作；fluxion 只取 `reason`，富信息由审核工具侧展示，不进入 fluxion 契约，见 design §3.2.2。）**
+- 用户**文本回复"批准/拒绝"**；
 - 批准 → 继续执行；拒绝 → 回退，理由回给 Agent；
 - 结果回填审核侧（`by=human`）。
 
-**验收**：review 命令出现确认卡；点批准才执行，点拒绝回理由。
+**验收**：review 命令出现待确认文本提示；回复"批准"才执行，回复"拒绝"则拦截。
 
 ### 触发机制（关键：MCP 工具无法自己挂起）
 
-审核能力以 **MCP 工具形态**接入（具体工具名由配置决定，当前实现示例为 `adjudicate_command`；fluxion 不绑定该名），而 MCP 工具在 fluxion 里是**被动调用型**的工具——它只能返回一段结构化结果给模型，**本身没有能力挂起回合、弹确认卡、等待用户输入**。fluxion 里"停下并提问"是**平台内置 `ask_user` 工具独有**的能力（走 `HUMAN_INPUT` 挂起 → `SuspensionResume` 恢复）。
+审核能力以 **MCP 工具形态**接入（具体工具名由配置决定，当前实现示例为 `adjudicate_command`；fluxion 不绑定该名），而 MCP 工具在 fluxion 里是**被动调用型**的工具——它只能返回一段结构化结果给模型，**本身没有能力挂起回合、等待用户输入**。fluxion 里"停下并提问"是**平台内置 `ask_user` 工具独有**的能力（走 `HUMAN_INPUT` 挂起 → `SuspensionResume` 恢复）。
 
-> ✅ **前置载体已就绪（见 2.6，2026-11-30 复核）**：`ask_user` **已支持结构化问答卡片**（`options`/`multi_select`/`allow_custom`，`WebchatConfirmation`（`muad_contracts/webchat.py`）；前端 `ConfirmationCard.tsx`），用户选择以结构化数据回传。因此"调 `ask_user` 出命令审核卡（点批准/拒绝）"**现在可直接落地**，无需再等前置载体。
+> ✅ **前置载体已就绪（见 2.6，2026-12-08 复核）**：`ask_user` 已是**普通文本问答**（一条助手文本消息 + 文本回复），用户以文本作答。因此"走 `ask_user` 出待确认文本提示（文本回复批准/拒绝）"**现在可直接落地**，无需再等前置载体。
 > ⚠️ 唯一仍需注意：`/task-center/pending` **仍不含 `ask_user`**（只含定时任务 HUMAN），若要在"任务 tab"统一展示 chat 审核待办需另行处理（见 2.6）。
 
-因此"review → 命令审核卡"的分工必须是：
+因此"review → 人工确认"的分工必须是：
 
 - **审核 MCP 工具**：只负责判定，并在返回里明确标注是否需人工；
-- **fluxion agent**：看到"需人工"信号后，**调用平台内置 `ask_user`**（或等价确认面）真正弹出审核卡、等待用户批准/拒绝；
-- **不要**指望 MCP 壳直接弹卡——它做不到。
+- **fluxion agent**：看到"需人工"信号后，**走平台内置 `ask_user`**（或等价确认面）真正呈现待确认提示、等待用户文本批准/拒绝；
+- **不要**指望 MCP 壳直接呈现——它做不到。
 
 为让 fluxion 侧**无需解析自然语言就能判断**，审核工具的响应（经配置映射到统一裁决，字段名由 `verdict_paths` 决定，不绑死具体名）除 `decision/score/reason` 外，**稳定附带两个语义字段**：
 
 | 字段 | 取值 | fluxion 应做什么 |
 |------|------|------------------|
-| `requiresHuman` | `true` | **必须**走人工确认：调用 `ask_user` 出审核卡，不得直接执行 |
+| `requiresHuman` | `true` | **必须**走人工确认：走 `ask_user` 出待确认文本提示，不得直接执行 |
 | `requiresHuman` | `false` | 无需人工：`suggestedAction` 为 `execute` 则执行、`refuse` 则拦截 |
 | `suggestedAction` | `execute` / `refuse` / `ask_user` | 直白动作建议，与三态一一对应 |
 
@@ -269,9 +281,9 @@ graph LR
 ```mermaid
 flowchart LR
     A["审核不可用/超时"] --> B["不放行自动执行"]
-    B --> C["出人工审核卡"]
-    C -->|"批准"| D["执行"]
-    C -->|"拒绝"| E["拦截+理由"]
+    B --> C["出待确认文本提示"]
+    C -->|"文本回复批准"| D["执行"]
+    C -->|"文本回复拒绝"| E["拦截+理由"]
     C -->|"长时间无响应"| F["超时 block"]
 ```
 
@@ -279,9 +291,9 @@ flowchart LR
 - 人工长时间无响应 → 超时降级 block；
 - 审计标注 `source=unavailable` / `by=human` / `timeout`。
 
-> ✅ 结构化问答卡片载体已具备（见 2.6），「出人工审核卡」可按点选卡片实现；本需求剩余的缺口是**降级编排本身**（不可用→出卡→超时 block 的串联），载体不再是障碍。
+> ✅ `ask_user` 普通文本问答已具备（见 2.6），"出待确认文本提示"可按文本问答实现；本需求剩余的缺口是**降级编排本身**（不可用→出提示→超时 block 的串联），载体不再是障碍。
 
-**验收**：断审核 → 出人工卡；无人点 → 超时 block；有完整审计。
+**验收**：断审核 → 出待确认文本提示；无人回复 → 超时 block；有完整审计。
 
 ---
 
@@ -314,9 +326,9 @@ flowchart LR
 | 1 | 高危授权是否与 cmdinspect 合流 | 合流：cmdinspect 判定、fluxion 确认载体 |
 | 2 | 审核失败语义 | fail-closed → 人工降级 → 超时 block（需求4） |
 | 3 | 能力提供形态 | 先 MCP(HTTP) 跑通，预留 so 库/其他传输 |
-| 4 | 人工审核界面 | 复用现有 `ConfirmationCard` + `ask_user` 结构化卡片（载体已具备），新增"命令审核"卡片内容与选项；无需先补载体 |
+| 4 | 人工审核界面 | 复用现有 `ask_user` 文本问答（载体已具备），新增"执行审查"待确认文本提示（命令原文 + reason）与文本回复批准/拒绝；无需先补载体 |
 | 5 | review 超时阈值 | 默认 1 小时，做成可配置；后台场景直接禁（需求5） |
-| 6 | `ask_user` 结构化能力（**前置，已就绪**） | 2026-11-30 复核：`options`/`multi_select`/`allow_custom` + 前端卡片 + 结构化回传均已具备（`WebchatConfirmation`、`ConfirmationCard.tsx`）；仅 `/task-center/pending` 仍不含 `ask_user` |
+| 6 | `ask_user` 文本问答能力（**前置，已就绪**） | 2026-12-08 复核：普通文本问答（题干 + 文本回复）已具备（`b02e7dff`）；仅 `/task-center/pending` 仍不含 `ask_user` |
 
 ---
 
@@ -325,7 +337,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     S1["1 接入审核能力<br/>（按角色解析提供方）"] --> S2["2 执行前审核<br/>+ 失败 fail-closed"]
-    S2 --> S3["3 chat 人工审核卡<br/>（review→确认）"]
+    S2 --> S3["3 chat 人工审核确认<br/>（review→文本确认）"]
     S3 --> S4["4 降级链路<br/>（挂→人工→超时block）"]
     S4 --> S5["5 后台禁高危"]
     S5 --> S6["6 stdio/SSE 传输扩展"]
@@ -341,7 +353,7 @@ flowchart LR
 | 三态裁决 | ✅ 提供 | 消费 |
 | 审计数据产生 | ✅ 产生 AuditRecord | 落地存储 |
 | 执行收口 | — | ✅ execute 边界保证 |
-| 人工确认交互 | — | ⏳ 结构化问答卡片 + 结构化回传**已具备**（见 2.6）；待做：把 review 接到 `ask_user` 出审核卡、补降级编排、按需扩展统一 pending 接口 |
+| 人工确认交互 | — | ⏳ `ask_user` 文本问答（题干 + 文本回传）**已具备**（见 2.6）；待做：把 review 接到 `ask_user` 出待确认文本提示、补降级编排、按需扩展统一 pending 接口 |
 | MCP/传输 | ✅ 提供 MCP 壳（协议+传输分层） | ✅ 客户端多传输 |
 | 后台任务约束 | — | ✅ 禁止高危定时 |
 
@@ -393,7 +405,7 @@ chat 是**同步、线性、一问一答**；风险排查是**多机器、多分
 
 ### 7.5 批量 review 的处置（承接 MSS `batch-review.md`）
 
-- 简单场景：人审（弹 `ask_user` 结构化卡，见需求 3）。
+- 简单场景：人审（经 `ask_user` 呈现待确认文本提示 + 文本回复，见需求 3）。
 - 风险排查/批量场景：倾向**自动拒绝 + 引导重试**——不问人，直接拒绝让 LLM 换安全方式（避免 N×M 条 review 淹没；但拒绝须带方向性引导，防 LLM 绕过）。
 - 无人值守/定时任务：遇 review 直接禁止下发（见需求 5）。
 - 处置策略与拒绝-重试回路由 fluxion 侧承担；core 只出三态，零改动即可支撑。
@@ -422,7 +434,7 @@ chat 是**同步、线性、一问一答**；风险排查是**多机器、多分
 4. **三种放行结果**：
    - **绿灯（allow）** → 直接过，执行命令；
    - **红灯（block）** → 不让过，把理由回给 AI，AI 可以换个方式再来；
-   - **叫人工（review / requiresHuman）** → 这台命令太敏感，安检机不敢拍板，**在聊天里弹一张卡让人点"批准/拒绝"**。人点批准才执行。
+   - **叫人工（review / requiresHuman）** → 这台命令太敏感，安检机不敢拍板，**在聊天里出一条待确认文本提示让人文本回复"批准/拒绝"**。人回批准才执行。
 5. **安检机坏了怎么办（fail-closed）** → 拿不到绿灯就**一律不让过**（宁可错杀），绝不"机器坏了就随便放行"。
 6. **一次航班内安检机不变（冻结快照）** → 一架飞机起飞前确定好用哪台安检机，飞行途中不换——保证这趟里"按什么规矩审"是一致的、可复盘。换安检机只影响下一趟航班。
 
@@ -507,7 +519,7 @@ class AdjudicationVerdict:
     raw_ref: str  # 后端类型+版本，fluxion 后端填充
 ```
 
-不同 MCP 的入参/返回差异，由 `request_map` + `verdict_paths` 声明式翻译到 `AdjudicationVerdict`；上层（决策映射、卡片、审计）完全无感。
+不同 MCP 的入参/返回差异，由 `request_map` + `verdict_paths` 声明式翻译到 `AdjudicationVerdict`；上层（决策映射、人工确认、审计）完全无感。
 
 **(d) 可插拔审核后端（关键扩展性约束）**
 
@@ -526,11 +538,11 @@ class AdjudicationBackend(Protocol):
 
 **三条铁律保证"换后端不换上层"**：
 
-1. **上层（policy 卡点、判定映射 8.4、人工卡片 8.1、审计 8.11）只依赖 `AdjudicationBackend` 接口，绝不依赖"它是 MCP"**。即：审核后端的选择是一个**工厂/工厂注册项**，由配置决定用哪个实现。
+1. **上层（policy 卡点、判定映射 8.4、人工确认 8.1、审计 8.11）只依赖 `AdjudicationBackend` 接口，绝不依赖"它是 MCP"**。即：审核后端的选择是一个**工厂/工厂注册项**，由配置决定用哪个实现。
 2. **`AdjudicationRequest` / `AdjudicationVerdict` 是稳定内部契约**——所有后端都入此、出此。外部 MCP 的 schema 差异靠 8.3 的 `request_map/verdict_paths` 吸收；core/so 后端按同一契约原生返回即可。
 3. **fail-closed 与审计口径与后端无关**：无论 MCP / core / so，拿不到 `allow` 一律不放行（8.4）、审计字段一致（8.11）。**审计里的 `adjudicator_ref` 扩展为带后端类型**（如 `mcp:<key>@<rev>` / `core:<pkg>@<ver>` / `so:<path>@<hash>`），便于追溯是哪类后端裁决的。
 
-**对落地的影响**：8.7 第 1/2/3 步都以"先做 `AdjudicationBackend` 接口 + 一个 `McpAdjudicationBackend` 实现"为形状——**接口先立、实现后补**。这样将来接 core/so 时只新增一个 Backend 实现 + 一条工厂配置，**不动 policy、不动卡片、不动审计**。
+**对落地的影响**：8.7 第 1/2/3 步都以"先做 `AdjudicationBackend` 接口 + 一个 `McpAdjudicationBackend` 实现"为形状——**接口先立、实现后补**。这样将来接 core/so 时只新增一个 Backend 实现 + 一条工厂配置，**不动 policy、不动人工确认、不动审计**。
 
 ### 8.4 判定映射到现有 pipeline
 
@@ -538,7 +550,7 @@ class AdjudicationBackend(Protocol):
 |----------|------|------|
 | `decision=allow` | `ToolPolicyDecision(True)` | 放行，handler 执行 |
 | `decision=block` | `ToolPolicyDecision(False, reason, "COMMAND_BLOCKED")` | handler 不执行，错误回模型（模型可纠正换写法） |
-| `requires_human=true`（review） | 抛"需人工确认"中断信号 | **不是 False**：由 runner 捕获→`ask_user` 弹审核卡→用户批准后**重放该调用重新进入 pipeline**（需求3） |
+| `requires_human=true`（review） | 抛"需人工确认"中断信号 | **不是 False**：由 runner 捕获→`ask_user` 出待确认文本提示→用户文本回复批准后**重放该调用重新进入 pipeline**（需求3） |
 | 无可用审核能力提供方 / 调用异常 / 超时 | `ToolPolicyDecision(False, ..., "COMMAND_ADJUDICATOR_UNAVAILABLE")` | **fail-closed**，绝不默认放行（需求2） |
 
 **通用识别"执行类调用"**：用 pipeline 已算好的 `call.effect is EXTERNAL` 且 `retry_safety != READ_ONLY` 判定，**不写死工具名**——任何声明了"外部副作用"的工具自动纳入审核。
@@ -559,7 +571,7 @@ class AdjudicationBackend(Protocol):
 |------|----------|
 | 1 执行前统一审核 | policy 装饰器 + `effect=EXTERNAL` 通用识别，覆盖全部执行路径 |
 | 2 fail-closed | 无可用审核能力提供方/异常/超时 → block，绝不默认放行 |
-| 3 chat 审核卡 | `requires_human` → 人工中断 → `ask_user`（载体已具备）→ 批准重放 |
+| 3 chat 人工审核确认 | `requires_human` → 人工中断 → `ask_user` 文本问答（载体已具备）→ 文本回复批准重放 |
 | 4 降级链 | 不可用 → 可配 fallback 审核能力提供方（另一 role）或直接转人工 → 超时 block |
 | 5 定时禁高危 | 准入期检查目标命令命中 review → 拒建/强制人工前置确认 |
 | 可扩展 | 替换外部实现 仅改 `control.mcp_server.capabilities`，代码零改动 |
@@ -576,7 +588,7 @@ class AdjudicationBackend(Protocol):
 | 2 | `control.mcp_server.capabilities` 字段 + 迁移 + Console 维护；`find_role` 解析器 | 可扩展地基 | 中 |
 | 3 | `McpAdjudicationBackend` 实现：MCP 调用 + `request_map/verdict_paths` 翻译 → `AdjudicationVerdict`；上层 allow/block→ToolPolicyDecision + **fail-closed** | 1+2 | 中 |
 | 4 | 审计落库（见 8.11）：`command_id` 复用 `tool_call_id`；`tool_call_audit` 加 3 列迁移（`adjudication_decision`/`adjudicator_ref`/`final_command_hash`）+ `diagnostic_json.adjudication/human_review`；写库断言「审==跑」hash 相等 | 附加 | 小~中 |
-| 5 | review→人工中断→`ask_user` 卡片→resume 重放 | 3 | **大** |
+| 5 | review→人工中断→`ask_user` 文本确认→resume 重放 | 3 | **大** |
 | 6 | 降级编排 + 审核开关（`adjudication_mode` / `on_unavailable`，见 8.9）：fallback 审核能力提供方 / 转人工 / 超时 block / OBSERVE·OFF 模式 | 4 + 开关 | 中 |
 | 7 | 定时/无人值守准入期禁 review 命令 | 5 | 小 |
 | 8 | （P1）MCP stdio/SSE 传输扩展 | 6 | 中 |
@@ -587,7 +599,7 @@ class AdjudicationBackend(Protocol):
 
 | # | 问题 | 结论 |
 |---|------|------|
-| D1 | `review` 人工确认落哪个界面 | **复用现有 `ask_user` 确认卡**：卡片含命令原文 + `reason` + 批准/拒绝，拒绝可留理由；批准后重放该调用（风险摘要等富信息由审核工具侧展示，不进入 fluxion 契约） |
+| D1 | `review` 人工确认落哪个界面 | **复用现有 `ask_user` 文本问答**：待确认文本提示含命令原文 + `reason`，用户文本回复"批准/拒绝"（由 `normalize_decision` 收敛）；批准后重放该调用（风险摘要等富信息由审核工具侧展示，不进入 fluxion 契约） |
 | D2 | 审核官挂在哪、什么粒度 | **挂 `control.mcp_server.capabilities` JSONB（不新开表）**；审核官"是谁"= 同租户同 role 唯一；开关档位 = 租户级平台设置 + 按 agent 覆盖（同 `budget` 覆盖方式） |
 | D3 | 谁能控制审核开关 | **运维场景**（Ops/运维角色）控制 `adjudication_mode` / `on_unavailable`；每次变更落审计 |
 | D4 | 批量/无人值守遇 `review` | **建任务时就拒**（含 review 命令的定时/批量任务不允许创建，或强制人工前置确认后才建），不放运行时无限挂起 |
@@ -607,7 +619,7 @@ class AdjudicationBackend(Protocol):
 **B. 流程与状态**
 
 3. ✅ **已定：复用现有 `ask_user` 中断恢复机制**做 review 暂停/续跑；续跑时以冻结的 `tool_call_id`+参数重放（保证不变、防 TOCTOU）。
-4. ✅ **已定：一条命令一张卡**（逐条 review）。不做合并弹卡（批量/无人值守已在 D4 定为建任务时拒）。
+4. ✅ **已定：一条命令一次确认**（逐条 review）。不做合并确认（批量/无人值守已在 D4 定为建任务时拒）。
 
 **C. 一致性与可观测**
 
@@ -636,7 +648,7 @@ class AdjudicationBackend(Protocol):
   | 策略 | 含义 | 风险 |
   |------|------|------|
   | `FAIL_CLOSED`（默认） | 不可用即不执行（报 `COMMAND_ADJUDICATOR_UNAVAILABLE`） | 最安全，但审核机一挂 automation 停摆 |
-  | `REQUIRE_HUMAN` | 不可用即转人工审核卡 | 安全但压人力（你担心的情形） |
+  | `REQUIRE_HUMAN` | 不可用即转人工确认（文本提示） | 安全但压人力（你担心的情形） |
   | `FAIL_OPEN`（需显式开启+强告警） | 不可用则放行执行，但**强制打"未审核放行"高危审计 + 指标 + 告警** | 最不安全的"可用性优先"档，默认**禁止**，仅供明确授权的场景显式打开 |
 
 **关键原则**：

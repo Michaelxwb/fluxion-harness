@@ -138,10 +138,15 @@ from ..metrics import (
 )
 from .adjudication import (
     COMMAND_ADJUDICATOR,
+    AdjudicationBackend,
     AdjudicationPolicy,
     AdjudicationSettings,
     McpAdjudicationBackend,
+    approved_call_ids,
+    backend_adjudicator_ref,
+    build_verify_backend,
     find_role,
+    rejected_call_ids,
 )
 from .adjudication.audit import adjudication_columns, merge_adjudication_diagnostic
 from .async_tools.continuation_service import ExecutionIdentity
@@ -1987,7 +1992,13 @@ class ToolCallRecorder:
     async def record(self, event: ToolExecutionAudit) -> None:
         call = event.prepared
         status = (
-            "OK" if event.status == "SUCCEEDED" else "DENY" if event.status == "POLICY_DENIED" else "ERROR"
+            "OK"
+            if event.status == "SUCCEEDED"
+            else "DENY"
+            if event.status == "POLICY_DENIED"
+            else "PENDING_REVIEW"
+            if event.status == "PENDING_REVIEW"
+            else "ERROR"
         )
         previous = self._round.get(call.call_id)
         # A transport retry reuses the prepared call and publishes one final ToolResult.
@@ -1997,7 +2008,7 @@ class ToolCallRecorder:
         record_outcome(
             TOOL_CALLS_METRIC, status, {"kind": _tool_kind(call.tool_name), "tool": call.tool_name}
         )
-        if event.definition is None or status == "DENY":
+        if event.definition is None or status in ("DENY", "PENDING_REVIEW"):
             if self._audit is not None:
                 retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(
                     event.outcome
@@ -2233,6 +2244,34 @@ def _mcp_server_definition(
     )
 
 
+def _model_visible_mcp_servers(
+    servers: Sequence[ResolvedMcpServer],
+    secrets: Mapping[str, str],
+) -> list[McpServerDefinition]:
+    """构建喂给模型工具注册表的 MCP server 定义，剔除"裁决角色"工具。
+
+    能力声明里带 `role` 的工具（如 `COMMAND_ADJUDICATOR`）是运行时裁决后端使用的、由配置
+    声明的审核官能力，**不应暴露成模型可调工具**——否则模型会自行预检、再 `ask_user` 确认，
+    与运行时对 `execute` 的审核叠加，用户体感"同一命令审两次"。裁决后端仍从
+    `request.mcp_servers` 取用（见 `_make_policy`），不受此处过滤影响。
+    """
+    visible: list[McpServerDefinition] = []
+    for server in servers:
+        definition = _mcp_server_definition(server, secrets)
+        adjudicator_tools = {
+            str(cap.get("tool"))
+            for cap in server.capabilities
+            if isinstance(cap, dict) and cap.get("role") and cap.get("tool")
+        }
+        if not adjudicator_tools:
+            visible.append(definition)
+            continue
+        kept = [tool for tool in definition.tools if tool.name not in adjudicator_tools]
+        if kept:  # 只摘掉被声明为裁决角色的工具；同服务器其它工具照常可用
+            visible.append(replace(definition, tools=kept))
+    return visible
+
+
 def _task_submission_context(request: ExecutorRequest) -> TaskSubmissionContext | None:
     """从已认证 Run 上下文构造提交上下文；actor 只能来自 Run，不接受工具参数。"""
     context = request.run_context
@@ -2410,7 +2449,7 @@ def _register_other_tools(
             registry=registry,
             tenant_id=request.run_context.tenant_id,
             run_id=request.run_context.run_id,
-            servers=[_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers],
+            servers=_model_visible_mcp_servers(request.mcp_servers, request.credentials.mcp_secrets),
         )
     active_memory = memory if memory is not None else _memory_runtime_for(request)
     if active_memory is not None:
@@ -2692,28 +2731,40 @@ def _adjudication_policy(
 ) -> ToolPolicy:
     """按能力角色构建审核策略：声明了 COMMAND_ADJUDICATOR 才启用，否则仅走原策略。"""
     base = _frozen_tool_policy(request)
+    # 验证专用：环境变量开关开启时用进程内内置后端替代 MCP（默认关闭，零生产影响）。
+    verify_backend = build_verify_backend()
+
+    def _make_policy(backend: AdjudicationBackend) -> AdjudicationPolicy:
+        def resolve_definition(name: str) -> ToolDefinition | None:
+            try:
+                return registry.get(name)
+            except ToolNotFoundError:
+                return None
+
+        # 断点 C：从（已回填 review_outcome 的）检查点记录推导人工裁决集合——
+        # 批准 → 跳过审核原样重放；拒绝 → 强制拦截（COMMAND_BLOCKED 终态）。
+        review_records = request.checkpoint.pending_reviews if request.checkpoint else ()
+        return AdjudicationPolicy(
+            base_policy=base,
+            backend=backend,
+            adjudicator_ref=backend_adjudicator_ref(backend),
+            resolve_definition=resolve_definition,
+            approved_reviews=approved_call_ids(review_records),
+            rejected_reviews=rejected_call_ids(review_records),
+            settings=request.adjudication or AdjudicationSettings(),
+            unattended=request.unattended,
+        )
+
+    if verify_backend is not None:
+        return _make_policy(verify_backend)
+
     if mcp_adapter is None or not request.mcp_servers:
         return base
     servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
     resolved = find_role(servers, COMMAND_ADJUDICATOR)
     if resolved is None:
         return base
-    backend = McpAdjudicationBackend(resolved, mcp_adapter)
-
-    def resolve_definition(name: str) -> ToolDefinition | None:
-        try:
-            return registry.get(name)
-        except ToolNotFoundError:
-            return None
-
-    return AdjudicationPolicy(
-        base_policy=base,
-        backend=backend,
-        adjudicator_ref=backend.adjudicator_ref,
-        resolve_definition=resolve_definition,
-        settings=request.adjudication or AdjudicationSettings(),
-        unattended=request.unattended,
-    )
+    return _make_policy(McpAdjudicationBackend(resolved, mcp_adapter))
 
 
 def _agent_runner(

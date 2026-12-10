@@ -633,7 +633,12 @@ def _active_skill_context(
 def _paired_tool_results(
     events: list[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
 ) -> dict[int, dict[str, ModelMessage]]:
-    """按 Run 与声明轮次配对；跨轮可复用调用 ID，孤儿和重复结果不回放。"""
+    """按 Run 与声明轮次配对；同一声明的重复结果取最后一条（last-wins）。
+
+    审核转人工重放会在同一 tool_call_id 上先写"待审批未执行"的合成结果、后写真实执行
+    结果（seq 更大）；last-wins 让历史重建取到真实结果，与恢复折叠的覆盖语义一致。
+    跨轮复用调用 ID 时由新的 ASSISTANT_TURN 重新绑定 turn_seq。
+    """
     pending: dict[tuple[uuid.UUID | None, str], int] = {}
     results: dict[int, dict[str, ModelMessage]] = {}
     for event in events:
@@ -645,7 +650,7 @@ def _paired_tool_results(
             call_id = payload.get("tool_call_id")
             if not isinstance(call_id, str):
                 continue
-            turn_seq = pending.pop((event.run_id, call_id), None)
+            turn_seq = pending.get((event.run_id, call_id))
             if turn_seq is None:
                 continue
             artifact_ref = references.get(event.artifact_id) if event.artifact_id else None

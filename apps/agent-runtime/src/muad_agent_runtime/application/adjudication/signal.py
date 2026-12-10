@@ -16,8 +16,9 @@ class ReviewSignal(ReviewRequired):
         *,
         command_id: str,
         final_command_text: str,
+        audit: dict[str, object] | None = None,
     ) -> None:
-        super().__init__(command_id, final_command_text, verdict.reason)
+        super().__init__(command_id, final_command_text, verdict.reason, audit=audit)
         self.verdict = verdict
 
     def __str__(self) -> str:  # pragma: no cover - 诊断用

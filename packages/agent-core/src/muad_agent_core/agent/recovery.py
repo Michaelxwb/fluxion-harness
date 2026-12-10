@@ -28,6 +28,19 @@ from .termination import FailureState
 NOT_EXECUTED_CODE = "TOOL_NOT_EXECUTED"
 OUTCOME_UNKNOWN_CODE = "OUTCOME_UNKNOWN"
 RECOVERY_INCONSISTENT_CODE = "TOOL_RECOVERY_INCONSISTENT"
+# 审核转人工挂起时，为"已声明但故意未执行"的命令补的合成结果码（方案甲）。
+# 语义：已声明、待人工审批、未执行。它有 canonical 结果事实但非真实执行，
+# 必须被各"合成/未执行结果"消费点一致地排除（失败计数、限流窗口、收尾决定性失败、恢复一致性）。
+COMMAND_REVIEW_PENDING_CODE = "COMMAND_REVIEW_PENDING"
+# 集中维护的"合成/未执行结果"集合：凡"有结果事实但不代表真实执行"的码都进这里，
+# 各消费点统一引用，避免分散字面量各处漏改。
+SYNTHETIC_OR_NOT_EXECUTED_CODES = frozenset(
+    {
+        NOT_EXECUTED_CODE,
+        "TOOL_BUDGET_EXHAUSTED",
+        COMMAND_REVIEW_PENDING_CODE,
+    }
+)
 DENIED_BEFORE_PREPARED_CODES = frozenset(
     {
         "TOOL_NOT_FOUND",
@@ -36,6 +49,7 @@ DENIED_BEFORE_PREPARED_CODES = frozenset(
         "TOOL_NOT_EXECUTED",
         "TOOL_BUDGET_EXHAUSTED",
         "TOOL_RETRY_UNSAFE",
+        COMMAND_REVIEW_PENDING_CODE,
     }
 )
 
@@ -266,7 +280,7 @@ def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> 
                     source_call_id=call.declaration.call_id,
                 )
             continue
-        if completed.error_code in {NOT_EXECUTED_CODE, "TOOL_BUDGET_EXHAUSTED"}:
+        if completed.error_code in SYNTHETIC_OR_NOT_EXECUTED_CODES:
             continue
         read = prepared.read_operation if prepared else None
         read_scope = read.scope if read else completed.read_scope
@@ -557,10 +571,12 @@ def _outcome_unknown() -> str:
 
 
 __all__ = [
+    "COMMAND_REVIEW_PENDING_CODE",
     "DENIED_BEFORE_PREPARED_CODES",
     "NOT_EXECUTED_CODE",
     "OUTCOME_UNKNOWN_CODE",
     "RECOVERY_INCONSISTENT_CODE",
+    "SYNTHETIC_OR_NOT_EXECUTED_CODES",
     "CallFacts",
     "CompletedFact",
     "DeclaredCall",

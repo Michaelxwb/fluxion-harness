@@ -134,12 +134,19 @@ class AdjudicationPolicy:
     resolve_definition: ResolveDefinition | None = field(default=None)
     #: 已人工批准重放的命令 id（`tool_call_id`）：跳过审核，按冻结参数原样执行（design §3.2.4）。
     approved_reviews: frozenset[str] = field(default_factory=frozenset)
+    #: 已人工拒绝的命令 id（`tool_call_id`）：强制拦截，绝不执行（拒绝即 COMMAND_BLOCKED 终态）。
+    rejected_reviews: frozenset[str] = field(default_factory=frozenset)
     #: 审核开关与降级矩阵（随 Run 快照冻结，TASK-007）。
     settings: AdjudicationSettings = field(default_factory=AdjudicationSettings)
     #: 无人值守（定时/批量）：review 一律 deny 不挂起（design §3.5.2 情况 B）。
     unattended: bool = False
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        if call.call_id in self.rejected_reviews:
+            # 已人工拒绝：强制拦截，绝不进入 handler（拒绝即 COMMAND_BLOCKED 终态）。
+            return ToolPolicyDecision(
+                False, "command rejected by human reviewer", COMMAND_BLOCKED
+            )
         if call.call_id in self.approved_reviews:
             # 已批准重放：只跳审核，其余（原策略）照常；参数沿用冻结 prepared，不换入口。
             if self.base_policy is not None:
@@ -246,6 +253,7 @@ class AdjudicationPolicy:
                 verdict,
                 command_id=request.command_id,
                 final_command_text=request.command_text,
+                audit=audit,
             )
         return ToolPolicyDecision(
             False,
