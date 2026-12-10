@@ -119,7 +119,7 @@
 | FEAT-05 | 审核开关与降级 | `adjudication_mode`（ENFORCE/OBSERVE/OFF）+ `on_unavailable`（FAIL_CLOSED/REQUIRE_HUMAN/FAIL_OPEN），运维侧配置 | P0 | US-04 |
 | FEAT-06 | 无人值守拒高危 | 定时/批量任务落到 review 的命令一律拒绝执行（静态可判建任务时拒，动态运行时拒），不挂起等人 | P0 | US-05 |
 | FEAT-07 | 审跑一致 | 送审文本与最终下发文本逐字节相等，冻结 hash | P0 | US-01/06 |
-| FEAT-08 | 审核审计 | 审计落库：审核决策、审核方标识、最终命令 hash、人工结果 | P0 | US-06 |
+| FEAT-08 | 审核审计 | 交互通道落库（审核决策/审核方/最终 hash/人工结果）；任务通道输出等价字段的结构化日志，不落库 | P0 | US-06 |
 | FEAT-09 | 执行已有脚本默认转人工 | 执行目标机已有脚本（`bash x.sh`、`./x`、`curl\|sh` 等）默认 review，`curl\|sh` 类直接 block | P0 | US-01/03 |
 
 > P0=核心必做，P1=重要
@@ -179,9 +179,10 @@
 
 #### FEAT-08: 审核审计
 
-- **描述**: `tool_call_audit` 记录审核决策/审核方标识/最终命令 hash；细节进 `diagnostic_json`；`egress_audit` 记录审核 MCP 调用本身。
+- **描述**: 交互通道：`tool_call_audit` 记录审核决策/审核方标识/最终命令 hash，细节进 `diagnostic_json`；`egress_audit` 记录审核 MCP 调用本身。任务通道（定时/批量/即时）：不落库，输出与上述三列对齐的结构化日志（decision/mode/adjudicator/final_hash），不记录命令正文。
 - **验收标准**:
-  - [ ] 一条命令可经两张表还原：谁审→审了什么→结论→是否人工→执行文本指纹→结果；
+  - [ ] 交互通道：一条命令可经两张表还原：谁审→审了什么→结论→是否人工→执行文本指纹→结果；
+  - [ ] 任务通道：每次审核（放行/拒绝）都有结构化日志，字段与 `tool_call_audit` 三列对齐；
   - [ ] 审核方标识含后端类型（mcp:/core:/so:）。
 
 #### FEAT-09: 执行已有脚本默认转人工
