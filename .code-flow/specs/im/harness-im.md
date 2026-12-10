@@ -1,7 +1,7 @@
 ---
 {
   "description": "IM 网关、通道与 WebChat",
-  "next_rule": 23
+  "next_rule": 24
 }
 ---
 
@@ -52,6 +52,8 @@
 - [RULE-021] 仅直传文件由受信产物或交付事实声明，随出站命令传给渠道。渠道无法直传时在发送前失败、保留产物，以类型化失败回应。交付指纹只计入实际约束，省略与默认等价的字段。
 
 - [RULE-022] WeCom 回复目标的保留期必须覆盖 Run/Task 最大期限并在每次 delta/terminal 使用时刷新；目标丢失时显式记 REPLY_REF_EXPIRED、尽量收尾原 stream，再走 send_active 兜底。
+
+- [RULE-023] 具备有界流式回复窗口的企微适配器以首次发送为期限起点，原回复在窗口内可用时沿用原消息身份原位收尾。继续执行提示独立于普通进度节拍，在 Connector 的原回复上关闭展示流。展示流关闭与 Run 终态送达必须分别记录。终态仍由持久投递链按稳定交付身份发送，原流确定关闭或失效后按源会话主动交付，发送结果未知沿用 RULE-015 的核实语义。企微窗口提示只进入企微出站路径，Web 入口继续使用原有的公开事件、正文与历史契约。
 
 ## Conventions
 
@@ -110,7 +112,7 @@
 
 - **执行事件是事实，动画是渠道能力**：Runner 在真实模型调用前后发 `model.started` / `model.completed`；Gateway 从模型/工具事件推导阶段，经可选 `ReplySessionFactory` 展示；原生动画只由适配器生成。❌ 按计时器伪造思考/执行状态。
 - **每条消息拥有独立回复会话，入站那一刻固定**：`open_reply(route, message_id)` 绑定该消息回调，状态全量替换、正文追加、`finish()` 幂等；命令回执、附件回执、错误文案都走本条消息自己的会话。❌ 用「本路由最新回调」回复旧消息或挂产物。
-- **Run 终态单一发送者**：有持久出站意图的入口，终态正文只由 Runtime 投递泵按稳定键 `run:{run_id}:terminal` 发送；Gateway 的 SSE 只做增量/状态，不再发送终态正文、收尾帧或自行兜底。终态命令携带原入站消息身份与确定性 stream id（`(bot_id, message_id)` 派生），Connector 在原消息的流上**完整替换**并 `finish`；流关闭后迟到的 delta/status/终态一律拒绝；实际发送按 `(tenant, delivery_key)` 持久去重并用 delivery epoch fencing。✅ 企微成功 Run 只出现一个气泡；❌ 会话路径发完再 confirm、或兜底复用「本路由最新回调」再发一条。
+- **Run 终态单一发送者**（RULE-016）。有持久出站能力的入口由 Runtime 投递泵按稳定键 `run:{run_id}:terminal` 发起终态交付。Gateway 的 SSE 仅发送正文增量和状态，由 Connector 使用命令携带的原入站消息身份和确定性流 ID 交付终态。原流仍可用时以完整结果替换并收尾。企微到期提示已关闭原流或原流确定失效时，按原入站消息的会话主动交付，停止向已关闭的流发送增量和状态。终态按 `(tenant, delivery_key)` 持久去重并检查 delivery epoch。✅ 流仍可用时单气泡原位完成。企微原气泡已显示到期提示时，在源会话追加一次最终结果。❌ 把到期提示确认记为终态已送达，或借用同路由最新回调投递。
 - **计时不创造执行状态**：当前 submission 的 `run.created` 恢复本段起点，monotonic 计秒；等待确认、后台受理、完成/失败/取消/断流停止当前段；后台 Task 沿既有 Worker 投递通知结果。
 - **正文由有界计时事件冲出**：读取循环醒来节拍 = `min(计时节拍, 正文合并窗口)`；每个 tick 先 `renderer.flush()` 再更新计时（节拍按 `im.progress_interval_sec` 节流）。✅ 静默 1 秒内正文已出去；❌ 正文只在下一条 delta 到来才可能被冲出。
 - **状态发送有界**：节拍取平台设置 `im.progress_interval_sec`，每机器人共享令牌预算；额度不足跳过当前刷新，不积压 tick。正文与收尾绕过状态预算；状态帧与正文帧共用一条 session 流（任何时刻一个写者）；一字不差的状态帧不重发。❌ 每秒排队等上一拍，或状态帧与正文帧并发写同一条 stream。
@@ -170,3 +172,5 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-010#DELTA-001","op":"add","rule":"RULE-022","payload_sha256":"51892834cc3dc254d027e18151aaa885bf44ae99d0b17b26857057aac3ae6cc1","at":"2026-12-09T15:44:42.147Z"}
 
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-005","op":"remove","rule":"RULE-013","payload_sha256":"43a2eef0881c92eacaa8cff84ee83048e15da98ed6acf2648c9a9437a395f174","at":"2026-12-09T16:00:36.492Z"}
+
+- {"source":"2026-12-06/wecom-processing-indicator/wecom-processing-indicator.md#TASK-003#DELTA-001","op":"add","rule":"RULE-023","payload_sha256":"3e34505e5f5f8c35d0fea0dd1b8f2fa6f32cc301988e0ed4fb0b125e2d87766a","at":"2026-12-10T02:25:24.856Z"}

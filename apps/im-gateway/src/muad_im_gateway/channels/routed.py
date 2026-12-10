@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from muad_contracts import ChannelEnvelope, DeliveryMessage, DeliveryRouteInput
 from muad_contracts.im import DeliveryKind, message_stream_id
@@ -71,6 +71,14 @@ def parse_routed_channels(raw: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+@runtime_checkable
+class ReplyWindowSession(Protocol):
+    @property
+    def has_reply_window(self) -> bool: ...
+
+    async def register_reply_window(self, notice: str) -> None: ...
+
+
 class OutboundReplySession:
     """一次入站消息的回复会话：status/正文/收尾 → `im.outbound` 命令。
 
@@ -86,6 +94,7 @@ class OutboundReplySession:
         message_id: str,
         stream_id: str | None = None,
         wait_sec: float = STATUS_WAIT_SEC,
+        has_reply_window: bool = False,
     ) -> None:
         self._sink = sink
         self._route = route
@@ -96,6 +105,7 @@ class OutboundReplySession:
             else uuid.uuid4().hex
         )
         self._wait_sec = wait_sec
+        self.has_reply_window = has_reply_window
         self._run_id: str | None = None
         self._sent = False
         self._closed = False
@@ -103,6 +113,18 @@ class OutboundReplySession:
 
     def bind_run(self, run_id: str) -> None:
         self._run_id = run_id
+
+    async def register_reply_window(self, notice: str) -> None:
+        if not self.has_reply_window or not self._message_id or not self._run_id:
+            return
+        try:
+            await self._sink.enqueue(
+                channel=self._route.channel, route=self._route, kind=DeliveryKind.BIND_REPLY_WINDOW,
+                text=notice, message_id=self._message_id, run_id=self._run_id, stream_id=self._stream_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - a notice failure cannot block the Run
+            logger.warning("reply_window_registration_failed channel=%s error=%s",
+                           self._route.channel, type(exc).__name__)
 
     async def update_status(self, text: str, *, force: bool = False) -> None:
         """状态刷新是**可丢的**：通道慢或等待超时时不能把正文顶在后面。"""
@@ -303,7 +325,9 @@ class RoutedChannelAdapter:
     def open_reply(
         self, route: DeliveryRouteInput, message_id: str
     ) -> OutboundReplySession:
-        return OutboundReplySession(self._require_sink(), route, message_id=message_id)
+        return OutboundReplySession(
+            self._require_sink(), route, message_id=message_id, has_reply_window=self.name == "WECOM",
+        )
 
     async def send(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
         await self._enqueue_text(route, message.text)

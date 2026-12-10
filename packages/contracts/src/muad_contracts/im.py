@@ -45,6 +45,7 @@ class DeliveryKind(StrEnum):
 
     TEXT = "TEXT"
     DELTA = "DELTA"
+    BIND_REPLY_WINDOW = "BIND_REPLY_WINDOW"
     TERMINAL = "TERMINAL"
     ARTIFACT = "ARTIFACT"
 
@@ -260,6 +261,10 @@ def lease_key(tenant_id: str, bot_id: str) -> str:
     if not tenant_id or not bot_id:
         raise ValueError("tenant_id and bot_id are required")
     return f"muad:connector:bot:{{{tenant_id}:{bot_id}}}:lease"
+
+
+def reply_handoff_index_key(tenant_id: str, bot_id: str) -> str:
+    return f"muad:connector:bot:{{{tenant_id}:{bot_id}}}:reply-handoffs"
 
 
 def lease_epoch_key(tenant_id: str, bot_id: str) -> str:

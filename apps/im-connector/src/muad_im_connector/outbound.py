@@ -23,12 +23,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast, runtime_checkable
+from uuid import UUID
+from weakref import WeakValueDictionary
 
 from muad_contracts import (
     AttachmentRef,
     DeliveryMessage,
     DeliveryRouteInput,
+    RunStatus,
 )
 from muad_contracts.im import (
     DeliveryCommand,
@@ -44,15 +47,20 @@ from muad_logging import get_logger
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
+from .channels.outcomes import SendOutcomeUnknown, SendRejected
 from .lease import BotLease, RedisLeaseManager
 from .metrics import (
     record_outbound,
 )
-from .reply_store import ReplyStore
+from .reply_store import ReplyHandoff, ReplyStore
 
 logger = get_logger(__name__)
 
 RESULT_TTL_SEC = 600
+HANDOFF_LEAD_SEC = 5
+HANDOFF_POLL_SEC = 0.5
+HANDOFF_STATE_TIMEOUT_SEC = 1.0
+HANDOFF_BATCH = 16
 #: 出站流式帧（状态 + 正文）的**最小时距**。企微限「同一会话回复+主动推送合计 30 条/分钟」，
 #: 每帧携带的都是累积全文，所以把窗口内的增量合并掉不丢内容，只少刷几次。
 #: 终态、独立文本、文件不受此限（它们各自是一次事实，不能被吞）。
@@ -65,6 +73,7 @@ PACING_ENTRIES_SOFT_CAP = 1024
 PACING_STALE_SEC = 60.0
 COMMAND_MARKER_PREFIX = "muad:connector:cmd"
 STREAM_MAXLEN = 100_000
+RESULT_CODE_OUTCOME_UNKNOWN = "IM_DELIVERY_OUTCOME_UNKNOWN"
 RESULT_CODE_REPLY_EXPIRED = "REPLY_REF_EXPIRED"
 RESULT_CODE_REPLY_FAILED = "REPLY_SEND_FAILED"
 RESULT_CODE_LEASE_LOST = "LEASE_LOST"
@@ -78,6 +87,7 @@ RESULT_CODE_BAD_PAYLOAD = "COMMAND_PAYLOAD_INVALID"
 class CommandStatus(StrEnum):
     ACCEPTED = "ACCEPTED"
     DELIVERED = "DELIVERED"
+    UNKNOWN = "UNKNOWN"
     DEGRADED = "DEGRADED"
     FAILED = "FAILED"
     FENCED = "FENCED"
@@ -103,6 +113,7 @@ class CommandResult:
         return self.status in (
             CommandStatus.DELIVERED,
             CommandStatus.DEGRADED,
+            CommandStatus.UNKNOWN,
             CommandStatus.FAILED,
             CommandStatus.EXPIRED,
         )
@@ -170,6 +181,22 @@ class ConnectorChannelPort(Protocol):
         ...
 
 
+@runtime_checkable
+class WindowedReplyChannel(Protocol):
+    @property
+    def stream_window_sec(self) -> int: ...
+
+
+@runtime_checkable
+class StreamPreviewLimit(Protocol):
+    @property
+    def stream_preview_bytes(self) -> int: ...
+
+
+class RunReader(Protocol):
+    async def get_run(self, run_id: UUID, *, tenant_id: str) -> dict[str, Any]: ...
+
+
 def route_of(command: DeliveryCommand) -> DeliveryRouteInput:
     return DeliveryRouteInput(
         channel=command.channel,
@@ -191,6 +218,7 @@ class CommandExecutor:
         owner_id: str,
         frame_min_interval_sec: float = FRAME_MIN_INTERVAL_SEC,
         clock: Callable[[], float] = time.monotonic,
+        run_reader: RunReader | None = None,
     ) -> None:
         self._adapter = adapter
         self._leases = leases
@@ -200,6 +228,13 @@ class CommandExecutor:
         #: 每条流最近一次状态行：正文帧也要带上它，否则「正在回复」行会随正文帧消失。
         self._statuses: dict[str, str] = {}
         self._frame_min_interval_sec = frame_min_interval_sec
+        self._stream_window_sec = (
+            adapter.stream_window_sec if isinstance(adapter, WindowedReplyChannel) else None
+        )
+        self._run_reader = run_reader
+        self._window_locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         self._clock = clock
         self._last_frame_at: dict[tuple[str, str, str], float] = {}
 
@@ -231,7 +266,29 @@ class CommandExecutor:
                 del self._last_frame_at[stale]
         return True
 
+    @property
+    def handoff_enabled(self) -> bool:
+        return self._stream_window_sec is not None and self._run_reader is not None
+
+    @property
+    def handoff_store(self) -> ReplyStore:
+        return self._replies
+
+    def _window_lock(self, tenant_id: str, bot_id: str, message_id: str) -> asyncio.Lock:
+        key = (tenant_id, bot_id, message_id)
+        lock = self._window_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._window_locks[key] = lock
+        return lock
+
     async def execute(self, command: DeliveryCommand) -> CommandResult:
+        if self.handoff_enabled and command.message_id:
+            async with self._window_lock(command.tenant_id, command.bot_id, command.message_id):
+                return await self._execute(command)
+        return await self._execute(command)
+
+    async def _execute(self, command: DeliveryCommand) -> CommandResult:
         # 逻辑投递键的持久仲裁：同一 (tenant, delivery_key) 的已送达/降级结果直接重放，
         # 不管 command_id 是新的还是旧的；旧投递 epoch 的命令不得重新获得发送资格。
         if command.delivery_key:
@@ -242,7 +299,11 @@ class CommandExecutor:
             )
             if receipt is not None:
                 stored_epoch = int(receipt.get("delivery_epoch") or 0)
-                if command.delivery_epoch is None or stored_epoch >= command.delivery_epoch:
+                if (
+                    receipt.get("status") == CommandStatus.UNKNOWN
+                    or command.delivery_epoch is None
+                    or stored_epoch >= command.delivery_epoch
+                ):
                     return self._result(
                         command,
                         CommandStatus(receipt.get("status") or CommandStatus.FAILED.value),
@@ -280,6 +341,8 @@ class CommandExecutor:
         reply_ref, reply_problem = await self._usable_reply(command, lease)
         route = route_of(command)
         try:
+            if command.kind is DeliveryKind.BIND_REPLY_WINDOW:
+                return await self._bind_handoff(command, lease)
             if command.attachments:
                 return await self._message(
                     command, route, reply_ref, reply_problem, lease
@@ -334,12 +397,20 @@ class CommandExecutor:
         ② 带 `message_id` → 该条消息自己的回调（精确，不会被同会话后来的消息顶掉）；
         ③ 只有 route → 本路由最新回调（后台任务等没有入站消息的投递）。
         """
-        if not command.reply_ref and command.message_id:
+        if command.message_id and (not command.reply_ref or self._stream_window_sec is not None):
             target = await self._replies.resolve_message(
                 tenant_id=command.tenant_id,
                 bot_id=command.bot_id,
                 message_id=command.message_id,
             )
+            if self._stream_window_sec is not None:
+                if (
+                    target is None
+                    or target.epoch != lease.epoch
+                    or (command.epoch and command.epoch != lease.epoch)
+                    or (command.reply_ref and command.reply_ref != target.reply_ref)
+                ):
+                    return None, RESULT_CODE_REPLY_EXPIRED
             if target is not None:
                 return target.reply_ref, ""
             return None, RESULT_CODE_REPLY_EXPIRED
@@ -360,6 +431,143 @@ class CommandExecutor:
             return None, RESULT_CODE_REPLY_EXPIRED
         return command.reply_ref, ""
 
+    async def _handoff_state(self, command: DeliveryCommand) -> str:
+        if self._stream_window_sec is None or not command.message_id:
+            return ""
+        return await self._replies.handoff_state(
+            tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
+        )
+
+    async def _begin_stream_frame(
+        self, command: DeliveryCommand, reply_ref: str, lease: BotLease,
+    ) -> int | None:
+        if self._stream_window_sec is None or command.message_id is None:
+            return 0
+        return await self._replies.start_stream_window(
+            tenant_id=command.tenant_id, bot_id=command.bot_id,
+            message_id=command.message_id, reply_ref=reply_ref,
+            epoch=lease.epoch, window_sec=self._stream_window_sec,
+        )
+
+    async def _acknowledge_stream_frame(
+        self, command: DeliveryCommand, started_ms: int, lease: BotLease, body: str,
+    ) -> None:
+        if started_ms == 0 or command.message_id is None:
+            return
+        try:
+            ready = await self._replies.acknowledge_stream(
+                tenant_id=command.tenant_id, bot_id=command.bot_id,
+                message_id=command.message_id, started_ms=started_ms, epoch=lease.epoch, body=body,
+            )
+            if ready:
+                await self._index_handoff(command, ready)
+        except Exception as exc:  # noqa: BLE001 - the channel already acknowledged the frame
+            logger.warning(
+                "connector_stream_ack_persist_failed command_id=%s error=%s",
+                command.command_id, type(exc).__name__,
+            )
+
+    async def _bind_handoff(self, command: DeliveryCommand, lease: BotLease) -> CommandResult:
+        if (
+            self.handoff_enabled and command.message_id and command.run_id
+            and command.stream_id and command.text
+        ):
+            ready = await self._replies.bind_handoff(command, lease.epoch)
+            if ready:
+                await self._index_handoff(command, ready)
+        return self._result(command, CommandStatus.ACCEPTED, epoch=lease.epoch)
+
+    async def _index_handoff(self, command: DeliveryCommand, started_ms: int) -> None:
+        if command.message_id is None or self._stream_window_sec is None:
+            return
+        lead_sec = min(HANDOFF_LEAD_SEC, self._stream_window_sec // 2)
+        due_ms = started_ms + (self._stream_window_sec - lead_sec) * 1000
+        await self._replies.index_handoff(
+            tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
+            started_ms=started_ms, due_ms=due_ms,
+        )
+
+    async def handoff_once(self, tenant_id: str, bot_id: str, message_id: str) -> None:
+        async with self._window_lock(tenant_id, bot_id, message_id):
+            try:
+                candidate = await self._replies.load_handoff(tenant_id, bot_id, message_id)
+            except ValueError as exc:
+                logger.warning("connector_handoff_binding_invalid error=%s", type(exc).__name__)
+                candidate = None
+            if candidate is not None:
+                await self._send_handoff_if_running(candidate)
+            await self._replies.forget_handoff(tenant_id, bot_id, message_id)
+
+    async def _send_handoff_if_running(self, candidate: ReplyHandoff) -> None:
+        command = candidate.command
+        lease = await self._current_handoff_lease(candidate)
+        if lease is None or not await self._run_is_active(command):
+            return
+        lease = await self._current_handoff_lease(candidate)
+        if lease is None:
+            return
+        reply_ref, _ = await self._usable_reply(command, lease)
+        if reply_ref is None or command.stream_id is None:
+            return
+        budget_ms = await self._replies.reserve_handoff(command, lease.epoch)
+        if budget_ms <= 0:
+            return
+        body = candidate.displayed_body
+        text = f"{body}\n\n{command.text}" if body else command.text
+        outcome = await self._send_handoff_frame(command, reply_ref, command.stream_id, text, budget_ms)
+        await self._replies.settle_handoff(command, lease.epoch, outcome)
+        if outcome == "closed":
+            key = self._buffer_key(command)
+            self._statuses.pop(key, None)
+            self._buffers.pop(key, None)
+        record_outbound("reply_handoff", outcome)
+        logger.info("connector_reply_handoff run_id=%s outcome=%s", command.run_id, outcome)
+
+    async def _current_handoff_lease(self, candidate: ReplyHandoff) -> BotLease | None:
+        command = candidate.command
+        lease = await self._leases.read(command.tenant_id, command.bot_id)
+        if lease is None or lease.owner_id != self._owner_id or lease.epoch != candidate.epoch:
+            return None
+        return lease if self._adapter.has_bot(command.bot_id) else None
+
+    async def _run_is_active(self, command: DeliveryCommand) -> bool:
+        if self._run_reader is None or command.run_id is None:
+            return False
+        try:
+            async with asyncio.timeout(HANDOFF_STATE_TIMEOUT_SEC):
+                run = await self._run_reader.get_run(command.run_id, tenant_id=command.tenant_id)
+        except Exception as exc:  # noqa: BLE001 - a notice requires a positively known Run state
+            logger.warning("connector_handoff_state_unavailable run_id=%s error=%s",
+                           command.run_id, type(exc).__name__)
+            record_outbound("reply_handoff", "run_state_unavailable")
+            return False
+        return (
+            run.get("status") in {RunStatus.RUNNING, RunStatus.WAITING_TOOL}
+            and not run.get("cancel_requested")
+        )
+
+    async def _send_handoff_frame(
+        self, command: DeliveryCommand, reply_ref: str, stream_id: str, text: str, budget_ms: int,
+    ) -> Literal["closed", "rejected", "unknown"]:
+        try:
+            async with asyncio.timeout(budget_ms / 1000):
+                await self._adapter.send_reply_stream(
+                    route_of(command), reply_ref, stream_id, text, finish=True,
+                )
+        except SendRejected:
+            return "rejected"
+        except Exception as exc:  # noqa: BLE001 - wait until the hard deadline before active delivery
+            logger.warning("connector_handoff_ack_unavailable run_id=%s error=%s",
+                           command.run_id, type(exc).__name__)
+            return "unknown"
+        return "closed"
+
+    def _stream_preview(self, body: str) -> str:
+        if self.handoff_enabled and isinstance(self._adapter, StreamPreviewLimit):
+            cap = self._adapter.stream_preview_bytes
+            return body.encode("utf-8")[:cap].decode("utf-8", errors="ignore")
+        return body
+
     async def _status(
         self,
         command: DeliveryCommand,
@@ -373,6 +581,10 @@ class CommandExecutor:
                 command, CommandStatus.ACCEPTED, detail="status dropped (no reply target)",
                 epoch=lease.epoch,
             )
+        if await self._handoff_state(command) in {"closed", "pending", "unknown"}:
+            return self._result(
+                command, CommandStatus.ACCEPTED, detail="stream handed off", epoch=lease.epoch,
+            )
         if command.message_id and await self._replies.is_finished(
             tenant_id=command.tenant_id,
             bot_id=command.bot_id,
@@ -382,12 +594,17 @@ class CommandExecutor:
                 command, CommandStatus.ACCEPTED, detail="stream already finished", epoch=lease.epoch
             )
         key = self._buffer_key(command)
-        body = "".join(self._buffers.get(key, ()))
+        body = self._stream_preview("".join(self._buffers.get(key, ())))
         # 状态被节拍合并时也要更新缓存：下一帧正文会带上最新的状态行。
         self._statuses[key] = command.text
         if not self._paced(command, force=bool(command.payload.get("priority"))):
             return self._result(
                 command, CommandStatus.DELIVERED, detail="status coalesced", epoch=lease.epoch
+            )
+        started_ms = await self._begin_stream_frame(command, reply_ref, lease)
+        if started_ms is None:
+            return self._result(
+                command, CommandStatus.ACCEPTED, code=RESULT_CODE_REPLY_EXPIRED, epoch=lease.epoch
             )
         try:
             await self._adapter.send_status(
@@ -403,6 +620,7 @@ class CommandExecutor:
                 command, CommandStatus.ACCEPTED, code=RESULT_CODE_REPLY_FAILED,
                 detail="status dropped", epoch=lease.epoch,
             )
+        await self._acknowledge_stream_frame(command, started_ms, lease, body)
         return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
 
     async def _text(
@@ -455,6 +673,10 @@ class CommandExecutor:
         reply_problem: str,
         lease: BotLease,
     ) -> CommandResult:
+        if await self._handoff_state(command) in {"closed", "pending", "unknown"}:
+            return self._result(
+                command, CommandStatus.ACCEPTED, detail="stream handed off", epoch=lease.epoch,
+            )
         if command.message_id and await self._replies.is_finished(
             tenant_id=command.tenant_id,
             bot_id=command.bot_id,
@@ -472,7 +694,13 @@ class CommandExecutor:
                 return self._result(
                     command, CommandStatus.DELIVERED, detail="delta coalesced", epoch=lease.epoch
                 )
-            body = "".join(self._buffers[key])
+            started_ms = await self._begin_stream_frame(command, reply_ref, lease)
+            if started_ms is None:
+                return self._result(
+                    command, CommandStatus.ACCEPTED, code=RESULT_CODE_REPLY_EXPIRED,
+                    detail="buffered for active send", epoch=lease.epoch,
+                )
+            body = self._stream_preview("".join(self._buffers[key]))
             status = self._statuses.get(key, "")
             try:
                 await self._adapter.send_reply_stream(
@@ -482,6 +710,7 @@ class CommandExecutor:
                     f"{status}\n\n{body}" if status else body,
                     finish=False,
                 )
+                await self._acknowledge_stream_frame(command, started_ms, lease, body)
                 return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -507,104 +736,121 @@ class CommandExecutor:
         lease: BotLease,
     ) -> CommandResult:
         if command.message_id and await self._replies.is_finished(
-            tenant_id=command.tenant_id,
-            bot_id=command.bot_id,
-            message_id=command.message_id,
+            tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
         ):
-            # 活跃会话已经收过尾：普通终态不得再开一帧覆盖气泡；但**提问/错误回执**不能
-            # 因此被静默判成功——原流关闭时改用主动发送，并如实标 DEGRADED。
-            if (command.payload.get("question") or command.payload.get("receipt")) and command.text:
-                await self._adapter.send_active(
-                    route, DeliveryMessage(text=command.text)
-                )
-                return self._result(
-                    command,
-                    CommandStatus.DEGRADED,
-                    code=RESULT_CODE_REPLY_EXPIRED,
-                    detail="question active send (stream already finished)",
-                    epoch=lease.epoch,
-                )
-            return self._result(
-                command, CommandStatus.DELIVERED, detail="stream already finished", epoch=lease.epoch
-            )
+            return await self._finished_terminal(command, route, lease)
+        handoff = await self._handoff_state(command)
+        if handoff in {"pending", "unknown"} and reply_ref is not None:
+            return self._result(command, CommandStatus.RETRY, epoch=lease.epoch)
+        if handoff == "closed":
+            reply_ref, reply_problem = None, RESULT_CODE_REPLY_EXPIRED
+
         key = self._buffer_key(command)
         self._statuses.pop(key, None)
         buffered = "".join(self._buffers.pop(key, []))
-        # 持久投递链的终态是**完整替换**（不能把 final_text 追加到已流出的增量后面，
-        # 否则正文会重复）；空正文时用已流出的增量收尾。Gateway 自己的收尾命令仍沿用
-        # “缓冲 + 命令正文”的既有口径（等待输入等非终态场景）。
-        if command.payload.get("question"):
-            # 问题要在同一条流里替换临时状态，但问题之前已经流出的正文不能丢。
-            text = (
-                f"{buffered}\n\n{command.text}"
-                if buffered and command.text and command.text not in buffered
-                else (command.text or buffered)
-            )
-        elif command.delivery_key:
-            text = (
-                buffered
-                if buffered and command.text and command.text in buffered
-                else (command.text or buffered)
-            )
-        else:
-            text = buffered + command.text
+        text = self._terminal_text(command, buffered)
         stream_id = command.stream_id or (
-            message_stream_id(command.bot_id, command.message_id)
-            if command.message_id
-            else key
+            message_stream_id(command.bot_id, command.message_id) if command.message_id else key
         )
         if reply_ref is not None:
-            try:
-                await self._adapter.send_reply_stream(
-                    route,
-                    reply_ref,
-                    stream_id,
-                    text,
-                    finish=True,
-                )
-                await self._replies.remember_stream(
-                    tenant_id=command.tenant_id,
-                    run_id=str(command.run_id or key),
-                    stream_id=stream_id,
-                    last_text=text,
-                    epoch=lease.epoch,
-                )
-                if command.message_id:
-                    await self._replies.mark_finished(
-                        tenant_id=command.tenant_id,
-                        bot_id=command.bot_id,
-                        message_id=command.message_id,
+            result = await self._send_terminal_stream(command, route, reply_ref, stream_id, text, lease)
+            if result is not None:
+                return result
+            reply_problem = RESULT_CODE_REPLY_FAILED
+
+        try:
+            if text:
+                if (
+                    self._stream_window_sec is not None
+                    and command.message_id
+                    and reply_problem == RESULT_CODE_REPLY_EXPIRED
+                ):
+                    await self._replies.mark_reply_unavailable(
+                        tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
                     )
-                return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "connector_reply_terminal_failed command_id=%s error=%s",
-                    command.command_id,
-                    type(exc).__name__,
-                )
-                reply_problem = RESULT_CODE_REPLY_FAILED
-        if text:
-            if reply_problem == RESULT_CODE_REPLY_EXPIRED and command.message_id:
-                # 原目标已过期：先关掉已知消息的流，再主动发送，迟到 delta 不能重开气泡。
-                await self._replies.mark_finished(
-                    tenant_id=command.tenant_id,
-                    bot_id=command.bot_id,
-                    message_id=command.message_id,
-                )
-            await self._adapter.send_active(route, DeliveryMessage(text=text))
-        if command.message_id:
-            await self._replies.mark_finished(
-                tenant_id=command.tenant_id,
-                bot_id=command.bot_id,
-                message_id=command.message_id,
-            )
+                await self._adapter.send_active(route, DeliveryMessage(text=text))
+        except SendOutcomeUnknown:
+            return self._unknown_terminal(command, lease)
+        if not await self._record_terminal(command):
+            return self._unknown_terminal(command, lease)
         status = CommandStatus.DEGRADED if reply_problem else CommandStatus.DELIVERED
         return self._result(
-            command,
-            status,
-            code=reply_problem,
-            detail="active send (terminal)",
-            epoch=lease.epoch,
+            command, status, code=reply_problem, detail="active send (terminal)", epoch=lease.epoch,
+        )
+
+    async def _finished_terminal(
+        self, command: DeliveryCommand, route: DeliveryRouteInput, lease: BotLease,
+    ) -> CommandResult:
+        if (command.payload.get("question") or command.payload.get("receipt")) and command.text:
+            try:
+                await self._adapter.send_active(route, DeliveryMessage(text=command.text))
+            except SendOutcomeUnknown:
+                return self._unknown_terminal(command, lease)
+            return self._result(
+                command, CommandStatus.DEGRADED, code=RESULT_CODE_REPLY_EXPIRED,
+                detail="question active send (stream already finished)", epoch=lease.epoch,
+            )
+        return self._result(
+            command, CommandStatus.DELIVERED, detail="stream already finished", epoch=lease.epoch,
+        )
+
+    @staticmethod
+    def _terminal_text(command: DeliveryCommand, buffered: str) -> str:
+        if command.payload.get("question"):
+            if buffered and command.text and command.text not in buffered:
+                return f"{buffered}\n\n{command.text}"
+            return command.text or buffered
+        if command.delivery_key:
+            return buffered if command.text and command.text in buffered else command.text or buffered
+        return buffered + command.text
+
+    async def _send_terminal_stream(
+        self, command: DeliveryCommand, route: DeliveryRouteInput, reply_ref: str,
+        stream_id: str, text: str, lease: BotLease,
+    ) -> CommandResult | None:
+        try:
+            await self._adapter.send_reply_stream(route, reply_ref, stream_id, text, finish=True)
+        except SendOutcomeUnknown:
+            return self._unknown_terminal(command, lease)
+        except Exception as exc:  # noqa: BLE001 - distinguish rejection from an uncertain send
+            if self._stream_window_sec is not None and not isinstance(exc, SendRejected):
+                return self._unknown_terminal(command, lease)
+            logger.warning(
+                "connector_reply_terminal_failed command_id=%s error=%s",
+                command.command_id, type(exc).__name__,
+            )
+            return None
+        if not await self._record_terminal(command):
+            return self._unknown_terminal(command, lease)
+        try:
+            await self._replies.remember_stream(
+                tenant_id=command.tenant_id, run_id=str(command.run_id or self._buffer_key(command)),
+                stream_id=stream_id, last_text=text, epoch=lease.epoch,
+            )
+        except Exception as exc:  # noqa: BLE001 - final frame and close marker are already confirmed
+            logger.warning(
+                "connector_terminal_snapshot_failed command_id=%s error=%s",
+                command.command_id, type(exc).__name__,
+            )
+        return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
+
+    async def _record_terminal(self, command: DeliveryCommand) -> bool:
+        if command.message_id:
+            try:
+                await self._replies.mark_finished(
+                    tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - acknowledgement has already arrived
+                logger.warning(
+                    "connector_terminal_record_failed command_id=%s error=%s",
+                    command.command_id, type(exc).__name__,
+                )
+                return False
+        return True
+
+    def _unknown_terminal(self, command: DeliveryCommand, lease: BotLease) -> CommandResult:
+        return self._result(
+            command, CommandStatus.UNKNOWN, code=RESULT_CODE_OUTCOME_UNKNOWN, epoch=lease.epoch,
         )
 
     async def _message(
@@ -629,8 +875,14 @@ class CommandExecutor:
             text_result = await self._text(
                 command, route, reply_ref, reply_problem, lease
             )
-        if text_result is not None and text_result.status is CommandStatus.FAILED:
+        if text_result is not None and text_result.status in {
+            CommandStatus.FAILED, CommandStatus.UNKNOWN, CommandStatus.RETRY,
+        }:
             return text_result
+        if await self._handoff_state(command) == "closed" or (
+            text_result is not None and text_result.detail == "active send (terminal)"
+        ):
+            reply_ref = None
         degraded = (
             text_result is not None and text_result.status is CommandStatus.DEGRADED
         )
@@ -728,7 +980,7 @@ class CommandExecutor:
         """
         if not command.delivery_key:
             return
-        if result.status not in (CommandStatus.DELIVERED, CommandStatus.DEGRADED):
+        if result.status not in (CommandStatus.DELIVERED, CommandStatus.DEGRADED, CommandStatus.UNKNOWN):
             return
         await self._replies.remember_delivery(
             tenant_id=command.tenant_id,
@@ -810,6 +1062,14 @@ class OutboundRunner:
         }
 
     async def run_forever(self) -> None:
+        if not self._executor.handoff_enabled:
+            await self._run_commands()
+            return
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self.run_handoffs(), name="connector.reply_handoffs")
+            await self._run_commands()
+
+    async def _run_commands(self) -> None:
         while not self._stopped.is_set():
             if not self._bots:
                 await self._sleep(1.0)
@@ -838,6 +1098,34 @@ class OutboundRunner:
                 continue
             # RETRY（连接未就绪）或可重试失败：退避 1s，避免在握手窗口里空转。
             await self._sleep(1.0)
+
+    async def run_handoffs(self) -> None:
+        while not self._stopped.is_set():
+            if self._bots and self._executor.handoff_enabled:
+                try:
+                    await self._dispatch_handoffs()
+                except Exception as exc:  # noqa: BLE001 - recover pending deadlines on the next poll
+                    logger.warning("connector_handoff_poll_failed error=%s", type(exc).__name__)
+            await self._sleep(HANDOFF_POLL_SEC)
+
+    async def _dispatch_handoffs(self) -> None:
+        store = self._executor.handoff_store
+        now_ms = await store.server_time_ms()
+        due: list[tuple[str, str, str]] = []
+        for tenant_id, bot_id in self._bots:
+            entries = await store.due_handoffs(
+                tenant_id, bot_id, now_ms=now_ms, limit=HANDOFF_BATCH - len(due),
+            )
+            due.extend((tenant_id, bot_id, message_id) for message_id in entries)
+            if len(due) >= HANDOFF_BATCH:
+                break
+        results = await asyncio.gather(
+            *(self._executor.handoff_once(*target) for target in due),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, Exception):
+                logger.warning("connector_handoff_attempt_failed error=%s", type(result).__name__)
 
     def stop(self) -> None:
         self._stopped.set()
