@@ -51,6 +51,7 @@ from ..scheduler.recurrence import Advance, RecurrenceRule, build_rule, initial_
 from .delivery_routes import upsert_delivery_route
 from .schedule_drafts import draft_what, update_diff
 from .submissions import SubmissionEndpoint, TaskSubmissionService
+from .task_command_preflight import scan_task_payload
 from .task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 
 DRAFT_STATUS_PENDING = str(DraftStatus.PENDING)
@@ -255,6 +256,13 @@ class ScheduleConfirmService:
             draft.preview_json = {**draft.preview_json, "dispatch_check": dispatch_check}
         body = payload_request(draft)
         ensure_delivery_supported(body)
+        command_decision = scan_task_payload(body)
+        if command_decision is not None:
+            # RULE-05：显式声明的高风险命令在创建期拒绝，而不是等到执行时才失败。
+            raise AppError(
+                ErrorCode.COMMON_VALIDATION_ERROR,
+                data={"reason": "TASK_COMMAND_BLOCKED", "decision": command_decision},
+            )
         delivery_route_id = await self._delivery_route_id(draft, body)
         await self._mark_confirmed(draft, identity.actor_user_id, surface, ref)
         if draft.kind == str(DraftKind.CREATE):

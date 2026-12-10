@@ -22,6 +22,7 @@ from ..application.submissions import (
     resolve_idempotency_key,
     submission_fingerprint,
 )
+from ..application.task_command_preflight import scan_task_payload
 from ..application.task_service import TERMINAL_STATUSES, TaskService
 from ..infrastructure.db import get_session
 from ..infrastructure.models.task import TaskEvent, TaskExecution, TaskHumanInteraction
@@ -240,6 +241,13 @@ async def create_task(
     settings_client: PlatformSettingsClientDep,
 ) -> ApiResponse[Any]:
     ensure_tenant_consistent(request, body.tenant_id)
+    command_decision = scan_task_payload(body.execution_snapshot)
+    if command_decision is not None:
+        # RULE-05：显式声明的命令在受理期拒绝；动态生成的命令由运行期审核兜底。
+        raise AppError(
+            ErrorCode.COMMON_VALIDATION_ERROR,
+            data={"reason": "TASK_COMMAND_BLOCKED", "decision": command_decision},
+        )
     submissions = TaskSubmissionService(session)
     idempotency_key = resolve_idempotency_key(request.headers.get(IDEMPOTENCY_HEADER), body.idempotency_key)
     fingerprint = submission_fingerprint(
