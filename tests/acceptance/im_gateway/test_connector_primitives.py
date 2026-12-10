@@ -386,6 +386,10 @@ async def test_windowed_reply_cannot_borrow_another_target_after_takeover(redis:
     result = await executor.execute(_command(DeliveryKind.DELTA, message_id=message_id))
     assert result.code == "REPLY_REF_EXPIRED"
     assert channel.streams == []
+    receipt = _command(DeliveryKind.TEXT, message_id=message_id, text="附件批次未处理")
+    assert (await executor.execute(receipt)).status is CommandStatus.DELIVERED
+    assert channel.replies == [("req-before-takeover", "附件批次未处理")]
+    assert channel.actives == []
 
 
 async def test_window_start_is_preserved_before_first_ack(redis: Redis) -> None:

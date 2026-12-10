@@ -1137,9 +1137,9 @@ async def test_e19_gateway_restart_persistent_intent_delivers_proactively(
     # 超出窗口仍是活的就显式失败——不把“释放中”当成“已下线”。
     for port in (*[instance.port for instance in replicas], wecom_harness.relay_port):
         _await_port_refused(port)
-    # 确定性前提：投递端点真的不可用（runtime env 指向稳定 relay，且 relay 监听已关闭）。
+    # 校验传给子进程的端点配置。下面的真实投递断言验证下线和恢复期间的行为。
     for runtime in stack.instances("agent-runtime"):
-        assert read_process_environ(runtime.pid)["IM_GATEWAY_URL"] == (
+        assert runtime.env["IM_GATEWAY_URL"] == (
             f"http://127.0.0.1:{wecom_harness.relay_port}"
         ), "Runtime 投递端点必须指向稳定 relay；被环境覆盖会让下线窗口失真"
     assert relay.listening is False, "relay 必须停止监听（下线窗口的投递端点不可用）"

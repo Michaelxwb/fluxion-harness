@@ -393,9 +393,8 @@ class CommandExecutor:
 
         Gateway 的请求面**不认识 reply_ref**（那是 Connector 的 reply store），它只带
         入站消息身份与 route。所以这里按 owner 自己的存储解析：
-        ① 命令显式带 reply_ref（Worker/直投路径）→ 校验 epoch/存在性；
-        ② 带 `message_id` → 该条消息自己的回调（精确，不会被同会话后来的消息顶掉）；
-        ③ 只有 route → 本路由最新回调（后台任务等没有入站消息的投递）。
+        带 `message_id` 时查原消息回调，显式传入的回调和 epoch 也要匹配。
+        Connector 接管后，Gateway 的单次回执仍可使用已保存的原消息回调。
         """
         if command.message_id and (not command.reply_ref or self._stream_window_sec is not None):
             target = await self._replies.resolve_message(
@@ -404,9 +403,13 @@ class CommandExecutor:
                 message_id=command.message_id,
             )
             if self._stream_window_sec is not None:
+                # 附件批次恢复会在新租约下重发 Gateway 的原消息单次回执。
+                requires_current_target = (
+                    command.kind is not DeliveryKind.TEXT or bool(command.reply_ref or command.epoch)
+                )
                 if (
                     target is None
-                    or target.epoch != lease.epoch
+                    or (requires_current_target and target.epoch != lease.epoch)
                     or (command.epoch and command.epoch != lease.epoch)
                     or (command.reply_ref and command.reply_ref != target.reply_ref)
                 ):
