@@ -32,7 +32,7 @@ from muad_agent_runtime.application.adjudication import (
     command_hash,
     find_role,
 )
-from muad_agent_runtime.application.adjudication.audit import (
+from muad_agent_core.adjudication.audit import (
     adjudication_columns,
     merge_adjudication_diagnostic,
 )
@@ -173,7 +173,7 @@ def test_adjudicator_self_call_is_not_adjudicated() -> None:
     # 自适应排除：审核官自身 server 的出站调用不二次送审（不写死工具名，按 adjudicator_ref 的 server key）。
     from types import SimpleNamespace
 
-    from muad_agent_runtime.application.adjudication.policy import _is_adjudicator_self_call
+    from muad_agent_core.adjudication.policy import _is_adjudicator_self_call
 
     self_call = SimpleNamespace(tool_name="mcp::cmdinspect::adjudicate_command")
     other_call = SimpleNamespace(tool_name="mcp::other::do_thing")

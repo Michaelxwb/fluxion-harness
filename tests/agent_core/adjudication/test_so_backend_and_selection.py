@@ -9,11 +9,11 @@ from muad_agent_runtime.application.adjudication import (
     SoAdjudicationBackend,
     build_so_backend,
 )
-from muad_agent_runtime.application.adjudication.contracts import (
+from muad_agent_core.adjudication.contracts import (
     AdjudicationRequest,
     AdjudicationVerdict,
 )
-from muad_agent_runtime.application.adjudication.settings import (
+from muad_agent_core.adjudication.settings import (
     AdjudicationMode,
     OnUnavailable,
 )

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import pytest
-from muad_agent_runtime.application.adjudication.builtin_backend import (
+from muad_agent_core.adjudication.builtin_backend import (
     ENV_FLAG,
     BuiltinVerifyAdjudicationBackend,
     build_verify_backend,
     verify_backend_enabled,
 )
-from muad_agent_runtime.application.adjudication.contracts import AdjudicationRequest
+from muad_agent_core.adjudication.contracts import AdjudicationRequest
 
 
 def _req(command: str) -> AdjudicationRequest:
@@ -61,7 +61,7 @@ async def test_direct_exec_returns_review() -> None:
 
 
 async def test_classify_exception_falls_back_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    import muad_agent_runtime.application.adjudication.builtin_backend as mod
+    import muad_agent_core.adjudication.builtin_backend as mod
 
     def boom(_command: str) -> str:
         raise RuntimeError("parser crashed")

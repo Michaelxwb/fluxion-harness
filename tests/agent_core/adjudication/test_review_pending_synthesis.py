@@ -209,7 +209,7 @@ async def test_rejected_record_blocked_by_policy() -> None:
     """断点 C：rejected 记录进入 policy.rejected_reviews → 强制拦截（COMMAND_BLOCKED）。"""
     from types import SimpleNamespace
 
-    from muad_agent_runtime.application.adjudication.policy import AdjudicationPolicy
+    from muad_agent_core.adjudication.policy import AdjudicationPolicy
 
     policy = AdjudicationPolicy(
         base_policy=None,  # type: ignore[arg-type]

@@ -18,7 +18,7 @@ from muad_agent_runtime.application.adjudication import (
     AdjudicationSettings,
     AdjudicationVerdict,
 )
-from muad_agent_runtime.application.adjudication import policy as policy_module
+from muad_agent_core.adjudication import metrics as adjudication_metrics
 from muad_contracts.tool_runtime import ToolRetrySafety
 
 
@@ -67,7 +67,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     def fake(name: str, amount: float = 1, labels: dict[str, str] | None = None) -> None:
         calls.append({"name": name, "amount": amount, "labels": labels or {}})
 
-    monkeypatch.setattr(policy_module, "record_counter", fake)
+    monkeypatch.setattr(adjudication_metrics, "record_counter", fake)
     return calls
 
 
@@ -77,7 +77,7 @@ async def test_observe_block_executes_unreviewed_and_records_metric(
     decision = await _policy("block", mode=AdjudicationMode.OBSERVE)(_call())
 
     assert decision.allowed is True  # 放行，但属于"未审核"
-    assert recorded and recorded[0]["name"] == policy_module.ADJUDICATION_UNREVIEWED_METRIC
+    assert recorded and recorded[0]["name"] == adjudication_metrics.ADJUDICATION_UNREVIEWED_METRIC
     assert recorded[0]["labels"] == {
         "decision": "block",
         "mode": AdjudicationMode.OBSERVE.value,

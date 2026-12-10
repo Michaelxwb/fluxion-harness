@@ -1,0 +1,94 @@
+"""MSS 命令审核共享能力：契约、降级矩阵、策略与可插拔后端。
+
+同时供 agent-runtime 与 agent-worker 使用。运行时专属能力（人工确认文案 `card`、
+审批重放 `replay`）不在此包内。
+"""
+
+from .audit import (
+    AdjudicationAudit,
+    AdjudicationDiagnostic,
+    AuditConsistencyError,
+    HumanReviewDiagnostic,
+    build_audit,
+    build_egress,
+    command_hash,
+    safe_write_audit,
+    verify_command_hash,
+)
+from .backend import AdjudicationBackend, backend_adjudicator_ref, build_backend
+from .builtin_backend import (
+    BuiltinVerifyAdjudicationBackend,
+    build_verify_backend,
+    verify_backend_enabled,
+)
+from .contracts import (
+    DECISIONS,
+    AdjudicationDecision,
+    AdjudicationRequest,
+    AdjudicationVerdict,
+    unavailable_verdict,
+)
+from .heuristics import classify as classify_script_command
+from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
+from .mcp_backend import (
+    COMMAND_ADJUDICATOR,
+    McpAdjudicationBackend,
+    McpCapability,
+    ResolvedAdjudicator,
+    find_role,
+)
+from .policy import AdjudicationPolicy
+from .settings import (
+    AdjudicationAction,
+    AdjudicationBackendKind,
+    AdjudicationMode,
+    AdjudicationSettings,
+    BackendOutcome,
+    OnUnavailable,
+    settle,
+)
+from .signal import ReviewSignal
+from .so_backend import SoAdjudicationBackend, build_so_backend
+
+__all__ = [
+    "AdjudicationAudit",
+    "AdjudicationDiagnostic",
+    "AuditConsistencyError",
+    "COMMAND_ADJUDICATOR",
+    "HumanReviewDiagnostic",
+    "COMMAND_ADJUDICATOR_UNAVAILABLE",
+    "COMMAND_BLOCKED",
+    "DECISIONS",
+    "AdjudicationAction",
+    "AdjudicationBackend",
+    "AdjudicationBackendKind",
+    "AdjudicationDecision",
+    "AdjudicationMode",
+    "AdjudicationPolicy",
+    "AdjudicationRequest",
+    "AdjudicationSettings",
+    "AdjudicationVerdict",
+    "BackendOutcome",
+    "BuiltinVerifyAdjudicationBackend",
+    "backend_adjudicator_ref",
+    "McpAdjudicationBackend",
+    "McpCapability",
+    "OnUnavailable",
+    "ResolvedAdjudicator",
+    "ReviewSignal",
+    "SoAdjudicationBackend",
+    "build_audit",
+    "build_backend",
+    "build_egress",
+    "build_so_backend",
+    "build_verify_backend",
+    "classify_script_command",
+    "command_hash",
+    "verify_command_hash",
+    "find_role",
+    "map_verdict",
+    "safe_write_audit",
+    "settle",
+    "unavailable_verdict",
+    "verify_backend_enabled",
+]
