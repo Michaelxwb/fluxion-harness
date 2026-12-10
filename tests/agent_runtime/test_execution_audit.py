@@ -750,3 +750,36 @@ def test_mcp_adjudication_disabled_does_not_warn(
             _mcp_request(enabled=False), registry=None, mcp_adapter=None  # type: ignore[arg-type]
         )
     assert "adjudication is inactive" not in caplog.text
+
+
+@pytest.mark.integration
+async def test_adjudication_columns_persist_into_tool_call_audit() -> None:
+    """F-02：审核三列（decision/ref/final_hash）与 diagnostic 真实落库，不是只过内存。"""
+    from datetime import datetime, timezone
+
+    await _writer().record_tool_call(
+        tool_call_id="call-adj-1",
+        tool_name="execute",
+        tool_kind="SKILL",
+        prepared_args_hash="sha256:abc",
+        args_preview_json={"command": "rm -rf /"},
+        status="OK",
+        start_time=datetime.now(timezone.utc),
+        adjudication_decision="block",
+        adjudicator_ref="so:libmuad_adjudicate.so@abc123456789",
+        final_command_hash="sha256:deadbeef",
+        diagnostic_json={"adjudication": {"mode": "ENFORCE", "reason": "danger"}},
+    )
+
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ToolCallAudit).where(
+                ToolCallAudit.tenant_id == TENANT,
+                ToolCallAudit.tool_call_id == "call-adj-1",
+            )
+        )
+        assert row is not None
+        assert row.adjudication_decision == "block"
+        assert row.adjudicator_ref == "so:libmuad_adjudicate.so@abc123456789"
+        assert row.final_command_hash == "sha256:deadbeef"
+        assert row.diagnostic_json["adjudication"]["mode"] == "ENFORCE"

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.runtime import RunInterrupt, RunRecord, RunSubmission
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .async_tools.operations import cancel_operations
 from .event_tail_hub import get_event_tail_hub
 from .finalization.maintenance import write_maintenance_failure
@@ -130,7 +131,18 @@ async def _close_waits(session: AsyncSession, run: RunRecord, seq: int, now: dat
         row.resolution_json = {"reason": "RUN_DEADLINE_EXCEEDED"}
         row.resolved_at = now
         row.update_time = now
-        if row.interrupt_type == "HUMAN_INPUT":
+        if row.interrupt_type == COMMAND_REVIEW_INTERRUPT:
+            # RULE-09：人工审核到期默认拒绝，落明确 outcome，而非仅 CANCELLED 无结论。
+            proposal = row.proposal_json or {}
+            call_id = proposal.get("tool_call_id") if isinstance(proposal, dict) else None
+            row.status = "RESOLVED"
+            row.resolution_json = {
+                "input": "reject",
+                "raw_input": "",
+                "tool_call_id": call_id,
+                "reason": "RUN_DEADLINE_EXCEEDED",
+            }
+        elif row.interrupt_type == "HUMAN_INPUT":
             await append_human_input_resolved(
                 session,
                 run,

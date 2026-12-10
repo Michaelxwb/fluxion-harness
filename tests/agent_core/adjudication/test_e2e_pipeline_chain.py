@@ -479,3 +479,29 @@ def _diagnostic(decision: str):
         on_unavailable="FAIL_CLOSED",
         adjudicator="mcp:mss-judge@11",
     )
+
+
+async def test_e2e_unattended_review_denies_without_human_interrupt() -> None:
+    """F-05：无人值守下 review 收敛为拒绝（COMMAND_BLOCKED），不产生人工挂起。"""
+    ran: list[dict[str, Any]] = []
+    registry = _execute_registry(ran)
+    audit = _RecordingAudit()
+    pipeline, _ = _pipeline(
+        registry,
+        audit=audit,
+        unattended=True,
+        adapter=_ScriptedAdapter(
+            response=json.dumps({"data": {"decision": "review", "reason": "needs human"}})
+        ),
+    )
+
+    prepared = pipeline.prepare(
+        call_id="c-unattended", tool_name="execute", arguments={"command": "rm -rf /"}
+    )
+    result = await pipeline.execute(prepared)
+
+    assert ran == []  # 无人值守：review 不得转人工，直接拦截
+    assert result.status == "POLICY_DENIED"
+    assert result.result.outcome.error_code == COMMAND_BLOCKED
+    assert audit.last.status == "POLICY_DENIED"
+    assert audit.last.error_code == COMMAND_BLOCKED
