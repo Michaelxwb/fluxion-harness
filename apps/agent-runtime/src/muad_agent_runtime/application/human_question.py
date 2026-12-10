@@ -238,7 +238,12 @@ class HumanQuestion:
         )
         reason = str(review.get("reason", ""))
         async with self._factory.begin() as session:
-            run, saved, now = await locked_confirmation_execution(session, self._identity)
+            run, saved, now, cancelled = await locked_confirmation_execution(
+                session, self._identity
+            )
+            if cancelled:
+                # 行锁期间收到取消：`locked_confirmation_execution` 已收尾取消，不再挂起。
+                return
             review_call_id = str(review.get("tool_call_id", ""))
             # 稳定 id：同一 Run 的同一条待审批命令重入挂起时复用；无关联键则退回随机 id。
             interrupt_id, event_id = command_review_ids(run.id, review_call_id)

@@ -762,16 +762,6 @@ class AgentRunnerExecutor:
             delta_window if delta_window is not None else delta_window_from_settings(process_settings())
         )
 
-    async def _safe_record_audit(self, **kwargs: Any) -> None:
-        """审计写失败只告警，不能反过来影响工具执行结果。"""
-        audit = self._audit
-        if audit is None:
-            return
-        try:
-            await audit.record_tool_call(**kwargs)
-        except Exception:
-            logger.warning("tool call audit write failed", exc_info=True)
-
     async def run(self) -> AsyncIterator[ExecutorEvent]:
         queue: asyncio.Queue[ExecutorEvent] = asyncio.Queue()
         cancelled = self._cancel_event
@@ -2009,6 +1999,23 @@ class ToolCallRecorder:
         self._round: dict[str, _RoundCall] = {}
         self._credential_canaries = credential_canaries
         self._previews: dict[str, dict[str, JsonValue]] = {}
+
+    async def _safe_record_audit(self, **kwargs: Any) -> None:
+        """审计写失败只告警，不能反过来影响工具执行结果。
+
+        必须落在 **`ToolCallRecorder`**（本回合缓冲的持有者，也是 `record`/`_flush_audit` 的调用方）
+        上：`record` 用 `self._safe_record_audit(...)` 落审计行，`self._audit` 只在本类 `__init__` 里
+        赋值。曾错放到 `AgentRunnerExecutor`（它没有 `_audit`），使每次落审计都抛
+        `AttributeError`，被 `runner` 吞成 `tool_round_results_failed` warning，导致整轮审计行与
+        产物外置全丢。
+        """
+        audit = self._audit
+        if audit is None:
+            return
+        try:
+            await audit.record_tool_call(**kwargs)
+        except Exception:
+            logger.warning("tool call audit write failed", exc_info=True)
 
     def prepare(self, call: PreparedToolCall) -> None:
         self._previews[call.call_id] = _preview_args(

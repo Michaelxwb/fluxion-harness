@@ -499,6 +499,22 @@ def summary_model_of(policy: Mapping[str, Any] | None) -> ResolvedModel | None:
         return None
 
 
+def adjudication_settings_of(policy: Mapping[str, Any] | None) -> AdjudicationSettings | None:
+    """从**已冻结**的 `policy_json` 还原审核开关（resume 与执行期都走这条）。
+
+    没有这个段（本需求上线前创建的行 / 配置里没开审核）⇒ 返回 None：执行器边界回退
+    `AdjudicationSettings.from_env()`（`_adjudication_policy`）。`parse` 是全函数——段内非法值
+    收敛为最严默认（ENFORCE + FAIL_CLOSED），故这里不吞异常。冻结语义保证改环境变量只影响
+    后续新 Run，在飞 Run 用它自己那份。
+    """
+    if not isinstance(policy, Mapping):
+        return None
+    section = policy.get(ADJUDICATION_POLICY_KEY)
+    if not isinstance(section, Mapping) or not section:
+        return None
+    return AdjudicationSettings.parse(dict(section))
+
+
 def _section(policy: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     value = policy.get(key)
     return value if isinstance(value, Mapping) else {}
@@ -2537,6 +2553,7 @@ class RunService:
             pool=pool,
             members=members,
             summary_members=summary_members,
+            adjudication=adjudication_settings_of(snapshot.policy_json),
         )
         self._start_launch_task(run, stream)
         return RunStart(
@@ -2706,6 +2723,7 @@ class RunService:
             pool=pool_execution_policy_of(snapshot.policy_json),
             members=frozen_model_members_of(snapshot.policy_json),
             summary_members=frozen_summary_members_of(snapshot.policy_json),
+            adjudication=adjudication_settings_of(snapshot.policy_json),
         )
         self._start_launch_task(run, stream)
         # 续跑事务已把 Run 转回 CREATED（`transition_human_resume`）：受理回执直接给这个事实，
@@ -3537,6 +3555,7 @@ class RunService:
         pool: PoolExecutionPolicy | None = None,
         members: Sequence[MemberRef] | None = None,
         summary_members: Sequence[MemberRef] | None = None,
+        adjudication: AdjudicationSettings | None = None,
     ) -> RunExecutor:
         text = run.input_text if current_text is None else current_text
         # `None` ⇒ 取本 Run 全部的入站附件（新建 Run 的常规路径）；续跑显式传**本次新落的**那批，
@@ -3555,7 +3574,6 @@ class RunService:
             if run.execution_epoch > 1 else ActiveSkillContext()
         )
         merged_messages = skill_context.merge(history.messages)
-        frozen_adjudication = (run.policy_json or {}).get(ADJUDICATION_POLICY_KEY)
         return await self._executor_factory(
             ExecutorRequest(
                 agent=agent,
@@ -3590,12 +3608,9 @@ class RunService:
                 runtime_events=port,
                 deadline_at=run.deadline_at,
                 unattended=run.unattended,
-                # 从 Run 快照读回审核开关；无冻结段（旧 Run）时回退 from_env。
-                adjudication=(
-                    AdjudicationSettings.parse(frozen_adjudication)
-                    if frozen_adjudication is not None
-                    else None
-                ),
+                # 审核开关由调用方从本 Run 冻结快照解析后传入；无冻结段（旧 Run）为 None，
+                # 执行器边界回退 from_env（`_adjudication_policy`）。
+                adjudication=adjudication,
                 event_batch_size=async_policy.event_batch_size,
                 parallel_limit=async_policy.parallel_limit,
                 execution_identity=ExecutionIdentity.of(run),
@@ -3666,6 +3681,7 @@ class RunService:
         pool: PoolExecutionPolicy | None = None,
         members: Sequence[MemberRef] | None = None,
         summary_members: Sequence[MemberRef] | None = None,
+        adjudication: AdjudicationSettings | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
         # 租约心跳必须覆盖**领取后的全部准备阶段**（history/凭据/executor 构建），不能只在
         # 执行器循环里：100 用户实测准备阶段可超过 30s lease，Reaper 会把仍在准备的 Run 判成
@@ -3730,6 +3746,7 @@ class RunService:
                         pool=pool,
                         members=members,
                         summary_members=summary_members,
+                        adjudication=adjudication,
                     )
 
             with db_stage("turn:segment"):

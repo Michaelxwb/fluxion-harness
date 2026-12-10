@@ -675,11 +675,11 @@ async def test_safe_record_audit_delegates_to_writer() -> None:
     曾写成 `await self._safe_record_audit(**kwargs)`：RecursionError 被吞、只留 warning，
     导致 `tool_call_audit` 一行都不落库。
     """
-    executor = object.__new__(AgentRunnerExecutor)
+    recorder = object.__new__(ToolCallRecorder)
     writer = _RecordingAuditWriter()
-    executor._audit = writer  # type: ignore[attr-defined]
+    recorder._audit = writer  # type: ignore[attr-defined]
 
-    await executor._safe_record_audit(tool_call_id="call-1", status="OK")
+    await recorder._safe_record_audit(tool_call_id="call-1", status="OK")
 
     assert writer.calls == [{"tool_call_id": "call-1", "status": "OK"}]
 
@@ -694,11 +694,11 @@ async def test_safe_record_audit_swallows_writer_failure(
         async def record_tool_call(self, **kwargs: Any) -> None:
             raise RuntimeError("audit db down")
 
-    executor = object.__new__(AgentRunnerExecutor)
-    executor._audit = _BoomWriter()  # type: ignore[attr-defined]
+    recorder = object.__new__(ToolCallRecorder)
+    recorder._audit = _BoomWriter()  # type: ignore[attr-defined]
 
     with caplog.at_level(logging.WARNING):
-        await executor._safe_record_audit(tool_call_id="call-2")
+        await recorder._safe_record_audit(tool_call_id="call-2")
 
     assert "tool call audit write failed" in caplog.text
 

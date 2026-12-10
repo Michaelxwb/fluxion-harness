@@ -78,11 +78,15 @@ async def test_command_review_deadline_rejects_with_explicit_outcome(runtime_fac
         assert resolved_event.payload_json["tool_call_id"] == call_id
 
         # 8+10：再用普通助手消息呈现，公共 SSE/历史与模型上下文都能看到“超时拒绝”。
+        # 通用到期文案（`write_maintenance_failure`）也是一条 ASSISTANT_MESSAGE（stream_type 为空），
+        # 这里按本需求专有的 `stream_type="message.completed"` 精确锚定“命令审核超时”那条。
         notice = await session.scalar(
             sa.select(CanonicalEvent).where(
                 CanonicalEvent.run_id == run.id,
                 CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+                CanonicalEvent.stream_type == "message.completed",
             )
         )
         assert notice is not None
+        assert "命令审核超时" in notice.payload_json["text"]
         assert "拒绝" in notice.payload_json["text"]

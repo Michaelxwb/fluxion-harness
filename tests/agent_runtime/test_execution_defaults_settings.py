@@ -48,6 +48,7 @@ from muad_agent_runtime.application.memory_tools import RECALL_TOOL, REMEMBER_TO
 from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.application.run_service import (
     RunService,
+    adjudication_settings_of,
     execution_defaults_of,
     snapshot_policy,
 )
@@ -601,3 +602,81 @@ def test_old_policy_without_default_locale_returns_none() -> None:
 
     assert defaults.locale is None
     assert defaults.timezone == "America/New_York"
+
+
+# ---- C-02 Run 侧：审核开关随 Run 冻结，经 `_build_executor` 读到执行器请求 ----
+
+
+async def test_c02_new_run_freezes_adjudication_and_forwards_to_executor(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审核开关随 Run 冻结进 `policy_json`，再由 `_build_executor` 读到 `ExecutorRequest`。
+
+    回归锚点：执行器曾误从 `RunRecord.policy_json`（该属性不存在）取冻结段而整条装配崩。
+    真实 `RunService.start` + 真实 PG；只替身模型调用那一环。
+    """
+    from muad_agent_core.adjudication.settings import (
+        AdjudicationMode,
+        AdjudicationSettings,
+        OnUnavailable,
+    )
+
+    monkeypatch.setenv("MUAD_ADJUDICATION_MODE", "OBSERVE")
+    monkeypatch.setenv("MUAD_ADJUDICATION_ON_UNAVAILABLE", "FAIL_OPEN")
+    monkeypatch.setenv("MUAD_ADJUDICATION_ENABLED", "1")
+
+    capture = _CapturingExecutorFactory()
+    run_id = await _start_run(tenant, fake_resolve, capture, _PgSettingsClient())
+    policy = await _policy_json(run_id)
+
+    expected = AdjudicationSettings.from_env()
+    assert expected.mode is AdjudicationMode.OBSERVE
+    assert expected.on_unavailable is OnUnavailable.FAIL_OPEN
+    assert policy["adjudication"] == {
+        "adjudication_mode": AdjudicationMode.OBSERVE.value,
+        "on_unavailable": OnUnavailable.FAIL_OPEN.value,
+        "enabled": True,
+        "adjudication_backend": expected.backend.value,
+        "adjudication_so_path": expected.so_path,
+    }
+    # 冻结段经真实 `_build_executor` 传到执行器请求（非再读环境变量）。
+    request = capture.requests[0]
+    assert request.adjudication is not None
+    assert request.adjudication.mode is AdjudicationMode.OBSERVE
+    assert request.adjudication.on_unavailable is OnUnavailable.FAIL_OPEN
+
+
+def test_adjudication_settings_of_parses_frozen_section() -> None:
+    """有冻结段：按段解析（含后端形态与 so 路径）。"""
+    from muad_agent_core.adjudication.settings import (
+        AdjudicationBackendKind,
+        AdjudicationMode,
+        OnUnavailable,
+    )
+
+    settings = adjudication_settings_of(
+        {
+            "adjudication": {
+                "adjudication_mode": "OBSERVE",
+                "on_unavailable": "REQUIRE_HUMAN",
+                "enabled": False,
+                "adjudication_backend": "so",
+                "adjudication_so_path": "/opt/libmuad_adjudicate.so",
+            }
+        }
+    )
+    assert settings is not None
+    assert settings.mode is AdjudicationMode.OBSERVE
+    assert settings.on_unavailable is OnUnavailable.REQUIRE_HUMAN
+    assert settings.enabled is False
+    assert settings.backend is AdjudicationBackendKind.SO
+    assert settings.so_path == "/opt/libmuad_adjudicate.so"
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [None, {}, {"adjudication": None}, {"adjudication": {}}],
+)
+def test_adjudication_settings_of_absent_section_returns_none(policy: Any) -> None:
+    """无冻结段（本需求上线前的旧 Run / 未开审核）⇒ None，执行器边界回退 from_env。"""
+    assert adjudication_settings_of(policy) is None
