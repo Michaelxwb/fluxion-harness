@@ -350,6 +350,7 @@ worker 的任务执行（定时任务 `SCHEDULED`、后台/即时任务 `IMMEDIA
 - **两层判定顺序**：先过冻结白名单（不在白名单的工具直接 `TOOL_NOT_ALLOWED`，**绝不触达审核后端**），命中后再走命令审核；
 - **无人值守收敛**：审核策略固定 `unattended=True`，因此 `block` → 拒；`review` → 拒（`COMMAND_BLOCKED`）；`unavailable` → 按 `on_unavailable` 收敛（默认 `FAIL_CLOSED` 拒，`FAIL_OPEN`/`OBSERVE` 仍放行并计"未审核"指标）；
 - **只做结构化日志**：阶段 1 不写任务审计落库、不挂起人工、不记录命令正文，仅 `warning` 日志记录 `tool` / `error_code` / `reason`；
+- **命令审核不挂起，但其他中断可能挂起**：`unattended=True` 只作用于命令审核。`agentic/run.py` 目前仅对 `SCHEDULED` 不注册 `ask_user`，`IMMEDIATE` / `BATCH` 仍可能在“问用户”中断上等待。若产品要求即时/批量也完全无人值守，应把判定从 `frozen.scheduled` 改为 `frozen.unattended`，并为“工具缺失/被拒”补 recovery 映射；当前维持现状；
 - **后端可用性**：`so` / `builtin` 形态直接构造；`mcp` 形态**尚未接线**，此时后端为 `None`、`adjudicator_ref=task:unavailable`，任务按 fail-closed 拒绝（即"开了审核但没接后端"= 全拒，符合无人值守预期）；
 - **开关**：`MUAD_ADJUDICATION_TASKS_ENABLED`（默认关）。未开启 → 行为与接入前完全一致（仅白名单）。
 
