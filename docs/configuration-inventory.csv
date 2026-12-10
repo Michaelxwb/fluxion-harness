@@ -1531,31 +1531,31 @@ apps/console-platform/backend/src/muad_console_platform/spa.py,28,RESERVED_SEGME
 apps/im-connector/src/muad_im_connector/__init__.py,7,SERVICE_NAME,'muad-im-connector',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/probe.py,30,CONNECTED,'CONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/probe.py,31,DISCONNECTED,'DISCONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,78,DEFAULT_BACKOFF_BASE_SEC,1.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,79,DEFAULT_BACKOFF_MAX_SEC,30.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,80,DEFAULT_STREAM_FLUSH_INTERVAL_SEC,0.5,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,82,DEFAULT_LIVENESS_INTERVAL_SEC,1.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,86,MEDIA_REF_TTL_SEC,300.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,88,MEDIA_REF_CAPACITY,256,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,92,RUN_REPLY_TTL_SEC,3600.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,94,RUN_REPLY_CAPACITY,512,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,95,TEXT_MESSAGE_TYPE,'text',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,96,IMAGE_MESSAGE_TYPE,'image',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,97,FILE_MESSAGE_TYPE,'file',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,98,MIXED_MESSAGE_TYPE,'mixed',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,100,MIXED_TEXT_SEPARATOR,'\n',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,102,ACCEPTED_MEDIA_TYPES,"frozenset({IMAGE_MESSAGE_TYPE, FILE_MESSAGE_TYPE})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,104,ACCEPTED_MESSAGE_TYPES,"frozenset({TEXT_MESSAGE_TYPE, MIXED_MESSAGE_TYPE}) | ACCEPTED_MEDIA_TYPES",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,105,_UNSUPPORTED_MESSAGE_TYPES,"{'voice': 'VOICE', 'video': 'VIDEO'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,106,STREAM_HEADER_KEY,'headers',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,107,STREAM_REPLY_ID_KEY,'req_id',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,108,CONNECTED_GAUGE,'wecom_ws_connected',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,109,CONNECTED_GAUGE_HELP,'WeCom bot WebSocket connection state (1=CONNECTED)',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,115,CONNECTING,'CONNECTING',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,116,CONNECTED,'CONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,117,BACKOFF,'BACKOFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,118,DISCONNECTED,'DISCONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,119,STOPPING,'STOPPING',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,80,DEFAULT_BACKOFF_BASE_SEC,1.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,81,DEFAULT_BACKOFF_MAX_SEC,30.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,82,DEFAULT_STREAM_FLUSH_INTERVAL_SEC,0.5,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,84,DEFAULT_LIVENESS_INTERVAL_SEC,1.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,88,MEDIA_REF_TTL_SEC,300.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,90,MEDIA_REF_CAPACITY,256,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,94,RUN_REPLY_TTL_SEC,3600.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,96,RUN_REPLY_CAPACITY,512,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,97,TEXT_MESSAGE_TYPE,'text',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,98,IMAGE_MESSAGE_TYPE,'image',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,99,FILE_MESSAGE_TYPE,'file',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,100,MIXED_MESSAGE_TYPE,'mixed',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,102,MIXED_TEXT_SEPARATOR,'\n',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,104,ACCEPTED_MEDIA_TYPES,"frozenset({IMAGE_MESSAGE_TYPE, FILE_MESSAGE_TYPE})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,106,ACCEPTED_MESSAGE_TYPES,"frozenset({TEXT_MESSAGE_TYPE, MIXED_MESSAGE_TYPE}) | ACCEPTED_MEDIA_TYPES",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,107,_UNSUPPORTED_MESSAGE_TYPES,"{'voice': 'VOICE', 'video': 'VIDEO'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,108,STREAM_HEADER_KEY,'headers',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,109,STREAM_REPLY_ID_KEY,'req_id',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,110,CONNECTED_GAUGE,'wecom_ws_connected',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,111,CONNECTED_GAUGE_HELP,'WeCom bot WebSocket connection state (1=CONNECTED)',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,117,CONNECTING,'CONNECTING',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,118,CONNECTED,'CONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,119,BACKOFF,'BACKOFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,120,DISCONNECTED,'DISCONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,121,STOPPING,'STOPPING',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/wecom/media.py,45,MEDIA_TIMEOUT_SEC,30.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/wecom/media.py,51,ENCRYPTION_OVERHEAD_BYTES,16,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/wecom/media.py,53,_CHUNK_BYTES,64 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1580,7 +1580,7 @@ apps/im-connector/src/muad_im_connector/channels/wecom/sdk_logging.py,16,DEFAULT
 apps/im-connector/src/muad_im_connector/lease.py,24,ACQUIRE_SCRIPT,"""\nlocal lease_key = KEYS[1]\nlocal epoch_key = KEYS[2]\nlocal owner = ARGV[1]\nlocal ttl_ms = tonumber(ARGV[2])\nlocal ttl_sec = tonumber(ARGV[3])\nlocal now_parts = redis.call('TIME')\nlocal now = tonumber(now_parts[1]) + tonumber(now_parts[2]) / 1000000\nlocal current = redis.call('GET', lease_key)\nif current then\n  local decoded = cjson.decode(current)\n  local expires = tonumber(decoded['expires_at']) or 0\n  if expires > now and decoded['owner_id'] ~= owner then\n    return {0, tonumber(decoded['epoch']) or 0, expires}\n  end\nend\nlocal epoch = redis.call('INCR', epoch_key)\nif epoch < 1 then\n  epoch = 1\n  redis.call('SET', epoch_key, epoch)\nend\nlocal record = cjson.encode({owner_id=owner, epoch=epoch, expires_at=now + ttl_sec})\nredis.call('SET', lease_key, record, 'PX', ttl_ms)\nreturn {1, epoch, now + ttl_sec}\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/lease.py,50,RENEW_SCRIPT,"""\nlocal lease_key = KEYS[1]\nlocal owner = ARGV[1]\nlocal epoch = tonumber(ARGV[2])\nlocal ttl_ms = tonumber(ARGV[3])\nlocal ttl_sec = tonumber(ARGV[4])\nlocal current = redis.call('GET', lease_key)\nif not current then\n  return {0, epoch, 0}\nend\nlocal decoded = cjson.decode(current)\nif decoded['owner_id'] ~= owner or tonumber(decoded['epoch']) ~= epoch then\n  return {0, tonumber(decoded['epoch']) or 0, tonumber(decoded['expires_at']) or 0}\nend\nlocal now_parts = redis.call('TIME')\nlocal now = tonumber(now_parts[1]) + tonumber(now_parts[2]) / 1000000\nlocal record = cjson.encode({owner_id=owner, epoch=epoch, expires_at=now + ttl_sec})\nredis.call('SET', lease_key, record, 'PX', ttl_ms)\nreturn {1, epoch, now + ttl_sec}\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/lease.py,71,RELEASE_SCRIPT,"""\nlocal lease_key = KEYS[1]\nlocal owner = ARGV[1]\nlocal epoch = tonumber(ARGV[2])\nlocal current = redis.call('GET', lease_key)\nif not current then\n  return 0\nend\nlocal decoded = cjson.decode(current)\nif decoded['owner_id'] ~= owner or tonumber(decoded['epoch']) ~= epoch then\n  return 0\nend\nredis.call('DEL', lease_key)\nreturn 1\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/main.py,41,SERVICE_NAME,'muad-im-connector',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/main.py,42,SERVICE_NAME,'muad-im-connector',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/metrics.py,10,SERVICE,'muad-im-connector',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/metrics.py,12,LEASE_METRIC,'connector_lease_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/metrics.py,13,LEASE_ACTIVE_METRIC,'connector_bots_owned',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1591,35 +1591,49 @@ apps/im-connector/src/muad_im_connector/metrics.py,17,OUTBOUND_METRIC,'connector
 apps/im-connector/src/muad_im_connector/metrics.py,18,OUTBOUND_DEAD_METRIC,'connector_outbound_dead_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/metrics.py,19,SNAPSHOT_METRIC,'connector_snapshot_refresh_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/metrics.py,37,CATALOG,"((LEASE_METRIC, 'counter', ('outcome',), 'Connector bot lease outcomes'), (LEASE_LOST_METRIC, 'counter', (), 'Connector bot lease losses'), (LEASE_ACTIVE_METRIC, 'gauge', (), 'Bots currently owned by this connector'), (INBOUND_METRIC, 'counter', ('outcome',), 'Connector inbound publish outcomes'), (INBOUND_LOST_METRIC, 'counter', (), 'Inbound messages lost before XADD'), (OUTBOUND_METRIC, 'counter', ('outcome',), 'Connector outbound command outcomes'), (OUTBOUND_DEAD_METRIC, 'counter', (), 'Connector outbound dead letters'), (SNAPSHOT_METRIC, 'counter', ('outcome',), 'Connector bot snapshot refresh outcomes'))",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,55,RESULT_TTL_SEC,600,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,59,FRAME_MIN_INTERVAL_SEC,2.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,62,FRAME_PACING_TOLERANCE_SEC,0.25,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,64,PACING_ENTRIES_SOFT_CAP,1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,65,PACING_STALE_SEC,60.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,66,COMMAND_MARKER_PREFIX,'muad:connector:cmd',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,67,STREAM_MAXLEN,100000,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,68,RESULT_CODE_REPLY_EXPIRED,'REPLY_REF_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,69,RESULT_CODE_REPLY_FAILED,'REPLY_SEND_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,70,RESULT_CODE_LEASE_LOST,'LEASE_LOST',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,71,RESULT_CODE_FENCED,'FENCED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,72,RESULT_CODE_CHANNEL_UNAVAILABLE,'CHANNEL_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,73,RESULT_CODE_EXECUTION_FAILED,'COMMAND_EXECUTION_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,74,RESULT_CODE_EXPIRED,'COMMAND_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,75,RESULT_CODE_BAD_PAYLOAD,'COMMAND_PAYLOAD_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,79,ACCEPTED,'ACCEPTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,80,DELIVERED,'DELIVERED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,81,DEGRADED,'DEGRADED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,82,FAILED,'FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,83,FENCED,'FENCED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,84,EXPIRED,'EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,85,DUPLICATE,'DUPLICATE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/outbound.py,87,RETRY,'RETRY',python-constant,code,状态或错误码，不是时间参数
+apps/im-connector/src/muad_im_connector/outbound.py,59,RESULT_TTL_SEC,600,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,60,HANDOFF_LEAD_SEC,5,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,61,HANDOFF_POLL_SEC,0.5,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,62,HANDOFF_STATE_TIMEOUT_SEC,1.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,63,HANDOFF_BATCH,16,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,67,FRAME_MIN_INTERVAL_SEC,2.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,70,FRAME_PACING_TOLERANCE_SEC,0.25,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,72,PACING_ENTRIES_SOFT_CAP,1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,73,PACING_STALE_SEC,60.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,74,COMMAND_MARKER_PREFIX,'muad:connector:cmd',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,75,STREAM_MAXLEN,100000,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,76,RESULT_CODE_OUTCOME_UNKNOWN,'IM_DELIVERY_OUTCOME_UNKNOWN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,77,RESULT_CODE_REPLY_EXPIRED,'REPLY_REF_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,78,RESULT_CODE_REPLY_FAILED,'REPLY_SEND_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,79,RESULT_CODE_LEASE_LOST,'LEASE_LOST',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,80,RESULT_CODE_FENCED,'FENCED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,81,RESULT_CODE_CHANNEL_UNAVAILABLE,'CHANNEL_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,82,RESULT_CODE_EXECUTION_FAILED,'COMMAND_EXECUTION_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,83,RESULT_CODE_EXPIRED,'COMMAND_EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,84,RESULT_CODE_BAD_PAYLOAD,'COMMAND_PAYLOAD_INVALID',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,88,ACCEPTED,'ACCEPTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,89,DELIVERED,'DELIVERED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,90,UNKNOWN,'UNKNOWN',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/im-connector/src/muad_im_connector/outbound.py,91,DEGRADED,'DEGRADED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,92,FAILED,'FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,93,FENCED,'FENCED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,94,EXPIRED,'EXPIRED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,95,DUPLICATE,'DUPLICATE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/outbound.py,97,RETRY,'RETRY',python-constant,code,状态或错误码，不是时间参数
 apps/im-connector/src/muad_im_connector/platform_settings.py,26,PLATFORM_SETTINGS_CACHE_TTL_SEC,60.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/platform_settings.py,28,REPLY_TARGET_TTL_MARGIN_SEC,300,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/reply_store.py,21,DEFAULT_MESSAGE_TTL_SEC,3600,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/reply_store.py,22,DEFAULT_RUN_TTL_SEC,3600,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/reply_store.py,23,DEFAULT_STREAM_TTL_SEC,3600,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/reply_store.py,25,DEFAULT_DELIVERY_TTL_SEC,604800,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,23,DEFAULT_MESSAGE_TTL_SEC,3600,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,24,DEFAULT_RUN_TTL_SEC,3600,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,25,DEFAULT_STREAM_TTL_SEC,3600,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,27,DEFAULT_DELIVERY_TTL_SEC,604800,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,31,_REMEMBER_MESSAGE,"""\nif redis.call('HEXISTS', KEYS[1], 'stream_started_ms') == 1\n    or redis.call('HEXISTS', KEYS[1], 'finished') == 1\n    or redis.call('HEXISTS', KEYS[1], 'reply_unavailable') == 1 then\n    return 0\nend\nredis.call('HSET', KEYS[1], 'reply_ref', ARGV[1], 'epoch', ARGV[2],\n    'expires_at', ARGV[3], 'ttl_sec', ARGV[4])\nredis.call('EXPIRE', KEYS[1], ARGV[4])\nreturn 1\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,44,_MARK_REPLY_UNAVAILABLE,"""\nredis.call('HSET', KEYS[1], 'reply_unavailable', '1')\nif redis.call('TTL', KEYS[1]) < 0 then\n    redis.call('EXPIRE', KEYS[1], ARGV[1])\nend\nreturn 1\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,54,_START_STREAM_WINDOW,"""\nif redis.call('HGET', KEYS[1], 'reply_ref') ~= ARGV[1]\n    or redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[2]\n    or redis.call('HEXISTS', KEYS[1], 'reply_unavailable') == 1\n    or redis.call('HEXISTS', KEYS[1], 'finished') == 1 then\n    return 0\nend\nlocal t = redis.call('TIME')\nlocal now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)\nlocal expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at') or '0') * 1000\nif expires <= now then return 0 end\nlocal existing = redis.call('HGET', KEYS[1], 'stream_started_ms')\nif existing then\n    local deadline = tonumber(redis.call('HGET', KEYS[1], 'stream_deadline_ms') or '0')\n    if deadline <= now then return 0 end\n    return tonumber(existing)\nend\nlocal deadline = now + tonumber(ARGV[3]) * 1000\nlocal retention = math.max(expires, deadline + tonumber(ARGV[4]) * 1000)\nredis.call('HSET', KEYS[1], 'stream_started_ms', now, 'stream_deadline_ms', deadline,\n    'expires_at', string.format('%.3f', retention / 1000))\nredis.call('PEXPIREAT', KEYS[1], math.floor(retention))\nreturn now\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,79,_ACK_STREAM_WINDOW,"""\nif redis.call('HGET', KEYS[1], 'stream_started_ms') ~= ARGV[1]\n    or redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[2] then return 0 end\nif redis.call('HEXISTS', KEYS[1], 'stream_acknowledged') == 0 then\n    redis.call('HSET', KEYS[1], 'stream_acknowledged', '1')\nend\nif ARGV[3] ~= (redis.call('HGET', KEYS[1], 'displayed_body') or '') then\n    redis.call('HSET', KEYS[1], 'displayed_body', ARGV[3])\nend\nif redis.call('HEXISTS', KEYS[1], 'handoff_binding') == 1\n    and redis.call('HEXISTS', KEYS[1], 'handoff_indexed') == 0 then\n    return tonumber(ARGV[1])\nend\nreturn 0\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,95,_BIND_HANDOFF,"""\nif redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1]\n    or redis.call('HEXISTS', KEYS[1], 'finished') == 1 then\n    return 0\nend\nredis.call('HSETNX', KEYS[1], 'handoff_binding', ARGV[2])\nif redis.call('HEXISTS', KEYS[1], 'stream_acknowledged') == 1\n    and redis.call('HEXISTS', KEYS[1], 'handoff_indexed') == 0 then\n    return tonumber(redis.call('HGET', KEYS[1], 'stream_started_ms'))\nend\nreturn 0\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,108,_SET_HANDOFF_INDEXED,"""\nif redis.call('HGET', KEYS[1], 'stream_started_ms') == ARGV[1] then\n    return redis.call('HSET', KEYS[1], 'handoff_indexed', '1')\nend\nreturn 0\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,115,_RESERVE_HANDOFF,"""\nif redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1]\n    or redis.call('HEXISTS', KEYS[1], 'finished') == 1\n    or redis.call('HEXISTS', KEYS[1], 'handoff_state') == 1\n    or redis.call('HEXISTS', KEYS[1], 'stream_acknowledged') == 0 then\n    return 0\nend\nlocal t = redis.call('TIME')\nlocal now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)\nlocal left = tonumber(redis.call('HGET', KEYS[1], 'stream_deadline_ms') or '0') - now\nif left <= 0 then return 0 end\nredis.call('HSET', KEYS[1], 'handoff_state', 'pending')\nreturn left\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/reply_store.py,130,_SETTLE_HANDOFF,"""\nif redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1]\n    or redis.call('HGET', KEYS[1], 'handoff_state') ~= 'pending' then\n    return 0\nend\nreturn redis.call('HSET', KEYS[1], 'handoff_state', ARGV[2])\n""",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/runtime.py,72,COMMAND_PREFIXES,"('/bind', '/new', '/stop', '/skills', '/memory', '/confirm')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-gateway/src/muad_im_gateway/api/delivery.py,66,DELIVERY_ENDPOINT,'/internal/deliveries',python-constant,code,幂等指纹里的 endpoint 判别键（RULE-api-002）
 apps/im-gateway/src/muad_im_gateway/api/delivery.py,67,DELIVERY_DEDUPE_PREFIX,'muad:delivery:dedupe',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2711,8 +2725,9 @@ packages/contracts/src/muad_contracts/i18n.py,13,SUPPORTED_LOCALES,"('zh-CN', 'e
 packages/contracts/src/muad_contracts/i18n.py,14,DEFAULT_LOCALE,SUPPORTED_LOCALES[0],python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/im.py,46,TEXT,'TEXT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/im.py,47,DELTA,'DELTA',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/im.py,48,TERMINAL,'TERMINAL',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/im.py,49,ARTIFACT,'ARTIFACT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+packages/contracts/src/muad_contracts/im.py,48,BIND_REPLY_WINDOW,'BIND_REPLY_WINDOW',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/im.py,49,TERMINAL,'TERMINAL',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/im.py,50,ARTIFACT,'ARTIFACT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 packages/contracts/src/muad_contracts/learning_admin.py,48,PROPOSED,0,python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 packages/contracts/src/muad_contracts/learning_admin.py,49,TRIAL,0,python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 packages/contracts/src/muad_contracts/learning_admin.py,50,ACTIVE,0,python-constant,code,状态或错误码，不是时间参数

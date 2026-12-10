@@ -1122,6 +1122,9 @@ activity_messages:
     attachment_count_unspecified:
       zh-CN: 附件数量超限，请分批重发；本次未处理。
       en-US: Too many attachments. Please resend in smaller batches; nothing was processed.
+    reply_window_handoff:
+      zh-CN: 企微流式回复即将达到 10 分钟上限，任务将在后台继续执行，完成后会在本会话发送结果，请勿重复发起新对话。如需终止，请发送 /stop
+      en-US: WeCom's streaming reply is nearing its 10-minute limit. The task will continue in the background, and its result will be posted in this chat. Please do not start another conversation for the same task. To stop it, send /stop.
     stopped:
       zh-CN: 当前任务已停止
       en-US: This run has been stopped.

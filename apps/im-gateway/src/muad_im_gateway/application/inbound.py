@@ -48,7 +48,7 @@ from ..channels.base import (
     ReplySessionFactory,
     StreamFinalizer,
 )
-from ..channels.routed import OutboundReplySession
+from ..channels.routed import OutboundReplySession, ReplyWindowSession
 from ..infrastructure.dedupe import DEDUPE_VALUE, DedupeStore, DedupeStoreError, NullDedupeStore
 from .attachment_gate import (
     ATTACHMENT_BATCH_INCOMPLETE,
@@ -1846,6 +1846,14 @@ class InboundPipeline:
                 state.run_id = str(run_id)
                 if state.reply is not None:
                     state.reply.bind_run(state.run_id)
+                if (
+                    state.activity_messages is not None
+                    and isinstance(state.reply, ReplyWindowSession)
+                    and state.reply.has_reply_window
+                ):
+                    await state.reply.register_reply_window(
+                        state.activity_messages.fixed("reply_window_handoff")
+                    )
             return
         if event.type == RUN_COMPLETED_EVENT:
             state.final_text = str((event.data or {}).get("final_text") or "")

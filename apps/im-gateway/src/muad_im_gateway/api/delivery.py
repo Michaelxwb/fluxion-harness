@@ -343,7 +343,7 @@ async def _deliver_via_stream(
         await _release(held, body.delivery_key)
         _count_delivery("failed")
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-    if result is None:
+    if result is None or result.get("status") == "UNKNOWN":
         # 有界等待超时：命令可能稍后仍被 Connector 执行（at-least-once），但这里**不能**报成功。
         logger.warning("delivery_stream_result_timeout delivery_key=%s", body.delivery_key)
         await _release(held, body.delivery_key)

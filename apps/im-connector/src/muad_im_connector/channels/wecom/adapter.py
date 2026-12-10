@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import re
 import ssl
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -44,6 +45,7 @@ from muad_im_gateway.channels.base import (
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
 
+from ..outcomes import SendOutcomeUnknown, SendRejected
 from .media import (
     UPLOAD_CHUNK_CMD,
     UPLOAD_FINISH_CMD,
@@ -684,11 +686,22 @@ def _trust_local_ws_ca(ca_file: str) -> None:
     sdk_ws._SSL_CONTEXT = ssl.create_default_context(cafile=ca_file)
 
 
+def _reply_send_error(error: Exception) -> SendRejected | SendOutcomeUnknown:
+    # A negative acknowledgement from the official SDK has a stable error prefix.
+    match = re.match(r"^Reply ack error: errcode=(\d+)\b", str(error))
+    if match and match[1] != "0":
+        return SendRejected(match[1])
+    return SendOutcomeUnknown("channel acknowledgement unavailable")
+
+
 class WeComAdapter:
     #: 本适配器具备进程内直发能力（装配在哪个进程，由该进程的注册表决定）。
     delivers_locally = True
 
     name = "WECOM"
+    # The upstream window is relative to the first frame, including across refreshes.
+    stream_window_sec = 600
+    stream_preview_bytes = 20_480 - 512  # Leave space for the status and handoff notice.
 
     def __init__(
         self,
@@ -883,12 +896,11 @@ class WeComAdapter:
             raise
         except Exception as exc:
             logger.warning(
-                "wecom_send_active_failed bot_id=%s error=%s: %s",
+                "wecom_send_active_failed bot_id=%s error=%s",
                 route.bot_id,
                 type(exc).__name__,
-                exc,
             )
-            raise ChannelAdapterUnavailable("wecom active send failed") from exc
+            raise _reply_send_error(exc) from exc
 
     def route_key(self, route: DeliveryRouteInput) -> str:
         """企微的交付路由标识：`{bot_id}:{external_user_id}`（可读、不透明）。"""
@@ -950,12 +962,11 @@ class WeComAdapter:
             raise
         except Exception as exc:
             logger.warning(
-                "wecom_reply_stream_failed bot_id=%s error=%s: %s",
+                "wecom_reply_stream_failed bot_id=%s error=%s",
                 route.bot_id,
                 type(exc).__name__,
-                exc,
             )
-            raise ChannelAdapterUnavailable("wecom reply stream failed") from exc
+            raise _reply_send_error(exc) from exc
 
     async def send_status(
         self,
