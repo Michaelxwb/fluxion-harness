@@ -30,7 +30,9 @@ from muad_contracts.im import (
     lease_epoch_key,
     lease_key,
     outbound_stream_key_for,
+    reply_handoff_index_key,
 )
+from muad_im_connector.channels.outcomes import SendOutcomeUnknown, SendRejected
 from muad_im_connector.lease import RedisLeaseManager
 from muad_im_connector.outbound import (
     CommandExecutor,
@@ -255,6 +257,341 @@ class RecordingChannel:
         assert self.artifacts is not None
         self.artifacts.append((artifact, reply_ref))
         return "DELIVERED", None
+
+
+class WindowedRecordingChannel(RecordingChannel):
+    stream_window_sec = 4
+
+
+async def test_windowed_reply_keeps_original_target_past_initial_ttl(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=20.0)
+    store = ReplyStore(redis, message_ttl_sec=1)
+    channel = WindowedRecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id,
+        frame_min_interval_sec=0,
+    )
+    target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": "window-retained"}
+    await store.remember_message(**target, reply_ref="req-original", epoch=lease.epoch)
+    run_id = uuid.uuid4()
+    first = _command(DeliveryKind.DELTA, message_id=target["message_id"], run_id=run_id,
+                     stream_id="window", text="前文")
+    assert (await executor.execute(first)).status is CommandStatus.DELIVERED
+    key = store.message_key(**target)
+    initial = await redis.hgetall(key)
+    assert initial["stream_acknowledged"] == "1"
+
+    await asyncio.sleep(1.1)
+    await store.remember_message(**target, reply_ref="req-redelivery", epoch=lease.epoch)
+    fresh = await store.resolve_message(**target)
+    assert fresh is not None and fresh.reply_ref == "req-original"
+    next_frame = first.model_copy(update={"text": "后文"})
+    assert (await executor.execute(next_frame)).status is CommandStatus.DELIVERED
+    saved = await redis.hgetall(key)
+    assert saved["stream_started_ms"] == initial["stream_started_ms"]
+    assert saved["stream_deadline_ms"] == initial["stream_deadline_ms"]
+    assert saved["expires_at"] == initial["expires_at"]
+    assert channel.streams == [
+        ("req-original", "window", "前文", False),
+        ("req-original", "window", "前文后文", False),
+    ]
+
+
+async def test_windowed_reply_rejects_hard_cutoff_and_uses_original_chat(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=20.0)
+    store = ReplyStore(redis, message_ttl_sec=5)
+    channel = WindowedRecordingChannel()
+    channel.stream_window_sec = 1
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id,
+        frame_min_interval_sec=0,
+    )
+    target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": "window-expired"}
+    await store.remember_message(**target, reply_ref="req-original", epoch=lease.epoch)
+    run_id = uuid.uuid4()
+    frame = _command(DeliveryKind.DELTA, message_id=target["message_id"], run_id=run_id,
+                     stream_id="window", text="begin")
+    assert (await executor.execute(frame)).status is CommandStatus.DELIVERED
+
+    await asyncio.sleep(1.1)
+    expires_at = await redis.hget(store.message_key(**target), "expires_at")
+    assert float(expires_at) > time.time()
+    assert await store.resolve_message(**target) is None
+    assert (await executor.execute(frame)).code == "REPLY_REF_EXPIRED"
+    terminal = _command(DeliveryKind.TERMINAL, message_id=target["message_id"], run_id=run_id,
+                        delivery_key=f"run:{run_id}:terminal", text="done")
+    assert (await executor.execute(terminal)).status is CommandStatus.DEGRADED
+    assert channel.streams == [("req-original", "window", "begin", False)]
+    assert channel.actives == ["done"]
+
+
+async def test_missing_target_stays_closed_if_active_delivery_is_rejected(redis: Redis) -> None:
+    class RejectOnceChannel(WindowedRecordingChannel):
+        reject = True
+
+        async def send_active(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
+            if self.reject:
+                raise SendRejected("active send rejected")
+            await super().send_active(route, message)
+
+    manager, lease = await _lease(redis)
+    store = ReplyStore(redis)
+    channel = RejectOnceChannel()
+    executor = CommandExecutor(adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id)
+    run_id = uuid.uuid4()
+    message_id = "target-missing-on-terminal"
+    target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": message_id}
+    terminal = _command(
+        DeliveryKind.TERMINAL, message_id=message_id, run_id=run_id,
+        delivery_key=f"run:{run_id}:terminal", text="final result",
+    )
+
+    assert (await executor.execute(terminal)).status is CommandStatus.FAILED
+    assert not await store.is_finished(**target)
+    await store.remember_message(**target, reply_ref="late-callback", epoch=lease.epoch)
+    assert await store.resolve_message(**target) is None
+    assert channel.streams == []
+
+    channel.reject = False
+    assert (await executor.execute(terminal)).status is CommandStatus.DEGRADED
+    assert await store.is_finished(**target)
+    assert channel.actives == ["final result"]
+
+
+async def test_windowed_reply_cannot_borrow_another_target_after_takeover(redis: Redis) -> None:
+    manager, old_lease = await _lease(redis, ttl=20.0)
+    store = ReplyStore(redis)
+    message_id = "window-old-epoch"
+    await store.remember_message(
+        tenant_id=TENANT, bot_id=BOT, message_id=message_id,
+        reply_ref="req-before-takeover", epoch=old_lease.epoch,
+    )
+    assert await manager.release(old_lease)
+    replacement = RedisLeaseManager(redis, owner_id="replacement", ttl_sec=20.0)
+    lease = await replacement.acquire(TENANT, BOT)
+    assert lease is not None and lease.epoch > old_lease.epoch
+
+    await store.remember_message(
+        tenant_id=TENANT, bot_id=BOT, message_id="window-other-message",
+        reply_ref="req-other-message", epoch=lease.epoch,
+    )
+    await store.remember_message(
+        tenant_id="different-tenant", bot_id=BOT, message_id=message_id,
+        reply_ref="req-other-tenant", epoch=lease.epoch,
+    )
+    channel = WindowedRecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=replacement, replies=store, owner_id=replacement.owner_id,
+    )
+    result = await executor.execute(_command(DeliveryKind.DELTA, message_id=message_id))
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.streams == []
+    receipt = _command(DeliveryKind.TEXT, message_id=message_id, text="附件批次未处理")
+    assert (await executor.execute(receipt)).status is CommandStatus.DELIVERED
+    assert channel.replies == [("req-before-takeover", "附件批次未处理")]
+    assert channel.actives == []
+
+
+async def test_window_start_is_preserved_before_first_ack(redis: Redis) -> None:
+    _, lease = await _lease(redis)
+    store = ReplyStore(redis)
+    target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": "window-no-ack"}
+    await store.remember_message(**target, reply_ref="req-original", epoch=lease.epoch)
+    options = {"reply_ref": "req-original", "epoch": lease.epoch, "window_sec": 600}
+    first_attempt = await store.start_stream_window(**target, **options)
+    assert first_attempt is not None
+    key = store.message_key(**target)
+    assert await redis.hget(key, "stream_acknowledged") is None
+    assert await store.start_stream_window(**target, **options) == first_attempt
+    await store.acknowledge_stream(**target, started_ms=first_attempt, epoch=lease.epoch)
+    assert await redis.hget(key, "stream_acknowledged") == "1"
+
+
+async def test_handoff_close_preserves_first_terminal_delivery(redis: Redis) -> None:
+    manager, lease = await _lease(redis)
+    store = ReplyStore(redis)
+    channel = WindowedRecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id,
+    )
+    message_id = "handoff-closed"
+    target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": message_id}
+    await store.remember_message(**target, reply_ref="req-original", epoch=lease.epoch)
+    await redis.hset(store.message_key(**target), "handoff_state", "closed")
+    assert not await store.is_finished(**target)
+
+    late = _command(DeliveryKind.DELTA, message_id=message_id, text="late")
+    assert (await executor.execute(late)).status is CommandStatus.ACCEPTED
+    run_id = uuid.uuid4()
+    terminal = _command(DeliveryKind.TERMINAL, message_id=message_id, run_id=run_id,
+                        delivery_key=f"run:{run_id}:terminal", text="done")
+    result = await executor.execute(terminal)
+    assert result.status is CommandStatus.DEGRADED
+    await executor.remember_delivery(terminal, result)
+    replay = terminal.model_copy(update={"command_id": uuid.uuid4()})
+    assert (await executor.execute(replay)).status is CommandStatus.DEGRADED
+    assert channel.streams == []
+    assert channel.actives == ["done"]
+
+
+@pytest.mark.parametrize("ack_unknown", [False, True])
+async def test_windowed_terminal_distinguishes_rejection_from_unknown(
+    redis: Redis, ack_unknown: bool,
+) -> None:
+    class FailedAckChannel(WindowedRecordingChannel):
+        async def send_reply_stream(
+            self, route: DeliveryRouteInput, reply_ref: str, stream_id: str,
+            text: str, *, finish: bool,
+        ) -> None:
+            await super().send_reply_stream(route, reply_ref, stream_id, text, finish=finish)
+            if ack_unknown:
+                raise SendOutcomeUnknown("ack lost")
+            raise SendRejected("846608")
+
+    manager, lease = await _lease(redis)
+    store = ReplyStore(redis)
+    channel = FailedAckChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id,
+    )
+    message_id = f"terminal-failed-{ack_unknown}"
+    await store.remember_message(
+        tenant_id=TENANT, bot_id=BOT, message_id=message_id, reply_ref="req-original", epoch=lease.epoch,
+    )
+    run_id = uuid.uuid4()
+    terminal = _command(DeliveryKind.TERMINAL, message_id=message_id, run_id=run_id,
+                        delivery_key=f"run:{run_id}:terminal", text="done")
+    result = await executor.execute(terminal)
+    assert result.status is (CommandStatus.UNKNOWN if ack_unknown else CommandStatus.DEGRADED)
+    await executor.remember_delivery(terminal, result)
+    replay = terminal.model_copy(
+        update={"command_id": uuid.uuid4(), "delivery_epoch": 1 if ack_unknown else 0},
+    )
+    assert (await executor.execute(replay)).status is result.status
+    assert channel.streams is not None and len(channel.streams) == 1
+    assert channel.actives == ([] if ack_unknown else ["done"])
+
+
+class FixedRunReader:
+    def __init__(self, status: str) -> None:
+        self.status = status
+        self.calls: list[tuple[uuid.UUID, str]] = []
+
+    async def get_run(self, run_id: uuid.UUID, *, tenant_id: str) -> dict[str, str]:
+        self.calls.append((run_id, tenant_id))
+        return {"status": self.status}
+
+
+@pytest.mark.parametrize("run_status", ["RUNNING", "COMPLETED", "WAITING_INPUT"])
+async def test_due_window_notice_uses_original_stream_and_live_run_state(
+    redis: Redis, run_status: str,
+) -> None:
+    manager, lease = await _lease(redis, ttl=20)
+    store = ReplyStore(redis)
+    channel = WindowedRecordingChannel()
+    channel.stream_window_sec = 600
+    reader = FixedRunReader(run_status)
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id, run_reader=reader,
+    )
+    run_id = uuid.uuid4()
+    message_id = f"notice-{run_status}"
+    command_fields = {"message_id": message_id, "run_id": run_id, "stream_id": "original-stream"}
+    redis_key = store.message_key(TENANT, BOT, message_id)
+    index = reply_handoff_index_key(TENANT, BOT)
+    await store.remember_message(
+        tenant_id=TENANT, bot_id=BOT, message_id=message_id, reply_ref="req-original", epoch=lease.epoch,
+    )
+    initial = _command(DeliveryKind.DELTA, text="visible text", **command_fields)
+    assert (await executor.execute(initial)).status is CommandStatus.DELIVERED
+    notice = (
+        "企微流式回复即将达到 10 分钟上限，任务将在后台继续执行，完成后会在本会话发送结果，"
+        "请勿重复发起新对话。如需终止，请发送 /stop"
+    )
+    registration = _command(DeliveryKind.BIND_REPLY_WINDOW, text=notice, **command_fields)
+    assert (await executor.execute(registration)).status is CommandStatus.ACCEPTED
+    origin = int(await redis.hget(redis_key, "stream_started_ms"))
+    assert await redis.zscore(index, message_id) == origin + 595_000
+
+    runner = OutboundRunner(redis, executor=executor, leases=manager)
+    runner.set_bots(((TENANT, BOT),))
+    await runner._dispatch_handoffs()
+    assert reader.calls == []
+    await redis.zadd(index, {message_id: await store.server_time_ms()})
+    await runner._dispatch_handoffs()
+    await runner._dispatch_handoffs()
+    assert reader.calls == [(run_id, TENANT)]
+    if run_status != "RUNNING":
+        assert channel.streams == [("req-original", "original-stream", "visible text", False)]
+        return
+    assert channel.streams == [
+        ("req-original", "original-stream", "visible text", False),
+        ("req-original", "original-stream", f"visible text\n\n{notice}", True),
+    ]
+    assert await store.handoff_state(tenant_id=TENANT, bot_id=BOT, message_id=message_id) == "closed"
+    assert not await store.is_finished(tenant_id=TENANT, bot_id=BOT, message_id=message_id)
+    finish = _command(DeliveryKind.TERMINAL, text="complete", **command_fields)
+    assert (await executor.execute(finish)).status is CommandStatus.DEGRADED
+    assert channel.actives == ["complete"]
+
+
+async def test_notice_bound_before_first_frame_is_scheduled_on_ack(redis: Redis) -> None:
+    manager, lease = await _lease(redis)
+    store = ReplyStore(redis)
+    channel = WindowedRecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id,
+        run_reader=FixedRunReader("RUNNING"),
+    )
+    run_id = uuid.uuid4()
+    message_id = "bind-before-ack"
+    command_fields = {"message_id": message_id, "run_id": run_id, "stream_id": "original-stream"}
+    await store.remember_message(
+        tenant_id=TENANT, bot_id=BOT, message_id=message_id, reply_ref="req-original", epoch=lease.epoch,
+    )
+    await executor.execute(_command(DeliveryKind.BIND_REPLY_WINDOW, text="continue", **command_fields))
+    index = reply_handoff_index_key(TENANT, BOT)
+    assert await redis.zscore(index, message_id) is None
+    await executor.execute(_command(DeliveryKind.DELTA, text="body", **command_fields))
+    assert await redis.zscore(index, message_id) is not None
+
+
+async def test_unknown_handoff_waits_for_hard_expiry_before_sending_result(redis: Redis) -> None:
+    class LostNoticeAckChannel(WindowedRecordingChannel):
+        async def send_reply_stream(
+            self, route: DeliveryRouteInput, reply_ref: str, stream_id: str,
+            text: str, *, finish: bool,
+        ) -> None:
+            await super().send_reply_stream(route, reply_ref, stream_id, text, finish=finish)
+            if finish:
+                raise SendOutcomeUnknown("notice acknowledgement lost")
+
+    manager, lease = await _lease(redis)
+    store = ReplyStore(redis)
+    channel = LostNoticeAckChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id,
+        run_reader=FixedRunReader("RUNNING"),
+    )
+    message_id = "unknown-notice"
+    fields = {"message_id": message_id, "run_id": uuid.uuid4(), "stream_id": "original-stream"}
+    await store.remember_message(
+        tenant_id=TENANT, bot_id=BOT, message_id=message_id, reply_ref="req-original", epoch=lease.epoch,
+    )
+    await executor.execute(_command(DeliveryKind.DELTA, text="body", **fields))
+    await executor.execute(_command(DeliveryKind.BIND_REPLY_WINDOW, text="notice", **fields))
+    await executor.handoff_once(TENANT, BOT, message_id)
+    assert await store.handoff_state(tenant_id=TENANT, bot_id=BOT, message_id=message_id) == "unknown"
+    terminal = _command(
+        DeliveryKind.TERMINAL, text="done", delivery_key=f"run:{fields['run_id']}:terminal", **fields,
+    )
+    assert (await executor.execute(terminal)).status is CommandStatus.RETRY
+    assert channel.actives == []
+
+    deadline = await store.server_time_ms() - 1
+    await redis.hset(store.message_key(TENANT, BOT, message_id), "stream_deadline_ms", deadline)
+    assert (await executor.execute(terminal)).status is CommandStatus.DEGRADED
+    assert channel.actives == ["done"]
 
 
 async def test_text_with_valid_reply_ref_uses_in_session_reply(redis: Redis) -> None:

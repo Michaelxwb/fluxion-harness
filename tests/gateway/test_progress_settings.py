@@ -15,18 +15,24 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
 import httpx
 import pytest
 from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_api.metrics import render_metrics
+from muad_contracts import DeliveryRouteInput
+from muad_contracts.im import DeliveryKind
 from muad_im_gateway.application import inbound
 from muad_im_gateway.application.inbound import InboundPipeline
 from muad_im_gateway.application.platform_settings import resolve_reply_settings
 from muad_im_gateway.application.ports import PlatformSettingsSnapshot
 from muad_im_gateway.application.sse import SseEvent
 from muad_im_gateway.channels.fake import FakeChannelAdapter
+from muad_im_gateway.channels.routed import RoutedChannelAdapter
 from muad_im_gateway.infrastructure.dedupe import NullDedupeStore
 from muad_im_gateway.infrastructure.platform_settings_client import (
     PLATFORM_SETTINGS_PATH,
@@ -227,3 +233,20 @@ async def test_b03_client_uses_internal_contract_and_records_failed_metric() -> 
     assert headers["x-tenant-id"] == "tenant-1"
     assert headers["x-caller-service"] == "gateway"
     assert _gateway_failed_total() == before + 1, "取快照失败必须由调用方记 failed 计数"
+
+
+@pytest.mark.parametrize(("channel", "has_window"), [("WECOM", True), ("WEBCHAT", False), ("MSSWWEB", False)])
+async def test_reply_window_registration_is_scoped_to_the_wecom_route(channel: str, has_window: bool) -> None:
+    sink = AsyncMock()
+    route = DeliveryRouteInput(channel=channel, bot_id="bot-1", external_user_id="user-1")
+    reply = RoutedChannelAdapter(channel, sink=sink).open_reply(route, "message")
+    run_id = str(uuid4())
+    reply.bind_run(run_id)
+    await reply.register_reply_window("window notice")
+    assert reply.has_reply_window is has_window
+    assert sink.enqueue.await_count == int(has_window)
+    if has_window:
+        payload = sink.enqueue.await_args.kwargs
+        assert (payload["kind"], payload["message_id"], payload["run_id"]) == (
+            DeliveryKind.BIND_REPLY_WINDOW, "message", run_id,
+        )

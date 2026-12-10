@@ -22,6 +22,7 @@ from muad_common.redis_client import (
 )
 from muad_im_core import BotSnapshotCache, InboundPublisher, RedisBatchJournal
 from muad_im_gateway.application.inbound_attachments import InboundAttachmentStore
+from muad_im_gateway.application.runtime_client import RuntimeClient
 from muad_im_gateway.channels.base import ArtifactLinkIssuer
 from muad_logging import configure_logging, get_logger
 from redis.exceptions import RedisError as RedisErrorType
@@ -48,6 +49,7 @@ class ConnectorResources:
     platform_settings: ConnectorPlatformSettings
     adapter: ConnectorAdapterPort
     runtime: ConnectorRuntime
+    run_reader: RuntimeClient
 
 
 def _cluster_seeds(settings: SharedSettings) -> list[str]:
@@ -123,8 +125,9 @@ def _build_resources(settings: SharedSettings) -> ConnectorResources:
         lost_after_sec=connector.connector_inbound_lost_after_sec,
         pause_before_xadd_sec=connector.connector_test_pause_before_xadd_sec,
     )
+    run_reader = RuntimeClient(settings.agent_runtime_url, service_token=settings.internal_service_token)
     executor = CommandExecutor(
-        adapter=adapter, leases=leases, replies=replies, owner_id=connector.owner_id
+        adapter=adapter, leases=leases, replies=replies, owner_id=connector.owner_id, run_reader=run_reader,
     )
     outbound = OutboundRunner(
         redis,
@@ -168,6 +171,7 @@ def _build_resources(settings: SharedSettings) -> ConnectorResources:
         platform_settings=platform_settings,
         adapter=adapter,
         runtime=runtime,
+        run_reader=run_reader,
     )
 
 
@@ -178,6 +182,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         await verify_redis_topology(resources.redis, mode=settings.redis_mode)
     except RedisTopologyMismatch:
+        await resources.run_reader.aclose()
         await resources.redis.aclose()
         raise
     except (RedisErrorType, OSError) as exc:
@@ -194,6 +199,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         await resources.runtime.stop()
         await resources.platform_settings.aclose()
+        await resources.run_reader.aclose()
         await resources.console.aclose()  # type: ignore[attr-defined]
         await resources.redis.aclose()
 

@@ -36,7 +36,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -116,12 +116,15 @@ def _error(code: str, status_code: int, data: Any = None) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=body)
 
 
-def _frame(event_type: str, data: dict[str, Any], *, seq: int, run_id: UUID = RUN_ID) -> str:
+def _frame(
+    event_type: str, data: dict[str, Any], *, seq: int, run_id: UUID = RUN_ID,
+    timestamp: str = "2026-10-18T07:00:00Z",
+) -> str:
     """Owner 出站帧：与 Runtime `SseEmitter` 同形的真实 canonical 事件封套。"""
     envelope = {
         "run_id": str(run_id),
         "seq": seq,
-        "timestamp": "2026-10-18T07:00:00Z",
+        "timestamp": timestamp,
         "type": event_type,
         "data": data,
     }
@@ -256,6 +259,7 @@ class _StreamPlan:
     hold_open_sec: float = 0.0
     #: 帧间节拍：真实 Runtime 的增量有界窗口节拍（探针按同一形状下发，不是瞬间灌满）。
     frame_interval_sec: float = 0.0
+    timestamps: dict[int, str] = field(default_factory=dict)
 
 
 class _RuntimeProbe:
@@ -379,7 +383,10 @@ class _RuntimeProbe:
                 if sent and self.plan.frame_interval_sec:
                     await asyncio.sleep(self.plan.frame_interval_sec)
                 sent += 1
-                yield _frame(event_type, payload, seq=seq)
+                if timestamp := self.plan.timestamps.get(seq):
+                    yield _frame(event_type, payload, seq=seq, timestamp=timestamp)
+                else:
+                    yield _frame(event_type, payload, seq=seq)
             deadline = time.monotonic() + self.plan.hold_open_sec
             while time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
@@ -983,6 +990,33 @@ async def test_malformed_progress_frame_is_skipped_and_the_cursor_advances(
     checkpoints = [event for event in events if event["type"] == "checkpoint"]
     assert [(event["type"], event["seq"]) for event in public] == [("run.terminal", 4)]
     assert [event["seq"] for event in checkpoints] == [3], "被跳过的帧必须由 checkpoint 推进游标"
+
+
+async def test_webchat_projects_a_reply_spanning_the_im_window(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+) -> None:
+    runtime_probe.plan = _StreamPlan(
+        frames=[
+            (3, "message.delta", {"delta": "before"}),
+            (4, "message.delta", {"delta": "after"}),
+            (5, "run.completed", {"status": "COMPLETED", "final_text": "beforeafter"}),
+        ],
+        timestamps={4: "2026-10-18T07:11:00Z", 5: "2026-10-18T07:11:03Z"},
+        watermark=5,
+    )
+    async with _gateway_env(stub_console, runtime_probe) as env:
+        async with _chat_client(env) as client:
+            response = await client.get(EVENTS_URL, headers=_chat_headers(), params={"after_seq": 2})
+            assert response.status_code == 200, response.text
+    events = [
+        event for event in _public_events(_parse_sse(response.text))
+        if event["type"] != "checkpoint"
+    ]
+    assert [event["type"] for event in events] == ["message.delta", "message.delta", "run.terminal"]
+    assert [event["data"]["text"] for event in events[:2]] == ["before", "after"]
+    assert events[-1]["data"]["status"] == "COMPLETED"
 
 
 async def test_cancelled_run_surfaces_a_cancelled_terminal_and_closes_the_stream(
