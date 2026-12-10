@@ -1,25 +1,26 @@
 # 审核后端接入指南
 
-> **适用对象**：要把一个"命令审核能力"接入 fluxion 的开发者 / 集成方（MCP 工具、内置函数、so 动态库等任意形态）
-> **更新日期**：2026-12-07
-> **文档修订**：v1.0，以当前代码事实为准。
+> **适用对象**：要把一个"命令审核能力"接入 fluxion 的开发者 / 集成方 / 运维（MCP 工具、内置函数、so 动态库等任意形态）。
+> **更新日期**：2026-12-10
+> **文档修订**：v1.1，以当前代码事实为准。
 
-这份文档只回答一件事：**怎么让一条命令在执行前"过审核"，以及一个新审核后端该怎么接进来、怎么验证**。
+本文回答三件事：命令执行前**怎么过审核**、审核后端**怎么接**、审核配置**怎么在 docker / k8s 落地并验证**。
 
-它面向两类读者：
+阅读路径：
 
-1. 只想接一个现成审核工具（通常是 MCP）——看 §1、§2、§5；
-2. 想自己实现一个非 MCP 的审核后端（内置函数 / so 动态库 / 外部进程）——看 §3、§4、§6。
+- 只想接一个现成 MCP 审核工具：看 §1 → §2 → §6.5 → §6.3 / §6.4；
+- 想自研非 MCP 后端（内置 / so / 外部进程）：看 §3 → §4 → §6 → §7 → §8；
+- 只想部署与排查：直接看 §6（配置全景 + docker / k8s）与 §8（验证）。
 
 ---
 
-## 1. 审核在哪发生、审什么
+## 1. 概览：审核在哪发生、审什么
 
 审核发生在**命令真正执行之前**，由工具执行管线经由 `AdjudicationPolicy` 卡点完成。触发条件是：
 
 - 工具调用 `effect = EXTERNAL`（远程副作用）**且** `retry_safety != READ_ONLY`；
 - 审核官**自身发起的调用**会被自适应排除（不会自己审自己）；
-- 如果没有任何后端/能力声明，则不审核，直接走原策略。
+- 如果没有任何后端 / 能力声明，则不审核，直接走原策略。
 
 判定为"要审核"的命令，会被冻结成一份**送审命令文本**送交后端；后端返回一个裁决。裁决只有四种：
 
@@ -28,7 +29,7 @@
 | `allow` | 放行执行 |
 | `block` | 拒绝执行（原因回给模型） |
 | `review` | 转人工确认（不直接执行） |
-| `unavailable` | 后端不可用/超时/返回值非法；按 `on_unavailable` 策略收敛 |
+| `unavailable` | 后端不可用 / 超时 / 返回值非法；按 `on_unavailable` 策略收敛 |
 
 > 审核工具自己产出的附加信息（分数、命中规则、findings、trace 等）**不进入 fluxion 契约、不透传、不解释**。fluxion 只认上面这四种裁决。需要留痕的附加信息由审核工具自己负责。
 
@@ -58,7 +59,8 @@ class AdjudicationRequest:
 class AdjudicationVerdict:
     decision: str        # allow / block / review / unavailable
     reason: str = ""     # block/review 回给模型的受控可见原因
-    raw_ref: str = ""    # 后端自填的审核方标识，见 §4
+    raw_ref: str = ""    # 后端自填的审核方标识，见 §5
+    source: str = ""     # 可选：裁决来源（rule / llm / unavailable / builtin / mcp / policy），仅供审计展示
 ```
 
 **实现要点**：
@@ -67,16 +69,39 @@ class AdjudicationVerdict:
 - `decision` 必须是上面四种之一；构造 `AdjudicationVerdict` 时非法值会抛 `ValueError`。
 - 后端异常**不要**直接抛到执行层：抛了也会被 policy 兜底成 `unavailable`，但更推荐你自己 try/except 后返回 `unavailable_verdict(ref, reason)`，让原因更明确。
 - `command_text` 必须是最终要执行的同一份字符串——审的文本和跑的文本不一致会被审计层判 fail-closed。
+- `source` 是**可选**字段，后端可上报裁决来源（`rule` / `llm` / `unavailable` 等）；缺省为空，**不参与任何判定**，只落进审计（`diagnostic_json.adjudication.source`），用于排查"这条是规则判的还是模型判的"。
 
 ---
 
-## 3. 怎么接一个新后端（扩展点在哪）
+## 3. 后端形态与单一装配
 
-**插拔扩展点只有一个**：给 `AdjudicationPolicy(backend=...)` 传你的实现对象。
+### 3.1 三种形态，互斥单选
 
-当前装配在 `application/executor.py` 的 `_adjudication_policy` 完成。有两条路径：
+装配由 `AdjudicationSettings.backend`（枚举 `AdjudicationBackendKind`）决定，**恰好装配一种，互斥、不回落**：
 
-### 3.1 走 MCP（当前生产默认）
+| 形态 | 后端实现 | 适用 | 需要的配置 |
+|---|---|---|---|
+| `mcp`（默认） | `McpAdjudicationBackend` | 现成审核工具以 MCP 工具提供 | MCP server 的能力声明（§6.5） |
+| `builtin` | `BuiltinVerifyAdjudicationBackend` | 联调 / 兜底验证 | 无 |
+| `so` | `SoAdjudicationBackend`（ctypes 加载） | 原生动态库 | `SO_PATH` 指向 `.so`（§7） |
+
+### 3.2 装配点与"只走一种"的保证
+
+装配在 `application/executor.py` 的 `_adjudication_policy` 完成，按 `backend` 枚举分支：
+
+- `mcp`：解析 `role=COMMAND_ADJUDICATOR` 的 MCP 服务器；**无适配器 / 无声明 → 不启用审核（仅原策略）**；
+- `builtin`：直接构造进程内后端，不解析 MCP；
+- `so`：直接构造 `SoAdjudicationBackend(so_path)`，不解析 MCP。
+
+"只走一种"是这样保证的：选 `so`/`builtin` 后**根本不进 MCP 分支**；库缺失 / 路径未设 / 调用异常只会让该条命令 `unavailable`，交由 `settle(on_unavailable)` 收敛，**绝不静默回落到其它后端**。
+
+---
+
+## 4. 接入一个新后端（扩展点在哪）
+
+**插拔扩展点只有一个**：给 `AdjudicationPolicy(backend=...)` 传你的实现对象。上层完全不感知来源。
+
+### 4.1 走 MCP
 
 审核能力以 MCP 工具形态提供，通过 catalog 的能力声明发现：
 
@@ -84,32 +109,32 @@ class AdjudicationVerdict:
 - 运行时 `find_role()` 扫描 server 能力，找到就构造 `McpAdjudicationBackend`，按 `request_map` 组装入参、按 `verdict_paths.decision` 取裁决；
 - Console 侧保证**同租户至多一个** `COMMAND_ADJUDICATOR`、每个 server 至多一条该能力。
 
-这是"配置驱动"的接入，不需要改代码。详见 §5 的配置要求。
+这是"配置驱动"的接入，不需要改代码。字段与约束见 §6.5。
 
-### 3.2 非 MCP（内置函数 / so 动态库 / 外部进程）
+### 4.2 非 MCP（内置函数 / so 动态库 / 外部进程）
 
 这些形态**不必走 MCP**：只要你的类实现了 `adjudicate`，`AdjudicationPolicy` 直接 `await backend.adjudicate(request)`，完全不经 catalog / 适配器。
 
-**现状与边界（重要）**：
+**现状与边界**：
 
-- `application/adjudication/backend.py` 里有一个 `build_backend()` 工厂，但目前是**空骨架（`return None`）**，未接线——"未来 core/so"的预留位。
-- 生产装配 `_adjudication_policy` **写死为 MCP**。要接真实的非 MCP 后端，当前需要在该装配点（或把 `build_backend` 真正实现）按配置选择后端。
-- 因此：**接口层已支持任意形态可插拔，生产装配层尚未提供非 MCP 的发现/选择入口**。接入真实非 MCP 后端时，改动点就是"装配点选后端"，上层无需改。
+- 接口层已支持任意形态可插拔；装配层现已内置 `builtin` 与 `so` 两种非 MCP 形态（见 §3）。
+- 要接**新的第三种形态**（如独立外部进程），扩展 `AdjudicationBackendKind` 枚举 + `_adjudication_policy` 的一个分支即可，上层无需改。
+- `application/adjudication/backend.py` 里的 `build_backend()` 工厂仍是**空骨架**，仅为预留位，不是必需路径。
 
-### 3.3 验证专用内置后端（仅验证，默认关闭）
+### 4.3 验证专用内置后端（仅验证，默认关闭）
 
 为验证"换后端上层零改动"，仓库内置了一个**仅用于验证**的进程内后端（`application/adjudication/builtin_backend.py`）：
 
-- 开关：环境变量 `MUAD_ADJUDICATION_VERIFY_BUILTIN`，取 `1/true/yes/on` 视为开启；
-- 默认关闭：未设置时 `build_verify_backend()` 返回 `None`，装配点回落原 MCP 逻辑，**零生产影响**；
-- 开启时：装配点改用内置后端（裁决由保守启发式给出，不依赖网络/MCP），用于联调；
+- 开关：环境变量 `MUAD_ADJUDICATION_VERIFY_BUILTIN`，取 `1/true/yes/on` 视为开启（仅当 `MUAD_ADJUDICATION_BACKEND` 未显式设置时等价 `builtin`）；
+- 默认关闭：未设置时该形态不生效，装配点走默认 `mcp`，**零生产影响**；
+- 开启时：裁决由保守启发式给出，不依赖网络 / MCP，用于联调；
 - 验证完**取消该环境变量即关闭**，无需改代码或改库。
 
-> 它**不代表内建 core/so 审核能力就绪**——后者仍为非范围。它只是"换后端行为一致"的验证载体。
+> 它**不代表内建 core/so 审核能力就绪**——它只是"换后端行为一致"的验证载体。
 
 ---
 
-## 4. 审核方标识（adjudicator_ref）规范
+## 5. 审核方标识（adjudicator_ref）规范
 
 后端填进 `AdjudicationVerdict.raw_ref` 的字符串，用于审计与自适应自审排除，格式约定为 `<后端类型>:<标识>@<版本/hash>`：
 
@@ -117,7 +142,7 @@ class AdjudicationVerdict:
 |---|---|
 | MCP | `mcp:<server>@<rev>` |
 | 内置 core 包 | `core:<pkg>@<ver>` |
-| so 动态库 | `so:<path>@<hash>` |
+| so 动态库 | `so:<basename>@<sha256前12位>` |
 
 要求：
 
@@ -127,30 +152,312 @@ class AdjudicationVerdict:
 
 ---
 
-## 5. 走 MCP 时的配置要求
+## 6. 审核配置总览（部署视角）
 
-一个 MCP server 要被识别为审核官，需在其能力声明里提供：
+### 6.1 配置分四类
 
-- `role`：固定为 `COMMAND_ADJUDICATOR`；
-- `tool`：该 server catalog 里真实存在的工具名（准入期会校验，缺失则 `ADJUDICATOR_TOOL_MISSING` fail-closed）；
+审核相关配置只有下面四类，部署时只需关心第 1、2 类；第 3 类在 Console 配（存库，docker / k8s 通用）；第 4 类不可配：
+
+| 类别 | 载体 | 是否生效 | 部署时改哪里 |
+|---|---|---|---|
+| ① 环境变量（形态 + 降级矩阵 + so 路径） | 进程环境 | **当前唯一生效入口** | docker `.env` / k8s ConfigMap |
+| ② MCP 能力声明 | 数据库（Console 配置） | `backend=mcp` 时生效 | Console UI |
+| ③ Run 级冻结策略 | 请求 `policy_json["adjudication"]` | **代码支持但未接线** | 暂无入口 |
+| ④ 代码内固定 | 源码常量 / 请求属性 | 固定行为 | 不可配 |
+
+> **重要**：`ExecutorRequest.adjudication` 目前恒为 `None`，`_adjudication_policy` 永远走 `AdjudicationSettings.from_env()`。因此**类别①的环境变量是当前唯一能改变审核行为的旋钮**：6 个 `MUAD_ADJUDICATION_*` 决定 fluxion 侧"装哪种后端 + 降级矩阵"，`backend=so` 时另有 `CMDINSPECT_*` 决定内核判定行为（见下）。类别③（按 Run 冻结不同矩阵）要生效需另行接线。
+
+### 6.2 环境变量全表
+
+| 环境变量 | 作用 | 取值（默认加粗） |
+|---|---|---|
+| `MUAD_ADJUDICATION_BACKEND` | 后端形态（互斥单选） | **mcp** / builtin / so |
+| `MUAD_ADJUDICATION_SO_PATH` | `backend=so` 时 `.so` 的**容器内**绝对路径 | 空串（so 形态必设） |
+| `MUAD_ADJUDICATION_MODE` | 审核模式 | **ENFORCE** / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_ON_UNAVAILABLE` | 后端不可用处置 | **FAIL_CLOSED** / REQUIRE_HUMAN / FAIL_OPEN |
+| `MUAD_ADJUDICATION_ENABLED` | 部署级总开关 | **1** / 0 |
+| `MUAD_ADJUDICATION_VERIFY_BUILTIN` | 旧兼容开关（仅当 `BACKEND` 未设时等价 builtin） | `1` |
+
+审核是**进程级**配置：`agent-runtime` 与 `agent-worker` 都执行命令工具，**二者必须设同一组**；只配一个会出现"有的 Run 审核、有的不审核"。`console-platform` 不执行命令，配了也不起作用（无害）。
+
+**`backend=so` 时还有第二组变量**：它们不是 fluxion 读的，而是 **so 库自身**（`cmdinspect-core` 内核）在初始化时读的。两组都要设，缺一不可：
+
+| 环境变量 | 作用 | 取值（默认加粗） |
+|---|---|---|
+| `CMDINSPECT_LLM_URL` | 模型复核端点（chat/completions 完整 URL）；**留空 = 纯规则模式**（规则无结论即 `unavailable`） | 空 |
+| `CMDINSPECT_LLM_KEY` | Bearer Key（自建内网网关可空） | 空 |
+| `CMDINSPECT_LLM_MODEL` | 模型名 | 空 |
+| `CMDINSPECT_LLM_TIMEOUT` | 单次复核总超时（Go duration，如 `40s` / `2m`） | `40s` |
+| `CMDINSPECT_LLM_REASONING_EFFORT` | 推理强度 `low` / `medium` / `high` | 空（按 low） |
+| `CMDINSPECT_LLM_CATALOG` | 操作目录**内联文本**（**推荐**，优先于 `_FILE`），追加进 system 提示词 | 空 |
+| `CMDINSPECT_LLM_SCENE` | 业务场景说明**内联文本**（**推荐**，优先于 `_FILE`） | 空 |
+| `CMDINSPECT_RULES_YAML` | 外部规则**内联 YAML 文本**（优先于 `_DIR`） | 空（用内置） |
+| `CMDINSPECT_LLM_CATALOG_FILE` | 操作意图目录文件（`CATALOG` 为空时生效），**risk-scan 的 prompt 核心** | 空 |
+| `CMDINSPECT_LLM_SCENE_FILE` | 业务场景说明文件（`SCENE` 为空时生效） | 空 |
+| `CMDINSPECT_RULES_DIR` | 外部规则 YAML 目录（`RULES_YAML` 为空时生效） | 空（用内置） |
+| `CMDINSPECT_MAX_SCORE` | 允许放行的最高分档（超过转 block/review） | `2` |
+| `CMDINSPECT_DENIED_OPS` | 操作意图黑名单（逗号分隔，命中即 block） | 空 |
+
+> 通用审核与风险排查的差别，**只在这两段 prompt**（`CATALOG` / `SCENE`，或各自对应的 `_FILE`）：配了就是"风险排查口径"，不配就是通用口径。**不需要两个后端**，改内容即可切换，且**不需要重编 `.so`**。
+>
+> **内联优先**：`CATALOG` / `SCENE` / `RULES_YAML` 直接放文本，优先于 `_FILE` / `_DIR`，且**都不是必填**（不配回落内置规则 / 通用口径）。这样 docker 与 k8s 都**不需要挂任何卷**。多行文本的写法：docker 可直接写在 `.env` 的**双引号**里（`K="a\nb"` 会被 Docker Compose 解码为换行，也可直接跨行书写；v2 实测支持），也可用 compose `environment` 的块标量（`|`）；k8s 直接放 ConfigMap `data` 的块标量。**不要用 JSON 序列化**——so 读取的是原始文本，JSON 的引号与 `\n` 会原样进入提示词。注意 `.env` 里若值含 `$`，Compose 会做变量替换，需写成 `$$`（当前 catalog/scene 无 `$`，不受影响）。
+
+### 6.3 docker 环境配置（`devops/docker`）
+
+> **内网 LLM 域名注意**：容器用 Docker 内嵌 DNS（`127.0.0.11`）转发公网 DNS，**不继承宿主机 `/etc/hosts`**。若 `CMDINSPECT_LLM_URL` 用内网域名（如 `newapi-ai.sangfor.com`），必须给 `agent-runtime` / `agent-worker` 加 `extra_hosts`（或改配可达的内网 `dns`），否则容器内解析失败、so 记为 `unavailable`：
+>
+> ```yaml
+> services:
+>   agent-runtime:
+>     extra_hosts: ["newapi-ai.sangfor.com:10.72.1.94"]
+>   agent-worker:
+>     extra_hosts: ["newapi-ai.sangfor.com:10.72.1.94"]
+> ```
+
+| 配置 | 落在哪 | 做法 |
+|---|---|---|
+| 环境变量（类别①） | 仓库根 `.env` | compose 的 `env_file: ../../.env` 注入容器环境 |
+| MCP 能力声明（类别②） | Console UI（PG） | 在 MCP 编辑页高级设置里填，与部署形态无关 |
+| so 文件 | `/opt/muad/lib/`（`compose.mount.yaml` 把 `/opt/muad` 挂到 `/app`） | 或直接打进镜像 |
+| 审计 | PG | 无需配置（写 `tool_call_audit` 列） |
+
+**完整 `.env` 示例**（`backend=so`，含 so 库自身那组；按需改值）：
+
+```bash
+# ===== fluxion 侧：选后端与降级矩阵 =====
+MUAD_ADJUDICATION_BACKEND=so
+MUAD_ADJUDICATION_SO_PATH=/app/lib/libmuad_adjudicate.so
+MUAD_ADJUDICATION_MODE=ENFORCE
+MUAD_ADJUDICATION_ON_UNAVAILABLE=FAIL_CLOSED
+MUAD_ADJUDICATION_ENABLED=1
+
+# ===== so 库侧（cmdinspect-core 内核读取）=====
+# 模型复核：URL 留空 = 纯规则模式（规则无结论即 unavailable，交由上面的 ON_UNAVAILABLE 收敛）
+CMDINSPECT_LLM_URL=
+CMDINSPECT_LLM_KEY=
+CMDINSPECT_LLM_MODEL=
+CMDINSPECT_LLM_TIMEOUT=40s
+CMDINSPECT_LLM_REASONING_EFFORT=low
+# 风险排查口径的 prompt 文件（容器内路径，建议放 /app/configs 并挂载；留空=通用口径）
+CMDINSPECT_LLM_CATALOG_FILE=
+CMDINSPECT_LLM_SCENE_FILE=
+# 可选：外置规则 / 阈值 / 黑名单
+CMDINSPECT_RULES_DIR=
+CMDINSPECT_MAX_SCORE=2
+CMDINSPECT_DENIED_OPS=
+```
+
+配套操作：
+
+```bash
+# 1) 放 so 到挂载目录（compose.mount.yaml 把宿主 /opt/muad 挂到容器 /app）
+mkdir -p /opt/muad/lib
+cp <编译产物>/libmuad_adjudicate.so /opt/muad/lib/
+chmod 755 /opt/muad/lib/libmuad_adjudicate.so      # 缺执行位会 Permission denied
+
+# 2) 把 .env 改好（上面的内容追加/替换）
+
+# 3) 重启两个执行进程（SO_PATH 与 CMDINSPECT_* 均启动期读取，热重载不会重载 .so）
+cd /opt/muad
+docker compose -f devops/docker/compose.dev.yaml -f devops/docker/compose.mount.yaml \
+  --env-file .env up -d --force-recreate agent-runtime agent-worker
+```
+
+> 若把 catalog/scene 文件放宿主机，需在 compose 里额外挂到容器（如 `/opt/muad/configs:/app/configs`），并让 `CMDINSPECT_LLM_CATALOG_FILE=/app/configs/catalog.md`。文件内容首次调用读取一次，改完需重启。
+
+> 若保持 MCP 形态：`.env` 里**不要**设 `MUAD_ADJUDICATION_BACKEND`（默认 `mcp`），只在 Console 配好类别②即可；降级矩阵仍可用类别①的 `MODE` / `ON_UNAVAILABLE` / `ENABLED` 调整。
+
+### 6.4 k8s 环境配置（`deploy/k8s` 或 helm）
+
+`muad-common` ConfigMap 被各 Deployment 通过 `envFrom.configMapRef` 注入，审核键均**不含凭据**（全部是形态/枚举/路径），因此放 ConfigMap 即可，不必进 Secret：
+
+```bash
+kubectl -n muad patch configmap muad-common --type merge -p '{"data":{
+  "MUAD_ADJUDICATION_BACKEND":"so",
+  "MUAD_ADJUDICATION_SO_PATH":"/app/lib/libmuad_adjudicate.so",
+  "MUAD_ADJUDICATION_MODE":"ENFORCE",
+  "MUAD_ADJUDICATION_ON_UNAVAILABLE":"FAIL_CLOSED",
+  "MUAD_ADJUDICATION_ENABLED":"1",
+  "CMDINSPECT_LLM_URL":"",
+  "CMDINSPECT_LLM_MODEL":"",
+  "CMDINSPECT_LLM_TIMEOUT":"40s",
+  "CMDINSPECT_LLM_CATALOG_FILE":"/app/configs/catalog.md",
+  "CMDINSPECT_LLM_SCENE_FILE":"/app/configs/scene.md",
+  "CMDINSPECT_MAX_SCORE":"2"
+}}'
+kubectl -n muad rollout restart deploy/muad-agent-runtime deploy/muad-agent-worker
+```
+
+| 配置 | 落在哪 | 做法 |
+|---|---|---|
+| 环境变量（类别①） | ConfigMap `muad-common` | 上面的 patch；helm 用 `muad-agent-runtime` / `muad-agent-worker` 的 `service.extraEnv` 列表 |
+| so 库依赖（`CMDINSPECT_*`） | ConfigMap `muad-common` | 与 `MUAD_ADJUDICATION_*` 一并注入，键见上 |
+| prompt / 规则文件（catalog、scene、外部规则） | ConfigMap volume 或镜像内文件 | 内容放 ConfigMap，挂到 runtime/worker 的 `/app/configs`，`CMDINSPECT_LLM_CATALOG_FILE` 等指向它 |
+| MCP 能力声明（类别②） | Console UI（同一 PG） | k8s 与 docker 共用同库，配一次即可 |
+| so 文件 | **推荐打进 runtime/worker 镜像**（`COPY → /app/lib/`） | 或走共享卷，但需给两个 Deployment 都加 `volumeMounts` |
+| 审计 | PG | 无需配置 |
+
+ConfigMap **不适合**承载 `.so`：它是二进制的，且单键有大小限制。so 走镜像最稳；若走共享卷（见下），需给 `muad-agent-runtime` 与 `muad-agent-worker` **两个** Deployment 都挂同一个卷。
+
+**k8s 现有共享卷**（`deploy/k8s/base`）：
+
+| 卷 | 类型 / 访问模式 | 容量 | 挂载点 | 用途 |
+|---|---|---|---|---|
+| `muad-artifacts-rwx` | PVC，**ReadWriteMany** | 100Gi | `/mnt/muad-artifacts` | 跨 Runtime/Worker/Gateway 按 `storage_key` 互读制品 |
+| `muad-workspaces-rwx` | PVC，**ReadWriteMany** | 100Gi | `/mnt/muad-workspaces` | 用户 Skill 执行数据/输出，按 tenant+user+Agent 隔离 |
+| `skill-cache` | emptyDir | — | `/var/cache/muad/skills` | **每 Pod 独立，不共享**（RULE-skill-001 明确禁止改共享） |
+
+要点：两个 RWX PVC 的 `storageClassName` 在清单里是**注释状态**，需按环境填（如 `nfs-rwx` / `muad-nfs-public-provisoner`），否则 PVC 无法绑定；二者语义上是**数据卷**，把 so 塞进去虽可共享，但版本/可执行权限不好管，生产建议仍把 so 打进镜像。
+
+### 6.5 MCP 能力声明（Console 配置，非环境变量）
+
+只有 `backend=mcp`（默认）才需要。声明落在 `control.mcp_server.capabilities`（运行时读冻结快照），在 Console 的 MCP 编辑页"高级设置 → 能力声明"里填写：
+
+```json
+{"role": "COMMAND_ADJUDICATOR",
+ "tool": "<该 server catalog 内的工具名>",
+ "request_map": {"<工具入参字段>": "command|command_id|target"},
+ "verdict_paths": {"decision": "data.decision", "reason": "data.reason"}}
+```
+
+- `role`：固定 `COMMAND_ADJUDICATOR`；
+- `tool`：该 server catalog 里**真实存在**的工具名（准入期校验，缺失则 `ADJUDICATOR_TOOL_MISSING` fail-closed）；
 - `request_map`：把送审信息映射到工具入参，源值只允许 `command` / `command_id` / `target`；
-- `verdict_paths`：`decision` 必填（从工具返回 JSON 里取值/点路径），`reason` 可选。
+- `verdict_paths`：`decision` 必填（从工具返回 JSON 里取点路径，支持一层 `a.b`），`reason` 可选。
 
-约束：同租户**至多一个** `COMMAND_ADJUDICATOR`，每个 server **至多一条**该能力。
+约束：同租户**至多一个** `COMMAND_ADJUDICATOR`，每个 server **至多一条**该能力（Console 后端强制校验）。
+
+> 声明了 `role` 的工具属于"运行时直接调用的能力"，**不会暴露给模型**，防止模型自行发现并调用。
+
+### 6.6 Run 级冻结策略（代码支持，未接线）
+
+`AdjudicationSettings.parse()` 能解析一份 `policy_json["adjudication"]`，键名与环境变量不同：`adjudication_mode`、`on_unavailable`、`enabled`、`adjudication_backend`、`adjudication_so_path`。目前 `parse()` **没有调用方**，`ExecutorRequest.adjudication` 恒为 `None`，属预留能力。需要"按 Run 冻结不同矩阵"时，在 Run 创建处解析并传入 `ExecutorRequest.adjudication` 即可，装配层无需改。
+
+另外两类"看似配置、实则不可配"：
+
+- **触发条件**：`effect=EXTERNAL` 且非 READ_ONLY，由工具定义元数据决定；
+- **无人值守**：`ExecutorRequest.unattended`（默认 `False`），review 会直接拒绝而非挂起；当前全仓无自动置 `True` 的调用点。
 
 ---
 
-## 6. 验证清单
+## 7. so 库接入（ctypes）
 
-### 6.1 一键回归（覆盖全部审核行为）
+### 7.1 C ABI（JSON-in / JSON-out）
+
+```c
+const char* muad_adjudicate(const char* req_json);
+void        muad_free(const char* p);   /* 释放返回串 */
+/* req:  {"command_id","command_text","tool_name","source","effect"}（兼容旧 {"command","max_score"}）
+   返回: {"decision":"allow|block|review|unavailable","reason","score","source","command_id","operations"} */
+```
+
+- 入参 UTF-8 JSON；返回 `malloc` 的 NUL 结尾 UTF-8 串，调用方用 `muad_free` 释放；
+- 模型不可用时内核置 `source=unavailable`，壳映射为 `decision=unavailable`，**绝不让执行层崩**；
+- 路径未配置 / 加载失败 / 调用异常 / 返回非法 → 一律 `unavailable`；
+- 同时导出旧符号 `cmdinspect_adjudicate` / `cmdinspect_free` 作为别名，便于既有调用方迁移；
+- `adjudicator_ref = so:<basename>@<sha256前12位>`。
+
+### 7.2 两种来源
+
+**A. 真实生产后端：`cmdinspect-core`（Go）编译**
+
+生产审核逻辑在独立 Go 仓库 `cmdinspect-core`，由 `cmd/cshared` 壳用 `go build -buildmode=c-shared` 导出上面这套 C ABI。壳只装"机制"，LLM / Catalog / Scenario / 规则全部由 `CMDINSPECT_*` 注入（§6.2），**改内容不重编**：
+
+```bash
+# 在 cmdinspect-core 仓库根；用与运行镜像 glibc 对齐的 golang 镜像编译
+docker run --rm -v "$PWD":/src -w /src \
+  -e PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  golang:1.25 bash -c 'command -v gcc >/dev/null || (apt-get update -qq && apt-get install -y -qq gcc); \
+  /usr/local/go/bin/go build -mod=vendor -buildmode=c-shared -o libmuad_adjudicate.so ./cmd/cshared'
+```
+
+> 注意：`golang` 镜像里不要用 `bash -l`，login shell 会重置 PATH 导致 `go: command not found`；用绝对路径或 `bash -c`。
+
+**B. 仓库内 C 占位参考（仅打通链路）**
+
+`scripts/adjudication-so/` 里的 C 实现只做一组保守危险片段匹配（命中即 `block`，否则 `allow`），**不是生产策略**，用于无 Go 环境时验证 ABI：
+
+| 内容 | 位置 |
+|---|---|
+| C 源码 | `scripts/adjudication-so/muad_adjudicate.c` |
+| 构建 | `scripts/adjudication-so/Makefile`、`build.sh`（用 docker gcc 镜像编译） |
+| ABI 自检 | `scripts/adjudication-so/verify_abi.py` |
+
+编译产物 `*.so` 不入库（`.gitignore` 已忽略），源码入库。
+
+### 7.3 切换步骤
+
+1. 在 `cmdinspect-core` 编译出 `.so`（§7.2 A），校验架构与运行容器一致（当前 `linux/amd64`）；
+2. 放进容器可访问路径：docker 放 `/opt/muad/lib/`（→ 容器 `/app/lib/`），k8s 打进镜像 `/app/lib/`；
+3. 设两组环境变量：`MUAD_ADJUDICATION_BACKEND=so` + `MUAD_ADJUDICATION_SO_PATH=<容器内路径>`，以及 `CMDINSPECT_*`（§6.2 / §6.3 / §6.4）；
+4. 重启 runtime / worker（配置与 so 均启动期读取）；
+5. 按 §8 跑回归 + 人工审核 E2E 验证。
+
+### 7.4 把 so 编进镜像并长期维护
+
+生产镜像应**内置** so，不依赖宿主机挂载。维护分四件事：产物归谁、怎么进镜像、怎么升级回滚、内容与机制怎么分离。
+
+**1) 产物归属：core 仓库产出，fluxion 消费**
+
+- `cmdinspect-core` 负责编译 `libmuad_adjudicate.so`（`-buildmode=c-shared`）并发布产物 + `sha256`；fluxion 镜像只 `COPY` 产物，**不拉 core 源码编译**（解耦、可复现）。
+- 产物按平台（`linux/amd64`，需要时 `arm64`）发布，附 `libmuad_adjudicate.so.sha256` 与版本号（如 `v0.4.2+<commit>`）。
+- 版本可追溯：审计里的 `adjudicator_ref = so:<basename>@<sha256前12位>` 就是运行中 so 的指纹。
+
+**2) 进镜像：多阶段 Dockerfile（二选一）**
+
+```dockerfile
+# 方式 A：CI 里从 core 源码编（镜像构建链需要 Go 工具链）
+FROM golang:1.25 AS sobuild
+WORKDIR /src
+COPY cmdinspect-core/ ./
+RUN command -v gcc >/dev/null || (apt-get update && apt-get install -y gcc) \
+ && CGO_ENABLED=1 go build -mod=vendor -buildmode=c-shared \
+      -o /out/libmuad_adjudicate.so ./cmd/cshared
+
+# 方式 B（推荐）：从制品库下载已发布产物，镜像不依赖 Go 工具链
+# FROM debian:trixie-slim AS soout
+# RUN apt-get update && apt-get install -y curl \
+#  && curl -fsSL "$SO_URL" -o /out/libmuad_adjudicate.so
+
+FROM muad-base/python:3.12
+COPY --from=sobuild /out/libmuad_adjudicate.so /app/lib/libmuad_adjudicate.so
+RUN chmod 755 /app/lib/libmuad_adjudicate.so
+```
+
+- `chmod 755` 必加：无执行位时容器内加载会 `Permission denied`；
+- **glibc 基线**：编译镜像的 glibc 必须 **≤** 运行镜像。当前运行镜像是 Debian trixie（glibc 2.41），`golang:1.25`（bookworm，2.36）编出的 so 可加载；若运行镜像降到更旧 glibc（如 CentOS7 2.17），必须在对应旧环境编译，否则 dlopen 会报 `_dl_debug_initialize ... RT_CONSISTENT` 之类断言失败。
+
+**3) 升级 / 回滚 / 校验**
+
+- 升级：core 发新 so → 更新镜像 tag（或制品 URL + sha256）→ 重建 runtime/worker → 看审计 `adjudicator_ref` 确认新指纹生效；
+- 回滚：镜像 tag 回滚即可（so 随镜像走）；
+- 校验：发布前跑 ABI 冒烟（`allow/block/unavailable` 三态）；镜像构建时校验 `sha256`。
+
+**4) 内容与机制分离（关键）**
+
+so 只编机制；prompt（Catalog/Scene）、外部规则、模型参数都走配置（§6.2）。因此日常调判定口径**不改镜像、不重编 so**，只改配置/文件并重启进程即可。
+
+**5) 短期落地（当前采用）：产物放仓库**
+
+正式接入制品库 / CI 之前，用最简做法：把 `cmdinspect-core` 编译产物放进本仓 `deploy/artifacts/adjudication/`，两个执行镜像直接 `COPY` 到 `/app/lib/`（`build/docker-build/Dockerfile.agent-runtime` 与 `Dockerfile.agent-worker` 已加好）。约定：
+
+- `deploy/artifacts/adjudication/libmuad_adjudicate.so`（及 `.sha256`）由 core 编译后放入，**二进制不入库**（`.gitignore` 已忽略 `deploy/artifacts/adjudication/*.so`）；
+- 镜像构建前必须保证该文件存在，否则 `COPY` 失败——换机器 / CI 需按同目录 `README.md` 的命令重新生成；
+- 升级即替换该文件并重建镜像；回滚即换回旧文件（或回退镜像 tag）。后续再演进到方式 B（制品库）时，Dockerfile 只需把 `COPY` 换成 `RUN curl`。
+
+---
+
+## 8. 验证清单
+
+### 8.1 一键回归（覆盖全部审核行为）
 
 ```bash
 pytest tests/agent_core/adjudication/ -q
 ```
 
-覆盖：契约、降级矩阵（ENFORCE/OBSERVE/OFF × FAIL_CLOSED/REQUIRE_HUMAN/FAIL_OPEN）、触发条件、无人值守拒高危、启发式、MCP 后端解析、审计、review 卡、端到端链路等。
+覆盖：契约、降级矩阵（ENFORCE/OBSERVE/OFF × FAIL_CLOSED/REQUIRE_HUMAN/FAIL_OPEN）、触发条件、无人值守拒高危、启发式、MCP 后端解析、so 后端与配置选择、审计、review 卡、端到端链路等。
 
-### 6.2 验证"换后端上层零改动"（形态无关契约）
+### 8.2 验证"换后端上层零改动"（形态无关契约）
 
 ```bash
 pytest tests/agent_core/adjudication/test_backend_contract.py -v
@@ -158,7 +465,7 @@ pytest tests/agent_core/adjudication/test_backend_contract.py -v
 
 同一套用例（allow/block/review/unavailable/后端异常）驱动**三种形态后端**——进程内函数（模拟内置）、子进程 JSON（模拟 so/外部进程）、MCP——断言最终行为逐项一致。**新后端接入后，把它的实现喂进这套断言即可复用。**
 
-### 6.3 端到端链路
+### 8.3 端到端链路
 
 ```bash
 pytest tests/agent_core/adjudication/test_e2e_pipeline_chain.py -v
@@ -166,7 +473,7 @@ pytest tests/agent_core/adjudication/test_e2e_pipeline_chain.py -v
 
 真实 `ToolExecutionPipeline → policy → 后端 → 审计` 全链路（仅桩掉最外层 MCP 网络）。换后端后复用全部 e2e 用例。
 
-### 6.4 内置验证后端
+### 8.4 内置验证后端
 
 ```bash
 # 默认关闭：应返回 None / 走原 MCP
@@ -176,19 +483,21 @@ pytest tests/agent_core/adjudication/test_builtin_verify_backend.py -v
 export MUAD_ADJUDICATION_VERIFY_BUILTIN=1
 ```
 
-### 6.5 真实 so 后端要额外补的（当前缺口）
+### 8.5 so 后端专项
 
-现有 `SoLikeAdjudicationBackend` 只是 **Python 子进程桩**，不是真 .so。接入真实 so 时需自行定义并验证：
+```bash
+# 配置选择 + so 契约（缺库不回落、非法返回收敛为 unavailable）
+pytest tests/agent_core/adjudication/test_so_backend_and_selection.py -v
 
-- C ABI / 符号名 / 入参出参内存布局 / 序列化格式；
-- 超时、进程崩溃/段错误的恢复（务必返回 `unavailable` 而非让执行层崩）；
-- `adjudicator_ref` 的 `<path>@<hash>` 真实计算。
+# 真实 .so 的 ABI 冒烟（编译后）
+python3 scripts/adjudication-so/verify_abi.py path/to/libmuad_adjudicate.so
+```
 
-原生崩溃/超时路径目前无自动化覆盖，需在接入方一侧补。
+**仍需接入方补的**：原生崩溃 / 段错误 / 超时的隔离与恢复目前无自动化覆盖。ctypes 能兜住 Python 侧异常，但进程内段错误无法完全隔离；生产若对稳定性要求高，建议在外部进程里跑审核逻辑再经 `so`/子进程形态调用，并自行补崩溃恢复用例。
 
 ---
 
-## 7. 多审核接入点（当前不支持，扩展方向留档）
+## 9. 多审核接入点（当前不支持，扩展方向留档）
 
 当前是**单后端、单审核工具**：
 
@@ -202,50 +511,21 @@ export MUAD_ADJUDICATION_VERIFY_BUILTIN=1
 
 ---
 
-## 8. 相关位置速查
+## 10. 相关位置速查
 
 | 内容 | 位置 |
 |---|---|
 | 后端 Protocol / 工厂骨架 | `application/adjudication/backend.py` |
 | 契约（Request/Verdict/Decision） | `application/adjudication/contracts.py` |
 | 策略与卡点、触发判断 | `application/adjudication/policy.py` |
-| 降级矩阵 settle | `application/adjudication/settings.py` |
+| 降级矩阵 settle / 配置枚举 | `application/adjudication/settings.py` |
 | MCP 后端与能力发现 | `application/adjudication/mcp_backend.py` |
 | 保守启发式兜底 | `application/adjudication/heuristics.py` |
 | 验证专用内置后端 | `application/adjudication/builtin_backend.py` |
-| 生产装配点 | `application/executor.py` 的 `_adjudication_policy` |
-| 工具执行管线卡点 | `packages/agent-core/src/muad_agent_core/tools/pipeline.py` |
-| 契约测试（三形态） | `tests/agent_core/adjudication/test_backend_contract.py` |
 | so 库后端（ctypes） | `application/adjudication/so_backend.py` |
-
-## 9. 单一装配（so / builtin / mcp 只装一种）与 so 库接入
-
-装配由 `AdjudicationSettings.backend`（枚举 `AdjudicationBackendKind`）决定；`_adjudication_policy`
-按该枚举**恰好选择一个后端，互斥、不回落**：
-
-- `mcp`（默认）：解析 `role=COMMAND_ADJUDICATOR` 的 MCP 服务器；无适配器/无声明 → 不启用审核（仅原策略）。
-- `builtin`：进程内 `BuiltinVerifyAdjudicationBackend`（验证/兜底）。
-- `so`：`SoAdjudicationBackend`（ctypes 加载 `so_path`）。选择 `so`/`builtin` 时**不再**解析 MCP；
-  库缺失/路径未设/调用异常 → 该命令 `unavailable`，交由 `settle(on_unavailable)` 收敛，
-  **不会静默回落到其它后端**——这就是"只走一种装配"的保证。
-
-配置来源：请求携带的冻结 `AdjudicationSettings`；未携带时用环境变量 `AdjudicationSettings.from_env()`：
-
-| 用途 | 环境变量 | 取值 |
-|---|---|---|
-| 后端形态 | `MUAD_ADJUDICATION_BACKEND` | `mcp`(默认) / `builtin` / `so` |
-| so 库路径 | `MUAD_ADJUDICATION_SO_PATH` | `.so` 绝对路径 |
-| 审核模式 | `MUAD_ADJUDICATION_MODE` | `ENFORCE`(默认) / `OBSERVE` / `OFF` |
-| 不可用处置 | `MUAD_ADJUDICATION_ON_UNAVAILABLE` | `FAIL_CLOSED`(默认) / `REQUIRE_HUMAN` / `FAIL_OPEN` |
-| 总开关 | `MUAD_ADJUDICATION_ENABLED` | `1`(默认) / `0` |
-
-`.so` 的 C ABI（JSON-in/JSON-out）：
-
-```c
-const char* muad_adjudicate(const char* req_json);  /* {"command_id","command_text","tool_name","source","effect"} */
-void        muad_free(const char* p);               /* 可选 */
-/* 返回 {"decision":"allow|block|review|unavailable","reason":"..."} */
-```
-
-`adjudicator_ref = so:<basename>@<sha256前12位>`。切换步骤：把 `.so` 打进镜像/挂载到 `SO_PATH`
-→ 设 `BACKEND=so` + `SO_PATH` → 重启 runtime/worker → 按 §6 清单 + 人工审核 E2E 验证。
+| 生产装配点（单一装配选择） | `application/executor.py` 的 `_adjudication_policy` |
+| 工具执行管线卡点 | `packages/agent-core/src/muad_agent_core/tools/pipeline.py` |
+| 真实 so 源码与 C 壳 | `cmdinspect-core` 仓库（`cmd/cshared`，Go `-buildmode=c-shared`） |
+| so 参考实现（C 占位）/ 自检 | `scripts/adjudication-so/` |
+| 契约测试（三形态） | `tests/agent_core/adjudication/test_backend_contract.py` |
+| so 后端与选择测试 | `tests/agent_core/adjudication/test_so_backend_and_selection.py` |
