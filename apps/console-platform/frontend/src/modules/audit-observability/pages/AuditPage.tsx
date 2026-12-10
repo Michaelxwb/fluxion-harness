@@ -318,7 +318,9 @@ export function AuditPage() {
         ) : null}
         <RemoteTable<AuditListItem> {...auditTable} />
         <AuditDetailPanel detail={detail} handleCloseDetail={handleCloseDetail} />
-        <AuditTraceSideSheet traceId={traceId} onClose={() => setTraceId(null)} />
+        {traceId !== null && (
+          <AuditTraceSideSheet traceId={traceId} onClose={() => setTraceId(null)} />
+        )}
         {egressQuery && (
           <AuditTraceSideSheet
             traceId={null}

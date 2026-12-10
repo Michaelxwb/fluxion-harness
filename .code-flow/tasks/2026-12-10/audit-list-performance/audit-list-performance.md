@@ -74,7 +74,7 @@
   - audit-query PASS exit=0
 ## TASK-002: 按 Trace 选择挂载侧栏并验证请求序列
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: audit-list-performance.frontend.design.md#2. 组件与请求生命周期
 - **Scenarios**: S-01, S-02, S-03, E-01
@@ -102,10 +102,10 @@
 
 ### Checklist
 
-- [ ] 在页面的 Trace 侧栏实例应用 `traceId !== null` 条件。主列表沿用页码、筛选与 `include_filter_options=true`；出网侧栏能以 `traceId=null` 和有效的 `egressQuery` 打开。
-- [ ] 在导航前记录列表端点请求。依次执行首屏加载、打开 A、扣住 A 的响应、关闭 A、打开 B、让 B 先返回，再放行 A。确认 B 的标题和记录仍对应 B。关闭 B 后刷新主列表，以刷新完成作为断言时点。
-- [ ] 核对以上请求恰为主列表、带 A 的明细、带 B 的明细、主列表刷新。两个 Trace 请求都使用第一页与现有侧栏页大小。首屏与两次关闭新增的无范围明细请求均为零。
-- [ ] 在现有出网下钻用例核对 `audit_type=EGRESS` 以及与点击行一致的 `run_id` 或 `task_id`，覆盖双键任务行。按工具类型进入的主列表仍可合法请求 `view=detail`。Trace 请求失败后重试应携带相同 Trace，关闭后保留原主列表页码与筛选。
+- [x] 在页面的 Trace 侧栏实例应用 `traceId !== null` 条件。主列表沿用页码、筛选与 `include_filter_options=true`；出网侧栏能以 `traceId=null` 和有效的 `egressQuery` 打开。
+- [x] 在导航前记录列表端点请求。依次执行首屏加载、打开 A、扣住 A 的响应、关闭 A、打开 B、让 B 先返回，再放行 A。确认 B 的标题和记录仍对应 B。关闭 B 后刷新主列表，以刷新完成作为断言时点。
+- [x] 核对以上请求恰为主列表、带 A 的明细、带 B 的明细、主列表刷新。两个 Trace 请求都使用第一页与现有侧栏页大小。首屏与两次关闭新增的无范围明细请求均为零。
+- [x] 在现有出网下钻用例核对 `audit_type=EGRESS` 以及与点击行一致的 `run_id` 或 `task_id`，覆盖双键任务行。按工具类型进入的主列表仍可合法请求 `view=detail`。Trace 请求失败后重试应携带相同 Trace，关闭后保留原主列表页码与筛选。
 
 ### Spec Delta
 
@@ -116,7 +116,10 @@
 ### Log
 
 - [2026-12-10] 已拆解，待复核。
+- [2026-12-10T12:20:21.905Z] started tests=def4db033cde
 
 ### Verification
 
-- 待执行审计组件回归。真实服务上的首屏耗时、侧栏开关和重试由人工场景记录。
+- 审计域组件回归 8/8 通过，包含真实前端构建、Trace 请求序列、迟到响应、重试、TOOL 深链和 Run/Task 出网下钻。真实服务上的浏览器验收待人工执行。
+- 2026-12-10T12:23:26.130Z PASS commands=1/1 executed=1 deduped=0 elapsed=18215ms tests=def4db033cde head=9f857fedccd7 dirty=1
+  - audit-component PASS exit=0
