@@ -435,6 +435,10 @@ class RunRecord(StandardColumnsMixin, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     agent_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     task_family: Mapped[str | None] = mapped_column(sa.String(64))
+    #: 无人值守 Run（定时/CI/批处理）：命中 review 直接拒绝而非挂起等人（FEAT-06）。
+    unattended: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, server_default=sa.text("false")
+    )
     snapshot_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     status: Mapped[RunStatus] = mapped_column(
         sa.Enum(RunStatus, native_enum=False, create_constraint=True, name="run_status", length=24)

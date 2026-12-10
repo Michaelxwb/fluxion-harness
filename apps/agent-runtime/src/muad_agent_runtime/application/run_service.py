@@ -2314,6 +2314,7 @@ class RunService:
             cancel_requested=False,
             execution_epoch=0,
             channel_json=request.channel.model_dump(mode="json"),
+            unattended=request.unattended,
         )
         self._session.add(run)
         staged_written: list[str] = []
@@ -3672,6 +3673,7 @@ class RunService:
                 checkpoint=progress,
                 runtime_events=port,
                 deadline_at=run.deadline_at,
+                unattended=run.unattended,
                 event_batch_size=async_policy.event_batch_size,
                 parallel_limit=async_policy.parallel_limit,
                 execution_identity=ExecutionIdentity.of(run),

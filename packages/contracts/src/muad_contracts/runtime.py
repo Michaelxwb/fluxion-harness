@@ -61,3 +61,6 @@ class RunRequest(ContractModel):
     conversation_id: UUID | None = None
     channel: ChannelContext
     message: MessageInput
+    #: 无人值守 Run（定时任务/CI/批处理）：命令审核命中 review 时直接拒绝、不挂起等人
+    #: （FEAT-06）。默认 False，交互式调用方无需改动；生产者须显式置 True。
+    unattended: bool = False
