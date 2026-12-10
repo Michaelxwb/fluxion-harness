@@ -142,6 +142,20 @@ async def _close_waits(session: AsyncSession, run: RunRecord, seq: int, now: dat
                 "tool_call_id": call_id,
                 "reason": "RUN_DEADLINE_EXCEEDED",
             }
+            # 与 HUMAN_INPUT/MEMORY 一致发 canonical 解决事件，历史/SSE 可感知“到期拒绝”。
+            await writer.append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                event_type="COMMAND_REVIEW_RESOLVED",
+                payload={
+                    "interrupt_id": str(row.id),
+                    "tool_call_id": call_id,
+                    "outcome": "reject",
+                    "reason": "RUN_DEADLINE_EXCEEDED",
+                },
+                source_event_id=row.id,
+            )
         elif row.interrupt_type == "HUMAN_INPUT":
             await append_human_input_resolved(
                 session,

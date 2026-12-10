@@ -8,7 +8,11 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application import run_deadline
 from muad_agent_runtime.application.adjudication.card import COMMAND_REVIEW_INTERRUPT
-from muad_agent_runtime.infrastructure.models.runtime import RunInterrupt, RunRecord
+from muad_agent_runtime.infrastructure.models.runtime import (
+    CanonicalEvent,
+    RunInterrupt,
+    RunRecord,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tests.async_tool_submissions import seed_submission
@@ -61,3 +65,14 @@ async def test_command_review_deadline_rejects_with_explicit_outcome(runtime_fac
         failed = await session.get(RunRecord, run.id)
         assert failed is not None
         assert failed.status == "FAILED" and failed.error_code == "RUN_DEADLINE_EXCEEDED"
+
+        # O-1：到期拒绝必须落一条 canonical 事件，历史/SSE 才能感知，而不是只有 RUN_FAILED。
+        resolved_event = await session.scalar(
+            sa.select(CanonicalEvent).where(
+                CanonicalEvent.run_id == run.id,
+                CanonicalEvent.event_type == "COMMAND_REVIEW_RESOLVED",
+            )
+        )
+        assert resolved_event is not None
+        assert resolved_event.payload_json["outcome"] == "reject"
+        assert resolved_event.payload_json["tool_call_id"] == call_id

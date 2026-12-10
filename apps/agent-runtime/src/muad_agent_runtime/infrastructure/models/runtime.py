@@ -509,7 +509,7 @@ class CanonicalEvent(StandardColumnsMixin, Base):
                 "is_deleted = false AND event_type IN ("
                 "'USER_MESSAGE','ASSISTANT_MESSAGE','MEMORY_CONFIRMATION_RESOLVED',"
                 "'HUMAN_INPUT_RESOLVED','TOOL_CALL','ASSISTANT_TURN','TOOL_TASK_ACCEPTED',"
-                "'BACKGROUND_RESULT','TOOL_SUBMISSION_FAILED')"
+                "'BACKGROUND_RESULT','TOOL_SUBMISSION_FAILED','COMMAND_REVIEW_RESOLVED')"
             ),
         ),
         sa.Index(

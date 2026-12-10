@@ -40,6 +40,20 @@ def command_review_prompt_event_id(run_id: object, call_id: str) -> UUID:
     return uuid5(_REVIEW_PENDING_NAMESPACE, f"command-review-prompt:{run_id}:{call_id}")
 
 
+def command_review_ids(run_id: object, call_id: str) -> tuple[UUID, UUID]:
+    """返回 (interrupt_id, prompt_event_id)。
+
+    call_id 非空时两者稳定（重入挂起幂等）；为空（异常代理缺关联键）时退回随机 id，
+    避免同一 Run 的多条审核因共用退化键而被 ``session.get`` 跳过、静默丢失。
+    """
+    if not call_id:
+        return uuid4(), uuid4()
+    return (
+        command_review_interrupt_id(run_id, call_id),
+        command_review_prompt_event_id(run_id, call_id),
+    )
+
+
 class HumanQuestion:
     def __init__(
         self,
@@ -225,8 +239,8 @@ class HumanQuestion:
         async with self._factory.begin() as session:
             run, saved, now = await locked_confirmation_execution(session, self._identity)
             review_call_id = str(review.get("tool_call_id", ""))
-            # 稳定 id：同一 Run 的同一条待审批命令重入挂起时复用，避免重复中断/重复提示。
-            interrupt_id = command_review_interrupt_id(run.id, review_call_id)
+            # 稳定 id：同一 Run 的同一条待审批命令重入挂起时复用；无关联键则退回随机 id。
+            interrupt_id, event_id = command_review_ids(run.id, review_call_id)
             # 方案甲：转人工挂起前，为本回合每条被 review 拦下的命令补一条 canonical
             # TOOL_CALL 合成结果（待审批、未执行），让完整回合校验(声明:结果 1:1)通过，
             # 并把"故意未执行"变成可追踪状态。只写 canonical 事件、不写审计行——审计按
@@ -263,7 +277,6 @@ class HumanQuestion:
                 now,
             )
             writer = EventWriter(session)
-            event_id = command_review_prompt_event_id(run.id, review_call_id)
             # 题干就是一条普通助手消息：与普通 ask_user 文本问答同构，历史与 SSE
             # 读同一份 canonical 事实，客户端不需要解析卡片或调用 Run 专有 resume 接口。
             # source_event_id 复用同一稳定键：重入挂起时命中去重，不重复落提示。
