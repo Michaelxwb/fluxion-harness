@@ -92,6 +92,19 @@ class ModelRunSummary(BaseModel):
     duration_ms: int | None
 
 
+class EventAdjudication(BaseModel):
+    """一次命令审核的诊断投影（详情面板展示用；来源/裁决/耗时/审核方/原因）。"""
+
+    decision: str | None = None
+    source: str | None = None
+    reason: str | None = None
+    latency_ms: int | None = None
+    mode: str | None = None
+    on_unavailable: str | None = None
+    adjudicator_ref: str | None = None
+    final_command_hash: str | None = None
+
+
 class RunEventDetail(BaseModel):
     seq: int
     event_type: str
@@ -103,6 +116,7 @@ class RunEventDetail(BaseModel):
     compaction: list[EventCompaction] = Field(default_factory=list)
     model_state: Literal["LINKED", "UNLINKED", "PENDING"] | None = None
     model_summary: ModelRunSummary | None = None
+    adjudication: EventAdjudication | None = None
 
 
 def _redact_quoted_pair(match: re.Match[str]) -> str:
@@ -192,6 +206,26 @@ def add_diagnostic_fields(detail: RunEventDetail, data: dict[str, JsonValue]) ->
             str(item.value) for item in detail.fields if item.key == key
         }:
             detail.fields.append(EventField(key=cast(EventFieldKey, key), value=normalized))
+
+
+def add_adjudication(detail: RunEventDetail, data: dict[str, JsonValue]) -> None:
+    """从工具审计行投影审核诊断（diagnostic.adjudication + 三列），供详情面板展示。"""
+    diagnostic = data.get("diagnostic")
+    inner = diagnostic.get("adjudication") if isinstance(diagnostic, dict) else None
+    inner = inner if isinstance(inner, dict) else {}
+    decision = safe_text(data.get("adjudication_decision")) or safe_text(inner.get("decision"))
+    if decision is None:
+        return
+    detail.adjudication = EventAdjudication(
+        decision=decision,
+        source=safe_text(inner.get("source")),
+        reason=safe_text(inner.get("reason"), 2000),
+        latency_ms=integer(inner.get("latency_ms")),
+        mode=safe_text(inner.get("mode")),
+        on_unavailable=safe_text(inner.get("on_unavailable")),
+        adjudicator_ref=safe_text(data.get("adjudicator_ref")) or safe_text(inner.get("adjudicator")),
+        final_command_hash=safe_text(data.get("final_command_hash")),
+    )
 
 
 def argument_views(value: JsonValue) -> list[EventArgument]:

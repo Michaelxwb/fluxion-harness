@@ -570,3 +570,54 @@ async def test_artifact_join_cannot_expose_unrelated_preview(
     await seed_event(tenant, run, "TOOL_CALL", {"artifact_id": str(artifact_id)})
     detail = await read_detail(client, run)
     assert detail["attachments"] == [] and detail["text"] is None
+
+
+async def test_tool_detail_exposes_adjudication(
+    client: AsyncClient, tenant: TenantContext, run: RunSeed
+) -> None:
+    await seed_event(
+        tenant, run, "TOOL_CALL", {"tool_call_id": "call-adj", "tool_name": "execute", "preview": "ls"}
+    )
+    async with get_session_factory()() as session:
+        session.add(
+            tool_audit(
+                tenant.tenant_id,
+                run,
+                tool_call_id="call-adj",
+                tool_name="execute",
+                adjudication_decision="review",
+                adjudicator_ref="so:libmuad_adjudicate.so@abc123",
+                final_command_hash="sha256:deadbeef",
+                diagnostic_json={
+                    "adjudication": {
+                        "decision": "review",
+                        "source": "llm",
+                        "reason": "意图风险超档，需人工确认",
+                        "latency_ms": 1387,
+                        "mode": "ENFORCE",
+                        "on_unavailable": "REQUIRE_HUMAN",
+                    }
+                },
+            )
+        )
+        await session.commit()
+
+    detail = await read_detail(client, run)
+    adj = detail["adjudication"]
+    assert adj["decision"] == "review" and adj["source"] == "llm"
+    assert adj["latency_ms"] == 1387 and adj["mode"] == "ENFORCE"
+    assert adj["adjudicator_ref"] == "so:libmuad_adjudicate.so@abc123"
+    assert adj["final_command_hash"] == "sha256:deadbeef"
+    assert "人工确认" in adj["reason"]
+    # 审核信息作为独立区块返回，不混入平铺 fields。
+    assert "adjudication_decision" not in {field["key"] for field in detail["fields"]}
+
+
+async def test_tool_detail_without_adjudication_is_null(
+    client: AsyncClient, tenant: TenantContext, run: RunSeed
+) -> None:
+    await seed_event(
+        tenant, run, "TOOL_CALL_STARTED", {"tool_call_id": "call-no-adj", "tool_name": "real-tool"}
+    )
+    detail = await read_detail(client, run)
+    assert detail["adjudication"] is None

@@ -124,7 +124,12 @@ WITH canonical AS (
         SELECT jsonb_build_object(
             'decision', a.adjudication_decision,
             'adjudicator_ref', a.adjudicator_ref,
-            'final_command_hash', a.final_command_hash) AS detail
+            'final_command_hash', a.final_command_hash,
+            'reason', a.diagnostic_json->'adjudication'->>'reason',
+            'latency_ms', CAST(a.diagnostic_json->'adjudication'->>'latency_ms' AS integer),
+            'mode', a.diagnostic_json->'adjudication'->>'mode',
+            'on_unavailable', a.diagnostic_json->'adjudication'->>'on_unavailable',
+            'source', a.diagnostic_json->'adjudication'->>'source') AS detail
           FROM runtime.tool_call_audit a
          WHERE a.tenant_id = e.tenant_id AND a.run_id = e.run_id AND NOT a.is_deleted
            AND a.adjudication_decision IS NOT NULL
