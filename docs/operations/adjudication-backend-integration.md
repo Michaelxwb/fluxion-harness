@@ -2,7 +2,7 @@
 
 > **适用对象**：要把一个"命令审核能力"接入 fluxion 的开发者 / 集成方 / 运维（MCP 工具、内置函数、so 动态库等任意形态）。
 > **更新日期**：2026-12-10
-> **文档修订**：v1.1，以当前代码事实为准。
+> **文档修订**：v1.2，以当前代码事实为准（新增任务通道审核开关 §6.7；审核核心迁至 agent-core 共享包）。
 
 本文回答三件事：命令执行前**怎么过审核**、审核后端**怎么接**、审核配置**怎么在 docker / k8s 落地并验证**。
 
@@ -22,6 +22,8 @@
 - 审核官**自身发起的调用**会被自适应排除（不会自己审自己）；
 - 如果没有任何后端 / 能力声明，则不审核，直接走原策略。
 
+> **任务通道例外**：worker 的定时任务 / 后台（即时）任务默认**只走冻结白名单**、不过命令审核；需显式设 `MUAD_ADJUDICATION_TASKS_ENABLED=1` 才接入审核，且接入后按无人值守全拒（见 §6.7）。
+
 判定为"要审核"的命令，会被冻结成一份**送审命令文本**送交后端；后端返回一个裁决。裁决只有四种：
 
 | 裁决 | 含义 |
@@ -37,14 +39,14 @@
 
 ## 2. 后端的唯一契约
 
-所有后端形态共享一个最小接口（`AdjudicationBackend` Protocol，见 `application/adjudication/backend.py`）：
+所有后端形态共享一个最小接口（`AdjudicationBackend` Protocol，见 `packages/agent-core/src/muad_agent_core/adjudication/backend.py`）：
 
 ```python
 class AdjudicationBackend(Protocol):
     async def adjudicate(self, request: AdjudicationRequest) -> AdjudicationVerdict: ...
 ```
 
-两个冻结 dataclass（`application/adjudication/contracts.py`）：
+两个冻结 dataclass（`packages/agent-core/src/muad_agent_core/adjudication/contracts.py`）：
 
 ```python
 @dataclass(frozen=True)
@@ -87,7 +89,7 @@ class AdjudicationVerdict:
 
 ### 3.2 装配点与"只走一种"的保证
 
-装配在 `application/executor.py` 的 `_adjudication_policy` 完成，按 `backend` 枚举分支：
+装配在 `apps/agent-runtime/src/muad_agent_runtime/application/executor.py` 的 `_adjudication_policy` 完成，按 `backend` 枚举分支：
 
 - `mcp`：解析 `role=COMMAND_ADJUDICATOR` 的 MCP 服务器；**无适配器 / 无声明 → 不启用审核（仅原策略）**；
 - `builtin`：直接构造进程内后端，不解析 MCP；
@@ -119,11 +121,11 @@ class AdjudicationVerdict:
 
 - 接口层已支持任意形态可插拔；装配层现已内置 `builtin` 与 `so` 两种非 MCP 形态（见 §3）。
 - 要接**新的第三种形态**（如独立外部进程），扩展 `AdjudicationBackendKind` 枚举 + `_adjudication_policy` 的一个分支即可，上层无需改。
-- `application/adjudication/backend.py` 里的 `build_backend()` 工厂仍是**空骨架**，仅为预留位，不是必需路径。
+- `packages/agent-core/src/muad_agent_core/adjudication/backend.py` 里的 `build_backend()` 工厂仍是**空骨架**，仅为预留位，不是必需路径。
 
 ### 4.3 验证专用内置后端（仅验证，默认关闭）
 
-为验证"换后端上层零改动"，仓库内置了一个**仅用于验证**的进程内后端（`application/adjudication/builtin_backend.py`）：
+为验证"换后端上层零改动"，仓库内置了一个**仅用于验证**的进程内后端（`packages/agent-core/src/muad_agent_core/adjudication/builtin_backend.py`）：
 
 - 开关：环境变量 `MUAD_ADJUDICATION_VERIFY_BUILTIN`，取 `1/true/yes/on` 视为开启（仅当 `MUAD_ADJUDICATION_BACKEND` 未显式设置时等价 `builtin`）；
 - 默认关闭：未设置时该形态不生效，装配点走默认 `mcp`，**零生产影响**；
@@ -177,8 +179,11 @@ class AdjudicationVerdict:
 | `MUAD_ADJUDICATION_ON_UNAVAILABLE` | 后端不可用处置 | **FAIL_CLOSED** / REQUIRE_HUMAN / FAIL_OPEN |
 | `MUAD_ADJUDICATION_ENABLED` | 部署级总开关 | **1** / 0 |
 | `MUAD_ADJUDICATION_VERIFY_BUILTIN` | 旧兼容开关（仅当 `BACKEND` 未设时等价 builtin） | `1` |
+| `MUAD_ADJUDICATION_TASKS_ENABLED` | **worker 任务通道**审核开关（定时+后台任务），默认关；开启后任务按无人值守全拒，见 §6.7 | 空（关） / `1` |
 
 审核是**进程级**配置：`agent-runtime` 与 `agent-worker` 都执行命令工具，**二者必须设同一组**；只配一个会出现"有的 Run 审核、有的不审核"。`console-platform` 不执行命令，配了也不起作用（无害）。
+
+> `MUAD_ADJUDICATION_TASKS_ENABLED` 是**额外的**任务通道开关：它决定 worker 里的任务执行（定时任务、后台/即时任务）是否也过审核。未开启时任务只走冻结白名单（与接入前一致）；开启后由 `MUAD_ADJUDICATION_BACKEND` / `MODE` / `ON_UNAVAILABLE` 等同一组变量驱动，但**任务一律按无人值守收敛**（见 §6.7）。
 
 **`backend=so` 时还有第二组变量**：它们不是 fluxion 读的，而是 **so 库自身**（`cmdinspect-core` 内核）在初始化时读的。两组都要设，缺一不可：
 
@@ -336,7 +341,19 @@ ConfigMap **不适合**承载 `.so`：它是二进制的，且单键有大小限
 另外两类"看似配置、实则不可配"：
 
 - **触发条件**：`effect=EXTERNAL` 且非 READ_ONLY，由工具定义元数据决定；
-- **无人值守**：`ExecutorRequest.unattended`（默认 `False`），review 会直接拒绝而非挂起；当前全仓无自动置 `True` 的调用点。
+- **无人值守**：由调用方在构造策略时决定。运行时（chat/Run）走 `RunRequest.unattended`（默认 `False`，经 DB 列 `run_record.unattended` 贯通到 `ExecutorRequest`）；worker 任务通道在开启审核时**固定按 `unattended=True`** 构造 `AdjudicationPolicy`（见 §6.7）。`unattended=True` 时 `review` 不再挂起等人，而是直接拒绝（`COMMAND_BLOCKED`）。
+
+### 6.7 任务通道审核（阶段 1：无人值守全拒）
+
+worker 的任务执行（定时任务 `SCHEDULED`、后台/即时任务 `IMMEDIATE`）与 chat/Run 走的是不同入口：它只经过 `AgenticToolRegistry`，此前**只有冻结白名单**，没有命令审核。阶段 1 把审核叠加进这条通道：
+
+- **两层判定顺序**：先过冻结白名单（不在白名单的工具直接 `TOOL_NOT_ALLOWED`，**绝不触达审核后端**），命中后再走命令审核；
+- **无人值守收敛**：审核策略固定 `unattended=True`，因此 `block` → 拒；`review` → 拒（`COMMAND_BLOCKED`）；`unavailable` → 按 `on_unavailable` 收敛（默认 `FAIL_CLOSED` 拒，`FAIL_OPEN`/`OBSERVE` 仍放行并计"未审核"指标）；
+- **只做结构化日志**：阶段 1 不写任务审计落库、不挂起人工、不记录命令正文，仅 `warning` 日志记录 `tool` / `error_code` / `reason`；
+- **后端可用性**：`so` / `builtin` 形态直接构造；`mcp` 形态**尚未接线**，此时后端为 `None`、`adjudicator_ref=task:unavailable`，任务按 fail-closed 拒绝（即"开了审核但没接后端"= 全拒，符合无人值守预期）；
+- **开关**：`MUAD_ADJUDICATION_TASKS_ENABLED`（默认关）。未开启 → 行为与接入前完全一致（仅白名单）。
+
+> 阶段 2（未实现）：任务审计落库到时间线/事件、即时任务人工挂起与批准回写。这些需要新造一套任务侧的挂起/回放语义，不在阶段 1 范围。
 
 ---
 
@@ -495,6 +512,21 @@ python3 scripts/adjudication-so/verify_abi.py path/to/libmuad_adjudicate.so
 
 **仍需接入方补的**：原生崩溃 / 段错误 / 超时的隔离与恢复目前无自动化覆盖。ctypes 能兜住 Python 侧异常，但进程内段错误无法完全隔离；生产若对稳定性要求高，建议在外部进程里跑审核逻辑再经 `so`/子进程形态调用，并自行补崩溃恢复用例。
 
+### 8.6 任务通道专项（阶段 1）
+
+```bash
+# 开关默认值、白名单先于审核、无人值守全拒与放行路径
+pytest tests/agent_core/adjudication/test_task_channel_policy.py -v
+```
+
+端到端验证任务通道（需在 Linux 上跑 worker；本机 Windows 无法加载 `resource`）：
+
+1. 给 `agent-worker` 设 `MUAD_ADJUDICATION_TASKS_ENABLED=1` + `MUAD_ADJUDICATION_BACKEND=so`（或 `builtin`）+ `MUAD_ADJUDICATION_SO_PATH`，重启 worker；
+2. 下发一个会执行高危命令的**定时任务**或**后台/即时任务**（任务页 `task-schedule` 新建，或 webchat 任务中心触发后台任务）；
+3. 期望：任务执行阶段**不挂起等人**，命令被拒（`COMMAND_BLOCKED`），worker 日志出现 `task command adjudication denied tool=... code=... reason=...`；
+4. 期望：无任务审计行、无 `PendingPanel` 待办；
+5. 关闭 `MUAD_ADJUDICATION_TASKS_ENABLED` 重启，同样的任务应恢复"只走白名单"的既有行为。
+
 ---
 
 ## 9. 多审核接入点（当前不支持，扩展方向留档）
@@ -515,16 +547,21 @@ python3 scripts/adjudication-so/verify_abi.py path/to/libmuad_adjudicate.so
 
 | 内容 | 位置 |
 |---|---|
-| 后端 Protocol / 工厂骨架 | `application/adjudication/backend.py` |
-| 契约（Request/Verdict/Decision） | `application/adjudication/contracts.py` |
-| 策略与卡点、触发判断 | `application/adjudication/policy.py` |
-| 降级矩阵 settle / 配置枚举 | `application/adjudication/settings.py` |
-| MCP 后端与能力发现 | `application/adjudication/mcp_backend.py` |
-| 保守启发式兜底 | `application/adjudication/heuristics.py` |
-| 验证专用内置后端 | `application/adjudication/builtin_backend.py` |
-| so 库后端（ctypes） | `application/adjudication/so_backend.py` |
-| 生产装配点（单一装配选择） | `application/executor.py` 的 `_adjudication_policy` |
+> 审核核心已抽成共享包 `packages/agent-core/src/muad_agent_core/adjudication/`，runtime 与 worker 共用；runtime 只保留 `application/adjudication/{card,replay}.py` 与一个导入 facade。
+
+| 后端 Protocol / 工厂骨架 | `packages/agent-core/src/muad_agent_core/adjudication/backend.py` |
+| 契约（Request/Verdict/Decision） | `packages/agent-core/src/muad_agent_core/adjudication/contracts.py` |
+| 策略与卡点、触发判断 | `packages/agent-core/src/muad_agent_core/adjudication/policy.py` |
+| 降级矩阵 settle / 配置枚举 | `packages/agent-core/src/muad_agent_core/adjudication/settings.py` |
+| MCP 后端与能力发现 | `packages/agent-core/src/muad_agent_core/adjudication/mcp_backend.py` |
+| 保守启发式兜底 | `packages/agent-core/src/muad_agent_core/adjudication/heuristics.py` |
+| 验证专用内置后端 | `packages/agent-core/src/muad_agent_core/adjudication/builtin_backend.py` |
+| so 库后端（ctypes） | `packages/agent-core/src/muad_agent_core/adjudication/so_backend.py` |
+| 未审核指标注入点 | `packages/agent-core/src/muad_agent_core/adjudication/metrics.py`（runtime 注入自建指标） |
+| 生产装配点（单一装配选择） | `apps/agent-runtime/src/muad_agent_runtime/application/executor.py` 的 `_adjudication_policy` |
 | 工具执行管线卡点 | `packages/agent-core/src/muad_agent_core/tools/pipeline.py` |
+| 任务通道审核装配 | `apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py`（`AgenticToolRegistry` / `_build_task_adjudication`） |
+| 任务通道专项测试 | `tests/agent_core/adjudication/test_task_channel_policy.py` |
 | 真实 so 源码与 C 壳 | `cmdinspect-core` 仓库（`cmd/cshared`，Go `-buildmode=c-shared`） |
 | so 参考实现（C 占位）/ 自检 | `scripts/adjudication-so/` |
 | 契约测试（三形态） | `tests/agent_core/adjudication/test_backend_contract.py` |
