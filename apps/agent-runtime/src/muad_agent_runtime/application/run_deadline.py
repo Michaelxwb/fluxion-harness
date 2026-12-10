@@ -5,7 +5,7 @@
 """
 
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from muad_contracts import RunStatus
 from muad_logging import get_logger
@@ -155,6 +155,19 @@ async def _close_waits(session: AsyncSession, run: RunRecord, seq: int, now: dat
                     "reason": "RUN_DEADLINE_EXCEEDED",
                 },
                 source_event_id=row.id,
+            )
+            # 再用一条普通助手消息把“超时拒绝”经公共 SSE/历史呈现：外部平台无需识别新事件类型，
+            # 模型上下文也能看到这次拒绝。
+            timeout_event_id = uuid5(row.id, "command-review-timeout-message")
+            await writer.append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                event_type="ASSISTANT_MESSAGE",
+                payload={"text": "命令审核超时，已拒绝执行。如需继续，请重新发起并等待人工确认。"},
+                event_id=timeout_event_id,
+                source_event_id=timeout_event_id,
+                stream_type="message.completed",
             )
         elif row.interrupt_type == "HUMAN_INPUT":
             await append_human_input_resolved(

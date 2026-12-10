@@ -76,3 +76,13 @@ async def test_command_review_deadline_rejects_with_explicit_outcome(runtime_fac
         assert resolved_event is not None
         assert resolved_event.payload_json["outcome"] == "reject"
         assert resolved_event.payload_json["tool_call_id"] == call_id
+
+        # 8+10：再用普通助手消息呈现，公共 SSE/历史与模型上下文都能看到“超时拒绝”。
+        notice = await session.scalar(
+            sa.select(CanonicalEvent).where(
+                CanonicalEvent.run_id == run.id,
+                CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+            )
+        )
+        assert notice is not None
+        assert "拒绝" in notice.payload_json["text"]
