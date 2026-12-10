@@ -284,17 +284,17 @@ graph LR
 | 契约 | 形态 | 说明 |
 |------|------|------|
 | `AdjudicationBackend` | Protocol | `async def adjudicate(req) -> AdjudicationVerdict` |
-| Backend 工厂 | 函数/注册项 | 按配置选实现：`mcp` → `McpAdjudicationBackend`；未来 `core`/`so` |
+| Backend 工厂 | 函数/注册项 | 按配置选实现：`mcp` → `McpAdjudicationBackend`；`so` → `SoAdjudicationBackend`（ctypes 加载 core `.so`）；`builtin` → `BuiltinAdjudicationBackend`（仅验证） |
 
 - `McpAdjudicationBackend`：按 role 解析审核官（`catalog.find_role("COMMAND_ADJUDICATOR")`），用 `request_map` 组装入参、`verdict_paths` 解析响应 → `AdjudicationVerdict`。代码中不出现具体 server key/工具名。
 - **最小接入**：`verdict_paths` 只需配 `decision`（可选再配 `reason`）；审核工具只回一个 `allow/block/review[/unavailable]` 就能接入。解析不到 `decision` → 视为 `unavailable` → 走 `on_unavailable`。
 - **附加信息归审核工具自己管**：分数、命中规则、findings、trace 等一概不进 fluxion 契约、不进 fluxion 审计字段；审核工具要在自己侧记录/呈现就自己负责。fluxion 侧不承接、不透传。
-- 后端类型进入审计 `adjudicator_ref`：`mcp:<server_key>@<revision>`，预留 `core:<pkg>@<ver>` / `so:<path>@<hash>`。
-- **换后端零改动验收（扩展性，FEAT-02/NFR-COMPAT-01）**：不能只"换一种 MCP"，必须验证**形态无关**。提供**两个形态迥异的测试桩** + 真实 MCP 实现，共三种形态跑同一用例集：
-  - `CoreAdjudicationBackend`：进程内函数形态（模拟内建 core 包）；
-  - `SoLikeAdjudicationBackend`：外部进程形态（`subprocess` 调脚本，stdin/stdout JSON 往返，模拟 so/cgo/命令行后端）；
+- 后端类型进入审计 `adjudicator_ref`：`mcp:<server_key>@<revision>`、`so:<basename>@<sha256前12位>`（已实现）、`builtin:<name>`（验证桩）。
+- **换后端零改动验收（扩展性，FEAT-02/NFR-COMPAT-01）**：不能只"换一种 MCP"，必须验证**形态无关**。三种形态跑同一用例集：
+  - `BuiltinAdjudicationBackend`：进程内函数形态（验证桩，配置 `builtin` 启用）；
+  - `SoAdjudicationBackend`：ctypes 加载外部 core `.so` 的生产形态（配置 `so` 启用，C ABI 见 §7）；
   - `McpAdjudicationBackend`（TASK-003）：网络 MCP 形态。
-  契约测试对三形态驱动相同用例（allow/block/review/unavailable + 异常→unavailable），断言 `AdjudicationPolicy` 行为、`AdjudicationVerdict` 字段、审计产出**逐项一致**。**边界**：桩只证明"接口可插拔、形态无关"，真实内建 core/so 审核实现属 PRD 非范围（仅预留接口与 `adjudicator_ref` 的 `core:`/`so:` 形态）。
+  契约测试对三形态驱动相同用例（allow/block/review/unavailable + 异常→unavailable），断言 `AdjudicationPolicy` 行为、`AdjudicationVerdict` 字段、审计产出**逐项一致**。**边界**：判定算法本身在外部 `cmdinspect-core`（独立 Go 仓库），本仓只做 ABI 适配、装配与降级；`builtin` 仅用于验证可插拔性。
 
 #### 以 cmdinspect 为"第一个实现"的取舍（**不以其字段为设计基准**）
 
@@ -478,7 +478,7 @@ sequenceDiagram
 - 重放**必须**使用 checkpoint 里的冻结参数原文与复用的 `final_command_hash`，禁止模型重新生成命令文本（否则违反 D5）。
 - **裁决器工具不向模型暴露（单一审核入口）**：`capabilities` 声明了 `role`（如 `COMMAND_ADJUDICATOR`）的工具属于**运行时审核能力**，`executor` 在构造"注册给模型的 MCP 工具清单"时把这些 role 工具摘除；裁决后端仍用完整 `request.mcp_servers`（`_make_policy`），审核能力不变。效果：模型看不到 inspector 工具、不会自行"预检→`ask_user`→再 `execute`"，命令审批只经运行时对 `execute` 的**那一次 `command_review`**（配合 `execute` 工具描述里的"直接执行、不要用 `ask_user` 预确认"指令）。同服务器的非 role 工具不受影响；若需连 sibling 检测工具也隐藏，把它在 `capabilities` 里也声明为 role，无需改代码。
 - **送审路由归策略层（skill 路由预留）**：某条工具/skill 是否送审，由 `AdjudicationPolicy` 依工具 `effect`/风险标记决定（高危 skill→`review`，未标记→`allow`）。这与"模型能否看到裁决工具"是两件事，互不影响；后续"高危 skill 强制审核"只需在策略层按 skill 风险标记路由，无需改动模型工具暴露。
-- **中期方向（库版 backend）**：`AdjudicationBackend` 已是 Protocol，policy 与之解耦；可新增进程内 `BuiltinAdjudicationBackend`（直接 import 审核逻辑）并用配置在 MCP / 库版之间切换。库版从结构上根除"模型误调审核器"问题，也不引入外部 MCP 的网络跳数；代价是审核逻辑与 runtime 发版耦合。
+- **已落地（库版 backend）**：`AdjudicationBackend` 是 Protocol，policy 与之解耦；已实现 `SoAdjudicationBackend`（ctypes 加载 core `.so`）与验证用 `BuiltinAdjudicationBackend`，用配置在 `mcp` / `so` / `builtin` 间切换。库版从结构上根除"模型误调审核器"问题，也不引入外部 MCP 的网络跳数；代价是审核逻辑与 runtime 发版耦合（`.so` 随镜像发布，升级/回滚以 `adjudicator_ref` 的哈希确认）。
 - **配置面（Console UI）**：MCP 的 `capabilities` 声明输入框归入「高级设置」；其提示文案说明"声明了 `role` 的工具属运行时直接调用、不暴露给模型，以防模型自行发现并调用一次"，让配置者理解 role 工具为何对模型不可见。
 - 超时（D6）：挂起沿用 `RunInterrupt.expires_at`（= Run deadline），到时按 deny 处理并计入 Run deadline。
 

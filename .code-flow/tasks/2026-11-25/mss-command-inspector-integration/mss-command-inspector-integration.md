@@ -233,7 +233,7 @@
   - mcp_allow_fix PASS exit=0
 ## TASK-005: review 重放机制：PENDING_REVIEW 与批准冻结重放
 
-- **Status**: in_progress
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: mss-command-inspector-integration.backend.design.md#3.2.4, #3.5.3
 - **Scenarios**: S-02, E-04, B-02
@@ -282,13 +282,17 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
   - call_outcome PASS exit=0
   - replay PASS exit=0
   - restart PASS exit=0
+- 2026-12-10T08:42:16.886Z PASS commands=3/3 executed=3 deduped=0 elapsed=75799ms tests=9a82bf4b25b8 head=cb91468fb9ac dirty=1
+  - call_outcome PASS exit=0
+  - replay PASS exit=0
+  - restart PASS exit=0
 ## TASK-006: review 人工确认：COMMAND_REVIEW 中断与双通道
 
 > **⚠️ 接线缺失返工（2026-12-08）**：端到端验证发现 COMMAND_REVIEW 的"答复受理→批准登记→重放"链路未接线——`_persist_human_resume` 只认 `HUMAN_INPUT`（对 COMMAND_REVIEW 抛 `HUMAN_INPUT_CLOSED`），`resolve_generic_interrupts` 的 COMMAND_REVIEW 分支与 `approved_call_ids`/`policy.approved_reviews` 均已定义但无调用点（死代码）。原 checklist 勾 `[x]` 仅靠 `test_command_review_card.py` 单元测试，未覆盖端到端链路。现状回退 in_progress，补接线 + 超时处理 + 链路测试。
 
 > **⚠️ 呈现形态变更（2026-12-08）**：`ask_user` 已改为普通文本问题（提交 `b02e7dff`），`ConfirmationCard`/`WebchatConfirmation` 结构化确认卡形态**已废弃**、前端卡片组件已移除。review 待确认的**目标形态**为"待确认文本提示 + 用户文本回复批准/拒绝"（见 design §3.4.3、PRD FEAT-04）。下方任务描述与原 checklist 保留 2026-12-01 的卡片实现记录。**对齐已完成（2026-12-08）**：`human_question._suspend_command_review` 已改为发一条 `ASSISTANT_MESSAGE` 文本提示（`card.py` 的 `command_review_prompt`），不再产 `confirmation`/`INTERRUPT_REQUIRED` 卡片载荷；`run_resume` 侧仍用 `normalize_decision` 收敛 approve/reject。
 
-- **Status**: in_progress
+- **Status**: in-progress
 - **Depends**: TASK-005
 - **Source**: mss-command-inspector-integration.backend.design.md#3.4.3
 - **Scenarios**: S-02, S-02b, B-02, E-03
@@ -316,10 +320,13 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [x] COMMAND_REVIEW 中断 + WebchatConfirmation（命令原文+reason+approve/reject）
-- [x] WebChat 与 MSSWWEB 双通道同构渲染、可批准
-- [x] 多 review 串行逐张、非法 input 视为拒绝
+- [x] COMMAND_REVIEW 中断与"文本提示 + 文本回复"双通道（2026-12-08 由卡片改为文本）
+- [x] 用户答复受理接线：`_persist_human_resume` 调 `resolve_generic_interrupts`（`run_service.py`）
+- [x] 裁决回填与重放：`_synthesize_review_outcomes` 合成 `approved/rejected`，policy 消费并跳过/拦截（`execution_checkpoint.py` / `executor.py`）
+- [x] 多 review 串行逐张、非法 input 视为拒绝（`normalize_decision`）
 - [x] 超时按 Run deadline deny
+- [ ] 端到端链路测试在 Linux acceptance 实跑（新增 `tests/agent_runtime/test_command_review_resume_replay.py`；Windows 依赖 `resource` 无法收集）
+- [ ] 人工验收 S-02b / E-03（批准后原样重放、拒绝强制拦截）在真实构建产物上执行
 
 ### Spec Delta
 
@@ -329,6 +336,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Log
 - [2026-12-01] created (draft)
+- [2026-12-10] 复核 2026-12-08 返工：接线已存在且可追溯（`run_service.py` 调 `resolve_generic_interrupts` → `run_resume.py` COMMAND_REVIEW 写 `resolution_json` → `execution_checkpoint.py` 合成 `review_outcome` → `executor.py` 装配 `approved/rejected`）；声明的 card 测试 13 passed。
+- [2026-12-10] 新增端到端集成测试 `tests/agent_runtime/test_command_review_resume_replay.py`（批准不二次审 / 拒绝强制拦截）；依赖真实 DB 与 `resource` 模块，仅 Linux acceptance 可运行，Windows 本地无法收集，故保持 in-progress 待 acceptance 与人工场景。
 
 ---
 - [2026-12-01T13:02:53.654Z] started tests=54f52983af79
@@ -446,12 +455,12 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
   - audit_failure PASS exit=0
 ## TASK-009: 已有脚本启发式与无人值守拒高危
 
-- **Status**: done
+- **Status**: in-progress
 - **Depends**: TASK-004
 - **Source**: mss-command-inspector-integration.backend.design.md#3.5.2, #3.5.4
 - **Scenarios**: S-04, E-02
 - **Spec-Refs**:
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/adjudication/heuristics.py, apps/agent-runtime/src/muad_agent_runtime/application/adjudication/policy.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/adjudication/heuristics.py, apps/agent-runtime/src/muad_agent_runtime/application/adjudication/policy.py, packages/contracts/src/muad_contracts/runtime.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, migrations/versions/0067_run_unattended.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -461,7 +470,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 ```json
 [
   {"id":"heuristics","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_script_heuristics.py","-q"],"timeout":180,"parallel":false},
-  {"id":"unattended","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_unattended_deny.py","-q"],"timeout":180,"parallel":false}
+  {"id":"unattended","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_unattended_deny.py","-q"],"timeout":180,"parallel":false},
+  {"id":"unattended_flag","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_unattended_flag.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -469,11 +479,17 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 对执行已有脚本/内容不可见链做保守启发式兜底：默认 review（bash/sh/zsh/python 执行脚本路径、./x、source 脚本、sudo 脚本、路径直执行），直接 block（curl|sh、wget|bash、eval $(...)、base64 -d|sh），兜底只 review/block 不 allow。无人值守（SC-2）：情况 A 建任务静态预扫命中即拒绝创建；情况 B 运行时 review 一律 deny 不挂起、原因落审计。
 
+**接线现状（2026-12-10）**：运行时入口已接通（`RunRequest.unattended` → `run_record.unattended`（迁移 0067）→ `ExecutorRequest.unattended` → policy deny）。情况 A 的静态预扫在定时任务创建侧，不在本仓；in-repo `agent-worker` 的定时 agentic 任务走独立工具面，当前不经运行时审核。
+
 ### Checklist
 
 - [x] 脚本启发式：默认 review、不可见链 block、从不 allow
-- [x] 无人值守情况 A 静态预扫拒绝、情况 B 运行时 deny 不挂起
+- [x] 无人值守情况 B：`AdjudicationPolicy(unattended=True)` 命中 review 直接 deny、不挂起
+- [x] 运行时入口接线：`RunRequest.unattended` → `run_record.unattended`（迁移 0067）→ `ExecutorRequest.unattended` → policy
 - [x] deny 原因可追溯入审计
+- [ ] 无人值守情况 A：建任务静态预扫拒绝（定时任务创建侧，不在本仓）
+- [ ] 外部生产者（定时/CI）提交 Run 时置 `unattended=true`，真实环境验证 S-04
+- [ ] 边界：in-repo `agent-worker` 的定时 agentic 任务走独立工具面，当前不经运行时审核；如需覆盖需另立任务接入
 
 ### Spec Delta
 
@@ -483,6 +499,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Log
 - [2026-12-01] created (draft)
+- [2026-12-10] 复核发现 2026-12-01 的 PASS 只覆盖 policy 单测：生产代码从未把 `ExecutorRequest.unattended` 置为 True，无人值守运行实际仍按有人值守处理。状态回退 in-progress。
+- [2026-12-10] 接通运行时入口：`RunRequest.unattended`（契约默认 false）→ `run_record.unattended`（迁移 0067，非空默认 false）→ `ExecutorRequest.unattended` → `AdjudicationPolicy`，命中 review 直接 deny。新增 `test_unattended_flag.py` 锁契约/列默认值。
 
 ---
 - [2026-12-01T13:14:46.086Z] started tests=2a3a3ddf78bf

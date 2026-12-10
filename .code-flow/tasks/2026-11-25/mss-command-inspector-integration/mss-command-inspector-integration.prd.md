@@ -222,9 +222,9 @@
 
 | 类别 | 内容 |
 |------|------|
-| **范围（In Scope）** | 执行类调用的唯一审核卡点；可插拔审核后端接口 + MCP 实现；allow/block/review 分流；review 人工确认（待确认文本提示 + 文本回复批准/拒绝，逐条；**WebChat 与所有外部 IM surface 均支持，经共享 stream 同构生效，本期以 MSSW 为验证通道**）；审核开关与降级；无人值守拒高危；审跑一致；审核审计；执行已有脚本默认转人工。 |
-| **非范围（Out of Scope）** | 多个审核 MCP/按 target 分流（本期只接一个）；翻译表的高级表达（数组/公式，仅支持简单映射+一层嵌套）；审核开关的双人审批/多级审批（本期不做，仅由 fluxion 后台一个开关配置控制）；内建 core 包/so 审核实现本身（仅预留接口）；MCP stdio/SSE 传输（当前 spec 仅 Streamable HTTP，属独立需求另列）；**批量/多机任务通用化（TaskItem/多机扇出/任务工作台）另立独立需求**。**注：所有外部 IM surface（`MSSWWEB`/`WECOM` 等）的 review 本期纳入**——经共享 stream 与 WebChat 同构呈现待确认文本提示、正常批准重放，本期以 MSSW 为验证通道。 |
-| **前置假设** | 审核能力可由外部 MCP 提供（当前 cmdinspect）；Run 冻结快照机制可用；ask_user 文本问答（题干 + 文本回复）可用。 |
+| **范围（In Scope）** | 执行类调用的唯一审核卡点；可插拔审核后端接口 + MCP/so/builtin 实现；allow/block/review 分流；review 人工确认（待确认文本提示 + 文本回复批准/拒绝，逐条；**WebChat 与所有外部 IM surface 均支持，经共享 stream 同构生效，本期以 MSSW 为验证通道**）；审核开关与降级；无人值守拒高危；审跑一致；审核审计；执行已有脚本默认转人工。 |
+| **非范围（Out of Scope）** | 多个审核 MCP/按 target 分流（本期只接一个）；翻译表的高级表达（数组/公式，仅支持简单映射+一层嵌套）；审核开关的双人审批/多级审批（本期不做，仅由 fluxion 后台一个开关配置控制）；审核判定算法本身由外部 core 仓库维护（本期接入其 `.so` 产物作为 `so` 后端，不在本仓实现算法）；MCP stdio/SSE 传输（当前 spec 仅 Streamable HTTP，属独立需求另列）；**批量/多机任务通用化（TaskItem/多机扇出/任务工作台）另立独立需求**。**注：所有外部 IM surface（`MSSWWEB`/`WECOM` 等）的 review 本期纳入**——经共享 stream 与 WebChat 同构呈现待确认文本提示、正常批准重放，本期以 MSSW 为验证通道。 |
+| **前置假设** | 审核能力可由外部 MCP 或 core `.so` 提供（当前 cmdinspect）；Run 冻结快照机制可用；ask_user 文本问答（题干 + 文本回复）可用。 |
 
 ### 6.1 多审核接入点扩展说明（本期不做，留档以便后续需求直接引用）
 
@@ -240,7 +240,7 @@
 
 ### 6.2 验证用内置后端（仅验证，非生产能力）
 
-为验证"换后端上层零改动"，本期提供**仅用于验证的内置后端**（进程内函数形态），并通过独立开关启用，默认关闭。它**不代表内建 core/so 审核能力就绪**（后者仍为非范围）。启用方式、开关语义与验证步骤见 `docs/operations/adjudication-backend-integration.md`。
+为验证"换后端上层零改动"，本期提供**仅用于验证的内置后端**（进程内函数形态），通过独立开关启用，默认关闭。生产态是 `so` 后端：ctypes 加载外部 `cmdinspect-core` 编译的 `.so`（判定算法由 core 仓库维护，本仓只做 ABI 适配与装配）。启用方式、开关语义与验证步骤见 `docs/operations/adjudication-backend-integration.md`。
 
 ---
 
