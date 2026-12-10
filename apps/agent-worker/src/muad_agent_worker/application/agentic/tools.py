@@ -350,15 +350,31 @@ def task_adjudication_enabled() -> bool:
     return os.environ.get(TASK_ADJUDICATION_ENV, "").strip().lower() in _TRUTHY
 
 
+def _task_adjudication_settings(
+    frozen: FrozenAgenticExecution | None,
+) -> AdjudicationSettings | None:
+    """从任务快照读取冻结的审核开关；无分段时返回 None（回退 from_env）。"""
+    if frozen is None:
+        return None
+    snapshot = getattr(frozen, "snapshot", None)
+    policy = getattr(snapshot, "policy", None)
+    section = policy.get("adjudication") if isinstance(policy, dict) else None
+    if not isinstance(section, dict):
+        return None
+    return AdjudicationSettings.parse(section)
+
+
 def _build_task_adjudication(
     registry: ToolRegistry,
     *,
+    frozen: FrozenAgenticExecution | None = None,
     base_policy: Callable[[PreparedToolCall], ToolPolicyDecision],
 ) -> AdjudicationPolicy | None:
     """任务通道审核策略：白名单先过，再按无人值守收敛（review/block/unavailable → 拒）。"""
     if not task_adjudication_enabled():
         return None
-    settings = AdjudicationSettings.from_env()
+    # 优先使用任务快照冻结的开关；旧快照无分段时回退当前环境。
+    settings = _task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
     if not settings.enabled:
         return None
     backend = None
@@ -440,7 +456,7 @@ def build_registry(
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
     result = AgenticToolRegistry(registry, allowed)
     result.adjudication = _build_task_adjudication(
-        registry, base_policy=result.allowlist_decision
+        registry, frozen=frozen, base_policy=result.allowlist_decision
     )
     return result
 

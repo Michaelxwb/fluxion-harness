@@ -107,3 +107,31 @@ async def test_allowed_adjudication_logs_audit_fields(
 
     assert "task command adjudication allowed" in caplog.text
     assert "decision=allow" in caplog.text
+
+
+def test_task_adjudication_settings_reads_frozen_snapshot() -> None:
+    """C-02 Task 侧：执行时从任务快照读回冻结开关；旧快照无分段则返回 None。"""
+    from types import SimpleNamespace
+
+    from muad_agent_worker.application.agentic.tools import _task_adjudication_settings
+
+    frozen = SimpleNamespace(
+        snapshot=SimpleNamespace(
+            policy={
+                "adjudication": {
+                    "adjudication_mode": "OBSERVE",
+                    "on_unavailable": "FAIL_OPEN",
+                    "enabled": True,
+                    "adjudication_backend": "SO",
+                    "adjudication_so_path": "/opt/libmuad_adjudicate.so",
+                }
+            }
+        )
+    )
+    settings = _task_adjudication_settings(frozen)
+    assert settings is not None
+    assert settings.mode.value == "OBSERVE"
+    assert settings.on_unavailable.value == "FAIL_OPEN"
+
+    old = SimpleNamespace(snapshot=SimpleNamespace(policy={}))
+    assert _task_adjudication_settings(old) is None
