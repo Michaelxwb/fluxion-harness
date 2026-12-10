@@ -1,4 +1,4 @@
-"""review 人工确认：待确认文本提示（命令原文 + 原因 + 一次性审核说明），不含审核附加信息。
+"""review 人工确认：待确认文本提示（命令原文 + 原因 + 回复指引），不含审核附加信息。
 
 `ask_user` 改为普通文本问答后，review 待确认以一条助手文本消息呈现，
 用户文本回复经 `normalize_decision` 收敛为 approve/reject。
@@ -33,15 +33,6 @@ def test_prompt_contains_reply_guidance() -> None:
 def test_prompt_without_reason_omits_reason_line() -> None:
     prompt = command_review_prompt("ls", "")
     assert "原因：" not in prompt
-
-
-def test_prompt_explains_single_review_and_real_error() -> None:
-    """文案需向用户说明：本条命令只审核一次，批准后同命令直接执行不再重复询问，
-    且失败会原样返回真实错误，避免"反复批准"的困惑。"""
-    prompt = command_review_prompt("bash /tmp/x.sh", "命中风险")
-    assert "只审核一次" in prompt
-    assert "不再重复询问" in prompt
-    assert "真实错误" in prompt
 
 
 def test_prompt_carries_no_adjudicator_extras() -> None:

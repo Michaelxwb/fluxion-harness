@@ -216,3 +216,36 @@ export MUAD_ADJUDICATION_VERIFY_BUILTIN=1
 | 生产装配点 | `application/executor.py` 的 `_adjudication_policy` |
 | 工具执行管线卡点 | `packages/agent-core/src/muad_agent_core/tools/pipeline.py` |
 | 契约测试（三形态） | `tests/agent_core/adjudication/test_backend_contract.py` |
+| so 库后端（ctypes） | `application/adjudication/so_backend.py` |
+
+## 9. 单一装配（so / builtin / mcp 只装一种）与 so 库接入
+
+装配由 `AdjudicationSettings.backend`（枚举 `AdjudicationBackendKind`）决定；`_adjudication_policy`
+按该枚举**恰好选择一个后端，互斥、不回落**：
+
+- `mcp`（默认）：解析 `role=COMMAND_ADJUDICATOR` 的 MCP 服务器；无适配器/无声明 → 不启用审核（仅原策略）。
+- `builtin`：进程内 `BuiltinVerifyAdjudicationBackend`（验证/兜底）。
+- `so`：`SoAdjudicationBackend`（ctypes 加载 `so_path`）。选择 `so`/`builtin` 时**不再**解析 MCP；
+  库缺失/路径未设/调用异常 → 该命令 `unavailable`，交由 `settle(on_unavailable)` 收敛，
+  **不会静默回落到其它后端**——这就是"只走一种装配"的保证。
+
+配置来源：请求携带的冻结 `AdjudicationSettings`；未携带时用环境变量 `AdjudicationSettings.from_env()`：
+
+| 用途 | 环境变量 | 取值 |
+|---|---|---|
+| 后端形态 | `MUAD_ADJUDICATION_BACKEND` | `mcp`(默认) / `builtin` / `so` |
+| so 库路径 | `MUAD_ADJUDICATION_SO_PATH` | `.so` 绝对路径 |
+| 审核模式 | `MUAD_ADJUDICATION_MODE` | `ENFORCE`(默认) / `OBSERVE` / `OFF` |
+| 不可用处置 | `MUAD_ADJUDICATION_ON_UNAVAILABLE` | `FAIL_CLOSED`(默认) / `REQUIRE_HUMAN` / `FAIL_OPEN` |
+| 总开关 | `MUAD_ADJUDICATION_ENABLED` | `1`(默认) / `0` |
+
+`.so` 的 C ABI（JSON-in/JSON-out）：
+
+```c
+const char* muad_adjudicate(const char* req_json);  /* {"command_id","command_text","tool_name","source","effect"} */
+void        muad_free(const char* p);               /* 可选 */
+/* 返回 {"decision":"allow|block|review|unavailable","reason":"..."} */
+```
+
+`adjudicator_ref = so:<basename>@<sha256前12位>`。切换步骤：把 `.so` 打进镜像/挂载到 `SO_PATH`
+→ 设 `BACKEND=so` + `SO_PATH` → 重启 runtime/worker → 按 §6 清单 + 人工审核 E2E 验证。

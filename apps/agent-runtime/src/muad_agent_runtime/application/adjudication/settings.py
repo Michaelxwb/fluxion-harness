@@ -11,8 +11,18 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+
+
+class AdjudicationBackendKind(StrEnum):
+    """审核后端装配形态：**互斥**，只装配一种。"""
+
+    MCP = "mcp"  # 外部 MCP 服务器（生产默认）
+    BUILTIN = "builtin"  # 进程内函数（验证/兜底）
+    SO = "so"  # 原生 .so 库（ctypes，主流程可选）
 
 
 class AdjudicationMode(StrEnum):
@@ -50,6 +60,10 @@ class AdjudicationSettings:
     on_unavailable: OnUnavailable = OnUnavailable.FAIL_CLOSED
     #: 部署级总开关：False 时 Policy no-op（不审核、直接执行）——代码级回滚兜底。
     enabled: bool = True
+    #: 后端装配形态（互斥，只装配一种）。
+    backend: AdjudicationBackendKind = AdjudicationBackendKind.MCP
+    #: `backend=so` 时的 .so 绝对路径（空则视为未配置 → 该命令按 unavailable 收敛）。
+    so_path: str = ""
 
     @classmethod
     def parse(cls, raw: object) -> AdjudicationSettings:
@@ -61,7 +75,53 @@ class AdjudicationSettings:
             OnUnavailable, raw.get("on_unavailable"), OnUnavailable.FAIL_CLOSED
         )
         enabled = raw.get("enabled", True)
-        return cls(mode=mode, on_unavailable=on_unavail, enabled=bool(enabled))
+        backend = _coerce(
+            AdjudicationBackendKind, raw.get("adjudication_backend"), AdjudicationBackendKind.MCP
+        )
+        so_path = raw.get("adjudication_so_path")
+        return cls(
+            mode=mode,
+            on_unavailable=on_unavail,
+            enabled=bool(enabled),
+            backend=backend,
+            so_path=so_path if isinstance(so_path, str) else "",
+        )
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> AdjudicationSettings:
+        """从环境变量解析（部署级默认；请求未携带冻结设置时使用）。
+
+        键：`MUAD_ADJUDICATION_BACKEND`(mcp|builtin|so)、`MUAD_ADJUDICATION_SO_PATH`、
+        `MUAD_ADJUDICATION_MODE`、`MUAD_ADJUDICATION_ON_UNAVAILABLE`、`MUAD_ADJUDICATION_ENABLED`。
+        兼容旧开关 `MUAD_ADJUDICATION_VERIFY_BUILTIN=1`（未显式指定 backend 时等价 builtin）。
+        """
+        source = os.environ if env is None else env
+        backend = _coerce(
+            AdjudicationBackendKind,
+            source.get("MUAD_ADJUDICATION_BACKEND"),
+            AdjudicationBackendKind.MCP,
+        )
+        if "MUAD_ADJUDICATION_BACKEND" not in source and _truthy(
+            source.get("MUAD_ADJUDICATION_VERIFY_BUILTIN")
+        ):
+            backend = AdjudicationBackendKind.BUILTIN
+        mode = _coerce(
+            AdjudicationMode, source.get("MUAD_ADJUDICATION_MODE"), AdjudicationMode.ENFORCE
+        )
+        on_unavail = _coerce(
+            OnUnavailable, source.get("MUAD_ADJUDICATION_ON_UNAVAILABLE"), OnUnavailable.FAIL_CLOSED
+        )
+        return cls(
+            mode=mode,
+            on_unavailable=on_unavail,
+            enabled=_truthy(source.get("MUAD_ADJUDICATION_ENABLED", "1")),
+            backend=backend,
+            so_path=source.get("MUAD_ADJUDICATION_SO_PATH", "") or "",
+        )
+
+
+def _truthy(value: object) -> bool:
+    return str(value).strip().lower() in {"1", "true", "yes", "on"} if value is not None else False
 
 
 def _coerce[E: StrEnum](enum_type: type[E], value: object, default: E) -> E:

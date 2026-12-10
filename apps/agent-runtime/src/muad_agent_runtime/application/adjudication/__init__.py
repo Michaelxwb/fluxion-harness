@@ -42,6 +42,7 @@ from .policy import AdjudicationPolicy
 from .replay import approved_call_ids, rejected_call_ids
 from .settings import (
     AdjudicationAction,
+    AdjudicationBackendKind,
     AdjudicationMode,
     AdjudicationSettings,
     BackendOutcome,
@@ -49,6 +50,7 @@ from .settings import (
     settle,
 )
 from .signal import ReviewSignal
+from .so_backend import SoAdjudicationBackend, build_so_backend
 
 __all__ = [
     "AdjudicationAudit",
@@ -62,6 +64,7 @@ __all__ = [
     "DECISIONS",
     "AdjudicationAction",
     "AdjudicationBackend",
+    "AdjudicationBackendKind",
     "AdjudicationDecision",
     "AdjudicationMode",
     "AdjudicationPolicy",
@@ -76,10 +79,12 @@ __all__ = [
     "OnUnavailable",
     "ResolvedAdjudicator",
     "ReviewSignal",
+    "SoAdjudicationBackend",
     "approved_call_ids",
     "build_audit",
     "build_backend",
     "build_egress",
+    "build_so_backend",
     "build_verify_backend",
     "classify_script_command",
     "command_hash",

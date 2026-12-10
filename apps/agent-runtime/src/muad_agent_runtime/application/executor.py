@@ -139,12 +139,14 @@ from ..metrics import (
 from .adjudication import (
     COMMAND_ADJUDICATOR,
     AdjudicationBackend,
+    AdjudicationBackendKind,
     AdjudicationPolicy,
     AdjudicationSettings,
+    BuiltinVerifyAdjudicationBackend,
     McpAdjudicationBackend,
     approved_call_ids,
     backend_adjudicator_ref,
-    build_verify_backend,
+    build_so_backend,
     find_role,
     rejected_call_ids,
 )
@@ -2729,10 +2731,14 @@ def _adjudication_policy(
     registry: ToolRegistry,
     mcp_adapter: McpRuntimeAdapter | None,
 ) -> ToolPolicy:
-    """按能力角色构建审核策略：声明了 COMMAND_ADJUDICATOR 才启用，否则仅走原策略。"""
+    """按配置的后端枚举**单一装配**审核后端（so / builtin / mcp 互斥，只装一种）。
+
+    未携带冻结设置时用环境变量解析（`AdjudicationSettings.from_env()`）。选择 so/builtin
+    时不再解析 MCP；缺库/未配置路径由该后端返回 unavailable，交由 `settle(on_unavailable)`
+    收敛——不静默回落其它后端，从而保证"只走一种装配"。
+    """
     base = _frozen_tool_policy(request)
-    # 验证专用：环境变量开关开启时用进程内内置后端替代 MCP（默认关闭，零生产影响）。
-    verify_backend = build_verify_backend()
+    settings = request.adjudication or AdjudicationSettings.from_env()
 
     def _make_policy(backend: AdjudicationBackend) -> AdjudicationPolicy:
         def resolve_definition(name: str) -> ToolDefinition | None:
@@ -2751,13 +2757,18 @@ def _adjudication_policy(
             resolve_definition=resolve_definition,
             approved_reviews=approved_call_ids(review_records),
             rejected_reviews=rejected_call_ids(review_records),
-            settings=request.adjudication or AdjudicationSettings(),
+            settings=settings,
             unattended=request.unattended,
         )
 
-    if verify_backend is not None:
-        return _make_policy(verify_backend)
+    # 单一装配：按 kind 恰好选择一种后端，互斥、不回落。
+    kind = settings.backend
+    if kind is AdjudicationBackendKind.SO:
+        return _make_policy(build_so_backend(settings.so_path))
+    if kind is AdjudicationBackendKind.BUILTIN:
+        return _make_policy(BuiltinVerifyAdjudicationBackend())
 
+    # MCP（默认）：无适配器/无 COMMAND_ADJUDICATOR 能力声明 → 不启用审核，仅原策略。
     if mcp_adapter is None or not request.mcp_servers:
         return base
     servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
