@@ -399,3 +399,35 @@ async def test_builder_can_crud_but_not_manage_scope_or_grants(
         assert row is not None
         await session.delete(row)
         await session.commit()
+
+
+CAPABILITY_ADJUDICATOR = {
+    "role": "COMMAND_ADJUDICATOR",
+    "tool": "judge",
+    "request_map": {"cmd": "command"},
+    "verdict_paths": {"decision": "data.decision", "reason": "data.reason"},
+}
+
+
+async def test_duplicate_command_adjudicator_returns_400(
+    client: AsyncClient, env: dict[str, object]
+) -> None:
+    """同租户第二个 COMMAND_ADJUDICATOR → ValueError 映射为 400，而不是 500。"""
+    first = await create_mcp(
+        client,
+        env,
+        endpoint="http://127.0.0.1:9/mcp",
+        key="mcp-adj-first",
+        extra={"capabilities": [CAPABILITY_ADJUDICATOR]},
+    )
+    assert first.status_code == 200, first.text  # 创建期无 catalog，跳过 tool 校验
+
+    second = await create_mcp(
+        client,
+        env,
+        endpoint="http://127.0.0.1:9/mcp",
+        key="mcp-adj-second",
+        extra={"capabilities": [CAPABILITY_ADJUDICATOR]},
+    )
+    assert second.status_code == 400, second.text
+    assert second.json()["code"] == "COMMON_BAD_REQUEST"

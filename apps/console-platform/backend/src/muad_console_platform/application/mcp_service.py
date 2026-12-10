@@ -326,7 +326,7 @@ class McpService:
         if payload.capabilities is not None:
             validate_capabilities(
                 payload.capabilities,
-                catalog_tool_names=set(),
+                catalog_tool_names=None,  # 创建期尚无工具目录，只校验 role/唯一性
                 other_adjudicator_exists=await self._other_adjudicator_exists(
                     tenant_id, exclude_id=uuid.uuid4()
                 ),

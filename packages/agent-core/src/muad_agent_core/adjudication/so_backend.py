@@ -93,6 +93,9 @@ class SoAdjudicationBackend:
         if not pointer:
             return None
         try:
+            # ABI 契约：`muad_adjudicate` 返回 malloc 的 **NUL 结尾** UTF-8 JSON，总长 ≤
+            # `_MAX_RESULT_BYTES`。此处读到 NUL 为止；超长由 `_to_verdict` 统一拒绝。刻意不强制
+            # 读取固定长度，避免对提供方未知大小的缓冲区越界读。
             return ctypes.string_at(pointer)
         finally:
             if self._free is not None:

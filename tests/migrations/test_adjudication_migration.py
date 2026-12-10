@@ -148,3 +148,40 @@ async def test_downgrade_removes_columns(datastore_at_revision, tmp_path: Path) 
         assert revision == "0066"
     finally:
         await engine.dispose()
+
+
+def test_migration_chain_has_single_head_at_0068() -> None:
+    """迁移链必须是单头，且审核/无人值守迁移已排到 0067/0068。"""
+    import re
+
+    revisions: set[str] = set()
+    parents: set[str] = set()
+    for path in (ROOT / "migrations/versions").glob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        revision = re.search(r'^revision\s*=\s*"([^"]+)"', source, re.M)
+        down = re.search(r'^down_revision\s*=\s*"([^"]+)"', source, re.M)
+        if revision:
+            revisions.add(revision.group(1))
+        if down:
+            parents.add(down.group(1))
+    assert revisions - parents == {"0068"}
+
+
+@_requires_db
+async def test_upgrade_downgrade_upgrade_round_trip(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    """0066 → 0067 → 0066 → 0067 往返：重复升降不残留、不报错。"""
+    info = datastore_at_revision("0066")
+    engine = create_async_engine(info["database_url"])
+    try:
+        assert not (AUDIT_COLUMNS & await _audit_columns(engine))
+        for _ in range(2):
+            upgraded = await _migrate(info, tmp_path, "upgrade", "0067")
+            assert upgraded.returncode == 0, upgraded.stderr
+            assert AUDIT_COLUMNS <= await _audit_columns(engine)
+            downgraded = await _migrate(info, tmp_path, "downgrade", "0066")
+            assert downgraded.returncode == 0, downgraded.stderr
+            assert not (AUDIT_COLUMNS & await _audit_columns(engine))
+    finally:
+        await engine.dispose()

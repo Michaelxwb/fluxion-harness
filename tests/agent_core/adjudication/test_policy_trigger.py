@@ -190,3 +190,24 @@ async def test_pipeline_denies_on_block_without_running_handler() -> None:
     result = await pipeline.execute(prepared)
     assert result.status == "POLICY_DENIED"
     assert ran == []
+
+
+async def test_runtime_read_operation_skips_adjudication() -> None:
+    """运行前已判为只读（read_operation 非空）→ 不送审。"""
+    from muad_agent_core.tools.identity import ReadOperation
+
+    backend = _RecordingBackend(AdjudicationVerdict("block", "should not run"))
+    policy = _policy(
+        backend,
+        {"execute": _definition("execute", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)},
+    )
+    call = PreparedToolCall(
+        call_id="c1",
+        tool_name="execute",
+        arguments={"command": "ls"},
+        args_hash="sha256:x",
+        read_operation=ReadOperation(scope="workspace", parameters_hash="h"),
+    )
+    decision = await policy(call)
+    assert decision.allowed is True
+    assert backend.requests == []

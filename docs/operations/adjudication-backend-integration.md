@@ -369,6 +369,7 @@ void        muad_free(const char* p);   /* 释放返回串 */
 ```
 
 - 入参 UTF-8 JSON；返回 `malloc` 的 NUL 结尾 UTF-8 串，调用方用 `muad_free` 释放；
+- **长度契约**：返回串总长必须 ≤ 64 KiB（`_MAX_RESULT_BYTES`）；调用方读到 NUL 为止、超长按 `result_too_large` 拒绝。提供方不得返回未 NUL 结尾或超大缓冲区；
 - 模型不可用时内核置 `source=unavailable`，壳映射为 `decision=unavailable`，**绝不让执行层崩**；
 - 路径未配置 / 加载失败 / 调用异常 / 返回非法 → 一律 `unavailable`；
 - 同时导出旧符号 `cmdinspect_adjudicate` / `cmdinspect_free` 作为别名，便于既有调用方迁移；

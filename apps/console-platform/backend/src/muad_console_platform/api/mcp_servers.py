@@ -77,9 +77,13 @@ async def create_server(
 ) -> ApiResponse[Any]:
     if payload.user_scope == "ALL" and account.role != "ADMIN":
         raise AppError(ErrorCode.FORBIDDEN)
-    data = await McpService(session).create_server(
-        tenant_id, payload, _actor(account, request), idempotency_key=idempotency_key
-    )
+    try:
+        data = await McpService(session).create_server(
+            tenant_id, payload, _actor(account, request), idempotency_key=idempotency_key
+        )
+    except ValueError:
+        # 能力声明非法（role / tool / adjudicator 唯一性）→ 400，而不是 500。
+        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from None
     return ok(request.app.state.message_catalog, data)
 
 
@@ -103,9 +107,12 @@ async def update_server(
     tenant_id: TenantId,
     session: Session,
 ) -> ApiResponse[Any]:
-    detail = await McpService(session).update_server(
-        tenant_id, mcp_id, payload, _actor(account, request)
-    )
+    try:
+        detail = await McpService(session).update_server(
+            tenant_id, mcp_id, payload, _actor(account, request)
+        )
+    except ValueError:
+        raise AppError(ErrorCode.COMMON_BAD_REQUEST) from None
     return ok(request.app.state.message_catalog, detail.model_dump(mode="json"))
 
 

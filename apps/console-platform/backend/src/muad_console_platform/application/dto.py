@@ -644,13 +644,17 @@ def _is_dotted_path(value: str) -> bool:
 def validate_capabilities(
     capabilities: list[McpCapabilityDTO],
     *,
-    catalog_tool_names: set[str],
+    catalog_tool_names: set[str] | None,
     other_adjudicator_exists: bool,
 ) -> None:
-    """后端权威校验：role 合法（DTO 层）、tool 在 catalog、同租户 COMMAND_ADJUDICATOR 唯一。"""
-    for capability in capabilities:
-        if capability.tool not in catalog_tool_names:
-            raise ValueError(f"capability tool not in catalog: {capability.tool!r}")
+    """后端权威校验：role 合法（DTO 层）、tool 在 catalog、同租户 COMMAND_ADJUDICATOR 唯一。
+
+    ``catalog_tool_names=None`` 表示创建期还没有发现工具目录，跳过 tool 校验（role/唯一性照常）。
+    """
+    if catalog_tool_names is not None:
+        for capability in capabilities:
+            if capability.tool not in catalog_tool_names:
+                raise ValueError(f"capability tool not in catalog: {capability.tool!r}")
     adjudicators = [c for c in capabilities if c.role == "COMMAND_ADJUDICATOR"]
     if other_adjudicator_exists and adjudicators:
         raise ValueError("tenant already has a COMMAND_ADJUDICATOR MCP")

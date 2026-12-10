@@ -764,10 +764,11 @@ class AgentRunnerExecutor:
 
     async def _safe_record_audit(self, **kwargs: Any) -> None:
         """审计写失败只告警，不能反过来影响工具执行结果。"""
-        if self._audit is None:
+        audit = self._audit
+        if audit is None:
             return
         try:
-            await self._safe_record_audit(**kwargs)
+            await audit.record_tool_call(**kwargs)
         except Exception:
             logger.warning("tool call audit write failed", exc_info=True)
 
@@ -2874,11 +2875,23 @@ def _adjudication_policy(
         return _make_policy(BuiltinVerifyAdjudicationBackend())
 
     # MCP（默认）：无适配器/无 COMMAND_ADJUDICATOR 能力声明 → 不启用审核，仅原策略。
+    # 语义是「未配置审核官 = 审核未启用（部署前置）」，不是 fail-closed；开启审核却缺配置时打
+    # WARN，让该状态可观测，而不是无声放行。
     if mcp_adapter is None or not request.mcp_servers:
+        if settings.enabled:
+            logger.warning(
+                "command adjudication enabled but no mcp adapter/mcp_servers; "
+                "adjudication is inactive (deployment precondition missing)"
+            )
         return base
     servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
     resolved = find_role(servers, COMMAND_ADJUDICATOR)
     if resolved is None:
+        if settings.enabled:
+            logger.warning(
+                "command adjudication enabled but no COMMAND_ADJUDICATOR server declared; "
+                "adjudication is inactive (deployment precondition missing)"
+            )
         return base
     return _make_policy(McpAdjudicationBackend(resolved, mcp_adapter))
 
