@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -33,21 +34,27 @@ from ..infrastructure.models.runtime import (
 from .activity_messages import activity_messages
 from .async_tools.continuation_service import ExecutionIdentity, ensure_execution, lock_execution
 from .memory_identity import memory_key as build_memory_key
+from .run_cancellation import finalize_cancelled_run
 
 #: 用户确认/拒绝的动词：文本解析、WebChat 选项值与文本渠道提示共用这一份。
-CONFIRM_VERB = "确认"
-REJECT_VERB = "拒绝"
+CONFIRMATION_ACTIONS: dict[str, Literal["CONFIRM", "REJECT"]] = {
+    "确认": "CONFIRM", "拒绝": "REJECT", "confirm": "CONFIRM", "reject": "REJECT",
+}
 
 
 async def locked_confirmation_execution(
     session: AsyncSession,
     identity: ExecutionIdentity,
-) -> tuple[RunRecord, RunContinuation | None, datetime]:
-    run, saved = await lock_execution(session, identity, await database_now(session))
-    # Row-lock acquisition may outlive the lease/deadline; fence with the post-lock clock.
+) -> tuple[RunRecord, RunContinuation | None, datetime, bool]:
+    now = await database_now(session)
+    run, saved = await lock_execution(session, identity, now)
+    # 行锁等待可能跨过租约/期限边界：锁后用新的 statement_timestamp 再 fence 一次。
     now = await database_now(session)
     ensure_execution(run, identity, now)
-    return run, saved, now
+    if run.cancel_requested:
+        await finalize_cancelled_run(session, run, now, expected_status=run.status)
+        return run, saved, now, True
+    return run, saved, now, False
 
 
 async def ensure_no_memory_confirmation(session: AsyncSession, identity: ExecutionIdentity) -> None:
@@ -207,7 +214,8 @@ def _prompt(
     expiry = activity.fixed(
         "memory_confirm_expiry", at=_format_expiry(proposal.expires_at, timezone)
     )
-    reply = activity.fixed("memory_confirm_reply", confirm=CONFIRM_VERB, reject=REJECT_VERB)
+    confirm, reject = ("确认", "拒绝") if locale.lower().startswith("zh") else ("confirm", "reject")
+    reply = activity.fixed("memory_confirm_reply", confirm=confirm, reject=reject)
     return f"{body}\n\n{expiry}\n{reply}"
 
 

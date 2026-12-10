@@ -6,13 +6,16 @@ import io
 import json
 import zipfile
 
+import pytest
 from muad_console_platform.application.execution_diagnosis import build_diagnosis
 from muad_console_platform.application.execution_export_render import (
     ZIP_FILES,
+    ExecutionExportTooLarge,
     fit_report,
     mask_credentials,
     render_json,
     render_markdown,
+    render_report,
     render_zip,
 )
 from muad_console_platform.application.execution_export_view import build_report
@@ -58,10 +61,136 @@ def test_zip_contains_fixed_files_and_markdown_summary() -> None:
     assert payload["schema_version"] == 1
     assert "失败定位" in markdown
     assert "muad-agent-worker" in markdown
+    assert "总耗时:" in markdown
+    assert "{'elapsed_seconds'" not in markdown
+    assert "ASSISTANT_DELTA" in markdown
+    assert "ASSISTANT_DELTA" in readme
+    assert "event_count" in readme
     assert "诊断字段: raw" in readme
     assert "seq,event_type" in events
     assert "node_type,node_id" in failures
     assert "call_type" in calls
+
+
+def test_max_events_trims_to_the_configured_limit_exactly() -> None:
+    bundle = _run_bundle(status="FAILED", error_code="RUN_NO_PROGRESS")
+    report = build_report(bundle, build_diagnosis(bundle))
+    report["timeline"] = [
+        {"seq": seq, "event_type": "TOOL_CALL", "payload": {}}
+        for seq in range(1, 7)
+    ]
+
+    rendered = render_report(report, "json", max_bytes=20_000_000, max_events=3)
+    payload = json.loads(rendered.content)
+
+    assert len(payload["timeline"]) == 3
+    assert payload["summary"]["event_count"] == 3
+    assert rendered.event_count == 3
+    assert rendered.omitted_events == 3
+    assert rendered.total_events == 6
+    assert rendered.truncated is True
+
+
+def test_task_counts_follow_the_final_trimmed_timeline() -> None:
+    bundle = _run_bundle(status="FAILED", error_code="TASK_NO_PROGRESS")
+    report = build_report(bundle, build_diagnosis(bundle))
+    report["execution"]["kind"] = "TASK"
+    report["timeline"] = [
+        {"seq": seq, "event_type": "TOOL_CALL", "payload": {}}
+        for seq in range(1, 66)
+    ]
+    report["summary"]["event_count"] = 65
+    task_id = report["execution"]["id"]
+    report["tasks"] = [{"task_id": task_id, "events": [{"seq": seq} for seq in range(1, 66)]}]
+    report["links"] = [
+        {"from": f"task:{task_id}", "to": f"event:{seq}", "type": "HAS_EVENT"}
+        for seq in range(1, 66)
+    ]
+
+    rendered = render_report(report, "json", max_bytes=20_000_000, max_events=40)
+    payload = json.loads(rendered.content)
+
+    assert len(payload["timeline"]) == 40
+    assert payload["summary"]["event_count"] == 40
+    assert rendered.event_count == 40
+    assert rendered.omitted_events == 25
+    assert rendered.total_events == 65
+    assert payload["truncation"]["total_task_events"] == 65
+    assert payload["truncation"]["omitted_task_events"] == 25
+    sequences = [row["seq"] for row in payload["timeline"]]
+    assert [row["seq"] for row in payload["tasks"][0]["events"]] == sequences
+    assert [row["to"] for row in payload["links"]] == [f"event:{seq}" for seq in sequences]
+
+
+def test_zip_budget_is_measured_on_the_archive() -> None:
+    report = {
+        "execution": {"kind": "RUN", "status": "COMPLETED", "input_text": "diagnostic " * 10_000},
+        "timeline": [{"seq": 1, "event_type": "RUN_COMPLETED"}],
+    }
+    assert len(render_json(report)) > 8_000
+    rendered = render_report(report, "zip", max_bytes=8_000)
+    assert len(rendered.content) <= 8_000
+    assert rendered.complete is True
+
+
+def test_byte_trim_retains_supplemental_sections_that_fit() -> None:
+    report = {
+        "execution": {"kind": "RUN", "status": "COMPLETED"},
+        "supplemental": {"large": "x" * 20_000, "small": "diagnostic"},
+    }
+    exported = render_report(report, "json", max_bytes=2_000)
+    assert exported.truncated
+    assert json.loads(exported.content)["supplemental"] == {"small": "diagnostic"}
+
+
+def test_unknown_event_total_remains_unknown_after_trimming() -> None:
+    report = {
+        "execution": {"kind": "RUN", "status": "FAILED"},
+        "timeline": [{"seq": seq} for seq in range(5)],
+        "truncation": {"truncated": True, "omitted_events_lower_bound": 1},
+    }
+    rendered = render_report(report, "json", max_bytes=8_000, max_events=3)
+    assert rendered.total_events is None and rendered.omitted_events is None
+    assert json.loads(rendered.content)["truncation"]["omitted_events_lower_bound"] == 3
+
+
+def test_byte_budget_that_cannot_fit_fails_explicitly() -> None:
+    bundle = _run_bundle(status="FAILED", error_code="RUN_NO_PROGRESS")
+    report = build_report(bundle, build_diagnosis(bundle))
+    report["timeline"] = [
+        {"seq": seq, "event_type": "TOOL_CALL", "payload": {"text": "x" * 200}}
+        for seq in range(1, 301)
+    ]
+
+    with pytest.raises(ExecutionExportTooLarge):
+        render_report(report, "json", max_bytes=1_024, max_events=10_000)
+
+
+def test_non_terminal_run_is_not_complete() -> None:
+    bundle = _run_bundle(status="RUNNING", error_code=None)
+    report = build_report(bundle, build_diagnosis(bundle))
+
+    rendered = render_report(report, "json", max_bytes=20_000_000, max_events=10_000)
+    payload = json.loads(rendered.content)
+
+    assert payload["execution"]["status"] == "RUNNING"
+    assert payload["data_quality"]["execution_terminal"] is False
+    assert rendered.complete is False
+
+
+def test_markdown_timing_is_readable_for_task_facts() -> None:
+    bundle = _run_bundle(status="FAILED", error_code="RUN_NO_PROGRESS")
+    report = build_report(bundle, build_diagnosis(bundle))
+    report["summary"]["timing"] = {
+        "seconds_before_absolute_deadline": 10.5,
+        "ended_before_absolute_deadline": True,
+    }
+
+    markdown = render_markdown(report)
+
+    assert "距绝对截止: 10.5s" in markdown
+    assert "截止前结束: 是" in markdown
+    assert "{'seconds_before_absolute_deadline'" not in markdown
 
 
 def test_e02_fit_report_keeps_primary_failure_and_marks_truncation() -> None:

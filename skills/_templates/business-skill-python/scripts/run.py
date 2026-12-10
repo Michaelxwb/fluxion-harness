@@ -11,7 +11,7 @@ constants.  It uses only the standard library plus ``requests``.
 
 The contract: platform cookies and ``requestProfile.baseUrl`` come from the
 session state; the Skill never hardcodes credentials, never logs them, writes
-deliverables to ``SKILL_OUTPUT_DIR`` and durable state to ``SKILL_DATA_DIR``.
+deliverables to ``SKILL_OUTPUT_DIR``; durable state belongs in ``SKILL_DATA_DIR``.
 """
 
 from __future__ import annotations

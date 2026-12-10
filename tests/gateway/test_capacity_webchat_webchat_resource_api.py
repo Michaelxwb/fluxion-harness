@@ -48,6 +48,8 @@ from fakes import StubConsole
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from httpx import ASGITransport, AsyncClient
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_contracts import WEB_SURFACE_CHANNELS, BotSnapshotItem, BotSnapshotResponse
 from muad_contracts.webchat import (
     ADMISSION_CONVERSATION_ID_HEADER,
@@ -523,7 +525,7 @@ async def _gateway_client(
     """真实 Gateway 应用 + 真实 Console/Runtime 客户端；只注入装配根会发布的状态值。"""
     previous: dict[str, Any] = {
         name: getattr(app.state, name, None)
-        for name in ("console_client", "runtime_client", "bot_snapshot", "tenant_id")
+        for name in ("console_client", "runtime_client", "bot_snapshot", "tenant_id", "settings_client")
     }
     console = ConsoleClient(stub_console.url)
     runtime = RuntimeClient(runtime_probe.url)
@@ -531,6 +533,14 @@ async def _gateway_client(
     app.state.console_client = console
     app.state.runtime_client = runtime
     app.state.bot_snapshot = snapshot
+    from muad_im_gateway.application.ports import PlatformSettingsSnapshot
+
+    class EnglishSettings:
+        async def fetch_snapshot(self, *, tenant_id: str) -> PlatformSettingsSnapshot:
+            assert tenant_id == GATEWAY_TENANT
+            return PlatformSettingsSnapshot(revision=1, settings={"locale": {"default_locale": "en-US"}})
+
+    app.state.settings_client = EnglishSettings()
     app.state.tenant_id = GATEWAY_TENANT
     try:
         await snapshot.refresh()
@@ -637,6 +647,23 @@ async def test_b252_chat_gate_and_entry_authorization_precede_every_owner_call(
     assert SESSION_TOKEN not in forbidden.text + unknown.text + disabled.text
 
 
+async def test_entries_locale_falls_back_to_catalog_when_settings_unavailable(
+    stub_console: StubConsole,
+    console_probe: _ConsoleProbe,
+    runtime_probe: _RuntimeProbe,
+) -> None:
+    async with _gateway_client(stub_console, runtime_probe) as client:
+        class FailingSettings:
+            async def fetch_snapshot(self, *, tenant_id: str) -> object:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+
+        app.state.settings_client = FailingSettings()
+        response = await client.get(ENTRIES_URL, headers=_chat_headers())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["items"][0]["reply_locale"] == "zh-CN"
+
+
 async def test_b252_entries_list_projects_only_enabled_authorized_webchat_entries(
     stub_console: StubConsole,
     console_probe: _ConsoleProbe,
@@ -659,6 +686,7 @@ async def test_b252_entries_list_projects_only_enabled_authorized_webchat_entrie
             "entry_id": str(ENTRY_ID),
             "agent_id": str(AGENT_ID),
             "display_name": "网页助手",
+            "reply_locale": "en-US",
             "allowed": True,
             "reason": None,
         }
@@ -667,6 +695,7 @@ async def test_b252_entries_list_projects_only_enabled_authorized_webchat_entrie
         "entry_id",
         "agent_id",
         "display_name",
+        "reply_locale",
         "allowed",
         "reason",
     }
@@ -1117,3 +1146,13 @@ def test_b252_resource_api_modules_hold_no_database() -> None:
                 assert all("sqlalchemy" not in alias.name for alias in node.names), relative
             elif isinstance(node, ast.ImportFrom):
                 assert "sqlalchemy" not in (node.module or ""), relative
+
+
+async def test_invalid_chat_message_uses_reply_locale(stub_console, console_probe, runtime_probe):
+    async with _gateway_client(stub_console, runtime_probe) as client:
+        response = await client.post(MESSAGES_URL, json={"conversation_id": "abc"},
+                                     headers={**_chat_headers(), "X-Locale": "en-US"})
+    assert response.status_code == 422
+    assert response.headers["Content-Language"] == "en-US"
+    assert response.json()["code"] == "COMMON_VALIDATION_ERROR"
+    assert response.json()["msg"] == "Request validation failed"

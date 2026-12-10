@@ -162,18 +162,18 @@ def test_channel_list_renders_msswweb_label() -> None:
 
     展示名现由 `channelLabelOf` 统一解析（内置走 i18n、外部平台通道走 `display_name`）。
     """
-    source = _source("AgentDetailSideSheet.tsx")
+    source = _source("relation/AgentRelationTabs.tsx")
     assert "channelLabelOf" in source
     assert "value === 'MSSWWEB'" in source
     assert "agent.channel.channelMsswweb" in source
-    assert "externalPlatforms.find((p) => p.channel === value)" in source
+    assert "externalPlatforms?.find((p) => p.channel === value)" in source
     # 建入口时 MSSWWEB 不再当内置特例剔除——外部平台通道（含 MSSWWEB）全部从配置来。
     assert "p.channel !== 'MSSWWEB'" not in source
 
 
 def test_webchat_entry_exposes_chat_link() -> None:
     """[S-10] WEBCHAT 入口在列表中给出同源聊天地址，复制值带 origin。"""
-    source = _source("AgentDetailSideSheet.tsx")
+    source = _source("relation/AgentRelationTabs.tsx")
     assert "import { CopyableText }" in source
     assert "record.channel === 'WEBCHAT'" in source
     assert "`/chat/${record.channel_account_id}`" in source

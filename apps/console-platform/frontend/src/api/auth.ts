@@ -7,6 +7,7 @@ export interface ConsoleAccount {
   username: string;
   display_name: string;
   role: ConsoleRole;
+  default_locale: 'zh-CN' | 'en-US';
 }
 
 export interface PasswordChangePayload {

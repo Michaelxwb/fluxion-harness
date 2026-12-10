@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import codecs
+import asyncio
 import json
 import mimetypes
 import uuid
@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from muad_agent_core.agent import AgentPolicy
 from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_message
+from muad_agent_core.messages import agent_message
 from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill, render_skill_entry
 from muad_agent_core.sandbox import (
     WORKSPACE_MOUNT,
@@ -20,6 +21,7 @@ from muad_agent_core.sandbox import (
     WorkspaceError,
     WorkspaceLease,
     WorkspaceQuotaExceeded,
+    WorkspaceQuotaWarning,
     WorkspaceShellRequest,
     WorkspaceShellRunner,
     WorkspaceStore,
@@ -88,6 +90,19 @@ from muad_skill_sdk.skill_package import (
     SkillPackageError,
     locate_package_root,
 )
+from muad_skill_sdk.skill_resources import (
+    DEFAULT_CONTEXT_LINES,
+    DEFAULT_SEARCH_HITS,
+    MAX_CONTEXT_LINES,
+    MAX_INLINE_SKILL_BYTES,
+    MAX_RESOURCE_PAGE_LINES,
+    MAX_SEARCH_HITS,
+    RESOURCE_PAGE_LINES,
+    ResourceNotTextError,
+    line_page,
+    resource_index,
+    search_literal,
+)
 from pydantic import JsonValue, ValidationError
 from redis.exceptions import RedisClusterException, RedisError
 
@@ -97,6 +112,7 @@ from ..metrics import (
     SKILL_EXECUTION_DURATION_SECONDS,
     SKILL_EXECUTION_METRIC,
     SKILL_LOAD_METRIC,
+    SKILL_OUTPUT_PATH_INVALID_METRIC,
     record_latency,
     record_outcome,
 )
@@ -107,12 +123,20 @@ from .worker_errors import WorkerResponseError
 
 LOAD_SKILL_TOOL = "load_skill"
 READ_SKILL_RESOURCE_TOOL = "read_skill_resource"
+SEARCH_SKILL_RESOURCE_TOOL = "search_skill_resource"
 EXECUTE_SKILL_TOOL = "execute_skill"
 SEARCH_SKILLS_TOOL = "search_skills"
 EXECUTE_TOOL = "execute"
-LOAD_SKILL_DESCRIPTION = "Load a skill manifest and its SKILL.md instructions with a reference if shortened."
+LOAD_SKILL_DESCRIPTION = (
+    "Load a skill manifest, its SKILL.md instructions and a bounded resource index. "
+    "Use read_skill_resource or search_skill_resource for references."
+)
 READ_SKILL_RESOURCE_TOOL_DESCRIPTION = (
-    "Read a file in a skill package by key and path. Continue a truncated result using next_offset_bytes."
+    "Read a text file in a skill package by key and path, page by line. "
+    "Continue with next_offset_line while truncated."
+)
+SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION = (
+    "Literal search inside one skill package text resource; returns line hits with optional context."
 )
 # 工具描述写清何时用；省略 query 列出全部（2026-11-21：空 query 曾把 Run 首轮判死）。
 SEARCH_SKILLS_DESCRIPTION = (
@@ -122,8 +146,6 @@ SEARCH_SKILLS_DESCRIPTION = (
     "entries, so a match can be passed straight to load_skill or execute target=skill."
 )
 
-MAX_RESOURCE_BYTES = 256 * 1024
-MAX_INLINE_SKILL_BYTES = 32 * 1024
 SKILL_RESOURCE_NOT_FOUND = "SKILL_RESOURCE_NOT_FOUND"
 SKILL_EXECUTION_FAILED = "SKILL_EXECUTION_FAILED"
 BACKGROUND_SUBMIT_FAILED = "BACKGROUND_SUBMIT_FAILED"
@@ -148,11 +170,15 @@ class WorkspaceShellContext:
     user_id: str
     agent_id: str
     run_id: str
+    quota_exempt: bool = False
+    locale: str = "zh-CN"
 
     def __post_init__(self) -> None:
         for field_name in ("tenant_id", "user_id", "agent_id", "run_id"):
             if not str(getattr(self, field_name)).strip():
                 raise ValueError(f"workspace shell {field_name} must not be empty")
+        if not self.locale.strip():
+            raise ValueError("workspace shell locale must not be empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,14 +527,21 @@ class SkillToolSet:
         skill = self._require_skill(arguments)
         package = await self._package(skill)
         raw = package.instructions.encode("utf-8")
+        resources, index_truncated = resource_index(package.root)
         data: dict[str, object] = {
             "manifest": _manifest_payload(package),
             "instructions": raw[:MAX_INLINE_SKILL_BYTES].decode("utf-8", errors="ignore"),
+            "resources": resources,
         }
-        if len(raw) > MAX_INLINE_SKILL_BYTES:
+        if len(raw) > MAX_INLINE_SKILL_BYTES or package.instructions_truncated:
             data["instructions_ref"] = {"skill_key": skill.key, "path": "SKILL.md"}
             data["instructions_truncated"] = True
-            logger.info("skill_instructions_truncated", extra={"skill_key": skill.key, "bytes": len(raw)})
+            logger.info(
+                "skill_instructions_truncated",
+                extra={"skill_key": skill.key, "bytes": len(raw)},
+            )
+        if index_truncated:
+            data["resource_index_truncated"] = True
         return ToolResult(json.dumps(data, ensure_ascii=False))
 
     async def read_skill_resource(
@@ -518,25 +551,89 @@ class SkillToolSet:
         relative = _require_string(arguments, "path")
         package = await self._package(skill)
         target = _resolve_resource(package.root, relative)
-        offset = arguments.get("offset_bytes", 0)
+        offset_line = arguments.get("offset_line", 0)
+        limit_lines = arguments.get("limit_lines", RESOURCE_PAGE_LINES)
+        if type(offset_line) is not int or offset_line < 0:
+            raise SkillToolError(
+                "COMMON_VALIDATION_ERROR", "offset_line must be a non-negative integer."
+            )
+        if (
+            type(limit_lines) is not int
+            or limit_lines < 1
+            or limit_lines > MAX_RESOURCE_PAGE_LINES
+        ):
+            raise SkillToolError(
+                "COMMON_VALIDATION_ERROR",
+                f"limit_lines must be in 1..{MAX_RESOURCE_PAGE_LINES}.",
+            )
         try:
-            with target.open("rb") as stream:
-                if type(offset) is not int or not 0 <= offset <= target.stat().st_size:
-                    raise SkillToolError("COMMON_VALIDATION_ERROR", "offset_bytes is outside the resource.")
-                stream.seek(offset)
-                data = stream.read(MAX_RESOURCE_BYTES + 1)
+            content, next_line, truncated, total_lines = await asyncio.to_thread(
+                line_page,
+                target,
+                offset_line=offset_line,
+                limit_lines=limit_lines,
+            )
+        except ResourceNotTextError as exc:
+            raise SkillToolError(
+                "SKILL_RESOURCE_NOT_TEXT",
+                f"resource is not UTF-8 text: {relative}; "
+                "copy the package instead of reading binary members",
+            ) from exc
         except OSError as exc:
             raise SkillToolError(
                 SKILL_RESOURCE_NOT_FOUND, f"resource is not readable: {relative}"
             ) from exc
-        truncated = len(data) > MAX_RESOURCE_BYTES
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        content = decoder.decode(data[:MAX_RESOURCE_BYTES], final=not truncated)
-        result: dict[str, object] = {"path": relative, "content": content}
-        if truncated:
-            result["next_offset_bytes"] = offset + MAX_RESOURCE_BYTES - len(decoder.getstate()[0])
-            result["truncated"] = True
+        result: dict[str, object] = {
+            "path": relative,
+            "content": content,
+            "next_offset_line": next_line,
+            "truncated": truncated,
+            "total_lines": total_lines,
+        }
         return ToolResult(json.dumps(result, ensure_ascii=False))
+
+    async def search_skill_resource(
+        self, arguments: Mapping[str, Any], *, call: ToolCall
+    ) -> ToolResult:
+        skill = self._require_skill(arguments)
+        relative = _require_string(arguments, "path")
+        query = _require_string(arguments, "query")
+        max_hits = arguments.get("max_hits", DEFAULT_SEARCH_HITS)
+        context_lines = arguments.get("context_lines", DEFAULT_CONTEXT_LINES)
+        if type(max_hits) is not int or not 1 <= max_hits <= MAX_SEARCH_HITS:
+            raise SkillToolError(
+                "COMMON_VALIDATION_ERROR", f"max_hits must be in 1..{MAX_SEARCH_HITS}."
+            )
+        if type(context_lines) is not int or not 0 <= context_lines <= MAX_CONTEXT_LINES:
+            raise SkillToolError(
+                "COMMON_VALIDATION_ERROR",
+                f"context_lines must be in 0..{MAX_CONTEXT_LINES}.",
+            )
+        package = await self._package(skill)
+        target = _resolve_resource(package.root, relative)
+        try:
+            hits, truncated = await asyncio.to_thread(
+                search_literal,
+                target,
+                query,
+                max_hits=max_hits,
+                context_lines=context_lines,
+            )
+        except ResourceNotTextError as exc:
+            raise SkillToolError(
+                "SKILL_RESOURCE_NOT_TEXT",
+                f"resource is not UTF-8 text: {relative}",
+            ) from exc
+        except OSError as exc:
+            raise SkillToolError(
+                SKILL_RESOURCE_NOT_FOUND, f"resource is not readable: {relative}"
+            ) from exc
+        return ToolResult(
+            json.dumps(
+                {"path": relative, "query": query, "hits": hits, "truncated": truncated},
+                ensure_ascii=False,
+            )
+        )
 
     async def execute_skill(
         self, arguments: Mapping[str, Any], *, call: ToolCall
@@ -628,17 +725,20 @@ class SkillToolSet:
                     timeout_sec=timeout_sec,
                     run_id=context.run_id,
                     platform_context=self._workspace_session_context(),
+                    quota_exempt=context.quota_exempt,
                 )
             )
         except SandboxError as exc:
             raise ToolError(
                 exc.code, exc.message, outcome_known=not exc.started
             ) from exc
+        except WorkspaceQuotaExceeded as exc:
+            raise _workspace_quota_error(exc, context.locale) from exc
         except WorkspaceError as exc:
             raise ToolError(exc.code, exc.message) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result)
+        return _workspace_result(result, context.locale)
 
     def _workspace_session_context(self) -> SkillPlatformContext | None:
         if self._platform_context is None:
@@ -677,11 +777,14 @@ class SkillToolSet:
                 command=_require_string(arguments, "command"), cwd=cwd.strip(),
                 timeout_sec=timeout_sec,
                 platform_context=platform, egress_broker=broker,
+                quota_exempt=context.quota_exempt,
             ))
         except SandboxError as exc:
             raise ToolError(
                 exc.code, exc.message, outcome_known=not exc.started,
             ) from exc
+        except WorkspaceQuotaExceeded as exc:
+            raise _workspace_quota_error(exc, context.locale) from exc
         except (WorkspaceError, SkillExecutionError) as exc:
             raise ToolError(exc.code, exc.message) from exc
         except PlatformAuthError as exc:
@@ -707,7 +810,7 @@ class SkillToolSet:
             raise ToolError(code, str(exc)) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result)
+        return _workspace_result(result, context.locale)
 
     async def _workspace_platform_scope(
         self, platform: SkillPlatformContext, call_id: str, timeout_sec: float,
@@ -826,7 +929,12 @@ class SkillToolSet:
                 input_schema=_input_schema(
                     {
                         "skill_key": _STRING_SCHEMA, "path": _STRING_SCHEMA,
-                        "offset_bytes": {"type": "integer", "minimum": 0},
+                        "offset_line": {"type": "integer", "minimum": 0},
+                        "limit_lines": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_RESOURCE_PAGE_LINES,
+                        },
                     },
                     ("skill_key", "path"),
                 ),
@@ -836,6 +944,34 @@ class SkillToolSet:
                 # 同上：references 正文同样属于内容投递
                 externalizable_result=False,
                 # 只读文件读取：按 skill_key 隔离资源锁（会写本工具的包缓存，异技能才可重叠）。
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=_skill_resource_key,
+            ),
+            ToolDefinition(
+                name=SEARCH_SKILL_RESOURCE_TOOL,
+                description=SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION,
+                input_schema=_input_schema(
+                    {
+                        "skill_key": _STRING_SCHEMA,
+                        "path": _STRING_SCHEMA,
+                        "query": _STRING_SCHEMA,
+                        "max_hits": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_SEARCH_HITS,
+                        },
+                        "context_lines": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": MAX_CONTEXT_LINES,
+                        },
+                    },
+                    ("skill_key", "path", "query"),
+                ),
+                effect=ToolEffect.READ,
+                handler=self.search_skill_resource,
+                capabilities=frozenset({ToolCapability.SKILL_RESOURCE}),
+                externalizable_result=False,
                 concurrency=ToolConcurrency.PARALLEL_READ,
                 resource_key=_skill_resource_key,
             ),
@@ -1116,9 +1252,25 @@ class SkillToolSet:
                 execution_id=execution_id,
                 run_id=context.run_id,
                 lease_sec=max(60.0, self._timeout_sec + 30.0),
+                quota_exempt=context.quota_exempt,
             )
         except WorkspaceQuotaExceeded as exc:
-            raise SkillToolError(ErrorCode.WORKSPACE_QUOTA_EXCEEDED.value, str(exc)) from exc
+            raise SkillToolError(
+                ErrorCode.WORKSPACE_QUOTA_EXCEEDED.value,
+                _quota_text(
+                    "workspace.quota_exceeded",
+                    exc.reason,
+                    *_quota_values(
+                        exc.reason,
+                        size_bytes=exc.size_bytes,
+                        file_count=exc.file_count,
+                        user_size_bytes=exc.user_size_bytes,
+                        user_file_count=exc.user_file_count,
+                        limits=exc.limits,
+                    ),
+                    context.locale,
+                ),
+            ) from exc
         except WorkspaceDeleting as exc:
             raise SkillToolError(ErrorCode.WORKSPACE_DELETING.value, str(exc)) from exc
         except WorkspaceUnavailable as exc:
@@ -1147,8 +1299,13 @@ class SkillToolSet:
         labels = {"source": str(skill.source)}
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
         record_latency(SKILL_EXECUTION_DURATION_SECONDS, result.duration_ms / 1000.0, labels)
-        if result.output_notice:
-            record_outcome(SANDBOX_OUTPUT_LIMIT_METRIC, result.output_notice, labels)
+        if result.output_notice in {"SKILL_OUTPUT_PATH_INVALID", "SANDBOX_OUTPUT_LIMIT"}:
+            metric = (
+                SKILL_OUTPUT_PATH_INVALID_METRIC
+                if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"
+                else SANDBOX_OUTPUT_LIMIT_METRIC
+            )
+            record_outcome(metric, result.output_notice, labels)
         if result.status is SkillExecutionStatus.TIMED_OUT:
             record_outcome(SANDBOX_TIMEOUT_METRIC, result.status.value, labels)
         # 执行日志只带关联字段与封闭状态；trace/request/tenant/user/agent/run 由 logging-kit
@@ -1341,21 +1498,19 @@ def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
 def _skill_tool_result(result: SkillExecutionResult, outputs: Sequence[Mapping[str, Any]]) -> ToolResult:
     if result.platform_window_limited:
         return _window_limited_result(result, outputs)
-    return ToolResult(
-        content=_execution_payload(result, outputs),
-        outcome=skill_result_outcome(
-            status=str(result.status),
-            stdout=result.stdout,
-            stderr=result.stderr,
-            result=result.result,
-            exit_code=result.exit_code,
-            output_truncated=result.output_truncated,
-            execution_status=result.execution_status,
-            business_conclusion=result.business_conclusion,
-            result_error_code=result.result_error_code,
-            execution_started=result.execution_started,
-        ),
+    outcome = skill_result_outcome(
+        status=str(result.status),
+        stdout=result.stdout,
+        stderr=result.stderr,
+        result=result.result,
+        exit_code=result.exit_code,
+        output_truncated=result.output_truncated,
+        execution_status=result.execution_status,
+        business_conclusion=result.business_conclusion,
+        result_error_code=result.result_error_code,
+        execution_started=result.execution_started,
     )
+    return ToolResult(content=_execution_payload(result, outputs, outcome), outcome=outcome)
 
 
 def _window_limited_result(
@@ -1388,7 +1543,11 @@ def _window_limited_result(
     )
 
 
-def _execution_payload(result: SkillExecutionResult, outputs: Sequence[Mapping[str, Any]] = ()) -> str:
+def _execution_payload(
+    result: SkillExecutionResult,
+    outputs: Sequence[Mapping[str, Any]] = (),
+    outcome: ExecutionOutcome | None = None,
+) -> str:
     payload: dict[str, Any] = {
         "status": result.status.value,
         "stdout": result.stdout,
@@ -1400,6 +1559,13 @@ def _execution_payload(result: SkillExecutionResult, outputs: Sequence[Mapping[s
         "output_notice": result.output_notice,
         "output_truncated": result.output_truncated,
     }
+    if outcome is not None and outcome.error_code:
+        # 失败分类回给模型：只有 stderr 自然语言时，模型容易把同一调用原样重发。
+        payload["error"] = {
+            "code": outcome.error_code,
+            "message": outcome.error_message,
+            "retryable": outcome.retryable,
+        }
     if result.execution_status is not None:
         payload["execution_status"] = result.execution_status.value
     if result.business_conclusion is not None:
@@ -1411,7 +1577,64 @@ def _execution_payload(result: SkillExecutionResult, outputs: Sequence[Mapping[s
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _workspace_result(result: Any) -> ToolResult:
+def _quota_values(
+    reason: str,
+    *,
+    size_bytes: int,
+    file_count: int,
+    user_size_bytes: int,
+    user_file_count: int,
+    limits: Any,
+) -> tuple[int, int | str]:
+    if reason == "workspace_size":
+        return size_bytes, limits.workspace_bytes if limits is not None else "?"
+    if reason == "workspace_files":
+        return file_count, limits.file_limit if limits is not None else "?"
+    if reason == "user_size":
+        return user_size_bytes, limits.user_bytes if limits is not None else "?"
+    return user_file_count, limits.file_limit if limits is not None else "?"
+
+
+def _quota_text(
+    key: str,
+    reason: str,
+    used: int,
+    limit: int | str,
+    locale: str,
+) -> str:
+    return agent_message(
+        key,
+        locale,
+        reason=agent_message(f"workspace.quota_reason.{reason}", locale),
+        used=used,
+        limit=limit,
+        command=agent_message("workspace.quota_cleanup_command", locale),
+    )
+
+
+def _workspace_quota_error(exc: WorkspaceQuotaExceeded, locale: str) -> ToolError:
+    used, limit = _quota_values(
+        exc.reason,
+        size_bytes=exc.size_bytes,
+        file_count=exc.file_count,
+        user_size_bytes=exc.user_size_bytes,
+        user_file_count=exc.user_file_count,
+        limits=exc.limits,
+    )
+    detail = {
+        "reason": agent_message(f"workspace.quota_reason.{exc.reason}", locale),
+        "used": str(used),
+        "limit": str(limit),
+    }
+    return ToolError(
+        exc.code,
+        _quota_text("workspace.quota_exceeded", exc.reason, used, limit, locale),
+        detail=detail,
+        diagnostic={"detail": detail},
+    )
+
+
+def _workspace_result(result: Any, locale: str) -> ToolResult:
     payload: dict[str, Any] = {
         "stdout": result.stdout,
         "stderr": result.stderr,
@@ -1423,6 +1646,19 @@ def _workspace_result(result: Any) -> ToolResult:
     platform_sessions = getattr(result, "platform_sessions", None)
     if platform_sessions:
         payload["platform_sessions"] = platform_sessions
+    warning = getattr(result, "quota_warning", None)
+    if isinstance(warning, WorkspaceQuotaWarning):
+        used, limit = _quota_values(
+            warning.reason,
+            size_bytes=warning.workspace.size_bytes,
+            file_count=warning.workspace.file_count,
+            user_size_bytes=warning.user.size_bytes,
+            user_file_count=warning.user.file_count,
+            limits=warning.limits,
+        )
+        payload["quota_warning"] = _quota_text(
+            "workspace.quota_warning", warning.reason, used, limit, locale
+        )
     return ToolResult(
         content=json.dumps(payload, ensure_ascii=False),
         outcome=shell_outcome(

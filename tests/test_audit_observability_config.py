@@ -237,7 +237,7 @@ async def _drive_metric_producing_requests(
     # 2) 内部 bind 失败路径（未知 bot → BOT_NOT_FOUND）
     bind = await http.post(
         "/internal/channel/bind",
-        headers=headers,
+        headers={**headers, "X-Internal-Service": TOKEN},
         json={
             "channel": "WECOM",
             "bot_id": f"b203-unknown-bot-{uuid.uuid4().hex[:8]}",

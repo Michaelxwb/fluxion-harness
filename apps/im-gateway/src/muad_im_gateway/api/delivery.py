@@ -28,6 +28,7 @@ from ..application.channel_delivery import ConsoleDeliveryPermission
 from ..application.platform_settings import resolve_platform_settings
 from ..application.ports import PlatformSettingsClient
 from ..application.progress import ActivityMessages
+from ..application.reply_locale import ReplyLocaleSettings
 from ..channels.base import (
     ArtifactDeliveryError,
     ArtifactDeliveryOutcome,
@@ -230,7 +231,7 @@ def _fingerprint(body: DeliveryRequest) -> str:
     `IDEMPOTENCY_MISMATCH`，而不是拿上一次的成功冒充这一次。
     """
     artifact = body.message.artifact
-    identity = {
+    identity: dict[str, object] = {
         "endpoint": DELIVERY_ENDPOINT,
         "tenant_id": body.tenant_id,
         "delivery_key": body.delivery_key,
@@ -250,6 +251,8 @@ def _fingerprint(body: DeliveryRequest) -> str:
             for item in body.message.attachments
         ),
     }
+    if body.file_only:
+        identity["file_only"] = True
     canonical = canonical_json(identity)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -340,7 +343,7 @@ async def _deliver_via_stream(
         await _release(held, body.delivery_key)
         _count_delivery("failed")
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-    if result is None:
+    if result is None or result.get("status") == "UNKNOWN":
         # 有界等待超时：命令可能稍后仍被 Connector 执行（at-least-once），但这里**不能**报成功。
         logger.warning("delivery_stream_result_timeout delivery_key=%s", body.delivery_key)
         await _release(held, body.delivery_key)
@@ -416,6 +419,8 @@ async def _terminal_locale(
             tenant_id,
             code,
         )
+        if isinstance(settings_client, ReplyLocaleSettings):
+            return await settings_client.fallback(tenant_id, catalog.default_locale)
         return catalog.default_locale
 
 
@@ -461,6 +466,7 @@ async def _build_command(
         payload={"question": True} if message.type == "question" else {},
         artifact=artifact,
         attachments=tuple(message.attachments),
+        file_only=body.file_only,
         delivery_key=body.delivery_key,
         target_key=body.target_key,
         delivery_attempt_id=body.delivery_attempt_id,
@@ -815,7 +821,11 @@ async def _deliver(
     if not isinstance(adapter, OutboundArtifactDelivery):
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
     return await adapter.deliver_artifact(
-        body.route, artifact, tenant_id=body.tenant_id, run_id=body.run_id
+        body.route,
+        artifact,
+        tenant_id=body.tenant_id,
+        run_id=body.run_id,
+        file_only=body.file_only,
     )
 
 
@@ -846,6 +856,7 @@ async def _deliver_with_attachments(
             attachment,
             tenant_id=body.tenant_id,
             run_id=body.run_id,
+            file_only=body.file_only,
         )
         if outcome.outcome == "DEGRADED":
             degraded.append(outcome)

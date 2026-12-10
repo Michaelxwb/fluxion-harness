@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from muad_im_connector.channels.wecom.sdk_port import WeComMediaRef
-from muad_im_core.inbound_batch import BatchSettings
+from muad_im_connector.platform_settings import ConnectorBatchSettings
 from muad_im_gateway.channels.base import AttachmentFetchError
 
 from tests.im_connector.test_runtime_inbound import _MemoryJournal, _message, _runtime
@@ -16,8 +16,10 @@ pytestmark = pytest.mark.unit
 
 
 class _Settings:
-    async def batch(self, tenant_id: str) -> BatchSettings:
-        return BatchSettings(quiet_ms=10, max_wait_ms=300, max_attachments=5)
+    async def batch(self, tenant_id: str) -> ConnectorBatchSettings:
+        return ConnectorBatchSettings(
+            quiet_ms=10, max_wait_ms=300, max_attachments=5, reply_target_ttl_sec=600
+        )
 
 
 class _SlowMedia:

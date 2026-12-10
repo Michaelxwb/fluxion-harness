@@ -1145,3 +1145,22 @@ async def test_run_busy_receipt_is_persisted_terminally_with_a_stable_delivery_k
     calls = len(runtime.run_requests)
     await pipeline.handle(adapter, envelope)
     assert len(runtime.run_requests) == calls, "已 ACK 的同一条消息不能再次执行"
+
+
+async def test_english_busy_and_settings_failure_feedback(catalog: MessageCatalog) -> None:
+    class InterruptibleSettings(_LocaleSettingsClient):
+        unavailable = False
+
+        async def fetch_snapshot(self, **kwargs: Any) -> PlatformSettingsSnapshot:
+            if self.unavailable:
+                raise AppError(str(ErrorCode.COMMON_INTERNAL_ERROR))
+            return await super().fetch_snapshot(**kwargs)
+
+    settings = InterruptibleSettings("en-US")
+    pipeline = _pipeline(FakeConsoleClient(), FakeRuntimeClient(), catalog=catalog, settings_client=settings)
+    adapter = FakeChannelAdapter()
+    await pipeline._refuse_overloaded(adapter, make_envelope())
+    assert _sent_texts(adapter) == [catalog.message("CHANNEL_BUSY", "en-US")]
+    settings.unavailable = True
+    await pipeline.handle(adapter, make_envelope())
+    assert _sent_texts(adapter)[-1] == catalog.message(str(ErrorCode.COMMON_INTERNAL_ERROR), "en-US")

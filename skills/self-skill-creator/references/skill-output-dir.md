@@ -32,6 +32,24 @@ output_dir.mkdir(parents=True, exist_ok=True)
 需要目录变量时应明确校验；缺失时报告错误，不回落到源码目录。
 Skill 根目录在正式执行中只读，不承载状态或结果。
 
+## 交付前自检
+
+`SKILL_OUTPUT_DIR` 不是工作目录：里面每个文件都会被平台登记成附件发给用户。跑完后必须列一遍：
+
+```python
+from pathlib import Path
+
+output_files = sorted(p.name for p in Path(os.environ["SKILL_OUTPUT_DIR"]).iterdir())
+# 逐个确认每个文件都是要交付给用户的结果
+```
+
+判断标准是用途，不是文件名或格式：逐个问“这个文件是不是用户这次要拿到的最终结果？”
+
+- 是：留在 `SKILL_OUTPUT_DIR`。
+- 不是：只要是为状态、缓存、分页游标、原始响应、调试日志、重试或临时过渡而写，就移到 `SKILL_DATA_DIR/<skill-name>/`（需要跨轮次保留）或 `/tmp`（一次性）。
+
+同一个文件名在不同 Skill 里可能是交付物，也可能只是过程数据；不要用文件名清单判断。
+
 ## 草稿测试
 
 使用同一 `draft_id` 分次运行真实草稿，验证前一次写入的状态能在下一次读取。

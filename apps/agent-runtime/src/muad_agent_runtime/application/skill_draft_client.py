@@ -12,6 +12,7 @@ import base64
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from muad_agent_core.skill.draft_shell import (
@@ -21,7 +22,7 @@ from muad_agent_core.skill.draft_shell import (
     DraftShellError,
     DraftShellRequest,
 )
-from muad_agent_core.skill.review_archive import review_archive_response
+from muad_agent_tools.ports import DraftArchive
 from muad_logging import get_logger
 
 INTERNAL_SERVICE_HEADER = "X-Internal-Service"
@@ -396,16 +397,47 @@ class ConsoleSkillDraftClient:
             "POST", f"/internal/skills/drafts/{draft_id}/submit", json=body
         )
 
-    async def review_archive(
-        self, key: str, *, tenant_id: str, owner_user_id: str, agent_id: str,
-    ) -> DraftShellArchive:
+    async def export_archive(
+        self, *, draft_id: str | None, key: str | None, tenant_id: str,
+        owner_user_id: str, agent_id: str, if_none_match: str | None,
+    ) -> DraftArchive:
+        try:
+            if draft_id is not None:
+                draft_id = str(uuid.UUID(draft_id))
+        except ValueError as exc:
+            raise DraftShellError("COMMON_VALIDATION_ERROR", "draft_id must be a UUID") from exc
+        suffix = f"{draft_id}/archive" if draft_id else f"by-key/{quote(key or '', safe='')}/review-archive"
         response = await self._send(
             "GET",
-            f"/internal/skills/drafts/by-key/{key}/review-archive",
+            f"/internal/skills/drafts/{suffix}",
             params={"tenant_id": tenant_id, "owner_user_id": owner_user_id, "agent_id": agent_id},
             accept="application/zip",
+            if_none_match=if_none_match,
         )
-        return review_archive_response(response, agent_id=agent_id)
+        try:
+            archive_id = str(uuid.UUID(response.headers["X-Draft-Id"]))
+            archive_key = response.headers["X-Draft-Key"]
+            revision = int(response.headers[REVISION_HEADER])
+            etag = response.headers["ETag"]
+            if (
+                response.status_code not in (200, 304)
+                or response.headers["X-Draft-Agent-Id"] != agent_id
+                or (draft_id is not None and draft_id != archive_id)
+                or (key is not None and key != archive_key)
+                or revision < 1
+                or not archive_key
+                or (response.status_code == 304 and etag != if_none_match)
+            ):
+                raise ValueError("invalid archive metadata")
+        except (KeyError, ValueError) as exc:
+            raise DraftShellError("COMMON_INTERNAL_ERROR", "draft archive identity is invalid") from exc
+        return DraftArchive(
+            content=response.content if response.status_code == 200 else None,
+            revision=revision,
+            draft_id=archive_id,
+            key=archive_key,
+            etag=etag,
+        )
 
     async def _call(
         self,
@@ -427,8 +459,11 @@ class ConsoleSkillDraftClient:
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
         accept: str = "application/json",
+        if_none_match: str | None = None,
     ) -> httpx.Response:
         headers = {"Accept": accept}
+        if if_none_match is not None:
+            headers["If-None-Match"] = if_none_match
         if self._service_token:
             headers[INTERNAL_SERVICE_HEADER] = self._service_token
         url = f"{self._base_url}{path}"

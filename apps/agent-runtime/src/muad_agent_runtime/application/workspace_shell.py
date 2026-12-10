@@ -16,6 +16,7 @@ from muad_agent_core.sandbox import (
     WorkspaceShellRunner,
     WorkspaceStore,
     build_sandbox_runner_from_settings,
+    sandbox_limits_from_settings,
     workspace_layout_from_settings,
 )
 from muad_common import SharedSettings, process_settings
@@ -63,6 +64,7 @@ def build_workspace_shell_runner(
         profile=SandboxProfile.UNTRUSTED,
         network=True,
         dev_unsafe=dev_unsafe,
+        limits=sandbox_limits_from_settings(settings),
     )
     cached: list[SandboxRunner] = []
 

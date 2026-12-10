@@ -44,19 +44,21 @@ python3 scripts/run.py --company-id 123 --company-id 456 --start "2026-11-07 10:
 
 ```json
 {
+  "target": "skill",
   "skill_key": "monitor-mssp-events",
   "argv": ["--company-id", "123", "--company-id", "456", "--start", "2026-11-07 10:00", "--end", "2026-11-07 10:10"]
 }
 ```
 
-默认入口使用 `execute_skill`；其它入口（例如客户解析）使用 `run_skill_script`，
-增加 `"script": "resolve_customer.py"`，并传 `"argv": ["--company", "客户名称"]`。
-`input` 独立写入 JSON stdin，不自动映射为 CLI 参数；已有 JSON Skill 可以继续只传 `input`。
+执行入口统一是 `execute(target="skill", ...)`；`execute_skill` / `run_skill_script`
+不是可调用别名，`target="skill"` 也不接受 `script`。客户解析等额外脚本要么并入
+默认入口（例如 `--phase`），要么作为独立 Skill 提供；草稿试跑用 `execute(target="draft", ...)`。
+声明 `invocation=stdin` 时，`input` 独立写入 JSON stdin，不自动映射为 CLI 参数；argv 通道只用 `argv`，二者不能混用。
 Python 的 `-E -s -B` 由平台注入，保留相邻模块导入；参数按数组传递，空格、重复开关和
 JSON 字符串不经过 shell 拆词或展开。参数类型、编码、项数和字节上限由共享
 `validate_skill_argv` 校验。
 
-ASYNC `execute_skill` 将 `argv` 冻结到 execution snapshot，随操作持久化并进入 snapshot hash
+ASYNC `execute(target="skill")` 将 `argv` 冻结到 execution snapshot，随操作持久化并进入 snapshot hash
 与幂等指纹；Worker 重试读取原数组，不改写业务 `input_json`。同一 call 更换参数会返回
 `IDEMPOTENCY_MISMATCH`。
 
@@ -71,7 +73,7 @@ ASYNC `execute_skill` 将 `argv` 冻结到 execution snapshot，随操作持久�
 
 样本的 GPT/AV/C2 分支还会从同级目录或环境配置定位 `mssp-event-push-content`，而当前
 沙箱只挂载本次 Skill 包；对应会话 broker 也绑定本次 Skill 身份。跨 Skill 子进程调用
-需要另行设计受授权的依赖执行能力，不能仅靠 `argv` 或 workspace_shell 宣称全链路兼容。
+需要另行设计受授权的依赖执行能力，不能仅靠 `argv` 或工作区执行（`execute(target="workspace")`）宣称全链路兼容。
 
 | 老 Skill 现状 | 新契约 | 说明 |
 |---|---|---|
@@ -144,9 +146,11 @@ Skill key 由 `SKILL.md` 的 `name` 生成，默认脚本取 manifest 的 `entry
 新平台的业务 Skill 模板见 `skills/_templates/business-skill-python/`；`smoke_platform` 的端到端样例见
 `skills/smoke-platform-sample/` 与 `tools/fake-business-platform/`。
 
-### 2.1.1 Skill 的执行入口：只用 `execute_skill`
+### 2.1.1 Skill 的执行入口：只用 `execute(target="skill")`
 
-平台对模型只暴露 `execute_skill` 一个 Skill 执行入口；`run_skill_script` 默认不注册（仅调试开关下可用）。这样用户和模型都不需要判断"该调哪个工具"。
+平台对模型只暴露 `execute` 一个执行入口；Skill 用 `target="skill"`，草稿试跑用 `target="draft"`。`execute_skill` / `run_skill_script` 不是可调用别名；用户和模型不需要判断"该调哪个工具"。
+
+可执行 Skill 的 `SKILL.md` 必须声明 `invocation_contract`（`version`、`invocation=argv|stdin`、参数 `schema`）；缺失或非法时不会进入可执行目录，也不会被调度。
 
 多 Phase / 多子脚本的旧 Skill，在**接入层**加一个薄分发器（不改业务逻辑）：
 
@@ -156,22 +160,24 @@ Skill key 由 `SKILL.md` 的 `name` 生成，默认脚本取 manifest 的 `entry
 - `SKILL.md` 写清"用户意图 → `--phase` 参数"，模型始终调用：
 
 ```text
-execute_skill(skill_key="policy-check-mssp", argv=["--phase", "2", "--latest"])
+execute(target="skill", skill_key="policy-check-mssp", argv=["--phase", "2", "--latest"])
 ```
 
-不要为了适配而改业务逻辑：Phase 脚本保持原样，本地仍可单独运行。`run_skill_script` 只在调试时显式打开，不能作为技能的正常入口。
+不要为了适配而改业务逻辑：Phase 脚本保持原样，本地仍可单独运行。调试也走 `execute`，不能绕过契约直接调用隐藏脚本入口。
 
 ### 2.2 登录态：session-manager 替代 cookies.txt
 
-迁移到统一执行级入口，按稳定平台 key 获取：
+迁移到统一执行级入口，按 Skill 身份获取；平台集合来自 manifest 的 `platforms`，脚本里不调 `--platform`：
 
 ```python
 import json
 import subprocess
 
+SKILL_NAME = "login-mssp-platform"  # 与 muad.skill.json 的 name 一致
+
 info = json.loads(
     subprocess.check_output(
-        ["session-manager", "get-state", "--platform", "mssp"],
+        ["session-manager", "get-state", "--skill-name", SKILL_NAME],
         text=True,
     )
 )
@@ -183,6 +189,7 @@ expires_at = platform["expiresAt"]
 ```
 
 - 不再需要 `cookies.txt`；把历史文件从包中删除。
+- Skill 脚本用 `--skill-name <skill>`，不要用 `--platform`；多平台 Skill 读取同一个 state 文件的多个 `platforms.<key>`。
 - 不要自行拼 Cookie header 后写入日志；需要时按 `requestProfile.csrf` / `staticHeaders` 使用。
 - 未授权平台会返回 `PLATFORM_SESSION_REQUIRED`；Redis/session store 不可用返回
   `PLATFORM_SESSION_STORE_UNAVAILABLE`。
@@ -273,7 +280,7 @@ tests/acceptance/user_skill_sandbox/fixtures/legacy_skills/
 1. 记录原始包 `sha256sum login-mssp-platform.zip`，确认上传的包与生产包一致（不做任何修改）。
 2. 通过 Console 上传并批准该包，绑定测试 Agent；记录 `skill_id` / `artifact_id`。
 3. 用真实 mssp 用户完成一次平台登录（Console 平台设置/凭据页），确认会话可用。
-4. 在 Console 对话中让该 Agent 执行 `login-mssp-platform`（`execute_skill`），或触发既有
+4. 在 Console 对话中让该 Agent 执行 `login-mssp-platform`（`execute(target="skill", skill_key="login-mssp-platform")`），或触发既有
    Run；记录 `run_id` / `execution_id`。
 5. 从执行结果/运行日志读取 stdout JSON，逐项核对：
    - 退出码为 `0`；
@@ -315,7 +322,7 @@ tests/acceptance/user_skill_sandbox/fixtures/legacy_skills/
 | tenant / skill / artifact | `...` / `...`（UUID） |
 | run_id / execution_id | `...` |
 | 平台 | mssp 平台实例 key + 配置版本（不写凭据） |
-| 命令 | `execute_skill(skill_key=...)` 或触发路径 |
+| 命令 | `execute(target="skill", skill_key=...)` 或触发路径 |
 | 退出码 | `0` |
 | stdout 关键字段 | `platforms`、`expiresAt`、`sessionStateFile` 路径、`baseUrl`（脱敏） |
 | Cookie | 只记录名称列表/数量/`readable=true`，**不记录值** |
@@ -367,27 +374,32 @@ tests/acceptance/user_skill_sandbox/fixtures/legacy_skills/
 | 老 Skill 形态 | 新 payload | 说明 |
 |---|---|---|
 | 只在固定时间发一句提醒 | `REMINDER` | 无模型、无工具 |
-| 固定 `run.py` + 固定参数 | `SKILL_PLAN` | `input` 走 stdin，`argv` 追加到脚本 |
+| 固定 `run.py` + 固定参数 | `SKILL_PLAN` | 按 `invocation_contract` 选通道：`invocation=stdin` 时 `input` 走 stdin，`invocation=argv` 时 `argv` 追加到脚本；二者不能混用 |
 | 需要模型判断/多工具/对话上下文 | `AGENT_TURN` | prompt + `tools_allow` + 平台预算 |
+
+可执行 Skill 必须声明 `invocation_contract`；定时任务新 Draft 必须声明，对话调用按声明校验。
+`invocation=argv` 时只收 `argv`、`input` 必须为空；`invocation=stdin` 时只收 `input`、`argv` 必须为空。
 
 用户不需要选 `mode`；模型根据业务意图生成 payload，平台校验后出确认卡片。
 
 ### 7.2 CLI 与 stdin 分离
 
-旧脚本用 `argparse` 时，把业务参数放 `argv`：
+旧脚本用 `argparse` 且 `invocation_contract.invocation=argv` 时，把业务参数放 `argv`：
 
 ```json
 {
   "kind": "SKILL_PLAN",
   "skill_id": "f314c19f-...",
-  "input": {"company_id": "22921947"},
   "argv": ["--company-id", "22921947", "--date", "{{previous_day}}", "--no-wecom-push"],
   "window": {"kind": "DAY", "offset": -1}
 }
 ```
 
+`invocation=stdin` 的 Skill 改为只给 `input`（例如 `{"company_id": "22921947", "date": "{{previous_day}}"}`），`argv` 为空。
+
 - `input` 只写 JSON stdin，不会自动映射成 CLI 参数；
 - `argv` 只放脚本路径之后的参数，不含 `python3`、解释器选项或脚本路径；
+- 二者按 `invocation_contract` 二选一：argv 通道不传 `input`，stdin 通道不传 `argv`；
 - 时间变量在 fire 时按 IANA 时区渲染并冻结，重试复用同一份值；
 - 旧脚本里的“每天几点跑”逻辑要删除，由 cron/once 承担。
 
@@ -396,12 +408,11 @@ tests/acceptance/user_skill_sandbox/fixtures/legacy_skills/
 - 用户产物只写 `SKILL_OUTPUT_DIR`；平台登记为本次执行的 `OUTPUT` 附件；
 - Web 任务中心始终可读；是否企微推送由 Job 的 `delivery` 显式决定；
 - Skill 不再自己调用 webhook/发送接口；平台按消息附件统一 pull/push；
-- 失败时返回结构化 `ok=false` + `code` + `message` + `retryable` 失败信封（stderr 最后一个
-  JSON 对象），退出码非零；不要捕获异常后 `exit 0`。
+- 失败时在 stderr 最后一行输出结构化 `error` 信封（`code` / `message` / `retryable`），退出码非零；不要捕获异常后 `exit 0`。
 
 ### 7.4 验收
 
-- [ ] 老 Skill 可由 `SKILL_PLAN` 调用，`input` 与 `argv` 分别到达 stdin/CLI；
+- [ ] 老 Skill 可由 `SKILL_PLAN` 调用，且只按声明的 `invocation_contract` 到达 stdin 或 CLI（argv 通道不收 `input`，stdin 通道不收 `argv`）；
 - [ ] 报告文件出现在任务中心附件中，checksum 与文件一致；
 - [ ] 无变化时使用 `record_result(no_change)`（AGENT_TURN）或空输出（SKILL_PLAN），
       不输出 `NO_REPLY` 等内部 token；

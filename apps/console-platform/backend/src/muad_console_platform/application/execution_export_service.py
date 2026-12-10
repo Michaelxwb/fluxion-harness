@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -16,8 +17,8 @@ from ..infrastructure.repositories.execution_export_repository import (
     ExecutionExportRepository,
 )
 from ..metrics import EXECUTION_EXPORT_METRIC, FAILED_STATUS, SUCCESS_STATUS, record_outcome
-from .execution_diagnosis import build_diagnosis
-from .execution_export_render import RenderedExport, render_report
+from .execution_diagnosis import Diagnosis, build_diagnosis
+from .execution_export_render import ExecutionExportTooLarge, RenderedExport, render_report
 from .execution_export_settings import ExecutionExportSettings
 from .execution_export_view import build_report
 
@@ -34,6 +35,8 @@ class ExportedExecution:
     truncated: bool
     complete: bool
     event_count: int
+    omitted_events: int | None
+    total_events: int | None
 
 
 def _format(value: str) -> str:
@@ -96,11 +99,20 @@ class ExecutionExportService:
         normalized = _format(store_format)
         try:
             bundle: ExecutionExportBundle | None = await bundle_factory()
+            await self._repository.release()
             if bundle is None:
                 raise AppError(ErrorCode.COMMON_NOT_FOUND)
-            diagnosis = build_diagnosis(bundle)
-            report = build_report(bundle, diagnosis, locale=locale)
-            rendered: RenderedExport = render_report(report, normalized, max_bytes=self._settings.max_bytes)
+            def _render() -> tuple[Diagnosis, RenderedExport]:
+                diagnosis = build_diagnosis(bundle)
+                report = build_report(bundle, diagnosis, locale=locale)
+                return diagnosis, render_report(
+                    report,
+                    normalized,
+                    max_bytes=self._settings.max_bytes,
+                    max_events=self._settings.max_events,
+                )
+
+            diagnosis, rendered = await asyncio.to_thread(_render)
             filename = f"{kind.lower()}-{execution_id}-{diagnosis.outcome.lower()}.{rendered.extension}"
             logger.info(
                 "execution_export",
@@ -108,9 +120,11 @@ class ExecutionExportService:
                     "kind": kind,
                     "execution_id": str(execution_id),
                     "format": normalized,
-                    "event_count": len(report.get("timeline", [])),
-                    "truncated": bool(report.get("truncation", {}).get("truncated")),
-                    "complete": bool(report.get("data_quality", {}).get("complete")),
+                    "event_count": rendered.event_count,
+                    "omitted_events": rendered.omitted_events,
+                    "total_events": rendered.total_events,
+                    "truncated": rendered.truncated,
+                    "complete": rendered.complete,
                     "size_bytes": len(rendered.content),
                 },
             )
@@ -119,6 +133,13 @@ class ExecutionExportService:
                 SUCCESS_STATUS,
                 {"kind": kind, "format": normalized},
             )
+        except ExecutionExportTooLarge as exc:
+            record_outcome(
+                EXECUTION_EXPORT_METRIC,
+                "ATTACHMENT_TOO_LARGE",
+                {"kind": kind, "format": normalized},
+            )
+            raise AppError(ErrorCode.ATTACHMENT_TOO_LARGE) from exc
         except AppError as error:
             record_outcome(
                 EXECUTION_EXPORT_METRIC,
@@ -137,7 +158,9 @@ class ExecutionExportService:
             content=rendered.content,
             media_type=rendered.media_type,
             filename=filename,
-            truncated=bool(report.get("truncation", {}).get("truncated")),
-            complete=bool(report.get("data_quality", {}).get("complete")),
-            event_count=len(report.get("timeline", [])),
+            truncated=rendered.truncated,
+            complete=rendered.complete,
+            event_count=rendered.event_count,
+            omitted_events=rendered.omitted_events,
+            total_events=rendered.total_events,
         )

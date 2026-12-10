@@ -13,6 +13,7 @@ from muad_agent_core.skill.draft_shell import DraftShellChange, DraftShellError
 from muad_agent_core.tools import ToolCall, ToolError
 from muad_agent_runtime.application.draft_tools import DRAFT_TOOL_NAMES, SkillDraftTools
 from muad_agent_runtime.application.skill_draft_client import ConsoleSkillDraftClient
+from muad_agent_tools.ports import PackageArchive
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,7 @@ def test_definitions_expose_one_action_tool() -> None:
         "import",
     }
     assert "artifact_id" in schema["properties"]
+    assert "skill_key" in schema["properties"]
     assert schema["additionalProperties"] is False
 
 
@@ -207,6 +209,8 @@ def test_description_states_path_base_and_submit_keeps_the_draft() -> None:
     assert "relative to the draft root" in description
     assert 'path=""' in description
     assert "does not release or delete" in description
+    assert "skill_key" in description
+    assert "read_skill_resource" in description
 
 
 async def test_read_defaults_to_the_draft_root_listing() -> None:
@@ -407,6 +411,16 @@ class _FakePackages:
         return self._data
 
 
+class _FakeCatalog:
+    def __init__(self, package: PackageArchive | None) -> None:
+        self._package = package
+        self.calls: list[str] = []
+
+    async def raw_package(self, skill_key: str) -> PackageArchive | None:
+        self.calls.append(skill_key)
+        return self._package
+
+
 def _zip_bytes(members: list[tuple[str, bytes]]) -> bytes:
     import io
     import zipfile
@@ -448,6 +462,76 @@ async def test_import_writes_every_member_in_one_cas() -> None:
     assert payload["revision"] == 5
 
 
+async def test_import_from_effective_skill_reads_the_snapshot_package() -> None:
+    """基于已生效 Skill 建草稿：直接取当前 Run 快照包，不经过导出工具/授权。"""
+    client = _FakeClient()
+    catalog = _FakeCatalog(
+        PackageArchive(
+            content=_zip_bytes(
+                [
+                    ("SKILL.md", b"# base\n"),
+                    ("scripts/run.py", b"print(1)\n"),
+                    ("assets/logo.png", bytes(range(16))),
+                ]
+            ),
+            checksum="sha256:" + "a" * 64,
+            version="1.2.3",
+        )
+    )
+    tools = SkillDraftTools(client, _Context(), catalog=catalog)
+
+    payload = json.loads(
+        await tools.import_package(
+            {"key": "base-copy", "skill_key": "base-skill"}, call_id="c1"
+        )
+    )
+
+    assert catalog.calls == ["base-skill"]
+    assert [call[0] for call in client.calls] == ["create", "apply"]
+    assert [change.path for change in client.calls[1][2]["changes"]] == [
+        "SKILL.md",
+        "scripts/run.py",
+        "assets/logo.png",
+    ]
+    assert payload["skill_key"] == "base-skill"
+    assert payload["version"] == "1.2.3"
+    assert payload["imported_files"] == ["SKILL.md", "scripts/run.py", "assets/logo.png"]
+    assert "artifact_id" not in payload
+
+
+async def test_import_from_missing_effective_skill_reports_not_effective() -> None:
+    client = _FakeClient()
+    tools = SkillDraftTools(client, _Context(), catalog=_FakeCatalog(None))
+
+    payload = await _payload(
+        tools.import_package({"key": "base-copy", "skill_key": "missing"}, call_id="c1")
+    )
+
+    assert payload["error"]["code"] == "SKILL_NOT_EFFECTIVE"
+    assert not [call for call in client.calls if call[0] == "apply"]
+
+
+async def test_import_rejects_artifact_id_and_skill_key_together() -> None:
+    client = _FakeClient()
+    tools = SkillDraftTools(
+        client,
+        _Context(),
+        packages=_FakePackages(_zip_bytes([("SKILL.md", b"x")])),
+        catalog=_FakeCatalog(None),
+    )
+
+    payload = await _payload(
+        tools.import_package(
+            {"key": "base-copy", "artifact_id": "artifact-1", "skill_key": "base"},
+            call_id="c1",
+        )
+    )
+
+    assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert "mutually exclusive" in payload["error"]["message"]
+    assert client.calls == []
+
+
 async def test_import_with_draft_id_fetches_the_current_revision() -> None:
     """按 draft_id 寻址时解析不出 revision —— 先取元信息，再由 apply 的 CAS 兜并发。"""
     client = _FakeClient()
@@ -472,7 +556,7 @@ async def test_import_surfaces_reader_errors_without_writing() -> None:
     )
     assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
     assert "压缩包" in payload["error"]["message"]
-    assert [call[0] for call in client.calls] == ["create"]
+    assert client.calls == []
 
 
 async def test_import_rejects_an_illegal_member_before_any_write() -> None:
@@ -484,7 +568,7 @@ async def test_import_rejects_an_illegal_member_before_any_write() -> None:
         )
     )
     assert payload["error"]["code"] == "DRAFT_PATH_INVALID"
-    assert [call[0] for call in client.calls] == ["create"]
+    assert client.calls == []
 
 
 async def test_import_without_reader_is_an_explicit_error() -> None:
@@ -494,3 +578,41 @@ async def test_import_without_reader_is_an_explicit_error() -> None:
         )
     )
     assert payload["error"]["code"] == "COMMON_INTERNAL_ERROR"
+
+
+async def test_archive_by_id_and_key_use_the_same_conditional_contract() -> None:
+    draft_id = "00000000-0000-0000-0000-000000000021"
+    etag = f'"{draft_id}-r4"'
+    context = _Context()
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        unchanged = request.headers.get("If-None-Match") == etag
+        return httpx.Response(
+            304 if unchanged else 200,
+            content=b"" if unchanged else b"zip",
+            headers={
+                "X-Draft-Id": draft_id,
+                "X-Draft-Key": "demo",
+                "X-Draft-Agent-Id": context.agent_id,
+                "X-Draft-Revision": "4",
+                "ETag": etag,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = ConsoleSkillDraftClient("http://console.test", client=http)
+        tools = SkillDraftTools(client, context)
+        archive = await tools.archive(draft_id=draft_id)
+        unchanged = await tools.archive(key="demo", if_none_match=archive.etag)
+        reviewed = await tools.review_archive("demo")
+
+    assert archive.content == b"zip"
+    assert unchanged.content is None
+    assert unchanged.draft_id == archive.draft_id == draft_id
+    assert unchanged.revision == archive.revision == 4
+    assert reviewed.zip_bytes == archive.content and reviewed.revision == archive.revision
+    assert requests[0].url.path.endswith(f"/{draft_id}/archive")
+    assert requests[1].url.path.endswith("/by-key/demo/review-archive")
+    assert requests[1].url.params["owner_user_id"] == context.owner_user_id

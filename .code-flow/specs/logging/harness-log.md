@@ -1,5 +1,8 @@
 ---
-{"description": "日志、trace 与脱敏", "next_rule": 1}
+{
+  "description": "日志、trace 与脱敏",
+  "next_rule": 2
+}
 ---
 
 # harness-log
@@ -7,6 +10,8 @@
 ## Rules
 
 - [RULE-log-001] 所有服务统一使用 logging-kit，仅配置 `LOG_DIR`（另读 `LOG_LEVEL`，缺省 `INFO`；非法级别直接 `raise ValueError` 而非静默回退；`console=True` 为默认值，会额外挂一个 stdout handler）；日志按 `service/YYYY-MM-DD.log` 输出**单行文本**：`YYYY-MM-DD HH:mm:ss.SSS ±ZZZZ [LEVEL] service logger message | key=value ...`，自动携带 `trace_id/request_id/tenant_id` 等关联字段（空串不打印），并对 Authorization/Cookie/api_key/access_token/refresh_token/secret/password 等敏感字段脱敏。
+
+- [RULE-001] bwrap 自身启动失败记录带关联身份的限长 warning；匹配已知启动前缀的失败同时置 execution_started=False 并按启动失败重试，其他 bwrap stderr 仅作诊断。
 
 ## Conventions
 
@@ -36,3 +41,7 @@
 ## Avoid
 
 - 违反上述任一规则的实现必须修复；与此 Spec 冲突的文档以本 Spec 与 `docs/` V1.4 为准。
+
+## Applied Deltas
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-014#DELTA-002","op":"add","rule":"RULE-001","payload_sha256":"641e3cd8fe76ff3b917351657918af29d2f5cba40a58471524e387661231caef","at":"2026-12-09T15:44:42.148Z"}

@@ -1,0 +1,24 @@
+[project]
+name = "muad-agent-tools"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "muad-agent-core",
+  "muad-contracts",
+  "muad-logging",
+]
+
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["py.typed"]
+
+[tool.uv.sources]
+muad-agent-core = { workspace = true }
+muad-contracts = { workspace = true }
+muad-logging = { workspace = true }

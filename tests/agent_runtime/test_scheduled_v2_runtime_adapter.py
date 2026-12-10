@@ -387,12 +387,13 @@ async def test_bootstrap_builds_the_single_production_factory() -> None:
             "model": httpx.AsyncClient(),
             "mcp": httpx.AsyncClient(),
             "egress": httpx.AsyncClient(),
+            "control": httpx.AsyncClient(),
         },
     )()
     try:
         factory = main._build_executor_factory(settings, pools, object())  # noqa: SLF001
     finally:
-        for client in (pools.model, pools.mcp, pools.egress):
+        for client in (pools.model, pools.mcp, pools.egress, pools.control):
             await client.aclose()
     assert isinstance(factory, functools.partial)
     assert factory.func is default_executor_factory

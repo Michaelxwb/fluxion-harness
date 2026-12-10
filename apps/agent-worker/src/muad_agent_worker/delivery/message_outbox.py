@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from muad_api import inc_counter
 from muad_common import SharedSettings
 from muad_contracts import MessageDeliveryEnqueueRequest
 from muad_contracts.platform_settings import PlatformSettings
@@ -25,7 +26,7 @@ from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClie
 from ..application.schedule_attention import flag_schedule_attention
 from ..application.task_message_outbox import OUTBOX_PENDING
 from ..infrastructure.models.task import TaskMessageOutbox
-from ..metrics import record_loop_tick
+from ..metrics import MESSAGE_OUTBOX_SETTINGS_FAILURES_METRIC, record_loop_tick
 from .message_outbox_client import (
     MessageOutboxClientProtocol,
     MessageOutboxRejected,
@@ -41,6 +42,7 @@ OUTBOX_LEASE_SEC = 300
 #: 没有结论时的退避上限；设置不可读时也用这个固定值，不猜租户策略。
 MAX_BACKOFF_SEC = 3600
 SETTINGS_RETRY_SEC = 30
+SETTINGS_FAILURE_WARN_THRESHOLD = 5
 CODE_SETTINGS_UNAVAILABLE = "PLATFORM_SETTINGS_UNAVAILABLE"
 CODE_PAYLOAD_INVALID = "MESSAGE_OUTBOX_PAYLOAD_INVALID"
 CODE_ATTEMPTS_EXHAUSTED = "MESSAGE_OUTBOX_ATTEMPTS_EXHAUSTED"
@@ -70,6 +72,7 @@ class _ClaimedOutbox:
     route_json: dict[str, Any]
     payload_json: dict[str, Any]
     attempts: int
+    attempts_before: int
 
 
 class TaskMessageOutboxLoop:
@@ -89,13 +92,18 @@ class TaskMessageOutboxLoop:
             settings_client or NullPlatformSettingsClient()
         )
         self._owner = lease_owner or f"message-outbox-{uuid.uuid4()}"
+        #: 进程内连续设置失败计数；成功即清零，不跨进程持久化。
+        self._settings_failures: dict[str, int] = {}
 
     async def run_forever(self) -> None:
         while True:
             try:
                 for _ in range(self._settings.delivery_batch_size):
-                    if await self.run_once() is None:
+                    outcome = await self.run_once()
+                    if outcome is None:
                         break
+                    # 单条完成即心跳：20 条慢投递不能等整批结束才证明循环还活着。
+                    record_loop_tick("worker.message_outbox", "ok")
             except Exception:
                 record_loop_tick("worker.message_outbox", "failed")
                 logger.exception("message_outbox_loop_tick_failed")
@@ -110,7 +118,7 @@ class TaskMessageOutboxLoop:
             return None
         platform = await self._platform_for(claimed.tenant_id)
         if platform is None:
-            await self._schedule_retry(
+            await self._schedule_settings_retry(
                 claimed,
                 moment=moment,
                 code=CODE_SETTINGS_UNAVAILABLE,
@@ -205,6 +213,7 @@ class TaskMessageOutboxLoop:
             )
             if row is None:
                 return None
+            attempts_before = int(row.attempts)
             row.attempts += 1
             row.lease_owner = self._owner
             row.lease_until = moment + timedelta(seconds=OUTBOX_LEASE_SEC)
@@ -219,6 +228,7 @@ class TaskMessageOutboxLoop:
                 route_json=dict(row.route_json or {}),
                 payload_json=dict(row.payload_json or {}),
                 attempts=int(row.attempts),
+                attempts_before=attempts_before,
             )
 
     async def _platform_for(self, tenant_id: str) -> PlatformSettings | None:
@@ -226,16 +236,28 @@ class TaskMessageOutboxLoop:
 
         try:
             snapshot = await self._settings_client.fetch_snapshot(tenant_id=tenant_id)
-            return resolve_platform_settings(
+            resolved = resolve_platform_settings(
                 snapshot, batch_platform_limit=self._settings.batch_platform_limit
             )
         except Exception:
+            consecutive = self._settings_failures.get(tenant_id, 0) + 1
+            self._settings_failures[tenant_id] = consecutive
+            inc_counter(MESSAGE_OUTBOX_SETTINGS_FAILURES_METRIC, 1)
             logger.warning(
-                "message_outbox_platform_settings_unavailable tenant_id=%s",
+                "message_outbox_platform_settings_unavailable tenant_id=%s consecutive=%s",
                 tenant_id,
+                consecutive,
                 exc_info=True,
             )
+            if consecutive == SETTINGS_FAILURE_WARN_THRESHOLD:
+                logger.warning(
+                    "message_outbox_platform_settings_repeated_failure tenant_id=%s consecutive=%s",
+                    tenant_id,
+                    consecutive,
+                )
             return None
+        self._settings_failures.pop(tenant_id, None)
+        return resolved
 
     async def _mark_applied(self, claimed: _ClaimedOutbox, moment: datetime) -> None:
         async with self._sessions() as session, session.begin():
@@ -300,6 +322,41 @@ class TaskMessageOutboxLoop:
                     update_time=moment,
                 )
                 .execution_options(synchronize_session=False)
+            )
+
+    async def _schedule_settings_retry(
+        self,
+        claimed: _ClaimedOutbox,
+        *,
+        moment: datetime,
+        code: str,
+        delay_sec: int,
+    ) -> None:
+        """设置故障不消耗发送预算：CAS 把 attempts 恢复为领取前的值。"""
+        async with self._sessions() as session, session.begin():
+            updated = await session.scalar(
+                update(TaskMessageOutbox)
+                .where(
+                    TaskMessageOutbox.id == claimed.outbox_id,
+                    TaskMessageOutbox.status == OUTBOX_PENDING,
+                    TaskMessageOutbox.lease_owner == self._owner,
+                    TaskMessageOutbox.attempts == claimed.attempts,
+                )
+                .values(
+                    attempts=claimed.attempts_before,
+                    lease_owner=None,
+                    lease_until=None,
+                    next_attempt_at=moment + timedelta(seconds=delay_sec),
+                    last_error_code=code[:64],
+                    update_time=moment,
+                )
+                .returning(TaskMessageOutbox.id)
+                .execution_options(synchronize_session=False)
+            )
+        if updated is None:
+            logger.warning(
+                "message_outbox_settings_retry_lost",
+                extra={"outbox_id": str(claimed.outbox_id), "tenant_id": claimed.tenant_id},
             )
 
     async def _mark_failed(

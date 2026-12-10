@@ -73,6 +73,8 @@ class TaskOutcome:
     execution_status: str | None = None
     failure_layer: str | None = None
     exit_code: int | None = None
+    #: 宿主确认命令未启动（父进程 spawn 或沙箱前置启动失败）；只有明确 False 才可安全重试。
+    execution_started: bool | None = None
     retryable: bool | None = None
     evidence_preview: str = ""
     output_truncated: bool | None = None
@@ -99,9 +101,12 @@ def classify_failure(
     error_code: str,
     error_message: str,
     retryable: bool,
+    execution_started: bool | None = None,
 ) -> FailureOutcome:
     """把一次执行失败归成显式收尾裁决。
 
+    - **确认未启动**（`execution_started=False`）没有外部副作用，可安全重试；这条事实
+      优先于冻结 retry_safety，但仍受任务 `max_attempts`/退避预算约束；
     - 确定性失败（`retryable=False`：快照缺失/协议违规/计划无效等）保持精确错误码直接终态，
       重试本来就没有意义；
     - 可重试形状的失败按**冻结的** retry_safety 分流：READ_ONLY/IDEMPOTENT 可有界重试
@@ -109,6 +114,12 @@ def classify_failure(
     - NON_RETRYABLE（含未声明/未知/非法取值，见 `frozen_retry_safety`）不得假定外部副作用
       未发生：不自动重做，落 `TASK_RESULT_UNVERIFIED` 待核实，保留现场等人工/业务确认。
     """
+    if execution_started is False:
+        return FailureOutcome(
+            disposition=FailureDisposition.RETRY,
+            error_code=error_code,
+            error_message=error_message,
+        )
     if not retryable:
         return FailureOutcome(
             disposition=FailureDisposition.FAILED,
@@ -155,6 +166,7 @@ def interpret_execution(execution: Mapping[str, Any], *, now: datetime) -> TaskO
         return TaskOutcome(kind=OutcomeKind.CANCELLED, **_outcome_fields(execution))
     if status != SkillExecutionStatus.SUCCEEDED:
         fields = _outcome_fields(execution)
+        started = execution.get("execution_started")
         return TaskOutcome(
             kind=OutcomeKind.RETRYABLE_FAILURE,
             result=(
@@ -169,6 +181,7 @@ def interpret_execution(execution: Mapping[str, Any], *, now: datetime) -> TaskO
             execution_status=fields.get("execution_status"),
             failure_layer=fields.get("failure_layer"),
             exit_code=fields.get("exit_code"),
+            execution_started=started if isinstance(started, bool) else None,
             retryable=fields.get("retryable"),
             evidence_preview=fields.get("evidence_preview", ""),
             output_truncated=fields.get("output_truncated"),

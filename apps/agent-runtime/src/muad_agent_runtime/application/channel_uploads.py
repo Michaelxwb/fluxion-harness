@@ -299,6 +299,7 @@ async def resolve_message_uploads(
     if len(upload_ids) > limits.upload_max_per_message:
         raise AppError(
             ErrorCode.ATTACHMENT_COUNT_EXCEEDED,
+            data={"limit": limits.upload_max_per_message},
             message_args={"limit": limits.upload_max_per_message},
         )
     now = await database_now(session)

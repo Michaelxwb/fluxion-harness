@@ -33,6 +33,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -681,6 +682,25 @@ def test_b233_pool_rejects_invalid_slot_budget() -> None:
     for invalid in (0, 65, True):
         with pytest.raises(ValueError):
             TaskSlotSupervisor(max_concurrency=invalid)  # type: ignore[arg-type]
+
+
+async def test_b233_local_slot_release_wakes_claim_wait(isolated_worker) -> None:
+    """没有新 Redis hint 时，本地槽位释放也能结束等待并立即补位。"""
+    loop = WorkerLoop(
+        isolated_worker,
+        wakeup=SimpleNamespace(wait=lambda timeout: asyncio.sleep(3600), aclose=lambda: asyncio.sleep(0)),
+        instance_id="worker-local-release",
+    )
+    started = asyncio.Event()
+
+    async def supervise(_task: Any) -> None:
+        started.set()
+
+    task = SimpleNamespace(id=uuid.uuid4())
+    admitted = await loop._slots.claim_and_start(lambda: asyncio.sleep(0, result=task), supervise)
+    assert admitted is task
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await asyncio.wait_for(loop._wait_for_work(), timeout=1)
 
 
 async def test_b233_pool_close_reports_slots_that_do_not_stop() -> None:

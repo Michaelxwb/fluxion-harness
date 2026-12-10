@@ -38,6 +38,7 @@ from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import false, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
 from ...infrastructure.models.runtime import RunRecord, RuntimeSnapshot
 from ..run_events import EventWriter
@@ -199,12 +200,13 @@ async def reserve_operation(
             return existing
         if run.status != RunStatus.RUNNING or run.cancel_requested:
             raise AppError(ErrorCode.RUN_BUSY)
-        if run.deadline_at is None or run.deadline_at <= datetime.now(UTC):
+        now = await database_now(session)
+        if run.deadline_at is None or run.deadline_at <= now:
             raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID)
         policy = AsyncToolPolicy.model_validate(snapshot.policy_json.get("async_tools", {}))
         await _capacity(session, run, policy)
         body = _submission(context, skill, data, run, policy, completion_mode, call_id, retry_safety, argv)
-        operation = await _insert_operation(session, body, fingerprint)
+        operation = await _insert_operation(session, body, fingerprint, now=now)
         session.expunge(operation)
     return operation
 
@@ -228,7 +230,7 @@ def _input_hash(
 
 
 async def _insert_operation(
-    session: AsyncSession, body: CreateTaskRequest, fingerprint: str
+    session: AsyncSession, body: CreateTaskRequest, fingerprint: str, *, now: datetime
 ) -> ToolOperation:
     source = body.runtime_operation
     assert source is not None
@@ -251,7 +253,7 @@ async def _insert_operation(
             tenant_id=body.tenant_id,
             operation_id=operation.id,
             command=ControlCommand.SUBMIT,
-            not_before=datetime.now(UTC),
+            not_before=now,
         )
     )
     await session.flush()

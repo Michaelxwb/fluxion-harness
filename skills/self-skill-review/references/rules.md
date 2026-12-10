@@ -13,7 +13,7 @@
 | SS-R007 | warning | 禁止手工拼装 CSRF / `TraceId` 等敏感头（仅检查 headers/cookies 容器；普通响应字段如 `{"traceId": ...}` 不告警）；Runtime Guard 对业务主机统一构造 |
 | SS-R008 | error | 禁止用 `subprocess` / `os.system` 调用 `curl`、`wget`、`http` 或 `requests` 发业务请求 |
 | SS-R009 | error | 异常路径不得只写 stdout，也不得 `exit(0)`；必须 stderr + 非 0 |
-| SS-R010 | error | 写文件必须使用 `SKILL_OUTPUT_DIR`；禁止绝对路径与 `/tmp` |
+| SS-R010 | error | 交付物写 `SKILL_OUTPUT_DIR`；状态/缓存/原始响应/过程数据写 `SKILL_DATA_DIR`；`/tmp` 只允许临时文件；其他绝对路径禁止 |
 | SS-R011 | error | `session-manager get-state --skill-name` 的值必须是硬编码字符串，且等于 manifest `name` |
 | SS-R012 | error | 不得硬编码密码、Token、Cookie 等凭据或内部 URL |
 | SS-R013 | error | Python 文件必须能解析（语法错误无法审查） |
@@ -42,21 +42,32 @@ headers = {"Cookie": cookie_str, "X-CSRFToken": csrf}
 requests.get(url, headers=headers)
 ```
 
-✅ 写文件用 `SKILL_OUTPUT_DIR`
+✅ 交付物写 `SKILL_OUTPUT_DIR`，状态/缓存写 `SKILL_DATA_DIR`
 
 ```python
 out_dir = os.environ.get("SKILL_OUTPUT_DIR")
 if out_dir:
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as handle:
         handle.write(report)
+
+data_dir = os.environ.get("SKILL_DATA_DIR")
+if data_dir:
+    state_dir = os.path.join(data_dir, "my-skill")
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "state.json"), "w", encoding="utf-8") as handle:
+        handle.write(state)
 ```
 
-❌ 写 `/tmp` 或 Skill 根目录
+❌ 把状态写进输出目录、写 Skill 根目录或其他绝对路径
 
 ```python
-with open("/tmp/report.md", "w", encoding="utf-8") as handle:
-    handle.write(report)
+with open(os.path.join(out_dir, "last_session.json"), "w", encoding="utf-8") as handle:
+    handle.write(state)
+with open("/var/app/state.json", "w", encoding="utf-8") as handle:
+    handle.write(state)
 ```
+
+`/tmp` 只允许临时文件，不作为持久状态；静态检查对 `/tmp` 给 warning。
 
 ✅ 失败 fail loud
 

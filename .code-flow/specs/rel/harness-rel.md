@@ -1,5 +1,5 @@
 ---
-{"description": "关系变更与审计", "next_rule": 1}
+{"description": "关系变更与审计", "next_rule": 2}
 ---
 
 # harness-rel

@@ -1,7 +1,7 @@
 ---
 {
   "description": "任务、调度与投递",
-  "next_rule": 12
+  "next_rule": 16
 }
 ---
 
@@ -19,7 +19,7 @@
 
 - [RULE-004] 扇出前必须在父任务行锁内同时确认 `status=RUNNING`、`cancel_requested=false`、`lease_until > now`、`lease_owner` 与本执行一致；已取消或已失约的父任务不得创建可执行 Child（`_require_live_owner`）。
 
-- [RULE-005] fan-in 只对 BATCH 父执行生效；请求取消的父任务必须由取消路径收尾为 `CANCELLED`，不得被扇入改写成成功或失败；Agentic ASYNC Skill 子 Task 不是 BATCH 子任务，父 Execution 必须继续等待 operation 结果。
+- [RULE-005] fan-in 只对 BATCH 父执行生效；BATCH 父执行写终态后必须继续调用 `settle_child` 向上聚合，直到根或非 BATCH；请求取消的父任务必须由取消路径收尾为 `CANCELLED`，不得被扇入改写成成功或失败；Agentic ASYNC Skill 子 Task 不是 BATCH 子任务，父 Execution 必须继续等待 operation 结果。
 
 - [RULE-006] 每次 Fire 必须用当前 Skill artifact 的 invocation_contract 重新校验渲染后的参数；契约缺失、参数不兼容或工具通配必须作为永久 admission 失败处理，不得创建 Execution，CRON 进入 NEEDS_ATTENTION、ONCE 进入 ENDED。
 
@@ -32,6 +32,14 @@
 - [RULE-010] 聊天触发的 ASYNC SKILL 只在运行中异常决策时保留 Human 交互；参数问题必须在触发前由 invocation_contract preflight 拦截。任务详情向聊天暴露最小 pending_human（interaction_id、question、input_schema、deadline_at）；聊天回答通过 answer_task 复用既有 respond CAS/幂等，恢复同一个 Execution，不新建 Task。IM 入口不得投递完整后台问题，只保留任务中心或短提醒。
 
 - [RULE-011] Draft 的确认/拒绝是用户动作，只能由真实用户消息的确认来源驱动（`confirmation_surface` + `ref=用户消息 id`），模型或同轮创建不能自确认；只处理会话内最近一条、且属于上一轮 Run 的已展示预览，不回退到更早 Draft。出站入口须能证明最新预览在用户动作到达前已送达同一目标，且其他预览没有歧义地抢占最后展示位置。✅ 回执早于动作、较早预览的送达早于最新预览的发送。❌ 用执行期间才写入的回执授权旧消息，把等待回执超时当成发送结束，或在乱序/顺序不明时回退。拒绝立即把 `PENDING` Draft 置 `REJECTED`，不创建/修改 Schedule；同一确认来源重放返回首次结果。拒绝后再“确认”时没有待确认 Draft，必须重新生成预览并再次请求确认。
+
+- [RULE-012] 投递 attempts 只由真实发送失败消耗；平台设置不可用不消耗并单独计量；耗尽的 PENDING 必须结算为 FAILED；投递循环按单条推进心跳，监督器不得把慢批次当停摆。
+
+- [RULE-013] Worker 释放本地执行槽后应唤醒既有任务领取入口。唤醒信号只负责调度，领取仍以持久状态、服务端时钟与租约为准。
+
+- [RULE-014] 队列深度观测复用领取资格的业务谓词，并与任务领取的事务和故障路径独立。采样失败不发布失真的队列值。
+
+- [RULE-015] Worker 的 Skill 任务重试裁决先看识别到的未启动事实：父进程 spawn 失败，或 bwrap 在创建/派生命令前失败（按 stderr 前缀识别）时，即使冻结 retry_safety 为 NON_RETRYABLE 也按可重试失败计入任务重试预算；进入命令后的失败仍按冻结安全性分流，除已知 bwrap 启动前缀外不得用普通 stderr 推断未启动。
 
 ## Conventions
 
@@ -46,14 +54,14 @@
 - **JOIN 根终态只经一个原子边界发布**：`application/terminal_tasks.py::write_terminal` 在调用方事务中完成状态/租约 CAS、TaskEvent 和 `runtime_result_outbox`；先 flush 事件满足复合 FK，再写发件，仍由同一事务提交/回滚。成功、失败、取消、deadline、崩溃耗尽及 BATCH fan-in 共用；BATCH Child 不发根结果，Task-owned ASYNC Skill 子 Task 终态经 `runtime_result_outbox` 发 `TaskToolOperationOwner` 到父 Execution 的操作收件箱（不是根结果）；DETACH 保留现有 final delivery。event_id 由 tenant/task/终态 seq 稳定派生。✅ 三者同事务，回滚三者都不存在；❌ 提交终态后再另起事务补结果发件。
 - **Task-owned ASYNC Skill 子 Task 是持久执行载体**：提交 operation 后创建真实 Skill 子 Task（`parent_id=Agentic Execution`、`source_operation_id=operation_id`、`completion_mode=JOIN`、稳定幂等键），由正常 claim/lease 执行；子 Task 终态经 `runtime_result_outbox` 回写 Task owner 操作收件箱；父 Execution 保持 `WAITING_EXTERNAL`，由补扫续接。✅ 崩溃后子 Task 可重领、operation 不重复创建；❌ 只写 operation 不执行、直接跨 schema 写 `runtime.*`、或把父 Execution 当 BATCH 聚合。
 - **取消的状态判断与写入必须在同一 Task 行锁内**：`TaskService.cancel` 按上述锁序取锁后 refresh；`QUEUED/WAITING` 通过共享终态函数写 CANCELLED、取消标记、事件与结果发件，`RUNNING` 保留状态并持久化 cancel_requested，由 Worker 协作停止。✅ 锁内复检再写取消意图，claim 赢了也留下 RUNNING/true；❌ 无锁读 QUEUED 后挑 CAS 分支，claim 抢跑导致两条 CAS 都不匹配并丢掉取消。
-- **结果确认必须有 durable 证据**：`results/dispatcher.py` 发送前在 PG 预留 attempts/lease 并提交，网络在事务外；只有同 event_id 且 persisted=true 才写 SENT，旧租约不能确认。超时/5xx/非法回执退避，确定性 4xx 或耗尽保留 FAILED 并告警；有界前进游标保证其他租户能被扫描。启动参数从 SharedSettings 注入（默认 timeout=5、lease=30、poll=1、batch=32、base=1、cap=30、attempts=20）。✅ durable duplicate 同样确认；❌ 仅凭 HTTP 2xx 或 Redis hint 清掉发件。
+- **结果确认必须有 durable 证据**：`results/dispatcher.py` 发送前在 PG 预留 attempts/lease 并提交，网络在事务外；只有同 event_id 且 persisted=true 才写 SENT，旧租约不能确认。超时/5xx/非法回执退避，确定性 4xx 或耗尽保留 FAILED 并告警；有界前进游标保证其他租户能被扫描。启动参数从 SharedSettings 注入，具体默认值以设置定义为准。✅ durable duplicate 同样确认；❌ 仅凭 HTTP 2xx 或 Redis hint 清掉发件。
 - **取消可以先于 Task 到达**：可信来源在同 operation 行锁内写 cancellation tombstone，submission_hash 可为空；后续提交复核 tenant/run/call/actor 和指纹，已取消则 TASK_OPERATION_CANCELLED，不建 Task。FAILED 结果发件通过内部 admin retry 入口恢复，保持原 event_id/payload，并在 TaskEvent 留下操作者与原因。✅ 同来源取消重放、保留原结果重投；❌ 跳过 tombstone 创建 Task，或为修复投递重建业务任务。
 - **Final Delivery 与 Human 问题共表、按 kind/稳定键去重**：`task_delivery` 是投递唯一状态源，`delivery_kind` 仅 `PUSH` / `HUMAN_QUESTION`；最终结果键为 `execution:{execution_id}:final`，Human 问题键为 `human:{interaction_id}`，同一键重放不新增。**可投递状态只有 `PENDING`**，`FAILED` 是终态（4xx / 路由缺失 / 次数耗尽）：可重试失败写回 `PENDING`，否则「还在退避中」和「已经没救了」在库里长得一样，耗尽的租户会永远占着跨租户扫描名额（`delivery/service.py` 的 `_query_pending_tenants` 与可重试失败分支）。**HTTP 2xx 不等于送达**：只有封套里**明确** `data.delivered == true` 才置 `SENT`，解析不了按可重试失败退避重投（`delivery/client.py` 的 ack 解析）。✅ `{"accepted": true, "delivered": true}` ⇒ SENT；❌ 非法 JSON / 缺 `delivered` 字段也当成功（结果再也不会重投，用户就是收不到）。
 - **投递队列跨租户，必须公平且互不连坐**：按 `(最早待投递记录的 create_time, tenant_id)` 的**前进游标**逐租户取快照（`delivery/service.py` 的 `_query_pending_tenants`），单租户取快照失败只跳过它自己；预留（发送前自增 `delivery_attempts` 并提交）超过 `DELIVERY_RESERVATION_LEASE_SEC` 仍未回执的，按「那次尝试随进程没了」结算成 `FAILED`，不留永远无法再被领取的 `PENDING`（`delivery/service.py` 的预留结算路径）。✅ 固定前缀之外的租户每轮都会被看到；❌ 取「最早的前 N 个」且失败即抛——前 N 个选不出候选或读不到设置时，后面的租户永远轮不到。
 - **回收同样受重试预算与退避约束**：`attempt >= max_attempts` 的崩溃任务终态 `FAILED(TASK_ATTEMPTS_EXHAUSTED)`，其余置回 `QUEUED` 并退避 `RETRY_BACKOFF_BASE_SEC * 2**(attempt-1)`（`worker/service.py` 的 reclaim 与退避路径）。
 - **指标归属见 `harness-arch.md`**：回收指标归 Runtime，Worker 对应指标见各自 catalog；带 label 的计数器只进 `/metrics`，不写结构化 metric 日志。
 - **指标是双出口，且仍有两枚计数器未进 `CATALOG`**：Worker 的计数既写结构化 `metric` 日志（`metric/amount/total`），也经 `inc_counter` 进 `/metrics`；无 label 的计数走 `increment()`，两出口同时写（`apps/agent-worker/src/muad_agent_worker/metrics.py`）。仍有个别计数器**不在 `CATALOG`**，因而无流量时不会出现在 `/metrics` 目录中（具体清单以 `metrics.py` 为准）。✅ 无 label 计数用 `increment()`（如需零流量可见须先登记进 `CATALOG`）；❌ 假设所有计数器都能在 `/metrics` 里凭空看到。
-- **claim 不止 Task**：Delivery 与 Scheduler 各自持有 `FOR UPDATE SKIP LOCKED` 的取候选路径（`delivery/service.py`、`scheduler/service.py`），Scheduler 在事务内还会按 `revision`/`next_fire_at` 复检一次 CAS，暂停/删除若已赢得竞态则不返回行。投递退避为 `delivery_backoff_base_sec`（设置项，**生产默认 5**）× `2**delivery_attempts`，且 `delivery_attempts` 在发起请求前自增并提交，崩溃重启不丢退避进度（`delivery/service.py`）。
+- **claim 不止 Task**：Delivery 与 Scheduler 各自持有 `FOR UPDATE SKIP LOCKED` 的取候选路径（`delivery/service.py`、`scheduler/service.py`），Scheduler 在事务内还会按 `revision`/`next_fire_at` 复检一次 CAS，暂停/删除若已赢得竞态则不返回行。投递退避为 `delivery_backoff_base_sec`（设置项，默认值以设置定义为准）× `2**delivery_attempts`，且 `delivery_attempts` 在发起请求前自增并提交，崩溃重启不丢退避进度（`delivery/service.py`）。
 - **租约守卫式 CAS**：写任务状态的条件必须同时含 `lease_owner = 本实例` 与 `lease_until > now`——租约失效即失约，避免卡住后恢复的 Worker 用过期结果覆盖别人的执行（`worker/service.py` 的终态 CAS）；Schedule 侧口径为「状态判断与写入在同一行锁内完成」（`scheduler/service.py`）。**续租同口径**（`worker/service.py` 的心跳路径）：只认**当前租约仍有效**，否则卡顿超过租期后一次心跳就能把失效的执行权续到未来。✅ 续租条件含 `lease_until > now`；❌ 只看 `status`/`lease_owner` 就续租。
 - **执行与租约维护共同受监督**：`run_once` 等的是「执行结束」与「心跳退出」中的先者，心跳先退出（续租连续失败或失约）即叫停本地执行（`worker/service.py` 的 `_supervise_task`）。续租的瞬时 DB 错误有界重试，重试用尽就退出心跳；**绝不**让执行器脱离租约监控——终态 CAS 拦得住写库，拦不住已经发生的外部副作用。
 - **Skill 结果按协议强校验**：`result` / `wait` / `wait.external_ref` / `wait.not_before` 形状不对即 `TaskExecutionError(SKILL_RESULT_INVALID)`（**确定性**失败，不消耗重试预算），并且解析本身处在 `run_once` 的统一异常处理内——否则类型错会冒泡出去，任务停在没有心跳的 `RUNNING` 等回收、然后重跑同一个确定性错误（`worker/execution_outcomes.py`）。
@@ -92,3 +100,13 @@
 - {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-006#DELTA-001","op":"add","rule":"RULE-010","payload_sha256":"07a303825b3c55adbc8b26b2f184e300fd6d3f12013162e5e53fc02acf72c444","at":"2026-12-05T13:09:14.716Z"}
 
 - {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-004#DELTA-001","op":"add","rule":"RULE-011","payload_sha256":"2da8229a8ec737da1741ce83c298a90374430bf25925fe25bd122a3a656f39f4","at":"2026-12-06T05:54:12.483Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-007#DELTA-001","op":"add","rule":"RULE-012","payload_sha256":"9b9d5a894e167c7f0f56b650cdc31eef9945a29c13c2a4da9558293252bb2142","at":"2026-12-09T15:44:42.147Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-009#DELTA-001","op":"update","rule":"RULE-005","payload_sha256":"77f8de998a27ec4a9d69d2c32c9584d2de1b65cba6d9f585c814bbe78b929caf","at":"2026-12-09T15:44:42.147Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-016#DELTA-001","op":"add","rule":"RULE-013","payload_sha256":"1517c4d706adc09bea124146f6ef0a582df56cd281dc80a5132527f36ab22035","at":"2026-12-09T15:44:42.148Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-017#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"d8909e793fa85c159c5a9974877b19442f4878a839301b14b41a6f41c3d7c3b3","at":"2026-12-09T15:44:42.149Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-019#DELTA-002","op":"add","rule":"RULE-015","payload_sha256":"3882f49099aaf1d238a0b6bb2054c8e42570df9d3328599ce0cb9ce604a62275","at":"2026-12-09T15:44:42.149Z"}

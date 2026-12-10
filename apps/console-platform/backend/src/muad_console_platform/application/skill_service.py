@@ -800,6 +800,23 @@ class SkillService:
         items = [binding_item(binding, skill, artifact) for binding, skill, artifact in rows]
         return items, total
 
+    async def list_available_for_agent(
+        self,
+        tenant_id: str,
+        agent_id: uuid.UUID,
+        keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        await self._require_agent(tenant_id, agent_id)
+        rows, total = await self._skills.list_available_for_agent(
+            tenant_id, agent_id, keyword, page, page_size
+        )
+        return [
+            {"skill_id": str(skill.id), "key": skill.key, "name": skill.name}
+            for skill in rows
+        ], total
+
     async def bind_skill(
         self,
         tenant_id: str,

@@ -33,7 +33,7 @@ from ..infrastructure.models.runtime import (
     MessageDeliveryAttempt,
     RunSubmission,
 )
-from .memory_proposals import CONFIRM_VERB, REJECT_VERB
+from .memory_proposals import CONFIRMATION_ACTIONS
 from .message_delivery import (
     MESSAGE_DEGRADED,
     MESSAGE_DELIVERED,
@@ -84,11 +84,7 @@ def draft_action_hint(action: DraftAction) -> str:
 def draft_action_intent(text: str) -> DraftAction | None:
     """当前用户消息是否恰是 Draft 的确认/拒绝词（允许句末标点）。"""
     normalized = text.strip().rstrip("。.!！")
-    if normalized == CONFIRM_VERB:
-        return "CONFIRM"
-    if normalized == REJECT_VERB:
-        return "REJECT"
-    return None
+    return CONFIRMATION_ACTIONS.get(normalized.casefold())
 
 
 async def resolve_draft_action(

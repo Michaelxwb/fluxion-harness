@@ -10,10 +10,11 @@ from typing import Any
 
 import httpx
 import pytest
-from muad_agent_core.tools import ToolExecutionPipeline, ToolRegistry
+from muad_agent_core.tools import AgentDisposition, ToolExecutionPipeline, ToolRegistry
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
 from muad_agent_runtime.application.task_tools import (
     DRAFT_SCHEDULE_TOOL,
+    GET_TASK_TOOL,
     BackgroundTaskToolSet,
 )
 from muad_agent_runtime.application.worker_errors import WorkerResponseError
@@ -109,6 +110,37 @@ async def _run(
 
 def _error(execution: Any) -> dict[str, Any]:
     return json.loads(execution.result.content)["error"]
+
+
+async def test_get_task_not_found_does_not_hard_stop_the_run() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={"code": "COMMON_NOT_FOUND", "msg": "请求的资源不存在"},
+        )
+
+    client = WorkerTaskClient("http://worker", transport=httpx.MockTransport(handler))
+    registry = ToolRegistry()
+    BackgroundTaskToolSet(client=client, context=_context(), skills=[]).register(registry)
+    pipeline = ToolExecutionPipeline(registry=registry)
+    try:
+        execution = await pipeline.execute(
+            pipeline.prepare(
+                call_id="call-1",
+                tool_name=GET_TASK_TOOL,
+                arguments={"task_id": str(uuid.uuid4())},
+            )
+        )
+    finally:
+        await client.aclose()
+
+    error = _error(execution)
+    assert "当前用户" in error["cause"]
+    assert "其他用户" in error["next_step"]
+    outcome = execution.result.outcome
+    assert outcome is not None
+    assert outcome.error_code == "COMMON_NOT_FOUND"
+    assert outcome.control.agent_disposition is AgentDisposition.CONTINUE
 
 
 @pytest.mark.parametrize("reason", ["CONTRACT_MISSING", "CONTRACT_INVALID"])

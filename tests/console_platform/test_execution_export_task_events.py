@@ -61,6 +61,8 @@ def _bundle() -> ExecutionExportBundle:
         "delivery_status": None,
         "execution_snapshot_json": {},
         "snapshot_hash": "sha256:" + "a" * 64,
+        "agent_name": "demo01",
+        "actor_name": "Jahan02",
     }
     return ExecutionExportBundle(
         kind="TASK",
@@ -81,6 +83,8 @@ def test_task_export_uses_task_events_and_started_at() -> None:
     assert report["timeline"][0]["tool_call_id"] == "call-1"
     assert report["execution"]["start_time"] is not None
     assert report["execution"]["duration_ms"] == 12000
+    assert report["execution"]["agent"]["name"] == "demo01"
+    assert report["execution"]["actor"]["name"] == "Jahan02"
     assert report["tasks"][0]["events"][0]["event_type"] == "TOOL_CALL"
     assert report["tasks"][0]["events"][1]["event_type"] == "FAILED"
 

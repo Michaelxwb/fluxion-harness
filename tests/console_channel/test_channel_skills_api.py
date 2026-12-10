@@ -22,6 +22,7 @@ from sqlalchemy import delete, event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from console_channel.conftest import ChannelContext
+from tests.internal_service import service_headers
 
 SKILLS_URL = "/internal/channel/skills"
 HIDDEN_CANARY = "hidden-skill-canary-do-not-leak"
@@ -192,11 +193,29 @@ def _query_params(
     }
 
 
+def _headers(channel: ChannelContext) -> dict[str, str]:
+    return service_headers(channel.tenant_id)
+
+
+async def test_skills_requires_internal_service(
+    client: AsyncClient, channel: ChannelContext, skills_env: dict[str, str]
+) -> None:
+    for headers in (
+        {"X-Tenant-Id": channel.tenant_id},
+        {"X-Tenant-Id": channel.tenant_id, "X-Internal-Service": "wrong-token"},
+    ):
+        response = await client.get(
+            SKILLS_URL, params=_query_params(channel), headers=headers
+        )
+        assert response.status_code == 403
+        assert response.json()["code"] == "FORBIDDEN"
+
+
 async def test_b104_returns_only_effective_catalog_with_allowed_fields(
     client: AsyncClient, channel: ChannelContext, skills_env: dict[str, str]
 ) -> None:
     response = await client.get(
-        SKILLS_URL, params=_query_params(channel), headers={"X-Tenant-Id": channel.tenant_id}
+        SKILLS_URL, params=_query_params(channel), headers=_headers(channel)
     )
     assert response.status_code == 200
     data = response.json()["data"]
@@ -227,7 +246,7 @@ async def test_b104_rejects_user_without_agent_grant(
     response = await client.get(
         SKILLS_URL,
         params=_query_params(channel, platform_user_id=channel.ungranted_user_id),
-        headers={"X-Tenant-Id": channel.tenant_id},
+        headers=_headers(channel),
     )
     assert response.status_code in (403, 404)
     assert response.json()["code"] == "AGENT_ACCESS_DENIED"
@@ -248,27 +267,27 @@ async def test_b104_pagination_is_bounded_and_validated(
         first_page = await client.get(
             SKILLS_URL,
             params=_query_params(channel, page=1, page_size=1),
-            headers={"X-Tenant-Id": channel.tenant_id},
+            headers=_headers(channel),
         )
         second_page = await client.get(
             SKILLS_URL,
             params=_query_params(channel, page=2, page_size=1),
-            headers={"X-Tenant-Id": channel.tenant_id},
+            headers=_headers(channel),
         )
         beyond = await client.get(
             SKILLS_URL,
             params=_query_params(channel, page=3, page_size=1),
-            headers={"X-Tenant-Id": channel.tenant_id},
+            headers=_headers(channel),
         )
         bad_page = await client.get(
             SKILLS_URL,
             params=_query_params(channel, page=0),
-            headers={"X-Tenant-Id": channel.tenant_id},
+            headers=_headers(channel),
         )
         bad_size = await client.get(
             SKILLS_URL,
             params=_query_params(channel, page_size=101),
-            headers={"X-Tenant-Id": channel.tenant_id},
+            headers=_headers(channel),
         )
     finally:
         event.remove(engine, "before_cursor_execute", _record)

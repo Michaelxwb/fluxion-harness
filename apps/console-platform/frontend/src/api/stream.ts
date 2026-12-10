@@ -22,7 +22,6 @@
  * 不打日志；DOM 交互留真实浏览器 E2E，纯解析/状态由真实编译产物在 Node 下驱动。
  */
 
-import { currentLocale } from '../i18n';
 import type {
   RunStatus,
   WebchatAttachment,
@@ -39,7 +38,13 @@ import {
   currentAuthScope,
   notifyChatUnauthorized
 } from './authScope';
-import { CSRF_HEADER, UNAUTHORIZED_STATUS, csrfTokenForScope, newRequestId } from './client';
+import {
+  CSRF_HEADER,
+  UNAUTHORIZED_STATUS,
+  csrfTokenForScope,
+  newRequestId
+} from './client';
+import { currentApiLocale } from './locale';
 
 /** 本地协议/配置边界码；服务端稳定目录码原样上抛，不翻译。 */
 export type WebchatStreamLocalCode =
@@ -889,7 +894,7 @@ function eventStreamHeaders(cursor: number): Record<string, string> {
   const scope = currentAuthScope();
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',
-    'X-Locale': currentLocale(),
+    'X-Locale': currentApiLocale(),
     'X-Request-Id': newRequestId()
   };
   const csrf = csrfTokenForScope(scope);

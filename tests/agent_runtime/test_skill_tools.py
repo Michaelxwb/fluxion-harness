@@ -20,7 +20,12 @@ from muad_agent_core.model import (
 )
 from muad_agent_core.prompt import MAX_CATALOG_ENTRIES
 from muad_agent_core.sandbox import DevUnsafeRunner
-from muad_agent_core.skill import SandboxedSkillExecutor, SkillExecutionError
+from muad_agent_core.skill import (
+    SandboxedSkillExecutor,
+    SkillExecutionError,
+    SkillExecutionResult,
+    SkillExecutionStatus,
+)
 from muad_agent_core.tools import (
     FailureLayer,
     ToolCall,
@@ -39,8 +44,8 @@ from muad_agent_runtime.application.skill_tools import (
     EXECUTE_SKILL_TOOL,
     EXECUTE_TOOL,
     LOAD_SKILL_TOOL,
-    MAX_RESOURCE_BYTES,
     READ_SKILL_RESOURCE_TOOL,
+    SEARCH_SKILL_RESOURCE_TOOL,
     SEARCH_SKILLS_TOOL,
     build_skill_registry,
 )
@@ -48,6 +53,7 @@ from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill
 from muad_contracts.platform_settings import ToolResultSettings
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
+from muad_skill_sdk.skill_resources import MAX_CONTEXT_LINES, RESOURCE_PAGE_LINES
 
 #: 外置阈值只从 schema 取（TASK-011 收敛：源码里不再有第二套默认常量）。
 TOOL_RESULT_ARTIFACT_BYTES = ToolResultSettings().persist_threshold_bytes
@@ -84,6 +90,7 @@ ARGV_CONTRACT = {
         "properties": {
             "company-id": {"type": "string", "pattern": "^[0-9]+$"},
             "no-wecom-push": {"type": "boolean"},
+            "days": {"type": "integer", "minimum": 1},
         },
         "required": ["company-id"],
         "additionalProperties": False,
@@ -145,7 +152,7 @@ class SkillEnv:
     cache: SkillArtifactCache
 
 
-def _zip_bytes(files: Mapping[str, str]) -> bytes:
+def _zip_bytes(files: Mapping[str, str | bytes]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name, content in files.items():
@@ -155,7 +162,7 @@ def _zip_bytes(files: Mapping[str, str]) -> bytes:
 
 def _env_for(
     tmp_path: Path,
-    files: Mapping[str, str],
+    files: Mapping[str, str | bytes],
     *,
     execution_mode: str = "SYNC",
     contract: dict[str, Any] | None = None,
@@ -205,7 +212,7 @@ def skill_env(tmp_path: Path) -> SkillEnv:
             "scripts/other.py": OTHER_SCRIPT,
             "references/guide.md": "guide body",
             "assets/overview.txt": "asset body",
-            "references/big.txt": "x" * (MAX_RESOURCE_BYTES + 256),
+            "references/big.txt": ("x" * 1000 + "\n") * 300,
         },
         contract=STDIN_CONTRACT,
     )
@@ -252,6 +259,14 @@ async def test_load_skill_returns_manifest_and_instructions(skill_env: SkillEnv)
     assert payload["instructions"].startswith("# Demo Skill")
     assert "Run scripts/main.py" in payload["instructions"]
     assert "name: demo-skill" not in payload["instructions"]
+    assert {item["path"] for item in payload["resources"]} == {
+        "references/guide.md",
+        "references/big.txt",
+        "assets/overview.txt",
+    }
+    by_path = {item["path"]: item for item in payload["resources"]}
+    assert by_path["references/guide.md"]["preview"] == "guide body"
+    assert by_path["assets/overview.txt"]["kind"] == "asset"
 
 
 async def test_load_skill_full_body_survives_tool_result_wrapper(tmp_path: Path) -> None:
@@ -329,7 +344,9 @@ async def test_wrapped_package_loads_from_runtime_cache(tmp_path: Path) -> None:
         READ_SKILL_RESOURCE_TOOL,
         {"skill_key": SKILL_KEY, "path": "references/guide.md"},
     )
-    assert guide == {"path": "references/guide.md", "content": "guide body"}
+    assert guide["path"] == "references/guide.md"
+    assert guide["content"] == "guide body"
+    assert guide["truncated"] is False
 
 
 async def test_read_skill_resource_reads_references_and_assets(skill_env: SkillEnv) -> None:
@@ -344,8 +361,29 @@ async def test_read_skill_resource_reads_references_and_assets(skill_env: SkillE
         {"skill_key": SKILL_KEY, "path": "assets/overview.txt"},
     )
 
-    assert guide == {"path": "references/guide.md", "content": "guide body"}
-    assert asset == {"path": "assets/overview.txt", "content": "asset body"}
+    assert guide["path"] == "references/guide.md" and guide["content"] == "guide body"
+    assert asset["path"] == "assets/overview.txt" and asset["content"] == "asset body"
+
+
+async def test_read_skill_resource_rejects_binary_instead_of_replacing_bytes(
+    tmp_path: Path,
+) -> None:
+    env = _env_for(
+        tmp_path,
+        {
+            "SKILL.md": SKILL_MD,
+            "assets/logo.png": bytes(range(256)),
+        },
+    )
+
+    payload = await _call(
+        env.registry,
+        READ_SKILL_RESOURCE_TOOL,
+        {"skill_key": SKILL_KEY, "path": "assets/logo.png"},
+    )
+
+    assert _error_code(payload) == "SKILL_RESOURCE_NOT_TEXT"
+    assert "copy the package" in payload["error"]["message"]
 
 
 async def test_read_skill_resource_rejects_traversal(skill_env: SkillEnv) -> None:
@@ -358,6 +396,36 @@ async def test_read_skill_resource_rejects_traversal(skill_env: SkillEnv) -> Non
         assert _error_code(payload) == "COMMON_VALIDATION_ERROR"
 
 
+async def test_search_skill_resource_returns_literal_hits(skill_env: SkillEnv) -> None:
+    payload = await _call(
+        skill_env.registry,
+        SEARCH_SKILL_RESOURCE_TOOL,
+        {"skill_key": SKILL_KEY, "path": "references/guide.md", "query": "guide"},
+    )
+
+    assert payload["query"] == "guide"
+    assert payload["hits"][0]["line"] == 1
+    assert payload["hits"][0]["text"] == "guide body"
+    assert payload["truncated"] is False
+
+
+async def test_search_skill_resource_rejects_context_lines_over_max(
+    skill_env: SkillEnv,
+) -> None:
+    payload = await _call(
+        skill_env.registry,
+        SEARCH_SKILL_RESOURCE_TOOL,
+        {
+            "skill_key": SKILL_KEY,
+            "path": "references/guide.md",
+            "query": "guide",
+            "context_lines": MAX_CONTEXT_LINES + 1,
+        },
+    )
+
+    assert _error_code(payload) == "COMMON_VALIDATION_ERROR"
+
+
 async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
     payload = await _call(
         skill_env.registry,
@@ -367,13 +435,23 @@ async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
 
     content = payload["content"]
     assert isinstance(content, str)
-    assert len(content) == MAX_RESOURCE_BYTES
+    assert payload["total_lines"] == 300
+    assert payload["next_offset_line"] == RESOURCE_PAGE_LINES
+    assert payload["truncated"] is True
+    assert content.count("\n") == RESOURCE_PAGE_LINES
     second = await _call(
-        skill_env.registry, READ_SKILL_RESOURCE_TOOL,
-        {"skill_key": SKILL_KEY, "path": "references/big.txt", "offset_bytes": payload["next_offset_bytes"]},
+        skill_env.registry,
+        READ_SKILL_RESOURCE_TOOL,
+        {
+            "skill_key": SKILL_KEY,
+            "path": "references/big.txt",
+            "offset_line": payload["next_offset_line"],
+            "limit_lines": RESOURCE_PAGE_LINES,
+        },
     )
-    assert second["content"] == "x" * 256
-    assert "next_offset_bytes" not in second
+    assert second["content"].count("\n") == 100
+    assert second["truncated"] is False
+    assert "next_offset_line" not in second or second["next_offset_line"] == 300
 
 
 async def test_oversized_skill_instructions_link_to_complete_resource(tmp_path: Path) -> None:
@@ -381,8 +459,24 @@ async def test_oversized_skill_instructions_link_to_complete_resource(tmp_path: 
     env = _env_for(tmp_path, {"SKILL.md": _skill_md_with_body(body)})
     preview = await _call(env.registry, LOAD_SKILL_TOOL, {"skill_key": SKILL_KEY})
     assert preview["instructions_truncated"] is True
-    resource = await _call(env.registry, READ_SKILL_RESOURCE_TOOL, preview["instructions_ref"])
-    assert resource["content"].rstrip().endswith("END-OF-INSTRUCTIONS")
+    content = ""
+    offset = 0
+    while True:
+        page = await _call(
+            env.registry,
+            READ_SKILL_RESOURCE_TOOL,
+            {
+                "skill_key": SKILL_KEY,
+                "path": "SKILL.md",
+                "offset_line": offset,
+                "limit_lines": RESOURCE_PAGE_LINES,
+            },
+        )
+        content += page["content"]
+        if not page["truncated"]:
+            break
+        offset = page["next_offset_line"]
+    assert content.rstrip().endswith("END-OF-INSTRUCTIONS")
 
 
 async def test_execute_skill_runs_entry_script(skill_env: SkillEnv) -> None:
@@ -505,6 +599,22 @@ async def test_execute_skill_guard_accepts_declared_argv(tmp_path: Path) -> None
         env.registry,
         EXECUTE_SKILL_TOOL,
         {"skill_key": SKILL_KEY, "argv": ["--company-id", "1"]},
+    )
+
+    assert payload["status"] == "SUCCEEDED"
+
+
+async def test_execute_skill_guard_accepts_integer_argv(tmp_path: Path) -> None:
+    env = _env_for(
+        tmp_path,
+        {"SKILL.md": SKILL_MD, "scripts/main.py": MAIN_SCRIPT},
+        contract=ARGV_CONTRACT,
+    )
+
+    payload = await _call(
+        env.registry,
+        EXECUTE_SKILL_TOOL,
+        {"skill_key": SKILL_KEY, "argv": ["--company-id", "1", "--days", "30"]},
     )
 
     assert payload["status"] == "SUCCEEDED"
@@ -718,6 +828,7 @@ async def test_full_run_executes_skill_tool_and_feeds_result_to_model(skill_env:
         SEARCH_SKILLS_TOOL,
         LOAD_SKILL_TOOL,
         READ_SKILL_RESOURCE_TOOL,
+        SEARCH_SKILL_RESOURCE_TOOL,
     ]
     tool_message = provider.requests[1].messages[-1]
     assert tool_message.role is ModelRole.TOOL
@@ -881,6 +992,20 @@ def test_execute_description_guides_list_and_skill_paths(tmp_path: Path) -> None
     assert "exits successfully" in description and "do not repeat the same call" in description
 
 
+class _StartFailedExecutor:
+    """沙箱前置启动失败：命令没有进入执行阶段。"""
+
+    async def execute(self, request: Any) -> Any:
+        return SkillExecutionResult(
+            status=SkillExecutionStatus.FAILED,
+            stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+            exit_code=1,
+            duration_ms=1,
+            output_notice="SANDBOX_START_FAILED",
+            execution_started=False,
+        )
+
+
 class _RejectingExecutor:
     """平台取登录态失败：执行器带 detail 抛出（与真实适配器同形状）。"""
 
@@ -932,6 +1057,29 @@ async def test_execute_skill_surfaces_the_platform_reason(
     }
     assert payload["platform_sessions"]["platforms"][0]["available"] is True
     assert payload["platform_sessions"]["platforms"][1]["available"] is False
+
+
+async def test_execute_skill_start_failure_is_marked_retryable(
+    skill_env: SkillEnv, tmp_path: Path
+) -> None:
+    """确认未启动：模型拿到原始错误和 retryable=true，自己决定是否重试。"""
+    registry = build_skill_registry(
+        cache=skill_env.cache,
+        skills=(skill_env.skill,),
+        policy=AgentPolicy(deadline_ms=30_000),
+        executor=_StartFailedExecutor(),
+        workspace_dir=tmp_path / "workspace",
+        execution_id=f"exec-{uuid.uuid4()}",
+    )
+
+    payload = await _call(
+        registry, EXECUTE_SKILL_TOOL, {"skill_key": SKILL_KEY, "input": {"demo": True}}
+    )
+
+    assert payload["output_notice"] == "SANDBOX_START_FAILED"
+    assert "Can't fork for pid 1" in payload["stderr"]
+    assert payload["error"]["retryable"] is True
+    assert payload["error"]["code"] == "SKILL_EXECUTION_FAILED"
 
 
 async def test_retryable_skill_failure_carries_the_flag(skill_env: SkillEnv, tmp_path: Path) -> None:
@@ -989,6 +1137,89 @@ async def test_chat_skill_projects_only_registered_outputs_on_confirmed_window_l
     assert [(item.artifact_id, item.role) for item in result.artifacts] == [
         (output_id, ArtifactRole.ATTACHMENT),
     ]
+
+
+@pytest.mark.unit
+async def test_failed_skill_without_failure_envelope_reports_the_contract_violation(
+    skill_env: SkillEnv, tmp_path: Path,
+) -> None:
+    """技能非零退出却没写信封：模型必须看到「结果不可核对」，而不是一句自然语言。"""
+    from unittest.mock import AsyncMock
+
+    from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
+
+    executor = AsyncMock()
+    executor.execute.return_value = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        exit_code=1,
+        stderr="执行失败: 客户查询接口返回 HTTP 401\n",
+    )
+    registry = build_skill_registry(
+        cache=skill_env.cache, skills=(skill_env.skill,), policy=AgentPolicy(deadline_ms=30_000),
+        executor=executor, workspace_dir=tmp_path / "workspace",
+    )
+    handler = registry.get(EXECUTE_TOOL).handler
+    arguments = {"target": "skill", "skill_key": SKILL_KEY, "input": {"question": "hi"}}
+    call = ToolCall(
+        call_id="missing-envelope", name=EXECUTE_TOOL, model_name=EXECUTE_TOOL, arguments=arguments,
+    )
+
+    result = await handler(arguments, call=call)
+
+    payload = json.loads(result.content)
+    assert payload["error"] == {
+        "code": "SKILL_OUTPUT_CONTRACT_VIOLATION",
+        "message": (
+            "Skill exited non-zero without a failure envelope "
+            "(code/message/retryable) as the last stderr line; "
+            "the result cannot be verified."
+        ),
+        "retryable": False,
+    }
+    assert "HTTP 401" in payload["stderr"]
+    assert result.outcome.control.outcome_known is False
+
+
+@pytest.mark.unit
+async def test_failed_skill_with_envelope_projects_the_business_error(
+    skill_env: SkillEnv, tmp_path: Path,
+) -> None:
+    """有信封时回传业务错误码与可重试性，模型据此决定换参数还是告知用户。"""
+    from unittest.mock import AsyncMock
+
+    from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
+
+    executor = AsyncMock()
+    executor.execute.return_value = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        exit_code=1,
+        stderr=json.dumps(
+            {
+                "ok": False,
+                "code": "MSSW_HTTP_401",
+                "message": "客户查询接口返回 HTTP 401",
+                "retryable": False,
+            },
+            ensure_ascii=False,
+        ),
+    )
+    registry = build_skill_registry(
+        cache=skill_env.cache, skills=(skill_env.skill,), policy=AgentPolicy(deadline_ms=30_000),
+        executor=executor, workspace_dir=tmp_path / "workspace",
+    )
+    handler = registry.get(EXECUTE_TOOL).handler
+    arguments = {"target": "skill", "skill_key": SKILL_KEY, "input": {"question": "hi"}}
+    call = ToolCall(call_id="envelope", name=EXECUTE_TOOL, model_name=EXECUTE_TOOL, arguments=arguments)
+
+    result = await handler(arguments, call=call)
+
+    payload = json.loads(result.content)
+    assert payload["error"] == {
+        "code": "MSSW_HTTP_401",
+        "message": "客户查询接口返回 HTTP 401",
+        "retryable": False,
+    }
+    assert result.outcome.control.outcome_known is True
 
 
 @pytest.mark.parametrize(("draft_key", "conclusion", "exit_code"), [

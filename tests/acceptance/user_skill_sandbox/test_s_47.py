@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from muad_agent_core.skill import OutputFile, checksum_file
+from muad_agent_core.tools import ToolCall
 from muad_agent_runtime.application.attachments.output_service import (
     OutputArtifactWriter,
     OutputScope,
@@ -133,7 +134,12 @@ async def test_s47_registered_output_is_deliverable_through_existing_artifact_pa
         ),
         delivery_client=client,  # type: ignore[arg-type]
     )
-    delivered = await tools.deliver_artifact({"artifact_id": artifact_id}, call_id="s47-deliver")
+    delivered = (
+        await tools.deliver_artifact(
+            {"artifact_id": artifact_id},
+            call=ToolCall(call_id="s47-deliver", name="deliver_artifact"),
+        )
+    ).content
     assert "已交付" in delivered or artifact_id in delivered
     # WebChat 是 pull 面：交付 = 目标会话的持久产物事实，不经过 Gateway push。
     assert client.requests == []

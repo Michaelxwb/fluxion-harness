@@ -211,6 +211,15 @@ def test_build_response_passes_through_rendered_message():
     assert body.data is None
 
 
+def test_reply_window_handoff_copy_includes_instructions_in_both_languages():
+    raw = yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8")) or {}
+    text = raw["activity_messages"]["fixed"]["reply_window_handoff"]
+
+    assert "请勿重复发起新对话" in text["zh-CN"]
+    assert "do not start another conversation" in text["en-US"]
+    assert all("/stop" in text[locale] for locale in ("zh-CN", "en-US"))
+
+
 def test_run_busy_im_activity_copy_explains_unhandled_message():
     """RUN_BUSY 的 IM 专用文案必须说明：上一轮未结束、新消息未处理、后续内容可能无关。"""
     raw = yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8")) or {}

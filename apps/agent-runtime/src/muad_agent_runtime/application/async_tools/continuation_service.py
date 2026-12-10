@@ -28,6 +28,7 @@ from ...infrastructure.models.runtime import (
     RuntimeSnapshot,
 )
 from ..execution_status import project_execution_status
+from ..run_cancellation import finalize_cancelled_run
 from ..run_events import EventWriter
 from ..tool_result_receipts import OP_TERMINAL, lock_run_source
 
@@ -286,6 +287,12 @@ async def try_wait(
     async with factory() as session, session.begin():
         instant = now if now is not None else await database_now(session)
         run, saved = await lock_execution(session, identity, instant)
+        # 行锁后二次 fence：锁等待跨过租约/期限时拒绝已过期执行。
+        instant = now if now is not None else await database_now(session)
+        ensure_execution(run, identity, instant)
+        if run.cancel_requested:
+            await finalize_cancelled_run(session, run, instant, expected_status=run.status)
+            return WaitDecision.FINISH
         saved = await _write_checkpoint(session, run, saved, progress, instant)
         pending = await _has_dependency(session, run)
         saved.ready = await has_ready(session, run, progress.consumed_event_seq)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -20,6 +21,11 @@ from muad_contracts.skill_results import (
     FrozenSkillResultContract,
     SkillBusinessConclusion,
     SkillCallStatus,
+)
+from muad_skill_sdk.path_safety import (
+    UnsafePathError,
+    assert_no_symlink_chain,
+    canonical_root,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查导入，运行时不加载平台 SDK
@@ -73,6 +79,13 @@ class SkillOutputLimitError(SkillExecutionError):
     def __init__(self, message: str, *, partial: tuple[OutputFile, ...] = ()) -> None:
         super().__init__(message, code="SANDBOX_OUTPUT_LIMIT")
         self.partial = partial
+
+
+class SkillOutputPathError(SkillExecutionError):
+    """输出目录根链或形状不符合受信 workspace；拒绝登记任何产物。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="SKILL_OUTPUT_PATH_INVALID")
 
 
 class SkillArtifactResolver(Protocol):
@@ -200,36 +213,42 @@ def checksum_file(path: Path, *, chunk_bytes: int = 1024 * 1024) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _within(root: Path, candidate: Path) -> bool:
-    try:
-        candidate.relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
 def collect_outputs(
     output_dir: Path | str | None,
     limits: OutputLimits | None = None,
+    *,
+    workspace_root: Path | str,
 ) -> tuple[OutputFile, ...]:
     """扫描输出目录并登记相对路径/大小/checksum；不跟随 symlink、不越界。
 
-    超过上限时抛 ``SkillOutputLimitError``（携带已扫描的安全产物），由调用方
-    决定"整体拒绝"还是"部分登记 + 可见标记"。
+    ``output_dir`` 必须是 ``workspace_root/outputs/<execution_id>``；从受信根到目标
+    逐级 lstat，拒绝任何 symlink。超过上限时抛 ``SkillOutputLimitError``（携带已扫描
+    的安全产物），由调用方决定"整体拒绝"还是"部分登记 + 可见标记"。
     """
     if output_dir is None:
         return ()
-    root = Path(output_dir)
     try:
-        resolved_root = root.resolve(strict=True)
-    except OSError:
+        trusted = canonical_root(workspace_root)
+        output_root = assert_no_symlink_chain(trusted, output_dir, require_target=True)
+    except FileNotFoundError:
         return ()
-    if not resolved_root.is_dir():
-        raise SkillExecutionError(f"skill output path is not a directory: {root}")
+    except UnsafePathError as exc:
+        raise SkillOutputPathError(f"invalid skill output path: {output_dir}") from exc
+    relative = output_root.relative_to(trusted)
+    if (
+        len(relative.parts) != 2
+        or relative.parts[0] != "outputs"
+        or not relative.parts[1]
+    ):
+        raise SkillOutputPathError(
+            f"skill output path must be workspace_root/outputs/<execution_id>: {output_dir}"
+        )
+    if not stat.S_ISDIR(os.stat(output_root, follow_symlinks=False).st_mode):
+        raise SkillOutputPathError(f"skill output path is not a directory: {output_dir}")
     effective = limits or OutputLimits()
     files: list[OutputFile] = []
     total = 0
-    for current, directories, names in os.walk(resolved_root, followlinks=False):
+    for current, directories, names in os.walk(output_root, followlinks=False):
         current_path = Path(current)
         # 显式剪掉 symlink 目录：os.walk 在 followlinks=False 下仍会列出它，但不该被遍历。
         directories[:] = sorted(
@@ -240,28 +259,28 @@ def collect_outputs(
             if candidate.is_symlink():
                 continue
             try:
-                resolved = candidate.resolve(strict=True)
+                info = os.stat(candidate, follow_symlinks=False)
             except OSError:
                 continue
-            if not _within(resolved_root, resolved) or not resolved.is_file():
+            if not stat.S_ISREG(info.st_mode):
                 continue
-            size = resolved.stat().st_size
+            size = info.st_size
             if (
                 len(files) >= effective.max_files
                 or size > effective.max_file_bytes
                 or total + size > effective.max_total_bytes
             ):
                 raise SkillOutputLimitError(
-                    f"skill outputs exceed limits under {resolved_root}",
+                    f"skill outputs exceed limits under {output_root}",
                     partial=tuple(files),
                 )
             total += size
             files.append(
                 OutputFile(
-                    relative_path=resolved.relative_to(resolved_root).as_posix(),
+                    relative_path=candidate.relative_to(output_root).as_posix(),
                     size=size,
-                    checksum=checksum_file(resolved),
-                    path=resolved,
+                    checksum=checksum_file(candidate),
+                    path=candidate,
                 )
             )
     return tuple(files)
@@ -270,8 +289,12 @@ def collect_outputs(
 async def collect_outputs_async(
     output_dir: Path | str | None,
     limits: OutputLimits | None = None,
+    *,
+    workspace_root: Path | str,
 ) -> tuple[OutputFile, ...]:
-    return await asyncio.to_thread(collect_outputs, output_dir, limits)
+    return await asyncio.to_thread(
+        collect_outputs, output_dir, limits, workspace_root=workspace_root
+    )
 
 
 __all__ = [
@@ -290,6 +313,7 @@ __all__ = [
     "SkillExecutionStatus",
     "SkillExecutor",
     "SkillOutputLimitError",
+    "SkillOutputPathError",
     "checksum_file",
     "collect_outputs",
     "collect_outputs_async",

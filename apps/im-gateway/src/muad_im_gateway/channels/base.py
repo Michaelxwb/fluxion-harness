@@ -253,6 +253,7 @@ class OutboundArtifactDelivery(Protocol):
         *,
         tenant_id: str,
         run_id: str | None = None,
+        file_only: bool = False,
     ) -> ArtifactDeliveryOutcome:
         """`tenant_id` 是**签发降级链接**要用的作用域，不是渠道形状：取件端点按租户做归属校验，
         少了它，降级这条路要么签不出来、要么只能烧死一个租户。

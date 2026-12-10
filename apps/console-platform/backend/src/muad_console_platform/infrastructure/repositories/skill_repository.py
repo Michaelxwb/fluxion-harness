@@ -1,5 +1,7 @@
 import uuid
 
+from muad_contracts.enums import SkillSource, UserScope
+from muad_contracts.resolve import EXECUTION_EXPORT_SKILL_KEY
 from sqlalchemy import ColumnElement, ScalarSelect, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -106,6 +108,10 @@ def _effective_conditions(
         Skill.enabled.is_(True),
         SkillArtifact.validation_status == VALIDATION_READY,
         Skill.is_deleted.is_(False),
+        or_(
+            Skill.key != EXECUTION_EXPORT_SKILL_KEY,
+            and_(Skill.source == SkillSource.ADMIN, Skill.user_scope == UserScope.SELECTED),
+        ),
         or_(Skill.source == SKILL_SOURCE_SYSTEM, bound_and_authorized),
     )
 
@@ -113,6 +119,45 @@ def _effective_conditions(
 class SkillRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def list_available_for_agent(
+        self,
+        tenant_id: str,
+        agent_id: uuid.UUID,
+        keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[Skill], int]:
+        """Agent 可绑定但尚未绑定的 Skill：排除 SYSTEM 与 active binding。"""
+        bound = (
+            select(AgentSkillBinding.id)
+            .where(
+                AgentSkillBinding.agent_id == agent_id,
+                AgentSkillBinding.skill_id == Skill.id,
+                AgentSkillBinding.is_deleted.is_(False),
+            )
+            .exists()
+        )
+        conditions = [
+            Skill.tenant_id == tenant_id,
+            Skill.is_deleted.is_(False),
+            Skill.source != SKILL_SOURCE_SYSTEM,
+            ~bound,
+        ]
+        if keyword:
+            pattern = f"%{keyword}%"
+            conditions.append(or_(Skill.key.ilike(pattern), Skill.name.ilike(pattern)))
+        total = await self._session.scalar(
+            select(func.count()).select_from(Skill).where(*conditions)
+        )
+        rows = await self._session.scalars(
+            select(Skill)
+            .where(*conditions)
+            .order_by(Skill.create_time.desc(), Skill.id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        return list(rows), int(total or 0)
 
     async def list_skills(
         self,

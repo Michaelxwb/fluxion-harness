@@ -1,7 +1,7 @@
 """Bounded immutable inbox batches become append-only model context facts."""
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from muad_agent_core.tools.result_budget import (
@@ -10,6 +10,8 @@ from muad_agent_core.tools.result_budget import (
     derive_tool_result_budget,
     select_round_persists,
 )
+from muad_api import AppError, inc_counter
+from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
 from muad_contracts import OperationStatus, canonical_json
 from muad_logging import get_logger
@@ -18,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactory
+from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolOperation, ToolResultInbox
 from ...infrastructure.models.runtime import (
     CanonicalEvent,
@@ -25,7 +28,11 @@ from ...infrastructure.models.runtime import (
     RunRecord,
     RuntimeSnapshot,
 )
-from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
+from ...metrics import (
+    BACKGROUND_RESULT_LATE_DISCARDED_METRIC,
+    CONTEXT_COMPACTION_METRIC,
+    record_outcome,
+)
 from ..attachments.tool_results import (
     ArtifactResultWriter,
     PreparedToolResults,
@@ -33,6 +40,7 @@ from ..attachments.tool_results import (
 )
 from ..context_settings import compaction_settings_of
 from ..run_events import EventWriter
+from ..tool_result_receipts import lock_run_source
 from .continuation_service import ExecutionIdentity, ExecutionLeaseLost, ensure_execution, lock_execution
 
 logger = get_logger(__name__)
@@ -65,7 +73,7 @@ async def _read_batch(
         )
         if run is None:
             raise ExecutionLeaseLost("materialization source missing")
-        ensure_execution(run, identity, datetime.now(UTC))
+        ensure_execution(run, identity, await database_now(session))
         rows = tuple(
             await session.scalars(
                 select(ToolResultInbox)
@@ -176,7 +184,11 @@ async def _commit(
     prepared: PreparedToolResults,
 ) -> tuple[CanonicalEvent, ...]:
     async with factory() as session, session.begin():
-        run, _ = await lock_execution(session, identity, datetime.now(UTC))
+        now = await database_now(session)
+        run, _ = await lock_execution(session, identity, now)
+        # 行锁后二次 fence：锁等待跨过租约/期限时拒绝已过期执行。
+        now = await database_now(session)
+        ensure_execution(run, identity, now)
         ops = {
             row.id: row
             for row in await session.scalars(
@@ -215,7 +227,12 @@ async def _commit(
         for row in rows:
             result.append(
                 await _append_result(
-                    session, run, row, ops[row.operation_id], prepared.references.get(str(row.id))
+                    session,
+                    run,
+                    row,
+                    ops[row.operation_id],
+                    prepared.references.get(str(row.id)),
+                    now=now,
                 )
             )
     return tuple(result)
@@ -228,6 +245,7 @@ async def _append_result(
     op: ToolOperation,
     ref: dict[str, JsonValue] | None,
     *,
+    now: datetime,
     mark_operation: bool = True,
 ) -> CanonicalEvent:
     payload: dict[str, JsonValue] = {
@@ -261,9 +279,9 @@ async def _append_result(
             )
         )
     ).one()
-    inbox.materialized, inbox.canonical_event_id, inbox.update_time = True, event.id, datetime.now(UTC)
+    inbox.materialized, inbox.canonical_event_id, inbox.update_time = True, event.id, now
     if mark_operation:
-        op.status, op.update_time = OperationStatus.MATERIALIZED, datetime.now(UTC)
+        op.status, op.update_time = OperationStatus.MATERIALIZED, now
     return event
 
 async def _late_batch(
@@ -309,19 +327,15 @@ async def _commit_late(
     run: RunRecord,
     original: tuple[ToolResultInbox, ...],
     prepared: PreparedToolResults,
-) -> int:
+) -> set[str]:
     async with factory() as session, session.begin():
-        locked_run = await session.scalar(
-            select(RunRecord)
-            .where(
-                RunRecord.id == run.id,
-                RunRecord.tenant_id == run.tenant_id,
-                RunRecord.is_deleted.is_(False),
-            )
-            .with_for_update()
-        )
-        if locked_run is None:
-            return 0
+        now = await database_now(session)
+        try:
+            locked_run, _ = await lock_run_source(session, run.tenant_id, run)
+        except AppError as exc:
+            if str(exc.code) == str(ErrorCode.TOOL_RESULT_BINDING_MISMATCH):
+                return set()
+            raise
         conversation = await session.scalar(
             select(Conversation.id).where(
                 Conversation.id == run.conversation_id,
@@ -330,7 +344,7 @@ async def _commit_late(
             )
         )
         if conversation is None:
-            return 0
+            return set()
         rows = tuple(
             await session.scalars(
                 select(ToolResultInbox)
@@ -347,7 +361,7 @@ async def _commit_late(
             )
         )
         if not rows:
-            return 0
+            return set()
         ops = {
             row.id: row
             for row in await session.scalars(
@@ -366,7 +380,7 @@ async def _commit_late(
             [row for row in prepared.rows if str((row.metadata_json or {}).get("tool_call_id")) in ids]
         )
         await session.flush()
-        committed = 0
+        committed: set[str] = set()
         for row in rows:
             await _append_result(
                 session,
@@ -374,10 +388,22 @@ async def _commit_late(
                 row,
                 ops[row.operation_id],
                 prepared.references.get(str(row.id)),
+                now=now,
                 mark_operation=False,
             )
-            committed += 1
+            committed.add(str(row.id))
     return committed
+
+
+def _prepared_subset(prepared: PreparedToolResults, ids: set[str]) -> PreparedToolResults:
+    return PreparedToolResults(
+        rows=tuple(
+            row
+            for row in prepared.rows
+            if str((row.metadata_json or {}).get("tool_call_id")) in ids
+        ),
+        references={key: value for key, value in prepared.references.items() if key in ids},
+    )
 
 
 async def materialize_late_results(
@@ -396,14 +422,29 @@ async def materialize_late_results(
         prepared = PreparedToolResults()
         try:
             prepared = await _prepare(publisher, run, rows, derive_tool_result_budget())
-            committed += await _commit_late(factory, run, rows, prepared)
+            committed_ids = await _commit_late(factory, run, rows, prepared)
+            committed += len(committed_ids)
+            uncommitted = {str(row.id) for row in rows} - committed_ids
+            if uncommitted:
+                logger.warning(
+                    "background_result_late_partially_discarded",
+                    extra={
+                        "run_id": str(run.id),
+                        "committed": len(committed_ids),
+                        "discarded": len(uncommitted),
+                    },
+                )
+                inc_counter(BACKGROUND_RESULT_LATE_DISCARDED_METRIC, len(uncommitted))
+                await publisher.discard_prepared(_prepared_subset(prepared, uncommitted))
         except Exception as exc:  # noqa: BLE001 - 物化失败退化为内联，不丢事实
             logger.warning(
                 "background_result_late_externalization_failed",
                 extra={"run_id": str(run.id), "error_type": type(exc).__name__},
             )
             record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "background_results_late"})
+            inc_counter(BACKGROUND_RESULT_LATE_DISCARDED_METRIC, 1)
             await publisher.discard_prepared(prepared)
             prepared = PreparedToolResults()
-            committed += await _commit_late(factory, run, rows, prepared)
+            committed_ids = await _commit_late(factory, run, rows, prepared)
+            committed += len(committed_ids)
     return committed

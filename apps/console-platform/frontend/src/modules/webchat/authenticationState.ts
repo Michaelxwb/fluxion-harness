@@ -78,6 +78,8 @@ export interface ChatAuthenticationSnapshot {
   authMethod: ChatAuthMethod | null;
   authContextId: string | null;
   expiresAt: string | null;
+  /** 平台默认语言；仅用于接口 `msg`，页面 UI 仍由 i18n 页面语言决定。 */
+  defaultLocale: string | null;
   /** 最近一次认证动作的稳定目录码；成功为 null。 */
   errorCode: string | null;
 }
@@ -184,6 +186,7 @@ function currentSnapshot(runtime: AuthRuntime): ChatAuthenticationSnapshot {
     authMethod: core.session?.auth_method ?? null,
     authContextId: core.session?.auth_context_id ?? null,
     expiresAt: core.session?.expires_at ?? null,
+    defaultLocale: core.session?.default_locale ?? null,
     errorCode: core.errorCode
   };
   return runtime.cached;

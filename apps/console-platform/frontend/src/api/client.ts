@@ -1,8 +1,6 @@
 import axios, { type AxiosError, type AxiosRequestConfig } from 'axios';
 import { Tips } from '../components/common/Tips';
 
-import { currentLocale } from '../i18n';
-
 import {
   CHAT_AUTH_SCOPE,
   CHAT_CONTEXT_HEADER,
@@ -12,6 +10,9 @@ import {
   notifyChatUnauthorized,
   type AuthScope
 } from './authScope';
+import { currentApiLocale } from './locale';
+
+export { currentApiLocale, setApiLocale } from './locale';
 
 export type ErrorTipMode = 'auto' | 'always' | 'never';
 
@@ -124,7 +125,9 @@ export function newRequestId(): string {
 
 api.interceptors.request.use((config) => {
   const scope = currentAuthScope();
-  config.headers['X-Locale'] = currentLocale();
+  if (config.headers['X-Locale'] == null) {
+    config.headers['X-Locale'] = currentApiLocale();
+  }
   config.headers['X-Request-Id'] = newRequestId();
   const csrfToken = csrfTokenForScope(scope);
   if (csrfToken) {

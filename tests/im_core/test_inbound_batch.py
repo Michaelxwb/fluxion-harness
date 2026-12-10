@@ -137,6 +137,24 @@ async def test_pending_media_times_out_without_running_text_only() -> None:
     assert event.require_complete_attachments is True
 
 
+async def test_media_caption_is_merged_with_previous_text() -> None:
+    journal, publisher = MemoryJournal(), Publisher()
+    coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)
+    settings = BatchSettings(quiet_ms=20, max_wait_ms=500, max_attachments=5)
+    assert await coordinator.register(_frame("t1", text="hello"), settings)
+    await coordinator.complete(_event("t1", text="hello"))
+    assert await coordinator.register(_frame("m1", text="look at this", media=True), settings)
+    await coordinator.complete(
+        _event("m1", text="look at this", attachments=(_ref("a.png"),))
+    )
+
+    await _wait_published(publisher)
+    event, ids = publisher.events[0]
+    assert event.text == "hello\nlook at this"
+    assert [ref.filename for ref in event.attachments] == ["a.png"]
+    assert ids == ("t1", "m1")
+
+
 async def test_second_text_flushes_previous_batch() -> None:
     journal, publisher = MemoryJournal(), Publisher()
     coordinator = InboundBatchCoordinator(journal=journal, publish=publisher)

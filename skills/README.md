@@ -17,6 +17,7 @@ zip 是**构建产物**，不进版本库：先跑 `./skills/package.sh`（无�
 | `weather-query.zip` | 只读天气查询样例：按城市调用 Open-Meteo 实时天气与 1–7 天预报，无需平台登录态 |
 | `mssp-asset-query-local.zip` | 本地 MSSP 资产查询夹具：客户资产 IP 明细、分页、关键字过滤与完整 CSV 导出；`9001` 提供 1200 条批量资产 |
 | `uat-fail-retryable.zip` | B-02 阈值对照夹具：每次调用稳定返回同一可重试错误，无副作用 |
+| `execution-export.zip` | 说明型 Skill：引导模型调用 `export_execution_record` / `export_skill_package`，不执行脚本 |
 
 打包脚本：
 
@@ -45,6 +46,7 @@ Skill key 由 `SKILL.md` 的 `name` 生成，默认脚本取 manifest 的 `entry
 | `mssp-asset-query-local` | MSSP 资产查询源目录；需要 fake platform（18080），`9001` 为批量资产客户 |
 | `uat-fail-retryable` | B-02 阈值对照源目录；不读文件、不访问网络、不写数据 |
 | `self-skill-creator` / `self-skill-review` / `self-skill-upload` | 自建 Skill 三件套源目录 |
+| `execution-export` | 说明型导出 Skill 源目录；无 entrypoint，只约束模型调用导出工具 |
 
 ## 自建 Skill 三件套说明
 

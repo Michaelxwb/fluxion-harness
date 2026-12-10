@@ -517,13 +517,18 @@ class BackgroundTaskToolSet:
                 raise
             except WorkerResponseError as exc:
                 data = await self._validated_worker_detail(exc, arguments)
-                hint = failure_hint(exc.code, locale=self._context.locale, detail=data)
+                hint = failure_hint(
+                    exc.code, locale=self._context.locale, tool=call.name, detail=data
+                )
                 raise TaskToolError(
                     exc.code,
                     exc.public_message,
                     data,
+                    # A read-only lookup miss is a normal tool failure, not a reason to
+                    # hard-stop the run; only action-owning tools need an external owner.
                     needs_external_action=(
-                        hint.action_owner == "ADMIN" or (not data and exc.retryable is not True)
+                        call.name != GET_TASK_TOOL
+                        and (hint.action_owner == "ADMIN" or (not data and exc.retryable is not True))
                     ),
                     retryable=exc.retryable,
                     sent=exc.sent,
@@ -538,7 +543,7 @@ class BackgroundTaskToolSet:
                     },
                 ) from exc
             except AppError as exc:
-                hint = failure_hint(exc.code, locale=self._context.locale)
+                hint = failure_hint(exc.code, locale=self._context.locale, tool=call.name)
                 raise TaskToolError(
                     exc.code,
                     public_message(exc.code, self._context.locale),

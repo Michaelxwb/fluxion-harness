@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from muad_agent_core.tools import (
     BusinessStatus,
     FailureLayer,
@@ -90,8 +91,35 @@ def test_skill_failure_without_envelope_is_deterministic() -> None:
     assert outcome is not None
     assert outcome.business_status is BusinessStatus.FAILED
     assert outcome.failure_layer is FailureLayer.CONTENT
-    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert outcome.error_message == (
+        "Skill exited non-zero without a failure envelope "
+        "(code/message/retryable) as the last stderr line; "
+        "the result cannot be verified."
+    )
     assert outcome.retryable is False
+    assert outcome.control.outcome_known is False
+    assert outcome.control.evidence_status.value == "UNKNOWN"
+    assert outcome.control.retry_disposition.value == "BLOCK"
+
+
+@pytest.mark.parametrize(
+    ("stderr", "marker"),
+    [
+        ("执行失败: 客户查询接口返回 HTTP 401\n", "HTTP 401"),
+        ("执行失败: 数据库连接超时\n", "数据库连接超时"),
+        ("Traceback (most recent call last):\nKeyError: 'id'\n", "KeyError"),
+        (json.dumps({"level": "error", "detail": "boom"}) + "\n", "boom"),
+        ("", ""),
+    ],
+)
+def test_any_non_envelope_stderr_is_a_contract_violation(stderr: str, marker: str) -> None:
+    """契约判定与接口、语言、退出码无关：只看 stderr 最后有没有失败信封。"""
+    outcome = skill_execution_outcome(_skill_payload("FAILED", stderr=stderr, exit_code=1))
+    assert outcome is not None
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert outcome.control.outcome_known is False
+    assert marker in outcome.evidence.preview
 
 
 def test_skill_timeout_is_unknown_boundary_failure_not_safe_to_repeat() -> None:
@@ -202,3 +230,19 @@ def test_skill_result_outcome_accepts_typed_facts_without_json_parsing() -> None
     )
     assert outcome.business_status is BusinessStatus.SUCCEEDED
     assert outcome.is_failure is False
+
+
+def test_confirmed_start_failure_allows_model_retry() -> None:
+    """父进程/bwrap 前置启动失败没有进入执行阶段：交给模型决定是否重试。"""
+    outcome = skill_result_outcome(
+        status="FAILED",
+        stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+        exit_code=1,
+        execution_started=False,
+    )
+
+    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.retryable is True
+    assert outcome.control.retry_disposition.value == "ALLOW"
+    assert outcome.control.agent_disposition.value == "CONTINUE"
+    assert outcome.control.outcome_known is True

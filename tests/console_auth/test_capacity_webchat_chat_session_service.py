@@ -67,7 +67,7 @@ pytestmark = pytest.mark.integration
 DEFAULT_SESSION_TTL = timedelta(hours=12)
 #: 256 位熵的 url-safe base64 至少 43 个字符（43 × 6 = 258 位 ≥ 256 位）。
 MIN_TOKEN_CHARS = 43
-#: API-04 的公开会话信息恰好这七个字段：多一个都是泄漏面。
+#: API-04 的公开会话信息恰好这八个字段：多一个都是泄漏面。
 SESSION_INFO_FIELDS = {
     "tenant_id",
     "user_id",
@@ -76,6 +76,7 @@ SESSION_INFO_FIELDS = {
     "expires_at",
     "auth_context_id",
     "auth_method",
+    "default_locale",
 }
 SERVICE_LOGGER = "muad_console_platform.application.chat_auth_service"
 PURGE_STATEMENTS = (
@@ -435,7 +436,7 @@ async def test_b240_session_expiry_is_min_of_exchange_ttl_and_source_remaining(
 async def test_resolve_uses_one_joined_query_and_preserves_error_priority(
     session_scope: SessionScope,
 ) -> None:
-    """[S-14/TASK-002] 读取路径一次 JOIN 取齐会话/来源 Token/用户；错误优先级不变。"""
+    """[S-14/TASK-002] 读取路径一次 JOIN 取齐会话/来源 Token/用户，另读一次默认语言；错误优先级不变。"""
     token = await _issue_user_token(session_scope)
     grant = await _exchange(token)
     statements: list[str] = []
@@ -451,9 +452,15 @@ async def test_resolve_uses_one_joined_query_and_preserves_error_priority(
         sa.event.remove(get_engine().sync_engine, "before_cursor_execute", _capture)
 
     assert info.user_id == session_scope.user_id
-    assert len(statements) == 1, (
-        "resolve 只允许一条 SELECT（session+token+user JOIN）；"
-        f"实际 {len(statements)} 条：{statements}"
+    session_selects = [s for s in statements if "control.platform_setting" not in s]
+    locale_selects = [s for s in statements if "control.platform_setting" in s]
+    assert len(session_selects) == 1, (
+        "resolve 的会话/Token/用户只允许一条 JOIN SELECT；"
+        f"实际 {len(session_selects)} 条：{session_selects}"
+    )
+    assert len(locale_selects) == 1, (
+        "resolve 读取租户默认语言只允许一条平台设置 SELECT；"
+        f"实际 {len(locale_selects)} 条：{locale_selects}"
     )
 
     with pytest.raises(AppError) as missing:

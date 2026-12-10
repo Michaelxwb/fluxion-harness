@@ -35,9 +35,9 @@ execute(target="skill", skill_key="business-skill-python-template", argv=["--com
 
 ## 目录与输出
 
-- `SKILL_OUTPUT_DIR`：每次执行独立，放本次要交付的报告/图片/结果 JSON；
-- `SKILL_DATA_DIR`：同一 user + Agent 跨执行持久，放状态、缓存、锁；
-- Skill 包根只读，不要写包根或 `/tmp`。
+- `SKILL_OUTPUT_DIR`：每次执行独立，只放本次要交付的最终产物（报告、图片、表格、数据文件等，格式不限）；
+- `SKILL_DATA_DIR`：同一 user + Agent 跨执行持久，放状态、缓存、原始响应、过程数据、锁等；
+- 临时文件只写 `/tmp`；Skill 包根只读，不要写包根；不要把过程文件写进输出目录。
 
 ## 失败语义
 

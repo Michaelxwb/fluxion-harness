@@ -267,7 +267,10 @@ async def test_b122_disabled_bot_is_not_found_and_creates_no_run(
                 "bot_id": DISABLED_BOT_ID,
                 "external_user_id": BOT2_EXTERNAL_USER,
             },
-            headers={"X-Tenant-Id": gateway_stack.tenant_id},
+            headers={
+                "X-Tenant-Id": gateway_stack.tenant_id,
+                "X-Internal-Service": INTERNAL_TOKEN,
+            },
         )
     assert response.status_code in (403, 404), response.text
     assert response.json()["code"] == "BOT_NOT_FOUND", response.text

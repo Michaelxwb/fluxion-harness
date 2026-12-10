@@ -1,7 +1,7 @@
 ---
 {
   "description": "IM 网关、通道与 WebChat",
-  "next_rule": 21
+  "next_rule": 24
 }
 ---
 
@@ -33,9 +33,7 @@
 
 - [RULE-011] 附件枚举必须按 artifact_type 标注来源：INBOUND_* 为入站、OUTPUT 为自产、TOOL_RESULT 为工具结果、其他为内部产物；TOOL_RESULT 不得标成入站。显式访问保留，内部产物默认不交付，用户明确要求时按 owner 校验交付。
 
-- [RULE-012] 所有用户可见固定文案（任务受理、停止、断流、附件回执等）必须按回复 locale 从 config/api-messages.yaml 的 activity_messages 模板取，不得硬编码中文；终态正文为空时才读取租户 locale 兜底，读取失败回落目录默认并留 warning。
-
-- [RULE-013] 外部 JWT 平台接入以 ChatSurface(channel, auth_kind, entry_resolver) 抽象复用同一套 router/service：新平台只注册 surface 与适配器，不复制 handler。通道名必须参数化——任何以字面量硬编码通道名决定 Run 落库、能力分组或路由的位置都必须改为取当前 surface 的 channel。
+- [RULE-012] 所有用户可见固定文案（任务受理、停止、断流、附件回执等）必须按回复 locale 从 config/api-messages.yaml 的 activity_messages 模板取，不得硬编码中文；终态正文为空时才读取租户 locale 兜底，设置读取失败时，入站错误与空正文终态优先使用同一租户最近有效语言，无可信语言线索时使用目录默认并留 warning。
 
 - [RULE-014] 外部 JWT 平台的通道名必须匹配 ^[A-Za-z0-9]+web$（不区分大小写地以 web 结尾、其余为字母数字），该约束在平台配置解析期显式校验：Console 抛 PlatformConfigError 硬失败，Gateway 跳过该平台并记 ERROR，判定口径唯一来自 muad_contracts.is_valid_external_channel_name。通道名决定路由前缀 /api/v1/<channel 小写>，反代用一条正则覆盖所有外部平台前缀且不误吞 Console 的 /api/v1/* 业务前缀与 webchat；契约层 ChannelName 不约束字符集，故须在解析期校验，不合规名会导致运行期静默 404。环境/部署标识（如 UAT/PRD）放 display_name，不得进入 channel。✅ MSSWWEB、MSSPWEB；❌ MSSPWEBUAT、mssp-web、custom-channel。
 
@@ -50,6 +48,12 @@
 - [RULE-019] 已完成助手消息以通用公共事件交付：题干/预览等已完成的 `ASSISTANT_MESSAGE` 通过 `message.completed` 事件投影给 Web surface，payload 与历史消息同形（`role=ASSISTANT`、`text`、`run_id`、`seq`、`attachments`、`created_at`），客户端按 `(run_id, seq)` 去重；不得为人工提问/确认新增专有事件类型，也不得用 `message.delta`/`message.snapshot` 承载完整题干。Push surface 的正文仍由持久投递泵按 canonical 事件唯一发送，流渲染器不因该事件重复发送。
 
 - [RULE-020] 人工提问是普通对话：`ask_user` 的题干作为普通助手消息（`message.completed`）展示，选项只是建议，等待状态只由 `run.stage=WAITING_INPUT` 表达；用户回答走普通发消息接口，任何非空文本（含“先去开会、等会儿再选”这类暂缓作答）都作为答案交给模型结合题干解释，不得因“不是合法选项”拒绝。暂缓或拒绝现在作答时，模型简短确认并结束本轮，不重复追问、不要求用户发送 `/stop`；只有空文本、已过期/已关闭与记忆确认动词不合法才显式拒绝；客户端不得被要求解析确认卡或调用 Run resume 专有接口来答题。
+
+- [RULE-021] 仅直传文件由受信产物或交付事实声明，随出站命令传给渠道。渠道无法直传时在发送前失败、保留产物，以类型化失败回应。交付指纹只计入实际约束，省略与默认等价的字段。
+
+- [RULE-022] WeCom 回复目标的保留期必须覆盖 Run/Task 最大期限并在每次 delta/terminal 使用时刷新；目标丢失时显式记 REPLY_REF_EXPIRED、尽量收尾原 stream，再走 send_active 兜底。
+
+- [RULE-023] 具备有界流式回复窗口的企微适配器以首次发送为期限起点，原回复在窗口内可用时沿用原消息身份原位收尾。继续执行提示独立于普通进度节拍，在 Connector 的原回复上关闭展示流。展示流关闭与 Run 终态送达必须分别记录。终态仍由持久投递链按稳定交付身份发送，原流确定关闭或失效后按源会话主动交付，发送结果未知沿用 RULE-015 的核实语义。企微窗口提示只进入企微出站路径，Web 入口继续使用原有的公开事件、正文与历史契约。
 
 ## Conventions
 
@@ -70,7 +74,7 @@
 - **通道注册由 contracts/registry 驱动**：`ChannelName` 是开放 string，内建名只在 `packages/contracts/src/muad_contracts/enums.py` 声明一次（当前 `("WECOM","WEBCHAT")`），路由由 `ChannelRegistry` 的适配器名决定；新增通道必须同步内建名/适配器/DB 列/能力清单，不能只加 adapter。重名直接抛 `DuplicateChannelAdapterError`（`channels/base.py`；Gateway 装配根 `channels/registry.py`，Connector 适配器在 `apps/im-connector/.../channels/`）。
 - **绑定码一次性 + 绑定请求幂等**：`USED`/`REVOKED` → `BIND_CODE_INVALID`，`EXPIRED`/已过期 → `BIND_CODE_EXPIRED`；带 `Idempotency-Key` 时用共享幂等表 + `pg_advisory_xact_lock`；`identity_key = (channel, bot_id, external_user_id)` 每租户唯一，身份已属于其他平台用户时抛 `IDENTITY_ALREADY_BOUND` 且不消费绑定码（Console `application/channel_service.py`）。
 - **`bot_id` 跨租户全局唯一**：`uq_bot_account_bot_id` 只含 `bot_id`，冲突统一 `BOT_ID_EXISTS`（`application/channel_admin_service.py`）。A 租户占用的 `bot_id` 会让 B 租户创建失败，这是有意的全局唯一（一个物理 bot 只路由一个 Agent）。
-- **解析顺序固定，错误码不泄露跨租户存在性**：先向 Console `resolve`（未知/禁用/已删/跨租户 bot 一律 `BOT_NOT_FOUND`），再判未绑定 `UNBOUND`、未授权 `NO_PERMISSION`（`application/channel_service.py`、Gateway `application/inbound.py`）。机检：`tests/console_channel/test_channel_resolve_api.py::test_tenant_isolation_hides_other_tenant_bot`。
+- **解析顺序固定，错误码不泄露跨租户存在性**：先向 Console `resolve`（未知/禁用/已删/跨租户 bot 一律 `BOT_NOT_FOUND`），再判未绑定 `UNBOUND`、无入口/Agent 授权 `NO_ENTRY_GRANT`/`NO_AGENT_GRANT`（统一映射为 `EXTERNAL_ASSERTION_NOT_GRANTED`）（`application/channel_service.py`、Gateway `application/chat_principal.py`）。机检：`tests/console_channel/test_channel_resolve_api.py::test_tenant_isolation_hides_other_tenant_bot`。
 - **入口身份显式、必填，拒绝字符串形状推断**：`ChannelContext.entry_id`（= `control.bot_account.id`）随消息、`/new`、`/stop` 全链传递，是会话归属、入口指针与终态通知的身份；`bot_id` 只保留平台原值，用于 Connector 连接、租约与出站路由。Console `resolve` 必须返回真实入口 UUID，WebChat 通过 `SyncPrincipal.entry_id` 显式携带。✅ 企微 `bot_id=aibln...`（非 UUID）仍得到正确归属与会话指针；❌ 用 `uuid.UUID(bot_id)` 猜入口、非 UUID 时按 unattributed 解析，或让 WebChat 把入口 UUID 塞进 `bot_id`。
 - **终态通知与入口归属是同一事实的三份载体**：`run.channel_json.entry_id`、`conversation.channel_account_id`、`channel_notification.entry_id` 必须一致；有主动投递能力的入口写 `PENDING`，WebChat 写 `NOT_REQUIRED`。✅ 机器人 Run 找不到持久出站意图是内部一致性错误（ERROR + 不降级直发、不确认送达）；❌ 把缺意图当正常情况降级直发或返回已确认。
 - **入站消费读循环永不阻塞**：非命令消息按 route 串行（等待在任务内部）、在飞处理由信号量封顶、命令走独立容量；排队上限分全局与每路由两级，队满显式拒绝（`CHANNEL_BUSY` + 指标 + 日志）。✅ `/stop` 在同路由积压时仍即时可用；❌ 把「排队等锁」算进活跃名额。
@@ -80,7 +84,7 @@
 - **任务中心（含 `ask_user` 人工提问）按 surface 自动挂载，不写死平台名**：人工输入待处理、定时结果与产物读取都走同一套 `build_task_center_router(surface)`；内置 `WEBCHAT` 与每个外部 JWT 平台通道（`EXTERNAL_ASSERTION_PLATFORMS_JSON` 解析出的 surface，通道名即 `ConfirmationSurface`）都在装配期各自挂一份 task-center 路由，路由前缀取 `<channel 小写>`。新增外部平台只改配置，无需改代码即可获得提问/待处理能力。✅ 配置新增 `acmeweb` 通道后 `/api/v1/acmeweb/task-center/pending` 直接可用；❌ 在装配期按 `if channel == "MSSWWEB"` 单独挂载，或让外部平台缺 task-center 而只能回纯文本提问（`main.py` 装配、`application/task_center.py`）。
 - **统一消息内核在 `packages/im-core`，Gateway/Connector 只做适配**：`MessageGateway.admit_sync` / `admit_async` 是两条受理路径；`ChannelAdapter` / `InboundPublisher` / `BotSnapshotCache` / stream keys 共用同一实现。新增通道只实现 SPI，不在应用层按通道分叉。
 - **WebChat 是 SYNC 通道，不走队列也不回源解析身份**：网页提交在请求内等 Runtime 受理裁决，返回 202 + 受理投影；`SyncPrincipal` 来自 Console 已核验的 CHAT 主体与入口解析，Gateway 不再回调 Console 解析身份（WEBCHAT 的 `iter_events()` 刻意为空）。✅ 只把渠道中立事件映射成 `RunRequest`；❌ 另建 webchat 身份解析，或把 SYNC 提交塞进 ASYNC 队列。
-- **会话数量与保留期是平台设置**：单个 `(tenant,user,agent,入口)` 活跃会话上限默认 50，达限自动归档最旧且无活跃 Run 的会话；保留期默认 30 天，`0` 表示永不过期；超期历史与续聊统一 `CONVERSATION_EXPIRED`（`contracts.platform_settings.WebchatSettings`、`application/conversation_policy.py`）。
+- **会话数量与保留期是平台设置**：单个 `(tenant,user,agent,入口)` 活跃会话上限由 `WebchatSettings` 定义，达限自动归档最旧且无活跃 Run 的会话；保留期由同一设置定义，`0` 表示永不过期；超期历史与续聊统一 `CONVERSATION_EXPIRED`（`contracts.platform_settings.WebchatSettings`、`application/conversation_policy.py`）。
 - **WebChat 历史消息时间与入口表单**：`WebchatHistoryMessage.created_at` 取 canonical 事件落库时间（`public_events` 的 `row.create_time`），前端只展示不推算；IM 接入表单支持 WEBCHAT，网页入口 `bot_id` 是入口键、不要求/不提交 Secret，编辑已有入口时通道不可改；入口列表展示同源 `/chat/<channel_account_id>` 链接。✅ 时间来自事件、WEBCHAT 无 secret；❌ 用浏览器时钟补时间、网页入口提交 secret 或允许改通道（`test_agent_module_contract.py`、`test_capacity_webchat_message_history_ui.py`）。
 - **每用户通知 SSE 只承载提交后的信号**：Gateway 每 Pod 一条 Redis pubsub，按 tenant/user 路由；通知事实在 Runtime 的 PG，断流按持久 seq 回填；队列满表示慢订阅，流显式结束让客户端带 `Last-Event-ID` 重连（`application/notification_streams.py`）。
 - **SSE 订阅有进程级上限**：`GATEWAY_MAX_SSE_SUBSCRIBERS` 到界抛 `RUN_CAPACITY_EXCEEDED`（不排队、不静默丢）；缓冲记账在 `SseBufferLedger`（`application/webchat_streams.py`）。
@@ -92,7 +96,7 @@
 
 - **取件是适配器的可选能力，不是核心域接口**：适配器实现 `AttachmentSource`（`attachment_count` + `fetch_attachment`），核心域只给 envelope/下标/上限，拿回已解密字节 + MIME + 文件名 + checksum；`url`/`aes_key`/`media_id` 一步都不出去。新通道实现这两个方法即可，预检/取件/实检/落盘/反馈/审计一行不用改（对照用例 `tests/gateway/test_inbound_attachment_flow.py`）。❌ 应用层写 `if channel == "WECOM"` 或直接摸适配器凭据。
 - **门控分两段：预检判数量 → 取件 → 实检判类型与大小**：渠道回调常不带 `size`/MIME/文件名，"下载前按类型大小门控"物理上不可实现（`application/attachment_gate.py` 的 `evaluate_precheck` / `evaluate_gate`）。部分拒绝不拖累其余；单文件超限在流式下载途中中止。**尺寸口径只有明文**：流式读取允许 `ENCRYPTION_OVERHEAD_BYTES` 固定增量，解密后再按明文严格判一次（`channels/wecom/media.py`）。
-- **原因码是渠道中立词汇表，适配器负责翻译**：`ATTACHMENT_TOO_LARGE` / `FETCH_FAILED` / `FETCH_TIMEOUT` / `DECRYPT_FAILED` 定义在 `channels/base.py`，适配器把私有异常翻成 `AttachmentFetchError(code)`；应用层取文案 + 写审计，不 import 渠道异常。文案经消息目录，**上限数值只有一个来源**（`application/inbound.py` 的 `_feedback_text`）。
+- **原因码是渠道中立词汇表，适配器负责翻译**：`ATTACHMENT_TOO_LARGE` / `ATTACHMENT_FETCH_FAILED` / `ATTACHMENT_FETCH_TIMEOUT` / `ATTACHMENT_DECRYPT_FAILED` 定义在 `channels/base.py`，适配器把私有异常翻成 `AttachmentFetchError(code)`；应用层取文案 + 写审计，不 import 渠道异常。文案经消息目录，**上限数值只有一个来源**（`application/inbound.py` 的 `_feedback_text`）。
 - **入口护栏判「有没有内容」必须问适配器**：`ChannelEnvelope.attachments` 只描述已拿到手的字节，纯媒体消息取件前必然为空；判空条件要含 `unsupported_media` 与待取件数（`_carries_no_payload`）。
 - **`AttachmentRef` 一处定义、两个方向共用**：入站只描述已拿到手的字节、不设 `artifact_id`（行由 Runtime 在 Run 建立后写，AD-1-B）；出站必填 `artifact_id`（交付审计幂等键与签名直链都要它）。产物键只由系统生成（`inbound/{token}/{index}`），用户文件名只作元信息；写入原子且只发布一次（临时文件 + `os.link`），同键同内容重放复用、不同内容抛 `AttachmentConflictError`。
 - **网关不持库 ⇒ 入站审计经 Console 内网端点写控制面表**：`POST /internal/channel/audit`（服务身份 + `HeaderTenantId`）写 `control.im_inbound_audit`；审计 DTO 字段全枚举、无自由 JSON 列 ⇒ 取件凭据在类型上无处可放；幂等键 `(tenant_id, channel, external_message_id, outcome)` 承载重投。审计抖动不阻断用户请求，但失败必须留 ERROR 日志。
@@ -108,10 +112,10 @@
 
 - **执行事件是事实，动画是渠道能力**：Runner 在真实模型调用前后发 `model.started` / `model.completed`；Gateway 从模型/工具事件推导阶段，经可选 `ReplySessionFactory` 展示；原生动画只由适配器生成。❌ 按计时器伪造思考/执行状态。
 - **每条消息拥有独立回复会话，入站那一刻固定**：`open_reply(route, message_id)` 绑定该消息回调，状态全量替换、正文追加、`finish()` 幂等；命令回执、附件回执、错误文案都走本条消息自己的会话。❌ 用「本路由最新回调」回复旧消息或挂产物。
-- **Run 终态单一发送者**：有持久出站意图的入口，终态正文只由 Runtime 投递泵按稳定键 `run:{run_id}:terminal` 发送；Gateway 的 SSE 只做增量/状态，不再发送终态正文、收尾帧或自行兜底。终态命令携带原入站消息身份与确定性 stream id（`(bot_id, message_id)` 派生），Connector 在原消息的流上**完整替换**并 `finish`；流关闭后迟到的 delta/status/终态一律拒绝；实际发送按 `(tenant, delivery_key)` 持久去重并用 delivery epoch fencing。✅ 企微成功 Run 只出现一个气泡；❌ 会话路径发完再 confirm、或兜底复用「本路由最新回调」再发一条。
+- **Run 终态单一发送者**（RULE-016）。有持久出站能力的入口由 Runtime 投递泵按稳定键 `run:{run_id}:terminal` 发起终态交付。Gateway 的 SSE 仅发送正文增量和状态，由 Connector 使用命令携带的原入站消息身份和确定性流 ID 交付终态。原流仍可用时以完整结果替换并收尾。企微到期提示已关闭原流或原流确定失效时，按原入站消息的会话主动交付，停止向已关闭的流发送增量和状态。终态按 `(tenant, delivery_key)` 持久去重并检查 delivery epoch。✅ 流仍可用时单气泡原位完成。企微原气泡已显示到期提示时，在源会话追加一次最终结果。❌ 把到期提示确认记为终态已送达，或借用同路由最新回调投递。
 - **计时不创造执行状态**：当前 submission 的 `run.created` 恢复本段起点，monotonic 计秒；等待确认、后台受理、完成/失败/取消/断流停止当前段；后台 Task 沿既有 Worker 投递通知结果。
 - **正文由有界计时事件冲出**：读取循环醒来节拍 = `min(计时节拍, 正文合并窗口)`；每个 tick 先 `renderer.flush()` 再更新计时（节拍按 `im.progress_interval_sec` 节流）。✅ 静默 1 秒内正文已出去；❌ 正文只在下一条 delta 到来才可能被冲出。
-- **状态发送有界**：默认 5 秒一拍（平台设置 `im.progress_interval_sec`），每机器人共享令牌预算；额度不足跳过当前刷新，不积压 tick。正文与收尾绕过状态预算；状态帧与正文帧共用一条 session 流（任何时刻一个写者）；一字不差的状态帧不重发。❌ 每秒排队等上一拍，或状态帧与正文帧并发写同一条 stream。
+- **状态发送有界**：节拍取平台设置 `im.progress_interval_sec`，每机器人共享令牌预算；额度不足跳过当前刷新，不积压 tick。正文与收尾绕过状态预算；状态帧与正文帧共用一条 session 流（任何时刻一个写者）；一字不差的状态帧不重发。❌ 每秒排队等上一拍，或状态帧与正文帧并发写同一条 stream。
 - **节拍按客户端重排成本定**：节拍过快会让企微对话框滚动发涩；具体值由平台设置定义；`已执行 mm:ss` 跳秒变粗是有意取舍。节拍做成平台设置（生产默认由单测钉住，验收栈按租户种设置行），❌ 用环境变量当节拍来源。
 - **等待是执行事实，不是终态**：`run.waiting_tool` 只停本段计时，`run.resumed` 开新执行段；等待期不发完成帧、不伪造活动。断流不等于取消，重连按最后确认 `seq` 经 `open_events(after_seq)` 续读，绝不重复 POST 建 Run。`WAITING_TOOL` 不允许显式 human resume（只服务 `WAITING_INPUT`），`/stop` 走独立命令容量。ReplySession 失效走渠道中立的主动投递，无能力或失败必须显式失败、不得回「已送达」。
 
@@ -160,3 +164,13 @@
 - {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-001#DELTA-001","op":"add","rule":"RULE-019","payload_sha256":"5efb9e3b8d65c4feb2b8f0ba591831461b64a29e8e5564403b506aad581cd380","at":"2026-12-06T05:54:12.482Z"}
 
 - {"source":"2026-12-05/human-input-text-unification/human-input-text-unification.md#TASK-002#DELTA-001","op":"add","rule":"RULE-020","payload_sha256":"a96e380c0b06f6f53714611a5d3fce5de2589b857a64da55a6cbb1785be44b21","at":"2026-12-06T05:54:12.483Z"}
+
+- {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#file-only-artifact-delivery","op":"add","rule":"RULE-021","payload_sha256":"7487db35133646113261c5ea7015b110a9969579bf93802bf8f35654975ebec3","at":"2026-12-08T13:14:28.202Z"}
+
+- {"source":"2026-12-09/english-reply/english-reply.md#TASK-001#DELTA-001","op":"update","rule":"RULE-012","payload_sha256":"a0b6c740d725e5b14f36bd80bf3ea872a97be35f6ecd2280eb375c2a62db0371","at":"2026-12-09T08:34:06.855Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-010#DELTA-001","op":"add","rule":"RULE-022","payload_sha256":"51892834cc3dc254d027e18151aaa885bf44ae99d0b17b26857057aac3ae6cc1","at":"2026-12-09T15:44:42.147Z"}
+
+- {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-005","op":"remove","rule":"RULE-013","payload_sha256":"43a2eef0881c92eacaa8cff84ee83048e15da98ed6acf2648c9a9437a395f174","at":"2026-12-09T16:00:36.492Z"}
+
+- {"source":"2026-12-06/wecom-processing-indicator/wecom-processing-indicator.md#TASK-003#DELTA-001","op":"add","rule":"RULE-023","payload_sha256":"3e34505e5f5f8c35d0fea0dd1b8f2fa6f32cc301988e0ed4fb0b125e2d87766a","at":"2026-12-10T02:25:24.856Z"}

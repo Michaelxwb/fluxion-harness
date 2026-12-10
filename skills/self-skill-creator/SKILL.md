@@ -22,7 +22,7 @@ description: 指导用户写一个符合本平台格式的自建 Skill。用户�
 |---|---|
 | `skill_draft`（action=`create`） | 按 `key` 创建（或复用）当前用户的草稿，返回 `draft_id` 与 `revision` |
 | `skill_draft`（action=`write`） | 写一个文件；必须带当前 `expected_revision`（revision CAS） |
-| `skill_draft`（action=`import`） | 把用户上传的代码包（zip）整个导入草稿：字节级复制，含二进制成员，不经模型转写 |
+| `skill_draft`（action=`import`） | 把用户上传的代码包或当前 Run 生效 Skill 的原始包整个导入草稿：字节级复制，含二进制成员，不经模型转写 |
 | `skill_draft`（action=`read`） | 读文件或列目录 |
 | `skill_draft`（action=`delete`） | 删文件；不带 `path` 时删整个草稿 |
 | `skill_draft`（action=`review`） | 只读确定性校验，返回 pass/warn/error 明细 |
@@ -77,6 +77,15 @@ skill_draft {"action": "import", "key": "<skill名>", "artifact_id": "<附件id>
 - 包内文件原样进草稿（含二进制成员），同名文件被覆盖，草稿里其它文件保留；
 - 非压缩包附件会被拒绝——那不是「基于代码写 skill」的场景；
 - 导入后从 `muad.skill.json` / `SKILL.md` 起按下面的步骤修改，不要重写整个包。
+
+### Step 2c：基于当前 Run 已生效的平台 Skill 加功能
+
+用户想基于某个已经在当前 Run 生效的 Skill 改功能时，**不要用 `read_skill_resource` 逐个读文件重建**——它只读文本，脚本、二进制资源和包内其它成员会遗漏。直接把完整包导入草稿：
+
+1. 调用 `skill_draft`（action=`import`），`key="<新 skill 名>"`、`skill_key="<原 Skill key>"`；包内文件按字节原样进入草稿，含二进制成员。
+2. 从 `muad.skill.json` / `SKILL.md` 起改需要改的文件，不要把整包重写。
+
+前提：原 Skill 在当前 Run 生效。`skill_draft import` 直接读当前 Run 的快照包，不需要 `execution-export` 授权，也不需要先导出文件。
 
 ### Step 3：写 `muad.skill.json`
 
@@ -135,7 +144,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 若 Step 1 确认要对接平台或有确定性逻辑，在 `scripts/` 下写 Python 脚本（默认入口 `scripts/run.py`）。脚本里三件事必须做对：
 
 1. **登录态与业务请求拆分**：先调用 `session-manager get-state --skill-name <skill>`（`<skill>` 硬编码且等于 manifest `name`；单平台/多平台都用这一种），从返回的 `sessionStateFile` 读取平台 `cookies` 与 `requestProfile`（`baseUrl` / `hostHeader` / `staticHeaders`），再用 `requests` 发请求。平台名按字面量写，必须与 `muad.skill.json` 的 `platforms` 一致（不是 skill 名）。`--platform` 是 agent 工作区/排查工具的单平台入口，不用于 Skill 脚本。不要用 `subprocess` 调 `curl`/`wget` 发业务请求。
-2. **写文件路径用 `os.environ.get("SKILL_OUTPUT_DIR")`**；为空时不要写文件。
+2. **状态与交付物分开**：跨调用状态、缓存、原始响应、过程 JSON 写 `SKILL_DATA_DIR/<skill-name>/`；本次最终交付物写 `SKILL_OUTPUT_DIR`；临时文件只写 `/tmp`。不要覆盖这两个变量，也不要把过程文件写进输出目录。
 3. **真实执行失败写 stderr 并 exit 非 0**（fail loud）。成功 stdout 只保留一个机器可读结果。接入 `customer-devices` 契约时，有效空结果和需要选择使用对应的结构化业务结果并正常退出。
 
 每个文件都用 `skill_draft`（action=`write`） 写；每次 write 成功后 revision 会递增，下一次写入必须用新 revision。
@@ -148,6 +157,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - [ ] 若声明了 `platforms`：脚本调用 `session-manager get-state`，从状态文件取 cookies/baseUrl；平台名与 `platforms` 一致
 - [ ] 脚本用 `requests` 发业务请求；没有手工拼装凭据/内部 URL
 - [ ] 持久状态写 `SKILL_DATA_DIR`，运行结果写 `SKILL_OUTPUT_DIR`，不写 Skill 根目录或覆盖平台目录变量
+- [ ] 跑完后逐个确认 `SKILL_OUTPUT_DIR` 里每个文件都是用户要拿到的最终结果；状态、缓存、原始响应、调试日志、临时文件无论名字都移到 `SKILL_DATA_DIR` 或 `/tmp`
 - [ ] 失败路径写 stderr 且 exit 非 0；成功 stdout 只有一个机器可读结果
 - [ ] `SKILL.md` frontmatter 至少 `name`/`description`；默认可执行 Skill 必须有 `invocation_contract`（缺失会被导入拒绝），且只描述默认入口
 - [ ] 契约 `invocation` 与实际入口一致：`argparse` → `argv`，读 stdin → `stdin`

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import shutil
 import uuid
@@ -119,6 +120,39 @@ async def _create_draft(
     created = await service.create(tenant, owner, agent, key)
     await session.flush()
     return service, tenant, owner, agent, uuid.UUID(created["id"])
+
+
+async def test_draft_archive_binds_zip_to_the_locked_revision(
+    session: AsyncSession, draft_roots: Path,
+) -> None:
+    service, tenant, owner, agent, draft_id = await _create_draft(session)
+    view, _, etag = await service.archive(tenant, owner, agent, draft_id)
+    await session.commit()
+    unchanged, data, current_etag = await service.review_archive_by_key(
+        tenant, owner, agent, "diag-skill", if_none_match=etag
+    )
+    assert data is None and current_etag == etag
+    assert unchanged["id"] == view["id"]
+    await session.commit()
+
+    await service.write(
+        tenant, owner, agent, draft_id, path="SKILL.md",
+        content="# Updated", expected_revision=view["revision"],
+    )
+    async with get_session_factory()() as reader:
+        pending = asyncio.create_task(
+            SkillDraftService(reader).archive(tenant, owner, agent, draft_id, if_none_match=etag)
+        )
+        try:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(pending), timeout=0.1)
+        finally:
+            await session.commit()
+        updated, archive, next_etag = await pending
+    assert updated["revision"] == view["revision"] + 1
+    assert archive is not None and next_etag != etag
+    with zipfile.ZipFile(io.BytesIO(archive)) as package:
+        assert package.read("SKILL.md") == b"# Updated"
 
 
 async def test_get_and_status_report_changes_and_effective_artifact(
@@ -334,3 +368,47 @@ async def test_get_and_read_refresh_the_draft_activity_marker(
     marker.unlink()
     await service.read(tenant, owner, agent, draft_id, "")
     assert marker.exists()
+
+
+@pytest.mark.parametrize("component", ["key", "skill-drafts", "agent"])
+async def test_draft_write_rejects_symlinked_path_components(
+    session: AsyncSession, draft_roots: Path, component: str
+) -> None:
+    service, tenant, owner, agent, draft_id = await _create_draft(session)
+    draft = await SkillDraftRepository(session).get(tenant, owner, agent, draft_id)
+    assert draft is not None
+    directory = service._store.draft_dir(draft)
+    outside = draft_roots / f"outside-{component}"
+
+    if component == "key":
+        outside.mkdir()
+        victim = outside / "SKILL.md"
+        shutil.rmtree(directory)
+        directory.symlink_to(outside, target_is_directory=True)
+    elif component == "skill-drafts":
+        victim_dir = outside / draft.key
+        victim_dir.mkdir(parents=True)
+        victim = victim_dir / "SKILL.md"
+        shutil.rmtree(directory.parent)
+        directory.parent.symlink_to(outside, target_is_directory=True)
+    else:
+        victim_dir = outside / "skill-drafts" / draft.key
+        victim_dir.mkdir(parents=True)
+        victim = victim_dir / "SKILL.md"
+        shutil.rmtree(directory.parent.parent)
+        directory.parent.parent.symlink_to(outside, target_is_directory=True)
+    victim.write_text("original", encoding="utf-8")
+
+    with pytest.raises(AppError) as caught:
+        await service.write(
+            tenant,
+            owner,
+            agent,
+            draft_id,
+            path="SKILL.md",
+            content="pwned",
+            expected_revision=1,
+        )
+
+    assert caught.value.code == "DRAFT_PATH_INVALID"
+    assert victim.read_text(encoding="utf-8") == "original"

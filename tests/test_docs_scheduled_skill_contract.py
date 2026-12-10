@@ -34,5 +34,7 @@ def test_legacy_migration_has_scheduled_task_section() -> None:
     assert "scheduled-skill-contract.md" in text
     assert "`input` 走 stdin" in text
     assert "`argv` 追加到脚本" in text
+    assert "`invocation=argv` 时只收 `argv`、`input` 必须为空" in text
+    assert "`invocation=stdin` 时只收 `input`、`argv` 必须为空" in text
     assert "`record_result(no_change)`" in text
     assert "`delivery=PUSH`" in text

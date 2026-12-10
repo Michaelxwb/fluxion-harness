@@ -17,11 +17,21 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from muad_api.catalog import MessageCatalog
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts import AttachmentRef, BotSnapshotItem, DeliveryRouteInput
+from muad_contracts import (
+    AttachmentRef,
+    BotSnapshotItem,
+    DeliveryMessage,
+    DeliveryRequest,
+    DeliveryRouteInput,
+)
+from muad_contracts.im import DeliveryCommand
 from muad_im_connector.channels.wecom.adapter import WeComAdapter, _AibotClientPort
 from muad_im_connector.channels.wecom.media import (
     MAX_UPLOAD_CHUNKS,
@@ -30,9 +40,13 @@ from muad_im_connector.channels.wecom.media import (
     uploadable_media_type,
 )
 from muad_im_connector.channels.wecom.sdk_port import WeComMediaUploadTooLargeError
+from muad_im_connector.lease import BotLease
+from muad_im_connector.outbound import CommandExecutor, CommandStatus
+from muad_im_gateway.api.delivery import _build_command
 from muad_im_gateway.channels.base import (
     ARTIFACT_DEGRADED,
     ARTIFACT_DELIVERED,
+    ATTACHMENT_TOO_LARGE,
     ArtifactDeliveryError,
 )
 
@@ -290,6 +304,46 @@ async def test_deliver_artifact_over_the_channel_cap_degrades_to_a_fetch_link(
     artifact_id, tenant_id = issuer.asked[0]
     assert tenant_id == TENANT, "签发必须带租户：取件端点按租户做归属校验"
     assert artifact_id is not None
+
+
+async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
+    tmp_path: Path,
+) -> None:
+    """纯文件交付不允许降级：超限时明确失败，不签发也不发送取件链接。"""
+    store = NfsArtifactStore(tmp_path)
+    storage_key = "outbound/run-1/big/v1"
+    target = store.resolve(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"x" * (UPLOAD_CHUNK_BYTES * (MAX_UPLOAD_CHUNKS + 1)))
+
+    client = _RecordingClient()
+    issuer = _RecordingIssuer("https://console.example/api/v1/artifacts/a1/content?token=tok")
+
+    async with _running(client, store=store, fetch_links=issuer) as adapter:
+        artifact = _artifact_ref(storage_key)
+        request = DeliveryRequest(
+            tenant_id=TENANT,
+            delivery_key=f"run:{uuid.uuid4()}:{artifact.artifact_id}",
+            route=ROUTE,
+            file_only=True,
+            message=DeliveryMessage(type="artifact", artifact=artifact),
+        )
+        command = await _build_command(request, MessageCatalog("config/api-messages.yaml"), None)
+        executor = CommandExecutor(
+            adapter=adapter,
+            owner_id="connector-1",
+            leases=SimpleNamespace(  # type: ignore[arg-type]
+                read=AsyncMock(return_value=BotLease(TENANT, BOT_ID, "connector-1", 1, 0))
+            ),
+            replies=SimpleNamespace(delivery_receipt=AsyncMock(return_value=None)),  # type: ignore[arg-type]
+        )
+        result = await executor.execute(DeliveryCommand.model_validate_json(command.model_dump_json()))
+
+    assert result.status is CommandStatus.FAILED
+    assert result.code == ATTACHMENT_TOO_LARGE
+    assert issuer.asked == []
+    assert len(client.frames) == 1
+    assert "单个附件过大，请重新分包" in str(client.frames[0])
 
 
 async def test_deliver_artifact_over_the_cap_without_an_issuer_fails_explicitly(

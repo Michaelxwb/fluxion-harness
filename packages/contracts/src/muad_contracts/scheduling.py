@@ -852,6 +852,21 @@ class TaskArtifactWriteResponse(ContractModel):
     checksum: str = Field(pattern=SNAPSHOT_HASH_PATTERN)
 
 
+class TaskWorkspaceArtifactWriteRequest(ContractModel):
+    """共享 PVC 内 Task 输出登记：只传元数据，字节由 Runtime 从可信 workspace 读取。"""
+
+    task_execution_id: UUID
+    relative_path: str = Field(min_length=1, max_length=1024)
+    purpose: ArtifactPurpose = "OUTPUT"
+    media_type: str = Field(min_length=1, max_length=128)
+    size: int = Field(gt=0)
+    checksum: str = Field(pattern=SNAPSHOT_HASH_PATTERN)
+    base_version: int = Field(ge=0)
+    #: Worker 当前执行的 attempt / lease epoch，由 Runtime 对可信 Task 行复核。
+    attempt: int = Field(ge=0)
+    lease_epoch: int = Field(ge=0)
+
+
 class TaskCapacityOwner(ContractModel):
     """Task owner 的容量归属：`task_execution_id` 不复用 ToolOperation 的 `task_id`。"""
 

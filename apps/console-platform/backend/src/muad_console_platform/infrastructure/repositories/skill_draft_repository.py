@@ -60,6 +60,7 @@ class SkillDraftRepository:
                 SkillDraft.is_deleted.is_(False),
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return draft
 

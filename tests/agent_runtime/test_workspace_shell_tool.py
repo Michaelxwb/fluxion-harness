@@ -18,6 +18,8 @@ from muad_agent_core.sandbox import (
     SandboxUnavailable,
     WorkspaceLayout,
     WorkspaceLeaseRecord,
+    WorkspaceShellRequest,
+    WorkspaceShellResult,
     WorkspaceShellRunner,
     WorkspaceStore,
 )
@@ -158,6 +160,31 @@ class _FailingRunner:
 
     async def run(self, _request):
         raise self._error
+
+
+class _CapturingRunner:
+    def __init__(self) -> None:
+        self.requests: list[WorkspaceShellRequest] = []
+
+    async def run(self, request):
+        self.requests.append(request)
+        return WorkspaceShellResult(
+            stdout="", stderr="", exit_code=0, duration_ms=0, changed_files=(),
+            output_dir="", execution_id=request.execution_id,
+        )
+
+
+async def test_workspace_shell_context_passes_maintenance_flag(tmp_path) -> None:
+    context = replace(_context(), quota_exempt=True, locale="en-US")
+    tool_set, _ = _tool_set(tmp_path, _MemoryMetadata(), context)
+    capture = _CapturingRunner()
+    tool_set._workspace_shell = capture  # type: ignore[assignment]
+
+    await _invoke_execute(
+        tool_set, {"target": "workspace", "command": "true"}, "call-maintenance"
+    )
+
+    assert capture.requests[-1].quota_exempt is True
 
 
 @pytest.mark.parametrize(

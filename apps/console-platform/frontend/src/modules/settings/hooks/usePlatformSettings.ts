@@ -8,6 +8,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { setApiLocale } from '../../../api/locale';
 import { Tips } from '../../../components/common/Tips';
 import { useTranslation } from 'react-i18next';
 
@@ -139,6 +140,9 @@ export function usePlatformSettings(active = true): PlatformSettingsState {
         { errorTip: 'never' }
       );
       setSnapshot((prev) => (prev === null ? prev : { ...prev, revision: result.revision }));
+      const locale = (result.settings.locale as { default_locale?: unknown } | undefined)
+        ?.default_locale;
+      if (locale === 'en-US' || locale === 'zh-CN') setApiLocale(locale);
       setBaseValues(values);
       Tips.success(t('settings.save.success'));
     } catch (error) {

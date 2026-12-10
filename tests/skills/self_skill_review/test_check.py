@@ -190,3 +190,58 @@ def test_missing_target_fails_loud(tmp_path: Path) -> None:
     assert result.returncode == 2
     assert result.stdout == ""
     assert "not found" in result.stderr.lower()
+
+
+def test_data_dir_write_is_allowed(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    run_py = target / "scripts" / "run.py"
+    run_py.write_text(
+        run_py.read_text(encoding="utf-8")
+        + "\n\ndef _save_state():\n"
+        + "    data_dir = os.environ.get(\"SKILL_DATA_DIR\")\n"
+        + "    if data_dir:\n"
+        + "        open(os.path.join(data_dir, \"state.json\"), \"w\").write(\"{}\")\n",
+        encoding="utf-8",
+    )
+
+    result = run_check(target, "--format", "json")
+
+    assert result.returncode == 0, result.stderr
+    assert "SS-R010" not in findings_by_rule(json.loads(result.stdout))
+
+
+def test_tmp_write_is_only_a_warning(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    run_py = target / "scripts" / "run.py"
+    run_py.write_text(
+        run_py.read_text(encoding="utf-8")
+        + "\n\ndef _debug():\n"
+        + "    open(\"/tmp/debug.json\", \"w\").write(\"{}\")\n",
+        encoding="utf-8",
+    )
+
+    result = run_check(target, "--format", "json")
+
+    assert result.returncode == 0, result.stderr
+    findings = findings_by_rule(json.loads(result.stdout))["SS-R010"]
+    assert findings and findings[0]["severity"] == "warning"
+
+
+def test_write_without_data_or_output_is_error(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    run_py = target / "scripts" / "run.py"
+    run_py.write_text(
+        run_py.read_text(encoding="utf-8")
+        + "\n\ndef _bad():\n"
+        + "    open(\"state.json\", \"w\").write(\"{}\")\n",
+        encoding="utf-8",
+    )
+
+    result = run_check(target, "--format", "json")
+
+    assert result.returncode == 1
+    findings = findings_by_rule(json.loads(result.stdout))["SS-R010"]
+    assert findings and findings[0]["severity"] == "error"

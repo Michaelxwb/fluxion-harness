@@ -74,9 +74,10 @@ def _duration_ms(start: Any, end: Any) -> int | None:
     return max(0, int((last - first).total_seconds() * 1000))
 
 
-def _summary(bundle: ExecutionExportBundle, diagnosis: Diagnosis) -> dict[str, Any]:
+def _summary(
+    bundle: ExecutionExportBundle, diagnosis: Diagnosis, timeline: list[dict[str, Any]]
+) -> dict[str, Any]:
     record = bundle.record
-    events = _section_rows(bundle, "runtime.canonical_event")
     models = _section_rows(bundle, "runtime.model_invocation_audit")
     tools = _section_rows(bundle, "runtime.tool_call_audit")
     egress = _section_rows(bundle, "runtime.egress_audit")
@@ -134,7 +135,7 @@ def _summary(bundle: ExecutionExportBundle, diagnosis: Diagnosis) -> dict[str, A
             )
     slow.sort(key=lambda item: item["duration_ms"], reverse=True)
     return {
-        "event_count": len(events),
+        "event_count": len(timeline),
         "model_call_count": len(models),
         "tool_call_count": len(tools),
         "egress_call_count": len(egress),
@@ -242,10 +243,13 @@ def _execution(bundle: ExecutionExportBundle) -> dict[str, Any]:
         "end_time": _time_text(end),
         "duration_ms": _duration_ms(start, end),
         "deadline_at": _time_text(record.get("deadline_at")),
-        "agent": {"id": str(record.get("agent_id")) if record.get("agent_id") else None, "name": None},
+        "agent": {
+            "id": str(record.get("agent_id")) if record.get("agent_id") else None,
+            "name": record.get("agent_name"),
+        },
         "actor": {
             "id": str(record.get("user_id") or record.get("actor_user_id") or "") or None,
-            "name": None,
+            "name": record.get("actor_name"),
         },
         "attempt": record.get("attempt") if task else None,
         "max_attempts": record.get("max_attempts") if task else None,
@@ -582,7 +586,7 @@ def build_report(
         "generated_at": format_console_time(datetime.now(UTC)),
         "locale": locale,
         "execution": execution,
-        "summary": _summary(bundle, diagnosis),
+        "summary": _summary(bundle, diagnosis, timeline),
         "diagnosis": diagnosis.as_dict(),
         "timeline": timeline,
         "model_calls": _model_calls(bundle),

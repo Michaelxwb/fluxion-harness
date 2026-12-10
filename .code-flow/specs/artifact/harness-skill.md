@@ -1,7 +1,7 @@
 ---
 {
   "description": "Skill 产物、缓存与子进程",
-  "next_rule": 12
+  "next_rule": 19
 }
 ---
 
@@ -33,6 +33,20 @@
 
 - [RULE-011] 生效版本在导入或审批时验证调用契约。存量版本发版前重验并记录版本校验结果，目录和执行材料只读取通过验证的版本，修复时按不可变制品流程导入新版本。
 
+- [RULE-012] Skill 过程状态、缓存、原始响应和临时文件不得写入 SKILL_OUTPUT_DIR；输出目录只放本次交付物。导出 Skill 包必须读取原始 artifact/草稿 archive 字节，禁止经文本读取或模型转写。
+
+- [RULE-013] 租户级执行导出能力只对正式 ADMIN Skill、当前 Agent 绑定及显式用户 grant 同时生效的冻结执行开放。系统级或全员可用的 Skill 可见性不得授予该能力。
+
+- [RULE-014] Skill 输出与草稿路径必须从受信 workspace 根逐级校验，拒绝任何 symlink 组件；输出登记复用已校验路径，不重新解析根；草稿读写/导出必须使用不跟随 symlink 的安全打开。
+
+- [RULE-015] Skill 内容读取必须有界：SKILL.md 有硬上限与告警线；load_skill 返回有界资源索引；read_skill_resource 按行分页；search_skill_resource 只做字面量搜索；二进制资源不得按文本读取。
+
+- [RULE-016] 各 Skill 沙箱入口使用部署侧 SharedSettings 提供的临时空间上限，编译实际命令时使用该生效值。
+
+- [RULE-017] 只有识别到沙箱进程未启动（父进程 spawn 失败，或 bwrap 在创建/派生命令前的 fork/clone/namespace 失败；bwrap 按 stderr 前缀识别，子进程可伪造，产品接受该风险）才可以记 execution_started=False；bwrap 的其他退出、stderr 和退出码不能单独证明脚本未执行。其余启动失败保持未知并沿用既有副作用和重试约束。
+
+- [RULE-018] 登记共享工作区输出时，宿主基于可信执行归属和有效租约定位相对输出文件，经受控读取发布为独立不可变版本；只有版本提交后才产生可下载引用。
+
 ## Conventions
 
 - **区分进程退出与业务结论**（RULE-006）：✅ 审查入口的非零退出按调用失败记录，草稿版本匹配的有效报告随调用结果交给 Agent；❌ 按发布包白名单把审查工具的非零退出改判为执行完成。
@@ -63,6 +77,7 @@
 - **统一执行入口的键按 target 分组**：`execute(target=skill|draft|workspace)` 是模型的唯一执行入口，不存在 `execute_skill` / `run_skill_script` / `workspace_shell` / `skill_draft_shell` 可执行别名。每个 target 只接受自己那组键（skill：`skill_key`/`input`/`argv`/`completion_mode`/`timeout_sec`；workspace：`command`/`cwd`/`timeout_sec`/`platforms`；draft：`draft_id`/`command`/`cwd`/`timeout_sec`/`reset_data`），多带跨 target 的键必须显式拒绝，且报错要写出**多带的键与允许的键**——只说"参数不匹配"会让模型挨个换调用形状重试。✅ `execute(target=skill, …, timeout_sec=300)` 正常执行；❌ 静默忽略跨 target 的键，或给出没有键名的通用报错。
 - **Skill 调用的超时只能收紧，ASYNC 不接受**：`timeout_sec` 缺省取本次 Run 冻结的策略预算，给了就与预算取小值（只能缩短）；ASYNC Skill 的执行时间由 Task deadline 管，带 `timeout_sec` 显式拒绝而不是忽略。✅ 同步 Skill 带更短超时按它掐断并回收整棵进程组；❌ 允许调用方把超时延长到 Run 预算之外，或对 ASYNC 静默丢弃该参数。
 - **旧 CLI Skill 的业务参数由执行工具传递**：`execute(target=skill)` 接受独立的字符串数组 `argv`，按原顺序直接追加在受校验的脚本路径后，JSON `input` 仍仅进入 stdin。共用 `validate_skill_argv` 的类型、编码和容量校验，拒绝非法参数后再执行。工具描述解释如何从旧 SKILL.md 的命令提取参数，无需改写 Skill 为 JSON 入口。✅ 重复参数、含空格时间和布尔开关逐项传递；❌ 拼接 shell 命令、猜测 JSON→CLI 映射、把解释器参数交给模型选择。
+- **argv 的值校验按声明类型归一，归一不回写执行入参**：argv 的每个 token 都只能是字符串，契约却可以声明 `integer`/`number`；不在校验前归一，这类选项在 argv 通道下无解（模型只能给字符串，字符串必然对不上类型声明，必然被反复打回直到无进展终止）。归一规则：`integer`/`number` 把十进制文本转成标量，`boolean` 只接受裸 flag，其余类型保持原字符串。归一**只用于校验**：执行时仍原样传递 token，子进程收到的命令行字节不变；`minimum`/`maximum`/`enum` 因此对 argv 通道真实生效。形状阶段（定时任务模板）允许模板值，不做归一等值校验。属性类型本身在导入期就要收口：`argv` 只接受 `string`/`integer`/`number`/`boolean`（缺省 `type` 视为不限定），`array`/`object`/`null`/多类型数组一律拒绝导入——命令行无法表达结构化值，放进契约只会让调用永远无法满足。✅ `--days 30` 命中 `type: integer`，`--days abc` 仍 `INVALID_VALUE`，shape 阶段接受 `--days {{days}}`，stdin 契约可声明 `array`；❌ 让声明 `integer` 的选项只能接受字符串（无解），把归一后的标量写回 argv，或允许 `argv` 契约声明结构化类型。机检：`tests/agent_core/test_agent_skill_invocation.py`、`tests/agent_runtime/test_skill_tools.py`。
 
 - **解包与执行的逃逸防护**：zip 解包做 zip-slip 校验，越界成员按 `SKILL_ARTIFACT_UNAVAILABLE` 拒绝；脚本路径必须落在 READY 目录内，越界抛 `SkillExecutionError("script path escapes the skill package")`；子进程环境只透传 `PATH/HOME/LANG`（`packages/agent-core/src/muad_agent_core/skill/executor.py` 的 `ENV_ALLOWLIST`）。
 - **Skill 子进程必须自成进程组，超时/取消回收整棵树**：`start_new_session=True` 启动，终止时给整个进程组发信号（`os.killpg`），不是只 `terminate()` 直接子进程。三个细节：组 id 直接用 `process.pid`（不要 `os.getpgid`，子进程被回收后查不到）；`_terminate` 不得按 `returncode` 早返回（孙进程仍持 stdout 管道时会让 worker 永久挂死）；终止后 `_drain_output` 有界等待。机检：`tests/agent_core/test_skill_executor.py::test_timeout_terminates_the_whole_process_group` 与 `::test_timeout_survives_a_child_that_exits_leaving_a_pipe_holder`。
@@ -74,7 +89,7 @@
 - **外置阈值与「回执裁剪」必须同源，唯一可配置来源是 contracts 的 `ToolResultSettings.persist_threshold_bytes`**：该叶子随平台设置快照冻进本次 Run；整轮预算与预览头尾由共享 `derive_tool_result_budget` 从冻结的 `history_budget_tokens`/阈值/代码常量派生，Runtime 与 Worker 共用同一实现，不再作为设置叶子下发。`tool_results.py` 明确不再定义第二套模块常量（`tests/test_configuration_convergence.py` 断言旧模块常量已移除）。executor 的外置判定与 `ArchiveToolSet` 的回执裁剪都读同一个冻结值。❌ 任一侧写死字节数、复活旧模块常量，或重新引入 `round_budget_bytes`/`preview_*_bytes` 配置。机检：`test_archive_tools.py::test_receipt_is_not_externalized_by_the_tool_result_wrapper`、`tests/agent_core/test_tool_result_budget.py`。
 - **外置判定单元是「回合」而不是「单条调用」**：单条超阈值要外置，多条合计超整轮预算也要外置。执行顺序：**整批判定 → 批量落盘（失败整批回滚）→ 换成引用 → 逐条写审计行 / 发 `tool.completed`**；产物 id 必须赶在 `tool.completed` 之前定下（该事件进 canonical `TOOL_CALL` 行，历史重建靠它找回产物）。✅ `ToolCallRecorder.finish_round` 一次 `_select`+`_persist`+`_flush_audit`；❌ 单条返回时立即外置并上报。
 - **外置结果的写入侧与重建侧必须共用 `reference_payload()`**：模型可见形态恒为 `{"artifact": {artifact_id, size, checksum, preview}}` 四键、不二次截断；canonical `TOOL_CALL` 行的 `artifact_id` **列**必须写入（重建读列，不读 `payload_json`）。❌ 重建侧自己拼 JSON，或只把 id 留在 payload（跨 Run 重建退化成 `[tool:名称]`）。
-- **工具结果阈值一律按 UTF-8 字节判定，边界是「严格大于」**：`len(str)` 会把汉字算成 1；尺寸恰等于阈值不得触发（用 `>`）。单条外置、整轮预算、memory 注入预算同此口径；历史裁剪则按冻结的 `history_budget_tokens` 与保守 token 估算判定，预算内尽量保留、不得按条数或回合数截断。✅ `message_bytes`/`history_bytes` 按 `encode("utf-8")`；memory 注入按 UTF-8 字节判整块预算（`memory/render.py` 的 `render_memory_block`）；`select_round_persists` 用 `size_bytes > persist_threshold_bytes` 判单条外置。❌ 字符数口径、`>= threshold`，或复活 `snip`/条数兜底。
+- **工具结果阈值一律按 UTF-8 字节判定，边界是「严格大于」**：`len(str)` 会把汉字算成 1；尺寸恰等于阈值不得触发（用 `>`）。单条外置、整轮预算、memory 注入预算同此口径；历史裁剪则按冻结的 `history_budget_tokens` 与保守 token 估算判定，预算内尽量保留、不得按条数或回合数截断。✅ `message_bytes`/`history_bytes` 按 `encode("utf-8")`；memory 注入按 UTF-8 字节判整块预算（`memory/memory_render.py` 的 `render_memory`）；`select_round_persists` 用 `size_bytes > persist_threshold_bytes` 判单条外置。❌ 字符数口径、`>= threshold`，或复活 `snip`/条数兜底。
 
 ## Avoid
 
@@ -109,3 +124,17 @@
 - {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-004#DELTA-002","op":"update","rule":"RULE-005","payload_sha256":"f198b2ccd21cb497260fe1dad81735dc9b4a365aaf42d4ef0bae889051414f40","at":"2026-12-05T13:09:14.715Z"}
 
 - {"source":"2026-12-03/wecom-run-human-input/wecom-run-human-input.md#TASK-010#DELTA-003","op":"add","rule":"RULE-011","payload_sha256":"6fcd89538dce68824912de5a66746796d3e57fd27a5ad899b3dda86cc43e9664","at":"2026-12-05T13:09:14.716Z"}
+
+- {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-006#DELTA-001","op":"add","rule":"RULE-012","payload_sha256":"2d72862c47ce223603834303313ea3ccbb01902a99d2cce77e051ae7ceabca3a","at":"2026-12-08T13:14:28.201Z"}
+
+- {"source":"2026-12-07/chat-export-and-skill-files/chat-export-and-skill-files.md#TASK-009#execution-export-identity","op":"add","rule":"RULE-013","payload_sha256":"5e8b12ea1c0fbae5c520384e6e334987778dda230cc83ed74d2d3e44d049da13","at":"2026-12-08T13:14:28.201Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-001#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"59ca23fb50e7e4afe58efaa3a695e89bc8c87edd8ef1577e9355e45caeafbd66","at":"2026-12-09T15:44:42.145Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-011#DELTA-001","op":"add","rule":"RULE-015","payload_sha256":"2638d19949ada59bb8ceb8c689f43fa23ce42855cfdf98b16cebc8f2fdc3c7e8","at":"2026-12-09T15:44:42.147Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-013#DELTA-001","op":"add","rule":"RULE-016","payload_sha256":"25a721d84b4a5d8ee33a78f9841ad1d15918a2eb578fa9d81c9332e6b7dc13a6","at":"2026-12-09T15:44:42.148Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-014#DELTA-001","op":"add","rule":"RULE-017","payload_sha256":"b60078756c574e58d11b3d0b8176ddbe196b7f8620eb9710662e810c6ddfece8","at":"2026-12-09T15:44:42.148Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-018#DELTA-001","op":"add","rule":"RULE-018","payload_sha256":"c57f366cd772ac54799493ca481d07acfb4af0217340ff0191f5ba7b142725c4","at":"2026-12-09T15:44:42.149Z"}

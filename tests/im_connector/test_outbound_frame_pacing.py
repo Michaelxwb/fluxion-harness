@@ -47,9 +47,10 @@ class _Replies:
         self.streams: list[tuple[str, str]] = []
         self.finished: list[str] = []
         self.finished_flag = False
+        self.message_missing = False
 
-    async def resolve_message(self, **_: object) -> _Target:
-        return _Target()
+    async def resolve_message(self, **_: object) -> _Target | None:
+        return None if self.message_missing else _Target()
 
     async def delivery_receipt(self, **_: object) -> None:
         return None
@@ -283,6 +284,19 @@ async def test_delivery_terminal_keeps_newer_buffer_text() -> None:
         )
     )
     assert channel.frames[-1] == ("记忆已保存。请确认是否保存这条偏好。", True)
+
+
+async def test_missing_message_target_is_expired_and_active_send_finishes_stream() -> None:
+    executor, channel, replies = _executor([100.0])
+    replies.message_missing = True
+
+    result = await executor.execute(_command(DeliveryKind.TERMINAL, text="最终答案"))
+
+    assert result.status is CommandStatus.DEGRADED
+    assert result.code == "REPLY_REF_EXPIRED"
+    assert channel.actives == ["最终答案"]
+    assert channel.frames == []
+    assert replies.finished and replies.finished[0] == "m-1"
 
 
 async def test_late_question_after_finished_stream_is_actively_sent_not_false_success() -> None:

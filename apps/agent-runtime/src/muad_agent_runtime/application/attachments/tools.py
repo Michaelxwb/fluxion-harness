@@ -24,9 +24,6 @@ import sqlalchemy as sa
 from muad_agent_core.model import ImagePart, ModelMessage, ModelRole
 from muad_agent_core.skill import OutputFile, checksum_file
 from muad_agent_core.tools import (
-    BusinessStatus,
-    ExecutionOutcome,
-    FailureControl,
     ToolCall,
     ToolCapability,
     ToolDefinition,
@@ -37,6 +34,8 @@ from muad_agent_core.tools import (
     static_write_targets,
 )
 from muad_agent_core.tools.attachments import TextCursor, decode_cursor, encode_cursor, read_text_segment
+from muad_agent_core.tools.outcome import unconfirmed_delivery_outcome
+from muad_agent_tools.ports import DeliveryOutcome, DeliveryReceipt, ExportArtifactSource
 from muad_artifact_store import NfsArtifactStore
 from muad_common import process_settings
 from muad_contracts import (
@@ -128,13 +127,6 @@ DELIVERY_RESULT_DELIVERED = "已交付产物 {artifact_id} 到当前会话（{fi
 DELIVERY_RESULT_DEGRADED = "已发送取件链接（当前渠道不支持直发文件）：{url}"
 DELIVERY_RESULT_FAILED = "交付失败（{reason}）：产物已保留（id={artifact_id}），可重试"
 DELIVERY_RESULT_UNCONFIRMED = "暂无法确认产物是否送达（id={artifact_id}），请勿重复发送"
-
-def _unconfirmed_delivery_outcome() -> ExecutionOutcome:
-    return ExecutionOutcome(
-        business_status=BusinessStatus.NOT_APPLICABLE,
-        control=FailureControl(sent=True, outcome_known=False),
-    )
-
 
 def _artifact_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
     artifact_id = arguments.get("artifact_id")
@@ -1057,6 +1049,27 @@ class AttachmentToolSet:
             else await self._load(artifact_id)
         )
         allow_internal = arguments.get("allow_internal") is True
+        receipt = await self.deliver_registered(row, allow_internal=allow_internal)
+        return self._delivery_tool_result(receipt)
+
+    async def deliver_registered_by_id(
+        self,
+        artifact_id: str,
+        *,
+        allow_internal: bool = False,
+    ) -> DeliveryReceipt:
+        """Public adapter entry for tools that already hold an artifact id."""
+        return await self.deliver_registered(
+            await self._load(artifact_id),
+            allow_internal=allow_internal,
+        )
+
+    async def deliver_registered(
+        self, row: Artifact, *, allow_internal: bool = False
+    ) -> DeliveryReceipt:
+        """Deliver one already-registered artifact and return its real outcome."""
+        if self._delivery_route is None:
+            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前会话没有可交付的通道，产物发不出去")
         refusal = self._delivery_refusal(row, allow_internal=allow_internal)
         if refusal is not None:
             raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, refusal)
@@ -1068,14 +1081,20 @@ class AttachmentToolSet:
         if is_local_stream_channel(
             channel, web_surface_channels_from_settings(process_settings())
         ):
-            content = await self._publish_to_conversation(row, allow_internal=allow_internal)
-        elif channel in OUTBOUND_CHANNELS:
+            return await self._publish_to_conversation(row, allow_internal=allow_internal)
+        if channel in OUTBOUND_CHANNELS:
             return await self._deliver_via_gateway(row)
-        else:
-            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前通道不支持交付产物")
-        return ToolResult(content)
+        raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前通道不支持交付产物")
 
-    async def _publish_to_conversation(self, row: Artifact, *, allow_internal: bool = False) -> str:
+    @staticmethod
+    def _delivery_tool_result(receipt: DeliveryReceipt) -> ToolResult:
+        if receipt.outcome is DeliveryOutcome.UNCONFIRMED:
+            return ToolResult(receipt.text, outcome=unconfirmed_delivery_outcome())
+        return ToolResult(receipt.text)
+
+    async def _publish_to_conversation(
+        self, row: Artifact, *, allow_internal: bool = False
+    ) -> DeliveryReceipt:
         """站内入口的交付：目标会话里的持久发布事实（站内入口的"收到"就是这条事实）。"""
         if self._run_id is None or self._conversation_id is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前运行没有可交付的会话")
@@ -1097,21 +1116,33 @@ class AttachmentToolSet:
                 type(exc).__name__,
                 exc_info=True,
             )
-            return DELIVERY_RESULT_FAILED.format(
-                reason=ATTACHMENT_WRITE_UNAVAILABLE, artifact_id=row.id
+            return DeliveryReceipt(
+                outcome=DeliveryOutcome.FAILED,
+                artifact_id=str(row.id),
+                text=DELIVERY_RESULT_FAILED.format(
+                    reason=ATTACHMENT_WRITE_UNAVAILABLE, artifact_id=row.id
+                ),
             )
-        return DELIVERY_RESULT_DELIVERED.format(artifact_id=row.id, filename=_filename(row))
+        return DeliveryReceipt(
+            outcome=DeliveryOutcome.DELIVERED,
+            artifact_id=str(row.id),
+            text=DELIVERY_RESULT_DELIVERED.format(
+                artifact_id=row.id, filename=_filename(row)
+            ),
+        )
 
-    async def _deliver_via_gateway(self, row: Artifact) -> ToolResult:
+    async def _deliver_via_gateway(self, row: Artifact) -> DeliveryReceipt:
         """外部推送通道的交付：网关负责真实发送，结论只认它回来的真实结局。"""
         if self._delivery_client is None or self._delivery_route is None:
             raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前会话没有可交付的通道，产物发不出去")
+        source = (row.metadata_json or {}).get("source")
         request = DeliveryRequest(
             tenant_id=self._tenant_id,
             delivery_key=f"run:{self._run_id}:{row.id}",
             route=self._delivery_route,
             agent_id=self._agent_id,
             platform_user_id=self._user_id,
+            file_only=isinstance(source, str) and source in ExportArtifactSource,
             message=DeliveryMessage(
                 type="image" if artifact_kind(row) == "IMAGE" else "artifact",
                 artifact=attachment_ref(row),
@@ -1120,25 +1151,40 @@ class AttachmentToolSet:
         try:
             response = await self._delivery_client.deliver(request)
         except DeliveryNotSentError as exc:
-            return ToolResult(DELIVERY_RESULT_FAILED.format(reason=str(exc), artifact_id=row.id))
+            return DeliveryReceipt(
+                outcome=DeliveryOutcome.FAILED,
+                artifact_id=str(row.id),
+                text=DELIVERY_RESULT_FAILED.format(reason=str(exc), artifact_id=row.id),
+            )
         except DeliveryUnavailableError:
-            return ToolResult(
-                DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
-                outcome=_unconfirmed_delivery_outcome(),
+            return DeliveryReceipt(
+                outcome=DeliveryOutcome.UNCONFIRMED,
+                artifact_id=str(row.id),
+                text=DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
             )
         if not response.delivered or (
             response.outcome == _DEGRADED_OUTCOME and not response.fallback_url
         ):
-            return ToolResult(
-                DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
-                outcome=_unconfirmed_delivery_outcome(),
+            return DeliveryReceipt(
+                outcome=DeliveryOutcome.UNCONFIRMED,
+                artifact_id=str(row.id),
+                text=DELIVERY_RESULT_UNCONFIRMED.format(artifact_id=row.id),
             )
         if response.outcome == _DEGRADED_OUTCOME:
             await self._publish_explicit_delivery(row)
-            return ToolResult(DELIVERY_RESULT_DEGRADED.format(url=response.fallback_url or ""))
+            return DeliveryReceipt(
+                outcome=DeliveryOutcome.DEGRADED,
+                artifact_id=str(row.id),
+                text=DELIVERY_RESULT_DEGRADED.format(url=response.fallback_url or ""),
+                fallback_url=response.fallback_url,
+            )
         await self._publish_explicit_delivery(row)
-        return ToolResult(
-            DELIVERY_RESULT_DELIVERED.format(artifact_id=row.id, filename=_filename(row))
+        return DeliveryReceipt(
+            outcome=DeliveryOutcome.DELIVERED,
+            artifact_id=str(row.id),
+            text=DELIVERY_RESULT_DELIVERED.format(
+                artifact_id=row.id, filename=_filename(row)
+            ),
         )
 
     async def _publish_explicit_delivery(self, row: Artifact) -> None:

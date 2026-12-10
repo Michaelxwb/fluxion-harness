@@ -141,6 +141,7 @@ class HttpProbeChannelAdapter:
         tenant_id: str,
         run_id: str | None,
         reply_ref: str | None,
+        file_only: bool = False,
     ) -> tuple[str, str | None]:
         """探针接受产物元数据（真实 HTTP 往返），不声明降级链接。"""
         await self._post(

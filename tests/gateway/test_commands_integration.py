@@ -54,6 +54,8 @@ from muad_im_gateway.infrastructure.dedupe import (  # noqa: E402
 )
 from sqlalchemy import delete  # noqa: E402
 
+from tests.internal_service import internal_service_token, service_headers  # noqa: E402, F401
+
 RESOLVE_PATH = "/internal/channel/resolve"
 SKILLS_PATH = "/internal/channel/skills"
 CONVERSATIONS_PATH = "/v1/conversations"
@@ -230,7 +232,7 @@ async def _resolve_platform_user(console_url: str, channel_context: ChannelConte
                 "bot_id": channel_context.bot_id,
                 "external_user_id": channel_context.bound_external_user_id,
             },
-            headers={"X-Tenant-Id": channel_context.tenant_id},
+            headers=service_headers(channel_context.tenant_id),
         )
     assert response.status_code == 200, response.text
     data = response.json()["data"]

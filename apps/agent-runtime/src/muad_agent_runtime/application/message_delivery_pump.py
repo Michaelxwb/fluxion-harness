@@ -19,11 +19,12 @@ import asyncio
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from functools import partial
 from typing import Any, Literal, Protocol
 
 import sqlalchemy as sa
-from muad_api import AppError
+from muad_api import AppError, inc_counter
 from muad_api.error_codes import ErrorCode
 from muad_common.db_counters import db_stage_scope
 from muad_contracts import (
@@ -45,6 +46,7 @@ from ..infrastructure.models.runtime import MessageDelivery, RunInterrupt, RunRe
 from ..metrics import (
     CHANNEL_DELIVERY_FAILURE_METRIC,
     CHANNEL_DELIVERY_METRIC,
+    MESSAGE_DELIVERY_ATTEMPTS_EXHAUSTED_METRIC,
     RUNTIME_MAINTENANCE_METRIC,
     record_outcome,
     record_reason,
@@ -64,10 +66,14 @@ from .message_delivery import (
     delivery_payload_of,
     delivery_route_of_row,
     message_delivery_due_statement,
+    settle_exhausted_deliveries,
 )
 from .message_delivery_wake import message_delivery_wake_hub
 
 logger = get_logger(__name__)
+
+#: 耗尽结算只是维护动作，不需要跟领取同频；避免每 tick 扫全部 PENDING。
+SETTLE_INTERVAL_SEC = 30
 
 #: 投递泵的单次结局（词表与 message_delivery 状态机一致，不含 NOT_SENT——它落回 PENDING）。
 MessageDeliveryOutcome = Literal["DELIVERED", "DEGRADED", "UNKNOWN", "FAILED"]
@@ -171,6 +177,7 @@ class MessageDeliveryPump:
         self._policy = policy
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._wake = message_delivery_wake_hub().register()
+        self._last_settle_at: datetime | None = None
 
     @property
     def policy(self) -> DeliveryPumpPolicy:
@@ -189,6 +196,23 @@ class MessageDeliveryPump:
             return []
         async with self._sessions()() as session:
             now = await database_now(session)
+            settled = 0
+            if (
+                self._last_settle_at is None
+                or now - self._last_settle_at >= timedelta(seconds=SETTLE_INTERVAL_SEC)
+            ):
+                settled = await settle_exhausted_deliveries(
+                    session, now=now, max_attempts=self._policy.max_attempts
+                )
+                self._last_settle_at = now
+            if settled:
+                await session.commit()
+                inc_counter(MESSAGE_DELIVERY_ATTEMPTS_EXHAUSTED_METRIC, settled)
+                logger.warning(
+                    "message_delivery_attempts_exhausted count=%d max_attempts=%d",
+                    settled,
+                    self._policy.max_attempts,
+                )
             rows = list(
                 (
                     await session.execute(

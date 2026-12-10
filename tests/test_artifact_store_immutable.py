@@ -7,12 +7,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from muad_artifact_store import NfsArtifactStore, publish_if_absent
+from muad_artifact_store import (
+    ArtifactContentMismatch,
+    NfsArtifactStore,
+    publish_if_absent,
+)
+from muad_artifact_store.immutable import STREAM_CHUNK_BYTES
 
 
 def test_publishes_complete_content_and_leaves_no_temporary_file(tmp_path: Path) -> None:
@@ -67,3 +76,73 @@ def test_store_write_keeps_naming_the_storage_key_in_its_error(tmp_path: Path) -
 
     with pytest.raises(FileExistsError, match="skills/s1/a1/skill.zip"):
         store.write("skills/s1/a1/skill.zip", b"other")
+
+
+def test_stream_publishes_multi_chunk_content_and_leaves_no_temporary_file(
+    tmp_path: Path,
+) -> None:
+    content = b"x" * (STREAM_CHUNK_BYTES * 2 + 7)
+    store = NfsArtifactStore(tmp_path)
+    temp = store.stage_stream(
+        io.BytesIO(content),
+        expected_size=len(content),
+        expected_checksum="sha256:" + hashlib.sha256(content).hexdigest(),
+    )
+
+    store.publish_staged(temp, "artifacts/result.bin")
+    store.discard_staged(temp)
+
+    target = tmp_path / "artifacts" / "result.bin"
+    assert target.read_bytes() == content
+    assert [path.name for path in target.parent.iterdir()] == ["result.bin"]
+    assert list((tmp_path / ".staging").iterdir()) == []
+
+
+def test_stream_mismatch_publishes_nothing(tmp_path: Path) -> None:
+    store = NfsArtifactStore(tmp_path)
+
+    with pytest.raises(ArtifactContentMismatch):
+        store.stage_stream(
+            io.BytesIO(b"real bytes"),
+            expected_size=10,
+            expected_checksum="sha256:" + "0" * 64,
+        )
+
+    assert list((tmp_path / ".staging").iterdir()) == []
+    assert not (tmp_path / "artifact.bin").exists()
+
+
+def test_store_publish_staged_refuses_to_overwrite(tmp_path: Path) -> None:
+    store = NfsArtifactStore(tmp_path)
+    first = store.stage_stream(
+        io.BytesIO(b"first"),
+        expected_size=5,
+        expected_checksum="sha256:" + hashlib.sha256(b"first").hexdigest(),
+    )
+    store.publish_staged(first, "artifact.bin")
+    store.discard_staged(first)
+
+    second = store.stage_stream(
+        io.BytesIO(b"second"),
+        expected_size=6,
+        expected_checksum="sha256:" + hashlib.sha256(b"second").hexdigest(),
+    )
+    with pytest.raises(FileExistsError, match="artifact.bin"):
+        store.publish_staged(second, "artifact.bin")
+    store.discard_staged(second)
+
+    assert (tmp_path / "artifact.bin").read_bytes() == b"first"
+
+
+def test_cleanup_staged_removes_only_expired_files(tmp_path: Path) -> None:
+    store = NfsArtifactStore(tmp_path)
+    staging = tmp_path / ".staging"
+    staging.mkdir()
+    old, fresh = staging / ".tmp-old", staging / ".tmp-fresh"
+    old.write_bytes(b"old")
+    fresh.write_bytes(b"fresh")
+    os.utime(old, (time.time() - 7200, time.time() - 7200))
+
+    assert store.cleanup_staged(older_than_sec=3600) == 1
+    assert not old.exists()
+    assert fresh.exists()

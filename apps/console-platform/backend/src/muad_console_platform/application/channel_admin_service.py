@@ -118,7 +118,7 @@ class ChannelAdminService:
         rows = await self._session.execute(
             select(BotAccount)
             .where(*conditions)
-            .order_by(BotAccount.create_time)
+            .order_by(BotAccount.create_time, BotAccount.id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )

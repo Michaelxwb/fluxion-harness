@@ -170,22 +170,29 @@ class SkillDraftService:
         owner_user_id: uuid.UUID,
         agent_id: uuid.UUID,
         draft_id: uuid.UUID,
-    ) -> tuple[dict[str, Any], bytes]:
-        """草稿 Shell 取件：zip 与 revision 必须在同一响应里返回，避免取件/执行间漂移。"""
-        draft = await self._require(tenant_id, owner_user_id, agent_id, draft_id)
+        *,
+        if_none_match: str | None = None,
+    ) -> tuple[dict[str, Any], bytes | None, str]:
+        """Read the revision and ZIP under the same lock as draft writes."""
+        draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
+        view = draft_view(draft)
+        etag = f'"{draft.id}-r{draft.revision}"'
+        if if_none_match == etag:
+            return view, None, etag
         await self._ensure_storage(draft)
-        return draft_view(draft), self._store.export_zip(draft)
+        return draft_view(draft), self._store.export_zip(draft), etag
 
     async def review_archive_by_key(
         self, tenant_id: str, owner_user_id: uuid.UUID, agent_id: uuid.UUID, key: str,
-    ) -> tuple[dict[str, Any], bytes]:
+        *, if_none_match: str | None = None,
+    ) -> tuple[dict[str, Any], bytes | None, str]:
         validate_draft_key(key)
         draft = await self._drafts.find_by_key(tenant_id, owner_user_id, agent_id, key)
         if draft is None:
             raise AppError(ErrorCode.DRAFT_NOT_FOUND)
-        locked = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft.id)
-        await self._ensure_storage(locked)
-        return draft_view(locked), self._store.export_zip(locked)
+        return await self.archive(
+            tenant_id, owner_user_id, agent_id, draft.id, if_none_match=if_none_match
+        )
 
     async def read(
         self,

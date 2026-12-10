@@ -60,6 +60,7 @@ from ..metrics import (
     SANDBOX_OUTPUT_LIMIT_METRIC,
     SANDBOX_TIMEOUT_METRIC,
     SKILL_EXECUTION_METRIC,
+    SKILL_OUTPUT_PATH_INVALID_METRIC,
     record_outcome,
 )
 from .egress_execution import execute_task_skill_with_egress
@@ -287,17 +288,24 @@ async def apply_worker_result_contract(
 
 
 def skill_result_facts(result: SkillExecutionResult) -> dict[str, Any]:
+    facts: dict[str, Any] = {}
+    if result.execution_started is not None:
+        facts["execution_started"] = result.execution_started
     if result.execution_status is None:
-        return {}
-    return {
-        "execution_status": result.execution_status.value,
-        "business_status": (
-            result.business_conclusion.value if result.business_conclusion is not None else None
-        ),
-        "error_code": result.result_error_code,
-        "exit_code": result.exit_code,
-        "execution_started": result.execution_started,
-    }
+        return facts
+    facts.update(
+        {
+            "execution_status": result.execution_status.value,
+            "business_status": (
+                result.business_conclusion.value
+                if result.business_conclusion is not None
+                else None
+            ),
+            "error_code": result.result_error_code,
+            "exit_code": result.exit_code,
+        }
+    )
+    return facts
 
 
 class SkillTaskExecutor:
@@ -404,13 +412,12 @@ class SkillTaskExecutor:
         except MeteringUnavailable:
             raise TaskExecutionError("EGRESS_METERING_UNAVAILABLE", "shared metering unavailable",
                                      retryable=False) from None
-        return await self._finish_skill_result(task, source, result, workspace)
+        return await self._finish_skill_result(task, source, result)
 
     async def _finish_skill_result(self, task: TaskExecution, source: str,
-                                   result: SkillExecutionResult,
-                                   workspace: Path) -> dict[str, Any]:
+                                   result: SkillExecutionResult) -> dict[str, Any]:
         self._record_result(source, result)
-        await self._register_outputs(task, workspace, result)
+        await self._register_outputs(task, result)
         payload = dict(result.result) if result.result else {}
         plan = self._parse_plan(payload) if result.execution_status is None else None
         if plan is not None:
@@ -447,33 +454,31 @@ class SkillTaskExecutor:
         }
 
     async def _register_outputs(
-        self, task: TaskExecution, workspace: Path, result: SkillExecutionResult
+        self, task: TaskExecution, result: SkillExecutionResult
     ) -> None:
         """把 SKILL_OUTPUT_DIR 的文件登记为 Task-owned OUTPUT；失败只降级、不回滚执行。"""
         if self._artifacts is None or not result.outputs:
             return
         if result.status is not SkillExecutionStatus.SUCCEEDED:
             return
-        root = (workspace / "outputs" / str(task.id)).resolve()
         for output in result.outputs:
-            relative = Path(output.relative_path)
-            path = (root / relative).resolve()
-            if not path.is_relative_to(root) or not path.is_file():
+            if not output.path.is_file():
                 logger.warning(
                     "task_output_missing",
                     extra={"task_id": str(task.id), "relative_path": output.relative_path},
                 )
                 continue
             try:
-                content = path.read_bytes()
-                await self._artifacts.write(
+                await self._artifacts.write_from_workspace(
                     tenant_id=task.tenant_id,
-                    execution_id=task.id,
-                    filename=output.relative_path,
+                    task_execution_id=task.id,
+                    relative_path=output.relative_path,
                     media_type=mimetypes.guess_type(output.relative_path)[0]
                     or "application/octet-stream",
-                    content=content,
+                    size=output.size,
                     checksum=output.checksum,
+                    attempt=task.attempt,
+                    lease_epoch=task.lease_epoch,
                     base_version=0,
                 )
             except (OSError, TaskArtifactError) as exc:
@@ -533,8 +538,13 @@ class SkillTaskExecutor:
     def _record_result(self, source: str, result: SkillExecutionResult) -> None:
         labels = {"source": source}
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
-        if result.output_notice:
-            record_outcome(SANDBOX_OUTPUT_LIMIT_METRIC, result.output_notice, labels)
+        if result.output_notice in {"SKILL_OUTPUT_PATH_INVALID", "SANDBOX_OUTPUT_LIMIT"}:
+            metric = (
+                SKILL_OUTPUT_PATH_INVALID_METRIC
+                if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"
+                else SANDBOX_OUTPUT_LIMIT_METRIC
+            )
+            record_outcome(metric, result.output_notice, labels)
         if result.status is SkillExecutionStatus.TIMED_OUT:
             record_outcome(SANDBOX_TIMEOUT_METRIC, result.status.value, labels)
 

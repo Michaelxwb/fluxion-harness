@@ -14,9 +14,17 @@ checksum 与磁盘对不上」（2026-10-06 评审 #7）；而它当初正是照
 
 from __future__ import annotations
 
+import hashlib
 import os
 import uuid
 from pathlib import Path
+from typing import BinaryIO
+
+STREAM_CHUNK_BYTES = 1 << 20
+
+
+class ArtifactContentMismatch(ValueError):
+    """流式内容与声明的 size/checksum 不一致；此时不得发布任何字节。"""
 
 
 def publish_if_absent(path: Path, data: bytes) -> None:
@@ -35,4 +43,31 @@ def publish_if_absent(path: Path, data: bytes) -> None:
         tmp.unlink(missing_ok=True)
 
 
-__all__ = ["publish_if_absent"]
+def copy_stream_to_temp(
+    temp: Path,
+    source: BinaryIO,
+    *,
+    expected_size: int,
+    expected_checksum: str,
+) -> None:
+    """按块复制并校验；`temp` 由调用方负责清理。"""
+    digest = hashlib.sha256()
+    size = 0
+    with temp.open("wb") as handle:
+        while chunk := source.read(STREAM_CHUNK_BYTES):
+            size += len(chunk)
+            if size > expected_size:
+                raise ArtifactContentMismatch("stream exceeds declared size")
+            handle.write(chunk)
+            digest.update(chunk)
+    actual = "sha256:" + digest.hexdigest()
+    if size != expected_size or actual != expected_checksum:
+        raise ArtifactContentMismatch("stream does not match declared size/checksum")
+
+
+__all__ = [
+    "ArtifactContentMismatch",
+    "STREAM_CHUNK_BYTES",
+    "copy_stream_to_temp",
+    "publish_if_absent",
+]

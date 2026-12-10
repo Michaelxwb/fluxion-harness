@@ -10,6 +10,8 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from muad_api import AppError
+from muad_console_platform.application.runtime_credentials import require_service_identity
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.control import ModelCredential
 from muad_console_platform.infrastructure.models.mcp import McpServer
@@ -63,6 +65,21 @@ def _payload(tenant: TenantContext, model_id: str | None = None) -> dict[str, ob
 @pytest.fixture(autouse=True)
 def _service_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-internal-token")
+
+
+def test_require_service_identity_rejects_empty_and_wrong_values() -> None:
+    for token, expected in (
+        (None, "expected"),
+        ("", "expected"),
+        ("provided", None),
+        ("provided", ""),
+        ("provided", "expected"),
+    ):
+        with pytest.raises(AppError) as caught:
+            require_service_identity(token, expected)
+        assert caught.value.code == "FORBIDDEN"
+
+    require_service_identity("expected", "expected")
 
 
 async def test_resolve_definition_requires_service_identity(

@@ -107,6 +107,29 @@ class GrantService:
             raise AppError(ErrorCode.AGENT_NOT_FOUND)
         return await self._grants.list_by_agent(tenant_id, agent_id, keyword, page, page_size)
 
+    async def list_available_users(
+        self,
+        tenant_id: str,
+        agent_id: uuid.UUID,
+        keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if await self._agents.get(tenant_id, agent_id) is None:
+            raise AppError(ErrorCode.AGENT_NOT_FOUND)
+        rows, total = await self._grants.list_available_users(
+            tenant_id, agent_id, keyword, page, page_size
+        )
+        return [
+            {
+                "user_id": str(user.id),
+                "user_code": user.user_code,
+                "display_name": user.display_name,
+                "status": user.status,
+            }
+            for user in rows
+        ], total
+
     async def _require_user(self, tenant_id: str, user_id: uuid.UUID) -> None:
         if await self._users.get(tenant_id, user_id) is None:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)

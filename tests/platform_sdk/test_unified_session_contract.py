@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ CLI = ROOT / "packages/platform-sdk/src/muad_platform_sdk/session_cli.py"
 
 
 @pytest.mark.unit
-def test_empty_platforms_are_auto_and_explicit_platforms_are_selected() -> None:
+def test_empty_platforms_are_none_and_explicit_platforms_are_selected() -> None:
     base = dict(
         tenant_id="tenant",
         actor_user_id="user",
@@ -23,8 +24,12 @@ def test_empty_platforms_are_auto_and_explicit_platforms_are_selected() -> None:
         redis_url="redis://localhost",
         service_token="token",
     )
-    assert SkillPlatformContext(platform_keys=(), **base).scope is PlatformScope.AUTO
-    assert SkillPlatformContext(platform_keys=("mssp",), **base).scope is PlatformScope.SELECTED
+    empty = SkillPlatformContext(platform_keys=(), **base)
+    declared = SkillPlatformContext(platform_keys=("mssp",), **base)
+    assert empty.scope is PlatformScope.NONE
+    assert declared.scope is PlatformScope.SELECTED
+    # dataclasses.replace 会重跑 __post_init__：声明平台后自然提升为 SELECTED。
+    assert replace(empty, platform_keys=("mssp",)).scope is PlatformScope.SELECTED
 
 
 @pytest.mark.unit

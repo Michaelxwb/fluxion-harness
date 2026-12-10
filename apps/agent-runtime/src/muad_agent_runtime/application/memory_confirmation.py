@@ -87,50 +87,52 @@ class MemoryConfirmationService:
                 await self._slot.claim("memory_confirmation")
             request: MemorySuspendRequest | None = None
             saved: MemorySavedReceipt | None = None
+            cancelled = False
             try:
                 async with self._factory.begin() as session:
                     await ensure_no_memory_confirmation(session, self._identity)
-                    run, _, now = await locked_confirmation_execution(session, self._identity)
-                    event = await confirmation_source(session, run, self._submission_id)
-                    if matches_user_command(event, candidate):
-                        after_commit(
-                            session, "memory_confirmation_total", labels={"outcome": "CONFIRMED"}
-                        )
-                        saved = await save_user_command(
-                            self._factory,
-                            session,
-                            run,
-                            event,
-                            self._identity,
-                            candidate,
-                            self._settings,
-                            self._canaries,
-                        )
-                    else:
-                        epoch = await _scope_epoch(session, run)
-                        expected_version, target = await _existing_target(session, run, candidate)
-                        proposal = _proposal(candidate, run, event, epoch, now, expected_version)
-                        proposal_id = uuid4()
-                        request = MemorySuspendRequest(
-                            interrupt_id=proposal_id,
-                            reason=MEMORY_CONFIRMATION_REASON,
-                            prompt=_prompt(
-                                proposal_id, proposal, now, target=target, timezone=self._timezone
-                            ),
-                            text_prompt=_prompt(
-                                proposal_id,
-                                proposal,
-                                now,
-                                target=target,
-                                timezone=self._timezone,
-                                for_text_channel=True,
-                                locale=self._locale,
-                            ),
-                            proposal=proposal,
-                        )
-                        after_commit(
-                            session, "memory_confirmation_total", labels={"outcome": "PROPOSED"}
-                        )
+                    run, _, now, cancelled = await locked_confirmation_execution(session, self._identity)
+                    if not cancelled:
+                        event = await confirmation_source(session, run, self._submission_id)
+                        if matches_user_command(event, candidate):
+                            after_commit(
+                                session, "memory_confirmation_total", labels={"outcome": "CONFIRMED"}
+                            )
+                            saved = await save_user_command(
+                                self._factory,
+                                session,
+                                run,
+                                event,
+                                self._identity,
+                                candidate,
+                                self._settings,
+                                self._canaries,
+                            )
+                        else:
+                            epoch = await _scope_epoch(session, run)
+                            expected_version, target = await _existing_target(session, run, candidate)
+                            proposal = _proposal(candidate, run, event, epoch, now, expected_version)
+                            proposal_id = uuid4()
+                            request = MemorySuspendRequest(
+                                interrupt_id=proposal_id,
+                                reason=MEMORY_CONFIRMATION_REASON,
+                                prompt=_prompt(
+                                    proposal_id, proposal, now, target=target, timezone=self._timezone
+                                ),
+                                text_prompt=_prompt(
+                                    proposal_id,
+                                    proposal,
+                                    now,
+                                    target=target,
+                                    timezone=self._timezone,
+                                    for_text_channel=True,
+                                    locale=self._locale,
+                                ),
+                                proposal=proposal,
+                            )
+                            after_commit(
+                                session, "memory_confirmation_total", labels={"outcome": "PROPOSED"}
+                            )
             except AppError:
                 if self._slot is not None:
                     await self._slot.release("memory_confirmation")
@@ -139,6 +141,10 @@ class MemoryConfirmationService:
                 if self._slot is not None:
                     await self._slot.release("memory_confirmation")
                 self._database_error(exc)
+            if cancelled:
+                if self._slot is not None:
+                    await self._slot.release("memory_confirmation")
+                raise AppError(ErrorCode.TASK_OPERATION_CANCELLED)
             if saved is not None:
                 if self._slot is not None:
                     await self._slot.release("memory_confirmation")

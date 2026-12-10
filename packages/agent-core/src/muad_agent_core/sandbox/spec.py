@@ -32,7 +32,7 @@ SANDBOX_FORBIDDEN_ENV_PARTS: tuple[str, ...] = (
     "SA_TOKEN",
 )
 SANDBOX_DEFAULT_PATH = "/opt/python3.12/bin:/usr/local/bin:/usr/bin:/bin"
-SANDBOX_TMPFS_BYTES = 64 * 1024 * 1024
+SANDBOX_TMPFS_BYTES = 16 * 1024 * 1024
 SANDBOX_OUTPUT_LIMIT_BYTES = 64 * 1024
 TERMINATE_GRACE_SEC = 2.0
 
@@ -72,6 +72,9 @@ class SandboxResult:
     stderr: str
     duration_ms: int
     output_truncated: bool = False
+    #: 沙箱在创建/派生命令前失败（父进程 spawn 之外的 bwrap 自身启动失败）：
+    #: 命令没有进入执行阶段，可作为安全重试事实；只有 runner 可以设置。
+    start_failed: bool = False
 
 
 class SandboxError(RuntimeError):
@@ -95,6 +98,16 @@ class SandboxError(RuntimeError):
 class SandboxUnavailable(SandboxError):
     code = "SANDBOX_UNAVAILABLE"
     started = False
+
+
+class SandboxStartFailed(SandboxError):
+    """宿主确认父进程未启动 bwrap；只用于 spawn 失败。"""
+
+    code = "SANDBOX_START_FAILED"
+
+    def __init__(self, message: str, *, reason: str = "spawn") -> None:
+        self.reason = reason
+        super().__init__(message, started=False)
 
 
 class SandboxTimeout(SandboxError):
@@ -183,7 +196,7 @@ class SandboxLimits:
     tmpfs_bytes: int = SANDBOX_TMPFS_BYTES
     address_space_bytes: int | None = None
     cpu_seconds: int | None = 60
-    max_processes: int | None = 1024
+    max_processes: int | None = 4096
     max_file_bytes: int | None = 64 * 1024 * 1024
     open_files: int | None = 256
 

@@ -19,8 +19,10 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 from muad_platform_sdk import PlatformConfig, PlatformSession, SecretValue, SessionMode
+from muad_platform_sdk import skill_access as skill_access_module
 from muad_platform_sdk.adapter.mss_config import PlatformAuthError
 from muad_platform_sdk.request_budget import LocalRateLimitError
 from muad_platform_sdk.session.manager import SessionRequest
@@ -379,12 +381,71 @@ async def test_platform_environment_exposes_the_last_report(
         assert session.report.payload()["platforms"][0]["available"] is True
 
 
+async def test_list_platforms_filters_console_catalog_to_declared_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Client:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": {
+                        "platforms": [
+                            {"key": "mssp", "name": "MSSP"},
+                            {"key": "mssw", "name": "MSSW"},
+                        ]
+                    },
+                },
+            )
+
+    monkeypatch.setattr(skill_access_module.httpx, "AsyncClient", _Client)
+    access = SkillPlatformAccess(_context(("mssp",)))
+    try:
+        items = await access.list_platforms()
+    finally:
+        await access.close()
+
+    assert [item["key"] for item in items] == ["mssp"]
+
+
+async def test_empty_platforms_get_state_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_resolver(monkeypatch)
+    async with skill_platform_environment(_context(()), "probe-skill") as session:
+        completed = await _run_cli(dict(session.env))
+
+    assert completed.returncode == 1
+    assert json.loads(completed.stderr)["error"]["code"] == "PLATFORM_ACCESS_UNAVAILABLE"
+
+
+async def test_empty_platforms_list_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_resolver(monkeypatch)
+    async with skill_platform_environment(_context(()), "probe-skill") as session:
+        completed = await _run_cli_list(dict(session.env))
+
+    assert completed.returncode == 1
+    assert json.loads(completed.stderr)["error"]["code"] == "PLATFORM_ACCESS_UNAVAILABLE"
+
+
 async def test_list_platforms_reports_actual_availability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_list(monkeypatch, ("mssp", "mssw"))
     _patch_resolver(monkeypatch, failing=frozenset({"mssw"}))
-    async with skill_platform_environment(_context(()), "probe-skill") as session:
+    async with skill_platform_environment(_context(("mssp", "mssw")), "probe-skill") as session:
         completed = await _run_cli_list(dict(session.env))
 
     assert completed.returncode == 0, completed.stderr
@@ -406,7 +467,7 @@ async def test_list_platforms_reports_missing_credentials(
 ) -> None:
     _patch_list(monkeypatch, ("mssp", "mssw"))
     _patch_resolver(monkeypatch, missing=frozenset({"mssw"}))
-    async with skill_platform_environment(_context(()), "probe-skill") as session:
+    async with skill_platform_environment(_context(("mssp", "mssw")), "probe-skill") as session:
         completed = await _run_cli_list(dict(session.env))
 
     assert completed.returncode == 0, completed.stderr
@@ -421,7 +482,7 @@ async def test_list_platforms_all_fail_still_returns_a_report(
 ) -> None:
     _patch_list(monkeypatch, ("mssp", "mssw"))
     _patch_resolver(monkeypatch, failing=frozenset({"mssp", "mssw"}))
-    async with skill_platform_environment(_context(()), "probe-skill") as session:
+    async with skill_platform_environment(_context(("mssp", "mssw")), "probe-skill") as session:
         completed = await _run_cli_list(dict(session.env))
 
     assert completed.returncode == 0, completed.stderr
@@ -433,16 +494,18 @@ async def test_list_platforms_all_fail_still_returns_a_report(
     ]
 
 
-async def test_list_platforms_empty_catalog_is_an_empty_report(
+async def test_list_platforms_empty_catalog_still_only_reports_declared_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_list(monkeypatch, ())
     _patch_resolver(monkeypatch)
-    async with skill_platform_environment(_context(()), "probe-skill") as session:
+    async with skill_platform_environment(_context(("mssp", "mssw")), "probe-skill") as session:
         completed = await _run_cli_list(dict(session.env))
 
     assert completed.returncode == 0, completed.stderr
-    assert json.loads(completed.stdout) == {"version": 2, "platforms": []}
+    payload = json.loads(completed.stdout)
+    assert [item["key"] for item in payload["platforms"]] == ["mssp", "mssw"]
+    assert [item["available"] for item in payload["platforms"]] == [True, True]
 
 
 async def test_list_platforms_marks_no_session_platform_as_not_checked(
@@ -457,7 +520,7 @@ async def test_list_platforms_marks_no_session_platform_as_not_checked(
         self.registry.register(_NoAuthAdapter())
 
     monkeypatch.setattr(SkillPlatformAccess, "__init__", init_with_no_auth)
-    async with skill_platform_environment(_context(()), "probe-skill") as session:
+    async with skill_platform_environment(_context(("mssp", "mssw")), "probe-skill") as session:
         completed = await _run_cli_list(dict(session.env))
 
     assert completed.returncode == 0, completed.stderr
@@ -471,7 +534,7 @@ async def test_list_platforms_budget_interruption_marks_remaining_not_checked(
 ) -> None:
     _patch_list(monkeypatch, ("mssp", "mssw"))
     _patch_resolver(monkeypatch, budget=frozenset({"mssw"}))
-    async with skill_platform_environment(_context(()), "probe-skill") as session:
+    async with skill_platform_environment(_context(("mssp", "mssw")), "probe-skill") as session:
         completed = await _run_cli_list(dict(session.env))
 
     assert completed.returncode == 0, completed.stderr

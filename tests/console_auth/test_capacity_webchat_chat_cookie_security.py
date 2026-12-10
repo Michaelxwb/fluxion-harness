@@ -88,7 +88,7 @@ LOGOUT_PATH = "/api/v1/webchat/auth/logout"
 DEFAULT_SESSION_TTL_SECONDS = 12 * 3600
 #: 256 位熵的 url-safe base64 至少 43 个字符（43 × 6 = 258 位 ≥ 256 位）。
 MIN_TOKEN_CHARS = 43
-#: API-04 的公开会话信息恰好这七个字段：多一个都是泄漏面。
+#: API-04 的公开会话信息恰好这八个字段：多一个都是泄漏面。
 CHAT_INFO_FIELDS = {
     "tenant_id",
     "user_id",
@@ -97,6 +97,7 @@ CHAT_INFO_FIELDS = {
     "expires_at",
     "auth_context_id",
     "auth_method",
+    "default_locale",
 }
 PURGE_STATEMENTS = (
     "DELETE FROM control.chat_session WHERE tenant_id = :tenant_id",

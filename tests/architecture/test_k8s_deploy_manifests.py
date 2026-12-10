@@ -213,6 +213,22 @@ def test_connector_has_pdb_and_no_public_ingress_route() -> None:
     assert "muad-connector" not in backend_services, "Connector 不得有公开入口（不暴露业务路由）"
 
 
+def test_base_ingress_does_not_expose_webhook_channels() -> None:
+    """基础 ingress 不暴露 `/channels`；放开前必须保留有界 body 读取。"""
+    ingress = [
+        doc for doc in yaml.safe_load_all(
+            (BASE / "ingress.yaml").read_text(encoding="utf-8")
+        ) if isinstance(doc, dict)
+    ]
+    paths = [
+        entry.get("path")
+        for doc in ingress
+        for rule in (doc.get("spec", {}).get("rules") or [])
+        for entry in ((rule.get("http") or {}).get("paths") or [])
+    ]
+    assert not [path for path in paths if isinstance(path, str) and path.startswith("/channels")]
+
+
 def test_external_platform_routes_reach_the_gateway() -> None:
     """MSSWWEB 面必须路由到 Gateway。
 

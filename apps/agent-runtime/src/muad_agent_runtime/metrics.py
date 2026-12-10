@@ -44,6 +44,8 @@ SKILL_EXECUTION_METRIC: Final = "skill_execution_total"
 SKILL_EXECUTION_DURATION_SECONDS: Final = "skill_execution_duration_seconds"
 #: stdout 洪泛被终止、或 SKILL_OUTPUT_DIR 超限被拒绝/截断：两种输出边界都要可见。
 SANDBOX_OUTPUT_LIMIT_METRIC: Final = "sandbox_output_limit_total"
+#: 输出根链被 symlink/越界拒绝：不登记 artifact，但必须可见。
+SKILL_OUTPUT_PATH_INVALID_METRIC: Final = "skill_output_path_invalid_total"
 SANDBOX_TIMEOUT_METRIC: Final = "sandbox_timeout_total"
 #: workspace 配额拒绝：与 Worker 目录同名，按进程各自暴露；无 label（拒绝即唯一维度）。
 WORKSPACE_QUOTA_REJECTED_METRIC: Final = "workspace_quota_rejected_total"
@@ -73,6 +75,8 @@ LEARNING_SCHEDULER_METRIC: Final = "learning_scheduler_total"
 MEMORY_WRITE_CONFLICTS_METRIC: Final = "memory_write_conflicts_total"
 CONTEXT_COMPACTION_METRIC: Final = "context_compaction_total"
 CONTEXT_COMPACTION_BYTES_SAVED_METRIC: Final = "context_compaction_bytes_saved_total"
+#: 迟到结果物化未提交/失败而丢弃的临时产物；必须可见，不能静默泄漏。
+BACKGROUND_RESULT_LATE_DISCARDED_METRIC: Final = "background_result_late_discarded_total"
 CONTEXT_SUMMARY_METRIC: Final = "context_summary_total"
 CONTEXT_SUMMARY_TOKENS_METRIC: Final = "context_summary_tokens_total"
 #: 失败文案遇到未登记的码族：通用描述仍会输出，但这条降级必须可见。
@@ -133,6 +137,8 @@ TOOL_AUDIT_METRIC: Final = "tool_call_audit_total"
 # --- 交付与清理（TASK-066/069） -----------------------------------------------------------
 #: 交付结局按**实际发送结果**分档：`DELIVERED`/`NOT_SENT`/`UNKNOWN` 不互相冒充。
 CHANNEL_DELIVERY_METRIC: Final = "channel_delivery_total"
+#: 投递耗尽后由 claim 前结算为 FAILED 的条数；无租约/过期租约都算。
+MESSAGE_DELIVERY_ATTEMPTS_EXHAUSTED_METRIC: Final = "message_delivery_attempts_exhausted_total"
 #: 泵失败/尝试失败/单条崩溃是三种不同的失败面。
 CHANNEL_DELIVERY_FAILURE_METRIC: Final = "channel_delivery_failure_total"
 #: 任务产物下载（design §3.5.12）：下载面由 Runtime 解析指定版本（Gateway 只转发），
@@ -362,6 +368,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         "Skill executions terminated or rejected by an output limit",
     ),
     (
+        SKILL_OUTPUT_PATH_INVALID_METRIC,
+        COUNTER,
+        ("source",),
+        "Skill outputs rejected because the output path chain is unsafe",
+    ),
+    (
         SANDBOX_TIMEOUT_METRIC,
         COUNTER,
         ("source",),
@@ -429,6 +441,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("layer", "status"),
         "Context compaction layers by layer and status",
+    ),
+    (
+        BACKGROUND_RESULT_LATE_DISCARDED_METRIC,
+        COUNTER,
+        (),
+        "Late tool results whose prepared artifacts were discarded after a failed or partial commit",
     ),
     (
         FINALIZATION_FAILURE_HINT_MISSING_METRIC,
@@ -560,6 +578,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("status",),
         "Channel deliveries by honest outcome (DELIVERED/NOT_SENT/UNKNOWN)",
+    ),
+    (
+        MESSAGE_DELIVERY_ATTEMPTS_EXHAUSTED_METRIC,
+        COUNTER,
+        (),
+        "Exhausted pending message deliveries settled to FAILED before claiming",
     ),
     (
         CHANNEL_DELIVERY_FAILURE_METRIC,

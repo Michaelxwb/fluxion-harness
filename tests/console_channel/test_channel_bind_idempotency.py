@@ -17,6 +17,7 @@ from muad_console_platform.infrastructure.models.control import SkillImportIdemp
 from sqlalchemy import func, select
 
 from console_channel.conftest import CHANNEL, ChannelContext
+from tests.internal_service import service_headers
 
 BIND_URL = "/internal/channel/bind"
 BIND_ENDPOINT = "/internal/channel/bind"
@@ -24,7 +25,7 @@ DECOY_ENDPOINT = "/internal/channel/other"
 
 
 def _headers(channel: ChannelContext, idempotency_key: str | None = None) -> dict[str, str]:
-    headers = {"X-Tenant-Id": channel.tenant_id}
+    headers = service_headers(channel.tenant_id)
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
     return headers

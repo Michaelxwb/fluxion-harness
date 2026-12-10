@@ -158,7 +158,7 @@ SEMI_STUB = """export const Banner = () => null;
 export const Button = () => null;
 export const Empty = () => null;
 export const Spin = () => null;
-export const Toast = { error: () => {}, success: () => {} };
+export const Toast = { error: (tip) => { globalThis.lastTip = tip; }, success: () => {} };
 export const Typography = { Title: () => null, Text: () => null };
 export const Avatar = () => null;
 export const Card = () => null;
@@ -201,6 +201,7 @@ export * from '__SERVICE__';
 export * from '__TYPES__';
 export * from '__PASTE__';
 export { api } from '__CLIENT__';
+export { default as testI18n } from '__I18N__';
 export { setChatContextId, chatContextForScope } from '__AUTH_SCOPE__';
 """
 
@@ -361,6 +362,7 @@ api.defaults.adapter = (config) => {
     method: (config.method || 'get').toUpperCase(),
     url: config.url,
     params: config.params ?? null,
+    locale: headerOf(config, 'X-Locale'),
     idempotencyKey: headerOf(config, 'Idempotency-Key'),
     hasSignal: Boolean(config.signal),
     body: jsonBody(config.data),
@@ -410,6 +412,7 @@ const describeRequests = async (entries) => {
     described.push({
       method: entry.method,
       url: entry.url,
+      locale: entry.locale,
       idempotencyKey: entry.idempotencyKey,
       hasSignal: entry.hasSignal,
       body: entry.body,
@@ -440,6 +443,8 @@ const makeController = async () => {
   const messageIds = [];
   let attachmentSeq = 0;
   const controller = createPendingSend({
+    replyLocale: 'en-US',
+    translateError: mod.testI18n.getFixedT('en-US'),
     entryId: ENTRY_A,
     client,
     limits: config,
@@ -818,6 +823,7 @@ const obs = {};
   const retried = await h.controller.retry();
   const described = await describeRequests(requests.slice(start));
   obs.uploadFailure = {
+    tip: globalThis.lastTip,
     failed: failedView,
     uploads: described.filter(isUpload).length,
     submit: described.filter(isSubmit)[0],
@@ -1009,6 +1015,7 @@ async function shellPort() {
 }
 
 const PROPS_KEYS = [
+  'replyLocale',
   'disabled',
   'phase',
   'text',
@@ -1110,6 +1117,10 @@ console.log(JSON.stringify(markup));
 """
 
 SCENARIOS: tuple[dict[str, Any], ...] = (
+    {"id": "english-bot", "locale": "zh-CN", "replyLocale": "en-US",
+     "inputErrorCode": "ATTACHMENT_TYPE_NOT_ALLOWED", "errorCode": "COMMON_VALIDATION_ERROR"},
+    {"id": "chinese-bot", "locale": "en-US", "replyLocale": "zh-CN",
+     "inputErrorCode": "SEND_FILE_TOO_LARGE", "errorCode": "COMMON_VALIDATION_ERROR"},
     {
         "id": "composer-zh",
         "locale": "zh-CN",
@@ -1288,6 +1299,7 @@ def composer_logic(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         .replace("__TYPES__", str(TYPES_TS))
         .replace("__PASTE__", str(COMPOSER_PASTE_TS))
         .replace("__CLIENT__", str(CLIENT_TS))
+        .replace("__I18N__", str(SRC / "i18n"))
         .replace("__AUTH_SCOPE__", str(AUTH_SCOPE_TS)),
         encoding="utf-8",
     )
@@ -1327,6 +1339,7 @@ def composer_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
             .replace("__CONFIG__", str(CLIENT_CONFIG_TS))
             .replace("__SERVICE__", str(SERVICE_TS))
             .replace("__CLIENT__", str(CLIENT_TS))
+        .replace("__I18N__", str(SRC / "i18n"))
             .replace("__AUTH_SCOPE__", str(AUTH_SCOPE_TS))
             .replace("__ZH__", str(LOCALES / "zh-CN.json"))
             .replace("__EN__", str(LOCALES / "en-US.json")),
@@ -1442,6 +1455,7 @@ def test_b281_attachments_stage_through_api10_and_submit_only_upload_ids(
     observed = composer_logic["stage"]
     uploads = _uploads(observed["requests"])
     submits = _submits(observed["requests"])
+    assert all(entry["locale"] == "en-US" for entry in uploads + submits)
     assert observed["uploads"] == 2 and len(submits) == 1, "两个附件各一次上传，提交一次"
     assert [entry["url"] for entry in uploads] == [
         f"/webchat/entries/{ENTRY_A}/attachments",
@@ -1627,6 +1641,9 @@ def test_b281_view_change_aborts_the_send_and_never_redirects(
 def test_b281_upload_failure_retries_the_same_attempt(composer_logic: dict[str, Any]) -> None:
     """暂存失败保留同一尝试与消息号，重试只补传缺失附件后再提交。"""
     observed = composer_logic["uploadFailure"]
+    assert observed["tip"]["content"] == "Unsupported attachment type"
+    assert observed["tip"]["style"]["top"] == "50vh"
+    assert observed["tip"]["style"]["left"] == "50vw"
     failed = observed["failed"]
     assert failed["phase"] == "FAILED" and failed["errorCode"] == "ATTACHMENT_TYPE_NOT_ALLOWED", (
         "上传失败按服务端稳定码显式失败"
@@ -1924,3 +1941,12 @@ def test_waiting_input_sends_plain_text(composer_render: dict[str, Any]) -> None
     assert 'data-testid="chat-composer-input"' in markup
     assert SEND_TEXT in markup, "草稿必须保留"
     assert 'data-testid="chat-composer-card-note"' not in markup
+
+
+def test_composer_errors_follow_bot_and_buttons_follow_page(composer_render):
+    english = composer_render["markup"]["english-bot"]
+    chinese = composer_render["markup"]["chinese-bot"]
+    assert "Request validation failed" in english and "Unsupported attachment type" in english
+    assert "请求参数校验失败" in chinese
+    assert "Request validation failed" not in chinese
+    assert "发送" in english and "Send" in chinese

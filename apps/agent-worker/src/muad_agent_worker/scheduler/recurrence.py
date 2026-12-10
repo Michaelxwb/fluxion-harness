@@ -202,6 +202,11 @@ def _next_local(rule: RecurrenceRule, after_local: datetime) -> datetime | None:
         return None
 
 
+def _next_local_slot(rule: RecurrenceRule, after_local: datetime) -> LocalSlot | None:
+    local = _next_local(rule, after_local)
+    return None if local is None else slot_for_local(local, rule.timezone)
+
+
 def initial_fire_at(rule: RecurrenceRule, now: datetime) -> Advance:
     """新建/恢复后的第一个指针：从 now 起算，不补暂停期。"""
     return _next_fireable(rule, now)
@@ -209,16 +214,16 @@ def initial_fire_at(rule: RecurrenceRule, now: datetime) -> Advance:
 
 def _next_fireable(rule: RecurrenceRule, after: datetime) -> Advance:
     """严格晚于 `after` 的下一个**可触发**指针，以及途中被跳过的 gap 槽。"""
-    cursor = after
+    cursor_local = after.astimezone(rule.timezone).replace(tzinfo=None)
     gaps: list[LocalSlot] = []
     while True:
-        slot = next_slot(rule, cursor)
+        slot = _next_local_slot(rule, cursor_local)
         if slot is None:
             return Advance(None, tuple(_gap_event(item) for item in gaps), len(gaps))
         if slot.kind is SlotKind.GAP:
-            # gap 没有真实 UTC：指针按 Python 的映射前进，绝不把它当作 Fire 时刻。
+            # gap 没有真实 UTC：按本地壁钟继续，绝不把映射值当作游标。
             gaps.append(slot)
-            cursor = slot.utc
+            cursor_local = slot.local
             continue
         return Advance(slot.utc, tuple(_gap_event(item) for item in gaps), len(gaps))
 
@@ -226,13 +231,13 @@ def _next_fireable(rule: RecurrenceRule, after: datetime) -> Advance:
 def _walk(rule: RecurrenceRule, first: LocalSlot, stop_before: datetime) -> list[LocalSlot]:
     """`first` 起、UTC 早于 `stop_before` 的计划槽（含 gap），按时间顺序。"""
     slots: list[LocalSlot] = [first]
-    cursor = first.utc
+    cursor_local = first.local
     while True:
-        following = next_slot(rule, cursor)
+        following = _next_local_slot(rule, cursor_local)
         if following is None or following.utc >= stop_before:
             return slots
         slots.append(following)
-        cursor = following.utc
+        cursor_local = following.local
 
 
 def plan_occurrence(
@@ -281,11 +286,11 @@ def plan_occurrence(
             now=now,
         )
 
-    following = next_slot(rule, slot.utc)
+    following = _next_local_slot(rule, slot.local)
     gaps: list[LocalSlot] = []
     while following is not None and following.kind is SlotKind.GAP:
         gaps.append(following)
-        following = next_slot(rule, following.utc)
+        following = _next_local_slot(rule, following.local)
     events = tuple(_gap_event(item) for item in gaps)
     if slot.kind is SlotKind.FOLD:
         events = (*events, _fold_event(slot))

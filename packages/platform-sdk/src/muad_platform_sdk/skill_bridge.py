@@ -192,16 +192,16 @@ async def _write_state(
     ledger: _BudgetLedger,
 ) -> dict[str, Any]:
     if platform_key is None and not legacy_mode:
+        if access.context.scope is PlatformScope.NONE:
+            raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
+        keys = tuple(dict.fromkeys(access.context.platform_keys))
         catalog = await access.list_platforms()
-        keys = tuple(
-            str(item["key"]) for item in catalog if isinstance(item, dict) and item.get("key")
-        )
         metadata = {
             str(item["key"]): item
             for item in catalog
             if isinstance(item, dict) and item.get("key")
         }
-        await access.collect_batch(keys, metadata=metadata)
+        await access.collect_batch(keys, metadata=metadata, refresh=refresh)
         return {
             "version": 2,
             "platforms": access.report.payload(keys)["platforms"],
@@ -211,19 +211,15 @@ async def _write_state(
         # Resolve only the platform the script names. Declared keys are an
         # allowlist; scanning the whole set here would let an unused platform's
         # authorization or config error block an unrelated request.
-        if (
-            access.context.scope is PlatformScope.SELECTED
-            and platform_key not in access.context.platform_keys
-        ):
+        if access.context.scope is PlatformScope.NONE:
+            raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
+        if platform_key not in access.context.platform_keys:
             raise PlatformAuthError("PLATFORM_ACCESS_DENIED")
         requested = (platform_key,)
-    elif access.context.scope is PlatformScope.SELECTED:
-        requested = tuple(dict.fromkeys(access.context.platform_keys))
     else:
-        catalog = await access.list_platforms()
-        requested = tuple(
-            str(item["key"]) for item in catalog if isinstance(item, dict) and item.get("key")
-        )
+        if access.context.scope is PlatformScope.NONE:
+            raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
+        requested = tuple(dict.fromkeys(access.context.platform_keys))
     if not requested:
         raise PlatformAuthError("PLATFORM_SESSION_REQUIRED")
     report = await access.collect_batch(requested, refresh=refresh)

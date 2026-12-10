@@ -17,9 +17,12 @@ def draft_test_lock_key(tenant_id: str, owner_user_id: str, draft_id: str) -> in
     return int.from_bytes(hashlib.sha256(value.encode()).digest()[:8], "big", signed=True)
 
 
+DRAFT_TESTS_DIR = "draft-tests"
+
+
 def draft_test_data_dir(workspace_dir: Path, draft_id: str) -> Path:
     """测试目录与正式 data、草稿包并列；拒绝把符号链接作为持久挂载源。"""
-    root = workspace_dir / "draft-tests" / str(uuid.UUID(draft_id))
+    root = workspace_dir / DRAFT_TESTS_DIR / str(uuid.UUID(draft_id))
     for directory in (workspace_dir, root.parent, root, root / "data"):
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise ValueError("draft test directory must be a regular directory")

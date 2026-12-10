@@ -257,11 +257,16 @@ class InboundBatchCoordinator:
         failures = [f for event in events for f in event.attachment_failures]
         failures.extend(m.failure for m in batch.members.values() if m.failure is not None)
         failures = list({f.key: f for f in failures}.values())
+        text = "\n".join(
+            member.frame.text
+            for member in batch.members.values()
+            if member.frame.text
+        )
         return InboundEvent(
             event_id=uuid.uuid4(), channel=primary.frame.channel, tenant_id=primary.frame.tenant_id,
             bot_id=primary.frame.bot_id, external_message_id=primary.frame.message_id,
             external_conversation_id=primary.frame.external_conversation_id,
-            external_user_id=primary.frame.external_user_id, text=primary.frame.text,
+            external_user_id=primary.frame.external_user_id, text=text,
             attachments=tuple(ref for event in events for ref in event.attachments),
             attachment_keys=tuple(f.key for f in failures), attachment_failures=tuple(failures),
             reply_ref=primary.frame.reply_ref,

@@ -13,6 +13,7 @@ from muad_agent_core.sandbox import (
     DevUnsafeRunner,
     SandboxResult,
     SandboxSpec,
+    SandboxStartFailed,
     SandboxUnavailable,
 )
 from muad_agent_core.skill import (
@@ -78,6 +79,50 @@ async def test_sandbox_unavailable_carries_execution_boundary_fact(
         await executor.execute(_request(root))
 
     assert caught.value.outcome_known is known
+
+
+class _StartFailedRunner:
+    name = "bwrap"
+
+    async def run(self, _spec: SandboxSpec) -> SandboxResult:
+        raise SandboxStartFailed("failed to start sandbox process")
+
+
+async def test_sandbox_spawn_failure_marks_execution_not_started(tmp_path: Path) -> None:
+    root = _package(tmp_path / "skill", "print('unused')\n")
+    executor = SandboxedSkillExecutor(runner=_StartFailedRunner())
+
+    result = await executor.execute(_request(root))
+
+    assert result.status is SkillExecutionStatus.FAILED
+    assert result.execution_started is False
+    assert result.output_notice == "SANDBOX_START_FAILED"
+    assert "failed to start sandbox process" in result.stderr
+
+
+class _BwrapStartFailedRunner:
+    name = "bwrap"
+
+    async def run(self, _spec: SandboxSpec) -> SandboxResult:
+        return SandboxResult(
+            exit_code=1,
+            stdout="",
+            stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+            duration_ms=1,
+            start_failed=True,
+        )
+
+
+async def test_bwrap_pre_exec_failure_marks_execution_not_started(tmp_path: Path) -> None:
+    root = _package(tmp_path / "skill", "print('unused')\n")
+    executor = SandboxedSkillExecutor(runner=_BwrapStartFailedRunner())
+
+    result = await executor.execute(_request(root))
+
+    assert result.status is SkillExecutionStatus.FAILED
+    assert result.execution_started is False
+    assert result.output_notice == "SANDBOX_START_FAILED"
+    assert "Can't fork for pid 1" in result.stderr
 
 
 async def test_execute_uses_e_s_b_flags_and_imports_adjacent_module(tmp_path: Path) -> None:
@@ -223,13 +268,14 @@ async def test_workspace_inside_package_is_rejected(tmp_path: Path) -> None:
 
 
 def test_collect_outputs_registers_relative_path_size_and_checksum(tmp_path: Path) -> None:
-    output = tmp_path / "out"
+    workspace = tmp_path / "workspace"
+    output = workspace / "outputs" / "exec-1"
     (output / "reports").mkdir(parents=True)
     (output / "reports" / "a.txt").write_text("hello", encoding="utf-8")
     (output / "empty").write_bytes(b"")
     (output / "link.txt").symlink_to(output / "reports" / "a.txt")
 
-    files = collect_outputs(output)
+    files = collect_outputs(output, workspace_root=workspace)
 
     by_path = {item.relative_path: item for item in files}
     assert set(by_path) == {"reports/a.txt", "empty"}
@@ -242,11 +288,12 @@ def test_collect_outputs_skips_symlinked_directories(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.txt").write_text("secret", encoding="utf-8")
-    output = tmp_path / "out"
-    output.mkdir()
+    workspace = tmp_path / "workspace"
+    output = workspace / "outputs" / "exec-1"
+    output.mkdir(parents=True)
     (output / "escape").symlink_to(outside)
 
-    files = collect_outputs(output)
+    files = collect_outputs(output, workspace_root=workspace)
 
     assert files == ()
 

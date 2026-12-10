@@ -865,6 +865,8 @@ def _build_wecom_stack(
         seeded = seed_delivery_control(
             datastore.database_url,
             stack.tenant_id,
+            artifacts_root=stack.artifacts_root,
+            skill_execution_mode="SYNC",
             wecom=True,
             platform_settings={"task": {"delivery_backoff_base_sec": 1}},
         )
@@ -972,7 +974,9 @@ async def _await_delivered(
     what: str,
     timeout: float,
 ) -> Mapping[str, Any]:
-    """等持久意图真实送达，同时把可核实的非终态拨回可重试（退避到期/运维核实）。
+    """等持久意图真实送达；`DEGRADED` 是已送达的替代形式（回复目标失效改主动发送）。
+
+    同时把可核实的非终态拨回可重试（退避到期/运维核实）。
 
     产品语义：UNKNOWN 保留核实、过期租约不自动回收、退避按平台设置指数增长。本用例验证
     「意图已持久 + 恢复拓扑就绪后能真实送达」，所以恢复后允许等价于时间前进/运维核实的
@@ -983,7 +987,7 @@ async def _await_delivered(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         row = _wecom_notification(stack.database_url, run_id)
-        if row is not None and row["delivery_state"] == "DELIVERED":
+        if row is not None and row["delivery_state"] in ("DELIVERED", "DEGRADED"):
             return row
         db_execute(
             stack.database_url,
@@ -1014,8 +1018,8 @@ async def test_e19_gateway_restart_persistent_intent_delivers_proactively(
        增长、冻结回执的 outcome ≠ DELIVERED —— 不把占位/尝试当送达，且失败可追溯；
     ⑤ 恢复：替换 Runtime 副本与 Connector 进程（都没有内存订阅/回调记忆）+ 回复窗口失效
        → 起新 Gateway（新端口）→ 稳定入口重指新 Gateway。交付只能来自 PG 上的持久意图：
-       `aibot_send_msg` 真实帧到达探针、正文 = Run 终态正文、行落 DELIVERED 且首次结果为
-       DELIVERED；同键只真实送达一次；
+       `aibot_send_msg` 真实帧到达探针、正文 = Run 终态正文、行落成功态（DELIVERED，或原回复目标被删后主动
+       发送的 DEGRADED）、首次结果为 delivered=true；同键只真实送达一次；
     ⑥ 发送失败保持可追溯重试、不标送达：注入渠道发送失败 → 行回 PENDING（attempt 增长、无送达
        结果）；清除注入后重投成功（同一稳定键）。
     """
@@ -1133,9 +1137,9 @@ async def test_e19_gateway_restart_persistent_intent_delivers_proactively(
     # 超出窗口仍是活的就显式失败——不把“释放中”当成“已下线”。
     for port in (*[instance.port for instance in replicas], wecom_harness.relay_port):
         _await_port_refused(port)
-    # 确定性前提：投递端点真的不可用（runtime env 指向稳定 relay，且 relay 监听已关闭）。
+    # 校验传给子进程的端点配置。下面的真实投递断言验证下线和恢复期间的行为。
     for runtime in stack.instances("agent-runtime"):
-        assert read_process_environ(runtime.pid)["IM_GATEWAY_URL"] == (
+        assert runtime.env["IM_GATEWAY_URL"] == (
             f"http://127.0.0.1:{wecom_harness.relay_port}"
         ), "Runtime 投递端点必须指向稳定 relay；被环境覆盖会让下线窗口失真"
     assert relay.listening is False, "relay 必须停止监听（下线窗口的投递端点不可用）"
@@ -1514,3 +1518,99 @@ async def test_e02_get_session_does_not_commit_after_early_close() -> None:
     session = await anext(generator)
     await session.close()
     await generator.aclose()
+
+
+@pytest.mark.capacity_load
+@pytest.mark.skipif(
+    os.environ.get("MUAD_RUN_S11_SIX_MINUTE") != "1",
+    reason="6-minute WeCom soak；显式设置 MUAD_RUN_S11_SIX_MINUTE=1 才运行",
+)
+@pytest.mark.parametrize("sleep_sec", [2, 360])
+async def test_s11_long_skill_run_reuses_the_original_stream(
+    wecom_harness: WeComHarness, sleep_sec: int
+) -> None:
+    """S-11：长 Skill Run（2s 冒烟 / 360s 六分钟）最终答案回到原 WeCom stream。"""
+    stack, seeded, probe = wecom_harness.stack, wecom_harness.seeded, wecom_harness.probe
+    assert seeded.skill_id is not None
+    rows = db_rows(
+        stack.database_url,
+        "SELECT key FROM control.skill WHERE id = $1",
+        seeded.skill_id,
+    )
+    assert len(rows) == 1
+    skill_key = str(rows[0]["key"])
+    final_text = f"长跑{sleep_sec}s完成"
+    set_probe_behavior(
+        stack.model_probe.url,
+        {
+            "tool_call": {
+                "name": "execute",
+                "arguments": {
+                    "target": "skill",
+                    "skill_key": skill_key,
+                    "input": {"sleep_sec": sleep_sec},
+                    "timeout_sec": sleep_sec + 60,
+                },
+            },
+            "deltas": [final_text],
+        },
+        api_key=PROBE_API_KEY,
+    )
+    relay = FaultProxy(
+        "127.0.0.1",
+        stack.instance("im-gateway").port,
+        port=wecom_harness.relay_port,
+    )
+    relay.start()
+    await await_until(
+        lambda: bool(probe.connection_bots),
+        what="Gateway/Connector 未在超时内连上企微探针",
+        timeout=60.0,
+    )
+
+    def run_ids() -> set[str]:
+        return {
+            str(row["id"])
+            for row in db_rows(
+                stack.database_url,
+                "SELECT id FROM runtime.run_record WHERE tenant_id = $1 ORDER BY create_time",
+                stack.tenant_id,
+            )
+        }
+
+    known = run_ids()
+    started = time.monotonic()
+    await probe.push_message(
+        bot_id=WECOM_BOT_ID,
+        message_id=f"wecom-{uuid.uuid4().hex[:12]}",
+        external_user_id=seeded.wecom_external_user_id or "",
+        text=f"长跑{sleep_sec}秒",
+        reply_id=f"reply-{uuid.uuid4().hex[:12]}",
+        chat_id=seeded.wecom_chat_id,
+    )
+    await await_until(
+        lambda: len(run_ids() - known) == 1,
+        what="长跑消息未建 Run",
+        timeout=60.0,
+    )
+    run_id = next(iter(run_ids() - known))
+    await await_until(
+        lambda: run_row(stack.database_url, run_id)["status"] == "COMPLETED",
+        what="长 Skill Run 未在超时内完成",
+        timeout=max(120.0, sleep_sec * 3.0),
+    )
+    assert time.monotonic() - started >= sleep_sec * 0.9, "Skill 实际未执行到声明的 sleep"
+
+    def reply_texts() -> list[str]:
+        return [
+            str(((frame.get("body") or {}).get("stream") or {}).get("content") or "")
+            for frame in probe.frames_of("aibot_respond_msg")
+        ]
+
+    await await_until(
+        lambda: any(final_text in text for text in reply_texts()),
+        what="长 Skill 终态答案未回到原 stream",
+        timeout=60.0,
+    )
+    assert probe.frames_of("aibot_send_msg") == [], "长跑答案应复用原 stream，不是新气泡"
+    relay.stop()

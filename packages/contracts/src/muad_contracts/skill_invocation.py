@@ -15,6 +15,8 @@ MAX_SKILL_ARGV_BYTES = 64 * 1024
 #: Long option names accepted by ``argv`` invocation; the leading ``--`` is implicit.
 ARGV_OPTION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 RESERVED_ARGV_OPTIONS = frozenset({"help", "version"})
+#: ``argv`` options are scalar command-line tokens; structured values cannot be expressed.
+ARGV_SCALAR_TYPES = frozenset({"string", "integer", "number", "boolean"})
 
 
 def validate_skill_argv(value: object) -> tuple[str, ...]:
@@ -88,3 +90,18 @@ def _check_contract_schema(schema: dict[str, Any], *, invocation: str) -> None:
                 raise ValueError(
                     f"argv option {name!r} must be a long option name without '--'"
                 )
+            _check_argv_value_type(name, definition)
+
+
+def _check_argv_value_type(name: str, definition: dict[str, Any]) -> None:
+    """argv 只能承载标量文本：结构化类型会让契约在运行时永远无法满足。
+
+    只保证「声明出来的类型在命令行上可表达」。``array``/``object``/``null`` 以及多类型
+    数组都无法用一个字符串 token 表达，留到调用时只会被反复判 INVALID_VALUE 打回。
+    """
+    declared = definition.get("type")
+    if declared is None:
+        return
+    if not isinstance(declared, str) or declared not in ARGV_SCALAR_TYPES:
+        allowed = ", ".join(sorted(ARGV_SCALAR_TYPES))
+        raise ValueError(f"argv option {name!r} type must be one of {allowed}")

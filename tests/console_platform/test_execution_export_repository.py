@@ -12,6 +12,10 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from muad_console_platform.application.execution_diagnosis import build_diagnosis
+from muad_console_platform.application.execution_export_render import render_report
+from muad_console_platform.application.execution_export_settings import ExecutionExportSettings
+from muad_console_platform.application.execution_export_view import build_report
 from muad_console_platform.infrastructure.repositories.execution_export_repository import (
     ExecutionExportRepository,
     ExportSection,
@@ -215,3 +219,108 @@ async def test_e04_optional_section_failure_is_visible_not_silent(
     assert bundle.sections["runtime.canonical_event"].status == "ok"
     assert bundle.record["id"] == str(seed.run_id) or bundle.record["id"] == seed.run_id
     assert any(item["section"] == "runtime.run_continuation" for item in bundle.warnings)
+
+
+@pytest.mark.asyncio
+async def test_task_bundle_keeps_root_events_out_of_child_events(
+    tenant: TenantContext,
+) -> None:
+    """The root task is part of the task tree, but its events belong to task.task_event."""
+    seed = await _run(tenant, status="FAILED", error_code="TASK_NO_PROGRESS")
+    async with repo_session()() as seed_session:
+        async with seed_session.begin():
+            root_id = await _seed_task(seed_session, tenant, seed, status="COMPLETED")
+            await seed_session.execute(
+                sa.text("UPDATE task.task_execution SET source_run_id = NULL WHERE id = :id"),
+                {"id": root_id},
+            )
+            child_id = await seed_child_task(
+                seed_session, tenant, seed, parent_id=root_id, status="COMPLETED"
+            )
+            for seq in (1, 2):
+                await seed_task_event(
+                    seed_session, tenant, task_id=root_id, seq=seq, event_type="QUEUED"
+                )
+            await seed_task_event(
+                seed_session, tenant, task_id=child_id, seq=1, event_type="COMPLETED"
+            )
+
+    async with repo_session()() as session:
+        bundle = await ExecutionExportRepository(session).task_bundle(tenant.tenant_id, root_id)
+
+    assert bundle is not None
+    report = build_report(bundle, build_diagnosis(bundle))
+    by_id = {item["task_id"]: item for item in report["tasks"]}
+    assert len(by_id[str(root_id)]["events"]) == 2
+    assert len(by_id[str(child_id)]["events"]) == 1
+    assert report["summary"]["event_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_run_and_task_reports_include_agent_and_actor_names(
+    tenant: TenantContext,
+) -> None:
+    seed = await _run(tenant, status="FAILED", error_code="RUN_NO_PROGRESS")
+    async with repo_session()() as seed_session:
+        async with seed_session.begin():
+            task_id = await _seed_task(seed_session, tenant, seed, status="FAILED")
+
+    async with repo_session()() as session:
+        repository = ExecutionExportRepository(session)
+        run_bundle = await repository.run_bundle(tenant.tenant_id, seed.run_id)
+        task_bundle = await repository.task_bundle(tenant.tenant_id, task_id)
+
+    assert run_bundle is not None and task_bundle is not None
+    run_report = build_report(run_bundle, build_diagnosis(run_bundle))
+    task_report = build_report(task_bundle, build_diagnosis(task_bundle))
+    assert run_report["execution"]["agent"]["name"] == seed.agent_name
+    assert run_report["execution"]["actor"]["name"] == seed.user_name
+    assert task_report["execution"]["agent"]["name"] == seed.agent_name
+    assert task_report["execution"]["actor"]["name"] == seed.user_name
+
+
+@pytest.mark.asyncio
+async def test_task_bundle_truncation_reports_actual_omitted_and_total(
+    tenant: TenantContext,
+) -> None:
+    seed = await _run(tenant, status="FAILED", error_code="TASK_NO_PROGRESS")
+    async with repo_session()() as seed_session:
+        async with seed_session.begin():
+            task_id = await _seed_task(seed_session, tenant, seed, status="FAILED")
+            await seed_session.execute(
+                sa.text("UPDATE task.task_execution SET source_run_id = NULL WHERE id = :id"),
+                {"id": task_id},
+            )
+            for seq in range(1, 6):
+                await seed_task_event(
+                    seed_session,
+                    tenant,
+                    task_id=task_id,
+                    seq=seq,
+                    event_type="TOOL_CALL",
+                )
+
+    settings = ExecutionExportSettings(max_task_events=2, max_task_children=2)
+    async with repo_session()() as session:
+        bundle = await ExecutionExportRepository(session, settings).task_bundle(
+            tenant.tenant_id, task_id
+        )
+
+    assert bundle is not None
+    assert bundle.truncation["truncated"] is True
+    assert bundle.truncation["omitted_task_events"] == 3
+    assert bundle.truncation["total_task_events"] == 5
+    report = build_report(bundle, build_diagnosis(bundle))
+    assert len(report["tasks"][0]["events"]) == 2
+    assert report["summary"]["event_count"] == 2
+    rendered = render_report(
+        report,
+        "zip",
+        max_bytes=20 * 1024 * 1024,
+        max_events=10_000,
+    )
+    assert rendered.truncated is True
+    assert rendered.complete is False
+    assert rendered.event_count == 2
+    assert rendered.omitted_events == 3
+    assert rendered.total_events == 5

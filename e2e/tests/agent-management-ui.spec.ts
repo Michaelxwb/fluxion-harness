@@ -299,5 +299,5 @@ test('E-08/E-09 bot_id 冲突：通道表单保留并提示', async ({ page }) =
   await modal.getByRole('button', { name: 'confirm', exact: true }).click();
   await expect(modal).toBeVisible();
   await expect(modal).toContainText('已被占用');
-  await expect(sheet.getByRole('tabpanel', { name: 'IM 接入' }).locator('.semi-table')).toContainText('First');
+  await expect(sheet.getByRole('tabpanel', { name: 'IM 接入' }).locator('.semi-table-wrapper')).toContainText('First');
 });

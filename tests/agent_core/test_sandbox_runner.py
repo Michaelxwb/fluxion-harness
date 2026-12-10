@@ -19,10 +19,12 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 from muad_agent_core.sandbox import (
+    BwrapProbe,
     BwrapRunner,
     DevUnsafeRunner,
     SandboxCancelled,
@@ -31,11 +33,13 @@ from muad_agent_core.sandbox import (
     SandboxPolicy,
     SandboxProfile,
     SandboxSpec,
+    SandboxStartFailed,
     SandboxTimeout,
     SandboxUnavailable,
     build_bwrap_argv,
     build_sandbox_runner,
     probe_bwrap,
+    sandbox_limits_from_settings,
     sanitize_env,
     workspace_layout_from_settings,
 )
@@ -111,6 +115,70 @@ def _pair_index(argv: list[str], *sequence: str) -> int:
         if tuple(argv[index : index + len(sequence)]) == sequence:
             return index
     raise AssertionError(f"argv 缺少序列 {sequence!r}: {argv!r}")
+
+
+def test_settings_tmpfs_limit_reaches_bwrap_size(tmp_path: Path) -> None:
+    limits = sandbox_limits_from_settings(
+        SimpleNamespace(
+            sandbox_tmpfs_bytes=16 * 1024 * 1024,
+            sandbox_max_processes=4096,
+        )
+    )
+    spec = _spec(tmp_path, limits=limits)
+
+    argv = build_bwrap_argv(spec, "/usr/bin/bwrap")
+
+    assert _flag_value(argv, "--size") == "16777216"
+    assert limits.max_processes == 4096
+
+
+async def test_missing_bwrap_executable_is_a_typed_spawn_failure(tmp_path: Path) -> None:
+    runner = BwrapRunner(
+        BwrapProbe(path=str(tmp_path / "missing-bwrap"), version=(0, 13, 1), raw_version="0.13.1")
+    )
+
+    with pytest.raises(SandboxStartFailed) as excinfo:
+        await runner.run(_spec(tmp_path))
+
+    assert excinfo.value.code == "SANDBOX_START_FAILED"
+    assert excinfo.value.reason == "spawn"
+    assert excinfo.value.started is False
+
+
+async def test_bwrap_own_failure_is_logged_without_start_claim(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    bwrap = tmp_path / "fake-bwrap"
+    bwrap.write_text("#!/bin/sh\necho 'bwrap: fake startup failure' >&2\nexit 1\n", encoding="utf-8")
+    bwrap.chmod(0o755)
+    runner = BwrapRunner(BwrapProbe(path=str(bwrap), version=(0, 13, 1), raw_version="0.13.1"))
+
+    with caplog.at_level(logging.WARNING):
+        result = await runner.run(_spec(tmp_path))
+
+    assert result.exit_code == 1
+    assert result.start_failed is False
+    assert "sandbox_start_unconfirmed" in caplog.text
+    assert "bwrap: fake startup failure" in caplog.text
+
+
+async def test_bwrap_pre_exec_fork_failure_is_marked_not_started(tmp_path: Path) -> None:
+    """事故形态：bwrap 在为 pid 1 fork 时 EAGAIN，命令没有进入执行阶段。"""
+    bwrap = tmp_path / "fake-bwrap"
+    bwrap.write_text(
+        "#!/bin/sh\n"
+        "echo \"bwrap: Can't fork for pid 1: Resource temporarily unavailable\" >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    bwrap.chmod(0o755)
+    runner = BwrapRunner(BwrapProbe(path=str(bwrap), version=(0, 13, 1), raw_version="0.13.1"))
+
+    result = await runner.run(_spec(tmp_path))
+
+    assert result.exit_code == 1
+    assert result.start_failed is True
+    assert "Can't fork for pid 1" in result.stderr
 
 
 def test_missing_bwrap_fails_closed_with_visible_event(
@@ -395,7 +463,7 @@ async def test_rlimits_are_applied_to_the_child(tmp_path: Path) -> None:
         tmpfs_bytes=8 * 1024 * 1024,
         address_space_bytes=512 * 1024 * 1024,
         cpu_seconds=30,
-        max_processes=None,
+        max_processes=4096,
         max_file_bytes=1024 * 1024,
         open_files=64,
     )
@@ -408,6 +476,7 @@ async def test_rlimits_are_applied_to_the_child(tmp_path: Path) -> None:
             "import resource\n"
             "print('fsize', resource.getrlimit(resource.RLIMIT_FSIZE))\n"
             "print('nofile', resource.getrlimit(resource.RLIMIT_NOFILE))\n"
+            "print('nproc', resource.getrlimit(resource.RLIMIT_NPROC))\n"
             "print('as', resource.getrlimit(resource.RLIMIT_AS))\n",
         ),
         limits=limits,
@@ -418,6 +487,7 @@ async def test_rlimits_are_applied_to_the_child(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "fsize (1048576, 1048576)" in result.stdout
     assert "nofile (64, 64)" in result.stdout
+    assert "nproc (4096, 4096)" in result.stdout
     if sys.platform.startswith("linux"):
         # macOS 的内核不接受 RLIMIT_AS（EINVAL）；Linux 上必须真实生效。
         assert "as (536870912, 536870912)" in result.stdout

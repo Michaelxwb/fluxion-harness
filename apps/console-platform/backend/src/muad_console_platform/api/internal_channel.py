@@ -2,7 +2,13 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request
-from muad_api import ApiResponse, AppError, ErrorCode, InternalServiceDep, ok
+from muad_api import (
+    ApiResponse,
+    AppError,
+    ErrorCode,
+    ok,
+    require_internal_service,
+)
 from muad_contracts import (
     DEFAULT_PAGE_SIZE,
     ArtifactDeliveryAuditRequest,
@@ -35,7 +41,11 @@ from .deps import HeaderTenantId
 TenantId = HeaderTenantId
 Session = Annotated[AsyncSession, Depends(get_session)]
 
-router = APIRouter(prefix="/internal/channel", tags=["internal-channel"])
+router = APIRouter(
+    prefix="/internal/channel",
+    tags=["internal-channel"],
+    dependencies=[Depends(require_internal_service)],
+)
 
 
 @router.post("/resolve")
@@ -54,12 +64,10 @@ async def targets(
     request: Request,
     tenant_id: TenantId,
     session: Session,
-    internal_service: InternalServiceDep,
     platform_user_id: Annotated[uuid.UUID, Query()],
     agent_id: Annotated[uuid.UUID | None, Query()] = None,
 ) -> ApiResponse[Any]:
     """该用户已绑定的出站目标；供调度默认推送使用，通道词表由 contracts 拥有。"""
-    del internal_service
     items = await ChannelIdentityService(session).list_outbound_targets(
         tenant_id,
         platform_user_id,
@@ -87,7 +95,6 @@ async def bots(
     request: Request,
     tenant_id: TenantId,
     session: Session,
-    internal_service: InternalServiceDep,
     page: Annotated[int, Query()] = 1,
     page_size: Annotated[int, Query()] = DEFAULT_PAGE_SIZE,
     channels: Annotated[str | None, Query()] = None,
@@ -133,7 +140,6 @@ async def audit(
     request: Request,
     tenant_id: TenantId,
     session: Session,
-    internal_service: InternalServiceDep,
 ) -> ApiResponse[Any]:
     """入站事件审计写入（设计 API-10）——**网关唯一的审计出口**。
 
@@ -150,7 +156,6 @@ async def artifact_delivery(
     request: Request,
     tenant_id: TenantId,
     session: Session,
-    internal_service: InternalServiceDep,
 ) -> ApiResponse[Any]:
     """交付审计写入（设计 API-03）——**网关唯一的交付留痕出口**。
 
@@ -168,7 +173,6 @@ async def chat_principal(
     request: Request,
     tenant_id: TenantId,
     session: Session,
-    internal_service: InternalServiceDep,
     chat_context: Annotated[uuid.UUID, Header(alias="X-Chat-Context")],
 ) -> ApiResponse[Any]:
     """API-12 受信聊天身份核验与授权解析（设计 §3.4）。
@@ -190,7 +194,6 @@ async def external_principal(
     request: Request,
     tenant_id: TenantId,
     session: Session,
-    internal_service: InternalServiceDep,
 ) -> ApiResponse[Any]:
     """外部平台断言核验（对应契约 `ExternalPrincipalResult`）。
 
@@ -222,7 +225,6 @@ async def external_identity(
     request: Request,
     tenant_id: TenantId,
     session: Session,
-    internal_service: InternalServiceDep,
 ) -> ApiResponse[Any]:
     """外部身份权限查询（API-01 的 Console 侧，供网关投影 `GET /identity`）。
 

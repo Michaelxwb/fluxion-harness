@@ -315,6 +315,18 @@ class _RejectingRuntime:
         raise MessageOutboxRejected(self._code, retryable=self._retryable)
 
 
+class _FlakySettings:
+    def __init__(self) -> None:
+        self.fail = True
+
+    async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> Any:
+        if self.fail:
+            raise RuntimeError("settings unavailable")
+        from muad_agent_worker.application.ports import PlatformSettingsSnapshot
+
+        return PlatformSettingsSnapshot(revision=1, settings={})
+
+
 def _outbox_loop(
     tenant: TenantContext, client: Any
 ) -> TaskMessageOutboxLoop:
@@ -709,6 +721,48 @@ async def test_transport_failure_backs_off_without_failing_outbox(
     assert stored.status == "PENDING"
     assert stored.last_error_code == "MESSAGE_DELIVERY_TRANSPORT_ERROR"
     assert stored.next_attempt_at > datetime.now(UTC)
+
+
+async def test_settings_failures_do_not_consume_delivery_attempts(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    schedule, revision = await _seed_schedule(
+        tenant, owner=owner, agent=agent, route_id=route_id
+    )
+    execution = await _seed_execution(
+        tenant, schedule, revision, owner=owner, agent=agent
+    )
+    await _seed_artifact(outbox_tenant, execution.id, filename="report.txt", content=b"ok")
+    assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
+    row = (await _outbox_rows(tenant, execution.id))[0]
+
+    settings = _FlakySettings()
+    loop = TaskMessageOutboxLoop(
+        tenant.session_factory,
+        _FakeRuntimeInbox(),
+        tenant.settings,
+        settings_client=settings,  # type: ignore[arg-type]
+        lease_owner="test-outbox",
+    )
+    base = datetime.now(UTC)
+    for index in range(10):
+        outcome = await loop.run_once(now=base + timedelta(seconds=31 * index))
+        assert outcome is not None and outcome.applied is False
+
+    stored = await _outbox_by_id(tenant, row.id)
+    assert stored.status == "PENDING"
+    assert stored.attempts == 0, "settings failures must not consume send attempts"
+    assert stored.last_error_code == "PLATFORM_SETTINGS_UNAVAILABLE"
+
+    settings.fail = False
+    applied = await loop.run_once(now=base + timedelta(seconds=31 * 11))
+    assert applied is not None and applied.applied is True
+    stored = await _outbox_by_id(tenant, row.id)
+    assert stored.status == "APPLIED"
+    assert stored.attempts == 1
 
 
 async def test_runtime_accepts_direct_child_artifact_for_parent_result(

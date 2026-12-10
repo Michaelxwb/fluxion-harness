@@ -29,15 +29,18 @@ from redis.exceptions import RedisClusterException, RedisError
 from ..sandbox import (
     SandboxCancelled,
     SandboxError,
+    SandboxLimits,
     SandboxMount,
     SandboxOutputLimit,
     SandboxPolicy,
     SandboxResult,
     SandboxRunner,
     SandboxSpec,
+    SandboxStartFailed,
     SandboxTimeout,
     SandboxUnavailable,
     build_sandbox_runner_from_settings,
+    sandbox_limits_from_settings,
 )
 from .contracts import (
     MAX_OUTPUT_BYTES,
@@ -50,6 +53,7 @@ from .contracts import (
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillOutputLimitError,
+    SkillOutputPathError,
     collect_outputs_async,
 )
 from .executor import attach_platform_report, parse_result
@@ -157,12 +161,14 @@ def _sandbox_environment(request: SkillExecutionRequest, workspace: Path, output
 def _sandbox_spec(request: SkillExecutionRequest, source: str, package_root: Path, script: Path,
                   workspace: Path, output_dir: Path, execution_id: str, dev_unsafe: bool,
                   session: PlatformSessionEnvironment, egress: ScriptEgressEnvironment,
-                  *, allow_dev_unsafe: bool, stdout_limit_bytes: int) -> SandboxSpec:
+                  *, allow_dev_unsafe: bool, stdout_limit_bytes: int,
+                  limits: SandboxLimits) -> SandboxSpec:
     return SandboxSpec(
         policy=replace(
             SandboxPolicy.for_source(
                 source,
                 dev_unsafe=allow_dev_unsafe,
+                limits=limits,
                 env_inject=(*session.env, *egress.env),
             ),
             network=request.review_target is None,
@@ -209,16 +215,23 @@ async def _sandbox_outcome(
     execution_started: bool | None = True
     try:
         sandbox_result = await _run_controlled(runner, spec, request, egress)
-        status = (
-            SkillExecutionStatus.SUCCEEDED
-            if sandbox_result.exit_code == 0
-            else SkillExecutionStatus.FAILED
-        )
-        output_notice = None
-        limited = _confirmed_window_limit(sandbox_result, request)
-        if limited:
-            stderr = sandbox_result.stderr.rstrip("\n").rpartition("\n")[0]
-            sandbox_result = replace(sandbox_result, stderr=stderr.removesuffix("\n"))
+        if sandbox_result.start_failed:
+            # bwrap 自身在创建/派生命令前失败：命令没有进入执行阶段，可安全重试。
+            status = SkillExecutionStatus.FAILED
+            output_notice = "SANDBOX_START_FAILED"
+            execution_started = False
+            limited = False
+        else:
+            status = (
+                SkillExecutionStatus.SUCCEEDED
+                if sandbox_result.exit_code == 0
+                else SkillExecutionStatus.FAILED
+            )
+            output_notice = None
+            limited = _confirmed_window_limit(sandbox_result, request)
+            if limited:
+                stderr = sandbox_result.stderr.rstrip("\n").rpartition("\n")[0]
+                sandbox_result = replace(sandbox_result, stderr=stderr.removesuffix("\n"))
     except SandboxOutputLimit as exc:
         sandbox_result = exc.result or SandboxResult(
             exit_code=None, stdout="", stderr="", duration_ms=0, output_truncated=True
@@ -233,6 +246,13 @@ async def _sandbox_outcome(
         sandbox_result = exc.result or SandboxResult(exit_code=None, stdout="", stderr="", duration_ms=0)
         status = SkillExecutionStatus.CANCELLED
         output_notice = None
+    except SandboxStartFailed as exc:
+        sandbox_result = exc.result or SandboxResult(
+            exit_code=None, stdout="", stderr=str(exc), duration_ms=0
+        )
+        status = SkillExecutionStatus.FAILED
+        output_notice = exc.code
+        execution_started = False
     except SandboxUnavailable:
         raise
     except SandboxError as exc:
@@ -257,6 +277,7 @@ class SandboxedSkillExecutor:
         dev_unsafe: bool = False,
         output_limits: OutputLimits | None = None,
         stdout_limit_bytes: int = MAX_OUTPUT_BYTES,
+        sandbox_limits: SandboxLimits | None = None,
         observer: SkillExecutionObserver | None = None,
     ) -> None:
         if runner is not None and runner_factory is not None:
@@ -268,6 +289,7 @@ class SandboxedSkillExecutor:
         self._dev_unsafe = dev_unsafe
         self._output_limits = output_limits or OutputLimits()
         self._stdout_limit_bytes = stdout_limit_bytes
+        self._sandbox_limits = sandbox_limits or SandboxLimits()
         self._observer = observer
 
     async def execute(self, request: SkillExecutionRequest) -> SkillExecutionResult:
@@ -379,7 +401,8 @@ class SandboxedSkillExecutor:
     ) -> SkillExecutionResult:
         spec = _sandbox_spec(request, source, package_root, script, workspace, output_dir,
                              execution_id, dev_unsafe, session, egress, allow_dev_unsafe=self._dev_unsafe,
-                             stdout_limit_bytes=self._stdout_limit_bytes)
+                             stdout_limit_bytes=self._stdout_limit_bytes,
+                             limits=self._sandbox_limits)
         started = time.monotonic()
         try:
             sandbox_result, status, output_notice, limited, execution_started = await _sandbox_outcome(
@@ -393,9 +416,20 @@ class SandboxedSkillExecutor:
 
         outputs: tuple[OutputFile, ...] = ()
         try:
-            outputs = await collect_outputs_async(output_dir, request.output_limits)
+            outputs = await collect_outputs_async(
+                output_dir, request.output_limits, workspace_root=workspace
+            )
         except SkillOutputLimitError as exc:
             outputs = exc.partial
+            output_notice = exc.code
+        except SkillOutputPathError as exc:
+            logger.warning(
+                "skill_output_path_invalid workspace=%s output=%s error=%s",
+                workspace,
+                output_dir,
+                type(exc).__name__,
+            )
+            outputs = ()
             output_notice = exc.code
         duration_ms = sandbox_result.duration_ms or int((time.monotonic() - started) * 1000)
         result = SkillExecutionResult(
@@ -425,11 +459,6 @@ class SandboxedSkillExecutor:
             source=source, status=result.status, duration_ms=result.duration_ms,
             exit_code=result.exit_code, output_count=len(result.outputs), output_notice=result.output_notice,
         ))
-
-    async def collect_outputs(
-        self, output_dir: Path | str | None, limits: OutputLimits | None = None
-    ) -> tuple[OutputFile, ...]:
-        return await collect_outputs_async(output_dir, limits or self._output_limits)
 
     def _require_runner(self) -> SandboxRunner:
         if self._runner is None:
@@ -532,6 +561,7 @@ def build_sandboxed_skill_executor(
         dev_unsafe=str(getattr(settings, "sandbox_mode", "bwrap")) == "dev-unsafe",
         output_limits=output_limits,
         stdout_limit_bytes=int(getattr(settings, "sandbox_output_limit_bytes", MAX_OUTPUT_BYTES)),
+        sandbox_limits=sandbox_limits_from_settings(settings),
         observer=observer,
     )
 

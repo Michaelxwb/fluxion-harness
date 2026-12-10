@@ -87,18 +87,6 @@ async function unwrap<T>(response: { data: ApiResponse<T> }): Promise<T> {
   return response.data.data;
 }
 
-export async function loadAllRelationItems<T>(
-  loadPage: (params: { page: number; page_size: number }) => Promise<Page<T>>
-): Promise<T[]> {
-  const first = await loadPage({ page: 1, page_size: 100 });
-  const remaining = await Promise.all(
-    Array.from({ length: Math.max(0, Math.ceil(first.total / 100) - 1) }, (_, index) =>
-      loadPage({ page: index + 2, page_size: 100 })
-    )
-  );
-  return [first, ...remaining].flatMap((page) => page.items);
-}
-
 export interface AgentListParams {
   page: number;
   page_size: number;
@@ -170,6 +158,64 @@ export async function listAgentSkills(
   params: { page: number; page_size: number }
 ): Promise<Page<AgentSkillItem>> {
   return unwrap(await api.get<ApiResponse<Page<AgentSkillItem>>>(`/agents/${id}/skills`, { params }));
+}
+
+export interface AgentAvailableSkillItem {
+  skill_id: string;
+  key: string;
+  name: string;
+}
+
+export interface AgentAvailableMcpItem {
+  mcp_id: string;
+  key: string;
+  name: string;
+}
+
+export interface AgentAvailableUserItem {
+  user_id: string;
+  user_code: string;
+  display_name: string;
+  status: string;
+}
+
+export interface AvailableRelationParams {
+  keyword?: string;
+  page: number;
+  page_size: number;
+}
+
+export async function listAvailableAgentSkills(
+  id: string,
+  params: AvailableRelationParams
+): Promise<Page<AgentAvailableSkillItem>> {
+  return unwrap(
+    await api.get<ApiResponse<Page<AgentAvailableSkillItem>>>(`/agents/${id}/available-skills`, {
+      params
+    })
+  );
+}
+
+export async function listAvailableAgentMcps(
+  id: string,
+  params: AvailableRelationParams
+): Promise<Page<AgentAvailableMcpItem>> {
+  return unwrap(
+    await api.get<ApiResponse<Page<AgentAvailableMcpItem>>>(`/agents/${id}/available-mcps`, {
+      params
+    })
+  );
+}
+
+export async function listAvailableAgentUsers(
+  id: string,
+  params: AvailableRelationParams
+): Promise<Page<AgentAvailableUserItem>> {
+  return unwrap(
+    await api.get<ApiResponse<Page<AgentAvailableUserItem>>>(`/agents/${id}/available-users`, {
+      params
+    })
+  );
 }
 
 export async function bindSkill(agentId: string, skillId: string, sortOrder = 0): Promise<void> {

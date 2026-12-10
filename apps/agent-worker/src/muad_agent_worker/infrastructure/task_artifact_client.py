@@ -16,6 +16,7 @@ from muad_contracts import (
     AttachmentRef,
     TaskArtifactWriteRequest,
     TaskArtifactWriteResponse,
+    TaskWorkspaceArtifactWriteRequest,
 )
 
 ARTIFACTS_PATH = "/internal/artifacts"
@@ -113,6 +114,66 @@ class TaskArtifactClient:
             )
         except httpx.HTTPError as exc:
             raise TaskArtifactError(type(exc).__name__) from exc
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise TaskArtifactError(f"http_{response.status_code}") from exc
+        if not isinstance(body, dict):
+            raise TaskArtifactError(f"http_{response.status_code}")
+        code = body.get("code")
+        if code != "0":
+            raise TaskArtifactError(str(code), code=str(code))
+        data = body.get("data")
+        if not isinstance(data, dict):
+            raise TaskArtifactError("malformed_artifact_response")
+        try:
+            return TaskArtifactWriteResponse.model_validate(data)
+        except ValueError as exc:
+            raise TaskArtifactError("malformed_artifact_response") from exc
+
+
+    async def write_from_workspace(
+        self,
+        *,
+        tenant_id: str,
+        task_execution_id: UUID,
+        relative_path: str,
+        media_type: str,
+        size: int,
+        checksum: str,
+        attempt: int,
+        lease_epoch: int,
+        base_version: int = 0,
+        purpose: ArtifactPurpose = "OUTPUT",
+    ) -> TaskArtifactWriteResponse:
+        """只提交元数据；Runtime 从双方共享的 workspace PVC 读取并发布字节。"""
+        metadata = TaskWorkspaceArtifactWriteRequest(
+            task_execution_id=task_execution_id,
+            relative_path=relative_path,
+            purpose=purpose,
+            media_type=media_type,
+            size=size,
+            checksum=checksum,
+            base_version=base_version,
+            attempt=attempt,
+            lease_epoch=lease_epoch,
+        )
+        headers = {"X-Tenant-Id": tenant_id}
+        if self._service_token:
+            headers["X-Internal-Service"] = self._service_token
+        try:
+            response = await self._client.post(
+                f"{self._base_url}{ARTIFACTS_PATH}/workspace",
+                json=metadata.model_dump(mode="json"),
+                headers=headers,
+                timeout=self._timeout_sec,
+            )
+        except httpx.HTTPError as exc:
+            raise TaskArtifactError(type(exc).__name__) from exc
+        return self._response(response)
+
+    @staticmethod
+    def _response(response: httpx.Response) -> TaskArtifactWriteResponse:
         try:
             body = response.json()
         except ValueError as exc:

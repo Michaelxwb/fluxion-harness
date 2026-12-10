@@ -126,6 +126,9 @@ class DeliveryRequest(ContractModel):
     #: 授权被撤销或接收者/Agent 变了就不发（与受理时的身份比对）。
     agent_id: UUID | None = None
     platform_user_id: UUID | None = None
+    #: Export tools require a real file send; adapters must fail instead of degrading
+    #: to a fetch link when this is true.
+    file_only: bool = False
 
     @property
     def run_id(self) -> str | None:

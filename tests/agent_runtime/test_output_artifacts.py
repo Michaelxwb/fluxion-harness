@@ -71,3 +71,34 @@ async def test_registrar_does_not_publish_bytes_changed_after_inspection(tmp_pat
     with pytest.raises(OutputArtifactError, match="已变化"):
         await registrar.register(output)
     assert not artifact_root.exists()
+
+
+async def test_find_artifact_is_scoped_by_source(tenant: TenantContext, tmp_path: Path) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    writer = OutputArtifactWriter(
+        artifact_root=tmp_path,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    export = await writer.save(
+        b"export",
+        filename="demo.zip",
+        media_type="application/zip",
+        kind="DOCUMENT",
+        metadata={"relative_path": "exports/skill/demo.zip", "source": "skill-export"},
+    )
+    await writer.save(
+        b"agent",
+        filename="agent.zip",
+        media_type="application/zip",
+        kind="DOCUMENT",
+        metadata={"relative_path": "exports/skill/demo.zip", "source": "agent"},
+    )
+
+    found = await writer.find_artifact(
+        relative_path="exports/skill/demo.zip", source="skill-export"
+    )
+
+    assert found is not None
+    assert found.id == export.id
+    assert found.size == 6

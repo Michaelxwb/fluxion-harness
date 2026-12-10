@@ -12,6 +12,7 @@ Execution 当前事实。
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -22,7 +23,11 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, Response
 from muad_agent_runtime.api.deps import get_artifact_store
-from muad_agent_runtime.application.attachments.task_artifacts import write_task_artifact
+from muad_agent_runtime.application.attachments.task_artifacts import (
+    _commit_task_artifact,
+    load_task_owner,
+    write_task_artifact,
+)
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
@@ -30,8 +35,11 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
 )
 from muad_agent_runtime.main import app
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts import TaskArtifactWriteRequest
+from muad_common import SharedSettings
+from muad_contracts import TaskArtifactWriteRequest, TaskWorkspaceArtifactWriteRequest
 from sqlalchemy.exc import OperationalError
 
 from agent_runtime.conftest import CLEANUP_ORDER, TenantContext
@@ -92,7 +100,7 @@ async def _seed_execution(
                 "INSERT INTO task.task_execution"
                 " (id, tenant_id, agent_id, actor_user_id, trigger_type, status, input_json,"
                 "  execution_snapshot_json, snapshot_hash, idempotency_key)"
-                " VALUES (:id, :tenant_id, :agent_id, :actor_user_id, 'SCHEDULED', 'COMPLETED',"
+                " VALUES (:id, :tenant_id, :agent_id, :actor_user_id, 'SCHEDULED', 'RUNNING',"
                 "  '{}'::jsonb, '{}'::jsonb, :snapshot_hash, :idempotency_key)"
             ),
             {
@@ -210,6 +218,150 @@ async def test_write_registers_task_owned_version_without_run(
     assert row.version == 1
     assert row.logical_file_id is not None
     assert (artifact_root / row.storage_key).read_bytes() == b"hello task"
+
+
+async def test_workspace_metadata_registration_reads_shared_output(
+    task_tenant: TenantContext,
+    artifact_root: Path,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker 只传元数据；Runtime 从共享 workspace 根读取并发布到产物根。"""
+    execution_id = await _seed_execution(task_tenant)
+    workspace_root = tmp_path / "workspaces"
+    output = (
+        workspace_root
+        / task_tenant.tenant_id
+        / str(task_tenant.platform_user_id)
+        / str(task_tenant.agent_id)
+        / "outputs"
+        / str(execution_id)
+    )
+    output.mkdir(parents=True)
+    content = b"from shared pvc"
+    (output / "report.md").write_bytes(content)
+    monkeypatch.setattr(
+        app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace_root)),
+        raising=False,
+    )
+    body = TaskWorkspaceArtifactWriteRequest(
+        task_execution_id=execution_id,
+        relative_path="report.md",
+        media_type="text/markdown",
+        size=len(content),
+        checksum=_checksum(content),
+        base_version=0,
+        attempt=0,
+        lease_epoch=0,
+    )
+
+    response = await client.post(
+        "/internal/artifacts/workspace",
+        json=body.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+
+    assert response.status_code == 200, response.text
+    data = _data(response)
+    rows = await _rows(task_tenant.tenant_id)
+    assert len(rows) == 1
+    assert rows[0].storage_key.startswith("tasks/")
+    assert (artifact_root / rows[0].storage_key).read_bytes() == content
+    assert data["checksum"] == body.checksum
+
+
+async def test_workspace_registration_rejects_checksum_mismatch(
+    task_tenant: TenantContext,
+    artifact_root: Path,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    execution_id = await _seed_execution(task_tenant)
+    workspace_root = tmp_path / "workspaces"
+    output = (
+        workspace_root
+        / task_tenant.tenant_id
+        / str(task_tenant.platform_user_id)
+        / str(task_tenant.agent_id)
+        / "outputs"
+        / str(execution_id)
+    )
+    output.mkdir(parents=True)
+    content = b"real bytes"
+    (output / "report.md").write_bytes(content)
+    monkeypatch.setattr(
+        app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace_root)),
+        raising=False,
+    )
+    body = TaskWorkspaceArtifactWriteRequest(
+        task_execution_id=execution_id,
+        relative_path="report.md",
+        media_type="text/markdown",
+        size=len(content),
+        checksum=_checksum(b"other bytes"),
+        base_version=0,
+        attempt=0,
+        lease_epoch=0,
+    )
+
+    response = await client.post(
+        "/internal/artifacts/workspace",
+        json=body.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+
+    assert response.status_code == 409
+    assert await _rows(task_tenant.tenant_id) == []
+
+
+async def test_workspace_commit_rechecks_lease_before_publishing(
+    task_tenant: TenantContext, artifact_root: Path
+) -> None:
+    """复制完成后租约已被回收：提交阶段必须拒绝，且不发布任何字节或行。"""
+    execution_id = await _seed_execution(task_tenant)
+    async with get_session_factory()() as session:
+        guard = await load_task_owner(
+            session, tenant_id=task_tenant.tenant_id, execution_id=execution_id
+        )
+    assert guard is not None
+    async with get_session_factory()() as session, session.begin():
+        await session.execute(
+            sa.text(
+                "UPDATE task.task_execution SET lease_epoch = lease_epoch + 1"
+                " WHERE id = :id"
+            ),
+            {"id": execution_id},
+        )
+
+    data = b"late bytes"
+    store = NfsArtifactStore(artifact_root)
+    staged = store.stage_stream(
+        io.BytesIO(data),
+        expected_size=len(data),
+        expected_checksum=_checksum(data),
+    )
+    body = _body(execution_id, filename="late.txt", data=data)
+    async with get_session_factory()() as session:
+        with pytest.raises(AppError) as error:
+            await _commit_task_artifact(
+                session,
+                tenant_id=task_tenant.tenant_id,
+                request=body,
+                store=store,
+                staged=staged,
+                guard=guard,
+            )
+    assert error.value.code == ErrorCode.TASK_ARTIFACT_NOT_FOUND
+    store.discard_staged(staged)
+
+    assert await _rows(task_tenant.tenant_id) == []
+    assert [path for path in artifact_root.rglob("*") if path.is_file()] == []
 
 
 async def test_replayed_write_returns_original_version(

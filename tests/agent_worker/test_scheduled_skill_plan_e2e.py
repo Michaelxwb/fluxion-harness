@@ -29,6 +29,7 @@ from muad_agent_worker.main import app as worker_app
 from muad_agent_worker.scheduler.service import SchedulerLoop
 from muad_agent_worker.worker.executor import SkillTaskExecutor
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
+from muad_common import SharedSettings
 from muad_contracts import (
     ResolvedAgent,
     ResolvedSkill,
@@ -276,6 +277,16 @@ async def _execution(tenant: TenantContext, execution_id: uuid.UUID) -> TaskExec
     return row
 
 
+async def _mark_running(tenant: TenantContext, execution_id: uuid.UUID) -> TaskExecution:
+    """测试直接调执行器时补上 claim 后的 RUNNING/epoch 事实。"""
+    async with tenant.session_factory() as session, session.begin():
+        row = await session.get(TaskExecution, execution_id)
+        assert row is not None
+        row.status = "RUNNING"
+        row.lease_epoch = 1
+    return await _execution(tenant, execution_id)
+
+
 async def _artifacts(tenant: TenantContext, execution_id: uuid.UUID) -> list[dict[str, Any]]:
     async with tenant.session_factory() as session:
         rows = await session.execute(
@@ -349,6 +360,12 @@ async def test_draft_trial_confirm_fire_and_retry_run_the_local_skill(
 ) -> None:
     """业务意图 → Draft（无 mode）→ 真实试跑 → 确认 → 09:00 触发 → argv 真相与重试冻结。"""
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspace"))
+    monkeypatch.setattr(
+        runtime_app.state,
+        "settings",
+        SharedSettings(workspace_root=str(tmp_path / "workspace")),
+        raising=False,
+    )
     actor, agent = uuid.uuid4(), uuid.uuid4()
     with running_mssp() as platform:
         nfs_root = tmp_path / "skill-nfs"
@@ -401,7 +418,7 @@ async def test_draft_trial_confirm_fire_and_retry_run_the_local_skill(
         )
         execution_id = await loop.run_once(now=SHANGHAI_SLOT + timedelta(seconds=1))
         assert execution_id is not None, "the 09:00 occurrence must be executed"
-        execution = await _execution(tenant, execution_id)
+        execution = await _mark_running(tenant, execution_id)
 
         expected_input = {}
         expected_argv = [
@@ -477,6 +494,12 @@ async def test_cron_entrypoint_receives_only_business_input_on_stdin(
 ) -> None:
     """stdin 入口：fire 的业务 input 原样进 stdin，argv 为空，报告日期由 stdin 决定。"""
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspace"))
+    monkeypatch.setattr(
+        runtime_app.state,
+        "settings",
+        SharedSettings(workspace_root=str(tmp_path / "workspace")),
+        raising=False,
+    )
     actor, agent = uuid.uuid4(), uuid.uuid4()
     with running_mssp() as platform:
         nfs_root = tmp_path / "skill-nfs"
@@ -521,7 +544,7 @@ async def test_cron_entrypoint_receives_only_business_input_on_stdin(
         )
         execution_id = await loop.run_once(now=STDIN_SLOT + timedelta(seconds=1))
         assert execution_id is not None
-        execution = await _execution(tenant, execution_id)
+        execution = await _mark_running(tenant, execution_id)
 
         business = {"company_id": "1001", "date": "2026-03-07", "no_wecom_push": True}
         assert execution.input_json["input"] == business

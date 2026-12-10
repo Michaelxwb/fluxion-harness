@@ -1,7 +1,7 @@
 ---
 {
   "description": "认证、会话、RBAC 与 CHAT",
-  "next_rule": 5
+  "next_rule": 6
 }
 ---
 
@@ -22,6 +22,8 @@
   - ❌ 把授权快照塞进凭证缓存（撤权将延迟到 TTL 到期）；用 `platform_user_id` 或身份字段做凭证键；凭证键缺平台段；把平台段放到租户 hash tag 之前；`touch` 越过 `expires_at`；Redis 失败时按「无缓存即可信」放行；外部断言凭证与 WebChat 会话键混用。
 
 - [RULE-004] 外部断言认证按固定五步链校验：验签（算法白名单）→ AES 因子加密期望值比对 → claim 策略（最大会话年龄等）→ 按平台配置的 identity_keys 提取身份字段并计算 identity_hash → 按 (tenant, platform_key, identity_hash) 查外部身份。验签通过但无身份记录时返回可空主体（allowed=false + reason），不得伪造 platform_user 身份继续处理。
+
+- [RULE-005] Console 的 `/internal/channel/*` 与其他 `/internal/*` 业务路由一样必须挂服务身份门控；`require_service_identity` 必须使用常量时间比较，缺失/空 token 与空 expected 一律拒绝。
 
 ## Conventions
 
@@ -70,3 +72,5 @@ Console 身份、会话与凭据管理（每条末附机器检查）：
 ## Applied Deltas
 
 - {"source":"2026-11-13/mssw-external-im-channel/mssw-external-im-channel.md#TASK-002#DELTA-002","op":"add","rule":"RULE-004","payload_sha256":"27b1ddee04ac42e8b809895234e6aa61de7787e1b4645116c5aff0a77d8ab23e","at":"2026-11-24T03:55:12.836Z"}
+
+- {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-002#DELTA-001","op":"add","rule":"RULE-005","payload_sha256":"71bb047230a029866919e77ae07f522e0822557aa73a91afb223fd663c017865","at":"2026-12-09T15:44:42.146Z"}

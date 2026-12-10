@@ -38,12 +38,39 @@ messages:
   finalization.technical.run_id:
     zh-CN: "- Run ID：{id}"
     en-US: "- Run ID: {id}"
+  finalization.platform_permission_denied:
+    zh-CN: "权限不足"
+    en-US: "permission denied"
+  finalization.platform_unknown_failure:
+    zh-CN: "平台未能完成此操作"
+    en-US: "The platform could not complete this operation."
   finalization.platform_code_message:
     zh-CN: "code={code}，{message}"
     en-US: "code={code}, {message}"
   finalization.platform_code_only:
     zh-CN: "code={code}"
     en-US: "code={code}"
+  workspace.quota_reason.workspace_size:
+    zh-CN: "工作区容量"
+    en-US: "workspace storage"
+  workspace.quota_reason.workspace_files:
+    zh-CN: "工作区文件数"
+    en-US: "workspace file count"
+  workspace.quota_reason.user_size:
+    zh-CN: "用户总容量"
+    en-US: "user total storage"
+  workspace.quota_reason.user_files:
+    zh-CN: "用户总文件数"
+    en-US: "user total file count"
+  workspace.quota_cleanup_command:
+    zh-CN: "清理工作区"
+    en-US: "clean up workspace"
+  workspace.quota_warning:
+    zh-CN: "工作区接近上限：{reason} 已用 {used}，上限 {limit}。回复“{command}”可清理文件。"
+    en-US: "Workspace is close to its limit: {reason} uses {used} of {limit}. Reply \"{command}\" to clean up."
+  workspace.quota_exceeded:
+    zh-CN: "工作区已超限：{reason} 已用 {used}，上限 {limit}。回复“{command}”可进入清理。"
+    en-US: "Workspace quota exceeded: {reason} uses {used} of {limit}. Reply \"{command}\" to clean up."
   finalization.blocked_label:
     zh-CN: "阻塞："
     en-US: "Blocked: "
@@ -276,6 +303,12 @@ messages:
   failure.COMMON_NOT_FOUND.next:
     zh-CN: "请确认目标后重试。"
     en-US: "Check the target, then retry."
+  failure.TASK_NOT_VISIBLE.title:
+    zh-CN: "当前用户的任务列表中没有这个任务。"
+    en-US: "This task is not in the current user's task list."
+  failure.TASK_NOT_VISIBLE.next:
+    zh-CN: "任务中心只显示当前用户的任务；如果是其他用户的任务执行 ID，可以直接按 ID 导出执行记录，不需要先查询。"
+    en-US: "The task center only shows the current user's tasks; if this is another user's task execution ID, export the execution record directly by ID instead of looking it up here."
   failure.COMMON_CONFLICT.title:
     zh-CN: "目标状态已经变化。"
     en-US: "The target state has changed."
@@ -348,12 +381,24 @@ messages:
   failure.EXECUTION_ENVIRONMENT.next:
     zh-CN: "请缩小任务范围或稍后重试。"
     en-US: "Narrow the task or retry later."
+  failure.WORKSPACE_QUOTA.title:
+    zh-CN: "工作区已超限：{reason} 已用 {used}，上限 {limit}。"
+    en-US: "Workspace quota exceeded: {reason} uses {used} of {limit}."
+  failure.WORKSPACE_QUOTA.next:
+    zh-CN: "回复“清理工作区”可进入清理。"
+    en-US: "Reply \"clean up workspace\" to clean up."
   failure.SKILL_EXECUTION_FAILED.title:
     zh-CN: "技能执行失败。"
     en-US: "The skill execution failed."
   failure.SKILL_EXECUTION_FAILED.next:
     zh-CN: "请根据返回的信息处理；若持续失败，请联系管理员查看运行记录。"
     en-US: "Use the returned information to resolve the issue; if it persists, ask an administrator to check the run record."
+  failure.SKILL_OUTPUT_CONTRACT_VIOLATION.title:
+    zh-CN: "技能未按约定报告失败原因。"
+    en-US: "The skill did not report its failure as required."
+  failure.SKILL_OUTPUT_CONTRACT_VIOLATION.next:
+    zh-CN: "请联系管理员检查该技能的失败输出；在此之前不要重复同一调用。"
+    en-US: "Ask an administrator to check the skill's failure output; do not repeat the same call until then."
   failure.TOOL.title:
     zh-CN: "工具执行失败。"
     en-US: "A tool failed."

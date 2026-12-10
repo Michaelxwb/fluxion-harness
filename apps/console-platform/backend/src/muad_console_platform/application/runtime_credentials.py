@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from typing import Any
 
@@ -72,12 +73,16 @@ async def _require_task_owner(
 
 
 def require_service_identity(token: str | None, expected: str | None) -> None:
-    """内部服务身份校验：缺失或不匹配即 FORBIDDEN。
+    """内部服务身份校验：缺失、空值或不匹配即 FORBIDDEN。
 
     期望值由调用方（`api/deps.service_token`）从装配根的启动设置取：请求路径不再逐次重建
     `SharedSettings()`（每次构造要读环境与 `.env`，单进程并发下直接变成吞吐上限）。
     """
-    if not expected or token != expected:
+    if (
+        not token
+        or not expected
+        or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+    ):
         raise AppError(ErrorCode.FORBIDDEN)
 
 

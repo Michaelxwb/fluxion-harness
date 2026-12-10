@@ -45,7 +45,9 @@ async def suspend_memory_confirmation(
 ) -> None:
     """Conversation/Run locks fence a single atomic complete-round waiting transition."""
     async with factory.begin() as session:
-        run, saved, now = await locked_confirmation_execution(session, identity)
+        run, saved, now, cancelled = await locked_confirmation_execution(session, identity)
+        if cancelled:
+            return
         await ensure_no_memory_confirmation(session, identity)
         proposal = await _validate_memory_proposal(session, run, request, now)
         saved = await _write_checkpoint(session, run, saved, progress, now)

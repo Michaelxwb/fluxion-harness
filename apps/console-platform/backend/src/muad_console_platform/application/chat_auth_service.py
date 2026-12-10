@@ -27,6 +27,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal, cast
 
 import sqlalchemy as sa
 from muad_api import AppError
@@ -53,6 +54,10 @@ PLATFORM_USER_STATUS_ACTIVE = "ACTIVE"
 AUTH_METHOD_USER_TOKEN: ChatAuthMethod = "USER_TOKEN"
 
 _logger = get_logger(__name__)
+
+
+def _supported_locale(value: str) -> Literal["en-US", "zh-CN"]:
+    return cast(Literal["en-US", "zh-CN"], value) if value in ("en-US", "zh-CN") else "zh-CN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +98,7 @@ class ChatSessionService:
             raise AppError(ErrorCode.CHAT_TOKEN_EXPIRED)
         if user.status != PLATFORM_USER_STATUS_ACTIVE:
             raise AppError(ErrorCode.CHAT_TOKEN_INVALID)
-        ttl = await self._session_ttl(presented.tenant_id)
+        ttl, default_locale = await self._session_ttl(presented.tenant_id)
         # 绝对期限取 min(交换 + session_ttl, 来源 Token 到期)：设置调大不能越过 Token，
         # 调小则让会话在设置窗口内结束；idle TTL 仍是设置值（滑动续期上限）。
         return await self._create_session(
@@ -102,6 +107,7 @@ class ChatSessionService:
             now=now,
             expires_at=min(now + ttl, live.expires_at),
             idle_ttl_sec=int(ttl.total_seconds()),
+            default_locale=default_locale,
         )
 
     async def resolve(self, session_token: SecretStr) -> WebchatSessionInfo:
@@ -132,6 +138,7 @@ class ChatSessionService:
             display_name=user.display_name,
             session_id=row.id,
             expires_at=row.expires_at,
+            default_locale=await self._default_locale(row.tenant_id),
         )
 
     async def logout(self, session_token: SecretStr) -> None:
@@ -153,6 +160,7 @@ class ChatSessionService:
         now: datetime,
         expires_at: datetime,
         idle_ttl_sec: int,
+        default_locale: Literal["en-US", "zh-CN"],
     ) -> ChatSessionGrant:
         """落库独立会话（只存摘要）并返回一次性原文；提交由调用方决定。"""
         session_token = generate_chat_token()
@@ -183,13 +191,16 @@ class ChatSessionService:
                 display_name=user.display_name,
                 session_id=row.id,
                 expires_at=expires_at,
+                default_locale=default_locale,
             ),
             session_token=SecretStr(session_token),
             idle_ttl_sec=idle_ttl_sec,
         )
 
-    async def _session_ttl(self, tenant_id: str) -> timedelta:
-        """交换期限：当前设置版本的 `webchat.session_ttl_hours`（缺省即 schema 默认 12 小时）。
+    async def _session_ttl(
+        self, tenant_id: str
+    ) -> tuple[timedelta, Literal["en-US", "zh-CN"]]:
+        """交换期限 + 默认语言：当前设置版本的 `webchat.session_ttl_hours` 与 `locale.default_locale`。
 
         设置源损坏显式失败（503），不静默回落默认值；读取发生在行锁之后是为了让凭据错误（401）
         优先于基础设施错误，且这是一次同库索引 SELECT，不引入网络往返。
@@ -198,7 +209,23 @@ class ChatSessionService:
             snapshot = await PlatformSettingsService(self._session).read_current(tenant_id)
         except PlatformSettingsError as exc:
             raise AppError(ErrorCode.PLATFORM_SETTINGS_UNAVAILABLE) from exc
-        return timedelta(hours=snapshot.settings.webchat.session_ttl_hours)
+        return (
+            timedelta(hours=snapshot.settings.webchat.session_ttl_hours),
+            _supported_locale(snapshot.settings.locale.default_locale),
+        )
+
+    async def _default_locale(self, tenant_id: str) -> Literal["en-US", "zh-CN"]:
+        """恢复路径只取默认语言；读取失败回落目录默认，不阻断会话恢复。"""
+        try:
+            snapshot = await PlatformSettingsService(self._session).read_current(tenant_id)
+        except Exception as exc:  # noqa: BLE001 - 语言读取失败不能阻断恢复
+            _logger.warning(
+                "chat_default_locale_unavailable tenant=%s error=%s",
+                tenant_id,
+                type(exc).__name__,
+            )
+            return "zh-CN"
+        return _supported_locale(snapshot.settings.locale.default_locale)
 
     async def _pg_now(self) -> datetime:
         """期限裁决基准：PG 服务端时间（同一事务内固定，跨实例不依赖机器墙钟）。"""
@@ -215,6 +242,7 @@ def _info(
     display_name: str,
     session_id: uuid.UUID,
     expires_at: datetime,
+    default_locale: Literal["en-US", "zh-CN"],
 ) -> WebchatSessionInfo:
     """公开会话信息投影：`auth_context_id` 即本会话标识，供 X-Chat-Context 防误用。"""
     return WebchatSessionInfo(
@@ -225,4 +253,5 @@ def _info(
         expires_at=expires_at,
         auth_context_id=session_id,
         auth_method=AUTH_METHOD_USER_TOKEN,
+        default_locale=default_locale,
     )

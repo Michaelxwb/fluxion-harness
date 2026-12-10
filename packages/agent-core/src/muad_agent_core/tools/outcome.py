@@ -21,6 +21,8 @@ from muad_logging.redaction import redact_text
 
 TOOL_FAILED_CODE = "TOOL_FAILED"
 SKILL_FAILED_CODE = "SKILL_EXECUTION_FAILED"
+#: 非零退出但 stderr 没有失败信封：技能违反输出协议，平台无法核对结果。
+SKILL_CONTRACT_VIOLATION = "SKILL_OUTPUT_CONTRACT_VIOLATION"
 #: 证据 preview 的默认上限：头尾各保留一段，尾部优先（失败原因通常在最后）。
 DEFAULT_EVIDENCE_PREVIEW_BYTES = 1024
 #: 属于"环境/平台"的失败前缀：这类失败再试也不会成功，Run 第一次即停。
@@ -393,6 +395,14 @@ def not_applicable_outcome(*, transport_status: str = "OK") -> ExecutionOutcome:
     )
 
 
+def unconfirmed_delivery_outcome() -> ExecutionOutcome:
+    """交付结果未知：产物已写出，但不能声称已送达。"""
+    return ExecutionOutcome(
+        business_status=BusinessStatus.NOT_APPLICABLE,
+        control=FailureControl(sent=True, outcome_known=False),
+    )
+
+
 def shell_outcome(
     *,
     stdout: str = "",
@@ -531,11 +541,29 @@ def skill_result_outcome(
         # A verified review report is a complete business result even though the
         # checker exits 1 to signal findings; it is not an unverified write.
         retryable = envelope_retryable is True
+        # 宿主确认沙箱命令未启动：没有进入执行阶段，安全重试不依赖脚本失败信封。
+        not_started = execution_started is False
+        if not_started:
+            retryable = True
         partial = output_truncated or status == "TIMED_OUT"
         known = (
             execution_started is False
             or review is not None
             or (not partial and code is not None)
+        )
+        retry_disposition = (
+            RetryDisposition.ALLOW
+            if not_started or (known and retryable)
+            else RetryDisposition.BLOCK
+        )
+        # 非零退出却没有失败信封：技能违反了输出协议，平台无法核对结果。
+        # 截断/超时已有专门边界，不再套用契约违规语义。
+        missing_envelope = (
+            result_error_code is None
+            and code is None
+            and not partial
+            and review is None
+            and execution_started is not False
         )
         return ExecutionOutcome(
             business_status=(
@@ -543,19 +571,26 @@ def skill_result_outcome(
             ),
             execution_status=execution_status,
             failure_layer=FailureLayer.TOOL if result_error_code else FailureLayer.CONTENT,
-            error_code=result_error_code or code or SKILL_FAILED_CODE,
+            error_code=(
+                result_error_code
+                or code
+                or (SKILL_CONTRACT_VIOLATION if missing_envelope else SKILL_FAILED_CODE)
+            ),
             error_message=(
                 "Skill did not produce a verifiable result."
-                if result_error_code else message or stderr.strip()[:500]
+                if result_error_code
+                else (
+                    "Skill exited non-zero without a failure envelope "
+                    "(code/message/retryable) as the last stderr line; "
+                    "the result cannot be verified."
+                    if missing_envelope
+                    else message or stderr.strip()[:500]
+                )
             ),
             exit_code=exit_code,
             retryable=retryable,
             control=FailureControl(
-                retry_disposition=(
-                    RetryDisposition.BLOCK
-                    if not known
-                    else (RetryDisposition.ALLOW if retryable else RetryDisposition.BLOCK)
-                ),
+                retry_disposition=retry_disposition,
                 outcome_known=known,
                 evidence_status=(
                     EvidenceStatus.PARTIAL if partial

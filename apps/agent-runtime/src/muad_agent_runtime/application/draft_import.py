@@ -20,13 +20,14 @@ import io
 import uuid
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import sqlalchemy as sa
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts import is_archive_media_type
+from muad_skill_sdk.skill_package import SKILL_FILE_NAME, wrapped_package_root
 
 from ..infrastructure.models.runtime import Artifact, Conversation, RunRecord
 from ..infrastructure.workspace_store import SessionFactoryProvider
@@ -73,7 +74,8 @@ def extract_package_members(data: bytes) -> tuple[PackageMember, ...]:
     except zipfile.BadZipFile as exc:
         raise PackageImportError(PACKAGE_EXTRACT_FAILED, "压缩包无法解析（可能已损坏）") from exc
     with archive:
-        infos = [info for info in archive.infolist() if not info.is_dir()]
+        entries = archive.infolist()
+        infos = [info for info in entries if not info.is_dir()]
         if len(infos) > MAX_ARCHIVE_MEMBERS:
             raise PackageImportError(
                 PACKAGE_TOO_LARGE,
@@ -91,7 +93,28 @@ def extract_package_members(data: bytes) -> tuple[PackageMember, ...]:
             seen.add(path)
             raw, total = _read_member(archive, info, total)
             members.append(PackageMember(path=path, data=raw))
-    return tuple(members)
+    if SKILL_FILE_NAME in seen:
+        return tuple(members)
+    directories = {path.split("/", 1)[0] for path in seen if "/" in path}
+    directories.update(
+        directory.parts[0]
+        for info in entries
+        if info.is_dir() and (directory := PurePosixPath(info.filename)).parts
+    )
+    return _normalize_package_root(members, wrapped_package_root(directories, seen.__contains__))
+
+
+def _normalize_package_root(
+    members: list[PackageMember], wrapper: str | None
+) -> tuple[PackageMember, ...]:
+    if wrapper is None:
+        return tuple(members)
+    prefix = f"{wrapper}/"
+    return tuple(
+        PackageMember(path=member.path[len(prefix):], data=member.data)
+        for member in members
+        if member.path.startswith(prefix)
+    )
 
 
 def _member_path(info: zipfile.ZipInfo) -> str:

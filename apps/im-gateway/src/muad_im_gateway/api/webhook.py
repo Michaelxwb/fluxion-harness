@@ -36,10 +36,17 @@ async def receive_event(
 ) -> ApiResponse[Any]:
     """接收一条 webhook 事件：验签通过才持久化，2xx 只表示"已入队"。"""
     adapter = _webhook_adapter(registry, channel)
-    raw = await request.body()
-    if len(raw) > MAX_EVENT_BODY_BYTES:
-        logger.warning("webhook_body_too_large channel=%s bytes=%s", channel, len(raw))
+    declared_length = request.headers.get("content-length")
+    if declared_length and declared_length.isdigit() and int(declared_length) > MAX_EVENT_BODY_BYTES:
+        logger.warning("webhook_body_too_large channel=%s bytes=%s", channel, declared_length)
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_EVENT_BODY_BYTES:
+            logger.warning("webhook_body_too_large channel=%s bytes>%s", channel, MAX_EVENT_BODY_BYTES)
+            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+        body.extend(chunk)
+    raw = bytes(body)
     try:
         adapter.verify(raw_body=raw, headers=request.headers)
     except WebhookAuthError as exc:

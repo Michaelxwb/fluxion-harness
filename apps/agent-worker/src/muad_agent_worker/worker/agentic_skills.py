@@ -61,6 +61,15 @@ from muad_logging import get_logger
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.shared_redis import MeteringUnavailable, SharedLimitExceeded
 from muad_platform_sdk.skill_access import SkillPlatformContext
+from muad_skill_sdk.skill_package import SkillPackage, SkillPackageError
+from muad_skill_sdk.skill_resources import (
+    MAX_INLINE_SKILL_BYTES,
+    RESOURCE_PAGE_LINES,
+    ResourceNotTextError,
+    line_page,
+    resolve_resource,
+    resource_index,
+)
 from sqlalchemy import false, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -238,38 +247,68 @@ class AgenticSkillTools:
         skill = next((item for item in self._skills.values() if item.key == skill_key), None)
         if skill is None:
             raise TaskExecutionError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
-        root = await self._ready(skill)
-        instructions = str(
-            await asyncio.to_thread(
-                (Path(root) / "SKILL.md").read_text,
-                encoding="utf-8",
-                errors="replace",
-            )
-        )
-        return json.dumps(
-            {"manifest": {"key": skill.key, "name": skill.frontmatter.get("name", skill.key)},
-             "instructions": instructions},
-            ensure_ascii=False,
-        )
+        root = Path(await self._ready(skill))
+        try:
+            package = await asyncio.to_thread(SkillPackage.load, root)
+        except SkillPackageError as exc:
+            raise TaskExecutionError("SKILL_PACKAGE_INVALID", exc.message) from exc
+        resources, index_truncated = await asyncio.to_thread(resource_index, root)
+        raw = package.instructions.encode("utf-8")
+        data: dict[str, object] = {
+            "manifest": {"key": skill.key, "name": skill.frontmatter.get("name", skill.key)},
+            "instructions": raw[:MAX_INLINE_SKILL_BYTES].decode("utf-8", errors="ignore"),
+            "resources": resources,
+        }
+        if len(raw) > MAX_INLINE_SKILL_BYTES or package.instructions_truncated:
+            data["instructions_ref"] = {"skill_key": skill_key, "path": "SKILL.md"}
+            data["instructions_truncated"] = True
+        if index_truncated:
+            data["resource_index_truncated"] = True
+        return json.dumps(data, ensure_ascii=False)
 
-    async def read_skill_resource(self, skill_key: str, relative: str) -> str:
+    async def read_skill_resource(
+        self,
+        skill_key: str,
+        relative: str,
+        *,
+        offset_line: int = 0,
+        limit_lines: int = RESOURCE_PAGE_LINES,
+    ) -> str:
         skill = next((item for item in self._skills.values() if item.key == skill_key), None)
         if skill is None:
             raise TaskExecutionError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
         root = Path(await self._ready(skill)).resolve()
-        target = (root / relative).resolve()
-        if root not in target.parents and target != root:
-            raise TaskExecutionError("SKILL_RESOURCE_NOT_FOUND", f"resource is not readable: {relative}")
         try:
-            return str(
-                await asyncio.to_thread(
-                    target.read_text, encoding="utf-8", errors="replace"
-                )
+            target = resolve_resource(root, relative)
+        except ValueError as exc:
+            raise TaskExecutionError(
+                "SKILL_RESOURCE_NOT_FOUND", f"resource is not readable: {relative}"
+            ) from exc
+        try:
+            content, next_line, truncated, total_lines = await asyncio.to_thread(
+                line_page,
+                target,
+                offset_line=offset_line,
+                limit_lines=limit_lines,
             )
+        except ResourceNotTextError as exc:
+            raise TaskExecutionError(
+                "SKILL_RESOURCE_NOT_TEXT", f"resource is not UTF-8 text: {relative}"
+            ) from exc
         except OSError as exc:
             raise TaskExecutionError(
                 "SKILL_RESOURCE_NOT_FOUND", f"resource is not readable: {relative}"
             ) from exc
+        return json.dumps(
+            {
+                "path": relative,
+                "content": content,
+                "next_offset_line": next_line,
+                "truncated": truncated,
+                "total_lines": total_lines,
+            },
+            ensure_ascii=False,
+        )
 
     async def search_skills(self, query: str) -> str:
         term = query.casefold().strip()
@@ -574,24 +613,42 @@ def _child_task_snapshot(
 
 
 def _result_text(result: SkillExecutionResult) -> str | ToolResult:
+    outcome = skill_result_outcome(
+        status=result.status.value,
+        exit_code=result.exit_code,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        result=result.result,
+        execution_status=result.execution_status,
+        business_conclusion=result.business_conclusion,
+        result_error_code=result.result_error_code,
+        output_truncated=result.output_truncated,
+        execution_started=result.execution_started,
+    )
+    if result.status is not SkillExecutionStatus.SUCCEEDED:
+        # 失败结果交给模型决定是否重试；不要在这里抛 TaskExecutionError，否则模型看不到。
+        payload: dict[str, Any] = {
+            "status": result.status.value,
+            **skill_result_facts(result),
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "result": result.result,
+            "output_notice": result.output_notice,
+        }
+        if outcome.error_code:
+            payload["error"] = {
+                "code": outcome.error_code,
+                "message": outcome.error_message,
+                "retryable": outcome.retryable,
+            }
+        return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
     if result.execution_status is not None:
         return ToolResult(
-            json.dumps({
-                **skill_result_facts(result), "status": result.status.value,
-                "result": result.result,
-            }, ensure_ascii=False),
-            outcome=skill_result_outcome(
-                status=result.status.value, exit_code=result.exit_code, stdout=result.stdout,
-                stderr=result.stderr, result=result.result,
-                execution_status=result.execution_status,
-                business_conclusion=result.business_conclusion, result_error_code=result.result_error_code,
-                output_truncated=result.output_truncated,
-                execution_started=result.execution_started,
+            json.dumps(
+                {**skill_result_facts(result), "status": result.status.value, "result": result.result},
+                ensure_ascii=False,
             ),
-        )
-    if result.status is not SkillExecutionStatus.SUCCEEDED:
-        raise TaskExecutionError(
-            "SKILL_EXECUTION_FAILED", result.stderr or f"skill finished with {result.status.value}"
+            outcome=outcome,
         )
     if result.result is not None:
         return json.dumps(dict(result.result), ensure_ascii=False)

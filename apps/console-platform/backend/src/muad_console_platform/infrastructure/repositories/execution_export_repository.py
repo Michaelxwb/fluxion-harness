@@ -15,11 +15,15 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from muad_logging import get_logger
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...application.execution_export_settings import ExecutionExportSettings
+from ...metrics import EXECUTION_EXPORT_COUNT_FALLBACK_METRIC, FAILED_STATUS, record_outcome
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,7 +48,16 @@ class ExecutionExportBundle:
 
 _RUN_SQL = text(
     """
-    SELECT to_jsonb(r) AS record
+    SELECT to_jsonb(r) || jsonb_build_object(
+               'agent_name', (SELECT COALESCE(a.name, a.key)
+                                FROM control.agent_definition a
+                               WHERE a.id = r.agent_id AND a.tenant_id = r.tenant_id
+                                 AND a.is_deleted = false),
+               'actor_name', (SELECT COALESCE(u.display_name, u.user_code)
+                                FROM control.platform_user u
+                               WHERE u.id = r.user_id AND u.tenant_id = r.tenant_id
+                                 AND u.is_deleted = false)
+           ) AS record
       FROM runtime.run_record r
      WHERE r.tenant_id = :tenant_id
        AND r.id = :run_id
@@ -54,7 +67,16 @@ _RUN_SQL = text(
 
 _TASK_SQL = text(
     """
-    SELECT to_jsonb(t) AS record
+    SELECT to_jsonb(t) || jsonb_build_object(
+               'agent_name', (SELECT COALESCE(a.name, a.key)
+                                FROM control.agent_definition a
+                               WHERE a.id = t.agent_id AND a.tenant_id = t.tenant_id
+                                 AND a.is_deleted = false),
+               'actor_name', (SELECT COALESCE(u.display_name, u.user_code)
+                                FROM control.platform_user u
+                               WHERE u.id = t.actor_user_id AND u.tenant_id = t.tenant_id
+                                 AND u.is_deleted = false)
+           ) AS record
       FROM task.task_execution t
      WHERE t.tenant_id = :tenant_id
        AND t.id = :task_id
@@ -189,9 +211,50 @@ _TASK_CHILD_SQL = """
      LIMIT :row_limit
 """
 
+_TASK_EVENT_COUNT_SQL = """
+    SELECT count(*) AS total FROM task.task_event e
+     WHERE e.tenant_id = :tenant_id AND e.entity_type = 'EXECUTION'
+       AND e.entity_id = ANY(CAST(:task_ids AS uuid[])) AND e.is_deleted = false
+"""
+
+_TASK_TREE_COUNT_SQL = """
+    WITH RECURSIVE related(id) AS (
+        SELECT t.id
+          FROM task.task_execution t
+         WHERE t.tenant_id = :tenant_id
+           AND t.is_deleted = false
+           AND (t.source_run_id = :run_id OR t.id = ANY(CAST(:operation_task_ids AS uuid[])))
+        UNION
+        SELECT t.id
+          FROM task.task_execution t
+          JOIN related p ON t.parent_id = p.id
+         WHERE t.tenant_id = :tenant_id
+           AND t.is_deleted = false
+    )
+    SELECT count(*) AS total FROM related
+"""
+
+_TASK_CHILD_COUNT_SQL = """
+    WITH RECURSIVE related(id) AS (
+        SELECT t.id FROM task.task_execution t
+         WHERE t.tenant_id = :tenant_id AND t.id = :task_id AND t.is_deleted = false
+        UNION
+        SELECT t.id FROM task.task_execution t
+          JOIN related p ON t.parent_id = p.id
+         WHERE t.tenant_id = :tenant_id AND t.is_deleted = false
+    )
+    SELECT count(*) AS total FROM related
+"""
+
 _TASK_SOURCE_RUN_SQL = """
     SELECT to_jsonb(r) AS record FROM runtime.run_record r
      WHERE r.tenant_id = :tenant_id AND r.id = :run_id AND r.is_deleted = false
+"""
+
+_RUN_EVENT_COUNT_SQL = """
+    SELECT count(*) AS total FROM runtime.canonical_event e
+     WHERE e.tenant_id = :tenant_id AND e.run_id = :run_id AND e.is_deleted = false
+       AND e.event_type <> 'ASSISTANT_DELTA'
 """
 
 _TASK_SOURCE_EVENT_SQL = """
@@ -250,6 +313,19 @@ def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _record_truncation(
+    result: dict[str, int | bool], name: str, limit: int, total: int | None, observed: int
+) -> None:
+    result["truncated"] = True
+    limit_name = "task_events" if name == "task_child_events" else name
+    result[f"max_{limit_name}"] = limit
+    if total is None:
+        result[f"omitted_{name}_lower_bound"] = observed - limit
+    else:
+        result[f"omitted_{name}"] = total - limit
+        result[f"total_{name}"] = total
+
+
 class ExecutionExportRepository:
     def __init__(self, session: AsyncSession, settings: ExecutionExportSettings | None = None) -> None:
         self._session = session
@@ -290,9 +366,31 @@ class ExecutionExportRepository:
             rows=tuple(dict(row["record"]) for row in rows),
         )
 
+    async def _count(self, sql: str, params: dict[str, Any], *, section: str) -> int | None:
+        try:
+            async with self._session.begin_nested():
+                value = (await self._session.execute(text(sql), params)).scalar_one()
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "execution_export_count_failed section=%s error=%s",
+                section,
+                type(exc).__name__,
+            )
+            record_outcome(
+                EXECUTION_EXPORT_COUNT_FALLBACK_METRIC,
+                FAILED_STATUS,
+                {"section": section},
+            )
+            return None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     async def _snapshot(self) -> dict[str, str]:
         row = (await self._session.execute(_SNAPSHOT_SQL)).mappings().one()
         return {key: str(row[key]) for key in row}
+
+    async def release(self) -> None:
+        """Release the read connection before CPU-heavy rendering."""
+        await self._session.close()
 
     async def run_bundle(self, tenant_id: str, run_id: uuid.UUID) -> ExecutionExportBundle | None:
         await self._begin_snapshot()
@@ -325,10 +423,9 @@ class ExecutionExportRepository:
             sections["runtime.canonical_event"] = ExportSection(
                 status="ok", rows=events.rows[: self._settings.max_events]
             )
-            truncation.update(
-                truncated=True,
-                omitted_events=len(events.rows) - self._settings.max_events,
-                max_events=self._settings.max_events,
+            total_events = await self._count(_RUN_EVENT_COUNT_SQL, params, section="canonical_event")
+            _record_truncation(
+                truncation, "events", self._settings.max_events, total_events, len(events.rows)
             )
 
         operations = sections.get("runtime.tool_operation")
@@ -347,12 +444,19 @@ class ExecutionExportRepository:
             row_limit=self._settings.max_task_children + 1,
         )
         if tasks.status == "ok" and len(tasks.rows) > self._settings.max_task_children:
-            tasks = ExportSection(status="ok", rows=tasks.rows[: self._settings.max_task_children])
-            truncation.update(
-                truncated=True,
-                omitted_task_children=len(tasks.rows) - self._settings.max_task_children,
-                max_task_children=self._settings.max_task_children,
+            total_children = await self._count(
+                _TASK_TREE_COUNT_SQL,
+                {
+                    "tenant_id": tenant_id,
+                    "run_id": run_id,
+                    "operation_task_ids": operation_task_ids,
+                },
+                section="task_children",
             )
+            _record_truncation(
+                truncation, "task_children", self._settings.max_task_children, total_children, len(tasks.rows)
+            )
+            tasks = ExportSection(status="ok", rows=tasks.rows[: self._settings.max_task_children])
         sections["task.task_execution"] = tasks
         if tasks.status != "ok":
             warnings.append(
@@ -371,12 +475,16 @@ class ExecutionExportRepository:
             row_limit=self._settings.max_task_events + 1,
         )
         if task_events.status == "ok" and len(task_events.rows) > self._settings.max_task_events:
-            task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
-            truncation.update(
-                truncated=True,
-                omitted_task_events=len(task_events.rows) - self._settings.max_task_events,
-                max_task_events=self._settings.max_task_events,
+            total_task_events = await self._count(
+                _TASK_EVENT_COUNT_SQL,
+                {"tenant_id": tenant_id, "task_ids": task_ids},
+                section="task_events",
             )
+            _record_truncation(
+                truncation, "task_events", self._settings.max_task_events,
+                total_task_events, len(task_events.rows),
+            )
+            task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
         sections["task.task_event"] = task_events
         if task_events.status != "ok":
             warnings.append(
@@ -462,10 +570,16 @@ class ExecutionExportRepository:
             row_limit=self._settings.max_task_events + 1,
         )
         if task_events.status == "ok" and len(task_events.rows) > self._settings.max_task_events:
-            task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
-            truncation.update(
-                truncated=True, omitted_task_events=len(task_events.rows) - self._settings.max_task_events
+            total_task_events = await self._count(
+                _TASK_EVENT_COUNT_SQL,
+                {"tenant_id": tenant_id, "task_ids": [task_id]},
+                section="task_events",
             )
+            _record_truncation(
+                truncation, "task_events", self._settings.max_task_events,
+                total_task_events, len(task_events.rows),
+            )
+            task_events = ExportSection(status="ok", rows=task_events.rows[: self._settings.max_task_events])
         sections["task.task_event"] = task_events
 
         children = await self._read(
@@ -475,13 +589,22 @@ class ExecutionExportRepository:
             row_limit=self._settings.max_task_children + 1,
         )
         if children.status == "ok" and len(children.rows) > self._settings.max_task_children:
-            children = ExportSection(status="ok", rows=children.rows[: self._settings.max_task_children])
-            truncation.update(
-                truncated=True, omitted_task_children=len(children.rows) - self._settings.max_task_children
+            total_children = await self._count(
+                _TASK_CHILD_COUNT_SQL,
+                {**params, "task_id": task_id},
+                section="task_children",
             )
+            _record_truncation(
+                truncation, "task_children", self._settings.max_task_children,
+                total_children, len(children.rows),
+            )
+            children = ExportSection(status="ok", rows=children.rows[: self._settings.max_task_children])
         sections["task.task_execution"] = children
 
         child_ids = _ids(children.rows, "id") if children.status == "ok" else []
+        # The recursive task query always includes the root; its events are already
+        # collected in task.task_event. Only child events belong in the child section.
+        child_ids = [child_id for child_id in child_ids if child_id != task_id]
         child_events = await self._read(
             "task.task_event.children",
             _TASK_EVENT_SQL,
@@ -489,11 +612,17 @@ class ExecutionExportRepository:
             row_limit=self._settings.max_task_events + 1,
         )
         if child_events.status == "ok" and len(child_events.rows) > self._settings.max_task_events:
+            total_task_events = await self._count(
+                _TASK_EVENT_COUNT_SQL,
+                {"tenant_id": tenant_id, "task_ids": child_ids},
+                section="task_events",
+            )
+            _record_truncation(
+                truncation, "task_child_events", self._settings.max_task_events,
+                total_task_events, len(child_events.rows),
+            )
             child_events = ExportSection(
                 status="ok", rows=child_events.rows[: self._settings.max_task_events]
-            )
-            truncation.update(
-                truncated=True, omitted_task_events=len(child_events.rows) - self._settings.max_task_events
             )
         sections["task.task_event.children"] = child_events
 

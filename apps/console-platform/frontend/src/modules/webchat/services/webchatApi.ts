@@ -284,7 +284,11 @@ export async function submitMessage(
       `${WEBCHAT_BASE}/entries/${requireText(entryId, 'ENTRY_REQUIRED')}/messages`,
       submitBody(input),
       {
-        headers: { 'Idempotency-Key': requireText(options.idempotencyKey, 'IDEMPOTENCY_KEY_REQUIRED') },
+        errorTip: 'never',
+        headers: {
+          ...(options.replyLocale ? { 'X-Locale': options.replyLocale } : {}),
+          'Idempotency-Key': requireText(options.idempotencyKey, 'IDEMPOTENCY_KEY_REQUIRED')
+        },
         signal: options.signal
       }
     )
@@ -338,7 +342,7 @@ export async function uploadAttachment(
     await api.post<ApiResponse<WebchatUpload>>(
       `${WEBCHAT_BASE}/entries/${requireText(entryId, 'ENTRY_REQUIRED')}/attachments`,
       form,
-      { signal: options.signal }
+      { signal: options.signal, errorTip: 'never', headers: options.replyLocale ? { 'X-Locale': options.replyLocale } : {} }
     )
   );
 }

@@ -20,6 +20,7 @@ async def test_login_returns_account_and_sets_cookies(
         "username": auth.admin_username,
         "display_name": "Admin",
         "role": "ADMIN",
+        "default_locale": "zh-CN",
     }
     cookie_headers = response.headers.get_list("set-cookie")
     session_header = next(item for item in cookie_headers if item.startswith(f"{SESSION_COOKIE}="))

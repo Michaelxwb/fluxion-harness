@@ -29,6 +29,7 @@ DEPENDENCIES = (
     "PyYAML>=6,<7",
     "httpx>=0.28,<1",
     "sqlalchemy[asyncio]>=2.0,<3",
+    "jsonschema>=4,<5",
 )
 RUN_TIMEOUT_SEC = 300
 BUILD_TIMEOUT_SEC = 900

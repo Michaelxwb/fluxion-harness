@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from muad_agent_core.sandbox import (
+    SandboxLimits,
     SandboxPolicy,
     SandboxResult,
     SandboxSpec,
@@ -188,6 +189,7 @@ def build_runner(
     max_total_bytes: int = 100 * 1024 * 1024,
     max_files: int = 2000,
     output_limit_bytes: int = 64 * 1024,
+    sandbox_limits: SandboxLimits | None = None,
     temp_root: str | None = None,
     workspaces: DraftShellWorkspaceStore | None = None,
 ) -> DraftShellRunner:
@@ -200,6 +202,7 @@ def build_runner(
         max_total_bytes=max_total_bytes,
         max_files=max_files,
         output_limit_bytes=output_limit_bytes,
+        sandbox_limits=sandbox_limits or SandboxLimits(),
         temp_root=temp_root,
     )
 

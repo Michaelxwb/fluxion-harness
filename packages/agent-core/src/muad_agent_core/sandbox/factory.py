@@ -11,7 +11,7 @@ from muad_logging import get_logger
 
 from .bwrap import MIN_BWRAP_VERSION, BwrapRunner, probe_bwrap
 from .runner import DevUnsafeRunner, DisabledRunner, SandboxEvent, SandboxRunner
-from .spec import SandboxUnavailable
+from .spec import SANDBOX_TMPFS_BYTES, SandboxLimits, SandboxUnavailable
 
 logger = get_logger("muad_agent_core.sandbox")
 
@@ -118,6 +118,13 @@ def build_sandbox_runner(
     return BwrapRunner(probe, observer=observer)
 
 
+def sandbox_limits_from_settings(settings: object) -> SandboxLimits:
+    """共享沙箱限制：临时空间与进程上限来自部署配置，其余沿用安全默认。"""
+    tmpfs_bytes = int(getattr(settings, "sandbox_tmpfs_bytes", SANDBOX_TMPFS_BYTES))
+    max_processes = int(getattr(settings, "sandbox_max_processes", 4096))
+    return SandboxLimits(tmpfs_bytes=tmpfs_bytes, max_processes=max_processes)
+
+
 def build_sandbox_runner_from_settings(
     settings: object,
     *,
@@ -140,4 +147,5 @@ __all__ = [
     "SandboxObserver",
     "build_sandbox_runner",
     "build_sandbox_runner_from_settings",
+    "sandbox_limits_from_settings",
 ]

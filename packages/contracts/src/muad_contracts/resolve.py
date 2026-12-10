@@ -11,6 +11,8 @@ from .scheduling import ToolAllowlistEntry, ToolSource
 from .skill_results import frozen_skill_result_contract
 from .tasks import ContractModel
 
+EXECUTION_EXPORT_SKILL_KEY = "execution-export"
+
 
 class ResolveDefinitionRequest(ContractModel):
     agent_id: UUID

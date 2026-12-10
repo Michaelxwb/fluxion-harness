@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from tests.acceptance.im_gateway.environment import (
     BOT_ID,
     CHAT_ID,
+    INTERNAL_TOKEN,
     GatewayStack,
     count_tenant_rows,
     purge_tenant,
@@ -188,7 +189,7 @@ async def test_s02_bind_client_path_persists_identity_without_grant(
 ) -> None:
     """S-02（迁移自 tests/e2e 的 ConsoleClient→Console→PG 口径）：有效码绑定成功、身份持久、不授予权限。"""
     external_user_id = f"s02-ext-{uuid.uuid4().hex[:8]}"
-    client = ConsoleClient(gateway_stack.console_url)
+    client = ConsoleClient(gateway_stack.console_url, service_token=INTERNAL_TOKEN)
     try:
         response = await client.bind(
             ChannelBindRequest(
@@ -236,7 +237,10 @@ async def test_e02_invalid_expired_used_codes_have_no_side_effects(
                     "external_user_id": external_user_id,
                     "bind_code": code,
                 },
-                headers={"X-Tenant-Id": gateway_stack.tenant_id},
+                headers={
+                    "X-Tenant-Id": gateway_stack.tenant_id,
+                    "X-Internal-Service": INTERNAL_TOKEN,
+                },
             )
             assert response.status_code >= 400, response.text
             body = response.json()

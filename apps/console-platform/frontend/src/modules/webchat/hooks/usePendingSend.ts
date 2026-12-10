@@ -25,6 +25,7 @@
 
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
+import { Tips } from '../../../components/common/Tips';
 import { newRequestId } from '../../../api/client';
 
 import { ClientConfigError, acceptedExtensions } from '../clientConfig';
@@ -73,6 +74,7 @@ export interface PendingSendAttempt {
 
 /** 输入区快照：组件只消费这一份事实（当前会话的输入、尝试、阶段与稳定码）。 */
 export interface PendingSendSnapshot {
+  errorMessage: string | null;
   conversationId: string | null;
   phase: PendingSendPhase;
   /** 当前会话可见的尝试；其它会话的尝试被隔离（不跨会话展示/改投）。 */
@@ -143,6 +145,8 @@ export interface PendingSendIdentityPort {
 }
 
 export interface PendingSendDeps {
+  translateError(key: string): string;
+  replyLocale?: WebchatRequestOptions['replyLocale'];
   entryId: string;
   client: PendingSendClientPort;
   limits: PendingSendLimitsPort;
@@ -196,6 +200,7 @@ interface DispatchState {
 }
 
 interface PendingSendRuntime {
+  errorMessage: string | null;
   deps: PendingSendDeps;
   input: InputScope;
   attempt: PendingSendAttempt | null;
@@ -256,6 +261,7 @@ export function isUnknownSendOutcome(error: unknown, aborted: boolean): boolean 
 }
 
 const PENDING_SEND_ERROR_KEYS: Record<string, string> = {
+  COMMON_VALIDATION_ERROR: 'chat.composer.error.validation',
   SEND_ENTRY_REQUIRED: 'chat.composer.error.entryRequired',
   SEND_CONVERSATION_REQUIRED: 'chat.composer.error.conversationRequired',
   SEND_EMPTY: 'chat.composer.error.empty',
@@ -305,6 +311,14 @@ function isRejectedMessage(error: unknown, aborted: boolean): boolean {
 }
 
 /** 稳定错误码：本地显式错误原样上抛，其余（服务端/传输）交给模块 service 收敛。 */
+function responseMessage(error: unknown, locale: WebchatRequestOptions['replyLocale']): string | null {
+  const response = (error as { response?: { headers?: Record<string, unknown>; data?: { msg?: unknown } } } | null)?.response;
+  if (!locale || response?.headers?.['content-language'] !== locale) return null;
+  // This stable validation code can arrive with an already translated upstream message.
+  if (webchatErrorCode(error) === 'COMMON_VALIDATION_ERROR') return null;
+  return typeof response.data?.msg === 'string' ? response.data.msg : null;
+}
+
 function stableErrorCode(error: unknown): string {
   if (error instanceof ClientConfigError) return error.code;
   return webchatErrorCode(error);
@@ -317,6 +331,7 @@ function createRuntime(deps: PendingSendDeps): PendingSendRuntime {
     attempt: null,
     phase: 'IDLE',
     errorCode: null,
+    errorMessage: null,
     inputErrorCode: null,
     outcomeUnknown: false,
     expiredUploadIds: [],
@@ -429,6 +444,7 @@ function currentSnapshot(runtime: PendingSendRuntime): PendingSendSnapshot {
     // 在消费者手里悄悄变化（快照是值，不是活视图）。
     attachments: [...(attempt === null ? scope?.attachments ?? [] : attempt.attachments)],
     inputFrozen: attempt !== null && inputFrozen(runtime, attempt),
+    errorMessage: visible ? runtime.errorMessage : null,
     inputErrorCode: runtime.inputErrorCode,
     errorCode: visible ? runtime.errorCode : null,
     outcomeUnknown: visible ? runtime.outcomeUnknown : false,
@@ -483,6 +499,7 @@ function addFiles(runtime: PendingSendRuntime, files: readonly File[]): void {
     target.attachments.push(createAttachment(localId, file));
     runtime.blobs.set(localId, file);
   }
+  runtime.errorMessage = null;
   runtime.inputErrorCode = rejected;
   emit(runtime);
 }
@@ -614,6 +631,7 @@ async function uploadAttachment(
   emit(runtime);
   try {
     const uploaded = await runtime.deps.client.upload(runtime.deps.entryId, blob, {
+      replyLocale: runtime.deps.replyLocale,
       signal: state.controller.signal
     });
     applyUpload(attachment, uploaded);
@@ -624,6 +642,7 @@ async function uploadAttachment(
     attachment.status = 'FAILED';
     attachment.uploadId = null;
     attachment.expiresAt = null;
+    runtime.errorMessage = responseMessage(error, runtime.deps.replyLocale);
     attachment.errorCode = code;
     emit(runtime);
     return code === 'UNKNOWN' ? 'SEND_ATTACHMENT_UPLOAD_FAILED' : code;
@@ -656,6 +675,7 @@ function applyAccepted(
   runtime.attempt = null;
   runtime.phase = 'IDLE';
   runtime.errorCode = null;
+  runtime.errorMessage = null;
   runtime.outcomeUnknown = false;
   runtime.inputErrorCode = null;
   runtime.expiredUploadIds = [];
@@ -675,6 +695,7 @@ function applySubmitFailure(
   const aborted = state.controller.signal.aborted;
   runtime.attempt = attempt;
   runtime.phase = 'FAILED';
+  runtime.errorMessage = responseMessage(error, runtime.deps.replyLocale);
   runtime.errorCode = dispatchFailureCode(error, state);
   runtime.outcomeUnknown = isUnknownSendOutcome(error, aborted);
   refreshExpiry(runtime, attempt.attachments);
@@ -699,6 +720,7 @@ async function submitAttempt(
     upload_ids: [...attempt.uploadIds]
   };
   const write: WebchatWriteOptions = {
+    replyLocale: runtime.deps.replyLocale,
     idempotencyKey: attempt.messageId,
     signal: state.controller.signal
   };
@@ -708,8 +730,11 @@ async function submitAttempt(
   } catch (error) {
     if (runtime.epoch === epoch) {
       if (isRejectedMessage(error, state.controller.signal.aborted)) {
-        // 退回可编辑输入：服务端文案已由全局错误提示呈现，不伪造一次可重试的失败。
+        // 退回可编辑输入，在当前输入区展示原因；用户修改后可按新消息发送。
         discard(runtime);
+        runtime.inputErrorCode = stableErrorCode(error);
+        runtime.errorMessage = responseMessage(error, runtime.deps.replyLocale);
+        emit(runtime);
       } else {
         applySubmitFailure(runtime, attempt, error, state);
       }
@@ -729,6 +754,7 @@ async function runAttempt(
   try {
     runtime.phase = 'STAGING';
     runtime.errorCode = null;
+    runtime.errorMessage = null;
     runtime.outcomeUnknown = false;
     emit(runtime);
     const failed = await stageAttachments(runtime, pending, state);
@@ -737,6 +763,10 @@ async function runAttempt(
     if (failed !== null) {
       runtime.phase = 'FAILED';
       runtime.errorCode = failed;
+      if (!state.controller.signal.aborted) {
+        const message = runtime.errorMessage ?? runtime.deps.translateError(pendingSendErrorKey(failed));
+        Tips.error(message, { centered: true });
+      }
       runtime.outcomeUnknown = false;
       emit(runtime);
       return currentSnapshot(runtime);
@@ -784,6 +814,7 @@ function discard(runtime: PendingSendRuntime): void {
   runtime.attempt = null;
   runtime.phase = 'IDLE';
   runtime.errorCode = null;
+  runtime.errorMessage = null;
   runtime.outcomeUnknown = false;
   runtime.expiredUploadIds = [];
   emit(runtime);
@@ -796,6 +827,7 @@ function reset(runtime: PendingSendRuntime): void {
   runtime.attempt = null;
   runtime.phase = 'IDLE';
   runtime.errorCode = null;
+  runtime.errorMessage = null;
   runtime.inputErrorCode = null;
   runtime.outcomeUnknown = false;
   runtime.expiredUploadIds = [];

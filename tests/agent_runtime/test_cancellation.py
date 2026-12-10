@@ -6,7 +6,7 @@ import uuid
 
 import sqlalchemy as sa
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
+from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
 
 
 async def _seed_run(client, tenant, key: str) -> dict:
@@ -112,3 +112,51 @@ async def test_b120_cancel_requested_flag_then_reaper_fallback(client, tenant) -
         assert run is not None
         assert run.status == "FAILED"
         assert run.error_code == "RUN_ABANDONED"
+
+
+async def test_b120_cancel_wins_before_wait_parks(client, tenant) -> None:
+    """取消已请求时，try_wait 必须在同一行锁事务内收尾，而不是写 WAITING_TOOL。"""
+    from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
+    from muad_agent_runtime.application.async_tools.continuation_service import (
+        ExecutionIdentity,
+        try_wait,
+    )
+
+    key = f"cancel-wait-{uuid.uuid4().hex[:8]}"
+    created = await _seed_run(client, tenant, key)
+    run_id = uuid.UUID(created["run_id"])
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        await session.execute(
+            sa.update(RunRecord)
+            .where(RunRecord.id == run_id)
+            .values(
+                cancel_requested=True,
+                lease_owner="test-owner",
+                lease_until=sa.func.now() + sa.text("interval '1 hour'"),
+                execution_epoch=1,
+            )
+        )
+        await session.commit()
+
+    decision = await try_wait(
+        session_factory,
+        ExecutionIdentity(tenant.tenant_id, run_id, "test-owner", 1),
+        RunnerCheckpoint(),
+    )
+
+    assert decision is WaitDecision.FINISH
+    async with session_factory() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        assert run.status == "CANCELLED"
+        assert run.end_time is not None
+        waiting = await session.scalar(
+            sa.select(sa.func.count())
+            .select_from(CanonicalEvent)
+            .where(
+                CanonicalEvent.run_id == run_id,
+                CanonicalEvent.event_type == "RUN_WAITING_TOOL",
+            )
+        )
+        assert waiting == 0

@@ -1,8 +1,10 @@
+import uuid
 from dataclasses import asdict
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from muad_api import ApiResponse, inc_counter, ok
+from muad_api.context import current_locale
 from muad_contracts import (
     AdmissionMaterialsRequest,
     ResolveCredentialsRequest,
@@ -13,6 +15,7 @@ from muad_contracts import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..application.execution_export_service import ExecutionExportService
 from ..application.platform_settings_service import PlatformSettingsService
 from ..application.resolve_egress_service import list_platforms, resolve_egress_access
 from ..application.resolve_service import ResolveService, ScheduleResolveService
@@ -27,6 +30,7 @@ from ..metrics import (
     count_outcome,
 )
 from .deps import HeaderTenantId, service_token
+from .execution_export import execution_export_response
 
 # 内部端点无用户会话，租户由调用方（Runtime/Worker，已有服务身份门控）显式声明。
 TenantId = HeaderTenantId
@@ -181,3 +185,37 @@ async def list_runtime_platforms(
         raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     data = await list_platforms(session, tenant_id, str(actor_user_id))
     return ok(request.app.state.message_catalog, data)
+
+
+@router.get("/runs/{run_id}/export")
+async def export_run_internal(
+    run_id: uuid.UUID,
+    request: Request,
+    tenant_id: TenantId,
+    session: Session,
+    export_format: str = Query(default="zip", alias="format"),
+    x_internal_service: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Runtime-only Run export; tenant comes from the trusted header, not a session."""
+    require_service_identity(x_internal_service, service_token(request))
+    result = await ExecutionExportService(session).export_run(
+        tenant_id, run_id, export_format, locale=current_locale()
+    )
+    return execution_export_response(result)
+
+
+@router.get("/tasks/{task_id}/export")
+async def export_task_internal(
+    task_id: uuid.UUID,
+    request: Request,
+    tenant_id: TenantId,
+    session: Session,
+    export_format: str = Query(default="zip", alias="format"),
+    x_internal_service: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Runtime-only Task execution export; no Console admin session is required."""
+    require_service_identity(x_internal_service, service_token(request))
+    result = await ExecutionExportService(session).export_task(
+        tenant_id, task_id, export_format, locale=current_locale()
+    )
+    return execution_export_response(result)

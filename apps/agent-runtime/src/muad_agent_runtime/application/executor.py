@@ -75,6 +75,10 @@ from muad_agent_core.tools.result_budget import (
     derive_tool_result_budget,
     select_round_persists,
 )
+from muad_agent_tools.runtime.exports import (
+    register_execution_export_tool,
+    register_skill_package_export_tool,
+)
 from muad_api import AppError
 from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
@@ -121,6 +125,7 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..infrastructure.audit_writer import RuntimeAuditWriter
+from ..infrastructure.console_client import ConsoleExecutionExportClient
 from ..infrastructure.db import SessionFactoryProvider, get_session_factory
 from ..infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from ..infrastructure.model_dispatch_store import MemberRef, ModelDispatchStore
@@ -170,6 +175,12 @@ from .draft_authorization import DraftActionAuthorization, draft_action_hint
 from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
+from .export_ports import (
+    RuntimeArtifactWritePort,
+    RuntimeDeliveryPort,
+    RuntimeExecutionLookupPort,
+    RuntimeSkillCatalogPort,
+)
 from .human_question import HumanQuestion
 from .mcp_runtime_adapter import (
     McpRuntimeAdapter,
@@ -339,6 +350,8 @@ class ExecutorRequest:
     input_content: ModelContent | None = None
     #: 本轮入站消息的稳定身份；历史 USER_MESSAGE 与 ContextPlan 的 run_input 共用它。
     input_message_id: str | None = None
+    #: 交互用户消息命中工作区清理触发词：仅该 Run 跳过配额准入。
+    workspace_maintenance: bool = False
     #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
     draft_action: DraftActionAuthorization | None = None
     skills: tuple[ResolvedSkill, ...] = ()
@@ -411,6 +424,26 @@ class RunExecutor(Protocol):
 
 
 ExecutorFactory = Callable[[ExecutorRequest], Awaitable[RunExecutor]]
+
+#: 平台默认语言下的清理入口；只用于设置维护 Run，不解析具体文件。
+WORKSPACE_CLEANUP_TRIGGERS = frozenset(
+    {"清理", "清理工作区", "clean", "clean up workspace", "cleanup"}
+)
+
+#: 维护 Run 的系统提示：平台指令，不是用户可见文案。
+WORKSPACE_MAINTENANCE_HINT = (
+    "Workspace maintenance mode: the workspace is over quota. Use execute with "
+    "target=\"workspace\" to inspect and delete only files the user explicitly confirms. "
+    "List the files first and ask the user before deleting. Do not touch paths outside "
+    "the workspace, and do not run unrelated tasks in this run. Usage is refreshed when "
+    "the run ends."
+)
+
+
+def is_workspace_cleanup_trigger(text: str) -> bool:
+    """One explicit dialogue entry; no file paths/confirm syntax is parsed here."""
+    normalized = text.strip().rstrip("。.!！").casefold()
+    return normalized in WORKSPACE_CLEANUP_TRIGGERS
 
 
 class _ExecutorEventEmitter:
@@ -871,6 +904,8 @@ class AgentRunnerExecutor:
         hints: list[ModelMessage] = []
         if self._request.resume_hint:
             hints.append(ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint))
+        if self._request.workspace_maintenance:
+            hints.append(ModelMessage(role=ModelRole.SYSTEM, content=WORKSPACE_MAINTENANCE_HINT))
         if self._request.draft_action is not None:
             hints.append(
                 ModelMessage(
@@ -2337,6 +2372,7 @@ class _RegistryWorkspace:
     draft: DraftShellRunner | None = None
     draft_context: DraftShellContext | None = None
     draft_tools: SkillDraftTools | None = None
+    catalog: RuntimeSkillCatalogPort | None = None
 
 
 def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
@@ -2349,6 +2385,8 @@ def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
         user_id=str(context.user_id),
         agent_id=str(request.agent.id),
         run_id=str(context.run_id),
+        quota_exempt=request.workspace_maintenance,
+        locale=execution_defaults_for(request).locale or "zh-CN",
     )
     draft = DraftShellContext(
         tenant_id=context.tenant_id,
@@ -2356,13 +2394,18 @@ def _registry_workspace(request: ExecutorRequest) -> _RegistryWorkspace:
         agent_id=str(request.agent.id),
         run_id=str(context.run_id),
     )
+    catalog = RuntimeSkillCatalogPort(
+        skills=request.skills,
+        artifact_root=settings.artifact_root,
+    )
     return _RegistryWorkspace(
         shell=build_workspace_shell_runner(settings),
         context=workspace,
         store=build_workspace_store(settings),
         draft=build_draft_shell_runner(settings),
         draft_context=draft,
-        draft_tools=build_draft_tools(settings, context=draft),
+        draft_tools=build_draft_tools(settings, context=draft, catalog=catalog),
+        catalog=catalog,
     )
 
 
@@ -2387,13 +2430,13 @@ def _skill_platform_context(request: ExecutorRequest) -> SkillPlatformContext | 
 
 def _register_run_artifacts(
     registry: ToolRegistry, request: ExecutorRequest, delivery_client: GatewayDeliveryClient | None
-) -> None:
+) -> tuple[AttachmentToolSet, OutputArtifactWriter] | None:
     context = request.run_context
     if context is None:
-        return
+        return None
     settings, execution = process_settings(), execution_defaults_for(request)
     workspace, registrar = _skill_execution_scope(request)
-    AttachmentToolSet(
+    attachments = AttachmentToolSet(
         session_factory=get_session_factory,
         artifact_root=settings.artifact_root,
         tenant_id=context.tenant_id,
@@ -2406,7 +2449,8 @@ def _register_run_artifacts(
         delivery_client=delivery_client,
         workspace_dir=workspace,
         output_registrar=registrar,
-    ).register(registry)
+    )
+    attachments.register(registry)
     writer = OutputArtifactWriter(
         artifact_root=settings.artifact_root,
         session_factory=get_session_factory,
@@ -2423,6 +2467,46 @@ def _register_run_artifacts(
         max_archive_files=execution.max_archive_files,
         writer=writer,
     ).register(registry)
+    return attachments, writer
+
+
+def _register_export_tools(
+    registry: ToolRegistry,
+    request: ExecutorRequest,
+    attachments: AttachmentToolSet,
+    writer: OutputArtifactWriter,
+    export_client: ConsoleExecutionExportClient | None,
+    bindings: _RegistryWorkspace,
+) -> None:
+    context = request.run_context
+    if context is None or context.delivery_route is None:
+        return
+    artifact_writer = RuntimeArtifactWritePort(writer)
+    delivery = RuntimeDeliveryPort(attachments)
+    if bindings.catalog is not None and bindings.draft_tools is not None:
+        register_skill_package_export_tool(
+            registry,
+            tenant_id=context.tenant_id,
+            catalog=bindings.catalog,
+            drafts=bindings.draft_tools,
+            writer=artifact_writer,
+            delivery=delivery,
+        )
+    if export_client is None:
+        return
+    register_execution_export_tool(
+        registry,
+        skills=request.skills,
+        tenant_id=context.tenant_id,
+        conversation_id=context.conversation_id,
+        current_run_id=context.run_id,
+        locale=execution_defaults_for(request).locale or "zh-CN",
+        console=export_client,
+        lookup=RuntimeExecutionLookupPort(get_session_factory),
+        writer=artifact_writer,
+        delivery=delivery,
+        trace_id=current_trace_id() or "",
+    )
 
 
 def _register_other_tools(
@@ -2468,6 +2552,7 @@ def build_registry(
     task_client: WorkerTaskClient | None = None,
     task_submitter: TaskSubmissionProtocol | None = None,
     delivery_client: GatewayDeliveryClient | None = None,
+    export_client: ConsoleExecutionExportClient | None = None,
     recorder: ToolCallRecorder | None = None,
     memory: RunMemory | None = None,
     egress: HostEgressExecution | None = None,
@@ -2495,7 +2580,17 @@ def build_registry(
         trace_observer=run_trace_observer(request),
         load_platform_base_urls=run_platform_trace_loader(request),
     )
-    _register_run_artifacts(registry, request, delivery_client)
+    artifacts = _register_run_artifacts(registry, request, delivery_client)
+    if artifacts is not None:
+        attachments, output_writer = artifacts
+        _register_export_tools(
+            registry,
+            request,
+            attachments,
+            output_writer,
+            export_client,
+            bindings,
+        )
     _register_other_tools(registry, request, task_client=task_client, mcp_adapter=mcp_adapter, memory=memory)
     return registry
 
@@ -2574,6 +2669,7 @@ class _ExecutorInputs:
     artifact_writer: ArtifactResultWriter | None
     task_client: WorkerTaskClient | None
     delivery_client: GatewayDeliveryClient | None
+    export_client: ConsoleExecutionExportClient | None
     model_transport: httpx.AsyncBaseTransport | None
     model_client: httpx.AsyncClient | None
     mcp_client: httpx.AsyncClient | None
@@ -2836,12 +2932,22 @@ async def default_executor_factory(
     artifact_writer: ArtifactResultWriter | None = None,
     task_client: WorkerTaskClient | None = None,
     delivery_client: GatewayDeliveryClient | None = None,
+    export_client: ConsoleExecutionExportClient | None = None,
     model_transport: httpx.AsyncBaseTransport | None = None,
     model_client: httpx.AsyncClient | None = None,
     mcp_client: httpx.AsyncClient | None = None,
 ) -> RunExecutor:
+    if request.input_message_id and is_workspace_cleanup_trigger(request.input_text):
+        request = replace(request, workspace_maintenance=True)
     inputs = _ExecutorInputs(
-        skill_cache, artifact_writer, task_client, delivery_client, model_transport, model_client, mcp_client
+        skill_cache,
+        artifact_writer,
+        task_client,
+        delivery_client,
+        export_client,
+        model_transport,
+        model_client,
+        mcp_client,
     )
     stack = contextlib.AsyncExitStack()
     cancel_event = asyncio.Event()
@@ -2869,6 +2975,7 @@ async def default_executor_factory(
             task_client=task,
             task_submitter=_durable_submitter(process_settings(), request),
             delivery_client=delivery,
+            export_client=export_client,
             recorder=recorder,
             memory=memory,
             egress=egress,

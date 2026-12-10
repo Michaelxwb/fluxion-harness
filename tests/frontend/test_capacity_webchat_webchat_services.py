@@ -815,8 +815,13 @@ def test_real_client_rides_the_shared_transport_and_the_chat_context_seam(
     assert unauthorized["toasts"] == [], "CHAT 401 的提示由 TokenAccess 负责，不得叠加全局 Toast"
 
     source = _read(SERVICE_TS) + _read(TYPES_TS)
-    for header in TRANSPORT_HEADERS:
+    # X-Locale 是入口的业务输入（replyLocale），不是页面语言：只允许从 options.replyLocale 透传；
+    # 追踪 ID、CSRF 与 CHAT 上下文必须由共享传输自动写入，service 不得自行拼装。
+    for header in ("X-Request-Id", "X-CSRF-Token", "X-Chat-Context"):
         assert header not in _strip_comments(source), f"模块 service 不得自行拼装传输头：{header}"
+    assert "'X-Locale': options.replyLocale" in _strip_comments(source), (
+        "WebChat 写请求必须显式使用入口 replyLocale 作为 X-Locale"
+    )
 
 
 def test_real_client_submits_with_explicit_conversation_and_caller_held_idempotency(

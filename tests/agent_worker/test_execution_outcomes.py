@@ -80,10 +80,11 @@ def test_failed_skill_uses_the_failure_envelope() -> None:
 
 
 def test_failed_skill_without_envelope_is_deterministic() -> None:
+    """非零退出但没有失败信封：确定性失败，按输出契约违规收口。"""
     outcome = interpret_execution(_execution("FAILED", stderr="boom"), now=_now())
 
     assert outcome.kind is OutcomeKind.RETRYABLE_FAILURE
-    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
     assert outcome.retryable is False
 
 
@@ -147,6 +148,30 @@ def test_retryable_business_failure_follows_retry_safety() -> None:
 
     assert retry.disposition is FailureDisposition.RETRY
     assert unverified.disposition is FailureDisposition.UNVERIFIED
+
+
+def test_confirmed_start_failure_is_retryable_even_when_non_retryable() -> None:
+    """命令未启动没有外部副作用；该事实优先于冻结 retry_safety。"""
+    execution = _execution(
+        "FAILED",
+        stderr="bwrap: Can't fork for pid 1: Resource temporarily unavailable",
+        exit_code=1,
+    )
+    execution["execution_started"] = False
+    outcome = interpret_execution(execution, now=_now())
+
+    assert outcome.execution_started is False
+    assert outcome.retryable is True
+    decision = classify_failure(
+        retry_safety=ToolRetrySafety.NON_RETRYABLE,
+        error_code=outcome.error_code or "SKILL_EXECUTION_FAILED",
+        error_message=outcome.error_message,
+        retryable=bool(outcome.retryable),
+        execution_started=outcome.execution_started,
+    )
+
+    assert decision.disposition is FailureDisposition.RETRY
+    assert decision.error_code == "SKILL_EXECUTION_FAILED"
 
 
 def test_failed_review_preserves_report_without_becoming_wait_or_fanout() -> None:

@@ -35,6 +35,7 @@ from muad_agent_runtime.application.channel_notifications import (
     write_run_notification,
 )
 from muad_agent_runtime.application.message_delivery import (
+    DELIVERY_ATTEMPTS_EXHAUSTED,
     MESSAGE_DEGRADED,
     MESSAGE_DELIVERED,
     MESSAGE_FAILED,
@@ -758,6 +759,32 @@ async def test_pump_timeout_becomes_unknown_and_stops_retrying(
     assert stored.last_error_code == "timeout"
     assert stored.attempt_count == 1
     assert await pump.claim_due(limit=10) == []
+
+
+async def test_pump_settles_exhausted_pending_without_lease(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
+) -> None:
+    row = await _enqueue(delivery_runtime, tenant)
+    async with delivery_runtime() as session, session.begin():
+        await session.execute(
+            sa.update(MessageDelivery)
+            .where(MessageDelivery.id == row.id)
+            .values(attempt_count=2, lease_until=None, next_attempt_at=datetime.now(UTC))
+        )
+    pump = MessageDeliveryPump(
+        runtime_db.get_session_factory,
+        TenantMessageDelivery(runtime_db.get_session_factory, MessageSettings()),
+        ScriptedSender(),
+        _pump_policy(max_attempts=2),
+    )
+
+    assert await pump.claim_due(limit=10) == []
+
+    stored = await _row(delivery_runtime, row.id)
+    assert stored.status == MESSAGE_FAILED
+    assert stored.last_error_code == DELIVERY_ATTEMPTS_EXHAUSTED
+    assert stored.attempt_count == 2
+    assert await _attempts(delivery_runtime, row.id) == []
 
 
 # --------------------------------------------------------------------------------------

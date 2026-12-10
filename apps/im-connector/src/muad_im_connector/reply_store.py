@@ -5,7 +5,8 @@ owner 会把它当成"没有会话上下文"→ 主动发送。那是合法降�
 时不该无谓降级。把 message/run/route/stream 四类目标放进 Redis 后，接管者可以继续用原回调；
 超过 TTL 才降级，并且降级是**显式**的（调用方据 `ReplyTarget is None` 决定）。
 
-值里没有正文、没有渠道取件凭据；只有不透明的 reply_ref、epoch 与过期时刻。
+原回调记录保存不透明的 reply_ref、epoch 和过期时刻。已打开的企微流还保留最近确认送达的正文，
+用于到期提示收尾。频道取件凭据不进入此存储。
 """
 
 from __future__ import annotations
@@ -13,16 +14,126 @@ from __future__ import annotations
 import time
 from collections.abc import Awaitable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+from muad_contracts.im import DeliveryCommand, reply_handoff_index_key
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
-DEFAULT_MESSAGE_TTL_SEC = 300
+DEFAULT_MESSAGE_TTL_SEC = 3600
 DEFAULT_RUN_TTL_SEC = 3600
-DEFAULT_STREAM_TTL_SEC = 300
+DEFAULT_STREAM_TTL_SEC = 3600
 #: 逻辑投递键（终态）回执的保留期：与 Gateway 的 delivery dedupe 同口径（7 天）。
 DEFAULT_DELIVERY_TTL_SEC = 604800
+
+
+# Keep the original target after a stream has started, including on redelivery.
+_REMEMBER_MESSAGE = """
+if redis.call('HEXISTS', KEYS[1], 'stream_started_ms') == 1
+    or redis.call('HEXISTS', KEYS[1], 'finished') == 1
+    or redis.call('HEXISTS', KEYS[1], 'reply_unavailable') == 1 then
+    return 0
+end
+redis.call('HSET', KEYS[1], 'reply_ref', ARGV[1], 'epoch', ARGV[2],
+    'expires_at', ARGV[3], 'ttl_sec', ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return 1
+"""
+
+# Fence late frames independently of final delivery when the reply target is gone.
+_MARK_REPLY_UNAVAILABLE = """
+redis.call('HSET', KEYS[1], 'reply_unavailable', '1')
+if redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return 1
+"""
+
+# Record the earliest attempt before the remote side effect. Redis TIME keeps
+# the deadline anchored when the owner or its local clock changes.
+_START_STREAM_WINDOW = """
+if redis.call('HGET', KEYS[1], 'reply_ref') ~= ARGV[1]
+    or redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[2]
+    or redis.call('HEXISTS', KEYS[1], 'reply_unavailable') == 1
+    or redis.call('HEXISTS', KEYS[1], 'finished') == 1 then
+    return 0
+end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at') or '0') * 1000
+if expires <= now then return 0 end
+local existing = redis.call('HGET', KEYS[1], 'stream_started_ms')
+if existing then
+    local deadline = tonumber(redis.call('HGET', KEYS[1], 'stream_deadline_ms') or '0')
+    if deadline <= now then return 0 end
+    return tonumber(existing)
+end
+local deadline = now + tonumber(ARGV[3]) * 1000
+local retention = math.max(expires, deadline + tonumber(ARGV[4]) * 1000)
+redis.call('HSET', KEYS[1], 'stream_started_ms', now, 'stream_deadline_ms', deadline,
+    'expires_at', string.format('%.3f', retention / 1000))
+redis.call('PEXPIREAT', KEYS[1], math.floor(retention))
+return now
+"""
+
+_ACK_STREAM_WINDOW = """
+if redis.call('HGET', KEYS[1], 'stream_started_ms') ~= ARGV[1]
+    or redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[2] then return 0 end
+if redis.call('HEXISTS', KEYS[1], 'stream_acknowledged') == 0 then
+    redis.call('HSET', KEYS[1], 'stream_acknowledged', '1')
+end
+if ARGV[3] ~= (redis.call('HGET', KEYS[1], 'displayed_body') or '') then
+    redis.call('HSET', KEYS[1], 'displayed_body', ARGV[3])
+end
+if redis.call('HEXISTS', KEYS[1], 'handoff_binding') == 1
+    and redis.call('HEXISTS', KEYS[1], 'handoff_indexed') == 0 then
+    return tonumber(ARGV[1])
+end
+return 0
+"""
+
+_BIND_HANDOFF = """
+if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1]
+    or redis.call('HEXISTS', KEYS[1], 'finished') == 1 then
+    return 0
+end
+redis.call('HSETNX', KEYS[1], 'handoff_binding', ARGV[2])
+if redis.call('HEXISTS', KEYS[1], 'stream_acknowledged') == 1
+    and redis.call('HEXISTS', KEYS[1], 'handoff_indexed') == 0 then
+    return tonumber(redis.call('HGET', KEYS[1], 'stream_started_ms'))
+end
+return 0
+"""
+
+_SET_HANDOFF_INDEXED = """
+if redis.call('HGET', KEYS[1], 'stream_started_ms') == ARGV[1] then
+    return redis.call('HSET', KEYS[1], 'handoff_indexed', '1')
+end
+return 0
+"""
+
+_RESERVE_HANDOFF = """
+if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1]
+    or redis.call('HEXISTS', KEYS[1], 'finished') == 1
+    or redis.call('HEXISTS', KEYS[1], 'handoff_state') == 1
+    or redis.call('HEXISTS', KEYS[1], 'stream_acknowledged') == 0 then
+    return 0
+end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local left = tonumber(redis.call('HGET', KEYS[1], 'stream_deadline_ms') or '0') - now
+if left <= 0 then return 0 end
+redis.call('HSET', KEYS[1], 'handoff_state', 'pending')
+return left
+"""
+
+_SETTLE_HANDOFF = """
+if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1]
+    or redis.call('HGET', KEYS[1], 'handoff_state') ~= 'pending' then
+    return 0
+end
+return redis.call('HSET', KEYS[1], 'handoff_state', ARGV[2])
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,10 +143,25 @@ class ReplyTarget:
     reply_ref: str
     epoch: int
     expires_at: float
+    ttl_sec: int = DEFAULT_MESSAGE_TTL_SEC
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyHandoff:
+    command: DeliveryCommand
+    displayed_body: str
+    epoch: int
 
 
 def _now() -> float:
     return time.time()
+
+
+def _should_renew(stored_ttl: int, stored_expires: float, now: float) -> bool:
+    """只在剩余 TTL 低于一半（或旧记录缺 TTL）时续期，避免每个 delta 都写 Redis。"""
+    if stored_ttl <= 0 or stored_expires <= 0:
+        return True
+    return stored_expires - now <= stored_ttl / 2
 
 
 class ReplyStore:
@@ -92,34 +218,143 @@ class ReplyStore:
         message_id: str,
         reply_ref: str | None,
         epoch: int,
+        ttl_sec: int | None = None,
     ) -> None:
         if not reply_ref:
             return
-        expires_at = _now() + self._message_ttl
+        effective = ttl_sec or self._message_ttl
+        expires_at = _now() + effective
+        stored = await self._eval(
+            _REMEMBER_MESSAGE, self.message_key(tenant_id, bot_id, message_id),
+            reply_ref, epoch, expires_at, effective,
+        )
+        if not stored:
+            return
+        key = self.ref_key(tenant_id, bot_id, reply_ref)
         async with self._redis.pipeline(transaction=False) as pipe:
-            pipe.hset(
-                self.message_key(tenant_id, bot_id, message_id),
-                mapping={"reply_ref": reply_ref, "epoch": epoch, "expires_at": expires_at},
-            )
-            pipe.expire(self.message_key(tenant_id, bot_id, message_id), self._message_ttl)
-            pipe.hset(
-                self.ref_key(tenant_id, bot_id, reply_ref),
-                mapping={"epoch": epoch, "expires_at": expires_at, "message_id": message_id},
-            )
-            pipe.expire(self.ref_key(tenant_id, bot_id, reply_ref), self._message_ttl)
+            pipe.hset(key, mapping={
+                "epoch": epoch, "expires_at": expires_at, "message_id": message_id,
+                "ttl_sec": effective,
+            })
+            pipe.expire(key, effective)
             await pipe.execute()
 
-    async def mark_finished(self, *, tenant_id: str, bot_id: str, message_id: str) -> None:
+    async def mark_reply_unavailable(self, *, tenant_id: str, bot_id: str, message_id: str) -> None:
+        await self._eval(
+            _MARK_REPLY_UNAVAILABLE, self.message_key(tenant_id, bot_id, message_id),
+            self._message_ttl,
+        )
+
+    async def _eval(self, script: str, key: str, *args: str | int | float) -> int:
+        result = await cast(Awaitable[Any], self._redis.eval(script, 1, key, *(str(arg) for arg in args)))
+        return int(result)
+
+    async def start_stream_window(
+        self, *, tenant_id: str, bot_id: str, message_id: str,
+        reply_ref: str, epoch: int, window_sec: int,
+    ) -> int | None:
+        started = await self._eval(
+            _START_STREAM_WINDOW, self.message_key(tenant_id, bot_id, message_id),
+            reply_ref, epoch, window_sec, self._stream_ttl,
+        )
+        return started or None
+
+    async def acknowledge_stream(
+        self, *, tenant_id: str, bot_id: str, message_id: str, started_ms: int, epoch: int,
+        body: str = "",
+    ) -> int:
+        return await self._eval(
+            _ACK_STREAM_WINDOW, self.message_key(tenant_id, bot_id, message_id),
+            started_ms, epoch, body,
+        )
+
+    async def bind_handoff(self, command: DeliveryCommand, epoch: int) -> int:
+        if command.message_id is None:
+            return 0
+        return await self._eval(
+            _BIND_HANDOFF, self.message_key(command.tenant_id, command.bot_id, command.message_id),
+            epoch, command.model_dump_json(),
+        )
+
+    async def index_handoff(
+        self, *, tenant_id: str, bot_id: str, message_id: str, started_ms: int, due_ms: int,
+    ) -> None:
+        await self._redis.zadd(reply_handoff_index_key(tenant_id, bot_id), {message_id: due_ms}, nx=True)
+        await self._eval(_SET_HANDOFF_INDEXED, self.message_key(tenant_id, bot_id, message_id), started_ms)
+
+    async def due_handoffs(
+        self, tenant_id: str, bot_id: str, *, now_ms: int, limit: int,
+    ) -> tuple[str, ...]:
+        entries = await self._redis.zrangebyscore(
+            reply_handoff_index_key(tenant_id, bot_id), "-inf", now_ms, start=0, num=limit,
+        )
+        return tuple(_text(entry) for entry in entries)
+
+    async def server_time_ms(self) -> int:
+        seconds, micros = await self._redis.time()
+        return int(seconds) * 1000 + int(micros) // 1000
+
+    async def forget_handoff(self, tenant_id: str, bot_id: str, message_id: str) -> None:
+        await self._redis.zrem(reply_handoff_index_key(tenant_id, bot_id), message_id)
+
+    async def load_handoff(self, tenant_id: str, bot_id: str, message_id: str) -> ReplyHandoff | None:
+        raw = await cast(
+            Awaitable[Any], self._redis.hgetall(self.message_key(tenant_id, bot_id, message_id)),
+        )
+        data = {_text(key): _text(value) for key, value in raw.items()}
+        binding = data.get("handoff_binding")
+        if (
+            not binding or not data.get("stream_acknowledged") or data.get("finished")
+            or data.get("handoff_state")
+            or _float(data.get("expires_at")) <= (await self.server_time_ms()) / 1000
+        ):
+            return None
+        command = DeliveryCommand.model_validate_json(binding)
+        if (command.tenant_id, command.bot_id, command.message_id) != (tenant_id, bot_id, message_id):
+            raise ValueError("reply handoff target mismatch")
+        return ReplyHandoff(command, data.get("displayed_body", ""), _int(data.get("epoch")))
+
+    async def reserve_handoff(self, command: DeliveryCommand, epoch: int) -> int:
+        if command.message_id is None:
+            return 0
+        return await self._eval(
+            _RESERVE_HANDOFF, self.message_key(command.tenant_id, command.bot_id, command.message_id), epoch,
+        )
+
+    async def settle_handoff(
+        self, command: DeliveryCommand, epoch: int, outcome: Literal["closed", "rejected", "unknown"],
+    ) -> None:
+        if command.message_id:
+            await self._eval(
+                _SETTLE_HANDOFF, self.message_key(command.tenant_id, command.bot_id, command.message_id),
+                epoch, outcome,
+            )
+
+    async def mark_finished(
+        self, *, tenant_id: str, bot_id: str, message_id: str, ttl_sec: int | None = None,
+    ) -> None:
         """终态已收尾该消息的流：迟到的 delta/status 必须被拒绝，不能重新打开气泡。"""
-        await cast(
+        key = self.message_key(tenant_id, bot_id, message_id)
+        raw_ttl = await cast(Awaitable[Any], self._redis.hget(key, "ttl_sec"))
+        effective = ttl_sec or _int(raw_ttl) or self._message_ttl
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.hset(
+                key,
+                mapping={
+                    "finished": "1",
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
+                },
+            )
+            pipe.expire(key, effective)
+            await pipe.execute()
+
+    async def handoff_state(self, *, tenant_id: str, bot_id: str, message_id: str) -> str:
+        raw = await cast(
             Awaitable[Any],
-            self._redis.hset(
-                self.message_key(tenant_id, bot_id, message_id), "finished", "1"
-            ),
+            self._redis.hget(self.message_key(tenant_id, bot_id, message_id), "handoff_state"),
         )
-        await self._redis.expire(
-            self.message_key(tenant_id, bot_id, message_id), self._message_ttl
-        )
+        return _text(raw) if raw is not None else ""
 
     async def is_finished(self, *, tenant_id: str, bot_id: str, message_id: str) -> bool:
         value = await cast(
@@ -193,9 +428,11 @@ class ReplyStore:
         external_conversation_id: str | None,
         reply_ref: str | None,
         epoch: int,
+        ttl_sec: int | None = None,
     ) -> None:
         if not reply_ref:
             return
+        effective = ttl_sec or self._message_ttl
         key = self.route_key(tenant_id, bot_id, external_user_id, external_conversation_id)
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
@@ -203,10 +440,11 @@ class ReplyStore:
                 mapping={
                     "reply_ref": reply_ref,
                     "epoch": epoch,
-                    "expires_at": _now() + self._message_ttl,
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
                 },
             )
-            pipe.expire(key, self._message_ttl)
+            pipe.expire(key, effective)
             await pipe.execute()
 
     async def bind_run(
@@ -219,9 +457,11 @@ class ReplyStore:
         bot_id: str,
         external_user_id: str,
         external_conversation_id: str | None,
+        ttl_sec: int | None = None,
     ) -> None:
         if not reply_ref:
             return
+        effective = ttl_sec or self._run_ttl
         key = self.run_key(tenant_id, run_id)
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
@@ -232,10 +472,11 @@ class ReplyStore:
                     "bot_id": bot_id,
                     "external_user_id": external_user_id,
                     "external_conversation_id": external_conversation_id or "",
-                    "expires_at": _now() + self._run_ttl,
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
                 },
             )
-            pipe.expire(key, self._run_ttl)
+            pipe.expire(key, effective)
             await pipe.execute()
 
     async def remember_stream(
@@ -246,7 +487,9 @@ class ReplyStore:
         stream_id: str,
         last_text: str,
         epoch: int,
+        ttl_sec: int | None = None,
     ) -> None:
+        effective = ttl_sec or self._stream_ttl
         key = self.stream_key(tenant_id, run_id)
         async with self._redis.pipeline(transaction=False) as pipe:
             pipe.hset(
@@ -255,10 +498,11 @@ class ReplyStore:
                     "stream_id": stream_id,
                     "last_text": last_text,
                     "epoch": epoch,
-                    "expires_at": _now() + self._stream_ttl,
+                    "expires_at": _now() + effective,
+                    "ttl_sec": effective,
                 },
             )
-            pipe.expire(key, self._stream_ttl)
+            pipe.expire(key, effective)
             await pipe.execute()
 
     # ---- reads ----------------------------------------------------------------
@@ -266,11 +510,17 @@ class ReplyStore:
         self, *, tenant_id: str, bot_id: str, message_id: str
     ) -> ReplyTarget | None:
         return await self._resolve_hash(
-            self.message_key(tenant_id, bot_id, message_id), field="reply_ref"
+            self.message_key(tenant_id, bot_id, message_id),
+            field="reply_ref",
+            default_ttl=self._message_ttl,
         )
 
     async def resolve_run(self, *, tenant_id: str, run_id: str) -> ReplyTarget | None:
-        return await self._resolve_hash(self.run_key(tenant_id, run_id), field="reply_target")
+        return await self._resolve_hash(
+            self.run_key(tenant_id, run_id),
+            field="reply_target",
+            default_ttl=self._run_ttl,
+        )
 
     async def resolve_route(
         self,
@@ -281,38 +531,86 @@ class ReplyStore:
         external_conversation_id: str | None,
     ) -> ReplyTarget | None:
         key = self.route_key(tenant_id, bot_id, external_user_id, external_conversation_id)
-        return await self._resolve_hash(key, field="reply_ref")
+        return await self._resolve_hash(
+            key, field="reply_ref", default_ttl=self._message_ttl
+        )
 
     async def resolve_ref(
         self, *, tenant_id: str, bot_id: str, reply_ref: str
     ) -> ReplyTarget | None:
         return await self._resolve_hash(
-            self.ref_key(tenant_id, bot_id, reply_ref), field="reply_ref", fallback=reply_ref
+            self.ref_key(tenant_id, bot_id, reply_ref),
+            field="reply_ref",
+            fallback=reply_ref,
+            default_ttl=self._message_ttl,
         )
 
     async def resolve_stream(self, *, tenant_id: str, run_id: str) -> dict[str, str]:
-        raw = await cast(
-            Awaitable[Any], self._redis.hgetall(self.stream_key(tenant_id, run_id))
-        )
-        return {_text(key): _text(value) for key, value in raw.items()}
+        key = self.stream_key(tenant_id, run_id)
+        raw = await cast(Awaitable[Any], self._redis.hgetall(key))
+        if not raw:
+            return {}
+        data = {_text(name): _text(value) for name, value in raw.items()}
+        now = _now()
+        stored_expires = _float(data.get("expires_at"))
+        if stored_expires and stored_expires <= now:
+            return {}
+        stored_ttl = _int(data.get("ttl_sec"))
+        ttl = stored_ttl or self._stream_ttl
+        if not _should_renew(stored_ttl, stored_expires, now):
+            return data
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.hset(
+                key,
+                mapping={"expires_at": now + ttl, "ttl_sec": ttl},
+            )
+            pipe.expire(key, ttl)
+            await pipe.execute()
+        data["expires_at"] = _text(now + ttl)
+        data["ttl_sec"] = _text(ttl)
+        return data
 
     async def _resolve_hash(
-        self, key: str, *, field: str, fallback: str | None = None
+        self,
+        key: str,
+        *,
+        field: str,
+        fallback: str | None = None,
+        default_ttl: int = DEFAULT_MESSAGE_TTL_SEC,
     ) -> ReplyTarget | None:
         raw = await cast(Awaitable[Any], self._redis.hgetall(key))
         if not raw:
             return None
         data = {_text(name): _text(value) for name, value in raw.items()}
         reply_ref = data.get(field) or fallback
-        if not reply_ref:
+        if not reply_ref or "reply_unavailable" in data:
             return None
-        expires_at = _float(data.get("expires_at"))
-        if expires_at and expires_at <= _now():
+        deadline_ms = _int(data.get("stream_deadline_ms"))
+        now = (await self.server_time_ms()) / 1000 if deadline_ms else _now()
+        if deadline_ms and deadline_ms <= now * 1000:
             return None
+        stored_expires = _float(data.get("expires_at"))
+        if stored_expires and stored_expires <= now:
+            return None
+        stored_ttl = _int(data.get("ttl_sec"))
+        ttl = stored_ttl or default_ttl
+        if deadline_ms or not _should_renew(stored_ttl, stored_expires, now):
+            return ReplyTarget(
+                reply_ref=reply_ref,
+                epoch=_int(data.get("epoch")),
+                expires_at=stored_expires,
+                ttl_sec=ttl,
+            )
+        expires_at = now + ttl
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.hset(key, mapping={"expires_at": expires_at, "ttl_sec": ttl})
+            pipe.expire(key, ttl)
+            await pipe.execute()
         return ReplyTarget(
             reply_ref=reply_ref,
             epoch=_int(data.get("epoch")),
             expires_at=expires_at,
+            ttl_sec=ttl,
         )
 
 

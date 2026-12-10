@@ -504,6 +504,39 @@ def message_delivery_due_statement(
     )
 
 
+DELIVERY_ATTEMPTS_EXHAUSTED = "DELIVERY_ATTEMPTS_EXHAUSTED"
+
+
+async def settle_exhausted_deliveries(
+    session: AsyncSession, *, now: datetime, max_attempts: int
+) -> int:
+    """把无租约或租约已过期的耗尽 PENDING 结算为 FAILED；有活动租约的不动。"""
+    settled = list(
+        await session.scalars(
+            sa.update(MessageDelivery)
+            .where(
+                MessageDelivery.status == MESSAGE_PENDING,
+                MessageDelivery.attempt_count >= max_attempts,
+                sa.or_(
+                    MessageDelivery.lease_until.is_(None),
+                    MessageDelivery.lease_until < now,
+                ),
+            )
+            .values(
+                status=MESSAGE_FAILED,
+                last_error_code=DELIVERY_ATTEMPTS_EXHAUSTED,
+                last_error_message="delivery attempts exhausted",
+                lease_owner=None,
+                lease_until=None,
+                update_time=now,
+            )
+            .returning(MessageDelivery.id)
+            .execution_options(synchronize_session=False)
+        )
+    )
+    return len(settled)
+
+
 def delivery_payload_of(row: MessageDelivery) -> MessageDeliveryPayload:
     return MessageDeliveryPayload.from_json(row.payload_json)
 

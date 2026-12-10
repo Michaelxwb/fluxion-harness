@@ -653,6 +653,7 @@ async def test_b294_assembly_root_injects_per_pool_budgets_and_closes_them_on_ex
         assert factory.keywords["mcp_client"] is pools.mcp
         assert factory.keywords["task_client"]._client is pools.egress
         assert factory.keywords["delivery_client"]._client is pools.egress
+        assert factory.keywords["export_client"]._client is pools.egress
         assert main.app.state.consolidation_invoker._client is pools.model
 
         # 监督预算：执行槽来自每进程启动配置（§3.7 RUNTIME_EXECUTION_CONCURRENCY）

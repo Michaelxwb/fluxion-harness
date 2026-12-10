@@ -3,23 +3,39 @@
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import os
 import re
+import secrets
 import shutil
-import tempfile
+import stat
+import uuid
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from muad_api import AppError
+from muad_api import AppError, inc_counter
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings, process_settings
-from muad_common.draft_testing import draft_test_data_dir
+from muad_common.draft_testing import DRAFT_TESTS_DIR
 from muad_common.workspaces import DRAFT_ACTIVITY_MARKER
+from muad_logging import get_logger
+from muad_skill_sdk.path_safety import (
+    UnsafePathError,
+    open_dir_at,
+    open_dir_no_follow,
+    open_file_at,
+    read_bytes_at,
+    stat_at,
+    unlink_at,
+    write_bytes_at,
+)
 
 from ..infrastructure.models.control import SkillDraft
+from ..metrics import SKILL_DRAFT_PATH_INVALID_METRIC
 
 DRAFT_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ZIP_FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
@@ -33,6 +49,9 @@ STORAGE_MISSING_RECREATE_REPAIR = (
     "delete the draft (action=delete without path) and create it again with action=create key=<key>; "
     "files that were never submitted cannot be recovered"
 )
+_TEST_DATA_DIR = DRAFT_TESTS_DIR
+
+logger = get_logger("muad_console_platform.skill_draft_store")
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +71,8 @@ class DraftRestoreError(Exception):
 
 
 def invalid_path(path: str) -> AppError:
+    inc_counter(SKILL_DRAFT_PATH_INVALID_METRIC, 1)
+    logger.warning("skill_draft_path_invalid path=%s", path)
     return AppError(ErrorCode.DRAFT_PATH_INVALID, data={"path": path})
 
 
@@ -143,49 +164,103 @@ class SkillDraftStore:
             file_max_bytes=settings.skill_draft_file_max_bytes,
         )
 
-    def draft_dir(self, draft: SkillDraft) -> Path:
+    def _draft_parts(self, draft: SkillDraft) -> tuple[str, ...]:
         validate_draft_key(draft.key)
         return (
-            self._root
-            / _safe_component(draft.tenant_id, "tenant_id")
-            / _safe_component(str(draft.owner_user_id), "owner_user_id")
-            / _safe_component(str(draft.agent_id), "agent_id")
-            / "skill-drafts"
-            / draft.key
+            _safe_component(draft.tenant_id, "tenant_id"),
+            _safe_component(str(draft.owner_user_id), "owner_user_id"),
+            _safe_component(str(draft.agent_id), "agent_id"),
+            "skill-drafts",
+            draft.key,
         )
 
+    def _agent_parts(self, draft: SkillDraft) -> tuple[str, ...]:
+        return self._draft_parts(draft)[:-2]
+
+    def _open_parts(self, parts: tuple[str, ...], *, create: bool) -> int:
+        try:
+            return open_dir_no_follow(self._root, parts, create=create)
+        except FileNotFoundError:
+            if not create:
+                raise
+            self._root.mkdir(parents=True, exist_ok=True)
+            return open_dir_no_follow(self._root, parts, create=True)
+
+    def _open_draft_dir(self, draft: SkillDraft, *, create: bool = False) -> int:
+        try:
+            return self._open_parts(self._draft_parts(draft), create=create)
+        except UnsafePathError as exc:
+            raise invalid_path(draft.key) from exc
+
+    def _open_parent(
+        self, draft: SkillDraft, relative: PurePosixPath, *, create: bool = False
+    ) -> tuple[int, str]:
+        parts = (*self._draft_parts(draft), *relative.parts[:-1])
+        try:
+            return self._open_parts(parts, create=create), relative.parts[-1]
+        except UnsafePathError as exc:
+            raise invalid_path(relative.as_posix()) from exc
+
+    def draft_dir(self, draft: SkillDraft) -> Path:
+        return self._root.joinpath(*self._draft_parts(draft))
+
     def ensure(self, draft: SkillDraft) -> Path:
-        directory = self.draft_dir(draft)
-        if directory.is_symlink():
-            raise invalid_path(draft.key)
-        directory.mkdir(parents=True, exist_ok=True)
+        os.close(self._open_draft_dir(draft, create=True))
         self.touch_activity(draft)
-        return directory
+        return self.draft_dir(draft)
 
     def exists(self, draft: SkillDraft) -> bool:
-        directory = self.draft_dir(draft)
-        return directory.is_dir() and not directory.is_symlink()
+        try:
+            os.close(self._open_draft_dir(draft))
+        except FileNotFoundError:
+            return False
+        return True
 
     def touch_activity(self, draft: SkillDraft) -> None:
         """刷新 agent 目录上的草稿活动标记：workspace 清理据此保活。"""
-        agent_dir = self.draft_dir(draft).parent.parent
-        agent_dir.mkdir(parents=True, exist_ok=True)
-        (agent_dir / DRAFT_ACTIVITY_MARKER).touch(exist_ok=True)
+        try:
+            agent_fd = self._open_parts(self._agent_parts(draft), create=True)
+        except UnsafePathError as exc:
+            raise invalid_path(draft.key) from exc
+        try:
+            try:
+                marker_fd = os.open(
+                    DRAFT_ACTIVITY_MARKER,
+                    os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o644,
+                    dir_fd=agent_fd,
+                )
+                os.close(marker_fd)
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
+                    raise invalid_path(DRAFT_ACTIVITY_MARKER) from exc
+                raise
+        finally:
+            os.close(agent_fd)
 
     def read(self, draft: SkillDraft, raw_path: str) -> DraftFile | dict[str, Any]:
         relative = normalize_relative_path(raw_path, allow_empty=True)
-        target = self._safe_target(draft, relative)
-        if not target.exists() and not target.is_symlink():
-            if relative.parts:
-                raise file_not_found(draft, relative.as_posix())
-            raise storage_missing(draft, "")
-        if target.is_symlink():
-            raise invalid_path(raw_path)
-        if target.is_dir():
-            entries = self._entries(draft, relative)
-            path = relative.as_posix() if relative.parts else ""
-            return {"type": "directory", "path": path, "entries": entries}
-        data = target.read_bytes()
+        if not relative.parts:
+            try:
+                draft_fd = self._open_draft_dir(draft)
+            except FileNotFoundError:
+                raise storage_missing(draft, "") from None
+            try:
+                entries = self._entries_from_fd(draft, relative, draft_fd)
+            finally:
+                os.close(draft_fd)
+            return {"type": "directory", "path": "", "entries": entries}
+
+        try:
+            parent_fd, name = self._open_parent(draft, relative)
+        except FileNotFoundError:
+            raise file_not_found(draft, relative.as_posix()) from None
+        try:
+            data = self._read_entry(draft, relative, parent_fd, name)
+            if isinstance(data, list):
+                return {"type": "directory", "path": relative.as_posix(), "entries": data}
+        finally:
+            os.close(parent_fd)
         try:
             content = data.decode("utf-8")
             encoding = "utf-8"
@@ -194,95 +269,230 @@ class SkillDraftStore:
             encoding = "base64"
         return DraftFile(path=relative.as_posix(), content=content, encoding=encoding, size=len(data))
 
+    def _read_entry(
+        self,
+        draft: SkillDraft,
+        relative: PurePosixPath,
+        parent_fd: int,
+        name: str,
+    ) -> bytes | list[dict[str, Any]]:
+        try:
+            fd = open_file_at(parent_fd, name)
+        except FileNotFoundError:
+            raise file_not_found(draft, relative.as_posix()) from None
+        except UnsafePathError as exc:
+            raise invalid_path(relative.as_posix()) from exc
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            os.close(fd)
+            try:
+                child_fd = open_dir_at(parent_fd, name)
+            except UnsafePathError as exc:
+                raise invalid_path(relative.as_posix()) from exc
+            try:
+                return self._entries_from_fd(draft, relative, child_fd)
+            finally:
+                os.close(child_fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            raise invalid_path(relative.as_posix())
+        with os.fdopen(fd, "rb") as stream:
+            return stream.read()
+
     def write(self, draft: SkillDraft, raw_path: str, content: str) -> int:
         return self.write_bytes(draft, raw_path, content.encode("utf-8"))
 
     def write_bytes(self, draft: SkillDraft, raw_path: str, data: bytes) -> int:
         relative = normalize_relative_path(raw_path)
-        target = self._safe_target(draft, relative)
         if len(data) > self.file_max_bytes:
             raise AppError(
                 ErrorCode.DRAFT_QUOTA_EXCEEDED,
                 data={"reason": "FILE_TOO_LARGE", "path": relative.as_posix()},
             )
-        parent = target.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        if target.exists() and target.is_dir():
-            raise invalid_path(raw_path)
-        descriptor, temp_name = tempfile.mkstemp(prefix=".tmp-", dir=parent)
+        parent_fd, name = self._open_parent(draft, relative, create=True)
         try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_name, target)
-        except BaseException:
-            Path(temp_name).unlink(missing_ok=True)
-            raise
+            try:
+                info = stat_at(parent_fd, name)
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
+                    raise invalid_path(raw_path)
+            write_bytes_at(parent_fd, name, data)
+        finally:
+            os.close(parent_fd)
         self.touch_activity(draft)
         return len(data)
 
     def remove_file(self, draft: SkillDraft, raw_path: str) -> int:
         relative = normalize_relative_path(raw_path)
-        target = self._safe_target(draft, relative)
-        if not target.exists() or target.is_dir():
-            raise file_not_found(draft, relative.as_posix())
-        if target.is_symlink():
-            raise invalid_path(raw_path)
-        size = target.stat().st_size
-        target.unlink()
-        self._prune_empty_dirs(target.parent, self.draft_dir(draft))
+        try:
+            parent_fd, name = self._open_parent(draft, relative)
+        except FileNotFoundError:
+            raise file_not_found(draft, relative.as_posix()) from None
+        try:
+            try:
+                info = stat_at(parent_fd, name)
+            except FileNotFoundError:
+                raise file_not_found(draft, relative.as_posix()) from None
+            if stat.S_ISLNK(info.st_mode):
+                raise invalid_path(raw_path)
+            if stat.S_ISDIR(info.st_mode):
+                raise file_not_found(draft, relative.as_posix())
+            if not stat.S_ISREG(info.st_mode):
+                raise invalid_path(raw_path)
+            size = info.st_size
+            unlink_at(parent_fd, name)
+        finally:
+            os.close(parent_fd)
+        self._prune_empty_dirs(draft, relative.parts[:-1])
         self.touch_activity(draft)
         return size
 
     def remove_draft(self, draft: SkillDraft) -> None:
-        directory = self.draft_dir(draft)
-        if directory.is_symlink():
-            raise invalid_path(draft.key)
+        parts = self._draft_parts(draft)
         try:
-            test_data = draft_test_data_dir(directory.parent.parent, str(draft.id))
-        except ValueError as exc:
+            parent_fd = self._open_parts(parts[:-1], create=False)
+        except FileNotFoundError:
+            parent_fd = None
+        except UnsafePathError as exc:
             raise invalid_path(draft.key) from exc
-        if directory.exists():
-            shutil.rmtree(directory)
-        if test_data.parent.exists():
-            shutil.rmtree(test_data.parent)
+        if parent_fd is not None:
+            try:
+                try:
+                    info = stat_at(parent_fd, parts[-1])
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                        raise invalid_path(draft.key)
+                    shutil.rmtree(parts[-1], dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        self._remove_test_data(draft)
+
+    def _remove_test_data(self, draft: SkillDraft) -> None:
+        try:
+            agent_fd = self._open_parts(self._agent_parts(draft), create=False)
+        except FileNotFoundError:
+            return
+        except UnsafePathError as exc:
+            raise invalid_path(draft.key) from exc
+        try:
+            try:
+                tests_fd = open_dir_at(agent_fd, _TEST_DATA_DIR)
+            except FileNotFoundError:
+                return
+            except UnsafePathError as exc:
+                raise invalid_path(draft.key) from exc
+            try:
+                name = str(uuid.UUID(str(draft.id)))
+                try:
+                    info = stat_at(tests_fd, name)
+                except FileNotFoundError:
+                    return
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    raise invalid_path(draft.key)
+                shutil.rmtree(name, dir_fd=tests_fd)
+            finally:
+                os.close(tests_fd)
+        finally:
+            os.close(agent_fd)
 
     def existing_size(self, draft: SkillDraft, raw_path: str) -> int | None:
         relative = normalize_relative_path(raw_path)
-        target = self._safe_target(draft, relative)
-        if not target.exists() or target.is_dir() or target.is_symlink():
+        try:
+            parent_fd, name = self._open_parent(draft, relative)
+        except FileNotFoundError:
             return None
-        return target.stat().st_size
+        try:
+            try:
+                info = stat_at(parent_fd, name)
+            except FileNotFoundError:
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                raise invalid_path(raw_path)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            return info.st_size
+        finally:
+            os.close(parent_fd)
 
     def restore_zip(self, draft: SkillDraft, data: bytes) -> None:
         """从已提交制品还原缺失的草稿目录；先完整校验再原子换入。"""
         members = self._read_restore_members(data)
-        directory = self.draft_dir(draft)
-        if directory.is_symlink():
-            raise invalid_path(draft.key)
-        directory.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=f".restore-{draft.key}-", dir=directory.parent))
+        parts = self._draft_parts(draft)
+        try:
+            parent_fd = self._open_parts(parts[:-1], create=True)
+        except UnsafePathError as exc:
+            raise invalid_path(draft.key) from exc
+        staging_name: str | None = None
+        try:
+            try:
+                info = stat_at(parent_fd, parts[-1])
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    raise invalid_path(draft.key)
+                # 并发请求已恢复或创建了目录：保留现有内容，丢弃本次副本。
+                return
+            staging_name = self._make_staging_dir(parent_fd, draft.key)
+            self._write_restore_members(parent_fd, staging_name, members)
+            try:
+                os.rename(
+                    staging_name, parts[-1], src_dir_fd=parent_fd, dst_dir_fd=parent_fd
+                )
+            except OSError:
+                try:
+                    info = stat_at(parent_fd, parts[-1])
+                except FileNotFoundError:
+                    raise
+                if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                    return
+                raise
+            staging_name = None
+        finally:
+            if staging_name is not None:
+                shutil.rmtree(staging_name, dir_fd=parent_fd, ignore_errors=True)
+            os.close(parent_fd)
+        self.touch_activity(draft)
+
+    @staticmethod
+    def _make_staging_dir(parent_fd: int, key: str) -> str:
+        for _ in range(10):
+            name = f".restore-{key}-{secrets.token_hex(8)}"
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+                return name
+            except FileExistsError:
+                continue
+        raise FileExistsError(f"could not allocate a staging directory for draft {key}")
+
+    def _write_restore_members(
+        self,
+        parent_fd: int,
+        staging_name: str,
+        members: list[tuple[PurePosixPath, bytes]],
+    ) -> None:
+        staging_fd = open_dir_at(parent_fd, staging_name)
         try:
             for relative, payload in members:
-                target = staging.joinpath(*relative.parts)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(payload)
-            if directory.exists():
-                # 并发请求已恢复或创建了目录：保留现有内容，丢弃本次副本。
-                shutil.rmtree(staging)
-                return
-            try:
-                os.replace(staging, directory)
-            except OSError:
-                shutil.rmtree(staging, ignore_errors=True)
-                if not directory.exists():
-                    raise
-                return
-        except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
-        self.touch_activity(draft)
+                fd = staging_fd
+                owns_fd = False
+                try:
+                    for part in relative.parts[:-1]:
+                        next_fd = open_dir_at(fd, part, create=True)
+                        if owns_fd:
+                            os.close(fd)
+                        fd = next_fd
+                        owns_fd = True
+                    write_bytes_at(fd, relative.parts[-1], payload)
+                finally:
+                    if owns_fd:
+                        os.close(fd)
+        finally:
+            os.close(staging_fd)
 
     def _read_restore_members(self, data: bytes) -> list[tuple[PurePosixPath, bytes]]:
         try:
@@ -321,62 +531,85 @@ class SkillDraftStore:
         return members
 
     def export_zip(self, draft: SkillDraft) -> bytes:
-        directory = self.draft_dir(draft)
-        if not directory.is_dir():
-            raise storage_missing(draft, "")
+        try:
+            draft_fd = self._open_draft_dir(draft)
+        except FileNotFoundError:
+            raise storage_missing(draft, "") from None
         buffer = _ZipBuffer()
-        for path in sorted(directory.rglob("*")):
-            if path.is_symlink():
-                raise invalid_path(path.relative_to(directory).as_posix())
-            if not path.is_file():
-                continue
-            relative = path.relative_to(directory).as_posix()
-            info = zipfile.ZipInfo(relative, date_time=ZIP_FIXED_TIMESTAMP)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            buffer.writestr(info, path.read_bytes())
+        try:
+            for relative, payload in self._iter_files(relative=PurePosixPath(), dir_fd=draft_fd):
+                info = zipfile.ZipInfo(relative.as_posix(), date_time=ZIP_FIXED_TIMESTAMP)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                buffer.writestr(info, payload)
+        finally:
+            os.close(draft_fd)
         return buffer.bytes()
 
-    def _entries(self, draft: SkillDraft, relative: PurePosixPath) -> list[dict[str, Any]]:
-        target = self._safe_target(draft, relative)
-        entries: list[dict[str, Any]] = []
-        for child in sorted(target.iterdir(), key=lambda item: item.name):
+    def _iter_files(
+        self, *, relative: PurePosixPath, dir_fd: int
+    ) -> Iterator[tuple[PurePosixPath, bytes]]:
+        with os.scandir(dir_fd) as iterator:
+            children = sorted(iterator, key=lambda item: item.name)
+        for child in children:
+            child_relative = relative / child.name
             if child.is_symlink():
-                raise invalid_path(child.relative_to(self.draft_dir(draft)).as_posix())
-            child_path = relative / child.name
+                raise invalid_path(child_relative.as_posix())
+            info = child.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    child_fd = open_dir_at(dir_fd, child.name)
+                except UnsafePathError as exc:
+                    raise invalid_path(child_relative.as_posix()) from exc
+                try:
+                    yield from self._iter_files(relative=child_relative, dir_fd=child_fd)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(info.st_mode):
+                yield child_relative, read_bytes_at(dir_fd, child.name)
+            else:
+                raise invalid_path(child_relative.as_posix())
+
+    def _entries_from_fd(
+        self, draft: SkillDraft, relative: PurePosixPath, dir_fd: int
+    ) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        with os.scandir(dir_fd) as iterator:
+            children = sorted(iterator, key=lambda item: item.name)
+        for child in children:
+            child_relative = relative / child.name
+            if child.is_symlink():
+                raise invalid_path(child_relative.as_posix())
+            info = child.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                entry_type, size = "directory", 0
+            elif stat.S_ISREG(info.st_mode):
+                entry_type, size = "file", info.st_size
+            else:
+                raise invalid_path(child_relative.as_posix())
             entries.append(
                 {
                     "name": child.name,
-                    "path": child_path.as_posix(),
-                    "type": "directory" if child.is_dir() else "file",
-                    "size": 0 if child.is_dir() else child.stat().st_size,
+                    "path": child_relative.as_posix(),
+                    "type": entry_type,
+                    "size": size,
                 }
             )
         return entries
 
-    def _safe_target(self, draft: SkillDraft, relative: PurePosixPath) -> Path:
-        base = self.draft_dir(draft)
-        probe = base
-        for part in relative.parts:
-            probe = probe / part
-            if probe.is_symlink():
-                raise invalid_path(relative.as_posix())
-        resolved_base = base.resolve()
-        target = base.joinpath(*relative.parts)
-        resolved = target.resolve()
-        if resolved != resolved_base and resolved_base not in resolved.parents:
-            raise invalid_path(relative.as_posix())
-        return target
-
-    @staticmethod
-    def _prune_empty_dirs(directory: Path, stop: Path) -> None:
-        current = directory
-        while current != stop and current.is_dir():
+    def _prune_empty_dirs(self, draft: SkillDraft, parent_parts: tuple[str, ...]) -> None:
+        for depth in range(len(parent_parts), 0, -1):
+            prefix = (*self._draft_parts(draft), *parent_parts[:depth])
             try:
-                current.rmdir()
+                parent_fd = self._open_parts(prefix[:-1], create=False)
+            except (FileNotFoundError, UnsafePathError):
+                return
+            try:
+                os.rmdir(prefix[-1], dir_fd=parent_fd)
             except OSError:
                 return
-            current = current.parent
+            finally:
+                os.close(parent_fd)
 
 
 class _ZipBuffer:
