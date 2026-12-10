@@ -398,6 +398,8 @@ def _where(filters: AuditQueryFilters, *, view: str = "detail") -> tuple[str, di
 
 
 def _list_source(view: str, where: str, *, join_run_egress: bool) -> str:
+    if view == "operation" and join_run_egress:
+        return _operation_source(where)
     filtered = f"SELECT * FROM ({_PROJECTION_SQL}) u{where}"
     if view != "operation":
         return (
@@ -405,8 +407,7 @@ def _list_source(view: str, where: str, *, join_run_egress: bool) -> str:
             "NULL::bigint AS egress_blocked_count "
             f"FROM ({filtered}) filtered"
         )
-    grouped = _group_egress(filtered)
-    return _attach_run_egress(grouped) if join_run_egress else grouped
+    return _group_egress(filtered)
 
 
 def _group_egress(filtered: str) -> str:
@@ -439,23 +440,36 @@ def _group_egress(filtered: str) -> str:
     """
 
 
-def _attach_run_egress(grouped: str) -> str:
-    columns = ", ".join(f"entry.{column}" for column in LIST_COLUMNS)
+def _operation_source(where: str) -> str:
+    columns = ", ".join(LIST_COLUMNS)
+    visible_groups = _group_egress("SELECT * FROM visible_egress")
     return f"""
-        WITH listed AS ({grouped}), run_egress AS (
-            SELECT run_id, egress_count, egress_blocked_count
-              FROM listed
-             WHERE audit_type = 'EGRESS' AND task_id IS NULL AND run_id IS NOT NULL
+        WITH matched_runs AS (
+            SELECT * FROM ({_RUN_PROJECTION_SQL}) r{where}
+        ), matched_egress AS (
+            SELECT * FROM ({_EVENT_PROJECTION_SQL}) e{where} AND audit_type = 'EGRESS'
+        ), run_counts AS (
+            SELECT run_id, count(*) AS egress_count,
+                   count(*) FILTER (WHERE result_status IN ('BLOCKED', 'DENIED')) AS egress_blocked_count
+              FROM matched_egress
+             WHERE task_id IS NULL AND run_id IS NOT NULL
+             GROUP BY run_id
+        ), visible_egress AS (
+            SELECT e.* FROM matched_egress e
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM matched_runs r
+                  WHERE r.run_id = CASE WHEN e.task_id IS NULL THEN e.run_id END
+             )
         )
-        SELECT {columns}, entry.egress_status,
-               coalesce(egress.egress_count, entry.egress_count) AS egress_count,
-               coalesce(egress.egress_blocked_count, entry.egress_blocked_count) AS egress_blocked_count
-          FROM listed entry
-          LEFT JOIN run_egress egress ON entry.audit_type = 'RUN' AND egress.run_id = entry.run_id
-         WHERE entry.audit_type <> 'EGRESS' OR entry.task_id IS NOT NULL OR entry.run_id IS NULL
-            OR NOT EXISTS (
-                SELECT 1 FROM listed run WHERE run.audit_type = 'RUN' AND run.run_id = entry.run_id
-            )
+        SELECT {columns}, NULL::bigint AS egress_count, NULL::text AS egress_status,
+               NULL::bigint AS egress_blocked_count
+          FROM ({_EVENT_PROJECTION_SQL}) c{where} AND audit_type = 'CONFIG'
+        UNION ALL
+        SELECT {columns}, egress_count, NULL::text, egress_blocked_count
+          FROM matched_runs LEFT JOIN run_counts USING (run_id)
+        UNION ALL
+        SELECT {columns}, egress_count, egress_status, egress_blocked_count
+          FROM ({visible_groups}) g
     """
 
 
