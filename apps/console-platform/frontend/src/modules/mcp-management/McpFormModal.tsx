@@ -220,16 +220,6 @@ export function McpFormModal(props: McpFormModalProps) {
             extraText={t('mcp.form.headersJsonHint')}
           />
         </div>
-        <div className="form-field-full">
-          <Form.TextArea
-            field="capabilities_json"
-            label={t('mcp.form.capabilitiesJson')}
-            initValue="[]"
-            autosize={{ minRows: 4, maxRows: 12 }}
-            data-testid="mcp-capabilities-json"
-            extraText={t('mcp.form.capabilitiesJsonHint')}
-          />
-        </div>
         {!props.server && isAdmin ? <Form.Select
           field="user_scope"
           label={t('mcp.columns.userScope')}
@@ -286,6 +276,16 @@ export function McpFormModal(props: McpFormModalProps) {
               onChange={(value) => setCacheTtlSec(
                 typeof value === 'number' ? value : DEFAULT_TOOL_CACHE_TTL_SEC
               )}
+            />
+          </div>
+          <div className="form-field-full">
+            <Form.TextArea
+              field="capabilities_json"
+              label={t('mcp.form.capabilitiesJson')}
+              initValue="[]"
+              autosize={{ minRows: 4, maxRows: 12 }}
+              data-testid="mcp-capabilities-json"
+              extraText={t('mcp.form.capabilitiesJsonHint')}
             />
           </div>
         </div>
