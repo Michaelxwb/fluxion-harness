@@ -49,6 +49,7 @@ class AdjudicationDiagnostic:
     mode: str
     on_unavailable: str
     adjudicator: str
+    source: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +59,7 @@ class AdjudicationDiagnostic:
             "mode": self.mode,
             "on_unavailable": self.on_unavailable,
             "adjudicator": self.adjudicator,
+            "source": self.source,
         }
 
 

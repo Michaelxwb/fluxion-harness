@@ -43,6 +43,9 @@ class AdjudicationVerdict:
     decision: AdjudicationDecision
     reason: str = ""
     raw_ref: str = ""
+    #: 裁决来源（rule / llm / unavailable / builtin / mcp / policy）：由后端或策略**可选**上报，
+    #: 仅用于审计展示，不参与裁决语义；老实现不填即空串。
+    source: str = ""
 
     def __post_init__(self) -> None:
         if self.decision not in DECISIONS:
@@ -51,4 +54,6 @@ class AdjudicationVerdict:
 
 def unavailable_verdict(raw_ref: str, reason: str = "") -> AdjudicationVerdict:
     """兜底裁决：后端异常/超时/解析不到 decision 时使用，不抛到 handler 层。"""
-    return AdjudicationVerdict(decision="unavailable", reason=reason, raw_ref=raw_ref)
+    return AdjudicationVerdict(
+        decision="unavailable", reason=reason, raw_ref=raw_ref, source="unavailable"
+    )

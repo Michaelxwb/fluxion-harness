@@ -30,8 +30,10 @@ def test_request_only_carries_minimal_fields() -> None:
 
 
 def test_verdict_only_carries_minimal_fields() -> None:
+    # 最小必需集 + source：source 是后端**可选**上报的裁决来源（rule/llm/unavailable/...），
+    # 仅供审计展示、不参与裁决语义；除此之外不得引入 score/findings/trace 等附加字段。
     fields = set(AdjudicationVerdict.__dataclass_fields__)
-    assert fields == {"decision", "reason", "raw_ref"}
+    assert fields == {"decision", "reason", "raw_ref", "source"}
 
 
 def test_decisions_domain() -> None:

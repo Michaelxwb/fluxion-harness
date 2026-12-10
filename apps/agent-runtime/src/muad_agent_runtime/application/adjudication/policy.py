@@ -104,7 +104,7 @@ def _build_request(call: PreparedToolCall, definition: ToolDefinition | None) ->
 def _review_verdict(verdict: AdjudicationVerdict, reason: str, ref: str) -> AdjudicationVerdict:
     """启发式把放行升级为 review 时构造的裁决（覆盖后端 reason，保留 ref）。"""
     del verdict
-    return AdjudicationVerdict("review", reason, ref)
+    return AdjudicationVerdict("review", reason, ref, "policy")
 
 
 def _elapsed_ms(started: float) -> int:
@@ -200,21 +200,21 @@ class AdjudicationPolicy:
         if script_floor == "block":
             return self._apply(
                 AdjudicationAction.BLOCK,
-                AdjudicationVerdict("block", "阻塞式命令链（内容不可见）", self.adjudicator_ref),
+                AdjudicationVerdict("block", "阻塞式命令链（内容不可见）", self.adjudicator_ref, "policy"),
                 request,
                 _elapsed_ms(started),
             )
         if self.backend is None:
             outcome = BackendOutcome.UNAVAILABLE
             verdict = AdjudicationVerdict(
-                "unavailable", "command adjudicator unavailable", self.adjudicator_ref
+                "unavailable", "command adjudicator unavailable", self.adjudicator_ref, "unavailable"
             )
         else:
             try:
                 verdict = await self.backend.adjudicate(request)
             except Exception:  # noqa: BLE001 - 后端异常一律兜底为不可用，不抛到 handler 层
                 verdict = AdjudicationVerdict(
-                    "unavailable", "command adjudicator error", self.adjudicator_ref
+                    "unavailable", "command adjudicator error", self.adjudicator_ref, "unavailable"
                 )
             outcome = BackendOutcome(verdict.decision)
         action = settle(self.settings, outcome)
@@ -272,6 +272,7 @@ class AdjudicationPolicy:
             mode=self.settings.mode.value,
             on_unavailable=self.settings.on_unavailable.value,
             adjudicator=self.adjudicator_ref,
+            source=verdict.source,
         )
         return build_audit(
             decision=verdict.decision,

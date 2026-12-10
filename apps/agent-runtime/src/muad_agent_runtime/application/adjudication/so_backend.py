@@ -98,7 +98,10 @@ class SoAdjudicationBackend:
             return unavailable_verdict(self.adjudicator_ref, "bad_decision")
         resolved: AdjudicationDecision = decision  # type: ignore[assignment]
         reason = data.get("reason") if isinstance(data, dict) else ""
-        return AdjudicationVerdict(resolved, str(reason or ""), self.adjudicator_ref)
+        source = data.get("source") if isinstance(data, dict) else ""
+        return AdjudicationVerdict(
+            resolved, str(reason or ""), self.adjudicator_ref, str(source or "")
+        )
 
 
 def _so_ref(path: str) -> str:

@@ -157,4 +157,5 @@ class McpAdjudicationBackend:
             decision=decision,
             reason=reason if isinstance(reason, str) else "",
             raw_ref=ref,
+            source="mcp",
         )

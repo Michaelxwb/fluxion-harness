@@ -9,7 +9,10 @@ from muad_agent_runtime.application.adjudication import (
     SoAdjudicationBackend,
     build_so_backend,
 )
-from muad_agent_runtime.application.adjudication.contracts import AdjudicationRequest
+from muad_agent_runtime.application.adjudication.contracts import (
+    AdjudicationRequest,
+    AdjudicationVerdict,
+)
 from muad_agent_runtime.application.adjudication.settings import (
     AdjudicationMode,
     OnUnavailable,
@@ -108,3 +111,27 @@ async def test_so_backend_load_error_is_unavailable(monkeypatch: pytest.MonkeyPa
     verdict = await build_so_backend("/no/such/lib.so").adjudicate(_request())
     assert verdict.decision == "unavailable"
     assert verdict.raw_ref.startswith("so:")
+    assert verdict.source == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_so_backend_passes_through_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = SoAdjudicationBackend("")
+    backend._lib = object()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        backend,
+        "_invoke",
+        lambda _payload: b'{"decision":"allow","reason":"","source":"llm","score":9}',
+    )
+    verdict = await backend.adjudicate(_request())
+    assert verdict.decision == "allow"
+    assert verdict.source == "llm"  # 来源原样透传（审计用）
+    assert "score" not in AdjudicationVerdict.__dataclass_fields__  # 附加信息仍不进契约
+
+
+@pytest.mark.asyncio
+async def test_builtin_backend_reports_source() -> None:
+    from muad_agent_runtime.application.adjudication import BuiltinVerifyAdjudicationBackend
+
+    verdict = await BuiltinVerifyAdjudicationBackend().adjudicate(_request())
+    assert verdict.source == "builtin"

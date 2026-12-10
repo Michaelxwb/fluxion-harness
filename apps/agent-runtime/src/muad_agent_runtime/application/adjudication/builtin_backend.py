@@ -38,10 +38,10 @@ class BuiltinVerifyAdjudicationBackend:
         except Exception as exc:  # 防御：启发式异常也视为不可用，交由 settle 收敛
             return unavailable_verdict(self.adjudicator_ref, type(exc).__name__)
         if decision is None:
-            return AdjudicationVerdict("allow", "", self.adjudicator_ref)
+            return AdjudicationVerdict("allow", "", self.adjudicator_ref, "builtin")
         resolved: AdjudicationDecision = "block" if decision == "block" else "review"
         reason = f"builtin heuristic: {resolved}"
-        return AdjudicationVerdict(resolved, reason, self.adjudicator_ref)
+        return AdjudicationVerdict(resolved, reason, self.adjudicator_ref, "builtin")
 
 
 def verify_backend_enabled() -> bool:
