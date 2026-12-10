@@ -3,6 +3,10 @@
 > 适用提交：`feat(adjudication): 任务通道接入命令审核并按无人值守全拒`（8dc97458）
 > 验收环境：远端 dev docker（主机 `webserver` / `10.67.251.56:11300`）
 > 编写日期：2026-12-10
+> **部署状态（2026-12-10 20:02 已部署）**：代码已同步到 `/opt/muad`，DB 已迁移到 `0068`，
+> `/opt/muad/.env` 已设 `MUAD_ADJUDICATION_TASKS_ENABLED=1`，`agent-runtime`/`agent-worker` 已重建。
+> 注意：runtime 镜像缺 main 新增的 `muad_agent_tools` 包，因远端拉不到 base image 无法 rebuild，
+> 已在容器内 `pip install -e` 临时补装；后续 `--force-recreate` 前必须 rebuild 镜像，否则 runtime 会再次起不来。
 
 ## 1. 验收目标
 
@@ -29,7 +33,7 @@
 - 容器运行中：`muad-worker` / `muad-runtime` / `muad-console` / `muad-gateway` / `muad-nginx` / `biz-mcp`。
 - `/opt/muad` 是 rsync 快照（不是 git 仓库）。**当前代码不含本阶段改动**：
   - `TASKS_FLAG=0`、`BUILD_TASK=0`（`apps/agent-worker/.../agentic/tools.py` 中无相关符号）；
-  - `MIG0067=no`（无 `migrations/versions/0067_run_unattended.py`）；
+  - `MIG0068=no`（无 `migrations/versions/0068_run_unattended.py`）；
   - `muad_contracts/runtime.py` 无 `unattended`。
 - `/opt/muad/.env` 已配置 so 审核：`MUAD_ADJUDICATION_BACKEND=so`、`MODE=ENFORCE`、`ON_UNAVAILABLE=REQUIRE_HUMAN`、`ENABLED`、`SO_PATH`；**无** `MUAD_ADJUDICATION_TASKS_ENABLED`。
 - `muad-worker` 启动命令为 `uvicorn ... --reload --reload-dir /app/packages --reload-dir /app/apps/agent-worker`：改 `.py` 会热重载，但 `.env` 是启动期读取，**改环境变量必须 recreate**。
@@ -58,7 +62,7 @@ rsync -a --delete --exclude .env --exclude .git \
 W=/opt/muad/apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py
 grep -c MUAD_ADJUDICATION_TASKS_ENABLED "$W"
 grep -c _build_task_adjudication "$W"
-test -f /opt/muad/migrations/versions/0067_run_unattended.py && echo yes
+test -f /opt/muad/migrations/versions/0068_run_unattended.py && echo yes
 ```
 
 ### 3.2 打开任务通道开关
