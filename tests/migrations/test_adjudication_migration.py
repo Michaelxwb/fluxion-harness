@@ -150,8 +150,8 @@ async def test_downgrade_removes_columns(datastore_at_revision, tmp_path: Path) 
         await engine.dispose()
 
 
-def test_migration_chain_has_single_head_at_0069() -> None:
-    """迁移链必须是单头，且审核/无人值守/到期事件迁移已排到 0067/0068/0069。"""
+def test_migration_chain_has_single_head_at_0068() -> None:
+    """迁移链必须是单头，且审核/无人值守迁移已排到 0067/0068。"""
     import re
 
     revisions: set[str] = set()
@@ -164,7 +164,7 @@ def test_migration_chain_has_single_head_at_0069() -> None:
             revisions.add(revision.group(1))
         if down:
             parents.add(down.group(1))
-    assert revisions - parents == {"0069"}
+    assert revisions - parents == {"0068"}
 
 
 @_requires_db

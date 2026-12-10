@@ -45,6 +45,7 @@ def command_review_ids(run_id: object, call_id: str) -> tuple[UUID, UUID]:
 
     call_id 非空时两者稳定（重入挂起幂等）；为空（异常代理缺关联键）时退回随机 id，
     避免同一 Run 的多条审核因共用退化键而被 ``session.get`` 跳过、静默丢失。
+    代价是异常路径放弃重入幂等（重启可能重复插入中断/提示）——宁可重复也不静默丢。
     """
     if not call_id:
         return uuid4(), uuid4()
