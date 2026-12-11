@@ -4,11 +4,11 @@
 
 # MSSW 登录请求路径与签名路径分离设计
 
-> MOD-MSSW-LOGIN-SIGN-PATH-v0.1 · 2026-12-11 · 设计已确认
+> MOD-MSSW-LOGIN-SIGN-PATH-v0.2 · 2026-12-11 · 设计已确认
 
 ## 1. 需求与范围
 
-依据 [PRD v0.3](mssw-login-sign-path.prd.md) 的 US-01、FEAT-01。同一版本的 `mss-session` Adapter 支持生产网关和 SIT 直连。配置入口是 Console「项目平台 → 编辑 → 配置 JSON」，沿用项目平台现有的配置 API 和存储。
+依据 [PRD v0.4](mssw-login-sign-path.prd.md) 的 US-01、FEAT-01。同一版本的 `mss-session` Adapter 支持生产网关和 SIT 直连。配置入口是 Console「项目平台 → 编辑 → 配置 JSON」，沿用项目平台现有的配置 API 和存储。
 
 ## 2. 配置契约
 
@@ -18,7 +18,7 @@
 | `login_sign_path` | MSSW HMAC 登录 | 可省略。配置时将原样字符串用作 HMAC 的路径部分。 |
 | 省略 `login_sign_path` | 既有配置 | 从登录请求 URL 按当前规则计算签名路径。 |
 
-显式值必须是以单个 `/` 开头的路径字符串。空字符串、`null`、非字符串、完整 URL、`//` 前缀、查询参数、片段、空白、控制字符和反斜杠均由配置校验拒绝。运行时与 Console 使用同一字段约束。MSSP HMAC 继续走自身原有的路径规则，JSON 认证继续按当前请求头及请求体认证。
+显式值必须是非空字符串。管理员填写服务端验签所用的路径。运行时与 Console 使用同一字段约束。MSSP HMAC 继续走自身原有的路径规则，JSON 认证继续按当前请求头及请求体认证。
 
 ### SIT 直连
 

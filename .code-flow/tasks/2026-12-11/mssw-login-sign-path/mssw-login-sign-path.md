@@ -68,9 +68,11 @@
 - [2026-12-11] 依据已确认的设计和人工验收场景建立实施任务。
 - [2026-12-11T07:14:11.810Z] started tests=d9b13afceccc
 - [2026-12-11T07:22:16.550Z] reopen: 在独立测试分支上重新执行声明测试
+- [2026-12-11T07:37:34.491Z] reopen: 按用户要求移除额外的路径正则校验
 
 ### Verification
 
+- 移除签名路径正则后复跑声明测试，54 项通过。Ruff 与配置模型 mypy 检查通过。
 - 以 PR #42 前后的源码对比签名。旧网关、#42 直连分别在省略字段及显式配置短路径时与对应历史签名一致。
 - 在基于 221792ec 的独立测试分支复跑声明测试，63 项通过。
 - 定向 pytest 共 63 项通过，包含真实测试 HTTP、隔离 PostgreSQL 和 Redis。Ruff 与三处实现文件的 mypy 检查通过。
@@ -78,4 +80,6 @@
 - 2026-12-11T07:17:28.237Z PASS commands=1/1 executed=1 deduped=0 elapsed=43916ms tests=d9b13afceccc head=a652752ca293 dirty=1
   - mssw-login-signing PASS exit=0
 - 2026-12-11T07:23:11.281Z PASS commands=1/1 executed=1 deduped=0 elapsed=46263ms tests=d9b13afceccc head=221792ec229e dirty=1
+  - mssw-login-signing PASS exit=0
+- 2026-12-11T07:38:58.612Z PASS commands=1/1 executed=1 deduped=0 elapsed=37726ms tests=d9b13afceccc head=c2d7e1cb6afa dirty=1
   - mssw-login-signing PASS exit=0

@@ -1,15 +1,11 @@
 """Public platform settings and private account material have separate schemas."""
 
-import re
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, ValidationError, field_validator
 
 from ..types import PlatformConfig, SecretValue
-
-# A final newline must fail validation in both Pydantic and JSON Schema.
-_LOGIN_SIGN_PATH_PATTERN = re.compile(r"^/(?!/)[^?#\\\s\x00-\x1f\x7f-\x9f]*(?![\s\S])")
 
 
 class PlatformAuthError(RuntimeError):
@@ -45,9 +41,7 @@ class MSSSettings(BaseModel):
     session_endpoint: str = Field(
         default="/gateway/mss-auth-acl-service/v1/certification/login_agent", title="登录接口路径"
     )
-    login_sign_path: str = Field(
-        default_factory=str, strict=True, pattern=_LOGIN_SIGN_PATH_PATTERN, title="MSSW HMAC 登录签名路径"
-    )
+    login_sign_path: str = Field(default_factory=str, min_length=1, title="MSSW HMAC 登录签名路径")
     branch_tag: Literal["MSSP-ADAPTER", "MSSW-ADAPTER"] = Field(default="MSSP-ADAPTER", title="登录分支标识")
     csrf_header: Literal["X-CSRFToken", "x-csrf-token"] = Field(
         default="X-CSRFToken", title="业务 CSRF 请求头"

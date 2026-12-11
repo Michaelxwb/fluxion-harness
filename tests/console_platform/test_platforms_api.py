@@ -218,7 +218,7 @@ async def test_mssw_sign_path_config_roundtrip(client: AsyncClient, tenant: Tena
 
     explicit = {**config, "login_sign_path": "/v1/certification/login_agent"}
     assert (await client.put(url, json={"adapter_config": explicit}, headers=headers)).status_code == 200
-    invalid_update = {"adapter_config": {**explicit, "login_sign_path": "//example.invalid/login"}}
+    invalid_update = {"adapter_config": {**explicit, "login_sign_path": ""}}
     assert (await client.put(url, json=invalid_update, headers=headers)).status_code == 422
     detail = await client.get(url, headers=headers)
     assert detail.status_code == 200
