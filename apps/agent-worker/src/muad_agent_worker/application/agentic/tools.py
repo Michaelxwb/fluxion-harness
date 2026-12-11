@@ -411,6 +411,13 @@ def task_adjudication_settings(
     return AdjudicationSettings.parse(section)
 
 
+def _unavailable_note(settings: AdjudicationSettings) -> str:
+    """审核后端不可用时任务通道的实际后果：FAIL_OPEN 放行，其余无人值守拒绝。"""
+    if settings.on_unavailable == "FAIL_OPEN":
+        return "allow without review (on_unavailable=FAIL_OPEN)"
+    return "fail closed (unattended)"
+
+
 def _build_task_adjudication(
     registry: ToolRegistry,
     *,
@@ -427,12 +434,8 @@ def _build_task_adjudication(
         return None
     backend = None
     if settings.backend is AdjudicationBackendKind.SO:
-        try:
-            backend = build_so_backend(settings.so_path)
-        except Exception:  # noqa: BLE001 - 加载失败按 unavailable 收敛，不阻断任务启动
-            _LOGGER.warning(
-                "task adjudication so backend unavailable path=%s", settings.so_path, exc_info=True
-            )
+        # build_so_backend 是惰性构造：路径空/库缺失都不抛，真正可用性在调用点判定。
+        backend = build_so_backend(settings.so_path)
     elif settings.backend is AdjudicationBackendKind.BUILTIN:
         backend = BuiltinVerifyAdjudicationBackend()
     elif settings.backend is AdjudicationBackendKind.MCP:
@@ -440,11 +443,14 @@ def _build_task_adjudication(
         backend = mcp_adjudicator
         if backend is None:
             _LOGGER.warning(
-                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; tasks fail closed"
+                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; %s",
+                _unavailable_note(settings),
             )
     else:
         _LOGGER.warning(
-            "task adjudication backend=%s not wired; tasks fail closed", settings.backend.value
+            "task adjudication backend=%s not wired; %s",
+            settings.backend.value,
+            _unavailable_note(settings),
         )
 
     def resolve_definition(name: str) -> ToolDefinition | None:

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
@@ -22,6 +23,8 @@ from muad_agent_core.adjudication import (
 from muad_agent_core.tools import ToolPolicyDecision
 
 from .task_command_preflight import _looks_like_command
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def skill_command_text(*, argv: Sequence[str], input_json: Any) -> str:
@@ -83,17 +86,14 @@ def build_skill_adjudicator(
 ) -> AdjudicationBackend | None:
     """按冻结矩阵选择技能审核后端。
 
-    - `so`：原生库加载失败（如未部署）按不可用（None）收敛为拒，不阻断任务启动；
+    - `so`：`build_so_backend` 是惰性构造，路径空/库缺失都不抛，可用性在调用点判定；
     - `builtin`：启发式验证后端；
     - `mcp`：由调用方按冻结 catalog 装好后传入（需凭据 + McpToolBox 适配），缺则不可用。
     """
     if not settings.enabled:
         return None
     if settings.backend is AdjudicationBackendKind.SO:
-        try:
-            return build_so_backend(settings.so_path)
-        except Exception:  # noqa: BLE001 - 加载失败按不可用收敛
-            return None
+        return build_so_backend(settings.so_path)
     if settings.backend is AdjudicationBackendKind.BUILTIN:
         return BuiltinVerifyAdjudicationBackend()
     if settings.backend is AdjudicationBackendKind.MCP:
@@ -156,6 +156,10 @@ class SkillCommandAdjudicator:
         policy = snapshot.get("policy") if isinstance(snapshot, Mapping) else None
         settings = skill_adjudication_settings(policy)
         if not settings.enabled:
+            # 与 kill-switch/OFF 区分：这里是任务策略显式关闭审核，放行但留可见痕迹。
+            _LOGGER.info(
+                "skill command adjudication disabled by task policy; allowing without review"
+            )
             return ToolPolicyDecision(True)
         mcp_backend = None
         if settings.backend is AdjudicationBackendKind.MCP and self._mcp_backend_factory is not None:

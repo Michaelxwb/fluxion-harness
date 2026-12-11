@@ -586,8 +586,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [x] `tools.py` `_build_task_adjudication` 接入 `mcp_adjudicator`；`build_registry` 透传
 - [x] `run.py` `_mcp_servers(include=...)` 解析审核官凭据并构建后端
 - [x] 单测：适配器映射、角色选择、分支选择、缺失 fail-closed
-- [ ] 远端 Linux 真实 PG/Redis 跑通
-- [ ] worker 热重载后端到端确认 `adjudicator=mcp:<key>@<rev>`
+- [x] 远端 Linux 真实 PG/Redis 跑通（dev docker `muad-pytest`：`tests/agent_core/adjudication` 全绿）
+- [x] worker 热重载后端到端确认 `adjudicator=mcp:<key>@<rev>`（实测 `41c2a75e` → `mcp:cmdinspect@1`，`review`→无人值守 `DENY`）
 
 ### Spec Delta
 
@@ -597,6 +597,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Log
 - [2026-12-11] created（本轮实现，待提交/部署/远端验证）
+- [2026-12-11] 完成并接线：`_build_task_adjudication(mcp_adjudicator=…)` + `build_registry` 透传；`SnapshotMcpAdjudicatorFactory`（MCP 免模型取钥）经 `WorkerLoop` 注入到 AGENTIC（`run.py`）与 SKILL（`skill_command_adjudication.py`）两条通道。**修复激活缺陷**：`WorkerLoop._skill_command_adjudicator` 原读 `self._agentic.deps` 恒为 None（依赖实为私有 `self._deps`），导致审核官永远不可用 → 已给 `AgenticTaskExecutor` 暴露 `deps`。
+- [2026-12-11] 验证：dev docker 热重载后，定时 SKILL 任务 `41c2a75e` 命中真实审核官 `mcp:cmdinspect@1`（latency 1228ms），`review`/`on_unavailable=REQUIRE_HUMAN` → 无人值守 `DENY`/`COMMAND_BLOCKED`；`command adjudicator unavailable` 不再出现。提交 `a7929128`（与 TASK-013 同批）。
 
 ## TASK-012: SKILL/BATCH 运行期 argv 审核（一步到位 MCP）
 
@@ -667,7 +669,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [x] `build_report` 渲染审核列（decision/reason/adjudicator_ref/mode/code）
 - [x] 一致性断言（SKILL 路径 `verify_command_hash`：记录 hash 必须等于下发文本 hash；deny ⇒ 执行前抛错不执行）
 - [x] PRD FEAT-08 改写
-- [ ] 单测（已 296 passed）+ 端到端（待真实定时/批量任务验证落库与导出可见）
+- [x] 单测（`tests/agent_core/adjudication` 299 passed）+ 端到端（真实调度 `41c2a75e` 已在 `runtime.tool_call_audit` 落行；导出渲染单测覆盖）
 
 ### Spec Delta
 

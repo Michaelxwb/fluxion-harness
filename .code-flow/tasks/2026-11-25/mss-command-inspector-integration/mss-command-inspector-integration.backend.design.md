@@ -113,7 +113,7 @@ scenarios: ./mss-command-inspector-integration.scenarios.md
 
 | ID | 类型 | 描述 | 验证场景 |
 |----|------|------|---------|
-| RULE-01 | 业务规则 | 执行类调用（`effect=EXTERNAL` 且非只读）100% 经审核卡点 | S-01 |
+| RULE-01 | 业务规则 | 执行类调用 100% 经审核卡点：AGENTIC 工具按 `effect=EXTERNAL` 且非只读判定；SKILL/BATCH 在 `_run_skill` 启动前对 `frozen_argv` 无条件送审（TASK-012；skill 命令本身即执行体，不另按 effect 过滤） | S-01 |
 | RULE-02 | 系统约束 | 拿不到 allow（无后端/异常/超时/格式异常）默认不执行（fail-closed） | E-01 |
 | RULE-03 | 业务规则 | `review` 转人工，一条命令一次确认：批准后以同一 `tool_call_id`+冻结参数重放；同一命令（同 `final_command_hash`）本 Run 内再次出现直接执行、不再重复送审，失败回传真实错误 | S-02 / E-07 |
 | RULE-04 | 系统约束 | 送审文本 == 下发文本（逐字节），`final_command_hash` 不等则不执行+告警 | E-04 |
@@ -893,4 +893,4 @@ review 待确认**不再依赖 `WebchatConfirmation` 卡片载体**。**代码�
 ## 阶段 2 增补（2026-12-11）
 
 - **任务通道 MCP 审核官接线（通道后端一致性）**：`worker/agentic/{mcp,run,tools}.py` 在 `backend=mcp` 时，从**任务冻结快照的 MCP catalog** 按 `COMMAND_ADJUDICATOR` 角色定位审核官（`find_role`），把 `SnapshotMcpServer` 转成最小服务视图（鸭子类型等价 `McpServerDefinition`），凭据经 `_mcp_servers(include=...)` 一并解析进 `McpToolBox` 池，`McpAdjudicationAdapter.execute_tool_result` 走 `tools/call`；`_build_task_adjudication` 新增 `mcp_adjudicator` 入参并优先使用，`build_registry` 透传。聊天（Run）与任务（worker）通道对 `mcp`/`so`/`builtin` 语义一致。
-- **已知边界（阶段 3）**：`SKILL`/`BATCH` 直接脚本执行运行期不经审核（仅 C-01 创建期预扫；见本文"target=skill 审核只到调用级"）；任务审核裁决目前只写结构化日志、不落库（任务详情「导出链路」不可见）。两项均见 `mss-command-inspector-integration.gaps.md` §五。
+- **阶段 3 增补（2026-12-11，TASK-012/013）**：原“已知边界”两项已实现——(1) `SKILL`/`BATCH` 在 `_run_skill` 启动前对 `frozen_argv(task)` 送审（`skill_command_adjudication.py`，`mcp`/`so`/`builtin` 齐备，MCP 审核官按 `COMMAND_ADJUDICATOR` 解析并免模型取钥）；(2) 任务裁决写 `runtime.tool_call_audit`（`task_id` 非空、`run_id` 空），`build_report` 渲染裁决列，任务详情导出可见。边界仍在 argv 级（脚本内部运行期生成的命令需沙箱级拦截，另议）；详见 `mss-command-inspector-integration.gaps.md` §五。

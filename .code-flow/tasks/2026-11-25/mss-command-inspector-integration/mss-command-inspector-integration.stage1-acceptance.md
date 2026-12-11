@@ -41,8 +41,8 @@
 | **8+10 审核到期普通消息** | adc3b84f / f8e9123e | **聊天（Run）通道**里，人工审核超时后给一条普通助手消息「命令审核超时，已拒绝执行…」，并落 `COMMAND_REVIEW_RESOLVED` | E |
 | 部署回归修复 / 启发式补齐 | dbba2e01 / ea023ce0 | 审计落库、工具结果重建、`\|&` 绕过识别、日志 `mode` 字段等（多为内部正确性，见走读文档 §12.8/§12.9） | 由单测/日志间接体现 |
 
-> **通道边界（务必先读）**：只有 `TaskType.AGENTIC`（定时 `AGENT_TURN`、AGENTIC 即时任务）走 worker
-> agent 循环受审核；`SKILL` / `BATCH` 直接执行脚本**不经过** agent 工具策略，不受本阶段审核。
+> **通道边界（务必先读）**：本文件记录的是**阶段 1** 的验收范围——只有 `TaskType.AGENTIC`（定时 `AGENT_TURN`、AGENTIC 即时任务）走 worker agent 循环受审核。
+> **阶段 3 起（TASK-012/013，2026-12-11）已扩展**：`SKILL` / `BATCH` 也在 `_run_skill` 启动前对 `frozen_argv` 送审，且任务裁决已落 `runtime.tool_call_audit` 并在任务详情导出可见。下方“不经过/不落库”的表述仅描述阶段 1 至阶段 2 的边界，以本文 §1 现状为准。
 > 聊天里的同步对话走 runtime Run 通道（另有审核，`review` 会挂起文本确认等人），不是任务通道。
 
 ## 2. 端到端验收步骤（webchat + console）
@@ -139,8 +139,8 @@
 
 ## 4. 已知限制（验收时不要误判）
 
-1. 只覆盖 `TaskType.AGENTIC`；`SKILL` / `BATCH` 直接执行不经审核。
-2. 任务通道不落审计、不进任务时间线的裁决字段；`TaskTimeline` 只有原有事件级 `tool_name` / `error_code`。
+1. ~~只覆盖 `TaskType.AGENTIC`；`SKILL` / `BATCH` 直接执行不经审核。~~ **阶段 3 已扩展（TASK-012）**：`SKILL`/`BATCH` 启动前对 `frozen_argv` 送审。
+2. ~~任务通道不落审计、不进任务时间线的裁决字段~~ **阶段 3 已落地（TASK-013）**：任务裁决写 `runtime.tool_call_audit`（task 归属），任务详情导出 `tool_calls` 段可见裁决字段。
 3. 当前 `.env` 是 `backend=mcp` → 任务命令由 `cmdinspect` 审核官**真实判定**（危险拒/无害放）；`so` 库未部署、`builtin` 仅验证用。审核官不可用才 fail-closed。
 4. 模型可能改写/拒绝执行危险命令；用"执行已有脚本"（`bash /tmp/x.sh`）配合 builtin 最稳定。
 5. `/opt/muad` 是快照同步（非 git）；回滚需重新同步旧代码或回退镜像。
@@ -166,10 +166,10 @@
 
 ## 6. 阶段 3 待办（不属本次验收）
 
-本次验收覆盖 `TaskType.AGENTIC`（含任务通道 MCP 审核官接线）。以下为阶段 3 另立需求项，**不在本次验收范围**：
+本次验收覆盖 `TaskType.AGENTIC`（含任务通道 MCP 审核官接线）。以下为阶段 3 项目（第 1、2 项已于 2026-12-11 由 TASK-012/013 实现并部署，待端到端验收；第 3 项仍待办）：
 
-1. `SKILL` / `BATCH` 运行期 argv 级审核（当前只有创建期 C-01 预扫）；
-2. 任务审核裁决落库并纳入任务详情「导出链路」（当前只写结构化日志）；
-3. 多审核点聚合。
+1. ✅ `SKILL` / `BATCH` 运行期 argv 级审核（TASK-012，`skill_command_adjudication.py`）；
+2. ✅ 任务审核裁决落库并纳入任务详情「导出链路」（TASK-013，`runtime.tool_call_audit` + `build_report`）；
+3. ⬜ 多审核点聚合。
 
 详见 `mss-command-inspector-integration.gaps.md` §五。
