@@ -193,7 +193,32 @@ class AdjudicationPolicy:
     async def _adjudicate(
         self, call: PreparedToolCall, definition: ToolDefinition | None
     ) -> ToolPolicyDecision:
-        request = _build_request(call, definition)
+        return await self._adjudicate_request(_build_request(call, definition))
+
+    async def evaluate_text(
+        self,
+        *,
+        command_text: str,
+        tool_name: str,
+        call_id: str,
+        source: str = "SKILL",
+    ) -> ToolPolicyDecision:
+        """以命令文本直接送审（技能/批处理等没有 `PreparedToolCall` 的执行路径）。
+
+        复用与聊天/任务通道**完全一致**的判定：启发式 block/review 下限、后端裁决、
+        `settle` 降级矩阵，以及 `unattended` 下 review→deny。技能 argv 一律送审，
+        不套用 `_should_adjudicate`（那依赖工具注册表）。
+        """
+        request = AdjudicationRequest(
+            command_id=call_id,
+            command_text=command_text,
+            tool_name=tool_name,
+            source=source,
+            effect=str(ToolEffect.EXTERNAL),
+        )
+        return await self._adjudicate_request(request)
+
+    async def _adjudicate_request(self, request: AdjudicationRequest) -> ToolPolicyDecision:
         started = monotonic()
         # 启发式兜底（FEAT-09）：仅 ENFORCE 生效；block 链直接拦、不进后端；review 作为下限。
         script_floor = (
