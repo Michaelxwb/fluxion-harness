@@ -181,8 +181,11 @@ class AgenticToolRegistry:
         if audit is None:
             return decision
         # 阶段 1 只做结构化日志（审计落库另议）；不记录命令正文，字段与 tool_call_audit 三列对齐。
+        # `diagnostic_json` 结构为 {"adjudication": {"mode": ...}, ...}（audit.build_audit），
+        # mode 在嵌套的 adjudication 段里，不是顶层键。
         diagnostic = audit.get("diagnostic_json") or {}
-        mode = diagnostic.get("mode") if isinstance(diagnostic, dict) else None
+        adjudication_diag = diagnostic.get("adjudication") if isinstance(diagnostic, dict) else None
+        mode = adjudication_diag.get("mode") if isinstance(adjudication_diag, dict) else None
         if decision.allowed:
             _LOGGER.info(
                 "task command adjudication allowed tool=%s call_id=%s decision=%s mode=%s"

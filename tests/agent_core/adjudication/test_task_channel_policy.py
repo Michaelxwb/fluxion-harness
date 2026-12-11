@@ -79,7 +79,8 @@ _AUDIT = {
     "adjudication_decision": "review",
     "adjudicator_ref": "so:libmuad_adjudicate.so@abc123",
     "final_command_hash": "sha256:deadbeef",
-    "diagnostic_json": {"mode": "ENFORCE"},
+    # 与 audit.build_audit 的真实结构一致：mode 在嵌套的 adjudication 段里（N-04）。
+    "diagnostic_json": {"adjudication": {"mode": "ENFORCE"}},
 }
 
 

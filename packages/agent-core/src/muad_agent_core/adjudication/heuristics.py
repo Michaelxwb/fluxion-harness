@@ -65,7 +65,9 @@ def _strip_wrappers(tokens: list[str]) -> list[str]:
 
 
 def _segments(command: str) -> list[str]:
-    return [seg for seg in re.split(r"\|\||&&|[|;]", command) if seg.strip()]
+    # 双字符操作符先切（`||` / `|&` / `&&`），再切单字符 `|` / `;`；
+    # `|&` 是 `2>&1 |` 的合并写法，若不先切会让右段首词变成 `&` 而漏掉解释器。
+    return [seg for seg in re.split(r"\|\||\|&|&&|[|;]", command) if seg.strip()]
 
 
 def _looks_like_path(token: str) -> bool:
