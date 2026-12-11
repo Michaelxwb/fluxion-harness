@@ -25,7 +25,7 @@
 
 - [RULE-007] 工具结果在 Kernel 统一为 typed ToolResult/ToolError：成功正文是数据，失败由 outcome/异常表达；pipeline 不得解析正文 JSON 判断成败；outcome_parser、follow_up_messages 与 tool_failure_outcome 的正文推断删除。
 
-- [RULE-008] 上下文压缩边界统一由 ContextPlan 计算：显式当前 Run 输入/来源/活跃 Skill；pinned 不受压缩；older 可摘要；working 可 tail 压缩；受保护预算按 UTF-8 字节且超限可见。
+- [RULE-008] 上下文压缩边界统一由 ContextPlan 计算：显式当前 Run 输入/来源/活跃 Skill；pinned 不受压缩；older 可摘要；working 可 tail 压缩；受保护预算按 UTF-8 字节且超限可见。裁剪装不下时必须先尝试占位保留（保留工具名、关键参数、原大小与续读方式，消息配对不变），仍装不下才整组丢弃；省略标记须列明被省略的工具结果，不能只给计数。
 
 - [RULE-009] 开发阶段 cutover 是破坏性切换：暂停调度生产/停止 claim/收口 RUNNING/处置 WAITING_* 后删除旧 canonical_event/task_event 或重置开发库；不迁移、不保留 v1 分支；cutover 后只向前修复，回滚需重置开发库。
 
@@ -42,6 +42,10 @@
   - ✅ 可安全重试的短时限流在剩余预算内沿用原调用身份；仅因出站窗口限流结束时，保留已有正文并补充提示。普通不可重试的工具失败仍可交给 Agent 选择其他安全路径。
   - ❌ 因限流放行超限请求、重发结果未知的写入，或用限流提示覆盖独立故障。硬停止后不得继续派发工具。
 
+
+- **压缩裁剪的降级与可见性**（RULE-008）
+  - ✅ 组装不下的工具结果先替换为占位（工具名 + 关键参数 + 原字节数 + 续读方式），组的 `tool_calls` 与 `tool_call_id` 配对保持不变；真正丢弃的组在省略标记里列明工具与字节数。
+  - ❌ 直接整组删除、省略标记只写“省略 N 条”；或替换正文时丢掉配对字段，让请求序列出现孤儿 TOOL 消息。
 
 - **容量压测的副本基线由 profile 声明**：Console 的单副本基线由目标 profile 声明；Gateway/Connector 的副本按目标 profile 的 `max_replica_counts`/`process_counts` 核算；Runtime/Worker 仍可横向扩展。✅ 每轮压测前执行 `check_agent_capacity_deployment.py --live-namespace`，核对期望/实际/就绪副本与 HPA，缩容结束再施压；❌ 清单写 1 却沿用多副本，或把非目标拓扑的完成率当目标容量。
   - **单 Pod 出站并发同样按目标并发定容**：Gateway 的 `EGRESS_HTTP_MAX_CONNECTIONS × max_replicas` ≥ `workload.users × active_runs_per_user`——每个用户建会话/提交消息各占一条 Gateway→Runtime 连接，池不够时请求排队到 `PoolTimeout`（实测池不足会批量 `PoolTimeout`）。发布预检机检 `outbound-concurrency`。

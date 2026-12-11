@@ -84,8 +84,10 @@ def test_literal_search_finds_lines_and_binary_asset_has_no_preview(tmp_path: Pa
     assert "preview" not in binary and "headings" not in binary
 
 
-def test_line_page_stops_before_an_overlong_line_without_skipping(tmp_path: Path) -> None:
-    """放不进字节预算的行必须截断本页，不能让 C/D 被跳过或重复。"""
+def test_line_page_returns_an_overlong_first_line_instead_of_stalling(
+    tmp_path: Path,
+) -> None:
+    """放不进字节预算的行必须截断本页；但首行超限时仍要返回它，否则页码不前进。"""
     path = tmp_path / "long-line.txt"
     path.write_bytes(b"A\n" + b"X" * 300_000 + b"\nC\nD\n")
 
@@ -100,10 +102,42 @@ def test_line_page_stops_before_an_overlong_line_without_skipping(tmp_path: Path
     page, next_offset, truncated, total = line_page(
         path, offset_line=1, limit_lines=10, byte_limit=256
     )
-    assert page == ""
-    assert next_offset == 1
+    assert page == "X" * 300_000 + "\n"
+    assert next_offset == 2
     assert truncated is True
     assert total == 4
+
+    page, next_offset, truncated, total = line_page(
+        path, offset_line=2, limit_lines=10, byte_limit=256
+    )
+    assert page == "C\nD\n"
+    assert next_offset == 4
+    assert truncated is False
+    assert total == 4
+
+
+def test_resource_index_covers_scripts_and_config_but_not_root_metadata(
+    tmp_path: Path,
+) -> None:
+    """脚本与配置必须可见（否则模型只能猜路径），根级运行标记不进索引。"""
+    root = _package(tmp_path / "skill")
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / "fetch.py").write_text("print('x')\n" * 500, encoding="utf-8")
+    config = root / "config"
+    config.mkdir()
+    (config / "api.json").write_text('{"base": "http://x"}', encoding="utf-8")
+    (root / "READY").write_text("runtime marker", encoding="utf-8")
+
+    index, truncated = resource_index(root)
+
+    by_path = {item["path"]: item for item in index}
+    assert truncated is False
+    assert by_path["scripts/fetch.py"]["kind"] == "script"
+    assert by_path["scripts/fetch.py"]["size"] > 0
+    assert "preview" not in by_path["scripts/fetch.py"]
+    assert by_path["config/api.json"]["kind"] == "config"
+    assert "READY" not in by_path
 
 
 def test_resource_index_does_not_follow_file_symlinks(tmp_path: Path) -> None:

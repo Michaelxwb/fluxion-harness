@@ -64,6 +64,7 @@ from muad_platform_sdk.skill_access import SkillPlatformContext
 from muad_skill_sdk.skill_package import SkillPackage, SkillPackageError
 from muad_skill_sdk.skill_resources import (
     MAX_INLINE_SKILL_BYTES,
+    RESOURCE_PAGE_BYTES,
     RESOURCE_PAGE_LINES,
     ResourceNotTextError,
     line_page,
@@ -290,6 +291,7 @@ class AgenticSkillTools:
                 target,
                 offset_line=offset_line,
                 limit_lines=limit_lines,
+                byte_limit=RESOURCE_PAGE_BYTES,
             )
         except ResourceNotTextError as exc:
             raise TaskExecutionError(

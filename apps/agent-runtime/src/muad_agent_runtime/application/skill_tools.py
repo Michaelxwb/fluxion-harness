@@ -97,6 +97,7 @@ from muad_skill_sdk.skill_resources import (
     MAX_INLINE_SKILL_BYTES,
     MAX_RESOURCE_PAGE_LINES,
     MAX_SEARCH_HITS,
+    RESOURCE_PAGE_BYTES,
     RESOURCE_PAGE_LINES,
     ResourceNotTextError,
     line_page,
@@ -133,7 +134,10 @@ LOAD_SKILL_DESCRIPTION = (
 )
 READ_SKILL_RESOURCE_TOOL_DESCRIPTION = (
     "Read a text file in a skill package by key and path, page by line. "
-    "Continue with next_offset_line while truncated."
+    "Each page is also capped by bytes, so a short file with long lines still comes back "
+    "truncated. Continue with next_offset_line while truncated. "
+    "To locate a specific field or function, prefer search_skill_resource over reading the "
+    "whole file."
 )
 SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION = (
     "Literal search inside one skill package text resource; returns line hits with optional context."
@@ -569,6 +573,7 @@ class SkillToolSet:
                 target,
                 offset_line=offset_line,
                 limit_lines=limit_lines,
+                byte_limit=RESOURCE_PAGE_BYTES,
             )
         except ResourceNotTextError as exc:
             raise SkillToolError(
