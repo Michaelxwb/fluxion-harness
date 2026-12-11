@@ -7,6 +7,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from jsonschema import ValidationError as SchemaValidationError
 from jsonschema import validate
 from muad_platform_sdk import (
     MSSAdapter,
@@ -16,6 +17,8 @@ from muad_platform_sdk import (
     PlatformTarget,
     SecretValue,
 )
+from muad_platform_sdk.adapter.mss_config import MSSSettings
+from pydantic import ValidationError
 
 pytestmark = pytest.mark.integration
 
@@ -180,6 +183,81 @@ def test_schema_parity_custom_credentials():
     validate({"auth_mode": "json", "login_body": {"region": "example"}}, MSSAdapter.platform_config_schema)
 
 
+@pytest.mark.contract
+def test_login_sign_path_schema_accepts_omission_and_explicit_path():
+    schema = MSSAdapter.platform_config_schema
+    assert "default" not in schema["properties"]["login_sign_path"]
+    validate({}, schema)
+    assert not MSSSettings.model_validate({}).login_sign_path
+    path = "/v1/certification/login_agent"
+    validate({"login_sign_path": path}, schema)
+    assert MSSSettings.model_validate({"login_sign_path": path}).login_sign_path == path
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        None,
+        17,
+        True,
+        "relative/login",
+        "https://other.example/login",
+        "//other.example/login",
+        "/login?",
+        "/login#fragment",
+        "/login\n",
+        "/log in",
+        "/log\x00in",
+        "/log\\in",
+    ],
+)
+def test_login_sign_path_schema_rejects_invalid_explicit_values(value: object):
+    config = {"login_sign_path": value}
+    with pytest.raises(SchemaValidationError):
+        validate(config, MSSAdapter.platform_config_schema)
+    with pytest.raises(ValidationError):
+        MSSSettings.model_validate(config)
+
+
+@pytest.mark.parametrize("prefix", ["/gateway/mss-auth-acl-service", "/mss-auth-acl-service"])
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_mssw_login_with_gateway_and_direct_paths(platform_server, prefix, explicit):
+    server, platform, credential = platform_server
+    server.login_path = prefix + "/v1/certification/login_agent"
+    target = server.login_path + "?b=2&a=1"
+    config = {
+        **platform.adapter_config,
+        "branch_tag": "MSSW-ADAPTER",
+        "session_endpoint": target,
+        "login_body": {"agent": "test"},
+    }
+    if explicit:
+        config["login_sign_path"] = server.sign_path
+    platform = platform.model_copy(update={"adapter_config": config})
+    adapter = MSSAdapter()
+
+    session = await adapter.authenticate(platform, credential)
+
+    assert server.login_targets == [target]
+    assert server.last_login_body == {"agent": "test"}
+    assert await adapter.validate(platform, session)
+
+
+async def test_mssp_hmac_continues_using_its_gateway_sign_path(platform_server):
+    server, platform, credential = platform_server
+    platform = platform.model_copy(
+        update={"adapter_config": {**platform.adapter_config, "login_sign_path": "/different-path"}}
+    )
+
+    session = await MSSAdapter().authenticate(platform, credential)
+
+    assert server.login_targets == [server.login_path]
+    assert server.last_branch_tag == "MSSP-ADAPTER"
+    assert await MSSAdapter().validate(platform, session)
+
+
 async def test_custom_json_login_body(platform_server):
     server, platform, _ = platform_server
     server.json_login = True
@@ -189,6 +267,8 @@ async def test_custom_json_login_body(platform_server):
             "adapter_config": {
                 "csrf_enabled": True,
                 "auth_mode": "json",
+                "branch_tag": "MSSW-ADAPTER",
+                "login_sign_path": "/unused-sign-path",
                 "login_body": {"region": "platform", "enabled": True},
             }
         }
@@ -198,6 +278,7 @@ async def test_custom_json_login_body(platform_server):
     )
     session = await MSSAdapter().authenticate(platform, secret)
     assert server.last_login_body == server.expected_login_body
+    assert "Authorization" not in server.last_login_headers
     assert await MSSAdapter().validate(platform, session)
     assert secret.value not in repr(session)
 

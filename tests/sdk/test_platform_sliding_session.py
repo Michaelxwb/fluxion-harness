@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from muad_common import SharedSettings
-from muad_platform_sdk import MSSAdapter, PlatformAdapterRegistry, SecretValue
+from muad_platform_sdk import MSSAdapter, PlatformAdapterRegistry, PlatformAuthError, SecretValue
 from muad_platform_sdk.session.manager import SessionRequest
 from muad_platform_sdk.session.redis_manager import RedisPlatformSessionManager
 from muad_platform_sdk.skill_access import SkillPlatformContext
@@ -90,6 +90,31 @@ async def test_server_revocation_and_credential_rotation(platform_server, cache)
     assert manager.key(req) != manager.key(rotated)
     await manager.acquire(rotated)
     assert len(server.sessions) == 2
+
+
+async def test_sign_path_change_requires_new_login(platform_server, cache):
+    server, platform, credential = platform_server
+    redis, _, manager, _ = cache
+    platform = platform.model_copy(update={
+        "adapter_config": {**platform.adapter_config, "branch_tag": "MSSW-ADAPTER"},
+    })
+    original = await manager.acquire(request_for(platform, credential))
+    explicit_path = "/mss-auth-acl-service/v1/certification/login_agent"
+    changed = platform.model_copy(update={
+        "adapter_config": {**platform.adapter_config, "login_sign_path": explicit_path},
+    })
+    changed_request = request_for(changed, credential)
+
+    with pytest.raises(PlatformAuthError, match="PLATFORM_AUTH_REJECTED"):
+        await manager.acquire(changed_request)
+    assert server.login_targets == [server.login_path] * 2
+    assert not await redis.exists(manager.key(changed_request))
+
+    server.sign_path = explicit_path
+    renewed = await manager.acquire(changed_request)
+    assert original is not None and renewed is not None
+    assert renewed.cookie != original.cookie
+    assert server.login_targets == [server.login_path] * 3
 
 
 class ControlHandler(BaseHTTPRequestHandler):

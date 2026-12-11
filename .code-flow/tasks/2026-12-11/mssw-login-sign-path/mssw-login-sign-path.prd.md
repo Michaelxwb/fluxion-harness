@@ -1,0 +1,60 @@
+# MSSW 登录请求路径与签名路径分离 PRD
+
+> PRD-2026-12-11-01 · v0.3 · 需求已确认
+
+## 1. 文档控制
+
+| 版本 | 日期 | 变更描述 |
+| --- | --- | --- |
+| v0.1 | 2026-12-11 | 核对原改动，拟定开关、缺省行为和验收条件 |
+| v0.2 | 2026-12-11 | 按最新讨论调整为可选的鉴权入口路径 |
+| v0.3 | 2026-12-11 | 分开配置实际登录路径和 HMAC 签名路径，补充 PR #42 前后入口的验收 |
+
+## 2. 背景与目标
+
+当前 Fluxion 使用项目平台的 Base URL 和 `session_endpoint` 组成登录 POST 的 URL。HMAC 签名从该 URL 推导签名路径，现有规则覆盖网关路径和 PR #42 增加的 MSSW 直连路径。Session 健康检查使用 `health_endpoint`，Skill 的业务路径由 Skill 自身选择。
+
+目标是让管理员按项目平台独立配置实际登录路径和参与签名的路径。同一版本应支持 PR #42 前的生产网关入口和 PR #42 后的 SIT 直连入口，现有配置升级后可以继续登录。
+
+## 3. 用户与场景
+
+| 编号 | 用户故事 | 优先级 |
+| --- | --- | --- |
+| US-01 | 作为项目平台管理员，我希望在 Console「项目平台 → 编辑 → 配置 JSON」独立设置 MSSW 登录请求路径和签名路径，以便同一版本连接生产网关和 SIT 直连入口并获取 Session。 | P0 |
+
+## 4. 功能需求
+
+### FEAT-01 MSSW HMAC 登录签名路径配置
+
+在 MSSW 项目平台的 `mss-session` 配置 JSON 中增加可选字段 `login_sign_path`。实际登录 POST 由平台 Base URL 和 `session_endpoint` 决定。配置 `login_sign_path` 时，HMAC 使用所填路径，直接作为签名路径；请求查询参数和请求体沿用当前签名规则。省略时，按当前版本从实际请求 URL 推导签名路径，包括网关和 PR #42 增加的 MSSW 直连规则。
+
+| 环境 | `session_endpoint` | `login_sign_path` |
+| --- | --- | --- |
+| 生产网关，PR #42 前已支持 | `/gateway/mss-auth-acl-service/v1/certification/login_agent` | `/v1/certification/login_agent` |
+| SIT 直连，PR #42 补充支持 | `/mss-auth-acl-service/v1/certification/login_agent` | `/v1/certification/login_agent` |
+
+验收条件
+
+- [ ] Console 接受以单个 `/` 开头的签名路径，拒绝空值、完整 URL、查询参数和片段。
+- [ ] 同一构建使用上表的两组平台配置，分别发出对应路径的真实 HTTP POST。测试服务独立校验 HMAC 并返回登录 Cookie，客户端取得可用 Session。
+- [ ] 两个入口分别省略新字段时，沿用当前请求路径和签名结果并成功登录。显式填写带前缀的签名路径时，HMAC 按所填路径计算，POST 地址仍取 `session_endpoint`。
+- [ ] 添加、修改或移除签名配置后，下次获取登录态使用当前配置，旧配置生成的缓存 Session 失效。
+- [ ] MSSP 现有 HMAC 登录及 MSSW 现有 JSON 登录通过回归。签名失败沿用现有错误契约。
+- [ ] 分别在生产网关和 SIT 直连的目标环境获取新 Session，并各完成一次只读业务请求。
+
+## 6. 范围与边界
+
+范围覆盖 Console 项目平台配置 JSON、MSSW HMAC 签名和登录态获取。AK/SK 由现有凭据提供。健康检查取 `health_endpoint`，登录前启用 CSRF 时取 `csrf_endpoint`，业务路径由 Skill 指定。
+
+## 7. 依赖与评审项
+
+现场验收需要可访问的生产网关与 SIT 直连入口、具备只读权限的有效凭据，以及各环境服务端的验签路径。表中签名路径基于当前代码和已提供的验签口径，待现场确认。
+
+## 8. Existing Spec Constraints
+
+| Spec/Rule | 约束 | 对范围或验收的影响 | 状态 |
+| --- | --- | --- | --- |
+| `platform/harness-project-platform#RULE-platform-001` | 适配器负责认证与 Session，Redis 缓存可重建。 | FEAT-01 应通过实际 Session 获取验证配置生效。 | applied |
+| `secret/harness-secret#RULE-secret-001` | AK/SK 由平台凭据管理，禁止进入日志或审计快照。 | FEAT-01 新增的公共配置承载签名路径。 | applied |
+| `secret/harness-secret#RULE-002`、`secret/harness-secret#RULE-003` | 适配器鉴权错误沿用凭据与会话材料脱敏规则。 | FEAT-01 的登录失败沿用现有错误契约。 | applied |
+| `test/harness-test#RULE-test-001` | 单测覆盖规则，集成测试覆盖关键流程，人工验收使用真实构建及目标服务。 | FEAT-01 分别验证签名、配置到 Session 的链路及真实 MSSW 只读请求。 | applied |

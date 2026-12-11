@@ -195,6 +195,36 @@ async def test_create_conflicts_and_validation_do_not_persist(
     assert not (set(failed_keys) & keys), "失败的创建不得落库"
 
 
+@pytest.mark.integration
+async def test_mssw_sign_path_config_roundtrip(client: AsyncClient, tenant: TenantContext) -> None:
+    headers = _headers(tenant)
+    config = {
+        "branch_tag": "MSSW-ADAPTER",
+        "session_endpoint": "/mss-auth-acl-service/v1/certification/login_agent",
+    }
+    invalid = await client.post(
+        "/api/v1/project-platforms",
+        json=_payload(adapter_key="mss-session", adapter_config={**config, "login_sign_path": None}),
+        headers=headers,
+    )
+    assert invalid.status_code == 422
+    created = await client.post(
+        "/api/v1/project-platforms",
+        json=_payload(adapter_key="mss-session", adapter_config=config),
+        headers=headers,
+    )
+    assert created.status_code == 200
+    url = f'/api/v1/project-platforms/{created.json()["data"]["platform_id"]}'
+
+    explicit = {**config, "login_sign_path": "/v1/certification/login_agent"}
+    assert (await client.put(url, json={"adapter_config": explicit}, headers=headers)).status_code == 200
+    invalid_update = {"adapter_config": {**explicit, "login_sign_path": "//example.invalid/login"}}
+    assert (await client.put(url, json=invalid_update, headers=headers)).status_code == 422
+    detail = await client.get(url, headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["data"]["adapter_config"] == explicit
+
+
 async def test_adapter_change_invalidates_credentials_and_clears_sessions(
     client: AsyncClient,
     tenant: TenantContext,
