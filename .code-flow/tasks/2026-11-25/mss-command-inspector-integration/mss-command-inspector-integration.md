@@ -600,7 +600,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ## TASK-012: SKILL/BATCH 运行期 argv 审核（一步到位 MCP）
 
-- **Status**: deferred（下一阶段：按 skill 名单审核）
+- **Status**: in-progress
 - **Depends**: TASK-011
 - **Source**: mss-command-inspector-integration.prd.md#6.3 待办 1
 - **Scenarios**:
@@ -635,7 +635,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Log
 - [2026-12-11] created（按用户决定：一步到位 MCP；留在现有需求）
-- [2026-12-11] 用户决定：按 skill 名单的运行期审核归下一阶段，暂不接线；核心 seam `evaluate_text` + glue `skill_command_adjudication` 已落地（9d71b9d6，未接线、无行为变化）
+- [2026-12-11] 澄清：「按 skill 名单筛选」属下一阶段；TASK-012 核心（全量 SKILL/BATCH argv 运行期审核 + MCP 拿钥匙）**继续做**。核心 seam `evaluate_text` + glue `skill_command_adjudication` 已落地（9d71b9d6，尚未接线）
 
 ## TASK-013: 任务审核裁决落库（runtime.tool_call_audit）与导出可见
 

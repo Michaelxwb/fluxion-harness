@@ -43,6 +43,7 @@ from muad_platform_sdk.skill_access import SkillPlatformContext
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..application.skill_command_adjudication import SkillCommandAdjudicatorProtocol
 from ..application.batch_fanout import (
     BATCH_PLAN_KEY,
     BATCH_REF_KEY,
@@ -324,6 +325,7 @@ class SkillTaskExecutor:
         sessions: async_sessionmaker[AsyncSession] | None = None,
         settings: SharedSettings | None = None,
         artifacts: TaskArtifactClient | None = None,
+        command_adjudicator: SkillCommandAdjudicatorProtocol | None = None,
     ) -> None:
         self._resolver = resolver
         self._settings = settings or process_settings()
@@ -331,6 +333,8 @@ class SkillTaskExecutor:
         self._executor = executor or build_sandboxed_skill_executor(self._settings)
         self._fanout = fanout
         self._workspace_store = workspace_store
+        #: 技能执行前的 argv 送审（TASK-012）；None 表示不审（旧行为）。
+        self._command_adjudicator = command_adjudicator
         #: 用户可见产物登记端口：SKILL_OUTPUT_DIR 是唯一交付目录（统一 Artifact 的 Worker 半边）。
         self._artifacts = artifacts
 
@@ -387,6 +391,17 @@ class SkillTaskExecutor:
 
     async def _run_skill(self, task: TaskExecution, skill: Mapping[str, Any], source: str,
                          workspace: Path) -> dict[str, Any]:
+        # TASK-012：执行前对技能 argv 送审；需人工审核的一律拒（无人值守），不执行脚本。
+        if self._command_adjudicator is not None:
+            decision = await self._command_adjudicator(
+                task, frozen_argv(task), frozen_skill_input(task)
+            )
+            if not decision.allowed:
+                raise TaskExecutionError(
+                    decision.error_code or "COMMAND_BLOCKED",
+                    decision.reason or "command blocked by adjudication",
+                    retryable=False,
+                )
         ready_dir = await self._ready_skill(skill, source)
         request = self._skill_request(task, skill, source, workspace, ready_dir)
         key = skill.get("key")

@@ -7,14 +7,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any, Protocol
 
 from muad_agent_core.adjudication import (
     AdjudicationBackend,
+    AdjudicationBackendKind,
     AdjudicationPolicy,
     AdjudicationSettings,
+    BuiltinVerifyAdjudicationBackend,
     backend_adjudicator_ref,
+    build_so_backend,
 )
 from muad_agent_core.tools import ToolPolicyDecision
 
@@ -71,3 +74,74 @@ async def evaluate_skill_command(
         call_id=call_id,
         source="SKILL",
     )
+
+
+def build_skill_adjudicator(
+    settings: AdjudicationSettings,
+    *,
+    mcp_backend: AdjudicationBackend | None = None,
+) -> AdjudicationBackend | None:
+    """按冻结矩阵选择技能审核后端。
+
+    - `so`：原生库加载失败（如未部署）按不可用（None）收敛为拒，不阻断任务启动；
+    - `builtin`：启发式验证后端；
+    - `mcp`：由调用方按冻结 catalog 装好后传入（需凭据 + McpToolBox 适配），缺则不可用。
+    """
+    if not settings.enabled:
+        return None
+    if settings.backend is AdjudicationBackendKind.SO:
+        try:
+            return build_so_backend(settings.so_path)
+        except Exception:  # noqa: BLE001 - 加载失败按不可用收敛
+            return None
+    if settings.backend is AdjudicationBackendKind.BUILTIN:
+        return BuiltinVerifyAdjudicationBackend()
+    if settings.backend is AdjudicationBackendKind.MCP:
+        return mcp_backend
+    return None
+
+
+class SkillCommandAdjudicatorProtocol(Protocol):
+    async def __call__(
+        self, task: Any, argv: Sequence[str], input_json: Any
+    ) -> ToolPolicyDecision: ...
+
+
+class SkillCommandAdjudicator:
+    """`_run_skill` 启动前的送审器：读冻结矩阵、选后端、复用 `evaluate_text`。
+
+    MCP 后端需要凭据与 MCP 客户端（任务侧免模型取 MCP 密钥是独立步骤），
+    由 `mcp_backend_factory` 装配；未提供时 mcp 形态按不可用收敛为拒。
+    """
+
+    def __init__(
+        self,
+        *,
+        mcp_backend_factory: Callable[[Any], Awaitable[AdjudicationBackend | None]] | None = None,
+    ) -> None:
+        self._mcp_backend_factory = mcp_backend_factory
+
+    async def __call__(
+        self, task: Any, argv: Sequence[str], input_json: Any
+    ) -> ToolPolicyDecision:
+        # 延迟导入避免 application↔agentic 的导入环。
+        from .agentic.tools import task_adjudication_enabled
+
+        if not task_adjudication_enabled():
+            return ToolPolicyDecision(True)
+        snapshot = getattr(task, "execution_snapshot_json", None)
+        policy = snapshot.get("policy") if isinstance(snapshot, Mapping) else None
+        settings = skill_adjudication_settings(policy)
+        if not settings.enabled:
+            return ToolPolicyDecision(True)
+        mcp_backend = None
+        if settings.backend is AdjudicationBackendKind.MCP and self._mcp_backend_factory is not None:
+            mcp_backend = await self._mcp_backend_factory(task)
+        backend = build_skill_adjudicator(settings, mcp_backend=mcp_backend)
+        return await evaluate_skill_command(
+            argv=argv,
+            input_json=input_json,
+            settings=settings,
+            backend=backend,
+            call_id=str(getattr(task, "id", "skill")),
+        )
