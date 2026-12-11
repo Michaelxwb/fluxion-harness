@@ -162,7 +162,7 @@ _ACCEPT: list[tuple[str, Any]] = [
     ("locale.default_timezone", "America/New_York"),
     ("compaction.history_budget_tokens", 1),
     ("compaction.history_budget_tokens", 16384),
-    ("compaction.history_budget_tokens", 131072),
+    ("compaction.history_budget_tokens", 262144),
     ("compaction.tool_result.persist_threshold_bytes", 0),
 ]
 
@@ -211,7 +211,7 @@ _REJECT: list[tuple[str, Any]] = [
     ("locale.default_timezone", "Not/AZone"),
     ("compaction.history_budget_tokens", 0),
     ("compaction.history_budget_tokens", -1),
-    ("compaction.history_budget_tokens", 131073),
+    ("compaction.history_budget_tokens", 262145),
     ("compaction.history_budget_tokens", True),
     ("compaction.tool_result.persist_threshold_bytes", -1),
 ]
