@@ -294,10 +294,17 @@ class SnapshotMcpAdjudicatorFactory:
         tenant_id = getattr(task, "tenant_id", None)
         if not selected or self._credentials is None or self._mcp_http is None or tenant_id is None:
             return None
-        secret_by_id = await self._credentials.resolve_mcp_secrets(
-            tenant_id=tenant_id,
-            mcp_server_ids=tuple(s.server_id for s in selected),
-        )
+        try:
+            secret_by_id = await self._credentials.resolve_mcp_secrets(
+                tenant_id=tenant_id,
+                mcp_server_ids=tuple(s.server_id for s in selected),
+            )
+        except Exception:  # noqa: BLE001 - 取钥失败按"审核官不可用"收敛（unattended 下拒），不抛给执行器
+            logger.warning(
+                "skill MCP adjudicator credential resolution failed; treat as unavailable",
+                exc_info=True,
+            )
+            return None
         box = McpToolBox(
             {
                 s.server_id: McpServerRuntime(

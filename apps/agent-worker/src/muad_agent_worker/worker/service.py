@@ -35,6 +35,8 @@ from sqlalchemy import CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.agentic.artifacts import preview_head_tail
+from ..application.agentic.mcp import SnapshotMcpAdjudicatorFactory
+from ..application.skill_command_adjudication import SkillCommandAdjudicator
 from ..application.agentic.async_results import (
     OperationReader,
     advance_watermarks,
@@ -364,10 +366,25 @@ class WorkerLoop:
                     sessions=self._session_factory,
                     settings=self._settings,
                     artifacts=self._artifacts,
+                    command_adjudicator=self._skill_command_adjudicator(),
                 ),
                 agentic=self._agentic,
             )
         return self._executor
+
+    def _skill_command_adjudicator(self) -> SkillCommandAdjudicator:
+        """技能 argv 送审器（TASK-012）：复用 agentic 的凭据与 MCP 客户端装 MCP 审核官。
+
+        受 `MUAD_ADJUDICATION_TASKS_ENABLED` 即时 kill-switch 与冻结矩阵约束；后端不可用时
+        技能侧按无人值守收敛为拒。
+        """
+        deps = getattr(self._agentic, "deps", None)
+        return SkillCommandAdjudicator(
+            mcp_backend_factory=SnapshotMcpAdjudicatorFactory(
+                credential_resolver=getattr(deps, "credentials", None),
+                mcp_http=getattr(deps, "mcp_http", None),
+            )
+        )
 
     @property
     def instance_id(self) -> str:
