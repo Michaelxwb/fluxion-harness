@@ -2526,7 +2526,7 @@ packages/common/src/muad_common/settings.py,197,task_lease_sec,"Field(default=60
 packages/common/src/muad_common/settings.py,198,task_heartbeat_sec,"Field(default=20, ge=1)",shared-setting,environment,启动、连接、服务资源或调度节拍；重启相关服务
 packages/common/src/muad_common/settings.py,199,task_cancel_check_sec,"Field(default=2, ge=1)",shared-setting,environment,启动、连接、服务资源或调度节拍；重启相关服务
 packages/common/src/muad_common/settings.py,200,worker_poll_interval_sec,"Field(default=5, ge=1)",shared-setting,environment,启动、连接、服务资源或调度节拍；重启相关服务
-packages/common/src/muad_common/settings.py,202,model_context_window_min_tokens,"Field(default=128000, ge=1)",shared-setting,environment,启动期环境配置（§2.4 environment）
+packages/common/src/muad_common/settings.py,202,model_context_window_min_tokens,"Field(default=256000, ge=1)",shared-setting,environment,启动期环境配置（§2.4 environment）
 packages/common/src/muad_common/settings.py,203,batch_platform_limit,"Field(default=16, ge=1)",shared-setting,environment,启动、连接、服务资源或调度节拍；重启相关服务
 packages/common/src/muad_common/settings.py,204,scheduler_poll_interval_sec,"Field(default=10, ge=1)",shared-setting,environment,启动、连接、服务资源或调度节拍；重启相关服务
 packages/common/src/muad_common/settings.py,205,scheduler_batch_size,"Field(default=100, ge=1)",shared-setting,environment,启动、连接、服务资源或调度节拍；重启相关服务
@@ -2768,7 +2768,7 @@ packages/contracts/src/muad_contracts/platform_settings.py,28,COMPACTION_POLICY_
 packages/contracts/src/muad_contracts/platform_settings.py,31,RECALL_MAX_LIMIT,20,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/platform_settings.py,32,TASK_EXECUTION_TIMEOUT_MIN_SEC,1,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/platform_settings.py,33,TASK_EXECUTION_TIMEOUT_MAX_SEC,18000,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/contracts/src/muad_contracts/platform_settings.py,36,HISTORY_BUDGET_TOKENS_MAX,131072,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/contracts/src/muad_contracts/platform_settings.py,36,HISTORY_BUDGET_TOKENS_MAX,262144,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/platform_settings.py,38,HISTORY_BUDGET_RESERVE_TOKENS,4096,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/platform_settings.py,39,MIN_IDENTICAL_FAILURES,2,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/contracts/src/muad_contracts/platform_settings.py,40,MAX_IDENTICAL_FAILURES,10,python-constant,code,协议标识、枚举、schema、文本或实现常量
