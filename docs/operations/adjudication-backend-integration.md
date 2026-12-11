@@ -158,16 +158,21 @@ class AdjudicationVerdict:
 
 ### 6.1 配置分四类
 
-审核相关配置只有下面四类，部署时只需关心第 1、2 类；第 3 类在 Console 配（存库，docker / k8s 通用）；第 4 类不可配：
+审核相关配置只有下面四类，部署时只需关心第 1、2 类；第 3 类由第 1 类在运行时冻结、无独立部署入口；第 4 类不可配：
 
 | 类别 | 载体 | 是否生效 | 部署时改哪里 |
 |---|---|---|---|
-| ① 环境变量（形态 + 降级矩阵 + so 路径） | 进程环境 | **当前唯一生效入口** | docker `.env` / k8s ConfigMap |
+| ① 环境变量（形态 + 降级矩阵 + so 路径） | 进程环境 | **创建 Run/Task 时冻结进快照的输入源** | docker `.env` / k8s ConfigMap |
 | ② MCP 能力声明 | 数据库（Console 配置） | `backend=mcp` 时生效 | Console UI |
-| ③ Run 级冻结策略 | 请求 `policy_json["adjudication"]` | **代码支持但未接线** | 暂无入口 |
+| ③ Run/Task 级冻结策略 | 快照 `policy_json["adjudication"]` | **已接线**：创建时由类别①冷冻进快照，只影响新 Run/新 Task | 改类别①（影响新建）；旧对象无该键时回退 `from_env()` |
 | ④ 代码内固定 | 源码常量 / 请求属性 | 固定行为 | 不可配 |
 
-> **重要**：`ExecutorRequest.adjudication` 目前恒为 `None`，`_adjudication_policy` 永远走 `AdjudicationSettings.from_env()`。因此**类别①的环境变量是当前唯一能改变审核行为的旋钮**：6 个 `MUAD_ADJUDICATION_*` 决定 fluxion 侧"装哪种后端 + 降级矩阵"，`backend=so` 时另有 `CMDINSPECT_*` 决定内核判定行为（见下）。类别③（按 Run 冻结不同矩阵）要生效需另行接线。
+> **重要**：类别①的 6 个 `MUAD_ADJUDICATION_*` 决定 fluxion 侧"装哪种后端 + 降级矩阵"，`backend=so` 时另有 `CMDINSPECT_*` 决定内核判定行为（见下）。这些值在**创建 Run/Task 时被冻结进快照**：
+> - Run：创建时写入 `RuntimeSnapshot.policy_json["adjudication"]`，执行时经 `run.snapshot_id` 读回、透传 `ExecutorRequest.adjudication`；
+> - Task：写入 `TaskExecutionSnapshotV4.policy["adjudication"]`，执行时读回；
+> - 快照里**没有**该段（改动前的旧 Run/旧 Task）时回退 `AdjudicationSettings.from_env()`——语义等同"该对象创建时审核未配置"。
+>
+> 因此改环境变量**只影响此后新建的 Run/Task**，在飞对象继续用各自冻结的那份（RULE-08）。任务通道的 `MUAD_ADJUDICATION_TASKS_ENABLED` 是唯一例外，它是**即时 kill-switch、不冻结**（见 §6.7）。
 
 ### 6.2 环境变量全表
 
@@ -334,9 +339,15 @@ ConfigMap **不适合**承载 `.so`：它是二进制的，且单键有大小限
 
 > 声明了 `role` 的工具属于"运行时直接调用的能力"，**不会暴露给模型**，防止模型自行发现并调用。
 
-### 6.6 Run 级冻结策略（代码支持，未接线）
+### 6.6 Run/Task 级冻结策略（已接线）
 
-`AdjudicationSettings.parse()` 能解析一份 `policy_json["adjudication"]`，键名与环境变量不同：`adjudication_mode`、`on_unavailable`、`enabled`、`adjudication_backend`、`adjudication_so_path`。目前 `parse()` **没有调用方**，`ExecutorRequest.adjudication` 恒为 `None`，属预留能力。需要"按 Run 冻结不同矩阵"时，在 Run 创建处解析并传入 `ExecutorRequest.adjudication` 即可，装配层无需改。
+`AdjudicationSettings.parse()` 解析一份 `policy_json["adjudication"]`，键名与环境变量不同：`adjudication_mode`、`on_unavailable`、`enabled`、`adjudication_backend`、`adjudication_so_path`。**已接线**：
+
+- **Run**：`_create_run` 以 `AdjudicationSettings.from_env()` 冻结写入 `RuntimeSnapshot.policy_json["adjudication"]`；执行时 `_stream_run` 经 `run.snapshot_id` 读回、`adjudication_settings_of` 解析后透传 `ExecutorRequest.adjudication`（新建 / 续跑 / 队列续跑三条路径一致）。
+- **Task**：`schedule_admission` 冻结写入 `TaskExecutionSnapshotV4.policy["adjudication"]`，执行时 `_task_adjudication_settings` 读回。
+- **旧对象回退**：快照缺该段时回退 `AdjudicationSettings.from_env()`。
+
+因此改环境变量只影响此后新建的 Run/Task；在飞对象按各自冻结值执行（RULE-08）。
 
 另外两类"看似配置、实则不可配"：
 
@@ -349,10 +360,10 @@ worker 的任务执行（定时任务 `SCHEDULED`、后台/即时任务 `IMMEDIA
 
 - **两层判定顺序**：先过冻结白名单（不在白名单的工具直接 `TOOL_NOT_ALLOWED`，**绝不触达审核后端**），命中后再走命令审核；
 - **无人值守收敛**：审核策略固定 `unattended=True`，因此 `block` → 拒；`review` → 拒（`COMMAND_BLOCKED`）；`unavailable` → 按 `on_unavailable` 收敛（默认 `FAIL_CLOSED` 拒，`FAIL_OPEN`/`OBSERVE` 仍放行并计"未审核"指标）；
-- **只做结构化日志**：阶段 1 不写任务审计落库、不挂起人工、不记录命令正文，仅 `warning` 日志记录 `tool` / `error_code` / `reason`；
+- **只做结构化日志**：阶段 1 不写任务审计落库、不挂起人工、不记录命令正文；放行走 `info`、拒绝走 `warning`，均记录 `tool` / `call_id` / `decision` / `mode` / `adjudicator` / `final_hash`（拒绝另含 `code` / `reason`）；
 - **命令审核不挂起，但其他中断可能挂起**：`unattended=True` 只作用于命令审核。`agentic/run.py` 目前仅对 `SCHEDULED` 不注册 `ask_user`，`IMMEDIATE` / `BATCH` 仍可能在“问用户”中断上等待。若产品要求即时/批量也完全无人值守，应把判定从 `frozen.scheduled` 改为 `frozen.unattended`，并为“工具缺失/被拒”补 recovery 映射；当前维持现状；
 - **后端可用性**：`so` / `builtin` 形态直接构造；`mcp` 形态**尚未接线**，此时后端为 `None`、`adjudicator_ref=task:unavailable`，任务按 fail-closed 拒绝（即"开了审核但没接后端"= 全拒，符合无人值守预期）；
-- **开关**：`MUAD_ADJUDICATION_TASKS_ENABLED`（默认关）。未开启 → 行为与接入前完全一致（仅白名单）。
+- **开关**：`MUAD_ADJUDICATION_TASKS_ENABLED`（默认关）。未开启 → 行为与接入前完全一致（仅白名单）。该开关是**即时 kill-switch**：每次判定时读环境，**不随任务快照冻结**——改它立即影响后续任务执行；这与"审核矩阵随快照冻结、只影响新对象"的 RULE-08 语义不同，注意区分。
 
 > 阶段 2（未实现）：任务审计落库到时间线/事件、即时任务人工挂起与批准回写。这些需要新造一套任务侧的挂起/回放语义，不在阶段 1 范围。
 
