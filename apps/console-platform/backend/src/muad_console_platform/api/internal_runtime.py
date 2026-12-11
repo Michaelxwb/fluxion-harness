@@ -8,6 +8,7 @@ from muad_api.context import current_locale
 from muad_contracts import (
     AdmissionMaterialsRequest,
     ResolveCredentialsRequest,
+    ResolveMcpCredentialsRequest,
     ResolveDefinitionRequest,
     ResolveModelRequest,
     RuntimeExecutionRef,
@@ -21,6 +22,7 @@ from ..application.resolve_egress_service import list_platforms, resolve_egress_
 from ..application.resolve_service import ResolveService, ScheduleResolveService
 from ..application.runtime_credentials import (
     require_service_identity,
+    resolve_mcp_credentials,
     resolve_runtime_credentials,
 )
 from ..infrastructure.db import get_session
@@ -151,6 +153,20 @@ async def resolve_credentials(
     """API-09：仅受信 Runtime 可调用；按冻结的成员/凭据引用读取当前认证值。"""
     require_service_identity(x_internal_service, service_token(request))
     data = await resolve_runtime_credentials(session, tenant_id, payload)
+    return ok(request.app.state.message_catalog, data)
+
+
+@router.post("/resolve-mcp-credentials")
+async def resolve_mcp_credentials_endpoint(
+    payload: ResolveMcpCredentialsRequest,
+    request: Request,
+    tenant_id: TenantId,
+    session: Session,
+    x_internal_service: Annotated[str | None, Header()] = None,
+) -> ApiResponse[Any]:
+    """仅解析 MCP server 认证值，无需模型身份（SKILL/BATCH 审核官取钥；与 resolve-credentials 正交）。"""
+    require_service_identity(x_internal_service, service_token(request))
+    data = await resolve_mcp_credentials(session, tenant_id, payload.mcp_server_ids)
     return ok(request.app.state.message_catalog, data)
 
 

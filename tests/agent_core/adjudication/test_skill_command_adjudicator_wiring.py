@@ -136,6 +136,69 @@ class _DenyAdjudicator:
         return ToolPolicyDecision(False, reason="blocked", error_code="COMMAND_BLOCKED")
 
 
+# --- MCP 免模型取钥工厂 -----------------------------------------------------
+
+
+class _FakeCred:
+    def __init__(self, secrets: dict) -> None:
+        self._secrets = secrets
+        self.calls: list[tuple] = []
+
+    async def resolve_mcp_secrets(self, *, tenant_id, mcp_server_ids):
+        self.calls.append((tenant_id, tuple(mcp_server_ids)))
+        return {mid: self._secrets.get(mid) for mid in mcp_server_ids}
+
+
+def _cmdinspect_server_dict() -> dict:
+    return {
+        "server_id": "00000000-0000-0000-0000-0000000000aa",
+        "key": "cmdinspect",
+        "endpoint": "http://biz-mcp:8080/mcp",
+        "headers": {},
+        "secret_header": None,
+        "catalog_revision": 3,
+        "definitions": [{"name": "adjudicate_risk_scan", "retry_safety": "NON_RETRYABLE"}],
+        "capabilities": [
+            {"role": "COMMAND_ADJUDICATOR", "tool": "adjudicate_risk_scan",
+             "request_map": {"command_text": "command"},
+             "verdict_paths": {"decision": "decision", "reason": "reason"}},
+        ],
+    }
+
+
+async def test_snapshot_factory_builds_mcp_backend() -> None:
+    import httpx
+
+    from muad_agent_worker.application.agentic.mcp import SnapshotMcpAdjudicatorFactory
+
+    server = _cmdinspect_server_dict()
+    mr = SimpleNamespace(server_id=server["server_id"])
+    cred = _FakeCred({mr.server_id: "s3cr3t"})
+    http = httpx.AsyncClient()
+    try:
+        factory = SnapshotMcpAdjudicatorFactory(credential_resolver=cred, mcp_http=http)
+        task = SimpleNamespace(
+            tenant_id="t-1", execution_snapshot_json={"mcp": [server]}
+        )
+        backend = await factory(task)
+    finally:
+        await http.aclose()
+
+    assert backend is not None
+    assert backend.adjudicator_ref == "mcp:cmdinspect@3"
+    assert cred.calls and cred.calls[0][0] == "t-1"
+
+
+async def test_snapshot_factory_none_without_role_or_tenant() -> None:
+    from muad_agent_worker.application.agentic.mcp import SnapshotMcpAdjudicatorFactory
+
+    no_role = _cmdinspect_server_dict()
+    no_role["capabilities"] = [{"role": "OTHER", "tool": "x"}]
+    f = SnapshotMcpAdjudicatorFactory(credential_resolver=_FakeCred({}), mcp_http=object())
+    assert await f(SimpleNamespace(tenant_id="t", execution_snapshot_json={"mcp": [no_role]})) is None
+    assert await f(SimpleNamespace(execution_snapshot_json={"mcp": [_cmdinspect_server_dict()]})) is None
+
+
 async def test_run_skill_denies_before_execution() -> None:
     pytest.importorskip("resource")  # worker.executor 依赖 sandbox；Windows 跳过
     from muad_agent_worker.worker.executor import SkillTaskExecutor, TaskExecutionError

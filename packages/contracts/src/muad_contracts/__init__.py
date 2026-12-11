@@ -125,6 +125,7 @@ from .im import (
 from .resolve import (
     AdmissionMaterialsRequest,
     ResolveCredentialsRequest,
+    ResolveMcpCredentialsRequest,
     ResolvedAgent,
     ResolveDefinitionRequest,
     ResolveDefinitionResponse,
@@ -402,6 +403,7 @@ __all__ = [
     "NonCanonicalJsonError",
     "PageMeta",
     "ResolveCredentialsRequest",
+    "ResolveMcpCredentialsRequest",
     "ResolveDefinitionRequest",
     "ResolveDefinitionResponse",
     "ResolvedAgent",

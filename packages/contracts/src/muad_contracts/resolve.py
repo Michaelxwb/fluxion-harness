@@ -265,3 +265,13 @@ class ResolveCredentialsRequest(ContractModel):
         ):
             raise ValueError("frozen member credential references must be provided together")
         return self
+
+
+class ResolveMcpCredentialsRequest(ContractModel):
+    """仅解析 MCP server 认证值**不需要模型身份**（供 SKILL/BATCH 的审核官取密钥）。
+
+    与 `ResolveCredentialsRequest` 解耦：任务/技能执行没有模型，不能走"按模型解析"那套。
+    归属仍由 Console 按 `X-Tenant-Id` 头 + 服务身份复核，`mcp_server_ids` 必须是本租户的。
+    """
+
+    mcp_server_ids: list[UUID] = Field(default_factory=list)

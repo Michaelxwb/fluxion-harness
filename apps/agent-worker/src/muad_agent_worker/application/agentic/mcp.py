@@ -271,11 +271,51 @@ def build_mcp_adjudicator(
     return McpAdjudicationBackend(resolved, McpAdjudicationAdapter(box))
 
 
+class SnapshotMcpAdjudicatorFactory:
+    """从任务/执行快照的 `mcp` 目录按 `COMMAND_ADJUDICATOR` 角色装 MCP 审核官。
+
+    与聊天/AGENTIC 一致，只是技能任务无模型：用免模型的 `resolve_mcp_secrets` 取钥。
+    找不到审核官 / 无凭据客户端 / 无 MCP 客户端时返回 None（调用方按不可用收敛为拒）。
+    """
+
+    def __init__(self, *, credential_resolver: Any, mcp_http: Any) -> None:
+        self._credentials = credential_resolver
+        self._mcp_http = mcp_http
+
+    async def __call__(self, task: Any) -> "AdjudicationBackend | None":
+        from muad_agent_core.adjudication import COMMAND_ADJUDICATOR
+
+        snapshot = getattr(task, "execution_snapshot_json", None) or {}
+        raw = snapshot.get("mcp") or ()
+        servers = [
+            SnapshotMcpServer.model_validate(d) for d in raw if isinstance(d, Mapping)
+        ]
+        selected = [s for s in servers if declares_role(s, COMMAND_ADJUDICATOR)]
+        tenant_id = getattr(task, "tenant_id", None)
+        if not selected or self._credentials is None or self._mcp_http is None or tenant_id is None:
+            return None
+        secret_by_id = await self._credentials.resolve_mcp_secrets(
+            tenant_id=tenant_id,
+            mcp_server_ids=tuple(s.server_id for s in selected),
+        )
+        box = McpToolBox(
+            {
+                s.server_id: McpServerRuntime(
+                    server=s, auth_secret=secret_by_id.get(s.server_id)
+                )
+                for s in selected
+            },
+            self._mcp_http,
+        )
+        return build_mcp_adjudicator(selected, secret_by_id, box)
+
+
 __all__ = [
     "McpServerRuntime",
     "McpToolBox",
     "McpToolError",
     "McpAdjudicationAdapter",
+    "SnapshotMcpAdjudicatorFactory",
     "build_mcp_adjudicator",
     "declares_role",
     "frozen_mcp_tool_schema",
