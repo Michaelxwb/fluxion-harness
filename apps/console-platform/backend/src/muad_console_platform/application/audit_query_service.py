@@ -32,7 +32,10 @@ DETAIL_ONLY_TYPES = frozenset({"MODEL", "TOOL"})
 AUDIT_VIEWS = frozenset({"operation", "detail"})
 # 归一后的执行结果域（docs/07 §10.11）：SUCCESS / FAILED / BLOCKED / 领域错误码；
 # RUNNING / CANCELLED 只由操作行（Run）产出，作为筛选取值的加法扩展。
-RESULT_STATUSES = frozenset({"SUCCESS", "FAILED", "DENIED", "BLOCKED", "RUNNING", "CANCELLED"})
+RESULT_STATUSES = frozenset({
+    "SUCCESS", "FAILED", "DENIED", "BLOCKED", "RUNNING", "CANCELLED",
+    "QUEUED", "WAITING_EXTERNAL", "WAITING_HUMAN",
+})
 
 _TIME_FIELDS = ("occurred_at", "started_at", "finished_at")
 

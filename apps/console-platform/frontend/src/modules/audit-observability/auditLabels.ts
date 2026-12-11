@@ -60,7 +60,10 @@ export function auditStatusOptions(t: Translate): Record<string, StatusTagOption
     DENIED: { color: 'red', label: t('audit.resultStatus.DENIED') },
     BLOCKED: { color: 'red', label: t('audit.resultStatus.BLOCKED') },
     RUNNING: { color: 'blue', label: t('audit.resultStatus.RUNNING') },
-    CANCELLED: { color: 'grey', label: t('audit.resultStatus.CANCELLED') }
+    CANCELLED: { color: 'grey', label: t('audit.resultStatus.CANCELLED') },
+    QUEUED: { color: 'grey', label: t('audit.resultStatus.QUEUED') },
+    WAITING_EXTERNAL: { color: 'blue', label: t('audit.resultStatus.WAITING_EXTERNAL') },
+    WAITING_HUMAN: { color: 'amber', label: t('audit.resultStatus.WAITING_HUMAN') }
   };
 }
 

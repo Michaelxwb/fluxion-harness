@@ -83,7 +83,10 @@ const RESULT_COLORS: Record<string, StatusTagOption['color']> = {
   DENIED: 'red',
   BLOCKED: 'red',
   RUNNING: 'blue',
-  CANCELLED: 'grey'
+  CANCELLED: 'grey',
+  QUEUED: 'grey',
+  WAITING_EXTERNAL: 'blue',
+  WAITING_HUMAN: 'amber'
 };
 
 /** 登记过词条的资源类型取值（与筛选栏同一登记域），用于判定详情行是否取词条。 */

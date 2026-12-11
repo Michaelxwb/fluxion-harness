@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import pytest
 import sqlalchemy as sa
 from muad_agent_worker.application.delivery_routes import upsert_delivery_route
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
@@ -31,7 +32,10 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from muad_console_platform.infrastructure.models.channel import BotAccount, ChannelIdentity
+from muad_console_platform.infrastructure.models.control import AgentDefinition, ModelDefinition, PlatformUser
 from muad_contracts import (
+    DeliveryRouteInput,
     HumanInteractionStatus,
     TaskStatus,
     TerminalStatus,
@@ -288,20 +292,99 @@ async def test_final_delivery_carries_the_route_target_key(tenant: TenantContext
     assert body["target_key"] == delivery_target_key(sample_route())
 
 
+async def _bind_wecom(tenant: TenantContext, schedule: TaskSchedule) -> uuid.UUID:
+    """真实的租户、用户、Agent、机器人绑定和投递路由。"""
+    label = uuid.uuid4().hex
+    bot_id = f"test-bot-{label}"
+    async with tenant.session_factory() as session, session.begin():
+        model = ModelDefinition(tenant_id=tenant.tenant_id, key=label, name=label, model_id="model")
+        session.add(model)
+        session.add(PlatformUser(
+            id=schedule.owner_user_id, tenant_id=tenant.tenant_id, user_code=label, display_name=label,
+        ))
+        await session.flush()
+        session.add(AgentDefinition(
+            id=schedule.agent_id, tenant_id=tenant.tenant_id,
+            key=label, name=label, instructions="", model_id=model.id,
+        ))
+        await session.flush()
+        bot = BotAccount(
+            tenant_id=tenant.tenant_id, channel="WECOM", name=label, bot_id=bot_id,
+            agent_id=schedule.agent_id,
+        )
+        session.add(bot)
+        await session.flush()
+        session.add(ChannelIdentity(
+            tenant_id=tenant.tenant_id, channel="WECOM", identity_key=label,
+            external_user_id=label, bot_account_id=bot.id, platform_user_id=schedule.owner_user_id,
+        ))
+        return await upsert_delivery_route(
+            session, tenant_id=tenant.tenant_id, platform_user_id=schedule.owner_user_id,
+            route=DeliveryRouteInput(channel="WECOM", bot_id=bot_id, external_user_id=label),
+        )
+
+
+@pytest.mark.parametrize("status", list(TerminalStatus))
 async def test_webchat_none_intent_creates_no_delivery_and_never_pushes(
-    tenant: TenantContext,
+    tenant: TenantContext, status: TerminalStatus,
 ) -> None:
-    """WebChat/MSSWWEB（NONE）不建投递、不推聊天流：结果只在任务中心 pull。"""
+    """NONE 对已绑定企微的执行者同样生效。"""
     schedule, revision = await seed_schedule(tenant, intent="NONE", route_id=None)
-    execution = await scheduled_execution(tenant, schedule, revision)
+    await _bind_wecom(tenant, schedule)
+    execution = await scheduled_execution(
+        tenant, schedule, revision, agent_id=schedule.agent_id, actor_user_id=schedule.owner_user_id,
+    )
 
-    assert await finish(tenant, execution) is True
-
+    assert await finish(tenant, execution, status=status) is True
     assert await _deliveries(tenant, execution.id) == []
     loop, calls = _loop(tenant, _handler(200))
     assert await loop.run_once() is None
     assert calls == []
-    assert (await fetch_task(tenant, execution.id)).status == "COMPLETED"
+    assert (await fetch_task(tenant, execution.id)).status == status
+
+
+async def test_scheduled_text_uses_configured_route_when_user_has_another_binding(
+    tenant: TenantContext,
+) -> None:
+    configured = await _route(tenant)
+    schedule, revision = await seed_schedule(tenant, route_id=configured)
+    await _bind_wecom(tenant, schedule)
+    execution = await scheduled_execution(
+        tenant, schedule, revision, agent_id=schedule.agent_id, actor_user_id=schedule.owner_user_id,
+    )
+
+    assert await finish(tenant, execution)
+    [delivery] = await _deliveries(tenant, execution.id)
+    assert delivery.delivery_route_id == configured
+
+
+@pytest.mark.parametrize("intent", ["NONE", "PUSH"])
+async def test_stale_text_delivery_cannot_override_frozen_schedule_target(
+    tenant: TenantContext, intent: str,
+) -> None:
+    configured = await _route(tenant) if intent == "PUSH" else None
+    schedule, revision = await seed_schedule(tenant, intent=intent, route_id=configured)
+    execution = await scheduled_execution(
+        tenant, schedule, revision, agent_id=schedule.agent_id, actor_user_id=schedule.owner_user_id,
+    )
+    assert await finish(tenant, execution)
+    expected = [configured] if configured else []
+    bound_route = await _bind_wecom(tenant, schedule)
+    assert [row.delivery_route_id for row in await _deliveries(tenant, execution.id)] == expected
+    async with tenant.session_factory() as session, session.begin():
+        session.add(TaskDelivery(
+            tenant_id=tenant.tenant_id, execution_id=execution.id, delivery_route_id=bound_route,
+            delivery_key=f"execution:{execution.id}:final", delivery_kind="PUSH",
+        ))
+    loop, calls = _loop(tenant, _handler(200))
+    await loop.run_once()
+    await loop.run_once()
+    rows = {row.delivery_route_id: row for row in await _deliveries(tenant, execution.id)}
+    assert rows[bound_route].status == "CANCELLED"
+    assert rows[bound_route].attempt_count == 0
+    assert len(calls) == len(expected)
+    if configured:
+        assert rows[configured].status == "SENT"
 
 
 def _handler(status_code: int) -> Any:
@@ -394,6 +477,7 @@ async def test_answered_question_delivery_is_cancelled_not_sent(tenant: TenantCo
 async def test_webchat_schedule_never_enqueues_a_human_question(tenant: TenantContext) -> None:
     """NONE 来源的等待只在任务中心可见：发现逻辑不建投递、不推送。"""
     schedule, revision = await seed_schedule(tenant, intent="NONE", route_id=None)
+    await _bind_wecom(tenant, schedule)
     execution = await waiting_execution(tenant, schedule, revision)
     await open_interaction(tenant, execution)
 

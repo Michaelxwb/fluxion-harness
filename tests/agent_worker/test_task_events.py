@@ -20,7 +20,7 @@ from muad_agent_worker.application.task_events import (
     append_events,
 )
 from muad_agent_worker.infrastructure.models.task import TaskEvent
-from sqlalchemy import select
+from sqlalchemy import null, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_worker.conftest import TenantContext
@@ -73,6 +73,7 @@ async def test_same_entity_appends_are_serialized(tenant: TenantContext) -> None
 
     events = await fetch_events(tenant, task.id)
     assert sorted(event.seq for event in events) == [1, 2]
+    assert task.trace_id and {event.trace_id for event in events} == {task.trace_id}
 
 
 async def test_concurrent_appends_never_duplicate_seq(tenant: TenantContext) -> None:
@@ -277,9 +278,10 @@ async def test_payload_is_redacted(tenant: TenantContext) -> None:
     assert "sk-live-1234567890" not in str(stored)
 
 
-async def test_trace_id_is_persisted(tenant: TenantContext) -> None:
-    """事件可携带 trace_id。"""
-    task = await persist_task(tenant)
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_trace_id_is_persisted(tenant: TenantContext, legacy: bool) -> None:
+    """Prefer the execution trace and retain explicit evidence for a legacy execution."""
+    task = await persist_task(tenant, **({"trace_id": null()} if legacy else {}))
     async with tenant.session_factory() as session:
         async with session.begin():
             await append_events(
@@ -295,7 +297,8 @@ async def test_trace_id_is_persisted(tenant: TenantContext) -> None:
                 ],
             )
 
-    assert (await fetch_events(tenant, task.id))[0].trace_id == "trace-abc"
+    expected = "trace-abc" if legacy else task.trace_id
+    assert expected and (await fetch_events(tenant, task.id))[0].trace_id == expected
 
 
 async def test_occurred_at_is_business_time(tenant: TenantContext) -> None:

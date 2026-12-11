@@ -2,7 +2,7 @@
 
 不建宽表、不做物化视图：查询时把 `control.config_audit_log` 与
 `runtime.{tool_call_audit,egress_audit,model_invocation_audit}` UNION ALL 到同一字段集，
-操作视图再 UNION 一条 `runtime.run_record` 操作行；Actor/Agent 名称在同一 SQL 内 JOIN 补齐
+操作视图再 UNION `runtime.run_record` 与 `task.task_execution` 操作行；Actor/Agent 名称在同一 SQL 内 JOIN 补齐
 （一次往返，不做逐行关联查询）。导出与详情固定只用四表事件投影，不受列表视图影响。
 """
 
@@ -96,7 +96,7 @@ SELECT
         WHEN t.status IN ('ERROR', 'FAILED') THEN 'FAILED'
         ELSE t.status
     END,
-    COALESCE(r.trace_id, ev.trace_id),
+    CASE WHEN t.task_id IS NULL THEN r.trace_id ELSE COALESCE(tx.trace_id, ev.trace_id) END,
     t.tool_name,
     t.create_time,
     t.start_time,
@@ -108,13 +108,13 @@ SELECT
     NULL::uuid
   FROM runtime.tool_call_audit t
   LEFT JOIN runtime.run_record r ON r.id = t.run_id
-  LEFT JOIN task.task_execution tx ON tx.id = t.task_id
+  LEFT JOIN task.task_execution tx ON tx.id = t.task_id AND tx.tenant_id = t.tenant_id
   LEFT JOIN LATERAL (
       SELECT e.trace_id
         FROM task.task_event e
        WHERE e.entity_type = 'EXECUTION'
-         AND e.entity_id = t.task_id
-         AND e.trace_id IS NOT NULL
+         AND e.entity_id = t.task_id AND e.tenant_id = t.tenant_id
+         AND NOT e.is_deleted AND NULLIF(e.trace_id, '') IS NOT NULL AND tx.trace_id IS NULL
        ORDER BY e.seq
        LIMIT 1
   ) ev ON true
@@ -140,7 +140,7 @@ SELECT
         WHEN g.result_status IN ('ERROR', 'FAILED') THEN 'FAILED'
         ELSE g.result_status
     END,
-    COALESCE(r.trace_id, ev.trace_id),
+    CASE WHEN g.task_id IS NULL THEN r.trace_id ELSE COALESCE(tx.trace_id, ev.trace_id) END,
     g.target,
     g.create_time,
     g.create_time,
@@ -152,13 +152,13 @@ SELECT
     g.business_trace_id
   FROM runtime.egress_audit g
   LEFT JOIN runtime.run_record r ON r.id = g.run_id
-  LEFT JOIN task.task_execution tx ON tx.id = g.task_id
+  LEFT JOIN task.task_execution tx ON tx.id = g.task_id AND tx.tenant_id = g.tenant_id
   LEFT JOIN LATERAL (
       SELECT e.trace_id
         FROM task.task_event e
        WHERE e.entity_type = 'EXECUTION'
-         AND e.entity_id = g.task_id
-         AND e.trace_id IS NOT NULL
+         AND e.entity_id = g.task_id AND e.tenant_id = g.tenant_id
+         AND NOT e.is_deleted AND NULLIF(e.trace_id, '') IS NOT NULL AND tx.trace_id IS NULL
        ORDER BY e.seq
        LIMIT 1
   ) ev ON true
@@ -184,7 +184,7 @@ SELECT
         WHEN m.status IN ('ERROR', 'FAILED') THEN 'FAILED'
         ELSE m.status
     END,
-    COALESCE(r.trace_id, ev.trace_id),
+    CASE WHEN m.task_id IS NULL THEN r.trace_id ELSE COALESCE(tx.trace_id, ev.trace_id) END,
     m.provider || '/' || m.model,
     m.create_time,
     m.create_time,
@@ -196,13 +196,13 @@ SELECT
     NULL::uuid
   FROM runtime.model_invocation_audit m
   LEFT JOIN runtime.run_record r ON r.id = m.run_id
-  LEFT JOIN task.task_execution tx ON tx.id = m.task_id
+  LEFT JOIN task.task_execution tx ON tx.id = m.task_id AND tx.tenant_id = m.tenant_id
   LEFT JOIN LATERAL (
       SELECT e.trace_id
         FROM task.task_event e
        WHERE e.entity_type = 'EXECUTION'
-         AND e.entity_id = m.task_id
-         AND e.trace_id IS NOT NULL
+         AND e.entity_id = m.task_id AND e.tenant_id = m.tenant_id
+         AND NOT e.is_deleted AND NULLIF(e.trace_id, '') IS NOT NULL AND tx.trace_id IS NULL
        ORDER BY e.seq
        LIMIT 1
   ) ev ON true
@@ -252,8 +252,47 @@ SELECT
    AND r.is_deleted = false
 """
 
+# 后台执行与对话运行共用 RUN 审计类型，owner 仍保持独立。
+_TASK_PROJECTION_SQL = """
+SELECT
+    tx.id AS audit_id, 'RUN' AS audit_type, 'TASK' AS resource_type,
+    tx.id::text AS resource_id, tx.actor_user_id AS actor_user_id,
+    pu.display_name AS actor_name, tx.agent_id AS agent_id, ad.name AS agent_name,
+    'BACKGROUND_TASK' AS action,
+    CASE tx.status WHEN 'COMPLETED' THEN 'SUCCESS' ELSE tx.status END AS result_status,
+    COALESCE(tx.trace_id, ev.trace_id) AS trace_id, 'TASK/' || tx.id::text AS target,
+    COALESCE(tx.started_at, tx.create_time) AS occurred_at,
+    tx.started_at AS started_at, tx.finished_at AS finished_at,
+    CASE WHEN tx.started_at IS NOT NULL AND tx.finished_at IS NOT NULL
+         THEN (EXTRACT(EPOCH FROM (tx.finished_at - tx.started_at)) * 1000)::bigint
+         ELSE NULL::bigint END AS latency_ms,
+    NULL::uuid AS run_id, tx.id AS task_id,
+    left(COALESCE(NULLIF(tx.input_json->>'prompt', ''),
+                  NULLIF(tx.input_json->>'text', ''), frozen.skill_key), 120) AS summary,
+    NULL::uuid AS business_trace_id
+  FROM task.task_execution tx
+  LEFT JOIN control.platform_user pu ON pu.id = tx.actor_user_id AND pu.tenant_id = tx.tenant_id
+  LEFT JOIN control.agent_definition ad ON ad.id = tx.agent_id AND ad.tenant_id = tx.tenant_id
+  LEFT JOIN LATERAL (
+      SELECT e.trace_id FROM task.task_event e
+       WHERE e.tenant_id = tx.tenant_id AND e.entity_type = 'EXECUTION'
+         AND e.entity_id = tx.id AND e.is_deleted = false
+         AND NULLIF(e.trace_id, '') IS NOT NULL AND tx.trace_id IS NULL
+       ORDER BY e.seq LIMIT 1
+  ) ev ON true
+  LEFT JOIN LATERAL (
+      SELECT skill->>'key' AS skill_key
+        FROM jsonb_array_elements(tx.execution_snapshot_json->'skills') skill
+       WHERE skill->>'skill_id' = tx.skill_id::text LIMIT 1
+  ) frozen ON true
+ WHERE tx.tenant_id = :tenant_id AND tx.is_deleted = false
+"""
+
 # 列表投影：事件行 + 操作行；导出与详情固定只用上面的四表事件投影。
-_PROJECTION_SQL = f"{_EVENT_PROJECTION_SQL}\n\nUNION ALL\n{_RUN_PROJECTION_SQL}"
+_PROJECTION_SQL = (
+    f"{_EVENT_PROJECTION_SQL}\n\nUNION ALL\n{_RUN_PROJECTION_SQL}"
+    f"\n\nUNION ALL\n{_TASK_PROJECTION_SQL}"
+)
 
 # 详情按 `audit_type` 定位来源表：4 张表的 UUID 不互通，来源表必须显式指定，不猜表。
 # 每类只取该来源表独有字段 + 原始 run_id/task_id（关联可读性判定用，config 无关联）。
@@ -389,7 +428,7 @@ def _where(filters: AuditQueryFilters, *, view: str = "detail") -> tuple[str, di
             " OR trace_id ILIKE :keyword OR actor_name ILIKE :keyword"
             " OR actor_user_id::text ILIKE :keyword OR agent_name ILIKE :keyword"
             " OR agent_id::text ILIKE :keyword OR resource_id::text ILIKE :keyword"
-            " OR target ILIKE :keyword)"
+            " OR target ILIKE :keyword OR summary ILIKE :keyword)"
         )
         params["keyword"] = f"%{filters.keyword}%"
     if not clauses:
@@ -397,9 +436,9 @@ def _where(filters: AuditQueryFilters, *, view: str = "detail") -> tuple[str, di
     return " WHERE " + " AND ".join(clauses), params
 
 
-def _list_source(view: str, where: str, *, join_run_egress: bool) -> str:
-    if view == "operation" and join_run_egress:
-        return _operation_source(where)
+def _list_source(view: str, where: str, *, audit_type: str | None) -> str:
+    if view == "operation" and audit_type in (None, "RUN"):
+        return _operation_source(where, run_only=audit_type == "RUN")
     filtered = f"SELECT * FROM ({_PROJECTION_SQL}) u{where}"
     if view != "operation":
         return (
@@ -440,26 +479,40 @@ def _group_egress(filtered: str) -> str:
     """
 
 
-def _operation_source(where: str) -> str:
+def _operation_source(where: str, *, run_only: bool) -> str:
     columns = ", ".join(LIST_COLUMNS)
+    run_egress = (
+        "runtime.egress_audit WHERE tenant_id = :tenant_id AND is_deleted = false"
+        if run_only else "matched_egress WHERE true"
+    )
     visible_groups = _group_egress("SELECT * FROM visible_egress")
     return f"""
         WITH matched_runs AS (
             SELECT * FROM ({_RUN_PROJECTION_SQL}) r{where}
+        ), matched_tasks AS (
+            SELECT * FROM ({_TASK_PROJECTION_SQL}) t{where}
         ), matched_egress AS (
             SELECT * FROM ({_EVENT_PROJECTION_SQL}) e{where} AND audit_type = 'EGRESS'
         ), run_counts AS (
             SELECT run_id, count(*) AS egress_count,
                    count(*) FILTER (WHERE result_status IN ('BLOCKED', 'DENIED')) AS egress_blocked_count
-              FROM matched_egress
-             WHERE task_id IS NULL AND run_id IS NOT NULL
+              FROM {run_egress}
+               AND task_id IS NULL AND run_id IN (SELECT run_id FROM matched_runs)
              GROUP BY run_id
+        ), task_counts AS (
+            SELECT task_id, count(*) AS egress_count,
+                   count(*) FILTER (WHERE result_status IN ('BLOCKED', 'DENIED')) AS egress_blocked_count
+              FROM runtime.egress_audit
+             WHERE tenant_id = :tenant_id AND is_deleted = false
+               AND task_id IN (SELECT task_id FROM matched_tasks)
+             GROUP BY task_id
         ), visible_egress AS (
             SELECT e.* FROM matched_egress e
              WHERE NOT EXISTS (
                  SELECT 1 FROM matched_runs r
                   WHERE r.run_id = CASE WHEN e.task_id IS NULL THEN e.run_id END
              )
+               AND NOT EXISTS (SELECT 1 FROM matched_tasks t WHERE t.task_id = e.task_id)
         )
         SELECT {columns}, NULL::bigint AS egress_count, NULL::text AS egress_status,
                NULL::bigint AS egress_blocked_count
@@ -467,6 +520,9 @@ def _operation_source(where: str) -> str:
         UNION ALL
         SELECT {columns}, egress_count, NULL::text, egress_blocked_count
           FROM matched_runs LEFT JOIN run_counts USING (run_id)
+        UNION ALL
+        SELECT {columns}, egress_count, NULL::text, egress_blocked_count
+          FROM matched_tasks LEFT JOIN task_counts USING (task_id)
         UNION ALL
         SELECT {columns}, egress_count, egress_status, egress_blocked_count
           FROM ({visible_groups}) g
@@ -506,7 +562,7 @@ class AuditQueryRepository:
         self, tenant_id: str, filters: AuditQueryFilters, *, view: str = "detail"
     ) -> int:
         where, params = _where(filters, view=view)
-        source = _list_source(view, where, join_run_egress=filters.audit_type is None)
+        source = _list_source(view, where, audit_type=filters.audit_type)
         total = await self._session.scalar(
             text(f"SELECT count(*) FROM ({source}) listed"),
             {"tenant_id": tenant_id, **params},
@@ -523,7 +579,7 @@ class AuditQueryRepository:
         view: str = "detail",
     ) -> list[dict[str, Any]]:
         where, params = _where(filters, view=view)
-        source = _list_source(view, where, join_run_egress=filters.audit_type is None)
+        source = _list_source(view, where, audit_type=filters.audit_type)
         columns = ", ".join((*LIST_COLUMNS, "egress_count", "egress_status", "egress_blocked_count"))
         rows = await self._session.execute(
             text(

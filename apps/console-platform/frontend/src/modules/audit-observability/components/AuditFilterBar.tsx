@@ -34,6 +34,7 @@ const AUDIT_TYPES = ['RUN', 'CONFIG', 'TOOL', 'EGRESS', 'MODEL'] as const;
  */
 export const RESOURCE_TYPES = [
   'RUN',
+  'TASK',
   'AGENT',
   'AGENT_ACCESS_GRANT',
   'AGENT_SKILL_BINDING',
@@ -67,7 +68,7 @@ export const RESOURCE_TYPES = [
 ] as const;
 
 /** 执行结果域取后端 `audit_query_service.RESULT_STATUSES`（Console 归一口径）：含策略拒绝。 */
-const RESULT_STATUSES = ['SUCCESS', 'FAILED', 'DENIED', 'BLOCKED', 'RUNNING', 'CANCELLED'] as const;
+const RESULT_STATUSES = ['SUCCESS', 'FAILED', 'DENIED', 'BLOCKED', 'RUNNING', 'CANCELLED', 'QUEUED', 'WAITING_EXTERNAL', 'WAITING_HUMAN'] as const;
 const RESOURCE_TYPE_LABELS: ReadonlySet<string> = new Set(RESOURCE_TYPES);
 const RESULT_STATUS_LABELS: ReadonlySet<string> = new Set(RESULT_STATUSES);
 

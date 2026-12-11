@@ -276,7 +276,8 @@ export function AuditPage() {
     onOpenTask: handleOpenTask,
     onOpenTrace: handleOpenTrace,
     onOpenEgress: (item) => setEgressQuery({
-      ...query,
+      ...(item.auditType === 'RUN' && (item.taskId || query.auditType === 'RUN') ? {} : query),
+      pageSize: query.pageSize,
       view: 'detail',
       auditType: 'EGRESS',
       runId: item.taskId ? undefined : item.runId,

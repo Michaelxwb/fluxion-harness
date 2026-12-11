@@ -152,31 +152,11 @@ async def enqueue_task_message_outbox(
 
 
 async def _push_routes(session: AsyncSession, task: TaskExecution) -> list[_PushRoute]:
-    """All push targets for this task: every valid bound identity, then frozen fallback.
-
-    A user normally has one identity; if several are bound (the edge case), each enabled
-    bot gets its own outbox row and therefore its own delivery. The frozen revision route
-    is the fallback when no identity is currently readable (for example old test rows).
-    """
+    """Scheduled results use the frozen route. Immediate deliveries use bound identities."""
     if task.schedule_revision_id is not None:
-        revision = await session.scalar(
-            sa.select(TaskScheduleRevision).where(
-                TaskScheduleRevision.id == task.schedule_revision_id,
-                TaskScheduleRevision.tenant_id == task.tenant_id,
-                TaskScheduleRevision.is_deleted.is_(False),
-            )
-        )
-        if (
-            revision is None
-            or revision.delivery_intent != DELIVERY_INTENT_PUSH
-            or revision.delivery_route_id is None
-        ):
-            return []
-        identity_routes = await _identity_push_routes(session, task)
-        if identity_routes:
-            return identity_routes
-        fallback = await _route_row_to_push(session, task, revision.delivery_route_id)
-        return [fallback] if fallback is not None else []
+        route_id = await scheduled_push_route_id(session, task)
+        target = await _route_row_to_push(session, task, route_id) if route_id else None
+        return [target] if target is not None else []
     delivery_route_id = await session.scalar(
         sa.select(TaskDelivery.delivery_route_id).where(
             TaskDelivery.tenant_id == task.tenant_id,
@@ -279,24 +259,16 @@ async def _identity_push_routes(
     return pushes
 
 
-async def _revision_push_route(
-    session: AsyncSession, task: TaskExecution
-) -> _PushRoute | None:
-    """按冻结 Revision 解析 PUSH 路由；NONE/无路由/坏路由返回 None（走既有文本投递）。"""
-    revision = await session.scalar(
-        sa.select(TaskScheduleRevision).where(
+async def scheduled_push_route_id(session: AsyncSession, task: TaskExecution) -> uuid.UUID | None:
+    """Read only the explicit PUSH destination of the frozen revision for this execution."""
+    return await session.scalar(
+        sa.select(TaskScheduleRevision.delivery_route_id).where(
             TaskScheduleRevision.id == task.schedule_revision_id,
             TaskScheduleRevision.tenant_id == task.tenant_id,
             TaskScheduleRevision.is_deleted.is_(False),
+            TaskScheduleRevision.delivery_intent == DELIVERY_INTENT_PUSH,
         )
     )
-    if (
-        revision is None
-        or revision.delivery_intent != DELIVERY_INTENT_PUSH
-        or revision.delivery_route_id is None
-    ):
-        return None
-    return await _route_row_to_push(session, task, revision.delivery_route_id)
 
 
 async def _route_row_to_push(
