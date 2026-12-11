@@ -57,6 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ...infrastructure.console_credentials import ConsoleCredentialClient
 from ...infrastructure.mcp_artifact_writer import TaskMcpArtifactWriter
 from ...infrastructure.mcp_audit import DatabaseMcpAudit
+from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ...infrastructure.models.task import TaskEvent, TaskExecution, TaskExecutionCheckpoint
 from ...infrastructure.task_artifact_client import TaskArtifactClient
 from ...infrastructure.task_capacity_client import TaskCapacityClient
@@ -417,6 +418,11 @@ async def execute_agentic(
         platform=platform,
         attachments=attachments,
         mcp_adjudicator=mcp_adjudicator,
+        audit_writer=DatabaseToolCallAudit(
+            deps.sessions,
+            tenant_id=frozen.tenant_id,
+            task_id=frozen.execution_id,
+        ),
     )
     hooks = HookPipeline()
     _observe_interrupts(hooks, deps)

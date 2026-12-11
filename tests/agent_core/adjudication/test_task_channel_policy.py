@@ -33,11 +33,17 @@ def _call(name: str) -> PreparedToolCall:
     return PreparedToolCall(call_id="c1", tool_name=name, arguments={}, args_hash="h")
 
 
-def _registry(adjudication: _Adjudication | None, allowed: tuple[str, ...] = ("execute",)):
+def _registry(
+    adjudication: _Adjudication | None,
+    allowed: tuple[str, ...] = ("execute",),
+    *,
+    audit_writer: object | None = None,
+):
     return AgenticToolRegistry(
         registry=object(),  # type: ignore[arg-type]
         allowed={name: object() for name in allowed},
         adjudication=adjudication,  # type: ignore[arg-type]
+        audit_writer=audit_writer,  # type: ignore[arg-type]
     )
 
 
@@ -109,6 +115,44 @@ async def test_allowed_adjudication_logs_audit_fields(
 
     assert "task command adjudication allowed" in caplog.text
     assert "decision=allow" in caplog.text
+
+
+class _RecordingWriter:
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+
+    async def record(self, **kwargs) -> None:
+        self.rows.append(kwargs)
+
+
+async def test_allowed_adjudication_writes_audit_row() -> None:
+    """TASK-013：AGENTIC 放行也落一条 task 归属的裁决行。"""
+    writer = _RecordingWriter()
+    audit = {**_AUDIT, "adjudication_decision": "allow"}
+    decision = await _registry(
+        _Adjudication(True, audit=audit), audit_writer=writer
+    ).policy(_call("execute"))
+
+    assert decision.allowed is True
+    assert len(writer.rows) == 1
+    row = writer.rows[0]
+    assert row["tool_call_id"] == "c1"
+    assert row["tool_name"] == "execute"
+    assert row["allowed"] is True
+    assert row["audit"]["adjudication_decision"] == "allow"
+
+
+async def test_denied_adjudication_writes_audit_row() -> None:
+    writer = _RecordingWriter()
+    decision = await _registry(
+        _Adjudication(False, audit=_AUDIT), audit_writer=writer
+    ).policy(_call("execute"))
+
+    assert decision.allowed is False
+    assert len(writer.rows) == 1
+    row = writer.rows[0]
+    assert row["allowed"] is False
+    assert row["error_code"] == "COMMAND_BLOCKED"
 
 
 def test_task_adjudication_settings_reads_frozen_snapshot() -> None:

@@ -119,7 +119,7 @@
 | FEAT-05 | 审核开关与降级 | `adjudication_mode`（ENFORCE/OBSERVE/OFF）+ `on_unavailable`（FAIL_CLOSED/REQUIRE_HUMAN/FAIL_OPEN），运维侧配置 | P0 | US-04 |
 | FEAT-06 | 无人值守拒高危 | 定时/批量任务落到 review 的命令一律拒绝执行（静态可判建任务时拒，动态运行时拒），不挂起等人 | P0 | US-05 |
 | FEAT-07 | 审跑一致 | 送审文本与最终下发文本逐字节相等，冻结 hash | P0 | US-01/06 |
-| FEAT-08 | 审核审计 | 交互通道落库（审核决策/审核方/最终 hash/人工结果）；任务通道输出等价字段的结构化日志，不落库 | P0 | US-06 |
+| FEAT-08 | 审核审计 | 交互通道落库（审核决策/审核方/最终 hash/人工结果）；任务通道同样落 `runtime.tool_call_audit`（`task_id` 非空、`run_id` 空），任务详情导出可见 | P0 | US-06 |
 | FEAT-09 | 执行已有脚本默认转人工 | 执行目标机已有脚本（`bash x.sh`、`./x`、`curl\|sh` 等）默认 review，`curl\|sh` 类直接 block | P0 | US-01/03 |
 
 > P0=核心必做，P1=重要
@@ -179,10 +179,10 @@
 
 #### FEAT-08: 审核审计
 
-- **描述**: 交互通道：`tool_call_audit` 记录审核决策/审核方标识/最终命令 hash，细节进 `diagnostic_json`；`egress_audit` 记录审核 MCP 调用本身。任务通道（定时/批量/即时）：不落库，输出与上述三列对齐的结构化日志（decision/mode/adjudicator/final_hash），不记录命令正文。
+- **描述**: 交互通道与任务通道（定时/批量/即时）共用 `tool_call_audit`：记录审核决策/审核方标识/最终命令 hash，细节进 `diagnostic_json`；`egress_audit` 记录审核 MCP 调用本身。任务通道行以 `task_id` 归属（`run_id`/`conversation_id` 为空，满足 `ck_tool_call_audit_run_or_task`），按 `uq_tool_call_audit_task_tool_call` 幂等；命令正文脱敏后进 `args_preview_json`，与审核列一同在任务详情导出渲染。
 - **验收标准**:
   - [ ] 交互通道：一条命令可经两张表还原：谁审→审了什么→结论→是否人工→执行文本指纹→结果；
-  - [ ] 任务通道：每次审核（放行/拒绝）都有结构化日志，字段与 `tool_call_audit` 三列对齐；
+  - [ ] 任务通道：每次审核（放行/拒绝）都落一条 `runtime.tool_call_audit`，含 decision/reason/adjudicator_ref/mode/code 与 final_command_hash，且在任务详情导出可见；
   - [ ] 审核方标识含后端类型（mcp:/core:/so:）。
 
 #### FEAT-09: 执行已有脚本默认转人工
@@ -249,11 +249,13 @@
 
 **阶段 2 已实现（登记走读 §12 与验收文档）**：C-01 建任务期静态预扫、C-02 审核开关随 Run/Task 快照冻结、D-04 危险命令归一化识别、聊天通道审核到期以普通助手消息提示并拒绝、任务通道 MCP 审核官接线。
 
-**阶段 3 待办（合入本需求，以 TASK-012/013 跟进；多审核点聚合视情况另立）**：
+**阶段 3（合入本需求，以 TASK-012/013 跟进；多审核点聚合视情况另立）**：
 
-1. **SKILL / BATCH 运行期审核**：当前只有 `AGENTIC` 走工具策略审核；`SKILL`/`BATCH` 直接脚本执行在运行期不经审核（仅 C-01 创建期预扫）。阶段 3 在技能执行路径启动前对实际 `argv` 做一次审核（argv 级；脚本内部运行期生成的命令仍需沙箱级拦截，另议）。
-2. **任务审核裁决落库与可见**：当前任务通道只写结构化日志、不落库，任务详情「导出链路」（`task.event` / `runtime.tool_call_audit`）看不到 `decision/reason/adjudicator_ref/mode/code`。阶段 3 把裁决落库并纳入导出渲染。
-3. **多审核点聚合**（§6.1 所述）：多个 `COMMAND_ADJUDICATOR`/按 target 分流，独立设计。
+1. **SKILL / BATCH 运行期审核（TASK-012，已实现）**：在技能执行路径启动前对实际 `argv` 做一次审核（与任务通道同矩阵，`unattended=True`；`mcp`/`so`/`builtin` 后端齐备，MCP 审核官按 `COMMAND_ADJUDICATOR` 解析并免模型取钥）。边界：argv 级；脚本内部运行期生成的命令仍需沙箱级拦截，另议。
+2. **任务审核裁决落库与可见（TASK-013，已实现）**：裁决写入 `runtime.tool_call_audit`（`task_id` 非空、`run_id` 空），经现有导出链路在任务详情渲染 `decision/reason/adjudicator_ref/mode/code` 与 `final_command_hash`；写失败不阻断执行但告警 + 指标留痕。
+3. **多审核点聚合**（§6.1 所述）：多个 `COMMAND_ADJUDICATOR`/按 target 分流，独立设计（待办）。
+
+> 1、2 为代码完成 + dev docker 部署，端到端验收待执行；不以单测/部署通过替代验收。
 
 ---
 

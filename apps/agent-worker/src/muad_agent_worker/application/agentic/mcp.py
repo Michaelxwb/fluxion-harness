@@ -292,7 +292,22 @@ class SnapshotMcpAdjudicatorFactory:
         ]
         selected = [s for s in servers if declares_role(s, COMMAND_ADJUDICATOR)]
         tenant_id = getattr(task, "tenant_id", None)
-        if not selected or self._credentials is None or self._mcp_http is None or tenant_id is None:
+        if not selected:
+            logger.warning(
+                "skill MCP adjudicator unavailable: no COMMAND_ADJUDICATOR server in snapshot (mcp_servers=%d keys=%s)",
+                len(servers),
+                [s.key for s in servers],
+            )
+            return None
+        if self._credentials is None or self._mcp_http is None:
+            logger.warning(
+                "skill MCP adjudicator unavailable: missing credential_resolver(%s) or mcp_http(%s)",
+                self._credentials is not None,
+                self._mcp_http is not None,
+            )
+            return None
+        if tenant_id is None:
+            logger.warning("skill MCP adjudicator unavailable: task has no tenant_id")
             return None
         try:
             secret_by_id = await self._credentials.resolve_mcp_secrets(

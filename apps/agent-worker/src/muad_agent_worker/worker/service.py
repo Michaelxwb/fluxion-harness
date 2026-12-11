@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..application.agentic.artifacts import preview_head_tail
 from ..application.agentic.mcp import SnapshotMcpAdjudicatorFactory
 from ..application.skill_command_adjudication import SkillCommandAdjudicator
+from ..infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ..application.agentic.async_results import (
     OperationReader,
     advance_watermarks,
@@ -379,11 +380,21 @@ class WorkerLoop:
         技能侧按无人值守收敛为拒。
         """
         deps = getattr(self._agentic, "deps", None)
+        sessions = getattr(deps, "sessions", None)
+
+        def _audit_writer_factory(task: Any, *, _sessions: Any = sessions) -> Any:
+            tenant_id = getattr(task, "tenant_id", None)
+            task_id = getattr(task, "id", None)
+            if _sessions is None or tenant_id is None or task_id is None:
+                return None
+            return DatabaseToolCallAudit(_sessions, tenant_id=tenant_id, task_id=task_id)
+
         return SkillCommandAdjudicator(
             mcp_backend_factory=SnapshotMcpAdjudicatorFactory(
                 credential_resolver=getattr(deps, "credentials", None),
                 mcp_http=getattr(deps, "mcp_http", None),
-            )
+            ),
+            audit_writer_factory=_audit_writer_factory,
         )
 
     @property

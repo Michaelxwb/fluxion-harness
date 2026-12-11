@@ -144,6 +144,26 @@ class RegisteredTool:
     server_id: UUID | None = None
 
 
+class AuditWriterProtocol(Protocol):
+    """任务审核裁决落库 writer（TASK-013）：`record` 是旁路，失败不得抛出。"""
+
+    async def record(
+        self,
+        *,
+        tool_call_id: str,
+        tool_name: str,
+        tool_kind: str,
+        allowed: bool,
+        audit: Mapping[str, Any],
+        decided_text: str | None = None,
+        arguments: Mapping[str, Any] | None = None,
+        args_hash: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        latency_ms: int | None = None,
+    ) -> None: ...
+
+
 class AgenticToolRegistry:
     """装配结果：注册表 + 允许清单 + 每次调用的策略。
 
@@ -156,10 +176,13 @@ class AgenticToolRegistry:
         registry: ToolRegistry,
         allowed: Mapping[str, RegisteredTool],
         adjudication: AdjudicationPolicy | None = None,
+        *,
+        audit_writer: AuditWriterProtocol | None = None,
     ) -> None:
         self.registry = registry
         self.allowed = dict(allowed)
         self.adjudication = adjudication
+        self._audit_writer = audit_writer
 
     def allowlist_decision(self, call: PreparedToolCall) -> ToolPolicyDecision:
         entry = self.allowed.get(call.tool_name)
@@ -181,7 +204,7 @@ class AgenticToolRegistry:
         audit = decision.audit
         if audit is None:
             return decision
-        # 阶段 1 只做结构化日志（审计落库另议）；不记录命令正文，字段与 tool_call_audit 三列对齐。
+        # 结构化日志 + 落库（`runtime.tool_call_audit`，TASK-013）；字段与表三列对齐。
         # `diagnostic_json` 结构为 {"adjudication": {"mode": ...}, ...}（audit.build_audit），
         # mode 在嵌套的 adjudication 段里，不是顶层键。
         diagnostic = audit.get("diagnostic_json") or {}
@@ -211,7 +234,27 @@ class AgenticToolRegistry:
                 audit.get("final_command_hash"),
                 decision.reason,
             )
+        await self._record_audit(call, decision, audit)
         return decision
+
+    async def _record_audit(
+        self, call: PreparedToolCall, decision: ToolPolicyDecision, audit: Mapping[str, Any]
+    ) -> None:
+        """把裁决事实落 `runtime.tool_call_audit`（TASK-013）；writer 是旁路，失败不抛出。"""
+        if self._audit_writer is None:
+            return
+        entry = self.allowed.get(call.tool_name)
+        await self._audit_writer.record(
+            tool_call_id=call.call_id,
+            tool_name=call.tool_name,
+            tool_kind=getattr(entry, "source", "TOOL"),
+            allowed=decision.allowed,
+            audit=audit,
+            arguments=call.arguments,
+            args_hash=call.args_hash,
+            error_code=decision.error_code,
+            error_message="" if decision.allowed else decision.reason,
+        )
 
 
 def _utc_now() -> datetime:
@@ -439,6 +482,7 @@ def build_registry(
     platform: ScheduledPlatformTools | None = None,
     attachments: Any = None,
     mcp_adjudicator: AdjudicationBackend | None = None,
+    audit_writer: AuditWriterProtocol | None = None,
 ) -> AgenticToolRegistry:
     """按快照构造注册表；未注册 = 模型看不到、调用即 `unknown tool`。"""
     snapshot = frozen.snapshot
@@ -447,7 +491,7 @@ def build_registry(
     registry = ToolRegistry()
     allowed: dict[str, RegisteredTool] = {}
     if not grants.agent_access:
-        return AgenticToolRegistry(registry, allowed)
+        return AgenticToolRegistry(registry, allowed, audit_writer=audit_writer)
     mcp_ids = set(grants.mcp_grants)
     _register_mcp(frozen, registry, allowed, allowlist, mcp_ids, mcp)
     _register_execute(frozen, registry, allowed, skills)
@@ -467,7 +511,7 @@ def build_registry(
         attachments.register(registry)
         for name in ("read_attachment", "view_image"):
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
-    result = AgenticToolRegistry(registry, allowed)
+    result = AgenticToolRegistry(registry, allowed, audit_writer=audit_writer)
     result.adjudication = _build_task_adjudication(
         registry,
         frozen=frozen,

@@ -100,6 +100,9 @@ TASK_QUERY_ONLY_METRIC: Final = "task_query_only_total"
 #: 领取与 deadline 收尾的既有计数（此前只有裸名字、未进目录，`/metrics` 无流量时看不到）。
 TASK_CLAIM_METRIC: Final = "task_claim_total"
 TASK_DEADLINE_EXCEEDED_METRIC: Final = "task_deadline_exceeded_total"
+#: 任务通道审核裁决落库结局（counter，label `status`：ok/conflict/failed/inconsistent）：
+#: 落库是旁路，失败必须可见（不能静默丢审核事实）。
+TOOL_CALL_AUDIT_METRIC: Final = "tool_call_audit_total"
 
 # --- 独立后台循环监督（design §4.1 / §4.2） ----------------------------------------------
 #: 每个独立循环每轮的结局（counter，label `loop` 为封闭循环名、`status` 为 ok/failed）。
@@ -181,6 +184,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         "ASYNC tool operation submissions by outcome",
     ),
     (TASK_QUERY_ONLY_METRIC, COUNTER, (), "Task-center query requests served"),
+    (
+        TOOL_CALL_AUDIT_METRIC,
+        COUNTER,
+        ("status",),
+        "Task-channel adjudication audit writes by outcome (ok/conflict/failed/inconsistent)",
+    ),
     (WORKER_LOOP_TICK_METRIC, COUNTER, ("loop", "status"), "Independent loop ticks by outcome"),
     (
         WORKER_LOOP_STALE_METRIC,

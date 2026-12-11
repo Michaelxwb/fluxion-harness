@@ -600,7 +600,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ## TASK-012: SKILL/BATCH 运行期 argv 审核（一步到位 MCP）
 
-- **Status**: in-progress
+- **Status**: implemented（代码完成，待部署+端到端验收）
 - **Depends**: TASK-011
 - **Source**: mss-command-inspector-integration.prd.md#6.3 待办 1
 - **Scenarios**:
@@ -636,15 +636,16 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 ### Log
 - [2026-12-11] created（按用户决定：一步到位 MCP；留在现有需求）
 - [2026-12-11] 澄清：「按 skill 名单筛选」属下一阶段；TASK-012 核心（全量 SKILL/BATCH argv 运行期审核 + MCP 拿钥匙）**继续做**。核心 seam `evaluate_text` + glue `skill_command_adjudication` 已落地（9d71b9d6，尚未接线）
+- [2026-12-11] 实现完成：part1 技能 argv 送审 seam（7693c5d6）、part2 免模型取钥+MCP 工厂+service 激活（d22e9583/ad656d66）。本地 adjudication 287 passed；远端 Linux 接线用例 8 passed。部署需 Console+worker 同步（新端点 `/internal/runtime/resolve-mcp-credentials`）。
 
 ## TASK-013: 任务审核裁决落库（runtime.tool_call_audit）与导出可见
 
-- **Status**: pending
+- **Status**: implemented（代码完成 + dev docker 热重载，待端到端验收）
 - **Depends**: TASK-012
 - **Source**: mss-command-inspector-integration.prd.md#6.3 待办 2
 - **Scenarios**:
 - **Spec-Refs**: -
-- **Paths**: apps/agent-worker/src/muad_agent_worker/infrastructure/tool_call_audit.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py
+- **Paths**: apps/agent-worker/src/muad_agent_worker/infrastructure/tool_call_audit.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -661,12 +662,12 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [ ] 新增 `DatabaseToolCallAudit`（worker，raw INSERT + ON CONFLICT + 超时 + 降级留痕）
-- [ ] 任务工具调用渲染点接入 writer（task_id/审核列）
-- [ ] `build_report` 渲染审核列（decision/reason/adjudicator_ref/mode/code）
-- [ ] 一致性断言（decision ↔ 是否执行 ↔ final_hash）
-- [ ] PRD FEAT-08 改写
-- [ ] 单测 + 端到端
+- [x] 新增 `DatabaseToolCallAudit`（worker，raw INSERT + ON CONFLICT + 超时 + 降级留痕 + 指标 `tool_call_audit_total`）
+- [x] 任务工具调用渲染点接入 writer（AGENTIC `_adjudicated` + SKILL `SkillCommandAdjudicator`；task_id/审核列）
+- [x] `build_report` 渲染审核列（decision/reason/adjudicator_ref/mode/code）
+- [x] 一致性断言（SKILL 路径 `verify_command_hash`：记录 hash 必须等于下发文本 hash；deny ⇒ 执行前抛错不执行）
+- [x] PRD FEAT-08 改写
+- [ ] 单测（已 296 passed）+ 端到端（待真实定时/批量任务验证落库与导出可见）
 
 ### Spec Delta
 
@@ -676,3 +677,6 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Log
 - [2026-12-11] created（落 `runtime.tool_call_audit`，不新增表/迁移）
+- [2026-12-11] 实现完成：新增 worker `DatabaseToolCallAudit`（raw INSERT，task 归属 `run_id/conversation_id=NULL`，`ON CONFLICT (task_id, tool_call_id) WHERE … DO NOTHING` 幂等，`asyncio.timeout` + 异常仅告警 + `tool_call_audit_total` 指标）；AGENTIC 经 `AgenticToolRegistry(audit_writer=…)`（`run.py` 以 `deps.sessions`+`frozen.tenant_id/execution_id` 构造）、SKILL 经 `SkillCommandAdjudicator(audit_writer_factory=…)`（`WorkerLoop` 以 `deps.sessions`+task 身份构造）落库；console `build_report` 子表增 `adjudication_decision/adjudicator_ref/final_command_hash/adjudication_detail`（不改 `_TASK_AUDIT_SQL`）；SKILL 路径加 `verify_command_hash` 审跑一致断言。列/索引已由迁移 0067 就绪，无需新迁移。
+- [2026-12-11] 测试：dev docker `muad-pytest`（`cd /src && uv run --no-sync pytest`）`tests/agent_core/adjudication` + `tests/console_platform/test_execution_export_adjudication.py` 共 **298 passed**；worker/console 服务热重载 `Application startup complete`。DB 干跑：1st `INSERT 0 1` / 2nd `INSERT 0 0`（幂等命中 `uq_tool_call_audit_task_tool_call`），回读 `run_id IS NULL`、`decision=allow`。
+- [2026-12-11] 端到端（拒绝路径，真实调度）：`async-demo-echo 每3分钟演示`（ACTIVE）于 06:00:12 生成 SKILL 任务 `41c2a75e-b482-4b01-9288-8fa3bcc72e01`；worker 走真实 MCP 审核官 `adjudicator_ref=mcp:cmdinspect@1`（latency 1228ms），指标 `review`/`on_unavailable=REQUIRE_HUMAN`，无人值守 → `DENY`/`COMMAND_BLOCKED`；`runtime.tool_call_audit` 落行（`task_id` 非空、`run_id`/`conversation_id` 空、`tool_kind=SKILL`、`status=DENY`、`args_preview_json={"command":"--seconds 60 --steps 10 --tag cron-check"}`）。此前 `command adjudicator unavailable` 的激活缺陷（`deps` 读取）已消失。放行/OK 路径为单测覆盖（演示技能为纯标志位，ENFORCE+无人值守下按 fail-closed 判 review→deny，属预期）。

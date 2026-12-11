@@ -7,6 +7,7 @@ is responsible for masking credential-shaped keys before writing the artifact.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -407,9 +408,25 @@ def _tool_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
             "latency_ms": row.get("latency_ms"),
             "task_id": str(row.get("task_id")) if row.get("task_id") else None,
             "arguments": row.get("args_preview_json"),
+            "adjudication_decision": row.get("adjudication_decision"),
+            "adjudicator_ref": row.get("adjudicator_ref"),
+            "final_command_hash": row.get("final_command_hash"),
+            "adjudication_detail": _adjudication_detail(row.get("diagnostic_json")),
         }
         for row in _section_rows(bundle, "runtime.tool_call_audit")
     ]
+
+
+def _adjudication_detail(diagnostic: Any) -> Any:
+    """从 `diagnostic_json` 取审核段（decision/reason/mode/code）；容错字符串形态。"""
+    if isinstance(diagnostic, str):
+        try:
+            diagnostic = json.loads(diagnostic)
+        except ValueError:
+            return None
+    if isinstance(diagnostic, Mapping):
+        return diagnostic.get("adjudication")
+    return None
 
 
 def _egress_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:

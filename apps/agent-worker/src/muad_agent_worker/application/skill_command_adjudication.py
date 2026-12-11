@@ -107,19 +107,42 @@ class SkillCommandAdjudicatorProtocol(Protocol):
     ) -> ToolPolicyDecision: ...
 
 
+class SkillAuditWriterProtocol(Protocol):
+    """任务审核裁决落库 writer（TASK-013）：`record` 是旁路，失败不得抛出。"""
+
+    async def record(
+        self,
+        *,
+        tool_call_id: str,
+        tool_name: str,
+        tool_kind: str,
+        decided_text: str,
+        allowed: bool,
+        audit: Mapping[str, Any] | None,
+        arguments: Mapping[str, Any] | None = None,
+        args_hash: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        latency_ms: int | None = None,
+    ) -> None: ...
+
+
 class SkillCommandAdjudicator:
     """`_run_skill` 启动前的送审器：读冻结矩阵、选后端、复用 `evaluate_text`。
 
     MCP 后端需要凭据与 MCP 客户端（任务侧免模型取 MCP 密钥是独立步骤），
     由 `mcp_backend_factory` 装配；未提供时 mcp 形态按不可用收敛为拒。
+    裁决事实（allow/deny/unavailable）经 `audit_writer_factory` 落 `runtime.tool_call_audit`。
     """
 
     def __init__(
         self,
         *,
         mcp_backend_factory: Callable[[Any], Awaitable[AdjudicationBackend | None]] | None = None,
+        audit_writer_factory: Callable[[Any], SkillAuditWriterProtocol | None] | None = None,
     ) -> None:
         self._mcp_backend_factory = mcp_backend_factory
+        self._audit_writer_factory = audit_writer_factory
 
     async def __call__(
         self, task: Any, argv: Sequence[str], input_json: Any
@@ -138,10 +161,38 @@ class SkillCommandAdjudicator:
         if settings.backend is AdjudicationBackendKind.MCP and self._mcp_backend_factory is not None:
             mcp_backend = await self._mcp_backend_factory(task)
         backend = build_skill_adjudicator(settings, mcp_backend=mcp_backend)
-        return await evaluate_skill_command(
+        command_text = skill_command_text(argv=argv, input_json=input_json)
+        call_id = str(getattr(task, "id", "skill"))
+        decision = await evaluate_skill_command(
             argv=argv,
             input_json=input_json,
             settings=settings,
             backend=backend,
-            call_id=str(getattr(task, "id", "skill")),
+            call_id=call_id,
+        )
+        await self._write_audit(task, decision, command_text, call_id)
+        return decision
+
+    async def _write_audit(
+        self,
+        task: Any,
+        decision: ToolPolicyDecision,
+        command_text: str,
+        call_id: str,
+    ) -> None:
+        if self._audit_writer_factory is None or decision.audit is None:
+            return
+        writer = self._audit_writer_factory(task)
+        if writer is None:
+            return
+        await writer.record(
+            tool_call_id=call_id,
+            tool_name="skill",
+            tool_kind="SKILL",
+            decided_text=command_text,
+            allowed=decision.allowed,
+            audit=decision.audit,
+            arguments={"command": command_text},
+            error_code=decision.error_code,
+            error_message="" if decision.allowed else decision.reason,
         )
