@@ -7,10 +7,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from muad_agent_core.adjudication import AdjudicationBackend
 
 import httpx
 from muad_contracts import SnapshotMcpServer, SnapshotTool
@@ -159,10 +162,122 @@ def mcp_tool_trust(tools: tuple[SnapshotTool, ...], tool_name: str) -> SnapshotT
     return None
 
 
+# ---------------------------------------------------------------------------
+# 命令审核：把冻结 MCP catalog 里声明 COMMAND_ADJUDICATOR 的 server 接成审核后端
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _AdjudicatorTool:
+    name: str
+    retry_safety: str
+
+
+@dataclass(frozen=True)
+class _AdjudicatorServer:
+    """`find_role` / `McpAdjudicationBackend` / 适配器依赖的最小服务视图（鸭子类型）。"""
+
+    mcp_server_id: UUID
+    key: str
+    endpoint: str
+    headers: Mapping[str, str]
+    secret_header: str | None
+    auth_secret: str | None
+    catalog_revision: int
+    tools: tuple[_AdjudicatorTool, ...]
+    capabilities: tuple[dict[str, Any], ...]
+
+
+def declares_role(server: SnapshotMcpServer, role: str) -> bool:
+    """快照 server 是否在冻结能力声明里声明了某角色（用于决定是否解析其凭据）。"""
+    return any(
+        isinstance(cap, dict) and cap.get("role") == role
+        for cap in (server.capabilities or ())
+    )
+
+
+def _adjudicator_server(server: SnapshotMcpServer, auth_secret: str | None) -> _AdjudicatorServer:
+    tools = tuple(
+        _AdjudicatorTool(name=str(defn.get("name", "")), retry_safety=str(defn.get("retry_safety", "")))
+        for defn in (server.definitions or ())
+        if isinstance(defn, dict) and defn.get("name")
+    )
+    return _AdjudicatorServer(
+        mcp_server_id=server.server_id,
+        key=server.key,
+        endpoint=server.endpoint,
+        headers=dict(server.headers or {}),
+        secret_header=server.secret_header,
+        auth_secret=auth_secret,
+        catalog_revision=int(server.catalog_revision or 0),
+        tools=tools,
+        capabilities=tuple(server.capabilities or ()),
+    )
+
+
+class McpAdjudicationAdapter:
+    """`McpAdjudicationBackend` 的 worker 适配器：复用 `McpToolBox.call` 走冻结 catalog 的 `tools/call`。
+
+    不引入第二套 MCP 客户端；`McpToolBox` 已带上审核官 server 的认证（secret_header + auth_secret）。
+    """
+
+    def __init__(self, box: McpToolBox) -> None:
+        self._box = box
+
+    async def execute_tool_result(
+        self,
+        *,
+        server: _AdjudicatorServer,
+        tool: _AdjudicatorTool,
+        arguments: Mapping[str, Any],
+        policy_decision: str,
+        call_id: str = "adjudicate",
+    ) -> McpResult:
+        from muad_contracts import ToolRetrySafety
+
+        retry = (
+            ToolRetrySafety.RETRYABLE
+            if tool.retry_safety.strip().upper() == "RETRYABLE"
+            else ToolRetrySafety.NON_RETRYABLE
+        )
+        return await self._box.call(
+            server.mcp_server_id,
+            tool.name,
+            dict(arguments),
+            retry_safety=retry,
+            call_id=call_id,
+        )
+
+
+def build_mcp_adjudicator(
+    servers: Sequence[SnapshotMcpServer],
+    secret_by_id: Mapping[UUID, str | None],
+    box: McpToolBox,
+) -> AdjudicationBackend | None:
+    """从冻结 MCP server 里按 `COMMAND_ADJUDICATOR` 角色选出审核官并装成后端。
+
+    找不到声明该角色的 server → 返回 None（调用方按"不可用"处理，无人值守下拒）。
+    """
+    from muad_agent_core.adjudication import (
+        COMMAND_ADJUDICATOR,
+        McpAdjudicationBackend,
+        find_role,
+    )
+
+    defined = [_adjudicator_server(s, secret_by_id.get(s.server_id)) for s in servers]
+    resolved = find_role(defined, COMMAND_ADJUDICATOR)
+    if resolved is None:
+        return None
+    return McpAdjudicationBackend(resolved, McpAdjudicationAdapter(box))
+
+
 __all__ = [
     "McpServerRuntime",
     "McpToolBox",
     "McpToolError",
+    "McpAdjudicationAdapter",
+    "build_mcp_adjudicator",
+    "declares_role",
     "frozen_mcp_tool_schema",
     "mcp_tool_name",
     "mcp_tool_trust",

@@ -29,6 +29,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from muad_agent_core.adjudication import (
+    AdjudicationBackend,
     AdjudicationBackendKind,
     AdjudicationPolicy,
     AdjudicationSettings,
@@ -353,7 +354,7 @@ def task_adjudication_enabled() -> bool:
     return os.environ.get(TASK_ADJUDICATION_ENV, "").strip().lower() in _TRUTHY
 
 
-def _task_adjudication_settings(
+def task_adjudication_settings(
     frozen: FrozenAgenticExecution | None,
 ) -> AdjudicationSettings | None:
     """从任务快照读取冻结的审核开关；无分段时返回 None（回退 from_env）。"""
@@ -372,12 +373,13 @@ def _build_task_adjudication(
     *,
     frozen: FrozenAgenticExecution | None = None,
     base_policy: Callable[[PreparedToolCall], ToolPolicyDecision],
+    mcp_adjudicator: AdjudicationBackend | None = None,
 ) -> AdjudicationPolicy | None:
     """任务通道审核策略：白名单先过，再按无人值守收敛（review/block/unavailable → 拒）。"""
     if not task_adjudication_enabled():
         return None
     # 优先使用任务快照冻结的开关；旧快照无分段时回退当前环境。
-    settings = _task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
+    settings = task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
     if not settings.enabled:
         return None
     backend = None
@@ -390,6 +392,13 @@ def _build_task_adjudication(
             )
     elif settings.backend is AdjudicationBackendKind.BUILTIN:
         backend = BuiltinVerifyAdjudicationBackend()
+    elif settings.backend is AdjudicationBackendKind.MCP:
+        # 由 run.py 从冻结 MCP catalog 里按 COMMAND_ADJUDICATOR 角色解析并装好；没有则不可用。
+        backend = mcp_adjudicator
+        if backend is None:
+            _LOGGER.warning(
+                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; tasks fail closed"
+            )
     else:
         _LOGGER.warning(
             "task adjudication backend=%s not wired; tasks fail closed", settings.backend.value
@@ -429,6 +438,7 @@ def build_registry(
     human: HumanInputPort | None = None,
     platform: ScheduledPlatformTools | None = None,
     attachments: Any = None,
+    mcp_adjudicator: AdjudicationBackend | None = None,
 ) -> AgenticToolRegistry:
     """按快照构造注册表；未注册 = 模型看不到、调用即 `unknown tool`。"""
     snapshot = frozen.snapshot
@@ -459,7 +469,10 @@ def build_registry(
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
     result = AgenticToolRegistry(registry, allowed)
     result.adjudication = _build_task_adjudication(
-        registry, frozen=frozen, base_policy=result.allowlist_decision
+        registry,
+        frozen=frozen,
+        base_policy=result.allowlist_decision,
+        mcp_adjudicator=mcp_adjudicator,
     )
     return result
 

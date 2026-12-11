@@ -19,6 +19,11 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+from muad_agent_core.adjudication import (
+    COMMAND_ADJUDICATOR,
+    AdjudicationBackendKind,
+    AdjudicationSettings,
+)
 from muad_agent_core.agent import (
     AgentPolicy,
     AgentRunner,
@@ -75,7 +80,12 @@ from .checkpoints import ExecutionIdentity, TaskCheckpointStore, checkpoint_from
 from .compaction import SummaryGenerator, TaskContextCompactor, compaction_settings
 from .errors import AgenticError
 from .events import TaskEventSink
-from .mcp import McpServerRuntime, McpToolBox
+from .mcp import (
+    McpServerRuntime,
+    McpToolBox,
+    build_mcp_adjudicator,
+    declares_role,
+)
 from .model import CapacityModelPool, ModelTarget
 from .scheduled_turn import base_messages, load_scheduled_turn, task_run_input
 from .session_context import SessionContextReader
@@ -88,6 +98,7 @@ from .tools import (
     SkillToolRunner,
     build_registry,
     skill_tool_name,
+    task_adjudication_settings,
 )
 from .turn_result import NO_CHANGE, ResultRecorder, user_visible_text
 
@@ -238,17 +249,25 @@ def _attachment_tools(deps: AgenticDependencies, frozen: FrozenAgenticExecution)
 
 
 async def _mcp_servers(
-    frozen: FrozenAgenticExecution, deps: AgenticDependencies
+    frozen: FrozenAgenticExecution,
+    deps: AgenticDependencies,
+    *,
+    include: Sequence[UUID] = (),
 ) -> dict[UUID, McpServerRuntime]:
-    """冻结 server 的定义 + 按 API-09 解析的认证值（每次执行解析一次，不缓存）。"""
+    """冻结 server 的定义 + 按 API-09 解析的认证值（每次执行解析一次，不缓存）。
+
+    `include` 把"不在工具 allowlist、但执行期仍需认证的 server"（如命令审核官）一并解析，
+    否则审核官 server 未进池、`McpToolBox.call` 无法调用它。
+    """
     allowlisted = {
         key.split(":", 2)[1] for key in frozen.allowlist if key.startswith("MCP:")
     }
-    # 只为 allowlist 里真的出现的 server 解析认证值：没有 MCP 工具时不多打一次 Console。
+    include_ids = set(include)
+    # 只为 allowlist 或显式 include 里真的出现的 server 解析认证值。
     servers = {
         server.server_id: server
         for server in frozen.snapshot.mcp
-        if server.key in allowlisted
+        if server.key in allowlisted or server.server_id in include_ids
     }
     if not servers or deps.credentials is None:
         return {}
@@ -341,7 +360,18 @@ async def execute_agentic(
         if scheduled is not None
         else None
     )
-    mcp_servers = await _mcp_servers(frozen, deps)
+    settings = task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
+    adjudicator_servers: tuple[Any, ...] = ()
+    if settings.enabled and settings.backend is AdjudicationBackendKind.MCP:
+        # 声明了 COMMAND_ADJUDICATOR 角色的 server 即使不在工具 allowlist，也要解析凭据进池。
+        adjudicator_servers = tuple(
+            server
+            for server in frozen.snapshot.mcp
+            if declares_role(server, COMMAND_ADJUDICATOR)
+        )
+    mcp_servers = await _mcp_servers(
+        frozen, deps, include=tuple(server.server_id for server in adjudicator_servers)
+    )
     mcp_box = (
         McpToolBox(
             mcp_servers,
@@ -368,6 +398,11 @@ async def execute_agentic(
         if mcp_servers and deps.mcp_http is not None
         else None
     )
+    # 从冻结 catalog 里按角色装出 MCP 审核官；装失败/缺失时留 None，任务侧按不可用收敛为拒。
+    mcp_adjudicator = None
+    if adjudicator_servers and mcp_box is not None:
+        secret_by_id = {sid: runtime.auth_secret for sid, runtime in mcp_servers.items()}
+        mcp_adjudicator = build_mcp_adjudicator(adjudicator_servers, secret_by_id, mcp_box)
     # 执行器与工具执行者必须拿到**同一个**挂起端口：否则工具已经暂存了异步提交，
     # Kernel 在回合收口时看不到它，会继续跑下一个模型回合（实测会把一次提交跑成 N 轮）。
     skill_runner = skill_runner_factory(suspension) if skill_runner_factory is not None else None
@@ -381,6 +416,7 @@ async def execute_agentic(
         human=human,
         platform=platform,
         attachments=attachments,
+        mcp_adjudicator=mcp_adjudicator,
     )
     hooks = HookPipeline()
     _observe_interrupts(hooks, deps)

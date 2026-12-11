@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 from muad_agent_core.tools import PreparedToolCall, ToolPolicyDecision
@@ -114,7 +115,7 @@ def test_task_adjudication_settings_reads_frozen_snapshot() -> None:
     """C-02 Task 侧：执行时从任务快照读回冻结开关；旧快照无分段则返回 None。"""
     from types import SimpleNamespace
 
-    from muad_agent_worker.application.agentic.tools import _task_adjudication_settings
+    from muad_agent_worker.application.agentic.tools import task_adjudication_settings
 
     frozen = SimpleNamespace(
         snapshot=SimpleNamespace(
@@ -123,16 +124,156 @@ def test_task_adjudication_settings_reads_frozen_snapshot() -> None:
                     "adjudication_mode": "OBSERVE",
                     "on_unavailable": "FAIL_OPEN",
                     "enabled": True,
-                    "adjudication_backend": "SO",
+                    "adjudication_backend": "so",
                     "adjudication_so_path": "/opt/libmuad_adjudicate.so",
                 }
             }
         )
     )
-    settings = _task_adjudication_settings(frozen)
+    settings = task_adjudication_settings(frozen)
     assert settings is not None
     assert settings.mode.value == "OBSERVE"
     assert settings.on_unavailable.value == "FAIL_OPEN"
 
     old = SimpleNamespace(snapshot=SimpleNamespace(policy={}))
-    assert _task_adjudication_settings(old) is None
+    assert task_adjudication_settings(old) is None
+
+
+# ---------------------------------------------------------------------------
+# 任务通道 MCP 审核官接线（run.py 解析冻结 catalog → _build_task_adjudication 使用）
+# ---------------------------------------------------------------------------
+
+
+class _FakeBox:
+    """鸭子类型的 `McpToolBox`：只记录 call 入参并回一个带 .text 的结果。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def call(self, server_id, tool_name, arguments, retry_safety=None, call_id="mcp"):
+        self.calls.append((server_id, tool_name, arguments, retry_safety, call_id))
+
+        class _Result:
+            text = '{"decision":"allow","reason":"ok"}'
+
+        return _Result()
+
+
+def _snapshot_server(**overrides):
+    from types import SimpleNamespace
+
+    base = dict(
+        server_id="00000000-0000-0000-0000-0000000000aa",
+        key="inspector",
+        endpoint="http://biz-mcp:8080/mcp",
+        headers={},
+        secret_header=None,
+        catalog_revision=3,
+        definitions=[{"name": "inspect_command", "retry_safety": "NON_RETRYABLE"}],
+        capabilities=[
+            {
+                "role": "COMMAND_ADJUDICATOR",
+                "tool": "inspect_command",
+                "request_map": {"command_text": "command"},
+                "verdict_paths": {"decision": "decision", "reason": "reason"},
+            }
+        ],
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def test_declares_role_detects_frozen_capability() -> None:
+    from muad_agent_worker.application.agentic.mcp import declares_role
+
+    assert declares_role(_snapshot_server(), "COMMAND_ADJUDICATOR") is True
+    assert declares_role(_snapshot_server(capabilities=[]), "COMMAND_ADJUDICATOR") is False
+
+
+def test_build_mcp_adjudicator_selects_role() -> None:
+    from muad_agent_worker.application.agentic.mcp import build_mcp_adjudicator
+
+    server = _snapshot_server()
+    backend = build_mcp_adjudicator([server], {server.server_id: "s3cr3t"}, _FakeBox())
+    assert backend is not None
+    # 声明了角色的 server 应被选中，ref 形如 mcp:<key>@<revision>。
+    assert backend.adjudicator_ref == "mcp:inspector@3"
+
+
+def test_build_mcp_adjudicator_returns_none_without_role() -> None:
+    from muad_agent_worker.application.agentic.mcp import build_mcp_adjudicator
+
+    server = _snapshot_server(capabilities=[{"role": "OTHER", "tool": "x"}])
+    assert build_mcp_adjudicator([server], {}, _FakeBox()) is None
+
+
+async def test_mcp_adjudication_adapter_maps_to_box_call() -> None:
+    from muad_agent_worker.application.agentic.mcp import (
+        McpAdjudicationAdapter,
+        _adjudicator_server,
+    )
+
+    box = _FakeBox()
+    server = _adjudicator_server(_snapshot_server(), "s3cr3t")
+    tool = server.tools[0]
+    adapter = McpAdjudicationAdapter(box)
+
+    result = await adapter.execute_tool_result(
+        server=server,
+        tool=tool,
+        arguments={"command": "rm -rf /tmp/x"},
+        policy_decision="ALLOW",
+        call_id="adj-1",
+    )
+
+    assert result.text.startswith('{"decision":"allow"')
+    assert len(box.calls) == 1
+    server_id, tool_name, arguments, retry_safety, call_id = box.calls[0]
+    assert str(server_id) == str(server.mcp_server_id)
+    assert tool_name == "inspect_command"
+    assert arguments == {"command": "rm -rf /tmp/x"}
+    assert retry_safety.value == "NON_RETRYABLE"
+    assert call_id == "adj-1"
+
+
+def test_build_task_adjudication_uses_mcp_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """backend=mcp 且有审核官时应使用它（不再 fail-closed）。"""
+
+    from muad_agent_core.tools import ToolPolicyDecision
+    from muad_agent_worker.application.agentic.tools import _build_task_adjudication
+
+    monkeypatch.setenv("MUAD_ADJUDICATION_TASKS_ENABLED", "1")
+    monkeypatch.setenv("MUAD_ADJUDICATION_ENABLED", "1")
+    monkeypatch.setenv("MUAD_ADJUDICATION_BACKEND", "mcp")
+    monkeypatch.setenv("MUAD_ADJUDICATION_MODE", "ENFORCE")
+
+    fake = SimpleNamespace(adjudicator_ref="mcp:inspector@3")
+    policy = _build_task_adjudication(
+        object(),  # type: ignore[arg-type] - 仅 build 期不访问
+        base_policy=lambda call: ToolPolicyDecision(True),
+        mcp_adjudicator=fake,  # type: ignore[arg-type]
+    )
+    assert policy is not None
+    assert policy.backend is fake
+    assert policy.adjudicator_ref == "mcp:inspector@3"
+
+
+def test_build_task_adjudication_mcp_without_adjudicator_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_core.tools import ToolPolicyDecision
+    from muad_agent_worker.application.agentic.tools import _build_task_adjudication
+
+    monkeypatch.setenv("MUAD_ADJUDICATION_TASKS_ENABLED", "1")
+    monkeypatch.setenv("MUAD_ADJUDICATION_ENABLED", "1")
+    monkeypatch.setenv("MUAD_ADJUDICATION_BACKEND", "mcp")
+    monkeypatch.setenv("MUAD_ADJUDICATION_ON_UNAVAILABLE", "REQUIRE_HUMAN")
+
+    policy = _build_task_adjudication(
+        object(),  # type: ignore[arg-type]
+        base_policy=lambda call: ToolPolicyDecision(True),
+        mcp_adjudicator=None,
+    )
+    assert policy is not None
+    assert policy.backend is None
+    assert policy.adjudicator_ref == "task:unavailable"
