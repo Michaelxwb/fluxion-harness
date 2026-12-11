@@ -1,7 +1,7 @@
 ---
 {
   "description": "日志、trace 与脱敏",
-  "next_rule": 2
+  "next_rule": 3
 }
 ---
 
@@ -12,6 +12,8 @@
 - [RULE-log-001] 所有服务统一使用 logging-kit，仅配置 `LOG_DIR`（另读 `LOG_LEVEL`，缺省 `INFO`；非法级别直接 `raise ValueError` 而非静默回退；`console=True` 为默认值，会额外挂一个 stdout handler）；日志按 `service/YYYY-MM-DD.log` 输出**单行文本**：`YYYY-MM-DD HH:mm:ss.SSS ±ZZZZ [LEVEL] service logger message | key=value ...`，自动携带 `trace_id/request_id/tenant_id` 等关联字段（空串不打印），并对 Authorization/Cookie/api_key/access_token/refresh_token/secret/password 等敏感字段脱敏。
 
 - [RULE-001] bwrap 自身启动失败记录带关联身份的限长 warning；匹配已知启动前缀的失败同时置 execution_started=False 并按启动失败重试，其他 bwrap stderr 仅作诊断。
+
+- [RULE-002] 新后台执行在入库时生成独立 Trace ID，同一执行的重试与续跑沿用该值。任务事件、Worker 执行日志和调用审计按任务归属使用该 ID，外部请求的业务追踪号单独展示。历史记录只有在已有追踪证据时才展示 Trace ID。
 
 ## Conventions
 
@@ -45,3 +47,5 @@
 ## Applied Deltas
 
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-014#DELTA-002","op":"add","rule":"RULE-001","payload_sha256":"641e3cd8fe76ff3b917351657918af29d2f5cba40a58471524e387661231caef","at":"2026-12-09T15:44:42.148Z"}
+
+- {"source":"2026-12-10/audit-background-task-source/audit-background-task-source.md#TASK-003#DELTA-001","op":"add","rule":"RULE-002","payload_sha256":"3f3f2087e74ce083627ba297cfd31fb0e77977a51553ff2fa1e125186cb358db","at":"2026-12-11T00:53:50.715Z"}
