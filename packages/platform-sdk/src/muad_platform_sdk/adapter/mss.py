@@ -291,11 +291,7 @@ class MSSAdapter:
             if config.auth_mode == "hmac":
                 signing = signing_credentials(secret)
                 headers["authorization"] = login_authorization(
-                    url,
-                    signing.ak.get_secret_value(),
-                    signing.sk.get_secret_value(),
-                    int(time.time()),
-                    body,
+                    url, signing.ak.get_secret_value(), signing.sk.get_secret_value(), int(time.time()), body,
                     branch_tag=config.branch_tag,
                     sign_path=config.login_sign_path if config.branch_tag == "MSSW-ADAPTER" else "",
                 )

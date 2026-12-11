@@ -69,6 +69,7 @@
 - [2026-12-11T07:14:11.810Z] started tests=d9b13afceccc
 - [2026-12-11T07:22:16.550Z] reopen: 在独立测试分支上重新执行声明测试
 - [2026-12-11T07:37:34.491Z] reopen: 按用户要求移除额外的路径正则校验
+- [2026-12-11T07:42:11.845Z] reopen: 按用户要求恢复原有格式及签名路径分支结构
 
 ### Verification
 
@@ -82,4 +83,6 @@
 - 2026-12-11T07:23:11.281Z PASS commands=1/1 executed=1 deduped=0 elapsed=46263ms tests=d9b13afceccc head=221792ec229e dirty=1
   - mssw-login-signing PASS exit=0
 - 2026-12-11T07:38:58.612Z PASS commands=1/1 executed=1 deduped=0 elapsed=37726ms tests=d9b13afceccc head=c2d7e1cb6afa dirty=1
+  - mssw-login-signing PASS exit=0
+- 2026-12-11T07:43:15.525Z PASS commands=1/1 executed=1 deduped=0 elapsed=36908ms tests=d9b13afceccc head=ab43ef3edf26 dirty=1
   - mssw-login-signing PASS exit=0
