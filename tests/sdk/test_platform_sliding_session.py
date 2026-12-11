@@ -96,7 +96,9 @@ async def test_sign_path_change_requires_new_login(platform_server, cache):
     server, platform, credential = platform_server
     redis, _, manager, _ = cache
     platform = platform.model_copy(update={
-        "adapter_config": {**platform.adapter_config, "branch_tag": "MSSW-ADAPTER"},
+        "adapter_config": {
+            **platform.adapter_config, "branch_tag": "MSSW-ADAPTER", "login_sign_path": server.sign_path,
+        },
     })
     original = await manager.acquire(request_for(platform, credential))
     explicit_path = "/mss-auth-acl-service/v1/certification/login_agent"

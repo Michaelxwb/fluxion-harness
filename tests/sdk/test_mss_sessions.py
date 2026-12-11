@@ -58,6 +58,8 @@ async def test_real_login_validate_query_revoke(platform_server, profile):
                 "login_headers": {"traceid": "old-trace"},}
         }
     )
+    if profile[0] == "MSSW-ADAPTER":
+        platform.adapter_config["login_sign_path"] = server.sign_path
     adapter = MSSAdapter()
     session = await adapter.authenticate(platform, credential)
     session_trace_ids = [UUID(trace) for [trace] in server.request_trace_headers]
@@ -205,8 +207,7 @@ def test_login_sign_path_schema_rejects_invalid_explicit_values(value: object):
 
 
 @pytest.mark.parametrize("prefix", ["/gateway/mss-auth-acl-service", "/mss-auth-acl-service"])
-@pytest.mark.parametrize("explicit", [False, True])
-async def test_mssw_login_with_gateway_and_direct_paths(platform_server, prefix, explicit):
+async def test_mssw_login_with_gateway_and_direct_paths(platform_server, prefix):
     server, platform, credential = platform_server
     server.login_path = prefix + "/v1/certification/login_agent"
     target = server.login_path + "?b=2&a=1"
@@ -215,9 +216,8 @@ async def test_mssw_login_with_gateway_and_direct_paths(platform_server, prefix,
         "branch_tag": "MSSW-ADAPTER",
         "session_endpoint": target,
         "login_body": {"agent": "test"},
+        "login_sign_path": server.sign_path,
     }
-    if explicit:
-        config["login_sign_path"] = server.sign_path
     platform = platform.model_copy(update={"adapter_config": config})
     adapter = MSSAdapter()
 
@@ -226,6 +226,18 @@ async def test_mssw_login_with_gateway_and_direct_paths(platform_server, prefix,
     assert server.login_targets == [target]
     assert server.last_login_body == {"agent": "test"}
     assert await adapter.validate(platform, session)
+
+
+async def test_mssw_hmac_requires_login_sign_path(platform_server):
+    server, platform, credential = platform_server
+    platform = platform.model_copy(
+        update={"adapter_config": {**platform.adapter_config, "branch_tag": "MSSW-ADAPTER"}}
+    )
+
+    with pytest.raises(PlatformAuthError, match="PLATFORM_CONFIG_INVALID"):
+        await MSSAdapter().authenticate(platform, credential)
+
+    assert not server.request_trace_headers
 
 
 async def test_mssp_hmac_continues_using_its_gateway_sign_path(platform_server):
@@ -251,7 +263,6 @@ async def test_custom_json_login_body(platform_server):
                 "csrf_enabled": True,
                 "auth_mode": "json",
                 "branch_tag": "MSSW-ADAPTER",
-                "login_sign_path": "/unused-sign-path",
                 "login_body": {"region": "platform", "enabled": True},
             }
         }

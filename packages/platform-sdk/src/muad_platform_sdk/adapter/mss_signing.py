@@ -6,8 +6,7 @@ from urllib.parse import urlsplit
 
 
 def login_authorization(
-    url: str, ak: str, sk: str, timestamp: int, body: str = "", *, branch_tag: str = "MSSP-ADAPTER",
-    sign_path: str = "",
+    url: str, ak: str, sk: str, timestamp: int, body: str = "", *, sign_path: str = ""
 ) -> str:
     parsed = urlsplit(url)
     path = parsed.path
@@ -16,8 +15,6 @@ def login_authorization(
     elif path.startswith("/gateway/"):
         rest = path[len("/gateway/") :]
         path = "/" + rest.split("/", 1)[1] if "/" in rest else "/"
-    elif branch_tag == "MSSW-ADAPTER" and path.startswith("/mss-auth-acl-service/"):
-        path = path.removeprefix("/mss-auth-acl-service")
     canonical = f"POST\n{path}\n"
     if parsed.query:
         # TS passes URL.search including '?'; retain it for parity.

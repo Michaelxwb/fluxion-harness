@@ -74,9 +74,12 @@ def settings(platform: PlatformConfig) -> MSSSettings:
     if not platform.enabled or platform.resolver_type != "BASE_URL":
         raise PlatformAuthError("PLATFORM_UNAVAILABLE")
     try:
-        return MSSSettings.model_validate(platform.adapter_config)
+        config = MSSSettings.model_validate(platform.adapter_config)
     except ValidationError:
         raise PlatformAuthError("PLATFORM_CONFIG_INVALID") from None
+    if config.branch_tag == "MSSW-ADAPTER" and config.auth_mode == "hmac" and not config.login_sign_path:
+        raise PlatformAuthError("PLATFORM_CONFIG_INVALID")
+    return config
 
 
 class MSSCredential(BaseModel):

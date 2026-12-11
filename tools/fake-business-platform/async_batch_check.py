@@ -52,6 +52,7 @@ ADAPTER_CONFIG: dict[str, Any] = {
     "login_cookie_name": "fake_session",
     "csrf_header": "X-CSRFToken",
     "branch_tag": "MSSW-ADAPTER",
+    "login_sign_path": "/v1/certification/login_agent",
     "timezone": "+08:00",
     "timeout_seconds": 10,
     "session_ttl_seconds": 900,

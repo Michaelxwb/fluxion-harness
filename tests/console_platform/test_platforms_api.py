@@ -201,6 +201,7 @@ async def test_mssw_sign_path_config_roundtrip(client: AsyncClient, tenant: Tena
     config = {
         "branch_tag": "MSSW-ADAPTER",
         "session_endpoint": "/mss-auth-acl-service/v1/certification/login_agent",
+        "login_sign_path": "/v1/certification/login_agent",
     }
     invalid = await client.post(
         "/api/v1/project-platforms",
@@ -216,7 +217,7 @@ async def test_mssw_sign_path_config_roundtrip(client: AsyncClient, tenant: Tena
     assert created.status_code == 200
     url = f'/api/v1/project-platforms/{created.json()["data"]["platform_id"]}'
 
-    explicit = {**config, "login_sign_path": "/v1/certification/login_agent"}
+    explicit = {**config, "login_sign_path": "/mss-auth-acl-service/v1/certification/login_agent"}
     assert (await client.put(url, json={"adapter_config": explicit}, headers=headers)).status_code == 200
     invalid_update = {"adapter_config": {**explicit, "login_sign_path": ""}}
     assert (await client.put(url, json=invalid_update, headers=headers)).status_code == 422
