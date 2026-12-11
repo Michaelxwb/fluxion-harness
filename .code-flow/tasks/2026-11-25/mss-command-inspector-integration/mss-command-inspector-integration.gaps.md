@@ -736,7 +736,7 @@ class AdjudicationBackend(Protocol):
 ## 五、阶段 3 待办（2026-12-11 对齐，另立需求）
 
 > 阶段 2 已完成（C-01 建任务预扫、C-02 快照冻结、D-04 归一化识别、聊天到期消息、**任务通道 MCP 审核官接线**）。
-> 以下为阶段 2 收口后确认的剩余缺口，**不在本期范围**，按 `cf-task:prd → design → plan` 另立需求推进。
+> 以下为阶段 2 收口后确认的剩余缺口，**合入本需求**，以 **TASK-012（SKILL/BATCH argv 审核，一步到位 MCP）/ TASK-013（裁决落 `runtime.tool_call_audit` + 导出可见）** 跟进；多审核点聚合视情况另立。
 
 ### 待办 1：SKILL / BATCH 运行期审核（B 形态）
 

@@ -597,3 +597,81 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Log
 - [2026-12-11] created（本轮实现，待提交/部署/远端验证）
+
+## TASK-012: SKILL/BATCH 运行期 argv 审核（一步到位 MCP）
+
+- **Status**: pending
+- **Depends**: TASK-011
+- **Source**: mss-command-inspector-integration.prd.md#6.3 待办 1
+- **Scenarios**:
+- **Spec-Refs**: -
+- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/dispatch.py, apps/agent-worker/src/muad_agent_worker/application/agentic/mcp.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[]
+```
+
+### Description
+
+`TaskType.SKILL`/`BATCH` 由 `worker/executor.py::_run_skill` 直接经沙箱执行，运行期不经过 `registry.policy`。本任务在沙箱启动前对**实际 argv**（`frozen_argv(task)`，与 C-01 同源，附带 `input` 若像命令）做一次审核，矩阵与任务通道一致（`AdjudicationSettings.parse(task.snapshot.policy["adjudication"])`，旧任务回退 `from_env()`；`unattended=True`）。后端**一步到位对齐聊天通道**：`mcp`（从执行期 MCP catalog 按 `COMMAND_ADJUDICATOR` 解析审核官 + 凭据 + 适配器）/ `so` / `builtin` 均可用。`review`/`block`/`unavailable` → `COMMAND_BLOCKED`，任务置 failed 并记 error_message。边界：argv 级；脚本内部运行期生成的命令不在此列。
+
+### Checklist
+
+- [ ] 抽出可复用判定入口（复用 `_build_task_adjudication` / `build_mcp_adjudicator`）
+- [ ] `_run_skill` 启动前审核 argv，收敛为 `COMMAND_BLOCKED`
+- [ ] SKILL 执行期 MCP catalog/凭据/适配器解析（一步到位 mcp）
+- [ ] 单测 + 端到端（危险 argv 拒、无害 argv 放）
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+- [2026-12-11] created（按用户决定：一步到位 MCP；留在现有需求）
+
+## TASK-013: 任务审核裁决落库（runtime.tool_call_audit）与导出可见
+
+- **Status**: pending
+- **Depends**: TASK-012
+- **Source**: mss-command-inspector-integration.prd.md#6.3 待办 2
+- **Scenarios**:
+- **Spec-Refs**: -
+- **Paths**: apps/agent-worker/src/muad_agent_worker/infrastructure/tool_call_audit.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[]
+```
+
+### Description
+
+任务通道的审核裁决目前只写结构化日志、不落库。本任务让 worker 把任务工具调用的审核事实写入**导出链路底层表** `runtime.tool_call_audit`（`task_id` 非空、`run_id` NULL、`conversation_id` 可空，满足 `ck_tool_call_audit_run_or_task`；`uq_tool_call_audit_task_tool_call` 保证幂等），写入 `adjudication_decision`/`adjudicator_ref`/`final_command_hash`/`diagnostic_json`（mode/code）及 `tool_name`/`status`/`error_code` 等。写失败不阻断执行但必须留痕（警告日志 + 指标，同 `DatabaseMcpAudit`）。`execution_export_view.build_report` 从 `runtime.tool_call_audit` 段渲染审核列（不改 `_TASK_AUDIT_SQL` 查询）。FEAT-08 由"不落库"改写为"落 `runtime.tool_call_audit`"。
+
+### Checklist
+
+- [ ] 新增 `DatabaseToolCallAudit`（worker，raw INSERT + ON CONFLICT + 超时 + 降级留痕）
+- [ ] 任务工具调用渲染点接入 writer（task_id/审核列）
+- [ ] `build_report` 渲染审核列（decision/reason/adjudicator_ref/mode/code）
+- [ ] 一致性断言（decision ↔ 是否执行 ↔ final_hash）
+- [ ] PRD FEAT-08 改写
+- [ ] 单测 + 端到端
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+- [2026-12-11] created（落 `runtime.tool_call_audit`，不新增表/迁移）
