@@ -455,7 +455,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
   - audit_failure PASS exit=0
 ## TASK-009: 已有脚本启发式与无人值守拒高危
 
-- **Status**: in-progress
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: mss-command-inspector-integration.backend.design.md#3.5.2, #3.5.4
 - **Scenarios**: S-04, E-02
@@ -555,3 +555,45 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 - 2026-12-01T13:21:58.462Z PASS commands=1/1 executed=1 deduped=0 elapsed=9387ms tests=905970400323 head=33d8ee55d3fa dirty=1
   - dto PASS exit=0
+
+## TASK-011: 任务通道 MCP 审核官接线（通道后端一致性）
+
+- **Status**: in-progress
+- **Depends**: TASK-009
+- **Source**: mss-command-inspector-integration.prd.md#6.3 通道后端一致性
+- **Scenarios**:
+- **Spec-Refs**: -
+- **Paths**: apps/agent-worker/src/muad_agent_worker/application/agentic/mcp.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {"id":"task_channel_policy","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_task_channel_policy.py","-q"],"timeout":180,"parallel":false}
+]
+```
+
+### Description
+
+补齐"聊天用 MCP、任务侧没有 MCP 审核"的不一致：worker 任务通道在 `backend=mcp` 时，从任务冻结快照的 MCP catalog 中按 `COMMAND_ADJUDICATOR` 能力角色定位审核官（`find_role`），把其 `SnapshotMcpServer` 转为最小服务视图，解析其凭据（`_mcp_servers(include=...)` 一并进池），经 `McpToolBox` 适配器（`McpAdjudicationAdapter.execute_tool_result`）调用审核工具；审核官缺失/不可用才按 `on_unavailable` 收敛（无人值守→拒）。`_build_task_adjudication` 新增 `mcp_adjudicator` 入参并优先使用；`build_registry` 透传。审核规则与聊天通道完全一致。
+
+### Checklist
+
+- [x] `mcp.py` 增加 `McpAdjudicationAdapter` + `build_mcp_adjudicator` + `declares_role`
+- [x] `tools.py` `_build_task_adjudication` 接入 `mcp_adjudicator`；`build_registry` 透传
+- [x] `run.py` `_mcp_servers(include=...)` 解析审核官凭据并构建后端
+- [x] 单测：适配器映射、角色选择、分支选择、缺失 fail-closed
+- [ ] 远端 Linux 真实 PG/Redis 跑通
+- [ ] worker 热重载后端到端确认 `adjudicator=mcp:<key>@<rev>`
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+- [2026-12-11] created（本轮实现，待提交/部署/远端验证）

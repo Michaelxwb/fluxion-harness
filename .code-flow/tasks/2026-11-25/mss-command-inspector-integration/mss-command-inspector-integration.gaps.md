@@ -730,3 +730,31 @@ class AdjudicationBackend(Protocol):
 
 - 写 `tool_call_audit` 时必须校验：`final_command_hash == sha256(送审文本) == sha256(下发文本)`，不等则视为实现缺陷（fail-closed + 告警），**绝不执行**。
 - 迁移脚本单列：`tool_call_audit` 加 3 列，均 nullable（存量行留空）。
+
+---
+
+## 五、阶段 3 待办（2026-12-11 对齐，另立需求）
+
+> 阶段 2 已完成（C-01 建任务预扫、C-02 快照冻结、D-04 归一化识别、聊天到期消息、**任务通道 MCP 审核官接线**）。
+> 以下为阶段 2 收口后确认的剩余缺口，**不在本期范围**，按 `cf-task:prd → design → plan` 另立需求推进。
+
+### 待办 1：SKILL / BATCH 运行期审核（B 形态）
+
+- **现状**：仅 `TaskType.AGENTIC`（即时 AGENTIC / 定时 `AGENT_TURN`）走 `registry.policy` 审核；`SKILL` / `BATCH` 由 `worker/executor.py::_run_skill` 直接经沙箱执行，运行期**不经过**审核，只有 C-01 创建期对显式 `argv/script` 预扫。`backend.design.md` 已承认"`target=skill` 审核只到调用级"。
+- **目标**：在技能执行路径启动前，用与任务通道一致的审核矩阵对**实际 `argv`**（`frozen_argv(task)`，与 C-01 同源）做一次审核；`review`/`block`/`unavailable` 在无人值守下 `COMMAND_BLOCKED`。
+- **边界**：argv 级；脚本**内部运行期生成**的命令（如 python 内 `os.system`）静态不可见，需沙箱/exec-shim 级拦截，另议。
+- **成本**：`builtin`/`so` 后端 **S（约 0.5–1 天）**；接 `mcp` 审核官 **M（约 1.5–3 天）**（SKILL 任务快照不携带 MCP catalog，需在执行期按 Console catalog 现取审核官 server + 凭据 + 适配器，且是"实时 catalog"而非"冻结 catalog"，需设计取舍）。
+
+### 待办 2：任务审核裁决落库与可见
+
+- **现状**：任务通道只把裁决写**结构化日志**，不写 `task.event`、不写 `runtime.tool_call_audit`；任务详情「导出链路」（`ExecutionExportRepository.task_bundle` 读 `task.event` + `runtime.tool_call_audit`）里**看不到** `decision/reason/adjudicator_ref/mode/code/final_command_hash`。原 FEAT-08 的"任务通道不落库"结论需推翻。
+- **目标**：把裁决落库（优先复用 `runtime.tool_call_audit` 的审核列，见上文"可追溯链"/"一致性断言"），并让导出渲染（`execution_export_view.build_report`）展示。任务执行应产生与聊天一致的可追溯链（谁审 → 审了啥 → 结论 → 是否人工 → 最终 hash → 结果）。
+- **成本**：**M**（落库点 + 导出渲染 + 一致性断言 + 存量兼容）。
+
+### 待办 3：多审核点聚合（PRD §6.1）
+
+- 多个 `COMMAND_ADJUDICATOR` / 按 target 分流 / 结果合并策略，独立设计。
+
+### 明确已闭合的不一致
+
+- **通道后端一致性**："聊天用 MCP、任务侧没有 MCP 审核"已由本轮 **TASK-011** 补齐（任务通道在 `backend=mcp` 时用冻结 catalog 的 `COMMAND_ADJUDICATOR` 真实判定）；`so`/`builtin` 两通道同样可用。多**后端聚合**仍不在本期。

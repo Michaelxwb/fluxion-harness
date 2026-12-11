@@ -887,3 +887,10 @@ review 待确认**不再依赖 `WebchatConfirmation` 卡片载体**。**代码�
 ---
 
 *文档结束*
+
+---
+
+## 阶段 2 增补（2026-12-11）
+
+- **任务通道 MCP 审核官接线（通道后端一致性）**：`worker/agentic/{mcp,run,tools}.py` 在 `backend=mcp` 时，从**任务冻结快照的 MCP catalog** 按 `COMMAND_ADJUDICATOR` 角色定位审核官（`find_role`），把 `SnapshotMcpServer` 转成最小服务视图（鸭子类型等价 `McpServerDefinition`），凭据经 `_mcp_servers(include=...)` 一并解析进 `McpToolBox` 池，`McpAdjudicationAdapter.execute_tool_result` 走 `tools/call`；`_build_task_adjudication` 新增 `mcp_adjudicator` 入参并优先使用，`build_registry` 透传。聊天（Run）与任务（worker）通道对 `mcp`/`so`/`builtin` 语义一致。
+- **已知边界（阶段 3）**：`SKILL`/`BATCH` 直接脚本执行运行期不经审核（仅 C-01 创建期预扫；见本文"target=skill 审核只到调用级"）；任务审核裁决目前只写结构化日志、不落库（任务详情「导出链路」不可见）。两项均见 `mss-command-inspector-integration.gaps.md` §五。
