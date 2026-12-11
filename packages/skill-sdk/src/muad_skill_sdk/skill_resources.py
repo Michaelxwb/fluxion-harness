@@ -15,8 +15,20 @@ MAX_INLINE_SKILL_BYTES = 32 * 1024
 MAX_RESOURCE_BYTES = 256 * 1024
 RESOURCE_PAGE_LINES = 200
 MAX_RESOURCE_PAGE_LINES = 2000
+#: 单次读取进入模型上下文的字节上限。行数不等于体积：200 行代码可以是 80KB。
+RESOURCE_PAGE_BYTES = 24 * 1024
 MAX_RESOURCE_INDEX_ENTRIES = 200
 RESOURCE_INDEX_PREVIEW_BYTES = 64 * 1024
+#: 索引覆盖的包内目录；根级元数据（SKILL.md、manifest、运行标记）不进索引。
+INDEX_DIRECTORIES = ("references", "assets", "scripts", "config")
+#: 只给带预览的目录；scripts/config 只给 path/size/kind，避免把技能说明撑大。
+PREVIEW_DIRECTORIES = ("references", "assets")
+INDEX_KINDS = {
+    "references": "reference",
+    "assets": "asset",
+    "scripts": "script",
+    "config": "config",
+}
 MAX_SEARCH_HITS = 50
 DEFAULT_SEARCH_HITS = 20
 DEFAULT_CONTEXT_LINES = 2
@@ -62,54 +74,67 @@ def is_binary_bytes(data: bytes) -> bool:
 
 
 def resource_index(root: Path | str) -> tuple[list[dict[str, object]], bool]:
-    """有界资源索引；二进制只给 path/size/kind，不读取正文。"""
+    """有界资源索引：覆盖 references/assets/scripts/config；只有前两者带预览。"""
     base = Path(root)
     entries: list[dict[str, object]] = []
     preview_budget = RESOURCE_INDEX_PREVIEW_BYTES
     truncated = False
-    for directory in ("references", "assets"):
+    for directory in INDEX_DIRECTORIES:
         parent = base / directory
         if not parent.is_dir():
             continue
         for path in sorted(
-            item
-            for item in parent.rglob("*")
-            if item.is_file() and not item.is_symlink()
+            item for item in parent.rglob("*") if _is_indexable(base, item)
         ):
             if len(entries) >= MAX_RESOURCE_INDEX_ENTRIES:
-                truncated = True
-                break
+                return entries, True
             relative = path.relative_to(base).as_posix()
             entry: dict[str, object] = {
                 "path": relative,
                 "size": path.stat().st_size,
-                "kind": "reference" if directory == "references" else "asset",
+                "kind": INDEX_KINDS.get(directory, "text"),
             }
-            try:
-                with path.open("rb") as stream:
-                    head = stream.read(4096)
-            except OSError:
-                entries.append(entry)
-                continue
-            if not is_binary_bytes(head):
-                text = head.decode("utf-8", errors="replace")
-                headings = [
-                    line.strip()
-                    for line in text.splitlines()
-                    if line.lstrip().startswith("#")
-                ][:10]
-                preview = " ".join(text.split())[:200]
-                cost = len(preview.encode("utf-8")) + sum(len(item.encode("utf-8")) for item in headings)
-                if preview_budget >= cost:
-                    entry["headings"] = headings
-                    entry["preview"] = preview
-                    preview_budget -= cost
-                else:
-                    truncated = True
+            if directory in PREVIEW_DIRECTORIES:
+                preview_budget, preview_truncated = _attach_preview(
+                    entry, path, preview_budget
+                )
+                truncated = truncated or preview_truncated
             entries.append(entry)
-        if truncated:
-            break
     return entries, truncated
+
+
+def _is_indexable(base: Path, path: Path) -> bool:
+    if not path.is_file() or path.is_symlink() or path.suffix == ".pyc":
+        return False
+    parts = path.relative_to(base).parts
+    return not any(part.startswith(".") or part == "__pycache__" for part in parts)
+
+
+def _attach_preview(
+    entry: dict[str, object], path: Path, budget: int
+) -> tuple[int, bool]:
+    """给文本参考/素材补 preview 与 headings；返回（剩余预算, 是否已截断）。"""
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(4096)
+    except OSError:
+        return budget, False
+    if is_binary_bytes(head):
+        entry["kind"] = "binary"
+        return budget, False
+    text = head.decode("utf-8", errors="replace")
+    headings = [
+        line.strip() for line in text.splitlines() if line.lstrip().startswith("#")
+    ][:10]
+    preview = " ".join(text.split())[:200]
+    cost = len(preview.encode("utf-8")) + sum(
+        len(item.encode("utf-8")) for item in headings
+    )
+    if budget < cost:
+        return 0, True
+    entry["headings"] = headings
+    entry["preview"] = preview
+    return budget - cost, False
 
 
 def line_page(
@@ -138,9 +163,11 @@ def line_page(
             if len(selected) >= limit_lines or blocked:
                 continue
             if bytes_used + len(raw) > byte_limit:
-                # 当前行无法完整放入本页：截断本页，保留它在下一页的起点。
                 blocked = True
-                continue
+                if selected:
+                    # 当前行无法完整放入本页：截断本页，保留它在下一页的起点。
+                    continue
+                # 首行就超预算：仍返回这一行，否则 next_offset_line 不前进会形成空页死循环。
             try:
                 line = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -204,6 +231,8 @@ def search_literal(
 __all__ = [
     "DEFAULT_CONTEXT_LINES",
     "DEFAULT_SEARCH_HITS",
+    "INDEX_DIRECTORIES",
+    "INDEX_KINDS",
     "MAX_CONTEXT_LINES",
     "MAX_INLINE_SKILL_BYTES",
     "MAX_INSTRUCTION_BYTES",
@@ -211,7 +240,9 @@ __all__ = [
     "MAX_RESOURCE_INDEX_ENTRIES",
     "MAX_RESOURCE_PAGE_LINES",
     "MAX_SEARCH_HITS",
+    "PREVIEW_DIRECTORIES",
     "RESOURCE_INDEX_PREVIEW_BYTES",
+    "RESOURCE_PAGE_BYTES",
     "RESOURCE_PAGE_LINES",
     "ResourceNotFoundError",
     "ResourceNotTextError",

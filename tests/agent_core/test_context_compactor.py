@@ -103,6 +103,87 @@ def test_gap_without_loaded_drop_still_gets_a_marker_and_no_coverage() -> None:
     )
 
 
+def _tool_plan() -> ContextPlan:
+    older = (
+        (
+            ModelMessage(
+                role=ModelRole.ASSISTANT,
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        "call-read",
+                        "read_skill_resource",
+                        {"skill_key": "demo", "path": "scripts/fetch.py"},
+                    ),
+                ),
+                source_event_id="older-assistant",
+                source_event_seq=1,
+            ),
+            ModelMessage(
+                role=ModelRole.TOOL,
+                content="x" * 5000,
+                tool_call_id="call-read",
+                source_event_id="older-tool",
+                source_event_seq=2,
+            ),
+        ),
+    )
+    current = ModelMessage(
+        role=ModelRole.USER,
+        content="current",
+        message_id="current",
+        source_event_id="current",
+        source_event_seq=99,
+    )
+    return ContextPlan(
+        prefix=(),
+        older=older,
+        pinned=((current,),),
+        working=(),
+        head_end_seq=None,
+        earlier_records=0,
+    )
+
+
+def test_oversized_tool_result_is_degraded_to_a_resumable_placeholder() -> None:
+    compacted, layer = fit_history(_tool_plan(), budget_tokens=800)
+
+    assert layer is not None and layer.fired
+    assert layer.groups == 0, "内容没丢，只是换成了占位"
+    assert layer.degraded_groups == 1
+    assert layer.degraded_tools == (
+        'read_skill_resource{"path": "scripts/fetch.py", "skill_key": "demo"}',
+    )
+    assert layer.as_layer_payload()["degraded_groups"] == 1
+    tool_group = next(
+        group
+        for group in compacted.older
+        if any(message.role is ModelRole.TOOL for message in group)
+    )
+    assistant_message, tool_message = tool_group
+    assert assistant_message.tool_calls[0].id == "call-read", "配对关系必须保留"
+    assert tool_message.tool_call_id == "call-read"
+    assert OMISSION_MARKER_PREFIX in str(tool_message.content)
+    assert "5000 字节" in str(tool_message.content)
+
+
+def test_dropped_tool_result_is_named_in_the_marker() -> None:
+    compacted, layer = fit_history(_tool_plan(), budget_tokens=45)
+
+    assert layer is not None
+    assert layer.groups == 1
+    assert layer.degraded_groups == 0
+    marker = next(
+        str(message.content)
+        for group in compacted.older
+        for message in group
+        if message.role is ModelRole.SYSTEM
+    )
+    assert "read_skill_resource" in marker
+    assert "5000B" in marker
+    assert "分段续读" in marker
+
+
 def test_groups_never_leave_an_orphan_tool_message() -> None:
     plan = _plan()
     compacted, _ = fit_history(plan, budget_tokens=1)

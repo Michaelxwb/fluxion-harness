@@ -53,7 +53,11 @@ from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill
 from muad_contracts.platform_settings import ToolResultSettings
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
-from muad_skill_sdk.skill_resources import MAX_CONTEXT_LINES, RESOURCE_PAGE_LINES
+from muad_skill_sdk.skill_resources import (
+    MAX_CONTEXT_LINES,
+    RESOURCE_PAGE_BYTES,
+    RESOURCE_PAGE_LINES,
+)
 
 #: 外置阈值只从 schema 取（TASK-011 收敛：源码里不再有第二套默认常量）。
 TOOL_RESULT_ARTIFACT_BYTES = ToolResultSettings().persist_threshold_bytes
@@ -260,6 +264,8 @@ async def test_load_skill_returns_manifest_and_instructions(skill_env: SkillEnv)
     assert "Run scripts/main.py" in payload["instructions"]
     assert "name: demo-skill" not in payload["instructions"]
     assert {item["path"] for item in payload["resources"]} == {
+        "scripts/main.py",
+        "scripts/other.py",
         "references/guide.md",
         "references/big.txt",
         "assets/overview.txt",
@@ -267,6 +273,10 @@ async def test_load_skill_returns_manifest_and_instructions(skill_env: SkillEnv)
     by_path = {item["path"]: item for item in payload["resources"]}
     assert by_path["references/guide.md"]["preview"] == "guide body"
     assert by_path["assets/overview.txt"]["kind"] == "asset"
+    # 脚本与配置只给 path/size/kind，不生成预览，避免把技能说明撑大
+    assert by_path["scripts/main.py"]["kind"] == "script"
+    assert by_path["scripts/main.py"]["size"] > 0
+    assert "preview" not in by_path["scripts/main.py"]
 
 
 async def test_load_skill_full_body_survives_tool_result_wrapper(tmp_path: Path) -> None:
@@ -426,7 +436,8 @@ async def test_search_skill_resource_rejects_context_lines_over_max(
     assert _error_code(payload) == "COMMON_VALIDATION_ERROR"
 
 
-async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
+async def test_read_skill_resource_caps_page_by_bytes(skill_env: SkillEnv) -> None:
+    """单页同时受行数与字节上限约束：长行走不满 200 行也必须截断。"""
     payload = await _call(
         skill_env.registry,
         READ_SKILL_RESOURCE_TOOL,
@@ -434,24 +445,32 @@ async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
     )
 
     content = payload["content"]
+    line_bytes = 1001  # fixture: "x" * 1000 + "\n"
+    expected_lines = RESOURCE_PAGE_BYTES // line_bytes
     assert isinstance(content, str)
     assert payload["total_lines"] == 300
-    assert payload["next_offset_line"] == RESOURCE_PAGE_LINES
     assert payload["truncated"] is True
-    assert content.count("\n") == RESOURCE_PAGE_LINES
-    second = await _call(
-        skill_env.registry,
-        READ_SKILL_RESOURCE_TOOL,
-        {
-            "skill_key": SKILL_KEY,
-            "path": "references/big.txt",
-            "offset_line": payload["next_offset_line"],
-            "limit_lines": RESOURCE_PAGE_LINES,
-        },
-    )
-    assert second["content"].count("\n") == 100
-    assert second["truncated"] is False
-    assert "next_offset_line" not in second or second["next_offset_line"] == 300
+    assert payload["next_offset_line"] == expected_lines
+    assert content.count("\n") == expected_lines
+
+    collected = content
+    offset = payload["next_offset_line"]
+    while True:
+        page = await _call(
+            skill_env.registry,
+            READ_SKILL_RESOURCE_TOOL,
+            {
+                "skill_key": SKILL_KEY,
+                "path": "references/big.txt",
+                "offset_line": offset,
+                "limit_lines": RESOURCE_PAGE_LINES,
+            },
+        )
+        collected += page["content"]
+        if not page["truncated"]:
+            break
+        offset = page["next_offset_line"]
+    assert collected == ("x" * 1000 + "\n") * 300
 
 
 async def test_oversized_skill_instructions_link_to_complete_resource(tmp_path: Path) -> None:
