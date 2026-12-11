@@ -23,6 +23,8 @@ data:
   # 沙箱执行模式：K8s（本地/内网）一律 bwrap；dev-unsafe 只能由 macOS 原生 Dev 显式开启，
   # 生产配置出现 dev-unsafe/disabled 会在启动期被 SharedSettings 拒绝。
   SANDBOX_MODE: bwrap
+  # Linux 按真实 UID 统计进程和线程，同一节点上使用该 UID 的沙箱共享这份余量。
+  SANDBOX_MAX_PROCESSES: "4096"
   SKILL_CACHE_ROOT: /var/cache/muad/skills
   API_MESSAGES_FILE: /app/config/api-messages.yaml
   AGENT_MESSAGES_FILE: /app/config/agent-messages.yaml

@@ -436,7 +436,9 @@ def _where(filters: AuditQueryFilters, *, view: str = "detail") -> tuple[str, di
     return " WHERE " + " AND ".join(clauses), params
 
 
-def _list_source(view: str, where: str, *, join_run_egress: bool) -> str:
+def _list_source(view: str, where: str, *, audit_type: str | None) -> str:
+    if view == "operation" and audit_type in (None, "RUN"):
+        return _operation_source(where, run_only=audit_type == "RUN")
     filtered = f"SELECT * FROM ({_PROJECTION_SQL}) u{where}"
     if view != "operation":
         return (
@@ -444,8 +446,7 @@ def _list_source(view: str, where: str, *, join_run_egress: bool) -> str:
             "NULL::bigint AS egress_blocked_count "
             f"FROM ({filtered}) filtered"
         )
-    grouped = _group_egress(filtered)
-    return _attach_run_egress(grouped) if join_run_egress else grouped
+    return _group_egress(filtered)
 
 
 def _group_egress(filtered: str) -> str:
@@ -478,33 +479,53 @@ def _group_egress(filtered: str) -> str:
     """
 
 
-def _attach_run_egress(grouped: str) -> str:
-    """执行状态和筛选不影响请求计数；Task owner 优先于创建对话的 Run。"""
-    columns = ", ".join(f"entry.{column}" for column in LIST_COLUMNS)
+def _operation_source(where: str, *, run_only: bool) -> str:
+    columns = ", ".join(LIST_COLUMNS)
+    run_egress = (
+        "runtime.egress_audit WHERE tenant_id = :tenant_id AND is_deleted = false"
+        if run_only else "matched_egress WHERE true"
+    )
+    visible_groups = _group_egress("SELECT * FROM visible_egress")
     return f"""
-        WITH listed AS ({grouped}), execution_egress AS (
-            SELECT task_id, CASE WHEN task_id IS NULL THEN run_id END AS run_id,
-                   count(*) AS egress_count,
+        WITH matched_runs AS (
+            SELECT * FROM ({_RUN_PROJECTION_SQL}) r{where}
+        ), matched_tasks AS (
+            SELECT * FROM ({_TASK_PROJECTION_SQL}) t{where}
+        ), matched_egress AS (
+            SELECT * FROM ({_EVENT_PROJECTION_SQL}) e{where} AND audit_type = 'EGRESS'
+        ), run_counts AS (
+            SELECT run_id, count(*) AS egress_count,
+                   count(*) FILTER (WHERE result_status IN ('BLOCKED', 'DENIED')) AS egress_blocked_count
+              FROM {run_egress}
+               AND task_id IS NULL AND run_id IN (SELECT run_id FROM matched_runs)
+             GROUP BY run_id
+        ), task_counts AS (
+            SELECT task_id, count(*) AS egress_count,
                    count(*) FILTER (WHERE result_status IN ('BLOCKED', 'DENIED')) AS egress_blocked_count
               FROM runtime.egress_audit
              WHERE tenant_id = :tenant_id AND is_deleted = false
-               AND (task_id IS NOT NULL OR run_id IS NOT NULL)
-             GROUP BY task_id, CASE WHEN task_id IS NULL THEN run_id END
-        )
-        SELECT {columns}, entry.egress_status,
-               coalesce(egress.egress_count, entry.egress_count) AS egress_count,
-               coalesce(egress.egress_blocked_count, entry.egress_blocked_count) AS egress_blocked_count
-          FROM listed entry
-          LEFT JOIN execution_egress egress ON entry.audit_type = 'RUN' AND (
-              (entry.task_id IS NOT NULL AND egress.task_id = entry.task_id) OR
-              (entry.task_id IS NULL AND egress.task_id IS NULL AND egress.run_id = entry.run_id)
-          )
-         WHERE entry.audit_type <> 'EGRESS' OR NOT EXISTS (
-             SELECT 1 FROM listed execution WHERE execution.audit_type = 'RUN' AND (
-                 (entry.task_id IS NOT NULL AND execution.task_id = entry.task_id) OR
-                 (entry.task_id IS NULL AND execution.task_id IS NULL AND execution.run_id = entry.run_id)
+               AND task_id IN (SELECT task_id FROM matched_tasks)
+             GROUP BY task_id
+        ), visible_egress AS (
+            SELECT e.* FROM matched_egress e
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM matched_runs r
+                  WHERE r.run_id = CASE WHEN e.task_id IS NULL THEN e.run_id END
              )
-         )
+               AND NOT EXISTS (SELECT 1 FROM matched_tasks t WHERE t.task_id = e.task_id)
+        )
+        SELECT {columns}, NULL::bigint AS egress_count, NULL::text AS egress_status,
+               NULL::bigint AS egress_blocked_count
+          FROM ({_EVENT_PROJECTION_SQL}) c{where} AND audit_type = 'CONFIG'
+        UNION ALL
+        SELECT {columns}, egress_count, NULL::text, egress_blocked_count
+          FROM matched_runs LEFT JOIN run_counts USING (run_id)
+        UNION ALL
+        SELECT {columns}, egress_count, NULL::text, egress_blocked_count
+          FROM matched_tasks LEFT JOIN task_counts USING (task_id)
+        UNION ALL
+        SELECT {columns}, egress_count, egress_status, egress_blocked_count
+          FROM ({visible_groups}) g
     """
 
 
@@ -541,7 +562,7 @@ class AuditQueryRepository:
         self, tenant_id: str, filters: AuditQueryFilters, *, view: str = "detail"
     ) -> int:
         where, params = _where(filters, view=view)
-        source = _list_source(view, where, join_run_egress=filters.audit_type in (None, "RUN"))
+        source = _list_source(view, where, audit_type=filters.audit_type)
         total = await self._session.scalar(
             text(f"SELECT count(*) FROM ({source}) listed"),
             {"tenant_id": tenant_id, **params},
@@ -558,7 +579,7 @@ class AuditQueryRepository:
         view: str = "detail",
     ) -> list[dict[str, Any]]:
         where, params = _where(filters, view=view)
-        source = _list_source(view, where, join_run_egress=filters.audit_type in (None, "RUN"))
+        source = _list_source(view, where, audit_type=filters.audit_type)
         columns = ", ".join((*LIST_COLUMNS, "egress_count", "egress_status", "egress_blocked_count"))
         rows = await self._session.execute(
             text(

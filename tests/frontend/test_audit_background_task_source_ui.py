@@ -119,7 +119,8 @@ def _run(argv: list[str], cwd: Path) -> str:
 def rendered(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     node = shutil.which("node")
     esbuild = FRONTEND / "node_modules/.bin/esbuild"
-    assert node is not None and esbuild.exists(), "Install frontend dependencies and Node first"
+    if node is None or not esbuild.exists():
+        pytest.skip("Install frontend dependencies and Node to run the rendering regression")
     work = tmp_path_factory.mktemp("audit-source-render")
     (work / "node_modules").symlink_to(FRONTEND / "node_modules", target_is_directory=True)
     entry = ENTRY.replace(
