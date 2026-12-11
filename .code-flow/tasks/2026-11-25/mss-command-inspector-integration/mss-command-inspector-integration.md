@@ -624,10 +624,10 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ### Checklist
 
-- [ ] 抽出可复用判定入口（复用 `_build_task_adjudication` / `build_mcp_adjudicator`）
-- [ ] `_run_skill` 启动前审核 argv，收敛为 `COMMAND_BLOCKED`
-- [ ] SKILL 执行期 MCP catalog/凭据/适配器解析（一步到位 mcp）
-- [ ] 单测 + 端到端（危险 argv 拒、无害 argv 放）
+- [x] 抽出可复用判定入口（`evaluate_text` + `skill_command_adjudication`；MCP 复用 `build_mcp_adjudicator`）
+- [x] `_run_skill` 启动前审核 argv，收敛为 `COMMAND_BLOCKED`（`SkillCommandAdjudicator` → `_run_skill` 执行前抛错）
+- [x] SKILL 执行期 MCP catalog/凭据/适配器解析（一步到位 mcp；`SnapshotMcpAdjudicatorFactory` 免模型取钥）
+- [ ] 单测（已完成）+ 端到端：危险 argv 拒已实测（`mcp:cmdinspect@1` → `review` → 无人值守 `DENY`）；“无害 argv 放”因演示技能纯标志位会被判 `review`，真实放行待策略（OBSERVE/确定性 allowlist/下阶段按 skill 名单）或最终验收
 
 ### Spec Delta
 

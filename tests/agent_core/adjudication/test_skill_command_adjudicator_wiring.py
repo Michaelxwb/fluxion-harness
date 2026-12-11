@@ -1,5 +1,6 @@
 """TASK-012：技能 argv 运行期审核——后端选择、送审器、_run_skill 接线。"""
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -205,6 +206,10 @@ def test_worker_wires_agentic_deps_into_adjudicator_factory() -> None:
     根因曾是 `AgenticTaskExecutor` 只暴露 `self._deps`，而 `service._skill_command_adjudicator`
     读 `self._agentic.deps` 恒为 None，导致凭据/MCP 客户端缺席、审核官永远不可用。
     """
+    if sys.platform == "win32":
+        # worker.service 链上 muad_skill_sdk/path_safety 用 os.O_DIRECTORY（Unix-only）；
+        # importorskip 只挡 ImportError，Windows 上是 AttributeError，故显式跳过。
+        pytest.skip("worker.service requires Unix (os.O_DIRECTORY)")
     service = pytest.importorskip("muad_agent_worker.worker.service")
     exec_mod = pytest.importorskip("muad_agent_worker.worker.agentic_executor")
 
