@@ -89,6 +89,7 @@ class PromptBuilder(Protocol):
         instructions: str,
         skills: Sequence[PromptSkill],
         reply_locale: str | None = None,
+        reply_timezone: str | None = None,
     ) -> str: ...
 
 
@@ -102,6 +103,7 @@ class DefaultPromptBuilder:
         instructions: str,
         skills: Sequence[PromptSkill],
         reply_locale: str | None = None,
+        reply_timezone: str | None = None,
     ) -> str:
         """装配系统提示。**目录在这里收口**：这是提示词唯一的装配点，上限放在这里才不会被绕过。
 
@@ -115,6 +117,15 @@ class DefaultPromptBuilder:
         sections = [instructions.strip()]
         if reply_locale:
             sections.append(_reply_language_section(reply_locale))
+        if reply_timezone:
+            sections.append(
+                "## Reply time zone\n"
+                f"- Display times in {reply_timezone} by default and label the time zone.\n"
+                "- Honor an explicit time zone requested by the user and identify any "
+                "business time zone when relevant.\n"
+                "- Use current_time to convert offset-aware timestamps when available. "
+                "Do not guess the source time zone of an ambiguous timestamp."
+            )
         if skills:
             kept, dropped = bounded_catalog(skills)
             lines = [SKILL_CATALOG_HEADER, SKILL_CATALOG_HINT]

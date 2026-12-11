@@ -56,6 +56,7 @@ from muad_agent_core.tools import (
     ExecutionOutcome,
     PreparedCall,
     ToolCall,
+    ToolCapability,
     ToolCompleted,
     ToolDefinition,
     ToolRegistry,
@@ -190,6 +191,7 @@ from .model_capacity_service import ModelCapacityService
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
 from .skill_tools import (
+    SESSION_MANAGER_LIST_COMMAND,
     DraftShellContext,
     TaskSubmissionProtocol,
     WorkspaceShellContext,
@@ -919,6 +921,7 @@ class AgentRunnerExecutor:
             active_skills=self._request.active_skills,
             policy=agent_policy_for(self._request),
             reply_locale=execution_defaults_for(self._request).locale,
+            reply_timezone=execution_defaults_for(self._request).timezone,
             temperature=_float_param(params, "temperature"),
             max_tokens=_int_param(params, "max_tokens"),
             params=params,
@@ -2786,12 +2789,16 @@ def _agent_runner(
             locale=locale,
         )
         registry.register(question.definition())
+    workspace_sessions = bool(context and process_settings().internal_service_token) and any(
+        ToolCapability.WORKSPACE in tool.capabilities for tool in registry.list()
+    )
     return AgentRunner(
         provider=models.provider,
         registry=registry,
         hooks=hooks,
         tool_pipeline=ToolExecutionPipeline(
-            registry=registry, audit=recorder, policy=_frozen_tool_policy(request), hooks=hooks
+            registry=registry, audit=recorder, hooks=hooks,
+            policy=_frozen_tool_policy(request, workspace_sessions=workspace_sessions),
         ),
         context_compactor=_context_compactor(
             request,
@@ -2881,7 +2888,9 @@ async def default_executor_factory(
         raise
 
 
-def _frozen_tool_policy(request: ExecutorRequest) -> Callable[[PreparedToolCall], ToolPolicyDecision]:
+def _frozen_tool_policy(
+    request: ExecutorRequest, *, workspace_sessions: bool = False,
+) -> Callable[[PreparedToolCall], ToolPolicyDecision]:
     skills = {skill.key: skill for skill in request.skills}
 
     def authorize(call: PreparedToolCall) -> ToolPolicyDecision:
@@ -2895,6 +2904,13 @@ def _frozen_tool_policy(request: ExecutorRequest) -> Callable[[PreparedToolCall]
             key = key.strip()
             skill = skills.get(key)
             if skill is None:
+                if key == "session-manager" and workspace_sessions:
+                    return ToolPolicyDecision(
+                        False,
+                        "session-manager is a workspace CLI. To list platform sessions, call "
+                        f'execute with target="workspace" and command="{SESSION_MANAGER_LIST_COMMAND}".',
+                        ErrorCode.COMMON_VALIDATION_ERROR.value,
+                    )
                 return ToolPolicyDecision(False, skill_not_effective_message(key), SKILL_NOT_EFFECTIVE)
             if (
                 is_unified_skill

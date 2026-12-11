@@ -1,8 +1,7 @@
 """TASK-004 集成夹具：真实 Redis session + 真实平台 adapter + 真实 Unix socket。
 
-Console 的 ``resolve-egress-access`` 用与 ``tests/sdk/test_platform_sliding_session.py``
-相同的记录桩：它只校验服务身份/租户/actor 并返回平台配置与凭据，代表 Console 的
-凭据解析响应契约；Redis Session、adapter 登录、Unix socket 和 state 文件全部是真实实现。
+Console 记录桩校验服务身份、租户和 actor，提供目录及凭据解析响应契约。
+Redis Session、adapter 登录、Unix socket 和 state 文件全部使用真实实现。
 """
 
 from __future__ import annotations
@@ -31,15 +30,16 @@ DEFAULT_SERVICE_TOKEN = "session-manager-internal-token"
 
 
 class ConsoleStub(BaseHTTPRequestHandler):
-    """`/internal/runtime/resolve-egress-access` 的记录桩。"""
+    """执行期 Console 平台查询的记录桩。"""
 
     def log_message(self, format: str, *args: object) -> None:
         pass
 
     def do_POST(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        path = urlsplit(self.path).path
         if (
-            urlsplit(self.path).path != "/internal/runtime/resolve-egress-access"
+            path not in {"/internal/runtime/list-platforms", "/internal/runtime/resolve-egress-access"}
             or self.headers.get("X-Internal-Service") != self.server.service_token
             or self.headers.get("X-Tenant-Id") != self.server.tenant_id
         ):
@@ -53,6 +53,14 @@ class ConsoleStub(BaseHTTPRequestHandler):
         actor = (payload.get("execution_ref") or {}).get("id")
         if not actor or payload.get("actor_user_id") != self.server.actor_user_id:
             self._reply(403, {"code": "COMMON_FORBIDDEN"})
+            return
+        if path == "/internal/runtime/list-platforms":
+            self._reply(200, {"code": "0", "data": {"platforms": [{
+                "key": self.server.platform.key,
+                "name": self.server.platform.name,
+                "authentication": "session",
+                "available": True,
+            }]}})
             return
         if payload.get("platform_key") != self.server.platform.key:
             self._reply(404, {"code": "COMMON_NOT_FOUND"})

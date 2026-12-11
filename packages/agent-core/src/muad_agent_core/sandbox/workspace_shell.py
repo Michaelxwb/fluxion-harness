@@ -16,7 +16,7 @@ import errno
 import json
 import os
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -62,6 +62,9 @@ class WorkspaceShellRequest:
     egress_broker: InvocationEgressBroker | None = field(default=None, repr=False)
     quota_exempt: bool = False
     task_attempt: int | None = None
+    workspace_sessions: Callable[[], Awaitable[PlatformSessionReport]] | None = field(
+        default=None, repr=False,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +213,7 @@ class WorkspaceShellRunner:
             async with skill_platform_environment(
                 request.platform_context, "workspace",
                 sandbox_root=None if dev_unsafe else SESSION_SANDBOX_ROOT,
+                workspace_sessions=request.workspace_sessions,
             ) as session:
                 env = {**spec.env, **session.env, **egress.env}
                 mounts = (

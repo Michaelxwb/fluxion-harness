@@ -1264,6 +1264,14 @@ async def test_frozen_memory_language_is_used_when_no_context_loader_exists() ->
     assert "- Reply in Chinese (zh-CN) by default" in provider.requests[0].messages[0].content
 
 
+async def test_runner_passes_execution_timezone_to_model() -> None:
+    provider = ScriptedModelProvider([_text("done")])
+    await AgentRunner(provider=provider, registry=ToolRegistry()).run(
+        AgentRunRequest(model_id="probe", instructions="base", reply_timezone="Asia/Shanghai")
+    )
+    assert "Display times in Asia/Shanghai" in provider.requests[0].messages[0].content
+
+
 class _RecordingPlanCompactor(ContextCompactor):
     def __init__(self) -> None:
         self.plans: list[ContextPlan] = []

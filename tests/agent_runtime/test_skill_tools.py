@@ -4,13 +4,13 @@ import json
 import uuid
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from muad_agent_core.agent import AgentPolicy, AgentRunner
+from muad_agent_core.agent import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunStatus
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import (
     ModelRequest,
@@ -29,9 +29,12 @@ from muad_agent_core.skill import (
 from muad_agent_core.tools import (
     FailureLayer,
     ToolCall,
+    ToolCapability,
+    ToolDefinition,
     ToolEffect,
     ToolError,
     ToolRegistry,
+    ToolResult,
 )
 from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
 from muad_agent_runtime.application.executor import (
@@ -857,6 +860,53 @@ async def test_full_run_executes_skill_tool_and_feeds_result_to_model(skill_env:
     assert payload["result"] == {"echo": {"question": "hi"}, "script": "main"}
 
 
+@pytest.mark.parametrize("tool_name", [LOAD_SKILL_TOOL, EXECUTE_TOOL])
+async def test_misrouted_session_manager_can_use_workspace_in_same_run(
+    skill_env: SkillEnv, monkeypatch: pytest.MonkeyPatch, tool_name: str,
+) -> None:
+    from muad_agent_runtime.application.executor import _agent_runner, _ModelResources
+    from muad_agent_runtime.application.model_call_trace import ModelCallTrace
+
+    from tests.agent_core.test_runner import ScriptedModelProvider, _text, _tool_call
+
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-internal-token")
+    original = {"skill_key": "session-manager"}
+    if tool_name == EXECUTE_TOOL:
+        original["target"] = "skill"
+    workspace = {"target": "workspace", "command": "session-manager list-platforms"}
+    provider = ScriptedModelProvider([
+        _tool_call("wrong", tool_name, original),
+        _tool_call("corrected", EXECUTE_TOOL, workspace),
+        _text("MSSP 会话可用"),
+    ])
+    executed: list[dict[str, Any]] = []
+
+    async def execute(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        executed.append(dict(arguments))
+        return ToolResult('{"platforms":[{"key":"mssp","available":true}]}')
+
+    registry = ToolRegistry()
+    registry.register(skill_env.registry.get(LOAD_SKILL_TOOL))
+    registry.register(ToolDefinition(
+        EXECUTE_TOOL, "Execute a workspace command", {"type": "object"}, ToolEffect.EXTERNAL,
+        execute, capabilities=frozenset({ToolCapability.WORKSPACE}),
+    ))
+    request = replace(
+        _executor_request(skill_env.skill), input_text="列一下我的平台 session",
+        run_context=ExecutorRunContext("tenant", uuid.uuid4(), uuid.uuid4(), uuid.uuid4()),
+    )
+    models = _ModelResources(provider, None, None, ModelCallTrace(audit_enabled=False), False)
+    runner = _agent_runner(request, models, registry, None, None)
+    result = await runner.run(AgentRunRequest(request.model.model_id, request.agent.instructions))
+    assert result.status is AgentRunStatus.COMPLETED
+    assert executed == [workspace]
+    receipt = json.loads(provider.requests[1].messages[-1].content)
+    assert _error_code(receipt) == "COMMON_VALIDATION_ERROR"
+    assert 'target="workspace"' in receipt["error"]["message"]
+    assert "session-manager list-platforms" in receipt["error"]["message"]
+    assert '"available":true' in provider.requests[2].messages[-1].content
+
+
 async def test_unified_execute_rejects_mixed_target_parameters(skill_env: SkillEnv) -> None:
     handler = skill_env.registry.get("execute").handler
     assert handler is not None
@@ -886,6 +936,12 @@ def test_unified_skill_uses_frozen_authorization(skill_env: SkillEnv) -> None:
     assert not denied.allowed
     assert denied.error_code == "SKILL_NOT_EFFECTIVE"
     assert "not-effective" in denied.reason
+    unavailable = decision({"target": "skill", "skill_key": "session-manager"})
+    assert unavailable.error_code == "SKILL_NOT_EFFECTIVE"
+    with_workspace = _frozen_tool_policy(_executor_request(skill_env.skill), workspace_sessions=True)
+    assert with_workspace(PreparedToolCall("id", "execute", {
+        "target": "skill", "skill_key": "not-effective",
+    }, "hash")).error_code == "SKILL_NOT_EFFECTIVE"
     assert not decision({"target": "skill", "skill_key": SKILL_KEY, "completion_mode": "JOIN"}).allowed
     assert decision({"target": "workspace", "command": "true"}).allowed
 
@@ -1000,15 +1056,15 @@ def test_skill_tools_are_not_registered_without_effective_skills(tmp_path: Path)
     assert registry.list() == ()
 
 
-def test_execute_description_guides_list_and_skill_paths(tmp_path: Path) -> None:
+def test_skill_only_execute_description_guides_scripts_without_advertising_workspace(tmp_path: Path) -> None:
     definition = _registry_with_keys(tmp_path, "policy-check").get(EXECUTE_TOOL)
     description = definition.description
 
-    assert "get-state" in description
-    assert "do not run list first" in description
+    assert "A skill's scripts can use session-manager get-state for platforms in its manifest" in description
+    assert "target=workspace" not in description
     assert "fail-closed" in description
     assert "do not ask for another confirmation" in description
-    assert "exits successfully" in description and "do not repeat the same call" in description
+    assert "exits successfully" in description and "avoid repeating the failed call unchanged" in description
 
 
 class _StartFailedExecutor:

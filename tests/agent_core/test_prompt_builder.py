@@ -45,6 +45,16 @@ def test_reply_language_is_optional() -> None:
     assert "## Reply language" not in prompt
 
 
+def test_reply_timezone_uses_execution_zone_and_allows_explicit_override() -> None:
+    prompt = DefaultPromptBuilder().build(
+        instructions="be helpful", skills=(), reply_timezone="America/New_York"
+    )
+    assert "Display times in America/New_York by default" in prompt
+    assert "explicit time zone" in prompt
+    assert "Do not guess the source time zone" in prompt
+    assert "## Reply time zone" not in DefaultPromptBuilder().build(instructions="x", skills=())
+
+
 def test_reply_language_section_sits_between_instructions_and_skills() -> None:
     prompt = DefaultPromptBuilder().build(
         instructions="be helpful", skills=_skills(), reply_locale="en-US"

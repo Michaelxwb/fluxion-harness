@@ -258,6 +258,7 @@ class AgentRunRequest:
     policy: AgentPolicy = AgentPolicy()
     #: 平台默认回复语言；None = 旧 Run/直构路径不追加语言段。
     reply_locale: str | None = None
+    reply_timezone: str | None = None
     #: 定时任务冻结的用户 `PREFERENCE/language`；Runner 与平台默认统一裁决。
     memory_language: str | None = None
     #: 当前 Run 的显式输入；缺失时由宿主消息边界推导一次（不在 ContextPlan 内推断）。
@@ -693,6 +694,7 @@ class AgentRunner:
             instructions=request.instructions,
             skills=request.skills,
             reply_locale=effective_locale,
+            reply_timezone=request.reply_timezone,
         )
         run_input = request.run_input
         restored = FailureState.from_payload(progress.failure_state)

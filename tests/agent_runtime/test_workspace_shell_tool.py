@@ -8,7 +8,9 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import create_autospec
 
+import httpx
 import pytest
 from muad_agent_core.sandbox import (
     DevUnsafeRunner,
@@ -36,7 +38,10 @@ from muad_agent_runtime.application.skill_tools import (
     _workspace_execution_id,
 )
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
+from muad_contracts.egress_identity import egress_operation_key
+from muad_contracts.shared_egress import TrustedInvocation
 from muad_platform_sdk.adapter.mss_config import PlatformAuthError
+from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.skill_access import SkillPlatformContext
 
 
@@ -317,6 +322,48 @@ async def test_platform_shell_reuses_workspace_and_cleans_session(tmp_path) -> N
             "denied",
         )
         assert denied["error"]["code"] == "PLATFORM_SESSION_REQUIRED"
+
+
+async def test_workspace_lists_authorized_sessions_with_lazy_host_transport(tmp_path: Path) -> None:
+    from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
+
+    async with open_session_chain() as chain:
+        context = replace(_context(), tenant_id=chain.tenant_id, user_id=chain.actor_user_id)
+        tool_set, _ = _tool_set(tmp_path, _MemoryMetadata(), context)
+        tool_set._platform_context = replace(
+            chain.context, execution_id=context.run_id, platform_keys=(),
+        )
+        host = create_autospec(HostEgressExecution, instance=True)
+        invocation = TrustedInvocation(context.run_id, str(uuid.uuid4()), str(uuid.uuid4()))
+        host.host_invocation.return_value = invocation
+        host.transport.side_effect = lambda _invocation, *, verify: httpx.AsyncHTTPTransport(verify=verify)
+        tool_set._egress = host
+
+        initial = await _invoke_execute(tool_set, {"target": "workspace", "command": "true"}, "plain")
+        assert initial["exit_code"] == 0
+        host.host_invocation.assert_not_called()
+        tool = tool_set.registry().get(EXECUTE_TOOL)
+        assert 'target=workspace and command="session-manager list-platforms"' in tool.description
+        assert "Omit platforms to check all authorized sessions" in tool.description
+
+        result = await _invoke_execute(
+            tool_set, {"target": "workspace", "command": "session-manager list-platforms"}, "sessions",
+        )
+        assert result["exit_code"] == 0, result
+        platform, = json.loads(result["stdout"])["platforms"]
+        assert platform["key"] == chain.platform_key
+        assert platform["available"] is True
+        assert platform["expiresAt"]
+        host.host_invocation.assert_awaited_once_with(
+            operation_key=egress_operation_key("TOOL_CALL", "sessions"), skill_key="workspace_shell",
+        )
+        assert host.transport.call_count > 0
+        assert all(call.args == (invocation,) for call in host.transport.call_args_list)
+        denied = await _invoke_execute(
+            tool_set, {"target": "workspace", "command": "session-manager get-state --platform mssp"},
+            "state",
+        )
+        assert json.loads(denied["stderr"])["error"]["code"] == "PLATFORM_ACCESS_UNAVAILABLE"
 
 
 async def test_workspace_shell_tool_maps_invalid_cwd_to_validation_error(tmp_path) -> None:

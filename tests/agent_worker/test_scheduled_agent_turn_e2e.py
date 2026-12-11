@@ -398,6 +398,7 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
     provider = factory.provider
     assert provider is not None
     assert provider.call_count == 5
+    assert "Display times in Asia/Shanghai by default" in provider.requests[0].messages[0].content
 
     prompt = provider.requests[0].messages[-1].content
     assert isinstance(prompt, str)

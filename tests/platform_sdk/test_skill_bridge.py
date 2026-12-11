@@ -17,6 +17,7 @@ import sys
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -26,7 +27,13 @@ from muad_platform_sdk import skill_access as skill_access_module
 from muad_platform_sdk.adapter.mss_config import PlatformAuthError
 from muad_platform_sdk.request_budget import LocalRateLimitError
 from muad_platform_sdk.session.manager import SessionRequest
-from muad_platform_sdk.skill_access import SkillPlatformAccess, SkillPlatformContext
+from muad_platform_sdk.shared_host_transport import HostTargetDenied
+from muad_platform_sdk.skill_access import (
+    PlatformSessionReport,
+    SkillPlatformAccess,
+    SkillPlatformContext,
+    collect_workspace_platform_sessions,
+)
 from muad_platform_sdk.skill_bridge import SessionBrokerBudget, skill_platform_environment
 
 pytestmark = pytest.mark.unit
@@ -58,6 +65,11 @@ class _FailingManager:
 class _BudgetManager:
     async def acquire(self, request: SessionRequest) -> PlatformSession:
         raise LocalRateLimitError("EXECUTION", "run", "rule-budget", "TOTAL", 1, 1)
+
+
+class _EgressDeniedManager:
+    async def acquire(self, request: SessionRequest) -> PlatformSession:
+        raise HostTargetDenied("controlled HTTP target denied")
 
 
 class _NoAuthAdapter:
@@ -99,12 +111,16 @@ def _patch_resolver(
     failing: frozenset[str] = frozenset(),
     rejecting: frozenset[str] = frozenset(),
     budget: frozenset[str] = frozenset(),
+    egress_denied: frozenset[str] = frozenset(),
     adapter_key: str = "mss-session",
     credential_mode: str = "USER_ONLY",
-) -> None:
+) -> list[str]:
+    resolved: list[str] = []
+
     async def resolve(
         self: SkillPlatformAccess, key: str, method: str, path: str
     ) -> tuple[PlatformConfig, SessionRequest, _Manager | _FailingManager | _RejectingManager]:
+        resolved.append(key)
         if key in denied:
             raise PlatformAuthError("PLATFORM_ACCESS_DENIED")
         if key in missing:
@@ -124,10 +140,11 @@ def _patch_resolver(
             "credential-" + key,
             SecretValue(value="{}", version="1"),
         )
+        manager: _Manager | _FailingManager | _RejectingManager | _BudgetManager | _EgressDeniedManager
         if key in rejecting:
-            manager: _Manager | _FailingManager | _RejectingManager | _BudgetManager = (
-                _RejectingManager()
-            )
+            manager = _RejectingManager()
+        elif key in egress_denied:
+            manager = _EgressDeniedManager()
         elif key in budget:
             manager = _BudgetManager()
         elif key in failing:
@@ -137,6 +154,7 @@ def _patch_resolver(
         return platform, request, manager
 
     monkeypatch.setattr(SkillPlatformAccess, "resolve", resolve)
+    return resolved
 
 
 def _patch_list(monkeypatch: pytest.MonkeyPatch, keys: tuple[str, ...]) -> None:
@@ -438,6 +456,101 @@ async def test_empty_platforms_list_is_unavailable(
 
     assert completed.returncode == 1
     assert json.loads(completed.stderr)["error"]["code"] == "PLATFORM_ACCESS_UNAVAILABLE"
+
+
+def _workspace_catalog(
+    monkeypatch: pytest.MonkeyPatch, context: SkillPlatformContext,
+    items: list[dict[str, object]], *, status: int = 200,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/internal/runtime/list-platforms"
+        assert request.headers["X-Tenant-Id"] == context.tenant_id
+        assert request.headers["X-Internal-Service"] == context.service_token
+        assert json.loads(request.content)["actor_user_id"] == context.actor_user_id
+        return httpx.Response(status, json={"code": "0", "data": {"platforms": items}})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        skill_access_module.httpx, "AsyncClient", partial(client, transport=httpx.MockTransport(respond)),
+    )
+
+
+async def test_workspace_list_does_not_grant_access_to_state_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    context = _context(())
+    catalog = [
+        {"key": key, "authentication": "session", "available": True}
+        for key in ("mssp", "revoked", "mssw", "egress-denied", "limited", "remaining")
+    ]
+    catalog += [
+        {"key": "other-user", "authentication": "session", "available": False},
+        {"key": "no-session", "authentication": "none", "available": True},
+    ]
+    _workspace_catalog(monkeypatch, context, catalog)
+    resolved = _patch_resolver(
+        monkeypatch, denied=frozenset({"revoked"}), missing=frozenset({"other-user"}),
+        failing=frozenset({"mssw"}), budget=frozenset({"limited"}),
+        egress_denied=frozenset({"egress-denied"}),
+    )
+    async with skill_platform_environment(
+        context, "workspace", workspace_sessions=partial(collect_workspace_platform_sessions, context),
+    ) as session:
+        env = dict(session.env)
+        completed = await _run_cli_list(env)
+        assert completed.returncode == 0, completed.stderr
+        items = json.loads(completed.stdout)["platforms"]
+        assert [(item["key"], item["available"]) for item in items] == [
+            ("mssp", True), ("mssw", False), ("egress-denied", False), ("limited", None), ("remaining", None),
+        ]
+        assert items[0]["expiresAt"]
+        assert items[1]["error"]["code"] == "PLATFORM_AUTH_REJECTED"
+        assert items[2]["error"]["code"] == "PLATFORM_EGRESS_DENIED"
+        assert items[-1]["reason"] == "budget_exhausted"
+        assert resolved == ["mssp", "revoked", "mssw", "egress-denied", "limited"]
+        assert COOKIE.encode() not in completed.stdout
+        for denied in (
+            await _run_cli_platform(env, "mssp"), await _run_cli_refresh(env),
+            await _run_cli(env, "workspace"),
+        ):
+            assert denied.returncode == 1
+            assert json.loads(denied.stderr)["error"]["code"] == "PLATFORM_ACCESS_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("status", [200, 503])
+async def test_workspace_list_distinguishes_empty_catalog_from_failure(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    context = _context(())
+    _workspace_catalog(monkeypatch, context, [], status=status)
+    async with skill_platform_environment(
+        context, "workspace", workspace_sessions=partial(collect_workspace_platform_sessions, context),
+    ) as session:
+        completed = await _run_cli_list(dict(session.env))
+    if status == 200:
+        assert completed.returncode == 0, completed.stderr
+        assert json.loads(completed.stdout) == {"version": 2, "platforms": []}
+    else:
+        assert completed.returncode == 1
+        assert json.loads(completed.stderr)["error"]["code"] == "PLATFORM_RESOLVE_FAILED"
+
+
+@pytest.mark.parametrize("message", [
+    {}, {"list": True, "platform": "mssp"}, {"list": True, "legacy": True}, {"list": True, "refresh": True},
+])
+async def test_workspace_broker_rejects_mixed_or_missing_operations(message: dict[str, object]) -> None:
+    async def unexpected_query() -> PlatformSessionReport:
+        raise AssertionError("invalid broker operation started discovery")
+
+    async with skill_platform_environment(
+        _context(()), "workspace", workspace_sessions=unexpected_query,
+    ) as session:
+        reader, writer = await asyncio.open_unix_connection(session.env["MUAD_SESSION_SOCKET"])
+        try:
+            writer.write(json.dumps({"skillName": "workspace", **message}).encode() + b"\n")
+            await writer.drain()
+            assert json.loads(await asyncio.wait_for(reader.readline(), 5)) == {"error": "invalid_arguments"}
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
 async def test_list_platforms_reports_actual_availability(

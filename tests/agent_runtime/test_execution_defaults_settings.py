@@ -38,6 +38,7 @@ from muad_agent_runtime.application.attachments.archive_tools import (
 )
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.executor import (
+    AgentRunnerExecutor,
     ExecutorEvent,
     ExecutorRequest,
     RunExecutor,
@@ -310,6 +311,8 @@ async def test_e20_registry_uses_frozen_artifact_memory_and_locale(
         )
     ).content)
     assert current_time["timezone"] == LOCALE_OVERRIDE.default_timezone
+    executor = AgentRunnerExecutor(runner=None, request=request)  # type: ignore[arg-type]
+    assert executor._build_run_request().reply_timezone == LOCALE_OVERRIDE.default_timezone
 
 
 async def test_e20_recall_uses_frozen_limit_and_byte_cap(

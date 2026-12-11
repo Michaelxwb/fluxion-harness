@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from .calendar import CalendarUnavailable, WorkdayCalendar
 from .prompt.unattended import resolve_zone
-from .tools import ToolCall, ToolDefinition, ToolEffect, ToolRegistry, ToolResult
+from .tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolRegistry, ToolResult
 
 CURRENT_TIME_TOOL = "current_time"
 CALENDAR_SOURCE = "holidays"
@@ -23,7 +23,9 @@ CALENDAR_SOURCE = "holidays"
 CURRENT_TIME_DESCRIPTION = (
     "Get the current date/time in the run's IANA time zone plus workday facts: "
     "is_workday, previous_workday and next_workday. Call this before reasoning about "
-    "'today', 'previous workday' or relative dates instead of guessing."
+    "'today', 'previous workday' or relative dates instead of guessing. "
+    "To convert a timestamp, provide an ISO 8601 datetime with an offset and optionally "
+    "an IANA timezone; otherwise the run's time zone is used."
 )
 
 Clock = Callable[[], datetime]
@@ -53,13 +55,21 @@ class TimeToolSet:
             ToolDefinition(
                 name=CURRENT_TIME_TOOL,
                 description=CURRENT_TIME_DESCRIPTION,
-                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                input_schema={
+                    "type": "object",
+                    "properties": {"datetime": {"type": "string"}, "timezone": {"type": "string"}},
+                    "additionalProperties": False,
+                },
                 effect=ToolEffect.READ,
                 handler=self.current_time,
             )
         )
 
     async def current_time(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        if "datetime" in arguments:
+            return self._convert_time(arguments)
+        if "timezone" in arguments:
+            raise ToolError("COMMON_VALIDATION_ERROR", "datetime is required for timezone conversion")
         now = self._clock().astimezone(self._zone)
         today = now.date()
         payload: dict[str, Any] = {
@@ -82,6 +92,23 @@ class TimeToolSet:
             payload["calendar_available"] = False
             payload["calendar_error"] = str(exc)
         return ToolResult(json.dumps(payload, ensure_ascii=False))
+
+    def _convert_time(self, arguments: Mapping[str, Any]) -> ToolResult:
+        try:
+            value = arguments["datetime"]
+            if not isinstance(value, str):
+                raise ValueError("datetime must be a string")
+            instant = datetime.fromisoformat(value)
+            if instant.utcoffset() is None:
+                raise ValueError("datetime must include a UTC offset")
+            timezone = arguments.get("timezone", self._zone.key)
+            if not isinstance(timezone, str):
+                raise ValueError("timezone must be a string")
+            zone = resolve_zone(timezone)
+            converted = instant.astimezone(zone)
+        except (ValueError, OverflowError) as exc:
+            raise ToolError("COMMON_VALIDATION_ERROR", str(exc)) from exc
+        return ToolResult(json.dumps({"datetime": converted.isoformat(), "timezone": zone.key}))
 
 
 __all__ = [
