@@ -18,6 +18,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     Conversation,
     RunRecord,
+    RuntimeSnapshot,
 )
 from muad_contracts import ResolveDefinitionResponse, RunStatus
 
@@ -535,21 +536,38 @@ async def test_new_active_run_during_wait_is_not_answered_by_the_earlier_message
         await asyncio.sleep(0.15)
         await _set_status(previous_run_id, "COMPLETED")
         async with get_session_factory()() as session:
-            session.add(
-                RunRecord(
-                    id=new_run_id,
-                    tenant_id=tenant.tenant_id,
-                    conversation_id=conversation_id,
-                    user_id=tenant.platform_user_id,
-                    agent_id=tenant.agent_id,
-                    status="WAITING_INPUT",
-                    input_text="new question",
-                    start_time=datetime.now(UTC),
-                    deadline_at=datetime.now(UTC) + timedelta(minutes=2),
-                    trace_id=uuid.uuid4().hex,
-                    cancel_requested=False,
-                )
+            run = RunRecord(
+                id=new_run_id,
+                tenant_id=tenant.tenant_id,
+                conversation_id=conversation_id,
+                user_id=tenant.platform_user_id,
+                agent_id=tenant.agent_id,
+                status="WAITING_INPUT",
+                input_text="new question",
+                start_time=datetime.now(UTC),
+                deadline_at=datetime.now(UTC) + timedelta(minutes=2),
+                trace_id=uuid.uuid4().hex,
+                cancel_requested=False,
             )
+            session.add(run)
+            await session.flush()
+            snapshot = RuntimeSnapshot(
+                tenant_id=tenant.tenant_id,
+                run_id=run.id,
+                schema_version=1,
+                agent_revision=1,
+                model_revision=1,
+                agent_json={},
+                model_json={},
+                skill_catalog_json=[],
+                mcp_catalog_json=[],
+                policy_json={},
+                prompt_template_version="1",
+                content_hash="sha256:" + "0" * 64,
+            )
+            session.add(snapshot)
+            await session.flush()
+            run.snapshot_id = snapshot.id
             await session.commit()
 
     task = asyncio.create_task(replace_run())

@@ -287,7 +287,12 @@ class TestSkillContract:
         error = _fields(caught.value)[0]
         assert error["field"] == "payload.input"
         assert error["reason"] == "UNKNOWN_WINDOW_VARIABLE"
-        assert error["allowed_values"] == ["fire_date", "fire_time", "previous_day"]
+        assert error["allowed_values"] == [
+            "fire_date",
+            "fire_time",
+            "previous_day",
+            "previous_workday",
+        ]
 
     def test_argv_must_be_an_array_of_strings(self) -> None:
         with pytest.raises(ScheduleAuthoringError) as caught:
