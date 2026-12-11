@@ -4,7 +4,7 @@
 
 # MSSW 登录请求路径与签名路径分离设计
 
-> MOD-MSSW-LOGIN-SIGN-PATH-v0.3 · 2026-12-11 · 设计已确认
+> MOD-MSSW-LOGIN-SIGN-PATH-v0.4 · 2026-12-11 · 设计已确认
 
 ## 1. 需求与范围
 
@@ -35,14 +35,14 @@ Base URL 填该环境的直连地址。把下面字段合并进现有平台配�
 
 ### 生产网关
 
-Base URL 填生产网关地址，其他环境字段按现有配置填写。
+Base URL 填生产网关地址。下例适用于 2026-11-23 联调记录中的旧网关验签口径，网关移除 `/gateway` 后仍保留服务名前缀用于验签。若当前生产由后端服务以短路径验签，`login_sign_path` 填服务端实际使用的 `/v1/certification/login_agent`。
 
 ```json
 {
   "branch_tag": "MSSW-ADAPTER",
   "auth_mode": "hmac",
   "session_endpoint": "/gateway/mss-auth-acl-service/v1/certification/login_agent",
-  "login_sign_path": "/v1/certification/login_agent"
+  "login_sign_path": "/mss-auth-acl-service/v1/certification/login_agent"
 }
 ```
 
@@ -64,7 +64,7 @@ Base URL 填生产网关地址，其他环境字段按现有配置填写。
 | --- | --- |
 | 签名单测 | 扩展 `tests/sdk/test_mss_signing.py`。覆盖保留原样的显式路径、MSSP 签名、查询参数和非空请求体。让某个显式路径带有原算法会剥离的前缀，验证显式路径优先。 |
 | 配置契约 | 在 `tests/sdk/test_mss_sessions.py` 验证字段类型与非空约束，覆盖 MSSW HMAC 缺项时执行期报告配置错误。用 `tests/console_platform/test_platforms_api.py` 的项目平台创建与更新入口覆盖保存、读取及拒绝。 |
-| HTTP 与缓存 | 复用 `tests/sdk/platform_server.py` 的真实测试 HTTP 服务，分别指定它接收的 POST 路径和独立验签使用的路径。覆盖网关与直连、缺项、错误签名与 JSON 模式。用 `tests/sdk/test_platform_sliding_session.py` 的 Redis 隔离设施验证配置变更后以新签名重新登录。 |
+| HTTP 与缓存 | 复用 `tests/sdk/platform_server.py` 的真实测试 HTTP 服务，分别指定它接收的 POST 路径和独立验签使用的路径。覆盖旧网关验签保留服务名前缀、SIT 服务端验签使用短路径、缺项、错误签名与 JSON 模式。用 `tests/sdk/test_platform_sliding_session.py` 的 Redis 隔离设施验证配置变更后以新签名重新登录。 |
 | 人工验收 | [场景文档](mssw-login-sign-path.scenarios.md) 的 S-01、S-02 验证真实 SIT 和生产入口，E-01、E-02 验证输入和验签失败，B-01、B-02 验证必填配置和共用 Adapter 回归。 |
 
 ## 5. 发布依赖与规范

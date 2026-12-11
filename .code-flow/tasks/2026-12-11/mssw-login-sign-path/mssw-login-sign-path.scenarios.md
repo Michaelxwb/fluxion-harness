@@ -24,7 +24,7 @@
 
 **前置** 生产网关可访问。验证人员具备编辑目标验收平台及执行只读查询的权限。
 
-1. 打开 Console 中生产的 MSSW 项目平台，核对 Base URL，合并[网关配置](mssw-login-sign-path.design.md#生产网关)并保存。
+1. 确认当前生产验签侧期望的路径。若仍采用旧网关口径，合并[网关配置](mssw-login-sign-path.design.md#生产网关)并保存。若已由后端服务按短路径验签，填服务实际使用的签名路径。
 2. 在新执行中运行 `session-manager refresh --platform <平台标识>`，再用 `session-manager get-state --platform <平台标识>` 获取登录态。
 3. 执行该 Skill 的一次只读业务查询，按 TraceId 核对生产网关的新登录记录。
 

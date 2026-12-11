@@ -206,10 +206,16 @@ def test_login_sign_path_schema_rejects_invalid_explicit_values(value: object):
         MSSSettings.model_validate(config)
 
 
-@pytest.mark.parametrize("prefix", ["/gateway/mss-auth-acl-service", "/mss-auth-acl-service"])
-async def test_mssw_login_with_gateway_and_direct_paths(platform_server, prefix):
+@pytest.mark.parametrize(
+    ("request_prefix", "sign_prefix"),
+    [("/gateway/mss-auth-acl-service", "/mss-auth-acl-service"), ("/mss-auth-acl-service", "")],
+    ids=["legacy-gateway", "sit-direct"],
+)
+async def test_mssw_login_with_gateway_and_direct_paths(platform_server, request_prefix, sign_prefix):
     server, platform, credential = platform_server
-    server.login_path = prefix + "/v1/certification/login_agent"
+    endpoint = "/v1/certification/login_agent"
+    server.login_path = request_prefix + endpoint
+    server.sign_path = sign_prefix + endpoint
     target = server.login_path + "?b=2&a=1"
     config = {
         **platform.adapter_config,

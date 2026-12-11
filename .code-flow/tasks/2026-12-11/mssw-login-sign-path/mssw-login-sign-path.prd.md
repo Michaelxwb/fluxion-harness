@@ -32,7 +32,7 @@ MSSW HMAC 登录必须配置 `login_sign_path`。实际登录 POST 由平台 Bas
 
 | 环境 | `session_endpoint` | `login_sign_path` |
 | --- | --- | --- |
-| 生产网关，PR #42 前已支持 | `/gateway/mss-auth-acl-service/v1/certification/login_agent` | `/v1/certification/login_agent` |
+| 生产仍由旧网关验签 | `/gateway/mss-auth-acl-service/v1/certification/login_agent` | `/mss-auth-acl-service/v1/certification/login_agent` |
 | SIT 直连，PR #42 补充支持 | `/mss-auth-acl-service/v1/certification/login_agent` | `/v1/certification/login_agent` |
 
 验收条件
@@ -50,7 +50,7 @@ MSSW HMAC 登录必须配置 `login_sign_path`。实际登录 POST 由平台 Bas
 
 ## 7. 依赖与评审项
 
-现场验收需要可访问的生产网关与 SIT 直连入口、具备只读权限的有效凭据，以及各环境服务端的验签路径。表中签名路径基于当前代码和已提供的验签口径，待现场确认。
+现场验收需要可访问的生产网关与 SIT 直连入口、具备只读权限的有效凭据，以及各环境服务端的验签路径。表中签名路径基于 2026-11-23 联调记录。若当前生产由后端服务以短路径验签，生产应配置该服务实际使用的短路径。
 
 ## 8. Existing Spec Constraints
 

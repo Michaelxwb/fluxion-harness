@@ -72,12 +72,14 @@ MSS 平台配置模型声明非空字符串字段 `login_sign_path`。MSSW HMAC 
 - [2026-12-11T07:37:34.491Z] reopen: 按用户要求移除额外的路径正则校验
 - [2026-12-11T07:42:11.845Z] reopen: 按用户要求恢复原有格式及签名路径分支结构
 - [2026-12-11T07:46:47.689Z] reopen: 按用户确认的同步配置方案删除 MSSW HMAC 的隐式签名路径
+- [2026-12-11T08:34:04.073Z] reopen: 按原始联调记录修正旧网关验签回归和配置示例
 
 ### Verification
 
+- 按 2026-11-23 联调记录复现两种验签路径，旧网关保留服务名前缀，SIT 使用短路径。交换两套路径时测试平台均返回 9348。修正回归用例后 57 项通过。
 - 改为显式配置后定向测试 57 项通过。声明测试补充模拟平台 Skill 集成用例，Ruff 与实现文件 mypy 检查通过。
 - 移除签名路径正则后复跑声明测试，54 项通过。Ruff 与配置模型 mypy 检查通过。
-- 以 PR #42 前后的源码对比签名。旧网关、#42 直连分别在省略字段及显式配置短路径时与对应历史签名一致。
+- 以 PR #42 前后的源码对比过客户端签名。旧网关验签路径以联调记录和目标环境为准。
 - 在基于 221792ec 的独立测试分支复跑声明测试，63 项通过。
 - 定向 pytest 共 63 项通过，包含真实测试 HTTP、隔离 PostgreSQL 和 Redis。Ruff 与三处实现文件的 mypy 检查通过。
 - 测试基于未提交工作区，声明测试未变更。真实 SIT 和生产只读联调待按 S-01、S-02 验收。
@@ -90,4 +92,6 @@ MSS 平台配置模型声明非空字符串字段 `login_sign_path`。MSSW HMAC 
 - 2026-12-11T07:43:15.525Z PASS commands=1/1 executed=1 deduped=0 elapsed=36908ms tests=d9b13afceccc head=ab43ef3edf26 dirty=1
   - mssw-login-signing PASS exit=0
 - 2026-12-11T07:49:05.710Z PASS commands=1/1 executed=1 deduped=0 elapsed=38058ms tests=89b81573196d head=8fb01fa7f994 dirty=1 tests-changed
+  - mssw-login-signing PASS exit=0
+- 2026-12-11T08:36:21.372Z PASS commands=1/1 executed=1 deduped=0 elapsed=37782ms tests=89b81573196d head=c370138f0891 dirty=1 tests-changed
   - mssw-login-signing PASS exit=0
