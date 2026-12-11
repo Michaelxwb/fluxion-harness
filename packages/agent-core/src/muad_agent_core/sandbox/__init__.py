@@ -64,6 +64,8 @@ from .workspace import (
     WorkspaceUnavailable,
     WorkspaceUsage,
     WorkspaceUsageStore,
+    quota_warning_text,
+    quota_warning_used_and_limit,
     scan_workspace_usage,
     workspace_layout_from_settings,
 )
@@ -128,6 +130,8 @@ __all__ = [
     "sandbox_limits_from_settings",
     "probe_bwrap",
     "sanitize_env",
+    "quota_warning_text",
+    "quota_warning_used_and_limit",
     "scan_workspace_usage",
     "workspace_layout_from_settings",
 ]

@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from muad_agent_core.model import ModelRole, ModelToolCall
 from muad_agent_core.tools import ToolCall
 from muad_agent_worker.application.agentic.errors import AgenticError
+from muad_agent_worker.application.agentic.output_tools import ListOutputsTool
 from muad_agent_worker.application.agentic.run import AgenticDependencies
 from muad_agent_worker.application.agentic.scheduled_turn import (
     base_messages,
@@ -224,6 +225,27 @@ async def test_scheduled_prompt_uses_frozen_time_window_and_recorded_state(
     assert "Window: 2026-03-07T00:00:00+08:00 ~ 2026-03-08T00:00:00+08:00" in inferred_turn.prompt
 
 
+async def test_scheduled_prompt_preserves_user_column_constraints(
+    tenant: TenantContext,
+) -> None:
+    """用户在定时任务指令里写的列约束必须原样进入模型输入，不得在调度/拼装时丢失。"""
+    seeded = await _seed_schedule(tenant)
+    prompt = (
+        "导出昨天的病毒事件跟踪表。\n"
+        "表格只保留：事件ID、事件名称、威胁类型、风险、主机IP、最近更新。\n"
+        "不要包含：发现时间、处置时间、处置人、服务组、服务经理、处置建议。"
+    )
+    task = await _scheduled_task(tenant, seeded, input_json=_input(prompt=prompt))
+    turn = await load_scheduled_turn(
+        tenant.session_factory, load_frozen_execution(task), None
+    )
+
+    assert turn is not None
+    assert turn.prompt.startswith(f"[schedule:{seeded.schedule.id} 每日汇总] {prompt}")
+    assert "表格只保留" in turn.prompt
+    assert "不要包含：发现时间、处置时间、处置人、服务组、服务经理、处置建议。" in turn.prompt
+
+
 async def test_scheduled_platform_tools_use_the_schedule_timezone(tenant: TenantContext) -> None:
     seeded = await _seed_schedule(tenant)
     task = await _scheduled_task(tenant, seeded)
@@ -236,9 +258,14 @@ async def test_scheduled_platform_tools_use_the_schedule_timezone(tenant: Tenant
     registry = build_registry(frozen, mcp=None, skills=None, platform=platform)
     current = registry.registry.get("current_time")
     assert current.handler is not None
-    assert (await current.handler(
+    payload = json.loads((await current.handler(
         {}, call=ToolCall(call_id="call-1", name="current_time")
-    )).content == "2026-03-08T10:30:00+08:00 (Asia/Shanghai)"
+    )).content)
+    assert payload["now"] == "2026-03-08T10:30:00+08:00"
+    assert payload["timezone"] == "Asia/Shanghai"
+    assert payload["weekday"] == "SUNDAY"
+    assert payload["is_workday"] is False
+    assert payload["previous_workday"] == "2026-03-06"
 
     recorded = registry.registry.get("record_result")
     assert recorded.handler is not None
@@ -264,10 +291,17 @@ async def test_follow_owner_includes_current_time(tenant: TenantContext) -> None
     frozen = load_frozen_execution(task)
     platform = ScheduledPlatformTools(zone=ZoneInfo(SHANGHAI), result_recorder=ResultRecorder())
 
-    registry = build_registry(frozen, mcp=None, skills=None, platform=platform)
+    registry = build_registry(
+        frozen,
+        mcp=None,
+        skills=None,
+        platform=platform,
+        outputs=ListOutputsTool(tenant.session_factory, task),
+    )
     names = {definition.name for definition in registry.registry.list()}
     assert "current_time" in names
     assert "record_result" in names
+    assert "list_outputs" in names
     # 定时任务没有人可回答：不注册会挂起执行的 ask_user。
     assert "ask_user" not in names
 
@@ -481,7 +515,9 @@ def _agentic_harness(tenant: TenantContext, http: httpx.AsyncClient) -> _Agentic
     )
 
 
-async def _seed_artifact(runtime_sessions: Any, tenant: TenantContext, task_id: uuid.UUID) -> uuid.UUID:
+async def _seed_artifact(
+    runtime_sessions: Any, tenant: TenantContext, task_id: uuid.UUID, *, attempt: int = 1
+) -> uuid.UUID:
     from muad_agent_runtime.infrastructure.models.runtime import Artifact
 
     artifact_id = uuid.uuid4()
@@ -498,7 +534,7 @@ async def _seed_artifact(runtime_sessions: Any, tenant: TenantContext, task_id: 
                 media_type="text/plain",
                 size=len(content),
                 checksum="sha256:" + "c" * 64,
-                metadata_json={"filename": "report.txt", "kind": "DOCUMENT"},
+                metadata_json={"filename": "report.txt", "kind": "DOCUMENT", "attempt": attempt},
             )
         )
     return artifact_id
@@ -695,3 +731,51 @@ async def test_archived_session_fails_through_the_execution_funnel(
         retryable=bool(caught.value.retryable),
     )
     assert disposal.disposition is FailureDisposition.FAILED
+
+
+async def test_file_only_success_is_not_an_empty_reply(
+    tenant: TenantContext, runtime_sessions: Any
+) -> None:
+    """只有附件、没有可见正文：仍是 COMPLETED，不得判 AGENTIC_EMPTY_RESULT。"""
+    seeded = await _seed_schedule(tenant)
+    task = await _scheduled_task(tenant, seeded)
+    await _seed_artifact(runtime_sessions, tenant, task.id)
+    http = httpx.AsyncClient()
+    try:
+        harness = _agentic_harness(tenant, http)
+        harness.factory.script = [
+            tool_call_reply(ModelToolCall("call-1", "record_result", {"status": "done"})),
+            text_reply("NO_REPLY"),
+        ]
+        envelope = await harness.executor.execute(task)
+    finally:
+        await http.aclose()
+
+    outcome = interpret_execution(envelope, now=datetime.now(UTC))
+    assert outcome.kind is OutcomeKind.COMPLETED
+    assert outcome.result is not None
+    assert outcome.result["text"] == ""
+
+
+@pytest.mark.parametrize("has_previous_attempt_output", [False, True])
+async def test_empty_reply_without_current_artifacts_still_fails(
+    tenant: TenantContext, runtime_sessions: Any, has_previous_attempt_output: bool,
+) -> None:
+    """既没有正文也没有附件：保持 AGENTIC_EMPTY_RESULT，不把失败洗成成功。"""
+    seeded = await _seed_schedule(tenant)
+    task = await _scheduled_task(tenant, seeded)
+    if has_previous_attempt_output:
+        await _seed_artifact(runtime_sessions, tenant, task.id, attempt=0)
+    http = httpx.AsyncClient()
+    try:
+        harness = _agentic_harness(tenant, http)
+        harness.factory.script = [
+            tool_call_reply(ModelToolCall("call-1", "record_result", {"status": "done"})),
+            text_reply("NO_REPLY"),
+        ]
+        with pytest.raises(TaskExecutionError) as caught:
+            await harness.executor.execute(task)
+    finally:
+        await http.aclose()
+
+    assert caught.value.code == "AGENTIC_EMPTY_RESULT"

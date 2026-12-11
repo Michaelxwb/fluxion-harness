@@ -61,7 +61,7 @@ from muad_logging import get_logger
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.shared_redis import MeteringUnavailable, SharedLimitExceeded
 from muad_platform_sdk.skill_access import SkillPlatformContext
-from muad_skill_sdk.skill_package import SkillPackage, SkillPackageError
+from muad_skill_sdk.skill_package import SkillPackage, SkillPackageError, locate_package_root
 from muad_skill_sdk.skill_resources import (
     MAX_INLINE_SKILL_BYTES,
     RESOURCE_PAGE_BYTES,
@@ -76,15 +76,18 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.agentic.async_dispatch import AsyncCallDispatcher
+from ..application.agentic.outputs import RegisteredSkillOutput
 from ..application.agentic.suspension import AgenticSuspension
 from ..application.task_events import EntityType, TaskEventType, append_event
 from ..infrastructure.models.task import TaskExecution
+from ..infrastructure.task_artifact_client import TaskArtifactClient
 from ..infrastructure.task_operation_client import (
     TaskOperationClient,
     TaskOperationError,
 )
 from .egress_execution import execute_task_skill_with_egress
 from .executor import TaskExecutionError, apply_worker_result_contract, skill_result_facts, task_env
+from .skill_outputs import register_skill_outputs
 
 logger = get_logger("muad_agent_worker.worker.agentic_skills")
 
@@ -107,6 +110,7 @@ class AgenticSkillTools:
         suspension: AgenticSuspension,
         operations: TaskOperationClient | None,
         workspace_store: WorkspaceStore | None = None,
+        artifacts: TaskArtifactClient | None = None,
         create_async_child: bool = True,
         skills: Mapping[UUID, SnapshotSkill] | None = None,
         egress: HostEgressExecution | None = None,
@@ -119,6 +123,7 @@ class AgenticSkillTools:
         self._suspension = suspension
         self._operations = operations
         self._workspace_store = workspace_store
+        self._artifacts = artifacts
         self._create_async_child = create_async_child
         self._skills = dict(skills or {})
         self._egress = egress
@@ -160,6 +165,7 @@ class AgenticSkillTools:
                 source=source,
                 workspace_dir=workspace,
                 execution_id=str(self._task.id),
+                task_attempt=self._task.attempt,
                 env=task_env(self._task),
                 platform_context=self._platform_context(skill),
             )
@@ -192,7 +198,10 @@ class AgenticSkillTools:
         finally:
             if lease is not None:
                 await self._release(lease)
-        return _result_text(result)
+        outputs = await register_skill_outputs(
+            self._artifacts, self._task, result, purpose="TOOL_RESULT"
+        )
+        return _result_text(result, outputs=outputs)
 
     async def _submit(
         self,
@@ -248,7 +257,7 @@ class AgenticSkillTools:
         skill = next((item for item in self._skills.values() if item.key == skill_key), None)
         if skill is None:
             raise TaskExecutionError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
-        root = Path(await self._ready(skill))
+        root = await self._package_root(skill)
         try:
             package = await asyncio.to_thread(SkillPackage.load, root)
         except SkillPackageError as exc:
@@ -278,7 +287,7 @@ class AgenticSkillTools:
         skill = next((item for item in self._skills.values() if item.key == skill_key), None)
         if skill is None:
             raise TaskExecutionError("SKILL_NOT_EFFECTIVE", f"skill is not effective: {skill_key}")
-        root = Path(await self._ready(skill)).resolve()
+        root = (await self._package_root(skill)).resolve()
         try:
             target = resolve_resource(root, relative)
         except ValueError as exc:
@@ -497,6 +506,19 @@ class AgenticSkillTools:
         except SkillArtifactCacheError as exc:
             raise TaskExecutionError(exc.code, f"skill artifact rejected: {exc.code}") from exc
 
+    async def _package_root(self, skill: SnapshotSkill) -> Path:
+        """缓存是 zip 原样解包，可能带一层包装目录；定位规则与导入/运行时共用。"""
+        ready_dir = Path(await self._ready(skill))
+        try:
+            root, _ = await asyncio.to_thread(locate_package_root, ready_dir)
+        except SkillPackageError as exc:
+            raise TaskExecutionError("SKILL_PACKAGE_INVALID", exc.message) from exc
+        except OSError as exc:
+            raise TaskExecutionError(
+                "SKILL_ARTIFACT_UNAVAILABLE", f"skill artifact is unreadable: {exc}"
+            ) from exc
+        return root
+
     def _timeout(self) -> float:
         remaining = (self._task.deadline_at - datetime.now(UTC)).total_seconds()
         return max(MIN_TOOL_TIMEOUT_SEC, remaining)
@@ -614,7 +636,11 @@ def _child_task_snapshot(
     )
 
 
-def _result_text(result: SkillExecutionResult) -> str | ToolResult:
+def _result_text(
+    result: SkillExecutionResult,
+    *,
+    outputs: Sequence[RegisteredSkillOutput] = (),
+) -> str | ToolResult:
     outcome = skill_result_outcome(
         status=result.status.value,
         exit_code=result.exit_code,
@@ -627,6 +653,7 @@ def _result_text(result: SkillExecutionResult) -> str | ToolResult:
         output_truncated=result.output_truncated,
         execution_started=result.execution_started,
     )
+    output_payload = [item.as_payload() for item in outputs]
     if result.status is not SkillExecutionStatus.SUCCEEDED:
         # 失败结果交给模型决定是否重试；不要在这里抛 TaskExecutionError，否则模型看不到。
         payload: dict[str, Any] = {
@@ -637,6 +664,8 @@ def _result_text(result: SkillExecutionResult) -> str | ToolResult:
             "result": result.result,
             "output_notice": result.output_notice,
         }
+        if output_payload:
+            payload["outputs"] = output_payload
         if outcome.error_code:
             payload["error"] = {
                 "code": outcome.error_code,
@@ -645,15 +674,24 @@ def _result_text(result: SkillExecutionResult) -> str | ToolResult:
             }
         return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
     if result.execution_status is not None:
-        return ToolResult(
-            json.dumps(
-                {**skill_result_facts(result), "status": result.status.value, "result": result.result},
-                ensure_ascii=False,
-            ),
-            outcome=outcome,
-        )
+        payload = {
+            **skill_result_facts(result),
+            "status": result.status.value,
+            "result": result.result,
+        }
+        if output_payload:
+            payload["outputs"] = output_payload
+        return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
     if result.result is not None:
-        return json.dumps(dict(result.result), ensure_ascii=False)
+        payload = dict(result.result)
+        if output_payload:
+            payload["outputs"] = output_payload
+        return json.dumps(payload, ensure_ascii=False)
+    if output_payload:
+        return json.dumps(
+            {"status": result.status.value, "stdout": result.stdout, "outputs": output_payload},
+            ensure_ascii=False,
+        )
     return result.stdout
 
 

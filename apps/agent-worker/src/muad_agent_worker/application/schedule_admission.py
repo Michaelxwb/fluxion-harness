@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.memory.language import memory_language
 from muad_agent_core.memory.memory_render import render_memory
 from muad_agent_core.memory.selection import (
@@ -29,6 +30,7 @@ from muad_agent_core.memory.selection import (
     QueryScopeState,
     select_memory,
 )
+from muad_agent_core.prompt import render_time_variables
 from muad_agent_core.skill import SkillInvocationError, validate_skill_invocation
 from muad_api import AppError
 from muad_contracts import (
@@ -69,7 +71,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..infrastructure.models.task import ScheduleFire, TaskSchedule, TaskScheduleRevision
 from ..metrics import TASK_SNAPSHOT_BYTES_METRIC, record_gauge
 from ..scheduler.client import ScheduleMaterialsError, ScheduleMaterialsProtocol
-from ..scheduler.templates import render_argv, render_input_template, validate_input_template
+from ..scheduler.templates import (
+    prompt_window,
+    render_argv,
+    render_input_template,
+    validate_input_template,
+    validate_prompt_template,
+)
 
 logger = get_logger(__name__)
 
@@ -173,6 +181,8 @@ class AdmissionRequest:
     plan_input: dict[str, Any] = field(default_factory=dict)
     argv: tuple[str, ...] = ()
     window: dict[str, Any] | None = None
+    #: AGENT_TURN 在准入时一次渲染并冻结的 prompt；Fire 只读，不再二次渲染。
+    prompt: str | None = None
     #: 只在 occurrence 准入（Fire/Draft preflight）校验渲染后的契约参数；
     #: 生命周期准入没有 occurrence，不拿模板值做值校验。
     validate_skill_args: bool = False
@@ -227,6 +237,7 @@ def admission_request_from_revision(
     actor_user_id: UUID,
     deadline_at: datetime | None = None,
     scheduled_at: datetime | None = None,
+    workday_calendar: str = "CN",
 ) -> AdmissionRequest:
     """把不可变 Revision 的 payload 解析成准入请求；结构不合法即 `SCHEMA_INCOMPATIBLE`。
 
@@ -263,8 +274,12 @@ def admission_request_from_revision(
         plan_input = dict(payload.input)
         argv = tuple(payload.argv)
         if scheduled_at is not None:
-            plan_input = render_input_template(payload.input, scheduled_at, revision.timezone)
-            argv = tuple(render_argv(list(payload.argv), scheduled_at, revision.timezone))
+            plan_input = render_input_template(
+                payload.input, scheduled_at, revision.timezone, workday_calendar
+            )
+            argv = tuple(
+                render_argv(list(payload.argv), scheduled_at, revision.timezone, workday_calendar)
+            )
         return AdmissionRequest(
             **base,
             skill_id=payload.skill_id,
@@ -273,12 +288,35 @@ def admission_request_from_revision(
             window=payload.window.model_dump(mode="json"),
         )
     assert isinstance(payload, AgentTurnPayload)
+    try:
+        validate_prompt_template(payload.prompt)
+        prompt = (
+            render_time_variables(
+                payload.prompt,
+                at=scheduled_at,
+                timezone=revision.timezone,
+                workday_calendar=WorkdayCalendar(workday_calendar),
+            )
+            if scheduled_at is not None
+            else None
+        )
+        window = (
+            prompt_window(
+                payload.prompt, scheduled_at, revision.timezone, workday_calendar
+            )
+            if scheduled_at is not None
+            else None
+        )
+    except (AppError, ValueError) as exc:
+        raise AdmissionRejected(incompatible) from exc
     return AdmissionRequest(
         **base,
         tool_allowlist=tuple(payload.allowlist_entries()),
         # 具体预算在 admission 时从 PlatformSettings.agent 解析；payload 只引用来源。
         budget={},
         context={"prompt_hash": _canonical_hash({"prompt": payload.prompt})},
+        prompt=prompt,
+        window=window,
     )
 
 
@@ -554,7 +592,10 @@ def build_snapshot(
                 "version": TASK_PROMPT_TEMPLATE_VERSION,
                 "source": "agent.instructions",
             },
-            context=dict(request.context),
+            context={
+                **request.context,
+                **({"prompt": request.prompt} if request.prompt is not None else {}),
+            },
             grants=SnapshotGrants(
                 agent_access=materials.grants.agent_access,
                 skill_grants=list(materials.grants.skill_ids),

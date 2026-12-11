@@ -26,6 +26,7 @@ from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any
 
+from muad_agent_core.prompt import resolve_zone
 from muad_agent_core.skill import SkillInvocationError, validate_skill_invocation
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
@@ -48,12 +49,10 @@ from muad_contracts.enums import (
 )
 from pydantic import ValidationError
 
-from .time_tools import resolve_zone
-
 #: Below this confidence the compiler asks one business question instead of drafting.
 _clarify_below = 0.6
 #: The only dynamic window variables understood by the scheduler (Worker owns rendering).
-_window_variables = frozenset({"fire_date", "previous_day", "fire_time"})
+_window_variables = frozenset({"fire_date", "previous_day", "previous_workday", "fire_time"})
 _variable_pattern = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 #: Platform tools that are always part of the owner's tool surface.
 _platform_tools = frozenset(

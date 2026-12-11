@@ -79,7 +79,7 @@ async def _seed_background_tree(factory, tenant: str):
                 media_type="text/plain",
                 size=3,
                 checksum="sha256:" + "a" * 64,
-                metadata_json={"filename": "result.txt", "version": 1, "versions": []},
+                metadata_json={"filename": "result.txt", "attempt": child_a.attempt},
             )
         )
     async with factory() as session:

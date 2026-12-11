@@ -27,7 +27,7 @@ export type FireStatus =
   | 'SKIPPED'
   | 'FAILED_ADMISSION'
   | 'CANCELLED';
-export type FireSkipReason = 'OVERLAP' | 'MISFIRE' | 'QUOTA' | 'PAUSED_BY_UPDATE';
+export type FireSkipReason = 'OVERLAP' | 'MISFIRE' | 'QUOTA' | 'PAUSED_BY_UPDATE' | 'NON_WORKDAY' | 'CALENDAR_UNAVAILABLE';
 export type DstResolution = 'FOLD_FIRST';
 export type DstEventType = 'DST_GAP_SKIPPED' | 'DST_FOLD_SECOND_SKIPPED';
 export type ScheduleAction = 'pause' | 'resume' | 'cancel';
@@ -87,6 +87,7 @@ export interface SchedulePolicy {
   max_occurrences: number | null;
   dst_gap_policy: DstGapPolicy;
   dst_fold_policy: DstFoldPolicy;
+  workday_only: boolean;
 }
 
 export type SchedulePayload =

@@ -23,6 +23,7 @@ from muad_agent_core.agent import (
 )
 from muad_agent_core.agent.continuation import ExecutionEventPort, RunnerCheckpoint
 from muad_agent_core.agent.runner import AgentRunResult, AgentRunStatus
+from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.context.plan import MessageOrigin, RunInput
 from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_message
 from muad_agent_core.hooks import HookPipeline
@@ -46,6 +47,7 @@ from muad_agent_core.model import (
 from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore, workspace_layout_from_settings
 from muad_agent_core.skill import DraftShellRunner
+from muad_agent_core.time_tools import TimeToolSet, resolve_zone
 from muad_agent_core.tools import (
     DEFAULT_PARALLEL_LIMIT,
     ArtifactRef,
@@ -202,7 +204,6 @@ from .task_tools import (
     REJECT_SCHEDULE_DRAFT_TOOL,
     BackgroundTaskToolSet,
 )
-from .time_tools import TimeToolSet, resolve_zone
 from .workspace_shell import build_workspace_shell_runner, build_workspace_store
 
 logger = get_logger(__name__)
@@ -318,6 +319,7 @@ class ExecutionDefaults:
     #: None = 旧 policy_json 没有该叶；调用方不追加语言段，收尾回落默认语言。
     locale: str | None = None
     timezone: str = field(default_factory=lambda: LocaleSettings().default_timezone)
+    workday_calendar: str = field(default_factory=lambda: LocaleSettings().workday_calendar)
     task_execution_timeout_sec: int = field(default_factory=lambda: TaskSettings().execution_timeout_sec)
     egress_enabled: bool = False
 
@@ -2464,7 +2466,10 @@ def _register_other_tools(
             fallback_timezone=execution_defaults_for(request).timezone,
             resolve_client=request.resolve_client,
         ).register(registry)
-    TimeToolSet(zone=resolve_zone(execution_defaults_for(request).timezone)).register(registry)
+    TimeToolSet(
+        zone=resolve_zone(execution_defaults_for(request).timezone),
+        workday_calendar=WorkdayCalendar(execution_defaults_for(request).workday_calendar),
+    ).register(registry)
     if mcp_adapter is not None and request.mcp_servers and request.run_context is not None:
         mcp_adapter.register_catalog(
             registry=registry,

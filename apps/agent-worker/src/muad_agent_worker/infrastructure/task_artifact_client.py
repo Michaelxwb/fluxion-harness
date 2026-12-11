@@ -8,6 +8,7 @@ tenant/Execution 生成，调用方不声明归属）。声明的 size/checksum 
 from __future__ import annotations
 
 import json
+from typing import Literal
 from uuid import UUID
 
 import httpx
@@ -18,6 +19,7 @@ from muad_contracts import (
     TaskArtifactWriteResponse,
     TaskWorkspaceArtifactWriteRequest,
 )
+from pydantic import ValidationError
 
 ARTIFACTS_PATH = "/internal/artifacts"
 DEFAULT_TIMEOUT_SEC = 10.0
@@ -137,27 +139,32 @@ class TaskArtifactClient:
         *,
         tenant_id: str,
         task_execution_id: UUID,
+        origin: Literal["WORKSPACE", "SKILL"],
         relative_path: str,
         media_type: str,
         size: int,
         checksum: str,
         attempt: int,
         lease_epoch: int,
-        base_version: int = 0,
         purpose: ArtifactPurpose = "OUTPUT",
     ) -> TaskArtifactWriteResponse:
         """只提交元数据；Runtime 从双方共享的 workspace PVC 读取并发布字节。"""
-        metadata = TaskWorkspaceArtifactWriteRequest(
-            task_execution_id=task_execution_id,
-            relative_path=relative_path,
-            purpose=purpose,
-            media_type=media_type,
-            size=size,
-            checksum=checksum,
-            base_version=base_version,
-            attempt=attempt,
-            lease_epoch=lease_epoch,
-        )
+        try:
+            metadata = TaskWorkspaceArtifactWriteRequest(
+                task_execution_id=task_execution_id,
+                origin=origin,
+                relative_path=relative_path,
+                purpose=purpose,
+                media_type=media_type,
+                size=size,
+                checksum=checksum,
+                attempt=attempt,
+                lease_epoch=lease_epoch,
+            )
+        except ValidationError as exc:
+            raise TaskArtifactError(
+                "invalid workspace artifact metadata", code="COMMON_VALIDATION_ERROR"
+            ) from exc
         headers = {"X-Tenant-Id": tenant_id}
         if self._service_token:
             headers["X-Internal-Service"] = self._service_token

@@ -475,6 +475,16 @@ class StubResolver:
         raise AssertionError("ASYNC skill submission must not fetch the artifact")
 
 
+class StaticResolver:
+    """Return one already-extracted skill cache directory (wrapped or flat)."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    async def ensure(self, *, artifact_id: str, storage_key: str, checksum: str) -> Path:
+        return self._root
+
+
 class _ScriptedFactory:
     def __init__(self) -> None:
         self.script: list[ModelResponse] = []
@@ -528,8 +538,10 @@ class WorkerAdapterHarness:
         *,
         settings_client: Any = None,
         memory_language: str | None = None,
+        artifact_resolver: Any = None,
     ) -> None:
         self._tenant = tenant
+        self._artifact_resolver = artifact_resolver or StubResolver()
         self._memory_language = memory_language
         self._capacity = RecordingCapacity()
         self._credentials = RecordingCredentials()
@@ -543,7 +555,7 @@ class WorkerAdapterHarness:
         deps = AgenticDependencies(
             settings=tenant.settings,
             sessions=tenant.session_factory,
-            artifact_resolver=StubResolver(),  # type: ignore[arg-type]
+            artifact_resolver=self._artifact_resolver,  # type: ignore[arg-type]
             skill_executor=object(),  # type: ignore[arg-type]
             settings_client=settings_client,
             capacity=self._capacity,  # type: ignore[arg-type]
@@ -601,9 +613,12 @@ class WorkerAdapterHarness:
         )
 
     def _skill_runner(self, task: TaskExecution, suspension: Any, egress) -> Any:
+        from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
+
+        frozen = load_frozen_execution(task)
         return AgenticSkillTools(
             task=task,
-            resolver=StubResolver(),  # type: ignore[arg-type]
+            resolver=self._artifact_resolver,  # type: ignore[arg-type]
             executor=object(),  # type: ignore[arg-type]
             settings=self._tenant.settings,
             sessions=self._tenant.session_factory,
@@ -611,6 +626,7 @@ class WorkerAdapterHarness:
             operations=self._operations,  # type: ignore[arg-type]
             workspace_store=None,
             create_async_child=False,
+            skills={entry.skill_id: entry for entry in frozen.snapshot.skills},
             egress=egress,
         )
 
@@ -1102,6 +1118,40 @@ async def test_unknown_tool_never_produces_an_external_request(
     assert observation.status is AgentRunStatus.COMPLETED
     assert observation.executed == []
     assert worker_adapter.operations.submits == []
+
+
+async def test_scheduled_agentic_task_loads_wrapped_skill_and_completes(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    """生产事故：定时任务加载“zip 一个文件夹”的 Skill 后不得以 NO_PROGRESS 结束。"""
+    cache = tmp_path / CHECKSUM.removeprefix("sha256:")
+    (cache / "virus-report").mkdir(parents=True)
+    (cache / "virus-report" / "SKILL.md").write_text(
+        "---\n"
+        "name: 病毒事件跟踪\n"
+        "description: 导出 MSSP 病毒事件跟踪表\n"
+        "---\n\n# 病毒事件跟踪\n\n按窗口导出。",
+        encoding="utf-8",
+    )
+    (cache / "READY").write_text("artifact_id=x\n", encoding="utf-8")
+    harness = WorkerAdapterHarness(tenant, artifact_resolver=StaticResolver(cache))
+    try:
+        observation = await harness.run(
+            RoundPlan(
+                (
+                    tool_call_reply(
+                        ModelToolCall("call-load", "load_skill", {"skill_key": "deliver"})
+                    ),
+                    text_reply("完成"),
+                )
+            )
+        )
+    finally:
+        await harness._mcp_http.aclose()  # noqa: SLF001
+
+    assert observation.status is AgentRunStatus.COMPLETED
+    loaded = [body for _, name, _, body in observation.tool_results if name == "load_skill"]
+    assert loaded and "病毒事件跟踪" in loaded[0]
 
 
 async def test_cancel_before_the_first_turn_stops_the_execution(

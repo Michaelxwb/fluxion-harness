@@ -26,6 +26,7 @@ from muad_agent_core.sandbox import (
     WorkspaceShellRunner,
     WorkspaceStore,
     WorkspaceUnavailable,
+    quota_warning_text,
 )
 from muad_agent_core.skill import (
     DraftShellError,
@@ -1650,17 +1651,7 @@ def _workspace_result(result: Any, locale: str) -> ToolResult:
         payload["platform_sessions"] = platform_sessions
     warning = getattr(result, "quota_warning", None)
     if isinstance(warning, WorkspaceQuotaWarning):
-        used, limit = _quota_values(
-            warning.reason,
-            size_bytes=warning.workspace.size_bytes,
-            file_count=warning.workspace.file_count,
-            user_size_bytes=warning.user.size_bytes,
-            user_file_count=warning.user.file_count,
-            limits=warning.limits,
-        )
-        payload["quota_warning"] = _quota_text(
-            "workspace.quota_warning", warning.reason, used, limit, locale
-        )
+        payload["quota_warning"] = quota_warning_text(warning, locale)
     return ToolResult(
         content=json.dumps(payload, ensure_ascii=False),
         outcome=shell_outcome(

@@ -554,6 +554,25 @@ async def test_skill_unknown_template_variable_lists_the_variable(
     assert await count_rows(tenant, "task_schedule_draft") == 0
 
 
+async def test_agent_turn_unknown_prompt_variable_lists_the_variable(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    install(FakeMaterials(agentic_materials([MCP_TOOL])))
+    body = agentic_body()
+    body["payload"]["prompt"] = "汇总 {{custom}} 数据"
+
+    response = await client.post(
+        "/internal/schedule-drafts",
+        json=body,
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "SCHEDULE_PARAMETER_INCOMPLETE"
+    assert response.json()["data"]["unknown_variables"] == ["custom"]
+    assert await count_rows(tenant, "task_schedule_draft") == 0
+
+
 async def test_skill_draft_previews_the_resolved_skill_dependency(
     client: AsyncClient, tenant: TenantContext, install: Any
 ) -> None:
@@ -1195,3 +1214,29 @@ def test_draft_hash_covers_every_field_that_changes_meaning() -> None:
     for variant in variants:
         hashes.add(schedule_draft_hash(draft_payload(ScheduleDraftRequest.model_validate(variant))))
     assert len(hashes) == 4
+
+
+async def test_update_diff_shows_policy_workday_only_as_atomic_field(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    """策略变化必须成为独立 diff，不被整段 JSON 的 120 字符截断吞掉。"""
+    install(FakeMaterials(reminder_materials()))
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    schedule = await seed_schedule(tenant, owner=owner, agent=agent)
+
+    response = await client.post(
+        "/internal/schedule-drafts",
+        json=draft_body(
+            kind="UPDATE",
+            base_schedule_id=str(schedule.id),
+            base_config_version=schedule.config_version,
+            policy={"workday_only": True},
+        ),
+        headers=headers(tenant, actor=owner, agent=agent),
+    )
+
+    assert response.status_code == 200, response.text
+    diff = response.json()["data"]["preview"]["diff"]
+    assert diff == [
+        {"field": "policy.workday_only", "before": False, "after": True}
+    ]

@@ -39,6 +39,7 @@ from ..infrastructure.models.task import (
     TaskMessageOutbox,
     TaskScheduleRevision,
 )
+from .task_outputs import load_task_outputs
 
 logger = get_logger(__name__)
 
@@ -52,21 +53,6 @@ MAX_OUTBOX_TEXT_CHARS = 1500
 MAX_OUTBOX_ATTACHMENTS = MAX_MESSAGE_DELIVERY_ATTACHMENTS
 SUMMARY_KEYS = ("summary", "text", "message", "answer")
 KNOWN_KINDS = ("IMAGE", "DOCUMENT", "OTHER")
-
-_OUTPUT_ATTACHMENTS_QUERY = sa.text(
-    "SELECT * FROM ("
-    "  SELECT DISTINCT ON (a.logical_file_id) "
-    "    a.id, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json, a.create_time "
-    "  FROM runtime.artifact a "
-    "  JOIN task.task_execution e ON e.id = a.task_id "
-    "  WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
-    "  AND (a.task_id = :task_id OR e.parent_id = :task_id) "
-    "  AND a.is_deleted = false AND a.artifact_type = 'OUTPUT' "
-    "  ORDER BY a.logical_file_id, a.version DESC"
-    ") latest ORDER BY latest.create_time ASC, latest.id "
-    "LIMIT :limit"
-)
-
 
 async def enqueue_task_message_outbox(
     session: AsyncSession,
@@ -305,16 +291,13 @@ async def _output_attachments(
     session: AsyncSession, task: TaskExecution
 ) -> list[AttachmentRef]:
     """本执行与直接子任务的 `OUTPUT` 最新版本；有界，截断事实可见。"""
-    rows = (
-        await session.execute(
-            _OUTPUT_ATTACHMENTS_QUERY,
-            {
-                "tenant_id": task.tenant_id,
-                "task_id": task.id,
-                "limit": MAX_OUTBOX_ATTACHMENTS + 1,
-            },
-        )
-    ).all()
+    rows = await load_task_outputs(
+        session,
+        tenant_id=task.tenant_id,
+        task_id=task.id,
+        limit=MAX_OUTBOX_ATTACHMENTS + 1,
+        include_children=True,
+    )
     if len(rows) > MAX_OUTBOX_ATTACHMENTS:
         logger.warning(
             "task_outbox_attachments_truncated",
@@ -327,19 +310,16 @@ async def _output_attachments(
         rows = rows[:MAX_OUTBOX_ATTACHMENTS]
     attachments: list[AttachmentRef] = []
     for row in rows:
-        if int(row.size) <= 0:
-            continue
-        metadata = dict(row.metadata_json or {})
-        kind = metadata.get("kind")
+        kind = row.metadata.get("kind")
         attachments.append(
             AttachmentRef(
                 storage_key=row.storage_key,
                 kind=kind if kind in KNOWN_KINDS else "OTHER",
                 media_type=row.media_type,
-                size=int(row.size),
-                filename=metadata.get("filename") or None,
+                size=row.size,
+                filename=row.metadata.get("filename") or None,
                 checksum=row.checksum,
-                artifact_id=row.id,
+                artifact_id=row.artifact_id,
             )
         )
     return attachments

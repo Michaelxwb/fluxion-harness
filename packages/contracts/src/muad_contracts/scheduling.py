@@ -110,6 +110,8 @@ class SchedulePolicy(ContractModel):
     max_occurrences: int | None = Field(default=None, ge=1)
     dst_gap_policy: DstGapPolicy = DstGapPolicy.SKIP
     dst_fold_policy: DstFoldPolicy = DstFoldPolicy.FIRST
+    #: 仅工作日触发：周末与法定节假日写 SKIPPED(NON_WORKDAY)，不创建 Execution。
+    workday_only: bool = False
 
     @model_validator(mode="after")
     def _concurrency_shape(self) -> Self:
@@ -396,6 +398,7 @@ class SchedulePlan(ContractModel):
 class ScheduleJob(SchedulePlan):
     """Job 的权威配置形状：schedule + plan；创建后由不可变 Revision 冻结。"""
 
+    policy: SchedulePolicy = Field(default_factory=SchedulePolicy)
     #: 用户原始自然语言，原样保留。
     instruction: str = Field(min_length=1, max_length=4000)
     recurrence: Recurrence
@@ -486,6 +489,8 @@ class SchedulePreview(ContractModel):
     #: PUSH 的安全目标标签（不暴露内部 route id）；NONE 为 null。
     push_target_label: str | None = Field(default=None, max_length=320)
     tools_allow: list[str] = Field(default_factory=list)
+    #: 调度策略；UPDATE 预览用它展示工作日等策略差异。
+    policy: SchedulePolicy = Field(default_factory=SchedulePolicy)
     #: 预算来源：`PLATFORM` = 平台设置；`NONE` = 该 payload 不消费模型预算。
     budget_source: Literal["PLATFORM", "NONE"] = "NONE"
     #: Authoring-only card facts: how sure the compiler is and why it chose this plan.
@@ -856,12 +861,14 @@ class TaskWorkspaceArtifactWriteRequest(ContractModel):
     """共享 PVC 内 Task 输出登记：只传元数据，字节由 Runtime 从可信 workspace 读取。"""
 
     task_execution_id: UUID
+    #: 文件来源根：WORKSPACE=最终交付目录，SKILL=Skill 输出根。
+    origin: Literal["WORKSPACE", "SKILL"]
     relative_path: str = Field(min_length=1, max_length=1024)
     purpose: ArtifactPurpose = "OUTPUT"
     media_type: str = Field(min_length=1, max_length=128)
     size: int = Field(gt=0)
     checksum: str = Field(pattern=SNAPSHOT_HASH_PATTERN)
-    base_version: int = Field(ge=0)
+    #: 版本由 Runtime 账本裁决；调用方不传 base_version。
     #: Worker 当前执行的 attempt / lease epoch，由 Runtime 对可信 Task 行复核。
     attempt: int = Field(ge=0)
     lease_epoch: int = Field(ge=0)

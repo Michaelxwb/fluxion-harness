@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from muad_agent_core.calendar import WorkdayCalendar
+from muad_agent_core.time_tools import TimeToolSet
 from muad_agent_core.tools import (
     ArtifactRef,
     PreparedToolCall,
@@ -55,9 +57,11 @@ from .mcp import (
     mcp_tool_name,
     mcp_tool_trust,
 )
+from .output_tools import LIST_OUTPUTS_TOOL, ListOutputsTool
 from .skill_router import SkillExecutionRouter
 from .snapshot import FrozenAgenticExecution
 from .turn_result import RECORD_RESULT_ALLOWLIST_KEY, RECORD_RESULT_TOOL, ResultRecorder
+from .workspace import WorkspaceShellTool
 
 TOOL_NOT_ALLOWED = "TOOL_NOT_ALLOWED"
 EXECUTE_TOOL = "execute"
@@ -161,6 +165,7 @@ class ScheduledPlatformTools:
     result_recorder: ResultRecorder
     clock: Callable[[], datetime] = _utc_now
     task_query: TaskQueryPort | None = None
+    workday_calendar: WorkdayCalendar = field(default_factory=lambda: WorkdayCalendar("CN"))
 
     def register(
         self,
@@ -171,35 +176,20 @@ class ScheduledPlatformTools:
         task_query: bool = False,
     ) -> None:
         if current_time:
-            _register_current_time(registry, allowed, self)
+            TimeToolSet(
+                zone=self.zone,
+                clock=self.clock,
+                workday_calendar=self.workday_calendar,
+            ).register(registry)
+            allowed["current_time"] = RegisteredTool(
+                "current_time", "PLATFORM:current_time", "PLATFORM"
+            )
         if task_query and self.task_query is not None:
             _register_task_query(registry, allowed, self.task_query)
         self.result_recorder.register(registry)
         allowed[RECORD_RESULT_TOOL] = RegisteredTool(
             RECORD_RESULT_TOOL, RECORD_RESULT_ALLOWLIST_KEY, "PLATFORM"
         )
-
-
-def _register_current_time(
-    registry: ToolRegistry, allowed: dict[str, RegisteredTool], platform: ScheduledPlatformTools
-) -> None:
-    async def current_time(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        now = platform.clock().astimezone(platform.zone)
-        return ToolResult(f"{now.isoformat(timespec='seconds')} ({platform.zone.key})")
-
-    registry.register(
-        ToolDefinition(
-            name="current_time",
-            description=(
-                "Get the current date and time in this schedule's IANA time zone. Call it before "
-                "reasoning about 'now' or relative dates instead of guessing."
-            ),
-            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-            effect=ToolEffect.READ,
-            handler=current_time,
-        )
-    )
-    allowed["current_time"] = RegisteredTool("current_time", "PLATFORM:current_time", "PLATFORM")
 
 
 def _register_task_query(
@@ -282,6 +272,8 @@ def build_registry(
     human: HumanInputPort | None = None,
     platform: ScheduledPlatformTools | None = None,
     attachments: Any = None,
+    outputs: ListOutputsTool | None = None,
+    workspace: WorkspaceShellTool | None = None,
 ) -> AgenticToolRegistry:
     """按快照构造注册表；未注册 = 模型看不到、调用即 `unknown tool`。"""
     snapshot = frozen.snapshot
@@ -293,7 +285,7 @@ def build_registry(
         return AgenticToolRegistry(registry, allowed)
     mcp_ids = set(grants.mcp_grants)
     _register_mcp(frozen, registry, allowed, allowlist, mcp_ids, mcp)
-    _register_execute(frozen, registry, allowed, skills)
+    _register_execute(frozen, registry, allowed, skills, workspace)
     if platform is not None and frozen.scheduled:
         configured = frozen.tools_allow
         follows_owner = not configured or "*" in configured
@@ -310,6 +302,11 @@ def build_registry(
         attachments.register(registry)
         for name in ("read_attachment", "view_image"):
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
+    if outputs is not None:
+        outputs.register(registry)
+        allowed[LIST_OUTPUTS_TOOL] = RegisteredTool(
+            LIST_OUTPUTS_TOOL, f"PLATFORM:{LIST_OUTPUTS_TOOL}", "PLATFORM"
+        )
     return AgenticToolRegistry(registry, allowed)
 
 
@@ -367,9 +364,12 @@ def _register_human(
     allowed[ASK_USER_TOOL] = RegisteredTool(ASK_USER_TOOL, ASK_USER_ALLOWLIST_KEY, "PLATFORM")
 
 
-def _skill_write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
-    key = arguments.get("skill_key")
-    return frozenset({f"skill:{key}" if isinstance(key, str) and key else "skill"})
+WORKSPACE_WRITE_TARGET = "workspace"
+
+
+def _workspace_write_target(task_id: UUID) -> str:
+    """workspace 的写入身份由宿主执行决定，不接受模型传入的 skill_key。"""
+    return f"{WORKSPACE_WRITE_TARGET}:{task_id}"
 
 
 def _register_mcp(
@@ -464,20 +464,44 @@ def _register_execute(
     registry: ToolRegistry,
     allowed: dict[str, RegisteredTool],
     skills: SkillToolRunner | None,
+    workspace: WorkspaceShellTool | None = None,
 ) -> None:
-    """One model-facing skill entry: execute(target=skill)."""
-    if skills is None:
+    """One model-facing entry: execute(target=skill|workspace)."""
+    if skills is None and workspace is None:
         return
-    router = SkillExecutionRouter(
-        skills=frozen.snapshot.skills,
-        tools=frozen.snapshot.tools,
-        allowlist=frozen.snapshot.allowlist,
-        skill_grants=frozen.snapshot.grants.skill_grants,
+    router = (
+        SkillExecutionRouter(
+            skills=frozen.snapshot.skills,
+            tools=frozen.snapshot.tools,
+            allowlist=frozen.snapshot.allowlist,
+            skill_grants=frozen.snapshot.grants.skill_grants,
+        )
+        if skills is not None
+        else None
     )
 
     async def execute(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        if arguments.get("target") != "skill":
-            raise ToolError("COMMON_VALIDATION_ERROR", "target must be skill")
+        target = arguments.get("target")
+        if target == "workspace":
+            extra = set(arguments) - {"target", "command", "cwd", "timeout_sec"}
+            if extra:
+                raise ToolError(
+                    "COMMON_VALIDATION_ERROR",
+                    f"workspace target does not accept {sorted(extra)}",
+                )
+            if workspace is None:
+                raise ToolError("WORKSPACE_UNAVAILABLE", "workspace shell is not configured")
+            return await workspace.execute(arguments, call=call)
+        if target != "skill":
+            raise ToolError("COMMON_VALIDATION_ERROR", "target must be skill or workspace")
+        extra = set(arguments) - {"target", "skill_key", "tool", "input", "argv", "timeout_sec"}
+        if extra:
+            raise ToolError(
+                "COMMON_VALIDATION_ERROR",
+                f"skill target does not accept {sorted(extra)}",
+            )
+        if skills is None or router is None:
+            raise ToolError("SKILL_NOT_EFFECTIVE", "no skill is effective")
         route = router.resolve(arguments.get("skill_key"), arguments.get("tool"))
         input_value = router.validate_input(route, arguments.get("input"))
         argv = router.validate_argv(arguments.get("argv"))
@@ -507,29 +531,49 @@ def _register_execute(
         ToolDefinition(
             name=EXECUTE_TOOL,
             description=(
-                "Execute one tool of a frozen skill. Pass skill_key; pass tool only when the "
-                "skill has multiple executable tools. input is JSON stdin, argv are literal CLI "
-                "arguments. For instructions-only skills use load_skill and MCP tools instead."
+                "Execute a frozen skill or run a command in the user's workspace. "
+                "target=skill: pass skill_key; tool only for multi-tool skills; input is JSON "
+                "stdin and argv are literal CLI arguments. target=workspace: pass command; "
+                "write deliverables under $SKILL_OUTPUT_DIR so they are registered and delivered. "
+                "For instructions-only skills use load_skill and MCP tools instead."
             ),
             input_schema={
                 "type": "object",
-                "required": ["target", "skill_key"],
+                "required": ["target"],
                 "additionalProperties": False,
                 "properties": {
-                    "target": {"type": "string", "enum": ["skill"]},
+                    "target": {"type": "string", "enum": ["skill", "workspace"]},
                     "skill_key": {"type": "string", "minLength": 1},
                     "tool": {"type": "string", "minLength": 1},
                     "input": {"type": "object"},
                     "argv": {"type": "array", "items": {"type": "string"}},
+                    "command": {"type": "string", "minLength": 1},
+                    "cwd": {"type": "string", "minLength": 1},
+                    "timeout_sec": {"type": "number", "exclusiveMinimum": 0},
                 },
             },
             effect=ToolEffect.EXTERNAL,
-            write_targets=_skill_write_targets,
+            write_targets=lambda arguments: frozenset(
+                {
+                    _workspace_write_target(frozen.task.id)
+                    if arguments.get("target") == "workspace"
+                    else (
+                        f"skill:{arguments.get('skill_key')}"
+                        if isinstance(arguments.get("skill_key"), str)
+                        and arguments.get("skill_key")
+                        else "skill"
+                    )
+                }
+            ),
             handler=execute,
             capabilities=frozenset({ToolCapability.SKILL_EXECUTE}),
         )
     )
-    allowed[EXECUTE_TOOL] = RegisteredTool(EXECUTE_TOOL, "SKILL:execute", "SKILL")
+    allowed[EXECUTE_TOOL] = RegisteredTool(
+        EXECUTE_TOOL,
+        "SKILL:execute" if skills is not None else "PLATFORM:execute",
+        "SKILL" if skills is not None else "PLATFORM",
+    )
 
     if hasattr(skills, "load_skill"):
         instruction_skills = cast(Any, skills)

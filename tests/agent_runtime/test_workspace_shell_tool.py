@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -23,12 +24,16 @@ from muad_agent_core.sandbox import (
     WorkspaceShellRunner,
     WorkspaceStore,
 )
-from muad_agent_core.sandbox.workspace_shell import _redact_session_output
+from muad_agent_core.sandbox.workspace_shell import (
+    _redact_session_output,
+    _scan_deliverables,
+)
 from muad_agent_core.tools import ToolCall, ToolEffect, ToolError
 from muad_agent_runtime.application.skill_tools import (
     EXECUTE_TOOL,
     SkillToolSet,
     WorkspaceShellContext,
+    _workspace_execution_id,
 )
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_platform_sdk.adapter.mss_config import PlatformAuthError
@@ -243,7 +248,7 @@ async def test_workspace_shell_tool_runs_real_process_and_reports_output_files(t
         / context.tenant_id
         / context.user_id
         / context.agent_id
-        / "outputs"
+        / "deliverables"
         / record.execution_id
     )
     assert (output / "result.txt").read_text(encoding="utf-8") == "artifact"
@@ -333,3 +338,70 @@ async def test_workspace_shell_tool_rejects_empty_command(tmp_path, command: str
         tool_set, {"target": "workspace", "command": command}, "call-empty"
     )
     assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+
+async def test_workspace_shell_does_not_register_pre_existing_output_files(tmp_path) -> None:
+    """Skill 预先产出的文件不是本次命令的交付物，changed_files 只报新写入。"""
+    tool_set, context = _tool_set(tmp_path, _MemoryMetadata())
+    execution_id = _workspace_execution_id(context.run_id, "call-existing")
+    output = (
+        tmp_path
+        / "workspaces"
+        / context.tenant_id
+        / context.user_id
+        / context.agent_id
+        / "outputs"
+        / execution_id
+    )
+    output.mkdir(parents=True)
+    (output / "source.xlsx").write_bytes(b"skill-source")
+
+    payload = await _invoke_execute(
+        tool_set, {"target": "workspace", "command": "true"}, "call-existing"
+    )
+
+    assert payload["changed_files"] == []
+
+
+async def test_workspace_shell_rejects_symlinked_deliver_directory(tmp_path) -> None:
+    """扫描根 deliverables/<execution_id> 是 symlink 时必须 fail closed。"""
+    tool_set, context = _tool_set(tmp_path, _MemoryMetadata())
+    execution_id = _workspace_execution_id(context.run_id, "call-deliver-link")
+    base = (
+        tmp_path
+        / "workspaces"
+        / context.tenant_id
+        / context.user_id
+        / context.agent_id
+        / "deliverables"
+    )
+    base.mkdir(parents=True)
+    output = base / execution_id
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    output.symlink_to(outside, target_is_directory=True)
+
+    payload = await _invoke_execute(
+        tool_set, {"target": "workspace", "command": "true"}, "call-deliver-link"
+    )
+
+    assert payload["error"]["code"] == "WORKSPACE_UNAVAILABLE"
+
+
+def _open_fd_count() -> int:
+    for candidate in ("/proc/self/fd", "/dev/fd"):
+        if Path(candidate).is_dir():
+            return len(os.listdir(candidate))
+    pytest.skip("platform exposes no fd directory")
+
+
+def test_deliver_scan_is_bounded_and_does_not_leak_fds(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    deliver = root / "deliverables" / "exec-1"
+    deliver.mkdir(parents=True)
+    for index in range(5):
+        (deliver / f"{index}.txt").write_text("x", encoding="utf-8")
+
+    before = _open_fd_count()
+    for _ in range(20):
+        assert len(_scan_deliverables(root, ("deliverables", "exec-1"), 2)) == 2
+    assert _open_fd_count() <= before + 1

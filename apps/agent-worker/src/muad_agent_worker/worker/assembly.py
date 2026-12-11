@@ -7,7 +7,18 @@
 from __future__ import annotations
 
 import httpx
-from muad_agent_core.sandbox import WorkspaceQuotaPolicy, WorkspaceStore, workspace_layout_from_settings
+from muad_agent_core.sandbox import (
+    WORKSPACE_MOUNT,
+    SandboxPolicy,
+    SandboxProfile,
+    SandboxRunner,
+    WorkspaceQuotaPolicy,
+    WorkspaceShellRunner,
+    WorkspaceStore,
+    build_sandbox_runner_from_settings,
+    sandbox_limits_from_settings,
+    workspace_layout_from_settings,
+)
 from muad_agent_core.skill import build_sandboxed_skill_executor
 from muad_common import SharedSettings
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
@@ -36,12 +47,43 @@ def build_workspace_store(
     """workspace 租约/配额存储：任务执行与 Agentic 工具共用同一份配额事实。"""
     layout = workspace_layout_from_settings(settings)
     metadata = WorkerWorkspaceMetadataStore(lambda: sessions)
+    dev_unsafe = settings.env == "dev" and settings.sandbox_mode == "dev-unsafe"
     return WorkspaceStore(
         layout=layout,
         metadata=metadata,
+        # dev-unsafe 在宿主执行：挂载路径必须是宿主可见的真实路径。
+        sandbox_mount=None if dev_unsafe else WORKSPACE_MOUNT,
         quota=WorkspaceQuotaPolicy.from_layout(layout),
         usage=metadata,
         on_quota_rejected=record_workspace_quota_rejected,
+    )
+
+
+def build_workspace_shell_runner(
+    settings: SharedSettings, store: WorkspaceStore
+) -> WorkspaceShellRunner:
+    """与 Runtime 同口径的受控 shell：生产 bwrap 只暴露 /workspace，dev-unsafe 才用宿主路径。"""
+    dev_unsafe = settings.env == "dev" and settings.sandbox_mode == "dev-unsafe"
+    # 未接 egress 的 workspace shell 必须 fail-closed：不允许直连公网绕过计量。
+    policy = SandboxPolicy(
+        profile=SandboxProfile.UNTRUSTED,
+        network=False,
+        dev_unsafe=dev_unsafe,
+        limits=sandbox_limits_from_settings(settings),
+    )
+    cached: list[SandboxRunner] = []
+
+    def runner_factory() -> SandboxRunner:
+        if not cached:
+            cached.append(build_sandbox_runner_from_settings(settings))
+        return cached[0]
+
+    return WorkspaceShellRunner(
+        store=store,
+        runner_factory=runner_factory,
+        policy=policy,
+        sandbox_mount=None if dev_unsafe else WORKSPACE_MOUNT,
+        output_limit_bytes=settings.sandbox_output_limit_bytes,
     )
 
 
@@ -83,6 +125,7 @@ def build_agentic_executor(
         service_token=settings.internal_service_token,
     )
     workspace_store = build_workspace_store(settings, sessions)
+    workspace_shell = build_workspace_shell_runner(settings, workspace_store)
     skill_executor = build_sandboxed_skill_executor(settings)
     deps = AgenticDependencies(
         settings=settings,
@@ -96,6 +139,7 @@ def build_agentic_executor(
         artifacts=artifacts,
         mcp_http=mcp_http,
         workspace_store=workspace_store,
+        workspace_shell=workspace_shell,
         session_context=DbSessionContextReader(sessions),
     )
 
@@ -112,6 +156,7 @@ def build_agentic_executor(
             suspension=suspension,
             operations=operations,
             workspace_store=workspace_store,
+            artifacts=artifacts,
             skills={entry.skill_id: entry for entry in frozen.snapshot.skills},
             egress=egress,
         )

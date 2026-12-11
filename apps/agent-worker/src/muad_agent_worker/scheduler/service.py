@@ -65,7 +65,7 @@ from ..metrics import (
     record_outcome,
 )
 from .client import ScheduleMaterialsProtocol
-from .fire import FireOutcome, write_fire
+from .fire import FireOutcome, occurrence_workday, write_fire
 from .recurrence import OccurrencePlan, PlanAction, build_rule, plan_occurrence
 
 logger = get_logger(__name__)
@@ -350,6 +350,7 @@ class SchedulerLoop:
                 actor_user_id=due.owner_user_id,
                 deadline_at=deadline_at,
                 scheduled_at=scheduled_at,
+                workday_calendar=settings.locale.workday_calendar,
             )
         except AdmissionRejected as exc:
             return AdmissionOutcome(error=exc.error)
@@ -424,13 +425,17 @@ class SchedulerLoop:
         deadline_at: datetime | None = None
         if plan.action is PlanAction.FIRE:
             deadline_at = moment + timedelta(hours=settings.task.default_deadline_hours)
-            admission = await self._admit(
-                due,
-                revision,
-                deadline_at=deadline_at,
-                scheduled_at=plan.scheduled_at,
-                settings=settings,
-            )
+            # 非工作日一定跳过：先判日历，省掉无用的材料准入网络调用。
+            if not policy.workday_only or occurrence_workday(
+                plan, revision, settings.locale.workday_calendar
+            ):
+                admission = await self._admit(
+                    due,
+                    revision,
+                    deadline_at=deadline_at,
+                    scheduled_at=plan.scheduled_at,
+                    settings=settings,
+                )
         async with self._session_factory() as session, session.begin():
             schedule = await self._lock_schedule(session, due, revision)
             if schedule is None:
@@ -449,6 +454,7 @@ class SchedulerLoop:
                 admission=admission,
                 quota=ScheduleQuota.from_settings(settings),
                 task_defaults=settings.task,
+                workday_calendar=settings.locale.workday_calendar,
                 deadline_at=deadline_at,
             )
         if plan.scheduled_at is not None:

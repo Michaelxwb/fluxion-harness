@@ -42,6 +42,7 @@ from muad_contracts import (
     ScheduleAdmissionRequest,
     ScheduleDraftRequest,
     SchedulePayload,
+    SchedulePolicy,
     ScheduleToolMaterials,
     SkillInvocationContract,
     SkillPlanPayload,
@@ -109,6 +110,8 @@ DIFF_FIELDS = (
     "recurrence",
     "context",
 )
+#: policy 拆成原子字段，避免整段 JSON 在 120 字符卡片里被截断。
+POLICY_DIFF_FIELDS = tuple(SchedulePolicy.model_fields)
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +308,16 @@ def check_skill_plan(payload: SkillPlanPayload) -> None:
         ) from exc
 
 
+def check_agent_turn(payload: AgentTurnPayload) -> None:
+    """prompt 与 Skill 模板同一变量白名单；未知变量在草稿阶段即拒绝。"""
+    unknown = _unknown_template_variables({"prompt": payload.prompt})
+    if unknown:
+        raise AppError(
+            ErrorCode.SCHEDULE_PARAMETER_INCOMPLETE,
+            data={"unknown_variables": unknown},
+        )
+
+
 def _tool_matches(entry: ToolAllowlistEntry, tool: ScheduleToolMaterials) -> bool:
     if tool.source != entry.source or tool.tool_name != entry.tool_name:
         return False
@@ -330,6 +343,7 @@ def check_plan_materials(
         check_skill_plan(payload)
         return (f"SKILL:{skill.skill_id}:{skill.key}",)
     if isinstance(payload, AgentTurnPayload):
+        check_agent_turn(payload)
         follows_owner = not payload.tools_allow or payload.tools_allow == ["*"]
         entries = payload.allowlist_entries()
         missing = [
@@ -441,6 +455,7 @@ def check_skill_contract(
     *,
     moment: datetime,
     timezone: str,
+    workday_calendar: str = "CN",
 ) -> tuple[SkillInvocationContract, dict[str, Any], list[str]]:
     """校验默认入口的调用契约，并返回按首次触发渲染后的 input/argv。"""
     contract = _invocation_contract(skill)
@@ -453,8 +468,8 @@ def check_skill_contract(
         )
     except SkillInvocationError as exc:
         raise _invocation_app_error(exc) from exc
-    rendered_input = render_input_template(payload.input, moment, timezone)
-    rendered_argv = render_argv(list(payload.argv), moment, timezone)
+    rendered_input = render_input_template(payload.input, moment, timezone, workday_calendar)
+    rendered_argv = render_argv(list(payload.argv), moment, timezone, workday_calendar)
     try:
         validate_skill_invocation(
             contract,
@@ -573,6 +588,7 @@ class ScheduleDraftPreflight:
                 skill,
                 moment=first_fire_at,
                 timezone=body.recurrence.timezone,
+                workday_calendar=self._settings.locale.workday_calendar,
             )
         deadline_at = self._now + timedelta(
             hours=self._settings.task.default_deadline_hours
@@ -722,6 +738,9 @@ def update_diff(
         "session_target": revision.session_target,
         "delivery_intent": revision.delivery_intent,
         "tools": revision.tools_policy_json,
+        "policy": SchedulePolicy.model_validate(
+            revision.schedule_policy or {}
+        ).model_dump(mode="json"),
         "recurrence": {
             "kind": revision.recurrence_kind,
             "cron": revision.cron_expr,
@@ -736,6 +755,9 @@ def update_diff(
         "session_target": payload.get("session_target"),
         "delivery_intent": (payload.get("delivery") or {}).get("intent"),
         "tools": _payload_tools(payload.get("payload")),
+        "policy": SchedulePolicy.model_validate(payload.get("policy") or {}).model_dump(
+            mode="json"
+        ),
         "recurrence": {
             "kind": after.get("kind"),
             "cron": after.get("cron"),
@@ -744,11 +766,21 @@ def update_diff(
         },
         "context": _config_context(payload.get("context")),
     }
-    return [
+    entries = [
         {"field": name, "before": before[name], "after": current[name]}
         for name in DIFF_FIELDS
         if before[name] != current[name]
     ]
+    entries.extend(
+        {
+            "field": f"policy.{name}",
+            "before": before["policy"].get(name),
+            "after": current["policy"].get(name),
+        }
+        for name in POLICY_DIFF_FIELDS
+        if before["policy"].get(name) != current["policy"].get(name)
+    )
+    return entries
 
 
 def delivery_target_label(body: ScheduleDraftRequest) -> str | None:
@@ -780,6 +812,7 @@ def build_preview(
         "delivery": str(result.delivery),
         "push_target_label": delivery_target_label(body),
         "tools_allow": list(tools.tools_allow),
+        "policy": body.policy.model_dump(mode="json"),
         "budget_source": result.budget_source,
         "dependencies": list(result.dependencies),
         "budget": dict(result.budget),
@@ -969,6 +1002,7 @@ __all__ = [
     "budget_source",
     "build_preview",
     "check_min_interval",
+    "check_agent_turn",
     "check_plan_materials",
     "check_skill_plan",
     "draft_payload",

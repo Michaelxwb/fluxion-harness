@@ -1233,6 +1233,15 @@ activity_messages:
     schedule_draft_diff_context:
       zh-CN: 上下文
       en-US: context
+    schedule_draft_diff_policy_workday_only:
+      zh-CN: 仅工作日
+      en-US: workday only
+    schedule_draft_diff_yes:
+      zh-CN: 是
+      en-US: "yes"
+    schedule_draft_diff_no:
+      zh-CN: 否
+      en-US: "no"
     schedule_draft_preview_sent:
       zh-CN: "定时任务预览已发送，请在当前会话回复「确认」创建，或回复「拒绝」放弃。"
       en-US: 'The schedule preview has been sent. Reply "confirm" here to create it, or "reject" to discard it.'

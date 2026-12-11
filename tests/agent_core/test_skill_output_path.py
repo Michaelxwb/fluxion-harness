@@ -1,4 +1,4 @@
-"""SKILL_OUTPUT_DIR 根链安全：只接受 workspace_root/outputs/<execution_id>。"""
+"""SKILL_OUTPUT_DIR 根链安全与 Task 尝试隔离。"""
 
 from __future__ import annotations
 
@@ -43,6 +43,20 @@ def test_output_root_symlink_is_rejected(tmp_path: Path) -> None:
         collect_outputs(workspace / "outputs" / "exec-1", workspace_root=workspace)
 
     assert caught.value.code == "SKILL_OUTPUT_PATH_INVALID"
+
+
+def test_task_output_directory_must_match_current_attempt(tmp_path: Path) -> None:
+    workspace, output = _workspace(tmp_path)
+    for attempt in (1, 2):
+        directory = output / f"attempt-{attempt}"
+        directory.mkdir()
+        (directory / "report.txt").write_text(str(attempt), encoding="utf-8")
+
+    [current] = collect_outputs(output / "attempt-2", workspace_root=workspace, task_attempt=2)
+    assert current.relative_path == "report.txt"
+    assert current.path.read_text(encoding="utf-8") == "2"
+    with pytest.raises(SkillOutputPathError):
+        collect_outputs(output / "attempt-1", workspace_root=workspace, task_attempt=2)
 
 
 def test_output_shape_must_be_outputs_execution_id(tmp_path: Path) -> None:

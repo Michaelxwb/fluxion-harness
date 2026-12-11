@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -26,7 +26,10 @@ from muad_skill_sdk.path_safety import (
     UnsafePathError,
     assert_no_symlink_chain,
     canonical_root,
+    open_file_no_follow,
 )
+
+from ..sandbox.workspace import task_attempt_directory
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查导入，运行时不加载平台 SDK
     from muad_platform_sdk.egress_ipc import InvocationEgressBroker
@@ -144,7 +147,7 @@ class SkillExecutionRequest:
     source: str | None = None
     #: 绑定到沙箱 ``/workspace`` 的 user+Agent 目录；缺省时创建一次性临时目录。
     workspace_dir: Path | None = None
-    #: 本次执行 id：``outputs/<execution_id>`` 与 ``SKILL_OUTPUT_DIR`` 的唯一后缀。
+    #: 本次执行 id：``outputs/<execution_id>``，Task 在其下按 attempt 隔离。
     execution_id: str | None = None
     env: Mapping[str, str] = field(default_factory=dict)
     cancel_event: asyncio.Event | None = None
@@ -158,6 +161,7 @@ class SkillExecutionRequest:
     argv: tuple[str, ...] = ()
     result_contract: FrozenSkillResultContract | None = None
     review_target: SkillReviewTarget | None = None
+    task_attempt: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "argv", validate_skill_argv(self.argv))
@@ -213,38 +217,56 @@ def checksum_file(path: Path, *, chunk_bytes: int = 1024 * 1024) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+def checksum_and_size_no_follow(
+    root: Path | str,
+    parts: Iterable[str | os.PathLike[str]],
+    *,
+    chunk_bytes: int = 1024 * 1024,
+) -> tuple[str, int]:
+    """从受信根逐级打开普通文件，返回 checksum 与真实大小；拒绝任何 symlink 组件。"""
+    descriptor = open_file_no_follow(root, parts)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise UnsafePathError("target is not a regular file")
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(chunk_bytes), b""):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest(), info.st_size
+
+
+def _validated_output_root(
+    output_dir: Path | str, workspace_root: Path | str, task_attempt: int | None
+) -> Path | None:
+    try:
+        trusted = canonical_root(workspace_root)
+        output_root = assert_no_symlink_chain(trusted, output_dir, require_target=True)
+    except FileNotFoundError:
+        return None
+    except UnsafePathError as exc:
+        raise SkillOutputPathError(f"invalid skill output path: {output_dir}") from exc
+    parts = output_root.relative_to(trusted).parts
+    attempt_suffix = () if task_attempt is None else (task_attempt_directory(task_attempt),)
+    if len(parts) < 2 or parts[0] != "outputs" or parts[2:] != attempt_suffix:
+        raise SkillOutputPathError(f"invalid skill output directory for execution: {output_dir}")
+    if not stat.S_ISDIR(os.stat(output_root, follow_symlinks=False).st_mode):
+        raise SkillOutputPathError(f"skill output path is not a directory: {output_dir}")
+    return output_root
+
+
 def collect_outputs(
     output_dir: Path | str | None,
     limits: OutputLimits | None = None,
     *,
     workspace_root: Path | str,
+    task_attempt: int | None = None,
 ) -> tuple[OutputFile, ...]:
-    """扫描输出目录并登记相对路径/大小/checksum；不跟随 symlink、不越界。
-
-    ``output_dir`` 必须是 ``workspace_root/outputs/<execution_id>``；从受信根到目标
-    逐级 lstat，拒绝任何 symlink。超过上限时抛 ``SkillOutputLimitError``（携带已扫描
-    的安全产物），由调用方决定"整体拒绝"还是"部分登记 + 可见标记"。
-    """
+    """从可信工作区扫描本次 Skill 输出，超限时保留已核实的文件。"""
     if output_dir is None:
         return ()
-    try:
-        trusted = canonical_root(workspace_root)
-        output_root = assert_no_symlink_chain(trusted, output_dir, require_target=True)
-    except FileNotFoundError:
+    output_root = _validated_output_root(output_dir, workspace_root, task_attempt)
+    if output_root is None:
         return ()
-    except UnsafePathError as exc:
-        raise SkillOutputPathError(f"invalid skill output path: {output_dir}") from exc
-    relative = output_root.relative_to(trusted)
-    if (
-        len(relative.parts) != 2
-        or relative.parts[0] != "outputs"
-        or not relative.parts[1]
-    ):
-        raise SkillOutputPathError(
-            f"skill output path must be workspace_root/outputs/<execution_id>: {output_dir}"
-        )
-    if not stat.S_ISDIR(os.stat(output_root, follow_symlinks=False).st_mode):
-        raise SkillOutputPathError(f"skill output path is not a directory: {output_dir}")
     effective = limits or OutputLimits()
     files: list[OutputFile] = []
     total = 0
@@ -291,9 +313,10 @@ async def collect_outputs_async(
     limits: OutputLimits | None = None,
     *,
     workspace_root: Path | str,
+    task_attempt: int | None = None,
 ) -> tuple[OutputFile, ...]:
     return await asyncio.to_thread(
-        collect_outputs, output_dir, limits, workspace_root=workspace_root
+        collect_outputs, output_dir, limits, workspace_root=workspace_root, task_attempt=task_attempt
     )
 
 

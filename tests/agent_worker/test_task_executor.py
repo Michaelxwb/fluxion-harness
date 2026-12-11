@@ -451,9 +451,10 @@ async def test_skill_outputs_are_registered_as_task_artifacts(tenant: TenantCont
     call = artifacts.calls[0]
     assert call["tenant_id"] == task.tenant_id
     assert call["task_execution_id"] == task.id
+    assert call["origin"] == "SKILL"
     assert call["relative_path"] == "report.txt"
     assert call["media_type"] == "text/plain"
     assert call["size"] == 5
     assert call["checksum"].startswith("sha256:")
-    assert call["base_version"] == 0
+    assert "base_version" not in call
     assert "content" not in call

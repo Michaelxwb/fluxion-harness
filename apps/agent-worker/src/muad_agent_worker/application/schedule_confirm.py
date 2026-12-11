@@ -32,7 +32,6 @@ from muad_contracts import (
     RecurrenceKind,
     ScheduleDraftConfirmRequest,
     ScheduleDraftRequest,
-    SchedulePolicy,
     ScheduleStatus,
 )
 from muad_contracts.enums import OUTBOUND_CHANNELS, FireStatus, SkipReason, TaskStatus
@@ -171,7 +170,7 @@ def revision_values(
         "cron_expr": None if once else recurrence.cron,
         "run_at": recurrence.run_at.astimezone(UTC) if once and recurrence.run_at else None,
         "timezone": recurrence.timezone,
-        "schedule_policy": SchedulePolicy().model_dump(mode="json"),
+        "schedule_policy": body.policy.model_dump(mode="json"),
         "context_json": body.context.model_dump(mode="json"),
         "payload_kind": str(body.payload.kind),
         "payload_json": body.payload.model_dump(mode="json"),
