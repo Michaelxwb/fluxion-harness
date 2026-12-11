@@ -17,6 +17,9 @@ class AuthPlatformServer(ThreadingHTTPServer):
         self.nonces: set[str] = set()
         self.sessions: set[str] = set()
         self.request_trace_headers: list[list[str]] = []
+        self.login_path = "/gateway/mss-auth-acl-service/v1/certification/login_agent"
+        self.sign_path = "/v1/certification/login_agent"
+        self.login_targets: list[str] = []
         self.csrf_token = secrets.token_urlsafe(24)
         self.issue_login_cookie = True
         # 失败响应可定制（detail 断言用）：默认保持 MSSP 形状 HTTP 200 + code 9348。
@@ -63,6 +66,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self.server.request_trace_headers.append(self.headers.get_all("TraceId", []))
+        self.server.login_targets.append(self.path)
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.last_login_headers = dict(self.headers)
         self.server.last_login_raw = raw
@@ -85,7 +89,8 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, 0, [f"soc-token={token}; Path=/; HttpOnly", "login-source=agent; Path=/"])
 
     def verify(self) -> bool:
-        if urlsplit(self.path).path != "/gateway/mss-auth-acl-service/v1/certification/login_agent":
+        parts = urlsplit(self.path)
+        if parts.path != self.server.login_path:
             return False
         if self.headers.get("x-csrftoken") != self.server.csrf_token:
             return False
@@ -102,11 +107,9 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if self.headers.get("X-Branch-Tag") not in {"MSSW-ADAPTER", "MSSP-ADAPTER"}:
             return False
-        parts = urlsplit(self.path)
-        path = "/" + parts.path.split("/", 3)[3]
         query = "&".join(sorted(("?" + parts.query).split("&"))) + "\n" if parts.query else ""
         canonical = (
-            f"POST\n{path}\n{query}content-type:{self.headers.get('Content-Type')}\n"
+            f"POST\n{self.server.sign_path}\n{query}content-type:{self.headers.get('Content-Type')}\n"
             f"sign-date:{stamp}\ncontent-type;sign-date"
         )
         if self.server.last_login_raw:

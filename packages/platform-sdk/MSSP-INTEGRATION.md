@@ -55,9 +55,12 @@ uv run --extra dev pytest -q tests/sdk/test_mss_sessions.py tests/sdk/test_platf
 ```json
 {
   "branch_tag": "MSSW-ADAPTER",
+  "login_sign_path": "/v1/certification/login_agent",
   "csrf_header": "x-csrf-token"
 }
 ```
+
+MSSW HMAC 登录必须配置 `login_sign_path`，填写服务端验签使用的路径。`session_endpoint` 填写实际登录 POST 的路径。
 
 MSSP 实例可使用默认值，或显式设置 branch_tag 为 MSSP-ADAPTER、csrf_header 为 X-CSRFToken。其余登录路径、Host 等按环境填写。已有使用旧 Adapter key 的本地平台记录需改为 mss-session，并带上相应协议头参数；不需要在 SDK 中保留旧 Adapter 别名。
 
