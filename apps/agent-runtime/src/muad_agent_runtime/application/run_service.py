@@ -269,6 +269,7 @@ from .run_admission import (
 )
 from .run_cancellation import (
     CANCEL_EVENT,
+    INTERRUPT_WAITING,
     RUN_COMPLETED_EVENT,
     finalize_cancelled_run,
 )
