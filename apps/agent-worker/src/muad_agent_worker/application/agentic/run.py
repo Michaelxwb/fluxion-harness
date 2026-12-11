@@ -461,7 +461,7 @@ async def execute_agentic(
         active_skills=resume.active_skills if resume is not None else (),
         policy=agent_policy(frozen),
         reply_locale=platform_defaults.reply_locale,
-        reply_timezone=scheduled.timezone,
+        reply_timezone=scheduled.timezone if scheduled is not None else None,
         memory_language=frozen.memory_language,
         temperature=_float_param(target.params, "temperature"),
         max_tokens=_int_param(target.params, "max_tokens"),
