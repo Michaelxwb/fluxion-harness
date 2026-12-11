@@ -41,6 +41,7 @@ class MSSSettings(BaseModel):
     session_endpoint: str = Field(
         default="/gateway/mss-auth-acl-service/v1/certification/login_agent", title="登录接口路径"
     )
+    login_sign_path: str = Field(default_factory=str, min_length=1, title="MSSW HMAC 登录签名路径")
     branch_tag: Literal["MSSP-ADAPTER", "MSSW-ADAPTER"] = Field(default="MSSP-ADAPTER", title="登录分支标识")
     csrf_header: Literal["X-CSRFToken", "x-csrf-token"] = Field(
         default="X-CSRFToken", title="业务 CSRF 请求头"
@@ -73,9 +74,12 @@ def settings(platform: PlatformConfig) -> MSSSettings:
     if not platform.enabled or platform.resolver_type != "BASE_URL":
         raise PlatformAuthError("PLATFORM_UNAVAILABLE")
     try:
-        return MSSSettings.model_validate(platform.adapter_config)
+        config = MSSSettings.model_validate(platform.adapter_config)
     except ValidationError:
         raise PlatformAuthError("PLATFORM_CONFIG_INVALID") from None
+    if config.branch_tag == "MSSW-ADAPTER" and config.auth_mode == "hmac" and not config.login_sign_path:
+        raise PlatformAuthError("PLATFORM_CONFIG_INVALID")
+    return config
 
 
 class MSSCredential(BaseModel):
