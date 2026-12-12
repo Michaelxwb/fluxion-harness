@@ -460,7 +460,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - **Source**: mss-command-inspector-integration.backend.design.md#3.5.2, #3.5.4
 - **Scenarios**: S-04, E-02
 - **Spec-Refs**:
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/adjudication/heuristics.py, apps/agent-runtime/src/muad_agent_runtime/application/adjudication/policy.py, packages/contracts/src/muad_contracts/runtime.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, migrations/versions/0068_run_unattended.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/adjudication/heuristics.py, apps/agent-runtime/src/muad_agent_runtime/application/adjudication/policy.py, packages/contracts/src/muad_contracts/runtime.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/executor.py, migrations/versions/0069_adjudication_consolidated.py（合并原 0067/0068）
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:

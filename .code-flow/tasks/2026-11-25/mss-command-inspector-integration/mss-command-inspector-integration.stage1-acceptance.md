@@ -9,7 +9,7 @@
 ## 0. 当前部署状态（2026-12-11 实测，已部署，无需重新部署）
 
 - 容器运行中：`muad-worker` / `muad-runtime` / `muad-console` / `muad-gateway` / `muad-nginx` / `biz-mcp`。
-- 数据库迁移：`alembic_version = 0068`（已到 head）。
+- 数据库迁移：`alembic_version = 0069`（已到 head；审核/无人值守合并迁移 0069）。
 - `/opt/muad`（bind mount → `/app`）代码已含全部修复点（`_build_task_adjudication`、
   `adjudication_settings_of`、`_is_pending_review_result`、`|&` 正则等），
   `muad-worker` / `muad-runtime` 均为 `uvicorn --reload`，改动已热重载，`/healthz` = 200。
@@ -150,7 +150,7 @@
 
 | # | 检查项 | 预期 | 实际 | 证据（日志/截图） |
 |---|---|---|---|---|
-| 1 | 部署状态 | DB 0068、健康 200、TASKS_ENABLED=1 | ✅ 0068 / 200 / =1 | |
+| 1 | 部署状态 | DB 0069、健康 200、TASKS_ENABLED=1 | ✅ 0069 / 200 / =1 | |
 | 2 | 场景 A 接线 | 无害命令也被拒（`ref=task:unavailable`） | | |
 | 3 | 场景 B 分流 | 危险命令拒、无害命令放行（info vs warning） | | |
 | 4 | 场景 C 建任务预扫 | 显式危险命令创建即拒（`TASK_COMMAND_BLOCKED`） | | |

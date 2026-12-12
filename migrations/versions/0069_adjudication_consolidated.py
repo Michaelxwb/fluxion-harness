@@ -1,11 +1,16 @@
-"""Adjudication capability + audit fields (mss-command-inspector-integration TASK-002).
+"""Adjudication capability + audit fields + run unattended (mss-command-inspector-integration).
+
+合并自 `0067_adjudication_fields` 与 `0068_run_unattended` 两份迁移，置于迁移链末尾：
 
 - `control.mcp_server` gains `capabilities`: per-server capability declarations
   (`[{"role":"COMMAND_ADJUDICATOR","tool":...,"request_map":...,"verdict_paths":...}]`).
   NOT NULL default empty array; never carries secrets.
 - `runtime.tool_call_audit` gains three nullable columns recording the adjudication:
   `adjudication_decision`, `adjudicator_ref`, `final_command_hash`. Legacy rows stay NULL
-  ("not adjudicated"), never backfilled.
+  ("not adjudicated"), never backfilled. Plus `(tenant_id, adjudication_decision)` index.
+- `runtime.run_record` gains `unattended`: marks 定时/CI/批处理 runs so the command
+  adjudicator denies high-risk commands instead of suspending for human review (FEAT-06).
+  NOT NULL default false; legacy rows stay attended, never backfilled.
 
 Reversible: downgrade drops the columns and the index.
 """
@@ -14,8 +19,9 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0067"
-down_revision = "0066"
+revision = "0069"
+# 接在 main 的 0067_task_execution_trace_id 之后（本分支原 0067 与之撞号，合并时改挂到链尾）。
+down_revision = "0067"
 branch_labels = None
 depends_on = None
 
@@ -55,9 +61,20 @@ def upgrade() -> None:
         ["tenant_id", "adjudication_decision"],
         schema=RUNTIME,
     )
+    op.add_column(
+        "run_record",
+        sa.Column(
+            "unattended",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
+        schema=RUNTIME,
+    )
 
 
 def downgrade() -> None:
+    op.drop_column("run_record", "unattended", schema=RUNTIME)
     op.drop_index(
         "ix_tool_call_audit_tenant_adjudication",
         table_name="tool_call_audit",
