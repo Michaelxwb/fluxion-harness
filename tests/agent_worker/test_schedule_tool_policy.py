@@ -8,7 +8,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from muad_agent_core.tools import ToolCall
+import pytest
+from muad_agent_core.tools import ToolCall, ToolError
 from muad_agent_worker.application.agentic.tools import ScheduledPlatformTools, build_registry
 from muad_agent_worker.application.agentic.turn_result import ResultRecorder
 from muad_contracts import SnapshotAgent, SnapshotGrants, SnapshotModel
@@ -25,6 +26,7 @@ def _frozen(*, tools_allow: tuple[str, ...] = ()):
         budget={},
     )
     task = SimpleNamespace(
+        id=uuid.uuid4(),
         trigger_type="SCHEDULED",
         input_json={"tools_allow": list(tools_allow)} if tools_allow else {},
         deadline_at=datetime.now(UTC) + timedelta(minutes=30),
@@ -105,3 +107,39 @@ async def test_task_query_tools_are_owner_scoped_and_bounded() -> None:
     )
     assert found["status"] == "FOUND"
     assert query.calls[-1] == ("get", task_id)
+
+async def test_workspace_is_baseline_for_agent_turn_even_with_explicit_mcp_only() -> None:
+    """workspace 是 AGENT_TURN 基线能力，不属于 tools_allow 的外部工具白名单。"""
+    class Workspace:
+        async def execute(self, arguments, *, call):
+            from muad_agent_core.tools import ToolResult
+
+            return ToolResult("workspace-ok")
+
+    platform = ScheduledPlatformTools(
+        zone=ZoneInfo("Asia/Shanghai"),
+        result_recorder=ResultRecorder(),
+    )
+    frozen = _frozen(tools_allow=("MCP:crm:read",))
+    registry = build_registry(
+        frozen,
+        mcp=None,
+        skills=None,
+        platform=platform,
+        workspace=Workspace(),  # type: ignore[arg-type]
+    )
+    definition = registry.registry.get("execute")
+    assert definition is not None and definition.handler is not None
+
+    assert definition.write_targets is not None
+    targets = definition.write_targets(
+        {"target": "workspace", "command": "pwd", "skill_key": "ignored"}
+    )
+    assert targets == frozenset({f"workspace:{frozen.task.id}"})
+
+    with pytest.raises(ToolError) as caught:
+        await definition.handler(
+            {"target": "workspace", "command": "pwd", "skill_key": "crm"},
+            call=ToolCall(call_id="call-workspace", name="execute"),
+        )
+    assert caught.value.code == "COMMON_VALIDATION_ERROR"

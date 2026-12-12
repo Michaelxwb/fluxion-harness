@@ -4,13 +4,13 @@ import json
 import uuid
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from muad_agent_core.agent import AgentPolicy, AgentRunner
+from muad_agent_core.agent import AgentPolicy, AgentRunner, AgentRunRequest, AgentRunStatus
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import (
     ModelRequest,
@@ -29,9 +29,12 @@ from muad_agent_core.skill import (
 from muad_agent_core.tools import (
     FailureLayer,
     ToolCall,
+    ToolCapability,
+    ToolDefinition,
     ToolEffect,
     ToolError,
     ToolRegistry,
+    ToolResult,
 )
 from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
 from muad_agent_runtime.application.executor import (
@@ -53,7 +56,11 @@ from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill
 from muad_contracts.platform_settings import ToolResultSettings
 from muad_contracts.skill_invocation import MAX_SKILL_ARGV_ITEMS
-from muad_skill_sdk.skill_resources import MAX_CONTEXT_LINES, RESOURCE_PAGE_LINES
+from muad_skill_sdk.skill_resources import (
+    MAX_CONTEXT_LINES,
+    RESOURCE_PAGE_BYTES,
+    RESOURCE_PAGE_LINES,
+)
 
 #: 外置阈值只从 schema 取（TASK-011 收敛：源码里不再有第二套默认常量）。
 TOOL_RESULT_ARTIFACT_BYTES = ToolResultSettings().persist_threshold_bytes
@@ -260,6 +267,8 @@ async def test_load_skill_returns_manifest_and_instructions(skill_env: SkillEnv)
     assert "Run scripts/main.py" in payload["instructions"]
     assert "name: demo-skill" not in payload["instructions"]
     assert {item["path"] for item in payload["resources"]} == {
+        "scripts/main.py",
+        "scripts/other.py",
         "references/guide.md",
         "references/big.txt",
         "assets/overview.txt",
@@ -267,6 +276,10 @@ async def test_load_skill_returns_manifest_and_instructions(skill_env: SkillEnv)
     by_path = {item["path"]: item for item in payload["resources"]}
     assert by_path["references/guide.md"]["preview"] == "guide body"
     assert by_path["assets/overview.txt"]["kind"] == "asset"
+    # 脚本与配置只给 path/size/kind，不生成预览，避免把技能说明撑大
+    assert by_path["scripts/main.py"]["kind"] == "script"
+    assert by_path["scripts/main.py"]["size"] > 0
+    assert "preview" not in by_path["scripts/main.py"]
 
 
 async def test_load_skill_full_body_survives_tool_result_wrapper(tmp_path: Path) -> None:
@@ -426,7 +439,8 @@ async def test_search_skill_resource_rejects_context_lines_over_max(
     assert _error_code(payload) == "COMMON_VALIDATION_ERROR"
 
 
-async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
+async def test_read_skill_resource_caps_page_by_bytes(skill_env: SkillEnv) -> None:
+    """单页同时受行数与字节上限约束：长行走不满 200 行也必须截断。"""
     payload = await _call(
         skill_env.registry,
         READ_SKILL_RESOURCE_TOOL,
@@ -434,24 +448,32 @@ async def test_read_skill_resource_caps_size(skill_env: SkillEnv) -> None:
     )
 
     content = payload["content"]
+    line_bytes = 1001  # fixture: "x" * 1000 + "\n"
+    expected_lines = RESOURCE_PAGE_BYTES // line_bytes
     assert isinstance(content, str)
     assert payload["total_lines"] == 300
-    assert payload["next_offset_line"] == RESOURCE_PAGE_LINES
     assert payload["truncated"] is True
-    assert content.count("\n") == RESOURCE_PAGE_LINES
-    second = await _call(
-        skill_env.registry,
-        READ_SKILL_RESOURCE_TOOL,
-        {
-            "skill_key": SKILL_KEY,
-            "path": "references/big.txt",
-            "offset_line": payload["next_offset_line"],
-            "limit_lines": RESOURCE_PAGE_LINES,
-        },
-    )
-    assert second["content"].count("\n") == 100
-    assert second["truncated"] is False
-    assert "next_offset_line" not in second or second["next_offset_line"] == 300
+    assert payload["next_offset_line"] == expected_lines
+    assert content.count("\n") == expected_lines
+
+    collected = content
+    offset = payload["next_offset_line"]
+    while True:
+        page = await _call(
+            skill_env.registry,
+            READ_SKILL_RESOURCE_TOOL,
+            {
+                "skill_key": SKILL_KEY,
+                "path": "references/big.txt",
+                "offset_line": offset,
+                "limit_lines": RESOURCE_PAGE_LINES,
+            },
+        )
+        collected += page["content"]
+        if not page["truncated"]:
+            break
+        offset = page["next_offset_line"]
+    assert collected == ("x" * 1000 + "\n") * 300
 
 
 async def test_oversized_skill_instructions_link_to_complete_resource(tmp_path: Path) -> None:
@@ -838,6 +860,53 @@ async def test_full_run_executes_skill_tool_and_feeds_result_to_model(skill_env:
     assert payload["result"] == {"echo": {"question": "hi"}, "script": "main"}
 
 
+@pytest.mark.parametrize("tool_name", [LOAD_SKILL_TOOL, EXECUTE_TOOL])
+async def test_misrouted_session_manager_can_use_workspace_in_same_run(
+    skill_env: SkillEnv, monkeypatch: pytest.MonkeyPatch, tool_name: str,
+) -> None:
+    from muad_agent_runtime.application.executor import _agent_runner, _ModelResources
+    from muad_agent_runtime.application.model_call_trace import ModelCallTrace
+
+    from tests.agent_core.test_runner import ScriptedModelProvider, _text, _tool_call
+
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-internal-token")
+    original = {"skill_key": "session-manager"}
+    if tool_name == EXECUTE_TOOL:
+        original["target"] = "skill"
+    workspace = {"target": "workspace", "command": "session-manager list-platforms"}
+    provider = ScriptedModelProvider([
+        _tool_call("wrong", tool_name, original),
+        _tool_call("corrected", EXECUTE_TOOL, workspace),
+        _text("MSSP 会话可用"),
+    ])
+    executed: list[dict[str, Any]] = []
+
+    async def execute(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        executed.append(dict(arguments))
+        return ToolResult('{"platforms":[{"key":"mssp","available":true}]}')
+
+    registry = ToolRegistry()
+    registry.register(skill_env.registry.get(LOAD_SKILL_TOOL))
+    registry.register(ToolDefinition(
+        EXECUTE_TOOL, "Execute a workspace command", {"type": "object"}, ToolEffect.EXTERNAL,
+        execute, capabilities=frozenset({ToolCapability.WORKSPACE}),
+    ))
+    request = replace(
+        _executor_request(skill_env.skill), input_text="列一下我的平台 session",
+        run_context=ExecutorRunContext("tenant", uuid.uuid4(), uuid.uuid4(), uuid.uuid4()),
+    )
+    models = _ModelResources(provider, None, None, ModelCallTrace(audit_enabled=False), False)
+    runner = _agent_runner(request, models, registry, None, None)
+    result = await runner.run(AgentRunRequest(request.model.model_id, request.agent.instructions))
+    assert result.status is AgentRunStatus.COMPLETED
+    assert executed == [workspace]
+    receipt = json.loads(provider.requests[1].messages[-1].content)
+    assert _error_code(receipt) == "COMMON_VALIDATION_ERROR"
+    assert 'target="workspace"' in receipt["error"]["message"]
+    assert "session-manager list-platforms" in receipt["error"]["message"]
+    assert '"available":true' in provider.requests[2].messages[-1].content
+
+
 async def test_unified_execute_rejects_mixed_target_parameters(skill_env: SkillEnv) -> None:
     handler = skill_env.registry.get("execute").handler
     assert handler is not None
@@ -867,6 +936,12 @@ def test_unified_skill_uses_frozen_authorization(skill_env: SkillEnv) -> None:
     assert not denied.allowed
     assert denied.error_code == "SKILL_NOT_EFFECTIVE"
     assert "not-effective" in denied.reason
+    unavailable = decision({"target": "skill", "skill_key": "session-manager"})
+    assert unavailable.error_code == "SKILL_NOT_EFFECTIVE"
+    with_workspace = _frozen_tool_policy(_executor_request(skill_env.skill), workspace_sessions=True)
+    assert with_workspace(PreparedToolCall("id", "execute", {
+        "target": "skill", "skill_key": "not-effective",
+    }, "hash")).error_code == "SKILL_NOT_EFFECTIVE"
     assert not decision({"target": "skill", "skill_key": SKILL_KEY, "completion_mode": "JOIN"}).allowed
     assert decision({"target": "workspace", "command": "true"}).allowed
 
@@ -981,15 +1056,15 @@ def test_skill_tools_are_not_registered_without_effective_skills(tmp_path: Path)
     assert registry.list() == ()
 
 
-def test_execute_description_guides_list_and_skill_paths(tmp_path: Path) -> None:
+def test_skill_only_execute_description_guides_scripts_without_advertising_workspace(tmp_path: Path) -> None:
     definition = _registry_with_keys(tmp_path, "policy-check").get(EXECUTE_TOOL)
     description = definition.description
 
-    assert "get-state" in description
-    assert "do not run list first" in description
+    assert "A skill's scripts can use session-manager get-state for platforms in its manifest" in description
+    assert "target=workspace" not in description
     assert "fail-closed" in description
     assert "do not ask for another confirmation" in description
-    assert "exits successfully" in description and "do not repeat the same call" in description
+    assert "exits successfully" in description and "avoid repeating the failed call unchanged" in description
 
 
 class _StartFailedExecutor:

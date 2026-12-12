@@ -6,7 +6,7 @@ import hashlib
 import json
 import ssl
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, cast
@@ -21,7 +21,8 @@ from .platform_transport import PlatformBudgetScope
 from .request_budget import LocalRateLimitError
 from .session.manager import SessionRequest
 from .session.redis_manager import RedisPlatformSessionManager
-from .shared_redis import SharedLimitExceeded
+from .shared_host_transport import HostResponseTooLarge, HostTargetDenied
+from .shared_redis import MeteringUnavailable, SharedLimitExceeded
 from .types import PlatformConfig, PlatformSession, SecretValue, SessionMode
 
 #: Console 拒绝（无权限/无凭据）只收敛该平台，不把整个执行判为失败；其余错误原样上抛。
@@ -41,6 +42,8 @@ def _interrupt_reason(exc: BaseException) -> str:
         return "rate_limited"
     if isinstance(exc, (RedisError, RedisClusterException)):
         return "store_unavailable"
+    if isinstance(exc, MeteringUnavailable):
+        return "metering_unavailable"
     return "check_interrupted"
 
 
@@ -287,6 +290,8 @@ class SkillPlatformAccess:
             }
         elif isinstance(exc, (RedisError, RedisClusterException)):
             code, retryable = "PLATFORM_SESSION_STORE_UNAVAILABLE", True
+        elif isinstance(exc, MeteringUnavailable):
+            code, retryable = "EGRESS_METERING_UNAVAILABLE", False
         elif isinstance(exc, PlatformAuthError):
             code, retryable, detail = exc.code, exc.retryable, exc.detail
         else:
@@ -313,118 +318,59 @@ class SkillPlatformAccess:
         """
         meta = metadata or {}
         for index, key in enumerate(keys):
-            item = meta.get(key, {})
-            name = str(item.get("name") or key)
-            authentication = str(item.get("authentication") or "session")
             try:
-                platform, request, manager = await self.resolve_platform(key)
-            except PlatformAuthError as exc:
-                if exc.code in _HARD_RESOLUTION_CODES:
-                    self._mark_not_checked(keys[index:], meta, exc)
-                    return self.report
-                self.report.record(
-                    PlatformAttempt(
-                        key=key,
-                        name=name,
-                        authentication=authentication,
-                        available=False,
-                        code=exc.code,
-                        detail=exc.detail,
-                        retryable=exc.retryable,
-                    )
-                )
-                continue
-            name = str(item.get("name") or platform.name or key)
-            authentication = str(
-                item.get("authentication")
-                or ("none" if platform.credential_mode == "NONE" else "session")
-            )
-            adapter = self.registry.get(platform.adapter_key)
-            if adapter.session_mode is not SessionMode.SESSION:
-                self.report.record(
-                    PlatformAttempt(
-                        key=key,
-                        name=name,
-                        authentication=authentication,
-                        available=None,
-                        reason="session_not_applicable",
-                    )
-                )
-                continue
-            try:
-                state = await manager.renew(request) if refresh else await manager.acquire(request)
-            except PlatformAuthError as exc:
-                self.report.record(
-                    PlatformAttempt(
-                        key=key,
-                        name=name,
-                        authentication=authentication,
-                        available=False,
-                        code=exc.code,
-                        detail=exc.detail,
-                        retryable=exc.retryable,
-                    )
-                )
-                continue
-            except (LocalRateLimitError, SharedLimitExceeded, RedisError, RedisClusterException) as exc:
+                attempt = await self._check_session(key, meta.get(key, {}), refresh=refresh)
+            except (
+                PlatformAuthError, LocalRateLimitError, SharedLimitExceeded,
+                RedisError, RedisClusterException, MeteringUnavailable,
+            ) as exc:
                 self._mark_not_checked(keys[index:], meta, exc)
-                return self.report
-            if state is None:
-                self.report.record(
-                    PlatformAttempt(
-                        key=key,
-                        name=name,
-                        authentication=authentication,
-                        available=None,
-                        reason="session_not_available",
-                    )
-                )
-                continue
-            self.report.record(
-                PlatformAttempt(
-                    key=key,
-                    name=name,
-                    authentication=authentication,
-                    available=True,
-                    expires_at=state.expires_at,
-                    session=state,
-                )
-            )
+                break
+            self.report.record(attempt)
         return self.report
+
+    async def _check_session(
+        self, key: str, metadata: Mapping[str, Any], *, refresh: bool,
+    ) -> PlatformAttempt:
+        try:
+            platform, request, manager = await self.resolve_platform(key)
+        except PlatformAuthError as exc:
+            if exc.code in _HARD_RESOLUTION_CODES:
+                raise
+            return PlatformAttempt(
+                key=key, name=str(metadata.get("name") or key),
+                authentication=str(metadata.get("authentication") or "session"),
+                available=False, code=exc.code, detail=exc.detail, retryable=exc.retryable,
+            )
+        attempt = PlatformAttempt(
+            key=key, name=str(metadata.get("name") or platform.name or key),
+            authentication=str(metadata.get("authentication") or (
+                "none" if platform.credential_mode == "NONE" else "session"
+            )),
+            available=None,
+        )
+        if self.registry.get(platform.adapter_key).session_mode is not SessionMode.SESSION:
+            return replace(attempt, reason="session_not_applicable")
+        try:
+            state = await manager.renew(request) if refresh else await manager.acquire(request)
+        except PlatformAuthError as exc:
+            return replace(
+                attempt, available=False, code=exc.code, detail=exc.detail, retryable=exc.retryable,
+            )
+        except HostTargetDenied:
+            return replace(attempt, available=False, code="PLATFORM_EGRESS_DENIED")
+        except HostResponseTooLarge:
+            return replace(attempt, available=False, code="PLATFORM_RESPONSE_TOO_LARGE")
+        if state is None:
+            return replace(attempt, reason="session_not_available")
+        return replace(attempt, available=True, expires_at=state.expires_at, session=state)
 
     async def list_platforms(self) -> list[dict[str, Any]]:
         ctx = self.context
-        if ctx.scope is PlatformScope.NONE or not ctx.service_token:
+        if ctx.scope is PlatformScope.NONE:
             raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
-        payload = {
-            "execution_ref": {"type": ctx.execution_type, "id": ctx.execution_id},
-            "actor_user_id": ctx.actor_user_id,
-        }
-        headers = {"X-Tenant-Id": ctx.tenant_id, "X-Internal-Service": ctx.service_token}
-        try:
-            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-                response = await client.post(
-                    ctx.console_url.rstrip("/") + "/internal/runtime/list-platforms",
-                    json=payload,
-                    headers=headers,
-                )
-            body = response.json()
-        except (httpx.HTTPError, ValueError):
-            raise PlatformAuthError("PLATFORM_RESOLVE_FAILED", retryable=True) from None
-        if response.status_code >= 400 or not isinstance(body, dict) or body.get("code") not in ("0", 0):
-            raise PlatformAuthError("PLATFORM_ACCESS_DENIED")
-        data = body.get("data")
-        platforms = data.get("platforms") if isinstance(data, dict) else None
-        if not isinstance(platforms, list):
-            raise PlatformAuthError("PLATFORM_RESOLVE_INVALID")
         declared = frozenset(ctx.platform_keys)
-        return [
-            item
-            for item in platforms
-            if isinstance(item, dict)
-            and item.get("key")
-            and item["key"] in declared
-        ]
+        return [item for item in await _load_platform_catalog(ctx) if item["key"] in declared]
 
     async def _resolve_http(self, key: str, method: str) -> dict[str, Any]:
         ctx = self.context
@@ -444,6 +390,8 @@ class SkillPlatformAccess:
                     json=payload,
                     headers=headers,
                 )
+            if response.status_code >= 500:
+                raise PlatformAuthError("PLATFORM_RESOLVE_FAILED", retryable=True)
             body = response.json()
         except (httpx.HTTPError, ValueError):
             raise PlatformAuthError("PLATFORM_RESOLVE_FAILED", retryable=True) from None
@@ -483,3 +431,56 @@ class SkillPlatformAccess:
             self.redis, self.registry, tenant_id=ctx.tenant_id, platform_id=data["platform"]["id"]
         )
         return platform, request, manager
+
+
+async def _load_platform_catalog(context: SkillPlatformContext) -> list[dict[str, Any]]:
+    if not context.service_token:
+        raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
+    payload = {
+        "execution_ref": {"type": context.execution_type, "id": context.execution_id},
+        "actor_user_id": context.actor_user_id,
+    }
+    headers = {"X-Tenant-Id": context.tenant_id, "X-Internal-Service": context.service_token}
+    try:
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            response = await client.post(
+                context.console_url.rstrip("/") + "/internal/runtime/list-platforms",
+                json=payload,
+                headers=headers,
+            )
+        if response.status_code >= 500:
+            raise PlatformAuthError("PLATFORM_RESOLVE_FAILED", retryable=True)
+        body = response.json()
+    except (httpx.HTTPError, ValueError):
+        raise PlatformAuthError("PLATFORM_RESOLVE_FAILED", retryable=True) from None
+    if response.status_code >= 400 or not isinstance(body, dict) or body.get("code") not in ("0", 0):
+        raise PlatformAuthError("PLATFORM_ACCESS_DENIED")
+    data = body.get("data")
+    platforms = data.get("platforms") if isinstance(data, dict) else None
+    if not isinstance(platforms, list):
+        raise PlatformAuthError("PLATFORM_RESOLVE_INVALID")
+    return [
+        item for item in platforms
+        if isinstance(item, dict) and isinstance(item.get("key"), str) and item["key"].strip()
+    ]
+
+
+async def collect_workspace_platform_sessions(context: SkillPlatformContext) -> PlatformSessionReport:
+    """Check sessions for a trusted workspace query without granting access to state files."""
+    metadata = {
+        item["key"]: item
+        for item in await _load_platform_catalog(context)
+        if item.get("authentication") == "session" and item.get("available") is True
+    }
+    visible = PlatformSessionReport()
+    if not metadata:
+        return visible
+    access = SkillPlatformAccess(replace(context, platform_keys=tuple(metadata)))
+    try:
+        report = await access.collect_batch(tuple(metadata), metadata=metadata)
+    finally:
+        await access.close()
+    for attempt in report.attempts():
+        if attempt.code not in _AUTHORIZATION_DENIALS:
+            visible.record(replace(attempt, session=None))
+    return visible

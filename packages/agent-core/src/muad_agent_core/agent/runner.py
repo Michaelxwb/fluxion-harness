@@ -102,13 +102,11 @@ from ..tools.round_results import ToolResultRoundPort
 from .continuation import ExecutionEventPort, RunnerCheckpoint, WaitDecision
 from .failure import (
     RETRY_GATE_BLOCKED_ATTEMPT,
-    RETRY_GATE_UNVERIFIED_WRITE,
     FailureSignal,
     attempt_identity,
     denied_read_attempt,
     failure_scope,
     is_effectful,
-    unverified_write_sources,
     update_failure_state,
 )
 from .suspension import SuspensionKind, SuspensionRequest, ToolSuspensionPort
@@ -275,6 +273,7 @@ class AgentRunRequest:
     policy: AgentPolicy = AgentPolicy()
     #: 平台默认回复语言；None = 旧 Run/直构路径不追加语言段。
     reply_locale: str | None = None
+    reply_timezone: str | None = None
     #: 定时任务冻结的用户 `PREFERENCE/language`；Runner 与平台默认统一裁决。
     memory_language: str | None = None
     #: 当前 Run 的显式输入；缺失时由宿主消息边界推导一次（不在 ContextPlan 内推断）。
@@ -790,6 +789,7 @@ class AgentRunner:
             instructions=request.instructions,
             skills=request.skills,
             reply_locale=effective_locale,
+            reply_timezone=request.reply_timezone,
         )
         run_input = request.run_input
         restored = FailureState.from_payload(progress.failure_state)
@@ -1261,11 +1261,10 @@ class AgentRunner:
     def _dispatch_gate(self, state: AgentRunState) -> Callable[
         [PreparedToolCall, ToolDefinition], ToolExecutionResult | None
     ]:
-        """Pre-policy gate for read denials and writes whose result is unknown.
+        """Pre-policy gate: security read denials and host-owned interaction only.
 
-        Only an overlapping unknown write (or the host-owned ask_user hand-off) is
-        blocked; independent effectful calls and repeat failures remain governed by
-        the identical-failure threshold.
+        重放与未验证写不再在此拦截：失败由 `max_identical_failures` 收口。未验证写仍由
+        `update_failure_state` 记录，只用于收尾提示与跨 Run 恢复，不再阻断执行。
         """
         failure_state = _failure_state_of(state)
 
@@ -1274,19 +1273,6 @@ class AgentRunner:
             blocked_read = _blocked_read(call, failure_state, _attempt_of(call))
             if blocked_read is not None:
                 return blocked_read
-            effectful = is_effectful(call.effect, call.retry_safety.value)
-            unknown_sources = (
-                unverified_write_sources(
-                    failure_state,
-                    call.write_targets,
-                    call.write_operation_key,
-                    fallback_target=f"tool:{call.tool_name or call.call.name}",
-                    retry_safety=call.retry_safety.value,
-                )
-                if effectful
-                else None
-            )
-            unknown = unknown_sources is not None
             last_failure = failure_state.last_failure
             host_owned_interaction = bool(
                 failure_state.failure_pending
@@ -1294,29 +1280,23 @@ class AgentRunner:
                 and last_failure.action_owner in {"ADMIN", "NONE"}
                 and call.call.name == "ask_user"
             )
-            if not unknown and not host_owned_interaction:
+            if not host_owned_interaction:
                 return None
-            unknown_source = (
-                next(iter(unknown_sources))
-                if unknown_sources is not None and len(unknown_sources) == 1
-                else ""
-            )
-            reason = RETRY_GATE_UNVERIFIED_WRITE if unknown else "FAILURE_UNRESOLVED"
-            source = unknown_source if unknown else (
-                last_failure.tool_call_id if last_failure is not None else ""
-            )
-            detail: dict[str, object] = {"gate_reason": reason}
+            effectful = is_effectful(call.effect, call.retry_safety.value)
+            detail: dict[str, object] = {"gate_reason": "FAILURE_UNRESOLVED"}
+            source = last_failure.tool_call_id if last_failure is not None else ""
             if source:
                 detail["source_tool_call_id"] = source
-            if reason == "FAILURE_UNRESOLVED" and last_failure is not None:
+            if last_failure is not None:
                 detail["failure_code"] = last_failure.code
             diagnostic: dict[str, object] = {
-                "gate_reason": reason,
+                "gate_reason": "FAILURE_UNRESOLVED",
                 "trigger_tool_call_id": call.call.call_id,
                 "source_tool_call_id": source or None,
                 "write_operation_key": call.write_operation_key if effectful else None,
                 "write_targets": sorted(call.write_targets) if effectful else [],
-                # A blocked repeat is a normal tool error; independent calls must continue.
+                # A safety gate is host-owned; the model must not narrate a guessed cause.
+                "action_owner": "NONE",
                 "hint_known": True,
             }
             return failure_result(

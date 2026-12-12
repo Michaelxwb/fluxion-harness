@@ -14,9 +14,10 @@ import shlex
 import shutil
 import tempfile
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -181,6 +182,19 @@ def _prepare_layout(
     return run_dir, state_dir, command_dir, state_prefix, mounts
 
 
+async def _list_sessions(
+    access: SkillPlatformAccess,
+    workspace_sessions: Callable[[], Awaitable[PlatformSessionReport]] | None,
+) -> dict[str, object]:
+    if access.context.scope is PlatformScope.NONE and workspace_sessions is not None:
+        report = await workspace_sessions()
+        return {"version": 2, **report.payload()}
+    catalog = await access.list_platforms()
+    keys = tuple(dict.fromkeys(access.context.platform_keys))
+    report = await access.collect_batch(keys, metadata={item["key"]: item for item in catalog})
+    return {"version": 2, **report.payload(keys)}
+
+
 async def _write_state(
     access: SkillPlatformAccess,
     state_dir: Path,
@@ -191,37 +205,13 @@ async def _write_state(
     legacy_mode: bool,
     ledger: _BudgetLedger,
 ) -> dict[str, Any]:
-    if platform_key is None and not legacy_mode:
-        if access.context.scope is PlatformScope.NONE:
-            raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
-        keys = tuple(dict.fromkeys(access.context.platform_keys))
-        catalog = await access.list_platforms()
-        metadata = {
-            str(item["key"]): item
-            for item in catalog
-            if isinstance(item, dict) and item.get("key")
-        }
-        await access.collect_batch(keys, metadata=metadata, refresh=refresh)
-        return {
-            "version": 2,
-            "platforms": access.report.payload(keys)["platforms"],
-        }
-    requested: tuple[str, ...]
-    if platform_key is not None:
-        # Resolve only the platform the script names. Declared keys are an
-        # allowlist; scanning the whole set here would let an unused platform's
-        # authorization or config error block an unrelated request.
-        if access.context.scope is PlatformScope.NONE:
-            raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
-        if platform_key not in access.context.platform_keys:
-            raise PlatformAuthError("PLATFORM_ACCESS_DENIED")
-        requested = (platform_key,)
-    else:
-        if access.context.scope is PlatformScope.NONE:
-            raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
-        requested = tuple(dict.fromkeys(access.context.platform_keys))
-    if not requested:
-        raise PlatformAuthError("PLATFORM_SESSION_REQUIRED")
+    if access.context.scope is PlatformScope.NONE:
+        raise PlatformAuthError("PLATFORM_ACCESS_UNAVAILABLE")
+    if platform_key is not None and platform_key not in access.context.platform_keys:
+        raise PlatformAuthError("PLATFORM_ACCESS_DENIED")
+    requested = (
+        (platform_key,) if platform_key is not None else tuple(dict.fromkeys(access.context.platform_keys))
+    )
     report = await access.collect_batch(requested, refresh=refresh)
     if report.hard_error is not None:
         raise access.batch_error(requested)
@@ -247,6 +237,18 @@ async def _write_state(
         raise PlatformAuthError("PLATFORM_SESSION_REQUIRED")
     if not ledger.take_state_file():
         raise _BudgetExceeded()
+    return _publish_state(state_dir, state_prefix, skill_name, platform_key, refresh, legacy_mode, platforms)
+
+
+def _publish_state(
+    state_dir: Path,
+    state_prefix: str,
+    skill_name: str,
+    platform_key: str | None,
+    refresh: bool,
+    legacy_mode: bool,
+    platforms: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
     filename = f"{state_prefix}/state-{uuid.uuid4().hex}.json"
     target = state_dir / Path(filename).name
     descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, STATE_FILE_MODE)
@@ -298,6 +300,86 @@ async def _close_broker_writer(writer: asyncio.StreamWriter) -> None:
         logger.debug("session_broker_peer_closed")
 
 
+async def _dispatch_request(
+    request: object, *, access: SkillPlatformAccess, state_dir: Path, state_prefix: str,
+    skill_name: str, ledger: _BudgetLedger,
+    workspace_sessions: Callable[[], Awaitable[PlatformSessionReport]] | None,
+) -> dict[str, object]:
+    if not isinstance(request, dict):
+        return {"error": "invalid_context"}
+    if not ledger.take_request():
+        return {"error": BROKER_BUDGET_EXCEEDED}
+    if "list" in request:
+        if request["list"] is not True or {"platform", "refresh", "legacy"} & request.keys():
+            return {"error": "invalid_arguments"}
+        return await _list_sessions(access, workspace_sessions)
+    legacy = request.get("legacy", False)
+    refresh = request.get("refresh", False)
+    platform = request.get("platform")
+    if not isinstance(legacy, bool) or not isinstance(refresh, bool):
+        return {"error": "invalid_arguments"}
+    if legacy:
+        if request.get("skillName") != skill_name or not skill_name:
+            return {"error": "invalid_context"}
+        if "platform" in request or "refresh" in request:
+            return {"error": "invalid_arguments"}
+    elif not isinstance(platform, str) or not platform:
+        return {"error": "invalid_arguments"}
+    return await _write_state(access, state_dir, state_prefix, skill_name, platform, refresh, legacy, ledger)
+
+
+@asynccontextmanager
+async def _serve_broker(
+    socket_path: Path, ledger: _BudgetLedger, dispatch: Callable[[object], Awaitable[dict[str, object]]],
+) -> AsyncIterator[None]:
+    active: set[asyncio.Task[None]] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task:
+            active.add(task)
+        entered = ledger.enter()
+        try:
+            result: dict[str, object]
+            if not entered:
+                result = {"error": BROKER_BUDGET_EXCEEDED}
+            else:
+                try:
+                    result = await dispatch(json.loads(await asyncio.wait_for(reader.readline(), 10)))
+                except (ValueError, TypeError, TimeoutError):
+                    result = {"error": "invalid_arguments"}
+                except (RedisError, RedisClusterException):
+                    result = {"error": "PLATFORM_SESSION_STORE_UNAVAILABLE"}
+                except (_BudgetExceeded, PlatformAuthError, LocalRateLimitError, SharedLimitExceeded) as exc:
+                    result = _broker_error(exc)
+                except Exception as exc:  # noqa: BLE001 - 内部错误必须可见但不泄密
+                    logger.warning("session_broker_internal_error type=%s", type(exc).__name__)
+                    result = _broker_error(exc)
+            writer.write(json.dumps(result).encode() + b"\n")
+            await writer.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("session_broker_peer_closed")
+        finally:
+            if entered:
+                ledger.leave()
+            try:
+                await _close_broker_writer(writer)
+            finally:
+                if task:
+                    active.discard(task)
+
+    server = await asyncio.start_unix_server(handle, socket_path, limit=65536)
+    try:
+        os.chmod(socket_path, 0o600)
+        yield
+    finally:
+        server.close()
+        for task in list(active):
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        await server.wait_closed()
+
+
 @asynccontextmanager
 async def skill_platform_environment(
     context: SkillPlatformContext | None,
@@ -305,13 +387,13 @@ async def skill_platform_environment(
     *,
     sandbox_root: str | None = None,
     budget: SessionBrokerBudget | None = None,
+    workspace_sessions: Callable[[], Awaitable[PlatformSessionReport]] | None = None,
 ) -> AsyncIterator[PlatformSessionEnvironment]:
     if context is None:
         yield PlatformSessionEnvironment()
         return
     access = SkillPlatformAccess(context)
     ledger = _BudgetLedger(budget or SessionBrokerBudget())
-    active: set[asyncio.Task[None]] = set()
     root = Path(tempfile.mkdtemp(prefix="fx-session-", dir="/tmp"))
     try:
         if context.authorize_selection:
@@ -322,62 +404,11 @@ async def skill_platform_environment(
             await access.allowed_keys()
         run_dir, state_dir, command_dir, state_prefix, mounts = _prepare_layout(root, sandbox_root)
 
-        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            task = asyncio.current_task()
-            if task:
-                active.add(task)
-            entered = ledger.enter()
-            try:
-                if not entered:
-                    result = {"error": BROKER_BUDGET_EXCEEDED}
-                else:
-                    try:
-                        request = json.loads(await asyncio.wait_for(reader.readline(), 10))
-                        legacy_request = isinstance(request, dict) and bool(request.get("legacy"))
-                        if not isinstance(request, dict) or (
-                            legacy_request
-                            and (request.get("skillName") != skill_name or not skill_name)
-                        ):
-                            result = {"error": "invalid_context"}
-                        elif not ledger.take_request():
-                            result = {"error": BROKER_BUDGET_EXCEEDED}
-                        else:
-                            result = await _write_state(
-                                access,
-                                state_dir,
-                                state_prefix,
-                                skill_name,
-                                request.get("platform"),
-                                bool(request.get("refresh")),
-                                bool(request.get("legacy")),
-                                ledger,
-                            )
-                    except (ValueError, TypeError, TimeoutError):
-                        result = {"error": "invalid_arguments"}
-                    except (RedisError, RedisClusterException):
-                        result = {"error": "PLATFORM_SESSION_STORE_UNAVAILABLE"}
-                    except (LocalRateLimitError, SharedLimitExceeded) as exc:
-                        result = _broker_error(exc)
-                    except Exception as exc:  # noqa: BLE001 - 内部错误必须可见但不泄密
-                        logger.warning("session_broker_internal_error type=%s", type(exc).__name__)
-                        result = _broker_error(exc)
-                writer.write(json.dumps(result).encode() + b"\n")
-                await writer.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                logger.debug("session_broker_peer_closed")
-            finally:
-                if entered:
-                    ledger.leave()
-                try:
-                    await _close_broker_writer(writer)
-                finally:
-                    if task:
-                        active.discard(task)
-
-        socket_path = str(run_dir / "session.sock")
-        server = await asyncio.start_unix_server(handle, socket_path, limit=65536)
-        os.chmod(socket_path, 0o600)
-        try:
+        dispatch = partial(
+            _dispatch_request, access=access, state_dir=state_dir, state_prefix=state_prefix,
+            skill_name=skill_name, ledger=ledger, workspace_sessions=workspace_sessions,
+        )
+        async with _serve_broker(run_dir / "session.sock", ledger, dispatch):
             yield PlatformSessionEnvironment(
                 env={
                     "MUAD_SESSION_SOCKET": f"{command_dir}/session.sock",
@@ -387,12 +418,6 @@ async def skill_platform_environment(
                 mounts=mounts,
                 report=access.report,
             )
-        finally:
-            server.close()
-            for task in list(active):
-                task.cancel()
-            await asyncio.gather(*active, return_exceptions=True)
-            await server.wait_closed()
     finally:
         await access.close()
         shutil.rmtree(root, ignore_errors=True)

@@ -172,7 +172,9 @@ class TaskEventSeed:
     occurred_at: datetime | None = None
 
 
-async def _lock_entities(session: AsyncSession, keys: Sequence[EntityKey]) -> None:
+async def _lock_entities(
+    session: AsyncSession, keys: Sequence[EntityKey]
+) -> dict[EntityKey, str]:
     """串行化同一实体的序号分配。
 
     `max(seq)` 必须在锁内读取：否则两个并发事务读到同一个下界并写入相同 seq，
@@ -181,14 +183,16 @@ async def _lock_entities(session: AsyncSession, keys: Sequence[EntityKey]) -> No
     实体退化为 `pg_advisory_xact_lock`（事务级，与行锁一起在提交时释放）。锁一律带
     租户谓词：别的租户的同 id 行不参与本租户的序号分配。
     """
+    traces: dict[EntityKey, str] = {}
     for entity_type, model in _ENTITY_ROWS.items():
         owned = sorted(
             {(tenant_id, entity_id) for tenant_id, kind, entity_id in keys if kind is entity_type},
             key=lambda item: (item[0], str(item[1])),
         )
         for tenant_id, entity_id in owned:
-            await session.execute(
-                select(model.id)
+            column = TaskExecution.trace_id if entity_type is EntityType.EXECUTION else model.id
+            locked = await session.scalar(
+                select(column)
                 .where(
                     model.id == entity_id,
                     model.tenant_id == tenant_id,
@@ -196,6 +200,8 @@ async def _lock_entities(session: AsyncSession, keys: Sequence[EntityKey]) -> No
                 )
                 .with_for_update()
             )
+            if entity_type is EntityType.EXECUTION and isinstance(locked, str) and locked:
+                traces[(tenant_id, entity_type, entity_id)] = locked
     for tenant_id, entity_type, entity_id in sorted(
         set(keys), key=lambda key: (key[1].value, key[0], str(key[2]))
     ):
@@ -204,6 +210,7 @@ async def _lock_entities(session: AsyncSession, keys: Sequence[EntityKey]) -> No
         await session.execute(
             select(func.pg_advisory_xact_lock(_advisory_key(tenant_id, entity_type, entity_id)))
         )
+    return traces
 
 
 def _advisory_key(tenant_id: str, entity_type: EntityType, entity_id: UUID) -> int:
@@ -250,7 +257,7 @@ async def append_events(session: AsyncSession, seeds: Sequence[TaskEventSeed]) -
     for seed in seeds:
         _check_event_type(seed)
     keys = tuple((seed.tenant_id, seed.entity_type, seed.entity_id) for seed in seeds)
-    await _lock_entities(session, keys)
+    traces = await _lock_entities(session, keys)
     floor = await _seq_floor(session, tuple(set(keys)))
     counters: dict[EntityKey, int] = {}
     events: list[TaskEvent] = []
@@ -266,7 +273,7 @@ async def append_events(session: AsyncSession, seeds: Sequence[TaskEventSeed]) -
             event_type=str(seed.event_type),
             payload_json=redact_value(seed.payload),
             occurred_at=seed.occurred_at or datetime.now(UTC),
-            trace_id=seed.trace_id,
+            trace_id=traces.get(key, seed.trace_id),
         )
         session.add(event)
         events.append(event)

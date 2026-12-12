@@ -67,6 +67,7 @@ DIFF_LABEL_KEYS: dict[str, str] = {
     "tools": "schedule_draft_diff_tools",
     "session_target": "schedule_draft_diff_session_target",
     "context": "schedule_draft_diff_context",
+    "policy.workday_only": "schedule_draft_diff_policy_workday_only",
 }
 
 
@@ -82,6 +83,15 @@ def draft_preview_source_event_id(
 def _short(value: Any, *, limit: int = 120) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _display_diff_value(value: Any, field: str, locale: str) -> str:
+    if field == "policy.workday_only" and isinstance(value, bool):
+        activity = activity_messages(locale)
+        return activity.fixed(
+            "schedule_draft_diff_yes" if value else "schedule_draft_diff_no"
+        )
+    return _short(value)
 
 
 def _format_moment(value: datetime, timezone_name: str) -> str:
@@ -150,8 +160,8 @@ def render_schedule_draft_preview(
                 activity.fixed(
                     "schedule_draft_diff_line",
                     field=label,
-                    before=_short(entry.before),
-                    after=_short(entry.after),
+                    before=_display_diff_value(entry.before, entry.field, locale),
+                    after=_display_diff_value(entry.after, entry.field, locale),
                 )
             )
     lines.extend(["", activity.fixed("schedule_draft_preview_footer")])

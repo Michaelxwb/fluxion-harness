@@ -263,7 +263,7 @@ async def _seed_artifact(
                 media_type="text/plain",
                 size=len(content),
                 checksum="sha256:" + "c" * 64,
-                metadata_json={"filename": "report.txt", "kind": "DOCUMENT"},
+                metadata_json={"filename": "report.txt", "kind": "DOCUMENT", "attempt": 1},
             )
         )
     return artifact_id
@@ -333,7 +333,7 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
     assert execution.scheduled_at == SLOT
     assert execution.trigger_type == "SCHEDULED"
     assert execution.task_type == "AGENTIC"
-    assert execution.input_json["prompt"] == "汇总 {{previous_day}} 的定时任务执行，按失败原因分类"
+    assert execution.input_json["prompt"] == "汇总 2036-11-18 的定时任务执行，按失败原因分类"
     assert execution.input_json["tools_allow"] == [
         "PLATFORM:current_time",
         "PLATFORM:list_tasks",
@@ -398,6 +398,7 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
     provider = factory.provider
     assert provider is not None
     assert provider.call_count == 5
+    assert "Display times in Asia/Shanghai by default" in provider.requests[0].messages[0].content
 
     prompt = provider.requests[0].messages[-1].content
     assert isinstance(prompt, str)
@@ -419,7 +420,11 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
         for message in provider.requests[-1].messages
         if message.role is ModelRole.TOOL
     }
-    assert tool_results["call-1"] == "2036-11-19T10:30:00+08:00 (Asia/Shanghai)"
+    current_time = json.loads(str(tool_results["call-1"]))
+    assert current_time["now"] == "2036-11-19T10:30:00+08:00"
+    assert current_time["timezone"] == "Asia/Shanghai"
+    assert current_time["weekday"] == "WEDNESDAY"
+    assert current_time["is_workday"] is True
     listed = json.loads(str(tool_results["call-2"]))
     assert any(item["task_id"] == str(previous_task.id) for item in listed["tasks"])
     assert any(item["summary"] == "上周汇总：3 个失败" for item in listed["tasks"])

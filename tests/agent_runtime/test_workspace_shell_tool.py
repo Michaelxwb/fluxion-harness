@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import create_autospec
 
+import httpx
 import pytest
 from muad_agent_core.sandbox import (
     DevUnsafeRunner,
@@ -23,15 +26,22 @@ from muad_agent_core.sandbox import (
     WorkspaceShellRunner,
     WorkspaceStore,
 )
-from muad_agent_core.sandbox.workspace_shell import _redact_session_output
+from muad_agent_core.sandbox.workspace_shell import (
+    _redact_session_output,
+    _scan_deliverables,
+)
 from muad_agent_core.tools import ToolCall, ToolEffect, ToolError
 from muad_agent_runtime.application.skill_tools import (
     EXECUTE_TOOL,
     SkillToolSet,
     WorkspaceShellContext,
+    _workspace_execution_id,
 )
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
+from muad_contracts.egress_identity import egress_operation_key
+from muad_contracts.shared_egress import TrustedInvocation
 from muad_platform_sdk.adapter.mss_config import PlatformAuthError
+from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.skill_access import SkillPlatformContext
 
 
@@ -243,7 +253,7 @@ async def test_workspace_shell_tool_runs_real_process_and_reports_output_files(t
         / context.tenant_id
         / context.user_id
         / context.agent_id
-        / "outputs"
+        / "deliverables"
         / record.execution_id
     )
     assert (output / "result.txt").read_text(encoding="utf-8") == "artifact"
@@ -314,6 +324,48 @@ async def test_platform_shell_reuses_workspace_and_cleans_session(tmp_path) -> N
         assert denied["error"]["code"] == "PLATFORM_SESSION_REQUIRED"
 
 
+async def test_workspace_lists_authorized_sessions_with_lazy_host_transport(tmp_path: Path) -> None:
+    from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
+
+    async with open_session_chain() as chain:
+        context = replace(_context(), tenant_id=chain.tenant_id, user_id=chain.actor_user_id)
+        tool_set, _ = _tool_set(tmp_path, _MemoryMetadata(), context)
+        tool_set._platform_context = replace(
+            chain.context, execution_id=context.run_id, platform_keys=(),
+        )
+        host = create_autospec(HostEgressExecution, instance=True)
+        invocation = TrustedInvocation(context.run_id, str(uuid.uuid4()), str(uuid.uuid4()))
+        host.host_invocation.return_value = invocation
+        host.transport.side_effect = lambda _invocation, *, verify: httpx.AsyncHTTPTransport(verify=verify)
+        tool_set._egress = host
+
+        initial = await _invoke_execute(tool_set, {"target": "workspace", "command": "true"}, "plain")
+        assert initial["exit_code"] == 0
+        host.host_invocation.assert_not_called()
+        tool = tool_set.registry().get(EXECUTE_TOOL)
+        assert 'target=workspace and command="session-manager list-platforms"' in tool.description
+        assert "Omit platforms to check all authorized sessions" in tool.description
+
+        result = await _invoke_execute(
+            tool_set, {"target": "workspace", "command": "session-manager list-platforms"}, "sessions",
+        )
+        assert result["exit_code"] == 0, result
+        platform, = json.loads(result["stdout"])["platforms"]
+        assert platform["key"] == chain.platform_key
+        assert platform["available"] is True
+        assert platform["expiresAt"]
+        host.host_invocation.assert_awaited_once_with(
+            operation_key=egress_operation_key("TOOL_CALL", "sessions"), skill_key="workspace_shell",
+        )
+        assert host.transport.call_count > 0
+        assert all(call.args == (invocation,) for call in host.transport.call_args_list)
+        denied = await _invoke_execute(
+            tool_set, {"target": "workspace", "command": "session-manager get-state --platform mssp"},
+            "state",
+        )
+        assert json.loads(denied["stderr"])["error"]["code"] == "PLATFORM_ACCESS_UNAVAILABLE"
+
+
 async def test_workspace_shell_tool_maps_invalid_cwd_to_validation_error(tmp_path) -> None:
     """cwd 越出 /workspace 时返回明确错误，不执行命令。"""
     metadata = _MemoryMetadata()
@@ -333,3 +385,70 @@ async def test_workspace_shell_tool_rejects_empty_command(tmp_path, command: str
         tool_set, {"target": "workspace", "command": command}, "call-empty"
     )
     assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+
+async def test_workspace_shell_does_not_register_pre_existing_output_files(tmp_path) -> None:
+    """Skill 预先产出的文件不是本次命令的交付物，changed_files 只报新写入。"""
+    tool_set, context = _tool_set(tmp_path, _MemoryMetadata())
+    execution_id = _workspace_execution_id(context.run_id, "call-existing")
+    output = (
+        tmp_path
+        / "workspaces"
+        / context.tenant_id
+        / context.user_id
+        / context.agent_id
+        / "outputs"
+        / execution_id
+    )
+    output.mkdir(parents=True)
+    (output / "source.xlsx").write_bytes(b"skill-source")
+
+    payload = await _invoke_execute(
+        tool_set, {"target": "workspace", "command": "true"}, "call-existing"
+    )
+
+    assert payload["changed_files"] == []
+
+
+async def test_workspace_shell_rejects_symlinked_deliver_directory(tmp_path) -> None:
+    """扫描根 deliverables/<execution_id> 是 symlink 时必须 fail closed。"""
+    tool_set, context = _tool_set(tmp_path, _MemoryMetadata())
+    execution_id = _workspace_execution_id(context.run_id, "call-deliver-link")
+    base = (
+        tmp_path
+        / "workspaces"
+        / context.tenant_id
+        / context.user_id
+        / context.agent_id
+        / "deliverables"
+    )
+    base.mkdir(parents=True)
+    output = base / execution_id
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    output.symlink_to(outside, target_is_directory=True)
+
+    payload = await _invoke_execute(
+        tool_set, {"target": "workspace", "command": "true"}, "call-deliver-link"
+    )
+
+    assert payload["error"]["code"] == "WORKSPACE_UNAVAILABLE"
+
+
+def _open_fd_count() -> int:
+    for candidate in ("/proc/self/fd", "/dev/fd"):
+        if Path(candidate).is_dir():
+            return len(os.listdir(candidate))
+    pytest.skip("platform exposes no fd directory")
+
+
+def test_deliver_scan_is_bounded_and_does_not_leak_fds(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    deliver = root / "deliverables" / "exec-1"
+    deliver.mkdir(parents=True)
+    for index in range(5):
+        (deliver / f"{index}.txt").write_text("x", encoding="utf-8")
+
+    before = _open_fd_count()
+    for _ in range(20):
+        assert len(_scan_deliverables(root, ("deliverables", "exec-1"), 2)) == 2
+    assert _open_fd_count() <= before + 1

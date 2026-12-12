@@ -20,12 +20,16 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..calendar import CalendarUnavailable, WorkdayCalendar
+
 #: Upper bound for one injected recorded block (previous result or scratch).
 MAX_RECORDED_CHARS = 4000
 TRUNCATED_MARKER = "\n…[truncated]"
 
 VARIABLE_PATTERN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
-ALLOWED_VARIABLES = frozenset({"fire_date", "previous_day", "fire_time"})
+ALLOWED_VARIABLES = frozenset(
+    {"fire_date", "previous_day", "previous_workday", "fire_time"}
+)
 #: Model-facing token that must never reach a user message; the platform expresses silence
 #: through ``record_result(no_change)`` instead.
 _INTERNAL_TOKEN_PATTERN = re.compile(r"(?i)(?:<{1,2}|\[{1,2})?\s*NO_REPLY\s*(?:>{1,2}|\]{1,2})?")
@@ -76,7 +80,13 @@ def local_day_window(at: datetime, timezone: str, offset: int = 0) -> TurnWindow
     )
 
 
-def render_time_variables(text: str, *, at: datetime, timezone: str) -> str:
+def render_time_variables(
+    text: str,
+    *,
+    at: datetime,
+    timezone: str,
+    workday_calendar: WorkdayCalendar | None = None,
+) -> str:
     """按 fire 冻结时刻渲染白名单变量；未知变量显式失败，不静默留占位符。"""
     if at.tzinfo is None:
         raise ValueError("scheduled_at must be timezone-aware")
@@ -86,6 +96,12 @@ def render_time_variables(text: str, *, at: datetime, timezone: str) -> str:
         "previous_day": (local.date() - timedelta(days=1)).isoformat(),
         "fire_time": local.isoformat(timespec="seconds"),
     }
+    if "previous_workday" in {match.group(1) for match in VARIABLE_PATTERN.finditer(text)}:
+        try:
+            calendar = workday_calendar or WorkdayCalendar("CN")
+            values["previous_workday"] = calendar.previous_workday(local.date()).isoformat()
+        except CalendarUnavailable as exc:
+            raise ValueError(f"workday calendar unavailable: {exc}") from exc
     unknown = {
         match.group(1)
         for match in VARIABLE_PATTERN.finditer(text)

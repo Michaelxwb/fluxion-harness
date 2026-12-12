@@ -276,7 +276,8 @@ export function AuditPage() {
     onOpenTask: handleOpenTask,
     onOpenTrace: handleOpenTrace,
     onOpenEgress: (item) => setEgressQuery({
-      ...query,
+      ...(item.auditType === 'RUN' && (item.taskId || query.auditType === 'RUN') ? {} : query),
+      pageSize: query.pageSize,
       view: 'detail',
       auditType: 'EGRESS',
       runId: item.taskId ? undefined : item.runId,
@@ -318,7 +319,9 @@ export function AuditPage() {
         ) : null}
         <RemoteTable<AuditListItem> {...auditTable} />
         <AuditDetailPanel detail={detail} handleCloseDetail={handleCloseDetail} />
-        <AuditTraceSideSheet traceId={traceId} onClose={() => setTraceId(null)} />
+        {traceId !== null && (
+          <AuditTraceSideSheet traceId={traceId} onClose={() => setTraceId(null)} />
+        )}
         {egressQuery && (
           <AuditTraceSideSheet
             traceId={null}

@@ -13,7 +13,7 @@
 
 - [RULE-001] 列表时间范围筛选只有一个实现：所有 Console 列表页复用 `components/common/DateRangeFilter.tsx`，页面与模块不得再声明 `DatePicker type="dateRange"`、日期范围输入框或第二套日期范围组件；共享组件的样式、回显与交互调整即全局调整。筛选顺序固定为「其他筛选 → 时间筛选 → 重置/刷新」，时间筛选排在其它筛选之后。机检：`tests/frontend/test_date_range_filter_contract.py`。
 
-- [RULE-002] 运行审计列表默认按业务操作成行：一次 Run、一次配置变更、一次出网各占一行；模型调用与工具调用的计数在运行详情概览中查看，失败原因与步骤明细在运行详情中定位，列表不重复展示步骤明细。按模型或工具调用筛选时进入步骤明细视图（一行 = 一次调用），列表必须给出当前粒度的可见提示与返回操作视图的入口。审计导出始终输出全量明细，不随列表视图改变粒度。
+- [RULE-002] 运行审计默认操作视图中，每个命中的对话 Run、后台 Task Execution 及配置变更各占一行。Run 与 Task 的出网按各自归属计数，即使标识相同也各自统计。默认列表中的 Run 出网计数与下钻匹配当前筛选。命中的 Task 汇总展示本次执行的全部出网，执行结果筛选取任务本身。仅筛选运行类型时，出网统计和下钻按执行归属查看请求。未并入执行汇总的出网与显式出网筛选均保留请求审计语义。模型与工具调用的计数在运行详情概览中查看，失败原因与步骤明细在运行详情中定位。按模型或工具调用筛选时进入逐次调用的步骤明细视图，列表必须提示当前粒度并提供返回操作视图的入口。审计导出始终按全量明细粒度输出。
 
 - [RULE-003] 以「左上操作 + 右上搜索筛选 + 列表 + 右下分页」为形态的模块列表页必须使用 `RemoteTable`；仪表盘/概览页不受该约束，但区块内不得使用 `RemoteTable` 或 `ModuleToolbar`，并由契约测试反查其确实不含列表构件。
 
@@ -153,3 +153,7 @@ body[theme-mode='dark'] { --semi-color-primary: #4d8dff; }
 - {"source":"2026-11-18/spec-rule-promotion/spec-rule-promotion.md#TASK-001#DELTA-013","op":"add","rule":"RULE-003","payload_sha256":"09a5a6d804cbbd60667629248b4294d7e1f459f64d4eb62bb649636132436df7","at":"2026-11-18T14:06:44.263Z"}
 
 - {"source":"2026-11-18/spec-rule-promotion/spec-rule-promotion.md#TASK-001#DELTA-014","op":"add","rule":"RULE-004","payload_sha256":"b0e7820af491ee118df901929b0ba02336b1a09e2164624caac20c84208c75b3","at":"2026-11-18T14:06:44.263Z"}
+
+- {"source":"2026-12-10/audit-list-performance/audit-list-performance.md#TASK-001#DELTA-001","op":"update","rule":"RULE-002","payload_sha256":"596e6453d9b15b5ef6b15eb0bd6948aa42b54c68aeb9c8726821031a26868cf6","at":"2026-12-10T14:34:31.766Z"}
+
+- {"source":"2026-12-10/audit-background-task-source/audit-background-task-source.md#TASK-002#DELTA-001","op":"update","rule":"RULE-002","payload_sha256":"2603cdc6f18f00bccf215c069163b645d8faa5926814f9a5b3eda0e6d3b69a40","at":"2026-12-11T00:53:50.712Z"}

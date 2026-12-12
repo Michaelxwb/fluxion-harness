@@ -29,6 +29,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_core.time_tools import CURRENT_TIME_TOOL
 from muad_agent_core.tools import ToolCall, ToolError
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.attachments.archive_tools import (
@@ -37,6 +38,7 @@ from muad_agent_runtime.application.attachments.archive_tools import (
 )
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.executor import (
+    AgentRunnerExecutor,
     ExecutorEvent,
     ExecutorRequest,
     RunExecutor,
@@ -52,7 +54,6 @@ from muad_agent_runtime.application.run_service import (
     execution_defaults_of,
     snapshot_policy,
 )
-from muad_agent_runtime.application.time_tools import CURRENT_TIME_TOOL
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
@@ -303,12 +304,16 @@ async def test_e20_registry_uses_frozen_artifact_memory_and_locale(
     assert RECALL_TOOL in names
 
     # locale.default_timezone ⇒ `current_time` 工具真的按新 IANA 时区换算。
-    current_time = (
+    import json
+
+    current_time = json.loads((
         await registry.get(CURRENT_TIME_TOOL).handler(
             {}, call=ToolCall(call_id="c", name=CURRENT_TIME_TOOL)
         )
-    ).content
-    assert f"({LOCALE_OVERRIDE.default_timezone})" in current_time
+    ).content)
+    assert current_time["timezone"] == LOCALE_OVERRIDE.default_timezone
+    executor = AgentRunnerExecutor(runner=None, request=request)  # type: ignore[arg-type]
+    assert executor._build_run_request().reply_timezone == LOCALE_OVERRIDE.default_timezone
 
 
 async def test_e20_recall_uses_frozen_limit_and_byte_cap(

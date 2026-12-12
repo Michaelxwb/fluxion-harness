@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from httpx import ASGITransport, AsyncClient
+from muad_agent_core.skill import OutputFile, SkillExecutionResult, SkillExecutionStatus
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, MessageDelivery
 from muad_agent_worker.application import task_message_outbox as outbox_module
@@ -46,8 +47,12 @@ from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from muad_agent_worker.infrastructure.task_artifact_client import TaskArtifactClient
+from muad_agent_worker.worker.executor import SkillTaskExecutor
+from muad_common import SharedSettings
 from muad_contracts import (
     AttachmentRef,
+    CompletionMode,
     DeliveryRouteInput,
     MessageDeliveryEnqueueRequest,
     TerminalStatus,
@@ -203,6 +208,7 @@ async def _seed_artifact(
     *,
     filename: str,
     content: bytes,
+    attempt: int = 0,
 ) -> AttachmentRef:
     checksum = "sha256:" + hashlib.sha256(content + filename.encode()).hexdigest()
     async with tenant.runtime_sessions() as session, session.begin():
@@ -216,7 +222,7 @@ async def _seed_artifact(
             media_type="text/plain",
             size=len(content),
             checksum=checksum,
-            metadata_json={"filename": filename, "kind": "DOCUMENT"},
+            metadata_json={"filename": filename, "kind": "DOCUMENT", "attempt": attempt},
         )
         session.add(artifact)
         await session.flush()
@@ -375,7 +381,64 @@ async def test_completed_task_with_push_route_freezes_multi_attachment_message(
     assert (await fetch_task(tenant, execution.id)).status == "COMPLETED"
 
 
-async def test_two_bound_identities_each_get_an_outbox_row(
+async def test_parent_delivers_current_report_without_async_skill_source(
+    outbox_tenant: _Tenant, runtime_client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime.main import app as runtime_app
+
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    schedule, revision = await _seed_schedule(tenant, owner=owner, agent=agent, route_id=route_id)
+    parent = await persist_task(
+        tenant, agent_id=agent, actor_user_id=owner, task_type="AGENTIC", attempt=2,
+        schedule_id=schedule.id, schedule_revision_id=revision.id, trigger_type="SCHEDULED",
+    )
+    child = await persist_task(
+        tenant, agent_id=agent, actor_user_id=owner, parent_id=parent.id,
+        source_operation_id=uuid.uuid4(), completion_mode=CompletionMode.JOIN,
+        status="RUNNING", attempt=1,
+    )
+    await _seed_artifact(outbox_tenant, parent.id, filename="report.txt", content=b"old", attempt=1)
+    latest = await _seed_artifact(
+        outbox_tenant, parent.id, filename="report.txt", content=b"new", attempt=2
+    )
+    workspace = tmp_path / "workspaces"
+    source = workspace / tenant.tenant_id / str(owner) / str(agent) / "outputs" / str(child.id)
+    path = source / "attempt-1" / "source.txt"
+    path.parent.mkdir(parents=True)
+    data = b"skill source"
+    path.write_bytes(data)
+    monkeypatch.setattr(
+        runtime_app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace)),
+        raising=False,
+    )
+    client = TaskArtifactClient(
+        "http://runtime",
+        runtime_client,
+        service_token=internal_service_headers()["X-Internal-Service"],
+    )
+    executor = SkillTaskExecutor(object(), artifacts=client)  # type: ignore[arg-type]
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.SUCCEEDED,
+        outputs=(OutputFile(path.name, len(data), "sha256:" + hashlib.sha256(data).hexdigest(), path),),
+    )
+
+    await executor._register_outputs(child, result)
+    assert await _finish(tenant, parent.id, TerminalStatus.COMPLETED)
+
+    async with outbox_tenant.runtime_sessions() as session:
+        child_artifact = await session.scalar(select(Artifact).where(Artifact.task_id == child.id))
+    assert child_artifact is not None and child_artifact.artifact_type == "TOOL_RESULT"
+    [message] = await _outbox_rows(tenant, parent.id)
+    assert [
+        entry["artifact_id"] for entry in message.payload_json["attachments"]
+    ] == [str(latest.artifact_id)]
+
+
+async def test_scheduled_attachment_uses_only_the_configured_target(
     outbox_tenant: _Tenant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tenant = outbox_tenant.context
@@ -409,11 +472,8 @@ async def test_two_bound_identities_each_get_an_outbox_row(
     assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
 
     rows = await _outbox_rows(tenant, execution.id)
-    assert len(rows) == 2
-    assert {row.target_key for row in rows} == {
-        delivery_target_key(_sample_route()),
-        delivery_target_key(second_route),
-    }
+    assert len(rows) == 1
+    assert rows[0].target_key == delivery_target_key(_sample_route())
     assert {row.message_key for row in rows} == {f"execution:{execution.id}:final"}
 
 
@@ -512,63 +572,6 @@ async def test_task_without_attachments_keeps_existing_text_delivery(
 
     assert await _outbox_rows(tenant, execution.id) == []
     assert len(await _task_deliveries(tenant, execution.id)) == 1
-
-
-async def test_text_only_completed_task_fans_out_to_all_bound_identities(
-    outbox_tenant: _Tenant, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tenant = outbox_tenant.context
-    owner, agent = uuid.uuid4(), uuid.uuid4()
-    first_route = _sample_route()
-    first_route_id = await _seed_route(tenant, platform_user_id=owner)
-    second_route = DeliveryRouteInput(
-        channel="WECOM", bot_id="bot-second", external_user_id=EXTERNAL_USER_ID
-    )
-    async with tenant.session_factory() as session, session.begin():
-        second_route_id = await upsert_delivery_route(
-            session,
-            tenant_id=tenant.tenant_id,
-            platform_user_id=owner,
-            route=second_route,
-        )
-    schedule, revision = await _seed_schedule(
-        tenant, owner=owner, agent=agent, route_id=first_route_id
-    )
-    execution = await _seed_execution(
-        tenant, schedule, revision, owner=owner, agent=agent
-    )
-
-    async def two_targets(session, task):
-        del session, task
-        return [
-            outbox_module._PushRoute(
-                route=first_route,
-                target_key=delivery_target_key(first_route),
-                route_id=first_route_id,
-            ),
-            outbox_module._PushRoute(
-                route=second_route,
-                target_key=delivery_target_key(second_route),
-                route_id=second_route_id,
-            ),
-        ]
-
-    monkeypatch.setattr(
-        "muad_agent_worker.application.terminal_tasks._identity_push_routes",
-        two_targets,
-    )
-    assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
-
-    assert await _outbox_rows(tenant, execution.id) == []
-    deliveries = await _task_deliveries(tenant, execution.id)
-    assert len(deliveries) == 2
-    assert {row.delivery_route_id for row in deliveries} == {
-        first_route_id,
-        second_route_id,
-    }
-    assert {row.delivery_key for row in deliveries} == {
-        f"execution:{execution.id}:final"
-    }
 
 
 async def test_child_task_never_writes_outbox_or_direct_delivery(

@@ -201,16 +201,68 @@ async function mockApi(page: Page, state: MockState): Promise<void> {
   });
 }
 
-test('出网摘要一行显示，点击后查看同一运行的逐条请求', async ({ page }) => {
+async function fulfillAuditPage(route: Route, items: (typeof ROW | typeof RUN_ROW)[]): Promise<void> {
+  const params = new URL(route.request().url()).searchParams;
+  await route.fulfill({ json: envelope({
+    items, total: items.length, page: Number(params.get('page')), page_size: Number(params.get('page_size'))
+  }) });
+}
+
+test('Trace 侧栏仅在打开时查询，关闭后的迟到响应不会覆盖新 Trace', async ({ page }) => {
+  await mockApi(page, mockState());
+  const secondRun = { ...RUN_ROW, audit_id: 'run-2', run_id: 'run-2', trace_id: 'trace-run-2' };
+  const requests: Record<string, string>[] = [];
+  const pending: Route[] = [];
+  await page.route('**/api/v1/audits?*', async (route) => {
+    const params = Object.fromEntries(new URL(route.request().url()).searchParams);
+    requests.push(params);
+    if (params.trace_id === RUN_ROW.trace_id) {
+      pending.push(route);
+      return;
+    }
+    if (params.trace_id === secondRun.trace_id) {
+      await fulfillAuditPage(route, [{ ...ROW, trace_id: secondRun.trace_id, action: 'Trace B tool' }]);
+    } else {
+      await fulfillAuditPage(route, [RUN_ROW, secondRun]);
+    }
+  });
+
+  await page.goto('/audits');
+  await page.getByTestId('audit-trace-run-1').click();
+  await expect.poll(() => pending.length).toBe(1);
+  const sheet = page.locator('.semi-sidesheet');
+  await sheet.locator('.semi-sidesheet-close').click();
+  await page.getByTestId('audit-trace-run-2').click();
+  const record = sheet.getByTestId('audit-trace-row-audit-tool-1');
+  await expect(record).toContainText('Trace B tool');
+  const [firstTrace] = pending;
+  await Promise.all([
+    page.waitForEvent('requestfinished', (request) => request === firstTrace.request()),
+    fulfillAuditPage(firstTrace, [{ ...ROW, trace_id: RUN_ROW.trace_id, action: 'Trace A tool' }])
+  ]);
+  await expect(sheet.getByTestId('detail-subtitle')).toHaveText(secondRun.trace_id);
+  await expect(record).toContainText('Trace B tool');
+  await sheet.locator('.semi-sidesheet-close').click();
+  await Promise.all([
+    page.waitForEvent('requestfinished', (request) => new URL(request.url()).pathname === '/api/v1/audits'),
+    page.getByTestId('audit-refresh').click()
+  ]);
+
+  const main = { view: 'operation', page: '1', page_size: '15', include_filter_options: 'true' };
+  const trace = { view: 'detail', page: '1', page_size: '100' };
+  expect(requests).toEqual([main, { ...trace, trace_id: RUN_ROW.trace_id }, { ...trace, trace_id: secondRun.trace_id }, main]);
+});
+
+test('出网摘要一行显示，点击后查看同一任务的逐条请求', async ({ page }) => {
   await mockApi(page, mockState());
   const traceId = 'ec838b50-00a7-4d67-b070-d6c4a5e12a1b';
-  const ping = { ...ROW, audit_type: 'EGRESS', action: 'GET /ping', result_status: 'BLOCKED' };
+  const ping = { ...ROW, audit_type: 'EGRESS', action: 'GET /ping', result_status: 'BLOCKED', task_id: 'task-1' };
   const rtt = { ...ping, audit_id: 'audit-rtt', action: 'GET /rtt', result_status: 'SUCCESS',
     business_trace_id: traceId };
   await page.route('**/api/v1/audits?*', async (route) => {
     const params = new URL(route.request().url()).searchParams;
     const items = params.get('view') === 'detail'
-      && params.get('audit_type') === 'EGRESS' && params.get('run_id') === ROW.run_id
+      && params.get('audit_type') === 'EGRESS' && params.get('task_id') === ping.task_id && !params.has('run_id')
       ? [ping, rtt] : [{ ...ping, egress_count: 2 }];
     await route.fulfill({ json: envelope({ items, total: items.length, page: 1, page_size: 20 }) });
   });
@@ -237,7 +289,8 @@ test('默认列表在运行行展示出网摘要，运行失败与拦截次数�
   const blocked = { ...ROW, audit_type: 'EGRESS', action: 'GET /ping', result_status: 'BLOCKED' };
   await page.route('**/api/v1/audits?*', async (route) => {
     const query = new URL(route.request().url()).searchParams;
-    const items = query.get('view') === 'detail' && query.get('run_id') === RUN_ROW.run_id
+    const items = query.get('view') === 'detail' && query.get('audit_type') === 'EGRESS'
+      && query.get('run_id') === RUN_ROW.run_id && !query.has('task_id')
       ? [blocked]
       : [{ ...RUN_ROW, egress_count: 18, egress_blocked_count: 1 }];
     await route.fulfill({ json: envelope({ items, total: items.length, page: 1, page_size: 20 }) });
@@ -329,7 +382,12 @@ test('S-01 Run 操作行展示摘要，失败行有标记，明细视图给出�
   state.runRow = true;
   await mockApi(page, state);
 
-  await page.goto('/audits');
+  const fromLink = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/v1/audits');
+  await page.goto('/audits?auditType=TOOL');
+  const linkParams = new URL((await fromLink).url()).searchParams;
+  expect(Object.fromEntries(linkParams)).toMatchObject({ view: 'detail', audit_type: 'TOOL', include_filter_options: 'true' });
+  await expect(page.getByTestId('audit-view-notice')).toBeVisible();
+  await page.getByTestId('audit-view-back').click();
 
   await expect(page.getByText('帮我起一个每周一的周报定时任务')).toBeVisible();
   // 步骤统计归运行详情：列表没有「内部步骤」列
@@ -343,15 +401,22 @@ test('S-01 Run 操作行展示摘要，失败行有标记，明细视图给出�
   await page.getByTestId('audit-filter-auditType').click();
   await page.locator('.semi-select-option:visible', { hasText: '模型调用' }).first().click();
   await expect(page.getByTestId('audit-view-notice')).toBeVisible();
-
   await page.getByTestId('audit-view-back').click();
   await expect(page.getByTestId('audit-view-notice')).toHaveCount(0);
 
   // Trace ID 与关联对象是两个落点：Trace 打开只读的记录侧栏，列表保持原样
+  state.listFailure = true;
   await page.getByTestId('audit-trace-run-1').click();
   const traceSheet = page.locator('.semi-sidesheet');
   await expect(traceSheet).toBeVisible();
   await expect(page.getByTestId('detail-subtitle')).toContainText('trace-run-1');
+  await expect(traceSheet.getByTestId('error-state')).toBeVisible();
+  state.listFailure = false;
+  const retry = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/v1/audits');
+  await traceSheet.getByTestId('error-retry').click();
+  expect(Object.fromEntries(new URL((await retry).url()).searchParams)).toEqual({
+    trace_id: RUN_ROW.trace_id, view: 'detail', page: '1', page_size: '100'
+  });
   await expect(page.getByTestId('audit-trace-row-audit-tool-1')).toBeVisible();
   await expect(page.getByTestId('audit-view-notice')).toHaveCount(0);
   await traceSheet.locator('.semi-sidesheet-close').click();

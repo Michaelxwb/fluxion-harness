@@ -248,6 +248,7 @@ async def seed_artifact(
     logical_file_id: uuid.UUID,
     version: int = 1,
     tenant_id: str | None = None,
+    attempt: int = 0,
 ) -> uuid.UUID:
     artifact_id = uuid.uuid4()
     async with get_session_factory()() as session, session.begin():
@@ -257,7 +258,7 @@ async def seed_artifact(
                 "(id, tenant_id, run_id, task_id, artifact_type, storage_key, media_type, "
                 " size, checksum, metadata_json, logical_file_id, version, is_deleted) "
                 "VALUES (:id, :tenant, NULL, :task, 'OUTPUT', :key, 'text/markdown', 12, "
-                " :checksum, CAST('{}' AS jsonb), :logical, :version, false)"
+                " :checksum, jsonb_build_object('attempt', CAST(:attempt AS int)), :logical, :version, false)"
             ),
             {
                 "id": artifact_id,
@@ -267,6 +268,7 @@ async def seed_artifact(
                 "checksum": HASH,
                 "logical": logical_file_id,
                 "version": version,
+                "attempt": attempt,
             },
         )
     return artifact_id
@@ -404,6 +406,7 @@ async def test_fire_history_returns_end_to_end_duration_and_artifact_count(
     await seed_artifact(tenant, execution_id, logical_file_id=logical_file_id, version=1)
     await seed_artifact(tenant, execution_id, logical_file_id=logical_file_id, version=2)
     await seed_artifact(tenant, execution_id, logical_file_id=uuid.uuid4(), version=1)
+    await seed_artifact(tenant, execution_id, logical_file_id=uuid.uuid4(), attempt=1)
     await seed_artifact(
         tenant,
         execution_id,
@@ -538,7 +541,7 @@ async def test_execution_detail_lists_output_artifacts_with_version_and_checksum
                 "task": execution_id,
                 "key": f"tasks/{tenant.tenant_id}/{execution_id}/{artifact_id}/v1",
                 "checksum": HASH,
-                "metadata": '{"filename": "report.md", "version": 1, "versions": []}',
+                "metadata": '{"filename": "report.md", "attempt": 0}',
             },
         )
 

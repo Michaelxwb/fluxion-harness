@@ -33,6 +33,7 @@ from .platform_settings import resolve_platform_settings
 from .ports import NullPlatformSettingsClient, PlatformSettingsClient
 from .runtime_operations import prepare_submission
 from .task_events import EntityType, TaskEventType, append_event
+from .task_outputs import CURRENT_TASK_OUTPUT
 from .terminal_tasks import TerminalChange, lock_task_tree, write_terminal
 
 INITIAL_PRIORITY = 100
@@ -361,10 +362,11 @@ class TaskService:
         rows = (
             await self._session.execute(
                 sa.text(
-                    "SELECT task_id, count(DISTINCT logical_file_id) AS n FROM runtime.artifact "
-                    "WHERE tenant_id = :tenant_id AND is_deleted = false "
-                    "AND artifact_type = 'OUTPUT' AND task_id IN :task_ids "
-                    "GROUP BY task_id"
+                    "SELECT a.task_id, count(DISTINCT a.logical_file_id) AS n "
+                    "FROM runtime.artifact a JOIN task.task_execution e ON e.id = a.task_id "
+                    "WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
+                    f"AND {CURRENT_TASK_OUTPUT} AND a.task_id IN :task_ids "
+                    "GROUP BY a.task_id"
                 ).bindparams(sa.bindparam("task_ids", expanding=True)),
                 {"tenant_id": tenant_id, "task_ids": tuple(task_ids)},
             )

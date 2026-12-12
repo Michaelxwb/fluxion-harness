@@ -232,7 +232,7 @@ async def _seed_artifact_for_task(
             media_type="text/plain",
             size=len(content),
             checksum="sha256:" + hashlib.sha256(content + filename.encode()).hexdigest(),
-            metadata_json={"filename": filename, "kind": "DOCUMENT"},
+            metadata_json={"filename": filename, "kind": "DOCUMENT", "attempt": 0},
         )
         session.add(artifact)
         await session.flush()

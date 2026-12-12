@@ -138,12 +138,11 @@ async def _shell_mode(root: Path) -> dict[str, Any]:
     data_dir = layout.data_dir(
         tenant_id=ids["tenant_id"], user_id=ids["user_id"], agent_id=ids["agent_id"]
     )
-    output_dir = layout.output_dir(
+    output_dir = layout.workspace_dir(
         tenant_id=ids["tenant_id"],
         user_id=ids["user_id"],
         agent_id=ids["agent_id"],
-        execution_id="shell",
-    )
+    ) / "deliverables" / "shell"
     return {
         "exit_code": result.exit_code,
         "stdout": result.stdout,
@@ -160,12 +159,11 @@ async def _install_mode(root: Path) -> dict[str, Any]:
     runner, _ = _runner(root=root, metadata=metadata)
     ids = _ids()
     layout = _layout(root)
-    output_dir = layout.output_dir(
+    output_dir = layout.workspace_dir(
         tenant_id=ids["tenant_id"],
         user_id=ids["user_id"],
         agent_id=ids["agent_id"],
-        execution_id="install",
-    )
+    ) / "deliverables" / "install"
     output_dir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(
         REPO_ROOT / "tests/acceptance/user_skill_sandbox/fixtures/e17_demo_dep",

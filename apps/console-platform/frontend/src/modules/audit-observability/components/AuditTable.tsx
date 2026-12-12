@@ -93,6 +93,7 @@ function buildTraceColumn(
     width: 'auto',
     ellipsis: true,
     render: (traceId: string | undefined, record: AuditListItem) => {
+      if (record.auditType === 'RUN' && record.taskId && !record.traceId) return '—';
       const value = traceId || record.auditId;
       const display = traceId || `${t('audit.detail.field.auditId')} ${record.auditId}`;
       const open =
@@ -185,56 +186,8 @@ function buildTargetColumns(
       dataIndex: 'runId',
       width: 'auto',
       ellipsis: true,
-      render: (_: unknown, record: AuditListItem) => {
-        const runId = record.runId;
-        if (runId) {
-          const source = record.auditType === 'RUN' ? auditSourceLabel(t, record.action) : '';
-          return (
-            <span className="audit-target">
-              {/* 链接可收缩、来源 chip 不收缩：列窄时先省略运行短 id，chip 保持完整 */}
-              <span className="audit-target-link">
-                <EntityLink testId={`audit-link-${record.auditId}`} onClick={() => onOpenRun(runId)}>
-                  <span className="table-text" title={t('audit.target.run', { id: shortId(runId) })}>
-                    {t('audit.target.runPrefix')}{' '}
-                    <span className="audit-object-id">{shortId(runId)}</span>
-                  </span>
-                </EntityLink>
-              </span>
-              {source ? (
-                <span
-                  style={{
-                    flex: 'none',
-                    padding: '0 5px',
-                    border: '1px solid var(--semi-color-border)',
-                    borderRadius: 4,
-                    color: 'var(--semi-color-text-2)',
-                    fontSize: 11,
-                    lineHeight: '16px'
-                  }}
-                >
-                  {source}
-                </span>
-              ) : null}
-            </span>
-          );
-        }
-        const taskId = record.taskId;
-        if (taskId) {
-          return (
-            <EntityLink testId={`audit-link-${record.auditId}`} onClick={() => onOpenTask(taskId)}>
-              <TableText>{t('audit.target.task', { id: shortId(taskId) })}</TableText>
-            </EntityLink>
-          );
-        }
-        if (record.auditType === 'CONFIG') {
-          return (
-            <EntityLink testId={`audit-link-${record.auditId}`} onClick={() => onOpenDetail(record)}>
-              <TableText>{auditTargetLabel(t, record.target)}</TableText>
-            </EntityLink>
-          );
-        }
-        return '-';
-      }
+      render: (_: unknown, record: AuditListItem) =>
+        renderAuditTarget(t, record, onOpenDetail, onOpenRun, onOpenTask)
     },
     {
       title: t('audit.columns.action'),
@@ -246,8 +199,75 @@ function buildTargetColumns(
   ];
 }
 
+function AuditSourceTag({ label }: { label: string }) {
+  if (!label) return null;
+  return (
+    <span style={{
+      flex: 'none', padding: '0 5px', border: '1px solid var(--semi-color-border)',
+      borderRadius: 4, color: 'var(--semi-color-text-2)', fontSize: 11, lineHeight: '16px'
+    }}>
+      {label}
+    </span>
+  );
+}
+
+function renderAuditTarget(
+  t: TFunction,
+  record: AuditListItem,
+  onOpenDetail: (item: AuditListItem) => void,
+  onOpenRun: (runId: string) => void,
+  onOpenTask: (taskId: string) => void
+) {
+  const runId = record.runId;
+  if (runId) return renderRunTarget(t, record, runId, onOpenRun);
+  const taskId = record.taskId;
+  if (taskId) {
+    return (
+      <span className="audit-target">
+        <span className="audit-target-link">
+          <EntityLink testId={`audit-link-${record.auditId}`} onClick={() => onOpenTask(taskId)}>
+            <TableText>{t('audit.target.task', { id: shortId(taskId) })}</TableText>
+          </EntityLink>
+        </span>
+        {record.auditType === 'RUN' && <CopyButton value={taskId} />}
+        <AuditSourceTag label={t('audit.source.BACKGROUND_TASK')} />
+      </span>
+    );
+  }
+  if (record.auditType === 'CONFIG') {
+    return (
+      <EntityLink testId={`audit-link-${record.auditId}`} onClick={() => onOpenDetail(record)}>
+        <TableText>{auditTargetLabel(t, record.target)}</TableText>
+      </EntityLink>
+    );
+  }
+  return '-';
+}
+
+function renderRunTarget(
+  t: TFunction, record: AuditListItem, runId: string, onOpenRun: (runId: string) => void
+) {
+  const source = record.auditType === 'RUN' ? auditSourceLabel(t, record.action) : '';
+  return (
+    <span className="audit-target">
+      {/* 链接可收缩、来源标签不收缩，窄列优先省略短 ID。 */}
+      <span className="audit-target-link">
+        <EntityLink testId={`audit-link-${record.auditId}`} onClick={() => onOpenRun(runId)}>
+          <span className="table-text" title={t('audit.target.run', { id: shortId(runId) })}>
+            {t('audit.target.runPrefix')}{' '}
+            <span className="audit-object-id">{shortId(runId)}</span>
+          </span>
+        </EntityLink>
+      </span>
+      <AuditSourceTag label={source} />
+    </span>
+  );
+}
+
 function renderAuditAction(t: TFunction, record: AuditListItem, onOpenEgress: (item: AuditListItem) => void) {
-  const action = record.auditType === 'RUN' && record.summary ? record.summary : auditActionLabel(t, record);
+  const action = record.auditType === 'RUN'
+    ? record.summary || (record.taskId ? t('audit.action.backgroundTaskRun') : auditActionLabel(t, record))
+    : auditActionLabel(t, record);
   if (!record.egressCount) return <TableText>{action}</TableText>;
   const testId = `audit-egress-${record.auditId}`;
   if (record.auditType !== 'RUN') {

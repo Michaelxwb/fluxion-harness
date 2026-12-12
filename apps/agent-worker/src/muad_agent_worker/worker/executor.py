@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import mimetypes
 from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -31,7 +30,7 @@ from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import load_review_archive, review_target
 from muad_artifact_store import SkillArtifactCacheError
 from muad_common import SharedSettings, process_settings
-from muad_contracts import TriggerType, WaitKind
+from muad_contracts import ArtifactPurpose, TriggerType, WaitKind
 from muad_contracts.egress_identity import egress_operation_key
 from muad_contracts.skill_invocation import validate_skill_argv
 from muad_contracts.skill_results import FrozenReviewDraft, SkillResultProfile, frozen_skill_result_contract
@@ -56,7 +55,7 @@ from ..application.batch_fanout import (
     FanoutSummary,
 )
 from ..infrastructure.models.task import TaskExecution
-from ..infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
+from ..infrastructure.task_artifact_client import TaskArtifactClient
 from ..metrics import (
     SANDBOX_OUTPUT_LIMIT_METRIC,
     SANDBOX_TIMEOUT_METRIC,
@@ -65,6 +64,7 @@ from ..metrics import (
     record_outcome,
 )
 from .egress_execution import execute_task_skill_with_egress
+from .skill_outputs import register_skill_outputs
 
 logger = get_logger("muad_agent_worker.worker.executor")
 
@@ -335,7 +335,7 @@ class SkillTaskExecutor:
         self._workspace_store = workspace_store
         #: 技能执行前的 argv 送审（TASK-012）；None 表示不审（旧行为）。
         self._command_adjudicator = command_adjudicator
-        #: 用户可见产物登记端口：SKILL_OUTPUT_DIR 是唯一交付目录（统一 Artifact 的 Worker 半边）。
+        #: SKILL_OUTPUT_DIR 产物由 Runtime 登记为用户文件或内部工具结果。
         self._artifacts = artifacts
 
     async def execute(self, task: TaskExecution) -> dict[str, Any]:
@@ -386,6 +386,7 @@ class SkillTaskExecutor:
             ready_dir=ready_dir, input=frozen_skill_input(task), argv=frozen_argv(task),
             timeout_sec=self._execution_timeout(task), source=source, workspace_dir=workspace,
             execution_id=str(task.id), env=task_env(task),
+            task_attempt=task.attempt,
             platform_context=task_platform_context(task, skill, settings=self._settings),
         )
 
@@ -471,40 +472,11 @@ class SkillTaskExecutor:
     async def _register_outputs(
         self, task: TaskExecution, result: SkillExecutionResult
     ) -> None:
-        """把 SKILL_OUTPUT_DIR 的文件登记为 Task-owned OUTPUT；失败只降级、不回滚执行。"""
-        if self._artifacts is None or not result.outputs:
-            return
-        if result.status is not SkillExecutionStatus.SUCCEEDED:
-            return
-        for output in result.outputs:
-            if not output.path.is_file():
-                logger.warning(
-                    "task_output_missing",
-                    extra={"task_id": str(task.id), "relative_path": output.relative_path},
-                )
-                continue
-            try:
-                await self._artifacts.write_from_workspace(
-                    tenant_id=task.tenant_id,
-                    task_execution_id=task.id,
-                    relative_path=output.relative_path,
-                    media_type=mimetypes.guess_type(output.relative_path)[0]
-                    or "application/octet-stream",
-                    size=output.size,
-                    checksum=output.checksum,
-                    attempt=task.attempt,
-                    lease_epoch=task.lease_epoch,
-                    base_version=0,
-                )
-            except (OSError, TaskArtifactError) as exc:
-                logger.warning(
-                    "task_output_registration_failed",
-                    extra={
-                        "task_id": str(task.id),
-                        "relative_path": output.relative_path,
-                        "error_code": getattr(exc, "code", type(exc).__name__),
-                    },
-                )
+        """Agentic 的异步操作子任务只登记内部源文件。"""
+        purpose: ArtifactPurpose = (
+            "TOOL_RESULT" if task.parent_id is not None and task.source_operation_id is not None else "OUTPUT"
+        )
+        await register_skill_outputs(self._artifacts, task, result, purpose=purpose)
 
     async def _acquire_workspace(
         self, task: TaskExecution, identity: FrozenWorkspace

@@ -27,10 +27,13 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Final
+from zoneinfo import ZoneInfo
 
+from muad_agent_core.calendar import CalendarUnavailable, WorkdayCalendar
 from muad_contracts import (
     AgentTurnPayload,
     ConcurrencyPolicy,
@@ -71,7 +74,6 @@ from ..infrastructure.models.task import (
 )
 from ..metrics import SCHEDULE_FIRE_DUPLICATE_METRIC, increment
 from .recurrence import OccurrencePlan, PlanAction, execution_key, to_utc
-from .templates import render_argv, render_input_template
 
 logger = get_logger(__name__)
 
@@ -103,6 +105,17 @@ class FireOutcome:
     admission_error_code: str | None = None
 
 
+def occurrence_workday(
+    plan: OccurrencePlan, revision: TaskScheduleRevision, workday_calendar: str
+) -> bool | None:
+    """本次 occurrence 的本地日期是否工作日；日历不可用返回 None（调用方 fail-closed）。"""
+    local_date = _scheduled_at(plan).astimezone(ZoneInfo(revision.timezone)).date()
+    try:
+        return WorkdayCalendar(workday_calendar).is_workday(local_date)
+    except CalendarUnavailable:
+        return None
+
+
 async def write_fire(
     session: AsyncSession,
     *,
@@ -114,6 +127,7 @@ async def write_fire(
     admission: AdmissionOutcome | None = None,
     quota: ScheduleQuota,
     task_defaults: TaskSettings,
+    workday_calendar: str = "CN",
     deadline_at: datetime | None = None,
 ) -> FireOutcome:
     """在一个事务里写入本次 occurrence 的全部事实；调用方负责提交/回滚。
@@ -121,6 +135,28 @@ async def write_fire(
     `admission` 只在 `plan.action is FIRE` 时给出，且必须来自锁外的一次性解析。
     """
     await _append_dst_events(session, schedule, plan, now)
+    if policy.workday_only and plan.action is PlanAction.FIRE:
+        local_date = _scheduled_at(plan).astimezone(ZoneInfo(revision.timezone)).date()
+        workday = occurrence_workday(plan, revision, workday_calendar)
+        if workday is None:
+            logger.warning(
+                "schedule_calendar_unavailable",
+                extra={"schedule_id": str(schedule.id), "region": workday_calendar},
+            )
+        if not workday:
+            return await _write_skipped_non_workday(
+                session,
+                schedule=schedule,
+                revision=revision,
+                plan=plan,
+                now=now,
+                local_date=local_date,
+                reason=(
+                    SkipReason.NON_WORKDAY
+                    if workday is False
+                    else SkipReason.CALENDAR_UNAVAILABLE
+                ),
+            )
     if plan.action is PlanAction.MISFIRE:
         return await _write_misfire(
             session, schedule=schedule, revision=revision, plan=plan, now=now
@@ -199,6 +235,59 @@ async def _write_misfire(
         misfire=True,
         skip_reason=SkipReason.MISFIRE,
     )
+
+
+async def _write_skipped_non_workday(
+    session: AsyncSession,
+    *,
+    schedule: TaskSchedule,
+    revision: TaskScheduleRevision,
+    plan: OccurrencePlan,
+    now: datetime,
+    local_date: date,
+    reason: SkipReason,
+) -> FireOutcome:
+    fire = await _insert_fire(
+        session,
+        schedule=schedule,
+        revision_id=revision.id,
+        plan=plan,
+        status=FireStatus.SKIPPED,
+        now=now,
+        skip_reason=reason,
+    )
+    if fire is None:
+        _advance_conflict(schedule, plan=plan, revision=revision, now=now)
+        return FireOutcome(action=plan.action, status=FireStatus.SKIPPED, skip_reason=reason)
+    await _append_fire_event(
+        session,
+        schedule=schedule,
+        fire_id=fire.id,
+        event_type=TaskEventType.SKIPPED,
+        payload={
+            "skip_reason": str(reason),
+            "scheduled_at": _iso(plan.scheduled_at),
+            "local_date": local_date.isoformat(),
+        },
+        now=now,
+    )
+    _advance(
+        schedule,
+        plan=plan,
+        now=now,
+        last_fire_at=None,
+        end_reason=_end_reason(plan, revision),
+    )
+    logger.info(
+        "schedule_fire_skipped_workday",
+        extra={
+            "tenant_id": schedule.tenant_id,
+            "schedule_id": str(schedule.id),
+            "local_date": local_date.isoformat(),
+            "skip_reason": str(reason),
+        },
+    )
+    return FireOutcome(action=plan.action, status=FireStatus.SKIPPED, fire_id=fire.id, skip_reason=reason)
 
 
 async def _write_due(
@@ -677,7 +766,7 @@ def _execution_values(
         "skill_artifact_id": skill["artifact_id"],
         "skill_execution_mode": skill["execution_mode"],
         "status": str(TaskStatus.QUEUED),
-        "input_json": _fire_input(revision, scheduled_at),
+        "input_json": _fire_input(revision, scheduled_at, rendered=admission.snapshot),
         **snapshot,
         "idempotency_key": execution_key(schedule.id, scheduled_at),
         "priority": INITIAL_PRIORITY,
@@ -688,12 +777,13 @@ def _execution_values(
     }
 
 
-def _fire_input(revision: TaskScheduleRevision, scheduled_at: datetime) -> dict[str, Any]:
-    """本次执行的冻结输入：payload 的本次渲染 + 派生 mode + 上下文。
-
-    配置本身（payload）在 Revision 里不可变，准入时已校验过模板语法；这里渲染的是**本次
-    时刻**的动态变量（`{{fire_date}}` 等），不是配置来源。TASK-016/017 直接消费该形状。
-    """
+def _fire_input(
+    revision: TaskScheduleRevision,
+    scheduled_at: datetime,
+    *,
+    rendered: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """本次执行的冻结输入：只读准入快照，事务内不再渲染任何模板。"""
     payload = parse_schedule_payload(revision.payload_json)
     context = dict(revision.context_json or {})
     base: dict[str, Any] = {
@@ -705,17 +795,30 @@ def _fire_input(revision: TaskScheduleRevision, scheduled_at: datetime) -> dict[
     if isinstance(payload, ReminderPayload):
         return {**base, "text": payload.text}
     if isinstance(payload, SkillPlanPayload):
+        plan_input = rendered.get("input") if rendered is not None else None
+        plan_argv = rendered.get("argv") if rendered is not None else None
+        if not isinstance(plan_input, Mapping) or not isinstance(plan_argv, list | tuple):
+            raise ValueError("admission snapshot missing rendered skill input")
         return {
             **base,
             "skill_id": str(payload.skill_id),
-            "input": render_input_template(payload.input, scheduled_at, revision.timezone),
-            "argv": render_argv(payload.argv, scheduled_at, revision.timezone),
+            "input": dict(plan_input),
+            "argv": list(plan_argv),
             "window": payload.window.model_dump(mode="json"),
         }
     assert isinstance(payload, AgentTurnPayload)
+    frozen_context = rendered.get("context") if rendered is not None else None
+    rendered_prompt = (
+        frozen_context.get("prompt") if isinstance(frozen_context, Mapping) else None
+    )
+    if not isinstance(rendered_prompt, str) or not rendered_prompt:
+        raise ValueError("admission snapshot missing rendered prompt")
+    frozen_window = rendered.get("window") if rendered is not None else None
+    if isinstance(frozen_window, Mapping):
+        context.setdefault("window", dict(frozen_window))
     return {
         **base,
-        "prompt": payload.prompt,
+        "prompt": rendered_prompt,
         "model_ref": payload.model_ref,
         "tools_allow": list(payload.tools_allow),
         "budget_ref": payload.budget_ref,

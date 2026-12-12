@@ -175,8 +175,10 @@ _PAYLOAD: Mapping[str, Any] = {
         "prompt": {
             **_STRING,
             "description": (
-                "AGENT_TURN only: the complete business prompt. Nobody can answer questions "
-                "during a scheduled run; state the expected deliverable."
+                "AGENT_TURN only: the complete, self-contained business prompt. Carry every "
+                "constraint the user stated in this conversation (columns, filters, file name, "
+                "working-day rules); nobody can answer questions during a scheduled run, so "
+                "state the expected deliverable."
             ),
         },
         "model_ref": {**_STRING, "description": "AGENT_TURN only: optional model reference."},
@@ -235,6 +237,14 @@ _DRAFT_ARGS: Mapping[str, Any] = {
         "description": "IANA time zone confirmed by the user, e.g. Asia/Shanghai. Never guess.",
     },
     "recurrence": _RECURRENCE,
+    "workday_only": {
+        "type": "boolean",
+        "description": (
+            "Set true only when the user asks for weekdays/workdays. Non-workdays are skipped "
+            "by the platform calendar (weekends and public holidays). On update, omit this field "
+            "to keep the current schedule policy."
+        ),
+    },
     "name": _STRING,
     "context": {
         "type": "object",
@@ -916,7 +926,7 @@ class BackgroundTaskToolSet:
     async def _draft_schedule_update(
         self, arguments: Mapping[str, Any], *, call_id: str
     ) -> dict[str, Any]:
-        target = await self._resolve_schedule(arguments)
+        target = await self._resolve_schedule(arguments, include_detail=True)
         _editable_target(target)
         return await self._draft(arguments, kind=DraftKind.UPDATE, target=target)
 
@@ -1174,6 +1184,17 @@ class BackgroundTaskToolSet:
             "session_target": str(plan.session_target),
             "delivery": plan.delivery.model_dump(mode="json", exclude_none=True),
         }
+        if kind is DraftKind.UPDATE:
+            if target is None:
+                raise TaskToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, "update needs a target")
+            policy = dict(target.get("policy") or {})
+            workday_only = arguments.get("workday_only")
+            if workday_only is not None:
+                policy["workday_only"] = bool(workday_only)
+            body["policy"] = policy
+        else:
+            workday_only = arguments.get("workday_only")
+            body["policy"] = {"workday_only": bool(workday_only) if workday_only is not None else False}
         name = arguments.get("name")
         if isinstance(name, str) and name.strip():
             body["name"] = name.strip()
@@ -1365,7 +1386,9 @@ class BackgroundTaskToolSet:
 
     # ------------------------------------------------------------ Lifecycle
 
-    async def _resolve_schedule(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    async def _resolve_schedule(
+        self, arguments: Mapping[str, Any], *, include_detail: bool = False
+    ) -> dict[str, Any]:
         """`schedule_id` 精确定位；否则按名字/目标匹配，多条一律回候选（不猜）。"""
         if isinstance(arguments.get("schedule_id"), str) and arguments["schedule_id"].strip():
             return await self._client.get_schedule(
@@ -1380,9 +1403,11 @@ class BackgroundTaskToolSet:
                 ErrorCode.COMMON_VALIDATION_ERROR.value,
                 "provide schedule_id, or query with the schedule's name/target",
             )
-        return await self._match_schedule(query.strip())
+        return await self._match_schedule(query.strip(), include_detail=include_detail)
 
-    async def _match_schedule(self, query: str) -> dict[str, Any]:
+    async def _match_schedule(
+        self, query: str, *, include_detail: bool = False
+    ) -> dict[str, Any]:
         data = await self._client.list_schedules(
             tenant_id=self._context.tenant_id,
             actor_user_id=self._context.actor_user_id,
@@ -1421,10 +1446,17 @@ class BackgroundTaskToolSet:
                     ],
                 },
             )
-        return matches[0]
+        if not include_detail:
+            return matches[0]
+        return await self._client.get_schedule(
+            tenant_id=self._context.tenant_id,
+            schedule_id=uuid.UUID(str(matches[0]["schedule_id"])),
+            actor_user_id=self._context.actor_user_id,
+            trace_id=self._context.trace_id,
+        )
 
     async def _get_schedule(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
-        return await self._resolve_schedule(arguments)
+        return await self._resolve_schedule(arguments, include_detail=True)
 
     async def _pause_schedule(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
         return await self._lifecycle(arguments, call_id=call_id, action="pause")

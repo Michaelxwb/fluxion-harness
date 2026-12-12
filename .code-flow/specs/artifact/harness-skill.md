@@ -45,7 +45,7 @@
 
 - [RULE-017] 只有识别到沙箱进程未启动（父进程 spawn 失败，或 bwrap 在创建/派生命令前的 fork/clone/namespace 失败；bwrap 按 stderr 前缀识别，子进程可伪造，产品接受该风险）才可以记 execution_started=False；bwrap 的其他退出、stderr 和退出码不能单独证明脚本未执行。其余启动失败保持未知并沿用既有副作用和重试约束。
 
-- [RULE-018] 登记共享工作区输出时，宿主基于可信执行归属和有效租约定位相对输出文件，经受控读取发布为独立不可变版本；只有版本提交后才产生可下载引用。
+- [RULE-018] 登记共享工作区输出时，宿主基于可信执行归属、当前尝试和有效租约定位相对输出文件，经受控读取发布为独立不可变版本；只有版本提交后才产生可下载引用。续接使用同一次尝试的目录和已登记版本。任务交付和交付列表只读取各产物所有者当前尝试的交付产物。
 
 ## Conventions
 
@@ -54,6 +54,7 @@
 **Skill 包、目录与发现**：
 
 - **SKILL.md 里进目录的字段必须单行且有界**：`name` / `description` / `platform_label` 会被逐字插进系统提示目录行，多行等于让上传者往受保护前缀里写段落。长度按 UTF-8 字节、边界严格大于；具体边界由 `MAX_*` 常量定义（`muad_skill_sdk.skill_package._catalog_field`，导入与加载共用）。✅ `_catalog_field(description, "description", MAX_DESCRIPTION_BYTES)`；❌ 只判非空。机检：`tests/agent_core/test_skill_package.py`。
+- **包根定位只有一处**：缓存按 ZIP 原样解包，`SKILL.md` 可能在 `<checksum>/<folder>/`；导入校验、Runtime 与 Agentic Worker 的 `load_skill` / `read_skill_resource` / 资源索引必须统一调用 `muad_skill_sdk.locate_package_root`，不得直接读 `<checksum>/SKILL.md`。✅ `locate_package_root(ready_dir)`；❌ `(ready_dir / "SKILL.md").read_text()`。机检：`tests/agent_worker/test_agentic_skill_package.py`、`tests/agent_runtime/test_skill_tools.py::test_wrapped_package_loads_from_runtime_cache`。
 - **目录是索引，不是清单**：目录项只有 key/name/description（+ `platform_label`），正文只在 `load_skill` 后进上下文。`description` 是**路由条件**（`Use when` 正例 + `Don't use for` 反例），不是功能简介；反例缺失是误触发主因。❌ 目录里出现正文/checksum/storage_key。机检：`test_prompt_builder.py`。
 - **目录有界，且丢了要说出来**：`DefaultPromptBuilder.build` 按 `MAX_CATALOG_ENTRIES` / `MAX_CATALOG_BYTES` 取前缀，**超限整条丢弃并停止**（不挑小的凑、不截半行），丢弃顺序即 `sort_order`。被丢弃的技能模型看不见 key，因此必须：① 投影点留痕（warning + 目录截断指标）；② 目录尾部补 `CATALOG_TRUNCATED_NOTE`，**只在真的丢了条目时出现**。✅ `bounded_catalog(skills) -> (kept, dropped)`；❌ 无上限或静默丢弃。
 - **被预算挡在目录外的技能要有第二条发现路径**：`search_skills(query)` 在本次 Run 的全部生效技能上按 key/name/description 做空白切词 **AND** 子串匹配，返回与目录同一行格式的条目，结果用**同一个 `bounded_catalog`** 收口；不查库、不加端点。**省略/空 `query` 时列出同一预算内的全部技能**（用户问「我有哪些技能」时没有关键词可给）；参数非法时**返回** `COMMON_VALIDATION_ERROR` 错误体（可纠正），不得抛异常把 Run 判成确定性失败。✅ 命中数 + 条目 + 截断时才带 `truncated`/`hint`，`externalizable_result=False`；❌ 返回自由格式文本、结果无上限、用 OR 匹配、拒绝空查询。机检：`tests/agent_runtime/test_skill_tools.py`。
@@ -65,6 +66,8 @@
 
 - **非 Skill 产物必须用 `skills/` 之外的前缀**：孤儿清理只扫 `skills/**`；审计导出用 `exports/{tenant_id}/{export_id}/...`，Runtime Tool 大结果用 `tools/{tenant_id}/{run_id}/{artifact_id}/result.bin`。新产物类型必须显式声明前缀，❌ 复用 `skills/`（会被 `cleanup_orphan_files` 回收）。
 - **不可变写入只有一份实现**：`muad_artifact_store.publish_if_absent`（临时文件 + `os.link`：目标已存在即失败，原子判定交给内核）。`NfsArtifactStore.write`、Runtime `write_immutable`、网关入站附件落盘都走它；DB 失败即删文件不留孤儿。❌ 任何地方再抄一份「临时文件 + `os.replace`」（两个写者都能"成功"）。机检：`tests/test_artifact_store_immutable.py`、`tests/agent_runtime/test_artifact_round_budget.py`、`tests/gateway/test_inbound_attachment_store.py`。
+- **定时 AGENT_TURN 与交互式执行共用产物读写与交付事实**：Skill 产物登记为 Task-owned `TOOL_RESULT` 并把 `artifact_id` 回投给模型（可读、不默认投递）；模型在 workspace 生成的交付物写入 `$SKILL_OUTPUT_DIR`，由宿主登记为 `OUTPUT`；成功终态统一由 `task_message_outbox` 投递所有 `OUTPUT`，不新增中途交付通道。workspace 路径只接受受信执行归属下的相对路径，禁止宿主路径和跨租户读取。机检：`tests/agent_worker/test_agentic_artifact_parity.py`。
+- **任务 workspace 交付与 Skill 输出使用独立根，各自按 execution 和 attempt 定位**。workspace shell 的 `SKILL_OUTPUT_DIR` 指向交付目录，Agentic 的同步与异步 Skill 源文件登记为 `TOOL_RESULT`。Runtime 从可信根以 `origin` 区分来源，并按当前尝试维护不可变版本。✅ 续接共享当前尝试的交付目录，只展示和投递文件所有者当前尝试的 `OUTPUT`。❌ 重试扫描上一尝试的目录，或把异步 Skill 的中间文件计入交付。
 - **singleflight 的作用域是「每进程」**：`SkillArtifactCache` 的锁是进程内 `asyncio.Lock` + 内存索引，对跨 Pod 并发首次加载没有互斥力；跨进程正确性依赖 `os.replace` 幂等与 DB CAS。✅ 依靠 READY 标记与 checksum 判等；❌ 假设内存索引跨副本去重。
   - **唯一未收敛处**：`SkillArtifactCache._prepare` 是目录级的「检查再替换」——共享同一 `SKILL_CACHE_ROOT` 时后到者会删掉别人正在读的目录。键是内容寻址（不会发错字节），但跨进程不安全；收敛方向要先定「cache root 是否允许跨进程共享」：允许就改成「存在即用、不存在才发布」。
 - **`NfsArtifactStore.resolve` 必须做越界防护**：解析路径必须落在 `root` 内且不等于 `root`，否则 `ValueError("invalid storage_key")`。✅ 一律经 `resolve()`；❌ `root / storage_key` 直接拼（`../` 可越界）。
@@ -138,3 +141,5 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-014#DELTA-001","op":"add","rule":"RULE-017","payload_sha256":"b60078756c574e58d11b3d0b8176ddbe196b7f8620eb9710662e810c6ddfece8","at":"2026-12-09T15:44:42.148Z"}
 
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-018#DELTA-001","op":"add","rule":"RULE-018","payload_sha256":"c57f366cd772ac54799493ca481d07acfb4af0217340ff0191f5ba7b142725c4","at":"2026-12-09T15:44:42.149Z"}
+
+- {"source":"2026-12-11/schedule-prompt-constraint-regression/schedule-prompt-constraint-regression.md#TASK-027#DELTA-001","op":"update","rule":"RULE-018","payload_sha256":"5ae652add9f52c4e8ea0b233827d1ccf33ff7bca8d3b2426a5edb0e04024c0f6","at":"2026-12-11T10:00:45.020Z"}

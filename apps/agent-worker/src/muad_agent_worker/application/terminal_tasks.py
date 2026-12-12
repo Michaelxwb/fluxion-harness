@@ -15,7 +15,6 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from muad_contracts import (
     MAX_TOOL_ERROR_MESSAGE_CHARS,
     CompletionMode,
-    DeliveryIntent,
     RunToolOperationOwner,
     TaskStatus,
     TaskToolOperationOwner,
@@ -47,11 +46,7 @@ from ..metrics import (
     record_outcome,
 )
 from .task_events import EntityType, TaskEventType, append_event
-from .task_message_outbox import (
-    _identity_push_routes,
-    _revision_push_route,
-    enqueue_task_message_outbox,
-)
+from .task_message_outbox import enqueue_task_message_outbox, scheduled_push_route_id
 
 logger = get_logger(__name__)
 
@@ -61,7 +56,6 @@ NON_TERMINAL = (
     TaskStatus.WAITING_EXTERNAL.value,
     TaskStatus.WAITING_HUMAN.value,
 )
-DELIVERY_INTENT_PUSH = str(DeliveryIntent.PUSH)
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 RESULT_STATUS_KEY = "result_status"
 RESULT_TEXT_KEY = "text"
@@ -424,56 +418,44 @@ async def _enqueue_result(
 
 
 async def _enqueue_push_delivery(session: AsyncSession, task: TaskExecution) -> None:
-    """按来源 Revision 的 `delivery_intent` 建投递意图（§3.2.11）：PUSH 才建行，NONE 靠任务中心 pull。
-
-    终态事件先落库，再在这里建独立投递记录（`DELIVERY/ENQUEUED`）——发送是投递循环的事，
-    业务终态不等待、也不依赖投递结果。投递目标与有附件结果共用同一套身份扇出：
-    用户当前绑定的每个有效机器人都建一条投递意图，不能退回单一冻结路由。
-    """
+    """定时文本结果只使用冻结 Revision 明确授权的 PUSH 路由。"""
     if task.parent_id is not None or task.schedule_revision_id is None:
-        # JOIN/BATCH 子任务不直接向用户投递；父任务终态聚合子产物（design §5.7）。
         return
-    pushes = await _identity_push_routes(session, task)
-    if not pushes:
-        fallback = await _revision_push_route(session, task)
-        if fallback is None:
-            return
-        pushes = [fallback]
-    for push in pushes:
-        if push.route_id is None:
-            continue
-        delivery_id = uuid4()
-        inserted = (
-            await session.execute(
-                pg_insert(TaskDelivery)
-                .values(
-                    id=delivery_id,
-                    tenant_id=task.tenant_id,
-                    execution_id=task.id,
-                    delivery_route_id=push.route_id,
-                    delivery_kind=str(DeliveryKind.PUSH),
-                    delivery_key=execution_delivery_key(task.id),
-                    status=str(DeliveryState.PENDING),
-                    attempt_count=0,
-                )
-                .on_conflict_do_nothing(
-                    index_elements=[
-                        TaskDelivery.tenant_id,
-                        TaskDelivery.delivery_key,
-                        TaskDelivery.delivery_route_id,
-                    ],
-                    index_where=TaskDelivery.is_deleted == false(),
-                )
-                .returning(TaskDelivery.id)
+    route_id = await scheduled_push_route_id(session, task)
+    if route_id is None:
+        return
+    delivery_id = uuid4()
+    inserted = (
+        await session.execute(
+            pg_insert(TaskDelivery)
+            .values(
+                id=delivery_id,
+                tenant_id=task.tenant_id,
+                execution_id=task.id,
+                delivery_route_id=route_id,
+                delivery_kind=str(DeliveryKind.PUSH),
+                delivery_key=execution_delivery_key(task.id),
+                status=str(DeliveryState.PENDING),
+                attempt_count=0,
             )
-        ).scalar_one_or_none()
-        if inserted is None:
-            continue
-        await append_event(
-            session,
-            tenant_id=task.tenant_id,
-            entity_type=EntityType.DELIVERY,
-            entity_id=inserted,
-            event_type=TaskEventType.ENQUEUED,
-            payload={"kind": str(DeliveryKind.PUSH), "execution_id": str(task.id)},
+            .on_conflict_do_nothing(
+                index_elements=[
+                    TaskDelivery.tenant_id,
+                    TaskDelivery.delivery_key,
+                    TaskDelivery.delivery_route_id,
+                ],
+                index_where=TaskDelivery.is_deleted == false(),
+            )
+            .returning(TaskDelivery.id)
         )
+    ).scalar_one_or_none()
+    if inserted is None:
+        return
+    await append_event(
+        session,
+        tenant_id=task.tenant_id,
+        entity_type=EntityType.DELIVERY,
+        entity_id=inserted,
+        event_type=TaskEventType.ENQUEUED,
+        payload={"kind": str(DeliveryKind.PUSH), "execution_id": str(task.id)},
+    )

@@ -125,7 +125,7 @@ async def test_e04_config_change_only_affects_new_runs(
     ("override", "reason"),
     [
         ({"history_budget_tokens": 0}, "历史预算必须是正整数"),
-        ({"history_budget_tokens": 131073}, "历史预算不得超过 schema 上限"),
+        ({"history_budget_tokens": 262145}, "历史预算不得超过 schema 上限"),
         ({"summary": {"enabled": True}}, "summary.enabled 必须同时给出 model_ref"),
         ({"tool_result": {"persist_threshold_bytes": -1}}, "外置阈值必须 ≥ 0"),
         ({"snip": {"max_groups": 5}}, "旧 snip 键必须显式拒绝"),

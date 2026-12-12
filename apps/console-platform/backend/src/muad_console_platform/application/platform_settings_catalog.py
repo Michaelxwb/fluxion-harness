@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, fields
 from typing import Any
 
+import holidays
 from muad_contracts.platform_settings import (
     HISTORY_BUDGET_RESERVE_TOKENS,
     HISTORY_BUDGET_TOKENS_MAX,
@@ -99,6 +100,10 @@ _FIELD_META: dict[str, dict[str, Any]] = {
         "effect_key": "settings.effect.agent_reply_language",
     },
     "locale.default_timezone": {"effect_key": "settings.effect.schedule_default_timezone"},
+    "locale.workday_calendar": {
+        "enum": sorted(code for code in holidays.list_supported_countries() if len(code) == 2),
+        "effect_key": "settings.effect.schedule_workday_calendar",
+    },
     "im.progress_interval_sec": {"min": 1.0, "unit_key": "settings.unit.seconds"},
     "im.inbound_batch_quiet_ms": {
         "min": 100,

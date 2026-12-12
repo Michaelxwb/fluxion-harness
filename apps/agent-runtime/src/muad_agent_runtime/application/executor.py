@@ -23,6 +23,7 @@ from muad_agent_core.agent import (
 )
 from muad_agent_core.agent.continuation import ExecutionEventPort, RunnerCheckpoint
 from muad_agent_core.agent.runner import AgentRunResult, AgentRunStatus
+from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.context.plan import MessageOrigin, RunInput
 from muad_agent_core.failures import SKILL_NOT_EFFECTIVE, skill_not_effective_message
 from muad_agent_core.hooks import HookPipeline
@@ -46,6 +47,7 @@ from muad_agent_core.model import (
 from muad_agent_core.prompt import PromptSkill, bounded_catalog, prompt_skill
 from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore, workspace_layout_from_settings
 from muad_agent_core.skill import DraftShellRunner
+from muad_agent_core.time_tools import TimeToolSet, resolve_zone
 from muad_agent_core.tools import (
     DEFAULT_PARALLEL_LIMIT,
     ArtifactRef,
@@ -54,6 +56,7 @@ from muad_agent_core.tools import (
     ExecutionOutcome,
     PreparedCall,
     ToolCall,
+    ToolCapability,
     ToolCompleted,
     ToolDefinition,
     ToolNotFoundError,
@@ -205,6 +208,7 @@ from .model_capacity_service import ModelCapacityService
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
 from .skill_tools import (
+    SESSION_MANAGER_LIST_COMMAND,
     DraftShellContext,
     TaskSubmissionProtocol,
     WorkspaceShellContext,
@@ -219,7 +223,6 @@ from .task_tools import (
     REJECT_SCHEDULE_DRAFT_TOOL,
     BackgroundTaskToolSet,
 )
-from .time_tools import TimeToolSet, resolve_zone
 from .workspace_shell import build_workspace_shell_runner, build_workspace_store
 
 logger = get_logger(__name__)
@@ -335,6 +338,7 @@ class ExecutionDefaults:
     #: None = 旧 policy_json 没有该叶；调用方不追加语言段，收尾回落默认语言。
     locale: str | None = None
     timezone: str = field(default_factory=lambda: LocaleSettings().default_timezone)
+    workday_calendar: str = field(default_factory=lambda: LocaleSettings().workday_calendar)
     task_execution_timeout_sec: int = field(default_factory=lambda: TaskSettings().execution_timeout_sec)
     egress_enabled: bool = False
 
@@ -938,6 +942,7 @@ class AgentRunnerExecutor:
             active_skills=self._request.active_skills,
             policy=agent_policy_for(self._request),
             reply_locale=execution_defaults_for(self._request).locale,
+            reply_timezone=execution_defaults_for(self._request).timezone,
             temperature=_float_param(params, "temperature"),
             max_tokens=_int_param(params, "max_tokens"),
             params=params,
@@ -2546,7 +2551,10 @@ def _register_other_tools(
             fallback_timezone=execution_defaults_for(request).timezone,
             resolve_client=request.resolve_client,
         ).register(registry)
-    TimeToolSet(zone=resolve_zone(execution_defaults_for(request).timezone)).register(registry)
+    TimeToolSet(
+        zone=resolve_zone(execution_defaults_for(request).timezone),
+        workday_calendar=WorkdayCalendar(execution_defaults_for(request).workday_calendar),
+    ).register(registry)
     if mcp_adapter is not None and request.mcp_servers and request.run_context is not None:
         mcp_adapter.register_catalog(
             registry=registry,
@@ -2843,6 +2851,8 @@ def _adjudication_policy(
     request: ExecutorRequest,
     registry: ToolRegistry,
     mcp_adapter: McpRuntimeAdapter | None,
+    *,
+    workspace_sessions: bool = False,
 ) -> ToolPolicy:
     """按配置的后端枚举**单一装配**审核后端（so / builtin / mcp 互斥，只装一种）。
 
@@ -2850,7 +2860,7 @@ def _adjudication_policy(
     时不再解析 MCP；缺库/未配置路径由该后端返回 unavailable，交由 `settle(on_unavailable)`
     收敛——不静默回落其它后端，从而保证"只走一种装配"。
     """
-    base = _frozen_tool_policy(request)
+    base = _frozen_tool_policy(request, workspace_sessions=workspace_sessions)
     settings = request.adjudication or AdjudicationSettings.from_env()
 
     def _make_policy(backend: AdjudicationBackend) -> AdjudicationPolicy:
@@ -2928,6 +2938,9 @@ def _agent_runner(
             locale=locale,
         )
         registry.register(question.definition())
+    workspace_sessions = bool(context and process_settings().internal_service_token) and any(
+        ToolCapability.WORKSPACE in tool.capabilities for tool in registry.list()
+    )
     return AgentRunner(
         provider=models.provider,
         registry=registry,
@@ -2935,7 +2948,9 @@ def _agent_runner(
         tool_pipeline=ToolExecutionPipeline(
             registry=registry,
             audit=recorder,
-            policy=_adjudication_policy(request, registry, mcp_adapter),
+            policy=_adjudication_policy(
+                request, registry, mcp_adapter, workspace_sessions=workspace_sessions,
+            ),
             hooks=hooks,
         ),
         context_compactor=_context_compactor(
@@ -3032,7 +3047,9 @@ async def default_executor_factory(
         raise
 
 
-def _frozen_tool_policy(request: ExecutorRequest) -> Callable[[PreparedToolCall], ToolPolicyDecision]:
+def _frozen_tool_policy(
+    request: ExecutorRequest, *, workspace_sessions: bool = False,
+) -> Callable[[PreparedToolCall], ToolPolicyDecision]:
     skills = {skill.key: skill for skill in request.skills}
 
     def authorize(call: PreparedToolCall) -> ToolPolicyDecision:
@@ -3046,6 +3063,13 @@ def _frozen_tool_policy(request: ExecutorRequest) -> Callable[[PreparedToolCall]
             key = key.strip()
             skill = skills.get(key)
             if skill is None:
+                if key == "session-manager" and workspace_sessions:
+                    return ToolPolicyDecision(
+                        False,
+                        "session-manager is a workspace CLI. To list platform sessions, call "
+                        f'execute with target="workspace" and command="{SESSION_MANAGER_LIST_COMMAND}".',
+                        ErrorCode.COMMON_VALIDATION_ERROR.value,
+                    )
                 return ToolPolicyDecision(False, skill_not_effective_message(key), SKILL_NOT_EFFECTIVE)
             if (
                 is_unified_skill

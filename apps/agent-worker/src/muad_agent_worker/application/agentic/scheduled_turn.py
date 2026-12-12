@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.context.plan import MessageOrigin, RunInput
 from muad_agent_core.model import ModelMessage, ModelRole
 from muad_agent_core.prompt import (
@@ -71,6 +72,8 @@ async def load_scheduled_turn(
     sessions: async_sessionmaker[AsyncSession],
     frozen: FrozenAgenticExecution,
     reader: SessionContextReader | None,
+    *,
+    workday_calendar: WorkdayCalendar | None = None,
 ) -> ScheduledTurn | None:
     """Load/rendered turn for a scheduled AGENT_TURN; immediate executions have none."""
     task = frozen.task
@@ -138,7 +141,10 @@ async def load_scheduled_turn(
     )
     try:
         prompt = render_time_variables(
-            frozen.goal, at=task.scheduled_at, timezone=zone.key
+            frozen.goal,
+            at=task.scheduled_at,
+            timezone=zone.key,
+            workday_calendar=workday_calendar,
         )
     except ValueError as exc:
         raise AgenticError("AGENTIC_INPUT_INVALID", str(exc), retryable=False) from exc

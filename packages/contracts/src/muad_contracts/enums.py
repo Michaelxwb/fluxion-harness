@@ -319,6 +319,10 @@ class SkipReason(StrEnum):
     QUOTA = "QUOTA"
     #: 更新时取消了尚未开始的 occurrence。
     PAUSED_BY_UPDATE = "PAUSED_BY_UPDATE"
+    #: workday_only 且本地日期不是工作日。
+    NON_WORKDAY = "NON_WORKDAY"
+    #: workday_only 但日历不可用；fail-closed，不猜。
+    CALENDAR_UNAVAILABLE = "CALENDAR_UNAVAILABLE"
 
 
 class WaitKind(StrEnum):

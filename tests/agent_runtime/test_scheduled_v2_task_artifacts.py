@@ -235,8 +235,9 @@ async def test_workspace_metadata_registration_reads_shared_output(
         / task_tenant.tenant_id
         / str(task_tenant.platform_user_id)
         / str(task_tenant.agent_id)
-        / "outputs"
+        / "deliverables"
         / str(execution_id)
+        / "attempt-0"
     )
     output.mkdir(parents=True)
     content = b"from shared pvc"
@@ -249,11 +250,11 @@ async def test_workspace_metadata_registration_reads_shared_output(
     )
     body = TaskWorkspaceArtifactWriteRequest(
         task_execution_id=execution_id,
+        origin="WORKSPACE",
         relative_path="report.md",
         media_type="text/markdown",
         size=len(content),
         checksum=_checksum(content),
-        base_version=0,
         attempt=0,
         lease_epoch=0,
     )
@@ -273,6 +274,59 @@ async def test_workspace_metadata_registration_reads_shared_output(
     assert data["checksum"] == body.checksum
 
 
+async def test_skill_origin_registration_reads_output_root(
+    task_tenant: TenantContext,
+    artifact_root: Path,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skill 来源仍从 outputs/<execution_id> 读取，不会被交付目录迁移影响。"""
+    execution_id = await _seed_execution(task_tenant)
+    workspace_root = tmp_path / "workspaces"
+    output = (
+        workspace_root
+        / task_tenant.tenant_id
+        / str(task_tenant.platform_user_id)
+        / str(task_tenant.agent_id)
+        / "outputs"
+        / str(execution_id)
+        / "attempt-0"
+    )
+    output.mkdir(parents=True)
+    content = b"skill source"
+    (output / "report.md").write_bytes(content)
+    monkeypatch.setattr(
+        app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace_root)),
+        raising=False,
+    )
+    body = TaskWorkspaceArtifactWriteRequest(
+        task_execution_id=execution_id,
+        origin="SKILL",
+        relative_path="report.md",
+        purpose="TOOL_RESULT",
+        media_type="text/markdown",
+        size=len(content),
+        checksum=_checksum(content),
+        attempt=0,
+        lease_epoch=0,
+    )
+
+    response = await client.post(
+        "/internal/artifacts/workspace",
+        json=body.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+
+    assert response.status_code == 200, response.text
+    rows = await _rows(task_tenant.tenant_id)
+    assert len(rows) == 1
+    assert rows[0].artifact_type == "TOOL_RESULT"
+    assert (artifact_root / rows[0].storage_key).read_bytes() == content
+
+
 async def test_workspace_registration_rejects_checksum_mismatch(
     task_tenant: TenantContext,
     artifact_root: Path,
@@ -287,8 +341,9 @@ async def test_workspace_registration_rejects_checksum_mismatch(
         / task_tenant.tenant_id
         / str(task_tenant.platform_user_id)
         / str(task_tenant.agent_id)
-        / "outputs"
+        / "deliverables"
         / str(execution_id)
+        / "attempt-0"
     )
     output.mkdir(parents=True)
     content = b"real bytes"
@@ -301,11 +356,11 @@ async def test_workspace_registration_rejects_checksum_mismatch(
     )
     body = TaskWorkspaceArtifactWriteRequest(
         task_execution_id=execution_id,
+        origin="WORKSPACE",
         relative_path="report.md",
         media_type="text/markdown",
         size=len(content),
         checksum=_checksum(b"other bytes"),
-        base_version=0,
         attempt=0,
         lease_epoch=0,
     )
@@ -840,3 +895,152 @@ async def _seed_run_artifact(tenant: TenantContext, root: Path) -> uuid.UUID:
         )
         await session.commit()
     return artifact_id
+
+
+@pytest.mark.parametrize("symlink_kind", ["output_root", "nested_dir", "file"])
+async def test_workspace_registration_rejects_symlink_components(
+    task_tenant: TenantContext,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    symlink_kind: str,
+) -> None:
+    """output root、中间目录或最终文件的 symlink 都必须拒绝，不能读到根外。"""
+    execution_id = await _seed_execution(task_tenant)
+    workspace_root = tmp_path / "workspaces"
+    base = (
+        workspace_root
+        / task_tenant.tenant_id
+        / str(task_tenant.platform_user_id)
+        / str(task_tenant.agent_id)
+        / "deliverables"
+    )
+    base.mkdir(parents=True)
+    output = base / str(execution_id) / "attempt-0"
+    output.parent.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    content = b"outside secret"
+    (outside / "report.md").write_bytes(content)
+
+    if symlink_kind == "output_root":
+        output.symlink_to(outside, target_is_directory=True)
+        relative = "report.md"
+    elif symlink_kind == "nested_dir":
+        output.mkdir()
+        (output / "nested").symlink_to(outside, target_is_directory=True)
+        relative = "nested/report.md"
+    else:
+        output.mkdir()
+        (output / "report.md").symlink_to(outside / "report.md")
+        relative = "report.md"
+
+    monkeypatch.setattr(
+        app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace_root)),
+        raising=False,
+    )
+    body = TaskWorkspaceArtifactWriteRequest(
+        task_execution_id=execution_id,
+        origin="WORKSPACE",
+        relative_path=relative,
+        media_type="text/markdown",
+        size=len(content),
+        checksum=_checksum(content),
+        attempt=0,
+        lease_epoch=0,
+    )
+
+    response = await client.post(
+        "/internal/artifacts/workspace",
+        json=body.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+
+    assert response.status_code == 404, response.text
+    assert await _rows(task_tenant.tenant_id) == []
+
+
+async def test_workspace_rewrite_uses_runtime_ledger_not_worker_version(
+    task_tenant: TenantContext,
+    artifact_root: Path,
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """续接后 Worker 丢失内存版本也要追加 v2；Runtime 按账本决定版本。"""
+    execution_id = await _seed_execution(task_tenant)
+    workspace_root = tmp_path / "workspaces"
+    deliver = (
+        workspace_root
+        / task_tenant.tenant_id
+        / str(task_tenant.platform_user_id)
+        / str(task_tenant.agent_id)
+        / "deliverables"
+        / str(execution_id)
+        / "attempt-0"
+    )
+    deliver.mkdir(parents=True)
+    path = deliver / "report.txt"
+    monkeypatch.setattr(
+        app.state,
+        "settings",
+        SharedSettings(workspace_root=str(workspace_root)),
+        raising=False,
+    )
+
+    versions: list[str] = []
+    for content in (b"v1", b"v2"):
+        path.write_bytes(content)
+        body = TaskWorkspaceArtifactWriteRequest(
+            task_execution_id=execution_id,
+            origin="WORKSPACE",
+            relative_path="report.txt",
+            media_type="text/plain",
+            size=len(content),
+            checksum=_checksum(content),
+            attempt=0,
+            lease_epoch=0,
+        )
+        response = await client.post(
+            "/internal/artifacts/workspace",
+            json=body.model_dump(mode="json"),
+            headers={"X-Tenant-Id": task_tenant.tenant_id},
+        )
+        assert response.status_code == 200, response.text
+        versions.append(_data(response)["version"])
+
+    assert versions == ["1", "2"]
+    replay = TaskWorkspaceArtifactWriteRequest(
+        task_execution_id=execution_id,
+        origin="WORKSPACE",
+        relative_path="report.txt",
+        media_type="text/plain",
+        size=2,
+        checksum=_checksum(b"v2"),
+        attempt=0,
+        lease_epoch=0,
+    )
+    replay_response = await client.post(
+        "/internal/artifacts/workspace",
+        json=replay.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+    assert replay_response.status_code == 200, replay_response.text
+    assert _data(replay_response)["version"] == "2"
+    async with get_session_factory()() as session, session.begin():
+        await session.execute(
+            sa.text("UPDATE task.task_execution SET attempt = 1, lease_epoch = 1 WHERE id = :id"),
+            {"id": execution_id},
+        )
+    retry = replay.model_copy(update={"attempt": 1, "lease_epoch": 1})
+    retry_response = await client.post(
+        "/internal/artifacts/workspace",
+        json=retry.model_dump(mode="json"),
+        headers={"X-Tenant-Id": task_tenant.tenant_id},
+    )
+    assert retry_response.status_code == 404, retry_response.text
+    rows = sorted(await _rows(task_tenant.tenant_id), key=lambda row: row.version)
+    assert [row.version for row in rows] == [1, 2]
+    assert (artifact_root / rows[1].storage_key).read_bytes() == b"v2"

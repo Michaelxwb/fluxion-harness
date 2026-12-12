@@ -42,7 +42,7 @@ function snapshot(revision: number) {
             applies_to: 'new_run',
             overridden_by_resources: 0,
             min: 1,
-            max: 131072,
+            max: 262144,
             unit_key: 'settings.unit.tokens'
           }
         ]

@@ -1,7 +1,7 @@
 ---
 {
   "description": "项目平台与凭据",
-  "next_rule": 4
+  "next_rule": 6
 }
 ---
 
@@ -17,7 +17,15 @@
 
 - [RULE-003] Skill 的平台会话范围只由 manifest 声明的 platforms 决定：空声明不获得任何平台会话，调用 session-manager 返回 PLATFORM_ACCESS_UNAVAILABLE；不得通过 legacy/发现接口扩大到未声明平台；list-platforms 只返回声明范围。
 
+- [RULE-004] MSSW HMAC 登录的实际请求路径由平台登录入口确定，签名路径必须在平台配置中明确提供。适配器原样采用该路径计算 HMAC，签名查询参数来自实际请求 URL。
+
+- [RULE-005] 交互式 workspace 省略 platforms 时，宿主仅允许 session-manager list-platforms 根据受信 Run 的租户和用户查询获授权平台的实际会话状态。自动发现的范围只用于本次状态查询。获取或刷新会话须使用显式授权范围，Skill 的平台访问以 manifest 声明为上界。
+
 ## Conventions
+
+- **交互式 workspace 的自动查询范围限于状态**。
+  - ✅ 省略 `platforms` 运行 `session-manager list-platforms`，只返回当前用户有权查询的平台状态。
+  - ❌ 把自动发现的平台范围交给 `get-state`、`refresh` 或空声明 Skill 使用。
 
 - MSSP/MSSW 统一使用 `mss-session` Adapter 标识，显示名为 `mss-session`；平台实例及协议头配置仍分别维护。
   - ✅ 两个平台实例选择同一个 `mss-session` Adapter，Session 按平台实例隔离。
@@ -64,3 +72,7 @@
 - {"source":"2026-11-21/agent-output-and-platform-defaults/agent-output-and-platform-defaults.md#TASK-007#DELTA-004","op":"add","rule":"RULE-002","payload_sha256":"fe6167bd3512b096e6ae6efb23f199433c59b80ccfbe081a2ce8de372e229910","at":"2026-11-21T07:54:54.594Z"}
 
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-003#DELTA-001","op":"add","rule":"RULE-003","payload_sha256":"aef219869575d5dc43cb0dc8fedb003b333ecb74ac48a8c74164929f934d3277","at":"2026-12-09T15:44:42.146Z"}
+
+- {"source":"2026-12-11/mssw-login-sign-path/mssw-login-sign-path.md#TASK-001#DELTA-001","op":"add","rule":"RULE-004","payload_sha256":"471ece59f9808d32990365a3dc35d18e67d9401b9d70657d54281849c2afb55e","at":"2026-12-11T16:49:41.322Z"}
+
+- {"source":"2026-12-12/workspace-session-discovery/workspace-session-discovery.md#TASK-001#DELTA-001","op":"add","rule":"RULE-005","payload_sha256":"f4a2f5244926665485bbbc0583d74b1797b1f22272a734abb5cab540408b8823","at":"2026-12-11T16:49:45.483Z"}

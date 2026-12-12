@@ -27,6 +27,8 @@ from typing import Protocol
 
 from muad_logging import get_logger
 
+from ..messages import agent_message
+
 MIB = 1024 * 1024
 DAY_SECONDS = 24 * 60 * 60
 WORKSPACE_MOUNT = "/workspace"
@@ -36,6 +38,11 @@ WORKSPACE_STATE_ACTIVE = "ACTIVE"
 WORKSPACE_QUOTA_WARNING_RATIO = 0.8
 
 logger = get_logger("muad_agent_core.sandbox.workspace")
+
+
+def task_attempt_directory(attempt: int) -> str:
+    """同一 Task 的续接共享目录，重新执行隔离旧文件。"""
+    return f"attempt-{attempt}"
 
 
 class WorkspaceSettings(Protocol):
@@ -174,6 +181,34 @@ class WorkspaceQuotaWarning:
     workspace: WorkspaceUsage
     user: WorkspaceUsage
     limits: WorkspaceQuotaPolicy
+
+
+def quota_warning_used_and_limit(
+    warning: WorkspaceQuotaWarning,
+) -> tuple[int, int | str]:
+    """告警命中的实际值与上限；与 Runtime 既有展示口径一致。"""
+    if warning.reason == "workspace_size":
+        return warning.workspace.size_bytes, warning.limits.workspace_bytes
+    if warning.reason == "workspace_files":
+        return warning.workspace.file_count, warning.limits.file_limit
+    if warning.reason == "user_size":
+        return warning.user.size_bytes, warning.limits.user_bytes
+    return warning.user.file_count, warning.limits.file_limit
+
+
+def quota_warning_text(
+    warning: WorkspaceQuotaWarning, locale: str | None = None
+) -> str:
+    """按 Runtime 同一词条渲染告警；Worker 不再读取不存在的字段。"""
+    used, limit = quota_warning_used_and_limit(warning)
+    return agent_message(
+        "workspace.quota_warning",
+        locale,
+        reason=agent_message(f"workspace.quota_reason.{warning.reason}", locale),
+        used=used,
+        limit=limit,
+        command=agent_message("workspace.quota_cleanup_command", locale),
+    )
 
 
 def scan_workspace_usage(
@@ -572,5 +607,6 @@ __all__ = [
     "WorkspaceUsage",
     "WorkspaceUsageStore",
     "scan_workspace_usage",
+    "task_attempt_directory",
     "workspace_layout_from_settings",
 ]

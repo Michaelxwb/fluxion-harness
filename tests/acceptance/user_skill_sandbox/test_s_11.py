@@ -42,7 +42,7 @@ def test_s11_workspace_shell_runs_command_with_system_dependencies() -> None:
     env = payload["env"]
     assert env["tabulate"]
     assert env["data"] == "/workspace/data"
-    assert env["output"] == "/workspace/outputs/shell"
+    assert env["output"] == "/workspace/deliverables/shell"
     assert env["cwd"] == "/workspace"
     assert env["session_socket"] is None
     assert payload["data_file"] == "persisted"

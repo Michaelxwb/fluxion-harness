@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
@@ -26,6 +27,7 @@ from muad_agent_core.sandbox import (
     WorkspaceShellRunner,
     WorkspaceStore,
     WorkspaceUnavailable,
+    quota_warning_text,
 )
 from muad_agent_core.skill import (
     DraftShellError,
@@ -84,7 +86,11 @@ from muad_platform_sdk.egress_attempt_audit import AttemptObserver
 from muad_platform_sdk.egress_ipc import InvocationEgressBroker, PlatformBaseURLLoader
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from muad_platform_sdk.shared_redis import MeteringUnavailable, SharedLimitExceeded
-from muad_platform_sdk.skill_access import SkillPlatformContext
+from muad_platform_sdk.skill_access import (
+    PlatformSessionReport,
+    SkillPlatformContext,
+    collect_workspace_platform_sessions,
+)
 from muad_skill_sdk.skill_package import (
     SkillPackage,
     SkillPackageError,
@@ -97,6 +103,7 @@ from muad_skill_sdk.skill_resources import (
     MAX_INLINE_SKILL_BYTES,
     MAX_RESOURCE_PAGE_LINES,
     MAX_SEARCH_HITS,
+    RESOURCE_PAGE_BYTES,
     RESOURCE_PAGE_LINES,
     ResourceNotTextError,
     line_page,
@@ -127,13 +134,17 @@ SEARCH_SKILL_RESOURCE_TOOL = "search_skill_resource"
 EXECUTE_SKILL_TOOL = "execute_skill"
 SEARCH_SKILLS_TOOL = "search_skills"
 EXECUTE_TOOL = "execute"
+SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
 LOAD_SKILL_DESCRIPTION = (
     "Load a skill manifest, its SKILL.md instructions and a bounded resource index. "
     "Use read_skill_resource or search_skill_resource for references."
 )
 READ_SKILL_RESOURCE_TOOL_DESCRIPTION = (
     "Read a text file in a skill package by key and path, page by line. "
-    "Continue with next_offset_line while truncated."
+    "Each page is also capped by bytes, so a short file with long lines still comes back "
+    "truncated. Continue with next_offset_line while truncated. "
+    "To locate a specific field or function, prefer search_skill_resource over reading the "
+    "whole file."
 )
 SEARCH_SKILL_RESOURCE_TOOL_DESCRIPTION = (
     "Literal search inside one skill package text resource; returns line hits with optional context."
@@ -470,7 +481,10 @@ class SkillToolSet:
         }
         return ToolDefinition(
             name=EXECUTE_TOOL,
-            description=self._execute_description(targets),
+            description=self._execute_description(
+                targets,
+                platform_sessions=bool(self._platform_context and self._platform_context.service_token),
+            ),
             input_schema=schema,
             effect=ToolEffect.EXTERNAL,
             write_targets=self._execute_write_targets,
@@ -480,7 +494,7 @@ class SkillToolSet:
         )
 
     @staticmethod
-    def _execute_description(targets: Mapping[str, set[str]]) -> str:
+    def _execute_description(targets: Mapping[str, set[str]], *, platform_sessions: bool) -> str:
         descriptions = {
             "skill": (
                 "Execute a skill with target=skill, skill_key, JSON input and optional literal argv. "
@@ -492,7 +506,7 @@ class SkillToolSet:
                 "another confirmation, even if you fill in optional defaults. "
                 "Invalid arguments return a fixable error before any task is created. "
                 "For instructions-only or MCP-only skills, load the skill and use its MCP tools directly. "
-                "For a Skill use session-manager get-state directly; do not run list first."
+                "A skill's scripts can use session-manager get-state for platforms in its manifest."
             ),
             "draft": (
                 "Test a draft copy with target=draft, draft_id and command. "
@@ -506,19 +520,25 @@ class SkillToolSet:
                 "command needs approval. "
                 "Workspace files are shared across this user's runs for the agent. "
                 "For a complete user artifact, write the desired format directly to a workspace file. "
-                "Keep stdout bounded and use the generated file when stdout is truncated. "
-                "Optional platforms narrow the allowed scope. To check platform sessions, use "
-                "session-manager list-platforms and report per-platform availability. "
-                "Use get-state --platform <key> for one platform; refresh only when explicitly requested."
+                "Keep stdout bounded and use the generated file when stdout is truncated."
             ),
         }
         parts = [descriptions[target] for target in targets]
+        if "workspace" in targets and platform_sessions:
+            parts.append(
+                "session-manager is a workspace CLI. For a platform session status request, call "
+                f'execute with target=workspace and command="{SESSION_MANAGER_LIST_COMMAND}". '
+                "Omit platforms to check all authorized sessions. "
+                "If the user names platforms, pass those keys. "
+                "Report each platform's status. For a state file or an explicit refresh, pass platforms and "
+                "run session-manager get-state --platform <key> or session-manager refresh --platform <key>."
+            )
         if "draft" in targets and "workspace" in targets:
             parts.append("Test draft code with target=draft. Do not write under skill-drafts/ in workspace.")
         parts.append(
             "Tool output may report a failure even when the command exits successfully. "
-            "When an output reports an error or permission denial, tell the user what failed "
-            "and the next step; do not repeat the same call."
+            "Use a corrected invocation supplied by a tool error when it serves the user's request. "
+            "Explain unresolved failures to the user and avoid repeating the failed call unchanged."
         )
         parts.append("Platform access is fail-closed. Do not output credentials.")
         return " ".join(parts)
@@ -572,6 +592,7 @@ class SkillToolSet:
                 target,
                 offset_line=offset_line,
                 limit_lines=limit_lines,
+                byte_limit=RESOURCE_PAGE_BYTES,
             )
         except ResourceNotTextError as exc:
             raise SkillToolError(
@@ -714,6 +735,7 @@ class SkillToolSet:
                     ErrorCode.COMMON_VALIDATION_ERROR.value, "cwd must be a non-empty string"
                 )
             timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
+            platform = self._workspace_session_context()
             result = await runner.run(
                 WorkspaceShellRequest(
                     tenant_id=context.tenant_id,
@@ -724,7 +746,11 @@ class SkillToolSet:
                     cwd=cwd.strip(),
                     timeout_sec=timeout_sec,
                     run_id=context.run_id,
-                    platform_context=self._workspace_session_context(),
+                    platform_context=platform,
+                    workspace_sessions=(
+                        partial(self._list_workspace_sessions, platform, call.call_id)
+                        if platform is not None and platform.service_token else None
+                    ),
                     quota_exempt=context.quota_exempt,
                 )
             )
@@ -744,6 +770,22 @@ class SkillToolSet:
         if self._platform_context is None:
             return None
         return self._platform_context
+
+    async def _list_workspace_sessions(
+        self, platform: SkillPlatformContext, call_id: str,
+    ) -> PlatformSessionReport:
+        host = self._egress
+        try:
+            if host is not None:
+                invocation = await host.host_invocation(
+                    operation_key=egress_operation_key("TOOL_CALL", call_id), skill_key="workspace_shell",
+                )
+                platform = replace(
+                    platform, transport_factory=lambda verify: host.transport(invocation, verify=verify),
+                )
+            return await collect_workspace_platform_sessions(platform)
+        except MeteringUnavailable as exc:
+            raise PlatformAuthError("EGRESS_METERING_UNAVAILABLE") from exc
 
     async def _workspace_shell_with_platforms(
         self, arguments: Mapping[str, Any], *, call_id: str
@@ -1648,17 +1690,7 @@ def _workspace_result(result: Any, locale: str) -> ToolResult:
         payload["platform_sessions"] = platform_sessions
     warning = getattr(result, "quota_warning", None)
     if isinstance(warning, WorkspaceQuotaWarning):
-        used, limit = _quota_values(
-            warning.reason,
-            size_bytes=warning.workspace.size_bytes,
-            file_count=warning.workspace.file_count,
-            user_size_bytes=warning.user.size_bytes,
-            user_file_count=warning.user.file_count,
-            limits=warning.limits,
-        )
-        payload["quota_warning"] = _quota_text(
-            "workspace.quota_warning", warning.reason, used, limit, locale
-        )
+        payload["quota_warning"] = quota_warning_text(warning, locale)
     return ToolResult(
         content=json.dumps(payload, ensure_ascii=False),
         outcome=shell_outcome(

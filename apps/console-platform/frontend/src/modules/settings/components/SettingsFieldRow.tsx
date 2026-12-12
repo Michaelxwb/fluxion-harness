@@ -31,6 +31,16 @@ export interface SettingsFieldRowProps {
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
+function calendarOptionLabel(path: string, option: string, language: string): string {
+  if (path !== 'locale.workday_calendar') return option;
+  try {
+    const name = new Intl.DisplayNames([language], { type: 'region' }).of(option);
+    return name ? `${name} (${option})` : option;
+  } catch {
+    return option;
+  }
+}
+
 function formatValue(value: unknown, t: Translate): string {
   if (value === null || value === undefined) {
     return t('settings.value.none');
@@ -63,7 +73,7 @@ export function SettingsFieldRow({
   disabled,
   onChange
 }: SettingsFieldRowProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const kind = controlKind(meta);
   const inputId = `settings-input-${meta.path}`;
   const errorId = `settings-error-${meta.path}`;
@@ -102,7 +112,11 @@ export function SettingsFieldRow({
         disabled={disabled}
         validateStatus={validateStatus}
         style={{ minWidth: 200 }}
-        optionList={(meta.enum ?? []).map((option) => ({ value: option, label: option }))}
+        filter
+        optionList={(meta.enum ?? []).map((option) => ({
+          value: option,
+          label: calendarOptionLabel(meta.path, option, i18n.language)
+        }))}
         onChange={(option) => onChange(option)}
         {...errorProps}
       />

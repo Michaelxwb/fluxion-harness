@@ -419,6 +419,23 @@ async def _events(tenant_id: str) -> list[CanonicalEvent]:
 # --------------------------------------------------------------------------------------
 
 
+async def test_draft_schedule_prompts_model_to_carry_conversation_constraints(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    client = _client()
+    try:
+        registry = _registry(_context(tenant, conversation), client)
+        draft_tool = next(tool for tool in registry.model_tools() if tool.name == DRAFT_SCHEDULE_TOOL)
+    finally:
+        await client.aclose()
+
+    prompt_schema = draft_tool.input_schema["properties"]["payload"]["properties"]["prompt"]
+    description = prompt_schema["description"].lower()
+    assert "self-contained" in description
+    assert "constraint the user stated in this conversation" in description
+    assert "columns" in description
+
+
 async def test_reminder_draft_has_no_side_effects_and_publishes_one_preview(
     tenant: TenantContext, conversation: uuid.UUID
 ) -> None:
@@ -1207,3 +1224,47 @@ async def test_lifecycle_retry_reuses_one_idempotent_command(
             ).scalar_one()
         )
     assert identities == 2
+
+
+async def test_update_preserves_workday_only_when_omitted(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    """UPDATE 未提供 workday_only 时保留 base Revision 的策略，不静默关闭工作日。"""
+    created = await _create_schedule(tenant, conversation, name="工作日提醒", cron="0 9 * * *")
+    async with worker_session_factory()() as session, session.begin():
+        revision_id = await session.scalar(
+            text(
+                "SELECT current_revision_id FROM task.task_schedule "
+                "WHERE id = :id AND tenant_id = :t"
+            ),
+            {"id": uuid.UUID(created["schedule_id"]), "t": tenant.tenant_id},
+        )
+        await session.execute(
+            text(
+                "UPDATE task.task_schedule_revision "
+                "SET schedule_policy = :policy WHERE id = :id"
+            ),
+            {
+                "id": revision_id,
+                "policy": '{"workday_only": true, "concurrency_policy": "SKIP_IF_RUNNING", '
+                '"max_concurrency": 1, "dst_gap_policy": "SKIP", '
+                '"dst_fold_policy": "FIRST"}',
+            },
+        )
+
+    client = _client()
+    try:
+        registry = _registry(_context(tenant, conversation), client)
+        draft = await _invoke(
+            registry,
+            DRAFT_SCHEDULE_UPDATE_TOOL,
+            _draft_args(schedule_id=created["schedule_id"], name="工作日提醒（改名）"),
+        )
+    finally:
+        await client.aclose()
+
+    assert draft["kind"] == "UPDATE"
+    assert draft["preview"]["policy"]["workday_only"] is True
+    assert "policy" not in {item["field"] for item in draft["preview"]["diff"]}
+    payload = (await _draft_payloads(tenant.tenant_id))[-1]
+    assert payload["policy"]["workday_only"] is True

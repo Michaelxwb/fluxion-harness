@@ -14,6 +14,7 @@ dependencies = [
   # prod 镜像（`uv sync --no-dev`）会 ModuleNotFoundError（2026-10-20 真 Pod 复现）。
   "jsonschema>=4,<5",
   "pyyaml>=6,<7",
+  "holidays>=0.110,<1",
 ]
 
 [build-system]

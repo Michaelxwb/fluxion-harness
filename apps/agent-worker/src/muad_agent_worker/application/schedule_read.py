@@ -69,6 +69,7 @@ from ..infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from .task_outputs import CURRENT_TASK_OUTPUT
 
 DST_EVENT_TYPES = ("DST_GAP_SKIPPED", "DST_FOLD_SECOND_SKIPPED")
 
@@ -380,11 +381,11 @@ class ScheduleReadService:
         artifact_rows = (
             await self._session.execute(
                 sa.text(
-                    "SELECT task_id, count(DISTINCT logical_file_id) AS n "
-                    "FROM runtime.artifact "
-                    "WHERE tenant_id = :tenant_id AND task_id IN :execution_ids "
-                    "AND artifact_type = 'OUTPUT' AND is_deleted = false "
-                    "GROUP BY task_id"
+                    "SELECT a.task_id, count(DISTINCT a.logical_file_id) AS n "
+                    "FROM runtime.artifact a JOIN task.task_execution e ON e.id = a.task_id "
+                    "WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
+                    f"AND {CURRENT_TASK_OUTPUT} AND a.task_id IN :execution_ids "
+                    "GROUP BY a.task_id"
                 ).bindparams(sa.bindparam("execution_ids", expanding=True)),
                 {"tenant_id": tenant_id, "execution_ids": ids},
             )
@@ -736,8 +737,7 @@ class ScheduleReadService:
                     "FROM runtime.artifact a "
                     "JOIN task.task_execution e ON e.id = a.task_id "
                     "WHERE e.parent_id = :parent_id AND e.tenant_id = :tenant_id "
-                    "AND e.is_deleted = false AND a.is_deleted = false "
-                    "AND a.artifact_type = 'OUTPUT' "
+                    f"AND e.is_deleted = false AND {CURRENT_TASK_OUTPUT} "
                     "AND a.task_id IN :child_ids "
                     "GROUP BY a.task_id"
                 ).bindparams(sa.bindparam("child_ids", expanding=True)),
@@ -830,7 +830,7 @@ class ScheduleReadService:
                     "  JOIN task.task_execution e ON e.id = a.task_id "
                     "  WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
                     "  AND (a.task_id = :execution_id OR e.parent_id = :execution_id) "
-                    "  AND a.is_deleted = false AND a.artifact_type = 'OUTPUT' "
+                    f"  AND {CURRENT_TASK_OUTPUT} "
                     "  ORDER BY a.logical_file_id, a.version DESC"
                     ") latest ORDER BY latest.create_time DESC, latest.id"
                 ),
@@ -864,7 +864,7 @@ class ScheduleReadService:
                     "JOIN task.task_execution e ON e.id = a.task_id "
                     "WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
                     "AND (a.task_id = :execution_id OR e.parent_id = :execution_id) "
-                    "AND a.is_deleted = false AND a.artifact_type = 'OUTPUT'"
+                    f"AND {CURRENT_TASK_OUTPUT}"
                 ),
                 {"execution_id": execution.id, "tenant_id": execution.tenant_id},
             )

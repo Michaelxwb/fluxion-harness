@@ -36,12 +36,13 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.recovery import active_skills as folded_active_skills
 from muad_agent_core.agent.recovery import fold_events, history_messages, replay_failure_state
 from muad_agent_core.agent.termination import FailureState
+from muad_agent_core.calendar import CalendarUnavailable, WorkdayCalendar
 from muad_agent_core.context.compactor import split_groups
 from muad_agent_core.context.plan import RunInput
 from muad_agent_core.hooks import HookPipeline
 from muad_agent_core.model import ModelMessage, ModelRole, ModelUsage
 from muad_agent_core.prompt import PromptSkill, resolve_zone
-from muad_agent_core.sandbox import WorkspaceStore
+from muad_agent_core.sandbox import WorkspaceShellRunner, WorkspaceStore
 from muad_agent_core.skill import SkillArtifactResolver, SkillExecutor
 from muad_agent_core.tools import AttachmentReadTools, ResolvedAttachment, ToolExecutionPipeline
 from muad_agent_core.tools.attachments import TextCursor, read_text_segment
@@ -69,6 +70,7 @@ from ...infrastructure.task_operation_client import (
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
 from ..task_events import EntityType, TaskEventType
+from ..task_outputs import load_task_outputs
 from .artifacts import TaskArtifactRoundWriter
 from .async_results import (
     DeclaredCall,
@@ -88,6 +90,7 @@ from .mcp import (
     declares_role,
 )
 from .model import CapacityModelPool, ModelTarget
+from .output_tools import ListOutputsTool
 from .scheduled_turn import base_messages, load_scheduled_turn, task_run_input
 from .session_context import SessionContextReader
 from .snapshot import FrozenAgenticExecution, load_frozen_execution
@@ -102,6 +105,7 @@ from .tools import (
     task_adjudication_settings,
 )
 from .turn_result import NO_CHANGE, ResultRecorder, user_visible_text
+from .workspace import WorkspaceShellTool
 
 logger = get_logger("muad_agent_worker.application.agentic.run")
 
@@ -127,6 +131,7 @@ class AgenticDependencies:
     artifacts: TaskArtifactClient | None = None
     mcp_http: httpx.AsyncClient | None = None
     workspace_store: WorkspaceStore | None = None
+    workspace_shell: WorkspaceShellRunner | None = None
     #: 会话目标上下文（`current`/`session:<id>`/`main`）；缺席时只执行 isolated 语义并留痕。
     session_context: SessionContextReader | None = None
     #: `current_time` 的时钟注入点（生产走系统时钟）。
@@ -290,27 +295,49 @@ async def _mcp_servers(
     }
 
 
-async def _platform_reply_locale(deps: AgenticDependencies, tenant_id: str) -> str | None:
-    """Read the platform default once at execution start; degrade without blocking.
+@dataclass(frozen=True, slots=True)
+class _PlatformDefaults:
+    reply_locale: str | None
+    workday_calendar: WorkdayCalendar
 
-    The Runner combines it with the frozen memory language; this function only
-    owns the platform source so the priority is defined in one place.
-    """
+
+async def _platform_defaults(
+    deps: AgenticDependencies, tenant_id: str
+) -> _PlatformDefaults:
+    """Read locale/calendar once at execution start; degrade without blocking."""
+    fallback = _PlatformDefaults(reply_locale=None, workday_calendar=WorkdayCalendar("CN"))
     if deps.settings_client is None:
-        return None
+        return fallback
     try:
         snapshot = await deps.settings_client.fetch_snapshot(tenant_id=tenant_id)
-        return resolve_platform_settings(
+        settings = resolve_platform_settings(
             snapshot,
             batch_platform_limit=deps.settings.batch_platform_limit,
-        ).locale.default_locale
+        )
+        try:
+            calendar = WorkdayCalendar(settings.locale.workday_calendar)
+        except CalendarUnavailable as exc:
+            logger.warning(
+                "agentic_workday_calendar_invalid tenant=%s region=%s error=%s",
+                tenant_id,
+                settings.locale.workday_calendar,
+                exc,
+            )
+            return _PlatformDefaults(
+                reply_locale=settings.locale.default_locale,
+                workday_calendar=fallback.workday_calendar,
+            )
+        return _PlatformDefaults(
+            reply_locale=settings.locale.default_locale,
+            workday_calendar=calendar,
+        )
     except AppError as exc:
         logger.warning(
-            "agentic_locale_unavailable tenant=%s code=%s",
+            "agentic_platform_defaults_unavailable tenant=%s code=%s",
             tenant_id,
             exc.code,
         )
-        return None
+        return fallback
 
 
 async def execute_agentic(
@@ -344,13 +371,20 @@ async def execute_agentic(
         model_id=target.model_name,
     )
     checkpoints = TaskCheckpointStore(deps.sessions, identity)
-    scheduled = await load_scheduled_turn(deps.sessions, frozen, deps.session_context)
+    platform_defaults = await _platform_defaults(deps, frozen.tenant_id)
+    scheduled = await load_scheduled_turn(
+        deps.sessions,
+        frozen,
+        deps.session_context,
+        workday_calendar=platform_defaults.workday_calendar,
+    )
     recorder = ResultRecorder()
     platform = (
         ScheduledPlatformTools(
             zone=resolve_zone(scheduled.timezone),
             result_recorder=recorder,
             clock=deps.clock or _utc_now,
+            workday_calendar=platform_defaults.workday_calendar,
             task_query=DbTaskQuery(
                 deps.sessions,
                 tenant_id=frozen.tenant_id,
@@ -410,6 +444,17 @@ async def execute_agentic(
     # 定时任务没有人可回答：不注册 ask_user，避免模型挂起等待到 deadline。
     human = None if frozen.scheduled else suspension
     attachments = _attachment_tools(deps, frozen) if deps.artifacts is not None else None
+    outputs_tool = ListOutputsTool(deps.sessions, frozen.task)
+    workspace_tool = (
+        WorkspaceShellTool(
+            runner=deps.workspace_shell,
+            artifacts=deps.artifacts,
+            task=frozen.task,
+            locale=platform_defaults.reply_locale,
+        )
+        if deps.workspace_shell is not None
+        else None
+    )
     agentic_tools: AgenticToolRegistry = build_registry(
         frozen,
         mcp=mcp_box,
@@ -423,6 +468,8 @@ async def execute_agentic(
             tenant_id=frozen.tenant_id,
             task_id=frozen.execution_id,
         ),
+        outputs=outputs_tool,
+        workspace=workspace_tool,
     )
     hooks = HookPipeline()
     _observe_interrupts(hooks, deps)
@@ -455,7 +502,8 @@ async def execute_agentic(
         skills=prompt_skills(frozen),
         active_skills=resume.active_skills if resume is not None else (),
         policy=agent_policy(frozen),
-        reply_locale=await _platform_reply_locale(deps, frozen.tenant_id),
+        reply_locale=platform_defaults.reply_locale,
+        reply_timezone=scheduled.timezone if scheduled is not None else None,
         memory_language=frozen.memory_language,
         temperature=_float_param(target.params, "temperature"),
         max_tokens=_int_param(target.params, "max_tokens"),
@@ -486,7 +534,10 @@ async def execute_agentic(
     if result.status is AgentRunStatus.COMPLETED:
         final_text = user_visible_text(result.final_text, status=final_status)
         if not final_text.strip() and final_status != NO_CHANGE:
-            raise AgenticError("AGENTIC_EMPTY_RESULT", "agentic execution produced no answer")
+            # 只产出文件、没有正文也是成功：终态 outbox 只投附件，不依赖正文。
+            if not await _has_output_artifacts(deps, frozen.task):
+                raise AgenticError("AGENTIC_EMPTY_RESULT", "agentic execution produced no answer")
+            final_text = ""
         if final_status is None and scheduled is not None:
             final_status = "done"
     return AgenticOutcome(
@@ -499,6 +550,29 @@ async def execute_agentic(
         last_failure=result.last_failure,
         result_status=final_status if result.status is AgentRunStatus.COMPLETED else None,
     )
+
+
+async def _has_output_artifacts(deps: AgenticDependencies, task: Any) -> bool:
+    """文件-only 成功：本执行或直接子任务已登记 OUTPUT。"""
+    try:
+        async with deps.sessions() as session:
+            outputs = await load_task_outputs(
+                session,
+                tenant_id=task.tenant_id,
+                task_id=task.id,
+                limit=1,
+                include_children=True,
+            )
+    except Exception as exc:  # noqa: BLE001 - 查询失败必须显式失败，不能当空结果或成功
+        logger.warning(
+            "agentic_output_lookup_failed task=%s error=%s",
+            task.id,
+            type(exc).__name__,
+        )
+        raise AgenticError(
+            "OUTPUT_LOOKUP_FAILED", "failed to load task outputs"
+        ) from exc
+    return bool(outputs)
 
 
 def _observe_interrupts(hooks: HookPipeline, deps: AgenticDependencies) -> None:

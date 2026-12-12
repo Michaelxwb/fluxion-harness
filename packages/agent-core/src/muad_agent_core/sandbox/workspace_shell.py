@@ -11,9 +11,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import json
 import os
-from collections.abc import Callable, Mapping
+import stat
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -27,12 +30,20 @@ if TYPE_CHECKING:
 
 from .runner import SandboxRunner
 from .spec import SANDBOX_OUTPUT_LIMIT_BYTES, SandboxMount, SandboxPolicy, SandboxResult, SandboxSpec
-from .workspace import WORKSPACE_MOUNT, WorkspaceLease, WorkspaceQuotaWarning, WorkspaceStore
+from .workspace import (
+    WORKSPACE_MOUNT,
+    WorkspaceLease,
+    WorkspaceQuotaWarning,
+    WorkspaceStore,
+    WorkspaceUnavailable,
+    task_attempt_directory,
+)
 
 logger = get_logger("muad_agent_core.sandbox.workspace")
 
 DEFAULT_WORKSPACE_LEASE_SEC = 300.0
 DEFAULT_CHANGED_FILE_LIMIT = 1000
+WORKSPACE_DELIVER_ROOT = "deliverables"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +61,10 @@ class WorkspaceShellRequest:
     platform_context: SkillPlatformContext | None = field(default=None, repr=False)
     egress_broker: InvocationEgressBroker | None = field(default=None, repr=False)
     quota_exempt: bool = False
+    task_attempt: int | None = None
+    workspace_sessions: Callable[[], Awaitable[PlatformSessionReport]] | None = field(
+        default=None, repr=False,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +76,8 @@ class WorkspaceShellResult:
     changed_files: tuple[str, ...]
     output_dir: str
     execution_id: str
+    #: 宿主可见的 workspace 根；生产 bwrap 下 output_dir 是沙箱挂载路径，不能直接 stat。
+    workspace_dir: str = ""
     #: stdout/stderr 采集是否被上限截断；结果证据必须可见地标注不完整。
     output_truncated: bool = False
     #: 有平台失败时附带的逐平台报告；正常成功为空。
@@ -112,10 +129,22 @@ class WorkspaceShellRunner:
         )
         try:
             cwd = self._resolve_cwd(request.cwd, lease)
+            deliver_parts: tuple[str, ...] = (WORKSPACE_DELIVER_ROOT, lease.execution_id)
+            if request.task_attempt is not None:
+                deliver_parts = (*deliver_parts, task_attempt_directory(request.task_attempt))
+            try:
+                fd = await asyncio.to_thread(
+                    _open_dir_no_follow, lease.workspace_dir, deliver_parts, create=True
+                )
+            except (OSError, _UnsafePath) as exc:
+                raise WorkspaceUnavailable("workspace deliver directory is unsafe") from exc
+            else:
+                os.close(fd)
+            deliver_mount = f"{lease.workspace_mount}/{'/'.join(deliver_parts)}"
             env = {
                 **{str(key): str(value) for key, value in request.env.items()},
                 "SKILL_DATA_DIR": lease.data_mount,
-                "SKILL_OUTPUT_DIR": lease.output_mount,
+                "SKILL_OUTPUT_DIR": deliver_mount,
             }
             spec = SandboxSpec(
                 policy=self._policy,
@@ -128,14 +157,20 @@ class WorkspaceShellRunner:
                 name="workspace_shell",
             )
             result, report = await self._run_command(spec, request)
-            changed = _scan_changed_files(lease.output_dir, self._changed_file_limit)
+            changed = await asyncio.to_thread(
+                _scan_deliverables,
+                lease.workspace_dir,
+                deliver_parts,
+                self._changed_file_limit,
+            )
             return WorkspaceShellResult(
                 stdout=result.stdout,
                 stderr=result.stderr,
                 exit_code=result.exit_code,
                 duration_ms=result.duration_ms,
                 changed_files=changed,
-                output_dir=lease.output_mount,
+                workspace_dir=str(lease.workspace_dir),
+                output_dir=deliver_mount,
                 execution_id=request.execution_id,
                 output_truncated=result.output_truncated,
                 platform_sessions=(
@@ -178,6 +213,7 @@ class WorkspaceShellRunner:
             async with skill_platform_environment(
                 request.platform_context, "workspace",
                 sandbox_root=None if dev_unsafe else SESSION_SANDBOX_ROOT,
+                workspace_sessions=request.workspace_sessions,
             ) as session:
                 env = {**spec.env, **session.env, **egress.env}
                 mounts = (
@@ -252,23 +288,92 @@ def _command_tuple(command: str | tuple[str, ...]) -> tuple[str, ...]:
     return items
 
 
-def _scan_changed_files(root: Path, limit: int) -> tuple[str, ...]:
-    """只登记 ``outputs/{execution_id}`` 内的普通文件，不跟随 symlink。"""
-    if not root.is_dir():
-        return ()
-    found: list[str] = []
-    for directory, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            name for name in dirnames if not os.path.islink(os.path.join(directory, name))
+class _UnsafePath(ValueError):
+    pass
+
+
+def _open_dir_at(parent_fd: int, name: str, *, create: bool = False) -> int:
+    if not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise _UnsafePath(f"invalid directory component: {name!r}")
+    if create:
+        try:
+            os.mkdir(name, 0o755, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    try:
+        return os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=parent_fd,
         )
-        for name in sorted(filenames):
-            path = Path(directory) / name
-            if path.is_symlink() or not path.is_file():
-                continue
-            found.append(path.relative_to(root).as_posix())
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise _UnsafePath(f"symlink or non-directory component rejected: {name}") from exc
+        raise
+
+
+def _open_dir_no_follow(
+    root: Path | str, parts: tuple[str, ...], *, create: bool = False
+) -> int:
+    trusted = Path(root).expanduser().resolve(strict=True)
+    fd = os.open(
+        trusted,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+    )
+    try:
+        for part in parts:
+            next_fd = _open_dir_at(fd, part, create=create)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _walk_regular_files(
+    root: Path | str, parts: tuple[str, ...], limit: int
+) -> list[str]:
+    """从受信根逐级打开目录，最多返回 ``limit`` 个普通文件；任何 symlink 组件都拒绝。
+
+    ``os.listdir(fd)`` 不会接管传入的 fd；目录 fd 由本函数显式关闭。
+    """
+    found: list[str] = []
+
+    def walk(fd: int, prefix: str) -> None:
+        if len(found) >= limit:
+            return
+        for name in sorted(os.listdir(fd)):
             if len(found) >= limit:
-                return tuple(found)
-    return tuple(found)
+                return
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    child = _open_dir_at(fd, name)
+                    try:
+                        walk(child, prefix + name + "/")
+                    finally:
+                        os.close(child)
+                elif stat.S_ISREG(info.st_mode):
+                    found.append(prefix + name)
+            except OSError:
+                continue
+
+    fd = _open_dir_no_follow(root, parts)
+    try:
+        walk(fd, "")
+    finally:
+        os.close(fd)
+    return found
+
+
+def _scan_deliverables(
+    root: Path | str, parts: tuple[str, ...], limit: int
+) -> tuple[str, ...]:
+    """有界扫描交付目录；达到上限即停止，不跟随 symlink，不做全目录双扫。"""
+    return tuple(_walk_regular_files(root, parts, limit))
 
 
 __all__ = [

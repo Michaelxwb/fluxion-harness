@@ -579,6 +579,11 @@ def execution_defaults_of(policy: Mapping[str, Any] | None) -> ExecutionDefaults
             "default_timezone",
             LocaleSettings().default_timezone,
         ),
+        workday_calendar=_frozen_str(
+            _section(policy, "locale"),
+            "workday_calendar",
+            LocaleSettings().workday_calendar,
+        ),
         egress_enabled=bool(_section(policy, "egress").get("enabled", False)),
     )
 
@@ -605,6 +610,7 @@ def execution_defaults_from_platform(document: Mapping[str, Any] | None) -> Exec
         max_archive_files=parsed.artifact.max_archive_files,
         locale=parsed.locale.default_locale,
         timezone=parsed.locale.default_timezone,
+        workday_calendar=parsed.locale.workday_calendar,
         egress_enabled=parsed.egress.enabled,
     )
 

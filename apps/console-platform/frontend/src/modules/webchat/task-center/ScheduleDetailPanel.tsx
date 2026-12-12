@@ -52,7 +52,9 @@ const SKIP_REASON_KEYS: Record<string, string> = {
   OVERLAP: 'chat.taskCenter.fire.skipReason.OVERLAP',
   MISFIRE: 'chat.taskCenter.fire.skipReason.MISFIRE',
   QUOTA: 'chat.taskCenter.fire.skipReason.QUOTA',
-  PAUSED_BY_UPDATE: 'chat.taskCenter.fire.skipReason.PAUSED_BY_UPDATE'
+  PAUSED_BY_UPDATE: 'chat.taskCenter.fire.skipReason.PAUSED_BY_UPDATE',
+  NON_WORKDAY: 'chat.taskCenter.fire.skipReason.NON_WORKDAY',
+  CALENDAR_UNAVAILABLE: 'chat.taskCenter.fire.skipReason.CALENDAR_UNAVAILABLE'
 };
 
 const DST_EVENT_KEYS: Record<string, string> = {

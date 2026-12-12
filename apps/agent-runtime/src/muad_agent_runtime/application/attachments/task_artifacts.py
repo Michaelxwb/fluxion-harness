@@ -310,10 +310,11 @@ async def write_task_artifact_from_workspace(
     *,
     tenant_id: str,
     request: TaskWorkspaceArtifactWriteRequest,
-    output_root: Path,
+    workspace_root: Path,
+    output_parts: tuple[str, ...],
     store: NfsArtifactStore,
 ) -> TaskArtifactWriteResponse:
-    """从可信 workspace 输出根读取一个相对路径并登记为 Task 产物（元数据请求）。"""
+    """从可信 workspace 根逐级读取相对路径并登记为 Task 产物（元数据请求）。"""
     if request.size > TASK_ARTIFACT_SIZE_LIMIT:
         raise AppError(ErrorCode.ATTACHMENT_TOO_LARGE)
     relative = PurePosixPath(request.relative_path)
@@ -330,11 +331,34 @@ async def write_task_artifact_from_workspace(
         or (owner.deadline_at is not None and owner.deadline_at <= await database_now(session))
     ):
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
+    artifact_type = _artifact_type_for_purpose(request.purpose)
+    current_row = await _load_current(
+        session,
+        tenant_id=tenant_id,
+        execution_id=request.task_execution_id,
+        filename=request.relative_path,
+        artifact_type=artifact_type,
+        attempt=owner.attempt,
+    )
+    current = _current_version(current_row) if current_row is not None else None
+    if (
+        current is not None
+        and current.checksum == request.checksum
+        and current.media_type == request.media_type
+        and current.size == request.size
+    ):
+        return TaskArtifactWriteResponse(
+            artifact_id=current.artifact_id,
+            version=str(current.version),
+            checksum=current.checksum,
+        )
+    # 版本由账本决定：续接/重启后 Worker 不需要记住上一版。
+    base_version = current.version if current is not None else 0
     # 文件读取/复制阶段不持 PG 事务；发布前由 write_task_artifact 重新加载并提交。
     await session.rollback()
     try:
         descriptor = await asyncio.to_thread(
-            open_file_no_follow, output_root, relative.parts
+            open_file_no_follow, workspace_root, (*output_parts, *relative.parts)
         )
     except (OSError, UnsafePathError) as exc:
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND) from exc
@@ -357,7 +381,7 @@ async def write_task_artifact_from_workspace(
             media_type=request.media_type,
             size=request.size,
             checksum=request.checksum,
-            base_version=request.base_version,
+            base_version=base_version,
         )
         # 复制阶段不持 PG 事务；提交阶段在短事务内重新锁 Task 行并复核租约/期限/取消。
         try:

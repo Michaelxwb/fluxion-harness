@@ -39,6 +39,7 @@ from ..infrastructure.models.task import (
     TaskMessageOutbox,
     TaskScheduleRevision,
 )
+from .task_outputs import load_task_outputs
 
 logger = get_logger(__name__)
 
@@ -52,21 +53,6 @@ MAX_OUTBOX_TEXT_CHARS = 1500
 MAX_OUTBOX_ATTACHMENTS = MAX_MESSAGE_DELIVERY_ATTACHMENTS
 SUMMARY_KEYS = ("summary", "text", "message", "answer")
 KNOWN_KINDS = ("IMAGE", "DOCUMENT", "OTHER")
-
-_OUTPUT_ATTACHMENTS_QUERY = sa.text(
-    "SELECT * FROM ("
-    "  SELECT DISTINCT ON (a.logical_file_id) "
-    "    a.id, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json, a.create_time "
-    "  FROM runtime.artifact a "
-    "  JOIN task.task_execution e ON e.id = a.task_id "
-    "  WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
-    "  AND (a.task_id = :task_id OR e.parent_id = :task_id) "
-    "  AND a.is_deleted = false AND a.artifact_type = 'OUTPUT' "
-    "  ORDER BY a.logical_file_id, a.version DESC"
-    ") latest ORDER BY latest.create_time ASC, latest.id "
-    "LIMIT :limit"
-)
-
 
 async def enqueue_task_message_outbox(
     session: AsyncSession,
@@ -152,31 +138,11 @@ async def enqueue_task_message_outbox(
 
 
 async def _push_routes(session: AsyncSession, task: TaskExecution) -> list[_PushRoute]:
-    """All push targets for this task: every valid bound identity, then frozen fallback.
-
-    A user normally has one identity; if several are bound (the edge case), each enabled
-    bot gets its own outbox row and therefore its own delivery. The frozen revision route
-    is the fallback when no identity is currently readable (for example old test rows).
-    """
+    """Scheduled results use the frozen route. Immediate deliveries use bound identities."""
     if task.schedule_revision_id is not None:
-        revision = await session.scalar(
-            sa.select(TaskScheduleRevision).where(
-                TaskScheduleRevision.id == task.schedule_revision_id,
-                TaskScheduleRevision.tenant_id == task.tenant_id,
-                TaskScheduleRevision.is_deleted.is_(False),
-            )
-        )
-        if (
-            revision is None
-            or revision.delivery_intent != DELIVERY_INTENT_PUSH
-            or revision.delivery_route_id is None
-        ):
-            return []
-        identity_routes = await _identity_push_routes(session, task)
-        if identity_routes:
-            return identity_routes
-        fallback = await _route_row_to_push(session, task, revision.delivery_route_id)
-        return [fallback] if fallback is not None else []
+        route_id = await scheduled_push_route_id(session, task)
+        target = await _route_row_to_push(session, task, route_id) if route_id else None
+        return [target] if target is not None else []
     delivery_route_id = await session.scalar(
         sa.select(TaskDelivery.delivery_route_id).where(
             TaskDelivery.tenant_id == task.tenant_id,
@@ -279,24 +245,16 @@ async def _identity_push_routes(
     return pushes
 
 
-async def _revision_push_route(
-    session: AsyncSession, task: TaskExecution
-) -> _PushRoute | None:
-    """按冻结 Revision 解析 PUSH 路由；NONE/无路由/坏路由返回 None（走既有文本投递）。"""
-    revision = await session.scalar(
-        sa.select(TaskScheduleRevision).where(
+async def scheduled_push_route_id(session: AsyncSession, task: TaskExecution) -> uuid.UUID | None:
+    """Read only the explicit PUSH destination of the frozen revision for this execution."""
+    return await session.scalar(
+        sa.select(TaskScheduleRevision.delivery_route_id).where(
             TaskScheduleRevision.id == task.schedule_revision_id,
             TaskScheduleRevision.tenant_id == task.tenant_id,
             TaskScheduleRevision.is_deleted.is_(False),
+            TaskScheduleRevision.delivery_intent == DELIVERY_INTENT_PUSH,
         )
     )
-    if (
-        revision is None
-        or revision.delivery_intent != DELIVERY_INTENT_PUSH
-        or revision.delivery_route_id is None
-    ):
-        return None
-    return await _route_row_to_push(session, task, revision.delivery_route_id)
 
 
 async def _route_row_to_push(
@@ -333,16 +291,13 @@ async def _output_attachments(
     session: AsyncSession, task: TaskExecution
 ) -> list[AttachmentRef]:
     """本执行与直接子任务的 `OUTPUT` 最新版本；有界，截断事实可见。"""
-    rows = (
-        await session.execute(
-            _OUTPUT_ATTACHMENTS_QUERY,
-            {
-                "tenant_id": task.tenant_id,
-                "task_id": task.id,
-                "limit": MAX_OUTBOX_ATTACHMENTS + 1,
-            },
-        )
-    ).all()
+    rows = await load_task_outputs(
+        session,
+        tenant_id=task.tenant_id,
+        task_id=task.id,
+        limit=MAX_OUTBOX_ATTACHMENTS + 1,
+        include_children=True,
+    )
     if len(rows) > MAX_OUTBOX_ATTACHMENTS:
         logger.warning(
             "task_outbox_attachments_truncated",
@@ -355,19 +310,16 @@ async def _output_attachments(
         rows = rows[:MAX_OUTBOX_ATTACHMENTS]
     attachments: list[AttachmentRef] = []
     for row in rows:
-        if int(row.size) <= 0:
-            continue
-        metadata = dict(row.metadata_json or {})
-        kind = metadata.get("kind")
+        kind = row.metadata.get("kind")
         attachments.append(
             AttachmentRef(
                 storage_key=row.storage_key,
                 kind=kind if kind in KNOWN_KINDS else "OTHER",
                 media_type=row.media_type,
-                size=int(row.size),
-                filename=metadata.get("filename") or None,
+                size=row.size,
+                filename=row.metadata.get("filename") or None,
                 checksum=row.checksum,
-                artifact_id=row.id,
+                artifact_id=row.artifact_id,
             )
         )
     return attachments

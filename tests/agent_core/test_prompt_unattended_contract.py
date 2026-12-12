@@ -87,6 +87,12 @@ def test_time_variables_reject_unknown_placeholders() -> None:
         render_time_variables("{{fire_date}} {{previous_day}}", at=SCHEDULED_AT, timezone=SHANGHAI)
         == "2026-03-08 2026-03-07"
     )
+    assert (
+        render_time_variables(
+            "{{previous_workday}}", at=SCHEDULED_AT, timezone=SHANGHAI
+        )
+        == "2026-03-06"
+    )
     with pytest.raises(ValueError, match="unknown prompt variables"):
         render_time_variables("{{tomorrow}}", at=SCHEDULED_AT, timezone=SHANGHAI)
 

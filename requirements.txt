@@ -75,6 +75,11 @@ h11==0.16.0
     # via
     #   httpcore
     #   uvicorn
+holidays==0.110
+    # via
+    #   muad-agent-core
+    #   muad-console-platform
+    #   muad-contracts
 httpcore==1.0.9
     # via httpx
 httptools==0.8.0
@@ -149,8 +154,10 @@ pymysql==1.2.4
     # via fluxion-harness
 pypdf==6.19.0
     # via muad-agent-runtime
-python-dateutil==2.9.0.post0
-    # via croniter
+python-dateutil==4.0.0
+    # via
+    #   croniter
+    #   holidays
 python-docx==1.2.0
     # via muad-agent-runtime
 python-dotenv==1.2.3
@@ -190,8 +197,6 @@ rpds-py==2026.6.3
     # via
     #   jsonschema
     #   referencing
-six==1.17.0
-    # via python-dateutil
 sqlalchemy==2.0.52
     # via
     #   alembic
@@ -227,8 +232,10 @@ typing-inspection==0.4.4
     #   fastapi
     #   pydantic
     #   pydantic-settings
-tzdata==2026.3 ; sys_platform == 'win32'
-    # via psycopg
+tzdata==2026.3
+    # via
+    #   psycopg
+    #   python-dateutil
 urllib3==2.8.0
     # via
     #   muad-platform-sdk

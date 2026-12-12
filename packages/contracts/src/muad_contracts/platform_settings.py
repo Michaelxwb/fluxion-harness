@@ -33,7 +33,7 @@ TASK_EXECUTION_TIMEOUT_MIN_SEC = 1
 TASK_EXECUTION_TIMEOUT_MAX_SEC = 18000
 
 #: 历史预算的 schema 绝对上限；部署最小窗口还会在保存/准入时进一步收紧。
-HISTORY_BUDGET_TOKENS_MAX = 131072
+HISTORY_BUDGET_TOKENS_MAX = 262144
 #: 预算之外必须留给系统提示、工具目录、摘要前缀与模型输出的保守预留。
 HISTORY_BUDGET_RESERVE_TOKENS = 4096
 MIN_IDENTICAL_FAILURES = 2
@@ -180,10 +180,12 @@ class AuthSettings:
 
 @dataclass(frozen=True, slots=True)
 class LocaleSettings:
-    """默认语言与 IANA 时区（`RULE-time-001`）。"""
+    """默认语言、IANA 时区与工作日日历。"""
 
     default_locale: str = DEFAULT_LOCALE
     default_timezone: str = "Asia/Shanghai"
+    #: ISO 3166-1 alpha-2；`holidays` 的离线国家/地区日历。
+    workday_calendar: str = "CN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -764,6 +766,7 @@ def _validate_auth(auth: AuthSettings) -> None:
 
 
 def _validate_locale(locale: LocaleSettings) -> None:
+    import holidays
     if locale.default_locale not in SUPPORTED_LOCALES:
         raise PlatformSettingsError(
             f"locale.default_locale 只接受 {' / '.join(SUPPORTED_LOCALES)}，"
@@ -775,6 +778,12 @@ def _validate_locale(locale: LocaleSettings) -> None:
         raise PlatformSettingsError(
             f"locale.default_timezone 必须是合法的 IANA 时区，收到 {locale.default_timezone!r}"
         ) from exc
+    region = str(locale.workday_calendar or "").strip().upper()
+    if len(region) != 2 or region not in holidays.list_supported_countries():
+        raise PlatformSettingsError(
+            f"locale.workday_calendar 必须是 holidays 支持的国家/地区代码，"
+            f"收到 {locale.workday_calendar!r}"
+        )
 
 
 def _validate_im(im: ImSettings) -> None:

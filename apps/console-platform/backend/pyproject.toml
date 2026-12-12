@@ -22,6 +22,7 @@ dependencies = [
   # （不 import 任何业务包）。集群内没有别的地方能跑迁移，而 Console 是控制面单元，
   # 故由它的镜像承载 `deploy/k8s/base/migrate-job.yaml`（版本与根 pyproject 同 pin）。
   "alembic>=1.14,<2",
+  "holidays>=0.110,<1",
 ]
 
 [project.scripts]

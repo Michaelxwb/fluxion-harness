@@ -37,7 +37,7 @@ from muad_agent_worker.scheduler.service import SchedulerLoop
 from muad_contracts import ScheduleAdmissionMaterials, ScheduleAdmissionRequest, ScheduleMode
 
 from agent_worker.conftest import TenantContext
-from agent_worker.helpers import persist_task
+from agent_worker.helpers import fetch_events, persist_task
 from agent_worker.test_scheduled_v2_snapshot import make_materials
 
 pytestmark = pytest.mark.integration
@@ -118,7 +118,13 @@ class Seeded:
     owner_user_id: uuid.UUID
 
 
-def payload_for(mode: str, *, skill_id: uuid.UUID = SKILL, input_template=None) -> dict[str, Any]:
+def payload_for(
+    mode: str,
+    *,
+    skill_id: uuid.UUID = SKILL,
+    input_template=None,
+    prompt: str | None = None,
+) -> dict[str, Any]:
     if mode == "REMINDER":
         return {"kind": "REMINDER", "text": "开会"}
     if mode == "SKILL":
@@ -131,7 +137,7 @@ def payload_for(mode: str, *, skill_id: uuid.UUID = SKILL, input_template=None) 
         }
     return {
         "kind": "AGENT_TURN",
-        "prompt": "检查一次",
+        "prompt": prompt or "检查一次",
         "tools_allow": [],
         "budget_ref": "platform",
     }
@@ -330,6 +336,9 @@ async def test_fire_freezes_execution_and_advances_progress(tenant: TenantContex
 
     assert await event_types(tenant, fire.id, EntityType.FIRE) == ["EXECUTION_CREATED"]
     assert await event_types(tenant, execution_id, EntityType.EXECUTION) == ["QUEUED"]
+    [queued] = await fetch_events(tenant, execution_id)
+    assert execution.trace_id and uuid.UUID(execution.trace_id).version == 4
+    assert queued.trace_id == execution.trace_id
     assert [tenant_id for tenant_id, _payload in client.calls] == [tenant.tenant_id]
 
 
@@ -964,3 +973,139 @@ async def _purge_tenant(tenant: TenantContext, tenant_id: str) -> None:
             "task.task_schedule",
         ):
             await session.execute(sa.text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id})
+
+
+async def test_workday_only_skips_weekend_without_execution(tenant: TenantContext) -> None:
+    """workday_only 在周六写 SKIPPED(NON_WORKDAY)，不创建 Execution。"""
+    saturday = datetime(2026, 3, 7, 1, 0, tzinfo=UTC)  # 2026-03-07 09:00 Asia/Shanghai
+    seeded = await seed(
+        tenant,
+        next_fire_at=saturday,
+        schedule_policy={"workday_only": True},
+    )
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+
+    execution_id = await loop.run_once(now=saturday + timedelta(seconds=1))
+
+    assert execution_id is None
+    rows = await fires(tenant, seeded.schedule_id)
+    assert len(rows) == 1
+    assert rows[0].status == "SKIPPED"
+    assert rows[0].skip_reason == "NON_WORKDAY"
+    assert await executions(tenant, seeded.schedule_id) == []
+
+
+async def test_workday_only_renders_previous_workday_on_a_workday(
+    tenant: TenantContext,
+) -> None:
+    """工作日触发：`{{previous_workday}}` 跳过周末，冻结进 Execution。"""
+    monday = datetime(2026, 3, 9, 1, 0, tzinfo=UTC)  # 2026-03-09 09:00 Asia/Shanghai
+    seeded = await seed(
+        tenant,
+        next_fire_at=monday,
+        schedule_policy={"workday_only": True},
+        payload=payload_for("SKILL", input_template={"report_day": "{{previous_workday}}"}),
+    )
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+
+    execution_id = await loop.run_once(now=monday + timedelta(seconds=1))
+
+    assert execution_id is not None
+    rows = await executions(tenant, seeded.schedule_id)
+    assert len(rows) == 1
+    assert rows[0].input_json["input"]["report_day"] == "2026-03-06"
+
+
+async def test_agent_turn_previous_workday_freezes_prompt_and_window(
+    tenant: TenantContext,
+) -> None:
+    """周一触发：prompt 与 DAY 窗口都在准入时冻结，窗口指向周五（offset=-3）。"""
+    monday = datetime(2026, 3, 9, 1, 0, tzinfo=UTC)  # 2026-03-09 09:00 Asia/Shanghai
+    seeded = await seed(
+        tenant,
+        mode="AGENTIC",
+        next_fire_at=monday,
+        payload=payload_for("AGENTIC", prompt="汇总 {{previous_workday}} 数据"),
+    )
+    loop = loop_for(tenant, MaterialsClient(make_materials(mode=ScheduleMode.AGENTIC, skill_id=SKILL)))
+
+    assert await loop.run_once(now=monday + timedelta(seconds=1)) is not None
+
+    [execution] = await executions(tenant, seeded.schedule_id)
+    assert execution.input_json["prompt"] == "汇总 2026-03-06 数据"
+    assert execution.input_json["context"]["window"] == {"kind": "DAY", "offset": -3}
+
+
+async def test_agent_turn_unknown_prompt_variable_fails_admission_and_advances(
+    tenant: TenantContext,
+) -> None:
+    """未知 prompt 变量在事务外准入即失败，不创建 Execution，也不留在队列里反复触发。"""
+    seeded = await seed(
+        tenant,
+        mode="AGENTIC",
+        next_fire_at=SLOT,
+        payload=payload_for("AGENTIC", prompt="汇总 {{last_workday}} 数据"),
+    )
+    loop = loop_for(tenant, MaterialsClient(make_materials(mode=ScheduleMode.AGENTIC, skill_id=SKILL)))
+
+    execution_id = await loop.run_once(now=SLOT + timedelta(seconds=1))
+
+    assert execution_id is None
+    [fire] = await fires(tenant, seeded.schedule_id)
+    assert fire.status == "FAILED_ADMISSION"
+    assert fire.admission_error_code == "SCHEMA_INCOMPATIBLE"
+    schedule = await fetch_schedule(tenant, seeded.schedule_id)
+    assert schedule.status == "NEEDS_ATTENTION"
+    assert schedule.next_fire_at is None
+    assert await executions(tenant, seeded.schedule_id) == []
+
+
+async def test_fire_reuses_admission_rendered_skill_input_once(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skill 参数只在准入渲染一次；Fire 事务内不得再按模板渲染。"""
+    from muad_agent_worker.application import schedule_admission as admission_module
+    from muad_agent_worker.scheduler import templates as templates_module
+
+    original = templates_module.render_input_template
+    calls = 0
+
+    def counting(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(templates_module, "render_input_template", counting)
+    monkeypatch.setattr(admission_module, "render_input_template", counting)
+    seeded = await seed(tenant, next_fire_at=SLOT)
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+
+    assert await loop.run_once(now=SLOT + timedelta(seconds=1)) is not None
+
+    [execution] = await executions(tenant, seeded.schedule_id)
+    assert execution.input_json["input"]["report_day"] == "2026-03-07"
+    assert calls == 1, "admission 之外的第二次渲染会把参数回退成未冻结值"
+
+
+async def test_workday_only_misfire_keeps_aggregate_reason_and_missed_count(
+    tenant: TenantContext,
+) -> None:
+    """错过区间从周六跨到周一：保留 MISFIRE 聚合，不因首槽非工作日丢掉 missed_count。"""
+    saturday = datetime(2026, 3, 7, 1, 0, tzinfo=UTC)  # 2026-03-07 09:00 Asia/Shanghai
+    monday = datetime(2026, 3, 9, 1, 0, tzinfo=UTC)  # 2026-03-09 09:00 Asia/Shanghai
+    seeded = await seed(
+        tenant,
+        next_fire_at=saturday,
+        schedule_policy={"workday_only": True},
+    )
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+
+    execution_id = await loop.run_once(now=monday)
+
+    assert execution_id is None
+    rows = await fires(tenant, seeded.schedule_id)
+    assert len(rows) == 1
+    assert rows[0].status == "SKIPPED"
+    assert rows[0].skip_reason == "MISFIRE"
+    assert rows[0].missed_count >= 1
+    assert await executions(tenant, seeded.schedule_id) == []

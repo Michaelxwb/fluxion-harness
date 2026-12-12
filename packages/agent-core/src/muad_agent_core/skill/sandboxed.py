@@ -42,6 +42,7 @@ from ..sandbox import (
     build_sandbox_runner_from_settings,
     sandbox_limits_from_settings,
 )
+from ..sandbox.workspace import task_attempt_directory
 from .contracts import (
     MAX_OUTPUT_BYTES,
     OutputFile,
@@ -144,7 +145,7 @@ def _sandbox_command(script: Path, package_root: Path, dev_unsafe: bool,
 
 
 def _sandbox_environment(request: SkillExecutionRequest, workspace: Path, output_dir: Path,
-                         execution_id: str, dev_unsafe: bool, session: PlatformSessionEnvironment,
+                         dev_unsafe: bool, session: PlatformSessionEnvironment,
                          egress: ScriptEgressEnvironment) -> dict[str, str]:
     data_dir = workspace / _WORKSPACE_DATA
     return {
@@ -154,7 +155,7 @@ def _sandbox_environment(request: SkillExecutionRequest, workspace: Path, output
         "SKILL_DATA_DIR": str(data_dir) if dev_unsafe else f"/workspace/{_WORKSPACE_DATA}",
         "SKILL_OUTPUT_DIR": str(output_dir)
         if dev_unsafe
-        else f"/workspace/{_WORKSPACE_OUTPUTS}/{execution_id}",
+        else f"/workspace/{output_dir.relative_to(workspace).as_posix()}",
     }
 
 
@@ -179,7 +180,7 @@ def _sandbox_spec(request: SkillExecutionRequest, source: str, package_root: Pat
         ),
         workspace_dir=workspace,
         package_dir=package_root,
-        env=_sandbox_environment(request, workspace, output_dir, execution_id, dev_unsafe, session, egress),
+        env=_sandbox_environment(request, workspace, output_dir, dev_unsafe, session, egress),
         timeout_sec=request.timeout_sec,
         output_limit_bytes=stdout_limit_bytes,
         cancel_event=request.cancel_event,
@@ -417,7 +418,8 @@ class SandboxedSkillExecutor:
         outputs: tuple[OutputFile, ...] = ()
         try:
             outputs = await collect_outputs_async(
-                output_dir, request.output_limits, workspace_root=workspace
+                output_dir, request.output_limits, workspace_root=workspace,
+                task_attempt=request.task_attempt,
             )
         except SkillOutputLimitError as exc:
             outputs = exc.partial
@@ -535,6 +537,8 @@ def _prepare_workspace(request: SkillExecutionRequest, package_root: Path) -> tu
         )
     data_dir = workspace / _WORKSPACE_DATA
     output_dir = workspace / _WORKSPACE_OUTPUTS / execution_id
+    if request.task_attempt is not None:
+        output_dir /= task_attempt_directory(request.task_attempt)
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
