@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC
 from typing import Any
 
 import pytest
@@ -725,7 +726,7 @@ def test_mcp_adjudication_missing_adjudicator_warns(
     from muad_agent_runtime.application import executor as executor_module
 
     monkeypatch.setattr(
-        executor_module, "_frozen_tool_policy", lambda request: (lambda call: None)
+        executor_module, "_frozen_tool_policy", lambda request, **_kw: (lambda call: None)
     )
     with caplog.at_level(logging.WARNING):
         result = executor_module._adjudication_policy(
@@ -743,7 +744,7 @@ def test_mcp_adjudication_disabled_does_not_warn(
     from muad_agent_runtime.application import executor as executor_module
 
     monkeypatch.setattr(
-        executor_module, "_frozen_tool_policy", lambda request: (lambda call: None)
+        executor_module, "_frozen_tool_policy", lambda request, **_kw: (lambda call: None)
     )
     with caplog.at_level(logging.WARNING):
         executor_module._adjudication_policy(
@@ -755,7 +756,7 @@ def test_mcp_adjudication_disabled_does_not_warn(
 @pytest.mark.integration
 async def test_adjudication_columns_persist_into_tool_call_audit() -> None:
     """F-02：审核三列（decision/ref/final_hash）与 diagnostic 真实落库，不是只过内存。"""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     await _writer().record_tool_call(
         tool_call_id="call-adj-1",
@@ -764,7 +765,7 @@ async def test_adjudication_columns_persist_into_tool_call_audit() -> None:
         prepared_args_hash="sha256:abc",
         args_preview_json={"command": "rm -rf /"},
         status="OK",
-        start_time=datetime.now(timezone.utc),
+        start_time=datetime.now(UTC),
         adjudication_decision="block",
         adjudicator_ref="so:libmuad_adjudicate.so@abc123456789",
         final_command_hash="sha256:deadbeef",

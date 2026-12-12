@@ -1,6 +1,5 @@
 """TASK-012：技能/批处理运行期 argv 审核 glue（与 C-01 同源、复用 evaluate_text）。"""
 
-import pytest
 
 from muad_agent_core.adjudication import AdjudicationBackendKind
 from muad_agent_core.adjudication.contracts import AdjudicationVerdict

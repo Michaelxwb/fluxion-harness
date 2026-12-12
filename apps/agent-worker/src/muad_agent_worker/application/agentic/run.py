@@ -58,7 +58,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ...infrastructure.console_credentials import ConsoleCredentialClient
 from ...infrastructure.mcp_artifact_writer import TaskMcpArtifactWriter
 from ...infrastructure.mcp_audit import DatabaseMcpAudit
-from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ...infrastructure.models.task import TaskEvent, TaskExecution, TaskExecutionCheckpoint
 from ...infrastructure.task_artifact_client import TaskArtifactClient
 from ...infrastructure.task_capacity_client import TaskCapacityClient
@@ -67,6 +66,7 @@ from ...infrastructure.task_operation_client import (
     TaskOperationError,
     operation_result_content,
 )
+from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
 from ..task_events import EntityType, TaskEventType

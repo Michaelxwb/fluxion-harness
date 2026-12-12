@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from muad_agent_core.adjudication import (
     AdjudicationSettings,
     BuiltinVerifyAdjudicationBackend,
@@ -169,7 +168,6 @@ def _cmdinspect_server_dict() -> dict:
 
 async def test_snapshot_factory_builds_mcp_backend() -> None:
     import httpx
-
     from muad_agent_worker.application.agentic.mcp import SnapshotMcpAdjudicatorFactory
 
     server = _cmdinspect_server_dict()

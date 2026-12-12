@@ -81,7 +81,7 @@ class SoAdjudicationBackend:
             raw = await asyncio.wait_for(
                 asyncio.to_thread(self._invoke, payload), timeout=_CALL_TIMEOUT_SECONDS
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return unavailable_verdict(self.adjudicator_ref, "so_timeout")
         except Exception as exc:  # 原生崩溃隔离不了的异常也兜住
             return unavailable_verdict(self.adjudicator_ref, type(exc).__name__)

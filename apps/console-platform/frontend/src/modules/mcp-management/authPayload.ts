@@ -3,6 +3,15 @@ import type { McpAuthConfig } from './services/mcpServers';
 /** Placeholder shown in the JSON editor for an already stored secret. */
 export const SECRET_PLACEHOLDER = '${auth_secret}';
 
+/** Parse the capabilities JSON editor text. Throws on invalid JSON or non-array. */
+export function parseCapabilitiesJson(raw: string): unknown[] {
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error('capabilities must be an array');
+  }
+  return parsed;
+}
+
 export interface McpAuthPayload {
   auth_config: McpAuthConfig;
   auth_secret?: string;

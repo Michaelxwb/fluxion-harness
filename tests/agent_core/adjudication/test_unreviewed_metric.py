@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from muad_agent_core.adjudication import metrics as adjudication_metrics
 from muad_agent_core.tools import (
     PreparedToolCall,
     ToolDefinition,
@@ -18,7 +19,6 @@ from muad_agent_runtime.application.adjudication import (
     AdjudicationSettings,
     AdjudicationVerdict,
 )
-from muad_agent_core.adjudication import metrics as adjudication_metrics
 from muad_contracts.tool_runtime import ToolRetrySafety
 
 

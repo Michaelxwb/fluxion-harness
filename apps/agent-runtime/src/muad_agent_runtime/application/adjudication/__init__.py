@@ -4,7 +4,7 @@ from muad_agent_core.adjudication import *  # noqa: F401,F403
 from muad_agent_core.adjudication import __all__ as _SHARED_ALL
 from muad_agent_core.adjudication.metrics import install_recorder as _install_recorder
 
-from ...metrics import ADJUDICATION_UNREVIEWED_METRIC, record_counter as _record_counter
+from ...metrics import record_counter as _record_counter
 from .card import (
     COMMAND_REVIEW_INTERRUPT,
     command_review_prompt,

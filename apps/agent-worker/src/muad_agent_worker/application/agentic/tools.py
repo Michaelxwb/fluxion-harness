@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -60,6 +59,7 @@ from muad_contracts import (
     ToolRetrySafety,
 )
 from muad_contracts.skill_invocation import validate_skill_argv
+from muad_logging import get_logger
 from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES, RESOURCE_PAGE_LINES
 
 from .mcp import (
@@ -379,7 +379,7 @@ def _register_task_query(
         allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
 
 
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = get_logger(__name__)
 
 #: 任务通道审核开关。默认关闭：不改变既有任务行为；显式开启后任务按无人值守全拒。
 TASK_ADJUDICATION_ENV = "MUAD_ADJUDICATION_TASKS_ENABLED"

@@ -95,7 +95,9 @@ def _policy(
     )
 
 
-async def _resolved_outcomes(async_tool_database: Any, raw_input: str, call_id: str) -> tuple[dict[str, Any], ...]:
+async def _resolved_outcomes(
+    async_tool_database: Any, raw_input: str, call_id: str
+) -> tuple[dict[str, Any], ...]:
     factory, run, _identity, submission_id = await source(async_tool_database)
     async with factory() as session:
         interrupt = _review_interrupt(run, call_id)

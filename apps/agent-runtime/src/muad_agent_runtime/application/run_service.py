@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, NoReturn, cast
 
 import sqlalchemy as sa
+from muad_agent_core.adjudication.settings import AdjudicationSettings
 from muad_agent_core.agent import (
     AgentPolicy,
     RunnerEmptyReply,
@@ -116,8 +117,6 @@ from ..metrics import (
     record_reason,
 )
 from .activity_messages import activity_messages
-from muad_agent_core.adjudication.settings import AdjudicationSettings
-
 from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .async_tools.continuation_service import (
     ExecutionIdentity,

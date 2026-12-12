@@ -8,8 +8,8 @@ from muad_api.context import current_locale
 from muad_contracts import (
     AdmissionMaterialsRequest,
     ResolveCredentialsRequest,
-    ResolveMcpCredentialsRequest,
     ResolveDefinitionRequest,
+    ResolveMcpCredentialsRequest,
     ResolveModelRequest,
     RuntimeExecutionRef,
     ScheduleAdmissionRequest,

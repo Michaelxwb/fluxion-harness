@@ -12,7 +12,6 @@ from muad_agent_runtime.application.adjudication import (
 )
 
 
-
 def test_allow_maps_to_allowed() -> None:
     decision = map_verdict(AdjudicationVerdict("allow"), command_id="c", final_command_text="ls")
     assert decision.allowed is True
@@ -20,7 +19,9 @@ def test_allow_maps_to_allowed() -> None:
 
 
 def test_block_maps_to_denied_with_reason() -> None:
-    decision = map_verdict(AdjudicationVerdict("block", "destructive"), command_id="c", final_command_text="ls")
+    decision = map_verdict(
+        AdjudicationVerdict("block", "destructive"), command_id="c", final_command_text="ls"
+    )
     assert decision.allowed is False
     assert decision.reason == "destructive"
     assert decision.error_code == COMMAND_BLOCKED
@@ -34,7 +35,9 @@ def test_review_raises_signal() -> None:
 
 
 def test_unavailable_maps_to_fail_closed() -> None:
-    decision = map_verdict(AdjudicationVerdict("unavailable", "backend down"), command_id="c", final_command_text="ls")
+    decision = map_verdict(
+        AdjudicationVerdict("unavailable", "backend down"), command_id="c", final_command_text="ls"
+    )
     assert decision.allowed is False
     assert decision.reason == "backend down"
     assert decision.error_code == COMMAND_ADJUDICATOR_UNAVAILABLE

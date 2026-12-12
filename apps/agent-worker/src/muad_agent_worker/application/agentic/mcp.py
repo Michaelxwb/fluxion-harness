@@ -282,7 +282,7 @@ class SnapshotMcpAdjudicatorFactory:
         self._credentials = credential_resolver
         self._mcp_http = mcp_http
 
-    async def __call__(self, task: Any) -> "AdjudicationBackend | None":
+    async def __call__(self, task: Any) -> AdjudicationBackend | None:
         from muad_agent_core.adjudication import COMMAND_ADJUDICATOR
 
         snapshot = getattr(task, "execution_snapshot_json", None) or {}
@@ -294,7 +294,8 @@ class SnapshotMcpAdjudicatorFactory:
         tenant_id = getattr(task, "tenant_id", None)
         if not selected:
             logger.warning(
-                "skill MCP adjudicator unavailable: no COMMAND_ADJUDICATOR server in snapshot (mcp_servers=%d keys=%s)",
+                "skill MCP adjudicator unavailable: no COMMAND_ADJUDICATOR server "
+                "in snapshot (mcp_servers=%d keys=%s)",
                 len(servers),
                 [s.key for s in servers],
             )

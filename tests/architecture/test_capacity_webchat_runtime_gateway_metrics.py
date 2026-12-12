@@ -115,6 +115,10 @@ ALLOWED_LABEL_NAMES = frozenset(
         "hit",
         "layer",
         "mode",
+        # 审核结果与降级策略均为封闭枚举（allow/block/review/unavailable；
+        # FAIL_CLOSED/REQUIRE_HUMAN/FAIL_OPEN），属低基数维度。
+        "decision",
+        "on_unavailable",
         "code",
         # 纯进度帧的 event 是 SseProgressEvent 封闭枚举（run.tool/run.stage）。
         "event",

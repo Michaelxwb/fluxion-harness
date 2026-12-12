@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
 from muad_agent_core.tools import (
     PreparedToolCall,
     ToolDefinition,
@@ -80,7 +79,10 @@ def _call(tool_name: str, command: str = "ls", target: str | None = None) -> Pre
 
 async def test_execute_external_is_adjudicated() -> None:
     backend = _RecordingBackend(AdjudicationVerdict("block", "no"))
-    policy = _policy(backend, {"execute": _definition("execute", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)})
+    policy = _policy(
+        backend,
+        {"execute": _definition("execute", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)},
+    )
     decision = await policy(_call("execute"))
     assert decision.allowed is False
     assert backend.requests[0].command_text == "ls"
@@ -90,7 +92,10 @@ async def test_execute_external_is_adjudicated() -> None:
 
 async def test_skill_target_marks_source_skill() -> None:
     backend = _RecordingBackend(AdjudicationVerdict("allow"))
-    policy = _policy(backend, {"execute": _definition("execute", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)})
+    policy = _policy(
+        backend,
+        {"execute": _definition("execute", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)},
+    )
     await policy(_call("execute", target="skill"))
     assert backend.requests[0].source == "SKILL"
 
@@ -152,7 +157,10 @@ async def test_backend_error_becomes_unavailable_fail_closed() -> None:
         async def adjudicate(self, request: AdjudicationRequest) -> AdjudicationVerdict:
             raise RuntimeError("down")
 
-    policy = _policy(_Boom(AdjudicationVerdict("allow")), {"execute": _definition("execute", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)})
+    policy = _policy(
+        _Boom(AdjudicationVerdict("allow")),
+        {"execute": _definition("execute", ToolEffect.EXTERNAL, ToolRetrySafety.NON_RETRYABLE)},
+    )
     decision = await policy(_call("execute"))
     assert decision.allowed is False
     assert decision.error_code == "COMMAND_ADJUDICATOR_UNAVAILABLE"

@@ -7,7 +7,12 @@ import { apiErrorBody, newRequestId } from '../../api/client';
 import { useAuth } from '../../auth/AuthContext';
 import { FormModal } from '../../components/common/FormModal';
 import { Tips } from '../../components/common/Tips';
-import { buildAuthPayload, headersIssueKey, headersJsonForServer } from './authPayload';
+import {
+  buildAuthPayload,
+  headersIssueKey,
+  headersJsonForServer,
+  parseCapabilitiesJson
+} from './authPayload';
 import { McpConfigImport, type ImportedMcpConfig } from './McpConfigImport';
 import {
   createMcpServer,
@@ -106,11 +111,7 @@ export function McpFormModal(props: McpFormModalProps) {
     const rawCapabilities = (values.capabilities_json ?? '').trim();
     if (rawCapabilities) {
       try {
-        const parsed = JSON.parse(rawCapabilities);
-        if (!Array.isArray(parsed)) {
-          throw new Error('capabilities must be an array');
-        }
-        capabilities = parsed as McpCapability[];
+        capabilities = parseCapabilitiesJson(rawCapabilities) as McpCapability[];
       } catch {
         formApi.current?.setError('capabilities_json', t('mcp.form.capabilitiesInvalid'));
         Tips.error(t('mcp.form.capabilitiesInvalid'));

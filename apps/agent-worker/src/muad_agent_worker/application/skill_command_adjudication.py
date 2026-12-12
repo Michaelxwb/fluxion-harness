@@ -7,10 +7,10 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+# 与 agentic/聊天 `execute(target=skill)` 共用同一口径（见 `policy._command_text`）。
 from muad_agent_core.adjudication import (
     AdjudicationBackend,
     AdjudicationBackendKind,
@@ -19,13 +19,12 @@ from muad_agent_core.adjudication import (
     BuiltinVerifyAdjudicationBackend,
     backend_adjudicator_ref,
     build_so_backend,
+    skill_command_text,  # noqa: F401  (re-export)
 )
 from muad_agent_core.tools import ToolPolicyDecision
+from muad_logging import get_logger
 
-# 与 agentic/聊天 `execute(target=skill)` 共用同一口径（见 `policy._command_text`）。
-from muad_agent_core.adjudication import skill_command_text  # noqa: F401  (re-export)
-
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = get_logger(__name__)
 
 
 def skill_adjudication_settings(policy: Mapping[str, Any] | None) -> AdjudicationSettings:

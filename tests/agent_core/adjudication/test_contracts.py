@@ -61,7 +61,7 @@ def test_unavailable_verdict_fills_ref_and_reason() -> None:
 
 def test_request_is_frozen_and_value_typed() -> None:
     req = _req()
-    with pytest.raises(Exception):
+    with pytest.raises(AttributeError):
         req.command_id = "x"  # type: ignore[misc]
 
 

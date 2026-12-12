@@ -3,12 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from muad_agent_runtime.application.adjudication import (
-    AdjudicationBackendKind,
-    AdjudicationSettings,
-    SoAdjudicationBackend,
-    build_so_backend,
-)
 from muad_agent_core.adjudication.contracts import (
     AdjudicationRequest,
     AdjudicationVerdict,
@@ -16,6 +10,12 @@ from muad_agent_core.adjudication.contracts import (
 from muad_agent_core.adjudication.settings import (
     AdjudicationMode,
     OnUnavailable,
+)
+from muad_agent_runtime.application.adjudication import (
+    AdjudicationBackendKind,
+    AdjudicationSettings,
+    SoAdjudicationBackend,
+    build_so_backend,
 )
 
 

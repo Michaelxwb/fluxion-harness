@@ -15,7 +15,6 @@ from muad_agent_runtime.application.adjudication import (
     find_role,
 )
 
-
 # ---------------------------------------------------------------------------
 # 鸭子类型的 server/tool（不依赖真实 McpServerDefinition）
 # ---------------------------------------------------------------------------

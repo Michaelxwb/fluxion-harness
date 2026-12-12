@@ -1,15 +1,12 @@
 """MCP Server 管理 API（API-01~API-06；discover/tools 在 TASK-004，users 在 TASK-005）。"""
 
-import logging
 import uuid
 from typing import Annotated, Any, Literal
-
-
-logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from muad_api import ApiResponse, AppError, ok, paginate
 from muad_api.error_codes import ErrorCode
+from muad_logging import get_logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..application.audit_service import AuditActor
@@ -24,6 +21,8 @@ from .deps import (
     get_mcp_catalog_cache,
     get_source_ip,
 )
+
+logger = get_logger(__name__)
 
 TenantId = AccountTenantId
 Session = Annotated[AsyncSession, Depends(get_session)]

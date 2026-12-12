@@ -104,7 +104,7 @@ def _is_blocked(command: str, depth: int = 0) -> bool:
     stripped = [tokens for tokens in stripped if tokens]
 
     # 管道右侧是 shell/解释器：`curl ... | sh`、`... | /bin/bash`
-    for left, right in zip(stripped, stripped[1:]):
+    for left, right in zip(stripped, stripped[1:], strict=False):
         left_head = _basename(left[0])
         right_head = _basename(right[0])
         if left_head in FETCHERS and right_head in INTERPRETERS:

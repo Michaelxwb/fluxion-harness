@@ -4,7 +4,6 @@
 通道完全一致的判定：启发式下限、后端裁决、`settle` 降级、无人值守 review→deny。
 """
 
-import pytest
 
 from muad_agent_core.adjudication.contracts import AdjudicationVerdict
 from muad_agent_core.adjudication.mapping import COMMAND_BLOCKED

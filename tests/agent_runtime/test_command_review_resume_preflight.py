@@ -8,7 +8,7 @@
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from muad_agent_runtime.application import run_service as rs
@@ -37,7 +37,7 @@ async def _service(monkeypatch, now: datetime):
 
 
 async def test_preflight_command_review_waiting_resume_returns_its_id(monkeypatch) -> None:
-    now = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 11, tzinfo=UTC)
     service = await _service(monkeypatch, now)
     interrupt = _review_interrupt()  # WAITING，无过期
 
