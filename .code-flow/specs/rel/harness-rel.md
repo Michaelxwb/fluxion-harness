@@ -1,5 +1,8 @@
 ---
-{"description": "关系变更与审计", "next_rule": 2}
+{
+  "description": "关系变更与审计",
+  "next_rule": 3
+}
 ---
 
 # harness-rel
@@ -7,6 +10,8 @@
 ## Rules
 
 - [RULE-rel-001] 关系类修改使用单关系 POST/DELETE 并由独立事务完成；禁止用全量 PUT 覆盖整个关系集合。
+
+- [RULE-002] 审核开关（adjudication_mode / on_unavailable）属平台设置变更：租户级设置 + 按 agent 覆盖，随 Run 快照冻结只影响新 Run；任何模式/降级策略变更须落审计（操作者/时间/变更前后值），宽松档（OBSERVE/OFF/FAIL_OPEN）另打高危告警。
 
 ## Conventions
 
@@ -24,3 +29,7 @@ Console 侧关系变更的三条稳定口径：
 ## Avoid
 
 - 违反上述任一规则的实现必须修复；与此 Spec 冲突的文档以本 Spec 与 `docs/` V1.4 为准。
+
+## Applied Deltas
+
+- {"source":"2026-11-25/mss-command-inspector-integration/mss-command-inspector-integration.md#TASK-007#DELTA-001","op":"add","rule":"RULE-002","payload_sha256":"c32d4911f0ed296222c6a2b740a4f1e66e28791f40e3daa946f74905337b9dc8","at":"2026-12-12T14:57:03.226Z"}

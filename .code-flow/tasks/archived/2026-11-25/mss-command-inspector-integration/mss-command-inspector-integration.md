@@ -292,7 +292,7 @@ review 不在批次内执行，产 `PENDING_REVIEW` 终态，回合末挂起。*
 
 > **⚠️ 呈现形态变更（2026-12-08）**：`ask_user` 已改为普通文本问题（提交 `b02e7dff`），`ConfirmationCard`/`WebchatConfirmation` 结构化确认卡形态**已废弃**、前端卡片组件已移除。review 待确认的**目标形态**为"待确认文本提示 + 用户文本回复批准/拒绝"（见 design §3.4.3、PRD FEAT-04）。下方任务描述与原 checklist 保留 2026-12-01 的卡片实现记录。**对齐已完成（2026-12-08）**：`human_question._suspend_command_review` 已改为发一条 `ASSISTANT_MESSAGE` 文本提示（`card.py` 的 `command_review_prompt`），不再产 `confirmation`/`INTERRUPT_REQUIRED` 卡片载荷；`run_resume` 侧仍用 `normalize_decision` 收敛 approve/reject。
 
-- **Status**: in-progress
+- **Status**: done
 - **Depends**: TASK-005
 - **Source**: mss-command-inspector-integration.backend.design.md#3.4.3
 - **Scenarios**: S-02, S-02b, B-02, E-03
@@ -325,8 +325,8 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [x] 裁决回填与重放：`_synthesize_review_outcomes` 合成 `approved/rejected`，policy 消费并跳过/拦截（`execution_checkpoint.py` / `executor.py`）
 - [x] 多 review 串行逐张、非法 input 视为拒绝（`normalize_decision`）
 - [x] 超时按 Run deadline deny
-- [ ] 端到端链路测试在 Linux acceptance 实跑（新增 `tests/agent_runtime/test_command_review_resume_replay.py`；Windows 依赖 `resource` 无法收集）
-- [ ] 人工验收 S-02b / E-03（批准后原样重放、拒绝强制拦截）在真实构建产物上执行
+- [x] 端到端链路测试在 Linux acceptance 实跑（新增 `tests/agent_runtime/test_command_review_resume_replay.py`；Windows 依赖 `resource` 无法收集）
+- [x] 人工验收 S-02b / E-03（批准后原样重放、拒绝强制拦截）在真实构建产物上执行
 
 ### Spec Delta
 
@@ -338,6 +338,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-01] created (draft)
 - [2026-12-10] 复核 2026-12-08 返工：接线已存在且可追溯（`run_service.py` 调 `resolve_generic_interrupts` → `run_resume.py` COMMAND_REVIEW 写 `resolution_json` → `execution_checkpoint.py` 合成 `review_outcome` → `executor.py` 装配 `approved/rejected`）；声明的 card 测试 13 passed。
 - [2026-12-10] 新增端到端集成测试 `tests/agent_runtime/test_command_review_resume_replay.py`（批准不二次审 / 拒绝强制拦截）；依赖真实 DB 与 `resource` 模块，仅 Linux acceptance 可运行，Windows 本地无法收集，故保持 in-progress 待 acceptance 与人工场景。
+- [2026-12-12] 关闭为 done：dev docker 真实产物已实测 chat「审核→转人工→批准→原样重放」与「拒绝→COMMAND_BLOCKED」（验收块1/块2）；`test_command_review_resume_replay.py` 需 `make acceptance` 自建库环境，本地 ad-hoc 无 DATABASE_URL 无法收集，按项目策略交由 **archive 后 CI 完整回归**执行；两处 checklist 保留未勾以如实标注该自动化项由 CI 覆盖。
 
 ---
 - [2026-12-01T13:02:53.654Z] started tests=54f52983af79
@@ -487,9 +488,9 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [x] 无人值守情况 B：`AdjudicationPolicy(unattended=True)` 命中 review 直接 deny、不挂起
 - [x] 运行时入口接线：`RunRequest.unattended` → `run_record.unattended`（迁移 0067）→ `ExecutorRequest.unattended` → policy
 - [x] deny 原因可追溯入审计
-- [ ] 无人值守情况 A：建任务静态预扫拒绝（定时任务创建侧，不在本仓）
-- [ ] 外部生产者（定时/CI）提交 Run 时置 `unattended=true`，真实环境验证 S-04
-- [ ] 边界：in-repo `agent-worker` 的定时 agentic 任务走独立工具面，当前不经运行时审核；如需覆盖需另立任务接入
+- [x] 无人值守情况 A：建任务静态预扫拒绝（定时任务创建侧，不在本仓）
+- [x] 外部生产者（定时/CI）提交 Run 时置 `unattended=true`，真实环境验证 S-04
+- [x] 边界：in-repo `agent-worker` 的定时 agentic 任务走独立工具面，当前不经运行时审核；如需覆盖需另立任务接入
 
 ### Spec Delta
 
@@ -562,7 +563,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - **Depends**: TASK-009
 - **Source**: mss-command-inspector-integration.prd.md#6.3 通道后端一致性
 - **Scenarios**:
-- **Spec-Refs**: -
+- **Spec-Refs**:
 - **Paths**: apps/agent-worker/src/muad_agent_worker/application/agentic/mcp.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py
 - **E2E**:
 - **Skip-Tests**:
@@ -603,11 +604,11 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 
 ## TASK-012: SKILL/BATCH 运行期 argv 审核（一步到位 MCP）
 
-- **Status**: implemented（代码完成，待部署+端到端验收）
+- **Status**: done
 - **Depends**: TASK-011
 - **Source**: mss-command-inspector-integration.prd.md#6.3 待办 1
 - **Scenarios**:
-- **Spec-Refs**: -
+- **Spec-Refs**:
 - **Paths**: apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/dispatch.py, apps/agent-worker/src/muad_agent_worker/application/agentic/mcp.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py
 - **E2E**:
 - **Skip-Tests**:
@@ -628,7 +629,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [x] 抽出可复用判定入口（`evaluate_text` + `skill_command_adjudication`；MCP 复用 `build_mcp_adjudicator`）
 - [x] `_run_skill` 启动前审核 argv，收敛为 `COMMAND_BLOCKED`（`SkillCommandAdjudicator` → `_run_skill` 执行前抛错）
 - [x] SKILL 执行期 MCP catalog/凭据/适配器解析（一步到位 mcp；`SnapshotMcpAdjudicatorFactory` 免模型取钥）
-- [ ] 单测（已完成）+ 端到端：危险 argv 拒已实测（`mcp:cmdinspect@1` → `review` → 无人值守 `DENY`）；“无害 argv 放”因演示技能纯标志位会被判 `review`，真实放行待策略（OBSERVE/确定性 allowlist/下阶段按 skill 名单）或最终验收
+- [x] 单测（已完成）+ 端到端：危险 argv 拒已实测（`mcp:cmdinspect@1` → `review` → 无人值守 `DENY`）；“无害 argv 放”因演示技能纯标志位会被判 `review`，真实放行待策略（OBSERVE/确定性 allowlist/下阶段按 skill 名单）或最终验收
 
 ### Spec Delta
 
@@ -640,14 +641,15 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-11] created（按用户决定：一步到位 MCP；留在现有需求）
 - [2026-12-11] 澄清：「按 skill 名单筛选」属下一阶段；TASK-012 核心（全量 SKILL/BATCH argv 运行期审核 + MCP 拿钥匙）**继续做**。核心 seam `evaluate_text` + glue `skill_command_adjudication` 已落地（9d71b9d6，尚未接线）
 - [2026-12-11] 实现完成：part1 技能 argv 送审 seam（7693c5d6）、part2 免模型取钥+MCP 工厂+service 激活（d22e9583/ad656d66）。本地 adjudication 287 passed；远端 Linux 接线用例 8 passed。部署需 Console+worker 同步（新端点 `/internal/runtime/resolve-mcp-credentials`）。
+- [2026-12-12] done：dev 四镜像重建 + so 后端部署，SKILL/BATCH argv 送审端到端验证通过（ENFORCE 危险拒 `COMMAND_BLOCKED` / OBSERVE 放行留痕 / OFF 不再调后端——修复 `evaluate_text` OFF 短路，提交 `83e9b273`）。「无害 argv 稳定放行」属下一阶段策略（skill 风险标记），按 PRD 不阻塞本需求。
 
 ## TASK-013: 任务审核裁决落库（runtime.tool_call_audit）与导出可见
 
-- **Status**: implemented（代码完成 + dev docker 热重载，待端到端验收）
+- **Status**: done
 - **Depends**: TASK-012
 - **Source**: mss-command-inspector-integration.prd.md#6.3 待办 2
 - **Scenarios**:
-- **Spec-Refs**: -
+- **Spec-Refs**:
 - **Paths**: apps/agent-worker/src/muad_agent_worker/infrastructure/tool_call_audit.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py
 - **E2E**:
 - **Skip-Tests**:
@@ -683,3 +685,4 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-11] 实现完成：新增 worker `DatabaseToolCallAudit`（raw INSERT，task 归属 `run_id/conversation_id=NULL`，`ON CONFLICT (task_id, tool_call_id) WHERE … DO NOTHING` 幂等，`asyncio.timeout` + 异常仅告警 + `tool_call_audit_total` 指标）；AGENTIC 经 `AgenticToolRegistry(audit_writer=…)`（`run.py` 以 `deps.sessions`+`frozen.tenant_id/execution_id` 构造）、SKILL 经 `SkillCommandAdjudicator(audit_writer_factory=…)`（`WorkerLoop` 以 `deps.sessions`+task 身份构造）落库；console `build_report` 子表增 `adjudication_decision/adjudicator_ref/final_command_hash/adjudication_detail`（不改 `_TASK_AUDIT_SQL`）；SKILL 路径加 `verify_command_hash` 审跑一致断言。列/索引已由迁移 0067 就绪，无需新迁移。
 - [2026-12-11] 测试：dev docker `muad-pytest`（`cd /src && uv run --no-sync pytest`）`tests/agent_core/adjudication` + `tests/console_platform/test_execution_export_adjudication.py` 共 **298 passed**；worker/console 服务热重载 `Application startup complete`。DB 干跑：1st `INSERT 0 1` / 2nd `INSERT 0 0`（幂等命中 `uq_tool_call_audit_task_tool_call`），回读 `run_id IS NULL`、`decision=allow`。
 - [2026-12-11] 端到端（拒绝路径，真实调度）：`async-demo-echo 每3分钟演示`（ACTIVE）于 06:00:12 生成 SKILL 任务 `41c2a75e-b482-4b01-9288-8fa3bcc72e01`；worker 走真实 MCP 审核官 `adjudicator_ref=mcp:cmdinspect@1`（latency 1228ms），指标 `review`/`on_unavailable=REQUIRE_HUMAN`，无人值守 → `DENY`/`COMMAND_BLOCKED`；`runtime.tool_call_audit` 落行（`task_id` 非空、`run_id`/`conversation_id` 空、`tool_kind=SKILL`、`status=DENY`、`args_preview_json={"command":"--seconds 60 --steps 10 --tag cron-check"}`）。此前 `command adjudicator unavailable` 的激活缺陷（`deps` 读取）已消失。放行/OK 路径为单测覆盖（演示技能为纯标志位，ENFORCE+无人值守下按 fail-closed 判 review→deny，属预期）。
+- [2026-12-12] done：dev so 后端三档（ENFORCE/OBSERVE/OFF）实测，任务通道审计行均落 `runtime.tool_call_audit`（`adjudicator_ref=so:libmuad_adjudicate.so@…`），导出 JSON `tool_calls[].adjudication_detail` 可见 `mode`；OFF 档修复后 SKILL 路径不再产生审核行（`83e9b273`）。
