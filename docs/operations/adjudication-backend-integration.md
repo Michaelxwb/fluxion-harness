@@ -571,3 +571,25 @@ pytest tests/agent_core/adjudication/test_task_channel_policy.py -v
 | 真实 so 源码与 C 壳 | `cmdinspect-core` 仓库（`cmd/cshared`，Go `-buildmode=c-shared`）；本仓不再内置占位实现与构建脚本 |
 | 契约测试（三形态） | `tests/agent_core/adjudication/test_backend_contract.py` |
 | so 后端与选择测试 | `tests/agent_core/adjudication/test_so_backend_and_selection.py` |
+
+---
+
+## 11. 升级已有环境（DB 迁移基线）
+
+审核/无人值守的 DDL 已合并为**末位迁移** `0069_adjudication_consolidated`（`down_revision=0067`），迁移链为 `… → 0066 → 0067(task_execution_trace_id) → 0069`，**单头 `0069`**。
+
+**全新环境（测试/生产新建库）**：直接 `alembic upgrade head`，线性到 `0069`，无需额外操作。
+
+**曾执行过旧 `0067_adjudication_fields` / `0068_run_unattended` 的环境**（`alembic_version` 指向已删除的 revision）：升级会报 `Can't locate revision identified by '00xx'`，需先做**无损基线**（先确认列，避免重复加列）：
+
+1. 查缺哪块 schema：`task.task_execution.trace_id`（来自 `0067`）；`runtime.tool_call_audit` 三列 + `runtime.run_record.unattended` + `control.mcp_server.capabilities`（来自 `0069`）。
+2. 若**只缺 `trace_id`**（审核列已在）：
+   ```bash
+   alembic stamp --purge 0066     # 清空版本表并置 0066（squash 后标准基线）
+   alembic upgrade 0067           # 补 task_execution.trace_id
+   alembic stamp 0069             # 审核合并迁移的 DDL 已应用，基线到 head
+   ```
+3. 若审核列与 `trace_id` **都已存在**：直接 `alembic stamp --purge 0069`。
+4. 校验：`alembic current` = `0069`，上述列均存在。
+
+> 注意：直接 `alembic stamp 0067` 会**跳过** `0067` 的 `trace_id` DDL，仅执行过旧审核迁移的环境会缺列；以本节"`stamp --purge 0066 → upgrade 0067 → stamp 0069`"为准（dev 环境已按此验证通过，数据无损）。
