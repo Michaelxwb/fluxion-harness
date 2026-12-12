@@ -4,7 +4,7 @@
 
 # MSSW 登录请求路径与签名路径验收场景
 
-所有场景均待执行。现场使用同一版本的 Console、Runtime 和 Worker，并准备相应平台的只读凭据。选择已声明对应平台的只读 Skill。在 Skill 执行环境中使用实际平台标识运行 `session-manager`。验收记录保留构建版本、环境、登录请求路径、TraceId 和操作结果。
+现场使用同一版本的 Console、Runtime 和 Worker，并准备相应平台的只读凭据。选择已声明对应平台的只读 Skill。在 Skill 执行环境中使用实际平台标识运行 `session-manager`。验收记录保留构建版本、环境、登录请求路径、TraceId 和操作结果。
 
 ## S-01 SIT 直连获取新 Session
 
@@ -18,17 +18,21 @@
 
 **预期** 登录 POST 到达 `/mss-auth-acl-service/v1/certification/login_agent`，服务端验签通过，登录态可用且查询返回业务结果。
 
+**现场确认（2026-12-12）** 测试环境省略 `host_header` 可以获取登录态。
+
 ## S-02 生产网关获取新 Session
 
 **负责** 生产环境验证人员与 Fluxion 测试人员。
 
 **前置** 生产网关可访问。验证人员具备编辑目标验收平台及执行只读查询的权限。
 
-1. 确认当前生产验签侧期望的路径。若仍采用旧网关口径，合并[网关配置](mssw-login-sign-path.design.md#生产网关)并保存。若已由后端服务按短路径验签，填服务实际使用的签名路径。
+1. 核对生产 Base URL，合并[网关配置](mssw-login-sign-path.design.md#生产网关)并保存。确认配置 JSON 包含 `"host_header": "inner.sangfor.com.cn"`。
 2. 在新执行中运行 `session-manager refresh --platform <平台标识>`，再用 `session-manager get-state --platform <平台标识>` 获取登录态。
 3. 执行该 Skill 的一次只读业务查询，按 TraceId 核对生产网关的新登录记录。
 
 **预期** 登录 POST 到达 `/gateway/mss-auth-acl-service/v1/certification/login_agent`，服务端验签通过，登录态可用且查询返回业务结果。
+
+**现场确认（2026-12-12）** 生产缺少 `host_header` 时返回 HTTP 302。保持签名路径和请求路径，补齐 Host 后获得登录态。只读业务查询结果本次未记录。
 
 ## E-01 拒绝显式空值或非字符串
 

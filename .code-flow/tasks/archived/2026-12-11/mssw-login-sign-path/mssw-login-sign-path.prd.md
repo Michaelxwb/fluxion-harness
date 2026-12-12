@@ -1,6 +1,6 @@
 # MSSW 登录请求路径与签名路径分离 PRD
 
-> PRD-2026-12-11-01 · v0.5 · 需求已确认
+> PRD-2026-12-11-01 · v0.6 · 补录现场登录配置
 
 ## 1. 文档控制
 
@@ -11,6 +11,7 @@
 | v0.3 | 2026-12-11 | 分开配置实际登录路径和 HMAC 签名路径，补充 PR #42 前后入口的验收 |
 | v0.4 | 2026-12-11 | 将签名路径校验简化为可省略的非空字符串 |
 | v0.5 | 2026-12-11 | 升级时同步补齐 MSSW HMAC 的签名路径，删除隐式去前缀规则 |
+| v0.6 | 2026-12-12 | 记录现场验证的生产 Host 和签名路径 |
 
 ## 2. 背景与目标
 
@@ -30,15 +31,15 @@
 
 MSSW HMAC 登录必须配置 `login_sign_path`。实际登录 POST 由平台 Base URL 和 `session_endpoint` 决定，HMAC 原样使用签名路径。查询参数和请求体沿用当前签名规则。MSSP HMAC 沿用原有网关签名规则。
 
-| 环境 | `session_endpoint` | `login_sign_path` |
-| --- | --- | --- |
-| 生产仍由旧网关验签 | `/gateway/mss-auth-acl-service/v1/certification/login_agent` | `/mss-auth-acl-service/v1/certification/login_agent` |
-| SIT 直连，PR #42 补充支持 | `/mss-auth-acl-service/v1/certification/login_agent` | `/v1/certification/login_agent` |
+| 环境 | `session_endpoint` | `login_sign_path` | `host_header` |
+| --- | --- | --- | --- |
+| 当前生产网关 | `/gateway/mss-auth-acl-service/v1/certification/login_agent` | `/v1/certification/login_agent` | `inner.sangfor.com.cn` |
+| SIT 直连，PR #42 补充支持 | `/mss-auth-acl-service/v1/certification/login_agent` | `/v1/certification/login_agent` | 可省略 |
 
 验收条件
 
 - [ ] Console 校验签名路径字段的字符串类型和非空约束。MSSW HMAC 缺少字段时，执行期报告配置错误，且没有登录请求。
-- [ ] 同一构建使用上表的两组平台配置，分别发出对应路径的真实 HTTP POST。测试服务独立校验 HMAC 并返回登录 Cookie，客户端取得可用 Session。
+- [ ] 同一构建验证网关和直连两种请求路径。测试服务独立校验所配置的 HMAC 路径并返回登录 Cookie，客户端取得可用 Session。
 - [ ] 两个 MSSW 入口使用显式签名路径登录。填写带前缀的签名路径时，HMAC 按所填路径计算，POST 地址取 `session_endpoint`。
 - [ ] 添加、修改或移除签名配置后，下次获取登录态使用当前配置，旧配置生成的缓存 Session 失效。
 - [ ] MSSP 现有 HMAC 登录及 MSSW 现有 JSON 登录通过回归。签名失败沿用现有错误契约。
@@ -50,7 +51,7 @@ MSSW HMAC 登录必须配置 `login_sign_path`。实际登录 POST 由平台 Bas
 
 ## 7. 依赖与评审项
 
-现场验收需要可访问的生产网关与 SIT 直连入口、具备只读权限的有效凭据，以及各环境服务端的验签路径。表中签名路径基于 2026-11-23 联调记录。若当前生产由后端服务以短路径验签，生产应配置该服务实际使用的短路径。
+现场验收需要可访问的生产网关与 SIT 直连入口、具备只读权限的有效凭据，以及各入口对应的 Host 和签名路径。上表记录已验证的登录配置，Base URL 见对应环境的设计示例。
 
 ## 8. Existing Spec Constraints
 
