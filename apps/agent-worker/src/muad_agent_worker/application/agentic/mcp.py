@@ -236,7 +236,7 @@ class McpAdjudicationAdapter:
         from muad_contracts import ToolRetrySafety
 
         retry = (
-            ToolRetrySafety.RETRYABLE
+            ToolRetrySafety.IDEMPOTENT
             if tool.retry_safety.strip().upper() == "RETRYABLE"
             else ToolRetrySafety.NON_RETRYABLE
         )

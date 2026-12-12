@@ -426,7 +426,7 @@ def _build_task_adjudication(
     settings = task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
     if not settings.enabled:
         return None
-    backend = None
+    backend: AdjudicationBackend | None = None
     if settings.backend is AdjudicationBackendKind.SO:
         # build_so_backend 是惰性构造：路径空/库缺失都不抛，真正可用性在调用点判定。
         backend = build_so_backend(settings.so_path)
@@ -982,7 +982,9 @@ def _retry_safety(tool: SnapshotTool | None) -> ToolRetrySafety:
         return ToolRetrySafety.NON_RETRYABLE
 
 
-def policy_for(agentic: AgenticToolRegistry) -> Callable[[PreparedToolCall], ToolPolicyDecision]:
+def policy_for(
+    agentic: AgenticToolRegistry,
+) -> Callable[[PreparedToolCall], ToolPolicyDecision | Awaitable[ToolPolicyDecision]]:
     return agentic.policy
 
 

@@ -20,6 +20,7 @@ import ctypes
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 from .contracts import (
     DECISIONS,
@@ -41,7 +42,7 @@ class SoAdjudicationBackend:
     def __init__(self, path: str) -> None:
         self._error = ""
         self._lib: ctypes.CDLL | None = None
-        self._free: ctypes._CFuncPtr | None = None  # type: ignore[attr-defined]
+        self._free: Any | None = None
         if not path:
             self._error = "so_path_unset"
         else:
@@ -116,7 +117,7 @@ class SoAdjudicationBackend:
         decision = data.get("decision") if isinstance(data, dict) else None
         if decision not in DECISIONS:
             return unavailable_verdict(self.adjudicator_ref, "bad_decision")
-        resolved: AdjudicationDecision = decision  # type: ignore[assignment]
+        resolved: AdjudicationDecision = decision
         reason = data.get("reason") if isinstance(data, dict) else ""
         source = data.get("source") if isinstance(data, dict) else ""
         return AdjudicationVerdict(

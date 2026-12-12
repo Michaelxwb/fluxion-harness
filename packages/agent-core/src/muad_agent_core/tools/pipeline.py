@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from time import monotonic
-from typing import Protocol
+from typing import Protocol, cast
 from uuid import UUID
 
 import jsonschema
@@ -376,7 +376,7 @@ class ToolExecutionPipeline:
                     message=review.reason or "command requires human review",
                     retryable=False,
                 ),
-                review.audit,
+                cast("Mapping[str, JsonValue] | None", review.audit),
             )
             raise
         except Exception as exc:
@@ -515,9 +515,10 @@ class ToolExecutionPipeline:
                 from ..adjudication.audit import AuditConsistencyError, verify_command_hash
 
                 command = call.arguments.get("command")
-                if isinstance(command, str):
+                final_command_hash = audit.get("final_command_hash")
+                if isinstance(command, str) and isinstance(final_command_hash, str):
                     try:
-                        verify_command_hash(audit["final_command_hash"], command)
+                        verify_command_hash(final_command_hash, command)
                     except AuditConsistencyError as exc:
                         identity = self._call(call)
                         result = ToolResult(

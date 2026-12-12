@@ -2073,7 +2073,8 @@ class ToolCallRecorder:
                     event.outcome
                 )
                 adjudication = adjudication_columns(event.audit)
-                diagnostic = merge_adjudication_diagnostic(diagnostic, event.audit)
+                merged_diagnostic = merge_adjudication_diagnostic(diagnostic, event.audit)
+                diagnostic = dict(merged_diagnostic) if merged_diagnostic is not None else None
                 await self._safe_record_audit(
                     tool_call_id=call.call_id,
                     tool_name=call.tool_name,
@@ -2217,7 +2218,8 @@ class ToolCallRecorder:
             outcome = record.outcome
             retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(outcome)
             adjudication = adjudication_columns(record.audit)
-            diagnostic = merge_adjudication_diagnostic(diagnostic, record.audit)
+            merged_diagnostic = merge_adjudication_diagnostic(diagnostic, record.audit)
+            diagnostic = dict(merged_diagnostic) if merged_diagnostic is not None else None
             await self._safe_record_audit(
                 tool_call_id=call_id,
                 tool_name=record.definition.name,

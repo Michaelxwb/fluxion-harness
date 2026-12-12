@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import builtins
 import uuid
 from typing import Any, cast
 
@@ -60,7 +61,7 @@ class ModelCredentialRepository:
         return credential
 
     async def get_many(
-        self, tenant_id: str, credential_ids: list[uuid.UUID]
+        self, tenant_id: str, credential_ids: builtins.list[uuid.UUID]
     ) -> dict[uuid.UUID, ModelCredential]:
         """批量取凭据：冻结池成员要的是**凭证版本**，避免逐成员 N 次查询。"""
         if not credential_ids:

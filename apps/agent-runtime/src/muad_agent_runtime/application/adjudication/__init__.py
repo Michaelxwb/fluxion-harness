@@ -12,12 +12,13 @@ from .card import (
 )
 from .replay import approved_call_ids, rejected_call_ids
 
+
 # 运行时是唯一需要真实指标的宿主；worker 侧保持共享包的 no-op（或按需安装）。
-_install_recorder(
-    lambda name, amount=1, labels=None: _record_counter(
-        name, amount=amount, labels=labels or {}
-    )
-)
+def _install_runtime_recorder(name: str, amount: float, labels: dict[str, str]) -> None:
+    _record_counter(name, amount=amount, labels=labels)
+
+
+_install_recorder(_install_runtime_recorder)
 
 __all__ = [
     *_SHARED_ALL,

@@ -12,6 +12,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import Any
 
 from muad_contracts.tool_runtime import ToolRetrySafety
 
@@ -94,9 +95,10 @@ def _argv_list(raw: object) -> list[str]:
     """解析 `execute(target=skill)` 的 argv：可能是 list/tuple，也可能是 JSON 字符串。"""
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
+            decoded = json.loads(raw)
         except (ValueError, TypeError):
             return [raw]
+        raw = decoded
     if isinstance(raw, (list, tuple)):
         return [str(item) for item in raw]
     return []
@@ -186,14 +188,14 @@ class AdjudicationPolicy:
             if self.base_policy is not None:
                 base = self.base_policy(call)
                 if hasattr(base, "__await__"):
-                    base = await base  # type: ignore[misc]
+                    base = await base
                 if not base.allowed:
                     return base
             return ToolPolicyDecision(True)
         if self.base_policy is not None:
             base = self.base_policy(call)
             if hasattr(base, "__await__"):
-                base = await base  # type: ignore[misc]
+                base = await base
             if not base.allowed:
                 return base
         if not self.settings.enabled or self.settings.mode is AdjudicationMode.OFF:
@@ -307,7 +309,8 @@ class AdjudicationPolicy:
             # 降级可见性（NFR-SEC-02）：按裁决/档位计数，告警对 `decision!="allow"` 触发。
             adjudication_metrics.record_counter(
                 adjudication_metrics.ADJUDICATION_UNREVIEWED_METRIC,
-                labels={
+                1.0,
+                {
                     "decision": verdict.decision,
                     "mode": self.settings.mode.value,
                     "on_unavailable": self.settings.on_unavailable.value,
@@ -337,7 +340,7 @@ class AdjudicationPolicy:
 
     def _audit_meta(
         self, verdict: AdjudicationVerdict, request: AdjudicationRequest, latency_ms: int
-    ) -> dict:
+    ) -> dict[str, Any]:
         diagnostic = AdjudicationDiagnostic(
             decision=verdict.decision,
             reason=_controlled_reason(verdict),
