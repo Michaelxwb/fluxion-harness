@@ -79,3 +79,37 @@ async def test_evaluate_text_unavailable_unattended_denies() -> None:
     )
     # 后端不可用 + REQUIRE_HUMAN（默认）+ 无人值守 → deny。
     assert decision.allowed is False
+
+
+async def test_evaluate_text_off_skips_backend_and_allows() -> None:
+    backend = _Backend("review")
+    policy = AdjudicationPolicy(
+        base_policy=None,
+        backend=backend,
+        adjudicator_ref="mcp:test@1",
+        settings=AdjudicationSettings(mode=AdjudicationMode.OFF),
+        unattended=True,
+    )
+    decision = await policy.evaluate_text(
+        command_text="chmod 777 /etc/passwd", tool_name="skill", call_id="c6", source="SKILL"
+    )
+    # 与 __call__ 同口径：OFF 不调后端、不落审核，直接放行（不写 review 审计）。
+    assert decision.allowed is True
+    assert decision.audit is None
+    assert backend.requests == []
+
+
+async def test_evaluate_text_disabled_skips_backend_and_allows() -> None:
+    backend = _Backend("block")
+    policy = AdjudicationPolicy(
+        base_policy=None,
+        backend=backend,
+        adjudicator_ref="mcp:test@1",
+        settings=AdjudicationSettings(enabled=False),
+        unattended=True,
+    )
+    decision = await policy.evaluate_text(
+        command_text="rm -rf /tmp/x", tool_name="skill", call_id="c7", source="SKILL"
+    )
+    assert decision.allowed is True
+    assert backend.requests == []

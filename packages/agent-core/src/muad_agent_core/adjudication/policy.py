@@ -237,7 +237,12 @@ class AdjudicationPolicy:
         复用与聊天/任务通道**完全一致**的判定：启发式 block/review 下限、后端裁决、
         `settle` 降级矩阵，以及 `unattended` 下 review→deny。技能 argv 一律送审，
         不套用 `_should_adjudicate`（那依赖工具注册表）。
+
+        部署级关闭 / `OFF` 与 `__call__` 同口径：不调后端、不落审核。否则任务/skill
+        通道会在 OFF 下仍调用后端并写出一条 review 审计，与 chat 行为不一致。
         """
+        if not self.settings.enabled or self.settings.mode is AdjudicationMode.OFF:
+            return ToolPolicyDecision(True)
         request = AdjudicationRequest(
             command_id=call_id,
             command_text=command_text,
