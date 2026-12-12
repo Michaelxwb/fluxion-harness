@@ -419,7 +419,7 @@ so 的 ABI 与参考实现由 `cmdinspect-core` 仓库提供（`cmd/cshared`）�
 
 生产镜像应**内置** so，不依赖宿主机挂载。维护分四件事：产物归谁、怎么进镜像、怎么升级回滚、内容与机制怎么分离。
 
-> 说明：当前实现采用**运行时挂载**（见 §7.3 第 5 点），镜像不再 `COPY` 制品；本节是制品库/镜像内建的目标方案留档。
+> 说明：镜像内建已落地（见本节第 5 点：CI 构建期用 `sfspm` 从制品库拉取并 `COPY` 进镜像，拉取失败自动降级）。dev/本地也可用运行时挂载（§7.3 第 5 点），两者互不冲突。
 
 **1) 产物归属：core 仓库产出，fluxion 消费**
 
@@ -461,13 +461,15 @@ RUN chmod 755 /app/lib/libmuad_adjudicate.so
 
 so 只编机制；prompt（Catalog/Scene）、外部规则、模型参数都走配置（§6.2）。因此日常调判定口径**不改镜像、不重编 so**，只改配置/文件并重启进程即可。
 
-**5) 短期落地（当前采用）：运行时挂载，不打进镜像**
+**5) 当前落地：CI 构建期从制品库拉取并打入镜像（拉取失败自动降级，不阻断构建）**
 
-制品不放进本仓、也不打进任何镜像。部署侧把 `cmdinspect-core` 编译出的 `libmuad_adjudicate.so` 放到宿主机，并挂载/拷贝到 `MUAD_ADJUDICATION_SO_PATH` 指向的路径即可：
+发布镜像链（千流 `build/docker-build/task-release-<svc>.sh` → `build-image.sh` → `build/docker-build/Dockerfile.<svc>`）在 `docker build` 前用 `sfspm download` 从内网制品库拉取制品，**解包取出 `libmuad_adjudicate.so`**（制品形态是 `.tar.gz`，内含 `<pkg>-<version>-linux-amd64/libmuad_adjudicate.so`；脚本同时兼容裸 `.so`），暂存到 `build/docker-build/so-vendor/`，再由 Dockerfile `COPY` 到 `/app/lib/libmuad_adjudicate.so` 并 `chmod 755`：
 
-- 镜像里不再 `COPY` 该文件（`build/docker-build/Dockerfile.agent-runtime` 与 `apps/*/Dockerfile` 已移除）；
-- 文件缺失时 so 后端按 `unavailable` 收敛（受 `on_unavailable` 控制），不会因构建缺文件而失败；
-- 升级即替换宿主机上的文件并重启进程；回滚即换回旧文件。
+- 坐标/凭据全部走环境变量：`AUTH_TOKEN`（千流已注入）+ `MUAD_SO_REPOSITORY` + `MUAD_SO_PACKAGE`；`MUAD_SO_VERSION`（空=最新）、`MUAD_SO_SHA256`（可选额外校验；sfspm 自带 md5 校验）。
+- **失败不阻断构建**：token/坐标缺失、sfspm 安装失败、下载失败、产物为空、或解包后取不到有效 ELF 时，脚本写入 0 字节占位文件，`COPY` 仍成功、镜像照常产出；此时文件非有效 ELF，运行期 so 后端加载失败即返回 `unavailable`，由 `MUAD_ADJUDICATION_ON_UNAVAILABLE` 决定 `FAIL_CLOSED/REQUIRE_HUMAN/FAIL_OPEN`（`so_backend.py` 构造不抛异常）。
+- 仅 `agent-runtime` / `agent-worker` 两个镜像打入 so（审核装配点）；`apps/*/Dockerfile`（GitHub Actions 发布链）不带 so，运行时降级。
+- dev/本地仍可用"运行时挂载"（把 so 放到宿主机并挂到 `MUAD_ADJUDICATION_SO_PATH`），与镜像内置互不冲突。
+- `so-vendor/` 内容被 `.gitignore` 忽略，仅提交 `.gitkeep`，保证目录存在、`COPY` 在未拉取时也能成功。
 
 ---
 

@@ -59,6 +59,21 @@ class ModelCredentialRepository:
         )
         return credential
 
+    async def get_many(
+        self, tenant_id: str, credential_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, ModelCredential]:
+        """批量取凭据：冻结池成员要的是**凭证版本**，避免逐成员 N 次查询。"""
+        if not credential_ids:
+            return {}
+        rows = await self._session.scalars(
+            select(ModelCredential).where(
+                ModelCredential.id.in_(credential_ids),
+                ModelCredential.tenant_id == tenant_id,
+                ModelCredential.is_deleted.is_(False),
+            )
+        )
+        return {row.id: row for row in rows}
+
     async def find_by_key(self, tenant_id: str, key: str) -> ModelCredential | None:
         credential: ModelCredential | None = await self._session.scalar(
             select(ModelCredential).where(

@@ -474,6 +474,13 @@ async def execute_agentic(
         result = await _run_kernel(
             runner, request, events, probe, resume.checkpoint if resume is not None else None
         )
+    if agentic_tools.denied:
+        # 任务通道：工具被审核拒绝（review/block → deny）即判任务失败，不允许 agent 用文字“收尾”成 COMPLETED。
+        raise AgenticError(
+            "COMMAND_BLOCKED",
+            "adjudication denied tool call(s): " + ", ".join(agentic_tools.denied[:5]),
+            retryable=False,
+        )
     final_text = result.final_text
     final_status = recorder.status
     if result.status is AgentRunStatus.COMPLETED:

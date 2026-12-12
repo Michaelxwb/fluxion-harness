@@ -30,7 +30,12 @@ COPY migrations /app/migrations
 COPY packages /app/packages
 COPY apps/agent-worker /app/apps/agent-worker
 
-# 审核 so 后端制品不入库也不打进镜像：需要时由部署侧挂载到 MUAD_ADJUDICATION_SO_PATH。
+# 审核 so 后端制品：CI（build/docker-build/build-image.sh）用 sfspm 从制品库拉取后
+# 暂存到 build/docker-build/so-vendor/，此处 COPY 进镜像。拉取失败时脚本写 0 字节
+# 占位文件，保证镜像照常产出；运行期文件缺失/非 ELF 时 so 后端降级为 unavailable，
+# 由 MUAD_ADJUDICATION_ON_UNAVAILABLE 决定 FAIL_CLOSED/REQUIRE_HUMAN/FAIL_OPEN。
+COPY build/docker-build/so-vendor/ /app/lib/
+RUN if [ -f /app/lib/libmuad_adjudicate.so ]; then chmod 0755 /app/lib/libmuad_adjudicate.so; fi
 
 RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation \
       /app/packages/* \

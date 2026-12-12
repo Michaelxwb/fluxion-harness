@@ -11,44 +11,9 @@ from collections.abc import Iterable
 from typing import Any
 
 from muad_agent_core.adjudication.heuristics import classify
-
-_COMMAND_HEADS = frozenset(
-    {
-        "curl",
-        "wget",
-        "fetch",
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "ksh",
-        "ash",
-        "fish",
-        "python",
-        "python3",
-        "perl",
-        "ruby",
-        "node",
-        "php",
-        "sudo",
-        "doas",
-        "env",
-        "busybox",
-        "xargs",
-        "eval",
-        "base64",
-        "openssl",
-    }
+from muad_agent_core.adjudication.skill_command import (  # noqa: F401  (re-export)
+    looks_like_command as _looks_like_command,
 )
-
-
-def _looks_like_command(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
-        return False
-    first = stripped.split(None, 1)[0]
-    base = first.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return base in _COMMAND_HEADS or first.startswith(("./", "../", "/", "~/"))
 
 
 def scan_task_command(

@@ -24,6 +24,9 @@ e2e/playwright-report/
 build/docker-build/base/vendor/*
 !build/docker-build/base/vendor/.gitkeep
 !build/docker-build/base/vendor/README.md
+# 审核 so 制品（CI 用 sfspm 拉取后暂存，产物不入库；.gitkeep 保证目录存在）
+build/docker-build/so-vendor/*
+!build/docker-build/so-vendor/.gitkeep
 
 # Skill 导入包是构建产物（./skills/package.sh 生成），不进版本库
 skills/*.zip

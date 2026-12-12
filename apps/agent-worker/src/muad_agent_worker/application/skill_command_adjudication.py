@@ -22,23 +22,10 @@ from muad_agent_core.adjudication import (
 )
 from muad_agent_core.tools import ToolPolicyDecision
 
-from .task_command_preflight import _looks_like_command
+# 与 agentic/聊天 `execute(target=skill)` 共用同一口径（见 `policy._command_text`）。
+from muad_agent_core.adjudication import skill_command_text  # noqa: F401  (re-export)
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def skill_command_text(*, argv: Sequence[str], input_json: Any) -> str:
-    """与 C-01 `scan_task_command` 同源：argv 拼接；input 仅在"看起来像命令"时并入。
-
-    `input_json` 为业务载荷（通常是 dict）时不并审，避免误扫自然语言。
-    """
-    parts: list[str] = []
-    joined = " ".join(str(arg) for arg in argv)
-    if joined.strip():
-        parts.append(joined)
-    if isinstance(input_json, str) and _looks_like_command(input_json):
-        parts.append(input_json)
-    return " && ".join(parts)
 
 
 def skill_adjudication_settings(policy: Mapping[str, Any] | None) -> AdjudicationSettings:

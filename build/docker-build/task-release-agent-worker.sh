@@ -16,6 +16,11 @@ AUTH_TOKEN="${AUTH_TOKEN:-${sfspm_token:-}}"
 : "${AUTH_TOKEN:?AUTH_TOKEN is required (Qianliu Secret)}"
 export AUTH_TOKEN
 
+# 审核 so 制品坐标（sfspm download <REPOSITORY> <PACKAGE>）；版本空=最新。
+export MUAD_SO_REPOSITORY="${MUAD_SO_REPOSITORY:-mss_release}"
+export MUAD_SO_PACKAGE="${MUAD_SO_PACKAGE:-cmdinspect-core}"
+export MUAD_SO_VERSION="${MUAD_SO_VERSION:-}"
+
 log() { printf '[release:agent-worker] %s\n' "$*"; }
 
 log "[1/2] build and push image"

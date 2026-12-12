@@ -321,3 +321,17 @@ def test_build_task_adjudication_mcp_without_adjudicator_fails_closed(
     assert policy is not None
     assert policy.backend is None
     assert policy.adjudicator_ref == "task:unavailable"
+
+
+async def test_denied_adjudication_marks_task_denied() -> None:
+    """任务通道：审核拒绝要记入 registry.denied，供 execute_agentic 判任务失败（口径 A）。"""
+    registry = _registry(_Adjudication(False, audit=_AUDIT))
+    decision = await registry.policy(_call("execute"))
+    assert decision.allowed is False
+    assert registry.denied == ["execute:COMMAND_BLOCKED"]
+
+
+async def test_allowed_adjudication_keeps_task_not_denied() -> None:
+    registry = _registry(_Adjudication(True, audit=_AUDIT))
+    await registry.policy(_call("execute"))
+    assert registry.denied == []

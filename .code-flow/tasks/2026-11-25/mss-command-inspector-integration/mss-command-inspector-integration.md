@@ -599,6 +599,7 @@ review 产标准 `interrupt.required` + `WebchatConfirmation`（命令原文+rea
 - [2026-12-11] created（本轮实现，待提交/部署/远端验证）
 - [2026-12-11] 完成并接线：`_build_task_adjudication(mcp_adjudicator=…)` + `build_registry` 透传；`SnapshotMcpAdjudicatorFactory`（MCP 免模型取钥）经 `WorkerLoop` 注入到 AGENTIC（`run.py`）与 SKILL（`skill_command_adjudication.py`）两条通道。**修复激活缺陷**：`WorkerLoop._skill_command_adjudicator` 原读 `self._agentic.deps` 恒为 None（依赖实为私有 `self._deps`），导致审核官永远不可用 → 已给 `AgenticTaskExecutor` 暴露 `deps`。
 - [2026-12-11] 验证：dev docker 热重载后，定时 SKILL 任务 `41c2a75e` 命中真实审核官 `mcp:cmdinspect@1`（latency 1228ms），`review`/`on_unavailable=REQUIRE_HUMAN` → 无人值守 `DENY`/`COMMAND_BLOCKED`；`command adjudicator unavailable` 不再出现。提交 `a7929128`（与 TASK-013 同批）。
+- [2026-12-11] **缺陷修复（验收块 3 暴露）**：AGENTIC 定时任务全部 `MODEL_CREDENTIAL_CHANGED` 失败（08:33、08:36 两次；新建任务 `8c4b78db` 同样失败）。根因：控制台 `resolve_service._model_materials` 冻结 `pool_members[].revision` 用的是 **`deployment.revision`**，而 worker 以之为 `expected_revision`、控制台 `runtime_credentials._frozen_selection` 却按 **`credential.revision`** 校验；两表计数器不同（实测 `deployment=1` vs `credential=11`）→ 恒不等，故**每个** AGENTIC 调度必失败（聊天不走此路径故不受影响）。修复：`ModelCredentialRepository.get_many` 批量取凭据，池成员 `revision` 改取 `credential.revision`；回归测试 `tests/console_platform/test_schedule_model_pool_revision.py`（1 passed）。已 dev 部署（console 热重载 200）。**仅对新受理调度生效，存量 AGENTIC 调度需删除重建。状态：已修复，待用户验证；验证通过后再提交。**
 
 ## TASK-012: SKILL/BATCH 运行期 argv 审核（一步到位 MCP）
 

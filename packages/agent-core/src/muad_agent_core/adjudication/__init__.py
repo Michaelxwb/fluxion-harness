@@ -48,6 +48,7 @@ from .settings import (
     settle,
 )
 from .signal import ReviewSignal
+from .skill_command import looks_like_command, skill_command_text
 from .so_backend import SoAdjudicationBackend, build_so_backend
 
 __all__ = [
@@ -77,6 +78,8 @@ __all__ = [
     "ResolvedAdjudicator",
     "ReviewSignal",
     "SoAdjudicationBackend",
+    "looks_like_command",
+    "skill_command_text",
     "build_audit",
     "build_egress",
     "build_so_backend",

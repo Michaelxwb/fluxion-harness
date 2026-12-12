@@ -183,6 +183,8 @@ class AgenticToolRegistry:
         self.allowed = dict(allowed)
         self.adjudication = adjudication
         self._audit_writer = audit_writer
+        # 审核拒绝记录：任务通道里出现即判任务失败（不再让 agent 用文字“收尾”成 COMPLETED）。
+        self.denied: list[str] = []
 
     def allowlist_decision(self, call: PreparedToolCall) -> ToolPolicyDecision:
         entry = self.allowed.get(call.tool_name)
@@ -201,6 +203,8 @@ class AgenticToolRegistry:
 
     async def _adjudicated(self, call: PreparedToolCall) -> ToolPolicyDecision:
         decision = await self.adjudication(call)  # type: ignore[misc]
+        if not decision.allowed:
+            self.denied.append(f"{call.tool_name}:{decision.error_code or 'DENIED'}")
         audit = decision.audit
         if audit is None:
             return decision
@@ -599,9 +603,18 @@ def _register_mcp(
     for server in frozen.snapshot.mcp:
         if server.server_id not in mcp_ids:
             continue
+        # 声明为裁决角色（如 COMMAND_ADJUDICATOR）的工具不暴露给模型：审核由平台在执行前强制做，
+        # 否则模型会“自审自述、审完不执行”。与 chat 侧 `_model_visible_mcp_servers` 保持一致。
+        adjudicator_tools = {
+            str(cap.get("tool"))
+            for cap in getattr(server, "capabilities", ())
+            if isinstance(cap, dict) and cap.get("role") and cap.get("tool")
+        }
         for definition in server.definitions:
             tool_name = definition.get("name")
             if not isinstance(tool_name, str) or not tool_name:
+                continue
+            if tool_name in adjudicator_tools:
                 continue
             key = allowlist_key("MCP", tool_name=tool_name, server_key=server.key)
             if key not in allowlist:
