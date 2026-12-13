@@ -79,7 +79,17 @@ async def upsert_delivery_route(
             DeliveryRoute.is_deleted.is_(False),
         )
     )
-    return existing.scalar_one()
+    route_id = existing.scalar_one()
+    active = await session.scalar(select(DeliveryRoute.status).where(
+        DeliveryRoute.id == route_id, DeliveryRoute.tenant_id == tenant_id,
+        DeliveryRoute.platform_user_id == platform_user_id,
+    ).with_for_update())
+    if active != "ACTIVE":
+        from muad_api import AppError
+        from muad_api.error_codes import ErrorCode
+
+        raise AppError(ErrorCode.SCHEDULE_DELIVERY_UNSUPPORTED)
+    return route_id
 
 
 def _route_json(route: DeliveryRouteInput) -> dict[str, Any]:

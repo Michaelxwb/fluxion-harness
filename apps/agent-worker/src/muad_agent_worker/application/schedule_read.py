@@ -14,10 +14,12 @@ from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
 import sqlalchemy as sa
+from muad_common.task_delivery import FINAL_MESSAGES_SQL
 from muad_contracts import (
     CHANNEL_DISPLAY_LABELS,
     AgentTurnPayload,
     DeliveryIntent,
+    DeliveryRouteInput,
     DraftContext,
     DstEvent,
     DstEventType,
@@ -54,6 +56,8 @@ from muad_contracts import (
     parse_schedule_payload,
 )
 from muad_contracts.enums import ScheduleStatus
+from muad_contracts.scheduling import BusinessStatus, DeliverySummary, ScheduleDestination
+from muad_contracts.task_delivery import business_status, delivery_summary, target_status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -69,21 +73,12 @@ from ..infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from .schedule_destination import destination_for
 from .task_outputs import CURRENT_TASK_OUTPUT
 
 DST_EVENT_TYPES = ("DST_GAP_SKIPPED", "DST_FOLD_SECOND_SKIPPED")
 
 OUTBOX_PENDING = "PENDING"
-OUTBOX_FAILED = "FAILED"
-#: `message_delivery.status` → 任务中心词表；DELIVERING 是“正在发”，对用户仍是 PENDING。
-DELIVERY_STATUS_MAP = {
-    "PENDING": "PENDING",
-    "DELIVERING": "PENDING",
-    "DELIVERED": "DELIVERED",
-    "DEGRADED": "DEGRADED",
-    "UNKNOWN": "UNKNOWN",
-    "FAILED": "FAILED",
-}
 #: 安全标签：只显示通道名，不拼接 bot/user/conversation 等内部 ID。
 UNKNOWN_TARGET_LABEL = "未知目标"
 
@@ -141,7 +136,7 @@ def _target_label(route_json: Any) -> str:
     channel = route_json.get("channel") if isinstance(route_json, dict) else None
     if not isinstance(channel, str) or not channel:
         return UNKNOWN_TARGET_LABEL
-    return CHANNEL_DISPLAY_LABELS.get(channel, channel)
+    return CHANNEL_DISPLAY_LABELS.get(channel, UNKNOWN_TARGET_LABEL)
 
 
 def _payload_artifact_ids(payload_json: Any) -> list[uuid.UUID]:
@@ -242,6 +237,25 @@ class ExecutionRunFacts:
     finished_at: datetime | None
     last_delivered_at: datetime | None
     artifact_count: int
+    result_status: BusinessStatus | None
+    delivery_summary: DeliverySummary
+
+
+def _run_facts(
+    rows: list[dict[str, object]]
+) -> ExecutionRunFacts:
+    finished = rows[0]["finished_at"]
+    count = rows[0]["artifact_count"]
+    if not isinstance(count, int) or (finished is not None and not isinstance(finished, datetime)):
+        raise ValueError("Invalid execution facts")
+    times = (at for row in rows if isinstance(at := row["delivered_at"], datetime))
+    return ExecutionRunFacts(
+        finished_at=finished,
+        last_delivered_at=max(times, default=None),
+        artifact_count=count,
+        result_status=business_status(rows[0]["result_status"]),
+        delivery_summary=delivery_summary(rows, has_outputs=bool(count)),
+    )
 
 
 def _duration_ms(scheduled_at: datetime, facts: ExecutionRunFacts | None) -> int | None:
@@ -347,58 +361,30 @@ class ScheduleReadService:
             )
         return items, total
 
+    async def _final_messages(
+        self, tenant_id: str, ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, list[dict[str, object]]]:
+        rows = await self._session.execute(
+            sa.text(FINAL_MESSAGES_SQL),
+            {"tenant_id": tenant_id, "execution_ids": ids},
+        )
+        grouped: dict[uuid.UUID, list[dict[str, object]]] = {}
+        for row in rows.mappings():
+            grouped.setdefault(row["id"], []).append(dict(row))
+        return grouped
+
+    async def execution_facts(self, execution: TaskExecution) -> ExecutionRunFacts:
+        rows = await self._final_messages(execution.tenant_id, [execution.id])
+        return _run_facts(rows[execution.id])
+
     async def _execution_run_facts(
         self, *, tenant_id: str, execution_ids: Sequence[uuid.UUID]
     ) -> dict[uuid.UUID, ExecutionRunFacts]:
-        """批量读取执行事实；一页只查 3 次，不随 Fire 行数增长。"""
-        ids = tuple(dict.fromkeys(execution_ids))
-        if not ids:
+        """按页批读执行、消息和当次产物。"""
+        if not execution_ids:
             return {}
-        execution_rows = (
-            await self._session.execute(
-                select(TaskExecution.id, TaskExecution.finished_at).where(
-                    TaskExecution.tenant_id == tenant_id,
-                    TaskExecution.id.in_(ids),
-                    TaskExecution.is_deleted.is_(False),
-                )
-            )
-        ).all()
-        finished = {row.id: row.finished_at for row in execution_rows}
-        delivery_rows = (
-            await self._session.execute(
-                sa.text(
-                    "SELECT owner_id, max(delivered_at) AS last_delivered "
-                    "FROM runtime.message_delivery "
-                    "WHERE tenant_id = :tenant_id AND owner_type = 'TASK' "
-                    "AND owner_id IN :execution_ids AND is_deleted = false "
-                    "AND message_key = 'execution:' || owner_id::text || ':' || 'final' "
-                    "GROUP BY owner_id"
-                ).bindparams(sa.bindparam("execution_ids", expanding=True)),
-                {"tenant_id": tenant_id, "execution_ids": ids},
-            )
-        ).all()
-        delivered = {row.owner_id: row.last_delivered for row in delivery_rows}
-        artifact_rows = (
-            await self._session.execute(
-                sa.text(
-                    "SELECT a.task_id, count(DISTINCT a.logical_file_id) AS n "
-                    "FROM runtime.artifact a JOIN task.task_execution e ON e.id = a.task_id "
-                    "WHERE e.tenant_id = :tenant_id AND e.is_deleted = false "
-                    f"AND {CURRENT_TASK_OUTPUT} AND a.task_id IN :execution_ids "
-                    "GROUP BY a.task_id"
-                ).bindparams(sa.bindparam("execution_ids", expanding=True)),
-                {"tenant_id": tenant_id, "execution_ids": ids},
-            )
-        ).all()
-        counts = {row.task_id: int(row.n) for row in artifact_rows}
-        return {
-            execution_id: ExecutionRunFacts(
-                finished_at=finished.get(execution_id),
-                last_delivered_at=delivered.get(execution_id),
-                artifact_count=counts.get(execution_id, 0),
-            )
-            for execution_id in finished
-        }
+        messages = await self._final_messages(tenant_id, tuple(dict.fromkeys(execution_ids)))
+        return {key: _run_facts(rows) for key, rows in messages.items()}
 
     async def _last_fires(
         self, schedule_ids: Sequence[uuid.UUID], *, tenant_id: str
@@ -408,7 +394,11 @@ class ScheduleReadService:
         rows = (
             await self._session.execute(
                 select(ScheduleFire, TaskExecution.status)
-                .outerjoin(TaskExecution, TaskExecution.id == ScheduleFire.execution_id)
+                .outerjoin(TaskExecution, sa.and_(
+                    TaskExecution.id == ScheduleFire.execution_id,
+                    TaskExecution.tenant_id == ScheduleFire.tenant_id,
+                    TaskExecution.is_deleted.is_(False),
+                ))
                 .where(
                     ScheduleFire.schedule_id.in_(list(schedule_ids)),
                     ScheduleFire.tenant_id == tenant_id,
@@ -463,12 +453,31 @@ class ScheduleReadService:
         )
         return {row for row in rows.all() if row is not None}
 
+    async def _destination(
+        self, schedule: TaskSchedule, revision: TaskScheduleRevision
+    ) -> ScheduleDestination:
+        if revision.delivery_intent == "NONE":
+            return ScheduleDestination(kind="NONE")
+        route = await self._session.scalar(select(DeliveryRoute).where(
+            DeliveryRoute.tenant_id == schedule.tenant_id,
+            DeliveryRoute.platform_user_id == schedule.owner_user_id,
+            DeliveryRoute.id == revision.delivery_route_id,
+            DeliveryRoute.is_deleted.is_(False),
+        ))
+        if route is None:
+            return ScheduleDestination(kind="OTHER")
+        return await destination_for(
+            self._session, schedule.tenant_id, schedule.owner_user_id, schedule.agent_id,
+            DeliveryRouteInput.model_validate(route.route_json),
+        )
+
     async def detail(self, *, schedule: TaskSchedule, revision: TaskScheduleRevision) -> ScheduleDetail:
         last = (await self._last_fires([schedule.id], tenant_id=schedule.tenant_id)).get(schedule.id)
         waiting = await self._pending_human_schedule_ids([schedule.id])
         payload = parse_schedule_payload(revision.payload_json)
         mode = ScheduleMode(revision.mode)
         return ScheduleDetail(
+            destination=await self._destination(schedule, revision),
             schedule_id=schedule.id,
             agent_id=schedule.agent_id,
             actor_user_id=schedule.owner_user_id,
@@ -522,7 +531,11 @@ class ScheduleReadService:
         rows = (
             await self._session.execute(
                 select(ScheduleFire, TaskExecution.status)
-                .outerjoin(TaskExecution, TaskExecution.id == ScheduleFire.execution_id)
+                .outerjoin(TaskExecution, sa.and_(
+                    TaskExecution.id == ScheduleFire.execution_id,
+                    TaskExecution.tenant_id == ScheduleFire.tenant_id,
+                    TaskExecution.is_deleted.is_(False),
+                ))
                 .where(*conditions)
                 .order_by(ScheduleFire.scheduled_at.desc(), ScheduleFire.id)
                 .limit(page_size)
@@ -540,6 +553,8 @@ class ScheduleReadService:
             fact = facts.get(fire.execution_id) if fire.execution_id else None
             items.append(
                 FireItem(
+                    result_status=fact.result_status if fact else None,
+                    delivery_summary=fact.delivery_summary if fact else None,
                     fire_id=fire.id,
                     scheduled_at=fire.scheduled_at,
                     status=fire.status,
@@ -652,7 +667,10 @@ class ScheduleReadService:
         waiting = execution.status == TaskStatus.WAITING_EXTERNAL.value
         counts = _result_counts(execution.result_json)
         result_artifacts, artifact_total = await self._artifacts_with_children(execution)
+        facts = await self.execution_facts(execution)
         return ExecutionDetail(
+            result_status=facts.result_status,
+            delivery_summary=facts.delivery_summary,
             execution_id=execution.id,
             agent_id=execution.agent_id,
             task_type=_task_type(execution.task_type),
@@ -768,13 +786,16 @@ class ScheduleReadService:
                 select(TaskMessageOutbox).where(
                     TaskMessageOutbox.tenant_id == execution.tenant_id,
                     TaskMessageOutbox.task_id.in_(task_ids),
-                    TaskMessageOutbox.status.in_((OUTBOX_PENDING, OUTBOX_FAILED)),
+                    TaskMessageOutbox.kind == "TASK_RESULT",
+                    TaskMessageOutbox.message_key == sa.func.concat(
+                        "execution:", sa.cast(TaskMessageOutbox.task_id, sa.Text), ":final"
+                    ),
                     TaskMessageOutbox.is_deleted.is_(False),
                 )
             )
         ).all()
         for row in outbox_rows:
-            outbox_status = "PENDING" if row.status == OUTBOX_PENDING else "FAILED"
+            outbox_status = target_status(row.status)
             label = _target_label(row.route_json)
             for artifact_id in _payload_artifact_ids(row.payload_json):
                 facts[(artifact_id, row.target_key)] = _delivery_ref(
@@ -790,15 +811,14 @@ class ScheduleReadService:
                     "SELECT target_key, route_json, payload_json, status, last_error_code, "
                     " fallback_url FROM runtime.message_delivery "
                     "WHERE tenant_id = :tenant_id AND owner_type = 'TASK' "
-                    "AND owner_id IN :task_ids AND is_deleted = false"
+                    "AND owner_id IN :task_ids AND is_deleted = false AND kind = 'TASK_RESULT' "
+                    "AND message_key = 'execution:' || owner_id::text || ':' || 'final'"
                 ).bindparams(sa.bindparam("task_ids", expanding=True)),
                 {"tenant_id": execution.tenant_id, "task_ids": tuple(task_ids)},
             )
         ).all()
         for delivered in delivered_rows:
-            status = DELIVERY_STATUS_MAP.get(str(delivered.status))
-            if status is None:
-                continue
+            status = target_status(delivered.status)
             label = _target_label(delivered.route_json)
             for artifact_id in _payload_artifact_ids(delivered.payload_json):
                 facts[(artifact_id, delivered.target_key)] = _delivery_ref(

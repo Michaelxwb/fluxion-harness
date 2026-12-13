@@ -57,6 +57,7 @@ from .message_delivery import (
     MESSAGE_DELIVERED,
     MESSAGE_FAILED,
     MESSAGE_KIND_HUMAN_QUESTION,
+    MESSAGE_NOT_SENT,
     MESSAGE_PENDING,
     MESSAGE_UNKNOWN,
     MessageDeliveryConfirmation,
@@ -75,8 +76,8 @@ logger = get_logger(__name__)
 #: 耗尽结算只是维护动作，不需要跟领取同频；避免每 tick 扫全部 PENDING。
 SETTLE_INTERVAL_SEC = 30
 
-#: 投递泵的单次结局（词表与 message_delivery 状态机一致，不含 NOT_SENT——它落回 PENDING）。
-MessageDeliveryOutcome = Literal["DELIVERED", "DEGRADED", "UNKNOWN", "FAILED"]
+#: 投递泵的单次 ACK 结局。NOT_SENT 经状态机转为 PENDING。
+MessageDeliveryOutcome = Literal["DELIVERED", "DEGRADED", "UNKNOWN", "FAILED", "NOT_SENT"]
 #: 冻结载荷永久无效：不重试，直接终态；由 `claim_due` 在领取时隔离。
 DELIVERY_PAYLOAD_INVALID = "DELIVERY_PAYLOAD_INVALID"
 
@@ -104,7 +105,7 @@ class MessageDeliveryIntent:
 class MessageSendOutcome:
     """一次真实发送的结局；`result` 冻结在 attempt 回执与消息回执里。"""
 
-    outcome: str
+    outcome: MessageDeliveryOutcome
     result: dict[str, JsonValue] | None = None
 
 
@@ -317,36 +318,28 @@ class MessageDeliveryPump:
             )
 
     async def _deliver(self, intent: MessageDeliveryIntent) -> None:
+        """一次领取只发送一次，确定未发送时由数据库排期重试。"""
         attempt_id = uuid.uuid4()
-        for round_index in range(self._policy.max_attempts):
-            try:
-                await self._deliver_once(intent, attempt_id)
+        try:
+            await self._deliver_once(intent, attempt_id)
+        except AppError as exc:
+            if exc.code in (
+                ErrorCode.DELIVERY_LEASE_LOST,
+                ErrorCode.COMMON_NOT_FOUND,
+                ErrorCode.COMMON_CONFLICT,
+            ):
                 return
-            except AppError as exc:
-                if exc.code in (
-                    ErrorCode.DELIVERY_LEASE_LOST,
-                    ErrorCode.COMMON_NOT_FOUND,
-                    ErrorCode.COMMON_CONFLICT,
-                ):
-                    return
-                record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "attempt_failed")
-                logger.warning(
-                    "message_delivery_attempt_failed",
-                    extra={"delivery_id": str(intent.delivery_id), "code": str(exc.code)},
-                )
-            except Exception:
-                record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "attempt_failed")
-                logger.exception(
-                    "message_delivery_attempt_failed",
-                    extra={"delivery_id": str(intent.delivery_id)},
-                )
-            if round_index + 1 < self._policy.max_attempts:
-                await asyncio.sleep(
-                    min(
-                        self._policy.retry_cap_sec,
-                        self._policy.retry_base_sec * 2**round_index,
-                    )
-                )
+            record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "attempt_failed")
+            logger.warning(
+                "message_delivery_attempt_failed",
+                extra={"delivery_id": str(intent.delivery_id), "code": str(exc.code)},
+            )
+        except Exception:
+            record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "attempt_failed")
+            logger.exception(
+                "message_delivery_attempt_failed",
+                extra={"delivery_id": str(intent.delivery_id)},
+            )
 
     async def _deliver_once(
         self, intent: MessageDeliveryIntent, attempt_id: uuid.UUID
@@ -366,38 +359,9 @@ class MessageDeliveryPump:
                 outcome=MESSAGE_FAILED,
                 result={"reason": "HUMAN_QUESTION_CLOSED"},
             )
-            await self._protocol.ack(
-                tenant_id=intent.tenant_id,
-                delivery_id=intent.delivery_id,
-                message_key=intent.message_key,
-                target_key=intent.target_key,
-                attempt_id=attempt_id,
-                epoch=lease.lease_epoch,
-                outcome=outcome.outcome,
-                result=outcome.result,
-            )
-            record_outcome(CHANNEL_DELIVERY_METRIC, outcome.outcome)
             record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "human_question_closed")
-            return
-        send = asyncio.create_task(
-            self._send_within_budget(
-                intent, attempt_id=attempt_id, lease_epoch=lease.lease_epoch
-            )
-        )
-        keep = asyncio.create_task(
-            self._keep_lease(intent, attempt_id, lease.lease_epoch)
-        )
-        try:
-            done, _ = await asyncio.wait(
-                {send, keep}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if keep in done:
-                send.cancel()
-                await _settle(send)
-                keep.result()
-            outcome = await send
-        finally:
-            await _cancel(keep)
+        else:
+            outcome = await self._send_with_lease(intent, attempt_id, lease.lease_epoch)
         await self._protocol.ack(
             tenant_id=intent.tenant_id,
             delivery_id=intent.delivery_id,
@@ -410,6 +374,28 @@ class MessageDeliveryPump:
         )
         record_outcome(CHANNEL_DELIVERY_METRIC, outcome.outcome)
 
+    async def _send_with_lease(
+        self, intent: MessageDeliveryIntent, attempt_id: uuid.UUID, epoch: int
+    ) -> MessageSendOutcome:
+        send = asyncio.create_task(
+            self._send_within_budget(
+                intent, attempt_id=attempt_id, lease_epoch=epoch
+            )
+        )
+        keep = asyncio.create_task(
+            self._keep_lease(intent, attempt_id, epoch)
+        )
+        try:
+            done, _ = await asyncio.wait(
+                {send, keep}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if keep in done:
+                send.cancel()
+                await _settle(send)
+                keep.result()
+            return await send
+        finally:
+            await _cancel(keep)
     async def _send_within_budget(
         self,
         intent: MessageDeliveryIntent,
@@ -427,6 +413,19 @@ class MessageDeliveryPump:
         except TimeoutError:
             return MessageSendOutcome(
                 outcome=MESSAGE_UNKNOWN, result={"reason": "timeout"}
+            )
+        except Exception as exc:
+            # 未分类异常可能发生在发送之后，保留核实，禁止自动重发。
+            logger.warning(
+                "message_delivery_send_raised",
+                extra={
+                    "delivery_id": str(intent.delivery_id),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return MessageSendOutcome(
+                outcome=MESSAGE_UNKNOWN,
+                result={"reason": "send_error", "error_type": type(exc).__name__},
             )
 
     async def _human_question_open(self, intent: MessageDeliveryIntent) -> bool:
@@ -494,7 +493,7 @@ class GatewayMessageDeliverySender:
         message = _delivery_message(intent, payload)
         if message is None:
             return MessageSendOutcome(
-                outcome=MESSAGE_PENDING, result={"reason": "text_missing"}
+                outcome=MESSAGE_FAILED, result={"reason": "text_missing"}
             )
         request = DeliveryRequest(
             tenant_id=intent.tenant_id,
@@ -520,11 +519,15 @@ class GatewayMessageDeliverySender:
             response = await self._client.deliver(request)
         except DeliveryNotSentError as exc:
             return MessageSendOutcome(
-                outcome=MESSAGE_PENDING, result={"reason": str(exc)}
+                outcome=MESSAGE_NOT_SENT, result={"reason": str(exc)}
             )
         except DeliveryUnavailableError as exc:
             return MessageSendOutcome(
                 outcome=MESSAGE_UNKNOWN, result={"reason": str(exc)}
+            )
+        if not response.accepted or not response.delivered:
+            return MessageSendOutcome(
+                outcome=MESSAGE_UNKNOWN, result={"reason": "gateway_placeholder"}
             )
         if response.outcome == "DEGRADED":
             return MessageSendOutcome(
@@ -534,11 +537,6 @@ class GatewayMessageDeliverySender:
                     "delivered": bool(response.delivered),
                     "deduplicated": response.deduplicated,
                 },
-            )
-        if not response.delivered:
-            return MessageSendOutcome(
-                outcome=MESSAGE_PENDING,
-                result={"reason": "gateway_placeholder"},
             )
         return MessageSendOutcome(
             outcome=MESSAGE_DELIVERED,

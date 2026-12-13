@@ -30,6 +30,7 @@ from muad_contracts import ScheduleDraftRequest
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import internal_service_headers, persist_task
 from agent_worker.test_scheduled_v2_confirm import confirm
+from agent_worker.test_scheduled_v2_delivery import _bind_wecom
 from agent_worker.test_scheduled_v2_lifecycle import AGENT, OWNER, seed_schedule
 
 pytestmark = pytest.mark.integration
@@ -123,13 +124,19 @@ async def _route(tenant: TenantContext, route_id: uuid.UUID) -> DeliveryRoute | 
 async def test_confirm_persists_the_creation_route_on_the_revision(
     client: AsyncClient, tenant: TenantContext
 ) -> None:
-    draft = await seed_draft(tenant, body=push_body())
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    binding = await _bind_wecom(tenant, TaskSchedule(owner_user_id=owner, agent_id=agent))
+    direct = await _route(tenant, binding)
+    assert direct is not None
+    target = {**direct.route_json, "external_conversation_id": "chat-001"}
+    body = push_body(delivery={"intent": "PUSH", "route": target})
+    draft = await seed_draft(tenant, body=body, owner=owner, agent=agent)
 
     response = await confirm(
         client,
         tenant,
         draft,
-        actor=OWNER,
+        actor=owner,
         surface="WECOM",
         ref="wecom-message-1",
     )
@@ -143,12 +150,20 @@ async def test_confirm_persists_the_creation_route_on_the_revision(
     route = await _route(tenant, revision.delivery_route_id)
     assert route is not None
     # 冻结的是**创建时**那一个会话，且 owner 是 Draft 的 owner（不是调用方伪造的接收人）。
-    assert route.channel == PUSH_ROUTE["channel"]
-    assert route.bot_id == PUSH_ROUTE["bot_id"]
-    assert route.external_user_id == PUSH_ROUTE["external_user_id"]
-    assert route.external_conversation_id == PUSH_ROUTE["external_conversation_id"]
-    assert route.platform_user_id == OWNER
+    assert route.channel == target["channel"]
+    assert route.bot_id == target["bot_id"]
+    assert route.external_user_id == target["external_user_id"]
+    assert route.external_conversation_id == target["external_conversation_id"]
+    assert route.platform_user_id == owner
     assert route.route_hash.startswith("sha256:")
+    stale = await seed_draft(tenant, body=body, owner=owner, agent=agent)
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(sa.text(
+            "UPDATE control.channel_identity SET is_deleted=true "
+            "WHERE tenant_id=:tenant AND platform_user_id=:owner"
+        ), {"tenant": tenant.tenant_id, "owner": owner})
+    rejected = await confirm(client, tenant, stale, actor=owner, surface="WECOM", ref="wecom-message-2")
+    assert rejected.json()["code"] == "SCHEDULE_DELIVERY_UNSUPPORTED"
 
 
 async def test_push_draft_without_a_route_is_refused_before_any_side_effect(

@@ -410,6 +410,7 @@ class ScheduleJob(SchedulePlan):
 class ScheduleDraftRequest(ScheduleJob):
     """API-01：创建 Draft（CREATE 新建，UPDATE 绑定 base_config_version 做 CAS）。"""
 
+    source_target_key: str | None = Field(default=None, exclude=True, max_length=256)
     kind: DraftKind = DraftKind.CREATE
     base_schedule_id: UUID | None = None
     base_config_version: int | None = Field(default=None, ge=1)
@@ -473,6 +474,12 @@ class ScheduleDispatchCheck(ContractModel):
     snapshot_bytes: int = Field(default=0, ge=0)
 
 
+class ScheduleDestination(ContractModel):
+    kind: Literal["CURRENT_IM", "BOUND_IM", "OTHER", "NONE"]
+    channel: str | None = None
+    label: str | None = None
+
+
 class SchedulePreview(ContractModel):
     """确认卡片上的事实：做什么、何时、在哪看、依赖、预算（UPDATE 另带前后差异）。"""
 
@@ -481,13 +488,13 @@ class SchedulePreview(ContractModel):
     payload: SchedulePayload
     session_target: SessionTarget
     what: str = Field(min_length=1)
-    when: str = Field(min_length=1)
+    effective_name: str = Field(min_length=1, max_length=160)
+    recurrence: Recurrence
     first_fire_at: AwareDatetime
     #: `first_fire_at` 展示所用的 IANA 时区（与调度时区一致，用户看到的是本地墙钟）。
     timezone: str = Field(min_length=1, max_length=64)
     delivery: DeliveryIntent
-    #: PUSH 的安全目标标签（不暴露内部 route id）；NONE 为 null。
-    push_target_label: str | None = Field(default=None, max_length=320)
+    destination: ScheduleDestination
     tools_allow: list[str] = Field(default_factory=list)
     #: 调度策略；UPDATE 预览用它展示工作日等策略差异。
     policy: SchedulePolicy = Field(default_factory=SchedulePolicy)
@@ -530,6 +537,8 @@ class ScheduleDraftConfirmRequest(ContractModel):
 
 
 class ScheduleDraftConfirmResponse(ContractModel):
+    effective_name: str
+    destination: ScheduleDestination
     schedule_id: UUID
     status: ScheduleStatus
     revision_no: int = Field(ge=1)
@@ -598,6 +607,7 @@ class ScheduleListItem(ContractModel):
 
 
 class ScheduleDetail(ScheduleListItem):
+    destination: ScheduleDestination | None = None
     revision_no: int = Field(ge=1)
     instruction: str
     normalized_goal: str
@@ -615,7 +625,24 @@ class ScheduleDetail(ScheduleListItem):
     attention_reason: str | None = None
 
 
+BusinessStatus = Literal["done", "progress", "blocked", "needs_attention", "no_change"]
+TargetStatus = Literal["PENDING", "DELIVERED", "DEGRADED", "UNKNOWN", "FAILED", "CANCELLED"]
+
+
+class DeliveryItem(ContractModel):
+    target_label: str | None = None
+    status: TargetStatus
+
+
+class DeliverySummary(ContractModel):
+    status: TargetStatus | Literal["MIXED", "NOT_PUSHED", "SUPPRESSED"]
+    items: list[DeliveryItem] = Field(default_factory=list)
+    intent_mismatch: bool = False
+
+
 class FireItem(ContractModel):
+    result_status: BusinessStatus | None = None
+    delivery_summary: DeliverySummary | None = None
     fire_id: UUID
     scheduled_at: AwareDatetime
     status: FireStatus
@@ -734,6 +761,8 @@ class AsyncWaitPayload(ContractModel):
 
 
 class ExecutionDetail(ContractModel):
+    result_status: BusinessStatus | None = None
+    delivery_summary: DeliverySummary | None = None
     execution_id: UUID
     #: 后台任务详情必填；定时任务既有构造点也逐步补齐。
     agent_id: UUID | None = None

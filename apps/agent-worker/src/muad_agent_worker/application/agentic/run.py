@@ -47,6 +47,7 @@ from muad_common import SharedSettings
 from muad_contracts import OperationWatermark
 from muad_logging import get_logger
 from muad_platform_sdk.egress_audit_store import EgressAuditIdentity
+from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -93,7 +94,7 @@ from .tools import (
     skill_tool_name,
 )
 from .turn_result import NO_CHANGE, ResultRecorder, user_visible_text
-from .workspace import WorkspaceShellTool
+from .workspace import WorkspaceAccess, WorkspaceShellTool
 
 logger = get_logger("muad_agent_worker.application.agentic.run")
 
@@ -326,6 +327,7 @@ async def execute_agentic(
     frozen: FrozenAgenticExecution,
     *,
     identity: ExecutionIdentity,
+    workspace_egress: HostEgressExecution | None = None,
     skill_runner_factory: Callable[[AgenticSuspension], SkillToolRunner] | None = None,
     resume: ResumeState | None = None,
 ) -> AgenticOutcome:
@@ -412,6 +414,7 @@ async def execute_agentic(
     workspace_tool = (
         WorkspaceShellTool(
             runner=deps.workspace_shell,
+            access=WorkspaceAccess(deps.settings, deps.sessions, workspace_egress),
             artifacts=deps.artifacts,
             task=frozen.task,
             locale=platform_defaults.reply_locale,

@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from muad_contracts.task_delivery import business_status, delivery_summary
+
 from ..infrastructure.repositories.execution_export_repository import (
     ExecutionExportBundle,
     ExportSection,
@@ -78,8 +80,8 @@ def _summary(
     bundle: ExecutionExportBundle, diagnosis: Diagnosis, timeline: list[dict[str, Any]]
 ) -> dict[str, Any]:
     record = bundle.record
-    models = _section_rows(bundle, "runtime.model_invocation_audit")
-    tools = _section_rows(bundle, "runtime.tool_call_audit")
+    models = bundle.calls.models
+    tools = bundle.calls.tools
     egress = _section_rows(bundle, "runtime.egress_audit")
     operations = _section_rows(bundle, "runtime.tool_operation")
     tasks = _section_rows(bundle, "task.task_execution")
@@ -135,6 +137,8 @@ def _summary(
             )
     slow.sort(key=lambda item: item["duration_ms"], reverse=True)
     return {
+        "calls_partial": bundle.calls.incomplete
+        or bool(bundle.truncation.get("truncated") or bundle.warnings),
         "event_count": len(timeline),
         "model_call_count": len(models),
         "tool_call_count": len(tools),
@@ -278,8 +282,7 @@ def _finalization(bundle: ExecutionExportBundle) -> dict[str, Any] | None:
 def _timeline(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
     if bundle.kind == "TASK":
         task_rows = _section_rows(bundle, "task.task_event")
-        if task_rows:
-            return _task_event_timeline(bundle, list(task_rows))
+        return _task_event_timeline(bundle, list(task_rows))
     rows = _section_rows(bundle, "runtime.canonical_event")
     events: list[dict[str, Any]] = []
     previous = None
@@ -337,7 +340,7 @@ def _task_event_timeline(
         if previous and current:
             interval = max(0, int((current - previous).total_seconds() * 1000))
         previous = current
-        error_code = payload.get("error_code")
+        error_code = _mapping(payload.get("outcome")).get("error_code") or payload.get("error_code")
         text = payload.get("text") if isinstance(payload.get("text"), str) else None
         events.append(
             {
@@ -379,7 +382,7 @@ def _model_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
             "output_tokens": row.get("output_tokens"),
             "latency_ms": row.get("latency_ms"),
         }
-        for row in _section_rows(bundle, "runtime.model_invocation_audit")
+        for row in bundle.calls.models
     ]
 
 
@@ -408,7 +411,7 @@ def _tool_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
             "task_id": str(row.get("task_id")) if row.get("task_id") else None,
             "arguments": row.get("args_preview_json"),
         }
-        for row in _section_rows(bundle, "runtime.tool_call_audit")
+        for row in bundle.calls.tools
     ]
 
 
@@ -579,6 +582,13 @@ def build_report(
     tasks = _tasks(bundle)
     execution = _execution(bundle)
     execution["outcome"] = diagnosis.outcome
+    if bundle.kind == "TASK":
+        result = _mapping(bundle.record.get("result_json"))
+        execution["result_status"] = business_status(result.get("result_status"))
+        messages = _section_rows(bundle, "task.final_messages")
+        summary = delivery_summary(messages, has_outputs=bool(messages and messages[0].get("artifact_count")))
+        execution["delivery_summary"] = summary.model_dump(mode="json")
+        execution["delivery_status"] = summary.status
     finalization = execution.get("finalization")
     failure_evidence = _mapping((finalization or {}).get("business_failure_evidence"))
     return {

@@ -197,7 +197,7 @@ def _probe_app(state: ProbeState) -> FastAPI:
                 "msg": "ok",
                 "data": {
                     "accepted": True,
-                    "delivered": True,
+                    "delivered": state.mode != "placeholder",
                     "deduplicated": False,
                     "duplicate": False,
                 },
@@ -679,7 +679,9 @@ async def test_b266_not_sent_returns_to_pending_with_backoff_then_recovers(
 # --------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("mode", ["hang", "placeholder"])
 async def test_b266_unknown_outcome_is_retained_and_never_resent(
+    mode: str,
     delivery_runtime: async_sessionmaker[AsyncSession],
     delivery_tenant: DeliveryTenant,
     pump_builder: Callable[..., ChannelDeliveryPump],
@@ -687,7 +689,7 @@ async def test_b266_unknown_outcome_is_retained_and_never_resent(
 ) -> None:
     """没拿到结论 ⇒ UNKNOWN 保留核实：不再进入到期集合、不自动重发。"""
     seed = await _seed_intent(delivery_runtime, delivery_tenant)
-    gateway_probe.state.mode = "hang"
+    gateway_probe.state.mode = mode
     pump = pump_builder(gateway_probe, pump_policy(timeout_sec=0.4))
 
     assert await pump.run_once() == 1

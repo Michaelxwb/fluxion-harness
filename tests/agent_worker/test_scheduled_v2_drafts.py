@@ -361,7 +361,8 @@ async def test_create_draft_is_pending_with_a_preview_and_no_side_effects(
     assert data["preview"]["budget_source"] == "NONE"
     assert data["preview"]["mode"] == "REMINDER"
     assert data["preview"]["what"] == "开会"
-    assert data["preview"]["when"] == f"CRON 0 8 * * * ({TZ})"
+    assert data["preview"]["recurrence"]["cron"] == "0 8 * * *"
+    assert data["preview"]["destination"]["kind"] == "NONE"
     assert data["preview"]["timezone"] == TZ
     assert data["preview"]["delivery"] == "NONE"
     assert datetime.fromisoformat(data["preview"]["first_fire_at"]) > datetime.now(UTC)
@@ -1240,3 +1241,51 @@ async def test_update_diff_shows_policy_workday_only_as_atomic_field(
     assert diff == [
         {"field": "policy.workday_only", "before": False, "after": True}
     ]
+
+
+async def test_pending_preview_migration_preserves_hash_and_replay(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from muad_agent_worker.infrastructure.models.task_submission import TaskSubmission
+    from muad_contracts import SchedulePreview
+
+    install(FakeMaterials(reminder_materials()))
+    response = await client.post(
+        "/internal/schedule-drafts", json=draft_body(),
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+    data = response.json()["data"]
+    draft_id = uuid.UUID(data["draft_id"])
+    migration = import_module("migrations.versions.0068_schedule_preview")
+
+    def upgrade(connection: sa.Connection) -> None:
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+
+    async with tenant.session_factory() as session:
+        draft = await session.get(TaskScheduleDraft, draft_id)
+        receipt = await session.scalar(sa.select(TaskSubmission).where(
+            TaskSubmission.tenant_id == tenant.tenant_id, TaskSubmission.schedule_draft_id == draft_id
+        ))
+        assert draft and receipt
+        legacy = dict(draft.preview_json)
+        for key in ("effective_name", "destination", "recurrence"):
+            legacy.pop(key)
+        legacy.update(when="legacy", push_target_label="internal-id")
+        draft.preview_json = legacy
+        receipt.response_json = {**data, "preview": legacy}
+        await session.flush()
+        connection = await session.connection()
+        await connection.run_sync(upgrade)
+        await session.refresh(draft)
+        await session.refresh(receipt)
+        assert receipt.response_json["preview"] == draft.preview_json
+        preview = SchedulePreview.model_validate(draft.preview_json)
+        assert preview.destination.kind == "NONE"
+        assert "internal-id" not in str(draft.preview_json)
+        assert schedule_draft_hash(draft.payload_json) == draft.draft_hash == data["draft_hash"]
+        await session.rollback()

@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import count
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.channel_delivery import DeliveryPolicy
@@ -57,6 +58,7 @@ from muad_agent_runtime.application.message_delivery_pump import (
 )
 from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
 from muad_agent_runtime.infrastructure import db as runtime_db
+from muad_agent_runtime.infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
     ChannelNotification,
@@ -761,6 +763,50 @@ async def test_pump_timeout_becomes_unknown_and_stops_retrying(
     assert await pump.claim_due(limit=10) == []
 
 
+async def test_pump_releases_slot_after_send_error_and_retries_next_tick(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
+) -> None:
+    row = await _enqueue(delivery_runtime, tenant)
+    calls = 0
+
+    def send(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200, json={"code": "0", "data": {
+            "accepted": True, "delivered": True, "deduplicated": False,
+        }})
+
+    client = GatewayDeliveryClient("http://gateway.test", transport=httpx.MockTransport(send))
+    sender = GatewayMessageDeliverySender(client)
+    pump = MessageDeliveryPump(
+        runtime_db.get_session_factory,
+        TenantMessageDelivery(runtime_db.get_session_factory, MessageSettings()),
+        sender,
+        _pump_policy(max_attempts=2),
+    )
+
+    assert await pump.run_once() == 1
+    await pump.drain()
+    stored = await _row(delivery_runtime, row.id)
+    assert stored.status == MESSAGE_PENDING, "连接失败只回库排期，不占槽重试"
+    assert stored.attempt_count == 1
+
+    async with delivery_runtime() as session, session.begin():
+        await session.execute(
+            sa.update(MessageDelivery)
+            .where(MessageDelivery.id == row.id)
+            .values(next_attempt_at=datetime.now(UTC) - timedelta(seconds=1))
+        )
+    assert await pump.run_once() == 1
+    await pump.drain()
+    stored = await _row(delivery_runtime, row.id)
+    assert stored.status == MESSAGE_DELIVERED
+    assert calls == 2
+    await client.aclose()
+
+
 async def test_pump_settles_exhausted_pending_without_lease(
     delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
 ) -> None:
@@ -915,3 +961,38 @@ async def test_human_question_finishes_the_original_reply_stream() -> None:
     assert requests[0].message_id == "original-stream"
     assert requests[0].message.type == "question"
     assert requests[0].message.text == "请回复客户 ID"
+
+
+@pytest.mark.parametrize("case", ["invalid_json", "invalid_contract", "placeholder", "proxy", "raised"])
+async def test_uncertain_gateway_ack_never_resends(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant, case: str
+) -> None:
+    def send(request: httpx.Request) -> httpx.Response:
+        if case == "raised":
+            raise RuntimeError("response handling failed")
+        if case == "invalid_json":
+            return httpx.Response(200, content=b"{")
+        if case == "invalid_contract":
+            return httpx.Response(200, json={"code": "0", "data": {}})
+        if case == "proxy":
+            return httpx.Response(502, content=b"Bad Gateway")
+        return httpx.Response(200, json={"code": "0", "data": {
+            "accepted": True, "delivered": False, "deduplicated": False,
+        }})
+
+    row = await _enqueue(delivery_runtime, tenant)
+    client = GatewayDeliveryClient("http://gateway.test", transport=httpx.MockTransport(send))
+    pump = MessageDeliveryPump(
+        runtime_db.get_session_factory,
+        TenantMessageDelivery(runtime_db.get_session_factory, MessageSettings()),
+        GatewayMessageDeliverySender(client),
+        _pump_policy(max_attempts=2),
+    )
+    try:
+        assert await pump.run_once() == 1
+        await pump.drain()
+        assert (await _row(delivery_runtime, row.id)).status == MESSAGE_UNKNOWN
+        assert await pump.run_once() == 0
+    finally:
+        await pump.close()
+        await client.aclose()

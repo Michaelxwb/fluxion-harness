@@ -93,3 +93,40 @@ def test_task_export_does_not_claim_success_for_cancelled() -> None:
     bundle = _bundle()
     report = build_report(bundle, build_diagnosis(bundle))
     assert report["diagnosis"]["outcome"] == "FAILED"
+
+
+def test_scheduled_task_counts_completed_calls_once() -> None:
+    from muad_console_platform.application.execution_export_render import (
+        render_calls_csv,
+        render_failures_csv,
+        render_markdown,
+    )
+
+    bundle = _bundle()
+    bundle.record.update(
+        status="COMPLETED", error_code=None, result_json={"result_status": "needs_attention"}
+    )
+    events = []
+    for index in range(57):
+        kind = "MODEL_CALL" if index % 2 == 0 else "TOOL_CALL"
+        for state in ("STARTED", "COMPLETED"):
+            payload = {"state": state, "tool_call_id": str(index), "status": "OK"}
+            if index == 1 and state == "COMPLETED":
+                payload["outcome"] = {"business_status": "FAILED", "failure_layer": "INPUT",
+                                      "error_code": "SCHEMA_INVALID"}
+            events.append({"entity_id": TASK_ID, "id": uuid.uuid4(), "event_type": kind,
+                           "seq": len(events)+1, "payload_json": payload, "create_time": START.isoformat()})
+    events.extend([events[3], {**events[3], "entity_id": uuid.uuid4(), "seq": 999}])
+    bundle.sections["task.task_event"] = ExportSection(status="ok", rows=tuple(events))
+    bundle.sections["runtime.tool_call_audit"] = ExportSection(status="ok", rows=({"status": "FAILED"},))
+    report = build_report(bundle, build_diagnosis(bundle))
+    assert report["summary"]["model_call_count"] == 29
+    assert report["summary"]["tool_call_count"] == 28
+    assert report["summary"]["failure_count"] == 1
+    assert report["execution"]["status"] == "COMPLETED"
+    assert report["execution"]["delivery_status"] == "UNKNOWN"
+    assert report["tool_calls"][0]["exit_code"] is None
+    assert render_calls_csv(report).count("SCHEMA_INVALID") == 1
+    assert render_failures_csv(report).count("SCHEMA_INVALID") == 1
+    assert "needs_attention" in render_markdown(report)
+    assert "SCHEMA_INVALID" in render_markdown(report)

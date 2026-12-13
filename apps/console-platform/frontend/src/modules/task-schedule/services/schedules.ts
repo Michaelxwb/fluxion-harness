@@ -109,7 +109,14 @@ export type SchedulePayload =
 
 export type SessionTarget = 'isolated' | 'current' | `session:${string}` | 'main';
 
+export interface ScheduleDestination {
+  kind: 'CURRENT_IM' | 'BOUND_IM' | 'OTHER' | 'NONE';
+  channel: string | null;
+  label: string | null;
+}
+
 export interface ScheduleDetail extends ScheduleListItem {
+  destination: ScheduleDestination | null;
   revision_no: number;
   instruction: string;
   normalized_goal: string;
@@ -130,7 +137,18 @@ export interface ScheduleDetail extends ScheduleListItem {
 }
 
 /** 一次 occurrence 的处理结果；DST 事件不在这张表里（见 `DstEvent`）。 */
-export interface FireItem {
+export type TargetStatus = 'PENDING' | 'DELIVERED' | 'DEGRADED' | 'UNKNOWN' | 'FAILED' | 'CANCELLED';
+
+export interface ExecutionResult {
+  result_status: 'done' | 'progress' | 'blocked' | 'needs_attention' | 'no_change' | null;
+  delivery_summary: {
+    status: TargetStatus | 'MIXED' | 'NOT_PUSHED' | 'SUPPRESSED';
+    items: { target_label: string | null; status: TargetStatus }[];
+    intent_mismatch: boolean;
+  } | null;
+}
+
+export interface FireItem extends ExecutionResult {
   fire_id: string;
   scheduled_at: string;
   status: FireStatus;

@@ -2,38 +2,36 @@
 design_template: full
 ---
 
-# Agent Tools 统一包与后台任务 Human 移除 · 后端设计
+# Agent Tools 统一包 · 后端设计
 
-> v0.1 · 2026-12-07 · 待评审
+> v0.2 · 2026-12-12 · 范围调整，待评审
 >
-> **状态**：设计骨架。C 的逐文件删除 manifest 尚未完成；任务拆分前必须先补齐，不能直接把本文当实现清单。
+> 后台人工交互与企微异常问答已移出本期。其余设计仍待结合[复核报告](agent-tools-package.review.md)评审。
 >
 > 需求：[PRD](agent-tools-package.prd.md)
 >
-> 基线：[Stage 0](agent-tools-package.baseline.md) · [删除影响](agent-tools-package.deletion-impact.md)
+> 基线：[Stage 0](agent-tools-package.baseline.md)
 
 ## 1. 范围与决策
+
+**用户功能和体验不退化是首要验收条件。** 同一问题在 Runtime、Worker 或其他入口出现时，在本需求内统一修正，共享逻辑优先在共同实现处修改。对每项优化，用回归用例复现原问题并验证预期结果，按受影响的入口核对调用方、工具契约、提示和副作用。基线比对只允许已说明并验证的预期差异，其他差异须查明并消除。
 
 本设计覆盖：
 
 1. 把内置工具统一到 `packages/agent-tools`（`muad_agent_tools`）；
 2. 按 capability/port 保留 Runtime/Worker 差异，纯搬迁行为不变；
 3. 同名工具统一：`execute` capability 裁剪、`list_tasks`/`get_task` 共享、`read_skill_resource` 分页、`read_attachment` 共享 resolver；
-4. **C 方案全量删除 Worker `ask_user` 和后台 Human-in-the-loop**：工具、挂起、表、API、任务中心 Human UI、状态机、Spec；
-5. 定时任务感知增强（最后阶段）：`record_result` 语义、企微推送模板、`needs_attention` 暂停 Schedule；
-6. 先做 `chat-export-and-skill-files` 的最小垂直切片：只建 `runtime/exports.py` 和导出 ports；其余工具和 C 删除后续再做。
-
-已确认没有存量 `WAITING_HUMAN`/`TaskHumanInteraction` 数据，C 的迁移直接 drop 表，不做回填、不保留旧读路径。
+4. 定时结果通知与投递失败处理，保留现有任务管理能力。
+5. 复用既有导出工具和端口。
 
 | 决策 | 放弃的方案 | 理由 |
 |---|---|---|
 | 一个 `agent-tools` 包，shared/runtime/worker 三个命名空间 | 两个宿主各留一份 | 统一维护；宿主只保留注册/授权和 port 适配 |
 | 纯搬迁 + golden 门禁 | 边搬边优化 | 模型可见 schema/错误/副作用容易漂移 |
-| `execute` 一个定义工厂 + capability 裁剪 | 同名两套 schema | 当前各宿主 schema 不变，逻辑一套 |
-| 删除 Worker `ask_user` 和整个 Human 链路 | 保留不可达工具 | 无生产入口；C 已确认，无存量数据 |
+| `execute` 一个定义工厂 + capability 裁剪 | 同名两套 schema | 纯搬迁保留各宿主 schema，按真实能力分派 |
 | Runtime `ask_user` 保留 | 一起删 | 聊天 Run 的人机回环仍有效（`harness-im#RULE-020`） |
 | 定时任务通知走企微 push | 开放任务中心给普通用户 | 普通用户主入口是企微；不新增 UI |
-| `needs_attention` 暂停 Schedule | 所有异常都暂停 | 只有需要用户修配置时才停；`blocked` 可能下次自愈 |
+| 业务结论与计划状态分开 | 由 Agent 结论直接停调 | 避免一次判断导致后续漏执行，自动暂停须单独对齐 |
 
 ## 2. 目标结构
 
@@ -44,7 +42,6 @@ packages/agent-tools/
     __init__.py
     ports.py
     shared/
-      time.py
       attachments.py
       skills.py
       task_query.py
@@ -56,10 +53,9 @@ packages/agent-tools/
       schedules.py
       memory.py
       human.py               # Runtime ask_user
-      exports.py             # 首个垂直切片：执行记录/Skill 包导出
+      exports.py             # 复用现有导出工具
     worker/
       result.py              # record_result
-    assemble.py
 ```
 
 依赖方向：
@@ -78,26 +74,16 @@ agent-worker  ─┘
 - port 只委托，不新开 session、不改事务边界；
 - package 只返回定义；注册、授权、allowlist 仍由宿主负责。
 
-## 3. Port 设计
+## 3. 宿主边界与接口
 
-按领域合并，不按方法拆：
+Runtime 和 Worker 沿用各自的注册入口，保持注册顺序和权限判断。共享包负责重复的定义、校验、结果构造和分派。每组迁移在同一变更中切换调用方、测试和导入并删除旧实现。禁止转发旧路径、双写、兼容参数和按新旧版本分支。
 
-| Port | 能力 | Runtime adapter | Worker adapter |
-|---|---|---|---|
-| `ClockPort` | now + IANA zone | 系统时钟 + Run 冻结时区 | Worker 冻结时区 |
-| `AttachmentPort` | resolve/read/extract text | Artifact DB + NFS + 抽取库 | TaskArtifactService + NFS + `read_text_segment` |
-| `SkillCatalogPort` | list/instructions/resource/search | `ResolvedSkill` + `SkillArtifactCache` | `SnapshotSkill` + skill runner |
-| `SkillExecutionPort` | execute default entrypoint / snapshot tool | 沙箱 + 结果契约 + outputs | `AgenticSkillTools` + ASYNC 子 Task |
-| `TaskQueryPort` | list/get task | `WorkerTaskClient` | `DbTaskQuery` |
-| `ArtifactReadPort` | load metadata/bytes | Artifact DB + NFS | 不需要（Worker 只读） |
-| `ArtifactWritePort` | save/append | `OutputArtifactWriter` | 不需要 |
-| `DeliveryPort` | send/publish artifact | `AttachmentToolSet` 交付路径 | 不需要 |
-| `DraftPort` | create/read/write/review/submit/import | `ConsoleSkillDraftClient` | 不需要 |
-| `SchedulePort` | draft/list/get/pause/resume/cancel/delete/promote | `WorkerTaskClient` + Draft 事件 | 不需要 |
-| `MemoryPort` | recall/forget/propose | Memory service | 不需要 |
-| `ResultRecorderPort` | record status | 不需要 | `ResultRecorder` |
-
-`shared` 工具只依赖 shared ports；`runtime` 工具依赖 runtime ports；`worker` 工具依赖 worker ports。宿主负责构造并注入。
+| 场景 | 最小实现 |
+|---|---|
+| 已共享的时间工具 | 两端继续使用 `muad_agent_core.time_tools.TimeToolSet`，沿用时区、时钟与工作日历注入 |
+| 已有导出能力 | 复用 `runtime/exports.py` 和 `ports.py`。只在语义相同时复用已有接口，避免向导出接口塞入不相关的能力 |
+| 任务查询、附件和 Skill | 优先直接传已有函数或类型。确需隔离 HTTP、DB、文件或执行器差异时只定义当前调用所需的窄接口。查询从 Worker 已有的 `TaskQueryPort` 核对起 |
+| 宿主专有工具 | 宿主保留事务、锁、授权和外部 I/O。直接注入当前依赖，不建立统一注册器、整套依赖容器或逐方法转发层 |
 
 ## 4. 工具契约
 
@@ -105,34 +91,27 @@ agent-worker  ─┘
 
 | 工具 | 方案 | 行为要求 |
 |---|---|---|
-| `current_time` | 纯共享 | 输出格式/时区逐字保留 |
-| `read_attachment` | 共享 handler + `AttachmentPort` | 校验、分页、错误文案、图片重定向逐字保留；Runtime 的文本缓存留在 adapter/实例 |
+| `current_time` | 复用已有共享实现 | 输出格式/时区逐字保留 |
+| `read_attachment` | 共享 handler + `AttachmentPort` | 保留核属、抽取、分页和实例缓存，图片误读时引导使用 `view_image`，验证原有错误处理和重试 |
 | `view_image` | 共享 handler | 输出图片消息，描述逐字保留 |
 | `load_skill` | 共享 handler + `SkillCatalogPort` | 截断/描述/`manifest` 逐字保留 |
-| `search_skills` | 共享 handler | 空查询、预算、截断字段逐字保留 |
-| `read_skill_resource` | 共享 handler | 统一 `offset_bytes`；Worker 补分页；错误文案保留 |
-| `list_tasks` / `get_task` | 共享 handler + `TaskQueryPort` | 统一 `status/page/page_size`；共享 DTO；Worker 返回可选子集 |
+| `search_skills` | 共享 handler | 仅搜索已授权目录，统一键名、名称、描述、平台与多词匹配，保留精确命中、空查询、预算与截断提示 |
+| `read_skill_resource` | 共享 handler | 复用 `offset_line/limit_lines` 与 `next_offset_line`，超长行按预算续读，逐页拼接验证无重漏、无死循环 |
+| `list_tasks` / `get_task` | 共享 handler + `TaskQueryPort` | 按 `status/page/page_size` 稳定翻页，同时间戳也应无重漏。保留聊天结果和文件线索，Worker 仅返回同租户、创建者、Agent 范围内的有界摘要 |
 | `execute` | 一个定义工厂 + capability | 见 §4.2 |
 
 ### 4.2 `execute`
 
-```python
-ExecuteCapabilities(
-    targets={"skill", "draft", "workspace"},  # Runtime
-    tool_selection=False,
-    timeout_sec=True,
-)
-ExecuteCapabilities(
-    targets={"skill"},                        # Worker
-    tool_selection=True,
-    timeout_sec=False,
-)
-```
+| 目标 | Runtime | Worker |
+|---|---|---|
+| Skill | 默认入口，同步可收紧超时，异步拒绝显式超时 | 冻结工具支持 `tool` 选择。当前接受 `timeout_sec` 但未传给 Skill 执行器 |
+| workspace | 按工作区能力注册 | 支持工作区执行和超时，单独可用时不应宣称 Skill 可用 |
+| draft | 按草稿能力注册 | 不开放 |
 
+- 说明实际生效的时限，验证未传超时的调用不变，总期限不延长。提前终止或拒绝原可提交的调用需单独对齐。
 - 一个 dispatcher，校验 `skill_key`/`input`/`argv`，按 target 分派；
 - `skill` target 共享 `SkillExecutionPort`；Runtime 解析默认入口，Worker 解析 `SnapshotTool`；
-- schema 由 capabilities 生成，当前各宿主生成的 schema 必须逐字一致；
-- `tool` 仅 Worker 可见；`timeout_sec` 仅 Runtime 可见；
+- schema 由 capabilities 生成，纯搬迁时各宿主生成的 schema 与各自基线一致。
 - 不新增 Runtime 多工具能力；不删 Worker `tool`。
 
 ### 4.3 Runtime-only
@@ -151,72 +130,38 @@ ExecuteCapabilities(
 - `record_result` 放 `worker/result.py`，只由 Worker 注册；
 - Worker 的 task query 使用共享 `TaskQueryPort`，不再是独立工具实现。
 
-## 5. C：删除 Worker Human-in-the-loop
+### 4.5 查询与工具授权
 
-### 5.1 删除范围
+- 按工具名分别校验列表与详情权限，注册表和实际允许调用的集合一致。覆盖默认、通配、单项、双项、无授权和无查询端口。禁止自动补权。
+- 创建、预览及提示按定时 Worker 实际可用能力说明限制。保留聊天中的管理动作，不向后台开放新的写操作。
+- 变更前检查依赖旧查询参数、返回结构、额外权限或无效配置的计划及冻结任务。若会影响执行、编辑或恢复，列出受影响用法、修订方式和验证结果，单独对齐。
 
-- Worker `ask_user`、`_register_human`、`ASK_USER_*`、`HumanInputPort`、`human` 参数；
-- `stage_human`、Worker `SuspensionKind.HUMAN_INPUT` 使用、`HUMAN_INPUT` Agentic 信封、`_wait_human`；
-- `TaskHumanInteraction` 模型/表/API、`answer_task`、`get_task.pending_human`、任务中心 Human UI、timeout/retention；
-- `TaskStatus.WAITING_HUMAN`、`TaskEventType.WAITING_HUMAN`、`HUMAN` 实体事件、`HUMAN_QUESTION` 投递类型、`human:{id}` 投递键；
-- 相关测试、前端类型、i18n、Spec/设计口径。
+## 5. 后台人工交互保持现状
 
-保留：
-
-- Runtime 聊天 Run 的 `ask_user`（`runtime/human.py`）；
-- Kernel `SuspensionRequest`/`SuspensionKind.TOOL_OPERATION`；
-- 任务中心 `NEEDS_ATTENTION`；
-- 历史已完成执行/审计事实（无存量 Human 数据，直接 drop 表）。
-
-### 5.2 迁移
-
-新增 revision（`0067_drop_task_human_interaction`）：
-
-1. drop `task.task_human_interaction` 表及索引；
-2. 不删除 `task.task_execution` 行；没有 `WAITING_HUMAN` 数据，无需回填；
-3. 迁移测试用空库验证 drop 后 schema parity；
-4. 不保留旧表读路径/兼容视图。
-
-`TaskStatus` 合同移除 `WAITING_HUMAN`；所有状态集合、容量、调度、取消、保留、事件投影同步移除。
-
-### 5.3 API/UI
-
-- 删除 Worker `/internal/human-interactions/*` 和 `human_interactions.py`；
-- 删除 Runtime `answer_task`、`get_task.pending_human`；
-- 删除任务中心 pending Human 分支/组件/类型/i18n，保留 `NEEDS_ATTENTION`；
-- `build_human_question_message`、`HUMAN_QUESTION` delivery、human timeout/retention 删除；
-- 其他 surface 不再挂载 Human 待处理。
-
-### 5.4 Spec
-
-- `worker/harness-worker#RULE-010` 改为：
-  - 后台任务无人值守；
-  - 运行中异常用 `record_result(blocked/needs_attention)` 结束；
-  - 不创建 Human interaction；不要求 `answer_task`；
-  - 参数问题仍由 invocation_contract preflight 拦截。
-- `wecom-run-human-input` 设计标注废弃/更新；
-- `im/harness-im` 任务中心 Human 约定移除，保留 `NEEDS_ATTENTION`；
-- `test/harness-test`/`e2e` 相关场景更新。
+[后台任务人工交互与企微异常处理](../../2026-12-12/wecom-background-task-interaction/wecom-background-task-interaction.prd.md)另行规划。Worker `ask_user` 和 Runtime `answer_task` 保留原有装配条件和实现位置。共享任务查询时保留 Runtime 的 `pending_human` 投影及 Worker 的摘要边界。
 
 ## 6. 企微-first 定时任务通知（最后阶段）
 
 ### 6.1 推送
 
 - 从企微创建 Schedule 默认 `delivery_intent=PUSH` 到当前 bot 会话；WebChat 创建但绑定企微也 PUSH。
-- `no_change` 不推送。
+- 以下仅适用于 `PUSH`。`NONE` 不主动投递。`no_change` 仅静默正文，有交付文件仍发送。
+- `progress` 显示当前进展。企微通知、查询与现有详情分别呈现业务结论和执行状态。
 - `done`：任务名 + 摘要；有产物发文件。
-- `blocked`：任务名 + “被阻塞” + 原因 + 下一步；有附件时 `DeliveryMessage(type="message", text=..., attachments=[...])`，不能只发附件。
+- `blocked`：任务名 + “被阻塞” + 原因 + 下一步；有附件时保留正文。
 - `needs_attention`：任务名 + “需要你处理” + 原因 + 下一步；有附件时正文必须保留。
 - `FAILED`：任务名 + 错误码 + 摘要。
 - `CANCELLED`：现有取消文案。
 
 ### 6.2 Schedule 状态
 
-- `needs_attention`：同步 `flag_schedule_attention`，置 `NEEDS_ATTENTION`、停未来触发；
+- `needs_attention` 给出处理建议。新增自动暂停须单独对齐，保留用户主动管理和计划准入规则。
 - `blocked`：只推送，不暂停；
-- 没有显式 `record_result`：仍默认 `done`，加 warning/指标。
+- 满足成功条件且没有显式 `record_result` 时仍默认 `done`，加 warning/指标。
+- `TaskDelivery` 和 `TaskMessageOutbox` 共用业务结论文案，使用本次结果。缺少原因时不猜测，保留正常纯文件交付，避免重复通知。
+- 两条路径均在目标不可用或重试耗尽时结束当次发送，记录失败，不暂停、不改投、不补发。验证连续两次失败后第三次恢复，只收到第三次结果。
 
-### 6.3 用户回复
+### 6.3 用户主动管理任务
 
 普通用户在企微直接说：
 
@@ -225,56 +170,61 @@ ExecuteCapabilities(
 - “把结果发我” → `list_attachments(scope=task)` + `deliver_artifact`
 - “暂停/恢复/修改这个任务” → `pause_schedule`/`resume_schedule`/`draft_schedule_update`
 
-不新增任务中心 UI；任务中心 API/UI 继续留给有权限的用户，但移除 Human 待处理。
+保留任务中心现有 API、UI 和 Human 待处理功能。
+
+### 6.4 规范冲突与修订
+
+`worker/harness-worker` 的 RULE-003 要求执行与投递独立，保留此要求。其 Conventions 将 `task_delivery` 写成唯一投递状态源，与 `artifact/harness-skill` 的 OUTPUT 交付约定及 Worker 的 `terminal_tasks.py` 分支不符。
+
+按一次结果只允许一条生效的投递路径验收。成功终态已有附件发件箱记录时跳过普通推送，其他结果按投递意图和静默规则处理。两条路径分别验证重试、去重、冻结目标及失败不影响后续执行。保留人工问题原有路径。禁止为符合旧表述增加同步记录或第二次发送。
+
+在对应实现任务中声明 Spec Delta，按验证结果修正 Worker 的投递约定，保留稳定规则 ID。其余发现的冲突也要明确具体条款和验证依据，禁止直接降低验收要求。
 
 ## 7. 行为门禁
 
 ### 7.1 纯搬迁
+
+复用 `tests/architecture/test_agent_tools_boundaries.py` 检查依赖边界，使用 `tests/agent_runtime/test_time_tools.py` 与 `tests/agent_worker/test_schedule_tool_policy.py` 核对装配。新增用例只覆盖现有测试缺口。
 
 - 工具目录 golden：name/description/schema/effect/retry_safety/capabilities/order/model_name；
 - handler 行为 golden：合法/非法参数矩阵、错误码/文案、ToolResult；
 - 副作用集成：DB/event/artifact/交付调用序列；
 - 性能：import/注册/handler/RSS/镜像/测试耗时。
 
-### 7.2 C 删除
+### 7.2 交互和调度回归
 
-- 工具目录 diff 只允许删除 Worker `ask_user`、Runtime `answer_task`；
-- 断言 scheduled/worker registry 不含 `ask_user`；
-- 断言 `WAITING_HUMAN` 不再出现在状态机/容量/调度/API/UI；
-- 迁移测试：drop 表后 schema parity；无 `task_human_interaction`；
-- 真实后台任务：失败/blocked/needs_attention 推送；用户企微查询/操作；
-- Spec 机检：`worker#RULE-010` 新口径。
+同步检查 `tests/agent_worker/test_scheduled_v2_delivery.py` 和 `tests/agent_worker/test_task_message_outbox.py`。现有路由失败用例断言停调，实施时改为验证当次失败可查、计划继续触发、恢复后仅投递新结果。保留其他准入失败和人工暂停用例。
+
+- 定时 Worker 仍不注册 `ask_user`，普通聊天提问和现有后台问答契约保持不变。
+- 企微查询、暂停和恢复计划可用，连续投递失败不阻止后续触发。
 
 ### 7.3 性能
 
-沿用 Stage 0 基线：同机/同 CI 三次中位数，启动/注册/调用超出 5% 阻断；测试耗时单独看。
+- 每组变更前后使用同一环境、依赖、样本与并发，分开测冷启动和预热后的调用。交替重复运行基线与候选版本，记录样本、波动范围和差异。旧版单次测量仅供定位。
+- 两个宿主分别比较启动、注册、调用 P50/P95、吞吐量与峰值 RSS。对受影响的查询、技能搜索、长文本读取和投递，比对完成同一用户操作的耗时、数据库与网络调用次数、读取量和重复发送。镜像大小及测试耗时分别记录。
+- 纯搬迁不得增加每请求 I/O。功能优化同时验证原有流程和新增结果。逐项判断，任何可归因的性能下降均须修复重测。差异未查清或缺少可复现数据时，不判通过。
 
 ## 8. 迁移阶段
 
 | 阶段 | 内容 | 门禁 |
 |---|---|---|
-| 0 | 本文 + 逐文件删除清单 | 评审通过 |
-| 1 | `agent-tools` 包骨架 + shared tools 搬迁 | 纯搬迁 golden 为空 |
+| 0 | 核对当前工具基线 | 评审通过 |
+| 1 | 复用现有包和时间实现，迁移重复的共享工具 | 纯搬迁 golden 为空 |
 | 2 | Runtime-only 工具搬迁 | 纯搬迁 golden 为空 |
 | 3 | Worker-only 工具搬迁 + task query 共享 | 纯搬迁 golden 为空 |
-| 4 | C 删除：Worker Human 链路、表/API/UI/状态机/Spec | 迁移 + registry + UI 回归 |
-| 5 | 同名契约统一：`execute`、`list_tasks/get_task`、`read_skill_resource` | 模型可见 diff 审批 |
+| 4 | 同名契约统一：`execute`、`list_tasks/get_task`、`read_skill_resource` | 模型可见 diff 审批 |
+| 5 | 复查各组切换结果 | 无旧路径、重复实现或兼容分支 |
 | 6 | 企微定时任务通知/`record_result` 增强 | 真实企微 + 任务状态回归 |
 
 ## 9. 风险
 
 | 风险 | 级别 | 处理 |
 |---|---|---|
-| C 删除跨 Runtime/Worker/Console/前端/Spec | 高 | 逐文件清单、迁移测试、全量回归 |
-| `TaskStatus.WAITING_HUMAN` 移除遗漏 | 高 | grep/contract 测试、状态机/容量/调度/前端类型 |
 | 工具注册顺序/model_name 漂移 | 高 | golden 目录含顺序和 `model_tools()` |
 | port 改变 session/事务边界 | 高 | port 只委托；副作用集成 |
-| 企微推送失败用户无感 | 中 | Delivery 重试 + Schedule NEEDS_ATTENTION + 下次查询 |
-| 删表后历史/审计缺口 | 低 | 已确认无数据；执行/审计行保留 |
+| 企微推送失败用户无感 | 中 | 记录当次失败，保留后续触发和查询能力 |
 | import/冷启动 | 低-中 | 包边界 + importtime 基线 |
 
-## 10. 待确认
+## 10. 单独对齐
 
-1. `current_time`/`load_skill`/`search_skills`/`view_image` 描述和返回格式逐字保留；
-2. C 的逐文件删除清单评审后，进入任务拆分；
-3. 企微模板的最终文案（可由 i18n/消息目录维护）。
+以 [PRD 的体验清单](agent-tools-package.prd.md#体验优化与单独对齐) 为准，逐项评审可能减少执行、交付或原有可用能力的变更。纯搬迁不得夹带这些变更。

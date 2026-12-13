@@ -160,7 +160,7 @@ def test_workspace_shell_is_registered_for_agent_without_skills(tmp_path) -> Non
     assert definition.input_schema["additionalProperties"] is False
     assert definition.input_schema["required"] == ["target"]
     properties = definition.input_schema["properties"]
-    assert set(properties) == {"target", "command", "platforms", "cwd", "timeout_sec"}
+    assert set(properties) == {"target", "command", "cwd", "timeout_sec"}
     assert properties["target"]["enum"] == ["workspace"]
 
 
@@ -221,7 +221,9 @@ async def test_workspace_shell_propagates_execution_boundary_facts(
 async def _invoke_execute(tool_set, arguments, call_id):
     call = ToolCall(call_id=call_id, name="execute", arguments=arguments)
     try:
-        result = await tool_set.execute(arguments, call=call)
+        handler = tool_set.registry().get("execute").handler
+        assert handler is not None
+        result = await handler(arguments, call=call)
     except ToolError as exc:
         return json.loads(exc.content())
     return json.loads(result.content)

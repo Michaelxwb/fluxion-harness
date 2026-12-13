@@ -405,10 +405,10 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
     assert prompt.startswith(
         f"[schedule:{schedule_id} 每日执行汇总] 汇总 {PREVIOUS_DAY} 的定时任务执行，按失败原因分类"
     )
-    assert "Current time: 2036-11-19T09:00:00+08:00 (Asia/Shanghai)" in prompt
+    assert "Scheduled time: 2036-11-19T09:00:00+08:00 (Asia/Shanghai)" in prompt
     assert "Reference UTC: 2036-11-19T01:00:00+00:00" in prompt
     assert (
-        "Window: 2036-11-18T00:00:00+08:00 ~ 2036-11-19T00:00:00+08:00" in prompt
+        "Reference day: 2036-11-18T00:00:00+08:00 ~ 2036-11-19T00:00:00+08:00" in prompt
     )
     assert "Unattended scheduled run:" in prompt
     assert "Nobody is available to answer questions" in prompt

@@ -157,6 +157,7 @@ class ScheduleAuthoringContext:
     conversation_id: uuid.UUID | None = None
     #: 当前平台默认时区；仅在调用方未提供 timezone 时作为 authoring 默认值。
     default_timezone: str | None = None
+    inherit_delivery: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,8 +255,10 @@ def _plan(
         body = _agent_turn(payload or {}, context, errors)
     if body is None:
         return None
-    delivery = _delivery(arguments, context, errors)
     session = _session(arguments, context, errors)
+    if context.inherit_delivery and session is not None:
+        return SchedulePlan(payload=body, session_target=session)
+    delivery = _delivery(arguments, context, errors)
     if delivery is None or session is None:
         return None
     return SchedulePlan(payload=body, session_target=session, delivery=delivery)
@@ -822,9 +825,9 @@ def _delivery(
     errors: list[ScheduleFieldError],
 ) -> DeliveryPlan | None:
     raw = arguments.get("delivery")
-    if raw is None:
+    if "delivery" not in arguments:
         raw = {}
-    if not isinstance(raw, Mapping):
+    elif not isinstance(raw, Mapping) or not raw.get("intent"):
         errors.append(_field("delivery", "INVALID", "PROVIDE_DELIVERY_OBJECT"))
         return None
     requested = raw.get("intent")
@@ -837,7 +840,7 @@ def _delivery(
     if intent is None:
         return None
     if intent == "NONE":
-        if raw.get("route") is not None:
+        if "route" in raw or "target" in raw:
             errors.append(
                 _field("delivery.route", "ROUTE_NOT_ALLOWED", "REMOVE_ROUTE")
             )

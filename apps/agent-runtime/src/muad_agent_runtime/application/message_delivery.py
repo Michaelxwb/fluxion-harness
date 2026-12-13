@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 import sqlalchemy as sa
 from muad_api import AppError
@@ -49,10 +49,12 @@ from .message_delivery_wake import notify_message_delivery_on_commit
 #: `message_delivery.status` 词表（数据库 CHECK 是权威）。
 MESSAGE_PENDING = "PENDING"
 MESSAGE_DELIVERING = "DELIVERING"
-MESSAGE_DELIVERED = "DELIVERED"
-MESSAGE_DEGRADED = "DEGRADED"
-MESSAGE_UNKNOWN = "UNKNOWN"
-MESSAGE_FAILED = "FAILED"
+MESSAGE_DELIVERED: Final = "DELIVERED"
+MESSAGE_DEGRADED: Final = "DEGRADED"
+MESSAGE_UNKNOWN: Final = "UNKNOWN"
+MESSAGE_FAILED: Final = "FAILED"
+#: 发送未发生/连接失败：回库 PENDING，按退避重新领取。
+MESSAGE_NOT_SENT: Final = "NOT_SENT"
 MESSAGE_DELIVERY_STATES = (
     MESSAGE_PENDING,
     MESSAGE_DELIVERING,
@@ -81,7 +83,7 @@ _MESSAGE_STATES = DeliveryStates(
     ack_states={
         "DELIVERED": MESSAGE_DELIVERED,
         "DEGRADED": MESSAGE_DEGRADED,
-        "NOT_SENT": MESSAGE_PENDING,
+        MESSAGE_NOT_SENT: MESSAGE_PENDING,
         "UNKNOWN": MESSAGE_UNKNOWN,
         "FAILED": MESSAGE_FAILED,
     },

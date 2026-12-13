@@ -170,6 +170,14 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         "## 失败定位",
         "",
     ]
+    if execution.get("kind") == "TASK":
+        scope = "仅统计可见事件" if summary.get("calls_partial") else "根任务"
+        lines.extend([
+            f"- 业务结果 {execution.get('result_status') or '未知'}",
+            f"- 消息交付 {execution.get('delivery_status') or 'UNKNOWN'}",
+            f"- 调用次数（{scope}） 模型 {summary.get('model_call_count')}，"
+            f"工具 {summary.get('tool_call_count')}",
+        ])
     primary = diagnosis.get("primary_failure")
     if isinstance(primary, Mapping):
         lines.extend(
@@ -182,6 +190,10 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         )
     elif _mapping(report.get("diagnosis")).get("outcome") == "CANCELLED":
         lines.append("- 已取消，无错误码")
+    elif _failure_rows(report):
+        lines.append("- 执行过程中的失败见下表")
+    elif execution.get("kind") == "TASK":
+        lines.append("- 可见事件中未记录失败节点")
     else:
         lines.append("- 未发现失败节点（成功执行不伪造失败）")
     lines.extend(["", "## 失败候选", "", "| 节点 | seq | 状态 | 错误码 | 服务 |", "|---|---|---|---|---|"])

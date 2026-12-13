@@ -8,16 +8,11 @@ from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
+from muad_common.task_delivery import CURRENT_TASK_OUTPUT
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: 模型一次可见的产物上限；outbox 按消息附件上限再截断。
 MAX_TASK_OUTPUTS = 20
-
-#: 用于 JOIN runtime.artifact a 与 task.task_execution e 的用户可见产物查询。
-CURRENT_TASK_OUTPUT = (
-    "a.tenant_id = e.tenant_id AND a.is_deleted = false AND a.artifact_type = 'OUTPUT' "
-    "AND a.size > 0 AND a.metadata_json ->> 'attempt' = CAST(e.attempt AS text)"
-)
 
 _OUTPUTS_QUERY = (
     "SELECT * FROM ("

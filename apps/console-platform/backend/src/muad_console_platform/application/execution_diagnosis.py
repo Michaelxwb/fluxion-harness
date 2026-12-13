@@ -285,7 +285,7 @@ def _event_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
 
 def _model_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
     found: list[FailureCandidate] = []
-    for row in _rows(bundle, "runtime.model_invocation_audit"):
+    for row in bundle.calls.models:
         status = row.get("status")
         retry = str(status) in RETRY_STATUSES
         if status not in FAILURE_STATUSES and not retry:
@@ -307,11 +307,11 @@ def _model_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
 
 def _tool_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
     found: list[FailureCandidate] = []
-    for row in _rows(bundle, "runtime.tool_call_audit"):
+    for row in bundle.calls.tools:
         transport_failed = str(row.get("status")) in FAILURE_STATUSES
         business_failed = (
             str(row.get("business_status")) in FAILURE_STATUSES
-            and str(row.get("failure_layer")) in {"TOOL", "CONTENT"}
+            and (bundle.kind == "TASK" or str(row.get("failure_layer")) in {"TOOL", "CONTENT"})
         )
         if not transport_failed and not business_failed:
             continue
@@ -324,6 +324,7 @@ def _tool_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
         found.append(
             _candidate(
                 node_type="TOOL_CALL",
+                seq=row.get("seq"),
                 node_id=row.get("id"),
                 basis=basis,
                 status=row.get("status"),
@@ -408,6 +409,11 @@ def _task_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
             )
         )
     for row in _rows(bundle, "task.task_event"):
+        if bundle.kind == "TASK" and (
+            row.get("event_type") in {"MODEL_CALL", "TOOL_CALL"}
+            or str(row.get("entity_id")) != str(bundle.record["id"])
+        ):
+            continue
         payload = _mapping(row.get("payload_json"))
         if row.get("event_type") not in {"FAILED", "DELIVERY_FAILED"} and not payload.get("error_code"):
             continue
@@ -454,7 +460,8 @@ def collect_failure_candidates(bundle: ExecutionExportBundle) -> tuple[FailureCa
     record = _record_candidate(bundle)
     if record is not None:
         candidates.append(record)
-    candidates.extend(_event_candidates(bundle))
+    if bundle.kind == "RUN":
+        candidates.extend(_event_candidates(bundle))
     candidates.extend(_model_candidates(bundle))
     candidates.extend(_tool_candidates(bundle))
     candidates.extend(_egress_candidates(bundle))
@@ -568,7 +575,10 @@ def build_diagnosis(bundle: ExecutionExportBundle) -> Diagnosis:
         insights.append(Insight("MODEL_RETRY", {"count": len(retries)}))
     if outcome == "FAILED" and primary is None:
         insights.append(Insight("NO_FAILURE_NODE", {}))
-    if outcome == "SUCCEEDED" and not candidates:
+    result = _mapping(bundle.record.get("result_json")).get("result_status")
+    if bundle.kind == "TASK" and result in ("blocked", "needs_attention"):
+        insights.append(Insight("BUSINESS_ATTENTION", {"result_status": result}))
+    elif outcome == "SUCCEEDED" and not candidates and bundle.kind == "RUN":
         insights.append(Insight("SUCCEEDED_WITHOUT_FAILURES", {}))
     return Diagnosis(
         outcome=outcome,

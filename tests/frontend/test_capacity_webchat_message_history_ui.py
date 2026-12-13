@@ -414,6 +414,9 @@ obs.joinReplay = {
     taskKey: parseInlineTokens(`任务 ${TASK_KEY} 结束`),
     // 通配 cron 的 `* * *` 不能被当成斜体；整行必须是一段普通文本（S-07/S-15 的预览）。
     cron: parseInlineTokens('执行计划：CRON 0 12 * * * (Asia/Shanghai)'),
+    emphasis: parseInlineTokens('__重要__ _note_'),
+    literal: parseInlineTokens('华东\\_制造\\_日报 \\~\\~旧\\~\\~ \\[日报\\](https://example.com)'),
+    escaped: parseInlineTokens('名称 A\\_B\\_C'),
     blank: parseMessageBlocks(''),
     sizes: [0, -5, 512, 2048, 1572864].map(formatAttachmentSize)
   };
@@ -1360,6 +1363,21 @@ def test_b280_text_stays_text_and_links_need_safe_protocols(message_logic: dict[
     assert observed["cron"] == [
         {"kind": "text", "value": "执行计划：CRON 0 12 * * * (Asia/Shanghai)"},
     ], "cron 通配符是普通文本，不能被解析成斜体标记"
+    assert observed["emphasis"] == [
+        {"kind": "strong", "value": "重要"},
+        {"kind": "text", "value": " "},
+        {"kind": "emphasis", "value": "note"},
+    ]
+    assert all(token["kind"] == "text" for token in observed["literal"])
+    assert "".join(token["value"] for token in observed["literal"]) == (
+        "华东_制造_日报 ~~旧~~ [日报](https://example.com)"
+    )
+    assert all(token["kind"] == "text" for token in observed["escaped"]), (
+        "反斜杠转义不能产出强调 token"
+    )
+    assert "".join(token["value"] for token in observed["escaped"]) == "名称 A_B_C", (
+        "反斜杠转义只还原字面字符"
+    )
     assert observed["blank"] == [], "空文本不产出任何块"
     assert observed["sizes"] == ["0 B", "0 B", "512 B", "2.0 KB", "1.5 MB"], "附件大小按字节展示"
 

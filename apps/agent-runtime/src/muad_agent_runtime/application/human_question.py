@@ -10,12 +10,12 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.suspension import SuspensionRequest
 from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolResult
 from muad_api import AppError
+from muad_api.activity_messages import activity_messages
 from muad_contracts import RunStatus
 from muad_logging.redaction import redact_text
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.runtime import RunInterrupt
-from .activity_messages import activity_messages
 from .async_tools.continuation_service import ExecutionIdentity, _write_checkpoint
 from .checkpoint import _notify_waiting_confirmation
 from .execution_status import project_execution_status

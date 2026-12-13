@@ -125,11 +125,11 @@ class ReplySession:
         await self._flush(self._body)
 
     async def reply_once(self, text: str) -> None:
-        """发一条**独立、已收尾**的文本（命令回执 / 附件回执 / 错误文案）。
-
-        这一类文本没有后续，客户端应当**一次**收到完整内容：走 `reply_text`（内部就是
-        `finish=True` 的收尾帧），而不是"先发一帧未收尾的正文、再补一帧收尾"。
-        """
+        """用回执结束仅有进度的流，其他回执独立发送。"""
+        if self._sent and not self._body and not self._closed and not self._closing:
+            self._body = text
+            await self.finish()
+            return
         try:
             await self._client().reply_text(self._reply_ref, text)
         except asyncio.CancelledError:

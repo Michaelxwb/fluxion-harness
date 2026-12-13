@@ -5,7 +5,6 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from muad_agent_runtime.application.activity_messages import activity_messages
 from muad_agent_runtime.application.channel_delivery_pump import DeliveryPumpPolicy
 from muad_agent_runtime.application.human_question import _parse_options, _question_with_options
 from muad_agent_runtime.application.message_delivery import (
@@ -25,6 +24,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunInterrupt,
     RunRecord,
 )
+from muad_api.activity_messages import activity_messages
 from muad_contracts import DeliveryRouteInput
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker

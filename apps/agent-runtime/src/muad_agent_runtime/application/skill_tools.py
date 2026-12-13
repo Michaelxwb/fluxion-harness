@@ -22,12 +22,10 @@ from muad_agent_core.sandbox import (
     WorkspaceError,
     WorkspaceLease,
     WorkspaceQuotaExceeded,
-    WorkspaceQuotaWarning,
     WorkspaceShellRequest,
     WorkspaceShellRunner,
     WorkspaceStore,
     WorkspaceUnavailable,
-    quota_warning_text,
 )
 from muad_agent_core.skill import (
     DraftShellError,
@@ -61,6 +59,7 @@ from muad_agent_core.tools import (
     skill_result_outcome,
 )
 from muad_agent_core.tools.outcome import BusinessStatus, FailureLayer
+from muad_agent_tools.shared.execute import execute_definition, workspace_result
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache, SkillArtifactCacheError
@@ -76,7 +75,6 @@ from muad_contracts import (
 from muad_contracts.egress_identity import egress_operation_key
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_contracts.skill_invocation import (
-    MAX_SKILL_ARGV_ITEMS,
     validate_skill_argv,
 )
 from muad_contracts.skill_results import SkillResultProfile, frozen_skill_result_contract
@@ -91,6 +89,7 @@ from muad_platform_sdk.skill_access import (
     SkillPlatformContext,
     collect_workspace_platform_sessions,
 )
+from muad_platform_sdk.workspace_access import workspace_scope
 from muad_skill_sdk.skill_package import (
     SkillPackage,
     SkillPackageError,
@@ -134,7 +133,6 @@ SEARCH_SKILL_RESOURCE_TOOL = "search_skill_resource"
 EXECUTE_SKILL_TOOL = "execute_skill"
 SEARCH_SKILLS_TOOL = "search_skills"
 EXECUTE_TOOL = "execute"
-SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
 LOAD_SKILL_DESCRIPTION = (
     "Load a skill manifest, its SKILL.md instructions and a bounded resource index. "
     "Use read_skill_resource or search_skill_resource for references."
@@ -161,14 +159,6 @@ SKILL_RESOURCE_NOT_FOUND = "SKILL_RESOURCE_NOT_FOUND"
 SKILL_EXECUTION_FAILED = "SKILL_EXECUTION_FAILED"
 BACKGROUND_SUBMIT_FAILED = "BACKGROUND_SUBMIT_FAILED"
 _STRING_SCHEMA: Mapping[str, Any] = {"type": "string"}
-_OBJECT_SCHEMA: Mapping[str, Any] = {"type": "object"}
-_ARGV_SCHEMA: Mapping[str, Any] = {
-    "type": "array",
-    "items": {"type": "string"},
-    "maxItems": MAX_SKILL_ARGV_ITEMS,
-    "description": "Script arguments in order, preserving spaces and repeated flags as separate items.",
-}
-_NUMBER_SCHEMA: Mapping[str, Any] = {"type": "number", "exclusiveMinimum": 0}
 _CATALOG_RESOURCE_KEY = "skills:catalog"
 logger = get_logger(__name__)
 
@@ -428,117 +418,17 @@ class SkillToolSet:
             return frozenset({"workspace"})
         return frozenset({"execute"})
 
-    def _execute_targets(self) -> dict[str, set[str]]:
-        allowed = {
-            "skill": {"target", "skill_key", "input", "argv", "timeout_sec"},
-            "draft": {"target", "draft_id", "command", "cwd", "timeout_sec", "reset_data"},
-            "workspace": {"target", "command", "cwd", "timeout_sec", "platforms"},
-        }
-        if not self._skills:
-            del allowed["skill"]
-        if self._draft_shell is None or self._draft_shell_context is None:
-            del allowed["draft"]
-        if self._workspace_shell is None or self._workspace_shell_context is None:
-            del allowed["workspace"]
-        return allowed
-
-    async def execute(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        target = arguments.get("target")
-        allowed = self._execute_targets()
-        if not isinstance(target, str) or target not in allowed:
-            targets = ", ".join(allowed)
-            raise ToolError("COMMON_VALIDATION_ERROR", f"Available execution targets: {targets or 'none'}")
-        unsupported = sorted(set(arguments) - allowed[target])
-        if unsupported:
-            # 键名必须回给模型：只说"不匹配"会让它挨个换形状重试，永远猜不到是多带了哪个键。
-            raise ToolError(
-                "COMMON_VALIDATION_ERROR",
-                f"parameters do not match execution target: target={target} cannot use "
-                f"{', '.join(unsupported)}; accepted: {', '.join(sorted(allowed[target]))}",
-            )
-        payload = {key: value for key, value in arguments.items() if key != "target"}
-        if target == "skill":
-            return await self.execute_skill(payload, call=call)
-        if target == "draft":
-            return await self.skill_draft_shell(payload, call=call)
-        return await self.workspace_shell(payload, call=call)
-
     def _execute_definition(self) -> ToolDefinition:
-        targets = self._execute_targets()
-        properties = {
-            "target": {"type": "string", "enum": list(targets)},
-            "skill_key": _STRING_SCHEMA, "input": _OBJECT_SCHEMA, "argv": _ARGV_SCHEMA,
-            "draft_id": _STRING_SCHEMA, "command": _STRING_SCHEMA, "cwd": _STRING_SCHEMA,
-            "timeout_sec": _NUMBER_SCHEMA, "reset_data": {"type": "boolean"},
-            "platforms": {"type": "array", "items": _STRING_SCHEMA, "minItems": 1},
-        }
-        keys = {key for fields in targets.values() for key in fields}
-        schema = _input_schema({key: val for key, val in properties.items() if key in keys}, ("target",))
-        capabilities = {
-            "skill": ToolCapability.SKILL_EXECUTE,
-            "workspace": ToolCapability.WORKSPACE,
-            "draft": ToolCapability.DRAFT,
-        }
-        return ToolDefinition(
-            name=EXECUTE_TOOL,
-            description=self._execute_description(
-                targets,
-                platform_sessions=bool(self._platform_context and self._platform_context.service_token),
-            ),
-            input_schema=schema,
-            effect=ToolEffect.EXTERNAL,
+        return execute_definition(
+            skill=self.execute_skill if self._skills else None,
+            draft=self.skill_draft_shell if self._draft_shell and self._draft_shell_context else None,
+            workspace=self.workspace_shell
+            if self._workspace_shell and self._workspace_shell_context
+            else None,
+            platforms=bool(self._platform_context and self._platform_context.service_token),
             write_targets=self._execute_write_targets,
-            handler=self.execute,
-            capabilities=frozenset(capabilities[target] for target in targets),
             retry_safety=self._async_retry_safety,
         )
-
-    @staticmethod
-    def _execute_description(targets: Mapping[str, set[str]], *, platform_sessions: bool) -> str:
-        descriptions = {
-            "skill": (
-                "Execute a skill with target=skill, skill_key, JSON input and optional literal argv. "
-                "SYNC skills accept timeout_sec. ASYNC skills return a background task receipt; "
-                "their results appear in the task center and are delivered to the conversation. "
-                "For an ASYNC skill, present the resolved argument summary and ask the user to "
-                "confirm with ask_user before calling execute; call it only after the user agrees. "
-                "Once the user has confirmed the summary, call execute immediately; do not ask for "
-                "another confirmation, even if you fill in optional defaults. "
-                "Invalid arguments return a fixable error before any task is created. "
-                "For instructions-only or MCP-only skills, load the skill and use its MCP tools directly. "
-                "A skill's scripts can use session-manager get-state for platforms in its manifest."
-            ),
-            "draft": (
-                "Test a draft copy with target=draft, draft_id and command. "
-                "Writes are revision-checked. SKILL_DATA_DIR persists and reset_data clears draft test data. "
-                "SKILL_OUTPUT_DIR is temporary."
-            ),
-            "workspace": (
-                "Run a command in the user's workspace with target=workspace and command. "
-                "Workspace files are shared across this user's runs for the agent. "
-                "For a complete user artifact, write the desired format directly to a workspace file. "
-                "Keep stdout bounded and use the generated file when stdout is truncated."
-            ),
-        }
-        parts = [descriptions[target] for target in targets]
-        if "workspace" in targets and platform_sessions:
-            parts.append(
-                "session-manager is a workspace CLI. For a platform session status request, call "
-                f'execute with target=workspace and command="{SESSION_MANAGER_LIST_COMMAND}". '
-                "Omit platforms to check all authorized sessions. "
-                "If the user names platforms, pass those keys. "
-                "Report each platform's status. For a state file or an explicit refresh, pass platforms and "
-                "run session-manager get-state --platform <key> or session-manager refresh --platform <key>."
-            )
-        if "draft" in targets and "workspace" in targets:
-            parts.append("Test draft code with target=draft. Do not write under skill-drafts/ in workspace.")
-        parts.append(
-            "Tool output may report a failure even when the command exits successfully. "
-            "Use a corrected invocation supplied by a tool error when it serves the user's request. "
-            "Explain unresolved failures to the user and avoid repeating the failed call unchanged."
-        )
-        parts.append("Platform access is fail-closed. Do not output credentials.")
-        return " ".join(parts)
 
     async def load_skill(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         skill = self._require_skill(arguments)
@@ -761,7 +651,7 @@ class SkillToolSet:
             raise ToolError(exc.code, exc.message) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result, context.locale)
+        return workspace_result(result, context.locale)
 
     def _workspace_session_context(self) -> SkillPlatformContext | None:
         if self._platform_context is None:
@@ -794,14 +684,7 @@ class SkillToolSet:
         if runner is None or context is None or platform is None:
             raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
         try:
-            keys = arguments.get("platforms")
-            if not isinstance(keys, list) or not keys or any(
-                not isinstance(key, str) or not key.strip() for key in keys
-            ):
-                raise SkillToolError(
-                    ErrorCode.COMMON_VALIDATION_ERROR.value, "platforms must be a non-empty list"
-                )
-            selected = tuple(dict.fromkeys(key.strip() for key in keys))
+            selected = tuple(arguments["platforms"])
             platform = replace(platform, platform_keys=selected, authorize_selection=True)
             timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
             platform, broker = await self._workspace_platform_scope(platform, call_id, timeout_sec)
@@ -849,7 +732,7 @@ class SkillToolSet:
             raise ToolError(code, str(exc)) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result, context.locale)
+        return workspace_result(result, context.locale)
 
     async def _workspace_platform_scope(
         self, platform: SkillPlatformContext, call_id: str, timeout_sec: float,
@@ -857,15 +740,7 @@ class SkillToolSet:
         host = self._egress
         if host is None:
             return platform, self._trace_broker(timeout_sec)
-        invocation = await host.host_invocation(
-            operation_key=egress_operation_key("TOOL_CALL", call_id), skill_key="workspace_shell",
-        )
-        broker = host.broker(
-            invocation, deadline_seconds=timeout_sec, load_platform_base_urls=self._load_platform_base_urls,
-        )
-        return replace(platform, transport_factory=lambda verify: host.transport(
-            invocation, verify=verify, on_limit=broker.note_limit,
-        )), broker
+        return await workspace_scope(platform, host, call_id, timeout_sec, self._load_platform_base_urls)
 
     def _trace_broker(self, timeout_sec: float) -> InvocationEgressBroker | None:
         if self._trace_observer is None:
@@ -1670,32 +1545,6 @@ def _workspace_quota_error(exc: WorkspaceQuotaExceeded, locale: str) -> ToolErro
         _quota_text("workspace.quota_exceeded", exc.reason, used, limit, locale),
         detail=detail,
         diagnostic={"detail": detail},
-    )
-
-
-def _workspace_result(result: Any, locale: str) -> ToolResult:
-    payload: dict[str, Any] = {
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-        "exit_code": result.exit_code,
-        "duration_ms": result.duration_ms,
-        "changed_files": list(result.changed_files),
-        "output_truncated": result.output_truncated,
-    }
-    platform_sessions = getattr(result, "platform_sessions", None)
-    if platform_sessions:
-        payload["platform_sessions"] = platform_sessions
-    warning = getattr(result, "quota_warning", None)
-    if isinstance(warning, WorkspaceQuotaWarning):
-        payload["quota_warning"] = quota_warning_text(warning, locale)
-    return ToolResult(
-        content=json.dumps(payload, ensure_ascii=False),
-        outcome=shell_outcome(
-            stdout=result.stdout,
-            stderr=result.stderr,
-            exit_code=result.exit_code,
-            output_truncated=result.output_truncated,
-        ),
     )
 
 

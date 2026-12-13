@@ -440,6 +440,7 @@ import { initReactI18next, I18nextProvider } from 'react-i18next';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { TaskArtifactList } from '__ARTIFACTS__';
+import { ExecutionResults } from '__RESULTS__';
 import zh from '__ZH__';
 import en from '__EN__';
 
@@ -483,7 +484,9 @@ export async function renderScenarios(scenarios) {
   const markup = {};
   for (const scenario of scenarios) {
     const i18n = await i18nFor(scenario.locale);
-    const node = React.createElement(TaskArtifactList, {
+    const node = scenario.result
+      ? React.createElement(ExecutionResults, { result: scenario.result })
+      : React.createElement(TaskArtifactList, {
       artifacts: scenario.empty ? [] : artifacts,
       state: { entries: scenario.entries ?? {} },
       onDownload: () => {}
@@ -509,6 +512,16 @@ console.log(JSON.stringify(await mod.renderScenarios(scenarios)));
 """
 
 SCENARIOS = (
+    {"id": "mixed", "locale": "zh-CN", "result": {
+        "result_status": "needs_attention",
+        "delivery_summary": {"status": "MIXED", "intent_mismatch": True, "items": [
+            {"target_label": "企微", "status": "DELIVERED"},
+            {"target_label": None, "status": "CANCELLED"},
+        ]},
+    }},
+    {"id": "legacy", "locale": "en-US", "result": {}},
+    {"id": "silent", "locale": "zh-CN", "result": {"delivery_summary": {"status": "SUPPRESSED"}}},
+    {"id": "disabled", "locale": "zh-CN", "result": {"delivery_summary": {"status": "NOT_PUSHED"}}},
     {"id": "saved-zh", "locale": "zh-CN",
      "entries": {ARTIFACT_1: {"phase": "SAVED", "errorCode": None}}},
     {"id": "downloading-zh", "locale": "zh-CN",
@@ -580,6 +593,7 @@ def artifact_render(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     entry.write_text(
         _fill(
             RENDER_ENTRY.replace("__ARTIFACTS__", str(ARTIFACT_TSX))
+            .replace("__RESULTS__", str(SRC / "modules/task-schedule/ExecutionResults.tsx"))
             .replace("__ZH__", str(LOCALES / "zh-CN.json"))
             .replace("__EN__", str(LOCALES / "en-US.json"))
         ),
@@ -745,3 +759,12 @@ def test_artifact_states_are_real(artifact_render: dict[str, Any]) -> None:
     assert "下载中…" in markup["downloading-zh"]
     assert "本次执行没有产物" in markup["empty-zh"]
     assert 'data-testid="chat-task-artifacts"' not in markup["empty-zh"]
+
+
+def test_execution_outcomes_are_independent_of_downloads(artifact_render: dict[str, Any]) -> None:
+    markup = artifact_render["markup"]
+    for label in ("需关注", "渠道已确认", "发送已取消", "配置与投递记录不一致"):
+        assert label in markup["mixed"]
+    assert "Not recorded" in markup["legacy"] and "Delivery unknown" in markup["legacy"]
+    assert "本次静默" in markup["silent"]
+    assert "不主动推送" in markup["disabled"]

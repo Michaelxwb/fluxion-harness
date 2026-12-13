@@ -403,6 +403,14 @@ def schedule_materials(monkeypatch: pytest.MonkeyPatch) -> _FakeMaterials:
     return holder
 
 
+async def _owner_draft(actor: uuid.UUID) -> TaskScheduleDraft:
+    async with worker_session_factory()() as session:
+        rows = await session.scalars(select(TaskScheduleDraft).where(
+            TaskScheduleDraft.tenant_id == TENANT, TaskScheduleDraft.owner_user_id == actor,
+        ))
+        return rows.one()
+
+
 async def _confirm_draft(
     client: WorkerTaskClient, *, actor: uuid.UUID, draft: dict[str, Any]
 ) -> dict[str, Any]:
@@ -521,12 +529,11 @@ async def test_b123_draft_tool_uses_run_actor_and_never_creates_a_schedule(
     finally:
         await client.aclose()
 
-    assert first["draft_id"] == replay["draft_id"]
+    assert first == replay
+    assert "draft_id" not in first and "draft_hash" not in first
     assert first["preview_publication"] == "UNPUBLISHED", "没有会话事件 sink 时必须显式降级"
     assert listed["items"] == [], "Draft 不生效：确认前不得出现 Schedule"
-    async with worker_session_factory()() as session:
-        draft = await session.get(TaskScheduleDraft, uuid.UUID(first["draft_id"]))
-    assert draft is not None
+    draft = await _owner_draft(actor)
     assert draft.owner_user_id == actor
     assert draft.agent_id == context.agent.id
     assert draft.payload_json["payload"]["skill_id"] == str(skill.skill_id)
@@ -575,7 +582,11 @@ async def test_b123_tools_cannot_touch_other_users_schedule(
                 "payload": {"kind": "SKILL_PLAN", "skill_key": skill.key, "input": {}, "argv": []},
             },
         )
-        schedule = await _confirm_draft(client, actor=owner, draft=draft)
+        assert draft["preview_publication"] == "UNPUBLISHED"
+        stored = await _owner_draft(owner)
+        schedule = await _confirm_draft(
+            client, actor=owner, draft={"draft_id": str(stored.id), "draft_hash": stored.draft_hash}
+        )
         paused = await _invoke(
             intruder_tools, PAUSE_SCHEDULE_TOOL, {"schedule_id": schedule["schedule_id"]}
         )

@@ -396,6 +396,15 @@ async def test_outbound_preview_with_a_successful_receipt_is_authorized(
     assert resolution.preview_blocked is False
 
 
+async def test_wecom_reject_binds_the_delivered_preview(async_tool_database) -> None:
+    seeded = await _seed(async_tool_database, persisted_text="拒绝")
+    await _seed_delivery(seeded, status="DELIVERED")
+    resolution = await _resolve_resolution(seeded, text="拒绝", route=WECOM_ROUTE)
+    assert resolution.authorization is not None
+    assert resolution.authorization.draft_id == seeded.draft_id
+    assert resolution.authorization.action == "REJECT"
+
+
 async def test_receipt_on_another_target_does_not_count(async_tool_database) -> None:
     seeded = await _seed(async_tool_database)
     other = DeliveryRouteInput(

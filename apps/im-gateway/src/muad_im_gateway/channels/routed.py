@@ -108,6 +108,7 @@ class OutboundReplySession:
         self.has_reply_window = has_reply_window
         self._run_id: str | None = None
         self._sent = False
+        self._status_started = False
         self._closed = False
         self._closing = False
 
@@ -142,6 +143,7 @@ class OutboundReplySession:
                 status=True,
                 priority=force,
             )
+            self._status_started = True
         except Exception as exc:  # noqa: BLE001 - 状态帧失败不改变回复生命周期
             logger.warning("routed_status_enqueue_failed channel=%s error=%s",
                            self._route.channel, type(exc).__name__)
@@ -182,11 +184,15 @@ class OutboundReplySession:
         """
         if not text:
             return
+        finish_status = (
+            self.has_reply_window and self._status_started
+            and not (self._sent or self._closed or self._closing)
+        )
         try:
             command_id = await self._sink.enqueue(
                 channel=self._route.channel,
                 route=self._route,
-                kind=DeliveryKind.TEXT,
+                kind=DeliveryKind.TERMINAL if finish_status else DeliveryKind.TEXT,
                 text=text,
                 message_id=self._message_id,
                 run_id=self._run_id,
@@ -199,6 +205,8 @@ class OutboundReplySession:
             raise ChannelAdapterUnavailable("reply text enqueue failed") from exc
         if result is None or str(result.get("status")) not in ("DELIVERED", "DEGRADED"):
             raise ChannelAdapterUnavailable("reply text not confirmed")
+        if finish_status:
+            self._closed = True
 
     async def fail_receipt(self, text: str, *, delivery_key: str) -> None:
         """终态错误回执：稳定交付键 + TERMINAL，关闭原状态流，不等待 Connector。"""

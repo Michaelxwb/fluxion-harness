@@ -1,4 +1,4 @@
-"""Runtime access to the localized `activity_messages.fixed` catalog."""
+"""Shared access to the localized `activity_messages.fixed` catalog."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from muad_common import process_settings
 
 
 @lru_cache(maxsize=64)
-def _fixed_templates(path: str, locale: str) -> Mapping[str, Mapping[str, str]]:
+def _fixed_templates(path: str) -> Mapping[str, Mapping[str, str]]:
     document = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     raw = document.get("activity_messages") or {}
     fixed = raw.get("fixed")
@@ -21,7 +21,7 @@ def _fixed_templates(path: str, locale: str) -> Mapping[str, Mapping[str, str]]:
 class ActivityMessages:
     def __init__(self, path: str, locale: str) -> None:
         self._locale = locale
-        self._fixed = _fixed_templates(path, locale)
+        self._fixed = _fixed_templates(path)
 
     def fixed(self, key: str, **values: object) -> str:
         templates = self._fixed.get(key)

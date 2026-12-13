@@ -73,7 +73,7 @@ async def test_gateway_rejection_becomes_a_delivery_failure() -> None:
         lambda _request: httpx.Response(502, json={"code": "ARTIFACT_DELIVERY_FAILED", "msg": "x"})
     )
 
-    with pytest.raises(DeliveryUnavailableError) as exc:
+    with pytest.raises(DeliveryNotSentError) as exc:
         await client.deliver(_request())
 
     assert str(exc.value) == "ARTIFACT_DELIVERY_FAILED"
@@ -87,6 +87,20 @@ async def test_transport_error_is_a_failure_not_a_success() -> None:
 
     with pytest.raises(DeliveryUnavailableError):
         await _client(handler).deliver(_request())
+
+
+@pytest.mark.parametrize("status", [502, 504, 200])
+async def test_unrecognized_proxy_error_is_not_a_rejection(status: int) -> None:
+    client = _client(lambda _: httpx.Response(status, json={
+        "code": "UPSTREAM_TIMEOUT",
+        "data": {"accepted": True, "delivered": True, "deduplicated": False},
+    }))
+    try:
+        with pytest.raises(DeliveryUnavailableError) as exc:
+            await client.deliver(_request())
+        assert not isinstance(exc.value, DeliveryNotSentError)
+    finally:
+        await client.aclose()
 
 
 async def test_gateway_timeout_cannot_be_retried_as_not_sent() -> None:

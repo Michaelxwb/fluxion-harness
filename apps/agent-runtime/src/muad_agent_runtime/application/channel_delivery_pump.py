@@ -534,9 +534,9 @@ class GatewayDeliverySender:
             return DeliverySendOutcome(outcome="NOT_SENT", result={"reason": str(exc)})
         except DeliveryUnavailableError as exc:
             return DeliverySendOutcome(outcome="UNKNOWN", result={"reason": str(exc)})
-        if not response.delivered:
+        if not response.accepted or not response.delivered:
             # 网关只占位、未确认送达：不得当成功（"有占位"不是"已送达"）。
-            return DeliverySendOutcome(outcome="NOT_SENT", result={"reason": "gateway_placeholder"})
+            return DeliverySendOutcome(outcome="UNKNOWN", result={"reason": "gateway_placeholder"})
         return DeliverySendOutcome(
             outcome="DELIVERED",
             result={"delivered": True, "deduplicated": response.deduplicated},

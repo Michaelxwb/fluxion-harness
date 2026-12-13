@@ -591,10 +591,18 @@ async def test_concurrent_updates_from_the_same_base_let_exactly_one_win(
         ),
     )
 
-    first, second = await asyncio.gather(
-        confirm(client, tenant, first_draft, actor=owner),
-        confirm(client, tenant, second_draft, actor=owner),
-    )
+    # Hold the same reference lock as a concurrent insert pointing at this schedule.
+    async with tenant.session_factory() as reader, reader.begin():
+        await reader.scalar(
+            sa.select(TaskSchedule.id)
+            .where(TaskSchedule.id == schedule.id, TaskSchedule.tenant_id == tenant.tenant_id)
+            .with_for_update(read=True, key_share=True)
+        )
+        async with asyncio.timeout(10):
+            first, second = await asyncio.gather(
+                confirm(client, tenant, first_draft, actor=owner),
+                confirm(client, tenant, second_draft, actor=owner),
+            )
 
     statuses = sorted([first.status_code, second.status_code])
     assert statuses == [200, 409]

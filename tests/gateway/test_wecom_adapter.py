@@ -224,11 +224,12 @@ async def test_stream_accumulates_one_reply_and_throttles() -> None:
         assert updates[0][0] == "req-1"
         assert [(content, finish) for _, _, content, finish in updates] == [
             ("a", False),
-            ("abc", True),
+            ("done", True),
         ]
-        assert {stream_id for _, stream_id, _, _ in updates} == {updates[0][1]}
-        # 会话内收尾文本同样走 `aibot_respond_msg`（不是主动发送的 `aibot_send_msg`）
-        assert factory.latest().replied_texts == [("req-1", "done")]
+        assert {stream_id for _, stream_id, _, _ in updates} == {updates[0][1]}, (
+            "收尾正文必须写回同一条回复流，不能新开 stream 留下「思考中」占位"
+        )
+        assert factory.latest().replied_texts == []
         assert factory.latest().sent_texts == []
     finally:
         await adapter.stop()
@@ -263,7 +264,7 @@ async def test_stream_flushes_every_chunk_when_interval_zero() -> None:
         assert updates == ["a", "ab", "abc"]
 
         await adapter.send(route(), DeliveryMessage(text="done"))
-        assert factory.latest().stream_updates[-1][2:] == ("abc", True)
+        assert factory.latest().stream_updates[-1][2:] == ("done", True)
     finally:
         await adapter.stop()
 
@@ -602,9 +603,8 @@ async def test_command_receipt_goes_back_to_its_own_message(catalog) -> None:  #
         await handler
         await pipeline.handle(adapter, later)
 
-        assert client.replied_texts[0] == ("req-bind", "绑定成功"), (
-            f"绑定回执必须回到发起 /bind 的那条消息，实际：{client.replied_texts}"
-        )
+        assert client.replied_texts == [("req-bind", "绑定成功")]
+        assert all(frame[0] != "req-bind" for frame in client.stream_updates)
     finally:
         release.set()
         await adapter.stop()

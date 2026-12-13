@@ -338,6 +338,8 @@ def _result_text(task: TaskExecution, fresh: Mapping[str, Any] | None = None) ->
         if isinstance(task.result_json, Mapping)
         else {}
     )
+    if result.get("result_status") == "no_change":
+        return ""
     for key in SUMMARY_KEYS:
         value = result.get(key)
         if isinstance(value, str) and value.strip():

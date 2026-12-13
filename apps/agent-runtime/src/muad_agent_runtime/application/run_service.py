@@ -27,6 +27,7 @@ from muad_agent_core.agent.termination import TerminationReason, TerminationSnap
 from muad_agent_core.model import ModelMessage
 from muad_agent_core.sandbox.workspace import workspace_layout_from_settings
 from muad_api import AppError
+from muad_api.activity_messages import activity_messages
 from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
 from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
@@ -115,7 +116,6 @@ from ..metrics import (
     record_outcome,
     record_reason,
 )
-from .activity_messages import activity_messages
 from .async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLeaseLost,
@@ -4437,7 +4437,7 @@ class RunService:
         )
 
     async def _drop_repeated_preview(self, run: RunRecord, text: str) -> str:
-        """预览已作为独立消息发布；模型复述同一段预览时收成一句确认提示。
+        """预览已作为独立消息发布；模型逐字复述时只保留简短的生成回执。
 
         预览正文由工具侧按同一份卡片渲染并落库，模型拿到的回执里带着预览字段，偶尔会
         整段复述。这里只在正文**逐字等于**本 Run 已发布的预览时替换，不做相似度猜测。

@@ -63,6 +63,7 @@ from muad_contracts import (
     ScheduleModelMaterials,
     ScheduleToolMaterials,
     SkillExecutionMode,
+    delivery_target_key,
 )
 from sqlalchemy import text
 
@@ -260,6 +261,7 @@ def _context(
     input_text: str = "",
     input_message_id: str | None = None,
     draft_action: DraftActionAuthorization | None = None,
+    locale: str = "zh-CN",
 ) -> TaskSubmissionContext:
     return TaskSubmissionContext(
         tenant_id=tenant.tenant_id,
@@ -299,6 +301,7 @@ def _context(
         input_text=input_text,
         input_message_id=input_message_id,
         draft_action=draft_action,
+        locale=locale,
     )
 
 
@@ -404,6 +407,20 @@ async def _draft_payloads(tenant_id: str) -> list[dict[str, Any]]:
         return [dict(row) for row in rows.all()]
 
 
+async def _draft_row(tenant_id: str, draft_id: str) -> dict[str, Any]:
+    async with worker_session_factory()() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT status, kind, preview_json, expires_at, draft_hash FROM task.task_schedule_draft "
+                    "WHERE tenant_id = :t AND id = :id"
+                ),
+                {"t": tenant_id, "id": uuid.UUID(draft_id)},
+            )
+        ).one()
+        return dict(row._mapping)
+
+
 async def _events(tenant_id: str) -> list[CanonicalEvent]:
     async with runtime_session_factory()() as session:
         rows = await session.scalars(
@@ -412,6 +429,13 @@ async def _events(tenant_id: str) -> list[CanonicalEvent]:
             .order_by(CanonicalEvent.seq)
         )
         return list(rows.all())
+
+
+async def _published(tenant: TenantContext, result: dict[str, Any]) -> dict[str, Any]:
+    """确认身份从持久预览取，模型回执只包含业务内容。"""
+    assert result["preview_publication"] == "PUBLISHED"
+    assert not {"draft_id", "draft_hash", "preview_event_seq"} & result.keys()
+    return (await _events(tenant.tenant_id))[-1].payload_json
 
 
 # --------------------------------------------------------------------------------------
@@ -446,14 +470,29 @@ async def test_reminder_draft_has_no_side_effects_and_publishes_one_preview(
     finally:
         await client.aclose()
 
-    assert result["status"] == "PENDING"
-    assert result["kind"] == "CREATE"
-    assert result["mode"] == "REMINDER"
-    assert result["preview"]["what"] == "开周会"
-    assert TZ in result["preview"]["when"]
-    assert result["preview"]["timezone"] == TZ
-    assert result["preview"]["delivery"] == "NONE", "WebChat 入口不承诺主动推送"
-    assert uuid.UUID(result["draft_id"])
+    draft = await _draft_row(tenant.tenant_id, (await _published(tenant, result))["draft_id"])
+    preview = draft["preview_json"]
+    assert draft["status"] == "PENDING"
+    assert preview["what"] == "开周会"
+    assert TZ in preview["recurrence"]["timezone"]
+    assert preview["delivery"] == "NONE", "WebChat 入口不承诺主动推送"
+    assert preview["mode"] == "REMINDER"
+    assert result["resolved_payload"] == {"text": "开周会"}
+    for key in (
+        "status",
+        "kind",
+        "mode",
+        "preview",
+        "delivery",
+        "display",
+        "resolved_plan",
+        "expires_at",
+        "budget_source",
+        "session_target",
+    ):
+        assert key not in result, f"模型回执不得携带 Runtime 预览字段 {key}"
+    assert "business requirements" in result["next_step"]
+    assert "Never print enum codes" in result["next_step"]
 
     for table in ("task_schedule", "task_schedule_revision", "schedule_fire", "task_execution"):
         assert await _count(table, tenant.tenant_id) == 0, f"draft must not create {table}"
@@ -465,13 +504,12 @@ async def test_reminder_draft_has_no_side_effects_and_publishes_one_preview(
     assert row.event_type == "ASSISTANT_MESSAGE"
     assert row.stream_type == "message.completed"
     assert row.run_id is not None
-    assert row.seq == result["preview_event_seq"]
-    assert row.payload_json["draft_id"] == result["draft_id"]
-    assert row.payload_json["draft_hash"] == result["draft_hash"]
-    assert "开周会" in row.payload_json["text"]
+    assert uuid.UUID(row.payload_json["draft_id"])
+    assert row.payload_json["draft_hash"] == draft["draft_hash"]
+    assert "周会提醒" in row.payload_json["text"]
     assert "回复「确认」" in row.payload_json["text"]
     expires_at = row.payload_json["expires_at"].replace("Z", "+00:00")
-    assert datetime.fromisoformat(expires_at) == datetime.fromisoformat(result["expires_at"])
+    assert datetime.fromisoformat(expires_at) == draft["expires_at"]
 
 
 async def test_repeated_draft_call_replays_the_same_draft_and_preview(
@@ -487,8 +525,7 @@ async def test_repeated_draft_call_replays_the_same_draft_and_preview(
     finally:
         await client.aclose()
 
-    assert second["draft_id"] == first["draft_id"]
-    assert second["preview_event_seq"] == first["preview_event_seq"]
+    assert first == second
     assert await _count("task_schedule_draft", tenant.tenant_id) == 1
     assert len(await _events(tenant.tenant_id)) == 1
 
@@ -515,7 +552,8 @@ async def test_skill_draft_resolves_the_effective_skill(
     finally:
         await client.aclose()
 
-    assert result["mode"] == "SKILL"
+    event = await _published(tenant, result)
+    assert (await _draft_row(tenant.tenant_id, event["draft_id"]))["preview_json"]["mode"] == "SKILL"
     payload = (await _draft_payloads(tenant.tenant_id))[0]
     assert payload["payload"]["skill_id"] == str(SKILL_ID)
     assert payload["payload"]["input"] == {"body": "{{fire_date}} 的客户简报"}
@@ -556,9 +594,12 @@ async def test_agentic_draft_maps_skill_allowlist_and_keeps_budget(
     finally:
         await client.aclose()
 
-    assert result["mode"] == "AGENTIC"
-    assert result["preview"]["budget"] == {}
-    assert result["preview"]["budget_source"] == "PLATFORM"
+    event = await _published(tenant, result)
+    preview = (await _draft_row(tenant.tenant_id, event["draft_id"]))["preview_json"]
+    assert preview["mode"] == "AGENTIC"
+    assert result["resolved_payload"] == {"prompt": "汇总 A 客户上周数据并生成周报"}
+    assert preview["budget"] == {}
+    assert preview["budget_source"] == "PLATFORM"
     spec = (await _draft_payloads(tenant.tenant_id))[0]["payload"]
     assert spec["tools_allow"] == [
         f"SKILL:{SKILL_ID}:weekly-report",
@@ -575,7 +616,11 @@ async def test_wecom_entry_requests_push_delivery(
         result = await _invoke(registry, DRAFT_SCHEDULE_TOOL, _draft_args())
     finally:
         await client.aclose()
-    assert result["preview"]["delivery"] == "PUSH"
+    event = await _published(tenant, result)
+    preview = (await _draft_row(tenant.tenant_id, event["draft_id"]))["preview_json"]
+    assert preview["delivery"] == "PUSH"
+    assert preview["destination"]["kind"] == "CURRENT_IM"
+    assert "ext-1" not in str(result)
     draft = (await _draft_payloads(tenant.tenant_id))[0]
     # 冻结创建时的目标（会话级），并记下入口只作审计的 source。
     assert draft["delivery"]["route"] == {
@@ -636,22 +681,29 @@ async def test_web_entry_can_push_to_an_explicit_owner_target(
     try:
         registry = _registry(_context(tenant, conversation), client)
         targets = await _invoke(registry, LIST_DELIVERY_TARGETS_TOOL, {})
+        label = targets["targets"][0]["label"]
         result = await _invoke(
             registry,
             DRAFT_SCHEDULE_TOOL,
-            _draft_args(delivery={"intent": "PUSH", "target": "WECOM"}),
+            _draft_args(delivery={"intent": "PUSH", "target": label}),
         )
     finally:
         await client.aclose()
         del worker_app.state.channel_targets_client
 
-    assert targets["targets"] == [{"label": "WECOM:ext-1", "channel": "WECOM"}]
-    assert result["delivery"] == "PUSH"
+    assert "ext-1" not in str(targets) and "conv-1" not in str(targets)
+    assert label == delivery_target_key(DeliveryRouteInput.model_validate(route))
+    assert targets["targets"] == [
+        {"label": label, "display": "你的企业微信", "channel": "WECOM"}
+    ]
+    assert (
+        await _draft_row(tenant.tenant_id, (await _published(tenant, result))["draft_id"])
+    )["preview_json"]["delivery"] == "PUSH"
     draft = (await _draft_payloads(tenant.tenant_id))[0]
     assert draft["delivery"]["route"] == route
 
 
-async def test_chat_entry_tells_the_model_to_ask_for_a_plain_confirmation(
+async def test_chat_entry_leaves_confirmation_to_runtime(
     tenant: TenantContext, conversation: uuid.UUID
 ) -> None:
     client = _client()
@@ -662,7 +714,8 @@ async def test_chat_entry_tells_the_model_to_ask_for_a_plain_confirmation(
         await client.aclose()
 
     assert "confirm_command" not in result
-    assert "确认" in result["next_step"] and "拒绝" in result["next_step"]
+    assert "business requirements" in result["next_step"]
+    assert "确认" not in result["next_step"] and "拒绝" not in result["next_step"]
     assert "/confirm" not in result["next_step"]
 
 
@@ -686,7 +739,9 @@ async def test_draft_uses_current_platform_default_timezone(
         await client.aclose()
 
     assert "error" not in result, result
-    assert "America/New_York" in result["preview"]["when"]
+    event = await _published(tenant, result)
+    preview = (await _draft_row(tenant.tenant_id, event["draft_id"]))["preview_json"]
+    assert "America/New_York" in preview["recurrence"]["timezone"]
     assert await _count("task_schedule_draft", tenant.tenant_id) == 1
 
 
@@ -706,7 +761,9 @@ async def test_explicit_timezone_wins_without_reading_settings(
         await client.aclose()
 
     assert "error" not in result, result
-    assert "Asia/Tokyo" in result["preview"]["when"]
+    event = await _published(tenant, result)
+    preview = (await _draft_row(tenant.tenant_id, event["draft_id"]))["preview_json"]
+    assert "Asia/Tokyo" in preview["recurrence"]["timezone"]
 
 
 async def test_settings_unavailable_fails_without_creating_a_draft(
@@ -788,7 +845,7 @@ async def _create_draft(
     finally:
         await client.aclose()
     assert "error" not in draft, draft
-    return draft
+    return await _published(tenant, draft)
 
 
 def _authorization(
@@ -926,6 +983,7 @@ async def test_preview_without_admission_binding_cannot_be_confirmed(
     finally:
         await client.aclose()
 
+    draft = await _published(tenant, draft)
     assert CONFIRM_SCHEDULE_DRAFT_TOOL not in names
     assert REJECT_SCHEDULE_DRAFT_TOOL not in names
     assert await _count("task_schedule", tenant.tenant_id) == 0
@@ -954,7 +1012,9 @@ async def test_confirm_applies_the_bound_preview(
     )
 
     assert receipt["status"] == "CONFIRMED"
-    assert receipt["schedule_id"]
+    assert not {"schedule_id", "draft_id", "schedule_status"} & receipt.keys()
+    assert receipt["display"]["status"] == "启用中"
+    assert "schedule ID" in receipt["next_step"]
     next_fire = datetime.fromisoformat(receipt["next_fire_at"]).astimezone(ZoneInfo(TZ))
     assert f"{next_fire.strftime('%Y-%m-%d %H:%M')} ({TZ})" in receipt["message"]
     assert await _count("task_schedule", tenant.tenant_id) == 1
@@ -972,6 +1032,9 @@ async def test_reject_invalidates_the_bound_preview_immediately(
 
     assert rejected["status"] == "REJECTED"
     assert rejected["message"]
+    assert rejected["display"]["status"] == "已拒绝"
+    assert "draft ID" in rejected["next_step"]
+    assert "draft_id" not in rejected
     assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == "REJECTED"
     assert await _count("task_schedule", tenant.tenant_id) == 0
 
@@ -1089,6 +1152,7 @@ async def _create_schedule(
     finally:
         await client.aclose()
     assert "error" not in draft, draft
+    draft = await _published(tenant, draft)
     return {**await _confirm(tenant, draft), "draft": draft, "name": name, "cron": cron}
 
 
@@ -1155,8 +1219,10 @@ async def test_update_draft_shows_the_diff_and_binds_the_config_version(
     finally:
         await client.aclose()
 
-    assert draft["kind"] == "UPDATE"
-    diff = {item["field"]: item for item in draft["preview"]["diff"]}
+    preview_event = await _published(tenant, draft)
+    draft_row = await _draft_row(tenant.tenant_id, preview_event["draft_id"])
+    assert draft_row["kind"] == "UPDATE"
+    diff = {item["field"]: item for item in draft_row["preview_json"]["diff"]}
     assert diff["recurrence"]["before"]["cron"] == "0 9 * * *"
     assert diff["recurrence"]["after"]["cron"] == "30 8 * * *"
     payload = (await _draft_payloads(tenant.tenant_id))[-1]
@@ -1263,8 +1329,31 @@ async def test_update_preserves_workday_only_when_omitted(
     finally:
         await client.aclose()
 
-    assert draft["kind"] == "UPDATE"
-    assert draft["preview"]["policy"]["workday_only"] is True
-    assert "policy" not in {item["field"] for item in draft["preview"]["diff"]}
+    preview_event = await _published(tenant, draft)
+    draft_row = await _draft_row(tenant.tenant_id, preview_event["draft_id"])
+    assert draft_row["kind"] == "UPDATE"
+    preview = draft_row["preview_json"]
+    assert preview["policy"]["workday_only"] is True
+    assert "policy" not in {item["field"] for item in preview["diff"]}
     payload = (await _draft_payloads(tenant.tenant_id))[-1]
     assert payload["policy"]["workday_only"] is True
+
+
+async def test_wecom_update_does_not_reenable_push(tenant: TenantContext, conversation: uuid.UUID) -> None:
+    client = _client()
+    try:
+        registry = _registry(_context(tenant, conversation, entry_channel="WECOM"), client)
+        draft = await _invoke(registry, DRAFT_SCHEDULE_TOOL, _draft_args(
+            delivery={"intent": "NONE"}, recurrence={"kind": "CRON", "cron": "0 9 * * *"},
+        ))
+        created = await _confirm(tenant, await _published(tenant, draft))
+        update = await _invoke(registry, DRAFT_SCHEDULE_UPDATE_TOOL, _draft_args(
+            schedule_id=created["schedule_id"], recurrence={"kind": "CRON", "cron": "0 10 * * *"},
+        ))
+        event = await _published(tenant, update)
+        preview = (await _draft_row(tenant.tenant_id, event["draft_id"]))["preview_json"]
+        assert preview["delivery"] == "NONE"
+        assert "resolved_plan" not in update
+        assert "preview" not in update
+    finally:
+        await client.aclose()

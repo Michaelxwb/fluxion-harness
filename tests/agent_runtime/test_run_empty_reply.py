@@ -7,7 +7,6 @@ import pytest
 from muad_agent_core.agent import RunnerEmptyReply
 from muad_agent_core.tools import ToolCompleted, not_applicable_outcome
 from muad_agent_runtime.application import run_service
-from muad_agent_runtime.application.activity_messages import activity_messages
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.context_builder import DbBackedContextBuilder
 from muad_agent_runtime.application.draft_authorization import DraftActionResolution
@@ -24,6 +23,7 @@ from muad_agent_runtime.application.run_submission import (
 )
 from muad_agent_runtime.application.task_tools import CONFIRM_SCHEDULE_DRAFT_TOOL
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, RunRecord
+from muad_api.activity_messages import activity_messages
 from muad_contracts import ResolvedAgent, ResolvedModel, RunStatus
 from sqlalchemy import select
 

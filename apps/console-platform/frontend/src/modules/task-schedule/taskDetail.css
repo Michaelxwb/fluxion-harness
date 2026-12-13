@@ -90,3 +90,18 @@
 @media (max-width: 800px) {
   .task-detail-fields { grid-template-columns: minmax(0, 1fr); }
 }
+
+.schedule-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.schedule-text[data-collapsed="true"] { max-height: 8em; overflow: hidden; }
+
+.execution-results {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-block: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.execution-results strong { color: var(--semi-color-warning); }
+.execution-results summary { cursor: pointer; }

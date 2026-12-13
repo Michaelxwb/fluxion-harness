@@ -1,8 +1,10 @@
-import { Spin, Tabs, Tag, Typography } from '@douyinfe/semi-ui';
+import { Button, Spin, Tabs, Tag, Typography } from '@douyinfe/semi-ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 
+import { CopyButton } from '../../components/common/CopyButton';
+import './taskDetail.css';
 import { DateTimeText } from '../../components/common/DateTimeText';
 import { DetailGrid } from '../../components/common/DetailGrid';
 import { DetailSideSheet } from '../../components/common/DetailSideSheet';
@@ -11,7 +13,7 @@ import { StatusTag } from '../../components/common/StatusTag';
 import {
   budgetSummary,
   concurrencyPolicyLabel,
-  deliveryIntentLabel,
+  destinationLabel,
   endReasonLabel,
   fireStatusLabel,
   memoryModeLabel,
@@ -37,6 +39,10 @@ export interface ScheduleDetailSideSheetProps {
  * （mode/timezone/Revision/config_version/依赖/投递意图/预算/记忆只读）全部来自后端投影。
  */
 export function ScheduleDetailSideSheet(props: ScheduleDetailSideSheetProps) {
+  return <SchedulePanel key={props.scheduleId} {...props} />;
+}
+
+function SchedulePanel(props: ScheduleDetailSideSheetProps) {
   const { t } = useTranslation();
   const translate: Translate = (key) => t(key);
   const navigate = useNavigate();
@@ -51,6 +57,7 @@ export function ScheduleDetailSideSheet(props: ScheduleDetailSideSheetProps) {
       return;
     }
     const current = ++requestSeq.current;
+    setDetail(null);
     setLoading(true);
     setFailed(false);
     try {
@@ -78,6 +85,7 @@ export function ScheduleDetailSideSheet(props: ScheduleDetailSideSheetProps) {
       setDetail(null);
       setFailed(false);
     }
+    return () => { requestSeq.current += 1; };
   }, [props.scheduleId, props.reloadKey, load]);
 
   const statusOptions = scheduleStatusOptions(translate);
@@ -170,7 +178,7 @@ export function ScheduleDetailSideSheet(props: ScheduleDetailSideSheetProps) {
                 },
                 {
                   label: t('schedule.detail.deliveryIntent'),
-                  value: deliveryIntentLabel(translate, detail.delivery_intent)
+                  value: destinationLabel(translate, detail.delivery_intent, detail.destination)
                 },
                 {
                   label: t('schedule.detail.concurrency'),
@@ -184,10 +192,11 @@ export function ScheduleDetailSideSheet(props: ScheduleDetailSideSheetProps) {
                   label: t('schedule.detail.memory'),
                   value: memoryModeLabel(translate, detail.memory_mode)
                 },
+                ...configurationItems(detail, translate),
                 {
                   fullWidth: true,
                   label: t('schedule.detail.instruction'),
-                  value: <span data-testid="schedule-detail-instruction">{detail.instruction}</span>
+                  value: <div className="schedule-text" data-testid="schedule-detail-instruction">{detail.instruction}</div>
                 }
               ]}
             />
@@ -216,5 +225,45 @@ export function ScheduleDetailSideSheet(props: ScheduleDetailSideSheetProps) {
         ) : null}
       </Tabs.TabPane>
     </DetailSideSheet>
+  );
+}
+
+
+function configurationItems(detail: ScheduleDetail, t: Translate) {
+  const payload = detail.payload;
+  if (payload.kind === 'SKILL_PLAN') return [];
+  const reminder = payload.kind === 'REMINDER';
+  const text = reminder ? payload.text : payload.prompt;
+  return [{
+    fullWidth: true,
+    label: t(reminder ? 'schedule.detail.reminder' : 'schedule.detail.prompt'),
+    value: text?.trim()
+      ? <ConfigurationText key={detail.revision_no} text={text} />
+      : t('schedule.detail.unavailable')
+  }];
+}
+
+function ConfigurationText({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const content = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const element = content.current;
+    if (!element || expanded) return;
+    const observer = new ResizeObserver(() => setOverflow(element.scrollHeight > element.clientHeight));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [expanded, text]);
+  return (
+    <div>
+      <div ref={content} className="schedule-text" data-collapsed={!expanded}>{text}</div>
+      {(expanded || overflow) && (
+        <Button size="small" theme="borderless" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {t(expanded ? 'schedule.detail.collapse' : 'schedule.detail.expand')}
+        </Button>
+      )}
+      <CopyButton value={text} />
+    </div>
   );
 }

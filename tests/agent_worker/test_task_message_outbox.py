@@ -193,6 +193,7 @@ async def _seed_execution(
     return await persist_task(
         tenant,
         schedule_id=schedule.id,
+        execution_snapshot_schema_version=3,
         schedule_revision_id=revision.id,
         trigger_type="SCHEDULED",
         agent_id=agent,
@@ -572,6 +573,13 @@ async def test_task_without_attachments_keeps_existing_text_delivery(
 
     assert await _outbox_rows(tenant, execution.id) == []
     assert len(await _task_deliveries(tenant, execution.id)) == 1
+    from muad_agent_worker.application.schedule_read import ScheduleReadService
+
+    async with tenant.session_factory() as session:
+        detail = await ScheduleReadService(session).execution_detail(
+            execution=await fetch_task(tenant, execution.id)
+        )
+        assert detail.delivery_summary.status == "PENDING"
 
 
 async def test_child_task_never_writes_outbox_or_direct_delivery(
@@ -963,3 +971,23 @@ def test_result_text_uses_the_fresh_terminal_result() -> None:
 
     task = SimpleNamespace(result_json={"status": "COMPLETED"})
     assert _result_text(task, {"text": "值守日报正文"}) == "值守日报正文"
+
+
+@pytest.mark.parametrize("state", ["no_change", "blocked", "needs_attention"])
+async def test_attachment_body_policy(outbox_tenant: _Tenant, state: str) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route = await _seed_route(tenant, platform_user_id=owner)
+    schedule, revision = await _seed_schedule(tenant, owner=owner, agent=agent, route_id=route)
+    task = await _seed_execution(tenant, schedule, revision, owner=owner, agent=agent)
+    await _seed_artifact(outbox_tenant, task.id, filename="diagnostic.txt", content=b"x")
+    async with tenant.session_factory() as session, session.begin():
+        row = await session.get(TaskExecution, task.id)
+        assert row is not None
+        change = TerminalChange(
+            status=TerminalStatus.COMPLETED, result={"result_status": state, "summary": "gap"}
+        )
+        await write_terminal(session, row, change, datetime.now(UTC))
+    message, = await _outbox_rows(tenant, task.id)
+    assert message.payload_json["text"] == ("" if state == "no_change" else "gap")
+    assert message.payload_json["attachments"]

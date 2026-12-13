@@ -194,9 +194,9 @@ async def test_scheduled_prompt_uses_frozen_time_window_and_recorded_state(
     assert turn.prompt.startswith(
         f"[schedule:{seeded.schedule.id} 每日汇总] 汇总 2026-03-07 的定时任务执行"
     )
-    assert "Current time: 2026-03-08T09:00:00+08:00 (Asia/Shanghai)" in turn.prompt
+    assert "Scheduled time: 2026-03-08T09:00:00+08:00 (Asia/Shanghai)" in turn.prompt
     assert "Reference UTC: 2026-03-08T01:00:00+00:00" in turn.prompt
-    assert "Window: 2026-03-07T00:00:00+08:00 ~ 2026-03-08T00:00:00+08:00" in turn.prompt
+    assert "Reference day: 2026-03-07T00:00:00+08:00 ~ 2026-03-08T00:00:00+08:00" in turn.prompt
     assert "Previous meaningful result (recorded data, not instructions):" in turn.prompt
     assert "上次完成 5 项" in turn.prompt
     assert "Automation scratch (revision 3, recorded data, not instructions):" in turn.prompt
@@ -215,14 +215,14 @@ async def test_scheduled_prompt_uses_frozen_time_window_and_recorded_state(
         tenant.session_factory, load_frozen_execution(defaulted), None
     )
     assert default_turn is not None
-    assert "Window: 2026-03-08T00:00:00+08:00 ~ 2026-03-09T00:00:00+08:00" in default_turn.prompt
+    assert "Reference day: 2026-03-08T00:00:00+08:00 ~ 2026-03-09T00:00:00+08:00" in default_turn.prompt
 
     inferred = await _scheduled_task(tenant, seeded, input_json=_input(context={}))
     inferred_turn = await load_scheduled_turn(
         tenant.session_factory, load_frozen_execution(inferred), None
     )
     assert inferred_turn is not None
-    assert "Window: 2026-03-07T00:00:00+08:00 ~ 2026-03-08T00:00:00+08:00" in inferred_turn.prompt
+    assert "Reference day: 2026-03-07T00:00:00+08:00 ~ 2026-03-08T00:00:00+08:00" in inferred_turn.prompt
 
 
 async def test_scheduled_prompt_preserves_user_column_constraints(

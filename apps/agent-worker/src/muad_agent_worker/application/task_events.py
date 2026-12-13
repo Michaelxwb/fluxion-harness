@@ -198,7 +198,9 @@ async def _lock_entities(
                     model.tenant_id == tenant_id,
                     model.is_deleted.is_(False),
                 )
-                .with_for_update()
+                # Schedule writers already hold NO KEY UPDATE. Avoid upgrading against
+                # concurrent foreign-key readers while serializing event sequences.
+                .with_for_update(key_share=entity_type is EntityType.SCHEDULE)
             )
             if entity_type is EntityType.EXECUTION and isinstance(locked, str) and locked:
                 traces[(tenant_id, entity_type, entity_id)] = locked

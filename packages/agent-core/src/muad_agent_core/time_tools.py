@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -25,7 +25,7 @@ CURRENT_TIME_DESCRIPTION = (
     "is_workday, previous_workday and next_workday. Call this before reasoning about "
     "'today', 'previous workday' or relative dates instead of guessing. "
     "To convert a timestamp, provide an ISO 8601 datetime with an offset and optionally "
-    "an IANA timezone; otherwise the run's time zone is used."
+    "an IANA timezone; otherwise the run's time zone is used. Conversion returns epoch_ms."
 )
 
 Clock = Callable[[], datetime]
@@ -108,7 +108,11 @@ class TimeToolSet:
             converted = instant.astimezone(zone)
         except (ValueError, OverflowError) as exc:
             raise ToolError("COMMON_VALIDATION_ERROR", str(exc)) from exc
-        return ToolResult(json.dumps({"datetime": converted.isoformat(), "timezone": zone.key}))
+        elapsed = instant.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+        return ToolResult(json.dumps({
+            "datetime": converted.isoformat(), "timezone": zone.key,
+            "epoch_ms": elapsed // timedelta(milliseconds=1),
+        }))
 
 
 __all__ = [

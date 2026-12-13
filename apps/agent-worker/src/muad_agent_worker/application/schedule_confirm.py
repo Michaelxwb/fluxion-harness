@@ -48,7 +48,8 @@ from ..infrastructure.models.task import (
 )
 from ..scheduler.recurrence import Advance, RecurrenceRule, build_rule, initial_fire_at
 from .delivery_routes import upsert_delivery_route
-from .schedule_drafts import draft_what, update_diff
+from .schedule_destination import is_bound
+from .schedule_drafts import draft_what, effective_name, update_diff
 from .submissions import SubmissionEndpoint, TaskSubmissionService
 from .task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 
@@ -192,7 +193,7 @@ def create_name(
     candidate = request.name or draft.payload_json.get("name")
     if isinstance(candidate, str) and candidate.strip():
         return candidate
-    return (body.instruction.strip() or body.instruction)[:160]
+    return effective_name(body)
 
 
 def update_name(draft: TaskScheduleDraft, request: ScheduleDraftConfirmRequest) -> str | None:
@@ -204,6 +205,7 @@ def update_name(draft: TaskScheduleDraft, request: ScheduleDraftConfirmRequest) 
 def confirm_response(schedule: TaskSchedule, revision: TaskScheduleRevision) -> dict[str, Any]:
     """API-27 响应体（`ScheduleDraftConfirmResponse` 同形）。"""
     return {
+        "effective_name": schedule.name,
         "schedule_id": str(schedule.id),
         "status": schedule.status,
         "revision_no": revision.revision_no,
@@ -250,22 +252,32 @@ class ScheduleConfirmService:
         self._check_hash(draft, request)
         self._check_state(draft)
         await self._check_reference(draft, identity.tenant_id, surface, ref)
+        # Serialize version checks before writing confirmation or route rows.
+        target = None
+        if draft.kind == str(DraftKind.UPDATE):
+            target = await self._locked_schedule(draft)
+            self._check_cas(target, draft)
         if dispatch_check is not None:
             draft.preview_json = {**draft.preview_json, "dispatch_check": dispatch_check}
         body = payload_request(draft)
+        if request.name and request.name != effective_name(body):
+            raise AppError(ErrorCode.SCHEDULE_DRAFT_INVALID, data={"reason": "REPREVIEW_NAME"})
         ensure_delivery_supported(body)
         delivery_route_id = await self._delivery_route_id(draft, body)
         await self._mark_confirmed(draft, identity.actor_user_id, surface, ref)
-        if draft.kind == str(DraftKind.CREATE):
+        if target is None:
             schedule, revision = await self._create(
                 draft, body, request, identity, delivery_route_id=delivery_route_id
             )
         else:
             schedule, revision = await self._update(
-                draft, body, request, identity, delivery_route_id=delivery_route_id
+                draft, body, request, identity, schedule=target, delivery_route_id=delivery_route_id
             )
         draft.schedule_id = schedule.id
         response = confirm_response(schedule, revision)
+        response["destination"] = draft.preview_json.get("destination") or {
+            "kind": "NONE" if revision.delivery_intent == "NONE" else "OTHER"
+        }
         await self._record(draft, schedule, response, identity, idempotency_key, fingerprint)
         return response
 
@@ -305,6 +317,12 @@ class ScheduleConfirmService:
         route = body.delivery.route
         if route is None:
             return None
+        if not await is_bound(
+            self._session, draft.tenant_id, draft.owner_user_id, draft.agent_id, route, lock=True
+        ):
+            raise AppError(
+                ErrorCode.SCHEDULE_DELIVERY_UNSUPPORTED, data={"reason": "DELIVERY_ROUTE_UNAVAILABLE"}
+            )
         return await upsert_delivery_route(
             self._session,
             tenant_id=draft.tenant_id,
@@ -458,13 +476,14 @@ class ScheduleConfirmService:
         request: ScheduleDraftConfirmRequest,
         identity: ConfirmIdentity,
         *,
+        schedule: TaskSchedule,
         delivery_route_id: uuid.UUID | None,
     ) -> tuple[TaskSchedule, TaskScheduleRevision]:
-        """UPDATE：只认 Draft 冻结的 base_config_version 做 CAS，冲突整体回滚。"""
-        schedule = await self._locked_schedule(draft)
-        self._check_cas(schedule, draft)
+        """Apply the revision under the schedule lock held by confirm."""
         previous = await self._current_revision(schedule)
-        affecting = execution_affecting(draft, schedule=schedule, revision=previous)
+        affecting = execution_affecting(draft, schedule=schedule, revision=previous) or (
+            previous is not None and previous.delivery_route_id != delivery_route_id
+        )
         cancelled = (
             await self._cancel_old_revision_work(schedule, previous)
             if affecting
@@ -505,9 +524,14 @@ class ScheduleConfirmService:
                 TaskSchedule.tenant_id == draft.tenant_id,
                 TaskSchedule.is_deleted.is_(False),
             )
-            .with_for_update()
+            # FOR NO KEY UPDATE serializes writers while allowing foreign-key references.
+            .with_for_update(key_share=True)
         )
-        if schedule is None or schedule.owner_user_id != draft.owner_user_id:
+        if (
+            schedule is None
+            or schedule.owner_user_id != draft.owner_user_id
+            or schedule.agent_id != draft.agent_id
+        ):
             raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
         if schedule.status in TERMINAL_SCHEDULE_STATUSES:
             raise AppError(

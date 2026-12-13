@@ -872,7 +872,7 @@ async def test_repeated_preview_text_is_replaced_with_a_short_prompt(
     tenant: TenantContext, fake_resolve: FakeResolveClient
 ) -> None:
     """工具已发布的预览被模型逐字复述时，最终正文收成一句确认提示。"""
-    from muad_agent_runtime.application.activity_messages import activity_messages
+    from muad_api.activity_messages import activity_messages
 
     run_id = await _insert_run(tenant, status="RUNNING")
     activity = activity_messages("zh-CN")

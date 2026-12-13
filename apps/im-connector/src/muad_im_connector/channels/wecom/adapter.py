@@ -855,14 +855,21 @@ class WeComAdapter:
 
     async def send(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
         self._ensure_started()
-        await self._finish_stream(route_key(route))
+        key = route_key(route)
         client = self._require_client(route.bot_id)
         # 该会话有入站回调的 reply_id 时，回复必须走会话内命令（`aibot_respond_msg`）：
         # 官方服务对 `aibot_send_msg`（主动发送）回会话会以 errcode=40008 拒收
         # （2026-09-30 真机复验：「绑定成功」回执即因此失败）。仅真正的主动投递
         # （无回调上下文）才用 `send_text`。
-        reply_ref = self._reply_refs.get(route_key(route))
+        reply_ref = self._reply_refs.get(key)
         try:
+            stream = self._streams.get(key)
+            if stream is not None and stream.reply_ref == reply_ref:
+                await client.send_stream(stream.reply_ref, stream.stream_id, message.text, finish=True)
+                if self._streams.get(key) is stream:
+                    del self._streams[key]
+                return
+            await self._finish_stream(key)
             if reply_ref is not None:
                 await client.reply_text(reply_ref, message.text)
                 return

@@ -80,6 +80,7 @@ from muad_agent_tools.runtime.exports import (
     register_execution_export_tool,
     register_skill_package_export_tool,
 )
+from muad_agent_tools.shared.execute import SESSION_MANAGER_LIST_COMMAND
 from muad_api import AppError
 from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
@@ -191,7 +192,6 @@ from .model_capacity_service import ModelCapacityService
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
 from .skill_tools import (
-    SESSION_MANAGER_LIST_COMMAND,
     DraftShellContext,
     TaskSubmissionProtocol,
     WorkspaceShellContext,

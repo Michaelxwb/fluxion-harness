@@ -26,7 +26,6 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from muad_agent_core.skill import SkillInvocationError, validate_skill_invocation
 from muad_api import AppError
@@ -36,7 +35,6 @@ from muad_contracts import (
     DeliveryIntent,
     DraftKind,
     DraftStatus,
-    RecurrenceKind,
     ReminderPayload,
     ScheduleAdmissionMaterials,
     ScheduleAdmissionRequest,
@@ -48,19 +46,22 @@ from muad_contracts import (
     SkillPlanPayload,
     ToolAllowlistEntry,
     canonical_json,
+    delivery_target_key,
     derive_schedule_mode,
     parse_schedule_payload,
     snapshot_hash,
 )
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_contracts.platform_settings import PlatformSettings
+from muad_contracts.scheduling import DeliveryPlan, ScheduleDestination
+from muad_contracts.tasks import DeliveryRouteInput
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..infrastructure.models.task import TaskSchedule, TaskScheduleDraft, TaskScheduleRevision
+from ..infrastructure.models.task import DeliveryRoute, TaskSchedule, TaskScheduleDraft, TaskScheduleRevision
 from ..metrics import SCHEDULE_PREFLIGHT_METRIC, record_outcome
 from ..scheduler.client import ScheduleMaterialsError, ScheduleMaterialsProtocol
 from ..scheduler.recurrence import RecurrenceRule, build_rule, initial_fire_at, next_slot
@@ -71,6 +72,7 @@ from ..scheduler.templates import (
     render_input_template,
     validate_input_template,
 )
+from .delivery_routes import compute_route_hash
 from .schedule_admission import (
     REPAIR_ACTIONS,
     AdmissionRequest,
@@ -78,6 +80,7 @@ from .schedule_admission import (
     build_snapshot,
     classify_failure,
 )
+from .schedule_destination import destination_for, is_bound
 from .schedule_quota import ScheduleQuota, ensure_min_interval, ensure_schedule_capacity
 
 DRAFT_HASH_PREFIX = "sha256:"
@@ -684,15 +687,6 @@ def draft_what(body: ScheduleDraftRequest) -> str:
     return body.instruction
 
 
-def draft_when(body: ScheduleDraftRequest, first_fire_at: datetime) -> str:
-    """与语言无关的时间摘要；精确时刻另有结构化的 `first_fire_at`。"""
-    recurrence = body.recurrence
-    if recurrence.kind is RecurrenceKind.CRON:
-        return f"CRON {recurrence.cron} ({recurrence.timezone})"
-    local = first_fire_at.astimezone(ZoneInfo(recurrence.timezone))
-    return f"ONCE {local.isoformat()} ({recurrence.timezone})"
-
-
 def _as_utc_iso(value: Any) -> Any:
     if not isinstance(value, str):
         return value
@@ -783,20 +777,17 @@ def update_diff(
     return entries
 
 
-def delivery_target_label(body: ScheduleDraftRequest) -> str | None:
-    """PUSH 的安全目标标签；不退化成内部 route id。"""
-    route = body.delivery.route
-    if route is None:
-        return None
-    if route.external_user_id:
-        return f"{route.channel}:{route.external_user_id}"
-    return route.channel
+def effective_name(body: ScheduleDraftRequest) -> str:
+    if body.name and body.name.strip():
+        return body.name
+    return (body.instruction.strip() or body.instruction)[:160]
 
 
 def build_preview(
     body: ScheduleDraftRequest,
     result: PreflightResult,
     *,
+    destination: ScheduleDestination,
     diff: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """确认卡片数据：payload/session/投递/工具/预算来源 + 何时、首次触发、依赖。"""
@@ -806,11 +797,12 @@ def build_preview(
         "payload": body.payload.model_dump(mode="json"),
         "session_target": str(body.session_target),
         "what": draft_what(body),
-        "when": draft_when(body, result.first_fire_at),
+        "effective_name": effective_name(body),
+        "recurrence": body.recurrence.model_dump(mode="json"),
         "first_fire_at": result.first_fire_at.isoformat(),
         "timezone": body.recurrence.timezone,
         "delivery": str(result.delivery),
-        "push_target_label": delivery_target_label(body),
+        "destination": destination.model_dump(mode="json"),
         "tools_allow": list(tools.tools_allow),
         "policy": body.policy.model_dump(mode="json"),
         "budget_source": result.budget_source,
@@ -899,6 +891,11 @@ class ScheduleDraftService:
             if body.kind is DraftKind.UPDATE
             else (None, None)
         )
+        if target is not None and "delivery" not in body.model_fields_set:
+            if revision is None:
+                raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+            delivery = await self._base_delivery(revision, identity)
+            body = body.model_copy(update={"delivery": delivery})
         scan_draft_secrets(body)
         quota = ScheduleQuota.from_settings(self._settings)
         if body.kind is DraftKind.CREATE:
@@ -946,6 +943,23 @@ class ScheduleDraftService:
             if target is not None
             else None
         )
+        if revision and diff is not None and revision.delivery_intent == "PUSH" and body.delivery.route:
+            old_hash = await self._session.scalar(select(DeliveryRoute.route_hash).where(
+                DeliveryRoute.id == revision.delivery_route_id,
+                DeliveryRoute.tenant_id == identity.tenant_id,
+                DeliveryRoute.platform_user_id == identity.owner_user_id,
+            ))
+            if old_hash != compute_route_hash(
+                identity.tenant_id, identity.owner_user_id, body.delivery.route
+            ):
+                diff.append({"field": "delivery_target", "before": None, "after": None})
+        route = body.delivery.route
+        current = bool(route and route.channel == identity.entry_channel
+                       and delivery_target_key(route) == body.source_target_key)
+        destination = await destination_for(
+            self._session, identity.tenant_id, identity.owner_user_id, identity.agent_id,
+            route, current=current,
+        )
         draft = TaskScheduleDraft(
             id=uuid.uuid4(),
             tenant_id=identity.tenant_id,
@@ -956,7 +970,10 @@ class ScheduleDraftService:
             base_config_version=body.base_config_version,
             draft_hash=schedule_draft_hash(payload),
             payload_json=payload,
-            preview_json=build_preview(body, result, diff=diff),
+            preview_json=build_preview(
+                body.model_copy(update={"name": payload.get("name")}), result,
+                diff=diff, destination=destination,
+            ),
             status=DRAFT_STATUS_PENDING,
             expires_at=self._now
             + timedelta(seconds=self._settings.schedule.confirmation_ttl_sec),
@@ -965,6 +982,32 @@ class ScheduleDraftService:
         self._session.add(draft)
         await self._session.flush()
         return draft
+
+    async def _base_delivery(
+        self, revision: TaskScheduleRevision, identity: DraftIdentity,
+    ) -> DeliveryPlan:
+        if revision.delivery_intent == "NONE":
+            return DeliveryPlan(intent=DeliveryIntent.NONE)
+        route = await self._session.scalar(select(DeliveryRoute).where(
+            DeliveryRoute.id == revision.delivery_route_id,
+            DeliveryRoute.tenant_id == identity.tenant_id,
+            DeliveryRoute.platform_user_id == identity.owner_user_id,
+            DeliveryRoute.status == "ACTIVE",
+            DeliveryRoute.is_deleted.is_(False),
+        ))
+        if route is None or revision.delivery_intent != "PUSH":
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+        try:
+            value = DeliveryRouteInput.model_validate(route.route_json)
+        except ValidationError as exc:
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE") from exc
+        if compute_route_hash(identity.tenant_id, identity.owner_user_id, value) != route.route_hash:
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+        if not await is_bound(
+            self._session, identity.tenant_id, identity.owner_user_id, identity.agent_id, value
+        ):
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+        return DeliveryPlan(intent=DeliveryIntent.PUSH, route=value)
 
     async def _update_target(
         self, body: ScheduleDraftRequest, identity: DraftIdentity
@@ -983,9 +1026,16 @@ class ScheduleDraftService:
             or schedule.agent_id != identity.agent_id
         ):
             raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+        if schedule.config_version != body.base_config_version:
+            raise AppError(ErrorCode.SCHEDULE_VERSION_CONFLICT)
         revision = None
         if schedule.current_revision_id is not None:
-            revision = await self._session.get(TaskScheduleRevision, schedule.current_revision_id)
+            revision = await self._session.scalar(select(TaskScheduleRevision).where(
+                TaskScheduleRevision.id == schedule.current_revision_id,
+                TaskScheduleRevision.tenant_id == identity.tenant_id,
+                TaskScheduleRevision.schedule_id == schedule.id,
+                TaskScheduleRevision.is_deleted.is_(False),
+            ))
         return schedule, revision
 
 
@@ -1008,7 +1058,6 @@ __all__ = [
     "draft_payload",
     "draft_response",
     "draft_what",
-    "draft_when",
     "ensure_delivery_target",
     "load_draft",
     "materials_error",

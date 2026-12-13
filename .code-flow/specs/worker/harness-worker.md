@@ -1,7 +1,7 @@
 ---
 {
   "description": "任务、调度与投递",
-  "next_rule": 16
+  "next_rule": 17
 }
 ---
 
@@ -40,6 +40,8 @@
 - [RULE-014] 队列深度观测复用领取资格的业务谓词，并与任务领取的事务和故障路径独立。采样失败不发布失真的队列值。
 
 - [RULE-015] Worker 的 Skill 任务重试裁决先看识别到的未启动事实：父进程 spawn 失败，或 bwrap 在创建/派生命令前失败（按 stderr 前缀识别）时，即使冻结 retry_safety 为 NON_RETRYABLE 也按可重试失败计入任务重试预算；进入命令后的失败仍按冻结安全性分流，除已知 bwrap 启动前缀外不得用普通 stderr 推断未启动。
+
+- [RULE-016] 更新定时任务时，省略投递设置须继承基准修订的投递意图与目标。显式关闭推送优先于入口默认策略。目标变化须可核对并重新确认。✅ 跨入口只改时间仍保留原目标或不推送。❌ 因当前入口或最近绑定变化自动改投。
 
 ## Conventions
 
@@ -110,3 +112,5 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-017#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"d8909e793fa85c159c5a9974877b19442f4878a839301b14b41a6f41c3d7c3b3","at":"2026-12-09T15:44:42.149Z"}
 
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-019#DELTA-002","op":"add","rule":"RULE-015","payload_sha256":"3882f49099aaf1d238a0b6bb2054c8e42570df9d3328599ce0cb9ce604a62275","at":"2026-12-09T15:44:42.149Z"}
+
+- {"source":"2026-12-12/schedule-draft-preview-ux/schedule-draft-preview-ux.md#TASK-004#DELTA-001","op":"add","rule":"RULE-016","payload_sha256":"e0704ce470b3e9aa541b70a85ad8da2b9fd52c98bf08cae544447f755af80e3b","at":"2026-12-13T07:44:26.027Z"}

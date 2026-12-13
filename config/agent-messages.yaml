@@ -529,8 +529,8 @@ messages:
     zh-CN: "触发时间已经过去。"
     en-US: "The trigger time has passed."
   failure.SCHEDULE_NO_FUTURE_OCCURRENCE.next:
-    zh-CN: "请重新选择未来的时间。"
-    en-US: "Choose a future time."
+    zh-CN: "请重新选择未来的时间；不要输出错误码，也不要声称草稿已被删除或作废。"
+    en-US: "Choose a future time; do not print the error code or claim the draft was deleted."
   failure.SCHEDULE_DEPENDENCY_MISSING.title:
     zh-CN: "定时任务依赖的技能或工具不可用。"
     en-US: "A skill or tool required by the schedule is unavailable."

@@ -801,3 +801,14 @@ async def test_b402_a_finish_that_never_succeeds_stays_reported_not_silently_clo
         await reply.finish()
 
     assert reply._closed is False  # noqa: SLF001 - 收尾没成功就不算关闭
+
+
+async def test_status_receipt_finishes_once_and_late_text_is_independent() -> None:
+    sdk = Sdk()
+    reply = ReplySession(client=lambda: sdk, reply_ref="ref", stream_id="stream")
+    await reply.update_status("working")
+    await reply.reply_once("done")
+    await reply.finish()
+    await reply.send("late")
+    assert sdk.frames == [("ref", "stream", "working", False), ("ref", "stream", "done", True)]
+    assert sdk.replied_texts == [("ref", "late")]

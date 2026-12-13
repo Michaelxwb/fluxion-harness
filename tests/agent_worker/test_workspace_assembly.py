@@ -49,3 +49,73 @@ async def test_workspace_outputs_survive_resume_but_are_isolated_on_retry(
     assert retried.changed_files == ()
     assert Path(first.output_dir).name == "attempt-1"
     assert Path(retried.output_dir).name == "attempt-2"
+
+
+async def test_worker_authorized_platform_and_denial(tmp_path: Path, tenant: TenantContext) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    import pytest
+    from muad_agent_core.tools import ToolCall, ToolError
+    from muad_agent_tools.shared.execute import execute_definition
+    from muad_agent_worker.application.agentic.workspace import WorkspaceAccess, WorkspaceShellTool
+    from muad_agent_worker.infrastructure.models.task import TaskExecution
+
+    from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
+
+    async with open_session_chain() as chain:
+        chain.console.tenant_id = tenant.tenant_id
+        settings = SharedSettings(
+            env="dev", sandbox_mode="dev-unsafe", workspace_root=str(tmp_path),
+            console_platform_url=chain.console_url, internal_service_token=chain.service_token,
+        )
+        store = build_workspace_store(settings, tenant.session_factory)
+        task = TaskExecution(
+            tenant_id=tenant.tenant_id, id=uuid4(), agent_id=uuid4(), attempt=1,
+            actor_user_id=UUID(chain.context.actor_user_id),
+            deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+        )
+        workspace = WorkspaceShellTool(
+            task=task, artifacts=None, runner=build_workspace_shell_runner(settings, store),
+            access=WorkspaceAccess(settings, tenant.session_factory, None),
+        )
+        definition = execute_definition(
+            workspace=workspace.execute, skill=None, platforms=workspace.supports_platforms,
+            multi_tool=True, write_targets=lambda _: frozenset({"workspace"}),
+        )
+        assert definition.input_schema["properties"]["target"]["enum"] == ["workspace"]
+        handler = definition.handler
+        assert handler is not None
+        args = {"target": "workspace", "platforms": ["mssp", " mssp "],
+                "command": "session-manager get-state --platform mssp"}
+        result = await handler(args, call=ToolCall(call_id="ok", name="execute", arguments=args))
+        assert "sessionStateFile" in result.content
+        bad = {**args, "platforms": ["mssp", "unauthorized"]}
+        with pytest.raises(ToolError, match="platform session unavailable"):
+            await handler(bad, call=ToolCall(call_id="denied", name="execute", arguments=bad))
+
+
+async def test_shell_failure_preserves_exit_without_treating_it_as_business_failure() -> None:
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from muad_agent_core.sandbox import WorkspaceShellResult
+    from muad_agent_core.tools import ToolCall
+    from muad_agent_worker.application.agentic.workspace import WorkspaceShellTool
+    from muad_agent_worker.infrastructure.models.task import TaskExecution
+
+    task = TaskExecution(
+        id=uuid4(), actor_user_id=uuid4(), agent_id=uuid4(), tenant_id="test", attempt=1,
+        deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    runner = AsyncMock()
+    runner.run.return_value = WorkspaceShellResult(
+        stdout="", stderr="command not found", exit_code=127, duration_ms=5,
+        changed_files=(), output_dir="", execution_id=str(task.id), output_truncated=True,
+    )
+    tool = WorkspaceShellTool(runner=runner, artifacts=None, task=task)
+    args = {"command": "missing"}
+    result = await tool.execute(args, call=ToolCall(call_id="shell", name="execute", arguments=args))
+    assert result.outcome.exit_code == 127
+    assert result.outcome.business_status.value == "NOT_APPLICABLE"
+    assert not result.outcome.control.outcome_known
