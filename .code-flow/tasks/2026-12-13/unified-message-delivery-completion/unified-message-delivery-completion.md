@@ -1134,7 +1134,8 @@ API-04 复用会话发布事实，两个网页入口均可在外部连接关闭�
 - [2026-12-14] BL-DEL-21/44 实测：`note2.txt` 旧卡下载 21B 旧版、新卡 43B 新版；任务中心成功/部分失败/失败/取消/静默样本核对通过，修复“文件级沿用整条消息 DEGRADED 显示部分送达”和“取消父任务计数 0/0/0、误写全部完成”，中英文与单文件下载通过；Console 任务详情“导出链路”下载 zip 通过，静默种子任务显示无变化/不主动推送且无 outbox/delivery。
 - [2026-12-15] 补跑 BL-DEL-21/42/45/50：WebChat 会话 `9646899c...` 加载更早消息 50→74 条，DOM/DB 均 74 且无重复；旧 `note2.txt` 软删后 404、不返回新版；问题到期 Run `436e4333...` `FAILED`/interrupt `CANCELLED`/`EXPIRED`、无提醒/单一终态；Console 概览今日/7 天/30 天失败（0/12/79、0/7/17、0/12/35）与 API/SQL 对账，UNKNOWN/DEGRADED/静默不计；用户 B 读 A 会话/文件 404，撤权后 A 403、恢复后 200。证据 `evidence/webchat/13-pagination-boundary.txt`、`14-question-expiry.txt`、`15-permission-second-user.txt`、`evidence/audit/overview-failure-counts.txt`。
 - [2026-12-15] 补跑 BL-DEL-40：平台 locale 临时 en-US，企微英文 P-08 全英文（含确定性收尾）；同目标 ASYNC 失败任务只回英文汇总，Task `3b4e8817...` `TASK_RESULT`/`DEGRADED`/attempt=1。复测发现无 parts 的纯文本 DEGRADED 仍被判 UNKNOWN，修复 `judge_response` 为只有附件降级才要求 `fallback_url`，新增回归后 `test_receipts.py` 24 passed；locale 已恢复 zh-CN。
-- [2026-12-15] 未执行/阻塞：BL-DEL-51 需要真实企微慢入站附件下载中重启 Connector；BL-DEL-52 需要旧版本升级副本；BL-DEL-05 正文成功+剩余附件取消、BL-DEL-30 降级链接/只能直传分支仍未真机注入，现有 receipts/export 单测覆盖。
+- [2026-12-15] B-05/S-03/S-05 WebChat 补跑：`page_size=3` 下文件卡片跨分页边界两侧各一次（17 条消息/17 唯一事件）；第二入口 `66d16192...` 打开同一会话显示 15 条消息、3 张卡片，刷新无重复；删除会话后旧 artifact/会话地址 404。后台任务结果通知 +1（438→439，TASK_RESULT seq867），标记已读后回到 438，刷新不变；绑定用户 A 和未绑定用户 B 的 WebChat 任务均无 outbox/delivery 外部副本。证据 `evidence/webchat/16-b05-cross-entry-pagination-delete.txt`、`evidence/audit/16-webchat-unread-bound-unbound.txt`。
+- [2026-12-15] 未执行/阻塞：BL-DEL-51 需要真实企微慢入站附件下载中重启 Connector；BL-DEL-52 需要旧版本升级副本；BL-DEL-05 正文成功+剩余附件取消、BL-DEL-30 降级链接/只能直传分支仍未真机注入，现有 receipts/export 单测覆盖；MSSWWeb 外部宿主按项目口径未验证。
 
 ### Verification
 
@@ -1151,6 +1152,7 @@ API-04 复用会话发布事实，两个网页入口均可在外部连接关闭�
 - 2026-12-14 PASS: `tests/message_delivery/test_receipts.py` → 23 passed；企微新任务单目标、`message_id`、`DEGRADED` 状态实测通过。
 - 2026-12-15 PASS: `tests/message_delivery/test_receipts.py` → 24 passed（新增无 parts 纯文本 DEGRADED 用例）；企微英文 P-08 与英文 ASYNC 失败任务实测全英文，修复后 TASK_RESULT 为 `DEGRADED`/attempt=1，不再误记 UNKNOWN。
 - 2026-12-15 PASS: BL-DEL-21 分页/版本、BL-DEL-42 到期、BL-DEL-45 概览、BL-DEL-50 同租户越权/撤权 E2E 通过；证据见 `baseline-e2e-webchat-2026-12-14.md`、`evidence/webchat/13-15-*`、`evidence/audit/overview-failure-counts.txt`。
+- 2026-12-15 PASS: B-05 跨入口/分页文件卡片/删除会话、S-03/S-05 后台结果未读 +1 与已读幂等、WebChat 来源无外部副本；证据 `evidence/webchat/16-b05-cross-entry-pagination-delete.txt`、`evidence/audit/16-webchat-unread-bound-unbound.txt`。
 - 2026-12-14 PASS: 企微真实日报 Run `ece87f79...` 只收到正文 + xlsx；`runtime.artifact` 仅有 `安全事件及威胁实体封堵列表-20261213.xlsx`，无 `report.txt`；Skill 当前产物已切到 0.1.11。
 - 2026-12-14 PASS: 企微慢任务执行中重启 Connector，Run `c8ceec59...` 终态 `DELIVERED`/attempt=1，只收到一条 `STREAM-P-12 完成`，旧进度气泡未残留；`test_message_delivery_recovery`、`test_delivery_stream`、`test_delivery_integration` 25 passed，`test_dfx_recovery` 3 passed。
 - 2026-12-14 PASS: 真实回程代理注入 `delivered=false`，文件实际到达但 ARTIFACT/TERMINAL 均 `UNKNOWN`、attempt=1；模型文案为“发送状态暂时未知…不会建议重发”，会话只有 1 张卡片；证据 `evidence/wecom/16-unknown-copy.png`。

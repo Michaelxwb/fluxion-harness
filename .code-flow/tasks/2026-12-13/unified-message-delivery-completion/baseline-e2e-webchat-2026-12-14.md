@@ -38,6 +38,7 @@
 ## 覆盖结论
 
 - 通过/主路径：21 条（01/02/05/06/10/11/12/13/20/21/22/23/30/31/32/40/41/42/43/44/45）。
+- 补充场景通过：B-05（跨入口/分页文件卡/删除会话）与 S-03/S-05（后台结果未读 +1、已读幂等、WebChat 来源无外部副本）；MSSWWeb 外部宿主按项目口径未验证。
 - 部分：2 条（50 同租户越权/撤权实测、跨租户自动覆盖；53 WebChat 站内发送中重启未单独跑）。
 - 不适用或按站内映射：03/04（WebChat 无外部 Gateway 回执，已由刷新/重连与重复交付回归覆盖）。
 - 阻塞/未执行：2 条（51 需真实企微慢附件下载中重启 Connector；52 需旧版本升级副本）。
@@ -110,6 +111,18 @@
 
 - 用户 B（Jahan02）读取用户 A 的会话和 CSV：均 404 `COMMON_NOT_FOUND`，响应不含文件名/大小/字节；A 自己读取 200、175975 字节。
 - 撤销 A 的 `demo01` Agent 授权后，A 再次取件 403 `FORBIDDEN`；恢复授权后 200。跨租户由既有 gateway/console 取件测试覆盖。本部署只有一个可登录 WebChat 租户，未手工造第二租户。证据 `evidence/webchat/15-permission-second-user.txt`。
+
+### B-05 跨入口、分页文件卡片与删除会话（通过）
+
+- `page_size=3` 查会话 `05ecabfc-...`：6 页共 17 条消息、17 个唯一 event id/seq；第 5 页含两张 `note2.txt` 卡片，第 6 页含 CSV 卡片，文件卡片恰好分布在同一分页边界两侧，没有重复或丢失。证据 `evidence/webchat/16-b05-cross-entry-pagination-delete.txt`。
+- 第二个 WebChat 入口 `66d16192-...` 打开同一会话：15 条消息、3 张卡片（CSV 171.9 KB、note2 21B、note2 43B）各一次；刷新后仍为 15/3，无重复。
+- 删除一次性会话 `d96f49a8-...` 前，`delete-test.txt` 取件 200/19 字节；删除后同一 artifact URL 和会话 URL 均 404 `COMMON_NOT_FOUND`。证据同上。
+
+### S-03/S-05 未读与外部副本（通过）
+
+- 绑定用户 A 的 WebChat 后台任务 `b9a8a136-...` 完成后，通知高水位 866 → 868；新增 `TASK_RESULT` seq867 未读、`RUN_COMPLETED` seq868 已读，`unread_count` 438 → 439，恰好 +1。
+- 显式将该通知标记已读后 439 → 438；刷新任务中心仍为 438，通知 `read_at` 不变、无重复行。
+- A 的 WebChat 任务 `message_outbox=0`、`runtime.message_delivery(TASK)=0`：即使 A 绑定企微，WebChat 来源的后台结果也没有外部副本。未绑定用户 B 的同类任务 `8b17682a-...` 同样 `outbox=0`/`delivery=0`，站内只有一条 `TASK_RESULT` 通知。证据 `evidence/audit/16-webchat-unread-bound-unbound.txt`。
 
 ## 深度排查证据（第二轮）
 
