@@ -18,7 +18,7 @@
 | BL-DEL-12 定时 PUSH+文件 | P0 | 通过（跨通道） | WebChat 创建 PUSH WECOM 草稿并确认；实际投递在企微测过 |
 | BL-DEL-13 定时 NONE | P0 | 通过 | 09:10 一次性任务完成，任务中心 1 个 CSV，171.9 KB/1200 行；聊天无推送；下载成功 |
 | BL-DEL-20 文字+多附件 | P0 | 通过（已有报告） | 批量汇总 + 4 文件卡片 |
-| BL-DEL-21 文件卡片/历史/版本 | P0 | 部分（版本通过） | 旧卡 21B `first-version-content`、新卡 43B 两版内容均独立下载，未被新版顶替；消息历史分页边界未复现/未跑 |
+| BL-DEL-21 文件卡片/历史/版本 | P0 | 通过 | 旧卡 21B、新卡 43B 独立下载；分页边界加载前后 50→74 条消息、DB 同会话 USER+ASSISTANT=74，无重复/缺失；旧版软删后 404、不返回新版；恢复后 21B 可下载。证据 `evidence/webchat/13-pagination-boundary.txt` |
 | BL-DEL-22 原气泡收尾 | P0 | 通过 | P-10 15 秒等待后只回一条“STREAM-P-10 完成” |
 | BL-DEL-23 原流断开后补发 | P0 | 通过 | 30 秒等待中刷新页面，重连后只补一条“STREAM-P-11 完成” |
 | BL-DEL-30 显式发文件 | P0 | 通过（已有报告） | 导出 zip 直接发、失败可见 |
@@ -26,21 +26,21 @@
 | BL-DEL-32 目标列表 | P1 | 通过 | 回答“你的企业微信 / WECOM” |
 | BL-DEL-40 失败通知 | P0 | 通过（英文失败通知） | 原 W2 Prompt 在干净会话已全英文（含确定性收尾）；中文失败结果此前已通过 |
 | BL-DEL-41 取消通知 | P0 | 通过（取消） | 修复 W1 后全新会话自由文本取消直接结束、无确认循环；企微取消通知也已通过 |
-| BL-DEL-42 人工提问只一次 | P0 | 通过（正常路径） | 只问一次客户 ID；答 1001 后返回 4 条资产；过期/取消未跑 |
+| BL-DEL-42 人工提问只一次 | P0 | 通过（到期分支） | 正常路径此前通过；本轮提问只出现一次，问题到期后 Run `436e4333...` `FAILED`/`RUN_DEADLINE_EXCEEDED`、interrupt `CANCELLED`/`EXPIRED`，无提醒、只有一条终态；后续 `1001` 新开 Run，旧 Run/中断未恢复。证据 `evidence/webchat/14-question-expiry.txt` |
 | BL-DEL-43 草稿预览/确认/拒绝 | P1 | 通过（确认） | 09:10 一次性 NONE 草稿确认并生效；拒绝分支已有报告 |
 | BL-DEL-44 任务中心/历史/导出 | P0 | 通过（主路径） | 成功/部分失败/失败/取消/静默样本已核对；单文件状态按分项显示、取消计数已修；下载、中英文、Console 任务详情“导出链路”通过 |
-| BL-DEL-45 概览失败数 | P1 | 待执行 | Console 概览 |
-| BL-DEL-50 越权取件 | P0 | 待执行 | 第二用户/租户 |
-| BL-DEL-51 下载时重启 Connector | P1 | 待执行 | WebChat 下载与 Connector 无直接关系，需确认口径 |
-| BL-DEL-52 升级后存量不重发 | P1 | 待执行 | 需升级环境 |
+| BL-DEL-45 概览失败数 | P1 | 通过 | Console 今日/7 天/30 天失败运行 0/12/79、失败任务 0/7/17、投递失败 0/12/35；API/DB 对账一致。7 天内 23 UNKNOWN、2 DEGRADED、1 静默不计数；12 条失败投递来自 12 个 legacy 目标行（每行 5 次尝试）只计一次。证据 `evidence/audit/overview-failure-counts.txt` |
+| BL-DEL-50 越权取件 | P0 | 部分（同租户越权/撤权通过） | 用户 B 读取 A 的会话/文件均 404，不泄露文件名/大小；撤销 A 的 Agent 授权后 403，恢复后 200。跨租户由 `test_capacity_webchat_artifact_download.py`/`test_artifact_fetch.py` 覆盖；本单租户深部署无第二个可登录 WebChat 租户。证据 `evidence/webchat/15-permission-second-user.txt` |
+| BL-DEL-51 下载时重启 Connector | P1 | 阻塞（未执行） | 需要真实企微慢附件下载并在下载中重启 Connector；本轮企微客户端已切回真实账号，未制造该故障。入站不完整处理由 `tests/gateway` 入站附件用例覆盖但未手工复现 |
+| BL-DEL-52 升级后存量不重发 | P1 | 阻塞（未执行） | 需要旧版本副本/升级环境准备历史成功/失败/静默/待发/未知样本；当前单工作区无升级副本 |
 | BL-DEL-53 发送中重启/迟到确认/双副本 | P0 | 部分（共享链路由企微覆盖） | 企微慢任务 Connector 重启通过；WebChat 站内流自身的发送中重启未单独跑，迟到确认/双副本由测试覆盖 |
 
 ## 覆盖结论
 
-- 通过/主路径：19 条（01/02/05/06/10/11/12/13/20/22/23/30/31/32/40/41/42/43/44）。
-- 部分：2 条（21 分页边界、53 WebChat 站内发送中重启未单独跑）。
+- 通过/主路径：21 条（01/02/05/06/10/11/12/13/20/21/22/23/30/31/32/40/41/42/43/44/45）。
+- 部分：2 条（50 同租户越权/撤权实测、跨租户自动覆盖；53 WebChat 站内发送中重启未单独跑）。
 - 不适用或按站内映射：03/04（WebChat 无外部 Gateway 回执，已由刷新/重连与重复交付回归覆盖）。
-- 未跑：4 条（45/50/51/52），原因同企微：Console 概览、第二用户/租户、下载中断口径、升级环境。
+- 阻塞/未执行：2 条（51 需真实企微慢附件下载中重启 Connector；52 需旧版本升级副本）。
 
 ## 问题
 
@@ -88,6 +88,28 @@
 - `_artifact_deliveries` 读取 `message_delivery.delivery_result` 的附件分项，文件级状态不再沿用整条消息的 `DEGRADED`；回归 `test_schedule_read_part_status.py` 2 passed。
 - 终态 BATCH 的计数从子任务真实状态聚合（成功/失败/取消），不再依赖可能缺失的父 `result_json`；真实取消样本从 0/0/0 修正为 7/0/13。
 - 前端取消分支新增“任务已取消”文案与取消计数；回归 `test_async_skill_background_task_center_ui.py` 35 passed。
+
+## 2026-12-15 补跑（BL-DEL-21/42/45/50）
+
+### BL-DEL-21 分页边界与旧版失效（通过）
+
+- 会话 `9646899c-...`：点击“加载更早消息”前 DOM 50 条消息（seq 328..1256），点击后 74 条（seq 1..1256），`data-event-id` 与 `data-seq` 都唯一；DB 同会话 `USER_MESSAGE+ASSISTANT_MESSAGE=74`，没有重复或缺失。证据 `evidence/webchat/13-pagination-boundary.txt`。
+- 会话 `05ecabfc-...` 的旧 `note2.txt`（21B）下载 200；软删该产物后旧链接 404，不返回新版 43B；新版仍 200；恢复旧产物后 21B 再次可下载。
+
+### BL-DEL-42 到期分支（通过）
+
+- WebChat 会话 `d96f49a8-...` 发“查一下客户的资产明细。”，问题只出现一次；把 Run/Interrupt 期限推到过去后，30 秒内被 sweeper 收尾：Run `436e4333...` `FAILED`/`RUN_DEADLINE_EXCEEDED`，interrupt `a518c8e2...` `CANCELLED`/`EXPIRED`，`HUMAN_INPUT_RESOLVED outcome=EXPIRED`，只有一条终态“本轮执行超过期限，已停止”，没有提醒/第二份问题。
+- 用户随后发 `1001` 没有恢复旧 Run，而是新开 Run `47b0c58d...`；旧 Run 与旧中断保持终态。证据 `evidence/webchat/14-question-expiry.txt`。
+
+### BL-DEL-45 概览失败数（通过）
+
+- Console 今日 / 近 7 天 / 近 30 天：失败运行 `0/12/79`、失败任务 `0/7/17`、投递失败 `0/12/35`，与 `/api/v1/overview` 和 SQL 对账一致。
+- 7 天内 23 个 UNKNOWN、2 个 DEGRADED、1 个 `no_change` 静默样本都没有计入投递失败；12 个 legacy 失败目标行各有 5 次尝试，概览按目标行计一次。失败任务 `de936acb...` 的投递是 DELIVERED，因此只进失败任务、不进入投递失败，导出文件 `task-de936acb-...-failed.json` 与详情一致。证据 `evidence/audit/overview-failure-counts.txt`。
+
+### BL-DEL-50 同租户越权/撤权（部分通过）
+
+- 用户 B（Jahan02）读取用户 A 的会话和 CSV：均 404 `COMMON_NOT_FOUND`，响应不含文件名/大小/字节；A 自己读取 200、175975 字节。
+- 撤销 A 的 `demo01` Agent 授权后，A 再次取件 403 `FORBIDDEN`；恢复授权后 200。跨租户由既有 gateway/console 取件测试覆盖。本部署只有一个可登录 WebChat 租户，未手工造第二租户。证据 `evidence/webchat/15-permission-second-user.txt`。
 
 ## 深度排查证据（第二轮）
 

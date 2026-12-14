@@ -1132,6 +1132,9 @@ API-04 复用会话发布事实，两个网页入口均可在外部连接关闭�
 - [2026-12-14] Batch 2：真实慢任务执行中重启 Connector，终态 Run `c8ceec59...` 只收到一条 `STREAM-P-12 完成`，`TERMINAL`/`DELIVERED`/attempt=1，旧进度气泡未残留；恢复/迟到确认/双副本测试 25 passed + DFX recovery 3 passed。另用回程代理真实注入 `delivered=false`：文件实际到达但 Run `9da9a892...` 的 ARTIFACT/TERMINAL 均 UNKNOWN、attempt=1，模型按新文案如实说“结果暂时未知、系统核实、不建议重发”。补充修复 `RUN_SHUTDOWN` 文案：平台重启中断不再走泛化“修正技术信息”，改为“执行服务重启、无需改参数、请重试”。
 - [2026-12-14] W2 修复：Prompt 要求用户明确语言时整个回复都用该语言；确定性失败说明 `disclosure_locale` 跟随模型最终正文语言。干净会话原 W2 Prompt 已全英文（含 Additional note/Platform response/Next step），无中英混排；UI locale 不等于 Agent 默认，仍以平台设置或当前消息明确要求为准。
 - [2026-12-14] BL-DEL-21/44 实测：`note2.txt` 旧卡下载 21B 旧版、新卡 43B 新版；任务中心成功/部分失败/失败/取消/静默样本核对通过，修复“文件级沿用整条消息 DEGRADED 显示部分送达”和“取消父任务计数 0/0/0、误写全部完成”，中英文与单文件下载通过；Console 任务详情“导出链路”下载 zip 通过，静默种子任务显示无变化/不主动推送且无 outbox/delivery。
+- [2026-12-15] 补跑 BL-DEL-21/42/45/50：WebChat 会话 `9646899c...` 加载更早消息 50→74 条，DOM/DB 均 74 且无重复；旧 `note2.txt` 软删后 404、不返回新版；问题到期 Run `436e4333...` `FAILED`/interrupt `CANCELLED`/`EXPIRED`、无提醒/单一终态；Console 概览今日/7 天/30 天失败（0/12/79、0/7/17、0/12/35）与 API/SQL 对账，UNKNOWN/DEGRADED/静默不计；用户 B 读 A 会话/文件 404，撤权后 A 403、恢复后 200。证据 `evidence/webchat/13-pagination-boundary.txt`、`14-question-expiry.txt`、`15-permission-second-user.txt`、`evidence/audit/overview-failure-counts.txt`。
+- [2026-12-15] 补跑 BL-DEL-40：平台 locale 临时 en-US，企微英文 P-08 全英文（含确定性收尾）；同目标 ASYNC 失败任务只回英文汇总，Task `3b4e8817...` `TASK_RESULT`/`DEGRADED`/attempt=1。复测发现无 parts 的纯文本 DEGRADED 仍被判 UNKNOWN，修复 `judge_response` 为只有附件降级才要求 `fallback_url`，新增回归后 `test_receipts.py` 24 passed；locale 已恢复 zh-CN。
+- [2026-12-15] 未执行/阻塞：BL-DEL-51 需要真实企微慢入站附件下载中重启 Connector；BL-DEL-52 需要旧版本升级副本；BL-DEL-05 正文成功+剩余附件取消、BL-DEL-30 降级链接/只能直传分支仍未真机注入，现有 receipts/export 单测覆盖。
 
 ### Verification
 
@@ -1146,6 +1149,8 @@ API-04 复用会话发布事实，两个网页入口均可在外部连接关闭�
 - 2026-12-14 PASS: 企微真实客户端自由文本取消 Run `e15282ea...` `COMPLETED`（无再次确认，TERMINAL 只投递一次）；自由文本“确认提交” Run `3e8b8528...` `COMPLETED`（直接 execute，1 条汇总 + `report-区域1.csv`/`report-区域1.json`）。证据 `evidence/wecom/10-12-*.png`。
 - 2026-12-14 PASS: 五项修复回归 `tests/agent_worker/test_task_message_outbox.py`、`test_delivery.py`、`test_delivery_messages.py`、`test_local_report_skill.py`、`tests/agent_runtime/test_attachment_tools.py`、`test_message_delivery.py`、`test_message_delivery_registration.py`、`test_message_delivery_recovery.py`、`test_export_delivery.py`、`tests/console_platform/test_execution_export_api.py` → 211 passed；`make lint`、`make typecheck` 通过。
 - 2026-12-14 PASS: `tests/message_delivery/test_receipts.py` → 23 passed；企微新任务单目标、`message_id`、`DEGRADED` 状态实测通过。
+- 2026-12-15 PASS: `tests/message_delivery/test_receipts.py` → 24 passed（新增无 parts 纯文本 DEGRADED 用例）；企微英文 P-08 与英文 ASYNC 失败任务实测全英文，修复后 TASK_RESULT 为 `DEGRADED`/attempt=1，不再误记 UNKNOWN。
+- 2026-12-15 PASS: BL-DEL-21 分页/版本、BL-DEL-42 到期、BL-DEL-45 概览、BL-DEL-50 同租户越权/撤权 E2E 通过；证据见 `baseline-e2e-webchat-2026-12-14.md`、`evidence/webchat/13-15-*`、`evidence/audit/overview-failure-counts.txt`。
 - 2026-12-14 PASS: 企微真实日报 Run `ece87f79...` 只收到正文 + xlsx；`runtime.artifact` 仅有 `安全事件及威胁实体封堵列表-20261213.xlsx`，无 `report.txt`；Skill 当前产物已切到 0.1.11。
 - 2026-12-14 PASS: 企微慢任务执行中重启 Connector，Run `c8ceec59...` 终态 `DELIVERED`/attempt=1，只收到一条 `STREAM-P-12 完成`，旧进度气泡未残留；`test_message_delivery_recovery`、`test_delivery_stream`、`test_delivery_integration` 25 passed，`test_dfx_recovery` 3 passed。
 - 2026-12-14 PASS: 真实回程代理注入 `delivered=false`，文件实际到达但 ARTIFACT/TERMINAL 均 `UNKNOWN`、attempt=1；模型文案为“发送状态暂时未知…不会建议重发”，会话只有 1 张卡片；证据 `evidence/wecom/16-unknown-copy.png`。

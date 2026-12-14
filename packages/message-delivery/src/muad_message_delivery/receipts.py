@@ -114,7 +114,7 @@ def judge_response(response: DeliveryResponse) -> DeliveryJudgement:
                 part.kind == "ATTACHMENT" and part.status == "DEGRADED"
                 for part in parts
             )
-            if (attachment_degraded or aggregated is None) and not response.fallback_url:
+            if attachment_degraded and not response.fallback_url:
                 return DeliveryJudgement("UNKNOWN", parts, reason)
         if aggregated is not None and aggregated != outcome:
             return DeliveryJudgement("UNKNOWN", parts, reason)

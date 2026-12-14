@@ -87,6 +87,10 @@ def test_parts_must_be_contiguous_unique_and_bounded() -> None:
             "DEGRADED",
         ),
         (
+            response(outcome="DEGRADED", error_code="REPLY_REF_EXPIRED"),
+            "DEGRADED",
+        ),
+        (
             response(
                 outcome="DEGRADED",
                 parts=[part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "DEGRADED")],

@@ -19,28 +19,28 @@
 | BL-DEL-12 定时 PUSH+文件 | P0 | 通过 | 企微 00:35 收到 CSV，DB DELIVERED |
 | BL-DEL-13 定时 NONE | P0 | 通过 | WebChat 00:12 CSV 仅任务中心 |
 | BL-DEL-20 企微文字+多附件 | P0 | 通过（主路径） | 批量结果 1 条汇总 + 4 个文件卡片；DB 同一 task_result 载荷含 4 附件 |
-| BL-DEL-21 网页文件卡片/历史/版本 | P0 | 部分 | 卡片/下载/刷新/错版本已过；分页边界与旧版失效未跑 |
+| BL-DEL-21 网页文件卡片/历史/版本 | P0 | 通过 | 卡片/下载/刷新/错版本、分页边界、旧版软删后 404 均已验证；见 `baseline-e2e-webchat-2026-12-14.md` 和 `evidence/webchat/13-pagination-boundary.txt` |
 | BL-DEL-22 企微原气泡收尾 | P0 | 通过 | P-10 等待 15 秒后只回一条“STREAM-P-10 完成”，无重复进度气泡 |
 | BL-DEL-23 原流断开后补发 | P0 | 通过（修复后） | 慢任务执行中重启 Connector，最终只收到一条 `STREAM-P-12 完成`；旧“执行中”气泡未残留 |
 | BL-DEL-30 显式发文件 | P0 | 部分 | 显式重发 `report-华东.csv`、两版 `note2.txt` 通过；渠道只能直传/降级链接分支未跑 |
-| BL-DEL-31 同名文件多版本 | P0 | 通过（主路径） | `note2.txt` 先发 22B（v1）、追加后发 45B（v1+v2），两张同名卡片、内容不同；旧版失效后的卡片下载未测 |
+| BL-DEL-31 同名文件多版本 | P0 | 通过 | `note2.txt` 两张同名卡片 21B/43B 内容独立；旧版失效后 404、不返回新版，恢复后旧版仍 21B（见 BL-DEL-21 证据） |
 | BL-DEL-32 目标列表 | P1 | 通过 | 回答“你的企业微信 / WECOM”，无内部 ID |
-| BL-DEL-40 失败通知 | P0 | 部分 | 中文失败通知通过；平台切 en-US 后同步失败回复仍以用户中文为准，英文任务通知待用 ASYNC 失败复测 |
+| BL-DEL-40 失败通知 | P0 | 通过 | 中文失败通知此前通过；平台 en-US 后英文 P-08 全英文（含确定性收尾）；英文 ASYNC 单目标失败任务也只回英文汇总。证据 `evidence/wecom/17-english-failure-p08.png`、`18-english-async-failed-batch.png` |
 | BL-DEL-41 取消通知 | P0 | 通过 | 20 子任务批次取消后只收到一条“后台任务已取消”；DB 父任务 CANCELLED、outbox APPLIED、无附件 |
-| BL-DEL-42 人工提问只一次 | P0 | 部分 | 正常回答通过；`/stop` 后 interrupt 状态 CANCELLED、只回一条“当前任务已停止”；过期未跑 |
+| BL-DEL-42 人工提问只一次 | P0 | 通过 | 正常回答和 `/stop` 取消此前通过；到期分支在 WebChat 同一 Runtime 验证：问题只出现一次、无提醒，Run `FAILED`/interrupt `CANCELLED`/`EXPIRED`，后续消息新开 Run。证据 `evidence/webchat/14-question-expiry.txt` |
 | BL-DEL-43 草稿预览/确认/拒绝 | P1 | 通过（主路径） | 企微确认生效；日报正文 + xlsx；Skill 0.1.11 后无 report.txt |
 | BL-DEL-44 任务中心/历史/导出 | P0 | 通过（主路径） | 成功/部分失败/失败/取消/静默样本、单文件状态、取消计数、下载、中英文、Console 任务详情导出均通过 |
-| BL-DEL-45 概览失败数 | P1 | 待执行 | Console 概览 |
-| BL-DEL-50 越权取件 | P0 | 待执行 | 需要第二用户/租户 |
-| BL-DEL-51 下载时重启 Connector | P1 | 待执行 | WebChat 下载 + 重启 Connector |
-| BL-DEL-52 升级后存量不重发 | P1 | 待执行 | 需要停/起 Worker |
+| BL-DEL-45 概览失败数 | P1 | 通过 | Console 今日/7 天/30 天失败运行 0/12/79、失败任务 0/7/17、投递失败 0/12/35，与 API/DB 对账一致；UNKNOWN/DEGRADED/静默不计数，legacy 目标行 5 次尝试只计一次。证据 `evidence/audit/overview-failure-counts.txt` |
+| BL-DEL-50 越权取件 | P0 | 部分（同租户越权/撤权通过） | 用户 B 读取 A 的会话/文件均 404；撤销 A 的 Agent 授权后 403，恢复后 200。跨租户由 gateway/console 测试覆盖；本单租户深部署无第二个可登录 WebChat 租户。证据 `evidence/webchat/15-permission-second-user.txt` |
+| BL-DEL-51 下载时重启 Connector | P1 | 阻塞（未执行） | 需要真实企微慢入站附件并在下载中重启 Connector；本轮企微客户端已切回真实账号，未制造该故障 |
+| BL-DEL-52 升级后存量不重发 | P1 | 阻塞（未执行） | 需要旧版本副本/升级环境准备历史成功、失败、静默、待发、未知样本；当前无升级副本 |
 | BL-DEL-53 发送中重启/迟到确认/双副本 | P0 | 通过（Connector 重启） | 慢任务执行中重启 Connector，终态 1 条 `DELIVERED`/attempt=1；迟到确认与双副本由 `test_message_delivery_recovery`、`test_delivery_stream` 覆盖 |
 
 ## 覆盖结论
 
-- 通过（含主路径）：18 条（01/02/03/04/06/10/11/12/13/20/22/23/31/32/41/43/44/53）。
-- 部分覆盖：5 条（05/21/30/40/42）。
-- 未手工执行：4 条（45/50/51/52），原因分别是 Console 概览、第二用户/租户、下载中断、升级存量，需要独立环境。
+- 通过（含主路径）：22 条（01/02/03/04/06/10/11/12/13/20/21/22/23/31/32/40/41/42/43/44/45/53）。
+- 部分覆盖：3 条（05 正文成功+剩余附件取消未真机注入、30 降级链接/只能直传分支未真机跑、50 同租户越权/撤权通过但跨租户未手工建第二租户）。
+- 阻塞/未手工执行：2 条（51 企微慢入站附件下载中重启 Connector、52 旧版本升级副本）。
 - 本轮修复涉及重复交付、取消循环、状态聚合、扇出、UNKNOWN/DEGRADED、旧气泡、日报 report.txt、导出文件名与任务中心展示；回归见任务文档。
 
 ## 环境恢复
@@ -125,10 +125,18 @@
   - `task.message_outbox` 只有 1 行，目标 `WECOM:df51...`；无 `WECOM:da4b...`。
   - `runtime.message_delivery` 只有 1 条 `TASK_RESULT`，`message_id=e654...` 等于来源 Run 的入站消息；状态 `DEGRADED`（TEXT `REPLY_REF_EXPIRED` 降级为主动发送，2 个附件 `DELIVERED`）。
   - 证据：`evidence/wecom/13-fanout-one-target.png`。
-- **A1 附带发现并修复**：文本降级没有 `fallback_url` 时，`judge_response` 把整体误判成 `UNKNOWN`；已改为只有附件降级才要求取件链接。回归 `tests/message_delivery/test_receipts.py` 23 passed；修复后同一路径状态为 `DEGRADED`，不再谎报未知。
+- **A1 附带发现并修复**：文本降级没有 `fallback_url` 时，`judge_response` 把整体误判成 `UNKNOWN`；已改为只有附件降级才要求取件链接。BL-DEL-40 复测又发现无 parts 的纯文本 DEGRADED 仍走了 `aggregated is None` 分支，补上该分支并加回归；`tests/message_delivery/test_receipts.py` 24 passed，修复后同一路径状态为 `DEGRADED`，不再谎报未知。
 - **A4 日报无 `report.txt`（通过）**：真实执行 `daily-duty-report-mssp-local --company-id 1001 --date 2026-12-13 --no-wecom-push`，`SKILL_OUTPUT_DIR` 下只有 `安全事件及威胁实体封堵列表-20261213.xlsx`，无 `report.txt`；正文在 stdout。证据：`evidence/audit/daily-report-no-report-txt.txt`。
   - 发现真实任务仍用旧 Skill 包（当前产物 0.1.10 仍写 `report.txt`）；已重新打包并上传 0.1.11（当前产物切换为 `7c2c2c70...`），企微真实 Run `ece87f79-...` 只收到正文 + xlsx，`runtime.artifact` 仅有该 xlsx。证据：`evidence/wecom/14-report-no-report-txt.png`。
   - 部署提示：只改 `skills/` 源码不会更新已安装 Skill，必须重新上传/审批产物。
 - **A5 导出文件名 `partial`（通过）**：Run `cbcbf426-919f-4f92-81e6-d0503ce9cc1f` 为 `COMPLETED` 且有失败工具节点；导出响应头 `x-export-filename: run-cbcbf426-919f-4f92-81e6-d0503ce9cc1f-partial.json`。证据：`evidence/audit/export-partial-headers.txt`。
 - **BL-DEL-21/44**：本轮未跑，保留在 Batch 1 待执行项。
+
+## 2026-12-15 补跑（BL-DEL-40/42/45/50）
+
+- **BL-DEL-40 英文失败通知（通过）**：平台 locale 临时切到 en-US（revision 38，测后恢复 zh-CN revision 39）。企微发送 `Run uat-fail-retryable once and show me the failure notification in English.`，回复全英文，包含 `FAILED (exit code 1)`、`UAT_ALWAYS_FAIL`、`uat fail retryable`、`retryable=true` 和 stderr；确定性 `Additional note / Platform response / Next step` 也是英文。证据 `evidence/wecom/17-english-failure-p08.png`。
+- **BL-DEL-40 英文 ASYNC 失败汇总（通过）**：`Use fake-platform-async-batch to generate a region1 report with offline=true, fail_targets=["区域1"], and send me the result.` 确认后收到英文汇总：`Background task completed: Background task / 1 items: 0 succeeded, 1 failed, 0 cancelled / Failed items: 1-区域1`；Task `3b4e8817-...` `COMPLETED`，`runtime.message_delivery` `TASK_RESULT`/`DEGRADED`/attempt=1（`REPLY_REF_EXPIRED` 主动发送），不再误记为 UNKNOWN。证据 `evidence/wecom/18-english-async-failed-batch.png`。
+- **文本 DEGRADED 修复**：`judge_response` 只有 `attachment_degraded` 才要求 `fallback_url`，无 parts 的纯文本主动发送降级保持 DEGRADED；新增 `response(outcome="DEGRADED", error_code="REPLY_REF_EXPIRED") -> DEGRADED` 回归。
+- **BL-DEL-42/45/50**：人工提问到期在 WebChat 同一 Runtime 验证；Console 概览失败数通过 UI/API/DB 对账；同租户越权与撤权取件在 WebChat 验证，跨租户由 automated gateway/console tests 覆盖。详见 `baseline-e2e-webchat-2026-12-14.md` 和对应 evidence 文件。
+- **未执行**：51 需要真实企微慢入站附件下载中重启 Connector；52 需要旧版本升级副本。测试用企微客户端已切回真实账号，本轮不再向真实会话发送测试消息。
 

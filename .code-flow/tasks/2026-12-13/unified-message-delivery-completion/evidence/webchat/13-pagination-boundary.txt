@@ -1,0 +1,25 @@
+BL-DEL-21 message-history pagination boundary (2026-12-15 00:22 CST)
+Conversation: 9646899c-60d8-4f8a-8089-7eb716f1aa46 (WebChat entry 2ebfbf9b-..., user Jahan001)
+
+Before clicking "加载更早消息":
+- rendered chat-message-item count: 50
+- data-seq range: 328..1256
+- unique data-event-id: 50
+- unique data-seq: 50
+
+After clicking "加载更早消息" once:
+- rendered chat-message-item count: 74
+- data-seq range: 1..1256
+- unique data-event-id: 74
+- unique data-seq: 74
+- button "加载更早消息" disappeared; all history loaded
+
+Database cross-check:
+- runtime.canonical_event USER_MESSAGE + ASSISTANT_MESSAGE count for the conversation: 74
+- rendered unique message count after full load: 74
+
+Conclusion: the second page crossed the boundary and added exactly the remaining 24 messages; no duplicate, no missing message, no reordered/overwritten card. Artifact-version invalidation was verified separately in conversation 05ecabfc:
+- old note2.txt artifact 08c7e504-... checksum e63e...: HTTP 200, 21 bytes
+- after soft-deleting that artifact: same URL HTTP 404 COMMON_NOT_FOUND (221-byte error envelope), did not return the new 43-byte version
+- new artifact 3777707b-... still HTTP 200, 43 bytes
+- after restoring the old artifact: HTTP 200, 21 bytes again

@@ -1,0 +1,20 @@
+BL-DEL-50 cross-user and revoked-grant download checks (2026-12-15 00:23 CST)
+User A: Jahan001 (3d1a4df0-7fba-482e-bcd9-8a619ef30eb2), WebChat entry 2ebfbf9b-...
+User B: Jahan02 (a663fa65-2a1b-4764-8862-0d6cd61b5c84), fresh WebChat session issued through Console API
+Artifact: 5329543c-c283-4fca-84b6-8dad6ec7ebdb (asset-query CSV, 175975 bytes) in conversation 05ecabfc-0177-4c48-a846-ffebea1531c4
+
+A (owner):
+- GET /api/v1/webchat/conversations/05ecabfc-...: 200
+- GET /api/v1/webchat/artifacts/5329543c-.../content?conversation_id=05ecabfc-...&checksum=sha256:41a574...: 200, 175975 bytes
+
+B (same tenant, different platform user):
+- GET /api/v1/webchat/conversations/05ecabfc-...: 404 COMMON_NOT_FOUND, 221-byte error envelope; no title/file metadata
+- GET /api/v1/webchat/artifacts/5329543c-.../content: 404 COMMON_NOT_FOUND, 221-byte error envelope; no file name/size, no bytes
+
+Revoked A Agent authorization:
+- DELETE /api/v1/users/{A}/agents/{demo01}: succeeds
+- A artifact GET after revoke: 403 FORBIDDEN (211-byte error envelope); no bytes
+- POST /api/v1/users/{A}/agents/{demo01}: restores the grant
+- A artifact GET after restore: 200, 175975 bytes
+
+Cross-tenant: the gateway is deployed for tenant default and the WebChat surface only has default-tenant entries; manual second-tenant WebChat login is not applicable in this environment. The cross-tenant/other-user/soft-deleted indistinguishability path is covered by tests/gateway/test_capacity_webchat_artifact_download.py::test_b255_cross_user_cross_tenant_and_deleted_artifacts_are_refused and tests/console_channel/test_artifact_fetch.py::test_cross_tenant_looks_exactly_like_missing.
