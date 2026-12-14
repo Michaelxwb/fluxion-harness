@@ -206,6 +206,8 @@ class SharedSettings(BaseSettings):
     task_deadline_sweep_interval_sec: int = Field(default=30, ge=1)
     delivery_poll_interval_sec: int = Field(default=5, ge=1)
     delivery_batch_size: int = Field(default=20, ge=1)
+    #: 一批完整 UTF-8 JSON 请求的字节上限；单项超限明确失败，整批不截断。
+    delivery_batch_max_bytes: int = Field(default=524288, ge=1024)
     # Technical dispatcher settings are frozen at service startup, never model controlled.
     async_tool_dispatch_timeout_sec: float = Field(default=5, gt=0)
     async_tool_dispatch_lease_sec: float = Field(default=30, gt=5)

@@ -1,0 +1,145 @@
+"""TASK-003: one table for delivery parts and strict envelope judgement."""
+
+from __future__ import annotations
+
+import pytest
+from muad_contracts import DeliveryPart, DeliveryResponse
+from muad_message_delivery import ReceiptError, aggregate_parts, judge_response, validate_parts
+
+
+def part(kind: str, ordinal: int, status: str) -> DeliveryPart:
+    return DeliveryPart(kind=kind, ordinal=ordinal, status=status)  # type: ignore[arg-type]
+
+
+def response(
+    *,
+    accepted: bool = True,
+    delivered: bool = True,
+    outcome: str | None = None,
+    parts: list[DeliveryPart] | None = None,
+    error_code: str | None = None,
+    fallback_url: str | None = None,
+) -> DeliveryResponse:
+    return DeliveryResponse.model_validate(
+        {
+            "accepted": accepted,
+            "delivered": delivered,
+            "deduplicated": False,
+            "outcome": outcome,
+            "parts": [item.model_dump(mode="json") for item in parts or []],
+            "error_code": error_code,
+            "fallback_url": fallback_url,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        ([part("TEXT", 0, "DELIVERED")], "DELIVERED"),
+        ([part("TEXT", 0, "DEGRADED")], "DEGRADED"),
+        ([part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "CANCELLED")], "FAILED"),
+        ([part("TEXT", 0, "DEGRADED"), part("ATTACHMENT", 1, "CANCELLED")], "FAILED"),
+        ([part("TEXT", 0, "CANCELLED"), part("ATTACHMENT", 1, "CANCELLED")], "CANCELLED"),
+        ([part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "UNKNOWN")], "UNKNOWN"),
+        ([part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "FAILED")], "FAILED"),
+    ],
+)
+def test_aggregate_parts_table(parts: list[DeliveryPart], expected: str) -> None:
+    assert aggregate_parts(parts) == expected
+    assert aggregate_parts([]) is None
+
+
+def test_parts_must_be_contiguous_unique_and_bounded() -> None:
+    with pytest.raises(ReceiptError):
+        validate_parts([part("TEXT", 1, "DELIVERED")])
+    with pytest.raises(ReceiptError):
+        validate_parts([part("ATTACHMENT", 2, "DELIVERED")])
+    with pytest.raises(ReceiptError):
+        validate_parts([part("ATTACHMENT", 1, "DELIVERED"), part("ATTACHMENT", 1, "FAILED")])
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (response(), "DELIVERED"),
+        (response(accepted=True, delivered=False), "UNKNOWN"),
+        (response(accepted=False, delivered=True), "UNKNOWN"),
+        (response(outcome="DELIVERED"), "DELIVERED"),
+        (response(outcome="FAILED", accepted=False, delivered=False), "FAILED"),
+        (response(outcome="NOT_SENT", accepted=False, delivered=False), "NOT_SENT"),
+        (response(outcome="UNKNOWN", accepted=False, delivered=False), "UNKNOWN"),
+        (response(outcome="CANCELLED", accepted=False, delivered=False), "CANCELLED"),
+        (
+            response(
+                outcome="CANCELLED",
+                accepted=False,
+                delivered=False,
+                parts=[part("TEXT", 0, "CANCELLED")],
+            ),
+            "CANCELLED",
+        ),
+        (
+            response(
+                outcome="DEGRADED",
+                parts=[part("TEXT", 0, "DEGRADED"), part("ATTACHMENT", 1, "DELIVERED")],
+            ),
+            "DEGRADED",
+        ),
+        (
+            response(
+                outcome="DEGRADED",
+                parts=[part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "DEGRADED")],
+            ),
+            "UNKNOWN",
+        ),
+        (
+            response(
+                outcome="DEGRADED",
+                parts=[part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "DEGRADED")],
+                fallback_url="https://example.invalid/file",
+            ),
+            "DEGRADED",
+        ),
+    ],
+)
+def test_judge_response_envelope(payload: DeliveryResponse, expected: str) -> None:
+    assert judge_response(payload).outcome == expected
+
+
+def test_partial_failure_is_not_retried_as_not_sent() -> None:
+    partial = response(
+        accepted=False,
+        delivered=False,
+        outcome="FAILED",
+        parts=[part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "FAILED")],
+    )
+    judgement = judge_response(partial)
+    assert judgement.outcome == "FAILED"
+    assert not judgement.not_sent
+    assert [item.status for item in judgement.parts] == ["DELIVERED", "FAILED"]
+
+    contradiction = response(
+        accepted=False,
+        delivered=False,
+        outcome="FAILED",
+        parts=[part("TEXT", 0, "DELIVERED")],
+    )
+    assert judge_response(contradiction).outcome == "UNKNOWN"
+
+
+def test_not_sent_with_evidence_is_unknown() -> None:
+    judgement = judge_response(
+        response(
+            accepted=False,
+            delivered=False,
+            outcome="NOT_SENT",
+            parts=[part("TEXT", 0, "CANCELLED")],
+        )
+    )
+    assert judgement.outcome == "UNKNOWN"
+
+
+def test_malformed_parts_are_rejected() -> None:
+    with pytest.raises(ReceiptError):
+        judge_response(response(parts=[part("TEXT", 2, "DELIVERED")]))

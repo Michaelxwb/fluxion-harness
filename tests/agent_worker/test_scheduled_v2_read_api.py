@@ -424,7 +424,11 @@ async def test_fire_history_returns_end_to_end_duration_and_artifact_count(
     summary = item["delivery_summary"]
     assert summary["status"] == "MIXED"
     assert summary["intent_mismatch"] is True
-    assert [entry["status"] for entry in summary["items"]] == ["DELIVERED", "DELIVERED", "PENDING"]
+    assert sorted(entry["status"] for entry in summary["items"]) == [
+        "DELIVERED",
+        "DELIVERED",
+        "PENDING",
+    ]
     assert "target_key" not in str(summary)
     assert item["duration_ms"] == 12_000, "取最后一个目标的 delivered_at，忽略 pending/其他租户"
     assert item["artifact_count"] == 2, "同一 logical_file_id 的多版本只算一个文件"
@@ -616,7 +620,7 @@ async def test_page_size_above_the_cap_is_rejected(tenant: TenantContext, client
     ("SENT", "DELIVERED"), ("DEGRADED", "DEGRADED"), (None, "UNKNOWN"),
 ])
 async def test_delivery_evidence(raw: str | None, expected: str) -> None:
-    from muad_contracts.task_delivery import delivery_summary
+    from muad_common.task_delivery import delivery_summary
 
     rows = [{"delivery_intent": "PUSH", "status": raw}]
     assert delivery_summary(rows, has_outputs=False).status == expected

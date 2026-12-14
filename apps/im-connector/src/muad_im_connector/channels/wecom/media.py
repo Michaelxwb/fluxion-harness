@@ -254,6 +254,8 @@ UPLOAD_CHUNK_BYTES = 512 * 1024
 #: 分片数上限 ⇒ 单文件约 50 MB。**渠道硬上限**，不是我们的产品策略（与下载侧的
 #: `MAX_ATTACHMENT_BYTES` 性质不同：那个数我们可以自己定，这个不能）。
 MAX_UPLOAD_CHUNKS = 100
+#: `aibot_upload_media_init` 要求 total_size 至少 5 字节；更小会返回 40058。
+WECOM_MIN_UPLOAD_BYTES = 5
 
 UPLOAD_INIT_CMD = "aibot_upload_media_init"
 UPLOAD_CHUNK_CMD = "aibot_upload_media_chunk"

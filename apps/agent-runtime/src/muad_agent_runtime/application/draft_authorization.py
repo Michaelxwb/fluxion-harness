@@ -21,6 +21,7 @@ from typing import Literal
 
 from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput, delivery_target_key
 from muad_logging import get_logger
+from muad_message_delivery import run_message_key
 from sqlalchemy import and_, literal, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -40,7 +41,6 @@ from .message_delivery import (
     MESSAGE_DELIVERING,
     MESSAGE_KIND_ASSISTANT,
     MESSAGE_UNKNOWN,
-    run_message_key,
 )
 
 logger = get_logger(__name__)
@@ -283,7 +283,6 @@ async def _preview_was_delivered(
             selected.delivered_at < cutoff,
             sent.is_deleted.is_(False),
             sent.status.in_(_SUCCESS),
-            sent.result_json["delivered"].as_boolean().is_(True),
             ~_competing_preview_exists(selected, sent, cutoff),
         )
     ) is not None

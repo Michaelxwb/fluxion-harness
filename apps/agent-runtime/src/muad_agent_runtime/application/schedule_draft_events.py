@@ -22,9 +22,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from muad_api.activity_messages import activity_messages
-from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput, delivery_target_key
+from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput
 from muad_contracts.scheduling import ScheduleDestination, SchedulePreview
 from muad_logging import get_logger
+from muad_message_delivery import run_message_key
 
 from ..infrastructure.db import SessionFactoryProvider
 from ..metrics import CHANNEL_DELIVERY_FAILURE_METRIC, record_reason
@@ -34,7 +35,6 @@ from .message_delivery import (
     MESSAGE_KIND_ASSISTANT,
     MessageDeliveryPayload,
     enqueue_message_delivery,
-    run_message_key,
 )
 from .run_events import EventWriter
 
@@ -219,8 +219,7 @@ async def publish_schedule_draft_preview(
                         owner_id=run_id,
                         message_key=run_message_key(run_id, source_event_id),
                         kind=MESSAGE_KIND_ASSISTANT,
-                        target_key=delivery_target_key(route),
-                        route=route,
+                                        route=route,
                         payload=MessageDeliveryPayload(text=delivery_text),
                         agent_id=agent_id,
                         platform_user_id=platform_user_id,

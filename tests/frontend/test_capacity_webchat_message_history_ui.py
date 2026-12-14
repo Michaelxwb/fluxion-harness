@@ -175,7 +175,7 @@ LOGIC_ENTRY = """export * from '{thread}';
 export * from '{download}';
 export * from '{messages}';
 export * from '{state}';
-export {{ withoutPersistedReply }} from '{run_state}';
+export {{ withoutPersistedReply, mergeMessages }} from '{run_state}';
 export * from '{config}';
 export * from '{service}';
 export * from '{types}';
@@ -218,7 +218,8 @@ const {
   parseInlineTokens,
   safeLinkHref,
   formatAttachmentSize,
-  withoutPersistedReply
+  withoutPersistedReply,
+  mergeMessages
 } = mod;
 
 const CONTEXT_A = '__CONTEXT_A__';
@@ -372,7 +373,20 @@ const controller = async () => {
 };
 
 const obs = {};
+const versionA = {artifact_id:ARTIFACT_A, checksum:'sum-a'};
+const versionB = {artifact_id:ARTIFACT_A, checksum:'sum-b'};
+const storedVersions = {run_id:RUN_1, role:'ASSISTANT', seq:10, text:'Result', attachments:[versionA]};
+const completedVersions = {run_id:RUN_1, role:'ASSISTANT', seq:10, text:'Result', attachments:[versionA, versionB]};
+const mergedVersions = mergeMessages([storedVersions], [completedVersions]);
 const deduped = withoutPersistedReply(waitReply, [storedWait]);
+obs.attachmentDedupe = {
+  historyCount: mergedVersions.length,
+  historyVersions: mergedVersions[0].attachments.map((item) => item.checksum),
+  streamVersions: withoutPersistedReply(
+    {runId:RUN_1, text:'Result', replySeq:10, attachments:[versionA, versionB]},
+    [storedVersions]
+  ).attachments.map((item) => item.checksum)
+};
 obs.joinReplay = {
   replay: deduped.text,
   attachments: deduped.attachments,
@@ -1549,6 +1563,11 @@ def test_b280_local_failures_map_to_stable_codes(message_logic: dict[str, Any]) 
 
 
 def test_join_reply_replay_does_not_duplicate_durable_history(message_logic: dict[str, Any]) -> None:
+    assert message_logic["attachmentDedupe"] == {
+        "historyCount": 1,
+        "historyVersions": ["sum-a", "sum-b"],
+        "streamVersions": ["sum-b"],
+    }
     assert message_logic["joinReplay"] == {
         "replay": "",
         "attachments": [{"filename": "report"}],

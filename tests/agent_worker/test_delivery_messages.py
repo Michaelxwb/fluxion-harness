@@ -103,6 +103,17 @@ def test_failed_and_deadline_and_cancelled_messages() -> None:
     assert cancelled == "后台任务已取消：A 客户周报", "未知 locale 回落 zh-CN"
 
 
+def test_too_small_failure_explains_the_channel_limit() -> None:
+    text = build_delivery_message(
+        _task(status="FAILED", error_code="ARTIFACT_TOO_SMALL"),
+        "zh-CN",
+        title="A 客户周报",
+    ).text
+
+    assert "文件太小" in text
+    assert "ARTIFACT_TOO_SMALL" in text
+
+
 def test_task_title_prefers_schedule_name_then_reminder_text() -> None:
     assert task_title(_task(), "A 客户周报", "zh-CN") == "A 客户周报"
     assert (

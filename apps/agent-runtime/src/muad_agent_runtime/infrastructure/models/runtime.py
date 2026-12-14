@@ -289,7 +289,7 @@ class MessageDelivery(StandardColumnsMixin, Base):
             "kind IN ('TERMINAL','ARTIFACT','HUMAN_QUESTION','TASK_RESULT','ASSISTANT')", name="kind"
         ),
         sa.CheckConstraint(
-            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED')",
+            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED','CANCELLED')",
             name="status",
         ),
         sa.CheckConstraint("attempt_count >= 0 AND lease_epoch >= 0", name="counters"),
@@ -350,7 +350,7 @@ class MessageDeliveryAttempt(StandardColumnsMixin, Base):
         ),
         sa.CheckConstraint("attempt_no > 0 AND lease_epoch > 0", name="counters"),
         sa.CheckConstraint(
-            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED')",
+            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED','CANCELLED')",
             name="status",
         ),
         {"schema": "runtime"},

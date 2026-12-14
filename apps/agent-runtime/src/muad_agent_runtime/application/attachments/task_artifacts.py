@@ -77,12 +77,25 @@ _TASK_OWNER_FOR_UPDATE_SQL = sa.text(_TASK_OWNER_COLUMNS + " FOR UPDATE")
 _TASK_EXECUTION_TABLE = sa.table(
     "task_execution",
     sa.column("id", sa.Uuid()),
+    sa.column("parent_id", sa.Uuid()),
     sa.column("tenant_id", sa.String()),
     sa.column("actor_user_id", sa.Uuid()),
     sa.column("agent_id", sa.Uuid()),
     sa.column("is_deleted", sa.Boolean()),
     schema="task",
 )
+
+
+def task_scope_predicate(
+    *, tenant_id: str, task_id: uuid.UUID, artifact: type[Artifact] = Artifact
+) -> sa.ColumnElement[bool]:
+    """任务范围的产物：该执行自身 + 直接子任务（BATCH 父任务聚合子产物）。"""
+    children = sa.select(_TASK_EXECUTION_TABLE.c.id).where(
+        _TASK_EXECUTION_TABLE.c.parent_id == task_id,
+        _TASK_EXECUTION_TABLE.c.tenant_id == tenant_id,
+        _TASK_EXECUTION_TABLE.c.is_deleted.is_(False),
+    )
+    return sa.or_(artifact.task_id == task_id, artifact.task_id.in_(children))
 
 
 def task_owner_predicate(
@@ -664,5 +677,6 @@ __all__ = [
     "resolve_task_artifact_version",
     "task_artifact_storage_key",
     "task_owner_predicate",
+    "task_scope_predicate",
     "write_task_artifact",
 ]

@@ -25,8 +25,12 @@ import sqlalchemy as sa
 from httpx import ASGITransport, AsyncClient
 from muad_agent_core.skill import OutputFile, SkillExecutionResult, SkillExecutionStatus
 from muad_agent_runtime.infrastructure import db as runtime_db
-from muad_agent_runtime.infrastructure.models.runtime import Artifact, MessageDelivery
-from muad_agent_worker.application import task_message_outbox as outbox_module
+from muad_agent_runtime.infrastructure.models.runtime import (
+    Artifact,
+    Conversation,
+    MessageDelivery,
+    RunRecord,
+)
 from muad_agent_worker.application.delivery_routes import upsert_delivery_route
 from muad_agent_worker.application.task_message_outbox import _result_text
 from muad_agent_worker.application.terminal_tasks import TerminalChange, write_terminal
@@ -54,7 +58,11 @@ from muad_contracts import (
     AttachmentRef,
     CompletionMode,
     DeliveryRouteInput,
+    MessageDeliveryEnqueueBatchItem,
+    MessageDeliveryEnqueueBatchReceipt,
+    MessageDeliveryEnqueueReceipt,
     MessageDeliveryEnqueueRequest,
+    RunStatus,
     TerminalStatus,
     delivery_target_key,
 )
@@ -97,6 +105,13 @@ async def runtime_client(outbox_tenant: _Tenant) -> AsyncIterator[AsyncClient]:
         transport=ASGITransport(app=runtime_app), base_url="http://runtime"
     ) as http_client:
         yield http_client
+
+
+def _batch_body(tenant_id: str, request: MessageDeliveryEnqueueRequest) -> dict:
+    return {
+        "tenant_id": tenant_id,
+        "items": [request.model_dump(mode="json")],
+    }
 
 
 def _sample_route() -> DeliveryRouteInput:
@@ -223,7 +238,12 @@ async def _seed_artifact(
             media_type="text/plain",
             size=len(content),
             checksum=checksum,
-            metadata_json={"filename": filename, "kind": "DOCUMENT", "attempt": attempt},
+            metadata_json={
+                "filename": filename,
+                "kind": "DOCUMENT",
+                "source": "task",
+                "attempt": attempt,
+            },
         )
         session.add(artifact)
         await session.flush()
@@ -440,7 +460,7 @@ async def test_parent_delivers_current_report_without_async_skill_source(
 
 
 async def test_scheduled_attachment_uses_only_the_configured_target(
-    outbox_tenant: _Tenant, monkeypatch: pytest.MonkeyPatch
+    outbox_tenant: _Tenant,
 ) -> None:
     tenant = outbox_tenant.context
     owner, agent = uuid.uuid4(), uuid.uuid4()
@@ -454,22 +474,6 @@ async def test_scheduled_attachment_uses_only_the_configured_target(
     await _seed_artifact(
         outbox_tenant, execution.id, filename="a.txt", content=b"a"
     )
-    second_route = DeliveryRouteInput(
-        channel="WECOM", bot_id="bot-second", external_user_id=EXTERNAL_USER_ID
-    )
-
-    async def two_targets(session, task):
-        del session, task
-        return [
-            outbox_module._PushRoute(
-                route=_sample_route(), target_key=delivery_target_key(_sample_route())
-            ),
-            outbox_module._PushRoute(
-                route=second_route, target_key=delivery_target_key(second_route)
-            ),
-        ]
-
-    monkeypatch.setattr(outbox_module, "_identity_push_routes", two_targets)
     assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
 
     rows = await _outbox_rows(tenant, execution.id)
@@ -478,7 +482,7 @@ async def test_scheduled_attachment_uses_only_the_configured_target(
     assert {row.message_key for row in rows} == {f"execution:{execution.id}:final"}
 
 
-async def test_failed_and_cancelled_terminals_never_write_outbox(
+async def test_failed_and_cancelled_terminals_write_prepare_only_text(
     outbox_tenant: _Tenant,
 ) -> None:
     tenant = outbox_tenant.context
@@ -497,7 +501,10 @@ async def test_failed_and_cancelled_terminals_never_write_outbox(
 
         assert await _finish(tenant, execution.id, status) is True
 
-        assert await _outbox_rows(tenant, execution.id) == []
+        rows = await _outbox_rows(tenant, execution.id)
+        assert [(row.kind, row.status) for row in rows] == [("TASK_RESULT", "PREPARING")]
+        assert rows[0].payload_json == {}
+        assert await _task_deliveries(tenant, execution.id) == []
 
 
 async def test_none_intent_never_writes_outbox_and_keeps_web_pull(
@@ -529,21 +536,10 @@ async def test_immediate_task_with_attachments_hands_over_to_outbox(
         tenant,
         agent_id=agent,
         actor_user_id=owner,
+        status="RUNNING",
+        immediate_route_id=route_id,
         result_json={"summary": "立即任务完成"},
     )
-    async with tenant.session_factory() as session, session.begin():
-        session.add(
-            TaskDelivery(
-                id=uuid.uuid4(),
-                tenant_id=tenant.tenant_id,
-                execution_id=execution.id,
-                delivery_route_id=route_id,
-                delivery_kind="PUSH",
-                delivery_key=f"execution:{execution.id}:final",
-                status="PENDING",
-                attempt_count=0,
-            )
-        )
     await _seed_artifact(
         outbox_tenant, execution.id, filename="immediate.txt", content=b"now"
     )
@@ -552,11 +548,61 @@ async def test_immediate_task_with_attachments_hands_over_to_outbox(
 
     rows = await _outbox_rows(tenant, execution.id)
     assert len(rows) == 1
-    deliveries = await _task_deliveries(tenant, execution.id)
-    assert [(row.delivery_kind, row.status) for row in deliveries] == [("PUSH", "CANCELLED")]
+    assert await _task_deliveries(tenant, execution.id) == []
 
 
-async def test_task_without_attachments_keeps_existing_text_delivery(
+async def test_partial_batch_with_files_keeps_a_text_summary(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    execution = await persist_task(
+        tenant,
+        agent_id=agent,
+        actor_user_id=owner,
+        task_type="BATCH",
+        status="RUNNING",
+        immediate_route_id=route_id,
+        result_json={"mode": "BEST_EFFORT", "total": 3, "succeeded": 2, "failed": 1, "cancelled": 0},
+    )
+    await persist_task(
+        tenant,
+        parent_id=execution.id,
+        root_id=execution.id,
+        agent_id=agent,
+        actor_user_id=owner,
+        task_type="BATCH",
+        status="FAILED",
+        item_key="华南",
+        result_json={"summary": "regional failure"},
+    )
+    await _seed_artifact(
+        outbox_tenant, execution.id, filename="report-华东.csv", content=b"ok"
+    )
+    async with tenant.session_factory() as session, session.begin():
+        row = await session.get(TaskExecution, execution.id)
+        assert row is not None
+        assert await write_terminal(
+            session,
+            row,
+            TerminalChange(
+                status=TerminalStatus.COMPLETED,
+                result={"mode": "BEST_EFFORT", "total": 3, "succeeded": 2, "failed": 1, "cancelled": 0},
+            ),
+            datetime.now(UTC),
+        ) is True
+
+    stored = (await _outbox_rows(tenant, execution.id))[0]
+    assert stored.status == "PREPARING"
+    inbox = _FakeBatchRuntime()
+    assert await _outbox_loop(tenant, inbox).run_batch()
+    assert "共 3 项：成功 2，失败 1，取消 0" in inbox.batches[0][0].payload.text
+    assert "失败项：华南" in inbox.batches[0][0].payload.text
+    assert (await _outbox_by_id(tenant, stored.id)).status == "APPLIED"
+
+
+async def test_task_without_attachments_freezes_text_outbox(
     outbox_tenant: _Tenant,
 ) -> None:
     tenant = outbox_tenant.context
@@ -571,8 +617,11 @@ async def test_task_without_attachments_keeps_existing_text_delivery(
 
     assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
 
-    assert await _outbox_rows(tenant, execution.id) == []
-    assert len(await _task_deliveries(tenant, execution.id)) == 1
+    rows = await _outbox_rows(tenant, execution.id)
+    assert len(rows) == 1
+    assert rows[0].status == "PENDING"
+    assert rows[0].payload_json["text"] == "周报已生成"
+    assert await _task_deliveries(tenant, execution.id) == []
     from muad_agent_worker.application.schedule_read import ScheduleReadService
 
     async with tenant.session_factory() as session:
@@ -580,6 +629,50 @@ async def test_task_without_attachments_keeps_existing_text_delivery(
             execution=await fetch_task(tenant, execution.id)
         )
         assert detail.delivery_summary.status == "PENDING"
+
+
+async def test_immediate_text_uses_only_the_original_target(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    execution = await persist_task(
+        tenant,
+        agent_id=agent,
+        actor_user_id=owner,
+        status="RUNNING",
+        immediate_route_id=route_id,
+        result_json={"summary": "纯文本结果"},
+    )
+
+    assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
+
+    rows = await _outbox_rows(tenant, execution.id)
+    assert len(rows) == 1
+    assert rows[0].target_key == delivery_target_key(_sample_route())
+
+
+async def test_immediate_attachment_uses_only_the_original_target(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    execution = await persist_task(
+        tenant,
+        agent_id=agent,
+        actor_user_id=owner,
+        status="RUNNING",
+        immediate_route_id=route_id,
+    )
+    await _seed_artifact(outbox_tenant, execution.id, filename="a.txt", content=b"a")
+
+    assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
+
+    rows = await _outbox_rows(tenant, execution.id)
+    assert len(rows) == 1
+    assert rows[0].target_key == delivery_target_key(_sample_route())
 
 
 async def test_child_task_never_writes_outbox_or_direct_delivery(
@@ -819,7 +912,7 @@ async def test_runtime_accepts_direct_child_artifact_for_parent_result(
     )
     response = await runtime_client.post(
         "/internal/message-deliveries",
-        json=request.model_dump(mode="json"),
+        json=_batch_body(tenant.tenant_id, request),
         headers=internal_service_headers(tenant.tenant_id),
     )
 
@@ -870,19 +963,22 @@ async def test_runtime_message_delivery_endpoint_is_idempotent(
 
     first = await runtime_client.post(
         "/internal/message-deliveries",
-        json=request.model_dump(mode="json"),
+        json=_batch_body(tenant.tenant_id, request),
         headers=headers,
     )
     second = await runtime_client.post(
         "/internal/message-deliveries",
-        json=request.model_dump(mode="json"),
+        json=_batch_body(tenant.tenant_id, request),
         headers=headers,
     )
 
     assert first.status_code == 200, first.text
     assert second.status_code == 200, second.text
-    assert first.json()["data"]["delivery_id"] == second.json()["data"]["delivery_id"]
-    assert second.json()["data"]["duplicate"] is True
+    first_item = first.json()["data"]["items"][0]
+    second_item = second.json()["data"]["items"][0]
+    assert first_item["receipt"]["delivery_id"] == second_item["receipt"]["delivery_id"]
+    assert first_item["outcome"] == "ACCEPTED"
+    assert second_item["outcome"] == "REPLAYED"
     async with outbox_tenant.runtime_sessions() as session:
         stored = (
             await session.scalars(
@@ -897,6 +993,72 @@ async def test_runtime_message_delivery_endpoint_is_idempotent(
     assert stored[0].payload_json["attachments"][0]["artifact_id"] == str(
         attachment.artifact_id
     )
+
+
+async def test_immediate_task_result_keeps_source_run_message_id(
+    outbox_tenant: _Tenant, runtime_client: AsyncClient
+) -> None:
+    """立即任务结果必须带来源 Run 的入站消息身份，Connector 才能收尾原回复流。"""
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    async with outbox_tenant.runtime_sessions() as session, session.begin():
+        conversation = Conversation(
+            tenant_id=tenant.tenant_id, user_id=owner, agent_id=agent, last_seq=0
+        )
+        session.add(conversation)
+        await session.flush()
+        run = RunRecord(
+            tenant_id=tenant.tenant_id,
+            conversation_id=conversation.id,
+            user_id=owner,
+            agent_id=agent,
+            status=RunStatus.COMPLETED,
+            input_text="生成报表",
+            input_message_id="source-message-1",
+            trace_id=uuid.uuid4().hex,
+        )
+        session.add(run)
+        await session.flush()
+        run_id = run.id
+    execution = await persist_task(
+        tenant,
+        agent_id=agent,
+        actor_user_id=owner,
+        status="COMPLETED",
+        trigger_type="IMMEDIATE",
+        source_run_id=run_id,
+        immediate_route_id=route_id,
+        result_json={"summary": "完成"},
+    )
+    request = MessageDeliveryEnqueueRequest(
+        tenant_id=tenant.tenant_id,
+        owner_type="TASK",
+        owner_id=execution.id,
+        message_key=f"execution:{execution.id}:final",
+        kind="TASK_RESULT",
+        target_key=delivery_target_key(_sample_route()),
+        route=_sample_route(),
+        payload={"text": "完成"},
+    )
+
+    response = await runtime_client.post(
+        "/internal/message-deliveries",
+        json=_batch_body(tenant.tenant_id, request),
+        headers=internal_service_headers(tenant.tenant_id),
+    )
+
+    assert response.status_code == 200, response.text
+    async with outbox_tenant.runtime_sessions() as session:
+        stored = (
+            await session.scalars(
+                select(MessageDelivery).where(
+                    MessageDelivery.tenant_id == tenant.tenant_id,
+                    MessageDelivery.owner_id == execution.id,
+                )
+            )
+        ).one()
+    assert stored.message_id == "source-message-1"
 
 
 async def test_runtime_message_delivery_endpoint_rejects_revoked_route(
@@ -927,12 +1089,14 @@ async def test_runtime_message_delivery_endpoint_rejects_revoked_route(
 
     response = await runtime_client.post(
         "/internal/message-deliveries",
-        json=request.model_dump(mode="json"),
+        json=_batch_body(tenant.tenant_id, request),
         headers=internal_service_headers(tenant.tenant_id),
     )
 
-    assert response.status_code == 422
-    assert response.json()["code"] == "SCHEDULE_DELIVERY_UNSUPPORTED"
+    assert response.status_code == 200
+    item = response.json()["data"]["items"][0]
+    assert item["outcome"] == "REJECTED"
+    assert item["error_code"] == "SCHEDULE_DELIVERY_UNSUPPORTED"
     async with outbox_tenant.runtime_sessions() as session:
         count = await session.scalar(
             select(sa.func.count()).select_from(MessageDelivery).where(
@@ -953,13 +1117,18 @@ async def test_service_identity_is_required() -> None:
             "/internal/message-deliveries",
             json={
                 "tenant_id": "any",
-                "owner_type": "TASK",
-                "owner_id": str(uuid.uuid4()),
-                "message_key": f"execution:{uuid.uuid4()}:final",
-                "kind": "TASK_RESULT",
-                "target_key": "WECOM:" + "a" * 48,
-                "route": _sample_route().model_dump(mode="json"),
-                "payload": {"text": "x", "attachments": []},
+                "items": [
+                    {
+                        "tenant_id": "any",
+                        "owner_type": "TASK",
+                        "owner_id": str(uuid.uuid4()),
+                        "message_key": f"execution:{uuid.uuid4()}:final",
+                        "kind": "TASK_RESULT",
+                        "target_key": "WECOM:" + "a" * 48,
+                        "route": _sample_route().model_dump(mode="json"),
+                        "payload": {"text": "x", "attachments": []},
+                    }
+                ],
             },
         )
     assert response.status_code == 403
@@ -991,3 +1160,276 @@ async def test_attachment_body_policy(outbox_tenant: _Tenant, state: str) -> Non
     message, = await _outbox_rows(tenant, task.id)
     assert message.payload_json["text"] == ("" if state == "no_change" else "gap")
     assert message.payload_json["attachments"]
+
+
+class _FakeBatchRuntime:
+    """按三元组返回受理；记录每批请求，供拆批与关联断言。"""
+
+    def __init__(self, *, wrong_target: bool = False) -> None:
+        self.batches: list[list[MessageDeliveryEnqueueRequest]] = []
+        self._wrong_target = wrong_target
+
+    async def enqueue_batch(
+        self, *, tenant_id: str, requests: list[MessageDeliveryEnqueueRequest]
+    ) -> MessageDeliveryEnqueueBatchReceipt:
+        self.batches.append(requests)
+        items = [
+            MessageDeliveryEnqueueBatchItem(
+                owner_id=request.owner_id,
+                message_key=request.message_key,
+                target_key=(
+                    "WECOM:" + "f" * 48 if self._wrong_target else request.target_key
+                ),
+                outcome="ACCEPTED",
+                receipt=MessageDeliveryEnqueueReceipt(
+                    delivery_id=uuid.uuid4(),
+                    status="PENDING",
+                    message_key=request.message_key,
+                    target_key=request.target_key,
+                ),
+            )
+            for request in requests
+        ]
+        return MessageDeliveryEnqueueBatchReceipt(items=items)
+
+    async def enqueue(self, *, tenant_id: str, request: MessageDeliveryEnqueueRequest):
+        raise AssertionError("batch loop must use enqueue_batch")
+
+
+async def _seed_outbox_pair(
+    outbox_tenant: _Tenant,
+) -> tuple[TenantContext, list[TaskMessageOutbox]]:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    rows: list[TaskMessageOutbox] = []
+    for index in range(2):
+        schedule, revision = await _seed_schedule(
+            tenant, owner=owner, agent=agent, route_id=route_id
+        )
+        execution = await _seed_execution(
+            tenant, schedule, revision, owner=owner, agent=agent
+        )
+        await _seed_artifact(
+            outbox_tenant,
+            execution.id,
+            filename=f"report-{index}.txt",
+            content=f"ok-{index}".encode(),
+        )
+        assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
+        rows.extend(await _outbox_rows(tenant, execution.id))
+    return tenant, rows
+
+
+async def test_batch_hand_over_applies_whole_tenant_batch(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant, rows = await _seed_outbox_pair(outbox_tenant)
+    inbox = _FakeBatchRuntime()
+    loop = _outbox_loop(tenant, inbox)
+
+    outcomes = await loop.run_batch()
+    assert len(outcomes) == 2 and all(item.applied for item in outcomes)
+    assert len(inbox.batches) == 1 and len(inbox.batches[0]) == 2
+    for row in rows:
+        assert (await _outbox_by_id(tenant, row.id)).status == "APPLIED"
+    assert await loop.run_batch() == []
+
+
+async def test_batch_result_must_match_request_triplets(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant, rows = await _seed_outbox_pair(outbox_tenant)
+    loop = _outbox_loop(tenant, _FakeBatchRuntime(wrong_target=True))
+
+    outcomes = await loop.run_batch()
+    assert len(outcomes) == 2 and not any(item.applied for item in outcomes)
+    for row in rows:
+        stored = await _outbox_by_id(tenant, row.id)
+        assert stored.status == "PENDING"
+        assert stored.last_error_code == "MESSAGE_OUTBOX_RESULT_MISSING"
+        assert stored.next_attempt_at > datetime.now(UTC)
+
+
+async def test_batch_chunks_by_utf8_bytes(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant, _ = await _seed_outbox_pair(outbox_tenant)
+    inbox = _FakeBatchRuntime()
+    loop = TaskMessageOutboxLoop(
+        tenant.session_factory,
+        inbox,
+        SharedSettings(delivery_batch_max_bytes=1024),
+        lease_owner="batch-byte-test",
+    )
+
+    outcomes = await loop.run_batch()
+    assert len(outcomes) == 2 and all(item.applied for item in outcomes)
+    assert len(inbox.batches) == 2
+    assert all(len(batch) == 1 for batch in inbox.batches)
+
+
+async def test_preparing_row_is_rebuilt_before_hand_over(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    route_id = await _seed_route(tenant, platform_user_id=owner)
+    schedule, revision = await _seed_schedule(
+        tenant, owner=owner, agent=agent, route_id=route_id
+    )
+    execution = await _seed_execution(
+        tenant, schedule, revision, owner=owner, agent=agent
+    )
+    await _seed_artifact(outbox_tenant, execution.id, filename="prep.txt", content=b"prep")
+    assert await _finish(tenant, execution.id, TerminalStatus.COMPLETED) is True
+    row = (await _outbox_rows(tenant, execution.id))[0]
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskMessageOutbox)
+            .where(TaskMessageOutbox.id == row.id)
+            .values(status="PREPARING", payload_json={})
+        )
+
+    inbox = _FakeBatchRuntime()
+    outcomes = await _outbox_loop(tenant, inbox).run_batch()
+    assert len(outcomes) == 1 and outcomes[0].applied is True
+    assert inbox.batches[0][0].payload.attachments
+    stored = await _outbox_by_id(tenant, row.id)
+    assert stored.status == "APPLIED"
+    assert stored.payload_json["attachments"]
+
+
+async def test_preparing_without_source_fails_without_retry(
+    outbox_tenant: _Tenant,
+) -> None:
+    tenant = outbox_tenant.context
+    owner = uuid.uuid4()
+    await _seed_route(tenant, platform_user_id=owner)
+    execution = await persist_task(
+        tenant,
+        agent_id=uuid.uuid4(),
+        actor_user_id=owner,
+        status="COMPLETED",
+        trigger_type="SCHEDULED",
+        result_json={"summary": "完成"},
+        finished_at=datetime.now(UTC),
+    )
+    async with tenant.session_factory() as session, session.begin():
+        row = TaskMessageOutbox(
+            id=uuid.uuid4(),
+            tenant_id=tenant.tenant_id,
+            task_id=execution.id,
+            message_key=f"execution:{execution.id}:final",
+            kind="TASK_RESULT",
+            target_key=delivery_target_key(_sample_route()),
+            route_json=_sample_route().model_dump(mode="json"),
+            payload_json={"text": "x", "attachments": []},
+            status="PREPARING",
+            attempts=0,
+            prepare_attempts=0,
+            next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        session.add(row)
+        await session.execute(
+            sa.update(TaskExecution)
+            .where(TaskExecution.id == execution.id)
+            .values(is_deleted=True)
+        )
+        await session.flush()
+        outbox_id = row.id
+
+    inbox = _FakeBatchRuntime()
+    outcomes = await _outbox_loop(tenant, inbox).run_batch()
+    assert len(outcomes) == 1 and outcomes[0].applied is False
+    assert inbox.batches == []
+    stored = await _outbox_by_id(tenant, outbox_id)
+    assert stored.status == "FAILED"
+    assert stored.last_error_code == "MESSAGE_OUTBOX_SOURCE_MISSING"
+
+
+async def test_batch_mixed_items_accept_and_reject_independently(
+    outbox_tenant: _Tenant, runtime_client: AsyncClient
+) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    await _seed_route(tenant, platform_user_id=owner)
+    execution = await persist_task(
+        tenant,
+        agent_id=agent,
+        actor_user_id=owner,
+        status="COMPLETED",
+        trigger_type="SCHEDULED",
+        result_json={"summary": "完成"},
+        finished_at=datetime.now(UTC),
+    )
+    valid = MessageDeliveryEnqueueRequest(
+        tenant_id=tenant.tenant_id,
+        owner_type="TASK",
+        owner_id=execution.id,
+        message_key=f"execution:{execution.id}:final",
+        kind="TASK_RESULT",
+        target_key=delivery_target_key(_sample_route()),
+        route=_sample_route(),
+        payload={"text": "完成", "attachments": []},
+    )
+    wrong_target = valid.model_copy(update={"target_key": "WECOM:" + "b" * 48})
+
+    response = await runtime_client.post(
+        "/internal/message-deliveries",
+        json={
+            "tenant_id": tenant.tenant_id,
+            "items": [
+                valid.model_dump(mode="json"),
+                wrong_target.model_dump(mode="json"),
+            ],
+        },
+        headers=internal_service_headers(tenant.tenant_id),
+    )
+
+    assert response.status_code == 200, response.text
+    items = response.json()["data"]["items"]
+    assert [item["outcome"] for item in items] == ["ACCEPTED", "REJECTED"]
+    assert items[1]["error_code"] == "COMMON_VALIDATION_ERROR"
+    async with outbox_tenant.runtime_sessions() as session:
+        count = await session.scalar(
+            select(sa.func.count()).select_from(MessageDelivery).where(
+                MessageDelivery.tenant_id == tenant.tenant_id
+            )
+        )
+    assert count == 1
+
+
+async def test_batch_rejects_tenant_header_mismatch(
+    outbox_tenant: _Tenant, runtime_client: AsyncClient
+) -> None:
+    tenant = outbox_tenant.context
+    owner, agent = uuid.uuid4(), uuid.uuid4()
+    await _seed_route(tenant, platform_user_id=owner)
+    execution = await persist_task(
+        tenant,
+        agent_id=agent,
+        actor_user_id=owner,
+        status="COMPLETED",
+        trigger_type="SCHEDULED",
+        result_json={"summary": "完成"},
+        finished_at=datetime.now(UTC),
+    )
+    request = MessageDeliveryEnqueueRequest(
+        tenant_id=tenant.tenant_id,
+        owner_type="TASK",
+        owner_id=execution.id,
+        message_key=f"execution:{execution.id}:final",
+        kind="TASK_RESULT",
+        target_key=delivery_target_key(_sample_route()),
+        route=_sample_route(),
+        payload={"text": "完成", "attachments": []},
+    )
+    response = await runtime_client.post(
+        "/internal/message-deliveries",
+        json=_batch_body(tenant.tenant_id, request),
+        headers=internal_service_headers("other-tenant"),
+    )
+    assert response.status_code in {200, 403}, response.text
+    if response.status_code == 200:
+        assert response.json()["code"] == "COMMON_FORBIDDEN"

@@ -55,7 +55,6 @@ from muad_agent_runtime.application.channel_notifications import (
     KIND_RUN_COMPLETED,
     KIND_TASK_RESULT,
     RunNotificationReceipt,
-    task_result_delivery_key,
     write_run_notification,
 )
 from muad_agent_runtime.application.executor import (
@@ -90,6 +89,7 @@ from muad_contracts import (
     RunStatus,
 )
 from muad_contracts.webchat_events import WebchatTaskResultRegistration
+from muad_message_delivery import task_result_key
 from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
@@ -310,9 +310,14 @@ async def _write_notification(
             run=run,
             kind=kind,
             delivery_key=delivery_key or f"probe:{uuid.uuid4()}",
-            delivery_state=delivery_state,
         )
         assert receipt is not None
+        if delivery_state != DELIVERY_NOT_REQUIRED:
+            await session.execute(
+                sa.update(ChannelNotification)
+                .where(ChannelNotification.id == receipt.id)
+                .values(delivery_state=delivery_state)
+            )
         await session.commit()
         return receipt
 
@@ -914,7 +919,7 @@ async def test_b264_task_result_inbox_port_verifies_source_and_persists_before_a
         await side_engine.dispose()
     assert row.id == uuid.UUID(receipt["notification_id"]) and row.seq == 1
     assert row.kind == KIND_TASK_RESULT
-    assert row.delivery_key == task_result_delivery_key(source.task_id)
+    assert row.delivery_key == task_result_key(source.task_id)
     assert row.delivery_state == DELIVERY_NOT_REQUIRED and row.read_at is None
     assert [uuid.UUID(str(value)) for value in row.artifact_ids] == [source.artifact_id]
     assert row.event_id == source.receipt_event_id

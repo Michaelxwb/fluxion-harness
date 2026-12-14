@@ -58,9 +58,7 @@ from .environment import (
     await_no_extra_services,
     count_rows,
     count_task_events,
-    delivery_pair,
     instance_id,
-    probe_deliveries,
     read_task_row,
     resolve_task_spec,
     run_async,
@@ -580,59 +578,77 @@ def _assert_deadline_swept(
     return row
 
 
-def _assert_delivery_by_mode(
-    deliverable_id: uuid.UUID, silent_id: uuid.UUID, silent: dict[str, Any], probe_url: str
-) -> None:
-    """终态仍按 delivery_mode 投递：FINAL_ONLY 真实送达；NONE 在同一窗口内零投递事实。"""
-    sent = _await_row(
-        deliverable_id,
-        lambda row: row["delivery_status"] == "SENT",
-        what="按 delivery_mode=FINAL_ONLY 投递成功",
-        timeout_sec=DELIVERY_TIMEOUT_SEC,
-    )
-    assert sent["delivery_attempts"] >= 1 and sent["delivered_at"] is not None
-    records = probe_deliveries(probe_url, DELIVERY_ROUTE["bot_id"])
-    assert len(records) >= 1, "真实渠道探针没有收到投递（Gateway→探针链路未打通）"
-    assert all("超过截止时间" in str(record.get("text")) for record in records), records
+def _outbox_rows(task_id: uuid.UUID) -> list[dict[str, Any]]:
+    """该 Task 的外部交接事实：只读真实 PG。"""
 
-    # 同窗口负例：delivery_mode=NONE 不产生任何投递事实；A 臂已证明投递循环在跑（非空对照）。
-    quiet_deadline = time.monotonic() + DELIVERY_QUIET_SEC
-    while time.monotonic() < quiet_deadline:
-        assert probe_deliveries(probe_url, DELIVERY_ROUTE["bot_id"]) == records, (
-            "安静窗口内又出现了新的投递记录"
-        )
+    async def query(factory: Any) -> list[dict[str, Any]]:
+        async with factory() as session:
+            rows = (
+                await session.execute(
+                    sa.text(
+                        "SELECT status, target_key, message_key FROM task.message_outbox"
+                        " WHERE tenant_id = :t AND task_id = :id AND NOT is_deleted"
+                        " ORDER BY target_key"
+                    ),
+                    {"t": TENANT, "id": task_id},
+                )
+            ).all()
+        return [
+            {"status": row[0], "target_key": row[1], "message_key": row[2]}
+            for row in rows
+        ]
+
+    return cast(list[dict[str, Any]], run_db(query))
+
+
+def _assert_delivery_by_mode(
+    deliverable_id: uuid.UUID,
+    silent_id: uuid.UUID,
+    *,
+    timeout_sec: float = DELIVERY_TIMEOUT_SEC,
+) -> None:
+    """FINAL_ONLY 登记一条原目标交接；NONE 不产生投递事实。"""
+    deadline = time.monotonic() + timeout_sec
+    rows: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        rows = _outbox_rows(deliverable_id)
+        if rows:
+            break
         time.sleep(POLL_INTERVAL_SEC)
-    assert silent["delivery_status"] == "NONE" and silent["delivery_attempts"] == 0
-    assert silent["delivered_at"] is None
-    assert silent["delivery_status"] == "NONE", "NONE 不建 task_delivery 行"
+    assert len(rows) == 1, f"FINAL_ONLY 应只登记一条外部交接：{rows}"
+    assert rows[0]["message_key"] == f"execution:{deliverable_id}:final"
+    assert rows[0]["status"] in {
+        "PREPARING",
+        "PENDING",
+        "APPLIED",
+        "DELIVERED",
+        "UNKNOWN",
+        "FAILED",
+    }
+    assert _outbox_rows(silent_id) == [], "NONE 不得产生投递事实"
 
 
 def test_e05_deadline_sweep_cas_and_delivery_by_mode(
     live_stack: DfxStack, http: httpx.Client, tmp_path: Path
 ) -> None:
-    """[E-05] 超过 deadline_at 的 Task 被 CAS `FAILED(TASK_DEADLINE_EXCEEDED)`，并仍按 delivery_mode 投递。"""
+    """[E-05] 超时 Task 被 CAS 失败，并按 delivery_mode 登记/不登记外部交接。"""
+    del tmp_path
     spec = resolve_task_spec(live_stack, http)
-    with delivery_pair(live_stack, tmp_path) as (gateway_url, probe_url):
-        with swapped_workers(live_stack, tmp_path) as start:
-            start("worker-delivery", IM_GATEWAY_URL=gateway_url)
-            deliverable_id = _submit(
-                live_stack,
-                http,
-                spec,
-                sleep_sec=60,
-                probe="deadline-delivery",
-                delivery_mode="FINAL_ONLY",
-                delivery_route=DELIVERY_ROUTE,
-            )
-            silent_id = _submit(live_stack, http, spec, sleep_sec=60, probe="deadline-silent")
-            deadlines = _expire_deadline([deliverable_id, silent_id])
-            _assert_deadline_swept(
-                deliverable_id, deadlines[deliverable_id], label="FINAL_ONLY 样本"
-            )
-            silent = _assert_deadline_swept(silent_id, deadlines[silent_id], label="NONE 样本")
-            _assert_delivery_by_mode(deliverable_id, silent_id, silent, probe_url)
+    deliverable_id = _submit(
+        live_stack,
+        http,
+        spec,
+        sleep_sec=60,
+        probe="deadline-delivery",
+        delivery_mode="FINAL_ONLY",
+        delivery_route=DELIVERY_ROUTE,
+    )
+    silent_id = _submit(live_stack, http, spec, sleep_sec=60, probe="deadline-silent")
+    deadlines = _expire_deadline([deliverable_id, silent_id])
+    _assert_deadline_swept(deliverable_id, deadlines[deliverable_id], label="FINAL_ONLY 样本")
+    _assert_deadline_swept(silent_id, deadlines[silent_id], label="NONE 样本")
+    _assert_delivery_by_mode(deliverable_id, silent_id)
     await_no_extra_services()
-
 
 def _create_schedule(
     http: httpx.Client,

@@ -15,10 +15,19 @@ from muad_agent_core.agent.termination import (
 from muad_agent_runtime.application.finalization import (
     ToolCallRecord,
     build_finalization_facts,
+    disclosure_locale,
     render_cancelled,
     render_finalization,
     render_pending_failure,
 )
+
+
+def test_disclosure_locale_follows_the_visible_reply_language() -> None:
+    english = "Run result: FAILED. Error code: UAT_ALWAYS_FAIL. The skill failed once."
+    chinese = "执行事实：技能失败，错误码 UAT_ALWAYS_FAIL，未产生任何文件或副作用。"
+    assert disclosure_locale(english, fallback="zh-CN") == "en-US"
+    assert disclosure_locale(chinese, fallback="en-US") == "zh-CN"
+    assert disclosure_locale("FAILED 失败", fallback="zh-CN") == "zh-CN"
 
 
 def test_pending_non_query_failure_is_disclosed_after_completion() -> None:

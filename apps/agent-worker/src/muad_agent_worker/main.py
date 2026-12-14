@@ -39,8 +39,7 @@ from .application.ports import (
     PlatformSettingsClient,
 )
 from .application.schedule_retention import ScheduleRetentionLoop
-from .delivery.artifact_client import ArtifactResolveClient
-from .delivery.client import HttpDeliveryClient, HttpWebchatInboxClient
+from .delivery.client import HttpWebchatInboxClient
 from .delivery.message_outbox import TaskMessageOutboxLoop
 from .delivery.message_outbox_client import HttpMessageOutboxClient
 from .delivery.service import DeliveryLoop
@@ -236,18 +235,7 @@ def _start_background(
     app.state.scheduler_loop = scheduler
     delivery = DeliveryLoop(
         session_factory,
-        HttpDeliveryClient(
-            settings.im_gateway_url,
-            pools.egress,
-            service_token=settings.internal_service_token,
-        ),
         settings,
-        # 产物引用解析：worker 只有不透明的 artifact_id，解析口径在 runtime 一处
-        ArtifactResolveClient(
-            settings.agent_runtime_url,
-            service_token=settings.internal_service_token,
-            client=pools.egress,
-        ),
         settings_client=settings_client,
         # 网页投递的受信入箱端口：网页"送达"以 Runtime 持久用户收件箱提交为准（TASK-068）。
         webchat_inbox=HttpWebchatInboxClient(

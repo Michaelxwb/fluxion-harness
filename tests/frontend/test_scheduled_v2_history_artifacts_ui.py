@@ -519,6 +519,19 @@ SCENARIOS = (
             {"target_label": None, "status": "CANCELLED"},
         ]},
     }},
+    {"id": "parts", "locale": "zh-CN", "result": {
+        "result_status": "progress",
+        "delivery_summary": {"status": "FAILED", "intent_mismatch": False, "items": [
+            {"target_label": "MSSWWeb", "status": "FAILED", "parts": [
+                {"kind": "TEXT", "ordinal": 0, "status": "DELIVERED"},
+                {"kind": "ATTACHMENT", "ordinal": 1, "status": "CANCELLED"},
+            ]},
+            {"target_label": "MSSWWeb", "status": "FAILED", "parts": []},
+        ]},
+    }},
+    {"id": "running", "locale": "zh-CN", "result": {
+        "result_status": "progress", "delivery_summary": None,
+    }},
     {"id": "legacy", "locale": "en-US", "result": {}},
     {"id": "silent", "locale": "zh-CN", "result": {"delivery_summary": {"status": "SUPPRESSED"}}},
     {"id": "disabled", "locale": "zh-CN", "result": {"delivery_summary": {"status": "NOT_PUSHED"}}},
@@ -766,5 +779,9 @@ def test_execution_outcomes_are_independent_of_downloads(artifact_render: dict[s
     for label in ("需关注", "渠道已确认", "发送已取消", "配置与投递记录不一致"):
         assert label in markup["mixed"]
     assert "Not recorded" in markup["legacy"] and "Delivery unknown" in markup["legacy"]
+    assert "正文 1 · 渠道已确认" in markup["parts"]
+    assert "附件 2 · 发送已取消" in markup["parts"]
+    assert markup["parts"].count('data-testid="task-receipt-target"') == 2
+    assert "消息交付" not in markup["running"]
     assert "本次静默" in markup["silent"]
     assert "不主动推送" in markup["disabled"]

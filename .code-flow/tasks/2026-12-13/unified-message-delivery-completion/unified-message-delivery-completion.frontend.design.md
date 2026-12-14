@@ -24,7 +24,7 @@ US-01、US-02，FEAT-01 至 FEAT-04。用户可分辨执行是否结束、业务
 |---|---|---|
 | CMP-01 ExecutionResults | 接受 services/schedules.ts 的 ExecutionResult。分别呈现 result_status、delivery_summary.status 和 intent_mismatch。复用 task.receipt.* 及 task.business.*，未知值走本地化兜底 | S-01、S-04、B-01 |
 | CMP-02 ExecutionResults 内的 details | 多目标或有分项证据即可展开，包括所有目标同状态。按后端顺序区分同渠道目标，正文、附件序号与各自结论用文本表示。没有证据不推断 | E-02、B-02 |
-| CMP-03 AttentionSummary | overviewService.ts 沿用 attention.failed_deliveries，展示所选时段根任务下失败的投递目标次数，包含提问，不含重试、未知或静默。沿用服务器数字，禁止对当前页求和 | S-04、B-04 |
+| CMP-03 AttentionSummary | overviewService.ts 沿用 attention.failed_deliveries，展示所选时段根任务下失败的投递目标次数，仅计实际失败的提问，排除已回答、取消或过期引起的发送抑制、重试、未知或静默。沿用服务器数字，禁止对当前页求和 | S-04、B-04 |
 
 services/tasks.ts 与 services/schedules.ts 共享 ExecutionResult；页面经原查询、详情和历史分页获取，不增加逐行取件、轮询、额外全局状态或新的聚合函数。响应跟随现有查询键更新；切换任务或租户立即清掉旧明细，迟到响应不得覆盖当前对象。导出由服务端生成，页面不重算。
 
@@ -43,10 +43,10 @@ ChatPage 同时渲染 MessageThread 与流式回复，withoutPersistedReply 当�
 
 ### 3.4 接口契约与展示
 
-API-03 的 DeliverySummary 保留 status、items、intent_mismatch。每个 DeliveryItem 仍代表一个目标，保留 target_label、status，增加有界 parts 数组，元素为 kind（TEXT 或 ATTACHMENT）、ordinal（正文为 0，附件从 1 开始）、status（TargetStatus）。无分项证据返回空数组。后端仅对已有权限的明细返回安全字段，禁止下发路由键、外部用户 ID、敏感错误正文和签名地址作为状态标签。附件下载沿用受权产物入口。
+API-03 的 DeliverySummary 保留 status、items、intent_mismatch。每个 DeliveryItem 仍代表一个目标，保留 target_label、status，增加有界 parts 数组，元素为 kind（TEXT 或 ATTACHMENT）、ordinal（正文为 0，附件从 1 开始）、status（DELIVERED、DEGRADED、FAILED、UNKNOWN、CANCELLED）。MSSWWEB 使用公共映射的 MSSWWeb，缺少标签时沿用 task.receipt.target 的本地化兜底。无分项证据返回空数组。仅在目标层呈现排队状态。后端仅对已有权限的明细返回安全字段，禁止下发路由键、外部用户 ID、敏感错误正文和签名地址作为状态标签。附件下载沿用受权产物入口。
 
-- 一个目标的正文成功、第二个文件失败时，目标显示发送失败，展开显示已确认正文、附件顺序与可核实结局。未尝试项若已终止显示已取消；无证据显示未知。多目标结局不同才显示 MIXED。业务“已完成”保持不变。
-- PENDING 显示待发送。已受理且仍在排队或发送时继续显示待发送。只有转交完成凭据却缺少对应发送记录时显示送达未知。DEGRADED 显示降级交付，不能暗示原文件已送达。配置关闭但有真实发送记录时展示记录和冲突提示。
+- 一个目标的正文成功、第二个文件失败时，目标显示发送失败，展开显示已确认正文、附件顺序与可核实结局。已终止且未尝试的项显示已取消。已送达或降级与取消并存时目标显示失败，全部明确取消时显示已取消，存在不确定项时显示未知。多目标结局不同才显示 MIXED。业务“已完成”保持不变。
+- 即时任务明确无路由且无交付记录时显示不主动推送。PENDING 显示待发送。已受理且仍在排队或发送时继续显示待发送。只有转交完成凭据却缺少对应发送记录时显示送达未知。DEGRADED 显示降级交付，不能暗示原文件已送达。配置关闭但有真实发送记录时展示记录和冲突提示。
 - 复用 task.receipt.targets，新增正文、附件序号、同渠道目标序号和分项展开文案时同步 zh-CN.json、en-US.json。序号只用于同条消息内辨认。分项数量和顺序由后端冻结，同渠道按稳定顺序编号，禁止用状态排序导致序号跳动。
 
 ### 3.5 页面状态与可访问性

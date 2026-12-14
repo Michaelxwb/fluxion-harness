@@ -61,6 +61,7 @@ from ..application.task_events import (
     append_event,
     append_events,
 )
+from ..application.task_message_outbox import enqueue_human_question_outbox
 from ..application.terminal_tasks import TerminalChange, lock_task_tree, write_terminal
 from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
 from ..infrastructure.db_clock import database_now
@@ -855,6 +856,17 @@ class WorkerLoop:
                 )
                 session.add(interaction)
                 await session.flush()
+                try:
+                    async with session.begin_nested():
+                        await enqueue_human_question_outbox(
+                            session, task, interaction, moment
+                        )
+                except Exception:  # noqa: BLE001 - 登记失败不得回滚已确认的等待
+                    logger.warning(
+                        "task_question_outbox_failed",
+                        extra={"task_id": str(task.id)},
+                        exc_info=True,
+                    )
                 await self._persist_wait_checkpoint(session, task, outcome)
                 await append_events(
                     session,

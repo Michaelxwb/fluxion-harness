@@ -37,7 +37,6 @@ from muad_agent_runtime import metrics as runtime_metrics
 from muad_api import render_metrics
 from muad_common import SharedSettings
 from muad_im_gateway import metrics as gateway_metrics
-from muad_im_gateway.application.channel_delivery import TerminalDeliveryStatus
 from muad_im_gateway.application.sse import SseEvent
 from muad_im_gateway.application.webchat_streams import (
     SseBufferLedger,
@@ -67,9 +66,6 @@ RUNTIME_CAPACITY_SOURCE = (
 RUNTIME_TAIL_HUB_SOURCE = (
     ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py"
 )
-RUNTIME_DELIVERY_PUMP_SOURCE = (
-    ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/channel_delivery_pump.py"
-)
 RUNTIME_RETENTION_SOURCE = (
     ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/channel_retention.py"
 )
@@ -80,9 +76,6 @@ GATEWAY_STREAMS_SOURCE = (
 )
 GATEWAY_RUNTIME_CLIENT_SOURCE = (
     ROOT / "apps/im-gateway/src/muad_im_gateway/application/runtime_client.py"
-)
-GATEWAY_CHANNEL_DELIVERY_SOURCE = (
-    ROOT / "apps/im-gateway/src/muad_im_gateway/application/channel_delivery.py"
 )
 
 #: 每个运行时角色：各自在独立进程里安装自己的目录并渲染 `/metrics`（互不 import、互不泄漏）。
@@ -694,23 +687,6 @@ def test_b298_runtime_event_stream_and_fencing_are_visible() -> None:
 
 def test_b298_runtime_delivery_and_retention_are_visible() -> None:
     """[B-298] 交付泵的诚实结局（含 UNKNOWN）与保留清理的四类回收量都在目录里。"""
-    pump = _parse_source(RUNTIME_DELIVERY_PUMP_SOURCE)
-    assert "muad_agent_runtime.metrics" in _imports(RUNTIME_DELIVERY_PUMP_SOURCE)
-    assert _returned_literals(_function(pump, "_delivery_status")) == {
-        "DELIVERED",
-        "NOT_SENT",
-        "UNKNOWN",
-    }, "交付结局必须按实际发送结果分档（词表封闭）"
-    deliver_once = _class_method(pump, "ChannelDeliveryPump", "_deliver_once")
-    assert _metric_references(deliver_once, "CHANNEL_DELIVERY_METRIC") >= 2, (
-        "未授租约的重放与真实结局都要计数"
-    )
-    reasons = _recorded_literals(pump, "record_reason", "CHANNEL_DELIVERY_FAILURE_METRIC")
-    assert {"pump_failed", "attempt_failed", "crashed"} <= reasons, (
-        f"泵失败/尝试失败/崩溃必须可区分：{sorted(reasons)}"
-    )
-    assert reasons <= set(get_args(runtime_metrics.DeliveryFailureReason))
-
     retention = _parse_source(RUNTIME_RETENTION_SOURCE)
     kinds = _label_literals(retention, "record_counter", "WEBCHAT_RETENTION_REMOVED_METRIC", "kind")
     assert kinds == {"stream_replay", "history", "notifications", "staging_upload"}, (
@@ -774,19 +750,7 @@ def test_b298_gateway_pool_wait_and_delivery_are_visible() -> None:
     assert pools == {"stream", "egress"}, f"池等待必须按真实池名计数：{sorted(pools)}"
     assert pools <= set(get_args(gateway_metrics.GatewayPool))
 
-    delivery_tree = _parse_source(GATEWAY_CHANNEL_DELIVERY_SOURCE)
-    recorder = _function(delivery_tree, "_record_outcome")
-    assert _metric_references(recorder, "CHANNEL_DELIVERY_METRIC") >= 1, (
-        "交付结局必须落在网关交付家族上"
-    )
-    statuses = _helper_literals(delivery_tree, "_record_outcome")
-    assert {"delivered", "deduplicated", "failed"} <= statuses, (
-        f"交付/去重/失败必须可区分：{sorted(statuses)}"
-    )
-    assert statuses <= set(get_args(gateway_metrics.DeliveryStatus))
-    assert set(get_args(gateway_metrics.DeliveryStatus)) == set(
-        get_args(TerminalDeliveryStatus)
-    ), "指标词表与领域结局词表必须同源（不各写一份）"
+
 
 
 # --- 1/2/3. 真实公开流：缓冲回压、订阅上限与低基数（真实账本，无共享数据） -----------------
@@ -935,7 +899,6 @@ def test_b298_runtime_families_record_real_samples_without_leaking_identifiers()
     gateway_metrics.record_subscription("resumed")
     gateway_metrics.record_sse_close("total_buffer")
     gateway_metrics.record_pool_wait("stream")
-    gateway_metrics.record_outcome(gateway_metrics.CHANNEL_DELIVERY_METRIC, "deduplicated")
     after = render_metrics()
 
     assert _delta(
@@ -959,5 +922,4 @@ def test_b298_runtime_families_record_real_samples_without_leaking_identifiers()
     assert _delta(after, before, "gateway_sse_subscription_total", {"status": "resumed"}) >= 1
     assert _delta(after, before, "gateway_sse_closed_total", {"reason": "total_buffer"}) >= 1
     assert _delta(after, before, "gateway_http_pool_wait_total", {"pool": "stream"}) >= 1
-    assert _delta(after, before, "gateway_channel_delivery_total", {"status": "deduplicated"}) >= 1
     assert str(run_id) not in after and CANARY_SESSION not in after

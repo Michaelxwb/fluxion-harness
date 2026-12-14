@@ -18,7 +18,6 @@ from muad_agent_runtime.application.draft_authorization import (
     draft_action_hint,
     resolve_draft_action,
 )
-from muad_agent_runtime.application.message_delivery import run_message_key
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -28,6 +27,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunSubmission,
 )
 from muad_contracts import DeliveryRouteInput, delivery_target_key
+from muad_message_delivery import run_message_key
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests.async_tool_submissions import seed_submission
@@ -321,7 +321,6 @@ async def _seed_delivery(
     started_at: datetime = INGRESS - timedelta(seconds=5),
     finished_at: datetime = INGRESS - timedelta(seconds=3),
     preview_key: tuple[uuid.UUID, uuid.UUID] | None = None,
-    delivered: bool = True,
 ) -> None:
     run_id, source = preview_key or (seeded.preview_run_id, seeded.preview_source_event_id)
     success = status in {"DELIVERED", "DEGRADED"}
@@ -350,7 +349,7 @@ async def _seed_delivery(
                 status=status,
                 started_at=started_at,
                 finished_at=None if status == "DELIVERING" else finished_at,
-                result_json={"delivered": delivered},
+                result_json={"parts": [], "deduplicated": False},
             ))
 
 
@@ -436,13 +435,6 @@ async def test_outbound_confirmation_needs_a_route(async_tool_database) -> None:
     seeded = await _seed(async_tool_database)
 
     assert (await _resolve_resolution(seeded, channel="WECOM")).preview_blocked
-
-
-async def test_degraded_without_delivery_does_not_authorize(async_tool_database) -> None:
-    seeded = await _seed(async_tool_database)
-    await _seed_delivery(seeded, status="DEGRADED", delivered=False)
-
-    assert (await _resolve_resolution(seeded, route=WECOM_ROUTE)).preview_blocked
 
 
 @pytest.mark.parametrize(

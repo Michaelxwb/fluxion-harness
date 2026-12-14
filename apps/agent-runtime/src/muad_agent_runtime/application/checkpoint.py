@@ -11,17 +11,14 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import RunStatus
 from muad_contracts.memory import MemoryConfirmationProposal, memory_hash
+from muad_message_delivery import run_waiting_delivery_key
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..infrastructure.db import SessionFactory, SessionFactoryProvider, get_session_factory
 from ..infrastructure.models.runtime import RunInterrupt, RunRecord
 from .async_tools.continuation_service import ExecutionIdentity, _write_checkpoint
-from .channel_notifications import (
-    KIND_RUN_WAITING_INPUT,
-    run_waiting_delivery_key,
-    write_run_notification,
-)
+from .channel_notifications import KIND_RUN_WAITING_INPUT, write_run_notification
 from .execution_status import project_execution_status
 from .memory_proposals import (
     confirmation_source,

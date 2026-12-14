@@ -106,6 +106,11 @@ Skill
 - 23 结果与附件投递（待建）
 - 24 记忆、经验、审计与可观测（待建）
 
+### 测试基线
+
+- `testing/baseline/README.md`（基线门禁与执行规则）
+- `testing/baseline/message-delivery.md`（消息与产物投递功能基线）
+
 ### 历史与规划
 
 - `历史/11-V1.2评审修订说明.md`

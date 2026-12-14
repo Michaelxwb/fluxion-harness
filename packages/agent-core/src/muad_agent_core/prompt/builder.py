@@ -160,6 +160,8 @@ def _reply_language_section(reply_locale: str) -> str:
             "the user writes in.",
             "- Only an explicit request in the current user message to use another language "
             "overrides this default.",
+            "- When the current user message asks for a language, use it for the entire reply "
+            "(including failure notifications and explanatory text), not only a quoted payload.",
             "- Do not infer a language preference from the language of the user's message.",
         ]
     )

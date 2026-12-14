@@ -51,7 +51,6 @@ from muad_contracts import (
     ResolveModelRequest,
     RunRequest,
     RunStatus,
-    delivery_target_key,
     tool_waiting_reason,
 )
 from muad_contracts.egress_budget import EffectiveEgressBudget, resolve_egress_budget
@@ -69,6 +68,7 @@ from muad_contracts.platform_settings import (
     validate_task_execution_timeout,
 )
 from muad_logging import get_logger
+from muad_message_delivery import run_message_key, run_terminal_key
 from muad_platform_sdk.egress_source_authority import (
     SourceCancellationRequested,
     SourceDeadlineReached,
@@ -89,6 +89,7 @@ from ..infrastructure.models.runtime import (
     CanonicalEvent,
     ChannelUpload,
     Conversation,
+    MessageDelivery,
     RunInterrupt,
     RunRecord,
     RunSubmission,
@@ -166,11 +167,9 @@ from .channel_conversations import (
 )
 from .channel_notification_queries import KIND_SUMMARIES
 from .channel_notifications import (
-    DELIVERY_NOT_REQUIRED,
     KIND_RUN_COMPLETED,
     NotificationKind,
     RunNotificationReceipt,
-    run_terminal_delivery_key,
     write_run_notification,
 )
 from .channel_uploads import (
@@ -219,6 +218,7 @@ from .finalization import (
     EvidenceStatus,
     FinalizationFacts,
     build_finalization_facts,
+    disclosure_locale,
     render_cancelled,
     render_finalization,
     render_pending_failure,
@@ -246,7 +246,6 @@ from .message_delivery import (
     MESSAGE_KIND_HUMAN_QUESTION,
     MessageDeliveryPayload,
     enqueue_message_delivery,
-    run_message_key,
 )
 from .ports import (
     AdmissionMaterialsClient,
@@ -970,7 +969,7 @@ async def _close_queued_run(session: AsyncSession, run: RunRecord) -> None:
         session,
         run=run,
         kind=KIND_RUN_COMPLETED,
-        delivery_key=run_terminal_delivery_key(run.id),
+        delivery_key=run_terminal_key(run.id),
         event_id=terminal_event_id,
         push_messages=True,
     )
@@ -3154,8 +3153,7 @@ class RunService:
                     owner_id=run.id,
                     message_key=run_message_key(run.id, source_event_id),
                     kind=MESSAGE_KIND_HUMAN_QUESTION,
-                    target_key=delivery_target_key(route),
-                    route=route,
+                                route=route,
                     payload=MessageDeliveryPayload(
                         text=text, interrupt_id=str(interrupt_id)
                     ),
@@ -3938,7 +3936,9 @@ class RunService:
                 error_code=None,
                 snapshot=snapshot,
             )
-            locale = await frozen_run_locale(session, run)
+            locale = disclosure_locale(
+                final_text, fallback=await frozen_run_locale(session, run)
+            )
         disclosure = render_pending_failure(facts, locale=locale)
         if not disclosure or disclosure in final_text:
             return final_text
@@ -4121,9 +4121,8 @@ class RunService:
                 session,
                 run=row,
                 kind=KIND_RUN_COMPLETED,
-                delivery_key=run_terminal_delivery_key(row.id),
+                delivery_key=run_terminal_key(row.id),
                 event_id=terminal_event_id,
-                delivery_state=DELIVERY_NOT_REQUIRED if detached else None,
                 push_messages=not detached,
             )
             marker = mark("notification", marker)
@@ -4283,8 +4282,9 @@ class RunService:
                 snapshot=snapshot,
             )
             locale = await frozen_run_locale(session, current)
-            suffix = render_finalization(facts, locale=locale, include_technical=False)
             partial, generation = await partial_submission_reply(session, current, submission_id)
+            locale = disclosure_locale(partial, fallback=locale)
+            suffix = render_finalization(facts, locale=locale, include_technical=False)
             delta = f"\n\n{suffix}" if partial else suffix
             final_text = partial + delta
             updated = await session.execute(
@@ -4363,7 +4363,7 @@ class RunService:
                 session,
                 run=current,
                 kind=KIND_RUN_COMPLETED,
-                delivery_key=run_terminal_delivery_key(current.id),
+                delivery_key=run_terminal_key(current.id),
                 event_id=terminal_event_id,
                 push_messages=True,
             )
@@ -4520,6 +4520,24 @@ class RunService:
                 )
             )
         )
+        # 显式交付已登记（含结果未知）：终态不能再带同一产物，否则 UNKNOWN 会被补发成第二条。
+        explicit_payloads = await session.scalars(
+            sa.select(MessageDelivery.payload_json).where(
+                MessageDelivery.tenant_id == tenant_id,
+                MessageDelivery.owner_type == "RUN",
+                MessageDelivery.owner_id == run_id,
+                MessageDelivery.kind == "ARTIFACT",
+                MessageDelivery.status.in_(
+                    ("PENDING", "DELIVERING", "UNKNOWN", "DELIVERED", "DEGRADED")
+                ),
+                MessageDelivery.is_deleted.is_(False),
+            )
+        )
+        for payload in explicit_payloads:
+            for attachment in (payload or {}).get("attachments") or []:
+                artifact_id = attachment.get("artifact_id")
+                if artifact_id is not None:
+                    explicitly_delivered.add(uuid.UUID(str(artifact_id)))
         latest: dict[uuid.UUID, Artifact] = {}
         for row in rows:
             latest.setdefault(row.logical_file_id, row)

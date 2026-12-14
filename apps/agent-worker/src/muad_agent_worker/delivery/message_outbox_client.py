@@ -1,8 +1,8 @@
-"""Worker → Runtime 的消息级投递客户端（design §4.6）。
+"""Worker → Runtime 的消息级投递客户端（design §3.4）。
 
-`task.message_outbox` 的消费者只把**已冻结**的消息事实交给 Runtime；HTTP 2xx 且封套
-`code=="0"` 才算受理。业务码（路由失效/附件越权/owner 不存在）与传输失败分开：
-前者是终态拒绝，后者可重试——不能把“没连上”当成“发不出去”。
+`task.message_outbox` 的消费者只把**已冻结**的消息事实按同租户批次交给 Runtime；HTTP 2xx
+且封套 `code=="0"` 才算受理。业务码（路由失效/附件越权/owner 不存在）逐项返回；传输失败
+与整批拒绝分开——不能把“没连上”当成“发不出去”。
 """
 
 from __future__ import annotations
@@ -13,7 +13,12 @@ from typing import Any, Protocol
 
 import httpx
 from muad_api.security import INTERNAL_SERVICE_HEADER
-from muad_contracts import MessageDeliveryEnqueueReceipt, MessageDeliveryEnqueueRequest
+from muad_contracts import (
+    MessageDeliveryEnqueueBatchReceipt,
+    MessageDeliveryEnqueueBatchRequest,
+    MessageDeliveryEnqueueReceipt,
+    MessageDeliveryEnqueueRequest,
+)
 
 MESSAGE_DELIVERIES_PATH = "/internal/message-deliveries"
 SUCCESS_CODE = "0"
@@ -44,6 +49,10 @@ class MessageOutboxClientProtocol(Protocol):
         self, *, tenant_id: str, request: MessageDeliveryEnqueueRequest
     ) -> MessageOutboxReceipt: ...
 
+    async def enqueue_batch(
+        self, *, tenant_id: str, requests: list[MessageDeliveryEnqueueRequest]
+    ) -> MessageDeliveryEnqueueBatchReceipt: ...
+
 
 class HttpMessageOutboxClient:
     def __init__(
@@ -56,13 +65,27 @@ class HttpMessageOutboxClient:
     async def enqueue(
         self, *, tenant_id: str, request: MessageDeliveryEnqueueRequest
     ) -> MessageOutboxReceipt:
+        batch = await self.enqueue_batch(tenant_id=tenant_id, requests=[request])
+        item = batch.items[0] if batch.items else None
+        if item is None or item.receipt is None or item.outcome == "REJECTED":
+            raise MessageOutboxRejected(
+                (item.error_code if item is not None else None)
+                or "empty_batch_response",
+                retryable=False,
+            )
+        return _receipt(item.receipt)
+
+    async def enqueue_batch(
+        self, *, tenant_id: str, requests: list[MessageDeliveryEnqueueRequest]
+    ) -> MessageDeliveryEnqueueBatchReceipt:
+        body = MessageDeliveryEnqueueBatchRequest(tenant_id=tenant_id, items=requests)
         headers = {"X-Tenant-Id": tenant_id}
         if self._service_token:
             headers[INTERNAL_SERVICE_HEADER] = self._service_token
         try:
             response = await self._client.post(
                 f"{self._base_url}{MESSAGE_DELIVERIES_PATH}",
-                json=request.model_dump(mode="json"),
+                json=body.model_dump(mode="json"),
                 headers=headers,
             )
         except httpx.HTTPError as exc:
@@ -78,14 +101,17 @@ class HttpMessageOutboxClient:
         if not isinstance(data, dict):
             raise MessageOutboxTransportError("malformed_message_delivery_response")
         try:
-            receipt = MessageDeliveryEnqueueReceipt.model_validate(data)
+            return MessageDeliveryEnqueueBatchReceipt.model_validate(data)
         except ValueError as exc:
             raise MessageOutboxTransportError("malformed_message_delivery_response") from exc
-        return MessageOutboxReceipt(
-            delivery_id=receipt.delivery_id,
-            status=receipt.status,
-            duplicate=receipt.duplicate,
-        )
+
+
+def _receipt(receipt: MessageDeliveryEnqueueReceipt) -> MessageOutboxReceipt:
+    return MessageOutboxReceipt(
+        delivery_id=receipt.delivery_id,
+        status=receipt.status,
+        duplicate=receipt.duplicate,
+    )
 
 
 def _retryable_status(status_code: int) -> bool:

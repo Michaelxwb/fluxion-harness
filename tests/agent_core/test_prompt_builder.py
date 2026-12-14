@@ -65,6 +65,7 @@ def test_reply_language_section_sits_between_instructions_and_skills() -> None:
     assert "## Reply language" in prompt
     assert "- Reply in English (en-US) by default" in prompt
     assert "explicit request" in prompt
+    assert "entire reply" in prompt and "failure notifications" in prompt
     assert "memory" not in prompt
     assert "Do not infer a language preference" in prompt
     assert (

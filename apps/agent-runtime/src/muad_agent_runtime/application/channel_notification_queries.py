@@ -35,6 +35,7 @@ from muad_contracts.webchat_events import (
     WebchatTaskResultReceipt,
     WebchatTaskResultRegistration,
 )
+from muad_message_delivery import task_result_key
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db_clock import database_now
@@ -52,7 +53,6 @@ from .channel_notifications import (
     KIND_TASK_RESULT,
     NotificationKind,
     RunNotificationReceipt,
-    task_result_delivery_key,
     write_run_notification,
 )
 from .public_events import project_attachment
@@ -400,7 +400,7 @@ class ChannelNotificationQueryService:
             self._session,
             run=source.run,
             kind=KIND_TASK_RESULT,
-            delivery_key=task_result_delivery_key(registration.task_id),
+            delivery_key=task_result_key(registration.task_id),
             event_id=source.receipt_event_id,
             task_id=registration.task_id,
             artifact_ids=artifact_ids,

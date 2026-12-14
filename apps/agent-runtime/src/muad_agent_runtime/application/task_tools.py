@@ -47,6 +47,7 @@ from muad_api import AppError
 from muad_api.activity_messages import ActivityMessages, activity_messages
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
+    CHANNEL_DISPLAY_KEYS,
     DeliveryRouteInput,
     DraftKind,
     ResolveDefinitionRequest,
@@ -135,7 +136,7 @@ TERMINAL_SCHEDULE_STATUSES = frozenset({ScheduleStatus.ENDED.value, ScheduleStat
 TASK_SUMMARY_KEYS = (
     "task_id",
     "status",
-    "task_type",
+    "task_type_label",
     "skill_execution_mode",
     "trigger_type",
     "schedule_id",
@@ -424,12 +425,28 @@ def _query(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return params
 
 
-def _task_summary(data: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: data.get(key) for key in TASK_SUMMARY_KEYS}
+_TASK_TYPE_LABEL_KEYS = {
+    "BATCH": "task_type_label_batch",
+    "SKILL": "task_type_label_skill",
+    "AGENTIC": "task_type_label_agentic",
+    "REMINDER": "task_type_label_reminder",
+}
 
 
-def _task_detail(data: Mapping[str, Any]) -> dict[str, Any]:
-    detail = _task_summary(data)
+def _task_type_label(data: Mapping[str, Any], activity: ActivityMessages) -> str:
+    """模型可见任务类型只用本地化标签，不把内部枚举带回正文。"""
+    key = _TASK_TYPE_LABEL_KEYS.get(str(data.get("task_type") or ""), "task_type_label_unknown")
+    return activity.fixed(key)
+
+
+def _task_summary(data: Mapping[str, Any], activity: ActivityMessages) -> dict[str, Any]:
+    summary = {key: data.get(key) for key in TASK_SUMMARY_KEYS}
+    summary["task_type_label"] = _task_type_label(data, activity)
+    return summary
+
+
+def _task_detail(data: Mapping[str, Any], activity: ActivityMessages) -> dict[str, Any]:
+    detail = _task_summary(data, activity)
     pending = data.get("pending_human")
     detail["pending_human"] = dict(pending) if isinstance(pending, Mapping) else None
     return detail
@@ -963,10 +980,7 @@ class BackgroundTaskToolSet:
         for target in targets:
             channel = target.route.channel
             seen[channel] = seen.get(channel, 0) + 1
-            key = {
-                "WECOM": "schedule_target_display_wecom",
-                "WEBCHAT": "schedule_target_display_webchat",
-            }.get(channel, "schedule_target_display_other")
+            key = CHANNEL_DISPLAY_KEYS.get(channel, "schedule_target_display_other")
             display = activity.fixed(key)
             if totals[channel] > 1:
                 display = f"{display} {seen[channel]}"
@@ -1576,7 +1590,7 @@ class BackgroundTaskToolSet:
             trace_id=self._context.trace_id,
             actor_user_id=self._context.actor_user_id,
         )
-        return _task_detail(data)
+        return _task_detail(data, activity_messages(self._context.locale))
 
     async def _list_tasks(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
         data = await self._client.list_tasks(
@@ -1586,7 +1600,13 @@ class BackgroundTaskToolSet:
             **_query(arguments),
         )
         items = data.get("items") or []
-        return {**data, "items": [_task_summary(item) for item in items if isinstance(item, Mapping)]}
+        activity = activity_messages(self._context.locale)
+        return {
+            **data,
+            "items": [
+                _task_summary(item, activity) for item in items if isinstance(item, Mapping)
+            ],
+        }
 
     async def _cancel_task(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
         return await self._client.cancel_task(

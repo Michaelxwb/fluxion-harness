@@ -629,9 +629,21 @@ BusinessStatus = Literal["done", "progress", "blocked", "needs_attention", "no_c
 TargetStatus = Literal["PENDING", "DELIVERED", "DEGRADED", "UNKNOWN", "FAILED", "CANCELLED"]
 
 
+DeliveryItemPartKind = Literal["TEXT", "ATTACHMENT"]
+
+
+class DeliveryItemPart(ContractModel):
+    """一个可独立证明的发送分项：正文序号 0，附件从 1 起。"""
+
+    kind: DeliveryItemPartKind
+    ordinal: int = Field(ge=0)
+    status: TargetStatus
+
+
 class DeliveryItem(ContractModel):
     target_label: str | None = None
     status: TargetStatus
+    parts: list[DeliveryItemPart] = Field(default_factory=list)
 
 
 class DeliverySummary(ContractModel):

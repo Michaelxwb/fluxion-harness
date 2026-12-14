@@ -1308,6 +1308,9 @@ activity_messages:
     task_delivery_batch:
       zh-CN: "共 {total} 项：成功 {succeeded}，失败 {failed}，取消 {cancelled}"
       en-US: "{total} items: {succeeded} succeeded, {failed} failed, {cancelled} cancelled"
+    task_delivery_batch_failed_items:
+      zh-CN: "失败项：{items}"
+      en-US: "Failed items: {items}"
     task_delivery_artifact:
       zh-CN: "完整结果见附件：{artifact_id}"
       en-US: "Full result attached: {artifact_id}"
@@ -1335,9 +1338,27 @@ activity_messages:
     task_delivery_failure_fallback:
       zh-CN: "执行失败"
       en-US: "The task failed"
+    artifact_too_small:
+      zh-CN: "文件太小，当前渠道无法接收；请补充内容后重新发送。"
+      en-US: "The file is too small for the current channel; add content and send it again."
     schedule_label_unknown:
       zh-CN: 未知
       en-US: Unknown
+    task_type_label_batch:
+      zh-CN: 批量任务
+      en-US: Batch task
+    task_type_label_skill:
+      zh-CN: 技能任务
+      en-US: Skill task
+    task_type_label_agentic:
+      zh-CN: 自主任务
+      en-US: Agent task
+    task_type_label_reminder:
+      zh-CN: 提醒
+      en-US: Reminder
+    task_type_label_unknown:
+      zh-CN: 任务
+      en-US: Task
     schedule_label_status_pending:
       zh-CN: 待确认（尚未生效）
       en-US: Pending confirmation (not active yet)

@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from muad_contracts.task_delivery import business_status, delivery_summary
+from muad_common.task_delivery import business_status, delivery_summary
 
 from ..infrastructure.repositories.execution_export_repository import (
     ExecutionExportBundle,

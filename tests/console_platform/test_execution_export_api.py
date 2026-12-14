@@ -219,3 +219,25 @@ async def test_e05_builder_cannot_export(client: AsyncClient, tenant: TenantCont
     assert run_response.json()["code"] == "FORBIDDEN"
     assert task_response.status_code == 403
     assert task_response.json()["code"] == "FORBIDDEN"
+
+
+def test_export_filename_status_marks_partial_when_succeeded_has_failures() -> None:
+    from types import SimpleNamespace
+
+    from muad_console_platform.application.execution_export_service import (
+        export_filename_status,
+    )
+
+    clean = SimpleNamespace(
+        outcome="SUCCEEDED", primary_failure=None, contributing_failures=()
+    )
+    partial = SimpleNamespace(
+        outcome="SUCCEEDED", primary_failure=object(), contributing_failures=()
+    )
+    failed = SimpleNamespace(
+        outcome="FAILED", primary_failure=object(), contributing_failures=()
+    )
+
+    assert export_filename_status(clean) == "succeeded"
+    assert export_filename_status(partial) == "partial"
+    assert export_filename_status(failed) == "failed"

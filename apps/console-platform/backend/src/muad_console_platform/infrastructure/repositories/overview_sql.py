@@ -83,16 +83,49 @@ WITH all_runs AS MATERIALIZED (
 ), period_runs AS (
   SELECT * FROM all_runs WHERE create_time >= :start
 ), all_tasks AS MATERIALIZED (
-  SELECT id, status, create_time, finished_at, deadline_at
+  SELECT id, tenant_id, status, create_time, finished_at, deadline_at
   FROM task.task_execution
   WHERE tenant_id = :tenant_id AND NOT is_deleted
     AND parent_id IS NULL AND create_time <= :now
 ), period_tasks AS (
   SELECT * FROM all_tasks WHERE create_time >= :start
 ), period_failed_deliveries AS MATERIALIZED (
-  SELECT count(*) AS total FROM task.task_delivery d
-  JOIN period_tasks t ON t.id = d.execution_id
-  WHERE d.is_deleted = false AND d.status = 'FAILED'
+  SELECT count(*) AS total FROM (
+    SELECT DISTINCT t.id, facts.message_key, facts.target_key
+    FROM period_tasks t
+    JOIN LATERAL (
+      SELECT o.message_key, o.target_key, COALESCE(m.status, o.status) AS status
+      FROM task.message_outbox o
+      LEFT JOIN runtime.message_delivery m
+        ON m.tenant_id = o.tenant_id AND m.message_key = o.message_key
+       AND m.target_key = o.target_key AND NOT m.is_deleted
+      WHERE o.tenant_id = t.tenant_id AND o.task_id = t.id AND NOT o.is_deleted
+      UNION ALL
+      SELECT m.message_key, m.target_key, m.status
+      FROM runtime.message_delivery m
+      WHERE m.tenant_id = t.tenant_id AND m.owner_type = 'TASK'
+        AND m.owner_id = t.id AND NOT m.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM task.message_outbox o2
+          WHERE o2.tenant_id = m.tenant_id AND o2.task_id = m.owner_id
+            AND o2.message_key = m.message_key AND o2.target_key = m.target_key
+            AND NOT o2.is_deleted)
+      UNION ALL
+      SELECT d.delivery_key, d.id::text, d.status
+      FROM task.task_delivery d
+      WHERE d.tenant_id = t.tenant_id AND d.execution_id = t.id
+        AND NOT d.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM task.message_outbox o3
+          WHERE o3.tenant_id = d.tenant_id AND o3.task_id = d.execution_id
+            AND o3.message_key = d.delivery_key AND NOT o3.is_deleted)
+    ) facts ON TRUE
+    WHERE CASE
+      WHEN facts.status = 'SENT' THEN 'DELIVERED'
+      WHEN facts.status IN ('PREPARING', 'DELIVERING', 'PENDING') THEN 'PENDING'
+      WHEN facts.status = 'APPLIED' THEN 'UNKNOWN'
+      ELSE facts.status END = 'FAILED'
+  ) failed
 ), model_requests AS MATERIALIZED (
   SELECT a.create_time, a.input_tokens, a.output_tokens
   FROM runtime.model_invocation_audit a

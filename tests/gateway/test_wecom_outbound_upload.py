@@ -36,16 +36,21 @@ from muad_im_connector.channels.wecom.adapter import WeComAdapter, _AibotClientP
 from muad_im_connector.channels.wecom.media import (
     MAX_UPLOAD_CHUNKS,
     UPLOAD_CHUNK_BYTES,
+    WECOM_MIN_UPLOAD_BYTES,
     chunk_upload,
     uploadable_media_type,
 )
-from muad_im_connector.channels.wecom.sdk_port import WeComMediaUploadTooLargeError
+from muad_im_connector.channels.wecom.sdk_port import (
+    WeComMediaTooSmallError,
+    WeComMediaUploadTooLargeError,
+)
 from muad_im_connector.lease import BotLease
 from muad_im_connector.outbound import CommandExecutor, CommandStatus
 from muad_im_gateway.api.delivery import _build_command
 from muad_im_gateway.channels.base import (
     ARTIFACT_DEGRADED,
     ARTIFACT_DELIVERED,
+    ARTIFACT_TOO_SMALL,
     ATTACHMENT_TOO_LARGE,
     ArtifactDeliveryError,
 )
@@ -187,6 +192,21 @@ def test_chunk_upload_refuses_more_chunks_than_the_channel_allows() -> None:
         chunk_upload(data)
 
 
+async def test_upload_rejects_a_file_below_the_wecom_minimum() -> None:
+    """企微 init 要求 total_size ≥ 5；更小的文件在发帧前就明确拒绝。"""
+    client = _RecordingClient()
+    port = _AibotClientPort(client, bot_id=BOT_ID)
+
+    with pytest.raises(WeComMediaTooSmallError) as exc:
+        await port.upload_media(
+            b"abc", media_type="file", filename="note.txt"
+        )
+
+    assert exc.value.size == 3
+    assert exc.value.minimum == WECOM_MIN_UPLOAD_BYTES
+    assert client.frames == [], "低于最小字节数不应发出任何上传帧"
+
+
 def test_uploadable_media_type_only_knows_image_and_file() -> None:
     """企微只收 `image`/`file` 两种形态：图片按 `kind` 判（与入站同口径），其余当文件。"""
     assert uploadable_media_type("IMAGE") == "image"
@@ -253,6 +273,27 @@ async def test_deliver_artifact_reads_bytes_and_sends_media(tmp_path: Path) -> N
     assert init_body["total_size"] == len(payload), "上传的必须是 store 里那份字节"
     assert init_body["filename"] == "报告.png", "文件名要带给用户"
     assert issuer.asked == [], "发得出去就不该去要链接——降级是**兜底**，不是常规路径"
+
+
+async def test_deliver_artifact_below_the_channel_minimum_is_a_typed_failure(
+    tmp_path: Path,
+) -> None:
+    """小文件不是“通道不可用”，适配器要翻译成 `ARTIFACT_TOO_SMALL`。"""
+    store = NfsArtifactStore(tmp_path)
+    storage_key = "outbound/run-1/tiny/v1"
+    target = store.resolve(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"abc")
+
+    client = _RecordingClient()
+    async with _running(client, store=store, fetch_links=_RecordingIssuer()) as adapter:
+        with pytest.raises(ArtifactDeliveryError) as exc:
+            await adapter.deliver_artifact(
+                ROUTE, _artifact_ref(storage_key), tenant_id=TENANT
+            )
+
+    assert exc.value.code == ARTIFACT_TOO_SMALL
+    assert client.frames == [], "太小应在发送前失败"
 
 
 async def test_deliver_artifact_without_a_store_fails_explicitly() -> None:

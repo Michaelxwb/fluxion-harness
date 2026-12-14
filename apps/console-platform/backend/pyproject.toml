@@ -13,6 +13,7 @@ dependencies = [
   "muad-api",
   "muad-common",
   "muad-contracts",
+  "muad-message-delivery",
   "muad-artifact-store",
   "muad-logging",
   "muad-skill-sdk",
@@ -39,6 +40,7 @@ where = ["src"]
 muad-api = { workspace = true }
 muad-common = { workspace = true }
 muad-contracts = { workspace = true }
+muad-message-delivery = { workspace = true }
 muad-artifact-store = { workspace = true }
 muad-logging = { workspace = true }
 muad-skill-sdk = { workspace = true }

@@ -1048,7 +1048,8 @@ async def test_deliver_artifact_reports_unconfirmed_and_keeps_the_artifact(
     assert not delivered.outcome.control.outcome_known
     result = delivered.content
 
-    assert "暂无法确认" in result
+    assert "发送结果暂时未知" in result
+    assert "不要声称未送达" in result and "建议用户重发" in result
     assert artifact_id in result
     assert await _publication_rows(tenant, tool_set._run_id) == []
 

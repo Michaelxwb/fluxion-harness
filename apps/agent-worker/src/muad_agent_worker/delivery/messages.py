@@ -37,6 +37,8 @@ def _texts(locale: str) -> ActivityMessages:
 
 
 def _failure_reason(task: TaskExecution, texts: ActivityMessages) -> str:
+    if task.error_code == "ARTIFACT_TOO_SMALL":
+        return texts.fixed("artifact_too_small")
     if task.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION":
         return texts.fixed("task_delivery_contract_failed")
     if task.error_code == "SKILL_EXECUTION_FAILED":
@@ -75,11 +77,18 @@ def task_title(task: TaskExecution, schedule_name: str | None, locale: str) -> s
     return _texts(locale).fixed("task_delivery_fallback_title")
 
 
-def _completed_text(task: TaskExecution, title: str, texts: ActivityMessages) -> str:
+def _completed_text(
+    task: TaskExecution,
+    title: str,
+    texts: ActivityMessages,
+    failed_items: tuple[str, ...] = (),
+) -> str:
     lines = [texts.fixed("task_delivery_completed", title=title)]
     summary = _result_summary(task.result_json, texts)
     if summary:
         lines.append(summary)
+    if failed_items:
+        lines.append(texts.fixed("task_delivery_batch_failed_items", items=", ".join(failed_items)))
     if task.result_artifact_id is not None:
         lines.append(texts.fixed("task_delivery_artifact", artifact_id=task.result_artifact_id))
     return "\n".join(lines)
@@ -91,6 +100,7 @@ def build_delivery_message(
     *,
     title: str,
     artifact: AttachmentRef | None = None,
+    failed_items: tuple[str, ...] = (),
 ) -> DeliveryMessage:
     texts = _texts(locale)
     if task.status == str(TaskStatus.COMPLETED):
@@ -101,7 +111,7 @@ def build_delivery_message(
                 type="image" if artifact.kind == "IMAGE" else "artifact",
                 artifact=artifact,
             )
-        return DeliveryMessage(text=_completed_text(task, title, texts))
+        return DeliveryMessage(text=_completed_text(task, title, texts, failed_items))
     if task.status == str(TaskStatus.FAILED):
         if task.error_code == DEADLINE_CODE:
             return DeliveryMessage(text=texts.fixed("task_delivery_deadline", title=title))

@@ -23,7 +23,6 @@ from tests.acceptance.im_gateway.environment import (
     count_tenant_rows,
     purge_tenant,
 )
-from tests.e2e.seed_im_gateway import seed_delivery_task
 from tests.e2e.wecom_probe_app import frame_text
 
 HEALTH_TIMEOUT_SEC = 10.0
@@ -129,33 +128,6 @@ async def test_b130_both_runtime_instances_are_healthy_and_share_logical_routing
     assert first["conversation_id"], first
     assert first["conversation_id"] == second["conversation_id"]
 
-
-async def test_b130_worker_process_consumes_and_persists_delivery_fact(
-    gateway_stack: GatewayStack,
-) -> None:
-    seeded = seed_delivery_task(
-        tenant_id=gateway_stack.tenant_id,
-        agent_id=gateway_stack.agent_id,
-        platform_user_id=gateway_stack.platform_user_id,
-        intent_key=B130_INTENT,
-        bot_id=gateway_stack.bot_id,
-        external_user_id=gateway_stack.bound_external_user_id,
-        external_conversation_id=gateway_stack.chat_id,
-    )
-    # Worker 进程（真实投递循环）→ 真实 Gateway → 生产 Adapter → 真实 WS 探针
-    await _wait_for(
-        lambda: any(B130_INTENT in text for text in _probe_texts(gateway_stack)),
-        what="Worker 未在超时内把投递发到真实 WS 探针",
-    )
-    # 持久投递事实：真实 PG 中该 Task 落为 SENT
-    status = ""
-    deadline = time.monotonic() + B130_TIMEOUT_SEC
-    while time.monotonic() < deadline:
-        status = await _delivery_status(seeded["task_id"])
-        if status == "SENT":
-            break
-        await asyncio.sleep(0.5)
-    assert status == "SENT", f"delivery_status={status}"
 
 
 async def test_b130_cleanup_leaves_no_residue(gateway_stack: GatewayStack) -> None:

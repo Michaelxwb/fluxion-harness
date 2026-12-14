@@ -2499,6 +2499,8 @@
   "chat.taskCenter.background.partialFailureTitle": "任务已完成，但有 {{failed}} 个子任务失败",
   "chat.taskCenter.background.summary.completedAll": "{{total}} 个子任务全部完成",
   "chat.taskCenter.background.summary.completedAllHint": "所有子任务均已完成，结果文件可直接下载。",
+  "chat.taskCenter.background.summary.cancelledTitle": "任务已取消",
+  "chat.taskCenter.background.summary.cancelledHint": "任务已取消；已生成的 {{count}} 个结果文件仍可下载。",
   "chat.taskCenter.background.summary.failedChild": "失败的是 {{label}}：{{reason}}",
   "chat.taskCenter.background.summary.locateFailed": "查看失败子任务",
   "chat.taskCenter.background.single.completed": "任务已成功完成",
@@ -2511,5 +2513,7 @@
   "chat.taskCenter.detail.copyResult": "复制结果",
   "chat.taskCenter.detail.copied": "已复制",
   "chat.taskCenter.detail.copyFailed": "复制失败",
-  "chat.taskCenter.execution.resultRaw": "查看原始结果 JSON"
+  "chat.taskCenter.execution.resultRaw": "查看原始结果 JSON",
+  "task.receipt.part.TEXT": "正文",
+  "task.receipt.part.ATTACHMENT": "附件"
 }

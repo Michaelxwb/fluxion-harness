@@ -2499,6 +2499,8 @@
   "chat.taskCenter.background.partialFailureTitle": "Completed with {{failed}} failed subtask(s)",
   "chat.taskCenter.background.summary.completedAll": "All {{total}} subtasks completed",
   "chat.taskCenter.background.summary.completedAllHint": "All subtasks completed; result files are ready to download.",
+  "chat.taskCenter.background.summary.cancelledTitle": "Task cancelled",
+  "chat.taskCenter.background.summary.cancelledHint": "Task cancelled; the {{count}} generated result files are still downloadable.",
   "chat.taskCenter.background.summary.failedChild": "Failed: {{label}} — {{reason}}",
   "chat.taskCenter.background.summary.locateFailed": "View failed subtask",
   "chat.taskCenter.background.single.completed": "Task completed successfully",
@@ -2511,5 +2513,7 @@
   "chat.taskCenter.detail.copyResult": "Copy result",
   "chat.taskCenter.detail.copied": "Copied",
   "chat.taskCenter.detail.copyFailed": "Copy failed",
-  "chat.taskCenter.execution.resultRaw": "View raw result JSON"
+  "chat.taskCenter.execution.resultRaw": "View raw result JSON",
+  "task.receipt.part.TEXT": "Text",
+  "task.receipt.part.ATTACHMENT": "Attachment"
 }

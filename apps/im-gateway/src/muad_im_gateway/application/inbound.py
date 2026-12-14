@@ -62,11 +62,6 @@ from .attachment_gate import (
     evaluate_gate,
     evaluate_precheck,
 )
-from .channel_delivery import (
-    ActiveChannelDelivery,
-    ConsoleDeliveryPermission,
-    TerminalDeliveryPort,
-)
 from .console_client import ConsoleClientPort
 from .inbound_attachments import AttachmentConflictError, InboundAttachmentStore
 from .platform_settings import ReplySettings, resolve_reply_settings
@@ -490,7 +485,6 @@ class InboundPipeline:
         tenant_id: str,
         settings_client: PlatformSettingsClient | None = None,
         delta_flush_interval_sec: float = DELTA_FLUSH_INTERVAL_SEC,
-        channel_delivery: TerminalDeliveryPort | None = None,
         runtime_reconnect_attempts: int = 5,
         runtime_reconnect_delay_sec: float = 0.5,
         max_concurrent_handlers: int = MAX_CONCURRENT_HANDLERS,
@@ -533,11 +527,6 @@ class InboundPipeline:
         )
         #: Run 终态交付：活跃会话收尾与兜底主动交付共用同一稳定键（设计 §3.6；TASK-067）。
         #: 默认**没有 API-18 协调端口**（直构调用点/单测）：终态文本按原语义直接发送，不因此丢消息。
-        self._channel_delivery: TerminalDeliveryPort = (
-            channel_delivery
-            if channel_delivery is not None
-            else ActiveChannelDelivery(None, permission=ConsoleDeliveryPermission(console))
-        )
         #: 断流重连：有界尝试；重试窗口由 delay × attempts 决定（读超时保活由 heartbeat 兜底）。
         self._reconnect_attempts = max(0, runtime_reconnect_attempts)
         self._reconnect_delay_sec = max(0.0, runtime_reconnect_delay_sec)

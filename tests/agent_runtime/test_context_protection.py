@@ -7,7 +7,7 @@ import uuid
 import pytest
 from muad_agent_core.context.compactor import fit_history
 from muad_agent_core.context.plan import RunInput, plan_context, render_context
-from muad_agent_core.model import ModelMessage, ModelRole
+from muad_agent_core.model import ModelMessage, ModelRole, ModelToolCall
 from muad_agent_runtime.application.context_builder import (
     ActiveSkillContext,
     DbBackedContextBuilder,
@@ -27,6 +27,54 @@ def test_no_active_skill_context_preserves_history_order() -> None:
         ModelMessage(ModelRole.USER, "current input", source_event_seq=3),
     )
     assert ActiveSkillContext().merge(history) == history
+
+
+def test_active_skill_instructions_render_before_the_current_answer() -> None:
+    """技能清单必须在当前用户消息之前；排到回答之后会让模型把回答当成旧消息重问。
+
+    WebChat 自由文本“取消”反复 ask_user 的根因就是这个 pinned 顺序。
+    """
+    skill = (
+        ModelMessage(
+            ModelRole.ASSISTANT,
+            "",
+            tool_calls=(
+                ModelToolCall(id="load-1", name="load_skill", arguments={"skill_key": "weather"}),
+            ),
+            source_event_id="skill-turn",
+            source_event_seq=8,
+        ),
+        ModelMessage(ModelRole.TOOL, "required instructions", tool_call_id="load-1", source_event_seq=9),
+    )
+    history = (
+        ModelMessage(ModelRole.SYSTEM, "system"),
+        ModelMessage(ModelRole.USER, "generate report", message_id="task", source_event_seq=1),
+        *skill,
+        ModelMessage(
+            ModelRole.ASSISTANT,
+            "",
+            tool_calls=(ModelToolCall(id="ask-1", name="ask_user", arguments={}),),
+            source_event_seq=13,
+        ),
+        ModelMessage(ModelRole.TOOL, '{"waiting_for_user":true}', tool_call_id="ask-1", source_event_seq=15),
+        ModelMessage(ModelRole.ASSISTANT, "confirm?", source_event_seq=16),
+        ModelMessage(
+            ModelRole.USER,
+            "cancel\n[Human input result]",
+            message_id="answer",
+            source_event_seq=18,
+        ),
+    )
+
+    plan = plan_context(history, run_input=RunInput("answer", "cancel"), active_skills=("weather",))
+    rendered = render_context(plan)
+    instructions = next(
+        i for i, message in enumerate(rendered) if "required instructions" in str(message.content)
+    )
+    answer = next(i for i, message in enumerate(rendered) if message.message_id == "answer")
+
+    assert answer == len(rendered) - 1, "当前回答必须保持为最后一条消息"
+    assert instructions < answer
 
 
 def test_confirmation_merge_preserves_current_input_identity() -> None:

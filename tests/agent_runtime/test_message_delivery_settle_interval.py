@@ -48,7 +48,11 @@ async def test_settle_runs_at_low_frequency(monkeypatch: pytest.MonkeyPatch) -> 
     async def fake_now(session: object) -> datetime:
         return next(times)
 
+    async def fake_expired(session: object, *, now: datetime, limit: int) -> int:
+        return 0
+
     monkeypatch.setattr(pump_module, "settle_exhausted_deliveries", fake_settle)
+    monkeypatch.setattr(pump_module, "settle_expired_deliveries", fake_expired)
     monkeypatch.setattr(pump_module, "database_now", fake_now)
     pump = MessageDeliveryPump(  # type: ignore[arg-type]
         _sessions, None, None, SimpleNamespace(max_attempts=3)

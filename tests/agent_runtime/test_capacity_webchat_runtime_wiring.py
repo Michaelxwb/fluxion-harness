@@ -153,9 +153,6 @@ CHANNEL_SURFACE: dict[str, set[str]] = {
     "/internal/webchat/notifications/{notification_id}/read": {"POST"},
     "/internal/webchat/artifacts/{artifact_id}": {"GET"},
     "/internal/webchat/task-results": {"POST"},
-    "/internal/channel-notifications/reserve": {"POST"},
-    "/internal/channel-notifications/{notification_id}/renew": {"POST"},
-    "/internal/channel-notifications/{notification_id}/ack": {"POST"},
     "/internal/admin/runs": {"GET"},
     "/internal/admin/runs/{run_id}": {"GET"},
     "/internal/artifacts/{artifact_id}": {"GET"},
@@ -472,9 +469,14 @@ async def _seed_retention_candidates(
             run=run,
             kind=KIND_RUN_COMPLETED,
             delivery_key=f"run:{run.id}:terminal",
-            delivery_state=delivery_state,
         )
         assert receipt is not None, "网页入口会话必须有入箱行"
+        if delivery_state != DELIVERY_NOT_REQUIRED:
+            await session.execute(
+                sa.update(ChannelNotification)
+                .where(ChannelNotification.id == receipt.id)
+                .values(delivery_state=delivery_state)
+            )
         await session.execute(
             sa.update(ChannelNotification)
             .where(ChannelNotification.id == receipt.id)

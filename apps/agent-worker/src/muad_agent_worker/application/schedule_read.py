@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
 import sqlalchemy as sa
-from muad_common.task_delivery import FINAL_MESSAGES_SQL
+from muad_common.task_delivery import FINAL_MESSAGES_SQL, business_status, delivery_summary, target_status
 from muad_contracts import (
     CHANNEL_DISPLAY_LABELS,
     AgentTurnPayload,
@@ -57,7 +58,6 @@ from muad_contracts import (
 )
 from muad_contracts.enums import ScheduleStatus
 from muad_contracts.scheduling import BusinessStatus, DeliverySummary, ScheduleDestination
-from muad_contracts.task_delivery import business_status, delivery_summary, target_status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -155,6 +155,34 @@ def _payload_artifact_ids(payload_json: Any) -> list[uuid.UUID]:
         except ValueError:
             continue
     return artifact_ids
+
+
+def _attachment_part_statuses(
+    delivery_result: Any, artifact_count: int
+) -> dict[int, str]:
+    """从消息级交付结果里取每个附件的真实状态；缺分项证据时回退整体状态。
+
+    `delivery_result` 可能是 JSONB 字典或文本；只接受 `ATTACHMENT` 分项，ordinal 与
+    载荷附件顺序一致（正文固定为 0，附件从 1 开始）。
+    """
+    payload = delivery_result
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return {}
+    result = payload.get("result") if isinstance(payload, dict) else None
+    parts = result.get("parts") if isinstance(result, dict) else None
+    if not isinstance(parts, list):
+        return {}
+    statuses: dict[int, str] = {}
+    for part in parts:
+        if not isinstance(part, dict) or part.get("kind") != "ATTACHMENT":
+            continue
+        ordinal, status = part.get("ordinal"), part.get("status")
+        if isinstance(ordinal, int) and 1 <= ordinal <= artifact_count and isinstance(status, str):
+            statuses[ordinal] = status
+    return statuses
 
 
 def _delivery_ref(
@@ -666,6 +694,16 @@ class ScheduleReadService:
         """Execution 详情：等待载荷只在 `WAITING_EXTERNAL` 时可见（其余状态是内部事实）。"""
         waiting = execution.status == TaskStatus.WAITING_EXTERNAL.value
         counts = _result_counts(execution.result_json)
+        if (
+            _task_type(execution.task_type) is TaskType.BATCH
+            and execution.status
+            in {
+                TaskStatus.COMPLETED.value,
+                TaskStatus.FAILED.value,
+                TaskStatus.CANCELLED.value,
+            }
+        ):
+            counts = await self._child_status_counts(execution) or counts
         result_artifacts, artifact_total = await self._artifacts_with_children(execution)
         facts = await self.execution_facts(execution)
         return ExecutionDetail(
@@ -743,6 +781,32 @@ class ScheduleReadService:
             total=total,
         )
 
+    async def _child_status_counts(
+        self, execution: TaskExecution
+    ) -> TaskResultCounts | None:
+        """Terminal BATCH 的计数以子任务真实状态为准，不信任父任务可能缺失的 result_json。"""
+        rows = (
+            await self._session.execute(
+                sa.select(TaskExecution.status, sa.func.count())
+                .where(
+                    TaskExecution.tenant_id == execution.tenant_id,
+                    TaskExecution.parent_id == execution.id,
+                    TaskExecution.is_deleted.is_(False),
+                )
+                .group_by(TaskExecution.status)
+            )
+        ).all()
+        values = {str(status): int(count) for status, count in rows}
+        total = sum(values.values())
+        if total == 0:
+            return None
+        return TaskResultCounts(
+            total=total,
+            succeeded=values.get(TaskStatus.COMPLETED.value, 0),
+            failed=values.get(TaskStatus.FAILED.value, 0),
+            cancelled=values.get(TaskStatus.CANCELLED.value, 0),
+        )
+
     async def _child_artifact_counts(
         self, execution: TaskExecution, child_ids: Sequence[uuid.UUID]
     ) -> dict[uuid.UUID, int]:
@@ -809,7 +873,7 @@ class ScheduleReadService:
             await self._session.execute(
                 sa.text(
                     "SELECT target_key, route_json, payload_json, status, last_error_code, "
-                    " fallback_url FROM runtime.message_delivery "
+                    " fallback_url, delivery_result FROM runtime.message_delivery "
                     "WHERE tenant_id = :tenant_id AND owner_type = 'TASK' "
                     "AND owner_id IN :task_ids AND is_deleted = false AND kind = 'TASK_RESULT' "
                     "AND message_key = 'execution:' || owner_id::text || ':' || 'final'"
@@ -818,9 +882,13 @@ class ScheduleReadService:
             )
         ).all()
         for delivered in delivered_rows:
-            status = target_status(delivered.status)
             label = _target_label(delivered.route_json)
-            for artifact_id in _payload_artifact_ids(delivered.payload_json):
+            artifact_ids = _payload_artifact_ids(delivered.payload_json)
+            part_statuses = _attachment_part_statuses(
+                delivered.delivery_result, len(artifact_ids)
+            )
+            for index, artifact_id in enumerate(artifact_ids, start=1):
+                status = part_statuses.get(index) or target_status(delivered.status)
                 facts[(artifact_id, delivered.target_key)] = _delivery_ref(
                     target_key=delivered.target_key,
                     target_label=label,

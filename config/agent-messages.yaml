@@ -420,6 +420,12 @@ messages:
   failure.RUN_ABANDONED.next:
     zh-CN: "可在当前对话继续；如涉及写入，请先核对是否已生效。"
     en-US: "Continue in this chat. Check whether any changes took effect before retrying."
+  failure.RUN_SHUTDOWN.title:
+    zh-CN: "执行服务重启，本轮已中断。"
+    en-US: "The execution service restarted, so this run was interrupted."
+  failure.RUN_SHUTDOWN.next:
+    zh-CN: "这是平台重启导致的中断，不需要修改参数；请在当前对话重试。"
+    en-US: "This interruption was caused by a platform restart; retry in this chat without changing the request."
   failure.RUN_NO_PROGRESS.title:
     zh-CN: "执行失败且无法继续，已停止。"
     en-US: "The run failed and could not continue, so it stopped."

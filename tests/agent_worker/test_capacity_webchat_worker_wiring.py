@@ -52,11 +52,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 from muad_agent_worker.application.delivery_routes import upsert_delivery_route
-from muad_agent_worker.delivery.records import (
-    DeliveryKind,
-    DeliveryState,
-    execution_delivery_key,
-)
+from muad_agent_worker.delivery.records import DeliveryKind, DeliveryState
 from muad_agent_worker.infrastructure import db as worker_db
 from muad_agent_worker.infrastructure.db import get_session_factory
 from muad_agent_worker.infrastructure.http_clients import (
@@ -71,6 +67,7 @@ from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_common import SharedSettings
 from muad_contracts import DeliveryRouteInput
 from muad_contracts.platform_settings import default_platform_settings, parse_platform_settings
+from muad_message_delivery import execution_final_key
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -365,7 +362,7 @@ async def _attach_wecom_route(factory: async_sessionmaker[AsyncSession], task: T
                 execution_id=task.id,
                 delivery_route_id=route_id,
                 delivery_kind=str(DeliveryKind.PUSH),
-                delivery_key=execution_delivery_key(task.id),
+                delivery_key=execution_final_key(task.id),
                 status=str(DeliveryState.PENDING),
                 attempt_count=0,
             )

@@ -577,7 +577,7 @@ class WebchatHistoryService:
         """
         publications: dict[uuid.UUID, list[WebchatHistoryMessage]] = {}
         entries: list[tuple[int, WebchatHistoryMessage]] = []
-        answers: set[int] = set()
+        answer_index: dict[uuid.UUID, int] = {}
         for row in reversed(rows):
             if row.event_type == PUBLISH_EVENT_TYPE:
                 published = _publication_message(row, artifacts)
@@ -586,23 +586,25 @@ class WebchatHistoryService:
             item = _visible_message(row, artifacts)
             if item is not None:
                 if row.event_type == "ASSISTANT_MESSAGE":
-                    answers.add(len(entries))
+                    # 只合入同页**最后一条**后续助手答复；更早的回复保持原样。
+                    answer_index[item.run_id] = len(entries)
                 entries.append((item.seq, item))
         merged: set[uuid.UUID] = set()
-        for index, (seq, item) in enumerate(entries):
-            if index not in answers or item.run_id not in publications:
-                continue
-            attachments = [
-                attachment
-                for message in publications[item.run_id]
-                for attachment in message.attachments
-            ]
-            entries[index] = (seq, item.model_copy(update={"attachments": attachments}))
-            merged.add(item.run_id)
         for run_id, messages in publications.items():
-            if run_id in merged:
+            index = answer_index.get(run_id)
+            if index is None:
+                entries.extend((message.seq, message) for message in messages)
                 continue
-            entries.extend((message.seq, message) for message in messages)
+            seq, item = entries[index]
+            ordered = {attachment.artifact_id: attachment for attachment in item.attachments}
+            for message in messages:
+                for attachment in message.attachments:
+                    ordered.setdefault(attachment.artifact_id, attachment)
+            entries[index] = (
+                seq,
+                item.model_copy(update={"attachments": list(ordered.values())}),
+            )
+            merged.add(run_id)
         entries.sort(key=lambda pair: pair[0])
         return [item for _, item in entries]
 

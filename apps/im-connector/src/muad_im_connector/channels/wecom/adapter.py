@@ -30,6 +30,7 @@ from muad_im_gateway.channels.base import (
     ARTIFACT_DEGRADED,
     ARTIFACT_DELIVERED,
     ARTIFACT_DELIVERY_FAILED,
+    ARTIFACT_TOO_SMALL,
     ATTACHMENT_DECRYPT_FAILED,
     ATTACHMENT_FETCH_FAILED,
     ATTACHMENT_FETCH_TIMEOUT,
@@ -50,6 +51,7 @@ from .media import (
     UPLOAD_CHUNK_CMD,
     UPLOAD_FINISH_CMD,
     UPLOAD_INIT_CMD,
+    WECOM_MIN_UPLOAD_BYTES,
     build_media_ssl_context,
     chunk_upload,
     uploadable_media_type,
@@ -68,6 +70,7 @@ from .sdk_port import (
     WeComMediaRef,
     WeComMediaTimeoutError,
     WeComMediaTooLargeError,
+    WeComMediaTooSmallError,
     WeComMediaUploadTooLargeError,
     WeComSdkConnectionError,
     WeComSdkError,
@@ -362,6 +365,12 @@ def _as_str(source: Mapping[str, object], key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _upload_too_small(exc: BaseException) -> bool:
+    """SDK 把 40058 包成普通 RuntimeError；只按企微原文识别，不猜其它失败。"""
+    text = str(exc).lower()
+    return "40058" in text and "total_size" in text and "too small" in text
+
+
 def _media_ref(payload: Mapping[str, object]) -> WeComMediaRef | None:
     """企微的取件凭据在**同一个对象**里：`{url, aeskey?}`（设计 §3.2.2）。缺 `url` 则不可取件。"""
     url = _as_str(payload, "url")
@@ -527,31 +536,38 @@ class _AibotClientPort:
         `chunk_index` **0-based**（TASK-001 真机判定）。`upload_id` 与 `media_id` 都是不透明串，
         只在本方法内流转，不进日志。**`media_id` 有效 3 天** ⇒ 跨 3 天的重试要重新上传。
         """
+        if len(data) < WECOM_MIN_UPLOAD_BYTES:
+            raise WeComMediaTooSmallError(len(data), WECOM_MIN_UPLOAD_BYTES)
         chunks = chunk_upload(data)
-        upload_id = await self._upload_command(
-            UPLOAD_INIT_CMD,
-            {
-                "type": media_type,
-                "filename": filename,
-                "total_size": len(data),
-                "total_chunks": len(chunks),
-                "md5": hashlib.md5(data).hexdigest(),
-            },
-            result_key="upload_id",
-        )
-        for index, chunk in enumerate(chunks):
-            await self._upload_command(
-                UPLOAD_CHUNK_CMD,
+        try:
+            upload_id = await self._upload_command(
+                UPLOAD_INIT_CMD,
                 {
-                    "upload_id": upload_id,
-                    "chunk_index": index,
-                    "base64_data": base64.b64encode(chunk).decode("ascii"),
+                    "type": media_type,
+                    "filename": filename,
+                    "total_size": len(data),
+                    "total_chunks": len(chunks),
+                    "md5": hashlib.md5(data).hexdigest(),
                 },
-                result_key=None,
+                result_key="upload_id",
             )
-        return await self._upload_command(
-            UPLOAD_FINISH_CMD, {"upload_id": upload_id}, result_key="media_id"
-        )
+            for index, chunk in enumerate(chunks):
+                await self._upload_command(
+                    UPLOAD_CHUNK_CMD,
+                    {
+                        "upload_id": upload_id,
+                        "chunk_index": index,
+                        "base64_data": base64.b64encode(chunk).decode("ascii"),
+                    },
+                    result_key=None,
+                )
+            return await self._upload_command(
+                UPLOAD_FINISH_CMD, {"upload_id": upload_id}, result_key="media_id"
+            )
+        except RuntimeError as exc:
+            if _upload_too_small(exc):
+                raise WeComMediaTooSmallError(len(data), WECOM_MIN_UPLOAD_BYTES) from exc
+            raise
 
     async def _upload_command(
         self, cmd: str, body: dict[str, object], *, result_key: str | None
@@ -1044,6 +1060,14 @@ class WeComAdapter:
             media_id = await client.upload_media(
                 data, media_type=media_type, filename=artifact.filename or f"artifact.{media_type}"
             )
+        except WeComMediaTooSmallError as exc:
+            logger.warning(
+                "wecom_artifact_too_small bot_id=%s size=%s minimum=%s",
+                route.bot_id,
+                exc.size,
+                exc.minimum,
+            )
+            raise ArtifactDeliveryError(ARTIFACT_TOO_SMALL) from exc
         except WeComMediaUploadTooLargeError:
             if file_only:
                 notice = "单个附件过大，请重新分包。"

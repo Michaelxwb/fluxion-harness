@@ -278,10 +278,20 @@ export function withoutPersistedReply(
 ): StreamingReplyProps | null {
   if (reply === null || reply.text === '' || reply.replySeq === null) return reply;
   const { replySeq, runId, text } = reply;
-  return history.some(
+  const stored = history.find(
     (message) => message.run_id === runId && message.role === 'ASSISTANT' &&
       message.seq >= replySeq && message.text === text
-  ) ? { ...reply, text: '' } : reply;
+  );
+  if (stored === undefined) return reply;
+  const persisted = new Set((stored.attachments ?? []).map(attachmentVersionKey));
+  return {
+    ...reply,
+    text: '',
+    // 正文与附件独立判重：历史没带的版本继续留在流式卡片上。
+    attachments: reply.attachments.filter(
+      (attachment) => !persisted.has(attachmentVersionKey(attachment))
+    )
+  };
 }
 
 /** 可见 Run 目标：只由所选会话的权威详情派生（无会话/无活跃 Run/终态都不订阅）。 */
@@ -368,22 +378,43 @@ export function mergeMessages(
   completed: readonly WebchatHistoryMessage[]
 ): WebchatHistoryMessage[] {
   if (completed.length === 0) return history as WebchatHistoryMessage[];
-  const seen = new Set(history.map((item) => `${item.run_id}:${item.seq}`));
+  const indexByKey = new Map(
+    history.map((item, index) => [`${item.run_id}:${item.seq}`, index])
+  );
+  const mergedHistory = [...history];
   const extra: WebchatHistoryMessage[] = [];
   for (const item of completed) {
     const key = `${item.run_id}:${item.seq}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    extra.push(item);
+    const index = indexByKey.get(key);
+    if (index === undefined) {
+      indexByKey.set(key, mergedHistory.length + extra.length);
+      extra.push(item);
+      continue;
+    }
+    // 历史是服务端权威；流式完成消息只补历史尚未携带的附件版本，不覆盖已持久正文。
+    const stored = mergedHistory[index];
+    const byVersion = new Map<string, WebchatAttachment>();
+    for (const attachment of stored.attachments ?? []) {
+      byVersion.set(attachmentVersionKey(attachment), attachment);
+    }
+    for (const attachment of item.attachments ?? []) {
+      const version = attachmentVersionKey(attachment);
+      if (!byVersion.has(version)) byVersion.set(version, attachment);
+    }
+    mergedHistory[index] = {
+      ...stored,
+      text: stored.text === '' ? item.text : stored.text,
+      attachments: [...byVersion.values()]
+    };
   }
-  if (extra.length === 0) return history as WebchatHistoryMessage[];
+  if (extra.length === 0) return mergedHistory;
   const merged: WebchatHistoryMessage[] = [];
   let left = 0;
   let right = 0;
-  while (left < history.length && right < extra.length) {
-    merged.push(history[left].seq <= extra[right].seq ? history[left++] : extra[right++]);
+  while (left < mergedHistory.length && right < extra.length) {
+    merged.push(mergedHistory[left].seq <= extra[right].seq ? mergedHistory[left++] : extra[right++]);
   }
-  while (left < history.length) merged.push(history[left++]);
+  while (left < mergedHistory.length) merged.push(mergedHistory[left++]);
   while (right < extra.length) merged.push(extra[right++]);
   return merged;
 }

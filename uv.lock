@@ -23,6 +23,7 @@ members = [
     "muad-im-core",
     "muad-im-gateway",
     "muad-logging",
+    "muad-message-delivery",
     "muad-platform-sdk",
     "muad-skill-sdk",
 ]
@@ -661,6 +662,7 @@ dev = [
     { name = "muad-im-core" },
     { name = "muad-im-gateway" },
     { name = "muad-logging" },
+    { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "muad-skill-sdk" },
     { name = "mypy" },
@@ -694,6 +696,7 @@ requires-dist = [
     { name = "muad-im-core", marker = "extra == 'dev'", editable = "packages/im-core" },
     { name = "muad-im-gateway", marker = "extra == 'dev'", editable = "apps/im-gateway" },
     { name = "muad-logging", marker = "extra == 'dev'", editable = "packages/logging-kit" },
+    { name = "muad-message-delivery", marker = "extra == 'dev'", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", marker = "extra == 'dev'", editable = "packages/platform-sdk" },
     { name = "muad-skill-sdk", marker = "extra == 'dev'", editable = "packages/skill-sdk" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.14,<2" },
@@ -1330,6 +1333,7 @@ dependencies = [
     { name = "muad-common" },
     { name = "muad-contracts" },
     { name = "muad-logging" },
+    { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "muad-skill-sdk" },
     { name = "openpyxl" },
@@ -1352,6 +1356,7 @@ requires-dist = [
     { name = "muad-common", editable = "packages/common" },
     { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "muad-skill-sdk", editable = "packages/skill-sdk" },
     { name = "openpyxl", specifier = ">=3.1,<4" },
@@ -1396,6 +1401,7 @@ dependencies = [
     { name = "muad-common" },
     { name = "muad-contracts" },
     { name = "muad-logging" },
+    { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "types-croniter" },
@@ -1415,6 +1421,7 @@ requires-dist = [
     { name = "muad-common", editable = "packages/common" },
     { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "types-croniter", specifier = ">=2" },
@@ -1455,6 +1462,7 @@ version = "0.1.0"
 source = { editable = "packages/common" }
 dependencies = [
     { name = "muad-logging" },
+    { name = "muad-message-delivery" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "redis" },
@@ -1463,6 +1471,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "pydantic-settings", specifier = ">=2.5" },
     { name = "redis", specifier = ">=5,<7" },
@@ -1485,6 +1494,7 @@ dependencies = [
     { name = "muad-common" },
     { name = "muad-contracts" },
     { name = "muad-logging" },
+    { name = "muad-message-delivery" },
     { name = "muad-skill-sdk" },
     { name = "python-multipart" },
     { name = "redis" },
@@ -1506,6 +1516,7 @@ requires-dist = [
     { name = "muad-common", editable = "packages/common" },
     { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-skill-sdk", editable = "packages/skill-sdk" },
     { name = "python-multipart", specifier = ">=0.0.9,<1" },
     { name = "redis", specifier = ">=5,<7" },
@@ -1542,6 +1553,7 @@ dependencies = [
     { name = "muad-im-core" },
     { name = "muad-im-gateway" },
     { name = "muad-logging" },
+    { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "redis" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1559,6 +1571,7 @@ requires-dist = [
     { name = "muad-im-core", editable = "packages/im-core" },
     { name = "muad-im-gateway", editable = "apps/im-gateway" },
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "redis", specifier = ">=5,<7" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
@@ -1598,6 +1611,7 @@ dependencies = [
     { name = "muad-common" },
     { name = "muad-contracts" },
     { name = "muad-logging" },
+    { name = "muad-message-delivery" },
     { name = "muad-platform-sdk" },
     { name = "redis" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1612,6 +1626,7 @@ requires-dist = [
     { name = "muad-common", editable = "packages/common" },
     { name = "muad-contracts", editable = "packages/contracts" },
     { name = "muad-logging", editable = "packages/logging-kit" },
+    { name = "muad-message-delivery", editable = "packages/message-delivery" },
     { name = "muad-platform-sdk", editable = "packages/platform-sdk" },
     { name = "redis", specifier = ">=5,<7" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
@@ -1621,6 +1636,17 @@ requires-dist = [
 name = "muad-logging"
 version = "0.1.0"
 source = { editable = "packages/logging-kit" }
+
+[[package]]
+name = "muad-message-delivery"
+version = "0.1.0"
+source = { editable = "packages/message-delivery" }
+dependencies = [
+    { name = "muad-contracts" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "muad-contracts", editable = "packages/contracts" }]
 
 [[package]]
 name = "muad-platform-sdk"

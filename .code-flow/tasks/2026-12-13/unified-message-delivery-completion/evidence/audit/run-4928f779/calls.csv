@@ -1,0 +1,9 @@
+call_type,audit_id,occurred_at,provider,model,tool_name,tool_call_id,target,status,result_status,business_status,failure_layer,exit_code,output_truncated,evidence_preview,retryable,retry_disposition,agent_disposition,diagnostic,error_code,error_message,latency_ms
+model_calls,bbd44e16-3cfd-423d-b778-c72f90edf63e,2026-12-14 02:40:50+00:00,openai-compatible,deepseek-flash,,,,OK,,,,,,,,,,,,,1008
+model_calls,22faa207-3cdd-4fbb-b2a3-41342467c4b7,2026-12-14 02:40:51+00:00,openai-compatible,deepseek-flash,,,,OK,,,,,,,,,,,,,1520
+model_calls,53eeb160-ac5a-4555-9573-8f1bb2892370,2026-12-14 02:41:46+00:00,openai-compatible,deepseek-flash,,,,OK,,,,,,,,,,,,,1517
+model_calls,cdbcc14f-703b-493e-8eee-59868f9a8ad0,2026-12-14 03:06:24+00:00,openai-compatible,deepseek-flash,,,,OK,,,,,,,,,,,,,4312
+tool_calls,545f8b00-5949-4788-913b-105ed5c2111b,2026-12-14 02:40:50+00:00,,,load_skill,call_00_KuIoUzO2H4bUiE5XURWE9594,,OK,,NOT_APPLICABLE,NONE,,False,,,,,,,,3
+tool_calls,757617ec-738a-4f51-a70f-a996860e05d8,2026-12-14 02:40:52+00:00,,,ask_user,call_00_cWSJgESFXA2DZdMFVwGe4535,,OK,,NOT_APPLICABLE,NONE,,False,,,,,,,,0
+tool_calls,2f5eb990-5c88-4447-9fc4-f16f0b57d1e3,2026-12-14 02:41:46+00:00,,,ask_user,call_00_ZrEqVon8glz6bz6iuztf5157,,OK,,NOT_APPLICABLE,NONE,,False,,,,,,,,0
+tool_calls,5d1f009d-f0fe-4ddc-bb08-cec661b40232,2026-12-14 03:06:24+00:00,,,ask_user,call_00_nzZLkNJoIrYCudK6gwhf4834,,OK,,NOT_APPLICABLE,NONE,,False,,,,,,,,0

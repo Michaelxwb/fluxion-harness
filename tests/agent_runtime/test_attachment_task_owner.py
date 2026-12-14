@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,13 +13,15 @@ from muad_agent_core.tools import ToolCall, ToolRegistry
 from muad_agent_runtime.application.attachments.tools import (
     ATTACHMENT_NOT_FOUND,
     ATTACHMENT_SCOPE_INVALID,
+    DELIVER_ARTIFACT_TOOL,
     LIST_ATTACHMENTS_TOOL,
     READ_ATTACHMENT_TOOL,
     AttachmentToolError,
     AttachmentToolSet,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.models.runtime import Artifact
+from muad_agent_runtime.infrastructure.models.runtime import Artifact, MessageDelivery
+from muad_contracts import DeliveryResponse, DeliveryRouteInput, delivery_target_key
 
 from .conftest import TenantContext
 
@@ -35,19 +38,22 @@ def artifact_root(tmp_path: Path) -> Path:
 async def _seed_execution(
     tenant: TenantContext, *, agent_id: uuid.UUID | None = None,
     actor_user_id: uuid.UUID | None = None, deleted: bool = False,
+    parent_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     execution_id = uuid.uuid4()
     async with get_session_factory()() as session:
         await session.execute(
             sa.text(
                 "INSERT INTO task.task_execution"
-                " (id, tenant_id, agent_id, actor_user_id, trigger_type, status, input_json,"
-                "  execution_snapshot_json, snapshot_hash, idempotency_key, is_deleted)"
-                " VALUES (:id, :tenant_id, :agent_id, :actor_user_id, 'SCHEDULED', 'COMPLETED',"
-                "  '{}'::jsonb, '{}'::jsonb, :snapshot_hash, :idempotency_key, :is_deleted)"
+                " (id, parent_id, tenant_id, agent_id, actor_user_id, trigger_type, status,"
+                "  input_json, execution_snapshot_json, snapshot_hash, idempotency_key, is_deleted)"
+                " VALUES (:id, :parent_id, :tenant_id, :agent_id, :actor_user_id, 'SCHEDULED',"
+                "  'COMPLETED', '{}'::jsonb, '{}'::jsonb, :snapshot_hash, :idempotency_key,"
+                "  :is_deleted)"
             ),
             {
                 "id": execution_id,
+                "parent_id": parent_id,
                 "tenant_id": tenant.tenant_id,
                 "agent_id": agent_id or tenant.agent_id,
                 "actor_user_id": actor_user_id or tenant.platform_user_id,
@@ -168,6 +174,99 @@ async def test_task_scope_lists_only_the_requested_execution(
     assert "wanted.xlsx" in listed
     assert str(other_id) not in listed
     assert "other.txt" not in listed
+
+
+async def test_task_scope_includes_direct_child_outputs(
+    tenant: TenantContext, artifact_root: Path
+) -> None:
+    """BATCH 父任务点名时，直接子任务的产物也在范围内。"""
+    parent = await _seed_execution(tenant)
+    child = await _seed_execution(tenant, parent_id=parent)
+    child_id = await _seed_task_artifact(
+        tenant, artifact_root, child, filename="report-华东.csv"
+    )
+    tool_set = _tool_set(tenant, artifact_root)
+
+    listed = await _call(
+        tool_set,
+        LIST_ATTACHMENTS_TOOL,
+        {"scope": "task", "task_id": str(parent), "direction": "outbound"},
+    )
+
+    assert str(child_id) in listed
+    assert "report-华东.csv" in listed
+
+
+class _DeliveryClient:
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    async def deliver(self, request: Any, *, trace_id: str = "") -> DeliveryResponse:
+        self.requests.append(request)
+        return DeliveryResponse(
+            accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED"
+        )
+
+
+async def test_task_output_already_delivered_is_not_sent_again(
+    tenant: TenantContext, artifact_root: Path
+) -> None:
+    """任务投递链已交付的产物，模型再调 deliver_artifact 时默认不重复发送。"""
+    execution_id = await _seed_execution(tenant)
+    artifact_id = await _seed_task_artifact(
+        tenant, artifact_root, execution_id, filename="report-华东.csv"
+    )
+    route = DeliveryRouteInput(
+        channel="WECOM", bot_id="bot-1", external_user_id="ext-1"
+    )
+    async with get_session_factory()() as session:
+        session.add(
+            MessageDelivery(
+                tenant_id=tenant.tenant_id,
+                owner_type="TASK",
+                owner_id=execution_id,
+                message_key=f"execution:{execution_id}:final",
+                kind="TASK_RESULT",
+                target_key=delivery_target_key(route),
+                route_json=route.model_dump(mode="json"),
+                payload_json={
+                    "text": "done",
+                    "attachments": [{"artifact_id": str(artifact_id)}],
+                },
+                status="DELIVERED",
+                attempt_count=1,
+                delivered_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+
+    client = _DeliveryClient()
+    tool_set = AttachmentToolSet(
+        session_factory=get_session_factory,
+        artifact_root=artifact_root,
+        tenant_id=tenant.tenant_id,
+        run_id=uuid.uuid4(),
+        conversation_id=uuid.uuid4(),
+        user_id=tenant.platform_user_id,
+        agent_id=tenant.agent_id,
+        has_delivery_route=True,
+        delivery_route=route,
+        delivery_client=client,
+    )
+
+    result = await _call(
+        tool_set, DELIVER_ARTIFACT_TOOL, {"artifact_id": str(artifact_id)}
+    )
+
+    assert "未重复发送" in result
+    assert client.requests == []
+
+    await _call(
+        tool_set,
+        DELIVER_ARTIFACT_TOOL,
+        {"artifact_id": str(artifact_id), "force": True},
+    )
+    assert len(client.requests) == 1
 
 
 async def test_task_scope_requires_a_valid_task_id(

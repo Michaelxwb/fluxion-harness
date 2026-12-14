@@ -466,6 +466,25 @@ async def test_b123_runtime_task_client_does_not_touch_task_schema() -> None:
     assert "infrastructure.models" not in source
 
 
+@pytest.mark.parametrize(
+    ("locale", "expected"),
+    [("zh-CN", "批量任务"), ("en-US", "Batch task")],
+)
+def test_task_summary_localizes_task_type_instead_of_raw_enum(
+    locale: str, expected: str
+) -> None:
+    from muad_agent_runtime.application.task_tools import _task_summary
+    from muad_api.activity_messages import activity_messages
+
+    summary = _task_summary(
+        {"task_id": "task-1", "status": "COMPLETED", "task_type": "BATCH"},
+        activity_messages(locale),
+    )
+
+    assert summary["task_type_label"] == expected
+    assert "task_type" not in summary
+
+
 def test_b125_get_task_contract_relays_result_verbatim() -> None:
     """转发任务结果默认全文：这条提示是模型行为契约，不能被后续改描述时悄悄删掉。"""
     registry = ToolRegistry()

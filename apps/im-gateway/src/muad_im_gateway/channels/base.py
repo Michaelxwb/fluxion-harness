@@ -158,6 +158,8 @@ ARTIFACT_DELIVERED: DeliveryAuditOutcome = "DELIVERED"
 ARTIFACT_DEGRADED: DeliveryAuditOutcome = "DEGRADED"
 #: 交付失败的原因码（渠道中立）。与消息目录里同名码一致——**一处定义**。
 ARTIFACT_DELIVERY_FAILED = "ARTIFACT_DELIVERY_FAILED"
+#: 文件低于渠道可接收的最小字节数；用户需要补充内容或换文件。
+ARTIFACT_TOO_SMALL = "ARTIFACT_TOO_SMALL"
 
 
 class ArtifactDeliveryError(Exception):

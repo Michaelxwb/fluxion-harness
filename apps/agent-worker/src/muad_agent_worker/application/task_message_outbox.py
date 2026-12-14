@@ -1,12 +1,13 @@
-"""Task 成功终态的消息发件箱（design §4.6）：冻结“正文 + 附件 + push 路由”。
+"""Task 消息发件箱（design §3.2/§4.6）：冻结“目标 + 正文/产物引用 + 稳定身份”。
 
-只在**同一终态事务**里调用。三条纪律：
+只在**终态事务或问题创建事务**里调用。纪律：
 
-1. 只有成功终态、有 Schedule 冻结的 PUSH 路由、且本执行（含直接子任务）确有 `OUTPUT`
-   附件时才写行——没有附件时留给既有文本投递，避免同一条结果被推两次；
-2. `payload_json` 冻结有界快照（正文摘要 + 附件引用）；后续重试/接管只读它；
+1. 外部目标只来自创建时冻结的路由（立即）或所属修订的显式 PUSH（定时），不重新发现收件人；
+2. `payload_json` 冻结有界快照；需要本地化文案的终态先写 `PREPARING`，由同一消费者按
+   首次准备的租户语言生成后转 `PENDING`；
 3. 附件按 `logical_file_id` 取最新版本，按 `artifact_id + checksum` 引用，任务中心与
-   push 读同一份事实。
+   push 读同一份事实；
+4. 构造失败仍保留可恢复的准备事实；连目标都无法确定时记录失败，不猜替代会话。
 
 Worker 消费者在 `delivery/message_outbox.py`；本模块只写，不发送。
 """
@@ -16,7 +17,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import sqlalchemy as sa
 from muad_contracts import (
@@ -25,18 +26,21 @@ from muad_contracts import (
     DeliveryIntent,
     DeliveryRouteInput,
     MessageDeliveryPayloadInput,
+    TerminalStatus,
     delivery_target_key,
 )
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_logging import get_logger
+from muad_message_delivery import execution_final_key, human_question_key
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.task import (
     DeliveryRoute,
-    TaskDelivery,
     TaskExecution,
+    TaskHumanInteraction,
     TaskMessageOutbox,
+    TaskSchedule,
     TaskScheduleRevision,
 )
 from .task_outputs import load_task_outputs
@@ -44,205 +48,196 @@ from .task_outputs import load_task_outputs
 logger = get_logger(__name__)
 
 MESSAGE_KIND_TASK_RESULT = "TASK_RESULT"
+MESSAGE_KIND_HUMAN_QUESTION = "HUMAN_QUESTION"
+OUTBOX_PREPARING = "PREPARING"
 OUTBOX_PENDING = "PENDING"
-DELIVERY_KIND_PUSH = "PUSH"
-DELIVERY_STATUS_PENDING = "PENDING"
-DELIVERY_STATUS_CANCELLED = "CANCELLED"
 DELIVERY_INTENT_PUSH = str(DeliveryIntent.PUSH)
 MAX_OUTBOX_TEXT_CHARS = 1500
 MAX_OUTBOX_ATTACHMENTS = MAX_MESSAGE_DELIVERY_ATTACHMENTS
 SUMMARY_KEYS = ("summary", "text", "message", "answer")
 KNOWN_KINDS = ("IMAGE", "DOCUMENT", "OTHER")
+NO_CHANGE_STATUS = "no_change"
+CODE_PREPARE_SOURCE_MISSING = "MESSAGE_OUTBOX_SOURCE_MISSING"
+CODE_PREPARE_ROUTE_INVALID = "MESSAGE_OUTBOX_ROUTE_INVALID"
+CODE_PREPARE_ROUTE_CONFLICT = "MESSAGE_OUTBOX_ROUTE_CONFLICT"
+CODE_PREPARE_EMPTY = "MESSAGE_OUTBOX_EMPTY"
+CODE_PREPARE_NOT_TERMINAL = "MESSAGE_OUTBOX_NOT_TERMINAL"
+CODE_PREPARE_QUESTION_CLOSED = "MESSAGE_OUTBOX_QUESTION_CLOSED"
+
+
+class OutboxPrepareError(Exception):
+    """准备失败：`retryable=False` 时 outbox 直接 FAILED，不无限重试。"""
+
+    def __init__(self, code: str, *, retryable: bool) -> None:
+        super().__init__(code)
+        self.code = code
+        self.retryable = retryable
+
 
 async def enqueue_task_message_outbox(
     session: AsyncSession,
     task: TaskExecution,
     moment: datetime,
     *,
+    status: TerminalStatus | None = None,
     result: Mapping[str, Any] | None = None,
 ) -> bool:
-    """成功终态写一条消息；返回**该任务是否已有** outbox（供调用方跳过文本投递）。
-
-    失败/取消由调用方决定不进入本函数；本函数只处理成功终态的事实。
-    """
+    """按目标写终态消息；返回该任务是否已有 outbox（供调用方跳过旧文本投递）。"""
     if task.parent_id is not None:
-        # JOIN/BATCH 子任务不直接向用户投递；父任务终态聚合子产物。
         return False
+    terminal = status or TerminalStatus(task.status)
     pushes = await _push_routes(session, task)
     if not pushes:
         return False
-    attachments = await _output_attachments(session, task)
-    if not attachments:
+    try:
+        prepared = await _terminal_payload(session, task, terminal, result)
+    except Exception:  # noqa: BLE001 - 构造失败保留可恢复准备事实
+        logger.warning(
+            "task_outbox_prepare_deferred",
+            extra={"task_id": str(task.id)},
+            exc_info=True,
+        )
+        prepared = ({}, OUTBOX_PREPARING)
+    if prepared is None:
         return False
-    payload = MessageDeliveryPayloadInput(
-        text=_result_text(task, result),
-        attachments=attachments,
-    )
-    message_key = f"execution:{task.id}:final"
+    payload, row_status = prepared
     written = False
     for push in pushes:
-        values = {
-            "tenant_id": task.tenant_id,
-            "task_id": task.id,
-            "message_key": message_key,
-            "kind": MESSAGE_KIND_TASK_RESULT,
-            "target_key": push.target_key,
-            "route_json": push.route.model_dump(mode="json"),
-            "payload_json": payload.model_dump(mode="json"),
-            "status": OUTBOX_PENDING,
-            "attempts": 0,
-            "next_attempt_at": moment,
-        }
-        inserted = (
-            await session.execute(
-                pg_insert(TaskMessageOutbox)
-                .values(id=uuid.uuid4(), **values)
-                .on_conflict_do_nothing(
-                    index_elements=[
-                        TaskMessageOutbox.tenant_id,
-                        TaskMessageOutbox.task_id,
-                        TaskMessageOutbox.message_key,
-                        TaskMessageOutbox.target_key,
-                    ]
-                )
-                .returning(TaskMessageOutbox.id)
-            )
-        ).scalar_one_or_none()
-        if inserted is None:
-            existing_id = await session.scalar(
-                sa.select(TaskMessageOutbox.id).where(
-                    TaskMessageOutbox.tenant_id == task.tenant_id,
-                    TaskMessageOutbox.task_id == task.id,
-                    TaskMessageOutbox.message_key == message_key,
-                    TaskMessageOutbox.target_key == push.target_key,
-                )
-            )
-            if existing_id is None:
-                continue
-        written = True
-    if not written:
+        written = await _insert_outbox(
+            session,
+            tenant_id=task.tenant_id,
+            task_id=task.id,
+            message_key=execution_final_key(task.id),
+            kind=MESSAGE_KIND_TASK_RESULT,
+            push=push,
+            payload=payload,
+            status=row_status,
+            moment=moment,
+        ) or written
+    return written
+
+
+async def enqueue_human_question_outbox(
+    session: AsyncSession,
+    task: TaskExecution,
+    interaction: TaskHumanInteraction,
+    moment: datetime,
+) -> bool:
+    """问题创建事务内登记 `human:{interaction_id}`；没有外部目标时不写。"""
+    push = await _question_push(session, task)
+    if push is None:
         return False
-    # 立即任务在创建时就建了 `task_delivery` 行；outbox 接手后同事务作废它，避免双发。
+    return await _insert_outbox(
+        session,
+        tenant_id=task.tenant_id,
+        task_id=task.id,
+        message_key=human_question_key(interaction.id),
+        kind=MESSAGE_KIND_HUMAN_QUESTION,
+        push=push,
+        payload={},
+        status=OUTBOX_PREPARING,
+        moment=moment,
+    )
+
+
+async def _insert_outbox(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    task_id: uuid.UUID,
+    message_key: str,
+    kind: str,
+    push: _PushRoute,
+    payload: dict[str, Any],
+    status: str,
+    moment: datetime,
+) -> bool:
+    values = {
+        "tenant_id": tenant_id,
+        "task_id": task_id,
+        "message_key": message_key,
+        "kind": kind,
+        "target_key": push.target_key,
+        "route_json": push.route.model_dump(mode="json"),
+        "payload_json": payload,
+        "status": status,
+        "attempts": 0,
+        "next_attempt_at": moment,
+    }
     await session.execute(
-        sa.update(TaskDelivery)
-        .where(
-            TaskDelivery.tenant_id == task.tenant_id,
-            TaskDelivery.execution_id == task.id,
-            TaskDelivery.delivery_kind == DELIVERY_KIND_PUSH,
-            TaskDelivery.status == DELIVERY_STATUS_PENDING,
-            TaskDelivery.is_deleted.is_(False),
+        pg_insert(TaskMessageOutbox)
+        .values(id=uuid.uuid4(), **values)
+        .on_conflict_do_nothing(
+            index_elements=[
+                TaskMessageOutbox.tenant_id,
+                TaskMessageOutbox.task_id,
+                TaskMessageOutbox.message_key,
+                TaskMessageOutbox.target_key,
+            ]
         )
-        .values(status=DELIVERY_STATUS_CANCELLED, update_time=moment)
     )
     return True
 
 
+async def _terminal_payload(
+    session: AsyncSession,
+    task: TaskExecution,
+    status: TerminalStatus,
+    result: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], str] | None:
+    """成功且有内容即冻结；需要本地化文案的终态留给准备阶段。`None` 表示明确静默。"""
+    if status is TerminalStatus.FAILED or status is TerminalStatus.CANCELLED:
+        return {}, OUTBOX_PREPARING
+    attachments = await _output_attachments(session, task)
+    no_change = _result_status(result) == NO_CHANGE_STATUS
+    text = "" if no_change else _result_text(task, result)
+    if not attachments and not text:
+        return None if no_change else ({}, OUTBOX_PREPARING)
+    needs_summary = not no_change and _needs_completion_text(result)
+    row_status = OUTBOX_PREPARING if needs_summary and not text else OUTBOX_PENDING
+    single = _single_type(attachments) if not text else None
+    payload = MessageDeliveryPayloadInput(
+        text=text,
+        attachments=attachments,
+        single_type=single,
+    )
+    return payload.model_dump(mode="json"), row_status
+
+
+def _needs_completion_text(result: Mapping[str, Any] | None) -> bool:
+    """Batch/汇总结果即使带文件也要有文字结论；纯文件样本保持只发文件。"""
+    if not isinstance(result, Mapping):
+        return False
+    return any(key in result for key in ("total", "succeeded", "failed", "cancelled"))
+
+
+def _single_type(attachments: list[AttachmentRef]) -> Literal["image", "artifact"] | None:
+    if len(attachments) != 1:
+        return None
+    return "image" if attachments[0].kind == "IMAGE" else "artifact"
+
+
 async def _push_routes(session: AsyncSession, task: TaskExecution) -> list[_PushRoute]:
-    """Scheduled results use the frozen route. Immediate deliveries use bound identities."""
+    """定时用修订目标；立即任务只回创建时冻结的原目标，不重新发现收件人。"""
     if task.schedule_revision_id is not None:
         route_id = await scheduled_push_route_id(session, task)
         target = await _route_row_to_push(session, task, route_id) if route_id else None
         return [target] if target is not None else []
-    delivery_route_id = await session.scalar(
-        sa.select(TaskDelivery.delivery_route_id).where(
-            TaskDelivery.tenant_id == task.tenant_id,
-            TaskDelivery.execution_id == task.id,
-            TaskDelivery.delivery_kind == DELIVERY_KIND_PUSH,
-            TaskDelivery.status == DELIVERY_STATUS_PENDING,
-            TaskDelivery.is_deleted.is_(False),
-        )
-    )
-    if delivery_route_id is None:
+    if task.immediate_route_id is None:
         return []
-    identity_routes = await _identity_push_routes(session, task)
-    if identity_routes:
-        return identity_routes
-    fallback = await _route_row_to_push(session, task, delivery_route_id)
-    return [fallback] if fallback is not None else []
+    original = await _route_row_to_push(session, task, task.immediate_route_id)
+    return [original] if original is not None else []
 
 
-_CHANNEL_IDENTITY = sa.table(
-    "channel_identity",
-    sa.column("tenant_id", sa.String()),
-    sa.column("channel", sa.String()),
-    sa.column("external_user_id", sa.String()),
-    sa.column("bot_account_id", sa.Uuid()),
-    sa.column("platform_user_id", sa.Uuid()),
-    sa.column("is_deleted", sa.Boolean()),
-    sa.column("bound_at", sa.DateTime(timezone=True)),
-    sa.column("last_active_at", sa.DateTime(timezone=True)),
-    schema="control",
-)
-_BOT_ACCOUNT = sa.table(
-    "bot_account",
-    sa.column("id", sa.Uuid()),
-    sa.column("tenant_id", sa.String()),
-    sa.column("bot_id", sa.String()),
-    sa.column("agent_id", sa.Uuid()),
-    sa.column("enabled", sa.Boolean()),
-    sa.column("is_deleted", sa.Boolean()),
-    schema="control",
-)
-
-
-async def _identity_push_routes(
+async def _question_push(
     session: AsyncSession, task: TaskExecution
-) -> list[_PushRoute]:
-    """Current valid outbound identities for this task's actor + agent, de-duplicated."""
-    rows = (
-        await session.execute(
-            sa.select(
-                _CHANNEL_IDENTITY.c.channel,
-                _BOT_ACCOUNT.c.bot_id,
-                _CHANNEL_IDENTITY.c.external_user_id,
-            )
-            .select_from(
-                _CHANNEL_IDENTITY.join(
-                    _BOT_ACCOUNT, _BOT_ACCOUNT.c.id == _CHANNEL_IDENTITY.c.bot_account_id
-                )
-            )
-            .where(
-                _CHANNEL_IDENTITY.c.tenant_id == task.tenant_id,
-                _CHANNEL_IDENTITY.c.platform_user_id == task.actor_user_id,
-                _BOT_ACCOUNT.c.agent_id == task.agent_id,
-                _CHANNEL_IDENTITY.c.is_deleted.is_(False),
-                _BOT_ACCOUNT.c.is_deleted.is_(False),
-                _BOT_ACCOUNT.c.enabled.is_(True),
-                _CHANNEL_IDENTITY.c.channel.in_(sorted(OUTBOUND_CHANNELS)),
-            )
-            .order_by(
-                sa.func.coalesce(
-                    _CHANNEL_IDENTITY.c.last_active_at, _CHANNEL_IDENTITY.c.bound_at
-                ).desc(),
-                _CHANNEL_IDENTITY.c.external_user_id,
-            )
-        )
-    ).all()
-    from .delivery_routes import upsert_delivery_route
-
-    pushes: list[_PushRoute] = []
-    seen: set[str] = set()
-    for row in rows:
-        route = DeliveryRouteInput(
-            channel=str(row.channel),
-            bot_id=str(row.bot_id),
-            external_user_id=str(row.external_user_id),
-            external_conversation_id=None,
-        )
-        key = delivery_target_key(route)
-        if key in seen:
-            continue
-        seen.add(key)
-        # Runtime 的收件人校验读 `task.delivery_route`；扇出的每个目标都要先落成
-        # owner-scoped route，否则第二个 bot 会被判为 DELIVERY_ROUTE_UNAVAILABLE。
-        route_id = await upsert_delivery_route(
-            session,
-            tenant_id=task.tenant_id,
-            platform_user_id=task.actor_user_id,
-            route=route,
-        )
-        pushes.append(_PushRoute(route=route, target_key=key, route_id=route_id))
-    return pushes
+) -> _PushRoute | None:
+    if task.schedule_revision_id is not None:
+        route_id = await scheduled_push_route_id(session, task)
+        return await _route_row_to_push(session, task, route_id) if route_id else None
+    if task.immediate_route_id is None:
+        return None
+    return await _route_row_to_push(session, task, task.immediate_route_id)
 
 
 async def scheduled_push_route_id(session: AsyncSession, task: TaskExecution) -> uuid.UUID | None:
@@ -279,6 +274,8 @@ async def _route_row_to_push(
             "task_outbox_route_invalid",
             extra={"task_id": str(task.id), "route_id": str(route_row.id)},
         )
+        return None
+    if route.channel not in OUTBOUND_CHANNELS:
         return None
     return _PushRoute(
         route=route,
@@ -325,12 +322,28 @@ async def _output_attachments(
     return attachments
 
 
-def _result_text(task: TaskExecution, fresh: Mapping[str, Any] | None = None) -> str:
-    """冻结用户可见的正文摘要；没有摘要就只发附件（不伪造渲染文案）。
+async def _failed_child_items(
+    session: AsyncSession, task: TaskExecution
+) -> tuple[str, ...]:
+    """聚合结果点名失败项；只读直接子任务，避免跨层猜测。"""
+    if task.task_type != "BATCH":
+        return ()
+    rows = await session.scalars(
+        sa.select(TaskExecution.item_key)
+        .where(
+            TaskExecution.tenant_id == task.tenant_id,
+            TaskExecution.parent_id == task.id,
+            TaskExecution.status == str(TerminalStatus.FAILED),
+            TaskExecution.is_deleted.is_(False),
+            TaskExecution.item_key.is_not(None),
+        )
+        .order_by(TaskExecution.create_time, TaskExecution.item_key)
+    )
+    return tuple(key for key in rows if key)
 
-    ``fresh`` 是同一事务里刚写入的结果。终止事务用 UPDATE 落库后，ORM 实例上的
-    ``result_json`` 可能还是旧值；只读实例会把正文丢成空串（只剩附件）。
-    """
+
+def _result_text(task: TaskExecution, fresh: Mapping[str, Any] | None = None) -> str:
+    """冻结用户可见的正文摘要；没有摘要就留给准备阶段生成本地化完成文案。"""
     result: Mapping[str, Any] = (
         fresh
         if isinstance(fresh, Mapping)
@@ -338,13 +351,20 @@ def _result_text(task: TaskExecution, fresh: Mapping[str, Any] | None = None) ->
         if isinstance(task.result_json, Mapping)
         else {}
     )
-    if result.get("result_status") == "no_change":
+    if result.get("result_status") == NO_CHANGE_STATUS:
         return ""
     for key in SUMMARY_KEYS:
         value = result.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()[:MAX_OUTBOX_TEXT_CHARS]
     return ""
+
+
+def _result_status(result: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(result, Mapping):
+        return None
+    value = result.get("result_status")
+    return value if isinstance(value, str) and value else None
 
 
 class _PushRoute:
@@ -362,8 +382,141 @@ class _PushRoute:
         self.route_id = route_id
 
 
+async def rebuild_outbox_payload(
+    session: AsyncSession, row: TaskMessageOutbox, *, locale: str = "zh-CN"
+) -> dict[str, Any]:
+    """用原任务、尝试、目标与冻结引用重建 PREPARING 行；不重新发现收件人。"""
+    task = await session.scalar(
+        sa.select(TaskExecution).where(
+            TaskExecution.id == row.task_id,
+            TaskExecution.tenant_id == row.tenant_id,
+            TaskExecution.is_deleted.is_(False),
+        )
+    )
+    if task is None:
+        raise OutboxPrepareError(CODE_PREPARE_SOURCE_MISSING, retryable=False)
+    try:
+        route = DeliveryRouteInput.model_validate(row.route_json or {})
+    except ValueError as exc:
+        raise OutboxPrepareError(CODE_PREPARE_ROUTE_INVALID, retryable=False) from exc
+    if delivery_target_key(route) != row.target_key:
+        raise OutboxPrepareError(CODE_PREPARE_ROUTE_CONFLICT, retryable=False)
+    if row.kind == MESSAGE_KIND_HUMAN_QUESTION:
+        return await _rebuild_question_payload(session, row, locale=locale)
+    if task.status == str(TerminalStatus.COMPLETED):
+        return await _rebuild_completed_payload(session, task, locale=locale)
+    if task.status in {str(TerminalStatus.FAILED), str(TerminalStatus.CANCELLED)}:
+        return await _rebuild_terminal_text(session, task, locale=locale)
+    raise OutboxPrepareError(CODE_PREPARE_NOT_TERMINAL, retryable=True)
+
+
+async def _rebuild_completed_payload(
+    session: AsyncSession, task: TaskExecution, *, locale: str
+) -> dict[str, Any]:
+    attachments = await _output_attachments(session, task)
+    text = _result_text(task)
+    if not text:
+        # 没有冻结摘要时统一走本地化完成文案（含批量计数、失败项和结构化结果兜底）。
+        failed_items = (
+            await _failed_child_items(session, task)
+            if _needs_completion_text(task.result_json)
+            else ()
+        )
+        text = await _localized_text(session, task, locale, failed_items=failed_items)
+    if not text and not attachments:
+        raise OutboxPrepareError(CODE_PREPARE_EMPTY, retryable=False)
+    single = _single_type(attachments) if not text else None
+    return MessageDeliveryPayloadInput(
+        text=text, attachments=attachments, single_type=single
+    ).model_dump(mode="json")
+
+
+async def _rebuild_terminal_text(
+    session: AsyncSession, task: TaskExecution, *, locale: str
+) -> dict[str, Any]:
+    text = await _localized_text(session, task, locale)
+    if not text:
+        raise OutboxPrepareError(CODE_PREPARE_EMPTY, retryable=False)
+    return {"text": text, "attachments": []}
+
+
+async def _rebuild_question_payload(
+    session: AsyncSession, row: TaskMessageOutbox, *, locale: str
+) -> dict[str, Any]:
+    interaction_id = row.message_key.removeprefix("human:")
+    try:
+        interaction = uuid.UUID(interaction_id)
+    except ValueError as exc:
+        raise OutboxPrepareError(CODE_PREPARE_SOURCE_MISSING, retryable=False) from exc
+    found = await session.scalar(
+        sa.select(TaskHumanInteraction.id).where(
+            TaskHumanInteraction.id == interaction,
+            TaskHumanInteraction.tenant_id == row.tenant_id,
+            TaskHumanInteraction.execution_id == row.task_id,
+            TaskHumanInteraction.status == "OPEN",
+            TaskHumanInteraction.is_deleted.is_(False),
+            TaskHumanInteraction.deadline_at > sa.func.now(),
+        )
+    )
+    if found is None:
+        raise OutboxPrepareError(CODE_PREPARE_QUESTION_CLOSED, retryable=False)
+    task = await session.get(TaskExecution, row.task_id)
+    if task is None:
+        raise OutboxPrepareError(CODE_PREPARE_SOURCE_MISSING, retryable=False)
+    from ..delivery.messages import build_human_question_message
+
+    schedule_name = await _schedule_name(session, task)
+    text = build_human_question_message(
+        title=_title(task, schedule_name, locale), locale=locale
+    ).text
+    return {"text": text, "attachments": []}
+
+
+async def _localized_text(
+    session: AsyncSession,
+    task: TaskExecution,
+    locale: str,
+    *,
+    failed_items: tuple[str, ...] = (),
+) -> str:
+    from ..delivery.messages import build_delivery_message
+
+    schedule_name = await _schedule_name(session, task)
+    return build_delivery_message(
+        task,
+        locale,
+        title=_title(task, schedule_name, locale),
+        failed_items=failed_items,
+    ).text
+
+
+def _title(task: TaskExecution, schedule_name: str | None, locale: str) -> str:
+    from ..delivery.messages import task_title
+
+    return str(task_title(task, schedule_name, locale))
+
+
+async def _schedule_name(session: AsyncSession, task: TaskExecution) -> str | None:
+    if task.schedule_id is None:
+        return None
+    value = await session.scalar(
+        sa.select(TaskSchedule.name).where(
+            TaskSchedule.id == task.schedule_id,
+            TaskSchedule.tenant_id == task.tenant_id,
+            TaskSchedule.is_deleted.is_(False),
+        )
+    )
+    return value
+
+
 __all__ = [
+    "MESSAGE_KIND_HUMAN_QUESTION",
     "MESSAGE_KIND_TASK_RESULT",
     "OUTBOX_PENDING",
+    "OUTBOX_PREPARING",
+    "OutboxPrepareError",
+    "enqueue_human_question_outbox",
     "enqueue_task_message_outbox",
+    "rebuild_outbox_payload",
+    "scheduled_push_route_id",
 ]

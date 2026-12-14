@@ -3,10 +3,11 @@
 import uuid
 
 import sqlalchemy as sa
+from muad_message_delivery import run_terminal_key
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission, RuntimeSnapshot
-from ..channel_notifications import KIND_RUN_COMPLETED, run_terminal_delivery_key, write_run_notification
+from ..channel_notifications import KIND_RUN_COMPLETED, write_run_notification
 from ..run_events import EventAppend, EventWriter, delta_payload
 from .facts import build_finalization_facts
 from .render import render_finalization
@@ -71,7 +72,7 @@ async def write_maintenance_failure(session: AsyncSession, run: RunRecord, code:
                     submission_id=submission_id, stream_type="run.failed", event_id=terminal_event_id),
     ))
     await write_run_notification(
-        session, run=run, kind=KIND_RUN_COMPLETED, delivery_key=run_terminal_delivery_key(run.id),
+        session, run=run, kind=KIND_RUN_COMPLETED, delivery_key=run_terminal_key(run.id),
         event_id=terminal_event_id, push_messages=True,
     )
     return seq

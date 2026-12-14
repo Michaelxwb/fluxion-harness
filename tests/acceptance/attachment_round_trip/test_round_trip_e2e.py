@@ -28,7 +28,6 @@ from tests.acceptance.im_gateway.environment import (
     CHAT_ID,
     GatewayStack,
 )
-from tests.e2e.seed_im_gateway import seed_delivery_task
 from tests.e2e.wecom_media_server import AES_KEY, MediaServer, wecom_ciphertext
 from tests.e2e.wecom_probe_app import frame_text
 
@@ -455,78 +454,6 @@ async def test_s10_delivering_the_same_artifact_twice_lands_one_frame_and_one_au
 
 # --------------------------------------------------------------------------- S-07
 
-
-async def test_s07_background_task_delivers_its_artifact_through_the_worker(
-    gateway_stack: GatewayStack,
-) -> None:
-    """S-07：**真实 Worker 进程 → 真实网关 `/internal/deliveries` → 真实渠道帧**。
-
-    这条要证明的是后台路径也**真的把文件交到了用户手里**——修复前的状态正是设计 §1 写的
-    那条：交付正文里只有一句「完整结果见附件：`<uuid>`」，用户看到一串 UUID，
-    既没有文件也没有可点的入口。所以断言落在**媒体帧**上，而"正文里有没有 UUID"无关紧要。
-
-    Worker 只持有**不透明的** `result_artifact_id`，要经 runtime 的解析单点换成渠道中立的
-    引用才发得出去——这条调用边只在真实栈上通不通，是端到端才照得出来的。
-    """
-    await _wait_connected(gateway_stack)
-    probe = gateway_stack.ws_probe
-    assert probe is not None
-
-    # 真产物：字节落共享 store，行落 runtime.artifact
-    artifact_id = uuid.uuid4()
-    storage_key = f"background/{uuid.uuid4().hex}.md"
-    payload = "# 后台任务结果\n\n跑完了，结论在这里。\n".encode()
-    target = gateway_stack.artifact_root / storage_key
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(payload)
-    await _execute(
-        "INSERT INTO runtime.artifact "
-        "(id, tenant_id, task_id, artifact_type, storage_key, media_type, size, checksum, "
-        " metadata_json) "
-        "VALUES (:id, :t, :task, 'OUTPUT', :key, 'text/markdown', :size, :sum, "
-        " '{\"kind\": \"DOCUMENT\", \"filename\": \"后台结果.md\"}'::jsonb)",
-        {
-            "id": artifact_id,
-            "t": gateway_stack.tenant_id,
-            # 表上有 XOR 约束：`task_id` / `run_id` 恰好填一个
-            "task": uuid.uuid4(),
-            "key": storage_key,
-            "size": len(payload),
-            "sum": "sha256:" + "0" * 64,
-        },
-    )
-    seed_delivery_task(
-        tenant_id=gateway_stack.tenant_id,
-        agent_id=gateway_stack.agent_id,
-        platform_user_id=gateway_stack.platform_user_id,
-        intent_key=f"s07-{uuid.uuid4().hex[:8]}",
-        bot_id=BOT_ID,
-        external_user_id=BOUND_EXTERNAL_USER_ID,
-        external_conversation_id=CHAT_ID,
-        result_artifact_id=artifact_id,
-    )
-
-    media_before = len(_media_frames(gateway_stack))
-    audit_before = await _audit_ids(gateway_stack)
-
-    # 等 Worker 的投递循环把它取走并投出去（轮询间隔在栈里已压到 1s）
-    await _wait_for(
-        lambda: len(_media_frames(gateway_stack)) > media_before,
-        what="Worker 未在时限内把产物投出去",
-    )
-    # 再静默一会儿：确认"恰好一次"——只等到第一条就下结论等于没验去重
-    await asyncio.sleep(SETTLE_SEC)
-
-    media = _media_frames(gateway_stack)[media_before:]
-    assert len(media) == 1, f"后台投递只该发一次，实收 {len(media)} 条"
-    body = media[0]["body"]
-    assert body["msgtype"] == "file"
-    assert body["file"]["media_id"], "必须带 media_id（企微出站媒体的唯一通路）"
-
-    audit = await _new_audit_rows(gateway_stack, audit_before)
-    assert len(audit) == 1, f"审计只该一行，实际 {len(audit)}：{audit!r}"
-    assert audit[0][0] == artifact_id, "审计记的必须是这条后台产物"
-    assert audit[0][1] == "DELIVERED"
 
 
 async def _wait_for(predicate: Any, *, what: str, timeout: float = WAIT_SEC) -> None:

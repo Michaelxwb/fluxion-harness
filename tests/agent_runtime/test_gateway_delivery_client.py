@@ -67,16 +67,17 @@ async def test_successful_delivery_returns_the_real_outcome() -> None:
     assert response.fallback_url == link
 
 
-async def test_gateway_rejection_becomes_a_delivery_failure() -> None:
-    """网关显式拒绝（502 + 封套码）⇒ 抛出**带原因码**的失败，不外泄响应正文。"""
+async def test_gateway_artifact_failure_is_not_assumed_unsent() -> None:
+    """产物失败可能是部分发送；没有分项证据时保留未知，不判成确定未发。"""
     client = _client(
         lambda _request: httpx.Response(502, json={"code": "ARTIFACT_DELIVERY_FAILED", "msg": "x"})
     )
 
-    with pytest.raises(DeliveryNotSentError) as exc:
+    with pytest.raises(DeliveryUnavailableError) as exc:
         await client.deliver(_request())
 
     assert str(exc.value) == "ARTIFACT_DELIVERY_FAILED"
+    assert not isinstance(exc.value, DeliveryNotSentError)
 
 
 async def test_transport_error_is_a_failure_not_a_success() -> None:

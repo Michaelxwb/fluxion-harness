@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +31,8 @@ from weakref import WeakValueDictionary
 from muad_contracts import (
     AttachmentRef,
     DeliveryMessage,
+    DeliveryPart,
+    DeliveryPartStatus,
     DeliveryRouteInput,
     RunStatus,
 )
@@ -42,8 +45,9 @@ from muad_contracts.im import (
     outbound_dead_stream_key,
     outbound_stream_key_for,
 )
-from muad_im_gateway.channels.base import ATTACHMENT_TOO_LARGE, ArtifactDeliveryError
+from muad_im_gateway.channels.base import ArtifactDeliveryError
 from muad_logging import get_logger
+from muad_message_delivery import aggregate_parts
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
@@ -105,6 +109,8 @@ class CommandResult:
     detail: str = ""
     epoch: int = 0
     fallback_url: str | None = None
+    #: 有界分项证据：正文（存在时序号 0）与附件（从 1 起）。
+    parts: tuple[DeliveryPart, ...] = ()
     #: 适配器产出的路由不透明串：网关写交付审计时用它（不自己拼渠道形状）。
     route_key: str = ""
 
@@ -126,6 +132,7 @@ class CommandResult:
             "detail": self.detail,
             "epoch": self.epoch,
             "fallback_url": self.fallback_url,
+            "parts": [part.model_dump(mode="json") for part in self.parts],
             "route_key": self.route_key,
             "at": datetime.now(UTC).isoformat(),
         }
@@ -864,34 +871,47 @@ class CommandExecutor:
         reply_problem: str,
         lease: BotLease,
     ) -> CommandResult:
-        """一条消息多个附件：正文按既有语义发送，附件逐条发送/降级。
-
-        消息级状态由 Runtime `message_delivery` 判定；这里只如实回报：任一附件可降级 ⇒
-        DEGRADED（带首个取件链接），任一附件失败 ⇒ FAILED（不谎报成功）。
-        """
+        """一条消息多个附件：正文先发，分项证据逐项记录；部分失败/未知不再整条重发。"""
+        parts: list[DeliveryPart] = []
         text_result: CommandResult | None = None
         if command.kind is DeliveryKind.TERMINAL:
-            text_result = await self._terminal(
-                command, route, reply_ref, reply_problem, lease
-            )
+            text_result = await self._terminal(command, route, reply_ref, reply_problem, lease)
         elif command.text.strip():
-            text_result = await self._text(
-                command, route, reply_ref, reply_problem, lease
-            )
-        if text_result is not None and text_result.status in {
-            CommandStatus.FAILED, CommandStatus.UNKNOWN, CommandStatus.RETRY,
-        }:
-            return text_result
+            text_result = await self._text(command, route, reply_ref, reply_problem, lease)
+        if text_result is not None:
+            text_status = _part_status(text_result.status)
+            if text_status is not None:
+                parts.append(
+                    DeliveryPart(
+                        kind="TEXT",
+                        ordinal=0,
+                        status=text_status,
+                        reason_code=text_result.code or None,
+                    )
+                )
+            if text_result.status in {
+                CommandStatus.FAILED,
+                CommandStatus.UNKNOWN,
+                CommandStatus.RETRY,
+                CommandStatus.FENCED,
+                CommandStatus.EXPIRED,
+            }:
+                return self._result(
+                    command,
+                    text_result.status,
+                    code=text_result.code,
+                    detail=text_result.detail,
+                    epoch=lease.epoch,
+                    fallback_url=text_result.fallback_url,
+                    parts=tuple(parts + _cancelled_attachments(command, 1)),
+                )
         if await self._handoff_state(command) == "closed" or (
             text_result is not None and text_result.detail == "active send (terminal)"
         ):
             reply_ref = None
-        degraded = (
-            text_result is not None and text_result.status is CommandStatus.DEGRADED
-        )
         fallback_url = text_result.fallback_url if text_result is not None else None
         code = text_result.code if text_result is not None else ""
-        for attachment in command.attachments:
+        for index, attachment in enumerate(command.attachments, start=1):
             scoped = command.model_copy(
                 update={
                     "kind": DeliveryKind.ARTIFACT,
@@ -899,22 +919,52 @@ class CommandExecutor:
                     "attachments": (),
                 }
             )
-            result = await self._artifact(
-                scoped, route, reply_ref, reply_problem, lease
-            )
-            if result.status is CommandStatus.FAILED:
-                return result
+            result = await self._artifact(scoped, route, reply_ref, reply_problem, lease)
+            part_status = _part_status(result.status)
+            if part_status is not None:
+                parts.append(
+                    DeliveryPart(
+                        kind="ATTACHMENT",
+                        ordinal=index,
+                        status=part_status,
+                        reason_code=result.code or None,
+                    )
+                )
+            if result.status in {
+                CommandStatus.FAILED,
+                CommandStatus.UNKNOWN,
+                CommandStatus.RETRY,
+                CommandStatus.FENCED,
+                CommandStatus.EXPIRED,
+            }:
+                return self._result(
+                    command,
+                    result.status,
+                    code=result.code,
+                    detail=result.detail,
+                    epoch=lease.epoch,
+                    fallback_url=result.fallback_url,
+                    parts=tuple(parts + _cancelled_attachments(command, index + 1)),
+                )
             if result.status is CommandStatus.DEGRADED:
-                degraded = True
                 fallback_url = fallback_url or result.fallback_url
                 code = code or result.code
+        aggregated = aggregate_parts(parts)
+        overall = {
+            "DEGRADED": CommandStatus.DEGRADED,
+            "DELIVERED": CommandStatus.DELIVERED,
+            "UNKNOWN": CommandStatus.UNKNOWN,
+            "FAILED": CommandStatus.FAILED,
+            "CANCELLED": CommandStatus.FAILED,
+        }.get(aggregated or "", CommandStatus.UNKNOWN)
         return self._result(
             command,
-            CommandStatus.DEGRADED if degraded else CommandStatus.DELIVERED,
+            overall,
             code=code,
             detail="message with attachments",
             epoch=lease.epoch,
             fallback_url=fallback_url,
+            parts=tuple(parts),
         )
 
     async def _artifact(
@@ -983,7 +1033,11 @@ class CommandExecutor:
         """
         if not command.delivery_key:
             return
-        if result.status not in (CommandStatus.DELIVERED, CommandStatus.DEGRADED, CommandStatus.UNKNOWN):
+        if result.status not in (
+            CommandStatus.DELIVERED,
+            CommandStatus.DEGRADED,
+            CommandStatus.UNKNOWN,
+        ) and not (result.status is CommandStatus.FAILED and result.parts):
             return
         await self._replies.remember_delivery(
             tenant_id=command.tenant_id,
@@ -1004,6 +1058,7 @@ class CommandExecutor:
         detail: str = "",
         epoch: int = 0,
         fallback_url: str | None = None,
+        parts: tuple[DeliveryPart, ...] = (),
     ) -> CommandResult:
         return CommandResult(
             command_id=str(command.command_id),
@@ -1012,6 +1067,7 @@ class CommandExecutor:
             detail=detail,
             epoch=epoch,
             fallback_url=fallback_url,
+            parts=parts,
             route_key=self._route_key(command),
         )
 
@@ -1188,8 +1244,34 @@ class OutboundRunner:
             )
             record_outbound("EXPIRED", "age")
             return "advance"
-        result = await self._executor.execute(command)
+        placement_owner: str | None = None
+        if command.delivery_key:
+            placement_owner = uuid.uuid4().hex
+            reserved = await self._executor.handoff_store.reserve_delivery(
+                tenant_id=command.tenant_id,
+                delivery_key=command.delivery_key,
+                target_key=command.target_key,
+                owner=placement_owner,
+            )
+            if not reserved:
+                record_outbound("RETRY", "DELIVERY_IN_FLIGHT")
+                return "retry"
+        try:
+            result = await self._executor.execute(command)
+        except BaseException:
+            if placement_owner is not None:
+                await self._release_placement(command, placement_owner)
+            raise
         await self._executor.remember_delivery(command, result)
+        if placement_owner is not None and result.status in {
+            CommandStatus.DELIVERED,
+            CommandStatus.DEGRADED,
+            CommandStatus.UNKNOWN,
+            CommandStatus.RETRY,
+            CommandStatus.FENCED,
+            CommandStatus.EXPIRED,
+        }:
+            await self._release_placement(command, placement_owner)
         if result.status is CommandStatus.RETRY:
             record_outbound("RETRY", result.code)
             return "retry"
@@ -1206,24 +1288,22 @@ class OutboundRunner:
             self._attempts.pop(attempt_key, None)
             record_outbound(result.status.value, result.code)
             return "advance"
-        if (
-            result.status is CommandStatus.FAILED
-            and result.code != ATTACHMENT_TOO_LARGE
-            and attempts < self._max_attempts
-        ):
-            logger.warning(
-                "connector_outbound_retry command_id=%s attempt=%s code=%s",
-                command.command_id,
-                attempts,
-                result.code,
-            )
-            return "retry"
         self._attempts.pop(attempt_key, None)
         await self._write_result(result)
         if result.status is CommandStatus.FAILED:
             await self._dead_letter(fields, result.code or "failed", attempts)
         record_outbound(result.status.value, result.code)
         return "advance"
+
+    async def _release_placement(
+        self, command: DeliveryCommand, owner: str
+    ) -> None:
+        await self._executor.handoff_store.release_delivery(
+            tenant_id=command.tenant_id,
+            delivery_key=command.delivery_key or "",
+            target_key=command.target_key,
+            owner=owner,
+        )
 
     async def _write_result(self, result: CommandResult) -> None:
         payload = json.dumps(result.payload(), ensure_ascii=False)
@@ -1261,6 +1341,31 @@ class OutboundRunner:
             if stream_key == outbound_stream_key_for(tenant, bot):
                 return tenant, bot
         return None
+
+
+def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
+    mapping: dict[CommandStatus, DeliveryPartStatus] = {
+        CommandStatus.DELIVERED: "DELIVERED",
+        CommandStatus.DEGRADED: "DEGRADED",
+        CommandStatus.FAILED: "FAILED",
+        CommandStatus.UNKNOWN: "UNKNOWN",
+        CommandStatus.RETRY: "CANCELLED",
+        CommandStatus.FENCED: "CANCELLED",
+        CommandStatus.EXPIRED: "CANCELLED",
+    }
+    return mapping.get(status)
+
+
+def _cancelled_attachments(command: DeliveryCommand, start: int) -> list[DeliveryPart]:
+    return [
+        DeliveryPart(
+            kind="ATTACHMENT",
+            ordinal=index,
+            status="CANCELLED",
+            reason_code="NOT_ATTEMPTED",
+        )
+        for index in range(start, len(command.attachments) + 1)
+    ]
 
 
 def _fields(raw: Any) -> dict[str, str]:

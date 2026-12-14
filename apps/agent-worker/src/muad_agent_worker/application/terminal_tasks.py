@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from muad_contracts import (
     MAX_TOOL_ERROR_MESSAGE_CHARS,
@@ -25,16 +25,13 @@ from muad_contracts import (
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text, redact_value
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import false, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from ..delivery.records import DeliveryKind, DeliveryState, execution_delivery_key
 from ..infrastructure.models.runtime_operations import RuntimeOperation, RuntimeResultOutbox
 from ..infrastructure.models.task import (
     ScheduleFire,
-    TaskDelivery,
     TaskEvent,
     TaskExecution,
     TaskSchedule,
@@ -46,7 +43,7 @@ from ..metrics import (
     record_outcome,
 )
 from .task_events import EntityType, TaskEventType, append_event
-from .task_message_outbox import enqueue_task_message_outbox, scheduled_push_route_id
+from .task_message_outbox import enqueue_task_message_outbox
 
 logger = get_logger(__name__)
 
@@ -277,20 +274,16 @@ async def write_terminal(
             "task_result_publish_failed",
             extra={"task_id": str(task.id), "error_type": type(exc).__name__},
         )
-    outbox_written = False
-    if change.status is TerminalStatus.COMPLETED:
-        try:
-            async with session.begin_nested():
-                outbox_written = await enqueue_task_message_outbox(
-                    session, task, moment, result=change.result
-                )
-        except Exception as exc:  # noqa: BLE001 - 发件箱失败不得回滚已验证的终态
-            logger.warning(
-                "task_message_outbox_write_failed",
-                extra={"task_id": str(task.id), "error_type": type(exc).__name__},
+    try:
+        async with session.begin_nested():
+            await enqueue_task_message_outbox(
+                session, task, moment, status=change.status, result=change.result
             )
-    if not outbox_written and _result_status(change.result) != NO_CHANGE_STATUS:
-        await _enqueue_push_delivery(session, task)
+    except Exception as exc:  # noqa: BLE001 - 发件箱失败不得回滚已验证的终态
+        logger.warning(
+            "task_message_outbox_write_failed",
+            extra={"task_id": str(task.id), "error_type": type(exc).__name__},
+        )
     if change.status is TerminalStatus.COMPLETED:
         await _remember_meaningful_result(session, task, change)
     await session.flush()
@@ -414,48 +407,4 @@ async def _enqueue_result(
             payload_hash="sha256:" + sha256(canonical_json(body).encode()).hexdigest(),
             not_before=moment,
         )
-    )
-
-
-async def _enqueue_push_delivery(session: AsyncSession, task: TaskExecution) -> None:
-    """定时文本结果只使用冻结 Revision 明确授权的 PUSH 路由。"""
-    if task.parent_id is not None or task.schedule_revision_id is None:
-        return
-    route_id = await scheduled_push_route_id(session, task)
-    if route_id is None:
-        return
-    delivery_id = uuid4()
-    inserted = (
-        await session.execute(
-            pg_insert(TaskDelivery)
-            .values(
-                id=delivery_id,
-                tenant_id=task.tenant_id,
-                execution_id=task.id,
-                delivery_route_id=route_id,
-                delivery_kind=str(DeliveryKind.PUSH),
-                delivery_key=execution_delivery_key(task.id),
-                status=str(DeliveryState.PENDING),
-                attempt_count=0,
-            )
-            .on_conflict_do_nothing(
-                index_elements=[
-                    TaskDelivery.tenant_id,
-                    TaskDelivery.delivery_key,
-                    TaskDelivery.delivery_route_id,
-                ],
-                index_where=TaskDelivery.is_deleted == false(),
-            )
-            .returning(TaskDelivery.id)
-        )
-    ).scalar_one_or_none()
-    if inserted is None:
-        return
-    await append_event(
-        session,
-        tenant_id=task.tenant_id,
-        entity_type=EntityType.DELIVERY,
-        entity_id=inserted,
-        event_type=TaskEventType.ENQUEUED,
-        payload={"kind": str(DeliveryKind.PUSH), "execution_id": str(task.id)},
     )

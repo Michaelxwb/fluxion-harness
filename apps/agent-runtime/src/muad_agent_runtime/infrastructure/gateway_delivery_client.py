@@ -125,11 +125,15 @@ def _error_from(response: httpx.Response) -> DeliveryUnavailableError:
     code = payload.get("code") if isinstance(payload, dict) else None
     if code == ErrorCode.IM_DELIVERY_OUTCOME_UNKNOWN:
         return DeliveryUnavailableError(code)
+    # 产物交付失败既可能发生在发送前，也可能发生在渠道已收到部分内容之后：
+    # 没有结构化分项证据时只能保留核实，不能判成"确定未发"。
+    if code == ErrorCode.ARTIFACT_DELIVERY_FAILED:
+        return DeliveryUnavailableError(code)
     # 代理错误和未知封套不能证明渠道尚未发送。
     if code not in (
         ErrorCode.UNAUTHORIZED, ErrorCode.FORBIDDEN, ErrorCode.COMMON_NOT_FOUND,
         ErrorCode.BOT_NOT_FOUND, ErrorCode.IDEMPOTENCY_MISMATCH,
-        ErrorCode.COMMON_VALIDATION_ERROR, ErrorCode.ARTIFACT_DELIVERY_FAILED,
+        ErrorCode.COMMON_VALIDATION_ERROR,
     ):
         return DeliveryUnavailableError("gateway_response_unknown")
     if code == ErrorCode.COMMON_VALIDATION_ERROR and isinstance(payload, dict):

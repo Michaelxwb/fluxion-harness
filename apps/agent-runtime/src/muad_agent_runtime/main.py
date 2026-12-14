@@ -27,7 +27,6 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from .api.admin_runs import router as admin_runs_router
 from .api.artifacts import router as artifacts_router
-from .api.channel_delivery import router as channel_delivery_router
 from .api.learning import router as learning_router
 from .api.memory import router as memory_router
 from .api.message_deliveries import router as message_deliveries_router
@@ -43,7 +42,6 @@ from .application.async_tools.runtime import set_control_dispatcher
 from .application.async_tools.supervisor import ExecutionSupervisor, reclaim_stale_executions
 from .application.attachments.tool_results import ArtifactResultWriter
 from .application.capacity_metrics import capacity_metrics_loop
-from .application.channel_delivery_pump import DeliveryPumpPolicy
 from .application.channel_retention import retention_policy_from_settings, run_retention_sweep
 from .application.continuation_execution import continuation_executor
 from .application.executor import ExecutorFactory, default_executor_factory
@@ -58,6 +56,7 @@ from .application.memory_consolidation_effects import ConsolidationWorker
 from .application.memory_supervisor import MemorySupervisor
 from .application.message_delivery import TenantMessageDelivery
 from .application.message_delivery_pump import (
+    DeliveryPumpPolicy,
     GatewayMessageDeliverySender,
     MessageDeliveryPump,
 )
@@ -673,5 +672,4 @@ app.include_router(tool_results_router)
 app.include_router(tool_operations_router)
 app.include_router(model_capacity_router)
 app.include_router(webchat_history_router)
-app.include_router(channel_delivery_router)
 app.include_router(message_deliveries_router)

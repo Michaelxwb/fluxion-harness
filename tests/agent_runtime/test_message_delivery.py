@@ -25,16 +25,13 @@ from typing import Any
 import httpx
 import pytest
 import sqlalchemy as sa
-from muad_agent_runtime.application.channel_delivery import DeliveryPolicy
-from muad_agent_runtime.application.channel_delivery_pump import DeliveryPumpPolicy
 from muad_agent_runtime.application.channel_notifications import (
     DELIVERY_NOT_REQUIRED,
     KIND_RUN_COMPLETED,
     KIND_RUN_WAITING_INPUT,
-    run_terminal_delivery_key,
-    run_waiting_delivery_key,
     write_run_notification,
 )
+from muad_agent_runtime.application.delivery_lease import DeliveryPolicy
 from muad_agent_runtime.application.message_delivery import (
     DELIVERY_ATTEMPTS_EXHAUSTED,
     MESSAGE_DEGRADED,
@@ -47,10 +44,10 @@ from muad_agent_runtime.application.message_delivery import (
     TenantMessageDelivery,
     delivery_target_key,
     enqueue_message_delivery,
-    run_terminal_message_key,
 )
 from muad_agent_runtime.application.message_delivery_pump import (
     DELIVERY_PAYLOAD_INVALID,
+    DeliveryPumpPolicy,
     GatewayMessageDeliverySender,
     MessageDeliveryIntent,
     MessageDeliveryPump,
@@ -77,6 +74,7 @@ from muad_contracts import (
     DeliveryRouteInput,
     RunStatus,
 )
+from muad_message_delivery import run_terminal_key, run_waiting_delivery_key
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.integration
@@ -415,9 +413,25 @@ async def test_enqueue_is_idempotent_for_the_same_message_and_target(
             kind="TERMINAL",
             target_key=first.target_key,
             route=_route(),
-            payload=MessageDeliveryPayload(text="另一份正文", status="COMPLETED"),
+            payload=MessageDeliveryPayload(text="正文", status="COMPLETED"),
+            agent_id=tenant.agent_id,
+            platform_user_id=tenant.user_id,
         )
     assert second.id == first.id and second.created is False
+    async with delivery_runtime() as session, session.begin():
+        with pytest.raises(AppError) as conflict:
+            await enqueue_message_delivery(
+                session,
+                tenant_id=tenant.tenant_id,
+                owner_type="RUN",
+                owner_id=first.owner_id,
+                message_key=message_key,
+                kind="TERMINAL",
+                target_key=first.target_key,
+                route=_route(),
+                payload=MessageDeliveryPayload(text="另一份正文", status="COMPLETED"),
+            )
+    assert conflict.value.code == ErrorCode.COMMON_CONFLICT
     async with delivery_runtime() as session:
         count = await session.scalar(
             sa.select(sa.func.count())
@@ -646,7 +660,7 @@ async def test_explicit_resend_uses_a_new_message_key(
 ) -> None:
     run_id = uuid.uuid4()
     first = await _enqueue(
-        delivery_runtime, tenant, key=run_terminal_message_key(run_id)
+        delivery_runtime, tenant, key=run_terminal_key(run_id)
     )
     # 显式“再发一次”是新的消息身份：同一 Run 的 message_id 不同，允许再次发送。
     resend_key = f"run:{run_id}:message:{uuid.uuid4()}"
@@ -848,14 +862,14 @@ async def test_run_terminal_push_is_written_to_message_delivery_not_channel_push
             session,
             run=seed.run,
             kind=KIND_RUN_COMPLETED,
-            delivery_key=run_terminal_delivery_key(seed.run.id),
+            delivery_key=run_terminal_key(seed.run.id),
             event_id=seed.terminal_event_id,
             push_messages=True,
         )
         row = await session.scalar(
             sa.select(MessageDelivery).where(
                 MessageDelivery.tenant_id == tenant.tenant_id,
-                MessageDelivery.message_key == run_terminal_message_key(seed.run.id),
+                MessageDelivery.message_key == run_terminal_key(seed.run.id),
             )
         )
         notification = await session.get(ChannelNotification, receipt.id) if receipt else None
@@ -874,7 +888,7 @@ async def test_run_terminal_push_is_written_to_message_delivery_not_channel_push
             session,
             run=seed.run,
             kind=KIND_RUN_COMPLETED,
-            delivery_key=run_terminal_delivery_key(seed.run.id),
+            delivery_key=run_terminal_key(seed.run.id),
             event_id=seed.terminal_event_id,
             push_messages=True,
         )
@@ -884,7 +898,7 @@ async def test_run_terminal_push_is_written_to_message_delivery_not_channel_push
             .select_from(MessageDelivery)
             .where(
                 MessageDelivery.tenant_id == tenant.tenant_id,
-                MessageDelivery.message_key == run_terminal_message_key(seed.run.id),
+                MessageDelivery.message_key == run_terminal_key(seed.run.id),
             )
         )
     assert count == 1
@@ -963,6 +977,43 @@ async def test_human_question_finishes_the_original_reply_stream() -> None:
     assert requests[0].message.text == "请回复客户 ID"
 
 
+async def test_task_question_carries_owner_id_and_original_stream() -> None:
+    requests: list[DeliveryRequest] = []
+
+    class Transport:
+        async def deliver(self, request: DeliveryRequest) -> DeliveryResponse:
+            requests.append(request)
+            return DeliveryResponse(accepted=True, delivered=True, deduplicated=False)
+
+    task_id, interaction_id = uuid.uuid4(), uuid.uuid4()
+    route = DeliveryRouteInput(channel="WECOM", bot_id=BOT_ID, external_user_id=EXTERNAL_USER_ID)
+    key = f"human:{interaction_id}"
+    intent = MessageDeliveryIntent(
+        uuid.uuid4(),
+        "test",
+        key,
+        delivery_target_key(route),
+        "HUMAN_QUESTION",
+        "TASK",
+        task_id,
+        route,
+        MessageDeliveryPayload(text="请回复项目编号"),
+        0,
+        "task-source-stream",
+        None,
+        None,
+    )
+
+    sender = GatewayMessageDeliverySender(Transport())
+    result = await sender.send(intent, attempt_id=uuid.uuid4(), lease_epoch=1)
+
+    assert result.outcome == MESSAGE_DELIVERED
+    assert requests[0].task_id == task_id
+    assert requests[0].delivery_key == key
+    assert requests[0].message_id == "task-source-stream"
+    assert requests[0].message.type == "question"
+
+
 @pytest.mark.parametrize("case", ["invalid_json", "invalid_contract", "placeholder", "proxy", "raised"])
 async def test_uncertain_gateway_ack_never_resends(
     delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant, case: str
@@ -996,3 +1047,81 @@ async def test_uncertain_gateway_ack_never_resends(
     finally:
         await pump.close()
         await client.aclose()
+
+
+async def test_expired_lease_is_settled_unknown_without_a_new_send(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
+) -> None:
+    enqueued = await _enqueue(delivery_runtime, tenant)
+    service = TenantMessageDelivery(lambda: delivery_runtime, MessageSettings())
+    attempt_id = uuid.uuid4()
+    lease = await service.reserve(
+        tenant_id=tenant.tenant_id,
+        message_key=enqueued.message_key,
+        target_key=enqueued.target_key,
+        attempt_id=attempt_id,
+        lease_sec=5,
+    )
+    assert lease.lease_until is not None
+    async with delivery_runtime() as session, session.begin():
+        await session.execute(
+            sa.update(MessageDelivery)
+            .where(MessageDelivery.id == enqueued.id)
+            .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
+        )
+
+    sender = ScriptedSender([MessageSendOutcome(MESSAGE_DELIVERED)])
+    pump = MessageDeliveryPump(
+        lambda: delivery_runtime, service, sender, _pump_policy()
+    )
+    try:
+        assert await pump.claim_due(limit=1) == []
+    finally:
+        await pump.close()
+
+    row = await _row(delivery_runtime, enqueued.id)
+    assert row.status == MESSAGE_UNKNOWN
+    assert row.last_error_code == "DELIVERY_LEASE_EXPIRED"
+    attempts = await _attempts(delivery_runtime, enqueued.id)
+    assert [(item.attempt_no, item.status) for item in attempts] == [(1, MESSAGE_UNKNOWN)]
+    assert sender.intents == [], "expired lease must not trigger a new send"
+
+
+async def test_late_ack_after_expiry_cannot_overwrite_unknown(
+    delivery_runtime: async_sessionmaker[AsyncSession], tenant: MessageTenant
+) -> None:
+    enqueued = await _enqueue(delivery_runtime, tenant)
+    service = TenantMessageDelivery(lambda: delivery_runtime, MessageSettings())
+    attempt_id = uuid.uuid4()
+    lease = await service.reserve(
+        tenant_id=tenant.tenant_id,
+        message_key=enqueued.message_key,
+        target_key=enqueued.target_key,
+        attempt_id=attempt_id,
+        lease_sec=5,
+    )
+    assert lease.lease_until is not None
+    async with delivery_runtime() as session, session.begin():
+        await session.execute(
+            sa.update(MessageDelivery)
+            .where(MessageDelivery.id == enqueued.id)
+            .values(
+                status=MESSAGE_UNKNOWN,
+                lease_until=datetime.now(UTC) - timedelta(seconds=1),
+                last_error_code="DELIVERY_LEASE_EXPIRED",
+            )
+        )
+    with pytest.raises(AppError) as exc:
+        await service.ack(
+            tenant_id=tenant.tenant_id,
+            delivery_id=enqueued.id,
+            message_key=enqueued.message_key,
+            target_key=enqueued.target_key,
+            attempt_id=attempt_id,
+            epoch=lease.lease_epoch,
+            outcome="DELIVERED",
+            result=None,
+        )
+    assert exc.value.code == ErrorCode.DELIVERY_LEASE_LOST
+    row = await _row(delivery_runtime, enqueued.id)
+    assert row.status == MESSAGE_UNKNOWN

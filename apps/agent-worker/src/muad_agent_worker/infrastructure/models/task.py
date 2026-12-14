@@ -366,6 +366,10 @@ class TaskExecution(StandardColumnsMixin, Base):
     schedule_revision_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.Uuid(), sa.ForeignKey("task.task_schedule_revision.id")
     )
+    #: 即时任务创建时冻结的单一外部路由；附件扇出仍按授权集合在终态决定。
+    immediate_route_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(), sa.ForeignKey("task.delivery_route.id", ondelete="SET NULL")
+    )
     scheduled_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     trace_id: Mapped[str | None] = mapped_column(
         sa.String(64), server_default=sa.text("gen_random_uuid()::text"),
@@ -579,11 +583,16 @@ class TaskMessageOutbox(StandardColumnsMixin, Base):
             "ix_task_message_outbox_due",
             "tenant_id",
             "next_attempt_at",
-            postgresql_where=sa.text("status = 'PENDING'"),
+            postgresql_where=sa.text("status IN ('PREPARING','PENDING')"),
         ),
         sa.Index("ix_task_message_outbox_task", "task_id"),
-        sa.CheckConstraint("status IN ('PENDING','APPLIED','FAILED')", name="status"),
+        sa.CheckConstraint(
+            "status IN ('PREPARING','PENDING','APPLIED','FAILED','CANCELLED','UNKNOWN')",
+            name="status",
+        ),
+        sa.CheckConstraint("kind IN ('TASK_RESULT','HUMAN_QUESTION')", name="kind"),
         sa.CheckConstraint("attempts >= 0", name="attempts"),
+        sa.CheckConstraint("prepare_attempts >= 0", name="prepare_attempts"),
         {"schema": "task"},
     )
 
@@ -604,6 +613,10 @@ class TaskMessageOutbox(StandardColumnsMixin, Base):
         sa.String(16), nullable=False, server_default=sa.text("'PENDING'")
     )
     attempts: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, server_default=sa.text("0")
+    )
+    #: 准备/重建失败预算；与真实交接 attempts 分开。
+    prepare_attempts: Mapped[int] = mapped_column(
         sa.Integer(), nullable=False, server_default=sa.text("0")
     )
     next_attempt_at: Mapped[datetime] = mapped_column(

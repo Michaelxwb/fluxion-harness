@@ -143,7 +143,11 @@ export interface ExecutionResult {
   result_status: 'done' | 'progress' | 'blocked' | 'needs_attention' | 'no_change' | null;
   delivery_summary: {
     status: TargetStatus | 'MIXED' | 'NOT_PUSHED' | 'SUPPRESSED';
-    items: { target_label: string | null; status: TargetStatus }[];
+    items: {
+      target_label: string | null;
+      status: TargetStatus;
+      parts: { kind: 'TEXT' | 'ATTACHMENT'; ordinal: number; status: TargetStatus }[];
+    }[];
     intent_mismatch: boolean;
   } | null;
 }

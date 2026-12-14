@@ -25,7 +25,17 @@ DEFAULT_RUN_TTL_SEC = 3600
 DEFAULT_STREAM_TTL_SEC = 3600
 #: 逻辑投递键（终态）回执的保留期：与 Gateway 的 delivery dedupe 同口径（7 天）。
 DEFAULT_DELIVERY_TTL_SEC = 604800
+#: Connector 发送前的原子占位保留期；覆盖一次命令的执行/重放窗口。
+DEFAULT_DELIVERY_INFLIGHT_TTL_SEC = 300
 
+
+# Compare-and-delete the sender's in-flight placement.
+_RELEASE_DELIVERY_INFLIGHT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 
 # Keep the original target after a stream has started, including on redelivery.
 _REMEMBER_MESSAGE = """
@@ -374,6 +384,41 @@ class ReplyStore:
         """
         base = f"muad:im:delivery:{tenant_id}:{delivery_key}"
         return base if target_key is None else f"{base}:{target_key}"
+
+    @staticmethod
+    def delivery_inflight_key(
+        tenant_id: str, delivery_key: str, target_key: str | None = None
+    ) -> str:
+        return f"{ReplyStore.delivery_key(tenant_id, delivery_key, target_key)}:inflight"
+
+    async def reserve_delivery(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        owner: str,
+        ttl_sec: int = DEFAULT_DELIVERY_INFLIGHT_TTL_SEC,
+    ) -> bool:
+        """发送前原子占位；已有占位/成功回执时不返回发送资格。"""
+        key = self.delivery_inflight_key(tenant_id, delivery_key, target_key)
+        return bool(await self._redis.set(key, owner, nx=True, ex=ttl_sec))
+
+    async def release_delivery(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        owner: str,
+    ) -> bool:
+        """只有自己的占位才能释放；失去所有权时不动。"""
+        key = self.delivery_inflight_key(tenant_id, delivery_key, target_key)
+        result = await cast(
+            Awaitable[Any],
+            self._redis.eval(_RELEASE_DELIVERY_INFLIGHT, 1, key, owner),
+        )
+        return bool(result)
 
     async def delivery_receipt(
         self, *, tenant_id: str, delivery_key: str, target_key: str | None = None

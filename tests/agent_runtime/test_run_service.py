@@ -22,6 +22,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
     Conversation,
+    MessageDelivery,
     RunRecord,
 )
 from muad_contracts import (
@@ -658,7 +659,7 @@ async def test_auto_resume_keeps_attachments_of_the_new_message(
     assert event.payload_json["text"] == "补充一句"
     assert [item["artifact_id"] for item in event.payload_json["attachments"]] == [str(rows[0].id)]
 
-    # ③ 执行器看到的当前消息里带着它
+    # ③ 执行器看到的当前消息里带着它，且当前消息身份是这次答复而不是原 Run 的输入
     assert captured, "自动 resume 必须真的起执行器"
     content = captured[-1].input_content
     assert content is not None and "补充.txt" in str(content)
@@ -961,3 +962,106 @@ async def test_append_pending_failure_wires_disclosure_and_dedup(
 
         again = await service._append_pending_failure(run, snapshot, text)
         assert again == text
+
+
+async def test_terminal_attachments_pick_latest_output_and_exclude_explicit(
+    tenant: TenantContext,
+) -> None:
+    """每个逻辑文件只挂最新版本；已显式发布/结果未知的产物不再由终态补发。"""
+    run_id = await _insert_run(tenant, "COMPLETED")
+    logical = uuid.uuid4()
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        old = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=logical,
+            version=1,
+            storage_key="runs/report-v1.txt",
+            media_type="text/plain",
+            size=1,
+            checksum="sha256:" + "a" * 64,
+            metadata_json={},
+        )
+        new = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=logical,
+            version=2,
+            storage_key="runs/report-v2.txt",
+            media_type="text/plain",
+            size=2,
+            checksum="sha256:" + "b" * 64,
+            metadata_json={},
+        )
+        explicit = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=uuid.uuid4(),
+            version=1,
+            storage_key="runs/explicit.txt",
+            media_type="text/plain",
+            size=3,
+            checksum="sha256:" + "c" * 64,
+            metadata_json={},
+        )
+        unknown_explicit = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=uuid.uuid4(),
+            version=1,
+            storage_key="runs/unknown-explicit.txt",
+            media_type="text/plain",
+            size=4,
+            checksum="sha256:" + "d" * 64,
+            metadata_json={},
+        )
+        session.add_all([old, new, explicit, unknown_explicit])
+        await session.flush()
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run_id,
+            event_type="ARTIFACT_CREATED",
+            payload={"artifact_id": str(explicit.id)},
+            artifact_id=explicit.id,
+        )
+        session.add(
+            MessageDelivery(
+                tenant_id=tenant.tenant_id,
+                owner_type="RUN",
+                owner_id=run_id,
+                message_key=f"run:{run_id}:artifact:{unknown_explicit.id}",
+                kind="ARTIFACT",
+                target_key="WECOM:test",
+                payload_json={
+                    "attachments": [{"artifact_id": str(unknown_explicit.id)}]
+                },
+                status="UNKNOWN",
+                attempt_count=1,
+            )
+        )
+        await session.commit()
+
+    async with get_session_factory()() as session:
+        attachments = await RunService._run_output_attachments(
+            object.__new__(RunService),
+            session,
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+        )
+    assert [item["artifact_id"] for item in attachments] == [str(new.id)]
+    assert attachments[0]["checksum"] == new.checksum
