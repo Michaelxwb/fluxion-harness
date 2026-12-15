@@ -1608,3 +1608,88 @@ async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
         await asyncio.gather(task, return_exceptions=True)
         await manager.release(lease)
 
+
+def _stored_part(kind: str, ordinal: int, status: str) -> dict[str, object]:
+    return {"kind": kind, "ordinal": ordinal, "status": status, "reason_code": None}
+
+
+@pytest.mark.parametrize(
+    ("status", "text", "attachment_count", "parts", "fallback_url"),
+    [
+        (
+            "FAILED",
+            "hello",
+            2,
+            [_stored_part("ATTACHMENT", 1, "FAILED")],
+            None,
+        ),
+        (
+            "DELIVERED",
+            "hello",
+            2,
+            [
+                _stored_part("TEXT", 0, "DELIVERED"),
+                _stored_part("ATTACHMENT", 1, "FAILED"),
+                _stored_part("ATTACHMENT", 2, "DELIVERED"),
+            ],
+            None,
+        ),
+        (
+            "DEGRADED",
+            "",
+            1,
+            [_stored_part("ATTACHMENT", 1, "DEGRADED")],
+            None,
+        ),
+        ("RETRY", "hello", 0, [], None),
+        (
+            "FAILED",
+            "hello",
+            1,
+            [_stored_part("ATTACHMENT", 1, "FAILED")],
+            None,
+        ),
+    ],
+)
+async def test_incomplete_or_contradictory_receipt_blocks_resend(
+    redis: Redis,
+    status: str,
+    text: str,
+    attachment_count: int,
+    parts: list[dict[str, object]],
+    fallback_url: str | None,
+) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    key = f"execution:{uuid.uuid4()}:final"
+    target = f"WECOM:receipt-{uuid.uuid4()}"
+    mapping: dict[str, str] = {
+        "delivery_epoch": "1",
+        "status": status,
+        "code": "MANUAL",
+        "detail": "manual receipt",
+        "parts": json.dumps(parts),
+    }
+    if fallback_url is not None:
+        mapping["fallback_url"] = fallback_url
+    await redis.hset(replies.delivery_key(TENANT, key, target), mapping=mapping)
+    command = _command(
+        DeliveryKind.TEXT,
+        text=text,
+        attachments=tuple(_artifact_ref(f"v{index}.pdf") for index in range(attachment_count)),
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=2,
+        epoch=lease.epoch,
+    )
+    try:
+        result = await executor.execute(command)
+        assert result.status is CommandStatus.UNKNOWN
+        assert channel.actives == []
+        assert channel.artifacts == []
+    finally:
+        await manager.release(lease)

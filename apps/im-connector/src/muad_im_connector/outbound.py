@@ -33,6 +33,7 @@ from muad_contracts import (
     DeliveryMessage,
     DeliveryPart,
     DeliveryPartStatus,
+    DeliveryResponse,
     DeliveryRouteInput,
     RunStatus,
 )
@@ -47,7 +48,7 @@ from muad_contracts.im import (
 )
 from muad_im_gateway.channels.base import ArtifactDeliveryError, ChannelBotNotFound
 from muad_logging import get_logger
-from muad_message_delivery import aggregate_parts, validate_parts
+from muad_message_delivery import aggregate_parts, judge_response, validate_parts
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
@@ -463,19 +464,35 @@ class CommandExecutor:
             if epoch < 0:
                 raise ValueError("negative delivery epoch")
             status = CommandStatus(str(receipt.get("status") or ""))
+            if status not in _STORED_RECEIPT_STATUSES:
+                raise ValueError("receipt has non-terminal status")
             raw_parts = json.loads(str(receipt["parts"]))
             if not isinstance(raw_parts, list):
                 raise ValueError("receipt parts must be a list")
             parts = validate_parts(
                 tuple(DeliveryPart.model_validate(item) for item in raw_parts)
             )
-            if status is CommandStatus.FAILED and any(
-                part.status == "UNKNOWN" for part in parts
-            ):
-                raise ValueError("failed receipt lacks definite part evidence")
             fallback_url = receipt.get("fallback_url")
             if fallback_url is not None and not isinstance(fallback_url, str):
                 raise ValueError("invalid fallback url")
+            expected_attachments, expected_text = _expected_receipt_evidence(command)
+            response = DeliveryResponse(
+                accepted=status in _SUCCESSFUL_RECEIPT_STATUSES,
+                delivered=status in _SUCCESSFUL_RECEIPT_STATUSES,
+                deduplicated=False,
+                outcome=cast(Any, status.value),
+                error_code=str(receipt.get("code") or "") or None,
+                fallback_url=fallback_url or None,
+                parts=list(parts),
+            )
+            judged = judge_response(
+                response,
+                expected_attachments=expected_attachments,
+                expected_text=expected_text,
+                require_complete=True,
+            )
+            if judged.outcome not in _JUDGEMENTS_BY_RECEIPT_STATUS[status]:
+                raise ValueError("receipt evidence does not match its status")
         except (ValueError, TypeError, json.JSONDecodeError):
             return None
         blocks_new_epoch = status in {
@@ -483,7 +500,8 @@ class CommandExecutor:
             CommandStatus.DEGRADED,
             CommandStatus.UNKNOWN,
         } or any(
-            part.status in {"DELIVERED", "DEGRADED", "UNKNOWN"} for part in parts
+            part.status in {"DELIVERED", "DEGRADED", "UNKNOWN"}
+            for part in judged.parts
         )
         result = self._result(
             command,
@@ -492,7 +510,7 @@ class CommandExecutor:
             detail=str(receipt.get("detail") or "delivery receipt replay"),
             epoch=0,
             fallback_url=fallback_url or None,
-            parts=parts,
+            parts=judged.parts,
         )
         return result, epoch, blocks_new_epoch
 
@@ -1802,6 +1820,15 @@ class OutboundRunner:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
 
+def _expected_receipt_evidence(command: DeliveryCommand) -> tuple[int, bool]:
+    if command.kind is DeliveryKind.ARTIFACT and not command.attachments:
+        return 1, False
+    if command.attachments:
+        has_text = bool(command.text.strip()) or command.kind is DeliveryKind.TERMINAL
+        return len(command.attachments), has_text
+    return 0, bool(command.text.strip())
+
+
 def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
     mapping: dict[CommandStatus, DeliveryPartStatus] = {
         CommandStatus.DELIVERED: "DELIVERED",
@@ -1813,6 +1840,25 @@ def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
         CommandStatus.EXPIRED: "CANCELLED",
     }
     return mapping.get(status)
+
+
+_STORED_RECEIPT_STATUSES = frozenset(
+    {
+        CommandStatus.DELIVERED,
+        CommandStatus.DEGRADED,
+        CommandStatus.UNKNOWN,
+        CommandStatus.FAILED,
+    }
+)
+_SUCCESSFUL_RECEIPT_STATUSES = frozenset(
+    {CommandStatus.DELIVERED, CommandStatus.DEGRADED}
+)
+_JUDGEMENTS_BY_RECEIPT_STATUS: dict[CommandStatus, frozenset[str]] = {
+    CommandStatus.DELIVERED: frozenset({"DELIVERED"}),
+    CommandStatus.DEGRADED: frozenset({"DEGRADED"}),
+    CommandStatus.UNKNOWN: frozenset({"UNKNOWN"}),
+    CommandStatus.FAILED: frozenset({"FAILED", "CANCELLED"}),
+}
 
 
 _NO_RECEIPT_STATUSES = frozenset(

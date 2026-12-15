@@ -113,3 +113,37 @@ def test_command_result_payload_keeps_parts_for_redis_replay() -> None:
         "CANCELLED",
     ]
     assert payload["status"] == "FAILED"
+
+
+async def test_receipt_epoch_is_monotonic_on_write(redis: Redis) -> None:
+    store = ReplyStore(redis)
+    tenant, key = f"t-{uuid.uuid4()}", f"execution:{uuid.uuid4()}:final"
+    await store.remember_delivery(
+        tenant_id=tenant,
+        delivery_key=key,
+        delivery_epoch=5,
+        status="DELIVERED",
+        detail="latest",
+    )
+    await store.remember_delivery(
+        tenant_id=tenant,
+        delivery_key=key,
+        delivery_epoch=2,
+        status="FAILED",
+        detail="stale",
+        parts=(DeliveryPart(kind="ATTACHMENT", ordinal=1, status="FAILED"),),
+    )
+    receipt = await store.delivery_receipt(tenant_id=tenant, delivery_key=key)
+    assert receipt is not None
+    assert receipt["delivery_epoch"] == "5"
+    assert receipt["status"] == "DELIVERED"
+    assert receipt["detail"] == "latest"
+    await store.remember_delivery(
+        tenant_id=tenant,
+        delivery_key=key,
+        delivery_epoch=5,
+        status="DELIVERED",
+        detail="same epoch final",
+    )
+    receipt = await store.delivery_receipt(tenant_id=tenant, delivery_key=key)
+    assert receipt is not None and receipt["detail"] == "same epoch final"

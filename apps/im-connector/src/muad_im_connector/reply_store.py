@@ -39,6 +39,18 @@ end
 return 0
 """
 
+# Persist a receipt only when it does not move the delivery epoch backwards.
+_REMEMBER_DELIVERY = """
+local current = redis.call('HGET', KEYS[1], 'delivery_epoch')
+if current and tonumber(current) and tonumber(current) > tonumber(ARGV[1]) then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'delivery_epoch', ARGV[1], 'status', ARGV[2],
+  'code', ARGV[3], 'detail', ARGV[4], 'fallback_url', ARGV[5], 'parts', ARGV[6])
+redis.call('EXPIRE', KEYS[1], ARGV[7])
+return 1
+"""
+
 # Remove only our own in-flight intent; a higher epoch or terminal receipt stays frozen.
 _CLEAR_DELIVERY_ATTEMPT = """
 if redis.call('HGET', KEYS[1], 'delivery_epoch') == ARGV[1]
@@ -463,26 +475,29 @@ class ReplyStore:
         detail: str = "",
         fallback_url: str | None = None,
         parts: Sequence[DeliveryPart] = (),
-    ) -> None:
+    ) -> bool:
         key = self.delivery_key(tenant_id, delivery_key, target_key)
-        async with self._redis.pipeline(transaction=False) as pipe:
-            pipe.hset(
+        parts_json = json.dumps(
+            [part.model_dump(mode="json") for part in parts],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        result = await cast(
+            Awaitable[Any],
+            self._redis.eval(
+                _REMEMBER_DELIVERY,
+                1,
                 key,
-                mapping={
-                    "delivery_epoch": delivery_epoch,
-                    "status": status,
-                    "code": code,
-                    "detail": detail,
-                    "fallback_url": fallback_url or "",
-                    "parts": json.dumps(
-                        [part.model_dump(mode="json") for part in parts],
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ),
-                },
-            )
-            pipe.expire(key, DEFAULT_DELIVERY_TTL_SEC)
-            await pipe.execute()
+                str(delivery_epoch),
+                status,
+                code,
+                detail,
+                fallback_url or "",
+                parts_json,
+                str(DEFAULT_DELIVERY_TTL_SEC),
+            ),
+        )
+        return bool(result)
 
     async def clear_delivery_attempt(
         self,

@@ -91,7 +91,11 @@ def aggregate_parts(parts: Sequence[DeliveryPart]) -> DeliveryPartStatus | None:
 
 
 def judge_response(
-    response: DeliveryResponse, *, expected_attachments: int = 0
+    response: DeliveryResponse,
+    *,
+    expected_attachments: int = 0,
+    expected_text: bool = False,
+    require_complete: bool = False,
 ) -> DeliveryJudgement:
     """Interpret the strict envelope plus part evidence with one normalized decision table."""
     parts = validate_parts(response.parts)
@@ -104,6 +108,10 @@ def judge_response(
     outcome = response.outcome
     if outcome is None and response.accepted and response.delivered:
         outcome = aggregated or "DELIVERED"
+    if require_complete and not _complete_evidence_shape_ok(
+        outcome, parts, expected_attachments, expected_text
+    ):
+        return DeliveryJudgement("UNKNOWN", parts, reason)
     if outcome in _SUCCESS_OUTCOMES:
         return _judge_success(
             response, outcome, parts, aggregated, expected_attachments, reason
@@ -113,6 +121,29 @@ def judge_response(
             response, outcome, parts, aggregated, expected_attachments, reason
         )
     return DeliveryJudgement("UNKNOWN", parts, reason)
+
+
+def _complete_evidence_shape_ok(
+    outcome: DeliveryOutcome | None,
+    parts: Sequence[DeliveryPart],
+    expected_attachments: int,
+    expected_text: bool,
+) -> bool:
+    if expected_attachments <= 0:
+        if not parts:
+            return True
+        return _matches_expected_shape(parts, 0, expected_text)
+    if outcome == "UNKNOWN" and not parts:
+        return True
+    return bool(parts) and _matches_expected_shape(parts, expected_attachments, expected_text)
+
+
+def _matches_expected_shape(
+    parts: Sequence[DeliveryPart], expected_attachments: int, expected_text: bool
+) -> bool:
+    attachment_count = sum(1 for part in parts if part.kind == "ATTACHMENT")
+    text_count = sum(1 for part in parts if part.kind == "TEXT")
+    return attachment_count == expected_attachments and text_count == (1 if expected_text else 0)
 
 
 def _attachment_evidence_matches(
