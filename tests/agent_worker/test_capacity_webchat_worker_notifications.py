@@ -265,6 +265,7 @@ def _snapshot(
                 "storage_key": "skills/b268/probe.zip",
                 "checksum": SKILL_CHECKSUM,
                 "source": "ADMIN",
+                "risk_level": "normal",
                 "workspace": {
                     "tenant_id": tenant_id,
                     "user_id": str(user_id),

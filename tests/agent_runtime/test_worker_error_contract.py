@@ -353,6 +353,7 @@ async def test_allowed_values_are_checked_against_the_latest_skill_contract() ->
         checksum="sha256:" + "c" * 64,
         storage_key="skills/demo.tar.gz",
         execution_mode=SkillExecutionMode.SYNC,
+        risk_level="normal",
         frontmatter={
             "invocation_contract": {
                 "version": 1,

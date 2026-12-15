@@ -311,6 +311,7 @@ def _snapshot_inputs() -> tuple[ResolvedAgent, ResolvedModel, ResolvedSkill, Wor
             checksum="sha256:" + "a" * 64,
             storage_key="skills/my-skill/1.0.0/skill.zip",
             source=SkillSource.ADMIN,
+            risk_level="normal",
         ),
         WorkspaceRef(tenant_id="tenant-1", user_id=uuid.uuid4(), agent_id=agent.id),
     )

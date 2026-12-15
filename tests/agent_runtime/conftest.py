@@ -186,6 +186,7 @@ def resolved(tenant: TenantContext) -> ResolveDefinitionResponse:
                 storage_key="skills/demo/policy-check.zip",
                 execution_mode="SYNC",
                 source="ADMIN",
+                risk_level="normal",
             )
         ],
         mcp_servers=[

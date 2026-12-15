@@ -45,6 +45,7 @@ async def test_worker_uses_frozen_argv_without_changing_input(
                                  "budget": {"execution_timeout_sec": _TIMEOUT_SEC}, "skills": [{
             "artifact_id": str(env.skill.artifact_id), "checksum": env.skill.checksum,
             "storage_key": env.skill.storage_key, "source": "ADMIN", "platforms": [],
+            "risk_level": "normal",
             "workspace": {"tenant_id": "cli-test", "user_id": str(uuid4()), "agent_id": str(uuid4())},
         }]},
     )

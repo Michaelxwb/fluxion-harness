@@ -281,6 +281,7 @@ def _fill_snapshot_contract(values: dict[str, Any]) -> None:
         if not isinstance(skill, dict):
             continue
         skill.setdefault("source", "ADMIN")
+        skill.setdefault("risk_level", "normal")
         skill.setdefault(
             "workspace",
             {

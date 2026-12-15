@@ -141,6 +141,7 @@ def _skill() -> ResolvedSkill:
         checksum="sha256:" + "c" * 64,
         storage_key="skills/weekly-report.tar.gz",
         execution_mode=SkillExecutionMode.SYNC,
+        risk_level="normal",
         frontmatter={
             "invocation_contract": {
                 "version": 1,

@@ -195,6 +195,7 @@ def _env_for(
             {"invocation_contract": contract} if contract is not None else {}
         ),
         source="ADMIN",
+        risk_level="normal",
     )
     cache = SkillArtifactCache(NfsArtifactStore(artifact_root), tmp_path / "cache")
     registry = build_skill_registry(
@@ -960,6 +961,7 @@ def _registry_with_keys(tmp_path: Path, *keys: str) -> ToolRegistry:
             storage_key=f"skills/{key}/1.0.0/skill.zip",
             execution_mode="SYNC",
             source="ADMIN",
+            risk_level="normal",
         )
         for key in keys
     )
@@ -1327,7 +1329,7 @@ async def test_sync_review_binds_authorized_draft_revision_to_real_findings(
     skill = ResolvedSkill(
         skill_id=uuid.uuid4(), artifact_id=uuid.uuid4(), key="self-skill-review",
         name="self-skill-review", description="review", version="1.0.0", checksum=checksum,
-        source="ADMIN", storage_key="skill.zip",
+        source="ADMIN", storage_key="skill.zip", risk_level="normal",
         frontmatter={"result_contract": {
             "version": 1, "profile": "skill-review", "checksum": checksum,
             "entrypoint": "scripts/check.py",
