@@ -147,3 +147,96 @@ async def test_receipt_epoch_is_monotonic_on_write(redis: Redis) -> None:
     )
     receipt = await store.delivery_receipt(tenant_id=tenant, delivery_key=key)
     assert receipt is not None and receipt["detail"] == "same epoch final"
+
+
+async def test_start_attempt_atomically_checks_placement_and_receipt(redis: Redis) -> None:
+    store = ReplyStore(redis)
+    tenant = f"t-{uuid.uuid4()}"
+    key = f"execution:{uuid.uuid4()}:final"
+    owner_a = uuid.uuid4().hex
+    assert await store.start_delivery_attempt(
+        tenant_id=tenant,
+        delivery_key=key,
+        owner=owner_a,
+        delivery_epoch=2,
+        code="X",
+        detail="attempt",
+    ) is True
+    receipt = await store.delivery_receipt(tenant_id=tenant, delivery_key=key)
+    assert receipt is not None
+    assert receipt["status"] == "UNKNOWN"
+    assert receipt["delivery_epoch"] == "2"
+    assert receipt["delivery_owner"] == owner_a
+
+    # Placement expired / taken over: another owner cannot overwrite UNKNOWN intent.
+    await redis.delete(store.delivery_inflight_key(tenant, key))
+    owner_b = uuid.uuid4().hex
+    assert await store.start_delivery_attempt(
+        tenant_id=tenant,
+        delivery_key=key,
+        owner=owner_b,
+        delivery_epoch=3,
+        code="X",
+        detail="stale",
+    ) is False
+    receipt = await store.delivery_receipt(tenant_id=tenant, delivery_key=key)
+    assert receipt is not None and receipt["delivery_epoch"] == "2"
+    assert receipt["delivery_owner"] == owner_a
+
+    assert await store.remember_delivery(
+        tenant_id=tenant,
+        delivery_key=key,
+        delivery_epoch=2,
+        status="DELIVERED",
+        detail="done",
+        delivery_owner=owner_a,
+    ) is True
+    owner_c = uuid.uuid4().hex
+    assert await store.start_delivery_attempt(
+        tenant_id=tenant,
+        delivery_key=key,
+        owner=owner_c,
+        delivery_epoch=4,
+        code="X",
+        detail="too late",
+    ) is False
+
+
+async def test_progress_parts_are_incremental_and_finalized(redis: Redis) -> None:
+    store = ReplyStore(redis)
+    tenant = f"t-{uuid.uuid4()}"
+    key = f"execution:{uuid.uuid4()}:final"
+    owner = uuid.uuid4().hex
+    assert await store.start_delivery_attempt(
+        tenant_id=tenant,
+        delivery_key=key,
+        owner=owner,
+        delivery_epoch=1,
+    ) is True
+    first = DeliveryPart(kind="TEXT", ordinal=0, status="DELIVERED")
+    second = DeliveryPart(kind="ATTACHMENT", ordinal=1, status="DELIVERED")
+    assert await store.record_delivery_part(
+        tenant_id=tenant, delivery_key=key, owner=owner, delivery_epoch=1, part=first
+    ) is True
+    assert await store.record_delivery_part(
+        tenant_id=tenant, delivery_key=key, owner=owner, delivery_epoch=1, part=second
+    ) is True
+    receipt = await store.delivery_receipt(tenant_id=tenant, delivery_key=key)
+    assert receipt is not None
+    import json
+
+    assert [item["ordinal"] for item in json.loads(receipt["parts"])] == [0, 1]
+    assert "part:0" not in receipt
+
+    assert await store.remember_delivery(
+        tenant_id=tenant,
+        delivery_key=key,
+        delivery_epoch=1,
+        status="DELIVERED",
+        parts=(first, second),
+        delivery_owner=owner,
+    ) is True
+    raw = await redis.hgetall(store.delivery_key(tenant, key))
+    assert not any(name.startswith("part:") for name in raw)
+    receipt = await store.delivery_receipt(tenant_id=tenant, delivery_key=key)
+    assert receipt is not None and receipt["status"] == "DELIVERED"

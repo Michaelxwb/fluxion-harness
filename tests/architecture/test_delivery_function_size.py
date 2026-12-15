@@ -15,6 +15,7 @@ TARGETS = {
         "_artifact",
         "_delta",
         "_handle_entry",
+        "_parse_receipt",
     ),
     "packages/message-delivery/src/muad_message_delivery/receipts.py": ("judge_response",),
     "scripts/delivery_cutover.py": ("inventory",),

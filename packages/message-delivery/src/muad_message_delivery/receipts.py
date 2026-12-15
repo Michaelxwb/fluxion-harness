@@ -133,12 +133,12 @@ def _complete_evidence_shape_ok(
     expected_attachments: int,
     expected_text: bool,
 ) -> bool:
+    if outcome == "UNKNOWN":
+        return True
     if expected_attachments <= 0:
         if not parts:
             return True
         return _matches_expected_shape(parts, 0, expected_text)
-    if outcome == "UNKNOWN" and not parts:
-        return True
     return bool(parts) and _matches_expected_shape(parts, expected_attachments, expected_text)
 
 

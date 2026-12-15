@@ -449,6 +449,8 @@ async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
             ),
             replies=SimpleNamespace(  # type: ignore[arg-type]
                 delivery_receipt=AsyncMock(return_value=None),
+                start_delivery_attempt=AsyncMock(return_value=1),
+                record_delivery_part=AsyncMock(return_value=True),
                 remember_delivery=AsyncMock(return_value=True),
                 clear_delivery_attempt=AsyncMock(return_value=True),
                 reserve_delivery=AsyncMock(return_value=True),

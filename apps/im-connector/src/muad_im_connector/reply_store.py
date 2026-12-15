@@ -39,14 +39,80 @@ end
 return 0
 """
 
-# Persist a receipt only when it does not move the delivery epoch backwards.
-_REMEMBER_DELIVERY = """
-local current = redis.call('HGET', KEYS[1], 'delivery_epoch')
-if current and tonumber(current) and tonumber(current) > tonumber(ARGV[1]) then
+# Acquire placement, check receipt eligibility and write intent in one cluster-safe step.
+_START_DELIVERY_ATTEMPT = """
+local acquired = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[6])
+if not acquired then
   return 0
 end
+local new_epoch = tonumber(ARGV[2])
+local current_raw = redis.call('HGET', KEYS[2], 'delivery_epoch')
+local current_status = redis.call('HGET', KEYS[2], 'status')
+if current_status then
+  local current_epoch = tonumber(current_raw)
+  local blocking = redis.call('HGET', KEYS[2], 'blocking')
+  local retryable_failure = current_status == 'FAILED' and blocking == '0'
+    and current_epoch ~= nil
+    and (current_epoch < new_epoch or (new_epoch == 0 and current_epoch == 0))
+  if not retryable_failure then
+    redis.call('DEL', KEYS[1])
+    return -1
+  end
+end
+for _, field in ipairs(redis.call('HKEYS', KEYS[2])) do
+  if string.sub(field, 1, 5) == 'part:' then
+    redis.call('HDEL', KEYS[2], field)
+  end
+end
+redis.call('HDEL', KEYS[2], 'parts')
+redis.call('HSET', KEYS[2], 'delivery_epoch', ARGV[2], 'status', 'UNKNOWN',
+  'code', ARGV[3], 'detail', ARGV[4], 'fallback_url', '', 'blocking', '1',
+  'delivery_owner', ARGV[1], 'parts', '[]')
+redis.call('EXPIRE', KEYS[2], ARGV[5])
+return 1
+"""
+
+# Persist only the newly completed part; ownership/epoch must still match our intent.
+_RECORD_DELIVERY_PART = """
+if redis.call('HGET', KEYS[1], 'status') ~= 'UNKNOWN'
+    or redis.call('HGET', KEYS[1], 'delivery_epoch') ~= ARGV[2]
+    or redis.call('HGET', KEYS[1], 'delivery_owner') ~= ARGV[1] then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'part:' .. ARGV[3], ARGV[4])
+return 1
+"""
+
+# Persist a final receipt without moving epoch/status backwards or clobbering another attempt.
+_REMEMBER_DELIVERY = """
+local new_epoch = tonumber(ARGV[1])
+local current_status = redis.call('HGET', KEYS[1], 'status')
+local current_epoch = tonumber(redis.call('HGET', KEYS[1], 'delivery_epoch') or '')
+local current_owner = redis.call('HGET', KEYS[1], 'delivery_owner') or ''
+if current_status then
+  local finishing_own_intent = current_status == 'UNKNOWN'
+    and ARGV[9] ~= '' and current_owner == ARGV[9] and current_epoch == new_epoch
+  if current_epoch and current_epoch > new_epoch then
+    return 0
+  end
+  if not finishing_own_intent then
+    if current_epoch == new_epoch then
+      if current_status ~= ARGV[2] then
+        return 0
+      end
+    elseif current_status ~= 'FAILED' then
+      return 0
+    end
+  end
+end
+for _, field in ipairs(redis.call('HKEYS', KEYS[1])) do
+  if string.sub(field, 1, 5) == 'part:' then
+    redis.call('HDEL', KEYS[1], field)
+  end
+end
 redis.call('HSET', KEYS[1], 'delivery_epoch', ARGV[1], 'status', ARGV[2],
-  'code', ARGV[3], 'detail', ARGV[4], 'fallback_url', ARGV[5], 'parts', ARGV[6])
+  'code', ARGV[3], 'detail', ARGV[4], 'fallback_url', ARGV[5],
+  'parts', ARGV[6], 'blocking', ARGV[8], 'delivery_owner', ARGV[9])
 redis.call('EXPIRE', KEYS[1], ARGV[7])
 return 1
 """
@@ -54,12 +120,12 @@ return 1
 # Remove only our own in-flight intent; a higher epoch or terminal receipt stays frozen.
 _CLEAR_DELIVERY_ATTEMPT = """
 if redis.call('HGET', KEYS[1], 'delivery_epoch') == ARGV[1]
-    and redis.call('HGET', KEYS[1], 'status') == 'UNKNOWN' then
+    and redis.call('HGET', KEYS[1], 'status') == 'UNKNOWN'
+    and (ARGV[2] == '' or redis.call('HGET', KEYS[1], 'delivery_owner') == ARGV[2]) then
   return redis.call('DEL', KEYS[1])
 end
 return 0
 """
-
 
 # Keep the original target after a stream has started, including on redelivery.
 _REMEMBER_MESSAGE = """
@@ -403,11 +469,12 @@ class ReplyStore:
     ) -> str:
         """投递回执键：同一逻辑投递键对**不同目标**必须各自仲裁。
 
-        `target_key` 是渠道中立的稳定目标身份（Gateway 用 `WECOM:<route-hash>` 区分
-        bot/会话）。缺省时保留旧键形状——单目标旧调用与既有回执的语义不变。
+        Hash tag 让占位与回执落在同一 Redis Cluster slot，多键 Lua 才能原子校验。
         """
-        base = f"muad:im:delivery:{tenant_id}:{delivery_key}"
-        return base if target_key is None else f"{base}:{target_key}"
+        identity = f"{tenant_id}:{delivery_key}"
+        if target_key is not None:
+            identity = f"{identity}:{target_key}"
+        return f"muad:im:delivery:{{{identity}}}"
 
     @staticmethod
     def delivery_inflight_key(
@@ -461,7 +528,72 @@ class ReplyStore:
             )
             for key, value in raw.items()
         }
+        progress: list[tuple[int, dict[str, Any]]] = []
+        for field in [name for name in decoded if name.startswith("part:")]:
+            value = decoded.pop(field)
+            try:
+                progress.append((int(field[5:]), json.loads(value)))
+            except (ValueError, TypeError):
+                continue
+        if progress:
+            progress.sort()
+            decoded["parts"] = json.dumps(
+                [part for _, part in progress],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         return decoded
+
+    async def start_delivery_attempt(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        owner: str,
+        delivery_epoch: int,
+        code: str = "",
+        detail: str = "",
+        receipt_ttl_sec: int = DEFAULT_DELIVERY_TTL_SEC,
+    ) -> bool:
+        """Atomically reserve placement, validate receipt/epoch and write UNKNOWN intent."""
+        return bool(
+            await self.remember_delivery(
+                tenant_id=tenant_id,
+                delivery_key=delivery_key,
+                target_key=target_key,
+                delivery_epoch=delivery_epoch,
+                status="UNKNOWN",
+                code=code,
+                detail=detail,
+                parts=(),
+                delivery_owner=owner,
+                atomic_start=True,
+                receipt_ttl_sec=receipt_ttl_sec,
+            )
+        )
+
+    async def record_delivery_part(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        owner: str,
+        delivery_epoch: int,
+        part: DeliveryPart,
+    ) -> bool:
+        return bool(
+            await self.remember_delivery(
+                tenant_id=tenant_id,
+                delivery_key=delivery_key,
+                target_key=target_key,
+                delivery_epoch=delivery_epoch,
+                status="UNKNOWN",
+                delivery_owner=owner,
+                atomic_part=part,
+            )
+        )
 
     async def remember_delivery(
         self,
@@ -475,12 +607,115 @@ class ReplyStore:
         detail: str = "",
         fallback_url: str | None = None,
         parts: Sequence[DeliveryPart] = (),
+        delivery_owner: str | None = None,
+        atomic_start: bool = False,
+        atomic_part: DeliveryPart | None = None,
+        receipt_ttl_sec: int = DEFAULT_DELIVERY_TTL_SEC,
     ) -> bool:
         key = self.delivery_key(tenant_id, delivery_key, target_key)
+        if atomic_start:
+            return await self._start_attempt_script(
+                key,
+                tenant_id,
+                delivery_key,
+                target_key,
+                delivery_owner or "",
+                delivery_epoch,
+                code,
+                detail,
+                receipt_ttl_sec,
+            )
+        if atomic_part is not None:
+            return await self._record_part_script(
+                key, delivery_owner or "", delivery_epoch, atomic_part
+            )
+        return await self._write_final_receipt(
+            key,
+            delivery_epoch,
+            status,
+            code,
+            detail,
+            fallback_url,
+            parts,
+            delivery_owner,
+            receipt_ttl_sec,
+        )
+
+    async def _start_attempt_script(
+        self,
+        key: str,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None,
+        owner: str,
+        delivery_epoch: int,
+        code: str,
+        detail: str,
+        receipt_ttl_sec: int,
+    ) -> bool:
+        placement_key = self.delivery_inflight_key(
+            tenant_id, delivery_key, target_key
+        )
+        result = await cast(
+            Awaitable[Any],
+            self._redis.eval(
+                _START_DELIVERY_ATTEMPT,
+                2,
+                placement_key,
+                key,
+                owner,
+                str(delivery_epoch),
+                code,
+                detail,
+                str(receipt_ttl_sec),
+                str(DEFAULT_DELIVERY_INFLIGHT_TTL_SEC),
+            ),
+        )
+        return int(result) == 1
+
+    async def _record_part_script(
+        self,
+        key: str,
+        owner: str,
+        delivery_epoch: int,
+        part: DeliveryPart,
+    ) -> bool:
+        part_json = json.dumps(
+            part.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")
+        )
+        result = await cast(
+            Awaitable[Any],
+            self._redis.eval(
+                _RECORD_DELIVERY_PART,
+                1,
+                key,
+                owner,
+                str(delivery_epoch),
+                str(part.ordinal),
+                part_json,
+            ),
+        )
+        return bool(result)
+
+    async def _write_final_receipt(
+        self,
+        key: str,
+        delivery_epoch: int,
+        status: str,
+        code: str,
+        detail: str,
+        fallback_url: str | None,
+        parts: Sequence[DeliveryPart],
+        delivery_owner: str | None,
+        receipt_ttl_sec: int,
+    ) -> bool:
         parts_json = json.dumps(
             [part.model_dump(mode="json") for part in parts],
             ensure_ascii=False,
             separators=(",", ":"),
+        )
+        blocking = status in {"DELIVERED", "DEGRADED", "UNKNOWN"} or any(
+            part.status in {"DELIVERED", "DEGRADED", "UNKNOWN"} for part in parts
         )
         result = await cast(
             Awaitable[Any],
@@ -494,7 +729,9 @@ class ReplyStore:
                 detail,
                 fallback_url or "",
                 parts_json,
-                str(DEFAULT_DELIVERY_TTL_SEC),
+                str(receipt_ttl_sec),
+                "1" if blocking else "0",
+                delivery_owner or "",
             ),
         )
         return bool(result)
@@ -506,12 +743,15 @@ class ReplyStore:
         delivery_key: str,
         target_key: str | None = None,
         delivery_epoch: int,
+        owner: str | None = None,
     ) -> bool:
-        """A retryable pre-send result removes only this epoch's intent marker."""
+        """A retryable pre-send result removes only this owner's intent marker."""
         key = self.delivery_key(tenant_id, delivery_key, target_key)
         result = await cast(
             Awaitable[Any],
-            self._redis.eval(_CLEAR_DELIVERY_ATTEMPT, 1, key, str(delivery_epoch)),
+            self._redis.eval(
+                _CLEAR_DELIVERY_ATTEMPT, 1, key, str(delivery_epoch), owner or ""
+            ),
         )
         return bool(result)
 

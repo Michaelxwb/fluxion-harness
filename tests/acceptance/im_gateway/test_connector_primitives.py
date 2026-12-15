@@ -1698,3 +1698,276 @@ async def test_incomplete_or_contradictory_receipt_blocks_resend(
         assert channel.artifacts == []
     finally:
         await manager.release(lease)
+
+
+async def test_stale_executor_cannot_send_after_takeover(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    real_store = ReplyStore(redis)
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:atomic-takeover"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _PausingStore(ReplyStore):
+        async def start_delivery_attempt(self, **kwargs: object) -> int:
+            entered.set()
+            await release.wait()
+            return await super().start_delivery_attempt(**kwargs)  # type: ignore[arg-type]
+
+    store_a = _PausingStore(redis)
+    channel_a = RecordingChannel()
+    channel_b = RecordingChannel()
+    executor_a = CommandExecutor(
+        adapter=channel_a, leases=manager, replies=store_a, owner_id=manager.owner_id
+    )
+    executor_b = CommandExecutor(
+        adapter=channel_b, leases=manager, replies=real_store, owner_id=manager.owner_id
+    )
+    first = _command(
+        DeliveryKind.TEXT,
+        text="hello",
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=2,
+        epoch=lease.epoch,
+    )
+    second = first.model_copy(update={"command_id": uuid.uuid4(), "delivery_epoch": 3})
+    try:
+        task_a = asyncio.create_task(executor_a.execute(first))
+        async with asyncio.timeout(5):
+            await entered.wait()
+        result_b = await executor_b.execute(second)
+        assert result_b.status is CommandStatus.DELIVERED
+        assert channel_b.actives == ["hello"]
+        release.set()
+        result_a = await task_a
+        assert result_a.status is CommandStatus.DELIVERED
+        assert channel_a.actives == []
+        receipt = await real_store.delivery_receipt(
+            tenant_id=TENANT, delivery_key=key, target_key=target
+        )
+        assert receipt is not None
+        assert receipt["delivery_epoch"] == "3"
+        assert receipt["delivery_owner"]
+    finally:
+        release.set()
+        await manager.release(lease)
+
+
+async def test_progress_persistence_failure_keeps_sent_evidence_and_stops(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+
+    class _FailingProgressStore(ReplyStore):
+        def __init__(self, client: Redis) -> None:
+            super().__init__(client)
+            self.fail_once = True
+
+        async def record_delivery_part(self, **kwargs: object) -> bool:
+            if self.fail_once:
+                self.fail_once = False
+                raise ConnectionError("progress write failed")
+            return await super().record_delivery_part(**kwargs)  # type: ignore[arg-type]
+
+    replies = _FailingProgressStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:progress-failure"
+    command = _command(
+        DeliveryKind.TEXT,
+        text="hello",
+        attachments=(_artifact_ref("p1.pdf"), _artifact_ref("p2.pdf")),
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    try:
+        result = await executor.execute(command)
+        assert result.status is CommandStatus.UNKNOWN
+        assert [(part.kind, part.ordinal, part.status) for part in result.parts] == [
+            ("TEXT", 0, "DELIVERED")
+        ]
+        assert channel.actives == ["hello"]
+        assert channel.artifacts == []
+        receipt = await replies.delivery_receipt(
+            tenant_id=TENANT, delivery_key=key, target_key=target
+        )
+        assert receipt is not None and receipt["status"] == "UNKNOWN"
+        assert [part["kind"] for part in json.loads(receipt["parts"])] == ["TEXT"]
+        replay = await executor.execute(
+            command.model_copy(update={"command_id": uuid.uuid4()})
+        )
+        assert replay.status is CommandStatus.UNKNOWN
+        assert channel.actives == ["hello"]
+        assert channel.artifacts == []
+    finally:
+        await manager.release(lease)
+
+
+async def test_twenty_attachment_progress_writes_stay_incremental(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+
+    class _TrackingStore(ReplyStore):
+        def __init__(self, client: Redis) -> None:
+            super().__init__(client)
+            self.start_calls = 0
+            self.remember_calls = 0
+            self.progress_calls = 0
+            self.part_bytes = 0
+
+        async def record_delivery_part(self, **kwargs: object) -> bool:
+            self.progress_calls += 1
+            part = kwargs["part"]
+            self.part_bytes += len(
+                json.dumps(part.model_dump(mode="json"), separators=(",", ":"))  # type: ignore[union-attr]
+            )
+            return await super().record_delivery_part(**kwargs)  # type: ignore[arg-type]
+
+        async def remember_delivery(self, **kwargs: object) -> bool:
+            if kwargs.get("atomic_start"):
+                self.start_calls += 1
+            elif kwargs.get("atomic_part") is None:
+                self.remember_calls += 1
+                parts = kwargs.get("parts") or ()
+                self.part_bytes += len(
+                    json.dumps(
+                        [part.model_dump(mode="json") for part in parts],  # type: ignore[union-attr]
+                        separators=(",", ":"),
+                    )
+                )
+            return await super().remember_delivery(**kwargs)  # type: ignore[arg-type]
+
+    replies = _TrackingStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:twenty"
+    attachments = tuple(_artifact_ref(f"many-{index}.pdf") for index in range(20))
+    command = _command(
+        DeliveryKind.TEXT,
+        text="hello",
+        attachments=attachments,
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    try:
+        result = await executor.execute(command)
+        assert result.status is CommandStatus.DELIVERED
+        assert len(result.parts) == 21
+        assert replies.start_calls == 1
+        assert replies.progress_calls == 20
+        assert replies.remember_calls == 1
+        assert replies.part_bytes < 8_000
+        raw = await redis.hgetall(replies.delivery_key(TENANT, key, target))
+        assert not any(name.startswith("part:") for name in raw)
+    finally:
+        await manager.release(lease)
+
+
+async def test_dead_letter_failure_is_retried_without_resending(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    stream_key = outbound_stream_key_for(TENANT, BOT)
+    await redis.delete(stream_key, outbound_cursor_key(TENANT, BOT), outbound_dead_stream_key())
+
+    class _FlakyDeadLetterRedis:
+        def __init__(self, inner: Redis) -> None:
+            self._inner = inner
+            self.failed = False
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        async def xadd(self, name: str, *args: object, **kwargs: object):  # type: ignore[override]
+            if name == outbound_dead_stream_key() and not self.failed:
+                self.failed = True
+                raise ConnectionError("dead-letter xadd failed")
+            return await self._inner.xadd(name, *args, **kwargs)
+
+    class _AlwaysRejectedChannel(RecordingChannel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts = 0
+
+        async def send_active(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
+            self.attempts += 1
+            raise SendRejected("40008")
+
+    channel = _AlwaysRejectedChannel()
+    executor = CommandExecutor(
+        adapter=channel,
+        leases=manager,
+        replies=ReplyStore(redis),
+        owner_id=manager.owner_id,
+    )
+    runner = OutboundRunner(
+        _FlakyDeadLetterRedis(redis),  # type: ignore[arg-type]
+        executor=executor,
+        leases=manager,
+        batch=8,
+        max_age_sec=600,
+    )
+    runner.set_bots(((TENANT, BOT),))
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:dead-letter"
+    command = _command(
+        DeliveryKind.TEXT,
+        text="reject me",
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    await redis.xadd(
+        stream_key, {"event": command.model_dump_json()}, maxlen=1000, approximate=True
+    )
+    task = asyncio.create_task(runner.run_forever())
+    try:
+        async with asyncio.timeout(5):
+            while not await redis.exists(command_result_key(command.command_id)):
+                await asyncio.sleep(0.05)
+        result = json.loads(await redis.get(command_result_key(command.command_id)))
+        assert result["status"] == "FAILED"
+        assert channel.attempts == 1
+        assert await redis.xlen(outbound_dead_stream_key()) == 1
+    finally:
+        runner.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await redis.delete(stream_key, outbound_cursor_key(TENANT, BOT), outbound_dead_stream_key())
+        await manager.release(lease)
+
+
+async def test_rejected_atomic_attempt_stops_before_channel(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+
+    async def _reject_remember(**kwargs: object) -> bool:
+        return False
+
+    replies.remember_delivery = _reject_remember  # type: ignore[method-assign]
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    command = _command(
+        DeliveryKind.TEXT,
+        text="must-not-send",
+        delivery_key=f"execution:{uuid.uuid4()}:final",
+        target_key="WECOM:rejected",
+        delivery_epoch=2,
+        epoch=lease.epoch,
+    )
+    try:
+        result = await executor.execute(command)
+        assert result.status is CommandStatus.RETRY
+        assert channel.actives == []
+        assert channel.artifacts == []
+    finally:
+        await manager.release(lease)
