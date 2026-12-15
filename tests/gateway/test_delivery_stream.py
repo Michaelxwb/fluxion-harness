@@ -282,6 +282,25 @@ async def test_stream_enqueue_failure_is_explicit() -> None:
     assert data["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
 
 
+async def test_stream_result_read_failure_after_enqueue_is_unknown() -> None:
+    class _ReadFailureStreams(_Streams):
+        async def await_result(self, command_id: Any, *, timeout_sec: float) -> Any:
+            raise DeliveryStreamsError("redis read down after enqueue")
+
+    dedupe = InMemoryDedupeStore()
+    streams = _ReadFailureStreams()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client:
+        response = await client.post(DELIVERIES_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "UNKNOWN"
+    assert data["error_code"] == "DELIVERY_OUTCOME_UNKNOWN"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is True
+
+
 async def test_degraded_artifact_result_surfaces_outcome_and_adapter_route_key() -> None:
     ref = _artifact()
     streams = _Streams(

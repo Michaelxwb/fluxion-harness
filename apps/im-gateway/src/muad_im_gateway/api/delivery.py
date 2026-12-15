@@ -357,15 +357,24 @@ async def _deliver_via_stream(
     command = await _build_command(verified, catalog, settings_client)
     try:
         await streams.enqueue(command)
-        result = await streams.await_result(command.command_id, timeout_sec=wait_sec)
     except DeliveryStreamsError as exc:
-        logger.warning("delivery_stream_failed delivery_key=%s error=%s", body.delivery_key, exc)
+        logger.warning("delivery_stream_enqueue_failed delivery_key=%s error=%s", body.delivery_key, exc)
         await _release(held, body.delivery_key)
         return DeliveryEnvelope(
             accepted=False,
             delivered=False,
             outcome="NOT_SENT",
             error_code="DELIVERY_STREAM_UNAVAILABLE",
+        )
+    try:
+        result = await streams.await_result(command.command_id, timeout_sec=wait_sec)
+    except DeliveryStreamsError as exc:
+        logger.warning("delivery_stream_result_failed delivery_key=%s error=%s", body.delivery_key, exc)
+        return DeliveryEnvelope(
+            accepted=False,
+            delivered=False,
+            outcome="UNKNOWN",
+            error_code="DELIVERY_OUTCOME_UNKNOWN",
         )
     if result is None:
         logger.warning("delivery_stream_result_timeout delivery_key=%s", body.delivery_key)

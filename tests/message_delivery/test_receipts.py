@@ -221,3 +221,34 @@ def test_form_only_degraded_text_with_delivered_attachment_is_degraded() -> None
         parts=[part("ATTACHMENT", 1, "DELIVERED")],
     )
     assert judge_response(payload, expected_attachments=1).outcome == "DEGRADED"
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (response(accepted=False, delivered=False, outcome="NOT_SENT"), "NOT_SENT"),
+        (response(accepted=False, delivered=False, outcome="FAILED"), "FAILED"),
+        (response(accepted=False, delivered=False, outcome="CANCELLED"), "CANCELLED"),
+    ],
+)
+def test_attachment_definite_non_delivery_keeps_its_outcome(
+    payload: DeliveryResponse, expected: str
+) -> None:
+    assert judge_response(payload, expected_attachments=1).outcome == expected
+
+
+def test_missing_outcome_attachment_degraded_requires_fallback_url() -> None:
+    payload = response(
+        outcome=None,
+        parts=[part("ATTACHMENT", 1, "DEGRADED")],
+    )
+    assert judge_response(payload, expected_attachments=1).outcome == "UNKNOWN"
+
+
+def test_missing_outcome_attachment_degraded_with_fallback_is_degraded() -> None:
+    payload = response(
+        outcome=None,
+        parts=[part("ATTACHMENT", 1, "DEGRADED")],
+        fallback_url="https://example.invalid/file",
+    )
+    assert judge_response(payload, expected_attachments=1).outcome == "DEGRADED"
+
