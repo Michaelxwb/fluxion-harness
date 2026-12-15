@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from typing import Final, Literal
 
 from fastapi import FastAPI
+from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
 from muad_logging import get_logger
 
@@ -267,6 +268,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         ("layer", "status"),
         "Agentic context compaction by layer and outcome (fired/failed/skipped)",
     ),
+    (
+        ADJUDICATION_DECISIONS_METRIC,
+        COUNTER,
+        ("risk_level", "decision", "skip_reason"),
+        "Command adjudication decisions by risk level, decision and skip reason",
+    ),
 )
 
 
@@ -283,6 +290,18 @@ def increment(name: str, amount: int = 1) -> None:
 
 def value(name: str) -> int:
     return _counters[name]
+
+
+def record_counter(
+    name: str, amount: float = 1, labels: Mapping[str, str] | None = None
+) -> None:
+    """共享包指标 writer（供 `install_recorder` 注入，label 仅进 `/metrics` 注册表）。"""
+    if amount <= 0:
+        return
+    if labels:
+        inc_counter(name, int(amount), dict(labels))
+    else:
+        inc_counter(name, int(amount))
 
 
 def record_outcome(name: str, status: str, labels: Mapping[str, str] | None = None) -> None:

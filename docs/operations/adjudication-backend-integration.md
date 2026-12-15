@@ -22,7 +22,7 @@
 - 审核官**自身发起的调用**会被自适应排除（不会自己审自己）；
 - 如果没有任何后端 / 能力声明，则不审核，直接走原策略。
 
-> **任务通道例外**：worker 的定时任务 / 后台（即时）任务默认**只走冻结白名单**、不过命令审核；需显式设 `MUAD_ADJUDICATION_TASKS_ENABLED=1` 才接入审核，且接入后按无人值守全拒（见 §6.7）。
+> **任务通道**：worker 的定时任务 / 后台（即时）任务按冻结的 `MODE_TASK`（或全局 `MODE`）域档位执行审核，固定无人值守收敛；关闭任务通道用 `MUAD_ADJUDICATION_MODE_TASK=OFF`，不再有独立 kill-switch（见 §6.7）。
 
 判定为"要审核"的命令，会被冻结成一份**送审命令文本**送交后端；后端返回一个裁决。裁决只有四种：
 
@@ -167,12 +167,12 @@ class AdjudicationVerdict:
 | ③ Run/Task 级冻结策略 | 快照 `policy_json["adjudication"]` | **已接线**：创建时由类别①冷冻进快照，只影响新 Run/新 Task | 改类别①（影响新建）；旧对象无该键时回退 `from_env()` |
 | ④ 代码内固定 | 源码常量 / 请求属性 | 固定行为 | 不可配 |
 
-> **重要**：类别①的 6 个 `MUAD_ADJUDICATION_*` 决定 fluxion 侧"装哪种后端 + 降级矩阵"，`backend=so` 时另有 `CMDINSPECT_*` 决定内核判定行为（见下）。这些值在**创建 Run/Task 时被冻结进快照**：
+> **重要**：类别①的 `MUAD_ADJUDICATION_*`（后端形态、降级矩阵、全局模式与四个域档位 `MODE_SKILL/CHAT/TASK/EGRESS`）决定 fluxion 侧"装哪种后端 + 各域按什么档位审核"，`backend=so` 时另有 `CMDINSPECT_*` 决定内核判定行为（见下）。这些值在**创建 Run/Task 时被冻结进快照**：
 > - Run：创建时写入 `RuntimeSnapshot.policy_json["adjudication"]`，执行时经 `run.snapshot_id` 读回、透传 `ExecutorRequest.adjudication`；
 > - Task：写入 `TaskExecutionSnapshotV4.policy["adjudication"]`，执行时读回；
 > - 快照里**没有**该段（改动前的旧 Run/旧 Task）时回退 `AdjudicationSettings.from_env()`——语义等同"该对象创建时审核未配置"。
 >
-> 因此改环境变量**只影响此后新建的 Run/Task**，在飞对象继续用各自冻结的那份（RULE-08）。任务通道的 `MUAD_ADJUDICATION_TASKS_ENABLED` 是唯一例外，它是**即时 kill-switch、不冻结**（见 §6.7）。
+> 因此改环境变量**只影响此后新建的 Run/Task**，在飞对象继续用各自冻结的那份（RULE-08）。没有即时 kill-switch：任务通道关闭用域档位 `MUAD_ADJUDICATION_MODE_TASK=OFF`（随快照冻结，旧对象仍按各自冻结值执行；需立即停用某域时通过新对象/回滚部署控制）。
 
 ### 6.2 环境变量全表
 
@@ -180,15 +180,19 @@ class AdjudicationVerdict:
 |---|---|---|
 | `MUAD_ADJUDICATION_BACKEND` | 后端形态（互斥单选） | **mcp** / builtin / so |
 | `MUAD_ADJUDICATION_SO_PATH` | `backend=so` 时 `.so` 的**容器内**绝对路径 | 空串（so 形态必设） |
-| `MUAD_ADJUDICATION_MODE` | 审核模式 | **ENFORCE** / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_MODE` | 全局审核档位（兜底） | **ENFORCE** / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（未配继承全局） | ENFORCE / **HIGH_RISK_ONLY** / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_MODE_CHAT` | chat 域档位（未配继承全局） | ENFORCE / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_MODE_TASK` | task 域档位（未配继承全局即可；关闭任务通道用 `OFF`） | ENFORCE / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_MODE_EGRESS` | egress 域档位（本期仅配置位，未接线） | ENFORCE / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_ON_UNAVAILABLE` | 后端不可用处置 | **FAIL_CLOSED** / REQUIRE_HUMAN / FAIL_OPEN |
-| `MUAD_ADJUDICATION_ENABLED` | 部署级总开关 | **1** / 0 |
 | `MUAD_ADJUDICATION_VERIFY_BUILTIN` | 旧兼容开关（仅当 `BACKEND` 未设时等价 builtin） | `1` |
-| `MUAD_ADJUDICATION_TASKS_ENABLED` | **worker 任务通道**审核开关（定时+后台任务），默认关；开启后任务按无人值守全拒，见 §6.7 | 空（关） / `1` |
+
+> 生效优先级（RULE-D1）：全局 `MODE=OFF` 总闸 ＞ Run `effective_risk=high` 强制送审（域 OFF 跳过不了，仍按 ENFORCE；OBSERVE 只记录不拦）＞ 域档位 ＞ 全局兜底。`HIGH_RISK_ONLY` 仅 skill 域合法。
 
 审核是**进程级**配置：`agent-runtime` 与 `agent-worker` 都执行命令工具，**二者必须设同一组**；只配一个会出现"有的 Run 审核、有的不审核"。`console-platform` 不执行命令，配了也不起作用（无害）。
 
-> `MUAD_ADJUDICATION_TASKS_ENABLED` 是**额外的**任务通道开关：它决定 worker 里的任务执行（定时任务、后台/即时任务）是否也过审核。未开启时任务只走冻结白名单（与接入前一致）；开启后由 `MUAD_ADJUDICATION_BACKEND` / `MODE` / `ON_UNAVAILABLE` 等同一组变量驱动，但**任务一律按无人值守收敛**（见 §6.7）。
+> 任务通道不再有独立开关：worker 的定时任务、后台/即时任务沿用同一组变量与冻结设置，由 `MODE_TASK` 域档位控制（未配继承全局 `MODE`，关闭用 `OFF`），**任务一律按无人值守收敛**；高危 skill 无论域档位如何都会强制送审与强制沙箱（见 §6.7）。
 
 **`backend=so` 时还有第二组变量**：它们不是 fluxion 读的，而是 **so 库自身**（`cmdinspect-core` 内核）在初始化时读的。两组都要设，缺一不可：
 
@@ -239,7 +243,9 @@ MUAD_ADJUDICATION_BACKEND=so
 MUAD_ADJUDICATION_SO_PATH=/app/lib/libmuad_adjudicate.so
 MUAD_ADJUDICATION_MODE=ENFORCE
 MUAD_ADJUDICATION_ON_UNAVAILABLE=FAIL_CLOSED
-MUAD_ADJUDICATION_ENABLED=1
+# 可选：按域收窄（未配继承全局 MODE）；skill 域可设 HIGH_RISK_ONLY（只审高危 skill）
+# MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY
+# MUAD_ADJUDICATION_MODE_TASK=OFF
 
 # ===== so 库侧（cmdinspect-core 内核读取）=====
 # 模型复核：URL 留空 = 纯规则模式（规则无结论即 unavailable，交由上面的 ON_UNAVAILABLE 收敛）
@@ -275,7 +281,7 @@ docker compose -f devops/docker/compose.dev.yaml -f devops/docker/compose.mount.
 
 > 若把 catalog/scene 文件放宿主机，需在 compose 里额外挂到容器（如 `/opt/muad/configs:/app/configs`），并让 `CMDINSPECT_LLM_CATALOG_FILE=/app/configs/catalog.md`。文件内容首次调用读取一次，改完需重启。
 
-> 若保持 MCP 形态：`.env` 里**不要**设 `MUAD_ADJUDICATION_BACKEND`（默认 `mcp`），只在 Console 配好类别②即可；降级矩阵仍可用类别①的 `MODE` / `ON_UNAVAILABLE` / `ENABLED` 调整。
+> 若保持 MCP 形态：`.env` 里**不要**设 `MUAD_ADJUDICATION_BACKEND`（默认 `mcp`），只在 Console 配好类别②即可；降级矩阵仍可用类别①的 `MODE` / `ON_UNAVAILABLE` / 域档位调整。
 
 ### 6.4 k8s 环境配置（`deploy/k8s` 或 helm）
 
@@ -287,7 +293,6 @@ kubectl -n muad patch configmap muad-common --type merge -p '{"data":{
   "MUAD_ADJUDICATION_SO_PATH":"/app/lib/libmuad_adjudicate.so",
   "MUAD_ADJUDICATION_MODE":"ENFORCE",
   "MUAD_ADJUDICATION_ON_UNAVAILABLE":"FAIL_CLOSED",
-  "MUAD_ADJUDICATION_ENABLED":"1",
   "CMDINSPECT_LLM_URL":"",
   "CMDINSPECT_LLM_MODEL":"",
   "CMDINSPECT_LLM_TIMEOUT":"40s",
@@ -341,7 +346,7 @@ ConfigMap **不适合**承载 `.so`：它是二进制的，且单键有大小限
 
 ### 6.6 Run/Task 级冻结策略（已接线）
 
-`AdjudicationSettings.parse()` 解析一份 `policy_json["adjudication"]`，键名与环境变量不同：`adjudication_mode`、`on_unavailable`、`enabled`、`adjudication_backend`、`adjudication_so_path`。**已接线**：
+`AdjudicationSettings.parse()` 解析一份 `policy_json["adjudication"]`（`frozen_payload()` 生成，`schema_version=2`），键名与环境变量不同：`schema_version`、`adjudication_mode`、`mode_skill`、`mode_chat`、`mode_task`、`mode_egress`、`on_unavailable`、`adjudication_backend`、`adjudication_so_path`（已删除旧的 `enabled` 键）。**已接线**：
 
 - **Run**：`_create_run` 以 `AdjudicationSettings.from_env()` 冻结写入 `RuntimeSnapshot.policy_json["adjudication"]`；执行时 `_stream_run` 经 `run.snapshot_id` 读回、`adjudication_settings_of` 解析后透传 `ExecutorRequest.adjudication`（新建 / 续跑 / 队列续跑三条路径一致）。
 - **Task**：`schedule_admission` 冻结写入 `TaskExecutionSnapshotV4.policy["adjudication"]`，执行时 `_task_adjudication_settings` 读回。
@@ -352,20 +357,23 @@ ConfigMap **不适合**承载 `.so`：它是二进制的，且单键有大小限
 另外两类"看似配置、实则不可配"：
 
 - **触发条件**：`effect=EXTERNAL` 且非 READ_ONLY，由工具定义元数据决定；
-- **无人值守**：由调用方在构造策略时决定。运行时（chat/Run）走 `RunRequest.unattended`（默认 `False`，经 DB 列 `run_record.unattended` 贯通到 `ExecutorRequest`）；worker 任务通道在开启审核时**固定按 `unattended=True`** 构造 `AdjudicationPolicy`（见 §6.7）。`unattended=True` 时 `review` 不再挂起等人，而是直接拒绝（`COMMAND_BLOCKED`）。
+- **无人值守**：由调用方在构造策略时决定。运行时（chat/Run）走 `RunRequest.unattended`（默认 `False`，经 DB 列 `run_record.unattended` 贯通到 `ExecutorRequest`）；worker 任务通道**固定按 `unattended=True`** 构造 `AdjudicationPolicy`（见 §6.7）。`unattended=True` 时 `review` 不再挂起等人，而是直接拒绝（`COMMAND_BLOCKED`）。
 
-### 6.7 任务通道审核（阶段 1：无人值守全拒）
+### 6.7 任务通道审核与高危 skill 定向审核
 
-worker 的任务执行（定时任务 `SCHEDULED`、后台/即时任务 `IMMEDIATE`）与 chat/Run 走的是不同入口：它只经过 `AgenticToolRegistry`，此前**只有冻结白名单**，没有命令审核。阶段 1 把审核叠加进这条通道：
+worker 的任务执行（定时任务 `SCHEDULED`、后台/即时任务 `IMMEDIATE`、批量 `BATCH`、技能任务）与 chat/Run 走不同入口：它经过 `AgenticToolRegistry` 与技能执行器，全部按冻结的 `policy["adjudication"]` 与快照 skill 风险标记判定：
 
-- **两层判定顺序**：先过冻结白名单（不在白名单的工具直接 `TOOL_NOT_ALLOWED`，**绝不触达审核后端**），命中后再走命令审核；
-- **无人值守收敛**：审核策略固定 `unattended=True`，因此 `block` → 拒；`review` → 拒（`COMMAND_BLOCKED`）；`unavailable` → 按 `on_unavailable` 收敛（默认 `FAIL_CLOSED` 拒，`FAIL_OPEN`/`OBSERVE` 仍放行并计"未审核"指标）；
-- **只做结构化日志**：阶段 1 不写任务审计落库、不挂起人工、不记录命令正文；放行走 `info`、拒绝走 `warning`，均记录 `tool` / `call_id` / `decision` / `mode` / `adjudicator` / `final_hash`（拒绝另含 `code` / `reason`）；
-- **命令审核不挂起，但其他中断可能挂起**：`unattended=True` 只作用于命令审核。`agentic/run.py` 目前仅对 `SCHEDULED` 不注册 `ask_user`，`IMMEDIATE` / `BATCH` 仍可能在“问用户”中断上等待。若产品要求即时/批量也完全无人值守，应把判定从 `frozen.scheduled` 改为 `frozen.unattended`，并为“工具缺失/被拒”补 recovery 映射；当前维持现状；
-- **后端可用性**：`so` / `builtin` 形态直接构造；`mcp` 形态**尚未接线**，此时后端为 `None`、`adjudicator_ref=task:unavailable`，任务按 fail-closed 拒绝（即"开了审核但没接后端"= 全拒，符合无人值守预期）；
-- **开关**：`MUAD_ADJUDICATION_TASKS_ENABLED`（默认关）。未开启 → 行为与接入前完全一致（仅白名单）。该开关是**即时 kill-switch**：每次判定时读环境，**不随任务快照冻结**——改它立即影响后续任务执行；这与"审核矩阵随快照冻结、只影响新对象"的 RULE-08 语义不同，注意区分。
+- **域与风险判定**：统一走 `RiskDomainResolver`：skill 执行 → skill 域（风险取快照 skill 的 `risk_level`，缺失/非法按 `high` fail-safe）；非 skill 但 Run `effective_risk=high` → 强制按 `high` 且强制送审；其余按通道归 chat/task 域 normal。命令无可审文本（`intent_unknown`）不归 high：chat 转人工挂起，task 无人值守直接 `COMMAND_BLOCKED`；OBSERVE 仅记录并放行（`skip_reason=intent_unknown`）。
+- **档位优先级**（RULE-D1）：全局 `MODE=OFF` 总闸 ＞ Run `effective_risk=high` 强制送审（域 OFF/HRO 跳过不了，按 ENFORCE；域 OBSERVE 仍只记录不拦）＞ 域档位（`HIGH_RISK_ONLY` 仅 skill 域合法）＞ 全局兜底。
+- **任务通道收敛**：`unattended=True`，`block` → 拒；`review`（含需要人工）→ 直接拒绝 `COMMAND_BLOCKED`，不挂起；`unavailable` 按 `on_unavailable` 收敛（默认 `FAIL_CLOSED` 拒）。
+- **两层判定顺序与预扫**：先过冻结白名单（不在白名单的工具直接 `TOOL_NOT_ALLOWED`，绝不触达审核后端）；任务创建期预扫同样按档位收敛（OFF/OBSERVE 放行；ENFORCE 或高危 skill 跑共享 heuristics，命中拒建 `TASK_COMMAND_BLOCKED`）；AGENTIC 建单 skill 未定按 normal。
+- **风险状态与快照**：Console 导入/编辑可打标 `risk_level`（`high|normal`，非法值 400，改标落配置审计含操作者/时间/前后值）；快照 v3/v4 携带 skill `risk_level`；Run `effective_risk` 只升不降（`high` 前向生效，崩溃恢复读 `run_record.effective_risk`），子任务快照继承父 `effective_risk`。
+- **高危强制沙箱**（RULE-D7）：`risk_level=high` 的 skill 只允许 `bwrap` 隔离执行；`dev-unsafe` / `disabled` / 无 bwrap 探针直接失败 `SANDBOX_UNAVAILABLE`，不回落宿主。
+- **后端可用性**：`so` / `builtin` 形态直接构造；`mcp` 形态缺审核官时 normal 走内置基线不送审，high 仍 fail-closed。
+- **指标**：`adjudication_decisions_total{risk_level,decision,skip_reason}`（worker 在 `worker/service.py` 装配处安装 recorder，runtime 在 `application/adjudication/__init__.py` 安装；`skip_reason ∈ {not_high_risk_skill, mode_off, mode_observe, intent_unknown, ""}`）。
+- **开关**：不再有 `TASKS_ENABLED` kill-switch（已删除 `MUAD_ADJUDICATION_ENABLED` / `MUAD_ADJUDICATION_TASKS_ENABLED`）；关闭任务通道用域档位 `MUAD_ADJUDICATION_MODE_TASK=OFF`，随快照冻结，只影响新建对象（RULE-08）。
 
-> 阶段 2（未实现）：任务审计落库到时间线/事件、即时任务人工挂起与批准回写。这些需要新造一套任务侧的挂起/回放语义，不在阶段 1 范围。
+> 阶段 2（未实现）：任务审计落库到时间线/事件、即时任务人工挂起与批准回写。这些需要新造一套任务侧的挂起/回放语义，不在本期范围。
 
 ---
 
@@ -527,11 +535,11 @@ pytest tests/agent_core/adjudication/test_task_channel_policy.py -v
 
 端到端验证任务通道（需在 Linux 上跑 worker；本机 Windows 无法加载 `resource`）：
 
-1. 给 `agent-worker` 设 `MUAD_ADJUDICATION_TASKS_ENABLED=1` + `MUAD_ADJUDICATION_BACKEND=so`（或 `builtin`）+ `MUAD_ADJUDICATION_SO_PATH`，重启 worker；
-2. 下发一个会执行高危命令的**定时任务**或**后台/即时任务**（任务页 `task-schedule` 新建，或 webchat 任务中心触发后台任务）；
-3. 期望：任务执行阶段**不挂起等人**，命令被拒（`COMMAND_BLOCKED`），worker 日志出现 `task command adjudication denied tool=... code=... reason=...`；
-4. 期望：无任务审计行、无 `PendingPanel` 待办；
-5. 关闭 `MUAD_ADJUDICATION_TASKS_ENABLED` 重启，同样的任务应恢复"只走白名单"的既有行为。
+1. 给 `agent-worker` 设 `MUAD_ADJUDICATION_MODE_TASK=ENFORCE`（或全局 `MODE=ENFORCE`）+ `MUAD_ADJUDICATION_BACKEND=so`（或 `builtin`）+ `MUAD_ADJUDICATION_SO_PATH`，重启 worker；
+2. 在 Console 将某 skill 标记为 `high`（导入或详情改标，改标会落审计），下发一个使用该 skill 的**定时任务**或**后台/即时任务**（任务页 `task-schedule` 新建，或 webchat 任务中心触发后台任务）；
+3. 期望：任务执行阶段**不挂起等人**，高危命令被送审并按结果拦截（拒绝 `COMMAND_BLOCKED`）；高危 skill 仅允许 bwrap 执行，`dev-unsafe` 下直接 `SANDBOX_UNAVAILABLE`；
+4. 期望：`adjudication_decisions_total{risk_level="high",decision="block",...}` 计数在 worker `/metrics` 可见；
+5. 将 `MUAD_ADJUDICATION_MODE_TASK=OFF` 后新建任务，任务通道跳过审核（高危 skill 仍需 bwrap 隔离执行）。
 
 ---
 

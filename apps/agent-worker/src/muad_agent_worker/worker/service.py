@@ -19,6 +19,7 @@ from hashlib import sha256
 from typing import Any, cast
 
 import sqlalchemy as sa
+from muad_agent_core.adjudication.metrics import install_recorder as _install_adjudication_recorder
 from muad_api.context import context_scope
 from muad_common import SharedSettings
 from muad_contracts import (
@@ -98,6 +99,15 @@ from .execution_outcomes import (
 )
 from .executor import SkillTaskExecutor, TaskExecutionError, TaskExecutorProtocol
 from .reminder import ReminderExecutor
+from ..metrics import record_counter as _record_adjudication_counter
+
+
+def _record_adjudication_metric(name: str, amount: float, labels: dict[str, str]) -> None:
+    _record_adjudication_counter(name, amount, labels)
+
+
+# TASK-011：任务通道审核决策指标接入 worker /metrics 注册表（消除共享包 no-op 缺口）。
+_install_adjudication_recorder(_record_adjudication_metric)
 
 logger = get_logger(__name__)
 

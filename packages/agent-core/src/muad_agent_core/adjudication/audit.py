@@ -192,6 +192,7 @@ def adjudication_columns(audit: Mapping[str, Any] | None) -> dict[str, Any]:
         "adjudication_decision": audit.get("adjudication_decision"),
         "adjudicator_ref": audit.get("adjudicator_ref"),
         "final_command_hash": audit.get("final_command_hash"),
+        "risk_level": audit.get("risk_level"),
     }
 
 

@@ -458,9 +458,12 @@ class AdjudicationPolicy:
             adjudicator=self.adjudicator_ref,
             source=verdict.source,
         )
-        return build_audit(
+        meta = build_audit(
             decision=verdict.decision,
             adjudicator_ref=self.adjudicator_ref,
             command_text=request.command_text,
             diagnostic=diagnostic,
         ).columns()
+        # 风险维度随审计透传（tool_call_audit.risk_level），不参与 hash/裁决。
+        meta["risk_level"] = request.risk_level
+        return meta

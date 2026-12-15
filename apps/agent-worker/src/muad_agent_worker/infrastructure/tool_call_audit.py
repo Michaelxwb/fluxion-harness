@@ -39,14 +39,14 @@ _INSERT = sa.text(
         prepared_args_hash, args_preview_json,
         status, start_time, latency_ms, error_code, error_message,
         diagnostic_json,
-        adjudication_decision, adjudicator_ref, final_command_hash
+        adjudication_decision, adjudicator_ref, final_command_hash, risk_level
     ) VALUES (
         :tenant_id, NULL, :task_id, NULL,
         :tool_call_id, :tool_name, :tool_kind,
         :prepared_args_hash, CAST(:args_preview AS jsonb),
         :status, now(), :latency_ms, :error_code, :error_message,
         CAST(:diagnostic AS jsonb),
-        :adjudication_decision, :adjudicator_ref, :final_command_hash
+        :adjudication_decision, :adjudicator_ref, :final_command_hash, :risk_level
     )
     ON CONFLICT (task_id, tool_call_id)
         WHERE task_id IS NOT NULL AND is_deleted = false
@@ -123,6 +123,7 @@ class DatabaseToolCallAudit:
             "adjudication_decision": columns.get("adjudication_decision"),
             "adjudicator_ref": columns.get("adjudicator_ref"),
             "final_command_hash": final_hash,
+            "risk_level": columns.get("risk_level"),
         }
         await self._write(params, tool_call_id)
 

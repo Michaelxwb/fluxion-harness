@@ -447,12 +447,12 @@
   - skill_risk_ui_contract PASS exit=0
 ## TASK-011: 可观测收尾与 CI 门禁
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002, TASK-006, TASK-007
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.6.3, #3.7.5, #3.7.6
 - **Scenarios**: S-09, S-10, E-03
 - **Spec-Refs**: rel/harness-rel#RULE-002
-- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-runtime/src/muad_agent_runtime/application/adjudication/__init__.py, tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py, docs/configuration-inventory.csv, docs/operations/adjudication-backend-integration.md, tests/test_configuration_inventory.py
+- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/agent-worker/src/muad_agent_worker/infrastructure/tool_call_audit.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, apps/agent-runtime/src/muad_agent_runtime/application/adjudication/__init__.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/audit_writer.py, packages/agent-core/src/muad_agent_core/adjudication/audit.py, packages/agent-core/src/muad_agent_core/adjudication/policy.py, tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py, tests/architecture/test_capacity_webchat_worker_console_metrics.py, docs/configuration-inventory.csv, docs/operations/adjudication-backend-integration.md, tests/test_configuration_inventory.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -478,3 +478,10 @@ worker 启动装配处 `install_recorder(...)` 接入指标（消除任务通道
 
 ### Log
 - [2026-12-14] created (draft)
+- [2026-12-15T06:46:19.016Z] started tests=b422649ee73b
+
+### Verification
+
+- 2026-12-15T07:14:26.263Z PASS commands=2/2 executed=2 deduped=0 elapsed=66145ms tests=b422649ee73b head=4c9197c2747a dirty=1
+  - configuration_inventory PASS exit=0
+  - metrics_labels PASS exit=0

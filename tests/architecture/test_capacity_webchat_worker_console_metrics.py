@@ -112,6 +112,10 @@ ALLOWED_LABEL_NAMES = frozenset(
         "loop",
         "mode",
         "code",
+        # 任务通道审核决策（worker 目录）：risk_level / decision / skip_reason 均为封闭枚举。
+        "risk_level",
+        "decision",
+        "skip_reason",
     }
 )
 SENSITIVE_LABEL_MARKERS = (

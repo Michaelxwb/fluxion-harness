@@ -127,6 +127,7 @@ class RuntimeAuditWriter:
         adjudication_decision: str | None = None,
         adjudicator_ref: str | None = None,
         final_command_hash: str | None = None,
+        risk_level: str | None = None,
     ) -> None:
         """写一条工具审计；同一 Run 内同一 `tool_call_id` 默认保留**首次**行（幂等重放）。
 
@@ -167,6 +168,7 @@ class RuntimeAuditWriter:
             adjudication_decision=adjudication_decision,
             adjudicator_ref=adjudicator_ref,
             final_command_hash=final_command_hash,
+            risk_level=risk_level,
         )
         if inserted is None:
             record_outcome(TOOL_AUDIT_METRIC, "replay_skipped")
@@ -204,6 +206,7 @@ class RuntimeAuditWriter:
         adjudication_decision: str | None,
         adjudicator_ref: str | None,
         final_command_hash: str | None,
+        risk_level: str | None,
     ) -> uuid.UUID | None:
         """幂等插入：命中原行（重放）返回 None，新行返回其 id。"""
         async with self._session_factory()() as session:
@@ -239,6 +242,7 @@ class RuntimeAuditWriter:
                     adjudication_decision=adjudication_decision,
                     adjudicator_ref=adjudicator_ref,
                     final_command_hash=final_command_hash,
+                    risk_level=risk_level,
                 )
                 # 普通重复（模型重试同一调用）保持首次行不变（幂等）；唯一例外是"审核转人工"
                 # 挂起时落的 PENDING_REVIEW 占位行——批准重放真实执行完成后需 UPDATE 它，让
