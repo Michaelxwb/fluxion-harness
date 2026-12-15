@@ -327,12 +327,12 @@
   - skill_command_adjudication PASS exit=0
 ## TASK-008: 高危 skill 强制沙箱
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-007
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.5.4
 - **Scenarios**: S-11
 - **Spec-Refs**: worker/harness-worker#RULE-015
-- **Paths**: packages/agent-core/src/muad_agent_core/skill/sandboxed.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, tests/agent_worker/test_high_risk_sandbox.py
+- **Paths**: packages/agent-core/src/muad_agent_core/skill/sandboxed.py, packages/agent-core/src/muad_agent_core/skill/contracts.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, tests/agent_core/test_high_risk_sandbox.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -341,7 +341,7 @@
 
 ```json
 [
-  {"id":"high_risk_sandbox","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_worker/test_high_risk_sandbox.py","-q"],"timeout":180,"parallel":false}
+  {"id":"high_risk_sandbox","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/test_high_risk_sandbox.py","-q"],"timeout":180,"parallel":false}
 ]
 ```
 
@@ -359,7 +359,12 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T06:07:17.419Z] started tests=c478d59586ba
 
+### Verification
+
+- 2026-12-15T06:27:27.403Z PASS commands=1/1 executed=1 deduped=0 elapsed=24058ms tests=96a2fb547b2b head=92f60c0683b8 dirty=1 tests-changed
+  - high_risk_sandbox PASS exit=0
 ## TASK-009: Console 后端：导入/编辑风险标记 + 改标审计
 
 - **Status**: draft

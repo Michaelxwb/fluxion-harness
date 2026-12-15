@@ -25,6 +25,7 @@ from muad_agent_core.skill import (
     SkillExecutor,
     build_sandboxed_skill_executor,
 )
+from muad_agent_core.adjudication import normalize_risk
 from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import load_review_archive, review_target
@@ -53,6 +54,8 @@ from ..application.batch_fanout import (
     BatchPlanError,
     FanoutSummary,
 )
+from muad_agent_core.adjudication import normalize_risk
+
 from ..application.skill_command_adjudication import (
     SkillCommandAdjudicatorProtocol,
     raise_run_effective_risk,
@@ -383,6 +386,23 @@ class SkillTaskExecutor:
             raise TaskExecutionError(exc.code, f"skill artifact rejected: {exc.code}") from exc
         return ready_dir
 
+    @staticmethod
+    def _risk_level(skill: Mapping[str, Any]) -> str:
+        raw = skill.get("risk_level")
+        return normalize_risk(raw if isinstance(raw, str) else None)
+
+    def _require_isolation_for_high_risk(self, skill: Mapping[str, Any]) -> None:
+        """RULE-D7：高危 skill 禁止非隔离执行；dev-unsafe/disabled 直接失败，不回落宿主。"""
+        if self._risk_level(skill) != "high":
+            return
+        mode = str(getattr(self._settings, "sandbox_mode", "bwrap")).strip().lower()
+        if mode != "bwrap":
+            raise TaskExecutionError(
+                "SANDBOX_UNAVAILABLE",
+                f"high-risk skill requires bwrap isolation (sandbox_mode={mode})",
+                retryable=False,
+            )
+
     def _skill_request(self, task: TaskExecution, skill: Mapping[str, Any], source: str,
                        workspace: Path, ready_dir: Path) -> SkillExecutionRequest:
         return SkillExecutionRequest(
@@ -390,6 +410,7 @@ class SkillTaskExecutor:
             timeout_sec=self._execution_timeout(task), source=source, workspace_dir=workspace,
             execution_id=str(task.id), env=task_env(task),
             task_attempt=task.attempt,
+            risk_level=self._risk_level(skill),
             platform_context=task_platform_context(task, skill, settings=self._settings),
         )
 
@@ -428,6 +449,8 @@ class SkillTaskExecutor:
                     decision.reason or "command blocked by adjudication",
                     retryable=False,
                 )
+        # TASK-008：高危 skill 禁止非隔离执行（dev-unsafe/disabled 不回落宿主）。
+        self._require_isolation_for_high_risk(skill)
         ready_dir = await self._ready_skill(skill, source)
         request = self._skill_request(task, skill, source, workspace, ready_dir)
         key = skill.get("key")

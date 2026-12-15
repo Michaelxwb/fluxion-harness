@@ -171,6 +171,7 @@ class AgenticSkillTools:
                 execution_id=str(self._task.id),
                 task_attempt=self._task.attempt,
                 env=task_env(self._task),
+                risk_level=skill.risk_level,
                 platform_context=self._platform_context(skill),
             )
             async with AsyncExitStack() as stack:

@@ -316,11 +316,12 @@ class SandboxedSkillExecutor:
     async def _execute_prepared(
         self, request: SkillExecutionRequest, source: str, package_root: Path, script: Path,
     ) -> SkillExecutionResult:
-        workspace, output_dir, execution_id = _prepare_workspace(request, package_root)
         try:
             runner = self._require_runner()
         except SandboxUnavailable as exc:
             raise SkillExecutionError(str(exc), code="SANDBOX_UNAVAILABLE") from exc
+        self._require_isolated_for_risk(request, runner)
+        workspace, output_dir, execution_id = _prepare_workspace(request, package_root)
         try:
             return await self._execute_with_session(
                 request, source, package_root, script, workspace, output_dir, execution_id, runner
@@ -461,6 +462,19 @@ class SandboxedSkillExecutor:
             source=source, status=result.status, duration_ms=result.duration_ms,
             exit_code=result.exit_code, output_count=len(result.outputs), output_notice=result.output_notice,
         ))
+
+    def _require_isolated_for_risk(
+        self, request: SkillExecutionRequest, runner: SandboxRunner
+    ) -> None:
+        """RULE-D7：高危 skill 只允许 bwrap 隔离，禁止 dev-unsafe/disabled/宿主回落。"""
+        if request.risk_level != "high":
+            return
+        name = str(getattr(runner, "name", "") or "")
+        if name != "bwrap":
+            raise SkillExecutionError(
+                f"high-risk skill requires bwrap isolation (runner={name or 'unknown'})",
+                code="SANDBOX_UNAVAILABLE",
+            )
 
     def _require_runner(self) -> SandboxRunner:
         if self._runner is None:
