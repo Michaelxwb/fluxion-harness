@@ -63,7 +63,8 @@ class Inventory:
 
 _LEGACY_ROWS = """
 SELECT d.id, d.tenant_id, d.execution_id, d.delivery_key, r.route_json,
-       e.status AS execution_status
+       e.status AS execution_status, d.attempt_count, d.sent_at,
+       d.lease_owner, d.lease_until, d.last_error_code
 FROM task.task_delivery d
 JOIN task.task_execution e
   ON e.id = d.execution_id AND e.tenant_id = d.tenant_id AND NOT e.is_deleted
@@ -128,6 +129,15 @@ FROM states
 GROUP BY tenant_id, execution_id, message_key, target_key
 """
 
+_ATTEMPT_STATE_SQL = """
+SELECT a.delivery_id,
+       bool_or(a.status IN ('SENT','DELIVERED','DEGRADED')) AS has_success,
+       bool_or(a.status = 'PENDING' OR a.finished_at IS NULL) AS has_unfinished
+FROM task.task_delivery_attempt a
+WHERE a.tenant_id = ANY($1::text[]) AND a.delivery_id = ANY($2::uuid[])
+GROUP BY a.delivery_id
+"""
+
 _HANDOVER_BATCH_SQL = """
 WITH input AS (
     SELECT * FROM unnest(
@@ -136,23 +146,44 @@ WITH input AS (
         legacy_id, tenant_id, execution_id, message_key, target_key,
         route_json_text, outbox_id
     )
+), eligible AS (
+    SELECT i.*
+    FROM input i
+    JOIN task.task_delivery d
+      ON d.id = i.legacy_id AND d.tenant_id = i.tenant_id
+    WHERE d.is_deleted = false
+      AND d.status = 'PENDING'
+      AND d.superseded_at IS NULL
+      AND d.delivery_kind = 'PUSH'
+      AND d.execution_id = i.execution_id
+      AND d.delivery_key = i.message_key
+      AND d.attempt_count = 0
+      AND d.sent_at IS NULL
+      AND d.lease_owner IS NULL
+      AND d.lease_until IS NULL
+      AND d.last_error_code IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM task.task_delivery_attempt a
+          WHERE a.tenant_id = d.tenant_id AND a.delivery_id = d.id
+      )
+    FOR UPDATE OF d
 ), inserted AS (
     INSERT INTO task.message_outbox
         (id, tenant_id, task_id, message_key, kind, target_key, route_json,
          payload_json, status, attempts, prepare_attempts, next_attempt_at)
     SELECT outbox_id, tenant_id, execution_id, message_key, 'TASK_RESULT', target_key,
            route_json_text::jsonb, '{}'::jsonb, 'PREPARING', 0, 0, now()
-    FROM input
+    FROM eligible
     ON CONFLICT (tenant_id, task_id, message_key, target_key) DO NOTHING
     RETURNING tenant_id, task_id AS execution_id, message_key, target_key
 ), cancelled AS (
     UPDATE task.task_delivery d
     SET status='CANCELLED', superseded_at=now(), update_time=now()
-    FROM input i
+    FROM eligible e
     JOIN inserted ins
-      ON ins.tenant_id=i.tenant_id AND ins.execution_id=i.execution_id
-     AND ins.message_key=i.message_key AND ins.target_key=i.target_key
-    WHERE d.id=i.legacy_id AND d.tenant_id=i.tenant_id AND d.status='PENDING'
+      ON ins.tenant_id=e.tenant_id AND ins.execution_id=e.execution_id
+     AND ins.message_key=e.message_key AND ins.target_key=e.target_key
+    WHERE d.id=e.legacy_id AND d.tenant_id=e.tenant_id AND d.status='PENDING'
     RETURNING d.id
 )
 SELECT
@@ -162,10 +193,18 @@ SELECT
         SELECT array_agg(i.legacy_id)
         FROM input i
         WHERE NOT EXISTS (
-            SELECT 1 FROM inserted ins
-            WHERE ins.tenant_id=i.tenant_id AND ins.execution_id=i.execution_id
-              AND ins.message_key=i.message_key AND ins.target_key=i.target_key
+            SELECT 1 FROM eligible e WHERE e.legacy_id=i.legacy_id
         )
+    ), '{}'::uuid[]) AS stale_ids,
+    COALESCE((
+        SELECT array_agg(i.legacy_id)
+        FROM input i
+        WHERE EXISTS (SELECT 1 FROM eligible e WHERE e.legacy_id=i.legacy_id)
+          AND NOT EXISTS (
+              SELECT 1 FROM inserted ins
+              WHERE ins.tenant_id=i.tenant_id AND ins.execution_id=i.execution_id
+                AND ins.message_key=i.message_key AND ins.target_key=i.target_key
+          )
     ), '{}'::uuid[]) AS conflict_ids
 """
 
@@ -178,10 +217,22 @@ class _PendingCandidate:
     message_key: str
     target_key: str
     route_json: str
+    attempt_count: int
+    sent_at: Any
+    lease_owner: str | None
+    lease_until: Any
+    last_error_code: str | None
 
     @property
     def key(self) -> _FactKey:
         return (self.tenant_id, self.execution_id, self.message_key, self.target_key)
+
+
+@dataclass(frozen=True, slots=True)
+class _AttemptState:
+    has_success: bool
+    has_unfinished: bool
+    has_attempts: bool
 
 
 def _chunks[T](items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -213,6 +264,11 @@ def _parse_pending(
                 message_key=str(row["delivery_key"]),
                 target_key=delivery_target_key(route),
                 route_json=json.dumps(route.model_dump(mode="json"), ensure_ascii=False),
+                attempt_count=int(row["attempt_count"] or 0),
+                sent_at=row["sent_at"],
+                lease_owner=row["lease_owner"],
+                lease_until=row["lease_until"],
+                last_error_code=row["last_error_code"],
             )
         )
     return candidates
@@ -264,10 +320,48 @@ async def _fetch_fact_states(
     return active, deleted
 
 
+async def _fetch_attempt_states(
+    conn: asyncpg.Connection, pending: Sequence[_PendingCandidate]
+) -> dict[uuid.UUID, _AttemptState]:
+    states: dict[uuid.UUID, _AttemptState] = {}
+    for chunk in _chunks(pending, CUTOVER_BATCH_SIZE):
+        batch = list(chunk)
+        rows = await conn.fetch(
+            _ATTEMPT_STATE_SQL,
+            sorted({item.tenant_id for item in batch}),
+            [item.delivery_id for item in batch],
+        )
+        for row in rows:
+            states[row["delivery_id"]] = _AttemptState(
+                has_success=bool(row["has_success"]),
+                has_unfinished=bool(row["has_unfinished"]),
+                has_attempts=True,
+            )
+    return states
+
+
+def _history_blocker(
+    candidate: _PendingCandidate, attempt: _AttemptState | None
+) -> str | None:
+    state = attempt or _AttemptState(False, False, False)
+    if candidate.sent_at is not None or state.has_success:
+        return "existing_success_evidence"
+    if (
+        candidate.lease_owner is not None
+        or candidate.lease_until is not None
+        or state.has_unfinished
+    ):
+        return "unfinished_attempt"
+    if candidate.attempt_count > 0 or state.has_attempts or candidate.last_error_code:
+        return "historical_attempt_uncertain"
+    return None
+
+
 def _classify_pending(
     candidates: Sequence[_PendingCandidate],
     active: set[_FactKey],
     deleted: set[_FactKey],
+    attempts: Mapping[uuid.UUID, _AttemptState],
     result: Inventory,
 ) -> tuple[list[uuid.UUID], list[_PendingCandidate]]:
     already_handed: list[uuid.UUID] = []
@@ -276,17 +370,23 @@ def _classify_pending(
         if candidate.key in active:
             result.already_handed_over += 1
             already_handed.append(candidate.delivery_id)
-        elif candidate.key in deleted:
+            continue
+        reason = (
+            "deleted_outbox_conflict"
+            if candidate.key in deleted
+            else _history_blocker(candidate, attempts.get(candidate.delivery_id))
+        )
+        if reason is not None:
             result.ambiguous.append(
                 {
                     "delivery_id": str(candidate.delivery_id),
                     "tenant_id": candidate.tenant_id,
                     "execution_id": str(candidate.execution_id),
-                    "reason": "deleted_outbox_conflict",
+                    "reason": reason,
                 }
             )
-        else:
-            handovers.append(candidate)
+            continue
+        handovers.append(candidate)
     return already_handed, handovers
 
 
@@ -317,9 +417,12 @@ async def _apply_pending(
         if not rows:
             continue
         row = rows[0]
-        result.legacy_migrated += int(row["inserted_count"] or 0)
+        result.legacy_migrated += int(row["cancelled_count"] or 0)
         by_id = {item.delivery_id: item for item in batch}
-        for legacy_id in row["conflict_ids"] or []:
+        for legacy_id, reason in (
+            *[(item, "handover_state_changed") for item in row["stale_ids"] or []],
+            *[(item, "handover_conflict") for item in row["conflict_ids"] or []],
+        ):
             candidate = by_id.get(legacy_id)
             if candidate is not None:
                 result.ambiguous.append(
@@ -327,7 +430,7 @@ async def _apply_pending(
                         "delivery_id": str(candidate.delivery_id),
                         "tenant_id": candidate.tenant_id,
                         "execution_id": str(candidate.execution_id),
-                        "reason": "handover_conflict",
+                        "reason": reason,
                     }
                 )
 
@@ -367,9 +470,12 @@ async def inventory(
     backfill = _parse_backfill(cancelled_rows)
     fact_keys = [item.key for item in pending] + [key for _, key in backfill]
     active, deleted = await _fetch_fact_states(conn, fact_keys)
+    attempts = await _fetch_attempt_states(conn, pending)
     backfill_ids = [delivery_id for delivery_id, key in backfill if key in active]
     result.superseded_candidates = len(backfill_ids)
-    already_handed, handovers = _classify_pending(pending, active, deleted, result)
+    already_handed, handovers = _classify_pending(
+        pending, active, deleted, attempts, result
+    )
     result.ambiguous = _dedupe(result.ambiguous)
     if not apply or result.ambiguous:
         return result

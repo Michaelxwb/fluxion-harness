@@ -930,6 +930,192 @@ async def test_cutover_batches_pending_handover_transactions_and_statements(
 
 
 @pytest.mark.asyncio
+async def test_cutover_blocks_legacy_rows_with_historical_attempt_facts(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-history"
+    conn = await asyncpg.connect(dsn)
+    try:
+        timeout_execution = await _execution(conn, tenant)
+        timeout_route = await _route(conn, tenant, "history-timeout")
+        await _delivery(conn, tenant, timeout_execution, timeout_route)
+        timeout_delivery = await conn.fetchval(
+            "SELECT id FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            timeout_execution,
+        )
+        await conn.execute(
+            "UPDATE task.task_delivery SET attempt_count=1, last_error_code='ACK_TIMEOUT'"
+            " WHERE id=$1",
+            timeout_delivery,
+        )
+        await conn.execute(
+            "INSERT INTO task.task_delivery_attempt"
+            " (id, tenant_id, delivery_id, attempt_no, status, error_code, started_at, finished_at)"
+            " VALUES ($1,$2,$3,1,'FAILED','ACK_TIMEOUT',now(),now())",
+            uuid.uuid4(),
+            tenant,
+            timeout_delivery,
+        )
+
+        unfinished_execution = await _execution(conn, tenant)
+        unfinished_route = await _route(conn, tenant, "history-unfinished")
+        await _delivery(conn, tenant, unfinished_execution, unfinished_route)
+        unfinished_delivery = await conn.fetchval(
+            "SELECT id FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            unfinished_execution,
+        )
+        await conn.execute(
+            "UPDATE task.task_delivery SET attempt_count=1, lease_owner='old-worker',"
+            " lease_until=now() + interval '5 minutes' WHERE id=$1",
+            unfinished_delivery,
+        )
+        await conn.execute(
+            "INSERT INTO task.task_delivery_attempt"
+            " (id, tenant_id, delivery_id, attempt_no, status, started_at)"
+            " VALUES ($1,$2,$3,1,'PENDING',now())",
+            uuid.uuid4(),
+            tenant,
+            unfinished_delivery,
+        )
+
+        success_execution = await _execution(conn, tenant)
+        success_route = await _route(conn, tenant, "history-success")
+        await _delivery(conn, tenant, success_execution, success_route)
+        success_delivery = await conn.fetchval(
+            "SELECT id FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            success_execution,
+        )
+        await conn.execute(
+            "UPDATE task.task_delivery SET attempt_count=1, sent_at=now() WHERE id=$1",
+            success_delivery,
+        )
+        await conn.execute(
+            "INSERT INTO task.task_delivery_attempt"
+            " (id, tenant_id, delivery_id, attempt_no, status, started_at, finished_at)"
+            " VALUES ($1,$2,$3,1,'SENT',now(),now())",
+            uuid.uuid4(),
+            tenant,
+            success_delivery,
+        )
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        report = await inventory(conn, [tenant], apply=True)
+        assert report.legacy_migrated == 0
+        reasons = {item["execution_id"]: item["reason"] for item in report.ambiguous}
+        assert reasons == {
+            str(timeout_execution): "historical_attempt_uncertain",
+            str(unfinished_execution): "unfinished_attempt",
+            str(success_execution): "existing_success_evidence",
+        }
+        rows = await conn.fetch(
+            "SELECT execution_id, status FROM task.task_delivery"
+            " WHERE tenant_id=$1 AND execution_id = ANY($2::uuid[])",
+            tenant,
+            [timeout_execution, unfinished_execution, success_execution],
+        )
+        assert {row["execution_id"]: row["status"] for row in rows} == {
+            timeout_execution: "PENDING",
+            unfinished_execution: "PENDING",
+            success_execution: "PENDING",
+        }
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.message_outbox WHERE tenant_id=$1", tenant
+        ) == 0
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_cutover_rejects_legacy_row_changed_after_preflight(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-race"
+    conn = await asyncpg.connect(dsn)
+    try:
+        execution_id = await _execution(conn, tenant)
+        route_id = await _route(conn, tenant, "preflight-race")
+        await _delivery(conn, tenant, execution_id, route_id)
+        delivery_id = await conn.fetchval(
+            "SELECT id FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            execution_id,
+        )
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    class RacingConnection:
+        def __init__(self, inner: asyncpg.Connection) -> None:
+            self._inner = inner
+            self.raced = False
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        async def fetch(self, query: str, *args, **kwargs):
+            if not self.raced and "INSERT INTO task.message_outbox" in query:
+                self.raced = True
+                other = await asyncpg.connect(dsn)
+                try:
+                    await other.execute(
+                        "UPDATE task.task_delivery SET status='SENT', sent_at=now()"
+                        " WHERE id=$1",
+                        delivery_id,
+                    )
+                finally:
+                    await other.close()
+            return await self._inner.fetch(query, *args, **kwargs)
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        report = await inventory(RacingConnection(conn), [tenant], apply=True)  # type: ignore[arg-type]
+        assert report.legacy_migrated == 0
+        assert report.ambiguous
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.message_outbox WHERE tenant_id=$1", tenant
+        ) == 0
+        legacy = await conn.fetchrow(
+            "SELECT status FROM task.task_delivery WHERE id=$1", delivery_id
+        )
+        assert legacy["status"] == "SENT"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_cutover_blocks_ambiguous_legacy_rows_before_any_write(
     datastore_at_revision,
 ) -> None:
