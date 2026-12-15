@@ -1083,10 +1083,20 @@ class WeComAdapter:
             return await self._degrade_to_fetch_link_to_target(
                 route, artifact, tenant_id=tenant_id, run_id=run_id, reply_ref=reply_ref
             )
-        if reply_ref is not None:
-            await client.reply_media(reply_ref, media_type=media_type, media_id=media_id)
-        else:
-            await client.send_media(_chat_id(route), media_type=media_type, media_id=media_id)
+        try:
+            if reply_ref is not None:
+                await client.reply_media(reply_ref, media_type=media_type, media_id=media_id)
+            else:
+                await client.send_media(_chat_id(route), media_type=media_type, media_id=media_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "wecom_artifact_send_failed bot_id=%s error=%s",
+                route.bot_id,
+                type(exc).__name__,
+            )
+            raise _reply_send_error(exc) from exc
         return ArtifactDeliveryOutcome(outcome=ARTIFACT_DELIVERED)
 
     async def _degrade_to_fetch_link_to_target(
@@ -1107,10 +1117,20 @@ class WeComAdapter:
             logger.warning("wecom_fetch_link_unavailable bot_id=%s", route.bot_id)
             raise ArtifactDeliveryError(ARTIFACT_DELIVERY_FAILED)
         client = self._require_client(route.bot_id)
-        if reply_ref is not None:
-            await client.reply_text(reply_ref, url)
-        else:
-            await client.send_text(_chat_id(route), url)
+        try:
+            if reply_ref is not None:
+                await client.reply_text(reply_ref, url)
+            else:
+                await client.send_text(_chat_id(route), url)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "wecom_artifact_link_send_failed bot_id=%s error=%s",
+                route.bot_id,
+                type(exc).__name__,
+            )
+            raise _reply_send_error(exc) from exc
         return ArtifactDeliveryOutcome(outcome=ARTIFACT_DEGRADED, fallback_url=url)
 
     async def deliver_artifact(

@@ -45,6 +45,9 @@ class _Replies:
     async def resolve_message(self, **_: object) -> _Target:
         return _Target()
 
+    async def resolve_ref(self, **_: object) -> None:
+        return None
+
     async def delivery_receipt(self, **_: object) -> None:
         return None
 
@@ -243,3 +246,47 @@ async def test_terminal_not_ready_retry_keeps_buffered_body() -> None:
     assert first.status is CommandStatus.RETRY
     assert second.status is CommandStatus.DELIVERED
     assert channel.frames == [("hello", False), ("hello!", True)]
+
+
+async def test_expired_reply_active_file_has_delivered_attachment_part() -> None:
+    channel = _Channel()
+    executor = _executor(channel)
+    attachment = _attachment("a.pdf")
+    command = _command(
+        DeliveryKind.TEXT,
+        text="hello",
+        attachments=(attachment,),
+        message_id=None,
+        reply_ref="expired-ref",
+    )
+
+    result = await executor.execute(command)
+
+    assert result.status is CommandStatus.DEGRADED
+    assert channel.reply_texts == []
+    assert channel.actives == ["hello"]
+    assert [(part.kind, part.ordinal, part.status) for part in result.parts] == [
+        ("TEXT", 0, "DEGRADED"),
+        ("ATTACHMENT", 1, "DELIVERED"),
+    ]
+
+
+async def test_single_artifact_command_returns_attachment_part() -> None:
+    channel = _Channel()
+    executor = _executor(channel)
+    attachment = _attachment("a.pdf")
+    command = _command(
+        DeliveryKind.ARTIFACT,
+        text="",
+        artifact=attachment,
+        attachments=(),
+        message_id=None,
+        reply_ref=None,
+    )
+
+    result = await executor.execute(command)
+
+    assert result.status is CommandStatus.DELIVERED
+    assert [(part.kind, part.ordinal, part.status) for part in result.parts] == [
+        ("ATTACHMENT", 1, "DELIVERED")
+    ]

@@ -117,6 +117,7 @@ async def test_attachment_degraded_with_fallback_link_is_degraded() -> None:
         deduplicated=False,
         outcome="DEGRADED",
         fallback_url="https://example.invalid/file",
+        parts=[{"kind": "ATTACHMENT", "ordinal": 1, "status": "DEGRADED"}],
     )
     sender = GatewayMessageDeliverySender(_Transport(response))
     outcome = await sender.send(_attachment_intent(), attempt_id=uuid.uuid4(), lease_epoch=1)

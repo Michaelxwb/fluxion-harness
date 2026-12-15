@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
@@ -539,15 +539,19 @@ def _parts_from(result: Mapping[str, Any]) -> tuple[DeliveryPart, ...] | None:
         return None
 
 
-def _success_envelope(outcome: ArtifactDeliveryOutcome | None) -> DeliveryEnvelope:
+def _success_envelope(
+    outcome: ArtifactDeliveryOutcome | None,
+    parts: tuple[DeliveryPart, ...] = (),
+) -> DeliveryEnvelope:
     if outcome is None:
-        return DeliveryEnvelope(True, True)
+        return DeliveryEnvelope(True, True, parts=parts)
     return DeliveryEnvelope(
         accepted=outcome.outcome != "FAILED",
         delivered=outcome.outcome != "FAILED",
         outcome=outcome.outcome,
         fallback_url=outcome.fallback_url,
         error_code=outcome.reason_code or None,
+        parts=parts,
     )
 
 
@@ -573,7 +577,7 @@ async def _send_audited(
     是把事情做反了；但必须留 ERROR 痕迹（"交付过却查不到"比失败更难查）。
     """
     try:
-        outcome = await _send(
+        outcome, parts = await _send(
             registry,
             body,
             resolver=resolver,
@@ -596,7 +600,7 @@ async def _send_audited(
         reason_code=outcome.reason_code if outcome is not None else "",
         trace_id=trace_id,
     )
-    return _success_envelope(outcome)
+    return _success_envelope(outcome, parts)
 
 
 async def _audit_delivery(
@@ -748,7 +752,7 @@ async def _send(
     held: _Held | None,
     catalog: MessageCatalog,
     settings_client: PlatformSettingsClient | None,
-) -> ArtifactDeliveryOutcome | None:
+) -> tuple[ArtifactDeliveryOutcome | None, tuple[DeliveryPart, ...]]:
     """真实发送；失败时释放占位（若有）让调用方重试，未送达不宣称成功。
 
     两个形态共用一个出口：文本走既有的 `adapter.send`，产物走**可选出站能力**。
@@ -757,7 +761,7 @@ async def _send(
     try:
         verified = await _verified_body(body, resolver)
         adapter = registry.get(verified.route.channel)
-        outcome = await _deliver(
+        outcome, parts = await _deliver(
             adapter, verified, catalog=catalog, settings_client=settings_client
         )
     except ArtifactGoneError as exc:
@@ -790,7 +794,7 @@ async def _send(
         await _release(held, body.delivery_key)
         _count_delivery("failed")
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
-    return outcome
+    return outcome, parts
 
 
 async def _verified_body(body: DeliveryRequest, resolver: ArtifactResolverPort) -> DeliveryRequest:
@@ -856,7 +860,7 @@ async def _deliver(
     *,
     catalog: MessageCatalog,
     settings_client: PlatformSettingsClient | None,
-) -> ArtifactDeliveryOutcome | None:
+) -> tuple[ArtifactDeliveryOutcome | None, tuple[DeliveryPart, ...]]:
     """按载荷形态分发。**渠道差异只活在适配器里**（RULE-im-002）：这里只问"你能不能发"。
 
     适配器没实现 `OutboundArtifactDelivery` = 本通道不会发产物 —— **显式失败**而不是悄悄
@@ -878,31 +882,38 @@ async def _deliver(
             else message
         )
         await adapter.send(body.route, local)
-        return None
+        return None, ()
     artifact = message.artifact
     if artifact is None:  # 契约已保证 type != text 时 artifact 必填；这里是纵深防御
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
     if not isinstance(adapter, OutboundArtifactDelivery):
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
-    return await adapter.deliver_artifact(
+    outcome = await adapter.deliver_artifact(
         body.route,
         artifact,
         tenant_id=body.tenant_id,
         run_id=body.run_id,
         file_only=body.file_only,
     )
+    part_status: Literal["DELIVERED", "DEGRADED"] = (
+        "DEGRADED" if outcome.outcome == "DEGRADED" else "DELIVERED"
+    )
+    part = DeliveryPart(
+        kind="ATTACHMENT",
+        ordinal=1,
+        status=part_status,
+        reason_code=outcome.reason_code or None,
+    )
+    return outcome, (part,)
 
 
 async def _deliver_with_attachments(
     adapter: ChannelAdapter, body: DeliveryRequest, message: Any
-) -> ArtifactDeliveryOutcome | None:
-    """一条消息多个附件：先发正文，再逐条发附件；部分降级仍是 `DEGRADED`。
-
-    消息级状态由 Runtime `message_delivery` 归类：全部成功 ⇒ DELIVERED；任一附件降级为
-    取件链接 ⇒ DEGRADED + 首个链接；任一附件失败 ⇒ 显式异常（不谎报成功）。
-    """
+) -> tuple[ArtifactDeliveryOutcome | None, tuple[DeliveryPart, ...]]:
+    """一条消息多个附件：先发正文，再逐条发附件；保留完整分项证据。"""
     if not isinstance(adapter, OutboundArtifactDelivery):
         raise ArtifactDeliveryError("ARTIFACT_DELIVERY_FAILED")
+    parts: list[DeliveryPart] = []
     if message.text or message.type == "terminal":
         await adapter.send(
             body.route,
@@ -913,14 +924,26 @@ async def _deliver_with_attachments(
                 }
             ),
         )
+        parts.append(DeliveryPart(kind="TEXT", ordinal=0, status="DELIVERED"))
     degraded: list[ArtifactDeliveryOutcome] = []
-    for attachment in message.attachments:
+    for index, attachment in enumerate(message.attachments, start=1):
         outcome = await adapter.deliver_artifact(
             body.route,
             attachment,
             tenant_id=body.tenant_id,
             run_id=body.run_id,
             file_only=body.file_only,
+        )
+        part_status: Literal["DELIVERED", "DEGRADED"] = (
+            "DEGRADED" if outcome.outcome == "DEGRADED" else "DELIVERED"
+        )
+        parts.append(
+            DeliveryPart(
+                kind="ATTACHMENT",
+                ordinal=index,
+                status=part_status,
+                reason_code=outcome.reason_code or None,
+            )
         )
         if outcome.outcome == "DEGRADED":
             degraded.append(outcome)
@@ -929,8 +952,8 @@ async def _deliver_with_attachments(
             outcome="DEGRADED",
             fallback_url=degraded[0].fallback_url,
             reason_code=degraded[0].reason_code,
-        )
-    return None
+        ), tuple(parts)
+    return None, tuple(parts)
 
 
 async def _release(held: _Held | None, delivery_key: str) -> None:

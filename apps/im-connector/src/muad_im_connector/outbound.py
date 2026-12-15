@@ -1010,38 +1010,15 @@ class CommandExecutor:
     ) -> CommandResult:
         """一条消息多个附件：正文先发，分项证据逐项记录；部分失败/未知不再整条重发。"""
         parts: list[DeliveryPart] = []
-        text_result: CommandResult | None = None
-        if command.kind is DeliveryKind.TERMINAL:
-            text_result = await self._terminal(command, route, reply_ref, reply_problem, lease)
-        elif command.text.strip():
-            text_result = await self._text(command, route, reply_ref, reply_problem, lease)
+        text_result = await self._message_text(
+            command, route, reply_ref, reply_problem, lease
+        )
         if text_result is not None:
-            text_status = _part_status(text_result.status)
-            if text_status is not None:
-                parts.append(
-                    DeliveryPart(
-                        kind="TEXT",
-                        ordinal=0,
-                        status=text_status,
-                        reason_code=text_result.code or None,
-                    )
-                )
-            if text_result.status in {
-                CommandStatus.FAILED,
-                CommandStatus.UNKNOWN,
-                CommandStatus.RETRY,
-                CommandStatus.FENCED,
-                CommandStatus.EXPIRED,
-            }:
-                return self._result(
-                    command,
-                    text_result.status,
-                    code=text_result.code,
-                    detail=text_result.detail,
-                    epoch=lease.epoch,
-                    fallback_url=text_result.fallback_url,
-                    parts=tuple(parts + _cancelled_attachments(command, 1)),
-                )
+            part = _evidence_part("TEXT", 0, text_result)
+            if part is not None:
+                parts.append(part)
+            if text_result.status in _MESSAGE_STOP_STATUSES:
+                return self._message_failure(command, lease, text_result, parts, 1)
         if await self._handoff_state(command) == "closed" or (
             text_result is not None and text_result.detail == "active send (terminal)"
         ):
@@ -1049,76 +1026,87 @@ class CommandExecutor:
         fallback_url = text_result.fallback_url if text_result is not None else None
         code = text_result.code if text_result is not None else ""
         for index, attachment in enumerate(command.attachments, start=1):
-            scoped = command.model_copy(
-                update={
-                    "kind": DeliveryKind.ARTIFACT,
-                    "artifact": attachment,
-                    "attachments": (),
-                }
+            result = await self._attachment_command(
+                command, route, reply_ref, reply_problem, lease, index, attachment
             )
-            try:
-                result = await self._artifact(scoped, route, reply_ref, reply_problem, lease)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 分项边界内转换，不能丢已成功证据
-                mapped = self._known_failure(command, exc, lease)
-                if mapped is None:
-                    logger.warning(
-                        "connector_attachment_failed command_id=%s index=%s error=%s",
-                        command.command_id,
-                        index,
-                        type(exc).__name__,
-                    )
-                    mapped = self._result(
-                        command,
-                        CommandStatus.FAILED,
-                        code=RESULT_CODE_CHANNEL_UNAVAILABLE,
-                        detail=type(exc).__name__,
-                        epoch=lease.epoch,
-                    )
-                if mapped.status is CommandStatus.RETRY and any(
-                    part.status in {"DELIVERED", "DEGRADED"} for part in parts
-                ):
-                    # 已有分项成功送达：不能整条 RETRY 重发，按未尝试部分终结失败。
-                    return self._result(
-                        command,
-                        CommandStatus.FAILED,
-                        code=mapped.code,
-                        detail=mapped.detail,
-                        epoch=lease.epoch,
-                        fallback_url=fallback_url,
-                        parts=tuple(parts + _cancelled_attachments(command, index)),
-                    )
-                result = mapped
-            part_status = _part_status(result.status)
-            if part_status is not None:
-                parts.append(
-                    DeliveryPart(
-                        kind="ATTACHMENT",
-                        ordinal=index,
-                        status=part_status,
-                        reason_code=result.code or None,
-                    )
+            if result.status is CommandStatus.RETRY and any(
+                part.status in {"DELIVERED", "DEGRADED"} for part in parts
+            ):
+                return self._partial_failure(
+                    command, lease, parts, index, fallback_url, result
                 )
-            if result.status in {
-                CommandStatus.FAILED,
-                CommandStatus.UNKNOWN,
-                CommandStatus.RETRY,
-                CommandStatus.FENCED,
-                CommandStatus.EXPIRED,
-            }:
-                return self._result(
-                    command,
-                    result.status,
-                    code=result.code,
-                    detail=result.detail,
-                    epoch=lease.epoch,
-                    fallback_url=result.fallback_url,
-                    parts=tuple(parts + _cancelled_attachments(command, index + 1)),
-                )
+            part = _evidence_part("ATTACHMENT", index, result)
+            if part is not None:
+                parts.append(part)
+            if result.status in _MESSAGE_STOP_STATUSES:
+                return self._message_failure(command, lease, result, parts, index + 1)
             if result.status is CommandStatus.DEGRADED:
                 fallback_url = fallback_url or result.fallback_url
                 code = code or result.code
+        return self._message_result(command, lease, parts, reply_problem, fallback_url, code)
+
+    async def _message_text(
+        self,
+        command: DeliveryCommand,
+        route: DeliveryRouteInput,
+        reply_ref: str | None,
+        reply_problem: str,
+        lease: BotLease,
+    ) -> CommandResult | None:
+        if command.kind is DeliveryKind.TERMINAL:
+            return await self._terminal(command, route, reply_ref, reply_problem, lease)
+        if command.text.strip():
+            return await self._text(command, route, reply_ref, reply_problem, lease)
+        return None
+
+    async def _attachment_command(
+        self,
+        command: DeliveryCommand,
+        route: DeliveryRouteInput,
+        reply_ref: str | None,
+        reply_problem: str,
+        lease: BotLease,
+        index: int,
+        attachment: AttachmentRef,
+    ) -> CommandResult:
+        scoped = command.model_copy(
+            update={
+                "kind": DeliveryKind.ARTIFACT,
+                "artifact": attachment,
+                "attachments": (),
+            }
+        )
+        try:
+            return await self._artifact(scoped, route, reply_ref, reply_problem, lease)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 分项边界内转换，不能丢已成功证据
+            mapped = self._known_failure(command, exc, lease)
+            if mapped is not None:
+                return mapped
+            logger.warning(
+                "connector_attachment_failed command_id=%s index=%s error=%s",
+                command.command_id,
+                index,
+                type(exc).__name__,
+            )
+            return self._result(
+                command,
+                CommandStatus.FAILED,
+                code=RESULT_CODE_CHANNEL_UNAVAILABLE,
+                detail=type(exc).__name__,
+                epoch=lease.epoch,
+            )
+
+    def _message_result(
+        self,
+        command: DeliveryCommand,
+        lease: BotLease,
+        parts: list[DeliveryPart],
+        reply_problem: str,
+        fallback_url: str | None,
+        code: str,
+    ) -> CommandResult:
         aggregated = aggregate_parts(parts)
         overall = {
             "DEGRADED": CommandStatus.DEGRADED,
@@ -1127,6 +1115,9 @@ class CommandExecutor:
             "FAILED": CommandStatus.FAILED,
             "CANCELLED": CommandStatus.FAILED,
         }.get(aggregated or "", CommandStatus.UNKNOWN)
+        if overall is CommandStatus.DELIVERED and reply_problem:
+            overall = CommandStatus.DEGRADED
+            code = code or reply_problem
         return self._result(
             command,
             overall,
@@ -1135,6 +1126,71 @@ class CommandExecutor:
             epoch=lease.epoch,
             fallback_url=fallback_url,
             parts=tuple(parts),
+        )
+
+    def _message_failure(
+        self,
+        command: DeliveryCommand,
+        lease: BotLease,
+        result: CommandResult,
+        parts: list[DeliveryPart],
+        next_attachment: int,
+    ) -> CommandResult:
+        return self._result(
+            command,
+            result.status,
+            code=result.code,
+            detail=result.detail,
+            epoch=lease.epoch,
+            fallback_url=result.fallback_url,
+            parts=tuple(parts + _cancelled_attachments(command, next_attachment)),
+        )
+
+    def _partial_failure(
+        self,
+        command: DeliveryCommand,
+        lease: BotLease,
+        parts: list[DeliveryPart],
+        index: int,
+        fallback_url: str | None,
+        result: CommandResult,
+    ) -> CommandResult:
+        return self._result(
+            command,
+            CommandStatus.FAILED,
+            code=result.code,
+            detail=result.detail,
+            epoch=lease.epoch,
+            fallback_url=fallback_url,
+            parts=tuple(parts + _cancelled_attachments(command, index)),
+        )
+
+    def _artifact_result(
+        self,
+        command: DeliveryCommand,
+        *,
+        status: CommandStatus,
+        part_status: Literal["DELIVERED", "DEGRADED", "FAILED"],
+        epoch: int,
+        code: str = "",
+        detail: str = "",
+        fallback_url: str | None = None,
+    ) -> CommandResult:
+        return self._result(
+            command,
+            status,
+            code=code,
+            detail=detail,
+            epoch=epoch,
+            fallback_url=fallback_url,
+            parts=(
+                DeliveryPart(
+                    kind="ATTACHMENT",
+                    ordinal=1,
+                    status=part_status,
+                    reason_code=code or None,
+                ),
+            ),
         )
 
     async def _artifact(
@@ -1147,9 +1203,10 @@ class CommandExecutor:
     ) -> CommandResult:
         artifact = command.artifact
         if artifact is None:
-            return self._result(
+            return self._artifact_result(
                 command,
-                CommandStatus.FAILED,
+                status=CommandStatus.FAILED,
+                part_status="FAILED",
                 code=RESULT_CODE_EXECUTION_FAILED,
                 detail="artifact is missing",
                 epoch=lease.epoch,
@@ -1163,30 +1220,33 @@ class CommandExecutor:
             file_only=command.file_only,
         )
         if outcome == "DEGRADED":
-            return self._result(
+            code = (
+                "ARTIFACT_DEGRADED"
+                if reply_ref is not None
+                else RESULT_CODE_REPLY_EXPIRED
+            )
+            return self._artifact_result(
                 command,
-                CommandStatus.DEGRADED,
-                code=(
-                    "ARTIFACT_DEGRADED"
-                    if reply_ref is not None
-                    else RESULT_CODE_REPLY_EXPIRED
-                ),
+                status=CommandStatus.DEGRADED,
+                part_status="DEGRADED",
+                code=code,
                 detail="artifact degraded",
-                epoch=lease.epoch,
                 fallback_url=fallback_url,
+                epoch=lease.epoch,
             )
         status = (
             CommandStatus.DEGRADED
             if reply_problem and not command.file_only
             else CommandStatus.DELIVERED
         )
-        return self._result(
+        return self._artifact_result(
             command,
-            status,
+            status=status,
+            part_status="DELIVERED",
             code=reply_problem if status is CommandStatus.DEGRADED else "",
             detail="artifact sent" if status is CommandStatus.DELIVERED else "active artifact send",
-            epoch=lease.epoch,
             fallback_url=fallback_url,
+            epoch=lease.epoch,
         )
 
     def _buffer_key(self, command: DeliveryCommand) -> str:
@@ -1559,6 +1619,34 @@ def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
         CommandStatus.EXPIRED: "CANCELLED",
     }
     return mapping.get(status)
+
+
+_MESSAGE_STOP_STATUSES = frozenset(
+    {
+        CommandStatus.FAILED,
+        CommandStatus.UNKNOWN,
+        CommandStatus.RETRY,
+        CommandStatus.FENCED,
+        CommandStatus.EXPIRED,
+    }
+)
+
+
+def _evidence_part(
+    kind: Literal["TEXT", "ATTACHMENT"], ordinal: int, result: CommandResult
+) -> DeliveryPart | None:
+    if kind == "ATTACHMENT" and result.parts:
+        source = result.parts[0]
+        status: DeliveryPartStatus | None = source.status
+        reason_code = source.reason_code
+    else:
+        status = _part_status(result.status)
+        reason_code = result.code or None
+    if status is None:
+        return None
+    return DeliveryPart(
+        kind=kind, ordinal=ordinal, status=status, reason_code=reason_code
+    )
 
 
 def _cancelled_attachments(command: DeliveryCommand, start: int) -> list[DeliveryPart]:

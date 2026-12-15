@@ -347,6 +347,77 @@ async def test_deliver_artifact_over_the_channel_cap_degrades_to_a_fetch_link(
     assert artifact_id is not None
 
 
+@pytest.mark.parametrize("reply_ref", [None, "req-1"])
+async def test_media_send_timeout_is_unknown_not_failed(
+    tmp_path: Path, reply_ref: str | None
+) -> None:
+    from muad_im_connector.channels.outcomes import SendOutcomeUnknown
+
+    class _TimeoutMediaClient(_RecordingClient):
+        async def send_message(self, chatid: str, body: dict[str, Any]) -> object:
+            raise TimeoutError("ack timeout")
+
+        async def reply(
+            self,
+            frame: dict[str, Any],
+            body: dict[str, Any],
+            cmd: str | None = None,
+        ) -> object:
+            if cmd is None:
+                raise TimeoutError("ack timeout")
+            return await super().reply(frame, body, cmd)
+
+    store = NfsArtifactStore(tmp_path)
+    storage_key = "outbound/run-1/timeout/v1"
+    target = store.resolve(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"report-bytes")
+    async with _running(
+        _TimeoutMediaClient(), store=store, fetch_links=_RecordingIssuer()
+    ) as adapter:
+        with pytest.raises(SendOutcomeUnknown):
+            await adapter.deliver_artifact_with_target(
+                ROUTE,
+                _artifact_ref(storage_key),
+                tenant_id=TENANT,
+                run_id=None,
+                reply_ref=reply_ref,
+            )
+
+
+@pytest.mark.parametrize("reply_ref", [None, "req-1"])
+async def test_degraded_link_send_timeout_is_unknown_not_failed(
+    reply_ref: str | None,
+) -> None:
+    from muad_im_connector.channels.outcomes import SendOutcomeUnknown
+
+    class _TimeoutTextClient(_RecordingClient):
+        async def send_message(self, chatid: str, body: dict[str, Any]) -> object:
+            raise TimeoutError("ack timeout")
+
+        async def reply_stream(
+            self,
+            frame: dict[str, Any],
+            stream_id: str,
+            content: str,
+            finish: bool = False,
+        ) -> object:
+            raise TimeoutError("ack timeout")
+
+    artifact = _artifact_ref("outbound/run-1/link-timeout/v1")
+    async with _running(
+        _TimeoutTextClient(), store=None, fetch_links=_RecordingIssuer()
+    ) as adapter:
+        with pytest.raises(SendOutcomeUnknown):
+            await adapter._degrade_to_fetch_link_to_target(
+                ROUTE,
+                artifact,
+                tenant_id=TENANT,
+                run_id=None,
+                reply_ref=reply_ref,
+            )
+
+
 async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
     tmp_path: Path,
 ) -> None:

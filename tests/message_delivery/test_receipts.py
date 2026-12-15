@@ -164,7 +164,7 @@ def test_malformed_parts_are_rejected() -> None:
                 fallback_url="https://example.invalid/file",
             ),
             1,
-            "DEGRADED",
+            "UNKNOWN",
         ),
         (
             response(
@@ -194,3 +194,30 @@ def test_attachment_requests_need_matching_part_evidence(
 ) -> None:
     judgement = judge_response(payload, expected_attachments=expected_attachments)
     assert judgement.outcome == expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        response(parts=[], outcome=None),
+        response(outcome="DELIVERED", parts=[]),
+        response(
+            outcome="DEGRADED",
+            parts=[],
+            fallback_url="https://example.invalid/file",
+        ),
+    ],
+)
+def test_attachment_success_cannot_bypass_evidence_with_empty_parts(
+    payload: DeliveryResponse,
+) -> None:
+    assert judge_response(payload, expected_attachments=2).outcome == "UNKNOWN"
+
+
+def test_form_only_degraded_text_with_delivered_attachment_is_degraded() -> None:
+    payload = response(
+        outcome="DEGRADED",
+        error_code="REPLY_REF_EXPIRED",
+        parts=[part("ATTACHMENT", 1, "DELIVERED")],
+    )
+    assert judge_response(payload, expected_attachments=1).outcome == "DEGRADED"
