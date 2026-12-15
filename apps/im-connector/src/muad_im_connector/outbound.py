@@ -1231,28 +1231,36 @@ class OutboundRunner:
 
     async def _run_commands(self) -> None:
         while not self._stopped.is_set():
-            if not self._bots:
+            bots = self._bots
+            if not bots:
                 await self._sleep(1.0)
                 continue
-            await self._ensure_cursors()
+            await self._ensure_cursors(bots)
+            if self._bots != bots:
+                continue
             now = time.monotonic()
-            ready = [
-                key for key in self._bots if self._retry_after.get(key, 0.0) <= now
-            ]
+            ready: list[tuple[str, str]] = []
+            next_retry: float | None = None
+            for key in bots:
+                deadline = self._retry_after.get(key, 0.0)
+                if deadline <= now:
+                    ready.append(key)
+                elif next_retry is None or deadline < next_retry:
+                    next_retry = deadline
             if not ready:
-                delay = min(self._retry_after[key] for key in self._bots) - now
-                if delay > 0:
-                    await self._sleep(delay)
+                if next_retry is not None:
+                    delay = next_retry - now
+                    if delay > 0:
+                        await self._sleep(delay)
                 continue
             streams = {
                 outbound_stream_key_for(tenant, bot): self._cursors[(tenant, bot)]
                 for tenant, bot in ready
             }
-            blocked = [key for key in self._bots if key not in ready]
             block_ms = 1000
-            if blocked:
-                next_retry = min(self._retry_after[key] for key in blocked)
-                block_ms = max(1, min(1000, int((next_retry - now) * 1000)))
+            if next_retry is not None:
+                remaining = max(0.0, next_retry - time.monotonic())
+                block_ms = max(1, min(1000, int(remaining * 1000)))
             try:
                 response = await cast(
                     Awaitable[Any],
@@ -1301,13 +1309,22 @@ class OutboundRunner:
     def stop(self) -> None:
         self._stopped.set()
 
-    async def _ensure_cursors(self) -> None:
-        for tenant, bot in self._bots:
+    async def _ensure_cursors(
+        self, bots: tuple[tuple[str, str], ...] | None = None
+    ) -> None:
+        snapshot = self._bots if bots is None else bots
+        loaded: dict[tuple[str, str], str] = {}
+        for tenant, bot in snapshot:
             key = (tenant, bot)
-            if key in self._cursors:
+            if key in self._cursors or key in loaded:
                 continue
             stored = await self._redis.get(outbound_cursor_key(tenant, bot))
-            self._cursors[key] = _text(stored) or "0-0"
+            if self._bots != snapshot:
+                return
+            loaded[key] = _text(stored) or "0-0"
+        if self._bots != snapshot:
+            return
+        self._cursors.update(loaded)
 
     async def _drain(self, response: list[Any]) -> None:
         """处理一批消息；某 bot 需重试时只停止该 bot 的 Stream 并记录其独立退避时间。"""
@@ -1318,7 +1335,8 @@ class OutboundRunner:
             for entry_id, fields in entries:
                 outcome = await self._handle_entry(key, _text(entry_id), _fields(fields))
                 if outcome == "retry":
-                    self._retry_after[key] = time.monotonic() + OUTBOUND_RETRY_BACKOFF_SEC
+                    if key in self._bots:
+                        self._retry_after[key] = time.monotonic() + OUTBOUND_RETRY_BACKOFF_SEC
                     break
                 await self._advance(key, _text(entry_id))
 
