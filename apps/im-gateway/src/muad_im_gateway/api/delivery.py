@@ -358,6 +358,18 @@ async def _deliver_via_stream(
     try:
         await streams.enqueue(command)
     except DeliveryStreamsError as exc:
+        if exc.uncertain:
+            logger.warning(
+                "delivery_stream_enqueue_uncertain delivery_key=%s error=%s",
+                body.delivery_key,
+                exc,
+            )
+            return DeliveryEnvelope(
+                accepted=False,
+                delivered=False,
+                outcome="UNKNOWN",
+                error_code="DELIVERY_OUTCOME_UNKNOWN",
+            )
         logger.warning("delivery_stream_enqueue_failed delivery_key=%s error=%s", body.delivery_key, exc)
         await _release(held, body.delivery_key)
         return DeliveryEnvelope(

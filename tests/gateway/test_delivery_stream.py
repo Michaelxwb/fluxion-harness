@@ -399,3 +399,52 @@ async def test_gateway_success_and_unknown_envelopes_keep_parts(
     data = response.json()["data"]
     assert data.get("outcome") == expected_outcome
     assert data["parts"] == [{"kind": "TEXT", "ordinal": 0, "status": "DELIVERED", "reason_code": None}]
+
+
+async def test_stream_enqueue_lost_acknowledgement_is_unknown_and_keeps_dedupe() -> None:
+    import redis.exceptions as redis_exceptions
+    from muad_im_gateway.infrastructure.streams import DeliveryStreams
+
+    class _LostAckRedis:
+        def __init__(self) -> None:
+            self.xadd_calls = 0
+
+        async def xadd(self, *args: Any, **kwargs: Any) -> str:
+            self.xadd_calls += 1
+            raise redis_exceptions.TimeoutError("xadd acknowledgement lost")
+
+    client = _LostAckRedis()
+    streams = DeliveryStreams(client)  # type: ignore[arg-type]
+    dedupe = InMemoryDedupeStore()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client_http:  # type: ignore[arg-type]
+        response = await client_http.post(DELIVERIES_URL, json=body)
+
+    assert client.xadd_calls == 1
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "UNKNOWN"
+    assert data["error_code"] == "DELIVERY_OUTCOME_UNKNOWN"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is True
+
+
+async def test_stream_enqueue_definite_redis_rejection_is_not_sent() -> None:
+    import redis.exceptions as redis_exceptions
+    from muad_im_gateway.infrastructure.streams import DeliveryStreams
+
+    class _RejectingRedis:
+        async def xadd(self, *args: Any, **kwargs: Any) -> str:
+            raise redis_exceptions.ResponseError("WRONGTYPE")
+
+    streams = DeliveryStreams(_RejectingRedis())  # type: ignore[arg-type]
+    dedupe = InMemoryDedupeStore()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client_http:  # type: ignore[arg-type]
+        response = await client_http.post(DELIVERIES_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["outcome"] == "NOT_SENT"
+    assert data["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False
