@@ -1185,3 +1185,88 @@ async def test_cutover_blocks_ambiguous_legacy_rows_before_any_write(
         ) == 0
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_cutover_blocks_historical_success_with_pending_successor(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from muad_contracts import DeliveryRouteInput, delivery_target_key
+
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-history-active"
+    conn = await asyncpg.connect(dsn)
+    try:
+        execution_id = await _execution(conn, tenant)
+        route_id = await _route(conn, tenant, "history-active")
+        await _delivery(conn, tenant, execution_id, route_id)
+        delivery_id = await conn.fetchval(
+            "SELECT id FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            execution_id,
+        )
+        await conn.execute(
+            "UPDATE task.task_delivery SET attempt_count=1, sent_at=now() WHERE id=$1",
+            delivery_id,
+        )
+        await conn.execute(
+            "INSERT INTO task.task_delivery_attempt"
+            " (id, tenant_id, delivery_id, attempt_no, status, started_at, finished_at)"
+            " VALUES ($1,$2,$3,1,'SENT',now(),now())",
+            uuid.uuid4(),
+            tenant,
+            delivery_id,
+        )
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        route = DeliveryRouteInput.model_validate(
+            {"channel": "WECOM", "bot_id": "bot-history-active", "external_user_id": "ext-history-active"}
+        )
+        await conn.execute(
+            "INSERT INTO task.message_outbox"
+            " (id, tenant_id, task_id, message_key, kind, target_key, status, attempts)"
+            " VALUES ($1,$2,$3,$4,'TASK_RESULT',$5,'PREPARING',0)",
+            uuid.uuid4(),
+            tenant,
+            execution_id,
+            f"execution:{execution_id}:final",
+            delivery_target_key(route),
+        )
+        report = await inventory(conn, [tenant], apply=True)
+        assert report.legacy_migrated == 0
+        assert report.already_handed_over == 0
+        assert any(
+            item["delivery_id"] == str(delivery_id)
+            and item["reason"] == "existing_success_evidence"
+            for item in report.ambiguous
+        )
+        legacy = await conn.fetchrow(
+            "SELECT status, superseded_at FROM task.task_delivery WHERE id=$1",
+            delivery_id,
+        )
+        assert legacy["status"] == "PENDING" and legacy["superseded_at"] is None
+        outbox_status = await conn.fetchval(
+            "SELECT status FROM task.message_outbox"
+            " WHERE tenant_id=$1 AND task_id=$2",
+            tenant,
+            execution_id,
+        )
+        assert outbox_status == "PREPARING"
+    finally:
+        await conn.close()

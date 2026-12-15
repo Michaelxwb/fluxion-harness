@@ -367,10 +367,6 @@ def _classify_pending(
     already_handed: list[uuid.UUID] = []
     handovers: list[_PendingCandidate] = []
     for candidate in candidates:
-        if candidate.key in active:
-            result.already_handed_over += 1
-            already_handed.append(candidate.delivery_id)
-            continue
         reason = (
             "deleted_outbox_conflict"
             if candidate.key in deleted
@@ -385,6 +381,10 @@ def _classify_pending(
                     "reason": reason,
                 }
             )
+            continue
+        if candidate.key in active:
+            result.already_handed_over += 1
+            already_handed.append(candidate.delivery_id)
             continue
         handovers.append(candidate)
     return already_handed, handovers
