@@ -2905,18 +2905,23 @@ class _RunScopeAdjudicationPolicy:
         return value
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        # 基础策略（冻结授权/校验）先判定：非法调用（如未知 skill、路由参数错误）直接返回
+        # 基础拒绝，不进入域判定/风险抬升/送审，避免校验错误被审核流程劫持。
+        base_result = self.base(call)
+        if hasattr(base_result, "__await__"):
+            base_result = await base_result
+        if not base_result.allowed:
+            return base_result
         decision = self._decide(call)
         if self._is_skill_call(call):
             # A1 先升再审：先抬升 Run 风险（粘性/前向），后续调用读取新的 effective_risk。
             self.effective_risk = await self._raise(decision.risk)
         forced = self.effective_risk == "high"
         if self.backend_unavailable and not forced and decision.risk != "high":
-            result = self.base(call)
-            if hasattr(result, "__await__"):
-                result = await result
-            return result
+            return base_result
         policy = replace(
             self.policy,
+            base_policy=None,
             domain=decision.domain,
             risk_level=decision.risk,
             forced_high=forced,

@@ -114,6 +114,24 @@ async def test_global_off_allows_high_risk_skill() -> None:
     assert decision.audit is None
 
 
+async def test_unavailable_mcp_backend_allows_normal_skill_unreviewed() -> None:
+    """E-02：未配置审核官（backend 不可用）且普通风险 → 放行不审。"""
+    policy = _policy(adjudication_backend="mcp", mode_skill="ENFORCE")
+    task = _task(risk_level="normal", policy=policy)
+    decision = await SkillCommandAdjudicator()(task, _DANGEROUS, {})
+    assert decision.allowed is True
+    assert decision.audit is None
+
+
+async def test_unavailable_mcp_backend_denies_high_skill_fail_closed() -> None:
+    """高危 skill 在审核官不可用时必须 fail-closed 拒绝。"""
+    policy = _policy(adjudication_backend="mcp", mode_skill="ENFORCE")
+    task = _task(risk_level="high", policy=policy)
+    decision = await SkillCommandAdjudicator()(task, _DANGEROUS, {})
+    assert decision.allowed is False
+    assert decision.error_code is not None
+
+
 def test_settings_construction_smoke() -> None:
     from muad_agent_core.adjudication import AdjudicationSettings
 

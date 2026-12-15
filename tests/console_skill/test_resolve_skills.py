@@ -66,6 +66,7 @@ async def test_resolve_returns_effective_skills(
         "execution_mode": "SYNC",
         "frontmatter": {"name": "Skill skill-all", "description": "Seeded skill."},
         "source": "ADMIN",
+        "risk_level": "normal",
     }
     assert data["mcp_servers"] == []
 

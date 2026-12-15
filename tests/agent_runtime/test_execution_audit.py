@@ -707,10 +707,12 @@ async def test_safe_record_audit_swallows_writer_failure(
 def _mcp_request(enabled: bool) -> object:
     from types import SimpleNamespace
 
-    from muad_agent_core.adjudication.settings import AdjudicationSettings
+    from muad_agent_core.adjudication.settings import AdjudicationMode, AdjudicationSettings
 
     return SimpleNamespace(
-        adjudication=AdjudicationSettings(enabled=enabled),
+        adjudication=AdjudicationSettings(
+            mode=AdjudicationMode.ENFORCE if enabled else AdjudicationMode.OFF
+        ),
         mcp_servers=[],
         credentials=SimpleNamespace(mcp_secrets={}),
         checkpoint=None,

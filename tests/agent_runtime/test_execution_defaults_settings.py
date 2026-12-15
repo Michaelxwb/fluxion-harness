@@ -628,7 +628,6 @@ async def test_c02_new_run_freezes_adjudication_and_forwards_to_executor(
 
     monkeypatch.setenv("MUAD_ADJUDICATION_MODE", "OBSERVE")
     monkeypatch.setenv("MUAD_ADJUDICATION_ON_UNAVAILABLE", "FAIL_OPEN")
-    monkeypatch.setenv("MUAD_ADJUDICATION_ENABLED", "1")
 
     capture = _CapturingExecutorFactory()
     run_id = await _start_run(tenant, fake_resolve, capture, _PgSettingsClient())
@@ -637,13 +636,9 @@ async def test_c02_new_run_freezes_adjudication_and_forwards_to_executor(
     expected = AdjudicationSettings.from_env()
     assert expected.mode is AdjudicationMode.OBSERVE
     assert expected.on_unavailable is OnUnavailable.FAIL_OPEN
-    assert policy["adjudication"] == {
-        "adjudication_mode": AdjudicationMode.OBSERVE.value,
-        "on_unavailable": OnUnavailable.FAIL_OPEN.value,
-        "enabled": True,
-        "adjudication_backend": expected.backend.value,
-        "adjudication_so_path": expected.so_path,
-    }
+    assert policy["adjudication"] == expected.frozen_payload()
+    assert policy["adjudication"]["schema_version"] == 2
+    assert "enabled" not in policy["adjudication"]
     # 冻结段经真实 `_build_executor` 传到执行器请求（非再读环境变量）。
     request = capture.requests[0]
     assert request.adjudication is not None
@@ -652,19 +647,22 @@ async def test_c02_new_run_freezes_adjudication_and_forwards_to_executor(
 
 
 def test_adjudication_settings_of_parses_frozen_section() -> None:
-    """有冻结段：按段解析（含后端形态与 so 路径）。"""
+    """有冻结段：按段解析（含后端形态、so 路径与域档位）。"""
     from muad_agent_core.adjudication.settings import (
         AdjudicationBackendKind,
         AdjudicationMode,
+        DomainMode,
         OnUnavailable,
     )
 
     settings = adjudication_settings_of(
         {
             "adjudication": {
+                "schema_version": 2,
                 "adjudication_mode": "OBSERVE",
                 "on_unavailable": "REQUIRE_HUMAN",
-                "enabled": False,
+                "mode_skill": "HIGH_RISK_ONLY",
+                "mode_task": "OFF",
                 "adjudication_backend": "so",
                 "adjudication_so_path": "/opt/libmuad_adjudicate.so",
             }
@@ -673,7 +671,8 @@ def test_adjudication_settings_of_parses_frozen_section() -> None:
     assert settings is not None
     assert settings.mode is AdjudicationMode.OBSERVE
     assert settings.on_unavailable is OnUnavailable.REQUIRE_HUMAN
-    assert settings.enabled is False
+    assert settings.effective_mode("skill") is DomainMode.HIGH_RISK_ONLY
+    assert settings.effective_mode("task") is DomainMode.OFF
     assert settings.backend is AdjudicationBackendKind.SO
     assert settings.so_path == "/opt/libmuad_adjudicate.so"
 

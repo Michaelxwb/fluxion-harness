@@ -125,6 +125,15 @@ async def evaluate_skill_command(
         {"target": "skill", "argv": list(argv)},
         RunContext(channel="task", effective_risk=effective_risk, skill_risk=skill_risk),
     )
+    forced_high = effective_risk == "high" or domain_decision.risk == "high"
+    if (
+        backend is None
+        and not forced_high
+        and domain_decision.risk != "high"
+        and not domain_decision.intent_unknown
+    ):
+        # 后端不可用（未配置审核官）且普通风险：按“未配置=不审”放行（E-02），与 runtime 同口径。
+        return ToolPolicyDecision(True)
     policy = AdjudicationPolicy(
         base_policy=None,
         backend=backend,
@@ -133,7 +142,7 @@ async def evaluate_skill_command(
         unattended=True,
         domain=domain_decision.domain,
         risk_level=domain_decision.risk,
-        forced_high=effective_risk == "high" or domain_decision.risk == "high",
+        forced_high=forced_high,
         intent_unknown=domain_decision.intent_unknown,
     )
     return await policy.evaluate_text(
