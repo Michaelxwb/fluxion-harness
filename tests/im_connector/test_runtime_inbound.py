@@ -117,6 +117,50 @@ async def test_text_message_is_batched_then_published() -> None:
     assert publisher.events[0].received_at == message.received_at
 
 
+class _ConnectingAdapter:
+    name = "WECOM"
+
+    def __init__(self) -> None:
+        self.states = {BOT: "CONNECTING"}
+        self.applied = 0
+
+    async def apply_snapshot(self, items: Any) -> None:
+        self.applied += 1
+
+        async def connect() -> None:
+            await asyncio.sleep(0.02)
+            self.states[BOT] = "CONNECTED"
+
+        asyncio.create_task(connect())
+
+    @property
+    def connection_states(self) -> dict[str, str]:
+        return dict(self.states)
+
+
+async def test_recovered_batch_waits_for_bot_connection_ready() -> None:
+    runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
+    adapter = _ConnectingAdapter()
+    runtime._adapter = adapter  # type: ignore[assignment]
+    runtime._desired_items = (SimpleNamespace(bot_id=BOT, enabled=True),)  # type: ignore[assignment]
+    recovered: list[dict[str, str]] = []
+
+    async def recover() -> None:
+        recovered.append(dict(adapter.states))
+
+    runtime._recover_batches = recover  # type: ignore[method-assign]
+    task = asyncio.create_task(runtime._apply_loop())
+    runtime._apply_event.set()
+    async with asyncio.timeout(1):
+        while not recovered:
+            await asyncio.sleep(0.005)
+    assert recovered == [{BOT: "CONNECTED"}]
+    assert adapter.applied == 1
+    runtime._stopped.set()
+    runtime._apply_event.set()
+    await asyncio.wait_for(task, timeout=1)
+
+
 async def test_inbound_loop_keeps_consuming_after_one_bad_message() -> None:
     runtime, _replies, _publisher = _runtime()
     handled: list[str] = []

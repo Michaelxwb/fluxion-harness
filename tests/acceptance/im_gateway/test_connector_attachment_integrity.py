@@ -151,3 +151,37 @@ async def test_restart_during_download_reports_original_batch_failure(
     assert "未处理" in reply
     assert await _run_count(stack, token) == 0
     assert await _run_count(stack, f"{token}-file") == 0
+
+    # 重新发送整批（新消息、同一路由）：旧失败批次不得卡住新批次。
+    retry = f"{token}-retry"
+    retry_file = f"{token}-retry-file"
+    retry_url = media_source.serve(
+        f"/{retry_file}", wecom_ciphertext(b"whole-batch-resend"), filename="resend.txt"
+    )
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(
+            f"{stack.llm_url}/script", json={"final_text": "RESEND-OK"}
+        )
+        response.raise_for_status()
+        try:
+            await _push_text(stack, retry, "重新发送全部附件")
+            await _push_file(stack, retry_file, retry_url)
+            async with asyncio.timeout(15):
+                while await _run_count(stack, retry) == 0:
+                    await asyncio.sleep(0.1)
+            assert await _run_count(stack, retry) == 1
+            async with asyncio.timeout(15):
+                while not any(
+                    "RESEND-OK" in frame_text(frame)
+                    for frame in probe.replies
+                    if (frame.get("headers") or {}).get("req_id") == f"req-{retry}"
+                ):
+                    await asyncio.sleep(0.2)
+        finally:
+            (await client.post(f"{stack.llm_url}/script", json={})).raise_for_status()
+    assert await _run_count(stack, retry_file) == 0
+    stored = stack.artifact_root / "inbound" / retry_file / "0"
+    async with asyncio.timeout(5):
+        while not stored.is_file():
+            await asyncio.sleep(0.05)
+    assert stored.read_bytes() == b"whole-batch-resend"

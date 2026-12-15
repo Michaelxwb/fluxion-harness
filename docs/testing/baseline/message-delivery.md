@@ -398,7 +398,7 @@
 | 日期 | 构建/镜像 | 数据库版本 | 跑了哪些场景 | 结果 | 证据 |
 |---|---|---|---|---|---|
 | 2026-12-14 | 当前工作区构建 | 0069 | WebChat 即时/后台/定时带文件、批量下载、断网重试；企微单次送达、重放/重启、发送前失败恢复、UNKNOWN 不重发、部分失败、取消通知、断流补发、15s 原位收尾、失败通知、人工提问、定时 PUSH、草稿确认 | 通过（含 2 个重复交付修复）；MSSWWEB 外部宿主未验证；权限/升级/双副本未手工执行 | `.code-flow/tasks/2026-12-13/unified-message-delivery-completion/baseline-e2e-2026-12-14.md`、`...e2e-report.webchat.md`、`...wecom.md` |
-| 2026-12-15 | 当前工作区构建 | 0069 | 补跑分页边界/旧版失效、提问到期、概览失败数、同租户越权/撤权、英文失败通知与英文 ASYNC 失败汇总、WebChat 跨入口/删除会话/未读 | 通过 21/22 条主路径 + B-05/S-03/S-05 WebChat 部分；05/30 极端分支与 50 跨租户、51 慢附件重启、52 升级副本受限；MSSWWeb 外部宿主未验证；新增纯文本 DEGRADED 修复 | `.../baseline-e2e-webchat-2026-12-14.md`、`.../baseline-e2e-2026-12-14.md`、`.../evidence/webchat/13-16-*`、`.../evidence/audit/overview-failure-counts.txt`、`.../evidence/audit/16-*` |
+| 2026-12-15 | 当前工作区构建 | 0069 | 补跑分页边界/旧版失效、提问到期、概览失败数、同租户越权/撤权、英文失败通知与英文 ASYNC 失败汇总、WebChat 跨入口/删除会话/未读、慢附件下载中重启 Connector 与整批重发 | 通过 21/22 条主路径 + B-05/S-03/S-05 WebChat 部分 + BL-DEL-51 验收自动测试；修复“恢复批次早于连接认证导致回执丢失”竞态；05/30 极端分支与 50 跨租户、52 升级副本受限；MSSWWeb 外部宿主未验证；新增纯文本 DEGRADED 修复 | `.../baseline-e2e-webchat-2026-12-14.md`、`.../baseline-e2e-2026-12-14.md`、`.../evidence/webchat/13-16-*`、`.../evidence/audit/15-17-*` |
 
 ## 八、变更记录
 

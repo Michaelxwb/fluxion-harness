@@ -1,0 +1,39 @@
+BL-DEL-51 inbound slow attachment + Connector restart (2026-12-15 08:19-08:35 CST)
+
+Acceptance harness (real processes/WS/HTTP/PG/Redis):
+  tests/acceptance/im_gateway/test_connector_attachment_integrity.py
+  ::test_restart_during_download_reports_original_batch_failure
+
+Scenario exercised:
+1. Probe pushes text "读取全部附件" + slow file message (real AES-encrypted HTTP media, 10s delay).
+2. Batch is PENDING in Redis journal; Connector process is SIGKILLed mid-download and restarted.
+3. Restarted Connector recovers the unfinished batch, publishes the failed-member event; Gateway replies
+   "本次附件未全部收到，未处理；请连同说明重新发送整批附件（...）"; asserts no Run was created.
+4. Resend: probe pushes new text + same-route fast file ("whole-batch-resend"); asserts exactly one new
+   Run, attachment bytes stored under inbound/<file-message-id>/0, and scripted LLM final "RESEND-OK".
+
+Flaky failure found before fix (2 of 3 full-file runs failed with 90s reply timeout):
+- Connector log after restart:
+  inbound_batch_flush ... reason=recovery
+  connector_reply_text_failed ... error=ChannelAdapterUnavailable
+  connector_command_failed ... kind=TEXT error=ChannelAdapterUnavailable: wecom bot connection unavailable bot_id=e2e-im-bot state=CONNECTING
+- Gateway log: channel_reply_unavailable channel=WECOM error=reply text not confirmed
+- Root cause: ConnectorRuntime._apply_loop called _recover_batches() before adapter.apply_snapshot()
+  established the bot connection. Recovered batch published immediately; Gateway's failure receipt arrived
+  in the few-millisecond window while the new WeCom connection was still CONNECTING, and was dropped.
+- Product impact: after a Connector restart mid-download the batch bookkeeping was correct (no Run), but
+  the user-facing "附件未全部收到，本次未处理" receipt could be silently lost.
+
+Fix:
+- apps/im-connector/src/muad_im_connector/runtime.py:
+  apply_snapshot first; wait for owned bots' connection_states to become CONNECTED (bounded poll);
+  only then _recover_batches().
+- Unit regression: tests/im_connector/test_runtime_inbound.py::test_recovered_batch_waits_for_bot_connection_ready
+  asserts recovery runs only after CONNECTED.
+- Acceptance regression extended in test_restart_during_download_reports_original_batch_failure with
+  the whole-batch resend assertions.
+
+Verification after fix:
+- Full file test_connector_attachment_integrity.py passed 3 consecutive runs: 4 passed in 16.86s / 16.12s / 17.13s.
+- tests/im_connector + tests/gateway/test_inbound_batch_failure.py + test_english_reply_policy.py: 58 passed.
+- tests/acceptance/im_gateway/test_connector_lease.py + test_connector_failover.py: 4 passed.

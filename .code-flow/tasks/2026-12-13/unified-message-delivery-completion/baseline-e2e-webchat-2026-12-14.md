@@ -31,7 +31,7 @@
 | BL-DEL-44 任务中心/历史/导出 | P0 | 通过（主路径） | 成功/部分失败/失败/取消/静默样本已核对；单文件状态按分项显示、取消计数已修；下载、中英文、Console 任务详情“导出链路”通过 |
 | BL-DEL-45 概览失败数 | P1 | 通过 | Console 今日/7 天/30 天失败运行 0/12/79、失败任务 0/7/17、投递失败 0/12/35；API/DB 对账一致。7 天内 23 UNKNOWN、2 DEGRADED、1 静默不计数；12 条失败投递来自 12 个 legacy 目标行（每行 5 次尝试）只计一次。证据 `evidence/audit/overview-failure-counts.txt` |
 | BL-DEL-50 越权取件 | P0 | 部分（同租户越权/撤权通过） | 用户 B 读取 A 的会话/文件均 404，不泄露文件名/大小；撤销 A 的 Agent 授权后 403，恢复后 200。跨租户由 `test_capacity_webchat_artifact_download.py`/`test_artifact_fetch.py` 覆盖；本单租户深部署无第二个可登录 WebChat 租户。证据 `evidence/webchat/15-permission-second-user.txt` |
-| BL-DEL-51 下载时重启 Connector | P1 | 阻塞（未执行） | 需要真实企微慢附件下载并在下载中重启 Connector；本轮企微客户端已切回真实账号，未制造该故障。入站不完整处理由 `tests/gateway` 入站附件用例覆盖但未手工复现 |
+| BL-DEL-51 下载时重启 Connector | P1 | 通过（验收自动测试） | 真实 WS/HTTP/PG/Redis 验收栈：慢附件下载中 SIGKILL 并重启 Connector，原请求收到“本次附件未全部收到，未处理”，不建 Run；重发整批正常建 Run、落密文解密后的附件并返回最终回复。修复恢复批次与连接就绪的竞态。证据 `evidence/audit/17-bldel51-connector-restart.txt` |
 | BL-DEL-52 升级后存量不重发 | P1 | 阻塞（未执行） | 需要旧版本副本/升级环境准备历史成功/失败/静默/待发/未知样本；当前单工作区无升级副本 |
 | BL-DEL-53 发送中重启/迟到确认/双副本 | P0 | 部分（共享链路由企微覆盖） | 企微慢任务 Connector 重启通过；WebChat 站内流自身的发送中重启未单独跑，迟到确认/双副本由测试覆盖 |
 
@@ -41,7 +41,7 @@
 - 补充场景通过：B-05（跨入口/分页文件卡/删除会话）与 S-03/S-05（后台结果未读 +1、已读幂等、WebChat 来源无外部副本）；MSSWWeb 外部宿主按项目口径未验证。
 - 部分：2 条（50 同租户越权/撤权实测、跨租户自动覆盖；53 WebChat 站内发送中重启未单独跑）。
 - 不适用或按站内映射：03/04（WebChat 无外部 Gateway 回执，已由刷新/重连与重复交付回归覆盖）。
-- 阻塞/未执行：2 条（51 需真实企微慢附件下载中重启 Connector；52 需旧版本升级副本）。
+- 阻塞/未执行：1 条（52 需旧版本升级副本）；51 由真实 Connector/Gateway/Runtime 验收自动测试通过（含重发整批）。
 
 ## 问题
 

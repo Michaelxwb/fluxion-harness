@@ -365,17 +365,43 @@ class ConnectorRuntime:
             if self._stopped.is_set():
                 return
             self._apply_event.clear()
-            items = self._desired_items
+            items = tuple(
+                item for item in self._desired_items
+                if (self._tenant_id, item.bot_id) in self._owned
+            )
             try:
-                await self._recover_batches()
-                items = tuple(item for item in items if (self._tenant_id, item.bot_id) in self._owned)
+                # 先建连并等认证完成，再恢复未完成批次：恢复会立即发布事件并触发
+                # Gateway 回执，连接还在 CONNECTING 时回复会被 Connector 判失败丢掉。
                 await self._adapter.apply_snapshot(items)
+                if await self._wait_connections_ready(items):
+                    await self._recover_batches()
             except Exception as exc:  # noqa: BLE001 - 连接失败由适配器退避，下一拍重试
                 logger.warning(
                     "connector_apply_snapshot_failed error=%s: %s",
                     type(exc).__name__,
                     exc,
                 )
+
+    async def _wait_connections_ready(
+        self, items: Sequence[BotSnapshotItem], timeout_sec: float = 5.0
+    ) -> bool:
+        bot_ids = {item.bot_id for item in items if item.enabled}
+        if not bot_ids:
+            return True
+        deadline = time.monotonic() + timeout_sec
+        while not self._stopped.is_set():
+            states = self._adapter.connection_states
+            if all(_connection_connected(states.get(bot_id)) for bot_id in bot_ids):
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "connector_connections_not_ready bots=%s states=%s",
+                    sorted(bot_ids),
+                    {bot: getattr(states.get(bot), "value", states.get(bot)) for bot in bot_ids},
+                )
+                return False
+            await asyncio.sleep(0.02)
+        return False
 
     # ---- inbound --------------------------------------------------------------
     async def _inbound_loop(self) -> None:
@@ -670,6 +696,10 @@ class ConnectorRuntime:
     async def _sleep(self, seconds: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
+
+
+def _connection_connected(state: object) -> bool:
+    return getattr(state, "value", state) == "CONNECTED"
 
 
 def _media_envelope(channel: str, message: WeComInboundMessage) -> ChannelEnvelope:
