@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import ctypes
 import os
-import resource
 import signal
 import subprocess
 import sys
@@ -16,6 +15,11 @@ from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 from muad_logging import get_logger
+
+try:  # POSIX-only（Windows 无此模块）；仅保证模块可导入，非 POSIX 沙箱仍不可用。
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
 
 from .spec import (
     TERMINATE_GRACE_SEC,
@@ -157,7 +161,7 @@ async def _write_stdin(process: asyncio.subprocess.Process, payload: bytes) -> N
 
 
 def _set_limit(kind: int, value: int | None) -> None:
-    if value is None:
+    if value is None or resource is None:
         return
     try:
         _, hard = resource.getrlimit(kind)
@@ -171,6 +175,8 @@ def _set_limit(kind: int, value: int | None) -> None:
 
 
 def _apply_limits(limits: SandboxLimits) -> None:
+    if resource is None:
+        return
     for name, value in (
         ("RLIMIT_AS", limits.address_space_bytes),
         ("RLIMIT_CPU", limits.cpu_seconds),
