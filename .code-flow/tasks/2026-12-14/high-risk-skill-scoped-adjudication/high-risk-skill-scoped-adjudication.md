@@ -104,7 +104,7 @@
   - unreviewed_metric PASS exit=0
 ## TASK-003: 数据库迁移 0070（skill.risk_level / run.effective_risk / audit.risk_level）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.3
 - **Scenarios**: S-08, E-05
@@ -139,7 +139,12 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T04:32:15.061Z] started tests=33cc98d3be9d
 
+### Verification
+
+- 2026-12-15T04:34:42.987Z PASS commands=1/1 executed=1 deduped=0 elapsed=10366ms tests=33cc98d3be9d head=3f8b30f1e790 dirty=1
+  - skill_risk_migration PASS exit=0
 ## TASK-004: RiskDomainResolver 与 Run effective_risk（前向 + 粘性）
 
 - **Status**: draft
