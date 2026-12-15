@@ -1244,6 +1244,120 @@ async def test_failed_receipt_without_dispatched_parts_allows_higher_epoch_retry
         await manager.release(lease)
 
 
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {"delivery_epoch": "1", "status": "FAILED"},
+        {"delivery_epoch": "bad", "status": "FAILED", "parts": "[]"},
+        {
+            "delivery_epoch": "1",
+            "status": "FAILED",
+            "parts": '[{"kind":"ATTACHMENT","ordinal":1,"status":"UNKNOWN"}]',
+        },
+    ],
+)
+async def test_corrupt_or_insufficient_receipt_is_unknown_and_blocks_resend(
+    redis: Redis, mapping: dict[str, str]
+) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:corrupt"
+    await redis.hset(replies.delivery_key(TENANT, key, target), mapping=mapping)
+    command = _command(
+        DeliveryKind.TEXT,
+        text="must-not-send",
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=2,
+        epoch=lease.epoch,
+    )
+    try:
+        result = await executor.execute(command)
+        assert result.status is CommandStatus.UNKNOWN
+        assert channel.actives == []
+    finally:
+        await manager.release(lease)
+
+
+async def test_outbound_runner_failed_delivery_releases_placement_for_retry(
+    redis: Redis,
+) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    stream_key = outbound_stream_key_for(TENANT, BOT)
+    await redis.delete(stream_key, outbound_cursor_key(TENANT, BOT), outbound_dead_stream_key())
+
+    class _FailOnceActiveChannel(RecordingChannel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed = False
+
+        async def send_active(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
+            if not self.failed:
+                self.failed = True
+                raise SendRejected("40008")
+            assert self.actives is not None
+            self.actives.append(message.text)
+
+    channel = _FailOnceActiveChannel()
+    replies = ReplyStore(redis)
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:placement"
+    runner = OutboundRunner(
+        redis,
+        executor=CommandExecutor(
+            adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+        ),
+        leases=manager,
+        batch=8,
+        max_age_sec=600,
+        max_attempts=2,
+    )
+    runner.set_bots(((TENANT, BOT),))
+    first = _command(
+        DeliveryKind.TEXT,
+        text="first",
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    await redis.xadd(
+        stream_key, {"event": first.model_dump_json()}, maxlen=1000, approximate=True
+    )
+    task = asyncio.create_task(runner.run_forever())
+    try:
+        async with asyncio.timeout(5):
+            while not await redis.exists(command_result_key(first.command_id)):
+                await asyncio.sleep(0.05)
+        first_result = json.loads(await redis.get(command_result_key(first.command_id)))
+        assert first_result["status"] == "FAILED"
+        placement_key = replies.delivery_inflight_key(TENANT, key, target)
+        assert not await redis.exists(placement_key)
+
+        second = first.model_copy(
+            update={"command_id": uuid.uuid4(), "delivery_epoch": 2, "text": "second"}
+        )
+        await redis.xadd(
+            stream_key, {"event": second.model_dump_json()}, maxlen=1000, approximate=True
+        )
+        async with asyncio.timeout(5):
+            while not await redis.exists(command_result_key(second.command_id)):
+                await asyncio.sleep(0.05)
+        second_result = json.loads(await redis.get(command_result_key(second.command_id)))
+        assert second_result["status"] == "DELIVERED"
+        assert channel.actives == ["second"]
+    finally:
+        runner.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.release(lease)
+
+
 async def test_delivered_receipt_blocks_higher_epoch_resend(redis: Redis) -> None:
     manager, lease = await _lease(redis, ttl=10.0)
     replies = ReplyStore(redis)

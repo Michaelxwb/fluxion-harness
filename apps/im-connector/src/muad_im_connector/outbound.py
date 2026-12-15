@@ -361,40 +361,8 @@ class CommandExecutor:
         )
         if receipt is None:
             return None
-        stored = self._receipt_result(command, receipt)
-        if stored.status is CommandStatus.UNKNOWN:
-            return stored
-        if self._receipt_blocks_new_epoch(stored):
-            return stored
-        stored_epoch = int(receipt.get("delivery_epoch") or 0)
-        if command.delivery_epoch is None or stored_epoch >= command.delivery_epoch:
-            return stored
-        return None
-
-    @staticmethod
-    def _receipt_blocks_new_epoch(result: CommandResult) -> bool:
-        if result.status in {
-            CommandStatus.DELIVERED,
-            CommandStatus.DEGRADED,
-            CommandStatus.UNKNOWN,
-        }:
-            return True
-        return any(
-            part.status in {"DELIVERED", "DEGRADED"} for part in result.parts
-        )
-
-    def _receipt_result(
-        self, command: DeliveryCommand, receipt: Mapping[str, Any]
-    ) -> CommandResult:
-        try:
-            status = CommandStatus(str(receipt.get("status") or CommandStatus.FAILED.value))
-            raw_parts = json.loads(str(receipt.get("parts") or "[]"))
-            if not isinstance(raw_parts, list):
-                raise ValueError("receipt parts must be a list")
-            parts = validate_parts(
-                tuple(DeliveryPart.model_validate(item) for item in raw_parts)
-            )
-        except (ValueError, TypeError, json.JSONDecodeError):
+        parsed = self._parse_receipt(command, receipt)
+        if parsed is None:
             return self._result(
                 command,
                 CommandStatus.UNKNOWN,
@@ -402,15 +370,57 @@ class CommandExecutor:
                 detail="delivery receipt corrupt",
                 epoch=0,
             )
-        return self._result(
+        stored, stored_epoch, blocks_new_epoch = parsed
+        if (
+            blocks_new_epoch
+            or command.delivery_epoch is None
+            or stored_epoch >= command.delivery_epoch
+        ):
+            return stored
+        return None
+
+    def _parse_receipt(
+        self, command: DeliveryCommand, receipt: Mapping[str, Any]
+    ) -> tuple[CommandResult, int, bool] | None:
+        try:
+            if "delivery_epoch" not in receipt or "parts" not in receipt:
+                raise ValueError("receipt is missing required fields")
+            epoch = int(receipt["delivery_epoch"])
+            if epoch < 0:
+                raise ValueError("negative delivery epoch")
+            status = CommandStatus(str(receipt.get("status") or ""))
+            raw_parts = json.loads(str(receipt["parts"]))
+            if not isinstance(raw_parts, list):
+                raise ValueError("receipt parts must be a list")
+            parts = validate_parts(
+                tuple(DeliveryPart.model_validate(item) for item in raw_parts)
+            )
+            if status is CommandStatus.FAILED and (
+                not parts or any(part.status == "UNKNOWN" for part in parts)
+            ):
+                raise ValueError("failed receipt lacks definite part evidence")
+            fallback_url = receipt.get("fallback_url")
+            if fallback_url is not None and not isinstance(fallback_url, str):
+                raise ValueError("invalid fallback url")
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return None
+        blocks_new_epoch = status in {
+            CommandStatus.DELIVERED,
+            CommandStatus.DEGRADED,
+            CommandStatus.UNKNOWN,
+        } or any(
+            part.status in {"DELIVERED", "DEGRADED", "UNKNOWN"} for part in parts
+        )
+        result = self._result(
             command,
             status,
             code=str(receipt.get("code") or ""),
             detail=str(receipt.get("detail") or "delivery receipt replay"),
             epoch=0,
-            fallback_url=receipt.get("fallback_url") or None,
+            fallback_url=fallback_url or None,
             parts=parts,
         )
+        return result, epoch, blocks_new_epoch
 
     async def _resolve_lease(self, command: DeliveryCommand) -> BotLease | CommandResult:
         lease = await self._leases.read(command.tenant_id, command.bot_id)
@@ -1574,14 +1584,7 @@ class OutboundRunner:
                 await self._release_placement(command, placement_owner)
             raise
         await self._executor.remember_delivery(command, result)
-        if placement_owner is not None and result.status in {
-            CommandStatus.DELIVERED,
-            CommandStatus.DEGRADED,
-            CommandStatus.UNKNOWN,
-            CommandStatus.RETRY,
-            CommandStatus.FENCED,
-            CommandStatus.EXPIRED,
-        }:
+        if placement_owner is not None and result.status in _PLACEMENT_RELEASED_STATUSES:
             await self._release_placement(command, placement_owner)
         if result.status is CommandStatus.RETRY:
             record_outbound("RETRY", result.code)
@@ -1658,6 +1661,19 @@ def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
         CommandStatus.EXPIRED: "CANCELLED",
     }
     return mapping.get(status)
+
+
+_PLACEMENT_RELEASED_STATUSES = frozenset(
+    {
+        CommandStatus.DELIVERED,
+        CommandStatus.DEGRADED,
+        CommandStatus.UNKNOWN,
+        CommandStatus.FAILED,
+        CommandStatus.RETRY,
+        CommandStatus.FENCED,
+        CommandStatus.EXPIRED,
+    }
+)
 
 
 _MESSAGE_STOP_STATUSES = frozenset(
