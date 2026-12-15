@@ -10,7 +10,6 @@ from muad_agent_core.adjudication.settings import AdjudicationMode, Adjudication
 def _settings(**overrides) -> AdjudicationSettings:
     return AdjudicationSettings(
         mode=AdjudicationMode.ENFORCE,
-        enabled=True,
         backend=AdjudicationBackendKind.BUILTIN,
         **overrides,
     )
@@ -98,12 +97,11 @@ async def test_evaluate_skill_command_allows_harmless() -> None:
     assert decision.allowed is True
 
 
-async def test_evaluate_skill_command_disabled_skips() -> None:
+async def test_evaluate_skill_command_global_off_skips() -> None:
     from muad_agent_worker.application.skill_command_adjudication import evaluate_skill_command
 
     settings = AdjudicationSettings(
-        mode=AdjudicationMode.ENFORCE,
-        enabled=False,
+        mode=AdjudicationMode.OFF,
         backend=AdjudicationBackendKind.BUILTIN,
     )
     decision = await evaluate_skill_command(
@@ -113,3 +111,4 @@ async def test_evaluate_skill_command_disabled_skips() -> None:
         backend=_Backend("block"),
     )
     assert decision.allowed is True
+    assert decision.audit is None

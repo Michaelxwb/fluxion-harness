@@ -377,8 +377,8 @@ class WorkerLoop:
     def _skill_command_adjudicator(self) -> SkillCommandAdjudicator:
         """技能 argv 送审器（TASK-012）：复用 agentic 的凭据与 MCP 客户端装 MCP 审核官。
 
-        受 `MUAD_ADJUDICATION_TASKS_ENABLED` 即时 kill-switch 与冻结矩阵约束；后端不可用时
-        技能侧按无人值守收敛为拒。
+        受冻结设置（域档位/风险/后端）约束，旧 kill-switch 已合并为域档位；
+        后端不可用时技能侧按无人值守收敛为拒。
         """
         deps = getattr(self._agentic, "deps", None)
         sessions = getattr(deps, "sessions", None)

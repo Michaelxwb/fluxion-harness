@@ -53,7 +53,10 @@ from ..application.batch_fanout import (
     BatchPlanError,
     FanoutSummary,
 )
-from ..application.skill_command_adjudication import SkillCommandAdjudicatorProtocol
+from ..application.skill_command_adjudication import (
+    SkillCommandAdjudicatorProtocol,
+    raise_run_effective_risk,
+)
 from ..infrastructure.models.task import TaskExecution
 from ..infrastructure.task_artifact_client import TaskArtifactClient
 from ..metrics import (
@@ -390,8 +393,30 @@ class SkillTaskExecutor:
             platform_context=task_platform_context(task, skill, settings=self._settings),
         )
 
+    async def _raise_run_effective_risk(
+        self, task: TaskExecution, skill: Mapping[str, Any]
+    ) -> None:
+        """A1：送审前先抬升来源 Run 的 effective_risk（粘性/前向，只升不降）。"""
+        run_id = getattr(task, "source_run_id", None)
+        if run_id is None or self._sessions is None:
+            return
+        raw_risk = skill.get("risk_level")
+        risk = raw_risk if isinstance(raw_risk, str) else None
+        try:
+            async with self._sessions() as session:
+                await raise_run_effective_risk(session, run_id, risk)
+                await session.commit()
+        except LookupError:
+            logger.warning(
+                "run_effective_risk_raise_missing_run run_id=%s task_id=%s",
+                run_id,
+                task.id,
+            )
+
     async def _run_skill(self, task: TaskExecution, skill: Mapping[str, Any], source: str,
                          workspace: Path) -> dict[str, Any]:
+        # A1：先抬升 Run 风险（粘性/前向），再对技能 argv 送审（无人值守一律拒）。
+        await self._raise_run_effective_risk(task, skill)
         # TASK-012：执行前对技能 argv 送审；需人工审核的一律拒（无人值守），不执行脚本。
         if self._command_adjudicator is not None:
             decision = await self._command_adjudicator(

@@ -10,7 +10,6 @@ from muad_agent_core.tools import PreparedToolCall, ToolPolicyDecision
 from muad_agent_worker.application.agentic.tools import (
     TOOL_NOT_ALLOWED,
     AgenticToolRegistry,
-    task_adjudication_enabled,
 )
 
 
@@ -47,11 +46,17 @@ def _registry(
     )
 
 
-def test_task_adjudication_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MUAD_ADJUDICATION_TASKS_ENABLED", raising=False)
-    assert task_adjudication_enabled() is False
+def test_task_adjudication_kill_switch_folded_into_mode_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASKS_ENABLED 已删除：任务通道总闸由 MODE_TASK=OFF 表达（域档位，随快照冻结）。"""
+    from muad_agent_core.adjudication import AdjudicationConfigResolver, DomainMode
+
     monkeypatch.setenv("MUAD_ADJUDICATION_TASKS_ENABLED", "1")
-    assert task_adjudication_enabled() is True
+    monkeypatch.setenv("MUAD_ADJUDICATION_MODE_TASK", "OFF")
+    settings = AdjudicationConfigResolver.resolve()
+    assert settings.effective_mode("task") is DomainMode.OFF
+    assert settings.mode_task is DomainMode.OFF
 
 
 async def test_allowlisted_tool_is_denied_by_adjudication() -> None:
@@ -165,9 +170,9 @@ def test_task_adjudication_settings_reads_frozen_snapshot() -> None:
         snapshot=SimpleNamespace(
             policy={
                 "adjudication": {
+                    "schema_version": 2,
                     "adjudication_mode": "OBSERVE",
                     "on_unavailable": "FAIL_OPEN",
-                    "enabled": True,
                     "adjudication_backend": "so",
                     "adjudication_so_path": "/opt/libmuad_adjudicate.so",
                 }
@@ -286,8 +291,6 @@ def test_build_task_adjudication_uses_mcp_backend(monkeypatch: pytest.MonkeyPatc
     from muad_agent_core.tools import ToolPolicyDecision
     from muad_agent_worker.application.agentic.tools import _build_task_adjudication
 
-    monkeypatch.setenv("MUAD_ADJUDICATION_TASKS_ENABLED", "1")
-    monkeypatch.setenv("MUAD_ADJUDICATION_ENABLED", "1")
     monkeypatch.setenv("MUAD_ADJUDICATION_BACKEND", "mcp")
     monkeypatch.setenv("MUAD_ADJUDICATION_MODE", "ENFORCE")
 
@@ -308,10 +311,8 @@ def test_build_task_adjudication_mcp_without_adjudicator_fails_closed(
     from muad_agent_core.tools import ToolPolicyDecision
     from muad_agent_worker.application.agentic.tools import _build_task_adjudication
 
-    monkeypatch.setenv("MUAD_ADJUDICATION_TASKS_ENABLED", "1")
-    monkeypatch.setenv("MUAD_ADJUDICATION_ENABLED", "1")
     monkeypatch.setenv("MUAD_ADJUDICATION_BACKEND", "mcp")
-    monkeypatch.setenv("MUAD_ADJUDICATION_ON_UNAVAILABLE", "REQUIRE_HUMAN")
+    monkeypatch.setenv("MUAD_ADJUDICATION_ON_UNAVAILABLE", "FAIL_CLOSED")
 
     policy = _build_task_adjudication(
         object(),  # type: ignore[arg-type]

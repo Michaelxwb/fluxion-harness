@@ -1,4 +1,4 @@
-"""技能/批处理运行期 argv 审核（TASK-012）。
+"""技能/批处理运行期 argv 审核（TASK-012 / FEAT-03/05）。
 
 `TaskType.SKILL`/`BATCH` 由 `_run_skill` 直接经沙箱执行，不经过 agent 工具策略。
 本模块提供与 C-01 同源（`task_command_preflight`）的命令文本抽取，以及复用
@@ -10,15 +10,22 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+import sqlalchemy as sa
+
 # 与 agentic/聊天 `execute(target=skill)` 共用同一口径（见 `policy._command_text`）。
 from muad_agent_core.adjudication import (
     AdjudicationBackend,
     AdjudicationBackendKind,
+    AdjudicationConfigResolver,
     AdjudicationPolicy,
     AdjudicationSettings,
     BuiltinVerifyAdjudicationBackend,
+    DomainMode,
+    RiskDomainResolver,
+    RunContext,
     backend_adjudicator_ref,
     build_so_backend,
+    normalize_risk,
     skill_command_text,  # noqa: F401  (re-export)
 )
 from muad_agent_core.tools import ToolPolicyDecision
@@ -32,8 +39,70 @@ def skill_adjudication_settings(policy: Mapping[str, Any] | None) -> Adjudicatio
     if isinstance(policy, Mapping):
         section = policy.get("adjudication")
         if isinstance(section, Mapping):
-            return AdjudicationSettings.parse(section)
-    return AdjudicationSettings.from_env()
+            return AdjudicationConfigResolver.resolve(section)
+    return AdjudicationConfigResolver.resolve()
+
+
+def _snapshot_of(task: Any) -> Mapping[str, Any] | None:
+    snapshot = getattr(task, "execution_snapshot_json", None)
+    return snapshot if isinstance(snapshot, Mapping) else None
+
+
+def skill_risk_from_task(task: Any) -> str | None:
+    """冻结快照里当前任务 skill 的风险；有 skill 但缺失/非法按 high（A 维度 fail-safe）。"""
+    artifact = getattr(task, "skill_artifact_id", None)
+    if artifact is None:
+        return None
+    snapshot = _snapshot_of(task)
+    skills = snapshot.get("skills") if snapshot is not None else None
+    if isinstance(skills, Sequence) and not isinstance(skills, (str, bytes)):
+        for item in skills:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("artifact_id")) != str(artifact):
+                continue
+            raw = item.get("risk_level")
+            return normalize_risk(raw if isinstance(raw, str) else None)
+    return "high"
+
+
+def task_effective_risk(task: Any) -> str | None:
+    """任务快照继承的 effective_risk 上下文（父/批处理传播）；无则 None。"""
+    snapshot = _snapshot_of(task)
+    if snapshot is None:
+        return None
+    context = snapshot.get("context")
+    if isinstance(context, Mapping):
+        value = context.get("effective_risk")
+        if value in ("high", "normal"):
+            return str(value)
+    value = snapshot.get("effective_risk")
+    return str(value) if value in ("high", "normal") else None
+
+
+def raised_effective_risk(current: str | None, skill_risk: str | None) -> str | None:
+    """前向粘性合并：high 优先、只升不降；两者皆无返回 None（窗口未开）。"""
+    if current is None and skill_risk is None:
+        return None
+    risk = normalize_risk(skill_risk)
+    if current == "high" or risk == "high":
+        return "high"
+    return "normal"
+
+
+async def raise_run_effective_risk(session: Any, run_id: Any, skill_risk: str | None) -> str:
+    """A1：送审前把 Run `effective_risk` 抬升到该 skill 风险（与 runtime 同口径 CASE，只升不降）。"""
+    risk = normalize_risk(skill_risk)
+    statement = sa.text(
+        "UPDATE runtime.run_record SET effective_risk = CASE "
+        "WHEN effective_risk = 'high' OR :risk = 'high' THEN 'high' "
+        "ELSE 'normal' END "
+        "WHERE id = :run_id RETURNING effective_risk"
+    )
+    value = await session.scalar(statement, {"run_id": run_id, "risk": risk})
+    if value is None:
+        raise LookupError(f"run_record not found: {run_id}")
+    return str(value)
 
 
 async def evaluate_skill_command(
@@ -43,25 +112,36 @@ async def evaluate_skill_command(
     settings: AdjudicationSettings,
     backend: AdjudicationBackend | None,
     call_id: str = "skill",
+    skill_risk: str | None = None,
+    effective_risk: str | None = None,
 ) -> ToolPolicyDecision:
     """技能启动前对 argv(+input) 送审；`unattended=True` 下 review/block/unavailable→拒。
 
-    关闭审核（`settings.enabled=False`）时直接放行，交给上层调度语义。
+    走单一 `RiskDomainResolver`（domain=skill、risk=skill 风险、前向 Run 风险强制送审）；
+    `MODE_SKILL=OFF` 由 `evaluate_text` 统一记录 `mode_off` 并放行。
     """
-    if not settings.enabled:
-        return ToolPolicyDecision(True)
+    domain_decision = RiskDomainResolver().resolve(
+        "execute",
+        {"target": "skill", "argv": list(argv)},
+        RunContext(channel="task", effective_risk=effective_risk, skill_risk=skill_risk),
+    )
     policy = AdjudicationPolicy(
         base_policy=None,
         backend=backend,
         adjudicator_ref=backend_adjudicator_ref(backend) if backend is not None else "skill:unavailable",
         settings=settings,
         unattended=True,
+        domain=domain_decision.domain,
+        risk_level=domain_decision.risk,
+        forced_high=effective_risk == "high" or domain_decision.risk == "high",
+        intent_unknown=domain_decision.intent_unknown,
     )
     return await policy.evaluate_text(
         command_text=skill_command_text(argv=argv, input_json=input_json),
         tool_name="skill",
         call_id=call_id,
         source="SKILL",
+        risk_level=domain_decision.risk,
     )
 
 
@@ -76,8 +156,6 @@ def build_skill_adjudicator(
     - `builtin`：启发式验证后端；
     - `mcp`：由调用方按冻结 catalog 装好后传入（需凭据 + McpToolBox 适配），缺则不可用。
     """
-    if not settings.enabled:
-        return None
     if settings.backend is AdjudicationBackendKind.SO:
         return build_so_backend(settings.so_path)
     if settings.backend is AdjudicationBackendKind.BUILTIN:
@@ -133,22 +211,29 @@ class SkillCommandAdjudicator:
     async def __call__(
         self, task: Any, argv: Sequence[str], input_json: Any
     ) -> ToolPolicyDecision:
-        # 延迟导入避免 application↔agentic 的导入环。
-        from .agentic.tools import task_adjudication_enabled
-
-        if not task_adjudication_enabled():
-            return ToolPolicyDecision(True)
-        snapshot = getattr(task, "execution_snapshot_json", None)
-        policy = snapshot.get("policy") if isinstance(snapshot, Mapping) else None
+        snapshot = _snapshot_of(task)
+        policy = snapshot.get("policy") if snapshot is not None else None
         settings = skill_adjudication_settings(policy)
-        if not settings.enabled:
-            # 与 kill-switch/OFF 区分：这里是任务策略显式关闭审核，放行但留可见痕迹。
-            _LOGGER.info(
-                "skill command adjudication disabled by task policy; allowing without review"
-            )
+        skill_risk = skill_risk_from_task(task)
+        effective_risk = raised_effective_risk(task_effective_risk(task), skill_risk)
+        # 旧 TASKS_ENABLED kill-switch 合并为 MODE_TASK=OFF：任务域关闭时非高危直接放行；
+        # 高危/前向窗口仍强制送审（RULE-D1：Run high 或高危 skill 不可被 OFF 跳过）。
+        if (
+            settings.effective_mode("task") is DomainMode.OFF
+            and effective_risk != "high"
+        ):
             return ToolPolicyDecision(True)
+        probe = RiskDomainResolver().resolve(
+            "execute",
+            {"target": "skill", "argv": list(argv)},
+            RunContext(channel="task", effective_risk=effective_risk, skill_risk=skill_risk),
+        )
         mcp_backend = None
-        if settings.backend is AdjudicationBackendKind.MCP and self._mcp_backend_factory is not None:
+        if (
+            settings.effective_mode(probe.domain) is not DomainMode.OFF
+            and settings.backend is AdjudicationBackendKind.MCP
+            and self._mcp_backend_factory is not None
+        ):
             mcp_backend = await self._mcp_backend_factory(task)
         backend = build_skill_adjudicator(settings, mcp_backend=mcp_backend)
         command_text = skill_command_text(argv=argv, input_json=input_json)
@@ -159,6 +244,8 @@ class SkillCommandAdjudicator:
             settings=settings,
             backend=backend,
             call_id=call_id,
+            skill_risk=skill_risk,
+            effective_risk=effective_risk,
         )
         await self._write_audit(task, decision, command_text, call_id)
         return decision

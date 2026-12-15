@@ -78,6 +78,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..application.agentic.async_dispatch import AsyncCallDispatcher
 from ..application.agentic.outputs import RegisteredSkillOutput
 from ..application.agentic.suspension import AgenticSuspension
+from ..application.skill_command_adjudication import (
+    raised_effective_risk,
+    task_effective_risk,
+)
 from ..application.task_events import EntityType, TaskEventType, append_event
 from ..infrastructure.models.task import TaskExecution
 from ..infrastructure.task_artifact_client import TaskArtifactClient
@@ -624,7 +628,7 @@ def _child_task_snapshot(
         frontmatter=dict(skill.frontmatter),
         source=SkillSource(skill.source),
     )
-    return build_task_snapshot(
+    snapshot = build_task_snapshot(
         agent=agent,
         model=model,
         skill=resolved,
@@ -635,6 +639,11 @@ def _child_task_snapshot(
         ),
         argv=tuple(argv),
     )
+    # 父任务前向窗口 + 当前 skill 风险合成子任务继承的 effective_risk（高危 skill 粘性传播）。
+    inherited = raised_effective_risk(task_effective_risk(task), skill.risk_level)
+    if inherited is not None:
+        snapshot["effective_risk"] = inherited
+    return snapshot
 
 
 def _result_text(

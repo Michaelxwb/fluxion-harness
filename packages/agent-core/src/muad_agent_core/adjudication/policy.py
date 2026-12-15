@@ -231,8 +231,13 @@ class AdjudicationPolicy:
     ) -> ToolPolicyDecision:
         """命令意图不可判（B 维度）：chat 转人工挂起 / 异步通道拒绝；OBSERVE 只记录放行。"""
         started = monotonic()
+        request = _build_request(call, definition, risk_level=self.risk_level)
+        return self._intent_unknown_decision(request, started)
+
+    def _intent_unknown_decision(
+        self, request: AdjudicationRequest, started: float
+    ) -> ToolPolicyDecision:
         risk = self.risk_level
-        request = _build_request(call, definition, risk_level=risk)
         verdict = AdjudicationVerdict(
             "review", "命令意图不可判（无可审文本）", self.adjudicator_ref, "policy"
         )
@@ -316,6 +321,8 @@ class AdjudicationPolicy:
             effect=str(ToolEffect.EXTERNAL),
             risk_level=risk,
         )
+        if self.intent_unknown:
+            return self._intent_unknown_decision(request, monotonic())
         return await self._adjudicate_request(request)
 
     async def _adjudicate_request(self, request: AdjudicationRequest) -> ToolPolicyDecision:

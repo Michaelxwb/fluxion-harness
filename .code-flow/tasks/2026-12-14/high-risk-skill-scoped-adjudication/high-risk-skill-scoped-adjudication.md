@@ -275,12 +275,12 @@
   - high_risk_fail_closed PASS exit=0
 ## TASK-007: agent-worker 接线（送审路径 + 预扫 + 删除 TASKS_ENABLED）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-002, TASK-004, TASK-005
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.5.2, #3.5.5, #3.7.2, #3.7.3
 - **Scenarios**: S-01, S-02, S-03, S-04, S-06, S-12, E-01, E-02, E-03, E-06, E-08, B-02, B-03
 - **Spec-Refs**: rel/harness-rel#RULE-002
-- **Paths**: apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/task_command_preflight.py, apps/agent-worker/src/muad_agent_worker/api/tasks.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/application/schedule_admission.py, tests/agent_worker/test_skill_command_risk_routing.py, tests/agent_worker/test_task_preflight_risk.py, tests/agent_core/adjudication/test_task_preflight.py, tests/agent_core/adjudication/test_task_channel_policy.py, tests/agent_core/adjudication/test_skill_command_adjudication.py, tests/agent_core/adjudication/test_skill_command_adjudicator_wiring.py
+- **Paths**: apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/task_command_preflight.py, apps/agent-worker/src/muad_agent_worker/api/tasks.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/application/schedule_admission.py, packages/agent-core/src/muad_agent_core/adjudication/policy.py, tests/agent_core/adjudication/test_skill_command_risk_routing.py, tests/agent_core/adjudication/test_task_preflight_risk.py, tests/agent_core/adjudication/test_task_preflight.py, tests/agent_core/adjudication/test_task_channel_policy.py, tests/agent_core/adjudication/test_skill_command_adjudication.py, tests/agent_core/adjudication/test_skill_command_adjudicator_wiring.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -289,8 +289,8 @@
 
 ```json
 [
-  {"id":"skill_command_risk_routing","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_worker/test_skill_command_risk_routing.py","-q"],"timeout":240,"parallel":false},
-  {"id":"task_preflight_risk","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_worker/test_task_preflight_risk.py","-q"],"timeout":240,"parallel":false},
+  {"id":"skill_command_risk_routing","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_skill_command_risk_routing.py","-q"],"timeout":240,"parallel":false},
+  {"id":"task_preflight_risk","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_task_preflight_risk.py","-q"],"timeout":240,"parallel":false},
   {"id":"task_preflight_legacy","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_task_preflight.py","-q"],"timeout":180,"parallel":false},
   {"id":"skill_command_adjudication","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_skill_command_adjudication.py","-q"],"timeout":180,"parallel":false}
 ]
@@ -310,7 +310,21 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T05:22:40.053Z] started tests=123c073cc6d6
+- [2026-12-15T06:05:52.845Z] reopen: 测试路径移至 agent_core 后重跑声明测试
 
+### Verification
+
+- 2026-12-15T06:04:36.932Z PASS commands=4/4 executed=4 deduped=0 elapsed=50303ms tests=123c073cc6d6 head=f585377bc192 dirty=1
+  - skill_command_risk_routing PASS exit=0
+  - task_preflight_risk PASS exit=0
+  - task_preflight_legacy PASS exit=0
+  - skill_command_adjudication PASS exit=0
+- 2026-12-15T06:06:59.990Z PASS commands=4/4 executed=4 deduped=0 elapsed=64998ms tests=20958d6f376f head=f585377bc192 dirty=1 tests-changed
+  - skill_command_risk_routing PASS exit=0
+  - task_preflight_risk PASS exit=0
+  - task_preflight_legacy PASS exit=0
+  - skill_command_adjudication PASS exit=0
 ## TASK-008: 高危 skill 强制沙箱
 
 - **Status**: draft

@@ -22,7 +22,8 @@ import httpx
 from muad_agent_core.adjudication import (
     COMMAND_ADJUDICATOR,
     AdjudicationBackendKind,
-    AdjudicationSettings,
+    AdjudicationConfigResolver,
+    AdjudicationMode,
 )
 from muad_agent_core.agent import (
     AgentPolicy,
@@ -395,9 +396,12 @@ async def execute_agentic(
         if scheduled is not None
         else None
     )
-    settings = task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
+    settings = task_adjudication_settings(frozen) or AdjudicationConfigResolver.resolve()
     adjudicator_servers: tuple[Any, ...] = ()
-    if settings.enabled and settings.backend is AdjudicationBackendKind.MCP:
+    if (
+        settings.mode is not AdjudicationMode.OFF
+        and settings.backend is AdjudicationBackendKind.MCP
+    ):
         # 声明了 COMMAND_ADJUDICATOR 角色的 server 即使不在工具 allowlist，也要解析凭据进池。
         adjudicator_servers = tuple(
             server

@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from muad_agent_core.adjudication.settings import AdjudicationSettings
+from muad_agent_core.adjudication import AdjudicationConfigResolver
 from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.memory.language import memory_language
 from muad_agent_core.memory.memory_render import render_memory
@@ -575,7 +575,7 @@ def build_snapshot(
     model = materials.model
     policy = dict(materials.policy)
     # RULE-08：审核开关随任务快照冻结，只影响新任务；执行时由 worker 从快照读回。
-    frozen_adjudication = AdjudicationSettings.from_env()
+    frozen_adjudication = AdjudicationConfigResolver.resolve()
     policy["adjudication"] = frozen_adjudication.frozen_payload()
     memory = build_memory_snapshot(materials, settings) if request.mode is ScheduleMode.AGENTIC else None
     try:

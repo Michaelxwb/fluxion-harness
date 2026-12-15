@@ -19,9 +19,8 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 from uuid import UUID
@@ -30,9 +29,13 @@ from zoneinfo import ZoneInfo
 from muad_agent_core.adjudication import (
     AdjudicationBackend,
     AdjudicationBackendKind,
+    AdjudicationConfigResolver,
     AdjudicationPolicy,
     AdjudicationSettings,
     BuiltinVerifyAdjudicationBackend,
+    DomainDecision,
+    RiskDomainResolver,
+    RunContext,
     backend_adjudicator_ref,
     build_so_backend,
 )
@@ -168,18 +171,24 @@ class AuditWriterProtocol(Protocol):
     ) -> None: ...
 
 
+class TaskAdjudicationPolicy(Protocol):
+    """任务通道审核策略协议：白名单通过后逐调用裁决。"""
+
+    async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision: ...
+
+
 class AgenticToolRegistry:
     """装配结果：注册表 + 允许清单 + 每次调用的策略。
 
-    任务通道的安全边界有两层：先过冻结白名单，再过命令审核（阶段 1 统一按无人值守
-    处理：命中 block/review/unavailable 一律拒绝，不挂起等人）。
+    任务通道的安全边界有两层：先过冻结白名单，再过命令审核（无人值守：
+    命中 block/review/unavailable 一律拒绝，不挂起等人）。
     """
 
     def __init__(
         self,
         registry: ToolRegistry,
         allowed: Mapping[str, RegisteredTool],
-        adjudication: AdjudicationPolicy | None = None,
+        adjudication: TaskAdjudicationPolicy | None = None,
         *,
         audit_writer: AuditWriterProtocol | None = None,
     ) -> None:
@@ -206,7 +215,8 @@ class AgenticToolRegistry:
         return self._adjudicated(call)
 
     async def _adjudicated(self, call: PreparedToolCall) -> ToolPolicyDecision:
-        decision = await self.adjudication(call)  # type: ignore[misc]
+        assert self.adjudication is not None
+        decision = await self.adjudication(call)
         if not decision.allowed:
             self.denied.append(f"{call.tool_name}:{decision.error_code or 'DENIED'}")
         audit = decision.audit
@@ -381,35 +391,118 @@ def _register_task_query(
 
 _LOGGER = get_logger(__name__)
 
-#: 任务通道审核开关。默认关闭：不改变既有任务行为；显式开启后任务按无人值守全拒。
-TASK_ADJUDICATION_ENV = "MUAD_ADJUDICATION_TASKS_ENABLED"
-
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-
-
-def task_adjudication_enabled() -> bool:
-    return os.environ.get(TASK_ADJUDICATION_ENV, "").strip().lower() in _TRUTHY
-
 
 def task_adjudication_settings(
     frozen: FrozenAgenticExecution | None,
 ) -> AdjudicationSettings | None:
-    """从任务快照读取冻结的审核开关；无分段时返回 None（回退 from_env）。"""
+    """从任务快照读取冻结的审核设置；无分段时返回 None（回退 env）。"""
     if frozen is None:
         return None
     snapshot = getattr(frozen, "snapshot", None)
     policy = getattr(snapshot, "policy", None)
-    section = policy.get("adjudication") if isinstance(policy, dict) else None
-    if not isinstance(section, dict):
+    section = policy.get("adjudication") if isinstance(policy, Mapping) else None
+    if not isinstance(section, Mapping):
         return None
-    return AdjudicationSettings.parse(section)
+    return AdjudicationConfigResolver.resolve(section)
 
 
-def _unavailable_note(settings: AdjudicationSettings) -> str:
-    """审核后端不可用时任务通道的实际后果：FAIL_OPEN 放行，其余无人值守拒绝。"""
-    if settings.on_unavailable == "FAIL_OPEN":
-        return "allow without review (on_unavailable=FAIL_OPEN)"
-    return "fail closed (unattended)"
+def _frozen_effective_risk(frozen: FrozenAgenticExecution | None) -> str | None:
+    """任务快照继承的 effective_risk 上下文（子任务传播）；无则 None。"""
+    if frozen is None:
+        return None
+    snapshot = getattr(frozen, "snapshot", None)
+    context = getattr(snapshot, "context", None)
+    if isinstance(context, Mapping):
+        value = context.get("effective_risk")
+        if value in ("high", "normal"):
+            return str(value)
+    task = getattr(frozen, "task", None)
+    raw = getattr(task, "execution_snapshot_json", None)
+    if isinstance(raw, Mapping):
+        value = raw.get("effective_risk")
+        if value in ("high", "normal"):
+            return str(value)
+    return None
+
+
+def _raise_local_risk(current: str | None, skill_risk: str) -> str:
+    """任务通道本地前向窗口：high 优先、只升不降（与 Run SQL CASE 同口径）。"""
+    if current == "high" or skill_risk == "high":
+        return "high"
+    return "normal"
+
+
+def _frozen_skills(frozen: FrozenAgenticExecution | None) -> dict[str, SnapshotSkill]:
+    if frozen is None:
+        return {}
+    snapshot = getattr(frozen, "snapshot", None)
+    items = getattr(snapshot, "skills", None) or ()
+    return {item.key: item for item in items if isinstance(item, SnapshotSkill)}
+
+
+@dataclass(slots=True)
+class _TaskScopeAdjudicationPolicy:
+    """任务通道作用域审核策略：逐调用解析域/风险/前向窗口，再委托冻结设置的 policy。
+
+    任务通道固定无人值守（review/block/unavailable → 拒）。未配置审核官
+    （`backend_unavailable=True`）时 normal 仍走 `base`（未配置=不审），
+    high/前向窗口内的调用改走 `backend=None` 的 policy 按 `on_unavailable` 处置。
+    """
+
+    policy: AdjudicationPolicy
+    base: Callable[[PreparedToolCall], ToolPolicyDecision]
+    skills: Mapping[str, SnapshotSkill]
+    effective_risk: str | None = None
+    backend_unavailable: bool = False
+    resolver: RiskDomainResolver = field(default_factory=RiskDomainResolver)
+
+    @property
+    def backend(self) -> AdjudicationBackend | None:
+        return self.policy.backend
+
+    @property
+    def adjudicator_ref(self) -> str:
+        return self.policy.adjudicator_ref
+
+    def _is_skill_call(self, call: PreparedToolCall) -> bool:
+        return call.tool_name == "execute" and call.arguments.get("target") == "skill"
+
+    def _skill_risk(self, call: PreparedToolCall) -> str | None:
+        raw_key = call.arguments.get("skill_key")
+        skill = self.skills.get(str(raw_key)) if raw_key is not None else None
+        return skill.risk_level if skill is not None else None
+
+    def _decide(self, call: PreparedToolCall) -> DomainDecision:
+        return self.resolver.resolve(
+            call.tool_name,
+            call.arguments,
+            RunContext(
+                channel="task",
+                effective_risk=self.effective_risk,
+                skill_risk=self._skill_risk(call),
+            ),
+        )
+
+    async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        decision = self._decide(call)
+        if self._is_skill_call(call):
+            # A1 先升再审：任务内前向窗口只升不降，后续调用读取新的 effective_risk。
+            self.effective_risk = _raise_local_risk(self.effective_risk, decision.risk)
+        forced = self.effective_risk == "high"
+        if self.backend_unavailable and not forced and decision.risk != "high":
+            result = self.base(call)
+            if hasattr(result, "__await__"):
+                result = await result
+            return result
+        policy = replace(
+            self.policy,
+            domain=decision.domain,
+            risk_level=decision.risk,
+            forced_high=forced,
+            intent_unknown=decision.intent_unknown,
+            unattended=True,
+        )
+        return await policy(call)
 
 
 def _build_task_adjudication(
@@ -418,15 +511,12 @@ def _build_task_adjudication(
     frozen: FrozenAgenticExecution | None = None,
     base_policy: Callable[[PreparedToolCall], ToolPolicyDecision],
     mcp_adjudicator: AdjudicationBackend | None = None,
-) -> AdjudicationPolicy | None:
-    """任务通道审核策略：白名单先过，再按无人值守收敛（review/block/unavailable → 拒）。"""
-    if not task_adjudication_enabled():
-        return None
-    # 优先使用任务快照冻结的开关；旧快照无分段时回退当前环境。
-    settings = task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
-    if not settings.enabled:
-        return None
+) -> _TaskScopeAdjudicationPolicy:
+    """任务通道审核策略：白名单先过，再按无人值守与域档位收敛。"""
+    # 优先使用任务快照冻结的设置；旧快照无分段时回退当前环境。
+    settings = task_adjudication_settings(frozen) or AdjudicationConfigResolver.resolve()
     backend: AdjudicationBackend | None = None
+    backend_unavailable = False
     if settings.backend is AdjudicationBackendKind.SO:
         # build_so_backend 是惰性构造：路径空/库缺失都不抛，真正可用性在调用点判定。
         backend = build_so_backend(settings.so_path)
@@ -435,16 +525,18 @@ def _build_task_adjudication(
     elif settings.backend is AdjudicationBackendKind.MCP:
         # 由 run.py 从冻结 MCP catalog 里按 COMMAND_ADJUDICATOR 角色解析并装好；没有则不可用。
         backend = mcp_adjudicator
-        if backend is None:
+        backend_unavailable = backend is None
+        if backend_unavailable:
             _LOGGER.warning(
-                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; %s",
-                _unavailable_note(settings),
+                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; "
+                "normal calls unreviewed, high risk fail-closed"
             )
     else:
+        backend_unavailable = True
         _LOGGER.warning(
-            "task adjudication backend=%s not wired; %s",
+            "task adjudication backend=%s not wired; normal calls unreviewed, "
+            "high risk fail-closed",
             settings.backend.value,
-            _unavailable_note(settings),
         )
 
     def resolve_definition(name: str) -> ToolDefinition | None:
@@ -464,13 +556,20 @@ def _build_task_adjudication(
         unattended=True,
     )
     _LOGGER.info(
-        "task adjudication enabled backend=%s ref=%s mode=%s on_unavailable=%s",
+        "task adjudication configured backend=%s ref=%s mode=%s mode_task=%s on_unavailable=%s",
         settings.backend.value,
         policy.adjudicator_ref,
         settings.mode.value,
+        settings.mode_task.value if settings.mode_task is not None else "inherit",
         settings.on_unavailable.value,
     )
-    return policy
+    return _TaskScopeAdjudicationPolicy(
+        policy=policy,
+        base=base_policy,
+        skills=_frozen_skills(frozen),
+        effective_risk=_frozen_effective_risk(frozen),
+        backend_unavailable=backend_unavailable,
+    )
 
 
 def build_registry(
