@@ -180,4 +180,3 @@ async def test_stream_reverse_lookup_is_linear_in_bot_count(
         runner.stop()
         redis.release.set()
         await asyncio.gather(task, return_exceptions=True)
-

@@ -319,4 +319,3 @@ async def test_single_artifact_failure_keeps_attachment_part(
     assert [(part.kind, part.ordinal, part.status) for part in result.parts] == [
         ("ATTACHMENT", 1, expected_part)
     ]
-

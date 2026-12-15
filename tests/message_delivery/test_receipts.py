@@ -251,4 +251,3 @@ def test_missing_outcome_attachment_degraded_with_fallback_is_degraded() -> None
         fallback_url="https://example.invalid/file",
     )
     assert judge_response(payload, expected_attachments=1).outcome == "DEGRADED"
-
