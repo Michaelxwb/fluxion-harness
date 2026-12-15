@@ -1682,7 +1682,7 @@ class OutboundRunner:
                     command.command_id,
                     type(exc).__name__,
                 )
-        return await self._settle_entry(bot_key, command, fields, result)
+        return await self._settle_entry(command, fields, result)
 
     async def _decode_entry(
         self, bot_key: tuple[str, str], entry_id: str, fields: dict[str, str]
@@ -1739,7 +1739,6 @@ class OutboundRunner:
 
     async def _settle_entry(
         self,
-        bot_key: tuple[str, str],
         command: DeliveryCommand,
         fields: dict[str, str],
         result: CommandResult,
