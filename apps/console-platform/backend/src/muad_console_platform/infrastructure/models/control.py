@@ -176,6 +176,12 @@ class Skill(StandardColumnsMixin, Base):
         nullable=False,
         server_default=sa.text("true"),
     )
+    #: 审核风险标记（high/normal）：高危 skill 进入 Run 后触发强制送审；存量默认 normal。
+    risk_level: Mapped[str] = mapped_column(
+        sa.String(16),
+        nullable=False,
+        server_default=sa.text("'normal'"),
+    )
 
 
 class SkillArtifact(StandardColumnsMixin, Base):

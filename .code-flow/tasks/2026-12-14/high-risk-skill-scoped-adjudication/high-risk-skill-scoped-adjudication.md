@@ -189,7 +189,7 @@
   - run_effective_risk PASS exit=0
 ## TASK-005: skill 风险标记模型与快照传播
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.3, #3.5.1, #3.7.1
 - **Scenarios**: S-01, S-08, B-05, E-05
@@ -224,7 +224,13 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T04:45:43.816Z] started tests=1fa40d02f79d
 
+### Verification
+
+- 2026-12-15T05:10:55.519Z PASS commands=2/2 executed=2 deduped=0 elapsed=28538ms tests=1fa40d02f79d head=a399072df8bc dirty=1
+  - skill_risk_model PASS exit=0
+  - skill_risk_snapshot PASS exit=0
 ## TASK-006: agent-runtime 接线（高危 fail-closed + 域档位 + 强制送审）
 
 - **Status**: draft

@@ -16,6 +16,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 
 class AdjudicationBackendKind(StrEnum):
@@ -42,6 +43,9 @@ class DomainMode(StrEnum):
 
 
 ADJUDICATION_DOMAINS: tuple[str, ...] = ("skill", "chat", "task", "egress")
+#: `policy["adjudication"]` 冻结段版本：v1 = 无域档位旧段（缺 schema_version 按 1 兼容），
+#: v2 = 新段（显式域档位 + schema_version）。
+ADJUDICATION_POLICY_SCHEMA_VERSION = 2
 
 
 class AdjudicationConfigError(ValueError):
@@ -102,6 +106,20 @@ class AdjudicationSettings:
             if explicit is not None:
                 return explicit
         return DomainMode(self.mode.value)
+
+    def frozen_payload(self) -> dict[str, Any]:
+        """冻结进 `policy["adjudication"]` 的段（v2：域档位 + schema_version，无旧 `enabled`）。"""
+        return {
+            "schema_version": ADJUDICATION_POLICY_SCHEMA_VERSION,
+            "adjudication_mode": self.mode.value,
+            "mode_skill": self.mode_skill.value if self.mode_skill is not None else None,
+            "mode_chat": self.mode_chat.value if self.mode_chat is not None else None,
+            "mode_task": self.mode_task.value if self.mode_task is not None else None,
+            "mode_egress": self.mode_egress.value if self.mode_egress is not None else None,
+            "on_unavailable": self.on_unavailable.value,
+            "adjudication_backend": self.backend.value,
+            "adjudication_so_path": self.so_path,
+        }
 
     def validate(self) -> None:
         """配置校验：`HIGH_RISK_ONLY` 仅允许出现在 skill 域。"""

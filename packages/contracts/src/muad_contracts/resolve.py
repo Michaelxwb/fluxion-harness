@@ -55,6 +55,8 @@ class ResolvedSkill(ContractModel):
     artifact_id: UUID
     key: str
     name: str
+    #: 控制面风险标记（high/normal）；旧数据/缺省按 high（fail-safe，A 维度）。
+    risk_level: Literal["high", "normal"] = "high"
     description: str
     version: str
     checksum: str

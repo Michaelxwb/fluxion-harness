@@ -419,13 +419,7 @@ def snapshot_policy(
         ]
     if adjudication is not None:
         # 审核开关随 Run 冻结：只影响新 Run，之后改环境变量不影响已建/在飞 Run。
-        policy[ADJUDICATION_POLICY_KEY] = {
-            "adjudication_mode": adjudication.mode.value,
-            "on_unavailable": adjudication.on_unavailable.value,
-            "enabled": adjudication.enabled,
-            "adjudication_backend": adjudication.backend.value,
-            "adjudication_so_path": adjudication.so_path,
-        }
+        policy[ADJUDICATION_POLICY_KEY] = adjudication.frozen_payload()
     return policy
 
 

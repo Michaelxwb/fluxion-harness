@@ -61,6 +61,7 @@ def _skill_entry(skill: ResolvedSkill, workspace: WorkspaceRef) -> dict[str, Any
         "skill_id": str(skill.skill_id),
         "artifact_id": str(skill.artifact_id),
         "key": skill.key,
+        "risk_level": skill.risk_level,
         "version": skill.version,
         "checksum": skill.checksum,
         "storage_key": skill.storage_key,

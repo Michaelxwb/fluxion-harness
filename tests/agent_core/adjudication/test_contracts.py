@@ -25,7 +25,7 @@ def _req() -> AdjudicationRequest:
 def test_request_only_carries_minimal_fields() -> None:
     """契约只保留最小必需集：不得引入 score/findings/trace/context 等附加字段。"""
     fields = set(AdjudicationRequest.__dataclass_fields__)
-    assert fields == {"command_id", "command_text", "tool_name", "source", "effect"}
+    assert fields == {"command_id", "command_text", "tool_name", "source", "effect", "risk_level"}
 
 
 def test_verdict_only_carries_minimal_fields() -> None:

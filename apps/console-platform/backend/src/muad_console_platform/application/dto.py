@@ -164,6 +164,7 @@ class SkillUpdateRequest(BaseModel):
     description: str | None = None
     platform_label: str | None = Field(default=None, max_length=128)
     enabled: bool | None = None
+    risk_level: Literal["high", "normal"] | None = None
 
 
 class SkillUserScopeRequest(BaseModel):
@@ -225,6 +226,7 @@ class SkillListItem(BaseModel):
     review_status: str | None = None
     user_scope: str
     enabled: bool
+    risk_level: Literal["high", "normal"]
     current_artifact_id: uuid.UUID | None
     current_version: str | None
     execution_mode: str | None

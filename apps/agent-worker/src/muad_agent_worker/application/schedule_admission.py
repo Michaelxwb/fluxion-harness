@@ -407,6 +407,7 @@ def _snapshot_skills(
         SnapshotSkill(
             skill_id=skill.skill_id,
             key=skill.key,
+            risk_level=skill.risk_level,
             artifact_id=skill.artifact_id,
             version=skill.version,
             checksum=skill.checksum,
@@ -575,13 +576,7 @@ def build_snapshot(
     policy = dict(materials.policy)
     # RULE-08：审核开关随任务快照冻结，只影响新任务；执行时由 worker 从快照读回。
     frozen_adjudication = AdjudicationSettings.from_env()
-    policy["adjudication"] = {
-        "adjudication_mode": frozen_adjudication.mode.value,
-        "on_unavailable": frozen_adjudication.on_unavailable.value,
-        "enabled": frozen_adjudication.enabled,
-        "adjudication_backend": frozen_adjudication.backend.value,
-        "adjudication_so_path": frozen_adjudication.so_path,
-    }
+    policy["adjudication"] = frozen_adjudication.frozen_payload()
     memory = build_memory_snapshot(materials, settings) if request.mode is ScheduleMode.AGENTIC else None
     try:
         snapshot = build_schedule_snapshot(

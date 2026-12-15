@@ -1094,6 +1094,8 @@ class SnapshotSkill(ContractModel):
     skill_id: UUID
     #: 正式冻结 key（来自 ResolvedSkill.key）；目录/提示词/执行路由共用，不从 frontmatter 推断。
     key: str = Field(min_length=1, max_length=128)
+    #: 控制面风险标记；旧快照缺省按 high（fail-safe）。
+    risk_level: str = Field(default="high", pattern="^(high|normal)$")
     artifact_id: UUID
     version: str = Field(min_length=1, max_length=64)
     checksum: str = Field(pattern=SNAPSHOT_HASH_PATTERN)
