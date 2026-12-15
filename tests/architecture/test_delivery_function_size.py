@@ -9,7 +9,14 @@ ROOT = Path(__file__).resolve().parents[2]
 
 MAX_FUNCTION_LINES = 50
 TARGETS = {
-    "apps/im-connector/src/muad_im_connector/outbound.py": ("_execute", "_message"),
+    "apps/im-connector/src/muad_im_connector/outbound.py": (
+        "_execute",
+        "_message",
+        "_artifact",
+        "_delta",
+        "_handle_entry",
+    ),
+    "packages/message-delivery/src/muad_message_delivery/receipts.py": ("judge_response",),
     "scripts/delivery_cutover.py": ("inventory",),
 }
 

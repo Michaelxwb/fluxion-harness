@@ -825,47 +825,15 @@ class CommandExecutor:
                 command, CommandStatus.ACCEPTED, detail="stream already finished", epoch=lease.epoch
             )
         key = self._buffer_key(command)
-        # 正文累积：渠道流式帧的内容是**累积值**（客户端每帧整体重绘），与旧 ReplySession
-        # 同口径；只发最后一段会把前文从客户端抹掉。
         buffers = self._buffers.setdefault(key, [])
         buffers.append(command.text)
         if reply_ref is not None:
-            previous_frame_at = self._last_frame_at.get(self._pacing_key(command))
-            if not self._paced(command, force=bool(command.payload.get("priority"))):
-                return self._result(
-                    command, CommandStatus.DELIVERED, detail="delta coalesced", epoch=lease.epoch
-                )
-            started_ms = await self._begin_stream_frame(command, reply_ref, lease)
-            if started_ms is None:
-                return self._result(
-                    command, CommandStatus.ACCEPTED, code=RESULT_CODE_REPLY_EXPIRED,
-                    detail="buffered for active send", epoch=lease.epoch,
-                )
-            body = self._stream_preview("".join(buffers))
-            status = self._statuses.get(key, "")
-            try:
-                await self._adapter.send_reply_stream(
-                    route,
-                    reply_ref,
-                    command.stream_id or key,
-                    f"{status}\n\n{body}" if status else body,
-                    finish=False,
-                )
-                await self._acknowledge_stream_frame(command, started_ms, lease, body)
-                return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
-            except (ChannelNotReady, ChannelBotNotFound):
-                buffers.pop()
-                if not buffers:
-                    self._buffers.pop(key, None)
-                self._restore_pacing(command, previous_frame_at)
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "connector_reply_stream_failed command_id=%s error=%s",
-                    command.command_id,
-                    type(exc).__name__,
-                )
-                reply_problem = RESULT_CODE_REPLY_FAILED
+            sent = await self._send_delta_stream(
+                command, route, reply_ref, key, buffers, lease
+            )
+            if sent is not None:
+                return sent
+            reply_problem = RESULT_CODE_REPLY_FAILED
         return self._result(
             command,
             CommandStatus.DEGRADED if reply_problem else CommandStatus.ACCEPTED,
@@ -873,6 +841,52 @@ class CommandExecutor:
             detail="buffered for active send",
             epoch=lease.epoch,
         )
+
+    async def _send_delta_stream(
+        self,
+        command: DeliveryCommand,
+        route: DeliveryRouteInput,
+        reply_ref: str,
+        key: str,
+        buffers: list[str],
+        lease: BotLease,
+    ) -> CommandResult | None:
+        previous_frame_at = self._last_frame_at.get(self._pacing_key(command))
+        if not self._paced(command, force=bool(command.payload.get("priority"))):
+            return self._result(
+                command, CommandStatus.DELIVERED, detail="delta coalesced", epoch=lease.epoch
+            )
+        started_ms = await self._begin_stream_frame(command, reply_ref, lease)
+        if started_ms is None:
+            return self._result(
+                command, CommandStatus.ACCEPTED, code=RESULT_CODE_REPLY_EXPIRED,
+                detail="buffered for active send", epoch=lease.epoch,
+            )
+        body = self._stream_preview("".join(buffers))
+        status = self._statuses.get(key, "")
+        try:
+            await self._adapter.send_reply_stream(
+                route,
+                reply_ref,
+                command.stream_id or key,
+                f"{status}\n\n{body}" if status else body,
+                finish=False,
+            )
+            await self._acknowledge_stream_frame(command, started_ms, lease, body)
+            return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
+        except (ChannelNotReady, ChannelBotNotFound):
+            buffers.pop()
+            if not buffers:
+                self._buffers.pop(key, None)
+            self._restore_pacing(command, previous_frame_at)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "connector_reply_stream_failed command_id=%s error=%s",
+                command.command_id,
+                type(exc).__name__,
+            )
+            return None
 
     async def _terminal(
         self,
@@ -1414,6 +1428,19 @@ class OutboundRunner:
             group.create_task(self.run_handoffs(), name="connector.reply_handoffs")
             await self._run_commands()
 
+    def _select_ready_bots(
+        self, bots: tuple[tuple[str, str], ...], now: float
+    ) -> tuple[list[tuple[str, str]], float | None]:
+        ready: list[tuple[str, str]] = []
+        next_retry: float | None = None
+        for key in bots:
+            deadline = self._retry_after.get(key, 0.0)
+            if deadline <= now:
+                ready.append(key)
+            elif next_retry is None or deadline < next_retry:
+                next_retry = deadline
+        return ready, next_retry
+
     async def _run_commands(self) -> None:
         while not self._stopped.is_set():
             bots = self._bots
@@ -1425,14 +1452,7 @@ class OutboundRunner:
                 continue
             stream_bots = self._stream_bots
             now = time.monotonic()
-            ready: list[tuple[str, str]] = []
-            next_retry: float | None = None
-            for key in bots:
-                deadline = self._retry_after.get(key, 0.0)
-                if deadline <= now:
-                    ready.append(key)
-                elif next_retry is None or deadline < next_retry:
-                    next_retry = deadline
+            ready, next_retry = self._select_ready_bots(bots, now)
             if not ready:
                 if next_retry is not None:
                     delay = next_retry - now
@@ -1534,10 +1554,32 @@ class OutboundRunner:
     async def _handle_entry(
         self, bot_key: tuple[str, str], entry_id: str, fields: dict[str, str]
     ) -> str:
-        tenant_id, bot_id = bot_key
-        raw = fields.get("event", "")
+        command = await self._decode_entry(bot_key, entry_id, fields)
+        if command is None:
+            return "advance"
+        early = await self._preflight_entry(command)
+        if early is not None:
+            return early
+        placement_owner, early = await self._reserve_placement(command)
+        if early is not None:
+            return early
         try:
-            command = DeliveryCommand.model_validate_json(raw)
+            result = await self._executor.execute(command)
+        except BaseException:
+            if placement_owner is not None:
+                await self._release_placement(command, placement_owner)
+            raise
+        await self._executor.remember_delivery(command, result)
+        if placement_owner is not None and result.status in _PLACEMENT_RELEASED_STATUSES:
+            await self._release_placement(command, placement_owner)
+        return await self._settle_entry(bot_key, command, fields, result)
+
+    async def _decode_entry(
+        self, bot_key: tuple[str, str], entry_id: str, fields: dict[str, str]
+    ) -> DeliveryCommand | None:
+        tenant_id, bot_id = bot_key
+        try:
+            return DeliveryCommand.model_validate_json(fields.get("event", ""))
         except Exception as exc:  # noqa: BLE001 - 坏载荷必须进 dead-letter
             logger.error(
                 "connector_outbound_bad_payload tenant=%s bot=%s entry=%s error=%s",
@@ -1548,50 +1590,55 @@ class OutboundRunner:
             )
             await self._dead_letter(fields, f"{RESULT_CODE_BAD_PAYLOAD}: {type(exc).__name__}", 1)
             record_outbound("FAILED", "bad_payload")
-            return "advance"
-        result_key = command_result_key(command.command_id)
-        if await self._redis.exists(result_key):
+            return None
+
+    async def _preflight_entry(self, command: DeliveryCommand) -> str | None:
+        if await self._redis.exists(command_result_key(command.command_id)):
             record_outbound("DUPLICATE", "result_exists")
             return "advance"
         age = time.time() - command.created_at.timestamp()
-        if age > self._max_age:
-            await self._write_result(
-                CommandResult(
-                    command_id=str(command.command_id),
-                    status=CommandStatus.EXPIRED,
-                    code=RESULT_CODE_EXPIRED,
-                    detail=f"command age {age:.0f}s exceeds {self._max_age}s",
-                )
+        if age <= self._max_age:
+            return None
+        await self._write_result(
+            CommandResult(
+                command_id=str(command.command_id),
+                status=CommandStatus.EXPIRED,
+                code=RESULT_CODE_EXPIRED,
+                detail=f"command age {age:.0f}s exceeds {self._max_age}s",
             )
-            record_outbound("EXPIRED", "age")
-            return "advance"
-        placement_owner: str | None = None
-        if command.delivery_key:
-            placement_owner = uuid.uuid4().hex
-            reserved = await self._executor.handoff_store.reserve_delivery(
-                tenant_id=command.tenant_id,
-                delivery_key=command.delivery_key,
-                target_key=command.target_key,
-                owner=placement_owner,
-            )
-            if not reserved:
-                record_outbound("RETRY", "DELIVERY_IN_FLIGHT")
-                return "retry"
-        try:
-            result = await self._executor.execute(command)
-        except BaseException:
-            if placement_owner is not None:
-                await self._release_placement(command, placement_owner)
-            raise
-        await self._executor.remember_delivery(command, result)
-        if placement_owner is not None and result.status in _PLACEMENT_RELEASED_STATUSES:
-            await self._release_placement(command, placement_owner)
+        )
+        record_outbound("EXPIRED", "age")
+        return "advance"
+
+    async def _reserve_placement(
+        self, command: DeliveryCommand
+    ) -> tuple[str | None, str | None]:
+        if not command.delivery_key:
+            return None, None
+        owner = uuid.uuid4().hex
+        reserved = await self._executor.handoff_store.reserve_delivery(
+            tenant_id=command.tenant_id,
+            delivery_key=command.delivery_key,
+            target_key=command.target_key,
+            owner=owner,
+        )
+        if reserved:
+            return owner, None
+        record_outbound("RETRY", "DELIVERY_IN_FLIGHT")
+        return None, "retry"
+
+    async def _settle_entry(
+        self,
+        bot_key: tuple[str, str],
+        command: DeliveryCommand,
+        fields: dict[str, str],
+        result: CommandResult,
+    ) -> str:
+        tenant_id, bot_id = bot_key
         if result.status is CommandStatus.RETRY:
             record_outbound("RETRY", result.code)
             return "retry"
         if result.status is CommandStatus.FENCED and result.code == RESULT_CODE_LEASE_LOST:
-            # 已经失权：命令留给新 owner；不写结果、不推进 cursor，避免把新 owner 的
-            # 进度覆盖掉（cursor 是 bot 级共享键）。
             record_outbound("FENCED", result.code)
             return "retry"
         attempt_key = f"{tenant_id}:{bot_id}:{command.command_id}"
