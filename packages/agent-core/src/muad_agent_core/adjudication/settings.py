@@ -94,7 +94,9 @@ class AdjudicationSettings:
         }.get(domain)
 
     def effective_mode(self, domain: str | None = None) -> DomainMode:
-        """域档位显式值优先；未配（或域未知）继承全局 `mode`。"""
+        """全局 `MODE=OFF` 总闸压过一切域档位（RULE-D1）；否则域档位显式值优先，未配继承全局。"""
+        if self.mode is AdjudicationMode.OFF:
+            return DomainMode.OFF
         if domain is not None:
             explicit = self._domain_mode(domain)
             if explicit is not None:

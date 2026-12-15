@@ -50,19 +50,28 @@ def test_validate_rejects_high_risk_only_on_non_skill(field: str) -> None:
 def test_parse_inherits_missing_domain_and_falls_back_unknown_to_enforce() -> None:
     settings = AdjudicationSettings.parse(
         {
-            "adjudication_mode": "OFF",
+            "adjudication_mode": "OBSERVE",
             "mode_skill": "HIGH_RISK_ONLY",
             "mode_chat": "banana",
             "schema_version": 1,
         }
     )
-    assert settings.mode is AdjudicationMode.OFF
+    assert settings.mode is AdjudicationMode.OBSERVE
     assert settings.effective_mode("skill") is DomainMode.HIGH_RISK_ONLY
     # 未知档位值 → ENFORCE（fail-safe）
     assert settings.effective_mode("chat") is DomainMode.ENFORCE
     # 缺域档位 → 继承全局
-    assert settings.effective_mode("task") is DomainMode.OFF
-    assert settings.effective_mode("egress") is DomainMode.OFF
+    assert settings.effective_mode("task") is DomainMode.OBSERVE
+    assert settings.effective_mode("egress") is DomainMode.OBSERVE
+
+
+def test_global_off_is_master_switch_over_domain_modes() -> None:
+    settings = AdjudicationSettings.parse(
+        {"adjudication_mode": "OFF", "mode_skill": "HIGH_RISK_ONLY", "mode_chat": "ENFORCE"}
+    )
+    assert settings.mode is AdjudicationMode.OFF
+    assert settings.effective_mode("skill") is DomainMode.OFF
+    assert settings.effective_mode("chat") is DomainMode.OFF
 
 
 def test_from_env_reads_domain_modes_and_has_no_enabled() -> None:
@@ -85,7 +94,8 @@ def test_resolver_prefers_frozen_then_env_and_validates() -> None:
     frozen = {"adjudication_mode": "OFF", "mode_skill": "HIGH_RISK_ONLY"}
     resolved = AdjudicationConfigResolver.resolve(frozen, env={"MUAD_ADJUDICATION_MODE": "ENFORCE"})
     assert resolved.mode is AdjudicationMode.OFF
-    assert resolved.effective_mode("skill") is DomainMode.HIGH_RISK_ONLY
+    # 全局 OFF 是总闸：快照里显式 mode_skill 也被压成 OFF。
+    assert resolved.effective_mode("skill") is DomainMode.OFF
 
     from_env = AdjudicationConfigResolver.resolve(None, env={"MUAD_ADJUDICATION_MODE": "OBSERVE"})
     assert from_env.mode is AdjudicationMode.OBSERVE

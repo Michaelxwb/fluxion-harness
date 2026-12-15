@@ -10,7 +10,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 #: 看起来像"可执行命令"的首命令名（与 C-01 `scan_task_command` 同源）。
@@ -66,3 +67,32 @@ def skill_command_text(*, argv: Sequence[str], input_json: Any = None) -> str:
     if isinstance(input_json, str) and looks_like_command(input_json):
         parts.append(input_json)
     return " && ".join(parts)
+
+
+def _argv_list(raw: object) -> list[str]:
+    """解析 `execute(target=skill)` 的 argv：可能是 list/tuple，也可能是 JSON 字符串。"""
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+        except (ValueError, TypeError):
+            return [raw]
+        raw = decoded
+    if isinstance(raw, (list, tuple)):
+        return [str(item) for item in raw]
+    return []
+
+
+def command_text_for(tool_name: str, arguments: Mapping[str, Any] | None) -> str:
+    """从工具调用参数提取送审命令文本（chat / task / skill 单一取文本口径）。
+
+    `execute(target=skill)` 用 `skill_command_text`（与任务 SKILL 通道一致）；其余取
+    `arguments["command"]`。提取不到时返回空串，由调用方判 `intent_unknown`。
+    """
+    args: Mapping[str, Any] = arguments if isinstance(arguments, Mapping) else {}
+    if tool_name == "execute" and args.get("target") == "skill":
+        return skill_command_text(
+            argv=_argv_list(args.get("argv")),
+            input_json=args.get("input"),
+        )
+    command = args.get("command")
+    return command if isinstance(command, str) else ""

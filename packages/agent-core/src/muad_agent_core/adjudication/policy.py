@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
@@ -27,13 +26,14 @@ from .heuristics import classify as _classify_script
 from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED
 from .settings import (
     AdjudicationAction,
+    AdjudicationMode,
     AdjudicationSettings,
     BackendOutcome,
     DomainMode,
     settle,
 )
 from .signal import ReviewSignal
-from .skill_command import skill_command_text
+from .skill_command import command_text_for
 
 #: 解析工具定义（按 registry 名）。未注册返回 None（不审，交给 gate/base policy）。
 ResolveDefinition = Callable[[str], ToolDefinition | None]
@@ -94,34 +94,9 @@ def _call_source(call: PreparedToolCall) -> str:
     return "PLATFORM"
 
 
-def _argv_list(raw: object) -> list[str]:
-    """解析 `execute(target=skill)` 的 argv：可能是 list/tuple，也可能是 JSON 字符串。"""
-    if isinstance(raw, str):
-        try:
-            decoded = json.loads(raw)
-        except (ValueError, TypeError):
-            return [raw]
-        raw = decoded
-    if isinstance(raw, (list, tuple)):
-        return [str(item) for item in raw]
-    return []
-
-
 def _command_text(call: PreparedToolCall) -> str:
-    """送审命令文本（与任务 SKILL 通道同口径，D5）。
-
-    `execute(target=skill)` 的参数是 `{target, skill_key, argv}`，没有 `command` 字段；若只取
-    `arguments["command"]` 会得到空串，后端（so/mcp/builtin）恒判 `unavailable`。这里改用与
-    `SkillCommandAdjudicator` 相同的 `skill_command_text`，保证聊天与任务两通道送审一致。
-    """
-    arguments = call.arguments
-    if call.tool_name == "execute" and arguments.get("target") == "skill":
-        return skill_command_text(
-            argv=_argv_list(arguments.get("argv")),
-            input_json=arguments.get("input"),
-        )
-    command = arguments.get("command")
-    return command if isinstance(command, str) else ""
+    """送审命令文本（与任务 SKILL 通道同口径，D5）。"""
+    return command_text_for(call.tool_name, call.arguments)
 
 
 def _build_request(
@@ -189,9 +164,18 @@ class AdjudicationPolicy:
     domain: str | None = None
     #: 命令风险等级（high/normal）；skill 风险缺失按 high（fail-safe）。
     risk_level: str = "high"
+    #: Run `effective_risk=high` 强制送审（RULE-D1）：域 `OFF`/`HIGH_RISK_ONLY` 都跳过不了，
+    #: 按 `ENFORCE` 姿态；域 `OBSERVE` 仍只记录不拦（S-09）；全局 `MODE=OFF` 总闸优先压过。
+    forced_high: bool = False
 
     def _mode(self) -> DomainMode:
-        return self.settings.effective_mode(self.domain)
+        # 全局 MODE=OFF 是总闸（压过一切域档位与 Run high 强制送审）。
+        if self.settings.mode is AdjudicationMode.OFF:
+            return DomainMode.OFF
+        mode = self.settings.effective_mode(self.domain)
+        if self.forced_high and mode is not DomainMode.OBSERVE:
+            return DomainMode.ENFORCE
+        return mode
 
     def _record_decision(self, *, risk_level: str, decision: str, skip_reason: str = "") -> None:
         adjudication_metrics.record_counter(

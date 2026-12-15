@@ -147,12 +147,12 @@
   - skill_risk_migration PASS exit=0
 ## TASK-004: RiskDomainResolver 与 Run effective_risk（前向 + 粘性）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-003
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.4.4, #3.5.3, #3.7.12
 - **Scenarios**: S-07, B-01, B-04, B-06, B-07, E-06, E-08
 - **Spec-Refs**: snapshot/harness-snapshot#RULE-snapshot-001
-- **Paths**: packages/agent-core/src/muad_agent_core/adjudication/domain_resolver.py, apps/agent-runtime/src/muad_agent_runtime/application/run_effective_risk.py, tests/agent_core/adjudication/test_risk_domain_resolver.py, tests/agent_runtime/test_run_effective_risk.py
+- **Paths**: packages/agent-core/src/muad_agent_core/adjudication/domain_resolver.py, apps/agent-runtime/src/muad_agent_runtime/application/run_effective_risk.py, tests/agent_core/adjudication/test_risk_domain_resolver.py, tests/agent_core/adjudication/test_run_effective_risk.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -162,7 +162,7 @@
 ```json
 [
   {"id":"risk_domain_resolver","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_risk_domain_resolver.py","-q"],"timeout":180,"parallel":false},
-  {"id":"run_effective_risk","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_runtime/test_run_effective_risk.py","-q"],"timeout":240,"parallel":false}
+  {"id":"run_effective_risk","argv":[".venv/Scripts/python.exe","-m","pytest","tests/agent_core/adjudication/test_run_effective_risk.py","-q"],"timeout":240,"parallel":false}
 ]
 ```
 
@@ -180,7 +180,13 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T04:35:10.467Z] started tests=dad6112b3825
 
+### Verification
+
+- 2026-12-15T04:45:25.488Z PASS commands=2/2 executed=2 deduped=0 elapsed=19626ms tests=4e79f946592f head=3ff97bbbbfaa dirty=1 tests-changed
+  - risk_domain_resolver PASS exit=0
+  - run_effective_risk PASS exit=0
 ## TASK-005: skill 风险标记模型与快照传播
 
 - **Status**: draft

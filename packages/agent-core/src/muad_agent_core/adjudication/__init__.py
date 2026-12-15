@@ -28,6 +28,7 @@ from .contracts import (
     AdjudicationVerdict,
     unavailable_verdict,
 )
+from .domain_resolver import DomainDecision, RiskDomainResolver, RunContext, normalize_risk
 from .heuristics import classify as classify_script_command
 from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
 from .mcp_backend import (
@@ -52,7 +53,7 @@ from .settings import (
     settle,
 )
 from .signal import ReviewSignal
-from .skill_command import looks_like_command, skill_command_text
+from .skill_command import command_text_for, looks_like_command, skill_command_text
 from .so_backend import SoAdjudicationBackend, build_so_backend
 
 __all__ = [
@@ -78,7 +79,12 @@ __all__ = [
     "AdjudicationVerdict",
     "BackendOutcome",
     "BuiltinVerifyAdjudicationBackend",
+    "DomainDecision",
     "DomainMode",
+    "RiskDomainResolver",
+    "RunContext",
+    "command_text_for",
+    "normalize_risk",
     "backend_adjudicator_ref",
     "McpAdjudicationBackend",
     "McpCapability",
