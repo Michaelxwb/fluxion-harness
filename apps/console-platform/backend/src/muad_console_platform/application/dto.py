@@ -164,7 +164,8 @@ class SkillUpdateRequest(BaseModel):
     description: str | None = None
     platform_label: str | None = Field(default=None, max_length=128)
     enabled: bool | None = None
-    risk_level: Literal["high", "normal"] | None = None
+    #: 校验在 SkillService 内完成（非法值统一返回 400 COMMON_BAD_REQUEST）。
+    risk_level: str | None = None
 
 
 class SkillUserScopeRequest(BaseModel):

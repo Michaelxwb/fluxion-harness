@@ -46,12 +46,12 @@ def test_skill_model_has_not_null_risk_level_default_normal() -> None:
     assert "normal" in str(column.server_default.arg)
 
 
-def test_skill_update_request_validates_risk_level() -> None:
+def test_skill_update_request_accepts_risk_level() -> None:
     assert SkillUpdateRequest(risk_level="high").risk_level == "high"
     assert SkillUpdateRequest(risk_level="normal").risk_level == "normal"
     assert SkillUpdateRequest().risk_level is None
-    with pytest.raises(ValidationError):
-        SkillUpdateRequest(risk_level="banana")  # type: ignore[arg-type]
+    # 非法字符串由 SkillService 统一校验并返回 400（而非 Pydantic 422）。
+    assert SkillUpdateRequest(risk_level="banana").risk_level == "banana"
 
 
 def test_skill_list_item_requires_literal_risk_level() -> None:
@@ -95,4 +95,4 @@ def test_validated_risk_level_defaults_normal_and_rejects_invalid() -> None:
     assert service._validated_risk_level("normal") == "normal"
     with pytest.raises(AppError) as exc:
         service._validated_risk_level("banana")
-    assert str(exc.value.code) == ErrorCode.COMMON_VALIDATION_ERROR.value
+    assert str(exc.value.code) == ErrorCode.COMMON_BAD_REQUEST.value

@@ -3,7 +3,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -63,6 +63,11 @@ AUDIT_BINDING = "AGENT_SKILL_BINDING"
 USER_SCOPE_SELECTED = "SELECTED"
 
 
+def _risk_level_of(skill: Skill) -> Literal["high", "normal"]:
+    """读取风险标记：仅 high 视为高危，缺失/非法统一回退 normal（读取默认 normal）。"""
+    return "high" if skill.risk_level == "high" else "normal"
+
+
 def skill_snapshot(skill: Skill) -> dict[str, Any]:
     return {
         "key": skill.key,
@@ -72,7 +77,7 @@ def skill_snapshot(skill: Skill) -> dict[str, Any]:
         "user_scope": skill.user_scope,
         "source": skill.source,
         "enabled": skill.enabled,
-        "risk_level": skill.risk_level,
+        "risk_level": _risk_level_of(skill),
         "current_artifact_id": str(skill.current_artifact_id) if skill.current_artifact_id else None,
     }
 
@@ -143,7 +148,7 @@ def skill_list_item(
         review_status=review_status or (artifact.review_status if artifact else None),
         user_scope=skill.user_scope,
         enabled=skill.enabled,
-        risk_level=skill.risk_level,
+        risk_level=_risk_level_of(skill),
         current_artifact_id=skill.current_artifact_id,
         current_version=artifact.version if artifact else None,
         execution_mode=artifact.execution_mode if artifact else None,
@@ -296,9 +301,10 @@ class SkillService:
                 await require_activation_contract(artifact)
         before = skill_snapshot(skill)
         updates = payload.model_dump(exclude_unset=True)
-        if updates.get("risk_level") is None:
-            # 显式传 null 不覆盖非空风险列（与列 NOT NULL 约束一致）。
-            updates.pop("risk_level", None)
+        if "risk_level" in updates:
+            raw_risk = updates.pop("risk_level")
+            if raw_risk is not None:
+                updates["risk_level"] = self._validated_risk_level(raw_risk)
         for field, value in updates.items():
             setattr(skill, field, value)
         skill.update_time = datetime.now(UTC)
@@ -557,7 +563,7 @@ class SkillService:
             return "normal"
         if risk_level not in ("high", "normal"):
             raise AppError(
-                ErrorCode.COMMON_VALIDATION_ERROR,
+                ErrorCode.COMMON_BAD_REQUEST,
                 data={"field": "risk_level"},
             )
         return risk_level

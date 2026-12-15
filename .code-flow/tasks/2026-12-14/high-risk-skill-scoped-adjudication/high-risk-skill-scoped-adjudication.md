@@ -367,7 +367,7 @@
   - high_risk_sandbox PASS exit=0
 ## TASK-009: Console 后端：导入/编辑风险标记 + 改标审计
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003, TASK-005
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.4.1, #3.4.5
 - **Scenarios**: S-08, B-05
@@ -399,7 +399,12 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T06:28:13.105Z] started tests=aab94900a36e
 
+### Verification
+
+- 2026-12-15T06:37:10.135Z PASS commands=1/1 executed=1 deduped=0 elapsed=15985ms tests=aab94900a36e head=4142fd2fcac9 dirty=1
+  - skill_risk_api PASS exit=0
 ## TASK-010: Console 前端：skill 风险标记 UI
 
 - **Status**: draft

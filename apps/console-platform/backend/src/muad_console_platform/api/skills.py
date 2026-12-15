@@ -90,7 +90,7 @@ async def import_skill(
     default_script: Annotated[str | None, Form(max_length=256)] = None,
     user_scope: Annotated[str | None, Form(pattern="^(ALL|SELECTED)$")] = None,
     source: Annotated[SkillSource | None, Form()] = None,
-    risk_level: Annotated[str | None, Form(pattern="^(high|normal)$")] = None,
+    risk_level: Annotated[str | None, Form()] = None,
     idempotency_key: Annotated[str | None, Header(max_length=128)] = None,
 ) -> ApiResponse[Any]:
     with count_outcome(SKILL_IMPORT_METRIC):
