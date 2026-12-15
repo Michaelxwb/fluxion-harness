@@ -3611,6 +3611,8 @@ class RunService:
                 # 审核开关由调用方从本 Run 冻结快照解析后传入；无冻结段（旧 Run）为 None，
                 # 执行器边界回退 from_env（`_adjudication_policy`）。
                 adjudication=adjudication,
+                # 前向窗口：从 run_record.effective_risk 读回（崩溃恢复/续跑重建窗口）。
+                effective_risk=run.effective_risk,
                 event_batch_size=async_policy.event_batch_size,
                 parallel_limit=async_policy.parallel_limit,
                 execution_identity=ExecutionIdentity.of(run),

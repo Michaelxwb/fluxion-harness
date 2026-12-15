@@ -233,7 +233,7 @@
   - skill_risk_snapshot PASS exit=0
 ## TASK-006: agent-runtime 接线（高危 fail-closed + 域档位 + 强制送审）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-002, TASK-004, TASK-005
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.4.4, #3.5.2, #3.7.4
 - **Scenarios**: S-04, S-05, S-07, S-13, S-14, E-01, E-02, E-03, E-06, E-07, E-08, B-02, B-03
@@ -266,7 +266,13 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T05:11:20.503Z] started tests=0e4ab1ec6fb0
 
+### Verification
+
+- 2026-12-15T05:22:26.912Z PASS commands=2/2 executed=2 deduped=0 elapsed=33305ms tests=0e4ab1ec6fb0 head=4089fce4b878 dirty=1
+  - policy_domain PASS exit=0
+  - high_risk_fail_closed PASS exit=0
 ## TASK-007: agent-worker 接线（送审路径 + 预扫 + 删除 TASKS_ENABLED）
 
 - **Status**: draft

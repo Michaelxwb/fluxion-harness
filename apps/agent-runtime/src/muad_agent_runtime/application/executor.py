@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 import httpx
+from muad_agent_core.adjudication import AdjudicationMode
 from muad_agent_core.adjudication.audit import adjudication_columns, merge_adjudication_diagnostic
+from muad_agent_core.adjudication.domain_resolver import (
+    DomainDecision,
+    RiskDomainResolver,
+    RunContext,
+)
 from muad_agent_core.agent import (
     AgentPolicy,
     AgentRunner,
@@ -159,6 +165,7 @@ from .adjudication import (
     find_role,
     rejected_call_ids,
 )
+from .run_effective_risk import next_effective_risk, raise_effective_risk
 from .async_tools.continuation_service import ExecutionIdentity
 from .attachments.archive_tools import ArchiveToolSet
 from .attachments.output_service import (
@@ -375,6 +382,8 @@ class ExecutorRequest:
     compaction: CompactionSettings | None = None
     #: 本次 Run **冻结**的审核开关与降级矩阵（来自 `policy_json`）；None = 默认 ENFORCE+FAIL_CLOSED。
     adjudication: AdjudicationSettings | None = None
+    #: Run 已调 skill 的最高风险（前向窗口）：续跑/恢复时从 `run_record.effective_risk` 读回。
+    effective_risk: str | None = None
     #: 无人值守（定时/批量）：review 一律 deny 不挂起（design §3.5.2 情况 B）。
     unattended: bool = False
     #: 摘要模型（`compaction.summary.model_ref` 解析后的那条模型定义 + API-09 实时凭据）。None =
@@ -2849,6 +2858,79 @@ def _window_limit_reply(locale: str | None) -> str:
     return "平台查询触发频率限制，请稍后再试。"
 
 
+@dataclass(slots=True)
+class _RunScopeAdjudicationPolicy:
+    """Run 作用域的审核策略：逐调用解析域/风险/前向窗口，再委托冻结设置的 AdjudicationPolicy。
+
+    - 高危 skill 执行前先抬升 Run `effective_risk`（A1：先升再审），并持久化到 `run_record`；
+    - `intent_unknown` 随调用传入（policy 负责 chat 挂起 / 异步拒绝）；
+    - 未配置审核官（`backend_unavailable=True`）时 normal 仍走 `base`（未配置=不审），
+      Run/当前 high 改走 `backend=None` 的 policy 按 `on_unavailable`（缺省 FAIL_CLOSED）处置。
+    """
+
+    policy: AdjudicationPolicy
+    base: ToolPolicy
+    skills: Mapping[str, ResolvedSkill]
+    unattended: bool
+    effective_risk: str | None
+    run_id: uuid.UUID | None
+    backend_unavailable: bool = False
+    resolver: RiskDomainResolver = field(default_factory=RiskDomainResolver)
+
+    def _is_skill_call(self, call: PreparedToolCall) -> bool:
+        return call.tool_name == "execute" and call.arguments.get("target") == "skill"
+
+    def _skill_risk(self, call: PreparedToolCall) -> str | None:
+        raw_key = call.arguments.get("skill_key")
+        skill = self.skills.get(str(raw_key)) if raw_key is not None else None
+        return skill.risk_level if skill is not None else None
+
+    def _decide(self, call: PreparedToolCall) -> DomainDecision:
+        return self.resolver.resolve(
+            call.tool_name,
+            call.arguments,
+            RunContext(
+                channel="task" if self.unattended else "chat",
+                effective_risk=self.effective_risk,
+                skill_risk=self._skill_risk(call),
+            ),
+        )
+
+    async def _raise(self, risk: str) -> str:
+        if self.run_id is None:
+            return next_effective_risk(self.effective_risk, risk)
+        async with get_session_factory()() as session:
+            value = await raise_effective_risk(session, self.run_id, risk)
+            await session.commit()
+        return value
+
+    async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        decision = self._decide(call)
+        if self._is_skill_call(call):
+            # A1 先升再审：先抬升 Run 风险（粘性/前向），后续调用读取新的 effective_risk。
+            self.effective_risk = await self._raise(decision.risk)
+        forced = self.effective_risk == "high"
+        if self.backend_unavailable and not forced and decision.risk != "high":
+            result = self.base(call)
+            if hasattr(result, "__await__"):
+                result = await result
+            return result
+        policy = replace(
+            self.policy,
+            domain=decision.domain,
+            risk_level=decision.risk,
+            forced_high=forced,
+            intent_unknown=decision.intent_unknown,
+            unattended=self.unattended,
+        )
+        return await policy(call)
+
+
+def _adjudication_active(settings: AdjudicationSettings) -> bool:
+    """审核是否处于激活状态（全局 OFF 总闸关闭时为 False）。"""
+    return settings.mode is not AdjudicationMode.OFF
+
+
 def _adjudication_policy(
     request: ExecutorRequest,
     registry: ToolRegistry,
@@ -2861,11 +2943,14 @@ def _adjudication_policy(
     未携带冻结设置时用环境变量解析（`AdjudicationSettings.from_env()`）。选择 so/builtin
     时不再解析 MCP；缺库/未配置路径由该后端返回 unavailable，交由 `settle(on_unavailable)`
     收敛——不静默回落其它后端，从而保证"只走一种装配"。
+
+    返回的策略按 Run 作用域逐调用解析域/风险/前向窗口（`RiskDomainResolver`）；MCP 缺审核官
+    时 normal 仍走原策略（未配置=不审），Run/当前 high 改走 `backend=None`（缺省 fail-closed）。
     """
     base = _frozen_tool_policy(request, workspace_sessions=workspace_sessions)
     settings = request.adjudication or AdjudicationSettings.from_env()
 
-    def _make_policy(backend: AdjudicationBackend) -> AdjudicationPolicy:
+    def _make_policy(backend: AdjudicationBackend | None) -> AdjudicationPolicy:
         def resolve_definition(name: str) -> ToolDefinition | None:
             try:
                 return registry.get(name)
@@ -2875,10 +2960,15 @@ def _adjudication_policy(
         # 断点 C：从（已回填 review_outcome 的）检查点记录推导人工裁决集合——
         # 批准 → 跳过审核原样重放；拒绝 → 强制拦截（COMMAND_BLOCKED 终态）。
         review_records = request.checkpoint.pending_reviews if request.checkpoint else ()
+        ref = (
+            backend_adjudicator_ref(backend)
+            if backend is not None
+            else "runtime:unavailable"
+        )
         return AdjudicationPolicy(
             base_policy=base,
             backend=backend,
-            adjudicator_ref=backend_adjudicator_ref(backend),
+            adjudicator_ref=ref,
             resolve_definition=resolve_definition,
             approved_reviews=approved_call_ids(review_records),
             rejected_reviews=rejected_call_ids(review_records),
@@ -2886,33 +2976,44 @@ def _adjudication_policy(
             unattended=request.unattended,
         )
 
+    def _wrap(backend: AdjudicationBackend | None, *, backend_unavailable: bool = False) -> ToolPolicy:
+        return _RunScopeAdjudicationPolicy(
+            policy=_make_policy(backend),
+            base=base,
+            skills={skill.key: skill for skill in request.skills},
+            unattended=request.unattended,
+            effective_risk=request.effective_risk,
+            run_id=request.run_context.run_id if request.run_context else None,
+            backend_unavailable=backend_unavailable,
+        )
+
     # 单一装配：按 kind 恰好选择一种后端，互斥、不回落。
     kind = settings.backend
     if kind is AdjudicationBackendKind.SO:
-        return _make_policy(build_so_backend(settings.so_path))
+        return _wrap(build_so_backend(settings.so_path))
     if kind is AdjudicationBackendKind.BUILTIN:
-        return _make_policy(BuiltinVerifyAdjudicationBackend())
+        return _wrap(BuiltinVerifyAdjudicationBackend())
 
-    # MCP（默认）：无适配器/无 COMMAND_ADJUDICATOR 能力声明 → 不启用审核，仅原策略。
-    # 语义是「未配置审核官 = 审核未启用（部署前置）」，不是 fail-closed；开启审核却缺配置时打
-    # WARN，让该状态可观测，而不是无声放行。
+    # MCP（默认）：无适配器/无 COMMAND_ADJUDICATOR 能力声明 → 未配置审核官。
+    # normal 调用保持「未配置=不审」（仅原策略）；Run/当前 high 由 wrapper 改走 backend=None
+    # 的 policy 按 on_unavailable（缺省 FAIL_CLOSED）处置。激活审核却缺配置时打 WARN。
     if mcp_adapter is None or not request.mcp_servers:
-        if settings.enabled:
+        if _adjudication_active(settings):
             logger.warning(
                 "command adjudication enabled but no mcp adapter/mcp_servers; "
-                "adjudication is inactive (deployment precondition missing)"
+                "adjudication is inactive for normal calls (deployment precondition missing)"
             )
-        return base
+        return _wrap(None, backend_unavailable=True)
     servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
     resolved = find_role(servers, COMMAND_ADJUDICATOR)
     if resolved is None:
-        if settings.enabled:
+        if _adjudication_active(settings):
             logger.warning(
                 "command adjudication enabled but no COMMAND_ADJUDICATOR server declared; "
-                "adjudication is inactive (deployment precondition missing)"
+                "adjudication is inactive for normal calls (deployment precondition missing)"
             )
-        return base
-    return _make_policy(McpAdjudicationBackend(resolved, mcp_adapter))
+        return _wrap(None, backend_unavailable=True)
+    return _wrap(McpAdjudicationBackend(resolved, mcp_adapter))
 
 
 def _agent_runner(

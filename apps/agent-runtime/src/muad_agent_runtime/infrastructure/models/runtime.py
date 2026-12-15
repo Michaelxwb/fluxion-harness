@@ -467,6 +467,8 @@ class RunRecord(StandardColumnsMixin, Base):
     queued_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     queue_deadline_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     admission_released_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    #: Run 已调用 skill 的最高风险（前向、只升不降）：NULL=尚未调用 skill；崩溃恢复读本列重建窗口。
+    effective_risk: Mapped[str | None] = mapped_column(sa.String(16))
 
 
 class RuntimeSnapshot(StandardColumnsMixin, Base):
@@ -1221,6 +1223,8 @@ class ToolCallAudit(StandardColumnsMixin, Base):
     #: Command adjudication (TASK-008): NULL means "not adjudicated" (legacy/non-external),
     #: never backfilled. `adjudicator_ref` is `<backend>:<id>@<version>` with no secrets.
     adjudication_decision: Mapped[str | None] = mapped_column(sa.String(16))
+    #: 审核命令风险等级（high/normal）；NULL = 未审核（legacy/非 external），不回溯填充。
+    risk_level: Mapped[str | None] = mapped_column(sa.String(16))
     adjudicator_ref: Mapped[str | None] = mapped_column(sa.String(256))
     final_command_hash: Mapped[str | None] = mapped_column(sa.String(128))
 

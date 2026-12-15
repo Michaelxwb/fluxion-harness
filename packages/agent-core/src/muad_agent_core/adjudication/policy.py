@@ -167,6 +167,8 @@ class AdjudicationPolicy:
     #: Run `effective_risk=high` 强制送审（RULE-D1）：域 `OFF`/`HIGH_RISK_ONLY` 都跳过不了，
     #: 按 `ENFORCE` 姿态；域 `OBSERVE` 仍只记录不拦（S-09）；全局 `MODE=OFF` 总闸优先压过。
     forced_high: bool = False
+    #: 命令意图不可判（无法提取可审文本，B 维度，与"skill 风险缺失→high"正交）。
+    intent_unknown: bool = False
 
     def _mode(self) -> DomainMode:
         # 全局 MODE=OFF 是总闸（压过一切域档位与 Run high 强制送审）。
@@ -220,7 +222,44 @@ class AdjudicationPolicy:
         definition = self._definition(call)
         if not self._triggered(call, definition):
             return ToolPolicyDecision(True)
+        if self.intent_unknown:
+            return await self._handle_intent_unknown(call, definition)
         return await self._adjudicate(call, definition)
+
+    async def _handle_intent_unknown(
+        self, call: PreparedToolCall, definition: ToolDefinition | None
+    ) -> ToolPolicyDecision:
+        """命令意图不可判（B 维度）：chat 转人工挂起 / 异步通道拒绝；OBSERVE 只记录放行。"""
+        started = monotonic()
+        risk = self.risk_level
+        request = _build_request(call, definition, risk_level=risk)
+        verdict = AdjudicationVerdict(
+            "review", "命令意图不可判（无可审文本）", self.adjudicator_ref, "policy"
+        )
+        audit = self._audit_meta(verdict, request, _elapsed_ms(started))
+        if self._mode() is DomainMode.OBSERVE:
+            self._record_decision(
+                risk_level=risk,
+                decision="execute_unreviewed",
+                skip_reason="intent_unknown",
+            )
+            return ToolPolicyDecision(True, audit=audit)
+        if self.unattended:
+            self._record_decision(
+                risk_level=risk, decision="block", skip_reason="intent_unknown"
+            )
+            return ToolPolicyDecision(
+                False, "命令意图不可判，异步通道拒绝执行", COMMAND_BLOCKED, audit=audit
+            )
+        self._record_decision(
+            risk_level=risk, decision="review", skip_reason="intent_unknown"
+        )
+        raise ReviewSignal(
+            verdict,
+            command_id=request.command_id,
+            final_command_text=request.command_text,
+            audit=audit,
+        )
 
     def _definition(self, call: PreparedToolCall) -> ToolDefinition | None:
         if self.resolve_definition is None:
