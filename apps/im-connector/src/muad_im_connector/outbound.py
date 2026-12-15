@@ -1144,7 +1144,7 @@ class CommandExecutor:
         code = text_result.code if text_result is not None else ""
         for index, attachment in enumerate(command.attachments, start=1):
             result = await self._attachment_command(
-                command, route, reply_ref, reply_problem, lease, index, attachment
+                command, route, reply_ref, reply_problem, lease, attachment
             )
             if result.status is CommandStatus.RETRY and any(
                 part.status in {"DELIVERED", "DEGRADED"} for part in parts
@@ -1185,10 +1185,8 @@ class CommandExecutor:
         reply_ref: str | None,
         reply_problem: str,
         lease: BotLease,
-        index: int,
         attachment: AttachmentRef,
     ) -> CommandResult:
-        del index  # ordinal is assigned by the message aggregation boundary
         scoped = command.model_copy(
             update={
                 "kind": DeliveryKind.ARTIFACT,
@@ -1481,13 +1479,11 @@ class OutboundRunner:
         self._leases = leases
         self._batch = batch
         self._max_age = max_age_sec
-        self._max_attempts = max_attempts
         self._bots: tuple[tuple[str, str], ...] = ()
         self._bot_set: frozenset[tuple[str, str]] = frozenset()
         self._bot_streams: dict[tuple[str, str], str] = {}
         self._stream_bots: dict[str, tuple[str, str]] = {}
         self._cursors: dict[tuple[str, str], str] = {}
-        self._attempts: dict[str, int] = {}
         self._retry_after: dict[tuple[str, str], float] = {}
         self._stopped = asyncio.Event()
 
@@ -1505,11 +1501,6 @@ class OutboundRunner:
         }
         self._cursors = {
             key: cursor for key, cursor in self._cursors.items() if key in self._bot_set
-        }
-        prefixes = tuple(f"{tenant}:{bot}:" for tenant, bot in new_bots)
-        self._attempts = {
-            key: value for key, value in self._attempts.items()
-            if any(key.startswith(prefix) for prefix in prefixes)
         }
         self._retry_after = {
             key: deadline for key, deadline in self._retry_after.items()
@@ -1565,11 +1556,7 @@ class OutboundRunner:
                         await self._sleep(delay)
                 continue
             streams = {
-                (
-                    self._bot_streams.get(key)
-                    or outbound_stream_key_for(*key)
-                ): self._cursors[key]
-                for key in ready
+                self._bot_streams[key]: self._cursors[key] for key in ready
             }
             block_ms = 1000
             if next_retry is not None:
@@ -1711,7 +1698,7 @@ class OutboundRunner:
                 entry_id,
                 type(exc).__name__,
             )
-            await self._dead_letter(fields, f"{RESULT_CODE_BAD_PAYLOAD}: {type(exc).__name__}", 1)
+            await self._dead_letter(fields, f"{RESULT_CODE_BAD_PAYLOAD}: {type(exc).__name__}")
             record_outbound("FAILED", "bad_payload")
             return None
 
@@ -1757,25 +1744,15 @@ class OutboundRunner:
         fields: dict[str, str],
         result: CommandResult,
     ) -> str:
-        tenant_id, bot_id = bot_key
         if result.status is CommandStatus.RETRY:
             record_outbound("RETRY", result.code)
             return "retry"
         if result.status is CommandStatus.FENCED and result.code == RESULT_CODE_LEASE_LOST:
             record_outbound("FENCED", result.code)
             return "retry"
-        attempt_key = f"{tenant_id}:{bot_id}:{command.command_id}"
-        attempts = self._attempts.get(attempt_key, 0) + 1
-        self._attempts[attempt_key] = attempts
-        if result.status is CommandStatus.FENCED:
-            await self._write_result(result)
-            self._attempts.pop(attempt_key, None)
-            record_outbound(result.status.value, result.code)
-            return "advance"
-        self._attempts.pop(attempt_key, None)
         await self._write_result(result)
         if result.status is CommandStatus.FAILED:
-            await self._dead_letter(fields, result.code or "failed", attempts)
+            await self._dead_letter(fields, result.code or "failed")
         record_outbound(result.status.value, result.code)
         return "advance"
 
@@ -1798,10 +1775,10 @@ class OutboundRunner:
             )
             await pipe.execute()
 
-    async def _dead_letter(self, fields: dict[str, str], error: str, attempts: int) -> None:
+    async def _dead_letter(self, fields: dict[str, str], error: str) -> None:
         await self._redis.xadd(
             outbound_dead_stream_key(),
-            cast(Any, {**fields, "error": error, "attempts": str(attempts)}),
+            cast(Any, {**fields, "error": error}),
             maxlen=10_000,
             approximate=True,
         )
