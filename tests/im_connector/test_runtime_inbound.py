@@ -117,48 +117,135 @@ async def test_text_message_is_batched_then_published() -> None:
     assert publisher.events[0].received_at == message.received_at
 
 
-class _ConnectingAdapter:
+class _OrderAdapter:
     name = "WECOM"
 
     def __init__(self) -> None:
-        self.states = {BOT: "CONNECTING"}
-        self.applied = 0
+        self.events: list[Any] = []
 
     async def apply_snapshot(self, items: Any) -> None:
-        self.applied += 1
-
-        async def connect() -> None:
-            await asyncio.sleep(0.02)
-            self.states[BOT] = "CONNECTED"
-
-        asyncio.create_task(connect())
-
-    @property
-    def connection_states(self) -> dict[str, str]:
-        return dict(self.states)
+        self.events.append(("apply", tuple(item.bot_id for item in items)))
 
 
-async def test_recovered_batch_waits_for_bot_connection_ready() -> None:
+class _RecordingCoordinator:
+    def __init__(self) -> None:
+        self.recovered: list[tuple[str, str]] = []
+        self.suspended: list[tuple[str, str]] = []
+
+    async def recover(self, tenant_id: str, bot_id: str) -> None:
+        self.recovered.append((tenant_id, bot_id))
+
+    async def suspend_bot(self, tenant_id: str, bot_id: str) -> None:
+        self.suspended.append((tenant_id, bot_id))
+
+
+async def test_apply_loop_recovers_selected_bots_before_applying_snapshot() -> None:
     runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
-    adapter = _ConnectingAdapter()
+    adapter = _OrderAdapter()
     runtime._adapter = adapter  # type: ignore[assignment]
     runtime._desired_items = (SimpleNamespace(bot_id=BOT, enabled=True),)  # type: ignore[assignment]
-    recovered: list[dict[str, str]] = []
-
-    async def recover() -> None:
-        recovered.append(dict(adapter.states))
-
-    runtime._recover_batches = recover  # type: ignore[method-assign]
+    coordinator = _RecordingCoordinator()
+    runtime._batch_coordinator = coordinator  # type: ignore[assignment]
     task = asyncio.create_task(runtime._apply_loop())
     runtime._apply_event.set()
     async with asyncio.timeout(1):
-        while not recovered:
+        while len(adapter.events) < 1 or not coordinator.recovered:
             await asyncio.sleep(0.005)
-    assert recovered == [{BOT: "CONNECTED"}]
-    assert adapter.applied == 1
+    assert coordinator.recovered == [(TENANT, BOT)]
+    assert adapter.events == [("apply", (BOT,))]
     runtime._stopped.set()
     runtime._apply_event.set()
     await asyncio.wait_for(task, timeout=1)
+
+
+async def test_recover_batches_uses_only_the_selected_lease_keys() -> None:
+    runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
+    other = "bot-other"
+    runtime._owned[(TENANT, other)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    coordinator = _RecordingCoordinator()
+    runtime._batch_coordinator = coordinator  # type: ignore[assignment]
+
+    await runtime._recover_batches([(TENANT, BOT)])
+    await runtime._recover_batches([(TENANT, BOT)])
+    await runtime._recover_batches([(TENANT, BOT), (TENANT, other)])
+
+    assert coordinator.recovered == [(TENANT, BOT), (TENANT, other)]
+    assert coordinator.suspended == []
+
+
+async def test_apply_loop_does_not_gate_recovery_on_other_bot_connection() -> None:
+    runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
+    other = "bot-backoff"
+    runtime._owned[(TENANT, other)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    runtime._desired_items = (  # type: ignore[assignment]
+        SimpleNamespace(bot_id=BOT, enabled=True),
+        SimpleNamespace(bot_id=other, enabled=True),
+    )
+
+    class BackoffAdapter:
+        name = "WECOM"
+
+        def __init__(self) -> None:
+            self.applied: list[tuple[str, ...]] = []
+            self.connection_states = {
+                BOT: "BACKOFF",
+                other: "BACKOFF",
+            }
+
+        async def apply_snapshot(self, items: Any) -> None:
+            self.applied.append(tuple(item.bot_id for item in items))
+
+    adapter = BackoffAdapter()
+    runtime._adapter = adapter  # type: ignore[assignment]
+    coordinator = _RecordingCoordinator()
+    runtime._batch_coordinator = coordinator  # type: ignore[assignment]
+    task = asyncio.create_task(runtime._apply_loop())
+    runtime._apply_event.set()
+    try:
+        async with asyncio.timeout(0.5):
+            while not adapter.applied:
+                await asyncio.sleep(0.005)
+        assert coordinator.recovered == [(TENANT, BOT), (TENANT, other)]
+    finally:
+        runtime._stopped.set()
+        runtime._apply_event.set()
+        await asyncio.wait_for(task, timeout=1)
+
+
+async def test_recover_batches_retries_under_new_lease_epoch() -> None:
+    runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
+    coordinator = _RecordingCoordinator()
+    runtime._batch_coordinator = coordinator  # type: ignore[assignment]
+    await runtime._recover_batches([(TENANT, BOT)])
+    assert coordinator.recovered == [(TENANT, BOT)]
+
+    runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    await runtime._recover_batches([(TENANT, BOT)])
+    assert coordinator.recovered == [(TENANT, BOT), (TENANT, BOT)]
+
+
+async def test_recover_batches_suspends_if_lease_changes_during_recovery() -> None:
+    runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class RacingCoordinator(_RecordingCoordinator):
+        async def recover(self, tenant_id: str, bot_id: str) -> None:
+            entered.set()
+            await release.wait()
+            await super().recover(tenant_id, bot_id)
+
+    coordinator = RacingCoordinator()
+    runtime._batch_coordinator = coordinator  # type: ignore[assignment]
+    task = asyncio.create_task(runtime._recover_batches([(TENANT, BOT)]))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+    release.set()
+    await asyncio.wait_for(task, timeout=1)
+
+    assert coordinator.recovered == [(TENANT, BOT)]
+    assert coordinator.suspended == [(TENANT, BOT)]
+    assert runtime._recovered == {}
 
 
 async def test_inbound_loop_keeps_consuming_after_one_bad_message() -> None:

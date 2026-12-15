@@ -45,13 +45,13 @@ from muad_contracts.im import (
     outbound_dead_stream_key,
     outbound_stream_key_for,
 )
-from muad_im_gateway.channels.base import ArtifactDeliveryError
+from muad_im_gateway.channels.base import ArtifactDeliveryError, ChannelBotNotFound
 from muad_logging import get_logger
 from muad_message_delivery import aggregate_parts
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
-from .channels.outcomes import SendOutcomeUnknown, SendRejected
+from .channels.outcomes import ChannelNotReady, SendOutcomeUnknown, SendRejected
 from .lease import BotLease, RedisLeaseManager
 from .metrics import (
     record_outbound,
@@ -368,6 +368,26 @@ class CommandExecutor:
             return self._result(
                 command, CommandStatus.FAILED, code=exc.code, epoch=lease.epoch
             )
+        except SendRejected as exc:
+            return self._result(
+                command, CommandStatus.FAILED, code=exc.code, epoch=lease.epoch
+            )
+        except SendOutcomeUnknown:
+            return self._result(
+                command,
+                CommandStatus.UNKNOWN,
+                code=RESULT_CODE_OUTCOME_UNKNOWN,
+                epoch=lease.epoch,
+            )
+        except (ChannelNotReady, ChannelBotNotFound) as exc:
+            # 发送前连接尚未就绪：保留命令，不能写终态或推进 cursor。
+            return self._result(
+                command,
+                CommandStatus.RETRY,
+                code=RESULT_CODE_CHANNEL_UNAVAILABLE,
+                detail=type(exc).__name__,
+                epoch=lease.epoch,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 渠道任意异常都要变成诚实失败
@@ -662,6 +682,8 @@ class CommandExecutor:
             try:
                 await self._adapter.send_reply_text(route, reply_ref, command.text)
                 return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
+            except (ChannelNotReady, SendOutcomeUnknown):
+                raise
             except Exception as exc:  # noqa: BLE001 - 会话回调失效时降级主动发送
                 logger.warning(
                     "connector_reply_text_failed command_id=%s error=%s",
@@ -722,6 +744,8 @@ class CommandExecutor:
                 )
                 await self._acknowledge_stream_frame(command, started_ms, lease, body)
                 return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
+            except ChannelNotReady:
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "connector_reply_stream_failed command_id=%s error=%s",
@@ -822,6 +846,8 @@ class CommandExecutor:
             await self._adapter.send_reply_stream(route, reply_ref, stream_id, text, finish=True)
         except SendOutcomeUnknown:
             return self._unknown_terminal(command, lease)
+        except ChannelNotReady:
+            raise
         except Exception as exc:  # noqa: BLE001 - distinguish rejection from an uncertain send
             if self._stream_window_sec is not None and not isinstance(exc, SendRejected):
                 return self._unknown_terminal(command, lease)
@@ -1199,6 +1225,7 @@ class OutboundRunner:
 
     async def _drain(self, response: list[Any]) -> bool:
         """处理一批消息；返回 False 表示遇到需要重试的失败（调用方稍后从同一 cursor 重读）。"""
+        retry = False
         for stream_key, entries in response:
             key = self._bot_of_stream(_text(stream_key))
             if key is None:
@@ -1206,9 +1233,11 @@ class OutboundRunner:
             for entry_id, fields in entries:
                 outcome = await self._handle_entry(key, _text(entry_id), _fields(fields))
                 if outcome == "retry":
-                    return False
+                    # 只停在当前 bot 的 Stream；其他已就绪 bot 的命令不能被一个退避 bot 饿死。
+                    retry = True
+                    break
                 await self._advance(key, _text(entry_id))
-        return True
+        return not retry
 
     async def _handle_entry(
         self, bot_key: tuple[str, str], entry_id: str, fields: dict[str, str]

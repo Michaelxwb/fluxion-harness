@@ -130,6 +130,7 @@ EXPECTED_FOREIGN_KEYS: dict[str, set[tuple[str, str]]] = {
         ("schedule_id", "task.task_schedule.id"),
         ("schedule_fire_id", "task.schedule_fire.id"),
         ("schedule_revision_id", "task.task_schedule_revision.id"),
+        ("immediate_route_id", "task.delivery_route.id"),
     },
     "task_execution_checkpoint": {("execution_id", "task.task_execution.id")},
     "task_human_interaction": {

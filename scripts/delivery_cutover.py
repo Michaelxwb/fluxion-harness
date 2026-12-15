@@ -35,6 +35,7 @@ class Inventory:
     legacy_pending: int = 0
     legacy_migrated: int = 0
     already_handed_over: int = 0
+    backfilled_superseded: int = 0
     ambiguous: list[dict[str, Any]] = field(default_factory=list)
     notifications: dict[str, int] = field(default_factory=dict)
     outbox: dict[str, int] = field(default_factory=dict)
@@ -46,6 +47,7 @@ class Inventory:
             "legacy_pending": self.legacy_pending,
             "legacy_migrated": self.legacy_migrated,
             "already_handed_over": self.already_handed_over,
+            "backfilled_superseded": self.backfilled_superseded,
             "ambiguous": self.ambiguous,
             "notifications": self.notifications,
             "outbox": self.outbox,
@@ -63,6 +65,22 @@ LEFT JOIN task.delivery_route r
   ON r.id = d.delivery_route_id AND r.tenant_id = d.tenant_id
  AND NOT r.is_deleted AND r.status = 'ACTIVE'
 WHERE d.is_deleted = false AND d.status = 'PENDING' AND d.delivery_kind = 'PUSH'
+  AND d.superseded_at IS NULL
+  AND d.tenant_id = ANY($1::text[])
+  AND d.delivery_key = 'execution:' || d.execution_id::text || ':final'
+ORDER BY d.tenant_id, d.execution_id, d.id
+"""
+
+_SUPERSEDED_CANDIDATES = """
+SELECT d.id, d.tenant_id, d.execution_id, d.delivery_key, r.route_json,
+       e.status AS execution_status
+FROM task.task_delivery d
+JOIN task.task_execution e
+  ON e.id = d.execution_id AND e.tenant_id = d.tenant_id AND NOT e.is_deleted
+LEFT JOIN task.delivery_route r
+  ON r.id = d.delivery_route_id AND r.tenant_id = d.tenant_id
+WHERE d.is_deleted = false AND d.status = 'CANCELLED'
+  AND d.superseded_at IS NULL AND d.delivery_kind = 'PUSH'
   AND d.tenant_id = ANY($1::text[])
   AND d.delivery_key = 'execution:' || d.execution_id::text || ':final'
 ORDER BY d.tenant_id, d.execution_id, d.id
@@ -127,8 +145,46 @@ async def inventory(
         if apply:
             await _hand_over(conn, row, route, target)
             result.legacy_migrated += 1
+    if apply:
+        result.backfilled_superseded = await _backfill_superseded(conn, selected)
     result.ambiguous = _dedupe(result.ambiguous)
     return result
+
+
+async def _backfill_superseded(
+    conn: asyncpg.Connection, tenants: list[str]
+) -> int:
+    """为旧 cutover 已取消、但现在已有同 target 后继事实的行补显式标记。"""
+    count = 0
+    for row in await conn.fetch(_SUPERSEDED_CANDIDATES, tenants):
+        route = _route(row["route_json"])
+        if route is None or str(row["execution_status"]) not in TERMINAL_TASK_STATUSES:
+            continue
+        target = delivery_target_key(route)
+        if not (
+            await _has_runtime_fact(
+                conn,
+                tenant_id=row["tenant_id"],
+                execution_id=row["execution_id"],
+                message_key=row["delivery_key"],
+                target_key=target,
+            )
+            or await _has_outbox(
+                conn,
+                tenant_id=row["tenant_id"],
+                execution_id=row["execution_id"],
+                message_key=row["delivery_key"],
+                target_key=target,
+            )
+        ):
+            continue
+        await conn.execute(
+            "UPDATE task.task_delivery SET superseded_at=now(), update_time=now() "
+            "WHERE id=$1 AND status='CANCELLED' AND superseded_at IS NULL",
+            row["id"],
+        )
+        count += 1
+    return count
 
 
 def _route(raw: object) -> DeliveryRouteInput | None:
@@ -211,8 +267,8 @@ async def _hand_over(
 
 async def _cancel_legacy(conn: asyncpg.Connection, delivery_id: uuid.UUID) -> None:
     await conn.execute(
-        "UPDATE task.task_delivery SET status='CANCELLED', update_time=now() "
-        "WHERE id=$1 AND status='PENDING'",
+        "UPDATE task.task_delivery SET status='CANCELLED', superseded_at=now(), "
+        "update_time=now() WHERE id=$1 AND status='PENDING'",
         delivery_id,
     )
 

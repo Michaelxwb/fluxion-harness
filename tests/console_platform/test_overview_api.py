@@ -232,6 +232,59 @@ async def test_task_root_scope_snapshot_and_delivery_failures(
     assert data.trend.tasks[-1].total == 2 and data.trend.tasks[-1].failed == 1
 
 
+async def test_overview_keeps_legacy_failed_route_when_other_target_has_outbox(
+    client: AsyncClient, overview_tenant: TenantContext
+) -> None:
+    from muad_agent_worker.infrastructure.db import (
+        get_session_factory as worker_session_factory,
+    )
+    from muad_agent_worker.infrastructure.models.task import (
+        DeliveryRoute,
+        TaskDelivery,
+        TaskMessageOutbox,
+    )
+
+    t = overview_tenant
+    task_id = await seed_task(t, status="FAILED", finished=NOW, mode="NONE")
+    key = f"execution:{task_id}:final"
+    async with worker_session_factory()() as session:
+        route = DeliveryRoute(
+            tenant_id=t.tenant_id,
+            channel="WECOM",
+            bot_id=f"overview-legacy-{task_id.hex[:8]}",
+            platform_user_id=uuid.uuid4(),
+            external_user_id="overview-legacy",
+            route_json={},
+            route_hash=f"overview-legacy-route-{task_id}",
+            status="ACTIVE",
+        )
+        session.add(route)
+        await session.flush()
+        session.add(
+            TaskDelivery(
+                tenant_id=t.tenant_id,
+                execution_id=task_id,
+                delivery_route_id=route.id,
+                delivery_kind="PUSH",
+                delivery_key=key,
+                status="FAILED",
+            )
+        )
+        session.add(
+            TaskMessageOutbox(
+                tenant_id=t.tenant_id,
+                task_id=task_id,
+                message_key=key,
+                kind="TASK_RESULT",
+                target_key="WECOM:other-target",
+                status="APPLIED",
+            )
+        )
+        await session.commit()
+    data = await _overview(client, 1)
+    assert data.attention.failed_deliveries == 1
+
+
 async def test_current_run_waiting_counts_are_independent_of_period(
     client: AsyncClient, overview_tenant: TenantContext
 ) -> None:

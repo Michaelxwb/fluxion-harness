@@ -29,6 +29,8 @@ from muad_contracts.im import (
     inbound_stream_key_for_shard,
     lease_epoch_key,
     lease_key,
+    outbound_cursor_key,
+    outbound_dead_stream_key,
     outbound_stream_key_for,
     reply_handoff_index_key,
 )
@@ -876,6 +878,11 @@ async def test_artifact_command_with_expired_reply_degrades(redis: Redis) -> Non
 async def test_outbound_runner_retries_until_bot_connection_is_ready(redis: Redis) -> None:
     """bot 已拿到 lease 但连接还在握手：命令必须留在 Stream，不能写 FAILED。"""
     manager, lease = await _lease(redis, ttl=10.0)
+    await redis.delete(
+        outbound_cursor_key(TENANT, BOT),
+        outbound_stream_key_for(TENANT, BOT),
+        outbound_dead_stream_key(),
+    )
     channel = RecordingChannel(ready=False)
     runner = OutboundRunner(
         redis,
@@ -902,6 +909,8 @@ async def test_outbound_runner_retries_until_bot_connection_is_ready(redis: Redi
     try:
         await asyncio.sleep(0.6)
         assert not await redis.exists(command_result_key(command.command_id))
+        assert not await redis.exists(outbound_cursor_key(TENANT, BOT))
+        assert await redis.xlen(outbound_dead_stream_key()) == 0
         assert channel.actives == []
         channel.ready = True
         result_key = command_result_key(command.command_id)
@@ -916,6 +925,65 @@ async def test_outbound_runner_retries_until_bot_connection_is_ready(redis: Redi
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await manager.release(lease)
+
+
+async def test_outbound_runner_ready_bot_is_not_starved_by_backoff_bot(redis: Redis) -> None:
+    """一个 bot 退避重试时，排在前面的它不得阻断同批其他已就绪 bot 的命令。"""
+    backoff_bot = "a-backoff-bot"
+    ready_bot = "z-ready-bot"
+    manager = RedisLeaseManager(redis, owner_id="owner-two-bots", ttl_sec=10.0)
+    await redis.delete(outbound_dead_stream_key())
+    for bot_id in (backoff_bot, ready_bot):
+        await redis.delete(
+            lease_key(TENANT, bot_id), lease_epoch_key(TENANT, bot_id),
+            outbound_stream_key_for(TENANT, bot_id), outbound_cursor_key(TENANT, bot_id),
+        )
+    leases = [await manager.acquire(TENANT, bot_id) for bot_id in (backoff_bot, ready_bot)]
+    assert all(lease is not None for lease in leases)
+
+    class ReadyOnly(RecordingChannel):
+        def has_bot(self, bot_id: str) -> bool:
+            return bot_id == ready_bot
+
+    channel = ReadyOnly(bot=ready_bot, ready=True)
+    executor = CommandExecutor(
+        adapter=channel,
+        leases=manager,
+        replies=ReplyStore(redis),
+        owner_id=manager.owner_id,
+    )
+    runner = OutboundRunner(
+        redis, executor=executor, leases=manager, batch=8, max_age_sec=600, max_attempts=2
+    )
+    runner.set_bots(((TENANT, backoff_bot), (TENANT, ready_bot)))
+    blocked = _command(DeliveryKind.TEXT, bot_id=backoff_bot, text="blocked")
+    ready = _command(DeliveryKind.TEXT, bot_id=ready_bot, text="ready")
+    for bot_id, command in ((backoff_bot, blocked), (ready_bot, ready)):
+        await redis.xadd(
+            outbound_stream_key_for(TENANT, bot_id),
+            {"event": command.model_dump_json()},
+            maxlen=1000,
+            approximate=True,
+        )
+    task = asyncio.create_task(runner.run_forever())
+    try:
+        result_key = command_result_key(ready.command_id)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and not await redis.exists(result_key):
+            await asyncio.sleep(0.05)
+        assert await redis.exists(result_key)
+        assert json.loads(await redis.get(result_key))["status"] == "DELIVERED"
+        assert channel.actives == ["ready"]
+        assert not await redis.exists(command_result_key(blocked.command_id))
+        assert not await redis.exists(outbound_cursor_key(TENANT, backoff_bot))
+        assert await redis.xlen(outbound_dead_stream_key()) == 0
+    finally:
+        runner.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        for lease in leases:
+            if lease is not None:
+                await manager.release(lease)
 
 
 async def test_outbound_runner_lost_owner_does_not_write_result_or_cursor(redis: Redis) -> None:

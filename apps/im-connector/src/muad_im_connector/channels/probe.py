@@ -68,7 +68,7 @@ class HttpProbeChannelAdapter:
         self._bots = tuple(item for item in self._bots if item.bot_id != bot_id)
 
     def has_bot(self, bot_id: str) -> bool:
-        return any(item.bot_id == bot_id and item.enabled for item in self._bots)
+        return self.connection_states.get(bot_id) is ProbeConnectionState.CONNECTED
 
     @property
     def connection_states(self) -> dict[str, ProbeConnectionState]:

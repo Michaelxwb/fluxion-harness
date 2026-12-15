@@ -540,6 +540,8 @@ class TaskDelivery(StandardColumnsMixin, Base):
     last_error_code: Mapped[str | None] = mapped_column(sa.String(64))
     last_error_message: Mapped[str | None] = mapped_column(sa.Text())
     sent_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    #: cutover 用显式事实标记“已由新 outbox/runtime 事实接管”，读模型不再靠存在性推断。
+    superseded_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
 
 class TaskDeliveryAttempt(StandardColumnsMixin, Base):

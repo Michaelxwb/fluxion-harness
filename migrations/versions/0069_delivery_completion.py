@@ -5,9 +5,10 @@
 only accepts an unambiguous original PUSH route and leaves ambiguous/no-route executions NULL;
 the new app treats NULL as NONE and never guesses a recipient.
 
-The downgrade narrows only the newly added column/index/constraints. It intentionally keeps
-the widened status/kind CHECKs: rolling them back could delete or relabel already-persisted
-facts (same rule as migration 0065).
+`task.task_delivery.superseded_at` makes cutover handover explicit so read models never infer
+it from another target row. The downgrade narrows only the newly added column/index/constraints;
+it intentionally keeps the widened status/kind CHECKs: rolling them back could delete or relabel
+already-persisted facts (same rule as migration 0065).
 """
 
 from __future__ import annotations
@@ -89,6 +90,12 @@ def upgrade() -> None:
         postgresql_where=sa.text("status IN ('PREPARING','PENDING')"),
     )
 
+    op.add_column(
+        "task_delivery",
+        sa.Column("superseded_at", sa.DateTime(timezone=True), nullable=True),
+        schema=TASK,
+    )
+
     op.drop_constraint("status", "message_delivery", schema=RUNTIME, type_="check")
     op.create_check_constraint(
         "status",
@@ -116,6 +123,7 @@ def downgrade() -> None:
         schema=TASK,
         postgresql_where=sa.text("status = 'PENDING'"),
     )
+    op.drop_column("task_delivery", "superseded_at", schema=TASK)
     op.drop_constraint("prepare_attempts", OUTBOX, schema=TASK, type_="check")
     op.drop_constraint("kind", OUTBOX, schema=TASK, type_="check")
     op.drop_column(OUTBOX, "prepare_attempts", schema=TASK)

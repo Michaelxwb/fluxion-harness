@@ -369,39 +369,18 @@ class ConnectorRuntime:
                 item for item in self._desired_items
                 if (self._tenant_id, item.bot_id) in self._owned
             )
+            keys = tuple((self._tenant_id, item.bot_id) for item in items)
             try:
-                # 先建连并等认证完成，再恢复未完成批次：恢复会立即发布事件并触发
-                # Gateway 回执，连接还在 CONNECTING 时回复会被 Connector 判失败丢掉。
+                # 恢复先于建连：旧连接已随失权断开，此时不会有新入站；
+                # 恢复发布后的回执由 outbound 在连接未就绪时保持 RETRY。
+                await self._recover_batches(keys)
                 await self._adapter.apply_snapshot(items)
-                if await self._wait_connections_ready(items):
-                    await self._recover_batches()
             except Exception as exc:  # noqa: BLE001 - 连接失败由适配器退避，下一拍重试
                 logger.warning(
                     "connector_apply_snapshot_failed error=%s: %s",
                     type(exc).__name__,
                     exc,
                 )
-
-    async def _wait_connections_ready(
-        self, items: Sequence[BotSnapshotItem], timeout_sec: float = 5.0
-    ) -> bool:
-        bot_ids = {item.bot_id for item in items if item.enabled}
-        if not bot_ids:
-            return True
-        deadline = time.monotonic() + timeout_sec
-        while not self._stopped.is_set():
-            states = self._adapter.connection_states
-            if all(_connection_connected(states.get(bot_id)) for bot_id in bot_ids):
-                return True
-            if time.monotonic() >= deadline:
-                logger.warning(
-                    "connector_connections_not_ready bots=%s states=%s",
-                    sorted(bot_ids),
-                    {bot: getattr(states.get(bot), "value", states.get(bot)) for bot in bot_ids},
-                )
-                return False
-            await asyncio.sleep(0.02)
-        return False
 
     # ---- inbound --------------------------------------------------------------
     async def _inbound_loop(self) -> None:
@@ -526,17 +505,22 @@ class ConnectorRuntime:
             await self._batch_coordinator.suspend_bot(tenant_id, bot_id)
         self._recovered.pop((tenant_id, bot_id), None)
 
-    async def _recover_batches(self) -> None:
+    async def _recover_batches(
+        self, keys: Sequence[tuple[str, str]] | None = None
+    ) -> None:
         if self._batch_coordinator is None:
             return
-        for key, owned in tuple(self._owned.items()):
-            if self._recovered.get(key) != owned.lease.epoch:
-                await self._batch_coordinator.recover(*key)
-                current = self._owned.get(key)
-                if current is not None and current.lease.epoch == owned.lease.epoch:
-                    self._recovered[key] = owned.lease.epoch
-                else:
-                    await self._batch_coordinator.suspend_bot(*key)
+        candidates = tuple(self._owned) if keys is None else tuple(keys)
+        for key in candidates:
+            owned = self._owned.get(key)
+            if owned is None or self._recovered.get(key) == owned.lease.epoch:
+                continue
+            await self._batch_coordinator.recover(*key)
+            current = self._owned.get(key)
+            if current is not None and current.lease.epoch == owned.lease.epoch:
+                self._recovered[key] = owned.lease.epoch
+            else:
+                await self._batch_coordinator.suspend_bot(*key)
 
     def _batch_frame(self, message: WeComInboundMessage) -> BatchFrame:
         return BatchFrame(
@@ -696,10 +680,6 @@ class ConnectorRuntime:
     async def _sleep(self, seconds: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
-
-
-def _connection_connected(state: object) -> bool:
-    return getattr(state, "value", state) == "CONNECTED"
 
 
 def _media_envelope(channel: str, message: WeComInboundMessage) -> ChannelEnvelope:

@@ -195,6 +195,11 @@ async def test_backfill_freezes_only_unambiguous_push_route(
             " AND column_name='immediate_route_id'"
         ) == 0
         assert await conn.fetchval(
+            "SELECT count(*) FROM information_schema.columns"
+            " WHERE table_schema='task' AND table_name='task_delivery'"
+            " AND column_name='superseded_at'"
+        ) == 0
+        assert await conn.fetchval(
             "SELECT count(*) FROM task.message_outbox WHERE status = 'PREPARING'"
         ) == 1, "downgrade must not delete already persisted preparation facts"
     finally:
@@ -205,6 +210,7 @@ def test_new_outbox_states_and_index_are_in_the_migration() -> None:
     source = (ROOT / "migrations/versions/0069_delivery_completion.py").read_text(encoding="utf-8")
     assert "PREPARING" in source and "CANCELLED" in source and "UNKNOWN" in source
     assert "immediate_route_id" in source and "prepare_attempts" in source
+    assert "superseded_at" in source
 
 
 @pytest.mark.asyncio
@@ -224,6 +230,7 @@ async def test_cutover_hands_over_only_definite_unsent_external_rows(
 
         first = await inventory(conn, [tenant], apply=True)
         assert first.legacy_migrated == 1 and first.ambiguous == []
+        assert first.backfilled_superseded == 0
         outbox = await conn.fetchrow(
             "SELECT status, message_key, payload_json FROM task.message_outbox"
             " WHERE tenant_id=$1 AND task_id=$2",
@@ -233,12 +240,14 @@ async def test_cutover_hands_over_only_definite_unsent_external_rows(
         assert outbox["status"] == "PREPARING"
         assert outbox["message_key"] == f"execution:{execution_id}:final"
         assert json.loads(outbox["payload_json"]) == {}
-        legacy = await conn.fetchval(
-            "SELECT status FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+        legacy = await conn.fetchrow(
+            "SELECT status, superseded_at FROM task.task_delivery"
+            " WHERE tenant_id=$1 AND execution_id=$2",
             tenant,
             execution_id,
         )
-        assert legacy == "CANCELLED"
+        assert legacy["status"] == "CANCELLED"
+        assert legacy["superseded_at"] is not None
 
         second = await inventory(conn, [tenant], apply=True)
         assert second.legacy_migrated == 0
@@ -252,15 +261,10 @@ async def test_cutover_hands_over_only_definite_unsent_external_rows(
         await conn.close()
 
 
-@pytest.mark.asyncio
-async def test_cutover_mixed_legacy_states_read_model(
+async def _prepare_mixed_legacy_matrix(
     datastore_at_revision, tmp_path: Path
-) -> None:
-    """单侧存量矩阵：旧 schema 样本经 0069 迁移/cutover 后，只移交明确未发的一条。"""
-    from muad_common.task_delivery import FINAL_MESSAGES_SQL, delivery_summary
+) -> tuple[dict, str, dict[str, object]]:
     from muad_contracts import DeliveryRouteInput, delivery_target_key
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import create_async_engine
 
     from scripts.delivery_cutover import inventory
 
@@ -314,9 +318,10 @@ async def test_cutover_mixed_legacy_states_read_model(
         )
         return delivery_target_key(route)
 
+    outbox_key = f"execution:{unknown_outbox}:final"
+    runtime_key = f"execution:{unknown_runtime}:final"
     conn = await asyncpg.connect(dsn)
     try:
-        outbox_key = f"execution:{unknown_outbox}:final"
         await conn.execute(
             "INSERT INTO task.message_outbox"
             " (id, tenant_id, task_id, message_key, kind, target_key, status, attempts)"
@@ -327,7 +332,6 @@ async def test_cutover_mixed_legacy_states_read_model(
             outbox_key,
             target("outbox"),
         )
-        runtime_key = f"execution:{unknown_runtime}:final"
         await conn.execute(
             "INSERT INTO runtime.message_delivery"
             " (id, tenant_id, owner_type, owner_id, message_key, kind, target_key, status)"
@@ -338,13 +342,54 @@ async def test_cutover_mixed_legacy_states_read_model(
             runtime_key,
             target("runtime"),
         )
-
         first = await inventory(conn, [tenant], apply=True)
-        assert first.legacy_pending == 3
-        assert first.legacy_migrated == 1
-        assert first.already_handed_over == 2
-        assert first.ambiguous == []
+    finally:
+        await conn.close()
 
+    data: dict[str, object] = {
+        "delivered": delivered,
+        "failed": failed,
+        "pending": pending,
+        "unknown_outbox": unknown_outbox,
+        "unknown_runtime": unknown_runtime,
+        "silent": silent,
+        "delivered_route": delivered_route,
+        "failed_route": failed_route,
+        "pending_route": pending_route,
+        "unknown_outbox_route": unknown_outbox_route,
+        "unknown_runtime_route": unknown_runtime_route,
+        "outbox_key": outbox_key,
+        "runtime_key": runtime_key,
+        "first": first,
+    }
+    return info, tenant, data
+
+
+@pytest.mark.asyncio
+async def test_cutover_mixed_legacy_states_handoff(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    """单侧存量矩阵：旧 schema 经 0069/cutover 只移交明确未发的一条并写显式接管标记。"""
+    from scripts.delivery_cutover import inventory
+
+    info, tenant, data = await _prepare_mixed_legacy_matrix(datastore_at_revision, tmp_path)
+    delivered = data["delivered"]
+    failed = data["failed"]
+    pending = data["pending"]
+    unknown_outbox = data["unknown_outbox"]
+    unknown_runtime = data["unknown_runtime"]
+    silent = data["silent"]
+    outbox_key = data["outbox_key"]
+    runtime_key = data["runtime_key"]
+    first = data["first"]
+    assert first.legacy_pending == 3
+    assert first.legacy_migrated == 1
+    assert first.already_handed_over == 2
+    assert first.ambiguous == []
+
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    conn = await asyncpg.connect(dsn)
+    try:
         statuses = {
             row["execution_id"]: row["status"]
             for row in await conn.fetch(
@@ -359,6 +404,18 @@ async def test_cutover_mixed_legacy_states_read_model(
             unknown_outbox: "CANCELLED",
             unknown_runtime: "CANCELLED",
         }
+        superseded = {
+            row["execution_id"]: row["superseded_at"]
+            for row in await conn.fetch(
+                "SELECT execution_id, superseded_at FROM task.task_delivery"
+                " WHERE tenant_id=$1",
+                tenant,
+            )
+        }
+        assert superseded[delivered] is None and superseded[failed] is None
+        assert superseded[pending] is not None
+        assert superseded[unknown_outbox] is not None
+        assert superseded[unknown_runtime] is not None
         outbox_rows = await conn.fetch(
             "SELECT task_id, status, message_key FROM task.message_outbox WHERE tenant_id=$1",
             tenant,
@@ -383,11 +440,11 @@ async def test_cutover_mixed_legacy_states_read_model(
             )
         }
         assert routes == {
-            delivered: delivered_route,
-            failed: failed_route,
-            pending: pending_route,
-            unknown_outbox: unknown_outbox_route,
-            unknown_runtime: unknown_runtime_route,
+            delivered: data["delivered_route"],
+            failed: data["failed_route"],
+            pending: data["pending_route"],
+            unknown_outbox: data["unknown_outbox_route"],
+            unknown_runtime: data["unknown_runtime_route"],
             silent: None,
         }
 
@@ -407,9 +464,26 @@ async def test_cutover_mixed_legacy_states_read_model(
     finally:
         await conn.close()
 
+
+@pytest.mark.asyncio
+async def test_cutover_mixed_legacy_states_read_model(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from muad_common.task_delivery import FINAL_MESSAGES_SQL, delivery_summary
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    info, tenant, data = await _prepare_mixed_legacy_matrix(datastore_at_revision, tmp_path)
+    ids = [
+        data["delivered"],
+        data["failed"],
+        data["pending"],
+        data["unknown_outbox"],
+        data["unknown_runtime"],
+        data["silent"],
+    ]
     engine = create_async_engine(info["database_url"])
     try:
-        ids = [delivered, failed, pending, unknown_outbox, unknown_runtime, silent]
         async with engine.connect() as sa_conn:
             result = await sa_conn.execute(
                 text(FINAL_MESSAGES_SQL), {"tenant_id": tenant, "execution_ids": ids}
@@ -428,13 +502,171 @@ async def test_cutover_mixed_legacy_states_read_model(
             for execution_id in ids
         }
         assert summaries == {
-            delivered: "DELIVERED",
-            failed: "FAILED",
-            pending: "PENDING",
-            unknown_outbox: "UNKNOWN",
-            unknown_runtime: "UNKNOWN",
-            silent: "NOT_PUSHED",
+            data["delivered"]: "DELIVERED",
+            data["failed"]: "FAILED",
+            data["pending"]: "PENDING",
+            data["unknown_outbox"]: "UNKNOWN",
+            data["unknown_runtime"]: "UNKNOWN",
+            data["silent"]: "NOT_PUSHED",
         }
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cutover_marks_only_same_target_cancelled_successor(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    """旧取消行只在同 target 有后继事实时标 superseded；真实取消及跨 target 行保持可见。"""
+    from muad_common.task_delivery import FINAL_MESSAGES_SQL, delivery_summary
+    from muad_contracts import DeliveryRouteInput, delivery_target_key
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-cancelled-target"
+    conn = await asyncpg.connect(dsn)
+    try:
+        execution_id = await _execution(conn, tenant)
+        matched = await _route(conn, tenant, "matched")
+        cancelled = await _route(conn, tenant, "cancelled-only")
+        mismatched = await _route(conn, tenant, "mismatched")
+        successor_other = await _route(conn, tenant, "successor-other")
+        for route_id in (matched, cancelled, mismatched):
+            await _delivery(conn, tenant, execution_id, route_id, status="CANCELLED")
+        await conn.execute(
+            "UPDATE task.delivery_route SET status='INACTIVE' WHERE id=$1", matched
+        )
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    def target(suffix: str) -> str:
+        route = DeliveryRouteInput.model_validate(
+            {"channel": "WECOM", "bot_id": f"bot-{suffix}", "external_user_id": f"ext-{suffix}"}
+        )
+        return delivery_target_key(route)
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        key = f"execution:{execution_id}:final"
+        for suffix in ("matched", "successor-other"):
+            await conn.execute(
+                "INSERT INTO task.message_outbox"
+                " (id, tenant_id, task_id, message_key, kind, target_key, status, attempts)"
+                " VALUES ($1,$2,$3,$4,'TASK_RESULT',$5,'APPLIED',1)",
+                uuid.uuid4(),
+                tenant,
+                execution_id,
+                key,
+                target(suffix),
+            )
+        report = await inventory(conn, [tenant], apply=True)
+        assert report.legacy_pending == 0 and report.legacy_migrated == 0
+        assert report.backfilled_superseded == 1
+        rows = await conn.fetch(
+            "SELECT delivery_route_id, superseded_at FROM task.task_delivery"
+            " WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            execution_id,
+        )
+        superseded = {row["delivery_route_id"]: row["superseded_at"] is not None for row in rows}
+        assert superseded == {matched: True, cancelled: False, mismatched: False}
+        assert successor_other not in superseded
+    finally:
+        await conn.close()
+
+    engine = create_async_engine(info["database_url"])
+    try:
+        async with engine.connect() as sa_conn:
+            result = await sa_conn.execute(
+                text(FINAL_MESSAGES_SQL),
+                {"tenant_id": tenant, "execution_ids": [execution_id]},
+            )
+            grouped = [dict(row) for row in result.mappings()]
+        summary = delivery_summary(grouped, has_outputs=False)
+        assert summary.status == "MIXED"
+        assert sorted(item.status for item in summary.items) == [
+            "CANCELLED",
+            "CANCELLED",
+            "UNKNOWN",
+            "UNKNOWN",
+        ]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cutover_keeps_real_legacy_cancelled_on_another_route(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from muad_common.task_delivery import FINAL_MESSAGES_SQL, delivery_summary
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-multi-route"
+    conn = await asyncpg.connect(dsn)
+    try:
+        execution_id = await _execution(conn, tenant)
+        pending_route = await _route(conn, tenant, "multi-pending")
+        cancelled_route = await _route(conn, tenant, "multi-cancelled")
+        await _delivery(conn, tenant, execution_id, pending_route, status="PENDING")
+        await _delivery(conn, tenant, execution_id, cancelled_route, status="CANCELLED")
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        report = await inventory(conn, [tenant], apply=True)
+        assert report.legacy_migrated == 1
+        rows = await conn.fetch(
+            "SELECT status, superseded_at FROM task.task_delivery"
+            " WHERE tenant_id=$1 ORDER BY delivery_route_id",
+            tenant,
+        )
+        assert {
+            (row["status"], row["superseded_at"] is not None) for row in rows
+        } == {("CANCELLED", True), ("CANCELLED", False)}
+    finally:
+        await conn.close()
+
+    engine = create_async_engine(info["database_url"])
+    try:
+        async with engine.connect() as sa_conn:
+            result = await sa_conn.execute(
+                text(FINAL_MESSAGES_SQL),
+                {"tenant_id": tenant, "execution_ids": [execution_id]},
+            )
+            grouped = [dict(row) for row in result.mappings()]
+        summary = delivery_summary(grouped, has_outputs=False)
+        assert summary.status == "MIXED"
+        assert sorted(item.status for item in summary.items) == ["CANCELLED", "PENDING"]
     finally:
         await engine.dispose()
 
@@ -457,11 +689,13 @@ async def test_cutover_blocks_ambiguous_legacy_rows(datastore_at_revision) -> No
         report = await inventory(conn, [tenant], apply=True)
         assert report.legacy_migrated == 0
         assert report.ambiguous
-        legacy = await conn.fetchval(
-            "SELECT status FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+        legacy = await conn.fetchrow(
+            "SELECT status, superseded_at FROM task.task_delivery"
+            " WHERE tenant_id=$1 AND execution_id=$2",
             tenant,
             execution_id,
         )
-        assert legacy == "PENDING"
+        assert legacy["status"] == "PENDING"
+        assert legacy["superseded_at"] is None
     finally:
         await conn.close()

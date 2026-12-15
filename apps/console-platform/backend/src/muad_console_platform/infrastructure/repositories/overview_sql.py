@@ -1,6 +1,8 @@
 # ruff: noqa: E501
 """One read-only SQL snapshot: aggregate before joining to avoid multiplying facts."""
 
+from muad_common.task_delivery import target_facts_sql
+
 _EGRESS_REQUESTS = """
 egress_requests AS MATERIALIZED (
   SELECT CASE WHEN method IS NOT NULL AND left(operation, length(method) + 2) = method || ' /'
@@ -94,31 +96,7 @@ WITH all_runs AS MATERIALIZED (
     SELECT DISTINCT t.id, facts.message_key, facts.target_key
     FROM period_tasks t
     JOIN LATERAL (
-      SELECT o.message_key, o.target_key, COALESCE(m.status, o.status) AS status
-      FROM task.message_outbox o
-      LEFT JOIN runtime.message_delivery m
-        ON m.tenant_id = o.tenant_id AND m.message_key = o.message_key
-       AND m.target_key = o.target_key AND NOT m.is_deleted
-      WHERE o.tenant_id = t.tenant_id AND o.task_id = t.id AND NOT o.is_deleted
-      UNION ALL
-      SELECT m.message_key, m.target_key, m.status
-      FROM runtime.message_delivery m
-      WHERE m.tenant_id = t.tenant_id AND m.owner_type = 'TASK'
-        AND m.owner_id = t.id AND NOT m.is_deleted
-        AND NOT EXISTS (
-          SELECT 1 FROM task.message_outbox o2
-          WHERE o2.tenant_id = m.tenant_id AND o2.task_id = m.owner_id
-            AND o2.message_key = m.message_key AND o2.target_key = m.target_key
-            AND NOT o2.is_deleted)
-      UNION ALL
-      SELECT d.delivery_key, d.id::text, d.status
-      FROM task.task_delivery d
-      WHERE d.tenant_id = t.tenant_id AND d.execution_id = t.id
-        AND NOT d.is_deleted
-        AND NOT EXISTS (
-          SELECT 1 FROM task.message_outbox o3
-          WHERE o3.tenant_id = d.tenant_id AND o3.task_id = d.execution_id
-            AND o3.message_key = d.delivery_key AND NOT o3.is_deleted)
+      {target_facts_sql(tenant_expr="t.tenant_id", execution_expr="t.id")}
     ) facts ON TRUE
     WHERE CASE
       WHEN facts.status = 'SENT' THEN 'DELIVERED'

@@ -46,7 +46,7 @@ from muad_im_gateway.channels.base import (
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
 
-from ..outcomes import SendOutcomeUnknown, SendRejected
+from ..outcomes import ChannelNotReady, SendOutcomeUnknown, SendRejected
 from .media import (
     UPLOAD_CHUNK_CMD,
     UPLOAD_FINISH_CMD,
@@ -188,7 +188,7 @@ class _BotConnection:
 
     def require_client(self) -> WeComSdkPort:
         if self._client is None or self._state is not ConnectionState.CONNECTED:
-            raise ChannelAdapterUnavailable(
+            raise ChannelNotReady(
                 f"wecom bot connection unavailable bot_id={self.bot.bot_id} state={self._state}"
             )
         return self._client
@@ -902,7 +902,7 @@ class WeComAdapter:
                 type(exc).__name__,
                 exc,
             )
-            raise ChannelAdapterUnavailable("wecom send failed") from exc
+            raise _reply_send_error(exc) from exc
 
     async def send_active(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
         """主动投递：**不借任何入站回调**，直接发到会话（`aibot_send_msg`）。
@@ -945,8 +945,9 @@ class WeComAdapter:
         await connection.stop()
 
     def has_bot(self, bot_id: str) -> bool:
-        """本适配器是否持有该 bot 的已建连接对象（lease 过滤后的快照决定）。"""
-        return bot_id in self._connections
+        """本适配器当前是否可以向该 bot 发送：连接必须已认证为 CONNECTED。"""
+        connection = self._connections.get(bot_id)
+        return connection is not None and connection.state is ConnectionState.CONNECTED
 
     async def send_reply_text(
         self, route: DeliveryRouteInput, reply_ref: str, text: str
@@ -965,7 +966,7 @@ class WeComAdapter:
                 type(exc).__name__,
                 exc,
             )
-            raise ChannelAdapterUnavailable("wecom reply text failed") from exc
+            raise _reply_send_error(exc) from exc
 
     async def send_reply_stream(
         self,
@@ -1069,6 +1070,7 @@ class WeComAdapter:
             )
             raise ArtifactDeliveryError(ARTIFACT_TOO_SMALL) from exc
         except WeComMediaUploadTooLargeError:
+            # 产品产物上限不高于渠道上传上限，正常用户流不会走到链接降级；保留为渠道硬上限契约。
             if file_only:
                 notice = "单个附件过大，请重新分包。"
                 if reply_ref is not None:
