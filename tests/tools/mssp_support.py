@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -147,6 +148,9 @@ class FakeMssp:
 
 @contextmanager
 def running_mssp(*extra_args: str) -> Iterator[FakeMssp]:
+    # stderr 写入临时文件而不是 PIPE：请求日志较多时未排空的 PIPE 会被写满，
+    # 子进程阻塞在 pipe_write，调用方请求随之挂起超时。
+    log_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
     process = subprocess.Popen(
         [
             sys.executable,
@@ -160,15 +164,17 @@ def running_mssp(*extra_args: str) -> Iterator[FakeMssp]:
             *extra_args,
         ],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=log_file,
         text=True,
     )
     assert process.stdout is not None
     line = process.stdout.readline()
     if not line:
-        stderr = process.stderr.read() if process.stderr is not None else ""
         process.kill()
         process.wait(timeout=5)
+        log_file.seek(0)
+        stderr = log_file.read()
+        log_file.close()
         raise AssertionError(f"fake platform did not become ready: {stderr}")
     platform = FakeMssp(ready=json.loads(line), process=process)
     try:
@@ -180,7 +186,9 @@ def running_mssp(*extra_args: str) -> Iterator[FakeMssp]:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
-        platform.logs = process.stderr.read() if process.stderr is not None else ""
+        log_file.seek(0)
+        platform.logs = log_file.read()
+        log_file.close()
 
 
 def payload(response: httpx.Response) -> dict[str, Any]:
