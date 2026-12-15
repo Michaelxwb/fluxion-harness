@@ -772,6 +772,164 @@ async def test_cutover_keeps_real_legacy_cancelled_on_another_route(
 
 
 @pytest.mark.asyncio
+async def test_cutover_blocks_soft_deleted_outbox_identity_conflict(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from muad_contracts import DeliveryRouteInput, delivery_target_key
+
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-soft-deleted"
+    conn = await asyncpg.connect(dsn)
+    try:
+        execution_id = await _execution(conn, tenant)
+        route_id = await _route(conn, tenant, "soft-deleted")
+        await _delivery(conn, tenant, execution_id, route_id, status="PENDING")
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        target = delivery_target_key(
+            DeliveryRouteInput.model_validate(
+                {
+                    "channel": "WECOM",
+                    "bot_id": "bot-soft-deleted",
+                    "external_user_id": "ext-soft-deleted",
+                }
+            )
+        )
+        await conn.execute(
+            "INSERT INTO task.message_outbox"
+            " (id, tenant_id, task_id, message_key, kind, target_key, status,"
+            "  attempts, is_deleted)"
+            " VALUES ($1,$2,$3,$4,'TASK_RESULT',$5,'CANCELLED',0,true)",
+            uuid.uuid4(),
+            tenant,
+            execution_id,
+            f"execution:{execution_id}:final",
+            target,
+        )
+        dry = await inventory(conn, [tenant], apply=False)
+        assert dry.legacy_migrated == 0
+        assert any(item["reason"] == "deleted_outbox_conflict" for item in dry.ambiguous)
+
+        report = await inventory(conn, [tenant], apply=True)
+        assert report.legacy_migrated == 0
+        assert any(item["reason"] == "deleted_outbox_conflict" for item in report.ambiguous)
+        legacy = await conn.fetchrow(
+            "SELECT status, superseded_at FROM task.task_delivery"
+            " WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            execution_id,
+        )
+        assert legacy["status"] == "PENDING"
+        assert legacy["superseded_at"] is None
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.message_outbox"
+            " WHERE tenant_id=$1 AND task_id=$2 AND NOT is_deleted",
+            tenant,
+            execution_id,
+        ) == 0
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.message_outbox WHERE tenant_id=$1 AND task_id=$2",
+            tenant,
+            execution_id,
+        ) == 1
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_cutover_batches_pending_handover_transactions_and_statements(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-batch-pending"
+    conn = await asyncpg.connect(dsn)
+    try:
+        for index in range(6):
+            execution_id = await _execution(conn, tenant)
+            route_id = await _route(conn, tenant, f"pending-batch-{index}")
+            await _delivery(conn, tenant, execution_id, route_id, status="PENDING")
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    class CountingConnection:
+        def __init__(self, inner: asyncpg.Connection) -> None:
+            self._inner = inner
+            self.fetch_count = 0
+            self.fetchval_count = 0
+            self.execute_count = 0
+            self.transaction_count = 0
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def transaction(self, *args, **kwargs):
+            self.transaction_count += 1
+            return self._inner.transaction(*args, **kwargs)
+
+        async def fetch(self, *args, **kwargs):
+            self.fetch_count += 1
+            return await self._inner.fetch(*args, **kwargs)
+
+        async def fetchval(self, *args, **kwargs):
+            self.fetchval_count += 1
+            return await self._inner.fetchval(*args, **kwargs)
+
+        async def execute(self, *args, **kwargs):
+            self.execute_count += 1
+            return await self._inner.execute(*args, **kwargs)
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        counter = CountingConnection(conn)
+        report = await inventory(counter, [tenant], apply=True)  # type: ignore[arg-type]
+        assert report.legacy_migrated == 6
+        assert report.ambiguous == []
+        assert counter.transaction_count <= 2
+        assert counter.fetch_count + counter.execute_count <= 12
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.message_outbox"
+            " WHERE tenant_id=$1 AND NOT is_deleted AND status='PREPARING'",
+            tenant,
+        ) == 6
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.task_delivery"
+            " WHERE tenant_id=$1 AND status='CANCELLED' AND superseded_at IS NOT NULL",
+            tenant,
+        ) == 6
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_cutover_blocks_ambiguous_legacy_rows_before_any_write(
     datastore_at_revision,
 ) -> None:
