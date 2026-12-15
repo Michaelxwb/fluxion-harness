@@ -147,3 +147,50 @@ def test_not_sent_with_evidence_is_unknown() -> None:
 def test_malformed_parts_are_rejected() -> None:
     with pytest.raises(ReceiptError):
         judge_response(response(parts=[part("TEXT", 2, "DELIVERED")]))
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_attachments", "expected"),
+    [
+        (
+            response(outcome="DEGRADED", error_code="REPLY_REF_EXPIRED"),
+            1,
+            "UNKNOWN",
+        ),
+        (
+            response(
+                outcome="DEGRADED",
+                error_code="ARTIFACT_DEGRADED",
+                fallback_url="https://example.invalid/file",
+            ),
+            1,
+            "DEGRADED",
+        ),
+        (
+            response(
+                outcome="DELIVERED",
+                parts=[part("TEXT", 0, "DELIVERED")],
+            ),
+            2,
+            "UNKNOWN",
+        ),
+        (
+            response(
+                outcome="DELIVERED",
+                parts=[part("TEXT", 0, "DELIVERED"), part("ATTACHMENT", 1, "DELIVERED")],
+            ),
+            1,
+            "DELIVERED",
+        ),
+        (
+            response(outcome="DEGRADED", error_code="REPLY_REF_EXPIRED"),
+            0,
+            "DEGRADED",
+        ),
+    ],
+)
+def test_attachment_requests_need_matching_part_evidence(
+    payload: DeliveryResponse, expected_attachments: int, expected: str
+) -> None:
+    judgement = judge_response(payload, expected_attachments=expected_attachments)
+    assert judgement.outcome == expected

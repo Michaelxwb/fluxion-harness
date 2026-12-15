@@ -6,8 +6,10 @@ Operational discipline (design §4):
   and still have their original active external route;
 - a handoff writes `task.message_outbox` as `PREPARING` with the frozen route and cancels the
   legacy `task.task_delivery` row, so the old loop cannot send it twice;
-- any ambiguity (missing/invalid/non-outbound route, non-terminal execution) blocks `--apply`;
+- any ambiguity (missing/invalid/non-outbound route, non-terminal execution) blocks `--apply`
+  before any write; read-only inventory reports the same backfill candidate count as apply;
 - rerunning is idempotent: existing outbox/runtime facts cancel the legacy row without a new one;
+- cutover target facts are matched in bounded batches; database round trips grow with batches;
 - legacy `runtime.channel_notification` PENDING/DELIVERING rows are reported, never migrated
   blindly (the Runtime owns their verification).
 """
@@ -18,7 +20,7 @@ import argparse
 import asyncio
 import json
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +29,7 @@ from muad_contracts import DeliveryRouteInput, delivery_target_key
 from muad_contracts.enums import OUTBOUND_CHANNELS
 
 TERMINAL_TASK_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
+CUTOVER_BATCH_SIZE = 500
 
 
 @dataclass(slots=True)
@@ -35,6 +38,7 @@ class Inventory:
     legacy_pending: int = 0
     legacy_migrated: int = 0
     already_handed_over: int = 0
+    superseded_candidates: int = 0
     backfilled_superseded: int = 0
     ambiguous: list[dict[str, Any]] = field(default_factory=list)
     notifications: dict[str, int] = field(default_factory=dict)
@@ -47,6 +51,7 @@ class Inventory:
             "legacy_pending": self.legacy_pending,
             "legacy_migrated": self.legacy_migrated,
             "already_handed_over": self.already_handed_over,
+            "superseded_candidates": self.superseded_candidates,
             "backfilled_superseded": self.backfilled_superseded,
             "ambiguous": self.ambiguous,
             "notifications": self.notifications,
@@ -96,6 +101,60 @@ async def _facts(conn: asyncpg.Connection, table: str, column: str, tenants: lis
     return {str(row["status"]): int(row["total"]) for row in rows}
 
 
+_FACT_MATCH_SQL = """
+WITH keys AS (
+    SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::text[])
+      AS k(tenant_id, execution_id, message_key, target_key)
+), matches AS (
+    SELECT o.tenant_id, o.task_id AS execution_id, o.message_key, o.target_key
+    FROM task.message_outbox o
+    JOIN keys k ON o.tenant_id = k.tenant_id AND o.task_id = k.execution_id
+      AND o.message_key = k.message_key AND o.target_key = k.target_key
+    WHERE o.tenant_id = ANY($1::text[]) AND NOT o.is_deleted
+    UNION ALL
+    SELECT m.tenant_id, m.owner_id AS execution_id, m.message_key, m.target_key
+    FROM runtime.message_delivery m
+    JOIN keys k ON m.tenant_id = k.tenant_id AND m.owner_type = 'TASK'
+      AND m.owner_id = k.execution_id AND m.message_key = k.message_key
+      AND m.target_key = k.target_key
+    WHERE m.tenant_id = ANY($1::text[]) AND NOT m.is_deleted
+)
+SELECT DISTINCT tenant_id, execution_id, message_key, target_key FROM matches
+"""
+
+_FactKey = tuple[str, uuid.UUID, str, str]
+
+
+def _chunks(items: Sequence[_FactKey], size: int) -> Iterator[Sequence[_FactKey]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+async def _fetch_handed_over(
+    conn: asyncpg.Connection, keys: Sequence[_FactKey]
+) -> set[_FactKey]:
+    found: set[_FactKey] = set()
+    unique_keys = list(dict.fromkeys(keys))
+    for chunk in _chunks(unique_keys, CUTOVER_BATCH_SIZE):
+        rows = await conn.fetch(
+            _FACT_MATCH_SQL,
+            [key[0] for key in chunk],
+            [key[1] for key in chunk],
+            [key[2] for key in chunk],
+            [key[3] for key in chunk],
+        )
+        for row in rows:
+            found.add(
+                (
+                    str(row["tenant_id"]),
+                    row["execution_id"],
+                    str(row["message_key"]),
+                    str(row["target_key"]),
+                )
+            )
+    return found
+
+
 async def inventory(
     conn: asyncpg.Connection,
     tenants: Iterable[str],
@@ -109,9 +168,13 @@ async def inventory(
     )
     result.outbox = await _facts(conn, "task.message_outbox", "status", selected)
     result.runtime = await _facts(conn, "runtime.message_delivery", "status", selected)
-    rows = await conn.fetch(_LEGACY_ROWS, selected)
-    result.legacy_pending = len(rows)
-    for row in rows:
+    pending_rows = await conn.fetch(_LEGACY_ROWS, selected)
+    cancelled_rows = await conn.fetch(_SUPERSEDED_CANDIDATES, selected)
+    result.legacy_pending = len(pending_rows)
+
+    pending_valid: list[tuple[Mapping[str, Any], DeliveryRouteInput, str]] = []
+    fact_keys: list[_FactKey] = []
+    for row in pending_rows:
         route = _route(row["route_json"])
         if route is None or str(row["execution_status"]) not in TERMINAL_TASK_STATUSES:
             result.ambiguous.append(
@@ -124,66 +187,73 @@ async def inventory(
             )
             continue
         target = delivery_target_key(route)
-        handed_over = await _has_runtime_fact(
-            conn,
-            tenant_id=row["tenant_id"],
-            execution_id=row["execution_id"],
-            message_key=row["delivery_key"],
-            target_key=target,
-        ) or await _has_outbox(
-            conn,
-            tenant_id=row["tenant_id"],
-            execution_id=row["execution_id"],
-            message_key=row["delivery_key"],
-            target_key=target,
+        pending_valid.append((row, route, target))
+        fact_keys.append(
+            (str(row["tenant_id"]), row["execution_id"], str(row["delivery_key"]), target)
         )
-        if handed_over:
-            result.already_handed_over += 1
-            if apply:
-                await _cancel_legacy(conn, row["id"])
-            continue
-        if apply:
-            await _hand_over(conn, row, route, target)
-            result.legacy_migrated += 1
-    if apply:
-        result.backfilled_superseded = await _backfill_superseded(conn, selected)
-    result.ambiguous = _dedupe(result.ambiguous)
-    return result
 
-
-async def _backfill_superseded(
-    conn: asyncpg.Connection, tenants: list[str]
-) -> int:
-    """为旧 cutover 已取消、但现在已有同 target 后继事实的行补显式标记。"""
-    count = 0
-    for row in await conn.fetch(_SUPERSEDED_CANDIDATES, tenants):
+    backfill_candidates: list[tuple[uuid.UUID, _FactKey]] = []
+    for row in cancelled_rows:
         route = _route(row["route_json"])
         if route is None or str(row["execution_status"]) not in TERMINAL_TASK_STATUSES:
             continue
         target = delivery_target_key(route)
-        if not (
-            await _has_runtime_fact(
-                conn,
-                tenant_id=row["tenant_id"],
-                execution_id=row["execution_id"],
-                message_key=row["delivery_key"],
-                target_key=target,
-            )
-            or await _has_outbox(
-                conn,
-                tenant_id=row["tenant_id"],
-                execution_id=row["execution_id"],
-                message_key=row["delivery_key"],
-                target_key=target,
-            )
-        ):
-            continue
-        await conn.execute(
-            "UPDATE task.task_delivery SET superseded_at=now(), update_time=now() "
-            "WHERE id=$1 AND status='CANCELLED' AND superseded_at IS NULL",
-            row["id"],
+        key: _FactKey = (
+            str(row["tenant_id"]),
+            row["execution_id"],
+            str(row["delivery_key"]),
+            target,
         )
-        count += 1
+        backfill_candidates.append((row["id"], key))
+        fact_keys.append(key)
+
+    handed_over_keys = await _fetch_handed_over(conn, fact_keys)
+    pending_actions: list[tuple[Mapping[str, Any], DeliveryRouteInput, str, bool]] = []
+    for row, route, target in pending_valid:
+        pending_key: _FactKey = (
+            str(row["tenant_id"]),
+            row["execution_id"],
+            str(row["delivery_key"]),
+            target,
+        )
+        handed_over = pending_key in handed_over_keys
+        if handed_over:
+            result.already_handed_over += 1
+        pending_actions.append((row, route, target, handed_over))
+
+    backfill_ids = [
+        delivery_id
+        for delivery_id, key in backfill_candidates
+        if key in handed_over_keys
+    ]
+    result.superseded_candidates = len(backfill_ids)
+    result.ambiguous = _dedupe(result.ambiguous)
+    if not apply or result.ambiguous:
+        return result
+
+    for row, route, target, handed_over in pending_actions:
+        if handed_over:
+            await _cancel_legacy(conn, row["id"])
+        else:
+            await _hand_over(conn, row, route, target)
+            result.legacy_migrated += 1
+    result.backfilled_superseded = await _apply_superseded_backfill(conn, backfill_ids)
+    return result
+
+
+async def _apply_superseded_backfill(
+    conn: asyncpg.Connection, delivery_ids: Sequence[uuid.UUID]
+) -> int:
+    count = 0
+    for start in range(0, len(delivery_ids), CUTOVER_BATCH_SIZE):
+        chunk = delivery_ids[start : start + CUTOVER_BATCH_SIZE]
+        rows = await conn.fetch(
+            "UPDATE task.task_delivery SET superseded_at=now(), update_time=now() "
+            "WHERE id=ANY($1::uuid[]) AND status='CANCELLED' AND superseded_at IS NULL "
+            "RETURNING id",
+            chunk,
+        )
+        count += len(rows)
     return count
 
 
@@ -200,45 +270,6 @@ def _route(raw: object) -> DeliveryRouteInput | None:
     except ValueError:
         return None
     return route if route.channel in OUTBOUND_CHANNELS else None
-
-
-async def _has_runtime_fact(
-    conn: asyncpg.Connection,
-    *,
-    tenant_id: str,
-    execution_id: uuid.UUID,
-    message_key: str,
-    target_key: str,
-) -> bool:
-    found = await conn.fetchval(
-        "SELECT 1 FROM runtime.message_delivery WHERE tenant_id=$1 "
-        "AND owner_type='TASK' AND owner_id=$2 AND message_key=$3 AND target_key=$4 "
-        "AND NOT is_deleted LIMIT 1",
-        tenant_id,
-        execution_id,
-        message_key,
-        target_key,
-    )
-    return found is not None
-
-
-async def _has_outbox(
-    conn: asyncpg.Connection,
-    *,
-    tenant_id: str,
-    execution_id: uuid.UUID,
-    message_key: str,
-    target_key: str,
-) -> bool:
-    found = await conn.fetchval(
-        "SELECT 1 FROM task.message_outbox WHERE tenant_id=$1 AND task_id=$2 "
-        "AND message_key=$3 AND target_key=$4 AND NOT is_deleted LIMIT 1",
-        tenant_id,
-        execution_id,
-        message_key,
-        target_key,
-    )
-    return found is not None
 
 
 async def _hand_over(

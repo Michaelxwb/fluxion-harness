@@ -90,11 +90,15 @@ def aggregate_parts(parts: Sequence[DeliveryPart]) -> DeliveryPartStatus | None:
     return "UNKNOWN"
 
 
-def judge_response(response: DeliveryResponse) -> DeliveryJudgement:
+def judge_response(
+    response: DeliveryResponse, *, expected_attachments: int = 0
+) -> DeliveryJudgement:
     """Interpret the strict HTTP envelope plus optional part evidence.
 
     Contradictory envelopes and partial evidence are UNKNOWN, never a reason to replay
     the whole message. A definite failure with no unknown part stays FAILED.
+    `expected_attachments` comes from the frozen request so attachment receipts cannot pass
+    on an empty/partial evidence list.
     """
     parts = validate_parts(response.parts)
     outcome = response.outcome
@@ -104,12 +108,18 @@ def judge_response(response: DeliveryResponse) -> DeliveryJudgement:
         return DeliveryJudgement("UNKNOWN", parts, reason)
     if response.delivered and not response.accepted:
         return DeliveryJudgement("UNKNOWN", parts, reason)
+    if expected_attachments > 0 and parts:
+        attachment_parts = sum(1 for part in parts if part.kind == "ATTACHMENT")
+        if attachment_parts != expected_attachments:
+            return DeliveryJudgement("UNKNOWN", parts, reason)
     if outcome in _SUCCESS_OUTCOMES:
         if not (response.accepted and response.delivered):
             return DeliveryJudgement("UNKNOWN", parts, reason)
         if outcome == "DEGRADED":
-            # 文本因原回复流过期而降级为主动发送时没有取件链接；只有附件降级才必须
-            # 用 fallback_url 证明用户仍能取到产物。
+            # 文本因原回复流过期而降级为主动发送时没有取件链接；附件降级必须有分项证据
+            # 或取件链接，空 parts 不能证明附件已交付。
+            if expected_attachments > 0 and not parts and not response.fallback_url:
+                return DeliveryJudgement("UNKNOWN", parts, reason)
             attachment_degraded = any(
                 part.kind == "ATTACHMENT" and part.status == "DEGRADED"
                 for part in parts

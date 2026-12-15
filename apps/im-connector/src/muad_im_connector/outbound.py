@@ -61,6 +61,7 @@ from .reply_store import ReplyHandoff, ReplyStore
 logger = get_logger(__name__)
 
 RESULT_TTL_SEC = 600
+OUTBOUND_RETRY_BACKOFF_SEC = 1.0
 HANDOFF_LEAD_SEC = 5
 HANDOFF_POLL_SEC = 0.5
 HANDOFF_STATE_TIMEOUT_SEC = 1.0
@@ -245,6 +246,23 @@ class CommandExecutor:
         self._clock = clock
         self._last_frame_at: dict[tuple[str, str, str], float] = {}
 
+    @staticmethod
+    def _pacing_key(command: DeliveryCommand) -> tuple[str, str, str]:
+        return (
+            command.tenant_id,
+            command.bot_id,
+            command.message_id or command.stream_id or "",
+        )
+
+    def _restore_pacing(
+        self, command: DeliveryCommand, previous: float | None
+    ) -> None:
+        key = self._pacing_key(command)
+        if previous is None:
+            self._last_frame_at.pop(key, None)
+        else:
+            self._last_frame_at[key] = previous
+
     def _paced(self, command: DeliveryCommand, *, force: bool = False) -> bool:
         """本帧是否可以立刻发送；`False` = 离上一帧太近，合并进下一帧（内容不丢）。
 
@@ -253,11 +271,7 @@ class CommandExecutor:
         """
         if self._frame_min_interval_sec <= 0:
             return True
-        key = (
-            command.tenant_id,
-            command.bot_id,
-            command.message_id or command.stream_id or "",
-        )
+        key = self._pacing_key(command)
         now = self._clock()
         last = self._last_frame_at.get(key)
         if (
@@ -272,6 +286,35 @@ class CommandExecutor:
             for stale in [item for item, at in self._last_frame_at.items() if at < horizon]:
                 del self._last_frame_at[stale]
         return True
+
+    def _clear_stream(self, command: DeliveryCommand) -> None:
+        key = self._buffer_key(command)
+        self._buffers.pop(key, None)
+        self._statuses.pop(key, None)
+
+    def _known_failure(
+        self, command: DeliveryCommand, exc: Exception, lease: BotLease
+    ) -> CommandResult | None:
+        if isinstance(exc, ArtifactDeliveryError):
+            return self._result(command, CommandStatus.FAILED, code=exc.code, epoch=lease.epoch)
+        if isinstance(exc, SendRejected):
+            return self._result(command, CommandStatus.FAILED, code=exc.code, epoch=lease.epoch)
+        if isinstance(exc, SendOutcomeUnknown):
+            return self._result(
+                command,
+                CommandStatus.UNKNOWN,
+                code=RESULT_CODE_OUTCOME_UNKNOWN,
+                epoch=lease.epoch,
+            )
+        if isinstance(exc, (ChannelNotReady, ChannelBotNotFound)):
+            return self._result(
+                command,
+                CommandStatus.RETRY,
+                code=RESULT_CODE_CHANNEL_UNAVAILABLE,
+                detail=type(exc).__name__,
+                epoch=lease.epoch,
+            )
+        return None
 
     @property
     def handoff_enabled(self) -> bool:
@@ -364,30 +407,11 @@ class CommandExecutor:
                 return await self._terminal(command, route, reply_ref, reply_problem, lease)
             if command.kind is DeliveryKind.ARTIFACT:
                 return await self._artifact(command, route, reply_ref, reply_problem, lease)
-        except ArtifactDeliveryError as exc:
-            return self._result(
-                command, CommandStatus.FAILED, code=exc.code, epoch=lease.epoch
-            )
-        except SendRejected as exc:
-            return self._result(
-                command, CommandStatus.FAILED, code=exc.code, epoch=lease.epoch
-            )
-        except SendOutcomeUnknown:
-            return self._result(
-                command,
-                CommandStatus.UNKNOWN,
-                code=RESULT_CODE_OUTCOME_UNKNOWN,
-                epoch=lease.epoch,
-            )
-        except (ChannelNotReady, ChannelBotNotFound) as exc:
-            # 发送前连接尚未就绪：保留命令，不能写终态或推进 cursor。
-            return self._result(
-                command,
-                CommandStatus.RETRY,
-                code=RESULT_CODE_CHANNEL_UNAVAILABLE,
-                detail=type(exc).__name__,
-                epoch=lease.epoch,
-            )
+        except (ArtifactDeliveryError, SendRejected, SendOutcomeUnknown,
+                ChannelNotReady, ChannelBotNotFound) as exc:
+            failure = self._known_failure(command, exc, lease)
+            assert failure is not None
+            return failure
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 渠道任意异常都要变成诚实失败
@@ -682,7 +706,7 @@ class CommandExecutor:
             try:
                 await self._adapter.send_reply_text(route, reply_ref, command.text)
                 return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
-            except (ChannelNotReady, SendOutcomeUnknown):
+            except (ChannelNotReady, ChannelBotNotFound, SendOutcomeUnknown):
                 raise
             except Exception as exc:  # noqa: BLE001 - 会话回调失效时降级主动发送
                 logger.warning(
@@ -720,8 +744,10 @@ class CommandExecutor:
         key = self._buffer_key(command)
         # 正文累积：渠道流式帧的内容是**累积值**（客户端每帧整体重绘），与旧 ReplySession
         # 同口径；只发最后一段会把前文从客户端抹掉。
-        self._buffers.setdefault(key, []).append(command.text)
+        buffers = self._buffers.setdefault(key, [])
+        buffers.append(command.text)
         if reply_ref is not None:
+            previous_frame_at = self._last_frame_at.get(self._pacing_key(command))
             if not self._paced(command, force=bool(command.payload.get("priority"))):
                 return self._result(
                     command, CommandStatus.DELIVERED, detail="delta coalesced", epoch=lease.epoch
@@ -732,7 +758,7 @@ class CommandExecutor:
                     command, CommandStatus.ACCEPTED, code=RESULT_CODE_REPLY_EXPIRED,
                     detail="buffered for active send", epoch=lease.epoch,
                 )
-            body = self._stream_preview("".join(self._buffers[key]))
+            body = self._stream_preview("".join(buffers))
             status = self._statuses.get(key, "")
             try:
                 await self._adapter.send_reply_stream(
@@ -744,7 +770,11 @@ class CommandExecutor:
                 )
                 await self._acknowledge_stream_frame(command, started_ms, lease, body)
                 return self._result(command, CommandStatus.DELIVERED, epoch=lease.epoch)
-            except ChannelNotReady:
+            except (ChannelNotReady, ChannelBotNotFound):
+                buffers.pop()
+                if not buffers:
+                    self._buffers.pop(key, None)
+                self._restore_pacing(command, previous_frame_at)
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -780,8 +810,7 @@ class CommandExecutor:
             reply_ref, reply_problem = None, RESULT_CODE_REPLY_EXPIRED
 
         key = self._buffer_key(command)
-        self._statuses.pop(key, None)
-        buffered = "".join(self._buffers.pop(key, []))
+        buffered = "".join(self._buffers.get(key, ()))
         text = self._terminal_text(command, buffered)
         stream_id = command.stream_id or (
             message_stream_id(command.bot_id, command.message_id) if command.message_id else key
@@ -789,6 +818,7 @@ class CommandExecutor:
         if reply_ref is not None:
             result = await self._send_terminal_stream(command, route, reply_ref, stream_id, text, lease)
             if result is not None:
+                self._clear_stream(command)
                 return result
             reply_problem = RESULT_CODE_REPLY_FAILED
 
@@ -804,9 +834,17 @@ class CommandExecutor:
                     )
                 await self._adapter.send_active(route, DeliveryMessage(text=text))
         except SendOutcomeUnknown:
+            self._clear_stream(command)
             return self._unknown_terminal(command, lease)
+        except (ChannelNotReady, ChannelBotNotFound, asyncio.CancelledError):
+            raise
+        except Exception:
+            self._clear_stream(command)
+            raise
         if not await self._record_terminal(command):
+            self._clear_stream(command)
             return self._unknown_terminal(command, lease)
+        self._clear_stream(command)
         status = CommandStatus.DEGRADED if reply_problem else CommandStatus.DELIVERED
         return self._result(
             command, status, code=reply_problem, detail="active send (terminal)", epoch=lease.epoch,
@@ -846,7 +884,7 @@ class CommandExecutor:
             await self._adapter.send_reply_stream(route, reply_ref, stream_id, text, finish=True)
         except SendOutcomeUnknown:
             return self._unknown_terminal(command, lease)
-        except ChannelNotReady:
+        except (ChannelNotReady, ChannelBotNotFound):
             raise
         except Exception as exc:  # noqa: BLE001 - distinguish rejection from an uncertain send
             if self._stream_window_sec is not None and not isinstance(exc, SendRejected):
@@ -945,7 +983,40 @@ class CommandExecutor:
                     "attachments": (),
                 }
             )
-            result = await self._artifact(scoped, route, reply_ref, reply_problem, lease)
+            try:
+                result = await self._artifact(scoped, route, reply_ref, reply_problem, lease)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 分项边界内转换，不能丢已成功证据
+                mapped = self._known_failure(command, exc, lease)
+                if mapped is None:
+                    logger.warning(
+                        "connector_attachment_failed command_id=%s index=%s error=%s",
+                        command.command_id,
+                        index,
+                        type(exc).__name__,
+                    )
+                    mapped = self._result(
+                        command,
+                        CommandStatus.FAILED,
+                        code=RESULT_CODE_CHANNEL_UNAVAILABLE,
+                        detail=type(exc).__name__,
+                        epoch=lease.epoch,
+                    )
+                if mapped.status is CommandStatus.RETRY and any(
+                    part.status in {"DELIVERED", "DEGRADED"} for part in parts
+                ):
+                    # 已有分项成功送达：不能整条 RETRY 重发，按未尝试部分终结失败。
+                    return self._result(
+                        command,
+                        CommandStatus.FAILED,
+                        code=mapped.code,
+                        detail=mapped.detail,
+                        epoch=lease.epoch,
+                        fallback_url=fallback_url,
+                        parts=tuple(parts + _cancelled_attachments(command, index)),
+                    )
+                result = mapped
             part_status = _part_status(result.status)
             if part_status is not None:
                 parts.append(
@@ -1134,6 +1205,7 @@ class OutboundRunner:
         self._bots: tuple[tuple[str, str], ...] = ()
         self._cursors: dict[tuple[str, str], str] = {}
         self._attempts: dict[str, int] = {}
+        self._retry_after: dict[tuple[str, str], float] = {}
         self._stopped = asyncio.Event()
 
     def set_bots(self, bots: tuple[tuple[str, str], ...]) -> None:
@@ -1144,6 +1216,9 @@ class OutboundRunner:
         self._attempts = {
             key: value for key, value in self._attempts.items()
             if any(key.startswith(f"{tenant}:{bot}:") for tenant, bot in self._bots)
+        }
+        self._retry_after = {
+            key: deadline for key, deadline in self._retry_after.items() if key in self._bots
         }
 
     async def run_forever(self) -> None:
@@ -1160,15 +1235,29 @@ class OutboundRunner:
                 await self._sleep(1.0)
                 continue
             await self._ensure_cursors()
+            now = time.monotonic()
+            ready = [
+                key for key in self._bots if self._retry_after.get(key, 0.0) <= now
+            ]
+            if not ready:
+                delay = min(self._retry_after[key] for key in self._bots) - now
+                if delay > 0:
+                    await self._sleep(delay)
+                continue
             streams = {
                 outbound_stream_key_for(tenant, bot): self._cursors[(tenant, bot)]
-                for tenant, bot in self._bots
+                for tenant, bot in ready
             }
+            blocked = [key for key in self._bots if key not in ready]
+            block_ms = 1000
+            if blocked:
+                next_retry = min(self._retry_after[key] for key in blocked)
+                block_ms = max(1, min(1000, int((next_retry - now) * 1000)))
             try:
                 response = await cast(
                     Awaitable[Any],
                     self._redis.xread(
-                        cast(Any, streams), count=self._batch, block=1000
+                        cast(Any, streams), count=self._batch, block=block_ms
                     ),
                 )
             except asyncio.CancelledError:
@@ -1179,10 +1268,7 @@ class OutboundRunner:
                 continue
             if not response:
                 continue
-            if await self._drain(response):
-                continue
-            # RETRY（连接未就绪）或可重试失败：退避 1s，避免在握手窗口里空转。
-            await self._sleep(1.0)
+            await self._drain(response)
 
     async def run_handoffs(self) -> None:
         while not self._stopped.is_set():
@@ -1223,9 +1309,8 @@ class OutboundRunner:
             stored = await self._redis.get(outbound_cursor_key(tenant, bot))
             self._cursors[key] = _text(stored) or "0-0"
 
-    async def _drain(self, response: list[Any]) -> bool:
-        """处理一批消息；返回 False 表示遇到需要重试的失败（调用方稍后从同一 cursor 重读）。"""
-        retry = False
+    async def _drain(self, response: list[Any]) -> None:
+        """处理一批消息；某 bot 需重试时只停止该 bot 的 Stream 并记录其独立退避时间。"""
         for stream_key, entries in response:
             key = self._bot_of_stream(_text(stream_key))
             if key is None:
@@ -1233,11 +1318,9 @@ class OutboundRunner:
             for entry_id, fields in entries:
                 outcome = await self._handle_entry(key, _text(entry_id), _fields(fields))
                 if outcome == "retry":
-                    # 只停在当前 bot 的 Stream；其他已就绪 bot 的命令不能被一个退避 bot 饿死。
-                    retry = True
+                    self._retry_after[key] = time.monotonic() + OUTBOUND_RETRY_BACKOFF_SEC
                     break
                 await self._advance(key, _text(entry_id))
-        return not retry
 
     async def _handle_entry(
         self, bot_key: tuple[str, str], entry_id: str, fields: dict[str, str]

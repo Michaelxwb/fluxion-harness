@@ -130,6 +130,11 @@ async def test_backfill_freezes_only_unambiguous_push_route(
 
     conn = await asyncpg.connect(dsn)
     try:
+        assert await conn.fetchval(
+            "SELECT count(*) FROM information_schema.columns"
+            " WHERE table_schema='task' AND table_name='task_delivery'"
+            " AND column_name='superseded_at'"
+        ) == 1
         values = await conn.fetch(
             "SELECT id, immediate_route_id FROM task.task_execution WHERE tenant_id = ANY($1::text[])",
             ["tenant-unique", "tenant-cancelled", "tenant-ambiguous", "tenant-empty"],
@@ -573,8 +578,18 @@ async def test_cutover_marks_only_same_target_cancelled_successor(
                 key,
                 target(suffix),
             )
+        dry = await inventory(conn, [tenant], apply=False)
+        assert dry.legacy_pending == 0 and dry.legacy_migrated == 0
+        assert dry.superseded_candidates == 1 and dry.backfilled_superseded == 0
+        before_write = await conn.fetch(
+            "SELECT superseded_at FROM task.task_delivery WHERE tenant_id=$1",
+            tenant,
+        )
+        assert all(row["superseded_at"] is None for row in before_write)
+
         report = await inventory(conn, [tenant], apply=True)
         assert report.legacy_pending == 0 and report.legacy_migrated == 0
+        assert report.superseded_candidates == 1
         assert report.backfilled_superseded == 1
         rows = await conn.fetch(
             "SELECT delivery_route_id, superseded_at FROM task.task_delivery"
@@ -606,6 +621,91 @@ async def test_cutover_marks_only_same_target_cancelled_successor(
         ]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cutover_backfill_uses_batched_queries(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    from muad_contracts import DeliveryRouteInput, delivery_target_key
+
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-cutover-batched"
+    conn = await asyncpg.connect(dsn)
+    try:
+        for index in range(3):
+            execution_id = await _execution(conn, tenant)
+            route_id = await _route(conn, tenant, f"batched-{index}")
+            await _delivery(conn, tenant, execution_id, route_id, status="CANCELLED")
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    class CountingConnection:
+        def __init__(self, inner: asyncpg.Connection) -> None:
+            self._inner = inner
+            self.fetch_count = 0
+            self.fetchval_count = 0
+            self.execute_count = 0
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        async def fetch(self, *args, **kwargs):
+            self.fetch_count += 1
+            return await self._inner.fetch(*args, **kwargs)
+
+        async def fetchval(self, *args, **kwargs):
+            self.fetchval_count += 1
+            return await self._inner.fetchval(*args, **kwargs)
+
+        async def execute(self, *args, **kwargs):
+            self.execute_count += 1
+            return await self._inner.execute(*args, **kwargs)
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        rows = await conn.fetch(
+            "SELECT d.execution_id, d.delivery_key, d.tenant_id, r.route_json"
+            " FROM task.task_delivery d"
+            " JOIN task.delivery_route r ON r.id=d.delivery_route_id"
+            " WHERE d.tenant_id=$1",
+            tenant,
+        )
+        for row in rows:
+            raw_route = row["route_json"]
+            if isinstance(raw_route, str):
+                raw_route = json.loads(raw_route)
+            target = delivery_target_key(DeliveryRouteInput.model_validate(raw_route))
+            await conn.execute(
+                "INSERT INTO task.message_outbox"
+                " (id, tenant_id, task_id, message_key, kind, target_key, status, attempts)"
+                " VALUES ($1,$2,$3,$4,'TASK_RESULT',$5,'APPLIED',1)",
+                uuid.uuid4(),
+                row["tenant_id"],
+                row["execution_id"],
+                row["delivery_key"],
+                target,
+            )
+        counter = CountingConnection(conn)
+        report = await inventory(counter, [tenant], apply=True)  # type: ignore[arg-type]
+        assert report.backfilled_superseded == 3
+        assert counter.fetchval_count == 0
+        assert counter.fetch_count <= 8
+    finally:
+        await conn.close()
 
 
 @pytest.mark.asyncio
@@ -672,7 +772,11 @@ async def test_cutover_keeps_real_legacy_cancelled_on_another_route(
 
 
 @pytest.mark.asyncio
-async def test_cutover_blocks_ambiguous_legacy_rows(datastore_at_revision) -> None:
+async def test_cutover_blocks_ambiguous_legacy_rows_before_any_write(
+    datastore_at_revision,
+) -> None:
+    from muad_contracts import DeliveryRouteInput, delivery_target_key
+
     from scripts.delivery_cutover import inventory
 
     info = datastore_at_revision("0069")
@@ -680,22 +784,60 @@ async def test_cutover_blocks_ambiguous_legacy_rows(datastore_at_revision) -> No
     conn = await asyncpg.connect(dsn)
     try:
         tenant = "tenant-cutover-ambiguous"
-        execution_id = await _execution(conn, tenant)
-        route_id = await _route(
+        ambiguous_execution = await _execution(conn, tenant)
+        ambiguous_route = await _route(
             conn, tenant, "ambiguous", route_json={"channel": "WECHAT"}
         )
-        await _delivery(conn, tenant, execution_id, route_id)
+        await _delivery(conn, tenant, ambiguous_execution, ambiguous_route)
+
+        valid_execution = await _execution(conn, tenant)
+        valid_route = await _route(conn, tenant, "valid-pending")
+        await _delivery(conn, tenant, valid_execution, valid_route)
+
+        cancelled_execution = await _execution(conn, tenant)
+        cancelled_route = await _route(conn, tenant, "cancelled-candidate")
+        await _delivery(conn, tenant, cancelled_execution, cancelled_route, status="CANCELLED")
+        target = delivery_target_key(
+            DeliveryRouteInput.model_validate(
+                {
+                    "channel": "WECOM",
+                    "bot_id": "bot-cancelled-candidate",
+                    "external_user_id": "ext-cancelled-candidate",
+                }
+            )
+        )
+        await conn.execute(
+            "INSERT INTO task.message_outbox"
+            " (id, tenant_id, task_id, message_key, kind, target_key, status, attempts)"
+            " VALUES ($1,$2,$3,$4,'TASK_RESULT',$5,'APPLIED',1)",
+            uuid.uuid4(),
+            tenant,
+            cancelled_execution,
+            f"execution:{cancelled_execution}:final",
+            target,
+        )
 
         report = await inventory(conn, [tenant], apply=True)
         assert report.legacy_migrated == 0
+        assert report.backfilled_superseded == 0
+        assert report.superseded_candidates == 1
         assert report.ambiguous
-        legacy = await conn.fetchrow(
-            "SELECT status, superseded_at FROM task.task_delivery"
-            " WHERE tenant_id=$1 AND execution_id=$2",
+        pending_rows = await conn.fetch(
+            "SELECT execution_id, status, superseded_at FROM task.task_delivery"
+            " WHERE tenant_id=$1 AND execution_id = ANY($2::uuid[])",
             tenant,
-            execution_id,
+            [ambiguous_execution, valid_execution, cancelled_execution],
         )
-        assert legacy["status"] == "PENDING"
-        assert legacy["superseded_at"] is None
+        by_execution = {
+            row["execution_id"]: (row["status"], row["superseded_at"]) for row in pending_rows
+        }
+        assert by_execution[ambiguous_execution] == ("PENDING", None)
+        assert by_execution[valid_execution] == ("PENDING", None)
+        assert by_execution[cancelled_execution] == ("CANCELLED", None)
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.message_outbox WHERE tenant_id=$1 AND task_id=$2",
+            tenant,
+            valid_execution,
+        ) == 0
     finally:
         await conn.close()

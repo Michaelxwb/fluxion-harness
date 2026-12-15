@@ -616,7 +616,9 @@ class GatewayMessageDeliverySender:
             return MessageSendOutcome(
                 outcome=MESSAGE_UNKNOWN, result={"reason": str(exc)}
             )
-        judgement = judge_response(response)
+        judgement = judge_response(
+            response, expected_attachments=len(intent.payload.attachments)
+        )
         result: dict[str, JsonValue] = {
             "parts": [part.model_dump(mode="json") for part in judgement.parts],
             "deduplicated": response.deduplicated,

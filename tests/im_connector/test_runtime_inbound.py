@@ -248,6 +248,72 @@ async def test_recover_batches_suspends_if_lease_changes_during_recovery() -> No
     assert runtime._recovered == {}
 
 
+async def test_apply_loop_skips_bot_lost_during_recovery() -> None:
+    runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
+    adapter = _OrderAdapter()
+    runtime._adapter = adapter  # type: ignore[assignment]
+    runtime._desired_items = (SimpleNamespace(bot_id=BOT, enabled=True),)  # type: ignore[assignment]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingCoordinator(_RecordingCoordinator):
+        async def recover(self, tenant_id: str, bot_id: str) -> None:
+            entered.set()
+            await release.wait()
+            await super().recover(tenant_id, bot_id)
+
+    coordinator = BlockingCoordinator()
+    runtime._batch_coordinator = coordinator  # type: ignore[assignment]
+    task = asyncio.create_task(runtime._apply_loop())
+    runtime._apply_event.set()
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        runtime._owned.pop((TENANT, BOT))
+        release.set()
+        async with asyncio.timeout(1):
+            while not adapter.events:
+                await asyncio.sleep(0.005)
+        assert adapter.events == [("apply", ())]
+        assert coordinator.suspended == [(TENANT, BOT)]
+    finally:
+        runtime._stopped.set()
+        runtime._apply_event.set()
+        await asyncio.wait_for(task, timeout=1)
+
+
+async def test_apply_loop_skips_bot_whose_epoch_changed_during_recovery() -> None:
+    runtime, _replies, _publisher = _runtime(batch_journal=_MemoryJournal())
+    adapter = _OrderAdapter()
+    runtime._adapter = adapter  # type: ignore[assignment]
+    runtime._desired_items = (SimpleNamespace(bot_id=BOT, enabled=True),)  # type: ignore[assignment]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingCoordinator(_RecordingCoordinator):
+        async def recover(self, tenant_id: str, bot_id: str) -> None:
+            entered.set()
+            await release.wait()
+            await super().recover(tenant_id, bot_id)
+
+    coordinator = BlockingCoordinator()
+    runtime._batch_coordinator = coordinator  # type: ignore[assignment]
+    task = asyncio.create_task(runtime._apply_loop())
+    runtime._apply_event.set()
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        runtime._owned[(TENANT, BOT)] = SimpleNamespace(lease=SimpleNamespace(epoch=2))
+        release.set()
+        async with asyncio.timeout(1):
+            while not adapter.events:
+                await asyncio.sleep(0.005)
+        assert adapter.events == [("apply", ())]
+        assert coordinator.suspended == [(TENANT, BOT)]
+    finally:
+        runtime._stopped.set()
+        runtime._apply_event.set()
+        await asyncio.wait_for(task, timeout=1)
+
+
 async def test_inbound_loop_keeps_consuming_after_one_bad_message() -> None:
     runtime, _replies, _publisher = _runtime()
     handled: list[str] = []

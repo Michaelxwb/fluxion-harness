@@ -986,6 +986,75 @@ async def test_outbound_runner_ready_bot_is_not_starved_by_backoff_bot(redis: Re
                 await manager.release(lease)
 
 
+async def test_outbound_runner_backoff_bot_does_not_throttle_ready_bot_throughput(
+    redis: Redis,
+) -> None:
+    """健康 bot 有积压时不能被另一个长期退避 bot 的全局 1s sleep 拖慢。"""
+    backoff_bot = "a-backoff-bot"
+    ready_bot = "z-ready-bot"
+    manager = RedisLeaseManager(redis, owner_id="owner-throughput", ttl_sec=10.0)
+    await redis.delete(outbound_dead_stream_key())
+    for bot_id in (backoff_bot, ready_bot):
+        await redis.delete(
+            lease_key(TENANT, bot_id), lease_epoch_key(TENANT, bot_id),
+            outbound_stream_key_for(TENANT, bot_id), outbound_cursor_key(TENANT, bot_id),
+        )
+    leases = [await manager.acquire(TENANT, bot_id) for bot_id in (backoff_bot, ready_bot)]
+    assert all(lease is not None for lease in leases)
+
+    class ReadyOnly(RecordingChannel):
+        def has_bot(self, bot_id: str) -> bool:
+            return bot_id == ready_bot
+
+    channel = ReadyOnly(bot=ready_bot, ready=True)
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=ReplyStore(redis), owner_id=manager.owner_id
+    )
+    runner = OutboundRunner(
+        redis, executor=executor, leases=manager, batch=1, max_age_sec=600, max_attempts=2
+    )
+    runner.set_bots(((TENANT, backoff_bot), (TENANT, ready_bot)))
+    blocked = _command(DeliveryKind.TEXT, bot_id=backoff_bot, text="blocked")
+    await redis.xadd(
+        outbound_stream_key_for(TENANT, backoff_bot),
+        {"event": blocked.model_dump_json()},
+        maxlen=1000,
+        approximate=True,
+    )
+    ready_commands = [
+        _command(DeliveryKind.TEXT, bot_id=ready_bot, text=f"ready-{index}")
+        for index in range(5)
+    ]
+    for command in ready_commands:
+        await redis.xadd(
+            outbound_stream_key_for(TENANT, ready_bot),
+            {"event": command.model_dump_json()},
+            maxlen=1000,
+            approximate=True,
+        )
+    task = asyncio.create_task(runner.run_forever())
+    started = time.monotonic()
+    try:
+        result_keys = [command_result_key(command.command_id) for command in ready_commands]
+        deadline = started + 2.5
+        while time.monotonic() < deadline:
+            if all([await redis.exists(key) for key in result_keys]):
+                break
+            await asyncio.sleep(0.02)
+        assert all([await redis.exists(key) for key in result_keys]), "健康 bot 积压应连续消费"
+        assert time.monotonic() - started < 2.5
+        assert channel.actives == [f"ready-{index}" for index in range(5)]
+        assert not await redis.exists(command_result_key(blocked.command_id))
+        assert await redis.xlen(outbound_dead_stream_key()) == 0
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        runner.stop()
+        for lease in leases:
+            if lease is not None:
+                await manager.release(lease)
+
+
 async def test_outbound_runner_lost_owner_does_not_write_result_or_cursor(redis: Redis) -> None:
     await redis.delete(
         f"muad:connector:outbound-cursor:{TENANT}:{BOT}",
