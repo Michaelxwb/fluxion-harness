@@ -1055,6 +1055,226 @@ async def test_outbound_runner_backoff_bot_does_not_throttle_ready_bot_throughpu
                 await manager.release(lease)
 
 
+def _artifact_ref(name: str) -> AttachmentRef:
+    return AttachmentRef(
+        storage_key=f"outbound/{name}",
+        kind="DOCUMENT",
+        media_type="application/pdf",
+        size=1,
+        filename=name,
+        checksum="sha256:" + "a" * 64,
+        artifact_id=uuid.uuid4(),
+    )
+
+
+async def test_partial_failed_receipt_replays_parts_and_blocks_resend(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+
+    class _RejectSecondAttachment(RecordingChannel):
+        async def deliver_artifact_with_target(
+            self,
+            route: DeliveryRouteInput,
+            artifact: AttachmentRef,
+            *,
+            tenant_id: str,
+            run_id: str | None,
+            reply_ref: str | None,
+            file_only: bool = False,
+        ) -> tuple[str, str | None]:
+            result = await super().deliver_artifact_with_target(
+                route,
+                artifact,
+                tenant_id=tenant_id,
+                run_id=run_id,
+                reply_ref=reply_ref,
+                file_only=file_only,
+            )
+            if len(self.artifacts or ()) == 2:
+                raise SendRejected("40008")
+            return result
+
+    channel = _RejectSecondAttachment()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    first_attachment, second_attachment = _artifact_ref("a.pdf"), _artifact_ref("b.pdf")
+    command = _command(
+        DeliveryKind.TEXT,
+        text="正文",
+        attachments=(first_attachment, second_attachment),
+        delivery_key=f"execution:{uuid.uuid4()}:final",
+        target_key="WECOM:target",
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    try:
+        first = await executor.execute(command)
+        assert first.status is CommandStatus.FAILED
+        assert len(first.parts) == 3
+        assert channel.actives == ["正文"]
+
+        await executor.remember_delivery(command, first)
+        replay = await executor.execute(command)
+        assert replay.status is CommandStatus.FAILED
+        assert replay.parts == first.parts
+        assert channel.actives == ["正文"]
+
+        upgraded = command.model_copy(
+            update={"command_id": uuid.uuid4(), "delivery_epoch": 2}
+        )
+        replay_upgraded = await executor.execute(upgraded)
+        assert replay_upgraded.status is CommandStatus.FAILED
+        assert replay_upgraded.parts == first.parts
+        assert channel.actives == ["正文"]
+        assert len(channel.artifacts or ()) == 2
+    finally:
+        await manager.release(lease)
+
+
+async def test_degraded_receipt_replays_fallback_url_and_parts(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+
+    class _DegradedLinkChannel(RecordingChannel):
+        async def deliver_artifact_with_target(
+            self,
+            route: DeliveryRouteInput,
+            artifact: AttachmentRef,
+            *,
+            tenant_id: str,
+            run_id: str | None,
+            reply_ref: str | None,
+            file_only: bool = False,
+        ) -> tuple[str, str | None]:
+            await super().deliver_artifact_with_target(
+                route,
+                artifact,
+                tenant_id=tenant_id,
+                run_id=run_id,
+                reply_ref=reply_ref,
+                file_only=file_only,
+            )
+            return "DEGRADED", "https://example.invalid/link"
+
+    channel = _DegradedLinkChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    command = _command(
+        DeliveryKind.TEXT,
+        text="正文",
+        attachments=(_artifact_ref("c.pdf"),),
+        delivery_key=f"execution:{uuid.uuid4()}:final",
+        target_key="WECOM:target",
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    try:
+        first = await executor.execute(command)
+        assert first.status is CommandStatus.DEGRADED
+        assert first.fallback_url == "https://example.invalid/link"
+        assert len(first.parts) == 2
+
+        await executor.remember_delivery(command, first)
+        replay = await executor.execute(command)
+        assert replay.status is CommandStatus.DEGRADED
+        assert replay.fallback_url == first.fallback_url
+        assert replay.parts == first.parts
+        assert channel.actives == ["正文"]
+        assert len(channel.artifacts or ()) == 1
+    finally:
+        await manager.release(lease)
+
+
+async def test_failed_receipt_without_dispatched_parts_allows_higher_epoch_retry(
+    redis: Redis,
+) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+
+    class _RejectAllAttachments(RecordingChannel):
+        async def deliver_artifact_with_target(
+            self,
+            route: DeliveryRouteInput,
+            artifact: AttachmentRef,
+            *,
+            tenant_id: str,
+            run_id: str | None,
+            reply_ref: str | None,
+            file_only: bool = False,
+        ) -> tuple[str, str | None]:
+            await super().deliver_artifact_with_target(
+                route,
+                artifact,
+                tenant_id=tenant_id,
+                run_id=run_id,
+                reply_ref=reply_ref,
+                file_only=file_only,
+            )
+            raise SendRejected("40008")
+
+    channel = _RejectAllAttachments()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    command = _command(
+        DeliveryKind.TEXT,
+        text="",
+        attachments=(_artifact_ref("x.pdf"), _artifact_ref("y.pdf")),
+        delivery_key=f"execution:{uuid.uuid4()}:final",
+        target_key="WECOM:target",
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    try:
+        first = await executor.execute(command)
+        assert first.status is CommandStatus.FAILED
+        assert first.parts
+        assert all(part.status in {"FAILED", "CANCELLED"} for part in first.parts)
+        await executor.remember_delivery(command, first)
+
+        upgraded = command.model_copy(
+            update={"command_id": uuid.uuid4(), "delivery_epoch": 2}
+        )
+        replay = await executor.execute(upgraded)
+        assert replay.status is CommandStatus.FAILED
+        assert len(channel.artifacts or ()) == 2
+    finally:
+        await manager.release(lease)
+
+
+async def test_delivered_receipt_blocks_higher_epoch_resend(redis: Redis) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    command = _command(
+        DeliveryKind.TEXT,
+        text="once",
+        delivery_key=f"execution:{uuid.uuid4()}:final",
+        target_key="WECOM:target",
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    try:
+        first = await executor.execute(command)
+        assert first.status is CommandStatus.DELIVERED
+        assert channel.actives == ["once"]
+
+        await executor.remember_delivery(command, first)
+        upgraded = command.model_copy(
+            update={"command_id": uuid.uuid4(), "delivery_epoch": 2}
+        )
+        replay = await executor.execute(upgraded)
+        assert replay.status is CommandStatus.DELIVERED
+        assert channel.actives == ["once"]
+    finally:
+        await manager.release(lease)
+
+
 async def test_outbound_runner_lost_owner_does_not_write_result_or_cursor(redis: Redis) -> None:
     await redis.delete(
         f"muad:connector:outbound-cursor:{TENANT}:{BOT}",

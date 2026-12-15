@@ -11,11 +11,13 @@ owner 会把它当成"没有会话上下文"→ 主动发送。那是合法降�
 
 from __future__ import annotations
 
+import json
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
+from muad_contracts import DeliveryPart
 from muad_contracts.im import DeliveryCommand, reply_handoff_index_key
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
@@ -449,6 +451,8 @@ class ReplyStore:
         status: str,
         code: str = "",
         detail: str = "",
+        fallback_url: str | None = None,
+        parts: Sequence[DeliveryPart] = (),
     ) -> None:
         key = self.delivery_key(tenant_id, delivery_key, target_key)
         async with self._redis.pipeline(transaction=False) as pipe:
@@ -459,6 +463,12 @@ class ReplyStore:
                     "status": status,
                     "code": code,
                     "detail": detail,
+                    "fallback_url": fallback_url or "",
+                    "parts": json.dumps(
+                        [part.model_dump(mode="json") for part in parts],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
                 },
             )
             pipe.expire(key, DEFAULT_DELIVERY_TTL_SEC)

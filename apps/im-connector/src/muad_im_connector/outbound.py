@@ -20,7 +20,7 @@ import contextlib
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -47,7 +47,7 @@ from muad_contracts.im import (
 )
 from muad_im_gateway.channels.base import ArtifactDeliveryError, ChannelBotNotFound
 from muad_logging import get_logger
-from muad_message_delivery import aggregate_parts
+from muad_message_delivery import aggregate_parts, validate_parts
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
 
@@ -339,28 +339,80 @@ class CommandExecutor:
         return await self._execute(command)
 
     async def _execute(self, command: DeliveryCommand) -> CommandResult:
-        # 逻辑投递键的持久仲裁：同一 (tenant, delivery_key) 的已送达/降级结果直接重放，
-        # 不管 command_id 是新的还是旧的；旧投递 epoch 的命令不得重新获得发送资格。
-        if command.delivery_key:
-            receipt = await self._replies.delivery_receipt(
-                tenant_id=command.tenant_id,
-                delivery_key=command.delivery_key,
-                target_key=command.target_key,
+        replayed = await self._receipt_replay(command)
+        if replayed is not None:
+            return replayed
+        lease_or_result = await self._resolve_lease(command)
+        if isinstance(lease_or_result, CommandResult):
+            return lease_or_result
+        lease = lease_or_result
+        reply_ref, reply_problem = await self._usable_reply(command, lease)
+        return await self._run_command(
+            command, route_of(command), reply_ref, reply_problem, lease
+        )
+
+    async def _receipt_replay(self, command: DeliveryCommand) -> CommandResult | None:
+        if not command.delivery_key:
+            return None
+        receipt = await self._replies.delivery_receipt(
+            tenant_id=command.tenant_id,
+            delivery_key=command.delivery_key,
+            target_key=command.target_key,
+        )
+        if receipt is None:
+            return None
+        stored = self._receipt_result(command, receipt)
+        if stored.status is CommandStatus.UNKNOWN:
+            return stored
+        if self._receipt_blocks_new_epoch(stored):
+            return stored
+        stored_epoch = int(receipt.get("delivery_epoch") or 0)
+        if command.delivery_epoch is None or stored_epoch >= command.delivery_epoch:
+            return stored
+        return None
+
+    @staticmethod
+    def _receipt_blocks_new_epoch(result: CommandResult) -> bool:
+        if result.status in {
+            CommandStatus.DELIVERED,
+            CommandStatus.DEGRADED,
+            CommandStatus.UNKNOWN,
+        }:
+            return True
+        return any(
+            part.status in {"DELIVERED", "DEGRADED"} for part in result.parts
+        )
+
+    def _receipt_result(
+        self, command: DeliveryCommand, receipt: Mapping[str, Any]
+    ) -> CommandResult:
+        try:
+            status = CommandStatus(str(receipt.get("status") or CommandStatus.FAILED.value))
+            raw_parts = json.loads(str(receipt.get("parts") or "[]"))
+            if not isinstance(raw_parts, list):
+                raise ValueError("receipt parts must be a list")
+            parts = validate_parts(
+                tuple(DeliveryPart.model_validate(item) for item in raw_parts)
             )
-            if receipt is not None:
-                stored_epoch = int(receipt.get("delivery_epoch") or 0)
-                if (
-                    receipt.get("status") == CommandStatus.UNKNOWN
-                    or command.delivery_epoch is None
-                    or stored_epoch >= command.delivery_epoch
-                ):
-                    return self._result(
-                        command,
-                        CommandStatus(receipt.get("status") or CommandStatus.FAILED.value),
-                        code=str(receipt.get("code") or ""),
-                        detail=str(receipt.get("detail") or "delivery receipt replay"),
-                        epoch=0,
-                    )
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return self._result(
+                command,
+                CommandStatus.UNKNOWN,
+                code=RESULT_CODE_OUTCOME_UNKNOWN,
+                detail="delivery receipt corrupt",
+                epoch=0,
+            )
+        return self._result(
+            command,
+            status,
+            code=str(receipt.get("code") or ""),
+            detail=str(receipt.get("detail") or "delivery receipt replay"),
+            epoch=0,
+            fallback_url=receipt.get("fallback_url") or None,
+            parts=parts,
+        )
+
+    async def _resolve_lease(self, command: DeliveryCommand) -> BotLease | CommandResult:
         lease = await self._leases.read(command.tenant_id, command.bot_id)
         if lease is None or lease.owner_id != self._owner_id:
             return self._result(
@@ -371,8 +423,6 @@ class CommandExecutor:
                 epoch=lease.epoch if lease else 0,
             )
         if not self._adapter.has_bot(command.bot_id):
-            # 连接还没建好（快照已拿到 lease，SDK 仍在握手）：不能写 FAILED 让调用方以为
-            # 永久失败；命令留在 Stream 里由下一轮重试。
             return self._result(
                 command,
                 CommandStatus.RETRY,
@@ -388,25 +438,20 @@ class CommandExecutor:
                 detail=f"command epoch {command.epoch} > owner epoch {lease.epoch}",
                 epoch=lease.epoch,
             )
-        reply_ref, reply_problem = await self._usable_reply(command, lease)
-        route = route_of(command)
+        return lease
+
+    async def _run_command(
+        self,
+        command: DeliveryCommand,
+        route: DeliveryRouteInput,
+        reply_ref: str | None,
+        reply_problem: str,
+        lease: BotLease,
+    ) -> CommandResult:
         try:
-            if command.kind is DeliveryKind.BIND_REPLY_WINDOW:
-                return await self._bind_handoff(command, lease)
-            if command.attachments:
-                return await self._message(
-                    command, route, reply_ref, reply_problem, lease
-                )
-            if command.kind is DeliveryKind.TEXT:
-                return await self._text(command, route, reply_ref, reply_problem, lease)
-            if command.kind is DeliveryKind.DELTA:
-                if bool(command.payload.get("status")):
-                    return await self._status(command, route, reply_ref, lease)
-                return await self._delta(command, route, reply_ref, reply_problem, lease)
-            if command.kind is DeliveryKind.TERMINAL:
-                return await self._terminal(command, route, reply_ref, reply_problem, lease)
-            if command.kind is DeliveryKind.ARTIFACT:
-                return await self._artifact(command, route, reply_ref, reply_problem, lease)
+            return await self._dispatch_command(
+                command, route, reply_ref, reply_problem, lease
+            )
         except (ArtifactDeliveryError, SendRejected, SendOutcomeUnknown,
                 ChannelNotReady, ChannelBotNotFound) as exc:
             failure = self._known_failure(command, exc, lease)
@@ -415,25 +460,53 @@ class CommandExecutor:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 渠道任意异常都要变成诚实失败
-            logger.warning(
-                "connector_command_failed command_id=%s kind=%s error=%s: %s",
-                command.command_id,
-                command.kind,
-                type(exc).__name__,
-                exc,
-            )
-            return self._result(
-                command,
-                CommandStatus.FAILED,
-                code=RESULT_CODE_CHANNEL_UNAVAILABLE,
-                detail=type(exc).__name__,
-                epoch=lease.epoch,
-            )
+            return self._internal_failure(command, exc, lease)
+
+    async def _dispatch_command(
+        self,
+        command: DeliveryCommand,
+        route: DeliveryRouteInput,
+        reply_ref: str | None,
+        reply_problem: str,
+        lease: BotLease,
+    ) -> CommandResult:
+        if command.kind is DeliveryKind.BIND_REPLY_WINDOW:
+            return await self._bind_handoff(command, lease)
+        if command.attachments:
+            return await self._message(command, route, reply_ref, reply_problem, lease)
+        if command.kind is DeliveryKind.TEXT:
+            return await self._text(command, route, reply_ref, reply_problem, lease)
+        if command.kind is DeliveryKind.DELTA:
+            if bool(command.payload.get("status")):
+                return await self._status(command, route, reply_ref, lease)
+            return await self._delta(command, route, reply_ref, reply_problem, lease)
+        if command.kind is DeliveryKind.TERMINAL:
+            return await self._terminal(command, route, reply_ref, reply_problem, lease)
+        if command.kind is DeliveryKind.ARTIFACT:
+            return await self._artifact(command, route, reply_ref, reply_problem, lease)
         return self._result(
             command,
             CommandStatus.FAILED,
             code=RESULT_CODE_EXECUTION_FAILED,
             detail=f"unsupported kind {command.kind}",
+            epoch=lease.epoch,
+        )
+
+    def _internal_failure(
+        self, command: DeliveryCommand, exc: Exception, lease: BotLease
+    ) -> CommandResult:
+        logger.warning(
+            "connector_command_failed command_id=%s kind=%s error=%s: %s",
+            command.command_id,
+            command.kind,
+            type(exc).__name__,
+            exc,
+        )
+        return self._result(
+            command,
+            CommandStatus.FAILED,
+            code=RESULT_CODE_CHANNEL_UNAVAILABLE,
+            detail=type(exc).__name__,
             epoch=lease.epoch,
         )
 
@@ -1125,8 +1198,8 @@ class CommandExecutor:
         """把终态/降级的真实发送结果按 (tenant, delivery_key, target_key) 持久化。
 
         同一逻辑投递键可以扇出到多个目标；目标身份不进键，第二个收件人会被当成回放
-        而永远收不到内容。失败（FAILED/RETRY/FENCED/EXPIRED）不冻结：它们必须允许
-        后续尝试重新获得发送资格。
+        而永远收不到内容。已派发分项或结果未知的交付冻结；只有确认完全未派发的
+        FAILED 才允许更高 epoch 重新获得发送资格。
         """
         if not command.delivery_key:
             return
@@ -1144,6 +1217,8 @@ class CommandExecutor:
             status=result.status.value,
             code=result.code,
             detail=result.detail,
+            fallback_url=result.fallback_url,
+            parts=result.parts,
         )
 
     def _result(
