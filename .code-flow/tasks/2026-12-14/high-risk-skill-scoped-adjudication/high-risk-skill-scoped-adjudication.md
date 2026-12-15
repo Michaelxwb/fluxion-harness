@@ -12,7 +12,7 @@
 
 ## TASK-001: 配置模型：域档位 + 单一 Resolver（删除 enabled）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.4.2, #3.7.12
 - **Scenarios**: E-04, E-05, S-14, E-07
@@ -48,7 +48,14 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T04:11:36.791Z] started tests=e4a07a215edf
 
+### Verification
+
+- 2026-12-15T04:18:38.616Z PASS commands=3/3 executed=3 deduped=0 elapsed=36510ms tests=e4a07a215edf head=e0ac1f1e5adc dirty=1
+  - settings_domain_mode PASS exit=0
+  - settings_freeze PASS exit=0
+  - policy_evaluate_text PASS exit=0
 ## TASK-002: 风险态 settle + 审核指标替换
 
 - **Status**: draft

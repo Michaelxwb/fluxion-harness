@@ -1,9 +1,10 @@
-"""审核开关与降级矩阵（design §3.2.5）：纯函数，无 I/O，便于单测与快照冻结。
+"""审核开关与降级矩阵（design §3.2.5 / §3.4.2）：纯函数，无 I/O，便于单测与快照冻结。
 
-三个开关随 Run 快照冻结（只影响新 Run）：
-- `adjudication_mode`：ENFORCE（默认）/ OBSERVE / OFF；
-- `on_unavailable`：FAIL_CLOSED（默认）/ REQUIRE_HUMAN / FAIL_OPEN；
-- 部署级总开关：关闭时 Policy no-op（代码级回滚兜底）。
+审核开关随 Run 快照冻结（只影响新 Run）：
+- 全局 `mode`：ENFORCE（默认）/ OBSERVE / OFF；
+- 四个域档位 `mode_skill/mode_chat/mode_task/mode_egress`：显式值优先，未配继承全局；
+  `HIGH_RISK_ONLY` 仅 skill 域合法；
+- `on_unavailable`：FAIL_CLOSED（默认）/ REQUIRE_HUMAN / FAIL_OPEN。
 
 `settle()` 把 (mode, on_unavailable, 后端结局) 收敛为 `AdjudicationAction`，由 policy 执行。
 后端结局用 `BackendOutcome`：allow/block/review/unavailable（拿不到裁决即 unavailable）。
@@ -29,6 +30,22 @@ class AdjudicationMode(StrEnum):
     ENFORCE = "ENFORCE"
     OBSERVE = "OBSERVE"
     OFF = "OFF"
+
+
+class DomainMode(StrEnum):
+    """域档位：在全局 mode 基础上增加仅 skill 域合法的 `HIGH_RISK_ONLY`。"""
+
+    ENFORCE = "ENFORCE"
+    OBSERVE = "OBSERVE"
+    OFF = "OFF"
+    HIGH_RISK_ONLY = "HIGH_RISK_ONLY"
+
+
+ADJUDICATION_DOMAINS: tuple[str, ...] = ("skill", "chat", "task", "egress")
+
+
+class AdjudicationConfigError(ValueError):
+    """审核配置非法（如将 `HIGH_RISK_ONLY` 配到非 skill 域）。"""
 
 
 class OnUnavailable(StrEnum):
@@ -58,12 +75,39 @@ class BackendOutcome(StrEnum):
 class AdjudicationSettings:
     mode: AdjudicationMode = AdjudicationMode.ENFORCE
     on_unavailable: OnUnavailable = OnUnavailable.FAIL_CLOSED
-    #: 部署级总开关：False 时 Policy no-op（不审核、直接执行）——代码级回滚兜底。
-    enabled: bool = True
     #: 后端装配形态（互斥，只装配一种）。
     backend: AdjudicationBackendKind = AdjudicationBackendKind.MCP
     #: `backend=so` 时的 .so 绝对路径（空则视为未配置 → 该命令按 unavailable 收敛）。
     so_path: str = ""
+    #: 域档位（显式值优先、未配继承全局 mode；HIGH_RISK_ONLY 仅 skill 域合法）。
+    mode_skill: DomainMode | None = None
+    mode_chat: DomainMode | None = None
+    mode_task: DomainMode | None = None
+    mode_egress: DomainMode | None = None
+
+    def _domain_mode(self, domain: str) -> DomainMode | None:
+        return {
+            "skill": self.mode_skill,
+            "chat": self.mode_chat,
+            "task": self.mode_task,
+            "egress": self.mode_egress,
+        }.get(domain)
+
+    def effective_mode(self, domain: str | None = None) -> DomainMode:
+        """域档位显式值优先；未配（或域未知）继承全局 `mode`。"""
+        if domain is not None:
+            explicit = self._domain_mode(domain)
+            if explicit is not None:
+                return explicit
+        return DomainMode(self.mode.value)
+
+    def validate(self) -> None:
+        """配置校验：`HIGH_RISK_ONLY` 仅允许出现在 skill 域。"""
+        for domain in ADJUDICATION_DOMAINS:
+            if domain != "skill" and self._domain_mode(domain) is DomainMode.HIGH_RISK_ONLY:
+                raise AdjudicationConfigError(
+                    f"HIGH_RISK_ONLY is only allowed for skill domain, got domain={domain}"
+                )
 
     @classmethod
     def parse(cls, raw: object) -> AdjudicationSettings:
@@ -74,7 +118,6 @@ class AdjudicationSettings:
         on_unavail = _coerce(
             OnUnavailable, raw.get("on_unavailable"), OnUnavailable.FAIL_CLOSED
         )
-        enabled = raw.get("enabled", True)
         backend = _coerce(
             AdjudicationBackendKind, raw.get("adjudication_backend"), AdjudicationBackendKind.MCP
         )
@@ -82,9 +125,12 @@ class AdjudicationSettings:
         return cls(
             mode=mode,
             on_unavailable=on_unavail,
-            enabled=bool(enabled),
             backend=backend,
             so_path=so_path if isinstance(so_path, str) else "",
+            mode_skill=_coerce_domain_mode(raw.get("mode_skill")),
+            mode_chat=_coerce_domain_mode(raw.get("mode_chat")),
+            mode_task=_coerce_domain_mode(raw.get("mode_task")),
+            mode_egress=_coerce_domain_mode(raw.get("mode_egress")),
         )
 
     @classmethod
@@ -92,7 +138,8 @@ class AdjudicationSettings:
         """从环境变量解析（部署级默认；请求未携带冻结设置时使用）。
 
         键：`MUAD_ADJUDICATION_BACKEND`(mcp|builtin|so)、`MUAD_ADJUDICATION_SO_PATH`、
-        `MUAD_ADJUDICATION_MODE`、`MUAD_ADJUDICATION_ON_UNAVAILABLE`、`MUAD_ADJUDICATION_ENABLED`。
+        `MUAD_ADJUDICATION_MODE`、`MUAD_ADJUDICATION_ON_UNAVAILABLE`，以及四个域档位
+        `MUAD_ADJUDICATION_MODE_SKILL/CHAT/TASK/EGRESS`（缺省继承全局 MODE）。
         兼容旧开关 `MUAD_ADJUDICATION_VERIFY_BUILTIN=1`（未显式指定 backend 时等价 builtin）。
         """
         source = os.environ if env is None else env
@@ -114,9 +161,12 @@ class AdjudicationSettings:
         return cls(
             mode=mode,
             on_unavailable=on_unavail,
-            enabled=_truthy(source.get("MUAD_ADJUDICATION_ENABLED", "1")),
             backend=backend,
             so_path=source.get("MUAD_ADJUDICATION_SO_PATH", "") or "",
+            mode_skill=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL")),
+            mode_chat=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_CHAT")),
+            mode_task=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_TASK")),
+            mode_egress=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_EGRESS")),
         )
 
 
@@ -133,10 +183,22 @@ def _coerce[E: StrEnum](enum_type: type[E], value: object, default: E) -> E:
     return default
 
 
+def _coerce_domain_mode(value: object) -> DomainMode | None:
+    """解析域档位：缺省/空串 → None（继承全局）；未知值 → ENFORCE（fail-safe）。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value.strip() == "":
+            return None
+        try:
+            return DomainMode(value)
+        except ValueError:
+            return DomainMode.ENFORCE
+    return DomainMode.ENFORCE
+
+
 def settle(settings: AdjudicationSettings, outcome: BackendOutcome) -> AdjudicationAction:
     """降级矩阵：把 (mode, on_unavailable, 后端结局) 收敛为单一动作。"""
-    if not settings.enabled:
-        return AdjudicationAction.EXECUTE_UNREVIEWED
     if settings.mode is AdjudicationMode.OFF:
         # 不调审核，直接执行 + 未审核标记；on_unavailable 无意义。
         return AdjudicationAction.EXECUTE_UNREVIEWED

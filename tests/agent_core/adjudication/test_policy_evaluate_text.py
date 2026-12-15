@@ -96,19 +96,3 @@ async def test_evaluate_text_off_skips_backend_and_allows() -> None:
     assert decision.allowed is True
     assert decision.audit is None
     assert backend.requests == []
-
-
-async def test_evaluate_text_disabled_skips_backend_and_allows() -> None:
-    backend = _Backend("block")
-    policy = AdjudicationPolicy(
-        base_policy=None,
-        backend=backend,
-        adjudicator_ref="mcp:test@1",
-        settings=AdjudicationSettings(enabled=False),
-        unattended=True,
-    )
-    decision = await policy.evaluate_text(
-        command_text="rm -rf /tmp/x", tool_name="skill", call_id="c7", source="SKILL"
-    )
-    assert decision.allowed is True
-    assert backend.requests == []

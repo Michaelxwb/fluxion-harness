@@ -38,12 +38,16 @@ from .mcp_backend import (
     find_role,
 )
 from .policy import AdjudicationPolicy
+from .resolver import AdjudicationConfigResolver
 from .settings import (
+    ADJUDICATION_DOMAINS,
     AdjudicationAction,
     AdjudicationBackendKind,
+    AdjudicationConfigError,
     AdjudicationMode,
     AdjudicationSettings,
     BackendOutcome,
+    DomainMode,
     OnUnavailable,
     settle,
 )
@@ -60,9 +64,12 @@ __all__ = [
     "COMMAND_ADJUDICATOR_UNAVAILABLE",
     "COMMAND_BLOCKED",
     "DECISIONS",
+    "ADJUDICATION_DOMAINS",
     "AdjudicationAction",
     "AdjudicationBackend",
     "AdjudicationBackendKind",
+    "AdjudicationConfigError",
+    "AdjudicationConfigResolver",
     "AdjudicationDecision",
     "AdjudicationMode",
     "AdjudicationPolicy",
@@ -71,6 +78,7 @@ __all__ = [
     "AdjudicationVerdict",
     "BackendOutcome",
     "BuiltinVerifyAdjudicationBackend",
+    "DomainMode",
     "backend_adjudicator_ref",
     "McpAdjudicationBackend",
     "McpCapability",

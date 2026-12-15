@@ -198,7 +198,7 @@ class AdjudicationPolicy:
                 base = await base
             if not base.allowed:
                 return base
-        if not self.settings.enabled or self.settings.mode is AdjudicationMode.OFF:
+        if self.settings.mode is AdjudicationMode.OFF:
             # 部署级关闭 / OFF：不审核直接执行（未审核标记由审计落，TASK-008）。
             return ToolPolicyDecision(True)
         definition = self._definition(call)
@@ -244,7 +244,7 @@ class AdjudicationPolicy:
         部署级关闭 / `OFF` 与 `__call__` 同口径：不调后端、不落审核。否则任务/skill
         通道会在 OFF 下仍调用后端并写出一条 review 审计，与 chat 行为不一致。
         """
-        if not self.settings.enabled or self.settings.mode is AdjudicationMode.OFF:
+        if self.settings.mode is AdjudicationMode.OFF:
             return ToolPolicyDecision(True)
         request = AdjudicationRequest(
             command_id=call_id,

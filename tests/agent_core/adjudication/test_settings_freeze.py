@@ -1,4 +1,4 @@
-"""审核开关默认值与解析：默认 ENFORCE+FAIL_CLOSED+启用；非法值回落最严。"""
+"""审核开关默认值与解析：默认 ENFORCE+FAIL_CLOSED；非法值回落最严；无 enabled 字段。"""
 
 from __future__ import annotations
 
@@ -10,20 +10,19 @@ from muad_agent_runtime.application.adjudication import (
 )
 
 
-def test_defaults_are_enforce_fail_closed_enabled() -> None:
+def test_defaults_are_enforce_fail_closed() -> None:
     settings = AdjudicationSettings()
     assert settings.mode is AdjudicationMode.ENFORCE
     assert settings.on_unavailable is OnUnavailable.FAIL_CLOSED
-    assert settings.enabled is True
+    assert not hasattr(settings, "enabled")
 
 
 def test_parse_full() -> None:
     settings = AdjudicationSettings.parse(
-        {"adjudication_mode": "OBSERVE", "on_unavailable": "FAIL_OPEN", "enabled": False}
+        {"adjudication_mode": "OBSERVE", "on_unavailable": "FAIL_OPEN"}
     )
     assert settings.mode is AdjudicationMode.OBSERVE
     assert settings.on_unavailable is OnUnavailable.FAIL_OPEN
-    assert settings.enabled is False
 
 
 @pytest.mark.parametrize("raw", [None, {}, {"adjudication_mode": "banana"}, {"on_unavailable": 123}])
