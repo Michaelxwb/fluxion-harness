@@ -1069,6 +1069,7 @@ class CommandExecutor:
         index: int,
         attachment: AttachmentRef,
     ) -> CommandResult:
+        del index  # ordinal is assigned by the message aggregation boundary
         scoped = command.model_copy(
             update={
                 "kind": DeliveryKind.ARTIFACT,
@@ -1076,27 +1077,7 @@ class CommandExecutor:
                 "attachments": (),
             }
         )
-        try:
-            return await self._artifact(scoped, route, reply_ref, reply_problem, lease)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 分项边界内转换，不能丢已成功证据
-            mapped = self._known_failure(command, exc, lease)
-            if mapped is not None:
-                return mapped
-            logger.warning(
-                "connector_attachment_failed command_id=%s index=%s error=%s",
-                command.command_id,
-                index,
-                type(exc).__name__,
-            )
-            return self._result(
-                command,
-                CommandStatus.FAILED,
-                code=RESULT_CODE_CHANNEL_UNAVAILABLE,
-                detail=type(exc).__name__,
-                epoch=lease.epoch,
-            )
+        return await self._artifact(scoped, route, reply_ref, reply_problem, lease)
 
     def _message_result(
         self,
@@ -1170,7 +1151,7 @@ class CommandExecutor:
         command: DeliveryCommand,
         *,
         status: CommandStatus,
-        part_status: Literal["DELIVERED", "DEGRADED", "FAILED"],
+        part_status: DeliveryPartStatus,
         epoch: int,
         code: str = "",
         detail: str = "",
@@ -1211,14 +1192,32 @@ class CommandExecutor:
                 detail="artifact is missing",
                 epoch=lease.epoch,
             )
-        outcome, fallback_url = await self._adapter.deliver_artifact_with_target(
-            route,
-            artifact,
-            tenant_id=command.tenant_id,
-            run_id=str(command.run_id) if command.run_id else None,
-            reply_ref=reply_ref,
-            file_only=command.file_only,
+        try:
+            outcome, fallback_url = await self._adapter.deliver_artifact_with_target(
+                route,
+                artifact,
+                tenant_id=command.tenant_id,
+                run_id=str(command.run_id) if command.run_id else None,
+                reply_ref=reply_ref,
+                file_only=command.file_only,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one execution boundary for single/multi
+            return self._artifact_failure(command, exc, lease)
+        return self._artifact_outcome(
+            command, outcome, fallback_url, reply_ref, reply_problem, lease
         )
+
+    def _artifact_outcome(
+        self,
+        command: DeliveryCommand,
+        outcome: str,
+        fallback_url: str | None,
+        reply_ref: str | None,
+        reply_problem: str,
+        lease: BotLease,
+    ) -> CommandResult:
         if outcome == "DEGRADED":
             code = (
                 "ARTIFACT_DEGRADED"
@@ -1246,6 +1245,32 @@ class CommandExecutor:
             code=reply_problem if status is CommandStatus.DEGRADED else "",
             detail="artifact sent" if status is CommandStatus.DELIVERED else "active artifact send",
             fallback_url=fallback_url,
+            epoch=lease.epoch,
+        )
+
+    def _artifact_failure(
+        self, command: DeliveryCommand, exc: Exception, lease: BotLease
+    ) -> CommandResult:
+        mapped = self._known_failure(command, exc, lease)
+        if mapped is None:
+            logger.warning(
+                "connector_attachment_failed command_id=%s error=%s",
+                command.command_id,
+                type(exc).__name__,
+            )
+            mapped = self._result(
+                command,
+                CommandStatus.FAILED,
+                code=RESULT_CODE_CHANNEL_UNAVAILABLE,
+                detail=type(exc).__name__,
+                epoch=lease.epoch,
+            )
+        return self._artifact_result(
+            command,
+            status=mapped.status,
+            part_status=_part_status(mapped.status) or "FAILED",
+            code=mapped.code,
+            detail=mapped.detail,
             epoch=lease.epoch,
         )
 

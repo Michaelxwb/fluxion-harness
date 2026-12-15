@@ -290,3 +290,33 @@ async def test_single_artifact_command_returns_attachment_part() -> None:
     assert [(part.kind, part.ordinal, part.status) for part in result.parts] == [
         ("ATTACHMENT", 1, "DELIVERED")
     ]
+
+@pytest.mark.parametrize(
+    ("error", "expected_status", "expected_part"),
+    [
+        (SendRejected("40008"), CommandStatus.FAILED, "FAILED"),
+        (SendOutcomeUnknown("no ack"), CommandStatus.UNKNOWN, "UNKNOWN"),
+    ],
+)
+async def test_single_artifact_failure_keeps_attachment_part(
+    error: Exception, expected_status: CommandStatus, expected_part: str
+) -> None:
+    channel = _Channel()
+    attachment = _attachment("a.pdf")
+    channel.artifact_errors[attachment.storage_key] = error
+    command = _command(
+        DeliveryKind.ARTIFACT,
+        text="",
+        artifact=attachment,
+        attachments=(),
+        message_id=None,
+        reply_ref=None,
+    )
+
+    result = await _executor(channel).execute(command)
+
+    assert result.status is expected_status
+    assert [(part.kind, part.ordinal, part.status) for part in result.parts] == [
+        ("ATTACHMENT", 1, expected_part)
+    ]
+
