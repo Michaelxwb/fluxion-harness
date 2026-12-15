@@ -32,7 +32,7 @@ from collections.abc import Mapping
 from typing import Final, Literal
 
 from fastapi import FastAPI
-from muad_agent_core.adjudication.metrics import ADJUDICATION_UNREVIEWED_METRIC
+from muad_agent_core.adjudication.metrics import ADJUDICATION_DECISIONS_METRIC
 from muad_api import declare_metric, inc_counter, install_metrics, set_gauge
 
 AGENT_RUNS_METRIC: Final = "agent_runs_total"
@@ -470,10 +470,10 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         "Platform settings snapshot fetches by caller and result (ok/failed)",
     ),
     (
-        ADJUDICATION_UNREVIEWED_METRIC,
+        ADJUDICATION_DECISIONS_METRIC,
         COUNTER,
-        ("decision", "mode", "on_unavailable"),
-        "High-risk commands executed without review under OBSERVE/FAIL_OPEN, by decision and policy",
+        ("risk_level", "decision", "skip_reason"),
+        "Command adjudication decisions by risk level, decision/action and skip reason",
     ),
     # --- TASK-098：模型、准入、流与交付（此前只留日志的观测点） ---------------------------
     (

@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-#: 宽松档放行但未审核的高危命令计数（OBSERVE / FAIL_OPEN）。
-ADJUDICATION_UNREVIEWED_METRIC = "adjudication_unreviewed_total"
+#: 审核决策计数：`{risk_level, decision, skip_reason}`（替代旧 unreviewed 指标，不双写）。
+ADJUDICATION_DECISIONS_METRIC = "adjudication_decisions_total"
 
 Recorder = Callable[[str, float, dict[str, str]], None]
 

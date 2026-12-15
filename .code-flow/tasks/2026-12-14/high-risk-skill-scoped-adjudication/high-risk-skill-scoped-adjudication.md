@@ -58,7 +58,7 @@
   - policy_evaluate_text PASS exit=0
 ## TASK-002: 风险态 settle + 审核指标替换
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.4.3, #3.5.2, #3.6.3
 - **Scenarios**: S-02, S-03, S-09, S-10, S-15, E-03
@@ -93,7 +93,15 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T04:19:13.574Z] started tests=145b097c19dd
 
+### Verification
+
+- 2026-12-15T04:31:33.067Z PASS commands=4/4 executed=4 deduped=0 elapsed=35720ms tests=145b097c19dd head=87d9a8825a5d dirty=1
+  - settle_risk PASS exit=0
+  - observe_heuristics PASS exit=0
+  - degrade_matrix PASS exit=0
+  - unreviewed_metric PASS exit=0
 ## TASK-003: 数据库迁移 0070（skill.risk_level / run.effective_risk / audit.risk_level）
 
 - **Status**: draft

@@ -197,26 +197,35 @@ def _coerce_domain_mode(value: object) -> DomainMode | None:
     return DomainMode.ENFORCE
 
 
-def settle(settings: AdjudicationSettings, outcome: BackendOutcome) -> AdjudicationAction:
-    """降级矩阵：把 (mode, on_unavailable, 后端结局) 收敛为单一动作。"""
-    if settings.mode is AdjudicationMode.OFF:
-        # 不调审核，直接执行 + 未审核标记；on_unavailable 无意义。
+def settle(
+    mode: DomainMode,
+    outcome: BackendOutcome,
+    risk: str = "normal",
+    *,
+    on_unavailable: OnUnavailable = OnUnavailable.FAIL_CLOSED,
+) -> AdjudicationAction:
+    """降级矩阵：把 (effective_mode, on_unavailable, 后端结局) 收敛为单一动作。
+
+    - `OFF`：不审直接执行（未审）。
+    - `OBSERVE`：只记录不拦（含高危）；allow 放行，其余未审放行。
+    - `ENFORCE` / `HIGH_RISK_ONLY`：按 ENFORCE 矩阵；`HIGH_RISK_ONLY` 的 risk 过滤在触发层。
+    """
+    del risk  # 预留：risk 由触发层与指标消费；动作矩阵本身不区分 high/normal。
+    if mode is DomainMode.OFF:
         return AdjudicationAction.EXECUTE_UNREVIEWED
-    if settings.mode is AdjudicationMode.OBSERVE:
-        # 只审不拦：无论 allow/block/review/unavailable 一律放行 + 未审核/高危审计。
+    if mode is DomainMode.OBSERVE:
         if outcome is BackendOutcome.ALLOW:
             return AdjudicationAction.EXECUTE
         return AdjudicationAction.EXECUTE_UNREVIEWED
-    # ENFORCE
+    # ENFORCE / HIGH_RISK_ONLY
     if outcome is BackendOutcome.ALLOW:
         return AdjudicationAction.EXECUTE
     if outcome is BackendOutcome.BLOCK:
         return AdjudicationAction.BLOCK
     if outcome is BackendOutcome.REVIEW:
         return AdjudicationAction.REVIEW
-    # UNAVAILABLE：按 on_unavailable
-    if settings.on_unavailable is OnUnavailable.FAIL_OPEN:
+    if on_unavailable is OnUnavailable.FAIL_OPEN:
         return AdjudicationAction.EXECUTE_UNREVIEWED
-    if settings.on_unavailable is OnUnavailable.REQUIRE_HUMAN:
+    if on_unavailable is OnUnavailable.REQUIRE_HUMAN:
         return AdjudicationAction.REVIEW
     return AdjudicationAction.FAIL_CLOSED

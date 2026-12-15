@@ -1,4 +1,4 @@
-"""降级矩阵 3×3：settle 纯函数 + policy 在 OFF/OBSERVE/ENFORCE 下的实际行为。"""
+"""降级矩阵：settle(mode,outcome,risk) 纯函数 + policy 在 OFF/OBSERVE/ENFORCE 下的实际行为。"""
 
 from __future__ import annotations
 
@@ -21,13 +21,14 @@ from muad_agent_runtime.application.adjudication import (
     AdjudicationSettings,
     AdjudicationVerdict,
     BackendOutcome,
+    DomainMode,
     OnUnavailable,
     settle,
 )
 from muad_contracts.tool_runtime import ToolRetrySafety
 
 # ---------------------------------------------------------------------------
-# settle 纯函数矩阵
+# settle 纯函数矩阵（mode 为已算好的 effective_mode，on_unavailable 可选）
 # ---------------------------------------------------------------------------
 
 
@@ -37,7 +38,7 @@ from muad_contracts.tool_runtime import ToolRetrySafety
         # OFF 不审、直接执行
         ("OFF", "FAIL_CLOSED", "block", "EXECUTE_UNREVIEWED"),
         ("OFF", "FAIL_OPEN", "unavailable", "EXECUTE_UNREVIEWED"),
-        # OBSERVE 只审不拦
+        # OBSERVE 只审不拦（含高危）
         ("OBSERVE", "FAIL_CLOSED", "allow", "EXECUTE"),
         ("OBSERVE", "FAIL_CLOSED", "block", "EXECUTE_UNREVIEWED"),
         ("OBSERVE", "FAIL_CLOSED", "review", "EXECUTE_UNREVIEWED"),
@@ -50,21 +51,21 @@ from muad_contracts.tool_runtime import ToolRetrySafety
         ("ENFORCE", "FAIL_CLOSED", "unavailable", "FAIL_CLOSED"),
         ("ENFORCE", "REQUIRE_HUMAN", "unavailable", "REVIEW"),
         ("ENFORCE", "FAIL_OPEN", "unavailable", "EXECUTE_UNREVIEWED"),
+        # HIGH_RISK_ONLY 是 ENFORCE 姿态（risk 过滤在触发层）
+        ("HIGH_RISK_ONLY", "FAIL_CLOSED", "allow", "EXECUTE"),
+        ("HIGH_RISK_ONLY", "FAIL_CLOSED", "block", "BLOCK"),
+        ("HIGH_RISK_ONLY", "FAIL_CLOSED", "review", "REVIEW"),
+        ("HIGH_RISK_ONLY", "FAIL_CLOSED", "unavailable", "FAIL_CLOSED"),
     ],
 )
-def test_settle_matrix(mode: str, on_unavail: str, outcome: str, expected: str, monkeypatch) -> None:
-    monkeypatch.setattr("os.environ", {})
-    settings = AdjudicationSettings(
-        mode=AdjudicationMode(mode),
+def test_settle_matrix(mode: str, on_unavail: str, outcome: str, expected: str) -> None:
+    action = settle(
+        DomainMode(mode),
+        BackendOutcome(outcome),
+        "high",
         on_unavailable=OnUnavailable(on_unavail),
-        enabled=True,
     )
-    assert settle(settings, BackendOutcome(outcome)) is AdjudicationAction(expected)
-
-
-def test_disabled_overrides_everything() -> None:
-    settings = AdjudicationSettings(mode=AdjudicationMode.ENFORCE, enabled=False)
-    assert settle(settings, BackendOutcome.BLOCK) is AdjudicationAction.EXECUTE_UNREVIEWED
+    assert action is AdjudicationAction(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -115,14 +116,6 @@ async def test_off_skips_backend_and_allows() -> None:
     policy = _policy(backend, AdjudicationSettings(mode=AdjudicationMode.OFF))
     decision = await policy(_call())
     assert decision == ToolPolicyDecision(True)
-    assert backend.calls == 0
-
-
-async def test_disabled_skips_backend_and_allows() -> None:
-    backend = _Backend(AdjudicationVerdict("block", "no"))
-    policy = _policy(backend, AdjudicationSettings(enabled=False))
-    decision = await policy(_call())
-    assert decision.allowed is True
     assert backend.calls == 0
 
 

@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Any
 
 from muad_contracts.tool_runtime import ToolRetrySafety
+from muad_logging import get_logger
 
 from muad_agent_core.tools import PreparedToolCall, ToolDefinition, ToolEffect, ToolPolicy, ToolPolicyDecision
 
@@ -26,9 +27,9 @@ from .heuristics import classify as _classify_script
 from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED
 from .settings import (
     AdjudicationAction,
-    AdjudicationMode,
     AdjudicationSettings,
     BackendOutcome,
+    DomainMode,
     settle,
 )
 from .signal import ReviewSignal
@@ -36,6 +37,8 @@ from .skill_command import skill_command_text
 
 #: 解析工具定义（按 registry 名）。未注册返回 None（不审，交给 gate/base policy）。
 ResolveDefinition = Callable[[str], ToolDefinition | None]
+
+_LOGGER = get_logger(__name__)
 
 
 def _effective_effect(call: PreparedToolCall, definition: ToolDefinition) -> ToolEffect:
@@ -121,7 +124,12 @@ def _command_text(call: PreparedToolCall) -> str:
     return command if isinstance(command, str) else ""
 
 
-def _build_request(call: PreparedToolCall, definition: ToolDefinition | None) -> AdjudicationRequest:
+def _build_request(
+    call: PreparedToolCall,
+    definition: ToolDefinition | None,
+    *,
+    risk_level: str = "high",
+) -> AdjudicationRequest:
     """从已冻结的 PreparedToolCall 组装送审请求（command_text 即最终下发串）。
 
     `definition` 为 None（退化单测模式）时 effect 按 EXTERNAL 送审。
@@ -134,6 +142,7 @@ def _build_request(call: PreparedToolCall, definition: ToolDefinition | None) ->
         tool_name=call.tool_name,
         source=_call_source(call),
         effect=str(effect),
+        risk_level=risk_level,
     )
 
 
@@ -176,6 +185,24 @@ class AdjudicationPolicy:
     settings: AdjudicationSettings = field(default_factory=AdjudicationSettings)
     #: 无人值守（定时/批量）：review 一律 deny 不挂起（design §3.5.2 情况 B）。
     unattended: bool = False
+    #: 命令所属域（skill/chat/task/egress）；None 时 `effective_mode` 走全局兜底。
+    domain: str | None = None
+    #: 命令风险等级（high/normal）；skill 风险缺失按 high（fail-safe）。
+    risk_level: str = "high"
+
+    def _mode(self) -> DomainMode:
+        return self.settings.effective_mode(self.domain)
+
+    def _record_decision(self, *, risk_level: str, decision: str, skip_reason: str = "") -> None:
+        adjudication_metrics.record_counter(
+            adjudication_metrics.ADJUDICATION_DECISIONS_METRIC,
+            1.0,
+            {
+                "risk_level": risk_level,
+                "decision": decision,
+                "skip_reason": skip_reason,
+            },
+        )
 
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
         if call.call_id in self.rejected_reviews:
@@ -198,8 +225,13 @@ class AdjudicationPolicy:
                 base = await base
             if not base.allowed:
                 return base
-        if self.settings.mode is AdjudicationMode.OFF:
-            # 部署级关闭 / OFF：不审核直接执行（未审核标记由审计落，TASK-008）。
+        if self._mode() is DomainMode.OFF:
+            # OFF（总闸/域关闭）：不审核直接执行，并记录未审决策（skip_reason=mode_off）。
+            self._record_decision(
+                risk_level=self.risk_level,
+                decision="execute_unreviewed",
+                skip_reason="mode_off",
+            )
             return ToolPolicyDecision(True)
         definition = self._definition(call)
         if not self._triggered(call, definition):
@@ -225,7 +257,9 @@ class AdjudicationPolicy:
     async def _adjudicate(
         self, call: PreparedToolCall, definition: ToolDefinition | None
     ) -> ToolPolicyDecision:
-        return await self._adjudicate_request(_build_request(call, definition))
+        return await self._adjudicate_request(
+            _build_request(call, definition, risk_level=self.risk_level)
+        )
 
     async def evaluate_text(
         self,
@@ -234,6 +268,7 @@ class AdjudicationPolicy:
         tool_name: str,
         call_id: str,
         source: str = "SKILL",
+        risk_level: str | None = None,
     ) -> ToolPolicyDecision:
         """以命令文本直接送审（技能/批处理等没有 `PreparedToolCall` 的执行路径）。
 
@@ -244,7 +279,11 @@ class AdjudicationPolicy:
         部署级关闭 / `OFF` 与 `__call__` 同口径：不调后端、不落审核。否则任务/skill
         通道会在 OFF 下仍调用后端并写出一条 review 审计，与 chat 行为不一致。
         """
-        if self.settings.mode is AdjudicationMode.OFF:
+        risk = risk_level if risk_level is not None else self.risk_level
+        if self._mode() is DomainMode.OFF:
+            self._record_decision(
+                risk_level=risk, decision="execute_unreviewed", skip_reason="mode_off"
+            )
             return ToolPolicyDecision(True)
         request = AdjudicationRequest(
             command_id=call_id,
@@ -252,23 +291,43 @@ class AdjudicationPolicy:
             tool_name=tool_name,
             source=source,
             effect=str(ToolEffect.EXTERNAL),
+            risk_level=risk,
         )
         return await self._adjudicate_request(request)
 
     async def _adjudicate_request(self, request: AdjudicationRequest) -> ToolPolicyDecision:
         started = monotonic()
-        # 启发式兜底（FEAT-09）：仅 ENFORCE 生效；block 链直接拦、不进后端；review 作为下限。
-        script_floor = (
-            _classify_script(request.command_text)
-            if self.settings.mode is AdjudicationMode.ENFORCE
-            else None
-        )
+        mode = self._mode()
+        risk = request.risk_level or "high"
+        enforce_like = mode in (DomainMode.ENFORCE, DomainMode.HIGH_RISK_ONLY)
+
+        # 触发层 HIGH_RISK_ONLY 过滤：normal 免审（不调后端），只记录指标。
+        if mode is DomainMode.HIGH_RISK_ONLY and risk != "high":
+            self._record_decision(
+                risk_level=risk, decision="allow", skip_reason="not_high_risk_skill"
+            )
+            return ToolPolicyDecision(True)
+
+        # 启发式兜底（FEAT-09 / FEAT-10）：ENFORCE 类生效；OBSERVE 运行但只记录。
+        heuristic = _classify_script(request.command_text)
+        heuristic_hit = heuristic if (enforce_like or mode is DomainMode.OBSERVE) else None
+        if heuristic_hit is not None:
+            _LOGGER.info(
+                "adjudication heuristic_hit=%s mode=%s risk=%s tool=%s source=%s",
+                heuristic_hit,
+                mode.value,
+                risk,
+                request.tool_name,
+                request.source,
+            )
+        script_floor = heuristic if enforce_like else None
         if script_floor == "block":
             return self._apply(
                 AdjudicationAction.BLOCK,
                 AdjudicationVerdict("block", "阻塞式命令链（内容不可见）", self.adjudicator_ref, "policy"),
                 request,
                 _elapsed_ms(started),
+                risk_level=risk,
             )
         if self.backend is None:
             outcome = BackendOutcome.UNAVAILABLE
@@ -283,15 +342,26 @@ class AdjudicationPolicy:
                     "unavailable", "command adjudicator error", self.adjudicator_ref, "unavailable"
                 )
             outcome = BackendOutcome(verdict.decision)
-        action = settle(self.settings, outcome)
-        # 启发式 review 下限：后端放行也不能掩盖"执行已有脚本"的需确认。
+        action = settle(
+            mode,
+            outcome,
+            risk,
+            on_unavailable=self.settings.on_unavailable,
+        )
+        # 启发式 review 下限：仅 ENFORCE 类；后端放行也不能掩盖"执行已有脚本"的需确认。
         if script_floor == "review" and action in {
             AdjudicationAction.EXECUTE,
             AdjudicationAction.EXECUTE_UNREVIEWED,
         }:
             action = AdjudicationAction.REVIEW
             verdict = _review_verdict(verdict, "执行已有脚本/内容不可见，需人工确认", self.adjudicator_ref)
-        return self._apply(action, verdict, request, _elapsed_ms(started))
+        return self._apply(
+            action,
+            verdict,
+            request,
+            _elapsed_ms(started),
+            risk_level=risk,
+        )
 
     def _apply(
         self,
@@ -299,27 +369,34 @@ class AdjudicationPolicy:
         verdict: AdjudicationVerdict,
         request: AdjudicationRequest,
         latency_ms: int,
+        *,
+        risk_level: str = "normal",
     ) -> ToolPolicyDecision:
         # 审核元数据：policy 是唯一审计组装点，executor 只透传落库（TASK-008）。
+        # 注意：审计列存**后端原始裁决**（verdict.decision），指标 decision 是**最终动作**
+        # （含 execute_unreviewed / unavailable），两者语义不同。
         audit = self._audit_meta(verdict, request, latency_ms)
+        mode = self._mode()
         if action is AdjudicationAction.EXECUTE:
+            self._record_decision(risk_level=risk_level, decision="allow")
             return ToolPolicyDecision(True, audit=audit)
         if action is AdjudicationAction.EXECUTE_UNREVIEWED:
-            # 放行但"未审核"（OBSERVE/FAIL_OPEN）：审计由 TASK-008 落；decision 记实际裁决。
-            # 降级可见性（NFR-SEC-02）：按裁决/档位计数，告警对 `decision!="allow"` 触发。
-            adjudication_metrics.record_counter(
-                adjudication_metrics.ADJUDICATION_UNREVIEWED_METRIC,
-                1.0,
-                {
-                    "decision": verdict.decision,
-                    "mode": self.settings.mode.value,
-                    "on_unavailable": self.settings.on_unavailable.value,
-                },
+            skip_reason = ""
+            if mode is DomainMode.OBSERVE:
+                skip_reason = "mode_observe"
+            elif mode is DomainMode.OFF:
+                skip_reason = "mode_off"
+            self._record_decision(
+                risk_level=risk_level,
+                decision="execute_unreviewed",
+                skip_reason=skip_reason,
             )
             return ToolPolicyDecision(True, audit=audit)
         if action is AdjudicationAction.BLOCK:
+            self._record_decision(risk_level=risk_level, decision="block")
             return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED, audit=audit)
         if action is AdjudicationAction.REVIEW:
+            self._record_decision(risk_level=risk_level, decision="review")
             if self.unattended:
                 # 无人值守：review 一律 deny 不挂起（design §3.5.2 情况 B）。
                 return ToolPolicyDecision(
@@ -331,6 +408,7 @@ class AdjudicationPolicy:
                 final_command_text=request.command_text,
                 audit=audit,
             )
+        self._record_decision(risk_level=risk_level, decision="unavailable")
         return ToolPolicyDecision(
             False,
             verdict.reason or "command adjudicator unavailable",

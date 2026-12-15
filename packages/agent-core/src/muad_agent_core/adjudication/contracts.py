@@ -28,6 +28,8 @@ class AdjudicationRequest:
     tool_name: str
     source: str
     effect: str
+    #: 命令风险等级（high/normal）；skill 风险缺失按 high（fail-safe）。
+    risk_level: str = "high"
 
 
 @dataclass(frozen=True, slots=True)

@@ -95,7 +95,7 @@ def test_resolver_prefers_frozen_then_env_and_validates() -> None:
 
 
 def test_settle_off_without_enabled_field_still_executes_unreviewed() -> None:
-    action = settle(AdjudicationSettings(mode=AdjudicationMode.OFF), BackendOutcome.BLOCK)
+    action = settle(DomainMode.OFF, BackendOutcome.BLOCK)
     assert action.value == "EXECUTE_UNREVIEWED"
 
 
