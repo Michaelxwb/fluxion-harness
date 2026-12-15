@@ -61,9 +61,17 @@ LEFT JOIN LATERAL (
         AND r.tenant_id=d.tenant_id AND NOT r.is_deleted
     WHERE d.tenant_id=root.tenant_id AND d.execution_id=root.id AND NOT d.is_deleted
         AND d.delivery_kind='PUSH' AND d.delivery_key=root.final_key
-        AND (d.status <> 'CANCELLED' OR NOT EXISTS (
-            SELECT 1 FROM task.message_outbox o WHERE o.tenant_id=root.tenant_id
-                AND o.task_id=root.id AND o.message_key=root.final_key AND NOT o.is_deleted
+        AND (d.status <> 'CANCELLED' OR (
+            NOT EXISTS (
+                SELECT 1 FROM task.message_outbox o WHERE o.tenant_id=root.tenant_id
+                    AND o.task_id=root.id AND o.message_key=root.final_key AND NOT o.is_deleted
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM runtime.message_delivery m WHERE m.tenant_id=root.tenant_id
+                    AND m.owner_type='TASK' AND m.owner_id=root.id
+                    AND m.message_key=root.final_key AND m.kind='TASK_RESULT'
+                    AND NOT m.is_deleted
+            )
         ))
 ) facts ON TRUE
 ORDER BY root.id, facts.target_key

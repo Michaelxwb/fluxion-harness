@@ -33,14 +33,14 @@
 | BL-DEL-45 概览失败数 | P1 | 通过 | Console 今日/7 天/30 天失败运行 0/12/79、失败任务 0/7/17、投递失败 0/12/35，与 API/DB 对账一致；UNKNOWN/DEGRADED/静默不计数，legacy 目标行 5 次尝试只计一次。证据 `evidence/audit/overview-failure-counts.txt` |
 | BL-DEL-50 越权取件 | P0 | 部分（同租户越权/撤权通过） | 用户 B 读取 A 的会话/文件均 404；撤销 A 的 Agent 授权后 403，恢复后 200。跨租户由 gateway/console 测试覆盖；本单租户深部署无第二个可登录 WebChat 租户。证据 `evidence/webchat/15-permission-second-user.txt` |
 | BL-DEL-51 下载时重启 Connector | P1 | 通过（验收自动测试） | 真实验收栈慢附件下载中 SIGKILL/重启 Connector：原批次回“本次附件未全部收到，未处理”、不建 Run；重发整批正常建 Run、附件可读、最终回复到达。修复了恢复批次早于新连接认证导致回执丢失的竞态。证据 `evidence/audit/17-bldel51-connector-restart.txt` |
-| BL-DEL-52 升级后存量不重发 | P1 | 阻塞（未执行） | 需要旧版本副本/升级环境准备历史成功、失败、静默、待发、未知样本；当前无升级副本 |
+| BL-DEL-52 升级后存量不重发 | P1 | 单侧通过（无旧副本） | 0068 旧 schema 直灌成功/失败/静默/待发/UNKNOWN（outbox/runtime）矩阵，真实迁移 0069 + cutover 两次：只移交明确未发一条、重复 apply 不增发、已送达/失败/未知/静默不重放；修复 FINAL_MESSAGES_SQL 重复计入 legacy CANCELLED 的读模型缺陷。无旧版本双跑对比。证据 `evidence/audit/18-bldel52-legacy-matrix.txt` |
 | BL-DEL-53 发送中重启/迟到确认/双副本 | P0 | 通过（Connector 重启） | 慢任务执行中重启 Connector，终态 1 条 `DELIVERED`/attempt=1；迟到确认与双副本由 `test_message_delivery_recovery`、`test_delivery_stream` 覆盖 |
 
 ## 覆盖结论
 
 - 通过（含主路径）：23 条（01/02/03/04/06/10/11/12/13/20/21/22/23/31/32/40/41/42/43/44/45/51/53）。
 - 部分覆盖：3 条（05 正文成功+剩余附件取消未真机注入、30 降级链接/只能直传分支未真机跑、50 同租户越权/撤权通过但跨租户未手工建第二租户）。
-- 阻塞/未手工执行：1 条（52 旧版本升级副本）；51 已由真实 Connector/Gateway/Runtime 验收自动测试通过。
+- 阻塞/未手工执行：0 条；51 已由真实 Connector/Gateway/Runtime 验收自动测试通过；52 以旧 schema 混合存量单侧通过（无旧版本双跑对比）。
 - 本轮修复涉及重复交付、取消循环、状态聚合、扇出、UNKNOWN/DEGRADED、旧气泡、日报 report.txt、导出文件名与任务中心展示；回归见任务文档。
 
 ## 环境恢复

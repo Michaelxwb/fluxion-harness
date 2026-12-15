@@ -253,6 +253,193 @@ async def test_cutover_hands_over_only_definite_unsent_external_rows(
 
 
 @pytest.mark.asyncio
+async def test_cutover_mixed_legacy_states_read_model(
+    datastore_at_revision, tmp_path: Path
+) -> None:
+    """单侧存量矩阵：旧 schema 样本经 0069 迁移/cutover 后，只移交明确未发的一条。"""
+    from muad_common.task_delivery import FINAL_MESSAGES_SQL, delivery_summary
+    from muad_contracts import DeliveryRouteInput, delivery_target_key
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from scripts.delivery_cutover import inventory
+
+    info = datastore_at_revision("0068")
+    dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
+    tenant = "tenant-legacy-matrix"
+    conn = await asyncpg.connect(dsn)
+    try:
+        delivered = await _execution(conn, tenant)
+        delivered_route = await _route(conn, tenant, "delivered")
+        await _delivery(conn, tenant, delivered, delivered_route, status="SENT")
+
+        failed = await _execution(conn, tenant)
+        failed_route = await _route(conn, tenant, "failed")
+        await _delivery(conn, tenant, failed, failed_route, status="FAILED")
+
+        pending = await _execution(conn, tenant)
+        pending_route = await _route(conn, tenant, "pending")
+        await _delivery(conn, tenant, pending, pending_route, status="PENDING")
+
+        unknown_outbox = await _execution(conn, tenant)
+        unknown_outbox_route = await _route(conn, tenant, "outbox")
+        await _delivery(conn, tenant, unknown_outbox, unknown_outbox_route, status="PENDING")
+
+        unknown_runtime = await _execution(conn, tenant)
+        unknown_runtime_route = await _route(conn, tenant, "runtime")
+        await _delivery(conn, tenant, unknown_runtime, unknown_runtime_route, status="PENDING")
+
+        silent = await _execution(conn, tenant)
+        await conn.execute(
+            "UPDATE task.task_execution SET result_json=$2::jsonb WHERE id=$1",
+            silent,
+            json.dumps({"result_status": "no_change"}),
+        )
+    finally:
+        await conn.close()
+
+    ini = tmp_path / "alembic.ini"
+    ini.write_text(
+        "[alembic]\n"
+        "script_location = migrations\n"
+        "prepend_sys_path = .\n"
+        f"sqlalchemy.url = {info['database_url']}\n",
+        encoding="utf-8",
+    )
+    _migrate(ini, "upgrade", "0069")
+
+    def target(suffix: str) -> str:
+        route = DeliveryRouteInput.model_validate(
+            {"channel": "WECOM", "bot_id": f"bot-{suffix}", "external_user_id": f"ext-{suffix}"}
+        )
+        return delivery_target_key(route)
+
+    conn = await asyncpg.connect(dsn)
+    try:
+        outbox_key = f"execution:{unknown_outbox}:final"
+        await conn.execute(
+            "INSERT INTO task.message_outbox"
+            " (id, tenant_id, task_id, message_key, kind, target_key, status, attempts)"
+            " VALUES ($1,$2,$3,$4,'TASK_RESULT',$5,'APPLIED',1)",
+            uuid.uuid4(),
+            tenant,
+            unknown_outbox,
+            outbox_key,
+            target("outbox"),
+        )
+        runtime_key = f"execution:{unknown_runtime}:final"
+        await conn.execute(
+            "INSERT INTO runtime.message_delivery"
+            " (id, tenant_id, owner_type, owner_id, message_key, kind, target_key, status)"
+            " VALUES ($1,$2,'TASK',$3,$4,'TASK_RESULT',$5,'UNKNOWN')",
+            uuid.uuid4(),
+            tenant,
+            unknown_runtime,
+            runtime_key,
+            target("runtime"),
+        )
+
+        first = await inventory(conn, [tenant], apply=True)
+        assert first.legacy_pending == 3
+        assert first.legacy_migrated == 1
+        assert first.already_handed_over == 2
+        assert first.ambiguous == []
+
+        statuses = {
+            row["execution_id"]: row["status"]
+            for row in await conn.fetch(
+                "SELECT execution_id, status FROM task.task_delivery WHERE tenant_id=$1",
+                tenant,
+            )
+        }
+        assert statuses == {
+            delivered: "SENT",
+            failed: "FAILED",
+            pending: "CANCELLED",
+            unknown_outbox: "CANCELLED",
+            unknown_runtime: "CANCELLED",
+        }
+        outbox_rows = await conn.fetch(
+            "SELECT task_id, status, message_key FROM task.message_outbox WHERE tenant_id=$1",
+            tenant,
+        )
+        assert {(row["task_id"], row["status"], row["message_key"]) for row in outbox_rows} == {
+            (pending, "PREPARING", f"execution:{pending}:final"),
+            (unknown_outbox, "APPLIED", outbox_key),
+        }
+        runtime_rows = await conn.fetch(
+            "SELECT owner_id, status, message_key FROM runtime.message_delivery"
+            " WHERE tenant_id=$1",
+            tenant,
+        )
+        assert [(row["owner_id"], row["status"], row["message_key"]) for row in runtime_rows] == [
+            (unknown_runtime, "UNKNOWN", runtime_key)
+        ]
+        routes = {
+            row["id"]: row["immediate_route_id"]
+            for row in await conn.fetch(
+                "SELECT id, immediate_route_id FROM task.task_execution WHERE tenant_id=$1",
+                tenant,
+            )
+        }
+        assert routes == {
+            delivered: delivered_route,
+            failed: failed_route,
+            pending: pending_route,
+            unknown_outbox: unknown_outbox_route,
+            unknown_runtime: unknown_runtime_route,
+            silent: None,
+        }
+
+        second = await inventory(conn, [tenant], apply=True)
+        assert second.legacy_pending == 0 and second.legacy_migrated == 0
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.message_outbox WHERE tenant_id=$1", tenant
+        ) == 2
+        assert await conn.fetchval(
+            "SELECT count(*) FROM runtime.message_delivery WHERE tenant_id=$1", tenant
+        ) == 1
+        assert await conn.fetchval(
+            "SELECT count(*) FROM task.task_delivery WHERE tenant_id=$1 AND execution_id=$2",
+            tenant,
+            silent,
+        ) == 0
+    finally:
+        await conn.close()
+
+    engine = create_async_engine(info["database_url"])
+    try:
+        ids = [delivered, failed, pending, unknown_outbox, unknown_runtime, silent]
+        async with engine.connect() as sa_conn:
+            result = await sa_conn.execute(
+                text(FINAL_MESSAGES_SQL), {"tenant_id": tenant, "execution_ids": ids}
+            )
+            grouped: dict[uuid.UUID, list[dict[str, object]]] = {}
+            for row in result.mappings():
+                grouped.setdefault(row["id"], []).append(dict(row))
+        summaries = {
+            execution_id: delivery_summary(
+                grouped.get(execution_id, []),
+                has_outputs=any(
+                    (row.get("artifact_count") or 0) > 0
+                    for row in grouped.get(execution_id, [])
+                ),
+            ).status
+            for execution_id in ids
+        }
+        assert summaries == {
+            delivered: "DELIVERED",
+            failed: "FAILED",
+            pending: "PENDING",
+            unknown_outbox: "UNKNOWN",
+            unknown_runtime: "UNKNOWN",
+            silent: "NOT_PUSHED",
+        }
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_cutover_blocks_ambiguous_legacy_rows(datastore_at_revision) -> None:
     from scripts.delivery_cutover import inventory
 
