@@ -181,7 +181,7 @@ kubectl -n muad create secret generic muad-connector-external \
   --dry-run=client -o yaml | kubectl apply -f -
 
 # 添加MSSW的对接配置
-cat > /tmp/eap.json <<'JSON'
+cat > ./eap.json <<'JSON'
 {
     "mssw": {
         "display_name": "MSSW 智能客服",
@@ -201,7 +201,7 @@ cat > /tmp/eap.json <<'JSON'
 JSON
 
 # patch追加到 muad-external 里面
-B64=$(base64 -w0 /tmp/eap.json)
+B64=$(base64 -w0 ./eap.json)
 kubectl -n muad patch secret muad-external --type merge \
   --patch "{\"data\":{\"EXTERNAL_ASSERTION_PLATFORMS_JSON\":\"${B64}\"}}"
  
