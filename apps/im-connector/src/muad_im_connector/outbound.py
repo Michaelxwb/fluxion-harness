@@ -1338,22 +1338,37 @@ class OutboundRunner:
         self._max_age = max_age_sec
         self._max_attempts = max_attempts
         self._bots: tuple[tuple[str, str], ...] = ()
+        self._bot_set: frozenset[tuple[str, str]] = frozenset()
+        self._bot_streams: dict[tuple[str, str], str] = {}
+        self._stream_bots: dict[str, tuple[str, str]] = {}
         self._cursors: dict[tuple[str, str], str] = {}
         self._attempts: dict[str, int] = {}
         self._retry_after: dict[tuple[str, str], float] = {}
         self._stopped = asyncio.Event()
 
     def set_bots(self, bots: tuple[tuple[str, str], ...]) -> None:
-        self._bots = tuple(sorted(set(bots)))
-        self._cursors = {
-            key: cursor for key, cursor in self._cursors.items() if key in self._bots
+        new_bots = tuple(sorted(set(bots)))
+        if new_bots == self._bots:
+            return
+        self._bots = new_bots
+        self._bot_set = frozenset(new_bots)
+        self._bot_streams = {
+            key: outbound_stream_key_for(*key) for key in new_bots
         }
+        self._stream_bots = {
+            stream_key: key for key, stream_key in self._bot_streams.items()
+        }
+        self._cursors = {
+            key: cursor for key, cursor in self._cursors.items() if key in self._bot_set
+        }
+        prefixes = tuple(f"{tenant}:{bot}:" for tenant, bot in new_bots)
         self._attempts = {
             key: value for key, value in self._attempts.items()
-            if any(key.startswith(f"{tenant}:{bot}:") for tenant, bot in self._bots)
+            if any(key.startswith(prefix) for prefix in prefixes)
         }
         self._retry_after = {
-            key: deadline for key, deadline in self._retry_after.items() if key in self._bots
+            key: deadline for key, deadline in self._retry_after.items()
+            if key in self._bot_set
         }
 
     async def run_forever(self) -> None:
@@ -1371,8 +1386,9 @@ class OutboundRunner:
                 await self._sleep(1.0)
                 continue
             await self._ensure_cursors(bots)
-            if self._bots != bots:
+            if self._bots is not bots:
                 continue
+            stream_bots = self._stream_bots
             now = time.monotonic()
             ready: list[tuple[str, str]] = []
             next_retry: float | None = None
@@ -1389,8 +1405,11 @@ class OutboundRunner:
                         await self._sleep(delay)
                 continue
             streams = {
-                outbound_stream_key_for(tenant, bot): self._cursors[(tenant, bot)]
-                for tenant, bot in ready
+                (
+                    self._bot_streams.get(key)
+                    or outbound_stream_key_for(*key)
+                ): self._cursors[key]
+                for key in ready
             }
             block_ms = 1000
             if next_retry is not None:
@@ -1411,7 +1430,7 @@ class OutboundRunner:
                 continue
             if not response:
                 continue
-            await self._drain(response)
+            await self._drain(response, stream_bots)
 
     async def run_handoffs(self) -> None:
         while not self._stopped.is_set():
@@ -1454,23 +1473,25 @@ class OutboundRunner:
             if key in self._cursors or key in loaded:
                 continue
             stored = await self._redis.get(outbound_cursor_key(tenant, bot))
-            if self._bots != snapshot:
+            if self._bots is not snapshot:
                 return
             loaded[key] = _text(stored) or "0-0"
-        if self._bots != snapshot:
+        if self._bots is not snapshot:
             return
         self._cursors.update(loaded)
 
-    async def _drain(self, response: list[Any]) -> None:
+    async def _drain(
+        self, response: list[Any], stream_bots: Mapping[str, tuple[str, str]]
+    ) -> None:
         """处理一批消息；某 bot 需重试时只停止该 bot 的 Stream 并记录其独立退避时间。"""
         for stream_key, entries in response:
-            key = self._bot_of_stream(_text(stream_key))
+            key = stream_bots.get(_text(stream_key))
             if key is None:
                 continue
             for entry_id, fields in entries:
                 outcome = await self._handle_entry(key, _text(entry_id), _fields(fields))
                 if outcome == "retry":
-                    if key in self._bots:
+                    if key in self._bot_set:
                         self._retry_after[key] = time.monotonic() + OUTBOUND_RETRY_BACKOFF_SEC
                     break
                 await self._advance(key, _text(entry_id))
@@ -1600,13 +1621,6 @@ class OutboundRunner:
     async def _sleep(self, seconds: float) -> None:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
-
-    def _bot_of_stream(self, stream_key: str) -> tuple[str, str] | None:
-        for tenant, bot in self._bots:
-            if stream_key == outbound_stream_key_for(tenant, bot):
-                return tenant, bot
-        return None
-
 
 def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
     mapping: dict[CommandStatus, DeliveryPartStatus] = {
