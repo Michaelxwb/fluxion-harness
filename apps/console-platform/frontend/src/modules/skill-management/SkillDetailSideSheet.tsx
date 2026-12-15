@@ -17,6 +17,8 @@ import {
   type SkillDetail,
   type SkillListItem
 } from './services/skills';
+import { RiskBadge } from './RiskBadge';
+import { RiskEditAction } from './RiskEditAction';
 import { SelectedUserTable } from './SelectedUserTable';
 import { SkillArtifactDetailModal } from './SkillArtifactDetailModal';
 import { SkillArtifactDownloadButton } from './SkillArtifactDownloadButton';
@@ -198,6 +200,20 @@ export function SkillDetailSideSheet(props: SkillDetailSideSheetProps) {
                   {
                     label: t('skill.columns.reviewStatus'),
                     value: <SkillReviewStatusTag status={detail.review_status} />
+                  },
+                  {
+                    label: t('skill.columns.risk'),
+                    value: canManage ? (
+                      <RiskEditAction
+                        skill={{ id: skillId, risk_level: detail.risk_level }}
+                        onUpdated={(next) => {
+                          setDetail((prev) => (prev ? { ...prev, risk_level: next } : prev));
+                          props.onSkillMutated?.();
+                        }}
+                      />
+                    ) : (
+                      <RiskBadge risk={detail.risk_level} />
+                    )
                   },
                   { label: t('skill.columns.platforms'), value: <SkillPlatforms platforms={detail.platforms} /> },
                   { label: t('skill.columns.currentVersion'), value: detail.current_version ?? '-' },

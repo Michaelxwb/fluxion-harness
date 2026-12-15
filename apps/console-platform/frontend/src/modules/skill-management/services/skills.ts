@@ -9,6 +9,7 @@ import type { Page } from '../../user-identity/services/users';
 
 export type SkillSource = 'SYSTEM' | 'ADMIN' | 'USER';
 export type SkillReviewStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUPERSEDED';
+export type SkillRiskLevel = 'high' | 'normal';
 
 export interface SkillListItem {
   id: string;
@@ -23,6 +24,8 @@ export interface SkillListItem {
   review_status: SkillReviewStatus | null;
   user_scope: 'ALL' | 'SELECTED';
   enabled: boolean;
+  /** 旧接口缺失时按 normal 展示。 */
+  risk_level?: SkillRiskLevel;
   current_artifact_id: string | null;
   current_version: string | null;
   execution_mode: string | null;
@@ -116,7 +119,7 @@ export async function getSkill(id: string, options: RequestOptions = {}): Promis
 
 export async function updateSkill(
   id: string,
-  input: { description?: string; enabled?: boolean }
+  input: { description?: string; enabled?: boolean; risk_level?: SkillRiskLevel }
 ): Promise<SkillDetail> {
   return unwrap(await api.put<ApiResponse<SkillDetail>>(`/skills/${id}`, input));
 }
@@ -125,6 +128,7 @@ export interface ImportSkillInput {
   file: File;
   user_scope?: 'ALL' | 'SELECTED';
   source?: 'SYSTEM' | 'ADMIN';
+  risk_level?: SkillRiskLevel;
 }
 
 export async function importSkill(
@@ -135,6 +139,7 @@ export async function importSkill(
   form.append('file', input.file);
   if (input.user_scope) form.append('user_scope', input.user_scope);
   if (input.source) form.append('source', input.source);
+  if (input.risk_level) form.append('risk_level', input.risk_level);
   return unwrap(
     await api.post<ApiResponse<SkillImportResult>>('/skills/import', form, {
       ...options,

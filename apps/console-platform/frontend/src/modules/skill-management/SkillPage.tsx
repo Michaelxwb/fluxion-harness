@@ -15,6 +15,7 @@ import { ErrorState } from '../../components/common/ErrorState';
 import { ModuleToolbar } from '../../components/common/ModuleToolbar';
 import { RemoteTable } from '../../components/common/RemoteTable';
 import { Tips } from '../../components/common/Tips';
+import { RiskBadge } from './RiskBadge';
 import { SkillDeleteConfirm } from './SkillDeleteConfirm';
 import { SkillDetailSideSheet } from './SkillDetailSideSheet';
 import { SkillPlatforms } from './SkillPlatforms';
@@ -255,7 +256,7 @@ export function SkillPage() {
         />
         <RemoteTable<SkillListItem>
           className="skill-table app-table-fit app-table-nowrap"
-          scroll={{ x: 1500 }}
+          scroll={{ x: 1600 }}
           rowKey="id"
           loading={loading}
           columns={[
@@ -282,6 +283,12 @@ export function SkillPage() {
               dataIndex: 'source',
               width: 100,
               render: (value: SkillSource) => <SkillSourceTag source={value} />
+            },
+            {
+              title: t('skill.columns.risk'),
+              dataIndex: 'risk_level',
+              width: 104,
+              render: (value: SkillListItem['risk_level']) => <RiskBadge risk={value} />
             },
             {
               title: t('skill.columns.reviewStatus'),

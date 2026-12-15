@@ -407,12 +407,12 @@
   - skill_risk_api PASS exit=0
 ## TASK-010: Console 前端：skill 风险标记 UI
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-009
 - **Source**: high-risk-skill-scoped-adjudication.frontend.design.md#3.3, #3.4, #3.5
 - **Scenarios**: S-08
 - **Spec-Refs**: rel/harness-rel#RULE-002
-- **Paths**: apps/console-platform/frontend/src/modules/skill-management/SkillImportModal.tsx, apps/console-platform/frontend/src/modules/skill-management/SkillPage.tsx, apps/console-platform/frontend/src/modules/skill-management/SkillDetailSideSheet.tsx, apps/console-platform/frontend/src/modules/skill-management/services/skills.ts, apps/console-platform/frontend/src/locales/zh-CN.json, apps/console-platform/frontend/src/locales/en-US.json, tests/frontend/test_skill_risk_ui_contract.py
+- **Paths**: apps/console-platform/frontend/src/modules/skill-management/SkillImportModal.tsx, apps/console-platform/frontend/src/modules/skill-management/SkillPage.tsx, apps/console-platform/frontend/src/modules/skill-management/SkillDetailSideSheet.tsx, apps/console-platform/frontend/src/modules/skill-management/RiskBadge.tsx, apps/console-platform/frontend/src/modules/skill-management/RiskEditAction.tsx, apps/console-platform/frontend/src/modules/skill-management/services/skills.ts, apps/console-platform/frontend/src/locales/zh-CN.json, apps/console-platform/frontend/src/locales/en-US.json, tests/frontend/test_skill_risk_ui_contract.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -439,7 +439,12 @@
 - [2026-12-14] created (draft)
 
 ---
+- [2026-12-15T06:37:40.944Z] started tests=cb71192df18c
 
+### Verification
+
+- 2026-12-15T06:45:47.124Z PASS commands=1/1 executed=1 deduped=0 elapsed=21263ms tests=cb71192df18c head=d44485dac58e dirty=1
+  - skill_risk_ui_contract PASS exit=0
 ## TASK-011: 可观测收尾与 CI 门禁
 
 - **Status**: draft
