@@ -39,6 +39,16 @@ end
 return 0
 """
 
+# Remove only our own in-flight intent; a higher epoch or terminal receipt stays frozen.
+_CLEAR_DELIVERY_ATTEMPT = """
+if redis.call('HGET', KEYS[1], 'delivery_epoch') == ARGV[1]
+    and redis.call('HGET', KEYS[1], 'status') == 'UNKNOWN' then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
 # Keep the original target after a stream has started, including on redelivery.
 _REMEMBER_MESSAGE = """
 if redis.call('HEXISTS', KEYS[1], 'stream_started_ms') == 1
@@ -473,6 +483,22 @@ class ReplyStore:
             )
             pipe.expire(key, DEFAULT_DELIVERY_TTL_SEC)
             await pipe.execute()
+
+    async def clear_delivery_attempt(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        delivery_epoch: int,
+    ) -> bool:
+        """A retryable pre-send result removes only this epoch's intent marker."""
+        key = self.delivery_key(tenant_id, delivery_key, target_key)
+        result = await cast(
+            Awaitable[Any],
+            self._redis.eval(_CLEAR_DELIVERY_ATTEMPT, 1, key, str(delivery_epoch)),
+        )
+        return bool(result)
 
     async def remember_route(
         self,

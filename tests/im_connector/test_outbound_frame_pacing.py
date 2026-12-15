@@ -55,6 +55,12 @@ class _Replies:
     async def delivery_receipt(self, **_: object) -> None:
         return None
 
+    async def remember_delivery(self, **_: object) -> None:
+        return None
+
+    async def clear_delivery_attempt(self, **_: object) -> bool:
+        return True
+
     async def is_finished(self, **_: object) -> bool:
         return self.finished_flag
 

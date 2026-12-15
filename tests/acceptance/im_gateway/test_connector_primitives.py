@@ -1430,3 +1430,181 @@ async def test_outbound_runner_lost_owner_does_not_write_result_or_cursor(redis:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await owner.release(lease)
+
+
+async def test_runner_cancel_during_attachment_keeps_receipt_and_blocks_resend(
+    redis: Redis,
+) -> None:
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:cancel-during-attachment"
+    entered = asyncio.Event()
+
+    class _BlockingAttachmentChannel(RecordingChannel):
+        async def deliver_artifact_with_target(
+            self,
+            route: DeliveryRouteInput,
+            artifact: AttachmentRef,
+            *,
+            tenant_id: str,
+            run_id: str | None,
+            reply_ref: str | None,
+            file_only: bool = False,
+        ) -> tuple[str, str | None]:
+            entered.set()
+            await asyncio.Event().wait()
+            return "DELIVERED", None
+
+    channel = _BlockingAttachmentChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    runner = OutboundRunner(
+        redis,
+        executor=executor,
+        leases=manager,
+        batch=8,
+        max_age_sec=600,
+        max_attempts=2,
+    )
+    runner.set_bots(((TENANT, BOT),))
+    await redis.delete(
+        outbound_stream_key_for(TENANT, BOT),
+        outbound_cursor_key(TENANT, BOT),
+        outbound_dead_stream_key(),
+    )
+    command = _command(
+        DeliveryKind.TEXT,
+        text="hello",
+        attachments=(_artifact_ref("cancel.pdf"),),
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=1,
+        epoch=lease.epoch,
+    )
+    await redis.xadd(
+        outbound_stream_key_for(TENANT, BOT),
+        {"event": command.model_dump_json()},
+        maxlen=1000,
+        approximate=True,
+    )
+    task = asyncio.create_task(runner.run_forever())
+    placement_key = replies.delivery_inflight_key(TENANT, key, target)
+    receipt_key = replies.delivery_key(TENANT, key, target)
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+        assert await redis.exists(placement_key) == 1
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        assert await redis.exists(placement_key) == 1
+        receipt = await replies.delivery_receipt(
+            tenant_id=TENANT, delivery_key=key, target_key=target
+        )
+        assert receipt is not None and receipt["status"] == "UNKNOWN"
+        assert receipt["delivery_epoch"] == "1"
+        parts = json.loads(receipt["parts"])
+        assert parts[0]["kind"] == "TEXT" and parts[0]["status"] == "DELIVERED"
+
+        replay = await executor.execute(
+            command.model_copy(update={"command_id": uuid.uuid4()})
+        )
+        assert replay.status is CommandStatus.UNKNOWN
+        assert channel.actives == ["hello"]
+    finally:
+        runner.stop()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await redis.delete(placement_key, receipt_key)
+        await manager.release(lease)
+
+
+async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
+    redis: Redis,
+) -> None:
+    from muad_contracts import DeliveryPart
+
+    manager, lease = await _lease(redis, ttl=10.0)
+    replies = ReplyStore(redis)
+    channel = RecordingChannel()
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
+    )
+    runner = OutboundRunner(
+        redis,
+        executor=executor,
+        leases=manager,
+        batch=8,
+        max_age_sec=600,
+        max_attempts=2,
+    )
+    runner.set_bots(((TENANT, BOT),))
+    key = f"execution:{uuid.uuid4()}:final"
+    target = "WECOM:stale-epoch"
+    await replies.remember_delivery(
+        tenant_id=TENANT,
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=5,
+        status="FAILED",
+        code="40008",
+        detail="rejected before dispatch",
+        parts=(
+            DeliveryPart(
+                kind="ATTACHMENT",
+                ordinal=1,
+                status="FAILED",
+                reason_code="40008",
+            ),
+            DeliveryPart(
+                kind="ATTACHMENT",
+                ordinal=2,
+                status="CANCELLED",
+                reason_code="NOT_ATTEMPTED",
+            ),
+        ),
+    )
+    attachments = (_artifact_ref("stale-x.pdf"), _artifact_ref("stale-y.pdf"))
+    old = _command(
+        DeliveryKind.TEXT,
+        text="",
+        attachments=attachments,
+        delivery_key=key,
+        target_key=target,
+        delivery_epoch=2,
+        epoch=lease.epoch,
+    )
+    stale = old.model_copy(update={"command_id": uuid.uuid4(), "delivery_epoch": 3})
+    stream_key = outbound_stream_key_for(TENANT, BOT)
+    await redis.delete(stream_key, outbound_cursor_key(TENANT, BOT), outbound_dead_stream_key())
+    await redis.xadd(
+        stream_key, {"event": old.model_dump_json()}, maxlen=1000, approximate=True
+    )
+    task = asyncio.create_task(runner.run_forever())
+    try:
+        async with asyncio.timeout(5):
+            while not await redis.exists(command_result_key(old.command_id)):
+                await asyncio.sleep(0.05)
+        assert json.loads(await redis.get(command_result_key(old.command_id)))["status"] == "FAILED"
+        receipt = await replies.delivery_receipt(
+            tenant_id=TENANT, delivery_key=key, target_key=target
+        )
+        assert receipt is not None and receipt["delivery_epoch"] == "5"
+
+        await redis.xadd(
+            stream_key, {"event": stale.model_dump_json()}, maxlen=1000, approximate=True
+        )
+        async with asyncio.timeout(5):
+            while not await redis.exists(command_result_key(stale.command_id)):
+                await asyncio.sleep(0.05)
+        assert json.loads(await redis.get(command_result_key(stale.command_id)))["status"] == "FAILED"
+        assert channel.artifacts == []
+    finally:
+        runner.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.release(lease)
+

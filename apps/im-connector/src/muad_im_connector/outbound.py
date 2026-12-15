@@ -347,9 +347,85 @@ class CommandExecutor:
             return lease_or_result
         lease = lease_or_result
         reply_ref, reply_problem = await self._usable_reply(command, lease)
-        return await self._run_command(
+        if command.delivery_key:
+            await self._start_attempt(command)
+        result = await self._run_command(
             command, route_of(command), reply_ref, reply_problem, lease
         )
+        if command.delivery_key:
+            if result.status in _NO_RECEIPT_STATUSES:
+                await self._clear_attempt(command)
+            else:
+                await self.remember_delivery(command, result)
+        return result
+
+    async def _start_attempt(self, command: DeliveryCommand) -> None:
+        await self._replies.remember_delivery(
+            tenant_id=command.tenant_id,
+            delivery_key=command.delivery_key or "",
+            target_key=command.target_key,
+            delivery_epoch=command.delivery_epoch or 0,
+            status=CommandStatus.UNKNOWN.value,
+            code=RESULT_CODE_OUTCOME_UNKNOWN,
+            detail="delivery attempt started",
+            parts=self._intent_parts(command),
+        )
+
+    async def _save_progress(
+        self, command: DeliveryCommand, completed: list[DeliveryPart]
+    ) -> None:
+        if not command.delivery_key:
+            return
+        await self._replies.remember_delivery(
+            tenant_id=command.tenant_id,
+            delivery_key=command.delivery_key,
+            target_key=command.target_key,
+            delivery_epoch=command.delivery_epoch or 0,
+            status=CommandStatus.UNKNOWN.value,
+            code=RESULT_CODE_OUTCOME_UNKNOWN,
+            detail="delivery in progress",
+            parts=self._progress_parts(command, completed),
+        )
+
+    async def _clear_attempt(self, command: DeliveryCommand) -> None:
+        if not command.delivery_key:
+            return
+        await self._replies.clear_delivery_attempt(
+            tenant_id=command.tenant_id,
+            delivery_key=command.delivery_key,
+            target_key=command.target_key,
+            delivery_epoch=command.delivery_epoch or 0,
+        )
+
+    def _intent_parts(self, command: DeliveryCommand) -> tuple[DeliveryPart, ...]:
+        if command.kind is DeliveryKind.ARTIFACT and not command.attachments:
+            return (
+                DeliveryPart(kind="ATTACHMENT", ordinal=1, status="UNKNOWN"),
+            )
+        if command.attachments:
+            return self._progress_parts(command, [])
+        return ()
+
+    def _progress_parts(
+        self, command: DeliveryCommand, completed: list[DeliveryPart]
+    ) -> tuple[DeliveryPart, ...]:
+        parts: list[DeliveryPart] = []
+        has_text = bool(command.text.strip()) or command.kind is DeliveryKind.TERMINAL
+        if has_text:
+            text_part = next((part for part in completed if part.kind == "TEXT"), None)
+            parts.append(
+                text_part
+                or DeliveryPart(kind="TEXT", ordinal=0, status="UNKNOWN")
+            )
+        by_ordinal = {
+            part.ordinal: part for part in completed if part.kind == "ATTACHMENT"
+        }
+        for ordinal in range(1, len(command.attachments) + 1):
+            parts.append(
+                by_ordinal.get(ordinal)
+                or DeliveryPart(kind="ATTACHMENT", ordinal=ordinal, status="UNKNOWN")
+            )
+        return tuple(parts)
 
     async def _receipt_replay(self, command: DeliveryCommand) -> CommandResult | None:
         if not command.delivery_key:
@@ -371,13 +447,11 @@ class CommandExecutor:
                 epoch=0,
             )
         stored, stored_epoch, blocks_new_epoch = parsed
-        if (
-            blocks_new_epoch
-            or command.delivery_epoch is None
-            or stored_epoch >= command.delivery_epoch
-        ):
+        if blocks_new_epoch:
             return stored
-        return None
+        if command.delivery_epoch is None:
+            return stored if stored_epoch > 0 else None
+        return stored if stored_epoch >= command.delivery_epoch else None
 
     def _parse_receipt(
         self, command: DeliveryCommand, receipt: Mapping[str, Any]
@@ -395,8 +469,8 @@ class CommandExecutor:
             parts = validate_parts(
                 tuple(DeliveryPart.model_validate(item) for item in raw_parts)
             )
-            if status is CommandStatus.FAILED and (
-                not parts or any(part.status == "UNKNOWN" for part in parts)
+            if status is CommandStatus.FAILED and any(
+                part.status == "UNKNOWN" for part in parts
             ):
                 raise ValueError("failed receipt lacks definite part evidence")
             fallback_url = receipt.get("fallback_url")
@@ -1043,6 +1117,7 @@ class CommandExecutor:
                 parts.append(part)
             if text_result.status in _MESSAGE_STOP_STATUSES:
                 return self._message_failure(command, lease, text_result, parts, 1)
+            await self._save_progress(command, parts)
         if await self._handoff_state(command) == "closed" or (
             text_result is not None and text_result.detail == "active send (terminal)"
         ):
@@ -1067,6 +1142,8 @@ class CommandExecutor:
             if result.status is CommandStatus.DEGRADED:
                 fallback_url = fallback_url or result.fallback_url
                 code = code or result.code
+            if index < len(command.attachments):
+                await self._save_progress(command, parts)
         return self._message_result(command, lease, parts, reply_problem, fallback_url, code)
 
     async def _message_text(
@@ -1316,7 +1393,8 @@ class CommandExecutor:
             CommandStatus.DELIVERED,
             CommandStatus.DEGRADED,
             CommandStatus.UNKNOWN,
-        ) and not (result.status is CommandStatus.FAILED and result.parts):
+            CommandStatus.FAILED,
+        ):
             return
         await self._replies.remember_delivery(
             tenant_id=command.tenant_id,
@@ -1447,7 +1525,16 @@ class OutboundRunner:
             if not bots:
                 await self._sleep(1.0)
                 continue
-            await self._ensure_cursors(bots)
+            try:
+                await self._ensure_cursors(bots)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - Redis 故障不退出出站循环
+                logger.warning(
+                    "connector_outbound_cursor_load_failed error=%s", type(exc).__name__
+                )
+                await self._sleep(1.0)
+                continue
             if self._bots is not bots:
                 continue
             stream_bots = self._stream_bots
@@ -1544,12 +1631,29 @@ class OutboundRunner:
             if key is None:
                 continue
             for entry_id, fields in entries:
-                outcome = await self._handle_entry(key, _text(entry_id), _fields(fields))
-                if outcome == "retry":
+                try:
+                    outcome = await self._handle_entry(key, _text(entry_id), _fields(fields))
+                    if outcome == "retry":
+                        if key in self._bot_set:
+                            self._retry_after[key] = (
+                                time.monotonic() + OUTBOUND_RETRY_BACKOFF_SEC
+                            )
+                        break
+                    await self._advance(key, _text(entry_id))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 单条基础设施失败不杀死循环
+                    logger.warning(
+                        "connector_outbound_entry_failed tenant=%s bot=%s error=%s",
+                        key[0],
+                        key[1],
+                        type(exc).__name__,
+                    )
                     if key in self._bot_set:
-                        self._retry_after[key] = time.monotonic() + OUTBOUND_RETRY_BACKOFF_SEC
+                        self._retry_after[key] = (
+                            time.monotonic() + OUTBOUND_RETRY_BACKOFF_SEC
+                        )
                     break
-                await self._advance(key, _text(entry_id))
 
     async def _handle_entry(
         self, bot_key: tuple[str, str], entry_id: str, fields: dict[str, str]
@@ -1563,15 +1667,16 @@ class OutboundRunner:
         placement_owner, early = await self._reserve_placement(command)
         if early is not None:
             return early
-        try:
-            result = await self._executor.execute(command)
-        except BaseException:
-            if placement_owner is not None:
-                await self._release_placement(command, placement_owner)
-            raise
-        await self._executor.remember_delivery(command, result)
+        result = await self._executor.execute(command)
         if placement_owner is not None and result.status in _PLACEMENT_RELEASED_STATUSES:
-            await self._release_placement(command, placement_owner)
+            try:
+                await self._release_placement(command, placement_owner)
+            except Exception as exc:  # noqa: BLE001 - 结果已持久化，占位过期兜底
+                logger.warning(
+                    "connector_outbound_release_failed command_id=%s error=%s",
+                    command.command_id,
+                    type(exc).__name__,
+                )
         return await self._settle_entry(bot_key, command, fields, result)
 
     async def _decode_entry(
@@ -1708,6 +1813,17 @@ def _part_status(status: CommandStatus) -> DeliveryPartStatus | None:
         CommandStatus.EXPIRED: "CANCELLED",
     }
     return mapping.get(status)
+
+
+_NO_RECEIPT_STATUSES = frozenset(
+    {
+        CommandStatus.ACCEPTED,
+        CommandStatus.RETRY,
+        CommandStatus.FENCED,
+        CommandStatus.EXPIRED,
+        CommandStatus.DUPLICATE,
+    }
+)
 
 
 _PLACEMENT_RELEASED_STATUSES = frozenset(
