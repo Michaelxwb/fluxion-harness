@@ -447,7 +447,13 @@ async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
             leases=SimpleNamespace(  # type: ignore[arg-type]
                 read=AsyncMock(return_value=BotLease(TENANT, BOT_ID, "connector-1", 1, 0))
             ),
-            replies=SimpleNamespace(delivery_receipt=AsyncMock(return_value=None)),  # type: ignore[arg-type]
+            replies=SimpleNamespace(  # type: ignore[arg-type]
+                delivery_receipt=AsyncMock(return_value=None),
+                remember_delivery=AsyncMock(return_value=True),
+                clear_delivery_attempt=AsyncMock(return_value=True),
+                reserve_delivery=AsyncMock(return_value=True),
+                release_delivery=AsyncMock(return_value=True),
+            ),
         )
         result = await executor.execute(DeliveryCommand.model_validate_json(command.model_dump_json()))
 

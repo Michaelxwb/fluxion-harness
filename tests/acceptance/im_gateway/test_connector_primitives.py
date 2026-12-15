@@ -749,7 +749,7 @@ async def test_outbound_runner_consumes_command_and_writes_result(redis: Redis) 
         adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
     )
     runner = OutboundRunner(
-        redis, executor=executor, leases=manager, batch=8, max_age_sec=600, max_attempts=2
+        redis, executor=executor, leases=manager, batch=8, max_age_sec=600
     )
     runner.set_bots(((TENANT, BOT),))
     command = _command(DeliveryKind.TEXT, reply_ref="req-1", epoch=lease.epoch, text="runner")
@@ -811,7 +811,7 @@ async def test_outbound_runner_deduplicates_same_command_id(redis: Redis) -> Non
         adapter=channel, leases=manager, replies=replies, owner_id=manager.owner_id
     )
     runner = OutboundRunner(
-        redis, executor=executor, leases=manager, batch=8, max_age_sec=600, max_attempts=2
+        redis, executor=executor, leases=manager, batch=8, max_age_sec=600
     )
     runner.set_bots(((TENANT, BOT),))
     command = _command(
@@ -895,7 +895,6 @@ async def test_outbound_runner_retries_until_bot_connection_is_ready(redis: Redi
         leases=manager,
         batch=8,
         max_age_sec=600,
-        max_attempts=2,
     )
     runner.set_bots(((TENANT, BOT),))
     command = _command(DeliveryKind.TEXT, text="wait-connection", epoch=lease.epoch)
@@ -953,7 +952,7 @@ async def test_outbound_runner_ready_bot_is_not_starved_by_backoff_bot(redis: Re
         owner_id=manager.owner_id,
     )
     runner = OutboundRunner(
-        redis, executor=executor, leases=manager, batch=8, max_age_sec=600, max_attempts=2
+        redis, executor=executor, leases=manager, batch=8, max_age_sec=600
     )
     runner.set_bots(((TENANT, backoff_bot), (TENANT, ready_bot)))
     blocked = _command(DeliveryKind.TEXT, bot_id=backoff_bot, text="blocked")
@@ -1011,7 +1010,7 @@ async def test_outbound_runner_backoff_bot_does_not_throttle_ready_bot_throughpu
         adapter=channel, leases=manager, replies=ReplyStore(redis), owner_id=manager.owner_id
     )
     runner = OutboundRunner(
-        redis, executor=executor, leases=manager, batch=1, max_age_sec=600, max_attempts=2
+        redis, executor=executor, leases=manager, batch=1, max_age_sec=600
     )
     runner.set_bots(((TENANT, backoff_bot), (TENANT, ready_bot)))
     blocked = _command(DeliveryKind.TEXT, bot_id=backoff_bot, text="blocked")
@@ -1315,7 +1314,6 @@ async def test_outbound_runner_failed_delivery_releases_placement_for_retry(
         leases=manager,
         batch=8,
         max_age_sec=600,
-        max_attempts=2,
     )
     runner.set_bots(((TENANT, BOT),))
     first = _command(
@@ -1409,7 +1407,6 @@ async def test_outbound_runner_lost_owner_does_not_write_result_or_cursor(redis:
         leases=loser,
         batch=8,
         max_age_sec=600,
-        max_attempts=2,
     )
     runner.set_bots(((TENANT, BOT),))
     command = _command(DeliveryKind.TEXT, text="not-mine", epoch=lease.epoch)
@@ -1466,7 +1463,6 @@ async def test_runner_cancel_during_attachment_keeps_receipt_and_blocks_resend(
         leases=manager,
         batch=8,
         max_age_sec=600,
-        max_attempts=2,
     )
     runner.set_bots(((TENANT, BOT),))
     await redis.delete(
@@ -1539,7 +1535,6 @@ async def test_stale_receipt_replay_does_not_lower_epoch_or_allow_resend(
         leases=manager,
         batch=8,
         max_age_sec=600,
-        max_attempts=2,
     )
     runner.set_bots(((TENANT, BOT),))
     key = f"execution:{uuid.uuid4()}:final"
@@ -1647,6 +1642,16 @@ def _stored_part(kind: str, ordinal: int, status: str) -> dict[str, object]:
             "hello",
             1,
             [_stored_part("ATTACHMENT", 1, "FAILED")],
+            None,
+        ),
+        (
+            "FAILED",
+            "hello",
+            1,
+            [
+                _stored_part("ATTACHMENT", 0, "FAILED"),
+                _stored_part("TEXT", 1, "CANCELLED"),
+            ],
             None,
         ),
     ],

@@ -64,7 +64,6 @@ def _runner(redis: _BlockingRedis) -> OutboundRunner:
         leases=object(),  # type: ignore[arg-type]
         batch=8,
         max_age_sec=600,
-        max_attempts=2,
     )
 
 

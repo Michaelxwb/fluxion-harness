@@ -50,13 +50,19 @@ def test_aggregate_parts_table(parts: list[DeliveryPart], expected: str) -> None
     assert aggregate_parts([]) is None
 
 
-def test_parts_must_be_contiguous_unique_and_bounded() -> None:
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [part("TEXT", 1, "DELIVERED")],
+        [part("ATTACHMENT", 2, "DELIVERED")],
+        [part("ATTACHMENT", 1, "DELIVERED"), part("ATTACHMENT", 1, "FAILED")],
+        [part("ATTACHMENT", 0, "FAILED"), part("TEXT", 1, "CANCELLED")],
+        [part("ATTACHMENT", 0, "DELIVERED")],
+    ],
+)
+def test_parts_must_be_contiguous_unique_and_bounded(parts: list[DeliveryPart]) -> None:
     with pytest.raises(ReceiptError):
-        validate_parts([part("TEXT", 1, "DELIVERED")])
-    with pytest.raises(ReceiptError):
-        validate_parts([part("ATTACHMENT", 2, "DELIVERED")])
-    with pytest.raises(ReceiptError):
-        validate_parts([part("ATTACHMENT", 1, "DELIVERED"), part("ATTACHMENT", 1, "FAILED")])
+        validate_parts(parts)
 
 
 @pytest.mark.parametrize(

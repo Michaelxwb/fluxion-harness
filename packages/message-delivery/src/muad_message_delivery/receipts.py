@@ -57,6 +57,10 @@ def validate_parts(parts: Sequence[DeliveryPart]) -> tuple[DeliveryPart, ...]:
     for part in parts:
         if part.status not in _PART_STATUSES:
             raise ReceiptError("unknown delivery part status")
+        if part.kind == "TEXT" and part.ordinal != 0:
+            raise ReceiptError("TEXT part must use ordinal 0")
+        if part.kind == "ATTACHMENT" and part.ordinal < 1:
+            raise ReceiptError("ATTACHMENT part must start at ordinal 1")
     ordinals = [part.ordinal for part in parts]
     if len(set(ordinals)) != len(ordinals):
         raise ReceiptError("duplicate delivery part ordinal")

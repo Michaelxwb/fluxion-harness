@@ -1470,9 +1470,8 @@ class OutboundRunner:
         leases: RedisLeaseManager,
         batch: int = 64,
         max_age_sec: int = 600,
-        max_attempts: int = 3,
     ) -> None:
-        if batch < 1 or max_age_sec < 1 or max_attempts < 1:
+        if batch < 1 or max_age_sec < 1:
             raise ValueError("outbound limits must be positive")
         self._redis = redis
         self._executor = executor
