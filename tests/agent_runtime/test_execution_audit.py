@@ -713,6 +713,9 @@ def _mcp_request(enabled: bool) -> object:
         adjudication=AdjudicationSettings(
             mode=AdjudicationMode.ENFORCE if enabled else AdjudicationMode.OFF
         ),
+        skills=[],
+        effective_risk=None,
+        run_context=None,
         mcp_servers=[],
         credentials=SimpleNamespace(mcp_secrets={}),
         checkpoint=None,

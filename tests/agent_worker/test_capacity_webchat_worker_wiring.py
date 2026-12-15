@@ -252,6 +252,7 @@ def _snapshot(
 ) -> dict[str, Any]:
     snapshot: dict[str, Any] = {
         "schema_version": 1,
+        "argv": ["probe"],
         "skills": [
             {
                 "artifact_id": str(skill_artifact_id),

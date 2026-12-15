@@ -92,7 +92,10 @@ def test_skill_path_builds_no_model_request() -> None:
         assert not forbidden, f"{relative} 构建模型请求的依赖：{sorted(forbidden)}"
     assert seen, "SKILL 路径至少应当依赖 Skill 执行面（否则这条断言是空转）"
     assert all(
-        module.startswith(("muad_agent_core.skill", "muad_agent_core.sandbox")) for module in seen
+        module.startswith(
+            ("muad_agent_core.skill", "muad_agent_core.sandbox", "muad_agent_core.adjudication")
+        )
+        for module in seen
     ), f"SKILL 路径依赖了执行之外的 agent-core 面：{sorted(seen)}"
 
 

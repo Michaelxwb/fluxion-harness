@@ -136,6 +136,7 @@ def _materials(
             "invocation_contract": _contract_for(entrypoint),
         },
         source=SkillSource.ADMIN,
+        risk_level="normal",
     )
     return ScheduleAdmissionMaterials(
         mode=ScheduleMode.SKILL,
