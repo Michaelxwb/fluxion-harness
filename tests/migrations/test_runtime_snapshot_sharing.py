@@ -1,4 +1,4 @@
-"""TASK-004: 0071 RuntimeSnapshot sharing migration preflight, dedupe and schema."""
+"""TASK-004: merged 0070 RuntimeSnapshot sharing preflight, dedupe and schema."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pytest
 
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
-MIGRATION = ROOT / "migrations/versions/0071_runtime_snapshot_sharing.py"
 
 
 def _ini(tmp_path: Path, info: dict[str, str]) -> Path:
@@ -194,10 +193,10 @@ async def _seed_reference_rows(
     }
 
 
-async def test_0071_dedupes_repoints_all_references_and_swaps_schema(
+async def test_0070_dedupes_repoints_all_references_and_swaps_schema(
     datastore_at_revision, tmp_path: Path
 ) -> None:
-    info = datastore_at_revision("0070")
+    info = datastore_at_revision("0069")
     dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
     conn = await asyncpg.connect(dsn)
     try:
@@ -205,7 +204,7 @@ async def test_0071_dedupes_repoints_all_references_and_swaps_schema(
     finally:
         await conn.close()
     ini = _ini(tmp_path, info)
-    _migrate(ini, "upgrade", "0071")
+    _migrate(ini, "upgrade", "0070")
     conn = await asyncpg.connect(dsn)
     try:
         ids = [
@@ -284,7 +283,9 @@ async def test_0071_dedupes_repoints_all_references_and_swaps_schema(
     finally:
         await conn.close()
 
-    _migrate(ini, "downgrade", "0070")
+    failed = _run_migration(ini, "downgrade", "0069")
+    assert failed.returncode != 0
+    assert "LEGACY_MODEL_CONTROL_DROP_IS_IRREVERSIBLE" in failed.stderr
     conn = await asyncpg.connect(dsn)
     try:
         columns = {
@@ -294,21 +295,18 @@ async def test_0071_dedupes_repoints_all_references_and_swaps_schema(
                 "WHERE table_schema='runtime' AND table_name='runtime_snapshot'"
             )
         }
-        assert "run_id" in columns
+        assert "run_id" not in columns
         assert await conn.fetchval(
-            "SELECT to_regclass('runtime.uq_runtime_snapshot_tenant_content_hash')"
-        ) is None
-        assert await conn.fetchval(
-            "SELECT to_regclass('runtime.uq_runtime_snapshot_run_id')::text"
-        ) == "runtime.uq_runtime_snapshot_run_id"
+            "SELECT to_regclass('runtime.uq_runtime_snapshot_tenant_content_hash')::text"
+        ) == "runtime.uq_runtime_snapshot_tenant_content_hash"
     finally:
         await conn.close()
 
 
-async def test_0071_preflight_conflict_aborts_without_changes(
+async def test_0070_preflight_conflict_aborts_without_changes(
     datastore_at_revision, tmp_path: Path
 ) -> None:
-    info = datastore_at_revision("0070")
+    info = datastore_at_revision("0069")
     dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
     conn = await asyncpg.connect(dsn)
     try:
@@ -327,7 +325,7 @@ async def test_0071_preflight_conflict_aborts_without_changes(
     finally:
         await conn.close()
     ini = _ini(tmp_path, info)
-    completed = _run_migration(ini, "upgrade", "0071")
+    completed = _run_migration(ini, "upgrade", "0070")
     assert completed.returncode != 0
     assert "runtime_snapshot preflight conflict" in completed.stderr
     assert "schema_version" in completed.stderr
@@ -351,11 +349,11 @@ async def test_0071_preflight_conflict_aborts_without_changes(
         await conn.close()
 
 
-async def test_0071_works_on_empty_table(datastore_at_revision, tmp_path: Path) -> None:
-    info = datastore_at_revision("0070")
+async def test_0070_works_on_empty_table(datastore_at_revision, tmp_path: Path) -> None:
+    info = datastore_at_revision("0069")
     dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
     ini = _ini(tmp_path, info)
-    _migrate(ini, "upgrade", "0071")
+    _migrate(ini, "upgrade", "0070")
     conn = await asyncpg.connect(dsn)
     try:
         assert await conn.fetchval("SELECT count(*) FROM runtime.runtime_snapshot") == 0

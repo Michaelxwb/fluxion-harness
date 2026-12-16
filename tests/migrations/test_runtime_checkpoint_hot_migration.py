@@ -1,4 +1,4 @@
-"""TASK-015: 0072 running partial indexes/fillfactor and last_checkpoint_id removal."""
+"""TASK-015: merged 0070 running partial indexes/fillfactor and last_checkpoint_id removal."""
 
 from __future__ import annotations
 
@@ -78,10 +78,10 @@ async def _assert_hot_schema(conn: asyncpg.Connection) -> None:
     assert "last_checkpoint_id" not in columns
 
 
-async def test_0072_replaces_running_indexes_sets_fillfactor_and_drops_last_checkpoint_id(
+async def test_0070_replaces_running_indexes_sets_fillfactor_and_drops_last_checkpoint_id(
     datastore_at_revision, tmp_path: Path
 ) -> None:
-    info = datastore_at_revision("0071")
+    info = datastore_at_revision("0069")
     dsn = info["database_url"].replace("postgresql+asyncpg://", "postgresql://")
     conn = await asyncpg.connect(dsn)
     try:
@@ -122,7 +122,7 @@ async def test_0072_replaces_running_indexes_sets_fillfactor_and_drops_last_chec
     finally:
         await conn.close()
     ini = _ini(tmp_path, info)
-    _migrate(ini, "upgrade", "0072")
+    _migrate(ini, "upgrade", "0070")
     conn = await asyncpg.connect(dsn)
     try:
         await _assert_hot_schema(conn)
@@ -132,25 +132,24 @@ async def test_0072_replaces_running_indexes_sets_fillfactor_and_drops_last_chec
     finally:
         await conn.close()
 
-    _migrate(ini, "downgrade", "0071")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "migrations/db_migrate.py",
+            "-c",
+            str(ini),
+            "downgrade",
+            "0069",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert completed.returncode != 0
+    assert "LEGACY_MODEL_CONTROL_DROP_IS_IRREVERSIBLE" in completed.stderr
     conn = await asyncpg.connect(dsn)
     try:
-        assert await conn.fetchval(
-            "SELECT to_regclass('runtime.ix_run_record_running_lease_until')::text"
-        ) == "runtime.ix_run_record_running_lease_until"
-        assert await conn.fetchval(
-            "SELECT to_regclass('task.ix_task_execution_running_lease_until')::text"
-        ) == "task.ix_task_execution_running_lease_until"
-        columns = {
-            row["column_name"]
-            for row in await conn.fetch(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema='task' AND table_name='task_execution'"
-            )
-        }
-        assert "last_checkpoint_id" in columns
-        assert await conn.fetchval(
-            "SELECT to_regclass('runtime.ix_run_record_running')"
-        ) is None
+        await _assert_hot_schema(conn)
     finally:
         await conn.close()

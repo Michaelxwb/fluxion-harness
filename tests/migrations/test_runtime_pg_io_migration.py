@@ -1,4 +1,4 @@
-"""TASK-003: additive PG schema/index migration 0070 upgrade/downgrade."""
+"""Merged 0070 PG schema/index migration (evidence, snapshot sharing, hot schema, legacy drop)."""
 
 from __future__ import annotations
 
@@ -153,17 +153,36 @@ async def test_0070_upgrade_adds_evidence_draft_columns_and_additive_indexes(
             "AND indexname='ix_channel_notification_conversation'"
         )
         assert "INCLUDE (read_at)" in channel_def
-        # Old control tables and old indexes remain for TASK-007 / TASK-015 boundary.
+        # Legacy control tables and old running lease index are removed by merged 0070.
         for table in ("model_capacity", "model_dispatch_state", "model_call_lease"):
             assert await conn.fetchval(
                 "SELECT to_regclass($1)::text", f"runtime.{table}"
-            ) == f"runtime.{table}"
+            ) is None
         assert await conn.fetchval(
             "SELECT to_regclass($1)::text", 'runtime."ix_conversation_tenant_user_agent_update_time"'
-        )
+        ) == "runtime.ix_conversation_tenant_user_agent_update_time"
         assert await conn.fetchval(
             "SELECT to_regclass($1)::text", 'runtime."ix_run_record_running_lease_until"'
-        )
+        ) is None
+        assert await conn.fetchval(
+            "SELECT to_regclass($1)::text", 'runtime."ix_run_record_running"'
+        ) == "runtime.ix_run_record_running"
+        assert await conn.fetchval(
+            "SELECT to_regclass($1)::text", 'task."ix_task_execution_running"'
+        ) == "task.ix_task_execution_running"
+        assert await conn.fetchval(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_schema='task' AND table_name='task_execution' "
+            "AND column_name='last_checkpoint_id'"
+        ) == 0
+        assert await conn.fetchval(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_schema='runtime' AND table_name='runtime_snapshot' "
+            "AND column_name='run_id'"
+        ) == 0
+        assert await conn.fetchval(
+            "SELECT to_regclass('runtime.uq_runtime_snapshot_tenant_content_hash')::text"
+        ) == "runtime.uq_runtime_snapshot_tenant_content_hash"
     finally:
         await conn.close()
 
@@ -197,25 +216,25 @@ async def test_0070_upgrade_adds_evidence_draft_columns_and_additive_indexes(
     finally:
         await conn.close()
 
-    _migrate(ini, "downgrade", "0069")
+    failed = subprocess.run(
+        [sys.executable, "migrations/db_migrate.py", "-c", str(ini), "downgrade", "0069"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert failed.returncode != 0
+    assert "LEGACY_MODEL_CONTROL_DROP_IS_IRREVERSIBLE" in failed.stderr
     conn = await asyncpg.connect(dsn)
     try:
-        assert await conn.fetchval("SELECT to_regclass('runtime.model_call_evidence')") is None
+        assert await conn.fetchval(
+            "SELECT to_regclass('runtime.model_call_evidence')::text"
+        ) == "runtime.model_call_evidence"
         draft_cols = await conn.fetch(
             "SELECT column_name FROM information_schema.columns "
             "WHERE table_schema='control' AND table_name='skill_draft'"
         )
-        assert "test_lease_until" not in {row["column_name"] for row in draft_cols}
-        assert await conn.fetchval(
-            "SELECT to_regclass('runtime.ix_canonical_event_summary')"
-        ) is None
-        assert await conn.fetchval(
-            "SELECT to_regclass('runtime.uq_artifact_output_registration')"
-        ) is None
-        for table in ("model_capacity", "model_dispatch_state", "model_call_lease"):
-            assert await conn.fetchval(
-                "SELECT to_regclass($1)::text", f"runtime.{table}"
-            ) == f"runtime.{table}"
+        assert "test_lease_until" in {row["column_name"] for row in draft_cols}
     finally:
         await conn.close()
 
@@ -230,6 +249,11 @@ def test_0070_revision_chain_and_source_markers() -> None:
         "test_execution_id",
         "uq_artifact_output_registration",
         "ix_canonical_event_summary",
+        "uq_runtime_snapshot_tenant_content_hash",
+        "ix_run_record_running",
+        "last_checkpoint_id",
+        "model_call_lease",
+        "LEGACY_MODEL_CONTROL_DROP_IS_IRREVERSIBLE",
     ):
         assert marker in source
 

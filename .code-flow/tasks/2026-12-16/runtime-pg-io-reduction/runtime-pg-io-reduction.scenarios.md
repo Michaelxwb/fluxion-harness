@@ -8,7 +8,7 @@
 **生产实测约束（2026-12-16，详见 `build/REDIS-ENVIRONMENT.md` / `build/PG-ENVIRONMENT.md`）**
 
 - Redis：`6.2.20` Cluster **4 master + 2 replica**（206/207 有 replica；208/211 无 replica），`volatile-lfu`、无 AOF、`min-replicas-to-write=0`，**配置与拓扑不可修改**；ACL 全通过；同 slot multi-key EVAL、Lua `TIME`/`INFO server`、`SCRIPT LOAD`/`EVALSHA` 已实测通过（EVALSHA p99≈0.89ms）；`WAIT 1` 仅 206/207 可用（约 1.3–2.9ms），208/211 返回 0（约 300ms 超时）。设计使用 `INFO server/run_id` + 控制代际/cooldown，不做全局 `WAIT`，208/211 无副本 master 故障按控制面不可用记录 HA 边界。
-- PG：`15.5` 主库 + streaming/quorum standby；**无 `pg_stat_statements`/`pg_stat_io`**、`track_io_timing=off`、`max_connections=2000`、`shared_buffers≈409MB`、`work_mem=4MB`、`idle_in_transaction_session_timeout=0`；生产 `alembic_version=0067`，仓库 head `0069`。生产 PG 统计计数在两次探针间发生过重置（`xact_commit`/`pg_stat_wal`/表 `n_tup_*` 归零或显著变小，`stats_reset=NULL`）；无后台日志权限，重启/主备切换/统计重置根因暂不可确认，无证据表明应用代码直接导致；行数/重复率类结论以直接 count 为准。
+- PG：`15.5` 主库 + streaming/quorum standby；**无 `pg_stat_statements`/`pg_stat_io`**、`track_io_timing=off`、`max_connections=2000`、`shared_buffers≈409MB`、`work_mem=4MB`、`idle_in_transaction_session_timeout=0`；生产 `alembic_version=0067`，仓库 head `0070`。生产 PG 统计计数在两次探针间发生过重置（`xact_commit`/`pg_stat_wal`/表 `n_tup_*` 归零或显著变小，`stats_reset=NULL`）；无后台日志权限，重启/主备切换/统计重置根因暂不可确认，无证据表明应用代码直接导致；行数/重复率类结论以直接 count 为准。
 - 版本对齐：本地/CI Redis 已统一 `redis:6.2.20`；CI PostgreSQL service 已对齐 `postgres:15.5`；本地共享 `local_postgres` 暂保持 `postgres:15`（15.18），需精确复现生产计划时用独立 15.5 容器/数据目录。
 - 只读探针：`scripts/probe_runtime_redis_control.py`、`scripts/probe_runtime_pg.py`（可在 Runtime Pod 内通过 stdin 执行，均不打印凭据；PG 探针强制只读）。
 
@@ -16,7 +16,7 @@
 
 - 纯代码改造维度：正常路径最终用户功能不变——聊天/企微/WebChat 的消息收发、流式顺序与首字、历史、取消、终态、断线重连，Run/Skill/工具执行与副作用、产物、记忆注入，定时任务调度/重试/等待/人工交互/checkpoint 恢复/结果与通知投递，Console 权限/租户隔离/错误码/提示文案均保持原语义；事件组批、审计微批、终态 SQL 合并、索引、快照共享、读路径优化只改变内部事务/SQL/Redis 形态，不改变用户结果。
 - 故障行为单独定义但**无需用户找运维**：Redis 不可用/切主/重启/无副本节点故障/`run_id` 变化/控制态丢失/OOM/READONLY/CLUSTERDOWN、PG 事务失败、迁移中断等按 S-03/S-04/E-01/E-05..E-12 单独验收；Redis 不可用/自动重建期间模型调用 fail-closed 可重试、不丢事实/不超发/不乱序；恢复由 leader 用 **READ COMMITTED** 配置行 `FOR UPDATE` 恢复栅栏等待在途 reserve 事务结束，再以**新的 SQL 语句**读取两个 PG 集合（open ACTIVE/UNKNOWN + SETTLED retention_until>now UNION ALL，逻辑分窗口/重放）重建（仅初始 lease_until 有效 ACTIVE 恢复，过期保守 UNKNOWN；PG 终态提交前校验身份/状态/证据；SWEEP 覆盖 ACTIVE+UNKNOWN 对账；过期 ACTIVE 无 PG evidence 时触发既有恢复流程（栅栏后仍缺失按未提交绝不派发排除预占/释放容量，PG 失败/事务未结束/真实 UNKNOWN 不直接释放）；完成证据先 PG 后 Redis SETTLE）；**不承诺已续租长调用跨故障续期**，用户无需运维即可重试/继续新对话、询问失败原因并发起新任务（不通过 TTL 清空、无需人工 reset）。
-- 升级口径：生产使用人数极少；发布前发维护通告；窗口内排空旧在途 Run/Task/模型调用并备份，直接升级（含 0067→0069+新迁移：证据表/Draft 占用字段/Snapshot 共享等）；升级完成后用户通过 `/new` 开启新会话即可使用；已完成历史会话/消息/审计/产物按原权限可查可重放。不做 PG↔Redis 双写/双读兼容层，回滚走镜像+备份。
+- 升级口径：生产使用人数极少；发布前发维护通告；窗口内排空旧在途 Run/Task/模型调用并备份，直接升级（含 0067→0069→0070（合并迁移）：证据表/Draft 占用字段/Snapshot 共享等）；升级完成后用户通过 `/new` 开启新会话即可使用；已完成历史会话/消息/审计/产物按原权限可查可重放。不做 PG↔Redis 双写/双读兼容层，回滚走镜像+备份。
 - 代码质量：所有改动有测试（真实 PG 15.5 / Redis 6.2.20 集成 + 故障/迁移/并发测试）、函数 ≤50 行、显式错误处理、无静默吞错、租户存在性检查按租户计数、无未参数化 SQL/硬编码凭据/无 tight-loop 网络调用；验收见 B-05/B-06 与自动化测试；**性能基线为强制完成门禁**（B-02）。
 
 ## S-01 对话 Skill 长循环与实时体验
@@ -95,7 +95,7 @@
 
 **目标**：验证无兼容层的维护窗口升级步骤可执行、历史可追溯、失败可回滚。
 **负责人**：发布负责人 + 运维 + 测试负责人。
-**前提**：目标环境已有旧版本数据（含已完成 Run/Task、审计、快照、历史事件；当前生产为迁移版本 0067，仓库 head 0069）及旧镜像/数据库备份；允许维护窗口；准备升级迁移包与回滚手册。
+**前提**：目标环境已有旧版本数据（含已完成 Run/Task、审计、快照、历史事件；当前生产为迁移版本 0067，仓库 head 0070）及旧镜像/数据库备份；允许维护窗口；准备升级迁移包与回滚手册。
 
 1. 发布维护通告（告知窗口内暂停新会话/新任务，升级完成后通过 `/new` 开启新会话即可使用、历史可查）；按 runbook 停止新受理并排空在途 Run/Task/模型调用，保存旧镜像 tag、配置、数据库备份与排空清单；确认无活跃执行/租约；确认生产 0067 到仓库 0069 及本需求迁移（含证据表/草稿占用字段/快照共享）按顺序纳入。
 2. 执行迁移与升级部署，检查迁移日志/preflight：旧模型实时控制表中无在途占用；`runtime.model_call_evidence` 与恢复/保留索引、`control.skill_draft` 测试占用字段创建；HOT 索引替换与 `fillfactor`、`TaskExecution.last_checkpoint_id` 删列、`runtime_snapshot` 存量去重（逐列内容预检→规范行→三类引用重指向/引用锁→删重复行→去 `run_id`/建 `(tenant_id, content_hash) WHERE is_deleted=false` 唯一→**删除冗余 `ix_runtime_snapshot_content_hash`**，生产 1,649→112 行）、新增 `artifact` 输出登记唯一表达式索引、其余索引补齐、删旧模型 live 表完成；不新建 Run/Task 窄租约表；启动新服务并确认健康/就绪、控制面 READY。
@@ -362,7 +362,7 @@
 
 ## B-04 存量迁移边界（UNKNOWN/历史审计/回滚）
 
-**目标**：验证直接升级前旧 UNKNOWN/在途数据、历史审计与旧快照迁移边界符合定义；覆盖生产 0067→0069 顺序与 Snapshot 共享 93.2% 重复场景。
+**目标**：验证直接升级前旧 UNKNOWN/在途数据、历史审计与旧快照迁移边界符合定义；覆盖生产 0067→0069→0070 顺序与 Snapshot 共享 93.2% 重复场景。
 **负责人**：发布负责人 + 数据/DBA 验收人员。
 **前提**：隔离环境旧版本库中有历史 Run/Task/事件/模型审计/旧快照（含重复 `content_hash`；可用生产比例 1,649→112 造数）、旧模型实时控制表 ACTIVE/UNKNOWN 行、进行中 Run/Task；准备备份/旧镜像与迁移脚本；可用只读 PG 探针 `scripts/probe_runtime_pg.py` 采样。
 
@@ -380,7 +380,7 @@
 **前提**：真实构建产物、真实浏览器与真实服务（隔离或批准的 staging/维护窗口）；覆盖 WebChat、企微、定时任务、Console 管理、产物/通知；准备升级前已完成历史会话/任务/审计/产物样本；隔离环境可注入一次 Redis 控制态丢失。
 
 1. **升级前通告与排空**：确认维护通告明确窗口、暂停新会话/任务、升级完成后通过 `/new` 开启新会话、历史可查；按通告窗口停止新受理并排空旧在途 Run/Task/模型调用；记录旧版本历史会话/任务/审计/产物样本。
-2. **升级与 `/new`**：完成 0067→0069+新增迁移（证据表/草稿占用字段/快照共享）、部署新版本；用户通过 `/new` 新建会话/任务发起对话、Skill 工具、定时任务、产物交付与通知，验证正常可用；不要求跨升级续跑在途会话，不要求故障期零失败。
+2. **升级与 `/new`**：完成 0067→0069→0070（合并迁移：证据表/草稿占用字段/快照共享）、部署新版本；用户通过 `/new` 新建会话/任务发起对话、Skill 工具、定时任务、产物交付与通知，验证正常可用；不要求跨升级续跑在途会话，不要求故障期零失败。
 3. **正常路径功能回归**：对比升级/优化前后用户可见结果——消息内容、首字与流式顺序、过程事件/工具卡片、取消与终态、断线重连、历史分页、任务重试/等待/人工交互/结果、通知与主动推送、产物下载、记忆注入、权限/租户隔离/错误码/文案；确认无功能差异/重复缺失消息/错误入口归属。
 4. **历史可查**：按原权限查询升级前历史会话/消息、Run/Task、模型/工具/egress 审计、产物下载/导出、Snapshot 关联历史；确认可查可重放、数量内容一致，内部 snapshot_id 共享不改变外部结果。
 5. **Redis 控制态丢失后的用户体验（无运维，不承诺在途长调用必续期）**：在隔离窗口注入 Redis 控制态清空/`run_id` 变化；等待恢复栅栏/三分类（两 PG 读取集合）自动重建（leader 自动 READY，无人工 reset）；在途已续租且初始 PG 租约过期的长调用按 UNKNOWN 保守处理而非错误恢复 ACTIVE；用户无需联系运维即可重试/继续新对话、询问 agent“上次为什么失败”（失败错误码/失败事件/审计持久化可读）、发起新任务成功；无需人工清理 UNKNOWN/窗口。
