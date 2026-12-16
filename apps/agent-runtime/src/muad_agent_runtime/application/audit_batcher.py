@@ -31,7 +31,7 @@ from ..metrics import record_outcome
 logger = get_logger(__name__)
 
 AuditTableName = Literal["tool_call_audit", "model_invocation_audit", "egress_audit"]
-AUDIT_WRITE_FAILURES_METRIC = "audit_write_failures_total"
+RUNTIME_AUDIT_WRITE_FAILURES_METRIC = "audit_write_failures_total"
 
 
 class AuditBatcherClosed(RuntimeError):
@@ -152,7 +152,7 @@ def _record_failure(table: str, exc: Exception) -> None:
         "audit_row_failed",
         extra={"table": table, "error_type": type(exc).__name__},
     )
-    record_outcome(AUDIT_WRITE_FAILURES_METRIC, "FAILED", {"table": table})
+    record_outcome(RUNTIME_AUDIT_WRITE_FAILURES_METRIC, "FAILED", {"table": table})
 
 
 class AuditBatcher:
@@ -321,7 +321,7 @@ async def shutdown_process_audit_batchers(
 
 
 __all__ = [
-    "AUDIT_WRITE_FAILURES_METRIC",
+    "RUNTIME_AUDIT_WRITE_FAILURES_METRIC",
     "AuditBatcher",
     "AuditBatcherClosed",
     "AuditEntry",
