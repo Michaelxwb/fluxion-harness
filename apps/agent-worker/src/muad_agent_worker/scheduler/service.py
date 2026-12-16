@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from typing import cast
 
 from muad_common import SharedSettings
+from muad_common.leader_election import LeaderElector
 from muad_contracts import (
     FireStatus,
     SchedulePolicy,
@@ -156,6 +157,8 @@ class SchedulerLoop:
         settings: SharedSettings | None = None,
         deadline_sweeper: DeadlineSweeper | None = None,
         settings_client: PlatformSettingsClient | None = None,
+        leader: LeaderElector | None = None,
+        owner: str = "worker",
     ) -> None:
         self._session_factory = session_factory
         self._materials = materials
@@ -163,6 +166,8 @@ class SchedulerLoop:
         self._settings_client: PlatformSettingsClient = settings_client or NullPlatformSettingsClient()
         self._deadline_sweeper = deadline_sweeper or DeadlineSweeper(session_factory, self._settings)
         self._last_sweep_at: datetime | None = None
+        self._leader = leader
+        self._owner = owner
 
     async def run_forever(self) -> None:
         """两个**互相独立**的循环：到期 Schedule 的执行，与 deadline sweep。
@@ -198,15 +203,24 @@ class SchedulerLoop:
             await asyncio.sleep(self._settings.scheduler_poll_interval_sec)
 
     async def run_sweep_forever(self) -> None:
-        """deadline sweep：与到期扫描并列，慢的外部解析不推迟期限收尾。"""
+        """leader-only deadline sweep：与到期扫描并列，慢的外部解析不推迟期限收尾。"""
+        from muad_common.leader_election import leader_lease
+
+        lease = leader_lease(
+            self._leader, loop_name="worker.scheduler.deadline", owner=self._owner
+        )
         while True:
-            try:
-                await self.sweep_deadlines_if_due()
-            except Exception:
-                logger.exception("deadline_sweep_tick_failed")
-                record_loop_tick("worker.scheduler.deadline", "failed")
-            else:
-                record_loop_tick("worker.scheduler.deadline", "ok")
+            async with lease as acquired:
+                if acquired and await lease.confirm():
+                    try:
+                        await self.sweep_deadlines_if_due()
+                    except Exception:
+                        logger.exception("deadline_sweep_tick_failed")
+                        record_loop_tick("worker.scheduler.deadline", "failed")
+                    else:
+                        record_loop_tick("worker.scheduler.deadline", "ok")
+                else:
+                    record_loop_tick("worker.scheduler.deadline", "ok")
             await asyncio.sleep(self._settings.scheduler_poll_interval_sec)
 
     async def _pg_clock(self) -> datetime:

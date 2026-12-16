@@ -17,6 +17,7 @@ from muad_api import (
 from muad_artifact_store import NfsArtifactStore
 from muad_common import SharedSettings, workspace_policy_from_settings
 from muad_common.db_counters import publish_db_counters
+from muad_common.leader_election import LeaderElector, build_leader_elector
 from muad_contracts import ScheduleStatus, TaskStatus
 from muad_logging import configure_logging, get_logger
 from sqlalchemy import func, select
@@ -68,7 +69,7 @@ from .results.dispatcher import ResultDispatcher, ResultDispatchPolicy
 from .scheduler.client import ConsoleResolveClient
 from .scheduler.service import SchedulerLoop
 from .worker.human_timeouts import HumanTimeoutLoop, HumanTimeoutSweeper
-from .worker.service import WorkerLoop
+from .worker.service import WorkerLoop, default_instance_id
 from .worker.supervision import LoopBody, LoopSupervisor
 from .worker.workspace_maintenance import WorkspaceMaintenanceLoop
 
@@ -108,6 +109,10 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         settings.redis_url, mode=settings.redis_mode, seeds=_seeds
     )
     app.state.cancel_hints = cancel_hints
+    leader = build_leader_elector(
+        settings.redis_url, mode=settings.redis_mode, seeds=_seeds
+    )
+    app.state.leader_elector = leader
     # Redis 只是低延迟 hint：不可用时降级为 PG 扫描，不阻塞就绪；仅作为诊断详情上报。
     app.state.wakeup_mode = "redis" if isinstance(wakeup_notifier, RedisWakeupNotifier) else "disabled"
     # 出站分池：预算唯一来源是启动设置（§3.7），装配根建、装配根关，调用方只借用（TASK-095）。
@@ -142,6 +147,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             cancel_hints,
             wakeup_listener,
             agentic_mcp,
+            leader,
         )
         supervisor.start()
         background.append(asyncio.create_task(_db_counters_loop(), name="worker.db_counters"))
@@ -156,6 +162,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             await supervisor.aclose()
         await wakeup_notifier.aclose()
         await wakeup_listener.aclose()
+        await leader.aclose()
         await cancel_hints.aclose()
         await settings_client.aclose()
         # 退出后不留真实 Setting 源：同进程再次进入（测试/多次 lifespan）回落到空对象，
@@ -186,6 +193,7 @@ def _start_background(
     cancel_hints: CancelHintStore,
     wakeup_listener: WakeupListener,
     agentic_mcp: httpx.AsyncClient,
+    leader: LeaderElector,
 ) -> LoopSupervisor:
     """装配各**独立**循环并交给监督器：领取、维护（回收）、调度、投递、结果发件互不排队尾。
 
@@ -208,6 +216,7 @@ def _start_background(
         mcp_http=agentic_mcp,
         settings_client=settings_client,
     )
+    instance_id = default_instance_id()
     worker = WorkerLoop(
         session_factory,
         settings,
@@ -215,10 +224,10 @@ def _start_background(
         wakeup=wakeup_listener,
         settings_client=settings_client,
         agentic=agentic,
-        # 结果收件箱的只读面：等待前的就绪检查与独立补扫共用同一装配实例（TASK-020）。
         operations=agentic.operations,
-        # 大结果外置：Skill/Agentic 终态前写内部 TOOL_RESULT Artifact（不进入用户下载白名单）。
         artifacts=artifacts,
+        instance_id=instance_id,
+        leader=leader,
     )
     # 有界任务槽：上限来自每进程启动配置（§3.7 WORKER_EXECUTION_CONCURRENCY），装配根注入。
     app.state.worker_loop = worker
@@ -231,6 +240,8 @@ def _start_background(
         ),
         settings,
         settings_client=settings_client,
+        leader=leader,
+        owner=instance_id,
     )
     app.state.scheduler_loop = scheduler
     delivery = DeliveryLoop(
@@ -243,6 +254,7 @@ def _start_background(
             pools.egress,
             service_token=settings.internal_service_token,
         ),
+        wakeup=wakeup_listener,
     )
     app.state.delivery_loop = delivery
     # Task 成功终态的消息发件箱：只把冻结事实交给 Runtime，发送由 message_delivery 泵完成。
@@ -255,14 +267,19 @@ def _start_background(
         ),
         settings,
         settings_client=settings_client,
+        wakeup=wakeup_listener,
     )
     app.state.message_outbox_loop = message_outbox
-    results = _result_dispatcher(session_factory, pools.egress, settings)
+    results = _result_dispatcher(
+        session_factory, pools.egress, settings, wakeup=wakeup_listener
+    )
     app.state.result_dispatcher = results
     # Human 提问超时：与 deadline sweep 并列的独立节拍，节拍沿用同一设置项（不另设同义键）。
     human_timeouts = HumanTimeoutLoop(
         HumanTimeoutSweeper(session_factory),
         interval_sec=settings.task_deadline_sweep_interval_sec,
+        leader=leader,
+        owner=instance_id,
     )
     app.state.human_timeout_loop = human_timeouts
     # 调度历史保留清理：独立节拍（与 Runtime 的保留循环同一维护节拍来源），
@@ -272,9 +289,13 @@ def _start_background(
         settings_client,
         tenant_id=settings.default_tenant_id,
         interval_sec=settings.run_reaper_interval_sec,
+        leader=leader,
+        owner=instance_id,
     )
     app.state.schedule_retention_loop = retention
-    workspace_loop = _workspace_maintenance(settings, session_factory)
+    workspace_loop = _workspace_maintenance(
+        settings, session_factory, leader=leader, owner=instance_id
+    )
     app.state.workspace_maintenance = workspace_loop
     supervisor = _supervisor(settings)
     _register_loops(
@@ -455,6 +476,9 @@ async def _task_state_gauges(
 def _workspace_maintenance(
     settings: SharedSettings,
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    leader: LeaderElector | None = None,
+    owner: str = "worker",
 ) -> WorkspaceMaintenanceLoop | None:
     """workspace 根未挂载时不得启用清理（PRD：PVC 须同时挂 Runtime/Worker）。"""
     layout = workspace_layout_from_settings(settings)
@@ -468,11 +492,17 @@ def _workspace_maintenance(
         session_factory,
         layout,
         interval_sec=settings.run_reaper_interval_sec,
+        leader=leader,
+        owner=owner,
     )
 
 
 def _result_dispatcher(
-    factory: async_sessionmaker[AsyncSession], client: httpx.AsyncClient, settings: SharedSettings
+    factory: async_sessionmaker[AsyncSession],
+    client: httpx.AsyncClient,
+    settings: SharedSettings,
+    *,
+    wakeup: WakeupListener | None = None,
 ) -> ResultDispatcher:
     return ResultDispatcher(
         factory,
@@ -480,6 +510,7 @@ def _result_dispatcher(
         settings.agent_runtime_url,
         service_token=settings.internal_service_token,
         policy=ResultDispatchPolicy.from_settings(settings),
+        wakeup=wakeup,
     )
 
 

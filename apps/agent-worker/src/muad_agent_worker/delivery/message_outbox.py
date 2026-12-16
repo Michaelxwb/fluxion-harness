@@ -32,6 +32,7 @@ from ..application.task_message_outbox import (
     rebuild_outbox_payload,
 )
 from ..infrastructure.models.task import TaskMessageOutbox
+from ..infrastructure.wakeup_hint import WakeupListener
 from ..metrics import MESSAGE_OUTBOX_SETTINGS_FAILURES_METRIC, record_loop_tick
 from .message_outbox_client import (
     MessageOutboxClientProtocol,
@@ -97,6 +98,7 @@ class TaskMessageOutboxLoop:
         *,
         settings_client: PlatformSettingsClient | None = None,
         lease_owner: str | None = None,
+        wakeup: WakeupListener | None = None,
     ) -> None:
         self._sessions = session_factory
         self._client = client
@@ -109,6 +111,7 @@ class TaskMessageOutboxLoop:
         self._settings_failures: dict[str, int] = {}
         #: 租户轮转游标：每轮只推进一个租户，慢租户不能饿死其它租户。
         self._tenant_cursor: str | None = None
+        self._wakeup = wakeup
 
     async def run_forever(self) -> None:
         while True:
@@ -122,7 +125,10 @@ class TaskMessageOutboxLoop:
                 logger.exception("message_outbox_loop_tick_failed")
             else:
                 record_loop_tick("worker.message_outbox", "ok")
-            await asyncio.sleep(self._settings.delivery_poll_interval_sec)
+            if self._wakeup is None:
+                await asyncio.sleep(self._settings.delivery_poll_interval_sec)
+            else:
+                await self._wakeup.wait(self._settings.delivery_poll_interval_sec)
 
     async def run_once(self, *, now: datetime | None = None) -> OutboxOutcome | None:
         moment = now or datetime.now(UTC)

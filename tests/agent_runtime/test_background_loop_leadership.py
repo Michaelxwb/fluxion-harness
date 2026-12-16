@@ -1,0 +1,385 @@
+"""TASK-016: shared Redis leader election, leader-only maintenance and per-Pod HPA gauges.
+
+真实边界：隔离 Redis（standalone 6.2.x）上的 compare-owner Lua；真实 PostgreSQL 上的
+HPA 合并查询计数与每 Pod 指标发布。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import sqlalchemy as sa
+from muad_agent_runtime.application.capacity_metrics import (
+    capacity_metrics_loop,
+    publish_capacity_gauges,
+    read_capacity_gauges,
+)
+from muad_agent_runtime.application.run_events import EventWriter
+from muad_agent_runtime.application.runtime_wakeup import (
+    configure_runtime_wakeup,
+    create_runtime_wakeup_hint,
+)
+from muad_agent_runtime.infrastructure import db as runtime_db
+from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
+from muad_agent_worker.infrastructure.db import get_engine as worker_get_engine
+from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
+from muad_agent_worker.worker.claimer import TaskClaimer
+from muad_api import render_metrics
+from muad_common import SharedSettings
+from muad_common.leader_election import (
+    LeaderUnavailable,
+    NullLeaderElector,
+    RedisLeaderElector,
+    run_leader_only,
+)
+from redis.asyncio import Redis
+from sqlalchemy import event
+from sqlalchemy.engine import Connection, ExecutionContext
+
+from agent_runtime.conftest import TenantContext
+
+pytestmark = pytest.mark.integration
+
+
+async def _redis() -> Redis:
+    client = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+    await client.ping()
+    return client
+
+
+async def _clear_leader_keys() -> None:
+    client = await _redis()
+    try:
+        keys = [key async for key in client.scan_iter(match="muad:leader:*")]
+        if keys:
+            await client.delete(*keys)
+    finally:
+        await client.aclose()
+
+
+def _capture_sql(fragment: str) -> tuple[list[str], Callable[[], None]]:
+    hits: list[str] = []
+    bind = runtime_db.get_engine().sync_engine
+
+    def listener(
+        conn: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: ExecutionContext,
+        executemany: bool,
+    ) -> None:
+        del conn, cursor, parameters, context, executemany
+        if fragment in statement:
+            hits.append(statement)
+
+    event.listen(bind, "before_cursor_execute", listener)
+
+    def stop() -> None:
+        event.remove(bind, "before_cursor_execute", listener)
+
+    return hits, stop
+
+
+class _FlashElector:
+    def __init__(self, *, available: bool = True) -> None:
+        self.available = available
+        self.released = False
+
+    async def acquire(self, **_: object) -> bool:
+        if not self.available:
+            raise LeaderUnavailable("redis down")
+        return True
+
+    async def renew(self, **_: object) -> bool:
+        if not self.available:
+            raise LeaderUnavailable("redis down")
+        return False
+
+    async def release(self, **_: object) -> bool:
+        self.released = True
+        return True
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _seed_run(
+    tenant: TenantContext, *, status: str = "RUNNING"
+) -> tuple[uuid.UUID, uuid.UUID]:
+    async with get_session_factory()() as session:
+        conversation = Conversation(
+            tenant_id=tenant.tenant_id,
+            user_id=tenant.platform_user_id,
+            agent_id=tenant.agent_id,
+            status="ACTIVE",
+            last_seq=0,
+        )
+        session.add(conversation)
+        await session.flush()
+        run = RunRecord(
+            tenant_id=tenant.tenant_id,
+            conversation_id=conversation.id,
+            user_id=tenant.platform_user_id,
+            agent_id=tenant.agent_id,
+            status=status,
+            input_text="leadership",
+            trace_id=uuid.uuid4().hex,
+        )
+        session.add(run)
+        await session.commit()
+        return conversation.id, run.id
+
+
+async def test_redis_leader_compare_owner_exclusive_expiry_and_release() -> None:
+    first = RedisLeaderElector(os.environ["REDIS_URL"])
+    second = RedisLeaderElector(os.environ["REDIS_URL"])
+    loop_name = f"test.loop.{uuid.uuid4().hex[:8]}"
+    try:
+        assert await first.acquire(
+            loop_name=loop_name, scope="default", owner="pod-a", ttl_ms=5_000
+        )
+        assert not await second.acquire(
+            loop_name=loop_name, scope="default", owner="pod-b", ttl_ms=5_000
+        )
+        assert not await second.renew(
+            loop_name=loop_name, scope="default", owner="pod-b", ttl_ms=5_000
+        )
+        assert await first.renew(
+            loop_name=loop_name, scope="default", owner="pod-a", ttl_ms=5_000
+        )
+        assert not await second.release(
+            loop_name=loop_name, scope="default", owner="pod-b"
+        )
+        assert await first.release(loop_name=loop_name, scope="default", owner="pod-a")
+        assert await second.acquire(
+            loop_name=loop_name, scope="default", owner="pod-b", ttl_ms=200
+        )
+        await asyncio.sleep(0.35)
+        assert await first.acquire(
+            loop_name=loop_name, scope="default", owner="pod-a", ttl_ms=5_000
+        )
+        assert not await second.renew(
+            loop_name=loop_name, scope="default", owner="pod-b", ttl_ms=5_000
+        )
+        assert not await second.release(
+            loop_name=loop_name, scope="default", owner="pod-b"
+        )
+        assert await first.renew(
+            loop_name=loop_name, scope="default", owner="pod-a", ttl_ms=5_000
+        )
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+async def test_leader_lease_skips_work_on_lost_token_or_redis_unavailable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[str] = []
+
+    async def work() -> str:
+        calls.append("ran")
+        return "done"
+
+    lost = _FlashElector()
+    with caplog.at_level(logging.WARNING):
+        status, result = await run_leader_only(
+            lost, loop_name="test.lost", owner="pod-a", work=work
+        )
+    assert (status, result) == ("skipped", None)
+    assert calls == []
+    assert "maintenance_leader_lost" in caplog.text
+
+    caplog.clear()
+    down = _FlashElector(available=False)
+    with caplog.at_level(logging.WARNING):
+        status, result = await run_leader_only(
+            down, loop_name="test.down", owner="pod-a", work=work
+        )
+    assert (status, result) == ("skipped", None)
+    assert calls == []
+    assert "maintenance_leader_unavailable" in caplog.text
+
+    status, result = await run_leader_only(
+        NullLeaderElector(), loop_name="test.null", owner="pod-a", work=work
+    )
+    assert (status, result) == ("ok", "done")
+    assert calls == ["ran"]
+
+
+async def test_worker_maintenance_loop_is_leader_only_across_redis_replicas(
+    monkeypatch: pytest.MonkeyPatch,
+    tenant: TenantContext,
+) -> None:
+    from muad_agent_worker.worker.service import WorkerLoop
+
+    await _clear_leader_keys()
+    calls: list[str] = []
+
+    async def fake_reclaim(self: WorkerLoop) -> int:
+        calls.append(self._instance_id)
+        return 0
+
+    monkeypatch.setattr(WorkerLoop, "reclaim_expired", fake_reclaim)
+    settings = SharedSettings(run_reaper_interval_sec=1)
+    elector_a = RedisLeaderElector(os.environ["REDIS_URL"])
+    elector_b = RedisLeaderElector(os.environ["REDIS_URL"])
+    worker_a = WorkerLoop(
+        get_session_factory(), settings, instance_id="worker-a", leader=elector_a
+    )
+    worker_b = WorkerLoop(
+        get_session_factory(), settings, instance_id="worker-b", leader=elector_b
+    )
+    tasks = [
+        asyncio.create_task(worker_a.run_maintenance_forever()),
+        asyncio.create_task(worker_b.run_maintenance_forever()),
+    ]
+    try:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while not calls:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.25)
+        assert len(calls) == 1, f"only one replica may reclaim: {calls}"
+        assert calls[0] in {"worker-a", "worker-b"}
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await elector_a.aclose()
+        await elector_b.aclose()
+        await _clear_leader_keys()
+
+
+async def test_worker_maintenance_stops_when_leader_token_lost(
+    monkeypatch: pytest.MonkeyPatch,
+    tenant: TenantContext,
+) -> None:
+    from muad_agent_worker.worker.service import WorkerLoop
+
+    calls: list[str] = []
+
+    async def fake_reclaim(self: WorkerLoop) -> int:
+        calls.append(self._instance_id)
+        return 0
+
+    monkeypatch.setattr(WorkerLoop, "reclaim_expired", fake_reclaim)
+    settings = SharedSettings(run_reaper_interval_sec=1)
+    worker = WorkerLoop(
+        get_session_factory(),
+        settings,
+        instance_id="worker-lost",
+        leader=_FlashElector(),
+    )
+    task = asyncio.create_task(worker.run_maintenance_forever())
+    try:
+        await asyncio.sleep(0.15)
+        assert calls == [], "leader lost/redis unavailable must skip destructive cleanup"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_hpa_gauges_are_published_per_pod_with_merged_single_query(
+    tenant: TenantContext,
+) -> None:
+    """HPA 指标不因 leader-only 缺失：每次采样只发一条合并 SELECT 并暴露 gauge。"""
+    conversation_id, run_id = await _seed_run(tenant)
+    async with get_session_factory()() as session:
+        await session.execute(
+            sa.update(RunRecord)
+            .where(RunRecord.id == run_id)
+            .values(
+                status="CREATED",
+                queue_stage="WAITING_RUNTIME",
+                queued_at=datetime.now(UTC) - timedelta(seconds=5),
+            )
+        )
+        await session.commit()
+
+    statements, stop = _capture_sql("FROM runtime.run_record")
+    try:
+        gauges = await read_capacity_gauges(
+            get_session_factory(), tenant_id=tenant.tenant_id
+        )
+    finally:
+        stop()
+    assert len(statements) == 1, f"capacity metrics must merge into one SELECT: {statements}"
+    assert gauges.queue_depth["WAITING_RUNTIME"] == 1
+    assert gauges.oldest_queue_age_sec["WAITING_RUNTIME"] >= 4.0
+    assert gauges.open_runs == 1
+    publish_capacity_gauges(gauges)
+    rendered = render_metrics()
+    assert "runtime_queue_depth" in rendered
+    assert "runtime_oldest_queue_age_seconds" in rendered
+    # 容量指标循环不接受 leader 参数：每个 Pod 都独立发布 HPA series。
+    assert "leader" not in capacity_metrics_loop.__code__.co_varnames[
+        : capacity_metrics_loop.__code__.co_argcount
+    ]
+
+    worker_hits: list[str] = []
+    worker_bind = worker_get_engine().sync_engine
+
+    def listener(
+        conn: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: ExecutionContext,
+        executemany: bool,
+    ) -> None:
+        del conn, cursor, parameters, context, executemany
+        if statement.lstrip().upper().startswith("SELECT"):
+            worker_hits.append(statement)
+
+    event.listen(worker_bind, "before_cursor_execute", listener)
+    try:
+        claimer = TaskClaimer(worker_session_factory(), SharedSettings())
+        await claimer.sample_queue_depth()
+    finally:
+        event.remove(worker_bind, "before_cursor_execute", listener)
+    assert len(worker_hits) == 1, f"task_queue_depth sampling must fold clock: {worker_hits}"
+    assert "task_queue_depth" in render_metrics()
+    del conversation_id
+
+
+async def test_runtime_wakeup_hint_broadcasts_via_redis_and_after_commit(
+    tenant: TenantContext,
+) -> None:
+    """PG durable 提交后的轻量 hint：本进程广播 + Redis Pub/Sub，无载荷、不抛回写入路径。"""
+    first = await create_runtime_wakeup_hint(os.environ["REDIS_URL"])
+    second = await create_runtime_wakeup_hint(os.environ["REDIS_URL"])
+    assert first.enabled and second.enabled
+    configure_runtime_wakeup(first)
+    try:
+        await asyncio.sleep(0.25)
+        remote_waiter = asyncio.create_task(second.wait(5))
+        await asyncio.sleep(0.05)
+        await first.notify()
+        await asyncio.wait_for(remote_waiter, timeout=3)
+
+        conversation_id, run_id = await _seed_run(tenant)
+        local_waiter = asyncio.create_task(first.wait(5))
+        await asyncio.sleep(0.05)
+        async with get_session_factory()() as session:
+            await EventWriter(session).append(
+                tenant_id=tenant.tenant_id,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                event_type="RUN_CREATED",
+                payload={"ok": True},
+            )
+            await session.commit()
+        await asyncio.wait_for(local_waiter, timeout=3)
+    finally:
+        configure_runtime_wakeup(None)
+        await first.aclose()
+        await second.aclose()

@@ -13,6 +13,8 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from .runtime_wakeup import arm_runtime_wakeup_on_commit
+
 
 class MessageDeliveryWakeHub:
     def __init__(self) -> None:
@@ -39,6 +41,7 @@ def message_delivery_wake_hub() -> MessageDeliveryWakeHub:
 
 def notify_message_delivery_on_commit(session: AsyncSession) -> None:
     """Wake the pump after this Session commits a new due delivery row."""
+    arm_runtime_wakeup_on_commit(session)
     sync: Session = session.sync_session
     if sync.info.get(_WAKE_REGISTERED):
         return

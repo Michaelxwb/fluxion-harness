@@ -3,7 +3,7 @@
 import asyncio
 import random
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
@@ -82,10 +82,12 @@ class ControlDispatcher:
         service_token: str | None = None,
         policy: ControlDispatchPolicy | None = None,
         instance_id: str | None = None,
+        wakeup: Any = None,
     ) -> None:
         self._factory, self._client, self._url = factory, client, worker_url.rstrip("/")
         self._token, self._policy = service_token, policy or ControlDispatchPolicy()
         self._owner = instance_id or f"control:{uuid4()}"
+        self._wakeup = wakeup
         self._cursor: tuple[datetime, datetime, UUID] | None = None
         if self._policy.lease_sec <= self._policy.timeout_sec:
             raise ValueError("control lease must exceed HTTP timeout")
@@ -100,7 +102,10 @@ class ControlDispatcher:
                 record_outcome(METRIC, "SCAN_FAILED")
             else:
                 record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "control"})
-            await asyncio.sleep(self._policy.poll_sec)
+            if self._wakeup is None:
+                await asyncio.sleep(self._policy.poll_sec)
+            else:
+                await self._wakeup.wait(self._policy.poll_sec)
 
     @staticmethod
     def _now_expr(now: datetime | None):

@@ -47,7 +47,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -528,6 +528,7 @@ async def run_retention_sweep(
     batch_size: int = RETENTION_BATCH_SIZE,
     grace_seconds: float = STAGING_GRACE_SECONDS,
     tenant_id: str | None = None,
+    leader_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> RetentionReport:
     """一次完整的保留清理扫描（独立维护循环的调用点；调用方负责提交）。
 
@@ -535,22 +536,40 @@ async def run_retention_sweep(
     增量，再动可见历史与收件箱，最后清盘上字节），失败即抛出、由循环按既有口径记录并重试。
     `tenant_id=None` 是本部署库的全部租户（运维口径）；按租户维护/验收传具体租户。
     """
-    stream_replay_removed = await cleanup_stream_replay(
-        session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
+    async def still_leader() -> bool:
+        return True if leader_check is None else await leader_check()
+
+    stream_replay_removed = (
+        await cleanup_stream_replay(
+            session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
+        )
+        if await still_leader()
+        else 0
     )
-    history_removed = await cleanup_visible_history(
-        session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
+    history_removed = (
+        await cleanup_visible_history(
+            session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
+        )
+        if await still_leader()
+        else 0
     )
-    notifications_removed = await cleanup_notifications(
-        session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
+    notifications_removed = (
+        await cleanup_notifications(
+            session, policy=policy, batch_size=batch_size, tenant_id=tenant_id
+        )
+        if await still_leader()
+        else 0
     )
-    staging = await cleanup_staging_uploads(
-        session,
-        artifact_root=artifact_root,
-        batch_size=batch_size,
-        grace_seconds=grace_seconds,
-        tenant_id=tenant_id,
-    )
+    if await still_leader():
+        staging = await cleanup_staging_uploads(
+            session,
+            artifact_root=artifact_root,
+            batch_size=batch_size,
+            grace_seconds=grace_seconds,
+            tenant_id=tenant_id,
+        )
+    else:
+        staging = StagingCleanupReport(actions=())
     report = RetentionReport(
         stream_replay_removed=stream_replay_removed,
         history_removed=history_removed,

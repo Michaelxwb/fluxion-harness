@@ -22,6 +22,7 @@ import asyncio
 import uuid
 from datetime import datetime
 
+from muad_common.leader_election import LeaderElector
 from muad_contracts import HumanInteractionStatus, TaskStatus, TerminalStatus
 from muad_logging import get_logger
 from sqlalchemy import select, update
@@ -206,19 +207,37 @@ class HumanTimeoutSweeper:
 class HumanTimeoutLoop:
     """独立节拍：与 deadline sweep 并列、互不排队（两者都不等外部调用）。"""
 
-    def __init__(self, sweeper: HumanTimeoutSweeper, *, interval_sec: int) -> None:
+    def __init__(
+        self,
+        sweeper: HumanTimeoutSweeper,
+        *,
+        interval_sec: int,
+        leader: LeaderElector | None = None,
+        owner: str = "worker",
+    ) -> None:
         self._sweeper = sweeper
         self._interval_sec = interval_sec
+        self._leader = leader
+        self._owner = owner
 
     async def run_forever(self) -> None:
+        from muad_common.leader_election import leader_lease
+
+        lease = leader_lease(
+            self._leader, loop_name="worker.human_timeouts", owner=self._owner
+        )
         while True:
-            try:
-                await self._sweeper.sweep()
-            except Exception:
-                logger.exception("human_timeout_sweep_failed")
-                record_loop_tick("worker.human_timeouts", "failed")
-            else:
-                record_loop_tick("worker.human_timeouts", "ok")
+            async with lease as acquired:
+                if acquired and await lease.confirm():
+                    try:
+                        await self._sweeper.sweep()
+                    except Exception:
+                        logger.exception("human_timeout_sweep_failed")
+                        record_loop_tick("worker.human_timeouts", "failed")
+                    else:
+                        record_loop_tick("worker.human_timeouts", "ok")
+                else:
+                    record_loop_tick("worker.human_timeouts", "ok")
             await asyncio.sleep(self._interval_sec)
 
 

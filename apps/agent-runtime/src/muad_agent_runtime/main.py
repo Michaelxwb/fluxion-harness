@@ -45,6 +45,7 @@ from .application.capacity_metrics import capacity_metrics_loop
 from .application.channel_retention import retention_policy_from_settings, run_retention_sweep
 from .application.continuation_execution import continuation_executor
 from .application.executor import ExecutorFactory, default_executor_factory
+from .application.leader_election import build_leader_elector
 from .application.learning_activation import LearningActivation
 from .application.learning_admin_service import LearningAdminService
 from .application.learning_case_runner import ProductionCaseRunner, database_credentials_resolver
@@ -64,6 +65,10 @@ from .application.model_control_recovery import ModelControlRecovery
 from .application.model_control_sweep import ModelControlSweep
 from .application.run_deadline import expire_runs
 from .application.run_service import expire_queued_runs, reap_abandoned_runs
+from .application.runtime_wakeup import (
+    configure_runtime_wakeup,
+    create_runtime_wakeup_hint,
+)
 from .application.task_artifact_retention import (
     TASK_ARTIFACT_STAGING_GRACE_SEC,
     run_task_artifact_retention,
@@ -181,33 +186,50 @@ async def _model_control_loop(
 model_control_loop = _model_control_loop
 
 
-async def _reaper_loop(interval_sec: float) -> None:
+async def _reaper_loop(
+    interval_sec: float, *, leader: Any = None, owner: str = "runtime"
+) -> None:
+    from .application.leader_election import leader_lease
+
+    lease = leader_lease(leader, loop_name="runtime.reaper", owner=owner)
     while True:
         await asyncio.sleep(interval_sec)
-        try:
-            await reap_abandoned_runs(get_session_factory())
-        except Exception:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "reaper"})
-            logger.exception("run_reaper_failed")
-        else:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "reaper"})
+        async with lease as acquired:
+            if not acquired or not await lease.confirm():
+                continue
+            try:
+                await reap_abandoned_runs(get_session_factory())
+            except Exception:
+                record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "reaper"})
+                logger.exception("run_reaper_failed")
+            else:
+                record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "reaper"})
 
 
-async def _deadline_loop(interval_sec: float) -> None:
+async def _deadline_loop(
+    interval_sec: float, *, leader: Any = None, owner: str = "runtime"
+) -> None:
+    from .application.leader_election import leader_lease
+
+    lease = leader_lease(leader, loop_name="runtime.deadline", owner=owner)
     while True:
-        try:
-            await expire_runs(get_session_factory())
-        except Exception:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "deadline"})
-            logger.exception("run_deadline_sweep_failed")
-        try:
-            # 初始排队期限到期：与「领取」竞争同一状态 CAS，超时后不再调用模型（§3.2）。
-            await expire_queued_runs(get_session_factory())
-        except Exception:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "deadline"})
-            logger.exception("run_queue_deadline_sweep_failed")
-        else:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "deadline"})
+        async with lease as acquired:
+            if not acquired or not await lease.confirm():
+                await asyncio.sleep(interval_sec)
+                continue
+            try:
+                await expire_runs(get_session_factory())
+            except Exception:
+                record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "deadline"})
+                logger.exception("run_deadline_sweep_failed")
+            try:
+                # 初始排队期限到期：与「领取」竞争同一状态 CAS，超时后不再调用模型（§3.2）。
+                await expire_queued_runs(get_session_factory())
+            except Exception:
+                record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "deadline"})
+                logger.exception("run_queue_deadline_sweep_failed")
+            else:
+                record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "deadline"})
         await asyncio.sleep(interval_sec)
 
 
@@ -235,78 +257,104 @@ async def _execution_slot_loop(
             logger.warning("execution_slots_reclaimed", extra={"reclaimed": reclaimed})
 
 
-@db_stage_scope("bg:retention")
 async def _retention_loop(
     interval_sec: float,
     settings_client: ConsolePlatformSettingsClient,
     *,
     tenant_id: str,
     artifact_root: str,
+    leader: Any = None,
+    owner: str = "runtime",
 ) -> None:
-    """保留清理的独立维护循环（TASK-069 的清理本体，不占请求路径）。
+    """保留清理的独立 leader-only 维护循环；各批共享同一租户节拍。"""
+    from .application.leader_election import leader_lease
 
-    每轮取一次平台设置边界（**网络读取在清理事务之外**，锁内不联网），再按有界批量清理历史/
-    流增量/通知/暂存；租户谓词取本部署租户——不用一个租户的设置去删别的租户的数据。单轮失败
-    留痕（`logger.exception`）后继续：清理失败不得静默，也不得杀死循环（§3.7「下一次清理」）。
-    """
+    lease = leader_lease(leader, loop_name="runtime.retention", owner=owner)
     while True:
         await asyncio.sleep(interval_sec)
-        try:
-            snapshot = await settings_client.fetch_snapshot(tenant_id=tenant_id)
-            policy = retention_policy_from_settings(snapshot.settings)
-        except Exception:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "retention"})
-            logger.exception("webchat_retention_settings_failed")
-            continue
-        try:
-            async with get_session_factory()() as session, session.begin():
-                report = await run_retention_sweep(
-                    session, policy=policy, artifact_root=artifact_root, tenant_id=tenant_id
-                )
-        except Exception:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "retention"})
-            logger.exception("webchat_retention_sweep_failed")
-            continue
-        record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "retention"})
-        logger.info("webchat_retention_loop_tick", extra={"summary": report.summary()})
-        # Task 产物的回收由 Runtime owner 做（Worker 不跨 schema 直写）；字节删除在两次短事务
-        # 之间，不持行锁，因此与上面的清理分开、各自成败（§3.5.11，TASK-031）。
-        try:
-            artifacts = await run_task_artifact_retention(
-                get_session_factory(),
+        async with lease as acquired:
+            if not acquired or not await lease.confirm():
+                continue
+            await _retention_tick(
+                settings_client,
+                tenant_id=tenant_id,
+                artifact_root=artifact_root,
+                leader_check=lease.confirm,
+            )
+
+
+@db_stage_scope("bg:retention")
+async def _retention_tick(
+    settings_client: ConsolePlatformSettingsClient,
+    *,
+    tenant_id: str,
+    artifact_root: str,
+    leader_check: Callable[[], Awaitable[bool]] | None = None,
+) -> None:
+    try:
+        snapshot = await settings_client.fetch_snapshot(tenant_id=tenant_id)
+        policy = retention_policy_from_settings(snapshot.settings)
+    except Exception:
+        record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "retention"})
+        logger.exception("webchat_retention_settings_failed")
+        return
+    try:
+        async with get_session_factory()() as session, session.begin():
+            report = await run_retention_sweep(
+                session,
+                policy=policy,
                 artifact_root=artifact_root,
                 tenant_id=tenant_id,
-                execution_history_days=policy.task_execution_history_days,
+                leader_check=leader_check,
             )
-        except Exception:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "task_artifacts"})
-            logger.exception("task_artifact_retention_failed")
-            continue
-        record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "task_artifacts"})
-        if artifacts.removed or artifacts.failed:
-            logger.info("task_artifact_retention_tick", extra={"summary": artifacts.summary()})
-        # 进程退出留下的 `.staging/` 临时文件按宽限期收敛；进行中的复制 mtime 新，不会被删。
-        try:
-            staged_removed = await asyncio.to_thread(
-                NfsArtifactStore(artifact_root).cleanup_staged,
-                older_than_sec=TASK_ARTIFACT_STAGING_GRACE_SEC,
+    except Exception:
+        record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "retention"})
+        logger.exception("webchat_retention_sweep_failed")
+        return
+    record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "retention"})
+    logger.info("webchat_retention_loop_tick", extra={"summary": report.summary()})
+    # Task 产物的回收由 Runtime owner 做（Worker 不跨 schema 直写）；字节删除在两次短事务
+    # 之间，不持行锁，因此与上面的清理分开、各自成败（§3.5.11，TASK-031）。
+    if leader_check is not None and not await leader_check():
+        return
+    try:
+        artifacts = await run_task_artifact_retention(
+            get_session_factory(),
+            artifact_root=artifact_root,
+            tenant_id=tenant_id,
+            execution_history_days=policy.task_execution_history_days,
+        )
+    except Exception:
+        record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "task_artifacts"})
+        logger.exception("task_artifact_retention_failed")
+        return
+    record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "task_artifacts"})
+    if artifacts.removed or artifacts.failed:
+        logger.info("task_artifact_retention_tick", extra={"summary": artifacts.summary()})
+    # 进程退出留下的 `.staging/` 临时文件按宽限期收敛；进行中的复制 mtime 新，不会被删。
+    try:
+        staged_removed = await asyncio.to_thread(
+            NfsArtifactStore(artifact_root).cleanup_staged,
+            older_than_sec=TASK_ARTIFACT_STAGING_GRACE_SEC,
+        )
+    except Exception:
+        record_outcome(
+            RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "task_artifact_staging"}
+        )
+        logger.exception("task_artifact_staging_cleanup_failed")
+    else:
+        if staged_removed:
+            logger.info(
+                "task_artifact_staging_cleaned", extra={"removed": staged_removed}
             )
-        except Exception:
-            record_outcome(
-                RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "task_artifact_staging"}
-            )
-            logger.exception("task_artifact_staging_cleanup_failed")
-        else:
-            if staged_removed:
-                logger.info(
-                    "task_artifact_staging_cleaned", extra={"removed": staged_removed}
-                )
 
 
 def _mount_delivery_pump(
     settings: SharedSettings,
     platform_settings_client: ConsolePlatformSettingsClient,
     pools: RuntimeHttpPools,
+    *,
+    wakeup: Any = None,
 ) -> MessageDeliveryPump:
     """消息级出站投递泵的装配：独立于请求/执行路径（不占执行槽）。
 
@@ -325,6 +373,7 @@ def _mount_delivery_pump(
         TenantMessageDelivery(get_session_factory, platform_settings_client),
         GatewayMessageDeliverySender(client),
         DeliveryPumpPolicy.from_settings(settings),
+        wakeup=wakeup,
     )
 
 
@@ -370,6 +419,8 @@ class _Outbound:
     credentials: ConsoleCredentialsClient
     platform_settings: ConsolePlatformSettingsClient
     dispatcher: ControlDispatcher
+    leader: Any = None
+    wakeup: Any = None
 
 
 async def _build_outbound(app: FastAPI, settings: SharedSettings) -> _Outbound:
@@ -399,21 +450,52 @@ async def _build_outbound(app: FastAPI, settings: SharedSettings) -> _Outbound:
         service_token=settings.internal_service_token,
         client=pools.control,
     )
+    wakeup = await create_runtime_wakeup_hint(
+        settings.redis_url,
+        mode=settings.redis_mode,
+        seeds=[
+            item.strip()
+            for item in (settings.redis_cluster_seeds or "").split(",")
+            if item.strip()
+        ],
+    )
+    configure_runtime_wakeup(wakeup)
+    app.state.runtime_wakeup = wakeup
     dispatcher = ControlDispatcher(
         get_session_factory(),
         pools.control,
         settings.agent_worker_url,
         service_token=settings.internal_service_token,
         policy=ControlDispatchPolicy.from_settings(settings),
+        wakeup=wakeup,
     )
     set_control_dispatcher(dispatcher)
+    leader = build_leader_elector(
+        settings.redis_url,
+        mode=settings.redis_mode,
+        seeds=[
+            item.strip()
+            for item in (settings.redis_cluster_seeds or "").split(",")
+            if item.strip()
+        ],
+    )
+    app.state.leader_elector = leader
     app.state.http_pools = pools
     app.state.resolve_client = resolve
     app.state.credentials_client = credentials
     app.state.platform_settings_client = platform_settings
     app.state.control_dispatcher = dispatcher
     app.state.cancel_hint_store = cancel_hints
-    return _Outbound(pools, cancel_hints, resolve, credentials, platform_settings, dispatcher)
+    return _Outbound(
+        pools,
+        cancel_hints,
+        resolve,
+        credentials,
+        platform_settings,
+        dispatcher,
+        leader,
+        wakeup,
+    )
 
 
 def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) -> list[asyncio.Task[None]]:
@@ -450,10 +532,12 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
         resume,
         instance_id=app.state.instance_id,
         lease_sec=settings.run_lease_sec,
+        wakeup=outbound.wakeup,
     )
     late_results = LateBackgroundResultPump(
         get_session_factory(),
         poll_sec=settings.async_tool_dispatch_poll_sec,
+        wakeup=outbound.wakeup,
     )
     invoker = ConsolidationInvoker(
         get_session_factory(), outbound.credentials, client=outbound.pools.model
@@ -462,6 +546,8 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
     memory = MemorySupervisor(
         ConsolidationWorker(get_session_factory(), invoker),
         instance_id=app.state.instance_id,
+        leader=outbound.leader,
+        wakeup=outbound.wakeup,
     )
     app.state.memory_supervisor = memory
     factory = get_session_factory()
@@ -476,6 +562,8 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
         replay=replay,
         activation=activation,
         interval_sec=float(settings.learning_scheduler_interval_sec),
+        leader=outbound.leader,
+        owner=app.state.instance_id,
     )
     app.state.learning_supervisor = learning
     learning_admin = LearningAdminService(
@@ -487,16 +575,35 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
     )
     app.state.learning_jobs = learning_jobs
     # 出站投递泵：独立于请求/执行路径（不占执行槽、不受请求并发影响），只重试已持久结果。
-    app.state.delivery_pump = _mount_delivery_pump(settings, outbound.platform_settings, outbound.pools)
+    app.state.delivery_pump = _mount_delivery_pump(
+        settings,
+        outbound.platform_settings,
+        outbound.pools,
+        wakeup=outbound.wakeup,
+    )
     loops = (
         (pump.run_forever(), CONTINUATION_LOOP_NAME),
         (late_results.run_forever(), "runtime.late_results"),
         (memory.run_forever(), MEMORY_LOOP_NAME),
         (learning.run_forever(), LEARNING_LOOP_NAME),
         (learning_jobs.run_forever(), LEARNING_JOBS_LOOP_NAME),
-        (_deadline_loop(settings.run_reaper_interval_sec), DEADLINE_LOOP_NAME),
+        (
+            _deadline_loop(
+                settings.run_reaper_interval_sec,
+                leader=outbound.leader,
+                owner=app.state.instance_id,
+            ),
+            DEADLINE_LOOP_NAME,
+        ),
         (outbound.dispatcher.run_forever(), CONTROL_LOOP_NAME),
-        (_reaper_loop(settings.run_reaper_interval_sec), REAPER_LOOP_NAME),
+        (
+            _reaper_loop(
+                settings.run_reaper_interval_sec,
+                leader=outbound.leader,
+                owner=app.state.instance_id,
+            ),
+            REAPER_LOOP_NAME,
+        ),
         # 槽位独立监督循环：与领取/回收/控制各自独立，长任务不阻塞它，它也不阻塞长任务。
         (
             _execution_slot_loop(
@@ -523,6 +630,8 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
                 outbound.platform_settings,
                 tenant_id=settings.default_tenant_id,
                 artifact_root=settings.artifact_root,
+                leader=outbound.leader,
+                owner=app.state.instance_id,
             ),
             RETENTION_LOOP_NAME,
         ),
@@ -673,6 +782,11 @@ async def _stop_loops(tasks: list[asyncio.Task[None]]) -> None:
 async def _close_resources(app: FastAPI, outbound: _Outbound) -> None:
     """收尾：先停泵/槽监督，再关装配根拥有的资源；分池最后关（借用方先停）。"""
     await close_notification_publisher()
+    configure_runtime_wakeup(None)
+    if outbound.leader is not None:
+        await outbound.leader.aclose()
+    if outbound.wakeup is not None:
+        await outbound.wakeup.aclose()
     await app.state.memory_supervisor.close()
     await app.state.learning_supervisor.close()
     await app.state.delivery_pump.close()

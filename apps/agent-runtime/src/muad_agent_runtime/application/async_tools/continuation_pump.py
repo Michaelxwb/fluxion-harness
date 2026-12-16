@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from typing import Any
 from uuid import UUID
 
 from muad_logging import get_logger
@@ -26,9 +27,11 @@ class ContinuationPump:
         lease_sec: int,
         poll_sec: float = 1,
         batch_size: int = 16,
+        wakeup: Any = None,
     ) -> None:
         self._factory, self._supervisor, self._execute = factory, supervisor, execute
         self._instance, self._lease, self._poll, self._batch = instance_id, lease_sec, poll_sec, batch_size
+        self._wakeup = wakeup
 
     async def _claim(self, excluded: frozenset[UUID]) -> tuple[UUID, Callable[[], Awaitable[object]]] | None:
         run = await claim_continuation(
@@ -59,4 +62,7 @@ class ContinuationPump:
                 logger.exception("continuation_pump_failed")
             else:
                 record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "resume"})
-            await asyncio.sleep(self._poll)
+            if self._wakeup is None:
+                await asyncio.sleep(self._poll)
+            else:
+                await self._wakeup.wait(self._poll)

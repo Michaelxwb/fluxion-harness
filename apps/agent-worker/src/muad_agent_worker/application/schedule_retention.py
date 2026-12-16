@@ -46,6 +46,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import sqlalchemy as sa
+from muad_common.leader_election import LeaderElector
 from muad_contracts import TaskStatus
 from muad_logging import get_logger
 from sqlalchemy import Row
@@ -466,6 +467,8 @@ class ScheduleRetentionLoop:
         interval_sec: float,
         batch_size: int = RETENTION_BATCH_SIZE,
         max_batches: int = RETENTION_MAX_BATCHES_PER_TICK,
+        leader: LeaderElector | None = None,
+        owner: str = "worker",
     ) -> None:
         if interval_sec <= 0:
             raise ValueError("schedule retention interval must be positive")
@@ -477,13 +480,22 @@ class ScheduleRetentionLoop:
         self._interval_sec = interval_sec
         self._batch_size = batch_size
         self._max_batches = max_batches
+        self._leader = leader
+        self._owner = owner
 
-    async def run_once(self, *, now: datetime | None = None) -> RetentionTick:
+    async def run_once(
+        self,
+        *,
+        now: datetime | None = None,
+        leader_check: Any = None,
+    ) -> RetentionTick:
         snapshot = await self._settings_client.fetch_snapshot(tenant_id=self._tenant_id)
         settings = resolve_platform_settings(snapshot).schedule
         cursor: RetentionCursor | None = RetentionCursor()
         executions = fires = events = batches = 0
         while cursor is not None and batches < self._max_batches:
+            if leader_check is not None and not await leader_check():
+                break
             async with self._session_factory() as session, session.begin():
                 report = await ScheduleRetentionService(
                     session, batch_size=self._batch_size
@@ -510,28 +522,37 @@ class ScheduleRetentionLoop:
         )
 
     async def run_forever(self) -> None:
-        """独立节拍；单次失败记日志后继续，不杀死循环。"""
+        """leader-only 维护节拍；失败留痕，租约失约/Redis 不可用跳过并告警。"""
+        from muad_common.leader_election import leader_lease
+
+        lease = leader_lease(
+            self._leader, loop_name="worker.schedule_retention", owner=self._owner
+        )
         while True:
-            try:
-                tick = await self.run_once()
-                if tick.executions or tick.fires:
-                    logger.info(
-                        "schedule_retention_tick",
-                        extra={
-                            "executions": tick.executions,
-                            "fires": tick.fires,
-                            "events": tick.events,
-                            "batches": tick.batches,
-                            "settings_revision": tick.settings_revision,
-                        },
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - 维护循环必须继续，失败要留痕
-                logger.exception("schedule_retention_failed")
-                record_loop_tick("worker.schedule_retention", "failed")
-            else:
-                record_loop_tick("worker.schedule_retention", "ok")
+            async with lease as acquired:
+                if acquired and await lease.confirm():
+                    try:
+                        tick = await self.run_once(leader_check=lease.confirm)
+                        if tick.executions or tick.fires:
+                            logger.info(
+                                "schedule_retention_tick",
+                                extra={
+                                    "executions": tick.executions,
+                                    "fires": tick.fires,
+                                    "events": tick.events,
+                                    "batches": tick.batches,
+                                    "settings_revision": tick.settings_revision,
+                                },
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - 维护循环必须继续，失败要留痕
+                        logger.exception("schedule_retention_failed")
+                        record_loop_tick("worker.schedule_retention", "failed")
+                    else:
+                        record_loop_tick("worker.schedule_retention", "ok")
+                else:
+                    record_loop_tick("worker.schedule_retention", "ok")
             await asyncio.sleep(self._interval_sec)
 
 

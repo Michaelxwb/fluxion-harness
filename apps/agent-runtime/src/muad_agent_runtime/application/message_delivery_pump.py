@@ -223,6 +223,7 @@ class MessageDeliveryPump:
         protocol: MessageDeliveryProtocolPort,
         sender: MessageDeliverySenderPort,
         policy: DeliveryPumpPolicy,
+        wakeup: Any = None,
     ) -> None:
         self._sessions = sessions
         self._protocol = protocol
@@ -230,6 +231,7 @@ class MessageDeliveryPump:
         self._policy = policy
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._wake = message_delivery_wake_hub().register()
+        self._wakeup = wakeup
         self._last_settle_at: float | None = None
 
     @property
@@ -344,11 +346,23 @@ class MessageDeliveryPump:
 
     async def _wait_for_wake(self) -> None:
         """Sleep until the poll interval or a committed delivery hint, whichever comes first."""
+        if self._wakeup is None:
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=self._policy.poll_sec)
+            except TimeoutError:
+                pass
+            finally:
+                self._wake.clear()
+            return
+        local = asyncio.create_task(self._wake.wait())
+        remote = asyncio.create_task(self._wakeup.wait(self._policy.poll_sec))
         try:
-            await asyncio.wait_for(self._wake.wait(), timeout=self._policy.poll_sec)
-        except TimeoutError:
-            pass
+            await asyncio.wait({local, remote}, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            for task in (local, remote):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(local, remote, return_exceptions=True)
             self._wake.clear()
 
     async def drain(self) -> None:

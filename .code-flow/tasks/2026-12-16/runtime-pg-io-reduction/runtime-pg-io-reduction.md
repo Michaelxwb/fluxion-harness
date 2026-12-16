@@ -1030,7 +1030,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - small-paths-1 PASS exit=0
 ## TASK-016: 后台循环 leader／事件唤醒／HPA 每 Pod 与 SSE/取消协调
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-006, TASK-008, TASK-015
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.3 后台循环分类, #3.2 决策, #3.7 性能/可靠性; PRD FEAT-02
 - **Scenarios**: S-07, E-04, B-03, B-06
@@ -1070,10 +1070,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现 Runtime/Worker 共用 Redis leader elector（TASK-006 compare-owner Lua 原语）与纯维护循环 leader-only 包装；每批检查 leader token/有界批清理；leader 失约/Redis 不可用跳过并告警。
-- [ ] 将工作领取/投递/追尾/取消改为 PG durable 提交后轻量 wake hint（现有 Redis Pub/Sub/进程内 event 模式）+ 有界慢轮询兜底；去除多副本 1s/2s/5s 重复全表扫描；保留 claim/lease/投递幂等与锁序；纠正 Worker 入口为 `apps/agent-worker/src/muad_agent_worker/delivery/service.py` 及实际 claimer/supervision 路径。
-- [ ] 实现 EventTailHub `_tail_stop` 按共享追尾通道/活跃 Run 集合批量查终态（空闲订阅零查询），取消探测按进程活跃集合批量查询；SSE 空订阅不查 PG；HPA 三个指标每 Pod 发布（不因 leader-only 缺失）。
-- [ ] 测试多实例真实 PG/Redis/HTTP：leader 唯一/失约切换/旧 leader 停止破坏性清理、工作领取多 Pod 不丢、wake 丢失慢兜底、SSE/取消批量与恢复、HPA 每 Pod series、空闲扫描/查询下降；加入架构规则 Delta；不覆盖 TASK-015/017 负责的时钟/查询投影内容。
+- [x] 实现 Runtime/Worker 共用 Redis leader elector（TASK-006 compare-owner Lua 原语）与纯维护循环 leader-only 包装；每批检查 leader token/有界批清理；leader 失约/Redis 不可用跳过并告警。
+- [x] 将工作领取/投递/追尾/取消改为 PG durable 提交后轻量 wake hint（现有 Redis Pub/Sub/进程内 event 模式）+ 有界慢轮询兜底；去除多副本 1s/2s/5s 重复全表扫描；保留 claim/lease/投递幂等与锁序；纠正 Worker 入口为 `apps/agent-worker/src/muad_agent_worker/delivery/service.py` 及实际 claimer/supervision 路径。
+- [x] 实现 EventTailHub `_tail_stop` 按共享追尾通道/活跃 Run 集合批量查终态（空闲订阅零查询），取消探测按进程活跃集合批量查询；SSE 空订阅不查 PG；HPA 三个指标每 Pod 发布（不因 leader-only 缺失）。
+- [x] 测试多实例真实 PG/Redis/HTTP：leader 唯一/失约切换/旧 leader 停止破坏性清理、工作领取多 Pod 不丢、wake 丢失慢兜底、SSE/取消批量与恢复、HPA 每 Pod series、空闲扫描/查询下降；加入架构规则 Delta；不覆盖 TASK-015/017 负责的时钟/查询投影内容。
 
 ### Spec Delta
 
@@ -1092,11 +1092,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T13:26:32.082Z] started tests=c7a4a355a97b
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T13:40:02.587Z PASS commands=1/1 executed=1 deduped=0 elapsed=12003ms tests=c7a4a355a97b head=0b6185093319 dirty=1
+  - loops-1 PASS exit=0
 ## TASK-017: 读路径查询/索引改写、列裁剪与产物登记单事务
 
 - **Status**: draft

@@ -22,6 +22,7 @@ from ..infrastructure.models.runtime import CanonicalEvent, RunRecord, UserMemor
 from ..metrics import LEARNING_PIPELINE_FAILURES_METRIC, LEARNING_SCHEDULER_METRIC, record_counter
 from .experience_candidates import ExperienceCandidates
 from .golden_set import GoldenSetExtractor
+from .leader_election import LeaderElector, leader_lease
 from .learning_activation import LearningActivation
 from .learning_replay import PASSED, LearningReplay, ReplayLimits
 from .ports import PlatformSettingsClient
@@ -50,6 +51,8 @@ class LearningSupervisor:
         activation: LearningActivation | None = None,
         interval_sec: float = 60.0,
         close_timeout_sec: float = 5.0,
+        leader: LeaderElector | None = None,
+        owner: str = "runtime",
     ) -> None:
         if interval_sec <= 0 or close_timeout_sec <= 0:
             raise ValueError("invalid learning scheduler interval")
@@ -61,6 +64,8 @@ class LearningSupervisor:
         self._activation = activation
         self._interval = interval_sec
         self._close_timeout = close_timeout_sec
+        self._leader = leader
+        self._owner = owner
         self._task: asyncio.Task[None] | None = None
 
     async def run_once(self, now: datetime | None = None) -> SchedulerReport:
@@ -233,27 +238,34 @@ class LearningSupervisor:
             self._task = asyncio.create_task(self.run_forever(), name="learning-scheduler")
 
     async def run_forever(self) -> None:
+        lease = leader_lease(
+            self._leader, loop_name="runtime.learning_scheduler", owner=self._owner
+        )
         while True:
-            try:
-                report = await self.run_once()
-            except Exception as exc:  # noqa: BLE001 - 循环自身不得退出
-                record_counter(
-                    LEARNING_PIPELINE_FAILURES_METRIC,
-                    labels={"stage": "scheduler", "outcome": "ERROR"},
-                )
-                logger.warning("learning_scheduler_failed", extra={"error_type": type(exc).__name__})
-                record_counter(LEARNING_SCHEDULER_METRIC, labels={"outcome": "ERROR"})
-            else:
-                record_counter(LEARNING_SCHEDULER_METRIC, labels={"outcome": "OK"})
-                logger.info(
-                    "learning_scheduler_cycle",
-                    extra={
-                        "tenants": report.tenants,
-                        "enabled": report.enabled,
-                        "extracted": report.extracted,
-                        "candidates": report.candidates,
-                    },
-                )
+            async with lease as acquired:
+                if not acquired or not await lease.confirm():
+                    await asyncio.sleep(self._interval)
+                    continue
+                try:
+                    report = await self.run_once()
+                except Exception as exc:  # noqa: BLE001 - 循环自身不得退出
+                    record_counter(
+                        LEARNING_PIPELINE_FAILURES_METRIC,
+                        labels={"stage": "scheduler", "outcome": "ERROR"},
+                    )
+                    logger.warning("learning_scheduler_failed", extra={"error_type": type(exc).__name__})
+                    record_counter(LEARNING_SCHEDULER_METRIC, labels={"outcome": "ERROR"})
+                else:
+                    record_counter(LEARNING_SCHEDULER_METRIC, labels={"outcome": "OK"})
+                    logger.info(
+                        "learning_scheduler_cycle",
+                        extra={
+                            "tenants": report.tenants,
+                            "enabled": report.enabled,
+                            "extracted": report.extracted,
+                            "candidates": report.candidates,
+                        },
+                    )
             await asyncio.sleep(self._interval)
 
     async def close(self) -> None:

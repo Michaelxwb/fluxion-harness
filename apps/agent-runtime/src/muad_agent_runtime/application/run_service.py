@@ -203,6 +203,7 @@ from .draft_authorization import DraftActionAuthorization, resolve_draft_action
 from .dto import RunWaitSummary
 from .event_batcher import EventBatchEntry, get_event_batcher
 from .event_tail_hub import (
+    MISSING_RUN_STATUS,
     CanonicalEventView,
     EventTailHub,
     TailBatch,
@@ -1222,6 +1223,141 @@ class _CancelProbe:
             return False
         self._last_db_check = now
         return await self._check_db()
+
+
+@dataclass(slots=True)
+class _CancelCheck:
+    identity: ExecutionIdentity
+    future: asyncio.Future[bool]
+
+
+def _cancel_verdict(
+    identity: ExecutionIdentity,
+    row: Any,
+    moment: datetime,
+) -> bool:
+    """进程级批量取消判定：与 `_cancel_state_in_db`/`ensure_execution` 同一口径。"""
+    if row is None:
+        return True
+    (
+        run_id,
+        tenant_id,
+        status,
+        is_deleted,
+        cancel_requested,
+        lease_owner,
+        execution_epoch,
+        lease_until,
+        deadline_at,
+    ) = row[:9]
+    if (
+        is_deleted
+        or run_id != identity.run_id
+        or tenant_id != identity.tenant_id
+        or cancel_requested
+    ):
+        return True
+    if (
+        str(status) != str(RunStatus.RUNNING)
+        or lease_owner != identity.owner
+        or int(execution_epoch) != identity.epoch
+        or lease_until is None
+        or lease_until <= moment
+        or (deadline_at is not None and deadline_at <= moment)
+    ):
+        return True
+    return False
+
+
+class CancelProbeCoordinator:
+    """进程级取消探测合批：活跃 Run 的 PG 兜底检查合并为一次 `IN (...)` 查询。
+
+    Redis hint 仍逐 Run 即时生效；hint 未命中时的 PG 兜底按进程活跃集合批量执行，
+    结果按 Run 身份/epoch/lease/deadline 逐条判定，失败显式回传给全部等待者。
+    """
+
+    def __init__(self) -> None:
+        self._pending: list[_CancelCheck] = []
+        self._task: asyncio.Task[None] | None = None
+
+    async def check(self, identity: ExecutionIdentity) -> bool:
+        loop = asyncio.get_running_loop()
+        check = _CancelCheck(identity=identity, future=loop.create_future())
+        self._pending.append(check)
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._flush(), name="cancel-probe-batch")
+        return await check.future
+
+    async def _flush(self) -> None:
+        # 让同一事件循环节拍内的并发探测先入队，再合并为一条查询。
+        await asyncio.sleep(0)
+        while self._pending:
+            batch, self._pending = self._pending, []
+            try:
+                results = await self._query(batch)
+            except Exception as exc:  # noqa: BLE001 - 显式回传给每个等待者
+                for item in batch:
+                    if not item.future.done():
+                        item.future.set_exception(exc)
+                continue
+            for item, verdict in zip(batch, results, strict=True):
+                if not item.future.done():
+                    item.future.set_result(verdict)
+
+    async def _query(self, batch: list[_CancelCheck]) -> list[bool]:
+        if not batch:
+            return []
+        identities = {
+            (item.identity.tenant_id, item.identity.run_id): item.identity
+            for item in batch
+        }.values()
+        conditions = [
+            sa.and_(
+                RunRecord.tenant_id == identity.tenant_id,
+                RunRecord.id == identity.run_id,
+            )
+            for identity in identities
+        ]
+        async with get_session_factory()() as session:
+            rows = (
+                await session.execute(
+                    sa.select(
+                        RunRecord.id,
+                        RunRecord.tenant_id,
+                        RunRecord.status,
+                        RunRecord.is_deleted,
+                        RunRecord.cancel_requested,
+                        RunRecord.lease_owner,
+                        RunRecord.execution_epoch,
+                        RunRecord.lease_until,
+                        RunRecord.deadline_at,
+                        sa.func.statement_timestamp(),
+                    ).where(sa.or_(*conditions))
+                )
+            ).all()
+        by_key = {(row[1], row[0]): tuple(row) for row in rows}
+        moment = tuple(rows[0])[9] if rows else None
+        verdicts = []
+        for item in batch:
+            row = by_key.get((item.identity.tenant_id, item.identity.run_id))
+            if row is not None and row[3]:
+                row = None
+            if row is None:
+                verdicts.append(True)
+                continue
+            assert moment is not None
+            verdicts.append(_cancel_verdict(item.identity, row, moment))
+        return verdicts
+
+
+_CANCEL_COORDINATOR: CancelProbeCoordinator | None = None
+
+
+def cancel_probe_coordinator() -> CancelProbeCoordinator:
+    global _CANCEL_COORDINATOR
+    if _CANCEL_COORDINATOR is None:
+        _CANCEL_COORDINATOR = CancelProbeCoordinator()
+    return _CANCEL_COORDINATOR
 
 
 _RUN_OUTPUT_ATTACHMENTS_SQL = sa.text(
@@ -3477,6 +3613,11 @@ class RunService:
     def _event_writer(self) -> EventWriter:
         return EventWriter(self._session)
 
+    def _cancel_probe_check(self, run: RunRecord) -> Any:
+        """构造批次化取消探测回调：进程内全部活跃 Run 合并为一条 PG 兜底查询。"""
+        identity = ExecutionIdentity.of(run)
+        return lambda: cancel_probe_coordinator().check(identity)
+
     async def _cancel_state_in_db(self, run: RunRecord) -> bool:
         """PG 权威判定：Run 仍存在、未请求取消、执行身份仍有效（失约即停）。"""
         async with get_session_factory()() as session:
@@ -3600,7 +3741,7 @@ class RunService:
                 ),
                 is_cancel_requested=_CancelProbe(
                     hint_set=lambda: self._cancel_hints.is_set(run.id),
-                    check_db=lambda: self._cancel_state_in_db(run),
+                    check_db=self._cancel_probe_check(run),
                 ).check,
                 skills=tuple(skills),
                 mcp_servers=tuple(mcp_servers),
@@ -4765,6 +4906,7 @@ class RunService:
             tenant_id=tenant_id,
             conversation_id=conversation_id,
             after_seq=max(0, after_seq),
+            run_id=run_id,
         ):
             rows = [row for row in batch.rows if row.run_id == run_id and row.stream_type is not None]
             for row in rows:
@@ -4780,11 +4922,20 @@ class RunService:
                 return
 
     async def _tail_stop(self, batch: TailBatch, run_id: uuid.UUID, tenant_id: str) -> _TailStop:
-        """本批没有本 Run 的行：按 Run 行事实判定停止（只在空闲轮/无关行批次上查一次）。
+        """本批没有本 Run 的行：用进程级批量 Run 终态缓存判定停止。
 
-        终态可能刚提交而终态行尚未读入：此时**不合成**，让下一轮把已提交的终态行追平后送出
-        —— 终态不能先于最后持久正文。
+        活跃非终态 Run 的空闲轮只读共享缓存、零 DB 查询；缓存未命中时刷新一次覆盖全部
+        活跃订阅者的批量查询（单进程一次）。终态可能刚提交而终态行尚未读入：此时**不合成**，
+        让下一轮把已提交的终态行追平后送出——终态不能先于最后持久正文。
         """
+        status = self._tail_hub.cached_run_status(tenant_id, run_id)
+        if status is None:
+            await self._tail_hub.refresh_run_states()
+            status = self._tail_hub.cached_run_status(tenant_id, run_id)
+        if status == MISSING_RUN_STATUS:
+            return _TailStop(stop=True)
+        if status is not None and status not in TERMINAL_RUN_STATUSES:
+            return _TailStop(stop=False)
         async with get_session_factory()() as session:
             row = await session.scalar(
                 sa.select(RunRecord).where(

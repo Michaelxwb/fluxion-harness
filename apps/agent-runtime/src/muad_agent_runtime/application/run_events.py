@@ -17,6 +17,7 @@ from muad_contracts.webchat import WebchatExecutionStatus
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.runtime import CanonicalEvent, Conversation
+from .runtime_wakeup import arm_runtime_wakeup_on_commit
 
 if TYPE_CHECKING:
     from muad_common import SharedSettings
@@ -182,6 +183,7 @@ class EventWriter:
                     )
                 )
                 seqs[index] = seq
+            arm_runtime_wakeup_on_commit(self._session)
         return tuple(int(seq) for seq in seqs if seq is not None)
 
     async def _next_seq_range(
@@ -242,6 +244,7 @@ class EventWriter:
                 source_event_id=source_event_id,
             )
         )
+        arm_runtime_wakeup_on_commit(self._session)
         return int(seq)
 
     async def _next_seq(self, tenant_id: str, conversation_id: uuid.UUID) -> int:

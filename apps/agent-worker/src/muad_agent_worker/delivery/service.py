@@ -65,6 +65,7 @@ from ..infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from ..infrastructure.wakeup_hint import WakeupListener
 from ..metrics import (
     DELIVERY_ATTEMPT_METRIC,
     DELIVERY_FAILED_METRIC,
@@ -165,6 +166,7 @@ class DeliveryLoop:
         settings_client: PlatformSettingsClient | None = None,
         webchat_inbox: WebchatInboxClientProtocol | None = None,
         lease_owner: str | None = None,
+        wakeup: WakeupListener | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or SharedSettings()
@@ -178,6 +180,7 @@ class DeliveryLoop:
         #: 跨租户公平游标 `(该租户最早待投递记录的 create_time, tenant_id)`：每轮从这一格
         #: **之后**继续取，取空则回到开头。见 `_pending_tenants`。
         self._tenant_cursor: tuple[datetime, str] | None = None
+        self._wakeup = wakeup
 
     async def run_forever(self) -> None:
         """每轮最多连续投递 `delivery_batch_size` 条，积压时不再每 poll 间隔只发一条。"""
@@ -194,7 +197,10 @@ class DeliveryLoop:
                 record_loop_tick("worker.delivery", "failed")
             else:
                 record_loop_tick("worker.delivery", "ok")
-            await asyncio.sleep(self._settings.delivery_poll_interval_sec)
+            if self._wakeup is None:
+                await asyncio.sleep(self._settings.delivery_poll_interval_sec)
+            else:
+                await self._wakeup.wait(self._settings.delivery_poll_interval_sec)
 
     async def run_once(self, *, now: datetime | None = None) -> DeliveryOutcome | None:
         moment = now or datetime.now(UTC)

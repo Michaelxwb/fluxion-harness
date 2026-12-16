@@ -21,6 +21,7 @@ from typing import Any, cast
 import sqlalchemy as sa
 from muad_api.context import context_scope
 from muad_common import SharedSettings
+from muad_common.leader_election import LeaderElector
 from muad_contracts import (
     MAX_TOOL_RESULT_BYTES,
     HumanInteractionStatus,
@@ -318,6 +319,7 @@ class WorkerLoop:
         agentic: TaskExecutorProtocol | None = None,
         operations: OperationReader | None = None,
         artifacts: TaskArtifactClient | None = None,
+        leader: LeaderElector | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or SharedSettings()
@@ -325,6 +327,7 @@ class WorkerLoop:
         self._agentic = agentic
         #: 大结果外置端口：Skill 路径也在终态事务前写内部 TOOL_RESULT Artifact（可缺席）。
         self._artifacts = artifacts
+        self._leader = leader
         self._claimer = claimer or TaskClaimer(session_factory, self._settings)
         self._instance_id = instance_id or default_instance_id()
         self._cancel_hints: CancelHintStore = cancel_hints or NullCancelHintStore()
@@ -337,6 +340,7 @@ class WorkerLoop:
                 session_factory,
                 operations,
                 interval_sec=self._settings.worker_poll_interval_sec,
+                wakeup=self._wakeup,
             )
             if operations is not None
             else None
@@ -442,23 +446,28 @@ class WorkerLoop:
             await asyncio.sleep(self._settings.worker_poll_interval_sec)
 
     async def run_maintenance_forever(self) -> None:
-        """维护循环：Task 租约回收的**独立节拍**（design §3.2「reclaim/调度/投递独立循环」）。
+        """纯维护回收循环：leader-only（Redis 不可用/失约跳过并告警），保留有界独立节拍。"""
+        from muad_common.leader_election import leader_lease
 
-        与领取循环分开的理由是双向的：一次慢的回收扫描不再推迟空闲槽补齐，一次慢的领取也不会
-        让过期租约的回收迟到。节拍沿用 §3.7 的 `RUN_REAPER_INTERVAL_SEC`（一处来源，不另设
-        同义键）；单次失败记日志与 `worker_maintenance_total{status="failed"}` 后继续，不静默
-        吞掉——回收失败必须看得见，且不得杀死维护循环本身。
-        """
+        lease = leader_lease(
+            self._leader,
+            loop_name="worker.maintenance",
+            owner=self._instance_id,
+        )
         while True:
-            try:
-                await self.reclaim_expired()
-            except Exception:
-                logger.exception("worker_maintenance_reclaim_failed")
-                record_outcome(MAINTENANCE_METRIC, "failed")
-                record_loop_tick("worker.maintenance", "failed")
-            else:
-                record_outcome(MAINTENANCE_METRIC, "ok")
-                record_loop_tick("worker.maintenance", "ok")
+            async with lease as acquired:
+                if acquired and await lease.confirm():
+                    try:
+                        await self.reclaim_expired()
+                    except Exception:
+                        logger.exception("worker_maintenance_reclaim_failed")
+                        record_outcome(MAINTENANCE_METRIC, "failed")
+                        record_loop_tick("worker.maintenance", "failed")
+                    else:
+                        record_outcome(MAINTENANCE_METRIC, "ok")
+                        record_loop_tick("worker.maintenance", "ok")
+                else:
+                    record_loop_tick("worker.maintenance", "ok")
             await asyncio.sleep(self._settings.run_reaper_interval_sec)
 
     async def run_async_sweep_forever(self) -> None:
