@@ -305,7 +305,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ## TASK-005: 最小证据仓库与 PG 终态前置校验/完成写入
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 数据设计（model_call_evidence）, #3.4 不变量, #3.6 接口; PRD FEAT-01
 - **Scenarios**: S-01, S-02, E-06, E-07, E-08, E-09, E-10, E-12, B-01, B-06
@@ -344,11 +344,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现证据插入/读取（PK=call_attempt_id、按 tenant/attempt、按批 ids）与初始字段校验；reserve 路径同事务提交前校验不变量，过期 deadline/更晚 deadline 拒绝。
-- [ ] 实现条件 UPDATE/RETURNING 的终态校验：identity/epoch/owner/actor/tenant/state/证据合法性；相同 outcome+usage 幂等回放，不同结果或非法证据显式拒绝且不修改 PG；UNKNOWN+NOT_SENT 由 PG 状态/可信未派发证据共同阻止。
-- [ ] 实现 `CompletionEvidenceWriter` session-aware：有调用方事务用同一 session，不嵌套、不持锁等待批处理器；独立短事务完成；与模型审计/完成事实同事务；返回已提交 outcome/usage 给 Redis SETTLE；PG 失败保守保留。
-- [ ] 实现 PG-first state ACTIVE→UNKNOWN 条件批量更新与幂等（sweep/mark/恢复共用）及 retention_until 计算/批量保留期查询辅助；覆盖 PG 失败/事务未结束/重复更新不污染。
-- [ ] 测试真实 PG：合法/非法/矛盾/重复/ack丢失、UNKNOWN 保护、Task actor/owner/epoch 不匹配零变化、并发结算与批更新；不保存密钥/正文，不新增旧三表逻辑。
+- [x] 实现证据插入/读取（PK=call_attempt_id、按 tenant/attempt、按批 ids）与初始字段校验；reserve 路径同事务提交前校验不变量，过期 deadline/更晚 deadline 拒绝。
+- [x] 实现条件 UPDATE/RETURNING 的终态校验：identity/epoch/owner/actor/tenant/state/证据合法性；相同 outcome+usage 幂等回放，不同结果或非法证据显式拒绝且不修改 PG；UNKNOWN+NOT_SENT 由 PG 状态/可信未派发证据共同阻止。
+- [x] 实现 `CompletionEvidenceWriter` session-aware：有调用方事务用同一 session，不嵌套、不持锁等待批处理器；独立短事务完成；与模型审计/完成事实同事务；返回已提交 outcome/usage 给 Redis SETTLE；PG 失败保守保留。
+- [x] 实现 PG-first state ACTIVE→UNKNOWN 条件批量更新与幂等（sweep/mark/恢复共用）及 retention_until 计算/批量保留期查询辅助；覆盖 PG 失败/事务未结束/重复更新不污染。
+- [x] 测试真实 PG：合法/非法/矛盾/重复/ack丢失、UNKNOWN 保护、Task actor/owner/epoch 不匹配零变化、并发结算与批更新；不保存密钥/正文，不新增旧三表逻辑。
 
 ### Spec Delta
 
@@ -359,11 +359,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T09:37:22.844Z] started tests=ae4e66d6da03
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T09:40:29.921Z PASS commands=1/1 executed=1 deduped=0 elapsed=11367ms tests=ae4e66d6da03 head=0ed62e20af14 dirty=1
+  - evidence-1 PASS exit=0
 ## TASK-006: Redis 模型控制 Lua 脚本与显式 KEYS 状态机
 
 - **Status**: draft
