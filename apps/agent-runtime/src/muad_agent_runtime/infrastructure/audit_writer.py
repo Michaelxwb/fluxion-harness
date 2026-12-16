@@ -11,6 +11,7 @@ from typing import Any
 import sqlalchemy as sa
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ..application.egress_spool import EgressAuditSpool
@@ -74,6 +75,27 @@ def bounded_diagnostic(value: object) -> dict[str, Any] | None:
     if len(encoded.encode("utf-8")) > MAX_DIAGNOSTIC_BYTES:
         return {"truncated": True}
     return redacted if isinstance(redacted, dict) else None
+
+
+def _merge_review_diagnostic(value: dict[str, Any] | None) -> sa.ColumnElement[Any]:
+    """批准重放覆盖 `PENDING_REVIEW` 占位行时，保留原行的审核诊断段。
+
+    批准后的真实执行不再经过审核（`event.audit` 为空），直接覆盖会把
+    `diagnostic_json.adjudication` 清空，事件轮廓只能退回"旧记录（全局档位）"。
+    因此只替换控制事实，审核段仍取占位行的值。
+
+    `value is None` 时不能 bind 为 JSONB：JSONB 绑定处理器会把 `None` 序列化成
+    JSON 字符串 `"null"` 再 cast，落库是 JSONB 标量 `null` 而非 SQL NULL，与
+    `jsonb_build_object(...)` 做 `||` 会拼成数组 `[null, {...}]`。故用
+    `CAST(NULL AS JSONB)`，合并基准取空对象。
+    """
+    prior = ToolCallAudit.diagnostic_json.op("->")("adjudication")
+    current: sa.ColumnElement[Any] = (
+        sa.literal(value, type_=JSONB) if value is not None else sa.cast(sa.null(), JSONB)
+    )
+    base = sa.literal(value or {}, type_=JSONB)
+    merged = base.op("||")(sa.func.jsonb_build_object("adjudication", prior))
+    return sa.case((prior.is_(None), current), else_=merged)
 
 
 class RuntimeAuditWriter:
@@ -270,7 +292,9 @@ class RuntimeAuditWriter:
                         "retryable": retryable,
                         "retry_disposition": retry_disposition,
                         "agent_disposition": agent_disposition,
-                        "diagnostic_json": bounded_diagnostic(diagnostic_json),
+                        "diagnostic_json": _merge_review_diagnostic(
+                            bounded_diagnostic(diagnostic_json)
+                        ),
                         # 审核裁决列**不覆盖**：批准重放的这次真实执行不带审核元数据
                         # （approved 时 policy 跳过审核，event.audit 为空），若在此覆盖会把
                         # 占位行里的 review 裁决清空，导致"事件轮廓"看不到审核标签。保留原行

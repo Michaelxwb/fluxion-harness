@@ -152,3 +152,112 @@ async def test_s02_audit_payloads_carry_no_secret() -> None:
             {"t": TENANT, "pattern": f"%{SECRET}%"},
         )
     assert int(leaked or 0) == 0, "tool_call_audit 中可查询到 Secret 明文"
+
+
+async def test_pending_review_replay_keeps_adjudication_diagnostic() -> None:
+    """批准重放覆盖 PENDING_REVIEW 占位行时，审核诊断段必须保留（事件轮廓展示域/档位）。"""
+    writer = _writer()
+    now = datetime.now(UTC)
+    call_id = f"call-{uuid.uuid4().hex[:8]}"
+    adjudication = {
+        "decision": "review",
+        "source": "rule",
+        "reason": "intent unknown",
+        "mode": "ENFORCE",
+        "domain": "skill",
+        "domain_mode": "HIGH_RISK_ONLY",
+        "global_mode": "ENFORCE",
+        "on_unavailable": "REQUIRE_HUMAN",
+    }
+    await writer.record_tool_call(
+        tool_call_id=call_id,
+        tool_name="execute",
+        tool_kind="SKILL",
+        prepared_args_hash="hash-review",
+        args_preview_json={"target": "skill", "skill_key": "probe-high"},
+        status="PENDING_REVIEW",
+        start_time=now,
+        diagnostic_json={"adjudication": adjudication},
+        adjudication_decision="review",
+        risk_level="high",
+    )
+    # 批准后的真实执行不再经过审核，只带控制事实。
+    await writer.record_tool_call(
+        tool_call_id=call_id,
+        tool_name="execute",
+        tool_kind="SKILL",
+        prepared_args_hash="hash-review",
+        args_preview_json={"target": "skill", "skill_key": "probe-high"},
+        status="OK",
+        start_time=now,
+        end_time=now,
+        latency_ms=12,
+        business_status="SUCCEEDED",
+        exit_code=0,
+        diagnostic_json={"message_source": "worker"},
+    )
+
+    rows = await _rows(ToolCallAudit)
+    assert len(rows) == 1
+    row = rows[0]._mapping
+    assert row["status"] == "OK"
+    assert row["adjudication_decision"] == "review"
+    diagnostic = row["diagnostic_json"]
+    assert diagnostic["adjudication"] == adjudication
+    assert diagnostic["message_source"] == "worker"
+
+
+async def test_pending_review_replay_without_diagnostic_keeps_adjudication_object() -> None:
+    """成功重放时 `diagnostic_json=None`，合并结果必须是对象而非 `[null, {...}]` 数组。
+
+    回归：`sa.literal(None, type_=JSONB)` 会绑定成 JSONB 标量 `null`，与
+    `jsonb_build_object(...)` 做 `||` 得到数组，导致事件详情投影读不到审核段。
+    """
+    writer = _writer()
+    now = datetime.now(UTC)
+    call_id = f"call-{uuid.uuid4().hex[:8]}"
+    adjudication = {
+        "decision": "review",
+        "source": "rule",
+        "reason": "intent unknown",
+        "mode": "ENFORCE",
+        "domain": "skill",
+        "domain_mode": "HIGH_RISK_ONLY",
+        "global_mode": "ENFORCE",
+        "on_unavailable": "REQUIRE_HUMAN",
+    }
+    await writer.record_tool_call(
+        tool_call_id=call_id,
+        tool_name="execute",
+        tool_kind="SKILL",
+        prepared_args_hash="hash-review-none",
+        args_preview_json={"target": "skill", "skill_key": "probe-high"},
+        status="PENDING_REVIEW",
+        start_time=now,
+        diagnostic_json={"adjudication": adjudication},
+        adjudication_decision="review",
+        risk_level="high",
+    )
+    # 真实成功重放：非失败路径没有控制事实，diagnostic_json 为 None。
+    await writer.record_tool_call(
+        tool_call_id=call_id,
+        tool_name="execute",
+        tool_kind="SKILL",
+        prepared_args_hash="hash-review-none",
+        args_preview_json={"target": "skill", "skill_key": "probe-high"},
+        status="OK",
+        start_time=now,
+        end_time=now,
+        latency_ms=12,
+        business_status="SUCCEEDED",
+        exit_code=0,
+        diagnostic_json=None,
+    )
+
+    rows = await _rows(ToolCallAudit)
+    assert len(rows) == 1
+    row = rows[0]._mapping
+    assert row["status"] == "OK"
+    diagnostic = row["diagnostic_json"]
+    assert isinstance(diagnostic, dict), diagnostic
+    assert diagnostic == {"adjudication": adjudication}
