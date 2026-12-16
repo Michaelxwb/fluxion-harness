@@ -82,6 +82,49 @@ def _request_with_tools() -> ModelRequest:
     )
 
 
+@pytest.mark.parametrize(
+    ("base_url", "model", "luna"),
+    [
+        ("https://api.openai.com/v1/", "gpt-6-luna", True),
+        ("https://api.openai.com/v1", "gpt-4o-mini", False),
+        (BASE_URL, "gpt-6-luna", False),
+    ],
+)
+async def test_chat_budget_by_endpoint(base_url: str, model: str, luna: bool) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    async def on_delta(text: str) -> None:
+        assert text == "ok"
+
+    provider = OpenAICompatibleProvider(
+        base_url=base_url, model=model, api_key=None, transport=httpx.MockTransport(handler)
+    )
+    params = {"max_tokens": 65535}
+    try:
+        await provider.complete(ModelRequest(model_id=model, messages=_request().messages, params=params))
+        await provider.stream(
+            ModelRequest(
+                model_id=model, messages=_request().messages, params=params,
+                max_tokens=64, tools=_request_with_tools().tools,
+            ),
+            on_delta,
+        )
+    finally:
+        await provider.aclose()
+
+    assert params == {"max_tokens": 65535}
+    budget = "max_completion_tokens" if luna else "max_tokens"
+    assert [body[budget] for body in sent] == [65535, 64]
+    assert all(("max_tokens" in body) != ("max_completion_tokens" in body) for body in sent)
+    assert "reasoning_effort" not in sent[0]
+    assert sent[1]["stream"] and sent[1]["tools"]
+    assert sent[1].get("reasoning_effort") == ("none" if luna else None)
+
+
 async def test_success_maps_choices_tool_calls_and_usage() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_tool_choice_payload())

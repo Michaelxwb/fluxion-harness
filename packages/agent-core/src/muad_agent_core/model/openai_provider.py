@@ -288,6 +288,12 @@ class OpenAICompatibleProvider:
             payload["max_tokens"] = request.max_tokens
         if request.tools:
             payload["tools"] = [self._tool(definition) for definition in request.tools]
+        # 预占仍按 max_tokens 计算。仅在发送给官方 Luna 前转换最终合并的参数。
+        if self._model == "gpt-6-luna" and self._base_url == "https://api.openai.com/v1":
+            if "max_tokens" in payload:
+                payload["max_completion_tokens"] = payload.pop("max_tokens")
+            if payload.get("tools"):
+                payload["reasoning_effort"] = "none"
         return payload
 
     @staticmethod
