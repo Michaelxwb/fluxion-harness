@@ -128,6 +128,9 @@ WITH canonical AS (
             'reason', a.diagnostic_json->'adjudication'->>'reason',
             'latency_ms', CAST(a.diagnostic_json->'adjudication'->>'latency_ms' AS integer),
             'mode', a.diagnostic_json->'adjudication'->>'mode',
+            'domain', a.diagnostic_json->'adjudication'->>'domain',
+            'domain_mode', a.diagnostic_json->'adjudication'->>'domain_mode',
+            'global_mode', a.diagnostic_json->'adjudication'->>'global_mode',
             'on_unavailable', a.diagnostic_json->'adjudication'->>'on_unavailable',
             'source', a.diagnostic_json->'adjudication'->>'source') AS detail
           FROM runtime.tool_call_audit a

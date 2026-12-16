@@ -115,6 +115,9 @@ export interface EventAdjudication {
   reason: string | null;
   latency_ms: number | null;
   mode: string | null;
+  domain: string | null;
+  domain_mode: string | null;
+  global_mode: string | null;
   on_unavailable: string | null;
   adjudicator_ref: string | null;
   final_command_hash: string | null;

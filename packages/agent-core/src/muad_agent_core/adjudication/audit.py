@@ -60,6 +60,12 @@ class AdjudicationDiagnostic:
     on_unavailable: str
     adjudicator: str
     source: str = ""
+    #: 命令所属域（skill/chat/task/egress），便于区分 mode 是哪个域的档位。
+    domain: str = ""
+    #: 域配置档位（settings.effective_mode(domain)），例如 skill=HIGH_RISK_ONLY。
+    domain_mode: str = ""
+    #: 全局档位（settings.mode），保留备查，不再作为展示口径。
+    global_mode: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +76,9 @@ class AdjudicationDiagnostic:
             "on_unavailable": self.on_unavailable,
             "adjudicator": self.adjudicator,
             "source": self.source,
+            "domain": self.domain,
+            "domain_mode": self.domain_mode,
+            "global_mode": self.global_mode,
         }
 
 

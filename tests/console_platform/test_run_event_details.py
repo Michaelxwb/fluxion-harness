@@ -594,7 +594,10 @@ async def test_tool_detail_exposes_adjudication(
                         "source": "llm",
                         "reason": "意图风险超档，需人工确认",
                         "latency_ms": 1387,
-                        "mode": "ENFORCE",
+                        "mode": "OBSERVE",
+                        "domain": "chat",
+                        "domain_mode": "OBSERVE",
+                        "global_mode": "ENFORCE",
                         "on_unavailable": "REQUIRE_HUMAN",
                     }
                 },
@@ -605,7 +608,9 @@ async def test_tool_detail_exposes_adjudication(
     detail = await read_detail(client, run)
     adj = detail["adjudication"]
     assert adj["decision"] == "review" and adj["source"] == "llm"
-    assert adj["latency_ms"] == 1387 and adj["mode"] == "ENFORCE"
+    assert adj["latency_ms"] == 1387 and adj["mode"] == "OBSERVE"
+    assert adj["domain"] == "chat" and adj["domain_mode"] == "OBSERVE"
+    assert adj["global_mode"] == "ENFORCE"
     assert adj["adjudicator_ref"] == "so:libmuad_adjudicate.so@abc123"
     assert adj["final_command_hash"] == "sha256:deadbeef"
     assert "人工确认" in adj["reason"]

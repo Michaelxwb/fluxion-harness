@@ -453,10 +453,14 @@ class AdjudicationPolicy:
             decision=verdict.decision,
             reason=_controlled_reason(verdict),
             latency_ms=latency_ms,
-            mode=self.settings.mode.value,
+            # mode 记录本次实际生效档位（含 forced_high 提升），全局档位单独保留备查。
+            mode=self._mode().value,
             on_unavailable=self.settings.on_unavailable.value,
             adjudicator=self.adjudicator_ref,
             source=verdict.source,
+            domain=self.domain or "",
+            domain_mode=self.settings.effective_mode(self.domain).value,
+            global_mode=self.settings.mode.value,
         )
         meta = build_audit(
             decision=verdict.decision,

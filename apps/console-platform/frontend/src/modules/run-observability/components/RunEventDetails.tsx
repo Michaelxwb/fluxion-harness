@@ -63,7 +63,19 @@ function AdjudicationSection({ adjudication }: { adjudication: EventAdjudication
   ];
   if (a.source) items.push({ label: t('run.eventDetail.adjudication.source'), value: a.source.toUpperCase() });
   if (a.latency_ms !== null && a.latency_ms !== undefined) items.push({ label: t('run.eventDetail.adjudication.latency'), value: `${a.latency_ms} ms` });
-  if (a.mode) items.push({ label: t('run.eventDetail.adjudication.mode'), value: a.mode });
+  if (a.domain) items.push({ label: t('run.eventDetail.adjudication.domain'), value: a.domain });
+  if (a.mode) {
+    items.push({
+      label: t(
+        a.domain_mode
+          ? 'run.eventDetail.adjudication.mode'
+          : 'run.eventDetail.adjudication.legacyMode'
+      ),
+      value: a.mode,
+    });
+  }
+  if (a.domain_mode) items.push({ label: t('run.eventDetail.adjudication.domainMode'), value: a.domain_mode });
+  if (a.global_mode) items.push({ label: t('run.eventDetail.adjudication.globalMode'), value: a.global_mode });
   if (a.on_unavailable) items.push({ label: t('run.eventDetail.adjudication.onUnavailable'), value: a.on_unavailable });
   if (a.adjudicator_ref) items.push({ label: t('run.eventDetail.adjudication.ref'), value: <CopyableText display={a.adjudicator_ref} full={a.adjudicator_ref} /> });
   if (a.final_command_hash) items.push({ label: t('run.eventDetail.adjudication.commandHash'), value: <CopyableText display={a.final_command_hash.slice(0, 16)} full={a.final_command_hash} /> });
