@@ -580,12 +580,12 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ## TASK-009: Console 配置行锁、既有 requires_drain 策略与 Redis 排空读取
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-006
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.2 配置排空并发, #3.6 接口, #3.7 并发; PRD FEAT-01/NFR-COMPAT-01
 - **Scenarios**: S-05, E-11, B-06
 - **Spec-Refs**: model/harness-model, persistence/harness-data, api/harness-api, test/harness-test#RULE-test-001
-- **Paths**: apps/console-platform/backend/src/muad_console_platform/application/model_credential_service.py, apps/console-platform/backend/src/muad_console_platform/application/model_quota_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_credential_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_quota_group_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/model_control_drain_reader.py, tests/console_platform/test_model_control_drain_concurrency.py, tests/console_platform/test_capacity_webchat_credential_service.py, tests/console_platform/test_capacity_webchat_quota_groups.py
+- **Paths**: apps/console-platform/backend/src/muad_console_platform/application/model_credential_service.py, apps/console-platform/backend/src/muad_console_platform/application/model_quota_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_credential_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/model_quota_group_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/model_control_drain_reader.py, tests/console_platform/test_capacity_webchat_credential_api.py, tests/console_platform/model_control_drain_support.py, tests/console_platform/test_model_control_drain_concurrency.py, tests/console_platform/test_capacity_webchat_credential_service.py, tests/console_platform/test_capacity_webchat_quota_groups.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -620,10 +620,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 在 Console 配置更新/停用/删除路径按固定顺序 `FOR UPDATE` 锁容量相关配置行（与 Runtime reserve 的 `FOR SHARE` 全局同序，防死锁）；保持 revision CAS/乐观锁/幂等语义与原错误码。
-- [ ] 严格保留 `requires_drain(credential/group)` 现有规则：扩容/同目标密钥轮换/紧急停用不额外排空；降并发/收紧 RPM/TPM/换额度归属/provider/endpoint 在配置行锁内调用 Redis drain reader 检查 live/UNKNOWN。
-- [ ] 实现 Console Redis drain reader（复用受信 Redis 客户端/contracts key），校验 meta 存在、server_run_id 匹配、control_state=READY，失败/恢复中显式 fail-closed，不把读不到当排空；删除 `model_credential_repository`/`model_quota_group_repository` 旧 `runtime.model_call_lease` SQL 查询与相关测试 fixture 引用。
-- [ ] 同步现有 Console 凭据/额度测试（保留业务正确性断言，更新存储实现断言/Redis 测试隔离），不声明不运行真实 Probe 测试（由 TASK-007 接管）；测试 Console 配置行锁/Redis live 排空读取/拒绝语义、扩容/轮换/停用实时生效、降额/换归属被拒绝、Redis 不可用/恢复中 fail-closed、revision/CAS 和审计保持。
+- [x] 在 Console 配置更新/停用/删除路径按固定顺序 `FOR UPDATE` 锁容量相关配置行（与 Runtime reserve 的 `FOR SHARE` 全局同序，防死锁）；保持 revision CAS/乐观锁/幂等语义与原错误码。
+- [x] 严格保留 `requires_drain(credential/group)` 现有规则：扩容/同目标密钥轮换/紧急停用不额外排空；降并发/收紧 RPM/TPM/换额度归属/provider/endpoint 在配置行锁内调用 Redis drain reader 检查 live/UNKNOWN。
+- [x] 实现 Console Redis drain reader（复用受信 Redis 客户端/contracts key），校验 meta 存在、server_run_id 匹配、control_state=READY，失败/恢复中显式 fail-closed，不把读不到当排空；删除 `model_credential_repository`/`model_quota_group_repository` 旧 `runtime.model_call_lease` SQL 查询与相关测试 fixture 引用。
+- [x] 同步现有 Console 凭据/额度测试（保留业务正确性断言，更新存储实现断言/Redis 测试隔离），不声明不运行真实 Probe 测试（由 TASK-007 接管）；测试 Console 配置行锁/Redis live 排空读取/拒绝语义、扩容/轮换/停用实时生效、降额/换归属被拒绝、Redis 不可用/恢复中 fail-closed、revision/CAS 和审计保持。
 
 ### Spec Delta
 
@@ -634,11 +634,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T09:59:44.451Z] started tests=90548dee1170
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T10:04:02.062Z PASS commands=1/1 executed=1 deduped=0 elapsed=11950ms tests=90548dee1170 head=f2ba69b7c41d dirty=1
+  - console-drain-1 PASS exit=0
 ## TASK-010: API-30 UNKNOWN 管理结算、授权审计顺序与 action_id 绑定
 
 - **Status**: draft
