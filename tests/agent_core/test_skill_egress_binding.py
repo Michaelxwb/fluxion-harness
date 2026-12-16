@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from muad_agent_core.sandbox import SandboxResult
 from muad_agent_core.skill import SandboxedSkillExecutor, SkillExecutionError, SkillExecutionRequest
-from muad_agent_core.skill.sandboxed import _run_with_budget_stop
+from muad_agent_core.skill.sandboxed import EGRESS_LAUNCHER_TARGET, _run_with_budget_stop
 from muad_contracts.shared_egress import TrustedInvocation
 from muad_platform_sdk.egress_ipc import EgressTarget, InvocationEgressBroker
 
@@ -56,13 +56,35 @@ async def test_shared_binding_injects_private_mount_and_trusted_file_launcher(tm
     assert result.exit_code == 0
     spec = runner.spec
     assert spec.command[:4] == (sys.executable, "-E", "-s", "-B")
-    assert Path(spec.command[4]).name == "muad_egress_launch.py"
+    # 启动器必须从沙箱内固定挂载点执行：源码态部署（PYTHONPATH=/app）下宿主路径对沙箱不可见。
+    assert spec.command[4] == EGRESS_LAUNCHER_TARGET
     assert spec.command[5:] == ("/skill/scripts/main.py", "--literal", "$HOME")
     assert spec.env["MUAD_EGRESS_SOCKET"] == "/tmp/fx-egress/broker.sock"
     assert "MUAD_EGRESS_SOCKET" in spec.policy.env_inject
     mounts = [mount for mount in spec.mounts if mount.target == "/tmp/fx-egress"]
     assert len(mounts) == 1 and mounts[0].readonly
+    launchers = [mount for mount in spec.mounts if mount.target == EGRESS_LAUNCHER_TARGET]
+    assert len(launchers) == 1 and launchers[0].readonly
+    assert Path(launchers[0].source).name == "muad_egress_launch.py"
     assert not context.socket_path.parent.exists()
+
+
+async def test_dev_unsafe_runs_host_launcher_without_sandbox_mount(tmp_path):
+    root, _ = package(tmp_path)
+    runner = CaptureRunner()
+    runner.name = "dev-unsafe"
+    context = broker()
+    result = await SandboxedSkillExecutor(runner=runner, dev_unsafe=True).execute(
+        SkillExecutionRequest(
+            ready_dir=root, input={}, source="USER", timeout_sec=5, egress_broker=context,
+        ),
+    )
+    assert result.exit_code == 0
+    spec = runner.spec
+    # dev-unsafe 直接在本机执行，启动器用宿主路径，无需也不应生成沙箱挂载点。
+    assert Path(spec.command[4]).name == "muad_egress_launch.py"
+    assert spec.command[4] != EGRESS_LAUNCHER_TARGET
+    assert not [mount for mount in spec.mounts if mount.target == EGRESS_LAUNCHER_TARGET]
 
 
 async def test_controlled_javascript_is_rejected_before_starting(tmp_path):

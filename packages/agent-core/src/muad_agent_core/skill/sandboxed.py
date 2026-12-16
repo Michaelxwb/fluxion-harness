@@ -126,6 +126,12 @@ async def _run_controlled(runner: SandboxRunner, spec: SandboxSpec, request: Ski
             await request.egress_broker.confirm_clients_closed()
 
 
+#: egress 启动器是平台 trusted 文件；bwrap 内固定只读挂载点必须落在 system mounts
+#: （/usr /lib /bin /etc /opt）之外，否则挂载点会创建在只读挂载下而失败。源码态部署
+#: （PYTHONPATH 指向 /app）下启动器路径对沙箱不可见，只能通过该挂载点进入沙箱。
+EGRESS_LAUNCHER_TARGET = "/muad-egress/muad_egress_launch.py"
+
+
 def _sandbox_command(script: Path, package_root: Path, dev_unsafe: bool,
                      egress: ScriptEgressEnvironment) -> tuple[str, ...]:
     host_path = os.environ.get("PATH", os.defpath)
@@ -140,7 +146,8 @@ def _sandbox_command(script: Path, package_root: Path, dev_unsafe: bool,
         ),
     )
     if egress.launcher is not None:
-        command = (*command[:4], str(egress.launcher), *command[4:])
+        launcher = str(egress.launcher) if dev_unsafe else EGRESS_LAUNCHER_TARGET
+        command = (*command[:4], launcher, *command[4:])
     return command
 
 
@@ -190,6 +197,8 @@ def _sandbox_spec(request: SkillExecutionRequest, source: str, package_root: Pat
         cwd="/skill",
         dev_unsafe_cwd=package_root,
         mounts=(
+            *((SandboxMount(egress.launcher, EGRESS_LAUNCHER_TARGET, readonly=True),)
+              if egress.launcher is not None and not dev_unsafe else ()),
             *(SandboxMount(mount.source, mount.target, readonly=mount.readonly) for mount in session.mounts),
             *(SandboxMount(mount.source, mount.target, readonly=mount.readonly) for mount in egress.mounts),
             *((SandboxMount(request.review_target.root, review_argv(request, native=False)[1]),)
