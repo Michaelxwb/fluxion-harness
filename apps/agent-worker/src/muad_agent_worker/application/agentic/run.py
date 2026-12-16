@@ -717,17 +717,19 @@ async def load_resume_state(
     """
     checkpoint = RunnerCheckpoint()
     has_checkpoint = False
-    if task.last_checkpoint_id is not None:
-        async with sessions() as session:
-            row = await session.scalar(
-                select(TaskExecutionCheckpoint).where(
-                    TaskExecutionCheckpoint.id == task.last_checkpoint_id,
-                    TaskExecutionCheckpoint.tenant_id == task.tenant_id,
-                )
+    async with sessions() as session:
+        row = await session.scalar(
+            select(TaskExecutionCheckpoint)
+            .where(
+                TaskExecutionCheckpoint.execution_id == task.id,
+                TaskExecutionCheckpoint.tenant_id == task.tenant_id,
             )
-        if row is not None:
-            checkpoint = checkpoint_from_state(row.state_json)
-            has_checkpoint = True
+            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
+            .limit(1)
+        )
+    if row is not None:
+        checkpoint = checkpoint_from_state(row.state_json)
+        has_checkpoint = True
     frozen = load_frozen_execution(task)
     scheduled = await load_scheduled_turn(sessions, frozen, session_context)
     async_tools = _async_skill_tools(frozen)

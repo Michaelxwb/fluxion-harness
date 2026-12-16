@@ -35,7 +35,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "uq_run_record_active_conversation",
         "ix_run_record_conversation_create_time",
         "ix_run_record_agent_status_create_time",
-        "ix_run_record_running_lease_until",
+        "ix_run_record_running",
         "ix_run_record_trace_id",
         "ix_run_record_snapshot_id",
         "ix_run_record_task_family",
@@ -74,7 +74,7 @@ EXPECTED_UNIQUE_INDEXES: dict[str, tuple[str, ...]] = {
 EXPECTED_PARTIAL_INDEXES: dict[str, tuple[str, ...]] = {
     "run_record": (
         "uq_run_record_active_conversation",
-        "ix_run_record_running_lease_until",
+        "ix_run_record_running",
         "ix_run_record_tenant_create_time",
     ),
     "user_memory": (

@@ -3,7 +3,7 @@
 四条口径：
 
 - **落库形状由 Kernel 给出**：`RunnerCheckpoint.as_state()` 是唯一序列化，本模块只负责把它写进
-  `task.task_execution_checkpoint` 并维护 `last_checkpoint_id`（两处都在同一事务）；
+  `task.task_execution_checkpoint`；恢复/等待按 `(execution_id, checkpoint_no DESC)` 读最新行；
 - **受租约栅栏保护**：只有仍持有该 `lease_epoch` 且租约未过期的执行方可以写 checkpoint；
   失约即 `AgenticLeaseLost`（`RunnerCancelled` 的子类），Kernel 据此停止本地执行；
 - **停止本地执行 ≠ 写终态**：终态由 WorkerLoop 的 CAS 收口；本模块从不写 Execution 状态；
@@ -21,10 +21,9 @@ from uuid import UUID
 from muad_agent_core.agent import RunnerCancelled
 from muad_agent_core.agent.continuation import ExecutionEventBatch, RunnerCheckpoint, WaitDecision
 from muad_contracts import OperationWatermark
-from sqlalchemy import select, update
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.task import TaskExecution, TaskExecutionCheckpoint
 
 CHECKPOINT_SCHEMA_VERSION = 1
@@ -110,39 +109,29 @@ class TaskCheckpointStore:
         return WaitDecision.FINISH
 
     async def persist(self, checkpoint: RunnerCheckpoint) -> None:
-        """写一条 checkpoint（同一事务里推进 `last_checkpoint_id`），受租约栅栏保护。"""
+        """写一条 checkpoint（单事务取号+插行），受租约栅栏保护；不更新宽行。"""
         async with self._factory() as session, session.begin():
-            moment = await database_now(session)
-            await self._locked(session, moment)
-            latest = await session.scalar(
-                select(TaskExecutionCheckpoint)
+            await self._locked(session)
+            next_no = (
+                select(
+                    func.coalesce(func.max(TaskExecutionCheckpoint.checkpoint_no), 0) + 1
+                )
                 .where(
                     TaskExecutionCheckpoint.execution_id == self._identity.execution_id,
                     TaskExecutionCheckpoint.tenant_id == self._identity.tenant_id,
                 )
-                .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
-                .limit(1)
-                .with_for_update()
+                .scalar_subquery()
             )
-            checkpoint_no = (latest.checkpoint_no if latest is not None else 0) + 1
-            row = TaskExecutionCheckpoint(
-                tenant_id=self._identity.tenant_id,
-                execution_id=self._identity.execution_id,
-                checkpoint_no=checkpoint_no,
-                state_json=checkpoint_state(checkpoint),
-            )
-            session.add(row)
-            await session.flush()
             await session.execute(
-                update(TaskExecution)
-                .where(
-                    TaskExecution.id == self._identity.execution_id,
-                    TaskExecution.tenant_id == self._identity.tenant_id,
+                insert(TaskExecutionCheckpoint).values(
+                    tenant_id=self._identity.tenant_id,
+                    execution_id=self._identity.execution_id,
+                    checkpoint_no=next_no,
+                    state_json=checkpoint_state(checkpoint),
                 )
-                .values(last_checkpoint_id=row.id, update_time=moment)
             )
 
-    async def _locked(self, session: AsyncSession, moment: Any) -> None:
+    async def _locked(self, session: AsyncSession) -> None:
         """栅栏：状态/owner/epoch/租约/取消全在一行上复检，任一不符即失约。"""
         row = (
             await session.execute(
@@ -152,6 +141,7 @@ class TaskCheckpointStore:
                     TaskExecution.lease_epoch,
                     TaskExecution.lease_until,
                     TaskExecution.cancel_requested,
+                    func.statement_timestamp().label("moment"),
                 )
                 .where(
                     TaskExecution.id == self._identity.execution_id,
@@ -163,7 +153,7 @@ class TaskCheckpointStore:
         ).one_or_none()
         if row is None:
             raise AgenticLeaseLost("execution row missing")
-        status, owner, epoch, lease_until, cancel_requested = row
+        status, owner, epoch, lease_until, cancel_requested, moment = row
         if (
             status != "RUNNING"
             or owner != self._identity.owner

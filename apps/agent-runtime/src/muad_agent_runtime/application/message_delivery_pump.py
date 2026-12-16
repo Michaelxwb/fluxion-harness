@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from time import monotonic as _monotonic
 from typing import Any, Literal, Protocol, cast
 
 import sqlalchemy as sa
@@ -39,7 +40,6 @@ from muad_message_delivery import judge_response
 from pydantic import JsonValue
 
 from ..infrastructure.db import SessionFactoryProvider
-from ..infrastructure.db_clock import database_now
 from ..infrastructure.gateway_delivery_client import (
     DeliveryNotSentError,
     DeliveryUnavailableError,
@@ -230,7 +230,7 @@ class MessageDeliveryPump:
         self._policy = policy
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._wake = message_delivery_wake_hub().register()
-        self._last_settle_at: datetime | None = None
+        self._last_settle_at: float | None = None
 
     @property
     def policy(self) -> DeliveryPumpPolicy:
@@ -248,19 +248,17 @@ class MessageDeliveryPump:
         if limit < 1:
             return []
         async with self._sessions()() as session:
-            now = await database_now(session)
+            now_monotonic = _monotonic()
             settled = 0
             if (
                 self._last_settle_at is None
-                or now - self._last_settle_at >= timedelta(seconds=SETTLE_INTERVAL_SEC)
+                or now_monotonic - self._last_settle_at >= SETTLE_INTERVAL_SEC
             ):
-                expired = await settle_expired_deliveries(
-                    session, now=now, limit=limit
-                )
+                expired = await settle_expired_deliveries(session, limit=limit)
                 settled = await settle_exhausted_deliveries(
-                    session, now=now, max_attempts=self._policy.max_attempts
+                    session, max_attempts=self._policy.max_attempts
                 )
-                self._last_settle_at = now
+                self._last_settle_at = now_monotonic
             else:
                 expired = 0
             if expired or settled:
@@ -279,7 +277,6 @@ class MessageDeliveryPump:
                 (
                     await session.execute(
                         message_delivery_due_statement(
-                            now=now,
                             max_attempts=self._policy.max_attempts,
                             limit=limit,
                         )
@@ -312,7 +309,7 @@ class MessageDeliveryPump:
                         last_error_message=(
                             "delivery payload must carry text, attachments or terminal status"
                         ),
-                        update_time=now,
+                        update_time=sa.func.statement_timestamp(),
                     )
                 )
                 await session.commit()
@@ -498,7 +495,7 @@ class MessageDeliveryPump:
         if interrupt_id is None:
             return False
         async with self._sessions()() as session:
-            now = await database_now(session)
+            now_expr = sa.func.statement_timestamp()
             found = await session.scalar(
                 sa.select(RunInterrupt.id)
                 .join(RunRecord, RunRecord.id == RunInterrupt.run_id)
@@ -512,8 +509,8 @@ class MessageDeliveryPump:
                     RunRecord.status == "WAITING_INPUT",
                     RunRecord.cancel_requested.is_(False),
                     RunRecord.is_deleted.is_(False),
-                    RunRecord.deadline_at > now,
-                    RunInterrupt.expires_at > now,
+                    RunRecord.deadline_at > now_expr,
+                    RunInterrupt.expires_at > now_expr,
                 )
             )
         return found is not None
@@ -524,23 +521,22 @@ class MessageDeliveryPump:
         if interaction_id is None:
             return False
         async with self._sessions()() as session:
-            now = await database_now(session)
             found = await session.scalar(
                 sa.text(
                     "SELECT 1 FROM task.task_human_interaction i "
                     "JOIN task.task_execution e ON e.id = i.execution_id "
                     "WHERE i.id = :interaction_id AND i.tenant_id = :tenant_id "
                     "AND i.execution_id = :execution_id AND i.status = 'OPEN' "
-                    "AND NOT i.is_deleted AND i.deadline_at > :now "
+                    "AND NOT i.is_deleted AND i.deadline_at > statement_timestamp() "
                     "AND e.tenant_id = :tenant_id AND NOT e.is_deleted "
                     "AND e.status IN ('RUNNING','WAITING_EXTERNAL') "
-                    "AND NOT e.cancel_requested AND e.deadline_at > :now"
+                    "AND NOT e.cancel_requested "
+                    "AND e.deadline_at > statement_timestamp()"
                 ),
                 {
                     "interaction_id": interaction_id,
                     "tenant_id": intent.tenant_id,
                     "execution_id": intent.owner_id,
-                    "now": now,
                 },
             )
         return found is not None

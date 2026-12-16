@@ -422,8 +422,8 @@ class RunRecord(StandardColumnsMixin, Base):
             postgresql_where=sa.text("is_deleted = false"),
         ),
         sa.Index(
-            "ix_run_record_running_lease_until",
-            "lease_until",
+            "ix_run_record_running",
+            "id",
             postgresql_where=sa.text("status = 'RUNNING'"),
         ),
         sa.Index(

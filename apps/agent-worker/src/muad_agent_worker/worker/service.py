@@ -32,7 +32,7 @@ from muad_contracts import (
 )
 from muad_logging import get_logger
 from pydantic import JsonValue
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import CursorResult, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.agentic.artifacts import preview_head_tail
@@ -905,27 +905,21 @@ class WorkerLoop:
         """挂起边界上的 Kernel checkpoint：与等待状态同一事务（恢复的唯一依据）。"""
         if outcome.checkpoint_state is None:
             return
-        latest = await session.scalar(
-            select(TaskExecutionCheckpoint.checkpoint_no)
+        next_no = (
+            select(func.coalesce(func.max(TaskExecutionCheckpoint.checkpoint_no), 0) + 1)
             .where(
                 TaskExecutionCheckpoint.tenant_id == task.tenant_id,
                 TaskExecutionCheckpoint.execution_id == task.id,
             )
-            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
-            .limit(1)
+            .scalar_subquery()
         )
-        checkpoint = TaskExecutionCheckpoint(
-            tenant_id=task.tenant_id,
-            execution_id=task.id,
-            checkpoint_no=int(latest or 0) + 1,
-            state_json=dict(outcome.checkpoint_state),
-        )
-        session.add(checkpoint)
-        await session.flush()
         await session.execute(
-            update(TaskExecution)
-            .where(TaskExecution.id == task.id, TaskExecution.tenant_id == task.tenant_id)
-            .values(last_checkpoint_id=checkpoint.id)
+            insert(TaskExecutionCheckpoint).values(
+                tenant_id=task.tenant_id,
+                execution_id=task.id,
+                checkpoint_no=next_no,
+                state_json=dict(outcome.checkpoint_state),
+            )
         )
 
     async def reclaim_expired(self, *, now: datetime | None = None) -> int:
@@ -1377,37 +1371,39 @@ class WorkerLoop:
         """
         async with self._session_factory() as session:
             async with session.begin():
-                moment = await database_now(session)
-                heartbeat_result = await session.execute(
-                    update(TaskExecution)
-                    .where(
-                        TaskExecution.id == task_id,
-                        TaskExecution.status == str(TaskStatus.RUNNING),
-                        TaskExecution.lease_owner == self._instance_id,
-                        TaskExecution.lease_epoch == lease_epoch,
-                        TaskExecution.lease_until > moment,
-                        TaskExecution.is_deleted.is_(False),
-                    )
-                    .values(
-                        heartbeat_at=moment,
-                        lease_until=moment + timedelta(seconds=self._settings.task_lease_sec),
-                        update_time=moment,
-                    )
+                now_expr = func.statement_timestamp()
+                lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
+                    lease_sec=float(self._settings.task_lease_sec)
                 )
-                rowcount = int(cast(CursorResult[Any], heartbeat_result).rowcount)
                 observed = (
                     await session.execute(
-                        select(TaskExecution.cancel_requested, TaskExecution.deadline_at).where(
-                            TaskExecution.id == task_id
+                        update(TaskExecution)
+                        .where(
+                            TaskExecution.id == task_id,
+                            TaskExecution.status == str(TaskStatus.RUNNING),
+                            TaskExecution.lease_owner == self._instance_id,
+                            TaskExecution.lease_epoch == lease_epoch,
+                            TaskExecution.lease_until > now_expr,
+                            TaskExecution.is_deleted.is_(False),
+                        )
+                        .values(
+                            heartbeat_at=now_expr,
+                            lease_until=now_expr + lease_delta,
+                            update_time=now_expr,
+                        )
+                        .returning(
+                            TaskExecution.cancel_requested,
+                            TaskExecution.deadline_at,
+                            now_expr.label("moment"),
                         )
                     )
                 ).one_or_none()
         if observed is None:
-            return LeaseRenewal(owned=rowcount == 1, cancel_requested=False, expired=False)
+            return LeaseRenewal(owned=False, cancel_requested=False, expired=False)
         return LeaseRenewal(
-            owned=rowcount == 1,
+            owned=True,
             cancel_requested=bool(observed[0]),
-            expired=observed[1] is not None and observed[1] <= moment,
+            expired=observed[1] is not None and observed[1] <= observed[2],
         )
 
     async def _stop_heartbeat(self, heartbeat: asyncio.Task[None]) -> None:

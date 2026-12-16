@@ -20,15 +20,17 @@ class FakeRedis:
         self.published: list[tuple[str, str]] = []
         self.values: dict[str, str] = {}
         self.closed = False
+        self.calls: list[str] = []
 
-    async def set(self, key: str, value: str, *, ex: int) -> None:
+    async def eval(self, script: str, numkeys: int, *args: str) -> int:
+        assert numkeys == 1
+        key, value, ttl, channel, payload = args
+        self.calls.append("eval")
         if self.fail:
             raise RedisError("redis down")
+        assert "SET" in script and script.index("SET") < script.index("PUBLISH")
+        assert int(ttl) > 0
         self.values[key] = str(value)
-
-    async def publish(self, channel: str, payload: str) -> int:
-        if self.fail:
-            raise RedisError("redis down")
         self.published.append((channel, payload))
         return 1
 
@@ -58,6 +60,7 @@ async def test_publish_emits_lightweight_event() -> None:
     assert body["seq"] == 7
     assert body["notification"] == notification
     assert client.values[f"muad:webchat:notify:seq:t1:{user_id}"] == "7"
+    assert client.calls == ["eval"]
 
 
 async def test_publish_failure_is_visible_but_not_raised(

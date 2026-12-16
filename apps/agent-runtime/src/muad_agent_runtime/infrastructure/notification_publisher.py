@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Final, cast
+from typing import Final
 
 import redis.asyncio
 from muad_common import process_settings
@@ -17,10 +17,7 @@ from muad_common.notification_keys import (
     NOTIFICATION_WATERMARK_TTL_SEC,
     notification_watermark_key,
 )
-from muad_common.redis_client import (
-    create_pubsub_client_sync,
-    create_redis_client,
-)
+from muad_common.redis_client import create_redis_client
 from muad_logging import get_logger
 from redis.asyncio.cluster import RedisCluster
 from redis.exceptions import RedisError
@@ -49,6 +46,14 @@ class NullNotificationPublisher:
         return None
 
 
+#: 单次 EVAL 往返内顺序执行 SET(水位) → PUBLISH；cluster 下 keyed 客户端按 key slot 路由，
+#: Redis Cluster 自身会把 PUBLISH 广播到其余节点，因此不需要第二条 pub/sub 连接。
+_PUBLISH_SCRIPT = """
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return redis.call('PUBLISH', ARGV[3], ARGV[4])
+"""
+
+
 class NotificationPublisher:
     """Redis Pub/Sub 发布器；`publish` 永不上抛（事实已在 PG 提交）。"""
 
@@ -59,12 +64,8 @@ class NotificationPublisher:
         pubsub_client: redis.asyncio.Redis | None = None,
         channel: str = NOTIFICATION_CHANNEL,
     ) -> None:
-        #: 水位写走 keyed 客户端；PUBLISH 走普通 pub/sub 连接（cluster 客户端没有 pub/sub）。
         self._keyed: redis.asyncio.Redis | RedisCluster = client
-        # standalone 下 keyed 客户端本身就是普通 Redis，可以兼任 pub/sub。
-        self._pubsub: redis.asyncio.Redis = pubsub_client or cast(
-            redis.asyncio.Redis, client
-        )
+        self._extra_client = pubsub_client
         self._channel = channel
 
     async def publish(
@@ -76,17 +77,6 @@ class NotificationPublisher:
         seq: int,
         notification: dict[str, object],
     ) -> None:
-        try:
-            await self._keyed.set(
-                notification_watermark_key(tenant_id, user_id),
-                int(seq),
-                ex=NOTIFICATION_WATERMARK_TTL_SEC,
-            )
-        except (RedisError, OSError) as exc:
-            logger.warning(
-                "webchat_notification_watermark_failed",
-                extra={"error_type": type(exc).__name__},
-            )
         payload = json.dumps(
             {
                 "tenant_id": tenant_id,
@@ -99,7 +89,15 @@ class NotificationPublisher:
             separators=(",", ":"),
         )
         try:
-            await self._pubsub.publish(self._channel, payload)
+            await self._keyed.eval(
+                _PUBLISH_SCRIPT,
+                1,
+                notification_watermark_key(tenant_id, user_id),
+                str(int(seq)),
+                str(NOTIFICATION_WATERMARK_TTL_SEC),
+                self._channel,
+                payload,
+            )
         except (RedisError, OSError) as exc:
             logger.warning(
                 "webchat_notification_publish_failed",
@@ -107,8 +105,8 @@ class NotificationPublisher:
             )
 
     async def aclose(self) -> None:
-        if self._pubsub is not self._keyed:
-            await self._pubsub.aclose()
+        if self._extra_client is not None and self._extra_client is not self._keyed:
+            await self._extra_client.aclose()
         await self._keyed.aclose()
 
 
@@ -132,10 +130,7 @@ def get_notification_publisher() -> NotificationPublisher | NullNotificationPubl
             _publisher = NotificationPublisher(
                 create_redis_client(
                     settings.redis_url, mode=mode, seeds=seeds, decode_responses=True
-                ),
-                pubsub_client=create_pubsub_client_sync(
-                    settings.redis_url, mode=mode, seeds=seeds, decode_responses=True
-                ),
+                )
             )
     return _publisher
 

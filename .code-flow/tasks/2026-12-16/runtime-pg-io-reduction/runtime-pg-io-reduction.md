@@ -954,12 +954,12 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ## TASK-015: Checkpoint/心跳/HOT 索引、时钟折叠与通知/投递 SQL 收尾
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 PG 数据变更/索引, #3.6 接口, #3.7 性能; PRD FEAT-03/04
 - **Scenarios**: S-01, S-02, S-07, B-03, B-06
 - **Spec-Refs**: time/harness-time#RULE-002, worker/harness-worker#RULE-worker-001, test/harness-test#RULE-test-001
-- **Paths**: migrations/versions/0072_runtime_checkpoint_hot_indexes.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/message_delivery_pump.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/control_dispatcher.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/notification_publisher.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_cache.py, apps/agent-worker/src/muad_agent_worker/application/agentic/checkpoints.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/human_interactions.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/infrastructure/models/task.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py, tests/agent_runtime/test_background_read_batching.py, tests/agent_runtime/test_memory_cache_scope_realtime.py, tests/agent_worker/test_task_heartbeat_folding.py, tests/agent_worker/test_scheduled_v2_agentic_adapter.py, tests/agent_worker/test_scheduled_v2_human.py
+- **Paths**: migrations/versions/0072_runtime_checkpoint_hot_indexes.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/message_delivery_pump.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/control_dispatcher.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/notification_publisher.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_cache.py, apps/agent-worker/src/muad_agent_worker/application/agentic/checkpoints.py, apps/agent-worker/src/muad_agent_worker/application/agentic/run.py, apps/agent-worker/src/muad_agent_worker/application/human_interactions.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/infrastructure/models/task.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py, tests/agent_runtime/test_background_read_batching.py, tests/agent_runtime/test_memory_cache_scope_realtime.py, tests/agent_worker/test_task_heartbeat_folding.py, tests/agent_worker/test_scheduled_v2_agentic_adapter.py, tests/agent_worker/test_scheduled_v2_human.py, apps/agent-runtime/src/muad_agent_runtime/application/message_delivery.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, tests/agent_runtime/test_message_delivery_settle_interval.py, tests/agent_runtime/test_notification_publisher.py, tests/agent_runtime/test_runtime_schema_parity.py, tests/agent_worker/test_task_schema_parity.py, tests/migrations/test_runtime_checkpoint_hot_migration.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -997,10 +997,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现 checkpoint 写入单事务/插入 max(seq) 折入、移除 last_checkpoint_id 读写与额外 FOR UPDATE；迁移 0072 完成 running partial index/fillfactor/drop last_checkpoint_id；心跳/Worker 续租单条条件 UPDATE RETURNING 保持 PG 时钟与 lease 校验。
-- [ ] 更新 Worker checkpoint 全部读写调用方与模型：agentic/checkpoints.py、agentic/run.py、application/human_interactions.py、worker/service.py；同步更新 test_scheduled_v2_agentic_adapter.py/test_scheduled_v2_human.py 中 last_checkpoint_id 断言为最新 checkpoint 查询，覆盖人工等待恢复正确性（耗时可排除 Runtime 性能评价但恢复必须验证）。
-- [ ] 折叠 MessageDeliveryPump/ControlDispatcher DB 时钟到 SQL；消除 ControlDispatcher cursor 空批双查询且使用 PG 时钟；NotificationPublisher 单次往返顺序 SET→PUBLISH 并显式告警失败；memory_cache 保持实时无 TTL；不修改 EventTailHub/cancel/SSE 或读路径查询。
-- [ ] 测试真实 PG/Redis：SQL/往返次数、checkpoint 恢复/人工等待、并发/回滚、通知顺序与失败、memory 变更立即可见、迁移旧 schema 数据；保留业务结果且不与其他任务重叠。
+- [x] 实现 checkpoint 写入单事务/插入 max(seq) 折入、移除 last_checkpoint_id 读写与额外 FOR UPDATE；迁移 0072 完成 running partial index/fillfactor/drop last_checkpoint_id；心跳/Worker 续租单条条件 UPDATE RETURNING 保持 PG 时钟与 lease 校验。
+- [x] 更新 Worker checkpoint 全部读写调用方与模型：agentic/checkpoints.py、agentic/run.py、application/human_interactions.py、worker/service.py；同步更新 test_scheduled_v2_agentic_adapter.py/test_scheduled_v2_human.py 中 last_checkpoint_id 断言为最新 checkpoint 查询，覆盖人工等待恢复正确性（耗时可排除 Runtime 性能评价但恢复必须验证）。
+- [x] 折叠 MessageDeliveryPump/ControlDispatcher DB 时钟到 SQL；消除 ControlDispatcher cursor 空批双查询且使用 PG 时钟；NotificationPublisher 单次往返顺序 SET→PUBLISH 并显式告警失败；memory_cache 保持实时无 TTL；不修改 EventTailHub/cancel/SSE 或读路径查询。
+- [x] 测试真实 PG/Redis：SQL/往返次数、checkpoint 恢复/人工等待、并发/回滚、通知顺序与失败、memory 变更立即可见、迁移旧 schema 数据；保留业务结果且不与其他任务重叠。
 
 ### Spec Delta
 
@@ -1011,11 +1011,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T11:35:54.097Z] started tests=f44565fb6b2d
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T11:46:06.184Z PASS commands=1/1 executed=1 deduped=0 elapsed=27483ms tests=f44565fb6b2d head=22aaa0b98909 dirty=1
+  - small-paths-1 PASS exit=0
 ## TASK-016: 后台循环 leader／事件唤醒／HPA 每 Pod 与 SSE/取消协调
 
 - **Status**: draft

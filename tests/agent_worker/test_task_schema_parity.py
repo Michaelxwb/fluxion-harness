@@ -67,7 +67,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "uq_task_execution_root_fire",
         "ix_task_execution_status_not_before_priority_create_time",
         "ix_task_execution_claim_scheduled",
-        "ix_task_execution_running_lease_until",
+        "ix_task_execution_running",
         "ix_task_execution_root_parent_status",
         "ix_task_execution_source_run",
         "ix_task_execution_actor_user_create_time",

@@ -13,7 +13,7 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
 from muad_agent_core.agent.runner import RunnerCancelled
 from muad_contracts import CompletionMode, OperationStatus, RunStatus
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import func, select, true, update
+from sqlalchemy import DateTime, func, literal, select, text, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -94,6 +94,15 @@ async def _write_checkpoint(
     now: datetime,
 ) -> RunContinuation:
     await _ensure_complete_round(session, run)
+    max_seq = (
+        select(func.coalesce(func.max(CanonicalEvent.seq), 0))
+        .where(
+            CanonicalEvent.tenant_id == run.tenant_id,
+            CanonicalEvent.run_id == run.id,
+            CanonicalEvent.is_deleted.is_(False),
+        )
+        .scalar_subquery()
+    )
     if saved is None:
         if run.snapshot_id is None:
             raise ValueError("checkpoint requires a frozen snapshot")
@@ -105,7 +114,7 @@ async def _write_checkpoint(
             tenant_id=run.tenant_id,
             run_id=run.id,
             snapshot_id=run.snapshot_id,
-            context_upto_seq=0,
+            context_upto_seq=max_seq,
             consumed_event_seq=0,
             turns=0,
             tool_calls=0,
@@ -119,16 +128,7 @@ async def _write_checkpoint(
         or progress.consumed_event_seq < saved.consumed_event_seq
     ):
         raise ValueError("checkpoint cannot reset persisted counters or consumption cursor")
-    saved.context_upto_seq = int(
-        await session.scalar(
-            select(func.max(CanonicalEvent.seq)).where(
-                CanonicalEvent.tenant_id == run.tenant_id,
-                CanonicalEvent.run_id == run.id,
-                CanonicalEvent.is_deleted.is_(False),
-            )
-        )
-        or 0
-    )
+    saved.context_upto_seq = max_seq
     saved.turns, saved.tool_calls = progress.turns, progress.tool_calls
     saved.input_tokens, saved.output_tokens = progress.input_tokens, progress.output_tokens
     saved.consumed_event_seq, saved.update_time = progress.consumed_event_seq, now
@@ -349,7 +349,14 @@ async def renew_execution(
 ) -> bool:
     """续租：租约与绝对期限按 PG 时钟判定（`now` 仅测试注入），失约显式返回 False。"""
     async with factory() as session, session.begin():
-        instant = now if now is not None else await database_now(session)
+        instant = (
+            func.statement_timestamp()
+            if now is None
+            else literal(now, type_=DateTime(timezone=True))
+        )
+        lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
+            lease_sec=float(lease_sec)
+        )
         changed = await session.scalar(
             update(RunRecord)
             .where(
@@ -363,7 +370,9 @@ async def renew_execution(
                 (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > instant)),
             )
             .values(
-                lease_until=instant + timedelta(seconds=lease_sec), heartbeat_at=instant, update_time=instant
+                lease_until=instant + lease_delta,
+                heartbeat_at=instant,
+                update_time=instant,
             )
             .returning(RunRecord.id)
         )

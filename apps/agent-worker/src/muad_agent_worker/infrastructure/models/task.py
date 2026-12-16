@@ -320,8 +320,8 @@ class TaskExecution(StandardColumnsMixin, Base):
             postgresql_where=sa.text("scheduled_at IS NOT NULL"),
         ),
         sa.Index(
-            "ix_task_execution_running_lease_until",
-            "lease_until",
+            "ix_task_execution_running",
+            "id",
             postgresql_where=sa.text("status = 'RUNNING'"),
         ),
         sa.Index("ix_task_execution_root_parent_status", "root_id", "parent_id", "status"),
@@ -448,7 +448,6 @@ class TaskExecution(StandardColumnsMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     resume_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default=sa.text("0"))
     last_resume_reason: Mapped[str | None] = mapped_column(sa.String(16))
-    last_checkpoint_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
 
 
 class TaskExecutionCheckpoint(StandardColumnsMixin, Base):

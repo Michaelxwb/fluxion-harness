@@ -537,15 +537,20 @@ class MessageDeliveryService:
             return _confirmation(row, receipt, reused=False)
 
 
+def _delivery_now(now: datetime | None) -> Any:
+    return sa.func.statement_timestamp() if now is None else now
+
+
 def message_delivery_due_statement(
-    *, now: datetime, max_attempts: int, limit: int
+    *, now: datetime | None = None, max_attempts: int, limit: int
 ) -> sa.Select[Any]:
     """到期消息的领取谓词：与 `ix_message_delivery_due` 同形。"""
+    now_expr = _delivery_now(now)
     return (
         sa.select(MessageDelivery)
         .where(
             MessageDelivery.status == MESSAGE_PENDING,
-            MessageDelivery.next_attempt_at <= now,
+            MessageDelivery.next_attempt_at <= now_expr,
             MessageDelivery.attempt_count < max_attempts,
         )
         .order_by(
@@ -562,9 +567,10 @@ DELIVERY_LEASE_EXPIRED = "DELIVERY_LEASE_EXPIRED"
 
 
 async def settle_exhausted_deliveries(
-    session: AsyncSession, *, now: datetime, max_attempts: int
+    session: AsyncSession, *, now: datetime | None = None, max_attempts: int
 ) -> int:
     """把无租约或租约已过期的耗尽 PENDING 结算为 FAILED；有活动租约的不动。"""
+    now_expr = _delivery_now(now)
     settled = list(
         await session.scalars(
             sa.update(MessageDelivery)
@@ -573,7 +579,7 @@ async def settle_exhausted_deliveries(
                 MessageDelivery.attempt_count >= max_attempts,
                 sa.or_(
                     MessageDelivery.lease_until.is_(None),
-                    MessageDelivery.lease_until < now,
+                    MessageDelivery.lease_until < now_expr,
                 ),
             )
             .values(
@@ -582,7 +588,7 @@ async def settle_exhausted_deliveries(
                 last_error_message="delivery attempts exhausted",
                 lease_owner=None,
                 lease_until=None,
-                update_time=now,
+                update_time=now_expr,
             )
             .returning(MessageDelivery.id)
             .execution_options(synchronize_session=False)
@@ -592,16 +598,17 @@ async def settle_exhausted_deliveries(
 
 
 async def settle_expired_deliveries(
-    session: AsyncSession, *, now: datetime, limit: int
+    session: AsyncSession, *, now: datetime | None = None, limit: int
 ) -> int:
     """Expired DELIVERING has no trusted receipt: settle it as UNKNOWN, never auto-resend."""
+    now_expr = _delivery_now(now)
     rows = list(
         await session.scalars(
             sa.select(MessageDelivery)
             .where(
                 MessageDelivery.status == MESSAGE_DELIVERING,
                 MessageDelivery.lease_until.is_not(None),
-                MessageDelivery.lease_until < now,
+                MessageDelivery.lease_until < now_expr,
             )
             .order_by(MessageDelivery.tenant_id, MessageDelivery.lease_until, MessageDelivery.id)
             .limit(limit)
@@ -617,7 +624,7 @@ async def settle_expired_deliveries(
             .where(
                 MessageDelivery.id.in_(ids),
                 MessageDelivery.status == MESSAGE_DELIVERING,
-                MessageDelivery.lease_until < now,
+                MessageDelivery.lease_until < now_expr,
             )
             .values(
                 status=MESSAGE_UNKNOWN,
@@ -625,7 +632,7 @@ async def settle_expired_deliveries(
                 last_error_message="delivery lease expired without a trusted receipt",
                 lease_owner=None,
                 lease_until=None,
-                update_time=now,
+                update_time=now_expr,
             )
             .returning(MessageDelivery.id)
             .execution_options(synchronize_session=False)
@@ -642,8 +649,8 @@ async def settle_expired_deliveries(
                 status=MESSAGE_UNKNOWN,
                 error_code=DELIVERY_LEASE_EXPIRED,
                 error_message="delivery lease expired without a trusted receipt",
-                finished_at=now,
-                update_time=now,
+                finished_at=now_expr,
+                update_time=now_expr,
             )
             .execution_options(synchronize_session=False)
         )

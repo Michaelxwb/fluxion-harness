@@ -2,7 +2,7 @@
 
 import asyncio
 import random
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
@@ -19,7 +19,7 @@ from muad_contracts import (
 )
 from muad_logging import get_logger
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
-from sqlalchemy import or_, select, tuple_
+from sqlalchemy import DateTime, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
@@ -102,67 +102,80 @@ class ControlDispatcher:
                 record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "control"})
             await asyncio.sleep(self._policy.poll_sec)
 
-    async def claim(self, now: datetime, operation_id: UUID | None = None) -> list[ToolControlOutbox]:
+    @staticmethod
+    def _now_expr(now: datetime | None):
+        return (
+            func.statement_timestamp()
+            if now is None
+            else literal(now, type_=DateTime(timezone=True))
+        )
+
+    async def claim(
+        self, now: datetime | None = None, operation_id: UUID | None = None
+    ) -> list[ToolControlOutbox]:
         async with self._factory() as session, session.begin():
-            rows = await self._candidates(session, now, operation_id)
-            if not rows and operation_id is None and self._cursor is not None:
+            selected = await self._candidates(session, now, operation_id)
+            if not selected and operation_id is None:
+                # 空批只清 cursor，本轮不再二次扫描；下一 tick 从头开始。
                 self._cursor = None
-                rows = await self._candidates(session, now, operation_id)
-            if rows and operation_id is None:
-                last = rows[-1]
-                self._cursor = (last.not_before, last.create_time, last.id)
-            for row in rows:
+                return []
+            rows: list[ToolControlOutbox] = []
+            for row, moment in selected:
                 if row.attempts < self._policy.max_attempts:
                     row.attempts += 1
                 else:
                     row.last_error_code = "CONTROL_ATTEMPTS_EXHAUSTED"
                 row.lease_owner, row.lease_until = (
                     self._owner,
-                    now + timedelta(seconds=self._policy.lease_sec),
+                    moment + timedelta(seconds=self._policy.lease_sec),
                 )
-                row.update_time = now
+                row.update_time = moment
+                rows.append(row)
+            if rows and operation_id is None:
+                last = rows[-1]
+                self._cursor = (last.not_before, last.create_time, last.id)
             await session.flush()
             for row in rows:
                 session.expunge(row)
         return rows
 
     async def _candidates(
-        self, session: AsyncSession, now: datetime, operation_id: UUID | None
-    ) -> list[ToolControlOutbox]:
+        self, session: AsyncSession, now: datetime | None, operation_id: UUID | None
+    ) -> list[tuple[ToolControlOutbox, datetime]]:
         ordering = (ToolControlOutbox.not_before, ToolControlOutbox.create_time, ToolControlOutbox.id)
+        now_expr = self._now_expr(now)
         conditions = [
             ToolControlOutbox.status == ControlOutboxStatus.PENDING,
             ToolControlOutbox.is_deleted.is_(False),
-            ToolControlOutbox.not_before <= now,
-            or_(ToolControlOutbox.lease_until.is_(None), ToolControlOutbox.lease_until <= now),
+            ToolControlOutbox.not_before <= now_expr,
+            or_(ToolControlOutbox.lease_until.is_(None), ToolControlOutbox.lease_until <= now_expr),
         ]
         if operation_id is not None:
             conditions.append(ToolControlOutbox.operation_id == operation_id)
         elif self._cursor is not None:
             conditions.append(tuple_(*ordering) > self._cursor)
-        return list(
-            await session.scalars(
-                select(ToolControlOutbox)
-                .where(*conditions)
-                .order_by(*ordering)
-                .limit(self._policy.batch_size)
-                .with_for_update(skip_locked=True)
-            )
+        result = await session.execute(
+            select(ToolControlOutbox, now_expr.label("moment"))
+            .where(*conditions)
+            .order_by(*ordering)
+            .limit(self._policy.batch_size)
+            .with_for_update(skip_locked=True)
         )
+        return [(row, moment) for row, moment in result.all()]
 
     async def run_once(self, *, now: datetime | None = None) -> int:
-        rows = await self.claim(now or datetime.now(UTC))
+        rows = await self.claim(now)
         for row in rows:
             await self._dispatch(row, now)
         return len(rows)
 
     async def dispatch_operation(self, operation_id: UUID) -> None:
-        for row in await self.claim(datetime.now(UTC), operation_id):
+        for row in await self.claim(operation_id=operation_id):
             await self._dispatch(row, None)
 
     async def _dispatch(self, row: ToolControlOutbox, now: datetime | None) -> None:
         if row.last_error_code == "CONTROL_ATTEMPTS_EXHAUSTED":
-            await self._complete(row, None, "CONTROL_ATTEMPTS_EXHAUSTED", "stop", now or datetime.now(UTC))
+            await self._complete(row, None, "CONTROL_ATTEMPTS_EXHAUSTED", "stop", now)
             return
         async with self._factory() as session:
             operation = await session.scalar(
@@ -194,7 +207,7 @@ class ControlDispatcher:
         if row.command == ControlCommand.SUBMIT and (
             operation.cancel_requested or operation.status in OP_TERMINAL
         ):
-            await self._complete(row, None, "SUBMISSION_ABANDONED", "stop", now or datetime.now(UTC))
+            await self._complete(row, None, "SUBMISSION_ABANDONED", "stop", now)
             return
         fields = {name: "" for name in TRACE_CORRELATION_FIELDS}
         if run is not None:
@@ -205,7 +218,7 @@ class ControlDispatcher:
             fields.update(tool_call_id=operation.source_tool_call_id, task_id=str(operation.task_id or ""))
         with context_scope(tenant_id=row.tenant_id, caller_service="agent-runtime", **fields):
             data, error, action = await self._send(row, operation)
-            await self._complete(row, data, error, action, now or datetime.now(UTC))
+            await self._complete(row, data, error, action, now)
 
     async def _send(
         self, row: ToolControlOutbox, operation: ToolOperation
@@ -272,8 +285,8 @@ class ControlDispatcher:
         )
 
     async def _locked(
-        self, session: AsyncSession, claim: ToolControlOutbox, now: datetime
-    ) -> tuple[RunRecord | None, ToolOperation, ToolControlOutbox] | None:
+        self, session: AsyncSession, claim: ToolControlOutbox, now: datetime | None
+    ) -> tuple[RunRecord | None, ToolOperation, ToolControlOutbox, datetime] | None:
         source = await session.scalar(
             select(ToolOperation).where(
                 ToolOperation.id == claim.operation_id,
@@ -306,8 +319,9 @@ class ControlDispatcher:
                 .execution_options(populate_existing=True)
             )
         ).one()
-        row = await session.scalar(
-            select(ToolControlOutbox)
+        now_expr = self._now_expr(now)
+        result = await session.execute(
+            select(ToolControlOutbox, now_expr.label("moment"))
             .where(
                 ToolControlOutbox.id == claim.id,
                 ToolControlOutbox.tenant_id == claim.tenant_id,
@@ -315,11 +329,13 @@ class ControlDispatcher:
                 ToolControlOutbox.status == ControlOutboxStatus.PENDING,
                 ToolControlOutbox.lease_owner == self._owner,
                 ToolControlOutbox.lease_until == claim.lease_until,
-                ToolControlOutbox.lease_until > now,
+                ToolControlOutbox.lease_until > now_expr,
             )
             .with_for_update()
+            .limit(1)
         )
-        return (run, operation, row) if row is not None else None
+        found = result.one_or_none()
+        return (run, operation, found[0], found[1]) if found is not None else None
 
     async def _complete(
         self,
@@ -327,29 +343,31 @@ class ControlDispatcher:
         data: dict[str, JsonValue] | None,
         error: str | None,
         action: FailureAction | None,
-        now: datetime,
+        now: datetime | None,
     ) -> None:
         async with self._factory() as session, session.begin():
             locked = await self._locked(session, claim, now)
             if locked is None:
                 return
-            run, operation, row = locked
+            run, operation, row, moment = locked
             submit = row.command == ControlCommand.SUBMIT
             if submit and run is None:
                 raise RuntimeError("task-owned operations have no submit command")
-            row.lease_owner, row.lease_until, row.update_time = None, None, now
+            row.lease_owner, row.lease_until, row.update_time = None, None, moment
             if error is None and data is not None:
                 row.status, row.last_error_code = ControlOutboxStatus.SENT, None
                 if submit:
                     assert run is not None
-                    await _admit(session, run, operation, data, now)
+                    await _admit(session, run, operation, data, moment)
                 record_outcome(METRIC, "SENT")
             elif action in ("stop", "rejected") or row.attempts >= self._policy.max_attempts:
                 row.status, row.last_error_code = ControlOutboxStatus.FAILED, error
                 if submit and operation.status not in OP_TERMINAL:
                     assert run is not None
                     assert error is not None
-                    await _fail_submission(session, run, operation, error, now, rejected=action == "rejected")
+                    await _fail_submission(
+                        session, run, operation, error, moment, rejected=action == "rejected"
+                    )
                 logger.error(
                     "tool_control_dispatch_failed", extra={"command": row.command.value, "error_code": error}
                 )
@@ -359,7 +377,7 @@ class ControlDispatcher:
                     self._policy.retry_cap_sec, self._policy.retry_base_sec * 2 ** min(row.attempts - 1, 20)
                 )
                 row.not_before, row.last_error_code = (
-                    now + timedelta(seconds=delay * random.uniform(0.8, 1.2)),
+                    moment + timedelta(seconds=delay * random.uniform(0.8, 1.2)),
                     error,
                 )
                 logger.warning(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -36,24 +35,19 @@ def _sessions():
 
 
 async def test_settle_runs_at_low_frequency(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[datetime] = []
+    calls: list[int] = []
+    times = iter([100.0, 101.0, 131.0])
 
-    async def fake_settle(session: object, *, now: datetime, max_attempts: int) -> int:
-        calls.append(now)
+    async def fake_settle(session: object, *, max_attempts: int) -> int:
+        calls.append(max_attempts)
         return 0
 
-    start = datetime(2026, 1, 1, tzinfo=UTC)
-    times = iter([start, start + timedelta(seconds=1), start + timedelta(seconds=31)])
-
-    async def fake_now(session: object) -> datetime:
-        return next(times)
-
-    async def fake_expired(session: object, *, now: datetime, limit: int) -> int:
+    async def fake_expired(session: object, *, limit: int) -> int:
         return 0
 
     monkeypatch.setattr(pump_module, "settle_exhausted_deliveries", fake_settle)
     monkeypatch.setattr(pump_module, "settle_expired_deliveries", fake_expired)
-    monkeypatch.setattr(pump_module, "database_now", fake_now)
+    monkeypatch.setattr(pump_module, "_monotonic", lambda: next(times))
     pump = MessageDeliveryPump(  # type: ignore[arg-type]
         _sessions, None, None, SimpleNamespace(max_attempts=3)
     )
@@ -62,4 +56,4 @@ async def test_settle_runs_at_low_frequency(monkeypatch: pytest.MonkeyPatch) -> 
     await pump.claim_due(limit=1)
     await pump.claim_due(limit=1)
 
-    assert len(calls) == 2
+    assert calls == [3, 3]
