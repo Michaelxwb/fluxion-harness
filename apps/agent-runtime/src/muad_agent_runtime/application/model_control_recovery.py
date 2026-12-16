@@ -1,10 +1,10 @@
-"""Model control recovery: READ COMMITTED fence, two PG read sets, Redis rebuild (TASK-008)."""
+"""Model control recovery: config fence, consistent snapshot, fenced Redis rebuild."""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -314,8 +314,13 @@ class _SeedBuilder:
         bucket = max(self._previous_bucket, min(self._current_bucket, _bucket(_ms(row["issued_at"]))))
         self._add_cap(row, inflight=0, req=req, tokens=tokens, bucket_ms=bucket)
 
-    def attach_caps(self) -> int:
-        updates = tuple(
+    def drain_seeds(self) -> tuple[RebuildSeed, ...]:
+        seeds = tuple(self.seeds)
+        self.seeds.clear()
+        return seeds
+
+    def cap_updates(self) -> tuple[RebuildCapUpdate, ...]:
+        return tuple(
             RebuildCapUpdate(
                 scope=cast(Any, scope),
                 resource_id=resource_id,
@@ -326,10 +331,6 @@ class _SeedBuilder:
             )
             for (scope, resource_id), acc in self._caps.items()
         )
-        if not updates or not self.seeds:
-            return len(updates)
-        self.seeds[0] = replace(self.seeds[0], cap_updates=updates)
-        return len(updates)
 
 
 def _ms_to_dt(ms: int) -> datetime:
@@ -434,26 +435,51 @@ class ModelControlRecovery:
         store = self._store()
         recovery_id = recovery_id or f"recovery-{uuid.uuid4().hex}"
         try:
-            state = await store.rebuild_begin(tenant_id, recovery_id=recovery_id)
+            state = await store.rebuild_begin(
+                tenant_id, recovery_id=recovery_id, owner=owner
+            )
         except (ModelControlRejected, ModelControlUnavailable) as exc:
             raise RuntimeError(f"rebuild_begin failed: {type(exc).__name__}") from exc
         record_gauge(MODEL_CONTROL_STATE_METRIC, 0, {"state": "READY"})
         record_gauge(MODEL_CONTROL_STATE_METRIC, 1, {"state": "AUTO_RECOVERING"})
-        cleared = await store.clear_control_state_for_rebuild(tenant_id)
-        rows, recovery_ms, marked = await self._fenced_read(tenant_id)
-        builder = _SeedBuilder(recovery_ms=recovery_ms)
-        for row in rows:
-            state_value = str(row["state"])
-            if state_value == "ACTIVE" and row["lease_until"] <= _ms_to_dt(recovery_ms):
-                state_value = "UNKNOWN"
-            builder.add_row(row, state=state_value)
-        cap_count = builder.attach_caps()
-        await self._require_leader(store, tenant_id, owner)
-        await self._seed_batches(store, tenant_id, state.gen, recovery_id, builder.seeds, owner)
+        await self._config_fence(tenant_id)
         await self._require_leader(store, tenant_id, owner)
         try:
+            cleared = await store.clear_control_state_for_rebuild(
+                tenant_id,
+                gen=state.gen,
+                recovery_id=recovery_id,
+                owner=owner,
+                checkpoint=lambda: self._require_leader(store, tenant_id, owner),
+            )
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            raise RecoveryLeaderLost(
+                f"clear_control_state_for_rebuild failed: {type(exc).__name__}"
+            ) from exc
+        builder, marked, seeded_total, batch_count = await self._read_and_seed(
+            store, tenant_id, state.gen, recovery_id, owner
+        )
+        cap_updates = builder.cap_updates()
+        cap_count = 0
+        try:
+            if cap_updates:
+                await self._require_leader(store, tenant_id, owner)
+                cap_count = await store.rebuild_caps(
+                    tenant_id,
+                    gen=state.gen,
+                    recovery_id=recovery_id,
+                    owner=owner,
+                    updates=cap_updates,
+                )
+            await self._require_leader(store, tenant_id, owner)
             finish = await store.rebuild_finish(
-                tenant_id, gen=state.gen, recovery_id=recovery_id
+                tenant_id,
+                gen=state.gen,
+                recovery_id=recovery_id,
+                owner=owner,
+                expected_seeds=seeded_total,
+                expected_batches=batch_count,
+                expected_caps=cap_count,
             )
         except (ModelControlRejected, ModelControlUnavailable) as exc:
             raise RecoveryLeaderLost("rebuild_finish failed") from exc
@@ -500,76 +526,178 @@ class ModelControlRecovery:
         if not renewed.renewed:
             raise RecoveryLeaderLost("recovery leader lost")
 
-    async def _seed_batches(
+    async def _config_fence(self, tenant_id: str) -> None:
+        async with self._sessions()() as session:
+            async with session.begin():
+                await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+                await self._lock_config_rows(session, tenant_id)
+
+    async def _read_and_seed(
         self,
         store: ModelControlRedisStore,
         tenant_id: str,
         gen: int,
         recovery_id: str,
-        seeds: Sequence[RebuildSeed],
         owner: str,
-    ) -> None:
-        for offset in range(0, len(seeds), self._seed_batch_size):
-            batch = tuple(seeds[offset : offset + self._seed_batch_size])
-            try:
-                await store.rebuild_seed(
-                    tenant_id, gen=gen, recovery_id=recovery_id, seeds=batch
+    ) -> tuple[_SeedBuilder, int, int, int]:
+        builder: _SeedBuilder | None = None
+        recovery_ms: int | None = None
+        marked = 0
+        seeded_total = 0
+        batch_count = 0
+        async with self._sessions()() as read_session:
+            async with read_session.begin():
+                await read_session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 )
-            except (ModelControlRejected, ModelControlUnavailable) as exc:
-                raise RuntimeError(f"rebuild_seed failed: {type(exc).__name__}") from exc
-            await self._require_leader(store, tenant_id, owner)
+                result = await self._snapshot_stream(read_session, tenant_id)
+                try:
+                    batch: list[dict[str, Any]] = []
+                    async for raw in result.mappings():
+                        row = dict(raw)
+                        if recovery_ms is None:
+                            recovery_ms = _ms(row["recovery_time"])
+                            builder = _SeedBuilder(recovery_ms=recovery_ms)
+                        batch.append(row)
+                        if len(batch) < self._seed_batch_size:
+                            continue
+                        marked += await self._process_snapshot_batch(
+                            tenant_id, batch, builder, recovery_ms
+                        )
+                        batch.clear()
+                        seeds = builder.drain_seeds()
+                        if seeds:
+                            batch_count += 1
+                            await self._seed_batch(
+                                store,
+                                tenant_id,
+                                gen,
+                                recovery_id,
+                                owner,
+                                batch_seq=batch_count,
+                                seed_time_ms=recovery_ms,
+                                seeds=seeds,
+                            )
+                            seeded_total += len(seeds)
+                    if batch and builder is not None and recovery_ms is not None:
+                        marked += await self._process_snapshot_batch(
+                            tenant_id, batch, builder, recovery_ms
+                        )
+                        batch.clear()
+                        seeds = builder.drain_seeds()
+                        if seeds:
+                            batch_count += 1
+                            await self._seed_batch(
+                                store,
+                                tenant_id,
+                                gen,
+                                recovery_id,
+                                owner,
+                                batch_seq=batch_count,
+                                seed_time_ms=recovery_ms,
+                                seeds=seeds,
+                            )
+                            seeded_total += len(seeds)
+                finally:
+                    await result.close()
+        if builder is None:
+            recovery_ms = int(datetime.now(UTC).timestamp() * 1000)
+            builder = _SeedBuilder(recovery_ms=recovery_ms)
+        return builder, marked, seeded_total, batch_count
 
-    async def _fenced_read(
-        self, tenant_id: str
-    ) -> tuple[list[dict[str, Any]], int, int]:
+    async def _seed_batch(
+        self,
+        store: ModelControlRedisStore,
+        tenant_id: str,
+        gen: int,
+        recovery_id: str,
+        owner: str,
+        *,
+        batch_seq: int,
+        seed_time_ms: int,
+        seeds: Sequence[RebuildSeed],
+    ) -> None:
+        try:
+            await store.rebuild_seed(
+                tenant_id,
+                gen=gen,
+                recovery_id=recovery_id,
+                owner=owner,
+                batch_seq=batch_seq,
+                seed_time_ms=seed_time_ms,
+                seeds=seeds,
+            )
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            raise RecoveryLeaderLost(
+                f"rebuild_seed failed: {type(exc).__name__}"
+            ) from exc
+        await self._require_leader(store, tenant_id, owner)
+
+    async def _process_snapshot_batch(
+        self,
+        tenant_id: str,
+        rows: Sequence[dict[str, Any]],
+        builder: _SeedBuilder,
+        recovery_ms: int,
+    ) -> int:
+        recovery_dt = _ms_to_dt(recovery_ms)
+        expired_ids = [
+            _as_uuid(row["id"])
+            for row in rows
+            if str(row["state"]) == "ACTIVE"
+            and row["lease_until"] <= recovery_dt
+        ]
+        updated: set[uuid.UUID] = set()
+        fresh_map: dict[uuid.UUID, dict[str, Any]] = {}
+        if expired_ids:
+            updated, fresh_map = await self._mark_expired_unknown_fresh(
+                tenant_id, expired_ids
+            )
+        marked = 0
+        expired_set = set(expired_ids)
+        for row in rows:
+            attempt_id = _as_uuid(row["id"])
+            if attempt_id not in expired_set:
+                builder.add_row(row, state=str(row["state"]))
+                continue
+            if attempt_id in updated:
+                marked += 1
+                builder.add_row(row, state="UNKNOWN")
+                continue
+            fresh = fresh_map.get(attempt_id)
+            if fresh is None:
+                continue
+            state_value = str(fresh["state"])
+            if state_value == "ACTIVE" and fresh["lease_until"] <= recovery_dt:
+                state_value = "UNKNOWN"
+            builder.add_row(fresh, state=state_value)
+        return marked
+
+    async def _mark_expired_unknown_fresh(
+        self, tenant_id: str, attempt_ids: Sequence[uuid.UUID]
+    ) -> tuple[set[uuid.UUID], dict[uuid.UUID, dict[str, Any]]]:
+        fresh_map: dict[uuid.UUID, dict[str, Any]] = {}
         async with self._sessions()() as session:
             async with session.begin():
-                await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-                await self._lock_config_rows(session, tenant_id)
-                rows = await self._read_two_sets(session, tenant_id)
-                recovery_ms = (
-                    _ms(rows[0]["recovery_time"]) if rows else int(datetime.now(UTC).timestamp() * 1000)
+                stmt = (
+                    sa.update(ModelCallEvidence)
+                    .where(
+                        ModelCallEvidence.tenant_id == tenant_id,
+                        ModelCallEvidence.state == "ACTIVE",
+                        ModelCallEvidence.id.in_(list(attempt_ids)),
+                        ModelCallEvidence.is_deleted.is_(False),
+                    )
+                    .values(state="UNKNOWN", update_time=sa.func.statement_timestamp())
+                    .returning(ModelCallEvidence.id)
                 )
-                recovery_dt = _ms_to_dt(recovery_ms)
-                expired_ids = [
-                    _as_uuid(row["id"])
-                    for row in rows
-                    if str(row["state"]) == "ACTIVE"
-                    and row["lease_until"] <= recovery_dt
+                updated = {_as_uuid(item) for item in await session.scalars(stmt)}
+                missing = [
+                    attempt_id for attempt_id in attempt_ids if attempt_id not in updated
                 ]
-                marked = 0
-                if expired_ids:
-                    updated = await self._mark_expired_unknown(session, tenant_id, expired_ids)
-                    marked = len(updated)
-                    updated_set = set(updated)
-                    by_id = {_as_uuid(row["id"]): row for row in rows}
-                    missing = [attempt_id for attempt_id in expired_ids if attempt_id not in updated_set]
-                    if missing:
-                        fresh = await self._read_rows_by_ids(session, tenant_id, missing)
-                        fresh_map = {_as_uuid(row["id"]): row for row in fresh}
-                        for attempt_id in missing:
-                            fresh_row = fresh_map.get(attempt_id)
-                            if fresh_row is None:
-                                by_id.pop(attempt_id, None)
-                            elif str(fresh_row["state"]) == "SETTLED" and (
-                                fresh_row["retention_until"] is None
-                                or fresh_row["retention_until"] <= recovery_dt
-                            ):
-                                by_id.pop(attempt_id, None)
-                            else:
-                                by_id[attempt_id] = fresh_row
-                    refreshed = []
-                    seen: set[uuid.UUID] = set()
-                    for row in rows:
-                        attempt_id = _as_uuid(row["id"])
-                        if attempt_id in seen:
-                            continue
-                        seen.add(attempt_id)
-                        current = by_id.get(attempt_id)
-                        if current is not None:
-                            refreshed.append(dict(current))
-                    rows = refreshed
-                return rows, recovery_ms, marked
+                if missing:
+                    fresh = await self._read_rows_by_ids(session, tenant_id, missing)
+                    fresh_map = {_as_uuid(row["id"]): row for row in fresh}
+            return updated, fresh_map
 
     async def _lock_config_rows(self, session: AsyncSession, tenant_id: str) -> None:
         for table in _TENANT_LOCK_TABLES:
@@ -579,9 +707,9 @@ class ModelControlRecovery:
             )
             await session.execute(statement, {"tenant_id": tenant_id})
 
-    async def _read_two_sets(
+    async def _snapshot_stream(
         self, session: AsyncSession, tenant_id: str
-    ) -> list[dict[str, Any]]:
+    ) -> Any:
         ts = sa.func.statement_timestamp().label("recovery_time")
         open_stmt = sa.select(*_MODEL_COLUMNS, ts).where(
             ModelCallEvidence.tenant_id == tenant_id,
@@ -595,27 +723,7 @@ class ModelControlRecovery:
             ModelCallEvidence.retention_until > sa.func.statement_timestamp(),
             ModelCallEvidence.is_deleted.is_(False),
         )
-        result = await session.stream(open_stmt.union_all(settled_stmt))
-        rows: list[dict[str, Any]] = []
-        async for row in result.mappings():
-            rows.append(dict(row))
-        return rows
-
-    async def _mark_expired_unknown(
-        self, session: AsyncSession, tenant_id: str, attempt_ids: Sequence[uuid.UUID]
-    ) -> set[uuid.UUID]:
-        stmt = (
-            sa.update(ModelCallEvidence)
-            .where(
-                ModelCallEvidence.tenant_id == tenant_id,
-                ModelCallEvidence.state == "ACTIVE",
-                ModelCallEvidence.id.in_(list(attempt_ids)),
-                ModelCallEvidence.is_deleted.is_(False),
-            )
-            .values(state="UNKNOWN", update_time=sa.func.statement_timestamp())
-            .returning(ModelCallEvidence.id)
-        )
-        return {_as_uuid(item) for item in await session.scalars(stmt)}
+        return await session.stream(open_stmt.union_all(settled_stmt))
 
     async def _read_rows_by_ids(
         self, session: AsyncSession, tenant_id: str, attempt_ids: Sequence[uuid.UUID]
@@ -624,6 +732,7 @@ class ModelControlRecovery:
         stmt = sa.select(*_MODEL_COLUMNS, ts).where(
             ModelCallEvidence.tenant_id == tenant_id,
             ModelCallEvidence.id.in_(list(attempt_ids)),
+            ModelCallEvidence.is_deleted.is_(False),
         )
         result = await session.execute(stmt)
         return [dict(row) for row in result.mappings()]

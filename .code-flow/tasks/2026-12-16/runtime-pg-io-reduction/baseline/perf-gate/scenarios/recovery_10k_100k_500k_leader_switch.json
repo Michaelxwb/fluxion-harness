@@ -1,0 +1,58 @@
+{
+  "scenario": "recovery_10k_100k_500k_leader_switch",
+  "scenario_mode": "fault",
+  "source": {
+    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
+    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+  },
+  "summary": {
+    "levels": {
+      "10000": {
+        "rows": 10000,
+        "recovery_sec": 0.877,
+        "config_lock_ms": 5.322,
+        "peak_rss_bytes": 115802112,
+        "redis_memory_delta_bytes": 13288680,
+        "recovery_state": "READY",
+        "seeded": {
+          "active": 250,
+          "unknown": 250,
+          "settled_replay": 9500
+        }
+      },
+      "100000": {
+        "rows": 100000,
+        "recovery_sec": 8.85,
+        "config_lock_ms": 2.632,
+        "peak_rss_bytes": 117260288,
+        "redis_memory_delta_bytes": 130744920,
+        "recovery_state": "READY",
+        "seeded": {
+          "active": 2500,
+          "unknown": 2500,
+          "settled_replay": 95000
+        }
+      },
+      "500000": {
+        "rows": 500000,
+        "recovery_sec": 44.512,
+        "config_lock_ms": 2.362,
+        "peak_rss_bytes": 118046720,
+        "redis_memory_delta_bytes": 649744296,
+        "recovery_state": "READY",
+        "seeded": {
+          "active": 12500,
+          "unknown": 12500,
+          "settled_replay": 475000
+        }
+      }
+    },
+    "leader_switch": {
+      "old_stopped": true,
+      "old_failure": "RecoveryLeaderLost",
+      "new_completed": true,
+      "final_state": "READY"
+    },
+    "status": "passed"
+  }
+}

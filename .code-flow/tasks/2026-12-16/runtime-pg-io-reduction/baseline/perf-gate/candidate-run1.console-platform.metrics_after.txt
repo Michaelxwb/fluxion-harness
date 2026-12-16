@@ -16,7 +16,7 @@ console_api_requests_total{path="/internal/skills/drafts/{draft_id}/files",statu
 console_api_requests_total{path="/internal/skills/drafts/{draft_id}/status",status="200"} 1
 console_api_requests_total{path="/internal/skills/drafts/{draft_id}/test-occupancy",status="200"} 94
 console_api_requests_total{path="/internal/skills/drafts/{draft_id}/test-occupancy/release",status="200"} 94
-console_api_requests_total{path="/internal/v1/platform-settings",status="200"} 2
+console_api_requests_total{path="/internal/v1/platform-settings",status="200"} 1
 console_api_requests_total{path="/internal/v1/platform-trace-base-urls",status="200"} 2
 console_api_requests_total{path="/metrics",status="200"} 1
 # HELP console_config_failure_total Console outbound config failures by component and bounded reason
@@ -39,7 +39,7 @@ db_transactions_total{service="console-platform",stage="console"} 396
 # TYPE model_probe_total counter
 # HELP platform_settings_fetch_total Platform settings snapshot fetches by caller and result
 # TYPE platform_settings_fetch_total counter
-platform_settings_fetch_total{caller="runtime",result="ok"} 2
+platform_settings_fetch_total{caller="runtime",result="ok"} 1
 platform_settings_fetch_total{caller="worker",result="ok"} 1
 # HELP platform_settings_save_total Platform settings saves by result (ok/validation_failed/conflict)
 # TYPE platform_settings_save_total counter

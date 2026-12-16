@@ -93,10 +93,36 @@ def _spec(attempt: uuid.UUID, **changes: object) -> ReserveSpec:
     return ReserveSpec(**values)
 
 
+async def _acquire_recovery(store: ModelControlRedisStore, tenant: str, owner: str) -> None:
+    acquired = await store.leader_acquire(
+        tenant,
+        loop_name="model-control-recovery",
+        scope="tenant",
+        owner=owner,
+        ttl_ms=30_000,
+    )
+    assert acquired.acquired is True
+
+
+async def _release_recovery(store: ModelControlRedisStore, tenant: str, owner: str) -> None:
+    await store.leader_release(
+        tenant, loop_name="model-control-recovery", scope="tenant", owner=owner
+    )
+
+
 async def _ready(client, tenant: str) -> ModelControlRedisStore:
     store = ModelControlRedisStore(client)
-    state = await store.rebuild_begin(tenant, recovery_id=f"init-{uuid.uuid4().hex}")
-    await store.rebuild_finish(tenant, gen=state.gen, recovery_id=state.recovery_id)
+    owner = f"init-{uuid.uuid4().hex}"
+    await _acquire_recovery(store, tenant, owner)
+    try:
+        state = await store.rebuild_begin(
+            tenant, recovery_id=f"init-{uuid.uuid4().hex}", owner=owner
+        )
+        await store.rebuild_finish(
+            tenant, gen=state.gen, recovery_id=state.recovery_id, owner=owner
+        )
+    finally:
+        await _release_recovery(store, tenant, owner)
     return store
 
 
@@ -113,9 +139,11 @@ async def test_fresh_control_is_auto_recovering_until_rebuild_finishes(redis_cli
         await store.reserve(tenant, _spec(uuid.uuid4()))
     assert exc.value.code == "CONTROL_RECOVERING"
     assert await redis_client.hget(meta_key(tenant), "control_state") == "AUTO_RECOVERING"
-    state = await store.rebuild_begin(tenant, recovery_id="recover-1")
+    owner = "owner-recover-1"
+    await _acquire_recovery(store, tenant, owner)
+    state = await store.rebuild_begin(tenant, recovery_id="recover-1", owner=owner)
     finish = await store.rebuild_finish(
-        tenant, gen=state.gen, recovery_id="recover-1"
+        tenant, gen=state.gen, recovery_id="recover-1", owner=owner
     )
     assert finish.state == "READY"
     await _cleanup(redis_client, tenant)
@@ -279,7 +307,11 @@ async def test_rebuild_flow_rejects_old_recovery_and_restores_active(redis_clien
     attempt = uuid.uuid4()
     spec = _spec(attempt, candidates=(candidate,))
     grant = await store.reserve(tenant, spec)
-    state = await store.rebuild_begin(tenant, recovery_id="recover-v2")
+    owner = "owner-recover-v2"
+    await _acquire_recovery(store, tenant, owner)
+    state = await store.rebuild_begin(
+        tenant, recovery_id="recover-v2", owner=owner
+    )
     assert state.state == "AUTO_RECOVERING"
     with pytest.raises(ModelControlRejected) as exc:
         await store.reserve(tenant, _spec(uuid.uuid4(), candidates=(candidate,)))
@@ -313,7 +345,24 @@ async def test_rebuild_flow_rejects_old_recovery_and_restores_active(redis_clien
         lease_fields=lease_fields,
         lease_until_ms=grant.lease_until_ms,
         deadline_ms=grant.deadline_ms,
-        cap_updates=(
+    )
+    seed_time_ms = int(datetime.now(UTC).timestamp() * 1000)
+    seeded = await store.rebuild_seed(
+        tenant,
+        gen=state.gen,
+        recovery_id="recover-v2",
+        owner=owner,
+        batch_seq=1,
+        seed_time_ms=seed_time_ms,
+        seeds=(seed,),
+    )
+    assert seeded.applied == 1
+    caps = await store.rebuild_caps(
+        tenant,
+        gen=state.gen,
+        recovery_id="recover-v2",
+        owner=owner,
+        updates=(
             RebuildCapUpdate(
                 scope="KEY",
                 resource_id=routing.key_resource_id,
@@ -324,14 +373,25 @@ async def test_rebuild_flow_rejects_old_recovery_and_restores_active(redis_clien
             ),
         ),
     )
-    seeded = await store.rebuild_seed(
-        tenant, gen=state.gen, recovery_id="recover-v2", seeds=(seed,)
-    )
-    assert seeded.applied == 1
+    assert caps == 1
     with pytest.raises(ModelControlRejected):
-        await store.rebuild_finish(tenant, gen=state.gen, recovery_id="old-id")
+        await store.rebuild_finish(
+            tenant,
+            gen=state.gen,
+            recovery_id="old-id",
+            owner=owner,
+            expected_seeds=1,
+            expected_batches=1,
+            expected_caps=1,
+        )
     finish = await store.rebuild_finish(
-        tenant, gen=state.gen, recovery_id="recover-v2"
+        tenant,
+        gen=state.gen,
+        recovery_id="recover-v2",
+        owner=owner,
+        expected_seeds=1,
+        expected_batches=1,
+        expected_caps=1,
     )
     assert finish.state == "READY"
     renewed = await store.renew(

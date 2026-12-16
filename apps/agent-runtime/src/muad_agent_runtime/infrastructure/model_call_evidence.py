@@ -198,7 +198,7 @@ def _validate_replay(existing: EvidenceRecord, incoming: EvidenceRecord) -> None
         "reservation_id", "owner_type", "owner_id", "task_actor_user_id", "model_id",
         "deployment_id", "credential_id", "credential_revision", "key_resource_id",
         "quota_group_id", "workload", "lease_owner", "epoch", "reserved_tokens",
-        "issued_at", "lease_until",
+        "issued_at",
     )
     if any(getattr(existing, name) != getattr(incoming, name) for name in immutable):
         raise EvidenceRejected(REASON_IDENTITY_MISMATCH, "attempt identity is frozen")
@@ -392,28 +392,28 @@ class ModelCallEvidenceStore:
 
     async def insert(self, session: AsyncSession, record: EvidenceRecord) -> EvidenceRecord:
         _validate_insert_record(record)
-        now = await database_now(session)
-        if record.deadline_at <= now:
-            raise EvidenceRejected(REASON_DEADLINE_EXPIRED, "deadline already elapsed")
-        existing = await session.scalar(
-            sa.select(ModelCallEvidence)
-            .where(ModelCallEvidence.id == record.call_attempt_id)
-            .with_for_update()
-        )
-        if existing is not None:
-            _validate_replay(_row_to_record(existing), record)
-            if existing.deadline_at <= now:
-                raise EvidenceRejected(REASON_DEADLINE_EXPIRED, "attempt deadline elapsed")
-            return _row_to_record(existing)
+        table = ModelCallEvidence.__table__
         values = _insert_values(record)
-        inserted = await session.execute(
+        select_values = [
+            sa.literal(values[name], type_=table.c[name].type).label(name)
+            for name in values
+        ]
+        row_select = sa.select(*select_values).where(
+            sa.literal(record.deadline_at, type_=sa.DateTime(timezone=True))
+            > sa.func.statement_timestamp()
+        )
+        statement = (
             pg_insert(ModelCallEvidence)
-            .values(**values)
+            .from_select(list(values), row_select)
             .on_conflict_do_nothing(index_elements=[ModelCallEvidence.id])
             .returning(ModelCallEvidence.id)
         )
-        if inserted.scalar_one_or_none() is not None:
+        inserted = (await session.execute(statement)).scalar_one_or_none()
+        if inserted is not None:
             return record
+        now = await database_now(session)
+        if record.deadline_at <= now:
+            raise EvidenceRejected(REASON_DEADLINE_EXPIRED, "deadline already elapsed")
         existing = await session.scalar(
             sa.select(ModelCallEvidence)
             .where(ModelCallEvidence.id == record.call_attempt_id)
@@ -453,82 +453,91 @@ class ModelCallEvidenceStore:
         )
         return {row.id: _row_to_record(row) for row in rows}
 
-    async def _lock_row(
+    async def finalize(self, session: AsyncSession, request: EvidenceFinalization) -> EvidenceResult:
+        _validate_finalization(request)
+        now_expr = sa.func.statement_timestamp()
+        min_interval = sa.text(
+            "make_interval(secs => :min_retention_sec)"
+        ).bindparams(
+            min_retention_sec=self._retention.tombstone_min_retention_ms / 1000.0
+        )
+        grace_interval = sa.text(
+            "make_interval(secs => :settlement_grace_sec)"
+        ).bindparams(
+            settlement_grace_sec=self._retention.settlement_grace_ms / 1000.0
+        )
+        retention_expr = sa.func.greatest(
+            now_expr + min_interval,
+            ModelCallEvidence.deadline_at + grace_interval,
+        )
+        usage = _usage_of_request(request)
+        conditions = [
+            ModelCallEvidence.id == request.call_attempt_id,
+            ModelCallEvidence.tenant_id == request.tenant_id,
+            ModelCallEvidence.owner_type == request.owner_type,
+            ModelCallEvidence.owner_id == request.owner_id,
+            ModelCallEvidence.lease_owner == request.lease_owner,
+            ModelCallEvidence.epoch == request.epoch,
+            ModelCallEvidence.task_actor_user_id.is_not_distinct_from(
+                request.task_actor_user_id
+            ),
+            ModelCallEvidence.state.in_(["ACTIVE", "UNKNOWN"]),
+            ModelCallEvidence.is_deleted.is_(False),
+        ]
+        if request.outcome == "NOT_SENT" and not request.internal_reconcile:
+            conditions.append(ModelCallEvidence.state == "ACTIVE")
+        statement = (
+            sa.update(ModelCallEvidence)
+            .where(*conditions)
+            .values(
+                state="SETTLED",
+                outcome=request.outcome,
+                input_tokens=None if usage is None else usage.input_tokens,
+                output_tokens=None if usage is None else usage.output_tokens,
+                settled_at=now_expr,
+                retention_until=retention_expr,
+                update_time=now_expr,
+            )
+            .returning(ModelCallEvidence)
+        )
+        updated = await session.scalar(statement)
+        if updated is not None:
+            return EvidenceResult(
+                tenant_id=updated.tenant_id,
+                call_attempt_id=updated.id,
+                state=updated.state,
+                outcome=updated.outcome or "",
+                usage=ModelTokenUsage(
+                    input_tokens=int(updated.input_tokens or 0),
+                    output_tokens=int(updated.output_tokens or 0),
+                )
+                if updated.input_tokens is not None or updated.output_tokens is not None
+                else None,
+                settled_at=updated.settled_at,
+                retention_until=updated.retention_until,
+                idempotent=False,
+            )
+        return await self._classify_finalize_miss(session, request)
+
+    async def _classify_finalize_miss(
         self, session: AsyncSession, request: EvidenceFinalization
-    ) -> ModelCallEvidence:
+    ) -> EvidenceResult:
         row = await session.scalar(
-            sa.select(ModelCallEvidence)
-            .where(ModelCallEvidence.id == request.call_attempt_id)
-            .with_for_update()
+            sa.select(ModelCallEvidence).where(
+                ModelCallEvidence.id == request.call_attempt_id
+            )
         )
         if row is None:
             raise EvidenceNotFound()
         if row.tenant_id != request.tenant_id:
             raise EvidenceRejected(REASON_IDENTITY_MISMATCH, "tenant mismatch")
         _identity_check(row, request)
-        return row
-
-    async def _terminal_update(
-        self,
-        session: AsyncSession,
-        row: ModelCallEvidence,
-        request: EvidenceFinalization,
-        now: datetime,
-        retention_until: datetime,
-    ) -> EvidenceResult:
-        usage = _usage_of_request(request)
-        updated = await session.scalar(
-            sa.update(ModelCallEvidence)
-            .where(
-                ModelCallEvidence.id == row.id,
-                ModelCallEvidence.tenant_id == row.tenant_id,
-                ModelCallEvidence.owner_type == row.owner_type,
-                ModelCallEvidence.owner_id == row.owner_id,
-                ModelCallEvidence.lease_owner == row.lease_owner,
-                ModelCallEvidence.epoch == row.epoch,
-                ModelCallEvidence.task_actor_user_id.is_not_distinct_from(
-                    row.task_actor_user_id
-                ),
-                ModelCallEvidence.state == row.state,
-                ModelCallEvidence.is_deleted.is_(False),
-            )
-            .values(
-                state="SETTLED",
-                outcome=request.outcome,
-                input_tokens=None if usage is None else usage.input_tokens,
-                output_tokens=None if usage is None else usage.output_tokens,
-                settled_at=now,
-                retention_until=retention_until,
-                update_time=now,
-            )
-            .returning(ModelCallEvidence.id)
-        )
-        if updated is None:
-            raise EvidenceRejected(REASON_STATE_CONFLICT, "evidence changed concurrently")
-        return EvidenceResult(
-            tenant_id=row.tenant_id,
-            call_attempt_id=row.id,
-            state="SETTLED",
-            outcome=request.outcome,
-            usage=usage,
-            settled_at=now,
-            retention_until=retention_until,
-            idempotent=False,
-        )
-
-    async def finalize(self, session: AsyncSession, request: EvidenceFinalization) -> EvidenceResult:
-        _validate_finalization(request)
-        now = await database_now(session)
-        row = await self._lock_row(session, request)
         if row.state == "SETTLED":
             return _idempotent_result(row, request)
         if row.state not in {"ACTIVE", "UNKNOWN"}:
             raise EvidenceRejected(REASON_STATE_CONFLICT, "evidence state is not open")
         _settlement_shape(row, request)
-        retention_until = compute_retention_until(
-            settled_at=now, deadline_at=row.deadline_at, retention=self._retention
-        )
-        return await self._terminal_update(session, row, request, now, retention_until)
+        raise EvidenceRejected(REASON_STATE_CONFLICT, "evidence changed concurrently")
 
     async def settle_admin(
         self,

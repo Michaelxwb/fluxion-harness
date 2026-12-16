@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 from muad_agent_runtime.application.model_capacity_service import ModelCapacityService
 from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
+from muad_common import SharedSettings
 from muad_console_platform.infrastructure.model_control_drain_reader import (
     ModelControlDrainReader,
     ModelControlDrainUnavailable,
 )
-from muad_api import AppError
-from muad_api.error_codes import ErrorCode
-from muad_common import SharedSettings
 from muad_contracts.model_pool import (
     ModelCallSettlement,
     ModelCapacityReservationRequest,
@@ -147,7 +147,19 @@ async def test_drain_reader_fails_closed_when_control_state_missing_or_recoverin
         with pytest.raises(ModelControlDrainUnavailable):
             await reader.has_live_for_credential(missing, seed.credential_id)
         # tenant meta exists but AUTO_RECOVERING (fresh state without rebuild finish)
-        state = await service_store().rebuild_begin(tenant_id, recovery_id="recover-test")
+        store = service_store()
+        owner = "drain-recovery-owner"
+        acquired = await store.leader_acquire(
+            tenant_id,
+            loop_name="model-control-recovery",
+            scope="tenant",
+            owner=owner,
+            ttl_ms=30_000,
+        )
+        assert acquired.acquired is True
+        state = await store.rebuild_begin(
+            tenant_id, recovery_id="recover-test", owner=owner
+        )
         assert state.state == "AUTO_RECOVERING"
         with pytest.raises(ModelControlDrainUnavailable):
             await reader.has_live_for_group(tenant_id, group_id)

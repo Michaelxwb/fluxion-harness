@@ -1,0 +1,49 @@
+{
+  "scenario": "capacity_400_600_800",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
+    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+  },
+  "summary": {
+    "profiles": {
+      "400": {
+        "users": 400,
+        "admitted": 400,
+        "completed": 400,
+        "system_error_ratio": 0.0,
+        "admission_p95_ms": 149.8,
+        "first_delta_p95_ms": 9826.3,
+        "wall_seconds": 32.21,
+        "wake_events": 3767.0,
+        "background_sql_statements": 7857.0,
+        "model_control_failed_ticks": 0.0
+      },
+      "600": {
+        "users": 600,
+        "admitted": 600,
+        "completed": 600,
+        "system_error_ratio": 0.0,
+        "admission_p95_ms": 245.8,
+        "first_delta_p95_ms": 5085.1,
+        "wall_seconds": 32.31,
+        "wake_events": 5506.0,
+        "background_sql_statements": 10507.0,
+        "model_control_failed_ticks": 0.0
+      },
+      "800": {
+        "users": 800,
+        "admitted": 800,
+        "completed": 800,
+        "system_error_ratio": 0.0,
+        "admission_p95_ms": 201.6,
+        "first_delta_p95_ms": 1307.6,
+        "wall_seconds": 32.44,
+        "wake_events": 6850.0,
+        "background_sql_statements": 12672.0,
+        "model_control_failed_ticks": 0.0
+      }
+    },
+    "status": "passed"
+  }
+}

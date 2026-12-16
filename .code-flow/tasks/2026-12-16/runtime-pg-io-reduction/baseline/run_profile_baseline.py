@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -65,6 +66,50 @@ TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "BUDGET_EXCEE
 MONITOR_MARKER = "/* baseline_monitor */"
 MISSING_MARKER = "/* baseline_missing */"
 BASELINE_SCHEMA_VERSION = 2
+SOURCE_DIGEST_DIRS = ("apps", "packages", "migrations")
+SOURCE_DIGEST_SUFFIXES = frozenset(
+    {".py", ".ts", ".tsx", ".sql", ".json", ".toml", ".ini", ".yaml", ".yml"}
+)
+SOURCE_DIGEST_SKIPPED_PARTS = frozenset({"__pycache__", "node_modules", "dist", ".venv"})
+
+
+def compute_source_digest(root: Path = REPO_ROOT) -> str:
+    """Content digest of production source (apps/packages/migrations)."""
+    digest = hashlib.sha256()
+    paths: list[Path] = []
+    for base in SOURCE_DIGEST_DIRS:
+        directory = root / base
+        if not directory.is_dir():
+            continue
+        for path in directory.rglob("*"):
+            if not path.is_file() or path.suffix not in SOURCE_DIGEST_SUFFIXES:
+                continue
+            parts = path.relative_to(root).parts
+            if any(part in SOURCE_DIGEST_SKIPPED_PARTS for part in parts):
+                continue
+            paths.append(path)
+    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def source_metadata(root: Path = REPO_ROOT) -> dict[str, str]:
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        revision = completed.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        revision = "unknown"
+    return {"revision": revision, "digest": compute_source_digest(root)}
 EVIDENCE_TABLE = "runtime.model_call_evidence"
 SCENARIO_MODES = frozenset({"normal", "fault"})
 DEFAULT_GATE_POLICY: dict[str, Any] = {
@@ -525,7 +570,14 @@ class RunMonitor(threading.Thread):
 # --------------------------------------------------------------------------------------
 
 
-def build_tool_sequence(*, skill_key: str, draft_id: str, draft_key: str) -> list[ScriptedCall]:
+def build_tool_sequence(
+    *,
+    skill_key: str,
+    draft_id: str,
+    draft_key: str,
+    tool_count: int | None = None,
+    long_draft_sec: int = 0,
+) -> list[ScriptedCall]:
     """线上工具分布：read 6 + search 10 + skill_draft 1 + execute(ws 80/draft 94/skill 2)。"""
     calls: list[ScriptedCall] = []
     for _ in range(6):
@@ -577,7 +629,10 @@ def build_tool_sequence(*, skill_key: str, draft_id: str, draft_key: str) -> lis
             ws_done += 1
             ws_left -= 1
         else:
-            command = "printf ok > marker.txt" if first_draft else "true"
+            if first_draft and long_draft_sec > 0:
+                command = f"sleep {long_draft_sec}"
+            else:
+                command = "printf ok > marker.txt" if first_draft else "true"
             first_draft = False
             tail.append(
                 ScriptedCall(
@@ -596,6 +651,10 @@ def build_tool_sequence(*, skill_key: str, draft_id: str, draft_key: str) -> lis
         "target": "skill", "skill_key": skill_key, "input": {"sleep_sec": 0},
     }))
     calls.extend(tail)
+    if tool_count is not None:
+        if tool_count < 1:
+            raise ValueError("tool_count must be positive")
+        return calls[:tool_count]
     if len(calls) != 193:
         raise AssertionError(f"tool sequence must be 193, got {len(calls)}")
     return calls
@@ -1243,8 +1302,22 @@ async def _measure_redis_control_scripts(
         store = ModelControlRedisStore(client)
         await store.preload_scripts()
         tenant = f"perf-probe-{uuid.uuid4().hex[:12]}"
-        state = await store.rebuild_begin(tenant, recovery_id=f"probe-{uuid.uuid4().hex}")
-        await store.rebuild_finish(tenant, gen=state.gen, recovery_id=state.recovery_id)
+        owner = f"perf-probe-owner-{uuid.uuid4().hex}"
+        acquired = await store.leader_acquire(
+            tenant,
+            loop_name="model-control-recovery",
+            scope="tenant",
+            owner=owner,
+            ttl_ms=30_000,
+        )
+        if not acquired.acquired:
+            raise RuntimeError("perf probe recovery leader not acquired")
+        state = await store.rebuild_begin(
+            tenant, recovery_id=f"probe-{uuid.uuid4().hex}", owner=owner
+        )
+        await store.rebuild_finish(
+            tenant, gen=state.gen, recovery_id=state.recovery_id, owner=owner
+        )
         candidate = Candidate(
             deployment_id=uuid.uuid4(),
             credential_id=uuid.uuid4(),
@@ -1849,7 +1922,13 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
         if not skill_rows:
             raise RuntimeError("seeded skill not found")
         skill_key = str(skill_rows[0]["key"])
-        calls = build_tool_sequence(skill_key=skill_key, draft_id=draft_id, draft_key=draft_key)
+        calls = build_tool_sequence(
+            skill_key=skill_key,
+            draft_id=draft_id,
+            draft_key=draft_key,
+            tool_count=getattr(args, "tool_count", None),
+            long_draft_sec=int(getattr(args, "long_draft_sec", 0) or 0),
+        )
         probe = ScriptedProbeServer(calls)
         probe.start()
         bind_probe_credential(datastore.database_url, seeded.credential_id, f"{probe.url}/v1")
@@ -2167,6 +2246,7 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             "schema_version": BASELINE_SCHEMA_VERSION,
             "scenario": str(getattr(args, "scenario", "single_run_195_193")),
             "scenario_mode": str(getattr(args, "scenario_mode", "normal")),
+            "source": source_metadata(),
             "environment": environment,
             "captured_at": started_at,
             "profile": {
@@ -2311,6 +2391,8 @@ def main() -> int:
     parser.add_argument("--timeout-sec", type=float, default=1800.0)
     parser.add_argument("--scenario", default="single_run_195_193")
     parser.add_argument("--scenario-mode", choices=sorted(SCENARIO_MODES), default="normal")
+    parser.add_argument("--tool-count", type=int, default=None)
+    parser.add_argument("--long-draft-sec", type=int, default=0)
     parser.add_argument("--redis-control-metrics", default=None)
     parser.add_argument("--allow-overwrite", action="store_true")
     args = parser.parse_args()

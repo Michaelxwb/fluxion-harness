@@ -23,7 +23,11 @@ from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
 from muad_common.redis_client import RedisConfigError, create_redis_client
-from muad_contracts.model_control import ModelControlRetention, ReservationRouting
+from muad_contracts.model_control import (
+    ModelControlRetention,
+    ReservationRouting,
+    reservation_id_for,
+)
 from muad_contracts.model_pool import (
     ModelCallOwner,
     ModelCallSettlement,
@@ -34,6 +38,7 @@ from muad_contracts.model_pool import (
     TaskCallOwner,
 )
 from muad_logging import get_logger
+from redis.asyncio import BlockingConnectionPool, Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactoryProvider
@@ -173,6 +178,24 @@ def process_pool_lock_gate(limit: int = 64) -> PoolLockGate:
 _DEFAULT_STORES: dict[tuple[int, str, str, str], ModelControlRedisStore] = {}
 
 
+def _create_model_control_client(settings: Any, seeds: str) -> Any:
+    seed_list = [item.strip() for item in seeds.split(",") if item.strip()]
+    if settings.redis_mode != "standalone":
+        return create_redis_client(
+            settings.redis_url,
+            mode=settings.redis_mode,
+            seeds=seed_list,
+            decode_responses=True,
+            max_connections=settings.redis_max_connections,
+        )
+    pool = BlockingConnectionPool.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        max_connections=settings.redis_max_connections,
+    )
+    return Redis(connection_pool=pool)
+
+
 def default_model_control_store() -> ModelControlRedisStore:
     """进程级共享 Redis 控制 store（按事件循环/连接配置区分，不每请求新建）。"""
     settings = process_settings()
@@ -187,14 +210,8 @@ def default_model_control_store() -> ModelControlRedisStore:
     store = _DEFAULT_STORES.get(key)
     if store is None:
         try:
-            client = create_redis_client(
-                settings.redis_url,
-                mode=settings.redis_mode,
-                seeds=[item.strip() for item in seeds.split(",") if item.strip()],
-                decode_responses=True,
-                max_connections=settings.redis_max_connections,
-            )
-        except RedisConfigError as exc:
+            client = _create_model_control_client(settings, seeds)
+        except (RedisConfigError, ValueError) as exc:
             raise ModelControlUnavailable(type(exc).__name__) from exc
         store = ModelControlRedisStore(cast(Any, client))
         _DEFAULT_STORES[key] = store
@@ -392,6 +409,7 @@ class ModelControlService:
         lease_duration_sec: int | None = None,
         retention: ModelControlRetention | None = None,
         unknown_limit: int | None = None,
+        max_retained_attempts: int | None = None,
         gate: PoolLockGate | None = None,
     ) -> None:
         settings = process_settings()
@@ -410,6 +428,11 @@ class ModelControlService:
             unknown_limit
             if unknown_limit is not None
             else settings.model_control_max_unknown
+        )
+        self._max_retained_attempts = (
+            max_retained_attempts
+            if max_retained_attempts is not None
+            else settings.model_control_max_retained_attempts
         )
         self._gate = gate or process_pool_lock_gate()
 
@@ -662,10 +685,7 @@ class ModelControlService:
         wait_since: datetime | None,
     ) -> Any:
         # 同一 attempt 的 reservation 映射键稳定：重放时 Lua 仍用显式 KEYS 命中既有映射。
-        reservation_id = uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"muad:model-reservation:{tenant_id}:{request.call_attempt_id}",
-        )
+        reservation_id = reservation_id_for(tenant_id, request.call_attempt_id)
         spec = ReserveSpec(
             call_attempt_id=request.call_attempt_id,
             reservation_id=reservation_id,
@@ -683,6 +703,7 @@ class ModelControlService:
             dispatch_epoch_sec=policy.dispatch_epoch_sec,
             window_ms=QUOTA_WINDOW_SECONDS * 1000,
             unknown_limit=self._unknown_limit,
+            max_retained_attempts=self._max_retained_attempts,
             interactive_weight=policy.interactive_weight,
             background_weight=policy.background_weight,
             aging_interval_sec=policy.aging_interval_sec,

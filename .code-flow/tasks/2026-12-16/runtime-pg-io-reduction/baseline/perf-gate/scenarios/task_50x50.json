@@ -1,0 +1,19 @@
+{
+  "scenario": "task_50x50",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
+    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+  },
+  "summary": {
+    "models": 51,
+    "tools": 50,
+    "status": "passed",
+    "run_status": "COMPLETED",
+    "wall_sec": 4.2,
+    "logical_io_bytes": 575643781.9,
+    "sql_calls": 7850.3,
+    "transactions": 2115.8,
+    "execution_kind": "single_run_tool_loop"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "scenario": "cleanup_50_122_per_sec",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
+    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+  },
+  "summary": {
+    "rates": {
+      "50": {
+        "rate_per_sec": 50,
+        "arrival_total": 500,
+        "cleaned_total": 500,
+        "backlog_converged": true,
+        "throughput_per_sec": 3859.4,
+        "sweep_ms_p95": 35.78,
+        "sweep_ms_p99": 35.78,
+        "redis_cpu_pct": 6.17,
+        "pg_wal_bytes": 270208
+      },
+      "122": {
+        "rate_per_sec": 122,
+        "arrival_total": 1220,
+        "cleaned_total": 1220,
+        "backlog_converged": true,
+        "throughput_per_sec": 8789.5,
+        "sweep_ms_p95": 10.13,
+        "sweep_ms_p99": 10.13,
+        "redis_cpu_pct": 9.44,
+        "pg_wal_bytes": 743656
+      }
+    },
+    "status": "passed"
+  }
+}

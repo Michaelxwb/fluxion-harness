@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -23,6 +24,82 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 MANIFEST_VERSION = 1
+SOURCE_DIGEST_DIRS = ("apps", "packages", "migrations")
+SOURCE_DIGEST_SUFFIXES = frozenset(
+    {".py", ".ts", ".tsx", ".sql", ".json", ".toml", ".ini", ".yaml", ".yml"}
+)
+SOURCE_DIGEST_SKIPPED_PARTS = frozenset({"__pycache__", "node_modules", "dist", ".venv"})
+SCENARIO_REQUIREMENTS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "single_run_195_193": (
+        "normal",
+        ("status", "wall_sec", "logical_io_bytes", "sql_calls", "transactions"),
+    ),
+    "capacity_1000x1": (
+        "normal",
+        (
+            "users",
+            "admitted",
+            "completed",
+            "system_error_ratio",
+            "admission_p95_ms",
+            "first_delta_p95_ms",
+            "wake_events",
+            "background_sql_statements",
+            "runtime_cpu_pct",
+        ),
+    ),
+    "task_50x50": ("normal", ("models", "tools", "status")),
+    "capacity_400_600_800": ("normal", ("profiles", "status")),
+    "long_draft": ("normal", ("command_duration_sec", "max_pg_tx_age_sec", "status")),
+    "cleanup_50_122_per_sec": ("normal", ("rates", "status")),
+    "retained_100k_500k": ("normal", ("levels", "status")),
+    "redis_cluster_failover_unavailable": (
+        "fault",
+        ("failover_safe", "unavailable_fail_closed", "no_manual_reset", "status"),
+    ),
+    "recovery_10k_100k_500k_leader_switch": (
+        "fault",
+        ("levels", "leader_switch", "status"),
+    ),
+}
+
+
+def compute_source_digest(root: Path = REPO_ROOT) -> str:
+    digest = hashlib.sha256()
+    paths: list[Path] = []
+    for base in SOURCE_DIGEST_DIRS:
+        directory = root / base
+        if not directory.is_dir():
+            continue
+        for path in directory.rglob("*"):
+            if not path.is_file() or path.suffix not in SOURCE_DIGEST_SUFFIXES:
+                continue
+            parts = path.relative_to(root).parts
+            if any(part in SOURCE_DIGEST_SKIPPED_PARTS for part in parts):
+                continue
+            paths.append(path)
+    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def current_source_metadata(root: Path = REPO_ROOT) -> dict[str, str]:
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        revision = completed.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        revision = "unknown"
+    return {"revision": revision, "digest": compute_source_digest(root)}
 REQUIRED_MANIFEST_KEYS = (
     "manifest_version",
     "scenario",
@@ -152,6 +229,115 @@ def _candidate_evidence_errors(document: Mapping[str, Any], *, label: str) -> li
     return errors
 
 
+def _source_binding_errors(
+    document: Mapping[str, Any], *, label: str, current_source: Mapping[str, str]
+) -> list[str]:
+    source = document.get("source")
+    if not isinstance(source, Mapping):
+        return [f"{label} missing source revision/digest binding"]
+    errors: list[str] = []
+    if not isinstance(source.get("revision"), str) or not source["revision"].strip():
+        errors.append(f"{label} source.revision missing")
+    if source.get("digest") != current_source["digest"]:
+        errors.append(
+            f"{label} source digest mismatch: candidate={source.get('digest')!r} "
+            f"current={current_source['digest']!r}"
+        )
+    return errors
+
+
+def _scenario_artifact_errors(
+    entry: Any,
+    *,
+    scenario: str,
+    expected_mode: str,
+    required_fields: Sequence[str],
+    manifest_dir: Path,
+    current_source: Mapping[str, str],
+) -> tuple[list[str], dict[str, Any] | None]:
+    prefix = f"scenario[{scenario}]"
+    if not isinstance(entry, Mapping):
+        return [f"{prefix} coverage entry must be a mapping"], None
+    errors: list[str] = []
+    if entry.get("mode") != expected_mode:
+        errors.append(
+            f"{prefix} mode must be {expected_mode}: got {entry.get('mode')!r}"
+        )
+    if entry.get("status") != "passed":
+        errors.append(f"{prefix} status must be passed: got {entry.get('status')!r}")
+    artifact = entry.get("artifact")
+    if not isinstance(artifact, Mapping):
+        return errors + [f"{prefix} artifact entry missing"], None
+    checked, artifact_errors = _check_artifact_entry(
+        artifact, label=f"scenario[{scenario}]", index=0, manifest_dir=manifest_dir
+    )
+    errors.extend(artifact_errors)
+    if checked is None:
+        return errors, None
+    if checked.get("scenario") != scenario:
+        errors.append(
+            f"{prefix} artifact scenario mismatch: {checked.get('scenario')!r}"
+        )
+    if checked.get("scenario_mode") != expected_mode:
+        errors.append(
+            f"{prefix} artifact scenario_mode mismatch: {checked.get('scenario_mode')!r}"
+        )
+    errors.extend(
+        _source_binding_errors(checked, label=f"{prefix} artifact", current_source=current_source)
+    )
+    summary = checked.get("summary")
+    if not isinstance(summary, Mapping):
+        errors.append(f"{prefix} artifact summary missing")
+    else:
+        for field in required_fields:
+            if field not in summary or summary[field] is None:
+                errors.append(f"{prefix} summary missing required field {field!r}")
+    return errors, checked
+
+
+def _scenario_coverage_errors(
+    manifest: Mapping[str, Any], *, manifest_dir: Path, current_source: Mapping[str, str]
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    coverage = manifest.get("scenario_coverage")
+    if not isinstance(coverage, Mapping):
+        return (
+            ["manifest.scenario_coverage must be a mapping"],
+            ["manifest.scenario_coverage must be a mapping"],
+            [],
+        )
+    normal_errors: list[str] = []
+    fault_errors: list[str] = []
+    artifacts: list[dict[str, Any]] = []
+    for scenario, (expected_mode, required_fields) in SCENARIO_REQUIREMENTS.items():
+        bucket = normal_errors if expected_mode == "normal" else fault_errors
+        entry = coverage.get(scenario)
+        if entry is None:
+            bucket.append(f"missing required {expected_mode} scenario: {scenario}")
+            continue
+        errors, document = _scenario_artifact_errors(
+            entry,
+            scenario=scenario,
+            expected_mode=expected_mode,
+            required_fields=required_fields,
+            manifest_dir=manifest_dir,
+            current_source=current_source,
+        )
+        bucket.extend(errors)
+        if document is not None and isinstance(entry, Mapping):
+            artifact = entry.get("artifact")
+            if isinstance(artifact, Mapping):
+                artifacts.append(
+                    {
+                        "scenario": scenario,
+                        "mode": expected_mode,
+                        "path": artifact.get("path"),
+                        "sha256": artifact.get("sha256"),
+                        "bytes": artifact.get("bytes"),
+                    }
+                )
+    return normal_errors, fault_errors, artifacts
+
+
 def verify_manifest(manifest_path: Path) -> dict[str, Any]:
     manifest_path = manifest_path.resolve()
     failures: list[str] = []
@@ -174,6 +360,18 @@ def verify_manifest(manifest_path: Path) -> dict[str, Any]:
         failures.append("manifest.environment must be a non-empty mapping")
     if not isinstance(manifest.get("policy"), Mapping):
         failures.append("manifest.policy must be a mapping")
+    current_source = current_source_metadata()
+    manifest_source = manifest.get("source")
+    if not isinstance(manifest_source, Mapping):
+        failures.append("manifest.source must bind current source revision/digest")
+    else:
+        if not isinstance(manifest_source.get("revision"), str) or not manifest_source["revision"].strip():
+            failures.append("manifest.source.revision missing")
+        if manifest_source.get("digest") != current_source["digest"]:
+            failures.append(
+                "manifest.source.digest mismatch: manifest="
+                f"{manifest_source.get('digest')!r} current={current_source['digest']!r}"
+            )
 
     comparator_name = str(manifest.get("comparator") or "run_profile_baseline.py")
     comparator_path = (manifest_path.parent / comparator_name).resolve()
@@ -208,6 +406,13 @@ def verify_manifest(manifest_path: Path) -> dict[str, Any]:
                 failures.extend(
                     _candidate_evidence_errors(document, label=f"{label}[{index}]")
                 )
+                failures.extend(
+                    _source_binding_errors(
+                        document,
+                        label=f"{label}[{index}]",
+                        current_source=current_source,
+                    )
+                )
             documents[label].append(document)
             digests.append(
                 {
@@ -219,15 +424,26 @@ def verify_manifest(manifest_path: Path) -> dict[str, Any]:
                 }
             )
 
+    normal_errors, fault_errors, scenario_artifacts = _scenario_coverage_errors(
+        manifest, manifest_dir=manifest_path.parent, current_source=current_source
+    )
     if failures:
         return {
             "passed": False,
-            "failures": failures,
+            "failures": failures + normal_errors + fault_errors,
+            "normal_passed": False,
+            "fault_passed": False,
+            "normal_failures": normal_errors,
+            "fault_failures": fault_errors,
             "artifacts": digests,
+            "scenario_artifacts": scenario_artifacts,
+            "source": current_source,
             "manifest": str(manifest_path),
         }
     if manifest.get("scenario_mode") != "normal":
-        failures.append("perf gate requires scenario_mode=normal (fault runs are evaluated separately)")
+        normal_errors.append(
+            "perf gate requires scenario_mode=normal (fault runs are evaluated separately)"
+        )
     report = comparator.compare_run_artifacts(
         documents["baseline"],
         documents["candidate"],
@@ -236,10 +452,16 @@ def verify_manifest(manifest_path: Path) -> dict[str, Any]:
     failures.extend(str(item) for item in report.get("failures", ()))
     if report.get("passed") is not True:
         failures.append("comparator gate did not pass")
+    normal_passed = not failures and not normal_errors
+    fault_passed = not fault_errors
     return {
-        "passed": not failures,
-        "failures": failures,
+        "passed": normal_passed and fault_passed,
+        "failures": failures + normal_errors + fault_errors,
         "warnings": report.get("warnings", []),
+        "normal_passed": normal_passed,
+        "fault_passed": fault_passed,
+        "normal_failures": failures + normal_errors,
+        "fault_failures": fault_errors,
         "scenario": manifest.get("scenario"),
         "scenario_mode": manifest.get("scenario_mode"),
         "repeats": report.get("repeats"),
@@ -247,7 +469,9 @@ def verify_manifest(manifest_path: Path) -> dict[str, Any]:
         "near_zero_metrics": report.get("near_zero_metrics", []),
         "policy": report.get("policy", manifest.get("policy")),
         "environment": manifest.get("environment"),
+        "source": current_source,
         "artifacts": digests,
+        "scenario_artifacts": scenario_artifacts,
         "manifest": str(manifest_path),
     }
 

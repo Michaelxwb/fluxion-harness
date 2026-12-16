@@ -178,6 +178,8 @@ class SharedSettings(BaseSettings):
     model_control_settlement_grace_ms: int = Field(default=300_000, ge=0)
     #: 每租户 UNKNOWN 未决占用上限；超过后新预占据为上限保留占用，不自动清零
     model_control_max_unknown: int = Field(default=10_000, ge=1)
+    #: 每租户模型控制保留 attempt 数量硬上限候选值（单租户内存安全阀，待实测校准）
+    model_control_max_retained_attempts: int = Field(default=500_000, ge=1)
     stream_delta_flush_interval_ms: int = Field(default=300, ge=10, le=500)
     stream_delta_flush_bytes: int = Field(default=8192, ge=1024, le=65536)
     sse_event_max_bytes: int = Field(default=262144, ge=1)

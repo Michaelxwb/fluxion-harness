@@ -208,6 +208,17 @@ def reservation_key(tenant_id: str, reservation_id: UUID | str) -> str:
     return f"{_prefix(tenant_id)}reservation:{_uuid_text(reservation_id, 'reservation_id')}"
 
 
+def reservation_id_for(tenant_id: str, call_attempt_id: UUID) -> UUID:
+    """Deterministic reservation id for one model call attempt."""
+    _validate_tenant(tenant_id)
+    if not isinstance(call_attempt_id, UUID):
+        raise ValueError("call_attempt_id must be UUID")
+    return uuid5(
+        NAMESPACE_URL,
+        f"muad:model-reservation:{tenant_id}:{call_attempt_id}",
+    )
+
+
 def active_expiry_key(tenant_id: str) -> str:
     return f"{_prefix(tenant_id)}active:expiry"
 
@@ -748,6 +759,7 @@ __all__ = [
     "recovery_key",
     "recovery_leader_key",
     "redis_cluster_key_slot",
+    "reservation_id_for",
     "reservation_key",
     "settled_index_key",
     "unknown_index_key",

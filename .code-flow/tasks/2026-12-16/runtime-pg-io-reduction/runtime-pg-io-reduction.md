@@ -1257,7 +1257,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ## TASK-019: 模型控制主动清理吞吐、保留量硬上限、恢复加固与证据路径收口（500 槽位口径）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-008, TASK-016, TASK-018
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 主动清理、保留量上限与恢复加固（v0.8/v0.9）, #3.7 性能设计/可靠性设计; NFR-CAP-01, NFR-REL-01
 - **Scenarios**: B-01, B-02
@@ -1335,16 +1335,16 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] **P1-02/P1-03 到期筛选与 IO**：`settled:index` 使用 Redis 服务端 TIME 按 score 筛到期（Lua/ZRANGEBYSCORE），移除 `ZRANGE 0 limit-1` 前缀取法；无到期项不读 lease、不触发正常 PG 清理、不查 evidence 且 `evidence_queried` 准确；确定性 reservation ID 构造收敛 contracts 并在恢复种子验证；清理按需读最小字段/不重复完整 HGETALL，PG 条件批量 `DELETE ... RETURNING`，Redis Lua 最终校验并删 lease/reservation/ZREM；ACTIVE/UNKNOWN 轮转与清理批次分离。
-- [ ] **P1-01 PG-first 清理顺序与低频兜底**：过期 SETTLED 身份先在 PG 条件 `DELETE ... RETURNING` 批删并提交，正常返回行直接清理；未命中身份用一次批量 SELECT 分类——记录不存在允许继续，仍 ACTIVE/UNKNOWN 或 retention 未到期/查询异常不允许清理 Redis；仅 PG 确认后 Redis Lua 校验清理，PG 异常保留 tombstone 下轮重试，Redis 失败重试幂等；现有维护循环加入节流低频 PG 独立兜底清理（无 tombstone 历史过期 evidence，不每 tick 查询、不新增后台任务/表）。
-- [ ] **P0-01 恢复一致快照与规模**：配置行栅栏短事务只等待在途 reserve 后释放；恢复随后另开 READ COMMITTED 读取事务执行单条 UNION ALL（A open + B SETTLED retention>recovery_time）并以服务端游标按同一语句快照分批读取，禁止固定 recovery_time 多次独立 keyset SQL；逐批构造种子写入，不同时保留全量 rows+seeds，游标事务持单条 PG 连接并量化占用/时长；覆盖第一批 ACTIVE 后真实结算、UNKNOWN 恢复中变 SETTLED、同 attempt 不漏算/不重复计容量、最终三索引互斥与容量一致。
-- [ ] **P0-01 恢复原子围栏与幂等（TASK19-R04）**：`clear_control_state_for_rebuild` 有界 SCAN 分批删除且每批显式 KEYS 围栏 Lua 校验实际 recovery_id/gen/leader；`REBUILD_BEGIN`/清理/种子/容量写入/`REBUILD_FINISH` 均在各自 Lua 内原子校验实际 leader owner/recovery_id/gen（Python 续租不可替代）；**恢复容量按资源聚合后使用绝对值 HSET 写入，移除 `HINCRBY` 增量**（attempt 种子 DEL/HSET/SET/ZADD/SADD 同值幂等）；不改全局 Redis retry 配置、不建批次去重表；同一 SEED 批次客户端内部重复执行两次/响应丢失重试后容量、窗口计数与索引与执行一次完全一致；FINISH 确认本轮全部种子与最终容量写入完成才 READY；测试覆盖 leader 校验后调用前失权旧 Lua 不写入、旧 leader 失权停止删除/种子；真实恢复测量 10k/100k/500k 峰值 RSS/耗时/配置锁时长/游标连接占用/leader 切换。
-- [ ] **TASK19-R05 UNKNOWN 更新事务归属**：恢复读取事务只执行单条 UNION ALL + 服务端游标，不 UPDATE/不中途 commit；若批内有初始 lease_until 过期的 ACTIVE，另开条件更新短事务（仅该异常分支使用第二条连接，记录连接池需求）条件 `UPDATE ... WHERE state='ACTIVE' RETURNING` 标 UNKNOWN 并提交后才构造/写 Redis UNKNOWN（PG-first）；条件更新未命中时同短事务一次批量核实最新状态，SETTLED 不再按 UNKNOWN 种子、缺失不种子，禁止陈旧快照覆盖已提交终态；无过期 ACTIVE 批次零额外事务/查询；游标耗尽后结束读取事务。
-- [ ] **P1-04/P1-05 上限校准与吞吐验证**：`model_control_max_retained_attempts` 候选默认 500,000 经 1 万/10 万/50 万 SETTLED、混合 ACTIVE/UNKNOWN/SETTLED、热点 master、真实字段/deadline、满载 reserve/settle/恢复实测校准；127/128/129、8192/8193 边界、受保护 ACTIVE/UNKNOWN 混入到期候选不饿死可删 evidence、持续 50/s 与 122/s 到期流量 backlog 收敛、快速失败风暴达上限拒绝且有效 ACTIVE 可 settle/renew、释放后恢复，在线 P95/P99/Redis CPU/PG WAL 无不可接受退化；按结果校准批次数/节拍/上限，优先不加新配置/调度器。
-- [ ] **CODE-R01/R02 模型控制重放语义**：PG evidence 初始 `issued_at`/`lease_until` 冻结不覆写；同 attempt RESERVE 重放只校验稳定身份/原 deadline/epoch/有效状态，不比较 Redis 实时 lease_until 与 PG 初始值；RESERVE ACTIVE REUSE 同时校验 deadline、lease_until>now、state=ACTIVE，过期 ACTIVE 返回 `MODEL_CALL_LEASE_LOST` 交 SWEEP；真实回归覆盖 reserve→renew→reserve 返回同一 reservation 且容量不重复、过期 ACTIVE 重放拒绝。
-- [ ] **CODE-R03 Evidence 正常路径 SQL**：reserve `INSERT ... ON CONFLICT DO NOTHING RETURNING`、冲突才读原记录校验；finalize 条件 `UPDATE ... RETURNING`、无命中才读原行分类幂等/缺失/身份错误/非法状态；数据库时间折入 SQL 保持 PG 服务端时钟与 PG-first 校验/矛盾拒绝语义；SQL 捕获测试证明正常路径 6→2 条并实测 195 调用 SQL 收益。
-- [ ] **P1-06/P2-02 最终门禁与文档统一**：修正设计/任务拓扑为最新探针 4M2R（不改历史基线）；扩展现有 B-01；强化性能门禁校验器：候选产物必须绑定本轮实际生产源码版本/源码摘要（禁止复用 TASK-018 旧候选或单 Run 通过即整体通过），缺失必测场景即失败，正常性能与故障恢复分别判定；必测清单覆盖单 Run 195/193、**1000×1（wake 放大/后台 SQL/CPU/admission/first-delta）**、50×50、400/600/800、长 Draft、50/s+122/s 持续到期吞吐、10 万/50 万保留记录内存/恢复/leader 切换、Redis Cluster 切主/不可用；用包含 TASK-016/TASK-019 的代码重新生成候选并运行校验，成功率/吞吐/关键延迟无重复退化；同步 `docs/configuration-inventory.*` 与声明测试（含 `tests/agent_runtime/test_model_control_cleanup_capacity.py`）；128/64/500,000 实测前不改数值。
-- [ ] **低成本确定性不变量测试**：reserve 正常新增 evidence 恰 1 条 INSERT；finalize 正常完成恰 1 条 UPDATE；renew 零 PG 查询；硬上限检查零新增 Redis RTT；未到期 tombstone 零正常 PG 清理查询；无业务变化零 wake hint；同一维护节拍内扫描次数有界；防止后续需求重新引入 IO/唤醒放大。
+- [x] **P1-02/P1-03 到期筛选与 IO**：`settled:index` 使用 Redis 服务端 TIME 按 score 筛到期（Lua/ZRANGEBYSCORE），移除 `ZRANGE 0 limit-1` 前缀取法；无到期项不读 lease、不触发正常 PG 清理、不查 evidence 且 `evidence_queried` 准确；确定性 reservation ID 构造收敛 contracts 并在恢复种子验证；清理按需读最小字段/不重复完整 HGETALL，PG 条件批量 `DELETE ... RETURNING`，Redis Lua 最终校验并删 lease/reservation/ZREM；ACTIVE/UNKNOWN 轮转与清理批次分离。
+- [x] **P1-01 PG-first 清理顺序与低频兜底**：过期 SETTLED 身份先在 PG 条件 `DELETE ... RETURNING` 批删并提交，正常返回行直接清理；未命中身份用一次批量 SELECT 分类——记录不存在允许继续，仍 ACTIVE/UNKNOWN 或 retention 未到期/查询异常不允许清理 Redis；仅 PG 确认后 Redis Lua 校验清理，PG 异常保留 tombstone 下轮重试，Redis 失败重试幂等；现有维护循环加入节流低频 PG 独立兜底清理（无 tombstone 历史过期 evidence，不每 tick 查询、不新增后台任务/表）。
+- [x] **P0-01 恢复一致快照与规模**：配置行栅栏短事务只等待在途 reserve 后释放；恢复随后另开 READ COMMITTED 读取事务执行单条 UNION ALL（A open + B SETTLED retention>recovery_time）并以服务端游标按同一语句快照分批读取，禁止固定 recovery_time 多次独立 keyset SQL；逐批构造种子写入，不同时保留全量 rows+seeds，游标事务持单条 PG 连接并量化占用/时长；覆盖第一批 ACTIVE 后真实结算、UNKNOWN 恢复中变 SETTLED、同 attempt 不漏算/不重复计容量、最终三索引互斥与容量一致。
+- [x] **P0-01 恢复原子围栏与幂等（TASK19-R04）**：`clear_control_state_for_rebuild` 有界 SCAN 分批删除且每批显式 KEYS 围栏 Lua 校验实际 recovery_id/gen/leader；`REBUILD_BEGIN`/清理/种子/容量写入/`REBUILD_FINISH` 均在各自 Lua 内原子校验实际 leader owner/recovery_id/gen（Python 续租不可替代）；**恢复容量按资源聚合后使用绝对值 HSET 写入，移除 `HINCRBY` 增量**（attempt 种子 DEL/HSET/SET/ZADD/SADD 同值幂等）；不改全局 Redis retry 配置、不建批次去重表；同一 SEED 批次客户端内部重复执行两次/响应丢失重试后容量、窗口计数与索引与执行一次完全一致；FINISH 确认本轮全部种子与最终容量写入完成才 READY；测试覆盖 leader 校验后调用前失权旧 Lua 不写入、旧 leader 失权停止删除/种子；真实恢复测量 10k/100k/500k 峰值 RSS/耗时/配置锁时长/游标连接占用/leader 切换。
+- [x] **TASK19-R05 UNKNOWN 更新事务归属**：恢复读取事务只执行单条 UNION ALL + 服务端游标，不 UPDATE/不中途 commit；若批内有初始 lease_until 过期的 ACTIVE，另开条件更新短事务（仅该异常分支使用第二条连接，记录连接池需求）条件 `UPDATE ... WHERE state='ACTIVE' RETURNING` 标 UNKNOWN 并提交后才构造/写 Redis UNKNOWN（PG-first）；条件更新未命中时同短事务一次批量核实最新状态，SETTLED 不再按 UNKNOWN 种子、缺失不种子，禁止陈旧快照覆盖已提交终态；无过期 ACTIVE 批次零额外事务/查询；游标耗尽后结束读取事务。
+- [x] **P1-04/P1-05 上限校准与吞吐验证**：`model_control_max_retained_attempts` 候选默认 500,000 经 1 万/10 万/50 万 SETTLED、混合 ACTIVE/UNKNOWN/SETTLED、热点 master、真实字段/deadline、满载 reserve/settle/恢复实测校准；127/128/129、8192/8193 边界、受保护 ACTIVE/UNKNOWN 混入到期候选不饿死可删 evidence、持续 50/s 与 122/s 到期流量 backlog 收敛、快速失败风暴达上限拒绝且有效 ACTIVE 可 settle/renew、释放后恢复，在线 P95/P99/Redis CPU/PG WAL 无不可接受退化；按结果校准批次数/节拍/上限，优先不加新配置/调度器。
+- [x] **CODE-R01/R02 模型控制重放语义**：PG evidence 初始 `issued_at`/`lease_until` 冻结不覆写；同 attempt RESERVE 重放只校验稳定身份/原 deadline/epoch/有效状态，不比较 Redis 实时 lease_until 与 PG 初始值；RESERVE ACTIVE REUSE 同时校验 deadline、lease_until>now、state=ACTIVE，过期 ACTIVE 返回 `MODEL_CALL_LEASE_LOST` 交 SWEEP；真实回归覆盖 reserve→renew→reserve 返回同一 reservation 且容量不重复、过期 ACTIVE 重放拒绝。
+- [x] **CODE-R03 Evidence 正常路径 SQL**：reserve `INSERT ... ON CONFLICT DO NOTHING RETURNING`、冲突才读原记录校验；finalize 条件 `UPDATE ... RETURNING`、无命中才读原行分类幂等/缺失/身份错误/非法状态；数据库时间折入 SQL 保持 PG 服务端时钟与 PG-first 校验/矛盾拒绝语义；SQL 捕获测试证明正常路径 6→2 条并实测 195 调用 SQL 收益。
+- [x] **P1-06/P2-02 最终门禁与文档统一**：修正设计/任务拓扑为最新探针 4M2R（不改历史基线）；扩展现有 B-01；强化性能门禁校验器：候选产物必须绑定本轮实际生产源码版本/源码摘要（禁止复用 TASK-018 旧候选或单 Run 通过即整体通过），缺失必测场景即失败，正常性能与故障恢复分别判定；必测清单覆盖单 Run 195/193、**1000×1（wake 放大/后台 SQL/CPU/admission/first-delta）**、50×50、400/600/800、长 Draft、50/s+122/s 持续到期吞吐、10 万/50 万保留记录内存/恢复/leader 切换、Redis Cluster 切主/不可用；用包含 TASK-016/TASK-019 的代码重新生成候选并运行校验，成功率/吞吐/关键延迟无重复退化；同步 `docs/configuration-inventory.*` 与声明测试（含 `tests/agent_runtime/test_model_control_cleanup_capacity.py`）；128/64/500,000 实测前不改数值。
+- [x] **低成本确定性不变量测试**：reserve 正常新增 evidence 恰 1 条 INSERT；finalize 正常完成恰 1 条 UPDATE；renew 零 PG 查询；硬上限检查零新增 Redis RTT；未到期 tombstone 零正常 PG 清理查询；无业务变化零 wake hint；同一维护节拍内扫描次数有界；防止后续需求重新引入 IO/唤醒放大。
 
 ### Spec Delta
 
@@ -1355,7 +1355,14 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T16:47:40.765Z] started tests=28f480180347
 
 ### Verification
 
 - 尚未执行
+- 2026-12-16T17:35:40.682Z PASS commands=5/5 executed=5 deduped=0 elapsed=36384ms tests=28f480180347 head=afa35985363a dirty=1
+  - cleanup-drain-1 PASS exit=0
+  - model-control-lua-1 PASS exit=0
+  - model-control-recovery-1 PASS exit=0
+  - config-inventory-1 PASS exit=0
+  - perf-gate-real-1 PASS exit=0

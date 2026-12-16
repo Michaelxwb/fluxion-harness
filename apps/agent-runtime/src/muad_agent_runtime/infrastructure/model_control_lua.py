@@ -43,6 +43,21 @@ local function s_or_empty(v)
   return ''
 end
 
+local function leader_ok(leader_key, owner)
+  return owner ~= nil and owner ~= cjson.null and redis.call('GET', leader_key) == owner
+end
+
+local function recovery_guard(meta_key, leader_key, p)
+  local meta = hgetall_map(meta_key)
+  local gen = tonumber(meta['gen'] or '0') or 0
+  if meta['schema'] ~= 'v1' or meta['control_state'] ~= 'AUTO_RECOVERING'
+      or meta['recovery_id'] ~= p.recovery_id or gen ~= p.gen
+      or not leader_ok(leader_key, p.owner) then
+    return nil, gen
+  end
+  return meta, gen
+end
+
 local function guard(meta_key)
   local now = now_ms()
   local info = redis.call('INFO', 'server')
@@ -83,6 +98,7 @@ if lease['state'] == 'ACTIVE' then
     return err('MODEL_CALL_LEASE_LOST')
   end
   if tonumber(lease['deadline_ms']) <= now then return err('MODEL_WAIT_TIMEOUT') end
+  if tonumber(lease['lease_until_ms'] or '0') <= now then return err('MODEL_CALL_LEASE_LOST') end
   return reply({
     ok = true, code = 'REUSED', reuse = true,
     reservation_id = lease['reservation_id'], epoch = tonumber(lease['epoch']),
@@ -100,6 +116,14 @@ if next(lease) ~= nil then return err('MODEL_CALL_LEASE_LOST') end
 if p.unknown_limit ~= nil and p.unknown_limit ~= cjson.null
     and redis.call('ZCARD', KEYS[p.ki.unknown_index]) >= p.unknown_limit then
   return err('MODEL_CAPACITY_UNAVAILABLE')
+end
+if p.max_retained_attempts ~= nil and p.max_retained_attempts ~= cjson.null then
+  local retained = redis.call('ZCARD', KEYS[p.ki.settled_index])
+    + redis.call('ZCARD', KEYS[p.ki.active])
+    + redis.call('ZCARD', KEYS[p.ki.unknown_index])
+  if retained >= p.max_retained_attempts then
+    return err('MODEL_CAPACITY_UNAVAILABLE', {reason = 'CONTROL_BACKLOG'})
+  end
 end
 if p.deadline_ms <= now then return err('MODEL_WAIT_TIMEOUT') end
 local lease_until = math.min(now + p.lease_ttl_ms, p.deadline_ms)
@@ -491,8 +515,71 @@ return reply({
 })
 """
 
+DUE_TOMBSTONES = _COMMON + r"""
+local p = cjson.decode(ARGV[1])
+local now, meta, gen = guard(KEYS[p.ki.meta])
+if not meta then return err('CONTROL_RECOVERING') end
+local key = KEYS[p.ki.settled_index]
+local limit = p.limit or 128
+local start_rank = 0
+if p.cursor_id ~= nil and p.cursor_id ~= cjson.null
+    and p.cursor_score ~= nil and p.cursor_score ~= cjson.null then
+  local rank = redis.call('ZRANK', key, p.cursor_id)
+  if rank then
+    start_rank = rank + 1
+  else
+    local score = tostring(p.cursor_score)
+    local less = redis.call('ZCOUNT', key, '-inf', '(' .. score)
+    local same = redis.call('ZRANGEBYSCORE', key, score, score)
+    local extra = 0
+    for _, member in ipairs(same) do
+      if member <= p.cursor_id then extra = extra + 1 else break end
+    end
+    start_rank = less + extra
+  end
+end
+local raw = redis.call(
+  'ZRANGEBYSCORE', key, '-inf', now, 'WITHSCORES', 'LIMIT', start_rank, limit
+)
+local ids = {}
+local scores = {}
+for i = 1, #raw, 2 do
+  ids[#ids + 1] = raw[i]
+  scores[#scores + 1] = tonumber(raw[i + 1])
+end
+return reply({ok = true, code = 'OK', due = ids, due_scores = scores})
+"""
+
+CLEANUP_SETTLED = _COMMON + r"""
+local p = cjson.decode(ARGV[1])
+local now, meta, gen = guard(KEYS[p.ki.meta])
+if not meta then return err('CONTROL_RECOVERING') end
+local cleaned = {}
+for _, item in ipairs(p.cleanup or {}) do
+  local lease_key = KEYS[item.lease_idx]
+  local vals = redis.call(
+    'HMGET', lease_key, 'state', 'retention_until_ms', 'reservation_id', 'gen'
+  )
+  local lease_state = vals[1]
+  local retention = tonumber(vals[2] or '0') or 0
+  local reservation_id = vals[3]
+  local lease_gen = vals[4]
+  if lease_state == 'SETTLED'
+      and retention <= now
+      and reservation_id == item.reservation_id
+      and (lease_gen == false or lease_gen == nil or lease_gen == tostring(gen)) then
+    redis.call('DEL', lease_key)
+    redis.call('DEL', KEYS[item.reservation_idx])
+    redis.call('ZREM', KEYS[p.ki.settled_index], item.attempt_id)
+    cleaned[#cleaned + 1] = item.attempt_id
+  end
+end
+return reply({ok = true, code = 'OK', cleaned = cleaned})
+"""
+
 REBUILD_BEGIN = _COMMON + r"""
 local p = cjson.decode(ARGV[1])
+if not leader_ok(KEYS[2], p.owner) then return err('RECOVERY_LEADER_LOST') end
 redis.replicate_commands()
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -504,26 +591,44 @@ local gen = tonumber(meta['gen'] or '0') or 0
 if meta['server_run_id'] == run_id and meta['schema'] == 'v1'
     and meta['control_state'] == 'AUTO_RECOVERING'
     and meta['recovery_id'] == p.recovery_id then
+  redis.call('HSET', meta_key, 'seed_batch_seq', '0', 'seed_count', '0', 'caps_count', '0')
   return reply({ok = true, code = 'OK', gen = gen, recovery_id = p.recovery_id, state = 'AUTO_RECOVERING'})
 end
 gen = gen + 1
 redis.call(
   'HSET', meta_key, 'server_run_id', run_id, 'schema', 'v1',
   'gen', tostring(gen), 'control_state', 'AUTO_RECOVERING',
-  'recovery_id', p.recovery_id, 'recovery_started_ms', tostring(now)
+  'recovery_id', p.recovery_id, 'recovery_started_ms', tostring(now),
+  'seed_batch_seq', '0', 'seed_count', '0', 'caps_count', '0'
 )
 return reply({ok = true, code = 'OK', gen = gen, recovery_id = p.recovery_id, state = 'AUTO_RECOVERING'})
 """
 
+CLEAR_STALE = _COMMON + r"""
+local p = cjson.decode(ARGV[1])
+local meta, gen = recovery_guard(KEYS[1], KEYS[2], p)
+if not meta then return err('CONTROL_RECOVERING') end
+local cleared = 0
+for i = 3, #KEYS do
+  local key = KEYS[i]
+  if key ~= KEYS[1] and key ~= KEYS[2] then
+    cleared = cleared + redis.call('DEL', key)
+  end
+end
+return reply({ok = true, code = 'OK', cleared = cleared})
+"""
+
 REBUILD_SEED = _COMMON + r"""
 local p = cjson.decode(ARGV[1])
-local meta = hgetall_map(KEYS[1])
-local gen = tonumber(meta['gen'] or '0') or 0
-if meta['schema'] ~= 'v1' or meta['control_state'] ~= 'AUTO_RECOVERING'
-    or meta['recovery_id'] ~= p.recovery_id or gen ~= p.gen then
-  return err('CONTROL_RECOVERING')
+local meta, gen = recovery_guard(KEYS[1], KEYS[2], p)
+if not meta then return err('CONTROL_RECOVERING') end
+local seed_time = tonumber(p.seed_time_ms or '0') or 0
+if seed_time <= 0 then return err('CONTROL_RECOVERING') end
+local last_seq = tonumber(meta['seed_batch_seq'] or '0') or 0
+if p.batch_seq == last_seq then
+  return reply({ok = true, code = 'OK', applied = #p.seeds, gen = gen})
 end
-local now = now_ms()
+if p.batch_seq ~= last_seq + 1 then return err('CONTROL_RECOVERING') end
 local applied = 0
 for _, seed in ipairs(p.seeds) do
   local lease_key = KEYS[seed.lease_idx]
@@ -544,7 +649,7 @@ for _, seed in ipairs(p.seeds) do
       if is_null(seed.live_group_idx) then redis.call('SADD', KEYS[seed.live_group_idx], seed.attempt_id) end
     else
       redis.call('HSET', lease_key, 'state', 'UNKNOWN')
-      redis.call('ZADD', KEYS[seed.unknown_idx], now, seed.attempt_id)
+      redis.call('ZADD', KEYS[seed.unknown_idx], seed_time, seed.attempt_id)
       redis.call('SADD', KEYS[seed.live_cred_idx], seed.attempt_id)
       if is_null(seed.live_group_idx) then redis.call('SADD', KEYS[seed.live_group_idx], seed.attempt_id) end
     end
@@ -560,32 +665,46 @@ for _, seed in ipairs(p.seeds) do
     redis.call('SET', KEYS[seed.reservation_idx], seed.routing)
     redis.call('ZADD', KEYS[seed.settled_idx], seed.retention_until_ms, seed.attempt_id)
   end
-  if seed.cap_updates then
-    for _, cap in ipairs(seed.cap_updates) do
-      local key = KEYS[cap.idx]
-      redis.call('HINCRBY', key, 'inflight', cap.inflight or 0)
-      redis.call('HINCRBY', key, 'req', cap.req or 0)
-      redis.call('HINCRBY', key, 'tokens', cap.tokens or 0)
-      local current_win = tonumber(redis.call('HGET', key, 'win_start_ms') or '0') or 0
-      if (cap.win_start_ms or 0) > current_win then
-        redis.call('HSET', key, 'win_start_ms', tostring(cap.win_start_ms))
-      elseif current_win == 0 then
-        redis.call('HSET', key, 'win_start_ms', tostring(cap.win_start_ms or now))
-      end
-      redis.call('HSET', key, 'gen', tostring(gen))
-    end
-  end
   applied = applied + 1
 end
+local count = tonumber(redis.call('HGET', KEYS[1], 'seed_count') or '0') or 0
+redis.call(
+  'HSET', KEYS[1], 'seed_batch_seq', tostring(p.batch_seq),
+  'seed_count', tostring(count + applied)
+)
 return reply({ok = true, code = 'OK', applied = applied, gen = gen})
+"""
+
+REBUILD_CAPS = _COMMON + r"""
+local p = cjson.decode(ARGV[1])
+local meta, gen = recovery_guard(KEYS[1], KEYS[2], p)
+if not meta then return err('CONTROL_RECOVERING') end
+for _, cap in ipairs(p.updates or {}) do
+  local key = KEYS[cap.idx]
+  redis.call(
+    'HSET', key,
+    'inflight', tostring(cap.inflight or 0),
+    'req', tostring(cap.req or 0),
+    'tokens', tostring(cap.tokens or 0),
+    'win_start_ms', tostring(cap.win_start_ms or 0),
+    'gen', tostring(gen)
+  )
+end
+local count = #(p.updates or {})
+redis.call('HSET', KEYS[1], 'caps_count', tostring(count))
+return reply({ok = true, code = 'OK', caps = count, gen = gen})
 """
 
 REBUILD_FINISH = _COMMON + r"""
 local p = cjson.decode(ARGV[1])
-local meta = hgetall_map(KEYS[1])
-local gen = tonumber(meta['gen'] or '0') or 0
-if meta['schema'] ~= 'v1' or meta['control_state'] ~= 'AUTO_RECOVERING'
-    or meta['recovery_id'] ~= p.recovery_id or gen ~= p.gen then
+local meta, gen = recovery_guard(KEYS[1], KEYS[2], p)
+if not meta then return err('CONTROL_RECOVERING') end
+local expected_seeds = tonumber(p.expected_seeds or '0') or 0
+local expected_batches = tonumber(p.expected_batches or '0') or 0
+local expected_caps = tonumber(p.expected_caps or '0') or 0
+if tonumber(meta['seed_count'] or '0') ~= expected_seeds
+    or tonumber(meta['seed_batch_seq'] or '0') ~= expected_batches
+    or tonumber(meta['caps_count'] or '0') ~= expected_caps then
   return err('CONTROL_RECOVERING')
 end
 local now = now_ms()
@@ -593,6 +712,13 @@ redis.call(
   'HSET', KEYS[1], 'control_state', 'READY', 'initialized_at_ms', tostring(now)
 )
 return reply({ok = true, code = 'OK', state = 'READY', gen = gen})
+"""
+
+SERVER_RUN_ID = _COMMON + r"""
+local info = redis.call('INFO', 'server')
+local run_id = string.match(info, 'run_id:([0-9a-f]+)') or ''
+if run_id == '' then return err('invalid_redis_info') end
+return reply({ok = true, code = 'OK', run_id = run_id})
 """
 
 LEADER_ACQUIRE = _COMMON + r"""
@@ -631,9 +757,14 @@ SCRIPTS: dict[str, str] = {
     "RENEW": RENEW,
     "SETTLE": SETTLE,
     "SWEEP_EXPIRED": SWEEP_EXPIRED,
+    "DUE_TOMBSTONES": DUE_TOMBSTONES,
+    "CLEANUP_SETTLED": CLEANUP_SETTLED,
     "REBUILD_BEGIN": REBUILD_BEGIN,
+    "CLEAR_STALE": CLEAR_STALE,
     "REBUILD_SEED": REBUILD_SEED,
+    "REBUILD_CAPS": REBUILD_CAPS,
     "REBUILD_FINISH": REBUILD_FINISH,
+    "SERVER_RUN_ID": SERVER_RUN_ID,
     "LEADER_ACQUIRE": LEADER_ACQUIRE,
     "LEADER_RENEW": LEADER_RENEW,
     "LEADER_RELEASE": LEADER_RELEASE,

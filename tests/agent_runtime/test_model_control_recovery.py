@@ -285,7 +285,24 @@ async def test_recovery_read_committed_fence_waits_for_reserve_config_share() ->
                 )
             )
             await session.flush()
-            await store.rebuild_begin(tenant_id, recovery_id="trigger-fence")
+            trigger_owner = "trigger-fence-owner"
+            acquired = await store.leader_acquire(
+                tenant_id,
+                loop_name="model-control-recovery",
+                scope="tenant",
+                owner=trigger_owner,
+                ttl_ms=30_000,
+            )
+            assert acquired.acquired is True
+            await store.rebuild_begin(
+                tenant_id, recovery_id="trigger-fence", owner=trigger_owner
+            )
+            await store.leader_release(
+                tenant_id,
+                loop_name="model-control-recovery",
+                scope="tenant",
+                owner=trigger_owner,
+            )
             task = asyncio.create_task(
                 ModelControlRecovery(get_session_factory).recover_tenant(
                     tenant_id, force=True, owner="leader-a"

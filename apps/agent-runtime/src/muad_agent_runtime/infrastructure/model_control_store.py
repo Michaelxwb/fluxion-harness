@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol, cast
@@ -28,6 +28,8 @@ from muad_contracts.model_control import (
     live_group_key,
     map_control_error,
     meta_key,
+    recovery_leader_key,
+    reservation_id_for,
     reservation_key,
     settled_index_key,
     unknown_index_key,
@@ -101,6 +103,7 @@ class ReserveSpec:
     dispatch_epoch_sec: int = 60
     window_ms: int = 60_000
     unknown_limit: int | None = None
+    max_retained_attempts: int | None = None
     interactive_weight: int = 8
     background_weight: int = 1
     aging_interval_sec: int = 30
@@ -193,7 +196,6 @@ class RebuildSeed:
     lease_until_ms: int
     deadline_ms: int
     retention_until_ms: int | None = None
-    cap_updates: tuple[RebuildCapUpdate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +405,7 @@ class ModelControlRedisStore:
             "dispatch_epoch_sec": spec.dispatch_epoch_sec,
             "window_ms": spec.window_ms,
             "unknown_limit": spec.unknown_limit,
+            "max_retained_attempts": spec.max_retained_attempts,
             "interactive_weight": spec.interactive_weight,
             "background_weight": spec.background_weight,
             "aging_interval_sec": spec.aging_interval_sec,
@@ -859,23 +862,14 @@ class ModelControlRedisStore:
             raise ModelControlUnavailable("invalid_redis_time") from exc
         return seconds * 1000 + micros // 1000
 
-    async def server_run_id(self) -> str:
-        try:
-            raw = await self._client.execute_command("INFO", "server")
-        except (RedisError, RedisClusterException, OSError) as exc:
-            raise ModelControlUnavailable(type(exc).__name__) from exc
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", errors="replace")
-        if not isinstance(raw, str):
+    async def server_run_id(self, tenant_id: str) -> str:
+        key = meta_key(tenant_id)
+        validate_script_keys((key,), tenant_id=tenant_id)
+        reply = await self._call("SERVER_RUN_ID", (key,), {})
+        value = reply.get("run_id")
+        if not isinstance(value, str) or not value.strip():
             raise ModelControlUnavailable("invalid_redis_info")
-        marker = "run_id:"
-        start = raw.find(marker)
-        if start < 0:
-            raise ModelControlUnavailable("invalid_redis_info")
-        value = raw[start + len(marker) :].splitlines()[0].strip()
-        if not value:
-            raise ModelControlUnavailable("invalid_redis_info")
-        return value
+        return value.strip()
 
     async def control_needs_recovery(self, tenant_id: str) -> bool:
         meta = await self.get_meta(tenant_id)
@@ -883,7 +877,7 @@ class ModelControlRedisStore:
             return True
         if meta.get("schema") != "v1" or meta.get("control_state") != "READY":
             return True
-        return meta.get("server_run_id") != await self.server_run_id()
+        return meta.get("server_run_id") != await self.server_run_id(tenant_id)
 
     async def get_meta(self, tenant_id: str) -> dict[str, str]:
         key = meta_key(tenant_id)
@@ -894,43 +888,85 @@ class ModelControlRedisStore:
             raise ModelControlUnavailable(type(exc).__name__) from exc
         return _decode_fields(raw)
 
-    async def clear_control_state_for_rebuild(self, tenant_id: str) -> int:
-        """Delete stale non-meta/non-leader tenant control keys before seeding."""
+    async def clear_control_state_for_rebuild(
+        self,
+        tenant_id: str,
+        *,
+        gen: int,
+        recovery_id: str,
+        owner: str,
+        checkpoint: Callable[[], Awaitable[None]] | None = None,
+        scan_count: int = 200,
+        delete_batch: int = MAX_BATCH_CLEANUP,
+    ) -> int:
+        """Bounded SCAN + fenced Lua delete of stale tenant control keys."""
+        if not owner.strip() or not recovery_id.strip():
+            raise ValueError("recovery owner/recovery_id required")
+        if not 1 <= scan_count <= 1000 or not 1 <= delete_batch <= MAX_BATCH_CLEANUP:
+            raise ValueError("scan/delete batch size out of range")
         prefix = f"muad:modelctl:{{{tenant_id}}}:"
         meta = meta_key(tenant_id)
+        leader = recovery_leader_key(tenant_id)
+        cursor = "0"
         deleted = 0
-        scan_iter = getattr(self._client, "scan_iter", None)
-        try:
-            keys: list[str] = []
-            if callable(scan_iter):
-                async for key in scan_iter(match=prefix + "*", count=200):
-                    text_key = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-                    keys.append(text_key)
-            else:
-                cursor = "0"
-                while True:
-                    reply = await self._client.execute_command(
-                        "SCAN", cursor, "MATCH", prefix + "*", "COUNT", 200
+        cluster_node = None
+        get_node = getattr(self._client, "get_node_from_key", None)
+        if callable(get_node):
+            try:
+                slots_fn = getattr(self._client, "cluster_slots", None)
+                if callable(slots_fn):
+                    await slots_fn()
+                cluster_node = get_node(meta)
+            except (RedisError, RedisClusterException, OSError) as exc:
+                raise ModelControlUnavailable(type(exc).__name__) from exc
+            if cluster_node is None:
+                raise ModelControlUnavailable("missing_slot_master")
+        while True:
+            try:
+                if cluster_node is not None:
+                    reply = await cluster_node.execute_command(
+                        "SCAN", cursor, "MATCH", prefix + "*", "COUNT", scan_count
                     )
-                    cursor = reply[0].decode("utf-8") if isinstance(reply[0], bytes) else str(reply[0])
-                    batch = reply[1] if len(reply) > 1 else []
-                    for key in batch:
-                        keys.append(key.decode("utf-8") if isinstance(key, bytes) else str(key))
-                    if cursor == "0":
-                        break
-            to_delete = [
-                key for key in keys
-                if key != meta and not key.startswith(prefix + "leader:")
+                else:
+                    reply = await self._client.execute_command(
+                        "SCAN", cursor, "MATCH", prefix + "*", "COUNT", scan_count
+                    )
+            except (RedisError, RedisClusterException, OSError) as exc:
+                raise ModelControlUnavailable(type(exc).__name__) from exc
+            if not isinstance(reply, (list, tuple)) or len(reply) != 2:
+                raise ModelControlUnavailable("invalid_scan_reply")
+            raw_cursor, raw_keys = reply
+            cursor = (
+                raw_cursor.decode("utf-8")
+                if isinstance(raw_cursor, bytes)
+                else str(raw_cursor)
+            )
+            keys = [
+                key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                for key in (raw_keys if isinstance(raw_keys, (list, tuple)) else ())
             ]
-            for offset in range(0, len(to_delete), 200):
-                chunk = to_delete[offset : offset + 200]
-                try:
-                    deleted += int(await self._client.execute_command("DEL", *chunk))
-                except (RedisError, RedisClusterException, OSError) as exc:
-                    raise ModelControlUnavailable(type(exc).__name__) from exc
-            return deleted
-        except (RedisError, RedisClusterException, OSError) as exc:
-            raise ModelControlUnavailable(type(exc).__name__) from exc
+            stale = [
+                key
+                for key in dict.fromkeys(keys)
+                if key.startswith(prefix)
+                and key != meta
+                and not key.startswith(prefix + "leader:")
+            ]
+            for offset in range(0, len(stale), delete_batch):
+                chunk = stale[offset : offset + delete_batch]
+                script_keys = (meta, leader, *chunk)
+                validate_script_keys(script_keys, tenant_id=tenant_id)
+                script_reply = await self._call(
+                    "CLEAR_STALE",
+                    script_keys,
+                    {"gen": gen, "recovery_id": recovery_id, "owner": owner},
+                )
+                deleted += int(script_reply.get("cleared") or 0)
+            if checkpoint is not None:
+                await checkpoint()
+            if cursor == "0":
+                break
+        return deleted
 
     async def get_lease_fields_batch(
         self, tenant_id: str, attempt_ids: Sequence[UUID]
@@ -999,12 +1035,88 @@ class ModelControlRedisStore:
                 raise ModelControlUnavailable("invalid_reservation_id") from exc
         return result
 
-    async def rebuild_begin(self, tenant_id: str, *, recovery_id: str) -> RebuildState:
-        if not recovery_id.strip():
-            raise ValueError("recovery_id required")
-        keys = [meta_key(tenant_id)]
+    async def list_due_tombstones(
+        self,
+        tenant_id: str,
+        *,
+        limit: int,
+        cursor_score: float | None = None,
+        cursor_id: UUID | None = None,
+    ) -> tuple[tuple[UUID, float], ...]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be 1..1000")
+        keys = [meta_key(tenant_id), settled_index_key(tenant_id)]
         validate_script_keys(tuple(keys), tenant_id=tenant_id)
-        reply = await self._call("REBUILD_BEGIN", keys, {"recovery_id": recovery_id})
+        payload = {
+            "ki": {"meta": 1, "settled_index": 2},
+            "limit": limit,
+            "cursor_score": cursor_score,
+            "cursor_id": None if cursor_id is None else str(cursor_id),
+        }
+        reply = await self._call("DUE_TOMBSTONES", keys, payload)
+        ids = reply.get("due")
+        scores = reply.get("due_scores")
+        if not isinstance(ids, list):
+            ids = []
+        if not isinstance(scores, list):
+            scores = []
+        if len(ids) != len(scores):
+            raise ModelControlUnavailable("invalid_due_tombstone_reply")
+        result: list[tuple[UUID, float]] = []
+        for raw_id, raw_score in zip(ids, scores, strict=True):
+            try:
+                result.append((UUID(str(raw_id)), float(raw_score)))
+            except (TypeError, ValueError) as exc:
+                raise ModelControlUnavailable("invalid_due_tombstone_cursor") from exc
+        return tuple(result)
+
+    async def cleanup_settled_tombstones(
+        self, tenant_id: str, cleanup: Sequence[TombstoneCleanup]
+    ) -> tuple[UUID, ...]:
+        items = list(cleanup)
+        if not items:
+            return ()
+        if len(items) > MAX_BATCH_CLEANUP:
+            raise ValueError("cleanup batch too large")
+        keys = [meta_key(tenant_id), settled_index_key(tenant_id)]
+        payload_items = []
+        for item in items:
+            expected = reservation_id_for(tenant_id, item.attempt_id)
+            if item.reservation_id != expected:
+                raise ValueError("reservation id does not match deterministic contract")
+            lease_idx = len(keys) + 1
+            keys.append(lease_key(tenant_id, item.attempt_id))
+            reservation_idx = len(keys) + 1
+            keys.append(reservation_key(tenant_id, item.reservation_id))
+            payload_items.append(
+                {
+                    "attempt_id": str(item.attempt_id),
+                    "reservation_id": str(item.reservation_id),
+                    "lease_idx": lease_idx,
+                    "reservation_idx": reservation_idx,
+                }
+            )
+        validate_script_keys(tuple(keys), tenant_id=tenant_id)
+        payload = {
+            "ki": {"meta": 1, "settled_index": 2},
+            "cleanup": payload_items,
+        }
+        reply = await self._call("CLEANUP_SETTLED", keys, payload)
+        cleaned = reply.get("cleaned")
+        if not isinstance(cleaned, list):
+            cleaned = []
+        return tuple(UUID(str(item)) for item in cleaned)
+
+    async def rebuild_begin(
+        self, tenant_id: str, *, recovery_id: str, owner: str
+    ) -> RebuildState:
+        if not recovery_id.strip() or not owner.strip():
+            raise ValueError("recovery_id/owner required")
+        keys = (meta_key(tenant_id), recovery_leader_key(tenant_id))
+        validate_script_keys(keys, tenant_id=tenant_id)
+        reply = await self._call(
+            "REBUILD_BEGIN", keys, {"recovery_id": recovery_id, "owner": owner}
+        )
         return RebuildState(
             gen=int(reply["gen"]),
             recovery_id=str(reply["recovery_id"]),
@@ -1017,11 +1129,16 @@ class ModelControlRedisStore:
         *,
         gen: int,
         recovery_id: str,
+        owner: str,
+        batch_seq: int,
+        seed_time_ms: int,
         seeds: Sequence[RebuildSeed],
     ) -> RebuildSeedResult:
         if not seeds:
             return RebuildSeedResult(gen=gen, applied=0)
-        keys = [meta_key(tenant_id)]
+        if batch_seq < 1 or seed_time_ms <= 0 or not owner.strip():
+            raise ValueError("invalid rebuild seed fence")
+        keys = [meta_key(tenant_id), recovery_leader_key(tenant_id)]
         index: dict[str, int] = {}
 
         def add(key: str) -> int:
@@ -1068,39 +1185,91 @@ class ModelControlRedisStore:
                     item["live_group_idx"] = add(
                         live_group_key(tenant_id, routing.quota_group_id)
                     )
-            updates = []
-            for update in seed.cap_updates:
-                if update.scope == "KEY":
-                    cap_key = cap_key_resource_key(tenant_id, update.resource_id)
-                else:
-                    cap_key = cap_group_key(tenant_id, update.resource_id)
-                updates.append(
-                    {
-                        "idx": add(cap_key),
-                        "inflight": update.inflight,
-                        "req": update.req,
-                        "tokens": update.tokens,
-                        "win_start_ms": update.win_start_ms,
-                    }
-                )
-            if updates:
-                item["cap_updates"] = updates
             payload_seeds.append(item)
         validate_script_keys(tuple(keys), tenant_id=tenant_id)
         reply = await self._call(
             "REBUILD_SEED",
             keys,
-            {"gen": gen, "recovery_id": recovery_id, "seeds": payload_seeds},
+            {
+                "gen": gen,
+                "recovery_id": recovery_id,
+                "owner": owner,
+                "batch_seq": batch_seq,
+                "seed_time_ms": seed_time_ms,
+                "seeds": payload_seeds,
+            },
         )
         return RebuildSeedResult(gen=int(reply["gen"]), applied=int(reply["applied"]))
 
-    async def rebuild_finish(
-        self, tenant_id: str, *, gen: int, recovery_id: str
-    ) -> RebuildState:
-        keys = [meta_key(tenant_id)]
+    async def rebuild_caps(
+        self,
+        tenant_id: str,
+        *,
+        gen: int,
+        recovery_id: str,
+        owner: str,
+        updates: Sequence[RebuildCapUpdate],
+    ) -> int:
+        if not owner.strip():
+            raise ValueError("owner required")
+        items = list(updates)
+        keys = [meta_key(tenant_id), recovery_leader_key(tenant_id)]
+        payload_updates = []
+        for update in items:
+            key = (
+                cap_key_resource_key(tenant_id, update.resource_id)
+                if update.scope == "KEY"
+                else cap_group_key(tenant_id, update.resource_id)
+            )
+            keys.append(key)
+            payload_updates.append(
+                {
+                    "idx": len(keys),
+                    "inflight": update.inflight,
+                    "req": update.req,
+                    "tokens": update.tokens,
+                    "win_start_ms": update.win_start_ms,
+                }
+            )
         validate_script_keys(tuple(keys), tenant_id=tenant_id)
         reply = await self._call(
-            "REBUILD_FINISH", keys, {"gen": gen, "recovery_id": recovery_id}
+            "REBUILD_CAPS",
+            keys,
+            {
+                "gen": gen,
+                "recovery_id": recovery_id,
+                "owner": owner,
+                "updates": payload_updates,
+            },
+        )
+        return int(reply["caps"])
+
+    async def rebuild_finish(
+        self,
+        tenant_id: str,
+        *,
+        gen: int,
+        recovery_id: str,
+        owner: str,
+        expected_seeds: int = 0,
+        expected_batches: int = 0,
+        expected_caps: int = 0,
+    ) -> RebuildState:
+        if not owner.strip():
+            raise ValueError("owner required")
+        keys = (meta_key(tenant_id), recovery_leader_key(tenant_id))
+        validate_script_keys(keys, tenant_id=tenant_id)
+        reply = await self._call(
+            "REBUILD_FINISH",
+            keys,
+            {
+                "gen": gen,
+                "recovery_id": recovery_id,
+                "owner": owner,
+                "expected_seeds": expected_seeds,
+                "expected_batches": expected_batches,
+                "expected_caps": expected_caps,
+            },
         )
         return RebuildState(
             gen=int(reply["gen"]),

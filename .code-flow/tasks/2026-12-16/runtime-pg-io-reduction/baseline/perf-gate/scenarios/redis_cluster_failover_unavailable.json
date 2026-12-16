@@ -1,0 +1,16 @@
+{
+  "scenario": "redis_cluster_failover_unavailable",
+  "scenario_mode": "fault",
+  "source": {
+    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
+    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+  },
+  "summary": {
+    "failover_safe": true,
+    "unavailable_fail_closed": true,
+    "no_manual_reset": true,
+    "status": "passed",
+    "recovery_state": "READY",
+    "seeded_settled_replay": 1
+  }
+}

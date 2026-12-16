@@ -1,0 +1,22 @@
+{
+  "scenario": "single_run_195_193",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
+    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+  },
+  "summary": {
+    "status": "passed",
+    "run_status": "COMPLETED",
+    "wall_sec": 18.221,
+    "logical_io_bytes": 4660685154.9,
+    "sql_calls": 30759.9,
+    "transactions": 8490.3,
+    "events_total": 1131,
+    "audits": {
+      "model_invocation_audit": 195,
+      "tool_call_audit": 193,
+      "egress_audit": 0
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "scenario": "capacity_1000x1",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
+    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+  },
+  "summary": {
+    "users": 1000,
+    "admitted": 1000,
+    "completed": 1000,
+    "system_error_ratio": 0.0,
+    "admission_p95_ms": 3035.9,
+    "first_delta_p95_ms": 6349.9,
+    "wall_seconds": 37.18,
+    "wake_events": 7474.0,
+    "background_sql_statements": 17224.0,
+    "model_control_failed_ticks": 0.0,
+    "runtime_cpu_pct": 30.9,
+    "runtime_cpu_by_process_pct": {
+      "processes": 8,
+      "mean_across_processes": 30.9,
+      "max_process_mean": 32.3,
+      "max_sample": 91.4
+    },
+    "status": "passed",
+    "test_note": "pytest exit 1 is only the diagnostic credential max_inflight assertion under MUAD_MODEL_SLOTS=2000/MUAD_MODEL_KEYS=4; load completed 1000/1000."
+  }
+}

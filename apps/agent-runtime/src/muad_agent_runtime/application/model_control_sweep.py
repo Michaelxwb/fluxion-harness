@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -9,17 +10,20 @@ from datetime import datetime
 from typing import Any, cast
 
 import sqlalchemy as sa
-from muad_contracts.model_control import ReservationRouting
+from muad_contracts.model_control import ReservationRouting, reservation_id_for
 from muad_contracts.model_pool import ModelTokenUsage
 from muad_logging import get_logger
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from ..infrastructure.db import SessionFactoryProvider
 from ..infrastructure.model_control_store import (
+    MAX_BATCH_CLEANUP,
     ModelControlRedisStore,
     ModelControlRejected,
     ModelControlUnavailable,
     SettleSpec,
+    TombstoneCleanup,
 )
 from ..infrastructure.models.runtime import ModelCallEvidence
 from ..metrics import (
@@ -38,6 +42,8 @@ logger = get_logger(__name__)
 SWEEP_LEADER_LOOP = "model-control-sweep"
 SWEEP_LEADER_SCOPE = "tenant"
 _ZERO_POLICY_HASH = "0" * 64
+_CLEANUP_MAX_BATCHES = 64
+_PG_FALLBACK_INTERVAL_SEC = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +138,8 @@ class ModelControlSweep:
         self._recovery = recovery
         self._limit = limit
         self._unknown_cursors: dict[str, tuple[float | None, uuid.UUID | None]] = {}
+        self._tombstone_cursors: dict[str, tuple[float, uuid.UUID]] = {}
+        self._pg_fallback_at = time.monotonic()
 
     def _store(self) -> ModelControlRedisStore:
         if self._redis_store is not None:
@@ -255,30 +263,36 @@ class ModelControlSweep:
             already_settled = partial.already_settled
             marked = partial.pg_marked_unknown
             retained = partial.unknown_retained
-        tombstones = await store.list_settled_tombstones(tenant_id, limit=limit)
-        cleaned = 0
-        if tombstones:
-            if not await self._renew_leader(store, tenant_id, owner):
-                return SweepReport(
-                    tenant_id=tenant_id,
-                    failure="leader_lost",
-                    expired_active=len(expired_active),
-                    unknown_checked=len(unknown_ids),
-                    evidence_queried=bool(candidates),
-                    terminal_reconciled=terminal_reconciled,
-                    released=released,
-                    already_settled=already_settled,
-                    pg_marked_unknown=marked,
-                    unknown_retained=retained,
-                )
-            cleanup_batch = await store.sweep_expired(
-                tenant_id, limit=1, cleanup=tombstones
+        cleaned, deleted, cleanup_lost, cleanup_queried, saw_tombstones = (
+            await self._drain_tombstone_cleanup(
+                tenant_id, store=store, owner=owner
             )
-            cleaned = len(cleanup_batch.cleaned)
-        had_activity = bool(candidates or tombstones or cleaned)
+        )
+        if cleanup_lost:
+            return SweepReport(
+                tenant_id=tenant_id,
+                failure="leader_lost",
+                expired_active=len(expired_active),
+                unknown_checked=len(unknown_ids),
+                evidence_queried=bool(candidates) or cleanup_queried,
+                terminal_reconciled=terminal_reconciled,
+                released=released,
+                already_settled=already_settled,
+                pg_marked_unknown=marked,
+                unknown_retained=retained,
+                cleaned_tombstones=cleaned,
+                evidence_deleted=deleted,
+            )
+        fallback_deleted, fallback_queried = await self._maybe_pg_fallback(
+            tenant_id, store=store
+        )
+        deleted += fallback_deleted
+        evidence_queried = bool(candidates) or cleanup_queried or fallback_queried
+        had_activity = bool(
+            candidates or saw_tombstones or cleaned or deleted or evidence_queried
+        )
         if not had_activity:
             return SweepReport(tenant_id=tenant_id, cleaned_tombstones=cleaned)
-        deleted = await self._cleanup_expired_evidence(tenant_id, store=store, limit=limit)
         record_counter(MODEL_SWEEP_METRIC, len(expired_active) + len(unknown_ids))
         if unknown_ids:
             record_counter(MODEL_CONTROL_UNKNOWN_SWEEP_BATCHES_METRIC, 1)
@@ -292,7 +306,7 @@ class ModelControlSweep:
             tenant_id=tenant_id,
             expired_active=len(expired_active),
             unknown_checked=len(unknown_ids),
-            evidence_queried=bool(candidates),
+            evidence_queried=evidence_queried,
             terminal_reconciled=terminal_reconciled,
             released=released,
             already_settled=already_settled,
@@ -303,6 +317,117 @@ class ModelControlSweep:
             expired_active_ids=tuple(_as_uuid(item) for item in expired_active),
             unknown_ids_checked=tuple(_as_uuid(item) for item in unknown_ids),
         )
+
+    async def _drain_tombstone_cleanup(
+        self,
+        tenant_id: str,
+        *,
+        store: ModelControlRedisStore,
+        owner: str,
+    ) -> tuple[int, int, bool, bool, bool]:
+        cleaned_total = 0
+        deleted_total = 0
+        evidence_queried = False
+        saw_tombstones = False
+        cursor = self._tombstone_cursors.get(tenant_id)
+        for _ in range(_CLEANUP_MAX_BATCHES):
+            due = await store.list_due_tombstones(
+                tenant_id,
+                limit=MAX_BATCH_CLEANUP,
+                cursor_score=None if cursor is None else cursor[0],
+                cursor_id=None if cursor is None else cursor[1],
+            )
+            if not due:
+                self._tombstone_cursors.pop(tenant_id, None)
+                break
+            saw_tombstones = True
+            if not await self._renew_leader(store, tenant_id, owner):
+                return cleaned_total, deleted_total, True, evidence_queried, saw_tombstones
+            attempt_ids = [attempt_id for attempt_id, _score in due]
+            allowed_ids, deleted = await self._delete_due_evidence(
+                tenant_id, attempt_ids
+            )
+            deleted_total += deleted
+            evidence_queried = True
+            if allowed_ids:
+                cleanup = tuple(
+                    TombstoneCleanup(
+                        attempt_id, reservation_id_for(tenant_id, attempt_id)
+                    )
+                    for attempt_id in allowed_ids
+                )
+                cleaned = await store.cleanup_settled_tombstones(tenant_id, cleanup)
+                cleaned_total += len(cleaned)
+            last_id, last_score = due[-1]
+            if len(due) < MAX_BATCH_CLEANUP:
+                self._tombstone_cursors.pop(tenant_id, None)
+                break
+            cursor = (last_score, last_id)
+            self._tombstone_cursors[tenant_id] = cursor
+        return cleaned_total, deleted_total, False, evidence_queried, saw_tombstones
+
+    async def _delete_due_evidence(
+        self, tenant_id: str, attempt_ids: Sequence[uuid.UUID]
+    ) -> tuple[list[uuid.UUID], int]:
+        if not attempt_ids:
+            return [], 0
+        try:
+            async with self._sessions()() as session, session.begin():
+                stmt = (
+                    delete(ModelCallEvidence)
+                    .where(
+                        ModelCallEvidence.tenant_id == tenant_id,
+                        ModelCallEvidence.id.in_(list(attempt_ids)),
+                        ModelCallEvidence.state == "SETTLED",
+                        ModelCallEvidence.retention_until.is_not(None),
+                        ModelCallEvidence.retention_until
+                        <= sa.func.statement_timestamp(),
+                        ModelCallEvidence.is_deleted.is_(False),
+                    )
+                    .returning(ModelCallEvidence.id)
+                )
+                deleted_ids = [
+                    _as_uuid(row[0]) for row in (await session.execute(stmt)).all()
+                ]
+                deleted_set = set(deleted_ids)
+                misses = [item for item in attempt_ids if item not in deleted_set]
+                existing: set[uuid.UUID] = set()
+                if misses:
+                    rows = await session.execute(
+                        select(ModelCallEvidence.id).where(
+                            ModelCallEvidence.tenant_id == tenant_id,
+                            ModelCallEvidence.id.in_(misses),
+                        )
+                    )
+                    existing = {_as_uuid(row[0]) for row in rows.all()}
+                allowed = [
+                    item
+                    for item in attempt_ids
+                    if item in deleted_set or item not in existing
+                ]
+                return allowed, len(deleted_ids)
+        except SQLAlchemyError as exc:
+            raise ModelControlUnavailable("evidence_cleanup_unavailable") from exc
+
+    async def _maybe_pg_fallback(
+        self, tenant_id: str, *, store: ModelControlRedisStore
+    ) -> tuple[int, bool]:
+        now = time.monotonic()
+        if now - self._pg_fallback_at < _PG_FALLBACK_INTERVAL_SEC:
+            return 0, False
+        self._pg_fallback_at = now
+        deleted = 0
+        try:
+            for _ in range(_CLEANUP_MAX_BATCHES):
+                count = await self._cleanup_expired_evidence(
+                    tenant_id, store=store, limit=MAX_BATCH_CLEANUP
+                )
+                deleted += count
+                if count < MAX_BATCH_CLEANUP:
+                    break
+        except SQLAlchemyError as exc:
+            raise ModelControlUnavailable("evidence_fallback_unavailable") from exc
+        return deleted, True
 
     async def _renew_leader(
         self, store: ModelControlRedisStore, tenant_id: str, owner: str

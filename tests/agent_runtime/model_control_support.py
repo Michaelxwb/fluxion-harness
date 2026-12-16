@@ -130,8 +130,30 @@ async def seed_member(tenant_id: str, model_id: uuid.UUID, *, max_inflight: int 
 
 async def ready_control(tenant_id: str) -> None:
     store = default_model_control_store()
-    state = await store.rebuild_begin(tenant_id, recovery_id=f"init-{uuid.uuid4().hex}")
-    await store.rebuild_finish(tenant_id, gen=state.gen, recovery_id=state.recovery_id)
+    owner = f"init-leader-{uuid.uuid4().hex}"
+    acquired = await store.leader_acquire(
+        tenant_id,
+        loop_name="model-control-recovery",
+        scope="tenant",
+        owner=owner,
+        ttl_ms=30_000,
+    )
+    if not acquired.acquired:
+        raise RuntimeError("failed to acquire recovery leader in test helper")
+    try:
+        state = await store.rebuild_begin(
+            tenant_id, recovery_id=f"init-{uuid.uuid4().hex}", owner=owner
+        )
+        await store.rebuild_finish(
+            tenant_id, gen=state.gen, recovery_id=state.recovery_id, owner=owner
+        )
+    finally:
+        await store.leader_release(
+            tenant_id,
+            loop_name="model-control-recovery",
+            scope="tenant",
+            owner=owner,
+        )
 
 
 async def insert_execution(tenant_id: str, *, actor_user_id: uuid.UUID,

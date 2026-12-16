@@ -172,3 +172,18 @@ uv run python .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/run_p
 
 - 本次本地真实 A/B 覆盖 `single_run_195_193` 重复 2+2；`50×50`、真实长 Draft、Egress+产物、400/600/800 容量 profile、多实例 leader/wake/Redis 切主/PG 断连故障注入未在本轮新采集（对应能力由本需求各 TASK 的真实 PG/Redis 集成测试与 `tests/acceptance/capacity` 套件覆盖；如需要生产等规模结论，应 owner 另在 staging/生产拓扑按同清单补采）。
 - 本次本地环境为本地 PG 15.18、本地 Redis 6.2.20 standalone；生产为 PG 15.5 shared instance 与 Redis 6.2.20 4M2R（`volatile-lfu`、无 AOF，不改配置）。本地数字不替代生产容量/拓扑结论；原始产物含环境字段与摘要供审计。
+
+## TASK-019 最终候选复测（2026-12-17，冻结源码 `40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e`）
+
+- 候选单 Run 重复 2 次重新采集（不覆盖历史 `baseline-run{1,2}.json`）：候选 `perf-gate/candidate-run{1,2}.json` 的 `source.digest` 均为冻结源码摘要 `40ba4d...`；门禁校验器强制候选源码摘要绑定、`manifest.source` 绑定及 `scenario_coverage` 完整场景清单，缺场景/旧候选直接失败。
+- 门禁结果（2+2 中位数）：逻辑 IO 8,420,587,501.6 → 4,614,531,805.35 bytes（**-45.20%**）；SQL 50,667.1 → 30,735.5（**-39.34%**）；事务 14,743.25 → 8,464.7（**-42.59%**）；WAL 3,065,935.9 → 2,808,533.2 bytes（**-8.40%**）；墙钟 39.719s → 17.784s（**-55.23%**）；成功率 100%、事件 1,131、审计 388、探针 388 均未减少。`verify_runtime_pg_io_perf_gate.py` 返回 0（`normal_passed=true`、`fault_passed=true`）。
+- 场景原始产物位于 `perf-gate/scenarios/`（含 `raw/`）：
+  - `1000x1`（本地 15 核诊断拓扑，8 runtime / 4 worker / 2 gateway / 4 key×500 槽）：1000/1000 受理并完成，系统错误率 0；admission P95 **3035.9ms**、first-delta P95 **6349.9ms**；`wake_events=7474`、后台 SQL `17224` 条（`bg:*`）、runtime 进程平均 CPU **30.9%**（单进程最大采样 91.4%）、`runtime_maintenance_total{loop="model_control",status="failed"}=0`（修复了 `INFO` 响应为 dict 导致每 tick `invalid_redis_info` 的既有缺陷，并把 standalone model-control 客户端改为 blocking pool）。
+  - `400/600/800`：全部 100% 受理/完成、系统错误率 0；admission P95 149.8 / 245.8 / 201.6ms；first-delta P95 **9826.3 / 5085.1 / 1307.6ms**。其中 400/600 first-delta P95 仍高于 2026-10-29 本地参考基线（1104 / 1272ms），记录为待复核的本地延迟回归，不冒充 SLO 通过。
+  - `task_50x50`：单 Run 50-tool 循环（51 model calls / 50 tool calls）COMPLETED，wall 4.2s，逻辑 IO 575.6MB。
+  - `long_draft`：60s Draft Shell 命令 COMPLETED（wall 77.8s），活动事务年龄峰值 **7ms**（无跨 Shell 长事务）。
+  - `cleanup_50_122_per_sec`：50/s 与 122/s 到达各 10s 均 100% 清理收敛；吞吐 3859 / 8790 rows/s，sweep P95 35.8 / 10.1ms，Redis CPU 6.2% / 9.4%，PG WAL 270KB / 744KB。
+  - `retained_100k_500k` + `recovery_10k_100k_500k_leader_switch`：真实 PG 行（90% SETTLED / 5% ACTIVE / 5% UNKNOWN）恢复 1万/10万/50万：耗时 **0.877s / 8.85s / 44.512s**，Redis 内存增量 **13.3MB / 130.7MB / 649.7MB**，配置锁 **5.3 / 2.6 / 2.4ms**，峰值 RSS **115.8 / 117.3 / 118.0MB**；leader 失权后旧恢复返回 `RecoveryLeaderLost`、新 leader 完整 READY。
+  - `redis_cluster_failover_unavailable`：本地 3M3R 真实 `CLUSTER FAILOVER` 后模型控制恢复 READY 且 `control_needs_recovery=false`；不可达 cluster `get_meta` fail-closed 为 `ModelControlUnavailable`。
+- 本地环境为 PG 15.18 / Redis 6.2.20 standalone（cluster 场景用本地 3M3R）；以上为本地诊断测量，不替代生产 4M2R 与 staging 容量结论。
+

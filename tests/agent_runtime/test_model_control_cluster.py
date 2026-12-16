@@ -95,8 +95,22 @@ async def test_cluster_reserve_renew_settle_uses_same_slot_explicit_keys(cluster
     store = ModelControlRedisStore(cluster_client)
     shas = await store.preload_scripts()
     assert set(shas) == set(SCRIPTS)
-    state = await store.rebuild_begin(tenant, recovery_id="cluster-init")
-    await store.rebuild_finish(tenant, gen=state.gen, recovery_id="cluster-init")
+    owner = "cluster-init-leader"
+    acquired = await store.leader_acquire(
+        tenant,
+        loop_name="model-control-recovery",
+        scope="tenant",
+        owner=owner,
+        ttl_ms=30_000,
+    )
+    assert acquired.acquired is True
+    state = await store.rebuild_begin(
+        tenant, recovery_id="cluster-init", owner=owner
+    )
+    await store.rebuild_finish(
+        tenant, gen=state.gen, recovery_id="cluster-init", owner=owner
+    )
+    assert await store.control_needs_recovery(tenant) is False
     attempt = uuid.uuid4()
     spec = _spec(attempt)
     grant = await store.reserve(tenant, spec)
