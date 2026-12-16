@@ -1,5 +1,11 @@
 """A failed optional enqueue rolls back its savepoint, never a completed Run."""
 
+import json
+import uuid
+from types import SimpleNamespace
+from typing import Any, cast
+
+import sqlalchemy as sa
 from muad_common import process_settings
 from muad_contracts import ResolvedAgent
 from muad_contracts.memory import MemoryResumeRef
@@ -13,7 +19,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..infrastructure.models.runtime import (
     CanonicalEvent,
     MemoryConsolidationJob,
-    MemoryScope,
     RunRecord,
 )
 from ..infrastructure.runtime_snapshot_store import (
@@ -70,31 +75,19 @@ async def _insert(session: AsyncSession, run: RunRecord, through_seq: int) -> bo
         )
     except RuntimeSnapshotUnavailable as exc:
         raise ValueError("source snapshot unavailable") from exc
+    if snapshot is None:
+        raise ValueError("source snapshot unavailable")
     policy = execution_defaults_of(snapshot["policy_json"]).memory_policy
     agent = ResolvedAgent.model_validate(snapshot["agent_json"])
     if not policy.consolidation_enabled or not memory_write_enabled(
         agent.runtime_config, default=policy.write_enabled
     ):
         return False
-    count = await session.scalar(
-        select(func.count())
-        .select_from(CanonicalEvent)
-        .where(
-            CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.conversation_id == run.conversation_id,
-            CanonicalEvent.seq <= through_seq,
-            CanonicalEvent.event_type == "USER_MESSAGE",
-            CanonicalEvent.is_deleted.is_(False),
-        )
+    user_messages, revision, reference = await _enqueue_inputs(
+        session, run, through_seq=through_seq
     )
-    if count is None or count < policy.consolidation_min_user_messages:
+    if user_messages < policy.consolidation_min_user_messages:
         return False
-    revision = await session.scalar(
-        select(MemoryScope.revision).where(
-            MemoryScope.tenant_id == run.tenant_id, MemoryScope.user_id == run.user_id
-        )
-    )
-    reference = await _reference(session, run, through_seq)
     result = await session.execute(
         insert(MemoryConsolidationJob)
         .values(
@@ -113,21 +106,108 @@ async def _insert(session: AsyncSession, run: RunRecord, through_seq: int) -> bo
     return result.scalar_one_or_none() is not None
 
 
-async def _reference(session: AsyncSession, run: RunRecord, through_seq: int) -> MemoryResumeRef | None:
-    events = list(
-        await session.scalars(
-            select(CanonicalEvent)
-            .where(
-                CanonicalEvent.tenant_id == run.tenant_id,
-                CanonicalEvent.run_id == run.id,
-                CanonicalEvent.event_type.in_(
-                    ("MEMORY_RESUME_RESOLVED", "MEMORY_RESUME_OPTIONS")
-                ),
-                CanonicalEvent.seq <= through_seq,
-                CanonicalEvent.is_deleted.is_(False),
-            )
-            .order_by(CanonicalEvent.seq.desc())
+_INPUTS_SQL = sa.text(
+    """
+    SELECT
+        (SELECT count(*)
+         FROM runtime.canonical_event
+         WHERE tenant_id = :tenant_id
+           AND conversation_id = :conversation_id
+           AND seq <= :through_seq
+           AND event_type = 'USER_MESSAGE'
+           AND is_deleted = false) AS user_messages,
+        COALESCE((SELECT revision
+                  FROM runtime.memory_scope
+                  WHERE tenant_id = :tenant_id AND user_id = :user_id), 0) AS scope_revision,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                        'id', e.id,
+                        'event_type', e.event_type,
+                        'payload_json', e.payload_json,
+                        'source_event_id', e.source_event_id,
+                        'submission_id', e.submission_id
+                    ) ORDER BY e.seq DESC)
+                  FROM runtime.canonical_event e
+                  WHERE e.tenant_id = :tenant_id
+                    AND e.run_id = :run_id
+                    AND e.event_type IN ('MEMORY_RESUME_RESOLVED', 'MEMORY_RESUME_OPTIONS')
+                    AND e.seq <= :through_seq
+                    AND e.is_deleted = false), '[]'::jsonb)::text AS resume_events
+    """
+)
+
+
+async def _enqueue_inputs(
+    session: AsyncSession, run: RunRecord, *, through_seq: int
+) -> tuple[int, int, MemoryResumeRef | None]:
+    """一次查询取齐用户消息计数、scope revision 与 resume 事件（只读所需列）。"""
+    row = (
+        await session.execute(
+            _INPUTS_SQL,
+            {
+                "tenant_id": run.tenant_id,
+                "conversation_id": run.conversation_id,
+                "user_id": run.user_id,
+                "run_id": run.id,
+                "through_seq": through_seq,
+            },
         )
+    ).mappings().one()
+    events = _resume_events_from_json(str(row["resume_events"] or "[]"))
+    reference = _decision(cast(Any, events), None).reference
+    return int(row["user_messages"] or 0), int(row["scope_revision"] or 0), reference
+
+
+def _resume_events_from_json(raw: str) -> list[Any]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        raise ValueError("resume events must be a JSON array")
+    events: list[Any] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise ValueError("resume event must be a JSON object")
+        source = item.get("source_event_id")
+        submission = item.get("submission_id")
+        events.append(
+            SimpleNamespace(
+                id=uuid.UUID(str(item["id"])),
+                event_type=str(item["event_type"]),
+                payload_json=item.get("payload_json") or {},
+                source_event_id=None if source is None else uuid.UUID(str(source)),
+                submission_id=None if submission is None else uuid.UUID(str(submission)),
+            )
+        )
+    return events
+
+
+async def _reference(session: AsyncSession, run: RunRecord, through_seq: int) -> MemoryResumeRef | None:
+    rows = await session.execute(
+        sa.select(
+            CanonicalEvent.id,
+            CanonicalEvent.event_type,
+            CanonicalEvent.payload_json,
+            CanonicalEvent.source_event_id,
+            CanonicalEvent.submission_id,
+        )
+        .where(
+            CanonicalEvent.tenant_id == run.tenant_id,
+            CanonicalEvent.run_id == run.id,
+            CanonicalEvent.event_type.in_(
+                ("MEMORY_RESUME_RESOLVED", "MEMORY_RESUME_OPTIONS")
+            ),
+            CanonicalEvent.seq <= through_seq,
+            CanonicalEvent.is_deleted.is_(False),
+        )
+        .order_by(CanonicalEvent.seq.desc())
     )
+    events = [
+        SimpleNamespace(
+            id=row.id,
+            event_type=row.event_type,
+            payload_json=row.payload_json,
+            source_event_id=row.source_event_id,
+            submission_id=row.submission_id,
+        )
+        for row in rows
+    ]
     # 完成 Run 的入队看整条 Run 的最终决定；submission 过滤只属于单次请求的 resume_decision。
-    return _decision(events, None).reference
+    return _decision(cast(Any, events), None).reference

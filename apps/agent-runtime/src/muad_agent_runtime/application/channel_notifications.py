@@ -144,39 +144,49 @@ async def write_run_notification(
         )
         if requires_question_push and not enqueued:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR, data={"reason": "human_question_not_enqueued"})
-    feed_id = await _lock_feed(session, run.tenant_id, run.user_id)
     existing = await _existing_receipt(session, run.tenant_id, delivery_key)
     if existing is not None:
         return existing
-    seq = await _next_seq(session, feed_id)
-    row = ChannelNotification(
-        tenant_id=run.tenant_id,
-        feed_id=feed_id,
-        conversation_id=run.conversation_id,
-        run_id=run.id,
-        user_id=run.user_id,
-        entry_id=entry_id,
-        kind=kind,
-        seq=seq,
-        delivery_key=delivery_key,
-        event_id=event_id,
-        task_id=task_id,
-        artifact_ids=list(artifact_ids),
-        delivery_state=state,
+    feed_id, seq = await _allocate_feed_seq(
+        session, tenant_id=run.tenant_id, user_id=run.user_id
     )
-    session.add(row)
-    await session.flush()
+    inserted = await session.execute(
+        pg_insert(ChannelNotification)
+        .values(
+            tenant_id=run.tenant_id,
+            feed_id=feed_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            user_id=run.user_id,
+            entry_id=entry_id,
+            kind=kind,
+            seq=seq,
+            delivery_key=delivery_key,
+            event_id=event_id,
+            task_id=task_id,
+            artifact_ids=list(artifact_ids),
+            delivery_state=state,
+        )
+        .on_conflict_do_nothing(index_elements=["tenant_id", "delivery_key"])
+        .returning(ChannelNotification.id, ChannelNotification.create_time)
+    )
+    row = inserted.one_or_none()
+    if row is None:
+        existing = await _existing_receipt(session, run.tenant_id, delivery_key)
+        if existing is not None:
+            return existing
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
     return RunNotificationReceipt(
         id=row.id,
         seq=seq,
         created=True,
-        entry_id=row.entry_id,
-        conversation_id=row.conversation_id,
-        run_id=row.run_id,
-        user_id=row.user_id,
-        kind=row.kind,
-        event_id=row.event_id,
-        task_id=row.task_id,
+        entry_id=entry_id,
+        conversation_id=run.conversation_id,
+        run_id=run.id,
+        user_id=run.user_id,
+        kind=kind,
+        event_id=event_id,
+        task_id=task_id,
         created_at=row.create_time or datetime.now(UTC),
     )
 
@@ -196,16 +206,16 @@ async def _enqueue_run_push(
     if event_id is None:
         logger.error("run_push_event_missing run_id=%s kind=%s", run.id, kind)
         return False
-    event = await session.scalar(
-        sa.select(CanonicalEvent).where(
+    payload_json = await session.scalar(
+        sa.select(CanonicalEvent.payload_json).where(
             CanonicalEvent.id == event_id,
             CanonicalEvent.tenant_id == run.tenant_id,
         )
     )
-    if event is None:
+    if payload_json is None:
         logger.error("run_push_event_not_found run_id=%s event_id=%s", run.id, event_id)
         return False
-    payload = event.payload_json or {}
+    payload = payload_json or {}
     interrupt_id: uuid.UUID | None = None
     if kind == KIND_RUN_WAITING_INPUT:
         try:
@@ -280,17 +290,18 @@ async def _terminal_attachments(
     session: AsyncSession, run: RunRecord
 ) -> tuple[AttachmentRef, ...]:
     """终态消息附件与 Web 历史同源：最新 ASSISTANT_MESSAGE 的 `attachments`。"""
-    event = await session.scalar(
-        sa.select(CanonicalEvent)
+    payload_json = await session.scalar(
+        sa.select(CanonicalEvent.payload_json)
         .where(
             CanonicalEvent.tenant_id == run.tenant_id,
             CanonicalEvent.run_id == run.id,
             CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+            CanonicalEvent.is_deleted.is_(False),
         )
         .order_by(CanonicalEvent.seq.desc())
         .limit(1)
     )
-    raw = (event.payload_json or {}).get("attachments") if event is not None else None
+    raw = (payload_json or {}).get("attachments")
     if not isinstance(raw, list):
         return ()
     attachments: list[AttachmentRef] = []
@@ -404,34 +415,23 @@ async def _existing_receipt(
     )
 
 
-async def _lock_feed(session: AsyncSession, tenant_id: str, user_id: uuid.UUID) -> uuid.UUID:
-    """注册（首次写入）并锁住该用户的 feed 行；锁序上它必须晚于 Conversation/Run 行锁。"""
-    await session.execute(
-        pg_insert(ChannelNotificationFeed)
-        .values(tenant_id=tenant_id, user_id=user_id)
-        .on_conflict_do_nothing(index_elements=["tenant_id", "user_id"])
-    )
-    feed_id = await session.scalar(
-        sa.select(ChannelNotificationFeed.id)
-        .where(
-            ChannelNotificationFeed.tenant_id == tenant_id,
-            ChannelNotificationFeed.user_id == user_id,
+async def _allocate_feed_seq(
+    session: AsyncSession, *, tenant_id: str, user_id: uuid.UUID
+) -> tuple[uuid.UUID, int]:
+    """单条 UPSERT 注册 feed 并分配下一个提交序号（无 SELECT FOR UPDATE 串行竞争）。"""
+    row = (
+        await session.execute(
+            pg_insert(ChannelNotificationFeed)
+            .values(tenant_id=tenant_id, user_id=user_id, last_seq=1)
+            .on_conflict_do_update(
+                index_elements=["tenant_id", "user_id"],
+                set_={
+                    "last_seq": sa.literal_column("runtime.channel_notification_feed.last_seq") + 1,
+                    "update_time": sa.func.now(),
+                },
+            )
+            .returning(ChannelNotificationFeed.id, ChannelNotificationFeed.last_seq)
         )
-        .with_for_update()
-    )
-    if feed_id is None:
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-    return feed_id
+    ).one()
+    return uuid.UUID(str(row.id)), int(row.last_seq)
 
-
-async def _next_seq(session: AsyncSession, feed_id: uuid.UUID) -> int:
-    """feed 行锁内分配下一个提交序号（不碰 canonical seq：通知不是会话事件）。"""
-    seq = await session.scalar(
-        sa.update(ChannelNotificationFeed)
-        .where(ChannelNotificationFeed.id == feed_id)
-        .values(last_seq=ChannelNotificationFeed.last_seq + 1, update_time=sa.func.now())
-        .returning(ChannelNotificationFeed.last_seq)
-    )
-    if seq is None:
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-    return int(seq)

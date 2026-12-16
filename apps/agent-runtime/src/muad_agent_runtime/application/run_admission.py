@@ -129,35 +129,35 @@ def queue_deadline(
     return min(deadline, run_deadline_at)
 
 
-async def release_admission_in(session: AsyncSession, *, run: RunRecord) -> bool:
-    """终态释放（与 Run 终态更新**同事务**）：`admission_released_at` CAS 恰一次 → USER→TENANT 递减。
+async def release_admission_in(
+    session: AsyncSession, *, run: RunRecord, terminal_released: bool = False
+) -> bool:
+    """终态释放（与 Run 终态更新**同事务**）：`admission_released_at` CAS 恰一次 → USER 计数递减。
 
     - CAS（`admission_released_at IS NULL`）保证每个 Run 只释放一次：并发取消/收尾/回收的
       落败者拿到 0 行即返回 False，绝不二次递减（幂等重放同理，不双扣也不欠账）；
-    - 锁序：调用方已持有 Conversation → Run 行锁，本函数只追加 USER → TENANT 计数行锁；
-      终态释放**不需要** policy 锁，也不从计数行倒锁会话（§3.2 固定锁序）；
-    - 计数行缺失按 0 建立后截断在 0（表级 CHECK `open_run_count >= 0`）：早于准入计数的历史
-      Run 不会把共享计数压成负数；截断说明投影与 Run 事实不一致，留告警（降级可见）。
+    - `terminal_released=True`：调用方已在终态条件 UPDATE 中原子写入 `admission_released_at`
+      （且原先为 NULL），这里只做同事务计数递减；
+    - 锁序：调用方已持有 Conversation → Run 行锁，本函数只追加 USER 计数行的锁；
+      计数行缺失/为 0 时截断在 0（表级 CHECK `open_run_count >= 0`）并留降级告警。
     """
-    store = RunAdmissionStore(session)
-    won = await session.scalar(
-        sa.update(RunRecord)
-        .where(
-            RunRecord.id == run.id,
-            RunRecord.tenant_id == run.tenant_id,
-            RunRecord.admission_released_at.is_(None),
+    if not terminal_released:
+        won = await session.scalar(
+            sa.update(RunRecord)
+            .where(
+                RunRecord.id == run.id,
+                RunRecord.tenant_id == run.tenant_id,
+                RunRecord.admission_released_at.is_(None),
+            )
+            .values(admission_released_at=sa.func.now(), update_time=sa.func.now())
+            .returning(RunRecord.id)
         )
-        .values(admission_released_at=sa.func.now(), update_time=sa.func.now())
-        .returning(RunRecord.id)
-    )
-    if won is None:
-        return False
-    # 只回收**用户级**计数：租户上限按 `run_record` 在飞数实时判定（见 `check_counts_in`），
-    # 不再有共享的 TENANT 计数行——它曾把每次准入/释放都串行化在同一行锁上。
-    held = await store.lock_counter(
+        if won is None:
+            return False
+    held, _ = await RunAdmissionStore(session).release_counter(
         tenant_id=run.tenant_id, scope_type=SCOPE_USER, scope_key=str(run.user_id)
     )
-    if held == 0:
+    if held is None or held == 0:
         record_counter(RUN_ADMISSION_FLOOR_METRIC)
         logger.warning(
             "admission_counter_floor tenant=%s scope=%s scope_key=%s run=%s",
@@ -166,9 +166,6 @@ async def release_admission_in(session: AsyncSession, *, run: RunRecord) -> bool
             run.user_id,
             run.id,
         )
-    await store.decrement_counter(
-        tenant_id=run.tenant_id, scope_type=SCOPE_USER, scope_key=str(run.user_id)
-    )
     return True
 
 

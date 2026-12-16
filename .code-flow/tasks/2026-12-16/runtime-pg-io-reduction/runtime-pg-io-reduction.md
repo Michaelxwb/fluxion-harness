@@ -902,7 +902,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - draft-workspace-1 PASS exit=0
 ## TASK-014: 终态/准入/通知/计数/记忆入队 SQL 合并与失败路径 append_many
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-011, TASK-012
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 索引/终态, #3.6 接口, #3.7 性能; PRD FEAT-03
 - **Scenarios**: S-01, S-02, E-02, B-06
@@ -941,10 +941,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 按设计合并 `_finalize_run` 重复 Run 锁/读取与准入释放更新，使用条件 UPDATE/CTE/UPSERT 保持原子与锁序；通知 feed/状态不存在 SELECT FOR UPDATE 串行竞争。
-- [ ] 将 `_run_output_attachments` 固定三查询合成一查询，`enqueue_completed` 移除整行快照/重复 count/scope queries，按需列读取；不改变通知/记忆触发语义。
-- [ ] `_finalize_failed`/失败收尾改用 `append_many` 一次写事件/一次 last_seq 更新；终态事务结果、幂等重放/并发锁序测试与 SQL 数下降回归。
-- [ ] 测试真实 PG：成功/失败/取消/等待/并发终态、通知/计数一致性、幂等重试、锁序与无重复/漏事件；对比优化前后 SQL 语句数但不以 SQL 数替代性能门禁。
+- [x] 按设计合并 `_finalize_run` 重复 Run 锁/读取与准入释放更新，使用条件 UPDATE/CTE/UPSERT 保持原子与锁序；通知 feed/状态不存在 SELECT FOR UPDATE 串行竞争。
+- [x] 将 `_run_output_attachments` 固定三查询合成一查询，`enqueue_completed` 移除整行快照/重复 count/scope queries，按需列读取；不改变通知/记忆触发语义。
+- [x] `_finalize_failed`/失败收尾改用 `append_many` 一次写事件/一次 last_seq 更新；终态事务结果、幂等重放/并发锁序测试与 SQL 数下降回归。
+- [x] 测试真实 PG：成功/失败/取消/等待/并发终态、通知/计数一致性、幂等重试、锁序与无重复/漏事件；对比优化前后 SQL 语句数但不以 SQL 数替代性能门禁。
 
 ### Spec Delta
 
@@ -955,11 +955,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T13:12:23.235Z] started tests=e6833ed11fa9
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T13:21:43.270Z PASS commands=1/1 executed=1 deduped=0 elapsed=8317ms tests=e6833ed11fa9 head=b304a1a3c8be dirty=1
+  - finalize-1 PASS exit=0
 ## TASK-015: Checkpoint/心跳/HOT 索引、时钟折叠与通知/投递 SQL 收尾
 
 - **Status**: done

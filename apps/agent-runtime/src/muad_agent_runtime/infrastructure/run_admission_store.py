@@ -171,6 +171,62 @@ class RunAdmissionStore:
             raise RuntimeError("admission counter row missing while incrementing")
         return int(count)
 
+    async def release_counter(
+        self, *, tenant_id: str, scope_type: str, scope_key: str
+    ) -> tuple[int | None, int | None]:
+        """单条 CTE 完成计数行注册/加锁/减一并截断在 0，返回 (原值, 新值)。
+
+        不存在的计数行由 seeded 插入 0（floor 语义）；已有行由 updated 原子 -1。
+        锁顺序仍是调用方持有的 Run 行之后才触碰计数行。
+        """
+        result = await self._session.execute(
+            sa.text(
+                """
+                WITH prev AS (
+                    SELECT open_run_count
+                    FROM runtime.run_admission_counter
+                    WHERE tenant_id = :tenant_id
+                      AND scope_type = :scope_type
+                      AND scope_key = :scope_key
+                ),
+                seeded AS (
+                    INSERT INTO runtime.run_admission_counter
+                        (id, tenant_id, scope_type, scope_key, open_run_count,
+                         is_deleted, create_time, update_time)
+                    SELECT gen_random_uuid(), :tenant_id, :scope_type, :scope_key, 0,
+                           false, now(), now()
+                    WHERE NOT EXISTS (SELECT 1 FROM prev)
+                    ON CONFLICT (tenant_id, scope_type, scope_key) DO NOTHING
+                    RETURNING id
+                ),
+                updated AS (
+                    UPDATE runtime.run_admission_counter
+                    SET open_run_count = GREATEST(open_run_count - 1, 0),
+                        update_time = now()
+                    WHERE tenant_id = :tenant_id
+                      AND scope_type = :scope_type
+                      AND scope_key = :scope_key
+                    RETURNING open_run_count
+                )
+                SELECT
+                    (SELECT open_run_count FROM prev) AS previous,
+                    (SELECT open_run_count FROM updated) AS current
+                """
+            ),
+            {
+                "tenant_id": tenant_id,
+                "scope_type": scope_type,
+                "scope_key": scope_key,
+            },
+        )
+        row = result.mappings().one()
+        previous = row["previous"]
+        current = row["current"]
+        return (
+            None if previous is None else int(previous),
+            None if current is None else int(current),
+        )
+
     async def decrement_counter(self, *, tenant_id: str, scope_type: str, scope_key: str) -> int:
         """把已锁定的计数行原地 -1，并在 0 处截断（绝不产生负计数）。
 

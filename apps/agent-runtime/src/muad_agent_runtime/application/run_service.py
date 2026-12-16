@@ -10,6 +10,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import sqlalchemy as sa
@@ -88,7 +89,6 @@ from ..infrastructure.models.runtime import (
     CanonicalEvent,
     ChannelUpload,
     Conversation,
-    MessageDelivery,
     RunInterrupt,
     RunRecord,
     RunSubmission,
@@ -1223,6 +1223,52 @@ class _CancelProbe:
         self._last_db_check = now
         return await self._check_db()
 
+
+_RUN_OUTPUT_ATTACHMENTS_SQL = sa.text(
+    """
+    WITH latest AS (
+        SELECT DISTINCT ON (a.logical_file_id)
+            a.id, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json,
+            a.logical_file_id
+        FROM runtime.artifact a
+        WHERE a.tenant_id = :tenant_id
+          AND a.run_id = :run_id
+          AND a.artifact_type = :artifact_type
+          AND a.is_deleted = false
+        ORDER BY a.logical_file_id, a.version DESC
+    )
+    SELECT l.id, l.storage_key, l.media_type, l.size, l.checksum, l.metadata_json
+    FROM latest l
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM runtime.canonical_event e
+        WHERE e.tenant_id = :tenant_id
+          AND e.run_id = :run_id
+          AND e.event_type = 'ARTIFACT_CREATED'
+          AND e.artifact_id = l.id
+          AND e.is_deleted = false
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM runtime.message_delivery d
+        CROSS JOIN LATERAL jsonb_array_elements(
+            CASE
+                WHEN jsonb_typeof(d.payload_json -> 'attachments') = 'array'
+                THEN d.payload_json -> 'attachments'
+                ELSE '[]'::jsonb
+            END
+        ) AS att(value)
+        WHERE d.tenant_id = :tenant_id
+          AND d.owner_type = 'RUN'
+          AND d.owner_id = :run_id
+          AND d.kind = 'ARTIFACT'
+          AND d.status IN ('PENDING','DELIVERING','UNKNOWN','DELIVERED','DEGRADED')
+          AND d.is_deleted = false
+          AND att.value ->> 'artifact_id' = l.id::text
+    )
+    ORDER BY l.logical_file_id
+    """
+)
 
 class RunService:
     def __init__(
@@ -4097,15 +4143,17 @@ class RunService:
         receipt: RunNotificationReceipt | None = None
         async with get_session_factory()() as session:
             marker = mark("session_open", marker)
-            row = await session.scalar(sa.select(RunRecord).where(RunRecord.id == run.id))
-            if row is None:
-                raise AppError(ErrorCode.COMMON_NOT_FOUND)
-            if row.status in TERMINAL_RUN_STATUSES:
-                return await self._terminal_event(session, row)
             from .async_tools.operations import cancel_operations
             from .tool_result_receipts import lock_run_source
 
-            row, _ = await lock_run_source(session, run.tenant_id, row)
+            try:
+                row, _ = await lock_run_source(session, run.tenant_id, run)
+            except AppError as exc:
+                if exc.code == ErrorCode.TOOL_RESULT_BINDING_MISMATCH:
+                    raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
+                raise
+            if row.status in TERMINAL_RUN_STATUSES:
+                return await self._terminal_event(session, row)
             ensure_execution(row, ExecutionIdentity.of(run), await database_now(session))
             marker = mark("lock", marker)
             cancelled = row.cancel_requested
@@ -4115,6 +4163,7 @@ class RunService:
             marker = mark("cancel", marker)
             target = RunStatus.CANCELLED if cancelled else RunStatus.COMPLETED
             task_family = await read_run_task_family(session, row)
+            release_needed = row.admission_released_at is None
             updated = await session.execute(
                 sa.update(RunRecord)
                 .where(RunRecord.id == run.id, RunRecord.status == RunStatus.RUNNING)
@@ -4126,6 +4175,9 @@ class RunService:
                     lease_owner=None,
                     lease_until=None,
                     queue_stage=None,
+                    admission_released_at=sa.func.coalesce(
+                        RunRecord.admission_released_at, sa.func.now()
+                    ),
                 )
                 .returning(RunRecord.id)
             )
@@ -4139,8 +4191,9 @@ class RunService:
                     raise AppError(ErrorCode.COMMON_NOT_FOUND)
                 return await self._terminal_event(session, fresh)
             marker = mark("run_cas", marker)
-            # 终态释放与终态更新同事务：CAS 落败（并发收尾/回收已释放）即不递减。
-            await release_admission_in(session, run=row)
+            # 终态更新已原子写入 admission_released_at；仅当此前未释放时同事务递减计数。
+            if release_needed:
+                await release_admission_in(session, run=row, terminal_released=True)
             marker = mark("release", marker)
             writer = EventWriter(session, allow_deleted_conversation=cancelled)
             # 业务事实行（ContextBuilder 读取）与对外 SSE 行分开，保证重放与历史互不混淆；
@@ -4372,6 +4425,7 @@ class RunService:
             suffix = render_finalization(facts, locale=locale, include_technical=False)
             delta = f"\n\n{suffix}" if partial else suffix
             final_text = partial + delta
+            release_needed = current.admission_released_at is None
             updated = await session.execute(
                 sa.update(RunRecord)
                 .where(RunRecord.id == run.id, RunRecord.status == RunStatus.RUNNING)
@@ -4384,6 +4438,9 @@ class RunService:
                     queue_stage=None,
                     end_time=sa.func.now(),
                     update_time=sa.func.now(),
+                    admission_released_at=sa.func.coalesce(
+                        RunRecord.admission_released_at, sa.func.now()
+                    ),
                 )
                 .returning(RunRecord.id)
             )
@@ -4393,8 +4450,9 @@ class RunService:
                 if row is None:
                     raise AppError(ErrorCode.COMMON_NOT_FOUND)
                 return await self._terminal_event(session, row)
-            # 终态释放与终态更新同事务：CAS 落败（并发收尾/回收已释放）即不递减。
-            await release_admission_in(session, run=current)
+            # 终态更新已原子写入 admission_released_at；仅当此前未释放时同事务递减计数。
+            if release_needed:
+                await release_admission_in(session, run=current, terminal_released=True)
             payload = {
                 "status": str(RunStatus.FAILED),
                 "error_code": code,
@@ -4403,39 +4461,42 @@ class RunService:
             }
             # 站内入口（WebChat）的历史只投影可见消息：结论先落一条 ASSISTANT_MESSAGE，
             # 页面刷新后看到的才是平台事实，而不是只有「任务执行失败」的提示。
-            await EventWriter(session).append(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                event_type="ASSISTANT_MESSAGE",
-                payload={
-                    "text": final_text,
-                    "attachments": await self._run_output_attachments(
-                        session, tenant_id=run.tenant_id, run_id=run.id,
-                    ),
-                },
-                submission_id=submission_id,
-            )
-            await EventWriter(session).append(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                event_type="ASSISTANT_DELTA",
-                stream_type="message.delta",
-                payload={"reply_generation": generation, "delta": delta},
-                submission_id=submission_id,
+            attachments = await self._run_output_attachments(
+                session, tenant_id=run.tenant_id, run_id=run.id,
             )
             terminal_event_id = uuid.uuid4()
-            seq = await EventWriter(session).append(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                event_type="RUN_FAILED",
-                payload=payload,
-                submission_id=submission_id,
-                stream_type=RUN_FAILED_EVENT,
-                event_id=terminal_event_id,
+            seqs = await EventWriter(session).append_many(
+                [
+                    EventAppend(
+                        tenant_id=run.tenant_id,
+                        conversation_id=run.conversation_id,
+                        run_id=run.id,
+                        event_type="ASSISTANT_MESSAGE",
+                        payload={"text": final_text, "attachments": attachments},
+                        submission_id=submission_id,
+                    ),
+                    EventAppend(
+                        tenant_id=run.tenant_id,
+                        conversation_id=run.conversation_id,
+                        run_id=run.id,
+                        event_type="ASSISTANT_DELTA",
+                        stream_type="message.delta",
+                        payload={"reply_generation": generation, "delta": delta},
+                        submission_id=submission_id,
+                    ),
+                    EventAppend(
+                        tenant_id=run.tenant_id,
+                        conversation_id=run.conversation_id,
+                        run_id=run.id,
+                        event_type="RUN_FAILED",
+                        payload=payload,
+                        submission_id=submission_id,
+                        stream_type=RUN_FAILED_EVENT,
+                        event_id=terminal_event_id,
+                    ),
+                ]
             )
+            seq = int(seqs[-1])
             await self._submissions.finalize_in(
                 session,
                 submission_id,
@@ -4581,56 +4642,32 @@ class RunService:
     async def _run_output_attachments(
         self, session: AsyncSession, *, tenant_id: str, run_id: uuid.UUID
     ) -> list[dict[str, Any]]:
-        """Run 终态消息的附件：每个逻辑文件只挂最新版本，且只挂成功 Run 的 OUTPUT。"""
+        """Run 终态消息的附件：单查询取每个逻辑文件最新版本，排除已显式交付的产物。"""
         rows = (
             await session.execute(
-                sa.select(Artifact)
-                .where(
-                    Artifact.tenant_id == tenant_id,
-                    Artifact.run_id == run_id,
-                    Artifact.artifact_type == OUTPUT_ARTIFACT_TYPE,
-                    Artifact.is_deleted.is_(False),
-                )
-                .order_by(Artifact.logical_file_id, Artifact.version.desc())
+                _RUN_OUTPUT_ATTACHMENTS_SQL,
+                {
+                    "tenant_id": tenant_id,
+                    "run_id": run_id,
+                    "artifact_type": OUTPUT_ARTIFACT_TYPE,
+                },
             )
-        ).scalars()
-        explicitly_delivered = set(
-            await session.scalars(
-                sa.select(CanonicalEvent.artifact_id).where(
-                    CanonicalEvent.tenant_id == tenant_id,
-                    CanonicalEvent.run_id == run_id,
-                    CanonicalEvent.event_type == "ARTIFACT_CREATED",
-                    CanonicalEvent.artifact_id.is_not(None),
-                    CanonicalEvent.is_deleted.is_(False),
-                )
-            )
-        )
-        # 显式交付已登记（含结果未知）：终态不能再带同一产物，否则 UNKNOWN 会被补发成第二条。
-        explicit_payloads = await session.scalars(
-            sa.select(MessageDelivery.payload_json).where(
-                MessageDelivery.tenant_id == tenant_id,
-                MessageDelivery.owner_type == "RUN",
-                MessageDelivery.owner_id == run_id,
-                MessageDelivery.kind == "ARTIFACT",
-                MessageDelivery.status.in_(
-                    ("PENDING", "DELIVERING", "UNKNOWN", "DELIVERED", "DEGRADED")
-                ),
-                MessageDelivery.is_deleted.is_(False),
-            )
-        )
-        for payload in explicit_payloads:
-            for attachment in (payload or {}).get("attachments") or []:
-                artifact_id = attachment.get("artifact_id")
-                if artifact_id is not None:
-                    explicitly_delivered.add(uuid.UUID(str(artifact_id)))
-        latest: dict[uuid.UUID, Artifact] = {}
+        ).mappings().all()
+        attachments: list[dict[str, Any]] = []
         for row in rows:
-            latest.setdefault(row.logical_file_id, row)
-        return [
-            attachment_ref(row).model_dump(mode="json")
-            for row in latest.values()
-            if row.id not in explicitly_delivered
-        ]
+            metadata = row["metadata_json"]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            artifact = SimpleNamespace(
+                id=uuid.UUID(str(row["id"])),
+                storage_key=row["storage_key"],
+                media_type=row["media_type"],
+                size=int(row["size"]),
+                checksum=row["checksum"],
+                metadata_json=metadata if isinstance(metadata, dict) else {},
+            )
+            attachments.append(attachment_ref(cast(Any, artifact)).model_dump(mode="json"))
+        return attachments
 
     def _replay_events(self, submission: RunSubmission) -> AsyncIterator[ExecutorEvent]:
         """重放已持久化事件并接续未结束流；不调用 LLM/Tool，不分配新序号。
