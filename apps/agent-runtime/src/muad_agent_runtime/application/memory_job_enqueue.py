@@ -29,6 +29,7 @@ from .memory_observability import after_commit, observe
 from .memory_resume_queries import _decision
 from .memory_tools import memory_write_enabled
 from .run_service import execution_defaults_of
+from .runtime_wakeup import arm_runtime_wakeup_on_commit
 
 logger = get_logger(__name__)
 
@@ -42,11 +43,13 @@ async def enqueue_completed(session: AsyncSession, run: RunRecord, *, through_se
             added = await _insert(session, run, through_seq)
             if added:
                 after_commit(session, "memory_consolidation_enqueue_total", labels={"outcome": "OK"})
-        return added
     except (SQLAlchemyError, ValueError, ValidationError) as exc:
         observe("memory_consolidation_enqueue_total", labels={"outcome": "ERROR"})
         logger.warning("memory_job_enqueue_failed", extra=identity | {"error_type": type(exc).__name__})
         return False
+    if added:
+        arm_runtime_wakeup_on_commit(session, "memory")
+    return added
 
 
 async def _insert(session: AsyncSession, run: RunRecord, through_seq: int) -> bool:

@@ -34,6 +34,7 @@ from ...infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, Runti
 from ..execution_status import project_execution_status
 from ..run_cancellation import finalize_cancelled_run
 from ..run_events import EventWriter
+from ..runtime_wakeup import arm_runtime_wakeup_on_commit
 from ..tool_result_receipts import OP_TERMINAL, lock_run_source
 
 CONSUMABLE_TYPES = ("TOOL_TASK_ACCEPTED", "BACKGROUND_RESULT", "TOOL_SUBMISSION_FAILED")
@@ -305,6 +306,7 @@ async def try_wait(
         pending = await _has_dependency(session, run)
         saved.ready = await has_ready(session, run, progress.consumed_event_seq)
         if saved.ready:
+            arm_runtime_wakeup_on_commit(session, "continuation")
             return WaitDecision.CONTINUE
         if not pending:
             return WaitDecision.FINISH

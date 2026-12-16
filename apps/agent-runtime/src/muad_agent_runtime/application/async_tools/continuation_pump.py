@@ -65,4 +65,4 @@ class ContinuationPump:
             if self._wakeup is None:
                 await asyncio.sleep(self._poll)
             else:
-                await self._wakeup.wait(self._poll)
+                await self._wakeup.wait(self._poll, topic="continuation")

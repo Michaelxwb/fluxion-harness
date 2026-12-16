@@ -28,6 +28,7 @@ from .async_tools.task_facts import (
     read_task_execution_snapshot,
 )
 from .run_events import EventWriter
+from .runtime_wakeup import arm_runtime_wakeup_on_commit
 
 INBOX_TASK_EVENT = "TASK_EVENT"
 INBOX_RUN_EVENT = "RUN_EVENT"
@@ -218,6 +219,10 @@ async def receive_result(session: AsyncSession, tenant: str, request: ToolResult
     if continuation is not None and not late:
         continuation.ready, continuation.update_time = True, now
     await session.flush()
+    if late:
+        arm_runtime_wakeup_on_commit(session, "late_results")
+    elif continuation is not None:
+        arm_runtime_wakeup_on_commit(session, "continuation")
     return ToolResultReceipt(event_id=request.event_id, persisted=True, duplicate=False)
 
 

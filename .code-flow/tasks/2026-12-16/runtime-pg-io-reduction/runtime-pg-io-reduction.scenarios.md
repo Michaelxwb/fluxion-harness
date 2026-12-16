@@ -320,9 +320,9 @@
 
 **预期**：统一顺序授权审计→PG 证据终态→Redis SETTLE→结果审计；不可逆释放前授权事实已持久；异常退出不永久丢授权/不重复释放；同 action_id 内容不一致全部拒绝；结果审计可幂等补写；权限/状态校验严格。
 
-## B-01 UNKNOWN 上限、三分类（两 PG 读取集合）自动重建、attempt 原期限与管理结算先审计
+## B-01 UNKNOWN 上限、三分类（两 PG 读取集合）自动重建、attempt 原期限、管理结算先审计与主动清理/保留量上限
 
-**目标**：验证 UNKNOWN/控制态丢失三分类（两 PG 读取集合）恢复（栅栏/初始租约/replay 期 SETTLED）、settled 保留期/attempt 原期限、API-30 先授权审计、显式 KEYS/routing 预算与 key/资源/证据边界；适配 volatile-lfu/无 AOF/无副本，无需人工 reset。
+**目标**：验证 UNKNOWN/控制态丢失三分类（两 PG 读取集合）恢复（栅栏/初始租约/replay 期 SETTLED）、settled 保留期/attempt 原期限、API-30 先授权审计、显式 KEYS/routing 预算与 key/资源/证据边界，以及主动清理吞吐/保留量硬上限/大量 tombstone 有界恢复/清理负载对在线调用的影响；适配 volatile-lfu/无 AOF/无副本，无需人工 reset。
 **负责人**：平台/故障验收人员。
 **前提**：可制造 UNKNOWN/控制态清空/run_id 变化/in-flight reserve 阻塞点；可配置 UNKNOWN 上限/最小 tombstone 保留期/结算宽限；可查 Redis key/内存/index/命令、PG evidence/管理审计/日志指标；测试 Redis 6.2.20；具备 Console 管理员身份+受信内部调用 API-30。
 
@@ -331,6 +331,8 @@
 3. API-30 管理结算：Console 管理员鉴权+租户正确+受信内部调用；统一顺序 **授权审计 COMMIT**（确定性 PK=uuid5(tenant+action_id)，绑定 tenant/actor/attempt/操作/证据摘要/override；授权失败不释放）→**Runtime PG evidence 条件终态更新 COMMIT**→**Redis SETTLE（按已提交 outcome/usage）**→结果审计（确定 PK 可幂等补写）；同 action_id 不同 attempt/actor/操作/证据内容必须拒绝；覆盖带完成证据、显式 `admin_override`+reason、未授权/跨租户/非 UNKNOWN/无证据拒绝；普通 API 仍拒 UNKNOWN+NOT_SENT；Redis/Console 异常退出重试同 action_id 不重复释放、不永久丢授权（E-12）。
 4. settled:index 与 attempt 原期限：SETTLED 持久无 TTL 保留至 max(settled_at+最小保留期, deadline+结算宽限)；`NOT_SENT` 不计窗口；窗口内同 attempt 幂等、清理后 renew/settle 显式 LEASE_LOST；同一 attempt 不得通过更晚 deadline 延长或超过原 deadline 再进入新预占；窗口外不得复用 attempt ID；旧 gen/空闲 cap/dispatch/workload/终态证据按 retention_until 清理（bounded SCAN/index，无 KEYS/扫描全表），活跃/tombstone/evidence open 不被 volatile-lfu 被动淘汰。
 5. 大并发短调用+长命令混合：Redis 内存/key/PG evidence 稳态符合 `SETTLED≈完成率×保留时间`、`evidence≈ACTIVE+UNKNOWN+保留期 SETTLED`；控制值无密钥/正文；OOM/READONLY/CLUSTERDOWN fail-closed；Lua 显式 KEYS 同 slot；内部 reserve/renew/settle 1 次主要 Lua、API renew/settle ≤2 Redis RTT、sweep/重建按批；记录 Redis CPU/memory/latencystats/完整脚本 P50/P95/P99 与 `INFO server`。
+6. 保留量硬上限与持续到期清理：按保留期构造 127/128/129、8192/8193 边界与混入受保护 ACTIVE/UNKNOWN 的到期记录，验证到期筛选使用 Redis 服务端时间、空载无到期项零 lease 读/零正常 PG 清理、可删除 evidence 不被受保护记录长期饿死；持续 50/s 与 122/s（500 槽位口径）到期流量下 backlog 收敛；快速失败风暴达到 `model_control_max_retained_attempts` 后新 reserve 返回可重试拒绝、已有 ACTIVE 仍可 renew/settle、清理释放后自动恢复；记录实测吞吐/积压/P95/P99/Redis CPU/PG WAL，校准 500k 候选上限与批次数（非仅按估算宣称安全）。
+7. 清理中断/恢复与在线影响：模拟 PG 删除失败、PG 提交成功但 Redis 清理失败、Redis 状态丢失后无 tombstone 的历史过期 evidence，验证 PG-first 顺序无永久残留、幂等重试与低频 PG 兜底清理；对接近 10 万/50 万条 SETTLED 记录执行真实恢复，记录峰值 RSS、恢复耗时、PG 配置锁持有时间及恢复期间恢复 leader 切换/失权（旧 leader 不得继续删除/种子、新 leader 可完成）；清理负载期间在线调用 P95/P99/Redis CPU/PG WAL 无不可接受退化；重跑包含主动清理/上限代码的真实候选 A/B 与性能门禁（不改历史基线）。
 
 **预期**：UNKNOWN 超限 fail-closed 不自动丢弃；三分类（两 PG 读取集合）恢复无漏算/不错误恢复续租长调用/不丢 replay 标记、无人工 reset；管理结算先授权审计不永久丢失/不重复；attempt 原期限/清理/显式 KEYS/routing 预算/内存证据边界可验证。
 

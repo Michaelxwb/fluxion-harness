@@ -20,8 +20,8 @@ from muad_agent_runtime.application.capacity_metrics import (
     publish_capacity_gauges,
     read_capacity_gauges,
 )
-from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.runtime_wakeup import (
+    arm_runtime_wakeup_on_commit,
     configure_runtime_wakeup,
     create_runtime_wakeup_hint,
 )
@@ -225,6 +225,8 @@ async def test_worker_maintenance_loop_is_leader_only_across_redis_replicas(
     calls: list[str] = []
 
     async def fake_reclaim(self: WorkerLoop) -> int:
+        # Hold the lease briefly so the second replica really attempts during the same tick.
+        await asyncio.sleep(0.2)
         calls.append(self._instance_id)
         return 0
 
@@ -351,34 +353,37 @@ async def test_hpa_gauges_are_published_per_pod_with_merged_single_query(
     del conversation_id
 
 
-async def test_runtime_wakeup_hint_broadcasts_via_redis_and_after_commit(
+async def test_runtime_wakeup_hint_broadcasts_by_topic_and_outer_commit(
     tenant: TenantContext,
 ) -> None:
-    """PG durable 提交后的轻量 hint：本进程广播 + Redis Pub/Sub，无载荷、不抛回写入路径。"""
+    """PG durable 外层提交后的轻量 hint：按 topic 本地唤醒 + Redis Pub/Sub，不串 topic。"""
     first = await create_runtime_wakeup_hint(os.environ["REDIS_URL"])
     second = await create_runtime_wakeup_hint(os.environ["REDIS_URL"])
     assert first.enabled and second.enabled
     configure_runtime_wakeup(first)
     try:
         await asyncio.sleep(0.25)
-        remote_waiter = asyncio.create_task(second.wait(5))
+        remote_waiter = asyncio.create_task(second.wait(5, topic="delivery"))
+        unrelated_remote = asyncio.create_task(second.wait(0.4, topic="memory"))
         await asyncio.sleep(0.05)
-        await first.notify()
+        await first.notify("delivery")
         await asyncio.wait_for(remote_waiter, timeout=3)
+        await asyncio.sleep(0.05)
+        assert not unrelated_remote.done()
+        await unrelated_remote
 
         conversation_id, run_id = await _seed_run(tenant)
-        local_waiter = asyncio.create_task(first.wait(5))
+        local_waiter = asyncio.create_task(first.wait(5, topic="continuation"))
+        unrelated_local = asyncio.create_task(first.wait(0.4, topic="memory"))
         await asyncio.sleep(0.05)
         async with get_session_factory()() as session:
-            await EventWriter(session).append(
-                tenant_id=tenant.tenant_id,
-                conversation_id=conversation_id,
-                run_id=run_id,
-                event_type="RUN_CREATED",
-                payload={"ok": True},
-            )
-            await session.commit()
+            async with session.begin():
+                arm_runtime_wakeup_on_commit(session, "continuation")
         await asyncio.wait_for(local_waiter, timeout=3)
+        await asyncio.sleep(0.05)
+        assert not unrelated_local.done()
+        await unrelated_local
+        del conversation_id, run_id
     finally:
         configure_runtime_wakeup(None)
         await first.aclose()

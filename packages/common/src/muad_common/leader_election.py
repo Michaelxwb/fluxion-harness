@@ -214,7 +214,7 @@ class LeaderLease:
             )
             return False
         if not acquired:
-            logger.info(
+            logger.debug(
                 "maintenance_leader_skipped",
                 extra={"loop": self.loop_name, "scope": self.scope},
             )

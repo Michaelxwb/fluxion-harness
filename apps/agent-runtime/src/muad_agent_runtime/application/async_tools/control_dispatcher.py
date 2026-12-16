@@ -105,7 +105,7 @@ class ControlDispatcher:
             if self._wakeup is None:
                 await asyncio.sleep(self._policy.poll_sec)
             else:
-                await self._wakeup.wait(self._policy.poll_sec)
+                await self._wakeup.wait(self._policy.poll_sec, topic="control")
 
     @staticmethod
     def _now_expr(now: datetime | None):

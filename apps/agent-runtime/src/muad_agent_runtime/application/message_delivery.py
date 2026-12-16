@@ -283,7 +283,8 @@ async def enqueue_message_delivery(
             agent_id=agent_id,
             platform_user_id=platform_user_id,
         )
-    notify_message_delivery_on_commit(session)
+    else:
+        notify_message_delivery_on_commit(session)
     return MessageDeliveryReceipt(
         id=row.id,
         created=inserted is not None,

@@ -6,7 +6,7 @@
 
 [PRD](runtime-pg-io-reduction.prd.md) · [后端设计](runtime-pg-io-reduction.backend.design.md) · [人工验收](runtime-pg-io-reduction.scenarios.md) · [基线](baseline/current-baseline.md)
 
-TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升级迁移基础，005–010 为消息控制与证据/恢复核心，011–017 为事务边界、读路径、事件、Draft、后台循环与收尾，018 为强制性能门禁与最终证据。设计与场景回溯：FEAT-01→002/003/005–010；FEAT-02→008/015/016；FEAT-03→004/011–015/017；FEAT-04→015/017；FEAT-05→001/003/004/018；DR-001–017 与 RISK-01–09 均落在对应 TASK 的 Description/Checklist/Scenarios/Tests 中。
+TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升级迁移基础，005–010 为消息控制与证据/恢复核心，011–017 为事务边界、读路径、事件、Draft、后台循环与收尾，018 为强制性能门禁与最终证据，019 为 500 执行槽位口径下的模型控制主动清理吞吐/保留量上限/恢复加固与证据路径收口（设计见后端设计 §3.5 v0.8/v0.9）。设计与场景回溯：FEAT-01→002/003/005–010；FEAT-02→008/015/016；FEAT-03→004/011–015/017；FEAT-04→015/017；FEAT-05→001/003/004/018；DR-001–017 与 RISK-01–09 均落在对应 TASK 的 Description/Checklist/Scenarios/Tests 中。
 
 ## TASK-001: 性能基线、探针与强制门禁采集
 
@@ -1035,7 +1035,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.3 后台循环分类, #3.2 决策, #3.7 性能/可靠性; PRD FEAT-02
 - **Scenarios**: S-07, E-04, B-03, B-06
 - **Spec-Refs**: arch/harness-arch, worker/harness-worker#RULE-worker-001, test/harness-test#RULE-test-001
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/main.py, apps/agent-runtime/src/muad_agent_runtime/application/leader_election.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_jobs.py, apps/agent-runtime/src/muad_agent_runtime/application/channel_retention.py, apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/worker/claimer.py, apps/agent-worker/src/muad_agent_worker/worker/supervision.py, apps/agent-worker/src/muad_agent_worker/delivery/service.py, apps/agent-worker/src/muad_agent_worker/application/task_message_outbox.py, tests/agent_runtime/test_background_loop_leadership.py, tests/agent_runtime/test_event_tail_batching.py, tests/agent_worker/test_worker_wakeup_loops.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/main.py, apps/agent-runtime/src/muad_agent_runtime/application/leader_election.py, apps/agent-runtime/src/muad_agent_runtime/application/runtime_wakeup.py, apps/agent-runtime/src/muad_agent_runtime/application/run_events.py, apps/agent-runtime/src/muad_agent_runtime/application/message_delivery_wake.py, apps/agent-runtime/src/muad_agent_runtime/application/message_delivery_pump.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_job_enqueue.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_pump.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/late_results.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/control_dispatcher.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/operations.py, apps/agent-runtime/src/muad_agent_runtime/application/tool_result_receipts.py, apps/agent-runtime/src/muad_agent_runtime/application/leader_election.py, packages/common/src/muad_common/leader_election.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_jobs.py, apps/agent-runtime/src/muad_agent_runtime/application/channel_retention.py, apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/worker/claimer.py, apps/agent-worker/src/muad_agent_worker/worker/supervision.py, apps/agent-worker/src/muad_agent_worker/delivery/service.py, apps/agent-worker/src/muad_agent_worker/application/task_message_outbox.py, tests/agent_runtime/test_background_loop_leadership.py, tests/agent_runtime/test_event_tail_batching.py, tests/agent_runtime/test_runtime_wakeup_topics.py, tests/agent_worker/test_worker_wakeup_loops.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -1056,6 +1056,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
       "-rs",
       "tests/agent_runtime/test_background_loop_leadership.py",
       "tests/agent_runtime/test_event_tail_batching.py",
+      "tests/agent_runtime/test_runtime_wakeup_topics.py",
       "tests/agent_worker/test_worker_wakeup_loops.py"
     ],
     "timeout": 300,
@@ -1068,12 +1069,23 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 收敛后台协调：纯维护/清理/回收循环（reaper、retention、memory expiry/confirmation、learning scheduler、schedule retention、workspace maintenance 等）使用 TASK-006 提供的 leader 原语 leader-only；工作领取/投递（Run continuation/late result/memory job/task worker claim/delivery/message_outbox/results）保持多 Pod 竞争，复用 PG commit 后的轻量 Pub/Sub/本地 wake hint + 有界慢兜底，不建持久 token 队列/通用 WakeupBus；HPA 指标（runtime_queue_depth、runtime_oldest_queue_age_seconds、task_queue_depth）保持每 Pod 发布并合并查询；**EventTailHub `_tail_stop` 共享/活跃 Run 集合批量终态检查与进程级取消集合批量查询归本任务唯一负责**；leader 失约每批停止破坏性清理。**不负责数据库时钟折叠（TASK-015）与查询投影/索引命中（TASK-017）**。
 
+**重开补充（2026-12-16，v0.10）**：1000×1 压测发现 wake hint 实现为单一全局 channel 且 `run_events.py` 每次 canonical event 提交都 arm，导致一次事件提交唤醒所有 Runtime Pod 的所有泵；`MemorySupervisor` 被反复唤醒做 DB claim/Redis leader lease 并在非 leader 时每轮 INFO 打 `maintenance_leader_skipped`（40 秒内每 Pod 450–520 条，runtime bg:unlabeled ~2.55 万 SQL，admission/first-delta 显著变慢）。改为封闭 topic 定向唤醒（continuation/late_results/control/delivery/memory），只在各自 durable 写入提交点 arm，去除 canonical event 通用 arm；本地按 topic waiter + Redis 单 Pub/Sub 连接携带 topic，提交后合并 pending topics；非 leader skip 日志降噪；保留有界慢轮询兜底，不建持久队列/通用 WakeupBus。
+
+**第二轮 Review 补充（2026-12-17）**：memory hint 只立即尝试领取 job；expiry/confirmation 纯维护按本地 monotonic 维护节拍执行且仅维护节拍内申请 leader，重复 memory hint 不得线性放大 leader 申请/过期扫描；LearningJobRunner 保持独立轮询不接入。WakeHint 只在最外层事务成功提交后发布：SAVEPOINT/嵌套 `after_commit` 不提前发布或清空 pending，回滚丢弃 topic，同事务同 topic 仅一次，Session 复用不继承，发布期间新到 topic 保留；真实写入点覆盖 `tool_result_receipts`（普通结果使 continuation 可领取→continuation，迟到结果入 inbox→late_results，等待时已有可消费结果→continuation）、`continuation_service` `saved.ready=True`、message_delivery、ToolControlOutbox 插入、memory job 新增入队；重复回执无状态变化/无关 canonical event/入队冲突未新增/事务回滚不唤醒。
+
 ### Checklist
 
 - [x] 实现 Runtime/Worker 共用 Redis leader elector（TASK-006 compare-owner Lua 原语）与纯维护循环 leader-only 包装；每批检查 leader token/有界批清理；leader 失约/Redis 不可用跳过并告警。
 - [x] 将工作领取/投递/追尾/取消改为 PG durable 提交后轻量 wake hint（现有 Redis Pub/Sub/进程内 event 模式）+ 有界慢轮询兜底；去除多副本 1s/2s/5s 重复全表扫描；保留 claim/lease/投递幂等与锁序；纠正 Worker 入口为 `apps/agent-worker/src/muad_agent_worker/delivery/service.py` 及实际 claimer/supervision 路径。
 - [x] 实现 EventTailHub `_tail_stop` 按共享追尾通道/活跃 Run 集合批量查终态（空闲订阅零查询），取消探测按进程活跃集合批量查询；SSE 空订阅不查 PG；HPA 三个指标每 Pod 发布（不因 leader-only 缺失）。
 - [x] 测试多实例真实 PG/Redis/HTTP：leader 唯一/失约切换/旧 leader 停止破坏性清理、工作领取多 Pod 不丢、wake 丢失慢兜底、SSE/取消批量与恢复、HPA 每 Pod series、空闲扫描/查询下降；加入架构规则 Delta；不覆盖 TASK-015/017 负责的时钟/查询投影内容。
+- [x] `RuntimeWakeupHint` 支持封闭 topic（`continuation`/`late_results`/`control`/`delivery`/`memory`）定向本地+Redis 唤醒；单 Pub/Sub 连接携带 topic（或同连接多 topic 订阅）；提交后合并 pending topics；仍不建持久 token 队列/通用 WakeupBus，慢轮询兜底保持。
+- [x] 只在对应 durable writer commit 点 arm topic：移除 `run_events.py` 每次 canonical event 的通用 arm；`delivery` 在 message_delivery 写入提交、`control` 在 ToolControlOutbox 插入提交、`memory` 在 memory job 入队提交、`continuation`/`late_results` 在结果/续跑可领取写入提交；SSE 追尾保持独立 EventTailHub hint。
+- [x] 非 leader `maintenance_leader_skipped` 不再每 tick INFO（改 DEBUG/状态切换）；保留 leader unavailable/lost 告警；验证 1000×1 同配置下 wake 唤醒量/后台 SQL/CPU 与 admission/first-delta 恢复。
+- [x] 新增真实 PG/Redis 测试：事件提交不跨 topic 唤醒其他泵、正确 topic 唤醒/跨进程发布、慢轮询丢 hint 兜底、非 leader 不刷 INFO；并复测 1000×1 容量 profile 记录前后指标。
+- [x] **TASK16-R01 维护节拍隔离**：MemorySupervisor 收到 memory hint 只尝试 claim job；expiry/confirmation 维护仅在本地 monotonic 维护间隔到达时 leader-only 执行；同维护周期连续大量 memory hint 下 job 及时领取，leader 申请/过期扫描次数不随 hint 数量线性增长；LearningJobRunner 不接入 wake hint。
+- [x] **TASK16-R02 提交语义**：仅在 Session 最外层事务成功提交后发布 topic；嵌套 SAVEPOINT `after_commit` 不得提前发布/清空 pending；回滚不发布且清空；同事务同 topic 只一次；Session 复用不继承；发布期间新 topic 不被覆盖；真实 SQLAlchemy 嵌套实验/集成测试覆盖上述不变量。
+- [x] **TASK16-R03 真实入口**：`tool_result_receipts` 普通结果/迟到结果/等待时已有可消费结果与 `continuation_service` `saved.ready=True` 显式发布对应 continuation/late_results topic；重复回执无状态变化、无关 canonical event、memory 入队冲突未新增、事务回滚均不唤醒；测试覆盖这些分支及真实 PG/Redis 提交。
 
 ### Spec Delta
 
@@ -1093,11 +1105,14 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 - [2026-12-16] created
 - [2026-12-16T13:26:32.082Z] started tests=c7a4a355a97b
+- [2026-12-16T15:58:38.684Z] reopen: v0.10 wake hint 全局广播风暴修复与设计补充
 
 ### Verification
 
 - 尚未执行
 - 2026-12-16T13:40:02.587Z PASS commands=1/1 executed=1 deduped=0 elapsed=12003ms tests=c7a4a355a97b head=0b6185093319 dirty=1
+  - loops-1 PASS exit=0
+- 2026-12-16T16:39:34.673Z PASS commands=1/1 executed=1 deduped=0 elapsed=14878ms tests=9a8233c767dc head=5d433cf57274 dirty=1 tests-changed
   - loops-1 PASS exit=0
 ## TASK-017: 读路径查询/索引改写、列裁剪与产物登记单事务
 
@@ -1239,3 +1254,108 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 - 2026-12-16T14:10:11.059Z PASS commands=2/2 executed=2 deduped=0 elapsed=7919ms tests=bdfaff578057 head=ca84e16260ae dirty=1
   - perf-gate-real-1 PASS exit=0
   - config-inventory-1 PASS exit=0
+
+## TASK-019: 模型控制主动清理吞吐、保留量硬上限、恢复加固与证据路径收口（500 槽位口径）
+
+- **Status**: draft
+- **Depends**: TASK-008, TASK-016, TASK-018
+- **Source**: runtime-pg-io-reduction.backend.design.md#3.5 主动清理、保留量上限与恢复加固（v0.8/v0.9）, #3.7 性能设计/可靠性设计; NFR-CAP-01, NFR-REL-01
+- **Scenarios**: B-01, B-02
+- **Spec-Refs**: model/harness-model, test/harness-test#RULE-test-001
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/model_control_sweep.py, apps/agent-runtime/src/muad_agent_runtime/application/model_control_recovery.py, apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_lua.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_store.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py, packages/contracts/src/muad_contracts/model_control.py, packages/common/src/muad_common/settings.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, scripts/verify_runtime_pg_io_perf_gate.py, .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/**, tests/agent_runtime/test_model_control_sweep.py, tests/agent_runtime/test_model_control_lua.py, tests/agent_runtime/test_model_control_recovery.py, tests/agent_runtime/test_model_control_cluster.py, tests/agent_runtime/test_model_capacity_reserve_settle.py, tests/agent_runtime/test_completion_evidence.py, tests/agent_runtime/test_model_control_cleanup_capacity.py, tests/test_configuration_inventory.py
+- **E2E**:
+- **Skip-Tests**:
+- **Skip-Reason**:
+
+### Tests
+
+```json
+[
+  {
+    "id": "cleanup-drain-1",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs",
+      "tests/agent_runtime/test_model_control_sweep.py",
+      "tests/agent_runtime/test_model_control_cleanup_capacity.py"
+    ],
+    "timeout": 600,
+    "parallel": true
+  },
+  {
+    "id": "model-control-lua-1",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs",
+      "tests/agent_runtime/test_model_control_lua.py",
+      "tests/agent_runtime/test_model_control_cluster.py"
+    ],
+    "timeout": 300,
+    "parallel": true
+  },
+  {
+    "id": "model-control-recovery-1",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs",
+      "tests/agent_runtime/test_model_control_recovery.py",
+      "tests/agent_runtime/test_model_capacity_reserve_settle.py",
+      "tests/agent_runtime/test_completion_evidence.py"
+    ],
+    "timeout": 600,
+    "parallel": true
+  },
+  {
+    "id": "config-inventory-1",
+    "argv": [
+      "uv", "run", "python", "-m", "pytest", "-q", "-rs",
+      "tests/test_configuration_inventory.py"
+    ],
+    "timeout": 300,
+    "parallel": true
+  },
+  {
+    "id": "perf-gate-real-1",
+    "argv": [
+      "uv", "run", "python",
+      "scripts/verify_runtime_pg_io_perf_gate.py",
+      "--manifest",
+      ".code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/perf-gate-manifest.json"
+    ],
+    "timeout": 600,
+    "parallel": false
+  }
+]
+```
+
+### Description
+
+按 500 执行槽位与最新生产只读探针（`build/REDIS-ENVIRONMENT.md`：6.2.20 Cluster 4M2R、每 master `maxmemory=2,791,000,000`、volatile-lfu、无 AOF）收敛 GPT Review 的 P0/P1/P2 与 CODE-R01/R02/R03，保持无被动 TTL、既有 SETTLED retention、ACTIVE/UNKNOWN/恢复幂等语义不变。当前每 30 秒每租户 sweep 只清一批 50 个 tombstone/evidence（~1.67/s），500 槽位样本约 50 calls/s、纯模型约 122 calls/s，追不上到达速率；本次仍复用现有 leader sweep，不新增定时器/调度器/新 PG 表/索引/兼容层。清理改为 **Redis 服务端时间按 score 筛到期 → PG 条件批量 DELETE ... RETURNING（PG-first）→ PG 提交后 Redis Lua 再次校验并删除 tombstone/reservation/index**；PG 失败保留 Redis tombstone 下轮重试，Redis 失败由下一轮重试、PG 删除幂等；低频 PG 独立兜底清理覆盖无 tombstone 的历史过期 evidence。确定性 reservation ID 构造收敛 contracts 共享给 reserve/恢复/清理；清理与 ACTIVE/UNKNOWN 轮转分离，避免重复全量 HGETALL/重复 PG 读；无到期项零 lease 读、零正常 PG 清理且 `evidence_queried` 准确。恢复流程按有界 SCAN 分批受围栏删除、按固定 recovery_time 分页有界读取/分批种子，全程持续 leader 续租/校验，失权立即停止；同步收口 CODE-R01（续租后同 attempt 重放只验稳定身份/原 deadline/epoch/有效状态，不比较 PG 初始 lease_until 与 Redis 实时 lease_until）、CODE-R02（过期 ACTIVE 不能 REUSE，需 lease_until 仍有效且 state=ACTIVE）、CODE-R03（reserve `INSERT ... ON CONFLICT DO NOTHING RETURNING`、finalize 条件 `UPDATE ... RETURNING`、无命中才读原行分类、时间折入 SQL，正常路径 6→2 SQL）。新增 `SharedSettings.model_control_max_retained_attempts` 候选默认 500,000，`RESERVE` 现有 Lua 原子检查三索引 ZCARD 总量，超限可重试 `MODEL_CAPACITY_UNAVAILABLE` reason `CONTROL_BACKLOG`，有效 ACTIVE REUSE 不受限、已有 ACTIVE 仍可 RENEW/SETTLE；500,000 仅候选，必须以 10 万/50 万真实数据、持续到期流量、快速失败风暴和恢复规模实测校准，且该上限只约束单租户 attempt 数。TASK-019 直接含最终真实候选复测/校验器、不改历史基线、不新增 TASK-020；现有性能成果保留，最终用包含本任务的代码重新生成候选与清理专项结果。
+
+**第二轮 Review 补充（2026-12-17）**：清理 PG 条件 DELETE 未命中（0 行）不得一律幂等继续：正常返回行直接清理；仅对未命中身份做一次批量 SELECT 分类，记录不存在允许继续，仍 ACTIVE/UNKNOWN 或 retention_until 未到期/查询异常不允许清理 Redis（禁止逐 attempt 查询）。恢复改为「AUTO_RECOVERING → 配置行栅栏短事务等待在途 reserve 后释放 → 另开 READ COMMITTED 读取事务执行单条 UNION ALL + 服务端游标按同一语句快照分批读取 → 逐批构造/写种子」；禁止固定 recovery_time + 多次独立 READ COMMITTED keyset SQL（会混入状态变化造成索引/容量重复或漏算），游标事务持单条 PG 连接并计量占用/时长；快照后到达的结算由既有 SWEEP/对账幂等收敛。所有破坏性恢复 Lua（BEGIN/clear/SEED/容量写入/FINISH）在脚本内原子校验实际 leader owner/gen/recovery_id；恢复容量按资源聚合后绝对值 HSET 幂等（第三轮 Review R04，替代早期“SEED 不确定放弃本轮”的描述），attempt 种子同值幂等；FINISH 确认本轮全部种子与最终容量完成才 READY。最终性能门禁绑定本轮生产源码版本/摘要与完整场景（含 1000×1 wake/后台 SQL/CPU/admission/first-delta），缺场景或复用旧候选即失败，正常性能与故障恢复分别判定；128/64/500,000 数值在实测前保持候选不调整。
+
+**第三轮 Review 补充（2026-12-17）**：恢复容量按资源聚合后用绝对值 HSET 写入（移除 REBUILD_SEED 的 HINCRBY 增量，attempt 种子同值幂等），使 redis-py 内部 retry/重复执行不重复累加；不改全局 Redis retry 配置、不增批次去重表、保留 Lua 内实际 leader/gen/recovery_id 原子围栏与 FINISH 完整性。恢复读取事务（只有单条 UNION ALL + 服务端游标，不 UPDATE/不中途 commit）与过期 ACTIVE 的 PG-first 条件更新短事务分离：只有存在过期 ACTIVE 才开第二连接/短事务，条件 UPDATE RETURNING 提交后才写 Redis UNKNOWN；未命中时同短事务一次批量 SELECT 核实最新状态（SETTLED 不覆盖/按终态处理，缺失不种子）。增加低成本确定性不变量测试（new evidence 1 INSERT、finalize 1 UPDATE、renew 0 PG、硬上限 0 额外 Redis RTT、未到期 tombstone 0 正常 PG 清理、无业务变化 0 wake hint、同维护节拍扫描有界）。
+
+### Checklist
+
+- [ ] **P1-02/P1-03 到期筛选与 IO**：`settled:index` 使用 Redis 服务端 TIME 按 score 筛到期（Lua/ZRANGEBYSCORE），移除 `ZRANGE 0 limit-1` 前缀取法；无到期项不读 lease、不触发正常 PG 清理、不查 evidence 且 `evidence_queried` 准确；确定性 reservation ID 构造收敛 contracts 并在恢复种子验证；清理按需读最小字段/不重复完整 HGETALL，PG 条件批量 `DELETE ... RETURNING`，Redis Lua 最终校验并删 lease/reservation/ZREM；ACTIVE/UNKNOWN 轮转与清理批次分离。
+- [ ] **P1-01 PG-first 清理顺序与低频兜底**：过期 SETTLED 身份先在 PG 条件 `DELETE ... RETURNING` 批删并提交，正常返回行直接清理；未命中身份用一次批量 SELECT 分类——记录不存在允许继续，仍 ACTIVE/UNKNOWN 或 retention 未到期/查询异常不允许清理 Redis；仅 PG 确认后 Redis Lua 校验清理，PG 异常保留 tombstone 下轮重试，Redis 失败重试幂等；现有维护循环加入节流低频 PG 独立兜底清理（无 tombstone 历史过期 evidence，不每 tick 查询、不新增后台任务/表）。
+- [ ] **P0-01 恢复一致快照与规模**：配置行栅栏短事务只等待在途 reserve 后释放；恢复随后另开 READ COMMITTED 读取事务执行单条 UNION ALL（A open + B SETTLED retention>recovery_time）并以服务端游标按同一语句快照分批读取，禁止固定 recovery_time 多次独立 keyset SQL；逐批构造种子写入，不同时保留全量 rows+seeds，游标事务持单条 PG 连接并量化占用/时长；覆盖第一批 ACTIVE 后真实结算、UNKNOWN 恢复中变 SETTLED、同 attempt 不漏算/不重复计容量、最终三索引互斥与容量一致。
+- [ ] **P0-01 恢复原子围栏与幂等（TASK19-R04）**：`clear_control_state_for_rebuild` 有界 SCAN 分批删除且每批显式 KEYS 围栏 Lua 校验实际 recovery_id/gen/leader；`REBUILD_BEGIN`/清理/种子/容量写入/`REBUILD_FINISH` 均在各自 Lua 内原子校验实际 leader owner/recovery_id/gen（Python 续租不可替代）；**恢复容量按资源聚合后使用绝对值 HSET 写入，移除 `HINCRBY` 增量**（attempt 种子 DEL/HSET/SET/ZADD/SADD 同值幂等）；不改全局 Redis retry 配置、不建批次去重表；同一 SEED 批次客户端内部重复执行两次/响应丢失重试后容量、窗口计数与索引与执行一次完全一致；FINISH 确认本轮全部种子与最终容量写入完成才 READY；测试覆盖 leader 校验后调用前失权旧 Lua 不写入、旧 leader 失权停止删除/种子；真实恢复测量 10k/100k/500k 峰值 RSS/耗时/配置锁时长/游标连接占用/leader 切换。
+- [ ] **TASK19-R05 UNKNOWN 更新事务归属**：恢复读取事务只执行单条 UNION ALL + 服务端游标，不 UPDATE/不中途 commit；若批内有初始 lease_until 过期的 ACTIVE，另开条件更新短事务（仅该异常分支使用第二条连接，记录连接池需求）条件 `UPDATE ... WHERE state='ACTIVE' RETURNING` 标 UNKNOWN 并提交后才构造/写 Redis UNKNOWN（PG-first）；条件更新未命中时同短事务一次批量核实最新状态，SETTLED 不再按 UNKNOWN 种子、缺失不种子，禁止陈旧快照覆盖已提交终态；无过期 ACTIVE 批次零额外事务/查询；游标耗尽后结束读取事务。
+- [ ] **P1-04/P1-05 上限校准与吞吐验证**：`model_control_max_retained_attempts` 候选默认 500,000 经 1 万/10 万/50 万 SETTLED、混合 ACTIVE/UNKNOWN/SETTLED、热点 master、真实字段/deadline、满载 reserve/settle/恢复实测校准；127/128/129、8192/8193 边界、受保护 ACTIVE/UNKNOWN 混入到期候选不饿死可删 evidence、持续 50/s 与 122/s 到期流量 backlog 收敛、快速失败风暴达上限拒绝且有效 ACTIVE 可 settle/renew、释放后恢复，在线 P95/P99/Redis CPU/PG WAL 无不可接受退化；按结果校准批次数/节拍/上限，优先不加新配置/调度器。
+- [ ] **CODE-R01/R02 模型控制重放语义**：PG evidence 初始 `issued_at`/`lease_until` 冻结不覆写；同 attempt RESERVE 重放只校验稳定身份/原 deadline/epoch/有效状态，不比较 Redis 实时 lease_until 与 PG 初始值；RESERVE ACTIVE REUSE 同时校验 deadline、lease_until>now、state=ACTIVE，过期 ACTIVE 返回 `MODEL_CALL_LEASE_LOST` 交 SWEEP；真实回归覆盖 reserve→renew→reserve 返回同一 reservation 且容量不重复、过期 ACTIVE 重放拒绝。
+- [ ] **CODE-R03 Evidence 正常路径 SQL**：reserve `INSERT ... ON CONFLICT DO NOTHING RETURNING`、冲突才读原记录校验；finalize 条件 `UPDATE ... RETURNING`、无命中才读原行分类幂等/缺失/身份错误/非法状态；数据库时间折入 SQL 保持 PG 服务端时钟与 PG-first 校验/矛盾拒绝语义；SQL 捕获测试证明正常路径 6→2 条并实测 195 调用 SQL 收益。
+- [ ] **P1-06/P2-02 最终门禁与文档统一**：修正设计/任务拓扑为最新探针 4M2R（不改历史基线）；扩展现有 B-01；强化性能门禁校验器：候选产物必须绑定本轮实际生产源码版本/源码摘要（禁止复用 TASK-018 旧候选或单 Run 通过即整体通过），缺失必测场景即失败，正常性能与故障恢复分别判定；必测清单覆盖单 Run 195/193、**1000×1（wake 放大/后台 SQL/CPU/admission/first-delta）**、50×50、400/600/800、长 Draft、50/s+122/s 持续到期吞吐、10 万/50 万保留记录内存/恢复/leader 切换、Redis Cluster 切主/不可用；用包含 TASK-016/TASK-019 的代码重新生成候选并运行校验，成功率/吞吐/关键延迟无重复退化；同步 `docs/configuration-inventory.*` 与声明测试（含 `tests/agent_runtime/test_model_control_cleanup_capacity.py`）；128/64/500,000 实测前不改数值。
+- [ ] **低成本确定性不变量测试**：reserve 正常新增 evidence 恰 1 条 INSERT；finalize 正常完成恰 1 条 UPDATE；renew 零 PG 查询；硬上限检查零新增 Redis RTT；未到期 tombstone 零正常 PG 清理查询；无业务变化零 wake hint；同一维护节拍内扫描次数有界；防止后续需求重新引入 IO/唤醒放大。
+
+### Spec Delta
+
+```json
+[]
+```
+
+### Log
+
+- [2026-12-16] created
+
+### Verification
+
+- 尚未执行

@@ -355,7 +355,7 @@ class MessageDeliveryPump:
                 self._wake.clear()
             return
         local = asyncio.create_task(self._wake.wait())
-        remote = asyncio.create_task(self._wakeup.wait(self._policy.poll_sec))
+        remote = asyncio.create_task(self._wakeup.wait(self._policy.poll_sec, topic="delivery"))
         try:
             await asyncio.wait({local, remote}, return_when=asyncio.FIRST_COMPLETED)
         finally:

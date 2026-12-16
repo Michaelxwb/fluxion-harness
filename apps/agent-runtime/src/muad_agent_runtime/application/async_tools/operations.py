@@ -47,6 +47,7 @@ from ...infrastructure.runtime_snapshot_store import (
     snapshot_from_columns,
 )
 from ..run_events import EventWriter
+from ..runtime_wakeup import arm_runtime_wakeup_on_commit
 from ..skill_invocation_guard import SkillContractError, guard_skill_invocation
 from ..task_client import TaskSubmissionContext, build_task_snapshot
 from ..tool_result_receipts import OP_TERMINAL, lock_run_source
@@ -262,6 +263,7 @@ async def _insert_operation(
         )
     )
     await session.flush()
+    arm_runtime_wakeup_on_commit(session, "control")
     return operation
 
 
@@ -294,7 +296,7 @@ async def cancel_operations(session: AsyncSession, run: RunRecord) -> None:
 async def add_cancel_command(session: AsyncSession, operation: ToolOperation, now: datetime) -> None:
     from sqlalchemy.dialects.postgresql import insert
 
-    await session.execute(
+    inserted = await session.scalar(
         insert(ToolControlOutbox)
         .values(
             tenant_id=operation.tenant_id,
@@ -306,7 +308,10 @@ async def add_cancel_command(session: AsyncSession, operation: ToolOperation, no
             index_elements=[ToolControlOutbox.operation_id, ToolControlOutbox.command],
             index_where=ToolControlOutbox.is_deleted == false(),
         )
+        .returning(ToolControlOutbox.id)
     )
+    if inserted is not None:
+        arm_runtime_wakeup_on_commit(session, "control")
 
 
 def _submission_error(row: ToolOperation, locale: str) -> AppError:
