@@ -649,7 +649,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - console-drain-1 PASS exit=0
 ## TASK-010: API-30 UNKNOWN 管理结算、授权审计顺序与 action_id 绑定
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-006, TASK-007
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.6 API-30, #3.7 失败矩阵/并发; PRD FEAT-01
 - **Scenarios**: E-12, B-01, B-06
@@ -688,10 +688,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现 Console 管理员入口鉴权/租户/参数校验与授权审计先提交（确定 PK、字段绑定）；同 action_id 重复但 tenant/actor/attempt/操作/证据摘要/override 任一变化拒绝。
-- [ ] 实现 Runtime 受信管理结算：仅 UNKNOWN、证据或显式 admin_override+reason、PG 条件更新校验身份/状态/授权事实后提交，再 Redis SETTLE 使用已提交 outcome/usage；幂等/单调/失败显式。
-- [ ] 实现结果审计确定 PK 可补写；Console 在授权后各点崩溃/Redis 失败/审计失败可同 action_id 重试且不重复释放/不丢授权；普通 API 拒 UNKNOWN+NOT_SENT。
-- [ ] 测试真实 PG/Redis+Console：授权前/后/结算/结果审计故障注入、内容绑定拒绝、权限/跨租户/非 UNKNOWN、不泄露密钥/正文。
+- [x] 实现 Console 管理员入口鉴权/租户/参数校验与授权审计先提交（确定 PK、字段绑定）；同 action_id 重复但 tenant/actor/attempt/操作/证据摘要/override 任一变化拒绝。
+- [x] 实现 Runtime 受信管理结算：仅 UNKNOWN、证据或显式 admin_override+reason、PG 条件更新校验身份/状态/授权事实后提交，再 Redis SETTLE 使用已提交 outcome/usage；幂等/单调/失败显式。
+- [x] 实现结果审计确定 PK 可补写；Console 在授权后各点崩溃/Redis 失败/审计失败可同 action_id 重试且不重复释放/不丢授权；普通 API 拒 UNKNOWN+NOT_SENT。
+- [x] 测试真实 PG/Redis+Console：授权前/后/结算/结果审计故障注入、内容绑定拒绝、权限/跨租户/非 UNKNOWN、不泄露密钥/正文。
 
 ### Spec Delta
 
@@ -702,11 +702,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T12:47:50.498Z] started tests=b9cf2589ee6e
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T12:58:05.962Z PASS commands=1/1 executed=1 deduped=0 elapsed=10744ms tests=b9cf2589ee6e head=01e81b2c1a3a dirty=1
+  - admin-settle-1 PASS exit=0
 ## TASK-011: AuditBatcher 事务归属、RuntimeAuditWriter 接入与补偿链移除
 
 - **Status**: done

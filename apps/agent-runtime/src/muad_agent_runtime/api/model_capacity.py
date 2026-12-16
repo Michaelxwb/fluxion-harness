@@ -23,7 +23,11 @@ from muad_contracts import (
     TaskCapacityReservationRequest,
     TaskLeaseRenewal,
 )
-from muad_contracts.model_control import ReservationRouting
+from muad_contracts.model_control import (
+    ModelControlAdminSettlementRequest,
+    ModelControlAdminSettlementResult,
+    ReservationRouting,
+)
 from muad_contracts.model_pool import (
     ModelCallSettlement,
     ModelCapacityReservationRequest,
@@ -41,6 +45,7 @@ from ..application.model_capacity_service import (
     CapacityReservation,
     ModelCapacityService,
 )
+from ..application.model_control_admin import ModelControlAdminService
 from ..infrastructure.db import SessionFactoryProvider, get_session_factory
 from .deps import TenantDep
 
@@ -363,3 +368,28 @@ async def settle_task(
         tenant_id=tenant, actor_user_id=actor, reservation_id=reservation_id, body=body
     )
     return ok(request.app.state.message_catalog, release)
+
+def get_model_control_admin_service() -> ModelControlAdminService:
+    factory = get_session_factory
+    return ModelControlAdminService(factory)
+
+
+ModelControlAdminServiceDep = Annotated[
+    ModelControlAdminService, Depends(get_model_control_admin_service)
+]
+
+
+@router.post("/admin/unknown/{call_attempt_id}/settle")
+async def settle_unknown_admin(
+    call_attempt_id: uuid.UUID,
+    body: ModelControlAdminSettlementRequest,
+    request: Request,
+    tenant: TenantDep,
+    service: ModelControlAdminServiceDep,
+) -> ApiResponse[ModelControlAdminSettlementResult]:
+    """API-30：Console 授权审计先提交，Runtime 校验授权事实后 PG 终态→Redis SETTLE。"""
+    result = await service.settle_unknown(
+        tenant_id=tenant, call_attempt_id=call_attempt_id, request=body
+    )
+    return ok(request.app.state.message_catalog, result)
+

@@ -6,15 +6,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
-from pydantic import ConfigDict, Field, StrictInt, StrictStr, model_validator
+from pydantic import (
+    AwareDatetime,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
+from .canonical import canonical_json
+from .model_pool import ModelTokenUsage, RemoteCompletionProof
 from .tasks import ContractModel
 
 MODEL_CONTROL_SCHEMA = "v1"
@@ -32,6 +44,10 @@ OWNER_TYPE_VALUES = frozenset({"RUN", "MEMORY_JOB", "PROBE", "TASK"})
 WAKEUP_CHANNEL_TASK = "muad:task:wakeup"
 WAKEUP_CHANNEL_RUNTIME_EVENTS = "muad:runtime:events"
 WAKE_CHANNELS = (WAKEUP_CHANNEL_TASK, WAKEUP_CHANNEL_RUNTIME_EVENTS)
+ADMIN_SETTLE_OPERATION: Literal["SETTLE_UNKNOWN"] = "SETTLE_UNKNOWN"
+ADMIN_SETTLE_AUTHORIZE_ACTION = "MODEL_CALL_ADMIN_SETTLE_AUTHORIZE"
+ADMIN_SETTLE_RESULT_ACTION = "MODEL_CALL_ADMIN_SETTLE_RESULT"
+ADMIN_SETTLE_RESOURCE_TYPE = "MODEL_CALL"
 
 TenantId = Annotated[StrictStr, Field(pattern=TENANT_PATTERN)]
 PolicyHash = Annotated[StrictStr, Field(pattern=REQUIRED_POLICY_HASH_PATTERN)]
@@ -498,7 +514,195 @@ def decode_lua_int(raw: str) -> int:
     return value
 
 
+
+AdminSettlementOutcome = Literal["SUCCEEDED", "FAILED", "NOT_SENT", "ADMIN_SETTLED"]
+AdminActionId = Annotated[
+    StrictStr, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+]
+AdminOverrideReason = Annotated[StrictStr, Field(min_length=1, max_length=512)]
+
+
+class ModelControlAdminSettlement(ModelControlContract):
+    """Console 管理员对 UNKNOWN 尝试发起的管理结算输入（授权审计绑定同一份内容）。"""
+
+    action_id: AdminActionId
+    operation: Literal["SETTLE_UNKNOWN"] = "SETTLE_UNKNOWN"
+    outcome: AdminSettlementOutcome
+    usage: ModelTokenUsage | None = None
+    remote_completion: RemoteCompletionProof | None = None
+    admin_override: StrictBool = False
+    override_reason: AdminOverrideReason | None = None
+
+    @field_validator("override_reason")
+    @classmethod
+    def _strip_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("override_reason must not be blank")
+        return stripped
+
+    @model_validator(mode="after")
+    def _settlement_authority(self) -> Self:
+        if self.admin_override:
+            if self.override_reason is None:
+                raise ValueError("admin_override requires override_reason")
+        elif self.override_reason is not None:
+            raise ValueError("override_reason requires admin_override")
+        if self.outcome == "NOT_SENT":
+            if self.usage is not None or self.remote_completion is not None:
+                raise ValueError("NOT_SENT must not carry usage/remote_completion")
+            if not self.admin_override:
+                raise ValueError("NOT_SENT requires explicit admin_override with reason")
+        elif self.outcome == "ADMIN_SETTLED":
+            if self.remote_completion is not None:
+                raise ValueError("ADMIN_SETTLED must not carry remote_completion")
+            if not self.admin_override:
+                raise ValueError("ADMIN_SETTLED requires explicit admin_override with reason")
+        elif self.remote_completion is None and not self.admin_override:
+            raise ValueError("completion evidence or explicit admin_override with reason required")
+        return self
+
+
+class ModelControlAdminSettlementRequest(ModelControlAdminSettlement):
+    """Runtime 受信 API-30 请求：绑定管理员 actor、操作类型与证据摘要。"""
+
+    actor_user_id: UUID
+    evidence_digest: PolicyHash
+
+
+class ModelControlAdminSettlementResult(ModelControlContract):
+    """API-30 管理结算结果：只包含已提交终态事实，不含密钥/正文。"""
+
+    action_id: AdminActionId
+    call_attempt_id: UUID
+    state: Literal["SETTLED"] = "SETTLED"
+    outcome: AdminSettlementOutcome
+    usage: ModelTokenUsage | None = None
+    settled_at: AwareDatetime
+    retention_until: AwareDatetime
+    released: StrictBool
+    idempotent: StrictBool
+
+
+def _require_admin_action_id(action_id: str) -> str:
+    if not isinstance(action_id, str) or not re.fullmatch(
+        r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", action_id
+    ):
+        raise ValueError("invalid admin action_id")
+    return action_id
+
+
+def _require_admin_tenant(tenant_id: str) -> str:
+    return _validate_tenant(tenant_id)
+
+
+def admin_settle_evidence_digest(
+    *,
+    call_attempt_id: UUID,
+    outcome: AdminSettlementOutcome,
+    usage: ModelTokenUsage | None,
+    remote_completion: RemoteCompletionProof | None,
+    admin_override: bool,
+    override_reason: str | None,
+) -> str:
+    """结算证据/覆盖内容的规范化摘要；授权审计与 Runtime 重算同源。"""
+    payload = {
+        "call_attempt_id": str(call_attempt_id),
+        "outcome": outcome,
+        "usage": None if usage is None else usage.model_dump(mode="json"),
+        "remote_completion": (
+            None
+            if remote_completion is None
+            else remote_completion.model_dump(mode="json")
+        ),
+        "admin_override": bool(admin_override),
+        "override_reason": override_reason,
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def admin_settle_authorization_audit_id(tenant_id: str, action_id: str) -> UUID:
+    """授权审计确定性主键：uuid5(tenant_id + action_id)。"""
+    tenant = _require_admin_tenant(tenant_id)
+    action = _require_admin_action_id(action_id)
+    return uuid5(
+        NAMESPACE_URL, f"muad:model-call-admin-settle:authorize:{tenant}:{action}"
+    )
+
+
+def admin_settle_result_audit_id(tenant_id: str, action_id: str) -> UUID:
+    """结果审计确定性主键：uuid5(tenant_id + action_id + result)。"""
+    tenant = _require_admin_tenant(tenant_id)
+    action = _require_admin_action_id(action_id)
+    return uuid5(NAMESPACE_URL, f"muad:model-call-admin-settle:result:{tenant}:{action}")
+
+
+def _audit_usage_payload(usage: ModelTokenUsage | None) -> dict[str, int] | None:
+    if usage is None:
+        return None
+    return {"input": usage.input_tokens, "output": usage.output_tokens}
+
+
+def admin_settle_authorization_payload(
+    *,
+    action_id: str,
+    call_attempt_id: UUID,
+    actor_user_id: UUID,
+    evidence_digest: str,
+    outcome: AdminSettlementOutcome,
+    usage: ModelTokenUsage | None,
+    remote_completion: RemoteCompletionProof | None,
+    admin_override: bool,
+    override_reason: str | None,
+) -> dict[str, Any]:
+    """授权审计 after_json 的规范形态；Console 写入、Runtime 逐字段校验。"""
+    return {
+        "action_id": _require_admin_action_id(action_id),
+        "operation": ADMIN_SETTLE_OPERATION,
+        "call_attempt_id": str(call_attempt_id),
+        "actor_user_id": str(actor_user_id),
+        "evidence_digest": evidence_digest,
+        "outcome": outcome,
+        "usage": _audit_usage_payload(usage),
+        "remote_completion": (
+            None
+            if remote_completion is None
+            else remote_completion.model_dump(mode="json")
+        ),
+        "admin_override": bool(admin_override),
+        "override_reason": override_reason,
+    }
+
+
+def admin_settle_result_payload(
+    *,
+    result: ModelControlAdminSettlementResult,
+    actor_user_id: UUID,
+    evidence_digest: str,
+) -> dict[str, Any]:
+    """结果审计 after_json 的规范形态（与授权绑定同一 action/actor/证据摘要）。"""
+    return {
+        "action_id": str(result.action_id),
+        "operation": ADMIN_SETTLE_OPERATION,
+        "call_attempt_id": str(result.call_attempt_id),
+        "actor_user_id": str(actor_user_id),
+        "evidence_digest": evidence_digest,
+        "state": result.state,
+        "outcome": result.outcome,
+        "usage": _audit_usage_payload(result.usage),
+        "settled_at": result.settled_at.isoformat(),
+        "retention_until": result.retention_until.isoformat(),
+        "released": bool(result.released),
+        "idempotent": bool(result.idempotent),
+    }
+
 __all__ = [
+    "ADMIN_SETTLE_AUTHORIZE_ACTION",
+    "ADMIN_SETTLE_OPERATION",
+    "ADMIN_SETTLE_RESOURCE_TYPE",
+    "ADMIN_SETTLE_RESULT_ACTION",
     "FORBIDDEN_CONTROL_FIELDS",
     "MAX_CONTROL_KEY_BYTES",
     "MAX_LUA_ARG_BYTES",
@@ -506,6 +710,9 @@ __all__ = [
     "MODEL_CONTROL_ROOT",
     "MODEL_CONTROL_SCHEMA",
     "LeaseTiming",
+    "ModelControlAdminSettlement",
+    "ModelControlAdminSettlementRequest",
+    "ModelControlAdminSettlementResult",
     "ModelControlContract",
     "ModelControlError",
     "ModelControlRetention",
@@ -515,6 +722,11 @@ __all__ = [
     "WAKEUP_CHANNEL_RUNTIME_EVENTS",
     "WAKEUP_CHANNEL_TASK",
     "active_expiry_key",
+    "admin_settle_authorization_audit_id",
+    "admin_settle_authorization_payload",
+    "admin_settle_evidence_digest",
+    "admin_settle_result_audit_id",
+    "admin_settle_result_payload",
     "assert_no_secret_fields",
     "cap_group_key",
     "cap_key",

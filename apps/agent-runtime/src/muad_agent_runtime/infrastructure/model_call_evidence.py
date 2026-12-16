@@ -114,6 +114,14 @@ class EvidenceResult:
     idempotent: bool
 
 
+@dataclass(frozen=True, slots=True)
+class AdminEvidenceSettlement:
+    """受信管理结算的 PG 结果：保留已提交终态与是否幂等。"""
+
+    record: EvidenceRecord
+    idempotent: bool
+
+
 def compute_retention_until(
     *, settled_at: datetime, deadline_at: datetime, retention: ModelControlRetention
 ) -> datetime:
@@ -294,6 +302,37 @@ def _settlement_shape(row: ModelCallEvidence, request: EvidenceFinalization) -> 
 
 def _usage_tuple(usage: ModelTokenUsage | None) -> tuple[int, int] | None:
     return None if usage is None else (usage.input_tokens, usage.output_tokens)
+
+
+def _usage_from_row(row: ModelCallEvidence) -> ModelTokenUsage | None:
+    if row.input_tokens is None and row.output_tokens is None:
+        return None
+    return ModelTokenUsage(
+        input_tokens=int(row.input_tokens or 0),
+        output_tokens=int(row.output_tokens or 0),
+    )
+
+
+def _validate_admin_settlement(
+    *,
+    tenant_id: str,
+    call_attempt_id: UUID,
+    outcome: str,
+    usage: ModelTokenUsage | None,
+    authorized_at: datetime,
+) -> None:
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise EvidenceRejected(REASON_INVALID, "tenant_id required")
+    if not _is_uuid(call_attempt_id):
+        raise EvidenceRejected(REASON_INVALID, "call_attempt_id must be UUID")
+    if outcome not in {"SUCCEEDED", "FAILED", "NOT_SENT", "ADMIN_SETTLED"}:
+        raise EvidenceRejected(REASON_INVALID, "invalid admin settlement outcome")
+    if usage is not None and not isinstance(usage, ModelTokenUsage):
+        raise EvidenceRejected(REASON_INVALID, "usage must be ModelTokenUsage or None")
+    if outcome == "NOT_SENT" and usage is not None:
+        raise EvidenceRejected(REASON_INVALID, "NOT_SENT must not carry usage")
+    if not _is_aware(authorized_at):
+        raise EvidenceRejected(REASON_INVALID, "authorized_at must be timezone-aware")
 
 
 def _idempotent_result(row: ModelCallEvidence, request: EvidenceFinalization) -> EvidenceResult:
@@ -491,6 +530,108 @@ class ModelCallEvidenceStore:
         )
         return await self._terminal_update(session, row, request, now, retention_until)
 
+    async def settle_admin(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        call_attempt_id: UUID,
+        outcome: str,
+        usage: ModelTokenUsage | None,
+        authorized_at: datetime,
+    ) -> AdminEvidenceSettlement:
+        """API-30 管理结算：仅 UNKNOWN→SETTLED；同结果幂等，矛盾/越权动作拒绝。"""
+        _validate_admin_settlement(
+            tenant_id=tenant_id,
+            call_attempt_id=call_attempt_id,
+            outcome=outcome,
+            usage=usage,
+            authorized_at=authorized_at,
+        )
+        row = await self._lock_admin_row(session, tenant_id, call_attempt_id)
+        if row.state == "SETTLED":
+            return self._idempotent_admin(
+                row, outcome=outcome, usage=usage, authorized_at=authorized_at
+            )
+        if row.state != "UNKNOWN":
+            raise EvidenceRejected(
+                REASON_STATE_CONFLICT, "admin settlement requires UNKNOWN evidence"
+            )
+        return await self._settle_admin_unknown(
+            session, row, outcome=outcome, usage=usage
+        )
+
+    @staticmethod
+    async def _lock_admin_row(
+        session: AsyncSession, tenant_id: str, call_attempt_id: UUID
+    ) -> ModelCallEvidence:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence)
+            .where(
+                ModelCallEvidence.id == call_attempt_id,
+                ModelCallEvidence.tenant_id == tenant_id,
+                ModelCallEvidence.is_deleted.is_(False),
+            )
+            .with_for_update()
+        )
+        if row is None:
+            raise EvidenceNotFound()
+        return row
+
+    async def _settle_admin_unknown(
+        self,
+        session: AsyncSession,
+        row: ModelCallEvidence,
+        *,
+        outcome: str,
+        usage: ModelTokenUsage | None,
+    ) -> AdminEvidenceSettlement:
+        now = await database_now(session)
+        retention_until = compute_retention_until(
+            settled_at=now, deadline_at=row.deadline_at, retention=self._retention
+        )
+        updated = await session.scalar(
+            sa.update(ModelCallEvidence)
+            .where(
+                ModelCallEvidence.id == row.id,
+                ModelCallEvidence.tenant_id == row.tenant_id,
+                ModelCallEvidence.state == "UNKNOWN",
+                ModelCallEvidence.is_deleted.is_(False),
+            )
+            .values(
+                state="SETTLED",
+                outcome=outcome,
+                input_tokens=None if usage is None else usage.input_tokens,
+                output_tokens=None if usage is None else usage.output_tokens,
+                settled_at=now,
+                retention_until=retention_until,
+                update_time=now,
+            )
+            .returning(ModelCallEvidence)
+        )
+        if updated is None:
+            raise EvidenceRejected(REASON_STATE_CONFLICT, "evidence changed concurrently")
+        return AdminEvidenceSettlement(record=_row_to_record(updated), idempotent=False)
+
+    @staticmethod
+    def _idempotent_admin(
+        row: ModelCallEvidence,
+        *,
+        outcome: str,
+        usage: ModelTokenUsage | None,
+        authorized_at: datetime,
+    ) -> AdminEvidenceSettlement:
+        existing_usage = _usage_from_row(row)
+        if row.outcome != outcome or _usage_tuple(existing_usage) != _usage_tuple(usage):
+            raise EvidenceRejected(REASON_CONFLICT, "admin settlement conflicts with terminal evidence")
+        if row.settled_at is None or row.retention_until is None:
+            raise EvidenceRejected(REASON_CONFLICT, "settled evidence missing terminal fields")
+        if row.settled_at < authorized_at:
+            raise EvidenceRejected(
+                REASON_STATE_CONFLICT, "attempt was settled by another action"
+            )
+        return AdminEvidenceSettlement(record=_row_to_record(row), idempotent=True)
+
     async def mark_unknown_checked(
         self,
         session: AsyncSession,
@@ -596,6 +737,7 @@ class ModelCallEvidenceStore:
 __all__ = [
     "EVIDENCE_OUTCOMES",
     "EVIDENCE_STATES",
+    "AdminEvidenceSettlement",
     "EvidenceError",
     "EvidenceFinalization",
     "EvidenceNotFound",
