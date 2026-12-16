@@ -699,7 +699,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ## TASK-011: AuditBatcher 事务归属、RuntimeAuditWriter 接入与补偿链移除
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.6 事件与审计边界协议, #3.7 失败矩阵/并发; PRD FEAT-03
 - **Scenarios**: S-01, S-02, E-04, E-10, B-06
@@ -741,10 +741,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现 session-aware 批写能力（接受调用方 AsyncSession/事务）与独立 AuditBatcher 分表微批；稳定 ID/幂等键在入队前生成，ON CONFLICT 幂等，坏行独立事务/保存点重试隔离不扩散。
-- [ ] 重构 RuntimeAuditWriter：tool 回合边界批量写入、model 审计随完成事务/独立批、egress 独立批；保留脱敏/唯一键幂等，禁止持锁事务等待批处理器。
-- [ ] 删除/禁用未接线 EgressAuditSpool 及其调用/测试补偿语义并同步更新现有审计/egress 测试（保留业务正确性断言与秘密脱敏）；进程关闭 drain 且未完成显式失败；低并发无就绪直接 flush、队列满背压；不新增通用 GenericBatchWriter/Redis 队列。
-- [ ] 测试真实 PG：工具回合/模型完成/独立/Probe/Egress 路径、同 ID 重试、批失败坏行隔离健康提交、关闭 drain、持锁事务不触发死锁/额外连接等待、无 spool 补偿与秘密脱敏。
+- [x] 实现 session-aware 批写能力（接受调用方 AsyncSession/事务）与独立 AuditBatcher 分表微批；稳定 ID/幂等键在入队前生成，ON CONFLICT 幂等，坏行独立事务/保存点重试隔离不扩散。
+- [x] 重构 RuntimeAuditWriter：tool 回合边界批量写入、model 审计随完成事务/独立批、egress 独立批；保留脱敏/唯一键幂等，禁止持锁事务等待批处理器。
+- [x] 删除/禁用未接线 EgressAuditSpool 及其调用/测试补偿语义并同步更新现有审计/egress 测试（保留业务正确性断言与秘密脱敏）；进程关闭 drain 且未完成显式失败；低并发无就绪直接 flush、队列满背压；不新增通用 GenericBatchWriter/Redis 队列。
+- [x] 测试真实 PG：工具回合/模型完成/独立/Probe/Egress 路径、同 ID 重试、批失败坏行隔离健康提交、关闭 drain、持锁事务不触发死锁/额外连接等待、无 spool 补偿与秘密脱敏。
 
 ### Spec Delta
 
@@ -755,11 +755,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T09:51:02.342Z] started tests=3e11ad28703d
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T09:54:31.837Z PASS commands=1/1 executed=1 deduped=0 elapsed=21309ms tests=3e11ad28703d head=c75a4ca7af5d dirty=1
+  - audit-1 PASS exit=0
 ## TASK-012: Run/Task 事件组边界协议、TaskEvent 批写与同步工具语义
 
 - **Status**: draft

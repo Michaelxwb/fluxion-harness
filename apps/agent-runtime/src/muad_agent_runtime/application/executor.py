@@ -126,7 +126,7 @@ from muad_platform_sdk.types import SecretValue
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from ..infrastructure.audit_writer import RuntimeAuditWriter
+from ..infrastructure.audit_writer import RuntimeAuditWriter, ToolCallAuditEntry
 from ..infrastructure.console_client import ConsoleExecutionExportClient
 from ..infrastructure.db import SessionFactoryProvider, get_session_factory
 from ..infrastructure.gateway_delivery_client import GatewayDeliveryClient
@@ -2158,7 +2158,8 @@ class ToolCallRecorder:
         return record.definition.name if record is not None else ""
 
     async def _flush_audit(self, call_ids: list[str], references: Mapping[str, Mapping[str, Any]]) -> None:
-        """逐条写审计行（带最终 `artifact_id`）并清空本回合缓冲。"""
+        """整批写本回合工具审计行（带最终 `artifact_id`）并清空缓冲。"""
+        entries: list[ToolCallAuditEntry] = []
         for call_id in call_ids:
             record = self._round.pop(call_id, None)
             if record is None or self._audit is None:
@@ -2166,31 +2167,45 @@ class ToolCallRecorder:
             reference = references.get(call_id)
             outcome = record.outcome
             retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(outcome)
-            await self._audit.record_tool_call(
-                tool_call_id=call_id,
-                tool_name=record.definition.name,
-                tool_kind=_tool_kind(record.definition.name),
-                prepared_args_hash=record.args_hash,
-                args_preview_json=record.args_preview,
-                status=record.status,
-                start_time=record.started_wall,
-                end_time=datetime.now(UTC),
-                latency_ms=record.latency_ms,
-                error_code=record.error_code,
-                artifact_id=uuid.UUID(str(reference["artifact_id"])) if reference else None,
-                business_status=str(outcome.business_status) if outcome else None,
-                failure_layer=str(outcome.failure_layer) if outcome else None,
-                execution_status=(
-                    outcome.execution_status.value if outcome and outcome.execution_status else None
-                ),
-                exit_code=outcome.exit_code if outcome else None,
-                output_truncated=outcome.evidence.output_truncated if outcome else None,
-                evidence_preview=outcome.evidence.preview if outcome else None,
-                retryable=retryable,
-                retry_disposition=retry_disposition,
-                agent_disposition=agent_disposition,
-                diagnostic_json=diagnostic,
+            entries.append(
+                ToolCallAuditEntry(
+                    tool_call_id=call_id,
+                    tool_name=record.definition.name,
+                    tool_kind=_tool_kind(record.definition.name),
+                    prepared_args_hash=record.args_hash,
+                    args_preview_json=record.args_preview,
+                    status=record.status,
+                    start_time=record.started_wall,
+                    end_time=datetime.now(UTC),
+                    latency_ms=record.latency_ms,
+                    error_code=record.error_code,
+                    artifact_id=uuid.UUID(str(reference["artifact_id"])) if reference else None,
+                    business_status=str(outcome.business_status) if outcome else None,
+                    failure_layer=str(outcome.failure_layer) if outcome else None,
+                    execution_status=(
+                        outcome.execution_status.value
+                        if outcome and outcome.execution_status else None
+                    ),
+                    exit_code=outcome.exit_code if outcome else None,
+                    output_truncated=outcome.evidence.output_truncated if outcome else None,
+                    evidence_preview=outcome.evidence.preview if outcome else None,
+                    retryable=retryable,
+                    retry_disposition=retry_disposition,
+                    agent_disposition=agent_disposition,
+                    diagnostic_json=diagnostic,
+                )
             )
+        if entries and self._audit is not None:
+            outcomes = await self._audit.record_tool_calls(entries)
+            for outcome in outcomes:
+                if outcome.error is not None:
+                    logger.warning(
+                        "tool_call_audit_entry_failed",
+                        extra={
+                            "run_id": str(self._context.run_id),
+                            "error_type": type(outcome.error).__name__,
+                        },
+                    )
 
 
 def _preview_args(
