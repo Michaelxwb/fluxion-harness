@@ -368,7 +368,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - evidence-1 PASS exit=0
 ## TASK-006: Redis 模型控制 Lua 脚本与显式 KEYS 状态机
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 Lua 脚本契约, #3.4 状态迁移/不变量; PRD FEAT-01
 - **Scenarios**: S-03, S-04, E-01, E-05, E-06, E-08, E-11, B-01, B-02, B-06
@@ -407,10 +407,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现脚本与 contracts key 构造绑定：显式 KEYS 列表校验/同 slot 路由、EVALSHA 首次 SCRIPT LOAD 全 master、INFO server/TIME 封装、错误状态映射；禁止脚本内拼 key、不依赖全局 WAIT。
-- [ ] 实现 RESERVE/RENEW/SETTLE 状态机：容量/窗口 2 桶保守规则、dispatch 轮转、reservation routing 映射、attempt 幂等/原 deadline 限制、SETTLED tombstone/retention、UNKNOWN 上限及内部证据对账；RENEW 零 PG/客户端时钟。
-- [ ] 实现 SWEEP_EXPIRED 批处理契约、REBUILD_* 原子 READY 切换/旧 recovery_id 拒绝/批量种子、LEADER 锁 compare-owner；所有脚本对 AUTO_RECOVERING/缺 meta 返回可重试控制错误。
-- [ ] 用真实 Redis 6.2.20 standalone+Cluster 测试：slot/KEYS、Lua TIME/INFO、原子并发、状态机/幂等/矛盾/过期/清理、SCRIPT LOAD/EVALSHA 与故障错误映射；不测试业务 API。
+- [x] 实现脚本与 contracts key 构造绑定：显式 KEYS 列表校验/同 slot 路由、EVALSHA 首次 SCRIPT LOAD 全 master、INFO server/TIME 封装、错误状态映射；禁止脚本内拼 key、不依赖全局 WAIT。
+- [x] 实现 RESERVE/RENEW/SETTLE 状态机：容量/窗口 2 桶保守规则、dispatch 轮转、reservation routing 映射、attempt 幂等/原 deadline 限制、SETTLED tombstone/retention、UNKNOWN 上限及内部证据对账；RENEW 零 PG/客户端时钟。
+- [x] 实现 SWEEP_EXPIRED 批处理契约、REBUILD_* 原子 READY 切换/旧 recovery_id 拒绝/批量种子、LEADER 锁 compare-owner；所有脚本对 AUTO_RECOVERING/缺 meta 返回可重试控制错误。
+- [x] 用真实 Redis 6.2.20 standalone+Cluster 测试：slot/KEYS、Lua TIME/INFO、原子并发、状态机/幂等/矛盾/过期/清理、SCRIPT LOAD/EVALSHA 与故障错误映射；不测试业务 API。
 
 ### Spec Delta
 
@@ -421,11 +421,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T09:56:29.583Z] started tests=2c3ac0555eed
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T09:59:35.745Z PASS commands=1/1 executed=1 deduped=0 elapsed=7325ms tests=2c3ac0555eed head=b816131f9c37 dirty=1
+  - model-lua-1 PASS exit=0
 ## TASK-007: ModelControlService reserve/renew/settle、真实调用链与旧控制面删除
 
 - **Status**: draft
