@@ -448,3 +448,25 @@ async def test_stream_enqueue_definite_redis_rejection_is_not_sent() -> None:
     assert data["outcome"] == "NOT_SENT"
     assert data["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
     assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False
+
+
+async def test_stream_enqueue_connection_failure_is_not_sent() -> None:
+    import redis.exceptions as redis_exceptions
+    from muad_im_gateway.infrastructure.streams import DeliveryStreams
+
+    class _RefusingRedis:
+        async def xadd(self, *args: Any, **kwargs: Any) -> str:
+            raise redis_exceptions.ConnectionError("connection refused")
+
+    streams = DeliveryStreams(_RefusingRedis())  # type: ignore[arg-type]
+    dedupe = InMemoryDedupeStore()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client_http:  # type: ignore[arg-type]
+        response = await client_http.post(DELIVERIES_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "NOT_SENT"
+    assert data["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False

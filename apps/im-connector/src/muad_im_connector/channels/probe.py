@@ -23,6 +23,7 @@ from muad_contracts import (
 )
 from muad_im_gateway.channels.base import ChannelAdapterUnavailable
 
+from .outcomes import SendRejected
 from .wecom.sdk_port import WeComInboundMessage
 
 
@@ -211,7 +212,7 @@ class HttpProbeChannelAdapter:
             except httpx.HTTPError as exc:
                 raise ChannelAdapterUnavailable(f"probe unreachable: {exc}") from exc
         if response.status_code >= 400:
-            raise ChannelAdapterUnavailable(f"probe rejected: {response.status_code}")
+            raise SendRejected(str(response.status_code))
 
 
 __all__ = ["HttpProbeChannelAdapter", "ProbeConnectionState"]

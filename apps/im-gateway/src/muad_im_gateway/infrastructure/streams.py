@@ -58,8 +58,11 @@ class DeliveryStreams:
             )
         except ResponseError as exc:
             raise DeliveryStreamsError(f"enqueue failed: {exc}") from exc
-        except (redis.RedisError, OSError) as exc:
+        except redis.exceptions.TimeoutError as exc:
+            # The command may have reached Redis before the acknowledgement timed out.
             raise DeliveryStreamsError(f"enqueue failed: {exc}", uncertain=True) from exc
+        except (redis.RedisError, OSError) as exc:
+            raise DeliveryStreamsError(f"enqueue failed: {exc}") from exc
         return str(entry_id)
 
     async def await_result(self, command_id: UUID, *, timeout_sec: float) -> dict[str, Any] | None:
