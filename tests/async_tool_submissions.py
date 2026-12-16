@@ -5,6 +5,11 @@ from uuid import uuid4
 
 from muad_agent_runtime.application.task_client import TaskSubmissionContext
 from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord, RuntimeSnapshot
+from muad_agent_runtime.infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    snapshot_content_hash,
+    snapshot_content_values,
+)
 from muad_contracts import ResolvedAgent, ResolvedModel, ResolvedSkill, RunStatus, SkillExecutionMode
 from muad_contracts.platform_settings import compaction_payload, default_compaction_settings
 
@@ -94,17 +99,17 @@ async def seed_submission(factory, *, pending_limit=1, resolved=None, tenant=Non
             },
             prompt_template_version="1",
             schema_version=1,
-            content_hash="sha256:" + "b" * 64,
+            content_hash="",
         )
-        session.add(snapshot)
-        await session.flush()
+        snapshot.content_hash = snapshot_content_hash(snapshot_content_values(snapshot))
+        stored_snapshot = await RuntimeSnapshotStore(session).insert_shared(snapshot)
         run = RunRecord(
             id=run_id,
             tenant_id=tenant,
             conversation_id=conversation.id,
             user_id=actor,
             agent_id=agent.id,
-            snapshot_id=snapshot.id,
+            snapshot_id=stored_snapshot.id,
             status=RunStatus.RUNNING,
             input_text="async",
             trace_id="submission-test",
