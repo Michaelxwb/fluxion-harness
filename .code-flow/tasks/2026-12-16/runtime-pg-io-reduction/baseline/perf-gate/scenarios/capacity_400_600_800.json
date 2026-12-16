@@ -2,8 +2,14 @@
   "scenario": "capacity_400_600_800",
   "scenario_mode": "normal",
   "source": {
-    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
-    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+    "revision": "4d6bd10bf4d6481f10cd02366b87c654b9ff1d69",
+    "digest": "eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
   },
   "summary": {
     "profiles": {
@@ -12,38 +18,49 @@
         "admitted": 400,
         "completed": 400,
         "system_error_ratio": 0.0,
-        "admission_p95_ms": 149.8,
-        "first_delta_p95_ms": 9826.3,
-        "wall_seconds": 32.21,
-        "wake_events": 3767.0,
-        "background_sql_statements": 7857.0,
-        "model_control_failed_ticks": 0.0
+        "admission_p95_ms": 71.1,
+        "first_delta_p95_ms": 975.2,
+        "wall_seconds": 32.11,
+        "wake_events": 3601.0,
+        "background_sql_statements": 7667.0,
+        "model_control_failed_ticks": 0.0,
+        "pg_wal_bytes_per_success": 32203.4,
+        "pg_commits_per_success": 20.703
       },
       "600": {
         "users": 600,
         "admitted": 600,
         "completed": 600,
         "system_error_ratio": 0.0,
-        "admission_p95_ms": 245.8,
-        "first_delta_p95_ms": 5085.1,
-        "wall_seconds": 32.31,
-        "wake_events": 5506.0,
-        "background_sql_statements": 10507.0,
-        "model_control_failed_ticks": 0.0
+        "admission_p95_ms": 110.2,
+        "first_delta_p95_ms": 1075.8,
+        "wall_seconds": 32.21,
+        "wake_events": 5693.0,
+        "background_sql_statements": 10466.0,
+        "model_control_failed_ticks": 0.0,
+        "pg_wal_bytes_per_success": 29909.8,
+        "pg_commits_per_success": 18.076
       },
       "800": {
         "users": 800,
         "admitted": 800,
         "completed": 800,
         "system_error_ratio": 0.0,
-        "admission_p95_ms": 201.6,
-        "first_delta_p95_ms": 1307.6,
-        "wall_seconds": 32.44,
-        "wake_events": 6850.0,
-        "background_sql_statements": 12672.0,
-        "model_control_failed_ticks": 0.0
+        "admission_p95_ms": 145.7,
+        "first_delta_p95_ms": 1167.6,
+        "wall_seconds": 32.32,
+        "wake_events": 7155.0,
+        "background_sql_statements": 12990.0,
+        "model_control_failed_ticks": 0.0,
+        "pg_wal_bytes_per_success": 27953.1,
+        "pg_commits_per_success": 16.145
       }
     },
     "status": "passed"
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/capacity_400.raw.json",
+    "sha256": "f06e64ddb145007716120cd75a03ed5b6842c6c243e9505ae6651f130e2a0896",
+    "bytes": 71332
   }
 }

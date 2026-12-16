@@ -27,7 +27,7 @@ db_commit_seconds_le_10ms 5
 # TYPE db_commit_seconds_le_10s counter
 db_commit_seconds_le_10s 5
 # TYPE db_commit_seconds_le_1ms counter
-db_commit_seconds_le_1ms 4
+db_commit_seconds_le_1ms 3
 # TYPE db_commit_seconds_le_1s counter
 db_commit_seconds_le_1s 5
 # TYPE db_commit_seconds_le_20ms counter
@@ -35,7 +35,7 @@ db_commit_seconds_le_20ms 5
 # TYPE db_commit_seconds_le_250ms counter
 db_commit_seconds_le_250ms 5
 # TYPE db_commit_seconds_le_2ms counter
-db_commit_seconds_le_2ms 5
+db_commit_seconds_le_2ms 4
 # TYPE db_commit_seconds_le_2s counter
 db_commit_seconds_le_2s 5
 # TYPE db_commit_seconds_le_30s counter
@@ -43,15 +43,15 @@ db_commit_seconds_le_30s 5
 # TYPE db_commit_seconds_le_500ms counter
 db_commit_seconds_le_500ms 5
 # TYPE db_commit_seconds_le_500us counter
-db_commit_seconds_le_500us 4
+db_commit_seconds_le_500us 2
 # TYPE db_commit_seconds_le_50ms counter
 db_commit_seconds_le_50ms 5
 # TYPE db_commit_seconds_le_5ms counter
-db_commit_seconds_le_5ms 5
+db_commit_seconds_le_5ms 4
 # TYPE db_commit_seconds_le_5s counter
 db_commit_seconds_le_5s 5
 # TYPE db_commit_seconds_sum counter
-db_commit_seconds_sum 0.00254708
+db_commit_seconds_sum 0.00997896
 # HELP db_connection_hold_seconds Time a pooled database connection was checked out
 # TYPE db_connection_hold_seconds histogram
 # TYPE db_connection_hold_seconds_count counter
@@ -59,15 +59,13 @@ db_connection_hold_seconds_count 20
 # TYPE db_connection_hold_seconds_le_100ms counter
 db_connection_hold_seconds_le_100ms 20
 # TYPE db_connection_hold_seconds_le_10ms counter
-db_connection_hold_seconds_le_10ms 13
+db_connection_hold_seconds_le_10ms 14
 # TYPE db_connection_hold_seconds_le_10s counter
 db_connection_hold_seconds_le_10s 20
-# TYPE db_connection_hold_seconds_le_1ms counter
-db_connection_hold_seconds_le_1ms 2
 # TYPE db_connection_hold_seconds_le_1s counter
 db_connection_hold_seconds_le_1s 20
 # TYPE db_connection_hold_seconds_le_20ms counter
-db_connection_hold_seconds_le_20ms 16
+db_connection_hold_seconds_le_20ms 17
 # TYPE db_connection_hold_seconds_le_250ms counter
 db_connection_hold_seconds_le_250ms 20
 # TYPE db_connection_hold_seconds_le_2ms counter
@@ -79,13 +77,13 @@ db_connection_hold_seconds_le_30s 20
 # TYPE db_connection_hold_seconds_le_500ms counter
 db_connection_hold_seconds_le_500ms 20
 # TYPE db_connection_hold_seconds_le_50ms counter
-db_connection_hold_seconds_le_50ms 19
+db_connection_hold_seconds_le_50ms 20
 # TYPE db_connection_hold_seconds_le_5ms counter
 db_connection_hold_seconds_le_5ms 11
 # TYPE db_connection_hold_seconds_le_5s counter
 db_connection_hold_seconds_le_5s 20
 # TYPE db_connection_hold_seconds_sum counter
-db_connection_hold_seconds_sum 0.231748
+db_connection_hold_seconds_sum 0.193631
 # HELP db_pool_checked_out Database connections currently checked out
 # TYPE db_pool_checked_out gauge
 db_pool_checked_out 7
@@ -104,7 +102,7 @@ db_pool_checkout_seconds_le_1ms 11
 # TYPE db_pool_checkout_seconds_le_1s counter
 db_pool_checkout_seconds_le_1s 14
 # TYPE db_pool_checkout_seconds_le_20ms counter
-db_pool_checkout_seconds_le_20ms 13
+db_pool_checkout_seconds_le_20ms 12
 # TYPE db_pool_checkout_seconds_le_250ms counter
 db_pool_checkout_seconds_le_250ms 14
 # TYPE db_pool_checkout_seconds_le_2ms counter
@@ -124,7 +122,7 @@ db_pool_checkout_seconds_le_5ms 11
 # TYPE db_pool_checkout_seconds_le_5s counter
 db_pool_checkout_seconds_le_5s 14
 # TYPE db_pool_checkout_seconds_sum counter
-db_pool_checkout_seconds_sum 0.0850872
+db_pool_checkout_seconds_sum 0.110557
 # HELP db_pool_size Open database connections held by the pool
 # TYPE db_pool_size gauge
 db_pool_size 10

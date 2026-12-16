@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
@@ -409,18 +409,112 @@ async def test_mark_unknown_pg_first_and_wrong_identity_no_change() -> None:
     )
     assert lease is not None and lease["state"] == "ACTIVE"
 
+    run_id = uuid.uuid4()
+    actor_writer = RuntimeAuditWriter(
+        tenant_id=tenant_id,
+        run_id=run_id,
+        task_id=None,
+        conversation_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        session_factory=get_session_factory,
+    )
+
+    async def audit(session):
+        await actor_writer.record_model_invocation(
+            provider="probe",
+            model="gpt-4o-mini",
+            attempt=1,
+            retry_reason="LEASE_LOST",
+            input_tokens=None,
+            output_tokens=None,
+            latency_ms=None,
+            status="ERROR",
+            audit_id=uuid.uuid4(),
+            session=session,
+        )
+
     unknown = await service.mark_unknown(
         tenant_id=tenant_id,
         call_attempt_id=reservation.call_attempt_id,
         epoch=1,
         lease_owner="rt-1",
         routing=reservation.routing,
+        audit=audit,
     )
     assert unknown.state == "UNKNOWN" and unknown.released is False
     async with get_session_factory()() as session:
         row = await session.scalar(
             sa.select(ModelCallEvidence).where(ModelCallEvidence.id == reservation.call_attempt_id)
         )
+        audit_count = await session.scalar(
+            sa.select(sa.func.count()).select_from(ModelInvocationAudit).where(
+                ModelInvocationAudit.run_id == run_id
+            )
+        )
     assert row is not None and row.state == "UNKNOWN"
+    assert audit_count == 1
     fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
     assert int(fields["inflight"]) == 1
+
+async def test_replay_rejects_pg_unknown_while_redis_still_active() -> None:
+    tenant_id, seed = await _seed(key_max=2)
+    service = ModelCapacityService(get_session_factory)
+    request = _request(seed, tokens=100)
+    reservation = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=request
+    )
+    # 模拟 PG-first UNKNOWN 已提交、随后 Redis SETTLE 失败留下的正常故障窗口。
+    async with get_session_factory()() as session:
+        async with session.begin():
+            await session.execute(
+                sa.update(ModelCallEvidence)
+                .where(ModelCallEvidence.id == reservation.call_attempt_id)
+                .values(state="UNKNOWN")
+            )
+    with pytest.raises(AppError) as lost:
+        await service.reserve(
+            tenant_id=tenant_id, lease_owner="rt-1", request=request
+        )
+    assert lost.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(
+                ModelCallEvidence.id == reservation.call_attempt_id
+            )
+        )
+    assert row is not None and row.state == "UNKNOWN"
+    lease = await default_model_control_store().get_lease_fields(
+        tenant_id, reservation.call_attempt_id
+    )
+    assert lease is not None and lease["state"] == "ACTIVE"
+    fields = await _redis_fields(
+        tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id)
+    )
+    assert int(fields["inflight"]) == 1 and int(fields["tokens"]) == 100
+
+
+async def test_replay_rejects_reserved_tokens_change() -> None:
+    tenant_id, seed = await _seed(key_max=2)
+    service = ModelCapacityService(get_session_factory)
+    attempt = uuid.uuid4()
+    base = _request(seed, attempt=attempt, tokens=100)
+    reservation = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=base
+    )
+    changed = base.model_copy(update={"reserved_tokens": 10_000})
+    with pytest.raises(AppError) as lost:
+        await service.reserve(
+            tenant_id=tenant_id, lease_owner="rt-1", request=changed
+        )
+    assert lost.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(
+                ModelCallEvidence.id == reservation.call_attempt_id
+            )
+        )
+    assert row is not None and row.reserved_tokens == 100
+    fields = await _redis_fields(
+        tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id)
+    )
+    assert int(fields["inflight"]) == 1 and int(fields["tokens"]) == 100

@@ -15,7 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings
-from muad_console_platform.application.skill_draft_service import SkillDraftService
+from muad_console_platform.application.skill_draft_service import DraftChange, SkillDraftService
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.control import SkillDraft
 from muad_console_platform.main import app
@@ -239,3 +239,58 @@ async def test_internal_occupancy_http_routes(draft_context: dict[str, object]) 
         )
         assert released.status_code == 200, released.text
         assert released.json()["data"]["released"] is True
+
+
+async def test_stale_apply_owner_token_rejected_after_expiry_and_reacquire(
+    draft_context: dict[str, object],
+) -> None:
+    ctx = draft_context
+    _, _, _, _ = await _acquire(ctx, token="tok-old")
+    factory = get_session_factory()
+    async with factory() as session:
+        async with session.begin():
+            await session.execute(
+                sa.update(SkillDraft)
+                .where(SkillDraft.id == ctx["draft_id"])
+                .values(test_lease_until=sa.func.clock_timestamp() - sa.text("interval '1 second'"))
+            )
+    await _acquire(ctx, token="tok-new")
+    async with factory() as session:
+        async with session.begin():
+            service = SkillDraftService(session)
+            with pytest.raises(AppError) as stale:
+                await service.apply_changes(
+                    str(ctx["tenant"]),
+                    ctx["owner"],
+                    ctx["agent"],
+                    ctx["draft_id"],
+                    expected_revision=2,
+                    changes=[DraftChange(path="SKILL.md", content=b"stale write")],
+                    deletions=[],
+                    owner_token="tok-old",
+                )
+            assert stale.value.code == ErrorCode.DRAFT_TEST_BUSY
+            with pytest.raises(AppError) as missing:
+                await service.apply_changes(
+                    str(ctx["tenant"]),
+                    ctx["owner"],
+                    ctx["agent"],
+                    ctx["draft_id"],
+                    expected_revision=2,
+                    changes=[DraftChange(path="SKILL.md", content=b"no token")],
+                    deletions=[],
+                )
+            assert missing.value.code == ErrorCode.DRAFT_TEST_BUSY
+            applied = await service.apply_changes(
+                str(ctx["tenant"]),
+                ctx["owner"],
+                ctx["agent"],
+                ctx["draft_id"],
+                expected_revision=2,
+                changes=[DraftChange(path="SKILL.md", content=b"new write")],
+                deletions=[],
+                owner_token="tok-new",
+            )
+            assert applied["revision"] == 3
+    row = await _draft_row(ctx["draft_id"])  # type: ignore[arg-type]
+    assert row.revision == 3

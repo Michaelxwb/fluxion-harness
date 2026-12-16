@@ -187,3 +187,20 @@ uv run python .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/run_p
   - `redis_cluster_failover_unavailable`：本地 3M3R 真实 `CLUSTER FAILOVER` 后模型控制恢复 READY 且 `control_needs_recovery=false`；不可达 cluster `get_meta` fail-closed 为 `ModelControlUnavailable`。
 - 本地环境为 PG 15.18 / Redis 6.2.20 standalone（cluster 场景用本地 3M3R）；以上为本地诊断测量，不替代生产 4M2R 与 staging 容量结论。
 
+
+## Review 修复后最终复测（2026-12-17，源码摘要 `eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10`）
+
+- 本轮修复 Review PG-C01..C10 后重新采集全部候选与场景产物；历史 `perf-gate/baseline-run{1,2}.json` 保留不覆盖，新增同环境改造前（`ad1112cd` / digest `ed4cf742...`）带采集时源码/环境绑定的 `baseline-source-run{1,2}.json` 作为门禁基线；模型控制清理/恢复场景基线取自 `afa35985`（`6248ba80...`）真实运行。候选 `candidate-run{1,2}.json` 与全部场景 wrapper/raw 都带采集时源码摘要与环境（PG 15.18 / block 8192 / Redis 6.2.20 master）。
+- 单 Run 重复 A/B 门禁结果（2+2 中位数）：逻辑 IO 8,503,556,084 → 4,522,060,015 bytes（**-46.82%**）；SQL 50,658.45 → 29,951.9（**-40.88%**）；事务 14,759.7 → 8,037.1（**-45.55%**）；WAL 3,066,933.55 → 2,804,209.4（**-8.57%**）；墙钟 33.088s → 16.842s（**-49.10%**）；吞吐 +96.45%；成功率 100%、事件 1,131、审计 388、探针 388 均未减少。
+- 场景 A/B（同环境/同 profile，候选 vs 改造前基线；门禁 policy `latency_tolerance_fraction=0.1`，包含吞吐/成功率/关键延迟/单位成功 PG IO 比较）：
+  - `1000x1`：1000/1000 受理完成、系统错误率 0；admission P95 701.9→416.1ms，first-delta P95 **3482.1→1882.7ms**，每成功 WAL 28023.8→25782.1 bytes、commits 15.902→14.374；runtime CPU 平均 31.4%/进程（8 副本）。
+  - `400/600/800`：全部 100% 受理/完成；first-delta P95 1009.8/1116.1/1263.8 → **975.2/1075.8/1167.6ms**；admission P95 71.8/103.6/155.2 → 71.1/110.2/145.7ms；每成功 WAL/commits 均下降。
+  - `task_50x50`：逻辑 IO 856.6→508.3MB（-40.7%），SQL 12908→7606，事务 3717→1987，wall 8.35→4.04s。
+  - `long_draft`：60s Draft Shell 命令 COMPLETED，活动事务年龄峰值 **60.013s→0.003s**，wall 92.6→76.4s。
+  - `egress_artifact_registration`：真实 MCP egress 8 次 + artifact 登记 5 次（计数不减少）；逻辑 IO 348.5→307.0MB，SQL 4123→2541，事务 1146→682，wall 3.15→1.40s。
+  - `idle_multi_replica`：2 个真实 Runtime 副本空闲 10s：PG 查询 897→875，evidence 查询 **0**，commits 62→59。
+  - `cleanup_50_122_per_sec`：真实 30s 维护节拍×2、持续每秒到达、相同 retention score；基线 50/s、122/s 仅清理 100 条且不收敛（status failed），候选 3000/7320 条全部收敛 backlog=0，吞吐 49.7/120.7 rows/s，sweep P95 138/302ms，每清理行 WAL 候选更低（2.9/0.6KB vs 17.8/39.3KB）。
+  - `retained_100k_500k` + `recovery_10k_100k_500k_leader_switch`：10k/100k/500k 恢复 0.830/8.341/42.867s（基线 0.825/8.330/41.383s，噪声内）、Redis 内存增量 13.3/130.7/649.8MB，配置锁 4.8/2.5/2.7ms，峰值 RSS 117.7/146.0/270.2MB（基线 158.0/585.0/2493.4MB）；leader 失权旧恢复停止、新 leader READY。
+  - `redis_cluster_failover_unavailable`：3M3R 真实切主恢复 READY，不可达 cluster fail-closed。
+- **400/600 first-delta 回归根因与修复**：`tests/acceptance/capacity` 多个使用独立 datastore 的 fixture 在 `seed_delivery_control` 时把模型控制 meta 写进了会话级 `REDIS_URL` 而不是本栈 Redis，运行时首次 RESERVE 将租户置 `AUTO_RECOVERING`，每个模型调用在恢复完成前被拒并等待重试，导致 400/600 并发 first-delta P95 达 5–10s。修复为 `seed_delivery_control(..., redis_url=datastore.redis_url)` 并在所有独立栈 fixture 传入本栈 Redis，复测后 first-delta P95 与 admission 均无退化、1000×1 大幅优于基线。
+- 门禁校验器已加强：baseline/candidate 顶层与场景 wrapper 采集时绑定源码摘要/环境，禁止旧 raw 伪装；`RAW_WRAPPED_SCENARIOS` 必须带 raw_artifact 并校验 raw 摘要；所有可比正常场景必须带非当前源码基线并逐项比较吞吐/成功率/延迟/单位成功 PG IO（基线未收敛的 cleanup 改比对吞吐与每行 WAL）；新增 `egress_artifact_registration`、`idle_multi_replica`、`pg_disconnect_recovery` 真实场景并纳入必需清单；比较器单次主导延迟退化也拒绝。`scripts/verify_runtime_pg_io_perf_gate.py --manifest .../perf-gate-manifest.json` 本轮真实产物返回 **exit 0**（`normal_passed=true`、`fault_passed=true`）。

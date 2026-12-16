@@ -1,0 +1,29 @@
+{
+  "scenario": "idle_multi_replica",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "ad1112cd54617b206c81bb7c7012e38c61264f0c",
+    "digest": "ed4cf742b7e981c3ac3952d7b8d1b3a54def77f86ffb9673e9d7d04acaa2ee2e"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
+  },
+  "summary": {
+    "status": "passed",
+    "runtime_replicas": 2,
+    "idle_pg_queries": 897,
+    "evidence_queries": 0,
+    "idle_sec": 10.055,
+    "idle_commits": 62,
+    "maintenance_ticks": 100.0,
+    "maintenance_failed": 0.0
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/baseline/idle_multi_replica.raw.json",
+    "sha256": "2e94173f77b59cedb28607a30368ebfc3d4d902d686271f0a0004c9045d890a4",
+    "bytes": 7758
+  }
+}

@@ -61,7 +61,43 @@ SCENARIO_REQUIREMENTS: dict[str, tuple[str, tuple[str, ...]]] = {
         "fault",
         ("levels", "leader_switch", "status"),
     ),
+    "egress_artifact_registration": (
+        "normal",
+        ("status", "egress_calls", "artifact_registrations"),
+    ),
+    "idle_multi_replica": (
+        "normal",
+        ("status", "runtime_replicas", "idle_pg_queries"),
+    ),
+    "pg_disconnect_recovery": (
+        "fault",
+        ("status", "recovered_runs", "no_duplicate_terminal"),
+    ),
 }
+RAW_WRAPPED_SCENARIOS = frozenset(
+    {
+        "single_run_195_193",
+        "capacity_1000x1",
+        "capacity_400_600_800",
+        "task_50x50",
+        "long_draft",
+        "egress_artifact_registration",
+        "idle_multi_replica",
+        "pg_disconnect_recovery",
+    }
+)
+COMPARABLE_NORMAL_SCENARIOS = frozenset(
+    {
+        "capacity_1000x1",
+        "capacity_400_600_800",
+        "task_50x50",
+        "long_draft",
+        "cleanup_50_122_per_sec",
+        "retained_100k_500k",
+        "egress_artifact_registration",
+        "idle_multi_replica",
+    }
+)
 
 
 def compute_source_digest(root: Path = REPO_ROOT) -> str:
@@ -246,6 +282,422 @@ def _source_binding_errors(
     return errors
 
 
+def _baseline_source_binding_errors(
+    document: Mapping[str, Any], *, label: str, current_source: Mapping[str, str]
+) -> list[str]:
+    source = document.get("source")
+    if not isinstance(source, Mapping):
+        return [f"{label} missing source revision/digest binding"]
+    errors: list[str] = []
+    if not isinstance(source.get("revision"), str) or not source["revision"].strip():
+        errors.append(f"{label} source.revision missing")
+    if not isinstance(source.get("digest"), str) or not source["digest"].strip():
+        errors.append(f"{label} source.digest missing")
+    elif source.get("digest") == current_source.get("digest"):
+        errors.append(
+            f"{label} uses the current candidate source digest (not a pre-change baseline)"
+        )
+    return errors
+
+
+def _raw_provenance_errors(
+    document: Mapping[str, Any],
+    *,
+    prefix: str,
+    manifest_dir: Path,
+    current_source: Mapping[str, str],
+) -> list[str]:
+    raw = document.get("raw_artifact")
+    if raw is None:
+        if document.get("scenario") in RAW_WRAPPED_SCENARIOS:
+            return [f"{prefix} raw_artifact missing for wrapper document"]
+        return []
+    errors: list[str] = []
+    raw_doc, raw_errors = _check_artifact_entry(
+        raw, label=f"{prefix} raw", index=0, manifest_dir=manifest_dir
+    )
+    errors.extend(raw_errors)
+    if raw_doc is None:
+        return errors
+    errors.extend(
+        _source_binding_errors(raw_doc, label=f"{prefix} raw", current_source=current_source)
+    )
+    document_source = document.get("source")
+    if isinstance(document_source, Mapping) and isinstance(raw_doc.get("source"), Mapping):
+        if document_source.get("digest") != raw_doc["source"].get("digest"):
+            errors.append(f"{prefix} wrapper source digest differs from raw artifact")
+    return errors
+
+
+def _compare_number(
+    errors: list[str],
+    *,
+    label: str,
+    baseline: Any,
+    candidate: Any,
+    higher_is_better: bool,
+    tolerance: float,
+) -> None:
+    if not isinstance(baseline, (int, float)) or isinstance(baseline, bool):
+        errors.append(f"{label} baseline value invalid: {baseline!r}")
+        return
+    if not isinstance(candidate, (int, float)) or isinstance(candidate, bool):
+        errors.append(f"{label} candidate value invalid: {candidate!r}")
+        return
+    if higher_is_better:
+        threshold = float(baseline) * (1.0 - tolerance)
+        if float(candidate) + 1e-9 < threshold:
+            errors.append(
+                f"{label} regressed: baseline={baseline} candidate={candidate} "
+                f"threshold={threshold:.4f}"
+            )
+    else:
+        threshold = float(baseline) * (1.0 + tolerance)
+        if float(candidate) - 1e-9 > threshold:
+            errors.append(
+                f"{label} regressed: baseline={baseline} candidate={candidate} "
+                f"threshold={threshold:.4f}"
+            )
+
+
+def _capacity_compare_errors(
+    *,
+    label: str,
+    baseline: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    policy: Mapping[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    latency_tol = float(policy.get("latency_tolerance_fraction", 0.0))
+    throughput_tol = float(policy.get("throughput_tolerance_fraction", 0.0))
+    users = candidate.get("users")
+    base_users = baseline.get("users")
+    if not isinstance(users, (int, float)) or users <= 0:
+        errors.append(f"{label} candidate users invalid")
+        return errors
+    if not isinstance(base_users, (int, float)) or base_users <= 0:
+        errors.append(f"{label} baseline users invalid")
+        return errors
+    base_success = float(baseline.get("completed", 0)) / float(base_users)
+    cand_success = float(candidate.get("completed", 0)) / float(users)
+    if cand_success + 1e-9 < base_success:
+        errors.append(
+            f"{label} success ratio regressed: baseline={base_success:.4f} candidate={cand_success:.4f}"
+        )
+    if float(candidate.get("system_error_ratio", 1.0)) > float(
+        baseline.get("system_error_ratio", 0.0)
+    ) + 1e-9:
+        errors.append(f"{label} system_error_ratio regressed")
+    base_wall = baseline.get("wall_seconds")
+    cand_wall = candidate.get("wall_seconds")
+    if (
+        isinstance(base_wall, (int, float))
+        and base_wall > 0
+        and isinstance(cand_wall, (int, float))
+        and cand_wall > 0
+    ):
+        _compare_number(
+            errors,
+            label=f"{label} throughput",
+            baseline=float(baseline["completed"]) / float(base_wall),
+            candidate=float(candidate["completed"]) / float(cand_wall),
+            higher_is_better=True,
+            tolerance=throughput_tol,
+        )
+    for field in ("admission_p95_ms", "first_delta_p95_ms"):
+        _compare_number(
+            errors,
+            label=f"{label} {field}",
+            baseline=baseline.get(field),
+            candidate=candidate.get(field),
+            higher_is_better=False,
+            tolerance=latency_tol,
+        )
+    for field in ("pg_wal_bytes_per_success", "pg_commits_per_success"):
+        if baseline.get(field) is not None and candidate.get(field) is not None:
+            _compare_number(
+                errors,
+                label=f"{label} {field}",
+                baseline=baseline.get(field),
+                candidate=candidate.get(field),
+                higher_is_better=False,
+                tolerance=float(policy.get("min_io_reduction_fraction", 0.0)),
+            )
+    return errors
+
+
+def _scenario_compare_errors(
+    *,
+    scenario: str,
+    baseline_summary: Mapping[str, Any],
+    candidate_summary: Mapping[str, Any],
+    policy: Mapping[str, Any],
+) -> list[str]:
+    label = f"scenario[{scenario}]"
+    latent_tol = float(policy.get("latency_tolerance_fraction", 0.0))
+    throughput_tol = float(policy.get("throughput_tolerance_fraction", 0.0))
+    io_tol = float(policy.get("min_io_reduction_fraction", 0.0))
+    errors: list[str] = []
+    if scenario == "capacity_1000x1":
+        return _capacity_compare_errors(
+            label=label,
+            baseline=baseline_summary,
+            candidate=candidate_summary,
+            policy=policy,
+        )
+    if scenario == "capacity_400_600_800":
+        base_profiles = baseline_summary.get("profiles")
+        cand_profiles = candidate_summary.get("profiles")
+        if not isinstance(base_profiles, Mapping) or not isinstance(cand_profiles, Mapping):
+            return [f"{label} profiles missing"]
+        if set(base_profiles) != set(cand_profiles):
+            errors.append(f"{label} profile set differs: {set(base_profiles)} vs {set(cand_profiles)}")
+            return errors
+        for name in sorted(base_profiles):
+            errors.extend(
+                _capacity_compare_errors(
+                    label=f"{label}.{name}",
+                    baseline=base_profiles[name],
+                    candidate=cand_profiles[name],
+                    policy=policy,
+                )
+            )
+        return errors
+    if scenario == "task_50x50":
+        for field in ("logical_io_bytes", "sql_calls", "transactions"):
+            _compare_number(
+                errors,
+                label=f"{label} {field}",
+                baseline=baseline_summary.get(field),
+                candidate=candidate_summary.get(field),
+                higher_is_better=False,
+                tolerance=io_tol,
+            )
+        _compare_number(
+            errors,
+            label=f"{label} wall_sec",
+            baseline=baseline_summary.get("wall_sec"),
+            candidate=candidate_summary.get("wall_sec"),
+            higher_is_better=False,
+            tolerance=latent_tol,
+        )
+        return errors
+    if scenario == "long_draft":
+        _compare_number(
+            errors,
+            label=f"{label} max_pg_tx_age_sec",
+            baseline=baseline_summary.get("max_pg_tx_age_sec"),
+            candidate=candidate_summary.get("max_pg_tx_age_sec"),
+            higher_is_better=False,
+            tolerance=latent_tol,
+        )
+        return errors
+    if scenario == "cleanup_50_122_per_sec":
+        base_rates = baseline_summary.get("rates")
+        cand_rates = candidate_summary.get("rates")
+        if not isinstance(base_rates, Mapping) or not isinstance(cand_rates, Mapping):
+            return [f"{label} rates missing"]
+        if set(base_rates) != set(cand_rates):
+            return [f"{label} rate set differs"]
+        for rate in sorted(base_rates):
+            base_rate = base_rates[rate]
+            cand_rate = cand_rates[rate]
+            if not cand_rate.get("backlog_converged"):
+                errors.append(f"{label}.{rate} backlog did not converge")
+            _compare_number(
+                errors,
+                label=f"{label}.{rate} throughput_per_sec",
+                baseline=base_rate.get("throughput_per_sec"),
+                candidate=cand_rate.get("throughput_per_sec"),
+                higher_is_better=True,
+                tolerance=throughput_tol,
+            )
+            base_converged = bool(base_rate.get("backlog_converged"))
+            candidate_converged = bool(cand_rate.get("backlog_converged"))
+            if not base_converged and candidate_converged:
+                # Baseline could not drain the same arrival rate; compare work-normalized
+                # WAL instead of total WAL/latency (baseline did far less cleanup work).
+                base_rows = base_rate.get("cleaned_total")
+                cand_rows = cand_rate.get("cleaned_total")
+                base_wal = base_rate.get("pg_wal_bytes")
+                cand_wal = cand_rate.get("pg_wal_bytes")
+                if (
+                    isinstance(base_rows, (int, float))
+                    and isinstance(cand_rows, (int, float))
+                    and base_rows > 0
+                    and cand_rows > 0
+                    and isinstance(base_wal, (int, float))
+                    and isinstance(cand_wal, (int, float))
+                ):
+                    _compare_number(
+                        errors,
+                        label=f"{label}.{rate} pg_wal_bytes_per_cleaned",
+                        baseline=float(base_wal) / float(base_rows),
+                        candidate=float(cand_wal) / float(cand_rows),
+                        higher_is_better=False,
+                        tolerance=io_tol,
+                    )
+                continue
+            for field in ("sweep_ms_p95", "sweep_ms_p99"):
+                _compare_number(
+                    errors,
+                    label=f"{label}.{rate} {field}",
+                    baseline=base_rate.get(field),
+                    candidate=cand_rate.get(field),
+                    higher_is_better=False,
+                    tolerance=latent_tol,
+                )
+            if base_rate.get("pg_wal_bytes") is not None:
+                _compare_number(
+                    errors,
+                    label=f"{label}.{rate} pg_wal_bytes",
+                    baseline=base_rate.get("pg_wal_bytes"),
+                    candidate=cand_rate.get("pg_wal_bytes"),
+                    higher_is_better=False,
+                    tolerance=io_tol,
+                )
+        return errors
+    if scenario == "egress_artifact_registration":
+        for field in ("logical_io_bytes", "sql_calls", "transactions"):
+            _compare_number(
+                errors,
+                label=f"{label} {field}",
+                baseline=baseline_summary.get(field),
+                candidate=candidate_summary.get(field),
+                higher_is_better=False,
+                tolerance=io_tol,
+            )
+        _compare_number(
+            errors,
+            label=f"{label} wall_sec",
+            baseline=baseline_summary.get("wall_sec"),
+            candidate=candidate_summary.get("wall_sec"),
+            higher_is_better=False,
+            tolerance=latent_tol,
+        )
+        for field in ("egress_calls", "artifact_registrations"):
+            base_value = baseline_summary.get(field)
+            cand_value = candidate_summary.get(field)
+            if not isinstance(base_value, (int, float)) or not isinstance(cand_value, (int, float)):
+                errors.append(f"{label} {field} invalid")
+            elif cand_value < base_value:
+                errors.append(
+                    f"{label} {field} reduced: baseline={base_value} candidate={cand_value}"
+                )
+        return errors
+    if scenario == "idle_multi_replica":
+        if candidate_summary.get("evidence_queries") not in (0, 0.0):
+            errors.append(
+                f"{label} idle evidence queries must be 0: got {candidate_summary.get('evidence_queries')!r}"
+            )
+        if baseline_summary.get("runtime_replicas") != candidate_summary.get("runtime_replicas"):
+            errors.append(f"{label} runtime_replicas differ")
+        for field in ("idle_pg_queries", "idle_commits"):
+            _compare_number(
+                errors,
+                label=f"{label} {field}",
+                baseline=baseline_summary.get(field),
+                candidate=candidate_summary.get(field),
+                higher_is_better=False,
+                tolerance=latent_tol,
+            )
+        return errors
+    if scenario == "retained_100k_500k":
+        base_levels = baseline_summary.get("levels")
+        cand_levels = candidate_summary.get("levels")
+        if not isinstance(base_levels, Mapping) or not isinstance(cand_levels, Mapping):
+            return [f"{label} levels missing"]
+        if set(base_levels) != set(cand_levels):
+            return [f"{label} level set differs"]
+        for level in sorted(base_levels):
+            _compare_number(
+                errors,
+                label=f"{label}.{level} recovery_sec",
+                baseline=base_levels[level].get("recovery_sec"),
+                candidate=cand_levels[level].get("recovery_sec"),
+                higher_is_better=False,
+                tolerance=latent_tol,
+            )
+        return errors
+    # Other scenario-specific summaries must at least provide comparable numeric fields.
+    for field in ("throughput", "latency_ms", "pg_io_bytes"):
+        if field in baseline_summary and field in candidate_summary:
+            _compare_number(
+                errors,
+                label=f"{label} {field}",
+                baseline=baseline_summary[field],
+                candidate=candidate_summary[field],
+                higher_is_better=field == "throughput",
+                tolerance=latent_tol if field != "throughput" else throughput_tol,
+            )
+    return errors
+
+
+def _scenario_baseline_errors(
+    *,
+    scenario: str,
+    entry: Mapping[str, Any],
+    candidate_summary: Mapping[str, Any],
+    manifest_dir: Path,
+    manifest_environment: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    candidate_source: Mapping[str, str],
+) -> list[str]:
+    baseline = entry.get("baseline")
+    if not isinstance(baseline, Mapping):
+        return [f"scenario[{scenario}] unverified: missing comparable baseline artifact"]
+    label = f"scenario[{scenario}] baseline"
+    checked, errors = _check_artifact_entry(
+        baseline, label=label, index=0, manifest_dir=manifest_dir
+    )
+    if checked is None:
+        return errors
+    errors.extend(
+        _baseline_source_binding_errors(
+            checked, label=label, current_source=candidate_source
+        )
+    )
+    if scenario in RAW_WRAPPED_SCENARIOS:
+        raw = checked.get("raw_artifact")
+        if not isinstance(raw, Mapping):
+            errors.append(f"{label} raw_artifact missing for comparable wrapper")
+        else:
+            raw_doc, raw_errors = _check_artifact_entry(
+                raw, label=f"{label} raw", index=0, manifest_dir=manifest_dir
+            )
+            errors.extend(raw_errors)
+            if raw_doc is not None:
+                errors.extend(
+                    _baseline_source_binding_errors(
+                        raw_doc,
+                        label=f"{label} raw",
+                        current_source=candidate_source,
+                    )
+                )
+                wrapper_source = checked.get("source")
+                raw_source = raw_doc.get("source")
+                if isinstance(wrapper_source, Mapping) and isinstance(raw_source, Mapping):
+                    if wrapper_source.get("digest") != raw_source.get("digest"):
+                        errors.append(f"{label} wrapper source digest differs from raw artifact")
+    if checked.get("scenario") not in (None, scenario):
+        errors.append(f"{label} scenario mismatch: {checked.get('scenario')!r}")
+    if checked.get("environment") != manifest_environment:
+        errors.append(f"{label} environment differs from manifest")
+    summary = checked.get("summary")
+    if not isinstance(summary, Mapping):
+        errors.append(f"{label} summary missing")
+        return errors
+    errors.extend(
+        _scenario_compare_errors(
+            scenario=scenario,
+            baseline_summary=summary,
+            candidate_summary=candidate_summary,
+            policy=policy,
+        )
+    )
+    return errors
+
+
 def _scenario_artifact_errors(
     entry: Any,
     *,
@@ -253,7 +705,9 @@ def _scenario_artifact_errors(
     expected_mode: str,
     required_fields: Sequence[str],
     manifest_dir: Path,
+    manifest_environment: Mapping[str, Any],
     current_source: Mapping[str, str],
+    policy: Mapping[str, Any],
 ) -> tuple[list[str], dict[str, Any] | None]:
     prefix = f"scenario[{scenario}]"
     if not isinstance(entry, Mapping):
@@ -282,8 +736,18 @@ def _scenario_artifact_errors(
         errors.append(
             f"{prefix} artifact scenario_mode mismatch: {checked.get('scenario_mode')!r}"
         )
+    if checked.get("environment") != manifest_environment:
+        errors.append(f"{prefix} artifact environment differs from manifest")
     errors.extend(
         _source_binding_errors(checked, label=f"{prefix} artifact", current_source=current_source)
+    )
+    errors.extend(
+        _raw_provenance_errors(
+            checked,
+            prefix=prefix,
+            manifest_dir=manifest_dir,
+            current_source=current_source,
+        )
     )
     summary = checked.get("summary")
     if not isinstance(summary, Mapping):
@@ -292,11 +756,28 @@ def _scenario_artifact_errors(
         for field in required_fields:
             if field not in summary or summary[field] is None:
                 errors.append(f"{prefix} summary missing required field {field!r}")
+        if expected_mode == "normal" and scenario in COMPARABLE_NORMAL_SCENARIOS:
+            errors.extend(
+                _scenario_baseline_errors(
+                    scenario=scenario,
+                    entry=entry,
+                    candidate_summary=summary,
+                    manifest_dir=manifest_dir,
+                    manifest_environment=manifest_environment,
+                    policy=policy,
+                    candidate_source=current_source,
+                )
+            )
     return errors, checked
 
 
 def _scenario_coverage_errors(
-    manifest: Mapping[str, Any], *, manifest_dir: Path, current_source: Mapping[str, str]
+    manifest: Mapping[str, Any],
+    *,
+    manifest_dir: Path,
+    manifest_environment: Mapping[str, Any],
+    current_source: Mapping[str, str],
+    policy: Mapping[str, Any],
 ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
     coverage = manifest.get("scenario_coverage")
     if not isinstance(coverage, Mapping):
@@ -320,7 +801,9 @@ def _scenario_coverage_errors(
             expected_mode=expected_mode,
             required_fields=required_fields,
             manifest_dir=manifest_dir,
+            manifest_environment=manifest_environment,
             current_source=current_source,
+            policy=policy,
         )
         bucket.extend(errors)
         if document is not None and isinstance(entry, Mapping):
@@ -413,6 +896,14 @@ def verify_manifest(manifest_path: Path) -> dict[str, Any]:
                         current_source=current_source,
                     )
                 )
+            else:
+                failures.extend(
+                    _baseline_source_binding_errors(
+                        document,
+                        label=f"{label}[{index}]",
+                        current_source=current_source,
+                    )
+                )
             documents[label].append(document)
             digests.append(
                 {
@@ -424,8 +915,13 @@ def verify_manifest(manifest_path: Path) -> dict[str, Any]:
                 }
             )
 
+    policy = manifest.get("policy") if isinstance(manifest.get("policy"), Mapping) else {}
     normal_errors, fault_errors, scenario_artifacts = _scenario_coverage_errors(
-        manifest, manifest_dir=manifest_path.parent, current_source=current_source
+        manifest,
+        manifest_dir=manifest_path.parent,
+        manifest_environment=manifest.get("environment") or {},
+        current_source=current_source,
+        policy=policy,
     )
     if failures:
         return {

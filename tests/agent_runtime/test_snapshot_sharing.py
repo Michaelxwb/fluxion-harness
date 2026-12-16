@@ -367,3 +367,60 @@ async def test_two_runs_with_identical_content_share_one_snapshot_row(
             .where(RuntimeSnapshot.tenant_id == tenant.tenant_id)
         )
     assert count == 2 and rows == 1
+
+async def test_cleanup_filters_references_before_limit_no_starvation(
+    isolated_datastore,
+) -> None:
+    factory = get_session_factory()
+    now = datetime.now(UTC)
+    tenant_id = f"tenant-starve-{uuid.uuid4().hex}"
+    conversation_id, user_id, agent_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with factory() as session, session.begin():
+        referenced = await RuntimeSnapshotStore(session).insert_shared(
+            build_snapshot(tenant_id=tenant_id, resolved=_resolved(instructions="ref"))
+        )
+        unreferenced = await RuntimeSnapshotStore(session).insert_shared(
+            build_snapshot(tenant_id=tenant_id, resolved=_resolved(instructions="free"))
+        )
+        await session.execute(
+            sa.update(RuntimeSnapshot)
+            .where(RuntimeSnapshot.id == referenced.id)
+            .values(create_time=now - timedelta(days=3))
+        )
+        await session.execute(
+            sa.update(RuntimeSnapshot)
+            .where(RuntimeSnapshot.id == unreferenced.id)
+            .values(create_time=now - timedelta(days=2))
+        )
+        session.add(
+            Conversation(
+                id=conversation_id,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                agent_id=agent_id,
+            )
+        )
+        await session.flush()
+        session.add(
+            RunRecord(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                agent_id=agent_id,
+                snapshot_id=referenced.id,
+                status="COMPLETED",
+                input_text="ref",
+                trace_id=uuid.uuid4().hex,
+            )
+        )
+    async with factory() as session, session.begin():
+        removed = await cleanup_unreferenced_snapshots(
+            session,
+            tenant_id=tenant_id,
+            older_than=now - timedelta(days=1),
+            limit=1,
+        )
+    assert removed == 1
+    async with factory() as session:
+        assert await session.get(RuntimeSnapshot, unreferenced.id) is None
+        assert await session.get(RuntimeSnapshot, referenced.id) is not None

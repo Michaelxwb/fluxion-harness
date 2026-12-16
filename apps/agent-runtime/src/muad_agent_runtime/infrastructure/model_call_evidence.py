@@ -204,8 +204,10 @@ def _validate_replay(existing: EvidenceRecord, incoming: EvidenceRecord) -> None
         raise EvidenceRejected(REASON_IDENTITY_MISMATCH, "attempt identity is frozen")
     if existing.deadline_at != incoming.deadline_at:
         raise EvidenceRejected(REASON_DEADLINE_CHANGED, "attempt deadline cannot be changed")
-    if existing.state == "SETTLED":
-        raise EvidenceRejected(REASON_STATE_CONFLICT, "attempt already settled")
+    if existing.state != "ACTIVE":
+        raise EvidenceRejected(
+            REASON_STATE_CONFLICT, f"attempt state {existing.state} cannot be replayed"
+        )
 
 
 def _row_to_record(row: ModelCallEvidence) -> EvidenceRecord:
@@ -287,17 +289,25 @@ def _identity_check(row: ModelCallEvidence, request: EvidenceFinalization) -> No
         raise EvidenceRejected(REASON_EPOCH_MISMATCH, "epoch mismatch")
 
 
-def _settlement_shape(row: ModelCallEvidence, request: EvidenceFinalization) -> None:
+def _validate_settlement_request_shape(request: EvidenceFinalization) -> None:
     usage = _usage_of_request(request)
     if request.outcome == "NOT_SENT":
         if usage is not None or request.completion_proof is not None:
             raise EvidenceRejected(REASON_INVALID, "NOT_SENT must not carry usage/proof")
         if not request.trusted_not_sent:
             raise EvidenceRejected(REASON_NOT_SENT_REJECTED, "NOT_SENT requires trusted proof")
-        if row.state == "UNKNOWN" and not request.internal_reconcile:
-            raise EvidenceRejected(REASON_NOT_SENT_REJECTED, "public API rejects UNKNOWN+NOT_SENT")
     elif request.completion_proof is None:
         raise EvidenceRejected(REASON_COMPLETION_REQUIRED, "terminal outcome requires completion proof")
+
+
+def _settlement_shape(row: ModelCallEvidence, request: EvidenceFinalization) -> None:
+    _validate_settlement_request_shape(request)
+    if (
+        request.outcome == "NOT_SENT"
+        and row.state == "UNKNOWN"
+        and not request.internal_reconcile
+    ):
+        raise EvidenceRejected(REASON_NOT_SENT_REJECTED, "public API rejects UNKNOWN+NOT_SENT")
 
 
 def _usage_tuple(usage: ModelTokenUsage | None) -> tuple[int, int] | None:
@@ -455,6 +465,7 @@ class ModelCallEvidenceStore:
 
     async def finalize(self, session: AsyncSession, request: EvidenceFinalization) -> EvidenceResult:
         _validate_finalization(request)
+        _validate_settlement_request_shape(request)
         now_expr = sa.func.statement_timestamp()
         min_interval = sa.text(
             "make_interval(secs => :min_retention_sec)"

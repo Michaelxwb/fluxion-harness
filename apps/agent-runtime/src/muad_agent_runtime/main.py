@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, cast
 
@@ -85,6 +86,7 @@ from .infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from .infrastructure.http_clients import RuntimeHttpPools, build_runtime_http_pools
 from .infrastructure.notification_publisher import close_notification_publisher
 from .infrastructure.platform_settings_client import ConsolePlatformSettingsClient
+from .infrastructure.runtime_snapshot_store import cleanup_unreferenced_snapshots
 from .metrics import (
     DB_PROBE_SECONDS,
     EVENT_LOOP_LAG_SECONDS,
@@ -313,6 +315,26 @@ async def _retention_tick(
         return
     record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "retention"})
     logger.info("webchat_retention_loop_tick", extra={"summary": report.summary()})
+    # 共享快照的无引用超期行复用同一 retention 入口（独立短事务；有引用行由 SQL 排除）。
+    if leader_check is None or await leader_check():
+        try:
+            async with get_session_factory()() as session, session.begin():
+                snapshots_removed = await cleanup_unreferenced_snapshots(
+                    session,
+                    tenant_id=tenant_id,
+                    older_than=datetime.now(UTC) - timedelta(days=1),
+                )
+        except Exception:
+            record_outcome(
+                RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "snapshot_cleanup"}
+            )
+            logger.exception("runtime_snapshot_cleanup_failed")
+        else:
+            if snapshots_removed:
+                logger.info(
+                    "runtime_snapshot_cleanup_tick",
+                    extra={"removed": snapshots_removed},
+                )
     # Task 产物的回收由 Runtime owner 做（Worker 不跨 schema 直写）；字节删除在两次短事务
     # 之间，不持行锁，因此与上面的清理分开、各自成败（§3.5.11，TASK-031）。
     if leader_check is not None and not await leader_check():

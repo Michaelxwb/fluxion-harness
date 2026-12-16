@@ -25,7 +25,7 @@ console_api_requests_total{path="/metrics",status="200"} 1
 # TYPE console_http_pool_wait_total counter
 # TYPE db_statements_total gauge
 db_statements_total{service="console-platform",stage="bg:unlabeled"} 3
-db_statements_total{service="console-platform",stage="console"} 1085
+db_statements_total{service="console-platform",stage="console"} 1086
 # TYPE db_transactions_total gauge
 db_transactions_total{service="console-platform",stage="bg:unlabeled"} 3
 db_transactions_total{service="console-platform",stage="console"} 395

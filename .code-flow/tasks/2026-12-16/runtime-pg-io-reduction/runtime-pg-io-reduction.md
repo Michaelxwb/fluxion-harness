@@ -1185,7 +1185,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 - **Source**: runtime-pg-io-reduction.backend.design.md#2.5.3 非功能指标, #3.7 性能设计/可靠性, #4 部署与运维; PRD NFR-PERF-01/NFR-REL-01
 - **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, S-08, S-09, S-10, E-01, E-02, E-03, E-04, E-05, E-06, E-07, E-08, E-09, E-10, E-11, E-12, B-01, B-02, B-03, B-04, B-05, B-06
 - **Spec-Refs**: test/harness-test#RULE-test-001, model/harness-model, worker/harness-worker#RULE-worker-001
-- **Paths**: scripts/verify_runtime_pg_io_perf_gate.py, .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/current-baseline.md, .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/**, scripts/regen_config_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/test_configuration_inventory.py
+- **Paths**: scripts/verify_runtime_pg_io_perf_gate.py, scripts/capacity/smoke_report.py, .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/current-baseline.md, .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/**, scripts/regen_config_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/test_configuration_inventory.py, tests/agent_runtime/test_runtime_pg_io_baseline.py, tests/acceptance/capacity/**
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -1262,7 +1262,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 主动清理、保留量上限与恢复加固（v0.8/v0.9）, #3.7 性能设计/可靠性设计; NFR-CAP-01, NFR-REL-01
 - **Scenarios**: B-01, B-02
 - **Spec-Refs**: model/harness-model, test/harness-test#RULE-test-001
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/model_control_sweep.py, apps/agent-runtime/src/muad_agent_runtime/application/model_control_recovery.py, apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_lua.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_store.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py, packages/contracts/src/muad_contracts/model_control.py, packages/common/src/muad_common/settings.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, scripts/verify_runtime_pg_io_perf_gate.py, .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/**, tests/agent_runtime/test_model_control_sweep.py, tests/agent_runtime/test_model_control_lua.py, tests/agent_runtime/test_model_control_recovery.py, tests/agent_runtime/test_model_control_cluster.py, tests/agent_runtime/test_model_capacity_reserve_settle.py, tests/agent_runtime/test_completion_evidence.py, tests/agent_runtime/test_model_control_cleanup_capacity.py, tests/test_configuration_inventory.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/model_control_sweep.py, apps/agent-runtime/src/muad_agent_runtime/application/model_control_recovery.py, apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_lua.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_store.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py, packages/contracts/src/muad_contracts/model_control.py, packages/common/src/muad_common/settings.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, scripts/verify_runtime_pg_io_perf_gate.py, .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/**, tests/agent_runtime/test_model_control_sweep.py, tests/agent_runtime/test_model_control_lua.py, tests/agent_runtime/test_model_control_recovery.py, tests/agent_runtime/test_model_control_cluster.py, tests/agent_runtime/test_model_capacity_reserve_settle.py, tests/agent_runtime/test_completion_evidence.py, tests/agent_runtime/test_model_control_cleanup_capacity.py, tests/agent_runtime/test_model_call_evidence.py, tests/test_configuration_inventory.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -1297,7 +1297,8 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
       "uv", "run", "python", "-m", "pytest", "-q", "-rs",
       "tests/agent_runtime/test_model_control_recovery.py",
       "tests/agent_runtime/test_model_capacity_reserve_settle.py",
-      "tests/agent_runtime/test_completion_evidence.py"
+      "tests/agent_runtime/test_completion_evidence.py",
+      "tests/agent_runtime/test_model_call_evidence.py"
     ],
     "timeout": 600,
     "parallel": true

@@ -11,6 +11,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENT_DIR = REPO_ROOT / ".code-flow/tasks/2026-12-16/runtime-pg-io-reduction"
 BASELINE_SCRIPT = REQUIREMENT_DIR / "baseline/run_profile_baseline.py"
+VERIFIER_SCRIPT = REPO_ROOT / "scripts/verify_runtime_pg_io_perf_gate.py"
 OLD_BASELINE = REQUIREMENT_DIR / "baseline/current-baseline.json"
 PG_PROBE = REPO_ROOT / "scripts/probe_runtime_pg.py"
 REDIS_PROBE = REPO_ROOT / "scripts/probe_runtime_redis_control.py"
@@ -28,6 +29,86 @@ def _load_module(name: str, path: Path) -> Any:
 @pytest.fixture(scope="module")
 def baseline_mod() -> Any:
     return _load_module("runtime_pg_io_baseline_under_test", BASELINE_SCRIPT)
+
+
+@pytest.fixture(scope="module")
+def verifier_mod() -> Any:
+    return _load_module("runtime_pg_io_verifier_under_test", VERIFIER_SCRIPT)
+
+
+def test_verifier_capacity_compare_rejects_first_delta_regression(
+    verifier_mod: Any,
+) -> None:
+    policy = {
+        "latency_tolerance_fraction": 0.1,
+        "throughput_tolerance_fraction": 0.0,
+        "min_io_reduction_fraction": 0.05,
+    }
+    baseline = {
+        "users": 400,
+        "completed": 400,
+        "system_error_ratio": 0.0,
+        "wall_seconds": 32.0,
+        "admission_p95_ms": 100.0,
+        "first_delta_p95_ms": 1000.0,
+    }
+    candidate = {**baseline, "first_delta_p95_ms": 5000.0}
+    errors = verifier_mod._capacity_compare_errors(
+        label="scenario[capacity_400_600_800].400",
+        baseline=baseline,
+        candidate=candidate,
+        policy=policy,
+    )
+    assert any("first_delta_p95_ms" in item for item in errors)
+
+
+def test_verifier_compare_rejects_reduced_egress_and_idle_evidence_query(
+    verifier_mod: Any,
+) -> None:
+    policy = {"latency_tolerance_fraction": 0.1}
+    egress_errors = verifier_mod._scenario_compare_errors(
+        scenario="egress_artifact_registration",
+        baseline_summary={
+            "logical_io_bytes": 100.0,
+            "sql_calls": 10.0,
+            "transactions": 5.0,
+            "wall_sec": 2.0,
+            "egress_calls": 8,
+            "artifact_registrations": 5,
+        },
+        candidate_summary={
+            "logical_io_bytes": 90.0,
+            "sql_calls": 9.0,
+            "transactions": 4.0,
+            "wall_sec": 1.5,
+            "egress_calls": 7,
+            "artifact_registrations": 5,
+        },
+        policy=policy,
+    )
+    assert any("egress_calls reduced" in item for item in egress_errors)
+    idle_errors = verifier_mod._scenario_compare_errors(
+        scenario="idle_multi_replica",
+        baseline_summary={"runtime_replicas": 2, "idle_pg_queries": 100, "idle_commits": 5},
+        candidate_summary={
+            "runtime_replicas": 2,
+            "idle_pg_queries": 90,
+            "idle_commits": 4,
+            "evidence_queries": 3,
+        },
+        policy=policy,
+    )
+    assert any("idle evidence queries must be 0" in item for item in idle_errors)
+
+
+def test_verifier_baseline_source_rejects_current_candidate_digest(
+    verifier_mod: Any,
+) -> None:
+    current = {"digest": "candidate-digest", "revision": "abc"}
+    errors = verifier_mod._baseline_source_binding_errors(
+        {"source": current}, label="baseline", current_source=current
+    )
+    assert any("current candidate source digest" in item for item in errors)
 
 
 @pytest.fixture(scope="module")
@@ -301,6 +382,16 @@ def test_compare_rejects_repeated_latency_and_throughput_regression(baseline_mod
     assert report["passed"] is False
     assert any("latency" in item for item in report["failures"])
     assert any("throughput" in item for item in report["failures"])
+
+
+def test_compare_rejects_single_dominant_latency_regression(baseline_mod: Any) -> None:
+    base, cand = _pair(
+        baseline_mod,
+        candidate_overrides=[{"wall_sec": 10.0}, {"wall_sec": 30.0}],
+    )
+    report = baseline_mod.compare_run_artifacts(base, cand)
+    assert report["passed"] is False
+    assert any("latency" in item for item in report["failures"])
 
 
 def test_compare_rejects_cheating_and_failure_status(baseline_mod: Any) -> None:

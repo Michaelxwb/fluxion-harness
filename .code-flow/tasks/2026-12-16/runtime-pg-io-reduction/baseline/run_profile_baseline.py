@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -577,9 +578,29 @@ def build_tool_sequence(
     draft_key: str,
     tool_count: int | None = None,
     long_draft_sec: int = 0,
+    mcp_key: str | None = None,
 ) -> list[ScriptedCall]:
     """线上工具分布：read 6 + search 10 + skill_draft 1 + execute(ws 80/draft 94/skill 2)。"""
     calls: list[ScriptedCall] = []
+    if mcp_key is not None:
+        calls.append(ScriptedCall(
+            "execute_workspace", "execute",
+            {"target": "workspace", "command": "printf 'artifact body' > report.txt"},
+        ))
+        for index in range(8):
+            calls.append(ScriptedCall(
+                "mcp_probe", f"mcp::{mcp_key}::probe_tool_1", {"query": f"egress-{index}"},
+            ))
+        for index in range(4):
+            calls.append(ScriptedCall(
+                "write_artifact", "write_artifact",
+                {"content": f"artifact {index}", "filename": f"note-{index}.md"},
+            ))
+        for _ in range(2):
+            calls.append(ScriptedCall(
+                "deliver_artifact", "deliver_artifact", {"path": "report.txt"},
+            ))
+        return calls
     for _ in range(6):
         calls.append(
             ScriptedCall(
@@ -1075,6 +1096,77 @@ def _seed_draft(stack: CapacityStack, seeded: SeededDelivery, draft_key: str) ->
     return draft_id
 
 
+def _start_mcp_probe() -> tuple[str, Any]:
+    import uvicorn
+
+    from tests.e2e.mcp_probe_app import app as mcp_app
+
+    config = uvicorn.Config(mcp_app, host="127.0.0.1", port=0, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not server.started:
+        raise RuntimeError("mcp probe failed to start")
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return f"http://127.0.0.1:{port}", server
+
+
+def _stop_mcp_probe(server: Any) -> None:
+    server.should_exit = True
+
+
+def _seed_mcp(
+    database_url: str, *, tenant_id: str, agent_id: uuid.UUID, mcp_url: str
+) -> str:
+    from muad_console_platform.infrastructure.models.mcp import AgentMcpBinding, McpServer
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    key = f"baseline-mcp-{uuid.uuid4().hex[:8]}"
+    secret = f"baseline-mcp-secret-{uuid.uuid4().hex[:8]}"
+
+    async def seed() -> None:
+        engine = create_async_engine(database_url)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory() as session:
+                mcp = McpServer(
+                    tenant_id=tenant_id,
+                    key=key,
+                    name="Baseline MCP",
+                    endpoint=f"{mcp_url}/mcp",
+                    auth_secret=secret,
+                    user_scope="ALL",
+                    enabled=True,
+                    connection_status="CONNECTED",
+                    tool_catalog_json=[
+                        {
+                            "name": "probe_tool_1",
+                            "description": "Probe tool 1",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string"}},
+                                "required": ["query"],
+                            },
+                            "effect": "READ",
+                        }
+                    ],
+                    tool_catalog_hash="sha256:" + "b" * 64,
+                    tool_catalog_revision=1,
+                )
+                session.add(mcp)
+                await session.flush()
+                session.add(AgentMcpBinding(agent_id=agent_id, mcp_server_id=mcp.id))
+                await session.commit()
+        finally:
+            await engine.dispose()
+
+    run_async(seed)
+    return key
+
+
 def _seed_platform_settings() -> dict[str, Any]:
     return {
         "agent": {"max_turns": 300, "max_tool_calls": 300, "deadline_ms": 3_600_000},
@@ -1290,6 +1382,10 @@ async def _measure_redis_control_scripts(
     redis_url: str, *, cycles: int = 60
 ) -> dict[str, Any]:
     """Measure real model-control reserve/renew/settle Lua round trips (isolated Redis)."""
+    if importlib.util.find_spec(
+        "muad_agent_runtime.infrastructure.model_control_store"
+    ) is None:
+        return {}
     import redis.asyncio as redis_async
     from muad_agent_runtime.infrastructure.model_control_store import (
         Candidate,
@@ -1729,11 +1825,13 @@ def _repeated_regression(
         threshold = base_median * (1.0 + tolerance)
         worse = [value > threshold for value in candidate_values]
         regressed = cand_median > threshold
-    if regressed and sum(1 for item in worse if item) >= min_repeats:
+    if regressed:
         direction = "below" if higher_is_better else "above"
         return [
             f"repeatable {label} regression: candidate median {cand_median:.4f} "
-            f"{direction} baseline median {base_median:.4f} (tolerance={tolerance})"
+            f"{direction} baseline median {base_median:.4f} "
+            f"(tolerance={tolerance}, "
+            f"worse_repeats={sum(1 for item in worse if item)}/{len(candidate_values)})"
         ]
     return []
 
@@ -1869,6 +1967,7 @@ def ensure_output_writable(path: Path, *, allow_overwrite: bool) -> None:
 
 
 def run_profile(args: argparse.Namespace) -> dict[str, Any]:
+    source_at_collection = source_metadata()
     output_path = Path(args.output).resolve()
     ensure_output_writable(output_path, allow_overwrite=bool(getattr(args, "allow_overwrite", False)))
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1878,6 +1977,8 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
     probe: ScriptedProbeServer | None = None
     monitor: RunMonitor | None = None
     disk_monitor: HostDiskMonitor | None = None
+    mcp_server: Any = None
+    mcp_key: str | None = None
     result: dict[str, Any] = {}
     started_at = datetime.now(UTC).isoformat()
     try:
@@ -1911,6 +2012,14 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 os.environ.pop("REDIS_URL", None)
             else:
                 os.environ["REDIS_URL"] = previous_redis_url
+        if str(getattr(args, "scenario", "")) == "egress_artifact_registration":
+            mcp_url, mcp_server = _start_mcp_probe()
+            mcp_key = _seed_mcp(
+                datastore.database_url,
+                tenant_id=stack.tenant_id,
+                agent_id=seeded.agent_id,
+                mcp_url=mcp_url,
+            )
         stack.start()
         draft_key = "baseline-draft"
         draft_id = _seed_draft(stack, seeded, draft_key)
@@ -1928,6 +2037,7 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             draft_key=draft_key,
             tool_count=getattr(args, "tool_count", None),
             long_draft_sec=int(getattr(args, "long_draft_sec", 0) or 0),
+            mcp_key=mcp_key,
         )
         probe = ScriptedProbeServer(calls)
         probe.start()
@@ -2011,6 +2121,11 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
         )[0]
         events = _event_counts(datastore.database_url, run_id)
         audits = _audit_counts(datastore.database_url, run_id, stack.tenant_id)
+        artifact_count = db_scalar(
+            datastore.database_url,
+            "SELECT count(*) FROM runtime.artifact WHERE run_id = $1",
+            run_id,
+        )
         monitor_stats = {
             "samples": monitor.samples,
             "poll_count": monitor.poll_count,
@@ -2246,7 +2361,7 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             "schema_version": BASELINE_SCHEMA_VERSION,
             "scenario": str(getattr(args, "scenario", "single_run_195_193")),
             "scenario_mode": str(getattr(args, "scenario_mode", "normal")),
-            "source": source_metadata(),
+            "source": source_at_collection,
             "environment": environment,
             "captured_at": started_at,
             "profile": {
@@ -2254,8 +2369,16 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 "model_calls_planned": len(calls) + 1,
                 "tool_mix": dict(Counter(call.kind for call in calls)),
                 "scripted_model_latency_ms": 0,
-                "tool_commands": "true (one draft marker write); SYNC skill sleep_sec=0",
-                "notes": "无 deliver_artifact 与外部 egress（240 次）审计路径；ctx compaction 未触发",
+                "tool_commands": (
+                    "workspace writes report.txt; deliver_artifact; MCP probe egress"
+                    if mcp_key is not None
+                    else "true (one draft marker write); SYNC skill sleep_sec=0"
+                ),
+                "notes": (
+                    "真实 MCP egress + write_artifact/deliver_artifact 产物登记"
+                    if mcp_key is not None
+                    else "无 deliver_artifact 与外部 egress（240 次）审计路径；ctx compaction 未触发"
+                ),
             },
             "run": {
                 "run_id": str(run_id),
@@ -2267,6 +2390,7 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 "events_total": sum(events.values()),
                 "events_by_type": events,
                 "audits": audits,
+                "artifact_registrations": int(artifact_count or 0),
             },
             "idle_window": {
                 "sec": round(idle_sec, 3),
@@ -2368,6 +2492,8 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
             monitor.join(timeout=10.0)
         if probe is not None:
             probe.stop()
+        if mcp_server is not None:
+            _stop_mcp_probe(mcp_server)
         if stack is not None:
             try:
                 stack.teardown()

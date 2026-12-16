@@ -211,6 +211,11 @@ class RuntimeSnapshotStore:
         """Physically delete expired shared rows with no references in any of the three tables."""
         if limit <= 0:
             raise ValueError("snapshot cleanup limit must be positive")
+        referenced = (
+            sa.exists().where(RunRecord.snapshot_id == RuntimeSnapshot.id)
+            | sa.exists().where(RunContinuation.snapshot_id == RuntimeSnapshot.id)
+            | sa.exists().where(MemoryConsolidationJob.snapshot_id == RuntimeSnapshot.id)
+        )
         candidates = list(
             await self._session.scalars(
                 sa.select(RuntimeSnapshot.id)
@@ -218,6 +223,7 @@ class RuntimeSnapshotStore:
                     RuntimeSnapshot.tenant_id == tenant_id,
                     RuntimeSnapshot.is_deleted.is_(False),
                     RuntimeSnapshot.create_time < older_than,
+                    ~referenced,
                 )
                 .order_by(RuntimeSnapshot.create_time, RuntimeSnapshot.id)
                 .limit(limit)
@@ -225,23 +231,15 @@ class RuntimeSnapshotStore:
             )
         )
         removed = 0
-        for snapshot_id in candidates:
-            referenced = await self._session.scalar(
-                sa.select(
-                    sa.exists().where(RunRecord.snapshot_id == snapshot_id)
-                    | sa.exists().where(RunContinuation.snapshot_id == snapshot_id)
-                    | sa.exists().where(MemoryConsolidationJob.snapshot_id == snapshot_id)
-                )
-            )
-            if referenced:
-                continue
+        if candidates:
             result = await self._session.execute(
                 sa.delete(RuntimeSnapshot).where(
-                    RuntimeSnapshot.id == snapshot_id,
+                    RuntimeSnapshot.id.in_(candidates),
                     RuntimeSnapshot.tenant_id == tenant_id,
+                    RuntimeSnapshot.is_deleted.is_(False),
                 )
             )
-            removed += int(result.rowcount or 0)
+            removed = int(result.rowcount or 0)
         if removed:
             logger.info(
                 "runtime_snapshot_cleanup",

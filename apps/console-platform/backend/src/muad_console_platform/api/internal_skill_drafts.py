@@ -85,6 +85,7 @@ class DraftApplyRequest(BaseModel):
     owner_user_id: uuid.UUID
     agent_id: uuid.UUID
     expected_revision: int = Field(ge=1)
+    owner_token: str | None = Field(default=None, min_length=1, max_length=128)
     changes: list[DraftChangePayload] = Field(default_factory=list, max_length=10000)
     deletions: list[str] = Field(default_factory=list, max_length=10000)
 
@@ -228,6 +229,7 @@ async def apply_draft_changes(
         payload.agent_id,
         draft_id,
         expected_revision=payload.expected_revision,
+        owner_token=payload.owner_token,
         changes=[_decode_change(change) for change in payload.changes],
         deletions=payload.deletions,
     )

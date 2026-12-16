@@ -273,7 +273,9 @@ def stream_harness(
     stack = build_stack(
         root=root, profile=load_profile(capacity_profile_path), datastore=datastore
     )
-    seeded = seed_delivery_control(datastore.database_url, stack.tenant_id)
+    seeded = seed_delivery_control(
+        datastore.database_url, stack.tenant_id, redis_url=datastore.redis_url
+    )
     stack.start()
     bind_probe_credential(
         datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1"
@@ -495,6 +497,7 @@ def fault_harness(
     seeded = seed_delivery_control(
         datastore.database_url,
         stack.tenant_id,
+        redis_url=datastore.redis_url,
         platform_settings={"task": {"delivery_backoff_base_sec": 1}},
     )
     stack.start()
@@ -864,6 +867,7 @@ def _build_wecom_stack(
         seeded = seed_delivery_control(
             datastore.database_url,
             stack.tenant_id,
+            redis_url=datastore.redis_url,
             artifacts_root=stack.artifacts_root,
             skill_execution_mode="SYNC",
             wecom=True,
@@ -1030,7 +1034,9 @@ def stream_pool_harness(
             }
         },
     )
-    seeded = seed_delivery_control(datastore.database_url, stack.tenant_id)
+    seeded = seed_delivery_control(
+        datastore.database_url, stack.tenant_id, redis_url=datastore.redis_url
+    )
     try:
         stack.start()
         bind_probe_credential(

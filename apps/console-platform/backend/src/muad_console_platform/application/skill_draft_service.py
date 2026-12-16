@@ -166,10 +166,27 @@ class SkillDraftService:
         return {**draft_view(draft), **await self._diagnostics(draft)}
 
     async def _db_now(self) -> datetime:
-        now = await self._session.scalar(select(func.now()))
+        # clock_timestamp(): 行锁等待后的真实执行时刻，不能用事务开始时刻掩盖锁等待。
+        now = await self._session.scalar(select(func.clock_timestamp()))
         if not isinstance(now, datetime):
             raise RuntimeError("database clock unavailable")
         return now
+
+    @staticmethod
+    def _ensure_apply_occupancy(
+        draft: SkillDraft, owner_token: str | None, now: datetime
+    ) -> None:
+        active = (
+            draft.test_lease_owner_token is not None
+            and draft.test_lease_until is not None
+            and draft.test_lease_until > now
+        )
+        if active:
+            if owner_token is None or owner_token != draft.test_lease_owner_token:
+                raise AppError(ErrorCode.DRAFT_TEST_BUSY)
+            return
+        if owner_token is not None:
+            raise AppError(ErrorCode.DRAFT_TEST_BUSY)
 
     @staticmethod
     def _ensure_not_occupied(draft: SkillDraft, now: datetime) -> None:
@@ -347,12 +364,15 @@ class SkillDraftService:
         expected_revision: int,
         changes: Sequence[DraftChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> dict[str, Any]:
         """草稿 Shell 一次性回写：所有变更在同一个 revision CAS 内提交。
 
         先校验全部路径与配额，再推进 revision，最后落盘；任一校验失败不会推进 revision。
+        持有活跃测试占用时必须携带一致的 owner_token，过期执行者不得回写新占用者的草稿。
         """
         draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
+        self._ensure_apply_occupancy(draft, owner_token, await self._db_now())
         await self._ensure_storage(draft)
         if draft.revision != expected_revision:
             raise AppError(ErrorCode.DRAFT_REVISION_CONFLICT)

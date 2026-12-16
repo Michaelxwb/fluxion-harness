@@ -27,10 +27,19 @@ from muad_agent_runtime.infrastructure.model_control_store import ModelControlRe
 from muad_common import process_settings
 from muad_contracts.model_control import (
     lease_key,
-    reservation_id_for,
     reservation_key,
     settled_index_key,
 )
+
+try:
+    from muad_contracts.model_control import reservation_id_for
+except ImportError:  # pre-TASK-019 baseline lacks deterministic id helper
+    from uuid import NAMESPACE_URL, uuid5
+
+    def reservation_id_for(tenant_id: str, attempt_id: uuid.UUID) -> uuid.UUID:
+        return uuid5(
+            NAMESPACE_URL, f"muad:model-reservation:{tenant_id}:{attempt_id}"
+        )
 from redis.asyncio import Redis
 
 HERE = Path(__file__).resolve().parent
@@ -91,6 +100,20 @@ def _percentile(values: list[float], q: float) -> float:
     return ordered[index]
 
 
+async def _environment(
+    conn: asyncpg.Connection, client: Redis
+) -> dict[str, Any]:
+    pg_version = str(await conn.fetchval("SELECT current_setting('server_version')"))
+    block_size = int(await conn.fetchval("SELECT current_setting('block_size')"))
+    info = await client.info("server")
+    return {
+        "pg_version": pg_version,
+        "pg_block_size": block_size,
+        "redis_version": str(info.get("redis_version", "unknown")),
+        "redis_role": str(info.get("role", "master")),
+    }
+
+
 async def _ready_control(store: ModelControlRedisStore, tenant_id: str) -> None:
     owner = f"scenario-ready-{uuid.uuid4().hex}"
     acquired = await store.leader_acquire(
@@ -103,15 +126,24 @@ async def _ready_control(store: ModelControlRedisStore, tenant_id: str) -> None:
     if not acquired.acquired:
         raise RuntimeError("scenario recovery leader unavailable")
     try:
-        state = await store.rebuild_begin(
-            tenant_id, recovery_id=f"scenario-{uuid.uuid4().hex}", owner=owner
-        )
-        await store.rebuild_finish(
-            tenant_id,
-            gen=state.gen,
-            recovery_id=state.recovery_id,
-            owner=owner,
-        )
+        recovery_id = f"scenario-{uuid.uuid4().hex}"
+        try:
+            state = await store.rebuild_begin(
+                tenant_id, recovery_id=recovery_id, owner=owner
+            )
+        except TypeError:  # pre-TASK-019 store has no owner argument
+            state = await store.rebuild_begin(tenant_id, recovery_id=recovery_id)
+        try:
+            await store.rebuild_finish(
+                tenant_id,
+                gen=state.gen,
+                recovery_id=state.recovery_id,
+                owner=owner,
+            )
+        except TypeError:
+            await store.rebuild_finish(
+                tenant_id, gen=state.gen, recovery_id=state.recovery_id
+            )
     finally:
         await store.leader_release(
             tenant_id,
@@ -181,24 +213,29 @@ async def _copy_evidence(
     *,
     key_resource_id: uuid.UUID,
     cleanup_due: bool = False,
-) -> int:
-    now = datetime.now(UTC)
+    fixed_now: datetime | None = None,
+) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    now = fixed_now or datetime.now(UTC)
     records: list[tuple[Any, ...]] = []
+    created: list[tuple[uuid.UUID, uuid.UUID]] = []
     for index in range(count):
         if cleanup_due:
             state = "SETTLED"
         else:
             state = "SETTLED" if index % 20 else ("ACTIVE" if index % 40 else "UNKNOWN")
+        attempt_id = uuid.uuid4()
+        reservation_id = reservation_id_for(tenant_id, attempt_id)
         records.append(
             _evidence_tuple(
                 tenant_id=tenant_id,
-                attempt_id=uuid.uuid4(),
+                attempt_id=attempt_id,
                 state=state,
                 now=now,
                 key_resource_id=key_resource_id,
                 retention_past=cleanup_due,
             )
         )
+        created.append((attempt_id, reservation_id))
         if len(records) >= 10000:
             await conn.copy_records_to_table(
                 "model_call_evidence",
@@ -214,7 +251,7 @@ async def _copy_evidence(
             columns=list(EVIDENCE_COLUMNS),
             schema_name="runtime",
         )
-    return count
+    return created
 
 
 async def _delete_tenant(
@@ -259,8 +296,10 @@ async def _cleanup_rate(
     client: Redis,
     store: ModelControlRedisStore,
     rate: int,
-    seconds: int = 10,
+    tick_interval_sec: int = 30,
+    ticks: int = 2,
 ) -> dict[str, Any]:
+    """真实维护节拍（默认 30s 一次 SWEEP）下的持续到期流量与积压测量。"""
     tenant_id = f"scen-clean-{rate}-{uuid.uuid4().hex[:8]}"
     key_resource = uuid.uuid4()
     await _ready_control(store, tenant_id)
@@ -269,54 +308,57 @@ async def _cleanup_rate(
     wall_start = time.perf_counter()
     lsn_start = await _wal_lsn(conn)
     durations: list[float] = []
+    backlog_samples: list[int] = []
     added = cleaned = 0
-    for _ in range(seconds):
-        past = datetime.now(UTC) - timedelta(hours=1)
-        past_ms = _ms(past)
-        count = await _copy_evidence(
-            conn,
-            tenant_id,
-            rate,
-            key_resource_id=key_resource,
-            cleanup_due=True,
-        )
-        added += count
-        rows = await conn.fetch(
-            "SELECT id, reservation_id FROM runtime.model_call_evidence"
-            " WHERE tenant_id = $1 ORDER BY id DESC LIMIT $2",
-            tenant_id,
-            rate,
-        )
-        pipe = client.pipeline(transaction=False)
-        for row in rows:
-            attempt_id = row["id"]
-            reservation_id = row["reservation_id"]
-            pipe.hset(
-                lease_key(tenant_id, attempt_id),
-                mapping={
-                    "state": "SETTLED",
-                    "retention_until_ms": str(past_ms),
-                    "reservation_id": str(reservation_id),
-                },
+    fixed_now = datetime.now(UTC)
+    past_ms = _ms(fixed_now - timedelta(hours=1))
+    for _tick in range(ticks):
+        for _second in range(tick_interval_sec):
+            second_started = time.monotonic()
+            rows = await _copy_evidence(
+                conn,
+                tenant_id,
+                rate,
+                key_resource_id=key_resource,
+                cleanup_due=True,
+                fixed_now=fixed_now,
             )
-            pipe.set(reservation_key(tenant_id, reservation_id), "x")
-            pipe.zadd(settled_index_key(tenant_id), {str(attempt_id): past_ms})
-        await pipe.execute()
+            added += len(rows)
+            pipe = client.pipeline(transaction=False)
+            for attempt_id, reservation_id in rows:
+                pipe.hset(
+                    lease_key(tenant_id, attempt_id),
+                    mapping={
+                        "state": "SETTLED",
+                        "retention_until_ms": str(past_ms),
+                        "reservation_id": str(reservation_id),
+                    },
+                )
+                pipe.set(reservation_key(tenant_id, reservation_id), "x")
+                pipe.zadd(settled_index_key(tenant_id), {str(attempt_id): past_ms})
+            await pipe.execute()
+            await asyncio.sleep(max(0.0, 1.0 - (time.monotonic() - second_started)))
         started = time.perf_counter()
         report = await sweep.sweep_tenant(tenant_id)
         durations.append((time.perf_counter() - started) * 1000.0)
         if report.failure is not None:
             raise RuntimeError(f"sweep failed: {report.failure}")
         cleaned += report.cleaned_tombstones
+        backlog_samples.append(added - cleaned)
     wall = time.perf_counter() - wall_start
     cpu = await _redis_cpu_seconds(client) - cpu_start
     wal_bytes = await _wal_delta(conn, lsn_start)
     await _delete_tenant(conn, client, tenant_id)
     return {
         "rate_per_sec": rate,
+        "tick_interval_sec": tick_interval_sec,
+        "ticks": ticks,
+        "duration_sec": round(wall, 2),
         "arrival_total": added,
         "cleaned_total": cleaned,
-        "backlog_converged": cleaned == added,
+        "backlog_samples": backlog_samples,
+        "max_backlog": max(backlog_samples) if backlog_samples else 0,
+        "backlog_converged": cleaned == added and added > 0,
         "throughput_per_sec": round(cleaned / wall, 1),
         "sweep_ms_p95": round(_percentile(durations, 0.95), 2),
         "sweep_ms_p99": round(_percentile(durations, 0.99), 2),
@@ -340,14 +382,14 @@ async def _recover_level(
     before_mem = int((await client.info("memory")).get("used_memory", 0))
     recovery = ModelControlRecovery(get_session_factory, redis_store=store)
     fence_ms: list[float] = []
-    original_fence = recovery._config_fence  # noqa: SLF001
+    original_fence = getattr(recovery, "_config_fence", None)
+    if original_fence is not None:
+        async def timed_fence(tenant: str) -> None:
+            started = time.perf_counter()
+            await original_fence(tenant)
+            fence_ms.append((time.perf_counter() - started) * 1000.0)
 
-    async def timed_fence(tenant: str) -> None:
-        started = time.perf_counter()
-        await original_fence(tenant)
-        fence_ms.append((time.perf_counter() - started) * 1000.0)
-
-    recovery._config_fence = timed_fence  # type: ignore[method-assign]
+        recovery._config_fence = timed_fence  # type: ignore[method-assign]
     started = time.perf_counter()
     summary = await recovery.recover_tenant(tenant_id, force=True)
     elapsed = time.perf_counter() - started
@@ -359,7 +401,7 @@ async def _recover_level(
     if sys.platform != "darwin":
         rss *= 1024
     result = {
-        "rows": inserted,
+        "rows": len(inserted),
         "recovery_sec": round(elapsed, 3),
         "config_lock_ms": round(sum(fence_ms), 3),
         "peak_rss_bytes": int(rss),
@@ -431,7 +473,12 @@ async def _cleanup_scenario() -> dict[str, Any]:
             rates[str(rate)] = await _cleanup_rate(
                 conn=conn, client=client, store=store, rate=rate
             )
-        return {"rates": rates, "status": "passed"}
+        status = (
+            "passed"
+            if all(item["backlog_converged"] for item in rates.values())
+            else "failed"
+        )
+        return {"rates": rates, "status": status}
     finally:
         await conn.close()
         await client.aclose()
@@ -481,23 +528,33 @@ async def main_async(args: argparse.Namespace) -> None:
     levels = [int(item) for item in args.levels.split(",") if item.strip()]
     cleanup = await _cleanup_scenario()
     retention, recovery, _leader = await _retention_scenarios(levels)
+    env_client = Redis.from_url(process_settings().require_redis_url(), decode_responses=True)
+    env_conn = await asyncpg.connect(_pg_dsn())
+    try:
+        environment = await _environment(env_conn, env_client)
+    finally:
+        await env_conn.close()
+        await env_client.aclose()
     documents = {
         "cleanup_50_122_per_sec": {
             "scenario": "cleanup_50_122_per_sec",
             "scenario_mode": "normal",
             "source": source,
+            "environment": environment,
             "summary": cleanup,
         },
         "retained_100k_500k": {
             "scenario": "retained_100k_500k",
             "scenario_mode": "normal",
             "source": source,
+            "environment": environment,
             "summary": retention,
         },
         "recovery_10k_100k_500k_leader_switch": {
             "scenario": "recovery_10k_100k_500k_leader_switch",
             "scenario_mode": "fault",
             "source": source,
+            "environment": environment,
             "summary": recovery,
         },
     }

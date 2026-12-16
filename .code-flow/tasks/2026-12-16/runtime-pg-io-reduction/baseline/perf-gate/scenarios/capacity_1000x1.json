@@ -2,28 +2,41 @@
   "scenario": "capacity_1000x1",
   "scenario_mode": "normal",
   "source": {
-    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
-    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+    "revision": "4d6bd10bf4d6481f10cd02366b87c654b9ff1d69",
+    "digest": "eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
   },
   "summary": {
     "users": 1000,
     "admitted": 1000,
     "completed": 1000,
     "system_error_ratio": 0.0,
-    "admission_p95_ms": 3035.9,
-    "first_delta_p95_ms": 6349.9,
-    "wall_seconds": 37.18,
-    "wake_events": 7474.0,
-    "background_sql_statements": 17224.0,
+    "admission_p95_ms": 416.1,
+    "first_delta_p95_ms": 1882.7,
+    "wall_seconds": 32.63,
+    "wake_events": 8358.0,
+    "background_sql_statements": 15898.0,
     "model_control_failed_ticks": 0.0,
-    "runtime_cpu_pct": 30.9,
+    "pg_wal_bytes_per_success": 25782.1,
+    "pg_commits_per_success": 14.374,
+    "runtime_cpu_pct": 31.4,
     "runtime_cpu_by_process_pct": {
       "processes": 8,
-      "mean_across_processes": 30.9,
-      "max_process_mean": 32.3,
-      "max_sample": 91.4
+      "mean_across_processes": 31.4,
+      "max_process_mean": 32.9,
+      "max_sample": 90.1
     },
     "status": "passed",
     "test_note": "pytest exit 1 is only the diagnostic credential max_inflight assertion under MUAD_MODEL_SLOTS=2000/MUAD_MODEL_KEYS=4; load completed 1000/1000."
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/capacity_1000x1.raw.json",
+    "sha256": "5156a9cbb40bf0e202758bae15355d21913f6546e827b0b9789881343316f492",
+    "bytes": 70942
   }
 }

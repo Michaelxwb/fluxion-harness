@@ -57,6 +57,7 @@ class _FakeDraftStore:
     def __init__(self) -> None:
         self.fetch_calls = 0
         self.applied = 0
+        self.owner_tokens: list[str | None] = []
 
     async def fetch_archive(self, request: DraftShellRequest) -> DraftShellArchive:
         self.fetch_calls += 1
@@ -69,8 +70,10 @@ class _FakeDraftStore:
         expected_revision: int,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> DraftShellApplyResult:
         self.applied += 1
+        self.owner_tokens.append(owner_token)
         return DraftShellApplyResult(
             revision=expected_revision + 1,
             changed_files=tuple(change.path for change in changes) + tuple(deletions),
@@ -268,3 +271,29 @@ async def test_default_deadline_includes_prepare_budget(tmp_path: Path) -> None:
     await runner.run(request)
     _, deadline_at, _ = occupancy.acquired[0]
     assert deadline_at > datetime.now(UTC) + timedelta(seconds=20)
+
+async def test_runner_passes_occupancy_owner_token_to_apply(tmp_path: Path) -> None:
+    runner, occupancy, store, _, _ = _runner(tmp_path)
+
+    class _WritingRunner(_FakeRunner):
+        async def run(self, spec: SandboxSpec) -> SandboxResult:
+            result = await super().run(spec)
+            (Path(spec.workspace_dir) / "draft" / "added.txt").write_text("changed")
+            return result
+
+    runner._runner_factory = lambda: _WritingRunner()  # type: ignore[assignment]
+    request = DraftShellRequest(
+        tenant_id="tenant",
+        owner_user_id=str(uuid.uuid4()),
+        agent_id=str(uuid.uuid4()),
+        draft_id="00000000-0000-0000-0000-000000000001",
+        command="echo ok",
+        timeout_sec=5.0,
+        execution_id="skill-exec-apply-token",
+        run_id=str(uuid.uuid4()),
+    )
+    result = await runner.run(request)
+    assert result.changed_files == ("added.txt",)
+    token = occupancy.acquired[0][2]
+    assert store.owner_tokens == [token]
+    assert occupancy.released == [token]

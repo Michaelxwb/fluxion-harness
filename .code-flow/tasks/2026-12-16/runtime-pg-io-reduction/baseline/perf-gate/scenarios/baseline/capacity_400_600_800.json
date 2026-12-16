@@ -1,0 +1,66 @@
+{
+  "scenario": "capacity_400_600_800",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "ad1112cd54617b206c81bb7c7012e38c61264f0c",
+    "digest": "ed4cf742b7e981c3ac3952d7b8d1b3a54def77f86ffb9673e9d7d04acaa2ee2e"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
+  },
+  "summary": {
+    "profiles": {
+      "400": {
+        "users": 400,
+        "admitted": 400,
+        "completed": 400,
+        "system_error_ratio": 0.0,
+        "admission_p95_ms": 71.8,
+        "first_delta_p95_ms": 1009.8,
+        "wall_seconds": 32.17,
+        "wake_events": 2824.0,
+        "background_sql_statements": 6875.0,
+        "model_control_failed_ticks": 0.0,
+        "pg_wal_bytes_per_success": 33025.2,
+        "pg_commits_per_success": 21.591
+      },
+      "600": {
+        "users": 600,
+        "admitted": 600,
+        "completed": 600,
+        "system_error_ratio": 0.0,
+        "admission_p95_ms": 103.6,
+        "first_delta_p95_ms": 1116.1,
+        "wall_seconds": 32.34,
+        "wake_events": 4698.0,
+        "background_sql_statements": 9566.0,
+        "model_control_failed_ticks": 0.0,
+        "pg_wal_bytes_per_success": 31003.4,
+        "pg_commits_per_success": 19.047
+      },
+      "800": {
+        "users": 800,
+        "admitted": 800,
+        "completed": 800,
+        "system_error_ratio": 0.0,
+        "admission_p95_ms": 155.2,
+        "first_delta_p95_ms": 1263.8,
+        "wall_seconds": 32.53,
+        "wake_events": 6027.0,
+        "background_sql_statements": 12040.0,
+        "model_control_failed_ticks": 0.0,
+        "pg_wal_bytes_per_success": 29638.9,
+        "pg_commits_per_success": 17.193
+      }
+    },
+    "status": "passed"
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/baseline/capacity_400.raw.json",
+    "sha256": "fab02e2ae6c8522166f9d76a24c2df0bc479514365cd7da1865737cf4e8b4114",
+    "bytes": 76461
+  }
+}

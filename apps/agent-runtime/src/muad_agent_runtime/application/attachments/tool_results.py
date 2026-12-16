@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -297,6 +297,10 @@ class ArtifactResultWriter:
         results: Sequence[tuple[str, str, str]],
         preview_head_bytes: int,
         preview_tail_bytes: int,
+        before_commit: Callable[
+            [AsyncSession, dict[str, dict[str, Any]]], Awaitable[None]
+        ]
+        | None = None,
     ) -> dict[str, dict[str, Any]]:
         """整轮批次落盘：一批一起写、**中途失败回滚本批已写产物**。
 
@@ -323,6 +327,8 @@ class ArtifactResultWriter:
                     preview_tail_bytes=preview_tail_bytes,
                     written=written,
                 )
+            if before_commit is not None:
+                await before_commit(session, references)
             await session.commit()
         except BaseException:
             self._discard(written)

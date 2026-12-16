@@ -949,6 +949,7 @@ class ModelControlService:
         epoch: int,
         lease_owner: str,
         routing: ReservationRouting | None = None,
+        audit: AuditCallback | None = None,
     ) -> CapacityRelease:
         store = self._store()
         resolved = await self._resolve_routing(
@@ -966,6 +967,7 @@ class ModelControlService:
                 epoch=epoch,
                 lease_owner=lease_owner,
                 routing=resolved,
+                audit=audit,
             )
         except EvidenceRejected as exc:
             raise _map_evidence_error(exc) from exc
@@ -980,6 +982,7 @@ class ModelControlService:
         epoch: int,
         lease_owner: str,
         routing: ReservationRouting | None = None,
+        audit: AuditCallback | None = None,
     ) -> CapacityRelease:
         settlement = ModelCallSettlement(
             epoch=epoch, lease_owner=lease_owner, outcome="NOT_SENT"
@@ -989,6 +992,7 @@ class ModelControlService:
             call_attempt_id=call_attempt_id,
             settlement=settlement,
             routing=routing,
+            audit=audit,
         )
 
     async def sweep_expired(

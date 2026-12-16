@@ -188,6 +188,7 @@ from .model_allocator import (
 )
 from .model_call_trace import ModelCallTrace
 from .model_capacity_service import ModelCapacityService
+from .model_completion_evidence import AuditCallback
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
 from .skill_tools import (
@@ -1064,8 +1065,19 @@ class ModelAttemptLedger:
         return index
 
 
+def _model_audit_callback(writer: RuntimeAuditWriter, **kwargs: Any) -> AuditCallback:
+    async def write(session: Any) -> None:
+        await writer.record_model_invocation(session=session, **kwargs)
+
+    return write
+
+
 class AuditedModelProvider:
-    """逐 attempt 模型审计：成功/重试/失败都落 model_invocation_audit。"""
+    """逐 attempt 模型审计：成功/重试/失败都落 model_invocation_audit。
+
+    `audit_sink` 非空时只收集回调，由持有完成证据事务的调用方在同一 PG 事务里落审计；
+    独立/Probe 调用不传 sink，保持原 AuditBatcher/AuditWriter 提交路径。
+    """
 
     def __init__(
         self,
@@ -1076,6 +1088,7 @@ class AuditedModelProvider:
         provider: str = PROVIDER_NAME,
         model_trace: ModelCallTrace | None = None,
         ledger: ModelAttemptLedger | None = None,
+        audit_sink: list[AuditCallback] | None = None,
     ) -> None:
         self._inner = inner
         self._writer = writer
@@ -1084,6 +1097,7 @@ class AuditedModelProvider:
         self._attempt = 0
         self._model_trace = model_trace
         self._ledger = ledger
+        self._audit_sink = audit_sink
 
     def bind(self, inner: ModelProvider) -> None:
         """换绑底层 provider：资源池每次尝试按解析出的 Key/连接重建，尝试计数保持连续。"""
@@ -1216,18 +1230,22 @@ class AuditedModelProvider:
     ) -> None:
         attempt = self._ledger.take() if self._ledger is not None else self._attempt
         self._attempt += 1
-        await self._writer.record_model_invocation(
-            audit_id=self._model_trace.audit_id if self._model_trace is not None else None,
-            provider=self._provider,
-            model=self._model,
-            attempt=attempt,
-            retry_reason=retry_reason,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            latency_ms=int((time.monotonic() - started) * 1000),
-            status=status,
-            error_code=error_code,
-        )
+        audit_kwargs = {
+            "audit_id": self._model_trace.audit_id if self._model_trace is not None else None,
+            "provider": self._provider,
+            "model": self._model,
+            "attempt": attempt,
+            "retry_reason": retry_reason,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "status": status,
+            "error_code": error_code,
+        }
+        if self._audit_sink is not None:
+            self._audit_sink.append(_model_audit_callback(self._writer, **audit_kwargs))
+        else:
+            await self._writer.record_model_invocation(**audit_kwargs)
         record_outcome(
             MODEL_INVOCATIONS_METRIC,
             status,
@@ -1475,6 +1493,7 @@ class PooledModelProvider:
         self._ledger = ledger if ledger is not None else ModelAttemptLedger()
         self._session_factory_provider = session_factory_provider
         self._audited: AuditedModelProvider | None = None
+        self._pending_audits: list[AuditCallback] = []
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         return await self._invoke(request, None)
@@ -1736,21 +1755,27 @@ class PooledModelProvider:
             self._trace.begin_attempt()
 
     async def _release_unsent(self, allocation: ModelAllocation, *, reason: str, error_code: str) -> None:
-        """确定未发送：释放该预占（回收在飞与窗口计数），并留一条 attempt 审计行。"""
+        """确定未发送：释放该预占，并把该 attempt 审计与 NOT_SENT 证据同事务提交。"""
+        audit = self._attempt_audit_callback(
+            status="RETRY", retry_reason=reason, error_code=error_code
+        )
         await self._capacity.release_unsent(
             tenant_id=self._scope.tenant_id,
             call_attempt_id=allocation.call_attempt_id,
             epoch=allocation.lease_epoch,
             lease_owner=allocation.lease_owner,
             routing=allocation.routing,
+            audit=audit,
         )
-        await self._record_attempt(status="RETRY", retry_reason=reason, error_code=error_code)
 
-    async def _record_attempt(self, *, status: str, retry_reason: str, error_code: str) -> None:
-        """逐 attempt 审计：资源池的每次尝试（含轮换释放）都有自己的审计行与尝试序号。"""
+    def _attempt_audit_callback(
+        self, *, status: str, retry_reason: str, error_code: str
+    ) -> AuditCallback | None:
         if self._audit_writer is None:
-            return
-        await self._audit_writer.record_model_invocation(
+            return None
+        return _model_audit_callback(
+            self._audit_writer,
+            audit_id=self._trace.audit_id if self._trace is not None else None,
             provider=self._provider_name,
             model=self._model,
             attempt=self._ledger.take(),
@@ -1760,8 +1785,15 @@ class PooledModelProvider:
             latency_ms=None,
             status=status,
             error_code=error_code,
-            audit_id=self._trace.audit_id if self._trace is not None else None,
         )
+
+    async def _record_attempt(self, *, status: str, retry_reason: str, error_code: str) -> None:
+        """逐 attempt 审计：资源池的每次尝试（含失去租约）都有自己的审计行与尝试序号。"""
+        callback = self._attempt_audit_callback(
+            status=status, retry_reason=retry_reason, error_code=error_code
+        )
+        if callback is not None:
+            self._pending_audits.append(callback)
 
     def _audited_for(self, inner: ModelProvider) -> ModelProvider:
         """把每次尝试的上游 provider 接到同一个审计包装上（尝试序号跨尝试连续）。"""
@@ -1775,6 +1807,7 @@ class PooledModelProvider:
                 provider=self._provider_name,
                 model_trace=self._trace,
                 ledger=self._ledger,
+                audit_sink=self._pending_audits,
             )
         else:
             self._audited.bind(inner)
@@ -1974,12 +2007,28 @@ class PooledModelProvider:
                 epoch=allocation.lease_epoch,
                 lease_owner=allocation.lease_owner,
                 routing=allocation.routing,
+                audit=self._take_pending_audit(),
             )
         except AppError as exc:
             logger.warning(
                 "model_call_unknown_mark_failed",
                 extra={"run_id": str(self._scope.run_id), "code": exc.code},
             )
+
+    def _take_pending_audit(self) -> AuditCallback | None:
+        if not self._pending_audits:
+            return None
+        pending = list(self._pending_audits)
+        self._pending_audits.clear()
+        audit = pending[0] if len(pending) == 1 else None
+
+        async def write(session: Any) -> None:
+            for callback in pending:
+                await callback(session)
+
+        if audit is not None:
+            return audit
+        return write
 
     async def _settle(
         self,
@@ -2002,6 +2051,7 @@ class PooledModelProvider:
                     remote_completion=proof,
                 ),
                 routing=allocation.routing,
+                audit=self._take_pending_audit(),
             )
         except AppError as exc:
             logger.warning(
@@ -2173,8 +2223,9 @@ class ToolCallRecorder:
         call_ids = [result.call_id for result in results]
         contents = [result.content for result in results]
         selected = self._select(call_ids, contents)
-        references = await self._persist(call_ids, contents, selected)
-        await self._flush_audit(call_ids, references)
+        references, audit_written = await self._persist(call_ids, contents, selected)
+        if not audit_written:
+            await self._flush_audit(call_ids, references)
         replaced: list[ToolResult] = []
         for result, call_id in zip(results, call_ids, strict=True):
             reference = references.get(call_id)
@@ -2226,16 +2277,24 @@ class ToolCallRecorder:
 
     async def _persist(
         self, call_ids: list[str], contents: list[str], selected: set[int]
-    ) -> dict[str, dict[str, Any]]:
-        """批量落盘。失败**整批回滚**并退化成"这批不外置"（外置是尽力而为，不得让 Run 失败）。"""
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        """批量落盘并尽量把工具审计批插到同一事务；落盘失败回退内联且审计仍单独批写。"""
         if not selected or self._artifacts is None:
-            return {}
+            return {}, False
         payload = [
             (call_ids[index], self._tool_name(call_ids[index]), contents[index]) for index in sorted(selected)
         ]
         try:
             async with get_session_factory()() as session:
-                return await self._artifacts.persist_round_results_with_session(
+
+                async def write_audit(
+                    audit_session: Any, references: Mapping[str, Mapping[str, Any]]
+                ) -> None:
+                    entries = self._audit_entries(call_ids, references)
+                    if entries and self._audit is not None:
+                        await self._write_audit_entries(entries, session=audit_session)
+
+                references = await self._artifacts.persist_round_results_with_session(
                     session,
                     tenant_id=self._context.tenant_id,
                     conversation_id=self._context.conversation_id,
@@ -2244,23 +2303,27 @@ class ToolCallRecorder:
                     results=payload,
                     preview_head_bytes=self._settings.preview_head_bytes,
                     preview_tail_bytes=self._settings.preview_tail_bytes,
+                    before_commit=write_audit,
                 )
-        except Exception as exc:  # noqa: BLE001 —— 退化后正文照旧内联，Run 不受影响
+            self._drop_audit_round(call_ids)
+            return references, True
+        except Exception as exc:  # noqa: BLE001 —— 退化后正文照旧内联，Run 不受失败外置影响
             logger.warning(
                 "tool_round_persist_failed",
                 extra={"run_id": str(self._context.run_id), "error": str(exc)},
             )
-            return {}
+            return {}, False
 
     def _tool_name(self, call_id: str) -> str:
         record = self._round.get(call_id)
         return record.definition.name if record is not None else ""
 
-    async def _flush_audit(self, call_ids: list[str], references: Mapping[str, Mapping[str, Any]]) -> None:
-        """整批写本回合工具审计行（带最终 `artifact_id`）并清空缓冲。"""
+    def _audit_entries(
+        self, call_ids: Sequence[str], references: Mapping[str, Mapping[str, Any]]
+    ) -> list[ToolCallAuditEntry]:
         entries: list[ToolCallAuditEntry] = []
         for call_id in call_ids:
-            record = self._round.pop(call_id, None)
+            record = self._round.get(call_id)
             if record is None or self._audit is None:
                 continue
             reference = references.get(call_id)
@@ -2294,17 +2357,39 @@ class ToolCallRecorder:
                     diagnostic_json=diagnostic,
                 )
             )
-        if entries and self._audit is not None:
-            outcomes = await self._audit.record_tool_calls(entries)
-            for outcome in outcomes:
-                if outcome.error is not None:
-                    logger.warning(
-                        "tool_call_audit_entry_failed",
-                        extra={
-                            "run_id": str(self._context.run_id),
-                            "error_type": type(outcome.error).__name__,
-                        },
-                    )
+        return entries
+
+    def _drop_audit_round(self, call_ids: Sequence[str]) -> None:
+        for call_id in call_ids:
+            self._round.pop(call_id, None)
+
+    async def _write_audit_entries(
+        self, entries: Sequence[ToolCallAuditEntry], *, session: Any | None = None
+    ) -> None:
+        if self._audit is None:
+            return
+        if session is not None:
+            outcomes = await self._audit.record_tool_calls(entries, session=session)
+        else:
+            async with get_session_factory()() as owned:
+                async with owned.begin():
+                    outcomes = await self._audit.record_tool_calls(entries, session=owned)
+        for outcome in outcomes:
+            if outcome.error is not None:
+                logger.warning(
+                    "tool_call_audit_entry_failed",
+                    extra={
+                        "run_id": str(self._context.run_id),
+                        "error_type": type(outcome.error).__name__,
+                    },
+                )
+
+    async def _flush_audit(self, call_ids: list[str], references: Mapping[str, Mapping[str, Any]]) -> None:
+        """整批写本回合工具审计行（带最终 `artifact_id`）并清空缓冲。"""
+        entries = self._audit_entries(call_ids, references)
+        self._drop_audit_round(call_ids)
+        if entries:
+            await self._write_audit_entries(entries)
 
 
 def _preview_args(

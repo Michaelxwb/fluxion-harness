@@ -1,0 +1,30 @@
+{
+  "scenario": "task_50x50",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "ad1112cd54617b206c81bb7c7012e38c61264f0c",
+    "digest": "ed4cf742b7e981c3ac3952d7b8d1b3a54def77f86ffb9673e9d7d04acaa2ee2e"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
+  },
+  "summary": {
+    "models": 51,
+    "tools": 50,
+    "status": "passed",
+    "run_status": "COMPLETED",
+    "wall_sec": 8.347,
+    "logical_io_bytes": 856565481.6,
+    "sql_calls": 12908.1,
+    "transactions": 3716.8,
+    "execution_kind": "single_run_tool_loop"
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/baseline/task_50x50.raw.json",
+    "sha256": "2f4085074536811ff1a076f5d67a114d9aa4582b7de4b17842d485332cd2b165",
+    "bytes": 733528
+  }
+}

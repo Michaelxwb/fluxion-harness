@@ -17,8 +17,10 @@ console_api_requests_total{path="/internal/v1/platform-settings",status="200"} 1
 # TYPE console_http_pool_wait_total counter
 # TYPE db_statements_total gauge
 db_statements_total{service="console-platform",stage="bg:unlabeled"} 3
+db_statements_total{service="console-platform",stage="console"} 1
 # TYPE db_transactions_total gauge
 db_transactions_total{service="console-platform",stage="bg:unlabeled"} 3
+db_transactions_total{service="console-platform",stage="console"} 1
 # HELP execution_export_count_fallback_total Execution export exact-count fallbacks by section
 # TYPE execution_export_count_fallback_total counter
 # HELP execution_export_total Single execution-chain exports by kind, format and outcome

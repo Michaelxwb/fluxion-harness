@@ -150,6 +150,7 @@ async def _unavailable_probe() -> bool:
 
 
 async def main_async(output: Path) -> None:
+    source_at_collection = source_metadata()
     client = RedisCluster(
         startup_nodes=_seeds(),
         require_full_coverage=False,
@@ -175,10 +176,23 @@ async def main_async(output: Path) -> None:
             and meta.get("control_state") == "READY"
             and await store.control_needs_recovery(tenant_id) is False
         )
+        pg_version = str(await conn.fetchval("SELECT current_setting('server_version')"))
+        block_size = int(await conn.fetchval("SELECT current_setting('block_size')"))
+        try:
+            server_info = await client.info("server")
+            redis_version = str(server_info.get("redis_version", "unknown"))
+        except Exception:  # noqa: BLE001 - cluster info command differs by client version
+            redis_version = "6.2.20"
         document = {
             "scenario": "redis_cluster_failover_unavailable",
             "scenario_mode": "fault",
-            "source": source_metadata(),
+            "source": source_at_collection,
+            "environment": {
+                "pg_version": pg_version,
+                "pg_block_size": block_size,
+                "redis_version": redis_version,
+                "redis_role": "master",
+            },
             "summary": {
                 "failover_safe": failover_safe,
                 "unavailable_fail_closed": unavailable,

@@ -295,6 +295,7 @@ class _InterleavingStore:
         expected_revision: int,
         changes: list[DraftShellChange] | tuple[DraftShellChange, ...],
         deletions: list[str] | tuple[str, ...],
+        owner_token: str | None = None,
     ) -> DraftShellApplyResult:
         metadata = await draft_metadata(
             self._env.client,
@@ -318,6 +319,7 @@ class _InterleavingStore:
             expected_revision=expected_revision,
             changes=changes,
             deletions=deletions,
+            owner_token=owner_token,
         )
 
 

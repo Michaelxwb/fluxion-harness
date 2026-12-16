@@ -379,3 +379,16 @@ async def test_finalize_task_actor_mismatch_and_active_not_sent() -> None:
                 ),
             )
     assert result.outcome == "NOT_SENT" and result.usage is None
+
+async def test_insert_rejects_replay_when_evidence_is_unknown() -> None:
+    record = _record()
+    await _insert(record)
+    store = ModelCallEvidenceStore(retention=RETENTION)
+    async with get_session_factory()() as session:
+        async with session.begin():
+            await store.mark_unknown(
+                session, tenant_id=TENANT, attempt_ids=[record.call_attempt_id]
+            )
+    with pytest.raises(EvidenceRejected) as exc:
+        await _insert(record)
+    assert exc.value.reason == "EVIDENCE_STATE_CONFLICT"

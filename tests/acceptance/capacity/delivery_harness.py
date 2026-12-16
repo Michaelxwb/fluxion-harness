@@ -264,6 +264,7 @@ def seed_delivery_control(
     wecom_users: int = 1,
     model_max_inflight: int = 16,
     platform_settings: Mapping[str, Any] | None = None,
+    redis_url: str | None = None,
 ) -> SeededDelivery:
     """写入本租户的真实控制面：模型/凭据/Agent/网页入口/用户/Token（可选 Skill/企微机器人）。
 
@@ -441,7 +442,7 @@ def seed_delivery_control(
         seed_platform_settings(database_url, tenant_id, platform_settings)
     from tests.acceptance.capacity.execution_support import prepare_model_control
 
-    prepare_model_control(tenant_id)
+    prepare_model_control(tenant_id, redis_url=redis_url)
     return SeededDelivery(
         tenant_id=tenant_id,
         agent_id=ids["agent_id"],

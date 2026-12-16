@@ -139,7 +139,9 @@ class ModelControlSweep:
         self._limit = limit
         self._unknown_cursors: dict[str, tuple[float | None, uuid.UUID | None]] = {}
         self._tombstone_cursors: dict[str, tuple[float, uuid.UUID]] = {}
-        self._pg_fallback_at = time.monotonic()
+        # 每个租户独立的低频兜底计时与扫描游标，避免共享实例下租户互相饿死。
+        self._pg_fallback_at: dict[str, float] = {}
+        self._pg_fallback_cursors: dict[str, tuple[datetime, uuid.UUID]] = {}
 
     def _store(self) -> ModelControlRedisStore:
         if self._redis_store is not None:
@@ -333,7 +335,7 @@ class ModelControlSweep:
         for _ in range(_CLEANUP_MAX_BATCHES):
             due = await store.list_due_tombstones(
                 tenant_id,
-                limit=MAX_BATCH_CLEANUP,
+                limit=MAX_BATCH_CLEANUP + 1,
                 cursor_score=None if cursor is None else cursor[0],
                 cursor_id=None if cursor is None else cursor[1],
             )
@@ -343,7 +345,9 @@ class ModelControlSweep:
             saw_tombstones = True
             if not await self._renew_leader(store, tenant_id, owner):
                 return cleaned_total, deleted_total, True, evidence_queried, saw_tombstones
-            attempt_ids = [attempt_id for attempt_id, _score in due]
+            page = due[:MAX_BATCH_CLEANUP]
+            anchor = due[MAX_BATCH_CLEANUP] if len(due) > MAX_BATCH_CLEANUP else None
+            attempt_ids = [attempt_id for attempt_id, _score in page]
             allowed_ids, deleted = await self._delete_due_evidence(
                 tenant_id, attempt_ids
             )
@@ -358,11 +362,10 @@ class ModelControlSweep:
                 )
                 cleaned = await store.cleanup_settled_tombstones(tenant_id, cleanup)
                 cleaned_total += len(cleaned)
-            last_id, last_score = due[-1]
-            if len(due) < MAX_BATCH_CLEANUP:
+            if anchor is None:
                 self._tombstone_cursors.pop(tenant_id, None)
                 break
-            cursor = (last_score, last_id)
+            cursor = (anchor[1], anchor[0])
             self._tombstone_cursors[tenant_id] = cursor
         return cleaned_total, deleted_total, False, evidence_queried, saw_tombstones
 
@@ -413,17 +416,21 @@ class ModelControlSweep:
         self, tenant_id: str, *, store: ModelControlRedisStore
     ) -> tuple[int, bool]:
         now = time.monotonic()
-        if now - self._pg_fallback_at < _PG_FALLBACK_INTERVAL_SEC:
+        last = self._pg_fallback_at.get(tenant_id)
+        if last is None:
+            self._pg_fallback_at[tenant_id] = now
             return 0, False
-        self._pg_fallback_at = now
+        if now - last < _PG_FALLBACK_INTERVAL_SEC:
+            return 0, False
+        self._pg_fallback_at[tenant_id] = now
         deleted = 0
         try:
             for _ in range(_CLEANUP_MAX_BATCHES):
-                count = await self._cleanup_expired_evidence(
+                scanned, removed = await self._cleanup_expired_evidence(
                     tenant_id, store=store, limit=MAX_BATCH_CLEANUP
                 )
-                deleted += count
-                if count < MAX_BATCH_CLEANUP:
+                deleted += removed
+                if scanned < MAX_BATCH_CLEANUP:
                     break
         except SQLAlchemyError as exc:
             raise ModelControlUnavailable("evidence_fallback_unavailable") from exc
@@ -604,23 +611,40 @@ class ModelControlSweep:
         *,
         store: ModelControlRedisStore,
         limit: int,
-    ) -> int:
+    ) -> tuple[int, int]:
+        """低频 PG 兜底：按 (retention_until,id) 扫描进度分页，跳过受保护项但不饿死后续行。"""
+        cursor = self._pg_fallback_cursors.get(tenant_id)
         async with self._sessions()() as session:
-            rows = await session.execute(
-                select(ModelCallEvidence.id, ModelCallEvidence.retention_until)
-                .where(
-                    ModelCallEvidence.tenant_id == tenant_id,
-                    ModelCallEvidence.state == "SETTLED",
-                    ModelCallEvidence.retention_until.is_not(None),
-                    ModelCallEvidence.retention_until <= sa.func.statement_timestamp(),
-                    ModelCallEvidence.is_deleted.is_(False),
-                )
-                .order_by(ModelCallEvidence.retention_until, ModelCallEvidence.id)
-                .limit(limit)
+            statement = select(
+                ModelCallEvidence.id, ModelCallEvidence.retention_until
+            ).where(
+                ModelCallEvidence.tenant_id == tenant_id,
+                ModelCallEvidence.state == "SETTLED",
+                ModelCallEvidence.retention_until.is_not(None),
+                ModelCallEvidence.retention_until <= sa.func.statement_timestamp(),
+                ModelCallEvidence.is_deleted.is_(False),
             )
-            candidate_ids = [_as_uuid(row[0]) for row in rows.all()]
-        if not candidate_ids:
-            return 0
+            if cursor is not None:
+                statement = statement.where(
+                    sa.tuple_(
+                        ModelCallEvidence.retention_until, ModelCallEvidence.id
+                    ) > cursor
+                )
+            rows = (
+                await session.execute(
+                    statement.order_by(
+                        ModelCallEvidence.retention_until, ModelCallEvidence.id
+                    ).limit(limit)
+                )
+            ).all()
+            candidates = [
+                (_as_uuid(row[0]), row[1]) for row in rows
+            ]
+        if not candidates:
+            self._pg_fallback_cursors.pop(tenant_id, None)
+            return 0, 0
+        next_cursor = candidates[-1] if len(candidates) == limit else None
+        candidate_ids = [attempt_id for attempt_id, _retention in candidates]
         try:
             fields = await store.get_lease_fields_batch(tenant_id, candidate_ids)
         except (ModelControlRejected, ModelControlUnavailable) as exc:
@@ -628,7 +652,7 @@ class ModelControlSweep:
                 "model_control_evidence_cleanup_skipped",
                 extra={"error_type": type(exc).__name__},
             )
-            return 0
+            return 0, 0
         deletable = [
             attempt_id
             for attempt_id in candidate_ids
@@ -637,20 +661,25 @@ class ModelControlSweep:
                 or fields[attempt_id].get("state") not in ("ACTIVE", "UNKNOWN")
             )
         ]
-        if not deletable:
-            return 0
-        async with self._sessions()() as session, session.begin():
-            result = await session.execute(
-                delete(ModelCallEvidence).where(
-                    ModelCallEvidence.tenant_id == tenant_id,
-                    ModelCallEvidence.state == "SETTLED",
-                    ModelCallEvidence.retention_until.is_not(None),
-                    ModelCallEvidence.retention_until <= sa.func.statement_timestamp(),
-                    ModelCallEvidence.id.in_(deletable),
-                    ModelCallEvidence.is_deleted.is_(False),
+        deleted = 0
+        if deletable:
+            async with self._sessions()() as session, session.begin():
+                result = await session.execute(
+                    delete(ModelCallEvidence).where(
+                        ModelCallEvidence.tenant_id == tenant_id,
+                        ModelCallEvidence.state == "SETTLED",
+                        ModelCallEvidence.retention_until.is_not(None),
+                        ModelCallEvidence.retention_until <= sa.func.statement_timestamp(),
+                        ModelCallEvidence.id.in_(deletable),
+                        ModelCallEvidence.is_deleted.is_(False),
+                    )
                 )
-            )
-            return int(getattr(result, "rowcount", 0) or 0)
+                deleted = int(getattr(result, "rowcount", 0) or 0)
+        if next_cursor is None:
+            self._pg_fallback_cursors.pop(tenant_id, None)
+        else:
+            self._pg_fallback_cursors[tenant_id] = next_cursor
+        return len(candidates), deleted
 
 
 async def sweep_tenant(

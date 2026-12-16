@@ -855,7 +855,7 @@ async def test_low_frequency_pg_fallback_cleans_historical_evidence_without_tomb
     finally:
         await client.aclose()
     sweep = ModelControlSweep(get_session_factory)
-    sweep._pg_fallback_at = 0.0
+    sweep._pg_fallback_at[tenant_id] = 0.0
     report = await sweep.sweep_tenant(tenant_id)
     assert report.evidence_deleted == 1
     assert report.evidence_queried is True
@@ -899,4 +899,100 @@ async def test_protected_active_candidate_does_not_starve_deletable_evidence() -
     store = default_model_control_store()
     fields = await store.get_lease_fields(tenant_id, active.call_attempt_id)
     assert fields is not None and fields["state"] == "ACTIVE"
+
+async def test_same_retention_score_large_batch_and_protected_rotation(monkeypatch) -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    service = ModelCapacityService(get_session_factory)
+    protected = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed)
+    )
+    past = datetime.now(UTC) - timedelta(hours=1)
+    past_ms = int(past.timestamp() * 1000)
+    ids = [uuid.uuid4() for _ in range(300)]
+    client = await redis_client()
+    try:
+        pipe = client.pipeline(transaction=False)
+        for attempt_id in ids:
+            reservation_id = reservation_id_for(tenant_id, attempt_id)
+            pipe.hset(
+                lease_key(tenant_id, attempt_id),
+                mapping={
+                    "state": "SETTLED",
+                    "retention_until_ms": str(past_ms),
+                    "reservation_id": str(reservation_id),
+                },
+            )
+            pipe.set(reservation_key(tenant_id, reservation_id), "x")
+            pipe.zadd(settled_index_key(tenant_id), {str(attempt_id): past_ms})
+        pipe.zadd(
+            settled_index_key(tenant_id), {str(protected.call_attempt_id): past_ms}
+        )
+        await pipe.execute()
+    finally:
+        await client.aclose()
+    monkeypatch.setattr(
+        "muad_agent_runtime.application.model_control_sweep._CLEANUP_MAX_BATCHES",
+        1,
+    )
+    sweep = ModelControlSweep(get_session_factory)
+    cleaned = 0
+    for _ in range(6):
+        report = await sweep.sweep_tenant(tenant_id)
+        cleaned += report.cleaned_tombstones
+        if report.cleaned_tombstones == 0:
+            break
+    assert cleaned == 300
+    store = default_model_control_store()
+    fields = await store.get_lease_fields(tenant_id, protected.call_attempt_id)
+    assert fields is not None and fields["state"] == "ACTIVE"
+    client = await redis_client()
+    try:
+        assert await client.zscore(
+            settled_index_key(tenant_id), str(protected.call_attempt_id)
+        ) is not None
+        assert await client.zcard(settled_index_key(tenant_id)) == 1
+    finally:
+        await client.aclose()
+
+
+async def test_pg_fallback_rotation_is_per_tenant_not_shared_single_timer() -> None:
+    sweep = ModelControlSweep(get_session_factory)
+    attempts: list[uuid.UUID] = []
+    for _ in range(2):
+        tenant_id, seed = await _seed(key_max=2)
+        service = ModelCapacityService(get_session_factory)
+        reservation = await service.reserve(
+            tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed)
+        )
+        await service.release_unsent(
+            tenant_id=tenant_id,
+            call_attempt_id=reservation.call_attempt_id,
+            epoch=reservation.epoch,
+            lease_owner=reservation.lease_owner,
+            routing=reservation.routing,
+        )
+        await _set_retention(
+            reservation.call_attempt_id, datetime.now(UTC) - timedelta(hours=1)
+        )
+        client = await redis_client()
+        try:
+            await client.delete(
+                lease_key(tenant_id, reservation.call_attempt_id),
+                reservation_key(tenant_id, reservation.reservation_id),
+                settled_index_key(tenant_id),
+            )
+        finally:
+            await client.aclose()
+        sweep._pg_fallback_at[tenant_id] = 0.0
+        attempts.append(reservation.call_attempt_id)
+        tenant_ids = locals().get("tenant_ids", [])
+        tenant_ids.append(tenant_id)
+        locals()["tenant_ids"] = tenant_ids
+    # Sweep both tenants sequentially with one shared sweep instance.
+    assert len(tenant_ids) == 2
+    first = await sweep.sweep_tenant(tenant_ids[0])
+    second = await sweep.sweep_tenant(tenant_ids[1])
+    assert first.evidence_deleted == 1 and second.evidence_deleted == 1
+    assert await _evidence(attempts[0]) is None
+    assert await _evidence(attempts[1]) is None
 

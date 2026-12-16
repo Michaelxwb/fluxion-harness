@@ -2,32 +2,54 @@
   "scenario": "cleanup_50_122_per_sec",
   "scenario_mode": "normal",
   "source": {
-    "revision": "afa35985363a77ff94831edcbe96878a8f7d9954",
-    "digest": "40ba4d1ae109572370daf9fa43d76a5a872ff94d74a004a75e7a1953b906c86e"
+    "revision": "4d6bd10bf4d6481f10cd02366b87c654b9ff1d69",
+    "digest": "eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
   },
   "summary": {
     "rates": {
       "50": {
         "rate_per_sec": 50,
-        "arrival_total": 500,
-        "cleaned_total": 500,
+        "tick_interval_sec": 30,
+        "ticks": 2,
+        "duration_sec": 60.35,
+        "arrival_total": 3000,
+        "cleaned_total": 3000,
+        "backlog_samples": [
+          0,
+          0
+        ],
+        "max_backlog": 0,
         "backlog_converged": true,
-        "throughput_per_sec": 3859.4,
-        "sweep_ms_p95": 35.78,
-        "sweep_ms_p99": 35.78,
-        "redis_cpu_pct": 6.17,
-        "pg_wal_bytes": 270208
+        "throughput_per_sec": 49.7,
+        "sweep_ms_p95": 138.05,
+        "sweep_ms_p99": 138.05,
+        "redis_cpu_pct": 0.3,
+        "pg_wal_bytes": 8678984
       },
       "122": {
         "rate_per_sec": 122,
-        "arrival_total": 1220,
-        "cleaned_total": 1220,
+        "tick_interval_sec": 30,
+        "ticks": 2,
+        "duration_sec": 60.66,
+        "arrival_total": 7320,
+        "cleaned_total": 7320,
+        "backlog_samples": [
+          0,
+          0
+        ],
+        "max_backlog": 0,
         "backlog_converged": true,
-        "throughput_per_sec": 8789.5,
-        "sweep_ms_p95": 10.13,
-        "sweep_ms_p99": 10.13,
-        "redis_cpu_pct": 9.44,
-        "pg_wal_bytes": 743656
+        "throughput_per_sec": 120.7,
+        "sweep_ms_p95": 301.8,
+        "sweep_ms_p99": 301.8,
+        "redis_cpu_pct": 0.4,
+        "pg_wal_bytes": 4432888
       }
     },
     "status": "passed"

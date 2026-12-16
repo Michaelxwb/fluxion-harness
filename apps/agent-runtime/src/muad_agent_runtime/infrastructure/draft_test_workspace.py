@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -97,7 +98,7 @@ class SqlDraftTestWorkspaceStore:
                 "COMMON_VALIDATION_ERROR", "Invalid draft test identity"
             ) from exc
         try:
-            yield archive
+            yield replace(archive, occupancy_owner_token=owner_token)
         finally:
             try:
                 await client.release_test_occupancy(request, owner_token=owner_token)

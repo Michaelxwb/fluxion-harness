@@ -9,7 +9,7 @@
 console_api_requests_total{path="/healthz",status="200"} 1
 console_api_requests_total{path="/internal/channel/bots",status="200"} 2
 console_api_requests_total{path="/internal/runtime/admission-materials",status="200"} 1
-console_api_requests_total{path="/internal/runtime/resolve-credentials",status="200"} 197
+console_api_requests_total{path="/internal/runtime/resolve-credentials",status="200"} 196
 console_api_requests_total{path="/internal/skills/drafts",status="200"} 2
 console_api_requests_total{path="/internal/skills/drafts/{draft_id}/apply",status="200"} 1
 console_api_requests_total{path="/internal/skills/drafts/{draft_id}/files",status="200"} 1
@@ -25,10 +25,10 @@ console_api_requests_total{path="/metrics",status="200"} 1
 # TYPE console_http_pool_wait_total counter
 # TYPE db_statements_total gauge
 db_statements_total{service="console-platform",stage="bg:unlabeled"} 3
-db_statements_total{service="console-platform",stage="console"} 1088
+db_statements_total{service="console-platform",stage="console"} 1086
 # TYPE db_transactions_total gauge
 db_transactions_total{service="console-platform",stage="bg:unlabeled"} 3
-db_transactions_total{service="console-platform",stage="console"} 396
+db_transactions_total{service="console-platform",stage="console"} 395
 # HELP execution_export_count_fallback_total Execution export exact-count fallbacks by section
 # TYPE execution_export_count_fallback_total counter
 # HELP execution_export_total Single execution-chain exports by kind, format and outcome

@@ -151,6 +151,8 @@ class DraftShellArchive:
     revision: int
     zip_bytes: bytes
     agent_id: str
+    #: 草稿测试占用的 owner token；由具备占用能力的 workspace guard 注入并随 apply 回传。
+    occupancy_owner_token: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +193,7 @@ class DraftShellStore(Protocol):
         expected_revision: int,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> DraftShellApplyResult: ...
 
 
@@ -296,7 +299,7 @@ class DraftShellRunner:
             )
             self._require_time(request)
             return await self._apply_result(
-                request, archive.revision, result, changes, deletions, report=report
+                request, archive, result, changes, deletions, report=report
             )
         finally:
             try:
@@ -313,7 +316,7 @@ class DraftShellRunner:
     async def _apply_result(
         self,
         request: DraftShellRequest,
-        revision: int,
+        archive: DraftShellArchive,
         result: SandboxResult,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
@@ -321,9 +324,14 @@ class DraftShellRunner:
         report: PlatformSessionReport | None = None,
     ) -> DraftShellResult:
         changed_paths: tuple[str, ...] = ()
+        revision = archive.revision
         if changes or deletions:
             applied = await self._store.apply_changes(
-                request, expected_revision=revision, changes=changes, deletions=deletions
+                request,
+                expected_revision=revision,
+                changes=changes,
+                deletions=deletions,
+                owner_token=archive.occupancy_owner_token,
             )
             changed_paths = tuple([change.path for change in changes] + list(deletions))
             revision = applied.revision

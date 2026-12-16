@@ -115,6 +115,7 @@ class ConsoleDraftShellClient:
         expected_revision: int,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> DraftShellApplyResult:
         body: dict[str, Any] = {
             "tenant_id": request.tenant_id,
@@ -124,6 +125,8 @@ class ConsoleDraftShellClient:
             "changes": [_encoded_change(change) for change in changes],
             "deletions": list(deletions),
         }
+        if owner_token is not None:
+            body["owner_token"] = owner_token
         response = await self._request(
             "POST",
             f"/internal/skills/drafts/{request.draft_id}/apply",

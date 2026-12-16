@@ -915,10 +915,10 @@ async def test_b09_global_admission_keeps_the_higher_revision_and_reads_settings
     main_source = (REPO_ROOT / "apps/agent-runtime/src/muad_agent_runtime/main.py").read_text(
         encoding="utf-8"
     )
-    retention_loop = _function_node(main_source, "_retention_loop")
+    retention_tick = _function_node(main_source, "_retention_tick")
     sweep_blocks = [
         node
-        for node in ast.walk(retention_loop)
+        for node in ast.walk(retention_tick)
         if isinstance(node, ast.AsyncWith) and "run_retention_sweep" in _called_names(node)
     ]
     assert sweep_blocks, "保留清理必须在真实事务内调用 run_retention_sweep"

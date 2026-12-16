@@ -1,0 +1,29 @@
+{
+  "scenario": "pg_disconnect_recovery",
+  "scenario_mode": "fault",
+  "source": {
+    "revision": "4d6bd10bf4d6481f10cd02366b87c654b9ff1d69",
+    "digest": "eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
+  },
+  "summary": {
+    "status": "passed",
+    "recovered_runs": 2,
+    "no_duplicate_terminal": true,
+    "interrupted_run_status": "COMPLETED",
+    "terminal_events": 1,
+    "notification_rows": 1,
+    "recovered_run_terminal_events": 1,
+    "recovered_run_notifications": 1
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/pg_disconnect_recovery.raw.json",
+    "sha256": "470a558e16acd773cd6ea4f4e6b04fcf2ae9fe57f533d5e36f17b66142456cf1",
+    "bytes": 924
+  }
+}

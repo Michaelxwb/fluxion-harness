@@ -1,0 +1,27 @@
+{
+  "scenario": "long_draft",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "ad1112cd54617b206c81bb7c7012e38c61264f0c",
+    "digest": "ed4cf742b7e981c3ac3952d7b8d1b3a54def77f86ffb9673e9d7d04acaa2ee2e"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
+  },
+  "summary": {
+    "command_duration_sec": 60,
+    "max_pg_tx_age_sec": 60.013,
+    "max_idle_tx_age_sec": 60.013,
+    "status": "passed",
+    "run_status": "COMPLETED",
+    "wall_sec": 92.637
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/baseline/long_draft.raw.json",
+    "sha256": "b4f68f3a60f82f6565889416ea422f329e1f500f317fe1c70bbe00a5b6916db9",
+    "bytes": 748151
+  }
+}

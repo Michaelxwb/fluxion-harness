@@ -94,7 +94,8 @@ if lease['state'] == 'ACTIVE' then
       or lease['owner_id'] ~= p.owner_id
       or lease['lease_owner'] ~= p.lease_owner
       or lease['workload'] ~= p.workload
-      or lease['task_actor_user_id'] ~= actor then
+      or lease['task_actor_user_id'] ~= actor
+      or tonumber(lease['reserved_tokens'] or '0') ~= p.reserved_tokens then
     return err('MODEL_CALL_LEASE_LOST')
   end
   if tonumber(lease['deadline_ms']) <= now then return err('MODEL_WAIT_TIMEOUT') end
@@ -521,25 +522,20 @@ local now, meta, gen = guard(KEYS[p.ki.meta])
 if not meta then return err('CONTROL_RECOVERING') end
 local key = KEYS[p.ki.settled_index]
 local limit = p.limit or 128
+local min_score = '-inf'
 local start_rank = 0
-if p.cursor_id ~= nil and p.cursor_id ~= cjson.null
-    and p.cursor_score ~= nil and p.cursor_score ~= cjson.null then
+if p.cursor_id ~= nil and p.cursor_id ~= cjson.null then
   local rank = redis.call('ZRANK', key, p.cursor_id)
   if rank then
-    start_rank = rank + 1
-  else
-    local score = tostring(p.cursor_score)
-    local less = redis.call('ZCOUNT', key, '-inf', '(' .. score)
-    local same = redis.call('ZRANGEBYSCORE', key, score, score)
-    local extra = 0
-    for _, member in ipairs(same) do
-      if member <= p.cursor_id then extra = extra + 1 else break end
-    end
-    start_rank = less + extra
+    -- 游标是尚未处理的下一批锚点：从锚点本身开始读取（不前进跳过它）。
+    start_rank = rank
+  elseif p.cursor_score ~= nil and p.cursor_score ~= cjson.null then
+    -- 锚点被外部删除时退回同 score 起点，仍由 LIMIT 保持有界，禁止无界同 score 扫描。
+    min_score = tostring(p.cursor_score)
   end
 end
 local raw = redis.call(
-  'ZRANGEBYSCORE', key, '-inf', now, 'WITHSCORES', 'LIMIT', start_rank, limit
+  'ZRANGEBYSCORE', key, min_score, now, 'WITHSCORES', 'LIMIT', start_rank, limit
 )
 local ids = {}
 local scores = {}

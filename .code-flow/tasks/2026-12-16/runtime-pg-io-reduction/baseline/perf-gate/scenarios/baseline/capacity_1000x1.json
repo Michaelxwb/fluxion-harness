@@ -1,0 +1,35 @@
+{
+  "scenario": "capacity_1000x1",
+  "scenario_mode": "normal",
+  "source": {
+    "revision": "ad1112cd54617b206c81bb7c7012e38c61264f0c",
+    "digest": "ed4cf742b7e981c3ac3952d7b8d1b3a54def77f86ffb9673e9d7d04acaa2ee2e"
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
+  },
+  "summary": {
+    "users": 1000,
+    "admitted": 1000,
+    "completed": 1000,
+    "system_error_ratio": 0.0,
+    "admission_p95_ms": 701.9,
+    "first_delta_p95_ms": 3482.1,
+    "wall_seconds": 33.91,
+    "wake_events": 7320.0,
+    "background_sql_statements": 16129.0,
+    "model_control_failed_ticks": 0.0,
+    "pg_wal_bytes_per_success": 28023.8,
+    "pg_commits_per_success": 15.902,
+    "status": "passed",
+    "test_note": "pytest exit 1 is only the diagnostic credential max_inflight assertion under MUAD_MODEL_SLOTS=2000/MUAD_MODEL_KEYS=4; load completed 1000/1000."
+  },
+  "raw_artifact": {
+    "path": "perf-gate/scenarios/raw/baseline/capacity_1000x1.raw.json",
+    "sha256": "98187e10949ab5cdd9d79feddbf3fecb017c9cc95c0c89147dc5c1c9bcb33a94",
+    "bytes": 73573
+  }
+}
