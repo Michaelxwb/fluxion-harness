@@ -5,10 +5,17 @@
 """
 
 
+import pytest
+
 from muad_agent_core.adjudication.contracts import AdjudicationVerdict
 from muad_agent_core.adjudication.mapping import COMMAND_BLOCKED
 from muad_agent_core.adjudication.policy import AdjudicationPolicy
-from muad_agent_core.adjudication.settings import AdjudicationMode, AdjudicationSettings
+from muad_agent_core.adjudication.settings import (
+    AdjudicationMode,
+    AdjudicationSettings,
+    DomainMode,
+)
+from muad_agent_core.adjudication.signal import ReviewSignal
 
 
 class _Backend:
@@ -96,3 +103,55 @@ async def test_evaluate_text_off_skips_backend_and_allows() -> None:
     assert decision.allowed is True
     assert decision.audit is None
     assert backend.requests == []
+
+
+async def test_high_risk_only_normal_skill_with_unknown_intent_is_not_reviewed() -> None:
+    """HIGH_RISK_ONLY 只对高危 skill 送审：normal 且无可审文本也直接放行，不转人工。"""
+    backend = _Backend("review")
+    policy = AdjudicationPolicy(
+        base_policy=None,
+        backend=backend,
+        adjudicator_ref="so:test",
+        settings=AdjudicationSettings(
+            mode=AdjudicationMode.ENFORCE, mode_skill=DomainMode.HIGH_RISK_ONLY
+        ),
+        unattended=False,
+        domain="skill",
+        risk_level="normal",
+        intent_unknown=True,
+    )
+    decision = await policy.evaluate_text(
+        command_text="",
+        tool_name="execute",
+        call_id="c7",
+        source="SKILL",
+        risk_level="normal",
+    )
+    assert decision.allowed is True
+    assert decision.error_code is None
+    assert backend.requests == []
+    assert decision.audit is None
+
+
+async def test_high_risk_only_high_risk_skill_with_unknown_intent_still_reviews() -> None:
+    """HIGH_RISK_ONLY 下高危 skill 的 intent_unknown 仍需人工审批（chat 通道）。"""
+    policy = AdjudicationPolicy(
+        base_policy=None,
+        backend=_Backend("review"),
+        adjudicator_ref="so:test",
+        settings=AdjudicationSettings(
+            mode=AdjudicationMode.ENFORCE, mode_skill=DomainMode.HIGH_RISK_ONLY
+        ),
+        unattended=False,
+        domain="skill",
+        risk_level="high",
+        intent_unknown=True,
+    )
+    with pytest.raises(ReviewSignal):
+        await policy.evaluate_text(
+            command_text="",
+            tool_name="execute",
+            call_id="c8",
+            source="SKILL",
+            risk_level="high",
+        )

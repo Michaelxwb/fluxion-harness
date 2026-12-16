@@ -190,6 +190,15 @@ class AdjudicationPolicy:
             },
         )
 
+    def _skip_not_high_risk(self, risk: str) -> ToolPolicyDecision | None:
+        """HIGH_RISK_ONLY 触发层过滤：normal 免审，必须在 intent_unknown/后端判定之前。"""
+        if self._mode() is DomainMode.HIGH_RISK_ONLY and risk != "high":
+            self._record_decision(
+                risk_level=risk, decision="allow", skip_reason="not_high_risk_skill"
+            )
+            return ToolPolicyDecision(True)
+        return None
+
     async def __call__(self, call: PreparedToolCall) -> ToolPolicyDecision:
         if call.call_id in self.rejected_reviews:
             # 已人工拒绝：强制拦截，绝不进入 handler（拒绝即 COMMAND_BLOCKED 终态）。
@@ -219,6 +228,9 @@ class AdjudicationPolicy:
                 skip_reason="mode_off",
             )
             return ToolPolicyDecision(True)
+        skipped = self._skip_not_high_risk(self.risk_level)
+        if skipped is not None:
+            return skipped
         definition = self._definition(call)
         if not self._triggered(call, definition):
             return ToolPolicyDecision(True)
@@ -313,6 +325,9 @@ class AdjudicationPolicy:
                 risk_level=risk, decision="execute_unreviewed", skip_reason="mode_off"
             )
             return ToolPolicyDecision(True)
+        skipped = self._skip_not_high_risk(risk)
+        if skipped is not None:
+            return skipped
         request = AdjudicationRequest(
             command_id=call_id,
             command_text=command_text,
