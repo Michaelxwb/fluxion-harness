@@ -38,6 +38,7 @@ from typing import Any
 
 import httpx
 import pytest
+import redis as redis_sync
 from muad_common import SharedSettings
 
 from tests.acceptance.capacity.delivery_harness import (
@@ -93,6 +94,20 @@ from tests.capacity.slo import (
     require_slo,
     thresholds_from_profile,
 )
+
+
+def _model_control_inflight(tenant_id: str) -> int:
+    url = os.environ.get("REDIS_URL")
+    assert url, "acceptance REDIS_URL must be configured"
+    client = redis_sync.Redis.from_url(url, decode_responses=True)
+    try:
+        total = 0
+        for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:cap:*"):
+            total += int(client.hget(key, "inflight") or 0)
+        return total
+    finally:
+        client.close()
+
 
 pytestmark = [pytest.mark.integration, pytest.mark.capacity_load]
 
@@ -1208,7 +1223,8 @@ def test_s15_single_pod_restart_replica_replacement_and_lease_hold(
         assert direct_conversation is not None
         leases = fetch_all(
             database_url,
-            "SELECT state FROM runtime.model_call_lease WHERE tenant_id = $1 AND run_id = $2",
+            "SELECT state FROM runtime.model_call_evidence"
+            " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
             tenant_id,
             uuid.UUID(direct),
         )
@@ -1219,7 +1235,8 @@ def test_s15_single_pod_restart_replica_replacement_and_lease_hold(
         assert runtime.alive is False
         held = fetch_all(
             database_url,
-            "SELECT state FROM runtime.model_call_lease WHERE tenant_id = $1 AND run_id = $2",
+            "SELECT state FROM runtime.model_call_evidence"
+            " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
             tenant_id,
             uuid.UUID(direct),
         )
@@ -1227,13 +1244,8 @@ def test_s15_single_pod_restart_replica_replacement_and_lease_hold(
         assert all(str(row["state"]) in ("ACTIVE", "UNKNOWN") for row in held), (
             f"在飞租约必须保持占用语义：{[str(row['state']) for row in held]}"
         )
-        inflight = fetch_one(
-            database_url,
-            "SELECT coalesce(sum(inflight), 0) AS inflight FROM runtime.model_capacity"
-            " WHERE tenant_id = $1",
-            tenant_id,
-        )
-        assert inflight is not None and int(inflight["inflight"]) >= 1, (
+        inflight = _model_control_inflight(tenant_id)
+        assert inflight >= 1, (
             "被杀尝试的容量占用不得被静默清零（远端是否停止未知）"
         )
         runtime2 = stack.replace_instance("agent-runtime", 1)

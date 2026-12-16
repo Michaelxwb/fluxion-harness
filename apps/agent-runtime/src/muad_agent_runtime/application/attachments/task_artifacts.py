@@ -6,7 +6,7 @@
 按 `tasks/{tenant}/{execution_id}/{artifact_id}/v{n}` 生成，也不要求 Conversation。
 
 **归属只在 Owner 复核**：写入请求只携带 `task_execution_id`，不携带 actor/agent。Runtime 只读
-同一 PG 里 Worker 拥有的 `task.task_execution` 当前事实（先例：`model_dispatch_store` 只读
+同一 PG 里 Worker 拥有的 `task.task_execution` 当前事实（先例：`model_config_reader` 只读
 `control.model_credential`、`channel_uploads` 只读 `control.bot_account`），拿
 `tenant_id/actor_user_id/agent_id` 复核后写进产物行——调用方无法自报归属，跨租户一律 404。
 

@@ -12,7 +12,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
 from muad_contracts.model_control import (
@@ -47,14 +47,17 @@ class _AsyncRedis(Protocol):
 
     async def get(self, name: str) -> Any: ...
 
+    async def hgetall(self, name: str) -> Any: ...
+
 
 class ModelControlUnavailable(RuntimeError):
     """Redis 不可达/命令错误（显式 fail-closed，不降级到 PG）。"""
 
 
 class ModelControlRejected(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, reason: str | None = None) -> None:
         self.code = code.strip().upper()
+        self.reason = reason
         self.retryable = is_retryable_control_error(self.code)
         try:
             self.business_code = map_control_error(self.code)
@@ -98,6 +101,10 @@ class ReserveSpec:
     dispatch_epoch_sec: int = 60
     window_ms: int = 60_000
     unknown_limit: int | None = None
+    interactive_weight: int = 8
+    background_weight: int = 1
+    aging_interval_sec: int = 30
+    wait_since_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +119,8 @@ class ReserveGrant:
     reserved_tokens: int
     epoch: int
     reused: bool
+    dispatch_epoch: int | None = None
+    dispatch_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,7 +286,8 @@ class ModelControlRedisStore:
             raise ModelControlUnavailable("invalid_lua_reply")
         if not decoded.get("ok", False):
             code = str(decoded.get("code") or "CONTROL_UNAVAILABLE")
-            raise ModelControlRejected(code)
+            reason = decoded.get("reason")
+            raise ModelControlRejected(code, reason=None if reason is None else str(reason))
         return dict(decoded)
 
     async def reserve(self, tenant_id: str, spec: ReserveSpec) -> ReserveGrant:
@@ -318,6 +328,12 @@ class ModelControlRedisStore:
                 "workload_idx": add(
                     workload_key(tenant_id, candidate.deployment_id, spec.workload)
                 ),
+                "interactive_idx": add(
+                    workload_key(tenant_id, candidate.deployment_id, "INTERACTIVE")
+                ),
+                "background_idx": add(
+                    workload_key(tenant_id, candidate.deployment_id, "BACKGROUND")
+                ),
                 "key_max_inflight": candidate.key_max_inflight,
                 "key_rpm": candidate.key_rpm,
                 "key_tpm": candidate.key_tpm,
@@ -353,6 +369,10 @@ class ModelControlRedisStore:
             "dispatch_epoch_sec": spec.dispatch_epoch_sec,
             "window_ms": spec.window_ms,
             "unknown_limit": spec.unknown_limit,
+            "interactive_weight": spec.interactive_weight,
+            "background_weight": spec.background_weight,
+            "aging_interval_sec": spec.aging_interval_sec,
+            "wait_since_ms": spec.wait_since_ms,
             "candidates": candidates_payload,
         }
         reply = await self._call("RESERVE", keys, payload)
@@ -368,7 +388,90 @@ class ModelControlRedisStore:
             reserved_tokens=int(reply["reserved_tokens"]),
             epoch=int(reply["epoch"]),
             reused=bool(reply.get("reuse")),
+            dispatch_epoch=(
+                None if reply.get("dispatch_epoch") is None else int(reply["dispatch_epoch"])
+            ),
+            dispatch_count=(
+                None if reply.get("dispatch_count") is None else int(reply["dispatch_count"])
+            ),
         )
+
+    async def get_routing(
+        self, tenant_id: str, reservation_id: UUID
+    ) -> ReservationRouting | None:
+        """按 reservation_id 一次 GET 读取最小 routing；缺失返回 None。"""
+        key = reservation_key(tenant_id, reservation_id)
+        validate_script_keys((key,), tenant_id=tenant_id)
+        try:
+            raw = await self._client.get(key)
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        if raw is None:
+            return None
+        try:
+            return _routing_from(raw)
+        except (ValueError, ModelControlRejected) as exc:
+            raise ModelControlUnavailable("invalid_routing") from exc
+
+    async def get_lease_fields(
+        self, tenant_id: str, call_attempt_id: UUID
+    ) -> dict[str, str] | None:
+        key = lease_key(tenant_id, call_attempt_id)
+        validate_script_keys((key,), tenant_id=tenant_id)
+        try:
+            raw = await self._client.hgetall(key)
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        if not raw:
+            return None
+        return {
+            (k.decode("utf-8") if isinstance(k, bytes) else str(k)): (
+                v.decode("utf-8") if isinstance(v, bytes) else str(v)
+            )
+            for k, v in raw.items()
+        }
+
+    async def get_lease_routing(
+        self, tenant_id: str, call_attempt_id: UUID
+    ) -> ReservationRouting | None:
+        """内部兼容读取：按 lease hash 还原 routing（SETTLED 回退 reservation 映射）。"""
+        fields = await self.get_lease_fields(tenant_id, call_attempt_id)
+        if fields is None:
+            return None
+        if fields.get("state") == "SETTLED":
+            reservation_id = fields.get("reservation_id")
+            if not reservation_id:
+                return None
+            try:
+                return await self.get_routing(tenant_id, UUID(reservation_id))
+            except ValueError as exc:
+                raise ModelControlUnavailable("invalid_routing") from exc
+        try:
+            def _uuid(name: str) -> UUID:
+                return UUID(fields[name])
+
+            owner_type = fields["owner_type"]
+            task_actor = fields.get("task_actor_user_id") or None
+            task_exec = fields.get("task_execution_id") or None
+            quota_group = fields.get("quota_group_id") or None
+            return ReservationRouting(
+                call_attempt_id=call_attempt_id,
+                reservation_id=_uuid("reservation_id"),
+                owner_type=cast(Literal["RUN", "MEMORY_JOB", "PROBE", "TASK"], owner_type),
+                owner_id=_uuid("owner_id"),
+                workload=cast(Literal["INTERACTIVE", "BACKGROUND", "PROBE"], fields["workload"]),
+                model_id=UUID(int=0),
+                policy_hash="0" * 64,
+                deployment_id=_uuid("deployment_id"),
+                credential_id=_uuid("credential_id"),
+                credential_revision=int(fields["credential_revision"]),
+                key_resource_id=_uuid("key_resource_id"),
+                quota_group_id=None if quota_group is None else UUID(quota_group),
+                task_actor_user_id=None if task_actor is None else UUID(task_actor),
+                task_execution_id=None if task_exec is None else UUID(task_exec),
+            )
+        except (KeyError, ValueError) as exc:
+            raise ModelControlUnavailable("invalid_lease_fields") from exc
 
     async def _routing_for(
         self,
@@ -384,8 +487,16 @@ class ModelControlRedisStore:
             return routing
         if reservation_id is None:
             raise ValueError("reservation_id or routing is required")
-        raw = await self._client.get(reservation_key(tenant_id, reservation_id))
-        decoded = _routing_from(raw)
+        key = reservation_key(tenant_id, reservation_id)
+        validate_script_keys((key,), tenant_id=tenant_id)
+        try:
+            raw = await self._client.get(key)
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        try:
+            decoded = _routing_from(raw)
+        except ValueError as exc:
+            raise ModelControlUnavailable("invalid_routing") from exc
         if decoded.call_attempt_id != attempt_id:
             raise ModelControlRejected("MODEL_CALL_LEASE_LOST")
         return decoded
@@ -432,6 +543,7 @@ class ModelControlRedisStore:
         epoch: int,
         lease_owner: str,
         lease_ttl_ms: int,
+        requested_deadline_ms: int | None = None,
         routing: ReservationRouting | None = None,
         reservation_id: UUID | None = None,
     ) -> RenewGrant:
@@ -455,6 +567,7 @@ class ModelControlRedisStore:
                 else _uuid(resolved.task_actor_user_id)
             ),
             "lease_ttl_ms": lease_ttl_ms,
+            "requested_deadline_ms": requested_deadline_ms,
         }
         reply = await self._call("RENEW", keys, payload)
         return RenewGrant(
@@ -521,7 +634,7 @@ class ModelControlRedisStore:
             retained_until_ms=(
                 None
                 if reply.get("retention_until_ms") is None
-                else int(reply.get("retention_until_ms"))
+                else int(str(reply.get("retention_until_ms")))
             ),
             idempotent=bool(reply.get("idempotent", False)),
         )

@@ -130,7 +130,7 @@ from ..infrastructure.audit_writer import RuntimeAuditWriter, ToolCallAuditEntry
 from ..infrastructure.console_client import ConsoleExecutionExportClient
 from ..infrastructure.db import SessionFactoryProvider, get_session_factory
 from ..infrastructure.gateway_delivery_client import GatewayDeliveryClient
-from ..infrastructure.model_dispatch_store import MemberRef, ModelDispatchStore
+from ..infrastructure.model_config_reader import MemberRef
 from ..metrics import (
     CONTEXT_SUMMARY_METRIC,
     MODEL_CALL_SECONDS,
@@ -184,7 +184,6 @@ from .model_allocator import (
     ModelAllocationRequest,
     ModelAllocator,
     ModelDispatchPolicy,
-    ModelMemberCandidate,
     WorkloadName,
 )
 from .model_call_trace import ModelCallTrace
@@ -1448,15 +1447,8 @@ class PooledModelProvider:
         """选择 + 预占 → 按冻结引用解析 Key；轮换竞争按未发送释放并有界重选。"""
         reselects = 0
         while True:
-            candidates_started = time.monotonic()
-            candidates = await self._candidates()
-            record_latency(
-                MODEL_CALL_SECONDS,
-                time.monotonic() - candidates_started,
-                {"stage": "candidates"},
-            )
             reserve_started = time.monotonic()
-            allocation = await self._allocate(candidates, reserved_tokens)
+            allocation = await self._allocate(self._scope.members, reserved_tokens)
             record_latency(
                 MODEL_CALL_SECONDS,
                 time.monotonic() - reserve_started,
@@ -1479,18 +1471,8 @@ class PooledModelProvider:
                 )
             return _PoolAttempt(allocation=allocation, credential=credential)
 
-    async def _candidates(self) -> tuple[ModelMemberCandidate, ...]:
-        """短事务外读冻结成员的非密钥候选元信息（不持锁、不联网、不含密钥明文）。"""
-        async with self._session_factory_provider()() as session:
-            frozen = await ModelDispatchStore(session).read_frozen_candidates(
-                tenant_id=self._scope.tenant_id,
-                model_id=self._scope.model_id,
-                members=self._scope.members,
-            )
-        return tuple(ModelMemberCandidate.of(candidate) for candidate in frozen)
-
     async def _allocate(
-        self, candidates: Sequence[ModelMemberCandidate], reserved_tokens: int
+        self, candidates: Sequence[Any], reserved_tokens: int
     ) -> ModelAllocation:
         """池锁内选择并预占；额度暂不可用时在冻结等待预算内退避重试（重试不刷新预算）。
 
@@ -1670,6 +1652,7 @@ class PooledModelProvider:
             call_attempt_id=allocation.call_attempt_id,
             epoch=allocation.lease_epoch,
             lease_owner=allocation.lease_owner,
+            routing=allocation.routing,
         )
         await self._record_attempt(status="RETRY", retry_reason=reason, error_code=error_code)
 
@@ -1796,41 +1779,65 @@ class PooledModelProvider:
     async def _renew_loop(
         self, allocation: ModelAllocation, *, stop: asyncio.Event, lost: asyncio.Event
     ) -> None:
-        """调用期间续租心跳：失约（非 ACTIVE/已过期/epoch/owner 不符）即置 lost，执行方停手。
-
-        瞬时故障（数据库抖动）不退出：下一拍照续（与 Run 租约心跳同一口径）。
-        """
+        """调用期间续租心跳：成功更新本地 lease_until；失约或控制不可达超过已知有效期即停手。"""
+        known_until = allocation.lease_until
         while not stop.is_set():
+            remaining = (known_until - datetime.now(UTC)).total_seconds()
+            if remaining <= 0:
+                self._lease_lost(lost, allocation, code=str(ErrorCode.MODEL_CALL_LEASE_LOST))
+                return
             try:
-                await asyncio.wait_for(stop.wait(), timeout=self._heartbeat_sec)
+                await asyncio.wait_for(
+                    stop.wait(), timeout=min(self._heartbeat_sec, remaining)
+                )
                 return
             except TimeoutError:
                 pass
+            if datetime.now(UTC) >= known_until:
+                self._lease_lost(lost, allocation, code=str(ErrorCode.MODEL_CALL_LEASE_LOST))
+                return
             try:
-                await self._capacity.renew(
+                renewal = await self._capacity.renew(
                     tenant_id=self._scope.tenant_id,
                     call_attempt_id=allocation.call_attempt_id,
                     epoch=allocation.lease_epoch,
                     lease_owner=allocation.lease_owner,
                     deadline_at=self._scope.deadline_at,
+                    routing=allocation.routing,
                 )
             except AppError as exc:
+                if exc.code == ErrorCode.MODEL_CALL_LEASE_LOST:
+                    self._lease_lost(lost, allocation, code=exc.code)
+                    return
                 logger.warning(
-                    "model_call_lease_lost",
+                    "model_call_renew_failed",
                     extra={"run_id": str(self._scope.run_id), "code": exc.code},
                 )
-                record_outcome(
-                    MODEL_INVOCATIONS_METRIC,
-                    "LEASE_LOST",
-                    {"provider": self._provider_name, "model": self._model},
-                )
-                lost.set()
-                return
-            except Exception as exc:  # noqa: BLE001 —— 心跳是后台任务，瞬时故障不得带走调用
+                continue
+            except Exception as exc:  # noqa: BLE001 —— 心跳是后台任务，瞬时故障有界重试
                 logger.warning(
                     "model_call_renew_failed",
                     extra={"run_id": str(self._scope.run_id), "error": type(exc).__name__},
                 )
+                continue
+            if renewal.lease_until > known_until:
+                known_until = renewal.lease_until
+                allocation.lease_until = known_until
+
+    def _lease_lost(
+        self, lost: asyncio.Event, allocation: ModelAllocation, *, code: str
+    ) -> None:
+        del allocation
+        logger.warning(
+            "model_call_lease_lost",
+            extra={"run_id": str(self._scope.run_id), "code": code},
+        )
+        record_outcome(
+            MODEL_INVOCATIONS_METRIC,
+            "LEASE_LOST",
+            {"provider": self._provider_name, "model": self._model},
+        )
+        lost.set()
 
     async def _settle_response(self, allocation: ModelAllocation, response: ModelResponse) -> None:
         """按响应结算：有收尾信号才算远端确认结束；缺 usage 一律保守保留预占。"""
@@ -1876,6 +1883,7 @@ class PooledModelProvider:
                 call_attempt_id=allocation.call_attempt_id,
                 epoch=allocation.lease_epoch,
                 lease_owner=allocation.lease_owner,
+                routing=allocation.routing,
             )
         except AppError as exc:
             logger.warning(
@@ -1903,6 +1911,7 @@ class PooledModelProvider:
                     usage=usage,
                     remote_completion=proof,
                 ),
+                routing=allocation.routing,
             )
         except AppError as exc:
             logger.warning(

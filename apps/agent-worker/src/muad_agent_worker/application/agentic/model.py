@@ -313,7 +313,7 @@ class CapacityBoundProvider:
         inner = self._inner
         call = asyncio.create_task(inner.complete(request))
         try:
-            response = await self._await_with_lease(call, grant)
+            response, grant = await self._await_with_lease(call, grant)
         except RunnerCancelled:
             await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
             raise
@@ -325,34 +325,35 @@ class CapacityBoundProvider:
 
     async def _await_with_lease(
         self, call: asyncio.Task[ModelResponse], grant: TaskCapacityGrant
-    ) -> ModelResponse:
-        """等待请求完成；续租失约立即取消本地请求（失约的结果不得当成成功）。"""
-        interval = self._pool.renew_interval_sec or _renew_interval(grant)
-        unknown_renewals = 0
+    ) -> tuple[ModelResponse, TaskCapacityGrant]:
+        """等待请求完成；续租更新本地 lease_until，控制不可达超过已知有效期即取消本地请求。"""
+        current = grant
+        known_until = grant.lease_until
         while True:
-            done, _ = await asyncio.wait({call}, timeout=interval)
+            remaining = (known_until - datetime.now(UTC)).total_seconds()
+            if remaining <= 0:
+                await _cancel(call)
+                raise RunnerCancelled("model capacity lease expired during the call")
+            interval = self._pool.renew_interval_sec or _renew_interval(current)
+            done, _ = await asyncio.wait({call}, timeout=min(interval, remaining))
             if call in done:
-                return await call
+                return await call, current
+            if datetime.now(UTC) >= known_until:
+                await _cancel(call)
+                raise RunnerCancelled("model capacity lease expired during the call")
             try:
-                grant = await self._pool.renew(grant)
-                unknown_renewals = 0
+                renewed = await self._pool.renew(current)
+                current = renewed
+                if renewed.lease_until > known_until:
+                    known_until = renewed.lease_until
             except CapacityLeaseLost as exc:
                 await _cancel(call)
                 raise RunnerCancelled("model capacity lease lost during the call") from exc
-            except CapacityUnavailable as exc:
-                # 让路不是失约：有界重试；连续无结论才停手（不把"没有结论"当成可以继续调用）。
-                unknown_renewals += 1
-                if unknown_renewals >= MAX_UNKNOWN_RENEWALS:
-                    await _cancel(call)
-                    raise ModelUnavailableError("capacity renewal unavailable") from exc
-            except TaskCapacityError as exc:
-                unknown_renewals += 1
-                if unknown_renewals >= MAX_UNKNOWN_RENEWALS:
-                    await _cancel(call)
-                    raise ModelUnavailableError(
-                        f"capacity renewal failed: {exc.code or 'unknown'}"
-                    ) from exc
-            interval = _renew_interval(grant)
+            except CapacityUnavailable:
+                # 让路/暂时无结论：每次续租前都受已知 lease_until 约束，不把无结论当续期。
+                continue
+            except TaskCapacityError:
+                continue
 
     async def _settle_response(self, grant: TaskCapacityGrant, response: ModelResponse) -> None:
         if not response.finish_reason:

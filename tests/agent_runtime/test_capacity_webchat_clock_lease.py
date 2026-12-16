@@ -82,14 +82,22 @@ from muad_contracts import (
     ScheduleAdmissionRequest,
     ScheduleMode,
 )
-from muad_contracts.model_pool import ModelCapacityReservationRequest, ProbeCallOwner
+from muad_contracts.model_control import active_expiry_key, lease_key
+from muad_contracts.model_pool import (
+    ModelCapacityReservationRequest,
+    ProbeCallOwner,
+    derive_model_key_resource_id,
+)
 from muad_contracts.platform_settings import default_platform_settings
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
+from agent_runtime.model_control_support import ready_control
 from tests.async_tool_submissions import seed_submission
 
 ENTRY_ID = uuid.uuid4()
+
 
 pytestmark = pytest.mark.integration
 
@@ -550,11 +558,20 @@ async def test_b235_reaper_reclaims_pg_expired_lease_under_skewed_process_clock(
 # --------------------------------------------------------------------------------------
 
 
-async def _seed_credential(
+async def _seed_control_model(
     factory: async_sessionmaker[AsyncSession], tenant_id: str, *, max_inflight: int
-) -> uuid.UUID:
-    credential_id = uuid.uuid4()
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+    model_id, credential_id, deployment_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    digest = uuid.uuid4().hex + uuid.uuid4().hex
+    key_resource_id = derive_model_key_resource_id(tenant_id, "openai", digest)
     async with factory() as session, session.begin():
+        await session.execute(
+            sa.text(
+                "INSERT INTO control.model_definition (id, tenant_id, key, name, model_id,"
+                " provider_key, params_json) VALUES (:id, :tenant_id, :key, 'clock-model',"
+                " 'gpt-4o-mini', 'openai', '{}'::jsonb)"
+            ).bindparams(id=model_id, tenant_id=tenant_id, key=f"model-{uuid.uuid4().hex[:10]}")
+        )
         await session.execute(
             sa.text(
                 "INSERT INTO control.model_credential (id, tenant_id, key, provider_key, base_url, api_key,"
@@ -566,77 +583,90 @@ async def _seed_credential(
                 tenant_id=tenant_id,
                 key=f"key-{uuid.uuid4().hex[:12]}",
                 api_key=f"sk-test-{uuid.uuid4().hex}",
-                digest=uuid.uuid4().hex + uuid.uuid4().hex,
+                digest=digest,
                 max_inflight=max_inflight,
             )
         )
-    return credential_id
-
-
-async def _expire_lease(
-    factory: async_sessionmaker[AsyncSession], tenant_id: str, attempt_id: uuid.UUID, moment: datetime
-) -> None:
-    async with factory() as session, session.begin():
         await session.execute(
             sa.text(
-                "UPDATE runtime.model_call_lease SET lease_until = :moment"
-                " WHERE tenant_id = :tenant_id AND call_attempt_id = :attempt_id"
-            ).bindparams(moment=moment, tenant_id=tenant_id, attempt_id=attempt_id)
+                "INSERT INTO control.model_deployment (id, tenant_id, key, model_id, credential_id,"
+                " weight, enabled) VALUES (:id, :tenant_id, :key, :model_id, :credential_id, 1, true)"
+            ).bindparams(
+                id=deployment_id,
+                tenant_id=tenant_id,
+                key=f"member-{uuid.uuid4().hex[:10]}",
+                model_id=model_id,
+                credential_id=credential_id,
+            )
         )
+    await ready_control(tenant_id)
+    return model_id, credential_id, deployment_id, key_resource_id
 
 
-async def test_b235_model_call_lease_and_window_decisions_use_pg_clock(
+async def test_b235_model_call_control_decisions_use_redis_time_not_process_clock(
     runtime_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """[B-235] 真实预占/续租/失约：期限判定按 PG（进程钟偏差不延长模型调用执行权）。"""
+
     factory = runtime_factory
     tenant_id = f"b235-model-{uuid.uuid4().hex[:10]}"
-    credential_id = await _seed_credential(factory, tenant_id, max_inflight=4)
+    model_id, credential_id, deployment_id, key_resource_id = await _seed_control_model(
+        factory, tenant_id, max_inflight=4
+    )
     service = ModelCapacityService(lambda: factory, lease_duration_sec=30)
-    pg = await _pg_now(factory)
+    real_now = datetime.now(UTC)
     attempt_id = uuid.uuid4()
+    deadline = real_now + timedelta(seconds=600)
     reservation = await service.reserve(
         tenant_id=tenant_id,
         lease_owner=INSTANCE_ID,
         request=ModelCapacityReservationRequest(
             call_attempt_id=attempt_id,
-            model_id=uuid.uuid4(),
-            deployment_id=uuid.uuid4(),
+            model_id=model_id,
+            deployment_id=deployment_id,
             credential_id=credential_id,
             credential_revision=1,
-            key_resource_id=uuid.uuid4(),
+            key_resource_id=key_resource_id,
             quota_group_id=None,
             owner=ProbeCallOwner(probe_id=uuid.uuid4()),
             workload="PROBE",
-            deadline_at=pg + timedelta(seconds=600),
+            deadline_at=deadline,
             reserved_tokens=100,
         ),
     )
-    # 预占租约期限来自 PG 时钟（≈ now + 租期），不是进程钟
-    assert timedelta(seconds=0) < (reservation.lease_until - pg) <= timedelta(seconds=30) + CLOCK_TOLERANCE
-    # A) PG 租约有效 + 进程钟拨快 6 小时：续租成功且期限不越过绝对期限、不跟随进程钟
+    assert timedelta(seconds=0) < (reservation.lease_until - real_now) <= timedelta(
+        seconds=30
+    ) + CLOCK_TOLERANCE
+    # A) process clock fast: Redis TIME still governs renewal; the frozen deadline caps it
     with monkeypatch.context() as patch:
-        _freeze_process_clock(patch, model_capacity_service, pg + SKEW_FAST)
+        _freeze_process_clock(patch, model_capacity_service, real_now + SKEW_FAST)
         renewal = await service.renew(
             tenant_id=tenant_id,
             call_attempt_id=attempt_id,
             epoch=reservation.epoch,
             lease_owner=INSTANCE_ID,
-            deadline_at=pg + timedelta(seconds=600),
+            deadline_at=deadline,
+            routing=reservation.routing,
         )
-    assert renewal.lease_until <= pg + timedelta(seconds=600)
-    assert renewal.lease_until < pg + SKEW_FAST
-    # B) PG 租约已过期 + 进程钟拨慢 1 小时：显式 MODEL_CALL_LEASE_LOST，不静默延长
-    await _expire_lease(factory, tenant_id, attempt_id, pg - timedelta(seconds=1))
+    assert renewal.lease_until <= deadline
+    assert renewal.lease_until < real_now + SKEW_FAST
+    # B) Redis lease expired: explicit MODEL_CALL_LEASE_LOST even when process clock is slow
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        past_ms = int(real_now.timestamp() * 1000) - 1000
+        await client.hset(lease_key(tenant_id, attempt_id), "lease_until_ms", str(past_ms))
+        await client.zadd(active_expiry_key(tenant_id), {str(attempt_id): past_ms})
+    finally:
+        await client.aclose()
     with monkeypatch.context() as patch:
-        _freeze_process_clock(patch, model_capacity_service, pg - SKEW_SLOW)
+        _freeze_process_clock(patch, model_capacity_service, real_now - SKEW_SLOW)
         with pytest.raises(AppError) as raised:
             await service.renew(
                 tenant_id=tenant_id,
                 call_attempt_id=attempt_id,
                 epoch=reservation.epoch,
                 lease_owner=INSTANCE_ID,
-                deadline_at=pg + timedelta(seconds=600),
+                deadline_at=deadline,
+                routing=reservation.routing,
             )
     assert raised.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
 

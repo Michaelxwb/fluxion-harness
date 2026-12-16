@@ -1,0 +1,257 @@
+"""TASK-007: Worker Task model path renews via API-29 and stops at known lease validity."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+import uuid
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+import sqlalchemy as sa
+import uvicorn
+from agent_runtime.model_control_support import (
+    MemberSeed,
+    future,
+    insert_execution,
+    ready_control,
+    seed_member,
+    seed_model,
+)
+from muad_agent_core.agent import RunnerCancelled
+from muad_agent_core.model import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ModelRole,
+)
+from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.models.runtime import ModelCallEvidence
+from muad_agent_runtime.main import app as runtime_app
+from muad_agent_worker.application.agentic.model import (
+    CapacityBoundProvider,
+    CapacityModelPool,
+    FrozenMember,
+    ModelTarget,
+)
+from muad_agent_worker.infrastructure.console_credentials import (
+    ResolvedCredentials,
+    ResolvedModelCredential,
+)
+from muad_agent_worker.infrastructure.task_capacity_client import (
+    CapacityUnavailable,
+    TaskCapacityClient,
+)
+from muad_common import reset_settings_cache
+from muad_contracts import TaskCapacityGrant
+from muad_contracts.model_control import cap_key_resource_key
+from redis.asyncio import Redis
+
+from agent_worker.conftest import TEST_INTERNAL_SERVICE_TOKEN
+
+pytestmark = pytest.mark.integration
+
+
+@asynccontextmanager
+async def _serve(app: Any):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    task = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            await asyncio.sleep(0.01)
+        assert server.started
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=10)
+        listener.close()
+
+
+class _Credentials:
+    def __init__(self, seed: MemberSeed) -> None:
+        self._seed = seed
+
+    async def resolve(self, **kwargs: Any) -> ResolvedCredentials:
+        del kwargs
+        return ResolvedCredentials(
+            model=ResolvedModelCredential(
+                model_id=self._seed.model_id,
+                deployment_id=self._seed.deployment_id,
+                credential_id=self._seed.credential_id,
+                credential_revision=1,
+                key_resource_id=self._seed.key_resource_id,
+                quota_group_id=self._seed.quota_group_id,
+                provider_key="openai",
+                base_url="https://api.example.com/v1",
+                api_key=self._seed.api_key,
+            ),
+            mcp_secrets={},
+        )
+
+
+class _SlowProvider:
+    def __init__(self, delay: float) -> None:
+        self._delay = delay
+        self.cancelled = False
+        self.calls = 0
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        del request
+        self.calls += 1
+        try:
+            await asyncio.sleep(self._delay)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return ModelResponse(
+            content="done", finish_reason="stop", input_tokens=11, output_tokens=4
+        )
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def _redis_fields(tenant_id: str, key: str) -> dict[str, str]:
+    from muad_common import SharedSettings
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        return dict(await client.hgetall(key))
+    finally:
+        await client.aclose()
+
+
+async def test_worker_task_path_reserves_renews_and_settles_completion_evidence() -> None:
+    tenant_id = f"taskrenew-{uuid.uuid4().hex[:14]}"
+    model_id = await seed_model(tenant_id)
+    seed = await seed_member(tenant_id, model_id, max_inflight=2)
+    actor = uuid.uuid4()
+    execution_id = await insert_execution(tenant_id, actor_user_id=actor)
+    await ready_control(tenant_id)
+    reset_settings_cache()
+
+    async with _serve(runtime_app) as url:
+        client = TaskCapacityClient(url, service_token=TEST_INTERNAL_SERVICE_TOKEN)
+        renew_calls = {"count": 0}
+        original_renew = client.renew
+
+        async def counted_renew(**kwargs):
+            renew_calls["count"] += 1
+            return await original_renew(**kwargs)
+
+        client.renew = counted_renew  # type: ignore[method-assign]
+        async with httpx.AsyncClient() as http_client:
+            inner = _SlowProvider(0.22)
+            pool = CapacityModelPool(
+                capacity=client,
+                credentials=_Credentials(seed),  # type: ignore[arg-type]
+                tenant_id=tenant_id,
+                actor_user_id=actor,
+                execution_id=execution_id,
+                deadline_at=future(120),
+                http_client=http_client,
+                renew_interval_sec=0.03,
+                provider_factory=lambda **kwargs: inner,  # type: ignore[arg-type,return-value]
+            )
+            target = ModelTarget(
+                model_id=seed.model_id,
+                model_name="gpt-4o-mini",
+                protocol="OPENAI",
+                params={},
+                members=(FrozenMember(seed.deployment_id, seed.credential_id, 1),),
+            )
+            provider = await pool.provider(target)
+            request = ModelRequest(
+                model_id="gpt-4o-mini",
+                messages=(ModelMessage(role=ModelRole.USER, content="hello"),),
+                max_tokens=32,
+            )
+            response = await provider.complete(request)
+            assert response.content == "done"
+            assert inner.calls == 1
+            assert renew_calls["count"] >= 1
+        await client.aclose()
+
+    async with get_session_factory()() as session:
+        rows = (await session.scalars(sa.select(ModelCallEvidence))).all()
+    assert len(rows) == 1
+    assert rows[0].owner_type == "TASK" and rows[0].task_actor_user_id == actor
+    assert rows[0].state == "SETTLED" and rows[0].outcome == "SUCCEEDED"
+    assert (rows[0].input_tokens, rows[0].output_tokens) == (11, 4)
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 0 and int(fields["tokens"]) == 15
+
+
+class _ExpiringPool:
+    renew_interval_sec = 0.02
+
+    def __init__(self) -> None:
+        self.renew_calls = 0
+        self.settle_calls: list[dict[str, Any]] = []
+
+    async def renew(self, grant: TaskCapacityGrant) -> TaskCapacityGrant:
+        del grant
+        self.renew_calls += 1
+        raise CapacityUnavailable("unreachable")
+
+    async def settle(self, grant: TaskCapacityGrant, **kwargs: Any) -> None:
+        self.settle_calls.append({"grant": grant, **kwargs})
+
+
+async def test_worker_await_with_lease_cancels_call_after_known_expiry() -> None:
+    pool = _ExpiringPool()
+    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
+    call = asyncio.create_task(asyncio.sleep(5))
+    grant = TaskCapacityGrant(
+        reservation_id=uuid.uuid4(),
+        epoch=1,
+        lease_until=datetime.now(UTC) + timedelta(milliseconds=180),
+    )
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(RunnerCancelled):
+        await provider._await_with_lease(call, grant)  # noqa: SLF001
+    elapsed = asyncio.get_running_loop().time() - started
+    assert call.cancelled()
+    assert elapsed < 1.0
+    assert pool.renew_calls >= 1
+    # repeated control failures do not extend the known lease
+    assert elapsed >= 0.1
+
+
+async def test_worker_complete_settles_unknown_when_renewal_expires() -> None:
+    inner = _SlowProvider(5.0)
+
+    class _CompletingPool(_ExpiringPool):
+        renew_interval_sec = 0.02
+
+        async def reserve(self, request, resolved):
+            return TaskCapacityGrant(
+                reservation_id=uuid.uuid4(),
+                epoch=1,
+                lease_until=datetime.now(UTC) + timedelta(milliseconds=150),
+            )
+
+        def provider_for(self, resolved, target):
+            return inner
+
+    real_pool = _CompletingPool()
+    provider = CapacityBoundProvider(pool=real_pool, target=None)  # type: ignore[arg-type]
+    provider._resolved = object()  # type: ignore[assignment]  # noqa: SLF001
+    provider._inner = inner  # type: ignore[assignment]  # noqa: SLF001
+    request = ModelRequest(
+        model_id="gpt-4o-mini",
+        messages=(ModelMessage(role=ModelRole.USER, content="hello"),),
+        max_tokens=32,
+    )
+    with pytest.raises(RunnerCancelled):
+        await provider.complete(request)
+    assert inner.cancelled is True
+    assert real_pool.settle_calls and real_pool.settle_calls[0]["outcome"] == "UNKNOWN"

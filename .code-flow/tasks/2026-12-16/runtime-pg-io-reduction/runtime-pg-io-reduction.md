@@ -432,7 +432,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - model-lua-1 PASS exit=0
 ## TASK-007: ModelControlService reserve/renew/settle、真实调用链与旧控制面删除
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-006, TASK-009, TASK-011, TASK-015
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 编排, #3.6 接口/API-17/29, #3.7 失败矩阵/并发; PRD FEAT-01/FEAT-05
 - **Scenarios**: S-01, S-02, S-05, E-01, E-06, E-09, E-11, B-01, B-02, B-06
@@ -477,13 +477,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现 reserve：配置 `FOR SHARE` 短事务（模型/部署/成员/凭据/额度组）合并读取、Task 归属/actor 复核、Redis RESERVE、同事务 evidence 插入/提交、失败 release_unsent；配置共享锁保持到 evidence commit，重试同 attempt 校验身份/原 deadline。
-- [ ] 实现 renew Redis-only 路径、本地 lease_until 跟踪/失约有界停手；API-17/29 通过 reservation routing 一次读取+主要 Lua（≤2 Redis RTT），内部上下文 1 次 Lua；审查 Runtime executor `_renew_loop`、Worker `agentic/model.py`、Probe 调用链，续租成功后更新本地有效期，控制不可达超过已知有效期停止本地调用，迟到结果按完成证据结算，断言真实调用链 renew 零 PG 查询。
-- [ ] 实现 settle PG-first 校验/提交（调用 CompletionEvidenceWriter + TASK-011 AuditBatcher session-aware 模型审计）→Redis SETTLE 幂等；取消旧 PG 事务结算/锁路径，Task actor/owner/epoch 身份不匹配零 PG 变化；Task 软删/终态后 reserve 拒绝、存量 renew/settle 可释放。
-- [ ] 更新 ModelAllocator/API-17/29 与 Worker/Console 客户端适配，删除旧 model_capacity_store/model_dispatch_store 与旧 ORM 导入，严格删除 runtime.py 的 ModelCallLease/ModelCapacity/ModelDispatchState；迁移 0073 在所有调用方切换后删除旧三表与约束；同步更新 tests/agent_runtime/conftest.py、tests/acceptance/{runtime,gateway,task_schedule}/conftest/env 等 CLEANUP_ORDER/清理 SQL、Redis 隔离与现有容量测试，保留业务断言并显式标注存储实现更新。
-- [ ] 接管真实 Probe 端到端/跨服务预占与排空并发测试：更新 tests/console_platform/test_capacity_webchat_console_probe.py 的旧控制表清理/查询断言为 Redis/evidence/API 结果；新增跨服务并发回归验证真实 Runtime Redis 预占与 Console Redis drain 的竞态。
-- [ ] 重写 tests/migrations/test_capacity_webchat_runtime_pool_schema.py：历史迁移固定对应 revision + 历史结构/fixture，不使用当前 ORM 向历史版本库写入旧租约；最新 schema parity 断言 evidence/Draft/索引存在及旧三表/旧 ORM 不存在；保留历史迁移回滚保护断言。
-- [ ] 新增设置由 SharedSettings 持有并登记 docs/configuration-inventory.csv（最终 TASK-018 复跑 regen/check）；测试真实 PG+Redis：reserve/renew/settle 状态机、并发容量上限、凭据轮换/排空竞态、真实调用链续租零 PG/停手、Task actor/权限/软删终态、非法/矛盾结算 PG 不变、RTT 预算、旧表不存在/旧 fixture 清扫可用。
+- [x] 实现 reserve：配置 `FOR SHARE` 短事务（模型/部署/成员/凭据/额度组）合并读取、Task 归属/actor 复核、Redis RESERVE、同事务 evidence 插入/提交、失败 release_unsent；配置共享锁保持到 evidence commit，重试同 attempt 校验身份/原 deadline。
+- [x] 实现 renew Redis-only 路径、本地 lease_until 跟踪/失约有界停手；API-17/29 通过 reservation routing 一次读取+主要 Lua（≤2 Redis RTT），内部上下文 1 次 Lua；审查 Runtime executor `_renew_loop`、Worker `agentic/model.py`、Probe 调用链，续租成功后更新本地有效期，控制不可达超过已知有效期停止本地调用，迟到结果按完成证据结算，断言真实调用链 renew 零 PG 查询。
+- [x] 实现 settle PG-first 校验/提交（调用 CompletionEvidenceWriter + TASK-011 AuditBatcher session-aware 模型审计）→Redis SETTLE 幂等；取消旧 PG 事务结算/锁路径，Task actor/owner/epoch 身份不匹配零 PG 变化；Task 软删/终态后 reserve 拒绝、存量 renew/settle 可释放。
+- [x] 更新 ModelAllocator/API-17/29 与 Worker/Console 客户端适配，删除旧 model_capacity_store/model_dispatch_store 与旧 ORM 导入，严格删除 runtime.py 的 ModelCallLease/ModelCapacity/ModelDispatchState；迁移 0073 在所有调用方切换后删除旧三表与约束；同步更新 tests/agent_runtime/conftest.py、tests/acceptance/{runtime,gateway,task_schedule}/conftest/env 等 CLEANUP_ORDER/清理 SQL、Redis 隔离与现有容量测试，保留业务断言并显式标注存储实现更新。
+- [x] 接管真实 Probe 端到端/跨服务预占与排空并发测试：更新 tests/console_platform/test_capacity_webchat_console_probe.py 的旧控制表清理/查询断言为 Redis/evidence/API 结果；新增跨服务并发回归验证真实 Runtime Redis 预占与 Console Redis drain 的竞态。
+- [x] 重写 tests/migrations/test_capacity_webchat_runtime_pool_schema.py：历史迁移固定对应 revision + 历史结构/fixture，不使用当前 ORM 向历史版本库写入旧租约；最新 schema parity 断言 evidence/Draft/索引存在及旧三表/旧 ORM 不存在；保留历史迁移回滚保护断言。
+- [x] 新增设置由 SharedSettings 持有并登记 docs/configuration-inventory.csv（最终 TASK-018 复跑 regen/check）；测试真实 PG+Redis：reserve/renew/settle 状态机、并发容量上限、凭据轮换/排空竞态、真实调用链续租零 PG/停手、Task actor/权限/软删终态、非法/矛盾结算 PG 不变、RTT 预算、旧表不存在/旧 fixture 清扫可用。
 
 ### Spec Delta
 
@@ -504,11 +504,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T11:46:28.908Z] started tests=e10fbdcaf536
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T12:23:07.571Z PASS commands=1/1 executed=1 deduped=0 elapsed=43301ms tests=e10fbdcaf536 head=555a93396125 dirty=1
+  - model-service-1 PASS exit=0
 ## TASK-008: 自动恢复栅栏、两 PG 读取集合、SWEEP 对账与缺失证据恢复
 
 - **Status**: draft

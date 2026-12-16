@@ -81,7 +81,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
 from ..infrastructure.db import get_session_factory
 from ..infrastructure.db_clock import database_now
-from ..infrastructure.model_dispatch_store import MemberRef, ModelDispatchStore
+from ..infrastructure.model_config_reader import MemberRef, ModelConfigReader
 from ..infrastructure.models.async_tools import RunContinuation, ToolOperation
 from ..infrastructure.models.runtime import (
     Artifact,
@@ -2308,7 +2308,7 @@ class RunService:
         model_ids = tuple(
             dict.fromkeys([resolved.model.id] + ([summary_model.id] if summary_model is not None else []))
         )
-        member_refs = await ModelDispatchStore(self._session).read_member_refs_many(
+        member_refs = await ModelConfigReader(self._session).read_member_refs_many(
             tenant_id=tenant_id, model_ids=model_ids
         )
         members = member_refs.get(resolved.model.id, ())

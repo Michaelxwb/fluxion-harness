@@ -112,9 +112,9 @@ local dispatch_key = KEYS[p.ki.dispatch]
 local epoch_sec = p.dispatch_epoch_sec or 60
 local epoch_number = math.floor(now / (epoch_sec * 1000))
 
-local function cap_ok(cap_idx, max_inflight, rpm, tpm)
-  if not is_null(cap_idx) then return true end
-  if not max_inflight or max_inflight <= 0 then return false end
+local function cap_load(cap_idx, max_inflight, rpm, tpm)
+  if not is_null(cap_idx) then return true, 0, 1 end
+  if not max_inflight or max_inflight <= 0 then return false, 0, 1 end
   local h = hgetall_map(KEYS[cap_idx])
   local inflight = tonumber(h['inflight'] or '0') or 0
   local req = tonumber(h['req'] or '0') or 0
@@ -123,38 +123,85 @@ local function cap_ok(cap_idx, max_inflight, rpm, tpm)
   if bucket - win >= span_ms then
     win = bucket; req = 0; tokens = 0
   end
-  if inflight + 1 > max_inflight then return false end
-  if is_null(rpm) and rpm ~= false and req + 1 > rpm then return false end
-  if is_null(tpm) and tpm ~= false and tokens + p.reserved_tokens > tpm then return false end
-  return true
+  if inflight + 1 > max_inflight then return false, inflight, max_inflight end
+  if is_null(rpm) and rpm ~= false and req + 1 > rpm then return false, inflight, max_inflight end
+  if is_null(tpm) and tpm ~= false and tokens + p.reserved_tokens > tpm then
+    return false, inflight, max_inflight
+  end
+  return true, inflight, max_inflight
 end
 
 local best = nil
 local best_score = nil
+local best_ratio = nil
+local best_last = nil
+local best_dep = nil
 local enabled_count = 0
 for i, cand in ipairs(p.candidates) do
   if cand.enabled then
     enabled_count = enabled_count + 1
-    if cap_ok(cand.key_cap_idx, cand.key_max_inflight, cand.key_rpm, cand.key_tpm)
-        and cap_ok(cand.group_cap_idx, cand.group_max_inflight, cand.group_rpm, cand.group_tpm) then
+    local key_ok, key_inflight, key_max = cap_load(
+      cand.key_cap_idx, cand.key_max_inflight, cand.key_rpm, cand.key_tpm
+    )
+    local group_ok, group_inflight, group_max = cap_load(
+      cand.group_cap_idx, cand.group_max_inflight, cand.group_rpm, cand.group_tpm
+    )
+    if key_ok and group_ok then
       local field = 'd:' .. cand.deployment_id
       local stored_epoch = tonumber(redis.call('HGET', dispatch_key, field .. ':epoch') or '0') or 0
       local count = 0
       if stored_epoch == epoch_number then
         count = tonumber(redis.call('HGET', dispatch_key, field .. ':count') or '0') or 0
       end
+      local last_ms = tonumber(redis.call('HGET', dispatch_key, field .. ':last_picked_ms') or '0') or 0
       local weight = tonumber(cand.weight) or 1
       if weight <= 0 then weight = 1 end
+      local ratio = key_inflight / key_max
+      if is_null(cand.group_cap_idx) and group_max > 0 and group_max < key_max then
+        ratio = group_inflight / group_max
+      end
       local score = count / weight
-      if best == nil or score < best_score then
+      local better = false
+      if best == nil then
+        better = true
+      elseif score ~= best_score then
+        better = score < best_score
+      elseif ratio ~= best_ratio then
+        better = ratio < best_ratio
+      elseif last_ms ~= best_last then
+        better = last_ms < best_last
+      else
+        better = cand.deployment_id < best_dep
+      end
+      if better then
         best = i
         best_score = score
+        best_ratio = ratio
+        best_last = last_ms
+        best_dep = cand.deployment_id
       end
     end
   end
 end
 if enabled_count == 0 then return err('MODEL_DISABLED') end
 if best == nil then return err('MODEL_CAPACITY_UNAVAILABLE') end
+if p.workload == 'BACKGROUND' and p.wait_since_ms ~= nil and p.wait_since_ms ~= cjson.null then
+  local interactive, background = 0, 0
+  for _, cand in ipairs(p.candidates) do
+    interactive = interactive + redis.call('ZCOUNT', KEYS[cand.interactive_idx], '(' .. tostring(now), '+inf')
+    background = background + redis.call('ZCOUNT', KEYS[cand.background_idx], '(' .. tostring(now), '+inf')
+  end
+  local aging_ms = (p.aging_interval_sec or 30) * 1000
+  local aged = p.wait_since_ms ~= nil and p.wait_since_ms ~= cjson.null
+      and (now - p.wait_since_ms) >= aging_ms
+  if not aged and (interactive + background) > 0 then
+    local iw = p.interactive_weight or 8
+    local bw = p.background_weight or 1
+    if (background + 1) * iw > (interactive + 1) * bw then
+      return err('MODEL_CAPACITY_UNAVAILABLE', {reason = 'WORKLOAD_SHARE'})
+    end
+  end
+end
 local chosen = p.candidates[best]
 
 local function admit(cap_idx, max_inflight, rpm, tpm)
@@ -183,9 +230,10 @@ local old_count = 0
 if stored_epoch == epoch_number then
   old_count = tonumber(redis.call('HGET', dispatch_key, field .. ':count') or '0') or 0
 end
+local new_count = old_count + 1
 redis.call(
   'HSET', dispatch_key, field .. ':epoch', tostring(epoch_number),
-  field .. ':count', tostring(old_count + 1), field .. ':last_picked_ms', tostring(now)
+  field .. ':count', tostring(new_count), field .. ':last_picked_ms', tostring(now)
 )
 
 local routing = {
@@ -241,7 +289,8 @@ return reply({
   deadline_ms = p.deadline_ms, reserved_tokens = p.reserved_tokens,
   deployment_id = chosen.deployment_id, credential_id = chosen.credential_id,
   credential_revision = chosen.credential_revision, key_resource_id = chosen.key_resource_id,
-  quota_group_id = chosen.quota_group_id, routing = routing_json
+  quota_group_id = chosen.quota_group_id, routing = routing_json,
+  dispatch_epoch = epoch_number, dispatch_count = new_count
 })
 """
 
@@ -263,6 +312,10 @@ end
 local old_until = tonumber(lease['lease_until_ms']) or 0
 local deadline = tonumber(lease['deadline_ms']) or 0
 if old_until <= now or deadline <= now then return err('MODEL_CALL_LEASE_LOST') end
+if p.requested_deadline_ms ~= nil and p.requested_deadline_ms ~= cjson.null then
+  if p.requested_deadline_ms <= now then return err('MODEL_WAIT_TIMEOUT') end
+  if p.requested_deadline_ms < deadline then deadline = p.requested_deadline_ms end
+end
 local new_until = math.max(old_until, math.min(now + p.lease_ttl_ms, deadline))
 redis.call('HSET', lease_key, 'lease_until_ms', tostring(new_until), 'gen', tostring(gen))
 redis.call('ZADD', KEYS[p.ki.active], new_until, p.attempt_id)

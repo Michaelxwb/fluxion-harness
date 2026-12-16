@@ -627,27 +627,28 @@ def test_b298_runtime_queue_and_slots_are_visible() -> None:
 
 
 def test_b298_runtime_model_capacity_settlement_and_unknown_are_visible() -> None:
-    """[B-298] 模型容量：预占/结算（含 UNKNOWN 保留）/失约/过期清扫都在目录里。"""
+    """[B-298] Redis model control: reserve/settle/UNKNOWN/lease-lost/sweep stay observable."""
     tree = _parse_source(RUNTIME_CAPACITY_SOURCE)
     assert "muad_agent_runtime.metrics" in _imports(RUNTIME_CAPACITY_SOURCE)
-    reserve = _class_method(tree, "ModelCapacityService", "reserve")
-    assert {"REUSED", "RESERVED"} <= _recorded_literals(
-        reserve, "record_outcome", "MODEL_CAPACITY_METRIC"
-    ) or _metric_references(reserve, "MODEL_CAPACITY_METRIC") >= 1, (
-        "预占必须按 workload/status 计数"
-    )
-    assert _metric_references(tree, "MODEL_CAPACITY_METRIC") >= 2, "拒绝分支与成功分支都要计数"
-    assert _returned_literals(_function(tree, "_settlement_status")) == {"SETTLED", "UNKNOWN"}, (
-        "UNKNOWN 保留占用必须与 SETTLED 一样可见（词表封闭）"
-    )
-    advance = _class_method(tree, "ModelCapacityService", "_advance")
-    assert _metric_references(advance, "MODEL_SETTLEMENT_METRIC") >= 1, "结算必须记结果状态"
-    transition = _function(tree, "_advance_transition")
-    assert _metric_references(transition, "MODEL_LEASE_LOST_METRIC") >= 1, "失约必须留痕"
-    sweep = _class_method(tree, "ModelCapacityService", "sweep_expired")
-    assert _metric_references(sweep, "MODEL_SWEEP_METRIC") >= 1, "过期清扫的批量必须可见"
-    renew = _class_method(tree, "ModelCapacityService", "renew")
+    flow = _class_method(tree, "ModelControlService", "_reserve_flow")
+    assert {"REUSED", "RESERVED"} <= {
+        str(item.value)
+        for item in ast.walk(flow)
+        if isinstance(item, ast.Constant) and isinstance(item.value, str)
+    }
+    assert _metric_references(flow, "MODEL_CAPACITY_METRIC") >= 1
+    assert _metric_references(tree, "MODEL_CAPACITY_METRIC") >= 2
+    settle = _class_method(tree, "ModelControlService", "settle")
+    assert _metric_references(settle, "MODEL_SETTLEMENT_METRIC") >= 1
+    unknown_flow = _class_method(tree, "ModelControlService", "_settle_unknown_flow")
+    assert any(
+        isinstance(item, ast.Constant) and item.value == "UNKNOWN"
+        for item in ast.walk(unknown_flow)
+    ), "UNKNOWN retention must stay explicit"
+    renew = _class_method(tree, "ModelControlService", "renew")
     assert _metric_references(renew, "MODEL_LEASE_LOST_METRIC") >= 1
+    sweep = _class_method(tree, "ModelControlService", "sweep_expired")
+    assert _metric_references(sweep, "MODEL_SWEEP_METRIC") >= 1
 
 
 def test_b298_runtime_event_stream_and_fencing_are_visible() -> None:

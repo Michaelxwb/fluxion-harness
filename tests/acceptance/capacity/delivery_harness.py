@@ -439,6 +439,9 @@ def seed_delivery_control(
     run_async(seed)
     if platform_settings is not None:
         seed_platform_settings(database_url, tenant_id, platform_settings)
+    from tests.acceptance.capacity.execution_support import prepare_model_control
+
+    prepare_model_control(tenant_id)
     return SeededDelivery(
         tenant_id=tenant_id,
         agent_id=ids["agent_id"],

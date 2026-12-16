@@ -1,0 +1,426 @@
+"""TASK-007: reserve capacity boundaries, config FOR SHARE, PG-first settle and audit commit."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import sqlalchemy as sa
+from muad_agent_runtime.application.model_capacity_service import (
+    ModelCapacityService,
+    default_model_control_store,
+)
+from muad_agent_runtime.infrastructure.audit_writer import RuntimeAuditWriter
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
+from muad_agent_runtime.infrastructure.model_call_evidence import (
+    EvidenceRejected,
+    ModelCallEvidenceStore,
+)
+from muad_agent_runtime.infrastructure.model_control_store import ModelControlUnavailable
+from muad_agent_runtime.infrastructure.models.runtime import (
+    ModelCallEvidence,
+    ModelInvocationAudit,
+)
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
+from muad_contracts.model_control import cap_group_key, cap_key_resource_key
+from muad_contracts.model_pool import (
+    ModelCallSettlement,
+    ModelCapacityReservationRequest,
+    ModelTokenUsage,
+    ProbeCallOwner,
+    RemoteCompletionProof,
+)
+from redis.asyncio import Redis
+from sqlalchemy import text
+
+from agent_runtime.model_control_support import (
+    MemberSeed,
+    future,
+    ready_control,
+    seed_member,
+    seed_model,
+    seed_quota_group,
+)
+
+pytestmark = pytest.mark.integration
+
+
+async def _seed(*, key_max: int = 2, group_max: int | None = None,
+                rpm: int | None = None, tpm: int | None = None) -> tuple[str, MemberSeed]:
+    tenant_id = f"rs-{uuid.uuid4().hex[:16]}"
+    model_id = await seed_model(tenant_id)
+    group_id = None
+    if group_max is not None:
+        group_id = await seed_quota_group(
+            tenant_id, max_inflight=group_max, rpm=rpm, tpm=tpm
+        )
+    seed = await seed_member(
+        tenant_id, model_id, max_inflight=key_max, quota_group_id=group_id
+    )
+    await ready_control(tenant_id)
+    return tenant_id, seed
+
+
+def _request(seed: MemberSeed, *, attempt: uuid.UUID | None = None,
+             tokens: int = 64, deadline: datetime | None = None) -> ModelCapacityReservationRequest:
+    return ModelCapacityReservationRequest(
+        call_attempt_id=attempt or uuid.uuid4(),
+        model_id=seed.model_id,
+        deployment_id=seed.deployment_id,
+        credential_id=seed.credential_id,
+        credential_revision=1,
+        key_resource_id=seed.key_resource_id,
+        quota_group_id=seed.quota_group_id,
+        owner=ProbeCallOwner(probe_id=uuid.uuid4()),
+        workload="INTERACTIVE",
+        deadline_at=deadline or future(120),
+        reserved_tokens=tokens,
+    )
+
+
+async def _redis_fields(tenant_id: str, key: str) -> dict[str, str]:
+    from muad_common import SharedSettings
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        return dict(await client.hgetall(key))
+    finally:
+        await client.aclose()
+
+
+async def test_concurrent_reserves_never_exceed_key_capacity() -> None:
+    tenant_id, seed = await _seed(key_max=3)
+    service = ModelCapacityService(get_session_factory)
+    results = await asyncio.gather(
+        *(service.reserve(tenant_id=tenant_id, lease_owner=f"rt-{i}", request=_request(seed))
+          for i in range(12)),
+        return_exceptions=True,
+    )
+    ok = [item for item in results if not isinstance(item, BaseException)]
+    failed = [item for item in results if isinstance(item, AppError)]
+    assert len(ok) == 3, results
+    assert len(failed) == 9
+    assert all(item.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE for item in failed)
+    async with get_session_factory()() as session:
+        count = await session.scalar(
+            sa.select(sa.func.count()).select_from(ModelCallEvidence).where(
+                ModelCallEvidence.tenant_id == tenant_id
+            )
+        )
+    assert count == 3
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 3
+
+    for item in ok:
+        await service.release_unsent(
+            tenant_id=tenant_id,
+            call_attempt_id=item.call_attempt_id,
+            epoch=item.epoch,
+            lease_owner=item.lease_owner,
+            routing=item.routing,
+        )
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 0
+    again = await service.reserve(tenant_id=tenant_id, lease_owner="rt-new", request=_request(seed))
+    assert again.state == "ACTIVE"
+
+
+async def test_quota_group_merges_keys_and_owners() -> None:
+    tenant_id, first = await _seed(key_max=4, group_max=1)
+    model_two = await seed_model(tenant_id)
+    second = await seed_member(
+        tenant_id, model_two, max_inflight=4, quota_group_id=first.quota_group_id
+    )
+    service = ModelCapacityService(get_session_factory)
+    held = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(first)
+    )
+    with pytest.raises(AppError) as blocked:
+        await service.reserve(tenant_id=tenant_id, lease_owner="rt-2", request=_request(second))
+    assert blocked.value.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE
+    fields = await _redis_fields(tenant_id, cap_group_key(tenant_id, first.quota_group_id))
+    assert int(fields["inflight"]) == 1
+    await service.release_unsent(
+        tenant_id=tenant_id,
+        call_attempt_id=held.call_attempt_id,
+        epoch=held.epoch,
+        lease_owner="rt-1",
+        routing=held.routing,
+    )
+    other = await service.reserve(tenant_id=tenant_id, lease_owner="rt-2", request=_request(second))
+    assert other.state == "ACTIVE"
+
+
+async def test_tpm_rejects_tokens_over_limit() -> None:
+    tenant_id, seed = await _seed(key_max=4, group_max=4, tpm=100)
+    service = ModelCapacityService(get_session_factory)
+    first = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed, tokens=70)
+    )
+    with pytest.raises(AppError) as blocked:
+        await service.reserve(
+            tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed, tokens=40)
+        )
+    assert blocked.value.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE
+    await service.release_unsent(
+        tenant_id=tenant_id,
+        call_attempt_id=first.call_attempt_id,
+        epoch=first.epoch,
+        lease_owner="rt-1",
+        routing=first.routing,
+    )
+
+
+async def test_reserve_config_for_share_waits_for_console_for_update() -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    service = ModelCapacityService(get_session_factory)
+    engine = get_engine()
+    async with engine.connect() as conn:
+        transaction = await conn.begin()
+        await conn.execute(
+            text("SELECT id FROM control.model_credential WHERE id = :id FOR UPDATE"),
+            {"id": seed.credential_id},
+        )
+        await conn.execute(
+            text("UPDATE control.model_credential SET max_inflight = 1 WHERE id = :id"),
+            {"id": seed.credential_id},
+        )
+        task = asyncio.create_task(
+            service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed))
+        )
+        await asyncio.sleep(0.3)
+        assert not task.done(), "reserve must wait for config row FOR SHARE"
+        fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+        assert fields.get("inflight") in (None, "0")
+        await transaction.commit()
+    reservation = await asyncio.wait_for(task, timeout=5)
+    assert reservation.state == "ACTIVE"
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == reservation.call_attempt_id)
+        )
+    assert row is not None and row.state == "ACTIVE"
+
+
+async def test_settle_pg_commit_then_redis_failure_retries_idempotently(monkeypatch) -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    service = ModelCapacityService(get_session_factory)
+    reservation = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed, tokens=300)
+    )
+    proof = RemoteCompletionProof(
+        kind="PROVIDER_CONFIRMED", reference="ok", completed_at=datetime.now(UTC)
+    )
+    settlement = ModelCallSettlement(
+        epoch=reservation.epoch,
+        lease_owner="rt-1",
+        outcome="SUCCEEDED",
+        usage=ModelTokenUsage(input_tokens=10, output_tokens=20),
+        remote_completion=proof,
+    )
+    real_store = service._store()  # noqa: SLF001 - fault injection on Redis client seam
+    original_settle = real_store.settle
+    calls = {"n": 0}
+
+    async def fail_once(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ModelControlUnavailable("injected")
+        return await original_settle(*args, **kwargs)
+
+    monkeypatch.setattr(real_store, "settle", fail_once)
+    with pytest.raises(AppError) as failed:
+        await service.settle(
+            tenant_id=tenant_id,
+            call_attempt_id=reservation.call_attempt_id,
+            settlement=settlement,
+            routing=reservation.routing,
+        )
+    assert failed.value.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == reservation.call_attempt_id)
+        )
+    assert row is not None and row.state == "SETTLED"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1, "Redis not settled yet after PG commit failure"
+
+    retried = await service.settle(
+        tenant_id=tenant_id,
+        call_attempt_id=reservation.call_attempt_id,
+        settlement=settlement,
+        routing=reservation.routing,
+    )
+    assert retried.state == "SETTLED" and retried.released is True
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 0
+    assert int(fields["tokens"]) == 30
+
+
+async def test_pg_finalize_failure_keeps_redis_capacity(monkeypatch) -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    service = ModelCapacityService(get_session_factory)
+    reservation = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed, tokens=64)
+    )
+    proof = RemoteCompletionProof(
+        kind="PROVIDER_CONFIRMED", reference="ok", completed_at=datetime.now(UTC)
+    )
+
+    async def reject(self, session, request):
+        raise EvidenceRejected("EVIDENCE_INVALID")
+
+    monkeypatch.setattr(ModelCallEvidenceStore, "finalize", reject)
+    with pytest.raises(AppError) as err:
+        await service.settle(
+            tenant_id=tenant_id,
+            call_attempt_id=reservation.call_attempt_id,
+            settlement=ModelCallSettlement(
+                epoch=reservation.epoch,
+                lease_owner="rt-1",
+                outcome="SUCCEEDED",
+                usage=ModelTokenUsage(input_tokens=1, output_tokens=1),
+                remote_completion=proof,
+            ),
+            routing=reservation.routing,
+        )
+    assert err.value.code == ErrorCode.COMMON_VALIDATION_ERROR
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == reservation.call_attempt_id)
+        )
+    assert row is not None and row.state == "ACTIVE"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1
+
+
+async def test_audit_callback_commits_with_evidence_or_rolls_back_both() -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    service = ModelCapacityService(get_session_factory)
+    run_id = uuid.uuid4()
+    actor_writer = RuntimeAuditWriter(
+        tenant_id=tenant_id,
+        run_id=run_id,
+        task_id=None,
+        conversation_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        session_factory=get_session_factory,
+    )
+    reservation = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed)
+    )
+    proof = RemoteCompletionProof(
+        kind="PROVIDER_CONFIRMED", reference="ok", completed_at=datetime.now(UTC)
+    )
+
+    async def audit(session):
+        await actor_writer.record_model_invocation(
+            provider="probe",
+            model="gpt-4o-mini",
+            attempt=1,
+            retry_reason=None,
+            input_tokens=1,
+            output_tokens=1,
+            latency_ms=1,
+            status="OK",
+            audit_id=uuid.uuid4(),
+            session=session,
+        )
+
+    settled = await service.settle(
+        tenant_id=tenant_id,
+        call_attempt_id=reservation.call_attempt_id,
+        settlement=ModelCallSettlement(
+            epoch=1,
+            lease_owner="rt-1",
+            outcome="SUCCEEDED",
+            usage=ModelTokenUsage(input_tokens=1, output_tokens=1),
+            remote_completion=proof,
+        ),
+        routing=reservation.routing,
+        audit=audit,
+    )
+    assert settled.state == "SETTLED"
+    async with get_session_factory()() as session:
+        audit_count = await session.scalar(
+            sa.select(sa.func.count()).select_from(ModelInvocationAudit).where(
+                ModelInvocationAudit.run_id == run_id
+            )
+        )
+    assert audit_count == 1
+
+    # audit failure rolls back evidence terminal write and never settles Redis
+    second = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed)
+    )
+
+    async def broken_audit(session):
+        del session
+        raise RuntimeError("audit down")
+
+    with pytest.raises(RuntimeError):
+        await service.settle(
+            tenant_id=tenant_id,
+            call_attempt_id=second.call_attempt_id,
+            settlement=ModelCallSettlement(
+                epoch=1,
+                lease_owner="rt-1",
+                outcome="SUCCEEDED",
+                usage=ModelTokenUsage(input_tokens=1, output_tokens=1),
+                remote_completion=proof,
+            ),
+            routing=second.routing,
+            audit=broken_audit,
+        )
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == second.call_attempt_id)
+        )
+    assert row is not None and row.state == "ACTIVE"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1
+
+
+async def test_mark_unknown_pg_first_and_wrong_identity_no_change() -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    service = ModelCapacityService(get_session_factory)
+    reservation = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed)
+    )
+    with pytest.raises(AppError) as fenced:
+        await service.mark_unknown(
+            tenant_id=tenant_id,
+            call_attempt_id=reservation.call_attempt_id,
+            epoch=2,
+            lease_owner="rt-1",
+            routing=reservation.routing,
+        )
+    assert fenced.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == reservation.call_attempt_id)
+        )
+    assert row is not None and row.state == "ACTIVE"
+    lease = await default_model_control_store().get_lease_fields(
+        tenant_id, reservation.call_attempt_id
+    )
+    assert lease is not None and lease["state"] == "ACTIVE"
+
+    unknown = await service.mark_unknown(
+        tenant_id=tenant_id,
+        call_attempt_id=reservation.call_attempt_id,
+        epoch=1,
+        lease_owner="rt-1",
+        routing=reservation.routing,
+    )
+    assert unknown.state == "UNKNOWN" and unknown.released is False
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == reservation.call_attempt_id)
+        )
+    assert row is not None and row.state == "UNKNOWN"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1

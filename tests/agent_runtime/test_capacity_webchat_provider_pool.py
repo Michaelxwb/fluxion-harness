@@ -62,8 +62,12 @@ from muad_common import SharedSettings
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
 from muad_contracts.model_pool import RunCallOwner, derive_model_key_resource_id
 from muad_contracts.platform_settings import CapacitySettings, ModelPoolSettings
+from redis.asyncio import Redis
+
+from agent_runtime.model_control_support import ready_control
 
 ENTRY_ID = uuid.uuid4()
+
 
 pytestmark = pytest.mark.integration
 
@@ -301,6 +305,7 @@ async def _seed_tenant(model_base_url: str, *, member_count: int) -> PoolTenant:
                 )
             )
         await session.commit()
+    await ready_control(tenant_id)
     return PoolTenant(
         tenant_id=tenant_id,
         model_id=model_id,
@@ -322,9 +327,7 @@ async def pool_tenant(model_probe: tuple[ModelProbe, str]) -> AsyncIterator[Pool
         async with get_session_factory()() as session:
             for statement in (
                 "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_dispatch_state WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_capacity WHERE tenant_id = :tenant_id",
+                "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.memory_consolidation_job WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.memory_command_receipt WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.user_memory_history WHERE tenant_id = :tenant_id",
@@ -400,39 +403,67 @@ async def _lease_rows(tenant_id: str, run_id: uuid.UUID) -> list[dict[str, Any]]
         rows = (
             await session.execute(
                 sa.text(
-                    "SELECT call_attempt_id, deployment_id, credential_id, key_resource_id,"
+                    "SELECT id, owner_id, deployment_id, credential_id, key_resource_id,"
                     " credential_revision, workload, lease_owner, epoch, state, reserved_tokens,"
-                    " lease_until, create_time, run_id, quota_group_id"
-                    " FROM runtime.model_call_lease WHERE tenant_id = :tenant_id AND run_id = :run_id"
-                    " ORDER BY create_time, call_attempt_id"
+                    " lease_until, issued_at, quota_group_id"
+                    " FROM runtime.model_call_evidence"
+                    " WHERE tenant_id = :tenant_id AND owner_type = 'RUN' AND owner_id = :run_id"
+                    " ORDER BY create_time, id"
                 ).bindparams(tenant_id=tenant_id, run_id=run_id)
             )
         ).mappings().all()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "call_attempt_id": row["id"],
+            "deployment_id": row["deployment_id"],
+            "credential_id": row["credential_id"],
+            "key_resource_id": row["key_resource_id"],
+            "credential_revision": row["credential_revision"],
+            "workload": row["workload"],
+            "lease_owner": row["lease_owner"],
+            "epoch": row["epoch"],
+            "state": row["state"],
+            "reserved_tokens": row["reserved_tokens"],
+            "lease_until": row["lease_until"],
+            "create_time": row["issued_at"],
+            "run_id": row["owner_id"],
+            "quota_group_id": row["quota_group_id"],
+        }
+        for row in rows
+    ]
+
+
+async def _redis_cap_fields(tenant_id: str, resource_type: str, resource_id: uuid.UUID) -> dict[str, str]:
+    from muad_contracts.model_control import cap_group_key, cap_key_resource_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        key = (
+            cap_key_resource_key(tenant_id, resource_id)
+            if resource_type == "KEY"
+            else cap_group_key(tenant_id, resource_id)
+        )
+        return dict(await client.hgetall(key))
+    finally:
+        await client.aclose()
 
 
 async def _capacity_row(
     tenant_id: str, resource_type: str, resource_id: uuid.UUID
 ) -> dict[str, Any]:
-    async with get_session_factory()() as session:
-        row = (
-            await session.execute(
-                sa.text(
-                    "SELECT inflight, reserved_requests, reserved_tokens FROM runtime.model_capacity"
-                    " WHERE tenant_id = :tenant_id AND resource_type = :resource_type"
-                    " AND resource_id = :resource_id"
-                ).bindparams(
-                    tenant_id=tenant_id, resource_type=resource_type, resource_id=resource_id
-                )
-            )
-        ).mappings().one_or_none()
-    return {} if row is None else dict(row)
+    fields = await _redis_cap_fields(tenant_id, resource_type, resource_id)
+    if not fields:
+        return {}
+    return {
+        "inflight": int(fields.get("inflight", "0")),
+        "reserved_requests": int(fields.get("req", "0")),
+        "reserved_tokens": int(fields.get("tokens", "0")),
+    }
 
 
 async def _capacity_totals(
     tenant_id: str, leases: list[dict[str, Any]]
 ) -> tuple[int, int]:
-    """按租约里出现的**不同 Key 身份**汇总在飞与窗口 token（成员可能被换过）。"""
     inflight = reserved = 0
     for key_resource_id in {uuid.UUID(str(lease["key_resource_id"])) for lease in leases}:
         row = await _capacity_row(tenant_id, "KEY", key_resource_id)
@@ -456,16 +487,23 @@ async def _audit_rows(tenant_id: str, run_id: uuid.UUID) -> list[dict[str, Any]]
 
 
 async def _dispatch_rows(tenant_id: str) -> list[dict[str, Any]]:
-    async with get_session_factory()() as session:
-        rows = (
-            await session.execute(
-                sa.text(
-                    "SELECT deployment_id, dispatch_count FROM runtime.model_dispatch_state"
-                    " WHERE tenant_id = :tenant_id ORDER BY deployment_id"
-                ).bindparams(tenant_id=tenant_id)
-            )
-        ).mappings().all()
-    return [dict(row) for row in rows]
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    rows: list[dict[str, Any]] = []
+    try:
+        keys = [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:dispatch:*")]
+        for key in keys:
+            fields = await client.hgetall(key)
+            for field, value in fields.items():
+                if field.startswith("d:") and field.endswith(":count"):
+                    rows.append(
+                        {
+                            "deployment_id": uuid.UUID(field.removeprefix("d:").removesuffix(":count")),
+                            "dispatch_count": int(value),
+                        }
+                    )
+    finally:
+        await client.aclose()
+    return sorted(rows, key=lambda item: item["deployment_id"])
 
 
 async def _run_row(tenant_id: str, run_id: uuid.UUID) -> dict[str, Any]:
@@ -780,7 +818,7 @@ async def _pool_provider(
 
 
 def _member_ref(member: SeededMember):
-    from muad_agent_runtime.infrastructure.model_dispatch_store import MemberRef
+    from muad_agent_runtime.infrastructure.model_config_reader import MemberRef
 
     return MemberRef(
         deployment_id=member.deployment_id, credential_id=member.credential_id, weight=1
@@ -1069,6 +1107,15 @@ async def test_b225_lease_heartbeat_renews_during_call(
         probe_url=pool_tenant.base_url,
         lease_seconds=SHORT_LEASE_SECONDS,
     )
+    renewed_until: list[datetime] = []
+    original_renew = provider._capacity.renew  # noqa: SLF001
+
+    async def counted_renew(**kwargs):
+        renewed = await original_renew(**kwargs)
+        renewed_until.append(renewed.lease_until)
+        return renewed
+
+    provider._capacity.renew = counted_renew  # noqa: SLF001
     started = time.monotonic()
     response = await provider.complete(_model_request())
     elapsed = time.monotonic() - started
@@ -1076,7 +1123,8 @@ async def test_b225_lease_heartbeat_renews_during_call(
 
     lease = (await _lease_rows(pool_tenant.tenant_id, run_id))[0]
     assert lease["state"] == "SETTLED"
-    extended = lease["lease_until"] - lease["create_time"]
+    assert renewed_until, "heartbeat must call RENEW"
+    extended = max(renewed_until) - lease["create_time"]
     assert extended > timedelta(seconds=SHORT_LEASE_SECONDS + 0.3), (
         f"心跳必须把租约续到调用结束（实际 {extended}）"
     )

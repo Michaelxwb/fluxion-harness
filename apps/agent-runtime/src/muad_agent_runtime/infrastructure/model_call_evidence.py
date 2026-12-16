@@ -491,6 +491,53 @@ class ModelCallEvidenceStore:
         )
         return await self._terminal_update(session, row, request, now, retention_until)
 
+    async def mark_unknown_checked(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        call_attempt_id: UUID,
+        owner_type: str,
+        owner_id: UUID,
+        task_actor_user_id: UUID | None,
+        lease_owner: str,
+        epoch: int,
+    ) -> EvidenceRecord:
+        """按冻结身份条件标记 UNKNOWN；身份不符不改行，已终态保持终态。"""
+        row = await session.scalar(
+            sa.select(ModelCallEvidence)
+            .where(ModelCallEvidence.id == call_attempt_id)
+            .with_for_update()
+        )
+        if row is None:
+            raise EvidenceNotFound()
+        if row.tenant_id != tenant_id:
+            raise EvidenceRejected(REASON_IDENTITY_MISMATCH, "tenant mismatch")
+        if row.owner_type != owner_type or row.owner_id != owner_id:
+            raise EvidenceRejected(REASON_OWNER_MISMATCH, "owner mismatch")
+        if row.task_actor_user_id != task_actor_user_id:
+            raise EvidenceRejected(REASON_ACTOR_MISMATCH, "task actor mismatch")
+        if row.lease_owner != lease_owner or row.epoch != epoch:
+            raise EvidenceRejected(REASON_EPOCH_MISMATCH, "lease owner/epoch mismatch")
+        if row.state in {"SETTLED", "UNKNOWN"}:
+            return _row_to_record(row)
+        if row.state != "ACTIVE":
+            raise EvidenceRejected(REASON_STATE_CONFLICT, "evidence state is not open")
+        updated = await session.scalar(
+            sa.update(ModelCallEvidence)
+            .where(
+                ModelCallEvidence.id == call_attempt_id,
+                ModelCallEvidence.tenant_id == tenant_id,
+                ModelCallEvidence.state == "ACTIVE",
+                ModelCallEvidence.is_deleted.is_(False),
+            )
+            .values(state="UNKNOWN", update_time=sa.func.now())
+            .returning(ModelCallEvidence)
+        )
+        if updated is None:
+            raise EvidenceRejected(REASON_STATE_CONFLICT, "evidence changed concurrently")
+        return _row_to_record(updated)
+
     async def mark_unknown(
         self,
         session: AsyncSession,

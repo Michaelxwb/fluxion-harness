@@ -39,13 +39,13 @@ import sqlalchemy as sa
 import uvicorn
 from muad_agent_runtime.application.model_capacity_service import ModelCapacityService
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.model_capacity_store import RESOURCE_KEY
 from muad_agent_runtime.main import app as runtime_app
 from muad_agent_worker.infrastructure.task_capacity_client import (
     CapacityLeaseLost,
     CapacityUnavailable,
     TaskCapacityClient,
 )
+from muad_common import SharedSettings
 from muad_contracts import (
     TaskCallSettlement,
     TaskCapacityOwner,
@@ -59,7 +59,10 @@ from muad_contracts.model_pool import (
     RunCallOwner,
     derive_model_key_resource_id,
 )
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from agent_runtime.model_control_support import ready_control
 
 pytestmark = pytest.mark.integration
 
@@ -285,6 +288,7 @@ async def _seed_task_tenant(*, key_max_inflight: int = 2) -> TaskTenant:
             session, tenant_id, model_id, actor_user_id, agent_id
         )
         await session.commit()
+    await ready_control(tenant_id)
     return TaskTenant(
         tenant_id=tenant_id,
         other_tenant_id=other_tenant_id,
@@ -302,8 +306,7 @@ async def _seed_task_tenant(*, key_max_inflight: int = 2) -> TaskTenant:
 async def _cleanup_tenant(tenant_id: str) -> None:
     async with get_session_factory()() as session:
         for statement in (
-            "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
-            "DELETE FROM runtime.model_capacity WHERE tenant_id = :tenant_id",
+            "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
             "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
             "DELETE FROM task.task_execution WHERE tenant_id = :tenant_id",
             "DELETE FROM control.model_deployment WHERE tenant_id = :tenant_id",
@@ -336,15 +339,35 @@ async def _lease_row(tenant_id: str, reservation_id: str) -> dict[str, Any]:
         row = (
             await session.execute(
                 sa.text(
-                    "SELECT id, call_attempt_id, run_id, memory_job_id, probe_id,"
-                    " task_execution_id, owner_type, deployment_id, credential_id, key_resource_id,"
-                    " quota_group_id, credential_revision, workload, lease_owner, epoch,"
-                    " lease_until, reserved_tokens, state FROM runtime.model_call_lease"
-                    " WHERE tenant_id = :tenant_id AND id = :reservation_id"
+                    "SELECT id, reservation_id, owner_type, owner_id, deployment_id,"
+                    " credential_id, key_resource_id, quota_group_id, credential_revision,"
+                    " workload, lease_owner, epoch, lease_until, reserved_tokens, state"
+                    " FROM runtime.model_call_evidence"
+                    " WHERE tenant_id = :tenant_id AND reservation_id = :reservation_id"
                 ).bindparams(tenant_id=tenant_id, reservation_id=uuid.UUID(reservation_id))
             )
         ).mappings().one()
-    return dict(row)
+    owner_type = row["owner_type"]
+    return {
+        "id": row["reservation_id"],
+        "call_attempt_id": row["id"],
+        "run_id": row["owner_id"] if owner_type == "RUN" else None,
+        "memory_job_id": row["owner_id"] if owner_type == "MEMORY_JOB" else None,
+        "probe_id": row["owner_id"] if owner_type == "PROBE" else None,
+        "task_execution_id": row["owner_id"] if owner_type == "TASK" else None,
+        "owner_type": owner_type,
+        "deployment_id": row["deployment_id"],
+        "credential_id": row["credential_id"],
+        "key_resource_id": row["key_resource_id"],
+        "quota_group_id": row["quota_group_id"],
+        "credential_revision": row["credential_revision"],
+        "workload": row["workload"],
+        "lease_owner": row["lease_owner"],
+        "epoch": row["epoch"],
+        "lease_until": row["lease_until"],
+        "reserved_tokens": row["reserved_tokens"],
+        "state": row["state"],
+    }
 
 
 async def _scalar(tenant_id: str, statement: str) -> int:
@@ -356,7 +379,7 @@ async def _scalar(tenant_id: str, statement: str) -> int:
 
 async def _lease_count(tenant_id: str) -> int:
     return await _scalar(
-        tenant_id, "SELECT count(*) FROM runtime.model_call_lease WHERE tenant_id = :tenant_id"
+        tenant_id, "SELECT count(*) FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id"
     )
 
 
@@ -366,34 +389,34 @@ async def _run_count(tenant_id: str) -> int:
     )
 
 
+async def _redis_cap(tenant_id: str, key_resource_id: uuid.UUID) -> dict[str, str]:
+    from muad_contracts.model_control import cap_key_resource_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        return dict(await client.hgetall(cap_key_resource_key(tenant_id, key_resource_id)))
+    finally:
+        await client.aclose()
+
+
 async def _inflight(tenant_id: str, key_resource_id: uuid.UUID) -> int:
-    async with get_session_factory()() as session:
-        return int(
-            (
-                await session.execute(
-                    sa.text(
-                        "SELECT inflight FROM runtime.model_capacity WHERE tenant_id = :tenant_id"
-                        " AND resource_type = :resource_type AND resource_id = :resource_id"
-                    ).bindparams(
-                        tenant_id=tenant_id,
-                        resource_type=RESOURCE_KEY,
-                        resource_id=key_resource_id,
-                    )
-                )
-            ).scalar_one()
-        )
+    fields = await _redis_cap(tenant_id, key_resource_id)
+    return int(fields.get("inflight", "0"))
 
 
 async def _expire_lease(tenant_id: str, reservation_id: str) -> None:
-    """把真实租约的期限拨到过去（本地时间事实，不伪造状态列）。"""
-    async with get_session_factory()() as session:
-        await session.execute(
-            sa.text(
-                "UPDATE runtime.model_call_lease SET lease_until = now() - interval '1 second'"
-                " WHERE tenant_id = :tenant_id AND id = :reservation_id"
-            ).bindparams(tenant_id=tenant_id, reservation_id=uuid.UUID(reservation_id)),
-        )
-        await session.commit()
+    from muad_contracts.model_control import active_expiry_key, lease_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        evidence = await _lease_row(tenant_id, reservation_id)
+        attempt_id = uuid.UUID(str(evidence["call_attempt_id"]))
+        past_ms = int(datetime.now(UTC).timestamp() * 1000) - 1000
+        key = lease_key(tenant_id, attempt_id)
+        await client.hset(key, "lease_until_ms", str(past_ms))
+        await client.zadd(active_expiry_key(tenant_id), {str(attempt_id): past_ms})
+    finally:
+        await client.aclose()
 
 
 # --------------------------------------------------------------------------------------
@@ -611,12 +634,9 @@ async def test_reserve_is_idempotent_per_call_attempt(
     """重试同一 attempt 复用同一租约：不重复占名额，owner 仍一致。"""
     tenant = await seed_task_tenant(key_max_inflight=1)
     attempt_id = uuid.uuid4()
-    first = await _granted(
-        capacity_client, tenant, _reservation_request(tenant, attempt_id=attempt_id)
-    )
-    replay = await _granted(
-        capacity_client, tenant, _reservation_request(tenant, attempt_id=attempt_id)
-    )
+    body = _reservation_request(tenant, attempt_id=attempt_id)
+    first = await _granted(capacity_client, tenant, body)
+    replay = await _granted(capacity_client, tenant, body)
     assert replay["reservation_id"] == first["reservation_id"]
     assert await _lease_count(tenant.tenant_id) == 1
     assert await _inflight(tenant.tenant_id, tenant.member.key_resource_id(tenant.tenant_id)) == 1
@@ -691,10 +711,13 @@ async def test_renew_extends_lease_and_stops_on_lost_fence(
 ) -> None:
     """[Checklist 3] 续租只前进；过期与错误 epoch 都是 MODEL_CALL_LEASE_LOST（停手）。"""
     tenant = await seed_task_tenant()
-    grant = await _granted(capacity_client, tenant, _reservation_request(tenant))
+    grant = await _granted(
+        capacity_client, tenant, _reservation_request(tenant, deadline_in_sec=300)
+    )
     before = datetime.fromisoformat(grant["lease_until"])
+    await asyncio.sleep(0.02)
 
-    deadline = datetime.now(UTC) + timedelta(seconds=60)
+    deadline = datetime.now(UTC) + timedelta(seconds=120)
     renewed = await _renew(
         capacity_client, tenant, grant["reservation_id"], {"epoch": 1, "deadline_at": deadline.isoformat()}
     )
@@ -731,29 +754,33 @@ async def test_settle_is_idempotent_and_usage_replaces_reservation(
     key = tenant.member.key_resource_id(tenant.tenant_id)
     assert await _inflight(tenant.tenant_id, key) == 1
 
+    proof = _proof()
+    body = {
+        "epoch": 1,
+        "outcome": "SUCCEEDED",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "remote_completion": proof,
+    }
     settled = await _settle(
-        capacity_client,
-        tenant,
-        grant["reservation_id"],
-        {
-            "epoch": 1,
-            "outcome": "SUCCEEDED",
-            "usage": {"input_tokens": 10, "output_tokens": 5},
-            "remote_completion": _proof(),
-        },
+        capacity_client, tenant, grant["reservation_id"], body
     )
     assert settled.status_code == 200, settled.text
     assert settled.json()["data"]["state"] == "SETTLED"
     assert await _inflight(tenant.tenant_id, key) == 0
 
     replay = await _settle(
+        capacity_client, tenant, grant["reservation_id"], body
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["data"]["released"] is False
+    contradict = await _settle(
         capacity_client,
         tenant,
         grant["reservation_id"],
         {"epoch": 1, "outcome": "NOT_SENT"},
     )
-    assert replay.status_code == 200, replay.text
-    assert replay.json()["data"]["released"] is False
+    assert contradict.status_code == 409
+    assert _error_code(contradict) == "MODEL_CALL_LEASE_LOST"
     assert await _inflight(tenant.tenant_id, key) == 0
 
 

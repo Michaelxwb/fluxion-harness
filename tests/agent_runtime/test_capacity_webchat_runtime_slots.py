@@ -78,7 +78,7 @@ from muad_agent_runtime.application.run_service import (
 from muad_agent_runtime.application.task_client import TaskSubmissionContext
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.model_dispatch_store import MemberRef
+from muad_agent_runtime.infrastructure.model_config_reader import MemberRef
 from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     RunRecord,

@@ -173,6 +173,11 @@ class SharedSettings(BaseSettings):
     run_event_fallback_poll_sec: float = Field(default=5.0, gt=0)
     model_call_lease_sec: int = Field(default=60, ge=1)
     model_call_heartbeat_sec: int = Field(default=20, ge=1)
+    #: 模型控制 SETTLED tombstone 的最小保留期与结算宽限（毫秒）；RETAIN=max(settled+min, deadline+grace)
+    model_control_tombstone_min_retention_ms: int = Field(default=300_000, ge=1)
+    model_control_settlement_grace_ms: int = Field(default=300_000, ge=0)
+    #: 每租户 UNKNOWN 未决占用上限；超过后新预占据为上限保留占用，不自动清零
+    model_control_max_unknown: int = Field(default=10_000, ge=1)
     stream_delta_flush_interval_ms: int = Field(default=300, ge=10, le=500)
     stream_delta_flush_bytes: int = Field(default=8192, ge=1024, le=65536)
     sse_event_max_bytes: int = Field(default=262144, ge=1)

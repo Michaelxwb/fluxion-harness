@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from typing import Any
 
 import httpx
 import pytest
+import redis as redis_sync
 
 from tests.acceptance.capacity.execution_support import (
     CredentialSpec,
@@ -123,37 +125,86 @@ def _conversation_id(database_url: str, tenant_id: str, run_id: uuid.UUID) -> uu
     return uuid.UUID(str(row["conversation_id"]))
 
 
+def _redis_url() -> str:
+    url = os.environ.get("REDIS_URL")
+    assert url, "acceptance REDIS_URL must be configured"
+    return url
+
+
 def _dispatch_counts(database_url: str, tenant_id: str, model_id: uuid.UUID) -> list[dict[str, Any]]:
-    return fetch_all(
-        database_url,
-        "SELECT deployment_id, dispatch_epoch, dispatch_count, policy_hash"
-        " FROM runtime.model_dispatch_state WHERE tenant_id = $1 AND model_id = $2"
-        " ORDER BY deployment_id",
-        tenant_id,
-        model_id,
-    )
+    del database_url
+    client = redis_sync.Redis.from_url(_redis_url(), decode_responses=True)
+    rows: list[dict[str, Any]] = []
+    try:
+        pattern = f"muad:modelctl:{{{tenant_id}}}:dispatch:{model_id}:*"
+        for key in client.scan_iter(match=pattern):
+            policy_hash = key.rsplit(":", 1)[-1]
+            fields = client.hgetall(key)
+            deployments = {
+                field.removeprefix("d:").removesuffix(":epoch"): field
+                for field in fields if field.startswith("d:") and field.endswith(":epoch")
+            }
+            for dep_text in deployments:
+                rows.append(
+                    {
+                        "deployment_id": uuid.UUID(dep_text),
+                        "dispatch_epoch": int(fields.get(f"d:{dep_text}:epoch", "0")),
+                        "dispatch_count": int(fields.get(f"d:{dep_text}:count", "0")),
+                        "policy_hash": policy_hash,
+                    }
+                )
+    finally:
+        client.close()
+    return sorted(rows, key=lambda row: row["deployment_id"])
 
 
 def _capacity_rows(database_url: str, tenant_id: str, key_resource_id: uuid.UUID) -> list[dict[str, Any]]:
-    return fetch_all(
-        database_url,
-        "SELECT resource_type, resource_id, inflight, reserved_requests, reserved_tokens"
-        " FROM runtime.model_capacity WHERE tenant_id = $1 AND resource_id = $2",
-        tenant_id,
-        key_resource_id,
-    )
+    del database_url
+    client = redis_sync.Redis.from_url(_redis_url(), decode_responses=True)
+    rows: list[dict[str, Any]] = []
+    try:
+        for scope in ("KEY", "GROUP"):
+            fields = client.hgetall(
+                f"muad:modelctl:{{{tenant_id}}}:cap:{scope}:{key_resource_id}"
+            )
+            if not fields:
+                continue
+            rows.append(
+                {
+                    "resource_type": scope,
+                    "resource_id": key_resource_id,
+                    "inflight": int(fields.get("inflight", "0")),
+                    "reserved_requests": int(fields.get("req", "0")),
+                    "reserved_tokens": int(fields.get("tokens", "0")),
+                }
+            )
+    finally:
+        client.close()
+    return rows
 
 
 def _leases(database_url: str, tenant_id: str, run_ids: list[uuid.UUID]) -> list[dict[str, Any]]:
-    return fetch_all(
+    rows = fetch_all(
         database_url,
-        "SELECT run_id, state, workload, key_resource_id, deployment_id, credential_id,"
-        " attempt_id FROM (SELECT run_id, state, workload, key_resource_id, deployment_id,"
-        " credential_id, call_attempt_id AS attempt_id FROM runtime.model_call_lease"
-        " WHERE tenant_id = $1 AND run_id = ANY($2::uuid[])) AS leases ORDER BY attempt_id",
+        "SELECT id, owner_id, state, workload, key_resource_id, deployment_id, credential_id"
+        " FROM runtime.model_call_evidence"
+        " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = ANY($2::uuid[])"
+        " ORDER BY id",
         tenant_id,
         run_ids,
     )
+    return [
+        {
+            "run_id": row["owner_id"],
+            "state": row["state"],
+            "workload": row["workload"],
+            "key_resource_id": row["key_resource_id"],
+            "deployment_id": row["deployment_id"],
+            "credential_id": row["credential_id"],
+            "attempt_id": row["id"],
+        }
+        for row in rows
+    ]
 
 
 # --------------------------------------------------------------------------------------
@@ -239,9 +290,9 @@ def test_s04_equal_weight_idle_pool_balances_dispatch_across_two_runtimes(
             "DEBUG leases",
             fetch_all(
                 stack.database_url,
-                "SELECT run_id, state, workload, deployment_id, key_resource_id, credential_id,"
-                " reserved_tokens FROM runtime.model_call_lease WHERE tenant_id = $1"
-                " ORDER BY create_time",
+                "SELECT owner_id AS run_id, state, workload, deployment_id, key_resource_id,"
+                " credential_id, reserved_tokens FROM runtime.model_call_evidence"
+                " WHERE tenant_id = $1 ORDER BY create_time",
                 tenant.tenant_id,
             ),
         )
@@ -303,14 +354,27 @@ def _message_texts(body: dict[str, Any]) -> str:
 def _leases_for_key(
     database_url: str, tenant_id: str, key_resource_id: uuid.UUID
 ) -> list[dict[str, Any]]:
-    return fetch_all(
+    rows = fetch_all(
         database_url,
-        "SELECT call_attempt_id, run_id, memory_job_id, probe_id, state, workload,"
-        " deployment_id, credential_id FROM runtime.model_call_lease"
-        " WHERE tenant_id = $1 AND key_resource_id = $2 ORDER BY create_time",
+        "SELECT id, owner_type, owner_id, state, workload, deployment_id, credential_id"
+        " FROM runtime.model_call_evidence"
+        " WHERE tenant_id = $1 AND key_resource_id = $2 ORDER BY create_time, id",
         tenant_id,
         key_resource_id,
     )
+    return [
+        {
+            "call_attempt_id": row["id"],
+            "run_id": row["owner_id"] if row["owner_type"] == "RUN" else None,
+            "memory_job_id": row["owner_id"] if row["owner_type"] == "MEMORY_JOB" else None,
+            "probe_id": row["owner_id"] if row["owner_type"] == "PROBE" else None,
+            "state": row["state"],
+            "workload": row["workload"],
+            "deployment_id": row["deployment_id"],
+            "credential_id": row["credential_id"],
+        }
+        for row in rows
+    ]
 
 
 def test_s12_shared_physical_key_merges_members_probe_and_memory_calls(
@@ -564,8 +628,9 @@ def test_e16_local_timeout_marks_unknown_and_keeps_occupancy(
             if (
                 value := fetch_one(
                     stack.database_url,
-                    "SELECT state, workload, lease_until, reserved_tokens FROM runtime.model_call_lease"
-                    " WHERE tenant_id = $1 AND run_id = $2",
+                    "SELECT state, workload, lease_until, reserved_tokens"
+                    " FROM runtime.model_call_evidence"
+                    " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
                     tenant.tenant_id,
                     post.run_id,
                 )
@@ -608,8 +673,8 @@ def test_e16_local_timeout_marks_unknown_and_keeps_occupancy(
         assert (
             fetch_one(
                 stack.database_url,
-                "SELECT count(*) AS total FROM runtime.model_call_lease"
-                " WHERE tenant_id = $1 AND run_id = $2",
+                "SELECT count(*) AS total FROM runtime.model_call_evidence"
+                " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
                 tenant.tenant_id,
                 second.run_id,
             )["total"]
@@ -620,8 +685,8 @@ def test_e16_local_timeout_marks_unknown_and_keeps_occupancy(
             lambda: (
                 fetch_one(
                     stack.database_url,
-                    "SELECT lease_until < now() AS expired FROM runtime.model_call_lease"
-                    " WHERE tenant_id = $1 AND run_id = $2",
+                    "SELECT lease_until < now() AS expired FROM runtime.model_call_evidence"
+                    " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
                     tenant.tenant_id,
                     post.run_id,
                 )

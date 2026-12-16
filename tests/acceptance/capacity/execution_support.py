@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import threading
 import time
 import uuid
@@ -28,6 +29,7 @@ import httpx
 from muad_contracts.model_pool import derive_model_key_resource_id
 
 __all__ = [
+    "prepare_model_control",
     "EXECUTION_CADENCE_ENV",
     "ChatUserSeed",
     "CredentialSpec",
@@ -258,6 +260,37 @@ def _seed_async(database_url: str, work: Callable[[Any], Any]) -> Any:
     return run_async(runner)
 
 
+def prepare_model_control(tenant_id: str, *, redis_url: str | None = None) -> None:
+    """Initialize the tenant model-control meta to READY in the acceptance Redis DB.
+
+    Production recovery does this automatically (TASK-008); acceptance stacks start
+    fresh isolated Redis DBs, so the seed sets the authoritative meta for real scripts.
+    """
+    import redis
+    from muad_contracts.model_control import meta_key
+
+    url = redis_url or os.environ.get("REDIS_URL")
+    if not url:
+        raise RuntimeError("REDIS_URL is required to prepare model control")
+    client = redis.Redis.from_url(url, decode_responses=True)
+    try:
+        info = client.info("server")
+        run_id = str(info.get("run_id") or "")
+        if not run_id:
+            raise RuntimeError("redis INFO server run_id unavailable")
+        client.hset(
+            meta_key(tenant_id),
+            mapping={
+                "server_run_id": run_id,
+                "schema": "v1",
+                "gen": "1",
+                "control_state": "READY",
+            },
+        )
+    finally:
+        client.close()
+
+
 def seed_tenant(
     database_url: str,
     *,
@@ -300,6 +333,7 @@ def seed_tenant(
         tenant_id,
         dict(settings if settings is not None else PLATFORM_SETTINGS_OVERRIDES),
     )
+    prepare_model_control(tenant_id)
     return TenantSeed(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -937,11 +971,8 @@ _CLEANUP_STATEMENTS: tuple[str, ...] = (
     "DELETE FROM task.message_outbox WHERE tenant_id = $1",
     "DELETE FROM task.task_execution WHERE tenant_id = $1",
     "DELETE FROM task.delivery_route WHERE tenant_id = $1",
-    # 引用方先删：模型租约引用 run/记忆 job/probe，容量行与审计同样先于它们的被引用方
-    "DELETE FROM runtime.model_call_lease WHERE tenant_id = $1",
-    "DELETE FROM runtime.model_capacity WHERE tenant_id = $1",
-    "DELETE FROM runtime.model_dispatch_state WHERE tenant_id = $1",
     "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = $1",
+    "DELETE FROM runtime.model_call_evidence WHERE tenant_id = $1",
     "DELETE FROM runtime.memory_consolidation_job WHERE tenant_id = $1",
     "DELETE FROM runtime.memory_command_receipt WHERE tenant_id = $1",
     "DELETE FROM runtime.memory_scope WHERE tenant_id = $1",
@@ -1001,3 +1032,14 @@ def cleanup_tenant(database_url: str, tenant_id: str) -> None:
             await connection.close()
 
     run_async(purge)
+    redis_url = os.environ.get("REDIS_URL")
+    if redis_url:
+        import redis
+
+        client = redis.Redis.from_url(redis_url, decode_responses=True)
+        try:
+            keys = list(client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:*"))
+            if keys:
+                client.delete(*keys)
+        finally:
+            client.close()
