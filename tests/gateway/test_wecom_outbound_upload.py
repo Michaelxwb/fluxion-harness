@@ -275,6 +275,44 @@ async def test_deliver_artifact_reads_bytes_and_sends_media(tmp_path: Path) -> N
     assert issuer.asked == [], "发得出去就不该去要链接——降级是**兜底**，不是常规路径"
 
 
+async def test_before_send_fence_runs_after_upload_before_media_send(
+    tmp_path: Path,
+) -> None:
+    """发送资格围栏必须在**上传完成、真正发媒体之前**运行。"""
+    store = NfsArtifactStore(tmp_path)
+    storage_key = "outbound/run-1/artifact-fence/v1"
+    target = store.resolve(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\x89PNG-outbound")
+
+    class _Fenced(Exception):
+        pass
+
+    client = _RecordingClient()
+    seen: list[list[str | None]] = []
+
+    async def guard() -> None:
+        seen.append([cmd for cmd, _body, _req in client.frames])
+        raise _Fenced("fenced")
+
+    async with _running(client, store=store, fetch_links=_RecordingIssuer()) as adapter:
+        with pytest.raises(_Fenced):
+            await adapter.deliver_artifact_with_target(
+                ROUTE,
+                _artifact_ref(storage_key, kind="IMAGE"),
+                tenant_id=TENANT,
+                run_id=None,
+                reply_ref="req-1",
+                before_send=guard,
+            )
+
+    assert len(seen) == 1
+    assert "aibot_upload_media_finish" in (seen[0] or []), "围栏要等到上传完成之后才运行"
+    assert not any(
+        cmd in {"aibot_respond_msg", "aibot_send_msg"} for cmd, _body, _req in client.frames
+    ), "围栏拒绝后不得发送任何用户可见媒体帧"
+
+
 async def test_deliver_artifact_below_the_channel_minimum_is_a_typed_failure(
     tmp_path: Path,
 ) -> None:
@@ -449,12 +487,10 @@ async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
             ),
             replies=SimpleNamespace(  # type: ignore[arg-type]
                 delivery_receipt=AsyncMock(return_value=None),
-                start_delivery_attempt=AsyncMock(return_value=1),
-                record_delivery_part=AsyncMock(return_value=True),
-                remember_delivery=AsyncMock(return_value=True),
-                clear_delivery_attempt=AsyncMock(return_value=True),
-                reserve_delivery=AsyncMock(return_value=True),
-                release_delivery=AsyncMock(return_value=True),
+                start_delivery_attempt=AsyncMock(return_value=True),
+                renew_delivery_intent=AsyncMock(return_value=True),
+                finish_delivery_attempt=AsyncMock(return_value=True),
+                abort_delivery_attempt=AsyncMock(return_value=True),
             ),
         )
         result = await executor.execute(DeliveryCommand.model_validate_json(command.model_dump_json()))

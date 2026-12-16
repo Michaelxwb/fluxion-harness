@@ -1,0 +1,1525 @@
+#!/usr/bin/env python3
+"""单 Run 真实链路基线：复刻线上 194 次模型调用 + 193 次工具调用形态。
+
+只启动隔离的四单元验收栈（独立空库 + 独立 Redis 号位），不起 dev 服务、不碰生产。
+模型侧由脚本化 HTTP 探针驱动 OpenAI-compatible 流式协议；工具侧走真实 Runtime 工具链：
+Skill 资源读取/搜索、skill_draft、workspace shell、draft shell、SYNC Skill 执行。
+
+输出：Run 墙钟、PG 语句/事务数（基于 pg_stat_statements 扣空闲背景）、活动事务年龄峰值、
+Runtime /metrics 前后快照、Run 事件与审计行数。结果落 JSON，供优化后同一脚本 A/B。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections import Counter
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+REPO_ROOT = next(
+    parent for parent in Path(__file__).resolve().parents if (parent / "tests").is_dir()
+)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import asyncpg  # noqa: E402
+import httpx  # noqa: E402
+import redis as redis_sync  # noqa: E402
+
+from tests.acceptance.capacity.delivery_harness import (  # noqa: E402
+    PROBE_API_KEY,
+    SeededDelivery,
+    bind_probe_credential,
+    create_datastore_handle,
+    db_rows,
+    db_scalar,
+    seed_delivery_control,
+)
+from tests.acceptance.capacity.execution_support import (  # noqa: E402
+    http_client,
+    post_run,
+)
+from tests.acceptance.capacity.stack import (  # noqa: E402
+    UNITS,
+    CapacityStack,
+    run_async,
+)
+from tests.capacity.metrics import parse_prometheus_text  # noqa: E402
+
+TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "BUDGET_EXCEEDED", "NO_PROGRESS", "TOOL_FAILURE"})
+MONITOR_MARKER = "/* baseline_monitor */"
+MISSING_MARKER = "/* baseline_missing */"
+
+
+def _dsn(url: str) -> str:
+    return url.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+
+# --------------------------------------------------------------------------------------
+# 脚本化模型探针（OpenAI-compatible SSE；按调用序号消耗工具调用序列）
+# --------------------------------------------------------------------------------------
+
+
+def _usage() -> dict[str, int]:
+    return {"prompt_tokens": 300, "completion_tokens": 8, "total_tokens": 308}
+
+
+def _delta_chunk(model: str, text: str) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-baseline-probe",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+    }
+
+
+def _tool_chunk(
+    model: str, call_id: str, name: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-baseline-probe",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": json.dumps(arguments, ensure_ascii=False),
+                            },
+                        }
+                    ]
+                },
+                "finish_reason": None,
+            }
+        ],
+    }
+
+
+def _final_chunk(model: str, finish_reason: str) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-baseline-probe",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        "usage": _usage(),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptedCall:
+    kind: str
+    name: str
+    arguments: dict[str, Any]
+
+
+class ScriptedProbeServer:
+    """真实 HTTP 服务器：主 Agent 调用按序返回工具调用，最后一个返回正文。"""
+
+    def __init__(self, calls: list[ScriptedCall], *, final_text: str = "基线执行完成") -> None:
+        self._calls = list(calls)
+        self._final_text = final_text
+        self._lock = threading.Lock()
+        self._main_index = 0
+        self._summary_calls = 0
+        self._main_calls = 0
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._build_server()
+
+    def _build_server(self) -> None:
+        endpoint = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/healthz":
+                    self._write_json(200, {"status": "ok"})
+                    return
+                self._write_json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw or b"{}")
+                except ValueError:
+                    self._write_json(400, {"error": "invalid json"})
+                    return
+                if self.path != "/v1/chat/completions":
+                    self._write_json(404, {"error": "not found"})
+                    return
+                endpoint._handle_chat(self, body if isinstance(body, dict) else {})
+
+            def _write_json(self, status: int, payload: dict[str, Any]) -> None:
+                data = json.dumps(payload, ensure_ascii=False).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        self._server = server
+
+    def start(self) -> str:
+        assert self._server is not None
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def stop(self) -> None:
+        if self._server is None:
+            return
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        self._server = None
+
+    @property
+    def url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "main_calls": self._main_calls,
+                "tool_calls_returned": min(self._main_index, len(self._calls)),
+                "summary_calls": self._summary_calls,
+            }
+
+    def _handle_chat(self, handler: BaseHTTPRequestHandler, body: dict[str, Any]) -> None:
+        model = str(body.get("model") or "gpt-4o-mini")
+        tools = body.get("tools")
+        is_agent_call = isinstance(tools, list) and len(tools) > 0
+        tool_call: ScriptedCall | None = None
+        if is_agent_call:
+            with self._lock:
+                idx = self._main_index
+                self._main_index += 1
+                self._main_calls += 1
+            if idx < len(self._calls):
+                tool_call = self._calls[idx]
+        else:
+            with self._lock:
+                self._summary_calls += 1
+
+        stream = body.get("stream") is True
+        if stream:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.close_connection = True
+            if tool_call is not None:
+                call_id = f"call_baseline_{self._main_index}"
+                chunks = [
+                    _tool_chunk(model, call_id, tool_call.name, tool_call.arguments),
+                    _final_chunk(model, "tool_calls"),
+                ]
+            elif is_agent_call:
+                chunks = [_delta_chunk(model, self._final_text), _final_chunk(model, "stop")]
+            else:
+                chunks = [_delta_chunk(model, "baseline summary"), _final_chunk(model, "stop")]
+            for chunk in chunks:
+                line = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()
+                handler.wfile.write(line)
+                handler.wfile.flush()
+            handler.wfile.write(b"data: [DONE]\n\n")
+            handler.wfile.flush()
+            return
+
+        if tool_call is not None:
+            message: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"call_baseline_{self._main_index}",
+                        "type": "function",
+                        "function": {
+                            "name": tool_call.name,
+                            "arguments": json.dumps(tool_call.arguments, ensure_ascii=False),
+                        },
+                    }
+                ],
+            }
+            finish_reason = "tool_calls"
+        else:
+            message = {
+                "role": "assistant",
+                "content": self._final_text if is_agent_call else "baseline summary",
+            }
+            finish_reason = "stop"
+        payload = {
+            "id": "chatcmpl-baseline-probe",
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": _usage(),
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+
+# --------------------------------------------------------------------------------------
+# PG 观测
+# --------------------------------------------------------------------------------------
+
+
+async def _connect(dsn: str) -> asyncpg.Connection:
+    return await asyncpg.connect(dsn, timeout=10)
+
+
+async def _pg_snapshot(admin_dsn: str, db_name: str) -> dict[str, Any]:
+    connection = await _connect(admin_dsn)
+    try:
+        oid = await connection.fetchval("SELECT oid FROM pg_database WHERE datname = $1", db_name)
+        if oid is None:
+            raise RuntimeError(f"database not found: {db_name}")
+        stats = await connection.fetch(
+            "SELECT queryid, query, calls, total_exec_time, rows, shared_blks_hit, "
+            "shared_blks_read, shared_blks_dirtied, shared_blks_written, wal_bytes, "
+            "blk_read_time, blk_write_time "
+            "FROM pg_stat_statements WHERE dbid = $1",
+            oid,
+        )
+        counters = await connection.fetchrow(
+            "SELECT xact_commit, xact_rollback, tup_returned, tup_fetched, tup_inserted, "
+            "tup_updated, tup_deleted, blks_read, blks_hit, temp_bytes, deadlocks, "
+            "blk_read_time, blk_write_time "
+            "FROM pg_stat_database WHERE datname = $1",
+            db_name,
+        )
+        wal = await connection.fetchrow(
+            "SELECT wal_records, wal_fpi, wal_bytes, wal_buffers_full, wal_write, "
+            "wal_sync, wal_write_time, wal_sync_time FROM pg_stat_wal"
+        )
+        bgwriter = await connection.fetchrow(
+            "SELECT checkpoints_timed, checkpoints_req, checkpoint_write_time, "
+            "checkpoint_sync_time, buffers_checkpoint, buffers_clean, maxwritten_clean, "
+            "buffers_backend, buffers_backend_fsync, buffers_alloc FROM pg_stat_bgwriter"
+        )
+    finally:
+        await connection.close()
+    return {
+        "at": time.monotonic(),
+        "statements": {
+            str(row["queryid"]): {
+                "query": str(row["query"]),
+                "calls": int(row["calls"]),
+                "total_exec_ms": float(row["total_exec_time"]),
+                "rows": int(row["rows"]),
+                "shared_blks_hit": int(row["shared_blks_hit"]),
+                "shared_blks_read": int(row["shared_blks_read"]),
+                "shared_blks_dirtied": int(row["shared_blks_dirtied"]),
+                "shared_blks_written": int(row["shared_blks_written"]),
+                "wal_bytes": int(row["wal_bytes"]),
+                "blk_read_time": float(row["blk_read_time"]),
+                "blk_write_time": float(row["blk_write_time"]),
+            }
+            for row in stats
+        },
+        "counters": {
+            key: (float(counters[key]) if "time" in key else int(counters[key]))
+            for key in counters.keys()
+        },
+        "instance_counters": {
+            **{f"wal.{key}": int(wal[key]) for key in wal.keys()},
+            **{f"bgwriter.{key}": int(bgwriter[key]) for key in bgwriter.keys()},
+        },
+    }
+
+
+def pg_snapshot(admin_dsn: str, db_name: str) -> dict[str, Any]:
+    return run_async(lambda: _pg_snapshot(admin_dsn, db_name))
+
+
+def _activity_sql() -> str:
+    return (
+        "SELECT count(*) FILTER (WHERE state = 'active') AS active, "
+        "count(*) FILTER (WHERE state = 'idle in transaction') AS idle_in_tx, "
+        "coalesce(max(EXTRACT(EPOCH FROM (now() - xact_start))) FILTER ("
+        "WHERE state IN ('active', 'idle in transaction') AND xact_start IS NOT NULL), 0) AS max_xact_age, "
+        "coalesce(max(EXTRACT(EPOCH FROM (now() - xact_start))) FILTER ("
+        "WHERE state = 'idle in transaction' AND xact_start IS NOT NULL), 0) AS max_idle_tx_age, "
+        "coalesce(max(EXTRACT(EPOCH FROM (now() - query_start))) FILTER ("
+        "WHERE state = 'active' AND query_start IS NOT NULL), 0) AS max_query_age, "
+        "coalesce(count(*) FILTER (WHERE wait_event_type = 'Lock'), 0) AS lock_waiting "
+        "FROM pg_stat_activity WHERE datname = $1"
+    )
+
+
+class RunMonitor(threading.Thread):
+    """独立线程：活动/事务年龄采样 + 每秒轮询 Run 终态（查询带 marker 排除出统计）。"""
+
+    def __init__(
+        self,
+        *,
+        admin_dsn: str,
+        target_dsn: str,
+        db_name: str,
+        poll_interval_sec: float = 1.0,
+        activity_interval_sec: float = 0.5,
+    ) -> None:
+        super().__init__(name="baseline-run-monitor", daemon=True)
+        self._admin_dsn = admin_dsn
+        self._target_dsn = target_dsn
+        self._db_name = db_name
+        self._poll_interval_sec = poll_interval_sec
+        self._activity_interval_sec = activity_interval_sec
+        self._stop_event = threading.Event()
+        self._run_id: uuid.UUID | None = None
+        self._run_id_ready = threading.Event()
+        self.terminal_event = threading.Event()
+        self.terminal_status: str | None = None
+        self.terminal_at: float | None = None
+        self.poll_count = 0
+        self.samples = 0
+        self.max_active = 0
+        self.max_idle_in_tx = 0
+        self.max_xact_age_sec = 0.0
+        self.max_idle_tx_age_sec = 0.0
+        self.max_query_age_sec = 0.0
+        self.max_lock_waiting = 0
+        self.longest_tx: dict[str, Any] | None = None
+        self._ready = threading.Event()
+        self._startup_error: BaseException | None = None
+
+    def set_run_id(self, run_id: uuid.UUID) -> None:
+        self._run_id = run_id
+        self._run_id_ready.set()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def start(self) -> None:
+        super().start()
+        if not self._ready.wait(timeout=15):
+            raise RuntimeError("monitor thread failed to start")
+
+    def run(self) -> None:
+        try:
+            asyncio.run(self._main())
+        except BaseException as exc:  # noqa: BLE001 - cross-thread surface
+            self._startup_error = exc
+
+    async def _main(self) -> None:
+        admin = await _connect(self._admin_dsn)
+        target = await _connect(self._target_dsn)
+        self._ready.set()
+        last_activity = 0.0
+        last_poll = 0.0
+        try:
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                if now - last_activity >= self._activity_interval_sec:
+                    row = await admin.fetchrow(_activity_sql(), self._db_name)
+                    self.samples += 1
+                    active = int(row["active"] or 0)
+                    idle_tx = int(row["idle_in_tx"] or 0)
+                    xact_age = float(row["max_xact_age"] or 0)
+                    idle_tx_age = float(row["max_idle_tx_age"] or 0)
+                    query_age = float(row["max_query_age"] or 0)
+                    lock_waiting = int(row["lock_waiting"] or 0)
+                    self.max_active = max(self.max_active, active)
+                    self.max_idle_in_tx = max(self.max_idle_in_tx, idle_tx)
+                    self.max_xact_age_sec = max(self.max_xact_age_sec, xact_age)
+                    self.max_idle_tx_age_sec = max(self.max_idle_tx_age_sec, idle_tx_age)
+                    self.max_query_age_sec = max(self.max_query_age_sec, query_age)
+                    self.max_lock_waiting = max(self.max_lock_waiting, lock_waiting)
+                    if xact_age > 0 and (
+                        self.longest_tx is None
+                        or xact_age > float(self.longest_tx.get("age_sec", 0))
+                    ):
+                        longest = await admin.fetchrow(
+                            "SELECT state, query, pid FROM pg_stat_activity WHERE datname = $1 "
+                            "AND xact_start IS NOT NULL AND state IN ('active', 'idle in transaction') "
+                            "ORDER BY xact_start LIMIT 1",
+                            self._db_name,
+                        )
+                        if longest is not None:
+                            self.longest_tx = {
+                                "age_sec": xact_age,
+                                "state": str(longest["state"]),
+                                "query": str(longest["query"] or "")[:300],
+                            }
+                    last_activity = now
+                if (
+                    self._run_id is not None
+                    and not self.terminal_event.is_set()
+                    and now - last_poll >= self._poll_interval_sec
+                ):
+                    status = await target.fetchval(
+                        f"{MONITOR_MARKER} SELECT status::text FROM runtime.run_record WHERE id = $1",
+                        self._run_id,
+                    )
+                    self.poll_count += 1
+                    if status in TERMINAL_STATUSES:
+                        self.terminal_status = str(status)
+                        self.terminal_at = time.monotonic()
+                        self.terminal_event.set()
+                    last_poll = now
+                await asyncio.sleep(0.1)
+        finally:
+            await admin.close()
+            await target.close()
+
+    @property
+    def startup_error(self) -> BaseException | None:
+        return self._startup_error
+
+
+# --------------------------------------------------------------------------------------
+# 工具调用序列（复刻线上 194 模型 / 193 工具形态）
+# --------------------------------------------------------------------------------------
+
+
+def build_tool_sequence(*, skill_key: str, draft_id: str, draft_key: str) -> list[ScriptedCall]:
+    """线上工具分布：read 6 + search 10 + skill_draft 1 + execute(ws 80/draft 94/skill 2)。"""
+    calls: list[ScriptedCall] = []
+    for _ in range(6):
+        calls.append(
+            ScriptedCall(
+                "execute_skill_resource_read",
+                "read_skill_resource",
+                {"skill_key": skill_key, "path": "SKILL.md"},
+            )
+        )
+    for _ in range(10):
+        calls.append(
+            ScriptedCall(
+                "execute_skill_resource_search",
+                "search_skill_resource",
+                {"skill_key": skill_key, "path": "scripts/main.py", "query": "sleep"},
+            )
+        )
+    calls.append(
+        ScriptedCall("skill_draft_status", "skill_draft", {"action": "status", "key": draft_key})
+    )
+    # 线上 193 次工具 = execute 174 + 资源 16 + skill_draft 1 + deliver_artifact 2；
+    # 这里不含 deliver_artifact（依赖外部投递路由），多出的 2 次按 workspace 计。
+    tail: list[ScriptedCall] = []
+    for _ in range(10):
+        tail.append(
+            ScriptedCall(
+                "execute_workspace",
+                "execute",
+                {"target": "workspace", "command": "true"},
+            )
+        )
+    ws_left, draft_left = 70, 94
+    ws_done = draft_done = 0
+    first_draft = True
+    while ws_left or draft_left:
+        take_ws = bool(ws_left) and (
+            not draft_left
+            or (ws_done + 1) / 80 <= (draft_done + 1) / 94
+        )
+        if take_ws:
+            tail.append(
+                ScriptedCall(
+                    "execute_workspace",
+                    "execute",
+                    {"target": "workspace", "command": "true"},
+                )
+            )
+            ws_done += 1
+            ws_left -= 1
+        else:
+            command = "printf ok > marker.txt" if first_draft else "true"
+            first_draft = False
+            tail.append(
+                ScriptedCall(
+                    "execute_draft",
+                    "execute",
+                    {"target": "draft", "draft_id": draft_id, "command": command},
+                )
+            )
+            draft_done += 1
+            draft_left -= 1
+    # 两次 SYNC Skill 执行插在尾部之前（保持总顺序稳定）。
+    tail.insert(40, ScriptedCall("execute_skill_a", "execute", {
+        "target": "skill", "skill_key": skill_key, "input": {"sleep_sec": 0},
+    }))
+    tail.insert(120, ScriptedCall("execute_skill_b", "execute", {
+        "target": "skill", "skill_key": skill_key, "input": {"sleep_sec": 0},
+    }))
+    calls.extend(tail)
+    if len(calls) != 193:
+        raise AssertionError(f"tool sequence must be 193, got {len(calls)}")
+    return calls
+
+
+# --------------------------------------------------------------------------------------
+# 主流程
+# --------------------------------------------------------------------------------------
+
+
+def _scrape_metrics(url: str) -> str:
+    response = httpx.get(f"{url}/metrics", timeout=10.0, trust_env=False)
+    response.raise_for_status()
+    return response.text
+
+
+def _metrics_values(text: str) -> dict[str, float]:
+    samples = parse_prometheus_text(text, source="runtime/metrics")
+    values: dict[str, float] = {}
+    for sample in samples:
+        key = sample.key
+        values[key] = values.get(key, 0.0) + sample.value
+    return values
+
+
+# --------------------------------------------------------------------------------------
+# 磁盘 / Redis 观测（本地隔离栈；容器级 cgroup + 宿主 iostat + Redis INFO）
+# --------------------------------------------------------------------------------------
+
+
+def _numeric(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _redis_snapshot(redis_url: str) -> dict[str, Any]:
+    client = redis_sync.from_url(redis_url, socket_timeout=5.0, decode_responses=True)
+    try:
+        info = client.info()
+        commands_raw = client.info("commandstats")
+        commands: dict[str, dict[str, float]] = {}
+        for key, raw in commands_raw.items():
+            if not key.startswith("cmdstat_") or not isinstance(raw, dict):
+                continue
+            name = key[len("cmdstat_") :]
+            parsed = {k: _numeric(v) for k, v in raw.items()}
+            commands[name] = {k: v for k, v in parsed.items() if v is not None}
+        latency: dict[str, dict[str, float]] = {}
+        try:
+            for key, raw in client.info("latencystats").items():
+                if key.startswith("latency_percentiles_usec_") and isinstance(raw, dict):
+                    name = key[len("latency_percentiles_usec_") :]
+                    parsed = {k: _numeric(v) for k, v in raw.items()}
+                    latency[name] = {k: v for k, v in parsed.items() if v is not None}
+        except Exception:  # noqa: BLE001 - Redis < 7 没有 latencystats，缺失不伪装
+            latency = {}
+        fields: dict[str, float] = {}
+        meta: dict[str, str] = {}
+        for key, value in info.items():
+            number = _numeric(value)
+            if number is not None:
+                fields[str(key)] = number
+            elif key in {"redis_version", "os", "arch_bits", "role"} and value is not None:
+                meta[str(key)] = str(value)
+        config: dict[str, str] = {}
+        for param in ("appendonly", "appendfsync", "save", "maxmemory-policy"):
+            try:
+                config.update({str(k): str(v) for k, v in client.config_get(param).items()})
+            except Exception:  # noqa: BLE001 - 受管 Redis 可能禁用 CONFIG
+                pass
+        dbsize = int(client.dbsize())
+    finally:
+        client.close()
+    return {
+        "at": time.monotonic(),
+        "fields": fields,
+        "meta": meta,
+        "config": config,
+        "dbsize": dbsize,
+        "commands": commands,
+        "latency_usec": latency,
+    }
+
+
+def _redis_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    fields = {
+        key: after["fields"].get(key, 0.0) - before["fields"].get(key, 0.0)
+        for key in set(before["fields"]) | set(after["fields"])
+        if key in {
+            "total_commands_processed",
+            "total_net_input_bytes",
+            "total_net_output_bytes",
+            "total_connections_received",
+            "keyspace_hits",
+            "keyspace_misses",
+            "expired_keys",
+            "evicted_keys",
+            "rejected_connections",
+            "sync_full",
+            "sync_partial_ok",
+            "sync_partial_err",
+            "used_cpu_sys",
+            "used_cpu_user",
+            "used_cpu_sys_children",
+            "used_cpu_user_children",
+            "aof_current_size",
+            "aof_base_size",
+            "aof_rewrites",
+            "rdb_saves",
+            "rdb_changes_since_last_save",
+            "latest_fork_usec",
+            "used_memory",
+            "used_memory_rss",
+            "used_memory_peak",
+        }
+    }
+    commands: dict[str, dict[str, float]] = {}
+    for name in set(before["commands"]) | set(after["commands"]):
+        b = before["commands"].get(name, {})
+        a = after["commands"].get(name, {})
+        delta_calls = a.get("calls", 0.0) - b.get("calls", 0.0)
+        delta_usec = a.get("usec", 0.0) - b.get("usec", 0.0)
+        if delta_calls == 0 and delta_usec == 0:
+            continue
+        commands[name] = {
+            "calls": delta_calls,
+            "usec": delta_usec,
+            "rejected_calls": a.get("rejected_calls", 0.0) - b.get("rejected_calls", 0.0),
+            "failed_calls": a.get("failed_calls", 0.0) - b.get("failed_calls", 0.0),
+        }
+    return {"fields": fields, "commands": commands}
+
+
+def _redis_window(
+    run_before: dict[str, Any],
+    run_after: dict[str, Any],
+    idle_before: dict[str, Any],
+    idle_after: dict[str, Any],
+    idle_sec: float,
+    elapsed_sec: float,
+) -> dict[str, Any]:
+    raw = _redis_delta(run_before, run_after)
+    idle = _redis_delta(idle_before, idle_after)
+    factor = elapsed_sec / idle_sec if idle_sec > 0 else 0.0
+    net_fields = {
+        key: value - idle["fields"].get(key, 0.0) * factor
+        for key, value in raw["fields"].items()
+    }
+    idle_factor = factor
+    net_commands: dict[str, dict[str, float]] = {}
+    for name, stats in raw["commands"].items():
+        idle_stats = idle["commands"].get(name, {})
+        calls = stats["calls"] - idle_stats.get("calls", 0.0) * idle_factor
+        usec = stats["usec"] - idle_stats.get("usec", 0.0) * idle_factor
+        if calls <= 0.01 and usec <= 0.01:
+            continue
+        net_commands[name] = {
+            "calls": round(calls, 2),
+            "usec": round(usec, 2),
+            "avg_usec": round(usec / calls, 3) if calls > 0 else 0.0,
+        }
+    net_commands = dict(
+        sorted(net_commands.items(), key=lambda item: (-item[1]["calls"], item[0]))[:60]
+    )
+    cpu_sys_ms = net_fields.get("used_cpu_sys", 0.0) * 1000.0
+    cpu_user_ms = net_fields.get("used_cpu_user", 0.0) * 1000.0
+    result = {
+        "elapsed_sec": round(elapsed_sec, 3),
+        "total_commands_processed_raw": int(round(raw["fields"].get("total_commands_processed", 0.0))),
+        "total_commands_processed_net": round(
+            net_fields.get("total_commands_processed", 0.0), 1
+        ),
+        "commands_net_total_partial": round(
+            sum(item["calls"] for item in net_commands.values()), 1
+        ),
+        "net_input_bytes_net": round(net_fields.get("total_net_input_bytes", 0.0), 1),
+        "net_output_bytes_net": round(net_fields.get("total_net_output_bytes", 0.0), 1),
+        "cpu_user_ms_net": round(cpu_user_ms, 3),
+        "cpu_sys_ms_net": round(cpu_sys_ms, 3),
+        "cpu_total_ms_net": round(cpu_user_ms + cpu_sys_ms, 3),
+        "children_cpu_ms_net": round(
+            (
+                net_fields.get("used_cpu_sys_children", 0.0)
+                + net_fields.get("used_cpu_user_children", 0.0)
+            )
+            * 1000.0,
+            3,
+        ),
+        "keyspace_hits_net": round(net_fields.get("keyspace_hits", 0.0), 1),
+        "keyspace_misses_net": round(net_fields.get("keyspace_misses", 0.0), 1),
+        "expired_keys_raw": int(round(raw["fields"].get("expired_keys", 0.0))),
+        "evicted_keys_raw": int(round(raw["fields"].get("evicted_keys", 0.0))),
+        "rejected_connections_raw": int(round(raw["fields"].get("rejected_connections", 0.0))),
+        "sync_full_raw": int(round(raw["fields"].get("sync_full", 0.0))),
+        "aof_current_size_delta_raw": int(round(raw["fields"].get("aof_current_size", 0.0))),
+        "aof_current_size_delta_net": round(
+            net_fields.get("aof_current_size", 0.0), 1
+        ),
+        "rdb_saves_delta_raw": int(round(raw["fields"].get("rdb_saves", 0.0))),
+        "aof_rewrites_delta_raw": int(round(raw["fields"].get("aof_rewrites", 0.0))),
+        "used_memory_start": int(run_before["fields"].get("used_memory", 0.0)),
+        "used_memory_end": int(run_after["fields"].get("used_memory", 0.0)),
+        "used_memory_peak_end": int(run_after["fields"].get("used_memory_peak", 0.0)),
+        "used_memory_rss_end": int(run_after["fields"].get("used_memory_rss", 0.0)),
+        "maxmemory_end": int(run_after["fields"].get("maxmemory", 0.0)),
+        "connected_clients_end": int(run_after["fields"].get("connected_clients", 0.0)),
+        "dbsize_start": int(run_before["dbsize"]),
+        "dbsize_end": int(run_after["dbsize"]),
+        "rdb_changes_since_last_save_end": int(
+            run_after["fields"].get("rdb_changes_since_last_save", 0.0)
+        ),
+        "commands_net": net_commands,
+    }
+    return {
+        "idle": {
+            "sec": round(idle_sec, 3),
+            "total_commands_processed": int(
+                round(idle["fields"].get("total_commands_processed", 0.0))
+            ),
+            "aof_current_size_delta": int(round(idle["fields"].get("aof_current_size", 0.0))),
+            "used_cpu_ms": round(
+                (
+                    idle["fields"].get("used_cpu_sys", 0.0)
+                    + idle["fields"].get("used_cpu_user", 0.0)
+                )
+                * 1000.0,
+                3,
+            ),
+        },
+        "run": result,
+        "config": {"meta": run_after["meta"], "redis_config": run_after["config"]},
+        "latency_after_usec": {
+            name: values
+            for name, values in run_after["latency_usec"].items()
+            if name in {"eval", "evalsha", "get", "set", "hget", "xadd", "xread", "xreadgroup", "del", "expire", "pexpire", "zadd"}
+            or name in net_commands
+        },
+    }
+
+
+def _container_by_port(port: int) -> str | None:
+    try:
+        completed = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    for line in completed.stdout.splitlines():
+        name, _, ports = line.partition("\t")
+        if f":{port}->" in ports:
+            return name.strip() or None
+    return None
+
+
+def _container_io_snapshot(name: str | None) -> dict[str, Any]:
+    if not name:
+        return {"error": "container not found"}
+    try:
+        completed = subprocess.run(
+            ["docker", "exec", name, "sh", "-c", "cat /sys/fs/cgroup/io.stat"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    if completed.returncode != 0:
+        return {"error": completed.stderr.strip()[:300] or f"exit {completed.returncode}"}
+    totals = {"rbytes": 0, "wbytes": 0, "rios": 0, "wios": 0, "dbytes": 0, "dios": 0}
+    for line in completed.stdout.splitlines():
+        for token in line.split():
+            if "=" not in token:
+                continue
+            key, raw = token.split("=", 1)
+            if key in totals:
+                try:
+                    totals[key] += int(raw)
+                except ValueError:
+                    pass
+    return totals
+
+
+def _delta_counters(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key in set(before) | set(after):
+        if key == "error" or not isinstance(before.get(key, 0), (int, float)) or not isinstance(after.get(key, 0), (int, float)):
+            continue
+        result[key] = after.get(key, 0) - before.get(key, 0)
+    if "error" in after:
+        result["error"] = after["error"]
+    return result
+
+
+class HostDiskMonitor(threading.Thread):
+    """采样宿主 iostat（macOS/普通 Linux 输出差异时显式记 error，不伪造 0）。"""
+
+    def __init__(self) -> None:
+        super().__init__(name="baseline-host-disk", daemon=True)
+        self._stop_event = threading.Event()
+        self._proc: subprocess.Popen[str] | None = None
+        self._samples: list[tuple[float, dict[str, dict[str, float]]]] = []
+        self.error: str | None = None
+        self._lock = threading.Lock()
+
+    def run(self) -> None:
+        try:
+            self._proc = subprocess.Popen(
+                ["iostat", "-d", "-w", "1"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert self._proc.stdout is not None
+            started = time.monotonic()
+            disks: list[str] | None = None
+            while not self._stop_event.is_set():
+                line = self._proc.stdout.readline()
+                if not line:
+                    break
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                tokens = stripped.split()
+                if all(token.startswith("disk") for token in tokens):
+                    disks = tokens
+                    continue
+                if disks is None or time.monotonic() - started < 0.8:
+                    continue  # 第一行是启动时的瞬时/历史值，跳过
+                try:
+                    values = [float(token) for token in tokens]
+                except ValueError:
+                    continue
+                if len(values) != len(disks) * 3:
+                    continue
+                sample: dict[str, dict[str, float]] = {}
+                for index, disk in enumerate(disks):
+                    kb_per_t, tps, mb_per_sec = values[index * 3 : index * 3 + 3]
+                    sample[disk] = {
+                        "kb_per_transfer": kb_per_t,
+                        "tps": tps,
+                        "mb_per_sec": mb_per_sec,
+                    }
+                with self._lock:
+                    self._samples.append((time.monotonic(), sample))
+        except Exception as exc:  # noqa: BLE001 - 采样失败可见但不影响主基线
+            self.error = f"{type(exc).__name__}: {exc}"
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+        self.join(timeout=5.0)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+    def summary(self, start: float, end: float) -> dict[str, Any]:
+        with self._lock:
+            samples = [(at, sample) for at, sample in self._samples if start <= at <= end]
+        grouped: dict[str, list[dict[str, float]]] = {}
+        for _, sample in samples:
+            for disk, values in sample.items():
+                grouped.setdefault(disk, []).append(values)
+        result: dict[str, Any] = {
+            "window_sec": round(end - start, 3),
+            "samples": len(samples),
+        }
+        for disk, values in sorted(grouped.items()):
+            result[disk] = {
+                "avg_tps": round(sum(v["tps"] for v in values) / len(values), 2),
+                "avg_mb_per_sec": round(sum(v["mb_per_sec"] for v in values) / len(values), 3),
+                "max_mb_per_sec": round(max(v["mb_per_sec"] for v in values), 3),
+            }
+        if self.error:
+            result["error"] = self.error
+        return result
+
+
+def _seed_draft(stack: CapacityStack, seeded: SeededDelivery, draft_key: str) -> str:
+    console_url = stack.instance("console-platform").url
+    headers = {"X-Internal-Service": stack.internal_token}
+    body = {
+        "tenant_id": stack.tenant_id,
+        "owner_user_id": str(seeded.user_id),
+        "agent_id": str(seeded.agent_id),
+        "key": draft_key,
+    }
+    with httpx.Client(timeout=30.0, trust_env=False) as client:
+        response = client.post(f"{console_url}/internal/skills/drafts", json=body, headers=headers)
+        response.raise_for_status()
+        created = response.json()["data"]
+        draft_id = str(created.get("id") or created.get("draft_id"))
+        revision = int(created["revision"])
+        write = client.put(
+            f"{console_url}/internal/skills/drafts/{draft_id}/files",
+            json={
+                **body,
+                "path": "SKILL.md",
+                "content": "---\nname: baseline-draft\ndescription: baseline draft\n---\n\nbaseline\n",
+                "expected_revision": revision,
+            },
+            headers=headers,
+        )
+        write.raise_for_status()
+    return draft_id
+
+
+def _seed_platform_settings() -> dict[str, Any]:
+    return {
+        "agent": {"max_turns": 300, "max_tool_calls": 300, "deadline_ms": 3_600_000},
+        "model_pool": {"dispatch_epoch_sec": 3600},
+        "capacity": {"model_wait_timeout_sec": 30},
+    }
+
+
+def _event_counts(database_url: str, run_id: uuid.UUID) -> dict[str, int]:
+    rows = db_rows(
+        database_url,
+        "SELECT event_type, count(*) AS total FROM runtime.canonical_event "
+        "WHERE run_id = $1 GROUP BY event_type ORDER BY event_type",
+        run_id,
+    )
+    return {str(row["event_type"]): int(row["total"]) for row in rows}
+
+
+def _audit_counts(database_url: str, run_id: uuid.UUID, tenant_id: str) -> dict[str, int]:
+    model = db_scalar(
+        database_url,
+        "SELECT count(*) FROM runtime.model_invocation_audit WHERE run_id = $1",
+        run_id,
+    )
+    tools = db_scalar(
+        database_url,
+        "SELECT count(*) FROM runtime.tool_call_audit WHERE run_id = $1",
+        run_id,
+    )
+    egress = db_scalar(
+        database_url,
+        "SELECT count(*) FROM runtime.egress_audit WHERE run_id = $1",
+        run_id,
+    )
+    return {
+        "model_invocation_audit": int(model or 0),
+        "tool_call_audit": int(tools or 0),
+        "egress_audit": int(egress or 0),
+    }
+
+
+def _summary_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "query": row["query"][:500],
+        "net_calls": round(row["net_calls"], 1),
+        "net_exec_ms": round(row["net_exec_ms"], 1),
+        "net_blks_read": round(row["net_blks_read"], 1),
+        "net_blks_hit": round(row["net_blks_hit"], 1),
+        "net_wal_bytes": round(row["net_wal_bytes"], 1),
+    }
+
+
+def run_profile(args: argparse.Namespace) -> dict[str, Any]:
+    output_path = Path(args.output).resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="muad-baseline-"))
+    datastore_name = ""
+    stack: CapacityStack | None = None
+    probe: ScriptedProbeServer | None = None
+    monitor: RunMonitor | None = None
+    disk_monitor: HostDiskMonitor | None = None
+    result: dict[str, Any] = {}
+    started_at = datetime.now(UTC).isoformat()
+    try:
+        datastore = create_datastore_handle()
+        datastore_name = datastore.name
+        stack = CapacityStack(
+            root=root,
+            profile=None,
+            datastore=datastore,
+            service_env={
+                unit: {
+                    "SANDBOX_MODE": "dev-unsafe",
+                    "ENV": "dev",
+                    "WORKSPACE_ROOT": str(root / "workspaces"),
+                }
+                for unit in UNITS
+            },
+        )
+        seeded = seed_delivery_control(
+            datastore.database_url,
+            stack.tenant_id,
+            artifacts_root=stack.artifacts_root,
+            skill_execution_mode="SYNC",
+            platform_settings=_seed_platform_settings(),
+        )
+        stack.start()
+        draft_key = "baseline-draft"
+        draft_id = _seed_draft(stack, seeded, draft_key)
+        skill_rows = db_rows(
+            datastore.database_url,
+            "SELECT key FROM control.skill WHERE id = $1",
+            seeded.skill_id,
+        )
+        if not skill_rows:
+            raise RuntimeError("seeded skill not found")
+        skill_key = str(skill_rows[0]["key"])
+        calls = build_tool_sequence(skill_key=skill_key, draft_id=draft_id, draft_key=draft_key)
+        probe = ScriptedProbeServer(calls)
+        probe.start()
+        bind_probe_credential(datastore.database_url, seeded.credential_id, f"{probe.url}/v1")
+
+        admin_dsn = _dsn(datastore.admin_database_url)
+        target_dsn = _dsn(datastore.database_url)
+        runtime_url = stack.instance("agent-runtime").url
+        redis_url = datastore.redis_url
+        postgres_container = _container_by_port(urlsplit(datastore.database_url).port or 5432)
+        redis_container = _container_by_port(urlsplit(datastore.redis_url).port or 6379)
+        unit_urls = {unit: stack.instance(unit).url for unit in UNITS}
+        unit_metrics_before = {unit: _scrape_metrics(url) for unit, url in unit_urls.items()}
+        runtime_metrics_before = unit_metrics_before["agent-runtime"]
+
+        # 空闲背景速率（同一栈、同一批后台进程，无 Run）。
+        time.sleep(2.0)
+        disk_monitor = HostDiskMonitor()
+        disk_monitor.start()
+        redis_idle_before = _redis_snapshot(redis_url)
+        postgres_container_idle_before = _container_io_snapshot(postgres_container)
+        redis_container_idle_before = _container_io_snapshot(redis_container)
+        idle_before = pg_snapshot(admin_dsn, datastore_name)
+        idle_start_mono = time.monotonic()
+        time.sleep(args.idle_sec)
+        idle_after = pg_snapshot(admin_dsn, datastore_name)
+        redis_idle_after = _redis_snapshot(redis_url)
+        postgres_container_idle_after = _container_io_snapshot(postgres_container)
+        redis_container_idle_after = _container_io_snapshot(redis_container)
+        idle_end_mono = time.monotonic()
+        idle_sec = float(idle_after["at"] - idle_before["at"])
+
+        monitor = RunMonitor(
+            admin_dsn=admin_dsn, target_dsn=target_dsn, db_name=datastore_name
+        )
+        monitor.start()
+
+        redis_run_before = _redis_snapshot(redis_url)
+        postgres_container_run_before = _container_io_snapshot(postgres_container)
+        redis_container_run_before = _container_io_snapshot(redis_container)
+        run_before = pg_snapshot(admin_dsn, datastore_name)
+        wall_start = time.monotonic()
+        with http_client(timeout_sec=60.0) as client:
+            post = post_run(
+                client,
+                runtime_url,
+                tenant_id=stack.tenant_id,
+                agent_id=seeded.agent_id,
+                user_id=seeded.user_id,
+                text="继续完成业务",
+                internal_token=stack.internal_token,
+                timeout_sec=60.0,
+            )
+        if post.run_id is None:
+            raise RuntimeError(f"run admission failed: status={post.status_code} body={post.body[:1000]}")
+        run_id = post.run_id
+        monitor.set_run_id(run_id)
+        timeout_at = time.monotonic() + args.timeout_sec
+        while not monitor.terminal_event.is_set() and time.monotonic() < timeout_at:
+            time.sleep(0.2)
+        if not monitor.terminal_event.is_set():
+            raise TimeoutError(f"run {run_id} did not reach terminal within {args.timeout_sec}s")
+        wall_elapsed = time.monotonic() - wall_start
+        time.sleep(args.settle_sec)
+        monitor.stop()
+        monitor.join(timeout=10.0)
+        run_after = pg_snapshot(admin_dsn, datastore_name)
+        redis_run_after = _redis_snapshot(redis_url)
+        postgres_container_run_after = _container_io_snapshot(postgres_container)
+        redis_container_run_after = _container_io_snapshot(redis_container)
+        run_window_end_mono = time.monotonic()
+        disk_monitor.stop()
+        unit_metrics_after = {unit: _scrape_metrics(url) for unit, url in unit_urls.items()}
+        runtime_metrics_after = unit_metrics_after["agent-runtime"]
+
+        run_row = db_rows(
+            datastore.database_url,
+            "SELECT status::text AS status, error_code, execution_epoch, lease_owner "
+            "FROM runtime.run_record WHERE id = $1",
+            run_id,
+        )[0]
+        events = _event_counts(datastore.database_url, run_id)
+        audits = _audit_counts(datastore.database_url, run_id, stack.tenant_id)
+        monitor_stats = {
+            "samples": monitor.samples,
+            "poll_count": monitor.poll_count,
+            "max_active": monitor.max_active,
+            "max_idle_in_tx": monitor.max_idle_in_tx,
+            "max_xact_age_sec": round(monitor.max_xact_age_sec, 3),
+            "max_idle_tx_age_sec": round(monitor.max_idle_tx_age_sec, 3),
+            "max_query_age_sec": round(monitor.max_query_age_sec, 3),
+            "max_lock_waiting": monitor.max_lock_waiting,
+            "longest_tx": monitor.longest_tx,
+        }
+
+        # 扣除空闲背景速率，得到本次 Run 的净语句数与事务数。
+        idle_stmt = idle_after["statements"]
+        run_stmt_before = run_before["statements"]
+        run_stmt_after = run_after["statements"]
+        all_ids = set(run_stmt_before) | set(run_stmt_after) | set(idle_stmt)
+        idle_queries: dict[str, int] = {}
+        # idle_before 的 queryid 直接可用；dw 速率为 (after-before)/idle_sec。
+        for queryid in set(idle_after["statements"]) | set(idle_before["statements"]):
+            before_calls = int(idle_before["statements"].get(queryid, {}).get("calls", 0))
+            after_calls = int(idle_after["statements"].get(queryid, {}).get("calls", 0))
+            idle_queries[queryid] = max(0, after_calls - before_calls)
+        rows: list[dict[str, Any]] = []
+        total_net_calls = 0.0
+        total_net_exec_ms = 0.0
+        total_net_blks_read = 0.0
+        total_net_blks_hit = 0.0
+        total_net_wal = 0.0
+        for queryid in all_ids:
+            after = run_stmt_after.get(queryid)
+            before = run_stmt_before.get(queryid, {"calls": 0, "total_exec_ms": 0.0, "shared_blks_hit": 0, "shared_blks_read": 0, "wal_bytes": 0, "query": ""})
+            query_text = str((after or before).get("query", ""))
+            calls_delta = int((after or {}).get("calls", 0)) - int(before.get("calls", 0))
+            idle_per_sec = idle_queries.get(queryid, 0) / idle_sec if idle_sec > 0 else 0.0
+            expected_idle = idle_per_sec * wall_elapsed
+            net_calls = calls_delta - expected_idle
+            if queryid in run_stmt_before and queryid not in run_stmt_after:
+                net_calls = -int(before.get("calls", 0))
+            net_exec = float((after or {}).get("total_exec_ms", 0.0)) - float(before.get("total_exec_ms", 0.0))
+            net_read = int((after or {}).get("shared_blks_read", 0)) - int(before.get("shared_blks_read", 0))
+            net_hit = int((after or {}).get("shared_blks_hit", 0)) - int(before.get("shared_blks_hit", 0))
+            net_wal = int((after or {}).get("wal_bytes", 0)) - int(before.get("wal_bytes", 0))
+            net_blk_read_ms = float((after or {}).get("blk_read_time", 0.0)) - float(
+                before.get("blk_read_time", 0.0)
+            )
+            net_blk_write_ms = float((after or {}).get("blk_write_time", 0.0)) - float(
+                before.get("blk_write_time", 0.0)
+            )
+            if MONITOR_MARKER in query_text:
+                continue
+            # 背景语句只扣 calls，不按比例扣 exec/blks（量级很小）；极少数负值不隐去。
+            rows.append(
+                {
+                    "queryid": queryid,
+                    "query": query_text,
+                    "calls_delta": calls_delta,
+                    "expected_idle_calls": round(expected_idle, 2),
+                    "net_calls": round(net_calls, 1),
+                    "net_exec_ms": net_exec,
+                    "net_blks_read": net_read,
+                    "net_blks_hit": net_hit,
+                    "net_wal_bytes": net_wal,
+                    "net_blk_read_ms": net_blk_read_ms,
+                    "net_blk_write_ms": net_blk_write_ms,
+                }
+            )
+            if net_calls > 0:
+                total_net_calls += net_calls
+            if net_exec > 0:
+                total_net_exec_ms += net_exec
+            if net_read > 0:
+                total_net_blks_read += net_read
+            if net_hit > 0:
+                total_net_blks_hit += net_hit
+            if net_wal > 0:
+                total_net_wal += net_wal
+        rows.sort(key=lambda row: (-row["net_calls"], row["query"]))
+        idle_counters = idle_after["counters"]
+        idle_before_counters = idle_before["counters"]
+        idle_commits = idle_counters["xact_commit"] - idle_before_counters["xact_commit"]
+        raw_commits = run_after["counters"]["xact_commit"] - run_before["counters"]["xact_commit"]
+        raw_rollbacks = run_after["counters"]["xact_rollback"] - run_before["counters"]["xact_rollback"]
+        net_commits = raw_commits - (idle_commits / idle_sec) * wall_elapsed - monitor.poll_count
+        counter_deltas = {
+            key: run_after["counters"][key] - run_before["counters"][key]
+            for key in run_after["counters"]
+        }
+        idle_counter_deltas = {
+            key: idle_after["counters"][key] - idle_before["counters"][key]
+            for key in idle_after["counters"]
+        }
+        counter_deltas_net = {
+            key: round(
+                value - (idle_counter_deltas.get(key, 0.0) / idle_sec) * wall_elapsed, 3
+            )
+            for key, value in counter_deltas.items()
+        }
+        idle_instance_deltas = {
+            key: idle_after["instance_counters"][key]
+            - idle_before["instance_counters"][key]
+            for key in idle_after["instance_counters"]
+        }
+        run_instance_raw = {
+            key: run_after["instance_counters"][key]
+            - run_before["instance_counters"][key]
+            for key in run_after["instance_counters"]
+        }
+        run_instance_net = {
+            key: round(
+                value - (idle_instance_deltas.get(key, 0) / idle_sec) * wall_elapsed, 2
+            )
+            for key, value in run_instance_raw.items()
+        }
+        postgres_container_idle = _delta_counters(
+            postgres_container_idle_before, postgres_container_idle_after
+        )
+        postgres_container_run = _delta_counters(
+            postgres_container_run_before, postgres_container_run_after
+        )
+        redis_container_idle = _delta_counters(
+            redis_container_idle_before, redis_container_idle_after
+        )
+        redis_container_run = _delta_counters(
+            redis_container_run_before, redis_container_run_after
+        )
+        redis_window = _redis_window(
+            redis_run_before,
+            redis_run_after,
+            redis_idle_before,
+            redis_idle_after,
+            idle_sec,
+            wall_elapsed,
+        )
+        host_disk = {
+            "idle": disk_monitor.summary(idle_start_mono, idle_end_mono),
+            "run": disk_monitor.summary(wall_start, run_window_end_mono),
+            "note": (
+                "宿主 iostat 为该机整盘速率（含同机其他进程）；本地 Docker/OrbStack 场景仅作量级参考，"
+                "生产应按 PG/Redis 各自节点采 iostat/node_exporter。"
+            ),
+        }
+        unit_metrics_deltas: dict[str, dict[str, float]] = {}
+        for unit in UNITS:
+            before_values = _metrics_values(unit_metrics_before[unit])
+            after_values = _metrics_values(unit_metrics_after[unit])
+            if unit == "agent-runtime":
+                metrics_deltas = {
+                    key: after_values.get(key, 0.0) - before_values.get(key, 0.0)
+                    for key in set(before_values) | set(after_values)
+                }
+                metrics_deltas = {
+                    key: value
+                    for key, value in sorted(metrics_deltas.items())
+                    if abs(value) > 1e-12
+                }
+            unit_deltas = {
+                key: after_values.get(key, 0.0) - before_values.get(key, 0.0)
+                for key in set(before_values) | set(after_values)
+            }
+            unit_metrics_deltas[unit] = {
+                key: value for key, value in sorted(unit_deltas.items()) if abs(value) > 1e-12
+            }
+        db_by_unit: dict[str, dict[str, float]] = {}
+        for unit, deltas in unit_metrics_deltas.items():
+            statements = 0.0
+            transactions = 0.0
+            commits = 0.0
+            for key, value in deltas.items():
+                if key.startswith("db_statements_total{"):
+                    statements += value
+                elif key.startswith("db_transactions_total{"):
+                    transactions += value
+                elif key.startswith("db_commit_seconds_count"):
+                    commits += value
+            db_by_unit[unit] = {
+                "statements": round(statements, 1),
+                "transactions": round(transactions, 1),
+                "commits": round(commits, 1),
+            }
+        result = {
+            "captured_at": started_at,
+            "profile": {
+                "tool_calls_planned": len(calls),
+                "model_calls_planned": len(calls) + 1,
+                "tool_mix": dict(Counter(call.kind for call in calls)),
+                "scripted_model_latency_ms": 0,
+                "tool_commands": "true (one draft marker write); SYNC skill sleep_sec=0",
+                "notes": "无 deliver_artifact 与外部 egress（240 次）审计路径；ctx compaction 未触发",
+            },
+            "run": {
+                "run_id": str(run_id),
+                "status": str(run_row["status"]),
+                "error_code": run_row["error_code"],
+                "execution_epoch": run_row["execution_epoch"],
+                "wall_sec": round(wall_elapsed, 3),
+                "probe_stats": probe.stats(),
+                "events_total": sum(events.values()),
+                "events_by_type": events,
+                "audits": audits,
+            },
+            "idle_window": {
+                "sec": round(idle_sec, 3),
+                "xact_commit": idle_commits,
+                "xact_commit_per_sec": round(idle_commits / idle_sec, 3) if idle_sec > 0 else 0.0,
+            },
+            "run_window": {
+                "elapsed_sec": round(wall_elapsed, 3),
+                "snapshot_window_sec": round(run_window_end_mono - wall_start, 3),
+                "xact_commit_raw": raw_commits,
+                "xact_rollback_raw": raw_rollbacks,
+                "monitor_poll_subtracted": monitor.poll_count,
+                "xact_commit_net": round(net_commits, 1),
+                "statement_calls_net": round(total_net_calls, 1),
+                "statement_exec_ms_net": round(total_net_exec_ms, 1),
+                "statement_blks_read_net": round(total_net_blks_read, 1),
+                "statement_blks_hit_net": round(total_net_blks_hit, 1),
+                "statement_wal_bytes_net": round(total_net_wal, 1),
+                "counter_deltas_raw": counter_deltas,
+                "counter_deltas_net": counter_deltas_net,
+                "instance_counters_raw": run_instance_raw,
+                "instance_counters_net": run_instance_net,
+                "activity": monitor_stats,
+            },
+            "disk_io": {
+                "host_iostat": host_disk,
+                "containers": {
+                    "postgres": {
+                        "name": postgres_container,
+                        "idle": postgres_container_idle,
+                        "run": postgres_container_run,
+                    },
+                    "redis": {
+                        "name": redis_container,
+                        "idle": redis_container_idle,
+                        "run": redis_container_run,
+                    },
+                    "note": "容器 cgroup io.stat 含整容器累计读写字节（本地 Docker/OrbStack；数据卷为 host bind mount 时可能不完整，配合 PG WAL/Redis AOF 与宿主 iostat 看）",
+                },
+            },
+            "redis": redis_window,
+            "top_statements": [_summary_row(row) for row in rows[:40]],
+            "statements": rows,
+            "runtime_metrics_deltas": metrics_deltas,
+            "unit_metrics_deltas": unit_metrics_deltas,
+            "db_metrics_by_unit": db_by_unit,
+            "cleanup": {"datastore": datastore_name, "root": str(root)},
+        }
+        output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        for unit, text in unit_metrics_before.items():
+            (output_path.parent / f"{output_path.stem}.{unit}.metrics_before.txt").write_text(
+                text, encoding="utf-8"
+            )
+        for unit, text in unit_metrics_after.items():
+            (output_path.parent / f"{output_path.stem}.{unit}.metrics_after.txt").write_text(
+                text, encoding="utf-8"
+            )
+        print(json.dumps({
+            "output": str(output_path),
+            "run_id": str(run_id),
+            "status": str(run_row["status"]),
+            "wall_sec": round(wall_elapsed, 3),
+            "probe_stats": probe.stats(),
+            "xact_commit_net": round(net_commits, 1),
+            "statement_calls_net": round(total_net_calls, 1),
+            "statement_exec_ms_net": round(total_net_exec_ms, 1),
+            "activity": monitor_stats,
+            "events_total": sum(events.values()),
+            "audits": audits,
+            "db_metrics_by_unit": db_by_unit,
+            "disk_io": {
+                "host_iostat_idle": host_disk["idle"],
+                "host_iostat_run": host_disk["run"],
+                "postgres_container_run": postgres_container_run,
+                "redis_container_run": redis_container_run,
+                "wal_run_net": {
+                    key: run_instance_net.get(key)
+                    for key in (
+                        "wal.wal_bytes",
+                        "wal.wal_records",
+                        "wal.wal_write",
+                        "wal.wal_sync",
+                    )
+                },
+                "bgwriter_run_net": {
+                    key: run_instance_net.get(key)
+                    for key in (
+                        "bgwriter.buffers_checkpoint",
+                        "bgwriter.buffers_backend",
+                        "bgwriter.buffers_alloc",
+                        "bgwriter.checkpoints_timed",
+                        "bgwriter.checkpoints_req",
+                    )
+                },
+            },
+            "redis_run": {
+                "commands_net": redis_window["run"]["total_commands_processed_net"],
+                "commands_raw": redis_window["run"]["total_commands_processed_raw"],
+                "cpu_total_ms_net": redis_window["run"]["cpu_total_ms_net"],
+                "aof_bytes_net": redis_window["run"]["aof_current_size_delta_net"],
+                "net_in_bytes_net": redis_window["run"]["net_input_bytes_net"],
+                "net_out_bytes_net": redis_window["run"]["net_output_bytes_net"],
+                "used_memory_end": redis_window["run"]["used_memory_end"],
+            },
+            "top_statements": [_summary_row(row) for row in rows[:15]],
+        }, ensure_ascii=False, indent=2))
+        return result
+    finally:
+        if disk_monitor is not None and disk_monitor.is_alive():
+            disk_monitor.stop()
+        if monitor is not None and monitor.is_alive():
+            monitor.stop()
+            monitor.join(timeout=10.0)
+        if probe is not None:
+            probe.stop()
+        if stack is not None:
+            try:
+                stack.teardown()
+            except BaseException as exc:  # noqa: BLE001
+                print(f"teardown failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        elif datastore_name:
+            from tests.acceptance.datastores import drop_datastore
+
+            drop_datastore(datastore_name)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output",
+        default=str(Path(__file__).with_name("current-baseline.json")),
+        help="JSON result path",
+    )
+    parser.add_argument("--idle-sec", type=float, default=10.0)
+    parser.add_argument("--settle-sec", type=float, default=2.0)
+    parser.add_argument("--timeout-sec", type=float, default=1800.0)
+    args = parser.parse_args()
+    run_profile(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

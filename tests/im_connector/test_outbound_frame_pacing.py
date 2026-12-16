@@ -55,19 +55,16 @@ class _Replies:
     async def delivery_receipt(self, **_: object) -> None:
         return None
 
-    async def start_delivery_attempt(self, **_: object) -> int:
-        return 1
-
-    async def record_delivery_part(self, **_: object) -> bool:
+    async def start_delivery_attempt(self, **_: object) -> bool:
         return True
 
-    async def remember_delivery(self, **_: object) -> bool:
+    async def renew_delivery_intent(self, **_: object) -> bool:
         return True
 
-    async def clear_delivery_attempt(self, **_: object) -> bool:
+    async def finish_delivery_attempt(self, **_: object) -> bool:
         return True
 
-    async def release_delivery(self, **_: object) -> bool:
+    async def abort_delivery_attempt(self, **_: object) -> bool:
         return True
 
     async def is_finished(self, **_: object) -> bool:
@@ -93,16 +90,20 @@ class _Channel:
         return f"{route.bot_id}:{route.external_user_id}"
 
     async def send_status(
-        self, route: DeliveryRouteInput, reply_ref: str, stream_id: str, status: str, body: str
+        self, route: DeliveryRouteInput, reply_ref: str, stream_id: str, status: str, body: str,
+        *, before_send: object = None,
     ) -> None:
         self.statuses.append((status, body))
 
     async def send_reply_stream(
-        self, route: DeliveryRouteInput, reply_ref: str, stream_id: str, text: str, *, finish: bool
+        self, route: DeliveryRouteInput, reply_ref: str, stream_id: str, text: str, *, finish: bool,
+        before_send: object = None,
     ) -> None:
         self.frames.append((text, finish))
 
-    async def send_active(self, route: DeliveryRouteInput, message: object) -> None:
+    async def send_active(
+        self, route: DeliveryRouteInput, message: object, *, before_send: object = None
+    ) -> None:
         self.actives.append(getattr(message, "text", ""))
 
 

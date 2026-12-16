@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1160" viewBox="0 0 1400 1160" role="img" aria-labelledby="title">
+<title id="title">优化后Run执行流程</title>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke"/></marker></defs>
+<style>text{font-family:PingFang SC,Microsoft YaHei,Arial,sans-serif;fill:#20344B}path,polyline{stroke-linejoin:round;stroke-linecap:round}</style>
+<rect width="1400" height="1160" fill="#FFFFFF"/>
+<text x="30" y="40" font-size="22" font-weight="700" text-anchor="start" style="fill:#20344B">优化后 Run 执行流程（相同业务样例：195 模型调用 + 193 工具调用，外部耗时不变）</text>
+<rect x="30" y="62" width="900" height="1010" rx="12" fill="#FBFCFE" stroke="#DCE4EC" stroke-width="1.4"/>
+<text x="46" y="89" font-size="16" font-weight="600" text-anchor="start" style="fill:#4B637C">主执行链路</text>
+<rect x="950" y="62" width="420" height="590" rx="12" fill="#FBFCFE" stroke="#DCE4EC" stroke-width="1.4"/>
+<text x="966" y="89" font-size="16" font-weight="600" text-anchor="start" style="fill:#4B637C">关键耗时点与量化</text>
+<g data-node="s1"><rect x="55" y="105" width="850" height="100" rx="8" fill="#EDF7F0" stroke="#A9D2B4" stroke-width="1.5"/>
+<text x="480.0" y="132" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">Gateway 提交 / Runtime 受理（精简事务）</text>
+<text x="480.0" y="154" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">业务链路不变；Run/Snapshot/Submission/事件同事务</text>
+<text x="480.0" y="173" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">快照按 content_hash 共享完整只读行，去掉重复大 JSONB 写</text>
+<text x="480.0" y="192" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">USER_MESSAGE/RUN_CREATED/RUN_STAGE 合并一次 seq；Redis 唤醒异步不阻塞 202</text>
+</g>
+<circle cx="65" cy="98" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="103" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">1</text>
+<g data-node="s2"><rect x="55" y="223" width="850" height="100" rx="8" fill="#EDF7F0" stroke="#A9D2B4" stroke-width="1.5"/>
+<text x="480.0" y="250" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">历史装配 / 执行器准备 / 初始压缩</text>
+<text x="480.0" y="272" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">补 CONTEXT_SUMMARY/MEMORY_RESUME_OPTIONS 索引；历史查询/分页开销降</text>
+<text x="480.0" y="291" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">快照只取所需列；初始摘要模型 21.7s（外部耗时不变）</text>
+<text x="480.0" y="310" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">压缩审计只在变化时写/并入调用事件；首事件与追尾复用</text>
+</g>
+<circle cx="65" cy="216" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="221" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">2</text>
+<polyline points="480,208 480,223" fill="none" stroke="#447DA5" stroke-width="1.8" marker-end="url(#arrow)"/>
+<g data-node="s3"><rect x="55" y="341" width="850" height="100" rx="8" fill="#EDF7F0" stroke="#A9D2B4" stroke-width="1.5"/>
+<text x="480.0" y="368" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">每回合模型控制 → Redis Lua（原子控制面）</text>
+<text x="480.0" y="390" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">1–2 次 Lua 完成 attempt 幂等 + 选成员/dispatch + 容量预占/结算/续租</text>
+<text x="480.0" y="409" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">~100–200 次 Redis Lua 替代 195×3 PG 事务；PG 容量/dispatch/lease live 表下线</text>
+<text x="480.0" y="428" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">耗时点消除：PG 热行锁/租约续租/3 事务/连接 checkout → 亚毫秒 Redis</text>
+</g>
+<circle cx="65" cy="334" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="339" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">3</text>
+<polyline points="480,326 480,341" fill="none" stroke="#447DA5" stroke-width="1.8" marker-end="url(#arrow)"/>
+<g data-node="s4"><rect x="55" y="459" width="850" height="100" rx="8" fill="#F4F6F9" stroke="#CBD3DE" stroke-width="1.5"/>
+<text x="480.0" y="486" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">外部模型网关调用（外部耗时主体，不变）</text>
+<text x="480.0" y="508" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">实测 801.6s / 40.8% wall；P50 3.23s · P95 8.80s · max 21.73s</text>
+<text x="480.0" y="527" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">195 次（194 主循环 + 1 次摘要 21.7s）；18.66M 输入 tokens 不变</text>
+<text x="480.0" y="546" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">保持为时间基准；本 Run 主要墙钟仍由模型与真实工具决定</text>
+</g>
+<circle cx="65" cy="452" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="457" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">4</text>
+<polyline points="480,444 480,459" fill="none" stroke="#447DA5" stroke-width="1.8" marker-end="url(#arrow)"/>
+<g data-node="s5"><rect x="55" y="577" width="850" height="100" rx="8" fill="#EDF7F0" stroke="#A9D2B4" stroke-width="1.5"/>
+<text x="480.0" y="604" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">回合级事件 + checkpoint 合并持久化</text>
+<text x="480.0" y="626" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">同回合 MODEL_CALL_*/ASSISTANT_TURN/TOOL_CALL_*/压缩事件合并 1 事务</text>
+<text x="480.0" y="645" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">一次 seq 区间 + 仅改未索引 conversation.last_seq（HOT）</text>
+<text x="480.0" y="664" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">≈194 tx / ~1,700 SQL（原事件 1,186 tx/~7,100 + checkpoint 195 tx/~2,000）</text>
+</g>
+<circle cx="65" cy="570" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="575" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">5</text>
+<polyline points="480,562 480,577" fill="none" stroke="#447DA5" stroke-width="1.8" marker-end="url(#arrow)"/>
+<g data-node="s6"><rect x="55" y="695" width="850" height="100" rx="8" fill="#F4F6F9" stroke="#CBD3DE" stroke-width="1.5"/>
+<text x="480.0" y="722" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">工具执行：draft / workspace / skill / egress（外部工作主体）</text>
+<text x="480.0" y="744" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">实测 1,095.5s / 55.7% wall 不变（draft 94 + workspace 78 + skill 2）</text>
+<text x="480.0" y="763" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">draft 互斥改 Redis 租约/fencing，不再跨命令持 PG 事务；workspace 生命周期 5–6→2 tx</text>
+<text x="480.0" y="782" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">egress 240 次 HTTP(66.3s)不变；审计改按命令/批写入；产物按批登记</text>
+</g>
+<circle cx="65" cy="688" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="693" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">6</text>
+<polyline points="480,680 480,695" fill="none" stroke="#447DA5" stroke-width="1.8" marker-end="url(#arrow)"/>
+<g data-node="s7"><rect x="55" y="813" width="850" height="100" rx="8" fill="#EDF7F0" stroke="#A9D2B4" stroke-width="1.5"/>
+<text x="480.0" y="840" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">审计 / egress / 压缩收口（批量写）</text>
+<text x="480.0" y="862" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">model+tool 审计按回合批量 INSERT；egress 按命令/批写入（保留失败 spool）</text>
+<text x="480.0" y="881" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">审计 628 单行事务→~200–450 tx；checkpoint 并入回合事务（0 额外事务）</text>
+<text x="480.0" y="900" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">CONTEXT_COMPACTED 只在变化时写/并入调用事件（去掉 34 条零变化）</text>
+</g>
+<circle cx="65" cy="806" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="811" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">7</text>
+<polyline points="480,798 480,813" fill="none" stroke="#447DA5" stroke-width="1.8" marker-end="url(#arrow)"/>
+<g data-node="s8"><rect x="55" y="931" width="850" height="100" rx="8" fill="#EDF7F0" stroke="#A9D2B4" stroke-width="1.5"/>
+<text x="480.0" y="958" font-size="19" font-weight="600" text-anchor="middle" style="fill:#20344B">终态收尾：最终回答 + finalize + 通知</text>
+<text x="480.0" y="980" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">最终回答分支：无工具调用直接进入终态；finalize 合并冗余语句/计数/feed</text>
+<text x="480.0" y="999" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">enqueue 记忆移至提交后；终态 25+→显著精简；Redis 唤醒/通知</text>
+<text x="480.0" y="1018" font-size="14" font-weight="400" text-anchor="middle" style="fill:#536B81">全 Run 预期 ~800–1,000 PG 事务 / ~3,000–4,000 SQL（↓72–78% tx，↓73–80% SQL）</text>
+</g>
+<circle cx="65" cy="924" r="13" fill="#447DA5" stroke="white" stroke-width="2"/>
+<text x="65" y="929" font-size="14" font-weight="600" text-anchor="middle" style="fill:#FFFFFF">8</text>
+<polyline points="480,916 480,931" fill="none" stroke="#447DA5" stroke-width="1.8" marker-end="url(#arrow)"/>
+<polyline points="905,863 924,863 924,391 905,391" fill="none" stroke="#3D8585" stroke-width="1.8" marker-end="url(#arrow)"/>
+<text x="968" y="118" font-size="14" font-weight="600" text-anchor="start" style="fill:#3E5E78">【实测 / 预期耗时结构】</text>
+<text x="968" y="141" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">模型调用 195 次：801.6s / 40.8%（不变）</text>
+<text x="968" y="162" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  P50 3.23s · P95 8.80s · max 21.73s</text>
+<text x="968" y="183" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">工具调用 193 次：1,095.5s / 55.7%（不变）</text>
+<text x="968" y="204" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">模型+工具仍占 96.4% wall；单 Run 墙钟预计省约 30–70s</text>
+<text x="968" y="225" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  （服务侧固定开销 ↓~70%，主要收益在 PG IO/并发尾部）</text>
+<text x="968" y="253" font-size="14" font-weight="600" text-anchor="start" style="fill:#3E5E78">【优化后 PG / Redis 操作（预期）】</text>
+<text x="968" y="276" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 模型控制 → Redis Lua：PG 0 事务/SQL</text>
+<text x="968" y="297" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  ~100–200 次 Lua 替代 585 事务/容量热行锁</text>
+<text x="968" y="318" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 事件+checkpoint 回合批写：~194 tx / ~1,700 SQL</text>
+<text x="968" y="339" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  一次 seq 区间；仅改未索引 last_seq（HOT）</text>
+<text x="968" y="360" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  compaction 只记录变化（去掉 34 条零变化）</text>
+<text x="968" y="381" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· workspace/draft：~964→~350 tx（5–6→2 tx/次）</text>
+<text x="968" y="402" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  draft 长事务 751s→0（Redis 租约/fencing 替代）</text>
+<text x="968" y="423" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 审计：628→~200–450 tx</text>
+<text x="968" y="444" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  model/tool 回合批写；egress 按命令/批写入</text>
+<text x="968" y="465" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 合计：~800–1,000 事务 / ~3,000–4,000 SQL</text>
+<text x="968" y="486" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">  事务 ↓约 72–78%，SQL ↓约 73–80%</text>
+<text x="968" y="514" font-size="14" font-weight="600" text-anchor="start" style="fill:#3E5E78">【并行背景与共享链路】</text>
+<text x="968" y="537" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 维护循环 leader-only；pump 事件唤醒 + 慢兜底</text>
+<text x="968" y="558" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· SSE 停止判定共享 state_change；取消批量兜底</text>
+<text x="968" y="579" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 缺失 partial index 补齐；去 pool_pre_ping</text>
+<text x="968" y="600" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 并发收益：无热行 convoy/长事务，吞吐↑ P95/P99↓</text>
+<rect x="950" y="662" width="420" height="410" rx="12" fill="#FBFCFE" stroke="#DCE4EC" stroke-width="1.4"/>
+<text x="966" y="689" font-size="16" font-weight="600" text-anchor="start" style="fill:#4B637C">优化前后差距（同一真实样例）</text>
+<text x="968" y="718" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· PG 事务：~3,500→800–1,000（↓72–78%）</text>
+<text x="968" y="743" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· PG SQL：~15,000→3,000–4,000（↓73–80%）</text>
+<text x="968" y="768" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 模型控制 PG 事务：~585→0（Redis Lua）</text>
+<text x="968" y="793" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 事件持久化：1,186 批→~194 批</text>
+<text x="968" y="818" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· checkpoint：~195 事务→并入回合事务</text>
+<text x="968" y="843" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· workspace/draft：~964→~350 事务</text>
+<text x="968" y="868" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· draft 长事务：累计 751s→0</text>
+<text x="968" y="893" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 审计：628 单行事务→~200–450 事务</text>
+<text x="968" y="918" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· Redis 新增：~100–200 Lua；控制面热行归零</text>
+<text x="968" y="943" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 模型+工具：1,897.1s（96.4% wall）不变</text>
+<text x="968" y="968" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 单 Run 墙钟：约省 30–70s（2–4%）</text>
+<text x="968" y="993" font-size="13" font-weight="400" text-anchor="start" style="fill:#536B81">· 并发：无热行 convoy/长事务；吞吐↑ P95/P99↓</text>
+<rect x="30" y="1088" width="940" height="52" rx="7" fill="#F4F7FA"/>
+<text x="47" y="1109" font-size="14" font-weight="500" text-anchor="start" style="fill:#3E5E78">读图：业务节点与当前一致；变化集中在 3（Redis Lua 控制面）、5/7（回合批写/审计）、6（draft 去长事务、workspace 2 事务）。</text>
+<text x="47" y="1129" font-size="14" font-weight="400" text-anchor="start" style="fill:#5A7085">对比：模型/工具仍占 96.4% wall；PG 事务 ~3,500→800–1,000、SQL ~15,000→3,000–4,000；单 Run 省约 30–70s，并发更优。</text>
+</svg>

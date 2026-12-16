@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from enum import StrEnum
 
 import httpx
@@ -88,7 +88,14 @@ class HttpProbeChannelAdapter:
     async def send(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
         await self.send_active(route, message)
 
-    async def send_active(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
+    async def send_active(
+        self,
+        route: DeliveryRouteInput,
+        message: DeliveryMessage,
+        *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        await self._guard(before_send)
         await self._post(
             {
                 "bot_id": route.bot_id,
@@ -100,10 +107,18 @@ class HttpProbeChannelAdapter:
         )
 
     async def send_reply_text(
-        self, route: DeliveryRouteInput, reply_ref: str, text: str
+        self,
+        route: DeliveryRouteInput,
+        reply_ref: str,
+        text: str,
+        *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        await self._post(self._route_payload(route) | {"kind": "reply_text", "reply_ref": reply_ref,
-                                                        "text": text})
+        await self._guard(before_send)
+        await self._post(
+            self._route_payload(route) | {"kind": "reply_text", "reply_ref": reply_ref,
+                                          "text": text}
+        )
 
     async def send_reply_stream(
         self,
@@ -113,7 +128,9 @@ class HttpProbeChannelAdapter:
         text: str,
         *,
         finish: bool,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        await self._guard(before_send)
         await self._post(
             self._route_payload(route)
             | {
@@ -132,8 +149,12 @@ class HttpProbeChannelAdapter:
         stream_id: str,
         status: str,
         body: str,
+        *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        await self.send_reply_stream(route, reply_ref, stream_id, status, finish=False)
+        await self.send_reply_stream(
+            route, reply_ref, stream_id, status, finish=False, before_send=before_send
+        )
 
     async def deliver_artifact_with_target(
         self,
@@ -144,8 +165,10 @@ class HttpProbeChannelAdapter:
         run_id: str | None,
         reply_ref: str | None,
         file_only: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[str, str | None]:
         """探针接受产物元数据（真实 HTTP 往返），不声明降级链接。"""
+        await self._guard(before_send)
         await self._post(
             self._route_payload(route)
             | {
@@ -158,6 +181,13 @@ class HttpProbeChannelAdapter:
             }
         )
         return "DELIVERED", None
+
+    @staticmethod
+    async def _guard(
+        before_send: Callable[[], Awaitable[None]] | None,
+    ) -> None:
+        if before_send is not None:
+            await before_send()
 
     async def stream(self, route: DeliveryRouteInput, chunks: AsyncIterator[str]) -> None:
         await self.send_reply_stream(

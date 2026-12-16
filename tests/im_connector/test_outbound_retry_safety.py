@@ -51,6 +51,18 @@ class _Replies:
     async def delivery_receipt(self, **_: object) -> None:
         return None
 
+    async def start_delivery_attempt(self, **_: object) -> bool:
+        return True
+
+    async def renew_delivery_intent(self, **_: object) -> bool:
+        return True
+
+    async def finish_delivery_attempt(self, **_: object) -> bool:
+        return True
+
+    async def abort_delivery_attempt(self, **_: object) -> bool:
+        return True
+
     async def is_finished(self, **_: object) -> bool:
         return False
 
@@ -77,11 +89,18 @@ class _Channel:
         return f"{route.bot_id}:{route.external_user_id}"
 
     async def send_reply_text(
-        self, route: DeliveryRouteInput, reply_ref: str, text: str
+        self, route: DeliveryRouteInput, reply_ref: str, text: str,
+        *, before_send: object = None,
     ) -> None:
+        if callable(before_send):
+            await before_send()
         self.reply_texts.append(text)
 
-    async def send_active(self, route: DeliveryRouteInput, message: object) -> None:
+    async def send_active(
+        self, route: DeliveryRouteInput, message: object, *, before_send: object = None
+    ) -> None:
+        if callable(before_send):
+            await before_send()
         self.actives.append(getattr(message, "text", ""))
 
     async def send_reply_stream(
@@ -92,6 +111,7 @@ class _Channel:
         text: str,
         *,
         finish: bool,
+        before_send: object = None,
     ) -> None:
         error, self.stream_error = self.stream_error, None
         if error is not None:
@@ -107,6 +127,7 @@ class _Channel:
         run_id: str | None,
         reply_ref: str | None,
         file_only: bool = False,
+        before_send: object = None,
     ) -> tuple[str, str | None]:
         self.artifacts.append(artifact.storage_key)
         error = self.artifact_errors.get(artifact.storage_key)

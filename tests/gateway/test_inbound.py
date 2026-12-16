@@ -14,8 +14,14 @@ from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_
 from muad_api import AppError
 from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
-from muad_contracts import ChannelResolveRequest, ChannelResolveResponse, DeliveryMessage, DeliveryRouteInput
-from muad_contracts.im import DeliveryKind, InboundEvent
+from muad_contracts import (
+    ChannelResolveRequest,
+    ChannelResolveResponse,
+    DeliveryMessage,
+    DeliveryRouteInput,
+    delivery_target_key,
+)
+from muad_contracts.im import DeliveryKind, InboundEvent, message_stream_id
 from muad_im_gateway.application.inbound import (
     DEDUPE_TTL_SEC,
     DELTA_FLUSH_INTERVAL_SEC,
@@ -1164,3 +1170,101 @@ async def test_english_busy_and_settings_failure_feedback(catalog: MessageCatalo
     settings.unavailable = True
     await pipeline.handle(adapter, make_envelope())
     assert _sent_texts(adapter)[-1] == catalog.message(str(ErrorCode.COMMON_INTERNAL_ERROR), "en-US")
+
+
+def _reply_route(bot_id: str, user_id: str) -> DeliveryRouteInput:
+    return DeliveryRouteInput(
+        channel="WECOM", bot_id=bot_id, external_user_id=user_id,
+        external_conversation_id="chat-1",
+    )
+
+
+async def test_reply_once_delivery_identity_is_isolated_per_bot_and_target() -> None:
+    sink = _RecordingOutboundSink()
+    route_a = _reply_route("bot-a", "user-a")
+    route_b = _reply_route("bot-b", "user-b")
+    session_a = OutboundReplySession(sink, route_a, message_id="same-message-id")
+    session_b = OutboundReplySession(sink, route_b, message_id="same-message-id")
+    await session_a.reply_once("hello")
+    await session_b.reply_once("hello")
+    assert len(sink.commands) == 2
+    first, second = sink.commands
+    assert first["delivery_key"] != second["delivery_key"]
+    assert first["target_key"] == delivery_target_key(route_a)
+    assert second["target_key"] == delivery_target_key(route_b)
+    assert first["target_key"] != second["target_key"]
+    assert message_stream_id("bot-a", "same-message-id") in first["delivery_key"]
+    assert message_stream_id("bot-b", "same-message-id") in second["delivery_key"]
+
+
+async def test_reply_once_retry_reuses_key_and_confirmed_same_text_gets_new_key() -> None:
+    route = _reply_route("bot-a", "user-a")
+
+    class _SequenceSink(_RecordingOutboundSink):
+        def __init__(self, outcomes: list[dict[str, str] | None]) -> None:
+            super().__init__()
+            self._outcomes = list(outcomes)
+
+        async def await_result(self, command_id: Any, *, timeout_sec: float) -> Any:
+            return self._outcomes.pop(0)
+
+    sink = _SequenceSink([None, {"status": "DELIVERED"}, {"status": "DELIVERED"}])
+    session = OutboundReplySession(sink, route, message_id="m-retry")
+    with pytest.raises(ChannelAdapterUnavailable):
+        await session.reply_once("test")
+    await session.reply_once("test")
+    await session.reply_once("test")
+    assert len(sink.commands) == 3
+    keys = [command["delivery_key"] for command in sink.commands]
+    assert keys[0] == keys[1], "确认丢失后的同一回复重试必须沿用原交付身份"
+    assert keys[2] != keys[1], "已确认后的第二次相同正文是独立回复"
+    assert all(command["target_key"] == delivery_target_key(route) for command in sink.commands)
+
+
+async def test_reply_once_rebuilt_session_reuses_same_business_identity() -> None:
+    route = _reply_route("bot-a", "user-a")
+
+    class _FailThenSucceedSink(_RecordingOutboundSink):
+        def __init__(self, outcome: dict[str, str] | None) -> None:
+            super().__init__()
+            self._outcome = outcome
+
+        async def await_result(self, command_id: Any, *, timeout_sec: float) -> Any:
+            return self._outcome
+
+    first_sink = _FailThenSucceedSink(None)
+    first = OutboundReplySession(first_sink, route, message_id="m-rebuild")
+    with pytest.raises(ChannelAdapterUnavailable):
+        await first.reply_once("test")
+    second_sink = _FailThenSucceedSink({"status": "DELIVERED"})
+    second = OutboundReplySession(second_sink, route, message_id="m-rebuild")
+    await second.reply_once("test")
+    assert first_sink.commands[0]["delivery_key"] == second_sink.commands[0]["delivery_key"]
+
+
+async def test_reply_once_cancelled_wait_reuses_delivery_key() -> None:
+    route = _reply_route("bot-a", "user-a")
+
+    class _CancelledWaitSink(_RecordingOutboundSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+            self.block_first = True
+
+        async def await_result(self, command_id: Any, *, timeout_sec: float) -> Any:
+            if self.block_first:
+                self.block_first = False
+                self.started.set()
+                await asyncio.Event().wait()
+            return {"status": "DELIVERED"}
+
+    sink = _CancelledWaitSink()
+    session = OutboundReplySession(sink, route, message_id="m-cancel")
+    task = asyncio.create_task(session.reply_once("test"))
+    await sink.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await session.reply_once("test")
+    assert len(sink.commands) == 2
+    assert sink.commands[0]["delivery_key"] == sink.commands[1]["delivery_key"]

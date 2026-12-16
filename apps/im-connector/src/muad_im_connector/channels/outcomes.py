@@ -13,5 +13,9 @@ class SendRejected(ChannelAdapterUnavailable):
         super().__init__(f"channel rejected delivery ({code})")
 
 
+class SendFenced(ChannelAdapterUnavailable):
+    """Bot lease lost before the channel send; nothing user-visible was sent."""
+
+
 class SendOutcomeUnknown(ChannelAdapterUnavailable):
     """The channel may have accepted the message before the failure."""

@@ -37,6 +37,12 @@
 
 {实现目标}
 
+- **Invariants / Failure cases**: {必须保持的不变量与失败分支；引用设计章节或场景}
+- **Verification**: {设计条目 / 不变量 / 失败分支 → 自动测试或场景}
+- **Non-goals / Compatibility**: {明确不做与兼容/迁移约束}
+
+<!-- hook 模式可不读取 design/scenarios，以上字段可留空或省略。 -->
+
 ### Checklist
 
 - [ ] {可验证的步骤}

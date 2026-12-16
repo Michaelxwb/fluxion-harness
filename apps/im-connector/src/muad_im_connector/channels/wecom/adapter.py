@@ -6,7 +6,7 @@ import hashlib
 import re
 import ssl
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -904,7 +904,13 @@ class WeComAdapter:
             )
             raise _reply_send_error(exc) from exc
 
-    async def send_active(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
+    async def send_active(
+        self,
+        route: DeliveryRouteInput,
+        message: DeliveryMessage,
+        *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """主动投递：**不借任何入站回调**，直接发到会话（`aibot_send_msg`）。
 
         用于 Run 终态文本的兜底：会话回调已过期/被顶掉时，回复体（`aibot_respond_msg`）
@@ -913,6 +919,8 @@ class WeComAdapter:
         """
         self._ensure_started()
         client = self._require_client(route.bot_id)
+        if before_send is not None:
+            await before_send()
         try:
             await client.send_text(_chat_id(route), message.text)
         except asyncio.CancelledError:
@@ -950,11 +958,18 @@ class WeComAdapter:
         return connection is not None and connection.state is ConnectionState.CONNECTED
 
     async def send_reply_text(
-        self, route: DeliveryRouteInput, reply_ref: str, text: str
+        self,
+        route: DeliveryRouteInput,
+        reply_ref: str,
+        text: str,
+        *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """显式 reply_ref 的会话内文本（Connector 命令路径）。"""
         self._ensure_started()
         client = self._require_client(route.bot_id)
+        if before_send is not None:
+            await before_send()
         try:
             await client.reply_text(reply_ref, text)
         except asyncio.CancelledError:
@@ -976,10 +991,13 @@ class WeComAdapter:
         text: str,
         *,
         finish: bool,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """显式 reply_ref 的会话内流式回复（stream/finish 由调用方决定）。"""
         self._ensure_started()
         client = self._require_client(route.bot_id)
+        if before_send is not None:
+            await before_send()
         try:
             await client.send_stream(reply_ref, stream_id, text, finish=finish)
         except asyncio.CancelledError:
@@ -999,6 +1017,8 @@ class WeComAdapter:
         stream_id: str,
         status: str,
         body: str,
+        *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """状态帧（`<think>` 段）：**与正文同一条流**，但不进入正文累积。
 
@@ -1008,7 +1028,9 @@ class WeComAdapter:
         （正文/终态）都会整体覆盖它，不会污染最终回答。
         """
         content = status + (f"\n\n{body}" if body else "")
-        await self.send_reply_stream(route, reply_ref, stream_id, content, finish=False)
+        await self.send_reply_stream(
+            route, reply_ref, stream_id, content, finish=False, before_send=before_send
+        )
 
     async def deliver_artifact_with_target(
         self,
@@ -1019,6 +1041,7 @@ class WeComAdapter:
         run_id: str | None,
         reply_ref: str | None,
         file_only: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[str, str | None]:
         """显式目标交付产物：`reply_ref=None` 表示主动发送（不猜最新回调）。
 
@@ -1031,6 +1054,7 @@ class WeComAdapter:
             run_id=run_id,
             reply_ref=reply_ref,
             file_only=file_only,
+            before_send=before_send,
         )
         return outcome.outcome, outcome.fallback_url
 
@@ -1043,6 +1067,7 @@ class WeComAdapter:
         run_id: str | None,
         reply_ref: str | None,
         file_only: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> ArtifactDeliveryOutcome:
         self._ensure_started()
         store = self._artifact_store
@@ -1073,6 +1098,8 @@ class WeComAdapter:
             # 产品产物上限不高于渠道上传上限，正常用户流不会走到链接降级；保留为渠道硬上限契约。
             if file_only:
                 notice = "单个附件过大，请重新分包。"
+                if before_send is not None:
+                    await before_send()
                 if reply_ref is not None:
                     await client.reply_text(reply_ref, notice)
                 else:
@@ -1081,8 +1108,11 @@ class WeComAdapter:
                 raise ArtifactDeliveryError(ATTACHMENT_TOO_LARGE) from None
             logger.info("wecom_artifact_over_cap_degrading bot_id=%s", route.bot_id)
             return await self._degrade_to_fetch_link_to_target(
-                route, artifact, tenant_id=tenant_id, run_id=run_id, reply_ref=reply_ref
+                route, artifact, tenant_id=tenant_id, run_id=run_id, reply_ref=reply_ref,
+                before_send=before_send,
             )
+        if before_send is not None:
+            await before_send()
         try:
             if reply_ref is not None:
                 await client.reply_media(reply_ref, media_type=media_type, media_id=media_id)
@@ -1107,6 +1137,7 @@ class WeComAdapter:
         tenant_id: str,
         run_id: str | None,
         reply_ref: str | None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> ArtifactDeliveryOutcome:
         artifact_id = artifact.artifact_id
         if self._fetch_links is None or artifact_id is None:
@@ -1117,6 +1148,8 @@ class WeComAdapter:
             logger.warning("wecom_fetch_link_unavailable bot_id=%s", route.bot_id)
             raise ArtifactDeliveryError(ARTIFACT_DELIVERY_FAILED)
         client = self._require_client(route.bot_id)
+        if before_send is not None:
+            await before_send()
         try:
             if reply_ref is not None:
                 await client.reply_text(reply_ref, url)

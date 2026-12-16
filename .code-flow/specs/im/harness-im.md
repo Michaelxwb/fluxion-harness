@@ -37,7 +37,7 @@
 
 - [RULE-014] 外部 JWT 平台的通道名必须匹配 ^[A-Za-z0-9]+web$（不区分大小写地以 web 结尾、其余为字母数字），该约束在平台配置解析期显式校验：Console 抛 PlatformConfigError 硬失败，Gateway 跳过该平台并记 ERROR，判定口径唯一来自 muad_contracts.is_valid_external_channel_name。通道名决定路由前缀 /api/v1/<channel 小写>，反代用一条正则覆盖所有外部平台前缀且不误吞 Console 的 /api/v1/* 业务前缀与 webchat；契约层 ChannelName 不约束字符集，故须在解析期校验，不合规名会导致运行期静默 404。环境/部署标识（如 UAT/PRD）放 display_name，不得进入 channel。✅ MSSWWEB、MSSPWEB；❌ MSSPWEBUAT、mssp-web、custom-channel。
 
-- [RULE-015] 业务执行、产物生成和渠道交付必须是可独立对账的事实。交付可重试时沿用稳定交付身份，不得重跑业务；发送结果未知时不得自动重发。DEGRADED 只有在实际交付替代形式时成立，未交付不得渲染为已送达。
+- [RULE-015] 业务执行、产物生成和渠道交付必须是可独立对账的事实。交付可重试时沿用稳定交付身份，不得重跑业务；发送结果未知时不得自动重发。DEGRADED 只有在实际交付替代形式时成立，未交付不得渲染为已送达。持久外发须在发送前按逻辑身份原子占位。去重证据丢失、命令重放或租约过期均不得单独作为未发证明。过期尝试须有界结算，迟到确认仅能核实同一目标同一尝试且无更新事实的未知结果。部分成功保留分项证据，禁止整条重发。
 
 - [RULE-016] 有持久出站能力的入口，待确认正文只由 Runtime 投递泵按稳定交付键发送并负责最终收尾；SSE/StreamRenderer 只停段、flush 已输出正文并 abort，不得写、补发问题正文或抢先 finish。普通文本只进入聊天 Run，不恢复隐式后台回答分流。固定提示仍按 RULE-012 本地化。
 
@@ -174,3 +174,5 @@
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-005","op":"remove","rule":"RULE-013","payload_sha256":"43a2eef0881c92eacaa8cff84ee83048e15da98ed6acf2648c9a9437a395f174","at":"2026-12-09T16:00:36.492Z"}
 
 - {"source":"2026-12-06/wecom-processing-indicator/wecom-processing-indicator.md#TASK-003#DELTA-001","op":"add","rule":"RULE-023","payload_sha256":"3e34505e5f5f8c35d0fea0dd1b8f2fa6f32cc301988e0ed4fb0b125e2d87766a","at":"2026-12-10T02:25:24.856Z"}
+
+- {"source":"2026-12-13/unified-message-delivery-completion/unified-message-delivery-completion.md#TASK-005#DELTA-001","op":"update","rule":"RULE-015","payload_sha256":"5b1ef986f1df97bb3287c342cca8415c75f462e6b0e2755977477d33ec92cc16","at":"2026-12-16T03:43:09.524Z"}
