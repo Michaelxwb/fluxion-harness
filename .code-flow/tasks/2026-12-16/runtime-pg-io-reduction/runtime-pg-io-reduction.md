@@ -10,7 +10,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ## TASK-001: 性能基线、探针与强制门禁采集
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: runtime-pg-io-reduction.backend.design.md#2.5.3 非功能指标, #3.7 质量实现方案; runtime-pg-io-reduction.prd.md#5 非功能需求
 - **Scenarios**: S-01, S-02, S-03, S-04, S-07, S-08, B-02, B-03, B-04, B-05, B-06
@@ -48,11 +48,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 在改动任何生产代码前核验已有基线并仅补采缺失项（单 Run 195/193、50×50、长 Draft、Egress+产物、空闲多副本、400/600/800、Redis 故障/PG 断连环境注记），原始改造前样本不可被覆盖；旧 Redis 7.4 仅作历史参考并在 6.2.20 复测。
-- [ ] 扩展 run_profile_baseline.py 采集/序列化：逻辑与物理 IO、PG/Redis/Runtime 指标、每阶段 SQL/事务、evidence 写入与清理 WAL/索引/HOT、Redis 每调用往返/完整脚本分位/每 master 与同租户最热 master/稳态内存；字段缺失或噪声项可视化标注。
-- [ ] 实现门禁比较器：单位成功请求 PG 总 IO 下降、主要场景吞吐/成功率/关键延迟无重复退化、不许少审计/事件/功能/并发/提前失败掩盖、Redis 故障与正常性能分开评价；缺失必填样本/指标或基线不一致报告失败而非静默通过。
-- [ ] 保留并校验 probe_runtime_pg.py / probe_runtime_redis_control.py 的只读、无凭据输出与 Redis 6.2.20 兼容；不连接生产库/生产外部平台。
-- [ ] 补充 pytest 回归覆盖基线指标 schema/比较器拒绝退化与缺样/正常合成样本通过与探针解析（仅采集器/比较器测试，不替代 TASK-018 真实 A/B）；不把本地数字当生产容量结论；TASK-002 依赖本任务以约束所有生产改造。
+- [x] 在改动任何生产代码前核验已有基线并仅补采缺失项（单 Run 195/193、50×50、长 Draft、Egress+产物、空闲多副本、400/600/800、Redis 故障/PG 断连环境注记），原始改造前样本不可被覆盖；旧 Redis 7.4 仅作历史参考并在 6.2.20 复测。
+- [x] 扩展 run_profile_baseline.py 采集/序列化：逻辑与物理 IO、PG/Redis/Runtime 指标、每阶段 SQL/事务、evidence 写入与清理 WAL/索引/HOT、Redis 每调用往返/完整脚本分位/每 master 与同租户最热 master/稳态内存；字段缺失或噪声项可视化标注。
+- [x] 实现门禁比较器：单位成功请求 PG 总 IO 下降、主要场景吞吐/成功率/关键延迟无重复退化、不许少审计/事件/功能/并发/提前失败掩盖、Redis 故障与正常性能分开评价；缺失必填样本/指标或基线不一致报告失败而非静默通过。
+- [x] 保留并校验 probe_runtime_pg.py / probe_runtime_redis_control.py 的只读、无凭据输出与 Redis 6.2.20 兼容；不连接生产库/生产外部平台。
+- [x] 补充 pytest 回归覆盖基线指标 schema/比较器拒绝退化与缺样/正常合成样本通过与探针解析（仅采集器/比较器测试，不替代 TASK-018 真实 A/B）；不把本地数字当生产容量结论；TASK-002 依赖本任务以约束所有生产改造。
 
 ### Spec Delta
 
@@ -73,11 +73,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T09:25:47.978Z] started tests=0940ec7a96b0
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T09:30:23.012Z PASS commands=1/1 executed=1 deduped=0 elapsed=12275ms tests=0940ec7a96b0 head=8844bd411c99 dirty=1
+  - baseline-1 PASS exit=0
 ## TASK-002: 模型控制 contracts、显式 KEYS 与路由/禁密契约
 
 - **Status**: draft

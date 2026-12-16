@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import subprocess
@@ -23,6 +24,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,11 +60,22 @@ from tests.acceptance.capacity.stack import (  # noqa: E402
     CapacityStack,
     run_async,
 )
-from tests.capacity.metrics import parse_prometheus_text  # noqa: E402
+from tests.capacity.metrics import parse_prometheus_text, summarize_latencies  # noqa: E402
 
 TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "BUDGET_EXCEEDED", "NO_PROGRESS", "TOOL_FAILURE"})
 MONITOR_MARKER = "/* baseline_monitor */"
 MISSING_MARKER = "/* baseline_missing */"
+BASELINE_SCHEMA_VERSION = 2
+EVIDENCE_TABLE = "runtime.model_call_evidence"
+SCENARIO_MODES = frozenset({"normal", "fault"})
+DEFAULT_GATE_POLICY: dict[str, Any] = {
+    "min_repeats": 2,
+    "min_io_reduction_fraction": 0.05,
+    "latency_tolerance_fraction": 0.0,
+    "throughput_tolerance_fraction": 0.0,
+    "near_zero_floor": 0.0,
+    "expected_mode": "normal",
+}
 
 
 def _dsn(url: str) -> str:
@@ -334,10 +347,14 @@ async def _pg_snapshot(admin_dsn: str, db_name: str) -> dict[str, Any]:
             "checkpoint_sync_time, buffers_checkpoint, buffers_clean, maxwritten_clean, "
             "buffers_backend, buffers_backend_fsync, buffers_alloc FROM pg_stat_bgwriter"
         )
+        server_version = str(await connection.fetchval("SELECT current_setting('server_version')"))
+        block_size = int(await connection.fetchval("SELECT current_setting('block_size')::bigint"))
     finally:
         await connection.close()
     return {
         "at": time.monotonic(),
+        "server_version": server_version,
+        "block_size": block_size,
         "statements": {
             str(row["queryid"]): {
                 "query": str(row["query"]),
@@ -1052,8 +1069,651 @@ def _summary_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+
+# --------------------------------------------------------------------------------------
+# 基线 schema、采集补充与性能门禁比较器
+# --------------------------------------------------------------------------------------
+
+_REQUIRED_DOCUMENT_KEYS = (
+    "schema_version", "scenario", "scenario_mode", "captured_at", "environment",
+    "profile", "run", "idle_window", "run_window", "stage_breakdown", "io_summary",
+    "evidence_metrics", "disk_io", "redis", "runtime_metrics_deltas",
+    "unit_metrics_deltas", "db_metrics_by_unit", "cleanup",
+)
+_REQUIRED_RUN_KEYS = ("status", "wall_sec", "events_total", "events_by_type", "audits", "probe_stats")
+_REQUIRED_PROFILE_KEYS = ("tool_calls_planned", "model_calls_planned", "tool_mix")
+_REQUIRED_ENVIRONMENT_KEYS = ("pg_version", "pg_block_size", "redis_version", "redis_role")
+_REQUIRED_RUN_WINDOW_KEYS = (
+    "xact_commit_net", "xact_rollback_net", "statement_calls_net",
+    "statement_wal_bytes_net", "counter_deltas_net", "instance_counters_net",
+)
+_REQUIRED_REDIS_RUN_KEYS = (
+    "total_commands_processed_net", "commands_net", "cpu_total_ms_net", "used_memory_end",
+)
+_REQUIRED_IO_COMPONENTS = (
+    "sql_calls", "transactions", "buffer_io_bytes", "wal_bytes", "temp_bytes",
+)
+_REQUIRED_EVIDENCE_KEYS = (
+    "total_bytes", "heap_bytes", "indexes", "rows_by_state", "hot",
+    "statement_calls", "statement_wal_bytes", "statement_exec_ms",
+)
+_REQUIRED_REDIS_CONTROL_KEYS = ("per_master", "combined", "hottest_master", "steady_memory")
+
+_STAGE_METRIC = re.compile(r'^db_(statements|transactions)_total\{.*stage="([^"]+)".*\}$')
+
+
+def stage_breakdown(metrics_deltas: Mapping[str, float]) -> dict[str, dict[str, float]]:
+    stages: dict[str, dict[str, float]] = {}
+    for key, value in metrics_deltas.items():
+        match = _STAGE_METRIC.match(key)
+        if match is None:
+            continue
+        kind = "statements" if match.group(1) == "statements" else "transactions"
+        bucket = stages.setdefault(match.group(2), {"statements": 0.0, "transactions": 0.0})
+        bucket[kind] += float(value)
+    return {
+        stage: {name: round(amount, 1) for name, amount in values.items()}
+        for stage, values in sorted(stages.items())
+    }
+
+
+def logical_io_summary(run_window: Mapping[str, Any], *, block_size: int) -> dict[str, Any]:
+    counters = run_window.get("counter_deltas_net", {})
+    instance = run_window.get("instance_counters_net", {})
+    blks_hit = max(0.0, float(counters.get("blks_hit", 0.0)))
+    blks_read = max(0.0, float(counters.get("blks_read", 0.0)))
+    temp_bytes = max(0.0, float(counters.get("temp_bytes", 0.0)))
+    wal_bytes = max(
+        0.0,
+        float(instance.get("wal.wal_bytes", run_window.get("statement_wal_bytes_net", 0.0))),
+    )
+    buffer_bytes = (blks_hit + blks_read) * int(block_size)
+    sql_calls = float(run_window.get("statement_calls_net", 0.0))
+    transactions = float(run_window.get("xact_commit_net", 0.0)) + float(
+        run_window.get("xact_rollback_net", 0.0)
+    )
+    return {
+        "logical_io_bytes": round(buffer_bytes + temp_bytes + wal_bytes, 1),
+        "components": {
+            "sql_calls": round(sql_calls, 1),
+            "transactions": round(transactions, 1),
+            "buffer_io_bytes": round(buffer_bytes, 1),
+            "wal_bytes": round(wal_bytes, 1),
+            "temp_bytes": round(temp_bytes, 1),
+        },
+    }
+
+
+def physical_io_summary(
+    host_iostat: Mapping[str, Any],
+    postgres_container: Mapping[str, Any],
+    redis_container: Mapping[str, Any],
+) -> dict[str, Any]:
+    entries = {
+        "host_iostat": dict(host_iostat),
+        "postgres_container": dict(postgres_container),
+        "redis_container": dict(redis_container),
+    }
+    missing = {
+        name: str(entry.get("error"))
+        for name, entry in entries.items()
+        if entry.get("error")
+    }
+    if not missing:
+        status = "available"
+    elif len(missing) == len(entries):
+        status = "unavailable"
+    else:
+        status = "partial"
+    return {"status": status, "entries": entries, "missing_reasons": missing}
+
+
+def _latency_payload(summary: Any) -> dict[str, float]:
+    return {
+        "count": summary.count,
+        "p50_us": round(summary.p50, 3),
+        "p95_us": round(summary.p95, 3),
+        "p99_us": round(summary.p99, 3),
+        "max_us": round(summary.maximum, 3),
+    }
+
+
+def _per_master_latency(
+    latency_us_by_master: Mapping[str, Sequence[float]],
+) -> tuple[dict[str, dict[str, float]], list[float]]:
+    per_master: dict[str, dict[str, float]] = {}
+    all_samples: list[float] = []
+    for master, raw_samples in sorted(latency_us_by_master.items()):
+        samples = [float(value) for value in raw_samples]
+        if not samples or any(not math.isfinite(value) or value < 0 for value in samples):
+            raise ValueError(f"Redis master {master} 的延迟样本必须是非空有限非负数")
+        per_master[master] = _latency_payload(summarize_latencies(samples))
+        all_samples.extend(samples)
+    return per_master, all_samples
+
+
+def redis_control_metrics(
+    snapshot: Mapping[str, Any],
+    *,
+    latency_us_by_master: Mapping[str, Sequence[float]] | None = None,
+    tenant_hot_master: str | None = None,
+) -> dict[str, Any]:
+    fields = snapshot.get("fields", {})
+    memory = {
+        key: fields[key]
+        for key in ("used_memory", "used_memory_peak", "used_memory_rss", "maxmemory")
+        if key in fields
+    }
+    if not latency_us_by_master:
+        return {
+            "status": "not_collected",
+            "reason": "未提供按 master 的完整脚本延迟样本（需 probe/TASK-018 采集）",
+            "steady_memory": memory,
+            "tenant_hot_master": tenant_hot_master,
+        }
+    per_master, all_samples = _per_master_latency(latency_us_by_master)
+    if tenant_hot_master is not None and tenant_hot_master not in per_master:
+        raise ValueError(f"tenant_hot_master 不在按 master 样本中：{tenant_hot_master}")
+    hottest = tenant_hot_master or max(
+        per_master,
+        key=lambda master: (per_master[master]["p99_us"], per_master[master]["count"]),
+    )
+    return {
+        "status": "available",
+        "per_master": per_master,
+        "combined": _latency_payload(summarize_latencies(all_samples)),
+        "hottest_master": hottest,
+        "tenant_hot_master": tenant_hot_master,
+        "steady_memory": memory,
+    }
+
+
+def load_redis_control_input(path: str | None) -> dict[str, Any]:
+    if not path:
+        return {}
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("redis-control-metrics 必须是 JSON object")
+    return data
+
+
+async def _fetch_evidence_metrics(
+    admin_dsn: str, statements: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    connection = await _connect(admin_dsn)
+    try:
+        exists = await connection.fetchval("SELECT to_regclass($1)::text", EVIDENCE_TABLE)
+        if exists is None:
+            return {
+                "status": "not_applicable",
+                "reason": "pre-change schema has no runtime.model_call_evidence",
+            }
+        sizes = await connection.fetchrow(
+            "SELECT pg_total_relation_size('runtime.model_call_evidence'::regclass) AS total_bytes, "
+            "pg_relation_size('runtime.model_call_evidence'::regclass) AS heap_bytes"
+        )
+        index_rows = await connection.fetch(
+            "SELECT indexname, pg_relation_size(format('%I.%I', schemaname, indexname))::bigint AS bytes "
+            "FROM pg_indexes WHERE schemaname = 'runtime' AND tablename = 'model_call_evidence' "
+            "ORDER BY indexname"
+        )
+        state_rows = await connection.fetch(
+            "SELECT state::text AS state, count(*)::bigint AS rows "
+            "FROM runtime.model_call_evidence GROUP BY state ORDER BY state"
+        )
+        hot = await connection.fetchrow(
+            "SELECT n_tup_ins, n_tup_upd, n_tup_del, n_tup_hot_upd, seq_scan, idx_scan "
+            "FROM pg_stat_user_tables WHERE schemaname = 'runtime' AND relname = 'model_call_evidence'"
+        )
+    finally:
+        await connection.close()
+    evidence_rows = [
+        row for row in statements if "model_call_evidence" in str(row.get("query", ""))
+    ]
+    return {
+        "status": "available",
+        "total_bytes": int(sizes["total_bytes"] or 0),
+        "heap_bytes": int(sizes["heap_bytes"] or 0),
+        "indexes": {str(row["indexname"]): int(row["bytes"] or 0) for row in index_rows},
+        "rows_by_state": {str(row["state"]): int(row["rows"]) for row in state_rows},
+        "hot": {str(key): int(hot[key] or 0) for key in hot.keys()} if hot else {},
+        "statement_calls": round(sum(float(row.get("net_calls", 0.0)) for row in evidence_rows), 1),
+        "statement_wal_bytes": round(
+            sum(float(row.get("net_wal_bytes", 0.0)) for row in evidence_rows), 1
+        ),
+        "statement_exec_ms": round(
+            sum(float(row.get("net_exec_ms", 0.0)) for row in evidence_rows), 1
+        ),
+    }
+
+
+def evidence_metrics(
+    admin_dsn: str, statements: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    return run_async(lambda: _fetch_evidence_metrics(admin_dsn, statements))
+
+
+class BaselineValidationError(ValueError):
+    pass
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _section_errors(
+    document: Mapping[str, Any], name: str, keys: Sequence[str]
+) -> tuple[list[str], Mapping[str, Any] | None]:
+    section = document.get(name)
+    if not isinstance(section, Mapping):
+        return [f"{name} must be mapping"], None
+    missing = [f"missing {name}.{key}" for key in keys if key not in section or section[key] is None]
+    return missing, (None if missing else section)
+
+
+def _redis_control_errors(control: Any) -> list[str]:
+    if not isinstance(control, Mapping):
+        return ["redis.control must be mapping"]
+    status = control.get("status")
+    if status == "not_collected":
+        return [] if str(control.get("reason") or "").strip() else ["redis.control.reason missing"]
+    if status != "available":
+        return [f"redis.control.status invalid: {status!r}"]
+    missing = [
+        f"missing redis.control.{key}"
+        for key in _REQUIRED_REDIS_CONTROL_KEYS
+        if key not in control
+    ]
+    if missing:
+        return missing
+    if not isinstance(control["per_master"], Mapping) or not control["per_master"]:
+        return ["redis.control.per_master must be non-empty mapping"]
+    return []
+
+
+def _validate_sections(document: Mapping[str, Any]) -> list[str]:
+    errors: list[str] = []
+    run_errors, run = _section_errors(document, "run", _REQUIRED_RUN_KEYS)
+    errors.extend(run_errors)
+    if run is not None:
+        if not isinstance(run["status"], str):
+            errors.append("run.status must be string")
+        wall = run["wall_sec"]
+        if not _is_finite_number(wall) or float(wall) <= 0:
+            errors.append("run.wall_sec must be positive finite number")
+        if not isinstance(run["audits"], Mapping) or not isinstance(run["probe_stats"], Mapping):
+            errors.append("run.audits/probe_stats must be mapping")
+    profile_errors, profile = _section_errors(document, "profile", _REQUIRED_PROFILE_KEYS)
+    errors.extend(profile_errors)
+    if profile is not None and not isinstance(profile["tool_mix"], Mapping):
+        errors.append("profile.tool_mix must be mapping")
+    env_errors, env = _section_errors(document, "environment", _REQUIRED_ENVIRONMENT_KEYS)
+    errors.extend(env_errors)
+    if env is not None and any(not str(env[key]).strip() for key in _REQUIRED_ENVIRONMENT_KEYS):
+        errors.append("environment values must be non-empty")
+    return errors
+
+
+def _validate_collection_sections(document: Mapping[str, Any]) -> list[str]:
+    errors: list[str] = []
+    window_errors, window = _section_errors(document, "run_window", _REQUIRED_RUN_WINDOW_KEYS)
+    errors.extend(window_errors)
+    if window is not None:
+        for key in (
+            "xact_commit_net",
+            "xact_rollback_net",
+            "statement_calls_net",
+            "statement_wal_bytes_net",
+        ):
+            if not _is_finite_number(window[key]):
+                errors.append(f"run_window.{key} must be finite number")
+        if not isinstance(window["counter_deltas_net"], Mapping) or not isinstance(
+            window["instance_counters_net"], Mapping
+        ):
+            errors.append("run_window counter maps must be mappings")
+    if not isinstance(document.get("stage_breakdown"), Mapping):
+        errors.append("stage_breakdown must be mapping")
+    io_summary = document.get("io_summary")
+    if not isinstance(io_summary, Mapping):
+        errors.append("io_summary must be mapping")
+    else:
+        logical = io_summary.get("logical")
+        if not isinstance(logical, Mapping):
+            errors.append("io_summary.logical must be mapping")
+        else:
+            value = logical.get("logical_io_bytes")
+            if not _is_finite_number(value) or float(value) < 0:
+                errors.append(
+                    "io_summary.logical.logical_io_bytes must be non-negative finite number"
+                )
+            components = logical.get("components")
+            if not isinstance(components, Mapping):
+                errors.append("io_summary.logical.components must be mapping")
+            else:
+                errors.extend(
+                    f"missing io_summary.logical.components.{key}"
+                    for key in _REQUIRED_IO_COMPONENTS if key not in components
+                )
+        physical = io_summary.get("physical")
+        if (
+            not isinstance(physical, Mapping)
+            or physical.get("status") not in {"available", "partial", "unavailable"}
+        ):
+            errors.append("io_summary.physical.status invalid")
+    return errors
+
+
+def baseline_document_errors(document: Any) -> list[str]:
+    if not isinstance(document, Mapping):
+        return ["baseline artifact must be a mapping"]
+    missing = [f"missing document.{key}" for key in _REQUIRED_DOCUMENT_KEYS if key not in document]
+    if missing:
+        return missing
+    errors: list[str] = []
+    if document.get("schema_version") != BASELINE_SCHEMA_VERSION:
+        errors.append(f"schema_version must be {BASELINE_SCHEMA_VERSION}")
+    if not str(document.get("scenario") or "").strip():
+        errors.append("scenario must be non-empty string")
+    if document.get("scenario_mode") not in SCENARIO_MODES:
+        errors.append(f"scenario_mode must be one of {sorted(SCENARIO_MODES)}")
+    if not isinstance(document.get("captured_at"), str) or not document["captured_at"]:
+        errors.append("captured_at must be non-empty string")
+    errors.extend(_validate_sections(document))
+    errors.extend(_validate_collection_sections(document))
+    evidence = document.get("evidence_metrics")
+    if not isinstance(evidence, Mapping):
+        errors.append("evidence_metrics must be mapping")
+    elif evidence.get("status") == "not_applicable":
+        if not str(evidence.get("reason") or "").strip():
+            errors.append("evidence_metrics.reason missing")
+    elif evidence.get("status") == "available":
+        errors.extend(
+            f"missing evidence_metrics.{key}"
+            for key in _REQUIRED_EVIDENCE_KEYS if key not in evidence
+        )
+    else:
+        errors.append("evidence_metrics.status must be available or not_applicable")
+    redis = document.get("redis")
+    if not isinstance(redis, Mapping):
+        errors.append("redis must be mapping")
+    else:
+        run_errors, redis_run = _section_errors(redis, "run", _REQUIRED_REDIS_RUN_KEYS)
+        errors.extend(run_errors)
+        if redis_run is not None and not isinstance(redis_run["commands_net"], Mapping):
+            errors.append("redis.run.commands_net must be mapping")
+        errors.extend(_redis_control_errors(redis.get("control")))
+    for key in (
+        "disk_io",
+        "runtime_metrics_deltas",
+        "unit_metrics_deltas",
+        "db_metrics_by_unit",
+        "cleanup",
+        "idle_window",
+    ):
+        if not isinstance(document.get(key), Mapping):
+            errors.append(f"{key} must be mapping")
+    return errors
+
+
+def validate_baseline_document(document: Any) -> None:
+    errors = baseline_document_errors(document)
+    if errors:
+        raise BaselineValidationError("; ".join(errors))
+
+
+def _median(values: Sequence[float]) -> float:
+    ordered = sorted(float(value) for value in values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2.0
+
+
+def _sample_metrics(document: Mapping[str, Any]) -> dict[str, float]:
+    run = document["run"]
+    logical = document["io_summary"]["logical"]
+    components = logical["components"]
+    wall = float(run["wall_sec"])
+    successful = 1.0 if run["status"] == "COMPLETED" and not run.get("error_code") else 0.0
+    audits = sum(
+        float(value) for value in run["audits"].values()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    )
+    probes = sum(
+        float(value) for value in run["probe_stats"].values()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    )
+    return {
+        "successful": successful,
+        "wall_sec": wall,
+        "throughput": successful / wall if wall > 0 else 0.0,
+        "logical_io_bytes": float(logical["logical_io_bytes"]),
+        "sql_calls": float(components["sql_calls"]),
+        "transactions": float(components["transactions"]),
+        "buffer_io_bytes": float(components["buffer_io_bytes"]),
+        "wal_bytes": float(components["wal_bytes"]),
+        "temp_bytes": float(components["temp_bytes"]),
+        "events_total": float(run["events_total"]),
+        "audits_total": audits,
+        "probe_calls_total": probes,
+    }
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _identity_failures(
+    baseline_runs: Sequence[Mapping[str, Any]],
+    candidate_runs: Sequence[Mapping[str, Any]],
+    policy: Mapping[str, Any],
+) -> list[str]:
+    failures: list[str] = []
+    reference = baseline_runs[0]
+    if reference["scenario_mode"] != policy["expected_mode"]:
+        failures.append(
+            f"scenario_mode mismatch: expected {policy['expected_mode']}, got {reference['scenario_mode']}"
+        )
+    for label, docs in (("baseline", baseline_runs), ("candidate", candidate_runs)):
+        for index, document in enumerate(docs):
+            for field in ("scenario", "scenario_mode", "environment", "profile"):
+                if _canonical(document[field]) != _canonical(reference[field]):
+                    failures.append(f"{label}[{index}].{field} differs from baseline identity")
+    return failures
+
+
+def _integrity_failures(
+    baseline_runs: Sequence[Mapping[str, Any]],
+    candidate_runs: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    failures: list[str] = []
+    for label, docs in (("baseline", baseline_runs), ("candidate", candidate_runs)):
+        for index, document in enumerate(docs):
+            run = document["run"]
+            if run["status"] != "COMPLETED" or run.get("error_code"):
+                failures.append(f"{label}[{index}] is not a successful run (status={run['status']})")
+    base_metrics = [_sample_metrics(doc) for doc in baseline_runs]
+    cand_metrics = [_sample_metrics(doc) for doc in candidate_runs]
+    for field in ("events_total", "audits_total", "probe_calls_total"):
+        base_median = _median([item[field] for item in base_metrics])
+        cand_median = _median([item[field] for item in cand_metrics])
+        if cand_median + 1e-9 < base_median:
+            failures.append(
+                f"cheating/regression: candidate {field} median {cand_median} < baseline {base_median}"
+            )
+    base_audits = baseline_runs[0]["run"]["audits"]
+    cand_audits = candidate_runs[0]["run"]["audits"]
+    for name, value in base_audits.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            missing_candidate = cand_audits.get(name, 0)
+            if isinstance(missing_candidate, (int, float)) and missing_candidate + 1e-9 < value:
+                failures.append(f"cheating/regression: audit {name} count decreased")
+    return failures
+
+
+def _repeated_regression(
+    label: str,
+    baseline_values: Sequence[float],
+    candidate_values: Sequence[float],
+    *,
+    tolerance: float,
+    higher_is_better: bool,
+    min_repeats: int,
+) -> list[str]:
+    base_median = _median(baseline_values)
+    cand_median = _median(candidate_values)
+    if not math.isfinite(base_median) or base_median == 0:
+        return []
+    if higher_is_better:
+        threshold = base_median * (1.0 - tolerance)
+        worse = [value < threshold for value in candidate_values]
+        regressed = cand_median < threshold
+    else:
+        threshold = base_median * (1.0 + tolerance)
+        worse = [value > threshold for value in candidate_values]
+        regressed = cand_median > threshold
+    if regressed and sum(1 for item in worse if item) >= min_repeats:
+        direction = "below" if higher_is_better else "above"
+        return [
+            f"repeatable {label} regression: candidate median {cand_median:.4f} "
+            f"{direction} baseline median {base_median:.4f} (tolerance={tolerance})"
+        ]
+    return []
+
+
+def _compare_metric_results(
+    base_metrics: Sequence[Mapping[str, float]],
+    cand_metrics: Sequence[Mapping[str, float]],
+    policy: Mapping[str, Any],
+) -> tuple[list[str], list[str], dict[str, float], dict[str, float]]:
+    failures: list[str] = []
+    metric_names = tuple(base_metrics[0])
+    base_medians = {name: _median([item[name] for item in base_metrics]) for name in metric_names}
+    cand_medians = {name: _median([item[name] for item in cand_metrics]) for name in metric_names}
+    base_io, cand_io = base_medians["logical_io_bytes"], cand_medians["logical_io_bytes"]
+    if base_io <= 0:
+        failures.append("baseline logical_io_bytes is zero; cannot verify PG IO reduction")
+    else:
+        reduction = (base_io - cand_io) / base_io
+        if reduction < float(policy["min_io_reduction_fraction"]):
+            failures.append(
+                f"PG logical IO per successful request did not drop enough: "
+                f"baseline={base_io:.1f} candidate={cand_io:.1f} reduction={reduction:.2%}"
+            )
+    min_repeats = int(policy["min_repeats"])
+    failures.extend(
+        _repeated_regression(
+            "latency(wall_sec)",
+            [item["wall_sec"] for item in base_metrics],
+            [item["wall_sec"] for item in cand_metrics],
+            tolerance=float(policy["latency_tolerance_fraction"]),
+            higher_is_better=False,
+            min_repeats=min_repeats,
+        )
+    )
+    failures.extend(
+        _repeated_regression(
+            "throughput",
+            [item["throughput"] for item in base_metrics],
+            [item["throughput"] for item in cand_metrics],
+            tolerance=float(policy["throughput_tolerance_fraction"]),
+            higher_is_better=True,
+            min_repeats=min_repeats,
+        )
+    )
+    near_zero = [
+        name for name in metric_names
+        if 0 < abs(base_medians[name]) <= float(policy["near_zero_floor"])
+    ]
+    return failures, near_zero, base_medians, cand_medians
+
+
+def _comparison_components(
+    base_medians: Mapping[str, float], cand_medians: Mapping[str, float]
+) -> dict[str, dict[str, float | None]]:
+    return {
+        name: {
+            "baseline_median": round(base_medians[name], 3),
+            "candidate_median": round(cand_medians[name], 3),
+            "change_pct": round(
+                ((cand_medians[name] - base_medians[name]) / base_medians[name]) * 100.0, 3
+            ) if base_medians[name] else None,
+        }
+        for name in base_medians
+    }
+
+
+def _early_failure_report(
+    failures: Sequence[str], warnings: Sequence[str], policy: Mapping[str, Any]
+) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "failures": list(failures),
+        "warnings": list(warnings),
+        "policy": dict(policy),
+    }
+
+
+def compare_run_artifacts(
+    baseline_runs: Sequence[Mapping[str, Any]],
+    candidate_runs: Sequence[Mapping[str, Any]],
+    *,
+    policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    effective = {**DEFAULT_GATE_POLICY, **dict(policy or {})}
+    failures: list[str] = []
+    warnings: list[str] = []
+    if not baseline_runs or not candidate_runs:
+        return _early_failure_report(
+            ["baseline and candidate runs must be non-empty"], warnings, effective
+        )
+    min_repeats = int(effective["min_repeats"])
+    if len(baseline_runs) < min_repeats or len(candidate_runs) < min_repeats:
+        failures.append(
+            f"insufficient repeats: baseline={len(baseline_runs)} "
+            f"candidate={len(candidate_runs)} need>={min_repeats}"
+        )
+    for label, docs in (("baseline", baseline_runs), ("candidate", candidate_runs)):
+        for index, document in enumerate(docs):
+            failures.extend(f"{label}[{index}]: {item}" for item in baseline_document_errors(document))
+    if failures:
+        return _early_failure_report(failures, warnings, effective)
+    failures.extend(_identity_failures(baseline_runs, candidate_runs, effective))
+    failures.extend(_integrity_failures(baseline_runs, candidate_runs))
+    if failures:
+        return _early_failure_report(failures, warnings, effective)
+    base_metrics = [_sample_metrics(doc) for doc in baseline_runs]
+    cand_metrics = [_sample_metrics(doc) for doc in candidate_runs]
+    metric_failures, near_zero, base_medians, cand_medians = _compare_metric_results(
+        base_metrics, cand_metrics, effective
+    )
+    failures.extend(metric_failures)
+    if near_zero:
+        warnings.append(f"near_zero metrics (not mechanically failed): {', '.join(near_zero)}")
+    return {
+        "passed": not failures,
+        "failures": failures,
+        "warnings": warnings,
+        "scenario": baseline_runs[0]["scenario"],
+        "scenario_mode": baseline_runs[0]["scenario_mode"],
+        "repeats": {"baseline": len(baseline_runs), "candidate": len(candidate_runs)},
+        "medians": {"baseline": base_medians, "candidate": cand_medians},
+        "components": _comparison_components(base_medians, cand_medians),
+        "near_zero_metrics": near_zero,
+        "policy": effective,
+    }
+
+
+def ensure_output_writable(path: Path, *, allow_overwrite: bool) -> None:
+    if path.exists() and not allow_overwrite:
+        raise FileExistsError(
+            f"基线文件已存在，拒绝覆盖原始样本：{path}；请输出到新路径或显式 --allow-overwrite"
+        )
+
+
 def run_profile(args: argparse.Namespace) -> dict[str, Any]:
     output_path = Path(args.output).resolve()
+    ensure_output_writable(output_path, allow_overwrite=bool(getattr(args, "allow_overwrite", False)))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="muad-baseline-"))
     datastore_name = ""
@@ -1263,7 +1923,12 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
         idle_commits = idle_counters["xact_commit"] - idle_before_counters["xact_commit"]
         raw_commits = run_after["counters"]["xact_commit"] - run_before["counters"]["xact_commit"]
         raw_rollbacks = run_after["counters"]["xact_rollback"] - run_before["counters"]["xact_rollback"]
+        idle_rollbacks = (
+            idle_after["counters"]["xact_rollback"]
+            - idle_before_counters["xact_rollback"]
+        )
         net_commits = raw_commits - (idle_commits / idle_sec) * wall_elapsed - monitor.poll_count
+        net_rollbacks = raw_rollbacks - (idle_rollbacks / idle_sec) * wall_elapsed
         counter_deltas = {
             key: run_after["counters"][key] - run_before["counters"][key]
             for key in run_after["counters"]
@@ -1360,7 +2025,53 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 "transactions": round(transactions, 1),
                 "commits": round(commits, 1),
             }
+        run_window_payload = {
+            "elapsed_sec": round(wall_elapsed, 3),
+            "snapshot_window_sec": round(run_window_end_mono - wall_start, 3),
+            "xact_commit_raw": raw_commits,
+            "xact_rollback_raw": raw_rollbacks,
+            "monitor_poll_subtracted": monitor.poll_count,
+            "xact_commit_net": round(net_commits, 1),
+            "xact_rollback_net": round(net_rollbacks, 1),
+            "statement_calls_net": round(total_net_calls, 1),
+            "statement_exec_ms_net": round(total_net_exec_ms, 1),
+            "statement_blks_read_net": round(total_net_blks_read, 1),
+            "statement_blks_hit_net": round(total_net_blks_hit, 1),
+            "statement_wal_bytes_net": round(total_net_wal, 1),
+            "counter_deltas_raw": counter_deltas,
+            "counter_deltas_net": counter_deltas_net,
+            "instance_counters_raw": run_instance_raw,
+            "instance_counters_net": run_instance_net,
+            "activity": monitor_stats,
+        }
+        block_size = int(run_before.get("block_size", 8192))
+        control_input = load_redis_control_input(
+            getattr(args, "redis_control_metrics", None)
+        )
+        redis_control = redis_control_metrics(
+            redis_run_after,
+            latency_us_by_master=control_input.get("latency_us_by_master"),
+            tenant_hot_master=control_input.get("tenant_hot_master"),
+        )
+        redis_window["control"] = redis_control
+        environment = {
+            "pg_version": str(run_before.get("server_version", "unknown")),
+            "pg_block_size": block_size,
+            "redis_version": str(redis_run_after.get("meta", {}).get("redis_version", "unknown")),
+            "redis_role": str(redis_run_after.get("meta", {}).get("role", "unknown")),
+        }
+        io_summary = {
+            "logical": logical_io_summary(run_window_payload, block_size=block_size),
+            "physical": physical_io_summary(
+                host_disk["run"], postgres_container_run, redis_container_run
+            ),
+        }
+        evidence = evidence_metrics(admin_dsn, rows)
         result = {
+            "schema_version": BASELINE_SCHEMA_VERSION,
+            "scenario": str(getattr(args, "scenario", "single_run_195_193")),
+            "scenario_mode": str(getattr(args, "scenario_mode", "normal")),
+            "environment": environment,
             "captured_at": started_at,
             "profile": {
                 "tool_calls_planned": len(calls),
@@ -1386,24 +2097,7 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 "xact_commit": idle_commits,
                 "xact_commit_per_sec": round(idle_commits / idle_sec, 3) if idle_sec > 0 else 0.0,
             },
-            "run_window": {
-                "elapsed_sec": round(wall_elapsed, 3),
-                "snapshot_window_sec": round(run_window_end_mono - wall_start, 3),
-                "xact_commit_raw": raw_commits,
-                "xact_rollback_raw": raw_rollbacks,
-                "monitor_poll_subtracted": monitor.poll_count,
-                "xact_commit_net": round(net_commits, 1),
-                "statement_calls_net": round(total_net_calls, 1),
-                "statement_exec_ms_net": round(total_net_exec_ms, 1),
-                "statement_blks_read_net": round(total_net_blks_read, 1),
-                "statement_blks_hit_net": round(total_net_blks_hit, 1),
-                "statement_wal_bytes_net": round(total_net_wal, 1),
-                "counter_deltas_raw": counter_deltas,
-                "counter_deltas_net": counter_deltas_net,
-                "instance_counters_raw": run_instance_raw,
-                "instance_counters_net": run_instance_net,
-                "activity": monitor_stats,
-            },
+            "run_window": run_window_payload,
             "disk_io": {
                 "host_iostat": host_disk,
                 "containers": {
@@ -1420,6 +2114,9 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                     "note": "容器 cgroup io.stat 含整容器累计读写字节（本地 Docker/OrbStack；数据卷为 host bind mount 时可能不完整，配合 PG WAL/Redis AOF 与宿主 iostat 看）",
                 },
             },
+            "stage_breakdown": stage_breakdown(metrics_deltas),
+            "io_summary": io_summary,
+            "evidence_metrics": evidence,
             "redis": redis_window,
             "top_statements": [_summary_row(row) for row in rows[:40]],
             "statements": rows,
@@ -1516,6 +2213,10 @@ def main() -> int:
     parser.add_argument("--idle-sec", type=float, default=10.0)
     parser.add_argument("--settle-sec", type=float, default=2.0)
     parser.add_argument("--timeout-sec", type=float, default=1800.0)
+    parser.add_argument("--scenario", default="single_run_195_193")
+    parser.add_argument("--scenario-mode", choices=sorted(SCENARIO_MODES), default="normal")
+    parser.add_argument("--redis-control-metrics", default=None)
+    parser.add_argument("--allow-overwrite", action="store_true")
     args = parser.parse_args()
     run_profile(args)
     return 0

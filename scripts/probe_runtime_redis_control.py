@@ -126,6 +126,7 @@ def _parse_seeds(raw: str) -> list[tuple[str, int]]:
             host, sep, port_text = value.partition("]:")
             if not sep:
                 raise ValueError(f"非法 Redis seed: {value!r}")
+            host = host[1:]
         else:
             host, sep, port_text = value.rpartition(":")
             if not sep:

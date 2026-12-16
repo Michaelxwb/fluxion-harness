@@ -118,3 +118,11 @@ uv run python .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/run_p
 `/metrics` 前后快照：`current-baseline.<unit>.metrics_{before,after}.txt`。
 
 脚本会自建/回收独立库与 Redis 号位；跑前按项目纪律停掉 dev 服务，跑完恢复 dev 服务。
+
+## TASK-001 采集口径与基线完整性核验（2026-12-16）
+
+- 原始样本 `current-baseline.json`、`current-baseline-run1.json`、`current-baseline-run2.json` 与各单元 `metrics_{before,after}.txt` 保持原样，未覆盖或重写。
+- 现有样本已具备：PG 语句/事务/WAL/块读与命中/临时字节/长事务与活动连接、`pg_stat_statements`、Runtime 指标、PG/Redis 容器 cgroup 与宿主 iostat、Redis 命令/内存/延迟、事件与审计行数。
+- 新采集口径增加：`schema_version`、`scenario`、`scenario_mode`、`environment`（PG/Redis 版本）、`stage_breakdown`（按 Runtime metrics stage 分组的 SQL/事务）、`io_summary`（逻辑 IO 字节与物理 IO 可用性/缺失标注）、`evidence_metrics`（新表不存在时显式 `not_applicable`，存在时采集表/索引大小、状态行数与 HOT/语句 WAL）、`redis.control`（按 master 完整脚本 P50/P95/P99、最热 master、稳态内存；本地脚本未提供探针样本时显式 `not_collected`，可由 `--redis-control-metrics` 注入 TASK-018 真实探针结果）。
+- 旧原始 JSON 缺少上述新字段；校验器/比较器会对缺失字段显式报错，不静默通过。`evidence_metrics` 实际数据需等迁移建立 `runtime.model_call_evidence` 后由后续任务/最终基线采集补齐；Redis 生产 6.2.20 Cluster 4M2R 指标由 `scripts/probe_runtime_redis_control.py` 与 TASK-018 补采。
+- 防覆盖保护：脚本发现输出文件已存在时默认拒绝写入；需要新的采集结果请换输出路径，或明确传入 `--allow-overwrite`。历史本地 Redis 7.4 单节点结果仅作参考，TASK-018 必须使用 6.2.20 同环境真实 A/B 产物。
