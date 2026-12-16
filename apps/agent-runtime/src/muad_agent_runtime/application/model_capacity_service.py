@@ -61,8 +61,6 @@ from ..metrics import (
     MODEL_CAPACITY_METRIC,
     MODEL_LEASE_LOST_METRIC,
     MODEL_SETTLEMENT_METRIC,
-    MODEL_SWEEP_METRIC,
-    record_counter,
     record_latency,
     record_outcome,
 )
@@ -974,38 +972,14 @@ class ModelControlService:
 
     async def sweep_expired(
         self, *, tenant_id: str, limit: int = EXPIRED_SWEEP_LIMIT
-    ) -> list[CapacityRelease]:
-        """最小清扫接口：返回 SWEEP 过期租约并做 PG-first UNKNOWN 标记（完整对账归 TASK-008）。"""
-        if not 1 <= limit <= EXPIRED_SWEEP_LIMIT_MAX:
-            raise ValueError(f"limit must be within 1..{EXPIRED_SWEEP_LIMIT_MAX}")
-        store = self._store()
-        try:
-            batch = await store.sweep_expired(tenant_id, limit=limit)
-        except (ModelControlRejected, ModelControlUnavailable) as exc:
-            raise _map_control_error(exc) from exc
-        swept: list[CapacityRelease] = []
-        for attempt_id in batch.expired_active:
-            lease = await store.get_lease_routing(tenant_id, attempt_id)
-            fields = await store.get_lease_fields(tenant_id, attempt_id)
-            if lease is None or fields is None or not fields.get("lease_owner"):
-                continue
-            try:
-                release = await self.mark_unknown(
-                    tenant_id=tenant_id,
-                    call_attempt_id=attempt_id,
-                    epoch=int(fields.get("epoch") or "1"),
-                    lease_owner=fields["lease_owner"],
-                    routing=lease,
-                )
-                swept.append(release)
-            except AppError as exc:
-                logger.warning(
-                    "model_control_sweep_mark_failed",
-                    extra={"attempt_id": str(attempt_id), "code": exc.code},
-                )
-        if swept:
-            record_counter(MODEL_SWEEP_METRIC, len(swept))
-        return swept
+    ) -> Any:
+        """Leader SWEEP (TASK-008): reconcile terminal evidence and mark expired UNKNOWN."""
+        from .model_control_sweep import ModelControlSweep
+
+        sweep = ModelControlSweep(
+            self._sessions, redis_store=self._redis_store, limit=limit
+        )
+        return await sweep.sweep_tenant(tenant_id, limit=limit)
 
     async def _resolve_routing(
         self,

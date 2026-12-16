@@ -276,7 +276,8 @@ redis.call(
   'key_resource_id', chosen.key_resource_id, 'quota_group_id', qg,
   'reserved_tokens', tostring(p.reserved_tokens), 'issued_ms', tostring(now),
   'lease_until_ms', tostring(lease_until), 'deadline_ms', tostring(p.deadline_ms),
-  'lease_owner', p.lease_owner, 'gen', tostring(gen)
+  'lease_owner', p.lease_owner, 'gen', tostring(gen),
+  'task_execution_id', (p.owner_type == 'TASK' and p.owner_id or '')
 )
 redis.call('ZADD', KEYS[p.ki.active], lease_until, p.attempt_id)
 redis.call('ZADD', KEYS[chosen.workload_idx], lease_until, p.attempt_id)
@@ -438,26 +439,36 @@ local limit = p.limit or 50
 local expired = redis.call(
   'ZRANGEBYSCORE', KEYS[p.ki.active], '-inf', now, 'LIMIT', 0, limit
 )
-local unknown_raw
-if p.unknown_cursor ~= nil and p.unknown_cursor ~= cjson.null then
-  unknown_raw = redis.call(
-    'ZRANGEBYSCORE', KEYS[p.ki.unknown_index], '(' .. tostring(p.unknown_cursor),
-    '+inf', 'WITHSCORES', 'LIMIT', 0, limit
-  )
-else
-  unknown_raw = redis.call(
-    'ZRANGEBYSCORE', KEYS[p.ki.unknown_index], '-inf', '+inf',
-    'WITHSCORES', 'LIMIT', 0, limit
-  )
-end
 local unknown_ids = {}
 local unknown_scores = {}
 local last_score = nil
+local last_id = nil
+local start_rank = 0
+if p.unknown_cursor ~= nil and p.unknown_cursor ~= cjson.null then
+  if p.unknown_cursor_id ~= nil and p.unknown_cursor_id ~= cjson.null then
+    local rank = redis.call('ZRANK', KEYS[p.ki.unknown_index], p.unknown_cursor_id)
+    if rank then
+      start_rank = rank + 1
+    else
+      start_rank = redis.call(
+        'ZCOUNT', KEYS[p.ki.unknown_index], '-inf', '(' .. tostring(p.unknown_cursor)
+      )
+    end
+  else
+    start_rank = redis.call(
+      'ZCOUNT', KEYS[p.ki.unknown_index], '-inf', '(' .. tostring(p.unknown_cursor)
+    )
+  end
+end
+local unknown_raw = redis.call(
+  'ZRANGE', KEYS[p.ki.unknown_index], start_rank, start_rank + limit - 1, 'WITHSCORES'
+)
 for i = 1, #unknown_raw, 2 do
   unknown_ids[#unknown_ids + 1] = unknown_raw[i]
   local score = tonumber(unknown_raw[i + 1])
   unknown_scores[#unknown_scores + 1] = score
   last_score = score
+  last_id = unknown_raw[i]
 end
 local cleaned = {}
 if p.cleanup then
@@ -475,7 +486,8 @@ end
 return reply({
   ok = true, code = 'OK', expired_active = expired,
   unknown = unknown_ids, unknown_scores = unknown_scores,
-  unknown_next_cursor = last_score, cleaned = cleaned
+  unknown_next_cursor = last_score, unknown_next_cursor_id = last_id,
+  cleaned = cleaned
 })
 """
 

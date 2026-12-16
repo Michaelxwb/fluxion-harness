@@ -60,6 +60,8 @@ from .application.message_delivery_pump import (
     GatewayMessageDeliverySender,
     MessageDeliveryPump,
 )
+from .application.model_control_recovery import ModelControlRecovery
+from .application.model_control_sweep import ModelControlSweep
 from .application.run_deadline import expire_runs
 from .application.run_service import expire_queued_runs, reap_abandoned_runs
 from .application.task_artifact_retention import (
@@ -107,10 +109,76 @@ EXECUTION_SLOT_LOOP_NAME = "runtime.execution_slots"
 DELIVERY_LOOP_NAME = "runtime.delivery"
 RETENTION_LOOP_NAME = "runtime.retention"
 CAPACITY_METRICS_LOOP_NAME = "runtime.capacity_metrics"
+MODEL_CONTROL_LOOP_NAME = "runtime.model_control"
 
 logger = get_logger(__name__)
 
 configure_logging(SERVICE_NAME)
+
+
+async def _control_tenants_page(
+    session_factory_provider: Any, *, cursor: str, limit: int = 100
+) -> tuple[list[str], str]:
+    statement = text(
+        "SELECT tenant_id FROM ("
+        " SELECT tenant_id FROM control.model_definition"
+        " UNION SELECT tenant_id FROM control.model_credential"
+        " UNION SELECT tenant_id FROM control.model_quota_group"
+        ") AS tenants WHERE tenant_id > :cursor ORDER BY tenant_id LIMIT :limit"
+    )
+    async with session_factory_provider()() as session:
+        rows = (await session.scalars(statement, {"cursor": cursor, "limit": limit})).all()
+    tenants = [str(item) for item in rows]
+    return tenants, tenants[-1] if len(tenants) == limit else ""
+
+
+async def _model_control_loop(
+    session_factory_provider: Any, *, owner: str, interval_sec: float
+) -> None:
+    """Leader-only model-control recovery and bounded SWEEP reconciliation."""
+    recovery = ModelControlRecovery(session_factory_provider)
+    sweep = ModelControlSweep(session_factory_provider, recovery=recovery)
+    cursor = ""
+    while True:
+        await asyncio.sleep(interval_sec)
+        try:
+            tenants, next_cursor = await _control_tenants_page(
+                session_factory_provider, cursor=cursor
+            )
+            cursor = next_cursor
+            failed = 0
+            for tenant_id in tenants:
+                try:
+                    if await recovery.needs_recovery(tenant_id):
+                        recovered = await recovery.recover_tenant(
+                            tenant_id, force=True, owner=f"{owner}:recovery:{tenant_id}"
+                        )
+                        failed += int(recovered.failure is not None)
+                    else:
+                        swept = await sweep.sweep_tenant(
+                            tenant_id, owner=f"{owner}:sweep:{tenant_id}"
+                        )
+                        failed += int(swept.failure is not None)
+                except Exception as exc:  # noqa: BLE001 - tenant failure observable, loop survives
+                    failed += 1
+                    logger.warning(
+                        "model_control_tenant_tick_failed",
+                        extra={
+                            "tenant_id": tenant_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+            record_outcome(
+                RUNTIME_MAINTENANCE_METRIC,
+                "failed" if failed else "ok",
+                {"loop": "model_control"},
+            )
+        except Exception:
+            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "model_control"})
+            logger.exception("model_control_loop_failed")
+
+
+model_control_loop = _model_control_loop
 
 
 async def _reaper_loop(interval_sec: float) -> None:
@@ -458,6 +526,14 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
             ),
             RETENTION_LOOP_NAME,
         ),
+        (
+            _model_control_loop(
+                get_session_factory,
+                owner=app.state.instance_id,
+                interval_sec=max(1.0, float(settings.run_reaper_interval_sec)),
+            ),
+            MODEL_CONTROL_LOOP_NAME,
+        ),
     )
     tasks = [
         asyncio.create_task(cast(Coroutine[Any, Any, None], loop), name=name)
@@ -486,6 +562,7 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
     app.state.execution_slot_task = named[EXECUTION_SLOT_LOOP_NAME]
     app.state.delivery_pump_task = named[DELIVERY_LOOP_NAME]
     app.state.retention_task = named[RETENTION_LOOP_NAME]
+    app.state.model_control_task = named[MODEL_CONTROL_LOOP_NAME]
     return tasks
 
 

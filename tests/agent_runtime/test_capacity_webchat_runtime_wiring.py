@@ -129,6 +129,7 @@ LOOP_NAMES = (
     "runtime.execution_slots",
     "runtime.delivery",
     "runtime.retention",
+    "runtime.model_control",
 )
 RETENTION_LOOP_NAME = "runtime.retention"
 

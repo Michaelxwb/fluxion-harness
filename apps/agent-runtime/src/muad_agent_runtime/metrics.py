@@ -92,6 +92,13 @@ MODEL_SETTLEMENT_METRIC: Final = "model_settlement_total"
 MODEL_LEASE_LOST_METRIC: Final = "model_lease_lost_total"
 #: 过期 ACTIVE 租约的单轮清扫批量记在 **amount**（条数进 label 会裂出无界时间序列）。
 MODEL_SWEEP_METRIC: Final = "model_capacity_sweep_total"
+#: 模型控制面当前状态（AUTO_RECOVERING/READY）与错误/恢复/对账观测。
+MODEL_CONTROL_STATE_METRIC: Final = "model_control_state"
+MODEL_CONTROL_ERRORS_METRIC: Final = "model_control_errors_total"
+MODEL_CONTROL_RECOVERY_SEEDED_METRIC: Final = "model_control_recovery_seeded"
+MODEL_CONTROL_EVIDENCE_RECONCILED_METRIC: Final = "model_control_evidence_reconciled_total"
+MODEL_CONTROL_MISSING_EVIDENCE_RECOVERY_METRIC: Final = "model_control_missing_evidence_recovery_total"
+MODEL_CONTROL_UNKNOWN_SWEEP_BATCHES_METRIC: Final = "model_control_unknown_sweep_batches"
 
 # --- 准入、排队与执行槽（TASK-029/030/031/032/036） ---------------------------------------
 RUN_ADMISSION_METRIC: Final = "run_admission_total"
@@ -311,6 +318,7 @@ RuntimeLoop = Literal[
     "execution_slot",
     "delivery",
     "retention",
+    "model_control",
 ]
 #: 失约操作的封闭词表（`model_lease_lost_total` 的 label 取值）。
 LeaseLostOperation = Literal["transition", "renew", "execute"]
@@ -491,6 +499,42 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         (),
         "Expired active model leases marked UNKNOWN by the bounded sweep",
+    ),
+    (
+        MODEL_CONTROL_STATE_METRIC,
+        GAUGE,
+        ("state",),
+        "Current model control state (AUTO_RECOVERING/READY)",
+    ),
+    (
+        MODEL_CONTROL_ERRORS_METRIC,
+        COUNTER,
+        ("code",),
+        "Model control recovery/sweep errors by low-cardinality code",
+    ),
+    (
+        MODEL_CONTROL_RECOVERY_SEEDED_METRIC,
+        COUNTER,
+        ("kind",),
+        "Model control rebuild seeded entries by kind",
+    ),
+    (
+        MODEL_CONTROL_EVIDENCE_RECONCILED_METRIC,
+        COUNTER,
+        ("source_kind",),
+        "Model call evidence reconciled to Redis by source kind",
+    ),
+    (
+        MODEL_CONTROL_MISSING_EVIDENCE_RECOVERY_METRIC,
+        COUNTER,
+        (),
+        "Missing-evidence recoveries triggered by sweep",
+    ),
+    (
+        MODEL_CONTROL_UNKNOWN_SWEEP_BATCHES_METRIC,
+        COUNTER,
+        (),
+        "Bounded unknown-index sweep batches",
     ),
     (
         RUN_ADMISSION_METRIC,

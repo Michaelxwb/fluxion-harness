@@ -10,7 +10,10 @@ from datetime import UTC, datetime, timedelta
 import sqlalchemy as sa
 from muad_agent_runtime.application.model_capacity_service import default_model_control_store
 from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_common import SharedSettings
+from muad_contracts.model_control import active_expiry_key, lease_key
 from muad_contracts.model_pool import derive_model_key_resource_id
+from redis.asyncio import Redis
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,3 +162,29 @@ async def insert_execution(tenant_id: str, *, actor_user_id: uuid.UUID,
 
 def future(seconds: int = 120) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=seconds)
+
+
+async def redis_client() -> Redis:
+    return Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+
+
+async def expire_redis_lease(tenant_id: str, attempt_id: uuid.UUID) -> int:
+    """Move the Redis lease deadline and active score into the past for tests."""
+    client = await redis_client()
+    try:
+        past_ms = int(datetime.now(UTC).timestamp() * 1000) - 1000
+        await client.hset(lease_key(tenant_id, attempt_id), "lease_until_ms", str(past_ms))
+        await client.zadd(active_expiry_key(tenant_id), {str(attempt_id): past_ms})
+        return past_ms
+    finally:
+        await client.aclose()
+
+
+async def drop_control_keys(tenant_id: str) -> None:
+    client = await redis_client()
+    try:
+        keys = [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:*")]
+        if keys:
+            await client.delete(*keys)
+    finally:
+        await client.aclose()

@@ -513,12 +513,12 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - model-service-1 PASS exit=0
 ## TASK-008: 自动恢复栅栏、两 PG 读取集合、SWEEP 对账与缺失证据恢复
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-007
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 自动恢复/编排, #3.6 接口, #3.7 故障矩阵; PRD FEAT-01/02
 - **Scenarios**: S-03, S-04, E-05, E-06, E-07, E-08, E-09, B-01, B-05, B-06
 - **Spec-Refs**: model/harness-model, worker/harness-worker#RULE-worker-001, time/harness-time#RULE-002, persistence/harness-data
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/model_control_recovery.py, apps/agent-runtime/src/muad_agent_runtime/application/model_control_sweep.py, apps/agent-runtime/src/muad_agent_runtime/main.py, tests/agent_runtime/test_model_control_recovery.py, tests/agent_runtime/test_model_control_sweep.py, tests/agent_runtime/test_model_control_missing_evidence.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/model_control_recovery.py, apps/agent-runtime/src/muad_agent_runtime/application/model_control_sweep.py, apps/agent-runtime/src/muad_agent_runtime/main.py, tests/agent_runtime/test_model_control_recovery.py, tests/agent_runtime/test_model_control_sweep.py, tests/agent_runtime/test_model_control_missing_evidence.py, apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_store.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_control_lua.py, apps/agent-runtime/src/muad_agent_runtime/metrics.py, tests/agent_runtime/test_capacity_webchat_capacity_settle.py, tests/agent_runtime/test_capacity_webchat_runtime_wiring.py, tests/architecture/test_capacity_webchat_runtime_gateway_metrics.py, tests/agent_runtime/model_control_support.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -553,10 +553,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现恢复 leader 与 READ COMMITTED 两阶段 SQL：配置行 `FOR UPDATE` 锁、另起语句 `UNION ALL` 两 PG 读取集合、有界流式读取、窗口/重放分类；释放 PG 锁后 `REBUILD_BEGIN/SEED/FINISH` 分批种子，仅初始 lease 有效 ACTIVE，过期 UNKNOWN（PG-first state UNKNOWN），dispatch 重置，replay-only 不计容量。
-- [ ] 实现 SWEEP：过期 ACTIVE + unknown:index 有界轮转批、批量 lease/routing/PG PK 查询；终态证据幂等内部对账释放（NOT_SENT 仅内部受信），无终态保守保留；本批无过期 ACTIVE 且无待核对 UNKNOWN（无候选）时不查 PG；未完成 UNKNOWN 不重复 UPDATE；不按年龄释放；evidence 清理顺序与 Redis occupancy/可用性保护。
-- [ ] 实现缺失证据分支：过期 ACTIVE 查无 PG evidence 不直接释放/不标 UNKNOWN，置 AUTO_RECOVERING 触发既有恢复；恢复栅栏等待在途 reserve 事务结束后重查，仍无证据排除预占/释放容量；PG 查询失败/事务未结束/证据存在（含 UNKNOWN）不直接释放。
-- [ ] 将恢复/维护循环接入 Runtime 启动与 leader 租约，保留无待对账项空闲零 evidence 查询与批量 RTT；测试真实 PG/Redis 双连接阻塞点/READ COMMITTED 可见性、两读取集合、ACTIVE/UNKNOWN/重建 UNKNOWN 对账、missing evidence 两分支、leader 失约/重试。
+- [x] 实现恢复 leader 与 READ COMMITTED 两阶段 SQL：配置行 `FOR UPDATE` 锁、另起语句 `UNION ALL` 两 PG 读取集合、有界流式读取、窗口/重放分类；释放 PG 锁后 `REBUILD_BEGIN/SEED/FINISH` 分批种子，仅初始 lease 有效 ACTIVE，过期 UNKNOWN（PG-first state UNKNOWN），dispatch 重置，replay-only 不计容量。
+- [x] 实现 SWEEP：过期 ACTIVE + unknown:index 有界轮转批、批量 lease/routing/PG PK 查询；终态证据幂等内部对账释放（NOT_SENT 仅内部受信），无终态保守保留；本批无过期 ACTIVE 且无待核对 UNKNOWN（无候选）时不查 PG；未完成 UNKNOWN 不重复 UPDATE；不按年龄释放；evidence 清理顺序与 Redis occupancy/可用性保护。
+- [x] 实现缺失证据分支：过期 ACTIVE 查无 PG evidence 不直接释放/不标 UNKNOWN，置 AUTO_RECOVERING 触发既有恢复；恢复栅栏等待在途 reserve 事务结束后重查，仍无证据排除预占/释放容量；PG 查询失败/事务未结束/证据存在（含 UNKNOWN）不直接释放。
+- [x] 将恢复/维护循环接入 Runtime 启动与 leader 租约，保留无待对账项空闲零 evidence 查询与批量 RTT；测试真实 PG/Redis 双连接阻塞点/READ COMMITTED 可见性、两读取集合、ACTIVE/UNKNOWN/重建 UNKNOWN 对账、missing evidence 两分支、leader 失约/重试。
 
 ### Spec Delta
 
@@ -577,11 +577,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T12:29:47.801Z] started tests=af5e1fd7cc56
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T12:46:00.074Z PASS commands=1/1 executed=1 deduped=0 elapsed=11994ms tests=af5e1fd7cc56 head=e331b06ea20c dirty=1
+  - recovery-1 PASS exit=0
 ## TASK-009: Console 配置行锁、既有 requires_drain 策略与 Redis 排空读取
 
 - **Status**: done

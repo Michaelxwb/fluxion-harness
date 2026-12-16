@@ -345,8 +345,9 @@ async def test_b222_sweep_marks_expired_active_unknown_without_releasing() -> No
         await client.zadd(active_expiry_key(tenant_id), {str(reservation.call_attempt_id): past_ms})
     finally:
         await client.aclose()
-    swept = await service.sweep_expired(tenant_id=tenant_id, limit=10)
-    assert len(swept) == 1 and swept[0].state == "UNKNOWN" and swept[0].released is False
+    report = await service.sweep_expired(tenant_id=tenant_id, limit=10)
+    assert report.expired_active == 1 and report.pg_marked_unknown == 1
+    assert report.released == 0
     assert (await _evidence(reservation.call_attempt_id)).state == "UNKNOWN"
     lease = await default_model_control_store().get_lease_fields(
         tenant_id, reservation.call_attempt_id

@@ -147,6 +147,17 @@ class SettleResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SettleSpec:
+    routing: ReservationRouting
+    epoch: int
+    lease_owner: str
+    outcome: str
+    usage: ModelTokenUsage | None = None
+    trusted_evidence: bool = False
+    retention_until_ms: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TombstoneCleanup:
     attempt_id: UUID
     reservation_id: UUID
@@ -159,6 +170,7 @@ class SweepBatch:
     unknown_scores: tuple[float, ...]
     unknown_next_cursor: float | None
     cleaned: tuple[UUID, ...]
+    unknown_next_cursor_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +235,28 @@ def _routing_from(raw: str | bytes | None) -> ReservationRouting:
         except UnicodeDecodeError as exc:
             raise ModelControlRejected("MODEL_CALL_LEASE_LOST") from exc
     return ReservationRouting.decode(raw)
+
+
+def _settle_result(
+    tenant_id: str, call_attempt_id: UUID, reply: Mapping[str, Any]
+) -> SettleResult:
+    return SettleResult(
+        tenant_id=tenant_id,
+        call_attempt_id=call_attempt_id,
+        state=str(reply["state"]),
+        released=bool(reply.get("released", False)),
+        outcome=(
+            None
+            if reply.get("outcome") in (None, "", "null")
+            else str(reply.get("outcome"))
+        ),
+        retained_until_ms=(
+            None
+            if reply.get("retention_until_ms") is None
+            else int(str(reply.get("retention_until_ms")))
+        ),
+        idempotent=bool(reply.get("idempotent", False)),
+    )
 
 
 class ModelControlRedisStore:
@@ -621,23 +655,114 @@ class ModelControlRedisStore:
             "retention_until_ms": retention_until_ms,
         }
         reply = await self._call("SETTLE", keys, payload)
-        return SettleResult(
-            tenant_id=tenant_id,
-            call_attempt_id=call_attempt_id,
-            state=str(reply["state"]),
-            released=bool(reply.get("released", False)),
-            outcome=(
-                None
-                if reply.get("outcome") in (None, "", "null")
-                else str(reply.get("outcome"))
-            ),
-            retained_until_ms=(
-                None
-                if reply.get("retention_until_ms") is None
-                else int(str(reply.get("retention_until_ms")))
-            ),
-            idempotent=bool(reply.get("idempotent", False)),
-        )
+        return _settle_result(tenant_id, call_attempt_id, reply)
+
+    async def settle_batch(
+        self, tenant_id: str, specs: Sequence[SettleSpec]
+    ) -> list[SettleResult | ModelControlRejected]:
+        """Run multiple explicit-KEYS SETTLE Lua calls in one pipelined round trip."""
+        if not specs:
+            return []
+        script = SCRIPTS["SETTLE"]
+        sha = self._sha["SETTLE"]
+        commands: list[tuple[str, list[str], str]] = []
+        for spec in specs:
+            routing = spec.routing
+            keys, ki = self._routing_keys(tenant_id, routing, settlement=True)
+            payload: dict[str, Any] = {
+                "ki": ki,
+                "attempt_id": _uuid(routing.call_attempt_id),
+                "epoch": spec.epoch,
+                "lease_owner": spec.lease_owner,
+                "owner_type": routing.owner_type,
+                "owner_id": _uuid(routing.owner_id),
+                "task_actor_user_id": (
+                    None
+                    if routing.task_actor_user_id is None
+                    else _uuid(routing.task_actor_user_id)
+                ),
+                "outcome": spec.outcome,
+                "usage_input": None if spec.usage is None else spec.usage.input_tokens,
+                "usage_output": None if spec.usage is None else spec.usage.output_tokens,
+                "trusted_evidence": spec.trusted_evidence,
+                "retention_until_ms": spec.retention_until_ms,
+            }
+            encoded = json.dumps(
+                payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
+            )
+            commands.append((sha, keys, encoded))
+        pipeline_factory = getattr(self._client, "pipeline", None)
+        if not callable(pipeline_factory):
+            results: list[SettleResult | ModelControlRejected] = []
+            for spec, (_sha, keys, encoded) in zip(specs, commands, strict=True):
+                routing = spec.routing
+                payload = json.loads(encoded)
+                try:
+                    reply = await self._call("SETTLE", keys, payload)
+                except ModelControlRejected as exc:
+                    results.append(exc)
+                else:
+                    results.append(_settle_result(tenant_id, routing.call_attempt_id, reply))
+            return results
+        try:
+            raw_results = await self._execute_settle_pipeline(
+                pipeline_factory, commands, use_eval=False, script=script
+            )
+        except RedisError as exc:
+            if type(exc).__name__ != "NoScriptError":
+                raise ModelControlUnavailable(type(exc).__name__) from exc
+            await self.preload_scripts()
+            try:
+                raw_results = await self._execute_settle_pipeline(
+                    pipeline_factory, commands, use_eval=False, script=script
+                )
+            except (RedisError, RedisClusterException, OSError) as inner:
+                raise ModelControlUnavailable(type(inner).__name__) from inner
+        except (RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        results = []
+        for spec, raw in zip(specs, raw_results, strict=True):
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            if not isinstance(raw, str):
+                raise ModelControlUnavailable("invalid_lua_reply")
+            try:
+                decoded = json.loads(raw)
+            except ValueError as exc:
+                raise ModelControlUnavailable("invalid_lua_json") from exc
+            if not isinstance(decoded, Mapping):
+                raise ModelControlUnavailable("invalid_lua_reply")
+            routing = spec.routing
+            if not decoded.get("ok", False):
+                code = str(decoded.get("code") or "CONTROL_UNAVAILABLE")
+                reason = decoded.get("reason")
+                results.append(
+                    ModelControlRejected(
+                        code, reason=None if reason is None else str(reason)
+                    )
+                )
+            else:
+                results.append(
+                    _settle_result(tenant_id, routing.call_attempt_id, decoded)
+                )
+        return results
+
+    async def _execute_settle_pipeline(
+        self,
+        pipeline_factory: Any,
+        commands: Sequence[tuple[str, list[str], str]],
+        *,
+        use_eval: bool,
+        script: str,
+    ) -> list[Any]:
+        pipe = pipeline_factory(transaction=False)
+        for sha, keys, encoded in commands:
+            if use_eval:
+                pipe.execute_command("EVAL", script, len(keys), *keys, encoded)
+            else:
+                pipe.execute_command("EVALSHA", sha, len(keys), *keys, encoded)
+        result = await pipe.execute()
+        return list(result) if isinstance(result, (list, tuple)) else []
 
     async def mark_unknown(
         self,
@@ -665,6 +790,7 @@ class ModelControlRedisStore:
         *,
         limit: int = 50,
         unknown_cursor: float | None = None,
+        unknown_cursor_id: UUID | None = None,
         cleanup: Sequence[TombstoneCleanup] = (),
     ) -> SweepBatch:
         if not 1 <= limit <= 1000:
@@ -695,6 +821,9 @@ class ModelControlRedisStore:
             "ki": {"meta": 1, "active": 2, "unknown_index": 3, "settled_index": 4},
             "limit": limit,
             "unknown_cursor": unknown_cursor,
+            "unknown_cursor_id": (
+                None if unknown_cursor_id is None else _uuid(unknown_cursor_id)
+            ),
             "cleanup": cleanup_payload,
         }
         reply = await self._call("SWEEP_EXPIRED", keys, payload)
@@ -708,7 +837,167 @@ class ModelControlRedisStore:
                 else float(reply["unknown_next_cursor"])
             ),
             cleaned=tuple(UUID(str(item)) for item in _list(reply.get("cleaned"))),
+            unknown_next_cursor_id=(
+                None
+                if reply.get("unknown_next_cursor_id") in (None, "")
+                else UUID(str(reply["unknown_next_cursor_id"]))
+            ),
         )
+
+    async def server_time_ms(self) -> int:
+        """Redis server TIME (milliseconds) for recovery/classification boundaries."""
+        try:
+            raw = await self._client.execute_command("TIME")
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+            raise ModelControlUnavailable("invalid_redis_time")
+        try:
+            seconds = int(raw[0])
+            micros = int(raw[1])
+        except (TypeError, ValueError) as exc:
+            raise ModelControlUnavailable("invalid_redis_time") from exc
+        return seconds * 1000 + micros // 1000
+
+    async def server_run_id(self) -> str:
+        try:
+            raw = await self._client.execute_command("INFO", "server")
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        if not isinstance(raw, str):
+            raise ModelControlUnavailable("invalid_redis_info")
+        marker = "run_id:"
+        start = raw.find(marker)
+        if start < 0:
+            raise ModelControlUnavailable("invalid_redis_info")
+        value = raw[start + len(marker) :].splitlines()[0].strip()
+        if not value:
+            raise ModelControlUnavailable("invalid_redis_info")
+        return value
+
+    async def control_needs_recovery(self, tenant_id: str) -> bool:
+        meta = await self.get_meta(tenant_id)
+        if not meta:
+            return True
+        if meta.get("schema") != "v1" or meta.get("control_state") != "READY":
+            return True
+        return meta.get("server_run_id") != await self.server_run_id()
+
+    async def get_meta(self, tenant_id: str) -> dict[str, str]:
+        key = meta_key(tenant_id)
+        validate_script_keys((key,), tenant_id=tenant_id)
+        try:
+            raw = await self._client.hgetall(key)
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        return _decode_fields(raw)
+
+    async def clear_control_state_for_rebuild(self, tenant_id: str) -> int:
+        """Delete stale non-meta/non-leader tenant control keys before seeding."""
+        prefix = f"muad:modelctl:{{{tenant_id}}}:"
+        meta = meta_key(tenant_id)
+        deleted = 0
+        scan_iter = getattr(self._client, "scan_iter", None)
+        try:
+            keys: list[str] = []
+            if callable(scan_iter):
+                async for key in scan_iter(match=prefix + "*", count=200):
+                    text_key = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                    keys.append(text_key)
+            else:
+                cursor = "0"
+                while True:
+                    reply = await self._client.execute_command(
+                        "SCAN", cursor, "MATCH", prefix + "*", "COUNT", 200
+                    )
+                    cursor = reply[0].decode("utf-8") if isinstance(reply[0], bytes) else str(reply[0])
+                    batch = reply[1] if len(reply) > 1 else []
+                    for key in batch:
+                        keys.append(key.decode("utf-8") if isinstance(key, bytes) else str(key))
+                    if cursor == "0":
+                        break
+            to_delete = [
+                key for key in keys
+                if key != meta and not key.startswith(prefix + "leader:")
+            ]
+            for offset in range(0, len(to_delete), 200):
+                chunk = to_delete[offset : offset + 200]
+                try:
+                    deleted += int(await self._client.execute_command("DEL", *chunk))
+                except (RedisError, RedisClusterException, OSError) as exc:
+                    raise ModelControlUnavailable(type(exc).__name__) from exc
+            return deleted
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+
+    async def get_lease_fields_batch(
+        self, tenant_id: str, attempt_ids: Sequence[UUID]
+    ) -> dict[UUID, dict[str, str]]:
+        ids = list(dict.fromkeys(attempt_ids))
+        if not ids:
+            return {}
+        for attempt_id in ids:
+            validate_script_keys((lease_key(tenant_id, attempt_id),), tenant_id=tenant_id)
+        try:
+            pipeline_factory = getattr(self._client, "pipeline", None)
+            if callable(pipeline_factory):
+                pipe = pipeline_factory(transaction=False)
+                for attempt_id in ids:
+                    pipe.hgetall(lease_key(tenant_id, attempt_id))
+                replies = await pipe.execute()
+            else:
+                replies = []
+                for attempt_id in ids:
+                    replies.append(
+                        await self._client.execute_command(
+                            "HGETALL", lease_key(tenant_id, attempt_id)
+                        )
+                    )
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        result: dict[UUID, dict[str, str]] = {}
+        for attempt_id, raw in zip(ids, replies, strict=True):
+            fields = _decode_fields(raw)
+            if fields:
+                result[attempt_id] = fields
+        return result
+
+    async def list_settled_tombstones(
+        self, tenant_id: str, *, limit: int
+    ) -> list[TombstoneCleanup]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be 1..1000")
+        key = settled_index_key(tenant_id)
+        validate_script_keys((key,), tenant_id=tenant_id)
+        try:
+            reply = await self._client.execute_command(
+                "ZRANGE", key, 0, limit - 1
+            )
+        except (RedisError, RedisClusterException, OSError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        attempt_ids = []
+        for item in reply if isinstance(reply, list) else []:
+            text = item.decode("utf-8") if isinstance(item, bytes) else str(item)
+            try:
+                attempt_ids.append(UUID(text))
+            except ValueError as exc:
+                raise ModelControlUnavailable("invalid_settled_cursor") from exc
+        fields = await self.get_lease_fields_batch(tenant_id, attempt_ids)
+        result: list[TombstoneCleanup] = []
+        for attempt_id in attempt_ids:
+            lease = fields.get(attempt_id)
+            if not lease or lease.get("state") != "SETTLED":
+                continue
+            reservation = lease.get("reservation_id")
+            if not reservation:
+                continue
+            try:
+                result.append(TombstoneCleanup(attempt_id, UUID(reservation)))
+            except ValueError as exc:
+                raise ModelControlUnavailable("invalid_reservation_id") from exc
+        return result
 
     async def rebuild_begin(self, tenant_id: str, *, recovery_id: str) -> RebuildState:
         if not recovery_id.strip():
@@ -889,6 +1178,17 @@ class ModelControlRedisStore:
             await close()
 
 
+def _decode_fields(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        (k.decode("utf-8") if isinstance(k, bytes) else str(k)): (
+            v.decode("utf-8") if isinstance(v, bytes) else str(v)
+        )
+        for k, v in raw.items()
+    }
+
+
 def _list(value: Any) -> list[Any]:
     if isinstance(value, list):
         return value
@@ -910,6 +1210,7 @@ __all__ = [
     "RenewGrant",
     "ReserveGrant",
     "ReserveSpec",
+    "SettleSpec",
     "SettleResult",
     "SweepBatch",
     "TombstoneCleanup",

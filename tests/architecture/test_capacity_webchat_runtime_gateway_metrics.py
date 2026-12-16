@@ -129,6 +129,7 @@ ALLOWED_LABEL_NAMES = frozenset(
         "generation",
         # 事件批大小桶：固定上界，低基数。
         "bucket",
+        "source_kind",
     }
 )
 SENSITIVE_LABEL_MARKERS = (
@@ -647,8 +648,11 @@ def test_b298_runtime_model_capacity_settlement_and_unknown_are_visible() -> Non
     ), "UNKNOWN retention must stay explicit"
     renew = _class_method(tree, "ModelControlService", "renew")
     assert _metric_references(renew, "MODEL_LEASE_LOST_METRIC") >= 1
-    sweep = _class_method(tree, "ModelControlService", "sweep_expired")
-    assert _metric_references(sweep, "MODEL_SWEEP_METRIC") >= 1
+    sweep_source = (
+        ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/model_control_sweep.py"
+    )
+    sweep_tree = _parse_source(sweep_source)
+    assert _metric_references(sweep_tree, "MODEL_SWEEP_METRIC") >= 1
 
 
 def test_b298_runtime_event_stream_and_fencing_are_visible() -> None:
