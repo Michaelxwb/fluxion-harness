@@ -426,21 +426,43 @@ class WorkspaceStore:
         workspace_dir, data_dir, output_dir = self._directory_paths(
             tenant_id, user_id, agent_id, execution_id
         )
-        record = await self._metadata.acquire(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            execution_id=execution_id,
-            run_id=run_id,
-            task_id=task_id,
-            lease_sec=lease_sec,
-        )
+        combined = getattr(self._metadata, "acquire_with_quota", None)
+        warning: WorkspaceQuotaWarning | None = None
+        combined_used = False
+        if callable(combined):
+            try:
+                record, warning = await combined(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    execution_id=execution_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    lease_sec=lease_sec,
+                    quota=None if quota_exempt else self._quota,
+                    quota_exempt=quota_exempt,
+                )
+            except WorkspaceQuotaExceeded as exc:
+                self._log_quota_rejected(exc, tenant_id, user_id, agent_id)
+                raise
+            combined_used = True
+        else:
+            record = await self._metadata.acquire(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                agent_id=agent_id,
+                execution_id=execution_id,
+                run_id=run_id,
+                task_id=task_id,
+                lease_sec=lease_sec,
+            )
         try:
             if prepare is not None:
                 await self._prepare_workspace(record.workspace_id, workspace_dir, prepare)
-            warning = await self._ensure_quota(
-                record, tenant_id, user_id, agent_id, quota_exempt=quota_exempt
-            )
+            if not combined_used:
+                warning = await self._ensure_quota(
+                    record, tenant_id, user_id, agent_id, quota_exempt=quota_exempt
+                )
             data_dir.mkdir(parents=True, exist_ok=True)
             output_dir.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError) as exc:
@@ -464,7 +486,7 @@ class WorkspaceStore:
             except Exception as exc:  # noqa: BLE001 - 保留原取消，清理失败可见
                 logger.warning("workspace_prepare_failed_during_cancel error=%s", type(exc).__name__)
             raise
-        await self._refresh_usage(workspace_id, directory)
+        return None
 
     def _directory_paths(
         self, tenant_id: str, user_id: str, agent_id: str, execution_id: str
@@ -526,6 +548,24 @@ class WorkspaceStore:
     async def release(self, lease: WorkspaceLease) -> None:
         await self._metadata.release(lease.id)
 
+    async def finish(self, lease: WorkspaceLease) -> WorkspaceUsage | None:
+        """执行收尾：扫描 usage 与释放租约合并（支持的事务适配器内一次短事务）。"""
+        usage: WorkspaceUsage | None = None
+        if self._usage is not None:
+            usage = await asyncio.to_thread(
+                scan_workspace_usage,
+                lease.workspace_dir,
+                file_limit=self._layout.file_limit,
+            )
+        combined = getattr(self._metadata, "finish_lease", None)
+        if callable(combined):
+            await combined(lease.id, lease.workspace_id, usage)
+            return usage
+        if usage is not None and self._usage is not None:
+            await self._usage.record_usage(lease.workspace_id, usage)
+        await self._metadata.release(lease.id)
+        return usage
+
     async def _ensure_quota(
         self,
         record: WorkspaceLeaseRecord,
@@ -547,21 +587,7 @@ class WorkspaceStore:
         try:
             self._quota.ensure_allowed(workspace_usage, user_usage)
         except WorkspaceQuotaExceeded as exc:
-            logger.warning(
-                "workspace_quota_exceeded",
-                extra={
-                    "tenant_id": tenant_id,
-                    "user_id": str(user_id),
-                    "agent_id": str(agent_id),
-                    "reason": exc.reason,
-                    "size_bytes": exc.size_bytes,
-                    "file_count": exc.file_count,
-                    "user_size_bytes": exc.user_size_bytes,
-                    "user_file_count": exc.user_file_count,
-                },
-            )
-            if self._on_quota_rejected is not None:
-                self._on_quota_rejected()
+            self._log_quota_rejected(exc, tenant_id, user_id, agent_id)
             raise
         warning = self._quota.warning(workspace_usage, user_usage)
         if warning is not None:
@@ -576,6 +602,25 @@ class WorkspaceStore:
                 },
             )
         return warning
+
+    def _log_quota_rejected(
+        self, exc: WorkspaceQuotaExceeded, tenant_id: str, user_id: str, agent_id: str
+    ) -> None:
+        logger.warning(
+            "workspace_quota_exceeded",
+            extra={
+                "tenant_id": tenant_id,
+                "user_id": str(user_id),
+                "agent_id": str(agent_id),
+                "reason": exc.reason,
+                "size_bytes": exc.size_bytes,
+                "file_count": exc.file_count,
+                "user_size_bytes": exc.user_size_bytes,
+                "user_file_count": exc.user_file_count,
+            },
+        )
+        if self._on_quota_rejected is not None:
+            self._on_quota_rejected()
 
     async def _release_quietly(self, lease_id: uuid.UUID) -> None:
         try:

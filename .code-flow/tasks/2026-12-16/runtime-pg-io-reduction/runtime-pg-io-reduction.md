@@ -829,12 +829,12 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ## TASK-013: Workspace 两事务与 Draft Shell Console PG 占用/绝对期限
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 Draft 占用迁移, #3.6 接口, #3.7 RISK-07; PRD FEAT-03
 - **Scenarios**: S-08, E-03, B-06
 - **Spec-Refs**: persistence/harness-data, test/harness-test#RULE-test-001, secret/harness-secret
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/infrastructure/draft_test_workspace.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/workspace_store.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/workspace_shell.py, apps/console-platform/backend/src/muad_console_platform/api/internal_skill_drafts.py, apps/console-platform/backend/src/muad_console_platform/application/skill_draft_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_draft_store.py, tests/agent_runtime/test_draft_shell_occupancy.py, tests/agent_runtime/test_workspace_lifecycle_transactions.py, tests/console_platform/test_draft_test_occupancy.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/infrastructure/draft_test_workspace.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/workspace_store.py, apps/agent-runtime/src/muad_agent_runtime/application/draft_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/workspace_shell.py, apps/console-platform/backend/src/muad_console_platform/api/internal_skill_drafts.py, apps/console-platform/backend/src/muad_console_platform/application/skill_draft_service.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/skill_draft_store.py, tests/agent_runtime/test_draft_shell_occupancy.py, tests/agent_runtime/test_workspace_lifecycle_transactions.py, tests/console_platform/test_draft_test_occupancy.py, packages/agent-core/src/muad_agent_core/skill/draft_shell.py, packages/agent-core/src/muad_agent_core/sandbox/workspace.py, packages/agent-core/src/muad_agent_core/sandbox/workspace_shell.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_draft_client.py, apps/agent-runtime/src/muad_agent_runtime/application/skill_tools.py, apps/agent-worker/src/muad_agent_worker/infrastructure/workspace_store.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/agentic_skills.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -869,10 +869,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现 Console dump 草稿测试占用服务/内部 HTTP acquire/release：短事务锁草稿行、校验未删/无未过期占用、写专用字段并返回归档、compare-token release、过期回收；删除/归档同锁 busy。
-- [ ] 替换 Runtime SqlDraftTestWorkspaceStore 跨 Shell `session.begin()/advisory xact lock` 为 Console 调用；计算并传递完整受保护链路的绝对 deadline，执行前检查剩余、缩减 timeout/超时停止、失败清理；移除 Redis draft lease 全部引用。
-- [ ] 合并 WorkspaceStore acquire+quota 与 finish usage+release 事务；usage 未变化不做无效 UPDATE；FS 失败有界补偿、配额显式错误与 revision CAS 保持。
-- [ ] 测试真实 PG/Console/Runtime：长命令期间无长事务/idle-in-tx、并发 acquire/delete/archive busy、过期/崩溃/token compare、绝对期限覆盖准备/回写、配额/usage 事务计数与无 Redis draft key 依赖。
+- [x] 实现 Console dump 草稿测试占用服务/内部 HTTP acquire/release：短事务锁草稿行、校验未删/无未过期占用、写专用字段并返回归档、compare-token release、过期回收；删除/归档同锁 busy。
+- [x] 替换 Runtime SqlDraftTestWorkspaceStore 跨 Shell `session.begin()/advisory xact lock` 为 Console 调用；计算并传递完整受保护链路的绝对 deadline，执行前检查剩余、缩减 timeout/超时停止、失败清理；移除 Redis draft lease 全部引用。
+- [x] 合并 WorkspaceStore acquire+quota 与 finish usage+release 事务；usage 未变化不做无效 UPDATE；FS 失败有界补偿、配额显式错误与 revision CAS 保持。
+- [x] 测试真实 PG/Console/Runtime：长命令期间无长事务/idle-in-tx、并发 acquire/delete/archive busy、过期/崩溃/token compare、绝对期限覆盖准备/回写、配额/usage 事务计数与无 Redis draft key 依赖。
 
 ### Spec Delta
 
@@ -883,11 +883,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T10:43:14.977Z] started tests=68c3f6d982e3
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T10:43:23.677Z PASS commands=1/1 executed=1 deduped=0 elapsed=8573ms tests=68c3f6d982e3 head=1493767eddfd dirty=1
+  - draft-workspace-1 PASS exit=0
 ## TASK-014: 终态/准入/通知/计数/记忆入队 SQL 合并与失败路径 append_many
 
 - **Status**: draft

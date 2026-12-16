@@ -488,11 +488,7 @@ class AgenticSkillTools:
     async def _release(self, lease: WorkspaceLease) -> None:
         assert self._workspace_store is not None
         try:
-            await self._workspace_store.refresh_usage(lease)
-        except Exception as exc:  # noqa: BLE001 - 统计失败不得覆盖执行结果
-            logger.warning("agentic_skill_usage_refresh_failed", extra={"error": type(exc).__name__})
-        try:
-            await self._workspace_store.release(lease)
+            await self._workspace_store.finish(lease)
         except Exception as exc:  # noqa: BLE001 - 释放失败不得覆盖执行结果
             logger.warning("agentic_skill_workspace_release_failed", extra={"error": type(exc).__name__})
 

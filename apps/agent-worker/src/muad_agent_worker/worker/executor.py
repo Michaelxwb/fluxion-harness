@@ -491,15 +491,7 @@ class SkillTaskExecutor:
     async def _finish_workspace(self, lease: WorkspaceLease) -> None:
         assert self._workspace_store is not None
         try:
-            await self._workspace_store.refresh_usage(lease)
-        except Exception as exc:  # noqa: BLE001 - 统计失败不得覆盖执行结果
-            logger.warning(
-                "skill_workspace_usage_refresh_failed execution_id=%s error=%s",
-                lease.execution_id,
-                type(exc).__name__,
-            )
-        try:
-            await self._workspace_store.release(lease)
+            await self._workspace_store.finish(lease)
         except Exception as exc:  # noqa: BLE001 - 释放失败不得覆盖执行结果
             logger.warning(
                 "skill_workspace_release_failed execution_id=%s error=%s",
