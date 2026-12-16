@@ -240,10 +240,12 @@ def _response_error(response: httpx.Response) -> DraftShellError:
     code = payload.get("code") if isinstance(payload, dict) else None
     message = payload.get("msg") if isinstance(payload, dict) else None
     data = payload.get("data") if isinstance(payload, dict) else None
+    error_code = code if isinstance(code, str) and code else "COMMON_INTERNAL_ERROR"
     return DraftShellError(
-        code if isinstance(code, str) and code else "COMMON_INTERNAL_ERROR",
+        error_code,
         message if isinstance(message, str) and message else f"console returned HTTP {response.status_code}",
         data=data if isinstance(data, dict) else None,
+        retryable=True if error_code == "DRAFT_TEST_BUSY" else None,
     )
 
 

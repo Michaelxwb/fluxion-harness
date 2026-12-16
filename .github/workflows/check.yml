@@ -58,11 +58,11 @@ jobs:
       matrix:
         shard:
           - name: fast
-            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/contracts tests/frontend tests/architecture tests/agent_core tests/tools tests/test_*.py'
+            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/contracts tests/frontend tests/architecture tests/agent_core tests/tools tests/common tests/im_core tests/message_delivery tests/platform_sdk tests/skills tests/test_*.py'
           - name: runtime
             command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/agent_runtime tests/sdk'
           - name: console
-            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/gateway tests/console_auth tests/console_channel tests/console_internal tests/console_mcp tests/console_platform tests/console_skill tests/console_tasks tests/e2e'
+            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/gateway tests/console_auth tests/console_channel tests/console_internal tests/console_mcp tests/console_platform tests/console_skill tests/console_tasks tests/im_connector tests/e2e'
           - name: worker
             command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/agent_worker && uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/capacity && uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/migrations'
     services:
@@ -163,6 +163,10 @@ jobs:
             paths: "tests/acceptance/capacity"
           - name: task_schedule
             paths: "tests/acceptance/task_schedule"
+          - name: msswweb
+            paths: "tests/acceptance/msswweb"
+          - name: user_skill_sandbox
+            paths: "tests/acceptance/user_skill_sandbox"
           - name: redis_cluster
             paths: "tests/acceptance/redis_cluster"
           - name: rest
@@ -227,6 +231,9 @@ jobs:
         run: uv run python scripts/clean_acceptance_claims.py
       - name: 预建干净检出缺失的 .data 挂载目录
         run: mkdir -p .data/artifacts .data/skill-cache
+      - name: 构建 user_skill_sandbox 测试基础镜像（Python 3.12 + Node 24 + bwrap）
+        if: matrix.shard.name == 'user_skill_sandbox'
+        run: docker build --platform linux/amd64 -t fx-sandbox-test:local -f tests/acceptance/user_skill_sandbox/fixtures/sandbox_test/Dockerfile .
       - name: 启动真实 3M3R Redis Cluster
         if: matrix.shard.name == 'redis_cluster'
         run: ./scripts/ci/start_redis_cluster.sh

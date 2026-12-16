@@ -552,11 +552,18 @@ class WorkspaceStore:
         """执行收尾：扫描 usage 与释放租约合并（支持的事务适配器内一次短事务）。"""
         usage: WorkspaceUsage | None = None
         if self._usage is not None:
-            usage = await asyncio.to_thread(
-                scan_workspace_usage,
-                lease.workspace_dir,
-                file_limit=self._layout.file_limit,
-            )
+            try:
+                usage = await asyncio.to_thread(
+                    scan_workspace_usage,
+                    lease.workspace_dir,
+                    file_limit=self._layout.file_limit,
+                )
+            except Exception as exc:  # noqa: BLE001 - 统计失败保留旧 usage，租约仍须释放
+                logger.warning(
+                    "workspace_usage_scan_failed execution_id=%s error=%s",
+                    lease.execution_id,
+                    type(exc).__name__,
+                )
         combined = getattr(self._metadata, "finish_lease", None)
         if callable(combined):
             await combined(lease.id, lease.workspace_id, usage)

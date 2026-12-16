@@ -136,6 +136,9 @@ class SqlDraftTestWorkspaceStore:
                 run_id=request.run_id,
                 lease_sec=max(DEFAULT_WORKSPACE_LEASE_SEC, remaining + 30.0),
                 prepare=prepare,
+                # reset 会清空本 Draft 的测试数据，库内旧 usage 已不代表 reset 后的目录；
+                # 本次放行，finish 扫描并回写新 usage，后续调用继续按配额闸门检查。
+                quota_exempt=request.reset_data,
             )
         except WorkspaceError as exc:
             raise DraftShellError(exc.code, str(exc)) from exc

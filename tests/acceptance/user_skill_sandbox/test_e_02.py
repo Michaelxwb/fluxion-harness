@@ -43,6 +43,13 @@ def _docker_image() -> str | None:
     docker = _docker_binary()
     if docker is None:
         return None
+    if not configured:
+        from tests.acceptance.user_skill_sandbox.sandboxed_support import probe_image
+
+        try:
+            return probe_image()
+        except RuntimeError:
+            pass
     for image in candidates:
         assert image is not None
         completed = subprocess.run(

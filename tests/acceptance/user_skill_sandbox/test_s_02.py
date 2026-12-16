@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 from muad_agent_core.skill.draft_shell import DraftShellApplyResult, DraftShellChange, DraftShellRequest
+from muad_agent_core.tools import ToolCall
 from muad_agent_runtime.application.draft_shell import build_draft_shell_runner
 from muad_agent_runtime.application.skill_draft_client import ConsoleDraftShellClient
 from muad_agent_runtime.application.skill_tools import DraftShellContext, SkillToolSet
@@ -100,6 +101,11 @@ async def shell_env(internal_client: Any, draft_tenant: Any, session_factory: An
         workspaces=SqlDraftTestWorkspaceStore(
             build_workspace_store(SharedSettings(), session_factory_provider=lambda: session_factory),
             lambda: session_factory,
+            occupancy_client=ConsoleDraftShellClient(
+                base_url="http://test",
+                service_token=INTERNAL_TOKEN,
+                client=internal_client,
+            ),
         ),
     )
 
@@ -144,7 +150,11 @@ async def _call_shell(
         arguments["timeout_sec"] = timeout_sec
     if reset_data:
         arguments["reset_data"] = True
-    return json.loads(await toolset.skill_draft_shell(arguments, call_id=f"call-{uuid.uuid4().hex[:8]}"))
+    call = ToolCall(
+        call_id=f"call-{uuid.uuid4().hex[:8]}", name="execute", arguments=arguments
+    )
+    result = await toolset.skill_draft_shell(arguments, call=call)
+    return json.loads(result.content)
 
 
 async def _seed(env: ShellEnv, files: dict[str, str], *, key: str = "s02-draft") -> tuple[str, int]:
@@ -274,12 +284,9 @@ class _InterleavingStore:
         self._inner = inner
         self._env = env
         self._draft_id = draft_id
-        self._archive_revision = 0
 
     async def fetch_archive(self, request: DraftShellRequest):
-        archive = await self._inner.fetch_archive(request)
-        self._archive_revision = archive.revision
-        return archive
+        return await self._inner.fetch_archive(request)
 
     async def apply_changes(
         self,
@@ -289,6 +296,13 @@ class _InterleavingStore:
         changes: list[DraftShellChange] | tuple[DraftShellChange, ...],
         deletions: list[str] | tuple[str, ...],
     ) -> DraftShellApplyResult:
+        metadata = await draft_metadata(
+            self._env.client,
+            tenant_id=self._env.tenant_id,
+            owner_user_id=self._env.owner_user_id,
+            draft_id=self._draft_id,
+        )
+        assert metadata.status_code == 200, metadata.text
         response = await write_file(
             self._env.client,
             tenant_id=self._env.tenant_id,
@@ -296,7 +310,7 @@ class _InterleavingStore:
             draft_id=self._draft_id,
             path="external.txt",
             content="external writer",
-            expected_revision=self._archive_revision,
+            expected_revision=int(metadata.json()["data"]["revision"]),
         )
         assert response.status_code == 200, response.text
         return await self._inner.apply_changes(
@@ -546,6 +560,11 @@ async def test_s02_quota_counts_test_data_and_reset_recovers(
         workspaces=SqlDraftTestWorkspaceStore(
             build_workspace_store(settings, session_factory_provider=lambda: session_factory),
             lambda: session_factory,
+            occupancy_client=ConsoleDraftShellClient(
+                base_url="http://test",
+                service_token=INTERNAL_TOKEN,
+                client=shell_env.client,
+            ),
         ),
     )
     draft_id = await _stateful_draft(env, "quota-state")
