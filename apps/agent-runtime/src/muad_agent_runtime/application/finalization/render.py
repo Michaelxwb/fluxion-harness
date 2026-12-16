@@ -78,7 +78,7 @@ def disclosure_locale(text: str, *, fallback: str | None = "zh-CN") -> str:
     the host-appended note must not contradict the body with the platform default.
     Clearly mixed/ambiguous bodies keep the frozen run/default locale.
     """
-    cjk = sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
+    cjk = sum(1 for char in text if 0x4E00 <= ord(char) <= 0x9FFF)
     latin = sum(1 for char in text if char.isascii() and char.isalpha())
     if cjk >= 8 and latin <= cjk * 2:
         return "zh-CN"
