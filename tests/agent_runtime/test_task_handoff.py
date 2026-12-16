@@ -31,6 +31,7 @@ from muad_agent_runtime.application.task_tools import (
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.infrastructure.models.task import (
+    DeliveryRoute,
     TaskDelivery,
     TaskExecution,
     TaskSchedule,
@@ -266,14 +267,19 @@ async def test_b123_async_skill_tool_submits_task_with_frozen_snapshot() -> None
     assert task.execution_snapshot_json["skills"][0]["artifact_id"] == str(skill.artifact_id)
     assert task.skill_execution_mode == str(skill.execution_mode)
     assert task.completion_mode == str(CompletionMode.DETACH), "Run 侧 ASYNC 恒为后台任务"
+    assert task.immediate_route_id is not None, "后台任务冻结 Run 的 delivery route"
     async with worker_session_factory()() as session:
+        route = await session.get(DeliveryRoute, task.immediate_route_id)
         deliveries = list(
             await session.scalars(
                 select(TaskDelivery).where(TaskDelivery.execution_id == task.id)
             )
         )
-    assert len(deliveries) == 1, "后台任务按 Run 的 delivery route 独立投递"
-    assert deliveries[0].delivery_kind == "PUSH"
+    assert route is not None
+    assert (route.channel, route.bot_id, route.external_user_id) == (
+        "WECOM", "bot-1", "wotv-1",
+    )
+    assert deliveries == [], "外部目标由终态 task_message_outbox 交接，不在提交时建 task_delivery"
     assert task.max_attempts == 1
     assert task.deadline_at > datetime.now(UTC), "后台任务按 Task deadline 收尾，不再依赖 Run 期限"
 

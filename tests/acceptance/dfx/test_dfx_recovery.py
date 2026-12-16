@@ -387,7 +387,7 @@ def _sigkill_reclaim_arm(
     tmp_path: Path,
     start: Callable[..., ServiceProcess],
     spec: TaskSpec,
-) -> uuid.UUID:
+) -> tuple[uuid.UUID, ServiceProcess]:
     """E-04 主链：真实 SIGKILL 一个持有租约的 Worker → 租约过期 → 另一个真实 Worker 接手。"""
     victim = start(
         "worker-victim",
@@ -412,10 +412,10 @@ def _sigkill_reclaim_arm(
     before_expiry = cast(dict[str, Any], read_task_row(task_id))
     assert before_expiry["lease_owner"] == victim_owner, "被杀后租约不应立即易主"
     # 接手者用基座默认租约（30s/心跳 1s，30x 余量）：它要长期持有这一行，租约太短会被负载惊扰。
-    start("worker-survivor")
+    survivor = start("worker-survivor")
     _await_lease_expired_or_reclaimed(task_id, timeout_sec=RECOVERY_LEASE_SEC + 30.0)
     _assert_sigkill_reclaim(task_id, victim_owner=victim_owner, last_heartbeat_at=last_heartbeat_at)
-    return task_id
+    return task_id, survivor
 
 
 def _grant_crash_retry_budget(task_id: uuid.UUID, *, attempts: int = 3) -> None:
@@ -452,6 +452,10 @@ def _stale_write_control_sample(
     start: Callable[..., ServiceProcess],
 ) -> None:
     """「过期执行者晚到写入」对照样本：同一终态写路径 × 有效租约（正例）/ 过期租约（负例）。"""
+    # 维护循环独立于执行槽：正常 30s 拍点可能在租约刚过期时就把行重排（QUEUED 无 lease），
+    # 让「过期但仍 RUNNING 归旧主」的瞬态不可观测。先起一个长回收间隔的 Worker 占住槽并
+    # 保持过期态稳定，完成晚到写入断言后再换回正常 Worker 回收/接手。
+    blocker_worker = start("worker-blocker", RUN_REAPER_INTERVAL_SEC="3600")
     # 让唯一存活的 Worker 忙于一条长任务，使样本的 claim 在窗口内可控（claim 本身仍走生产实现）。
     blocker_id = _submit(live_stack, http, spec, sleep_sec=BLOCKER_SLEEP_SEC, probe="blocker")
     _await_row(
@@ -499,6 +503,8 @@ def _stale_write_control_sample(
 
     # 存活 Worker 空出手来后按 lease 过期 reclaim 这一行并重新领取（产生新终态）。
     _await_status(blocker_id, "COMPLETED", timeout_sec=TERMINAL_TIMEOUT_SEC)
+    blocker_worker.stop()
+    start("worker-reclaimer")
     revived = _await_status(stale_id, "COMPLETED", timeout_sec=TERMINAL_TIMEOUT_SEC)
     assert revived["attempt"] == 2 and revived["result_json"]["probe"] == "stale"
     assert count_task_events(stale_id, "RECLAIMED") == 1
@@ -524,7 +530,8 @@ def test_e04_sigkill_worker_is_reclaimed_and_stale_write_is_refused(
     """[E-04] 真实 SIGKILL → 租约过期 → 另一 Worker reclaim；过期执行者的晚到写入被 CAS 拒绝。"""
     spec = resolve_task_spec(live_stack, http)
     with swapped_workers(live_stack, tmp_path) as start:
-        killed_id = _sigkill_reclaim_arm(live_stack, http, tmp_path, start, spec)
+        killed_id, survivor = _sigkill_reclaim_arm(live_stack, http, tmp_path, start, spec)
+        survivor.stop()
         _stale_write_control_sample(live_stack, http, spec, start)
     await_no_extra_services()
     assert count_rows("task.task_execution", live_stack.tenant_id, "id = :id", {"id": killed_id}) == 1

@@ -13,8 +13,8 @@ from typing import Any, cast
 
 import sqlalchemy as sa
 from muad_agent_worker.infrastructure.models.task import (
-    TaskDelivery,
     TaskExecution,
+    TaskMessageOutbox,
     TaskSchedule,
     TaskScheduleRevision,
 )
@@ -177,20 +177,20 @@ async def test_e03_deadline_sweep_cas_failed_and_delivery_by_intent(
         assert refreshed.error_code == TASK_DEADLINE_EXCEEDED
 
     async with tenant.session_factory() as session:
-        deliveries = list(
+        outboxes = list(
             (
                 await session.scalars(
-                    sa.select(TaskDelivery).where(
-                        TaskDelivery.execution_id.in_([pushed.id, silent.id])
+                    sa.select(TaskMessageOutbox).where(
+                        TaskMessageOutbox.task_id.in_([pushed.id, silent.id])
                     )
                 )
             ).all()
         )
-    assert len(deliveries) == 1, "只有 PUSH Revision 产生投递意图"
-    delivery = deliveries[0]
-    assert delivery.execution_id == pushed.id
-    assert delivery.delivery_kind == "PUSH" and delivery.status == "PENDING"
-    assert delivery.delivery_key == f"execution:{pushed.id}:final"
+    assert len(outboxes) == 1, "只有 PUSH Revision 产生投递意图"
+    delivery = outboxes[0]
+    assert delivery.task_id == pushed.id
+    assert delivery.kind == "TASK_RESULT" and delivery.status == "PREPARING"
+    assert delivery.message_key == f"execution:{pushed.id}:final"
 
 
 async def _push_revision(tenant: TenantContext) -> uuid.UUID:

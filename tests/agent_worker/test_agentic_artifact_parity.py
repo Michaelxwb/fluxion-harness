@@ -198,6 +198,8 @@ async def test_execute_registry_supports_workspace_target(tenant: TenantContext)
     seen: list[str] = []
 
     class Workspace:
+        supports_platforms = False
+
         async def execute(self, arguments: dict[str, Any], *, call: ToolCall) -> Any:
             seen.append(arguments["command"])
             from muad_agent_core.tools import ToolResult

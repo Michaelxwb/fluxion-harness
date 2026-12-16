@@ -111,6 +111,8 @@ async def test_task_query_tools_are_owner_scoped_and_bounded() -> None:
 async def test_workspace_is_baseline_for_agent_turn_even_with_explicit_mcp_only() -> None:
     """workspace 是 AGENT_TURN 基线能力，不属于 tools_allow 的外部工具白名单。"""
     class Workspace:
+        supports_platforms = False
+
         async def execute(self, arguments, *, call):
             from muad_agent_core.tools import ToolResult
 

@@ -15,6 +15,7 @@ from muad_agent_runtime.application.task_tools import (
     _task_detail,
     _task_summary,
 )
+from muad_api.activity_messages import activity_messages
 from muad_contracts import ResolvedAgent
 
 WAITING_HUMAN = "WAITING_HUMAN"
@@ -71,9 +72,10 @@ def test_detail_keeps_pending_human_but_list_summary_does_not() -> None:
         },
     }
 
-    detail = _task_detail(payload)
+    activity = activity_messages("en-US")
+    detail = _task_detail(payload, activity)
     assert detail["pending_human"]["interaction_id"] == "interaction-1"
-    assert "pending_human" not in _task_summary(payload)
+    assert "pending_human" not in _task_summary(payload, activity)
 
 
 async def test_answer_task_calls_worker_respond_with_stable_identity() -> None:

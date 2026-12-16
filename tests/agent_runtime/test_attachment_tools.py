@@ -54,7 +54,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunRecord,
 )
 from muad_artifact_store import NfsArtifactStore
-from muad_contracts import DeliveryResponse, DeliveryRouteInput, ToolRetrySafety
+from muad_contracts import DeliveryPart, DeliveryResponse, DeliveryRouteInput, ToolRetrySafety
 
 from .conftest import TenantContext
 
@@ -992,7 +992,8 @@ async def test_deliver_artifact_reports_a_real_delivery(tenant, artifact_root) -
     """已交付：结果里要有**产物 id 与文件名**，模型才能对用户说清发的是什么。"""
     client = _FakeDeliveryClient(
         DeliveryResponse(
-            accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED"
+            accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED",
+            parts=(DeliveryPart(kind="ATTACHMENT", ordinal=1, status="DELIVERED"),),
         )
     )
     tool_set, artifact_id = await _deliverable(tenant, artifact_root, client=client)
@@ -1014,7 +1015,8 @@ async def test_deliver_artifact_reports_a_degraded_link(tenant, artifact_root) -
     link = "https://console.invalid/api/v1/artifacts/x/content?token=t"
     client = _FakeDeliveryClient(
         DeliveryResponse(
-            accepted=True, delivered=True, deduplicated=False, outcome="DEGRADED", fallback_url=link
+            accepted=True, delivered=True, deduplicated=False, outcome="DEGRADED", fallback_url=link,
+            parts=(DeliveryPart(kind="ATTACHMENT", ordinal=1, status="DEGRADED"),),
         )
     )
     tool_set, artifact_id = await _deliverable(tenant, artifact_root, client=client)
@@ -1103,7 +1105,10 @@ async def test_deliver_artifact_forwards_an_inbound_image_from_this_conversation
         media_type="image/png", filename="截图.png", into=(run_id, conversation_id),
     )
     client = _FakeDeliveryClient(
-        DeliveryResponse(accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED")
+        DeliveryResponse(
+            accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED",
+            parts=(DeliveryPart(kind="ATTACHMENT", ordinal=1, status="DELIVERED"),),
+        )
     )
     tool_set = _delivery_tool_set(
         tenant, artifact_root, run_id=run_id, conversation_id=conversation_id, client=client
@@ -1157,7 +1162,10 @@ async def test_deliver_artifact_allows_historical_agent_output(
         artifact_type=AGENT_OUTPUT_ARTIFACT_TYPE,
     )
     client = _FakeDeliveryClient(
-        DeliveryResponse(accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED")
+        DeliveryResponse(
+            accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED",
+            parts=(DeliveryPart(kind="ATTACHMENT", ordinal=1, status="DELIVERED"),),
+        )
     )
     tool_set = _delivery_tool_set(
         tenant, artifact_root, run_id=run_id, conversation_id=conversation_id, client=client
@@ -1178,7 +1186,10 @@ async def test_deliver_artifact_requires_explicit_internal_flag(tenant, artifact
         into=(run_id, conversation_id), artifact_type="TOOL_RESULT",
     )
     client = _FakeDeliveryClient(
-        DeliveryResponse(accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED")
+        DeliveryResponse(
+            accepted=True, delivered=True, deduplicated=False, outcome="DELIVERED",
+            parts=(DeliveryPart(kind="ATTACHMENT", ordinal=1, status="DELIVERED"),),
+        )
     )
     tool_set = _delivery_tool_set(
         tenant, artifact_root, run_id=run_id, conversation_id=conversation_id, client=client
