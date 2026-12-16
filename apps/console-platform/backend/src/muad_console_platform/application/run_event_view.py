@@ -100,6 +100,9 @@ class EventAdjudication(BaseModel):
     reason: str | None = None
     latency_ms: int | None = None
     mode: str | None = None
+    domain: str | None = None
+    domain_mode: str | None = None
+    global_mode: str | None = None
     on_unavailable: str | None = None
     adjudicator_ref: str | None = None
     final_command_hash: str | None = None
@@ -222,6 +225,9 @@ def add_adjudication(detail: RunEventDetail, data: dict[str, JsonValue]) -> None
         reason=safe_text(inner.get("reason"), 2000),
         latency_ms=integer(inner.get("latency_ms")),
         mode=safe_text(inner.get("mode")),
+        domain=safe_text(inner.get("domain")),
+        domain_mode=safe_text(inner.get("domain_mode")),
+        global_mode=safe_text(inner.get("global_mode")),
         on_unavailable=safe_text(inner.get("on_unavailable")),
         adjudicator_ref=safe_text(data.get("adjudicator_ref")) or safe_text(inner.get("adjudicator")),
         final_command_hash=safe_text(data.get("final_command_hash")),
