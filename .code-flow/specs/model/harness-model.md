@@ -21,8 +21,8 @@
 模型池与容量（model-pool-control，0021/0022/0027）：
 
 - **逻辑模型、成员与凭据是三层，密钥只存凭据表**：`model_definition` 只声明 `provider_key`/型号/参数，`model_deployment` 是「逻辑模型 ↔ 物理凭据」的成员行，明文密钥只在 `control.model_credential.api_key`（`api_key_digest` 仅用于去重）。同一凭据在**同一模型下**只能挂一次；成员、模型、凭据必须同租户（复合 FK）。✅ 新增成员走 `model_deployment`；❌ 把 `base_url`/`api_key` 写回 `model_definition`（列已删除）。
-- **调度与额度判定各有唯一实现**：成员选择按 `dispatch_count/weight` 加权均衡、跨实例用共享 `dispatch_epoch` 归一，`policy_hash` 标识冻结策略版本；额度判定只在 `ModelCapacityService`（池→quota_group→key→attempt 固定锁序），`model_allocator` 不复制窗口算法。选择与预占是两个短事务，中间不持锁、锁内不联网；预占失败按 `MODEL_CAPACITY_UNAVAILABLE` 明确回压，绝不超发（`apps/agent-runtime/src/muad_agent_runtime/application/model_allocator.py`、`model_capacity_service.py`）。
-- **共享额度组的降额/新开限流维度必须先排空**：`runtime.model_call_lease` 仍有该组 `ACTIVE`/`UNKNOWN` 行时，改小任一限流或从「不设限」新开限流是显式冲突；`rpm`/`tpm` 为 `None` 表示该维度不设应用内限流（不是零额度）。删除是软删，仍被活跃凭据引用时显式冲突（`application/model_quota_service.py`）。
+- **模型实时容量/调度/租约只在 Redis 同租户 hash tag Lua 中原子执行**：所有 key 由 contracts 显式构造并列 `KEYS` 且同 slot，禁止脚本动态拼 key；`reserve` 的 PG 短事务只对容量相关配置行 `FOR SHARE` 复核并提交最小 `model_call_evidence` 后才返回 allocation；`renew` 只读 Redis（零 PG evidence 写）；调度选择/dispatch 计数在 Redis Lua 中完成，PG 不再有 `model_capacity`/`model_dispatch_state`/`model_call_lease` 热行。✅ 通过 `muad_contracts.model_control` 构造显式 KEYS + 同 slot 校验、reserve 证据提交后才发上游；❌ 继续用 `ModelCapacityService` 两个 PG 短事务/锁内联网、手拼 key、在脚本里动态派生 key 或把实时计数落回 PG。
+- **共享额度组/凭据的降额或新开限流维度必须先排空（Redis live/UNKNOWN）**：Console 在 PG 配置行 `FOR UPDATE` 事务内仅按既有 `requires_drain` 规则检查 Redis `live:cred`/`live:group` 与 `unknown:index` 并校验 `meta.control_state=READY`；Redis 不可用/缺失/`AUTO_RECOVERING` 时 fail-closed；扩容、同目标密钥轮换、紧急停用不因在途调用阻塞；`rpm`/`tpm` 为 `None` 表示该维度不设应用内限流（不是零额度）。删除是软删，仍被活跃凭据引用时显式冲突。✅ Console `FOR UPDATE` 后读取 Redis live 索引，控制态非 READY 时拒绝排空判断；❌ 查询 `runtime.model_call_lease` 行数/用 Redis 读不到当作无占用继续降额。
 
 ❌ 错误（越层：批量测试探测不得复用 Runtime 的模型调用实现，`ModelGateway`/`AuditedModelProvider` 均由 Runtime 持有）：
 

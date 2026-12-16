@@ -82,7 +82,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - baseline-1 PASS exit=0
 ## TASK-002: 模型控制 contracts、显式 KEYS 与路由/禁密契约
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 数据设计, #3.6 接口设计, #3.4 模型与不变量; PRD FEAT-01
 - **Scenarios**: S-03, S-04, E-01, E-05, E-08, B-01, B-02, B-06
@@ -121,11 +121,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 定义 contracts key builder：所有脚本 key 由显式函数生成，返回 `KEYS` 列表与 routing 拆解；校验所有 key 同一 hash tag/CRC16 slot，拒绝未知/跨租户/跨 slot key。
-- [ ] 定义路由身份映射（attempt_id、owner_type/owner_id、workload、deployment_id、key_resource_id、quota_group_id、credential_id、Task actor/execution 最小字段）与 reservation 编解码；保留 Lua 对真实 lease 校验所需字段。
-- [ ] 定义 TTL/保留期字段与解析（不得用被动 TTL 兜底活跃 key；retention_until = max(settled_at+最小保留期, deadline+结算宽限)）、脚本显式 KEYS 与 no-WAIT/INFO guard 契约注释。
-- [ ] 补充 contracts 回归：slot 合同、编解码 round-trip、非法/缺失字段拒绝、禁密字段扫描；更新架构/配置清单要求的导出，不保留旧 PG 容量 store 的私有 key 构造。
-- [ ] 同步修订 `.code-flow/specs/model/harness-model.md` Conventions 中 `ModelCapacityService` PG 两短事务/`runtime.model_call_lease` 排空旧机制为 Redis Lua/routing/reserve PG 短事务+证据/Redis live 排空，并补 ✅ 正确机制与 ❌ 旧机制正反例（Spec Delta 仅改 Rules；Convention 在任务内直接修订并在归档审查核对）。
+- [x] 定义 contracts key builder：所有脚本 key 由显式函数生成，返回 `KEYS` 列表与 routing 拆解；校验所有 key 同一 hash tag/CRC16 slot，拒绝未知/跨租户/跨 slot key。
+- [x] 定义路由身份映射（attempt_id、owner_type/owner_id、workload、deployment_id、key_resource_id、quota_group_id、credential_id、Task actor/execution 最小字段）与 reservation 编解码；保留 Lua 对真实 lease 校验所需字段。
+- [x] 定义 TTL/保留期字段与解析（不得用被动 TTL 兜底活跃 key；retention_until = max(settled_at+最小保留期, deadline+结算宽限)）、脚本显式 KEYS 与 no-WAIT/INFO guard 契约注释。
+- [x] 补充 contracts 回归：slot 合同、编解码 round-trip、非法/缺失字段拒绝、禁密字段扫描；更新架构/配置清单要求的导出，不保留旧 PG 容量 store 的私有 key 构造。
+- [x] 同步修订 `.code-flow/specs/model/harness-model.md` Conventions 中 `ModelCapacityService` PG 两短事务/`runtime.model_call_lease` 排空旧机制为 Redis Lua/routing/reserve PG 短事务+证据/Redis live 排空，并补 ✅ 正确机制与 ❌ 旧机制正反例（Spec Delta 仅改 Rules；Convention 在任务内直接修订并在归档审查核对）。
 
 ### Spec Delta
 
@@ -151,11 +151,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T09:30:32.091Z] started tests=f02cb0914555
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T09:33:26.998Z PASS commands=1/1 executed=1 deduped=0 elapsed=3678ms tests=f02cb0914555 head=ad1112cd5461 dirty=1
+  - contracts-1 PASS exit=0
 ## TASK-003: PG 证据表、草稿占用与新增索引迁移基础
 
 - **Status**: draft
