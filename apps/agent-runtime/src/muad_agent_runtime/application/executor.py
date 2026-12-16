@@ -243,6 +243,9 @@ class ExecutorEvent:
     data: dict[str, Any]
     seq: int | None = None
     timestamp: str | None = None
+    #: 非 delta 事件进入同一个边界组时共享；组尾事件标记 `group_last=True`。
+    group_id: str | None = None
+    group_last: bool = False
 
 
 def _delta_event(text: str, *, reply_generation: int) -> ExecutorEvent:
@@ -455,6 +458,8 @@ class _ExecutorEventEmitter:
         self._model_trace = model_trace if model_trace is not None else ModelCallTrace(audit_enabled=False)
         self._generation = self._model_trace.reply_generation
         self.delta_emitted = False
+        self._group: list[ExecutorEvent] = []
+        self._group_lock = asyncio.Lock()
         # call_id -> skill key：只在对应工具成功完成后切换任务族（与 Run 族判定同源）。
         self._skill_keys: dict[str, str] = {}
         #: 确认/拒绝工具的用户可见回执：模型最终正文为空时由它兜底，不能落空气泡。
@@ -483,9 +488,30 @@ class _ExecutorEventEmitter:
         if event is not None:
             await self.push(event)
 
+    async def flush_group(self) -> None:
+        """把已缓冲的边界组原子提交；消费者确认持久化后才返回（副作用前必须完成）。"""
+        async with self._group_lock:
+            if not self._group:
+                return
+            events = self._group
+            self._group = []
+            group_id = uuid.uuid4().hex
+            for index, event in enumerate(events):
+                await self._queue.put(
+                    replace(
+                        event,
+                        group_id=group_id,
+                        group_last=index == len(events) - 1,
+                    )
+                )
+            await self._queue.join()
+
     async def emit(self, event: ExecutorEvent) -> None:
         if event.type != MESSAGE_DELTA_EVENT:
             await self.flush_deltas()
+            async with self._group_lock:
+                self._group.append(event)
+            return
         await self.push(event)
 
     async def on_delta(self, text: str) -> None:
@@ -514,8 +540,9 @@ class _ExecutorEventEmitter:
         await self.flush_deltas()  # 旧代缓冲先落库（按旧代号），再切换新代
         if opened.supersedes:
             self._generation = opened.generation
-            await self.push(_snapshot_event(self._generation))
-        await self.push(ExecutorEvent(type=MODEL_STARTED_EVENT, data=opened.event_fields))
+            await self.emit(_snapshot_event(self._generation))
+        await self.emit(ExecutorEvent(type=MODEL_STARTED_EVENT, data=opened.event_fields))
+        await self.flush_group()
 
     async def on_model_completed(self) -> None:
         self._model_trace.close_round()
@@ -542,6 +569,7 @@ class _ExecutorEventEmitter:
             read_parameters_hash=prepared.read_operation.parameters_hash if prepared.read_operation else None,
         ).model_dump(mode="json")
         await self.emit(ExecutorEvent(type=TOOL_STARTED_EVENT, data=data))
+        await self.flush_group()
 
     async def on_assistant_turn(self, turn: AssistantTurn) -> None:
         """把带 tool_calls 的 assistant 回合**原样**落事件，供后续 Run 重建合法历史。
@@ -718,6 +746,33 @@ def _control_facts(
     )
 
 
+class _FlushableEventPort:
+    """在 checkpoint/try_wait/drain_ready 前先 flush 当前边界事件组的端口代理。"""
+
+    def __init__(self, inner: ExecutionEventPort) -> None:
+        self._inner = inner
+        self._flush: Callable[[], Awaitable[None]] | None = None
+
+    def set_flush(self, flush: Callable[[], Awaitable[None]] | None) -> None:
+        self._flush = flush
+
+    async def _before(self) -> None:
+        if self._flush is not None:
+            await self._flush()
+
+    async def drain_ready(self, cursor: int, limit: int) -> Any:
+        await self._before()
+        return await self._inner.drain_ready(cursor, limit)
+
+    async def checkpoint(self, checkpoint: RunnerCheckpoint) -> None:
+        await self._before()
+        await self._inner.checkpoint(checkpoint)
+
+    async def try_wait(self, checkpoint: RunnerCheckpoint, *, assistant_text: str) -> Any:
+        await self._before()
+        return await self._inner.try_wait(checkpoint, assistant_text=assistant_text)
+
+
 class AgentRunnerExecutor:
     def __init__(
         self,
@@ -730,6 +785,7 @@ class AgentRunnerExecutor:
         memory: RunMemory | None = None,
         egress: HostEgressExecution | None = None,
         cancel_event: asyncio.Event | None = None,
+        event_port: _FlushableEventPort | None = None,
     ) -> None:
         self._runner = runner
         self._request = request
@@ -738,6 +794,7 @@ class AgentRunnerExecutor:
         self._memory = memory
         self._egress = egress
         self._cancel_event = cancel_event or asyncio.Event()
+        self._event_port = event_port
         # 有界合并窗口：装配根显式注入（`default_executor_factory`）；直构调用点按启动设置
         # 取值——窗口参数是每进程容量配置（design §3.7），不在调用点另立第二份默认。
         self._delta_window = (
@@ -861,18 +918,36 @@ class AgentRunnerExecutor:
             return None
 
     async def _run_agent(self, cancelled: asyncio.Event, emitter: _ExecutorEventEmitter) -> AgentRunResult:
-        return await self._runner.run(
-            self._build_run_request(),
-            is_cancelled=cancelled.is_set,
-            on_delta=emitter.on_delta,
-            on_model_started=emitter.on_model_started,
-            on_model_completed=emitter.on_model_completed,
-            on_tool_prepared=emitter.on_tool_prepared,
-            on_assistant_turn=emitter.on_assistant_turn,
-            on_tool_completed=emitter.on_tool_completed,
-            checkpoint=self._request.checkpoint,
-            context_cursor=self._request.context_cursor,
-        )
+        if self._event_port is not None:
+            self._event_port.set_flush(emitter.flush_group)
+        try:
+            result = await self._runner.run(
+                self._build_run_request(),
+                is_cancelled=cancelled.is_set,
+                on_delta=emitter.on_delta,
+                on_model_started=emitter.on_model_started,
+                on_model_completed=emitter.on_model_completed,
+                on_tool_prepared=emitter.on_tool_prepared,
+                on_assistant_turn=emitter.on_assistant_turn,
+                on_tool_completed=emitter.on_tool_completed,
+                checkpoint=self._request.checkpoint,
+                context_cursor=self._request.context_cursor,
+            )
+        except BaseException:
+            try:
+                await emitter.flush_group()
+            except Exception as exc:  # noqa: BLE001 —— 保留原异常并留痕显式失败
+                logger.warning(
+                    "run_event_group_flush_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
+            raise
+        else:
+            await emitter.flush_group()
+            return result
+        finally:
+            if self._event_port is not None:
+                self._event_port.set_flush(None)
 
     def _build_run_request(self) -> AgentRunRequest:
         params = dict(self._request.model.params)
@@ -2797,6 +2872,7 @@ def _agent_runner(
     memory: RunMemory | None,
     *,
     suspension_slot: SuspensionSlot | None = None,
+    runtime_events: ExecutionEventPort | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
     memory_confirmation = memory.confirmation if memory is not None else None
@@ -2831,7 +2907,7 @@ def _agent_runner(
             artifact_root=process_settings().artifact_root,
         ),
         tool_round_results=recorder,
-        runtime_events=request.runtime_events,
+        runtime_events=request.runtime_events if runtime_events is None else runtime_events,
         context_loader=memory.loader if memory is not None else None,
         tool_suspension=question or memory_confirmation,
         event_batch_size=request.event_batch_size,
@@ -2895,9 +2971,20 @@ async def default_executor_factory(
             memory=memory,
             egress=egress,
         )
+        event_port = (
+            _FlushableEventPort(request.runtime_events)
+            if request.runtime_events is not None
+            else None
+        )
         return AgentRunnerExecutor(
             runner=_agent_runner(
-                request, models, registry, recorder, memory, suspension_slot=suspension_slot
+                request,
+                models,
+                registry,
+                recorder,
+                memory,
+                suspension_slot=suspension_slot,
+                runtime_events=event_port,
             ),
             request=request,
             close=stack.aclose,
@@ -2906,6 +2993,7 @@ async def default_executor_factory(
             delta_window=delta_window_from_settings(process_settings()),
             egress=egress,
             cancel_event=cancel_event,
+            event_port=event_port,
         )
     except BaseException:
         await stack.aclose()

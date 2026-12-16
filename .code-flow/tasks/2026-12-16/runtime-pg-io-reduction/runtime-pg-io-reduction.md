@@ -776,7 +776,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - audit-1 PASS exit=0
 ## TASK-012: Run/Task 事件组边界协议、TaskEvent 批写与同步工具语义
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-007, TASK-011
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.6 事件与审计边界协议, #3.4 不变量, #3.7; PRD FEAT-03
 - **Scenarios**: S-01, S-02, E-02, E-04, E-10, B-06
@@ -816,10 +816,10 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 实现 EventBatcher.submit_group 与 TaskEventBatcher.submit_group：单事务源锁/校验/连续 seq/批插/一次 last_seq 更新/提交后按会话去重唤醒；source_event 幂等复用原 seq；无 run_lease 窄表。
-- [ ] 调整 emitter/executor/worker 事件边界：model.completed+assistant.turn+tool.started 在工具前、tool.completed+下一 model.started 在下一模型调用前、checkpoint/终态/人工等待/关闭前显式 flush；delta/SSE 即时输出；同步工具不创建 ToolOperation。
-- [ ] 明确崩溃语义与关闭失败：边界前未提交组可丢且无新副作用；副作用后崩溃按 ToolOperation/result inbox/lease reclaim，不重放未知非幂等副作用；进程关闭未提交 Future 显式失败；幂等重试测试。
-- [ ] 测试真实 PG：Run/Task 事件组 seq 连续/锁序/失败整组回滚/边界前 flush/SSE 顺序与实时性/微批低并发与跨 Run 合并/同步工具无额外 ToolOperation/崩溃恢复。
+- [x] 实现 EventBatcher.submit_group 与 TaskEventBatcher.submit_group：单事务源锁/校验/连续 seq/批插/一次 last_seq 更新/提交后按会话去重唤醒；source_event 幂等复用原 seq；无 run_lease 窄表。
+- [x] 调整 emitter/executor/worker 事件边界：model.completed+assistant.turn+tool.started 在工具前、tool.completed+下一 model.started 在下一模型调用前、checkpoint/终态/人工等待/关闭前显式 flush；delta/SSE 即时输出；同步工具不创建 ToolOperation。
+- [x] 明确崩溃语义与关闭失败：边界前未提交组可丢且无新副作用；副作用后崩溃按 ToolOperation/result inbox/lease reclaim，不重放未知非幂等副作用；进程关闭未提交 Future 显式失败；幂等重试测试。
+- [x] 测试真实 PG：Run/Task 事件组 seq 连续/锁序/失败整组回滚/边界前 flush/SSE 顺序与实时性/微批低并发与跨 Run 合并/同步工具无额外 ToolOperation/崩溃恢复。
 
 ### Spec Delta
 
@@ -830,11 +830,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T12:58:20.508Z] started tests=e0859300c937
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T13:11:04.358Z PASS commands=1/1 executed=1 deduped=0 elapsed=11095ms tests=e0859300c937 head=09f577a84f6f dirty=1
+  - event-1 PASS exit=0
 ## TASK-013: Workspace 两事务与 Draft Shell Console PG 占用/绝对期限
 
 - **Status**: done

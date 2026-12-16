@@ -3809,6 +3809,7 @@ class RunService:
         first_event = True
         first_delta_ms: int | None = None
         persist_seconds = 0.0
+        pending_group: list[ExecutorEvent] = []
         try:
             async for event in executor.run():
                 if first_event:
@@ -3846,6 +3847,23 @@ class RunService:
                                 },
                             )
                     text += str(event.data.get("delta", ""))
+                if event.group_id is not None:
+                    pending_group.append(event)
+                    if event.group_last:
+                        persist_started = time.monotonic()
+                        await self._persist_event_group(run, submission_id, pending_group)
+                        pending_group = []
+                        elapsed = time.monotonic() - persist_started
+                        persist_seconds += elapsed
+                        record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
+                    continue
+                if pending_group:
+                    persist_started = time.monotonic()
+                    await self._persist_event_group(run, submission_id, pending_group)
+                    pending_group = []
+                    elapsed = time.monotonic() - persist_started
+                    persist_seconds += elapsed
+                    record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
                 if event.seq is None:
                     persist_started = time.monotonic()
                     await self._persist_event(
@@ -4022,6 +4040,46 @@ class RunService:
                 ErrorCode.RUN_EVENT_PERSISTENCE_FAILED, data={"event_type": entry.event_type},
             ) from exc
         return ExecutorEvent(type=sse_type, data=data, seq=int(seq), timestamp=_utcnow().isoformat())
+
+    async def _persist_event_group(
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        events: Sequence[ExecutorEvent],
+    ) -> None:
+        """把一批边界事件作为一个原子组提交（同事务锁源、连续 seq、一次唤醒）。"""
+        if not events:
+            return
+        tenant_id = run.tenant_id
+        conversation_id = run.conversation_id
+        identity = ExecutionIdentity.of(run)
+        entries = tuple(
+            EventBatchEntry(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                run_id=run.id,
+                identity=identity,
+                event_type=STREAM_BUSINESS_TYPES.get(event.type, event.type),
+                payload=event.data,
+                submission_id=submission_id,
+                stream_type=event.type,
+                artifact_id=_event_artifact_id(event.data),
+                on_commit=lambda: self._wake_tail(tenant_id, conversation_id),
+            )
+            for event in events
+        )
+        try:
+            seqs = await get_event_batcher(get_session_factory).submit_group(entries)
+        except SQLAlchemyError as exc:
+            raise AppError(
+                ErrorCode.RUN_EVENT_PERSISTENCE_FAILED,
+                data={"event_type": entries[-1].event_type},
+            ) from exc
+        if len(seqs) != len(entries):
+            raise AppError(
+                ErrorCode.RUN_EVENT_PERSISTENCE_FAILED,
+                data={"event_type": entries[-1].event_type},
+            )
 
     @db_stage_scope("finalize")
     async def _finalize_run(

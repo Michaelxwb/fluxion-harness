@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -84,9 +84,12 @@ class TaskCheckpointStore:
         self,
         factory: async_sessionmaker[AsyncSession],
         identity: ExecutionIdentity,
+        *,
+        before_persist: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._factory = factory
         self._identity = identity
+        self._before_persist = before_persist
 
     async def drain_ready(self, cursor: int, limit: int) -> ExecutionEventBatch:
         """Worker 没有独立入站事件流：异步结果在**恢复时**替换进对应 `call_id` 的 tool 消息。
@@ -109,7 +112,9 @@ class TaskCheckpointStore:
         return WaitDecision.FINISH
 
     async def persist(self, checkpoint: RunnerCheckpoint) -> None:
-        """写一条 checkpoint（单事务取号+插行），受租约栅栏保护；不更新宽行。"""
+        """checkpoint 落库前先 flush 当前事件边界组；随后单事务取号+插行。"""
+        if self._before_persist is not None:
+            await self._before_persist()
         async with self._factory() as session, session.begin():
             await self._locked(session)
             next_no = (

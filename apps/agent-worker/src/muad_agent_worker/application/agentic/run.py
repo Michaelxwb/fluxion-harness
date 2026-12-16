@@ -351,8 +351,11 @@ async def execute_agentic(
         tenant_id=frozen.tenant_id,
         execution_id=frozen.execution_id,
         model_id=target.model_name,
+        identity=identity,
     )
-    checkpoints = TaskCheckpointStore(deps.sessions, identity)
+    checkpoints = TaskCheckpointStore(
+        deps.sessions, identity, before_persist=events.flush
+    )
     platform_defaults = await _platform_defaults(deps, frozen.tenant_id)
     scheduled = await load_scheduled_turn(
         deps.sessions,
@@ -480,9 +483,21 @@ async def execute_agentic(
         deadline_at=frozen.deadline_at,
     )
     async with probe:
-        result = await _run_kernel(
-            runner, request, events, probe, resume.checkpoint if resume is not None else None
-        )
+        try:
+            result = await _run_kernel(
+                runner, request, events, probe, resume.checkpoint if resume is not None else None
+            )
+        except BaseException:
+            try:
+                await events.flush()
+            except Exception as exc:  # noqa: BLE001 —— 保留原异常并留痕未提交事件失败
+                logger.warning(
+                    "task_event_flush_failed_after_kernel_error",
+                    extra={"error_type": type(exc).__name__},
+                )
+            raise
+        else:
+            await events.flush()
     final_text = result.final_text
     final_status = recorder.status
     if result.status is AgentRunStatus.COMPLETED:
