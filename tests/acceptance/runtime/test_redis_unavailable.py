@@ -1,5 +1,6 @@
 """E-15: unavailable Redis hints cannot prevent PG queue and result progress."""
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -29,6 +30,43 @@ from tests.agent_worker.helpers import RecordingExecutor  # noqa: E402  (sys.pat
 from tests.async_tool_helpers import seed_operation  # noqa: E402
 
 pytestmark = pytest.mark.e2e
+
+
+@pytest.fixture(scope="module")
+def live_stack(tmp_path_factory: pytest.TempPathFactory):
+    """E-15 drives claim_continuation explicitly; keep the in-process runtime pump idle."""
+    from muad_agent_runtime.application.async_tools.continuation_pump import ContinuationPump
+
+    from tests.acceptance.runtime import conftest as runtime_support
+
+    async def _idle(self: ContinuationPump) -> None:
+        await asyncio.Event().wait()
+
+    original = ContinuationPump.run_forever
+    ContinuationPump.run_forever = _idle  # type: ignore[method-assign]
+    try:
+        with runtime_support._live_services(tmp_path_factory) as services:
+            server = runtime_support._Server(runtime_support._runtime_app())
+            runtime_url = server.start()
+            try:
+                yield runtime_support.LiveStack(
+                    runtime_url=runtime_url,
+                    console_url=services.console_url,
+                    llm_url=services.llm_url,
+                    mcp_url=services.mcp_url,
+                    artifact_root=services.artifact_root,
+                    tenant_id=services.tenant_id,
+                    agent_id=services.agent_id,
+                    platform_user_id=services.platform_user_id,
+                    model_id=services.model_id,
+                    mcp_server_id=services.mcp_server_id,
+                    skill_key=services.skill_key,
+                    disabled_skill_key=services.disabled_skill_key,
+                )
+            finally:
+                server.stop()
+    finally:
+        ContinuationPump.run_forever = original  # type: ignore[method-assign]
 
 
 async def test_e15_pg_progress_with_redis_connection_rejected(live_stack, caplog):

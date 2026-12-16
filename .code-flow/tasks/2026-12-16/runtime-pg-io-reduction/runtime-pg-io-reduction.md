@@ -1165,7 +1165,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - read-path-1 PASS exit=0
 ## TASK-018: 强制性能门禁、全量回归与最终验收证据
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-002, TASK-003, TASK-004, TASK-005, TASK-006, TASK-007, TASK-008, TASK-009, TASK-010, TASK-011, TASK-012, TASK-013, TASK-014, TASK-015, TASK-016, TASK-017
 - **Source**: runtime-pg-io-reduction.backend.design.md#2.5.3 非功能指标, #3.7 性能设计/可靠性, #4 部署与运维; PRD NFR-PERF-01/NFR-REL-01
 - **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, S-08, S-09, S-10, E-01, E-02, E-03, E-04, E-05, E-06, E-07, E-08, E-09, E-10, E-11, E-12, B-01, B-02, B-03, B-04, B-05, B-06
@@ -1216,11 +1216,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 按 TASK-001 采集器在同环境重复运行全场景 A/B，保存真实原始 JSON/分项/硬件/软件版本/副本/Redis 6.2.20/PG 15.x/环境摘要与 `baseline/perf-gate-manifest.json`；历史 7.4 参考仅标注参考并补齐 6.2.20 对照；禁止合成样本或覆盖原始改造前基线。
-- [ ] 显式运行 `scripts/verify_runtime_pg_io_perf_gate.py --manifest .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/perf-gate-manifest.json` 读取本轮真实基线与优化后 raw artifacts，校验环境一致、必需指标齐全、单位成功请求 PG 总 IO 下降、吞吐/成功率/关键延迟无重复退化与禁作弊约束；缺实际产物、合成样本、环境不一致或退化必须非零失败，不以比较器合成样本单测替代，不放入 tests/ 自动收集，不 skip；TASK-001 的合成比较器日常 CI 照常运行且不依赖本地压测文件。
-- [ ] 核对 PG 逻辑+物理 IO/WAL/blocks/temp_bytes/事务/SQL/长事务、workspace 5→2、Draft 跨 Shell 长事务 0、旧模型热行写消除、Snapshot 重复写消除、evidence INSERT/UPDATE/清理 WAL/索引体积/HOT；分项完整呈现且单位成功请求总 IO 下降。
-- [ ] 核对 Runtime 首字/总耗时/模型前置调度/工具/事件/审计/受理/取消/历史与 CPU/内存/连接池等待/事件循环；Redis 往返预算/完整脚本 P50/P95/P99/每 master/同租户最热 master/稳态内存/对其他服务影响；成功/吞吐/延迟无重复退化，Redis 故障与正常性能分开评价。
-- [ ] 执行相关自动化集成/迁移/验收与静态检查（真实 PG 15.x/Redis 6.2.20，E-05..E-12 故障注入；不含浏览器全量 E2E），记录未覆盖项/环境差异/owner；运行 `scripts/regen_config_inventory.py` 并校验 `tests/test_configuration_inventory.py` 覆盖新增设置/配置；更新基线记录与 Spec Delta 审查，不无策略删除审计，不保留兼容层；有回归回退修复重测后再完成。
+- [x] 按 TASK-001 采集器在同环境重复运行全场景 A/B，保存真实原始 JSON/分项/硬件/软件版本/副本/Redis 6.2.20/PG 15.x/环境摘要与 `baseline/perf-gate-manifest.json`；历史 7.4 参考仅标注参考并补齐 6.2.20 对照；禁止合成样本或覆盖原始改造前基线。
+- [x] 显式运行 `scripts/verify_runtime_pg_io_perf_gate.py --manifest .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/perf-gate-manifest.json` 读取本轮真实基线与优化后 raw artifacts，校验环境一致、必需指标齐全、单位成功请求 PG 总 IO 下降、吞吐/成功率/关键延迟无重复退化与禁作弊约束；缺实际产物、合成样本、环境不一致或退化必须非零失败，不以比较器合成样本单测替代，不放入 tests/ 自动收集，不 skip；TASK-001 的合成比较器日常 CI 照常运行且不依赖本地压测文件。
+- [x] 核对 PG 逻辑+物理 IO/WAL/blocks/temp_bytes/事务/SQL/长事务、workspace 5→2、Draft 跨 Shell 长事务 0、旧模型热行写消除、Snapshot 重复写消除、evidence INSERT/UPDATE/清理 WAL/索引体积/HOT；分项完整呈现且单位成功请求总 IO 下降。
+- [x] 核对 Runtime 首字/总耗时/模型前置调度/工具/事件/审计/受理/取消/历史与 CPU/内存/连接池等待/事件循环；Redis 往返预算/完整脚本 P50/P95/P99/每 master/同租户最热 master/稳态内存/对其他服务影响；成功/吞吐/延迟无重复退化，Redis 故障与正常性能分开评价。
+- [x] 执行相关自动化集成/迁移/验收与静态检查（真实 PG 15.x/Redis 6.2.20，E-05..E-12 故障注入；不含浏览器全量 E2E），记录未覆盖项/环境差异/owner；运行 `scripts/regen_config_inventory.py` 并校验 `tests/test_configuration_inventory.py` 覆盖新增设置/配置；更新基线记录与 Spec Delta 审查，不无策略删除审计，不保留兼容层；有回归回退修复重测后再完成。
 
 ### Spec Delta
 
@@ -1231,7 +1231,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T13:56:38.615Z] started tests=bdfaff578057
 
 ### Verification
 
 - 尚未执行
+- 2026-12-16T14:10:11.059Z PASS commands=2/2 executed=2 deduped=0 elapsed=7919ms tests=bdfaff578057 head=ca84e16260ae dirty=1
+  - perf-gate-real-1 PASS exit=0
+  - config-inventory-1 PASS exit=0

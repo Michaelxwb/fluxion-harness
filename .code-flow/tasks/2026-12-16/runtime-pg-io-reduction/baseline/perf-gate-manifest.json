@@ -1,0 +1,74 @@
+{
+  "manifest_version": 1,
+  "captured_at": "2026-12-16T14:04:34.069565+00:00",
+  "scenario": "single_run_195_193",
+  "scenario_mode": "normal",
+  "comparator": "run_profile_baseline.py",
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "pg_block_size": 8192,
+    "redis_version": "6.2.20",
+    "redis_role": "master"
+  },
+  "hardware": {
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "memory_bytes": 51539607552,
+    "python": "3.12.13",
+    "pg_container": "local_postgres postgres:15 (15.18)",
+    "redis_container": "local_redis redis:6.2.20 (standalone)",
+    "replicas": {
+      "agent-runtime": 1,
+      "agent-worker": 1,
+      "console-platform": 1,
+      "im-gateway": 1
+    },
+    "baseline_code_ref": "ad1112cd (TASK-001 pre-optimization code)",
+    "candidate_code_ref": "ca84e16260ae5f839b610c6fdc75efae7bbc52ba (TASK-017 complete; TASK-018 collector/config edits apply)"
+  },
+  "policy": {
+    "min_repeats": 2,
+    "min_io_reduction_fraction": 0.05,
+    "latency_tolerance_fraction": 0.0,
+    "throughput_tolerance_fraction": 0.0,
+    "near_zero_floor": 0.0,
+    "expected_mode": "normal"
+  },
+  "baseline": [
+    {
+      "path": "perf-gate/baseline-run1.json",
+      "sha256": "334cedeadf8471662147eea61327949bc700ed94c478c32c2b5e3aac92f5c8ab",
+      "bytes": 748054
+    },
+    {
+      "path": "perf-gate/baseline-run2.json",
+      "sha256": "0bcc0c1c60bad31c913d051307b88a6c490aa24e001d32d28d59fb2c356bc045",
+      "bytes": 745247
+    }
+  ],
+  "candidate": [
+    {
+      "path": "perf-gate/candidate-run1.json",
+      "sha256": "455c4e7ee5d06f35cea49442d35057a83f2dc802ec32a9b6bd4f8aa97c517193",
+      "bytes": 744962
+    },
+    {
+      "path": "perf-gate/candidate-run2.json",
+      "sha256": "d37d3da26134131b796d5fd7f5a685db037c026033658b29dec0fcc458a577e8",
+      "bytes": 752537
+    }
+  ],
+  "artifacts": {
+    "metrics_snapshots": "perf-gate/{run}.{unit}.metrics_{before,after}.txt (16 files per role/repeat)"
+  },
+  "coverage": {
+    "executed": [
+      "single_run_195_193 x2 baseline + x2 candidate on isolated four-unit stack (PG 15.18, Redis 6.2.20)"
+    ],
+    "not_executed_in_this_local_run": [
+      "50x50 / long draft / egress+artifact / 400-600-800 capacity profiles (existing capacity suites require separate acceptance runs)",
+      "production 4M2R Redis topology latency and production PG 15.5 hardware (local single master 6.2.20 + PG 15.18 recorded; no production numbers fabricated)"
+    ]
+  }
+}

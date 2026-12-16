@@ -25,8 +25,8 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,7 +43,6 @@ import httpx  # noqa: E402
 import redis as redis_sync  # noqa: E402
 
 from tests.acceptance.capacity.delivery_harness import (  # noqa: E402
-    PROBE_API_KEY,
     SeededDelivery,
     bind_probe_credential,
     create_datastore_handle,
@@ -1228,6 +1227,91 @@ def redis_control_metrics(
     }
 
 
+async def _measure_redis_control_scripts(
+    redis_url: str, *, cycles: int = 60
+) -> dict[str, Any]:
+    """Measure real model-control reserve/renew/settle Lua round trips (isolated Redis)."""
+    import redis.asyncio as redis_async
+    from muad_agent_runtime.infrastructure.model_control_store import (
+        Candidate,
+        ModelControlRedisStore,
+        ReserveSpec,
+    )
+
+    client = redis_async.Redis.from_url(redis_url, decode_responses=True)
+    try:
+        store = ModelControlRedisStore(client)
+        await store.preload_scripts()
+        tenant = f"perf-probe-{uuid.uuid4().hex[:12]}"
+        state = await store.rebuild_begin(tenant, recovery_id=f"probe-{uuid.uuid4().hex}")
+        await store.rebuild_finish(tenant, gen=state.gen, recovery_id=state.recovery_id)
+        candidate = Candidate(
+            deployment_id=uuid.uuid4(),
+            credential_id=uuid.uuid4(),
+            credential_revision=1,
+            key_resource_id=uuid.uuid4(),
+            quota_group_id=None,
+            weight=1,
+            enabled=True,
+            key_max_inflight=2,
+        )
+        samples: dict[str, list[float]] = {"reserve": [], "renew": [], "settle": []}
+        for _ in range(cycles):
+            attempt = uuid.uuid4()
+            spec = ReserveSpec(
+                call_attempt_id=attempt,
+                reservation_id=uuid.uuid4(),
+                owner_type="PROBE",
+                owner_id=uuid.uuid4(),
+                task_actor_user_id=None,
+                workload="PROBE",
+                model_id=uuid.uuid4(),
+                policy_hash="c" * 64,
+                lease_owner="perf-probe",
+                reserved_tokens=128,
+                deadline_at=datetime.now(UTC) + timedelta(minutes=10),
+                lease_ttl_ms=60_000,
+                candidates=(candidate,),
+            )
+            started = time.perf_counter_ns()
+            grant = await store.reserve(tenant, spec)
+            samples["reserve"].append((time.perf_counter_ns() - started) / 1000.0)
+            started = time.perf_counter_ns()
+            await store.renew(
+                tenant,
+                call_attempt_id=attempt,
+                epoch=grant.epoch,
+                lease_owner=spec.lease_owner,
+                lease_ttl_ms=60_000,
+                reservation_id=grant.routing.reservation_id,
+            )
+            samples["renew"].append((time.perf_counter_ns() - started) / 1000.0)
+            started = time.perf_counter_ns()
+            await store.settle(
+                tenant,
+                call_attempt_id=attempt,
+                epoch=grant.epoch,
+                lease_owner=spec.lease_owner,
+                outcome="NOT_SENT",
+                reservation_id=grant.routing.reservation_id,
+            )
+            samples["settle"].append((time.perf_counter_ns() - started) / 1000.0)
+        keys = [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant}}}:*")]
+        if keys:
+            await client.delete(*keys)
+    finally:
+        await client.aclose()
+    combined = [value for name in ("reserve", "renew", "settle") for value in samples[name]]
+    return {
+        "latency_us_by_master": {"standalone-6.2.20": combined},
+        "tenant_hot_master": None,
+        "scripts": {
+            name: _latency_payload(summarize_latencies(values))
+            for name, values in samples.items()
+        },
+    }
+
+
 def load_redis_control_input(path: str | None) -> dict[str, Any]:
     if not path:
         return {}
@@ -1739,13 +1823,21 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 for unit in UNITS
             },
         )
-        seeded = seed_delivery_control(
-            datastore.database_url,
-            stack.tenant_id,
-            artifacts_root=stack.artifacts_root,
-            skill_execution_mode="SYNC",
-            platform_settings=_seed_platform_settings(),
-        )
+        previous_redis_url = os.environ.get("REDIS_URL")
+        os.environ["REDIS_URL"] = datastore.redis_url
+        try:
+            seeded = seed_delivery_control(
+                datastore.database_url,
+                stack.tenant_id,
+                artifacts_root=stack.artifacts_root,
+                skill_execution_mode="SYNC",
+                platform_settings=_seed_platform_settings(),
+            )
+        finally:
+            if previous_redis_url is None:
+                os.environ.pop("REDIS_URL", None)
+            else:
+                os.environ["REDIS_URL"] = previous_redis_url
         stack.start()
         draft_key = "baseline-draft"
         draft_id = _seed_draft(stack, seeded, draft_key)
@@ -2048,11 +2140,15 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
         control_input = load_redis_control_input(
             getattr(args, "redis_control_metrics", None)
         )
+        if not control_input.get("latency_us_by_master"):
+            control_input = run_async(lambda: _measure_redis_control_scripts(redis_url))
         redis_control = redis_control_metrics(
             redis_run_after,
             latency_us_by_master=control_input.get("latency_us_by_master"),
             tenant_hot_master=control_input.get("tenant_hot_master"),
         )
+        if "scripts" in control_input:
+            redis_control["scripts"] = control_input["scripts"]
         redis_window["control"] = redis_control
         environment = {
             "pg_version": str(run_before.get("server_version", "unknown")),
@@ -2066,7 +2162,7 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                 host_disk["run"], postgres_container_run, redis_container_run
             ),
         }
-        evidence = evidence_metrics(admin_dsn, rows)
+        evidence = evidence_metrics(target_dsn, rows)
         result = {
             "schema_version": BASELINE_SCHEMA_VERSION,
             "scenario": str(getattr(args, "scenario", "single_run_195_193")),

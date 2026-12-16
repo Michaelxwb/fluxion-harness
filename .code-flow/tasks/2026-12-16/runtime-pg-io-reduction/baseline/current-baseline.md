@@ -126,3 +126,49 @@ uv run python .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/run_p
 - 新采集口径增加：`schema_version`、`scenario`、`scenario_mode`、`environment`（PG/Redis 版本）、`stage_breakdown`（按 Runtime metrics stage 分组的 SQL/事务）、`io_summary`（逻辑 IO 字节与物理 IO 可用性/缺失标注）、`evidence_metrics`（新表不存在时显式 `not_applicable`，存在时采集表/索引大小、状态行数与 HOT/语句 WAL）、`redis.control`（按 master 完整脚本 P50/P95/P99、最热 master、稳态内存；本地脚本未提供探针样本时显式 `not_collected`，可由 `--redis-control-metrics` 注入 TASK-018 真实探针结果）。
 - 旧原始 JSON 缺少上述新字段；校验器/比较器会对缺失字段显式报错，不静默通过。`evidence_metrics` 实际数据需等迁移建立 `runtime.model_call_evidence` 后由后续任务/最终基线采集补齐；Redis 生产 6.2.20 Cluster 4M2R 指标由 `scripts/probe_runtime_redis_control.py` 与 TASK-018 补采。
 - 防覆盖保护：脚本发现输出文件已存在时默认拒绝写入；需要新的采集结果请换输出路径，或明确传入 `--allow-overwrite`。历史本地 Redis 7.4 单节点结果仅作参考，TASK-018 必须使用 6.2.20 同环境真实 A/B 产物。
+
+## TASK-018 真实 A/B 门禁（2026-12-16）
+
+### 采集条件
+
+- 同一主机 macOS arm64 / 15 CPU / 48GB、Python 3.12.13；隔离四单元栈各 1 实例（Console/Runtime/Worker/Gateway），每轮新建独立空库 + 独立 Redis DB 号位；无 dev 服务运行。
+- PG `15.18 (Debian 15.18-1.pgdg13+1)`（`local_postgres` 容器，block_size 8192）；Redis `6.2.20`（`local_redis` 容器，standalone master；非生产 4M2R）。
+- 改造前基线：代码 `ad1112cd`（TASK-001 完成后、TASK-002 起优化前）在独立 worktree 上用同一 `run_profile_baseline.py`（`--idle-sec 5 --settle-sec 2`）采集；原始 JSON 为 `perf-gate/baseline-run{1,2}.json`。不覆盖历史旧样本 `current-baseline*.json`（其 schema 缺新字段，仅作历史参考）。
+- 优化后候选：`ca84e162`（TASK-017 完成；本任务仅改采集器/配置盘点，不改变运行路径）在同一环境采集；原始 JSON 为 `perf-gate/candidate-run{1,2}.json`。
+- 每轮 16 个各单元 `/metrics` 前后快照保存在 `perf-gate/{baseline,candidate}-runN.<unit>.metrics_{before,after}.txt`；清单与摘要为 `perf-gate-manifest.json`，校验器为 `scripts/verify_runtime_pg_io_perf_gate.py`。
+- 复现命令：
+  - `uv run python .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/run_profile_baseline.py --output <new>.json --idle-sec 5 --settle-sec 2`
+  - `uv run python scripts/verify_runtime_pg_io_perf_gate.py --manifest .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/perf-gate-manifest.json`
+
+### 门禁结果（重复 2 次，中位数）
+
+| 指标（单位成功 Run） | 优化前基线 | 优化后候选 | 变化 |
+|---|---:|---:|---:|
+| 成功率 | 100% (2/2) | 100% (2/2) | 0 |
+| PG 逻辑 IO 字节（blocks+WAL+temp） | 8,420,587,501.6 | 4,053,876,426.45 | **-51.86%** |
+| SQL 调用数 | 50,667.1 | 36,687.55 | -27.59% |
+| 事务数（commit+rollback） | 14,743.25 | 10,471.5 | -28.97% |
+| WAL 字节（PG `wal_bytes`） | 3,065,935.9 | 2,818,205.4 | -8.08% |
+| temp_bytes | 0 | 0 | 0 |
+| 墙钟 (s) | 39.7195 | 18.797 | -52.67% |
+| 吞吐（成功 Run/s） | 0.02525 | 0.05322 | +110.7% |
+| 事件总数 | 1,131 | 1,131 | 0（未减少事实） |
+| 审计总数（model_invocation+tool_call+egress） | 388 | 388 | 0（未减少审计） |
+| 探针调用总数（main+summary+tool） | 388 | 388 | 0（未减少模型/工具） |
+
+分项（候选中位）：
+- PG 缓冲 IO 4,051,058,221.05 bytes（-51.87%）；`statement_exec_ms_net` 670.2ms（基线 1,110.8ms）；`statement_blks_hit_net` 519,888（基线 1,120,435）；`statement_blks_read_net` 28（两份均为 28，本地几乎全命中缓存，物理读无差异）；`xact_commit_net` 2,747.7（基线 3,320+）。
+- 事件阶段（候选 `stage_breakdown`，单次 run）：`event` 582 事务 / 3,878 语句（基线 968 事务 / 5,808 语句）；`api` 1 事务（基线 968，静默/唤醒不再写 api 事务）；`model` 控制相关语句只余证据 780 调用（基线 2,926 语句 / 390 事务）。
+- 证据表（候选两轮均 `available`）：195 行全部 `SETTLED`；表总大小 229–246KB、heap 106–123KB、两 partial 索引各 ~40KB；195 INSERT + 195 UPDATE（终态一次，状态切换跨 partial index，HOT 更新 0，已在设计 NFR 计入成本）；证据相关 `statement_calls` 780（每模型调用 4），`statement_wal_bytes` 245,506–245,666，`statement_exec_ms` 40.3–42.3ms；`seq_scan` 3 / `idx_scan` 780（空表/无人空闲不查 evidence）。
+- Redis（候选单轮，去空闲扣减）：命令总数 8,748.5 / 8,782.1（基线约 1,023，增量来自完整 RESERVE/RENEW/SETTLE 脚本 + INFO/time）；CPU 140–152ms（基线 52–55ms）；稳态 `used_memory` ~1.78–1.82MB（基线 ~1.36–1.40MB），远未接近本地/生产容量上限。
+- Redis 完整脚本延迟（候选脚本在隔离 Redis 6.2.20 master 上实测 60 轮 reserve/renew/settle 客户端往返）：合计 P50 547.7µs / P95 817.7µs / P99 918.6µs（run2 为 527.8 / 725.2 / 851.1）；分脚本见 `candidate-run*.json` 的 `redis.control.scripts`（reserve P50 ~0.47–0.49ms，renew ~0.52–0.53ms，settle ~0.56–0.60ms）。最热 master 记为本地唯一 `standalone-6.2.20`。
+- 空闲窗口（5s，无流量）：基线/候选均 ~20 次 commit（~4/s，来自每 Pod HPA/指标节拍；不因 leader-only 缺失指标）；无 `pool_pre_ping` 额外事务差异（基线/候选同环境静默窗口对比作为环境对照，详细逐项分解见原始 JSON）。
+
+### 门禁判定
+
+`scripts/verify_runtime_pg_io_perf_gate.py --manifest .../perf-gate-manifest.json` 返回退出码 0：真实产物摘要匹配、环境/版本一致、重复数 2+2、逻辑 IO 下降 -51.86%（>=5%）、成功率保持 100%、墙钟与吞吐无退化、事件/审计/探针调用未作弊减少，比较器 `passed: true`，无失败项；`evidence_metrics` 与 `redis.control` 在候选产物中均为 `available`。
+
+### 未覆盖项 / 环境差异
+
+- 本次本地真实 A/B 覆盖 `single_run_195_193` 重复 2+2；`50×50`、真实长 Draft、Egress+产物、400/600/800 容量 profile、多实例 leader/wake/Redis 切主/PG 断连故障注入未在本轮新采集（对应能力由本需求各 TASK 的真实 PG/Redis 集成测试与 `tests/acceptance/capacity` 套件覆盖；如需要生产等规模结论，应 owner 另在 staging/生产拓扑按同清单补采）。
+- 本次本地环境为本地 PG 15.18、本地 Redis 6.2.20 standalone；生产为 PG 15.5 shared instance 与 Redis 6.2.20 4M2R（`volatile-lfu`、无 AOF，不改配置）。本地数字不替代生产容量/拓扑结论；原始产物含环境字段与摘要供审计。

@@ -1,0 +1,110 @@
+# HELP context_compaction_total Agentic context compaction by layer and outcome (fired/failed/skipped)
+# TYPE context_compaction_total counter
+# TYPE db_statements_total gauge
+db_statements_total{service="agent-worker",stage="bg:unlabeled"} 24
+# TYPE db_transactions_total gauge
+db_transactions_total{service="agent-worker",stage="bg:unlabeled"} 16
+# HELP delivery_artifact_gone_total Deliveries downgraded because the artifact reference is gone
+# TYPE delivery_artifact_gone_total counter
+# HELP delivery_attempt_total Delivery attempts started (reserve plus send)
+# TYPE delivery_attempt_total counter
+# HELP delivery_failed_total Deliveries failed terminally or abandoned
+# TYPE delivery_failed_total counter
+# HELP delivery_total Deliveries by resulting delivery status
+# TYPE delivery_total counter
+# HELP message_outbox_settings_failures_total Task outbox deliveries deferred because platform settings were unavailable
+# TYPE message_outbox_settings_failures_total counter
+# HELP platform_settings_fetch_total Platform settings snapshot fetches by caller and result (ok/failed)
+# TYPE platform_settings_fetch_total counter
+# HELP runtime_result_dispatch_total Durable result dispatch outcomes
+# TYPE runtime_result_dispatch_total counter
+# HELP sandbox_output_limit_total Skill executions terminated or rejected by an output limit
+# TYPE sandbox_output_limit_total counter
+# HELP sandbox_timeout_total Skill executions terminated by the sandbox timeout
+# TYPE sandbox_timeout_total counter
+# HELP schedule_active_count Schedules currently ACTIVE
+# TYPE schedule_active_count gauge
+schedule_active_count 0
+# HELP schedule_admission_failed_total Fires rejected by admission by catalog error code
+# TYPE schedule_admission_failed_total counter
+# HELP schedule_confirm_blocked_total Confirm requests rejected before creating a Schedule
+# TYPE schedule_confirm_blocked_total counter
+# HELP schedule_due_lag_seconds Plan slot to scheduler scan lag in seconds
+# TYPE schedule_due_lag_seconds gauge
+# HELP schedule_fire_created_total Fires that created an execution
+# TYPE schedule_fire_created_total counter
+# HELP schedule_fire_duplicate_total Duplicate fires rejected by the occurrence key
+# TYPE schedule_fire_duplicate_total counter
+# HELP schedule_fire_skipped_total Skipped fires by closed skip reason
+# TYPE schedule_fire_skipped_total counter
+# HELP schedule_needs_attention_count Schedules waiting for user repair after a permanent admission failure
+# TYPE schedule_needs_attention_count gauge
+schedule_needs_attention_count 0
+# HELP schedule_preflight_total Draft and Confirm dispatch preflight outcomes
+# TYPE schedule_preflight_total counter
+# HELP schedule_timezone_resolution_error_total Schedule recurrence rules rejected because their timezone/rule could not resolve
+# TYPE schedule_timezone_resolution_error_total counter
+# HELP scheduled_fire_total Schedule fires by outcome
+# TYPE scheduled_fire_total counter
+# HELP scheduled_misfire_total Schedules skipped for missing their fire time
+# TYPE scheduled_misfire_total counter
+# HELP skill_execution_total Skill sandbox executions by skill source and outcome
+# TYPE skill_execution_total counter
+# HELP skill_output_path_invalid_total Skill outputs rejected because the output path chain is unsafe
+# TYPE skill_output_path_invalid_total counter
+# HELP task_async_operation_total ASYNC tool operation submissions by outcome
+# TYPE task_async_operation_total counter
+# HELP task_claim_total Tasks claimed for execution
+# TYPE task_claim_total counter
+# HELP task_deadline_exceeded_total Tasks failed because their deadline passed
+# TYPE task_deadline_exceeded_total counter
+# HELP task_execution_duration_seconds Latest terminal task execution duration in seconds by task type
+# TYPE task_execution_duration_seconds gauge
+# HELP task_hint_degraded_total Redis task hint degradations
+# TYPE task_hint_degraded_total counter
+# HELP task_human_timeout_total Human interactions closed by their deadline
+# TYPE task_human_timeout_total counter
+# HELP task_lease_expired_total Expired leases observed by the reclaimer
+# TYPE task_lease_expired_total counter
+# HELP task_query_only_total Task-center query requests served
+# TYPE task_query_only_total counter
+# HELP task_queue_depth Claimable tasks observed at the last claim poll
+# TYPE task_queue_depth gauge
+task_queue_depth 0
+# HELP task_reclaim_total Tasks requeued after their lease expired
+# TYPE task_reclaim_total counter
+# HELP task_snapshot_bytes Bytes of the latest assembled execution snapshot
+# TYPE task_snapshot_bytes gauge
+# HELP task_waiting_external_count Executions currently WAITING_EXTERNAL
+# TYPE task_waiting_external_count gauge
+task_waiting_external_count 0
+# HELP task_waiting_human_count Executions currently WAITING_HUMAN
+# TYPE task_waiting_human_count gauge
+task_waiting_human_count 0
+# HELP tasks_total Task executions by task type and terminal status
+# TYPE tasks_total counter
+# HELP worker_loop_restart_total Independent loops restarted after a crash or stall
+# TYPE worker_loop_restart_total counter
+# HELP worker_loop_stale_total Independent loops found stalled past their own cadence
+# TYPE worker_loop_stale_total counter
+# HELP worker_loop_tick_total Independent loop ticks by outcome
+# TYPE worker_loop_tick_total counter
+worker_loop_tick_total{loop="worker.async_sweep",status="ok"} 1
+worker_loop_tick_total{loop="worker.claim",status="ok"} 1
+worker_loop_tick_total{loop="worker.delivery",status="ok"} 1
+worker_loop_tick_total{loop="worker.human_timeouts",status="ok"} 1
+worker_loop_tick_total{loop="worker.maintenance",status="ok"} 1
+worker_loop_tick_total{loop="worker.message_outbox",status="ok"} 1
+worker_loop_tick_total{loop="worker.queue_depth",status="ok"} 1
+worker_loop_tick_total{loop="worker.results",status="ok"} 1
+worker_loop_tick_total{loop="worker.schedule_retention",status="ok"} 1
+worker_loop_tick_total{loop="worker.scheduler.deadline",status="ok"} 1
+worker_loop_tick_total{loop="worker.scheduler.fire",status="ok"} 1
+worker_loop_tick_total{loop="worker.state_gauges",status="ok"} 1
+# HELP worker_maintenance_total Worker maintenance (reclaim) ticks by outcome (ok/failed)
+# TYPE worker_maintenance_total counter
+worker_maintenance_total{status="ok"} 1
+# HELP workspace_cleanup_total Workspace maintenance outcomes by status (scanned/deleted/skipped/failed)
+# TYPE workspace_cleanup_total counter
+# HELP workspace_quota_rejected_total Workspace acquisitions rejected by quota
+# TYPE workspace_quota_rejected_total counter
