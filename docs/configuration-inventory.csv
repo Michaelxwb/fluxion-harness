@@ -1542,8 +1542,8 @@ apps/console-platform/backend/src/muad_console_platform/spa.py,25,ASSETS_CACHE_C
 apps/console-platform/backend/src/muad_console_platform/spa.py,26,INDEX_CACHE_CONTROL,'no-cache',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/spa.py,28,RESERVED_SEGMENTS,"frozenset({'api', 'internal', 'healthz', 'readyz', 'metrics', 'docs', 'redoc', 'openapi.json'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/__init__.py,7,SERVICE_NAME,'muad-im-connector',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/probe.py,30,CONNECTED,'CONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/im-connector/src/muad_im_connector/channels/probe.py,31,DISCONNECTED,'DISCONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/probe.py,31,CONNECTED,'CONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/im-connector/src/muad_im_connector/channels/probe.py,32,DISCONNECTED,'DISCONNECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,83,DEFAULT_BACKOFF_BASE_SEC,1.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,84,DEFAULT_BACKOFF_MAX_SEC,30.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/im-connector/src/muad_im_connector/channels/wecom/adapter.py,85,DEFAULT_STREAM_FLUSH_INTERVAL_SEC,0.5,python-constant,code,协议标识、枚举、schema、文本或实现常量
