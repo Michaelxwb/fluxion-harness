@@ -154,7 +154,7 @@ def test_runtime_snapshot_freezes_skill_source() -> None:
     agent, model, skill = _agent(), _model(), _skill(SkillSource.SYSTEM)
     resolved = ResolveDefinitionResponse(agent=agent, model=model, skills=[skill], mcp_servers=[])
 
-    snapshot = build_snapshot(run_id=uuid.uuid4(), tenant_id="tenant-1", resolved=resolved)
+    snapshot = build_snapshot(tenant_id="tenant-1", resolved=resolved)
 
     assert snapshot.skill_catalog_json[0]["source"] == "SYSTEM"
     assert snapshot.skill_catalog_json[0]["artifact_id"] == str(skill.artifact_id)

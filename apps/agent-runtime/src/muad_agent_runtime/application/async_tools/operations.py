@@ -41,6 +41,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
 from ...infrastructure.models.runtime import RunRecord, RuntimeSnapshot
+from ...infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    RuntimeSnapshotUnavailable,
+    snapshot_from_columns,
+)
 from ..run_events import EventWriter
 from ..skill_invocation_guard import SkillContractError, guard_skill_invocation
 from ..task_client import TaskSubmissionContext, build_task_snapshot
@@ -74,17 +79,17 @@ async def _source(session: AsyncSession, context: TaskSubmissionContext) -> tupl
     run, _ = await lock_run_source(session, context.tenant_id, run)
     if run.user_id != context.actor_user_id or run.agent_id != context.agent.id:
         raise AppError(ErrorCode.FORBIDDEN)
-    snapshot = await session.scalar(
-        select(RuntimeSnapshot).prefix_with("/* async_source */").where(
-            RuntimeSnapshot.id == run.snapshot_id,
-            RuntimeSnapshot.run_id == run.id,
-            RuntimeSnapshot.tenant_id == context.tenant_id,
-            RuntimeSnapshot.is_deleted.is_(False),
-        )
-    )
-    if snapshot is None:
+    if run.snapshot_id is None:
         raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID)
-    return run, snapshot
+    try:
+        row = await RuntimeSnapshotStore(session).load_columns(
+            run.snapshot_id,
+            context.tenant_id,
+            ("id", "skill_catalog_json", "policy_json"),
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID) from exc
+    return run, snapshot_from_columns(row, tenant_id=context.tenant_id)
 
 
 def _authorize(snapshot: RuntimeSnapshot, skill: ResolvedSkill) -> None:

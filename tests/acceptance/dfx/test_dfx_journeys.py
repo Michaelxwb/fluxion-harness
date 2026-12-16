@@ -378,24 +378,12 @@ async def _seed_waiting_run(stack: GatewayStack) -> tuple[str, str]:
             )
             await connection.execute(
                 text(
-                    "INSERT INTO runtime.runtime_snapshot "
-                    "(id, tenant_id, run_id, schema_version, agent_revision, model_revision, "
-                    "agent_json, model_json, skill_catalog_json, mcp_catalog_json, policy_json, "
-                    "prompt_template_version, content_hash) "
-                    "SELECT gen_random_uuid(), tenant_id, :r, schema_version, agent_revision, "
-                    "model_revision, agent_json, model_json, skill_catalog_json, mcp_catalog_json, "
-                    "policy_json, prompt_template_version, content_hash "
-                    "FROM runtime.runtime_snapshot WHERE tenant_id = :t "
-                    "ORDER BY create_time DESC LIMIT 1"
+                    "UPDATE runtime.run_record SET snapshot_id = ("
+                    "SELECT id FROM runtime.runtime_snapshot WHERE tenant_id = :t "
+                    "AND is_deleted = false ORDER BY create_time DESC LIMIT 1) "
+                    "WHERE id = :r"
                 ),
                 {"r": run_id, "t": stack.tenant_id},
-            )
-            await connection.execute(
-                text(
-                    "UPDATE runtime.run_record SET snapshot_id = ("
-                    "SELECT id FROM runtime.runtime_snapshot WHERE run_id = :r) WHERE id = :r"
-                ),
-                {"r": run_id},
             )
             await connection.execute(
                 text(

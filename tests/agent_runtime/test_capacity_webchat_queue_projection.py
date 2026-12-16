@@ -1188,7 +1188,6 @@ async def _seed_claimable_run(tenant: TenantContext, skill: ResolvedSkill) -> di
             )
         )
         snapshot = RuntimeSnapshot(
-            run_id=run_id,
             tenant_id=tenant.tenant_id,
             agent_revision=agent.revision,
             model_revision=model.revision,

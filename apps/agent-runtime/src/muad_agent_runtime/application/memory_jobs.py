@@ -15,7 +15,8 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.db_clock import database_now
-from ..infrastructure.models.runtime import Conversation, MemoryConsolidationJob, RunRecord, RuntimeSnapshot
+from ..infrastructure.models.runtime import Conversation, MemoryConsolidationJob, RunRecord
+from ..infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from .memory_commands import MemoryWriteContext
 from .memory_consolidation_input import ConsolidationInput, ConsolidationStale, build_input
 from .memory_job_enqueue import enqueue_completed as enqueue_completed
@@ -95,6 +96,16 @@ async def lock_claim(session: AsyncSession, claim: JobClaim) -> MemoryConsolidat
     return job if owns(job, claim, await database_now(session)) else None
 
 
+async def _job_policy_json(session, job: MemoryConsolidationJob):
+    try:
+        row = await RuntimeSnapshotStore(session).load_columns(
+            job.snapshot_id, job.tenant_id, ("policy_json",)
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise ValueError("source snapshot unavailable") from exc
+    return row["policy_json"]
+
+
 def owns(job: MemoryConsolidationJob, claim: JobClaim, now: datetime) -> bool:
     return (
         job.status == "RUNNING"
@@ -124,14 +135,8 @@ class MemoryJobs:
             )
             if job is None:
                 return None
-            snapshot = await session.scalar(
-                select(RuntimeSnapshot)
-                .prefix_with("/* memory_claim */")
-                .where(RuntimeSnapshot.id == job.snapshot_id)
-            )
-            if snapshot is None:
-                raise ValueError("source snapshot unavailable")
-            policy = execution_defaults_of(snapshot.policy_json).memory_policy
+            policy_json = await _job_policy_json(session, job)
+            policy = execution_defaults_of(policy_json).memory_policy
             job.claim_epoch += 1
             exhausted = job.attempt >= policy.consolidation_max_attempts
             if not exhausted:
@@ -150,10 +155,8 @@ class MemoryJobs:
             job = await lock_claim(session, claim)
             if job is None:
                 return None
-            snapshot = await session.get(RuntimeSnapshot, job.snapshot_id)
-            if snapshot is None:
-                raise ValueError("source snapshot unavailable")
-            policy = execution_defaults_of(snapshot.policy_json).memory_policy
+            policy_json = await _job_policy_json(session, job)
+            policy = execution_defaults_of(policy_json).memory_policy
             scope = await MemoryService.lock_scope(
                 session,
                 MemoryWriteContext(

@@ -22,12 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...infrastructure.db import SessionFactory
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolOperation, ToolResultInbox
-from ...infrastructure.models.runtime import (
-    CanonicalEvent,
-    Conversation,
-    RunRecord,
-    RuntimeSnapshot,
-)
+from ...infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
+from ...infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from ...metrics import (
     BACKGROUND_RESULT_LATE_DISCARDED_METRIC,
     CONTEXT_COMPACTION_METRIC,
@@ -88,14 +84,17 @@ async def _read_batch(
                 .limit(limit)
             )
         )
-        snapshot = await session.scalar(
-            select(RuntimeSnapshot).prefix_with("/* materialization */").where(
-                RuntimeSnapshot.id == run.snapshot_id,
-                RuntimeSnapshot.tenant_id == identity.tenant_id,
-                RuntimeSnapshot.is_deleted.is_(False),
-            )
-        )
-        frozen = compaction_settings_of(snapshot.policy_json) if snapshot else None
+        if run.snapshot_id is None:
+            raise ExecutionLeaseLost("materialization snapshot missing")
+        try:
+            policy_json = (
+                await RuntimeSnapshotStore(session).load_columns(
+                    run.snapshot_id, identity.tenant_id, ("policy_json",)
+                )
+            )["policy_json"]
+        except RuntimeSnapshotUnavailable as exc:
+            raise ExecutionLeaseLost("materialization snapshot missing") from exc
+        frozen = compaction_settings_of(policy_json)
     return run, rows, derive_tool_result_budget(frozen)
 
 

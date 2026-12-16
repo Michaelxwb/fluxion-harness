@@ -79,7 +79,6 @@ async def seed_submission(factory, *, pending_limit=1, resolved=None, tenant=Non
         await session.flush()
         run_id = run_id or uuid4()
         snapshot = RuntimeSnapshot(
-            run_id=run_id,
             agent_revision=agent.revision,
             model_revision=model.revision,
             tenant_id=tenant,

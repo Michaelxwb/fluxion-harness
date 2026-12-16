@@ -15,7 +15,10 @@ from ..infrastructure.models.runtime import (
     MemoryConsolidationJob,
     MemoryScope,
     RunRecord,
-    RuntimeSnapshot,
+)
+from ..infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    RuntimeSnapshotUnavailable,
 )
 from .memory_observability import after_commit, observe
 from .memory_resume_queries import _decision
@@ -56,15 +59,19 @@ async def _insert(session: AsyncSession, run: RunRecord, through_seq: int) -> bo
     if int(pending or 0) >= process_settings().memory_consolidation_queue_max:
         observe("memory_consolidation_enqueue_total", labels={"outcome": "QUEUE_FULL"})
         return False
-    snapshot = await session.scalar(
-        select(RuntimeSnapshot)
-        .prefix_with("/* memory_enqueue */")
-        .where(RuntimeSnapshot.id == run.snapshot_id)
-    )
-    if snapshot is None or (snapshot.tenant_id, snapshot.run_id) != (run.tenant_id, run.id):
+    if run.snapshot_id is None:
         raise ValueError("source snapshot unavailable")
-    policy = execution_defaults_of(snapshot.policy_json).memory_policy
-    agent = ResolvedAgent.model_validate(snapshot.agent_json)
+    try:
+        snapshot = await RuntimeSnapshotStore(session).load_columns(
+            run.snapshot_id,
+            run.tenant_id,
+            ("id", "policy_json", "agent_json"),
+            for_key_share=True,
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise ValueError("source snapshot unavailable") from exc
+    policy = execution_defaults_of(snapshot["policy_json"]).memory_policy
+    agent = ResolvedAgent.model_validate(snapshot["agent_json"])
     if not policy.consolidation_enabled or not memory_write_enabled(
         agent.runtime_config, default=policy.write_enabled
     ):
@@ -93,7 +100,7 @@ async def _insert(session: AsyncSession, run: RunRecord, through_seq: int) -> bo
         .values(
             tenant_id=run.tenant_id,
             run_id=run.id,
-            snapshot_id=snapshot.id,
+            snapshot_id=snapshot["id"],
             conversation_id=run.conversation_id,
             user_id=run.user_id,
             through_seq=through_seq,

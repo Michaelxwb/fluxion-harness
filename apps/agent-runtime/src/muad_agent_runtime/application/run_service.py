@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import time
 import uuid
@@ -97,6 +96,13 @@ from ..infrastructure.models.runtime import (
     ToolCallAudit,
 )
 from ..infrastructure.notification_publisher import get_notification_publisher
+from ..infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    RuntimeSnapshotUnavailable,
+    snapshot_content_hash,
+    snapshot_content_values,
+    snapshot_from_columns,
+)
 from ..metrics import (
     AGENT_RUNS_METRIC,
     CHANNEL_DELIVERY_FAILURE_METRIC,
@@ -717,7 +723,6 @@ def _canonical_json(payload: Any) -> str:
 
 def build_snapshot(
     *,
-    run_id: uuid.UUID,
     tenant_id: str,
     resolved: ResolveDefinitionResponse,
     compaction: CompactionSettings | None = None,
@@ -749,9 +754,8 @@ def build_snapshot(
     policy["async_tools"] = AsyncToolPolicy.model_validate(
         resolved.agent.runtime_config.get("async_tools", {})
     ).model_dump(mode="json")
-    return RuntimeSnapshot(
+    snapshot = RuntimeSnapshot(
         tenant_id=tenant_id,
-        run_id=run_id,
         schema_version=1,
         agent_revision=resolved.agent.revision,
         model_revision=resolved.model.revision,
@@ -761,8 +765,10 @@ def build_snapshot(
         mcp_catalog_json=[server.model_dump(mode="json") for server in resolved.mcp_servers],
         policy_json=policy,
         prompt_template_version=PROMPT_TEMPLATE_VERSION,
-        content_hash=_snapshot_hash(resolved, policy),
+        content_hash="",
     )
+    snapshot.content_hash = snapshot_content_hash(snapshot_content_values(snapshot))
+    return snapshot
 
 
 def entry_channel_of(channel_json: dict[str, Any] | None) -> str | None:
@@ -795,17 +801,19 @@ def _snapshot_model(model: Any) -> dict[str, Any]:
 
 
 def _snapshot_hash(resolved: ResolveDefinitionResponse, policy: dict[str, Any]) -> str:
-    canonical = _canonical_json(
+    return snapshot_content_hash(
         {
-            "agent": resolved.agent.model_dump(mode="json"),
-            "model": _snapshot_model(resolved.model),
-            "skills": [skill.model_dump(mode="json") for skill in resolved.skills],
-            "mcp_servers": [server.model_dump(mode="json") for server in resolved.mcp_servers],
-            "policy": policy,
+            "schema_version": 1,
+            "agent_revision": resolved.agent.revision,
+            "model_revision": resolved.model.revision,
+            "agent_json": resolved.agent.model_dump(mode="json"),
+            "model_json": _snapshot_model(resolved.model),
+            "skill_catalog_json": [skill.model_dump(mode="json") for skill in resolved.skills],
+            "mcp_catalog_json": [server.model_dump(mode="json") for server in resolved.mcp_servers],
+            "policy_json": policy,
             "prompt_template_version": PROMPT_TEMPLATE_VERSION,
         }
     )
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 async def reap_abandoned_runs(session_factory: async_sessionmaker[AsyncSession]) -> int:
@@ -1848,9 +1856,23 @@ class RunService:
         run = await self._load_run_in(session, run_id, tenant_id)
         snapshot = None
         if run.snapshot_id is not None:
-            snapshot = await session.scalar(
-                sa.select(RuntimeSnapshot).where(RuntimeSnapshot.id == run.snapshot_id)
-            )
+            try:
+                row = await RuntimeSnapshotStore(session).load_columns(
+                    run.snapshot_id,
+                    run.tenant_id,
+                    (
+                        "id",
+                        "schema_version",
+                        "agent_revision",
+                        "model_revision",
+                        "prompt_template_version",
+                        "content_hash",
+                        "mcp_catalog_json",
+                    ),
+                )
+            except RuntimeSnapshotUnavailable as exc:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+            snapshot = snapshot_from_columns(row, tenant_id=run.tenant_id)
         return run, snapshot, await self._wait_summary(run, session=session)
 
     async def get_run_scope(self, run_id: uuid.UUID, tenant_id: str, *, user_id: uuid.UUID) -> dict[str, Any]:
@@ -2144,14 +2166,22 @@ class RunService:
     async def _load_snapshot(self, run: RunRecord) -> RuntimeSnapshot:
         if run.snapshot_id is None:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        snapshot = await self._session.scalar(
-            sa.select(RuntimeSnapshot)
-            .prefix_with("/* load_snapshot */")
-            .where(RuntimeSnapshot.id == run.snapshot_id)
-        )
-        if snapshot is None:
-            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        return snapshot
+        try:
+            row = await RuntimeSnapshotStore(self._session).load_columns(
+                run.snapshot_id,
+                run.tenant_id,
+                (
+                    "id",
+                    "agent_json",
+                    "model_json",
+                    "skill_catalog_json",
+                    "mcp_catalog_json",
+                    "policy_json",
+                ),
+            )
+        except RuntimeSnapshotUnavailable as exc:
+            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+        return snapshot_from_columns(row, tenant_id=run.tenant_id)
 
     async def _resolve_conversation(self, request: RunRequest, tenant_id: str) -> Conversation:
         """会话解析（design §3.4 API-06 / ADR-07）：
@@ -2323,7 +2353,6 @@ class RunService:
         try:
             await self._session.flush()
             snapshot = self._build_snapshot(
-                run.id,
                 tenant_id,
                 resolved,
                 compaction,
@@ -2334,9 +2363,9 @@ class RunService:
                 members,
                 summary_members,
             )
-            self._session.add(snapshot)
+            shared = await RuntimeSnapshotStore(self._session).insert_shared(snapshot)
             await self._session.flush()
-            run.snapshot_id = snapshot.id
+            run.snapshot_id = shared.id
             mark("inserts")
             submission = await self._submissions.record_in(
                 self._session,
@@ -3377,7 +3406,6 @@ class RunService:
 
     def _build_snapshot(
         self,
-        run_id: uuid.UUID,
         tenant_id: str,
         resolved: ResolveDefinitionResponse,
         compaction: CompactionSettings | None = None,
@@ -3389,7 +3417,6 @@ class RunService:
         summary_members: Sequence[MemberRef] | None = None,
     ) -> RuntimeSnapshot:
         return build_snapshot(
-            run_id=run_id,
             tenant_id=tenant_id,
             resolved=resolved,
             compaction=compaction,

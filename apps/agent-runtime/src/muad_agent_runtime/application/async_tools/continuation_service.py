@@ -27,6 +27,7 @@ from ...infrastructure.models.runtime import (
     RunSubmission,
     RuntimeSnapshot,
 )
+from ...infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from ..execution_status import project_execution_status
 from ..run_cancellation import finalize_cancelled_run
 from ..run_events import EventWriter
@@ -96,6 +97,10 @@ async def _write_checkpoint(
     if saved is None:
         if run.snapshot_id is None:
             raise ValueError("checkpoint requires a frozen snapshot")
+        try:
+            await RuntimeSnapshotStore(session).lock_reference(run.snapshot_id, run.tenant_id)
+        except RuntimeSnapshotUnavailable as exc:
+            raise ValueError("checkpoint requires a frozen snapshot") from exc
         saved = RunContinuation(
             tenant_id=run.tenant_id,
             run_id=run.id,

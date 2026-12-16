@@ -387,7 +387,6 @@ async def _create(state_path: str) -> None:
             wait_snapshot = RuntimeSnapshot(
                 id=uuid.uuid4(),
                 tenant_id=TENANT,
-                run_id=wait_run_id,
                 agent_revision=1,
                 model_revision=1,
                 agent_json={},
@@ -719,7 +718,6 @@ async def _create(state_path: str) -> None:
             content_snapshot = RuntimeSnapshot(
                 id=uuid.uuid4(),
                 tenant_id=TENANT,
-                run_id=content_run_id,
                 agent_revision=1,
                 model_revision=1,
                 agent_json={},

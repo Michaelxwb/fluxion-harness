@@ -109,9 +109,13 @@ _SNAPSHOT_SQL = text(
 #: Run 的补充段与核心段；键即 Owner 表名，渲染层按表名映射为报告字段。
 _RUN_SECTION_SQL: dict[str, str] = {
     "runtime.runtime_snapshot": """
-        SELECT to_jsonb(r) AS record FROM runtime.runtime_snapshot r
-         WHERE r.tenant_id = :tenant_id AND r.run_id = :run_id AND r.is_deleted = false
-         ORDER BY r.create_time, r.id
+        SELECT to_jsonb(s) AS record
+          FROM runtime.runtime_snapshot s
+          JOIN runtime.run_record r
+            ON r.snapshot_id = s.id AND r.tenant_id = s.tenant_id
+         WHERE r.tenant_id = :tenant_id AND r.id = :run_id AND NOT r.is_deleted
+           AND s.tenant_id = :tenant_id AND NOT s.is_deleted
+         ORDER BY s.create_time, s.id
     """,
     "runtime.canonical_event": """
         SELECT to_jsonb(e) AS record FROM runtime.canonical_event e

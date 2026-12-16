@@ -432,7 +432,6 @@ def _snapshot_row(stack: AuditStack, snapshot_id: uuid.UUID) -> RuntimeSnapshot:
     return RuntimeSnapshot(
         id=snapshot_id,
         tenant_id=TENANT,
-        run_id=stack.seed.context.run_id,
         schema_version=1,
         agent_revision=3,
         model_revision=2,

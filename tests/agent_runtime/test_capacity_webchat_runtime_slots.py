@@ -191,7 +191,6 @@ async def _seed_claimable_run(
         session.add(conversation)
         await session.flush()
         snapshot = RuntimeSnapshot(
-            run_id=run_id,
             tenant_id=tenant_id,
             agent_revision=agent.revision,
             model_revision=model.revision,
@@ -993,9 +992,11 @@ async def test_continuation_keeps_frozen_model_pool_and_members(
     source = await _seed_claimable_run(factory)
     member = MemberRef(deployment_id=uuid.uuid4(), credential_id=uuid.uuid4(), weight=1)
     async with factory() as session, session.begin():
+        run = await session.get(RunRecord, source.run_id)
+        assert run is not None and run.snapshot_id is not None
         snapshot = (
             await session.scalars(
-                sa.select(RuntimeSnapshot).where(RuntimeSnapshot.run_id == source.run_id)
+                sa.select(RuntimeSnapshot).where(RuntimeSnapshot.id == run.snapshot_id)
             )
         ).one()
         snapshot.policy_json = snapshot_policy(

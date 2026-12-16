@@ -54,7 +54,6 @@ async def test_e15_pg_progress_with_redis_connection_rejected(live_stack, caplog
         async with factory() as session, session.begin():
             snapshot = RuntimeSnapshot(
                 tenant_id=task.tenant_id,
-                run_id=run.id,
                 agent_revision=1,
                 model_revision=1,
                 agent_json={},

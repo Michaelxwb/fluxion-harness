@@ -148,7 +148,7 @@ def _seed_waiting(
                 deadline_at=datetime.now(UTC) + timedelta(minutes=10),
             )
             session.add(run)
-            snapshot = build_snapshot(run_id=run_id, tenant_id=stack.tenant_id, resolved=resolved)
+            snapshot = build_snapshot(tenant_id=stack.tenant_id, resolved=resolved)
             session.add(snapshot)
             await session.flush()
             run.snapshot_id = snapshot.id

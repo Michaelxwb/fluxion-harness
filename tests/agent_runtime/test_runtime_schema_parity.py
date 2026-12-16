@@ -37,10 +37,11 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "ix_run_record_agent_status_create_time",
         "ix_run_record_running_lease_until",
         "ix_run_record_trace_id",
+        "ix_run_record_snapshot_id",
         "ix_run_record_task_family",
         "ix_run_record_tenant_create_time",
     ),
-    "runtime_snapshot": ("uq_runtime_snapshot_run_id", "ix_runtime_snapshot_content_hash"),
+    "runtime_snapshot": ("uq_runtime_snapshot_tenant_content_hash",),
     "canonical_event": (
         "uq_canonical_event_conversation_seq",
         "ix_canonical_event_run_seq",
@@ -63,7 +64,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
 
 EXPECTED_UNIQUE_INDEXES: dict[str, tuple[str, ...]] = {
     "run_record": ("uq_run_record_active_conversation",),
-    "runtime_snapshot": ("uq_runtime_snapshot_run_id",),
+    "runtime_snapshot": ("uq_runtime_snapshot_tenant_content_hash",),
     "canonical_event": ("uq_canonical_event_conversation_seq",),
     "user_memory": ("uq_user_memory_key",),
     "eval_case": ("uq_eval_case_source_version",),
@@ -82,6 +83,7 @@ EXPECTED_PARTIAL_INDEXES: dict[str, tuple[str, ...]] = {
         "ix_user_memory_active_learning",
     ),
     "eval_report": ("uq_eval_report_baseline_version", "uq_eval_report_experience_version"),
+    "runtime_snapshot": ("uq_runtime_snapshot_tenant_content_hash",),
 }
 
 

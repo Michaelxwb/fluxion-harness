@@ -25,7 +25,8 @@ from muad_agent_core.model import (
 from muad_logging import get_logger
 
 from ..infrastructure.db import SessionFactory
-from ..infrastructure.models.runtime import CanonicalEvent, EvalCase, RunRecord, RuntimeSnapshot, UserMemory
+from ..infrastructure.models.runtime import CanonicalEvent, EvalCase, RunRecord, UserMemory
+from ..infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from .learning_replay import CaseOutcome
 
 logger = get_logger(__name__)
@@ -97,12 +98,17 @@ class ProductionCaseRunner:
     ) -> CaseOutcome:
         async with self._factory() as session:
             run = await session.get(RunRecord, case.source_run_id)
-            snapshot = (
-                await session.get(RuntimeSnapshot, run.snapshot_id)
-                if run is not None and run.snapshot_id is not None
-                else None
-            )
-            if run is None or snapshot is None:
+            if (
+                run is None
+                or run.tenant_id != case.tenant_id
+                or run.snapshot_id is None
+            ):
+                return CaseOutcome(False, "source run or snapshot missing", 0, 0)
+            try:
+                snapshot = await RuntimeSnapshotStore(session).load_columns(
+                    run.snapshot_id, run.tenant_id, ("model_json", "agent_json")
+                )
+            except RuntimeSnapshotUnavailable:
                 return CaseOutcome(False, "source run or snapshot missing", 0, 0)
             events = list(
                 (
@@ -130,8 +136,8 @@ class ProductionCaseRunner:
                 if row is not None and isinstance(row.content_json, dict):
                     value = row.content_json.get("value")
                     experience = value if isinstance(value, str) else None
-            model = snapshot.model_json
-            agent = snapshot.agent_json
+            model = snapshot["model_json"]
+            agent = snapshot["agent_json"]
         reference = _reference_answer(events)
         instructions = agent.get("instructions", "") if isinstance(agent, dict) else ""
         model_id = model.get("model_id") if isinstance(model, dict) else None

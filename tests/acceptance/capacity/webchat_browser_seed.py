@@ -381,7 +381,6 @@ async def _seed_snapshot(
     }
     snapshot = RuntimeSnapshot(
         tenant_id=tenant_id,
-        run_id=run_id,
         schema_version=1,
         agent_revision=int(agent.revision),
         model_revision=int(model.revision),

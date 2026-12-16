@@ -359,7 +359,7 @@ async def _seed_waiting_run_with_snapshot(
             cancel_requested=False,
         )
         session.add(run)
-        snapshot = build_snapshot(run_id=run_id, tenant_id=tenant.tenant_id, resolved=resolved)
+        snapshot = build_snapshot(tenant_id=tenant.tenant_id, resolved=resolved)
         session.add(snapshot)
         await session.flush()
         run.snapshot_id = snapshot.id
@@ -424,9 +424,9 @@ async def test_continuation_uses_api09_credentials_in_memory(
     assert payload["model_id"] == str(resolved.model.id)
 
     async with get_session_factory()() as session:
-        snapshot = await session.scalar(
-            select(RuntimeSnapshot).where(RuntimeSnapshot.run_id == run_id)
-        )
+        run = await session.get(RunRecord, run_id)
+        assert run is not None and run.snapshot_id is not None
+        snapshot = await session.get(RuntimeSnapshot, run.snapshot_id)
         assert snapshot is not None
         assert "api_key" not in snapshot.model_json
 
@@ -590,7 +590,7 @@ async def test_auto_resume_keeps_attachments_of_the_new_message(
     run_id = await _insert_run(tenant, "WAITING_INPUT")
     async with get_session_factory()() as session:
         # 续跑从**已落库的快照**重建 Agent/Model/Skill/MCP ⇒ 这一行必须真的存在
-        snapshot = build_snapshot(run_id=run_id, tenant_id=tenant.tenant_id, resolved=fake_resolve.response)
+        snapshot = build_snapshot(tenant_id=tenant.tenant_id, resolved=fake_resolve.response)
         session.add(snapshot)
         await session.flush()
         run = await session.get(RunRecord, run_id)

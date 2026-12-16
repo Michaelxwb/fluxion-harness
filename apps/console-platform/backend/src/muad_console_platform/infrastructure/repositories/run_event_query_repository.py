@@ -33,7 +33,7 @@ SELECT e.seq, e.event_type,
   FROM runtime.canonical_event e
   JOIN runtime.run_record r ON r.id = e.run_id AND r.tenant_id = e.tenant_id
        AND r.is_deleted = false
-  LEFT JOIN runtime.runtime_snapshot s ON s.id = r.snapshot_id AND s.run_id = r.id
+  LEFT JOIN runtime.runtime_snapshot s ON s.id = r.snapshot_id
        AND s.tenant_id = r.tenant_id AND NOT s.is_deleted
        AND e.event_type IN ('MODEL_CALL_STARTED', 'MODEL_CALL_COMPLETED')
   LEFT JOIN LATERAL (

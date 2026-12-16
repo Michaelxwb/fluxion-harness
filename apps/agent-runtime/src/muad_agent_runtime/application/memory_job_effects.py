@@ -27,6 +27,11 @@ from ..infrastructure.models.runtime import (
     RuntimeSnapshot,
     UserMemory,
 )
+from ..infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    RuntimeSnapshotUnavailable,
+    snapshot_from_columns,
+)
 from .memory_commands import MemoryCommand, MemoryMutation, MemoryWriteContext
 from .memory_consolidation_input import ConsolidationInput
 from .memory_consolidation_output import ConsolidationBatch, ConsolidationRejected, parse_output
@@ -109,13 +114,13 @@ async def apply_batch(
     job = await lock_claim(session, claim)
     if job is None:
         return await terminal_result(session, claim)
-    snapshot = await session.scalar(
-        select(RuntimeSnapshot)
-        .prefix_with("/* memory_effects */")
-        .where(RuntimeSnapshot.id == job.snapshot_id)
-    )
-    if snapshot is None:
-        raise ValueError("source snapshot unavailable")
+    try:
+        row = await RuntimeSnapshotStore(session).load_columns(
+            job.snapshot_id, job.tenant_id, ("id", "policy_json", "agent_json")
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise ValueError("source snapshot unavailable") from exc
+    snapshot = snapshot_from_columns(row, tenant_id=job.tenant_id)
     ctx = await _context(session, job, snapshot, credential_canaries)
     scope = await MemoryService.lock_scope(session, ctx)
     if not owns(job, claim, await database_now(session)):
@@ -147,10 +152,10 @@ async def apply_batch(
 async def _context(
     session: AsyncSession, job: MemoryConsolidationJob, snapshot: RuntimeSnapshot, canaries: tuple[str, ...]
 ) -> MemoryWriteContext:
-    if (snapshot.tenant_id, snapshot.run_id, snapshot.id) != (job.tenant_id, job.run_id, job.snapshot_id):
+    if (snapshot.tenant_id, snapshot.id) != (job.tenant_id, job.snapshot_id):
         raise ConsolidationRejected()
     run = await session.get(RunRecord, job.run_id)
-    if run is None or run.snapshot_id != snapshot.id:
+    if run is None or run.tenant_id != job.tenant_id or run.snapshot_id != snapshot.id:
         raise ConsolidationRejected()
     reference = await _reference(session, run, job.through_seq)
     if (reference.model_dump(mode="json") if reference else None) != job.resume_ref_json:
@@ -366,10 +371,13 @@ async def _write(
 async def fail_locked(
     session: AsyncSession, job: MemoryConsolidationJob, *, reason: str
 ) -> dict[str, JsonValue] | None:
-    snapshot = await session.get(RuntimeSnapshot, job.snapshot_id)
-    if snapshot is None:
-        raise ConsolidationRejected()
-    policy = execution_defaults_of(snapshot.policy_json).memory_policy
+    try:
+        row = await RuntimeSnapshotStore(session).load_columns(
+            job.snapshot_id, job.tenant_id, ("policy_json",)
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise ConsolidationRejected() from exc
+    policy = execution_defaults_of(row["policy_json"]).memory_policy
     if reason == "FAILED" and job.attempt < policy.consolidation_max_attempts:
         job.status, job.error_code, job.lease_owner, job.lease_until = "RETRY", reason, None, None
         job.next_attempt_at = await database_now(session) + timedelta(

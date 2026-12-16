@@ -436,6 +436,7 @@ class RunRecord(StandardColumnsMixin, Base):
             ),
         ),
         sa.Index("ix_run_record_trace_id", "trace_id"),
+        sa.Index("ix_run_record_snapshot_id", "snapshot_id"),
         sa.Index(
             "ix_run_record_open_tenant",
             "tenant_id",
@@ -502,13 +503,17 @@ class RunRecord(StandardColumnsMixin, Base):
 class RuntimeSnapshot(StandardColumnsMixin, Base):
     __tablename__ = "runtime_snapshot"
     __table_args__ = (
-        sa.UniqueConstraint("run_id", name="uq_runtime_snapshot_run_id"),
-        sa.Index("ix_runtime_snapshot_content_hash", "content_hash"),
+        sa.Index(
+            "uq_runtime_snapshot_tenant_content_hash",
+            "tenant_id",
+            "content_hash",
+            unique=True,
+            postgresql_where=sa.text("is_deleted = false"),
+        ),
         {"schema": "runtime"},
     )
 
     tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    run_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     schema_version: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default=sa.text("1"))
     agent_revision: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
     model_revision: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
@@ -1211,6 +1216,7 @@ class MemoryConsolidationJob(StandardColumnsMixin, Base):
             "id",
             postgresql_where=sa.text("status = 'RUNNING' AND is_deleted = false"),
         ),
+        sa.Index("ix_memory_job_snapshot_id", "snapshot_id"),
         sa.CheckConstraint("is_deleted = false", name="not_deleted"),
         sa.CheckConstraint(
             "status IN ('PENDING','RUNNING','RETRY','DONE','SKIPPED','FAILED')", name="status"

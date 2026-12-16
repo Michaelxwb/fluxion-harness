@@ -10,7 +10,11 @@ from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..infrastructure.db import SessionFactory
-from ..infrastructure.models.runtime import RuntimeSnapshot
+from ..infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    RuntimeSnapshotUnavailable,
+    snapshot_from_columns,
+)
 from .learning_signals import detect_and_write_signal
 from .memory_consolidation import ConsolidationInputTooLarge, ConsolidationInvoker
 from .memory_consolidation_input import ConsolidationStale
@@ -32,9 +36,13 @@ class ConsolidationWorker:
                 job = await lock_claim(session, claim)
                 if job is None:
                     return await terminal_result(session, claim)
-                snapshot = await session.get(RuntimeSnapshot, job.snapshot_id)
-                if snapshot is None:
-                    raise ConsolidationRejected()
+                try:
+                    row = await RuntimeSnapshotStore(session).load_columns(
+                        job.snapshot_id, job.tenant_id, ("id", "policy_json", "model_json")
+                    )
+                except RuntimeSnapshotUnavailable as exc:
+                    raise ConsolidationRejected() from exc
+                snapshot = snapshot_from_columns(row, tenant_id=job.tenant_id)
                 tenant_id, conversation_id, run_id = job.tenant_id, job.conversation_id, job.run_id
             await self._detect_signal(tenant_id, conversation_id, run_id)
             if claim.exhausted:

@@ -38,7 +38,6 @@ async def seed_snapshot(tenant: TenantContext, run: RunSeed, mode: str = "valid"
             RuntimeSnapshot(
                 id=snapshot_id,
                 tenant_id=f"{tenant.tenant_id}-other" if mode == "other-tenant" else tenant.tenant_id,
-                run_id=uuid.uuid4() if mode == "other-run" else run.run_id,
                 agent_revision=1,
                 model_revision=7,
                 agent_json={},
@@ -165,7 +164,7 @@ async def test_historical_summary_excludes_other_tenant_run_and_deleted_audits(
     assert detail["fields"] == []
 
 
-@pytest.mark.parametrize("mode", ["other-tenant", "other-run", "deleted"])
+@pytest.mark.parametrize("mode", ["other-tenant", "deleted"])
 async def test_foreign_or_deleted_snapshot_never_supplies_model_identity(
     client: AsyncClient, tenant: TenantContext, run: RunSeed, mode: str
 ) -> None:

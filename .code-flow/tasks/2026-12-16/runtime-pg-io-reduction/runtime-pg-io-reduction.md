@@ -231,12 +231,12 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - migration-1 PASS exit=0
 ## TASK-004: RuntimeSnapshot 共享迁移、存储与引用保护
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 数据设计（runtime_snapshot 共享改造）; PRD FEAT-03/FEAT-05
 - **Scenarios**: S-06, S-09, B-04, B-06
 - **Spec-Refs**: snapshot/harness-snapshot#RULE-snapshot-001, persistence/harness-data
-- **Paths**: migrations/versions/0071_runtime_snapshot_sharing.py, .code-flow/specs/snapshot/harness-snapshot.md, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/execution_checkpoint.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_job_enqueue.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_jobs.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_job_effects.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_consolidation.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_consolidation_effects.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/operations.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/finalization/maintenance.py, apps/agent-runtime/src/muad_agent_runtime/application/learning_case_runner.py, apps/agent-runtime/src/muad_agent_runtime/application/admin_run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/golden_set.py, apps/agent-runtime/src/muad_agent_runtime/application/dto.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/admin_run_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/run_event_query_repository.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, tests/migrations/test_runtime_snapshot_sharing.py, tests/agent_runtime/test_snapshot_sharing.py, tests/agent_runtime/test_snapshot_freeze.py, tests/agent_runtime/test_memory_redesign_snapshot.py, tests/console_platform/test_snapshot_sharing_queries.py
+- **Paths**: migrations/versions/0071_runtime_snapshot_sharing.py, .code-flow/specs/snapshot/harness-snapshot.md, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/execution_checkpoint.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_job_enqueue.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_jobs.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_job_effects.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_consolidation.py, apps/agent-runtime/src/muad_agent_runtime/application/memory_consolidation_effects.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/operations.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/materialization.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/finalization/maintenance.py, apps/agent-runtime/src/muad_agent_runtime/application/learning_case_runner.py, apps/agent-runtime/src/muad_agent_runtime/application/admin_run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/golden_set.py, apps/agent-runtime/src/muad_agent_runtime/application/dto.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/admin_run_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/run_event_query_repository.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, tests/migrations/test_runtime_snapshot_sharing.py, tests/agent_runtime/test_snapshot_sharing.py, tests/agent_runtime/test_snapshot_freeze.py, tests/agent_runtime/test_memory_redesign_snapshot.py, tests/console_platform/test_snapshot_sharing_queries.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/runtime_snapshot_store.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/learning_repository.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/execution_export_repository.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/async_tools.py, tests/acceptance/audit_observability/test_audit_acceptance.py, tests/acceptance/capacity/webchat_browser_seed.py, tests/acceptance/dfx/test_dfx_authorization_scope.py, tests/acceptance/dfx/test_dfx_journeys.py, tests/acceptance/dfx/test_dfx_stateless.py, tests/acceptance/im_gateway/test_recovery.py, tests/acceptance/im_gateway/test_runtime_stream.py, tests/acceptance/runtime/test_capability_snapshot.py, tests/acceptance/runtime/test_redis_unavailable.py, tests/acceptance/runtime/test_run_lifecycle.py, tests/agent_runtime/learning_wiring_support.py, tests/agent_runtime/test_admin_run_api.py, tests/agent_runtime/test_capacity_webchat_admission_create.py, tests/agent_runtime/test_capacity_webchat_pool_snapshot.py, tests/agent_runtime/test_capacity_webchat_queue_projection.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py, tests/agent_runtime/test_context_compaction_config.py, tests/agent_runtime/test_execution_defaults_settings.py, tests/agent_runtime/test_learning_case_runner.py, tests/agent_runtime/test_learning_family_wiring.py, tests/agent_runtime/test_mcp_headers.py, tests/agent_runtime/test_run_finalization_wait.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_runs_api.py, tests/agent_runtime/test_runtime_schema_parity.py, tests/async_tool_submissions.py, tests/console_platform/test_agents_api.py, tests/console_platform/test_model_event_context.py, tests/console_platform/test_runs_api.py, tests/console_skill/test_snapshot_freeze.py, tests/contracts/test_egress_budget.py, tests/contracts/test_skill_sandbox_contracts.py, tests/e2e/seed_run_observability.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -273,11 +273,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 编写 0071 migration：旧数据按 `(tenant_id,content_hash)` 分组严格全列 canonical 比较，冲突/损坏中止并输出可定位差异；保留最早规范行、批量重指向三类 snapshot_id、删重复、去 run_id/旧约束/旧 hash 索引、建 shared partial unique；测试含重复/冲突/并发/空表/历史引用。
-- [ ] 实现统一 RuntimeSnapshot 写入/读取接口与 `FOR KEY SHARE`/`FOR UPDATE` 锁协议；写冲突读回逐列校验；读路径 tenant+snapshot_id 归属校验且只 select 所需列（execution_checkpoint 仅 policy_json 等）。
-- [ ] 全量改掉 run_record/run_continuation/memory_consolidation_job/Console 事件 JOIN 等旧 snapshot.run_id 依赖；保留清理只物理删除无三类引用且超期的共享行，含软删引用行保守计入；补齐引用保护并发测试。
-- [ ] 验证历史 Run/Task/审计/记忆导出/学习/golden 读路径结果与改造前一致；当前 snapshot.hash 覆盖全部列且 api_key 仍剥离；更新 snapshot Spec Delta，不保留 run_id fallback 或旧唯一约束。
-- [ ] 同步修订 `.code-flow/specs/snapshot/harness-snapshot.md` Conventions 的“快照随 Execution 保留期释放”为共享不可变内容行随最后一个引用释放，并补引用保护/物理删除 ✅ 与误删共享行/依赖 run_id ❌ 示例（Delta 仅 Rules，Convention 在任务内更新）。
+- [x] 编写 0071 migration：旧数据按 `(tenant_id,content_hash)` 分组严格全列 canonical 比较，冲突/损坏中止并输出可定位差异；保留最早规范行、批量重指向三类 snapshot_id、删重复、去 run_id/旧约束/旧 hash 索引、建 shared partial unique；测试含重复/冲突/并发/空表/历史引用。
+- [x] 实现统一 RuntimeSnapshot 写入/读取接口与 `FOR KEY SHARE`/`FOR UPDATE` 锁协议；写冲突读回逐列校验；读路径 tenant+snapshot_id 归属校验且只 select 所需列（execution_checkpoint 仅 policy_json 等）。
+- [x] 全量改掉 run_record/run_continuation/memory_consolidation_job/Console 事件 JOIN 等旧 snapshot.run_id 依赖；保留清理只物理删除无三类引用且超期的共享行，含软删引用行保守计入；补齐引用保护并发测试。
+- [x] 验证历史 Run/Task/审计/记忆导出/学习/golden 读路径结果与改造前一致；当前 snapshot.hash 覆盖全部列且 api_key 仍剥离；更新 snapshot Spec Delta，不保留 run_id fallback 或旧唯一约束。
+- [x] 同步修订 `.code-flow/specs/snapshot/harness-snapshot.md` Conventions 的“快照随 Execution 保留期释放”为共享不可变内容行随最后一个引用释放，并补引用保护/物理删除 ✅ 与误删共享行/依赖 run_id ❌ 示例（Delta 仅 Rules，Convention 在任务内更新）。
 
 ### Spec Delta
 
@@ -298,11 +298,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T11:09:35.397Z] started tests=b44318137bb6
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T11:28:14.750Z PASS commands=1/1 executed=1 deduped=0 elapsed=22186ms tests=b44318137bb6 head=5af6818c01b1 dirty=1
+  - snapshot-1 PASS exit=0
 ## TASK-005: 最小证据仓库与 PG 终态前置校验/完成写入
 
 - **Status**: done

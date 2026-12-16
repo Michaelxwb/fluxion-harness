@@ -16,7 +16,8 @@ from sqlalchemy.orm import aliased
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.async_tools import RunContinuation
-from ..infrastructure.models.runtime import CanonicalEvent, RunRecord, RuntimeSnapshot
+from ..infrastructure.models.runtime import CanonicalEvent, RunRecord
+from ..infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from .async_tools.continuation_service import ExecutionIdentity
 from .async_tools.event_port import DurableRuntimeEventPort
 
@@ -203,18 +204,19 @@ async def execution_checkpoint(
                 RunContinuation.is_deleted.is_(False),
             )
         )
-        snapshot = (
-            await session.scalars(
-                select(RuntimeSnapshot).prefix_with("/* checkpoint */").where(
-                    RuntimeSnapshot.id == run.snapshot_id,
-                    RuntimeSnapshot.tenant_id == run.tenant_id,
-                    RuntimeSnapshot.is_deleted.is_(False),
+        if run.snapshot_id is None:
+            raise RuntimeSnapshotUnavailable("checkpoint requires a frozen snapshot")
+        try:
+            policy_json = (
+                await RuntimeSnapshotStore(session).load_columns(
+                    run.snapshot_id, run.tenant_id, ("policy_json",)
                 )
-            )
-        ).one()
+            )["policy_json"]
+        except RuntimeSnapshotUnavailable as exc:
+            raise RuntimeSnapshotUnavailable("checkpoint snapshot unavailable") from exc
         checkpoint = checkpoint_of(saved)
         state = (
-            await _replay_state(session, run, snapshot.policy_json)
+            await _replay_state(session, run, policy_json)
             if run.execution_epoch > 1 else FailureState()
         )
         state = await _inherit_unverified_writes(session, run, state)
@@ -222,7 +224,7 @@ async def execution_checkpoint(
         if run.execution_epoch > 1:
             text, completed = await _latest_completed_tools(session, run)
             checkpoint = _recover_window_limit(checkpoint, completed, text=text)
-    policy = AsyncToolPolicy.model_validate(snapshot.policy_json.get("async_tools", {}))
+    policy = AsyncToolPolicy.model_validate(policy_json.get("async_tools", {}))
     return (
         checkpoint,
         DurableRuntimeEventPort(factory, ExecutionIdentity.of(run)),

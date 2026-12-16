@@ -18,6 +18,7 @@ async def frozen_run_locale(session: AsyncSession, run: RunRecord) -> str | None
         return None
     policy = await session.scalar(sa.select(RuntimeSnapshot.policy_json).where(
         RuntimeSnapshot.id == run.snapshot_id, RuntimeSnapshot.tenant_id == run.tenant_id,
+        RuntimeSnapshot.is_deleted.is_(False),
     ))
     locale = (policy or {}).get("locale")
     value = locale.get("default_locale") if isinstance(locale, dict) else None

@@ -170,27 +170,15 @@ async def _seed_run(
                 },
             )
             if with_interrupt:
-                # resume 路径需要快照：复制最近一次真实 Run 的快照内容给本种子 Run
-                await connection.execute(
-                    text(
-                        "INSERT INTO runtime.runtime_snapshot "
-                        "(id, tenant_id, run_id, schema_version, agent_revision, model_revision, "
-                        "agent_json, model_json, skill_catalog_json, mcp_catalog_json, policy_json, "
-                        "prompt_template_version, content_hash) "
-                        "SELECT gen_random_uuid(), tenant_id, :r, schema_version, agent_revision, "
-                        "model_revision, agent_json, model_json, skill_catalog_json, mcp_catalog_json, "
-                        "policy_json, prompt_template_version, content_hash "
-                        "FROM runtime.runtime_snapshot WHERE tenant_id = :t "
-                        "ORDER BY create_time DESC LIMIT 1"
-                    ),
-                    {"r": run_id, "t": stack.tenant_id},
-                )
+                # resume 路径直接复用租户最近一次真实 Run 的共享不可变快照行。
                 await connection.execute(
                     text(
                         "UPDATE runtime.run_record SET snapshot_id = ("
-                        "SELECT id FROM runtime.runtime_snapshot WHERE run_id = :r) WHERE id = :r"
+                        "SELECT id FROM runtime.runtime_snapshot WHERE tenant_id = :t "
+                        "AND is_deleted = false ORDER BY create_time DESC LIMIT 1) "
+                        "WHERE id = :r"
                     ),
-                    {"r": run_id},
+                    {"r": run_id, "t": stack.tenant_id},
                 )
                 await connection.execute(
                     text(
@@ -405,7 +393,9 @@ async def _new_run_id(stack: GatewayStack, before: set[str]) -> str | None:
 
 async def _snapshot_hash_of(run_id: str) -> str | None:
     value = await _scalar(
-        "SELECT content_hash FROM runtime.runtime_snapshot WHERE run_id = :id",
+        "SELECT s.content_hash FROM runtime.runtime_snapshot s "
+        "JOIN runtime.run_record r ON r.snapshot_id = s.id AND r.tenant_id = s.tenant_id "
+        "WHERE r.id = :id",
         {"id": uuid.UUID(run_id)},
     )
     return str(value) if value is not None else None
