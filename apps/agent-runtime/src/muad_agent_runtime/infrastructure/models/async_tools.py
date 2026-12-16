@@ -149,6 +149,14 @@ class ToolResultInbox(StandardColumnsMixin, Base):
             "receipt_seq",
             postgresql_where=sa.text("materialized = false AND late = false AND is_deleted = false"),
         ),
+        sa.Index(
+            "ix_tool_result_inbox_late_unmaterialized",
+            "create_time",
+            "id",
+            postgresql_where=sa.text(
+                "late = true AND materialized = false AND is_deleted = false"
+            ),
+        ),
         sa.CheckConstraint(
             "(receipt_event_type = 'RUN_EVENT' AND run_id IS NOT NULL AND task_execution_id IS NULL) "
             "OR (receipt_event_type = 'TASK_EVENT' AND task_execution_id IS NOT NULL AND run_id IS NULL)",

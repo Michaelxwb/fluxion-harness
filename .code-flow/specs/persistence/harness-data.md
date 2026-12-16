@@ -31,7 +31,9 @@
 
 ## Conventions
 
-- **稳定 key 不因软删除而重置**：`user_memory` 的 `(tenant_id,user_id,memory_key)` 与 `memory_scope` 的 `(tenant_id,user_id)` 使用完整唯一。历史对稳定 `origin_id` 建同 Owner FK，执行对象/actor/command 是逻辑审计引用；history/receipt/job 的 `is_deleted` CHECK 恒 false。同族的新注册表同样使用完整唯一（含 tombstone）：`runtime.model_capacity`（0022）、`runtime.run_admission_policy`（0023，另有 `is_deleted=false` CHECK）、`runtime.channel_notification_feed`（0026）。
+- **稳定 key 不因软删除而重置**：`user_memory` 的 `(tenant_id,user_id,memory_key)` 与 `memory_scope` 的 `(tenant_id,user_id)` 使用完整唯一。历史对稳定 `origin_id` 建同 Owner FK，执行对象/actor/command 是逻辑审计引用；history/receipt/job 的 `is_deleted` CHECK 恒 false。同族的新注册表同样使用完整唯一（含 tombstone）：`runtime.run_admission_policy`（0023，另有 `is_deleted=false` CHECK）、`runtime.channel_notification_feed`（0026）；旧 `runtime.model_capacity`（0022）随模型控制迁 Redis 删除。`runtime.model_call_evidence` 以 `call_attempt_id` 为主键，只建 open(tenant_id,id)/settled_retention(tenant_id,retention_until,id) 两 partial 索引，不建重复 reservation/attempt 唯一索引。
+  - ✅ 删除后保留原 id，下一次合法修改续增 version，并在同事务写完整历史；❌ 用 partial key 唯一建立第二个 incarnation，再从 version=1 开始。
+  - ✅ 证据只按 attempt PK 与状态/保留期 partial 索引恢复/清理；❌ 恢复旧 `runtime.model_capacity`/`model_dispatch_state`/`model_call_lease` 热表或给 evidence 加冗余 reservation 唯一索引。
   - ✅ 删除后保留原 id，下一次合法修改续增 version，并在同事务写完整历史；❌ 用 partial key 唯一建立第二个 incarnation，再从 version=1 开始。
 - **跨 Owner Schema 的只读聚合**：允许直接读取其它 Owner 的表（如 `task.*`、`runtime.*`）做**只读聚合投影**，条件是：① 只读、不写任何表；② 每条查询都带 `tenant_id` 与 `is_deleted = false`（或该表的软删等价条件）；③ 名称类字段在同一 SQL 内 JOIN 批量补齐，不做逐行关联（N+1）。既有两例：`audit_query_repository`（11-audit-observability）与 `overview_query_repository`（12-overview-dashboard）。**不建宽表、不建物化视图**，跨 Schema 一律逻辑引用（UUID）、不建物理 FK。
   - **读别人的表要复刻对方的可见性谓词**：除 `tenant_id` 与软删外，被读表若有归属列（如 `owner_user_id`）必须一并带上，不得只按主键取；读不到或读取失败降级为"该事实不可知"，由投影层把它渲染成**不可操作**（如卡片不可确认），不得失败整页，也不得回落成某个默认值（把未知状态当 `PENDING` 就是伪造事实）。
@@ -41,7 +43,8 @@
   - ✅ `class X(StandardColumnsMixin, Base):` —— 四列自动齐全且口径一致。
   - ❌ 直接 `class X(Base):` 自己写四列 ⇒ 极易漏 `is_deleted`（软删条件失效）或写成裸 `datetime` 而非 `DateTime(timezone=True)`。
   - 注：三份副本无单一来源，改四列口径时必须同时改三处。
-- **partial 索引不限于「软删唯一」**：状态谓词索引同样是 partial，用于把「活跃/运行中」这一小集合隔离出来。既有：`ix_task_execution_running_lease_until`（`WHERE status = 'RUNNING'`）、`ix_task_execution_claim_scheduled`（`status + scheduled_at WHERE scheduled_at IS NOT NULL`）、`ix_task_execution_waiting_external_sweep`（`wait_kind + not_before WHERE status = 'WAITING_EXTERNAL'`）与 `ix_task_execution_schedule_status_scheduled`（`apps/agent-worker/src/muad_agent_worker/infrastructure/models/task.py`）；`ix_run_record_running_lease_until` 与 `ix_run_record_open_tenant` / `ix_run_record_queue_deadline`（活跃态集合含 `CREATED/RUNNING/WAITING_TOOL/WAITING_INPUT`，`apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py`）。v2 不再用 `delivery_mode` 列表达投递，投递是独立的 `task_delivery`。
+- **partial 索引不限于「软删唯一」**：状态谓词索引同样是 partial，用于把「活跃/运行中」这一小集合隔离出来。既有状态谓词只建查询真正需要的列：`ix_model_call_evidence_open(tenant_id,id) WHERE state IN ('ACTIVE','UNKNOWN')`、`ix_model_call_evidence_settled_retention(tenant_id,retention_until,id) WHERE state='SETTLED'`、`ix_canonical_event_stream_retention(tenant_id,create_time,id)`、`ix_canonical_event_visible_retention(tenant_id,create_time,id)`、`ix_channel_upload_expiry`、`ix_tool_result_inbox_late_unmaterialized`；Run/Task 续租使用不含 `lease_until` 的 `ix_run_record_running(id) WHERE status='RUNNING'`/`ix_task_execution_running(id) WHERE status='RUNNING'` 配合 fillfactor（旧 `*_running_lease_until` 随直接升级删除）；Draft 测试占用使用 `control.skill_draft` 专用字段 + 同行短事务，不使用 Redis draft lease。v2 不再用 `delivery_mode` 列表达投递，投递是独立的 `task_delivery`。
+  - ✅ 按「查询只关心某个状态子集」建 partial 索引，且索引列匹配查询谓词；❌ 给状态列建全量索引（写放大且选择性差）、给 evidence 建 lease_until 轮询索引/无效全状态 partial 索引，或继续查询 `runtime.model_call_lease` 做排空/预占。
   - ✅ 按「查询只关心某个状态子集」建 partial 索引；❌ 给状态列建全量索引（写放大且选择性差）。
 - **list 与 count 必须共用同一条件列表**：把过滤条件抽成一个私有 helper，`list()` 与 `count()` 同时引用，避免 `total` 与 `items` 漂移（既有范式：`ConsoleAccountRepository._active_conditions(tenant_id)` 被 `list()` 与 `count()` 复用，`apps/console-platform/backend/src/muad_console_platform/infrastructure/repositories/console_account_repository.py`）。
   - ✅ 两处 `where(*self._active_conditions(tenant_id))`。

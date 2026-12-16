@@ -160,12 +160,12 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - contracts-1 PASS exit=0
 ## TASK-003: PG 证据表、草稿占用与新增索引迁移基础
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 数据设计（PG 数据变更/索引迁移清单）; PRD FEAT-01/FEAT-03/FEAT-05
 - **Scenarios**: S-06, S-08, E-03, E-11, B-03, B-04, B-06
 - **Spec-Refs**: persistence/harness-data, model/harness-model, worker/harness-worker#RULE-worker-001
-- **Paths**: migrations/versions/0070_runtime_pg_io_control_schema.py, .code-flow/specs/persistence/harness-data.md, tests/migrations/test_runtime_pg_io_migration.py, tests/migrations/test_runtime_pg_io_schema_parity.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/models/control.py
+- **Paths**: migrations/versions/0070_runtime_pg_io_control_schema.py, .code-flow/specs/persistence/harness-data.md, tests/migrations/test_runtime_pg_io_migration.py, tests/migrations/test_runtime_pg_io_schema_parity.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/runtime.py, apps/agent-runtime/src/muad_agent_runtime/infrastructure/models/async_tools.py, apps/console-platform/backend/src/muad_console_platform/infrastructure/models/control.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -199,11 +199,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 编写 0070 migration（生产 0067 经 0068/0069 后到达）：新增精简 evidence 表与 open(tenant_id,id) WHERE state IN (ACTIVE,UNKNOWN)、settled_retention(tenant_id,retention_until,id) WHERE state=SETTLED 两 partial 索引；不建 lease_until/重复 reservation/无效全状态 partial；测试空库与带旧三表/旧数据 schema 的升级。
-- [ ] 新增 Draft 专用占用列、artifact 输出登记唯一表达式索引与 §3.5 查询匹配 partial/表达式索引；保持 StandardColumnsMixin/partial unique/命名约定；快照表 schema 留 TASK-004，旧模型表/ORM 暂保留供 TASK-007 统一切换删除。
-- [ ] 更新 runtime/control ORM models 与 parity，新增 Evidence 模型；不删旧模型容量/租约 ORM、不删除任何旧表/旧列；核验旧运行时导入与测试仍可正常收集（不因前置删除产生 ImportError）。
-- [ ] 迁移测试覆盖旧 schema 数据、新增索引存在/谓词、模型 parity、迁移失败/预检；禁止新建 Run/Task 窄租约表，不保留旧表只读 fallback；不对生产库执行测试。
-- [ ] 同步修订 `.code-flow/specs/persistence/harness-data.md` Conventions 旧的 `runtime.model_capacity`/lease 索引示例与新 evidence/Draft/running 索引口径，补 ✅ 正确与 ❌ 旧机制/退路示例。
+- [x] 编写 0070 migration（生产 0067 经 0068/0069 后到达）：新增精简 evidence 表与 open(tenant_id,id) WHERE state IN (ACTIVE,UNKNOWN)、settled_retention(tenant_id,retention_until,id) WHERE state=SETTLED 两 partial 索引；不建 lease_until/重复 reservation/无效全状态 partial；测试空库与带旧三表/旧数据 schema 的升级。
+- [x] 新增 Draft 专用占用列、artifact 输出登记唯一表达式索引与 §3.5 查询匹配 partial/表达式索引；保持 StandardColumnsMixin/partial unique/命名约定；快照表 schema 留 TASK-004，旧模型表/ORM 暂保留供 TASK-007 统一切换删除。
+- [x] 更新 runtime/control ORM models 与 parity，新增 Evidence 模型；不删旧模型容量/租约 ORM、不删除任何旧表/旧列；核验旧运行时导入与测试仍可正常收集（不因前置删除产生 ImportError）。
+- [x] 迁移测试覆盖旧 schema 数据、新增索引存在/谓词、模型 parity、迁移失败/预检；禁止新建 Run/Task 窄租约表，不保留旧表只读 fallback；不对生产库执行测试。
+- [x] 同步修订 `.code-flow/specs/persistence/harness-data.md` Conventions 旧的 `runtime.model_capacity`/lease 索引示例与新 evidence/Draft/running 索引口径，补 ✅ 正确与 ❌ 旧机制/退路示例。
 
 ### Spec Delta
 
@@ -222,11 +222,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T09:33:33.882Z] started tests=54749e2b77e2
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T09:37:09.636Z PASS commands=1/1 executed=1 deduped=0 elapsed=11455ms tests=54749e2b77e2 head=deb9a2d889d5 dirty=1
+  - migration-1 PASS exit=0
 ## TASK-004: RuntimeSnapshot 共享迁移、存储与引用保护
 
 - **Status**: draft
