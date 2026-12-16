@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.failure import FailureSignal, record_unverified_write, update_failure_state
 from muad_agent_core.agent.recovery import NOT_EXECUTED_CODE, fold_events, prepared_fact, replay_failure_state
@@ -22,13 +23,33 @@ from .async_tools.continuation_service import ExecutionIdentity
 from .async_tools.event_port import DurableRuntimeEventPort
 
 
+def _checkpoint_values(
+    schema_version: int,
+    phase: str,
+    turns: int,
+    tool_calls: int,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    consumed_event_seq: int,
+) -> RunnerCheckpoint:
+    if schema_version != 1 or phase != "BEFORE_MODEL":
+        raise ValueError("unsupported continuation checkpoint")
+    return RunnerCheckpoint(
+        turns, tool_calls, input_tokens, output_tokens, consumed_event_seq
+    )
+
+
 def checkpoint_of(row: RunContinuation | None) -> RunnerCheckpoint:
     if row is None:
         return RunnerCheckpoint()
-    if row.checkpoint_schema_version != 1 or row.phase != "BEFORE_MODEL":
-        raise ValueError("unsupported continuation checkpoint")
-    return RunnerCheckpoint(
-        row.turns, row.tool_calls, row.input_tokens, row.output_tokens, row.consumed_event_seq
+    return _checkpoint_values(
+        row.checkpoint_schema_version,
+        row.phase,
+        row.turns,
+        row.tool_calls,
+        row.input_tokens,
+        row.output_tokens,
+        row.consumed_event_seq,
     )
 
 
@@ -81,7 +102,7 @@ async def _latest_completed_tools(
         event.tenant_id == run.tenant_id,
         event.conversation_id == run.conversation_id,
         event.run_id == run.id,
-        event.is_deleted.is_(False),
+        ((event.is_deleted) == sa.false()),
     )
     last_turn = select(func.max(event.seq)).where(*scope, event.event_type == "ASSISTANT_TURN")
     rows = await session.execute(
@@ -114,7 +135,7 @@ async def _replay_state(
             CanonicalEvent.tenant_id == run.tenant_id,
             CanonicalEvent.conversation_id == run.conversation_id,
             CanonicalEvent.run_id == run.id,
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
             CanonicalEvent.event_type.in_(
                 [
                     "ASSISTANT_TURN",
@@ -145,17 +166,17 @@ async def _inherit_unverified_writes(
             done.conversation_id == event.conversation_id,
             done.run_id == event.run_id,
             done.event_type == "TOOL_CALL",
-            done.is_deleted.is_(False),
+            ((done.is_deleted) == sa.false()),
             done.payload_json["state"].as_string() == "COMPLETED",
             done.payload_json["tool_call_id"].as_string() == event.payload_json["tool_call_id"].as_string(),
             done.seq > event.seq,
             or_(
-                done.payload_json["handler_entered"].as_boolean().is_(False),
+                done.payload_json["handler_entered"].as_boolean() == sa.false(),
                 and_(
-                    outcome["outcome_known"].as_boolean().is_(True),
+                    outcome["outcome_known"].as_boolean() == sa.true(),
                     or_(
-                        done.payload_json["handler_entered"].as_boolean().is_(True),
-                        outcome["sent"].as_boolean().is_(True),
+                        done.payload_json["handler_entered"].as_boolean() == sa.true(),
+                        outcome["sent"].as_boolean() == sa.true(),
                         outcome["business_status"].as_string() == BusinessStatus.SUCCEEDED,
                     ),
                 ),
@@ -168,7 +189,7 @@ async def _inherit_unverified_writes(
             event.tenant_id == run.tenant_id,
             event.conversation_id == run.conversation_id,
             event.run_id != run.id,
-            event.is_deleted.is_(False),
+            ((event.is_deleted) == sa.false()),
             event.event_type == "TOOL_CALL",
             event.payload_json["state"].as_string() == "STARTED",
             or_(
@@ -197,24 +218,39 @@ async def execution_checkpoint(
     factory: SessionFactory, run: RunRecord
 ) -> tuple[RunnerCheckpoint, DurableRuntimeEventPort, AsyncToolPolicy]:
     async with factory() as session:
-        saved = await session.scalar(
-            select(RunContinuation).where(
-                RunContinuation.run_id == run.id,
-                RunContinuation.tenant_id == run.tenant_id,
-                RunContinuation.is_deleted.is_(False),
+        saved_row = (
+            await session.execute(
+                select(
+                    RunContinuation.checkpoint_schema_version,
+                    RunContinuation.phase,
+                    RunContinuation.turns,
+                    RunContinuation.tool_calls,
+                    RunContinuation.input_tokens,
+                    RunContinuation.output_tokens,
+                    RunContinuation.consumed_event_seq,
+                ).where(
+                    RunContinuation.run_id == run.id,
+                    RunContinuation.tenant_id == run.tenant_id,
+                    ((RunContinuation.is_deleted) == sa.false()),
+                )
             )
-        )
+        ).first()
         if run.snapshot_id is None:
             raise RuntimeSnapshotUnavailable("checkpoint requires a frozen snapshot")
         try:
-            policy_json = (
-                await RuntimeSnapshotStore(session).load_columns(
-                    run.snapshot_id, run.tenant_id, ("policy_json",)
-                )
-            )["policy_json"]
+            policy_row = await RuntimeSnapshotStore(session).load_columns(
+                run.snapshot_id, run.tenant_id, ("policy_json",)
+            )
         except RuntimeSnapshotUnavailable as exc:
             raise RuntimeSnapshotUnavailable("checkpoint snapshot unavailable") from exc
-        checkpoint = checkpoint_of(saved)
+        if policy_row is None:
+            raise RuntimeSnapshotUnavailable("checkpoint snapshot unavailable")
+        policy_json = policy_row["policy_json"]
+        checkpoint = (
+            _checkpoint_values(*tuple(saved_row))
+            if saved_row is not None
+            else RunnerCheckpoint()
+        )
         state = (
             await _replay_state(session, run, policy_json)
             if run.execution_epoch > 1 else FailureState()

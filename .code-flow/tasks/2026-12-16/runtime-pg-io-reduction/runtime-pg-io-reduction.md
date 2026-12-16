@@ -1101,7 +1101,7 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
   - loops-1 PASS exit=0
 ## TASK-017: 读路径查询/索引改写、列裁剪与产物登记单事务
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-004, TASK-014, TASK-015, TASK-016
 - **Source**: runtime-pg-io-reduction.backend.design.md#3.5 索引迁移清单, #3.6 接口, #3.7 性能; PRD FEAT-04/FEAT-03
 - **Scenarios**: S-01, S-02, S-09, B-03, B-06
@@ -1141,11 +1141,11 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 
 ### Checklist
 
-- [ ] 改写 claim_continuation 查询为 EXISTS/两分支并验证 EXPLAIN 命中 ix_run_continuation_ready/唯一索引；不改变锁序/领取结果。
-- [ ] 将 channel_notification 快照/未读/retention 与 canonical_event 摘要/恢复/可见历史/USER_MESSAGE recency 查询对齐索引谓词/列投影；修复 conversation_recency_key 查询但保持 USER_MESSAGE 语义。
-- [ ] 对 execution_checkpoint、get_run、load_history、context builder previous exchange、memory queries/expiry/confirmation、materialization、learning_case_runner 等按需选择列并改写可命中表达式/partial索引的查询；不加载整行 Snapshot TOAST/无关 JSONB。
-- [ ] 实现 `SkillOutputArtifactRegistrar.register` 单事务：唯一表达式索引查重/INSERT ON CONFLICT DO NOTHING RETURNING/冲突读回并清理多余文件、失败清理与显式错误；同 Run 同路径同检查通过只产生一行/同一 id。
-- [ ] 测试真实 PG：结果等价/权限归属、索引使用计划、列投影断言、空表/重复/并发/失败文件清理、无孤儿/重复卡片/错误成功；不删除审计事实。
+- [x] 改写 claim_continuation 查询为 EXISTS/两分支并验证 EXPLAIN 命中 ix_run_continuation_ready/唯一索引；不改变锁序/领取结果。
+- [x] 将 channel_notification 快照/未读/retention 与 canonical_event 摘要/恢复/可见历史/USER_MESSAGE recency 查询对齐索引谓词/列投影；修复 conversation_recency_key 查询但保持 USER_MESSAGE 语义。
+- [x] 对 execution_checkpoint、get_run、load_history、context builder previous exchange、memory queries/expiry/confirmation、materialization、learning_case_runner 等按需选择列并改写可命中表达式/partial索引的查询；不加载整行 Snapshot TOAST/无关 JSONB。
+- [x] 实现 `SkillOutputArtifactRegistrar.register` 单事务：唯一表达式索引查重/INSERT ON CONFLICT DO NOTHING RETURNING/冲突读回并清理多余文件、失败清理与显式错误；同 Run 同路径同检查通过只产生一行/同一 id。
+- [x] 测试真实 PG：结果等价/权限归属、索引使用计划、列投影断言、空表/重复/并发/失败文件清理、无孤儿/重复卡片/错误成功；不删除审计事实。
 
 ### Spec Delta
 
@@ -1156,11 +1156,13 @@ TASK 按依赖顺序推进：001/002 为基线与契约，003/004 为直接升�
 ### Log
 
 - [2026-12-16] created
+- [2026-12-16T13:40:09.884Z] started tests=5c3eff3627cf
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-16T13:56:32.156Z PASS commands=1/1 executed=1 deduped=0 elapsed=8388ms tests=5c3eff3627cf head=4fff7a8fae01 dirty=1
+  - read-path-1 PASS exit=0
 ## TASK-018: 强制性能门禁、全量回归与最终验收证据
 
 - **Status**: draft

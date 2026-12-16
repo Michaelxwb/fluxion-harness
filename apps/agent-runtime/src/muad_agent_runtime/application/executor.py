@@ -773,6 +773,13 @@ class _FlushableEventPort:
         return await self._inner.try_wait(checkpoint, assistant_text=assistant_text)
 
 
+def flushable_event_port(port: ExecutionEventPort) -> _FlushableEventPort:
+    """Return the shared flush-before-checkpoint wrapper for a runtime event port."""
+    if isinstance(port, _FlushableEventPort):
+        return port
+    return _FlushableEventPort(port)
+
+
 class AgentRunnerExecutor:
     def __init__(
         self,
@@ -794,7 +801,15 @@ class AgentRunnerExecutor:
         self._memory = memory
         self._egress = egress
         self._cancel_event = cancel_event or asyncio.Event()
-        self._event_port = event_port
+        self._event_port = (
+            event_port
+            if event_port is not None
+            else (
+                request.runtime_events
+                if isinstance(request.runtime_events, _FlushableEventPort)
+                else None
+            )
+        )
         # 有界合并窗口：装配根显式注入（`default_executor_factory`）；直构调用点按启动设置
         # 取值——窗口参数是每进程容量配置（design §3.7），不在调用点另立第二份默认。
         self._delta_window = (
@@ -2972,7 +2987,7 @@ async def default_executor_factory(
             egress=egress,
         )
         event_port = (
-            _FlushableEventPort(request.runtime_events)
+            flushable_event_port(request.runtime_events)
             if request.runtime_events is not None
             else None
         )

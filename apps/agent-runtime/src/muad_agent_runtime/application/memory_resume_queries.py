@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from uuid import UUID
 
+import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts.memory import MemoryResumeOptions, MemoryResumeRef
@@ -31,7 +32,7 @@ async def owned_conversation(session: AsyncSession, run: RunRecord, *, lock: boo
         Conversation.id == run.conversation_id,
         Conversation.tenant_id == run.tenant_id,
         Conversation.user_id == run.user_id,
-        Conversation.is_deleted.is_(False),
+        ((Conversation.is_deleted) == sa.false()),
     )
     if lock:
         statement = statement.with_for_update()
@@ -47,12 +48,12 @@ async def pending_options(session: AsyncSession, run: RunRecord) -> CanonicalEve
             CanonicalEvent.tenant_id == run.tenant_id,
             CanonicalEvent.conversation_id == run.conversation_id,
             CanonicalEvent.event_type == "MEMORY_RESUME_OPTIONS",
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
             ~exists(
                 select(consumed.id).where(
                     consumed.tenant_id == run.tenant_id,
                     consumed.source_event_id == CanonicalEvent.id,
-                    consumed.is_deleted.is_(False),
+                    ((consumed.is_deleted) == sa.false()),
                 )
             ),
         )
@@ -87,7 +88,7 @@ async def _resume_events(factory: SessionFactory, run: RunRecord) -> list[Canoni
                     CanonicalEvent.tenant_id == run.tenant_id,
                     CanonicalEvent.conversation_id == run.conversation_id,
                     CanonicalEvent.run_id == run.id,
-                    CanonicalEvent.is_deleted.is_(False),
+                    ((CanonicalEvent.is_deleted) == sa.false()),
                     CanonicalEvent.event_type.in_(
                         ("MEMORY_RESUME_OPTIONS", "MEMORY_RESUME_RESOLVED")
                     ),

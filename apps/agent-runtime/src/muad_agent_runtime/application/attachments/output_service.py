@@ -14,9 +14,15 @@ import sqlalchemy as sa
 from muad_agent_core.skill import OutputFile
 from muad_artifact_store import NfsArtifactStore
 from muad_contracts.attachments import ALLOWED_ATTACHMENT_MEDIA_TYPES
+from muad_logging import get_logger
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactoryProvider
 from ...infrastructure.models.runtime import Artifact
+
+logger = get_logger(__name__)
 
 OUTPUT_ARTIFACT_TYPE = "OUTPUT"
 #: 旧名称保留为同一值的别名：调用方迁移期间不需要改 import，但落库类型只有 OUTPUT。
@@ -85,23 +91,127 @@ class OutputArtifactWriter:
             raise
         return row
 
+    def _registered_query(self, relative_path: str, checksum: str) -> sa.Select[tuple[uuid.UUID]]:
+        if self.scope.run_id is None:
+            raise OutputArtifactError("ATTACHMENT_WRITE_UNAVAILABLE", "当前运行不支持写出产物")
+        return (
+            sa.select(Artifact.id)
+            .where(
+                Artifact.tenant_id == self.scope.tenant_id,
+                Artifact.run_id == self.scope.run_id,
+                Artifact.artifact_type == OUTPUT_ARTIFACT_TYPE,
+                Artifact.checksum == checksum,
+                ((Artifact.is_deleted) == sa.false()),
+                Artifact.metadata_json["relative_path"].astext == relative_path,
+            )
+            .limit(1)
+        )
+
+    async def _registered_id_in(
+        self, session: AsyncSession, relative_path: str, checksum: str
+    ) -> uuid.UUID | None:
+        found: uuid.UUID | None = await session.scalar(
+            self._registered_query(relative_path, checksum)
+        )
+        return found
+
     async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
         """本 Run 里已经登记过的**同路径同内容**产物（重试复用；内容变了就是新产物）。"""
         if self.scope.run_id is None:
             return None
         async with self._session_factory()() as session:
-            found = await session.scalar(
-                sa.select(Artifact.id)
-                .where(
-                    Artifact.tenant_id == self.scope.tenant_id,
-                    Artifact.run_id == self.scope.run_id,
-                    Artifact.checksum == checksum,
-                    Artifact.is_deleted.is_(False),
-                    Artifact.metadata_json["relative_path"].astext == relative_path,
-                )
-                .limit(1)
+            return await self._registered_id_in(session, relative_path, checksum)
+
+    @staticmethod
+    def _insert_values(row: Artifact) -> dict[str, object]:
+        return {
+            "id": row.id,
+            "tenant_id": row.tenant_id,
+            "run_id": row.run_id,
+            "task_id": row.task_id,
+            "conversation_id": row.conversation_id,
+            "agent_id": row.agent_id,
+            "user_id": row.user_id,
+            "artifact_type": row.artifact_type,
+            "logical_file_id": row.logical_file_id,
+            "version": row.version,
+            "storage_key": row.storage_key,
+            "media_type": row.media_type,
+            "size": row.size,
+            "checksum": row.checksum,
+            "metadata_json": row.metadata_json,
+        }
+
+    @staticmethod
+    def _discard_written(path: Path | None, *, note: str) -> None:
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "output_artifact_cleanup_failed",
+                extra={"path": str(path), "error_type": type(exc).__name__, "note": note},
             )
-        return found
+
+    async def save_registered(
+        self,
+        data: bytes,
+        *,
+        relative_path: str,
+        media_type: str,
+        kind: OutputKind,
+        metadata: dict[str, object] | None = None,
+    ) -> uuid.UUID:
+        """单事务登记 skill 输出：唯一表达式索引查重/ON CONFLICT 回读，失败与冲突清理文件。"""
+        if self.scope.run_id is None:
+            raise OutputArtifactError("ATTACHMENT_WRITE_UNAVAILABLE", "当前运行不支持写出产物")
+        if len(data) > MAX_OUTPUT_BYTES:
+            raise OutputArtifactError("ATTACHMENT_TOO_LARGE", f"产物超过上限（{MAX_OUTPUT_BYTES} 字节）")
+        row = self._row(
+            data,
+            filename=Path(relative_path).name,
+            media_type=media_type,
+            kind=kind,
+            metadata={"relative_path": relative_path, "skill_output": True, **(metadata or {})},
+        )
+        written: Path | None = None
+        duplicate = False
+        outcome_id: uuid.UUID | None = None
+        try:
+            async with self._session_factory()() as session, session.begin():
+                existing = await self._registered_id_in(session, relative_path, row.checksum)
+                if existing is not None:
+                    return existing
+                try:
+                    written = self._store.write(row.storage_key, data)
+                except OSError as exc:
+                    raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物文件保存失败") from exc
+                outcome_id = await session.scalar(
+                    pg_insert(Artifact)
+                    .values(**self._insert_values(row))
+                    .on_conflict_do_nothing()
+                    .returning(Artifact.id)
+                )
+                if outcome_id is None:
+                    existing = await self._registered_id_in(session, relative_path, row.checksum)
+                    if existing is None:
+                        raise OutputArtifactError(
+                            "ARTIFACT_WRITE_FAILED", "产物登记冲突但未找到既有记录"
+                        )
+                    outcome_id, duplicate = existing, True
+        except OutputArtifactError:
+            self._discard_written(written, note="registration_failed")
+            raise
+        except SQLAlchemyError as exc:
+            self._discard_written(written, note="registration_db_failed")
+            raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
+        except BaseException:
+            self._discard_written(written, note="registration_aborted")
+            raise
+        if duplicate:
+            self._discard_written(written, note="duplicate_registration")
+        return outcome_id
 
     async def find_artifact(self, *, relative_path: str, source: str) -> Artifact | None:
         """本 Run 里同一逻辑路径、同一来源的产物；导出幂等键不依赖可变内容哈希。"""
@@ -115,7 +225,7 @@ class OutputArtifactWriter:
                     .where(
                         Artifact.tenant_id == self.scope.tenant_id,
                         Artifact.run_id == self.scope.run_id,
-                        Artifact.is_deleted.is_(False),
+                        ((Artifact.is_deleted) == sa.false()),
                         Artifact.metadata_json["relative_path"].astext == relative_path,
                         Artifact.metadata_json["source"].astext == source,
                     )
@@ -170,22 +280,19 @@ class SkillOutputArtifactRegistrar:
     async def register(self, output: OutputFile) -> str:
         data = await asyncio.to_thread(_read_output_snapshot, output)
         media_type = mimetypes.guess_type(output.relative_path)[0] or "application/octet-stream"
-        # 同一 Run 内对**同一路径同一内容**的重复登记复用原行：交付重试不该造出第二份产物
-        # （否则用户会收到两张同一文件的卡片）。
-        existing = await self._writer.find_registered(
-            relative_path=output.relative_path, checksum=output.checksum
+        kind: OutputKind = (
+            "IMAGE"
+            if media_type.startswith("image/") and media_type in ALLOWED_ATTACHMENT_MEDIA_TYPES
+            else "DOCUMENT"
         )
-        if existing is not None:
-            return str(existing)
-        row = await self._writer.save(
+        # 同一 Run 内对同一路径同一内容的重复登记在单事务内复用原行：重试/并发都只产生一行。
+        artifact_id = await self._writer.save_registered(
             data,
-            filename=Path(output.relative_path).name,
+            relative_path=output.relative_path,
             media_type=media_type,
-            kind="IMAGE" if media_type.startswith("image/") and media_type in ALLOWED_ATTACHMENT_MEDIA_TYPES
-            else "DOCUMENT",
-            metadata={"relative_path": output.relative_path, "skill_output": True},
+            kind=kind,
         )
-        return str(row.id)
+        return str(artifact_id)
 
 
 def _read_output_snapshot(output: OutputFile) -> bytes:

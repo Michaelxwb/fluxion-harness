@@ -220,6 +220,7 @@ from .executor import (
     ExecutorRunContext,
     RunExecutor,
     default_executor_factory,
+    flushable_event_port,
 )
 from .finalization import (
     EvidenceStatus,
@@ -2035,7 +2036,37 @@ class RunService:
         run_id: uuid.UUID,
         tenant_id: str,
     ) -> tuple[RunRecord, RuntimeSnapshot | None, RunWaitSummary]:
-        run = await self._load_run_in(session, run_id, tenant_id)
+        run_row = (
+            await session.execute(
+                sa.select(
+                    RunRecord.id,
+                    RunRecord.tenant_id,
+                    RunRecord.conversation_id,
+                    RunRecord.user_id,
+                    RunRecord.agent_id,
+                    RunRecord.snapshot_id,
+                    RunRecord.status,
+                    RunRecord.cancel_requested,
+                    RunRecord.trace_id,
+                    RunRecord.error_code,
+                    RunRecord.error_message,
+                    RunRecord.start_time,
+                    RunRecord.end_time,
+                    RunRecord.deadline_at,
+                    RunRecord.queue_stage,
+                    RunRecord.queue_reason,
+                    RunRecord.queued_at,
+                    RunRecord.queue_deadline_at,
+                ).where(
+                    RunRecord.id == run_id,
+                    RunRecord.tenant_id == tenant_id,
+                    RunRecord.is_deleted.is_(False),
+                )
+            )
+        ).mappings().first()
+        if run_row is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        run = RunRecord(**dict(run_row))
         snapshot = None
         if run.snapshot_id is not None:
             try:
@@ -2054,6 +2085,8 @@ class RunService:
                 )
             except RuntimeSnapshotUnavailable as exc:
                 raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+            if row is None:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
             snapshot = snapshot_from_columns(row, tenant_id=run.tenant_id)
         return run, snapshot, await self._wait_summary(run, session=session)
 
@@ -2119,24 +2152,28 @@ class RunService:
                 )
             )
         ).one()
-        continuation = await active.scalar(
-            sa.select(RunContinuation).where(
-                RunContinuation.tenant_id == run.tenant_id,
-                RunContinuation.run_id == run.id,
-                RunContinuation.is_deleted.is_(False),
+        continuation_row = (
+            await active.execute(
+                sa.select(RunContinuation.ready, RunContinuation.wait_generation).where(
+                    RunContinuation.tenant_id == run.tenant_id,
+                    RunContinuation.run_id == run.id,
+                    RunContinuation.is_deleted.is_(False),
+                )
             )
-        )
+        ).first()
+        resume_ready = bool(continuation_row[0]) if continuation_row is not None else False
+        wait_generation = int(continuation_row[1]) if continuation_row is not None else 0
         return RunWaitSummary(
             waiting_since=await self._waiting_since(run, session=active),
             waiting_reason=tool_waiting_reason(
                 run.status,
-                resume_ready=continuation.ready if continuation is not None else False,
+                resume_ready=resume_ready,
                 pending_submission_count=int(submission_count),
                 pending_join_count=int(join_count),
             ),
             pending_join_count=int(join_count),
             pending_submission_count=int(submission_count),
-            continuation_count=continuation.wait_generation if continuation is not None else 0,
+            continuation_count=wait_generation,
         )
 
     async def _waiting_since(self, run: RunRecord, *, session: AsyncSession | None = None) -> datetime | None:
@@ -2363,6 +2400,8 @@ class RunService:
             )
         except RuntimeSnapshotUnavailable as exc:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+        if row is None:
+            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
         return snapshot_from_columns(row, tenant_id=run.tenant_id)
 
     async def _resolve_conversation(self, request: RunRequest, tenant_id: str) -> Conversation:
@@ -3717,7 +3756,8 @@ class RunService:
         )
         from .execution_checkpoint import execution_checkpoint
 
-        progress, port, async_policy = await execution_checkpoint(get_session_factory(), run)
+        progress, raw_port, async_policy = await execution_checkpoint(get_session_factory(), run)
+        port = flushable_event_port(raw_port)
         history = await self._restored_history(run, history, progress, compaction)
         skill_context = (
             await self._context_builder.load_skill_context(

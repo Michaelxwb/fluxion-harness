@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
 
+import sqlalchemy as sa
 from muad_contracts.memory import memory_hash
 from pydantic import JsonValue
 from sqlalchemy import and_, exists, or_, select
@@ -39,7 +40,7 @@ class JobClaim:
 def _eligible(now: datetime) -> ColumnElement[bool]:
     predecessor = aliased(MemoryConsolidationJob)
     return and_(
-        MemoryConsolidationJob.is_deleted.is_(False),
+        ((MemoryConsolidationJob.is_deleted) == sa.false()),
         or_(
             and_(
                 MemoryConsolidationJob.status.in_(("PENDING", "RETRY")),
@@ -53,7 +54,7 @@ def _eligible(now: datetime) -> ColumnElement[bool]:
                 predecessor.conversation_id == MemoryConsolidationJob.conversation_id,
                 predecessor.through_seq < MemoryConsolidationJob.through_seq,
                 predecessor.status.in_(("PENDING", "RUNNING", "RETRY")),
-                predecessor.is_deleted.is_(False),
+                ((predecessor.is_deleted) == sa.false()),
             )
         ),
     )
@@ -65,7 +66,7 @@ async def lock_claim(session: AsyncSession, claim: JobClaim) -> MemoryConsolidat
         .where(
             Conversation.id == claim.conversation_id,
             Conversation.tenant_id == claim.tenant_id,
-            Conversation.is_deleted.is_(False),
+            ((Conversation.is_deleted) == sa.false()),
         )
         .with_for_update()
     )
@@ -75,7 +76,7 @@ async def lock_claim(session: AsyncSession, claim: JobClaim) -> MemoryConsolidat
             RunRecord.id == claim.run_id,
             RunRecord.tenant_id == claim.tenant_id,
             RunRecord.conversation_id == claim.conversation_id,
-            RunRecord.is_deleted.is_(False),
+            ((RunRecord.is_deleted) == sa.false()),
         )
         .with_for_update()
     )

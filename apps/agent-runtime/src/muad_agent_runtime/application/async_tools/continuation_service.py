@@ -7,14 +7,17 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID
 
+import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
 from muad_agent_core.agent.runner import RunnerCancelled
 from muad_contracts import CompletionMode, OperationStatus, RunStatus
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import DateTime, func, literal, select, text, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from ...infrastructure.db import SessionFactory
@@ -76,7 +79,7 @@ async def lock_execution(
         select(RunRecord).where(
             RunRecord.id == identity.run_id,
             RunRecord.tenant_id == identity.tenant_id,
-            RunRecord.is_deleted.is_(False),
+            ((RunRecord.is_deleted) == sa.false()),
         )
     )
     if run is None:
@@ -99,7 +102,7 @@ async def _write_checkpoint(
         .where(
             CanonicalEvent.tenant_id == run.tenant_id,
             CanonicalEvent.run_id == run.id,
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
         )
         .scalar_subquery()
     )
@@ -152,7 +155,7 @@ async def _ensure_complete_round(session: AsyncSession, run: RunRecord) -> None:
             CanonicalEvent.tenant_id == run.tenant_id,
             CanonicalEvent.run_id == run.id,
             CanonicalEvent.event_type == "ASSISTANT_TURN",
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
         )
         .order_by(CanonicalEvent.seq.desc())
         .limit(1)
@@ -171,7 +174,7 @@ async def _ensure_complete_round(session: AsyncSession, run: RunRecord) -> None:
                 CanonicalEvent.run_id == run.id,
                 CanonicalEvent.event_type == "TOOL_CALL",
                 CanonicalEvent.seq > declared.seq,
-                CanonicalEvent.is_deleted.is_(False),
+                ((CanonicalEvent.is_deleted) == sa.false()),
             )
         )
     )
@@ -187,11 +190,11 @@ async def _complete_consumed(session: AsyncSession, run: RunRecord, cursor: int,
         .where(
             ToolResultInbox.tenant_id == run.tenant_id,
             ToolResultInbox.run_id == run.id,
-            ToolResultInbox.materialized.is_(True),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
+            ((ToolResultInbox.materialized) == sa.true()),
+            ((ToolResultInbox.late) == sa.false()),
+            ((ToolResultInbox.is_deleted) == sa.false()),
             CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
             CanonicalEvent.seq <= cursor,
         )
     )
@@ -201,7 +204,7 @@ async def _complete_consumed(session: AsyncSession, run: RunRecord, cursor: int,
             .where(
                 ToolOperation.id.in_(consumed),
                 ToolOperation.tenant_id == run.tenant_id,
-                ToolOperation.is_deleted.is_(False),
+                ((ToolOperation.is_deleted) == sa.false()),
                 ToolOperation.status == OperationStatus.MATERIALIZED,
             )
             .order_by(ToolOperation.id)
@@ -237,10 +240,10 @@ async def has_ready(session: AsyncSession, run: RunRecord, cursor: int) -> bool:
         .where(
             ToolResultInbox.tenant_id == run.tenant_id,
             ToolResultInbox.run_id == run.id,
-            ToolResultInbox.materialized.is_(False),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
-            ToolOperation.is_deleted.is_(False),
+            ((ToolResultInbox.materialized) == sa.false()),
+            ((ToolResultInbox.late) == sa.false()),
+            ((ToolResultInbox.is_deleted) == sa.false()),
+            ((ToolOperation.is_deleted) == sa.false()),
             # 只有 JOIN 结果属于「Run 正在等待」；DETACH 可被物化，但不得唤醒 WAITING_TOOL。
             ToolOperation.completion_mode == CompletionMode.JOIN,
         )
@@ -255,7 +258,7 @@ async def has_ready(session: AsyncSession, run: RunRecord, cursor: int) -> bool:
             CanonicalEvent.run_id == run.id,
             CanonicalEvent.event_type.in_(CONSUMABLE_TYPES),
             CanonicalEvent.seq > cursor,
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
         )
         .limit(1)
     )
@@ -269,7 +272,7 @@ async def _has_dependency(session: AsyncSession, run: RunRecord) -> bool:
             .where(
                 ToolOperation.tenant_id == run.tenant_id,
                 ToolOperation.run_id == run.id,
-                ToolOperation.is_deleted.is_(False),
+                ((ToolOperation.is_deleted) == sa.false()),
             )
             .order_by(ToolOperation.id)
             .with_for_update()
@@ -362,7 +365,7 @@ async def renew_execution(
             .where(
                 RunRecord.id == identity.run_id,
                 RunRecord.tenant_id == identity.tenant_id,
-                RunRecord.is_deleted.is_(False),
+                ((RunRecord.is_deleted) == sa.false()),
                 RunRecord.status == RunStatus.RUNNING,
                 RunRecord.lease_owner == identity.owner,
                 RunRecord.execution_epoch == identity.epoch,
@@ -398,11 +401,10 @@ async def claim_continuation(
         candidates = list(
             await session.scalars(
                 select(RunRecord)
-                .outerjoin(RunContinuation, RunContinuation.run_id == RunRecord.id)
                 .where(
                     _claimable_predicate(),
-                    RunRecord.cancel_requested.is_(False),
-                    RunRecord.is_deleted.is_(False),
+                    ((RunRecord.cancel_requested) == sa.false()),
+                    ((RunRecord.is_deleted) == sa.false()),
                     RunRecord.id.not_in(exclude_runs),
                     (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > func.now())),
                     RunRecord.id == run_id if run_id is not None else true(),
@@ -419,23 +421,30 @@ async def claim_continuation(
 
 
 def _claimable_predicate() -> ColumnElement[bool]:
+    """可领取谓词：用 EXISTS 半连接替代 outerjoin，命中 run_continuation 唯一/partial 索引。"""
     frozen = select(RuntimeSnapshot.id).where(
         RuntimeSnapshot.id == RunRecord.snapshot_id,
         RuntimeSnapshot.tenant_id == RunRecord.tenant_id,
-        RuntimeSnapshot.is_deleted.is_(False),
+        ((RuntimeSnapshot.is_deleted) == sa.false()),
     ).exists()
     submitted = select(RunSubmission.id).where(
         RunSubmission.run_id == RunRecord.id,
         RunSubmission.tenant_id == RunRecord.tenant_id,
-        RunSubmission.status == "OPEN", RunSubmission.is_deleted.is_(False),
+        RunSubmission.status == "OPEN", ((RunSubmission.is_deleted) == sa.false()),
     ).exists()
-    waiting = (RunRecord.status == RunStatus.WAITING_TOOL) & (
-        RunContinuation.tenant_id == RunRecord.tenant_id
-    ) & RunContinuation.is_deleted.is_(False) & _ready_predicate()
+    continuation = aliased(RunContinuation)
+    waiting = (RunRecord.status == RunStatus.WAITING_TOOL) & select(
+        continuation.id
+    ).where(
+        continuation.run_id == RunRecord.id,
+        continuation.tenant_id == RunRecord.tenant_id,
+        ((continuation.is_deleted) == sa.false()),
+        _ready_predicate(continuation),
+    ).exists()
     return frozen & (waiting | ((RunRecord.status == RunStatus.CREATED) & submitted))
 
 
-def _ready_predicate() -> ColumnElement[bool]:
+def _ready_predicate(continuation: Any) -> ColumnElement[bool]:
     inbox = (
         select(ToolResultInbox.id)
         .join(
@@ -446,21 +455,22 @@ def _ready_predicate() -> ColumnElement[bool]:
         .where(
             ToolResultInbox.run_id == RunRecord.id,
             ToolResultInbox.tenant_id == RunRecord.tenant_id,
-            ToolResultInbox.materialized.is_(False),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
-            ToolOperation.is_deleted.is_(False),
+            ((ToolResultInbox.materialized) == sa.false()),
+            ((ToolResultInbox.late) == sa.false()),
+            ((ToolResultInbox.is_deleted) == sa.false()),
+            ((ToolOperation.is_deleted) == sa.false()),
             ToolOperation.completion_mode == CompletionMode.JOIN,
         )
+        .correlate(RunRecord)
         .exists()
     )
     events = select(CanonicalEvent.id).where(
         CanonicalEvent.run_id == RunRecord.id,
         CanonicalEvent.tenant_id == RunRecord.tenant_id,
         CanonicalEvent.event_type.in_(CONSUMABLE_TYPES),
-        CanonicalEvent.seq > RunContinuation.consumed_event_seq,
-        CanonicalEvent.is_deleted.is_(False),
-    ).exists()
+        CanonicalEvent.seq > continuation.consumed_event_seq,
+        ((CanonicalEvent.is_deleted) == sa.false()),
+    ).correlate(RunRecord, continuation).exists()
     return inbox | events
 
 
@@ -493,7 +503,7 @@ async def _claim_one(
             .where(
                 Conversation.id == candidate.conversation_id,
                 Conversation.tenant_id == candidate.tenant_id,
-                Conversation.is_deleted.is_(False),
+                ((Conversation.is_deleted) == sa.false()),
             )
             .with_for_update(skip_locked=True)
         )

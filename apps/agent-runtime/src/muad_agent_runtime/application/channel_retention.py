@@ -217,7 +217,7 @@ def _active_run_reference() -> Any:
         .select_from(RunRecord)
         .where(
             RunRecord.id == CanonicalEvent.run_id,
-            RunRecord.is_deleted.is_(False),
+            ((RunRecord.is_deleted) == sa.false()),
             RunRecord.status.in_(ACTIVE_RUN_STATUSES),
         )
     )
@@ -252,7 +252,7 @@ def _covered_by_latest_summary() -> Any:
             summary.tenant_id == CanonicalEvent.tenant_id,
             summary.conversation_id == CanonicalEvent.conversation_id,
             summary.event_type == CONTEXT_SUMMARY_EVENT,
-            summary.is_deleted.is_(False),
+            ((summary.is_deleted) == sa.false()),
             sa.func.jsonb_typeof(cover) == "number",
         )
         .scalar_subquery()
@@ -305,7 +305,7 @@ async def cleanup_stream_replay(
         await session.scalars(
             sa.select(CanonicalEvent.id)
             .where(
-                CanonicalEvent.is_deleted.is_(False),
+                ((CanonicalEvent.is_deleted) == sa.false()),
                 CanonicalEvent.stream_type.is_not(None),
                 CanonicalEvent.event_type.not_in(PUBLISHED_FACT_EVENT_TYPES),
                 CanonicalEvent.create_time < cutoff,
@@ -343,7 +343,7 @@ async def cleanup_visible_history(
         await session.scalars(
             sa.select(CanonicalEvent.id)
             .where(
-                CanonicalEvent.is_deleted.is_(False),
+                ((CanonicalEvent.is_deleted) == sa.false()),
                 CanonicalEvent.event_type.in_(VISIBLE_MESSAGE_EVENT_TYPES),
                 CanonicalEvent.stream_type.is_(None),
                 CanonicalEvent.create_time < cutoff,
@@ -379,7 +379,7 @@ async def cleanup_notifications(
         await session.scalars(
             sa.select(ChannelNotification.id)
             .where(
-                ChannelNotification.is_deleted.is_(False),
+                ((ChannelNotification.is_deleted) == sa.false()),
                 ChannelNotification.create_time < cutoff,
                 ChannelNotification.delivery_state.in_(FINAL_DELIVERY_STATES),
                 *_tenant_scope(ChannelNotification.tenant_id, tenant_id),
@@ -408,9 +408,9 @@ async def _has_active_reference(session: AsyncSession, row: ChannelUpload) -> bo
         .join(RunRecord, RunRecord.id == Artifact.run_id)
         .where(
             Artifact.tenant_id == row.tenant_id,
-            Artifact.is_deleted.is_(False),
+            ((Artifact.is_deleted) == sa.false()),
             Artifact.metadata_json["upload_id"].astext == str(row.id),
-            RunRecord.is_deleted.is_(False),
+            ((RunRecord.is_deleted) == sa.false()),
             RunRecord.status.in_(ACTIVE_RUN_STATUSES),
         )
         .limit(1)
@@ -484,7 +484,7 @@ async def cleanup_staging_uploads(
             await session.scalars(
                 sa.select(ChannelUpload)
                 .where(
-                    ChannelUpload.is_deleted.is_(False),
+                    ((ChannelUpload.is_deleted) == sa.false()),
                     ChannelUpload.expires_at <= now,
                     *_tenant_scope(ChannelUpload.tenant_id, tenant_id),
                 )

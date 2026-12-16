@@ -127,7 +127,7 @@ def _conversation_conditions(
         Conversation.tenant_id == scope.tenant_id,
         Conversation.user_id == scope.user_id,
         Conversation.agent_id == scope.agent_id,
-        Conversation.is_deleted.is_(False),
+        ((Conversation.is_deleted) == sa.false()),
     ]
     if not scope.entry_agnostic:
         # 严格模式仍按入口过滤；跨入口共享会话时按 user + Agent 聚合，入口只作来源。
@@ -183,7 +183,7 @@ def _message_conditions(
         # 无 Run 归属的历史事件无法证实来源，不冒认成网页历史（与「无法证实归属保留审计」同口径）。
         CanonicalEvent.run_id.is_not(None),
         CanonicalEvent.seq <= watermark,
-        CanonicalEvent.is_deleted.is_(False),
+        ((CanonicalEvent.is_deleted) == sa.false()),
     ]
 
 
@@ -196,7 +196,7 @@ def _hidden_confirmation_receipt(watermark: int) -> sa.ColumnElement[bool]:
         later_event.c.run_id == CanonicalEvent.run_id,
         later_event.c.seq > CanonicalEvent.seq,
         later_event.c.seq <= watermark,
-        later_event.c.is_deleted.is_(False),
+        ((later_event.c.is_deleted) == sa.false()),
     )
     answer_exists = sa.exists().where(*same_run, later_event.c.event_type == "ASSISTANT_MESSAGE")
     # 取消与正常完成都写 RUN_COMPLETED；失败（含 deadline/reaper）写 RUN_FAILED。
@@ -379,7 +379,7 @@ class WebchatHistoryService:
                 Conversation.id == conversation_id,
                 Conversation.tenant_id == tenant_id,
                 Conversation.user_id == user_id,
-                Conversation.is_deleted.is_(False),
+                ((Conversation.is_deleted) == sa.false()),
             )
         )
         if conversation is None or conversation.channel_account_id is None:
@@ -466,7 +466,7 @@ class WebchatHistoryService:
                 ChannelNotification.user_id == scope.user_id,
                 ChannelNotification.conversation_id.in_(conversation_ids),
                 ChannelNotification.read_at.is_(None),
-                ChannelNotification.is_deleted.is_(False),
+                ((ChannelNotification.is_deleted) == sa.false()),
             )
             .distinct()
         )
@@ -490,7 +490,7 @@ class WebchatHistoryService:
                     ChannelNotification.tenant_id == scope.tenant_id,
                     ChannelNotification.user_id == scope.user_id,
                     ChannelNotification.conversation_id == conversation_id,
-                    ChannelNotification.is_deleted.is_(False),
+                    ((ChannelNotification.is_deleted) == sa.false()),
                 )
             )
         ).one()
@@ -507,22 +507,35 @@ class WebchatHistoryService:
                 RunRecord.tenant_id == scope.tenant_id,
                 RunRecord.conversation_id.in_(conversation_ids),
                 RunRecord.status.in_(ACTIVE_RUN_STATUSES),
-                RunRecord.is_deleted.is_(False),
+                ((RunRecord.is_deleted) == sa.false()),
             )
         )
         return {row.conversation_id: _active_run_status(row.status) for row in rows}
 
     async def _active_run_view(self, conversation: Conversation) -> WebchatActiveRun | None:
-        run = await self._session.scalar(
-            sa.select(RunRecord).where(
-                RunRecord.tenant_id == conversation.tenant_id,
-                RunRecord.conversation_id == conversation.id,
-                RunRecord.status.in_(ACTIVE_RUN_STATUSES),
-                RunRecord.is_deleted.is_(False),
+        row = (
+            await self._session.execute(
+                sa.select(
+                    RunRecord.id,
+                    RunRecord.tenant_id,
+                    RunRecord.status,
+                    RunRecord.queue_stage,
+                    RunRecord.queue_reason,
+                    RunRecord.queued_at,
+                    RunRecord.queue_deadline_at,
+                    RunRecord.start_time,
+                    RunRecord.deadline_at,
+                ).where(
+                    RunRecord.tenant_id == conversation.tenant_id,
+                    RunRecord.conversation_id == conversation.id,
+                    RunRecord.status.in_(ACTIVE_RUN_STATUSES),
+                    ((RunRecord.is_deleted) == sa.false()),
+                )
             )
-        )
-        if run is None:
+        ).mappings().first()
+        if row is None:
             return None
+        run = RunRecord(**dict(row))
         if conversation.last_run_id != run.id:
             # 活跃 Run 必是最近一轮（`_create_run` 同事务写指针）；不一致是数据异常，显式失败。
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
