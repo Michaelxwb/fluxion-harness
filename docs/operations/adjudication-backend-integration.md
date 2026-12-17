@@ -180,6 +180,7 @@ class AdjudicationVerdict:
 |---|---|---|
 | `MUAD_ADJUDICATION_BACKEND` | 后端形态（互斥单选） | **mcp** / builtin / so |
 | `MUAD_ADJUDICATION_SO_PATH` | `backend=so` 时 `.so` 的**容器内**绝对路径 | 空串（so 形态必设） |
+| `MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS` | 外层调用 so 的超时（秒）；**须大于 `CMDINSPECT_LLM_TIMEOUT` 并留 5~10s 缓冲**，否则外层先截断为 `so_timeout`/`unavailable` | **20** |
 | `MUAD_ADJUDICATION_MODE` | 全局审核档位（兜底） | **ENFORCE** / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（未配继承全局） | ENFORCE / **HIGH_RISK_ONLY** / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_MODE_CHAT` | chat 域档位（未配继承全局） | ENFORCE / OBSERVE / OFF |
@@ -201,7 +202,7 @@ class AdjudicationVerdict:
 | `CMDINSPECT_LLM_URL` | 模型复核端点（chat/completions 完整 URL）；**留空 = 纯规则模式**（规则无结论即 `unavailable`） | 空 |
 | `CMDINSPECT_LLM_KEY` | Bearer Key（自建内网网关可空） | 空 |
 | `CMDINSPECT_LLM_MODEL` | 模型名 | 空 |
-| `CMDINSPECT_LLM_TIMEOUT` | 单次复核总超时（Go duration，如 `40s` / `2m`） | `40s` |
+| `CMDINSPECT_LLM_TIMEOUT` | 单次复核总超时（Go duration，如 `40s` / `2m`）；**须小于外层 `MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS`** | `40s` |
 | `CMDINSPECT_LLM_REASONING_EFFORT` | 推理强度 `low` / `medium` / `high` | 空（按 low） |
 | `CMDINSPECT_LLM_CATALOG` | 操作目录**内联文本**（**推荐**，优先于 `_FILE`），追加进 system 提示词 | 空 |
 | `CMDINSPECT_LLM_SCENE` | 业务场景说明**内联文本**（**推荐**，优先于 `_FILE`） | 空 |
@@ -241,6 +242,8 @@ class AdjudicationVerdict:
 # ===== fluxion 侧：选后端与降级矩阵 =====
 MUAD_ADJUDICATION_BACKEND=so
 MUAD_ADJUDICATION_SO_PATH=/app/lib/libmuad_adjudicate.so
+# 外层调用 so 的超时（秒）：须 > CMDINSPECT_LLM_TIMEOUT + 5~10s 缓冲
+MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS=20
 MUAD_ADJUDICATION_MODE=ENFORCE
 MUAD_ADJUDICATION_ON_UNAVAILABLE=FAIL_CLOSED
 # 可选：按域收窄（未配继承全局 MODE）；skill 域可设 HIGH_RISK_ONLY（只审高危 skill）
