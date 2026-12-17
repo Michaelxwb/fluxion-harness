@@ -273,6 +273,7 @@ from .run_cancellation import (
     finalize_cancelled_run,
 )
 from .run_deadline import expire_run
+from .run_effective_risk import inherited_effective_risk
 from .run_events import RUN_STAGE_EVENT, RUN_STAGE_STREAM_TYPE, EventAppend, EventWriter
 from .run_resume import (
     ensure_human_resume,
@@ -2333,10 +2334,16 @@ class RunService:
                 resolved.agent.runtime_config, base=execution.agent_policy
             ).deadline_ms
         )
+        # 续跑继承（会话级前向窗口）：同一会话最近一次非空 effective_risk 带到新 Run，
+        # 避免“中断后继续”丢回 chat 域；只读取历史，不修改旧 Run。
+        inherited_risk = await inherited_effective_risk(
+            self._session, tenant_id=tenant_id, conversation_id=conversation.id
+        )
         run = RunRecord(
             id=run_id,
             tenant_id=tenant_id,
             conversation_id=conversation.id,
+            effective_risk=inherited_risk,
             user_id=request.platform_user_id,
             agent_id=request.agent_id,
             status=RunStatus.CREATED,

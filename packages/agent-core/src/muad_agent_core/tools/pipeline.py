@@ -98,6 +98,8 @@ class PreparedToolCall:
     args_hash: str
     model_name: str = ""
     read_operation: ReadOperation | None = None
+    #: skill 契约声明的“最终指令”字段；审核只送审该字段的值。
+    command_field: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

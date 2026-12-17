@@ -2858,11 +2858,14 @@ def _window_limit_reply(locale: str | None) -> str:
     return "平台查询触发频率限制，请稍后再试。"
 
 
+_SKILL_CONTEXT_TOOL_NAMES = frozenset({"load_skill", "read_skill_resource"})
+
+
 @dataclass(slots=True)
 class _RunScopeAdjudicationPolicy:
     """Run 作用域的审核策略：逐调用解析域/风险/前向窗口，再委托冻结设置的 AdjudicationPolicy。
 
-    - 高危 skill 执行前先抬升 Run `effective_risk`（A1：先升再审），并持久化到 `run_record`；
+    - 高危 skill 执行/加载前先抬升 Run `effective_risk`（A1：先升再审），并持久化到 `run_record`；
     - `intent_unknown` 随调用传入（policy 负责 chat 挂起 / 异步拒绝）；
     - 未配置审核官（`backend_unavailable=True`）时 normal 仍走 `base`（未配置=不审），
       Run/当前 high 改走 `backend=None` 的 policy 按 `on_unavailable`（缺省 FAIL_CLOSED）处置。
@@ -2880,10 +2883,44 @@ class _RunScopeAdjudicationPolicy:
     def _is_skill_call(self, call: PreparedToolCall) -> bool:
         return call.tool_name == "execute" and call.arguments.get("target") == "skill"
 
+    def _is_skill_context_call(self, call: PreparedToolCall) -> bool:
+        """是否“进入某个 skill 上下文”：执行 skill，或加载/读取 prompt skill 的说明。
+
+        prompt skill 没有 `execute(target="skill")` 入口，`load_skill`/`read_skill_resource`
+        就是使用该 skill 的起点；需要按该 skill 的风险抬升 Run `effective_risk`，后续命令
+        才会归入 skill 域并受 skill 档位约束（否则会落回 chat 域）。
+        """
+        if self._is_skill_call(call):
+            return True
+        return call.tool_name in _SKILL_CONTEXT_TOOL_NAMES and isinstance(
+            call.arguments.get("skill_key"), str
+        )
+
     def _skill_risk(self, call: PreparedToolCall) -> str | None:
         raw_key = call.arguments.get("skill_key")
         skill = self.skills.get(str(raw_key)) if raw_key is not None else None
         return skill.risk_level if skill is not None else None
+
+    def _skill_context_risk(self, call: PreparedToolCall, decision: DomainDecision) -> str:
+        if self._is_skill_call(call):
+            return decision.risk
+        declared = self._skill_risk(call)
+        # 未知 skill 与 skill 执行同口径：按 high fail-safe，避免加载失败被当作 normal 放行。
+        return declared if declared is not None else "high"
+
+    def _skill_command_field(self, call: PreparedToolCall) -> str | None:
+        """skill 契约声明的“最终指令”字段（`invocation_contract.command_field`）。"""
+        if not self._is_skill_call(call):
+            return None
+        raw_key = call.arguments.get("skill_key")
+        skill = self.skills.get(str(raw_key)) if raw_key is not None else None
+        if skill is None:
+            return None
+        contract = skill.frontmatter.get("invocation_contract")
+        if not isinstance(contract, dict):
+            return None
+        field = contract.get("command_field")
+        return field if isinstance(field, str) and field else None
 
     def _decide(self, call: PreparedToolCall) -> DomainDecision:
         return self.resolver.resolve(
@@ -2894,6 +2931,7 @@ class _RunScopeAdjudicationPolicy:
                 effective_risk=self.effective_risk,
                 skill_risk=self._skill_risk(call),
             ),
+            command_field=call.command_field,
         )
 
     async def _raise(self, risk: str) -> str:
@@ -2912,10 +2950,16 @@ class _RunScopeAdjudicationPolicy:
             base_result = await base_result
         if not base_result.allowed:
             return base_result
+        command_field = self._skill_command_field(call)
+        if command_field is not None:
+            call = replace(call, command_field=command_field)
         decision = self._decide(call)
-        if self._is_skill_call(call):
+        if self._is_skill_context_call(call):
             # A1 先升再审：先抬升 Run 风险（粘性/前向），后续调用读取新的 effective_risk。
-            self.effective_risk = await self._raise(decision.risk)
+            # prompt skill 没有 execute 入口，加载即进入 skill 上下文，按 skill 声明风险抬升。
+            self.effective_risk = await self._raise(
+                self._skill_context_risk(call, decision)
+            )
         forced = self.effective_risk == "high"
         if self.backend_unavailable and not forced and decision.risk != "high":
             return base_result

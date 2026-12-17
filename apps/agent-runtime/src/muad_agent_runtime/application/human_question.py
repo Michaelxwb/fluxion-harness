@@ -233,9 +233,11 @@ class HumanQuestion:
         """审核待确认挂起：串行逐条呈现待确认文本提示（文本回复批准/拒绝），不聚合命令内容。"""
         review = progress.pending_reviews[0]
         frozen = review.get("frozen_args")
-        command_text = (
-            str(frozen.get("command", "")) if isinstance(frozen, Mapping) else ""
-        )
+        # 送审文本优先用裁决时的口径（skill 的 --command 已被抽成命令本体）；
+        # 仅当为空（如纯 execute 未带命令）时才退回冻结参数里的 command。
+        command_text = str(review.get("final_command_text") or "")
+        if not command_text and isinstance(frozen, Mapping):
+            command_text = str(frozen.get("command", ""))
         reason = str(review.get("reason", ""))
         async with self._factory.begin() as session:
             run, saved, now, cancelled = await locked_confirmation_execution(

@@ -55,15 +55,50 @@ def looks_like_command(text: str) -> bool:
     return base in _COMMAND_HEADS or first.startswith(("./", "../", "/", "~/"))
 
 
-def skill_command_text(*, argv: Sequence[str], input_json: Any = None) -> str:
+#: 技能参数里表示“真正要执行的命令”的字段名（argv 对应 `--<field>`）。命中时只审命令值，
+#: 避免把 `--host ... --ticket ...` 这类连接参数当成命令主体（会被判“内容不可见/意图不明”）。
+_COMMAND_FLAGS = ("command", "cmd")
+
+
+def _command_flag_value(argv: Sequence[str], fields: Sequence[str] = _COMMAND_FLAGS) -> str | None:
+    for index, item in enumerate(argv):
+        text = str(item)
+        for field in fields:
+            flag = "--" + field
+            if text == flag and index + 1 < len(argv):
+                return str(argv[index + 1])
+            if text.startswith(flag + "="):
+                return text[len(flag) + 1 :]
+    return None
+
+
+def _dict_command_value(input_json: Any, field: str) -> str | None:
+    if not isinstance(input_json, Mapping):
+        return None
+    raw = input_json.get(field)
+    return raw if isinstance(raw, str) else None
+
+
+def skill_command_text(
+    *, argv: Sequence[str], input_json: Any = None, command_field: str | None = None
+) -> str:
     """与 C-01 `scan_task_command` 同源：argv 拼接；input 仅在"看起来像命令"时并入。
 
     `input_json` 为业务载荷（通常是 dict）时不并审，避免误扫自然语言。
+    技能声明了 `command_field` 时按其取值（argv 的 `--<field>` 或 stdin dict 的字段），
+    未声明时回退 `--command/--cmd`；仍取不到才退回 argv 拼接。
     """
+    fields: tuple[str, ...] = ((command_field,) if command_field else ()) + _COMMAND_FLAGS
+    declared_command = _command_flag_value(argv, fields)
+    if declared_command is None and command_field:
+        declared_command = _dict_command_value(input_json, command_field)
     parts: list[str] = []
-    joined = " ".join(str(arg) for arg in argv)
-    if joined.strip():
-        parts.append(joined)
+    if declared_command is not None and declared_command.strip():
+        parts.append(declared_command)
+    else:
+        joined = " ".join(str(arg) for arg in argv)
+        if joined.strip():
+            parts.append(joined)
     if isinstance(input_json, str) and looks_like_command(input_json):
         parts.append(input_json)
     return " && ".join(parts)
@@ -82,17 +117,24 @@ def _argv_list(raw: object) -> list[str]:
     return []
 
 
-def command_text_for(tool_name: str, arguments: Mapping[str, Any] | None) -> str:
+def command_text_for(
+    tool_name: str,
+    arguments: Mapping[str, Any] | None,
+    *,
+    command_field: str | None = None,
+) -> str:
     """从工具调用参数提取送审命令文本（chat / task / skill 单一取文本口径）。
 
-    `execute(target=skill)` 用 `skill_command_text`（与任务 SKILL 通道一致）；其余取
-    `arguments["command"]`。提取不到时返回空串，由调用方判 `intent_unknown`。
+    `execute(target=skill)` 用 `skill_command_text`（与任务 SKILL 通道一致）；`command_field`
+    来自 skill 契约，声明后只送审该字段的值。其余取 `arguments["command"]`。
+    提取不到时返回空串，由调用方判 `intent_unknown`。
     """
     args: Mapping[str, Any] = arguments if isinstance(arguments, Mapping) else {}
     if tool_name == "execute" and args.get("target") == "skill":
         return skill_command_text(
             argv=_argv_list(args.get("argv")),
             input_json=args.get("input"),
+            command_field=command_field,
         )
     command = args.get("command")
     return command if isinstance(command, str) else ""

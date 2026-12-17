@@ -66,6 +66,25 @@ def skill_risk_from_task(task: Any) -> str | None:
     return "high"
 
 
+def skill_command_field_from_task(task: Any) -> str | None:
+    """冻结快照里当前任务 skill 声明的 `command_field`（送审“最终指令”字段）。"""
+    artifact = getattr(task, "skill_artifact_id", None)
+    if artifact is None:
+        return None
+    snapshot = _snapshot_of(task)
+    skills = snapshot.get("skills") if snapshot is not None else None
+    if not isinstance(skills, Sequence) or isinstance(skills, (str, bytes)):
+        return None
+    for item in skills:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("artifact_id")) != str(artifact):
+            continue
+        raw = item.get("command_field")
+        return raw if isinstance(raw, str) and raw else None
+    return None
+
+
 def task_effective_risk(task: Any) -> str | None:
     """任务快照继承的 effective_risk 上下文（父/批处理传播）；无则 None。"""
     snapshot = _snapshot_of(task)
@@ -114,6 +133,7 @@ async def evaluate_skill_command(
     call_id: str = "skill",
     skill_risk: str | None = None,
     effective_risk: str | None = None,
+    command_field: str | None = None,
 ) -> ToolPolicyDecision:
     """技能启动前对 argv(+input) 送审；`unattended=True` 下 review/block/unavailable→拒。
 
@@ -124,6 +144,7 @@ async def evaluate_skill_command(
         "execute",
         {"target": "skill", "argv": list(argv)},
         RunContext(channel="task", effective_risk=effective_risk, skill_risk=skill_risk),
+        command_field=command_field,
     )
     forced_high = effective_risk == "high" or domain_decision.risk == "high"
     if (
@@ -146,7 +167,9 @@ async def evaluate_skill_command(
         intent_unknown=domain_decision.intent_unknown,
     )
     return await policy.evaluate_text(
-        command_text=skill_command_text(argv=argv, input_json=input_json),
+        command_text=skill_command_text(
+            argv=argv, input_json=input_json, command_field=command_field
+        ),
         tool_name="skill",
         call_id=call_id,
         source="SKILL",
@@ -224,6 +247,7 @@ class SkillCommandAdjudicator:
         policy = snapshot.get("policy") if snapshot is not None else None
         settings = skill_adjudication_settings(policy)
         skill_risk = skill_risk_from_task(task)
+        command_field = skill_command_field_from_task(task)
         effective_risk = raised_effective_risk(task_effective_risk(task), skill_risk)
         # 旧 TASKS_ENABLED kill-switch 合并为 MODE_TASK=OFF：任务域关闭时非高危直接放行；
         # 高危/前向窗口仍强制送审（RULE-D1：Run high 或高危 skill 不可被 OFF 跳过）。
@@ -236,6 +260,7 @@ class SkillCommandAdjudicator:
             "execute",
             {"target": "skill", "argv": list(argv)},
             RunContext(channel="task", effective_risk=effective_risk, skill_risk=skill_risk),
+            command_field=command_field,
         )
         mcp_backend = None
         if (
@@ -245,7 +270,9 @@ class SkillCommandAdjudicator:
         ):
             mcp_backend = await self._mcp_backend_factory(task)
         backend = build_skill_adjudicator(settings, mcp_backend=mcp_backend)
-        command_text = skill_command_text(argv=argv, input_json=input_json)
+        command_text = skill_command_text(
+            argv=argv, input_json=input_json, command_field=command_field
+        )
         call_id = str(getattr(task, "id", "skill"))
         decision = await evaluate_skill_command(
             argv=argv,
@@ -255,6 +282,7 @@ class SkillCommandAdjudicator:
             call_id=call_id,
             skill_risk=skill_risk,
             effective_risk=effective_risk,
+            command_field=command_field,
         )
         await self._write_audit(task, decision, command_text, call_id)
         return decision

@@ -70,6 +70,8 @@ class RiskDomainResolver:
         tool_name: str,
         arguments: Mapping[str, Any] | None = None,
         ctx: RunContext | None = None,
+        *,
+        command_field: str | None = None,
     ) -> DomainDecision:
         context = ctx or RunContext()
         args: Mapping[str, Any] = arguments if isinstance(arguments, Mapping) else {}
@@ -79,5 +81,7 @@ class RiskDomainResolver:
             domain, risk = "skill", normalize_risk(context.effective_risk)
         else:
             domain, risk = _channel_domain(context.channel), RISK_NORMAL
-        intent_unknown = not command_text_for(tool_name, args).strip()
+        intent_unknown = not command_text_for(
+            tool_name, args, command_field=command_field
+        ).strip()
         return DomainDecision(domain, risk, intent_unknown)

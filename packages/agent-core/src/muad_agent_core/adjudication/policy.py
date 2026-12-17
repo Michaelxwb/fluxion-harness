@@ -96,7 +96,9 @@ def _call_source(call: PreparedToolCall) -> str:
 
 def _command_text(call: PreparedToolCall) -> str:
     """送审命令文本（与任务 SKILL 通道同口径，D5）。"""
-    return command_text_for(call.tool_name, call.arguments)
+    return command_text_for(
+        call.tool_name, call.arguments, command_field=call.command_field
+    )
 
 
 def _build_request(

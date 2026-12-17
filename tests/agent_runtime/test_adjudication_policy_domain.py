@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 from muad_agent_core.adjudication import (
@@ -74,6 +74,29 @@ def _skill(key: str, risk_level: str) -> ResolvedSkill:
     )
 
 
+def _read_definition() -> ToolDefinition:
+    async def handler(arguments: dict[str, Any], *, call: Any) -> Any:  # pragma: no cover
+        raise AssertionError
+
+    return ToolDefinition(
+        name="load_skill",
+        description="load skill instructions",
+        input_schema={
+            "type": "object",
+            "properties": {"skill_key": {"type": "string"}},
+        },
+        effect=ToolEffect.READ,
+        retry_safety=ToolRetrySafety.READ_ONLY,
+        handler=handler,
+    )
+
+
+def _load_skill_call(key: str) -> PreparedToolCall:
+    return PreparedToolCall(
+        call_id="c-load", tool_name="load_skill", arguments={"skill_key": key}, args_hash="h"
+    )
+
+
 def _skill_call(key: str) -> PreparedToolCall:
     return PreparedToolCall(
         call_id="c-skill",
@@ -96,12 +119,13 @@ def _wrapper(
     settings: AdjudicationSettings | None = None,
     unattended: bool = False,
     effective_risk: str | None = None,
+    definition_for: Callable[[str], ToolDefinition] | None = None,
 ) -> _RunScopeAdjudicationPolicy:
     policy = AdjudicationPolicy(
         base_policy=None,
         backend=backend,
         adjudicator_ref="mcp:x@1",
-        resolve_definition=lambda name: _definition(),
+        resolve_definition=definition_for or (lambda name: _definition()),
         settings=settings or AdjudicationSettings(),
     )
     return _RunScopeAdjudicationPolicy(
@@ -195,3 +219,58 @@ async def test_intent_unknown_in_async_channel_is_denied() -> None:
     assert decision.allowed is False
     assert decision.error_code == "COMMAND_BLOCKED"
     assert backend.calls == []
+
+
+def _skill_aware_definition(name: str) -> ToolDefinition:
+    return _read_definition() if name in {"load_skill", "read_skill_resource"} else _definition()
+
+
+async def test_load_high_prompt_skill_raises_run_risk_and_gates_followup_commands() -> None:
+    # prompt skill 无 execute 入口：load_skill 即进入 skill 上下文，后续裸命令归 skill 域。
+    backend = _Backend("block")
+    wrapper = _wrapper(
+        backend,
+        [_skill("host-risk-audit", "high")],
+        settings=AdjudicationSettings(mode_skill=DomainMode.HIGH_RISK_ONLY),
+        definition_for=_skill_aware_definition,
+    )
+    loaded = await wrapper(_load_skill_call("host-risk-audit"))
+    assert loaded.allowed is True
+    assert wrapper.effective_risk == "high"
+    assert backend.calls == []  # 加载说明本身是只读调用，不送审
+    followup = await wrapper(_command_call("ps aux"))
+    assert followup.allowed is False
+    assert len(backend.calls) == 1
+    assert backend.calls[0].risk_level == "high"  # 前向窗口按 skill 声明的 high 生效
+
+
+async def test_load_normal_prompt_skill_only_opens_normal_window_under_high_risk_only() -> None:
+    backend = _Backend("block")
+    wrapper = _wrapper(
+        backend,
+        [_skill("host-audit-readonly", "normal")],
+        settings=AdjudicationSettings(mode_skill=DomainMode.HIGH_RISK_ONLY),
+        definition_for=_skill_aware_definition,
+    )
+    loaded = await wrapper(_load_skill_call("host-audit-readonly"))
+    assert loaded.allowed is True
+    assert wrapper.effective_risk == "normal"
+    followup = await wrapper(_command_call("ps aux"))
+    assert followup.allowed is True
+    assert backend.calls == []  # HIGH_RISK_ONLY 下 normal skill 仍免审
+
+
+async def test_load_unknown_skill_defaults_high_fail_safe() -> None:
+    backend = _Backend("block")
+    wrapper = _wrapper(
+        backend,
+        [],
+        settings=AdjudicationSettings(mode_skill=DomainMode.HIGH_RISK_ONLY),
+        definition_for=_skill_aware_definition,
+    )
+    loaded = await wrapper(_load_skill_call("missing-skill"))
+    assert loaded.allowed is True
+    assert wrapper.effective_risk == "high"
+    followup = await wrapper(_command_call("ps aux"))
+    assert followup.allowed is False
+    assert len(backend.calls) == 1
