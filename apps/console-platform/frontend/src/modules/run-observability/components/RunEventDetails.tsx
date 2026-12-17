@@ -82,6 +82,10 @@ function AdjudicationSection({ adjudication }: { adjudication: EventAdjudication
   return <section className="run-event-adjudication" data-testid="run-event-adjudication">
     <div className="run-event-section-heading">{t('run.eventDetail.adjudication.title')}</div>
     <DetailGrid items={items} />
+    {a.command_text ? <div className="run-event-adjudication-command" data-testid="run-event-adjudication-command">
+      <div className="run-event-section-heading">{t('run.eventDetail.adjudication.commandText')}</div>
+      <pre className="run-event-text">{a.command_text}</pre>
+    </div> : null}
     {a.reason ? <div className="run-event-adjudication-reason">
       <div className="run-event-section-heading">{t('run.eventDetail.adjudication.reason')}</div>
       <pre className="run-event-text">{a.reason}</pre>

@@ -25,6 +25,7 @@ def test_add_adjudication_keeps_effective_domain_modes() -> None:
                     "domain_mode": "HIGH_RISK_ONLY",
                     "global_mode": "ENFORCE",
                     "on_unavailable": "REQUIRE_HUMAN",
+                    "command_text": "sudo -n cat /etc/shadow",
                 }
             },
         },
@@ -35,6 +36,7 @@ def test_add_adjudication_keeps_effective_domain_modes() -> None:
     assert detail.adjudication.domain == "skill"
     assert detail.adjudication.domain_mode == "HIGH_RISK_ONLY"
     assert detail.adjudication.global_mode == "ENFORCE"
+    assert detail.adjudication.command_text == "sudo -n cat /etc/shadow"
 
 
 def test_add_adjudication_legacy_record_leaves_new_modes_empty() -> None:
@@ -52,6 +54,7 @@ def test_add_adjudication_legacy_record_leaves_new_modes_empty() -> None:
     assert detail.adjudication.domain is None
     assert detail.adjudication.domain_mode is None
     assert detail.adjudication.global_mode is None
+    assert detail.adjudication.command_text is None
 
 
 def test_add_adjudication_without_decision_is_skipped() -> None:

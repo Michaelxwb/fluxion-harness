@@ -1633,6 +1633,7 @@
   "run.eventDetail.adjudication.globalMode": "Global mode",
   "run.eventDetail.adjudication.onUnavailable": "On unavailable",
   "run.eventDetail.adjudication.ref": "Adjudicator",
+  "run.eventDetail.adjudication.commandText": "Audited command",
   "run.eventDetail.adjudication.commandHash": "Command hash",
   "run.eventDetail.adjudication.reason": "Reason",
   "run.eventDetail.adjudicationDecision.allow": "allow",

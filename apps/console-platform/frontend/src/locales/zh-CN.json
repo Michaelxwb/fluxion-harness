@@ -1633,6 +1633,7 @@
   "run.eventDetail.adjudication.globalMode": "全局档位",
   "run.eventDetail.adjudication.onUnavailable": "不可用时",
   "run.eventDetail.adjudication.ref": "审核方",
+  "run.eventDetail.adjudication.commandText": "送审命令",
   "run.eventDetail.adjudication.commandHash": "命令哈希",
   "run.eventDetail.adjudication.reason": "原因",
   "run.eventDetail.adjudicationDecision.allow": "放行",

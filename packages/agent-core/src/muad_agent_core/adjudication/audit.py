@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -23,6 +24,25 @@ _FORBIDDEN_EXTRAS = ("score", "findings", "trace", "evidence", "hits", "rules")
 
 #: 审核官自由文本（reason/deny_reason）进诊断前裁剪，避免注入控制字符或撑爆日志。
 _MAX_REASON_CHARS = 512
+
+#: 事件轮廓展示的送审原文上限（仅存储截断后的文本；完整原文只存在内存与 hash）。
+_MAX_COMMAND_CHARS = 1024
+
+#: 送审文本里可能混入的凭据参数（回收兜底 argv 时），入库前打码。
+_SECRET_FLAG_RE = re.compile(
+    r"(--(?:ticket|password|passwd|token|secret|api[-_]?key|auth)(?:=|\s+))(\S+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._\-+=/]+)")
+
+
+def _sanitize_command_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = "".join(ch for ch in value if ch.isprintable() or ch in "\t ")
+    masked = _SECRET_FLAG_RE.sub(r"\1***", cleaned)
+    masked = _BEARER_RE.sub(r"\1***", masked)
+    return masked[:_MAX_COMMAND_CHARS]
 
 
 def _sanitize_reason(value: str | None) -> str | None:
@@ -125,7 +145,9 @@ def build_audit(
     human_review: HumanReviewDiagnostic | None = None,
 ) -> AdjudicationAudit:
     """组装审计行。`adjudicator_ref` 由后端自填（不含密钥）；不承接附加信息。"""
-    diagnostic_dict: dict[str, Any] = {"adjudication": diagnostic.as_dict()}
+    adjudication_dict = diagnostic.as_dict()
+    adjudication_dict["command_text"] = _sanitize_command_text(command_text)
+    diagnostic_dict: dict[str, Any] = {"adjudication": adjudication_dict}
     if human_review is not None:
         diagnostic_dict["human_review"] = human_review.as_dict()
     audit = AdjudicationAudit(

@@ -121,6 +121,7 @@ export interface EventAdjudication {
   on_unavailable: string | null;
   adjudicator_ref: string | null;
   final_command_hash: string | null;
+  command_text?: string | null;
 }
 
 export interface RunDetail {

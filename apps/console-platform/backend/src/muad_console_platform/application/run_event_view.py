@@ -106,6 +106,7 @@ class EventAdjudication(BaseModel):
     on_unavailable: str | None = None
     adjudicator_ref: str | None = None
     final_command_hash: str | None = None
+    command_text: str | None = None
 
 
 class RunEventDetail(BaseModel):
@@ -231,6 +232,7 @@ def add_adjudication(detail: RunEventDetail, data: dict[str, JsonValue]) -> None
         on_unavailable=safe_text(inner.get("on_unavailable")),
         adjudicator_ref=safe_text(data.get("adjudicator_ref")) or safe_text(inner.get("adjudicator")),
         final_command_hash=safe_text(data.get("final_command_hash")),
+        command_text=safe_text(inner.get("command_text"), 1024),
     )
 
 
