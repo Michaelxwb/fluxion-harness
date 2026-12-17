@@ -35,6 +35,57 @@ def _files(root: Path) -> list[Path]:
     return [path for path in root.rglob("*") if path.is_file()]
 
 
+class _AckLostTransaction:
+    def __init__(self, inner: object, state: dict[str, bool]) -> None:
+        self._inner = inner
+        self._state = state
+
+    async def __aenter__(self) -> object:
+        await self._inner.__aenter__()  # type: ignore[attr-defined]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):  # noqa: ANN001, ANN201
+        if exc_type is None and self._state["arm"]:
+            self._state["arm"] = False
+            self._state["raised"] = True
+            if self._state["mode"] == "rollback":
+                await self._inner.__aexit__(  # type: ignore[attr-defined]
+                    RuntimeError, RuntimeError("commit failed"), None
+                )
+            else:
+                await self._inner.__aexit__(None, None, None)  # type: ignore[attr-defined]
+            raise RuntimeError("commit acknowledgement lost")
+        return await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
+
+
+class _AckLostSession:
+    def __init__(self, inner: object, state: dict[str, object]) -> None:
+        self._inner = inner
+        self._state = state
+
+    def begin(self):  # noqa: ANN201
+        return _AckLostTransaction(self._inner.begin(), self._state)  # type: ignore[attr-defined]
+
+    async def __aenter__(self):  # noqa: ANN204
+        await self._inner.__aenter__()  # type: ignore[attr-defined]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):  # noqa: ANN001, ANN201
+        return await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._inner, name)
+
+
+def _ack_lost_factory(real_factory, state: dict[str, object]):  # noqa: ANN001, ANN202
+    maker = real_factory()
+
+    def factory():  # noqa: ANN202
+        return _AckLostSession(maker(), state)
+
+    return lambda: factory
+
+
 async def _artifact_rows(tenant_id: str, run_id: uuid.UUID) -> list[Artifact]:
     async with get_session_factory()() as session:
         return list(
@@ -134,3 +185,43 @@ async def test_register_db_failure_removes_written_file_and_is_explicit(
         await registrar.register(output)
     assert raised.value.code == "ARTIFACT_WRITE_FAILED"
     assert _files(artifact_root) == [], "failed registration must not leave orphan files"
+
+
+async def test_register_commit_ack_lost_after_commit_keeps_file_and_row(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "commit"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    artifact_id = await registrar.register(_output_file(tmp_path))
+    assert state["raised"] is True
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and str(rows[0].id) == artifact_id
+    assert len(_files(artifact_root)) == 1, "committed artifact file must be kept"
+
+
+async def test_register_commit_ack_lost_confirmed_absent_removes_file(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "rollback"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    with pytest.raises(RuntimeError, match="commit acknowledgement lost"):
+        await registrar.register(_output_file(tmp_path))
+    assert state["raised"] is True
+    assert await _artifact_rows(tenant.tenant_id, run_id) == []
+    assert _files(artifact_root) == []

@@ -576,6 +576,123 @@ async def test_reused_grant_cannot_create_first_evidence_or_release_winner_capac
     assert third.state == "ACTIVE"
 
 
+class _AckLostTransaction:
+    def __init__(self, inner, state):
+        self._inner = inner
+        self._state = state
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is None and self._state["arm"]:
+            self._state["arm"] = False
+            self._state["raised"] = True
+            if self._state["mode"] == "rollback":
+                await self._inner.__aexit__(RuntimeError, RuntimeError("commit failed"), None)
+            else:
+                await self._inner.__aexit__(None, None, None)
+            raise RuntimeError("commit acknowledgement lost")
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+
+class _ProxySession:
+    def __init__(self, inner, state):
+        self._inner = inner
+        self._state = state
+
+    def begin(self):
+        return _AckLostTransaction(self._inner.begin(), self._state)
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _ack_lost_provider(real_provider, state):
+    def provider():
+        maker = real_provider()
+
+        def factory():
+            return _ProxySession(maker(), state)
+
+        return factory
+
+    return provider
+
+
+async def test_reserve_commit_ack_lost_after_commit_keeps_active_evidence_and_capacity() -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    state = {"arm": True, "raised": False, "mode": "commit"}
+    service = ModelCapacityService(_ack_lost_provider(get_session_factory, state))
+    reservation = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed)
+    )
+    assert state["raised"] is True
+    assert reservation.state == "ACTIVE"
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == reservation.call_attempt_id)
+        )
+    assert row is not None and row.state == "ACTIVE"
+    lease = await default_model_control_store().get_lease_fields(
+        tenant_id, reservation.call_attempt_id
+    )
+    assert lease is not None and lease["state"] == "ACTIVE"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1
+
+
+async def test_reserve_commit_ack_lost_confirmed_absent_releases_unsent() -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    state = {"arm": True, "raised": False, "mode": "rollback"}
+    service = ModelCapacityService(_ack_lost_provider(get_session_factory, state))
+    with pytest.raises(RuntimeError, match="commit acknowledgement lost"):
+        await service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed))
+    async with get_session_factory()() as session:
+        count = await session.scalar(
+            sa.select(sa.func.count()).select_from(ModelCallEvidence).where(
+                ModelCallEvidence.tenant_id == tenant_id
+            )
+        )
+    assert count == 0
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 0
+
+
+async def test_reserve_commit_ack_lost_unverifiable_retains_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    state = {"arm": True, "raised": False, "mode": "commit"}
+    service = ModelCapacityService(_ack_lost_provider(get_session_factory, state))
+    original_replay = ModelCallEvidenceStore.replay_existing
+
+    async def broken_verify(self, session, record):
+        raise RuntimeError("verify unavailable")
+
+    monkeypatch.setattr(ModelCallEvidenceStore, "replay_existing", broken_verify)
+    with pytest.raises(RuntimeError, match="commit acknowledgement lost"):
+        await service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed))
+    monkeypatch.setattr(ModelCallEvidenceStore, "replay_existing", original_replay)
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.tenant_id == tenant_id)
+        )
+    assert row is not None and row.state == "ACTIVE"
+    lease = await default_model_control_store().get_lease_fields(tenant_id, row.id)
+    assert lease is not None and lease["state"] == "ACTIVE"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1
+
+
 async def test_replay_rejects_reserved_tokens_change() -> None:
     tenant_id, seed = await _seed(key_max=2)
     service = ModelCapacityService(get_session_factory)

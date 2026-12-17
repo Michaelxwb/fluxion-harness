@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.models.runtime import Artifact
+from .commit_verification import verify_artifacts_committed
 from .immutable_store import discard_written, write_immutable
 
 TRANSCRIPT_ARTIFACT_TYPE = "TRANSCRIPT"
@@ -90,6 +91,8 @@ class TranscriptWriter:
                 extra={"run_id": str(run_id), "storage_key": key, "error": str(exc)},
             )
             return None
+        checksum = "sha256:" + hashlib.sha256(data).hexdigest()
+        commit_attempted = False
         try:
             session.add(
                 Artifact(
@@ -102,13 +105,29 @@ class TranscriptWriter:
                     storage_key=key,
                     media_type="application/x-ndjson",
                     size=len(data),
-                    checksum="sha256:" + hashlib.sha256(data).hexdigest(),
+                    checksum=checksum,
                     preview_text=None,
                     metadata_json={"message_count": len(messages)},
                 )
             )
+            commit_attempted = True
             await session.commit()
         except Exception as exc:
+            if commit_attempted:
+                verified = await verify_artifacts_committed(self._session_factory, [artifact_id])
+                if verified == "committed":
+                    return {
+                        "artifact_id": str(artifact_id),
+                        "storage_key": key,
+                        "size": len(data),
+                        "checksum": checksum,
+                    }
+                if verified == "uncertain":
+                    logger.warning(
+                        "context_transcript_commit_unverified",
+                        extra={"run_id": str(run_id), "storage_key": key},
+                    )
+                    return None
             discard_written(self._artifact_root, [key])
             logger.warning(
                 "context_transcript_row_failed",
@@ -119,7 +138,7 @@ class TranscriptWriter:
             "artifact_id": str(artifact_id),
             "storage_key": key,
             "size": len(data),
-            "checksum": "sha256:" + hashlib.sha256(data).hexdigest(),
+            "checksum": checksum,
         }
 
 

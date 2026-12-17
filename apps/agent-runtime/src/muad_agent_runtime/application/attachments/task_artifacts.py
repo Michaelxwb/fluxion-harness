@@ -48,9 +48,11 @@ from muad_logging import get_logger
 from muad_skill_sdk.path_safety import UnsafePathError, open_file_no_follow
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.runtime import Artifact
 from ...metrics import TASK_ARTIFACT_DOWNLOAD_METRIC, record_outcome
+from .commit_verification import verify_artifacts_committed
 from .output_service import MAX_OUTPUT_BYTES
 from .reference import attachment_ref
 
@@ -224,6 +226,7 @@ async def _commit_task_artifact(
     publish: Callable[[str], None] | None = None,
     staged: Path | None = None,
     guard: TaskArtifactOwner | None = None,
+    session_factory: SessionFactoryProvider | None = None,
 ) -> TaskArtifactWriteResponse:
     """完成版本规划、发布与落库；`guard` 存在时在短事务内先锁 Task 行并复核租约。"""
     artifact_type = _artifact_type_for_purpose(request.purpose)
@@ -295,6 +298,7 @@ async def _commit_task_artifact(
         await asyncio.to_thread(publish, storage_key)
     else:
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+    commit_attempted = False
     try:
         session.add(
             _new_row(
@@ -308,8 +312,23 @@ async def _commit_task_artifact(
                 metadata=dict(row.metadata_json or {}) if row is not None else None,
             )
         )
+        commit_attempted = True
         await session.commit()
-    except BaseException:
+    except BaseException as exc:
+        if commit_attempted:
+            verified = await verify_artifacts_committed(
+                session_factory or get_session_factory, [artifact_id]
+            )
+            if verified == "committed":
+                return TaskArtifactWriteResponse(
+                    artifact_id=artifact_id, version=str(target), checksum=request.checksum
+                )
+            if verified == "uncertain":
+                logger.warning(
+                    "task_artifact_commit_unverified",
+                    extra={"artifact_id": str(artifact_id), "storage_key": storage_key},
+                )
+                raise
         # 行没落成，本次写的文件也不留（历史版本字节不受影响）
         await asyncio.to_thread(_discard, store, storage_key)
         raise

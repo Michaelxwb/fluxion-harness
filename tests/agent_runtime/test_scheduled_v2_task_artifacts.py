@@ -1044,3 +1044,33 @@ async def test_workspace_rewrite_uses_runtime_ledger_not_worker_version(
     rows = sorted(await _rows(task_tenant.tenant_id), key=lambda row: row.version)
     assert [row.version for row in rows] == [1, 2]
     assert (artifact_root / rows[1].storage_key).read_bytes() == b"v2"
+
+
+class _CommitAckLost:
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def commit(self) -> None:
+        await self._inner.commit()
+        raise RuntimeError("commit acknowledgement lost")
+
+
+async def test_metadata_commit_ack_lost_after_commit_keeps_file_and_row(
+    task_tenant: TenantContext, artifact_root: Path
+) -> None:
+    execution_id = await _seed_execution(task_tenant)
+    body = _body(execution_id, filename="acked.md", data=b"payload")
+    async with get_session_factory()() as session:
+        result = await write_task_artifact(
+            _CommitAckLost(session),
+            tenant_id=task_tenant.tenant_id,
+            request=body,
+            content=b"payload",
+            store=NfsArtifactStore(artifact_root),
+        )
+    rows = await _rows(task_tenant.tenant_id)
+    assert [row.id for row in rows] == [result.artifact_id]
+    assert len(_files(artifact_root)) == 1

@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.models.runtime import Artifact
 from ...metrics import ARTIFACT_BYTES_METRIC, record_counter
+from .commit_verification import verify_artifacts_committed
 from .immutable_store import discard_written, write_immutable
 
 logger = get_logger(__name__)
@@ -265,6 +266,8 @@ class ArtifactResultWriter:
         if run_id is not None and task_id is not None:
             raise ValueError("run_id/task_id are mutually exclusive (XOR)")
         written: list[str] = []
+        reference: dict[str, Any] = {}
+        commit_attempted = False
         try:
             reference = await self._persist_one_with_session(
                 session,
@@ -279,8 +282,20 @@ class ArtifactResultWriter:
                 preview_tail_bytes=preview_tail_bytes,
                 written=written,
             )
+            commit_attempted = True
             await session.commit()
-        except BaseException:
+        except BaseException as exc:
+            if commit_attempted:
+                artifact_ids = [uuid.UUID(str(reference["artifact_id"]))]
+                verified = await verify_artifacts_committed(self._session_factory, artifact_ids)
+                if verified == "committed":
+                    return reference
+                if verified == "uncertain":
+                    logger.warning(
+                        "tool_result_commit_unverified",
+                        extra={"artifact_count": 1, "error_type": type(exc).__name__},
+                    )
+                    raise
             # 行没落成，盘上的文件也不留（提交移到这里之后，这一步由调用方负责）
             self._discard(written)
             raise
@@ -312,6 +327,7 @@ class ArtifactResultWriter:
         """
         written: list[str] = []
         references: dict[str, dict[str, Any]] = {}
+        commit_attempted = False
         try:
             for tool_call_id, tool_name, result_text in results:
                 references[tool_call_id] = await self._persist_one_with_session(
@@ -329,8 +345,26 @@ class ArtifactResultWriter:
                 )
             if before_commit is not None:
                 await before_commit(session, references)
+            commit_attempted = True
             await session.commit()
-        except BaseException:
+        except BaseException as exc:
+            if commit_attempted and references:
+                artifact_ids = [
+                    uuid.UUID(str(reference["artifact_id"]))
+                    for reference in references.values()
+                ]
+                verified = await verify_artifacts_committed(self._session_factory, artifact_ids)
+                if verified == "committed":
+                    return references
+                if verified == "uncertain":
+                    logger.warning(
+                        "tool_result_commit_unverified",
+                        extra={
+                            "artifact_count": len(artifact_ids),
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    raise
             self._discard(written)
             raise
         return references

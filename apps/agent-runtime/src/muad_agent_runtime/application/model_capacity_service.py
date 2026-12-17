@@ -43,6 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactoryProvider
 from ..infrastructure.model_call_evidence import (
+    REASON_REPLAY_PENDING,
     EvidenceFinalization,
     EvidenceRecord,
     EvidenceRejected,
@@ -582,43 +583,59 @@ class ModelControlService:
         started = time.monotonic()
         grant = None
         committed = False
+        record: EvidenceRecord | None = None
         try:
             async with self._gate.hold():
                 async with self._sessions()() as session:
-                    async with session.begin():
-                        request, configured = await resolver(session)
-                        grant = await self._redis_reserve(
-                            tenant_id=tenant_id,
-                            lease_owner=lease_owner,
-                            request=request,
-                            configured=configured,
-                            policy=policy,
-                            actor_user_id=actor_user_id,
-                            wait_since=wait_since,
-                        )
-                        _require_grant_identity(
-                            routing=grant.routing,
-                            request=request,
-                            actor_user_id=actor_user_id,
-                            explicit=explicit,
-                        )
-                        record = _evidence_record(
-                            tenant_id=tenant_id,
-                            request=request,
-                            routing=grant.routing,
-                            lease_owner=lease_owner,
-                            epoch=grant.epoch,
-                            reserved_tokens=grant.reserved_tokens,
-                            issued_ms=grant.issued_ms,
-                            lease_until_ms=grant.lease_until_ms,
-                            deadline_ms=grant.deadline_ms,
-                        )
-                        evidence = ModelCallEvidenceStore(retention=self._retention)
-                        if grant.reused:
-                            # REUSED 没有创建首条 PG 证据的资格：只核对已有 ACTIVE。
-                            await evidence.replay_existing(session, record)
+                    body_done = False
+                    try:
+                        async with session.begin():
+                            request, configured = await resolver(session)
+                            grant = await self._redis_reserve(
+                                tenant_id=tenant_id,
+                                lease_owner=lease_owner,
+                                request=request,
+                                configured=configured,
+                                policy=policy,
+                                actor_user_id=actor_user_id,
+                                wait_since=wait_since,
+                            )
+                            _require_grant_identity(
+                                routing=grant.routing,
+                                request=request,
+                                actor_user_id=actor_user_id,
+                                explicit=explicit,
+                            )
+                            record = _evidence_record(
+                                tenant_id=tenant_id,
+                                request=request,
+                                routing=grant.routing,
+                                lease_owner=lease_owner,
+                                epoch=grant.epoch,
+                                reserved_tokens=grant.reserved_tokens,
+                                issued_ms=grant.issued_ms,
+                                lease_until_ms=grant.lease_until_ms,
+                                deadline_ms=grant.deadline_ms,
+                            )
+                            evidence = ModelCallEvidenceStore(retention=self._retention)
+                            if grant.reused:
+                                # REUSED 没有创建首条 PG 证据的资格：只核对已有 ACTIVE。
+                                await evidence.replay_existing(session, record)
+                            else:
+                                await evidence.insert(session, record)
+                            body_done = True
+                    except BaseException as exc:
+                        if body_done and isinstance(exc, Exception) and record is not None:
+                            status, evidence_error = await self._classify_reserve_commit(record)
+                            if status == "committed":
+                                committed = True
+                            else:
+                                committed = status != "absent"
+                                if status == "conflict" and evidence_error is not None:
+                                    raise evidence_error from exc
+                                raise
                         else:
-                            await evidence.insert(session, record)
+                            raise
                     committed = True
             reservation = CapacityReservation(
                 reservation_id=grant.routing.reservation_id,
@@ -716,6 +733,30 @@ class ModelControlService:
             wait_since_ms=None if wait_since is None else _ms(wait_since),
         )
         return await self._store().reserve(tenant_id, spec)
+
+    async def _classify_reserve_commit(
+        self, record: EvidenceRecord
+    ) -> tuple[Literal["committed", "absent", "unverifiable", "conflict"], EvidenceRejected | None]:
+        """COMMIT 异常后的新短事务核实：只有确认未见证据才允许释放 Redis 预占。"""
+        try:
+            async with self._sessions()() as check_session:
+                await ModelCallEvidenceStore(retention=self._retention).replay_existing(
+                    check_session, record
+                )
+        except EvidenceRejected as exc:
+            if exc.reason == REASON_REPLAY_PENDING:
+                return "absent", None
+            return "conflict", exc
+        except Exception as verify_exc:  # noqa: BLE001 —— 核验本身就是异常路径的最后防线
+            logger.warning(
+                "model_reserve_commit_verify_failed",
+                extra={
+                    "attempt_id": str(record.call_attempt_id),
+                    "error_type": type(verify_exc).__name__,
+                },
+            )
+            return "unverifiable", None
+        return "committed", None
 
     async def _release_grant_quietly(self, tenant_id: str, grant: Any) -> None:
         try:

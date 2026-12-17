@@ -102,3 +102,44 @@ async def test_find_artifact_is_scoped_by_source(tenant: TenantContext, tmp_path
     assert found is not None
     assert found.id == export.id
     assert found.size == 6
+
+
+class _AckLostSaveSession:
+    def __init__(self, inner):
+        self._inner = inner
+
+    async def commit(self):
+        await self._inner.commit()
+        raise RuntimeError("commit acknowledgement lost")
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+async def test_save_commit_ack_lost_after_commit_keeps_file_and_row(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    real_factory = get_session_factory
+
+    def factory():
+        maker = real_factory()
+        return lambda: _AckLostSaveSession(maker())
+
+    writer = OutputArtifactWriter(
+        artifact_root=tmp_path,
+        session_factory=factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    artifact = await writer.save(
+        b"payload", filename="a.zip", media_type="application/zip", kind="OTHER"
+    )
+    assert artifact.id is not None
+    assert any(path.is_file() for path in tmp_path.rglob("*"))
