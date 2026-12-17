@@ -65,7 +65,12 @@ from ..application.task_events import (
     append_events,
 )
 from ..application.task_message_outbox import enqueue_human_question_outbox
-from ..application.terminal_tasks import TerminalChange, lock_task_tree, write_terminal
+from ..application.terminal_tasks import (
+    LeaseFence,
+    TerminalChange,
+    lock_task_tree,
+    write_terminal,
+)
 from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import (
@@ -1295,25 +1300,19 @@ class WorkerLoop:
         require_cancel_requested: bool = False,
         event_type: TaskEventType | None = None,
     ) -> bool:
-        conditions = [
-            TaskExecution.status == str(TaskStatus.RUNNING),
-            TaskExecution.lease_owner == self._instance_id,
-            TaskExecution.lease_epoch == task.lease_epoch,
-            TaskExecution.lease_until > moment,
-        ]
-        if require_not_cancelled:
-            conditions.append(TaskExecution.cancel_requested.is_(False))
-        if require_cancel_requested:
-            conditions.append(TaskExecution.cancel_requested.is_(True))
-        if change.status is TerminalStatus.COMPLETED:
-            # 收尾侧的硬 deadline（RULE-worker-001）：跑过期限的执行不得提交成功结论。
-            conditions.append(TaskExecution.deadline_at > moment)
         written = await write_terminal(
             session,
             task,
             change,
             moment,
-            conditions=conditions,
+            lease_fence=LeaseFence(
+                owner=self._instance_id,
+                epoch=task.lease_epoch,
+                require_not_cancelled=require_not_cancelled,
+                require_cancel_requested=require_cancel_requested,
+                # 收尾侧的硬 deadline（RULE-worker-001）：跑过期限的执行不得提交成功结论。
+                require_deadline=change.status is TerminalStatus.COMPLETED,
+            ),
             event_type=event_type,
             event_payload={"attempt": task.attempt, "error_code": change.error_code},
         )
@@ -1333,18 +1332,32 @@ class WorkerLoop:
         lease_epoch: int,
         require_not_cancelled: bool = False,
     ) -> int:
+        now_expr = func.clock_timestamp()
+        locked = (
+            select(
+                TaskExecution.id,
+                TaskExecution.lease_until,
+                TaskExecution.cancel_requested,
+            )
+            .where(
+                TaskExecution.id == task_id,
+                TaskExecution.status == str(TaskStatus.RUNNING),
+                TaskExecution.lease_owner == self._instance_id,
+                TaskExecution.lease_epoch == lease_epoch,
+                TaskExecution.is_deleted.is_(False),
+            )
+            .with_for_update()
+            .cte("locked")
+            .prefix_with("MATERIALIZED")
+        )
         conditions: list[Any] = [
-            TaskExecution.id == task_id,
-            TaskExecution.status == str(TaskStatus.RUNNING),
-            TaskExecution.lease_owner == self._instance_id,
-            TaskExecution.lease_epoch == lease_epoch,
+            TaskExecution.id == locked.c.id,
             # 租约失效即失约：即使还没被 reclaim，持有者也不能再写状态，
             # 否则一个卡住后恢复的 Worker 会用过期结果覆盖别人的执行。
-            TaskExecution.lease_until > moment,
-            TaskExecution.is_deleted.is_(False),
+            locked.c.lease_until > now_expr,
         ]
         if require_not_cancelled:
-            conditions.append(TaskExecution.cancel_requested.is_(False))
+            conditions.append(locked.c.cancel_requested.is_(False))
         result = await session.execute(update(TaskExecution).where(*conditions).values(**values))
         return int(cast(CursorResult[Any], result).rowcount)
 

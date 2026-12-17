@@ -23,13 +23,14 @@ _SENSITIVE_KEY = (
     r"|dsn|database_url"
 )
 _SENSITIVE_KEY_PATTERN = re.compile(_SENSITIVE_KEY, re.IGNORECASE)
-_KEY_TOKEN_PATTERN = re.compile(
-    rf"(?<![a-z0-9])(?:{_SENSITIVE_KEY})(?![a-z0-9])", re.IGNORECASE
-)
 _DIAGNOSTIC_TOKEN_KEYS = frozenset(
     {"input_tokens", "output_tokens", "max_tokens", "token_coverage"}
 )
-_VALUE_PATTERN = r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;&\'"]+)'
+_VALUE_PATTERN = (
+    r'"(?:\\.|[^"\\])*(?:"|$)|'
+    r"'(?:\\.|[^'\\])*(?:'|$)|"
+    r"""[^\s,;&'"]+"""
+)
 _KEY_VALUE_PATTERN = re.compile(
     rf"(?P<key>{_SENSITIVE_KEY})(?P<sep>\s*[:=]\s*)(?P<value>{_VALUE_PATTERN})",
     re.IGNORECASE,
@@ -46,11 +47,11 @@ _AUTH_HEADER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _COOKIE_HEADER_PATTERN = re.compile(
-    r"(?im)^(?P<prefix>[ \t]*cookie[ \t]*:[ \t]*)(?P<value>[^\r\n]+)"
+    r"(?i)(?<![a-z0-9_-])(?P<prefix>cookie\s*:\s*)(?P<value>[^\r\n]+)"
 )
-_COOKIE_PAIR_PATTERN = re.compile(r"(?P<name>[^=;\s]+)=(?P<value>[^;]*)")
 _SET_COOKIE_PATTERN = re.compile(
-    r"(?im)^(?P<prefix>[ \t]*set-cookie[ \t]*:[ \t]*)(?P<name>[^=;\s]+)=(?P<value>[^;]*)"
+    r"(?i)(?<![a-z0-9_-])(?P<prefix>set-cookie\s*:\s*)"
+    r"(?P<name>[^=;\s]+)=(?P<value>[^;]*)"
 )
 _PEM_PRIVATE_KEY_PATTERN = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
@@ -62,7 +63,7 @@ def is_sensitive_key(key: str) -> bool:
     lowered = key.lower()
     if lowered in _DIAGNOSTIC_TOKEN_KEYS:
         return False
-    return bool(_KEY_TOKEN_PATTERN.search(lowered))
+    return bool(_SENSITIVE_KEY_PATTERN.search(lowered))
 
 
 def _mask_value_literal(value: str) -> str:
@@ -73,10 +74,17 @@ def _mask_value_literal(value: str) -> str:
 
 def _mask_cookie_header(match: re.Match[str]) -> str:
     prefix = match.group("prefix")
-    masked = _COOKIE_PAIR_PATTERN.sub(
-        lambda item: f"{item.group('name')}=***", match.group("value")
-    )
-    return prefix + masked
+    parts: list[str] = []
+    for part in match.group("value").split(";"):
+        if "=" in part:
+            name, _sep, _value = part.partition("=")
+            leading = name[: len(name) - len(name.lstrip())]
+            parts.append(f"{leading}{name.strip()}=***")
+        elif part.strip():
+            parts.append("***")
+        else:
+            parts.append(part)
+    return prefix + ";".join(parts)
 
 
 def redact_text(value: str) -> str:

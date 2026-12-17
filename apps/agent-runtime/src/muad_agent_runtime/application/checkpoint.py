@@ -20,7 +20,7 @@ from ..infrastructure.models.runtime import RunInterrupt, RunRecord
 from .async_tools.continuation_service import (
     ExecutionIdentity,
     _write_checkpoint,
-    mark_active_execution_yield,
+    active_yield_scope,
 )
 from .channel_notifications import KIND_RUN_WAITING_INPUT, write_run_notification
 from .execution_status import project_execution_status
@@ -45,67 +45,74 @@ async def suspend_memory_confirmation(
     progress: RunnerCheckpoint,
 ) -> None:
     """Conversation/Run locks fence a single atomic complete-round waiting transition."""
-    async with factory.begin() as session:
-        run, saved, now, cancelled = await locked_confirmation_execution(session, identity)
-        if cancelled:
-            return
-        await ensure_no_memory_confirmation(session, identity)
-        proposal = await _validate_memory_proposal(session, run, request, now)
-        saved = await _write_checkpoint(session, run, saved, progress, now)
-        session.add(
-            RunInterrupt(
-                id=request.interrupt_id,
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                conversation_id=run.conversation_id,
-                interrupt_type="MEMORY_CONFIRMATION",
-                prompt_text=request.prompt,
-                options_json=[],
-                status=INTERRUPT_WAITING,
-                proposal_json=proposal.model_dump(mode="json"),
-                expires_at=proposal.expires_at,
+    with active_yield_scope() as yield_scope:
+        async with factory.begin() as session:
+            run, saved, now, cancelled = await locked_confirmation_execution(
+                session, identity
             )
-        )
-        run.status, run.lease_owner, run.lease_until, run.update_time = STATUS_WAITING_INPUT, None, None, now
-        # 题干先于 `run.stage` 写入（与 ask_user 同序）：订阅方看到等待阶段时，正文已经在
-        # 会话里，可以立即退订；反过来会让网关多等一条永不发生的“非 stage”事件。
-        prompt_event_id = uuid.uuid4()
-        saved.context_upto_seq = await EventWriter(session).append(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            submission_id=proposal.submission_id,
-            event_type="ASSISTANT_MESSAGE",
-            stream_type="message.completed",
-            payload={"text": request.text_prompt or request.prompt},
-            event_id=prompt_event_id,
-        )
-        await EventWriter(session).append_run_stage(
-            tenant_id=run.tenant_id, conversation_id=run.conversation_id,
-            run_id=run.id, status=project_execution_status(run),
-        )
-        # 内部证据行：校验 propose 时展示过的事实；stream_type 为空，不投影公开事件。
-        await EventWriter(session).append(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            submission_id=proposal.submission_id,
-            event_type="MEMORY_CONFIRMATION_REQUIRED",
-            stream_type=None,
-            payload={
-                "proposal_id": str(request.interrupt_id),
-                "prompt": request.prompt,
-                "expires_at": proposal.expires_at.isoformat(),
-                "proposal_hash": memory_hash(proposal.model_dump(mode="json")),
-            },
-        )
-        await _notify_waiting_confirmation(
-            session,
-            run=run,
-            interrupt_id=request.interrupt_id,
-            event_id=prompt_event_id,
-        )
-    mark_active_execution_yield()
+            if cancelled:
+                return
+            await ensure_no_memory_confirmation(session, identity)
+            proposal = await _validate_memory_proposal(session, run, request, now)
+            saved = await _write_checkpoint(session, run, saved, progress, now)
+            session.add(
+                RunInterrupt(
+                    id=request.interrupt_id,
+                    tenant_id=run.tenant_id,
+                    run_id=run.id,
+                    conversation_id=run.conversation_id,
+                    interrupt_type="MEMORY_CONFIRMATION",
+                    prompt_text=request.prompt,
+                    options_json=[],
+                    status=INTERRUPT_WAITING,
+                    proposal_json=proposal.model_dump(mode="json"),
+                    expires_at=proposal.expires_at,
+                )
+            )
+            yield_scope.begin()
+            run.status, run.lease_owner, run.lease_until, run.update_time = (
+                STATUS_WAITING_INPUT,
+                None,
+                None,
+                now,
+            )
+            prompt_event_id = uuid.uuid4()
+            saved.context_upto_seq = await EventWriter(session).append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                submission_id=proposal.submission_id,
+                event_type="ASSISTANT_MESSAGE",
+                stream_type="message.completed",
+                payload={"text": request.text_prompt or request.prompt},
+                event_id=prompt_event_id,
+            )
+            await EventWriter(session).append_run_stage(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                status=project_execution_status(run),
+            )
+            await EventWriter(session).append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                submission_id=proposal.submission_id,
+                event_type="MEMORY_CONFIRMATION_REQUIRED",
+                stream_type=None,
+                payload={
+                    "proposal_id": str(request.interrupt_id),
+                    "prompt": request.prompt,
+                    "expires_at": proposal.expires_at.isoformat(),
+                    "proposal_hash": memory_hash(proposal.model_dump(mode="json")),
+                },
+            )
+            await _notify_waiting_confirmation(
+                session,
+                run=run,
+                interrupt_id=request.interrupt_id,
+                event_id=prompt_event_id,
+            )
 
 
 async def _notify_waiting_confirmation(

@@ -6,7 +6,7 @@
 
 [PRD](background-task-reliability.prd.md)
 
-本需求汇总 2026-12-17 线上后台任务失败分析与沙箱事故的全部问题：P-01~P-10 对应 FEAT-01~FEAT-07，详见 PRD §2.1。第一轮代码 Review 修复项（BTR-C01~C10）已收口，性能复测原始结果见 [background-task-reliability.perf.md](background-task-reliability.perf.md)。
+本需求汇总 2026-12-17 线上后台任务失败分析与沙箱事故的全部问题：P-01~P-10 对应 FEAT-01~FEAT-07，详见 PRD §2.1。第一轮代码 Review 修复项（BTR-C01~C10）与第二轮 Review（BTR-C11~C16）已收口，第二轮性能复测原始结果见 [background-task-reliability.perf.md](background-task-reliability.perf.md)。
 
 ## TASK-001: 修复 bwrap 沙箱僵尸进程泄漏与终止回收
 
@@ -148,6 +148,8 @@
 
 - [2026-12-18] Review 修复 BTR-C02：共享 `muad_logging.redaction` 覆盖带引号 JSON 凭据、多段 Cookie、Set-Cookie、PEM 私钥并先脱敏再裁剪；Console `mask_credentials` 复用共享脱敏与键名判定；补真实 Worker→PostgreSQL→Console JSON/Markdown/CSV 导出脱敏集成测试及共享/Console 单测。
 
+- [2026-12-18] 第二轮 Review 修复 BTR-C12/C15：共享脱敏恢复结构化敏感字段完整识别（诊断 token 字段明确豁免）、支持普通日志前缀的多段 Cookie/Set-Cookie、截断 JSON 保守脱敏；Cookie 处理改为分号分段线性算法避免 O(N²)；Console `data_policy` 元数据保留、凭据字段继续复用共享判定；补前缀 Cookie、截断 JSON、线性耗时与真实 Worker→PG→Console 导出 canary 反查测试。
+
 ### Verification
 
 - 尚未执行
@@ -227,6 +229,8 @@
 - [2026-12-18] Review 修复 BTR-C01（Worker）：`_renew_lease` 改为 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只对锁定字段做 PG 实际时间判断；单条 SQL/单往返；补默认与禁用 nestloop/mergejoin 执行计划下的租约/期限锁等待回归。
 
 - [2026-12-18] Review 修复 BTR-C01（Worker）：`_renew_lease` 改为 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只对锁定字段做 PG 实际时间判断；单条 SQL/单往返；补默认与禁用 nestloop/mergejoin 执行计划下的租约/期限锁等待回归。
+
+- [2026-12-18] 第二轮 Review 修复 BTR-C11：Worker 终态写入（COMPLETED/FAILED/CANCELLED）与 `_cas`（重试入队/等待）统一使用 `MATERIALIZED` 锁定 CTE，外层只按锁定行字段与 PG `clock_timestamp()` 判断 lease/deadline；无额外数据库往返；补真实 PG 行锁等待跨租约/期限及 `_cas` 锁等待过期回归测试。
 
 ### Verification
 
@@ -519,6 +523,8 @@
 - [2026-12-18] Review 修复 BTR-C03/C04/C05/C07：终态事务提交与提交后通知/唤醒拆分（提交后 bounded，失败告警+指标，不改已提交终态/不重试）；终态恢复预算为取消清理预留时间并覆盖慢取消/慢回滚；瞬时错误按连接失效证据分类（connection_invalidated/明确异常/SQLSTATE 证据），恢复重试加轻量抖动；主动挂起保护改为事务提交成功后设置，回滚撤销；补对应回归。
 
 - [2026-12-18] Review 修复 BTR-C03/C04/C05/C07：终态事务提交与提交后通知/唤醒拆分（提交后 bounded，失败告警+指标，不改已提交终态/不重试）；终态恢复预算为取消清理预留时间并覆盖慢取消/慢回滚；瞬时错误按连接失效证据分类（connection_invalidated/明确异常/SQLSTATE 证据），恢复重试加轻量抖动；主动挂起保护改为事务提交成功后设置，回滚撤销；补对应回归。
+
+- [2026-12-18] 第二轮 Review 修复 BTR-C13/C14：主动挂起改为共享 `active_yield_scope`，在事务内标记 pending，提交成功后确认、回滚/异常撤销；心跳在 pending 期间等待裁决，提交/回滚后继续；心跳恢复以独立任务 + `asyncio.wait` 在预算截止时立即停止业务并取消执行，再等待 DB 取消清理（清理耗时单独记录），终态恢复预留预算调整并明确业务停止硬预算与清理实际边界；补提交/回滚窗口与慢清理硬停止回归。
 
 ### Verification
 

@@ -70,11 +70,11 @@ design_template: full
 |---|---|
 | RULE-01 | 沙箱正常/超时/取消退出后 Pod PID 1 下不新增 zombie；`start_failed` 识别与安全隔离不变 |
 | RULE-02 | 终态写入继续以 PG 为唯一权威，owner/epoch/有效 lease 栅栏与 `status=RUNNING` CAS 不可绕过 |
-| RULE-03 | DB 瞬时故障执行方案 C 有限快速恢复（终态最多一次快速重试、心跳短暂快速恢复，固定短预算覆盖首次尝试+唯一重试+连接池/DB/锁等待+必要取消清理）；恢复失败释放本地资源交 Reaper；PG 准入额度由终态/Reaper 恰一次释放，不承诺同步释放；正常路径 SQL/Redis 调用次数与延迟不劣于基线 |
+| RULE-03 | DB 瞬时故障执行方案 C 有限快速恢复（终态最多一次快速重试、心跳短暂快速恢复；业务尝试硬预算覆盖首次尝试+唯一重试+连接池/DB/锁等待，并为取消清理预留预算；底层驱动清理耗时与业务停止/资源释放分别计量，清理超过预留时显式告警且不提前释放仍在执行的槽）；恢复失败释放本地资源交 Reaper；PG 准入额度由终态/Reaper 恰一次释放，不承诺同步释放；正常路径 SQL/Redis 调用次数与延迟不劣于基线 |
 | RULE-04 | 失败证据脱敏、有界、可导出；不得写入凭据或原始平台敏感报文；证据构造失败降级不失败终态 |
 | RULE-05 | 线上镜像包含 `7db95b2b` 与 TASK-001/002/003/006/007；维护窗口 0067→0070 + delivery_cutover + 滚动重启后节点 zombie 为 0 |
 | RULE-06 | Skill 非零退出必须输出单行 JSON 失败信封；平台不得放宽 `SKILL_OUTPUT_CONTRACT_VIOLATION` |
-| RULE-07 | 每个 execution epoch 最多一个终态意图（正常挂起/主动交还/失权允许零个）；失权/心跳恢复耗尽停止执行且不得重新结算；正常完成或正常挂起（WAITING）先提交并清除 lease 后并发心跳返回未续租必须按主动交还/已完成处理（不取消、不重分类、不额外结算，不新增 PG 查询）；`renew_execution` 锁后 PG 时间过期不得续租 |
+| RULE-07 | 每个 execution epoch 最多一个终态意图（正常挂起/主动交还/失权允许零个）；失权/心跳恢复耗尽立即停止业务且不得重新结算；正常完成或正常挂起（WAITING）先提交并清除 lease 后并发心跳返回未续租必须按主动交还/已完成处理（提交事务窗口通过生命周期 pending 暂缓失权裁决，提交成功确认、回滚恢复失权判断；不取消、不重分类、不额外结算，不新增 PG 查询）；`renew_execution`/Worker 续租与 Worker 终态/CAS 锁后 PG 时间过期不得写入 |
 
 #### 2.5.2 功能验收场景
 
@@ -95,7 +95,7 @@ design_template: full
 | 指标ID | 要求 | 验证 |
 |---|---|---|
 | NFR-REL-01 | 僵尸归零且节点线程基线稳定；DB 短暂故障按有限快速恢复处理，不等待数据库恢复至租约过期 | 真实 bwrap 回归 + PG 故障注入 |
-| NFR-REL-02 | 终态写入最多一次快速重试且幂等，admission/事件/消息不重复；固定总预算（首次尝试+唯一重试+连接池/DB/锁等待+必要取消清理）并记录实测上界；本地槽及时释放，新用户执行延迟受保护；正常挂起/已提交与心跳未续租竞态不重分类不额外结算 | 提交成功响应丢失重放/槽释放/新用户延迟/预算实测/WAITING 与提交竞态测试 |
+| NFR-REL-02 | 终态写入最多一次快速重试且幂等，admission/事件/消息不重复；业务尝试硬预算（首次尝试+唯一重试+连接池/DB/锁等待+取消清理预留）明确，底层清理实际耗时/槽释放单独计量并记录，不承诺驱动清理有绝对上界；本地槽及时释放，新用户执行延迟受保护；正常挂起/已提交与心跳未续租竞态不重分类不额外结算 | 提交成功响应丢失重放/槽释放/新用户延迟/预算实测/WAITING 与提交竞态测试 |
 | NFR-SEC-01 | 失败证据仍遵循脱敏与长度上限 | 脱敏单测/导出断言 |
 | NFR-OBS-01 | 失败任务导出含错误码、失败层、截断标记、exit code、stderr 预览 | Worker/Console 失败证据测试 |
 | NFR-PERF-01 | 正常路径零新增 PG/Redis IO：正常完成/WAITING 挂起/心跳续租的 SQL/Redis 调用次数与实测延迟不劣于基线 | 调用计数与延迟基线对比门禁 |
@@ -265,6 +265,7 @@ graph TB
 #### 3.5.3 Worker 失败证据数据与 Console 导出（TASK-002）
 
 - 证据链路：**提取 → 有界裁剪与脱敏 → 证据构造失败降级（warning/metric，不让终态事务失败）→ 既有 TaskEvent 与 Task 终态同事务写入 → Console 读取并展示**。
+- 共享脱敏 `muad_logging.redaction` 对结构化字段恢复完整敏感词搜索（仅诊断 token 计数字段显式豁免）、支持普通日志前缀的多段 Cookie/Set-Cookie 与截断 JSON；Cookie 值按分号分段线性处理，避免同步脱敏阻塞事件循环；Console 导出复用共享判定并保留 `data_policy` 元数据。
 - Worker 在 `TaskOutcome` → Task 终态事件中保留：`error_code`、`error_message`、`failure_layer`、`exit_code`、`output_truncated`、`evidence_preview`（脱敏有界）；崩溃回收 `_reclaim_task` 写终态事件补 `error_code` 与必要摘要。
 - 证据字段写入与终态 `TaskEvent` 同事务（原子），正常路径不新增额外 SQL/事务；证据提取/脱敏/构造失败只降级空证据并显式告警/指标，不使终态事务失败；若终态/TaskEvent 数据库事务本身失败按既有事务回滚语义处理，不重放另一种终态。
 - Console `execution_diagnosis`、`execution_export_view`（`failure_evidence`）、`execution_export_render` 必须读取 TaskEvent/Worker 失败证据并输出（不能只依赖 Runtime `finalization.business_failure_evidence`）；现有 `7db95b2b` 的 blocked/`BUSINESS_ATTENTION` 展示由 TASK-003 复查。
@@ -282,13 +283,13 @@ graph TB
 1. **沙箱 runner**：`build_bwrap_argv` 输出 `--as-pid-1`；`_terminate` 在 Linux bwrap 模式通过 `/proc/<monitor_pid>/task/<monitor_pid>/children` 定位内层进程（仅异常终止路径读取，正常路径零额外 IO），向该进程组发终止信号并等待外层 monitor 回收；取不到时回退现有进程组终止；`DevUnsafeRunner` 不变。回归覆盖准备阶段取消、`/proc` 子进程读取失败、输出超限、后代 setsid、业务进程 PID 1 终止行为，不新增进程管理机制。
 2. **Runtime DB 故障快速恢复 helper 与执行监督**（TASK-006/007）：
    - `is_transient_db_error(exc)`：只匹配数据库连接/恢复类错误（asyncpg `CannotConnectNowError`/`ConnectionDoesNotExistError`、SQLAlchemy `DisconnectionError`/连接失效 `InterfaceError`/`OperationalError`），排除 `IntegrityError`、`AppError`、`ExecutionLeaseLost`、取消、业务异常；
-   - `run_terminal_once_with_fast_retry(operation, ...)`：成功/失败终态写入在剩余预算允许时最多一次快速重试；固定短总预算覆盖首次尝试、唯一重试、连接池等待、数据库执行、锁等待与取消清理（为取消后的 Session 回滚/连接释放预留时间），独立于心跳续租/租约，不以 lease 续租窗口延长；每次重试使用新 Session；资源饱和/预算不足/失败立即返回，由 `_stream_run`/supervisor 取消并回收执行/心跳、释放本地槽交 Reaper；终态事务提交与提交后通知/追尾唤醒分离，提交后提示 bounded 超时且失败只告警/指标，不改写已提交终态也不重新进入终态重试；
-   - 心跳 `_renew_lease_loop` 必须在领取后立即启动并覆盖完整准备（含 `continuation_execution` snapshot/凭据/输入准备）与执行/终态阶段；仅瞬时连接/恢复错误允许短暂快速恢复（有界次数/间隔/总时间，不产生重试风暴）；持续不可用快速停止；
+   - `run_terminal_once_with_fast_retry(operation, ...)`：成功/失败终态写入在剩余预算允许时最多一次快速重试；固定短总预算中为取消后的 Session 回滚/连接释放预留清理时间（至多一半总预算），独立于心跳续租/租约，不以 lease 续租窗口延长；每次重试使用新 Session；资源饱和/预算不足/失败立即返回，由 `_stream_run`/supervisor 取消并回收执行/心跳、释放本地槽交 Reaper；终态事务提交与提交后通知/追尾唤醒分离，提交后提示 bounded 超时且失败只告警/指标，不改写已提交终态也不重新进入终态重试；清理超过预留只告警记录，不提前释放仍在执行的槽；
+   - 心跳 `_renew_lease_loop` 必须在领取后立即启动并覆盖完整准备（含 `continuation_execution` snapshot/凭据/输入准备）与执行/终态阶段；仅瞬时连接/恢复错误允许短暂快速恢复（有界次数/间隔/总时间，不产生重试风暴）；恢复以独立等待任务计量，预算截止时立即标记停止并取消业务执行，不等待 DB 操作取消清理；清理耗时单独记录后再回收心跳任务；持续不可用快速停止；
    - 执行监督复用现有协程/取消/`ExecutionSupervisor`：正常完成/业务失败进入最多一个终态意图；正常挂起（`WAITING_TOOL`/`WAITING_INPUT`）主动交还执行权、结束心跳与本地执行段，不写终态、不释放 PG 准入；确定失权与心跳恢复预算耗尽必须停止新增外部操作、取消并回收当前执行、**不得调用 `_finalize_failed` 或进入终态结算**；用户取消/关闭沿用既有语义；确认本地执行结束后才释放本地槽；不新增独立后台任务；
    - 每个 execution epoch 最多一个终态结算意图（正常挂起/主动交还/失权允许零个），首次尝试与唯一快速重试共享总预算（覆盖首次尝试 + 唯一重试 + 连接池等待 + DB 执行 + 锁等待 + 必要取消清理）；`continuation_execution` 的通用异常捕获不得把已尝试终态提交的异常重新分类成另一种终态或再次触发结算；
-   - **BTR-19 心跳未续租竞态**：终态提交或正常挂起（WAITING）先提交并清除 lease 后，并发心跳可能观察到未续租（False/无匹配行）；主动挂起保护只在对应事务提交成功后设置，回滚不得留下保护状态。此情况下必须按主动交还/已完成处理：不得取消正在完成的协程、不得把已完成重新分类为失败、不得再次结算；不新增 PG 查询或状态机区分“主动交还”与“失权”（由完成/挂起协程上下文已知其主动清除 lease）；仅在仍执行中收到未续租才按失权/心跳耗尽处理；
+   - **BTR-19 心跳未续租竞态**：终态提交或正常挂起（WAITING）先提交并清除 lease 后，并发心跳可能观察到未续租（False/无匹配行）；主动挂起与事务结果通过同一生命周期协调：三个挂起入口共享 `active_yield_scope`，在提交期间保持 pending 暂缓失权裁决，提交成功后确认主动交还，回滚/异常撤销并恢复正常失权判断。此情况下必须按主动交还/已完成处理：不得取消正在完成的协程、不得把已完成重新分类为失败、不得再次结算；不新增 PG 查询或状态机区分“主动交还”与“失权”（由完成/挂起协程上下文已知其主动清除 lease）；仅在仍执行中收到未续租才按失权/心跳耗尽处理；
    - **本地槽 vs PG 准入**：本地槽/连接/上下文快速释放；PG 用户/租户准入额度只在终态事务或 Reaper 恰一次释放；不承诺同步释放 PG 准入额度，不新增补偿队列/异步结算/Redis 准入计数；
-   - 终态 helper 内层单次尝试由 TASK-007 的 fencing SQL 实现，外层由 TASK-006 最多一次快速重试包裹；`renew_execution`/Worker `_renew_lease` 使用 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只基于锁定字段以 PG 实际时间判定，避免执行计划影响锁后时间正确性；瞬时 DB 错误仅按明确连接失效证据（连接失效标志、连接/恢复类异常、SQLSTATE 08/57P01-03 等）分类，恢复重试带轻量抖动。
+   - 终态 helper 内层单次尝试由 TASK-007 的 fencing SQL 实现，外层由 TASK-006 最多一次快速重试包裹；`renew_execution`/Worker `_renew_lease`、Worker 终态写入与 `_cas`（重试入队/等待）统一使用 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只基于锁定字段以 PG 实际时间（`clock_timestamp()`）判定，避免执行计划影响锁后时间正确性且不增加数据库往返；瞬时 DB 错误仅按明确连接失效证据（连接失效标志、连接/恢复类异常、SQLSTATE 08/57P01-03 等）分类，恢复重试带轻量抖动。
 3. **Worker Task 事件与 Console 导出**：FAILED/DEADLINE 等事件 payload 增加既有字段 `error_code`/失败证据字段；证据构造失败只降级并告警/指标；Console `execution_diagnosis`/`execution_export_view`/`execution_export_render` 读取 TaskEvent 证据并展示，正常路径零新增 SQL/事务；崩溃回收 `TASK_RESULT_UNVERIFIED` 测试严格按非 BATCH/未取消/未过 deadline/attempt<max_attempts/冻结 NON_RETRYABLE/lease 过期/结果不确定构造，不改 reclaim 安全策略。
 4. **指标/日志与性能门禁**：新增/复用 `run_lease_renew_failures_total`（记录续租失败）、终态重试日志（含 run_id、attempt、error_type，限频/可观测但不含凭据）、`worker_task_failure_evidence` 相关日志；不新增高基数 label。正常路径（正常完成/WAITING 挂起/心跳续租）以 SQL/Redis 调用计数与实测延迟对比改动前基线，并记录恢复固定总预算实测上界（首次尝试+唯一重试+连接池/DB/锁等待+必要取消清理）。
 5. **部署/交付接口（运营命令）**：`scripts/delivery_cutover.py --dsn <DSN> --tenant <TENANT> [--apply]`；`--tenant` 重复提供完整生产租户清单，预检与 `--apply` 同范围；只读退出 0 仍须检查 JSON `ambiguous` 字段，`ambiguous` 非空禁止 `--apply`；apply 后以同范围再次只读复核；归档报告不含 DSN/凭据。冒烟必须保持真实定时调度与外部投递暂停/隔离（只使用隔离测试租户/目标）；无法独立隔离时以“启动真实投递服务之前”为回滚判定点。

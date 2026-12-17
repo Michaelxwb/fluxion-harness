@@ -848,10 +848,17 @@ async def test_worker_evidence_redacts_secrets_through_pg_and_console_export(
         execution_snapshot_json=retry_safe_snapshot(),
     )
     worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
-    secrets = ("DUMMY_JSON", "SAFE_FIRST", "COOKIE_SECOND", "PEM_PRIVATE_BODY")
+    secrets = (
+        "DUMMY_JSON",
+        "SAFE_FIRST",
+        "COOKIE_SECOND",
+        "TRUNCATED_CANARY",
+        "PEM_PRIVATE_BODY",
+    )
     stderr = (
         'KeyError: "access_token":"DUMMY_JSON"\n'
-        "Cookie: first=SAFE_FIRST; second=COOKIE_SECOND\n"
+        "request Cookie: first=SAFE_FIRST; second=COOKIE_SECOND\n"
+        '{"api_key":"TRUNCATED_CANARY\n'
         "-----BEGIN PRIVATE KEY-----\nPEM_PRIVATE_BODY\n-----END PRIVATE KEY-----\n"
     )
     outcome = interpret_execution(
@@ -913,3 +920,107 @@ async def test_worker_evidence_redacts_secrets_through_pg_and_console_export(
     )
     for secret in secrets:
         assert secret not in exported, f"敏感字段进入 Console 导出: {secret}"
+
+
+async def test_worker_terminal_lock_wait_does_not_commit_after_lease_or_deadline_expiry(
+    tenant: TenantContext,
+) -> None:
+    for rejected_by in ("lease", "deadline"):
+        pg = await _now_pg(tenant)
+        lease_until = pg + timedelta(seconds=30 if rejected_by == "deadline" else 1)
+        deadline_at = pg + timedelta(seconds=1 if rejected_by == "deadline" else 30)
+        task = await persist_task(
+            tenant,
+            status="RUNNING",
+            attempt=1,
+            lease_owner="worker-a",
+            lease_epoch=1,
+            lease_until=lease_until,
+            deadline_at=deadline_at,
+        )
+        worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+        expiry = deadline_at if rejected_by == "deadline" else lease_until
+        async with tenant.session_factory() as holder:
+            transaction = await holder.begin()
+            holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+            await holder.execute(
+                sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+                {"id": task.id},
+            )
+            completion = asyncio.create_task(
+                worker._handle_success(task, {"ok": True}, now=None)
+            )
+            try:
+                await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+                assert not completion.done()
+                while await _now_pg(tenant) <= expiry:
+                    await asyncio.sleep(0.05)
+                await transaction.rollback()
+                await completion
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+                if not completion.done():
+                    completion.cancel()
+
+        stored = await fetch_task(tenant, task.id)
+        assert stored.status == "RUNNING", "锁等待跨过期/期限后不得写 COMPLETED"
+        assert stored.lease_owner == "worker-a"
+        events = await fetch_events(tenant, task.id)
+        terminal = [
+            event.event_type
+            for event in events
+            if event.event_type in {"COMPLETED", "FAILED", "CANCELLED"}
+        ]
+        assert terminal == []
+
+
+async def test_worker_cas_lock_wait_does_not_update_after_lease_expiry(
+    tenant: TenantContext,
+) -> None:
+    pg = await _now_pg(tenant)
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=1,
+        lease_until=pg + timedelta(seconds=1),
+        deadline_at=pg + timedelta(seconds=30),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    async with tenant.session_factory() as holder:
+        transaction = await holder.begin()
+        holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+        await holder.execute(
+            sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+            {"id": task.id},
+        )
+
+        async def update_after_lock() -> int:
+            async with tenant.session_factory() as session, session.begin():
+                return await worker._cas(
+                    session,
+                    task.id,
+                    {"status": "QUEUED", "lease_owner": None, "lease_until": None},
+                    moment=await _now_pg(tenant),
+                    lease_epoch=1,
+                    require_not_cancelled=True,
+                )
+
+        cas_task = asyncio.create_task(update_after_lock())
+        try:
+            await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+            assert not cas_task.done()
+            while await _now_pg(tenant) <= pg + timedelta(seconds=1):
+                await asyncio.sleep(0.05)
+            await transaction.rollback()
+            assert await cas_task == 0
+        finally:
+            if transaction.is_active:
+                await transaction.rollback()
+            if not cas_task.done():
+                cas_task.cancel()
+
+    stored = await fetch_task(tenant, task.id)
+    assert stored.status == "RUNNING" and stored.lease_owner == "worker-a"

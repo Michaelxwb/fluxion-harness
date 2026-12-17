@@ -10,8 +10,8 @@ apps/console-platform/backend/src/muad_console_platform/infrastructure/models/mc
 apps/agent-runtime/src/muad_agent_runtime/api/admin_runs.py,23,MAX_PAGE_SIZE,100,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/api/admin_runs.py,24,DEFAULT_PAGE_SIZE,20,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/admin_run_service.py,21,_SNAPSHOT_FIELDS,"('snapshot_id', 'schema_version', 'agent_revision', 'model_revision', 'prompt_template_version', 'content_hash')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,42,CONSUMABLE_TYPES,"('TOOL_TASK_ACCEPTED', 'BACKGROUND_RESULT', 'TOOL_SUBMISSION_FAILED')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,43,JSON_OBJECT,"TypeAdapter(dict[str, JsonValue])",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,45,CONSUMABLE_TYPES,"('TOOL_TASK_ACCEPTED', 'BACKGROUND_RESULT', 'TOOL_SUBMISSION_FAILED')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,46,JSON_OBJECT,"TypeAdapter(dict[str, JsonValue])",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/async_tools/control_dispatcher.py,35,METRIC,'tool_control_dispatch_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/async_tools/control_dispatcher.py,36,JSON_OBJECT,"TypeAdapter(dict[str, JsonValue])",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/async_tools/operations.py,59,SUBMISSION_UNCONFIRMED,'SUBMISSION_UNCONFIRMED',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1221,12 +1221,12 @@ apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,47,TIMED_OUT,st
 apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,48,WAITING_HUMAN,str(TaskStatus.WAITING_HUMAN),python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
 apps/agent-worker/src/muad_agent_worker/worker/reminder.py,16,REMINDER_TEXT_KEY,'text',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/reminder.py,17,REMINDER_RESULT_TEXT_KEY,'text',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/worker/service.py,106,RETRY_BACKOFF_BASE_SEC,5,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/worker/service.py,108,TASK_ATTEMPTS_EXHAUSTED,'TASK_ATTEMPTS_EXHAUSTED',python-constant,code,状态或错误码，不是时间参数
-apps/agent-worker/src/muad_agent_worker/worker/service.py,110,HEARTBEAT_LOST_CODE,'WORKER_HEARTBEAT_LOST',python-constant,code,状态或错误码，不是时间参数
-apps/agent-worker/src/muad_agent_worker/worker/service.py,112,HEARTBEAT_RENEW_ATTEMPTS,3,python-constant,code,执行 / 投递实现常量；design §2.3.2 未纳入平台设置，运行期不可改
-apps/agent-worker/src/muad_agent_worker/worker/service.py,113,HEARTBEAT_RENEW_RETRY_SEC,1.0,python-constant,code,执行 / 投递实现常量；design §2.3.2 未纳入平台设置，运行期不可改
-apps/agent-worker/src/muad_agent_worker/worker/service.py,115,HUMAN_INTERACTION_TYPE,'INPUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/worker/service.py,111,RETRY_BACKOFF_BASE_SEC,5,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/worker/service.py,113,TASK_ATTEMPTS_EXHAUSTED,'TASK_ATTEMPTS_EXHAUSTED',python-constant,code,状态或错误码，不是时间参数
+apps/agent-worker/src/muad_agent_worker/worker/service.py,115,HEARTBEAT_LOST_CODE,'WORKER_HEARTBEAT_LOST',python-constant,code,状态或错误码，不是时间参数
+apps/agent-worker/src/muad_agent_worker/worker/service.py,117,HEARTBEAT_RENEW_ATTEMPTS,3,python-constant,code,执行 / 投递实现常量；design §2.3.2 未纳入平台设置，运行期不可改
+apps/agent-worker/src/muad_agent_worker/worker/service.py,118,HEARTBEAT_RENEW_RETRY_SEC,1.0,python-constant,code,执行 / 投递实现常量；design §2.3.2 未纳入平台设置，运行期不可改
+apps/agent-worker/src/muad_agent_worker/worker/service.py,120,HUMAN_INTERACTION_TYPE,'INPUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/workspace_maintenance.py,38,WORKSPACE_ACTIVE,'ACTIVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/workspace_maintenance.py,39,WORKSPACE_DELETING,'DELETING',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/workspace_maintenance.py,40,WORKSPACE_DELETED,'DELETED',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1327,8 +1327,8 @@ apps/console-platform/backend/src/muad_console_platform/application/execution_di
 apps/console-platform/backend/src/muad_console_platform/application/execution_diagnosis.py,33,RUNTERMINAL_STATUSES,"frozenset({'FAILED', 'CANCELLED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/execution_diagnosis.py,35,_SERVICE_BY_PREFIX,"((('SKILL_', 'SANDBOX_', 'WORKSPACE_', 'BATCH_', 'TASK_'), 'muad-agent-worker'), (('CHANNEL_', 'DELIVERY_', 'ATTACHMENT_', 'BOT_', 'BIND_'), 'muad-im-gateway'), (('MODEL_', 'MCP_', 'MEMORY_', 'LEARNING_', 'RUN_', 'CONVERSATION_', 'CURSOR_'), 'muad-agent-runtime'))",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py,20,ZIP_FILES,"('report.json', 'report.md', 'events.csv', 'failures.csv', 'calls.csv', 'tasks.csv', 'README.md')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py,106,_NOT_A_FAILURE,"frozenset({'UNKNOWN', 'NOT_APPLICABLE'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py,107,_TRANSPORT_FAILURES,"frozenset({'ERROR', 'FAILED', 'DENY', 'DENIED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py,108,_NOT_A_FAILURE,"frozenset({'UNKNOWN', 'NOT_APPLICABLE'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py,109,_TRANSPORT_FAILURES,"frozenset({'ERROR', 'FAILED', 'DENY', 'DENIED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/execution_export_service.py,26,SUPPORTED_FORMATS,"frozenset({'ZIP', 'JSON'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py,23,SCHEMA_VERSION,1,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py,24,SUPPLEMENTAL_SECTIONS,"('runtime.run_continuation', 'runtime.tool_result_inbox', 'runtime.run_submission', 'runtime.run_interrupt', 'runtime.tool_control_outbox', 'runtime.artifact')",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -3091,8 +3091,8 @@ packages/logging-kit/src/muad_logging/formatter.py,13,_QUOTE_FIELD,"re.compile('
 packages/logging-kit/src/muad_logging/redaction.py,9,REDACTED,'***',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/logging-kit/src/muad_logging/redaction.py,18,_SENSITIVE_KEY,'authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|password|passwd|credential|private[_-]?key|token|muad[_-]?chat[_-]?session|muad[_-]?chat[_-]?csrf|session[_-]?token|client[_-]?secret|bot[_-]?secret|mcp[_-]?secret|dsn|database_url',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/logging-kit/src/muad_logging/redaction.py,25,_SENSITIVE_KEY_PATTERN,"re.compile(_SENSITIVE_KEY, re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,33,_KEY_VALUE_PATTERN,"re.compile(f'(?P<key>{_SENSITIVE_KEY})(?P<sep>\\s*[:=]\\s*)(?P<value>{_VALUE_PATTERN})', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,42,_AUTH_SCHEME_PATTERN,"re.compile('\\b(?P<scheme>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,34,_KEY_VALUE_PATTERN,"re.compile(f'(?P<key>{_SENSITIVE_KEY})(?P<sep>\\s*[:=]\\s*)(?P<value>{_VALUE_PATTERN})', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,43,_AUTH_SCHEME_PATTERN,"re.compile('\\b(?P<scheme>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/message-delivery/src/muad_message_delivery/identity.py,12,HUMAN_KEY_PREFIX,'human:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/message-delivery/src/muad_message_delivery/receipts.py,24,_PART_STATUSES,frozenset(get_args(DeliveryPartStatus)),python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/message-delivery/src/muad_message_delivery/receipts.py,25,_FAILURE_OUTCOMES,"frozenset({'NOT_SENT', 'CANCELLED', 'FAILED', 'UNKNOWN'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -3207,22 +3207,20 @@ apps/agent-worker/src/muad_agent_worker/metrics.py,59,TASK_FAILURE_EVIDENCE_DEGR
 apps/agent-runtime/src/muad_agent_runtime/metrics.py,185,RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL,'run_post_commit_notice_failures_total',python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,318,_DB_RECOVERY_TOTAL_BUDGET_SEC,2.0,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,319,_DB_RECOVERY_RETRY_DELAY_SEC,0.1,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,320,_DB_RECOVERY_CLEANUP_RESERVE_SEC,0.5,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,320,_DB_RECOVERY_CLEANUP_RESERVE_SEC,1.0,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,321,_POST_COMMIT_NOTICE_BUDGET_SEC,1.0,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,322,_HEARTBEAT_RECOVERY_MAX_ATTEMPTS,3,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,323,_HEARTBEAT_RECOVERY_RETRY_SEC,0.2,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,324,_HEARTBEAT_RECOVERY_BUDGET_SEC,1.0,python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,327,_CONNECTION_SQLSTATES,"frozenset({'57P01', '57P02', '57P03'})",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,328,_ASYNC_CONNECTION_ERRORS,"frozenset({'CannotConnectNowError', 'ConnectionDoesNotExistError', 'ConnectionFailureError'})",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,93,_CURRENT_EXECUTION_LIFECYCLE,"ContextVar('muad_execution_lifecycle', default=None)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,53,LEASE_LOST,'LEASE_LOST',python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,54,HEARTBEAT_EXHAUSTED,'HEARTBEAT_EXHAUSTED',python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,26,_KEY_TOKEN_PATTERN,"re.compile(f'(?<![a-z0-9])(?:{_SENSITIVE_KEY})(?![a-z0-9])', re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,29,_DIAGNOSTIC_TOKEN_KEYS,"frozenset({'input_tokens', 'output_tokens', 'max_tokens', 'token_coverage'})",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,32,_VALUE_PATTERN,"'(?:""(?:\\\\.|[^""\\\\])*""|\\\'(?:\\\\.|[^\\\'\\\\])*\\\'|[^\\s,;&\\\'""]+)'",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,37,_JSON_CREDENTIAL_PATTERN,"re.compile(f""""""(?P<keyquote>[\\""'])(?P<key>{_SENSITIVE_KEY})(?P=keyquote)(?P<sep>\\s*:\\s*)(?P<value>{_VALUE_PATTERN})"""""", re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,43,_AUTH_HEADER_PATTERN,"re.compile('(?P<key>\\b(?:proxy-)?authorization)(?P<sep>\\s*:\\s*)(?P<value>(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]+|[^\\s,;]+)', re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,48,_COOKIE_HEADER_PATTERN,re.compile('(?im)^(?P<prefix>[ \\t]*cookie[ \\t]*:[ \\t]*)(?P<value>[^\\r\\n]+)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,51,_COOKIE_PAIR_PATTERN,re.compile('(?P<name>[^=;\\s]+)=(?P<value>[^;]*)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,52,_SET_COOKIE_PATTERN,re.compile('(?im)^(?P<prefix>[ \\t]*set-cookie[ \\t]*:[ \\t]*)(?P<name>[^=;\\s]+)=(?P<value>[^;]*)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,55,_PEM_PRIVATE_KEY_PATTERN,"re.compile('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\Z)', re.DOTALL)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,124,_CURRENT_EXECUTION_LIFECYCLE,"ContextVar('muad_execution_lifecycle', default=None)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,56,LEASE_LOST,'LEASE_LOST',python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py,57,HEARTBEAT_EXHAUSTED,'HEARTBEAT_EXHAUSTED',python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,26,_DIAGNOSTIC_TOKEN_KEYS,"frozenset({'input_tokens', 'output_tokens', 'max_tokens', 'token_coverage'})",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,29,_VALUE_PATTERN,"'""(?:\\\\.|[^""\\\\])*(?:""|$)|\'(?:\\\\.|[^\'\\\\])*(?:\'|$)|[^\\s,;&\'""]+'",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,38,_JSON_CREDENTIAL_PATTERN,"re.compile(f""""""(?P<keyquote>[\\""'])(?P<key>{_SENSITIVE_KEY})(?P=keyquote)(?P<sep>\\s*:\\s*)(?P<value>{_VALUE_PATTERN})"""""", re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,44,_AUTH_HEADER_PATTERN,"re.compile('(?P<key>\\b(?:proxy-)?authorization)(?P<sep>\\s*:\\s*)(?P<value>(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]+|[^\\s,;]+)', re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,49,_COOKIE_HEADER_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>cookie\\s*:\\s*)(?P<value>[^\\r\\n]+)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,52,_SET_COOKIE_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>set-cookie\\s*:\\s*)(?P<name>[^=;\\s]+)=(?P<value>[^;]*)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,56,_PEM_PRIVATE_KEY_PATTERN,"re.compile('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\Z)', re.DOTALL)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护

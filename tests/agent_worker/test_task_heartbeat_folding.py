@@ -51,9 +51,10 @@ async def test_worker_renew_lease_is_single_update_returning_with_pg_clock(
     assert renewal.owned is True and renewal.cancel_requested is False and renewal.expired is False
     assert len(statements) == 1
     sql = statements[0]
-    assert sql.lstrip().upper().startswith("UPDATE TASK.TASK_EXECUTION")
+    assert sql.lstrip().upper().startswith("WITH LOCKED AS MATERIALIZED")
+    assert "UPDATE TASK.TASK_EXECUTION" in sql.upper()
     assert "RETURNING" in sql.upper()
-    assert "statement_timestamp()" in sql.lower()
+    assert "clock_timestamp()" in sql.lower()
     updated = await fetch_task(tenant, task.id)
     assert updated.lease_until is not None and updated.lease_until > now
 

@@ -69,7 +69,9 @@ def mask_credentials(value: Any) -> Any:
         result: dict[str, Any] = {}
         for key, item in value.items():
             text_key = str(key)
-            if _looks_credential_key(text_key):
+            if text_key == "data_policy" and isinstance(item, Mapping):
+                result[text_key] = dict(item)
+            elif _looks_credential_key(text_key):
                 result[text_key] = _masked_value(item)
             else:
                 result[text_key] = mask_credentials(item)

@@ -1169,6 +1169,15 @@ class _HeartbeatSubject:
 
     _renew_lease_loop = RunService._renew_lease_loop
     _renew_lease_round = RunService._renew_lease_round
+    _wait_renew_attempt = RunService._wait_renew_attempt
+    _renew_error_outcome = RunService._renew_error_outcome
+    _cancel_renew_task = RunService._cancel_renew_task
+
+    @staticmethod
+    def _renew_stop_outcome(
+        lifecycle: ExecutionLifecycle, default: str = "exhausted"
+    ) -> str:
+        return RunService._renew_stop_outcome(lifecycle, default)
 
     def __init__(self, renew: Any) -> None:
         self._settings = SimpleNamespace(run_heartbeat_sec=0.01, run_lease_sec=60)
@@ -1412,6 +1421,113 @@ async def test_heartbeat_false_during_active_yield_or_terminal_does_not_cancel()
             execution_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await execution_task
+
+
+async def test_heartbeat_timeout_stops_business_before_db_cleanup_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.15)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 1)
+    renew_started = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    business_stopped: list[float] = []
+
+    async def slow_renew(_run: Any) -> bool:
+        renew_started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)
+            cleanup_finished.set()
+            raise
+        return True
+
+    async def business() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            business_stopped.append(time.monotonic())
+            raise
+
+    lifecycle = ExecutionLifecycle()
+    subject = _HeartbeatSubject(slow_renew)
+    execution_task = asyncio.create_task(business())
+    loop_task = asyncio.create_task(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        )
+    )
+    try:
+        await asyncio.wait_for(renew_started.wait(), timeout=1)
+        started = time.monotonic()
+        async with asyncio.timeout(0.5):
+            while not business_stopped:
+                await asyncio.sleep(0.005)
+        stop_delay = business_stopped[0] - started
+        assert stop_delay <= 0.25, f"业务应在心跳硬预算耗尽时立即停止：{stop_delay:.3f}s"
+        assert not cleanup_finished.is_set(), "业务停止不等待 DB 操作完成取消清理"
+        assert lifecycle.stop_reason is ExecutionStopReason.HEARTBEAT_EXHAUSTED
+        with pytest.raises(asyncio.CancelledError):
+            await execution_task
+        await asyncio.wait_for(loop_task, timeout=1)
+        assert cleanup_finished.is_set()
+    finally:
+        for task in (loop_task, execution_task):
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+
+async def test_heartbeat_defers_loss_decision_while_yield_transaction_in_progress() -> None:
+    for outcome in ("commit", "rollback"):
+        lifecycle = ExecutionLifecycle()
+        lifecycle.begin_active_yield()
+
+        async def denied(_run: Any) -> bool:
+            return False
+
+        subject = _HeartbeatSubject(denied)
+        execution_task = asyncio.create_task(asyncio.sleep(30))
+        loop_task = asyncio.create_task(
+            subject._renew_lease_loop(
+                SimpleNamespace(id=uuid.uuid4()),
+                lifecycle=lifecycle,
+                execution_task=execution_task,
+            )
+        )
+        try:
+            await asyncio.sleep(0.05)
+            assert not loop_task.done(), "提交窗口内心跳必须暂缓失权裁决"
+            assert lifecycle.stop_reason is None
+            assert not execution_task.cancelled()
+            if outcome == "commit":
+                lifecycle.confirm_active_yield()
+                await asyncio.wait_for(loop_task, timeout=0.5)
+                assert lifecycle.active_yield is True
+                assert lifecycle.stop_reason is None
+                assert not execution_task.cancelled()
+            else:
+                lifecycle.abort_active_yield()
+                await asyncio.wait_for(loop_task, timeout=0.5)
+                assert lifecycle.active_yield is False
+                assert lifecycle.stop_reason is ExecutionStopReason.LEASE_LOST
+                assert execution_task.cancelling() > 0
+                with pytest.raises(asyncio.CancelledError):
+                    await execution_task
+        finally:
+            if not loop_task.done():
+                loop_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await loop_task
+            if not execution_task.done():
+                execution_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await execution_task
 
 
 async def test_heartbeat_false_while_executing_marks_lease_lost_and_cancels() -> None:

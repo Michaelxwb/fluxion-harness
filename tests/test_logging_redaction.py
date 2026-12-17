@@ -1,4 +1,5 @@
 import logging
+import time
 from datetime import datetime
 from typing import Any
 
@@ -193,13 +194,40 @@ def test_redact_text_masks_every_cookie_pair_and_keeps_attributes() -> None:
     assert "Path=/" in set_cookie and "HttpOnly" in set_cookie
 
 
-def test_redact_value_keeps_diagnostic_token_counts() -> None:
+def test_redact_value_keeps_diagnostic_token_counts_and_masks_credentials() -> None:
     redacted = redact_value(
-        {"input_tokens": 3, "output_tokens": 4, "token_coverage": 1.0, "credentials": "masked"}
+        {
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "token_coverage": 1.0,
+            "authToken": "AUTH_SECRET",
+            "DBPassword": "DB_SECRET",
+            "credentials": "CRED_SECRET",
+        }
     )
     assert redacted == {
         "input_tokens": 3,
         "output_tokens": 4,
         "token_coverage": 1.0,
-        "credentials": "masked",
+        "authToken": "***",
+        "DBPassword": "***",
+        "credentials": "***",
     }
+
+
+def test_redact_text_masks_prefixed_cookie_and_truncated_json() -> None:
+    prefixed = redact_text("request Cookie: first=SAFE_FIRST; second=COOKIE_SECOND")
+    assert "SAFE_FIRST" not in prefixed and "COOKIE_SECOND" not in prefixed
+    assert "request Cookie:" in prefixed
+
+    truncated = redact_text('{"api_key":"CANARY')
+    assert "CANARY" not in truncated
+
+
+def test_redact_text_cookie_processing_is_linear() -> None:
+    payload = "Cookie: " + "x" * 100_000
+    started = time.monotonic()
+    redacted = redact_text(payload)
+    elapsed = time.monotonic() - started
+    assert "x" in redacted or redacted.startswith("Cookie:")
+    assert elapsed < 0.5, f"long cookie redaction took {elapsed:.3f}s"

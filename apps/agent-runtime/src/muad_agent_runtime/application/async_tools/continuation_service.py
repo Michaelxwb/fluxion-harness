@@ -5,6 +5,9 @@
 显式的测试注入点，生产调用一律不传 ⇒ 默认走 PG 时钟。
 """
 
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -66,6 +69,9 @@ class ExecutionLifecycle:
         self.terminal_committed = False
         self.active_yield = False
         self.stop_reason: ExecutionStopReason | None = None
+        self._yield_pending = 0
+        self._yield_resolved = asyncio.Event()
+        self._yield_resolved.set()
 
     def claim_terminal_intent(self) -> bool:
         if self.terminal_intent:
@@ -80,6 +86,31 @@ class ExecutionLifecycle:
 
     def mark_active_yield(self) -> None:
         self.active_yield = True
+
+    def begin_active_yield(self) -> None:
+        self._yield_pending += 1
+        self._yield_resolved.clear()
+
+    def confirm_active_yield(self) -> None:
+        self.active_yield = True
+        self._finish_yield_attempt()
+
+    def abort_active_yield(self) -> None:
+        self._finish_yield_attempt()
+
+    def _finish_yield_attempt(self) -> None:
+        if self._yield_pending > 0:
+            self._yield_pending -= 1
+        if self._yield_pending == 0:
+            self._yield_resolved.set()
+
+    async def wait_for_yield_resolution(self) -> None:
+        if self._yield_pending > 0:
+            await self._yield_resolved.wait()
+
+    @property
+    def yield_in_progress(self) -> bool:
+        return self._yield_pending > 0
 
     def request_stop(self, reason: ExecutionStopReason) -> None:
         if self.stop_reason is None:
@@ -111,6 +142,37 @@ def mark_active_execution_yield() -> None:
     lifecycle = _CURRENT_EXECUTION_LIFECYCLE.get()
     if lifecycle is not None:
         lifecycle.mark_active_yield()
+
+
+class ActiveYieldScope:
+    """事务内暂缓失权裁决：提交成功确认主动交还，失败/回滚撤销保护。"""
+
+    def __init__(self) -> None:
+        self._lifecycle = _CURRENT_EXECUTION_LIFECYCLE.get()
+        self._begun = False
+
+    def begin(self) -> None:
+        if self._lifecycle is not None and not self._begun:
+            self._lifecycle.begin_active_yield()
+            self._begun = True
+
+    def __enter__(self) -> "ActiveYieldScope":
+        return self
+
+    def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
+        if self._lifecycle is None or not self._begun:
+            return
+        if exc_type is None:
+            self._lifecycle.confirm_active_yield()
+        else:
+            self._lifecycle.abort_active_yield()
+
+
+@contextmanager
+def active_yield_scope() -> Iterator[ActiveYieldScope]:
+    scope = ActiveYieldScope()
+    with scope:
+        yield scope
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,62 +423,60 @@ async def try_wait(
     now: datetime | None = None,
 ) -> WaitDecision:
     """进入/恢复等待片段：期限/租约按 PG 时钟判定（`now` 仅测试注入）。"""
-    async with factory() as session, session.begin():
-        instant = now if now is not None else await database_now(session)
-        run, saved = await lock_execution(session, identity, instant)
-        # 行锁后二次 fence：锁等待跨过租约/期限时拒绝已过期执行。
-        instant = now if now is not None else await database_now(session)
-        ensure_execution(run, identity, instant)
-        if run.cancel_requested:
-            await finalize_cancelled_run(session, run, instant, expected_status=run.status)
-            return WaitDecision.FINISH
-        saved = await _write_checkpoint(session, run, saved, progress, instant)
-        pending = await _has_dependency(session, run)
-        saved.ready = await has_ready(session, run, progress.consumed_event_seq)
-        if saved.ready:
-            arm_runtime_wakeup_on_commit(session, "continuation")
-            return WaitDecision.CONTINUE
-        if not pending:
-            return WaitDecision.FINISH
-        saved.wait_generation += 1
-        saved.phase = "BEFORE_MODEL"
-        writer = EventWriter(session)
-        if assistant_text:
-            await writer.append(
+    with active_yield_scope() as yield_scope:
+        async with factory() as session, session.begin():
+            instant = now if now is not None else await database_now(session)
+            run, saved = await lock_execution(session, identity, instant)
+            instant = now if now is not None else await database_now(session)
+            ensure_execution(run, identity, instant)
+            if run.cancel_requested:
+                await finalize_cancelled_run(session, run, instant, expected_status=run.status)
+                return WaitDecision.FINISH
+            saved = await _write_checkpoint(session, run, saved, progress, instant)
+            pending = await _has_dependency(session, run)
+            saved.ready = await has_ready(session, run, progress.consumed_event_seq)
+            if saved.ready:
+                arm_runtime_wakeup_on_commit(session, "continuation")
+                return WaitDecision.CONTINUE
+            if not pending:
+                return WaitDecision.FINISH
+            saved.wait_generation += 1
+            saved.phase = "BEFORE_MODEL"
+            writer = EventWriter(session)
+            if assistant_text:
+                await writer.append(
+                    tenant_id=run.tenant_id,
+                    conversation_id=run.conversation_id,
+                    run_id=run.id,
+                    event_type="ASSISTANT_MESSAGE",
+                    payload={"text": assistant_text, "intermediate": True},
+                )
+            saved.context_upto_seq = await writer.append(
                 tenant_id=run.tenant_id,
                 conversation_id=run.conversation_id,
                 run_id=run.id,
-                event_type="ASSISTANT_MESSAGE",
-                payload={"text": assistant_text, "intermediate": True},
+                event_type="RUN_WAITING_TOOL",
+                stream_type="run.waiting_tool",
+                payload={
+                    "status": "WAITING_TOOL",
+                    "wait_generation": saved.wait_generation,
+                    "intermediate_text": assistant_text,
+                },
             )
-        saved.context_upto_seq = await writer.append(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            event_type="RUN_WAITING_TOOL",
-            stream_type="run.waiting_tool",
-            payload={
-                "status": "WAITING_TOOL",
-                "wait_generation": saved.wait_generation,
-                "intermediate_text": assistant_text,
-            },
-        )
-        run.status, run.lease_owner, run.lease_until, run.update_time = (
-            RunStatus.WAITING_TOOL,
-            None,
-            None,
-            instant,
-        )
-        # 工具阶段与既有 `run.waiting_tool` 同事务投影（两入口同一阶段词表；B-236）
-        await EventWriter(session).append_run_stage(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            status=project_execution_status(run),
-        )
-    mark_active_execution_yield()
+            yield_scope.begin()
+            run.status, run.lease_owner, run.lease_until, run.update_time = (
+                RunStatus.WAITING_TOOL,
+                None,
+                None,
+                instant,
+            )
+            await EventWriter(session).append_run_stage(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                status=project_execution_status(run),
+            )
     return WaitDecision.WAIT
-
 
 async def renew_execution(
     factory: SessionFactory, identity: ExecutionIdentity, *, lease_sec: int, now: datetime | None = None

@@ -26,7 +26,7 @@ from muad_contracts import (
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text, redact_value
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -82,6 +82,17 @@ class TerminalChange:
     exit_code: int | None = None
     #: 判定码被改写（如 NON_RETRYABLE → TASK_RESULT_UNVERIFIED）前的原始失败码。
     source_error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseFence:
+    """执行者终态写入的 owner/epoch 栅栏；时间判定在锁定行后取 PG 实际时间。"""
+
+    owner: str
+    epoch: int
+    require_not_cancelled: bool = False
+    require_cancel_requested: bool = False
+    require_deadline: bool = False
 
 
 async def _lock_row(
@@ -267,6 +278,79 @@ def _task_owned_payload(
     )
 
 
+def _terminal_values(
+    change: TerminalChange, moment: datetime, stored_error: str | None
+) -> dict[str, object]:
+    return {
+        "status": change.status.value,
+        "result_json": change.result,
+        "error_code": change.error_code,
+        "error_message": stored_error,
+        "result_artifact_id": change.result_artifact_id,
+        "failure_class": change.failure_class,
+        "finished_at": moment,
+        "cancel_requested": change.cancel_requested or TaskExecution.cancel_requested,
+        "lease_owner": None,
+        "lease_until": None,
+        # 终态不再"等待中"：`wait_kind` 与契约（仅 WAITING_EXTERNAL 有效）保持一致。
+        # 载荷保留：取消路径在终态之后仍按 `wait_payload_json.operations[]` 发远端取消意图。
+        "wait_kind": None,
+        "update_time": moment,
+    }
+
+
+async def _fenced_terminal_update(
+    session: AsyncSession,
+    task: TaskExecution,
+    change: TerminalChange,
+    moment: datetime,
+    stored_error: str | None,
+    fence: LeaseFence,
+    conditions: Sequence[ColumnElement[bool]],
+) -> UUID | None:
+    now_expr = func.clock_timestamp()
+    locked = (
+        select(
+            TaskExecution.id,
+            TaskExecution.lease_until,
+            TaskExecution.deadline_at,
+            TaskExecution.cancel_requested,
+        )
+        .where(
+            TaskExecution.id == task.id,
+            TaskExecution.tenant_id == task.tenant_id,
+            TaskExecution.is_deleted.is_(False),
+            TaskExecution.status == str(TaskStatus.RUNNING),
+            TaskExecution.lease_owner == fence.owner,
+            TaskExecution.lease_epoch == fence.epoch,
+            *conditions,
+        )
+        .with_for_update()
+        .cte("locked")
+        .prefix_with("MATERIALIZED")
+    )
+    outer_conditions: list[ColumnElement[bool]] = [
+        TaskExecution.id == locked.c.id,
+        locked.c.lease_until > now_expr,
+    ]
+    if fence.require_not_cancelled:
+        outer_conditions.append(locked.c.cancel_requested.is_(False))
+    if fence.require_cancel_requested:
+        outer_conditions.append(locked.c.cancel_requested.is_(True))
+    if fence.require_deadline:
+        outer_conditions.append(
+            locked.c.deadline_at.is_(None) | (locked.c.deadline_at > now_expr)
+        )
+    updated_id: UUID | None = await session.scalar(
+        update(TaskExecution)
+        .where(*outer_conditions)
+        .values(**_terminal_values(change, moment, stored_error))
+        .returning(TaskExecution.id)
+        .execution_options(synchronize_session="fetch")
+    )
+    return updated_id
+
+
 async def write_terminal(
     session: AsyncSession,
     task: TaskExecution,
@@ -276,38 +360,29 @@ async def write_terminal(
     conditions: Sequence[ColumnElement[bool]] = (),
     event_type: TaskEventType | None = None,
     event_payload: dict[str, JsonValue] | None = None,
+    lease_fence: LeaseFence | None = None,
 ) -> bool:
     """状态 CAS + finished_at + TaskEvent + JOIN outbox + PUSH 意图，同一事务。"""
     await lock_task_tree(session, task)
     stored_error = None if change.error_message is None else redact_text(change.error_message)
-    updated = await session.scalar(
-        update(TaskExecution)
-        .where(
-            TaskExecution.id == task.id,
-            TaskExecution.tenant_id == task.tenant_id,
-            TaskExecution.is_deleted.is_(False),
-            TaskExecution.status.in_(NON_TERMINAL),
-            *conditions,
+    if lease_fence is not None:
+        updated = await _fenced_terminal_update(
+            session, task, change, moment, stored_error, lease_fence, conditions
         )
-        .values(
-            status=change.status.value,
-            result_json=change.result,
-            error_code=change.error_code,
-            error_message=stored_error,
-            result_artifact_id=change.result_artifact_id,
-            failure_class=change.failure_class,
-            finished_at=moment,
-            cancel_requested=change.cancel_requested or TaskExecution.cancel_requested,
-            lease_owner=None,
-            lease_until=None,
-            # 终态不再"等待中"：`wait_kind` 与契约（仅 WAITING_EXTERNAL 有效）保持一致。
-            # 载荷保留：取消路径在终态之后仍按 `wait_payload_json.operations[]` 发远端取消意图。
-            wait_kind=None,
-            update_time=moment,
+    else:
+        updated = await session.scalar(
+            update(TaskExecution)
+            .where(
+                TaskExecution.id == task.id,
+                TaskExecution.tenant_id == task.tenant_id,
+                TaskExecution.is_deleted.is_(False),
+                TaskExecution.status.in_(NON_TERMINAL),
+                *conditions,
+            )
+            .values(**_terminal_values(change, moment, stored_error))
+            .returning(TaskExecution.id)
+            .execution_options(synchronize_session="fetch")
         )
-        .returning(TaskExecution.id)
-        .execution_options(synchronize_session="fetch")
-    )
     if updated is None:
         return False
     event = await append_event(

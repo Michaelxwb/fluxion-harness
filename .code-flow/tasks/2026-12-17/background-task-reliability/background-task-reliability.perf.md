@@ -1,106 +1,45 @@
-# background-task-reliability 性能复测记录
+# background-task-reliability 性能复测记录（第二轮）
 
-- 基线：`7cd3e756`（独立 git worktree）
-- 候选：当前工作树（含 BTR-C01..C10 修复）
-- 环境：同一台机器、同一隔离 PostgreSQL（`tests.acceptance.datastores` 临时库，alembic head）
-- 方法：同一脚本交替采样 2 轮；正常心跳 `renew_execution` 100 次/轮；正常终态 `_finalize_run`/`_finalize_failed` 各 25 次/轮（每次新会话/Run/提交）；SQL 数由 SQLAlchemy `before_cursor_execute` 计数；耗时墙钟由 `perf_counter` 统计。
-- 说明：脚本不创建 RuntimeSnapshot，`_finalize_run` 的 memory enqueue 会记录 `memory_job_enqueue_failed` 告警，该告警两侧一致，不影响 SQL/耗时对比。
+- 基线：`7cd3e756`（独立 git worktree `/tmp/bt-baseline2`）
+- 候选：当前工作树（含 BTR-C11..C16 最终生产代码）
+- 环境：同一台机器、同一隔离 PostgreSQL（`tests.acceptance.datastores` 临时库，alembic head）与隔离 Redis 号位；同一脚本交替采样 2 轮。
+- 采集脚本：`/tmp/bt_bench2.py`（真实 PostgreSQL/真实 `RunService`/真实 `WorkerLoop` 续租；SQL 数为 SQLAlchemy `before_cursor_execute` 计数；耗时墙钟 `perf_counter`）。
+- 覆盖：Runtime 正常续租 100 次/轮、Worker 正常续租 100 次/轮、完整正常终态 50 次/轮（`RuntimeSnapshot` + `ChannelNotification` + `MemoryConsolidationJob`）、无快照终态 50 次/轮、失败终态 50 次/轮、失败证据脱敏 1KB/10KB/100KB 各 20 次/轮。
+- 完整正常终态每一侧每轮均确认创建 50 条通知与 50 条记忆提炼任务；无快照终态按预期记录 50 次 `memory_job_enqueue_failed` 告警（该序列刻意不建快照，不计入正常路径）；完整快照序列无该告警。
+- 多执行槽故障恢复：8 个真实 `ExecutionSupervisor` 槽位 + 真实 `RunService._renew_lease_loop`，注入“续租挂起直到恢复预算超时”的 DB 故障；仅在候选侧采集（基线缺少生命周期协调接口，故障失败语义不可直接对比）。该项是进程内监督器/心跳链路对照，不等同于完整 HTTP/真实网络断连压测；真实连接池耗尽、断连、锁等待与取消清理回归见声明测试套件。
 
 ## 原始结果
 
+### baseline round 1
+
 ```json
-{
-  "round": 1,
-  "candidate": "baseline",
-  "heartbeat_renew": {
-    "samples": 100,
-    "sql_per_call": "100 samples: 1..1",
-    "median_ms": 1.949,
-    "p95_ms": 2.592
-  },
-  "finalize_completed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 21..21",
-    "median_ms": 9.595,
-    "p95_ms": 12.823
-  },
-  "finalize_failed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 21..21",
-    "median_ms": 7.869,
-    "p95_ms": 8.6
-  }
-}
-{
-  "round": 2,
-  "candidate": "baseline",
-  "heartbeat_renew": {
-    "samples": 100,
-    "sql_per_call": "100 samples: 1..1",
-    "median_ms": 1.883,
-    "p95_ms": 2.516
-  },
-  "finalize_completed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 21..21",
-    "median_ms": 8.377,
-    "p95_ms": 9.709
-  },
-  "finalize_failed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 21..21",
-    "median_ms": 8.173,
-    "p95_ms": 9.229
-  }
-}
-{
-  "round": 1,
-  "candidate": "current",
-  "heartbeat_renew": {
-    "samples": 100,
-    "sql_per_call": "100 samples: 1..1",
-    "median_ms": 1.876,
-    "p95_ms": 2.347
-  },
-  "finalize_completed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 20..20",
-    "median_ms": 8.426,
-    "p95_ms": 10.815
-  },
-  "finalize_failed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 20..20",
-    "median_ms": 8.486,
-    "p95_ms": 9.732
-  }
-}
-{
-  "round": 2,
-  "candidate": "current",
-  "heartbeat_renew": {
-    "samples": 100,
-    "sql_per_call": "100 samples: 1..1",
-    "median_ms": 1.809,
-    "p95_ms": 2.635
-  },
-  "finalize_completed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 20..20",
-    "median_ms": 9.011,
-    "p95_ms": 12.245
-  },
-  "finalize_failed": {
-    "samples": 25,
-    "sql_per_call": "25 samples: 20..20",
-    "median_ms": 7.924,
-    "p95_ms": 8.639
-  }
-}
+{"heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":2.037,"p95_ms":2.837},"worker_heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":1.867,"p95_ms":2.418},"finalize_completed_full_snapshot":{"samples":50,"sql_per_call":[24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24],"median_ms":10.365,"p95_ms":14.947,"memory_jobs_created":50,"notifications_created":50},"finalize_completed":{"samples":50,"sql_per_call":[21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21],"median_ms":7.959,"p95_ms":9.094,"memory_jobs_created":0,"notifications_created":50},"finalize_failed":{"samples":50,"sql_per_call":[21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21],"median_ms":7.077,"p95_ms":8.342,"memory_jobs_created":0,"notifications_created":50},"redaction":{"redact_1000B":{"samples":20,"median_ms":0.104,"p95_ms":0.106,"canary_leaked":true},"redact_10000B":{"samples":20,"median_ms":1.045,"p95_ms":1.073,"canary_leaked":true},"redact_100000B":{"samples":20,"median_ms":10.042,"p95_ms":10.292,"canary_leaked":true}}}
+```
+
+### baseline round 2
+
+```json
+{"heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":1.733,"p95_ms":2.448},"worker_heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":1.478,"p95_ms":1.76},"finalize_completed_full_snapshot":{"samples":50,"sql_per_call":[24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24],"median_ms":9.369,"p95_ms":11.623,"memory_jobs_created":50,"notifications_created":50},"finalize_completed":{"samples":50,"sql_per_call":[21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21],"median_ms":7.415,"p95_ms":9.63,"memory_jobs_created":0,"notifications_created":50},"finalize_failed":{"samples":50,"sql_per_call":[21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21],"median_ms":7.172,"p95_ms":8.173,"memory_jobs_created":0,"notifications_created":50},"redaction":{"redact_1000B":{"samples":20,"median_ms":0.103,"p95_ms":0.108,"canary_leaked":true},"redact_10000B":{"samples":20,"median_ms":1.011,"p95_ms":1.027,"canary_leaked":true},"redact_100000B":{"samples":20,"median_ms":10.047,"p95_ms":10.168,"canary_leaked":true}}}
+```
+
+### current round 1
+
+```json
+{"heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":1.99,"p95_ms":2.565},"worker_heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":2.127,"p95_ms":3.833},"finalize_completed_full_snapshot":{"samples":50,"sql_per_call":[23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23],"median_ms":10.155,"p95_ms":11.886,"memory_jobs_created":50,"notifications_created":50},"finalize_completed":{"samples":50,"sql_per_call":[20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20],"median_ms":6.879,"p95_ms":7.802,"memory_jobs_created":0,"notifications_created":50},"finalize_failed":{"samples":50,"sql_per_call":[20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20],"median_ms":6.969,"p95_ms":8.477,"memory_jobs_created":0,"notifications_created":50},"redaction":{"redact_1000B":{"samples":20,"median_ms":0.095,"p95_ms":0.102,"canary_leaked":false},"redact_10000B":{"samples":20,"median_ms":0.952,"p95_ms":0.972,"canary_leaked":false},"redact_100000B":{"samples":20,"median_ms":9.439,"p95_ms":9.539,"canary_leaked":false}},"multi_slot_recovery":{"slots":8,"injected_fault":"heartbeat renew hangs until recovery budget timeout","business_stop_ms":1051.142,"slot_release_ms":1056.941,"new_slot_admission_ms":0.138,"execution_count_after_release":0}}
+```
+
+### current round 2
+
+```json
+{"heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":1.909,"p95_ms":2.478},"worker_heartbeat_renew":{"samples":100,"sql_per_call":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"median_ms":1.77,"p95_ms":2.355},"finalize_completed_full_snapshot":{"samples":50,"sql_per_call":[23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23],"median_ms":10.847,"p95_ms":17.185,"memory_jobs_created":50,"notifications_created":50},"finalize_completed":{"samples":50,"sql_per_call":[20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20],"median_ms":6.763,"p95_ms":8.405,"memory_jobs_created":0,"notifications_created":50},"finalize_failed":{"samples":50,"sql_per_call":[20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20],"median_ms":7.314,"p95_ms":8.783,"memory_jobs_created":0,"notifications_created":50},"redaction":{"redact_1000B":{"samples":20,"median_ms":0.096,"p95_ms":0.101,"canary_leaked":false},"redact_10000B":{"samples":20,"median_ms":0.956,"p95_ms":1.078,"canary_leaked":false},"redact_100000B":{"samples":20,"median_ms":9.517,"p95_ms":10.839,"canary_leaked":false}},"multi_slot_recovery":{"slots":8,"injected_fault":"heartbeat renew hangs until recovery budget timeout","business_stop_ms":1051.278,"slot_release_ms":1056.771,"new_slot_admission_ms":0.154,"execution_count_after_release":0}}
 ```
 
 ## 结论
 
-- 心跳续租：SQL 次数保持 1 次/调用；中位/P95 落在基线同一量级（两轮中位数均约 1.8–1.9ms）。
-- 正常 COMPLETED/FAILED 终态：SQL 次数从基线 21 降为 20（TASK-007 去掉终态不写 continuation 的多余锁）；耗时与基线同量级，未出现退化。
-- 新增路径的 SQL/Redis/槽位/预算测试见 TASK-001/002/006/007 声明套件及本 TASK Review 修复回归（`test_configuration_inventory`、`test_logging_redaction`、Worker/Browser 等）；未新增表、队列、Redis 状态或后台任务。
+- **Runtime 正常续租**：SQL 保持 1 次/调用；中位/P95 与基线同量级（两轮中位 1.91–1.99ms vs 1.73–2.04ms）。
+- **Worker 正常续租**：SQL 保持 1 次/调用；中位/P95 与基线同量级（两轮中位 1.77–2.13ms vs 1.48–1.87ms，基线/候选在 ±0.4ms 内波动）。
+- **完整正常终态**：基线 24 SQL，候选 23 SQL（减少 1 条终态多余锁/读）；50 条/轮均写出通知与记忆入队任务；中位 10.16–10.85ms vs 基线 9.37–10.37ms，P95 波动较大（11.9–17.2ms vs 11.6–14.9ms），属于同量级，未观察到稳定退化。
+- **正常/失败终态（无快照）**：基线 21 SQL，候选 20 SQL；耗时与基线同量级（中位 6.8–7.3ms vs 7.1–8.0ms）。
+- **失败证据脱敏**：候选对 1KB/10KB/100KB 输入的 canary 反查全部不泄露；耗时 0.10/0.95/9.5ms，随长度线性增长；基线旧实现同尺寸虽耗时相近但 canary 泄露，不计入正确性基线。
+- **多执行槽故障恢复（候选）**：8 槽同时注入续租挂起后，业务停止约 1.05s（心跳预算 1.0s + 首次心跳间隔 0.05s），槽位在约 1.06s 内全部释放，新执行槽准入约 0.14–0.15ms；未提前释放仍在执行的槽。
+- 说明：本轮没有新增表、持久化队列、Redis 状态、异步收尾服务或部署单元。
