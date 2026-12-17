@@ -62,6 +62,94 @@ def test_verifier_capacity_compare_rejects_first_delta_regression(
     assert any("first_delta_p95_ms" in item for item in errors)
 
 
+def test_verifier_capacity_compare_enforces_profiles_exit_and_background_metrics(
+    verifier_mod: Any, tmp_path: Path
+) -> None:
+    errors = verifier_mod._capacity_raw_profiles_errors(
+        {},
+        prefix="scenario[capacity_400_600_800]",
+        manifest_dir=tmp_path,
+        current_source={"digest": "candidate", "revision": "a"},
+        manifest_environment={},
+        baseline=False,
+    )
+    assert any("raw_artifacts must map exactly 400/600/800" in item for item in errors)
+    missing_raw = {
+        "scenario": "capacity_400_600_800",
+        "scenario_mode": "normal",
+        "source": {"digest": "candidate", "revision": "a"},
+        "environment": {},
+        "summary": {
+            "status": "passed",
+            "profiles": {"400": {}, "600": {}, "800": {}},
+        },
+        "raw_artifacts": {
+            label: {
+                "path": f"missing-{label}.json",
+                "sha256": "0" * 64,
+                "bytes": 1,
+            }
+            for label in ("400", "600", "800")
+        },
+    }
+    missing_errors = verifier_mod._capacity_raw_profiles_errors(
+        missing_raw,
+        prefix="scenario[capacity_400_600_800]",
+        manifest_dir=tmp_path,
+        current_source={"digest": "candidate", "revision": "a"},
+        manifest_environment={},
+        baseline=False,
+    )
+    assert any("raw[600][0] missing artifact" in item for item in missing_errors)
+    assert any("raw[800][0] missing artifact" in item for item in missing_errors)
+    policy = {"latency_tolerance_fraction": 0.1}
+    full = {
+        "latency_tolerance_fraction": 0.1,
+        "throughput_tolerance_fraction": 0.0,
+        "min_io_reduction_fraction": 0.05,
+    }
+    baseline = {
+        "users": 400,
+        "completed": 400,
+        "system_error_ratio": 0.0,
+        "wall_seconds": 32.0,
+        "admission_p95_ms": 100.0,
+        "first_delta_p95_ms": 1000.0,
+        "pytest_exitstatus": 0,
+        "events_batched": 1000.0,
+        "background_sql_statements": 1000.0,
+        "background_sql_by_stage": {"bg:delivery": 200.0, "bg:tail": 500.0, "bg:unlabeled": 300.0},
+        "maintenance_ok_total": 100.0,
+        "runtime_cpu_pct": 20.0,
+        "event_tail_wakeups": 400.0,
+        "wakeup_hint_events": {},
+    }
+    candidate = {
+        **baseline,
+        "pytest_exitstatus": 1,
+        "background_sql_by_stage": {"bg:delivery": 200.0, "bg:tail": 500.0, "bg:unlabeled": 900.0},
+        "runtime_cpu_pct": 40.0,
+        "wakeup_hint_events": {},
+    }
+    errors = verifier_mod._capacity_compare_errors(
+        label="scenario[capacity_400_600_800].400",
+        baseline=baseline,
+        candidate=candidate,
+        policy=full,
+    )
+    assert any("pytest_exitstatus" in item for item in errors)
+    assert any("bg:unlabeled_per_event" in item for item in errors)
+    assert any("runtime_cpu_pct" in item for item in errors)
+    assert any("wakeup_hint_events" in item for item in errors)
+    roles = verifier_mod._scenario_compare_errors(
+        scenario="capacity_400_600_800",
+        baseline_summary={"profiles": {"400": baseline, "600": baseline}},
+        candidate_summary={"profiles": {"400": baseline, "600": baseline}},
+        policy=policy,
+    )
+    assert any("profile set must be exactly 400/600/800" in item for item in roles)
+
+
 def test_verifier_compare_rejects_reduced_egress_and_idle_evidence_query(
     verifier_mod: Any,
 ) -> None:

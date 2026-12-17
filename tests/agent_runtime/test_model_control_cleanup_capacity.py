@@ -955,6 +955,31 @@ async def test_same_retention_score_large_batch_and_protected_rotation(monkeypat
         await client.aclose()
 
 
+async def test_due_tombstones_rank_pagination_deep_cursor_stays_bounded() -> None:
+    tenant_id, _seed_member = await _seed(key_max=1)
+    past_ms = int((datetime.now(UTC) - timedelta(hours=1)).timestamp() * 1000)
+    ids = [uuid.uuid4() for _ in range(300)]
+    client = await redis_client()
+    try:
+        pipe = client.pipeline(transaction=False)
+        for attempt_id in ids:
+            pipe.zadd(settled_index_key(tenant_id), {str(attempt_id): past_ms})
+        await pipe.execute()
+    finally:
+        await client.aclose()
+    store = default_model_control_store()
+    ordered = sorted(ids, key=str)
+    cursor = ordered[200]
+    page = await store.list_due_tombstones(
+        tenant_id, limit=10, cursor_score=float(past_ms), cursor_id=cursor
+    )
+    assert [attempt_id for attempt_id, _score in page] == ordered[200:210]
+    fallback = await store.list_due_tombstones(
+        tenant_id, limit=10, cursor_score=float(past_ms), cursor_id=uuid.uuid4()
+    )
+    assert [attempt_id for attempt_id, _score in fallback] == ordered[:10]
+
+
 async def test_pg_fallback_rotation_is_per_tenant_not_shared_single_timer() -> None:
     sweep = ModelControlSweep(get_session_factory)
     attempts: list[uuid.UUID] = []

@@ -17,6 +17,7 @@ from muad_agent_runtime.application.runtime_wakeup import (
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
+from muad_api import render_metrics
 
 
 def _factory():
@@ -124,6 +125,40 @@ async def test_canonical_event_commit_does_not_wake_runtime_topics() -> None:
         await waiter
     finally:
         configure_runtime_wakeup(None)
+        await hint.aclose()
+
+
+def _wakeup_metric_count(text: str, *, topic: str, event: str) -> float:
+    total = 0.0
+    for line in text.splitlines():
+        if not line.startswith("runtime_wakeup_hint_total{"):
+            continue
+        if f'topic="{topic}"' not in line or f'event="{event}"' not in line:
+            continue
+        total += float(line.rsplit(" ", 1)[1])
+    return total
+
+
+async def test_runtime_wakeup_hint_records_topic_delivery_and_timeout() -> None:
+    hint = RuntimeWakeupHint()
+    try:
+        before = render_metrics()
+        waiter = asyncio.create_task(hint.wait(2, topic="memory"))
+        await asyncio.sleep(0)
+        await hint.notify("memory")
+        await asyncio.wait_for(waiter, timeout=1)
+        await hint.wait(0.01, topic="delivery")
+        after = render_metrics()
+        assert _wakeup_metric_count(after, topic="memory", event="notify") >= (
+            _wakeup_metric_count(before, topic="memory", event="notify") + 1
+        )
+        assert _wakeup_metric_count(after, topic="memory", event="woken") >= (
+            _wakeup_metric_count(before, topic="memory", event="woken") + 1
+        )
+        assert _wakeup_metric_count(after, topic="delivery", event="timeout") >= (
+            _wakeup_metric_count(before, topic="delivery", event="timeout") + 1
+        )
+    finally:
         await hint.aclose()
 
 

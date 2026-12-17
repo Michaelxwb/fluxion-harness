@@ -35,7 +35,7 @@ db_commit_seconds_le_20ms 5
 # TYPE db_commit_seconds_le_250ms counter
 db_commit_seconds_le_250ms 5
 # TYPE db_commit_seconds_le_2ms counter
-db_commit_seconds_le_2ms 3
+db_commit_seconds_le_2ms 4
 # TYPE db_commit_seconds_le_2s counter
 db_commit_seconds_le_2s 5
 # TYPE db_commit_seconds_le_30s counter
@@ -43,7 +43,7 @@ db_commit_seconds_le_30s 5
 # TYPE db_commit_seconds_le_500ms counter
 db_commit_seconds_le_500ms 5
 # TYPE db_commit_seconds_le_500us counter
-db_commit_seconds_le_500us 1
+db_commit_seconds_le_500us 2
 # TYPE db_commit_seconds_le_50ms counter
 db_commit_seconds_le_50ms 5
 # TYPE db_commit_seconds_le_5ms counter
@@ -51,7 +51,7 @@ db_commit_seconds_le_5ms 4
 # TYPE db_commit_seconds_le_5s counter
 db_commit_seconds_le_5s 5
 # TYPE db_commit_seconds_sum counter
-db_commit_seconds_sum 0.0118967
+db_commit_seconds_sum 0.0123979
 # HELP db_connection_hold_seconds Time a pooled database connection was checked out
 # TYPE db_connection_hold_seconds histogram
 # TYPE db_connection_hold_seconds_count counter
@@ -59,7 +59,7 @@ db_connection_hold_seconds_count 20
 # TYPE db_connection_hold_seconds_le_100ms counter
 db_connection_hold_seconds_le_100ms 20
 # TYPE db_connection_hold_seconds_le_10ms counter
-db_connection_hold_seconds_le_10ms 15
+db_connection_hold_seconds_le_10ms 12
 # TYPE db_connection_hold_seconds_le_10s counter
 db_connection_hold_seconds_le_10s 20
 # TYPE db_connection_hold_seconds_le_1ms counter
@@ -67,11 +67,11 @@ db_connection_hold_seconds_le_1ms 1
 # TYPE db_connection_hold_seconds_le_1s counter
 db_connection_hold_seconds_le_1s 20
 # TYPE db_connection_hold_seconds_le_20ms counter
-db_connection_hold_seconds_le_20ms 18
+db_connection_hold_seconds_le_20ms 16
 # TYPE db_connection_hold_seconds_le_250ms counter
 db_connection_hold_seconds_le_250ms 20
 # TYPE db_connection_hold_seconds_le_2ms counter
-db_connection_hold_seconds_le_2ms 3
+db_connection_hold_seconds_le_2ms 4
 # TYPE db_connection_hold_seconds_le_2s counter
 db_connection_hold_seconds_le_2s 20
 # TYPE db_connection_hold_seconds_le_30s counter
@@ -79,52 +79,52 @@ db_connection_hold_seconds_le_30s 20
 # TYPE db_connection_hold_seconds_le_500ms counter
 db_connection_hold_seconds_le_500ms 20
 # TYPE db_connection_hold_seconds_le_50ms counter
-db_connection_hold_seconds_le_50ms 19
+db_connection_hold_seconds_le_50ms 20
 # TYPE db_connection_hold_seconds_le_5ms counter
 db_connection_hold_seconds_le_5ms 11
 # TYPE db_connection_hold_seconds_le_5s counter
 db_connection_hold_seconds_le_5s 20
 # TYPE db_connection_hold_seconds_sum counter
-db_connection_hold_seconds_sum 0.193285
+db_connection_hold_seconds_sum 0.216508
 # HELP db_pool_checked_out Database connections currently checked out
 # TYPE db_pool_checked_out gauge
 db_pool_checked_out 7
 # HELP db_pool_checkout_seconds Time spent waiting for a pooled database connection
 # TYPE db_pool_checkout_seconds histogram
 # TYPE db_pool_checkout_seconds_count counter
-db_pool_checkout_seconds_count 14
+db_pool_checkout_seconds_count 15
 # TYPE db_pool_checkout_seconds_le_100ms counter
-db_pool_checkout_seconds_le_100ms 14
+db_pool_checkout_seconds_le_100ms 15
 # TYPE db_pool_checkout_seconds_le_10ms counter
-db_pool_checkout_seconds_le_10ms 11
+db_pool_checkout_seconds_le_10ms 12
 # TYPE db_pool_checkout_seconds_le_10s counter
-db_pool_checkout_seconds_le_10s 14
+db_pool_checkout_seconds_le_10s 15
 # TYPE db_pool_checkout_seconds_le_1ms counter
-db_pool_checkout_seconds_le_1ms 11
+db_pool_checkout_seconds_le_1ms 12
 # TYPE db_pool_checkout_seconds_le_1s counter
-db_pool_checkout_seconds_le_1s 14
+db_pool_checkout_seconds_le_1s 15
 # TYPE db_pool_checkout_seconds_le_20ms counter
-db_pool_checkout_seconds_le_20ms 13
+db_pool_checkout_seconds_le_20ms 14
 # TYPE db_pool_checkout_seconds_le_250ms counter
-db_pool_checkout_seconds_le_250ms 14
+db_pool_checkout_seconds_le_250ms 15
 # TYPE db_pool_checkout_seconds_le_2ms counter
-db_pool_checkout_seconds_le_2ms 11
+db_pool_checkout_seconds_le_2ms 12
 # TYPE db_pool_checkout_seconds_le_2s counter
-db_pool_checkout_seconds_le_2s 14
+db_pool_checkout_seconds_le_2s 15
 # TYPE db_pool_checkout_seconds_le_30s counter
-db_pool_checkout_seconds_le_30s 14
+db_pool_checkout_seconds_le_30s 15
 # TYPE db_pool_checkout_seconds_le_500ms counter
-db_pool_checkout_seconds_le_500ms 14
+db_pool_checkout_seconds_le_500ms 15
 # TYPE db_pool_checkout_seconds_le_500us counter
-db_pool_checkout_seconds_le_500us 11
+db_pool_checkout_seconds_le_500us 12
 # TYPE db_pool_checkout_seconds_le_50ms counter
-db_pool_checkout_seconds_le_50ms 13
+db_pool_checkout_seconds_le_50ms 14
 # TYPE db_pool_checkout_seconds_le_5ms counter
-db_pool_checkout_seconds_le_5ms 11
+db_pool_checkout_seconds_le_5ms 12
 # TYPE db_pool_checkout_seconds_le_5s counter
-db_pool_checkout_seconds_le_5s 14
+db_pool_checkout_seconds_le_5s 15
 # TYPE db_pool_checkout_seconds_sum counter
-db_pool_checkout_seconds_sum 0.112918
+db_pool_checkout_seconds_sum 0.103056
 # HELP db_pool_size Open database connections held by the pool
 # TYPE db_pool_size gauge
 db_pool_size 10
@@ -319,6 +319,13 @@ runtime_open_runs 0
 # TYPE runtime_queue_depth gauge
 runtime_queue_depth{stage="WAITING_MODEL"} 0
 runtime_queue_depth{stage="WAITING_RUNTIME"} 0
+# HELP runtime_wakeup_hint_total Runtime wakeup hint by bounded topic and event (notify/remote/woken/timeout)
+# TYPE runtime_wakeup_hint_total counter
+runtime_wakeup_hint_total{event="timeout",topic="continuation"} 1
+runtime_wakeup_hint_total{event="timeout",topic="control"} 1
+runtime_wakeup_hint_total{event="timeout",topic="delivery"} 1
+runtime_wakeup_hint_total{event="timeout",topic="late_results"} 1
+runtime_wakeup_hint_total{event="timeout",topic="memory"} 1
 # HELP sandbox_output_limit_total Skill executions terminated or rejected by an output limit
 # TYPE sandbox_output_limit_total counter
 # HELP sandbox_timeout_total Skill executions terminated by the sandbox timeout

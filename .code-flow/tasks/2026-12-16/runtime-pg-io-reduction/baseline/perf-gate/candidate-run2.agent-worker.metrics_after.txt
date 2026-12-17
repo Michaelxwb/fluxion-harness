@@ -96,7 +96,7 @@ worker_loop_tick_total{loop="worker.human_timeouts",status="ok"} 1
 worker_loop_tick_total{loop="worker.maintenance",status="ok"} 1
 worker_loop_tick_total{loop="worker.message_outbox",status="ok"} 6
 worker_loop_tick_total{loop="worker.queue_depth",status="ok"} 6
-worker_loop_tick_total{loop="worker.results",status="ok"} 28
+worker_loop_tick_total{loop="worker.results",status="ok"} 27
 worker_loop_tick_total{loop="worker.schedule_retention",status="ok"} 1
 worker_loop_tick_total{loop="worker.scheduler.deadline",status="ok"} 3
 worker_loop_tick_total{loop="worker.scheduler.fire",status="ok"} 3

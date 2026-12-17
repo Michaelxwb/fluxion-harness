@@ -2,8 +2,8 @@
   "scenario": "capacity_1000x1",
   "scenario_mode": "normal",
   "source": {
-    "revision": "4d6bd10bf4d6481f10cd02366b87c654b9ff1d69",
-    "digest": "eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10"
+    "revision": "a314bf9d6c001588a60a09a9c62bb4fe27f974c4",
+    "digest": "0d8a3cf4712e435307d20f91171d90561225800e9cc41151271c480c81ecebdc"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -12,31 +12,49 @@
     "redis_role": "master"
   },
   "summary": {
+    "status": "passed",
+    "pytest_exitstatus": 0,
     "users": 1000,
     "admitted": 1000,
     "completed": 1000,
     "system_error_ratio": 0.0,
-    "admission_p95_ms": 416.1,
-    "first_delta_p95_ms": 1882.7,
-    "wall_seconds": 32.63,
-    "wake_events": 8358.0,
-    "background_sql_statements": 15898.0,
+    "admission_p95_ms": 751.3,
+    "first_delta_p95_ms": 2772.6,
+    "wall_seconds": 33.78,
+    "event_tail_wakeups": 8478.0,
+    "event_tail_fallback_polls": 242.0,
+    "background_sql_statements": 16599.0,
+    "background_sql_by_stage": {
+      "bg:capacity": 14.0,
+      "bg:delivery": 410.0,
+      "bg:retention": 126.0,
+      "bg:tail": 10321.0,
+      "bg:unlabeled": 5728.0
+    },
+    "events_batched": 4029.0,
+    "maintenance_ok_total": 1967.0,
+    "maintenance_failed": 0,
+    "wakeup_hint_events": {
+      "continuation:timeout": 349.0,
+      "control:timeout": 384.0,
+      "delivery:timeout": 382.0,
+      "late_results:timeout": 384.0,
+      "memory:timeout": 372.0
+    },
     "model_control_failed_ticks": 0.0,
-    "pg_wal_bytes_per_success": 25782.1,
-    "pg_commits_per_success": 14.374,
-    "runtime_cpu_pct": 31.4,
+    "pg_wal_bytes_per_success": 25870.5,
+    "pg_commits_per_success": 14.266,
+    "runtime_cpu_pct": 31.5,
     "runtime_cpu_by_process_pct": {
       "processes": 8,
-      "mean_across_processes": 31.4,
-      "max_process_mean": 32.9,
-      "max_sample": 90.1
-    },
-    "status": "passed",
-    "test_note": "pytest exit 1 is only the diagnostic credential max_inflight assertion under MUAD_MODEL_SLOTS=2000/MUAD_MODEL_KEYS=4; load completed 1000/1000."
+      "mean_across_processes": 31.5,
+      "max_process_mean": 33.4,
+      "max_sample": 91.8
+    }
   },
   "raw_artifact": {
     "path": "perf-gate/scenarios/raw/capacity_1000x1.raw.json",
-    "sha256": "5156a9cbb40bf0e202758bae15355d21913f6546e827b0b9789881343316f492",
-    "bytes": 70942
+    "sha256": "2735c413c4d8c27a4dd2d31e4ae0918af8b3b9ae96a90f17beec133cdfef5bab",
+    "bytes": 70576
   }
 }

@@ -12,24 +12,43 @@
     "redis_role": "master"
   },
   "summary": {
+    "status": "passed",
+    "pytest_exitstatus": 0,
     "users": 1000,
     "admitted": 1000,
     "completed": 1000,
     "system_error_ratio": 0.0,
-    "admission_p95_ms": 701.9,
-    "first_delta_p95_ms": 3482.1,
-    "wall_seconds": 33.91,
-    "wake_events": 7320.0,
-    "background_sql_statements": 16129.0,
+    "admission_p95_ms": 1353.2,
+    "first_delta_p95_ms": 7954.2,
+    "wall_seconds": 36.75,
+    "event_tail_wakeups": 7514.0,
+    "event_tail_fallback_polls": 251.0,
+    "background_sql_statements": 17308.0,
+    "background_sql_by_stage": {
+      "bg:capacity": 64.0,
+      "bg:delivery": 798.0,
+      "bg:retention": 128.0,
+      "bg:tail": 8847.0,
+      "bg:unlabeled": 7471.0
+    },
+    "events_batched": 4003.0,
+    "maintenance_ok_total": 1836.0,
+    "maintenance_failed": 0,
+    "wakeup_hint_events": {},
     "model_control_failed_ticks": 0.0,
-    "pg_wal_bytes_per_success": 28023.8,
-    "pg_commits_per_success": 15.902,
-    "status": "passed",
-    "test_note": "pytest exit 1 is only the diagnostic credential max_inflight assertion under MUAD_MODEL_SLOTS=2000/MUAD_MODEL_KEYS=4; load completed 1000/1000."
+    "pg_wal_bytes_per_success": 28533.8,
+    "pg_commits_per_success": 16.024,
+    "runtime_cpu_pct": 32.1,
+    "runtime_cpu_by_process_pct": {
+      "processes": 8,
+      "mean_across_processes": 32.1,
+      "max_process_mean": 34.1,
+      "max_sample": 94.3
+    }
   },
   "raw_artifact": {
     "path": "perf-gate/scenarios/raw/baseline/capacity_1000x1.raw.json",
-    "sha256": "98187e10949ab5cdd9d79feddbf3fecb017c9cc95c0c89147dc5c1c9bcb33a94",
-    "bytes": 73573
+    "sha256": "d9f8571deb241d92693033d980d3f87892dcd16bf2cdde1d51d286f485977f1d",
+    "bytes": 74439
   }
 }

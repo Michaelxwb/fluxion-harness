@@ -75,6 +75,7 @@ def _source_document(
     source: dict[str, Any],
     environment: dict[str, Any],
     raw_artifact: Path | None = None,
+    raw_artifacts: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     document: dict[str, Any] = {
         "scenario": scenario,
@@ -85,6 +86,10 @@ def _source_document(
     }
     if raw_artifact is not None:
         document["raw_artifact"] = _artifact(raw_artifact, HERE)
+    if raw_artifacts is not None:
+        document["raw_artifacts"] = {
+            label: _artifact(path, HERE) for label, path in raw_artifacts.items()
+        }
     return document
 
 
@@ -105,6 +110,31 @@ def _raw_wrapper(
         source=source,
         environment=environment,
         raw_artifact=raw_path,
+    )
+
+
+def _raw_wrapper_many(
+    scenario: str,
+    raw_paths: dict[str, Path],
+    summary: dict[str, Any],
+    *,
+    baseline: bool = False,
+) -> dict[str, Any]:
+    if not raw_paths:
+        raise ValueError("raw_paths required")
+    sources = [_raw_source(path, baseline=baseline) for path in raw_paths.values()]
+    environments = [_raw_environment(path) for path in raw_paths.values()]
+    if any(item != sources[0] for item in sources[1:]):
+        raise ValueError("capacity profile raw sources differ")
+    if any(item != environments[0] for item in environments[1:]):
+        raise ValueError("capacity profile raw environments differ")
+    return _source_document(
+        scenario,
+        "normal",
+        summary,
+        source=sources[0],
+        environment=environments[0],
+        raw_artifacts=raw_paths,
     )
 
 
@@ -160,15 +190,41 @@ def _parse_cpu(path: Path) -> dict[str, Any]:
 def _capacity_summary(
     smoke: dict[str, Any], *, include_cpu: Path | None = None
 ) -> dict[str, Any]:
+    exitstatus = smoke.get("pytest_exitstatus")
+    if not isinstance(exitstatus, int) or isinstance(exitstatus, bool):
+        raise ValueError("capacity raw artifact lacks real pytest_exitstatus")
     runtime = smoke["unit_metrics"]["agent-runtime"]
-    wake_events = runtime.get('event_tail_hub_total{outcome="wakeup"}', 0.0)
-    background_sql = sum(
-        value
-        for key, value in runtime.items()
-        if "db_statements_total" in key and "bg:" in key
+    event_tail_wakeups = float(runtime.get('event_tail_hub_total{outcome="wakeup"}', 0.0))
+    event_tail_fallback_polls = float(
+        runtime.get('event_tail_hub_total{outcome="fallback_poll"}', 0.0)
     )
-    maint_failed = runtime.get(
-        'runtime_maintenance_total{loop="model_control",status="failed"}', 0.0
+    background_by_stage: dict[str, float] = {}
+    for key, value in runtime.items():
+        if not key.startswith("db_statements_total") or 'stage="bg:' not in key:
+            continue
+        stage = key.split('stage="', 1)[1].split('"', 1)[0]
+        background_by_stage[stage] = float(value)
+    background_sql = sum(background_by_stage.values())
+    events_batched = float(runtime.get("event_batch_events_total", 0.0))
+    maintenance_ok = sum(
+        float(value)
+        for key, value in runtime.items()
+        if key.startswith("runtime_maintenance_total") and 'status="ok"' in key
+    )
+    maintenance_failed = sum(
+        float(value)
+        for key, value in runtime.items()
+        if key.startswith("runtime_maintenance_total") and 'status="failed"' in key
+    )
+    wakeup_hint_events: dict[str, float] = {}
+    for key, value in runtime.items():
+        if not key.startswith("runtime_wakeup_hint_total{") or float(value) == 0:
+            continue
+        topic = key.split('topic="', 1)[1].split('"', 1)[0]
+        event = key.split('event="', 1)[1].split('"', 1)[0]
+        wakeup_hint_events[f"{topic}:{event}"] = float(value)
+    model_control_failed = float(
+        runtime.get('runtime_maintenance_total{loop="model_control",status="failed"}', 0.0)
     )
     completed = int(smoke["completed"])
     wall = float(smoke["wall_seconds"])
@@ -183,7 +239,16 @@ def _capacity_summary(
         if completed > 0
         else None
     )
+    passed = (
+        exitstatus == 0
+        and completed == int(smoke["users"])
+        and int(smoke["admitted"]) == int(smoke["users"])
+        and maintenance_failed == 0
+        and model_control_failed == 0
+    )
     summary: dict[str, Any] = {
+        "status": "passed" if passed else "failed",
+        "pytest_exitstatus": exitstatus,
         "users": smoke["users"],
         "admitted": smoke["admitted"],
         "completed": smoke["completed"],
@@ -191,9 +256,15 @@ def _capacity_summary(
         "admission_p95_ms": smoke["admission_ms"]["p95"],
         "first_delta_p95_ms": smoke["first_delta_ms"]["p95"],
         "wall_seconds": smoke["wall_seconds"],
-        "wake_events": wake_events,
+        "event_tail_wakeups": event_tail_wakeups,
+        "event_tail_fallback_polls": event_tail_fallback_polls,
         "background_sql_statements": background_sql,
-        "model_control_failed_ticks": maint_failed,
+        "background_sql_by_stage": background_by_stage,
+        "events_batched": events_batched,
+        "maintenance_ok_total": maintenance_ok,
+        "maintenance_failed": maintenance_failed,
+        "wakeup_hint_events": wakeup_hint_events,
+        "model_control_failed_ticks": model_control_failed,
         "pg_wal_bytes_per_success": wal_per_success,
         "pg_commits_per_success": commits_per_success,
     }
@@ -203,30 +274,21 @@ def _capacity_summary(
 
 
 def _capacity_1000_summary(raw: Path, cpu: Path | None) -> dict[str, Any]:
-    summary = _capacity_summary(_read(raw), include_cpu=cpu)
-    summary["status"] = (
-        "passed"
-        if summary["completed"] == summary["users"]
-        and summary["admitted"] == summary["users"]
-        and summary["model_control_failed_ticks"] == 0
-        else "failed"
-    )
-    summary["test_note"] = (
-        "pytest exit 1 is only the diagnostic credential max_inflight assertion "
-        "under MUAD_MODEL_SLOTS=2000/MUAD_MODEL_KEYS=4; load completed 1000/1000."
-    )
-    return summary
+    return _capacity_summary(_read(raw), include_cpu=cpu)
 
 
 def _capacity_400_600_800_summary(raw_paths: dict[str, Path]) -> dict[str, Any]:
+    if set(raw_paths) != {"400", "600", "800"}:
+        raise ValueError(f"capacity profiles must be 400/600/800: {sorted(raw_paths)}")
     profiles: dict[str, Any] = {}
     passed = True
     for label, path in raw_paths.items():
-        summary = _capacity_summary(_read(path))
+        doc = _read(path)
+        if int(doc.get("users", -1)) != int(label):
+            raise ValueError(f"capacity profile {label} raw users mismatch")
+        summary = _capacity_summary(doc)
         profiles[label] = summary
-        if summary["completed"] != summary["users"] or summary["admitted"] != summary["users"]:
-            passed = False
-        if summary["model_control_failed_ticks"] != 0:
+        if summary["status"] != "passed":
             passed = False
     return {"profiles": profiles, "status": "passed" if passed else "failed"}
 
@@ -359,9 +421,9 @@ def build_scenario_documents(args: argparse.Namespace) -> None:
             cap1000_raw,
             _capacity_1000_summary(cap1000_raw, Path(args.capacity_1000_cpu)),
         ),
-        "capacity_400_600_800": _raw_wrapper(
+        "capacity_400_600_800": _raw_wrapper_many(
             "capacity_400_600_800",
-            cap_profile_raws["400"],
+            cap_profile_raws,
             _capacity_400_600_800_summary(cap_profile_raws),
         ),
         "task_50x50": _raw_wrapper("task_50x50", task_raw, _tool_summary(task_raw)),
@@ -411,12 +473,13 @@ def build_baseline_documents(args: argparse.Namespace) -> dict[str, Path]:
         "capacity_1000x1": _wrap_baseline_profile(
             "capacity_1000x1",
             cap1000_raw,
-            _capacity_1000_summary(cap1000_raw, None),
+            _capacity_1000_summary(cap1000_raw, Path(args.baseline_capacity_1000_cpu)),
         ),
-        "capacity_400_600_800": _wrap_baseline_profile(
+        "capacity_400_600_800": _raw_wrapper_many(
             "capacity_400_600_800",
-            cap_profile_raws["400"],
+            cap_profile_raws,
             _capacity_400_600_800_summary(cap_profile_raws),
+            baseline=True,
         ),
         "task_50x50": _wrap_baseline_profile(
             "task_50x50", task_raw, _tool_summary(task_raw)
@@ -555,6 +618,7 @@ def main() -> int:
     parser.add_argument("--baseline-single-run1-raw", required=True)
     parser.add_argument("--baseline-single-run2-raw", required=True)
     parser.add_argument("--baseline-capacity-1000-raw", required=True)
+    parser.add_argument("--baseline-capacity-1000-cpu", required=True)
     parser.add_argument("--baseline-capacity-400-raw", required=True)
     parser.add_argument("--baseline-capacity-600-raw", required=True)
     parser.add_argument("--baseline-capacity-800-raw", required=True)

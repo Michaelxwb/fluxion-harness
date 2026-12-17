@@ -134,6 +134,8 @@ RUNTIME_MAINTENANCE_METRIC: Final = "runtime_maintenance_total"
 EVENT_STREAM_HINT_METRIC: Final = "event_stream_hint_total"
 #: 共享追尾的关键路径（唤醒/补查/游标分型/窗口重建）：慢消费者重建不静默。
 EVENT_TAIL_HUB_METRIC: Final = "event_tail_hub_total"
+#: RuntimeWakeupHint 定向提示：按封闭 topic/event 区分通知、跨进程接收、被提示唤醒与超时兜底。
+RUNTIME_WAKEUP_HINT_METRIC: Final = "runtime_wakeup_hint_total"
 #: 回复增量：真实产出与旧尝试迟到输出被围栏是不同样本（design §3.6）。
 REPLY_DELTA_METRIC: Final = "reply_delta_total"
 #: 工具审计幂等：写入与重放跳过（保留原行）都可对账。
@@ -308,6 +310,9 @@ TailHubOutcome = Literal[
     "cursor_expired",
     "hint_failure",
 ]
+#: RuntimeWakeupHint topic/event 封闭词表（进程内低基数提示计数）。
+WakeupTopic = Literal["continuation", "late_results", "control", "delivery", "memory"]
+WakeupEvent = Literal["notify", "remote", "woken", "timeout"]
 #: 独立维护循环名的封闭词表（`runtime_maintenance_total` 的 label 取值）。
 RuntimeLoop = Literal[
     "resume",
@@ -602,6 +607,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         ("outcome",),
         "Shared event tail hub by bounded outcome (wakeup/fallback/cursor/rebuild)",
     ),
+    (
+        RUNTIME_WAKEUP_HINT_METRIC,
+        COUNTER,
+        ("topic", "event"),
+        "Runtime wakeup hint by bounded topic and event (notify/remote/woken/timeout)",
+    ),
     (REPLY_DELTA_METRIC, COUNTER, ("status",), "Reply deltas by outcome (emitted/fenced)"),
     (
         TOOL_AUDIT_METRIC,
@@ -681,6 +692,11 @@ def record_counter(name: str, amount: float = 1.0, labels: Mapping[str, str] | N
 def record_outcome(name: str, status: str, labels: Mapping[str, str] | None = None) -> None:
     """按 `{status}` 记一次结果；status 取审计表口径（`OK`/`FAILED`）或 catalog 错误码。"""
     inc_counter(name, 1, {**(labels or {}), "status": status})
+
+
+def record_wakeup_hint(topic: WakeupTopic, event: WakeupEvent) -> None:
+    """RuntimeWakeupHint 定向提示计数：label 只取封闭 topic/event，无资源 ID。"""
+    record_counter(RUNTIME_WAKEUP_HINT_METRIC, 1, {"topic": topic, "event": event})
 
 
 def record_tail_outcome(outcome: TailHubOutcome) -> None:

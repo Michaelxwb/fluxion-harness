@@ -319,6 +319,104 @@ async def test_cleanup_uses_skip_locked_without_waiting_for_inflight_reference(
             assert result == 0
 
 
+class _DelayedCleanupSession:
+    """Widen the READ COMMITTED window after the candidate SELECT establishes its snapshot."""
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+
+    async def scalars(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        text = str(statement)
+        if "runtime_snapshot" in text and "FOR UPDATE" in text:
+            statement = statement.where(
+                sa.text("(SELECT 1 FROM pg_sleep(0.8)) IS NOT NULL")
+            )
+        return await self._session.scalars(statement, *args, **kwargs)
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        return await self._session.execute(statement, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+async def test_cleanup_delete_rechecks_references_committed_after_select_snapshot(
+    isolated_datastore,
+) -> None:
+    factory = get_session_factory()
+    now = datetime.now(UTC)
+    tenant_id = f"tenant-race-{uuid.uuid4().hex}"
+    conversation_id, user_id, agent_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with factory() as session, session.begin():
+        stored = await RuntimeSnapshotStore(session).insert_shared(
+            build_snapshot(tenant_id=tenant_id, resolved=_resolved(instructions="race"))
+        )
+        await session.execute(
+            sa.update(RuntimeSnapshot)
+            .where(RuntimeSnapshot.id == stored.id)
+            .values(create_time=now - timedelta(days=2))
+        )
+        session.add(
+            Conversation(
+                id=conversation_id,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                agent_id=agent_id,
+            )
+        )
+
+    async def run_cleanup() -> int:
+        async with factory() as cleaner:
+            async with cleaner.begin():
+                return await cleanup_unreferenced_snapshots(
+                    _DelayedCleanupSession(cleaner),
+                    tenant_id=tenant_id,
+                    older_than=now - timedelta(days=1),
+                )
+
+    cleanup_task = asyncio.create_task(run_cleanup())
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while True:
+        async with factory() as probe:
+            active = await probe.scalar(
+                sa.text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE state = 'active' AND query LIKE '%pg_sleep(0.8)%'"
+                )
+            )
+        if int(active or 0) > 0:
+            break
+        assert asyncio.get_running_loop().time() < deadline, "cleanup SELECT did not enter delay"
+        await asyncio.sleep(0.01)
+
+    async with factory() as creator, creator.begin():
+        await creator.execute(sa.text("SET LOCAL lock_timeout = '1500ms'"))
+        await RuntimeSnapshotStore(creator).lock_reference(stored.id, tenant_id)
+        creator.add(
+            RunRecord(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                agent_id=agent_id,
+                snapshot_id=stored.id,
+                status="COMPLETED",
+                input_text="race reference",
+                trace_id=uuid.uuid4().hex,
+            )
+        )
+
+    removed = await asyncio.wait_for(cleanup_task, timeout=5)
+    assert removed == 0
+    async with factory() as session:
+        assert await session.get(RuntimeSnapshot, stored.id) is not None
+        references = await session.scalar(
+            sa.select(sa.func.count())
+            .select_from(RunRecord)
+            .where(RunRecord.snapshot_id == stored.id)
+        )
+    assert references == 1
+
+
 async def test_two_runs_with_identical_content_share_one_snapshot_row(
     client: AsyncClient,
     tenant,

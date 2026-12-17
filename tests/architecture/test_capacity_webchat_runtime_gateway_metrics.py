@@ -121,6 +121,7 @@ ALLOWED_LABEL_NAMES = frozenset(
         "service",
         "pool",
         "stage",
+        "topic",
         "workload",
         "loop",
         "caller",
@@ -408,6 +409,10 @@ def test_b298_runtime_catalog_covers_model_admission_stream_delivery_and_retenti
     assert catalog[runtime_metrics.RUNTIME_MAINTENANCE_METRIC] == ("counter", ("loop", "status"))
     assert catalog[runtime_metrics.EVENT_STREAM_HINT_METRIC] == ("counter", ("status",))
     assert catalog[runtime_metrics.EVENT_TAIL_HUB_METRIC] == ("counter", ("outcome",))
+    assert catalog[runtime_metrics.RUNTIME_WAKEUP_HINT_METRIC] == (
+        "counter",
+        ("topic", "event"),
+    )
     assert catalog[runtime_metrics.REPLY_DELTA_METRIC] == ("counter", ("status",))
     assert catalog[runtime_metrics.TOOL_AUDIT_METRIC] == ("counter", ("status",))
     assert catalog[runtime_metrics.CHANNEL_DELIVERY_METRIC] == ("counter", ("status",))
@@ -452,6 +457,12 @@ def test_b298_label_values_are_closed_bounded_enums() -> None:
         tail_outcomes
     )
     assert len(tail_outcomes) <= 8, f"tail hub outcome 词表必须封闭（当前 {sorted(tail_outcomes)}）"
+
+    wake_topics = set(get_args(runtime_metrics.WakeupTopic))
+    assert wake_topics <= {"continuation", "late_results", "control", "delivery", "memory"}
+    assert len(wake_topics) <= 8
+    wake_events = set(get_args(runtime_metrics.WakeupEvent))
+    assert wake_events == {"notify", "remote", "woken", "timeout"}
 
     loops = set(get_args(runtime_metrics.RuntimeLoop))
     assert {"reaper", "deadline", "execution_slot", "delivery", "retention"} <= loops

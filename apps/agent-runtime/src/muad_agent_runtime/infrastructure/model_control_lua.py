@@ -522,23 +522,36 @@ local now, meta, gen = guard(KEYS[p.ki.meta])
 if not meta then return err('CONTROL_RECOVERING') end
 local key = KEYS[p.ki.settled_index]
 local limit = p.limit or 128
-local min_score = '-inf'
-local start_rank = 0
-if p.cursor_id ~= nil and p.cursor_id ~= cjson.null then
-  local rank = redis.call('ZRANK', key, p.cursor_id)
-  if rank then
-    -- 游标是尚未处理的下一批锚点：从锚点本身开始读取（不前进跳过它）。
-    start_rank = rank
-  elseif p.cursor_score ~= nil and p.cursor_score ~= cjson.null then
-    -- 锚点被外部删除时退回同 score 起点，仍由 LIMIT 保持有界，禁止无界同 score 扫描。
-    min_score = tostring(p.cursor_score)
-  end
-end
-local raw = redis.call(
-  'ZRANGEBYSCORE', key, min_score, now, 'WITHSCORES', 'LIMIT', start_rank, limit
-)
 local ids = {}
 local scores = {}
+local raw = {}
+local rank = nil
+if p.cursor_id ~= nil and p.cursor_id ~= cjson.null then
+  rank = redis.call('ZRANK', key, p.cursor_id)
+end
+if rank then
+  -- 锚点仍在：按 rank 直接做有界 ZRANGE，避免 ZRANGEBYSCORE 深 offset 线性跳过。
+  raw = redis.call(
+    'ZRANGE', key, rank, rank + limit - 1, 'WITHSCORES'
+  )
+  for i = 1, #raw, 2 do
+    local score = tonumber(raw[i + 1]) or 0
+    if score <= now then
+      ids[#ids + 1] = raw[i]
+      scores[#scores + 1] = score
+    end
+  end
+  return reply({ok = true, code = 'OK', due = ids, due_scores = scores})
+end
+local min_score = '-inf'
+if p.cursor_id ~= nil and p.cursor_id ~= cjson.null
+    and p.cursor_score ~= nil and p.cursor_score ~= cjson.null then
+  -- 锚点被外部删除时退回同 score 起点，仍由 LIMIT 保持有界，禁止无界同 score 扫描。
+  min_score = tostring(p.cursor_score)
+end
+raw = redis.call(
+  'ZRANGEBYSCORE', key, min_score, now, 'WITHSCORES', 'LIMIT', 0, limit
+)
 for i = 1, #raw, 2 do
   ids[#ids + 1] = raw[i]
   scores[#scores + 1] = tonumber(raw[i + 1])

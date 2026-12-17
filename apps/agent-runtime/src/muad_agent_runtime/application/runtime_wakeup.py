@@ -20,6 +20,8 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 
+from ..metrics import WakeupTopic, record_wakeup_hint
+
 logger = get_logger(__name__)
 
 RUNTIME_WAKEUP_CHANNEL = "muad:runtime:wakeup"
@@ -91,6 +93,7 @@ class RuntimeWakeupHint:
     async def notify(self, topic: str) -> None:
         """显式发布单个 topic 提示；发布失败只降级为本地/PG 兜底。"""
         self._require_topics((topic,))
+        record_wakeup_hint(cast(WakeupTopic, topic), "notify")
         self.wake_local(topic)
         if self._client is None:
             return
@@ -108,6 +111,7 @@ class RuntimeWakeupHint:
         if not validated:
             return
         for topic in validated:
+            record_wakeup_hint(cast(WakeupTopic, topic), "notify")
             self.wake_local(topic)
         if self._client is None:
             return
@@ -151,6 +155,7 @@ class RuntimeWakeupHint:
                             continue
                         topics = self._decode_topics(message.get("data"))
                         for topic in topics:
+                            record_wakeup_hint(cast(WakeupTopic, topic), "remote")
                             self.wake_local(topic)
             except asyncio.CancelledError:
                 raise
@@ -186,8 +191,12 @@ class RuntimeWakeupHint:
         waiters = self._waiters[_require_topic(topic)]
         waiters.add(waiter)
         try:
-            with contextlib.suppress(TimeoutError):
+            try:
                 await asyncio.wait_for(waiter.wait(), timeout)
+            except TimeoutError:
+                record_wakeup_hint(cast(WakeupTopic, topic), "timeout")
+            else:
+                record_wakeup_hint(cast(WakeupTopic, topic), "woken")
         finally:
             waiters.discard(waiter)
 

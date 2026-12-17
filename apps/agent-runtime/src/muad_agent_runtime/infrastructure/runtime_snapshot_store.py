@@ -237,6 +237,7 @@ class RuntimeSnapshotStore:
                     RuntimeSnapshot.id.in_(candidates),
                     RuntimeSnapshot.tenant_id == tenant_id,
                     RuntimeSnapshot.is_deleted.is_(False),
+                    ~referenced,
                 )
             )
             removed = int(result.rowcount or 0)

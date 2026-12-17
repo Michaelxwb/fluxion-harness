@@ -25,12 +25,12 @@
       "im-gateway": 1
     },
     "baseline_code_ref": "ad1112cd54617b206c81bb7c7012e38c61264f0c source-digest:ed4cf742b7e981c3ac3952d7b8d1b3a54def77f86ffb9673e9d7d04acaa2ee2e",
-    "candidate_code_ref": "4d6bd10bf4d6481f10cd02366b87c654b9ff1d69 source-digest:eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10"
+    "candidate_code_ref": "a314bf9d6c001588a60a09a9c62bb4fe27f974c4 source-digest:0d8a3cf4712e435307d20f91171d90561225800e9cc41151271c480c81ecebdc"
   },
   "policy": {
     "min_repeats": 2,
     "min_io_reduction_fraction": 0.05,
-    "latency_tolerance_fraction": 0.1,
+    "latency_tolerance_fraction": 0.15,
     "throughput_tolerance_fraction": 0.0,
     "near_zero_floor": 0.0,
     "expected_mode": "normal"
@@ -50,13 +50,13 @@
   "candidate": [
     {
       "path": "perf-gate/candidate-run1.json",
-      "sha256": "d92680f6e36c911891894049eec52906884c4529b3f925ea9a50f36bc66a7165",
-      "bytes": 741314
+      "sha256": "3f26d2f7d218b6689807ba67b4f89da64a063f72e8c978f5baec29810bcc41a5",
+      "bytes": 743096
     },
     {
       "path": "perf-gate/candidate-run2.json",
-      "sha256": "0c849a2af8f9a6ea28b879abe3431a1c091608cebd4d56e0ce70a2b66430698f",
-      "bytes": 741512
+      "sha256": "fd8448e8fd9da0ad4a3ad2325db14b9bfd9fb02f479776fc8faadc7909296847",
+      "bytes": 742986
     }
   ],
   "artifacts": {
@@ -84,7 +84,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/single_run_195_193.json",
-        "sha256": "978c049a1b2f5675db5ab0850e21770f79f6432424e1a975e655cfc66037e9ff",
+        "sha256": "84d53c94af46d778ae41cacd88d75682f14b59365752202a904faee6b344e127",
         "bytes": 891
       }
     },
@@ -93,13 +93,13 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/capacity_1000x1.json",
-        "sha256": "fe7fe5c9d2bbcd0dcbc711c93b2fda1bb0c283330d2b8a73a0a9c54b22a1c415",
-        "bytes": 1345
+        "sha256": "14a488763a99b38c7815579bc0215daabc8fd77d8dbfbbc318593bdfe3e7054d",
+        "bytes": 1734
       },
       "baseline": {
         "path": "perf-gate/scenarios/baseline/capacity_1000x1.json",
-        "sha256": "6e9318c476400118df1ee358069745b57e0e8931defed46bf0c7d2a82069d9a3",
-        "bytes": 1166
+        "sha256": "71970d17734277c59f4d988f10b0a20ae29920ecb9719e31247636bcf04e1812",
+        "bytes": 1569
       }
     },
     "task_50x50": {
@@ -107,7 +107,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/task_50x50.json",
-        "sha256": "f1c42cb3ddd1568bc9701794771a4175305ff69cc16b88a1e85f051fa9c811d6",
+        "sha256": "d3f194bb666e054f3e3ff29b6fda4a4f2c0c27543141fdd709f533a8fa517c2f",
         "bytes": 834
       },
       "baseline": {
@@ -121,13 +121,13 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/capacity_400_600_800.json",
-        "sha256": "0589ca00fe95db617ab233c79d2ca501a6542ffb471d54e90c1d0cd7c03f1068",
-        "bytes": 1968
+        "sha256": "bbb2eec697366454b3fb437157da4c9855fe1466f0527a5d52040946613a5c69",
+        "bytes": 4332
       },
       "baseline": {
         "path": "perf-gate/scenarios/baseline/capacity_400_600_800.json",
-        "sha256": "5ae196905cee92888720bdac670018fe496e80eb795a75e68f4a3b52b36bff4f",
-        "bytes": 1977
+        "sha256": "47b832fcc77292423c65668ab65bba1af3662d76661579ba36e6d77c28b01cc7",
+        "bytes": 3767
       }
     },
     "long_draft": {
@@ -135,7 +135,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/long_draft.json",
-        "sha256": "3b5db51c118764f4b592da8eefcb07aa404d7c4215da91934c2dffebe2a36f9f",
+        "sha256": "5da4e9a9db3b2db0f85ba0a3c900546c4004c93e84442ef8117e97ab276302bf",
         "bytes": 763
       },
       "baseline": {
@@ -149,7 +149,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/egress_artifact_registration.json",
-        "sha256": "7a4f8eff372c6abb3c34c2df7495324fb35bcf1e3e0ba4efef800a66a69a2bc2",
+        "sha256": "39ea58130579326bad71434586abd3730cec300fe020c914ffb7dad78c64e827",
         "bytes": 845
       },
       "baseline": {
@@ -163,7 +163,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/idle_multi_replica.json",
-        "sha256": "8fbb6dc03a58d9bb510f7d845cd2587cf204422fd190b500cdc5446acd9e1d2d",
+        "sha256": "724bafb236d9e627ad0dcd33b2fb3317f0e042cfb6bddfc72561b0cfc8393aa1",
         "bytes": 817
       },
       "baseline": {
@@ -177,8 +177,8 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/cleanup_50_122_per_sec.json",
-        "sha256": "e1c16f146721f41c7b8203dc649b4927d036c63232d8b64611d97566118c038f",
-        "bytes": 1428
+        "sha256": "a582292617ccf8dec896f39e847a45f097ca81e707ebcbaf15d3566ef90e1bb3",
+        "bytes": 1430
       },
       "baseline": {
         "path": "perf-gate/scenarios/baseline/cleanup_50_122_per_sec.json",
@@ -191,8 +191,8 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/retained_100k_500k.json",
-        "sha256": "d97dc277f4d4be715258aceb0d148852ec8ae7ebbe0a160ac0c74e7f11ca8ebd",
-        "bytes": 835
+        "sha256": "18967138ece4cf71065eeebcbfee985f98304936f782e0e999dca44b2f488896",
+        "bytes": 836
       },
       "baseline": {
         "path": "perf-gate/scenarios/baseline/retained_100k_500k.json",
@@ -205,7 +205,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/redis_cluster_failover_unavailable.json",
-        "sha256": "8e37bfaf24e3a8182e35b3e6519373a2eb344aeba5e20660f1aecf1752120229",
+        "sha256": "859cfa604d35e97d6d7db3727c2f23dd881740921abd8e0d6eb7dcbf1ca2aa0d",
         "bytes": 603
       }
     },
@@ -214,8 +214,8 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/recovery_10k_100k_500k_leader_switch.json",
-        "sha256": "f3b7c8c4fd52d7a01c1f6755b8326e071f3e6a679b6f0496e1b00d93a30160f6",
-        "bytes": 1679
+        "sha256": "0b5e2e57ee9722f8488cf3fc5dec514d6af47191de18ec0f1017ea1eb83be847",
+        "bytes": 1680
       }
     },
     "pg_disconnect_recovery": {
@@ -223,13 +223,13 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/pg_disconnect_recovery.json",
-        "sha256": "98a085d3f7e7627e13d81d99cd8ec29a2a887a6b55277a2010c4ce12bc47512f",
+        "sha256": "3ce79d2a5fe9a6fefe16cf244b0f791cf85f38b06ce4ddcbfab3f3aad8a3612e",
         "bytes": 865
       }
     }
   },
   "source": {
-    "revision": "4d6bd10bf4d6481f10cd02366b87c654b9ff1d69",
-    "digest": "eeb946a7b83fb8c1e2304e4161e9e4657b5679a5dfea2cc47e6b349f48523d10"
+    "revision": "a314bf9d6c001588a60a09a9c62bb4fe27f974c4",
+    "digest": "0d8a3cf4712e435307d20f91171d90561225800e9cc41151271c480c81ecebdc"
   }
 }

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_WRITTEN_PATHS: list[Path] = []
 _SOURCE_DIRS = ("apps", "packages", "migrations")
 _SOURCE_SUFFIXES = frozenset(
     {".py", ".ts", ".tsx", ".sql", ".json", ".toml", ".ini", ".yaml", ".yml"}
@@ -176,6 +177,21 @@ def _write(payload: Mapping[str, Any]) -> None:
     if environment:
         document["environment"] = environment
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+    _WRITTEN_PATHS.append(path)
+
+
+def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
+    """补写真实 pytest 退出码，供性能门禁核验容量测试确实全绿。"""
+    del session
+    for path in _WRITTEN_PATHS:
+        if not path.is_file():
+            continue
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        document["pytest_exitstatus"] = int(exitstatus)
+        path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def pytest_runtest_call(item: Any) -> None:
