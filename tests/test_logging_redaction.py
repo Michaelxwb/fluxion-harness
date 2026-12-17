@@ -165,3 +165,41 @@ def test_configure_logging_writes_extra_fields_and_redacts_them(tmp_path):
     line = text.strip().splitlines()[-1]
     assert 'schedule_id=sch-1' in line
     assert 'api_key=***' in line
+
+
+def test_redact_text_masks_structured_quoted_credentials_and_pem() -> None:
+    json_line = 'KeyError: "access_token":"DUMMY_A","display":"visible"'
+    redacted = redact_text(json_line)
+    assert "DUMMY_A" not in redacted
+    assert '"access_token":"***"' in redacted
+    assert "visible" in redacted
+
+    quoted = redact_text("access_token='DUMMY_B' password=plain")
+    assert "DUMMY_B" not in quoted and "plain" not in quoted
+
+    pem = "before\n-----BEGIN PRIVATE KEY-----\nPEM_BODY_SECRET\n-----END PRIVATE KEY-----\nafter"
+    redacted_pem = redact_text(pem)
+    assert "PEM_BODY_SECRET" not in redacted_pem
+    assert "before" in redacted_pem and "after" in redacted_pem
+
+
+def test_redact_text_masks_every_cookie_pair_and_keeps_attributes() -> None:
+    cookie = redact_text("Cookie: first=SECRET1; second=SECRET2; third=SECRET3")
+    assert "SECRET1" not in cookie and "SECRET2" not in cookie and "SECRET3" not in cookie
+    set_cookie = redact_text(
+        "Set-Cookie: muad_chat_session=SECRET1; Path=/; HttpOnly; SameSite=strict"
+    )
+    assert "SECRET1" not in set_cookie
+    assert "Path=/" in set_cookie and "HttpOnly" in set_cookie
+
+
+def test_redact_value_keeps_diagnostic_token_counts() -> None:
+    redacted = redact_value(
+        {"input_tokens": 3, "output_tokens": 4, "token_coverage": 1.0, "credentials": "masked"}
+    )
+    assert redacted == {
+        "input_tokens": 3,
+        "output_tokens": 4,
+        "token_coverage": 1.0,
+        "credentials": "masked",
+    }

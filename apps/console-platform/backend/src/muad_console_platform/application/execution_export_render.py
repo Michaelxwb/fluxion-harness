@@ -10,29 +10,12 @@ import csv
 import hashlib
 import io
 import json
-import re
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-REDACTED = "***"
-
-#: Credential keys, deliberately excluding diagnostic token-count keys.
-_CREDENTIAL_KEY = re.compile(
-    r"(^|_)(authorization|cookie|set_cookie|api_key|apikey|access_token|refresh_token|"
-    r"id_token|secret|password|passwd|credential|private_key|client_secret|bot_secret|"
-    r"mcp_secret|session_token|dsn|database_url|muad_chat_session|muad_chat_csrf)($|_)",
-    re.IGNORECASE,
-)
-_CREDENTIAL_TEXT = re.compile(
-    r"(?P<key>authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|"
-    r"refresh[_-]?token|id[_-]?token|secret|password|passwd|private[_-]?key|"
-    r"client[_-]?secret|bot[_-]?secret|mcp[_-]?secret|session[_-]?token|dsn|database_url)"
-    r"(?P<sep>\s*[:=]\s*)(?P<value>[^\s,;&'\"]+)",
-    re.IGNORECASE,
-)
-_BEARER = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+from muad_logging.redaction import REDACTED, is_sensitive_key, redact_text
 
 ZIP_FILES = (
     "report.json",
@@ -66,10 +49,7 @@ class RenderedExport:
 
 
 def _looks_credential_key(key: str) -> bool:
-    lowered = key.lower()
-    if lowered in {"input_tokens", "output_tokens", "max_tokens", "token_coverage"}:
-        return False
-    return bool(_CREDENTIAL_KEY.search(lowered))
+    return is_sensitive_key(key)
 
 
 def _masked_value(value: Any) -> str:
@@ -80,8 +60,7 @@ def _masked_value(value: Any) -> str:
 
 
 def _mask_text(value: str) -> str:
-    value = _BEARER.sub(lambda match: f"{match.group('scheme')} {REDACTED}", value)
-    return _CREDENTIAL_TEXT.sub(lambda match: f"{match.group('key')}{match.group('sep')}{REDACTED}", value)
+    return redact_text(value)
 
 
 def mask_credentials(value: Any) -> Any:

@@ -66,7 +66,6 @@ async def suspend_memory_confirmation(
                 expires_at=proposal.expires_at,
             )
         )
-        mark_active_execution_yield()
         run.status, run.lease_owner, run.lease_until, run.update_time = STATUS_WAITING_INPUT, None, None, now
         # 题干先于 `run.stage` 写入（与 ask_user 同序）：订阅方看到等待阶段时，正文已经在
         # 会话里，可以立即退订；反过来会让网关多等一条永不发生的“非 stage”事件。
@@ -106,6 +105,7 @@ async def suspend_memory_confirmation(
             interrupt_id=request.interrupt_id,
             event_id=prompt_event_id,
         )
+    mark_active_execution_yield()
 
 
 async def _notify_waiting_confirmation(
@@ -263,7 +263,6 @@ async def release_lease_and_wait(
 ) -> None:
     run = await session.get(RunRecord, run_id)
     if run is not None:
-        mark_active_execution_yield()
         run.status = STATUS_WAITING_INPUT
         run.lease_owner = None
         run.lease_until = None

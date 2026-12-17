@@ -124,19 +124,10 @@ class WorkspaceShellTool:
         if not isinstance(cwd, str) or not cwd.strip():
             raise ToolError("COMMON_VALIDATION_ERROR", "cwd must be a non-empty string")
         timeout = self._timeout(arguments)
+        request = self._workspace_request(
+            command=command.strip(), cwd=cwd.strip(), timeout=timeout
+        )
         try:
-            request = WorkspaceShellRequest(
-                tenant_id=self._task.tenant_id,
-                user_id=str(self._task.actor_user_id),
-                agent_id=str(self._task.agent_id),
-                execution_id=str(self._task.id),
-                task_attempt=self._task.attempt,
-                command=command.strip(),
-                cwd=cwd.strip(),
-                timeout_sec=timeout,
-                run_id=str(self._task.source_run_id or ""),
-                task_id=str(self._task.id),
-            )
             if self._access and self.supports_platforms:
                 request = await self._access.bind(
                     request, self._task, call.call_id, tuple(arguments.get("platforms", ())),
@@ -168,6 +159,22 @@ class WorkspaceShellTool:
         return workspace_result(
             result, self._locale, outputs=[item.as_payload() for item in outputs],
             file_limit=MAX_CHANGED_FILE_PAYLOAD,
+        )
+
+    def _workspace_request(
+        self, *, command: str, cwd: str, timeout: float
+    ) -> WorkspaceShellRequest:
+        return WorkspaceShellRequest(
+            tenant_id=self._task.tenant_id,
+            user_id=str(self._task.actor_user_id),
+            agent_id=str(self._task.agent_id),
+            execution_id=str(self._task.id),
+            task_attempt=self._task.attempt,
+            command=command,
+            cwd=cwd,
+            timeout_sec=timeout,
+            run_id=str(self._task.source_run_id or ""),
+            task_id=str(self._task.id),
         )
 
     def _timeout(self, arguments: Mapping[str, Any]) -> float:

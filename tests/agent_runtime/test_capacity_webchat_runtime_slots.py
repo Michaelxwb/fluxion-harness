@@ -1062,7 +1062,8 @@ async def test_b232_heartbeat_stop_cancels_local_execution_and_releases_slot(
     factory = isolated_runtime
     monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 1)
     monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
-    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.05)
+    # 试验注入的失败等待执行器真正启动；预算必须覆盖准备阶段，不能用极小值把等待误判为耗尽。
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 5.0)
     tenant_id, agent_id, user_id = f"slots-{uuid.uuid4().hex[:12]}", uuid.uuid4(), uuid.uuid4()
     supervisor = ExecutionSupervisor(max_concurrency=1)
     started = asyncio.Event()
@@ -1272,6 +1273,7 @@ async def test_continuation_terminal_attempt_is_not_reclassified(
 
 async def test_b232_wait_transitions_mark_active_yield_for_heartbeat_race(
     isolated_runtime: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from muad_agent_runtime.application.async_tools.continuation_service import (
         ExecutionLifecycle,
@@ -1279,7 +1281,7 @@ async def test_b232_wait_transitions_mark_active_yield_for_heartbeat_race(
         reset_execution_lifecycle,
         try_wait,
     )
-    from muad_agent_runtime.application.checkpoint import release_lease_and_wait
+    from muad_agent_runtime.application.run_events import EventWriter
 
     factory = isolated_runtime
     source = await _seed_claimable_run(factory, with_skill=True)
@@ -1309,23 +1311,40 @@ async def test_b232_wait_transitions_mark_active_yield_for_heartbeat_race(
     assert decision == WaitDecision.WAIT
     assert lifecycle.active_yield is True
 
-    input_source = await _seed_claimable_run(factory)
-    input_claimed = await claim_continuation(
-        factory, instance_id=INSTANCE, lease_sec=60, run_id=input_source.run_id
+    # BTR-C07：事务回滚时不能留下 active_yield 保护（否则后续心跳失权被误判为主动交还）。
+    rollback_source = await _seed_claimable_run(factory, with_skill=True)
+    rollback_claimed = await claim_continuation(
+        factory, instance_id=INSTANCE, lease_sec=60, run_id=rollback_source.run_id
     )
-    assert input_claimed is not None
-    input_lifecycle = ExecutionLifecycle()
-    token = bind_execution_lifecycle(input_lifecycle)
+    assert rollback_claimed is not None
+    await reserve_operation(
+        factory,
+        _context(rollback_source),
+        skill=_context(rollback_source).skills[0],
+        input_data={},
+        call_id="call-rollback",
+        completion_mode=CompletionMode.JOIN,
+    )
+
+    async def fail_stage(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("stage write failed before commit")
+
+    monkeypatch.setattr(EventWriter, "append_run_stage", fail_stage)
+    rollback_lifecycle = ExecutionLifecycle()
+    token = bind_execution_lifecycle(rollback_lifecycle)
     try:
-        async with factory() as session, session.begin():
-            await release_lease_and_wait(
-                session,
-                run_id=input_claimed.id,
-                conversation_id=input_claimed.conversation_id,
+        with pytest.raises(RuntimeError, match="stage write failed"):
+            await try_wait(
+                factory,
+                ExecutionIdentity.of(rollback_claimed),
+                RunnerCheckpoint(turns=1),
+                assistant_text="working",
             )
     finally:
         reset_execution_lifecycle(token)
-    assert input_lifecycle.active_yield is True
+    assert rollback_lifecycle.active_yield is False
+    state = await _run_state(factory, rollback_source.run_id)
+    assert state.status == "RUNNING" and state.lease_owner == INSTANCE
 
 
 class _CapacitySettingsClient:

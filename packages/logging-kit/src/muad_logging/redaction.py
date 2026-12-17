@@ -16,27 +16,99 @@ REDACTED = "***"
 #: `Cookie: muad_chat_session=…; muad_chat_csrf=…` 里 `cookie` 这个前缀键只吃掉第一对，第二对
 #: 不在任何前缀键之下（2026-10-18 TASK-045 canary 反查：第二对曾原文照落日志）。
 _SENSITIVE_KEY = (
-    r"authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|refresh[_-]?token"
-    r"|id[_-]?token|secret|password|passwd|credential|private[_-]?key|token"
-    r"|muad[_-]?chat[_-]?session|muad[_-]?chat[_-]?csrf"
+    r"authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|apikey"
+    r"|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|password|passwd"
+    r"|credential|private[_-]?key|token|muad[_-]?chat[_-]?session|muad[_-]?chat[_-]?csrf"
+    r"|session[_-]?token|client[_-]?secret|bot[_-]?secret|mcp[_-]?secret"
+    r"|dsn|database_url"
 )
 _SENSITIVE_KEY_PATTERN = re.compile(_SENSITIVE_KEY, re.IGNORECASE)
+_KEY_TOKEN_PATTERN = re.compile(
+    rf"(?<![a-z0-9])(?:{_SENSITIVE_KEY})(?![a-z0-9])", re.IGNORECASE
+)
+_DIAGNOSTIC_TOKEN_KEYS = frozenset(
+    {"input_tokens", "output_tokens", "max_tokens", "token_coverage"}
+)
+_VALUE_PATTERN = r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;&\'"]+)'
 _KEY_VALUE_PATTERN = re.compile(
-    rf"(?P<key>{_SENSITIVE_KEY})(?P<sep>\s*[:=]\s*)(?P<value>[^\s,;&'\"]+)",
+    rf"(?P<key>{_SENSITIVE_KEY})(?P<sep>\s*[:=]\s*)(?P<value>{_VALUE_PATTERN})",
+    re.IGNORECASE,
+)
+_JSON_CREDENTIAL_PATTERN = re.compile(
+    rf"(?P<keyquote>[\"'])(?P<key>{_SENSITIVE_KEY})(?P=keyquote)"
+    rf"(?P<sep>\s*:\s*)(?P<value>{_VALUE_PATTERN})",
     re.IGNORECASE,
 )
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_AUTH_HEADER_PATTERN = re.compile(
+    r"(?P<key>\b(?:proxy-)?authorization)(?P<sep>\s*:\s*)"
+    r"(?P<value>(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+|[^\s,;]+)",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_PATTERN = re.compile(
+    r"(?im)^(?P<prefix>[ \t]*cookie[ \t]*:[ \t]*)(?P<value>[^\r\n]+)"
+)
+_COOKIE_PAIR_PATTERN = re.compile(r"(?P<name>[^=;\s]+)=(?P<value>[^;]*)")
+_SET_COOKIE_PATTERN = re.compile(
+    r"(?im)^(?P<prefix>[ \t]*set-cookie[ \t]*:[ \t]*)(?P<name>[^=;\s]+)=(?P<value>[^;]*)"
+)
+_PEM_PRIVATE_KEY_PATTERN = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+
+
+def is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    if lowered in _DIAGNOSTIC_TOKEN_KEYS:
+        return False
+    return bool(_KEY_TOKEN_PATTERN.search(lowered))
+
+
+def _mask_value_literal(value: str) -> str:
+    if len(value) >= 2 and value[0] in {'"', "'"} and value[-1] == value[0]:
+        return f"{value[0]}***{value[0]}"
+    return "***"
+
+
+def _mask_cookie_header(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    masked = _COOKIE_PAIR_PATTERN.sub(
+        lambda item: f"{item.group('name')}=***", match.group("value")
+    )
+    return prefix + masked
 
 
 def redact_text(value: str) -> str:
+    value = _PEM_PRIVATE_KEY_PATTERN.sub("***", value)
+    value = _JSON_CREDENTIAL_PATTERN.sub(
+        lambda match: (
+            f"{match.group('keyquote')}{match.group('key')}{match.group('keyquote')}"
+            f"{match.group('sep')}{_mask_value_literal(match.group('value'))}"
+        ),
+        value,
+    )
+    value = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, value)
+    value = _SET_COOKIE_PATTERN.sub(
+        lambda match: f"{match.group('prefix')}{match.group('name')}=***", value
+    )
+    value = _AUTH_HEADER_PATTERN.sub(
+        lambda match: f"{match.group('key')}{match.group('sep')}***", value
+    )
     value = _AUTH_SCHEME_PATTERN.sub(lambda match: f"{match.group('scheme')} {REDACTED}", value)
-    return _KEY_VALUE_PATTERN.sub(lambda match: f"{match.group('key')}{match.group('sep')}{REDACTED}", value)
+    return _KEY_VALUE_PATTERN.sub(
+        lambda match: (
+            f"{match.group('key')}{match.group('sep')}"
+            f"{_mask_value_literal(match.group('value'))}"
+        ),
+        value,
+    )
 
 
 def redact_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {
-            key: REDACTED if _SENSITIVE_KEY_PATTERN.search(str(key)) else redact_value(item)
+            key: REDACTED if is_sensitive_key(str(key)) else redact_value(item)
             for key, item in value.items()
         }
     if isinstance(value, list):
@@ -60,6 +132,6 @@ class RedactionFilter(logging.Filter):
         # 直接写进日志文件（2026-10-03 review）。
         for key, value in extra_fields(record).items():
             record.__dict__[key] = (
-                REDACTED if _SENSITIVE_KEY_PATTERN.search(key) else redact_value(value)
+                REDACTED if is_sensitive_key(key) else redact_value(value)
             )
         return True

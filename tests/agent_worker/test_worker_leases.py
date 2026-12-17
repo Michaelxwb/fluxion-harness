@@ -755,3 +755,161 @@ async def test_contract_violation_evidence_export_chain(tenant: TenantContext) -
     assert payload["failure_layer"] == "CONTENT"
     assert payload["exit_code"] == 2
     assert "KeyError" in payload["evidence_preview"]
+
+
+async def test_worker_renew_lock_wait_under_alternate_plan_respects_expiry(
+    tenant: TenantContext,
+) -> None:
+    for rejected_by in ("lease", "deadline"):
+        pg = await _now_pg(tenant)
+        lease_until = pg + timedelta(seconds=30 if rejected_by == "deadline" else 1)
+        deadline_at = pg + timedelta(seconds=1 if rejected_by == "deadline" else 30)
+        task = await persist_task(
+            tenant,
+            status="RUNNING",
+            attempt=1,
+            lease_owner="worker-a",
+            lease_epoch=1,
+            lease_until=lease_until,
+            deadline_at=deadline_at,
+        )
+        worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+        expiry = deadline_at if rejected_by == "deadline" else lease_until
+
+        def force_hash_plan(_session: object, _transaction: object, connection: object) -> None:
+            connection.execute(sa.text("SET LOCAL enable_nestloop = off"))  # type: ignore[attr-defined]
+            connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))  # type: ignore[attr-defined]
+
+        sa.event.listen(sa.orm.Session, "after_begin", force_hash_plan)
+        try:
+            async with tenant.session_factory() as holder:
+                transaction = await holder.begin()
+                holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+                await holder.execute(
+                    sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+                    {"id": task.id},
+                )
+                renewal_task = asyncio.create_task(
+                    worker._renew_lease(task.id, lease_epoch=1)
+                )
+                try:
+                    await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+                    assert not renewal_task.done()
+                    while await _now_pg(tenant) <= expiry:
+                        await asyncio.sleep(0.05)
+                    await transaction.rollback()
+                    renewal = await renewal_task
+                finally:
+                    if transaction.is_active:
+                        await transaction.rollback()
+                    if not renewal_task.done():
+                        renewal_task.cancel()
+        finally:
+            sa.event.remove(sa.orm.Session, "after_begin", force_hash_plan)
+
+        assert renewal.owned is False
+        assert renewal.expired is (rejected_by == "deadline")
+        stored = await fetch_task(tenant, task.id)
+        assert stored.lease_until == lease_until, "锁等待跨过期/期限后不得续租"
+
+
+async def _now_pg(tenant: TenantContext) -> datetime:
+    async with tenant.session_factory() as session:
+        value = await session.scalar(sa.select(sa.func.clock_timestamp()))
+    assert isinstance(value, datetime)
+    return value
+
+
+async def test_worker_evidence_redacts_secrets_through_pg_and_console_export(
+    tenant: TenantContext,
+) -> None:
+    import json
+
+    from muad_agent_worker.worker.execution_outcomes import interpret_execution
+    from muad_console_platform.application.execution_diagnosis import build_diagnosis
+    from muad_console_platform.application.execution_export_render import (
+        render_failures_csv,
+        render_json,
+        render_markdown,
+    )
+    from muad_console_platform.application.execution_export_view import build_report
+    from muad_console_platform.infrastructure.repositories.execution_export_repository import (
+        ExecutionExportBundle,
+        ExportSection,
+    )
+
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    secrets = ("DUMMY_JSON", "SAFE_FIRST", "COOKIE_SECOND", "PEM_PRIVATE_BODY")
+    stderr = (
+        'KeyError: "access_token":"DUMMY_JSON"\n'
+        "Cookie: first=SAFE_FIRST; second=COOKIE_SECOND\n"
+        "-----BEGIN PRIVATE KEY-----\nPEM_PRIVATE_BODY\n-----END PRIVATE KEY-----\n"
+    )
+    outcome = interpret_execution(
+        {
+            "status": "FAILED",
+            "stderr": stderr,
+            "stdout": "",
+            "result": None,
+            "exit_code": 2,
+        },
+        now=_now(),
+    )
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    raw_db = json.dumps(failed.payload_json)
+    for secret in secrets:
+        assert secret not in raw_db, f"敏感字段进入 PostgreSQL TaskEvent: {secret}"
+
+    rows = tuple(
+        {
+            "id": event.id,
+            "entity_id": event.entity_id,
+            "entity_type": event.entity_type,
+            "seq": event.seq,
+            "event_type": event.event_type,
+            "payload_json": event.payload_json,
+            "create_time": event.create_time.isoformat(),
+        }
+        for event in events
+    )
+    record = {
+        "id": str(task.id),
+        "source_run_id": None,
+        "status": "FAILED",
+        "error_code": "SKILL_EXECUTION_FAILED",
+        "error_message": "failed",
+        "finished_at": _now().isoformat(),
+        "execution_snapshot_json": {},
+        "snapshot_hash": "sha256:" + "a" * 64,
+    }
+    bundle = ExecutionExportBundle(
+        kind="TASK",
+        record=record,
+        sections={
+            "task.task_execution": ExportSection(status="ok", rows=(record,)),
+            "task.task_event": ExportSection(status="ok", rows=rows),
+        },
+        database_snapshot={"snapshot_time": _now().isoformat()},
+    )
+    report = build_report(bundle, build_diagnosis(bundle))
+    exported = "\n".join(
+        [
+            render_json(report).decode("utf-8"),
+            render_markdown(report),
+            render_failures_csv(report),
+        ]
+    )
+    for secret in secrets:
+        assert secret not in exported, f"敏感字段进入 Console 导出: {secret}"

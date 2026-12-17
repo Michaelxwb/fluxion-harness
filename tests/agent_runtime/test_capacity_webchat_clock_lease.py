@@ -1138,3 +1138,55 @@ async def test_b235_task_deadline_freeze_uses_pg_clock(
     assert abs(task.not_before - pg) <= CLOCK_TOLERANCE
     assert task.not_before < pg + SKEW_FAST, "期限冻结不得跟随进程钟"
     assert materials.calls == [tenant_id], "触发边界按租户取一次准入材料"
+
+
+async def test_b235_renew_lock_wait_under_alternate_plan_does_not_resurrect_expiry(
+    runtime_factory: async_sessionmaker[AsyncSession], async_tool_database: AsyncEngine
+) -> None:
+    """BTR-C01：切换 Hash Join 等执行计划后，锁后时间仍必须来自锁定行字段。"""
+    factory = runtime_factory
+    _context, _skill, run = await seed_submission(factory)
+    identity = ExecutionIdentity(run.tenant_id, run.id, INSTANCE_ID, 1)
+    for rejected_by in ("lease", "deadline"):
+        pg = await _pg_now(factory)
+        lease_until = pg + timedelta(seconds=30 if rejected_by == "deadline" else 1)
+        deadline_at = pg + timedelta(seconds=1 if rejected_by == "deadline" else 30)
+        await _set_run_lease(factory, run.id, lease_until=lease_until, deadline_at=deadline_at)
+        original_lease = (await _run_state(factory, run.id)).lease_until
+        assert original_lease is not None
+        expiry = deadline_at if rejected_by == "deadline" else lease_until
+
+        def force_hash_plan(_session: object, _transaction: object, connection: object) -> None:
+            connection.execute(sa.text("SET LOCAL enable_nestloop = off"))  # type: ignore[attr-defined]
+            connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))  # type: ignore[attr-defined]
+
+        sa.event.listen(sa.orm.Session, "after_begin", force_hash_plan)
+        try:
+            async with async_tool_database.connect() as holder:
+                transaction = await holder.begin()
+                holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+                await holder.execute(
+                    sa.text("SELECT id FROM runtime.run_record WHERE id = :id FOR UPDATE"),
+                    {"id": run.id},
+                )
+                task = asyncio.create_task(
+                    renew_execution(factory, identity, lease_sec=60)
+                )
+                try:
+                    await _wait_for_lock_waiter(
+                        async_tool_database, holder_pid=int(holder_pid)
+                    )
+                    assert not task.done()
+                    while await _pg_now(factory) <= expiry:
+                        await asyncio.sleep(0.05)
+                    await transaction.rollback()
+                    assert await task is False
+                finally:
+                    if transaction.is_active:
+                        await transaction.rollback()
+                    if not task.done():
+                        task.cancel()
+        finally:
+            sa.event.remove(sa.orm.Session, "after_begin", force_hash_plan)
+        state = await _run_state(factory, run.id)
+        assert state.lease_until == original_lease

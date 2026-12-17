@@ -281,10 +281,9 @@ async def _terminate(
             return
         raise SandboxUnavailable("sandbox termination not confirmed", started=True) from None
     _signal_group(process, signal.SIGTERM)
-    if await _wait_exit(wait_task):
-        return
+    await _wait_exit(wait_task)
     # 子进程自己退出但 setsid/双重 fork 的后代仍在组里时，SIGTERM 可能被忽略；
-    # 升级 SIGKILL 必须在组仍有成员时发出（组空了 killpg 会 ESRCH，无副作用）。
+    # 即使父进程已退出，也必须升级 SIGKILL 清理整组（组空了 killpg 会 ESRCH，无副作用）。
     _signal_group(process, signal.SIGKILL)
     if await _wait_exit(wait_task):
         return

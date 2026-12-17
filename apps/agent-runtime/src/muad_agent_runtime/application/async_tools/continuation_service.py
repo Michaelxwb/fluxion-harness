@@ -401,7 +401,6 @@ async def try_wait(
                 "intermediate_text": assistant_text,
             },
         )
-        mark_active_execution_yield()
         run.status, run.lease_owner, run.lease_until, run.update_time = (
             RunStatus.WAITING_TOOL,
             None,
@@ -415,6 +414,7 @@ async def try_wait(
             run_id=run.id,
             status=project_execution_status(run),
         )
+    mark_active_execution_yield()
     return WaitDecision.WAIT
 
 
@@ -436,7 +436,7 @@ async def renew_execution(
             lease_sec=float(lease_sec)
         )
         locked = (
-            select(RunRecord.id)
+            select(RunRecord.id, RunRecord.lease_until, RunRecord.deadline_at)
             .where(
                 RunRecord.id == identity.run_id,
                 RunRecord.tenant_id == identity.tenant_id,
@@ -447,13 +447,14 @@ async def renew_execution(
             )
             .with_for_update()
             .cte("locked")
+            .prefix_with("MATERIALIZED")
         )
         changed = await session.scalar(
             update(RunRecord)
             .where(
                 RunRecord.id == locked.c.id,
-                RunRecord.lease_until > instant,
-                (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > instant)),
+                locked.c.lease_until > instant,
+                (locked.c.deadline_at.is_(None) | (locked.c.deadline_at > instant)),
             )
             .values(
                 lease_until=instant + lease_delta,

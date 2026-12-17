@@ -169,7 +169,6 @@ class HumanQuestion:
                     expires_at=run.deadline_at,
                 )
             )
-            mark_active_execution_yield()
             run.status, run.lease_owner, run.lease_until, run.update_time = (
                 RunStatus.WAITING_INPUT,
                 None,
@@ -199,6 +198,7 @@ class HumanQuestion:
             await _notify_waiting_confirmation(
                 session, run=run, interrupt_id=request.interrupt_id, event_id=event_id
             )
+        mark_active_execution_yield()
 
 
 def _parse_options(raw: Any) -> list[dict[str, str]]:

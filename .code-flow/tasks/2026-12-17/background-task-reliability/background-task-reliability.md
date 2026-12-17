@@ -6,7 +6,7 @@
 
 [PRD](background-task-reliability.prd.md)
 
-本需求汇总 2026-12-17 线上后台任务失败分析与沙箱事故的全部问题：P-01~P-10 对应 FEAT-01~FEAT-07，详见 PRD §2.1。当前所有 TASK 为 draft，待修复阶段按依赖推进。
+本需求汇总 2026-12-17 线上后台任务失败分析与沙箱事故的全部问题：P-01~P-10 对应 FEAT-01~FEAT-07，详见 PRD §2.1。第一轮代码 Review 修复项（BTR-C01~C10）已收口，性能复测原始结果见 [background-task-reliability.perf.md](background-task-reliability.perf.md)。
 
 ## TASK-001: 修复 bwrap 沙箱僵尸进程泄漏与终止回收
 
@@ -67,6 +67,10 @@
 
 - [2026-12-17] created
 - [2026-12-17T15:40:28.952Z] started tests=9da72dd83bb1
+
+- [2026-12-18] Review 修复 BTR-C06：DevUnsafe 路径恢复“SIGTERM 后有界等待再 SIGKILL 整组”的完整清理（父进程先退出也不早返回）；bwrap 内层 PID1 确认路径保留锁后回收。补 DevUnsafe 忽略 SIGTERM 子进程回归测试；真实 bwrap E-02 回归通过。
+
+- [2026-12-18] Review 修复 BTR-C06：DevUnsafe 路径恢复“SIGTERM 后有界等待再 SIGKILL 整组”的完整清理（父进程先退出也不早返回）；bwrap 内层 PID1 确认路径保留锁后回收。补 DevUnsafe 忽略 SIGTERM 子进程回归测试；真实 bwrap E-02 回归通过。
 
 ### Verification
 
@@ -139,6 +143,10 @@
 
 - [2026-12-17] created
 - [2026-12-17T15:50:43.640Z] started tests=4967a8babdae
+
+- [2026-12-18] Review 修复 BTR-C02：共享 `muad_logging.redaction` 覆盖带引号 JSON 凭据、多段 Cookie、Set-Cookie、PEM 私钥并先脱敏再裁剪；Console `mask_credentials` 复用共享脱敏与键名判定；补真实 Worker→PostgreSQL→Console JSON/Markdown/CSV 导出脱敏集成测试及共享/Console 单测。
+
+- [2026-12-18] Review 修复 BTR-C02：共享 `muad_logging.redaction` 覆盖带引号 JSON 凭据、多段 Cookie、Set-Cookie、PEM 私钥并先脱敏再裁剪；Console `mask_credentials` 复用共享脱敏与键名判定；补真实 Worker→PostgreSQL→Console JSON/Markdown/CSV 导出脱敏集成测试及共享/Console 单测。
 
 ### Verification
 
@@ -215,6 +223,10 @@
 - [2026-12-17] created
 - [2026-12-17T15:55:22.133Z] started tests=f51e6ab93876
 - [2026-12-17] 复查结论：①4096 默认值在 `SharedSettings`/`SandboxLimits`/`factory` 与 ConfigMap 一致，架构测试锁定相等；TASK-001 已修根因（`--as-pid-1` + 内层回收），不再依赖抬高 4096 掩盖泄漏，保留 4096 不改。②Worker workspace `supports_platforms` 由 token 门控；缺失 token 时 schema 不暴露 platforms 且显式传参 fail closed；省略 platforms 的 `session-manager list-platforms` 可列出授权会话但不授予 state，显式越权被拒；补齐测试并把失败平台键加入错误文案。③Console `result_status=blocked/needs_attention` 已产出 `BUSINESS_ATTENTION` 且导出/渲染展示业务结果，补回归测试。④Worker `_renew_lease` 存在与 BTR-02 相同的等待行锁跨越租约后复活缺陷：改为锁定 CTE + 锁后 `clock_timestamp()` 判定并补真实 PG 行锁等待回归；b353 崩溃日志不可得，保留既有失约/回收/心跳停止回归。⑤既有声明套件全过。
+
+- [2026-12-18] Review 修复 BTR-C01（Worker）：`_renew_lease` 改为 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只对锁定字段做 PG 实际时间判断；单条 SQL/单往返；补默认与禁用 nestloop/mergejoin 执行计划下的租约/期限锁等待回归。
+
+- [2026-12-18] Review 修复 BTR-C01（Worker）：`_renew_lease` 改为 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只对锁定字段做 PG 实际时间判断；单条 SQL/单往返；补默认与禁用 nestloop/mergejoin 执行计划下的租约/期限锁等待回归。
 
 ### Verification
 
@@ -504,6 +516,10 @@
 - [2026-12-17T15:59:47.650Z] started tests=ac86137ee217
 - [2026-12-18] 实现方案 C：终态写入 `run_terminal_once_with_fast_retry` 首次+剩余固定预算内最多一次快速重试（终态总预算 2.0s，测试注入 0.15s 验证含慢操作/取消清理 <0.45s），非瞬时/失权/CAS/超时/IntegrityError 不重试；心跳 `_renew_lease_loop` 瞬时错误最多 3 次/1.0s 有界恢复，持续失败或失权取消本地执行且不写终态；`ExecutionLifecycle`（进程内、不落库）区分 WAITING 主动交还/终态提交与被动失权，continuation 外层不再把已尝试终态重新分类；心跳提前到 continuation 准备前覆盖并复用外部 heartbeat；正常路径终态 SQL 语句数与单次实现一致且无重试日志；本地槽释放 vs PG 准入（不同用户可立即执行、同用户/租户达上限需 Reaper）三场景回归通过。
 
+- [2026-12-18] Review 修复 BTR-C03/C04/C05/C07：终态事务提交与提交后通知/唤醒拆分（提交后 bounded，失败告警+指标，不改已提交终态/不重试）；终态恢复预算为取消清理预留时间并覆盖慢取消/慢回滚；瞬时错误按连接失效证据分类（connection_invalidated/明确异常/SQLSTATE 证据），恢复重试加轻量抖动；主动挂起保护改为事务提交成功后设置，回滚撤销；补对应回归。
+
+- [2026-12-18] Review 修复 BTR-C03/C04/C05/C07：终态事务提交与提交后通知/唤醒拆分（提交后 bounded，失败告警+指标，不改已提交终态/不重试）；终态恢复预算为取消清理预留时间并覆盖慢取消/慢回滚；瞬时错误按连接失效证据分类（connection_invalidated/明确异常/SQLSTATE 证据），恢复重试加轻量抖动；主动挂起保护改为事务提交成功后设置，回滚撤销；补对应回归。
+
 ### Verification
 
 - 尚未执行
@@ -590,6 +606,10 @@
 
 - [2026-12-17] created
 - [2026-12-17T15:45:56.628Z] started tests=2a6afe3429b2
+
+- [2026-12-18] Review 修复 BTR-C01（Runtime）：`renew_execution` 使用 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层基于锁定字段判定，不再依赖目标表扫描计划；补默认与 Hash Join 强制计划下的租约/期限锁等待回归。
+
+- [2026-12-18] Review 修复 BTR-C01（Runtime）：`renew_execution` 使用 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层基于锁定字段判定，不再依赖目标表扫描计划；补默认与 Hash Join 强制计划下的租约/期限锁等待回归。
 
 ### Verification
 

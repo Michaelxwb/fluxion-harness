@@ -43,9 +43,12 @@ JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 
 class RunSourceRef(Protocol):
-    id: UUID
-    tenant_id: str
-    conversation_id: UUID
+    @property
+    def id(self) -> UUID: ...
+    @property
+    def tenant_id(self) -> str: ...
+    @property
+    def conversation_id(self) -> UUID: ...
 
 
 async def lock_run_source(

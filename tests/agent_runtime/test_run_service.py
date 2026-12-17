@@ -43,7 +43,7 @@ from muad_contracts import (
     RunStatus,
 )
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DisconnectionError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
@@ -1181,11 +1181,22 @@ class _HeartbeatSubject:
 
 
 def test_transient_db_error_classification() -> None:
-    assert is_transient_db_error(OperationalError("stmt", {}, Exception("db down"))) is True
+    from sqlalchemy.exc import DisconnectionError, InterfaceError
+
+    assert is_transient_db_error(OperationalError("stmt", {}, Exception("db down"))) is False
+    assert is_transient_db_error(InterfaceError("stmt", {}, Exception("bad"))) is False
     assert is_transient_db_error(IntegrityError("stmt", {}, Exception("dup"))) is False
     assert is_transient_db_error(ExecutionLeaseLost("lost")) is False
     assert is_transient_db_error(RuntimeError("business")) is False
     assert is_transient_db_error(TimeoutError("pool wait")) is False
+    assert is_transient_db_error(DisconnectionError("disconnected")) is True
+    assert is_transient_db_error(ConnectionResetError("reset")) is True
+
+    class _CannotConnectNowError(Exception):
+        sqlstate = "57P03"
+    _CannotConnectNowError.__module__ = "asyncpg.exceptions"
+    _CannotConnectNowError.__name__ = "CannotConnectNowError"
+    assert is_transient_db_error(_CannotConnectNowError("recovery")) is True
 
 
 async def test_terminal_fast_retry_retries_transient_once_and_returns() -> None:
@@ -1195,7 +1206,7 @@ async def test_terminal_fast_retry_retries_transient_once_and_returns() -> None:
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise OperationalError("stmt", {}, Exception("db down"))
+            raise DisconnectionError("db down")
         return "ok"
 
     result = await run_terminal_once_with_fast_retry(
@@ -1211,9 +1222,9 @@ async def test_terminal_fast_retry_success_and_failure_share_one_retry() -> None
     async def always_transient() -> str:
         nonlocal calls
         calls += 1
-        raise OperationalError("stmt", {}, Exception("db down"))
+        raise DisconnectionError("db down")
 
-    with pytest.raises(OperationalError):
+    with pytest.raises(DisconnectionError):
         await run_terminal_once_with_fast_retry(
             always_transient, run_id=uuid.uuid4(), operation_name="test"
         )
@@ -1234,30 +1245,57 @@ async def test_terminal_fast_retry_success_and_failure_share_one_retry() -> None
         assert calls == 1, f"{type(error).__name__} 不得重试"
 
 
-async def test_terminal_fast_retry_budget_bounds_attempts_and_cleanup(
+async def test_terminal_fast_retry_budget_covers_slow_cancellation_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from muad_agent_runtime.application import run_service as run_service_module
 
-    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_TOTAL_BUDGET_SEC", 0.15)
-    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_RETRY_DELAY_SEC", 0.01)
+    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_TOTAL_BUDGET_SEC", 0.4)
+    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_CLEANUP_RESERVE_SEC", 0.2)
     calls = 0
+    cleaned_up = False
 
-    async def slow_failure() -> str:
-        nonlocal calls
+    async def slow_cancel_cleanup() -> str:
+        nonlocal calls, cleaned_up
         calls += 1
-        await asyncio.sleep(0.08)
-        raise OperationalError("stmt", {}, Exception("db down"))
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.15)
+            cleaned_up = True
+            raise
+        return "never"
 
     started = time.monotonic()
-    with pytest.raises((TimeoutError, OperationalError)):
+    with pytest.raises(TimeoutError):
         await run_terminal_once_with_fast_retry(
-            slow_failure, run_id=uuid.uuid4(), operation_name="test"
+            slow_cancel_cleanup, run_id=uuid.uuid4(), operation_name="test"
         )
     elapsed = time.monotonic() - started
 
-    assert calls == 2
-    assert elapsed < 0.45, f"终态恢复预算未覆盖重试与等待：{elapsed:.3f}s"
+    assert calls == 1
+    assert cleaned_up is True
+    assert 0.34 <= elapsed <= 0.48, (
+        f"预算必须为取消清理预留时间且总耗时受总预算约束：{elapsed:.3f}s"
+    )
+
+async def test_terminal_fast_retry_does_not_retry_pool_saturation() -> None:
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    calls = 0
+
+    async def saturated() -> str:
+        nonlocal calls
+        calls += 1
+        raise PoolTimeout("connection pool timeout")
+
+    started = time.monotonic()
+    with pytest.raises(PoolTimeout):
+        await run_terminal_once_with_fast_retry(
+            saturated, run_id=uuid.uuid4(), operation_name="test"
+        )
+    assert calls == 1
+    assert time.monotonic() - started < 0.2
 
 
 async def test_heartbeat_transient_retry_succeeds_without_stop(
@@ -1273,7 +1311,7 @@ async def test_heartbeat_transient_retry_succeeds_without_stop(
         nonlocal failures
         if failures == 0:
             failures += 1
-            raise OperationalError("stmt", {}, Exception("db down"))
+            raise DisconnectionError("db down")
         return True
 
     subject = _HeartbeatSubject(renew)
@@ -1320,7 +1358,7 @@ async def test_heartbeat_persistent_failure_is_bounded_and_stops_execution(
 
 
 async def _always_raises_db(_run: Any) -> bool:
-    raise OperationalError("stmt", {}, Exception("db down"))
+    raise DisconnectionError("db down")
 
 
 async def test_heartbeat_non_transient_error_does_not_retry() -> None:
@@ -1416,14 +1454,14 @@ async def test_finalize_wrapper_claims_single_terminal_intent(
 
         async def always_transient(*_args: Any, **_kwargs: Any) -> Any:
             attempts.append("attempt")
-            raise OperationalError("stmt", {}, Exception("db down"))
+            raise DisconnectionError("db down")
 
         monkeypatch.setattr(service, "_finalize_run_once", always_transient)
         monkeypatch.setattr(service, "_finalize_failed_once", always_transient)
         lifecycle = ExecutionLifecycle()
         token = bind_execution_lifecycle(lifecycle)
         try:
-            with pytest.raises(OperationalError):
+            with pytest.raises(DisconnectionError):
                 await service._finalize_run(
                     await session.get(RunRecord, run_id), uuid.uuid4(), "done", agent_key="agent"
                 )

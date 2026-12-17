@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 import uuid
@@ -12,6 +13,11 @@ from typing import Any
 
 import pytest
 from muad_agent_runtime.application import run_service as run_service_module
+from muad_agent_runtime.application.async_tools.continuation_service import (
+    ExecutionLifecycle,
+    bind_execution_lifecycle,
+    reset_execution_lifecycle,
+)
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_service import RunService
@@ -278,7 +284,7 @@ async def test_finalize_failed_rolls_back_terminal_admission_and_events_together
 async def test_finalize_failed_retries_transient_error_once(
     tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import DisconnectionError
 
     seed = await _seed_run(tenant, counter=2)
     original = RunService._finalize_failed_once
@@ -296,7 +302,7 @@ async def test_finalize_failed_retries_transient_error_once(
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise OperationalError("UPDATE", {}, Exception("recovery in progress"))
+            raise DisconnectionError("recovery in progress")
         return await original(self, run, submission_id, exc, agent_key=agent_key, snapshot=snapshot)
 
     monkeypatch.setattr(RunService, "_finalize_failed_once", flaky)
@@ -322,7 +328,7 @@ async def test_finalize_failed_retries_transient_error_once(
 async def test_finalize_failed_two_transient_failures_leave_run_to_reaper(
     tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import DisconnectionError
 
     seed = await _seed_run(tenant, counter=2)
     calls = 0
@@ -330,13 +336,13 @@ async def test_finalize_failed_two_transient_failures_leave_run_to_reaper(
     async def always_down(self: RunService, *_args: Any, **_kwargs: Any) -> Any:
         nonlocal calls
         calls += 1
-        raise OperationalError("UPDATE", {}, Exception("recovery in progress"))
+        raise DisconnectionError("recovery in progress")
 
     monkeypatch.setattr(RunService, "_finalize_failed_once", always_down)
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, seed.run_id)
         service = _service(session, fake_resolve)
-        with pytest.raises(OperationalError):
+        with pytest.raises(DisconnectionError):
             await service._finalize_failed(
                 run, seed.submission_id, RuntimeError("boom"), agent_key="agent"
             )
@@ -355,7 +361,7 @@ async def test_finalize_failed_two_transient_failures_leave_run_to_reaper(
 async def test_finalize_run_retries_transient_error_once(
     tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import DisconnectionError
 
     seed = await _seed_run(tenant, counter=2)
     original = RunService._finalize_run_once
@@ -372,7 +378,7 @@ async def test_finalize_run_retries_transient_error_once(
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise OperationalError("UPDATE", {}, Exception("recovery in progress"))
+            raise DisconnectionError("recovery in progress")
         return await original(self, run, submission_id, final_text, agent_key=agent_key)
 
     monkeypatch.setattr(RunService, "_finalize_run_once", flaky)
@@ -424,7 +430,7 @@ async def test_finalize_run_normal_path_has_no_retry_or_extra_sql(
 async def test_finalize_run_replays_after_commit_response_lost(
     tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import DisconnectionError
 
     seed = await _seed_run(tenant, counter=2)
     original = RunService._finalize_run_once
@@ -442,7 +448,7 @@ async def test_finalize_run_replays_after_commit_response_lost(
         calls += 1
         event = await original(self, run, submission_id, final_text, agent_key=agent_key)
         if calls == 1:
-            raise OperationalError("COMMIT", {}, Exception("connection lost after commit"))
+            raise DisconnectionError("connection lost after commit")
         return event
 
     monkeypatch.setattr(RunService, "_finalize_run_once", lost_response)
@@ -466,4 +472,53 @@ async def test_finalize_run_replays_after_commit_response_lost(
             .select_from(ChannelNotification)
             .where(ChannelNotification.run_id == seed.run_id)
         ) == 1
+    assert await _counter(tenant.tenant_id) == 1
+
+
+async def test_finalize_post_commit_wake_delay_does_not_fail_committed_terminal(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_POST_COMMIT_NOTICE_BUDGET_SEC", 0.05)
+    seed = await _seed_run(tenant, counter=2)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        service = _service(session, fake_resolve)
+
+        async def slow_wake(*_args: Any, **_kwargs: Any) -> None:
+            await asyncio.sleep(3)
+
+        class _SlowPublisher:
+            async def publish(self, **_kwargs: Any) -> None:
+                await asyncio.sleep(3)
+
+        service._wake_tail = slow_wake  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            run_service_module, "get_notification_publisher", lambda: _SlowPublisher()
+        )
+        lifecycle = ExecutionLifecycle()
+        token = bind_execution_lifecycle(lifecycle)
+        try:
+            started = time.monotonic()
+            event = await service._finalize_run(
+                run, seed.submission_id, "done", agent_key="agent"
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            reset_execution_lifecycle(token)
+
+    assert event.type == "run.completed"
+    assert lifecycle.terminal_committed is True
+    assert elapsed < 0.5, f"提交后通知不得拖垮终态结算返回：{elapsed:.3f}s"
+    assert "run_post_commit_notice_failed" in caplog.text
+    async with get_session_factory()() as session:
+        saved = await session.get(RunRecord, seed.run_id)
+        assert saved is not None and saved.status == "COMPLETED"
+        assert await session.scalar(
+            select(func.count()).select_from(CanonicalEvent).where(CanonicalEvent.run_id == seed.run_id)
+        ) == 2
     assert await _counter(tenant.tenant_id) == 1

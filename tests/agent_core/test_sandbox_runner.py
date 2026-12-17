@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -639,3 +640,38 @@ async def test_cancel_reaps_process_group(tmp_path: Path) -> None:
 
     assert excinfo.value.code == "SANDBOX_CANCELLED"
     assert not _process_alive(int(marker.read_text(encoding="utf-8")))
+
+
+async def test_dev_unsafe_terminate_kills_term_ignoring_group_child(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    marker = workspace / "child.pid"
+    child_code = (
+        "import signal,time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    script = (
+        "import subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    spec = _spec(
+        tmp_path,
+        policy=_policy(dev_unsafe=True),
+        command=(sys.executable, "-c", script),
+        timeout_sec=0.5,
+    )
+    try:
+        with pytest.raises(SandboxTimeout):
+            await DevUnsafeRunner().run(spec)
+        child_pid = int(marker.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5.0
+        while _process_alive(child_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _process_alive(child_pid), "DevUnsafe 终止时遗漏忽略 SIGTERM 的进程组子进程"
+    finally:
+        if marker.exists():
+            child_pid = int(marker.read_text(encoding="utf-8"))
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(child_pid, signal.SIGKILL)

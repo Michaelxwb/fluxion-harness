@@ -297,4 +297,3 @@ class RunSubmissionService:
             "last_seq": row.last_seq,
             "status": row.status,
         }
-

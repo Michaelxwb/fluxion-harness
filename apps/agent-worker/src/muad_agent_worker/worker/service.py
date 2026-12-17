@@ -35,6 +35,8 @@ from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import ColumnElement, TextClause
+from sqlalchemy.sql.selectable import CTE
 
 from ..application.agentic.artifacts import preview_head_tail
 from ..application.agentic.async_results import (
@@ -90,6 +92,7 @@ from .execution_outcomes import (
     DEFAULT_WAIT_SEC,
     TASK_RESULT_UNVERIFIED,
     FailureDisposition,
+    FailureOutcome,
     OutcomeKind,
     TaskOutcome,
     classify_failure,
@@ -1112,15 +1115,7 @@ class WorkerLoop:
         result: dict[str, Any] | None = None,
         execution_started: bool | None = None,
     ) -> None:
-        """失败的收尾裁决：确定性错误直接终态；可重试形状按**冻结** retry_safety 分流。
-
-        冻结值来自 Task 的 execution snapshot（`budget.retry_safety`，未声明/未知一律
-        NON_RETRYABLE）：非幂等效果在响应丢失后不得自动重做，落 `TASK_RESULT_UNVERIFIED`
-        待核实，保留现场等待人工/业务确认（design §3.6「重试与外部副作用」）。
-
-        `execution_started=False` 是宿主确认命令未启动的例外：没有外部副作用，按可重试
-        失败计入任务预算；只有明确的 False 才放宽，None/True 保持原安全性分流。
-        """
+        """失败的收尾裁决：确定性错误直接终态；可重试形状按**冻结** retry_safety 分流。"""
         error_code, error_message, retryable = _describe_error(exc)
         outcome = classify_failure(
             retry_safety=task_retry_safety(task.execution_snapshot_json),
@@ -1129,38 +1124,56 @@ class WorkerLoop:
             retryable=retryable,
             execution_started=execution_started,
         )
-        evidence = (
-            {
-                "evidence_preview": exc.evidence_preview,
-                "output_truncated": exc.output_truncated,
-                "failure_layer": exc.failure_layer,
-                "exit_code": exc.exit_code,
-            }
-            if isinstance(exc, TaskExecutionError)
-            else {}
-        )
+        evidence_error = exc if isinstance(exc, TaskExecutionError) else None
         source_error_code = error_code if outcome.error_code != error_code else None
         async with self._session_factory() as session:
             async with session.begin():
                 moment = now if now is not None else await database_now(session)
                 await self._lock_parent(session, task)
-                if outcome.disposition is FailureDisposition.RETRY and task.attempt < task.max_attempts:
-                    if await self._schedule_retry(
-                        session, task, outcome.error_code, outcome.error_message, moment
-                    ):
-                        return
-                elif await self._mark_failed(
+                await self._apply_failure_disposition(
                     session,
                     task,
-                    outcome.error_code,
-                    outcome.error_message,
-                    moment,
+                    outcome,
+                    moment=moment,
                     result=result,
                     source_error_code=source_error_code,
-                    **evidence,
-                ):
-                    return
-                await self._mark_cancelled(session, task, moment)
+                    evidence_error=evidence_error,
+                )
+
+    async def _apply_failure_disposition(
+        self,
+        session: AsyncSession,
+        task: TaskExecution,
+        outcome: FailureOutcome,
+        *,
+        moment: datetime,
+        result: dict[str, Any] | None,
+        source_error_code: str | None,
+        evidence_error: TaskExecutionError | None,
+    ) -> None:
+        if (
+            outcome.disposition is FailureDisposition.RETRY
+            and task.attempt < task.max_attempts
+        ):
+            if await self._schedule_retry(
+                session, task, outcome.error_code, outcome.error_message, moment
+            ):
+                return
+        elif await self._mark_failed(
+            session,
+            task,
+            outcome.error_code,
+            outcome.error_message,
+            moment,
+            result=result,
+            source_error_code=source_error_code,
+            evidence_preview=evidence_error.evidence_preview if evidence_error else "",
+            output_truncated=evidence_error.output_truncated if evidence_error else None,
+            failure_layer=evidence_error.failure_layer if evidence_error else None,
+            exit_code=evidence_error.exit_code if evidence_error else None,
+        ):
+            return
+        await self._mark_cancelled(session, task, moment)
 
     async def _mark_deadline_exceeded(self, task: TaskExecution, *, now: datetime | None) -> None:
         async with self._session_factory() as session, session.begin():
@@ -1374,7 +1387,7 @@ class WorkerLoop:
                 )
             if execution is None:
                 continue
-            if renewal.cancel_requested or not renewal.owned:
+            if renewal.cancel_requested:
                 if cancelled is not None:
                     cancelled.set()
                 execution.cancel()
@@ -1382,6 +1395,11 @@ class WorkerLoop:
             if renewal.expired:
                 if expired is not None:
                     expired.set()
+                execution.cancel()
+                return
+            if not renewal.owned:
+                if cancelled is not None:
+                    cancelled.set()
                 execution.cancel()
                 return
 
@@ -1405,56 +1423,82 @@ class WorkerLoop:
         return None
 
     async def _renew_lease(self, task_id: uuid.UUID, *, lease_epoch: int) -> LeaseRenewal:
-        """续租并回读取消标记与绝对期限：一次行读取给出 `LeaseRenewal`。
-
-        续租条件与终态 CAS 同口径：**当前租约必须仍然有效**（`lease_until > now`）。少了
-        这一格，进程/DB 卡顿超过租期之后，一次心跳就能把已经失效的执行权续到未来（评审
-        #2 实测：旧实例续租成功、陈旧结果随后通过终态 CAS 写成 COMPLETED）。失约的实例
-        只能停手，重新 claim 才能拿回执行权。
-        """
+        """续租并回读取消标记与绝对期限：单条 SQL 锁后按实际时间给出 `LeaseRenewal`。"""
         async with self._session_factory() as session:
             async with session.begin():
-                now_expr = func.clock_timestamp()
-                lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
-                    lease_sec=float(self._settings.task_lease_sec)
-                )
-                locked = (
-                    select(TaskExecution.id)
-                    .where(
-                        TaskExecution.id == task_id,
-                        TaskExecution.status == str(TaskStatus.RUNNING),
-                        TaskExecution.lease_owner == self._instance_id,
-                        TaskExecution.lease_epoch == lease_epoch,
-                        TaskExecution.is_deleted.is_(False),
-                    )
-                    .with_for_update()
-                    .cte("locked")
-                )
-                observed = (
-                    await session.execute(
-                        update(TaskExecution)
-                        .where(
-                            TaskExecution.id == locked.c.id,
-                            TaskExecution.lease_until > now_expr,
-                        )
-                        .values(
-                            heartbeat_at=now_expr,
-                            lease_until=now_expr + lease_delta,
-                            update_time=now_expr,
-                        )
-                        .returning(
-                            TaskExecution.cancel_requested,
-                            TaskExecution.deadline_at,
-                            now_expr.label("moment"),
-                        )
-                    )
-                ).one_or_none()
+                observed = await self._renew_lease_observed(session, task_id, lease_epoch)
         if observed is None:
             return LeaseRenewal(owned=False, cancel_requested=False, expired=False)
+        return observed
+
+    def _renew_lease_ctes(
+        self,
+        task_id: uuid.UUID,
+        lease_epoch: int,
+        now_expr: ColumnElement[datetime],
+        lease_delta: TextClause,
+    ) -> tuple[CTE, CTE]:
+        locked = (
+            select(
+                TaskExecution.id,
+                TaskExecution.lease_until,
+                TaskExecution.deadline_at,
+                TaskExecution.cancel_requested,
+            )
+            .where(
+                TaskExecution.id == task_id,
+                TaskExecution.status == str(TaskStatus.RUNNING),
+                TaskExecution.lease_owner == self._instance_id,
+                TaskExecution.lease_epoch == lease_epoch,
+                TaskExecution.is_deleted.is_(False),
+            )
+            .with_for_update()
+            .cte("locked")
+            .prefix_with("MATERIALIZED")
+        )
+        updated = (
+            update(TaskExecution)
+            .where(
+                TaskExecution.id == locked.c.id,
+                locked.c.lease_until > now_expr,
+                (locked.c.deadline_at.is_(None) | (locked.c.deadline_at > now_expr)),
+            )
+            .values(
+                heartbeat_at=now_expr,
+                lease_until=now_expr + lease_delta,
+                update_time=now_expr,
+            )
+            .returning(TaskExecution.id)
+            .cte("updated")
+        )
+        return locked, updated
+
+    async def _renew_lease_observed(
+        self, session: AsyncSession, task_id: uuid.UUID, lease_epoch: int
+    ) -> LeaseRenewal | None:
+        now_expr = func.clock_timestamp()
+        lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
+            lease_sec=float(self._settings.task_lease_sec)
+        )
+        locked, updated = self._renew_lease_ctes(
+            task_id, lease_epoch, now_expr, lease_delta
+        )
+        observed = (
+            await session.execute(
+                select(
+                    locked.c.cancel_requested,
+                    locked.c.deadline_at,
+                    updated.c.id.is_not(None).label("owned"),
+                    now_expr.label("moment"),
+                ).select_from(locked.outerjoin(updated, updated.c.id == locked.c.id))
+            )
+        ).one_or_none()
+        if observed is None:
+            return None
         return LeaseRenewal(
-            owned=True,
+            owned=bool(observed[2]),
             cancel_requested=bool(observed[0]),
-            expired=observed[1] is not None and observed[1] <= observed[2],
+            expired=observed[1] is not None and observed[1] <= observed[3],
         )
 
     async def _stop_heartbeat(self, heartbeat: asyncio.Task[None]) -> None:

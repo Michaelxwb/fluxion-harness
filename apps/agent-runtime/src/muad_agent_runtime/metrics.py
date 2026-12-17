@@ -181,6 +181,8 @@ RUN_CHECKPOINT_SECONDS: Final = "run_checkpoint_seconds"
 RUN_CONSUME_SECONDS: Final = "run_consume_seconds"
 #: 终态收尾（`_finalize_run`/`_finalize_failed`）的时长。
 RUN_FINALIZE_SECONDS: Final = "run_finalize_seconds"
+#: 终态提交后的通知发布/追尾唤醒失败或超时（不得改变已提交终态）。
+RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL: Final = "run_post_commit_notice_failures_total"
 #: 终态事务分段：lock/cancel/run_cas/release/events/submission/notification/activity/memory/commit。
 RUN_FINALIZE_STAGE_SECONDS: Final = "run_finalize_stage_seconds"
 #: 事件批量化：flush 时长、从 submit 到 commit 的等待、最近一批大小、累计提交事件数。
