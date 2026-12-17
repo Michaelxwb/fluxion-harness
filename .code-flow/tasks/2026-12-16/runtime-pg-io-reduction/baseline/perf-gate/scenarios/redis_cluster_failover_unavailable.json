@@ -2,8 +2,8 @@
   "scenario": "redis_cluster_failover_unavailable",
   "scenario_mode": "fault",
   "source": {
-    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
-    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
+    "revision": "d855987041ebb84f620eb26b05860349b9f5a2b4",
+    "digest": "610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",

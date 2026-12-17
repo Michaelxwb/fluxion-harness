@@ -2,8 +2,8 @@
   "scenario": "egress_artifact_registration",
   "scenario_mode": "normal",
   "source": {
-    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
-    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
+    "revision": "d855987041ebb84f620eb26b05860349b9f5a2b4",
+    "digest": "610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -14,16 +14,16 @@
   "summary": {
     "status": "passed",
     "run_status": "COMPLETED",
-    "wall_sec": 1.397,
-    "logical_io_bytes": 278484148.0,
-    "sql_calls": 2502.5,
-    "transactions": 666.2,
+    "wall_sec": 2.408,
+    "logical_io_bytes": 263407368.2,
+    "sql_calls": 2513.4,
+    "transactions": 663.1,
     "egress_calls": 8,
     "artifact_registrations": 5
   },
   "raw_artifact": {
     "path": "perf-gate/scenarios/raw/egress_artifact_registration.raw.json",
-    "sha256": "5fe254d71bedd6e9e5651de0df1e10e4d5706d10f576800d48df520536f9c6b9",
-    "bytes": 747475
+    "sha256": "68b986fc61825e2ba1ed104d598196da4ff722be3fa7d872629e86ed7feb34bb",
+    "bytes": 745860
   }
 }

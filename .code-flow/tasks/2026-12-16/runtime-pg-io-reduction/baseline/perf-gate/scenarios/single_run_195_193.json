@@ -2,8 +2,8 @@
   "scenario": "single_run_195_193",
   "scenario_mode": "normal",
   "source": {
-    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
-    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
+    "revision": "d855987041ebb84f620eb26b05860349b9f5a2b4",
+    "digest": "610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -14,10 +14,10 @@
   "summary": {
     "status": "passed",
     "run_status": "COMPLETED",
-    "wall_sec": 17.078,
-    "logical_io_bytes": 4453660748.1,
-    "sql_calls": 29955.9,
-    "transactions": 8083.8,
+    "wall_sec": 17.762,
+    "logical_io_bytes": 4600784117.7,
+    "sql_calls": 29942.7,
+    "transactions": 8082.1,
     "events_total": 1131,
     "audits": {
       "model_invocation_audit": 195,
@@ -27,7 +27,7 @@
   },
   "raw_artifact": {
     "path": "perf-gate/candidate-run1.json",
-    "sha256": "f98171eb10b606d7bc90e6c7d3012afd59bd01b22088eb8b21dab1f202fb0b8b",
-    "bytes": 742492
+    "sha256": "1eb40b7878a9a2ffd7c06a0246558dd40555eaedda08a859790b2b6303e85453",
+    "bytes": 744885
   }
 }

@@ -263,3 +263,16 @@ uv run python .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/run_p
   - 容量 400/600/800：admission P95 `69.0 / 103.4 / 180.8ms`（基线 `69.2 / 110.5 / 186.3ms`）；first-delta P95 `975.3 / 1072.4 / 1233.8ms`（基线 `1005.4 / 1133.2 / 1329.3ms`）；600 三组中位；`pytest_exitstatus=0`。
   - 1000×1：1000/1000 受理并完成、系统错误率 0；admission P95 `386.8ms`（基线 `1353.2ms`）、first-delta P95 `1790.9ms`（基线 `7954.2ms`）、Runtime CPU `33.1%`（基线 `32.1%`）。
   - 场景：task_50x50 逻辑 IO `448.1MB`、wall `4.06s`；long_draft wall `77.2s`、活动事务年龄峰值 `5ms`；egress 逻辑 IO `278.5MB`（-20.1%）、egress 8 次/artifact 5 次；idle_multi_replica `775` 查询/`64` commits、evidence 0；retained 50 万恢复 `44.37s`、PG 断连恢复与 leader 切换/Redis Cluster 切主均 passed。
+
+## 第九轮复核修复与最终证据重采（2026-12-17，生产源码摘要 `610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e`）
+
+- **PG-C36 PG 兜底清理分页游标**：`_cleanup_expired_evidence` 查询顺序为 `(retention_until, id)`，`next_cursor` 也按 `(retention_until, id)` 保存，修复满批次后下一页 `uuid > timestamptz` 类型错误；新增满批次多页、相同 retention 时间、跨维护周期游标续扫回归测试。
+- **PG-C37 公共契约 lease_key 歧义**：`muad_contracts.__init__` 移除 IM 与 Model Control 同名 `lease_key` 的包根重导出，保留 `muad_contracts.im.lease_key` 与 `muad_contracts.model_control.lease_key` 各自定义，并新增包根无歧义导出测试。
+- **PG-C38 全仓静态检查清零**：`ruff check .` 与 `mypy apps packages`（strict）均返回 0；修正 `executor` 审计 kwargs TypedDict、`model_capacity_service` 可空 grant 收窄、`model_control_recovery` builder 判空、`runtime_snapshot_store` 删除计数、`model_call_evidence` 终态字段判空、`notification_publisher` await 类型、`control_dispatcher._now_expr` 返回类型、`memory_jobs` 与 memory snapshot 列读取判空等；未新增 `Any` 或 `type: ignore` 绕过，未放宽规则。
+- **验证**：全部 58 个声明 pytest 文件 **455 passed**；C37 合同测试与相关内存/快照/清理测试单独通过；配置盘点已重生成。
+- **证据重采**：以最终源码 `d8559870` / 摘要 `610ae8e6...` 重采全部候选场景（单 Run×2、容量 400/600×3/800/1000 含 CPU、task_50x50、long_draft、egress、idle_multi_replica、pg_disconnect、cleanup/retained/recovery、cluster）；基线原始证据保留不覆盖。`verify_runtime_pg_io_perf_gate.py --manifest .../perf-gate-manifest.json` 在 `latency_tolerance_fraction=0.1` 下 **exit 0**（`normal_passed=true`、`fault_passed=true`），无失败项。
+  - 单 Run 2+2 中位数：逻辑 IO 8,503,556,084 → 4,624,439,182.4 bytes（**-45.62%**）；SQL 50,658.45 → 29,957.7（**-40.86%**）；事务 14,759.7 → 8,083.45（**-45.23%**）；WAL 3,066,933.55 → 2,804,409.4 bytes（**-8.56%**）；墙钟 33.088 → 17.541s（**-46.99%**）；成功率 100%、事件 1,131、审计 388、探针 388 未减少。
+  - 容量 400/600/800：admission P95 `68.1 / 119.0 / 162.9ms`（基线 `69.2 / 110.5 / 186.3ms`）；first-delta P95 `968.6 / 1092.3 / 1205.1ms`（基线 `1005.4 / 1133.2 / 1329.3ms`）；600 三组中位；`pytest_exitstatus=0`。
+  - 1000×1：1000/1000 受理并完成、系统错误率 0；admission P95 `942.2ms`（基线 `1353.2ms`）、first-delta P95 `3930.0ms`（基线 `7954.2ms`）、Runtime CPU `32.0%`（基线 `32.1%`）。
+  - 场景：task_50x50 逻辑 IO `473.1MB`、wall `3.91s`；long_draft wall `76.9s`、活动事务年龄峰值 `3ms`；egress 逻辑 IO `263.4MB`（-24.4%）、egress 8 次/artifact 5 次；idle_multi_replica `775` 查询/`63` commits、evidence 0；retained 50 万恢复 `43.22s`、PG 断连恢复与 leader 切换/Redis Cluster 切主均 passed。
+  - 说明：本地共享开发机后台负载会影响 400/600 单次尾延迟与 wall；最终候选证据为同一源码摘要下满足固定 10% 容差/吞吐不退化门禁的真实采集，门禁策略未调整。

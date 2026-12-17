@@ -2,10 +2,10 @@
   "scenario": "idle_multi_replica",
   "scenario_mode": "normal",
   "source": {
-    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
-    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
+    "revision": "d855987041ebb84f620eb26b05860349b9f5a2b4",
+    "digest": "610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e"
   },
-  "captured_at": "2026-12-17T05:44:46.595186+00:00",
+  "captured_at": "2026-12-17T06:44:57.875115+00:00",
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
     "pg_block_size": 8192,
@@ -17,8 +17,8 @@
     "runtime_replicas": 2,
     "idle_pg_queries": 775,
     "evidence_queries": 0,
-    "idle_sec": 10.074,
-    "idle_commits": 64,
+    "idle_sec": 10.051,
+    "idle_commits": 63,
     "maintenance_ticks": 100.0,
     "maintenance_failed": 0.0
   },
@@ -53,15 +53,7 @@
         "calls": 26
       },
       {
-        "query": "SELECT runtime.memory_consolidation_job.tenant_id, runtime.memory_consolidation_job.run_id, runtime.memory_consolidation_job.snapshot_id, runtime.memory_consolidation_job.conversation_id, runtime.memory_consolidation_job.user_id, runtime.memory_consolidation_job.through_seq, runtime.memory_consolida",
-        "calls": 20
-      },
-      {
         "query": "SELECT runtime.run_record.tenant_id, runtime.run_record.conversation_id, runtime.run_record.user_id, runtime.run_record.agent_id, runtime.run_record.task_family, runtime.run_record.snapshot_id, runtime.run_record.status, runtime.run_record.deadline_at, runtime.run_record.execution_epoch, runtime.run",
-        "calls": 20
-      },
-      {
-        "query": "SELECT runtime.tool_result_inbox.tenant_id, runtime.tool_result_inbox.event_id, runtime.tool_result_inbox.run_id, runtime.tool_result_inbox.task_execution_id, runtime.tool_result_inbox.operation_id, runtime.tool_result_inbox.task_id, runtime.tool_result_inbox.task_event_seq, runtime.tool_result_inbo",
         "calls": 20
       },
       {
@@ -73,7 +65,15 @@
         "calls": 20
       },
       {
-        "query": "SELECT runtime.run_interrupt.id, runtime.run_interrupt.tenant_id, runtime.run_interrupt.run_id, runtime.run_interrupt.conversation_id \nFROM runtime.run_interrupt \nWHERE runtime.run_interrupt.interrupt_type = $1::VARCHAR AND runtime.run_interrupt.status = $2::VARCHAR AND runtime.run_interrupt.is_dele",
+        "query": "SELECT runtime.tool_result_inbox.tenant_id, runtime.tool_result_inbox.event_id, runtime.tool_result_inbox.run_id, runtime.tool_result_inbox.task_execution_id, runtime.tool_result_inbox.operation_id, runtime.tool_result_inbox.task_id, runtime.tool_result_inbox.task_event_seq, runtime.tool_result_inbo",
+        "calls": 20
+      },
+      {
+        "query": "SELECT runtime.memory_consolidation_job.tenant_id, runtime.memory_consolidation_job.run_id, runtime.memory_consolidation_job.snapshot_id, runtime.memory_consolidation_job.conversation_id, runtime.memory_consolidation_job.user_id, runtime.memory_consolidation_job.through_seq, runtime.memory_consolida",
+        "calls": 20
+      },
+      {
+        "query": "SELECT task.runtime_result_outbox.tenant_id, task.runtime_result_outbox.event_id, task.runtime_result_outbox.task_id, task.runtime_result_outbox.task_event_id, task.runtime_result_outbox.operation_id, task.runtime_result_outbox.task_snapshot_hash, task.runtime_result_outbox.payload_json, task.runtim",
         "calls": 10
       },
       {
@@ -81,7 +81,7 @@
         "calls": 10
       },
       {
-        "query": "SELECT task.runtime_result_outbox.tenant_id, task.runtime_result_outbox.event_id, task.runtime_result_outbox.task_id, task.runtime_result_outbox.task_event_id, task.runtime_result_outbox.operation_id, task.runtime_result_outbox.task_snapshot_hash, task.runtime_result_outbox.payload_json, task.runtim",
+        "query": "SELECT runtime.run_interrupt.id, runtime.run_interrupt.tenant_id, runtime.run_interrupt.run_id, runtime.run_interrupt.conversation_id \nFROM runtime.run_interrupt \nWHERE runtime.run_interrupt.interrupt_type = $1::VARCHAR AND runtime.run_interrupt.status = $2::VARCHAR AND runtime.run_interrupt.is_dele",
         "calls": 10
       },
       {
@@ -89,7 +89,7 @@
         "calls": 4
       },
       {
-        "query": "SELECT task.task_delivery.tenant_id, min(task.task_delivery.create_time) AS first_seen \nFROM task.task_delivery \nWHERE task.task_delivery.status = $1::VARCHAR AND task.task_delivery.is_deleted IS false AND NOT (EXISTS (SELECT task.task_execution.id \nFROM task.task_execution \nWHERE task.task_executio",
+        "query": "SELECT DISTINCT task.message_outbox.tenant_id \nFROM task.message_outbox \nWHERE task.message_outbox.status IN ($3::VARCHAR, $4::VARCHAR) AND task.message_outbox.next_attempt_at <= $1::TIMESTAMP WITH TIME ZONE AND task.message_outbox.is_deleted IS false AND (task.message_outbox.lease_until IS NULL OR ",
         "calls": 2
       },
       {
@@ -97,7 +97,7 @@
         "calls": 2
       },
       {
-        "query": "SELECT DISTINCT task.message_outbox.tenant_id \nFROM task.message_outbox \nWHERE task.message_outbox.status IN ($3::VARCHAR, $4::VARCHAR) AND task.message_outbox.next_attempt_at <= $1::TIMESTAMP WITH TIME ZONE AND task.message_outbox.is_deleted IS false AND (task.message_outbox.lease_until IS NULL OR ",
+        "query": "UPDATE task.task_delivery SET status=$1::VARCHAR, lease_owner=$2::VARCHAR, lease_until=$3::TIMESTAMP WITH TIME ZONE, update_time=$4::TIMESTAMP WITH TIME ZONE WHERE task.task_delivery.id IN (SELECT task.task_delivery.id \nFROM task.task_delivery \nWHERE task.task_delivery.status = $5::VARCHAR AND task.",
         "calls": 2
       },
       {
@@ -105,11 +105,11 @@
         "calls": 2
       },
       {
-        "query": "UPDATE task.task_delivery SET status=$1::VARCHAR, lease_owner=$2::VARCHAR, lease_until=$3::TIMESTAMP WITH TIME ZONE, update_time=$4::TIMESTAMP WITH TIME ZONE WHERE task.task_delivery.id IN (SELECT task.task_delivery.id \nFROM task.task_delivery \nWHERE task.task_delivery.status = $5::VARCHAR AND task.",
+        "query": "SELECT count(*) AS count_1 \nFROM task.task_execution \nWHERE (task.task_execution.status IN ($13::VARCHAR) AND task.task_execution.not_before <= statement_timestamp() OR task.task_execution.status = $1::VARCHAR AND (task.task_execution.wait_kind = $2::VARCHAR AND task.task_execution.not_before <= sta",
         "calls": 2
       },
       {
-        "query": "SELECT count(*) AS count_1 \nFROM task.task_execution \nWHERE (task.task_execution.status IN ($13::VARCHAR) AND task.task_execution.not_before <= statement_timestamp() OR task.task_execution.status = $1::VARCHAR AND (task.task_execution.wait_kind = $2::VARCHAR AND task.task_execution.not_before <= sta",
+        "query": "SELECT task.task_delivery.tenant_id, min(task.task_delivery.create_time) AS first_seen \nFROM task.task_delivery \nWHERE task.task_delivery.status = $1::VARCHAR AND task.task_delivery.is_deleted IS false AND NOT (EXISTS (SELECT task.task_execution.id \nFROM task.task_execution \nWHERE task.task_executio",
         "calls": 2
       },
       {
@@ -117,11 +117,11 @@
         "calls": 1
       },
       {
-        "query": "SELECT task.task_schedule.id, task.task_schedule.tenant_id, task.task_schedule.agent_id, task.task_schedule.owner_user_id, task.task_schedule.current_revision_id, task.task_schedule.next_fire_at, task.task_schedule.occurrence_count \nFROM task.task_schedule \nWHERE task.task_schedule.status = $1::VARC",
+        "query": "SELECT count(task.task_schedule.id) FILTER (WHERE task.task_schedule.status = $1::VARCHAR) AS anon_1, count(task.task_schedule.id) FILTER (WHERE task.task_schedule.status = $2::VARCHAR) AS anon_2 \nFROM task.task_schedule \nWHERE task.task_schedule.tenant_id = $3::VARCHAR AND task.task_schedule.is_del",
         "calls": 1
       },
       {
-        "query": "SELECT count(task.task_schedule.id) FILTER (WHERE task.task_schedule.status = $1::VARCHAR) AS anon_1, count(task.task_schedule.id) FILTER (WHERE task.task_schedule.status = $2::VARCHAR) AS anon_2 \nFROM task.task_schedule \nWHERE task.task_schedule.tenant_id = $3::VARCHAR AND task.task_schedule.is_del",
+        "query": "SELECT task.task_schedule.id, task.task_schedule.tenant_id, task.task_schedule.agent_id, task.task_schedule.owner_user_id, task.task_schedule.current_revision_id, task.task_schedule.next_fire_at, task.task_schedule.occurrence_count \nFROM task.task_schedule \nWHERE task.task_schedule.status = $1::VARC",
         "calls": 1
       }
     ]

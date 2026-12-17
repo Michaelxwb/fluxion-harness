@@ -2,8 +2,8 @@
   "scenario": "task_50x50",
   "scenario_mode": "normal",
   "source": {
-    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
-    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
+    "revision": "d855987041ebb84f620eb26b05860349b9f5a2b4",
+    "digest": "610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -16,15 +16,15 @@
     "tools": 50,
     "status": "passed",
     "run_status": "COMPLETED",
-    "wall_sec": 4.061,
-    "logical_io_bytes": 448089534.5,
-    "sql_calls": 7582.2,
-    "transactions": 1977.2,
+    "wall_sec": 3.912,
+    "logical_io_bytes": 473144567.4,
+    "sql_calls": 7567.8,
+    "transactions": 1990.5,
     "execution_kind": "single_run_tool_loop"
   },
   "raw_artifact": {
     "path": "perf-gate/scenarios/raw/task_50x50.raw.json",
-    "sha256": "b36d314e261310fb7f1ee23699b632b853648e30dd2866e880433adb68709ae4",
-    "bytes": 739445
+    "sha256": "fad704f185e7203f05012c50ce52e6701d8c748048c0871ec77745416d13d7e8",
+    "bytes": 739726
   }
 }

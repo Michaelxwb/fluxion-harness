@@ -25,7 +25,7 @@
       "im-gateway": 1
     },
     "baseline_code_ref": "ad1112cd54617b206c81bb7c7012e38c61264f0c source-digest:ed4cf742b7e981c3ac3952d7b8d1b3a54def77f86ffb9673e9d7d04acaa2ee2e",
-    "candidate_code_ref": "198acf21616afec3eaa89cc4cd438aee9ea6d13a source-digest:c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
+    "candidate_code_ref": "d855987041ebb84f620eb26b05860349b9f5a2b4 source-digest:610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e"
   },
   "policy": {
     "min_repeats": 2,
@@ -50,13 +50,13 @@
   "candidate": [
     {
       "path": "perf-gate/candidate-run1.json",
-      "sha256": "f98171eb10b606d7bc90e6c7d3012afd59bd01b22088eb8b21dab1f202fb0b8b",
-      "bytes": 742492
+      "sha256": "1eb40b7878a9a2ffd7c06a0246558dd40555eaedda08a859790b2b6303e85453",
+      "bytes": 744885
     },
     {
       "path": "perf-gate/candidate-run2.json",
-      "sha256": "6b4d093c3ca5d35417a7a1b1591b67e53c357432d669f456ccb4883ee1555460",
-      "bytes": 742973
+      "sha256": "16345f23def3bbbc6a661c28e643a4a7b9f8a228fd015d7dabbfd7f2d4a3331f",
+      "bytes": 743637
     }
   ],
   "artifacts": {
@@ -84,7 +84,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/single_run_195_193.json",
-        "sha256": "125c0469f2b19c96837ac9f28e42929043a79eae9f579211a4146a992f171f1f",
+        "sha256": "76836d05ee5f1eb086dd7f2f686e29d6a0ee99c1f15ce3d4f9107a02de937314",
         "bytes": 891
       }
     },
@@ -93,7 +93,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/capacity_1000x1.json",
-        "sha256": "541782eabc07e753e0f1f57e79e5409077097c37b3ab46195c2159383d6bf60f",
+        "sha256": "fc2c099f6ffe2e129919b8caf0c5126106d24108a32af6ac1bc51f3cada8b009",
         "bytes": 2034
       },
       "baseline": {
@@ -107,7 +107,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/task_50x50.json",
-        "sha256": "888e19448695e0e21be2b98924f04e88f62b8d3ac76ab3f422a1b98363aab88a",
+        "sha256": "851eeb63f972a659f5c02a2344000942286f05ce06e1325b0d9d80c33efe4552",
         "bytes": 835
       },
       "baseline": {
@@ -121,8 +121,8 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/capacity_400_600_800.json",
-        "sha256": "77d79d5283ca814469e5384eb12455ae05ad20e391b161078f154d0362f7473d",
-        "bytes": 5226
+        "sha256": "ec1033962d17f2a4dd511e1779ca3283474e16404304eb4603b26c7637b95ddf",
+        "bytes": 5224
       },
       "baseline": {
         "path": "perf-gate/scenarios/baseline/capacity_400_600_800.json",
@@ -135,7 +135,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/long_draft.json",
-        "sha256": "4e2abb4d63e6e20163ecd712a90b225f1f681912d6ce8a990d69a635081471e0",
+        "sha256": "faabe3ac308856d0c098b7b5ad5e485139a6337f912478f797ecf0ae88f71ff2",
         "bytes": 763
       },
       "baseline": {
@@ -149,7 +149,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/egress_artifact_registration.json",
-        "sha256": "e7720532d947ee279bf7720dda43e8d7037b84d04523ea45d8a5752d82ff255a",
+        "sha256": "ae71c6a2f8cdcd2d43dbf95684563d0cf5e7ffa0d06f7d4a4ed38e3534b19544",
         "bytes": 845
       },
       "baseline": {
@@ -163,7 +163,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/idle_multi_replica.json",
-        "sha256": "d23627f11637d2111c6455af502900f8fd851991bef6fe0726c1e3f66cfcfa39",
+        "sha256": "06506a9e3e8636d81c301f03ceeb3a32a2e230df2600305034945b8bf870d675",
         "bytes": 817
       },
       "baseline": {
@@ -177,8 +177,8 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/cleanup_50_122_per_sec.json",
-        "sha256": "105addde2435f4c37fe4d897edbfc7fba08cea47989aa25de8f9ceac0af47bc8",
-        "bytes": 1432
+        "sha256": "a34048d00341b90f7f278e2e08941c55e2acb1e8d508c8827a888d003cea7ae7",
+        "bytes": 1431
       },
       "baseline": {
         "path": "perf-gate/scenarios/baseline/cleanup_50_122_per_sec.json",
@@ -191,8 +191,8 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/retained_100k_500k.json",
-        "sha256": "c994a74e403881da0269594c979f5354fd6f240eaffe12ce18f45c1a18939e39",
-        "bytes": 834
+        "sha256": "7ea19a161f08c3ca89007143f82cf73f52a00a692c76309c63015c5a46321074",
+        "bytes": 836
       },
       "baseline": {
         "path": "perf-gate/scenarios/baseline/retained_100k_500k.json",
@@ -205,7 +205,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/redis_cluster_failover_unavailable.json",
-        "sha256": "b3b54f4c7fe625e969cfd6fa5a59f55cb72030f57caa42a57ded76fc4f0e16e7",
+        "sha256": "0c4b47be706661473f4f3bca2c7dfca641798c691b6ccd90765c44d35327e480",
         "bytes": 603
       }
     },
@@ -214,7 +214,7 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/recovery_10k_100k_500k_leader_switch.json",
-        "sha256": "4d22e884268dcbd5729c05c4d9e256cc12366c1d0c6f6292a2d681e6d6692ef5",
+        "sha256": "84fb55a6df532d9c716be6a369e2cca25896180d691b1ca34410993be53da35f",
         "bytes": 1677
       }
     },
@@ -223,13 +223,13 @@
       "status": "passed",
       "artifact": {
         "path": "perf-gate/scenarios/pg_disconnect_recovery.json",
-        "sha256": "befaeadc57457870d5e0af9335ffb6f1d0b200d6aa6d39181ad17275135dcad4",
+        "sha256": "6e514bd5130f805d8a7d53d31a4d8c6b40589c9f03631c26e6ac0800bd773a96",
         "bytes": 865
       }
     }
   },
   "source": {
-    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
-    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
+    "revision": "d855987041ebb84f620eb26b05860349b9f5a2b4",
+    "digest": "610ae8e68897f03a0729dc9c193fd5688ccb1ebe6d5840356128c9549d70308e"
   }
 }
