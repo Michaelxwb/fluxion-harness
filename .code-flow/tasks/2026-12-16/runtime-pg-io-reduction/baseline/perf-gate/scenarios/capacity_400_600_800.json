@@ -2,8 +2,8 @@
   "scenario": "capacity_400_600_800",
   "scenario_mode": "normal",
   "source": {
-    "revision": "a314bf9d6c001588a60a09a9c62bb4fe27f974c4",
-    "digest": "0d8a3cf4712e435307d20f91171d90561225800e9cc41151271c480c81ecebdc"
+    "revision": "08b069dc773eef22c3763c5841b936865b096b1b",
+    "digest": "f31de232d9f889f6bc8720428f3c9542c2c91e3022967ebf9dc78db13daa1448"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -20,72 +20,72 @@
         "admitted": 400,
         "completed": 400,
         "system_error_ratio": 0.0,
-        "admission_p95_ms": 70.7,
-        "first_delta_p95_ms": 980.0,
-        "wall_seconds": 32.12,
-        "event_tail_wakeups": 3637.0,
-        "event_tail_fallback_polls": 237.0,
-        "background_sql_statements": 7725.0,
+        "admission_p95_ms": 73.2,
+        "first_delta_p95_ms": 994.0,
+        "wall_seconds": 32.1,
+        "event_tail_wakeups": 3585.0,
+        "event_tail_fallback_polls": 239.0,
+        "background_sql_statements": 7040.0,
         "background_sql_by_stage": {
           "bg:capacity": 8.0,
           "bg:delivery": 318.0,
-          "bg:retention": 72.0,
-          "bg:tail": 4787.0,
-          "bg:unlabeled": 2540.0
+          "bg:retention": 9.0,
+          "bg:tail": 4762.0,
+          "bg:unlabeled": 1943.0
         },
-        "events_batched": 1997.0,
-        "maintenance_ok_total": 1554.0,
+        "events_batched": 1982.0,
+        "maintenance_ok_total": 1504.0,
         "maintenance_failed": 0,
         "wakeup_hint_events": {
-          "continuation:timeout": 302.0,
-          "control:timeout": 302.0,
-          "delivery:timeout": 302.0,
-          "late_results:timeout": 302.0,
-          "memory:timeout": 299.0
+          "continuation:timeout": 297.0,
+          "control:timeout": 299.0,
+          "delivery:timeout": 298.0,
+          "late_results:timeout": 299.0,
+          "memory:timeout": 298.0
         },
-        "background_sql_per_success": 19.312,
-        "events_per_success": 4.992,
-        "background_sql_per_event": 3.868,
+        "background_sql_per_success": 17.6,
+        "events_per_success": 4.955,
+        "background_sql_per_event": 3.552,
         "model_control_failed_ticks": 0.0,
-        "pg_wal_bytes_per_success": 31883.6,
-        "pg_commits_per_success": 20.938
+        "pg_wal_bytes_per_success": 32129.9,
+        "pg_commits_per_success": 20.772
       },
       "600": {
-        "admission_p95_ms": 115.2,
+        "admission_p95_ms": 121.4,
         "admitted": 600,
         "background_sql_by_stage": {
           "bg:capacity": 8.0,
           "bg:delivery": 346.0,
-          "bg:retention": 72.0,
-          "bg:tail": 7038.0,
-          "bg:unlabeled": 3044.0
+          "bg:retention": 9.0,
+          "bg:tail": 6826.0,
+          "bg:unlabeled": 2451.0
         },
-        "background_sql_per_event": 3.679,
-        "background_sql_per_success": 17.283,
-        "background_sql_statements": 10370.0,
+        "background_sql_per_event": 3.547,
+        "background_sql_per_success": 16.067,
+        "background_sql_statements": 9640.0,
         "completed": 600,
-        "event_tail_fallback_polls": 237.0,
-        "event_tail_wakeups": 5677.0,
-        "events_batched": 2811.0,
-        "events_per_success": 4.685,
-        "first_delta_p95_ms": 1081.3,
+        "event_tail_fallback_polls": 240.0,
+        "event_tail_wakeups": 5367.0,
+        "events_batched": 2718.0,
+        "events_per_success": 4.53,
+        "first_delta_p95_ms": 1123.7,
         "maintenance_failed": 0,
-        "maintenance_ok_total": 1675.0,
+        "maintenance_ok_total": 1642.0,
         "model_control_failed_ticks": 0.0,
-        "pg_commits_per_success": 17.965,
-        "pg_wal_bytes_per_success": 29729.3,
+        "pg_commits_per_success": 17.708,
+        "pg_wal_bytes_per_success": 29539.6,
         "pytest_exitstatus": 0,
         "status": "passed",
         "system_error_ratio": 0.0,
         "users": 600,
         "wakeup_hint_events": {
-          "continuation:timeout": 325.0,
-          "control:timeout": 326.0,
-          "delivery:timeout": 326.0,
-          "late_results:timeout": 326.0,
-          "memory:timeout": 324.0
+          "continuation:timeout": 324.0,
+          "control:timeout": 327.0,
+          "delivery:timeout": 327.0,
+          "late_results:timeout": 327.0,
+          "memory:timeout": 325.0
         },
-        "wall_seconds": 32.26,
+        "wall_seconds": 32.19,
         "repeats": 3,
         "run_pytest_exitstatuses": [
           0,
@@ -100,35 +100,35 @@
         "admitted": 800,
         "completed": 800,
         "system_error_ratio": 0.0,
-        "admission_p95_ms": 176.0,
-        "first_delta_p95_ms": 1217.8,
+        "admission_p95_ms": 189.4,
+        "first_delta_p95_ms": 1299.2,
         "wall_seconds": 32.45,
-        "event_tail_wakeups": 6983.0,
-        "event_tail_fallback_polls": 243.0,
-        "background_sql_statements": 12979.0,
+        "event_tail_wakeups": 6777.0,
+        "event_tail_fallback_polls": 242.0,
+        "background_sql_statements": 12146.0,
         "background_sql_by_stage": {
           "bg:capacity": 8.0,
           "bg:delivery": 370.0,
-          "bg:retention": 72.0,
-          "bg:tail": 8784.0,
-          "bg:unlabeled": 3745.0
+          "bg:retention": 9.0,
+          "bg:tail": 8567.0,
+          "bg:unlabeled": 3192.0
         },
-        "events_batched": 3407.0,
-        "maintenance_ok_total": 1793.0,
+        "events_batched": 3282.0,
+        "maintenance_ok_total": 1764.0,
         "maintenance_failed": 0,
         "wakeup_hint_events": {
-          "continuation:timeout": 346.0,
-          "control:timeout": 352.0,
-          "delivery:timeout": 351.0,
-          "late_results:timeout": 351.0,
-          "memory:timeout": 346.0
+          "continuation:timeout": 347.0,
+          "control:timeout": 350.0,
+          "delivery:timeout": 350.0,
+          "late_results:timeout": 349.0,
+          "memory:timeout": 349.0
         },
-        "background_sql_per_success": 16.224,
-        "events_per_success": 4.259,
-        "background_sql_per_event": 3.81,
+        "background_sql_per_success": 15.182,
+        "events_per_success": 4.103,
+        "background_sql_per_event": 3.701,
         "model_control_failed_ticks": 0.0,
-        "pg_wal_bytes_per_success": 27838.5,
-        "pg_commits_per_success": 15.999
+        "pg_wal_bytes_per_success": 27676.1,
+        "pg_commits_per_success": 15.883
       }
     },
     "status": "passed"
@@ -136,30 +136,30 @@
   "raw_artifacts": {
     "400": {
       "path": "perf-gate/scenarios/raw/capacity_400.raw.json",
-      "sha256": "82093f9d042eefc73878d7ba1270361dfe3d8c805cb38ef3d124fd65930153bc",
-      "bytes": 71932
+      "sha256": "597714881d7224f966a65398ff950db8d9c9a389b6297f1efaad8974f4a05ac6",
+      "bytes": 72613
     },
     "600": [
       {
         "path": "perf-gate/scenarios/raw/capacity_600.raw.json",
-        "sha256": "ee75eefd32ef8e89c7285bdae835c76d98b5c13429e44f301e7c03ac9f9b0baf",
-        "bytes": 72359
+        "sha256": "9cd9635524ad25ee9feccdff490aea76c2d126d6765d6e966178e8d8d03537cc",
+        "bytes": 71344
       },
       {
         "path": "perf-gate/scenarios/raw/capacity_600.run2.raw.json",
-        "sha256": "e1d99c55a3831b32ef5a6b4ba884fd8570ade5c68a50465b0e3f6d1358841109",
-        "bytes": 71548
+        "sha256": "3c34072ec062e2b0ea4e419bb01057ea3435b8caada4229ab10527f6c69235c4",
+        "bytes": 71447
       },
       {
         "path": "perf-gate/scenarios/raw/capacity_600.run3.raw.json",
-        "sha256": "2719eb3cd72fbb7a447c380a7bd1cec6a0c5a2b2c2d85d32c889b161c6623b4e",
-        "bytes": 71898
+        "sha256": "ba37443d868e5b71cdc4cd43b16980744b0be012671fb382b2f6f68a255eca74",
+        "bytes": 71998
       }
     ],
     "800": {
       "path": "perf-gate/scenarios/raw/capacity_800.raw.json",
-      "sha256": "aebe009b904dedf9a5c3928dfb506828e94ebb0c0b62814889a5e316d8810c73",
-      "bytes": 71803
+      "sha256": "ea969563a766c8a941357c35ff350302b6da40c07cb8d24acf9e9ac5645296b3",
+      "bytes": 70242
     }
   }
 }

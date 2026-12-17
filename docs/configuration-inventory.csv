@@ -1212,13 +1212,13 @@ apps/agent-worker/src/muad_agent_worker/worker/executor.py,90,ENV_TASK_ID,'MUAD_
 apps/agent-worker/src/muad_agent_worker/worker/executor.py,91,ENV_TASK_IDEMPOTENCY_KEY,'MUAD_TASK_IDEMPOTENCY_KEY',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/executor.py,92,ENV_TASK_ATTEMPT,'MUAD_TASK_ATTEMPT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/executor.py,93,ENV_TASK_EXTERNAL_REF,'MUAD_TASK_EXTERNAL_REF',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,41,HUMAN_TIMEOUT,'HUMAN_TIMEOUT',python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
-apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,43,HUMAN_TIMEOUT_CODE,'HUMAN_INTERACTION_EXPIRED',python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
-apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,44,HUMAN_TIMEOUT_MESSAGE,'human interaction deadline exceeded',python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
-apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,46,SWEEP_BATCH,128,python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
-apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,47,OPEN,str(HumanInteractionStatus.OPEN),python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
-apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,48,TIMED_OUT,str(HumanInteractionStatus.TIMED_OUT),python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
-apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,49,WAITING_HUMAN,str(TaskStatus.WAITING_HUMAN),python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
+apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,40,HUMAN_TIMEOUT,'HUMAN_TIMEOUT',python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
+apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,42,HUMAN_TIMEOUT_CODE,'HUMAN_INTERACTION_EXPIRED',python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
+apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,43,HUMAN_TIMEOUT_MESSAGE,'human interaction deadline exceeded',python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
+apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,45,SWEEP_BATCH,128,python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
+apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,46,OPEN,str(HumanInteractionStatus.OPEN),python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
+apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,47,TIMED_OUT,str(HumanInteractionStatus.TIMED_OUT),python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
+apps/agent-worker/src/muad_agent_worker/worker/human_timeouts.py,48,WAITING_HUMAN,str(TaskStatus.WAITING_HUMAN),python-constant,code,TASK-021 Human 交互实现常量；协议/实现常量，不开放任意修改
 apps/agent-worker/src/muad_agent_worker/worker/reminder.py,16,REMINDER_TEXT_KEY,'text',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/reminder.py,17,REMINDER_RESULT_TEXT_KEY,'text',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/service.py,103,RETRY_BACKOFF_BASE_SEC,5,python-constant,code,协议标识、枚举、schema、文本或实现常量
