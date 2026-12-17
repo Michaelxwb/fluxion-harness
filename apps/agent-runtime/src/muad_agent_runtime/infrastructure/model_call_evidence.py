@@ -38,6 +38,7 @@ REASON_COMPLETION_REQUIRED = "EVIDENCE_COMPLETION_REQUIRED"
 REASON_NOT_SENT_REJECTED = "EVIDENCE_NOT_SENT_REJECTED"
 REASON_STATE_CONFLICT = "EVIDENCE_STATE_CONFLICT"
 REASON_CONFLICT = "EVIDENCE_CONFLICT"
+REASON_REPLAY_PENDING = "EVIDENCE_REPLAY_PENDING"
 
 
 class EvidenceError(RuntimeError):
@@ -433,6 +434,18 @@ class ModelCallEvidenceStore:
             raise EvidenceRejected(REASON_STATE_CONFLICT, "evidence insert raced without a row")
         _validate_replay(_row_to_record(existing), record)
         return _row_to_record(existing)
+
+    async def replay_existing(self, session: AsyncSession, record: EvidenceRecord) -> EvidenceRecord:
+        """REUSED 预占只核对已提交证据：不补建首条行；未提交暂不可用，终态拒绝。"""
+        _validate_insert_record(record)
+        existing = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.id == record.call_attempt_id)
+        )
+        if existing is None:
+            raise EvidenceRejected(REASON_REPLAY_PENDING, "evidence not yet committed")
+        existing_record = _row_to_record(existing)
+        _validate_replay(existing_record, record)
+        return existing_record
 
     async def get(
         self, session: AsyncSession, *, tenant_id: str, call_attempt_id: UUID

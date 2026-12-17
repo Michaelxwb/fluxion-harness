@@ -265,6 +265,8 @@ def _map_control_error(exc: BaseException) -> AppError:
 
 def _map_evidence_error(exc: EvidenceRejected) -> AppError:
     reason = exc.reason
+    if reason == "EVIDENCE_REPLAY_PENDING":
+        return AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE, data={"reason": "EVIDENCE_PENDING"})
     if reason == "EVIDENCE_NOT_FOUND":
         return AppError(ErrorCode.COMMON_NOT_FOUND)
     if reason == "EVIDENCE_DEADLINE_EXPIRED":
@@ -612,7 +614,11 @@ class ModelControlService:
                             deadline_ms=grant.deadline_ms,
                         )
                         evidence = ModelCallEvidenceStore(retention=self._retention)
-                        await evidence.insert(session, record)
+                        if grant.reused:
+                            # REUSED 没有创建首条 PG 证据的资格：只核对已有 ACTIVE。
+                            await evidence.replay_existing(session, record)
+                        else:
+                            await evidence.insert(session, record)
                     committed = True
             reservation = CapacityReservation(
                 reservation_id=grant.routing.reservation_id,

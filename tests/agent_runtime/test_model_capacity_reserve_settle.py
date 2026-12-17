@@ -493,6 +493,89 @@ async def test_replay_rejects_pg_unknown_while_redis_still_active() -> None:
     assert int(fields["inflight"]) == 1 and int(fields["tokens"]) == 100
 
 
+async def test_reused_grant_cannot_create_first_evidence_or_release_winner_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    service = ModelCapacityService(get_session_factory)
+    attempt = uuid.uuid4()
+    request = _request(seed, attempt=attempt, tokens=64)
+    first_insert = asyncio.Event()
+    release_insert = asyncio.Event()
+    original_insert = ModelCallEvidenceStore.insert
+
+    async def paused_insert(self, session, record):
+        if record.call_attempt_id == attempt:
+            first_insert.set()
+            await release_insert.wait()
+        return await original_insert(self, session, record)
+
+    monkeypatch.setattr(ModelCallEvidenceStore, "insert", paused_insert)
+    first = asyncio.create_task(
+        service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=request)
+    )
+    try:
+        await asyncio.wait_for(first_insert.wait(), timeout=5)
+        with pytest.raises(AppError) as pending:
+            await service.reserve(
+                tenant_id=tenant_id, lease_owner="rt-1", request=request
+            )
+        assert pending.value.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE
+        assert pending.value.data == {"reason": "EVIDENCE_PENDING"}
+        async with get_session_factory()() as session:
+            count = await session.scalar(
+                sa.select(sa.func.count()).select_from(ModelCallEvidence).where(
+                    ModelCallEvidence.tenant_id == tenant_id
+                )
+            )
+        assert count == 0, "REUSED must not insert the first evidence row"
+        fields = await _redis_fields(
+            tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id)
+        )
+        assert int(fields["inflight"]) == 1, "pending replay must not release the winner"
+        release_insert.set()
+        winner = await asyncio.wait_for(first, timeout=5)
+    finally:
+        release_insert.set()
+        if not first.done():
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+    assert winner.state == "ACTIVE" and winner.reused is False
+    replayed = await service.reserve(
+        tenant_id=tenant_id, lease_owner="rt-1", request=request
+    )
+    assert replayed.state == "ACTIVE" and replayed.reused is True
+    assert replayed.reservation_id == winner.reservation_id
+    async with get_session_factory()() as session:
+        rows = list(
+            await session.scalars(
+                sa.select(ModelCallEvidence).where(ModelCallEvidence.tenant_id == tenant_id)
+            )
+        )
+    assert len(rows) == 1 and rows[0].state == "ACTIVE"
+    with pytest.raises(AppError) as blocked:
+        await service.reserve(
+            tenant_id=tenant_id,
+            lease_owner="rt-c",
+            request=_request(seed, tokens=64),
+        )
+    assert blocked.value.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE
+    released = await service.release_unsent(
+        tenant_id=tenant_id,
+        call_attempt_id=winner.call_attempt_id,
+        epoch=winner.epoch,
+        lease_owner=winner.lease_owner,
+        routing=winner.routing,
+    )
+    assert released.released is True
+    third = await service.reserve(
+        tenant_id=tenant_id,
+        lease_owner="rt-c",
+        request=_request(seed, tokens=64),
+    )
+    assert third.state == "ACTIVE"
+
+
 async def test_replay_rejects_reserved_tokens_change() -> None:
     tenant_id, seed = await _seed(key_max=2)
     service = ModelCapacityService(get_session_factory)
