@@ -14,6 +14,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -48,6 +49,9 @@ SCENARIO_REQUIREMENTS: dict[str, tuple[str, tuple[str, ...]]] = {
             "background_sql_statements",
             "background_sql_by_stage",
             "events_batched",
+            "background_sql_per_success",
+            "events_per_success",
+            "background_sql_per_event",
             "maintenance_ok_total",
             "maintenance_failed",
             "wakeup_hint_events",
@@ -362,6 +366,7 @@ def _capacity_raw_computed(smoke: Mapping[str, Any]) -> dict[str, Any]:
         and maintenance_failed == 0
         and model_control_failed == 0
     )
+    background_sql = sum(background_by_stage.values())
     return {
         "status": "passed" if passed else "failed",
         "pytest_exitstatus": exitstatus,
@@ -376,12 +381,21 @@ def _capacity_raw_computed(smoke: Mapping[str, Any]) -> dict[str, Any]:
         "event_tail_fallback_polls": float(
             runtime.get('event_tail_hub_total{outcome="fallback_poll"}', 0.0)
         ),
-        "background_sql_statements": sum(background_by_stage.values()),
+        "background_sql_statements": background_sql,
         "background_sql_by_stage": background_by_stage,
         "events_batched": events_batched,
         "maintenance_ok_total": maintenance_ok,
         "maintenance_failed": maintenance_failed,
         "wakeup_hint_events": hint_events,
+        "background_sql_per_success": (
+            round(background_sql / completed, 3) if completed > 0 else None
+        ),
+        "events_per_success": (
+            round(events_batched / completed, 3) if completed > 0 else None
+        ),
+        "background_sql_per_event": (
+            round(background_sql / events_batched, 3) if events_batched > 0 else None
+        ),
         "model_control_failed_ticks": model_control_failed,
         "pg_wal_bytes_per_success": wal_per_success,
         "pg_commits_per_success": commits_per_success,
@@ -398,6 +412,158 @@ def _values_close(actual: Any, expected: Any) -> bool:
     if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
         return math.isclose(float(actual), float(expected), rel_tol=1e-9, abs_tol=1e-6)
     return actual == expected
+
+
+def _median_value(values: Sequence[Any]) -> Any:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    left, right = ordered[middle - 1], ordered[middle]
+    total = left + right
+    if isinstance(left, int) and isinstance(right, int) and total % 2 == 0:
+        return total // 2
+    return total / 2
+
+
+def _median_dicts(dicts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    keys: set[str] = set()
+    for item in dicts:
+        keys.update(item)
+    if not keys:
+        return {}
+    return {
+        key: _median_value([float(item.get(key, 0.0)) for item in dicts])
+        for key in sorted(keys)
+    }
+
+
+def _median_capacity_summary(summaries: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    if len(summaries) == 1:
+        return summaries[0]
+    keys: set[str] = set()
+    for item in summaries:
+        keys.update(item)
+    result: dict[str, Any] = {}
+    for key in sorted(keys):
+        values = [item.get(key) for item in summaries]
+        if key in ("background_sql_by_stage", "wakeup_hint_events"):
+            result[key] = _median_dicts([item or {} for item in values])
+        elif key == "status":
+            result[key] = "passed" if all(value == "passed" for value in values) else "failed"
+        elif key == "pytest_exitstatus":
+            result[key] = 0 if all(value == 0 for value in values) else 1
+        elif all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            result[key] = _median_value(values)
+        elif all(value == values[0] for value in values):
+            result[key] = values[0]
+        else:
+            raise ValueError(f"capacity repeat field has incompatible values: {key}")
+    result["repeats"] = len(summaries)
+    result["run_pytest_exitstatuses"] = [item.get("pytest_exitstatus") for item in summaries]
+    return result
+
+
+def _parse_cpu_summary(path: Path) -> dict[str, Any]:
+    pattern = re.compile(
+        r"^\d+\s+(runtime|worker|gateway|console)\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+(\d+)$"
+    )
+    runtime: list[dict[str, float]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = pattern.match(line.strip())
+        if match and match.group(1) == "runtime":
+            runtime.append(
+                {
+                    "max": float(match.group(2)),
+                    "p90": float(match.group(3)),
+                    "mean": float(match.group(4)),
+                    "samples": float(match.group(5)),
+                }
+            )
+    if not runtime:
+        raise ValueError("no runtime CPU samples")
+    mean = sum(item["mean"] for item in runtime) / len(runtime)
+    return {
+        "runtime_cpu_pct": round(mean, 1),
+        "runtime_cpu_by_process_pct": {
+            "processes": len(runtime),
+            "mean_across_processes": round(mean, 1),
+            "max_process_mean": round(max(item["mean"] for item in runtime), 1),
+            "max_sample": round(max(item["max"] for item in runtime), 1),
+        },
+    }
+
+
+def _check_file_artifact_entry(
+    entry: Mapping[str, Any], *, label: str, manifest_dir: Path
+) -> tuple[Path | None, list[str]]:
+    if not isinstance(entry, Mapping):
+        return None, [f"{label} entry missing"]
+    path = (manifest_dir / str(entry.get("path") or "")).resolve()
+    if not path.is_file():
+        return None, [f"{label} missing artifact: {entry.get('path')}"]
+    actual_bytes = path.stat().st_size
+    if actual_bytes != int(entry.get("bytes", -1)):
+        return None, [
+            f"{label} byte size mismatch: manifest={entry.get('bytes')} actual={actual_bytes}"
+        ]
+    if _sha256(path) != entry.get("sha256"):
+        return None, [f"{label} sha256 mismatch"]
+    return path, []
+
+
+def _capacity_raw_profile_errors(
+    *,
+    label: str,
+    raw_doc: Mapping[str, Any],
+    prefix: str,
+    current_source: Mapping[str, str],
+    manifest_environment: Mapping[str, Any],
+    baseline: bool,
+) -> tuple[list[str], dict[str, Any] | None]:
+    errors: list[str] = []
+    if baseline:
+        errors.extend(
+            _baseline_source_binding_errors(
+                raw_doc, label=prefix, current_source=current_source
+            )
+        )
+    else:
+        errors.extend(
+            _source_binding_errors(
+                raw_doc, label=prefix, current_source=current_source
+            )
+        )
+    if raw_doc.get("environment") != manifest_environment:
+        errors.append(f"{prefix} environment differs from manifest")
+    try:
+        users_ok = int(raw_doc.get("users", -1)) == int(label)
+    except (TypeError, ValueError):
+        users_ok = False
+    if not users_ok:
+        errors.append(f"{prefix} users mismatch: {raw_doc.get('users')!r}")
+    if raw_doc.get("pytest_exitstatus") != 0:
+        errors.append(
+            f"{prefix} pytest_exitstatus must be 0: {raw_doc.get('pytest_exitstatus')!r}"
+        )
+    try:
+        computed = _capacity_raw_computed(raw_doc)
+    except (KeyError, TypeError, ValueError) as exc:
+        errors.append(f"{prefix} invalid capacity raw: {type(exc).__name__}")
+        return errors, None
+    return errors, computed
+
+
+def _capacity_summary_errors(
+    *, prefix: str, profile: Any, expected: Mapping[str, Any]
+) -> list[str]:
+    if not isinstance(profile, Mapping):
+        return [f"{prefix} summary profile missing"]
+    return [
+        f"{prefix} raw recomputed mismatch: {field}"
+        for field in expected
+        if not _values_close(profile.get(field), expected[field])
+    ]
 
 
 def _capacity_raw_profiles_errors(
@@ -420,61 +586,128 @@ def _capacity_raw_profiles_errors(
         errors.append(f"{prefix} summary profiles must be exactly 400/600/800")
         return errors
     for label in CAPACITY_PROFILES:
-        entry = mapping.get(label)
-        if not isinstance(entry, Mapping):
-            errors.append(f"{prefix} raw[{label}] artifact entry missing")
-            continue
-        raw_doc, raw_errors = _check_artifact_entry(
-            entry,
-            label=f"{prefix} raw[{label}]",
-            index=0,
-            manifest_dir=manifest_dir,
-        )
-        errors.extend(raw_errors)
-        if raw_doc is None:
-            continue
-        if baseline:
-            errors.extend(
-                _baseline_source_binding_errors(
-                    raw_doc, label=f"{prefix} raw[{label}]", current_source=current_source
-                )
-            )
+        entry_value = mapping.get(label)
+        if label == "600":
+            if not isinstance(entry_value, list) or len(entry_value) < 3:
+                errors.append(f"{prefix} raw[600] requires at least three repeat artifacts")
+                continue
+            entries = entry_value
         else:
-            errors.extend(
-                _source_binding_errors(
-                    raw_doc, label=f"{prefix} raw[{label}]", current_source=current_source
-                )
+            if not isinstance(entry_value, Mapping):
+                errors.append(f"{prefix} raw[{label}] artifact entry missing")
+                continue
+            entries = [entry_value]
+        computed_list: list[dict[str, Any]] = []
+        for index, entry in enumerate(entries):
+            raw_doc, raw_errors = _check_artifact_entry(
+                entry,
+                label=f"{prefix} raw[{label}][{index}]",
+                index=0,
+                manifest_dir=manifest_dir,
             )
-        if raw_doc.get("environment") != manifest_environment:
-            errors.append(f"{prefix} raw[{label}] environment differs from manifest")
-        if int(raw_doc.get("users", -1)) != int(label):
-            errors.append(f"{prefix} raw[{label}] users mismatch: {raw_doc.get('users')!r}")
-        raw_source = raw_doc.get("source")
-        wrapper_source = document.get("source")
-        if isinstance(raw_source, Mapping) and isinstance(wrapper_source, Mapping):
-            if wrapper_source.get("digest") != raw_source.get("digest"):
-                errors.append(f"{prefix} raw[{label}] source digest differs from wrapper")
-        if raw_doc.get("pytest_exitstatus") != 0:
-            errors.append(
-                f"{prefix} raw[{label}] pytest_exitstatus must be 0: {raw_doc.get('pytest_exitstatus')!r}"
+            errors.extend(raw_errors)
+            if raw_doc is None:
+                continue
+            raw_source = raw_doc.get("source")
+            wrapper_source = document.get("source")
+            if isinstance(raw_source, Mapping) and isinstance(wrapper_source, Mapping):
+                if wrapper_source.get("digest") != raw_source.get("digest"):
+                    errors.append(
+                        f"{prefix} raw[{label}][{index}] source digest differs from wrapper"
+                    )
+            per_errors, computed = _capacity_raw_profile_errors(
+                label=label,
+                raw_doc=raw_doc,
+                prefix=f"{prefix} raw[{label}][{index}]",
+                current_source=current_source,
+                manifest_environment=manifest_environment,
+                baseline=baseline,
             )
-        try:
-            computed = _capacity_raw_computed(raw_doc)
-        except (KeyError, TypeError, ValueError) as exc:
-            errors.append(f"{prefix} raw[{label}] invalid capacity raw: {type(exc).__name__}")
+            errors.extend(per_errors)
+            if computed is not None:
+                computed_list.append(computed)
+        if len(computed_list) != len(entries):
             continue
-        profile = profiles.get(label)
-        if not isinstance(profile, Mapping):
-            errors.append(f"{prefix} summary profile[{label}] missing")
+        try:
+            expected = _median_capacity_summary(computed_list)
+        except (TypeError, ValueError) as exc:
+            errors.append(f"{prefix} raw[{label}] median failed: {type(exc).__name__}")
             continue
         errors.extend(
-            f"{prefix} raw[{label}] recomputed mismatch: {field}"
-            for field in computed
-            if not _values_close(profile.get(field), computed[field])
+            _capacity_summary_errors(
+                prefix=f"{prefix} raw[{label}]",
+                profile=profiles.get(label),
+                expected=expected,
+            )
         )
     if not errors and not baseline:
         if not isinstance(summary, Mapping) or summary.get("status") != "passed":
             errors.append(f"{prefix} capacity wrapper status is not passed")
+    return errors
+
+
+def _capacity_1000_artifact_errors(
+    document: Mapping[str, Any],
+    *,
+    prefix: str,
+    manifest_dir: Path,
+    current_source: Mapping[str, str],
+    manifest_environment: Mapping[str, Any],
+    baseline: bool,
+) -> list[str]:
+    raw = document.get("raw_artifact")
+    if not isinstance(raw, Mapping):
+        return [f"{prefix} raw_artifact missing for wrapper document"]
+    raw_doc, errors = _check_artifact_entry(
+        raw, label=f"{prefix} raw", index=0, manifest_dir=manifest_dir
+    )
+    errors = list(errors)
+    if raw_doc is None:
+        return errors
+    per_errors, computed = _capacity_raw_profile_errors(
+        label="1000",
+        raw_doc=raw_doc,
+        prefix=f"{prefix} raw",
+        current_source=current_source,
+        manifest_environment=manifest_environment,
+        baseline=baseline,
+    )
+    errors.extend(per_errors)
+    raw_source = raw_doc.get("source")
+    wrapper_source = document.get("source")
+    if isinstance(raw_source, Mapping) and isinstance(wrapper_source, Mapping):
+        if wrapper_source.get("digest") != raw_source.get("digest"):
+            errors.append(f"{prefix} wrapper source digest differs from raw artifact")
+    if computed is not None:
+        summary = document.get("summary")
+        errors.extend(
+            _capacity_summary_errors(
+                prefix=f"{prefix} raw", profile=summary, expected=computed
+            )
+        )
+    cpu_entry = document.get("cpu_artifact")
+    if not isinstance(cpu_entry, Mapping):
+        errors.append(f"{prefix} cpu_artifact missing for wrapper document")
+    else:
+        cpu_path, cpu_errors = _check_file_artifact_entry(
+            cpu_entry, label=f"{prefix} cpu", manifest_dir=manifest_dir
+        )
+        errors.extend(cpu_errors)
+        if cpu_path is not None:
+            try:
+                cpu_summary = _parse_cpu_summary(cpu_path)
+            except (OSError, ValueError) as exc:
+                errors.append(f"{prefix} cpu artifact invalid: {type(exc).__name__}")
+            else:
+                summary = document.get("summary")
+                if not isinstance(summary, Mapping):
+                    errors.append(f"{prefix} summary missing")
+                else:
+                    for field, value in cpu_summary.items():
+                        if not _values_close(summary.get(field), value):
+                            errors.append(
+                                f"{prefix} cpu recomputed mismatch: {field}"
+                            )
     return errors
 
 
@@ -488,6 +721,15 @@ def _raw_provenance_errors(
 ) -> list[str]:
     if document.get("scenario") == "capacity_400_600_800":
         return _capacity_raw_profiles_errors(
+            document,
+            prefix=prefix,
+            manifest_dir=manifest_dir,
+            current_source=current_source,
+            manifest_environment=manifest_environment,
+            baseline=False,
+        )
+    if document.get("scenario") == "capacity_1000x1":
+        return _capacity_1000_artifact_errors(
             document,
             prefix=prefix,
             manifest_dir=manifest_dir,
@@ -548,6 +790,28 @@ def _compare_number(
                 f"{label} regressed: baseline={baseline} candidate={candidate} "
                 f"threshold={threshold:.4f}"
             )
+
+
+def _compare_required_reduction(
+    errors: list[str],
+    *,
+    label: str,
+    baseline: Any,
+    candidate: Any,
+    min_reduction: float,
+) -> None:
+    if not isinstance(baseline, (int, float)) or isinstance(baseline, bool):
+        errors.append(f"{label} baseline value invalid: {baseline!r}")
+        return
+    if not isinstance(candidate, (int, float)) or isinstance(candidate, bool):
+        errors.append(f"{label} candidate value invalid: {candidate!r}")
+        return
+    threshold = float(baseline) * (1.0 - min_reduction)
+    if float(candidate) - 1e-9 > threshold:
+        errors.append(
+            f"{label} reduction below {min_reduction:.2%}: "
+            f"baseline={baseline} candidate={candidate} threshold={threshold:.4f}"
+        )
 
 
 def _capacity_compare_errors(
@@ -611,7 +875,20 @@ def _capacity_compare_errors(
                 baseline=baseline.get(field),
                 candidate=candidate.get(field),
                 higher_is_better=False,
-                tolerance=float(policy.get("min_io_reduction_fraction", 0.0)),
+                tolerance=0.0,
+            )
+    for field, tolerance in (
+        ("background_sql_per_success", latency_tol),
+        ("background_sql_per_event", latency_tol),
+    ):
+        if field in baseline or field in candidate:
+            _compare_number(
+                errors,
+                label=f"{label} {field}",
+                baseline=baseline.get(field),
+                candidate=candidate.get(field),
+                higher_is_better=False,
+                tolerance=tolerance,
             )
     for role, summary in (("baseline", baseline), ("candidate", candidate)):
         if summary.get("pytest_exitstatus") != 0:
@@ -765,14 +1042,21 @@ def _scenario_compare_errors(
             )
         return errors
     if scenario == "task_50x50":
-        for field in ("logical_io_bytes", "sql_calls", "transactions"):
+        _compare_required_reduction(
+            errors,
+            label=f"{label} logical_io_bytes",
+            baseline=baseline_summary.get("logical_io_bytes"),
+            candidate=candidate_summary.get("logical_io_bytes"),
+            min_reduction=io_tol,
+        )
+        for field in ("sql_calls", "transactions"):
             _compare_number(
                 errors,
                 label=f"{label} {field}",
                 baseline=baseline_summary.get(field),
                 candidate=candidate_summary.get(field),
                 higher_is_better=False,
-                tolerance=io_tol,
+                tolerance=0.0,
             )
         _compare_number(
             errors,
@@ -836,7 +1120,7 @@ def _scenario_compare_errors(
                         baseline=float(base_wal) / float(base_rows),
                         candidate=float(cand_wal) / float(cand_rows),
                         higher_is_better=False,
-                        tolerance=io_tol,
+                        tolerance=0.0,
                     )
                 continue
             for field in ("sweep_ms_p95", "sweep_ms_p99"):
@@ -855,18 +1139,25 @@ def _scenario_compare_errors(
                     baseline=base_rate.get("pg_wal_bytes"),
                     candidate=cand_rate.get("pg_wal_bytes"),
                     higher_is_better=False,
-                    tolerance=io_tol,
+                    tolerance=0.0,
                 )
         return errors
     if scenario == "egress_artifact_registration":
-        for field in ("logical_io_bytes", "sql_calls", "transactions"):
+        _compare_required_reduction(
+            errors,
+            label=f"{label} logical_io_bytes",
+            baseline=baseline_summary.get("logical_io_bytes"),
+            candidate=candidate_summary.get("logical_io_bytes"),
+            min_reduction=io_tol,
+        )
+        for field in ("sql_calls", "transactions"):
             _compare_number(
                 errors,
                 label=f"{label} {field}",
                 baseline=baseline_summary.get(field),
                 candidate=candidate_summary.get(field),
                 higher_is_better=False,
-                tolerance=io_tol,
+                tolerance=0.0,
             )
         _compare_number(
             errors,
@@ -962,6 +1253,17 @@ def _scenario_baseline_errors(
         if scenario == "capacity_400_600_800":
             errors.extend(
                 _capacity_raw_profiles_errors(
+                    checked,
+                    prefix=label,
+                    manifest_dir=manifest_dir,
+                    current_source=candidate_source,
+                    manifest_environment=manifest_environment,
+                    baseline=True,
+                )
+            )
+        elif scenario == "capacity_1000x1":
+            errors.extend(
+                _capacity_1000_artifact_errors(
                     checked,
                     prefix=label,
                     manifest_dir=manifest_dir,

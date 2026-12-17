@@ -37,37 +37,49 @@
         "maintenance_ok_total": 1557.0,
         "maintenance_failed": 0,
         "wakeup_hint_events": {},
+        "background_sql_per_success": 17.82,
+        "events_per_success": 4.053,
+        "background_sql_per_event": 4.397,
         "model_control_failed_ticks": 0.0,
         "pg_wal_bytes_per_success": 32583.7,
         "pg_commits_per_success": 21.286
       },
       "600": {
-        "status": "passed",
-        "pytest_exitstatus": 0,
-        "users": 600,
+        "admission_p95_ms": 110.5,
         "admitted": 600,
-        "completed": 600,
-        "system_error_ratio": 0.0,
-        "admission_p95_ms": 104.5,
-        "first_delta_p95_ms": 1119.9,
-        "wall_seconds": 32.33,
-        "event_tail_wakeups": 4651.0,
-        "event_tail_fallback_polls": 236.0,
-        "background_sql_statements": 9651.0,
         "background_sql_by_stage": {
           "bg:capacity": 32.0,
-          "bg:delivery": 680.0,
+          "bg:delivery": 672.0,
           "bg:retention": 64.0,
-          "bg:tail": 5857.0,
-          "bg:unlabeled": 3018.0
+          "bg:tail": 5805.0,
+          "bg:unlabeled": 2984.0
         },
+        "background_sql_per_event": 3.941,
+        "background_sql_per_success": 15.87,
+        "background_sql_statements": 9522.0,
+        "completed": 600,
+        "event_tail_fallback_polls": 238.0,
+        "event_tail_wakeups": 4626.0,
         "events_batched": 2422.0,
-        "maintenance_ok_total": 1676.0,
+        "events_per_success": 4.037,
+        "first_delta_p95_ms": 1133.2,
         "maintenance_failed": 0,
-        "wakeup_hint_events": {},
+        "maintenance_ok_total": 1674.0,
         "model_control_failed_ticks": 0.0,
-        "pg_wal_bytes_per_success": 30935.1,
-        "pg_commits_per_success": 18.882
+        "pg_commits_per_success": 18.882,
+        "pg_wal_bytes_per_success": 31035.8,
+        "pytest_exitstatus": 0,
+        "status": "passed",
+        "system_error_ratio": 0.0,
+        "users": 600,
+        "wakeup_hint_events": {},
+        "wall_seconds": 32.36,
+        "repeats": 3,
+        "run_pytest_exitstatuses": [
+          0,
+          0,
+          0
+        ]
       },
       "800": {
         "status": "passed",
@@ -93,6 +105,9 @@
         "maintenance_ok_total": 1791.0,
         "maintenance_failed": 0,
         "wakeup_hint_events": {},
+        "background_sql_per_success": 14.926,
+        "events_per_success": 4.022,
+        "background_sql_per_event": 3.711,
         "model_control_failed_ticks": 0.0,
         "pg_wal_bytes_per_success": 29401.5,
         "pg_commits_per_success": 16.925
@@ -106,11 +121,23 @@
       "sha256": "cbf366c0187961a656555d54855b4db1722503c454aa6fb323c567e9e80feb1d",
       "bytes": 75584
     },
-    "600": {
-      "path": "perf-gate/scenarios/raw/baseline/capacity_600.raw.json",
-      "sha256": "bf6e827bc2adf487bfad6e2f49a1fae548a2b78037f311306ac266ac419d6eaf",
-      "bytes": 75556
-    },
+    "600": [
+      {
+        "path": "perf-gate/scenarios/raw/baseline/capacity_600.raw.json",
+        "sha256": "bf6e827bc2adf487bfad6e2f49a1fae548a2b78037f311306ac266ac419d6eaf",
+        "bytes": 75556
+      },
+      {
+        "path": "perf-gate/scenarios/raw/baseline/capacity_600.run2.raw.json",
+        "sha256": "72b5e9348a1e0e63854066d6894fb06f42b6f1f2e9bfab053f0727ac0c570939",
+        "bytes": 75573
+      },
+      {
+        "path": "perf-gate/scenarios/raw/baseline/capacity_600.run3.raw.json",
+        "sha256": "6298b123e1739713d1881d609c13d3957a4b3b2d835abae51900f8f104115908",
+        "bytes": 74785
+      }
+    ],
     "800": {
       "path": "perf-gate/scenarios/raw/baseline/capacity_800.raw.json",
       "sha256": "c02c0d785e22ca40ffd2b1eab0998144323545d95750f5cc89fc497ba8e785f2",

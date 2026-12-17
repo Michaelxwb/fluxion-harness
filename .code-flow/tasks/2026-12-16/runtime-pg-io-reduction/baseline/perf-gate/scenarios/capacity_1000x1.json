@@ -41,6 +41,9 @@
       "late_results:timeout": 384.0,
       "memory:timeout": 372.0
     },
+    "background_sql_per_success": 16.599,
+    "events_per_success": 4.029,
+    "background_sql_per_event": 4.12,
     "model_control_failed_ticks": 0.0,
     "pg_wal_bytes_per_success": 25870.5,
     "pg_commits_per_success": 14.266,
@@ -56,5 +59,10 @@
     "path": "perf-gate/scenarios/raw/capacity_1000x1.raw.json",
     "sha256": "2735c413c4d8c27a4dd2d31e4ae0918af8b3b9ae96a90f17beec133cdfef5bab",
     "bytes": 70576
+  },
+  "cpu_artifact": {
+    "path": "perf-gate/scenarios/raw/capacity_1000x1.cpu.txt",
+    "sha256": "2e14e5cce49998a2e17ef8952bf2ba489292ff779b3b1f0c2c6ac720596e4b1c",
+    "bytes": 831
   }
 }

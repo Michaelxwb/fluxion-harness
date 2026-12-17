@@ -84,12 +84,12 @@ def test_verifier_capacity_compare_enforces_profiles_exit_and_background_metrics
             "profiles": {"400": {}, "600": {}, "800": {}},
         },
         "raw_artifacts": {
-            label: {
-                "path": f"missing-{label}.json",
-                "sha256": "0" * 64,
-                "bytes": 1,
-            }
-            for label in ("400", "600", "800")
+            "400": {"path": "missing-400.json", "sha256": "0" * 64, "bytes": 1},
+            "600": [
+                {"path": f"missing-600-{index}.json", "sha256": "0" * 64, "bytes": 1}
+                for index in range(3)
+            ],
+            "800": {"path": "missing-800.json", "sha256": "0" * 64, "bytes": 1},
         },
     }
     missing_errors = verifier_mod._capacity_raw_profiles_errors(
@@ -100,8 +100,8 @@ def test_verifier_capacity_compare_enforces_profiles_exit_and_background_metrics
         manifest_environment={},
         baseline=False,
     )
-    assert any("raw[600][0] missing artifact" in item for item in missing_errors)
-    assert any("raw[800][0] missing artifact" in item for item in missing_errors)
+    assert any("raw[600][0]" in item and "missing artifact" in item for item in missing_errors)
+    assert any("raw[800][0]" in item and "missing artifact" in item for item in missing_errors)
     policy = {"latency_tolerance_fraction": 0.1}
     full = {
         "latency_tolerance_fraction": 0.1,
@@ -148,6 +148,126 @@ def test_verifier_capacity_compare_enforces_profiles_exit_and_background_metrics
         policy=policy,
     )
     assert any("profile set must be exactly 400/600/800" in item for item in roles)
+
+
+def test_verifier_capacity_compare_rejects_per_success_background_growth(
+    verifier_mod: Any,
+) -> None:
+    policy = {
+        "latency_tolerance_fraction": 0.1,
+        "throughput_tolerance_fraction": 0.0,
+        "min_io_reduction_fraction": 0.05,
+    }
+    baseline = {
+        "users": 400,
+        "completed": 400,
+        "system_error_ratio": 0.0,
+        "wall_seconds": 32.0,
+        "admission_p95_ms": 100.0,
+        "first_delta_p95_ms": 1000.0,
+        "pytest_exitstatus": 0,
+        "events_batched": 1000.0,
+        "background_sql_statements": 8000.0,
+        "background_sql_by_stage": {"bg:tail": 4000.0, "bg:unlabeled": 4000.0},
+        "background_sql_per_success": 20.0,
+        "background_sql_per_event": 8.0,
+        "maintenance_ok_total": 100.0,
+        "event_tail_wakeups": 500.0,
+        "wakeup_hint_events": {"memory:timeout": 1.0},
+    }
+    candidate = {
+        **baseline,
+        "events_batched": 1400.0,
+        "background_sql_statements": 9000.0,
+        "background_sql_per_success": 22.5,
+        "background_sql_per_event": 6.43,
+        "background_sql_by_stage": {"bg:tail": 4500.0, "bg:unlabeled": 4500.0},
+    }
+    errors = verifier_mod._capacity_compare_errors(
+        label="scenario[capacity_400_600_800].400",
+        baseline=baseline,
+        candidate=candidate,
+        policy=policy,
+    )
+    assert any("background_sql_per_success" in item for item in errors)
+
+
+def test_verifier_required_min_io_reduction_is_not_allowance(
+    verifier_mod: Any,
+) -> None:
+    errors: list[str] = []
+    verifier_mod._compare_required_reduction(
+        errors,
+        label="logical_io_bytes",
+        baseline=100.0,
+        candidate=96.0,
+        min_reduction=0.05,
+    )
+    assert errors
+    passed: list[str] = []
+    verifier_mod._compare_required_reduction(
+        passed,
+        label="logical_io_bytes",
+        baseline=100.0,
+        candidate=95.0,
+        min_reduction=0.05,
+    )
+    assert passed == []
+
+
+def test_verifier_1000_raw_exitstatus_conflict_fails(
+    verifier_mod: Any, tmp_path: Path
+) -> None:
+    import hashlib
+
+    raw = {
+        "users": 1000,
+        "admitted": 1000,
+        "completed": 1000,
+        "system_error_ratio": 0.0,
+        "wall_seconds": 10.0,
+        "admission_ms": {"p95": 10.0},
+        "first_delta_ms": {"p95": 100.0},
+        "postgres": {"wal_bytes_per_sec": 10.0, "commits_per_sec": 1.0},
+        "unit_metrics": {"agent-runtime": {"event_batch_events_total": 10.0}},
+        "source": {"digest": "candidate", "revision": "a"},
+        "environment": {},
+        "pytest_exitstatus": 1,
+    }
+    raw_path = tmp_path / "raw.json"
+    raw_bytes = json.dumps(raw).encode()
+    raw_path.write_bytes(raw_bytes)
+    cpu_path = tmp_path / "cpu.txt"
+    cpu_path.write_text(
+        "1 runtime 10.0% 5.0% 5.0% 1\n", encoding="utf-8"
+    )
+    cpu_bytes = cpu_path.read_bytes()
+    document = {
+        "scenario": "capacity_1000x1",
+        "scenario_mode": "normal",
+        "source": {"digest": "candidate", "revision": "a"},
+        "environment": {},
+        "summary": verifier_mod._capacity_raw_computed(raw),
+        "raw_artifact": {
+            "path": "raw.json",
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "bytes": len(raw_bytes),
+        },
+        "cpu_artifact": {
+            "path": "cpu.txt",
+            "sha256": hashlib.sha256(cpu_bytes).hexdigest(),
+            "bytes": len(cpu_bytes),
+        },
+    }
+    errors = verifier_mod._capacity_1000_artifact_errors(
+        document,
+        prefix="scenario[capacity_1000x1]",
+        manifest_dir=tmp_path,
+        current_source={"digest": "candidate", "revision": "a"},
+        manifest_environment={},
+        baseline=False,
+    )
+    assert any("pytest_exitstatus must be 0" in item for item in errors)
 
 
 def test_verifier_compare_rejects_reduced_egress_and_idle_evidence_query(

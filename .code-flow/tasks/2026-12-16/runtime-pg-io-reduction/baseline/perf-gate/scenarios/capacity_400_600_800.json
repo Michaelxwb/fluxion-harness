@@ -43,43 +43,55 @@
           "late_results:timeout": 302.0,
           "memory:timeout": 299.0
         },
+        "background_sql_per_success": 19.312,
+        "events_per_success": 4.992,
+        "background_sql_per_event": 3.868,
         "model_control_failed_ticks": 0.0,
         "pg_wal_bytes_per_success": 31883.6,
         "pg_commits_per_success": 20.938
       },
       "600": {
-        "status": "passed",
-        "pytest_exitstatus": 0,
-        "users": 600,
-        "admitted": 600,
-        "completed": 600,
-        "system_error_ratio": 0.0,
         "admission_p95_ms": 115.2,
-        "first_delta_p95_ms": 1079.5,
-        "wall_seconds": 32.26,
-        "event_tail_wakeups": 5729.0,
-        "event_tail_fallback_polls": 237.0,
-        "background_sql_statements": 10557.0,
+        "admitted": 600,
         "background_sql_by_stage": {
           "bg:capacity": 8.0,
-          "bg:delivery": 344.0,
+          "bg:delivery": 346.0,
           "bg:retention": 72.0,
-          "bg:tail": 7089.0,
+          "bg:tail": 7038.0,
           "bg:unlabeled": 3044.0
         },
-        "events_batched": 2875.0,
-        "maintenance_ok_total": 1673.0,
+        "background_sql_per_event": 3.679,
+        "background_sql_per_success": 17.283,
+        "background_sql_statements": 10370.0,
+        "completed": 600,
+        "event_tail_fallback_polls": 237.0,
+        "event_tail_wakeups": 5677.0,
+        "events_batched": 2811.0,
+        "events_per_success": 4.685,
+        "first_delta_p95_ms": 1081.3,
         "maintenance_failed": 0,
+        "maintenance_ok_total": 1675.0,
+        "model_control_failed_ticks": 0.0,
+        "pg_commits_per_success": 17.965,
+        "pg_wal_bytes_per_success": 29729.3,
+        "pytest_exitstatus": 0,
+        "status": "passed",
+        "system_error_ratio": 0.0,
+        "users": 600,
         "wakeup_hint_events": {
-          "continuation:timeout": 324.0,
+          "continuation:timeout": 325.0,
           "control:timeout": 326.0,
           "delivery:timeout": 326.0,
           "late_results:timeout": 326.0,
           "memory:timeout": 324.0
         },
-        "model_control_failed_ticks": 0.0,
-        "pg_wal_bytes_per_success": 29729.3,
-        "pg_commits_per_success": 17.965
+        "wall_seconds": 32.26,
+        "repeats": 3,
+        "run_pytest_exitstatuses": [
+          0,
+          0,
+          0
+        ]
       },
       "800": {
         "status": "passed",
@@ -111,6 +123,9 @@
           "late_results:timeout": 351.0,
           "memory:timeout": 346.0
         },
+        "background_sql_per_success": 16.224,
+        "events_per_success": 4.259,
+        "background_sql_per_event": 3.81,
         "model_control_failed_ticks": 0.0,
         "pg_wal_bytes_per_success": 27838.5,
         "pg_commits_per_success": 15.999
@@ -124,11 +139,23 @@
       "sha256": "82093f9d042eefc73878d7ba1270361dfe3d8c805cb38ef3d124fd65930153bc",
       "bytes": 71932
     },
-    "600": {
-      "path": "perf-gate/scenarios/raw/capacity_600.raw.json",
-      "sha256": "ee75eefd32ef8e89c7285bdae835c76d98b5c13429e44f301e7c03ac9f9b0baf",
-      "bytes": 72359
-    },
+    "600": [
+      {
+        "path": "perf-gate/scenarios/raw/capacity_600.raw.json",
+        "sha256": "ee75eefd32ef8e89c7285bdae835c76d98b5c13429e44f301e7c03ac9f9b0baf",
+        "bytes": 72359
+      },
+      {
+        "path": "perf-gate/scenarios/raw/capacity_600.run2.raw.json",
+        "sha256": "e1d99c55a3831b32ef5a6b4ba884fd8570ade5c68a50465b0e3f6d1358841109",
+        "bytes": 71548
+      },
+      {
+        "path": "perf-gate/scenarios/raw/capacity_600.run3.raw.json",
+        "sha256": "2719eb3cd72fbb7a447c380a7bd1cec6a0c5a2b2c2d85d32c889b161c6623b4e",
+        "bytes": 71898
+      }
+    ],
     "800": {
       "path": "perf-gate/scenarios/raw/capacity_800.raw.json",
       "sha256": "aebe009b904dedf9a5c3928dfb506828e94ebb0c0b62814889a5e316d8810c73",

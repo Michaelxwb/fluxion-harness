@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,8 @@ def _source_document(
     source: dict[str, Any],
     environment: dict[str, Any],
     raw_artifact: Path | None = None,
-    raw_artifacts: dict[str, Path] | None = None,
+    raw_artifacts: dict[str, Path | Sequence[Path]] | None = None,
+    cpu_artifact: Path | None = None,
 ) -> dict[str, Any]:
     document: dict[str, Any] = {
         "scenario": scenario,
@@ -88,8 +90,15 @@ def _source_document(
         document["raw_artifact"] = _artifact(raw_artifact, HERE)
     if raw_artifacts is not None:
         document["raw_artifacts"] = {
-            label: _artifact(path, HERE) for label, path in raw_artifacts.items()
+            label: (
+                [_artifact(path, HERE) for path in value]
+                if isinstance(value, (list, tuple))
+                else _artifact(value, HERE)
+            )
+            for label, value in raw_artifacts.items()
         }
+    if cpu_artifact is not None:
+        document["cpu_artifact"] = _artifact(cpu_artifact, HERE)
     return document
 
 
@@ -100,6 +109,7 @@ def _raw_wrapper(
     *,
     baseline: bool = False,
     mode: str = "normal",
+    cpu_artifact: Path | None = None,
 ) -> dict[str, Any]:
     source = _raw_source(raw_path, baseline=baseline)
     environment = _raw_environment(raw_path)
@@ -110,22 +120,26 @@ def _raw_wrapper(
         source=source,
         environment=environment,
         raw_artifact=raw_path,
+        cpu_artifact=cpu_artifact,
     )
 
 
 def _raw_wrapper_many(
     scenario: str,
-    raw_paths: dict[str, Path],
+    raw_paths: dict[str, Path | Sequence[Path]],
     summary: dict[str, Any],
     *,
     baseline: bool = False,
 ) -> dict[str, Any]:
     if not raw_paths:
         raise ValueError("raw_paths required")
-    sources = [_raw_source(path, baseline=baseline) for path in raw_paths.values()]
-    environments = [_raw_environment(path) for path in raw_paths.values()]
-    if any(item != sources[0] for item in sources[1:]):
-        raise ValueError("capacity profile raw sources differ")
+    flattened: list[Path] = []
+    for value in raw_paths.values():
+        flattened.extend(value if isinstance(value, (list, tuple)) else [value])
+    sources = [_raw_source(path, baseline=baseline) for path in flattened]
+    environments = [_raw_environment(path) for path in flattened]
+    if any(item.get("digest") != sources[0].get("digest") for item in sources[1:]):
+        raise ValueError("capacity profile raw source digests differ")
     if any(item != environments[0] for item in environments[1:]):
         raise ValueError("capacity profile raw environments differ")
     return _source_document(
@@ -185,6 +199,58 @@ def _parse_cpu(path: Path) -> dict[str, Any]:
             "max_sample": round(max(item["max"] for item in runtime), 1),
         },
     }
+
+
+def _median_value(values: Sequence[Any]) -> Any:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    left, right = ordered[middle - 1], ordered[middle]
+    total = left + right
+    if isinstance(left, int) and isinstance(right, int) and total % 2 == 0:
+        return total // 2
+    return total / 2
+
+
+def _median_dicts(dicts: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    keys: set[str] = set()
+    for item in dicts:
+        keys.update(item)
+    if not keys:
+        return {}
+    result: dict[str, Any] = {}
+    for key in sorted(keys):
+        values = [float(item.get(key, 0.0)) for item in dicts]
+        median = _median_value(values)
+        result[key] = median
+    return result
+
+
+def _median_capacity_summary(summaries: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    if len(summaries) == 1:
+        return summaries[0]
+    keys: set[str] = set()
+    for item in summaries:
+        keys.update(item)
+    result: dict[str, Any] = {}
+    for key in sorted(keys):
+        values = [item.get(key) for item in summaries]
+        if key in ("background_sql_by_stage", "wakeup_hint_events"):
+            result[key] = _median_dicts([item or {} for item in values])
+        elif key == "status":
+            result[key] = "passed" if all(value == "passed" for value in values) else "failed"
+        elif key == "pytest_exitstatus":
+            result[key] = 0 if all(value == 0 for value in values) else 1
+        elif all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            result[key] = _median_value(values)
+        elif all(value == values[0] for value in values):
+            result[key] = values[0]
+        else:
+            raise ValueError(f"capacity repeat field has incompatible values: {key}")
+    result["repeats"] = len(summaries)
+    result["run_pytest_exitstatuses"] = [item.get("pytest_exitstatus") for item in summaries]
+    return result
 
 
 def _capacity_summary(
@@ -264,6 +330,15 @@ def _capacity_summary(
         "maintenance_ok_total": maintenance_ok,
         "maintenance_failed": maintenance_failed,
         "wakeup_hint_events": wakeup_hint_events,
+        "background_sql_per_success": (
+            round(background_sql / completed, 3) if completed > 0 else None
+        ),
+        "events_per_success": (
+            round(events_batched / completed, 3) if completed > 0 else None
+        ),
+        "background_sql_per_event": (
+            round(background_sql / events_batched, 3) if events_batched > 0 else None
+        ),
         "model_control_failed_ticks": model_control_failed,
         "pg_wal_bytes_per_success": wal_per_success,
         "pg_commits_per_success": commits_per_success,
@@ -277,18 +352,26 @@ def _capacity_1000_summary(raw: Path, cpu: Path | None) -> dict[str, Any]:
     return _capacity_summary(_read(raw), include_cpu=cpu)
 
 
-def _capacity_400_600_800_summary(raw_paths: dict[str, Path]) -> dict[str, Any]:
+def _capacity_400_600_800_summary(
+    raw_paths: dict[str, Path | Sequence[Path]]
+) -> dict[str, Any]:
     if set(raw_paths) != {"400", "600", "800"}:
         raise ValueError(f"capacity profiles must be 400/600/800: {sorted(raw_paths)}")
     profiles: dict[str, Any] = {}
     passed = True
-    for label, path in raw_paths.items():
-        doc = _read(path)
-        if int(doc.get("users", -1)) != int(label):
-            raise ValueError(f"capacity profile {label} raw users mismatch")
-        summary = _capacity_summary(doc)
-        profiles[label] = summary
-        if summary["status"] != "passed":
+    for label, value in raw_paths.items():
+        paths = list(value) if isinstance(value, (list, tuple)) else [value]
+        if label == "600" and len(paths) < 3:
+            raise ValueError("capacity 600 requires at least three A/B repeats")
+        summaries: list[dict[str, Any]] = []
+        for path in paths:
+            doc = _read(path)
+            if int(doc.get("users", -1)) != int(label):
+                raise ValueError(f"capacity profile {label} raw users mismatch")
+            summaries.append(_capacity_summary(doc))
+        profile = _median_capacity_summary(summaries)
+        profiles[label] = profile
+        if profile["status"] != "passed":
             passed = False
     return {"profiles": profiles, "status": "passed" if passed else "failed"}
 
@@ -392,15 +475,24 @@ def build_scenario_documents(args: argparse.Namespace) -> None:
     ):
         _raw_source(candidate_path)
     cap1000_raw = _copy_raw(Path(args.capacity_1000_raw), "capacity_1000x1.raw.json")
-    cap_profile_raws = {
-        label: _copy_raw(Path(path), f"capacity_{label}.raw.json")
-        for label, path in (
-            ("400", args.capacity_400_raw),
-            ("600", args.capacity_600_raw),
-            ("800", args.capacity_800_raw),
-        )
+    cap1000_cpu = _copy_raw(Path(args.capacity_1000_cpu), "capacity_1000x1.cpu.txt")
+    cap_profile_raws: dict[str, Path | list[Path]] = {
+        "400": _copy_raw(Path(args.capacity_400_raw), "capacity_400.raw.json"),
+        "600": [
+            _copy_raw(Path(args.capacity_600_raw), "capacity_600.raw.json"),
+            _copy_raw(
+                Path(args.capacity_600_repeat2_raw), "capacity_600.run2.raw.json"
+            ),
+            _copy_raw(
+                Path(args.capacity_600_repeat3_raw), "capacity_600.run3.raw.json"
+            ),
+        ],
+        "800": _copy_raw(Path(args.capacity_800_raw), "capacity_800.raw.json"),
     }
-    for path in (cap1000_raw, *cap_profile_raws.values()):
+    flattened_raws = [cap1000_raw]
+    for value in cap_profile_raws.values():
+        flattened_raws.extend(value if isinstance(value, list) else [value])
+    for path in flattened_raws:
         _raw_source(path)
     task_raw = _copy_raw(Path(args.task_50x50_raw), "task_50x50.raw.json")
     long_raw = _copy_raw(Path(args.long_draft_raw), "long_draft.raw.json")
@@ -419,7 +511,8 @@ def build_scenario_documents(args: argparse.Namespace) -> None:
         "capacity_1000x1": _raw_wrapper(
             "capacity_1000x1",
             cap1000_raw,
-            _capacity_1000_summary(cap1000_raw, Path(args.capacity_1000_cpu)),
+            _capacity_1000_summary(cap1000_raw, cap1000_cpu),
+            cpu_artifact=cap1000_cpu,
         ),
         "capacity_400_600_800": _raw_wrapper_many(
             "capacity_400_600_800",
@@ -452,14 +545,33 @@ def build_baseline_documents(args: argparse.Namespace) -> dict[str, Path]:
     ):
         _raw_source(source_path, baseline=True)
         shutil.copyfile(source_path, target)
-    cap1000_raw = _copy_raw(Path(args.baseline_capacity_1000_raw), "baseline/capacity_1000x1.raw.json")
-    cap_profile_raws = {
-        label: _copy_raw(Path(path), f"baseline/capacity_{label}.raw.json")
-        for label, path in (
-            ("400", args.baseline_capacity_400_raw),
-            ("600", args.baseline_capacity_600_raw),
-            ("800", args.baseline_capacity_800_raw),
-        )
+    cap1000_raw = _copy_raw(
+        Path(args.baseline_capacity_1000_raw), "baseline/capacity_1000x1.raw.json"
+    )
+    cap1000_cpu = _copy_raw(
+        Path(args.baseline_capacity_1000_cpu), "baseline/capacity_1000x1.cpu.txt"
+    )
+    cap_profile_raws: dict[str, Path | list[Path]] = {
+        "400": _copy_raw(
+            Path(args.baseline_capacity_400_raw), "baseline/capacity_400.raw.json"
+        ),
+        "600": [
+            _copy_raw(
+                Path(args.baseline_capacity_600_raw),
+                "baseline/capacity_600.raw.json",
+            ),
+            _copy_raw(
+                Path(args.baseline_capacity_600_repeat2_raw),
+                "baseline/capacity_600.run2.raw.json",
+            ),
+            _copy_raw(
+                Path(args.baseline_capacity_600_repeat3_raw),
+                "baseline/capacity_600.run3.raw.json",
+            ),
+        ],
+        "800": _copy_raw(
+            Path(args.baseline_capacity_800_raw), "baseline/capacity_800.raw.json"
+        ),
     }
     task_raw = _copy_raw(Path(args.baseline_task_50x50_raw), "baseline/task_50x50.raw.json")
     long_raw = _copy_raw(Path(args.baseline_long_draft_raw), "baseline/long_draft.raw.json")
@@ -470,10 +582,12 @@ def build_baseline_documents(args: argparse.Namespace) -> dict[str, Path]:
         Path(args.baseline_idle_multi_replica_raw), "baseline/idle_multi_replica.raw.json"
     )
     documents = {
-        "capacity_1000x1": _wrap_baseline_profile(
+        "capacity_1000x1": _raw_wrapper(
             "capacity_1000x1",
             cap1000_raw,
-            _capacity_1000_summary(cap1000_raw, Path(args.baseline_capacity_1000_cpu)),
+            _capacity_1000_summary(cap1000_raw, cap1000_cpu),
+            baseline=True,
+            cpu_artifact=cap1000_cpu,
         ),
         "capacity_400_600_800": _raw_wrapper_many(
             "capacity_400_600_800",
@@ -609,6 +723,8 @@ def main() -> int:
     parser.add_argument("--capacity-1000-cpu", required=True)
     parser.add_argument("--capacity-400-raw", required=True)
     parser.add_argument("--capacity-600-raw", required=True)
+    parser.add_argument("--capacity-600-repeat2-raw", required=True)
+    parser.add_argument("--capacity-600-repeat3-raw", required=True)
     parser.add_argument("--capacity-800-raw", required=True)
     parser.add_argument("--task-50x50-raw", required=True)
     parser.add_argument("--long-draft-raw", required=True)
@@ -621,6 +737,8 @@ def main() -> int:
     parser.add_argument("--baseline-capacity-1000-cpu", required=True)
     parser.add_argument("--baseline-capacity-400-raw", required=True)
     parser.add_argument("--baseline-capacity-600-raw", required=True)
+    parser.add_argument("--baseline-capacity-600-repeat2-raw", required=True)
+    parser.add_argument("--baseline-capacity-600-repeat3-raw", required=True)
     parser.add_argument("--baseline-capacity-800-raw", required=True)
     parser.add_argument("--baseline-task-50x50-raw", required=True)
     parser.add_argument("--baseline-long-draft-raw", required=True)
