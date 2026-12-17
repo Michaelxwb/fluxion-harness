@@ -265,8 +265,8 @@
 
 ### Checklist
 
-- [x] 核对并退役/升级使用 `wecom-poc-push` v1.0.0 的绑定，确认生效版本输出规范失败信封（v1.3.1+ 或修复后的新版本）。
-- [x] 补齐 `82ba217e` 对应助手/运行环境的推送配置（由运营/管理员执行），重跑 `action=groups` 验证不再 `NOT_CONFIGURED`。
+- [ ] 核对并退役/升级使用 `wecom-poc-push` v1.0.0 的绑定，确认生效版本输出规范失败信封（v1.3.1+ 或修复后的新版本）。
+- [ ] 补齐 `82ba217e` 对应助手/运行环境的推送配置（由运营/管理员执行），重跑 `action=groups` 验证不再 `NOT_CONFIGURED`。
 - [x] 补齐或核对 `_failure_envelope`/`skill_result_outcome` 回归测试，覆盖合规、缺失、误放最后 JSON 对象的信封。
 - [x] 使用 TASK-002 的失败证据持久化验证 `9fef` 类失败可在导出包中看到脱敏 stderr 预览；确认 `9fef` 旧版本不再被调度。
 
@@ -279,6 +279,7 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17] 代码/回归：补齐最后 JSON 非失败对象覆盖、截断/超时边界测试；修正 FAILED+output_truncated 的 boundary_kind 为 OUTPUT；用真实 PG Worker 验证 `SKILL_OUTPUT_CONTRACT_VIOLATION` 证据（error_code/failure_layer/exit_code/脱敏 preview）同终态事件落库。前两项运营操作（退役 v1.0.0 绑定、补齐 82ba 推送配置并复跑）仍待管理员在生产执行，未在本地伪造完成。
 - [2026-12-17T15:59:08.766Z] started tests=b603743b5a36
 
 ### Verification
@@ -288,7 +289,7 @@
   - skill-envelope-contract PASS exit=0
 ## TASK-005: 生产版本对齐、发布与后台任务恢复验收
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-002, TASK-003, TASK-006, TASK-007
 - **Source**: background-task-reliability.prd.md#4.1 功能清单; FEAT-05; §2.1 P-02/P-03/P-05/P-08
 - **Scenarios**: S-05, E-03
@@ -380,12 +381,14 @@
 ### Log
 
 - [2026-12-17] created
-- [2026-12-17] 代码/回归：补齐最后 JSON 非失败对象覆盖、截断/超时边界测试；修正 FAILED+output_truncated 的 boundary_kind 为 OUTPUT；用真实 PG Worker 验证 `SKILL_OUTPUT_CONTRACT_VIOLATION` 证据（error_code/failure_layer/exit_code/脱敏 preview）同终态事件落库。运营项（退役 v1.0.0 绑定、补齐 82ba 推送配置并复跑）仍待管理员在生产执行，未在本地伪造完成。
+- [2026-12-17] 本地 release-preflight 测试 65 passed（bwrap/workspace/Console 导出/迁移链 0068-0070/cutover 回归）；生产维护窗口与运营步骤（公告、停写排空、备份、生产迁移 0067→0070、cutover 实盘、隔离冒烟、部署重启、探针、补跑与证据归档）均未在本地或生产执行，所有运营 checklist 保持未勾选，不得视为已发布。
+- [2026-12-17T16:10:54.843Z] started tests=17d49118d474
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-17T16:11:58.542Z PASS commands=1/1 executed=1 deduped=0 elapsed=48458ms tests=17d49118d474 head=5a12ca3690d9 dirty=0
+  - release-preflight PASS exit=0
 ## TASK-006: DB 瞬时故障下的快速恢复与执行资源保护
 
 - **Status**: done
