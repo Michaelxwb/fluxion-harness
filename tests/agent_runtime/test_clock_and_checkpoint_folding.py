@@ -39,8 +39,10 @@ async def test_renew_execution_is_single_pg_clock_update_returning(async_tool_da
         assert await renew_execution(factory, identity, lease_sec=60) is True
     assert len(statements) == 1
     sql = statements[0]
-    assert sql.lstrip().upper().startswith("UPDATE RUNTIME.RUN_RECORD")
-    assert "statement_timestamp()" in sql
+    assert "WITH LOCKED AS" in sql.upper()
+    assert "FOR UPDATE" in sql.upper()
+    assert "clock_timestamp()" in sql
+    assert "UPDATE runtime.run_record" in sql
     assert "RETURNING" in sql.upper()
     async with factory() as session:
         row = await session.get(type(run), run.id)

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
-from typing import cast
+from typing import Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from muad_api import AppError
@@ -42,18 +42,30 @@ OP_TERMINAL = (
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 
+class RunSourceRef(Protocol):
+    id: UUID
+    tenant_id: str
+    conversation_id: UUID
+
+
 async def lock_run_source(
-    session: AsyncSession, tenant: str, run: RunRecord
+    session: AsyncSession,
+    tenant: str,
+    run: RunSourceRef,
+    *,
+    conversation_locked: bool = False,
+    with_continuation: bool = True,
 ) -> tuple[RunRecord, RunContinuation | None]:
-    await session.execute(
-        select(Conversation.id)
-        .where(
-            Conversation.id == run.conversation_id,
-            Conversation.tenant_id == tenant,
-            Conversation.is_deleted.is_(False),
+    if not conversation_locked:
+        await session.execute(
+            select(Conversation.id)
+            .where(
+                Conversation.id == run.conversation_id,
+                Conversation.tenant_id == tenant,
+                Conversation.is_deleted.is_(False),
+            )
+            .with_for_update()
         )
-        .with_for_update()
-    )
     locked = await session.scalar(
         select(RunRecord)
         .where(RunRecord.id == run.id, RunRecord.tenant_id == tenant, RunRecord.is_deleted.is_(False))
@@ -62,6 +74,8 @@ async def lock_run_source(
     )
     if locked is None:
         raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+    if not with_continuation:
+        return locked, None
     continuation = await session.scalar(
         select(RunContinuation)
         .where(

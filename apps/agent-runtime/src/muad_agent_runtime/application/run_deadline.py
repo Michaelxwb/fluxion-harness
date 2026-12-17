@@ -87,7 +87,7 @@ async def _expire_one(
         moment = now if now is not None else await database_now(session)
         if run.status not in ACTIVE_STATUSES or run.deadline_at is None or run.deadline_at > moment:
             return 0
-        await cancel_operations(session, run)
+        await cancel_operations(session, run, now=moment)
         run.status, run.error_code, run.error_message = (
             RunStatus.FAILED,
             "RUN_DEADLINE_EXCEEDED",

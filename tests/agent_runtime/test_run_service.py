@@ -577,6 +577,92 @@ async def test_finalize_with_lost_terminal_cas_does_not_crash(
     assert [r.event_type for r in rows if r.event_type in ("RUN_COMPLETED", "RUN_FAILED")] == []
 
 
+async def test_finalize_run_fences_lease_expiry_after_ensure(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ensure 通过后租约在终态 UPDATE 前过期：SQL 栅栏拒绝，不写终态/事件。"""
+    run_id = await _insert_run(
+        tenant,
+        "RUNNING",
+        lease_until=datetime.now(UTC) + timedelta(milliseconds=250),
+    )
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+
+        async def slow_task_family(*_args: Any, **_kwargs: Any) -> None:
+            await asyncio.sleep(0.5)
+            return None
+
+        monkeypatch.setattr(run_service_module, "read_run_task_family", slow_task_family)
+        with pytest.raises(ExecutionLeaseLost):
+            await service._finalize_run(run, uuid.uuid4(), "done", agent_key="agent")
+    async with get_session_factory()() as session:
+        row = await session.get(RunRecord, run_id)
+        assert row is not None and row.status == "RUNNING"
+        assert row.lease_owner == "instance-a"
+        events = (
+            await session.scalars(
+                select(CanonicalEvent).where(CanonicalEvent.run_id == run_id)
+            )
+        ).all()
+    assert [e.event_type for e in events if e.event_type in ("RUN_COMPLETED", "RUN_FAILED")] == []
+
+
+@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("rejected", ["owner", "epoch"])
+async def test_finalize_rejects_owner_or_epoch_switched_before_lock(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    failure: bool,
+    rejected: str,
+) -> None:
+    run_id = await _insert_run(tenant, "RUNNING")
+    async with get_session_factory()() as session:
+        stale = await session.get(RunRecord, run_id)
+        assert stale is not None
+        async with get_session_factory()() as other:
+            row = await other.get(RunRecord, run_id)
+            assert row is not None
+            if rejected == "owner":
+                row.lease_owner = "new-owner"
+            else:
+                row.execution_epoch += 1
+            await other.commit()
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        with pytest.raises(ExecutionLeaseLost):
+            if failure:
+                await service._finalize_failed(
+                    stale, uuid.uuid4(), RuntimeError("failed"), agent_key="agent"
+                )
+            else:
+                await service._finalize_run(stale, uuid.uuid4(), "done", agent_key="agent")
+    async with get_session_factory()() as session:
+        row = await session.get(RunRecord, run_id)
+        assert row is not None and row.status == "RUNNING"
+        events = (
+            await session.scalars(
+                select(CanonicalEvent).where(CanonicalEvent.run_id == run_id)
+            )
+        ).all()
+    assert [e.event_type for e in events if e.event_type in ("RUN_COMPLETED", "RUN_FAILED")] == []
+
+
 async def test_auto_resume_keeps_attachments_of_the_new_message(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,

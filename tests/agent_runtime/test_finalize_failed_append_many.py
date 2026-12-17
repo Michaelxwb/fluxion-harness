@@ -170,6 +170,10 @@ async def test_finalize_failed_writes_one_append_many_and_releases_once(
     assert len(event_inserts) <= 3
     run_updates = [s for s in statements if "UPDATE runtime.run_record" in s]
     assert len(run_updates) == 1 and "admission_released_at" in run_updates[0]
+    assert not any(
+        "run_continuation" in s.lower() and "FOR UPDATE" in s.upper()
+        for s in statements
+    ), "终态收尾不写 continuation，不应额外锁 continuation 行"
     assert len([s for s in statements if "runtime.run_admission_counter" in s]) == 1
 
     factory = get_session_factory()

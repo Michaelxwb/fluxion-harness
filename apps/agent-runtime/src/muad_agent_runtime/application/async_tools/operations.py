@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -269,7 +269,7 @@ async def _insert_operation(
     return operation
 
 
-async def cancel_operations(session: AsyncSession, run: RunRecord) -> None:
+async def cancel_operations(session: AsyncSession, run: RunRecord, *, now: datetime) -> None:
     operations = list(
         await session.scalars(
             select(ToolOperation)
@@ -285,7 +285,6 @@ async def cancel_operations(session: AsyncSession, run: RunRecord) -> None:
             .with_for_update()
         )
     )
-    now = datetime.now(UTC)
     for operation in operations:
         operation.cancel_requested, operation.status, operation.update_time = (
             True,

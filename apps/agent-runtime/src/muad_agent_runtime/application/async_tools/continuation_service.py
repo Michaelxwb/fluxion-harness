@@ -352,18 +352,22 @@ async def try_wait(
 async def renew_execution(
     factory: SessionFactory, identity: ExecutionIdentity, *, lease_sec: int, now: datetime | None = None
 ) -> bool:
-    """续租：租约与绝对期限按 PG 时钟判定（`now` 仅测试注入），失约显式返回 False。"""
+    """续租：先锁 Run 行，再以锁后的 PG 实际时间判定租约与绝对期限（`now` 仅测试注入）。
+
+    单条 SQL（锁定 CTE + 外层 UPDATE）完成，避免等待行锁期间跨过租约/期限后仍按语句
+    起点时间把过期租约复活。
+    """
     async with factory() as session, session.begin():
         instant = (
-            func.statement_timestamp()
+            func.clock_timestamp()
             if now is None
             else literal(now, type_=DateTime(timezone=True))
         )
         lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
             lease_sec=float(lease_sec)
         )
-        changed = await session.scalar(
-            update(RunRecord)
+        locked = (
+            select(RunRecord.id)
             .where(
                 RunRecord.id == identity.run_id,
                 RunRecord.tenant_id == identity.tenant_id,
@@ -371,6 +375,14 @@ async def renew_execution(
                 RunRecord.status == RunStatus.RUNNING,
                 RunRecord.lease_owner == identity.owner,
                 RunRecord.execution_epoch == identity.epoch,
+            )
+            .with_for_update()
+            .cte("locked")
+        )
+        changed = await session.scalar(
+            update(RunRecord)
+            .where(
+                RunRecord.id == locked.c.id,
                 RunRecord.lease_until > instant,
                 (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > instant)),
             )
@@ -511,7 +523,9 @@ async def _claim_one(
         )
         if conversation is None:
             return None
-        run, saved = await lock_run_source(session, candidate.tenant_id, candidate)
+        run, saved = await lock_run_source(
+            session, candidate.tenant_id, candidate, conversation_locked=True
+        )
         instant = now if now is not None else await database_now(session)
         starting = run.status == RunStatus.CREATED
         if run.cancel_requested or (not starting and (saved is None or run.status != RunStatus.WAITING_TOOL)):

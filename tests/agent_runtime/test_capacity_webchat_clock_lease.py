@@ -25,6 +25,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -449,6 +451,116 @@ async def test_b235_run_heartbeat_renewal_follows_pg_clock(
     with monkeypatch.context() as patch:
         _freeze_process_clock(patch, continuation_service, pg - SKEW_SLOW)
         assert await renew_execution(factory, identity, lease_sec=60) is False
+
+
+async def _wait_for_lock_waiter(engine: AsyncEngine, *, holder_pid: int) -> None:
+    """确认有后端真实阻塞在 holder 的 Run 行锁上（不是立即返回）。"""
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        async with engine.connect() as connection:
+            pid = await connection.scalar(
+                sa.text(
+                    "SELECT pid FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND pid <> :holder"
+                    " AND wait_event_type = 'Lock'"
+                    " AND :holder = ANY(pg_blocking_pids(pid)) LIMIT 1"
+                ),
+                {"holder": holder_pid},
+            )
+        if pid is not None:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("renew_execution 从未在 Run 行锁上等待")
+
+
+async def test_b235_renew_lock_wait_does_not_resurrect_expired_lease_or_deadline(
+    runtime_factory: async_sessionmaker[AsyncSession], async_tool_database: AsyncEngine
+) -> None:
+    """BTR-21：A 持锁 -> B 在租约/期限有效时调用并等待 -> PG 时间跨过期 -> A 释放 -> B 返回 False。"""
+    factory = runtime_factory
+    _context, _skill, run = await seed_submission(factory)
+    identity = ExecutionIdentity(run.tenant_id, run.id, INSTANCE_ID, 1)
+    for rejected_by in ("lease", "deadline"):
+        pg = await _pg_now(factory)
+        lease_until = pg + timedelta(seconds=30 if rejected_by == "deadline" else 1)
+        deadline_at = pg + timedelta(seconds=1 if rejected_by == "deadline" else 30)
+        await _set_run_lease(
+            factory,
+            run.id,
+            lease_until=lease_until,
+            deadline_at=deadline_at,
+        )
+        original_lease = (await _run_state(factory, run.id)).lease_until
+        assert original_lease is not None
+        expiry = deadline_at if rejected_by == "deadline" else lease_until
+
+        async with async_tool_database.connect() as holder:
+            transaction = await holder.begin()
+            holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+            await holder.execute(
+                sa.text(
+                    "SELECT id FROM runtime.run_record WHERE id = :id FOR UPDATE"
+                ),
+                {"id": run.id},
+            )
+            task = asyncio.create_task(
+                renew_execution(factory, identity, lease_sec=60)
+            )
+            try:
+                await _wait_for_lock_waiter(
+                    async_tool_database, holder_pid=int(holder_pid)
+                )
+                assert not task.done(), "B 必须在 A 释放锁前保持等待"
+                while await _pg_now(factory) <= expiry:
+                    await asyncio.sleep(0.05)
+                await transaction.rollback()
+                assert await task is False
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+                if not task.done():
+                    task.cancel()
+
+        state = await _run_state(factory, run.id)
+        assert state.lease_until == original_lease, "过期后不得续租或改写租约字段"
+
+
+async def test_b235_claim_locks_conversation_once(
+    runtime_factory: async_sessionmaker[AsyncSession], async_tool_database: AsyncEngine
+) -> None:
+    """`_claim_one` 已持有 Conversation 锁，`lock_run_source` 不得重复 FOR UPDATE。"""
+    factory = runtime_factory
+    run_id = await _seed_queued_run(factory)
+    statements: list[str] = []
+
+    def before_execute(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    sa.event.listen(
+        async_tool_database.sync_engine, "before_cursor_execute", before_execute
+    )
+    try:
+        claimed = await claim_continuation(
+            factory, instance_id=INSTANCE_ID, lease_sec=30, run_id=run_id
+        )
+    finally:
+        sa.event.remove(
+            async_tool_database.sync_engine, "before_cursor_execute", before_execute
+        )
+    assert claimed is not None
+    conversation_locks = [
+        statement
+        for statement in statements
+        if "FROM runtime.conversation" in statement and "FOR UPDATE" in statement
+    ]
+    assert len(conversation_locks) == 1, conversation_locks
 
 
 # --------------------------------------------------------------------------------------

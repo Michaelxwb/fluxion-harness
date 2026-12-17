@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.run_service import RUN_ABANDONED, reap_abandoned_runs
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
 
 TENANT = f"reap-{uuid.uuid4()}"
@@ -62,6 +62,42 @@ async def _seed(status: str, *, expired: bool) -> uuid.UUID:
         )
         await session.commit()
     return run_id
+
+
+async def test_e04_reaper_candidate_query_projects_lightweight_columns() -> None:
+    expired = await _seed("RUNNING", expired=True)
+    statements: list[str] = []
+
+    def before_execute(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    engine = get_engine()
+    sa.event.listen(engine.sync_engine, "before_cursor_execute", before_execute)
+    try:
+        await reap_abandoned_runs(get_session_factory())
+    finally:
+        sa.event.remove(engine.sync_engine, "before_cursor_execute", before_execute)
+    candidate_queries = [
+        statement
+        for statement in statements
+        if "ORDER BY runtime.run_record.lease_until, runtime.run_record.id" in statement
+    ]
+    assert candidate_queries, statements
+    sql = candidate_queries[0]
+    assert "runtime.run_record.id" in sql
+    assert "runtime.run_record.tenant_id" in sql
+    assert "runtime.run_record.conversation_id" in sql
+    assert "input_text" not in sql and "snapshot_id" not in sql
+    async with get_session_factory()() as session:
+        row = await session.get(RunRecord, expired)
+        assert row is not None and row.status == "FAILED"
 
 
 async def test_e04_reaper_cas_on_expired_running_only() -> None:

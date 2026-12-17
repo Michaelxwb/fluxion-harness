@@ -497,12 +497,12 @@
 
 ## TASK-007: 终态收尾 SQL fencing、时钟一致性与终态事务精简
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: background-task-reliability.prd.md#4.1 功能清单; FEAT-07; §2.1 P-10; background-task-reliability.backend.design.md#35-数据设计
 - **Scenarios**: B-01, B-02
 - **Spec-Refs**: time/harness-time#RULE-002, arch/harness-arch#RULE-003, arch/harness-arch#RULE-005, arch/harness-arch#RULE-011, test/harness-test#RULE-test-001
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/tool_result_receipts.py, apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/operations.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, tests/agent_runtime/test_finalize_failed_append_many.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_run_reaper.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/tool_result_receipts.py, apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/operations.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/run_deadline.py, tests/agent_runtime/test_finalize_failed_append_many.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_run_reaper.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_clock_and_checkpoint_folding.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -523,7 +523,8 @@
       "tests/agent_runtime/test_finalize_failed_append_many.py",
       "tests/agent_runtime/test_run_service.py",
       "tests/agent_runtime/test_run_reaper.py",
-      "tests/agent_runtime/test_capacity_webchat_clock_lease.py"
+      "tests/agent_runtime/test_capacity_webchat_clock_lease.py",
+      "tests/agent_runtime/test_clock_and_checkpoint_folding.py"
     ],
     "timeout": 300,
     "parallel": true
@@ -558,12 +559,12 @@
 
 ### Checklist
 
-- [ ] 修正 `renew_execution`：取得行锁后用 PG 实际时间重判 `lease_until` 与 `deadline_at`（任一过期不续租），保持单次数据库往返，增加真实行锁等待跨租约/绝对期限回归测试；不全局替换时间函数。
-- [ ] 为 `_finalize_run`/`_finalize_failed` 的 UPDATE 补齐 `tenant_id`、`is_deleted=false`、`lease_owner`、`execution_epoch`、`lease_until > PG statement_timestamp` 栅栏，并修正 CAS 0 行时按终态/失权分流，禁止把 RUNNING 行合成终态事件。
-- [ ] 统一终态事务 PG 时钟：`end_time/update_time/admission_released_at`、`RunSubmission.finalize_in`、`cancel_operations` 的 operation/outbox 时间使用锁后 PG 时间，去除终态路径的 Python 时钟与 `now()`/`statement_timestamp()` 混用。
-- [ ] 在保持 Conversation→Run→Continuation 锁序前提下精简查询：`_claim_one` 不重复锁 Conversation；核对全部 writer 后评估终态收尾跳过 continuation 锁；抽离 `_finalize_run`/`_finalize_failed` 公共终态写入 helper。
-- [ ] `_terminal_event` 补齐 `tenant_id`/`is_deleted` 过滤与必要列投影；`reap_abandoned_runs` 候选查询改为轻量列/对象，不读取整行大列。
-- [ ] 补齐真实 PG 并发/lease 过期/锁等待（B 在租约有效时发起并阻塞于 A 行锁，跨过租约/期限后 A 释放）/CAS 落败/幂等测试与查询行为回归，运行声明测试。
+- [x] 修正 `renew_execution`：取得行锁后用 PG 实际时间重判 `lease_until` 与 `deadline_at`（任一过期不续租），保持单次数据库往返，增加真实行锁等待跨租约/绝对期限回归测试；不全局替换时间函数。
+- [x] 为 `_finalize_run`/`_finalize_failed` 的 UPDATE 补齐 `tenant_id`、`is_deleted=false`、`lease_owner`、`execution_epoch`、`lease_until > PG statement_timestamp` 栅栏，并修正 CAS 0 行时按终态/失权分流，禁止把 RUNNING 行合成终态事件。
+- [x] 统一终态事务 PG 时钟：`end_time/update_time/admission_released_at`、`RunSubmission.finalize_in`、`cancel_operations` 的 operation/outbox 时间使用锁后 PG 时间，去除终态路径的 Python 时钟与 `now()`/`statement_timestamp()` 混用。
+- [x] 在保持 Conversation→Run→Continuation 锁序前提下精简查询：`_claim_one` 不重复锁 Conversation；核对全部 writer 后评估终态收尾跳过 continuation 锁；抽离 `_finalize_run`/`_finalize_failed` 公共终态写入 helper。
+- [x] `_terminal_event` 补齐 `tenant_id`/`is_deleted` 过滤与必要列投影；`reap_abandoned_runs` 候选查询改为轻量列/对象，不读取整行大列。
+- [x] 补齐真实 PG 并发/lease 过期/锁等待（B 在租约有效时发起并阻塞于 A 行锁，跨过租约/期限后 A 释放）/CAS 落败/幂等测试与查询行为回归，运行声明测试。
 
 ### Spec Delta
 
@@ -574,7 +575,10 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17T15:45:56.628Z] started tests=2a6afe3429b2
 
 ### Verification
 
 - 尚未执行
+- 2026-12-17T15:50:31.423Z PASS commands=1/1 executed=1 deduped=0 elapsed=25966ms tests=59ecb545af71 head=90da780e9d88 dirty=1 tests-changed
+  - run-terminal-sql-fencing PASS exit=0
