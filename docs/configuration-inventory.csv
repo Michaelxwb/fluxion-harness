@@ -52,9 +52,9 @@ apps/agent-runtime/src/muad_agent_runtime/application/attachments/inbound.py,30,
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/inbound.py,32,_ARTIFACT_TYPE_BY_KIND,"{'IMAGE': INBOUND_IMAGE, 'DOCUMENT': INBOUND_DOCUMENT, 'OTHER': INBOUND_OTHER}",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/inbound.py,39,MAX_INLINE_IMAGES,5,python-constant,code,附件 / 工具限额实现常量（design §2.4 技术债③：留在各自服务，不迁入平台设置）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/member_paths.py,17,MAX_ARCHIVE_PATH_BYTES,1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,27,OUTPUT_ARTIFACT_TYPE,'OUTPUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,29,AGENT_OUTPUT_ARTIFACT_TYPE,OUTPUT_ARTIFACT_TYPE,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,30,MAX_OUTPUT_BYTES,50 * 1024 * 1024,python-constant,code,附件 / 工具限额实现常量（design §2.4 技术债③：留在各自服务，不迁入平台设置）
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,28,OUTPUT_ARTIFACT_TYPE,'OUTPUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,30,AGENT_OUTPUT_ARTIFACT_TYPE,OUTPUT_ARTIFACT_TYPE,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,31,MAX_OUTPUT_BYTES,50 * 1024 * 1024,python-constant,code,附件 / 工具限额实现常量（design §2.4 技术债③：留在各自服务，不迁入平台设置）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,39,PUBLISH_EVENT_TYPE,'ARTIFACT_CREATED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,40,PUBLISH_STREAM_TYPE,'artifact.created',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,43,PUBLISH_NAMESPACE,uuid.UUID('6f0e4d3a-2c1b-4b8f-9a77-5f1d2c3e4a50'),python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
@@ -63,15 +63,15 @@ apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,51,PUBLICATION_TYPE_UNSUPPORTED,'ATTACHMENT_TYPE_UNSUPPORTED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,52,PUBLICATION_UNAVAILABLE,'ATTACHMENT_WRITE_UNAVAILABLE',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/reference.py,17,_KNOWN_KINDS,"('IMAGE', 'DOCUMENT', 'OTHER')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,60,TASK_OUTPUT_ARTIFACT_TYPE,'OUTPUT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,62,DOWNLOADABLE_TASK_ARTIFACT_TYPES,frozenset({TASK_OUTPUT_ARTIFACT_TYPE}),python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,64,TASK_ARTIFACT_KEY_PREFIX,'tasks',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,66,TASK_ARTIFACT_SIZE_LIMIT,MAX_OUTPUT_BYTES,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,68,_TASK_OWNER_COLUMNS,"'SELECT tenant_id, actor_user_id, agent_id, attempt, lease_epoch, deadline_at, cancel_requested, status FROM task.task_execution WHERE id = :execution_id AND tenant_id = :tenant_id AND is_deleted = false'",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,73,_TASK_OWNER_SQL,sa.text(_TASK_OWNER_COLUMNS),python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,74,_TASK_OWNER_FOR_UPDATE_SQL,sa.text(_TASK_OWNER_COLUMNS + ' FOR UPDATE'),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,77,_TASK_EXECUTION_TABLE,"sa.table('task_execution', sa.column('id', sa.Uuid()), sa.column('parent_id', sa.Uuid()), sa.column('tenant_id', sa.String()), sa.column('actor_user_id', sa.Uuid()), sa.column('agent_id', sa.Uuid()), sa.column('is_deleted', sa.Boolean()), schema='task')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py,28,TOOL_RESULT_ARTIFACT_TYPE,'TOOL_RESULT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,62,TASK_OUTPUT_ARTIFACT_TYPE,'OUTPUT',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,64,DOWNLOADABLE_TASK_ARTIFACT_TYPES,frozenset({TASK_OUTPUT_ARTIFACT_TYPE}),python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,66,TASK_ARTIFACT_KEY_PREFIX,'tasks',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,68,TASK_ARTIFACT_SIZE_LIMIT,MAX_OUTPUT_BYTES,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,70,_TASK_OWNER_COLUMNS,"'SELECT tenant_id, actor_user_id, agent_id, attempt, lease_epoch, deadline_at, cancel_requested, status FROM task.task_execution WHERE id = :execution_id AND tenant_id = :tenant_id AND is_deleted = false'",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,75,_TASK_OWNER_SQL,sa.text(_TASK_OWNER_COLUMNS),python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,76,_TASK_OWNER_FOR_UPDATE_SQL,sa.text(_TASK_OWNER_COLUMNS + ' FOR UPDATE'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/task_artifacts.py,79,_TASK_EXECUTION_TABLE,"sa.table('task_execution', sa.column('id', sa.Uuid()), sa.column('parent_id', sa.Uuid()), sa.column('tenant_id', sa.String()), sa.column('actor_user_id', sa.Uuid()), sa.column('agent_id', sa.Uuid()), sa.column('is_deleted', sa.Boolean()), schema='task')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/tool_results.py,29,TOOL_RESULT_ARTIFACT_TYPE,'TOOL_RESULT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py,95,READ_ATTACHMENT_TOOL,'read_attachment',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py,96,READ_WORKSPACE_FILE_TOOL,'read_workspace_file',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py,97,VIEW_IMAGE_TOOL,'view_image',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -133,8 +133,8 @@ apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py,266,W
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py,272,_DOCX,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py,273,_XLSX,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/tools.py,274,_PPTX,'application/vnd.openxmlformats-officedocument.presentationml.presentation',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/transcripts.py,25,TRANSCRIPT_ARTIFACT_TYPE,'TRANSCRIPT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/transcripts.py,27,TRANSCRIPT_PREFIX,'transcripts',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/transcripts.py,26,TRANSCRIPT_ARTIFACT_TYPE,'TRANSCRIPT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/transcripts.py,28,TRANSCRIPT_PREFIX,'transcripts',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/audit_batcher.py,34,RUNTIME_AUDIT_WRITE_FAILURES_METRIC,'audit_write_failures_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/audit_batcher.py,67,_TABLE_MODELS,"{'tool_call_audit': ToolCallAudit, 'model_invocation_audit': ModelInvocationAudit, 'egress_audit': EgressAudit}",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/audit_batcher.py,294,_PROCESS_BATCHERS,{},python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -258,7 +258,7 @@ apps/agent-runtime/src/muad_agent_runtime/application/executor.py,420,WORKSPACE_
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,703,_OWNER_VALUES,"frozenset({'USER', 'ADMIN', 'NONE'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,704,_MESSAGE_SOURCES,"frozenset({'PLATFORM', 'CATALOG', 'LOCAL'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,705,_GATE_REASONS,"frozenset({'BLOCKED_ATTEMPT', 'UNVERIFIED_WRITE', 'RETRY_GUARDED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/executor.py,2740,SKILL_FAMILY_TOOLS,frozenset({'execute'}),python-constant,code,实现常量；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,2753,SKILL_FAMILY_TOOLS,frozenset({'execute'}),python-constant,code,实现常量；不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/experience_candidates.py,39,EXPERIENCE_TTL,timedelta(days=365),python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/experience_candidates.py,40,PROCEDURE,MemoryCategory.PROCEDURE,python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py,34,_TERMINAL_STATUSES,"{'any': (RunStatus.COMPLETED.value, RunStatus.FAILED.value, RunStatus.CANCELLED.value), 'failed': (RunStatus.FAILED.value,), 'completed': (RunStatus.COMPLETED.value,), 'cancelled': (RunStatus.CANCELLED.value,)}",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -381,15 +381,15 @@ apps/agent-runtime/src/muad_agent_runtime/application/message_delivery_registrat
 apps/agent-runtime/src/muad_agent_runtime/application/message_delivery_wake.py,31,_WAKE_HUB,MessageDeliveryWakeHub(),python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/model_allocator.py,33,DEFER_REASON_CAPACITY,'NO_CAPACITY',python-constant,code,状态或错误码，不是时间参数
 apps/agent-runtime/src/muad_agent_runtime/application/model_allocator.py,34,DEFER_REASON_WORKLOAD,'WORKLOAD_SHARE',python-constant,code,状态或错误码，不是时间参数
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,76,QUOTA_WINDOW_SECONDS,60,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,77,INITIAL_LEASE_EPOCH,1,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,78,EXPIRED_SWEEP_LIMIT,50,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,79,EXPIRED_SWEEP_LIMIT_MAX,200,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,80,TERMINAL_TASK_STATUSES,"('COMPLETED', 'FAILED', 'CANCELLED')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,81,PROBE_LEASE_OWNER,'console-probe',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,82,TASK_LEASE_OWNER_PREFIX,'task:',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,83,DEFAULT_POLICY_VALUES,"{'dispatch_epoch_sec': 60, 'interactive_weight': 8, 'background_weight': 1, 'aging_interval_sec': 30}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,178,_DEFAULT_STORES,{},python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,77,QUOTA_WINDOW_SECONDS,60,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,78,INITIAL_LEASE_EPOCH,1,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,79,EXPIRED_SWEEP_LIMIT,50,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,80,EXPIRED_SWEEP_LIMIT_MAX,200,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,81,TERMINAL_TASK_STATUSES,"('COMPLETED', 'FAILED', 'CANCELLED')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,82,PROBE_LEASE_OWNER,'console-probe',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,83,TASK_LEASE_OWNER_PREFIX,'task:',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,84,DEFAULT_POLICY_VALUES,"{'dispatch_epoch_sec': 60, 'interactive_weight': 8, 'background_weight': 1, 'aging_interval_sec': 30}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/model_capacity_service.py,179,_DEFAULT_STORES,{},python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/model_control_admin.py,51,_ZERO_POLICY_HASH,'0' * 64,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/model_control_admin.py,53,_AUTH_SQL,"sa.text('SELECT id, tenant_id, actor_user_id, resource_type, resource_id, action, after_json::text AS after_json, create_time FROM control.config_audit_log WHERE id = :id AND is_deleted = false')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/model_control_recovery.py,37,WINDOW_MS,60000,python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -613,6 +613,7 @@ apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py,
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py,38,REASON_NOT_SENT_REJECTED,'EVIDENCE_NOT_SENT_REJECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py,39,REASON_STATE_CONFLICT,'EVIDENCE_STATE_CONFLICT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py,40,REASON_CONFLICT,'EVIDENCE_CONFLICT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_call_evidence.py,41,REASON_REPLAY_PENDING,'EVIDENCE_REPLAY_PENDING',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_config_reader.py,16,UUID_ARRAY,postgresql.ARRAY(postgresql.UUID(as_uuid=True)),python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_config_reader.py,32,_MODEL_SQL,"sa.text('SELECT id, enabled FROM control.model_definition WHERE tenant_id = :tenant_id AND id = :model_id AND is_deleted = false FOR SHARE')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/model_config_reader.py,37,_MEMBERS_SQL,"sa.text('SELECT model_id, id, credential_id, weight FROM control.model_deployment WHERE tenant_id = :tenant_id AND model_id = ANY(:model_ids) AND is_deleted = false ORDER BY key, id').bindparams(sa.bindparam('model_ids', type_=UUID_ARRAY))",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -664,11 +665,11 @@ apps/agent-runtime/src/muad_agent_runtime/main.py,116,DELIVERY_LOOP_NAME,'runtim
 apps/agent-runtime/src/muad_agent_runtime/main.py,117,RETENTION_LOOP_NAME,'runtime.retention',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/main.py,118,CAPACITY_METRICS_LOOP_NAME,'runtime.capacity_metrics',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/main.py,119,MODEL_CONTROL_LOOP_NAME,'runtime.model_control',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,717,_GC_RING_SIZE,256,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,718,_GC_RING,[0.0] * _GC_RING_SIZE,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,719,_GC_RING_WRITE,[0],python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,720,_GC_STARTED,"[0.0, 0.0, 0.0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,721,_GC_TOTALS,"[0, 0, 0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,732,_GC_RING_SIZE,256,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,733,_GC_RING,[0.0] * _GC_RING_SIZE,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,734,_GC_RING_WRITE,[0],python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,735,_GC_STARTED,"[0.0, 0.0, 0.0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,736,_GC_TOTALS,"[0, 0, 0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/metrics.py,37,AGENT_RUNS_METRIC,'agent_runs_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/metrics.py,38,MODEL_INVOCATIONS_METRIC,'model_invocations_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/metrics.py,39,TOOL_CALLS_METRIC,'tool_calls_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
