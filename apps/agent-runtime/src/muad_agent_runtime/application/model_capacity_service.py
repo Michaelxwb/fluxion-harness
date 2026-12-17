@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import sqlalchemy as sa
 from muad_api import AppError
@@ -59,6 +59,7 @@ from ..infrastructure.model_control_store import (
     ModelControlRedisStore,
     ModelControlRejected,
     ModelControlUnavailable,
+    ReserveGrant,
     ReserveSpec,
 )
 from ..infrastructure.models.runtime import ModelCallEvidence
@@ -71,6 +72,9 @@ from ..metrics import (
     record_outcome,
 )
 from .model_completion_evidence import AuditCallback, CompletionEvidenceWriter
+
+if TYPE_CHECKING:
+    from .model_allocator import ModelDispatchPolicy
 
 logger = get_logger(__name__)
 
@@ -133,7 +137,7 @@ class CapacityRenewal:
 class _ReserveAttempt:
     """一次 reserve 的中间状态：异常路径据此决定是否释放未提交预占。"""
 
-    grant: Any | None = None
+    grant: ReserveGrant | None = None
     request: ModelCapacityReservationRequest | None = None
     record: EvidenceRecord | None = None
     committed: bool = False
@@ -239,7 +243,7 @@ def _dt(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
 
 
-def _default_policy() -> Any:
+def _default_policy() -> ModelDispatchPolicy:
     from .model_allocator import ModelDispatchPolicy
 
     return ModelDispatchPolicy.frozen(**DEFAULT_POLICY_VALUES)
@@ -465,7 +469,7 @@ class ModelControlService:
         lease_owner: str,
         request: ModelCapacityReservationRequest,
         candidates: list[MemberRef] | tuple[MemberRef, ...] | None = None,
-        policy: Any | None = None,
+        policy: ModelDispatchPolicy | None = None,
         task_actor_user_id: uuid.UUID | None = None,
         wait_since: datetime | None = None,
     ) -> CapacityReservation:
@@ -584,7 +588,7 @@ class ModelControlService:
         tenant_id: str,
         lease_owner: str,
         resolver: SessionResolver,
-        policy: Any,
+        policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
         explicit: bool,
         request_owner_hint: ModelCapacityReservationRequest | None,
@@ -632,7 +636,7 @@ class ModelControlService:
         tenant_id: str,
         lease_owner: str,
         resolver: SessionResolver,
-        policy: Any,
+        policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
         explicit: bool,
         wait_since: datetime | None,
@@ -659,7 +663,7 @@ class ModelControlService:
         tenant_id: str,
         lease_owner: str,
         resolver: SessionResolver,
-        policy: Any,
+        policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
         explicit: bool,
         wait_since: datetime | None,
@@ -694,7 +698,7 @@ class ModelControlService:
         tenant_id: str,
         lease_owner: str,
         resolver: SessionResolver,
-        policy: Any,
+        policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
         explicit: bool,
         wait_since: datetime | None,
@@ -753,7 +757,7 @@ class ModelControlService:
         )
         raise exc
 
-    def _require_fresh_grant(self, grant: Any) -> None:
+    def _require_fresh_grant(self, grant: ReserveGrant) -> None:
         now_ms = _ms(datetime.now(UTC))
         if grant.deadline_ms > now_ms and grant.lease_until_ms > now_ms:
             return
@@ -770,7 +774,7 @@ class ModelControlService:
 
     def _reservation_result(
         self,
-        grant: Any,
+        grant: ReserveGrant,
         request: ModelCapacityReservationRequest,
         started: float,
     ) -> CapacityReservation:
@@ -803,7 +807,7 @@ class ModelControlService:
     def _record_reserve_error(
         self,
         code: str,
-        grant: Any | None,
+        grant: ReserveGrant | None,
         request_owner_hint: ModelCapacityReservationRequest | None,
     ) -> None:
         record_outcome(
@@ -825,10 +829,10 @@ class ModelControlService:
         lease_owner: str,
         request: ModelCapacityReservationRequest,
         configured: tuple[Candidate, ...],
-        policy: Any,
+        policy: ModelDispatchPolicy,
         actor_user_id: uuid.UUID | None,
         wait_since: datetime | None,
-    ) -> Any:
+    ) -> ReserveGrant:
         # 同一 attempt 的 reservation 映射键稳定：重放时 Lua 仍用显式 KEYS 命中既有映射。
         reservation_id = reservation_id_for(tenant_id, request.call_attempt_id)
         spec = ReserveSpec(
@@ -880,7 +884,7 @@ class ModelControlService:
             return "unverifiable", None
         return "committed", None
 
-    async def _release_grant_quietly(self, tenant_id: str, grant: Any) -> None:
+    async def _release_grant_quietly(self, tenant_id: str, grant: ReserveGrant) -> None:
         try:
             await self._store().settle(
                 tenant_id,
@@ -1232,7 +1236,7 @@ class ModelControlService:
 
 
 def _workload_of(
-    request: ModelCapacityReservationRequest | None, grant: Any | None
+    request: ModelCapacityReservationRequest | None, grant: ReserveGrant | None
 ) -> str:
     if request is not None:
         return request.workload

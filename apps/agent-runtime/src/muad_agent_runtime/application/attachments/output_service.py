@@ -257,6 +257,9 @@ class OutputArtifactWriter:
                                 )
                             attempt.outcome_id, attempt.duplicate = existing, True
                     body_done = True
+                if not attempt.duplicate:
+                    # 事务已提交：外层 Session 退出期间取消/异常也不得删除已登记文件。
+                    attempt.preserve_written = True
             except BaseException as exc:
                 if body_done:
                     attempt.preserve_written = True

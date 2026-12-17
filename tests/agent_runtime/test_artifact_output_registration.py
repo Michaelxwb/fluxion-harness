@@ -247,3 +247,47 @@ async def test_register_commit_cancelled_after_commit_preserves_file_and_propaga
         await registrar.register(_output_file(tmp_path))
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1 and len(_files(artifact_root)) == 1
+
+
+class _SessionExitCancelSession:
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    def begin(self):
+        return self._inner.begin()  # type: ignore[attr-defined]
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()  # type: ignore[attr-defined]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        result = await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
+        if exc_type is None:
+            raise asyncio.CancelledError()
+        return result
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+async def test_register_session_exit_cancelled_after_commit_preserves_file_and_propagates(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    real_factory = get_session_factory
+
+    def factory():
+        maker = real_factory()
+        return lambda: _SessionExitCancelSession(maker())
+
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    with pytest.raises(asyncio.CancelledError):
+        await registrar.register(_output_file(tmp_path))
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and len(_files(artifact_root)) == 1
