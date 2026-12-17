@@ -214,22 +214,81 @@ def _signal_group(process: asyncio.subprocess.Process, sig: int) -> None:
         ) from exc
 
 
-async def _terminate(process: asyncio.subprocess.Process, wait_task: asyncio.Task[int]) -> None:
-    """SIGTERM → 有界等待 → SIGKILL 整组；不按 returncode 早返回（后代可能还活着）。"""
-    _signal_group(process, signal.SIGTERM)
+async def _wait_exit(wait_task: asyncio.Task[int]) -> bool:
     try:
         await asyncio.wait_for(asyncio.shield(wait_task), TERMINATE_GRACE_SEC)
     except TimeoutError:
-        pass
+        return False
+    return True
+
+
+def _inner_pid1_children(monitor_pid: int) -> tuple[int, ...]:
+    """``--as-pid-1`` 下外层 bwrap monitor 的直接子进程（内层 PID 1）。
+
+    只在异常终止路径读取；正常退出不访问 ``/proc``。
+    """
+    try:
+        with open(
+            f"/proc/{monitor_pid}/task/{monitor_pid}/children",
+            encoding="ascii",
+        ) as handle:
+            raw = handle.read()
+    except OSError:
+        return ()
+    pids: list[int] = []
+    for token in raw.split():
+        if token.isdigit():
+            pids.append(int(token))
+    return tuple(pids)
+
+
+def _signal_inner_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return
+    except OSError as exc:
+        raise SandboxUnavailable("sandbox process group signal failed", started=True) from exc
+
+
+async def _terminate(
+    process: asyncio.subprocess.Process,
+    wait_task: asyncio.Task[int],
+    *,
+    inner_pid1: bool = False,
+) -> None:
+    """SIGTERM → 有界等待 → SIGKILL 整组；不按 returncode 早返回（后代可能还活着）。"""
+    inner_pids: tuple[int, ...] = ()
+    if inner_pid1:
+        try:
+            inner_pids = _inner_pid1_children(process.pid)
+        except OSError:
+            inner_pids = ()
+    if inner_pids:
+        for pid in inner_pids:
+            _signal_inner_group(pid, signal.SIGTERM)
+        if await _wait_exit(wait_task):
+            return
+        for pid in inner_pids:
+            _signal_inner_group(pid, signal.SIGKILL)
+        if await _wait_exit(wait_task):
+            return
+        _signal_group(process, signal.SIGKILL)
+        if await _wait_exit(wait_task):
+            return
+        raise SandboxUnavailable("sandbox termination not confirmed", started=True) from None
+    _signal_group(process, signal.SIGTERM)
+    if await _wait_exit(wait_task):
+        return
     # 子进程自己退出但 setsid/双重 fork 的后代仍在组里时，SIGTERM 可能被忽略；
     # 升级 SIGKILL 必须在组仍有成员时发出（组空了 killpg 会 ESRCH，无副作用）。
     _signal_group(process, signal.SIGKILL)
-    try:
-        await asyncio.wait_for(asyncio.shield(wait_task), TERMINATE_GRACE_SEC)
-    except TimeoutError:
-        raise SandboxUnavailable(
-            "sandbox termination not confirmed", started=True
-        ) from None
+    if await _wait_exit(wait_task):
+        return
+    raise SandboxUnavailable("sandbox termination not confirmed", started=True) from None
 
 
 async def _drain(task: asyncio.Task[None]) -> None:
@@ -252,6 +311,7 @@ async def _execute(
     *,
     cwd: object | None,
     env: dict[str, str],
+    inner_pid1: bool = False,
 ) -> SandboxResult:
     started = time.monotonic()
     argv = tuple(command)
@@ -305,7 +365,7 @@ async def _execute(
             watched.difference_update(done)
 
         if timed_out or cancelled or overflow:
-            await _terminate(process, wait_task)
+            await _terminate(process, wait_task, inner_pid1=inner_pid1)
         await _drain(stdout_task)
         await _drain(stderr_task)
 
@@ -326,7 +386,7 @@ async def _execute(
             raise SandboxTimeout(f"sandbox execution exceeded {spec.timeout_sec:g}s", result=result)
         return result
     except asyncio.CancelledError:
-        await _terminate(process, wait_task)
+        await _terminate(process, wait_task, inner_pid1=inner_pid1)
         await _drain(stdout_task)
         await _drain(stderr_task)
         raise

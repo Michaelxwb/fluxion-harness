@@ -327,7 +327,14 @@ def test_bwrap_argv_is_isolated_and_env_is_allowlisted(tmp_path: Path) -> None:
     argv = build_bwrap_argv(spec, "/usr/bin/bwrap")
 
     assert argv[0] == "/usr/bin/bwrap"
-    for flag in ("--unshare-all", "--die-with-parent", "--new-session", "--share-net", "--clearenv"):
+    for flag in (
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--as-pid-1",
+        "--share-net",
+        "--clearenv",
+    ):
         assert flag in argv, f"缺少隔离参数 {flag}: {argv!r}"
 
     assert _pair_index(argv, "--ro-bind", "/usr", "/usr") >= 0
@@ -552,6 +559,53 @@ async def test_timeout_reaps_process_group_and_next_run_works(tmp_path: Path) ->
     result = await DevUnsafeRunner().run(again)
     assert result.exit_code == 0
     assert result.stdout.strip() == "after-timeout"
+
+
+async def test_normal_execution_does_not_read_proc_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_core.sandbox import runner as runner_module
+
+    def unexpected_read(_pid: int) -> tuple[int, ...]:
+        raise AssertionError("正常退出路径不得读取 /proc children")
+
+    monkeypatch.setattr(runner_module, "_inner_pid1_children", unexpected_read)
+    spec = _spec(tmp_path, command=(sys.executable, "-c", "print('ok')"))
+
+    result = await runner_module._execute(
+        spec,
+        (sys.executable, "-c", "print('ok')"),
+        cwd=None,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        inner_pid1=True,
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout.strip() == "ok"
+
+
+async def test_bwrap_termination_falls_back_when_inner_children_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_core.sandbox import runner as runner_module
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+        start_new_session=True,
+    )
+    wait_task = asyncio.create_task(process.wait())
+
+    def fail_read(_pid: int) -> tuple[int, ...]:
+        raise OSError("proc unavailable")
+
+    monkeypatch.setattr(runner_module, "_inner_pid1_children", fail_read)
+
+    await runner_module._terminate(process, wait_task, inner_pid1=True)
+
+    assert process.returncode is not None
+    assert not _process_alive(process.pid)
 
 
 async def test_cancel_reaps_process_group(tmp_path: Path) -> None:

@@ -147,15 +147,37 @@ def test_e02_timeout_cancel_parent_death_reap_complete_tree() -> None:
         )
         payload = _run_in_docker(image)
 
+    normal = payload["normal"]
     timeout = payload["timeout"]
     cancel = payload["cancel"]
+    overflow = payload["overflow"]
+    prepare_cancel = payload["prepare_cancel"]
+    proc_failure = payload["proc_read_failure"]
     parent_death = payload["parent_death"]
     subsequent = payload["subsequent"]
 
+    assert normal["exit_code"] == 0
+    assert normal["stdout"] == "1", f"业务命令必须作为沙箱 PID 1 运行: {normal}"
+    assert normal["zombies"] == [], f"正常退出后仍有 zombie: {normal}"
     assert timeout["status"] == "SANDBOX_TIMEOUT"
+    assert timeout["inner_pid"] == 1
     assert timeout["orphans"] == [], f"超时后仍有孤儿: {timeout}"
+    assert timeout["zombies"] == [], f"超时后仍有 zombie: {timeout}"
     assert cancel["status"] == "SANDBOX_CANCELLED"
+    assert cancel["inner_pid"] == 1
     assert cancel["orphans"] == [], f"取消后仍有孤儿: {cancel}"
+    assert cancel["zombies"] == [], f"取消后仍有 zombie: {cancel}"
+    assert overflow["status"] == "SANDBOX_OUTPUT_LIMIT"
+    assert overflow["orphans"] == [], f"输出超限后仍有孤儿: {overflow}"
+    assert overflow["zombies"] == [], f"输出超限后仍有 zombie: {overflow}"
+    assert prepare_cancel["status"] == "SANDBOX_CANCELLED"
+    assert prepare_cancel["orphans"] == [], f"准备阶段取消后仍有孤儿: {prepare_cancel}"
+    assert prepare_cancel["zombies"] == [], f"准备阶段取消后仍有 zombie: {prepare_cancel}"
+    assert proc_failure["status"] == "SANDBOX_CANCELLED"
+    assert proc_failure["inner_pid"] == 1
+    assert proc_failure["orphans"] == [], f"/proc 读取失败回退后仍有孤儿: {proc_failure}"
+    assert proc_failure["zombies"] == [], f"/proc 读取失败回退后仍有 zombie: {proc_failure}"
     assert parent_death["orphans"] == [], f"父进程退出后仍有孤儿: {parent_death}"
     assert subsequent["exit_code"] == 0
     assert "ok-after-timeout" in subsequent["stdout"]
+    assert subsequent["zombies"] == [], f"后续执行后仍有 zombie: {subsequent}"

@@ -10,7 +10,7 @@
 
 ## TASK-001: 修复 bwrap 沙箱僵尸进程泄漏与终止回收
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: background-task-reliability.prd.md#4.1 功能清单; FEAT-01; §2.1 P-01/P-08
 - **Scenarios**: S-01, E-01
@@ -52,10 +52,10 @@
 
 ### Checklist
 
-- [ ] `build_bwrap_argv` 增加 `--as-pid-1`（业务命令为沙箱内 PID 1，外层 bwrap monitor 直接回收，避免额外 bwrap reaper 变成僵尸）。
-- [ ] 调整 `runner.py::_terminate`：异常终止时定位并终止内层进程组，等待外层 monitor 回收，避免直接杀掉外层 monitor 导致内层 PID 1 被 reparent 成 zombie；取不到时回退现有逻辑。
-- [ ] 补充真实 bwrap 回归测试覆盖正常退出/超时/取消/输出超限/准备阶段取消/`/proc` 子进程读取失败/后代 setsid/业务进程 PID 1 终止后 zero zombie，保留并运行原 bwrap 启动失败与父进程退出测试。
-- [ ] 运行声明测试并验证不影响 `DevUnsafeRunner` 与其他沙箱测试，且正常路径零新增 `/proc`/IO。
+- [x] `build_bwrap_argv` 增加 `--as-pid-1`（业务命令为沙箱内 PID 1，外层 bwrap monitor 直接回收，避免额外 bwrap reaper 变成僵尸）。
+- [x] 调整 `runner.py::_terminate`：异常终止时定位并终止内层进程组，等待外层 monitor 回收，避免直接杀掉外层 monitor 导致内层 PID 1 被 reparent 成 zombie；取不到时回退现有逻辑。
+- [x] 补充真实 bwrap 回归测试覆盖正常退出/超时/取消/输出超限/准备阶段取消/`/proc` 子进程读取失败/后代 setsid/业务进程 PID 1 终止后 zero zombie，保留并运行原 bwrap 启动失败与父进程退出测试。
+- [x] 运行声明测试并验证不影响 `DevUnsafeRunner` 与其他沙箱测试，且正常路径零新增 `/proc`/IO。
 
 ### Spec Delta
 
@@ -66,11 +66,13 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17T15:40:28.952Z] started tests=9da72dd83bb1
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-17T15:45:51.157Z PASS commands=1/1 executed=1 deduped=0 elapsed=22363ms tests=9da72dd83bb1 head=e583d686ad2d dirty=1
+  - sandbox-bwrap-zombie PASS exit=0
 ## TASK-002: 补齐后台任务失败证据与崩溃回收可观测性
 
 - **Status**: draft
