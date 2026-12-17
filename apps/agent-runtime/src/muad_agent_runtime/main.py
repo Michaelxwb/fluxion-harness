@@ -158,7 +158,7 @@ async def _model_control_loop(
                 try:
                     if await recovery.needs_recovery(tenant_id):
                         recovered = await recovery.recover_tenant(
-                            tenant_id, force=True, owner=f"{owner}:recovery:{tenant_id}"
+                            tenant_id, force=False, owner=f"{owner}:recovery:{tenant_id}"
                         )
                         failed += int(recovered.failure is not None)
                     else:

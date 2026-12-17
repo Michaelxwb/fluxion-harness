@@ -530,3 +530,61 @@ async def test_runtime_model_control_loop_recovers_tenants() -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await task
     assert reservation.call_attempt_id is not None
+
+
+async def test_auto_recovery_second_replica_with_stale_judgement_skips() -> None:
+    tenant_id, _seed_member = await _seed(key_max=1)
+    await _drop_control_keys(tenant_id)
+    replica_a = ModelControlRecovery(get_session_factory)
+    replica_b = ModelControlRecovery(get_session_factory)
+    assert await replica_a.needs_recovery(tenant_id) is True
+    assert await replica_b.needs_recovery(tenant_id) is True
+    first = await replica_a.recover_tenant(tenant_id, force=False, owner="pod-a")
+    second = await replica_b.recover_tenant(tenant_id, force=False, owner="pod-b")
+    assert first.recovered is True and first.failure is None
+    assert second.recovered is False and second.skipped is True and second.failure is None
+    meta = await default_model_control_store().get_meta(tenant_id)
+    assert meta["control_state"] == "READY" and int(meta["gen"]) == int(first.gen)
+
+
+async def test_runtime_model_control_loop_requests_conditional_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import muad_agent_runtime.main as main_module
+    from muad_agent_runtime.application.model_control_recovery import RecoverySummary
+
+    tenant_id, _seed_member = await _seed(key_max=1)
+    calls: list[bool] = []
+
+    async def fake_page(provider, *, cursor, limit=100):
+        del provider, cursor, limit
+        return [tenant_id], ""
+
+    async def fake_needs(self, target):
+        del self, target
+        return True
+
+    async def fake_recover(self, target, *, force=False, owner=None, recovery_id=None):
+        del self, target, owner, recovery_id
+        calls.append(force)
+        return RecoverySummary(tenant_id=tenant_id, recovered=True, gen=1)
+
+    monkeypatch.setattr(main_module, "_control_tenants_page", fake_page)
+    monkeypatch.setattr(ModelControlRecovery, "needs_recovery", fake_needs)
+    monkeypatch.setattr(ModelControlRecovery, "recover_tenant", fake_recover)
+    task = asyncio.create_task(
+        main_module.model_control_loop(
+            get_session_factory, owner="loop-test", interval_sec=0.01
+        )
+    )
+    try:
+        for _ in range(100):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        assert calls, "model control loop did not invoke recovery"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert all(force is False for force in calls), calls
