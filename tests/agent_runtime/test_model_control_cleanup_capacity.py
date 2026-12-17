@@ -1021,3 +1021,89 @@ async def test_pg_fallback_rotation_is_per_tenant_not_shared_single_timer() -> N
     assert await _evidence(attempts[0]) is None
     assert await _evidence(attempts[1]) is None
 
+
+
+async def _seed_historical_settled_evidence(
+    tenant_id: str, seed: MemberSeed, *, count: int, when: datetime
+) -> list[uuid.UUID]:
+    service = ModelCapacityService(get_session_factory)
+    pairs: list[tuple[uuid.UUID, uuid.UUID]] = []
+    for _ in range(count):
+        reservation = await service.reserve(
+            tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed)
+        )
+        await service.release_unsent(
+            tenant_id=tenant_id,
+            call_attempt_id=reservation.call_attempt_id,
+            epoch=reservation.epoch,
+            lease_owner=reservation.lease_owner,
+            routing=reservation.routing,
+        )
+        pairs.append((reservation.call_attempt_id, reservation.reservation_id))
+    for attempt_id, _reservation_id in pairs:
+        await _set_retention(attempt_id, when)
+    client = await redis_client()
+    try:
+        pipe = client.pipeline(transaction=False)
+        for attempt_id, reservation_id in pairs:
+            pipe.delete(
+                lease_key(tenant_id, attempt_id),
+                reservation_key(tenant_id, reservation_id),
+            )
+        pipe.delete(settled_index_key(tenant_id))
+        await pipe.execute()
+    finally:
+        await client.aclose()
+    return [attempt_id for attempt_id, _reservation_id in pairs]
+
+
+async def test_pg_fallback_pagination_full_batch_same_retention_and_cursor_order() -> None:
+    tenant_id, seed = await _seed(key_max=2)
+    when = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0)
+    ids = await _seed_historical_settled_evidence(
+        tenant_id, seed, count=4, when=when
+    )
+    sweep = ModelControlSweep(get_session_factory)
+    store = default_model_control_store()
+    assert await sweep._cleanup_expired_evidence(
+        tenant_id, store=store, limit=2
+    ) == (2, 2)
+    cursor = sweep._pg_fallback_cursors[tenant_id]
+    assert isinstance(cursor[0], datetime) and isinstance(cursor[1], uuid.UUID)
+    assert await sweep._cleanup_expired_evidence(
+        tenant_id, store=store, limit=2
+    ) == (2, 2)
+    assert tenant_id in sweep._pg_fallback_cursors
+    assert await sweep._cleanup_expired_evidence(
+        tenant_id, store=store, limit=2
+    ) == (0, 0)
+    assert tenant_id not in sweep._pg_fallback_cursors
+    for attempt_id in ids:
+        assert await _evidence(attempt_id) is None
+
+
+async def test_pg_fallback_cursor_survives_across_maintenance_cycles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, seed = await _seed(key_max=2)
+    when = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0)
+    ids = await _seed_historical_settled_evidence(
+        tenant_id, seed, count=5, when=when
+    )
+    monkeypatch.setattr(
+        "muad_agent_runtime.application.model_control_sweep.MAX_BATCH_CLEANUP", 2
+    )
+    monkeypatch.setattr(
+        "muad_agent_runtime.application.model_control_sweep._CLEANUP_MAX_BATCHES", 1
+    )
+    sweep = ModelControlSweep(get_session_factory)
+    deleted = 0
+    for _ in range(3):
+        sweep._pg_fallback_at[tenant_id] = 0.0
+        report = await sweep.sweep_tenant(tenant_id)
+        assert report.failure is None
+        deleted += report.evidence_deleted
+    assert deleted == 5
+    assert tenant_id not in sweep._pg_fallback_cursors
+    for attempt_id in ids:
+        assert await _evidence(attempt_id) is None

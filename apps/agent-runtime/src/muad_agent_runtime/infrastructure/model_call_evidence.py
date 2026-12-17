@@ -526,6 +526,8 @@ class ModelCallEvidenceStore:
         )
         updated = await session.scalar(statement)
         if updated is not None:
+            if updated.settled_at is None or updated.retention_until is None:
+                raise EvidenceRejected(REASON_STATE_CONFLICT, "settled evidence missing terminal fields")
             return EvidenceResult(
                 tenant_id=updated.tenant_id,
                 call_attempt_id=updated.id,

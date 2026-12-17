@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -97,14 +98,21 @@ async def lock_claim(session: AsyncSession, claim: JobClaim) -> MemoryConsolidat
     return job if owns(job, claim, await database_now(session)) else None
 
 
-async def _job_policy_json(session, job: MemoryConsolidationJob):
+async def _job_policy_json(
+    session: AsyncSession, job: MemoryConsolidationJob
+) -> dict[str, Any]:
     try:
         row = await RuntimeSnapshotStore(session).load_columns(
             job.snapshot_id, job.tenant_id, ("policy_json",)
         )
     except RuntimeSnapshotUnavailable as exc:
         raise ValueError("source snapshot unavailable") from exc
-    return row["policy_json"]
+    if row is None:
+        raise ValueError("source snapshot unavailable")
+    policy = row["policy_json"]
+    if not isinstance(policy, dict):
+        raise ValueError("source snapshot policy invalid")
+    return policy
 
 
 def owns(job: MemoryConsolidationJob, claim: JobClaim, now: datetime) -> bool:

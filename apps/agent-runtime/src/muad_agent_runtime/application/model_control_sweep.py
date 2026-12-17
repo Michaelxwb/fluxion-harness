@@ -637,13 +637,15 @@ class ModelControlSweep:
                     ).limit(limit)
                 )
             ).all()
-            candidates = [
-                (_as_uuid(row[0]), row[1]) for row in rows
+            candidates: list[tuple[uuid.UUID, datetime]] = [
+                (_as_uuid(row[0]), cast(datetime, row[1])) for row in rows
             ]
         if not candidates:
             self._pg_fallback_cursors.pop(tenant_id, None)
             return 0, 0
-        next_cursor = candidates[-1] if len(candidates) == limit else None
+        next_cursor = (
+            (candidates[-1][1], candidates[-1][0]) if len(candidates) == limit else None
+        )
         candidate_ids = [attempt_id for attempt_id, _retention in candidates]
         try:
             fields = await store.get_lease_fields_batch(tenant_id, candidate_ids)

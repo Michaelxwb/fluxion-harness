@@ -90,6 +90,8 @@ async def _source(session: AsyncSession, context: TaskSubmissionContext) -> tupl
         )
     except RuntimeSnapshotUnavailable as exc:
         raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID) from exc
+    if row is None:
+        raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID)
     return run, snapshot_from_columns(row, tenant_id=context.tenant_id)
 
 

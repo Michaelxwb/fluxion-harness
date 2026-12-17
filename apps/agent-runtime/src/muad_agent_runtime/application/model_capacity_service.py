@@ -607,10 +607,11 @@ class ModelControlService:
                 explicit=explicit,
                 wait_since=wait_since,
             )
-            self._require_fresh_grant(attempt.grant)
-            if attempt.request is None:
+            grant = attempt.grant
+            if grant is None or attempt.request is None:
                 raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-            return self._reservation_result(attempt.grant, attempt.request, started)
+            self._require_fresh_grant(grant)
+            return self._reservation_result(grant, attempt.request, started)
         except EvidenceRejected as exc:
             await self._release_unless_committed(tenant_id, attempt)
             error = _map_evidence_error(exc)

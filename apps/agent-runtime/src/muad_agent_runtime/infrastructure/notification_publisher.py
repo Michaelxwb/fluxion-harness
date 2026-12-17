@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Final
+from collections.abc import Awaitable
+from typing import Final, cast
 
 import redis.asyncio
 from muad_common import process_settings
@@ -89,7 +90,7 @@ class NotificationPublisher:
             separators=(",", ":"),
         )
         try:
-            await self._keyed.eval(
+            result = self._keyed.eval(
                 _PUBLISH_SCRIPT,
                 1,
                 notification_watermark_key(tenant_id, user_id),
@@ -98,6 +99,7 @@ class NotificationPublisher:
                 self._channel,
                 payload,
             )
+            await cast(Awaitable[object], result)
         except (RedisError, OSError) as exc:
             logger.warning(
                 "webchat_notification_publish_failed",

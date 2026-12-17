@@ -42,6 +42,8 @@ class ConsolidationWorker:
                     )
                 except RuntimeSnapshotUnavailable as exc:
                     raise ConsolidationRejected() from exc
+                if row is None:
+                    raise ConsolidationRejected()
                 snapshot = snapshot_from_columns(row, tenant_id=job.tenant_id)
                 tenant_id, conversation_id, run_id = job.tenant_id, job.conversation_id, job.run_id
             await self._detect_signal(tenant_id, conversation_id, run_id)

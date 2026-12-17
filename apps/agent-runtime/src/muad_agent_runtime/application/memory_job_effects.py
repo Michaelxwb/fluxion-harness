@@ -120,6 +120,8 @@ async def apply_batch(
         )
     except RuntimeSnapshotUnavailable as exc:
         raise ValueError("source snapshot unavailable") from exc
+    if row is None:
+        raise ValueError("source snapshot unavailable")
     snapshot = snapshot_from_columns(row, tenant_id=job.tenant_id)
     ctx = await _context(session, job, snapshot, credential_canaries)
     scope = await MemoryService.lock_scope(session, ctx)
@@ -377,6 +379,8 @@ async def fail_locked(
         )
     except RuntimeSnapshotUnavailable as exc:
         raise ConsolidationRejected() from exc
+    if row is None:
+        raise ConsolidationRejected()
     policy = execution_defaults_of(row["policy_json"]).memory_policy
     if reason == "FAILED" and job.attempt < policy.consolidation_max_attempts:
         job.status, job.error_code, job.lease_owner, job.lease_until = "RETRY", reason, None, None

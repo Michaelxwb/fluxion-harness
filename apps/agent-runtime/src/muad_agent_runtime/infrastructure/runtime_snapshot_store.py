@@ -238,9 +238,9 @@ class RuntimeSnapshotStore:
                     RuntimeSnapshot.tenant_id == tenant_id,
                     RuntimeSnapshot.is_deleted.is_(False),
                     ~referenced,
-                )
+                ).returning(RuntimeSnapshot.id)
             )
-            removed = int(result.rowcount or 0)
+            removed = len(result.scalars().all())
         if removed:
             logger.info(
                 "runtime_snapshot_cleanup",

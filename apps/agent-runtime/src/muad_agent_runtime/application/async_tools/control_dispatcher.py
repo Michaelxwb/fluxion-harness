@@ -21,6 +21,7 @@ from muad_logging import get_logger
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from sqlalchemy import DateTime, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import ColumnElement
 
 from ...infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
 from ...infrastructure.models.runtime import RunRecord
@@ -108,7 +109,7 @@ class ControlDispatcher:
                 await self._wakeup.wait(self._policy.poll_sec, topic="control")
 
     @staticmethod
-    def _now_expr(now: datetime | None):
+    def _now_expr(now: datetime | None) -> ColumnElement[datetime]:
         return (
             func.statement_timestamp()
             if now is None

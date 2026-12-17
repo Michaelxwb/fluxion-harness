@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TypedDict, Unpack, cast
 
 import httpx
 from muad_agent_core.agent import (
@@ -125,6 +125,7 @@ from muad_platform_sdk.skill_access import SkillPlatformContext
 from muad_platform_sdk.types import SecretValue
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.audit_writer import RuntimeAuditWriter, ToolCallAuditEntry
 from ..infrastructure.console_client import ConsoleExecutionExportClient
@@ -1065,8 +1066,23 @@ class ModelAttemptLedger:
         return index
 
 
-def _model_audit_callback(writer: RuntimeAuditWriter, **kwargs: Any) -> AuditCallback:
-    async def write(session: Any) -> None:
+class _ModelAuditKwargs(TypedDict):
+    audit_id: uuid.UUID | None
+    provider: str
+    model: str
+    attempt: int
+    retry_reason: str | None
+    input_tokens: int | None
+    output_tokens: int | None
+    latency_ms: int | None
+    status: str
+    error_code: str | None
+
+
+def _model_audit_callback(
+    writer: RuntimeAuditWriter, **kwargs: Unpack[_ModelAuditKwargs]
+) -> AuditCallback:
+    async def write(session: AsyncSession) -> None:
         await writer.record_model_invocation(session=session, **kwargs)
 
     return write
@@ -1230,7 +1246,7 @@ class AuditedModelProvider:
     ) -> None:
         attempt = self._ledger.take() if self._ledger is not None else self._attempt
         self._attempt += 1
-        audit_kwargs = {
+        audit_kwargs: _ModelAuditKwargs = {
             "audit_id": self._model_trace.audit_id if self._model_trace is not None else None,
             "provider": self._provider,
             "model": self._model,
@@ -1600,23 +1616,20 @@ class PooledModelProvider:
                 raise RunnerCancelled("cancelled while waiting for model capacity")
             allocate_started = time.monotonic()
             try:
-                allocation = cast(
-                    ModelAllocation,
-                    await self._allocator.allocate(
-                        tenant_id=self._scope.tenant_id,
-                        lease_owner=self._scope.lease_owner,
-                        model_id=self._scope.model_id,
-                        request=ModelAllocationRequest(
-                            call_attempt_id=uuid.uuid4(),
-                            owner=self._scope.owner,
-                            workload=self._scope.workload,
-                            deadline_at=self._scope.deadline_at,
-                            reserved_tokens=reserved_tokens,
-                            wait_since=self._wait_since,
-                        ),
-                        candidates=candidates,
-                        policy=self._dispatch_policy,
+                allocation = await self._allocator.allocate(
+                    tenant_id=self._scope.tenant_id,
+                    lease_owner=self._scope.lease_owner,
+                    model_id=self._scope.model_id,
+                    request=ModelAllocationRequest(
+                        call_attempt_id=uuid.uuid4(),
+                        owner=self._scope.owner,
+                        workload=self._scope.workload,
+                        deadline_at=self._scope.deadline_at,
+                        reserved_tokens=reserved_tokens,
+                        wait_since=self._wait_since,
                     ),
+                    candidates=candidates,
+                    policy=self._dispatch_policy,
                 )
             except AppError as exc:
                 if exc.code != str(ErrorCode.MODEL_CAPACITY_UNAVAILABLE) or datetime.now(UTC) >= wait_until:

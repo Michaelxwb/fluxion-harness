@@ -84,7 +84,7 @@ class ModelControlDrainReader:
             raise ModelControlDrainUnavailable("invalid_script_reply")
         if isinstance(result, bool) or not isinstance(result, int):
             raise ModelControlDrainUnavailable("invalid_script_reply")
-        return result > 0
+        return int(result) > 0
 
 
 _DEFAULT_READERS: dict[tuple[int, str, str, str], ModelControlDrainReader] = {}

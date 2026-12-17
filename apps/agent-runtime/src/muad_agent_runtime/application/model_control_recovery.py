@@ -555,9 +555,11 @@ class ModelControlRecovery:
                     batch: list[dict[str, Any]] = []
                     async for raw in result.mappings():
                         row = dict(raw)
-                        if recovery_ms is None:
+                        if builder is None:
                             recovery_ms = _ms(row["recovery_time"])
                             builder = _SeedBuilder(recovery_ms=recovery_ms)
+                        if recovery_ms is None:
+                            raise ValueError("snapshot recovery time unavailable")
                         batch.append(row)
                         if len(batch) < self._seed_batch_size:
                             continue

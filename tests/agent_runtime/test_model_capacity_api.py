@@ -7,14 +7,14 @@ import socket
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 import sqlalchemy as sa
 import uvicorn
-from muad_agent_runtime.api.model_capacity import ProbeCapacityPort, TaskCapacityPort
+from muad_agent_runtime.api.model_capacity import ProbeCapacityPort
 from muad_agent_runtime.application.model_capacity_service import (
     ModelCapacityService,
     default_model_control_store,
@@ -30,12 +30,10 @@ from muad_contracts import (
 )
 from muad_contracts.model_control import ReservationRouting
 from muad_contracts.model_pool import (
-    ModelTokenUsage,
-    ProbeCallOwner,
     ProbeCapacityRequest,
     ProbeLeaseRenewal,
-    RunCallOwner,
     RemoteCompletionProof,
+    RunCallOwner,
 )
 from sqlalchemy import text
 

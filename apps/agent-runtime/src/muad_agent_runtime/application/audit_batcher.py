@@ -100,8 +100,8 @@ async def insert_audit_entries(session: AsyncSession, entries: Sequence[AuditEnt
     if not entries:
         return set()
     table = _TABLE_MODELS[entries[0].table]
-    statement = pg_insert(table).values([_entry_values(entry) for entry in entries])
-    statement = statement.on_conflict_do_nothing(
+    insert_stmt = pg_insert(table).values([_entry_values(entry) for entry in entries])
+    statement = insert_stmt.on_conflict_do_nothing(
         index_elements=list(entries[0].conflict_elements),
         index_where=sa.text(entries[0].conflict_where) if entries[0].conflict_where else None,
     ).returning(table.id)
