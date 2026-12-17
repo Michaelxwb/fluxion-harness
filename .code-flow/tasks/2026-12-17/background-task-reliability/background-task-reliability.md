@@ -75,12 +75,12 @@
   - sandbox-bwrap-zombie PASS exit=0
 ## TASK-002: 补齐后台任务失败证据与崩溃回收可观测性
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: background-task-reliability.prd.md#4.1 功能清单; FEAT-02; §2.1 P-04/P-06
 - **Scenarios**: S-02, E-02
 - **Spec-Refs**: worker/harness-worker#RULE-worker-001, worker/harness-worker#RULE-007, test/harness-test#RULE-test-001
-- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/worker/execution_outcomes.py, apps/agent-worker/src/muad_agent_worker/application/terminal_tasks.py, apps/console-platform/backend/src/muad_console_platform/application/execution_diagnosis.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py, tests/agent_worker/test_execution_outcomes.py, tests/agent_worker/test_worker_leases.py, tests/agent_worker/test_task_events.py, tests/console_platform/test_execution_diagnosis.py, tests/console_platform/test_execution_export_task_events.py, tests/console_platform/test_execution_export_render.py
+- **Paths**: apps/agent-worker/src/muad_agent_worker/worker/service.py, apps/agent-worker/src/muad_agent_worker/worker/executor.py, apps/agent-worker/src/muad_agent_worker/worker/execution_outcomes.py, apps/agent-worker/src/muad_agent_worker/metrics.py, apps/agent-worker/src/muad_agent_worker/application/terminal_tasks.py, apps/console-platform/backend/src/muad_console_platform/application/execution_diagnosis.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py, tests/agent_worker/test_execution_outcomes.py, tests/agent_worker/test_worker_leases.py, tests/agent_worker/test_task_events.py, tests/console_platform/test_execution_diagnosis.py, tests/console_platform/test_execution_export_task_events.py, tests/console_platform/test_execution_export_render.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -123,11 +123,11 @@
 
 ### Checklist
 
-- [ ] `_handle_outcome`/`_handle_failure` 将 `TaskOutcome.evidence_preview`、`output_truncated`、`failure_layer`、`exit_code`（以及 skill 执行错误码）与既有 TaskEvent 终态写入同事务持久化，遵循既有 DTO 与脱敏边界；证据构造失败只降级并显式告警/指标。
-- [ ] 崩溃回收 `_reclaim_task` 写终态事件时补齐 `error_code` / 必要摘要，列出 `TASK_RESULT_UNVERIFIED` 可追溯字段；E-02 用例严格按上述前置条件构造，不改动 reclaim 安全策略与优先级。
-- [ ] Console `execution_diagnosis`、`execution_export_view`（`failure_evidence`）与 `execution_export_render` 读取 Worker TaskEvent/失败证据并在诊断/导出展示，保持正常路径零新增 SQL/事务。
-- [ ] 补充真实 PostgreSQL/Worker/Console 集成测试，覆盖失败信封缺失/存在、stderr 截断、证据构造失败降级、崩溃回收 FAILED 事件错误码与导出读取。
-- [ ] 记录 `b353a13e` worker 失联的调查边界（日志不可得），确认加固后的下次失联可由 Task 数据定位。
+- [x] `_handle_outcome`/`_handle_failure` 将 `TaskOutcome.evidence_preview`、`output_truncated`、`failure_layer`、`exit_code`（以及 skill 执行错误码）与既有 TaskEvent 终态写入同事务持久化，遵循既有 DTO 与脱敏边界；证据构造失败只降级并显式告警/指标。
+- [x] 崩溃回收 `_reclaim_task` 写终态事件时补齐 `error_code` / 必要摘要，列出 `TASK_RESULT_UNVERIFIED` 可追溯字段；E-02 用例严格按上述前置条件构造，不改动 reclaim 安全策略与优先级。
+- [x] Console `execution_diagnosis`、`execution_export_view`（`failure_evidence`）与 `execution_export_render` 读取 Worker TaskEvent/失败证据并在诊断/导出展示，保持正常路径零新增 SQL/事务。
+- [x] 补充真实 PostgreSQL/Worker/Console 集成测试，覆盖失败信封缺失/存在、stderr 截断、证据构造失败降级、崩溃回收 FAILED 事件错误码与导出读取。
+- [x] 记录 `b353a13e` worker 失联的调查边界（日志不可得），确认加固后的下次失联可由 Task 数据定位。
 
 ### Spec Delta
 
@@ -138,11 +138,13 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17T15:50:43.640Z] started tests=4967a8babdae
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-17T15:55:14.816Z PASS commands=1/1 executed=1 deduped=0 elapsed=35289ms tests=4967a8babdae head=440a93d5c0e7 dirty=1
+  - worker-failure-evidence PASS exit=0
 ## TASK-003: 已修复项的代码复查（4096 上限、workspace 平台会话、blocked 结果展示与租约链路）
 
 - **Status**: draft

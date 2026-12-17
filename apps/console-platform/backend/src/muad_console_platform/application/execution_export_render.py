@@ -188,6 +188,16 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
                 f"- 依据: {primary.get('basis') or '-'}",
             ]
         )
+        if primary.get("source_error_code"):
+            lines.append(f"- 原始失败码: {primary.get('source_error_code')}")
+        if primary.get("failure_layer"):
+            lines.append(f"- 失败层: {primary.get('failure_layer')}")
+        if primary.get("exit_code") is not None:
+            lines.append(f"- 退出码: {primary.get('exit_code')}")
+        if primary.get("output_truncated") is not None:
+            lines.append(f"- 输出截断: {primary.get('output_truncated')}")
+        if primary.get("evidence_preview"):
+            lines.append(f"- 失败证据: {primary.get('evidence_preview')}")
     elif _mapping(report.get("diagnosis")).get("outcome") == "CANCELLED":
         lines.append("- 已取消，无错误码")
     elif _failure_rows(report):
@@ -230,6 +240,33 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
                     f" / code={item.get('error_code') or '-'}"
                     f" / evidence={item.get('evidence_preview') or '-'}"
                 )
+    failure_evidence = _mapping(report.get("failure_evidence"))
+    evidence_failures = _list(failure_evidence.get("failures"))
+    if evidence_failures:
+        lines.extend(["", "## 失败证据", ""])
+        for item in evidence_failures:
+            if not isinstance(item, Mapping):
+                continue
+            label = (
+                item.get("event_type")
+                or item.get("tool")
+                or item.get("source")
+                or "failure"
+            )
+            parts = [f"- {label}"]
+            if item.get("error_code"):
+                parts.append(f"code={item.get('error_code')}")
+            if item.get("source_error_code"):
+                parts.append(f"source_code={item.get('source_error_code')}")
+            if item.get("failure_layer"):
+                parts.append(f"layer={item.get('failure_layer')}")
+            if item.get("exit_code") is not None:
+                parts.append(f"exit_code={item.get('exit_code')}")
+            if item.get("output_truncated") is not None:
+                parts.append(f"output_truncated={item.get('output_truncated')}")
+            if item.get("evidence_preview"):
+                parts.append(f"evidence={item.get('evidence_preview')}")
+            lines.append(" / ".join(parts))
     lines.extend(["", "## 耗时", ""])
     timing = _mapping(summary.get("timing"))
     lines.extend(_timing_lines(timing))

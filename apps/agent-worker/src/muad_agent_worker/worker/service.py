@@ -679,6 +679,10 @@ class WorkerLoop:
                 outcome.error_code or "SKILL_EXECUTION_FAILED",
                 outcome.error_message,
                 retryable=outcome.retryable,
+                evidence_preview=outcome.evidence_preview,
+                output_truncated=outcome.output_truncated,
+                failure_layer=outcome.failure_layer,
+                exit_code=outcome.exit_code,
             ),
             now=now,
             result=outcome.result,
@@ -1125,6 +1129,17 @@ class WorkerLoop:
             retryable=retryable,
             execution_started=execution_started,
         )
+        evidence = (
+            {
+                "evidence_preview": exc.evidence_preview,
+                "output_truncated": exc.output_truncated,
+                "failure_layer": exc.failure_layer,
+                "exit_code": exc.exit_code,
+            }
+            if isinstance(exc, TaskExecutionError)
+            else {}
+        )
+        source_error_code = error_code if outcome.error_code != error_code else None
         async with self._session_factory() as session:
             async with session.begin():
                 moment = now if now is not None else await database_now(session)
@@ -1135,7 +1150,14 @@ class WorkerLoop:
                     ):
                         return
                 elif await self._mark_failed(
-                    session, task, outcome.error_code, outcome.error_message, moment, result=result,
+                    session,
+                    task,
+                    outcome.error_code,
+                    outcome.error_message,
+                    moment,
+                    result=result,
+                    source_error_code=source_error_code,
+                    **evidence,
                 ):
                     return
                 await self._mark_cancelled(session, task, moment)
@@ -1220,6 +1242,11 @@ class WorkerLoop:
         moment: datetime,
         *,
         result: dict[str, Any] | None = None,
+        evidence_preview: str = "",
+        output_truncated: bool | None = None,
+        failure_layer: str | None = None,
+        exit_code: int | None = None,
+        source_error_code: str | None = None,
     ) -> bool:
         return await self._terminal(
             session,
@@ -1229,6 +1256,11 @@ class WorkerLoop:
                 error_code=error_code,
                 error_message=error_message,
                 result=result,
+                evidence_preview=evidence_preview,
+                output_truncated=output_truncated,
+                failure_layer=failure_layer,
+                exit_code=exit_code,
+                source_error_code=source_error_code,
             ),
             moment,
             require_not_cancelled=True,

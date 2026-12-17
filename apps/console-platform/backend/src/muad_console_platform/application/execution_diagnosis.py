@@ -50,6 +50,7 @@ class FailureCandidate:
     status: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    source_error_code: str | None = None
     #: 业务判定（transport OK 但内容失败时，status 仍是 OK）。
     business_status: str | None = None
     failure_layer: str | None = None
@@ -74,6 +75,7 @@ class FailureCandidate:
             "status": self.status,
             "error_code": self.error_code,
             "error_message": self.error_message,
+            "source_error_code": self.source_error_code,
             "business_status": self.business_status,
             "failure_layer": self.failure_layer,
             "exit_code": self.exit_code,
@@ -198,6 +200,28 @@ def service_for(node_type: str, error_code: str | None, *, has_task: bool = Fals
     return "muad-agent-runtime"
 
 
+def task_event_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """从 TaskEvent payload（顶层或嵌套 outcome）提取失败证据投影。"""
+    outcome = _mapping(payload.get("outcome"))
+
+    def pick(key: str) -> Any:
+        value = payload.get(key)
+        if value is None or value == "":
+            value = outcome.get(key)
+        return value
+
+    return {
+        "error_code": pick("error_code"),
+        "error_message": pick("error_message"),
+        "source_error_code": pick("source_error_code"),
+        "business_status": pick("business_status"),
+        "failure_layer": pick("failure_layer"),
+        "exit_code": pick("exit_code"),
+        "output_truncated": pick("output_truncated"),
+        "evidence_preview": pick("evidence_preview"),
+    }
+
+
 def _candidate(
     *,
     node_type: str,
@@ -206,6 +230,7 @@ def _candidate(
     status: Any = None,
     error_code: Any = None,
     error_message: Any = None,
+    source_error_code: Any = None,
     business_status: Any = None,
     failure_layer: Any = None,
     exit_code: Any = None,
@@ -234,6 +259,9 @@ def _candidate(
         status=status_text,
         error_code=code_text,
         error_message=str(error_message) if error_message not in (None, "") else None,
+        source_error_code=(
+            str(source_error_code) if source_error_code not in (None, "") else None
+        ),
         business_status=str(business_status) if business_status not in (None, "") else None,
         failure_layer=str(failure_layer) if failure_layer not in (None, "") else None,
         exit_code=exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
@@ -415,7 +443,8 @@ def _task_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
         ):
             continue
         payload = _mapping(row.get("payload_json"))
-        if row.get("event_type") not in {"FAILED", "DELIVERY_FAILED"} and not payload.get("error_code"):
+        evidence = task_event_evidence(payload)
+        if row.get("event_type") not in {"FAILED", "DELIVERY_FAILED"} and not evidence.get("error_code"):
             continue
         found.append(
             _candidate(
@@ -423,14 +452,34 @@ def _task_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
                 node_id=row.get("id"),
                 basis="EARLIEST_TERMINAL_FAILURE",
                 status=row.get("event_type"),
-                error_code=payload.get("error_code"),
-                error_message=payload.get("error_message"),
+                error_code=evidence.get("error_code"),
+                error_message=evidence.get("error_message"),
+                source_error_code=evidence.get("source_error_code"),
+                business_status=evidence.get("business_status"),
+                failure_layer=evidence.get("failure_layer"),
+                exit_code=evidence.get("exit_code"),
+                output_truncated=evidence.get("output_truncated"),
+                evidence_preview=evidence.get("evidence_preview"),
                 occurred_at=row.get("create_time"),
                 seq=row.get("seq"),
                 related={"task_id": row.get("task_id")},
             )
         )
     return found
+
+
+def _task_event_record_evidence(bundle: ExecutionExportBundle) -> dict[str, Any]:
+    if bundle.kind != "TASK":
+        return {}
+    task_id = str(bundle.record.get("id"))
+    evidence: dict[str, Any] = {}
+    for row in _rows(bundle, "task.task_event"):
+        if str(row.get("entity_id")) != task_id:
+            continue
+        if row.get("event_type") not in {"FAILED", "DEADLINE_EXCEEDED", "DELIVERY_FAILED"}:
+            continue
+        evidence = task_event_evidence(_mapping(row.get("payload_json")))
+    return evidence
 
 
 def _record_candidate(bundle: ExecutionExportBundle) -> FailureCandidate | None:
@@ -443,6 +492,7 @@ def _record_candidate(bundle: ExecutionExportBundle) -> FailureCandidate | None:
         if bundle.kind == "RUN"
         else {"task_id": record.get("id"), "run_id": record.get("source_run_id")}
     )
+    evidence = _task_event_record_evidence(bundle)
     return _candidate(
         node_type=node_type,
         node_id=record.get("id"),
@@ -450,6 +500,11 @@ def _record_candidate(bundle: ExecutionExportBundle) -> FailureCandidate | None:
         status=record.get("status"),
         error_code=record.get("error_code"),
         error_message=record.get("error_message"),
+        source_error_code=evidence.get("source_error_code"),
+        failure_layer=evidence.get("failure_layer"),
+        exit_code=evidence.get("exit_code"),
+        output_truncated=evidence.get("output_truncated"),
+        evidence_preview=evidence.get("evidence_preview"),
         occurred_at=record.get("finished_at") or record.get("end_time") or record.get("update_time"),
         related=related,
     )

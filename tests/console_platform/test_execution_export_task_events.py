@@ -130,3 +130,52 @@ def test_scheduled_task_counts_completed_calls_once() -> None:
     assert render_failures_csv(report).count("SCHEMA_INVALID") == 1
     assert "needs_attention" in render_markdown(report)
     assert "SCHEMA_INVALID" in render_markdown(report)
+
+
+def test_task_failed_event_evidence_reaches_diagnosis_report_and_render() -> None:
+    from muad_console_platform.application.execution_export_render import (
+        render_failures_csv,
+        render_markdown,
+    )
+
+    bundle = _bundle()
+    events = list(bundle.sections["task.task_event"].rows)
+    failed_event = dict(events[1])
+    failed_event["payload_json"] = {
+        "error_code": "TASK_NO_PROGRESS",
+        "error_message": "made no progress",
+        "failure_layer": "CONTENT",
+        "exit_code": 3,
+        "output_truncated": True,
+        "evidence_preview": "stderr: missing failure envelope",
+    }
+    bundle.sections["task.task_event"] = ExportSection(
+        status="ok", rows=(events[0], failed_event)
+    )
+
+    diagnosis = build_diagnosis(bundle)
+    primary = diagnosis.primary_failure
+    assert primary is not None
+    assert primary.node_type == "TASK"
+    assert primary.failure_layer == "CONTENT"
+    assert primary.exit_code == 3
+    assert primary.output_truncated is True
+    assert primary.evidence_preview == "stderr: missing failure envelope"
+
+    report = build_report(bundle, diagnosis)
+    evidence = report["failure_evidence"]["failures"]
+    assert any(
+        item.get("source") == "TASK_EVENT"
+        and item.get("evidence_preview") == "stderr: missing failure envelope"
+        and item.get("exit_code") == 3
+        and item.get("output_truncated") is True
+        for item in evidence
+    )
+    assert report["timeline"][1]["evidence_preview"] == "stderr: missing failure envelope"
+    markdown = render_markdown(report)
+    assert "## 失败证据" in markdown
+    assert "stderr: missing failure envelope" in markdown
+    assert "layer=CONTENT" in markdown
+    failures_csv = render_failures_csv(report)
+    assert "stderr: missing failure envelope" in failures_csv
+    assert "CONTENT" in failures_csv

@@ -11,10 +11,20 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
+from muad_agent_worker.application import terminal_tasks
 from muad_agent_worker.infrastructure.models.task import TaskExecution
-from muad_agent_worker.metrics import TASK_LEASE_EXPIRED_METRIC, value
+from muad_agent_worker.metrics import (
+    TASK_FAILURE_EVIDENCE_DEGRADED_METRIC,
+    TASK_LEASE_EXPIRED_METRIC,
+    value,
+)
 from muad_agent_worker.worker import service as worker_service
 from muad_agent_worker.worker.claimer import TaskClaimer
+from muad_agent_worker.worker.execution_outcomes import (
+    TASK_RESULT_UNVERIFIED,
+    OutcomeKind,
+    TaskOutcome,
+)
 from muad_agent_worker.worker.service import TASK_ATTEMPTS_EXHAUSTED, WorkerLoop
 from muad_common import SharedSettings
 
@@ -497,3 +507,153 @@ async def test_reclaim_does_not_replay_a_non_retryable_side_effect(tenant: Tenan
     state = await _status(tenant, task.id)
     assert state["status"] == "FAILED"
     assert state["error_code"] == TASK_RESULT_UNVERIFIED
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    assert failed.payload_json["error_code"] == TASK_RESULT_UNVERIFIED
+    assert failed.payload_json["error_message"]
+
+
+async def test_failed_outcome_persists_evidence_in_same_terminal_event(
+    tenant: TenantContext,
+) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_OUTPUT_CONTRACT_VIOLATION",
+        error_message="skill exited 3 without envelope",
+        retryable=False,
+        evidence_preview="stderr: missing failure envelope",
+        output_truncated=True,
+        failure_layer="CONTENT",
+        exit_code=3,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    payload = failed.payload_json
+    assert payload["error_code"] == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert payload["failure_layer"] == "CONTENT"
+    assert payload["exit_code"] == 3
+    assert payload["output_truncated"] is True
+    assert payload["evidence_preview"] == "stderr: missing failure envelope"
+    assert "without envelope" in payload["error_message"]
+
+
+async def test_non_retryable_outcome_keeps_source_error_code_in_event(
+    tenant: TenantContext,
+) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json={
+            "schema_version": 4,
+            "budget": {"retry_safety": "NON_RETRYABLE"},
+        },
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_EXECUTION_FAILED",
+        error_message="upstream response lost",
+        retryable=True,
+        evidence_preview="cursor=abc",
+        failure_layer="TOOL",
+        exit_code=1,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    state = await _status(tenant, task.id)
+    assert state["status"] == "FAILED"
+    assert state["error_code"] == TASK_RESULT_UNVERIFIED
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    assert failed.payload_json["error_code"] == TASK_RESULT_UNVERIFIED
+    assert failed.payload_json["source_error_code"] == "SKILL_EXECUTION_FAILED"
+    assert failed.payload_json["evidence_preview"] == "cursor=abc"
+
+
+async def test_evidence_build_failure_degrades_without_failing_terminal(
+    tenant: TenantContext, monkeypatch: Any
+) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    before = value(TASK_FAILURE_EVIDENCE_DEGRADED_METRIC)
+
+    def fail_preview(_value: str) -> str:
+        raise RuntimeError("redaction failed")
+
+    monkeypatch.setattr(terminal_tasks, "bounded_preview", fail_preview)
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_EXECUTION_FAILED",
+        error_message="failed with secret",
+        retryable=False,
+        evidence_preview="stderr: secret",
+        failure_layer="CONTENT",
+        exit_code=2,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    state = await _status(tenant, task.id)
+    assert state["status"] == "FAILED"
+    assert value(TASK_FAILURE_EVIDENCE_DEGRADED_METRIC) == before + 1
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    assert failed.payload_json["error_code"] == "SKILL_EXECUTION_FAILED"
+    assert "evidence_preview" not in failed.payload_json
+
+
+async def test_failed_outcome_bounds_and_redacts_evidence_preview(tenant: TenantContext) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_EXECUTION_FAILED",
+        error_message="Authorization: Bearer secret-token",
+        retryable=False,
+        evidence_preview="Authorization: Bearer secret-token\n" + "x" * 5000,
+        failure_layer="CONTENT",
+        exit_code=1,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    preview = failed.payload_json["evidence_preview"]
+    assert "secret-token" not in preview
+    assert len(preview) < 3000
+    assert "Authorization: Bearer secret-token" not in failed.payload_json["error_message"]

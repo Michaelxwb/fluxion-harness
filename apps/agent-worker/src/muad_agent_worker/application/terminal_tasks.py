@@ -12,6 +12,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from muad_agent_core.tools.outcome import bounded_preview
 from muad_contracts import (
     MAX_TOOL_ERROR_MESSAGE_CHARS,
     CompletionMode,
@@ -38,7 +39,9 @@ from ..infrastructure.models.task import (
 )
 from ..metrics import (
     TASK_EXECUTION_DURATION_SECONDS_METRIC,
+    TASK_FAILURE_EVIDENCE_DEGRADED_METRIC,
     TASKS_METRIC,
+    increment,
     record_gauge,
     record_outcome,
 )
@@ -72,6 +75,13 @@ class TerminalChange:
     cancel_requested: bool = False
     #: 失败分类（`FailureClass`，如 `HUMAN_TIMEOUT`）：终态写入的唯一出口，调用方只给事实。
     failure_class: str | None = None
+    #: Worker 失败证据（TaskOutcome/TaskExecutionError 的脱敏有界投影）。
+    evidence_preview: str = ""
+    output_truncated: bool | None = None
+    failure_layer: str | None = None
+    exit_code: int | None = None
+    #: 判定码被改写（如 NON_RETRYABLE → TASK_RESULT_UNVERIFIED）前的原始失败码。
+    source_error_code: str | None = None
 
 
 async def _lock_row(
@@ -129,6 +139,50 @@ async def lock_task_tree(session: AsyncSession, task: TaskExecution) -> None:
             )
             .with_for_update()
         )
+
+
+def _failure_evidence_payload(task: TaskExecution, change: TerminalChange) -> dict[str, Any]:
+    """失败证据有界、脱敏后并入 TaskEvent；构造失败只降级为空证据。"""
+    fields: dict[str, Any] = {}
+    if change.error_message:
+        message = _bounded_error_message(task, change.error_message)
+        if message:
+            fields["error_message"] = message
+    if change.failure_layer:
+        fields["failure_layer"] = change.failure_layer
+    if change.exit_code is not None:
+        fields["exit_code"] = change.exit_code
+    if change.output_truncated is not None:
+        fields["output_truncated"] = change.output_truncated
+    if change.source_error_code:
+        fields["source_error_code"] = change.source_error_code
+    if change.evidence_preview:
+        fields["evidence_preview"] = bounded_preview(change.evidence_preview)
+    return fields
+
+
+def _event_payload(
+    task: TaskExecution,
+    change: TerminalChange,
+    event_payload: dict[str, JsonValue] | None,
+) -> dict[str, JsonValue]:
+    payload: dict[str, Any] = {"attempt": task.attempt}
+    if event_payload:
+        payload.update(event_payload)
+    if change.error_code is not None and "error_code" not in payload:
+        payload["error_code"] = change.error_code
+    try:
+        evidence = _failure_evidence_payload(task, change)
+    except Exception as exc:  # noqa: BLE001 - 证据构造失败不得让终态事务失败
+        logger.warning(
+            "task_failure_evidence_degraded",
+            extra={"task_id": str(task.id), "error_type": type(exc).__name__},
+        )
+        increment(TASK_FAILURE_EVIDENCE_DEGRADED_METRIC)
+        return payload
+    for key, value in evidence.items():
+        payload.setdefault(key, value)
+    return payload
 
 
 def _bounded_error_message(task: TaskExecution, value: str | None) -> str | None:
@@ -262,7 +316,7 @@ async def write_terminal(
         entity_type=EntityType.EXECUTION,
         entity_id=task.id,
         event_type=event_type or TaskEventType(change.status.value),
-        payload=event_payload or {"attempt": task.attempt},
+        payload=_event_payload(task, change, event_payload),
         occurred_at=moment,
     )
     await session.flush()  # outbox 与 delivery 都要看到已落库的事件/实体行。

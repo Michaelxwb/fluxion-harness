@@ -101,11 +101,19 @@ class TaskExecutionError(Exception):
         *,
         retryable: bool | None = None,
         platform_sessions: dict[str, object] | None = None,
+        evidence_preview: str = "",
+        output_truncated: bool | None = None,
+        failure_layer: str | None = None,
+        exit_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = code not in NON_RETRYABLE_CODES if retryable is None else retryable
         self.platform_sessions = platform_sessions
+        self.evidence_preview = evidence_preview
+        self.output_truncated = output_truncated
+        self.failure_layer = failure_layer
+        self.exit_code = exit_code
 
 
 def task_env(task: TaskExecution) -> dict[str, str]:

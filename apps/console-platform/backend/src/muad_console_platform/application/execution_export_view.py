@@ -18,7 +18,7 @@ from ..infrastructure.repositories.execution_export_repository import (
     ExportSection,
 )
 from .audit_query_service import format_console_time
-from .execution_diagnosis import Diagnosis, service_for
+from .execution_diagnosis import Diagnosis, service_for, task_event_evidence
 
 SCHEMA_VERSION = 1
 SUPPLEMENTAL_SECTIONS = (
@@ -341,6 +341,7 @@ def _task_event_timeline(
             interval = max(0, int((current - previous).total_seconds() * 1000))
         previous = current
         error_code = _mapping(payload.get("outcome")).get("error_code") or payload.get("error_code")
+        evidence = task_event_evidence(payload)
         text = payload.get("text") if isinstance(payload.get("text"), str) else None
         events.append(
             {
@@ -351,6 +352,11 @@ def _task_event_timeline(
                 "interval_ms": interval,
                 "status": payload.get("status") or payload.get("state"),
                 "error_code": error_code,
+                "source_error_code": evidence.get("source_error_code"),
+                "failure_layer": evidence.get("failure_layer"),
+                "exit_code": evidence.get("exit_code"),
+                "output_truncated": evidence.get("output_truncated"),
+                "evidence_preview": evidence.get("evidence_preview"),
                 "service": service_for(
                     "EVENT",
                     str(error_code or "") or None,
@@ -561,6 +567,41 @@ def _supplemental(bundle: ExecutionExportBundle) -> dict[str, Any]:
     }
 
 
+def _task_event_failure_evidence(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
+    failures: list[dict[str, Any]] = []
+    for row in _section_rows(bundle, "task.task_event"):
+        payload = _mapping(row.get("payload_json"))
+        evidence = task_event_evidence(payload)
+        if (
+            row.get("event_type") not in {"FAILED", "DEADLINE_EXCEEDED", "DELIVERY_FAILED"}
+            and not evidence.get("error_code")
+        ):
+            continue
+        if not any(
+            evidence.get(key) not in (None, "")
+            for key in (
+                "error_code",
+                "source_error_code",
+                "error_message",
+                "failure_layer",
+                "exit_code",
+                "evidence_preview",
+            )
+        ):
+            continue
+        failures.append(
+            {
+                "source": "TASK_EVENT",
+                "task_id": str(row.get("entity_id")) if row.get("entity_id") else None,
+                "event_type": row.get("event_type"),
+                "seq": row.get("seq"),
+                "occurred_at": _time_text(row.get("create_time")),
+                **evidence,
+            }
+        )
+    return failures
+
+
 def _data_quality(bundle: ExecutionExportBundle, finalization: Mapping[str, Any] | None) -> dict[str, Any]:
     db_complete = not bundle.warnings
     export_truncated = bool(bundle.truncation.get("truncated"))
@@ -590,7 +631,13 @@ def build_report(
         execution["delivery_summary"] = summary.model_dump(mode="json")
         execution["delivery_status"] = summary.status
     finalization = execution.get("finalization")
-    failure_evidence = _mapping((finalization or {}).get("business_failure_evidence"))
+    failure_evidence = dict(_mapping((finalization or {}).get("business_failure_evidence")))
+    task_failures = _task_event_failure_evidence(bundle)
+    if task_failures:
+        failures = [*_list(failure_evidence.get("failures")), *task_failures]
+        failure_evidence["failures"] = failures
+        failure_evidence.setdefault("last_failure", None)
+        failure_evidence.setdefault("decisive_failure", None)
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": format_console_time(datetime.now(UTC)),
