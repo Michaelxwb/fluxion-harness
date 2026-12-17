@@ -31,7 +31,10 @@ from .contracts import (
 )
 
 # 原生调用是同步阻塞的：给一个硬上限，避免 .so 挂死拖垮主流程（超时按 unavailable 收敛）。
-_CALL_TIMEOUT_SECONDS = 5.0
+# 必须大于 .so 内部 LLM 调用超时（CMDINSPECT_LLM_TIMEOUT，dev 设为 15s）：否则主流程先超时，
+# 底层线程仍在跑，slow-but-successful 的 LLM 裁决会被误判成 so_timeout。wait_for 只能放行
+# 主流程，无法取消已在执行的 ctypes 线程。
+_CALL_TIMEOUT_SECONDS = 20.0
 _MAX_COMMAND_BYTES = 8 * 1024
 _MAX_RESULT_BYTES = 64 * 1024
 
