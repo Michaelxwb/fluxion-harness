@@ -1756,6 +1756,13 @@ class PooledModelProvider:
 
     async def _release_unsent(self, allocation: ModelAllocation, *, reason: str, error_code: str) -> None:
         """确定未发送：释放该预占，并把该 attempt 审计与 NOT_SENT 证据同事务提交。"""
+        if allocation.reused:
+            # REUSED 由同 attempt 其他请求创建，可能已经派发；不能按未发送释放，交给过期/UNKNOWN 对账。
+            logger.warning(
+                "model_call_reused_unsent_release_skipped",
+                extra={"run_id": str(self._scope.run_id), "reason": reason},
+            )
+            return
         audit = self._attempt_audit_callback(
             status="RETRY", retry_reason=reason, error_code=error_code
         )

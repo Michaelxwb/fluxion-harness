@@ -4970,7 +4970,9 @@ class RunService:
         """
         status = self._tail_hub.cached_run_status(tenant_id, run_id)
         if status is None:
-            await self._tail_hub.refresh_run_states(force=False)
+            await self._tail_hub.refresh_run_states(
+                force=False, tenant_id=tenant_id, run_id=run_id
+            )
             status = self._tail_hub.cached_run_status(tenant_id, run_id)
         if status == MISSING_RUN_STATUS:
             return _TailStop(stop=True)

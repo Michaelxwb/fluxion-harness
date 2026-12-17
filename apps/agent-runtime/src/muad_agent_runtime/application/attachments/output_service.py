@@ -54,6 +54,15 @@ def output_version_key(run_id: uuid.UUID | None, artifact_id: uuid.UUID, version
     return f"outbound/{run_id}/{artifact_id}/v{version}"
 
 
+@dataclass(slots=True)
+class _RegistrationAttempt:
+    row: Artifact
+    written: Path | None = None
+    duplicate: bool = False
+    outcome_id: uuid.UUID | None = None
+    preserve_written: bool = False
+
+
 class OutputArtifactWriter:
     def __init__(
         self, *, artifact_root: str | Path, session_factory: SessionFactoryProvider, scope: OutputScope
@@ -90,19 +99,28 @@ class OutputArtifactWriter:
             if commit_attempted:
                 verified = await verify_artifacts_committed(self._session_factory, [row.id])
                 if verified == "committed":
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
                     return row
-                if verified == "uncertain":
-                    logger.warning(
-                        "output_artifact_commit_unverified",
-                        extra={"artifact_id": str(row.id), "error_type": type(exc).__name__},
-                    )
-                    raise
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as cleanup_error:
-                exc.add_note(f"Artifact cleanup failed: {cleanup_error}")
+                logger.warning(
+                    "output_artifact_commit_unverified",
+                    extra={
+                        "artifact_id": str(row.id),
+                        "error_type": type(exc).__name__,
+                        "verification": verified,
+                    },
+                )
+                raise
+            self._cleanup_failed_save(path, exc)
             raise
         return row
+
+    @staticmethod
+    def _cleanup_failed_save(path: Path, exc: BaseException) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            exc.add_note(f"Artifact cleanup failed: {cleanup_error}")
 
     def _registered_query(self, relative_path: str, checksum: str) -> sa.Select[tuple[uuid.UUID]]:
         if self.scope.run_id is None:
@@ -180,7 +198,7 @@ class OutputArtifactWriter:
         if self.scope.run_id is None:
             raise OutputArtifactError("ATTACHMENT_WRITE_UNAVAILABLE", "当前运行不支持写出产物")
         if len(data) > MAX_OUTPUT_BYTES:
-            raise OutputArtifactError("ATTACHMENT_TOO_LARGE", f"产物超过上限（{MAX_OUTPUT_BYTES} 字节）")
+            raise OutputArtifactError("ARTIFACT_TOO_LARGE", f"产物超过上限（{MAX_OUTPUT_BYTES} 字节）")
         row = self._row(
             data,
             filename=Path(relative_path).name,
@@ -188,81 +206,91 @@ class OutputArtifactWriter:
             kind=kind,
             metadata={"relative_path": relative_path, "skill_output": True, **(metadata or {})},
         )
-        written: Path | None = None
-        duplicate = False
-        outcome_id: uuid.UUID | None = None
-        preserve_written = False
+        attempt = _RegistrationAttempt(row)
         try:
-            async with self._session_factory()() as session:
-                body_done = False
-                try:
-                    async with session.begin():
-                        existing = await self._registered_id_in(session, relative_path, row.checksum)
-                        if existing is not None:
-                            outcome_id, duplicate = existing, True
-                        else:
-                            try:
-                                written = self._store.write(row.storage_key, data)
-                            except OSError as exc:
-                                raise OutputArtifactError(
-                                    "ARTIFACT_WRITE_FAILED", "产物文件保存失败"
-                                ) from exc
-                            outcome_id = await session.scalar(
-                                pg_insert(Artifact)
-                                .values(**self._insert_values(row))
-                                .on_conflict_do_nothing()
-                                .returning(Artifact.id)
-                            )
-                            if outcome_id is None:
-                                existing = await self._registered_id_in(
-                                    session, relative_path, row.checksum
-                                )
-                                if existing is None:
-                                    raise OutputArtifactError(
-                                        "ARTIFACT_WRITE_FAILED", "产物登记冲突但未找到既有记录"
-                                    )
-                                outcome_id, duplicate = existing, True
-                        body_done = True
-                except BaseException as exc:
-                    if body_done and outcome_id is not None and not duplicate:
-                        verified = await verify_artifacts_committed(
-                            self._session_factory, [outcome_id]
-                        )
-                        if verified == "committed":
-                            preserve_written = True
-                        elif verified == "uncertain":
-                            preserve_written = True
-                            logger.warning(
-                                "output_artifact_commit_unverified",
-                                extra={
-                                    "artifact_id": str(outcome_id),
-                                    "error_type": type(exc).__name__,
-                                },
-                            )
-                            raise OutputArtifactError(
-                                "ARTIFACT_WRITE_FAILED", "产物登记失败"
-                            ) from exc
-                        else:
-                            raise
-                    elif body_done and duplicate:
-                        pass
-                    else:
-                        raise
+            await self._register_in_transaction(attempt, data, relative_path)
         except OutputArtifactError:
-            if not preserve_written:
-                self._discard_written(written, note="registration_failed")
+            if not attempt.preserve_written:
+                self._discard_written(attempt.written, note="registration_failed")
             raise
         except SQLAlchemyError as exc:
-            if not preserve_written:
-                self._discard_written(written, note="registration_db_failed")
+            if not attempt.preserve_written:
+                self._discard_written(attempt.written, note="registration_db_failed")
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
         except BaseException:
-            if not preserve_written:
-                self._discard_written(written, note="registration_aborted")
+            if not attempt.preserve_written:
+                self._discard_written(attempt.written, note="registration_aborted")
             raise
-        if duplicate:
-            self._discard_written(written, note="duplicate_registration")
-        return outcome_id
+        if attempt.duplicate:
+            self._discard_written(attempt.written, note="duplicate_registration")
+        if attempt.outcome_id is None:
+            raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败")
+        return attempt.outcome_id
+
+    async def _register_in_transaction(
+        self, attempt: _RegistrationAttempt, data: bytes, relative_path: str
+    ) -> None:
+        body_done = False
+        async with self._session_factory()() as session:
+            try:
+                async with session.begin():
+                    existing = await self._registered_id_in(
+                        session, relative_path, attempt.row.checksum
+                    )
+                    if existing is not None:
+                        attempt.outcome_id, attempt.duplicate = existing, True
+                    else:
+                        attempt.written = self._write_registration_file(attempt.row, data)
+                        attempt.outcome_id = await session.scalar(
+                            pg_insert(Artifact)
+                            .values(**self._insert_values(attempt.row))
+                            .on_conflict_do_nothing()
+                            .returning(Artifact.id)
+                        )
+                        if attempt.outcome_id is None:
+                            existing = await self._registered_id_in(
+                                session, relative_path, attempt.row.checksum
+                            )
+                            if existing is None:
+                                raise OutputArtifactError(
+                                    "ARTIFACT_WRITE_FAILED", "产物登记冲突但未找到既有记录"
+                                )
+                            attempt.outcome_id, attempt.duplicate = existing, True
+                    body_done = True
+            except BaseException as exc:
+                if body_done:
+                    attempt.preserve_written = True
+                    await self._resolve_registration_commit_failure(attempt, exc)
+                else:
+                    raise
+
+    def _write_registration_file(self, row: Artifact, data: bytes) -> Path:
+        try:
+            return self._store.write(row.storage_key, data)
+        except OSError as exc:
+            raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物文件保存失败") from exc
+
+    async def _resolve_registration_commit_failure(
+        self, attempt: _RegistrationAttempt, exc: BaseException
+    ) -> None:
+        if isinstance(exc, asyncio.CancelledError):
+            raise exc
+        if attempt.duplicate:
+            return
+        if attempt.outcome_id is None:
+            raise exc
+        verified = await verify_artifacts_committed(self._session_factory, [attempt.outcome_id])
+        if verified == "committed":
+            return
+        logger.warning(
+            "output_artifact_commit_unverified",
+            extra={
+                "artifact_id": str(attempt.outcome_id),
+                "error_type": type(exc).__name__,
+                "verification": verified,
+            },
+        )
+        raise exc
 
     async def find_artifact(self, *, relative_path: str, source: str) -> Artifact | None:
         """本 Run 里同一逻辑路径、同一来源的产物；导出幂等键不依赖可变内容哈希。"""

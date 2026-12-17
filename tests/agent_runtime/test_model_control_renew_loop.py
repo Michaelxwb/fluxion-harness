@@ -525,3 +525,58 @@ async def test_send_expired_lease_does_not_call_provider_and_releases_unsent() -
     assert row.state == "SETTLED" and row.outcome == "NOT_SENT"
     fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
     assert int(fields["inflight"]) == 0
+
+
+async def test_send_expired_reused_allocation_does_not_release_capacity() -> None:
+    class _FakeCapacity:
+        def __init__(self) -> None:
+            self.release_calls = 0
+            self.unknown_calls = 0
+
+        async def release_unsent(self, **kwargs):
+            del kwargs
+            self.release_calls += 1
+
+        async def mark_unknown(self, **kwargs):
+            del kwargs
+            self.unknown_calls += 1
+
+    fake = _FakeCapacity()
+    provider = PooledModelProvider.__new__(PooledModelProvider)
+    provider._scope = SimpleNamespace(  # noqa: SLF001
+        tenant_id="t",
+        run_id=uuid.uuid4(),
+        deadline_at=future(60),
+        lease_owner="rt-renew",
+    )
+    provider._audit_writer = None  # noqa: SLF001
+    provider._capacity = fake  # type: ignore[assignment]  # noqa: SLF001
+
+    def _unexpected_factory(credential):
+        del credential
+        raise AssertionError("expired reused allocation must not create provider")
+
+    provider._provider_factory = _unexpected_factory  # type: ignore[assignment]  # noqa: SLF001
+    allocation = ModelAllocation(
+        reservation_id=uuid.uuid4(),
+        call_attempt_id=uuid.uuid4(),
+        lease_epoch=1,
+        lease_owner="rt-renew",
+        state="ACTIVE",
+        issued_at=datetime.now(UTC) - timedelta(seconds=2),
+        lease_until=datetime.now(UTC) - timedelta(milliseconds=1),
+        reserved_tokens=32,
+        reused=True,
+        member=SimpleNamespace(deployment_id=uuid.uuid4(), credential_id=uuid.uuid4()),  # type: ignore[arg-type]
+        policy_hash="0" * 64,
+        routing=None,
+    )
+    with pytest.raises(ModelUnavailableError):
+        await provider._send(  # noqa: SLF001
+            SimpleNamespace(allocation=allocation, credential=SimpleNamespace()),
+            _model_request(),
+            None,
+            SimpleNamespace(closed=False, value=False),
+        )
+    assert fake.release_calls == 0
+    assert fake.unknown_calls == 0

@@ -11,6 +11,7 @@ Execution 当前事实。
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -782,6 +783,10 @@ class _CommitFails:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
+    def add(self, row: Any) -> None:
+        del row
+        raise OperationalError("INSERT", {}, Exception("db down"))
+
     async def commit(self) -> None:
         raise OperationalError("COMMIT", {}, Exception("db down"))
 
@@ -1073,4 +1078,58 @@ async def test_metadata_commit_ack_lost_after_commit_keeps_file_and_row(
         )
     rows = await _rows(task_tenant.tenant_id)
     assert [row.id for row in rows] == [result.artifact_id]
+    assert len(_files(artifact_root)) == 1
+
+
+class _CommitFailsOnly:
+    def __init__(self, inner: Any, exc: BaseException | None = None) -> None:
+        self._inner = inner
+        self._exc = exc or OperationalError("COMMIT", {}, Exception("db down"))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def commit(self) -> None:
+        raise self._exc
+
+
+async def test_metadata_commit_unconfirmed_preserves_written_file(
+    task_tenant: TenantContext, artifact_root: Path
+) -> None:
+    execution_id = await _seed_execution(task_tenant)
+    body = _body(execution_id, filename="unconfirmed.md", data=b"payload")
+    async with get_session_factory()() as session:
+        with pytest.raises(OperationalError):
+            await write_task_artifact(
+                _CommitFailsOnly(session),
+                tenant_id=task_tenant.tenant_id,
+                request=body,
+                content=b"payload",
+                store=NfsArtifactStore(artifact_root),
+            )
+    assert len(_files(artifact_root)) == 1
+    assert await _rows(task_tenant.tenant_id) == []
+
+
+async def test_metadata_commit_cancelled_after_commit_preserves_file_and_propagates(
+    task_tenant: TenantContext, artifact_root: Path
+) -> None:
+    execution_id = await _seed_execution(task_tenant)
+    body = _body(execution_id, filename="cancelled.md", data=b"payload")
+
+    class _CancelAfterCommit(_CommitAckLost):
+        async def commit(self) -> None:
+            await self._inner.commit()
+            raise asyncio.CancelledError()
+
+    async with get_session_factory()() as session:
+        with pytest.raises(asyncio.CancelledError):
+            await write_task_artifact(
+                _CancelAfterCommit(session),
+                tenant_id=task_tenant.tenant_id,
+                request=body,
+                content=b"payload",
+                store=NfsArtifactStore(artifact_root),
+            )
+    assert len(await _rows(task_tenant.tenant_id)) == 1
     assert len(_files(artifact_root)) == 1

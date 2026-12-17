@@ -485,3 +485,52 @@ async def test_forced_run_state_refresh_updates_cached_status_and_refcounts_prun
         await first.close()
         await second.close()
         await hub.aclose()
+
+
+async def test_cold_targeted_run_state_refresh_visits_watch_map_once(
+    tenant: TenantContext,
+) -> None:
+    seeds = [await _seed_run(tenant) for _ in range(100)]
+    hub = EventTailHub(fallback_poll_sec=30.0, hint=NullWakeupHint())
+    consumers = [
+        _Consumer(hub, tenant.tenant_id, conversation_id, run_id)
+        for conversation_id, run_id in seeds
+    ]
+    try:
+        await _wait_until(
+            lambda: sum(
+                len(channel.subscribers) for channel in hub._channels.values()
+            ) == 100,
+            what="100 subscribers registered across 100 runs",
+        )
+        original = hub._watched_runs
+        visits = {"n": 0}
+
+        def counted() -> dict[str, set[uuid.UUID]]:
+            visits["n"] += 1
+            return original()
+
+        hub._watched_runs = counted  # type: ignore[method-assign]
+        target = seeds[0][1]
+        before = hub.stats().run_state_queries
+        await asyncio.gather(
+            *(
+                hub.refresh_run_states(
+                    force=False, tenant_id=tenant.tenant_id, run_id=target
+                )
+                for _ in range(100)
+            )
+        )
+        after = hub.stats().run_state_queries
+        assert after - before == 1
+        assert visits["n"] == 1, f"watch map must be traversed once, got {visits['n']}"
+        for _, run_id in seeds:
+            assert hub.cached_run_status(tenant.tenant_id, run_id) == "RUNNING"
+        await hub.refresh_run_states(
+            force=False, tenant_id=tenant.tenant_id, run_id=target
+        )
+        assert visits["n"] == 1, "cached target must return without traversing watch map"
+    finally:
+        for consumer in consumers:
+            await consumer.close()
+        await hub.aclose()

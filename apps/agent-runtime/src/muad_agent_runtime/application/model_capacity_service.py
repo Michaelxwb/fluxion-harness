@@ -129,6 +129,16 @@ class CapacityRenewal:
     state: str
 
 
+@dataclass(slots=True)
+class _ReserveAttempt:
+    """一次 reserve 的中间状态：异常路径据此决定是否释放未提交预占。"""
+
+    grant: Any | None = None
+    request: ModelCapacityReservationRequest | None = None
+    record: EvidenceRecord | None = None
+    committed: bool = False
+
+
 class PoolLockGate:
     """限制同时在 PG 短事务上等待的会话数（其余在进程内信号量排队，不占连接）。"""
 
@@ -581,130 +591,232 @@ class ModelControlService:
         wait_since: datetime | None,
     ) -> CapacityReservation:
         started = time.monotonic()
-        grant = None
-        committed = False
-        record: EvidenceRecord | None = None
+        attempt = _ReserveAttempt()
         try:
-            async with self._gate.hold():
-                async with self._sessions()() as session:
-                    body_done = False
-                    try:
-                        async with session.begin():
-                            request, configured = await resolver(session)
-                            grant = await self._redis_reserve(
-                                tenant_id=tenant_id,
-                                lease_owner=lease_owner,
-                                request=request,
-                                configured=configured,
-                                policy=policy,
-                                actor_user_id=actor_user_id,
-                                wait_since=wait_since,
-                            )
-                            _require_grant_identity(
-                                routing=grant.routing,
-                                request=request,
-                                actor_user_id=actor_user_id,
-                                explicit=explicit,
-                            )
-                            record = _evidence_record(
-                                tenant_id=tenant_id,
-                                request=request,
-                                routing=grant.routing,
-                                lease_owner=lease_owner,
-                                epoch=grant.epoch,
-                                reserved_tokens=grant.reserved_tokens,
-                                issued_ms=grant.issued_ms,
-                                lease_until_ms=grant.lease_until_ms,
-                                deadline_ms=grant.deadline_ms,
-                            )
-                            evidence = ModelCallEvidenceStore(retention=self._retention)
-                            if grant.reused:
-                                # REUSED 没有创建首条 PG 证据的资格：只核对已有 ACTIVE。
-                                await evidence.replay_existing(session, record)
-                            else:
-                                await evidence.insert(session, record)
-                            body_done = True
-                    except BaseException as exc:
-                        if body_done and isinstance(exc, Exception) and record is not None:
-                            status, evidence_error = await self._classify_reserve_commit(record)
-                            if status == "committed":
-                                committed = True
-                            else:
-                                committed = status != "absent"
-                                if status == "conflict" and evidence_error is not None:
-                                    raise evidence_error from exc
-                                raise
-                        else:
-                            raise
-                    committed = True
-            now_ms = _ms(datetime.now(UTC))
-            if grant.deadline_ms <= now_ms or grant.lease_until_ms <= now_ms:
-                if not grant.reused:
-                    await self._release_expired_reserve(tenant_id, grant)
-                code = (
-                    ErrorCode.MODEL_WAIT_TIMEOUT
-                    if grant.deadline_ms <= now_ms
-                    else ErrorCode.MODEL_CALL_LEASE_LOST
-                )
-                raise AppError(code)
-            reservation = CapacityReservation(
-                reservation_id=grant.routing.reservation_id,
-                call_attempt_id=grant.routing.call_attempt_id,
-                epoch=grant.epoch,
-                lease_owner=grant.lease_owner,
-                state=grant.state,
-                issued_at=_dt(grant.issued_ms),
-                lease_until=_dt(grant.lease_until_ms),
-                reserved_tokens=grant.reserved_tokens,
-                reused=grant.reused,
-                routing=grant.routing,
-                dispatch_epoch=grant.dispatch_epoch,
-                dispatch_count=grant.dispatch_count,
+            await self._run_reserve(
+                attempt,
+                tenant_id=tenant_id,
+                lease_owner=lease_owner,
+                resolver=resolver,
+                policy=policy,
+                actor_user_id=actor_user_id,
+                explicit=explicit,
+                wait_since=wait_since,
             )
-            record_outcome(
-                MODEL_CAPACITY_METRIC,
-                "REUSED" if grant.reused else "RESERVED",
-                {"workload": request.workload},
-            )
-            record_latency(
-                MODEL_CALL_SECONDS,
-                time.monotonic() - started,
-                {"stage": "reserve_total"},
-            )
-            return reservation
+            self._require_fresh_grant(attempt.grant)
+            if attempt.request is None:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+            return self._reservation_result(attempt.grant, attempt.request, started)
         except EvidenceRejected as exc:
-            if grant is not None and not grant.reused and not committed:
-                await self._release_grant_quietly(tenant_id, grant)
+            await self._release_unless_committed(tenant_id, attempt)
             error = _map_evidence_error(exc)
-            record_outcome(
-                MODEL_CAPACITY_METRIC,
-                error.code,
-                {"workload": _workload_of(request_owner_hint, grant)},
-            )
+            self._record_reserve_error(error.code, attempt.grant, request_owner_hint)
             raise error from exc
         except AppError as exc:
-            if grant is not None and not grant.reused and not committed:
-                await self._release_grant_quietly(tenant_id, grant)
-            record_outcome(
-                MODEL_CAPACITY_METRIC,
-                exc.code,
-                {"workload": _workload_of(request_owner_hint, grant)},
-            )
+            await self._release_unless_committed(tenant_id, attempt)
+            self._record_reserve_error(exc.code, attempt.grant, request_owner_hint)
             raise
         except (ModelControlRejected, ModelControlUnavailable) as exc:
-            if grant is not None and not grant.reused and not committed:
-                await self._release_grant_quietly(tenant_id, grant)
+            await self._release_unless_committed(tenant_id, attempt)
             error = _map_control_error(exc)
-            record_outcome(
-                MODEL_CAPACITY_METRIC,
-                error.code,
-                {"workload": _workload_of(request_owner_hint, grant)},
-            )
+            self._record_reserve_error(error.code, attempt.grant, request_owner_hint)
             raise error from exc
         except Exception:
-            if grant is not None and not grant.reused and not committed:
-                await self._release_grant_quietly(tenant_id, grant)
+            await self._release_unless_committed(tenant_id, attempt)
             raise
+
+    async def _run_reserve(
+        self,
+        attempt: _ReserveAttempt,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        resolver: SessionResolver,
+        policy: Any,
+        actor_user_id: uuid.UUID | None,
+        explicit: bool,
+        wait_since: datetime | None,
+    ) -> None:
+        async with self._gate.hold():
+            async with self._sessions()() as session:
+                await self._reserve_transaction(
+                    session,
+                    attempt,
+                    tenant_id=tenant_id,
+                    lease_owner=lease_owner,
+                    resolver=resolver,
+                    policy=policy,
+                    actor_user_id=actor_user_id,
+                    explicit=explicit,
+                    wait_since=wait_since,
+                )
+
+    async def _reserve_transaction(
+        self,
+        session: AsyncSession,
+        attempt: _ReserveAttempt,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        resolver: SessionResolver,
+        policy: Any,
+        actor_user_id: uuid.UUID | None,
+        explicit: bool,
+        wait_since: datetime | None,
+    ) -> None:
+        body_done = False
+        try:
+            async with session.begin():
+                await self._prepare_reserve_body(
+                    session,
+                    attempt,
+                    tenant_id=tenant_id,
+                    lease_owner=lease_owner,
+                    resolver=resolver,
+                    policy=policy,
+                    actor_user_id=actor_user_id,
+                    explicit=explicit,
+                    wait_since=wait_since,
+                )
+                body_done = True
+        except BaseException as exc:
+            if body_done and isinstance(exc, Exception) and attempt.record is not None:
+                await self._handle_reserve_commit_error(attempt, attempt.record, exc)
+            else:
+                raise
+        attempt.committed = True
+
+    async def _prepare_reserve_body(
+        self,
+        session: AsyncSession,
+        attempt: _ReserveAttempt,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        resolver: SessionResolver,
+        policy: Any,
+        actor_user_id: uuid.UUID | None,
+        explicit: bool,
+        wait_since: datetime | None,
+    ) -> None:
+        request, configured = await resolver(session)
+        attempt.request = request
+        grant = await self._redis_reserve(
+            tenant_id=tenant_id,
+            lease_owner=lease_owner,
+            request=request,
+            configured=configured,
+            policy=policy,
+            actor_user_id=actor_user_id,
+            wait_since=wait_since,
+        )
+        attempt.grant = grant
+        _require_grant_identity(
+            routing=grant.routing,
+            request=request,
+            actor_user_id=actor_user_id,
+            explicit=explicit,
+        )
+        record = _evidence_record(
+            tenant_id=tenant_id,
+            request=request,
+            routing=grant.routing,
+            lease_owner=lease_owner,
+            epoch=grant.epoch,
+            reserved_tokens=grant.reserved_tokens,
+            issued_ms=grant.issued_ms,
+            lease_until_ms=grant.lease_until_ms,
+            deadline_ms=grant.deadline_ms,
+        )
+        attempt.record = record
+        evidence = ModelCallEvidenceStore(retention=self._retention)
+        if grant.reused:
+            await evidence.replay_existing(session, record)
+        else:
+            await evidence.insert(session, record)
+
+    async def _handle_reserve_commit_error(
+        self,
+        attempt: _ReserveAttempt,
+        record: EvidenceRecord,
+        exc: Exception,
+    ) -> None:
+        status, evidence_error = await self._classify_reserve_commit(record)
+        attempt.committed = True
+        if status == "committed":
+            return
+        if status == "conflict" and evidence_error is not None:
+            raise evidence_error from exc
+        logger.warning(
+            "model_reserve_commit_unconfirmed_retained",
+            extra={"attempt_id": str(record.call_attempt_id), "status": status},
+        )
+        raise exc
+
+    def _require_fresh_grant(self, grant: Any) -> None:
+        now_ms = _ms(datetime.now(UTC))
+        if grant.deadline_ms > now_ms and grant.lease_until_ms > now_ms:
+            return
+        logger.warning(
+            "model_reserve_grant_expired_after_commit",
+            extra={"attempt_id": str(grant.routing.call_attempt_id)},
+        )
+        code = (
+            ErrorCode.MODEL_WAIT_TIMEOUT
+            if grant.deadline_ms <= now_ms
+            else ErrorCode.MODEL_CALL_LEASE_LOST
+        )
+        raise AppError(code)
+
+    def _reservation_result(
+        self,
+        grant: Any,
+        request: ModelCapacityReservationRequest,
+        started: float,
+    ) -> CapacityReservation:
+        reservation = CapacityReservation(
+            reservation_id=grant.routing.reservation_id,
+            call_attempt_id=grant.routing.call_attempt_id,
+            epoch=grant.epoch,
+            lease_owner=grant.lease_owner,
+            state=grant.state,
+            issued_at=_dt(grant.issued_ms),
+            lease_until=_dt(grant.lease_until_ms),
+            reserved_tokens=grant.reserved_tokens,
+            reused=grant.reused,
+            routing=grant.routing,
+            dispatch_epoch=grant.dispatch_epoch,
+            dispatch_count=grant.dispatch_count,
+        )
+        record_outcome(
+            MODEL_CAPACITY_METRIC,
+            "REUSED" if grant.reused else "RESERVED",
+            {"workload": request.workload},
+        )
+        record_latency(
+            MODEL_CALL_SECONDS,
+            time.monotonic() - started,
+            {"stage": "reserve_total"},
+        )
+        return reservation
+
+    def _record_reserve_error(
+        self,
+        code: str,
+        grant: Any | None,
+        request_owner_hint: ModelCapacityReservationRequest | None,
+    ) -> None:
+        record_outcome(
+            MODEL_CAPACITY_METRIC,
+            code,
+            {"workload": _workload_of(request_owner_hint, grant)},
+        )
+
+    async def _release_unless_committed(
+        self, tenant_id: str, attempt: _ReserveAttempt
+    ) -> None:
+        if attempt.grant is not None and not attempt.grant.reused and not attempt.committed:
+            await self._release_grant_quietly(tenant_id, attempt.grant)
 
     async def _redis_reserve(
         self,
@@ -747,7 +859,7 @@ class ModelControlService:
     async def _classify_reserve_commit(
         self, record: EvidenceRecord
     ) -> tuple[Literal["committed", "absent", "unverifiable", "conflict"], EvidenceRejected | None]:
-        """COMMIT 异常后的新短事务核实：只有确认未见证据才允许释放 Redis 预占。"""
+        """COMMIT 异常后的新短事务核实：仅确认已提交时恢复成功；其余保守保留预占。"""
         try:
             async with self._sessions()() as check_session:
                 await ModelCallEvidenceStore(retention=self._retention).replay_existing(
@@ -767,22 +879,6 @@ class ModelControlService:
             )
             return "unverifiable", None
         return "committed", None
-
-    async def _release_expired_reserve(self, tenant_id: str, grant: Any) -> None:
-        """预占在 PG 提交后才过期且从未返回调用方：按可信未派发收口。"""
-        try:
-            await self.release_unsent(
-                tenant_id=tenant_id,
-                call_attempt_id=grant.routing.call_attempt_id,
-                epoch=grant.epoch,
-                lease_owner=grant.lease_owner,
-                routing=grant.routing,
-            )
-        except Exception as exc:  # noqa: BLE001 —— 保持过期失败可见，绝不返回已过期 ACTIVE
-            logger.warning(
-                "model_reserve_expired_release_failed",
-                extra={"code": getattr(exc, "code", type(exc).__name__)},
-            )
 
     async def _release_grant_quietly(self, tenant_id: str, grant: Any) -> None:
         try:

@@ -66,23 +66,52 @@ class TranscriptWriter:
         self,
         session: AsyncSession,
         *,
-        tenant_id: str,
-        conversation_id: uuid.UUID,
-        run_id: uuid.UUID,
-        task_id: uuid.UUID | None,
-        messages: Sequence[ModelMessage],
+        tenant_id: str, conversation_id: uuid.UUID, run_id: uuid.UUID,
+        task_id: uuid.UUID | None, messages: Sequence[ModelMessage],
     ) -> dict[str, Any] | None:
-        """写 transcript 并落 `runtime.artifact` 行；失败清掉文件后**返回 None**（RULE-04）。
-
-        调用方拿到 None 必须**放弃这次摘要**（RULE-05：摘要与它的 transcript 是一对，缺了
-        archive 就等于把原文净丢）。失败在这里显式记日志——"退化成不压缩"不等于"悄悄吞掉"。
-        取消类异常（`BaseException` 非 `Exception`）照常上抛，不参与降级。
-        """
+        """写 transcript 并落行；失败清文件并返回 None，提交结果不确定时保留文件。"""
         data = render_transcript(messages)
         if not data:
             return None
         artifact_id = uuid.uuid4()
         key = transcript_storage_key(tenant_id, run_id, artifact_id)
+        if not self._write_file(key, data, run_id):
+            return None
+        checksum = "sha256:" + hashlib.sha256(data).hexdigest()
+        row = self._row(
+            artifact_id=artifact_id,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            task_id=task_id,
+            key=key,
+            size=len(data),
+            checksum=checksum,
+            message_count=len(messages),
+        )
+        commit_attempted = False
+        try:
+            session.add(row)
+            commit_attempted = True
+            await session.commit()
+        except Exception as exc:
+            committed = await self._handle_persist_failure(
+                commit_attempted=commit_attempted,
+                artifact_id=artifact_id,
+                key=key,
+                run_id=run_id,
+                exc=exc,
+            )
+            if not committed:
+                return None
+        return {
+            "artifact_id": str(artifact_id),
+            "storage_key": key,
+            "size": len(data),
+            "checksum": checksum,
+        }
+
+    def _write_file(self, key: str, data: bytes, run_id: uuid.UUID) -> bool:
         try:
             write_immutable(self._artifact_root / key, data)
         except OSError as exc:
@@ -90,56 +119,66 @@ class TranscriptWriter:
                 "context_transcript_write_failed",
                 extra={"run_id": str(run_id), "storage_key": key, "error": str(exc)},
             )
-            return None
-        checksum = "sha256:" + hashlib.sha256(data).hexdigest()
-        commit_attempted = False
-        try:
-            session.add(
-                Artifact(
-                    id=artifact_id,
-                    tenant_id=tenant_id,
-                    run_id=run_id,
-                    task_id=task_id,
-                    conversation_id=conversation_id,
-                    artifact_type=TRANSCRIPT_ARTIFACT_TYPE,
-                    storage_key=key,
-                    media_type="application/x-ndjson",
-                    size=len(data),
-                    checksum=checksum,
-                    preview_text=None,
-                    metadata_json={"message_count": len(messages)},
-                )
-            )
-            commit_attempted = True
-            await session.commit()
-        except Exception as exc:
-            if commit_attempted:
-                verified = await verify_artifacts_committed(self._session_factory, [artifact_id])
-                if verified == "committed":
-                    return {
-                        "artifact_id": str(artifact_id),
-                        "storage_key": key,
-                        "size": len(data),
-                        "checksum": checksum,
-                    }
-                if verified == "uncertain":
-                    logger.warning(
-                        "context_transcript_commit_unverified",
-                        extra={"run_id": str(run_id), "storage_key": key},
-                    )
-                    return None
-            discard_written(self._artifact_root, [key])
+            return False
+        return True
+
+    @staticmethod
+    def _row(
+        *,
+        artifact_id: uuid.UUID,
+        tenant_id: str,
+        conversation_id: uuid.UUID,
+        run_id: uuid.UUID,
+        task_id: uuid.UUID | None,
+        key: str,
+        size: int,
+        checksum: str,
+        message_count: int,
+    ) -> Artifact:
+        return Artifact(
+            id=artifact_id,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            artifact_type=TRANSCRIPT_ARTIFACT_TYPE,
+            storage_key=key,
+            media_type="application/x-ndjson",
+            size=size,
+            checksum=checksum,
+            preview_text=None,
+            metadata_json={"message_count": message_count},
+        )
+
+    async def _handle_persist_failure(
+        self,
+        *,
+        commit_attempted: bool,
+        artifact_id: uuid.UUID,
+        key: str,
+        run_id: uuid.UUID,
+        exc: Exception,
+    ) -> bool:
+        if commit_attempted:
+            verified = await verify_artifacts_committed(self._session_factory, [artifact_id])
+            if verified == "committed":
+                return True
             logger.warning(
-                "context_transcript_row_failed",
-                extra={"run_id": str(run_id), "storage_key": key, "error": str(exc)},
+                "context_transcript_commit_unverified",
+                extra={
+                    "run_id": str(run_id),
+                    "storage_key": key,
+                    "error": str(exc),
+                    "verification": verified,
+                },
             )
-            return None
-        return {
-            "artifact_id": str(artifact_id),
-            "storage_key": key,
-            "size": len(data),
-            "checksum": checksum,
-        }
+            return False
+        discard_written(self._artifact_root, [key])
+        logger.warning(
+            "context_transcript_row_failed",
+            extra={"run_id": str(run_id), "storage_key": key, "error": str(exc)},
+        )
+        return False
 
 
 __all__ = [

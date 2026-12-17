@@ -139,6 +139,48 @@ async def _control_tenants_page(
     return tenants, tenants[-1] if len(tenants) == limit else ""
 
 
+async def _run_model_control_tenant(
+    recovery: ModelControlRecovery,
+    sweep: ModelControlSweep,
+    tenant_id: str,
+    *,
+    owner: str,
+) -> bool:
+    try:
+        if await recovery.needs_recovery(tenant_id):
+            recovered = await recovery.recover_tenant(
+                tenant_id, force=False, owner=f"{owner}:recovery:{tenant_id}"
+            )
+            return recovered.failure is not None
+        swept = await sweep.sweep_tenant(tenant_id, owner=f"{owner}:sweep:{tenant_id}")
+        return swept.failure is not None
+    except Exception as exc:  # noqa: BLE001 - tenant failure observable, loop survives
+        logger.warning(
+            "model_control_tenant_tick_failed",
+            extra={"tenant_id": tenant_id, "error_type": type(exc).__name__},
+        )
+        return True
+
+
+async def _run_model_control_page(
+    session_factory_provider: Any,
+    recovery: ModelControlRecovery,
+    sweep: ModelControlSweep,
+    *,
+    cursor: str,
+    owner: str,
+) -> tuple[str, int]:
+    tenants, next_cursor = await _control_tenants_page(
+        session_factory_provider, cursor=cursor
+    )
+    failed = 0
+    for tenant_id in tenants:
+        failed += int(
+            await _run_model_control_tenant(recovery, sweep, tenant_id, owner=owner)
+        )
+    return next_cursor, failed
+
+
 async def _model_control_loop(
     session_factory_provider: Any, *, owner: str, interval_sec: float, leader: Any = None
 ) -> None:
@@ -155,32 +197,13 @@ async def _model_control_loop(
             if not await lease.ensure():
                 continue
             try:
-                tenants, next_cursor = await _control_tenants_page(
-                    session_factory_provider, cursor=cursor
+                cursor, failed = await _run_model_control_page(
+                    session_factory_provider,
+                    recovery,
+                    sweep,
+                    cursor=cursor,
+                    owner=owner,
                 )
-                cursor = next_cursor
-                failed = 0
-                for tenant_id in tenants:
-                    try:
-                        if await recovery.needs_recovery(tenant_id):
-                            recovered = await recovery.recover_tenant(
-                                tenant_id, force=False, owner=f"{owner}:recovery:{tenant_id}"
-                            )
-                            failed += int(recovered.failure is not None)
-                        else:
-                            swept = await sweep.sweep_tenant(
-                                tenant_id, owner=f"{owner}:sweep:{tenant_id}"
-                            )
-                            failed += int(swept.failure is not None)
-                    except Exception as exc:  # noqa: BLE001 - tenant failure observable, loop survives
-                        failed += 1
-                        logger.warning(
-                            "model_control_tenant_tick_failed",
-                            extra={
-                                "tenant_id": tenant_id,
-                                "error_type": type(exc).__name__,
-                            },
-                        )
                 record_outcome(
                     RUNTIME_MAINTENANCE_METRIC,
                     "failed" if failed else "ok",
@@ -191,7 +214,6 @@ async def _model_control_loop(
                 logger.exception("model_control_loop_failed")
     finally:
         await lease.release()
-
 
 model_control_loop = _model_control_loop
 

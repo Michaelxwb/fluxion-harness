@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 
@@ -54,6 +55,8 @@ class _AckLostTransaction:
                 )
             else:
                 await self._inner.__aexit__(None, None, None)  # type: ignore[attr-defined]
+            if self._state["mode"] == "cancel":
+                raise asyncio.CancelledError()
             raise RuntimeError("commit acknowledgement lost")
         return await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
 
@@ -207,7 +210,7 @@ async def test_register_commit_ack_lost_after_commit_keeps_file_and_row(
     assert len(_files(artifact_root)) == 1, "committed artifact file must be kept"
 
 
-async def test_register_commit_ack_lost_confirmed_absent_removes_file(
+async def test_register_commit_ack_lost_confirmed_absent_preserves_file(
     tenant: TenantContext, tmp_path: Path
 ) -> None:
     run_id, conversation_id = await _seed_run(tenant)
@@ -224,4 +227,23 @@ async def test_register_commit_ack_lost_confirmed_absent_removes_file(
         await registrar.register(_output_file(tmp_path))
     assert state["raised"] is True
     assert await _artifact_rows(tenant.tenant_id, run_id) == []
-    assert _files(artifact_root) == []
+    assert len(_files(artifact_root)) == 1, "unconfirmed commit must preserve the artifact file"
+
+
+async def test_register_commit_cancelled_after_commit_preserves_file_and_propagates(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "cancel"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    with pytest.raises(asyncio.CancelledError):
+        await registrar.register(_output_file(tmp_path))
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and len(_files(artifact_root)) == 1

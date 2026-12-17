@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
@@ -100,7 +101,7 @@ async def test_b111_db_failure_cleans_file(writer, tmp_path, _conversation) -> N
             raise sqlalchemy.exc.OperationalError("stmt", {}, Exception("db down"))
 
         def add(self, *a, **k):
-            pass
+            raise sqlalchemy.exc.OperationalError("stmt", {}, Exception("db down"))
 
         async def flush(self):
             raise sqlalchemy.exc.OperationalError("stmt", {}, Exception("db down"))
@@ -171,7 +172,7 @@ async def test_round_commit_ack_lost_after_commit_keeps_files_and_rows(
     assert len(list(tmp_path.rglob("*.bin"))) == 2, "committed batch files must be kept"
 
 
-async def test_round_commit_confirmed_absent_removes_files(
+async def test_round_commit_absent_preserves_files(
     writer, tmp_path, _conversation
 ) -> None:
     async with get_session_factory()() as raw:
@@ -187,7 +188,7 @@ async def test_round_commit_confirmed_absent_removes_files(
                 preview_head_bytes=_PREVIEW.preview_head_bytes,
                 preview_tail_bytes=_PREVIEW.preview_tail_bytes,
             )
-    assert list(tmp_path.rglob("*.bin")) == []
+    assert len(list(tmp_path.rglob("*.bin"))) == 1, "unconfirmed commit must preserve files"
     async with get_session_factory()() as session:
         rows = list(
             await session.scalars(
@@ -218,3 +219,63 @@ async def test_round_commit_unverifiable_keeps_file_and_raises(tmp_path, _conver
                 preview_tail_bytes=_PREVIEW.preview_tail_bytes,
             )
     assert len(list(tmp_path.rglob("*.bin"))) == 1, "unverifiable commit must keep the file"
+
+
+class _CancelCommitSession:
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    async def commit(self) -> None:
+        await self._inner.commit()  # type: ignore[attr-defined]
+        raise asyncio.CancelledError()
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._inner, name)
+
+
+async def test_round_commit_cancelled_after_commit_preserves_files_and_propagates(
+    writer, tmp_path, _conversation
+) -> None:
+    async with get_session_factory()() as raw:
+        session = _CancelCommitSession(raw)
+        with pytest.raises(asyncio.CancelledError):
+            await writer.persist_round_results_with_session(
+                session,
+                tenant_id=TENANT,
+                conversation_id=CONV_ID,
+                run_id=RUN_ID,
+                task_id=None,
+                results=[("cancel-1", "t1", "a" * 100)],
+                preview_head_bytes=_PREVIEW.preview_head_bytes,
+                preview_tail_bytes=_PREVIEW.preview_tail_bytes,
+            )
+    assert len(list(tmp_path.rglob("*.bin"))) == 1
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            Artifact.__table__.select().where(
+                Artifact.metadata_json["tool_call_id"].astext == "cancel-1"
+            )
+        )
+    assert row is not None
+
+
+async def test_tool_result_commit_cancelled_after_commit_preserves_file_and_propagates(
+    writer, tmp_path, _conversation
+) -> None:
+    async with get_session_factory()() as raw:
+        session = _CancelCommitSession(raw)
+        with pytest.raises(asyncio.CancelledError):
+            await writer.persist_tool_result_with_session(
+                session,
+                tenant_id=TENANT,
+                conversation_id=CONV_ID,
+                run_id=RUN_ID,
+                task_id=None,
+                tool_call_id="cancel-single-1",
+                tool_name="t",
+                result_text="a" * 100,
+                user_id=USER_ID,
+                preview_head_bytes=_PREVIEW.preview_head_bytes,
+                preview_tail_bytes=_PREVIEW.preview_tail_bytes,
+            )
+    assert len(list(tmp_path.rglob("*.bin"))) == 1

@@ -650,12 +650,13 @@ async def test_reserve_commit_ack_lost_after_commit_keeps_active_evidence_and_ca
     assert int(fields["inflight"]) == 1
 
 
-async def test_reserve_commit_ack_lost_confirmed_absent_releases_unsent() -> None:
+async def test_reserve_commit_ack_lost_confirmed_absent_retains_capacity() -> None:
     tenant_id, seed = await _seed(key_max=1)
     state = {"arm": True, "raised": False, "mode": "rollback"}
     service = ModelCapacityService(_ack_lost_provider(get_session_factory, state))
+    request = _request(seed)
     with pytest.raises(RuntimeError, match="commit acknowledgement lost"):
-        await service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed))
+        await service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=request)
     async with get_session_factory()() as session:
         count = await session.scalar(
             sa.select(sa.func.count()).select_from(ModelCallEvidence).where(
@@ -663,8 +664,10 @@ async def test_reserve_commit_ack_lost_confirmed_absent_releases_unsent() -> Non
             )
         )
     assert count == 0
+    lease = await default_model_control_store().get_lease_fields(tenant_id, request.call_attempt_id)
+    assert lease is not None and lease["state"] == "ACTIVE"
     fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
-    assert int(fields["inflight"]) == 0
+    assert int(fields["inflight"]) == 1, "ambiguous commit must retain Redis capacity for recovery"
 
 
 async def test_reserve_commit_ack_lost_unverifiable_retains_capacity(
@@ -767,7 +770,7 @@ def _delayed_commit_provider(real_provider, state):
     return provider
 
 
-async def test_reserve_commit_delay_past_lease_releases_expired_grant() -> None:
+async def test_reserve_commit_delay_past_lease_rejects_without_releasing_committed_grant() -> None:
     tenant_id, seed = await _seed(key_max=1)
     state = {"arm": True, "delay": 1.1}
     service = ModelCapacityService(
@@ -780,10 +783,98 @@ async def test_reserve_commit_delay_past_lease_releases_expired_grant() -> None:
         row = await session.scalar(
             sa.select(ModelCallEvidence).where(ModelCallEvidence.tenant_id == tenant_id)
         )
-    assert row is not None
-    assert row.state == "SETTLED" and row.outcome == "NOT_SENT"
+    assert row is not None and row.state == "ACTIVE"
     lease = await default_model_control_store().get_lease_fields(tenant_id, row.id)
-    assert lease is not None and lease["state"] == "SETTLED"
-    assert lease.get("outcome") == "NOT_SENT"
+    assert lease is not None and lease["state"] == "ACTIVE"
     fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
-    assert int(fields["inflight"]) == 0
+    assert int(fields["inflight"]) == 1, "committed grant expiry must not settle NOT_SENT"
+
+
+class _AfterCommitBarrierTransaction:
+    def __init__(self, inner, state: dict[str, object]) -> None:
+        self._inner = inner
+        self._state = state
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            result = await self._inner.__aexit__(None, None, None)
+            if self._state["armed"]:
+                self._state["armed"] = False
+                committed = self._state["committed"]
+                resume = self._state["resume"]
+                committed.set()  # type: ignore[attr-defined]
+                await resume.wait()  # type: ignore[attr-defined]
+            return result
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+
+class _AfterCommitBarrierSession:
+    def __init__(self, inner, state: dict[str, object]) -> None:
+        self._inner = inner
+        self._state = state
+
+    def begin(self):
+        return _AfterCommitBarrierTransaction(self._inner.begin(), self._state)
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _after_commit_barrier_provider(committed: asyncio.Event, resume: asyncio.Event):
+    real_provider = get_session_factory
+    state: dict[str, object] = {"armed": True, "committed": committed, "resume": resume}
+
+    def provider():
+        maker = real_provider()
+
+        def factory():
+            return _AfterCommitBarrierSession(maker(), state)
+
+        return factory
+
+    return provider
+
+async def test_committed_grant_reused_then_original_expiry_never_releases_peer_capacity() -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    committed = asyncio.Event()
+    resume = asyncio.Event()
+    service = ModelCapacityService(
+        _after_commit_barrier_provider(committed, resume), lease_duration_sec=1
+    )
+    request = _request(seed, tokens=64)
+    original = asyncio.create_task(
+        service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=request)
+    )
+    try:
+        await asyncio.wait_for(committed.wait(), timeout=5)
+        peer = await service.reserve(
+            tenant_id=tenant_id, lease_owner="rt-1", request=request
+        )
+        assert peer.state == "ACTIVE" and peer.reused is True
+        await asyncio.sleep(1.1)
+        resume.set()
+        with pytest.raises(AppError) as expired:
+            await original
+        assert expired.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
+    finally:
+        resume.set()
+        if not original.done():
+            original.cancel()
+            await asyncio.gather(original, return_exceptions=True)
+    lease = await default_model_control_store().get_lease_fields(
+        tenant_id, request.call_attempt_id
+    )
+    assert lease is not None and lease["state"] == "ACTIVE"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 1, "original request must not release a reused peer grant"
