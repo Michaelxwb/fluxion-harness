@@ -241,10 +241,10 @@ class LearningSupervisor:
         lease = leader_lease(
             self._leader, loop_name="runtime.learning_scheduler", owner=self._owner
         )
-        while True:
-            async with lease as acquired:
-                if not acquired or not await lease.confirm():
-                    await asyncio.sleep(self._interval)
+        try:
+            while True:
+                if not await lease.ensure():
+                    await lease.sleep(self._interval)
                     continue
                 try:
                     report = await self.run_once()
@@ -266,7 +266,9 @@ class LearningSupervisor:
                             "candidates": report.candidates,
                         },
                     )
-            await asyncio.sleep(self._interval)
+                await lease.sleep(self._interval)
+        finally:
+            await lease.release()
 
     async def close(self) -> None:
         if self._task is None:

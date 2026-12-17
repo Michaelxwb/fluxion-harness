@@ -199,7 +199,13 @@ class LeaderLease:
     ttl_ms: int = 30_000
     _held: bool = False
 
-    async def __aenter__(self) -> bool:
+    @property
+    def held(self) -> bool:
+        return self._held
+
+    async def acquire(self) -> bool:
+        if self._held:
+            return True
         try:
             acquired = await self.elector.acquire(
                 loop_name=self.loop_name,
@@ -220,6 +226,32 @@ class LeaderLease:
             )
             return False
         self._held = True
+        return True
+
+    async def __aenter__(self) -> bool:
+        return await self.acquire()
+
+    async def ensure(self) -> bool:
+        """连续周期维护的租约复核：未持有则申请，持有则续租；失败返回 False。"""
+        if not self._held and not await self.acquire():
+            return False
+        return await self.confirm()
+
+    async def sleep(self, interval_sec: float) -> bool:
+        """休眠期间按 TTL 分片续租，避免持有者睡眠时租约过期；返回是否仍持有。"""
+        if interval_sec <= 0:
+            return self._held
+        if not self._held:
+            await asyncio.sleep(interval_sec)
+            return False
+        chunk = max(0.05, self.ttl_ms / 1000.0 / 2)
+        remaining = interval_sec
+        while remaining > 0:
+            step = min(remaining, chunk)
+            await asyncio.sleep(step)
+            remaining -= step
+            if not await self.confirm():
+                return False
         return True
 
     async def confirm(self) -> bool:
@@ -246,7 +278,7 @@ class LeaderLease:
             self._held = False
         return renewed
 
-    async def __aexit__(self, *args: object) -> None:
+    async def release(self) -> None:
         if not self._held:
             return
         self._held = False
@@ -261,6 +293,9 @@ class LeaderLease:
                 "maintenance_leader_release_failed",
                 extra={"loop": self.loop_name},
             )
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.release()
 
 
 def leader_lease(

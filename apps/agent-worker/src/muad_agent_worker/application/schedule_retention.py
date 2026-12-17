@@ -528,9 +528,9 @@ class ScheduleRetentionLoop:
         lease = leader_lease(
             self._leader, loop_name="worker.schedule_retention", owner=self._owner
         )
-        while True:
-            async with lease as acquired:
-                if acquired and await lease.confirm():
+        try:
+            while True:
+                if await lease.ensure():
                     try:
                         tick = await self.run_once(leader_check=lease.confirm)
                         if tick.executions or tick.fires:
@@ -553,7 +553,9 @@ class ScheduleRetentionLoop:
                         record_loop_tick("worker.schedule_retention", "ok")
                 else:
                     record_loop_tick("worker.schedule_retention", "ok")
-            await asyncio.sleep(self._interval_sec)
+                await lease.sleep(self._interval_sec)
+        finally:
+            await lease.release()
 
 
 __all__ = [

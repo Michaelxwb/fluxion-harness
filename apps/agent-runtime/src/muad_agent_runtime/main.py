@@ -140,49 +140,57 @@ async def _control_tenants_page(
 
 
 async def _model_control_loop(
-    session_factory_provider: Any, *, owner: str, interval_sec: float
+    session_factory_provider: Any, *, owner: str, interval_sec: float, leader: Any = None
 ) -> None:
     """Leader-only model-control recovery and bounded SWEEP reconciliation."""
+    from .application.leader_election import leader_lease
+
     recovery = ModelControlRecovery(session_factory_provider)
     sweep = ModelControlSweep(session_factory_provider, recovery=recovery)
+    lease = leader_lease(leader, loop_name="runtime.model_control", owner=owner)
     cursor = ""
-    while True:
-        await asyncio.sleep(interval_sec)
-        try:
-            tenants, next_cursor = await _control_tenants_page(
-                session_factory_provider, cursor=cursor
-            )
-            cursor = next_cursor
-            failed = 0
-            for tenant_id in tenants:
-                try:
-                    if await recovery.needs_recovery(tenant_id):
-                        recovered = await recovery.recover_tenant(
-                            tenant_id, force=False, owner=f"{owner}:recovery:{tenant_id}"
+    try:
+        while True:
+            await lease.sleep(interval_sec)
+            if not await lease.ensure():
+                continue
+            try:
+                tenants, next_cursor = await _control_tenants_page(
+                    session_factory_provider, cursor=cursor
+                )
+                cursor = next_cursor
+                failed = 0
+                for tenant_id in tenants:
+                    try:
+                        if await recovery.needs_recovery(tenant_id):
+                            recovered = await recovery.recover_tenant(
+                                tenant_id, force=False, owner=f"{owner}:recovery:{tenant_id}"
+                            )
+                            failed += int(recovered.failure is not None)
+                        else:
+                            swept = await sweep.sweep_tenant(
+                                tenant_id, owner=f"{owner}:sweep:{tenant_id}"
+                            )
+                            failed += int(swept.failure is not None)
+                    except Exception as exc:  # noqa: BLE001 - tenant failure observable, loop survives
+                        failed += 1
+                        logger.warning(
+                            "model_control_tenant_tick_failed",
+                            extra={
+                                "tenant_id": tenant_id,
+                                "error_type": type(exc).__name__,
+                            },
                         )
-                        failed += int(recovered.failure is not None)
-                    else:
-                        swept = await sweep.sweep_tenant(
-                            tenant_id, owner=f"{owner}:sweep:{tenant_id}"
-                        )
-                        failed += int(swept.failure is not None)
-                except Exception as exc:  # noqa: BLE001 - tenant failure observable, loop survives
-                    failed += 1
-                    logger.warning(
-                        "model_control_tenant_tick_failed",
-                        extra={
-                            "tenant_id": tenant_id,
-                            "error_type": type(exc).__name__,
-                        },
-                    )
-            record_outcome(
-                RUNTIME_MAINTENANCE_METRIC,
-                "failed" if failed else "ok",
-                {"loop": "model_control"},
-            )
-        except Exception:
-            record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "model_control"})
-            logger.exception("model_control_loop_failed")
+                record_outcome(
+                    RUNTIME_MAINTENANCE_METRIC,
+                    "failed" if failed else "ok",
+                    {"loop": "model_control"},
+                )
+            except Exception:
+                record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "model_control"})
+                logger.exception("model_control_loop_failed")
+    finally:
+        await lease.release()
 
 
 model_control_loop = _model_control_loop
@@ -194,10 +202,10 @@ async def _reaper_loop(
     from .application.leader_election import leader_lease
 
     lease = leader_lease(leader, loop_name="runtime.reaper", owner=owner)
-    while True:
-        await asyncio.sleep(interval_sec)
-        async with lease as acquired:
-            if not acquired or not await lease.confirm():
+    try:
+        while True:
+            await lease.sleep(interval_sec)
+            if not await lease.ensure():
                 continue
             try:
                 await reap_abandoned_runs(get_session_factory())
@@ -206,6 +214,8 @@ async def _reaper_loop(
                 logger.exception("run_reaper_failed")
             else:
                 record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "reaper"})
+    finally:
+        await lease.release()
 
 
 async def _deadline_loop(
@@ -214,10 +224,10 @@ async def _deadline_loop(
     from .application.leader_election import leader_lease
 
     lease = leader_lease(leader, loop_name="runtime.deadline", owner=owner)
-    while True:
-        async with lease as acquired:
-            if not acquired or not await lease.confirm():
-                await asyncio.sleep(interval_sec)
+    try:
+        while True:
+            if not await lease.ensure():
+                await lease.sleep(interval_sec)
                 continue
             try:
                 await expire_runs(get_session_factory())
@@ -232,7 +242,9 @@ async def _deadline_loop(
                 logger.exception("run_queue_deadline_sweep_failed")
             else:
                 record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "deadline"})
-        await asyncio.sleep(interval_sec)
+            await lease.sleep(interval_sec)
+    finally:
+        await lease.release()
 
 
 async def _execution_slot_loop(
@@ -272,10 +284,10 @@ async def _retention_loop(
     from .application.leader_election import leader_lease
 
     lease = leader_lease(leader, loop_name="runtime.retention", owner=owner)
-    while True:
-        await asyncio.sleep(interval_sec)
-        async with lease as acquired:
-            if not acquired or not await lease.confirm():
+    try:
+        while True:
+            await lease.sleep(interval_sec)
+            if not await lease.ensure():
                 continue
             await _retention_tick(
                 settings_client,
@@ -283,6 +295,8 @@ async def _retention_loop(
                 artifact_root=artifact_root,
                 leader_check=lease.confirm,
             )
+    finally:
+        await lease.release()
 
 
 @db_stage_scope("bg:retention")
@@ -662,6 +676,7 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
                 get_session_factory,
                 owner=app.state.instance_id,
                 interval_sec=max(1.0, float(settings.run_reaper_interval_sec)),
+                leader=outbound.leader,
             ),
             MODEL_CONTROL_LOOP_NAME,
         ),

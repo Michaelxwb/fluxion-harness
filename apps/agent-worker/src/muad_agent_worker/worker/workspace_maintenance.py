@@ -184,9 +184,9 @@ class WorkspaceMaintenanceLoop:
         lease = leader_lease(
             self._leader, loop_name="worker.workspace.maintenance", owner=self._owner
         )
-        while True:
-            async with lease as acquired:
-                if acquired and await lease.confirm():
+        try:
+            while True:
+                if await lease.ensure():
                     try:
                         summary = await self.run_once()
                         if summary.scanned:
@@ -210,7 +210,9 @@ class WorkspaceMaintenanceLoop:
                         record_loop_tick("worker.workspace.maintenance", "ok")
                 else:
                     record_loop_tick("worker.workspace.maintenance", "ok")
-            await asyncio.sleep(self._interval_sec)
+                await lease.sleep(self._interval_sec)
+        finally:
+            await lease.release()
 
     async def _reference_time(
         self, session: AsyncSession, now: datetime | None

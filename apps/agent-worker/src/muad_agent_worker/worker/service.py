@@ -454,9 +454,9 @@ class WorkerLoop:
             loop_name="worker.maintenance",
             owner=self._instance_id,
         )
-        while True:
-            async with lease as acquired:
-                if acquired and await lease.confirm():
+        try:
+            while True:
+                if await lease.ensure():
                     try:
                         await self.reclaim_expired()
                     except Exception:
@@ -468,7 +468,9 @@ class WorkerLoop:
                         record_loop_tick("worker.maintenance", "ok")
                 else:
                     record_loop_tick("worker.maintenance", "ok")
-            await asyncio.sleep(self._settings.run_reaper_interval_sec)
+                await lease.sleep(self._settings.run_reaper_interval_sec)
+        finally:
+            await lease.release()
 
     async def run_async_sweep_forever(self) -> None:
         """异步结果的周期补扫：与领取/维护/调度各自独立的节拍（design §3.1.5 第 4 条）。

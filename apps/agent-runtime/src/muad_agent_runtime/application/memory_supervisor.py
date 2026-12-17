@@ -75,29 +75,30 @@ class MemorySupervisor:
             self._leader, loop_name="runtime.memory_maintenance", owner=self._instance
         )
         next_maintenance = 0.0
-        while True:
-            now = time.monotonic()
-            maintain = now >= next_maintenance
-            if maintain:
-                next_maintenance = now + self._poll
-            try:
-                # 工作领取保持多 Pod 竞争；过期/确认清理仅在本地维护节拍内 leader-only。
-                await self.run_once()
+        try:
+            while True:
+                now = time.monotonic()
+                maintain = now >= next_maintenance
                 if maintain:
-                    async with lease as acquired:
-                        if acquired and await lease.confirm():
-                            await expire_memories(self._worker.factory)
-                            await expire_confirmations(self._worker.factory)
-            except Exception as exc:
-                record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "memory"})
-                logger.warning("memory_background_pump_failed", extra={"error_type": type(exc).__name__})
-                observe("memory_consolidation_total", labels={"outcome": "ERROR"})
-            else:
-                record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "memory"})
-            if self._wakeup is None:
-                await asyncio.sleep(self._poll)
-            else:
-                await self._wakeup.wait(self._poll, topic="memory")
+                    next_maintenance = now + self._poll
+                try:
+                    # 工作领取保持多 Pod 竞争；过期/确认清理仅在本地维护节拍内 leader-only。
+                    await self.run_once()
+                    if maintain and await lease.ensure():
+                        await expire_memories(self._worker.factory)
+                        await expire_confirmations(self._worker.factory)
+                except Exception as exc:
+                    record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "memory"})
+                    logger.warning("memory_background_pump_failed", extra={"error_type": type(exc).__name__})
+                    observe("memory_consolidation_total", labels={"outcome": "ERROR"})
+                else:
+                    record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "memory"})
+                if self._wakeup is None:
+                    await lease.sleep(self._poll)
+                else:
+                    await self._wakeup.wait(self._poll, topic="memory")
+        finally:
+            await lease.release()
 
     async def close(self) -> None:
         async with self._lock:

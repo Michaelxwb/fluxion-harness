@@ -209,9 +209,9 @@ class SchedulerLoop:
         lease = leader_lease(
             self._leader, loop_name="worker.scheduler.deadline", owner=self._owner
         )
-        while True:
-            async with lease as acquired:
-                if acquired and await lease.confirm():
+        try:
+            while True:
+                if await lease.ensure():
                     try:
                         await self.sweep_deadlines_if_due()
                     except Exception:
@@ -221,7 +221,9 @@ class SchedulerLoop:
                         record_loop_tick("worker.scheduler.deadline", "ok")
                 else:
                     record_loop_tick("worker.scheduler.deadline", "ok")
-            await asyncio.sleep(self._settings.scheduler_poll_interval_sec)
+                await lease.sleep(self._settings.scheduler_poll_interval_sec)
+        finally:
+            await lease.release()
 
     async def _pg_clock(self) -> datetime:
         """PG 服务端时钟：Schedule 触发、misfire 宽限与 Task 期限冻结的裁决时钟（B-235）。"""

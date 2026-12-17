@@ -7,6 +7,7 @@ HPA 合并查询计数与每 Pod 指标发布。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import uuid
@@ -388,3 +389,115 @@ async def test_runtime_wakeup_hint_broadcasts_by_topic_and_outer_commit(
         configure_runtime_wakeup(None)
         await first.aclose()
         await second.aclose()
+
+
+async def test_periodic_leader_lease_holds_across_ticks_and_hands_over() -> None:
+    from muad_common.leader_election import LEADER_KEY_PREFIX, leader_lease
+
+    first = RedisLeaderElector(os.environ["REDIS_URL"])
+    second = RedisLeaderElector(os.environ["REDIS_URL"])
+    loop_name = f"test.periodic.{uuid.uuid4().hex[:8]}"
+    lease_a = leader_lease(first, loop_name=loop_name, owner="pod-a", ttl_ms=500)
+    lease_b = leader_lease(second, loop_name=loop_name, owner="pod-b", ttl_ms=500)
+    client = await _redis()
+    try:
+        assert await lease_a.ensure() is True
+        assert await lease_b.ensure() is False
+        assert await lease_a.sleep(0.05) is True
+        assert await lease_b.ensure() is False
+        await lease_a.release()
+        assert await lease_b.ensure() is True
+        await client.delete(f"{LEADER_KEY_PREFIX}{loop_name}:default")
+        assert await lease_b.ensure() is False
+        assert await lease_a.ensure() is True
+    finally:
+        await lease_a.release()
+        await lease_b.release()
+        await client.aclose()
+        await first.aclose()
+        await second.aclose()
+
+
+class _MemoryElector:
+    def __init__(self) -> None:
+        self.owner: str | None = None
+        self.acquired_owners: list[str] = []
+
+    async def acquire(self, *, loop_name: str, scope: str, owner: str, ttl_ms: int) -> bool:
+        del loop_name, scope, ttl_ms
+        if self.owner is None:
+            self.owner = owner
+            self.acquired_owners.append(owner)
+            return True
+        return self.owner == owner
+
+    async def renew(self, *, loop_name: str, scope: str, owner: str, ttl_ms: int) -> bool:
+        del loop_name, scope, ttl_ms
+        return self.owner == owner
+
+    async def release(self, *, loop_name: str, scope: str, owner: str) -> bool:
+        del loop_name, scope
+        if self.owner == owner:
+            self.owner = None
+            return True
+        return False
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_model_control_loop_outer_leader_skips_tenant_query_and_takes_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import muad_agent_runtime.main as main_module
+
+    elector = _MemoryElector()
+    page_owners: list[str | None] = []
+
+    async def fake_page(provider, *, cursor, limit=100):
+        del provider, cursor, limit
+        page_owners.append(elector.owner)
+        return [], ""
+
+    monkeypatch.setattr(main_module, "_control_tenants_page", fake_page)
+    task_a = asyncio.create_task(
+        main_module.model_control_loop(
+            get_session_factory,
+            owner="pod-a",
+            interval_sec=0.02,
+            leader=elector,
+        )
+    )
+    task_b: asyncio.Task[None] | None = None
+    try:
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while not page_owners:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        task_b = asyncio.create_task(
+            main_module.model_control_loop(
+                get_session_factory,
+                owner="pod-b",
+                interval_sec=0.02,
+                leader=elector,
+            )
+        )
+        await asyncio.sleep(0.15)
+        assert elector.acquired_owners == ["pod-a"]
+        assert page_owners and set(page_owners) == {"pod-a"}
+        task_a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_a
+        before = len(page_owners)
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while len(page_owners) == before:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        assert page_owners[-1] == "pod-b"
+        assert elector.acquired_owners == ["pod-a", "pod-b"]
+    finally:
+        for task in (task_a, task_b):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
