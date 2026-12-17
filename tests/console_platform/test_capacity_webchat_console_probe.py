@@ -945,3 +945,36 @@ async def test_b228_admin_only_and_csrf_gate_with_zero_side_effects(
     assert probe_server.requests == []
     assert await _lease_rows(probe_tenant.tenant_id) == []
     assert await _capacity_rows(probe_tenant.tenant_id) == []
+
+
+async def test_b228_probe_expired_grant_is_not_executed_and_released_without_http(
+    client: AsyncClient,
+    probe_tenant: TenantContext,
+    probe_server: ProbeModelServer,
+    capacity_client: ProbeCapacityClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    credential_id = await _create_credential(
+        client, probe_tenant, api_key=GOOD_KEY, base_url=f"{probe_server.url}/v1"
+    )
+    model_id = await _create_model(client, probe_tenant)
+    await _bind_member(client, probe_tenant, model_id, credential_id)
+    original_reserve = capacity_client.reserve
+
+    async def expired_reserve(**kwargs: Any):
+        grant = await original_reserve(**kwargs)
+        return grant.model_copy(
+            update={"lease_until": datetime.now(UTC) - timedelta(seconds=1)}
+        )
+
+    monkeypatch.setattr(capacity_client, "reserve", expired_reserve)
+    response = await _probe(client, probe_tenant, [_pair(model_id, credential_id)])
+    assert response.status_code == 200, response.text
+    item = response.json()["data"]["items"][0]
+    assert item["status"] == "NOT_EXECUTED"
+    assert item["error_code"] == "MODEL_CALL_LEASE_LOST"
+    assert probe_server.requests == [], "expired grant must not send probe HTTP"
+    leases = await _lease_rows(probe_tenant.tenant_id)
+    assert len(leases) == 1 and leases[0]["state"] == "SETTLED"
+    capacities = await _capacity_rows(probe_tenant.tenant_id)
+    assert all(row["inflight"] == 0 for row in capacities)

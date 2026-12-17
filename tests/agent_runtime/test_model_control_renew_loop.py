@@ -382,3 +382,150 @@ async def test_send_cancels_provider_when_renew_control_expires() -> None:
     assert row is not None and row.state == "UNKNOWN"
     fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
     assert int(fields["inflight"]) == 1
+
+
+async def test_renew_loop_timeout_marks_lease_lost_and_cancels_hung_renew() -> None:
+    tenant_id, seed = await _seed()
+    service = ModelCapacityService(get_session_factory, lease_duration_sec=1)
+    reservation = await service.reserve(
+        tenant_id=tenant_id,
+        lease_owner="rt-renew",
+        request=ModelCapacityReservationRequest(
+            call_attempt_id=uuid.uuid4(),
+            model_id=seed.model_id,
+            deployment_id=seed.deployment_id,
+            credential_id=seed.credential_id,
+            credential_revision=1,
+            key_resource_id=seed.key_resource_id,
+            quota_group_id=seed.quota_group_id,
+            owner=ProbeCallOwner(probe_id=uuid.uuid4()),
+            workload="INTERACTIVE",
+            deadline_at=future(60),
+            reserved_tokens=32,
+        ),
+    )
+    allocation = ModelAllocation(
+        reservation_id=reservation.reservation_id,
+        call_attempt_id=reservation.call_attempt_id,
+        lease_epoch=reservation.epoch,
+        lease_owner=reservation.lease_owner,
+        state=reservation.state,
+        issued_at=reservation.issued_at,
+        lease_until=datetime.now(UTC) + timedelta(milliseconds=200),
+        reserved_tokens=reservation.reserved_tokens,
+        reused=False,
+        member=SimpleNamespace(
+            deployment_id=seed.deployment_id,
+            credential_id=seed.credential_id,
+        ),  # type: ignore[arg-type]
+        policy_hash="0" * 64,
+        routing=reservation.routing,
+    )
+    provider = PooledModelProvider.__new__(PooledModelProvider)
+    provider._scope = SimpleNamespace(  # noqa: SLF001
+        tenant_id=tenant_id,
+        run_id=uuid.uuid4(),
+        deadline_at=future(60),
+        lease_owner="rt-renew",
+    )
+    provider._heartbeat_sec = 0.03  # noqa: SLF001
+    provider._provider_name = "test"  # noqa: SLF001
+    provider._model = "gpt-4o-mini"  # noqa: SLF001
+    renew_cancelled = asyncio.Event()
+
+    async def hung_renew(**kwargs):
+        del kwargs
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            renew_cancelled.set()
+            raise
+
+    provider._capacity = SimpleNamespace(renew=hung_renew)  # noqa: SLF001
+    stop, lost = asyncio.Event(), asyncio.Event()
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(
+        provider._renew_loop(allocation, stop=stop, lost=lost),  # noqa: SLF001
+        timeout=1.5,
+    )
+    elapsed = asyncio.get_running_loop().time() - started
+    assert lost.is_set()
+    assert renew_cancelled.is_set(), "timeout must cancel the hung renew call"
+    assert elapsed < 1.0
+
+
+async def test_send_expired_lease_does_not_call_provider_and_releases_unsent() -> None:
+    tenant_id, seed = await _seed()
+    service = ModelCapacityService(get_session_factory, lease_duration_sec=1)
+    reservation = await service.reserve(
+        tenant_id=tenant_id,
+        lease_owner="rt-renew",
+        request=ModelCapacityReservationRequest(
+            call_attempt_id=uuid.uuid4(),
+            model_id=seed.model_id,
+            deployment_id=seed.deployment_id,
+            credential_id=seed.credential_id,
+            credential_revision=1,
+            key_resource_id=seed.key_resource_id,
+            quota_group_id=seed.quota_group_id,
+            owner=ProbeCallOwner(probe_id=uuid.uuid4()),
+            workload="INTERACTIVE",
+            deadline_at=future(60),
+            reserved_tokens=32,
+        ),
+    )
+    allocation = ModelAllocation(
+        reservation_id=reservation.reservation_id,
+        call_attempt_id=reservation.call_attempt_id,
+        lease_epoch=reservation.epoch,
+        lease_owner=reservation.lease_owner,
+        state=reservation.state,
+        issued_at=reservation.issued_at,
+        lease_until=datetime.now(UTC) - timedelta(milliseconds=1),
+        reserved_tokens=reservation.reserved_tokens,
+        reused=False,
+        member=SimpleNamespace(
+            deployment_id=seed.deployment_id,
+            credential_id=seed.credential_id,
+        ),  # type: ignore[arg-type]
+        policy_hash="0" * 64,
+        routing=reservation.routing,
+    )
+
+    class _NeverProvider:
+        called = False
+
+        async def complete(self, request):
+            del request
+            self.called = True
+            raise AssertionError("expired lease must not reach provider")
+
+        async def aclose(self) -> None:
+            return None
+
+    inner = _NeverProvider()
+    provider = _provider(
+        tenant_id=tenant_id,
+        seed=seed,
+        service=service,
+        credentials=SimpleNamespace(),  # type: ignore[arg-type]
+        inner=inner,  # type: ignore[arg-type]
+    )
+    with pytest.raises(ModelUnavailableError):
+        await provider._send(  # noqa: SLF001
+            SimpleNamespace(allocation=allocation, credential=SimpleNamespace()),
+            _model_request(),
+            None,
+            SimpleNamespace(closed=False, value=False),
+        )
+    assert inner.called is False
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(
+                ModelCallEvidence.id == reservation.call_attempt_id
+            )
+        )
+    assert row is not None
+    assert row.state == "SETTLED" and row.outcome == "NOT_SENT"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 0

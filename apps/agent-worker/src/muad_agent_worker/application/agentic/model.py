@@ -310,14 +310,23 @@ class CapacityBoundProvider:
         if self._inner is None:
             self._inner = self._pool.provider_for(self._resolved, self._target)
         grant = await self._pool.reserve(request, self._resolved)
+        if grant.lease_until <= datetime.now(UTC):
+            await self._pool.settle(grant, outcome="NOT_SENT", usage=None, proof=None)
+            raise ModelUnavailableError("model capacity lease expired before call")
         inner = self._inner
         call = asyncio.create_task(inner.complete(request))
         try:
             response, grant = await self._await_with_lease(call, grant)
         except RunnerCancelled:
+            await _cancel(call)
+            await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
+            raise
+        except asyncio.CancelledError:
+            await _cancel(call)
             await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
             raise
         except Exception:
+            await _cancel(call)
             await self._pool.settle(grant, outcome="UNKNOWN", usage=None, proof=None)
             raise
         await self._settle_response(grant, response)
@@ -338,14 +347,19 @@ class CapacityBoundProvider:
             done, _ = await asyncio.wait({call}, timeout=min(interval, remaining))
             if call in done:
                 return await call, current
-            if datetime.now(UTC) >= known_until:
+            now = datetime.now(UTC)
+            if now >= known_until:
                 await _cancel(call)
                 raise RunnerCancelled("model capacity lease expired during the call")
             try:
-                renewed = await self._pool.renew(current)
+                async with asyncio.timeout((known_until - now).total_seconds()):
+                    renewed = await self._pool.renew(current)
                 current = renewed
                 if renewed.lease_until > known_until:
                     known_until = renewed.lease_until
+            except TimeoutError as exc:
+                await _cancel(call)
+                raise RunnerCancelled("model capacity lease expired during renew") from exc
             except CapacityLeaseLost as exc:
                 await _cancel(call)
                 raise RunnerCancelled("model capacity lease lost during the call") from exc

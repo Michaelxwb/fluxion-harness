@@ -718,3 +718,72 @@ async def test_replay_rejects_reserved_tokens_change() -> None:
         tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id)
     )
     assert int(fields["inflight"]) == 1 and int(fields["tokens"]) == 100
+
+
+class _DelayedCommitTransaction:
+    def __init__(self, inner, state):
+        self._inner = inner
+        self._state = state
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is None and self._state["arm"]:
+            self._state["arm"] = False
+            await asyncio.sleep(self._state["delay"])
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+
+class _DelayedCommitSession:
+    def __init__(self, inner, state):
+        self._inner = inner
+        self._state = state
+
+    def begin(self):
+        return _DelayedCommitTransaction(self._inner.begin(), self._state)
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _delayed_commit_provider(real_provider, state):
+    def provider():
+        maker = real_provider()
+
+        def factory():
+            return _DelayedCommitSession(maker(), state)
+
+        return factory
+
+    return provider
+
+
+async def test_reserve_commit_delay_past_lease_releases_expired_grant() -> None:
+    tenant_id, seed = await _seed(key_max=1)
+    state = {"arm": True, "delay": 1.1}
+    service = ModelCapacityService(
+        _delayed_commit_provider(get_session_factory, state), lease_duration_sec=1
+    )
+    with pytest.raises(AppError) as expired:
+        await service.reserve(tenant_id=tenant_id, lease_owner="rt-1", request=_request(seed))
+    assert expired.value.code == ErrorCode.MODEL_CALL_LEASE_LOST
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ModelCallEvidence).where(ModelCallEvidence.tenant_id == tenant_id)
+        )
+    assert row is not None
+    assert row.state == "SETTLED" and row.outcome == "NOT_SENT"
+    lease = await default_model_control_store().get_lease_fields(tenant_id, row.id)
+    assert lease is not None and lease["state"] == "SETTLED"
+    assert lease.get("outcome") == "NOT_SENT"
+    fields = await _redis_fields(tenant_id, cap_key_resource_key(tenant_id, seed.key_resource_id))
+    assert int(fields["inflight"]) == 0

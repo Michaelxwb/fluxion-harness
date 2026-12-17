@@ -27,6 +27,7 @@ from muad_agent_core.model import (
     ModelRequest,
     ModelResponse,
     ModelRole,
+    ModelUnavailableError,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import ModelCallEvidence
@@ -255,3 +256,107 @@ async def test_worker_complete_settles_unknown_when_renewal_expires() -> None:
         await provider.complete(request)
     assert inner.cancelled is True
     assert real_pool.settle_calls and real_pool.settle_calls[0]["outcome"] == "UNKNOWN"
+
+
+class _HungRenewPool(_ExpiringPool):
+    renew_interval_sec = 0.02
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.renew_cancelled = asyncio.Event()
+
+    async def renew(self, grant: TaskCapacityGrant) -> TaskCapacityGrant:
+        del grant
+        self.renew_calls += 1
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            self.renew_cancelled.set()
+            raise
+        raise AssertionError("hung renew must be cancelled by lease deadline")
+
+
+async def test_worker_await_with_lease_bounds_hung_renew() -> None:
+    pool = _HungRenewPool()
+    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
+    call = asyncio.create_task(asyncio.sleep(5))
+    grant = TaskCapacityGrant(
+        reservation_id=uuid.uuid4(),
+        epoch=1,
+        lease_until=datetime.now(UTC) + timedelta(milliseconds=180),
+    )
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(RunnerCancelled):
+        await provider._await_with_lease(call, grant)  # noqa: SLF001
+    elapsed = asyncio.get_running_loop().time() - started
+    assert call.cancelled()
+    assert pool.renew_cancelled.is_set(), "hung renew must be cancelled at lease expiry"
+    assert elapsed < 1.0
+    assert pool.renew_calls >= 1
+
+
+async def test_worker_complete_outer_cancel_cancels_upstream_and_settles_unknown() -> None:
+    inner = _SlowProvider(5.0)
+
+    class _CompletingPool(_ExpiringPool):
+        renew_interval_sec = 0.02
+
+        async def reserve(self, request, resolved):
+            return TaskCapacityGrant(
+                reservation_id=uuid.uuid4(),
+                epoch=1,
+                lease_until=datetime.now(UTC) + timedelta(seconds=5),
+            )
+
+        def provider_for(self, resolved, target):
+            return inner
+
+    pool = _CompletingPool()
+    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
+    provider._resolved = object()  # type: ignore[assignment]  # noqa: SLF001
+    provider._inner = inner  # type: ignore[assignment]  # noqa: SLF001
+    request = ModelRequest(
+        model_id="gpt-4o-mini",
+        messages=(ModelMessage(role=ModelRole.USER, content="hello"),),
+        max_tokens=32,
+    )
+    task = asyncio.create_task(provider.complete(request))
+    for _ in range(200):
+        if inner.calls:
+            break
+        await asyncio.sleep(0.01)
+    assert inner.calls == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert inner.cancelled is True, "outer cancellation must cancel and await the upstream task"
+    assert pool.settle_calls and pool.settle_calls[0]["outcome"] == "UNKNOWN"
+
+
+async def test_worker_complete_expired_grant_settles_not_sent_without_provider_call() -> None:
+    inner = _SlowProvider(5.0)
+
+    class _ExpiredPool(_ExpiringPool):
+        async def reserve(self, request, resolved):
+            return TaskCapacityGrant(
+                reservation_id=uuid.uuid4(),
+                epoch=1,
+                lease_until=datetime.now(UTC) - timedelta(milliseconds=1),
+            )
+
+        def provider_for(self, resolved, target):
+            return inner
+
+    pool = _ExpiredPool()
+    provider = CapacityBoundProvider(pool=pool, target=None)  # type: ignore[arg-type]
+    provider._resolved = object()  # type: ignore[assignment]  # noqa: SLF001
+    provider._inner = inner  # type: ignore[assignment]  # noqa: SLF001
+    request = ModelRequest(
+        model_id="gpt-4o-mini",
+        messages=(ModelMessage(role=ModelRole.USER, content="hello"),),
+        max_tokens=32,
+    )
+    with pytest.raises(ModelUnavailableError):
+        await provider.complete(request)
+    assert inner.calls == 0
+    assert pool.settle_calls and pool.settle_calls[0]["outcome"] == "NOT_SENT"

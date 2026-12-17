@@ -441,6 +441,7 @@ class ModelProbeService:
         if isinstance(plan, _RefusedTarget):
             _record_probe_outcome("FAILED", plan.error_code)
             return self._result(plan.model_id, plan.credential_id, "FAILED", plan.error_code, started)
+        deadline_at = datetime.now(UTC) + timedelta(seconds=self._budget.timeout_sec)
         try:
             grant = await self._capacity.reserve(
                 tenant_id=tenant_id,
@@ -450,7 +451,7 @@ class ModelProbeService:
                     model_id=plan.model_id,
                     credential_id=plan.credential_id,
                     attempt_id=uuid.uuid4(),
-                    deadline_at=datetime.now(UTC) + timedelta(seconds=self._budget.timeout_sec),
+                    deadline_at=deadline_at,
                     reserved_tokens=PROBE_RESERVED_TOKENS,
                 ),
             )
@@ -460,6 +461,27 @@ class ModelProbeService:
             return self._result(
                 plan.model_id, plan.credential_id, "NOT_EXECUTED", str(exc.code), started
             )
+        now = datetime.now(UTC)
+        if grant.lease_until <= now:
+            await self._settle(
+                tenant_id,
+                trace_id,
+                grant,
+                EndpointProbe(
+                    status="FAILED",
+                    error_code=str(ErrorCode.MODEL_CALL_LEASE_LOST),
+                    outcome="NOT_SENT",
+                    completion_reference=None,
+                    reason="CAPACITY_REFUSED",
+                ),
+            )
+            _record_probe_outcome("NOT_EXECUTED", "CAPACITY_REFUSED")
+            code = (
+                str(ErrorCode.MODEL_WAIT_TIMEOUT)
+                if deadline_at <= now
+                else str(ErrorCode.MODEL_CALL_LEASE_LOST)
+            )
+            return self._result(plan.model_id, plan.credential_id, "NOT_EXECUTED", code, started)
         probe = await probe_model_endpoint(
             self._http_client, model_id=plan.provider_model, credential=plan.credential, pool="model"
         )

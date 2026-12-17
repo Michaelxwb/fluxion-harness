@@ -1821,6 +1821,14 @@ class PooledModelProvider:
         emitted: _Emitted,
     ) -> ModelResponse:
         """发上游（带续租心跳）并按证据结算；上游 provider 每次尝试独立创建并关闭。"""
+        allocation = attempt.allocation
+        if allocation.lease_until <= datetime.now(UTC):
+            await self._release_unsent(
+                allocation,
+                reason="LEASE_EXPIRED",
+                error_code=str(ErrorCode.MODEL_CALL_LEASE_LOST),
+            )
+            raise ModelUnavailableError("model call lease expired before send")
         inner = self._provider_factory(attempt.credential)
         provider = self._audited_for(inner)
         lost, stop = asyncio.Event(), asyncio.Event()
@@ -1916,18 +1924,23 @@ class PooledModelProvider:
                 return
             except TimeoutError:
                 pass
-            if datetime.now(UTC) >= known_until:
+            now = datetime.now(UTC)
+            if now >= known_until:
                 self._lease_lost(lost, allocation, code=str(ErrorCode.MODEL_CALL_LEASE_LOST))
                 return
             try:
-                renewal = await self._capacity.renew(
-                    tenant_id=self._scope.tenant_id,
-                    call_attempt_id=allocation.call_attempt_id,
-                    epoch=allocation.lease_epoch,
-                    lease_owner=allocation.lease_owner,
-                    deadline_at=self._scope.deadline_at,
-                    routing=allocation.routing,
-                )
+                async with asyncio.timeout((known_until - now).total_seconds()):
+                    renewal = await self._capacity.renew(
+                        tenant_id=self._scope.tenant_id,
+                        call_attempt_id=allocation.call_attempt_id,
+                        epoch=allocation.lease_epoch,
+                        lease_owner=allocation.lease_owner,
+                        deadline_at=self._scope.deadline_at,
+                        routing=allocation.routing,
+                    )
+            except TimeoutError:
+                self._lease_lost(lost, allocation, code=str(ErrorCode.MODEL_CALL_LEASE_LOST))
+                return
             except AppError as exc:
                 if exc.code == ErrorCode.MODEL_CALL_LEASE_LOST:
                     self._lease_lost(lost, allocation, code=exc.code)

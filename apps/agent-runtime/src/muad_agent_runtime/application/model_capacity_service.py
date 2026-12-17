@@ -637,6 +637,16 @@ class ModelControlService:
                         else:
                             raise
                     committed = True
+            now_ms = _ms(datetime.now(UTC))
+            if grant.deadline_ms <= now_ms or grant.lease_until_ms <= now_ms:
+                if not grant.reused:
+                    await self._release_expired_reserve(tenant_id, grant)
+                code = (
+                    ErrorCode.MODEL_WAIT_TIMEOUT
+                    if grant.deadline_ms <= now_ms
+                    else ErrorCode.MODEL_CALL_LEASE_LOST
+                )
+                raise AppError(code)
             reservation = CapacityReservation(
                 reservation_id=grant.routing.reservation_id,
                 call_attempt_id=grant.routing.call_attempt_id,
@@ -757,6 +767,22 @@ class ModelControlService:
             )
             return "unverifiable", None
         return "committed", None
+
+    async def _release_expired_reserve(self, tenant_id: str, grant: Any) -> None:
+        """预占在 PG 提交后才过期且从未返回调用方：按可信未派发收口。"""
+        try:
+            await self.release_unsent(
+                tenant_id=tenant_id,
+                call_attempt_id=grant.routing.call_attempt_id,
+                epoch=grant.epoch,
+                lease_owner=grant.lease_owner,
+                routing=grant.routing,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 保持过期失败可见，绝不返回已过期 ACTIVE
+            logger.warning(
+                "model_reserve_expired_release_failed",
+                extra={"code": getattr(exc, "code", type(exc).__name__)},
+            )
 
     async def _release_grant_quietly(self, tenant_id: str, grant: Any) -> None:
         try:
