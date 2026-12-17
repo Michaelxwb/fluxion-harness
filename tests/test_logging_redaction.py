@@ -231,3 +231,13 @@ def test_redact_text_cookie_processing_is_linear() -> None:
     elapsed = time.monotonic() - started
     assert "x" in redacted or redacted.startswith("Cookie:")
     assert elapsed < 0.5, f"long cookie redaction took {elapsed:.3f}s"
+
+
+def test_json_text_uses_structured_key_policy_even_when_truncated() -> None:
+    for key in ("authToken", "DBPassword", "credentials", "x-api-key"):
+        prefix = 'stderr: {"input_tokens":12,"nested":{"' + key + '":"CANARY'
+        for suffix in ('"}}', "", chr(92)):
+            result = redact_text(prefix + suffix)
+            assert "CANARY" not in result
+            assert '"input_tokens":12' in result
+    assert "CANARY" not in redact_text('{"credentials":{"key":"CANARY"}}')

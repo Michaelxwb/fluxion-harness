@@ -17,6 +17,8 @@ from typing import Any
 
 from muad_logging.redaction import REDACTED, is_sensitive_key, redact_text
 
+from .execution_export_view import REPORT_DATA_POLICY
+
 ZIP_FILES = (
     "report.json",
     "report.md",
@@ -69,9 +71,7 @@ def mask_credentials(value: Any) -> Any:
         result: dict[str, Any] = {}
         for key, item in value.items():
             text_key = str(key)
-            if text_key == "data_policy" and isinstance(item, Mapping):
-                result[text_key] = dict(item)
-            elif _looks_credential_key(text_key):
+            if _looks_credential_key(text_key):
                 result[text_key] = _masked_value(item)
             else:
                 result[text_key] = mask_credentials(item)
@@ -97,8 +97,15 @@ def _json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
+def _masked_report(report: Mapping[str, Any]) -> dict[str, Any]:
+    masked: dict[str, Any] = mask_credentials(report)
+    if "data_policy" in report:
+        masked["data_policy"] = dict(REPORT_DATA_POLICY)
+    return masked
+
+
 def render_json(report: Mapping[str, Any]) -> bytes:
-    return _encode_json(mask_credentials(report))
+    return _encode_json(_masked_report(report))
 
 
 def _encode_json(report: Mapping[str, Any]) -> bytes:
@@ -128,7 +135,7 @@ def _failure_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
-    return _render_markdown(mask_credentials(report))
+    return _render_markdown(_masked_report(report))
 
 
 def _render_markdown(report: Mapping[str, Any]) -> str:
@@ -318,7 +325,7 @@ def _render_events_csv(report: Mapping[str, Any]) -> str:
 
 
 def render_failures_csv(report: Mapping[str, Any]) -> str:
-    return _render_failures_csv(mask_credentials(report))
+    return _render_failures_csv(_masked_report(report))
 
 
 def _render_failures_csv(report: Mapping[str, Any]) -> str:
@@ -349,7 +356,7 @@ def _render_failures_csv(report: Mapping[str, Any]) -> str:
 
 
 def render_calls_csv(report: Mapping[str, Any]) -> str:
-    return _render_calls_csv(mask_credentials(report))
+    return _render_calls_csv(_masked_report(report))
 
 
 def _render_calls_csv(report: Mapping[str, Any]) -> str:
@@ -458,7 +465,7 @@ def _render_readme(report: Mapping[str, Any]) -> str:
 
 
 def render_zip(report: Mapping[str, Any]) -> bytes:
-    report = mask_credentials(report)
+    report = _masked_report(report)
     payloads = {
         "report.json": _encode_json(report),
         "report.md": _render_markdown(report).encode("utf-8"),

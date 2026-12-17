@@ -112,6 +112,16 @@ class ExecutionLifecycle:
     def yield_in_progress(self) -> bool:
         return self._yield_pending > 0
 
+    async def stop_heartbeat(self, heartbeat: asyncio.Task[None]) -> None:
+        # 心跳主动停止执行后，续租任务已经由它负责回收，不能再打断清理。
+        if self.stop_reason is None:
+            heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            if not heartbeat.cancelled():
+                raise
+
     def request_stop(self, reason: ExecutionStopReason) -> None:
         if self.stop_reason is None:
             self.stop_reason = reason
@@ -136,12 +146,6 @@ def reset_execution_lifecycle(token: Token[ExecutionLifecycle | None]) -> None:
 
 def current_execution_lifecycle() -> ExecutionLifecycle | None:
     return _CURRENT_EXECUTION_LIFECYCLE.get()
-
-
-def mark_active_execution_yield() -> None:
-    lifecycle = _CURRENT_EXECUTION_LIFECYCLE.get()
-    if lifecycle is not None:
-        lifecycle.mark_active_yield()
 
 
 class ActiveYieldScope:

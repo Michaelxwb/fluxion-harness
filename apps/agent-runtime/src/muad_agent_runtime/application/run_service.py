@@ -7,7 +7,6 @@ import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -3870,17 +3869,18 @@ class RunService:
             await asyncio.sleep(self._settings.run_heartbeat_sec)
             if active.stop_reason is not None or active.terminal_committed:
                 return
-            outcome, pending = await self._renew_lease_round(run, lifecycle=active)
+            deadline = asyncio.get_running_loop().time() + _HEARTBEAT_RECOVERY_BUDGET_SEC
+            outcome, pending = await self._renew_lease_round(run, deadline=deadline)
             if outcome == "renewed":
                 continue
-            protected = outcome == "protected"
-            if not protected and active.yield_in_progress:
-                await active.wait_for_yield_resolution()
-                protected = (
-                    active.stop_reason is not None
-                    or active.terminal_committed
-                    or active.protected_from_heartbeat_loss
-                )
+            # 只有明确未续租才可能是主动交还。耗尽预算时不能等同一个故障库提交。
+            if outcome == "lost" and active.yield_in_progress:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await active.wait_for_yield_resolution()
+                except TimeoutError:
+                    outcome = "exhausted"
+            protected = active.protected_from_heartbeat_loss
             if not protected:
                 active.request_stop(
                     ExecutionStopReason.LEASE_LOST
@@ -3912,12 +3912,6 @@ class RunService:
                 extra={"elapsed_ms": elapsed_ms},
             )
 
-    @staticmethod
-    def _renew_stop_outcome(
-        lifecycle: ExecutionLifecycle, default: str = "exhausted"
-    ) -> str:
-        return "protected" if lifecycle.protected_from_heartbeat_loss else default
-
     async def _wait_renew_attempt(
         self, task: asyncio.Task[bool], timeout: float
     ) -> bool:
@@ -3935,7 +3929,6 @@ class RunService:
         *,
         attempt: int,
         deadline: float,
-        lifecycle: ExecutionLifecycle,
     ) -> tuple[str, asyncio.Task[bool] | None] | None:
         record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
         logger.warning(
@@ -3949,26 +3942,25 @@ class RunService:
         if (
             not is_transient_db_error(exc)
             or attempt >= _HEARTBEAT_RECOVERY_MAX_ATTEMPTS
-            or deadline - time.monotonic() <= 0
+            or deadline - asyncio.get_running_loop().time() <= 0
         ):
-            return self._renew_stop_outcome(lifecycle), None
+            return "exhausted", None
         return None
 
     async def _renew_lease_round(
-        self, run: RunRecord, *, lifecycle: ExecutionLifecycle
+        self, run: RunRecord, *, deadline: float
     ) -> tuple[str, asyncio.Task[bool] | None]:
         """一次心跳周期内的有界快速恢复；返回结论与需回收的遗留 DB 任务。
 
         截止时间到达时立即返回（不等待被取消 DB 操作的清理），由调用方先停止业务执行，
         再回收 DB 任务清理；业务停止硬预算与资源清理实际耗时分开计量。
         """
-        deadline = time.monotonic() + _HEARTBEAT_RECOVERY_BUDGET_SEC
         attempt = 0
         while True:
             attempt += 1
-            remaining = deadline - time.monotonic()
+            remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                return self._renew_stop_outcome(lifecycle), None
+                return "exhausted", None
             task: asyncio.Task[bool] = asyncio.create_task(self._renew_lease(run))
             renew_started = time.monotonic()
             try:
@@ -3978,16 +3970,17 @@ class RunService:
                     RUN_LEASE_RENEW_SECONDS, time.monotonic() - renew_started
                 )
             if not done:
-                return self._renew_stop_outcome(lifecycle), task
+                record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
+                return "exhausted", task
             try:
                 renewed = task.result()
             except Exception as exc:  # noqa: BLE001 —— 心跳异常不得直接带走整条流
                 outcome = self._renew_error_outcome(
-                    run, exc, attempt=attempt, deadline=deadline, lifecycle=lifecycle
+                    run, exc, attempt=attempt, deadline=deadline
                 )
                 if outcome is not None:
                     return outcome
-                remaining = deadline - time.monotonic()
+                remaining = deadline - asyncio.get_running_loop().time()
                 delay = min(_HEARTBEAT_RECOVERY_RETRY_SEC, max(0.0, remaining))
                 if delay > 0:
                     await asyncio.sleep(delay * random.uniform(0.5, 1.0))
@@ -3995,7 +3988,7 @@ class RunService:
             if renewed:
                 return "renewed", None
             record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
-            return self._renew_stop_outcome(lifecycle, "lost"), None
+            return "lost", None
 
     async def _renew_lease(self, run: RunRecord) -> bool:
         return await renew_execution(
@@ -4231,11 +4224,11 @@ class RunService:
                 if terminal is not None:
                     yield terminal
         finally:
-            if owns_heartbeat:
-                heartbeat.cancel()
-                with suppress(asyncio.CancelledError):
-                    await heartbeat
-            reset_execution_lifecycle(token)
+            try:
+                if owns_heartbeat:
+                    await active.stop_heartbeat(heartbeat)
+            finally:
+                reset_execution_lifecycle(token)
 
     async def _start_segment_event(
         self, run: RunRecord, submission_id: uuid.UUID, resumed: bool

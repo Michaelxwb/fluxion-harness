@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -129,10 +128,10 @@ async def _execute_service(
             service, run, submission_id, exc, lifecycle
         )
     finally:
-        heartbeat.cancel()
-        with suppress(asyncio.CancelledError):
-            await heartbeat
-        reset_execution_lifecycle(token)
+        try:
+            await lifecycle.stop_heartbeat(heartbeat)
+        finally:
+            reset_execution_lifecycle(token)
 
 
 async def _submission_id(session: AsyncSession, run: RunRecord) -> UUID:

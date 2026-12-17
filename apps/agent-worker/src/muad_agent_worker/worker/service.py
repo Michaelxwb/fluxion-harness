@@ -35,8 +35,6 @@ from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.sql.elements import ColumnElement, TextClause
-from sqlalchemy.sql.selectable import CTE
 
 from ..application.agentic.artifacts import preview_head_tail
 from ..application.agentic.async_results import (
@@ -311,6 +309,30 @@ class LeaseRenewal:
     owned: bool
     cancel_requested: bool
     expired: bool
+
+
+# 高频续租复用参数化语句。只在取得行锁后读取 PG 时钟，返回失约与超期的区别。
+_RENEW_LEASE = text("""
+    WITH locked AS MATERIALIZED (
+        SELECT id, lease_until, deadline_at, cancel_requested
+        FROM task.task_execution
+        WHERE id = :task_id AND status = 'RUNNING' AND NOT is_deleted
+          AND lease_owner = :owner AND lease_epoch = :epoch
+        FOR UPDATE
+    ), renewed AS (
+        UPDATE task.task_execution AS task
+        SET heartbeat_at = clock_timestamp(),
+            lease_until = clock_timestamp() + make_interval(secs => :lease_sec),
+            update_time = clock_timestamp()
+        FROM locked
+        WHERE task.id = locked.id AND locked.lease_until > clock_timestamp()
+          AND locked.deadline_at > clock_timestamp()
+        RETURNING task.id
+    )
+    SELECT EXISTS (SELECT 1 FROM renewed) AS owned, cancel_requested,
+           deadline_at <= clock_timestamp() AS expired
+    FROM locked
+""")
 
 
 class WorkerLoop:
@@ -750,8 +772,7 @@ class WorkerLoop:
                     require_not_cancelled=True,
                 )
                 if rowcount != 1:
-                    # 执行期间已被请求取消：按取消收尾，不能留成无 lease 的 RUNNING。
-                    await self._mark_cancelled(session, task, moment)
+                    await self._resolve_cas_miss(session, task)
                     return False
                 await self._persist_wait_checkpoint(session, task, outcome)
                 await append_events(
@@ -864,7 +885,7 @@ class WorkerLoop:
                     require_not_cancelled=True,
                 )
                 if rowcount != 1:
-                    await self._mark_cancelled(session, task, moment)
+                    await self._resolve_cas_miss(session, task)
                     return
                 interaction = TaskHumanInteraction(
                     tenant_id=task.tenant_id,
@@ -1178,7 +1199,19 @@ class WorkerLoop:
             exit_code=evidence_error.exit_code if evidence_error else None,
         ):
             return
-        await self._mark_cancelled(session, task, moment)
+        await self._resolve_cas_miss(session, task)
+
+    async def _resolve_cas_miss(self, session: AsyncSession, task: TaskExecution) -> None:
+        """仅在写入被拒时取锁后时间。失约不写，明确取消优先于超期。"""
+        moment = await database_now(session)
+        if await self._terminal(
+            session, task,
+            TerminalChange(status=TerminalStatus.CANCELLED, cancel_requested=True),
+            moment, require_cancel_requested=True,
+        ):
+            return
+        if moment >= task.deadline_at:
+            await self._deadline_terminal(session, task, moment)
 
     async def _mark_deadline_exceeded(self, task: TaskExecution, *, now: datetime | None) -> None:
         async with self._session_factory() as session, session.begin():
@@ -1337,6 +1370,7 @@ class WorkerLoop:
             select(
                 TaskExecution.id,
                 TaskExecution.lease_until,
+                TaskExecution.deadline_at,
                 TaskExecution.cancel_requested,
             )
             .where(
@@ -1350,11 +1384,12 @@ class WorkerLoop:
             .cte("locked")
             .prefix_with("MATERIALIZED")
         )
-        conditions: list[Any] = [
+        conditions: list[sa.ColumnElement[bool]] = [
             TaskExecution.id == locked.c.id,
             # 租约失效即失约：即使还没被 reclaim，持有者也不能再写状态，
             # 否则一个卡住后恢复的 Worker 会用过期结果覆盖别人的执行。
             locked.c.lease_until > now_expr,
+            locked.c.deadline_at > now_expr,
         ]
         if require_not_cancelled:
             conditions.append(locked.c.cancel_requested.is_(False))
@@ -1437,81 +1472,19 @@ class WorkerLoop:
 
     async def _renew_lease(self, task_id: uuid.UUID, *, lease_epoch: int) -> LeaseRenewal:
         """续租并回读取消标记与绝对期限：单条 SQL 锁后按实际时间给出 `LeaseRenewal`。"""
-        async with self._session_factory() as session:
-            async with session.begin():
-                observed = await self._renew_lease_observed(session, task_id, lease_epoch)
+        async with self._session_factory.begin() as session:
+            observed = (await session.execute(_RENEW_LEASE, {
+                "task_id": task_id,
+                "owner": self._instance_id,
+                "epoch": lease_epoch,
+                "lease_sec": float(self._settings.task_lease_sec),
+            })).one_or_none()
         if observed is None:
             return LeaseRenewal(owned=False, cancel_requested=False, expired=False)
-        return observed
-
-    def _renew_lease_ctes(
-        self,
-        task_id: uuid.UUID,
-        lease_epoch: int,
-        now_expr: ColumnElement[datetime],
-        lease_delta: TextClause,
-    ) -> tuple[CTE, CTE]:
-        locked = (
-            select(
-                TaskExecution.id,
-                TaskExecution.lease_until,
-                TaskExecution.deadline_at,
-                TaskExecution.cancel_requested,
-            )
-            .where(
-                TaskExecution.id == task_id,
-                TaskExecution.status == str(TaskStatus.RUNNING),
-                TaskExecution.lease_owner == self._instance_id,
-                TaskExecution.lease_epoch == lease_epoch,
-                TaskExecution.is_deleted.is_(False),
-            )
-            .with_for_update()
-            .cte("locked")
-            .prefix_with("MATERIALIZED")
-        )
-        updated = (
-            update(TaskExecution)
-            .where(
-                TaskExecution.id == locked.c.id,
-                locked.c.lease_until > now_expr,
-                (locked.c.deadline_at.is_(None) | (locked.c.deadline_at > now_expr)),
-            )
-            .values(
-                heartbeat_at=now_expr,
-                lease_until=now_expr + lease_delta,
-                update_time=now_expr,
-            )
-            .returning(TaskExecution.id)
-            .cte("updated")
-        )
-        return locked, updated
-
-    async def _renew_lease_observed(
-        self, session: AsyncSession, task_id: uuid.UUID, lease_epoch: int
-    ) -> LeaseRenewal | None:
-        now_expr = func.clock_timestamp()
-        lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
-            lease_sec=float(self._settings.task_lease_sec)
-        )
-        locked, updated = self._renew_lease_ctes(
-            task_id, lease_epoch, now_expr, lease_delta
-        )
-        observed = (
-            await session.execute(
-                select(
-                    locked.c.cancel_requested,
-                    locked.c.deadline_at,
-                    updated.c.id.is_not(None).label("owned"),
-                    now_expr.label("moment"),
-                ).select_from(locked.outerjoin(updated, updated.c.id == locked.c.id))
-            )
-        ).one_or_none()
-        if observed is None:
-            return None
         return LeaseRenewal(
-            owned=bool(observed[2]),
-            cancel_requested=bool(observed[0]),
-            expired=observed[1] is not None and observed[1] <= observed[3],
+            owned=observed.owned,
+            cancel_requested=observed.cancel_requested,
+            expired=observed.expired,
         )
 
     async def _stop_heartbeat(self, heartbeat: asyncio.Task[None]) -> None:

@@ -74,7 +74,7 @@ design_template: full
 | RULE-04 | 失败证据脱敏、有界、可导出；不得写入凭据或原始平台敏感报文；证据构造失败降级不失败终态 |
 | RULE-05 | 线上镜像包含 `7db95b2b` 与 TASK-001/002/003/006/007；维护窗口 0067→0070 + delivery_cutover + 滚动重启后节点 zombie 为 0 |
 | RULE-06 | Skill 非零退出必须输出单行 JSON 失败信封；平台不得放宽 `SKILL_OUTPUT_CONTRACT_VIOLATION` |
-| RULE-07 | 每个 execution epoch 最多一个终态意图（正常挂起/主动交还/失权允许零个）；失权/心跳恢复耗尽立即停止业务且不得重新结算；正常完成或正常挂起（WAITING）先提交并清除 lease 后并发心跳返回未续租必须按主动交还/已完成处理（提交事务窗口通过生命周期 pending 暂缓失权裁决，提交成功确认、回滚恢复失权判断；不取消、不重分类、不额外结算，不新增 PG 查询）；`renew_execution`/Worker 续租与 Worker 终态/CAS 锁后 PG 时间过期不得写入 |
+| RULE-07 | 每个 execution epoch 最多一个终态意图（正常挂起/主动交还/失权允许零个）；失权/心跳恢复耗尽立即停止业务且不得重新结算；正常完成或正常挂起（WAITING）先提交并清除 lease 后并发心跳返回未续租必须按主动交还/已完成处理（仅在本轮心跳剩余预算内暂缓明确未续租的裁决，提交成功确认、回滚恢复失权判断；不取消、不重分类、不额外结算，不新增 PG 查询）；`renew_execution`/Worker 续租与 Worker 终态/CAS 锁后 PG 时间过期不得写入 |
 
 #### 2.5.2 功能验收场景
 
@@ -287,7 +287,7 @@ graph TB
    - 心跳 `_renew_lease_loop` 必须在领取后立即启动并覆盖完整准备（含 `continuation_execution` snapshot/凭据/输入准备）与执行/终态阶段；仅瞬时连接/恢复错误允许短暂快速恢复（有界次数/间隔/总时间，不产生重试风暴）；恢复以独立等待任务计量，预算截止时立即标记停止并取消业务执行，不等待 DB 操作取消清理；清理耗时单独记录后再回收心跳任务；持续不可用快速停止；
    - 执行监督复用现有协程/取消/`ExecutionSupervisor`：正常完成/业务失败进入最多一个终态意图；正常挂起（`WAITING_TOOL`/`WAITING_INPUT`）主动交还执行权、结束心跳与本地执行段，不写终态、不释放 PG 准入；确定失权与心跳恢复预算耗尽必须停止新增外部操作、取消并回收当前执行、**不得调用 `_finalize_failed` 或进入终态结算**；用户取消/关闭沿用既有语义；确认本地执行结束后才释放本地槽；不新增独立后台任务；
    - 每个 execution epoch 最多一个终态结算意图（正常挂起/主动交还/失权允许零个），首次尝试与唯一快速重试共享总预算（覆盖首次尝试 + 唯一重试 + 连接池等待 + DB 执行 + 锁等待 + 必要取消清理）；`continuation_execution` 的通用异常捕获不得把已尝试终态提交的异常重新分类成另一种终态或再次触发结算；
-   - **BTR-19 心跳未续租竞态**：终态提交或正常挂起（WAITING）先提交并清除 lease 后，并发心跳可能观察到未续租（False/无匹配行）；主动挂起与事务结果通过同一生命周期协调：三个挂起入口共享 `active_yield_scope`，在提交期间保持 pending 暂缓失权裁决，提交成功后确认主动交还，回滚/异常撤销并恢复正常失权判断。此情况下必须按主动交还/已完成处理：不得取消正在完成的协程、不得把已完成重新分类为失败、不得再次结算；不新增 PG 查询或状态机区分“主动交还”与“失权”（由完成/挂起协程上下文已知其主动清除 lease）；仅在仍执行中收到未续租才按失权/心跳耗尽处理；
+   - **BTR-19 心跳未续租竞态**。三个挂起入口共享 `active_yield_scope`。续租明确返回 False 且挂起事务正在提交时，只用本轮心跳的剩余预算等待。提交成功视为主动交还，回滚或异常恢复失权判断。对于已提交的终态和已确认的挂起，不取消、不重分类、不重复结算。续租超时或等待确认耗尽预算时，立即停止尚未交还的业务，心跳负责取消和回收续租任务。普通执行与续跑共用 `stop_heartbeat`，退出时等待已开始的回收，避免再次取消。无需额外 PG 查询。
    - **本地槽 vs PG 准入**：本地槽/连接/上下文快速释放；PG 用户/租户准入额度只在终态事务或 Reaper 恰一次释放；不承诺同步释放 PG 准入额度，不新增补偿队列/异步结算/Redis 准入计数；
    - 终态 helper 内层单次尝试由 TASK-007 的 fencing SQL 实现，外层由 TASK-006 最多一次快速重试包裹；`renew_execution`/Worker `_renew_lease`、Worker 终态写入与 `_cas`（重试入队/等待）统一使用 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只基于锁定字段以 PG 实际时间（`clock_timestamp()`）判定，避免执行计划影响锁后时间正确性且不增加数据库往返；瞬时 DB 错误仅按明确连接失效证据（连接失效标志、连接/恢复类异常、SQLSTATE 08/57P01-03 等）分类，恢复重试带轻量抖动。
 3. **Worker Task 事件与 Console 导出**：FAILED/DEADLINE 等事件 payload 增加既有字段 `error_code`/失败证据字段；证据构造失败只降级并告警/指标；Console `execution_diagnosis`/`execution_export_view`/`execution_export_render` 读取 TaskEvent 证据并展示，正常路径零新增 SQL/事务；崩溃回收 `TASK_RESULT_UNVERIFIED` 测试严格按非 BATCH/未取消/未过 deadline/attempt<max_attempts/冻结 NON_RETRYABLE/lease 过期/结果不确定构造，不改 reclaim 安全策略。

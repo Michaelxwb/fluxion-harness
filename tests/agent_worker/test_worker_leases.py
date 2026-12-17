@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 import sqlalchemy as sa
 from muad_agent_worker.application import terminal_tasks
 from muad_agent_worker.infrastructure.models.task import TaskExecution
@@ -850,12 +851,14 @@ async def test_worker_evidence_redacts_secrets_through_pg_and_console_export(
     worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
     secrets = (
         "DUMMY_JSON",
+        "DUMMY_AUTH",
         "SAFE_FIRST",
         "COOKIE_SECOND",
         "TRUNCATED_CANARY",
         "PEM_PRIVATE_BODY",
     )
     stderr = (
+        '{"authToken":"DUMMY_AUTH"}\n'
         'KeyError: "access_token":"DUMMY_JSON"\n'
         "request Cookie: first=SAFE_FIRST; second=COOKIE_SECOND\n"
         '{"api_key":"TRUNCATED_CANARY\n'
@@ -975,8 +978,9 @@ async def test_worker_terminal_lock_wait_does_not_commit_after_lease_or_deadline
         assert terminal == []
 
 
-async def test_worker_cas_lock_wait_does_not_update_after_lease_expiry(
-    tenant: TenantContext,
+@pytest.mark.parametrize("expired", ["lease", "deadline"])
+async def test_worker_cas_lock_wait_does_not_update_after_expiry(
+    tenant: TenantContext, expired: str,
 ) -> None:
     pg = await _now_pg(tenant)
     task = await persist_task(
@@ -985,8 +989,8 @@ async def test_worker_cas_lock_wait_does_not_update_after_lease_expiry(
         attempt=1,
         lease_owner="worker-a",
         lease_epoch=1,
-        lease_until=pg + timedelta(seconds=1),
-        deadline_at=pg + timedelta(seconds=30),
+        lease_until=pg + timedelta(seconds=1 if expired == "lease" else 30),
+        deadline_at=pg + timedelta(seconds=1 if expired == "deadline" else 30),
     )
     worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
     async with tenant.session_factory() as holder:
@@ -1024,3 +1028,21 @@ async def test_worker_cas_lock_wait_does_not_update_after_lease_expiry(
 
     stored = await fetch_task(tenant, task.id)
     assert stored.status == "RUNNING" and stored.lease_owner == "worker-a"
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_expired_wait_is_not_requeued_or_misclassified(
+    tenant: TenantContext, cancelled: bool,
+) -> None:
+    pg = await _now_pg(tenant)
+    task = await persist_task(
+        tenant, status="RUNNING", attempt=1, lease_owner="worker-a", lease_epoch=1,
+        lease_until=pg + timedelta(minutes=1), deadline_at=pg - timedelta(seconds=1),
+        cancel_requested=cancelled,
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    await worker._wait(task, TaskOutcome(kind=OutcomeKind.WAITING), now=None)
+    stored = await fetch_task(tenant, task.id)
+    assert stored.status == ("CANCELLED" if cancelled else "FAILED")
+    if not cancelled:
+        assert stored.error_code == "TASK_DEADLINE_EXCEEDED"

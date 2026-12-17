@@ -1173,12 +1173,6 @@ class _HeartbeatSubject:
     _renew_error_outcome = RunService._renew_error_outcome
     _cancel_renew_task = RunService._cancel_renew_task
 
-    @staticmethod
-    def _renew_stop_outcome(
-        lifecycle: ExecutionLifecycle, default: str = "exhausted"
-    ) -> str:
-        return RunService._renew_stop_outcome(lifecycle, default)
-
     def __init__(self, renew: Any) -> None:
         self._settings = SimpleNamespace(run_heartbeat_sec=0.01, run_lease_sec=60)
         self.renew = renew
@@ -1593,3 +1587,45 @@ async def test_finalize_wrapper_claims_single_terminal_intent(
             assert len(attempts) == 2, "已尝试过终态结算后不得再次结算"
         finally:
             reset_execution_lifecycle(token)
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_pending_yield_cannot_extend_heartbeat_or_interrupt_cleanup(
+    monkeypatch: pytest.MonkeyPatch, blocked: bool,
+) -> None:
+    from muad_agent_runtime.application import run_service as module
+
+    monkeypatch.setattr(module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.05)
+    lifecycle = ExecutionLifecycle()
+    lifecycle.begin_active_yield()
+    cleanup_started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def renew(_run: Any) -> bool:
+        if not blocked:
+            return False
+        try:
+            await asyncio.sleep(30)
+        finally:
+            cleanup_started.set()
+            await asyncio.sleep(0.05)
+            cleaned.set()
+        return True
+
+    async def execute() -> None:
+        heartbeat = asyncio.create_task(_HeartbeatSubject(renew)._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()), lifecycle=lifecycle,
+            execution_task=asyncio.current_task(),
+        ))
+        try:
+            await asyncio.sleep(30)
+        finally:
+            lifecycle.abort_active_yield()
+            if blocked:
+                await cleanup_started.wait()
+            await lifecycle.stop_heartbeat(heartbeat)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(execute(), timeout=1)
+    assert lifecycle.stop_reason == ExecutionStopReason.HEARTBEAT_EXHAUSTED
+    assert cleaned.is_set() == blocked

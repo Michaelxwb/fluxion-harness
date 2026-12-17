@@ -27,19 +27,16 @@ _DIAGNOSTIC_TOKEN_KEYS = frozenset(
     {"input_tokens", "output_tokens", "max_tokens", "token_coverage"}
 )
 _VALUE_PATTERN = (
-    r'"(?:\\.|[^"\\])*(?:"|$)|'
-    r"'(?:\\.|[^'\\])*(?:'|$)|"
+    r'"(?:\\.|[^"\\])*(?:"|\\?\Z)|'
+    r"'(?:\\.|[^'\\])*(?:'|\\?\Z)|"
     r"""[^\s,;&'"]+"""
 )
 _KEY_VALUE_PATTERN = re.compile(
     rf"(?P<key>{_SENSITIVE_KEY})(?P<sep>\s*[:=]\s*)(?P<value>{_VALUE_PATTERN})",
     re.IGNORECASE,
 )
-_JSON_CREDENTIAL_PATTERN = re.compile(
-    rf"(?P<keyquote>[\"'])(?P<key>{_SENSITIVE_KEY})(?P=keyquote)"
-    rf"(?P<sep>\s*:\s*)(?P<value>{_VALUE_PATTERN})",
-    re.IGNORECASE,
-)
+_JSON_KEY = re.compile(r"""(?P<quote>["'])(?P<key>[\w.:-]+)(?P=quote)\s*:\s*""")
+_JSON_VALUE = re.compile(_VALUE_PATTERN)
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _AUTH_HEADER_PATTERN = re.compile(
     r"(?P<key>\b(?:proxy-)?authorization)(?P<sep>\s*:\s*)"
@@ -87,15 +84,31 @@ def _mask_cookie_header(match: re.Match[str]) -> str:
     return prefix + ";".join(parts)
 
 
+def _mask_json_fields(text: str) -> str:
+    """stderr 可能含前缀、多个 JSON 或半个值，逐键处理，不要求整段可解析。"""
+    pieces: list[str] = []
+    cursor = 0
+    for key in _JSON_KEY.finditer(text):
+        if key.start() < cursor or not is_sensitive_key(key["key"]):
+            continue
+        start = key.end()
+        pieces.append(text[cursor:start])
+        # 复合凭据或损坏的值无法可靠确定边界，保守遮住余下内容。
+        value = _JSON_VALUE.match(text, start)
+        if value is None or text[start] in "{[":
+            pieces.append(REDACTED)
+            return "".join(pieces)
+        pieces.append(_mask_value_literal(value[0]))
+        cursor = value.end()
+    if not pieces:
+        return text
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
 def redact_text(value: str) -> str:
     value = _PEM_PRIVATE_KEY_PATTERN.sub("***", value)
-    value = _JSON_CREDENTIAL_PATTERN.sub(
-        lambda match: (
-            f"{match.group('keyquote')}{match.group('key')}{match.group('keyquote')}"
-            f"{match.group('sep')}{_mask_value_literal(match.group('value'))}"
-        ),
-        value,
-    )
+    value = _mask_json_fields(value)
     value = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, value)
     value = _SET_COOKIE_PATTERN.sub(
         lambda match: f"{match.group('prefix')}{match.group('name')}=***", value

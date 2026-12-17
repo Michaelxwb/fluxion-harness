@@ -127,6 +127,8 @@
 
 ### Checklist
 
+- [x] BTR-C17 统一字典和日志文本的敏感键判定，覆盖截断值和嵌套 data_policy 导出。
+
 - [x] `_handle_outcome`/`_handle_failure` 将 `TaskOutcome.evidence_preview`、`output_truncated`、`failure_layer`、`exit_code`（以及 skill 执行错误码）与既有 TaskEvent 终态写入同事务持久化，遵循既有 DTO 与脱敏边界；证据构造失败只降级并显式告警/指标。
 - [x] 崩溃回收 `_reclaim_task` 写终态事件时补齐 `error_code` / 必要摘要，列出 `TASK_RESULT_UNVERIFIED` 可追溯字段；E-02 用例严格按上述前置条件构造，不改动 reclaim 安全策略与优先级。
 - [x] Console `execution_diagnosis`、`execution_export_view`（`failure_evidence`）与 `execution_export_render` 读取 Worker TaskEvent/失败证据并在诊断/导出展示，保持正常路径零新增 SQL/事务。
@@ -149,11 +151,14 @@
 - [2026-12-18] Review 修复 BTR-C02：共享 `muad_logging.redaction` 覆盖带引号 JSON 凭据、多段 Cookie、Set-Cookie、PEM 私钥并先脱敏再裁剪；Console `mask_credentials` 复用共享脱敏与键名判定；补真实 Worker→PostgreSQL→Console JSON/Markdown/CSV 导出脱敏集成测试及共享/Console 单测。
 
 - [2026-12-18] 第二轮 Review 修复 BTR-C12/C15：共享脱敏恢复结构化敏感字段完整识别（诊断 token 字段明确豁免）、支持普通日志前缀的多段 Cookie/Set-Cookie、截断 JSON 保守脱敏；Cookie 处理改为分号分段线性算法避免 O(N²)；Console `data_policy` 元数据保留、凭据字段继续复用共享判定；补前缀 Cookie、截断 JSON、线性耗时与真实 Worker→PG→Console 导出 canary 反查测试。
+- [2026-12-17T18:11:58.556Z] reopen: 第三轮复核 BTR-C17 至 C21
 
 ### Verification
 
 - 尚未执行
 - 2026-12-17T15:55:14.816Z PASS commands=1/1 executed=1 deduped=0 elapsed=35289ms tests=4967a8babdae head=440a93d5c0e7 dirty=1
+  - worker-failure-evidence PASS exit=0
+- 2026-12-17T18:16:35.877Z PASS commands=1/1 executed=1 deduped=0 elapsed=48481ms tests=4967a8babdae head=039c4c474086 dirty=1
   - worker-failure-evidence PASS exit=0
 ## TASK-003: 已修复项的代码复查（4096 上限、workspace 平台会话、blocked 结果展示与租约链路）
 
@@ -208,6 +213,8 @@
 
 ### Checklist
 
+- [x] BTR-C18/C21 对等待和重试入队校验锁后 PG 租约、期限和取消意图，复用参数化续租语句。
+
 - [x] 复查 4096 默认值/ConfigMap 改动及其与 TASK-001 的关系，记录结论并修正注释/测试/规范不一致。
 - [x] 复查 `7db95b2b` Worker workspace platforms/session-manager 注入与 `supports_platforms` 边界，覆盖缺失 `INTERNAL_SERVICE_TOKEN`、显式/省略 platforms、平台授权失败分支。
 - [x] 复查 Console `result_status=blocked/needs_attention` 在诊断/导出/任务中心的可见性与测试覆盖，确认 `fcfa`/`e843` 类任务不再被导出成“成功无失败”。
@@ -231,11 +238,14 @@
 - [2026-12-18] Review 修复 BTR-C01（Worker）：`_renew_lease` 改为 `MATERIALIZED` 锁定 CTE 返回 lease/deadline 字段，外层只对锁定字段做 PG 实际时间判断；单条 SQL/单往返；补默认与禁用 nestloop/mergejoin 执行计划下的租约/期限锁等待回归。
 
 - [2026-12-18] 第二轮 Review 修复 BTR-C11：Worker 终态写入（COMPLETED/FAILED/CANCELLED）与 `_cas`（重试入队/等待）统一使用 `MATERIALIZED` 锁定 CTE，外层只按锁定行字段与 PG `clock_timestamp()` 判断 lease/deadline；无额外数据库往返；补真实 PG 行锁等待跨租约/期限及 `_cas` 锁等待过期回归测试。
+- [2026-12-17T18:11:58.676Z] reopen: 第三轮复核 BTR-C17 至 C21
 
 ### Verification
 
 - 尚未执行
 - 2026-12-17T15:58:40.969Z PASS commands=1/1 executed=1 deduped=0 elapsed=15038ms tests=f51e6ab93876 head=414e49750ff1 dirty=1
+  - existing-fixes-review PASS exit=0
+- 2026-12-17T18:16:58.824Z PASS commands=1/1 executed=1 deduped=0 elapsed=22825ms tests=f51e6ab93876 head=039c4c474086 dirty=1
   - existing-fixes-review PASS exit=0
 ## TASK-004: Skill 失败信封与 `wecom-poc-push` 配置问题收口
 
@@ -500,6 +510,8 @@
 
 ### Checklist
 
+- [x] BTR-C19/C20 主动交还只在当前心跳剩余预算内等待，业务退出等待心跳回收已取消的续租任务。
+
 - [x] 将 DB 故障恢复重构为“有限快速恢复”：终态写入（成功/失败）剩余预算允许时最多一次快速重试，严格限制次数与总时间（含首次尝试+唯一重试+连接池等待+DB 执行+锁等待+必要取消清理），预算独立于心跳续租/租约窗口；资源饱和/预算不足放弃重试，持续失败立即退出并释放本地槽，交回 Reaper；验收记录实际耗时上限。
 - [x] 准确区分本地执行槽与 PG 准入额度：本地槽/连接/上下文快速释放；PG 用户/租户准入额度只经终态事务/Reaper 恰一次释放；覆盖不同用户、同一用户达上限、租户达上限三个验证场景并记录边界。
 - [x] 仅对瞬时可识别 DB 连接/恢复错误快速恢复；不重试业务异常、`IntegrityError`、失权、取消、非瞬时错误；不重放模型/Skill/Workspace/外部 API 或普通事件写入。
@@ -525,11 +537,14 @@
 - [2026-12-18] Review 修复 BTR-C03/C04/C05/C07：终态事务提交与提交后通知/唤醒拆分（提交后 bounded，失败告警+指标，不改已提交终态/不重试）；终态恢复预算为取消清理预留时间并覆盖慢取消/慢回滚；瞬时错误按连接失效证据分类（connection_invalidated/明确异常/SQLSTATE 证据），恢复重试加轻量抖动；主动挂起保护改为事务提交成功后设置，回滚撤销；补对应回归。
 
 - [2026-12-18] 第二轮 Review 修复 BTR-C13/C14：主动挂起改为共享 `active_yield_scope`，在事务内标记 pending，提交成功后确认、回滚/异常撤销；心跳在 pending 期间等待裁决，提交/回滚后继续；心跳恢复以独立任务 + `asyncio.wait` 在预算截止时立即停止业务并取消执行，再等待 DB 取消清理（清理耗时单独记录），终态恢复预留预算调整并明确业务停止硬预算与清理实际边界；补提交/回滚窗口与慢清理硬停止回归。
+- [2026-12-17T18:11:58.794Z] reopen: 第三轮复核 BTR-C17 至 C21
 
 ### Verification
 
 - 尚未执行
 - 2026-12-17T16:10:37.157Z PASS commands=1/1 executed=1 deduped=0 elapsed=45183ms tests=ac86137ee217 head=a6ddadfb04f4 dirty=1
+  - run-db-outage-recovery PASS exit=0
+- 2026-12-17T18:15:47.260Z PASS commands=1/1 executed=1 deduped=0 elapsed=54715ms tests=ac86137ee217 head=039c4c474086 dirty=1
   - run-db-outage-recovery PASS exit=0
 ## TASK-007: 终态收尾 SQL fencing、时钟一致性与终态事务精简
 
