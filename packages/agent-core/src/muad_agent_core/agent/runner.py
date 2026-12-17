@@ -419,10 +419,11 @@ def _restore_reviews(payloads: tuple[dict[str, Any], ...]) -> list[_ReviewPendin
         if not isinstance(call_id, str) or not call_id:
             continue
         frozen = payload.get("frozen_args")
+        raw_text = payload.get("final_command_text")
         restored.append(
             _ReviewPending(
                 command_id=call_id,
-                final_command_text="",
+                final_command_text=raw_text if isinstance(raw_text, str) else "",
                 reason=str(payload.get("reason", "")),
                 prepared_args_hash=str(payload.get("prepared_args_hash", "")),
                 frozen_args=dict(frozen) if isinstance(frozen, dict) else None,
@@ -486,6 +487,8 @@ class _ReviewPending:
             "prepared_args_hash": self.prepared_args_hash,
             "frozen_args": self.frozen_args or {},
             "final_command_hash": self.final_command_hash,
+            # 挂起卡片/题干需要展示送审命令；检查点落库后恢复时不能再丢。
+            "final_command_text": self.final_command_text,
             "reason": self.reason,
             "review_outcome": self.review_outcome,
             "dispatched": self.dispatched,
