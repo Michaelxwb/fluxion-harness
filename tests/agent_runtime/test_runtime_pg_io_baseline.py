@@ -86,7 +86,11 @@ def test_verifier_capacity_compare_enforces_profiles_exit_and_background_metrics
         "raw_artifacts": {
             "400": {"path": "missing-400.json", "sha256": "0" * 64, "bytes": 1},
             "600": [
-                {"path": f"missing-600-{index}.json", "sha256": "0" * 64, "bytes": 1}
+                {
+                    "path": f"missing-600-{index}.json",
+                    "sha256": f"{index + 1:064x}",
+                    "bytes": 1,
+                }
                 for index in range(3)
             ],
             "800": {"path": "missing-800.json", "sha256": "0" * 64, "bytes": 1},
@@ -148,6 +152,43 @@ def test_verifier_capacity_compare_enforces_profiles_exit_and_background_metrics
         policy=policy,
     )
     assert any("profile set must be exactly 400/600/800" in item for item in roles)
+
+
+def test_verifier_capacity_compare_rejects_duplicate_600_repeat_artifacts(
+    verifier_mod: Any, tmp_path: Path
+) -> None:
+    duplicate_sha = "a" * 64
+    document = {
+        "scenario": "capacity_400_600_800",
+        "scenario_mode": "normal",
+        "source": {"digest": "candidate", "revision": "a"},
+        "environment": {},
+        "summary": {
+            "status": "passed",
+            "profiles": {"400": {}, "600": {}, "800": {}},
+        },
+        "raw_artifacts": {
+            "400": {"path": "missing-400.json", "sha256": "b" * 64, "bytes": 1},
+            "600": [
+                {
+                    "path": f"missing-600-{index}.json",
+                    "sha256": duplicate_sha,
+                    "bytes": 1,
+                }
+                for index in range(3)
+            ],
+            "800": {"path": "missing-800.json", "sha256": "c" * 64, "bytes": 1},
+        },
+    }
+    errors = verifier_mod._capacity_raw_profiles_errors(
+        document,
+        prefix="scenario[capacity_400_600_800]",
+        manifest_dir=tmp_path,
+        current_source={"digest": "candidate", "revision": "a"},
+        manifest_environment={},
+        baseline=False,
+    )
+    assert any("duplicate capacity repeat artifacts" in item for item in errors)
 
 
 def test_verifier_capacity_compare_rejects_per_success_background_growth(

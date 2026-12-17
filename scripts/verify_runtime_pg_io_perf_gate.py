@@ -592,6 +592,12 @@ def _capacity_raw_profiles_errors(
                 errors.append(f"{prefix} raw[600] requires at least three repeat artifacts")
                 continue
             entries = entry_value
+            digests = [
+                entry.get("sha256") for entry in entries if isinstance(entry, Mapping)
+            ]
+            if len(digests) != len(entries) or len(set(digests)) != len(entries):
+                errors.append(f"{prefix} duplicate capacity repeat artifacts")
+                continue
         else:
             if not isinstance(entry_value, Mapping):
                 errors.append(f"{prefix} raw[{label}] artifact entry missing")
