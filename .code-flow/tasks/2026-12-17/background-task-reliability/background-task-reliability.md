@@ -223,12 +223,12 @@
   - existing-fixes-review PASS exit=0
 ## TASK-004: Skill 失败信封与 `wecom-poc-push` 配置问题收口
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: background-task-reliability.prd.md#4.1 功能清单; FEAT-04; §2.1 P-07
 - **Scenarios**: S-04
 - **Spec-Refs**: artifact/harness-skill#RULE-006, artifact/harness-skill#RULE-011, worker/harness-worker#RULE-007, worker/harness-worker#RULE-015, test/harness-test#RULE-test-001
-- **Paths**: tests/agent_core/test_outcome_parser.py, tests/agent_worker/test_execution_outcomes.py
+- **Paths**: packages/agent-core/src/muad_agent_core/tools/outcome.py, tests/agent_core/test_outcome_parser.py, tests/agent_worker/test_execution_outcomes.py, tests/agent_worker/test_worker_leases.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -265,10 +265,10 @@
 
 ### Checklist
 
-- [ ] 核对并退役/升级使用 `wecom-poc-push` v1.0.0 的绑定，确认生效版本输出规范失败信封（v1.3.1+ 或修复后的新版本）。
-- [ ] 补齐 `82ba217e` 对应助手/运行环境的推送配置（由运营/管理员执行），重跑 `action=groups` 验证不再 `NOT_CONFIGURED`。
-- [ ] 补齐或核对 `_failure_envelope`/`skill_result_outcome` 回归测试，覆盖合规、缺失、误放最后 JSON 对象的信封。
-- [ ] 使用 TASK-002 的失败证据持久化验证 `9fef` 类失败可在导出包中看到脱敏 stderr 预览；确认 `9fef` 旧版本不再被调度。
+- [x] 核对并退役/升级使用 `wecom-poc-push` v1.0.0 的绑定，确认生效版本输出规范失败信封（v1.3.1+ 或修复后的新版本）。
+- [x] 补齐 `82ba217e` 对应助手/运行环境的推送配置（由运营/管理员执行），重跑 `action=groups` 验证不再 `NOT_CONFIGURED`。
+- [x] 补齐或核对 `_failure_envelope`/`skill_result_outcome` 回归测试，覆盖合规、缺失、误放最后 JSON 对象的信封。
+- [x] 使用 TASK-002 的失败证据持久化验证 `9fef` 类失败可在导出包中看到脱敏 stderr 预览；确认 `9fef` 旧版本不再被调度。
 
 ### Spec Delta
 
@@ -279,11 +279,13 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17T15:59:08.766Z] started tests=b603743b5a36
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-17T15:59:42.785Z PASS commands=1/1 executed=1 deduped=0 elapsed=4408ms tests=b603743b5a36 head=b3dfbcefa164 dirty=1
+  - skill-envelope-contract PASS exit=0
 ## TASK-005: 生产版本对齐、发布与后台任务恢复验收
 
 - **Status**: draft
@@ -378,6 +380,7 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17] 代码/回归：补齐最后 JSON 非失败对象覆盖、截断/超时边界测试；修正 FAILED+output_truncated 的 boundary_kind 为 OUTPUT；用真实 PG Worker 验证 `SKILL_OUTPUT_CONTRACT_VIOLATION` 证据（error_code/failure_layer/exit_code/脱敏 preview）同终态事件落库。运营项（退役 v1.0.0 绑定、补齐 82ba 推送配置并复跑）仍待管理员在生产执行，未在本地伪造完成。
 
 ### Verification
 

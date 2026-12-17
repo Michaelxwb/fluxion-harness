@@ -532,7 +532,11 @@ def skill_result_outcome(
         )
     if status in ("FAILED", "TIMED_OUT"):
         code, message, envelope_retryable = _failure_envelope(stderr)
-        boundary = ExecutionBoundary.TIME if status == "TIMED_OUT" else ExecutionBoundary.NONE
+        boundary = (
+            ExecutionBoundary.TIME
+            if status == "TIMED_OUT"
+            else ExecutionBoundary.OUTPUT if output_truncated else ExecutionBoundary.NONE
+        )
         review = (
             _review_progress(result)
             if execution_status is SkillCallStatus.FAILED and result_error_code is None

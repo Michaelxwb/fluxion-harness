@@ -719,3 +719,39 @@ async def test_worker_renew_lock_wait_does_not_revive_expired_lease(
     assert renewal.owned is False
     stored = await fetch_task(tenant, task.id)
     assert stored.lease_until == lease_until, "过期后不得续租或改写租约字段"
+
+
+async def test_contract_violation_evidence_export_chain(tenant: TenantContext) -> None:
+    from muad_agent_worker.worker.execution_outcomes import interpret_execution
+
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = interpret_execution(
+        {
+            "status": "FAILED",
+            "stderr": "Traceback (most recent call last):\nKeyError: 'push_config'\n",
+            "stdout": "",
+            "result": None,
+            "exit_code": 2,
+        },
+        now=_now(),
+    )
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    payload = failed.payload_json
+    assert payload["error_code"] == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert payload["failure_layer"] == "CONTENT"
+    assert payload["exit_code"] == 2
+    assert "KeyError" in payload["evidence_preview"]
