@@ -3039,7 +3039,11 @@ def _adjudication_policy(
     # 单一装配：按 kind 恰好选择一种后端，互斥、不回落。
     kind = settings.backend
     if kind is AdjudicationBackendKind.SO:
-        return _wrap(build_so_backend(settings.so_path))
+        return _wrap(
+            build_so_backend(
+                settings.so_path, timeout_seconds=settings.so_timeout_seconds
+            )
+        )
     if kind is AdjudicationBackendKind.BUILTIN:
         return _wrap(BuiltinVerifyAdjudicationBackend())
 

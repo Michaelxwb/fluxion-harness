@@ -83,6 +83,8 @@ class AdjudicationSettings:
     backend: AdjudicationBackendKind = AdjudicationBackendKind.MCP
     #: `backend=so` 时的 .so 绝对路径（空则视为未配置 → 该命令按 unavailable 收敛）。
     so_path: str = ""
+    #: `backend=so` 时外层调用超时（秒）；需大于 .so 内部 LLM 超时 `CMDINSPECT_LLM_TIMEOUT`。
+    so_timeout_seconds: float = 20.0
     #: 域档位（显式值优先、未配继承全局 mode；HIGH_RISK_ONLY 仅 skill 域合法）。
     mode_skill: DomainMode | None = None
     mode_chat: DomainMode | None = None
@@ -119,6 +121,7 @@ class AdjudicationSettings:
             "on_unavailable": self.on_unavailable.value,
             "adjudication_backend": self.backend.value,
             "adjudication_so_path": self.so_path,
+            "adjudication_so_timeout_seconds": self.so_timeout_seconds,
         }
 
     def validate(self) -> None:
@@ -147,6 +150,9 @@ class AdjudicationSettings:
             on_unavailable=on_unavail,
             backend=backend,
             so_path=so_path if isinstance(so_path, str) else "",
+            so_timeout_seconds=_coerce_positive_float(
+                raw.get("adjudication_so_timeout_seconds"), 20.0
+            ),
             mode_skill=_coerce_domain_mode(raw.get("mode_skill")),
             mode_chat=_coerce_domain_mode(raw.get("mode_chat")),
             mode_task=_coerce_domain_mode(raw.get("mode_task")),
@@ -183,11 +189,22 @@ class AdjudicationSettings:
             on_unavailable=on_unavail,
             backend=backend,
             so_path=source.get("MUAD_ADJUDICATION_SO_PATH", "") or "",
+            so_timeout_seconds=_coerce_positive_float(
+                source.get("MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS"), 20.0
+            ),
             mode_skill=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL")),
             mode_chat=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_CHAT")),
             mode_task=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_TASK")),
             mode_egress=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_EGRESS")),
         )
+
+
+def _coerce_positive_float(value: object, default: float) -> float:
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
 
 
 def _truthy(value: object) -> bool:

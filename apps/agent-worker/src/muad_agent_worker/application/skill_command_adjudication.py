@@ -189,7 +189,9 @@ def build_skill_adjudicator(
     - `mcp`：由调用方按冻结 catalog 装好后传入（需凭据 + McpToolBox 适配），缺则不可用。
     """
     if settings.backend is AdjudicationBackendKind.SO:
-        return build_so_backend(settings.so_path)
+        return build_so_backend(
+            settings.so_path, timeout_seconds=settings.so_timeout_seconds
+        )
     if settings.backend is AdjudicationBackendKind.BUILTIN:
         return BuiltinVerifyAdjudicationBackend()
     if settings.backend is AdjudicationBackendKind.MCP:

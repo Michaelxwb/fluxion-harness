@@ -519,7 +519,9 @@ def _build_task_adjudication(
     backend_unavailable = False
     if settings.backend is AdjudicationBackendKind.SO:
         # build_so_backend 是惰性构造：路径空/库缺失都不抛，真正可用性在调用点判定。
-        backend = build_so_backend(settings.so_path)
+        backend = build_so_backend(
+            settings.so_path, timeout_seconds=settings.so_timeout_seconds
+        )
     elif settings.backend is AdjudicationBackendKind.BUILTIN:
         backend = BuiltinVerifyAdjudicationBackend()
     elif settings.backend is AdjudicationBackendKind.MCP:

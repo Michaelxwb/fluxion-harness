@@ -42,10 +42,11 @@ _MAX_RESULT_BYTES = 64 * 1024
 class SoAdjudicationBackend:
     """通过 ctypes 调用原生 `.so` 的审核后端。构造不抛，加载失败在裁决时返回 unavailable。"""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, timeout_seconds: float | None = None) -> None:
         self._error = ""
         self._lib: ctypes.CDLL | None = None
         self._free: Any | None = None
+        self._timeout_seconds = timeout_seconds
         if not path:
             self._error = "so_path_unset"
         else:
@@ -82,8 +83,13 @@ class SoAdjudicationBackend:
         ).encode("utf-8")
         try:
             # wait_for 只保证主流程不被挂死；底层原生调用本身无法取消，线程会自然结束。
+            timeout = (
+                _CALL_TIMEOUT_SECONDS
+                if self._timeout_seconds is None
+                else self._timeout_seconds
+            )
             raw = await asyncio.wait_for(
-                asyncio.to_thread(self._invoke, payload), timeout=_CALL_TIMEOUT_SECONDS
+                asyncio.to_thread(self._invoke, payload), timeout=timeout
             )
         except TimeoutError:
             return unavailable_verdict(self.adjudicator_ref, "so_timeout")
@@ -138,6 +144,6 @@ def _so_ref(path: str) -> str:
     return f"so:{Path(path).name}@{digest}"
 
 
-def build_so_backend(path: str) -> SoAdjudicationBackend:
+def build_so_backend(path: str, *, timeout_seconds: float | None = None) -> SoAdjudicationBackend:
     """按配置路径构建 so 后端；路径空/加载失败不抛，裁决时返回 unavailable。"""
-    return SoAdjudicationBackend(path)
+    return SoAdjudicationBackend(path, timeout_seconds=timeout_seconds)

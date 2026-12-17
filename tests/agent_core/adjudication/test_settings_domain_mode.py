@@ -111,3 +111,23 @@ def test_settle_off_without_enabled_field_still_executes_unreviewed() -> None:
 
 def test_resolver_module_exported() -> None:
     assert resolver_mod.AdjudicationConfigResolver is AdjudicationConfigResolver
+
+
+def test_so_timeout_seconds_from_env_and_frozen_payload() -> None:
+    settings = AdjudicationSettings.from_env(
+        {"MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS": "25"}
+    )
+
+    assert settings.so_timeout_seconds == 25.0
+    payload = settings.frozen_payload()
+    assert payload["adjudication_so_timeout_seconds"] == 25.0
+    assert AdjudicationSettings.parse(payload).so_timeout_seconds == 25.0
+
+
+def test_so_timeout_seconds_defaults_and_ignores_invalid_values() -> None:
+    assert AdjudicationSettings().so_timeout_seconds == 20.0
+    for raw in ("abc", "0", "-1"):
+        settings = AdjudicationSettings.from_env(
+            {"MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS": raw}
+        )
+        assert settings.so_timeout_seconds == 20.0
