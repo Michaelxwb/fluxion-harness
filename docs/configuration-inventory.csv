@@ -1987,9 +1987,10 @@ packages/agent-core/src/muad_agent_core/model/budget.py,36,DEFAULT_DEADLINE_MS,_
 packages/agent-core/src/muad_agent_core/model/budget.py,38,DEFAULT_MAX_MODEL_RETRIES,_AGENT_DEFAULTS.max_model_retries,python-constant,business,等价平台设置 agent 分组 schema 默认（design §2.3.2 / ADR-07）
 packages/agent-core/src/muad_agent_core/model/budget.py,40,DEFAULT_MAX_IDENTICAL_FAILURES,_AGENT_DEFAULTS.max_identical_failures,python-constant,business,等价平台设置 agent 分组 schema 默认（design §2.3.2 / ADR-07）
 packages/agent-core/src/muad_agent_core/model/openai_provider.py,42,CHAT_COMPLETIONS_PATH,'/chat/completions',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/model/openai_provider.py,43,RATE_LIMIT_STATUS,429,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/model/openai_provider.py,44,SERVER_ERROR_STATUS,500,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/model/openai_provider.py,46,DEFAULT_TIMEOUT_SEC,MAX_MODEL_REQUEST_MS / 1000.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/model/openai_provider.py,44,OPENAI_OFFICIAL_BASE_URL,'https://api.openai.com/v1',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/model/openai_provider.py,45,RATE_LIMIT_STATUS,429,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/model/openai_provider.py,46,SERVER_ERROR_STATUS,500,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/model/openai_provider.py,48,DEFAULT_TIMEOUT_SEC,MAX_MODEL_REQUEST_MS / 1000.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/model/provider.py,14,SYSTEM,'system',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/model/provider.py,15,USER,'user',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/model/provider.py,16,ASSISTANT,'assistant',python-constant,code,协议标识、枚举、schema、文本或实现常量
