@@ -334,3 +334,154 @@ async def test_cancel_probe_batches_active_runs_into_one_query(tenant: TenantCon
         assert len(hits) == 1, f"mixed probes must still share one batch query: {hits}"
     finally:
         run_service_module._CANCEL_COORDINATOR = None
+
+
+async def test_cold_run_state_cache_100_subscribers_share_one_query(
+    tenant: TenantContext,
+) -> None:
+    conversation_id, run_id = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30.0, hint=NullWakeupHint())
+    consumers = [
+        _Consumer(hub, tenant.tenant_id, conversation_id, run_id) for _ in range(100)
+    ]
+    try:
+        await _wait_until(
+            lambda: sum(
+                len(channel.subscribers) for channel in hub._channels.values()
+            ) == 100,
+            what="100 tail subscribers registered",
+        )
+        service, session = _service(hub)
+        hits, stop = _capture_sql("FROM runtime.run_record")
+        try:
+            before = hub.stats().run_state_queries
+            results = await asyncio.gather(
+                *(
+                    service._tail_stop(
+                        TailBatch(rows=(), through_seq=0, caught_up=True),
+                        run_id,
+                        tenant.tenant_id,
+                    )
+                    for _ in range(100)
+                )
+            )
+            after = hub.stats().run_state_queries
+        finally:
+            stop()
+            await session.close()
+        assert all(item.stop is False for item in results)
+        assert after - before == 1, "cold cache must issue one batch query for 100 subscribers"
+        assert len(hits) == 1, f"unexpected repeated run state queries: {len(hits)}"
+        assert hub.cached_run_status(tenant.tenant_id, run_id) == "RUNNING"
+    finally:
+        for consumer in consumers:
+            await consumer.close()
+        await hub.aclose()
+
+
+async def test_cold_run_state_cache_multiple_runs_batch_once(tenant: TenantContext) -> None:
+    seeds = [await _seed_run(tenant) for _ in range(3)]
+    hub = EventTailHub(fallback_poll_sec=30.0, hint=NullWakeupHint())
+    consumers = [
+        _Consumer(hub, tenant.tenant_id, conversation_id, run_id)
+        for conversation_id, run_id in seeds
+    ]
+    try:
+        await _wait_until(
+            lambda: sum(
+                len(channel.subscribers) for channel in hub._channels.values()
+            ) == 3,
+            what="three tail subscribers registered",
+        )
+        hits, stop = _capture_sql("FROM runtime.run_record")
+        try:
+            before = hub.stats().run_state_queries
+            await asyncio.gather(*(hub.refresh_run_states(force=False) for _ in range(10)))
+            after = hub.stats().run_state_queries
+        finally:
+            stop()
+        assert after - before == 1
+        assert len(hits) == 1
+        for _, run_id in seeds:
+            assert hub.cached_run_status(tenant.tenant_id, run_id) == "RUNNING"
+    finally:
+        for consumer in consumers:
+            await consumer.close()
+        await hub.aclose()
+
+
+async def test_run_state_refresh_failure_retries_and_recovers(tenant: TenantContext) -> None:
+    conversation_id, run_id = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30.0, hint=NullWakeupHint())
+    consumer = _Consumer(hub, tenant.tenant_id, conversation_id, run_id)
+    real_factory = hub._session_factory
+    try:
+        await _wait_until(
+            lambda: sum(
+                len(channel.subscribers) for channel in hub._channels.values()
+            ) == 1,
+            what="tail subscriber registered",
+        )
+        attempts = {"n": 0}
+
+        def flaky_factory():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                class _FailingContext:
+                    async def __aenter__(self):
+                        raise RuntimeError("run state db down")
+
+                    async def __aexit__(self, *args):
+                        return None
+
+                return lambda: _FailingContext()
+            return real_factory()
+
+        hub._session_factory = flaky_factory  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="run state db down"):
+            await hub.refresh_run_states(force=False)
+        assert hub.cached_run_status(tenant.tenant_id, run_id) is None
+        await hub.refresh_run_states(force=False)
+        assert hub.cached_run_status(tenant.tenant_id, run_id) == "RUNNING"
+        assert attempts["n"] == 2
+    finally:
+        hub._session_factory = real_factory  # type: ignore[assignment]
+        await consumer.close()
+        await hub.aclose()
+
+
+async def test_forced_run_state_refresh_updates_cached_status_and_refcounts_prune(
+    tenant: TenantContext,
+) -> None:
+    conversation_id, run_id = await _seed_run(tenant)
+    hub = EventTailHub(fallback_poll_sec=30.0, hint=NullWakeupHint())
+    first = _Consumer(hub, tenant.tenant_id, conversation_id, run_id)
+    second = _Consumer(hub, tenant.tenant_id, conversation_id, run_id)
+    try:
+        await _wait_until(
+            lambda: sum(
+                len(channel.subscribers) for channel in hub._channels.values()
+            ) == 2,
+            what="two subscribers registered",
+        )
+        await hub.refresh_run_states(force=False)
+        assert hub.cached_run_status(tenant.tenant_id, run_id) == "RUNNING"
+        async with get_session_factory()() as session:
+            await session.execute(
+                sa.update(RunRecord)
+                .where(RunRecord.id == run_id)
+                .values(status="FAILED", update_time=sa.func.now())
+            )
+            await session.commit()
+        await hub.refresh_run_states()
+        assert hub.cached_run_status(tenant.tenant_id, run_id) == "FAILED"
+        await first.close()
+        assert hub.cached_run_status(tenant.tenant_id, run_id) == "FAILED"
+        assert hub._run_watch_counts == {(tenant.tenant_id, run_id): 1}
+        await second.close()
+        assert hub.cached_run_status(tenant.tenant_id, run_id) is None
+        assert hub._run_watch_counts == {}
+    finally:
+        await first.close()
+        await second.close()
+        await hub.aclose()

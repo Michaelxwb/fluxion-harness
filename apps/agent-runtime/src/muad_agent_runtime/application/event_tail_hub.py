@@ -466,6 +466,8 @@ class EventTailHub:
         self._scheduler: asyncio.Task[None] | None = None
         #: 受观察 Run 的终态批量缓存：`(tenant_id, run_id) -> status | MISSING`。
         self._run_states: dict[tuple[str, uuid.UUID], str] = {}
+        #: 每个受观察 Run 的订阅引用数：订阅关闭 O(1) 回收，不扫描全部订阅者。
+        self._run_watch_counts: dict[tuple[str, uuid.UUID], int] = {}
         self._run_state_lock = asyncio.Lock()
 
     def bind_session_factory(
@@ -559,6 +561,9 @@ class EventTailHub:
             cursor=max(0, after_seq), waiter=asyncio.Event(), run_id=run_id
         )
         channel.subscribers.append(subscriber)
+        if run_id is not None:
+            key = (tenant_id, run_id)
+            self._run_watch_counts[key] = self._run_watch_counts.get(key, 0) + 1
         self._ensure_listener()
         self._ensure_scheduler()
         try:
@@ -568,7 +573,7 @@ class EventTailHub:
             channel.subscribers.remove(subscriber)
             if not channel.subscribers:
                 self._channels.pop((tenant_id, conversation_id), None)
-            self._prune_run_states()
+            self._release_run_watch(tenant_id, subscriber.run_id)
 
     async def _follow(self, channel: _Channel, subscriber: _Subscriber) -> AsyncIterator[TailBatch]:
         """注册唤醒 → 读水位 → 按页追到水位 → 等待（补查由进程级批量任务负责）。
@@ -748,27 +753,33 @@ class EventTailHub:
                     self._wake(target)
         await self.refresh_run_states()
 
+    def _release_run_watch(self, tenant_id: str, run_id: uuid.UUID | None) -> None:
+        if run_id is None:
+            return
+        key = (tenant_id, run_id)
+        remaining = self._run_watch_counts.get(key, 0) - 1
+        if remaining > 0:
+            self._run_watch_counts[key] = remaining
+            return
+        self._run_watch_counts.pop(key, None)
+        self._run_states.pop(key, None)
+
     def _watched_runs(self) -> dict[str, set[uuid.UUID]]:
         watched: dict[str, set[uuid.UUID]] = {}
-        for channel in self._channels.values():
-            for subscriber in channel.subscribers:
-                if subscriber.run_id is not None:
-                    watched.setdefault(channel.tenant_id, set()).add(subscriber.run_id)
+        for (tenant_id, run_id), count in self._run_watch_counts.items():
+            if count > 0:
+                watched.setdefault(tenant_id, set()).add(run_id)
         return watched
-
-    def _prune_run_states(self) -> None:
-        watched = self._watched_runs()
-        live = {(tenant, run_id) for tenant, ids in watched.items() for run_id in ids}
-        for key in tuple(self._run_states):
-            if key not in live:
-                self._run_states.pop(key, None)
 
     def cached_run_status(self, tenant_id: str, run_id: uuid.UUID) -> str | None:
         """返回进程级批量缓存中的 Run 状态；未观察/未刷新返回 None。"""
         return self._run_states.get((tenant_id, run_id))
 
-    async def refresh_run_states(self) -> None:
-        """按租户一次 `ANY(ids)` 批量刷新活跃订阅 Run 的终态；订阅为空零查询。"""
+    async def refresh_run_states(self, *, force: bool = True) -> None:
+        """按租户一次 `ANY(ids)` 批量刷新活跃订阅 Run 的终态；订阅为空零查询。
+
+        `force=False` 只补缺失缓存，并在锁内再次过滤：冷缓存并发请求共享同一次批量查询。
+        """
         watched = self._watched_runs()
         if not watched:
             return
@@ -776,6 +787,10 @@ class EventTailHub:
             watched = self._watched_runs()
             if not watched:
                 return
+            if not force:
+                watched = self._missing_runs(watched)
+                if not watched:
+                    return
             observed: dict[tuple[str, uuid.UUID], str] = {}
             for tenant_id, run_ids in watched.items():
                 async with self._session_factory()() as session:
@@ -794,6 +809,8 @@ class EventTailHub:
                     observed[(tenant_id, run_id)] = found.get(run_id, MISSING_RUN_STATUS)
             changed: set[tuple[str, uuid.UUID]] = set()
             for key, status in observed.items():
+                if key not in self._run_watch_counts:
+                    continue  # 订阅在查询期间关闭：不回填已无人观察的状态
                 if self._run_states.get(key) != status:
                     changed.add(key)
                 self._run_states[key] = status
@@ -806,6 +823,16 @@ class EventTailHub:
                         ):
                             self._wake(channel)
                             break
+
+    def _missing_runs(
+        self, watched: dict[str, set[uuid.UUID]]
+    ) -> dict[str, set[uuid.UUID]]:
+        missing: dict[str, set[uuid.UUID]] = {}
+        for tenant_id, run_ids in watched.items():
+            absent = {run_id for run_id in run_ids if (tenant_id, run_id) not in self._run_states}
+            if absent:
+                missing[tenant_id] = absent
+        return missing
 
     def _channel(self, tenant_id: str, conversation_id: uuid.UUID) -> _Channel:
         key = (tenant_id, conversation_id)
