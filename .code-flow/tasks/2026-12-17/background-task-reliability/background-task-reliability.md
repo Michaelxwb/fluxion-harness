@@ -147,12 +147,12 @@
   - worker-failure-evidence PASS exit=0
 ## TASK-003: 已修复项的代码复查（4096 上限、workspace 平台会话、blocked 结果展示与租约链路）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**:
 - **Source**: background-task-reliability.prd.md#4.1 功能清单; FEAT-03; §2.1 P-02/P-03/P-05/P-08
 - **Scenarios**: S-03
 - **Spec-Refs**: worker/harness-worker#RULE-worker-001, worker/harness-worker#RULE-007, worker/harness-worker#RULE-009, platform/harness-project-platform#RULE-003, platform/harness-project-platform#RULE-005, artifact/harness-skill#RULE-016, test/harness-test#RULE-test-001
-- **Paths**: packages/agent-core/src/muad_agent_core/sandbox/spec.py, packages/agent-core/src/muad_agent_core/sandbox/factory.py, packages/common/src/muad_common/settings.py, deploy/k8s/base/configmap.yaml, apps/agent-worker/src/muad_agent_worker/application/agentic/workspace.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, packages/agent-tools/src/muad_agent_tools/shared/execute.py, apps/console-platform/backend/src/muad_console_platform/application/execution_diagnosis.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py, tests/agent_core/test_sandbox_runner.py, tests/agent_worker/test_workspace_assembly.py, tests/agent_runtime/test_workspace_shell_tool.py, tests/console_platform/test_execution_diagnosis.py, tests/console_platform/test_execution_export_task_events.py, tests/console_platform/test_execution_export_render.py, tests/agent_worker/test_worker_leases.py
+- **Paths**: packages/agent-core/src/muad_agent_core/sandbox/spec.py, packages/agent-core/src/muad_agent_core/sandbox/factory.py, packages/common/src/muad_common/settings.py, deploy/k8s/base/configmap.yaml, apps/agent-worker/src/muad_agent_worker/application/agentic/workspace.py, apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py, apps/agent-worker/src/muad_agent_worker/worker/service.py, packages/agent-tools/src/muad_agent_tools/shared/execute.py, apps/console-platform/backend/src/muad_console_platform/application/execution_diagnosis.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_view.py, apps/console-platform/backend/src/muad_console_platform/application/execution_export_render.py, tests/agent_core/test_sandbox_runner.py, tests/agent_worker/test_workspace_assembly.py, tests/agent_runtime/test_workspace_shell_tool.py, tests/console_platform/test_execution_diagnosis.py, tests/console_platform/test_execution_export_task_events.py, tests/console_platform/test_execution_export_render.py, tests/agent_worker/test_worker_leases.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -198,11 +198,11 @@
 
 ### Checklist
 
-- [ ] 复查 4096 默认值/ConfigMap 改动及其与 TASK-001 的关系，记录结论并修正注释/测试/规范不一致。
-- [ ] 复查 `7db95b2b` Worker workspace platforms/session-manager 注入与 `supports_platforms` 边界，覆盖缺失 `INTERNAL_SERVICE_TOKEN`、显式/省略 platforms、平台授权失败分支。
-- [ ] 复查 Console `result_status=blocked/needs_attention` 在诊断/导出/任务中心的可见性与测试覆盖，确认 `fcfa`/`e843` 类任务不再被导出成“成功无失败”。
-- [ ] 复查 Worker heartbeat/renew/reclaim 与既有租约修复，记录 `b353` 无法复盘的边界并补充可自动化验证的回归。
-- [ ] 运行声明测试并输出复查结论清单（结论/证据/后续项）。
+- [x] 复查 4096 默认值/ConfigMap 改动及其与 TASK-001 的关系，记录结论并修正注释/测试/规范不一致。
+- [x] 复查 `7db95b2b` Worker workspace platforms/session-manager 注入与 `supports_platforms` 边界，覆盖缺失 `INTERNAL_SERVICE_TOKEN`、显式/省略 platforms、平台授权失败分支。
+- [x] 复查 Console `result_status=blocked/needs_attention` 在诊断/导出/任务中心的可见性与测试覆盖，确认 `fcfa`/`e843` 类任务不再被导出成“成功无失败”。
+- [x] 复查 Worker heartbeat/renew/reclaim 与既有租约修复，记录 `b353` 无法复盘的边界并补充可自动化验证的回归。
+- [x] 运行声明测试并输出复查结论清单（结论/证据/后续项）。
 
 ### Spec Delta
 
@@ -213,11 +213,14 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17T15:55:22.133Z] started tests=f51e6ab93876
+- [2026-12-17] 复查结论：①4096 默认值在 `SharedSettings`/`SandboxLimits`/`factory` 与 ConfigMap 一致，架构测试锁定相等；TASK-001 已修根因（`--as-pid-1` + 内层回收），不再依赖抬高 4096 掩盖泄漏，保留 4096 不改。②Worker workspace `supports_platforms` 由 token 门控；缺失 token 时 schema 不暴露 platforms 且显式传参 fail closed；省略 platforms 的 `session-manager list-platforms` 可列出授权会话但不授予 state，显式越权被拒；补齐测试并把失败平台键加入错误文案。③Console `result_status=blocked/needs_attention` 已产出 `BUSINESS_ATTENTION` 且导出/渲染展示业务结果，补回归测试。④Worker `_renew_lease` 存在与 BTR-02 相同的等待行锁跨越租约后复活缺陷：改为锁定 CTE + 锁后 `clock_timestamp()` 判定并补真实 PG 行锁等待回归；b353 崩溃日志不可得，保留既有失约/回收/心跳停止回归。⑤既有声明套件全过。
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-17T15:58:40.969Z PASS commands=1/1 executed=1 deduped=0 elapsed=15038ms tests=f51e6ab93876 head=414e49750ff1 dirty=1
+  - existing-fixes-review PASS exit=0
 ## TASK-004: Skill 失败信封与 `wecom-poc-push` 配置问题收口
 
 - **Status**: draft

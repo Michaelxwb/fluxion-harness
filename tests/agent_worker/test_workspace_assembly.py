@@ -119,3 +119,124 @@ async def test_shell_failure_preserves_exit_without_treating_it_as_business_fail
     assert result.outcome.exit_code == 127
     assert result.outcome.business_status.value == "NOT_APPLICABLE"
     assert not result.outcome.control.outcome_known
+
+
+async def test_worker_workspace_without_service_token_does_not_expose_platforms(
+    tmp_path: Path, tenant: TenantContext
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    import pytest
+    from muad_agent_core.tools import ToolCall, ToolError
+    from muad_agent_tools.shared.execute import execute_definition
+    from muad_agent_worker.application.agentic.workspace import WorkspaceAccess, WorkspaceShellTool
+    from muad_agent_worker.infrastructure.models.task import TaskExecution
+
+    settings = SharedSettings(
+        env="dev",
+        sandbox_mode="dev-unsafe",
+        workspace_root=str(tmp_path),
+        internal_service_token=None,
+    )
+    task = TaskExecution(
+        tenant_id=tenant.tenant_id,
+        id=uuid4(),
+        agent_id=uuid4(),
+        attempt=1,
+        actor_user_id=uuid4(),
+        deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    workspace = WorkspaceShellTool(
+        task=task,
+        artifacts=None,
+        runner=build_workspace_shell_runner(
+            settings, build_workspace_store(settings, tenant.session_factory)
+        ),
+        access=WorkspaceAccess(settings, tenant.session_factory, None),
+    )
+    assert workspace.supports_platforms is False
+    definition = execute_definition(
+        workspace=workspace.execute,
+        skill=None,
+        platforms=workspace.supports_platforms,
+        multi_tool=True,
+        write_targets=lambda _: frozenset({"workspace"}),
+    )
+    assert "platforms" not in definition.input_schema["properties"]
+    with pytest.raises(ToolError) as excinfo:
+        await workspace.execute(
+            {"command": "true", "platforms": ["mssp"]},
+            call=ToolCall(call_id="missing-token", name="execute", arguments={}),
+        )
+    assert excinfo.value.code == "WORKSPACE_UNAVAILABLE"
+
+
+async def test_worker_workspace_omitted_platforms_lists_sessions_and_denies_state(
+    tmp_path: Path, tenant: TenantContext
+) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID, uuid4
+
+    from muad_agent_core.tools import ToolCall
+    from muad_agent_tools.shared.execute import execute_definition
+    from muad_agent_worker.application.agentic.workspace import WorkspaceAccess, WorkspaceShellTool
+    from muad_agent_worker.infrastructure.models.task import TaskExecution
+
+    from tests.acceptance.user_skill_sandbox.session_support import open_session_chain
+
+    async with open_session_chain() as chain:
+        chain.console.tenant_id = tenant.tenant_id
+        settings = SharedSettings(
+            env="dev",
+            sandbox_mode="dev-unsafe",
+            workspace_root=str(tmp_path),
+            console_platform_url=chain.console_url,
+            internal_service_token=chain.service_token,
+            redis_url=chain.context.redis_url,
+        )
+        store = build_workspace_store(settings, tenant.session_factory)
+        task = TaskExecution(
+            tenant_id=tenant.tenant_id,
+            id=uuid4(),
+            agent_id=uuid4(),
+            attempt=1,
+            actor_user_id=UUID(chain.context.actor_user_id),
+            deadline_at=datetime.now(UTC) + timedelta(minutes=1),
+        )
+        workspace = WorkspaceShellTool(
+            task=task,
+            artifacts=None,
+            runner=build_workspace_shell_runner(settings, store),
+            access=WorkspaceAccess(settings, tenant.session_factory, None),
+        )
+        assert workspace.supports_platforms is True
+        definition = execute_definition(
+            workspace=workspace.execute,
+            skill=None,
+            platforms=workspace.supports_platforms,
+            multi_tool=True,
+            write_targets=lambda _: frozenset({"workspace"}),
+        )
+        assert "platforms" in definition.input_schema["properties"]
+        handler = definition.handler
+        assert handler is not None
+
+        listed = await handler(
+            {"target": "workspace", "command": "session-manager list-platforms"},
+            call=ToolCall(call_id="list", name="execute", arguments={}),
+        )
+        payload = json.loads(listed.content)
+        stdout = json.loads(payload["stdout"])
+        assert any(item["key"] == chain.platform_key for item in stdout["platforms"])
+
+        denied = await handler(
+            {
+                "target": "workspace",
+                "command": f"session-manager get-state --platform {chain.platform_key}",
+            },
+            call=ToolCall(call_id="state", name="execute", arguments={}),
+        )
+        denied_payload = json.loads(denied.content)
+        assert "PLATFORM_ACCESS_UNAVAILABLE" in denied_payload["stderr"]

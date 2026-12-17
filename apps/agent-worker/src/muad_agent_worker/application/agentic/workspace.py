@@ -145,8 +145,12 @@ class WorkspaceShellTool:
                 raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
             result = await self._runner.run(request)
         except PlatformAuthError as exc:
+            failed = _failed_platform_keys(exc.platform_sessions)
+            message = "platform session unavailable"
+            if failed:
+                message = f"{message}: {', '.join(failed)}"
             raise ToolError(
-                exc.code, "platform session unavailable", platform_sessions=exc.platform_sessions
+                exc.code, message, platform_sessions=exc.platform_sessions
             ) from exc
         except MeteringUnavailable as exc:
             raise ToolError("EGRESS_METERING_UNAVAILABLE", "shared metering unavailable") from exc
@@ -255,6 +259,23 @@ class WorkspaceShellTool:
             self._signatures[workspace_relative] = signature
             registered.append(output)
         return tuple(registered)
+
+
+def _failed_platform_keys(report: Mapping[str, object] | None) -> tuple[str, ...]:
+    """Point the model at the platform(s) that actually failed, not the first key."""
+    if not isinstance(report, Mapping):
+        return ()
+    platforms = report.get("platforms")
+    if not isinstance(platforms, list):
+        return ()
+    keys: list[str] = []
+    for item in platforms:
+        if not isinstance(item, Mapping) or item.get("available") is not False:
+            continue
+        key = item.get("key")
+        if isinstance(key, str) and key:
+            keys.append(key)
+    return tuple(dict.fromkeys(keys))
 
 
 def _checksum_or_cached(

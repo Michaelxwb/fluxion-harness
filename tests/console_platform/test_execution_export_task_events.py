@@ -179,3 +179,20 @@ def test_task_failed_event_evidence_reaches_diagnosis_report_and_render() -> Non
     failures_csv = render_failures_csv(report)
     assert "stderr: missing failure envelope" in failures_csv
     assert "CONTENT" in failures_csv
+
+
+def test_task_blocked_result_is_business_attention_not_success_without_failures() -> None:
+    bundle = _bundle()
+    bundle.record.update(
+        status="COMPLETED",
+        error_code=None,
+        result_json={"result_status": "blocked", "text": "sandbox unavailable"},
+    )
+    diagnosis = build_diagnosis(bundle)
+    report = build_report(bundle, diagnosis)
+
+    assert any(item.code == "BUSINESS_ATTENTION" for item in diagnosis.insights)
+    assert report["execution"]["result_status"]
+    from muad_console_platform.application.execution_export_render import render_markdown
+
+    assert "业务结果" in render_markdown(report)

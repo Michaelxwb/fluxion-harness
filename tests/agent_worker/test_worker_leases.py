@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -657,3 +658,64 @@ async def test_failed_outcome_bounds_and_redacts_evidence_preview(tenant: Tenant
     assert "secret-token" not in preview
     assert len(preview) < 3000
     assert "Authorization: Bearer secret-token" not in failed.payload_json["error_message"]
+
+
+async def _wait_for_task_lock_waiter(tenant: TenantContext, *, holder_pid: int) -> None:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        async with tenant.session_factory() as probe:
+            pid = await probe.scalar(
+                sa.text(
+                    "SELECT pid FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND pid <> :holder"
+                    " AND wait_event_type = 'Lock'"
+                    " AND :holder = ANY(pg_blocking_pids(pid)) LIMIT 1"
+                ),
+                {"holder": holder_pid},
+            )
+        if pid is not None:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("_renew_lease 从未在 Task 行锁上等待")
+
+
+async def test_worker_renew_lock_wait_does_not_revive_expired_lease(
+    tenant: TenantContext,
+) -> None:
+    """BTR-21：A 持锁 -> B 在租约有效时续租并等待 -> PG 时间跨过租约 -> A 释放 -> B 失约。"""
+    lease_until = _now() + timedelta(seconds=1)
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=1,
+        lease_until=lease_until,
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    async with tenant.session_factory() as holder:
+        transaction = await holder.begin()
+        holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+        await holder.execute(
+            sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+            {"id": task.id},
+        )
+        renewal_task = asyncio.create_task(
+            worker._renew_lease(task.id, lease_epoch=1)
+        )
+        try:
+            await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+            assert not renewal_task.done(), "B 必须在 A 释放锁前保持等待"
+            while _now() <= lease_until + timedelta(milliseconds=100):
+                await asyncio.sleep(0.05)
+            await transaction.rollback()
+            renewal = await renewal_task
+        finally:
+            if transaction.is_active:
+                await transaction.rollback()
+            if not renewal_task.done():
+                renewal_task.cancel()
+
+    assert renewal.owned is False
+    stored = await fetch_task(tenant, task.id)
+    assert stored.lease_until == lease_until, "过期后不得续租或改写租约字段"

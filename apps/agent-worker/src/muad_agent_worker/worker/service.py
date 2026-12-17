@@ -1414,20 +1414,28 @@ class WorkerLoop:
         """
         async with self._session_factory() as session:
             async with session.begin():
-                now_expr = func.statement_timestamp()
+                now_expr = func.clock_timestamp()
                 lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
                     lease_sec=float(self._settings.task_lease_sec)
+                )
+                locked = (
+                    select(TaskExecution.id)
+                    .where(
+                        TaskExecution.id == task_id,
+                        TaskExecution.status == str(TaskStatus.RUNNING),
+                        TaskExecution.lease_owner == self._instance_id,
+                        TaskExecution.lease_epoch == lease_epoch,
+                        TaskExecution.is_deleted.is_(False),
+                    )
+                    .with_for_update()
+                    .cte("locked")
                 )
                 observed = (
                     await session.execute(
                         update(TaskExecution)
                         .where(
-                            TaskExecution.id == task_id,
-                            TaskExecution.status == str(TaskStatus.RUNNING),
-                            TaskExecution.lease_owner == self._instance_id,
-                            TaskExecution.lease_epoch == lease_epoch,
+                            TaskExecution.id == locked.c.id,
                             TaskExecution.lease_until > now_expr,
-                            TaskExecution.is_deleted.is_(False),
                         )
                         .values(
                             heartbeat_at=now_expr,
