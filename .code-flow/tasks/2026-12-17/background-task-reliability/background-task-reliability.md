@@ -388,12 +388,12 @@
 
 ## TASK-006: DB 瞬时故障下的快速恢复与执行资源保护
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-007
 - **Source**: background-task-reliability.prd.md#4.1 功能清单; FEAT-06; §2.1 P-09; background-task-reliability.backend.design.md#37-质量实现方案
 - **Scenarios**: S-06, E-04, E-05
 - **Spec-Refs**: arch/harness-arch#RULE-003, arch/harness-arch#RULE-005, arch/harness-arch#RULE-011, time/harness-time#RULE-002, test/harness-test#RULE-test-001
-- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/continuation_execution.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, tests/agent_runtime/test_finalize_failed_append_many.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_run_reaper.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py
+- **Paths**: apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, apps/agent-runtime/src/muad_agent_runtime/application/continuation_execution.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/supervisor.py, apps/agent-runtime/src/muad_agent_runtime/application/async_tools/continuation_service.py, apps/agent-runtime/src/muad_agent_runtime/application/checkpoint.py, apps/agent-runtime/src/muad_agent_runtime/application/human_question.py, tests/agent_runtime/test_finalize_failed_append_many.py, tests/agent_runtime/test_run_service.py, tests/agent_runtime/test_run_reaper.py, tests/agent_runtime/test_capacity_webchat_clock_lease.py, tests/agent_runtime/test_capacity_webchat_runtime_slots.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -481,13 +481,13 @@
 
 ### Checklist
 
-- [ ] 将 DB 故障恢复重构为“有限快速恢复”：终态写入（成功/失败）剩余预算允许时最多一次快速重试，严格限制次数与总时间（含首次尝试+唯一重试+连接池等待+DB 执行+锁等待+必要取消清理），预算独立于心跳续租/租约窗口；资源饱和/预算不足放弃重试，持续失败立即退出并释放本地槽，交回 Reaper；验收记录实际耗时上限。
-- [ ] 准确区分本地执行槽与 PG 准入额度：本地槽/连接/上下文快速释放；PG 用户/租户准入额度只经终态事务/Reaper 恰一次释放；覆盖不同用户、同一用户达上限、租户达上限三个验证场景并记录边界。
-- [ ] 仅对瞬时可识别 DB 连接/恢复错误快速恢复；不重试业务异常、`IntegrityError`、失权、取消、非瞬时错误；不重放模型/Skill/Workspace/外部 API 或普通事件写入。
-- [ ] 调整 `_renew_lease_loop` 与执行监督：心跳瞬时连接故障短暂快速恢复（次数/时间有界、无重试风暴），持续不可用快速停止；定义并实现正常完成/WAITING 主动交还/业务失败/确定失权/心跳恢复耗尽/用户取消的退出处理，区分主动交还与被动失权；失权/耗尽不得调用 `_finalize_failed`；已提交终态或主动挂起后的心跳 False 不得取消主协程/改判/重复结算；确认本地执行结束后释放槽。
-- [ ] 统一结算边界：心跳覆盖领取后完整准备（含 continuation 准备）与执行阶段；每个 execution epoch 最多一个终态意图（正常挂起/主动交还/失权退出可为 0 个）；首次尝试与唯一快速重试共享总预算；`continuation_execution` 不得把终态提交异常/已成功业务重新分类为 FAILED 或重复结算；不新增 PG 查询/状态机/持久化状态/后台任务。
-- [ ] 验证终态重试幂等（含提交已成功但连接中断重放）与失败终态真实错误码，不重复写终态事件/消息/重复释放 admission。
-- [ ] 补充回归测试覆盖：瞬时恢复一次重试成功及实测耗时上限、两次失败快速释放槽、心跳覆盖 continuation 准备、正常挂起/提交后心跳 False/失权/心跳耗尽退出与零终态结算、唯一结算意图（成功提交失败不转失败）、心跳快速恢复/无重试风暴、正常路径 SQL/Redis 计数与执行延迟门禁、三类准入场景与新用户执行延迟/槽释放速度，运行声明测试。
+- [x] 将 DB 故障恢复重构为“有限快速恢复”：终态写入（成功/失败）剩余预算允许时最多一次快速重试，严格限制次数与总时间（含首次尝试+唯一重试+连接池等待+DB 执行+锁等待+必要取消清理），预算独立于心跳续租/租约窗口；资源饱和/预算不足放弃重试，持续失败立即退出并释放本地槽，交回 Reaper；验收记录实际耗时上限。
+- [x] 准确区分本地执行槽与 PG 准入额度：本地槽/连接/上下文快速释放；PG 用户/租户准入额度只经终态事务/Reaper 恰一次释放；覆盖不同用户、同一用户达上限、租户达上限三个验证场景并记录边界。
+- [x] 仅对瞬时可识别 DB 连接/恢复错误快速恢复；不重试业务异常、`IntegrityError`、失权、取消、非瞬时错误；不重放模型/Skill/Workspace/外部 API 或普通事件写入。
+- [x] 调整 `_renew_lease_loop` 与执行监督：心跳瞬时连接故障短暂快速恢复（次数/时间有界、无重试风暴），持续不可用快速停止；定义并实现正常完成/WAITING 主动交还/业务失败/确定失权/心跳恢复耗尽/用户取消的退出处理，区分主动交还与被动失权；失权/耗尽不得调用 `_finalize_failed`；已提交终态或主动挂起后的心跳 False 不得取消主协程/改判/重复结算；确认本地执行结束后释放槽。
+- [x] 统一结算边界：心跳覆盖领取后完整准备（含 continuation 准备）与执行阶段；每个 execution epoch 最多一个终态意图（正常挂起/主动交还/失权退出可为 0 个）；首次尝试与唯一快速重试共享总预算；`continuation_execution` 不得把终态提交异常/已成功业务重新分类为 FAILED 或重复结算；不新增 PG 查询/状态机/持久化状态/后台任务。
+- [x] 验证终态重试幂等（含提交已成功但连接中断重放）与失败终态真实错误码，不重复写终态事件/消息/重复释放 admission。
+- [x] 补充回归测试覆盖：瞬时恢复一次重试成功及实测耗时上限、两次失败快速释放槽、心跳覆盖 continuation 准备、正常挂起/提交后心跳 False/失权/心跳耗尽退出与零终态结算、唯一结算意图（成功提交失败不转失败）、心跳快速恢复/无重试风暴、正常路径 SQL/Redis 计数与执行延迟门禁、三类准入场景与新用户执行延迟/槽释放速度，运行声明测试。
 
 ### Spec Delta
 
@@ -498,11 +498,14 @@
 ### Log
 
 - [2026-12-17] created
+- [2026-12-17T15:59:47.650Z] started tests=ac86137ee217
+- [2026-12-18] 实现方案 C：终态写入 `run_terminal_once_with_fast_retry` 首次+剩余固定预算内最多一次快速重试（终态总预算 2.0s，测试注入 0.15s 验证含慢操作/取消清理 <0.45s），非瞬时/失权/CAS/超时/IntegrityError 不重试；心跳 `_renew_lease_loop` 瞬时错误最多 3 次/1.0s 有界恢复，持续失败或失权取消本地执行且不写终态；`ExecutionLifecycle`（进程内、不落库）区分 WAITING 主动交还/终态提交与被动失权，continuation 外层不再把已尝试终态重新分类；心跳提前到 continuation 准备前覆盖并复用外部 heartbeat；正常路径终态 SQL 语句数与单次实现一致且无重试日志；本地槽释放 vs PG 准入（不同用户可立即执行、同用户/租户达上限需 Reaper）三场景回归通过。
 
 ### Verification
 
 - 尚未执行
-
+- 2026-12-17T16:10:37.157Z PASS commands=1/1 executed=1 deduped=0 elapsed=45183ms tests=ac86137ee217 head=a6ddadfb04f4 dirty=1
+  - run-db-outage-recovery PASS exit=0
 ## TASK-007: 终态收尾 SQL fencing、时钟一致性与终态事务精简
 
 - **Status**: done

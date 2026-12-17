@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import sqlalchemy as sa
+from asyncpg.exceptions import CannotConnectNowError, ConnectionDoesNotExistError
 from muad_agent_core.agent import (
     AgentPolicy,
     RunnerEmptyReply,
@@ -76,7 +77,16 @@ from muad_platform_sdk.egress_source_authority import (
 )
 from pydantic import ValidationError
 from sqlalchemy.engine import RowMapping
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import (
+    DisconnectionError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import (
+    TimeoutError as SQLAlchemyTimeoutError,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
@@ -126,9 +136,14 @@ from ..metrics import (
 from .async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLeaseLost,
+    ExecutionLifecycle,
+    ExecutionStopReason,
+    bind_execution_lifecycle,
     claim_continuation,
+    current_execution_lifecycle,
     ensure_execution,
     renew_execution,
+    reset_execution_lifecycle,
 )
 from .async_tools.supervisor import ExecutionSupervisor
 from .attachments.final_media import FinalMediaRegistrar
@@ -300,6 +315,82 @@ logger = get_logger(__name__)
 
 ACTIVE_RUN_STATUSES = (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.WAITING_INPUT, RunStatus.WAITING_TOOL)
 TERMINAL_RUN_STATUSES = (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
+
+#: 方案 C 有限快速恢复固定预算（不从心跳/租约窗口推导；测试可注入缩短）。
+_DB_RECOVERY_TOTAL_BUDGET_SEC = 2.0
+_DB_RECOVERY_RETRY_DELAY_SEC = 0.1
+_HEARTBEAT_RECOVERY_MAX_ATTEMPTS = 3
+_HEARTBEAT_RECOVERY_RETRY_SEC = 0.2
+_HEARTBEAT_RECOVERY_BUDGET_SEC = 1.0
+
+
+def is_transient_db_error(exc: BaseException) -> bool:
+    """只识别数据库连接/恢复类瞬时错误；业务异常、fencing、取消与池超时不算。"""
+    if isinstance(
+        exc,
+        (
+            ExecutionLeaseLost,
+            AppError,
+            IntegrityError,
+            asyncio.CancelledError,
+            TimeoutError,
+            SQLAlchemyTimeoutError,
+        ),
+    ):
+        return False
+    if isinstance(exc, (CannotConnectNowError, ConnectionDoesNotExistError, DisconnectionError)):
+        return True
+    if isinstance(exc, (InterfaceError, OperationalError)):
+        return True
+    if isinstance(exc, SQLAlchemyError):
+        if getattr(exc, "connection_invalidated", False):
+            return True
+        orig = getattr(exc, "orig", None)
+        if isinstance(orig, BaseException) and orig is not exc:
+            return is_transient_db_error(orig)
+        return False
+    cause = exc.__cause__
+    if isinstance(cause, BaseException) and cause is not exc:
+        return is_transient_db_error(cause)
+    return False
+
+
+async def run_terminal_once_with_fast_retry[T](
+    operation: Callable[[], Awaitable[T]],
+    *,
+    run_id: uuid.UUID,
+    operation_name: str,
+) -> T:
+    """成功/失败终态写入：首次尝试 + 剩余固定预算内最多一次快速重试。"""
+    deadline = time.monotonic() + _DB_RECOVERY_TOTAL_BUDGET_SEC
+    attempt = 0
+    while True:
+        attempt += 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("terminal recovery budget exhausted")
+        try:
+            return await asyncio.wait_for(operation(), timeout=remaining)
+        except Exception as exc:
+            remaining = deadline - time.monotonic()
+            if (
+                not is_transient_db_error(exc)
+                or attempt >= 2
+                or remaining <= 0
+            ):
+                raise
+            logger.warning(
+                "run_terminal_retry",
+                extra={
+                    "run_id": str(run_id),
+                    "operation": operation_name,
+                    "attempt": attempt,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            delay = min(_DB_RECOVERY_RETRY_DELAY_SEC, max(0.0, remaining / 2))
+            if delay > 0:
+                await asyncio.sleep(delay)
 def _effective_waiting(
     rows: Sequence[RunInterrupt], now: datetime
 ) -> list[RunInterrupt]:
@@ -3710,32 +3801,81 @@ class RunService:
         return NfsArtifactStore(self._artifact_root).resolve(storage_key).read_bytes()
 
     @db_stage_scope("bg:lease")
-    async def _renew_lease_loop(self, run: RunRecord) -> None:
-        """续租心跳：**失去租约才退出**，瞬时故障不退出。
+    async def _renew_lease_loop(
+        self,
+        run: RunRecord,
+        *,
+        lifecycle: ExecutionLifecycle | None = None,
+        execution_task: asyncio.Task[Any] | None = None,
+    ) -> None:
+        """续租心跳：瞬时 DB 故障有界快速恢复；持续失败或确定失权时停止执行。
 
-        以前 `_renew_lease` 一抛错就让这个后台任务带着异常结束（异常只在 `_stream_run` 的
-        finally 里 `await` 时才炸出来），租约随之到期、Reaper 把**仍在执行**的 Run 置 FAILED
-        —— 那正是"回收后旧执行器还在跑"的可达路径（2026-10-06 review）。瞬时故障下一轮照续；
-        返回 False 才是真的不再由本实例负责（状态已变 / owner 被接管），此时退出，交给
-        `_cancel_state_in_db` 的状态判据让执行器停下。
+        正常路径保持每个心跳周期一次续租（零新增 SQL/Redis）。终态提交/WAITING 主动交还
+        lease 后并发心跳看到 False 属于主动交还，不取消主协程；仍执行中看到 False 或恢复
+        预算耗尽才按失权终止本地执行，且绝不写终态。
         """
+        active = lifecycle or current_execution_lifecycle() or ExecutionLifecycle()
         while True:
             await asyncio.sleep(self._settings.run_heartbeat_sec)
+            if active.stop_reason is not None or active.terminal_committed:
+                return
+            outcome = await self._renew_lease_round(run, lifecycle=active)
+            if outcome == "renewed":
+                continue
+            if outcome == "protected":
+                return
+            active.request_stop(
+                ExecutionStopReason.LEASE_LOST
+                if outcome == "lost"
+                else ExecutionStopReason.HEARTBEAT_EXHAUSTED
+            )
+            if execution_task is not None and not execution_task.done():
+                execution_task.cancel()
+            return
+
+    async def _renew_lease_round(
+        self, run: RunRecord, *, lifecycle: ExecutionLifecycle
+    ) -> str:
+        """一次心跳周期内的有界快速恢复；返回 renewed/protected/lost/exhausted。"""
+        deadline = time.monotonic() + _HEARTBEAT_RECOVERY_BUDGET_SEC
+        attempt = 0
+        while True:
+            attempt += 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "protected" if lifecycle.protected_from_heartbeat_loss else "exhausted"
             renew_started = time.monotonic()
             try:
-                renewed = await self._renew_lease(run)
-            except Exception as exc:  # noqa: BLE001 —— 心跳是后台任务，异常不得带走整条流
+                renewed = await asyncio.wait_for(self._renew_lease(run), timeout=remaining)
+            except Exception as exc:  # noqa: BLE001 —— 心跳异常不得直接带走整条流
                 record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
                 logger.warning(
                     "run_lease_renew_failed",
-                    extra={"run_id": str(run.id), "error": type(exc).__name__},
+                    extra={
+                        "run_id": str(run.id),
+                        "error": type(exc).__name__,
+                        "attempt": attempt,
+                    },
                 )
+                remaining = deadline - time.monotonic()
+                if (
+                    not is_transient_db_error(exc)
+                    or attempt >= _HEARTBEAT_RECOVERY_MAX_ATTEMPTS
+                    or remaining <= 0
+                ):
+                    return "protected" if lifecycle.protected_from_heartbeat_loss else "exhausted"
+                delay = min(_HEARTBEAT_RECOVERY_RETRY_SEC, max(0.0, remaining))
+                if delay > 0:
+                    await asyncio.sleep(delay)
                 continue
             finally:
                 record_latency(RUN_LEASE_RENEW_SECONDS, time.monotonic() - renew_started)
-            if not renewed:
-                record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
-                return
+            if renewed:
+                return "renewed"
+            record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
+            if lifecycle.protected_from_heartbeat_loss:
+                return "protected"
+            return "lost"
 
     async def _renew_lease(self, run: RunRecord) -> bool:
         return await renew_execution(
@@ -3886,11 +4026,23 @@ class RunService:
         pool: PoolExecutionPolicy | None = None,
         members: Sequence[MemberRef] | None = None,
         summary_members: Sequence[MemberRef] | None = None,
+        heartbeat_task: asyncio.Task[None] | None = None,
+        lifecycle: ExecutionLifecycle | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
         # 租约心跳必须覆盖**领取后的全部准备阶段**（history/凭据/executor 构建），不能只在
         # 执行器循环里：100 用户实测准备阶段可超过 30s lease，Reaper 会把仍在准备的 Run 判成
         # RUN_ABANDONED。心跳与执行器分离后，准备再慢也不会失约。
-        heartbeat = asyncio.create_task(cast(Coroutine[Any, Any, None], self._renew_lease_loop(run)))
+        active = lifecycle or current_execution_lifecycle() or ExecutionLifecycle()
+        token = bind_execution_lifecycle(active)
+        owns_heartbeat = heartbeat_task is None
+        heartbeat = heartbeat_task or asyncio.create_task(
+            cast(
+                Coroutine[Any, Any, None],
+                self._renew_lease_loop(
+                    run, lifecycle=active, execution_task=asyncio.current_task()
+                ),
+            )
+        )
         try:
             if history is None:
                 if history_loader is None:
@@ -3959,9 +4111,11 @@ class RunService:
                 if terminal is not None:
                     yield terminal
         finally:
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
+            if owns_heartbeat:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
+            reset_execution_lifecycle(token)
 
     async def _start_segment_event(
         self, run: RunRecord, submission_id: uuid.UUID, resumed: bool
@@ -4024,6 +4178,11 @@ class RunService:
         except SourceDeadlineReached as exc:
             return SegmentResult(failure=RunnerDeadlineExceeded(str(exc)))
         except asyncio.CancelledError:
+            lifecycle = current_execution_lifecycle()
+            if lifecycle is not None and (
+                lifecycle.stop_reason is not None or lifecycle.protected_from_heartbeat_loss
+            ):
+                raise
             await self._finalize_failed(
                 run, submission_id, RunnerShutdown("runtime shutdown"), agent_key=agent_key
             )
@@ -4141,6 +4300,9 @@ class RunService:
     async def _finish_segment(
         self, run: RunRecord, submission_id: uuid.UUID, agent_key: str, result: SegmentResult
     ) -> ExecutorEvent | None:
+        lifecycle = current_execution_lifecycle()
+        if lifecycle is not None and lifecycle.stop_reason is not None:
+            return None
         if result.failure is not None:
             return await self._timed_finalize(
                 self._finalize_failed(
@@ -4408,8 +4570,28 @@ class RunService:
             "terminal update rejected: lease, owner, epoch or deadline changed"
         )
 
-    @db_stage_scope("finalize")
     async def _finalize_run(
+        self, run: RunRecord, submission_id: uuid.UUID, final_text: str, *, agent_key: str
+    ) -> ExecutorEvent:
+        lifecycle = current_execution_lifecycle()
+        if lifecycle is not None:
+            if lifecycle.stop_reason is not None:
+                raise ExecutionLeaseLost("execution stopped; terminal settlement skipped")
+            if not lifecycle.claim_terminal_intent():
+                raise ExecutionLeaseLost("terminal settlement already attempted for this epoch")
+        event = await run_terminal_once_with_fast_retry(
+            lambda: self._finalize_run_once(
+                run, submission_id, final_text, agent_key=agent_key
+            ),
+            run_id=run.id,
+            operation_name="run_completed",
+        )
+        if lifecycle is not None:
+            lifecycle.mark_terminal_committed()
+        return event
+
+    @db_stage_scope("finalize")
+    async def _finalize_run_once(
         self, run: RunRecord, submission_id: uuid.UUID, final_text: str, *, agent_key: str
     ) -> ExecutorEvent:
         def mark(stage: str, started: float) -> float:
@@ -4655,6 +4837,36 @@ class RunService:
         )
 
     async def _finalize_failed(
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        exc: Exception,
+        *,
+        agent_key: str,
+        snapshot: TerminationSnapshot | None = None,
+    ) -> ExecutorEvent:
+        lifecycle = current_execution_lifecycle()
+        if lifecycle is not None:
+            if lifecycle.stop_reason is not None:
+                raise ExecutionLeaseLost("execution stopped; terminal settlement skipped")
+            if not lifecycle.claim_terminal_intent():
+                raise ExecutionLeaseLost("terminal settlement already attempted for this epoch")
+        event = await run_terminal_once_with_fast_retry(
+            lambda: self._finalize_failed_once(
+                run,
+                submission_id,
+                exc,
+                agent_key=agent_key,
+                snapshot=snapshot,
+            ),
+            run_id=run.id,
+            operation_name="run_failed",
+        )
+        if lifecycle is not None:
+            lifecycle.mark_terminal_committed()
+        return event
+
+    async def _finalize_failed_once(
         self,
         run: RunRecord,
         submission_id: uuid.UUID,

@@ -16,7 +16,11 @@ from muad_logging.redaction import redact_text
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.runtime import RunInterrupt
-from .async_tools.continuation_service import ExecutionIdentity, _write_checkpoint
+from .async_tools.continuation_service import (
+    ExecutionIdentity,
+    _write_checkpoint,
+    mark_active_execution_yield,
+)
 from .checkpoint import _notify_waiting_confirmation
 from .execution_status import project_execution_status
 from .memory_confirmation import MemoryConfirmationService
@@ -165,6 +169,7 @@ class HumanQuestion:
                     expires_at=run.deadline_at,
                 )
             )
+            mark_active_execution_yield()
             run.status, run.lease_owner, run.lease_until, run.update_time = (
                 RunStatus.WAITING_INPUT,
                 None,

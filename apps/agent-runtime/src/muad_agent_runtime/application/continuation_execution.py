@@ -1,14 +1,23 @@
 """Rebuild from a frozen snapshot and canonical facts; only credentials are refreshed."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from functools import partial
 from uuid import UUID
 
 from muad_contracts import ResolvedAgent, ResolvedMcpServer, ResolvedModel, ResolvedSkill
+from muad_logging import get_logger
 from sqlalchemy import func, select
 
 from ..infrastructure.db import get_session_factory
 from ..infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission
+from .async_tools.continuation_service import (
+    ExecutionLeaseLost,
+    ExecutionLifecycle,
+    bind_execution_lifecycle,
+    reset_execution_lifecycle,
+)
 from .async_tools.supervisor import ExecutionSupervisor
 from .attachments.inbound import PersistedAttachment, attachments_from_payload
 from .context_settings import compaction_settings_of, pool_execution_policy_of
@@ -21,6 +30,8 @@ from .run_service import (
     frozen_summary_members_of,
     summary_model_of,
 )
+
+logger = get_logger(__name__)
 
 
 def continuation_executor(
@@ -66,28 +77,76 @@ async def _execute(
                 credentials_client=credentials,
                 supervisor=supervisor,
             )
-            submission = (
-                await session.scalars(
-                    select(RunSubmission)
-                    .where(
-                        RunSubmission.run_id == run.id,
-                        RunSubmission.tenant_id == run.tenant_id,
-                        RunSubmission.is_deleted.is_(False),
-                    )
-                    .order_by(RunSubmission.create_time.desc(), RunSubmission.id)
-                    .limit(1)
+            lifecycle = ExecutionLifecycle()
+            token = bind_execution_lifecycle(lifecycle)
+            heartbeat = asyncio.create_task(
+                service._renew_lease_loop(
+                    run,
+                    lifecycle=lifecycle,
+                    execution_task=asyncio.current_task(),
                 )
-            ).one()
-            submission_id = submission.id
+            )
+            submission_id: UUID | None = None
             try:
-                await _restore_and_run(service, run, submission_id)
+                submission = (
+                    await session.scalars(
+                        select(RunSubmission)
+                        .where(
+                            RunSubmission.run_id == run.id,
+                            RunSubmission.tenant_id == run.tenant_id,
+                            RunSubmission.is_deleted.is_(False),
+                        )
+                        .order_by(RunSubmission.create_time.desc(), RunSubmission.id)
+                        .limit(1)
+                    )
+                ).one()
+                submission_id = submission.id
+                await _restore_and_run(
+                    service,
+                    run,
+                    submission_id,
+                    heartbeat_task=heartbeat,
+                    lifecycle=lifecycle,
+                )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
+                if (
+                    submission_id is None
+                    or lifecycle.stop_reason is not None
+                    or lifecycle.terminal_intent
+                    or isinstance(exc, ExecutionLeaseLost)
+                ):
+                    logger.warning(
+                        "continuation_failed_without_terminal_settlement",
+                        extra={
+                            "run_id": str(run.id),
+                            "error_type": type(exc).__name__,
+                            "terminal_intent": lifecycle.terminal_intent,
+                            "stop_reason": (
+                                str(lifecycle.stop_reason) if lifecycle.stop_reason else None
+                            ),
+                        },
+                    )
+                    raise
                 await service._finalize_failed(
                     run, submission_id, exc, agent_key="continuation"
                 )
+            finally:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
+                reset_execution_lifecycle(token)
 
 
-async def _restore_and_run(service: RunService, run: RunRecord, submission_id: UUID) -> None:
+async def _restore_and_run(
+    service: RunService,
+    run: RunRecord,
+    submission_id: UUID,
+    *,
+    heartbeat_task: asyncio.Task[None] | None = None,
+    lifecycle: ExecutionLifecycle | None = None,
+) -> None:
     snapshot = await service._load_snapshot(run)
     # 快照已读进内存；后续是凭据网络调用 + 整段模型流。连接必须先归还池，
     # 否则 continuation 执行期间会留下 idle-in-tx（100 用户实测 40 条）。
@@ -132,6 +191,8 @@ async def _restore_and_run(service: RunService, run: RunRecord, submission_id: U
         pool=pool_execution_policy_of(snapshot.policy_json),
         members=frozen_model_members_of(snapshot.policy_json),
         summary_members=frozen_summary_members_of(snapshot.policy_json),
+        heartbeat_task=heartbeat_task,
+        lifecycle=lifecycle,
     )
     async for _ in stream:
         pass

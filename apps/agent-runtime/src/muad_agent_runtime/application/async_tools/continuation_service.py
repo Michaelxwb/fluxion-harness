@@ -5,8 +5,10 @@
 显式的测试注入点，生产调用一律不传 ⇒ 默认走 PG 时钟。
 """
 
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
@@ -43,6 +45,72 @@ JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 class ExecutionLeaseLost(RunnerCancelled):
     pass
+
+
+class ExecutionStopReason(StrEnum):
+    """本进程内的执行生命周期退出原因（不落库；租约状态仍以 PostgreSQL 为权威）。"""
+
+    LEASE_LOST = "LEASE_LOST"
+    HEARTBEAT_EXHAUSTED = "HEARTBEAT_EXHAUSTED"
+
+
+class ExecutionLifecycle:
+    """单次执行片段的内存生命周期：区分主动交还/终态提交与被动失权。
+
+    不是持久状态机，也不替代 PG fence；仅用于同一进程内心跳与执行协程协调取消。
+    """
+
+    def __init__(self) -> None:
+        self.terminal_intent = False
+        self.terminal_stage = False
+        self.terminal_committed = False
+        self.active_yield = False
+        self.stop_reason: ExecutionStopReason | None = None
+
+    def claim_terminal_intent(self) -> bool:
+        if self.terminal_intent:
+            return False
+        self.terminal_intent = True
+        self.terminal_stage = True
+        return True
+
+    def mark_terminal_committed(self) -> None:
+        self.terminal_stage = True
+        self.terminal_committed = True
+
+    def mark_active_yield(self) -> None:
+        self.active_yield = True
+
+    def request_stop(self, reason: ExecutionStopReason) -> None:
+        if self.stop_reason is None:
+            self.stop_reason = reason
+
+    @property
+    def protected_from_heartbeat_loss(self) -> bool:
+        return self.active_yield or self.terminal_intent or self.terminal_stage
+
+
+_CURRENT_EXECUTION_LIFECYCLE: ContextVar[ExecutionLifecycle | None] = ContextVar(
+    "muad_execution_lifecycle", default=None
+)
+
+
+def bind_execution_lifecycle(lifecycle: ExecutionLifecycle) -> Token[ExecutionLifecycle | None]:
+    return _CURRENT_EXECUTION_LIFECYCLE.set(lifecycle)
+
+
+def reset_execution_lifecycle(token: Token[ExecutionLifecycle | None]) -> None:
+    _CURRENT_EXECUTION_LIFECYCLE.reset(token)
+
+
+def current_execution_lifecycle() -> ExecutionLifecycle | None:
+    return _CURRENT_EXECUTION_LIFECYCLE.get()
+
+
+def mark_active_execution_yield() -> None:
+    lifecycle = _CURRENT_EXECUTION_LIFECYCLE.get()
+    if lifecycle is not None:
+        lifecycle.mark_active_yield()
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +401,7 @@ async def try_wait(
                 "intermediate_text": assistant_text,
             },
         )
+        mark_active_execution_yield()
         run.status, run.lease_owner, run.lease_until, run.update_time = (
             RunStatus.WAITING_TOOL,
             None,

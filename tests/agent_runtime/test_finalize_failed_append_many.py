@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -272,3 +273,197 @@ async def test_finalize_failed_rolls_back_terminal_admission_and_events_together
         conversation = await session.get(Conversation, seed.conversation_id)
         assert conversation is not None and conversation.last_seq == 0
     assert await _counter(tenant.tenant_id) == 2
+
+
+async def test_finalize_failed_retries_transient_error_once(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    seed = await _seed_run(tenant, counter=2)
+    original = RunService._finalize_failed_once
+    calls = 0
+
+    async def flaky(
+        self: RunService,
+        run: Any,
+        submission_id: Any,
+        exc: Any,
+        *,
+        agent_key: str,
+        snapshot: Any = None,
+    ) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("UPDATE", {}, Exception("recovery in progress"))
+        return await original(self, run, submission_id, exc, agent_key=agent_key, snapshot=snapshot)
+
+    monkeypatch.setattr(RunService, "_finalize_failed_once", flaky)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        service = _service(session, fake_resolve)
+        event = await service._finalize_failed(
+            run, seed.submission_id, RuntimeError("boom"), agent_key="agent"
+        )
+
+    assert calls == 2
+    assert event.type == "run.failed"
+    async with get_session_factory()() as session:
+        saved = await session.get(RunRecord, seed.run_id)
+        assert saved is not None and saved.status == "FAILED"
+        assert saved.admission_released_at is not None
+        assert await session.scalar(
+            select(func.count()).select_from(CanonicalEvent).where(CanonicalEvent.run_id == seed.run_id)
+        ) == 3
+    assert await _counter(tenant.tenant_id) == 1
+
+
+async def test_finalize_failed_two_transient_failures_leave_run_to_reaper(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    seed = await _seed_run(tenant, counter=2)
+    calls = 0
+
+    async def always_down(self: RunService, *_args: Any, **_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise OperationalError("UPDATE", {}, Exception("recovery in progress"))
+
+    monkeypatch.setattr(RunService, "_finalize_failed_once", always_down)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        service = _service(session, fake_resolve)
+        with pytest.raises(OperationalError):
+            await service._finalize_failed(
+                run, seed.submission_id, RuntimeError("boom"), agent_key="agent"
+            )
+
+    assert calls == 2
+    async with get_session_factory()() as session:
+        saved = await session.get(RunRecord, seed.run_id)
+        assert saved is not None and saved.status == "RUNNING"
+        assert saved.admission_released_at is None
+        assert await session.scalar(
+            select(func.count()).select_from(CanonicalEvent).where(CanonicalEvent.run_id == seed.run_id)
+        ) == 0
+    assert await _counter(tenant.tenant_id) == 2
+
+
+async def test_finalize_run_retries_transient_error_once(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    seed = await _seed_run(tenant, counter=2)
+    original = RunService._finalize_run_once
+    calls = 0
+
+    async def flaky(
+        self: RunService,
+        run: Any,
+        submission_id: Any,
+        final_text: str,
+        *,
+        agent_key: str,
+    ) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("UPDATE", {}, Exception("recovery in progress"))
+        return await original(self, run, submission_id, final_text, agent_key=agent_key)
+
+    monkeypatch.setattr(RunService, "_finalize_run_once", flaky)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        service = _service(session, fake_resolve)
+        event = await service._finalize_run(
+            run, seed.submission_id, "done", agent_key="agent"
+        )
+
+    assert calls == 2
+    assert event.type == "run.completed"
+    async with get_session_factory()() as session:
+        saved = await session.get(RunRecord, seed.run_id)
+        assert saved is not None and saved.status == "COMPLETED"
+        assert await session.scalar(
+            select(func.count()).select_from(CanonicalEvent).where(CanonicalEvent.run_id == seed.run_id)
+        ) == 2
+    assert await _counter(tenant.tenant_id) == 1
+
+
+async def test_finalize_run_normal_path_has_no_retry_or_extra_sql(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first = await _seed_run(tenant, counter=2)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, first.run_id)
+        service = _service(session, fake_resolve)
+        started = time.monotonic()
+        with _capture_sql() as normal_statements:
+            event = await service._finalize_run(run, first.submission_id, "done", agent_key="agent")
+        elapsed = time.monotonic() - started
+    assert event.type == "run.completed"
+    assert elapsed < 2.0
+
+    second = await _seed_run(tenant, counter=2)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, second.run_id)
+        service = _service(session, fake_resolve)
+        with _capture_sql() as once_statements:
+            await service._finalize_run_once(run, second.submission_id, "done", agent_key="agent")
+
+    assert len(normal_statements) == len(once_statements)
+    assert "run_terminal_retry" not in caplog.text
+
+
+async def test_finalize_run_replays_after_commit_response_lost(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    seed = await _seed_run(tenant, counter=2)
+    original = RunService._finalize_run_once
+    calls = 0
+
+    async def lost_response(
+        self: RunService,
+        run: Any,
+        submission_id: Any,
+        final_text: str,
+        *,
+        agent_key: str,
+    ) -> Any:
+        nonlocal calls
+        calls += 1
+        event = await original(self, run, submission_id, final_text, agent_key=agent_key)
+        if calls == 1:
+            raise OperationalError("COMMIT", {}, Exception("connection lost after commit"))
+        return event
+
+    monkeypatch.setattr(RunService, "_finalize_run_once", lost_response)
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, seed.run_id)
+        service = _service(session, fake_resolve)
+        event = await service._finalize_run(
+            run, seed.submission_id, "done", agent_key="agent"
+        )
+
+    assert calls == 2
+    assert event.type == "run.completed" and event.data["final_text"] == "done"
+    async with get_session_factory()() as session:
+        saved = await session.get(RunRecord, seed.run_id)
+        assert saved is not None and saved.status == "COMPLETED"
+        assert await session.scalar(
+            select(func.count()).select_from(CanonicalEvent).where(CanonicalEvent.run_id == seed.run_id)
+        ) == 2
+        assert await session.scalar(
+            select(func.count())
+            .select_from(ChannelNotification)
+            .where(ChannelNotification.run_id == seed.run_id)
+        ) == 1
+    assert await _counter(tenant.tenant_id) == 1

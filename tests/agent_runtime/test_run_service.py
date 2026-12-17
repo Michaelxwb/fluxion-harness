@@ -1,12 +1,20 @@
 import asyncio
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from muad_agent_core.agent.termination import TerminationSnapshot
 from muad_agent_runtime.application import run_service as run_service_module
-from muad_agent_runtime.application.async_tools.continuation_service import ExecutionLeaseLost
+from muad_agent_runtime.application.async_tools.continuation_service import (
+    ExecutionLeaseLost,
+    ExecutionLifecycle,
+    ExecutionStopReason,
+    bind_execution_lifecycle,
+    reset_execution_lifecycle,
+)
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import ExecutorEvent, ExecutorFactory
 from muad_agent_runtime.application.finalization import ToolCallRecord, build_finalization_facts
@@ -15,7 +23,9 @@ from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import (
     RunService,
     build_snapshot,
+    is_transient_db_error,
     reap_abandoned_runs,
+    run_terminal_once_with_fast_retry,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
@@ -33,6 +43,7 @@ from muad_contracts import (
     RunStatus,
 )
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
@@ -1151,3 +1162,280 @@ async def test_terminal_attachments_pick_latest_output_and_exclude_explicit(
         )
     assert [item["artifact_id"] for item in attachments] == [str(new.id)]
     assert attachments[0]["checksum"] == new.checksum
+
+
+class _HeartbeatSubject:
+    """只复用 RunService 心跳方法的最小主体，避免为每次心跳重试拉起完整服务。"""
+
+    _renew_lease_loop = RunService._renew_lease_loop
+    _renew_lease_round = RunService._renew_lease_round
+
+    def __init__(self, renew: Any) -> None:
+        self._settings = SimpleNamespace(run_heartbeat_sec=0.01, run_lease_sec=60)
+        self.renew = renew
+        self.calls = 0
+
+    async def _renew_lease(self, run: Any) -> bool:
+        self.calls += 1
+        return await self.renew(run)
+
+
+def test_transient_db_error_classification() -> None:
+    assert is_transient_db_error(OperationalError("stmt", {}, Exception("db down"))) is True
+    assert is_transient_db_error(IntegrityError("stmt", {}, Exception("dup"))) is False
+    assert is_transient_db_error(ExecutionLeaseLost("lost")) is False
+    assert is_transient_db_error(RuntimeError("business")) is False
+    assert is_transient_db_error(TimeoutError("pool wait")) is False
+
+
+async def test_terminal_fast_retry_retries_transient_once_and_returns() -> None:
+    calls = 0
+
+    async def operation() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("stmt", {}, Exception("db down"))
+        return "ok"
+
+    result = await run_terminal_once_with_fast_retry(
+        operation, run_id=uuid.uuid4(), operation_name="test"
+    )
+
+    assert result == "ok" and calls == 2
+
+
+async def test_terminal_fast_retry_success_and_failure_share_one_retry() -> None:
+    calls = 0
+
+    async def always_transient() -> str:
+        nonlocal calls
+        calls += 1
+        raise OperationalError("stmt", {}, Exception("db down"))
+
+    with pytest.raises(OperationalError):
+        await run_terminal_once_with_fast_retry(
+            always_transient, run_id=uuid.uuid4(), operation_name="test"
+        )
+    assert calls == 2, "连续瞬时失败最多一次快速重试"
+
+    for error in (RuntimeError("business"), ExecutionLeaseLost("lost")):
+        calls = 0
+
+        async def non_transient(bound_error: Exception = error) -> str:
+            nonlocal calls
+            calls += 1
+            raise bound_error
+
+        with pytest.raises(type(error)):
+            await run_terminal_once_with_fast_retry(
+                non_transient, run_id=uuid.uuid4(), operation_name="test"
+            )
+        assert calls == 1, f"{type(error).__name__} 不得重试"
+
+
+async def test_terminal_fast_retry_budget_bounds_attempts_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_TOTAL_BUDGET_SEC", 0.15)
+    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_RETRY_DELAY_SEC", 0.01)
+    calls = 0
+
+    async def slow_failure() -> str:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.08)
+        raise OperationalError("stmt", {}, Exception("db down"))
+
+    started = time.monotonic()
+    with pytest.raises((TimeoutError, OperationalError)):
+        await run_terminal_once_with_fast_retry(
+            slow_failure, run_id=uuid.uuid4(), operation_name="test"
+        )
+    elapsed = time.monotonic() - started
+
+    assert calls == 2
+    assert elapsed < 0.45, f"终态恢复预算未覆盖重试与等待：{elapsed:.3f}s"
+
+
+async def test_heartbeat_transient_retry_succeeds_without_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
+    lifecycle = ExecutionLifecycle()
+    failures = 0
+
+    async def renew(_run: Any) -> bool:
+        nonlocal failures
+        if failures == 0:
+            failures += 1
+            raise OperationalError("stmt", {}, Exception("db down"))
+        return True
+
+    subject = _HeartbeatSubject(renew)
+    run = SimpleNamespace(id=uuid.uuid4())
+    task = asyncio.create_task(subject._renew_lease_loop(run, lifecycle=lifecycle))
+    try:
+        await asyncio.sleep(0.08)
+        assert task.done() is False
+        assert lifecycle.stop_reason is None
+        assert subject.calls >= 2, "瞬时故障后应快速恢复续租"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def test_heartbeat_persistent_failure_is_bounded_and_stops_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.2)
+    lifecycle = ExecutionLifecycle()
+    subject = _HeartbeatSubject(_always_raises_db)
+    execution_task = asyncio.create_task(asyncio.sleep(30))
+    started = time.monotonic()
+    await asyncio.wait_for(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        ),
+        timeout=0.5,
+    )
+    elapsed = time.monotonic() - started
+    assert subject.calls == 2, "心跳重试次数必须有界且不形成重试风暴"
+    assert lifecycle.stop_reason is ExecutionStopReason.HEARTBEAT_EXHAUSTED
+    assert execution_task.cancelling() > 0
+    with pytest.raises(asyncio.CancelledError):
+        await execution_task
+    assert elapsed < 0.45
+
+
+async def _always_raises_db(_run: Any) -> bool:
+    raise OperationalError("stmt", {}, Exception("db down"))
+
+
+async def test_heartbeat_non_transient_error_does_not_retry() -> None:
+    lifecycle = ExecutionLifecycle()
+    subject = _HeartbeatSubject(_always_raises_business)
+    execution_task = asyncio.create_task(asyncio.sleep(30))
+    await asyncio.wait_for(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        ),
+        timeout=0.5,
+    )
+    assert subject.calls == 1
+    assert lifecycle.stop_reason is ExecutionStopReason.HEARTBEAT_EXHAUSTED
+    assert execution_task.cancelling() > 0
+    with pytest.raises(asyncio.CancelledError):
+        await execution_task
+
+
+async def _always_raises_business(_run: Any) -> bool:
+    raise RuntimeError("not transient")
+
+
+async def test_heartbeat_false_during_active_yield_or_terminal_does_not_cancel() -> None:
+    for state in ("yield", "terminal"):
+        lifecycle = ExecutionLifecycle()
+        if state == "yield":
+            lifecycle.mark_active_yield()
+        else:
+            assert lifecycle.claim_terminal_intent()
+
+        async def denied(_run: Any) -> bool:
+            return False
+
+        subject = _HeartbeatSubject(denied)
+        execution_task = asyncio.create_task(asyncio.sleep(30))
+        try:
+            await asyncio.wait_for(
+                subject._renew_lease_loop(
+                    SimpleNamespace(id=uuid.uuid4()),
+                    lifecycle=lifecycle,
+                    execution_task=execution_task,
+                ),
+                timeout=0.5,
+            )
+            assert lifecycle.stop_reason is None
+            assert not execution_task.cancelled()
+        finally:
+            execution_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await execution_task
+
+
+async def test_heartbeat_false_while_executing_marks_lease_lost_and_cancels() -> None:
+    lifecycle = ExecutionLifecycle()
+
+    async def denied(_run: Any) -> bool:
+        return False
+
+    subject = _HeartbeatSubject(denied)
+    execution_task = asyncio.create_task(asyncio.sleep(30))
+    await asyncio.wait_for(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        ),
+        timeout=0.5,
+    )
+    assert lifecycle.stop_reason is ExecutionStopReason.LEASE_LOST
+    assert execution_task.cancelling() > 0
+    with pytest.raises(asyncio.CancelledError):
+        await execution_task
+
+
+async def test_finalize_wrapper_claims_single_terminal_intent(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = await _insert_run(tenant, "RUNNING")
+    async with get_session_factory()() as session:
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        attempts: list[str] = []
+
+        async def always_transient(*_args: Any, **_kwargs: Any) -> Any:
+            attempts.append("attempt")
+            raise OperationalError("stmt", {}, Exception("db down"))
+
+        monkeypatch.setattr(service, "_finalize_run_once", always_transient)
+        monkeypatch.setattr(service, "_finalize_failed_once", always_transient)
+        lifecycle = ExecutionLifecycle()
+        token = bind_execution_lifecycle(lifecycle)
+        try:
+            with pytest.raises(OperationalError):
+                await service._finalize_run(
+                    await session.get(RunRecord, run_id), uuid.uuid4(), "done", agent_key="agent"
+                )
+            assert len(attempts) == 2
+            assert lifecycle.terminal_intent is True
+            with pytest.raises(ExecutionLeaseLost):
+                await service._finalize_failed(
+                    await session.get(RunRecord, run_id),
+                    uuid.uuid4(),
+                    RuntimeError("must not reclassify"),
+                    agent_key="agent",
+                )
+            assert len(attempts) == 2, "已尝试过终态结算后不得再次结算"
+        finally:
+            reset_execution_lifecycle(token)
