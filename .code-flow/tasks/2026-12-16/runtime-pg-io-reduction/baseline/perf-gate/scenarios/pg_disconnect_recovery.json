@@ -2,8 +2,8 @@
   "scenario": "pg_disconnect_recovery",
   "scenario_mode": "fault",
   "source": {
-    "revision": "0d87261df79864af41dccd9fbfada9d3190c8ea8",
-    "digest": "0826cc6996f5c6bccb34adc66f579147e158e99370b615ad9d0609bdd9adbef3"
+    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
+    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -23,7 +23,7 @@
   },
   "raw_artifact": {
     "path": "perf-gate/scenarios/raw/pg_disconnect_recovery.raw.json",
-    "sha256": "35709b3100c78bbf96fafa8d5b17fb90370013183c8309d18055ecf0d4860980",
+    "sha256": "d3d7a0ddce48591e1c3fe38b182fae4154b49542961a81244a7ca7b9aba46a9d",
     "bytes": 924
   }
 }

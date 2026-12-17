@@ -2,8 +2,8 @@
   "scenario": "cleanup_50_122_per_sec",
   "scenario_mode": "normal",
   "source": {
-    "revision": "0d87261df79864af41dccd9fbfada9d3190c8ea8",
-    "digest": "0826cc6996f5c6bccb34adc66f579147e158e99370b615ad9d0609bdd9adbef3"
+    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
+    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -17,7 +17,7 @@
         "rate_per_sec": 50,
         "tick_interval_sec": 30,
         "ticks": 2,
-        "duration_sec": 60.42,
+        "duration_sec": 60.43,
         "arrival_total": 3000,
         "cleaned_total": 3000,
         "backlog_samples": [
@@ -27,16 +27,16 @@
         "max_backlog": 0,
         "backlog_converged": true,
         "throughput_per_sec": 49.6,
-        "sweep_ms_p95": 187.32,
-        "sweep_ms_p99": 187.32,
-        "redis_cpu_pct": 0.36,
-        "pg_wal_bytes": 1352104
+        "sweep_ms_p95": 182.19,
+        "sweep_ms_p99": 182.19,
+        "redis_cpu_pct": 0.38,
+        "pg_wal_bytes": 1388824
       },
       "122": {
         "rate_per_sec": 122,
         "tick_interval_sec": 30,
         "ticks": 2,
-        "duration_sec": 60.72,
+        "duration_sec": 60.79,
         "arrival_total": 7320,
         "cleaned_total": 7320,
         "backlog_samples": [
@@ -45,11 +45,11 @@
         ],
         "max_backlog": 0,
         "backlog_converged": true,
-        "throughput_per_sec": 120.6,
-        "sweep_ms_p95": 339.54,
-        "sweep_ms_p99": 339.54,
-        "redis_cpu_pct": 0.48,
-        "pg_wal_bytes": 3706880
+        "throughput_per_sec": 120.4,
+        "sweep_ms_p95": 373.55,
+        "sweep_ms_p99": 373.55,
+        "redis_cpu_pct": 0.52,
+        "pg_wal_bytes": 3751792
       }
     },
     "status": "passed"

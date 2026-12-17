@@ -2,8 +2,8 @@
   "scenario": "recovery_10k_100k_500k_leader_switch",
   "scenario_mode": "fault",
   "source": {
-    "revision": "0d87261df79864af41dccd9fbfada9d3190c8ea8",
-    "digest": "0826cc6996f5c6bccb34adc66f579147e158e99370b615ad9d0609bdd9adbef3"
+    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
+    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -16,9 +16,9 @@
       "10000": {
         "rows": 10000,
         "recovery_sec": 0.857,
-        "config_lock_ms": 5.978,
-        "peak_rss_bytes": 117587968,
-        "redis_memory_delta_bytes": 13287784,
+        "config_lock_ms": 6.292,
+        "peak_rss_bytes": 118816768,
+        "redis_memory_delta_bytes": 13288232,
         "recovery_state": "READY",
         "seeded": {
           "active": 250,
@@ -28,10 +28,10 @@
       },
       "100000": {
         "rows": 100000,
-        "recovery_sec": 8.759,
-        "config_lock_ms": 2.419,
-        "peak_rss_bytes": 145031168,
-        "redis_memory_delta_bytes": 130615104,
+        "recovery_sec": 8.97,
+        "config_lock_ms": 2.298,
+        "peak_rss_bytes": 145227776,
+        "redis_memory_delta_bytes": 130745016,
         "recovery_state": "READY",
         "seeded": {
           "active": 2500,
@@ -41,10 +41,10 @@
       },
       "500000": {
         "rows": 500000,
-        "recovery_sec": 44.489,
-        "config_lock_ms": 2.41,
-        "peak_rss_bytes": 269975552,
-        "redis_memory_delta_bytes": 649956840,
+        "recovery_sec": 44.37,
+        "config_lock_ms": 2.37,
+        "peak_rss_bytes": 269729792,
+        "redis_memory_delta_bytes": 649760392,
         "recovery_state": "READY",
         "seeded": {
           "active": 12500,

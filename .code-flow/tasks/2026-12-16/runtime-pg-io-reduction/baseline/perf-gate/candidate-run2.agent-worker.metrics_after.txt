@@ -1,9 +1,9 @@
 # HELP context_compaction_total Agentic context compaction by layer and outcome (fired/failed/skipped)
 # TYPE context_compaction_total counter
 # TYPE db_statements_total gauge
-db_statements_total{service="agent-worker",stage="bg:unlabeled"} 99
+db_statements_total{service="agent-worker",stage="bg:unlabeled"} 100
 # TYPE db_transactions_total gauge
-db_transactions_total{service="agent-worker",stage="bg:unlabeled"} 80
+db_transactions_total{service="agent-worker",stage="bg:unlabeled"} 81
 # HELP delivery_artifact_gone_total Deliveries downgraded because the artifact reference is gone
 # TYPE delivery_artifact_gone_total counter
 # HELP delivery_attempt_total Delivery attempts started (reserve plus send)

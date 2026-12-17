@@ -2,10 +2,10 @@
   "scenario": "pg_disconnect_recovery",
   "scenario_mode": "fault",
   "source": {
-    "revision": "0d87261df79864af41dccd9fbfada9d3190c8ea8",
-    "digest": "0826cc6996f5c6bccb34adc66f579147e158e99370b615ad9d0609bdd9adbef3"
+    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
+    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
   },
-  "captured_at": "2026-12-17T05:23:51.794205+00:00",
+  "captured_at": "2026-12-17T05:45:08.050479+00:00",
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
     "pg_block_size": 8192,
@@ -23,8 +23,8 @@
     "recovered_run_notifications": 1
   },
   "details": {
-    "run_id": "a04072e4-add6-48ac-9528-d4358214d793",
-    "recovered_run_id": "78e4c5c9-8771-48cc-821f-d51c36ff5811",
+    "run_id": "9ff8f06b-b901-437c-bd4d-fbc6ff10f0f1",
+    "recovered_run_id": "7b3ca10d-1e6d-4940-84da-0ca995354ea6",
     "first_stream_error": "",
     "recovered_stream_error": ""
   }

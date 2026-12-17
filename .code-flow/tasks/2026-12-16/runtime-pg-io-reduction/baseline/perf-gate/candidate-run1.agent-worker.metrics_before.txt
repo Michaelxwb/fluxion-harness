@@ -1,9 +1,9 @@
 # HELP context_compaction_total Agentic context compaction by layer and outcome (fired/failed/skipped)
 # TYPE context_compaction_total counter
 # TYPE db_statements_total gauge
-db_statements_total{service="agent-worker",stage="bg:unlabeled"} 23
+db_statements_total{service="agent-worker",stage="bg:unlabeled"} 1
 # TYPE db_transactions_total gauge
-db_transactions_total{service="agent-worker",stage="bg:unlabeled"} 16
+db_transactions_total{service="agent-worker",stage="bg:unlabeled"} 1
 # HELP delivery_artifact_gone_total Deliveries downgraded because the artifact reference is gone
 # TYPE delivery_artifact_gone_total counter
 # HELP delivery_attempt_total Delivery attempts started (reserve plus send)
@@ -96,7 +96,7 @@ worker_loop_tick_total{loop="worker.human_timeouts",status="ok"} 1
 worker_loop_tick_total{loop="worker.maintenance",status="ok"} 1
 worker_loop_tick_total{loop="worker.message_outbox",status="ok"} 1
 worker_loop_tick_total{loop="worker.queue_depth",status="ok"} 1
-worker_loop_tick_total{loop="worker.results",status="ok"} 2
+worker_loop_tick_total{loop="worker.results",status="ok"} 1
 worker_loop_tick_total{loop="worker.schedule_retention",status="ok"} 1
 worker_loop_tick_total{loop="worker.scheduler.deadline",status="ok"} 1
 worker_loop_tick_total{loop="worker.scheduler.fire",status="ok"} 1

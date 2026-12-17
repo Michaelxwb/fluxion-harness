@@ -2,8 +2,8 @@
   "scenario": "retained_100k_500k",
   "scenario_mode": "normal",
   "source": {
-    "revision": "0d87261df79864af41dccd9fbfada9d3190c8ea8",
-    "digest": "0826cc6996f5c6bccb34adc66f579147e158e99370b615ad9d0609bdd9adbef3"
+    "revision": "198acf21616afec3eaa89cc4cd438aee9ea6d13a",
+    "digest": "c7e3789b0db089a2c6eda823d4a632c6fbf7d95b877d6409bc4596b0a38c8edf"
   },
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
@@ -15,18 +15,18 @@
     "levels": {
       "10000": {
         "rows": 10000,
-        "redis_memory_delta_bytes": 13287784,
+        "redis_memory_delta_bytes": 13288232,
         "recovery_sec": 0.857
       },
       "100000": {
         "rows": 100000,
-        "redis_memory_delta_bytes": 130615104,
-        "recovery_sec": 8.759
+        "redis_memory_delta_bytes": 130745016,
+        "recovery_sec": 8.97
       },
       "500000": {
         "rows": 500000,
-        "redis_memory_delta_bytes": 649956840,
-        "recovery_sec": 44.489
+        "redis_memory_delta_bytes": 649760392,
+        "recovery_sec": 44.37
       }
     },
     "status": "passed"

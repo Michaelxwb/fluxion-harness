@@ -1,6 +1,6 @@
 # HELP agent_runs_total Agent runs by agent key and outcome
 # TYPE agent_runs_total counter
-agent_runs_total{agent="delivery-agent-70bceaaa",status="COMPLETED"} 1
+agent_runs_total{agent="delivery-agent-2f5f6b65",status="COMPLETED"} 1
 # HELP artifact_bytes_total Artifact bytes written by artifact type
 # TYPE artifact_bytes_total counter
 # HELP background_result_late_discarded_total Late tool results whose prepared artifacts were discarded after a failed or partial commit
@@ -27,11 +27,11 @@ db_commit_seconds_count 2330
 # TYPE db_commit_seconds_le_100ms counter
 db_commit_seconds_le_100ms 2330
 # TYPE db_commit_seconds_le_10ms counter
-db_commit_seconds_le_10ms 2328
+db_commit_seconds_le_10ms 2330
 # TYPE db_commit_seconds_le_10s counter
 db_commit_seconds_le_10s 2330
 # TYPE db_commit_seconds_le_1ms counter
-db_commit_seconds_le_1ms 2106
+db_commit_seconds_le_1ms 2118
 # TYPE db_commit_seconds_le_1s counter
 db_commit_seconds_le_1s 2330
 # TYPE db_commit_seconds_le_20ms counter
@@ -39,7 +39,7 @@ db_commit_seconds_le_20ms 2330
 # TYPE db_commit_seconds_le_250ms counter
 db_commit_seconds_le_250ms 2330
 # TYPE db_commit_seconds_le_2ms counter
-db_commit_seconds_le_2ms 2321
+db_commit_seconds_le_2ms 2323
 # TYPE db_commit_seconds_le_2s counter
 db_commit_seconds_le_2s 2330
 # TYPE db_commit_seconds_le_30s counter
@@ -47,88 +47,88 @@ db_commit_seconds_le_30s 2330
 # TYPE db_commit_seconds_le_500ms counter
 db_commit_seconds_le_500ms 2330
 # TYPE db_commit_seconds_le_500us counter
-db_commit_seconds_le_500us 497
+db_commit_seconds_le_500us 597
 # TYPE db_commit_seconds_le_50ms counter
 db_commit_seconds_le_50ms 2330
 # TYPE db_commit_seconds_le_5ms counter
-db_commit_seconds_le_5ms 2328
+db_commit_seconds_le_5ms 2330
 # TYPE db_commit_seconds_le_5s counter
 db_commit_seconds_le_5s 2330
 # TYPE db_commit_seconds_sum counter
-db_commit_seconds_sum 1.52005
+db_commit_seconds_sum 1.46776
 # HELP db_connection_hold_seconds Time a pooled database connection was checked out
 # TYPE db_connection_hold_seconds histogram
 # TYPE db_connection_hold_seconds_count counter
-db_connection_hold_seconds_count 3861
+db_connection_hold_seconds_count 3858
 # TYPE db_connection_hold_seconds_le_100ms counter
-db_connection_hold_seconds_le_100ms 3861
+db_connection_hold_seconds_le_100ms 3858
 # TYPE db_connection_hold_seconds_le_10ms counter
-db_connection_hold_seconds_le_10ms 3842
+db_connection_hold_seconds_le_10ms 3837
 # TYPE db_connection_hold_seconds_le_10s counter
-db_connection_hold_seconds_le_10s 3861
+db_connection_hold_seconds_le_10s 3858
 # TYPE db_connection_hold_seconds_le_1ms counter
-db_connection_hold_seconds_le_1ms 637
+db_connection_hold_seconds_le_1ms 650
 # TYPE db_connection_hold_seconds_le_1s counter
-db_connection_hold_seconds_le_1s 3861
+db_connection_hold_seconds_le_1s 3858
 # TYPE db_connection_hold_seconds_le_20ms counter
-db_connection_hold_seconds_le_20ms 3856
+db_connection_hold_seconds_le_20ms 3852
 # TYPE db_connection_hold_seconds_le_250ms counter
-db_connection_hold_seconds_le_250ms 3861
+db_connection_hold_seconds_le_250ms 3858
 # TYPE db_connection_hold_seconds_le_2ms counter
-db_connection_hold_seconds_le_2ms 1959
+db_connection_hold_seconds_le_2ms 2005
 # TYPE db_connection_hold_seconds_le_2s counter
-db_connection_hold_seconds_le_2s 3861
+db_connection_hold_seconds_le_2s 3858
 # TYPE db_connection_hold_seconds_le_30s counter
-db_connection_hold_seconds_le_30s 3861
+db_connection_hold_seconds_le_30s 3858
 # TYPE db_connection_hold_seconds_le_500ms counter
-db_connection_hold_seconds_le_500ms 3861
+db_connection_hold_seconds_le_500ms 3858
 # TYPE db_connection_hold_seconds_le_50ms counter
-db_connection_hold_seconds_le_50ms 3861
+db_connection_hold_seconds_le_50ms 3857
 # TYPE db_connection_hold_seconds_le_5ms counter
-db_connection_hold_seconds_le_5ms 3711
+db_connection_hold_seconds_le_5ms 3715
 # TYPE db_connection_hold_seconds_le_5s counter
-db_connection_hold_seconds_le_5s 3861
+db_connection_hold_seconds_le_5s 3858
 # TYPE db_connection_hold_seconds_sum counter
-db_connection_hold_seconds_sum 9.36583
+db_connection_hold_seconds_sum 9.25395
 # HELP db_pool_checked_out Database connections currently checked out
 # TYPE db_pool_checked_out gauge
 db_pool_checked_out 0
 # HELP db_pool_checkout_seconds Time spent waiting for a pooled database connection
 # TYPE db_pool_checkout_seconds histogram
 # TYPE db_pool_checkout_seconds_count counter
-db_pool_checkout_seconds_count 3856
+db_pool_checkout_seconds_count 3852
 # TYPE db_pool_checkout_seconds_le_100ms counter
-db_pool_checkout_seconds_le_100ms 3856
+db_pool_checkout_seconds_le_100ms 3852
 # TYPE db_pool_checkout_seconds_le_10ms counter
-db_pool_checkout_seconds_le_10ms 3853
+db_pool_checkout_seconds_le_10ms 3849
 # TYPE db_pool_checkout_seconds_le_10s counter
-db_pool_checkout_seconds_le_10s 3856
+db_pool_checkout_seconds_le_10s 3852
 # TYPE db_pool_checkout_seconds_le_1ms counter
-db_pool_checkout_seconds_le_1ms 3853
+db_pool_checkout_seconds_le_1ms 3849
 # TYPE db_pool_checkout_seconds_le_1s counter
-db_pool_checkout_seconds_le_1s 3856
+db_pool_checkout_seconds_le_1s 3852
 # TYPE db_pool_checkout_seconds_le_20ms counter
-db_pool_checkout_seconds_le_20ms 3855
+db_pool_checkout_seconds_le_20ms 3850
 # TYPE db_pool_checkout_seconds_le_250ms counter
-db_pool_checkout_seconds_le_250ms 3856
+db_pool_checkout_seconds_le_250ms 3852
 # TYPE db_pool_checkout_seconds_le_2ms counter
-db_pool_checkout_seconds_le_2ms 3853
+db_pool_checkout_seconds_le_2ms 3849
 # TYPE db_pool_checkout_seconds_le_2s counter
-db_pool_checkout_seconds_le_2s 3856
+db_pool_checkout_seconds_le_2s 3852
 # TYPE db_pool_checkout_seconds_le_30s counter
-db_pool_checkout_seconds_le_30s 3856
+db_pool_checkout_seconds_le_30s 3852
 # TYPE db_pool_checkout_seconds_le_500ms counter
-db_pool_checkout_seconds_le_500ms 3856
+db_pool_checkout_seconds_le_500ms 3852
 # TYPE db_pool_checkout_seconds_le_500us counter
-db_pool_checkout_seconds_le_500us 3853
+db_pool_checkout_seconds_le_500us 3849
 # TYPE db_pool_checkout_seconds_le_50ms counter
-db_pool_checkout_seconds_le_50ms 3855
+db_pool_checkout_seconds_le_50ms 3851
 # TYPE db_pool_checkout_seconds_le_5ms counter
-db_pool_checkout_seconds_le_5ms 3853
+db_pool_checkout_seconds_le_5ms 3849
 # TYPE db_pool_checkout_seconds_le_5s counter
-db_pool_checkout_seconds_le_5s 3856
+db_pool_checkout_seconds_le_5s 3852
 # TYPE db_pool_checkout_seconds_sum counter
-db_pool_checkout_seconds_sum 0.104712
+db_pool_checkout_seconds_sum 0.115963
 # HELP db_pool_size Open database connections held by the pool
 # TYPE db_pool_size gauge
 db_pool_size 10
@@ -139,8 +139,8 @@ db_statements_total{service="agent-runtime",stage="admission"} 43
 db_statements_total{service="agent-runtime",stage="api"} 1
 db_statements_total{service="agent-runtime",stage="bg:capacity"} 1
 db_statements_total{service="agent-runtime",stage="bg:delivery"} 30
-db_statements_total{service="agent-runtime",stage="bg:tail"} 1174
-db_statements_total{service="agent-runtime",stage="bg:unlabeled"} 250
+db_statements_total{service="agent-runtime",stage="bg:tail"} 1173
+db_statements_total{service="agent-runtime",stage="bg:unlabeled"} 255
 db_statements_total{service="agent-runtime",stage="event"} 3878
 db_statements_total{service="agent-runtime",stage="finalize"} 24
 db_statements_total{service="agent-runtime",stage="turn"} 6962
@@ -154,8 +154,8 @@ db_transactions_total{service="agent-runtime",stage="admission"} 2
 db_transactions_total{service="agent-runtime",stage="api"} 1
 db_transactions_total{service="agent-runtime",stage="bg:capacity"} 1
 db_transactions_total{service="agent-runtime",stage="bg:delivery"} 28
-db_transactions_total{service="agent-runtime",stage="bg:tail"} 1174
-db_transactions_total{service="agent-runtime",stage="bg:unlabeled"} 186
+db_transactions_total{service="agent-runtime",stage="bg:tail"} 1173
+db_transactions_total{service="agent-runtime",stage="bg:unlabeled"} 187
 db_transactions_total{service="agent-runtime",stage="event"} 582
 db_transactions_total{service="agent-runtime",stage="finalize"} 1
 db_transactions_total{service="agent-runtime",stage="turn"} 1872
@@ -177,7 +177,7 @@ event_batch_clock_seconds_le_10ms 582
 # TYPE event_batch_clock_seconds_le_10s counter
 event_batch_clock_seconds_le_10s 582
 # TYPE event_batch_clock_seconds_le_1ms counter
-event_batch_clock_seconds_le_1ms 582
+event_batch_clock_seconds_le_1ms 581
 # TYPE event_batch_clock_seconds_le_1s counter
 event_batch_clock_seconds_le_1s 582
 # TYPE event_batch_clock_seconds_le_20ms counter
@@ -185,7 +185,7 @@ event_batch_clock_seconds_le_20ms 582
 # TYPE event_batch_clock_seconds_le_250ms counter
 event_batch_clock_seconds_le_250ms 582
 # TYPE event_batch_clock_seconds_le_2ms counter
-event_batch_clock_seconds_le_2ms 582
+event_batch_clock_seconds_le_2ms 581
 # TYPE event_batch_clock_seconds_le_2s counter
 event_batch_clock_seconds_le_2s 582
 # TYPE event_batch_clock_seconds_le_30s counter
@@ -193,7 +193,7 @@ event_batch_clock_seconds_le_30s 582
 # TYPE event_batch_clock_seconds_le_500ms counter
 event_batch_clock_seconds_le_500ms 582
 # TYPE event_batch_clock_seconds_le_500us counter
-event_batch_clock_seconds_le_500us 577
+event_batch_clock_seconds_le_500us 578
 # TYPE event_batch_clock_seconds_le_50ms counter
 event_batch_clock_seconds_le_50ms 582
 # TYPE event_batch_clock_seconds_le_5ms counter
@@ -201,7 +201,7 @@ event_batch_clock_seconds_le_5ms 582
 # TYPE event_batch_clock_seconds_le_5s counter
 event_batch_clock_seconds_le_5s 582
 # TYPE event_batch_clock_seconds_sum counter
-event_batch_clock_seconds_sum 0.149025
+event_batch_clock_seconds_sum 0.149107
 # HELP event_batch_commit_seconds Event batcher COMMIT
 # TYPE event_batch_commit_seconds histogram
 # TYPE event_batch_commit_seconds_count counter
@@ -213,7 +213,7 @@ event_batch_commit_seconds_le_10ms 582
 # TYPE event_batch_commit_seconds_le_10s counter
 event_batch_commit_seconds_le_10s 582
 # TYPE event_batch_commit_seconds_le_1ms counter
-event_batch_commit_seconds_le_1ms 569
+event_batch_commit_seconds_le_1ms 530
 # TYPE event_batch_commit_seconds_le_1s counter
 event_batch_commit_seconds_le_1s 582
 # TYPE event_batch_commit_seconds_le_20ms counter
@@ -221,7 +221,7 @@ event_batch_commit_seconds_le_20ms 582
 # TYPE event_batch_commit_seconds_le_250ms counter
 event_batch_commit_seconds_le_250ms 582
 # TYPE event_batch_commit_seconds_le_2ms counter
-event_batch_commit_seconds_le_2ms 580
+event_batch_commit_seconds_le_2ms 581
 # TYPE event_batch_commit_seconds_le_2s counter
 event_batch_commit_seconds_le_2s 582
 # TYPE event_batch_commit_seconds_le_30s counter
@@ -229,7 +229,7 @@ event_batch_commit_seconds_le_30s 582
 # TYPE event_batch_commit_seconds_le_500ms counter
 event_batch_commit_seconds_le_500ms 582
 # TYPE event_batch_commit_seconds_le_500us counter
-event_batch_commit_seconds_le_500us 2
+event_batch_commit_seconds_le_500us 18
 # TYPE event_batch_commit_seconds_le_50ms counter
 event_batch_commit_seconds_le_50ms 582
 # TYPE event_batch_commit_seconds_le_5ms counter
@@ -237,7 +237,7 @@ event_batch_commit_seconds_le_5ms 582
 # TYPE event_batch_commit_seconds_le_5s counter
 event_batch_commit_seconds_le_5s 582
 # TYPE event_batch_commit_seconds_sum counter
-event_batch_commit_seconds_sum 0.411943
+event_batch_commit_seconds_sum 0.426042
 # HELP event_batch_continuation_lock_seconds Event batcher continuation row lock wait
 # TYPE event_batch_continuation_lock_seconds histogram
 # TYPE event_batch_continuation_lock_seconds_count counter
@@ -249,7 +249,7 @@ event_batch_continuation_lock_seconds_le_10ms 582
 # TYPE event_batch_continuation_lock_seconds_le_10s counter
 event_batch_continuation_lock_seconds_le_10s 582
 # TYPE event_batch_continuation_lock_seconds_le_1ms counter
-event_batch_continuation_lock_seconds_le_1ms 579
+event_batch_continuation_lock_seconds_le_1ms 581
 # TYPE event_batch_continuation_lock_seconds_le_1s counter
 event_batch_continuation_lock_seconds_le_1s 582
 # TYPE event_batch_continuation_lock_seconds_le_20ms counter
@@ -257,7 +257,7 @@ event_batch_continuation_lock_seconds_le_20ms 582
 # TYPE event_batch_continuation_lock_seconds_le_250ms counter
 event_batch_continuation_lock_seconds_le_250ms 582
 # TYPE event_batch_continuation_lock_seconds_le_2ms counter
-event_batch_continuation_lock_seconds_le_2ms 581
+event_batch_continuation_lock_seconds_le_2ms 582
 # TYPE event_batch_continuation_lock_seconds_le_2s counter
 event_batch_continuation_lock_seconds_le_2s 582
 # TYPE event_batch_continuation_lock_seconds_le_30s counter
@@ -265,7 +265,7 @@ event_batch_continuation_lock_seconds_le_30s 582
 # TYPE event_batch_continuation_lock_seconds_le_500ms counter
 event_batch_continuation_lock_seconds_le_500ms 582
 # TYPE event_batch_continuation_lock_seconds_le_500us counter
-event_batch_continuation_lock_seconds_le_500us 568
+event_batch_continuation_lock_seconds_le_500us 577
 # TYPE event_batch_continuation_lock_seconds_le_50ms counter
 event_batch_continuation_lock_seconds_le_50ms 582
 # TYPE event_batch_continuation_lock_seconds_le_5ms counter
@@ -273,7 +273,7 @@ event_batch_continuation_lock_seconds_le_5ms 582
 # TYPE event_batch_continuation_lock_seconds_le_5s counter
 event_batch_continuation_lock_seconds_le_5s 582
 # TYPE event_batch_continuation_lock_seconds_sum counter
-event_batch_continuation_lock_seconds_sum 0.189576
+event_batch_continuation_lock_seconds_sum 0.183738
 # HELP event_batch_conversation_bucket Batches by conversation count bucket
 # TYPE event_batch_conversation_bucket counter
 event_batch_conversation_bucket{bucket="1"} 582
@@ -288,7 +288,7 @@ event_batch_conversation_lock_seconds_le_10ms 582
 # TYPE event_batch_conversation_lock_seconds_le_10s counter
 event_batch_conversation_lock_seconds_le_10s 582
 # TYPE event_batch_conversation_lock_seconds_le_1ms counter
-event_batch_conversation_lock_seconds_le_1ms 52
+event_batch_conversation_lock_seconds_le_1ms 63
 # TYPE event_batch_conversation_lock_seconds_le_1s counter
 event_batch_conversation_lock_seconds_le_1s 582
 # TYPE event_batch_conversation_lock_seconds_le_20ms counter
@@ -310,7 +310,7 @@ event_batch_conversation_lock_seconds_le_5ms 582
 # TYPE event_batch_conversation_lock_seconds_le_5s counter
 event_batch_conversation_lock_seconds_le_5s 582
 # TYPE event_batch_conversation_lock_seconds_sum counter
-event_batch_conversation_lock_seconds_sum 0.73581
+event_batch_conversation_lock_seconds_sum 0.727051
 # HELP event_batch_conversations Conversations in the last event batch
 # TYPE event_batch_conversations gauge
 event_batch_conversations 1
@@ -327,7 +327,7 @@ event_batch_flush_seconds_count 582
 # TYPE event_batch_flush_seconds_le_100ms counter
 event_batch_flush_seconds_le_100ms 582
 # TYPE event_batch_flush_seconds_le_10ms counter
-event_batch_flush_seconds_le_10ms 581
+event_batch_flush_seconds_le_10ms 578
 # TYPE event_batch_flush_seconds_le_10s counter
 event_batch_flush_seconds_le_10s 582
 # TYPE event_batch_flush_seconds_le_1s counter
@@ -345,11 +345,11 @@ event_batch_flush_seconds_le_500ms 582
 # TYPE event_batch_flush_seconds_le_50ms counter
 event_batch_flush_seconds_le_50ms 582
 # TYPE event_batch_flush_seconds_le_5ms counter
-event_batch_flush_seconds_le_5ms 416
+event_batch_flush_seconds_le_5ms 435
 # TYPE event_batch_flush_seconds_le_5s counter
 event_batch_flush_seconds_le_5s 582
 # TYPE event_batch_flush_seconds_sum counter
-event_batch_flush_seconds_sum 2.67776
+event_batch_flush_seconds_sum 2.65819
 # HELP event_batch_flushes_total Event batch flush count
 # TYPE event_batch_flushes_total counter
 event_batch_flushes_total 582
@@ -364,7 +364,7 @@ event_batch_insert_seconds_le_10ms 582
 # TYPE event_batch_insert_seconds_le_10s counter
 event_batch_insert_seconds_le_10s 582
 # TYPE event_batch_insert_seconds_le_1ms counter
-event_batch_insert_seconds_le_1ms 414
+event_batch_insert_seconds_le_1ms 422
 # TYPE event_batch_insert_seconds_le_1s counter
 event_batch_insert_seconds_le_1s 582
 # TYPE event_batch_insert_seconds_le_20ms counter
@@ -372,7 +372,7 @@ event_batch_insert_seconds_le_20ms 582
 # TYPE event_batch_insert_seconds_le_250ms counter
 event_batch_insert_seconds_le_250ms 582
 # TYPE event_batch_insert_seconds_le_2ms counter
-event_batch_insert_seconds_le_2ms 578
+event_batch_insert_seconds_le_2ms 581
 # TYPE event_batch_insert_seconds_le_2s counter
 event_batch_insert_seconds_le_2s 582
 # TYPE event_batch_insert_seconds_le_30s counter
@@ -380,7 +380,7 @@ event_batch_insert_seconds_le_30s 582
 # TYPE event_batch_insert_seconds_le_500ms counter
 event_batch_insert_seconds_le_500ms 582
 # TYPE event_batch_insert_seconds_le_500us counter
-event_batch_insert_seconds_le_500us 214
+event_batch_insert_seconds_le_500us 221
 # TYPE event_batch_insert_seconds_le_50ms counter
 event_batch_insert_seconds_le_50ms 582
 # TYPE event_batch_insert_seconds_le_5ms counter
@@ -388,7 +388,7 @@ event_batch_insert_seconds_le_5ms 582
 # TYPE event_batch_insert_seconds_le_5s counter
 event_batch_insert_seconds_le_5s 582
 # TYPE event_batch_insert_seconds_sum counter
-event_batch_insert_seconds_sum 0.425883
+event_batch_insert_seconds_sum 0.412279
 # HELP event_batch_lock_seconds Event batcher source lock wait (total)
 # TYPE event_batch_lock_seconds histogram
 # TYPE event_batch_lock_seconds_count counter
@@ -406,7 +406,7 @@ event_batch_lock_seconds_le_20ms 582
 # TYPE event_batch_lock_seconds_le_250ms counter
 event_batch_lock_seconds_le_250ms 582
 # TYPE event_batch_lock_seconds_le_2ms counter
-event_batch_lock_seconds_le_2ms 326
+event_batch_lock_seconds_le_2ms 345
 # TYPE event_batch_lock_seconds_le_2s counter
 event_batch_lock_seconds_le_2s 582
 # TYPE event_batch_lock_seconds_le_30s counter
@@ -420,7 +420,7 @@ event_batch_lock_seconds_le_5ms 582
 # TYPE event_batch_lock_seconds_le_5s counter
 event_batch_lock_seconds_le_5s 582
 # TYPE event_batch_lock_seconds_sum counter
-event_batch_lock_seconds_sum 1.17025
+event_batch_lock_seconds_sum 1.15018
 # HELP event_batch_queue_depth Event batcher queue depth at flush start
 # TYPE event_batch_queue_depth gauge
 event_batch_queue_depth 0
@@ -474,7 +474,7 @@ event_batch_run_lock_seconds_le_10ms 582
 # TYPE event_batch_run_lock_seconds_le_10s counter
 event_batch_run_lock_seconds_le_10s 582
 # TYPE event_batch_run_lock_seconds_le_1ms counter
-event_batch_run_lock_seconds_le_1ms 579
+event_batch_run_lock_seconds_le_1ms 582
 # TYPE event_batch_run_lock_seconds_le_1s counter
 event_batch_run_lock_seconds_le_1s 582
 # TYPE event_batch_run_lock_seconds_le_20ms counter
@@ -490,7 +490,7 @@ event_batch_run_lock_seconds_le_30s 582
 # TYPE event_batch_run_lock_seconds_le_500ms counter
 event_batch_run_lock_seconds_le_500ms 582
 # TYPE event_batch_run_lock_seconds_le_500us counter
-event_batch_run_lock_seconds_le_500us 559
+event_batch_run_lock_seconds_le_500us 558
 # TYPE event_batch_run_lock_seconds_le_50ms counter
 event_batch_run_lock_seconds_le_50ms 582
 # TYPE event_batch_run_lock_seconds_le_5ms counter
@@ -498,7 +498,7 @@ event_batch_run_lock_seconds_le_5ms 582
 # TYPE event_batch_run_lock_seconds_le_5s counter
 event_batch_run_lock_seconds_le_5s 582
 # TYPE event_batch_run_lock_seconds_sum counter
-event_batch_run_lock_seconds_sum 0.214714
+event_batch_run_lock_seconds_sum 0.210349
 # HELP event_batch_runs Runs in the last event batch
 # TYPE event_batch_runs gauge
 event_batch_runs 1
@@ -516,7 +516,7 @@ event_batch_seq_seconds_le_10ms 582
 # TYPE event_batch_seq_seconds_le_10s counter
 event_batch_seq_seconds_le_10s 582
 # TYPE event_batch_seq_seconds_le_1ms counter
-event_batch_seq_seconds_le_1ms 562
+event_batch_seq_seconds_le_1ms 567
 # TYPE event_batch_seq_seconds_le_1s counter
 event_batch_seq_seconds_le_1s 582
 # TYPE event_batch_seq_seconds_le_20ms counter
@@ -532,15 +532,15 @@ event_batch_seq_seconds_le_30s 582
 # TYPE event_batch_seq_seconds_le_500ms counter
 event_batch_seq_seconds_le_500ms 582
 # TYPE event_batch_seq_seconds_le_500us counter
-event_batch_seq_seconds_le_500us 39
+event_batch_seq_seconds_le_500us 51
 # TYPE event_batch_seq_seconds_le_50ms counter
 event_batch_seq_seconds_le_50ms 582
 # TYPE event_batch_seq_seconds_le_5ms counter
-event_batch_seq_seconds_le_5ms 581
+event_batch_seq_seconds_le_5ms 577
 # TYPE event_batch_seq_seconds_le_5s counter
 event_batch_seq_seconds_le_5s 582
 # TYPE event_batch_seq_seconds_sum counter
-event_batch_seq_seconds_sum 0.404954
+event_batch_seq_seconds_sum 0.407221
 # HELP event_batch_size Last event batch size (events per flush)
 # TYPE event_batch_size gauge
 event_batch_size 1
@@ -551,7 +551,7 @@ event_batch_wait_seconds_count 968
 # TYPE event_batch_wait_seconds_le_100ms counter
 event_batch_wait_seconds_le_100ms 968
 # TYPE event_batch_wait_seconds_le_10ms counter
-event_batch_wait_seconds_le_10ms 967
+event_batch_wait_seconds_le_10ms 960
 # TYPE event_batch_wait_seconds_le_10s counter
 event_batch_wait_seconds_le_10s 968
 # TYPE event_batch_wait_seconds_le_1s counter
@@ -569,11 +569,11 @@ event_batch_wait_seconds_le_500ms 968
 # TYPE event_batch_wait_seconds_le_50ms counter
 event_batch_wait_seconds_le_50ms 968
 # TYPE event_batch_wait_seconds_le_5ms counter
-event_batch_wait_seconds_le_5ms 541
+event_batch_wait_seconds_le_5ms 563
 # TYPE event_batch_wait_seconds_le_5s counter
 event_batch_wait_seconds_le_5s 968
 # TYPE event_batch_wait_seconds_sum counter
-event_batch_wait_seconds_sum 4.69974
+event_batch_wait_seconds_sum 4.70703
 # HELP event_loop_lag_seconds Event loop lag measured as sleep overshoot
 # TYPE event_loop_lag_seconds histogram
 # HELP event_stream_hint_total Event stream wakeup hints by status (ok/degraded)
@@ -581,7 +581,7 @@ event_batch_wait_seconds_sum 4.69974
 # HELP event_tail_hub_total Shared event tail hub by bounded outcome (wakeup/fallback/cursor/rebuild)
 # TYPE event_tail_hub_total counter
 event_tail_hub_total{outcome="fallback_poll"} 3
-event_tail_hub_total{outcome="wakeup"} 1168
+event_tail_hub_total{outcome="wakeup"} 1167
 # HELP execution_slot_reclaim_total Stale local executions reclaimed by the slot supervisor
 # TYPE execution_slot_reclaim_total counter
 # HELP experience_replay_total Two-arm replay decisions by result
@@ -651,13 +651,13 @@ model_call_seconds_le_100ms{stage="select"} 195
 model_call_seconds_le_100ms{stage="total"} 195
 model_call_seconds_le_100ms{stage="upstream"} 195
 # TYPE model_call_seconds_le_10ms counter
-model_call_seconds_le_10ms{stage="allocate"} 194
+model_call_seconds_le_10ms{stage="allocate"} 193
 model_call_seconds_le_10ms{stage="credentials"} 194
 model_call_seconds_le_10ms{stage="project_running"} 195
-model_call_seconds_le_10ms{stage="reserve"} 194
-model_call_seconds_le_10ms{stage="reserve_total"} 194
-model_call_seconds_le_10ms{stage="select"} 194
-model_call_seconds_le_10ms{stage="upstream"} 51
+model_call_seconds_le_10ms{stage="reserve"} 193
+model_call_seconds_le_10ms{stage="reserve_total"} 193
+model_call_seconds_le_10ms{stage="select"} 193
+model_call_seconds_le_10ms{stage="upstream"} 52
 # TYPE model_call_seconds_le_10s counter
 model_call_seconds_le_10s{stage="allocate"} 195
 model_call_seconds_le_10s{stage="credentials"} 195
@@ -679,14 +679,14 @@ model_call_seconds_le_1s{stage="select"} 195
 model_call_seconds_le_1s{stage="total"} 195
 model_call_seconds_le_1s{stage="upstream"} 195
 # TYPE model_call_seconds_le_20ms counter
-model_call_seconds_le_20ms{stage="allocate"} 195
+model_call_seconds_le_20ms{stage="allocate"} 194
 model_call_seconds_le_20ms{stage="credentials"} 194
 model_call_seconds_le_20ms{stage="project_running"} 195
-model_call_seconds_le_20ms{stage="reserve"} 195
-model_call_seconds_le_20ms{stage="reserve_total"} 195
-model_call_seconds_le_20ms{stage="select"} 195
-model_call_seconds_le_20ms{stage="total"} 123
-model_call_seconds_le_20ms{stage="upstream"} 195
+model_call_seconds_le_20ms{stage="reserve"} 194
+model_call_seconds_le_20ms{stage="reserve_total"} 194
+model_call_seconds_le_20ms{stage="select"} 194
+model_call_seconds_le_20ms{stage="total"} 128
+model_call_seconds_le_20ms{stage="upstream"} 194
 # TYPE model_call_seconds_le_250ms counter
 model_call_seconds_le_250ms{stage="allocate"} 195
 model_call_seconds_le_250ms{stage="credentials"} 195
@@ -734,15 +734,15 @@ model_call_seconds_le_50ms{stage="project_running"} 195
 model_call_seconds_le_50ms{stage="reserve"} 195
 model_call_seconds_le_50ms{stage="reserve_total"} 195
 model_call_seconds_le_50ms{stage="select"} 195
-model_call_seconds_le_50ms{stage="total"} 195
+model_call_seconds_le_50ms{stage="total"} 193
 model_call_seconds_le_50ms{stage="upstream"} 195
 # TYPE model_call_seconds_le_5ms counter
-model_call_seconds_le_5ms{stage="allocate"} 160
-model_call_seconds_le_5ms{stage="credentials"} 175
+model_call_seconds_le_5ms{stage="allocate"} 159
+model_call_seconds_le_5ms{stage="credentials"} 188
 model_call_seconds_le_5ms{stage="project_running"} 195
-model_call_seconds_le_5ms{stage="reserve"} 158
-model_call_seconds_le_5ms{stage="reserve_total"} 167
-model_call_seconds_le_5ms{stage="select"} 166
+model_call_seconds_le_5ms{stage="reserve"} 155
+model_call_seconds_le_5ms{stage="reserve_total"} 163
+model_call_seconds_le_5ms{stage="select"} 161
 # TYPE model_call_seconds_le_5s counter
 model_call_seconds_le_5s{stage="allocate"} 195
 model_call_seconds_le_5s{stage="credentials"} 195
@@ -753,14 +753,14 @@ model_call_seconds_le_5s{stage="select"} 195
 model_call_seconds_le_5s{stage="total"} 195
 model_call_seconds_le_5s{stage="upstream"} 195
 # TYPE model_call_seconds_sum counter
-model_call_seconds_sum{stage="allocate"} 0.910689
-model_call_seconds_sum{stage="credentials"} 0.913055
-model_call_seconds_sum{stage="project_running"} 0.000544831
-model_call_seconds_sum{stage="reserve"} 0.916153
-model_call_seconds_sum{stage="reserve_total"} 0.892406
-model_call_seconds_sum{stage="select"} 0.897281
-model_call_seconds_sum{stage="total"} 3.89624
-model_call_seconds_sum{stage="upstream"} 2.05791
+model_call_seconds_sum{stage="allocate"} 0.933543
+model_call_seconds_sum{stage="credentials"} 0.895947
+model_call_seconds_sum{stage="project_running"} 0.000820415
+model_call_seconds_sum{stage="reserve"} 0.939662
+model_call_seconds_sum{stage="reserve_total"} 0.914627
+model_call_seconds_sum{stage="select"} 0.919612
+model_call_seconds_sum{stage="total"} 3.9143
+model_call_seconds_sum{stage="upstream"} 2.06958
 # HELP model_capacity_sweep_total Expired active model leases marked UNKNOWN by the bounded sweep
 # TYPE model_capacity_sweep_total counter
 # HELP model_capacity_total Model capacity reservations by workload and outcome (RESERVED/REUSED or error code)
@@ -854,7 +854,6 @@ run_admission_create_stage_seconds_le_10s{stage="wake"} 1
 run_admission_create_stage_seconds_le_10s{stage="wake_head"} 1
 # TYPE run_admission_create_stage_seconds_le_1ms counter
 run_admission_create_stage_seconds_le_1ms{stage="attachments"} 1
-run_admission_create_stage_seconds_le_1ms{stage="commit"} 1
 run_admission_create_stage_seconds_le_1ms{stage="conversation"} 1
 run_admission_create_stage_seconds_le_1ms{stage="first_stmt"} 1
 run_admission_create_stage_seconds_le_1ms{stage="history_deferred"} 1
@@ -975,7 +974,6 @@ run_admission_create_stage_seconds_le_50ms{stage="wake_head"} 1
 run_admission_create_stage_seconds_le_5ms{stage="attachments"} 1
 run_admission_create_stage_seconds_le_5ms{stage="commit"} 1
 run_admission_create_stage_seconds_le_5ms{stage="conversation"} 1
-run_admission_create_stage_seconds_le_5ms{stage="counts"} 1
 run_admission_create_stage_seconds_le_5ms{stage="events"} 1
 run_admission_create_stage_seconds_le_5ms{stage="first_stmt"} 1
 run_admission_create_stage_seconds_le_5ms{stage="history_deferred"} 1
@@ -998,19 +996,19 @@ run_admission_create_stage_seconds_le_5s{stage="submission"} 1
 run_admission_create_stage_seconds_le_5s{stage="wake"} 1
 run_admission_create_stage_seconds_le_5s{stage="wake_head"} 1
 # TYPE run_admission_create_stage_seconds_sum counter
-run_admission_create_stage_seconds_sum{stage="attachments"} 8.2709e-05
-run_admission_create_stage_seconds_sum{stage="commit"} 0.000906625
-run_admission_create_stage_seconds_sum{stage="conversation"} 0.000139375
-run_admission_create_stage_seconds_sum{stage="counts"} 0.00484029
-run_admission_create_stage_seconds_sum{stage="events"} 0.00392308
-run_admission_create_stage_seconds_sum{stage="first_stmt"} 0.00024175
-run_admission_create_stage_seconds_sum{stage="history_deferred"} 6.25005e-07
-run_admission_create_stage_seconds_sum{stage="inserts"} 0.00343904
-run_admission_create_stage_seconds_sum{stage="memory"} 0.00905162
-run_admission_create_stage_seconds_sum{stage="policy"} 0.00758992
-run_admission_create_stage_seconds_sum{stage="submission"} 0.00214383
-run_admission_create_stage_seconds_sum{stage="wake"} 0.00175046
-run_admission_create_stage_seconds_sum{stage="wake_head"} 1.66008e-07
+run_admission_create_stage_seconds_sum{stage="attachments"} 7.7791e-05
+run_admission_create_stage_seconds_sum{stage="commit"} 0.00148388
+run_admission_create_stage_seconds_sum{stage="conversation"} 0.000147125
+run_admission_create_stage_seconds_sum{stage="counts"} 0.00516287
+run_admission_create_stage_seconds_sum{stage="events"} 0.00406533
+run_admission_create_stage_seconds_sum{stage="first_stmt"} 0.000229625
+run_admission_create_stage_seconds_sum{stage="history_deferred"} 7.50006e-07
+run_admission_create_stage_seconds_sum{stage="inserts"} 0.00355612
+run_admission_create_stage_seconds_sum{stage="memory"} 0.00963579
+run_admission_create_stage_seconds_sum{stage="policy"} 0.00743663
+run_admission_create_stage_seconds_sum{stage="submission"} 0.00200425
+run_admission_create_stage_seconds_sum{stage="wake"} 0.00186783
+run_admission_create_stage_seconds_sum{stage="wake_head"} 4.17e-07
 # HELP run_admission_stage_seconds Run admission split by stage (gate/precheck/materials/claim/write)
 # TYPE run_admission_stage_seconds histogram
 # TYPE run_admission_stage_seconds_count counter
@@ -1030,6 +1028,7 @@ run_admission_stage_seconds_le_100ms{stage="write"} 1
 # TYPE run_admission_stage_seconds_le_10ms counter
 run_admission_stage_seconds_le_10ms{stage="claim"} 1
 run_admission_stage_seconds_le_10ms{stage="gate"} 1
+run_admission_stage_seconds_le_10ms{stage="precheck"} 1
 run_admission_stage_seconds_le_10ms{stage="wait"} 1
 # TYPE run_admission_stage_seconds_le_10s counter
 run_admission_stage_seconds_le_10s{stage="claim"} 1
@@ -1111,10 +1110,10 @@ run_admission_stage_seconds_le_5s{stage="write"} 1
 # TYPE run_admission_stage_seconds_sum counter
 run_admission_stage_seconds_sum{stage="claim"} 0.001
 run_admission_stage_seconds_sum{stage="gate"} 0
-run_admission_stage_seconds_sum{stage="materials"} 0.019858
-run_admission_stage_seconds_sum{stage="precheck"} 0.0101167
+run_admission_stage_seconds_sum{stage="materials"} 0.0191388
+run_admission_stage_seconds_sum{stage="precheck"} 0.00976329
 run_admission_stage_seconds_sum{stage="wait"} 0
-run_admission_stage_seconds_sum{stage="write"} 0.039692
+run_admission_stage_seconds_sum{stage="write"} 0.041834
 # HELP run_admission_total Run admission outcomes (ACCEPTED or catalog error code)
 # TYPE run_admission_total counter
 run_admission_total{status="ACCEPTED"} 1
@@ -1125,13 +1124,13 @@ run_checkpoint_seconds_count 194
 # TYPE run_checkpoint_seconds_le_100ms counter
 run_checkpoint_seconds_le_100ms 194
 # TYPE run_checkpoint_seconds_le_10ms counter
-run_checkpoint_seconds_le_10ms 192
+run_checkpoint_seconds_le_10ms 193
 # TYPE run_checkpoint_seconds_le_10s counter
 run_checkpoint_seconds_le_10s 194
 # TYPE run_checkpoint_seconds_le_1s counter
 run_checkpoint_seconds_le_1s 194
 # TYPE run_checkpoint_seconds_le_20ms counter
-run_checkpoint_seconds_le_20ms 193
+run_checkpoint_seconds_le_20ms 194
 # TYPE run_checkpoint_seconds_le_250ms counter
 run_checkpoint_seconds_le_250ms 194
 # TYPE run_checkpoint_seconds_le_2s counter
@@ -1143,11 +1142,11 @@ run_checkpoint_seconds_le_500ms 194
 # TYPE run_checkpoint_seconds_le_50ms counter
 run_checkpoint_seconds_le_50ms 194
 # TYPE run_checkpoint_seconds_le_5ms counter
-run_checkpoint_seconds_le_5ms 13
+run_checkpoint_seconds_le_5ms 28
 # TYPE run_checkpoint_seconds_le_5s counter
 run_checkpoint_seconds_le_5s 194
 # TYPE run_checkpoint_seconds_sum counter
-run_checkpoint_seconds_sum 1.15331
+run_checkpoint_seconds_sum 1.09139
 # HELP run_consume_seconds Run executor consumption split by stage (first_event/total/persist/wait)
 # TYPE run_consume_seconds histogram
 # TYPE run_consume_seconds_count counter
@@ -1181,10 +1180,10 @@ run_consume_seconds_le_50ms{stage="first_event"} 1
 run_consume_seconds_le_5s{stage="first_event"} 1
 run_consume_seconds_le_5s{stage="persist"} 1
 # TYPE run_consume_seconds_sum counter
-run_consume_seconds_sum{stage="first_event"} 0.011
-run_consume_seconds_sum{stage="persist"} 2.77289
-run_consume_seconds_sum{stage="total"} 16.99
-run_consume_seconds_sum{stage="wait"} 14.2172
+run_consume_seconds_sum{stage="first_event"} 0.015
+run_consume_seconds_sum{stage="persist"} 2.75181
+run_consume_seconds_sum{stage="total"} 16.6757
+run_consume_seconds_sum{stage="wait"} 13.9239
 # HELP run_finalize_seconds Run terminal finalization duration
 # TYPE run_finalize_seconds histogram
 # TYPE run_finalize_seconds_count counter
@@ -1208,7 +1207,7 @@ run_finalize_seconds_le_50ms 1
 # TYPE run_finalize_seconds_le_5s counter
 run_finalize_seconds_le_5s 1
 # TYPE run_finalize_seconds_sum counter
-run_finalize_seconds_sum 0.0340015
+run_finalize_seconds_sum 0.0389836
 # HELP run_finalize_stage_seconds Run terminal finalization split by stage
 # TYPE run_finalize_stage_seconds histogram
 # TYPE run_finalize_stage_seconds_count counter
@@ -1262,7 +1261,6 @@ run_finalize_stage_seconds_le_10s{stage="submission"} 1
 # TYPE run_finalize_stage_seconds_le_1ms counter
 run_finalize_stage_seconds_le_1ms{stage="activity"} 1
 run_finalize_stage_seconds_le_1ms{stage="cancel"} 1
-run_finalize_stage_seconds_le_1ms{stage="commit"} 1
 run_finalize_stage_seconds_le_1ms{stage="session_open"} 1
 # TYPE run_finalize_stage_seconds_le_1s counter
 run_finalize_stage_seconds_le_1s{stage="activity"} 1
@@ -1306,7 +1304,6 @@ run_finalize_stage_seconds_le_2ms{stage="cancel"} 1
 run_finalize_stage_seconds_le_2ms{stage="commit"} 1
 run_finalize_stage_seconds_le_2ms{stage="release"} 1
 run_finalize_stage_seconds_le_2ms{stage="session_open"} 1
-run_finalize_stage_seconds_le_2ms{stage="submission"} 1
 # TYPE run_finalize_stage_seconds_le_2s counter
 run_finalize_stage_seconds_le_2s{stage="activity"} 1
 run_finalize_stage_seconds_le_2s{stage="cancel"} 1
@@ -1365,7 +1362,6 @@ run_finalize_stage_seconds_le_5ms{stage="commit"} 1
 run_finalize_stage_seconds_le_5ms{stage="events"} 1
 run_finalize_stage_seconds_le_5ms{stage="lock"} 1
 run_finalize_stage_seconds_le_5ms{stage="release"} 1
-run_finalize_stage_seconds_le_5ms{stage="run_cas"} 1
 run_finalize_stage_seconds_le_5ms{stage="session_open"} 1
 run_finalize_stage_seconds_le_5ms{stage="submission"} 1
 # TYPE run_finalize_stage_seconds_le_5s counter
@@ -1381,17 +1377,17 @@ run_finalize_stage_seconds_le_5s{stage="run_cas"} 1
 run_finalize_stage_seconds_le_5s{stage="session_open"} 1
 run_finalize_stage_seconds_le_5s{stage="submission"} 1
 # TYPE run_finalize_stage_seconds_sum counter
-run_finalize_stage_seconds_sum{stage="activity"} 0.000947625
-run_finalize_stage_seconds_sum{stage="cancel"} 2.9098e-07
-run_finalize_stage_seconds_sum{stage="commit"} 0.000857208
-run_finalize_stage_seconds_sum{stage="events"} 0.00204808
-run_finalize_stage_seconds_sum{stage="lock"} 0.00354958
-run_finalize_stage_seconds_sum{stage="memory"} 0.00592317
-run_finalize_stage_seconds_sum{stage="notification"} 0.00807079
-run_finalize_stage_seconds_sum{stage="release"} 0.00179392
-run_finalize_stage_seconds_sum{stage="run_cas"} 0.00471392
-run_finalize_stage_seconds_sum{stage="session_open"} 2.125e-05
-run_finalize_stage_seconds_sum{stage="submission"} 0.00188675
+run_finalize_stage_seconds_sum{stage="activity"} 0.000899209
+run_finalize_stage_seconds_sum{stage="cancel"} 4.58997e-07
+run_finalize_stage_seconds_sum{stage="commit"} 0.0015305
+run_finalize_stage_seconds_sum{stage="events"} 0.003621
+run_finalize_stage_seconds_sum{stage="lock"} 0.00372313
+run_finalize_stage_seconds_sum{stage="memory"} 0.00691737
+run_finalize_stage_seconds_sum{stage="notification"} 0.00915633
+run_finalize_stage_seconds_sum{stage="release"} 0.00187662
+run_finalize_stage_seconds_sum{stage="run_cas"} 0.00521238
+run_finalize_stage_seconds_sum{stage="session_open"} 1.75e-05
+run_finalize_stage_seconds_sum{stage="submission"} 0.00227504
 # HELP run_lease_renew_failures_total Execution lease renew failures/losses
 # TYPE run_lease_renew_failures_total counter
 # HELP run_lease_renew_seconds Execution lease renew duration
@@ -1403,7 +1399,7 @@ run_persist_event_seconds_count 582
 # TYPE run_persist_event_seconds_le_100ms counter
 run_persist_event_seconds_le_100ms 582
 # TYPE run_persist_event_seconds_le_10ms counter
-run_persist_event_seconds_le_10ms 580
+run_persist_event_seconds_le_10ms 578
 # TYPE run_persist_event_seconds_le_10s counter
 run_persist_event_seconds_le_10s 582
 # TYPE run_persist_event_seconds_le_1s counter
@@ -1421,11 +1417,11 @@ run_persist_event_seconds_le_500ms 582
 # TYPE run_persist_event_seconds_le_50ms counter
 run_persist_event_seconds_le_50ms 582
 # TYPE run_persist_event_seconds_le_5ms counter
-run_persist_event_seconds_le_5ms 383
+run_persist_event_seconds_le_5ms 409
 # TYPE run_persist_event_seconds_le_5s counter
 run_persist_event_seconds_le_5s 582
 # TYPE run_persist_event_seconds_sum counter
-run_persist_event_seconds_sum 2.77289
+run_persist_event_seconds_sum 2.75181
 # HELP run_queue_timeout_total Runs that expired while waiting for an execution slot
 # TYPE run_queue_timeout_total counter
 # HELP run_reclaim_total Abandoned runs reaped back by the run reaper
@@ -1450,7 +1446,7 @@ runtime_maintenance_total{loop="control",status="ok"} 29
 runtime_maintenance_total{loop="deadline",status="ok"} 1
 runtime_maintenance_total{loop="delivery",status="ok"} 29
 runtime_maintenance_total{loop="late-results",status="ok"} 29
-runtime_maintenance_total{loop="memory",status="ok"} 30
+runtime_maintenance_total{loop="memory",status="ok"} 29
 runtime_maintenance_total{loop="resume",status="ok"} 29
 # HELP runtime_memory_job_queue Memory consolidation jobs by state
 # TYPE runtime_memory_job_queue gauge
@@ -1476,7 +1472,7 @@ runtime_wakeup_hint_total{event="timeout",topic="continuation"} 28
 runtime_wakeup_hint_total{event="timeout",topic="control"} 28
 runtime_wakeup_hint_total{event="timeout",topic="delivery"} 28
 runtime_wakeup_hint_total{event="timeout",topic="late_results"} 28
-runtime_wakeup_hint_total{event="timeout",topic="memory"} 28
+runtime_wakeup_hint_total{event="timeout",topic="memory"} 27
 runtime_wakeup_hint_total{event="woken",topic="memory"} 1
 # HELP sandbox_output_limit_total Skill executions terminated or rejected by an output limit
 # TYPE sandbox_output_limit_total counter
@@ -1501,7 +1497,7 @@ skill_execution_duration_seconds_le_500ms{source="ADMIN"} 2
 # TYPE skill_execution_duration_seconds_le_5s counter
 skill_execution_duration_seconds_le_5s{source="ADMIN"} 2
 # TYPE skill_execution_duration_seconds_sum counter
-skill_execution_duration_seconds_sum{source="ADMIN"} 0.722
+skill_execution_duration_seconds_sum{source="ADMIN"} 0.704
 # HELP skill_execution_total Skill sandbox executions by skill source and outcome
 # TYPE skill_execution_total counter
 skill_execution_total{source="ADMIN",status="SUCCEEDED"} 2
@@ -1510,7 +1506,7 @@ skill_execution_total{source="ADMIN",status="SUCCEEDED"} 2
 skill_invocation_guard_total{code="OK",status="PASSED"} 2
 # HELP skill_load_total Skill package loads by skill key and status
 # TYPE skill_load_total counter
-skill_load_total{skill="delivery-skill-e4297e19",status="OK"} 1
+skill_load_total{skill="delivery-skill-c4b4c730",status="OK"} 1
 # HELP skill_output_path_invalid_total Skill outputs rejected because the output path chain is unsafe
 # TYPE skill_output_path_invalid_total counter
 # HELP task_artifact_download_total Task artifact version resolutions by outcome (RESOLVED/REJECTED)
