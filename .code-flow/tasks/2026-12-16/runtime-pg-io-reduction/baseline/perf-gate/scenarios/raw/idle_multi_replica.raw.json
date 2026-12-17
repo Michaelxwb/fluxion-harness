@@ -2,10 +2,10 @@
   "scenario": "idle_multi_replica",
   "scenario_mode": "normal",
   "source": {
-    "revision": "08b069dc773eef22c3763c5841b936865b096b1b",
-    "digest": "f31de232d9f889f6bc8720428f3c9542c2c91e3022967ebf9dc78db13daa1448"
+    "revision": "0d87261df79864af41dccd9fbfada9d3190c8ea8",
+    "digest": "0826cc6996f5c6bccb34adc66f579147e158e99370b615ad9d0609bdd9adbef3"
   },
-  "captured_at": "2026-12-17T03:34:35.879150+00:00",
+  "captured_at": "2026-12-17T05:23:30.635951+00:00",
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
     "pg_block_size": 8192,
@@ -15,10 +15,10 @@
   "summary": {
     "status": "passed",
     "runtime_replicas": 2,
-    "idle_pg_queries": 775,
+    "idle_pg_queries": 759,
     "evidence_queries": 0,
-    "idle_sec": 10.054,
-    "idle_commits": 63,
+    "idle_sec": 10.083,
+    "idle_commits": 61,
     "maintenance_ticks": 100.0,
     "maintenance_failed": 0.0
   },
@@ -38,34 +38,22 @@
     "statements": [
       {
         "query": "BEGIN",
-        "calls": 300
+        "calls": 294
       },
       {
         "query": "ROLLBACK",
-        "calls": 241
+        "calls": 236
       },
       {
         "query": "COMMIT",
-        "calls": 59
+        "calls": 58
       },
       {
         "query": "SELECT statement_timestamp() AS statement_timestamp_1",
-        "calls": 26
+        "calls": 25
       },
       {
         "query": "SELECT runtime.tool_result_inbox.tenant_id, runtime.tool_result_inbox.event_id, runtime.tool_result_inbox.run_id, runtime.tool_result_inbox.task_execution_id, runtime.tool_result_inbox.operation_id, runtime.tool_result_inbox.task_id, runtime.tool_result_inbox.task_event_seq, runtime.tool_result_inbo",
-        "calls": 20
-      },
-      {
-        "query": "SELECT runtime.tool_control_outbox.tenant_id, runtime.tool_control_outbox.operation_id, runtime.tool_control_outbox.command, runtime.tool_control_outbox.status, runtime.tool_control_outbox.attempts, runtime.tool_control_outbox.not_before, runtime.tool_control_outbox.lease_owner, runtime.tool_control",
-        "calls": 20
-      },
-      {
-        "query": "SELECT runtime.memory_consolidation_job.tenant_id, runtime.memory_consolidation_job.run_id, runtime.memory_consolidation_job.snapshot_id, runtime.memory_consolidation_job.conversation_id, runtime.memory_consolidation_job.user_id, runtime.memory_consolidation_job.through_seq, runtime.memory_consolida",
-        "calls": 20
-      },
-      {
-        "query": "SELECT runtime.run_record.tenant_id, runtime.run_record.conversation_id, runtime.run_record.user_id, runtime.run_record.agent_id, runtime.run_record.task_family, runtime.run_record.snapshot_id, runtime.run_record.status, runtime.run_record.deadline_at, runtime.run_record.execution_epoch, runtime.run",
         "calls": 20
       },
       {
@@ -73,31 +61,47 @@
         "calls": 20
       },
       {
-        "query": "SELECT runtime.run_interrupt.id, runtime.run_interrupt.tenant_id, runtime.run_interrupt.run_id, runtime.run_interrupt.conversation_id \nFROM runtime.run_interrupt \nWHERE runtime.run_interrupt.interrupt_type = $1::VARCHAR AND runtime.run_interrupt.status = $2::VARCHAR AND runtime.run_interrupt.is_dele",
-        "calls": 10
+        "query": "SELECT runtime.tool_control_outbox.tenant_id, runtime.tool_control_outbox.operation_id, runtime.tool_control_outbox.command, runtime.tool_control_outbox.status, runtime.tool_control_outbox.attempts, runtime.tool_control_outbox.not_before, runtime.tool_control_outbox.lease_owner, runtime.tool_control",
+        "calls": 20
+      },
+      {
+        "query": "SELECT runtime.run_record.tenant_id, runtime.run_record.conversation_id, runtime.run_record.user_id, runtime.run_record.agent_id, runtime.run_record.task_family, runtime.run_record.snapshot_id, runtime.run_record.status, runtime.run_record.deadline_at, runtime.run_record.execution_epoch, runtime.run",
+        "calls": 20
+      },
+      {
+        "query": "SELECT runtime.memory_consolidation_job.tenant_id, runtime.memory_consolidation_job.run_id, runtime.memory_consolidation_job.snapshot_id, runtime.memory_consolidation_job.conversation_id, runtime.memory_consolidation_job.user_id, runtime.memory_consolidation_job.through_seq, runtime.memory_consolida",
+        "calls": 19
       },
       {
         "query": "SELECT task.runtime_result_outbox.tenant_id, task.runtime_result_outbox.event_id, task.runtime_result_outbox.task_id, task.runtime_result_outbox.task_event_id, task.runtime_result_outbox.operation_id, task.runtime_result_outbox.task_snapshot_hash, task.runtime_result_outbox.payload_json, task.runtim",
         "calls": 10
       },
       {
+        "query": "SELECT runtime.run_interrupt.id, runtime.run_interrupt.tenant_id, runtime.run_interrupt.run_id, runtime.run_interrupt.conversation_id \nFROM runtime.run_interrupt \nWHERE runtime.run_interrupt.interrupt_type = $1::VARCHAR AND runtime.run_interrupt.status = $2::VARCHAR AND runtime.run_interrupt.is_dele",
+        "calls": 9
+      },
+      {
         "query": "SELECT DISTINCT runtime.user_memory.tenant_id, runtime.user_memory.user_id \nFROM runtime.user_memory \nWHERE runtime.user_memory.is_deleted = $2 AND runtime.user_memory.expires_at <= statement_timestamp() ORDER BY runtime.user_memory.tenant_id, runtime.user_memory.user_id \n LIMIT $1::INTEGER",
-        "calls": 10
+        "calls": 9
       },
       {
         "query": "UPDATE runtime.learning_job SET status=$3, attempts=attempts+$4, lease_until=$1, update_time=now() WHERE id = (   SELECT id FROM runtime.learning_job    WHERE is_deleted=$5 AND (status=$6      OR (status=$7 AND lease_until < $2))    ORDER BY create_time FOR UPDATE SKIP LOCKED LIMIT $8 ) RETURNING id",
         "calls": 4
       },
       {
-        "query": "SELECT task.task_execution.id, task.task_execution.tenant_id, task.task_execution.schedule_id \nFROM task.task_execution \nWHERE (task.task_execution.status IN ($18::VARCHAR) AND task.task_execution.not_before <= $1::TIMESTAMP WITH TIME ZONE OR task.task_execution.status = $2::VARCHAR AND (task.task_e",
-        "calls": 2
-      },
-      {
         "query": "SELECT count(*) AS count_1 \nFROM task.task_execution \nWHERE (task.task_execution.status IN ($13::VARCHAR) AND task.task_execution.not_before <= statement_timestamp() OR task.task_execution.status = $1::VARCHAR AND (task.task_execution.wait_kind = $2::VARCHAR AND task.task_execution.not_before <= sta",
         "calls": 2
       },
       {
+        "query": "SELECT task.task_execution.tenant_id, task.task_execution.parent_id, task.task_execution.root_id, task.task_execution.item_key, task.task_execution.schedule_id, task.task_execution.schedule_fire_id, task.task_execution.schedule_revision_id, task.task_execution.immediate_route_id, task.task_execution",
+        "calls": 2
+      },
+      {
         "query": "UPDATE task.task_delivery SET status=$1::VARCHAR, lease_owner=$2::VARCHAR, lease_until=$3::TIMESTAMP WITH TIME ZONE, update_time=$4::TIMESTAMP WITH TIME ZONE WHERE task.task_delivery.id IN (SELECT task.task_delivery.id \nFROM task.task_delivery \nWHERE task.task_delivery.status = $5::VARCHAR AND task.",
+        "calls": 2
+      },
+      {
+        "query": "SELECT task.task_execution.id, task.task_execution.tenant_id, task.task_execution.schedule_id \nFROM task.task_execution \nWHERE (task.task_execution.status IN ($18::VARCHAR) AND task.task_execution.not_before <= $1::TIMESTAMP WITH TIME ZONE OR task.task_execution.status = $2::VARCHAR AND (task.task_e",
         "calls": 2
       },
       {
@@ -106,10 +110,6 @@
       },
       {
         "query": "SELECT DISTINCT task.message_outbox.tenant_id \nFROM task.message_outbox \nWHERE task.message_outbox.status IN ($3::VARCHAR, $4::VARCHAR) AND task.message_outbox.next_attempt_at <= $1::TIMESTAMP WITH TIME ZONE AND task.message_outbox.is_deleted IS false AND (task.message_outbox.lease_until IS NULL OR ",
-        "calls": 2
-      },
-      {
-        "query": "SELECT task.task_execution.tenant_id, task.task_execution.parent_id, task.task_execution.root_id, task.task_execution.item_key, task.task_execution.schedule_id, task.task_execution.schedule_fire_id, task.task_execution.schedule_revision_id, task.task_execution.immediate_route_id, task.task_execution",
         "calls": 2
       },
       {

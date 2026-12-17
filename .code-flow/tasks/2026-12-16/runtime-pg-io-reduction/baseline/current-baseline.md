@@ -237,3 +237,18 @@ uv run python .code-flow/tasks/2026-12-16/runtime-pg-io-reduction/baseline/run_p
   - 1000×1：1000/1000 受理并完成，系统错误率 0；admission P95 `1457.4ms`（基线 `1353.2ms`，10% 容差内）、first-delta P95 `4143.7ms`（基线 `7954.2ms`）、Runtime CPU `25.1%`（基线 `32.1%`）。
   - 其余场景：task_50x50 逻辑 IO `476.3MB`（-44.4%）；long_draft wall `77.6s`、活动事务年龄峰值 `4ms`；egress 逻辑 IO `264.3MB`、egress 8 次/artifact 登记 5 次不减少；idle_multi_replica `775` 查询/`63` commits、evidence 0；cleanup 50/122 收敛、retained 50 万恢复 `43.06s`、PG 断连恢复与 leader 切换/Redis Cluster 切主均 passed。
   - 说明：本地为共享开发机，采集期间多次因宿主负载波动出现尾延迟偶发抬升（语句数/事件数/完成率不变），上述为最终同一源码摘要下符合固定门禁阈值的一次完整真实采集；门禁策略、容差与基线未放宽。
+
+## 第七轮复核修复与最终证据重采（2026-12-17，生产源码摘要 `0826cc6996f5c6bccb34adc66f579147e158e99370b615ad9d0609bdd9adbef3`）
+
+- **PG-C29 已提交授权的并发误释放**：预占提交后本地授权过期只拒绝返回、不再调用 `release_unsent`；REUSED 分配或提交结果不确定的预占保留给过期/UNKNOWN 对账。新增真实 PG+Redis 提交后屏障并发复用回归：B 复用成功后 A 过期拒绝不得释放 B 的容量；executor 对 `reused=True` allocation 跳过未发送释放。
+- **PG-C30 未决 COMMIT 不再误判回滚**：模型预占、输出/Skill/Task 产物、Transcript 与工具结果外置在 COMMIT 抛出异常后仅以新短事务核实已提交行（确认后保留文件并恢复结果）；查询暂不可见或核实失败均保守保留文件/预占，交给既有 missing-evidence 恢复与对账机制，绝不删除可能已登记的文件或按 `NOT_SENT` 释放容量。提交前失败仍清理文件。
+- **PG-C31 取消传播**：提交期间抛出 `CancelledError` 且事实已提交时保留文件/容量但仍继续抛出取消；`save_registered` 先标记保留文件再传播取消；补充输出产物、工具结果、Task 产物取消传播回归。
+- **PG-C32 SSE 冷启动 CPU 遍历**：`refresh_run_states(force=False, tenant_id=..., run_id=...)` 锁外/锁内均 O(1) 检查目标缓存，只有仍缺失时才遍历缺失活跃 Run 批量查询；无目标调用使用观察版本号避免重复遍历，强制定时刷新保持原逻辑；100 Run/100 并发等待测试观察 `_watched_runs` 仅 1 次。
+- **PG-C33 函数职责收敛**：`_reserve_flow` 拆分为事务执行、提交异常判定、授权校验/结果构造；`save_registered`、`_commit_task_artifact`、`persist_round_results_with_session`、`transcripts.persist_with_session`、`_model_control_loop` 拆分辅助函数，列出函数均降至 50 行以内，正常路径 PG/Redis IO 预算不变。
+- **验证**：全部 58 个声明 pytest 文件 **452 passed**（含新增 C29/C30/C31/C32 回归）；相关产物/事件/模型容量/Worker/Console 套件单独通过；配置盘点已重生成。
+- **证据重采**：以最终源码 `0d87261d` / 摘要 `0826cc69...` 重采全部候选场景（单 Run×2、容量 400/600×3/800/1000 含 CPU、task_50x50、long_draft、egress、idle_multi_replica、pg_disconnect、cleanup/retained/recovery、cluster）；基线原始证据保留不覆盖。`verify_runtime_pg_io_perf_gate.py --manifest .../perf-gate-manifest.json` 在 `latency_tolerance_fraction=0.1` 下 **exit 0**（`normal_passed=true`、`fault_passed=true`），无失败项。
+  - 单 Run 2+2 中位数：逻辑 IO 8,503,556,084 → 4,561,810,983.25 bytes（**-46.35%**）；SQL 50,658.45 → 29,971.8（**-40.84%**）；事务 14,759.7 → 8,073.55（**-45.30%**）；WAL 3,066,933.55 → 2,803,984.75 bytes（**-8.57%**）；墙钟 33.088 → 17.255s（**-47.85%**）；成功率 100%、事件 1,131、审计 388、探针 388 未减少。
+  - 容量 400/600/800：admission P95 `69.3 / 107.1 / 178.8ms`（基线 `69.2 / 110.5 / 186.3ms`）；first-delta P95 `975.9 / 1078.4 / 1235.4ms`（基线 `1005.4 / 1133.2 / 1329.3ms`）；600 三组中位；`pytest_exitstatus=0`。
+  - 1000×1：1000/1000 受理并完成、系统错误率 0；admission P95 `706.9ms`（基线 `1353.2ms`）、first-delta P95 `2907.1ms`（基线 `7954.2ms`）、Runtime CPU `32.8%`（基线 `32.1%`）。
+  - 场景：task_50x50 逻辑 IO `494.7MB`、wall `4.1s`；long_draft wall `77.4s`、活动事务年龄峰值 `3ms`；egress 逻辑 IO `283.6MB`（-18.6%）、egress 8 次/artifact 5 次；idle_multi_replica `759` 查询/`61` commits、evidence 0；cleanup 50/122 收敛、retained 50 万恢复 `44.49s`、PG 断连恢复与 leader 切换/Redis Cluster 切主 passed。
+  - 说明：本地共享开发机仍存在宿主/PG 时钟毫秒级漂移与负载波动；`tests/agent_runtime/test_shared_egress_audit_store.py` 改用数据库 `now()` 作为查询基准以消除宿主/PG 时钟漂移导致的假失败；上述最终证据均在固定门禁阈值与同一源码摘要下通过，未放宽策略。
