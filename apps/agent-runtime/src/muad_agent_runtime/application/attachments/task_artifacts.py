@@ -314,7 +314,7 @@ async def _commit_task_artifact(
         )
         commit_attempted = True
         await session.commit()
-    except BaseException as exc:
+    except BaseException:
         if commit_attempted:
             verified = await verify_artifacts_committed(
                 session_factory or get_session_factory, [artifact_id]
