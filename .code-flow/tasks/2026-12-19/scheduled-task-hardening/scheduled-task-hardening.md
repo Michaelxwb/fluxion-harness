@@ -1123,7 +1123,7 @@
   - last-fires-lateral PASS exit=0
 ## TASK-016: 并发可靠性与故障注入专项验证
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-002, TASK-003, TASK-004, TASK-005, TASK-006, TASK-007, TASK-008, TASK-009, TASK-010, TASK-011, TASK-012, TASK-013, TASK-014, TASK-015, TASK-019
 - **Source**: scheduled-task-hardening.backend.design.md#3.4 不变量, #3.7.1 失败与副作用, #3.7.2 并发与一致性, #3.7.4 可靠性设计, #2.5.3 性能门禁（并发可靠性阶段）; PRD RULE-06/10/13
 - **Scenarios**: E-01, E-03, E-04, E-05, E-06, S-05, S-07, S-11
@@ -1171,11 +1171,11 @@
 
 ### Checklist
 
-- [ ] 编写/完善真实 PG 集成并发测试：多副本领取（正常无重复准入）、崩溃/租约过期接管、行锁等待与配额锁等待后租约过期零写入、生命周期竞态。
-- [ ] 编写/完善多槽计划冲突测试（Fire 与 Execution 唯一键预置/并发、整计划回滚、FIRE_CONFLICT/superseded、恒等式/枚举截断/工作日/DST/ONCE）。
-- [ ] 编写/完善预检竞争测试（含 MISFIRE+FIRE 计划零业务写入、当前 claim 复用、无热循环、跳过零 Console 调用）。
-- [ ] 编写/完善维护降级测试（错峰启动/ tick、全不可用/局部分区固定窗口累计扫描次数、Redis 恢复释放、取消/断连连接安全、CAS 无重复状态迁移）。
-- [ ] 编写/完善 E-01 真实轮换竞争、确认/配额并发回归；使用 `run_required_pytest.py` 严门禁运行（核对 executed/failed/skipped 计数，skip/缺 DB/缺迁移=ENV_BLOCKED 非通过，复用 acceptance 隔离，不改全局 pytest 默认）；保存命令/JUnit/证据，确认无残留进程/共享库污染，记录结果。
+- [x] 编写/完善真实 PG 集成并发测试：多副本领取（正常无重复准入）、崩溃/租约过期接管、行锁等待与配额锁等待后租约过期零写入、生命周期竞态。
+- [x] 编写/完善多槽计划冲突测试（Fire 与 Execution 唯一键预置/并发、整计划回滚、FIRE_CONFLICT/superseded、恒等式/枚举截断/工作日/DST/ONCE）。
+- [x] 编写/完善预检竞争测试（含 MISFIRE+FIRE 计划零业务写入、当前 claim 复用、无热循环、跳过零 Console 调用）。
+- [x] 编写/完善维护降级测试（错峰启动/ tick、全不可用/局部分区固定窗口累计扫描次数、Redis 恢复释放、取消/断连连接安全、CAS 无重复状态迁移）。
+- [x] 编写/完善 E-01 真实轮换竞争、确认/配额并发回归；使用 `run_required_pytest.py` 严门禁运行（核对 executed/failed/skipped 计数，skip/缺 DB/缺迁移=ENV_BLOCKED 非通过，复用 acceptance 隔离，不改全局 pytest 默认）；保存命令/JUnit/证据，确认无残留进程/共享库污染，记录结果。
 
 ### Spec Delta
 
@@ -1186,13 +1186,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T20:24:49.935Z] started tests=bfcdd5e607ce
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T20:29:23.217Z PASS commands=1/1 executed=1 deduped=0 elapsed=39652ms tests=bfcdd5e607ce head=95312fb59c60 dirty=1
+  - concurrency-reliability PASS exit=0
 ## TASK-017: 性能专项 S-11 完整 A/B、EXPLAIN、吞吐/P95/P99 与 11 项硬门禁证据
 
 - **Status**: draft
