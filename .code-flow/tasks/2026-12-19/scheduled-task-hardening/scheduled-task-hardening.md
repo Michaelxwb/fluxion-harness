@@ -1055,7 +1055,7 @@
   - draft-expiry-retention PASS exit=0
 ## TASK-015: FEAT-15 任务列表/详情最近 Fire 查询有界（LATERAL + 既有唯一索引）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-15, #3.7.3, #3.2 决策; PRD FEAT-15/RULE-13; RISK-10
 - **Scenarios**: S-10, S-11
@@ -1098,10 +1098,10 @@
 
 ### Checklist
 
-- [ ] 改写 `_last_fires` 与 detail 为 LATERAL 单行子查询，保留返回 DTO 映射与租户/删除过滤；确认参数化 SQL 与查询计划。
-- [ ] 用 TASK-001 基线数据做历史增长前后 EXPLAIN 对比，记录扫描行数/Buffer/耗时；确认既有唯一索引可用，不新增索引（或凭证据最小化）。
-- [ ] 新增测试覆盖最近 Fire 正确性、边界（无 Fire/多 Schedule/租户）、查询计划/扫描有界证据；回归 read_api。
-- [ ] 记录测试输出与 EXPLAIN 证据路径。
+- [x] 改写 `_last_fires` 与 detail 为 LATERAL 单行子查询，保留返回 DTO 映射与租户/删除过滤；确认参数化 SQL 与查询计划。
+- [x] 用 TASK-001 基线数据做历史增长前后 EXPLAIN 对比，记录扫描行数/Buffer/耗时；确认既有唯一索引可用，不新增索引（或凭证据最小化）。
+- [x] 新增测试覆盖最近 Fire 正确性、边界（无 Fire/多 Schedule/租户）、查询计划/扫描有界证据；回归 read_api。
+- [x] 记录测试输出与 EXPLAIN 证据路径。
 
 ### Spec Delta
 
@@ -1112,13 +1112,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T19:31:32.295Z] started tests=deb578bad9c0
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T19:36:27.679Z PASS commands=1/1 executed=1 deduped=0 elapsed=14227ms tests=deb578bad9c0 head=89e8864d3590 dirty=1
+  - last-fires-lateral PASS exit=0
 ## TASK-016: 并发可靠性与故障注入专项验证
 
 - **Status**: draft

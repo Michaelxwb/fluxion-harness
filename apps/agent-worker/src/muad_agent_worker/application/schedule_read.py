@@ -417,50 +417,94 @@ class ScheduleReadService:
     async def _last_fires(
         self, schedule_ids: Sequence[uuid.UUID], *, tenant_id: str
     ) -> dict[uuid.UUID, LastFireSummary]:
+        """每 Schedule 单次 LATERAL 查找最近 Fire（复用 `uq_schedule_fire_occurrence`）。"""
         if not schedule_ids:
             return {}
+        latest = (
+            select(
+                ScheduleFire.id.label("fire_id"),
+                ScheduleFire.scheduled_at.label("scheduled_at"),
+                ScheduleFire.status.label("fire_status"),
+                ScheduleFire.execution_id.label("fire_execution_id"),
+                ScheduleFire.missed_count.label("missed_count"),
+                ScheduleFire.dst_resolution.label("dst_resolution"),
+            )
+            .where(
+                ScheduleFire.tenant_id == tenant_id,
+                ScheduleFire.schedule_id == TaskSchedule.id,
+                ScheduleFire.is_deleted.is_(False),
+            )
+            .order_by(ScheduleFire.scheduled_at.desc(), ScheduleFire.id.desc())
+            .limit(1)
+            .lateral("latest_fire")
+        )
         rows = (
             await self._session.execute(
-                select(ScheduleFire, TaskExecution.status)
-                .outerjoin(TaskExecution, sa.and_(
-                    TaskExecution.id == ScheduleFire.execution_id,
-                    TaskExecution.tenant_id == ScheduleFire.tenant_id,
-                    TaskExecution.is_deleted.is_(False),
-                ))
-                .where(
-                    ScheduleFire.schedule_id.in_(list(schedule_ids)),
-                    ScheduleFire.tenant_id == tenant_id,
-                    ScheduleFire.is_deleted.is_(False),
+                select(
+                    TaskSchedule.id.label("schedule_id"),
+                    latest.c.fire_id,
+                    latest.c.scheduled_at,
+                    latest.c.fire_status,
+                    latest.c.fire_execution_id,
+                    latest.c.missed_count,
+                    latest.c.dst_resolution,
+                    TaskExecution.status.label("execution_status"),
                 )
-                .order_by(ScheduleFire.schedule_id, ScheduleFire.scheduled_at.desc())
+                .select_from(TaskSchedule)
+                .outerjoin(latest, sa.true())
+                .outerjoin(
+                    TaskExecution,
+                    sa.and_(
+                        TaskExecution.id == latest.c.fire_execution_id,
+                        TaskExecution.tenant_id == TaskSchedule.tenant_id,
+                        TaskExecution.is_deleted.is_(False),
+                    ),
+                )
+                .where(
+                    TaskSchedule.id.in_(list(schedule_ids)),
+                    TaskSchedule.tenant_id == tenant_id,
+                    TaskSchedule.is_deleted.is_(False),
+                )
             )
         ).all()
-        latest: dict[uuid.UUID, tuple[ScheduleFire, str | None]] = {}
-        for fire, execution_status in rows:
-            if fire.schedule_id in latest:
+        latest_by_schedule: dict[uuid.UUID, dict[str, Any]] = {}
+        for row in rows:
+            mapping = row._mapping
+            if mapping["fire_id"] is None:
                 continue
-            latest[fire.schedule_id] = (fire, execution_status)
+            schedule_id = mapping["schedule_id"]
+            latest_by_schedule[schedule_id] = {
+                "scheduled_at": mapping["scheduled_at"],
+                "fire_status": mapping["fire_status"],
+                "execution_id": mapping["fire_execution_id"],
+                "execution_status": mapping["execution_status"],
+                "missed_count": mapping["missed_count"],
+                "dst_resolution": mapping["dst_resolution"],
+            }
         facts = await self._execution_run_facts(
             tenant_id=tenant_id,
             execution_ids=[
-                fire.execution_id
-                for fire, _ in latest.values()
-                if fire.execution_id is not None
+                cast(uuid.UUID, item["execution_id"])
+                for item in latest_by_schedule.values()
+                if item["execution_id"] is not None
             ],
         )
         result: dict[uuid.UUID, LastFireSummary] = {}
-        for schedule_id, (fire, execution_status) in latest.items():
-            fact = facts.get(fire.execution_id) if fire.execution_id else None
+        for schedule_id, item in latest_by_schedule.items():
+            execution_id = item["execution_id"]
+            fact = facts.get(execution_id) if execution_id else None
+            execution_status = item["execution_status"]
+            dst_resolution = item["dst_resolution"]
             result[schedule_id] = LastFireSummary(
-                scheduled_at=fire.scheduled_at,
-                status=FireStatus(fire.status),
+                scheduled_at=item["scheduled_at"],
+                status=FireStatus(item["fire_status"]),
                 execution_status=TaskStatus(execution_status) if execution_status else None,
-                missed_count=fire.missed_count,
+                missed_count=item["missed_count"],
                 dst_resolution=(
-                    DstResolution(fire.dst_resolution) if fire.dst_resolution else None
+                    DstResolution(dst_resolution) if dst_resolution else None
                 ),
-                execution_id=fire.execution_id,
-                duration_ms=_duration_ms(fire.scheduled_at, fact),
+                execution_id=execution_id,
+                duration_ms=_duration_ms(item["scheduled_at"], fact),
                 artifact_count=fact.artifact_count if fact else 0,
             )
         return result
