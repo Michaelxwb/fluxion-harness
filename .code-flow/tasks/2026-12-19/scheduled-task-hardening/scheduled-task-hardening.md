@@ -567,7 +567,7 @@
   - scheduled-observability-metrics PASS exit=0
 ## TASK-008: FEAT-04 Schedule 数量配额确认边界复检
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-04, #3.4 INV-04, #3.7.2; PRD FEAT-04/RULE-04; RISK-02
 - **Scenarios**: S-03
@@ -610,10 +610,10 @@
 
 ### Checklist
 
-- [ ] `api/schedule_drafts.py` confirm 传入 quota；`ScheduleConfirmService.confirm` 对 CREATE 在锁内调用 `ensure_schedule_capacity`，失败异常上抛回滚。
-- [ ] 保持 Draft 锁→advisory 锁顺序、UPDATE/reject 路径行为与幂等重放规则不变。
-- [ ] 新增集成测试覆盖批量/并发确认配额、回滚无残留、UPDATE 不受限、reject 不受影响；运行既有 confirm 测试回归。
-- [ ] 记录测试输出，确认无新增无意义查询/事务。
+- [x] `api/schedule_drafts.py` confirm 传入 quota；`ScheduleConfirmService.confirm` 对 CREATE 在锁内调用 `ensure_schedule_capacity`，失败异常上抛回滚。
+- [x] 保持 Draft 锁→advisory 锁顺序、UPDATE/reject 路径行为与幂等重放规则不变。
+- [x] 新增集成测试覆盖批量/并发确认配额、回滚无残留、UPDATE 不受限、reject 不受影响；运行既有 confirm 测试回归。
+- [x] 记录测试输出，确认无新增无意义查询/事务。
 
 ### Spec Delta
 
@@ -624,13 +624,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:26:14.516Z] started tests=6d6c89f9b83a
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:28:11.875Z PASS commands=1/1 executed=1 deduped=0 elapsed=19185ms tests=6d6c89f9b83a head=04fca7b3fd96 dirty=1
+  - confirm-quota PASS exit=0
 ## TASK-009: FEAT-06/07 统一 OccurrencePlan、枚举截断与原子 write_fire
 
 - **Status**: draft

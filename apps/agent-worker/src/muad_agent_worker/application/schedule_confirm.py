@@ -50,6 +50,7 @@ from ..scheduler.recurrence import Advance, RecurrenceRule, build_rule, initial_
 from .delivery_routes import upsert_delivery_route
 from .schedule_destination import is_bound
 from .schedule_drafts import draft_what, effective_name, update_diff
+from .schedule_quota import ScheduleQuota, ensure_schedule_capacity
 from .submissions import SubmissionEndpoint, TaskSubmissionService
 from .task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 
@@ -232,10 +233,12 @@ class ScheduleConfirmService:
         *,
         submissions: TaskSubmissionService,
         now: datetime,
+        quota: ScheduleQuota | None = None,
     ) -> None:
         self._session = session
         self._submissions = submissions
         self._now = now
+        self._quota = quota
 
     async def confirm(
         self,
@@ -257,6 +260,15 @@ class ScheduleConfirmService:
         if draft.kind == str(DraftKind.UPDATE):
             target = await self._locked_schedule(draft)
             self._check_cas(target, draft)
+        else:
+            if self._quota is None:
+                raise RuntimeError("confirm quota is required for CREATE")
+            await ensure_schedule_capacity(
+                self._session,
+                tenant_id=draft.tenant_id,
+                owner_user_id=draft.owner_user_id,
+                quota=self._quota,
+            )
         if dispatch_check is not None:
             draft.preview_json = {**draft.preview_json, "dispatch_check": dispatch_check}
         body = payload_request(draft)
