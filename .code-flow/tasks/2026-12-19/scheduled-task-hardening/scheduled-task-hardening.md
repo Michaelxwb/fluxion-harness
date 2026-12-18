@@ -4,7 +4,7 @@
 
 # Tasks: 定时任务健壮性修复
 
-[PRD](scheduled-task-hardening.prd.md) · [后端设计（v0.5）](scheduled-task-hardening.backend.design.md) · [人工验收场景](scheduled-task-hardening.scenarios.md)
+[PRD](scheduled-task-hardening.prd.md) · [后端设计（v0.8）](scheduled-task-hardening.backend.design.md) · [人工验收场景](scheduled-task-hardening.scenarios.md)
 
 **执行优先级（不是全部强制依赖；强制依赖以各 TASK `Depends` 为准）**：**TASK-001 真实基线与关键 SQL 查询计划**必须阻塞所有生产代码修改 → **TASK-002 FEAT-01 凭据版本修复**在 TASK-001 后独立验证/发布（使用场景 S-13，不依赖 TASK-003 摘要能力；独立提交后再继续）→ **TASK-003→TASK-004**（同一 `resolve_service.py` 顺序实施；FEAT-02/03 优先功能批次）→ 其余功能实现按依赖推进（含 **TASK-019 FEAT-17 平台侧 Skill 输出边界/终态口径修复**，来源成功 Run `3c3258ae-…` 复盘，与 Skill 脚本生产侧修复并行；**TASK-019 是 TASK-016 的前置依赖**，避免性能验证后才合入共享执行路径改动）→ **TASK-016 并发可靠性验证**（必须真实 DB、禁止 skip 静默通过）→ **TASK-017 性能专项 S-11（硬条件）** → **TASK-018 最终功能验收**。共享文件合并顺序：`resolve_service.py`（002→003→004）、`schedule_quota.py`/`schedule_confirm.py`（008→010→011）、`scheduler/service.py`（009→010→011→012）、`schedule_drafts.py`（013→014）。详细设计与场景回溯见 [后端设计](scheduled-task-hardening.backend.design.md) §2.5.3/§3.4/§3.6/§6 与 [场景](scheduled-task-hardening.scenarios.md)；FEAT→TASK 映射：FEAT-01→002；FEAT-02→003；FEAT-03→004；FEAT-04→008；FEAT-05→005/006；FEAT-06/07→009；FEAT-08/09/14→011；FEAT-10→010；FEAT-11→012；FEAT-12→013；FEAT-13→014；FEAT-15→015；FEAT-16→002/007/012/016；FEAT-17→019；性能门禁→001/016/017；最终验收→018。
 
@@ -12,7 +12,7 @@
 
 ## TASK-001: 实现前基线、关键 SQL 查询计划与性能门禁采集器
 
-- **Status**: in-progress
+- **Status**: done
 - **Depends**:
 - **Source**: scheduled-task-hardening.backend.design.md#2.5.3 非功能指标与性能门禁, #3.7.3 性能设计, #3.7.4 可靠性设计, #5.3 未决问题; scheduled-task-hardening.prd.md#5 非功能需求
 - **Scenarios**: S-11
@@ -68,14 +68,14 @@
 
 ### Checklist
 
-- [ ] 核对并复用 runtime-pg-io-reduction 的采集/比较能力与环境约定，确定本需求同负载基线清单与固定数据规模/索引/配置/并发/预热条件。
-- [ ] 在隔离环境采集改造前基线并保存原始样本/摘要/环境信息到 `baseline/**`；禁止用改造后数据覆盖。
-- [ ] 采集并记录关键 SQL 的 `EXPLAIN (ANALYZE, BUFFERS)`：领取查询（含大量未来 + 少量到期 + 坏 Revision）、最近 Fire、配额计数、Draft 读取；明确扫描行数/Buffer/耗时及现有索引是否可用。
-- [ ] 采集正常 AGENTIC Fire（三种负载）与跳过路径的 SQL 次数、事务数、Buffer、WAL、DB 耗时、吞吐/P95/P99（按成功 occurrence 归一化；正常/跳过分开统计）。
-- [ ] 实现基线产物 schema/比较器校验与合成测试，覆盖缺样/空样本/环境不一致/合成冒充/退化与非退化对照；不依赖本地压测文件即可在 CI 运行合成测试。
-- [ ] 实现 `scripts/verify_scheduled_task_hardening_baseline.py` 并在 TASK-001 声明测试中执行真实 `baseline/baseline-manifest.json` 校验：真实产物存在可解析、三种负载有效样本、正常/跳过分开、PG 指标/EXPLAIN/环境版本/源码版本与工作区摘要齐全；缺失/空/合成冒充返回非零退出。
-- [ ] 实现 `scripts/run_required_pytest.py`（隔离 DB/迁移检查、`--junit` 输出解析、任何必测 skip 失败、executed/failed/skipped 计数校验）与合成回归测试；不改全局 pytest 默认行为。
-- [ ] 记录基线产物路径与摘要供 TASK-016/TASK-017 使用；确认后续任务可以引用同一采集口径与必测执行器。
+- [x] 核对并复用 runtime-pg-io-reduction 的采集/比较能力与环境约定，确定本需求同负载基线清单与固定数据规模/索引/配置/并发/预热条件。
+- [x] 在隔离环境采集改造前基线并保存原始样本/摘要/环境信息到 `baseline/**`；禁止用改造后数据覆盖。
+- [x] 采集并记录关键 SQL 的 `EXPLAIN (ANALYZE, BUFFERS)`：领取查询（含大量未来 + 少量到期 + 坏 Revision）、最近 Fire、配额计数、Draft 读取；明确扫描行数/Buffer/耗时及现有索引是否可用。
+- [x] 采集正常 AGENTIC Fire（三种负载）与跳过路径的 SQL 次数、事务数、Buffer、WAL、DB 耗时、吞吐/P95/P99（按成功 occurrence 归一化；正常/跳过分开统计）。
+- [x] 实现基线产物 schema/比较器校验与合成测试，覆盖缺样/空样本/环境不一致/合成冒充/退化与非退化对照；不依赖本地压测文件即可在 CI 运行合成测试。
+- [x] 实现 `scripts/verify_scheduled_task_hardening_baseline.py` 并在 TASK-001 声明测试中执行真实 `baseline/baseline-manifest.json` 校验：真实产物存在可解析、三种负载有效样本、正常/跳过分开、PG 指标/EXPLAIN/环境版本/源码版本与工作区摘要齐全；缺失/空/合成冒充返回非零退出。
+- [x] 实现 `scripts/run_required_pytest.py`（隔离 DB/迁移检查、`--junit` 输出解析、任何必测 skip 失败、executed/failed/skipped 计数校验）与合成回归测试；不改全局 pytest 默认行为。
+- [x] 记录基线产物路径与摘要供 TASK-016/TASK-017 使用；确认后续任务可以引用同一采集口径与必测执行器。
 
 ### Spec Delta
 
@@ -93,10 +93,12 @@
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:04:33.111Z PASS commands=2/2 executed=2 deduped=0 elapsed=12489ms tests=e5b2ede12026 head=77d84306ed9f dirty=1
+  - baseline-collector PASS exit=0
+  - baseline-real-gate PASS exit=0
 ## TASK-002: FEAT-01 模型池成员凭据版本冻结修正与 API-09 诊断（可独立发布）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-01/02/03 Console 准入材料, #3.4 INV-01, #3.7.1, #3.7.5, #3.7.6; PRD FEAT-01/RULE-01; RISK-01/R-01
 - **Scenarios**: S-13, E-01, B-02
@@ -154,12 +156,12 @@
 
 ### Checklist
 
-- [ ] 在 Console 仓储/准入材料实现单次 JOIN 查询取成员 + `credential.revision`，构造 `pool_members[].revision` 来源改为凭据版本；确认不额外多打 DB。
-- [ ] 更新 `ScheduleModelMaterials` 文档/注释：`pool_members[].revision` 明确为凭据版本；保持字段形状与快照 hash 口径。
-- [ ] API-09 `_frozen_selection` 409 增加非密钥诊断 data；确认 deployment/credential 错配与版本不符字段准确、不含明文。
-- [ ] Worker `ConsoleCredentialClient` 保留 data context，`ModelPoolError`/日志/非密钥错误摘要携带；验证既有 `_release_unsent`/重选路径不回归。
-- [ ] 补回归测试覆盖：deployment.revision ≠ credential.revision、"修改凭据后原任务下一次触发成功"、修改成员权重无冲突、冻结后解析前更新 Key 竞争、跨租户/owner 门控、无密钥输出。
-- [ ] 验证 TASK-001 基线中涉及的 Console 准入材料调用次数未增加（无额外往返）；记录测试输出。
+- [x] 在 Console 仓储/准入材料实现单次 JOIN 查询取成员 + `credential.revision`，构造 `pool_members[].revision` 来源改为凭据版本；确认不额外多打 DB。
+- [x] 更新 `ScheduleModelMaterials` 文档/注释：`pool_members[].revision` 明确为凭据版本；保持字段形状与快照 hash 口径。
+- [x] API-09 `_frozen_selection` 409 增加非密钥诊断 data；确认 deployment/credential 错配与版本不符字段准确、不含明文。
+- [x] Worker `ConsoleCredentialClient` 保留 data context，`ModelPoolError`/日志/非密钥错误摘要携带；验证既有 `_release_unsent`/重选路径不回归。
+- [x] 补回归测试覆盖：deployment.revision ≠ credential.revision、"修改凭据后原任务下一次触发成功"、修改成员权重无冲突、冻结后解析前更新 Key 竞争、跨租户/owner 门控、无密钥输出。
+- [x] 验证 TASK-001 基线中涉及的 Console 准入材料调用次数未增加（无额外往返）；记录测试输出。
 
 ### Spec Delta
 
@@ -178,16 +180,19 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:04:37.339Z] started tests=350163f7a630
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:05:52.596Z PASS commands=2/2 executed=2 deduped=0 elapsed=15022ms tests=350163f7a630 head=77d84306ed9f dirty=1
+  - credential-revision-console PASS exit=0
+  - credential-revision-worker PASS exit=0
 ## TASK-003: FEAT-02 摘要模型完整快照与 Worker 降级
 
-- **Status**: draft
+- **Status**: in-progress
 - **Depends**: TASK-002
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-01/02/03, #3.4 INV-02, #3.7.1, #3.7.4; PRD FEAT-02/RULE-02; RISK-06/R-01
 - **Scenarios**: S-01, E-02
@@ -259,6 +264,7 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:07:45.869Z] started tests=1e1b7045e683
 
 ### Verification
 

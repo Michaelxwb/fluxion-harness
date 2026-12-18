@@ -1,0 +1,147 @@
+{
+  "manifest_version": 1,
+  "collection_origin": "real",
+  "scenario": "scheduled-task-hardening-baseline",
+  "scenario_mode": "baseline",
+  "captured_at": "2026-12-18T18:03:32.817801+00:00",
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "redis_version": "6.2.20",
+    "redis_role": "master",
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "python": "3.12.13",
+    "source": {
+      "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+      "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+      "git_dirty": true
+    },
+    "workspace": {
+      "digest": "faf961c0525a79212a066b4dca758ecb079c1f4a9a4922709144492c44e0cb7b",
+      "git_dirty": true
+    }
+  },
+  "source": {
+    "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+    "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+    "git_dirty": true
+  },
+  "policy": {
+    "min_repeats": 2,
+    "normalization": "per_processed_occurrence",
+    "io_tolerance_fraction": 0.0,
+    "latency_tolerance_fraction": 0.1,
+    "throughput_tolerance_fraction": 0.0
+  },
+  "scenarios": [
+    {
+      "id": "single_low",
+      "path_kind": "normal",
+      "artifact": "raw/single_low.json"
+    },
+    {
+      "id": "same_user_burst",
+      "path_kind": "normal",
+      "artifact": "raw/same_user_burst.json"
+    },
+    {
+      "id": "multi_user_burst",
+      "path_kind": "normal",
+      "artifact": "raw/multi_user_burst.json"
+    },
+    {
+      "id": "skip_quota",
+      "path_kind": "skip",
+      "artifact": "raw/skip_quota.json"
+    }
+  ],
+  "explain": [
+    {
+      "id": "claim_query",
+      "artifact": "raw/explain_claim_query.json"
+    },
+    {
+      "id": "claim_query_null_revision",
+      "artifact": "raw/explain_claim_query_null_revision.json"
+    },
+    {
+      "id": "last_fire_query",
+      "artifact": "raw/explain_last_fire_query.json"
+    },
+    {
+      "id": "quota_count_query",
+      "artifact": "raw/explain_quota_count_query.json"
+    },
+    {
+      "id": "draft_read_query",
+      "artifact": "raw/explain_draft_read_query.json"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "raw/single_low.json",
+      "sha256": "5359f0063371868e0886289d2d286ffdda868ee91b29653b079d5fa144a36e08",
+      "bytes": 3301
+    },
+    {
+      "path": "raw/same_user_burst.json",
+      "sha256": "4fd1a9eea33b11a6ffe06da2d6434e999344e5fbc984d95471078e3f604a93bd",
+      "bytes": 3330
+    },
+    {
+      "path": "raw/multi_user_burst.json",
+      "sha256": "82a92033c390b84834188130a686ca9df84d8161be57f8e92342f4a9e2d91abf",
+      "bytes": 3333
+    },
+    {
+      "path": "raw/skip_quota.json",
+      "sha256": "57a042aa66a682c55cd9d5c40bf2b50a65164561f64858621063019ef4c1a3e2",
+      "bytes": 3296
+    },
+    {
+      "path": "raw/explain_claim_query.json",
+      "sha256": "388f817cee6fa86b298a74bf370cb0adf15a89d4556e811ed24955e4ba5d96b9",
+      "bytes": 6862
+    },
+    {
+      "path": "raw/explain_claim_query_null_revision.json",
+      "sha256": "aede96911abd63f996789bf0e0b33447e3d014b2e23f0402a41d73574370e4bf",
+      "bytes": 6941
+    },
+    {
+      "path": "raw/explain_last_fire_query.json",
+      "sha256": "934243bd92472195c60fda52ec9a373c2c7829f75be783113bbc3d5d71ea03c8",
+      "bytes": 7291
+    },
+    {
+      "path": "raw/explain_quota_count_query.json",
+      "sha256": "4b96c2a9f98c51146bf3796de0114008711b49828ca46b80bf95ae928cbfa765",
+      "bytes": 7283
+    },
+    {
+      "path": "raw/explain_draft_read_query.json",
+      "sha256": "e36d98261cc974c904c1021253be8c339e597dd2cd2260fc14dc87aa9a335841",
+      "bytes": 3085
+    }
+  ],
+  "coverage": {
+    "normal_path": [
+      "single_low",
+      "same_user_burst",
+      "multi_user_burst"
+    ],
+    "skip_path": [
+      "skip_quota"
+    ],
+    "explain": [
+      "claim_query",
+      "claim_query_null_revision",
+      "last_fire_query",
+      "quota_count_query",
+      "draft_read_query"
+    ],
+    "database": "isolated PostgreSQL 15.x / Redis 6.2.x",
+    "collector": "baseline/collect_scheduled_task_baseline.py"
+  }
+}

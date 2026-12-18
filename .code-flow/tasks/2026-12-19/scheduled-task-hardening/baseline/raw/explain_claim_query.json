@@ -1,0 +1,37 @@
+{
+  "collection_origin": "real",
+  "synthetic": false,
+  "explain_id": "claim_query",
+  "explain_analyze_buffers": true,
+  "sql": "SELECT id, tenant_id, agent_id, owner_user_id, current_revision_id, next_fire_at, occurrence_count FROM task.task_schedule WHERE status = 'ACTIVE' AND next_fire_at IS NOT NULL AND next_fire_at <= $1 AND is_deleted = false AND current_revision_id IS NOT NULL ORDER BY next_fire_at ASC, tenant_id ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
+  "plan": "{\n  \"Plan\": {\n    \"Node Type\": \"Limit\",\n    \"Parallel Aware\": false,\n    \"Async Capable\": false,\n    \"Startup Cost\": 2.38,\n    \"Total Cost\": 2.39,\n    \"Plan Rows\": 1,\n    \"Plan Width\": 232,\n    \"Actual Startup Time\": 0.026,\n    \"Actual Total Time\": 0.026,\n    \"Actual Rows\": 1,\n    \"Actual Loops\": 1,\n    \"Shared Hit Blocks\": 13,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0,\n    \"Plans\": [\n      {\n        \"Node Type\": \"LockRows\",\n        \"Parent Relationship\": \"Outer\",\n        \"Parallel Aware\": false,\n        \"Async Capable\": false,\n        \"Startup Cost\": 2.38,\n        \"Total Cost\": 2.39,\n        \"Plan Rows\": 1,\n        \"Plan Width\": 232,\n        \"Actual Startup Time\": 0.026,\n        \"Actual Total Time\": 0.026,\n        \"Actual Rows\": 1,\n        \"Actual Loops\": 1,\n        \"Shared Hit Blocks\": 13,\n        \"Shared Read Blocks\": 0,\n        \"Shared Dirtied Blocks\": 0,\n        \"Shared Written Blocks\": 0,\n        \"Local Hit Blocks\": 0,\n        \"Local Read Blocks\": 0,\n        \"Local Dirtied Blocks\": 0,\n        \"Local Written Blocks\": 0,\n        \"Temp Read Blocks\": 0,\n        \"Temp Written Blocks\": 0,\n        \"I/O Read Time\": 0.0,\n        \"I/O Write Time\": 0.0,\n        \"Temp I/O Read Time\": 0.0,\n        \"Temp I/O Write Time\": 0.0,\n        \"Plans\": [\n          {\n            \"Node Type\": \"Sort\",\n            \"Parent Relationship\": \"Outer\",\n            \"Parallel Aware\": false,\n            \"Async Capable\": false,\n            \"Startup Cost\": 2.38,\n            \"Total Cost\": 2.38,\n            \"Plan Rows\": 1,\n            \"Plan Width\": 232,\n            \"Actual Startup Time\": 0.022,\n            \"Actual Total Time\": 0.022,\n            \"Actual Rows\": 1,\n            \"Actual Loops\": 1,\n            \"Sort Key\": [\n              \"next_fire_at\",\n              \"tenant_id\"\n            ],\n            \"Sort Method\": \"quicksort\",\n            \"Sort Space Used\": 25,\n            \"Sort Space Type\": \"Memory\",\n            \"Shared Hit Blocks\": 12,\n            \"Shared Read Blocks\": 0,\n            \"Shared Dirtied Blocks\": 0,\n            \"Shared Written Blocks\": 0,\n            \"Local Hit Blocks\": 0,\n            \"Local Read Blocks\": 0,\n            \"Local Dirtied Blocks\": 0,\n            \"Local Written Blocks\": 0,\n            \"Temp Read Blocks\": 0,\n            \"Temp Written Blocks\": 0,\n            \"I/O Read Time\": 0.0,\n            \"I/O Write Time\": 0.0,\n            \"Temp I/O Read Time\": 0.0,\n            \"Temp I/O Write Time\": 0.0,\n            \"Plans\": [\n              {\n                \"Node Type\": \"Index Scan\",\n                \"Parent Relationship\": \"Outer\",\n                \"Parallel Aware\": false,\n                \"Async Capable\": false,\n                \"Scan Direction\": \"Forward\",\n                \"Index Name\": \"ix_task_schedule_due\",\n                \"Relation Name\": \"task_schedule\",\n                \"Alias\": \"task_schedule\",\n                \"Startup Cost\": 0.14,\n                \"Total Cost\": 2.37,\n                \"Plan Rows\": 1,\n                \"Plan Width\": 232,\n                \"Actual Startup Time\": 0.009,\n                \"Actual Total Time\": 0.01,\n                \"Actual Rows\": 3,\n                \"Actual Loops\": 1,\n                \"Index Cond\": \"(((status)::text = 'ACTIVE'::text) AND (next_fire_at IS NOT NULL) AND (next_fire_at <= '2026-12-18 18:03:30+00'::timestamp with time zone))\",\n                \"Rows Removed by Index Recheck\": 0,\n                \"Filter\": \"((NOT is_deleted) AND (current_revision_id IS NOT NULL))\",\n                \"Rows Removed by Filter\": 2,\n                \"Shared Hit Blocks\": 6,\n                \"Shared Read Blocks\": 0,\n                \"Shared Dirtied Blocks\": 0,\n                \"Shared Written Blocks\": 0,\n                \"Local Hit Blocks\": 0,\n                \"Local Read Blocks\": 0,\n                \"Local Dirtied Blocks\": 0,\n                \"Local Written Blocks\": 0,\n                \"Temp Read Blocks\": 0,\n                \"Temp Written Blocks\": 0,\n                \"I/O Read Time\": 0.0,\n                \"I/O Write Time\": 0.0,\n                \"Temp I/O Read Time\": 0.0,\n                \"Temp I/O Write Time\": 0.0\n              }\n            ]\n          }\n        ]\n      }\n    ]\n  },\n  \"Planning\": {\n    \"Shared Hit Blocks\": 27,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0\n  },\n  \"Planning Time\": 0.046,\n  \"Triggers\": [],\n  \"Execution Time\": 0.034\n}",
+  "execution_time_ms": 0.034,
+  "planning_time_ms": 0.046,
+  "scan_rows": 6,
+  "shared_buffer_hits": 44,
+  "shared_buffer_reads": 0,
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "redis_version": "6.2.20",
+    "redis_role": "master",
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "python": "3.12.13",
+    "source": {
+      "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+      "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+      "git_dirty": true
+    },
+    "workspace": {
+      "digest": "faf961c0525a79212a066b4dca758ecb079c1f4a9a4922709144492c44e0cb7b",
+      "git_dirty": true
+    }
+  },
+  "source": {
+    "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+    "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+    "git_dirty": true
+  },
+  "notes": "EXPLAIN (ANALYZE, BUFFERS) on isolated PostgreSQL"
+}

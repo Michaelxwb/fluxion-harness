@@ -1,0 +1,110 @@
+{
+  "collection_origin": "real",
+  "synthetic": false,
+  "scenario_id": "same_user_burst",
+  "path_kind": "normal",
+  "repeats": [
+    {
+      "repeat": 1,
+      "tenant_id": "baseline-scheduled-same_user_burst-0-71b0d6d1",
+      "occurrences_succeeded": 10,
+      "occurrences_skipped": 0,
+      "executions_created": 10,
+      "scheduler_processed": 10,
+      "metrics": {
+        "sql_calls": 171,
+        "transactions": 31,
+        "pg_stat_statements_calls": 0,
+        "shared_buffer_hits": 1827,
+        "shared_buffer_reads": 2,
+        "wal_bytes": 75270,
+        "db_time_ms": 3.468,
+        "console_material_calls": 10,
+        "wall_seconds": 0.096023,
+        "throughput_occ_per_sec": 104.142,
+        "p95_latency_ms": 543.535,
+        "p99_latency_ms": 543.535
+      },
+      "normalized": {
+        "sql_calls": 17.1,
+        "transactions": 3.1,
+        "shared_buffer_reads": 0.2,
+        "shared_buffer_hits": 182.7,
+        "wal_bytes": 7527.0,
+        "db_time_ms": 0.3468
+      },
+      "collection_started_at": "2026-12-18T18:03:31.620414+00:00",
+      "collection_finished_at": "2026-12-18T18:03:31.620420+00:00"
+    },
+    {
+      "repeat": 2,
+      "tenant_id": "baseline-scheduled-same_user_burst-1-fd61498a",
+      "occurrences_succeeded": 10,
+      "occurrences_skipped": 0,
+      "executions_created": 10,
+      "scheduler_processed": 10,
+      "metrics": {
+        "sql_calls": 171,
+        "transactions": 31,
+        "pg_stat_statements_calls": 0,
+        "shared_buffer_hits": 1859,
+        "shared_buffer_reads": 0,
+        "wal_bytes": 75640,
+        "db_time_ms": 2.746,
+        "console_material_calls": 10,
+        "wall_seconds": 0.080561,
+        "throughput_occ_per_sec": 124.13,
+        "p95_latency_ms": 760.035,
+        "p99_latency_ms": 760.035
+      },
+      "normalized": {
+        "sql_calls": 17.1,
+        "transactions": 3.1,
+        "shared_buffer_reads": 0.0,
+        "shared_buffer_hits": 185.9,
+        "wal_bytes": 7564.0,
+        "db_time_ms": 0.2746
+      },
+      "collection_started_at": "2026-12-18T18:03:31.835248+00:00",
+      "collection_finished_at": "2026-12-18T18:03:31.835253+00:00"
+    }
+  ],
+  "aggregate": {
+    "occurrences_succeeded": 20,
+    "occurrences_skipped": 0,
+    "executions_created": 20,
+    "normalized": {
+      "sql_calls": 17.1,
+      "transactions": 3.1,
+      "shared_buffer_reads": 0.1,
+      "shared_buffer_hits": 184.3,
+      "wal_bytes": 7545.5,
+      "db_time_ms": 0.3107
+    },
+    "console_material_calls": 20
+  },
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "redis_version": "6.2.20",
+    "redis_role": "master",
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "python": "3.12.13",
+    "source": {
+      "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+      "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+      "git_dirty": true
+    },
+    "workspace": {
+      "digest": "faf961c0525a79212a066b4dca758ecb079c1f4a9a4922709144492c44e0cb7b",
+      "git_dirty": true
+    }
+  },
+  "source": {
+    "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+    "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+    "git_dirty": true
+  },
+  "notes": "collected on isolated PostgreSQL/Redis stack"
+}

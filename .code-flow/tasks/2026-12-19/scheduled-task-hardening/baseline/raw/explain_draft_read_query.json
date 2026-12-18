@@ -1,0 +1,37 @@
+{
+  "collection_origin": "real",
+  "synthetic": false,
+  "explain_id": "draft_read_query",
+  "explain_analyze_buffers": true,
+  "sql": "SELECT * FROM task.task_schedule_draft WHERE id = $1 AND tenant_id = $2 AND owner_user_id = $3 AND is_deleted = false",
+  "plan": "{\n  \"Plan\": {\n    \"Node Type\": \"Index Scan\",\n    \"Parallel Aware\": false,\n    \"Async Capable\": false,\n    \"Scan Direction\": \"Forward\",\n    \"Index Name\": \"uq_task_schedule_draft_idempotency\",\n    \"Relation Name\": \"task_schedule_draft\",\n    \"Alias\": \"task_schedule_draft\",\n    \"Startup Cost\": 0.14,\n    \"Total Cost\": 2.36,\n    \"Plan Rows\": 1,\n    \"Plan Width\": 1447,\n    \"Actual Startup Time\": 0.006,\n    \"Actual Total Time\": 0.006,\n    \"Actual Rows\": 1,\n    \"Actual Loops\": 1,\n    \"Index Cond\": \"((tenant_id)::text = 'baseline-scheduled-explain-7555e1e0'::text)\",\n    \"Rows Removed by Index Recheck\": 0,\n    \"Filter\": \"((id = '05bb5f95-9289-41a4-b0ed-d9d5c81fabb7'::uuid) AND (owner_user_id = '0e147f66-8f9d-43ad-bf8b-a77ce43cb84e'::uuid))\",\n    \"Rows Removed by Filter\": 0,\n    \"Shared Hit Blocks\": 2,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0\n  },\n  \"Planning\": {\n    \"Shared Hit Blocks\": 127,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0\n  },\n  \"Planning Time\": 0.455,\n  \"Triggers\": [],\n  \"Execution Time\": 0.01\n}",
+  "execution_time_ms": 0.01,
+  "planning_time_ms": 0.455,
+  "scan_rows": 1,
+  "shared_buffer_hits": 2,
+  "shared_buffer_reads": 0,
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "redis_version": "6.2.20",
+    "redis_role": "master",
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "python": "3.12.13",
+    "source": {
+      "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+      "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+      "git_dirty": true
+    },
+    "workspace": {
+      "digest": "faf961c0525a79212a066b4dca758ecb079c1f4a9a4922709144492c44e0cb7b",
+      "git_dirty": true
+    }
+  },
+  "source": {
+    "revision": "77d84306ed9f226517902be9cfd885977bec7848",
+    "digest": "c6259ea788d2a339d35a5f72eb4281e693ff8eaaf089df7a8c5dd890a0315e66",
+    "git_dirty": true
+  },
+  "notes": "EXPLAIN (ANALYZE, BUFFERS) on isolated PostgreSQL"
+}
