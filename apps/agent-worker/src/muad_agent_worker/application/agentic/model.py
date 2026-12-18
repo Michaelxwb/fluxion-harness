@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -72,9 +72,30 @@ MAX_UNKNOWN_RENEWALS = 3
 class ModelPoolError(Exception):
     """模型池无法给出可执行的 provider（确定性配置问题）：错误码直接落终态。"""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self, code: str, message: str, *, context: Mapping[str, Any] | None = None
+    ) -> None:
         self.code = code
-        super().__init__(message)
+        self.context = _model_error_context(context)
+        summary = _context_summary(self.context)
+        super().__init__(f"{message} ({summary})" if summary else message)
+
+
+def _model_error_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(context, Mapping):
+        return {}
+    result: dict[str, Any] = {}
+    for key in ("deployment_id", "credential_id", "expected_revision", "actual_revision"):
+        value = context.get(key)
+        if isinstance(value, str) and value:
+            result[key] = value
+        elif isinstance(value, int) and not isinstance(value, bool):
+            result[key] = value
+    return result
+
+
+def _context_summary(context: Mapping[str, Any]) -> str:
+    return " ".join(f"{key}={value}" for key, value in sorted(context.items()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +237,23 @@ class CapacityModelPool:
             except CredentialResolutionError as exc:
                 last = exc
                 if exc.code in ("MODEL_CREDENTIAL_CHANGED", "TASK_ACCESS_DENIED", "FORBIDDEN"):
-                    raise ModelPoolError(exc.code, str(exc)) from exc
+                    context = {
+                        "deployment_id": str(member.deployment_id),
+                        "credential_id": str(member.credential_id),
+                        "expected_revision": member.revision,
+                        "actual_revision": getattr(exc, "data", {}).get("actual_revision"),
+                    }
+                    context.update(getattr(exc, "data", {}) or {})
+                    error = ModelPoolError(exc.code, str(exc), context=context)
+                    logger.warning(
+                        "agentic_model_credential_resolution_rejected",
+                        extra={
+                            "execution_id": str(self._execution_id),
+                            "code": exc.code,
+                            **error.context,
+                        },
+                    )
+                    raise error from exc
         raise ModelPoolError(
             last.code if last is not None else "CREDENTIAL_MISSING",
             str(last) if last is not None else "no frozen member could be resolved",

@@ -123,8 +123,17 @@ async def _frozen_selection(
     if deployment is None or credential is None:
         raise AppError(ErrorCode.COMMON_NOT_FOUND)
     if deployment.credential_id != credential.id or credential.revision != payload.expected_revision:
-        # 冻结的非密钥引用已经与当前事实不符：重新选择成员/预占，而不是拿新 Key 消费旧槽位
-        raise AppError(ErrorCode.MODEL_CREDENTIAL_CHANGED)
+        # 冻结的非密钥引用已经与当前事实不符：重新选择成员/预占，而不是拿新 Key 消费旧槽位。
+        # 只回非密钥定位字段，便于 Worker/运维区分版本前进与成员-凭据错配。
+        raise AppError(
+            ErrorCode.MODEL_CREDENTIAL_CHANGED,
+            data={
+                "deployment_id": str(deployment.id),
+                "credential_id": str(credential.id),
+                "expected_revision": payload.expected_revision,
+                "actual_revision": credential.revision,
+            },
+        )
     return selected_credential(tenant_id, model_id, deployment.id, credential)
 
 

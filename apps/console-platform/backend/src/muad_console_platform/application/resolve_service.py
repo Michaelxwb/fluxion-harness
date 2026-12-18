@@ -363,16 +363,18 @@ class ScheduleResolveService:
             raise _admission_error(
                 ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
             )
-        members = await self._deployments.list_members(tenant_id, model.id)
+        members = await self._deployments.list_members_with_credential_revision(
+            tenant_id, model.id
+        )
         pool = [
             {
                 "deployment_id": str(member.id),
                 "credential_id": str(member.credential_id),
                 "key": member.key,
                 "weight": member.weight,
-                "revision": member.revision,
+                "revision": credential_revision,
             }
-            for member in members
+            for member, credential_revision in members
         ]
         summary_model = await self._summary_model(tenant_id, summary_ref)
         if mode is ScheduleMode.REMINDER:

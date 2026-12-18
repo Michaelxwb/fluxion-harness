@@ -122,6 +122,8 @@ class ScheduleModelMaterials(ContractModel):
     """冻结用的模型材料：定义 + 本次成员选择 + 池成员引用（不含任何密钥）。
 
     `base_url` 来自本次选中的成员凭据（非密）；`api_key` 永不进入本结构。
+    `pool_members[].revision` 是成员凭据的 `model_credential.revision`，不是成员关系
+    `model_deployment.revision`；API-09 按同一字段核对冻结引用，因此两者必须同源。
     REMINDER 不依赖 Model/凭据，`deployment_id`/`base_url` 显式为空。
     """
 
