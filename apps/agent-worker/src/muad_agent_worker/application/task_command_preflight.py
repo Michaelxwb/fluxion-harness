@@ -22,9 +22,10 @@ from muad_agent_core.adjudication import (
     DomainMode,
 )
 from muad_agent_core.adjudication.heuristics import classify
-from muad_agent_core.adjudication.skill_command import (  # noqa: F401  (re-export)
-    looks_like_command as _looks_like_command,
+from muad_agent_core.adjudication.skill_command import (
+    looks_like_command as _looks_like_command,  # noqa: F401  (re-export)
 )
+from muad_agent_core.adjudication.skill_command import skill_command_text
 
 
 def scan_task_command(
@@ -35,7 +36,15 @@ def scan_task_command(
     """返回命中的裁决 `"block"` / `"review"`；未命中返回 None。"""
     candidates: list[str] = []
     if argv:
-        candidates.append(" ".join(str(item) for item in argv))
+        items = [str(item) for item in argv]
+        # 与运行期同口径：技能 argv 的 `--command/--cmd` 才是命令主体；整串里
+        # `--host ...` 会稀释命令级规则，两种形态都扫，避免创建期漏检。
+        extracted = skill_command_text(argv=items)
+        if extracted:
+            candidates.append(extracted)
+        joined = " ".join(items)
+        if joined not in candidates:
+            candidates.append(joined)
     if input_text and _looks_like_command(input_text):
         candidates.append(input_text)
     for candidate in candidates:
