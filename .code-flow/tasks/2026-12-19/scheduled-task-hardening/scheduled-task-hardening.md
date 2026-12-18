@@ -276,7 +276,7 @@
   - summary-worker PASS exit=0
 ## TASK-004: FEAT-03 SKILL/REMINDER 模型依赖裁剪与最小身份快照
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-003
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-01/02/03, #3.4 INV-03, #3.7.1; PRD FEAT-03/RULE-03; OQ-04
 - **Scenarios**: S-02
@@ -319,10 +319,10 @@
 
 ### Checklist
 
-- [ ] 按模式拆分 `_model_materials`：AGENTIC 保留完整校验；REMINDER/SKILL 仅 ModelDefinition 身份（不调用成员/凭据/摘要查询）。
-- [ ] 确认模型软删/无凭据/无成员时 SKILL 准入与执行可用；AGENTIC 行为不变；REMINDER 行为不变。
-- [ ] 测试覆盖三模式矩阵、快照字段形状（无 pool/summary、无 base_url）、无多余数据库查询、无密钥；更新受影响既有测试期望。
-- [ ] 回归相关 Console 准入材料/草稿/快照测试，记录结果。
+- [x] 按模式拆分 `_model_materials`：AGENTIC 保留完整校验；REMINDER/SKILL 仅 ModelDefinition 身份（不调用成员/凭据/摘要查询）。
+- [x] 确认模型软删/无凭据/无成员时 SKILL 准入与执行可用；AGENTIC 行为不变；REMINDER 行为不变。
+- [x] 测试覆盖三模式矩阵、快照字段形状（无 pool/summary、无 base_url）、无多余数据库查询、无密钥；更新受影响既有测试期望。
+- [x] 回归相关 Console 准入材料/草稿/快照测试，记录结果。
 
 ### Spec Delta
 
@@ -333,13 +333,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:12:21.841Z] started tests=807a8e3012ca
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:15:05.067Z PASS commands=1/1 executed=1 deduped=0 elapsed=12622ms tests=807a8e3012ca head=5d68f57c7ece dirty=1
+  - mode-model-dependencies PASS exit=0
 ## TASK-005: 共享契约与设置基础（CRON 校验器、预览依赖标签、Draft 保留与调度配置）
 
 - **Status**: draft

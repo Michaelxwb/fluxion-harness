@@ -352,28 +352,31 @@ class ScheduleResolveService:
         mode: ScheduleMode,
         summary_ref: Any = None,
     ) -> ScheduleModelMaterials:
-        """REMINDER 只要模型**身份**；其余模式必须 enabled 且有可执行成员凭据。"""
+        """仅 AGENTIC 需要 enabled/凭据/成员池/摘要；SKILL/REMINDER 只读模型身份。"""
         model = await self._session.scalar(
             sa.select(ModelDefinition).where(
                 ModelDefinition.id == model_id,
                 ModelDefinition.tenant_id == tenant_id,
             )
         )
-        if model is None or (mode is not ScheduleMode.REMINDER and model.is_deleted):
+        if model is None:
             raise _admission_error(
                 ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
             )
-        pool = await self._pool_members(tenant_id, model.id)
-        summary_model = await self._summary_model(tenant_id, summary_ref)
-        if mode is ScheduleMode.REMINDER:
-            return ScheduleModelMaterials(
-                id=model.id,
-                revision=model.revision,
-                model_id=model.model_id,
-                protocol=model.protocol,
-                params=dict(model.params_json or {}),
-                pool_members=pool,
-                summary_model=summary_model,
+        identity = ScheduleModelMaterials(
+            id=model.id,
+            revision=model.revision,
+            model_id=model.model_id,
+            protocol=model.protocol,
+            params=dict(model.params_json or {}),
+            pool_members=[],
+            summary_model=None,
+        )
+        if mode is not ScheduleMode.AGENTIC:
+            return identity
+        if model.is_deleted:
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
             )
         if not model.enabled:
             raise _admission_error(ErrorCode.MODEL_DISABLED, "MODEL_DISABLED", REPAIR_CONFIGURE_MODEL)
@@ -383,16 +386,13 @@ class ScheduleResolveService:
                 ErrorCode.CREDENTIAL_MISSING, "CREDENTIAL_MISSING", REPAIR_RESTORE_MODEL
             )
         deployment, credential = selection
-        return ScheduleModelMaterials(
-            id=model.id,
-            revision=model.revision,
-            model_id=model.model_id,
-            protocol=model.protocol,
-            params=dict(model.params_json or {}),
-            base_url=credential.base_url,
-            deployment_id=deployment.id,
-            pool_members=pool,
-            summary_model=summary_model,
+        return identity.model_copy(
+            update={
+                "base_url": credential.base_url,
+                "deployment_id": deployment.id,
+                "pool_members": await self._pool_members(tenant_id, model.id),
+                "summary_model": await self._summary_model(tenant_id, summary_ref),
+            }
         )
 
     async def _pool_members(self, tenant_id: str, model_id: UUID) -> list[dict[str, Any]]:
