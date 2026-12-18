@@ -11,6 +11,7 @@ label 只含任务类型/状态、技能键、投递状态与维护节拍结局�
 
 from __future__ import annotations
 
+import math
 import time
 from collections import Counter
 from collections.abc import Mapping
@@ -63,6 +64,80 @@ WorkspaceCleanupStatus = Literal["SCANNED", "DELETED", "SKIPPED", "FAILED"]
 
 COUNTER: Final = "counter"
 GAUGE: Final = "gauge"
+HISTOGRAM: Final = "histogram"
+
+#: 时长桶上界（秒）：与 Runtime `record_latency` 同口径（累计语义，样本 <= 上界进桶）。
+LATENCY_BUCKETS_SECONDS: Final = (
+    0.0005,
+    0.001,
+    0.002,
+    0.005,
+    0.01,
+    0.02,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    30.0,
+)
+#: 结构化日志 extra 白名单：仅非密钥定位 ID、reason/code、版本与计数。
+#: 禁止 payload/prompt/key/secret/body/route_id 等内部身份或正文。
+SCHEDULE_LOG_FIELDS: Final = frozenset(
+    {
+        "tenant_id",
+        "schedule_id",
+        "revision_id",
+        "fire_id",
+        "execution_id",
+        "task_id",
+        "trace_id",
+        "deployment_id",
+        "credential_id",
+        "reason",
+        "code",
+        "error_type",
+        "admission_code",
+        "outcome",
+        "status",
+        "expected_revision",
+        "actual_revision",
+        "slots_consumed",
+        "missed_count",
+        "entry_count",
+        "attempt",
+        "duration_ms",
+    }
+)
+
+
+def structured_log_fields(**fields: object) -> dict[str, str | int | float | bool]:
+    """构造可安全写入结构化日志的 extra：键闭集、原始标量、单行且限长。"""
+    unknown = sorted(set(fields) - SCHEDULE_LOG_FIELDS)
+    if unknown:
+        raise ValueError(f"log fields are not allowlisted: {', '.join(unknown)}")
+    result: dict[str, str | int | float | bool] = {}
+    for name, value in fields.items():
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            result[name] = value
+        elif isinstance(value, int):
+            result[name] = value
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"log field {name} must be finite")
+            result[name] = value
+        elif isinstance(value, str):
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"log field {name} must be a single line")
+            result[name] = value[:256]
+        else:
+            raise ValueError(f"log field {name} must be a scalar")
+    return result
 
 # --- scheduled-task-v2 调度执行面（design §3.5.12） ---------------------------------------
 #: ACTIVE Schedule 数（gauge）：调度面当前工作量。
@@ -85,6 +160,32 @@ SCHEDULE_PREFLIGHT_METRIC: Final = "schedule_preflight_total"
 SCHEDULE_CONFIRM_BLOCKED_METRIC: Final = "schedule_confirm_blocked_total"
 #: 时区/规则解析失败（counter）：坏 TZDB 输入必须可见，不能只在日志里。
 SCHEDULE_TIMEZONE_ERROR_METRIC: Final = "schedule_timezone_resolution_error_total"
+#: 一次 Fire 准入的最终结局（counter，label `status` 为封闭结局）。
+SCHEDULE_ADMISSION_METRIC: Final = "schedule_admission_total"
+#: 准入耗时延迟桶族（累计桶 + sum + count，支持 P95/P99）。
+SCHEDULE_ADMISSION_DURATION_SECONDS: Final = "schedule_admission_duration_seconds"
+#: 写事务发现租约已丢失/被接管（counter，无 label）。
+SCHEDULE_FIRE_LEASE_LOST_METRIC: Final = "schedule_fire_lease_lost_total"
+#: 坏 Schedule 行被转待处理的原因（counter，label `reason` 封闭）。
+SCHEDULE_INVALID_STATE_METRIC: Final = "schedule_invalid_state_total"
+#: 预检拒绝但事务内已恢复允许，零写入复用 lease 重走准入（counter）。
+SCHEDULE_PRECHECK_RACED_METRIC: Final = "schedule_precheck_raced_total"
+#: 批量领取 Schedule 的结局（counter，label `outcome` 封闭）。
+SCHEDULE_FIRE_CLAIM_METRIC: Final = "schedule_fire_claim_total"
+#: 维护循环协调动作（counter，label `source`/`outcome` 封闭）；与业务扫描分开。
+MAINTENANCE_LEADER_COORDINATION_METRIC: Final = "maintenance_leader_coordination_total"
+#: 实际维护业务扫描（counter，label `loop`/`runner` 封闭）；runner 区分 redis/pg_fallback。
+MAINTENANCE_SCAN_METRIC: Final = "maintenance_scan_total"
+_LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
+    (
+        SCHEDULE_ADMISSION_DURATION_SECONDS,
+        (),
+        "Schedule fire admission duration in seconds (cumulative buckets)",
+    ),
+)
+_LATENCY_CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = tuple(
+    (name, HISTOGRAM, labels, help_text) for name, labels, help_text in _LATENCY_FAMILIES
+)
 #: Execution 耗时（gauge，秒；label `type` 为 SKILL/BATCH）：api-kit 只有 counter/gauge，
 #: 不引入 histogram；每个终态样本覆盖前值，分布由部署层抓取周期决定。
 TASK_EXECUTION_DURATION_SECONDS_METRIC: Final = "task_execution_duration_seconds"
@@ -266,7 +367,49 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         (),
         "Task failure evidence construction degraded to empty evidence",
     ),
-)
+    (
+        SCHEDULE_ADMISSION_METRIC,
+        COUNTER,
+        ("status",),
+        "Schedule fire admission outcomes by closed status",
+    ),
+    (
+        SCHEDULE_FIRE_LEASE_LOST_METRIC,
+        COUNTER,
+        (),
+        "Schedule fire write fences rejected because the lease was lost",
+    ),
+    (
+        SCHEDULE_INVALID_STATE_METRIC,
+        COUNTER,
+        ("reason",),
+        "Invalid schedule rows moved to attention by closed reason",
+    ),
+    (
+        SCHEDULE_PRECHECK_RACED_METRIC,
+        COUNTER,
+        (),
+        "Precheck rejects that raced back to allowed and reused the claim",
+    ),
+    (
+        SCHEDULE_FIRE_CLAIM_METRIC,
+        COUNTER,
+        ("outcome",),
+        "Schedule fire lease claims by outcome",
+    ),
+    (
+        MAINTENANCE_LEADER_COORDINATION_METRIC,
+        COUNTER,
+        ("source", "outcome"),
+        "Maintenance leadership coordination actions by source and outcome",
+    ),
+    (
+        MAINTENANCE_SCAN_METRIC,
+        COUNTER,
+        ("loop", "runner"),
+        "Maintenance business scans by loop and executing runner",
+    ),
+) + _LATENCY_CATALOG
 
 
 def increment(name: str, amount: int = 1) -> None:
@@ -291,6 +434,27 @@ def record_outcome(name: str, status: str, labels: Mapping[str, str] | None = No
 
 def record_gauge(name: str, amount: float, labels: Mapping[str, str] | None = None) -> None:
     set_gauge(name, amount, labels)
+
+
+def _bound_suffix(bound: float) -> str:
+    """桶上界 → 指标名后缀（`500us`/`50ms`/`1s`，与 Runtime 同口径）。"""
+    if bound < 1.0:
+        micros = round(bound * 1_000_000)
+        return f"{micros // 1000}ms" if micros % 1000 == 0 else f"{micros}us"
+    return f"{bound:g}s"
+
+
+def record_latency(
+    name: str, seconds: float, labels: Mapping[str, str] | None = None
+) -> None:
+    """记一次时长：累计桶 `<name>_le_<上界>` + `<name>_sum` + `<name>_count`。"""
+    value = max(0.0, float(seconds))
+    base = dict(labels or {})
+    for bound in LATENCY_BUCKETS_SECONDS:
+        if value <= bound:
+            inc_counter(f"{name}_le_{_bound_suffix(bound)}", 1, base)
+    inc_counter(f"{name}_sum", value, base)
+    inc_counter(f"{name}_count", 1, base)
 
 
 def record_label(name: str, label: str, value: str) -> None:

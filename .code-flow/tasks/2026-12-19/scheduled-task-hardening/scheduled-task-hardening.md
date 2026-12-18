@@ -499,7 +499,7 @@
   - cron-worker PASS exit=0
 ## TASK-007: 可观测性基础（延迟桶族、指标目录与诊断字段约定）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005
 - **Source**: scheduled-task-hardening.backend.design.md#3.7.6 可观测性设计, #3.7.5 安全性设计, #3.7.1; PRD FEAT-16/RULE-13; B-02
 - **Scenarios**: B-02, S-11
@@ -542,10 +542,10 @@
 
 ### Checklist
 
-- [ ] 抽取/实现共享延迟桶 helper 并接入 worker metrics，登记延迟桶族 CATALOG；验证 `/metrics` 输出与 P95/P99 计算。
-- [ ] 添加并登记本需求新增指标常量/CATALOG，确保 label 均为封闭取值/常量且无敏感信息。
-- [ ] 固化结构化日志字段白名单与诊断输出 helper/约定（非密钥版本诊断、失败原因、无正文/密钥），提供测试用例。
-- [ ] 运行新增与既有 observability 测试，确认无回归；记录结果。
+- [x] 抽取/实现共享延迟桶 helper 并接入 worker metrics，登记延迟桶族 CATALOG；验证 `/metrics` 输出与 P95/P99 计算。
+- [x] 添加并登记本需求新增指标常量/CATALOG，确保 label 均为封闭取值/常量且无敏感信息。
+- [x] 固化结构化日志字段白名单与诊断输出 helper/约定（非密钥版本诊断、失败原因、无正文/密钥），提供测试用例。
+- [x] 运行新增与既有 observability 测试，确认无回归；记录结果。
 
 ### Spec Delta
 
@@ -556,13 +556,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:23:26.730Z] started tests=d3ecc3b56293
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:26:14.320Z PASS commands=1/1 executed=1 deduped=0 elapsed=7231ms tests=d3ecc3b56293 head=0e334c5f7774 dirty=1
+  - scheduled-observability-metrics PASS exit=0
 ## TASK-008: FEAT-04 Schedule 数量配额确认边界复检
 
 - **Status**: draft
