@@ -777,7 +777,7 @@
   - schedule-lease-fencing PASS exit=0
 ## TASK-011: FEAT-08/09/14 渠道能力、批次只读预检、权威配额优化评估、预检竞争与并行 drain
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-007, TASK-009, TASK-010
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-08/09/14（含固定事务顺序/统计共享）, #3.4 INV-06/10/12/15, #3.7.1~3.7.4; PRD FEAT-08/09/14/RULE-08/13; R2-03/R-04
 - **Scenarios**: S-06, S-07, E-06, S-11
@@ -822,12 +822,12 @@
 
 ### Checklist
 
-- [ ] 实现 Revision+DeliveryRoute 单查询读取渠道并接入 scheduler/lifecycle 准入；启用 `delivery_capability_error` 与错误落台账；补测试。
-- [ ] 在 `schedule_quota.py` 实现共享统计定义的批次只读预检（分组物化一次聚合、overlap EXISTS、不取 advisory），并从 `admit_fire`/预检复用同一谓词/窗口/阈值 helpers。
-- [ ] 用 EXPLAIN/A-B 评估权威每日 Fire + Agentic Fire 合并查询；记录采用与否的证据；不优则保留原 SQL。
-- [ ] 实现固定事务顺序下的权威判定与零写入 PRECHECK_RACED 退出、同 claim 重新准入/写事务流程；确保前置 MISFIRE/skip 条目在竞争退出时不提交。
-- [ ] 实现有界并行 drain（claim_size/Semaphore/空闲许可、异常隔离、无 seen）并接入指标/日志；测试覆盖并发、竞争、跳过零调用、无重复准入。
-- [ ] 回归 quota/trigger/channel 相关测试并记录输出；保留 S-11 所需的 SQL 计数/EXPLAIN 证据口径。
+- [x] 实现 Revision+DeliveryRoute 单查询读取渠道并接入 scheduler/lifecycle 准入；启用 `delivery_capability_error` 与错误落台账；补测试。
+- [x] 在 `schedule_quota.py` 实现共享统计定义的批次只读预检（分组物化一次聚合、overlap EXISTS、不取 advisory），并从 `admit_fire`/预检复用同一谓词/窗口/阈值 helpers。
+- [x] 用 EXPLAIN/A-B 评估权威每日 Fire + Agentic Fire 合并查询；记录采用与否的证据；不优则保留原 SQL。
+- [x] 实现固定事务顺序下的权威判定与零写入 PRECHECK_RACED 退出、同 claim 重新准入/写事务流程；确保前置 MISFIRE/skip 条目在竞争退出时不提交。
+- [x] 实现有界并行 drain（claim_size/Semaphore/空闲许可、异常隔离、无 seen）并接入指标/日志；测试覆盖并发、竞争、跳过零调用、无重复准入。
+- [x] 回归 quota/trigger/channel 相关测试并记录输出；保留 S-11 所需的 SQL 计数/EXPLAIN 证据口径。
 
 ### Spec Delta
 
@@ -838,13 +838,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:53:04.158Z] started tests=70bfcedbd59f
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T19:01:17.484Z PASS commands=1/1 executed=1 deduped=0 elapsed=21023ms tests=70bfcedbd59f head=cc59107c88f9 dirty=1
+  - schedule-channel-precheck PASS exit=0
 ## TASK-012: FEAT-11 维护循环 Redis leader 与 PG 跨周期降级、连接安全与扫描指标
 
 - **Status**: draft

@@ -181,6 +181,8 @@ async def seed(
     payload: dict[str, Any] | None = None,
     status: str = "ACTIVE",
     context: dict[str, Any] | None = None,
+    delivery_intent: str = "NONE",
+    delivery_route_id: uuid.UUID | None = None,
 ) -> Seeded:
     """种一条 Schedule + Revision 1；不退化成 Draft/确认流程（那是 TASK-012 的用例面）。"""
     once = kind == "ONCE"
@@ -218,7 +220,8 @@ async def seed(
                 context_json=context or {},
                 payload_kind={"REMINDER": "REMINDER", "SKILL": "SKILL_PLAN", "AGENTIC": "AGENT_TURN"}[mode],
                 payload_json=payload or payload_for(mode),
-                delivery_intent="NONE",
+                delivery_intent=delivery_intent,
+                delivery_route_id=delivery_route_id,
                 preflight_json={},
                 created_by=owner,
             )

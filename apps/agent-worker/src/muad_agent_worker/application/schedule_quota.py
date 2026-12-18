@@ -32,10 +32,29 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts.enums import FireStatus, ScheduleMode, ScheduleStatus, SkipReason, TaskStatus, TaskType
+from muad_contracts.enums import (
+    ConcurrencyPolicy,
+    FireStatus,
+    ScheduleMode,
+    ScheduleStatus,
+    SkipReason,
+    TaskStatus,
+    TaskType,
+)
 from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
-from sqlalchemy import func, select, text
+from sqlalchemy import (
+    DateTime,
+    Integer,
+    String,
+    Uuid,
+    and_,
+    column,
+    func,
+    select,
+    text,
+    values,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -58,6 +77,14 @@ COUNTED_FIRE_STATUSES = (
 
 #: 占执行槽的执行状态；WAITING_* 等待中不占 Worker 槽。
 OPEN_EXECUTION_STATUSES = (str(TaskStatus.QUEUED), str(TaskStatus.RUNNING))
+
+#: SKIP_IF_RUNNING 的阻断集：同 Schedule 的全部非终态根执行（含 QUEUED）。
+BLOCKING_ROOT_STATUSES = (
+    str(TaskStatus.QUEUED),
+    str(TaskStatus.RUNNING),
+    str(TaskStatus.WAITING_EXTERNAL),
+    str(TaskStatus.WAITING_HUMAN),
+)
 
 AGENTIC_MODE = str(ScheduleMode.AGENTIC)
 AGENTIC_TASK_TYPE = str(TaskType.AGENTIC)
@@ -105,6 +132,174 @@ class FireAdmission:
     limit: int = 0
     #: 配额锁等待后的权威查询取得的 PG 语句时间（用于最终租约复核）。
     checked_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PrecheckCandidate:
+    """批次只读预检的一条候选（已解析的到期 FIRE 目标）。"""
+
+    schedule_id: uuid.UUID
+    tenant_id: str
+    owner_user_id: uuid.UUID
+    timezone: str
+    scheduled_at: datetime
+    mode: str
+    concurrency_policy: ConcurrencyPolicy
+    quota: ScheduleQuota
+
+
+async def precheck_fire_batch(
+    session: AsyncSession,
+    candidates: Sequence[PrecheckCandidate],
+) -> dict[uuid.UUID, SkipReason | None]:
+    """批次只读预检：按用户/时区/日窗口物化分组聚合配额，再用 EXISTS 查 overlap。
+
+    不取 advisory lock；只决定是否值得调用 Console 材料准入。权威判定仍在写事务内。
+    """
+    if not candidates:
+        return {}
+    reasons: dict[uuid.UUID, SkipReason | None] = {
+        item.schedule_id: None for item in candidates
+    }
+    groups: list[tuple[int, str, uuid.UUID, datetime, datetime]] = []
+    group_index: dict[tuple[str, uuid.UUID, str, datetime, datetime], int] = {}
+    grouped: dict[int, list[PrecheckCandidate]] = {}
+    for item in candidates:
+        start, end = local_day_window(item.scheduled_at, item.timezone)
+        key = (item.tenant_id, item.owner_user_id, item.timezone, start, end)
+        index = group_index.get(key)
+        if index is None:
+            index = len(groups)
+            group_index[key] = index
+            groups.append((index, item.tenant_id, item.owner_user_id, start, end))
+            grouped[index] = []
+        grouped[index].append(item)
+
+    group_rows = values(
+        column("group_index", Integer),
+        column("tenant_id", String),
+        column("owner_user_id", Uuid),
+        column("day_start", DateTime(timezone=True)),
+        column("day_end", DateTime(timezone=True)),
+        name="precheck_groups",
+    ).data(groups)
+    daily_rows = (
+        await session.execute(
+            select(
+                group_rows.c.group_index,
+                func.count(ScheduleFire.id).label("daily_total"),
+                func.count(ScheduleFire.id)
+                .filter(TaskScheduleRevision.mode == AGENTIC_MODE)
+                .label("daily_agentic"),
+            )
+            .select_from(group_rows)
+            .outerjoin(
+                TaskSchedule,
+                and_(
+                    TaskSchedule.tenant_id == group_rows.c.tenant_id,
+                    TaskSchedule.owner_user_id == group_rows.c.owner_user_id,
+                    TaskSchedule.is_deleted.is_(False),
+                ),
+            )
+            .outerjoin(
+                ScheduleFire,
+                and_(
+                    ScheduleFire.tenant_id == TaskSchedule.tenant_id,
+                    ScheduleFire.schedule_id == TaskSchedule.id,
+                    ScheduleFire.is_deleted.is_(False),
+                    ScheduleFire.scheduled_at >= group_rows.c.day_start,
+                    ScheduleFire.scheduled_at < group_rows.c.day_end,
+                    ScheduleFire.status.in_(COUNTED_FIRE_STATUSES),
+                ),
+            )
+            .outerjoin(
+                TaskScheduleRevision,
+                and_(
+                    TaskScheduleRevision.id == ScheduleFire.schedule_revision_id,
+                    TaskScheduleRevision.tenant_id == ScheduleFire.tenant_id,
+                ),
+            )
+            .group_by(group_rows.c.group_index)
+        )
+    ).all()
+    daily = {
+        int(row.group_index): (int(row.daily_total or 0), int(row.daily_agentic or 0))
+        for row in daily_rows
+    }
+    open_rows = (
+        await session.execute(
+            select(
+                group_rows.c.group_index,
+                func.count(TaskExecution.id).label("open_agentic"),
+            )
+            .select_from(group_rows)
+            .outerjoin(
+                TaskExecution,
+                and_(
+                    TaskExecution.tenant_id == group_rows.c.tenant_id,
+                    TaskExecution.actor_user_id == group_rows.c.owner_user_id,
+                    TaskExecution.is_deleted.is_(False),
+                    TaskExecution.task_type == AGENTIC_TASK_TYPE,
+                    TaskExecution.status.in_(OPEN_EXECUTION_STATUSES),
+                ),
+            )
+            .group_by(group_rows.c.group_index)
+        )
+    ).all()
+    open_agentic = {
+        int(row.group_index): int(row.open_agentic or 0) for row in open_rows
+    }
+
+    for index, group_candidates in grouped.items():
+        daily_total, daily_agentic = daily.get(index, (0, 0))
+        open_count = open_agentic.get(index, 0)
+        for item in group_candidates:
+            quota = item.quota
+            if daily_total >= quota.max_fires_per_day_per_user:
+                reasons[item.schedule_id] = SkipReason.QUOTA
+                continue
+            if item.mode == AGENTIC_MODE and (
+                daily_agentic >= quota.max_agentic_runs_per_day_per_user
+                or open_count >= quota.max_concurrent_agentic_executions_per_user
+            ):
+                reasons[item.schedule_id] = SkipReason.QUOTA
+
+    overlap_items = [
+        item
+        for item in candidates
+        if reasons[item.schedule_id] is None
+        and item.concurrency_policy is ConcurrencyPolicy.SKIP_IF_RUNNING
+    ]
+    if overlap_items:
+        pairs = sorted(
+            {(item.tenant_id, item.schedule_id) for item in overlap_items}
+        )
+        pair_rows = values(
+            column("tenant_id", String),
+            column("schedule_id", Uuid),
+            name="precheck_overlap_candidates",
+        ).data(pairs)
+        blocking_exists = (
+            select(TaskExecution.id)
+            .where(
+                TaskExecution.tenant_id == pair_rows.c.tenant_id,
+                TaskExecution.schedule_id == pair_rows.c.schedule_id,
+                TaskExecution.parent_id.is_(None),
+                TaskExecution.status.in_(BLOCKING_ROOT_STATUSES),
+                TaskExecution.is_deleted.is_(False),
+            )
+            .exists()
+        )
+        blocked_rows = (
+            await session.execute(
+                select(pair_rows.c.tenant_id, pair_rows.c.schedule_id)
+                .select_from(pair_rows)
+                .where(blocking_exists)
+            )
+        ).all()
+        for _tenant_id, schedule_id in blocked_rows:
+            reasons[schedule_id] = SkipReason.OVERLAP
+    return reasons
 
 
 def local_day_window(moment: datetime, timezone: str) -> tuple[datetime, datetime]:

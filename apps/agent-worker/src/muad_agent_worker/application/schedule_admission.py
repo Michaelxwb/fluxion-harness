@@ -66,9 +66,15 @@ from muad_contracts.memory import MemoryCardinality, MemoryPriority, ScopeState
 from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
 from pydantic import ValidationError
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..infrastructure.models.task import ScheduleFire, TaskSchedule, TaskScheduleRevision
+from ..infrastructure.models.task import (
+    DeliveryRoute,
+    ScheduleFire,
+    TaskSchedule,
+    TaskScheduleRevision,
+)
 from ..metrics import TASK_SNAPSHOT_BYTES_METRIC, record_gauge
 from ..scheduler.client import ScheduleMaterialsError, ScheduleMaterialsProtocol
 from ..scheduler.templates import (
@@ -141,6 +147,72 @@ class AdmissionError:
     code: str
     permanent: bool
     repair: str
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionDelivery:
+    """Revision 与当前冻结路由的唯一查询结果（渠道校验不额外往返）。"""
+
+    revision: TaskScheduleRevision
+    delivery_channel: str | None
+    route_active: bool
+
+
+async def load_revision_delivery(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    schedule_id: UUID,
+    revision_id: UUID,
+) -> RevisionDelivery | None:
+    """一次 LEFT JOIN 取出 Revision 与当前 ACTIVE 路由通道。"""
+    row = (
+        await session.execute(
+            select(TaskScheduleRevision, DeliveryRoute.channel)
+            .select_from(TaskScheduleRevision)
+            .outerjoin(
+                DeliveryRoute,
+                and_(
+                    DeliveryRoute.tenant_id == TaskScheduleRevision.tenant_id,
+                    DeliveryRoute.id == TaskScheduleRevision.delivery_route_id,
+                    DeliveryRoute.is_deleted.is_(False),
+                    DeliveryRoute.status == "ACTIVE",
+                ),
+            )
+            .where(
+                TaskScheduleRevision.id == revision_id,
+                TaskScheduleRevision.tenant_id == tenant_id,
+                TaskScheduleRevision.schedule_id == schedule_id,
+                TaskScheduleRevision.is_deleted.is_(False),
+            )
+        )
+    ).first()
+    if row is None:
+        return None
+    revision, channel = row
+    return RevisionDelivery(
+        revision=revision,
+        delivery_channel=channel if isinstance(channel, str) and channel else None,
+        route_active=channel is not None,
+    )
+
+
+def delivery_error_for_revision(
+    revision: TaskScheduleRevision,
+    *,
+    delivery_channel: str | None,
+    route_active: bool,
+) -> AdmissionError | None:
+    """PUSH 必须有 ACTIVE 且属于出站通道词表的冻结路由。"""
+    if revision.delivery_intent != "PUSH":
+        return None
+    if not route_active or not delivery_channel or delivery_channel not in OUTBOUND_CHANNELS:
+        return AdmissionError(
+            "SCHEDULE_DELIVERY_UNSUPPORTED",
+            True,
+            REPAIR_ACTIONS["SCHEDULE_DELIVERY_UNSUPPORTED"],
+        )
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +310,7 @@ def admission_request_from_revision(
     deadline_at: datetime | None = None,
     scheduled_at: datetime | None = None,
     workday_calendar: str = "CN",
+    delivery_channel: str | None = None,
 ) -> AdmissionRequest:
     """把不可变 Revision 的 payload 解析成准入请求；结构不合法即 `SCHEMA_INCOMPATIBLE`。
 
@@ -262,6 +335,7 @@ def admission_request_from_revision(
         "schedule_revision_id": revision.id,
         "deadline_at": deadline_at,
         "delivery_intent": revision.delivery_intent,
+        "delivery_channel": delivery_channel,
         "validate_skill_args": scheduled_at is not None,
     }
     if isinstance(payload, ReminderPayload):
@@ -731,6 +805,9 @@ __all__ = [
     "AdmissionRejected",
     "AdmissionRequest",
     "PERMANENT_ADMISSION_CODES",
+    "RevisionDelivery",
+    "delivery_error_for_revision",
+    "load_revision_delivery",
     "REPAIR_ACTIONS",
     "ScheduleAdmissionService",
     "TRANSIENT_ADMISSION_CODES",

@@ -18,10 +18,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any
 
 from muad_common import SharedSettings
 from muad_common.leader_election import LeaderElector
@@ -43,17 +44,26 @@ from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClie
 from ..application.schedule_admission import (
     AdmissionOutcome,
     AdmissionRejected,
+    RevisionDelivery,
     ScheduleAdmissionService,
     admission_request_from_revision,
+    delivery_error_for_revision,
+    load_revision_delivery,
 )
-from ..application.schedule_quota import ScheduleQuota
+from ..application.schedule_quota import (
+    PrecheckCandidate,
+    ScheduleQuota,
+    precheck_fire_batch,
+)
 from ..application.task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 from ..application.terminal_tasks import TerminalChange, write_terminal
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import TaskExecution, TaskSchedule, TaskScheduleRevision
 from ..infrastructure.platform_settings_client import PLATFORM_SETTINGS_TIMEOUT_SEC
 from ..metrics import (
+    SCHEDULE_ADMISSION_DURATION_SECONDS,
     SCHEDULE_ADMISSION_FAILED_METRIC,
+    SCHEDULE_ADMISSION_METRIC,
     SCHEDULE_DUE_LAG_SECONDS_METRIC,
     SCHEDULE_FIRE_CREATED_METRIC,
     SCHEDULE_FIRE_SKIPPED_METRIC,
@@ -65,6 +75,7 @@ from ..metrics import (
     increment,
     record_gauge,
     record_label,
+    record_latency,
     record_loop_tick,
     record_outcome,
     structured_log_fields,
@@ -200,6 +211,19 @@ class DueSchedule:
     lease_token: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedDue:
+    """锁外读取完成、等待批次预检/准入/写事务的一条候选。"""
+
+    due: DueSchedule
+    revision: TaskScheduleRevision
+    delivery_channel: str | None
+    route_active: bool
+    settings: PlatformSettings
+    policy: SchedulePolicy
+    plan: OccurrencePlan
+
+
 class SchedulerLoop:
     def __init__(
         self,
@@ -314,14 +338,19 @@ class SchedulerLoop:
         claimed_total = 0
         pending: set[asyncio.Task[Any]] = set()
 
-        async def process_one(due: DueSchedule) -> None:
+        async def process_one(
+            prepared: PreparedDue, precheck_skip: SkipReason | None
+        ) -> None:
             try:
-                await self._process(due, moment, settings_cache=cache)
+                await self._process_prepared(
+                    prepared, moment, precheck_skip=precheck_skip
+                )
             except Exception:
                 logger.exception(
                     "schedule_trigger_failed",
                     extra=structured_log_fields(
-                        schedule_id=str(due.id), tenant_id=due.tenant_id
+                        schedule_id=str(prepared.due.id),
+                        tenant_id=prepared.due.tenant_id,
                     ),
                 )
 
@@ -343,8 +372,37 @@ class SchedulerLoop:
                 except Exception:
                     # 让对应任务在自身路径显式失败并隔离，不影响同批其他租户。
                     continue
-            for due in batch:
-                pending.add(asyncio.create_task(process_one(due)))
+
+            async def prepare_one(
+                due: DueSchedule,
+            ) -> tuple[PreparedDue | None, SkipReason | None]:
+                try:
+                    prepared = await self._prepare(due, moment, cache)
+                    return prepared, None
+                except Exception as exc:
+                    logger.warning(
+                        "schedule_prepare_failed",
+                        extra=structured_log_fields(
+                            schedule_id=str(due.id),
+                            tenant_id=due.tenant_id,
+                            error_type=type(exc).__name__,
+                        ),
+                    )
+                    return None, None
+
+            prepared_batch = await asyncio.gather(
+                *(prepare_one(due) for due in batch)
+            )
+            prepared_items = [
+                item for item, _error in prepared_batch if item is not None
+            ]
+            precheck = await self._precheck_prepared(prepared_items)
+            for prepared in prepared_items:
+                pending.add(
+                    asyncio.create_task(
+                        process_one(prepared, precheck.get(prepared.due.id))
+                    )
+                )
             claimed_total += len(batch)
         if pending:
             await asyncio.gather(*pending)
@@ -356,7 +414,13 @@ class SchedulerLoop:
         claimed = await self._claim_due_schedules(moment, limit=1)
         if not claimed:
             return None
-        return await self._process(claimed[0], moment)
+        prepared = await self._prepare(claimed[0], moment, {})
+        if prepared is None:
+            return None
+        precheck = await self._precheck_prepared([prepared])
+        return await self._process_prepared(
+            prepared, moment, precheck_skip=precheck.get(prepared.due.id)
+        )
 
     # ----------------------------------------------------------------- 锁外的读与准入
 
@@ -399,18 +463,15 @@ class SchedulerLoop:
             for row in rows
         ]
 
-    async def _revision(self, due: DueSchedule) -> TaskScheduleRevision | None:
+    async def _revision(self, due: DueSchedule) -> RevisionDelivery | None:
+        if due.current_revision_id is None:
+            return None
         async with self._session_factory() as session:
-            return cast(
-                TaskScheduleRevision | None,
-                await session.scalar(
-                    select(TaskScheduleRevision).where(
-                        TaskScheduleRevision.id == due.current_revision_id,
-                        TaskScheduleRevision.tenant_id == due.tenant_id,
-                        TaskScheduleRevision.schedule_id == due.id,
-                        TaskScheduleRevision.is_deleted.is_(False),
-                    )
-                ),
+            return await load_revision_delivery(
+                session,
+                tenant_id=due.tenant_id,
+                schedule_id=due.id,
+                revision_id=due.current_revision_id,
             )
 
     async def _task_settings(self, tenant_id: str) -> PlatformSettings:
@@ -426,6 +487,7 @@ class SchedulerLoop:
         deadline_at: datetime,
         scheduled_at: datetime | None,
         settings: PlatformSettings,
+        delivery_channel: str | None,
     ) -> AdmissionOutcome:
         """锁外的一次性准入；ONCE 的有界重试只发生在这一次调用内。"""
         try:
@@ -437,6 +499,7 @@ class SchedulerLoop:
                 deadline_at=deadline_at,
                 scheduled_at=scheduled_at,
                 workday_calendar=settings.locale.workday_calendar,
+                delivery_channel=delivery_channel,
             )
         except AdmissionRejected as exc:
             return AdmissionOutcome(error=exc.error)
@@ -478,25 +541,25 @@ class SchedulerLoop:
 
     # ----------------------------------------------------------------- 本次 occurrence
 
-    async def _process(
+    async def _prepare(
         self,
         due: DueSchedule,
         moment: datetime,
-        *,
-        settings_cache: dict[str, PlatformSettings] | None = None,
-    ) -> uuid.UUID | None:
+        settings_cache: dict[str, PlatformSettings],
+    ) -> PreparedDue | None:
+        """锁外读取 Revision（含冻结路由渠道）、设置与本次 OccurrencePlan。"""
         if due.current_revision_id is None:
             await self._flag_invalid_schedule(due, "REVISION_MISSING", moment)
             return None
-        revision = await self._revision(due)
-        if revision is None:
+        scope = await self._revision(due)
+        if scope is None:
             await self._flag_invalid_schedule(due, "REVISION_MISSING", moment)
             return None
-        settings = None if settings_cache is None else settings_cache.get(due.tenant_id)
+        revision = scope.revision
+        settings = settings_cache.get(due.tenant_id)
         if settings is None:
             settings = await self._task_settings(due.tenant_id)
-            if settings_cache is not None:
-                settings_cache[due.tenant_id] = settings
+            settings_cache[due.tenant_id] = settings
         try:
             policy = self._policy(revision)
             plan = self._plan(
@@ -523,52 +586,185 @@ class SchedulerLoop:
         if plan is None:
             await self._flag_invalid_schedule(due, "RECURRENCE_INVALID", moment)
             return None
-        admission: AdmissionOutcome | None = None
-        deadline_at: datetime | None = None
-        fire_entry = plan.fire_entry
-        if fire_entry is not None:
-            deadline_at = moment + timedelta(hours=settings.task.default_deadline_hours)
-            admission = await self._admit(
-                due,
-                revision,
-                deadline_at=deadline_at,
-                scheduled_at=fire_entry.scheduled_at,
-                settings=settings,
+        return PreparedDue(
+            due=due,
+            revision=revision,
+            delivery_channel=scope.delivery_channel,
+            route_active=scope.route_active,
+            settings=settings,
+            policy=policy,
+            plan=plan,
+        )
+
+    async def _precheck_prepared(
+        self, prepared_list: list[PreparedDue]
+    ) -> dict[uuid.UUID, SkipReason | None]:
+        """每批只读预检一次；没有到期 FIRE 或路由已无效的条目无需进入批次。"""
+        candidates: list[PrecheckCandidate] = []
+        for prepared in prepared_list:
+            fire_entry = prepared.plan.fire_entry
+            if fire_entry is None:
+                continue
+            delivery_error = delivery_error_for_revision(
+                prepared.revision,
+                delivery_channel=prepared.delivery_channel,
+                route_active=prepared.route_active,
             )
+            if delivery_error is not None:
+                continue
+            candidates.append(
+                PrecheckCandidate(
+                    schedule_id=prepared.due.id,
+                    tenant_id=prepared.due.tenant_id,
+                    owner_user_id=prepared.due.owner_user_id,
+                    timezone=prepared.revision.timezone,
+                    scheduled_at=fire_entry.scheduled_at,
+                    mode=prepared.revision.mode,
+                    concurrency_policy=prepared.policy.concurrency_policy,
+                    quota=ScheduleQuota.from_settings(prepared.settings),
+                )
+            )
+        if not candidates:
+            return {}
+        async with self._session_factory() as session:
+            return await precheck_fire_batch(session, candidates)
+
+    async def _write_prepared(
+        self,
+        prepared: PreparedDue,
+        moment: datetime,
+        *,
+        admission: AdmissionOutcome | None,
+        deadline_at: datetime | None,
+        precheck_reason: SkipReason | None,
+    ) -> FireOutcome | None:
+        due = prepared.due
         try:
             async with self._session_factory() as session, session.begin():
-                outcome = await write_fire(
+                return await write_fire(
                     session,
                     schedule_id=due.id,
                     tenant_id=due.tenant_id,
-                    revision=revision,
+                    revision=prepared.revision,
                     expected_next_fire_at=due.next_fire_at,
-                    policy=policy,
-                    plan=plan,
+                    policy=prepared.policy,
+                    plan=prepared.plan,
                     now=moment,
                     admission=admission,
-                    quota=ScheduleQuota.from_settings(settings),
-                    task_defaults=settings.task,
-                    workday_calendar=settings.locale.workday_calendar,
+                    quota=ScheduleQuota.from_settings(prepared.settings),
+                    task_defaults=prepared.settings.task,
+                    workday_calendar=prepared.settings.locale.workday_calendar,
                     deadline_at=deadline_at,
                     lease_token=due.lease_token,
+                    precheck_reason=precheck_reason,
                 )
         except FireConflict:
             await resolve_fire_conflict(
                 self._session_factory,
                 tenant_id=due.tenant_id,
                 schedule_id=due.id,
-                revision_id=revision.id,
+                revision_id=prepared.revision.id,
                 expected_next_fire_at=due.next_fire_at,
                 lease_token=due.lease_token,
                 now=moment,
             )
             return None
-        if outcome.result in (
-            WRITE_FIRE_SUPERSEDED,
-            WRITE_FIRE_LEASE_LOST,
-            PRECHECK_RACED_ALLOW,
+
+    async def _process_prepared(
+        self,
+        prepared: PreparedDue,
+        moment: datetime,
+        *,
+        precheck_skip: SkipReason | None = None,
+    ) -> uuid.UUID | None:
+        started = time.monotonic()
+        due = prepared.due
+        revision = prepared.revision
+        settings = prepared.settings
+        plan = prepared.plan
+        fire_entry = plan.fire_entry
+        admission: AdmissionOutcome | None = None
+        deadline_at: datetime | None = None
+        precheck_used = False
+        delivery_error = None
+        if fire_entry is not None:
+            deadline_at = moment + timedelta(hours=settings.task.default_deadline_hours)
+            delivery_error = delivery_error_for_revision(
+                revision,
+                delivery_channel=prepared.delivery_channel,
+                route_active=prepared.route_active,
+            )
+            if delivery_error is not None:
+                admission = AdmissionOutcome(error=delivery_error)
+                precheck_skip = None
+            elif precheck_skip is not None:
+                precheck_used = True
+            else:
+                admission = await self._admit(
+                    due,
+                    revision,
+                    deadline_at=deadline_at,
+                    scheduled_at=fire_entry.scheduled_at,
+                    settings=settings,
+                    delivery_channel=(
+                        prepared.delivery_channel if prepared.route_active else None
+                    ),
+                )
+        outcome = await self._write_prepared(
+            prepared,
+            moment,
+            admission=admission,
+            deadline_at=deadline_at,
+            precheck_reason=precheck_skip if precheck_used else None,
+        )
+        if (
+            precheck_used
+            and outcome is not None
+            and outcome.result == PRECHECK_RACED_ALLOW
         ):
+            # 同一 claim/lease 下重新做正式准入，再进入权威写事务。
+            precheck_used = False
+            assert fire_entry is not None and deadline_at is not None
+            admission = await self._admit(
+                due,
+                revision,
+                deadline_at=deadline_at,
+                scheduled_at=fire_entry.scheduled_at,
+                settings=settings,
+                delivery_channel=(
+                    prepared.delivery_channel if prepared.route_active else None
+                ),
+            )
+            outcome = await self._write_prepared(
+                prepared,
+                moment,
+                admission=admission,
+                deadline_at=deadline_at,
+                precheck_reason=None,
+            )
+        if outcome is None:
+            return None
+        if outcome.result == WRITE_FIRE_SUPERSEDED:
+            status = "superseded"
+        elif outcome.result == WRITE_FIRE_LEASE_LOST:
+            status = "lease_lost"
+        elif admission is not None and not admission.accepted:
+            error = admission.error
+            status = (
+                "failed_permanent"
+                if error is not None and error.permanent
+                else "failed_transient"
+            )
+        elif precheck_used:
+            status = "skipped_precheck"
+        else:
+            status = "ok"
+        if fire_entry is not None:
+            record_label(SCHEDULE_ADMISSION_METRIC, "status", status)
+            record_latency(
+                SCHEDULE_ADMISSION_DURATION_SECONDS, time.monotonic() - started
+            )
+        if outcome.result in (WRITE_FIRE_SUPERSEDED, WRITE_FIRE_LEASE_LOST):
             return None
         if plan.entries:
             latest = max(entry.scheduled_at for entry in plan.entries)

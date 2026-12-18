@@ -45,7 +45,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.schedule_admission import AdmissionError, AdmissionOutcome, execution_snapshot_columns
-from ..application.schedule_quota import ScheduleQuota, admit_fire
+from ..application.schedule_quota import (
+    BLOCKING_ROOT_STATUSES,
+    ScheduleQuota,
+    admit_fire,
+)
 from ..application.task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 from ..application.task_service import INITIAL_PRIORITY
 from ..infrastructure.db_clock import database_now
@@ -73,15 +77,6 @@ from .recurrence import (
 )
 
 logger = get_logger(__name__)
-
-#: 阻断集（`SKIP_IF_RUNNING` 的 Fire 创建）：**全部非终态根执行，含 QUEUED**。占槽集在 claim
-#: 侧不含 QUEUED（避免候选自己挡自己），两套集合不同，不能合并成一个常量。
-BLOCKING_ROOT_STATUSES: Final = (
-    str(TaskStatus.QUEUED),
-    str(TaskStatus.RUNNING),
-    str(TaskStatus.WAITING_EXTERNAL),
-    str(TaskStatus.WAITING_HUMAN),
-)
 
 #: 连续多少次临时准入失败才把 CRON 升级到 `NEEDS_ATTENTION`（design §3.5.5 的「连续 N 次」）。
 #: 永久错误立即升级；这里防的是网络抖动把用户任务直接判死。

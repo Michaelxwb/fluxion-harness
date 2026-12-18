@@ -61,7 +61,10 @@ from .schedule_admission import (
     AdmissionOutcome,
     AdmissionRejected,
     AdmissionRequest,
+    RevisionDelivery,
     admission_request_from_revision,
+    delivery_error_for_revision,
+    load_revision_delivery,
 )
 from .task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 from .terminal_tasks import TerminalChange, lock_task_tree, write_terminal
@@ -510,10 +513,11 @@ class ScheduleService:
             return LifecycleOutcome(schedule=baseline)
         if expected_status not in RESUMABLE_SCHEDULE_STATUSES:
             raise _state_invalid(expected_status)
-        revision = await self._current_revision(baseline)
-        if revision is None:
+        scope = await self._current_revision(baseline)
+        if scope is None:
             raise _state_invalid(expected_status)
-        outcome = await self._admit(baseline, revision, admission)
+        revision = scope.revision
+        outcome = await self._admit(baseline, scope, admission)
 
         schedule = await _lock_schedule(
             self._session,
@@ -599,17 +603,30 @@ class ScheduleService:
 
     async def _current_revision(
         self, schedule: TaskSchedule
-    ) -> TaskScheduleRevision | None:
+    ) -> RevisionDelivery | None:
         if schedule.current_revision_id is None:
             return None
-        return await self._session.get(TaskScheduleRevision, schedule.current_revision_id)
+        return await load_revision_delivery(
+            self._session,
+            tenant_id=schedule.tenant_id,
+            schedule_id=schedule.id,
+            revision_id=schedule.current_revision_id,
+        )
 
     async def _admit(
         self,
         schedule: TaskSchedule,
-        revision: TaskScheduleRevision,
+        scope: RevisionDelivery,
         admission: AdmissionPort | None,
     ) -> AdmissionOutcome:
+        revision = scope.revision
+        delivery_error = delivery_error_for_revision(
+            revision,
+            delivery_channel=scope.delivery_channel,
+            route_active=scope.route_active,
+        )
+        if delivery_error is not None:
+            return AdmissionOutcome(error=delivery_error)
         if admission is None:
             return AdmissionOutcome(
                 error=AdmissionError("RESOLVE_UNAVAILABLE", False, "RETRY_LATER")
@@ -620,6 +637,7 @@ class ScheduleService:
                 tenant_id=schedule.tenant_id,
                 agent_id=schedule.agent_id,
                 actor_user_id=schedule.owner_user_id,
+                delivery_channel=scope.delivery_channel if scope.route_active else None,
             )
         except AdmissionRejected as exc:
             return AdmissionOutcome(error=exc.error)
