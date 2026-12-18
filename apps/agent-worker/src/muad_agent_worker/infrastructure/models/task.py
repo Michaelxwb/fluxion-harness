@@ -75,6 +75,14 @@ class TaskSchedule(StandardColumnsMixin, Base):
             sa.text("update_time DESC"),
         ),
         sa.Index("ix_task_schedule_agent", "agent_id", "status"),
+        sa.Index(
+            "ix_task_schedule_invalid",
+            "next_fire_at",
+            "tenant_id",
+            postgresql_where=sa.text(
+                "status = 'ACTIVE' AND is_deleted = false AND current_revision_id IS NULL"
+            ),
+        ),
         {"schema": "task"},
     )
 
@@ -106,6 +114,8 @@ class TaskSchedule(StandardColumnsMixin, Base):
     )
     attention_reason: Mapped[str | None] = mapped_column(sa.String(64))
     attention_since: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    fire_lease_owner: Mapped[str | None] = mapped_column(sa.String(128))
+    fire_lease_until: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     end_reason: Mapped[str | None] = mapped_column(sa.String(32))
     #: 有界的最近一次 meaningful result 与 automation scratch（state，不是配置）。

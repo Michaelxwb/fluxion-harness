@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from muad_api import AppError
@@ -102,6 +103,8 @@ class FireAdmission:
     denied_by: QuotaLimit | None = None
     used: int = 0
     limit: int = 0
+    #: 配额锁等待后的权威查询取得的 PG 语句时间（用于最终租约复核）。
+    checked_at: datetime | None = None
 
 
 def local_day_window(moment: datetime, timezone: str) -> tuple[datetime, datetime]:
@@ -166,14 +169,13 @@ def ensure_min_interval(occurrences: Sequence[datetime], *, quota: ScheduleQuota
             raise AppError(ErrorCode.SCHEDULE_QUOTA_EXCEEDED, data={"limit": "MIN_INTERVAL"})
 
 
-async def _count_daily_fires(
-    session: AsyncSession,
+def _daily_fire_statement(
     *,
     tenant_id: str,
     owner_user_id: uuid.UUID,
     window: tuple[datetime, datetime],
     agentic_only: bool,
-) -> int:
+) -> Any:
     start, end = window
     statement = (
         select(func.count())
@@ -195,7 +197,42 @@ async def _count_daily_fires(
             TaskScheduleRevision,
             TaskScheduleRevision.id == ScheduleFire.schedule_revision_id,
         ).where(TaskScheduleRevision.mode == AGENTIC_MODE)
+    return statement
+
+
+async def _count_daily_fires(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    owner_user_id: uuid.UUID,
+    window: tuple[datetime, datetime],
+    agentic_only: bool,
+) -> int:
+    statement = _daily_fire_statement(
+        tenant_id=tenant_id,
+        owner_user_id=owner_user_id,
+        window=window,
+        agentic_only=agentic_only,
+    )
     return int(await session.scalar(statement) or 0)
+
+
+async def _count_daily_fires_with_clock(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    owner_user_id: uuid.UUID,
+    window: tuple[datetime, datetime],
+) -> tuple[int, datetime]:
+    """首次权威计数与 PG 语句时间同一查询取得（配额 advisory 锁之后）。"""
+    statement = _daily_fire_statement(
+        tenant_id=tenant_id,
+        owner_user_id=owner_user_id,
+        window=window,
+        agentic_only=False,
+    ).add_columns(func.statement_timestamp())
+    row = (await session.execute(statement)).one()
+    return int(row[0] or 0), row[1]
 
 
 async def _count_open_agentic_executions(
@@ -228,17 +265,26 @@ async def admit_fire(
         session, tenant_id=schedule.tenant_id, owner_user_id=schedule.owner_user_id
     )
     window = local_day_window(scheduled_at, revision.timezone)
-    daily = await _count_daily_fires(
+    daily, checked_at = await _count_daily_fires_with_clock(
         session,
         tenant_id=schedule.tenant_id,
         owner_user_id=schedule.owner_user_id,
         window=window,
-        agentic_only=False,
     )
     if daily >= quota.max_fires_per_day_per_user:
-        return _denied(QuotaLimit.DAILY_FIRES, used=daily, limit=quota.max_fires_per_day_per_user)
+        return _denied(
+            QuotaLimit.DAILY_FIRES,
+            used=daily,
+            limit=quota.max_fires_per_day_per_user,
+            checked_at=checked_at,
+        )
     if revision.mode != AGENTIC_MODE:
-        return FireAdmission(allowed=True, used=daily, limit=quota.max_fires_per_day_per_user)
+        return FireAdmission(
+            allowed=True,
+            used=daily,
+            limit=quota.max_fires_per_day_per_user,
+            checked_at=checked_at,
+        )
     agentic_daily = await _count_daily_fires(
         session,
         tenant_id=schedule.tenant_id,
@@ -251,6 +297,7 @@ async def admit_fire(
             QuotaLimit.AGENTIC_DAILY,
             used=agentic_daily,
             limit=quota.max_agentic_runs_per_day_per_user,
+            checked_at=checked_at,
         )
     concurrent = await _count_open_agentic_executions(
         session, tenant_id=schedule.tenant_id, owner_user_id=schedule.owner_user_id
@@ -260,12 +307,26 @@ async def admit_fire(
             QuotaLimit.AGENTIC_CONCURRENCY,
             used=concurrent,
             limit=quota.max_concurrent_agentic_executions_per_user,
+            checked_at=checked_at,
         )
-    return FireAdmission(allowed=True, used=daily, limit=quota.max_fires_per_day_per_user)
+    return FireAdmission(
+        allowed=True,
+        used=daily,
+        limit=quota.max_fires_per_day_per_user,
+        checked_at=checked_at,
+    )
 
 
-def _denied(denied_by: QuotaLimit, *, used: int, limit: int) -> FireAdmission:
-    return FireAdmission(allowed=False, denied_by=denied_by, used=used, limit=limit)
+def _denied(
+    denied_by: QuotaLimit,
+    *,
+    used: int,
+    limit: int,
+    checked_at: datetime | None = None,
+) -> FireAdmission:
+    return FireAdmission(
+        allowed=False, denied_by=denied_by, used=used, limit=limit, checked_at=checked_at
+    )
 
 
 async def record_quota_skip(

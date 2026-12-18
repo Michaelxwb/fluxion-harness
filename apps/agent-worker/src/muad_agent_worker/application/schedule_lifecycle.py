@@ -474,6 +474,8 @@ class ScheduleService:
             schedule, scope=CancelScope.FUTURE_ONLY, reason=reason or "PAUSED"
         )
         schedule.status = PAUSED
+        schedule.fire_lease_owner = None
+        schedule.fire_lease_until = None
         schedule.update_time = self._now
         await self._schedule_event(
             schedule, TaskEventType.PAUSED, {"reason": reason or DEFAULT_REASON}
@@ -525,6 +527,8 @@ class ScheduleService:
             config_version=expected_version,
             revision_id=expected_revision_id,
         )
+        schedule.fire_lease_owner = None
+        schedule.fire_lease_until = None
         if not outcome.accepted:
             return await self._refuse_resume(schedule, revision, outcome.error)
         await self._activate(schedule, revision, reason)
@@ -558,6 +562,8 @@ class ScheduleService:
         schedule.end_reason = ScheduleEndReason.USER_CANCELLED.value
         schedule.ended_at = self._now
         schedule.next_fire_at = None
+        schedule.fire_lease_owner = None
+        schedule.fire_lease_until = None
         schedule.update_time = self._now
         await self._schedule_event(
             schedule,
@@ -585,6 +591,8 @@ class ScheduleService:
         if schedule.is_deleted:
             return schedule
         schedule.is_deleted = True
+        schedule.fire_lease_owner = None
+        schedule.fire_lease_until = None
         schedule.update_time = self._now
         await self._session.flush()
         return schedule
@@ -661,6 +669,8 @@ class ScheduleService:
         schedule.next_fire_at = None
         schedule.attention_reason = None
         schedule.attention_since = None
+        schedule.fire_lease_owner = None
+        schedule.fire_lease_until = None
         schedule.update_time = self._now
         await self._schedule_event(
             schedule,
@@ -677,6 +687,8 @@ class ScheduleService:
         reason: str | None,
     ) -> None:
         end_reason = await self._resume_end_reason(schedule, revision)
+        schedule.fire_lease_owner = None
+        schedule.fire_lease_until = None
         if end_reason is not None:
             schedule.status = ENDED
             schedule.end_reason = end_reason.value

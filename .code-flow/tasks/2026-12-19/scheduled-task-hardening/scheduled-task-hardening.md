@@ -707,7 +707,7 @@
   - plan-entries PASS exit=0
 ## TASK-010: FEAT-10 调度租约领取、领取量、锁后/配额锁后最终复核与坏行隔离
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-007, TASK-008, TASK-009
 - **Source**: scheduled-task-hardening.backend.design.md#3.5 数据设计, #3.6 FEAT-10/14（租约、写栅栏、配额锁等待）, #3.4 INV-11~14/INV-19, #3.7.1/3.7.2; PRD FEAT-10/RULE-09/RULE-13; R2-02/三次评审边界1; RISK-01/RISK-11/RISK-12
 - **Scenarios**: E-03, E-04, S-11
@@ -751,11 +751,11 @@
 
 ### Checklist
 
-- [ ] 添加迁移 0071（lease 列；索引按 TASK-001 EXPLAIN 证据决定与否/拆分）与 ORM 模型字段，验证 upgrade/downgrade idempotent 回滚。
-- [ ] 实现单 SQL 批量领取（claim_size=min(batch, admission_concurrency)、batch token 长度校验、PG 时间计算租约）与配置校验（租约预算覆盖全流程、不自动续租）。
-- [ ] 实现写事务锁后新语句栅栏复核、权威判定后（含配额 advisory lock 等待后）首次写入前最终租约复核（仅用 `statement_timestamp()`，合并已有 SQL 取 PG 时间或新语句），过期零写入退出并记指标。
-- [ ] 生命周期/确认更新路径清理 lease；坏行处理覆盖空/缺失 Revision 与非法 recurrence，写 attention 原因/事件/指标；实现领取查询计划验证后的查询形式。
-- [ ] 新增并运行测试覆盖 E-03/E-04/锁等待/配额锁等待/原始指针/迁移；回归既有 claim/lifecycle 测试；记录 S-11 查询计划证据引用。
+- [x] 添加迁移 0071（lease 列；索引按 TASK-001 EXPLAIN 证据决定与否/拆分）与 ORM 模型字段，验证 upgrade/downgrade idempotent 回滚。
+- [x] 实现单 SQL 批量领取（claim_size=min(batch, admission_concurrency)、batch token 长度校验、PG 时间计算租约）与配置校验（租约预算覆盖全流程、不自动续租）。
+- [x] 实现写事务锁后新语句栅栏复核、权威判定后（含配额 advisory lock 等待后）首次写入前最终租约复核（仅用 `statement_timestamp()`，合并已有 SQL 取 PG 时间或新语句），过期零写入退出并记指标。
+- [x] 生命周期/确认更新路径清理 lease；坏行处理覆盖空/缺失 Revision 与非法 recurrence，写 attention 原因/事件/指标；实现领取查询计划验证后的查询形式。
+- [x] 新增并运行测试覆盖 E-03/E-04/锁等待/配额锁等待/原始指针/迁移；回归既有 claim/lifecycle 测试；记录 S-11 查询计划证据引用。
 
 ### Spec Delta
 
@@ -766,13 +766,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:41:00.153Z] started tests=25c37115f863
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:52:20.569Z PASS commands=1/1 executed=1 deduped=0 elapsed=23045ms tests=25c37115f863 head=b31cc5744c4c dirty=1
+  - schedule-lease-fencing PASS exit=0
 ## TASK-011: FEAT-08/09/14 渠道能力、批次只读预检、权威配额优化评估、预检竞争与并行 drain
 
 - **Status**: draft

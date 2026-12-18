@@ -516,6 +516,8 @@ class ScheduleConfirmService:
         await self._session.flush()
         schedule.current_revision_id = revision.id
         schedule.config_version += 1
+        schedule.fire_lease_owner = None
+        schedule.fire_lease_until = None
         name = update_name(draft, request)
         if name is not None:
             schedule.name = name

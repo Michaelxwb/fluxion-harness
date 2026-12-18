@@ -928,15 +928,15 @@ apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py,82,WAI
 apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py,83,NON_TERMINAL,"(QUEUED, RUNNING, WAITING_EXTERNAL, WAITING_HUMAN)",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py,86,MAX_CASCADE_DEPTH,8,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py,87,DEFAULT_REASON,'USER_REQUEST',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,46,QUOTA_LOCK_NAMESPACE,'muad:schedule-quota',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,49,TERMINAL_SCHEDULE_STATUSES,"(str(ScheduleStatus.ENDED), str(ScheduleStatus.CANCELLED))",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,52,COUNTED_FIRE_STATUSES,"(str(FireStatus.CREATED), str(FireStatus.EXECUTION_CREATED), str(FireStatus.FAILED_ADMISSION))",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,59,OPEN_EXECUTION_STATUSES,"(str(TaskStatus.QUEUED), str(TaskStatus.RUNNING))",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,61,AGENTIC_MODE,str(ScheduleMode.AGENTIC),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,62,AGENTIC_TASK_TYPE,str(TaskType.AGENTIC),python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,68,DAILY_FIRES,'DAILY_FIRES',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,69,AGENTIC_DAILY,'AGENTIC_DAILY',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,70,AGENTIC_CONCURRENCY,'AGENTIC_CONCURRENCY',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,47,QUOTA_LOCK_NAMESPACE,'muad:schedule-quota',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,50,TERMINAL_SCHEDULE_STATUSES,"(str(ScheduleStatus.ENDED), str(ScheduleStatus.CANCELLED))",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,53,COUNTED_FIRE_STATUSES,"(str(FireStatus.CREATED), str(FireStatus.EXECUTION_CREATED), str(FireStatus.FAILED_ADMISSION))",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,60,OPEN_EXECUTION_STATUSES,"(str(TaskStatus.QUEUED), str(TaskStatus.RUNNING))",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,62,AGENTIC_MODE,str(ScheduleMode.AGENTIC),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,63,AGENTIC_TASK_TYPE,str(TaskType.AGENTIC),python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,69,DAILY_FIRES,'DAILY_FIRES',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,70,AGENTIC_DAILY,'AGENTIC_DAILY',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py,71,AGENTIC_CONCURRENCY,'AGENTIC_CONCURRENCY',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/application/schedule_read.py,79,DST_EVENT_TYPES,"('DST_GAP_SKIPPED', 'DST_FOLD_SECOND_SKIPPED')",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/application/schedule_read.py,81,OUTBOX_PENDING,'PENDING',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/schedule_read.py,83,UNKNOWN_TARGET_LABEL,'未知目标',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -1176,12 +1176,13 @@ apps/agent-worker/src/muad_agent_worker/results/dispatcher.py,21,RESULT_DISPATCH
 apps/agent-worker/src/muad_agent_worker/scheduler/client.py,14,RESOLVE_DEFINITION_PATH,'/internal/runtime/resolve-definition',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/scheduler/client.py,15,SCHEDULE_MATERIALS_PATH,'/internal/runtime/schedule-admission-materials',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/scheduler/client.py,16,RESOLVE_UNAVAILABLE,'RESOLVE_UNAVAILABLE',python-constant,code,状态或错误码，不是时间参数
-apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,78,BLOCKING_ROOT_STATUSES,"(str(TaskStatus.QUEUED), str(TaskStatus.RUNNING), str(TaskStatus.WAITING_EXTERNAL), str(TaskStatus.WAITING_HUMAN))",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,87,TRANSIENT_FAILURES_BEFORE_ATTENTION,5,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,90,WRITE_FIRE_WRITTEN,'WRITTEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,91,PRECHECK_RACED_ALLOW,'PRECHECK_RACED_ALLOW',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,92,WRITE_FIRE_SUPERSEDED,'SUPERSEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,94,FIRE_CONFLICT_REASON,'FIRE_CONFLICT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,79,BLOCKING_ROOT_STATUSES,"(str(TaskStatus.QUEUED), str(TaskStatus.RUNNING), str(TaskStatus.WAITING_EXTERNAL), str(TaskStatus.WAITING_HUMAN))",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,88,TRANSIENT_FAILURES_BEFORE_ATTENTION,5,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,91,WRITE_FIRE_WRITTEN,'WRITTEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,92,PRECHECK_RACED_ALLOW,'PRECHECK_RACED_ALLOW',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,93,WRITE_FIRE_SUPERSEDED,'SUPERSEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,94,WRITE_FIRE_LEASE_LOST,'LEASE_LOST',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/scheduler/fire.py,96,FIRE_CONFLICT_REASON,'FIRE_CONFLICT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/scheduler/recurrence.py,35,_TICK,timedelta(microseconds=1),python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/scheduler/recurrence.py,41,NORMAL,'NORMAL',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/scheduler/recurrence.py,43,GAP,'GAP',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
@@ -1190,8 +1191,9 @@ apps/agent-worker/src/muad_agent_worker/scheduler/recurrence.py,51,FIRE,'FIRE',p
 apps/agent-worker/src/muad_agent_worker/scheduler/recurrence.py,52,MISFIRE,'MISFIRE',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/scheduler/recurrence.py,53,NON_WORKDAY,'NON_WORKDAY',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/scheduler/recurrence.py,54,CALENDAR_UNAVAILABLE,'CALENDAR_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/scheduler/service.py,82,TASK_DEADLINE_EXCEEDED,'TASK_DEADLINE_EXCEEDED',python-constant,code,状态或错误码，不是时间参数
-apps/agent-worker/src/muad_agent_worker/scheduler/service.py,83,NON_TERMINAL_TASK_STATUSES,"('QUEUED', 'RUNNING', 'WAITING_EXTERNAL', 'WAITING_HUMAN')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/scheduler/service.py,86,TASK_DEADLINE_EXCEEDED,'TASK_DEADLINE_EXCEEDED',python-constant,code,状态或错误码，不是时间参数
+apps/agent-worker/src/muad_agent_worker/scheduler/service.py,87,_CLAIM_SQL,"text(""\n    WITH candidates AS (\n        SELECT id\n        FROM task.task_schedule\n        WHERE status = 'ACTIVE'\n          AND is_deleted = false\n          AND (\n              current_revision_id IS NULL\n              OR (next_fire_at IS NOT NULL AND next_fire_at <= :moment)\n          )\n          AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())\n        ORDER BY next_fire_at ASC NULLS FIRST, tenant_id ASC, id ASC\n        FOR UPDATE SKIP LOCKED\n        LIMIT :limit\n    )\n    UPDATE task.task_schedule s\n    SET fire_lease_owner = :token,\n        fire_lease_until = statement_timestamp()\n            + (CAST(:lease_sec AS bigint) * interval '1 second'),\n        update_time = statement_timestamp()\n    FROM candidates c\n    WHERE s.id = c.id\n    RETURNING s.id, s.tenant_id, s.agent_id, s.owner_user_id,\n              s.current_revision_id, s.next_fire_at, s.occurrence_count\n    "")",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/scheduler/service.py,125,NON_TERMINAL_TASK_STATUSES,"('QUEUED', 'RUNNING', 'WAITING_EXTERNAL', 'WAITING_HUMAN')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/scheduler/templates.py,25,VARIABLE_PATTERN,re.compile('\\{\\{\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\}\\}'),python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/scheduler/templates.py,26,ALLOWED_VARIABLES,"frozenset({'fire_date', 'previous_day', 'previous_workday', 'fire_time'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/worker/agentic_executor.py,76,AGENTIC_EXECUTION_FAILED,'AGENTIC_EXECUTION_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量

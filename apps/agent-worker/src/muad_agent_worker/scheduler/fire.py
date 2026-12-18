@@ -57,6 +57,7 @@ from ..infrastructure.models.task import (
 )
 from ..metrics import (
     SCHEDULE_FIRE_DUPLICATE_METRIC,
+    SCHEDULE_FIRE_LEASE_LOST_METRIC,
     SCHEDULE_INVALID_STATE_METRIC,
     SCHEDULE_PRECHECK_RACED_METRIC,
     increment,
@@ -86,10 +87,11 @@ BLOCKING_ROOT_STATUSES: Final = (
 #: 永久错误立即升级；这里防的是网络抖动把用户任务直接判死。
 TRANSIENT_FAILURES_BEFORE_ATTENTION: Final = 5
 
-#: 写事务结果：正常落库 / 预检竞争恢复允许（零写入退出）/ 权威状态已变化。
+#: 写事务结果：正常落库 / 预检竞争恢复允许（零写入退出）/ 权威状态已变化 / 租约失效。
 WRITE_FIRE_WRITTEN: Final = "WRITTEN"
 PRECHECK_RACED_ALLOW: Final = "PRECHECK_RACED_ALLOW"
 WRITE_FIRE_SUPERSEDED: Final = "SUPERSEDED"
+WRITE_FIRE_LEASE_LOST: Final = "LEASE_LOST"
 
 FIRE_CONFLICT_REASON: Final = "FIRE_CONFLICT"
 
@@ -133,20 +135,24 @@ def _entry_skip_reason(entry: PlanEntry) -> SkipReason:
     raise ValueError(f"FIRE entry has no fixed skip reason: {entry.outcome}")
 
 
-async def _has_blocking_root(session: AsyncSession, schedule: TaskSchedule) -> bool:
+async def _has_blocking_root(
+    session: AsyncSession, schedule: TaskSchedule
+) -> tuple[bool, datetime]:
     """`SKIP_IF_RUNNING` 的阻断集：同 Schedule 的全部非终态**根**执行（含 QUEUED）。"""
-    total = await session.scalar(
-        select(func.count())
-        .select_from(TaskExecution)
-        .where(
-            TaskExecution.tenant_id == schedule.tenant_id,
-            TaskExecution.schedule_id == schedule.id,
-            TaskExecution.parent_id.is_(None),
-            TaskExecution.status.in_(BLOCKING_ROOT_STATUSES),
-            TaskExecution.is_deleted.is_(False),
+    row = (
+        await session.execute(
+            select(func.count(), func.statement_timestamp())
+            .select_from(TaskExecution)
+            .where(
+                TaskExecution.tenant_id == schedule.tenant_id,
+                TaskExecution.schedule_id == schedule.id,
+                TaskExecution.parent_id.is_(None),
+                TaskExecution.status.in_(BLOCKING_ROOT_STATUSES),
+                TaskExecution.is_deleted.is_(False),
+            )
         )
-    )
-    return bool(total)
+    ).one()
+    return bool(row[0]), row[1]
 
 
 async def _authoritative_skip(
@@ -157,8 +163,8 @@ async def _authoritative_skip(
     entry: PlanEntry,
     policy: SchedulePolicy,
     quota: ScheduleQuota,
-) -> SkipReason | None:
-    """任何业务写入前完成权威配额（含 advisory 锁）与重叠判定。"""
+) -> tuple[SkipReason | None, datetime | None]:
+    """任何业务写入前完成权威配额（含 advisory 锁）与重叠判定；返回 PG 检查时间。"""
     decision = await admit_fire(
         session,
         schedule=schedule,
@@ -166,13 +172,15 @@ async def _authoritative_skip(
         scheduled_at=to_utc(entry.scheduled_at),
         quota=quota,
     )
+    checked_at = decision.checked_at
     if not decision.allowed:
-        return SkipReason.QUOTA
-    if policy.concurrency_policy is ConcurrencyPolicy.SKIP_IF_RUNNING and await _has_blocking_root(
-        session, schedule
-    ):
-        return SkipReason.OVERLAP
-    return None
+        return SkipReason.QUOTA, checked_at
+    if policy.concurrency_policy is ConcurrencyPolicy.SKIP_IF_RUNNING:
+        blocked, overlap_checked_at = await _has_blocking_root(session, schedule)
+        checked_at = overlap_checked_at or checked_at
+        if blocked:
+            return SkipReason.OVERLAP, checked_at
+    return None, checked_at
 
 
 async def write_fire(
@@ -190,6 +198,7 @@ async def write_fire(
     task_defaults: TaskSettings,
     workday_calendar: str = "CN",
     deadline_at: datetime | None = None,
+    lease_token: str,
     precheck_reason: SkipReason | None = None,
 ) -> FireOutcome:
     """在一个事务里写入整份计划；调用方负责提交/回滚。"""
@@ -207,9 +216,9 @@ async def write_fire(
             extra=structured_log_fields(schedule_id=str(schedule_id), tenant_id=tenant_id),
         )
         return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
-    # 锁后新语句取 PG 当前时间（后续租约栅栏复用同一时序；本任务先校验既有事实）。
-    await database_now(session)
-    if not _fence_matches(
+    # 锁后新语句取 PG 当前时间并校验栅栏（status/revision/pointer/lease）。
+    lock_checked_at = await database_now(session)
+    if not _base_fence_matches(
         schedule,
         revision_id=revision.id,
         expected_next_fire_at=expected_next_fire_at,
@@ -224,13 +233,21 @@ async def write_fire(
             ),
         )
         return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
+    if not _lease_matches(schedule, lease_token=lease_token, at=lock_checked_at):
+        _record_lease_lost(
+            schedule,
+            revision_id=revision.id,
+            lease_token=lease_token,
+            reason="LOCK_FENCE",
+        )
+        return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
 
     fire_entry = plan.fire_entry
     fire_skip_reason: SkipReason | None = None
     admission_error: AdmissionError | None = None
     if fire_entry is not None:
         if precheck_reason is not None:
-            denied = await _authoritative_skip(
+            denied, checked_at = await _authoritative_skip(
                 session,
                 schedule=schedule,
                 revision=revision,
@@ -238,6 +255,16 @@ async def write_fire(
                 policy=policy,
                 quota=quota,
             )
+            if checked_at is not None and not _lease_matches(
+                schedule, lease_token=lease_token, at=checked_at
+            ):
+                _record_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    reason="AUTHORITY_RECHECK",
+                )
+                return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
             if denied is None:
                 increment(SCHEDULE_PRECHECK_RACED_METRIC)
                 logger.info(
@@ -257,7 +284,7 @@ async def write_fire(
             if admission_error is None:  # pragma: no cover
                 raise ValueError("an admission failure requires an error")
         else:
-            denied = await _authoritative_skip(
+            denied, checked_at = await _authoritative_skip(
                 session,
                 schedule=schedule,
                 revision=revision,
@@ -265,6 +292,16 @@ async def write_fire(
                 policy=policy,
                 quota=quota,
             )
+            if checked_at is not None and not _lease_matches(
+                schedule, lease_token=lease_token, at=checked_at
+            ):
+                _record_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    reason="AUTHORITY_RECHECK",
+                )
+                return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
             if denied is not None:
                 fire_skip_reason = denied
 
@@ -462,7 +499,7 @@ async def write_fire(
     )
 
 
-def _fence_matches(
+def _base_fence_matches(
     schedule: TaskSchedule,
     *,
     revision_id: uuid.UUID,
@@ -476,6 +513,34 @@ def _fence_matches(
     )
 
 
+def _lease_matches(schedule: TaskSchedule, *, lease_token: str, at: datetime) -> bool:
+    return bool(
+        schedule.fire_lease_owner == lease_token
+        and schedule.fire_lease_until is not None
+        and schedule.fire_lease_until > at
+    )
+
+
+def _record_lease_lost(
+    schedule: TaskSchedule, *, revision_id: uuid.UUID, lease_token: str, reason: str
+) -> None:
+    increment(SCHEDULE_FIRE_LEASE_LOST_METRIC)
+    logger.warning(
+        "schedule_fire_lease_lost",
+        extra=structured_log_fields(
+            tenant_id=schedule.tenant_id,
+            schedule_id=str(schedule.id),
+            revision_id=str(revision_id),
+            reason=reason,
+        ),
+    )
+
+
+def _clear_lease(schedule: TaskSchedule) -> None:
+    schedule.fire_lease_owner = None
+    schedule.fire_lease_until = None
+
+
 def _apply_success_progress(
     schedule: TaskSchedule,
     *,
@@ -485,6 +550,7 @@ def _apply_success_progress(
 ) -> None:
     schedule.occurrence_count += plan.slots_consumed
     schedule.update_time = now
+    _clear_lease(schedule)
     if execution_entry is not None:
         schedule.last_fire_at = to_utc(execution_entry.scheduled_at)
     if plan.end_reason is not None:
@@ -512,6 +578,7 @@ async def _apply_admission_failure(
     is_once = revision.recurrence_kind == RecurrenceKind.ONCE.value
     schedule.occurrence_count += plan.slots_consumed
     schedule.update_time = now
+    _clear_lease(schedule)
     scheduled_at = _iso(fire_entry.scheduled_at if fire_entry is not None else None)
     if is_once:
         schedule.status = str(ScheduleStatus.ENDED)
@@ -844,9 +911,10 @@ async def resolve_fire_conflict(
     schedule_id: uuid.UUID,
     revision_id: uuid.UUID,
     expected_next_fire_at: datetime | None,
+    lease_token: str,
     now: datetime,
 ) -> str:
-    """冲突回滚后重读权威状态：仍匹配才标 NEEDS_ATTENTION(FIRE_CONFLICT)，否则 superseded。"""
+    """冲突回滚后重读权威状态：原状态与有效租约仍匹配才 FIRE_CONFLICT。"""
     async with session_factory() as session, session.begin():
         schedule = await session.scalar(
             select(TaskSchedule)
@@ -863,17 +931,20 @@ async def resolve_fire_conflict(
             and schedule.attention_reason == FIRE_CONFLICT_REASON
         ):
             return WRITE_FIRE_SUPERSEDED
+        checked_at = await database_now(session)
         if not (
             schedule.status == str(ScheduleStatus.ACTIVE)
             and not schedule.is_deleted
             and schedule.current_revision_id == revision_id
             and schedule.next_fire_at == expected_next_fire_at
+            and _lease_matches(schedule, lease_token=lease_token, at=checked_at)
         ):
             return WRITE_FIRE_SUPERSEDED
         schedule.status = str(ScheduleStatus.NEEDS_ATTENTION)
         schedule.attention_reason = FIRE_CONFLICT_REASON
         schedule.attention_since = now
         schedule.next_fire_at = None
+        _clear_lease(schedule)
         schedule.update_time = now
         await append_events(
             session,
@@ -898,6 +969,7 @@ async def resolve_fire_conflict(
         ),
     )
     return str(ScheduleStatus.NEEDS_ATTENTION)
+
 
 
 def _iso(moment: datetime | None) -> str | None:

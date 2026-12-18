@@ -21,7 +21,7 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import cast
+from typing import Any, cast
 
 from muad_common import SharedSettings
 from muad_common.leader_election import LeaderElector
@@ -34,7 +34,7 @@ from muad_contracts import (
 )
 from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.batch_fanin import settle_child
@@ -47,15 +47,17 @@ from ..application.schedule_admission import (
     admission_request_from_revision,
 )
 from ..application.schedule_quota import ScheduleQuota
-from ..application.task_events import TaskEventType
+from ..application.task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 from ..application.terminal_tasks import TerminalChange, write_terminal
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import TaskExecution, TaskSchedule, TaskScheduleRevision
+from ..infrastructure.platform_settings_client import PLATFORM_SETTINGS_TIMEOUT_SEC
 from ..metrics import (
     SCHEDULE_ADMISSION_FAILED_METRIC,
     SCHEDULE_DUE_LAG_SECONDS_METRIC,
     SCHEDULE_FIRE_CREATED_METRIC,
     SCHEDULE_FIRE_SKIPPED_METRIC,
+    SCHEDULE_INVALID_STATE_METRIC,
     SCHEDULE_TIMEZONE_ERROR_METRIC,
     SCHEDULED_FIRE_METRIC,
     SCHEDULED_MISFIRE_METRIC,
@@ -65,10 +67,12 @@ from ..metrics import (
     record_label,
     record_loop_tick,
     record_outcome,
+    structured_log_fields,
 )
 from .client import ScheduleMaterialsProtocol
 from .fire import (
     PRECHECK_RACED_ALLOW,
+    WRITE_FIRE_LEASE_LOST,
     WRITE_FIRE_SUPERSEDED,
     FireConflict,
     FireOutcome,
@@ -80,6 +84,44 @@ from .recurrence import OccurrencePlan, build_rule, plan_occurrence
 logger = get_logger(__name__)
 
 TASK_DEADLINE_EXCEEDED = "TASK_DEADLINE_EXCEEDED"
+_CLAIM_SQL = text(
+    """
+    WITH candidates AS (
+        SELECT id
+        FROM task.task_schedule
+        WHERE status = 'ACTIVE'
+          AND is_deleted = false
+          AND (
+              current_revision_id IS NULL
+              OR (next_fire_at IS NOT NULL AND next_fire_at <= :moment)
+          )
+          AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())
+        ORDER BY next_fire_at ASC NULLS FIRST, tenant_id ASC, id ASC
+        FOR UPDATE SKIP LOCKED
+        LIMIT :limit
+    )
+    UPDATE task.task_schedule s
+    SET fire_lease_owner = :token,
+        fire_lease_until = statement_timestamp()
+            + (CAST(:lease_sec AS bigint) * interval '1 second'),
+        update_time = statement_timestamp()
+    FROM candidates c
+    WHERE s.id = c.id
+    RETURNING s.id, s.tenant_id, s.agent_id, s.owner_user_id,
+              s.current_revision_id, s.next_fire_at, s.occurrence_count
+    """
+)
+
+
+def _lease_budget_invalid(settings: SharedSettings) -> str | None:
+    required = settings.control_http_read_timeout_sec + PLATFORM_SETTINGS_TIMEOUT_SEC + 15.0
+    if settings.scheduler_fire_lease_sec < required:
+        return (
+            f"scheduler_fire_lease_sec {settings.scheduler_fire_lease_sec} "
+            f"< required budget {required:g}s "
+            "(console+settings timeout plus write-lock margin)"
+        )
+    return None
 NON_TERMINAL_TASK_STATUSES = (
     "QUEUED",
     "RUNNING",
@@ -152,9 +194,10 @@ class DueSchedule:
     tenant_id: str
     agent_id: uuid.UUID
     owner_user_id: uuid.UUID
-    current_revision_id: uuid.UUID
-    next_fire_at: datetime
+    current_revision_id: uuid.UUID | None
+    next_fire_at: datetime | None
     occurrence_count: int
+    lease_token: str = ""
 
 
 class SchedulerLoop:
@@ -171,6 +214,9 @@ class SchedulerLoop:
         self._session_factory = session_factory
         self._materials = materials
         self._settings = settings or SharedSettings()
+        lease_error = _lease_budget_invalid(self._settings)
+        if lease_error is not None:
+            raise ValueError(lease_error)
         self._settings_client: PlatformSettingsClient = settings_client or NullPlatformSettingsClient()
         self._deadline_sweeper = deadline_sweeper or DeadlineSweeper(session_factory, self._settings)
         self._last_sweep_at: datetime | None = None
@@ -194,10 +240,9 @@ class SchedulerLoop:
             try:
                 moment = await self._pg_clock()
                 settings_cache: dict[str, PlatformSettings] = {}
-                drain_seen: set[uuid.UUID] = set()
                 while True:
                     processed = await self.run_due(
-                        now=moment, settings_cache=settings_cache, seen=drain_seen
+                        now=moment, settings_cache=settings_cache
                     )
                     if processed == 0:
                         break
@@ -256,86 +301,103 @@ class SchedulerLoop:
         *,
         now: datetime | None = None,
         settings_cache: dict[str, PlatformSettings] | None = None,
-        seen: set[uuid.UUID] | None = None,
     ) -> int:
-        """一轮内连续处理全部到期 Schedule（上限 `scheduler_batch_size`），返回本轮新处理数。
+        """一轮内有界并行处理到期 Schedule（上限 `scheduler_batch_size`），返回本轮领取数。
 
-        `seen` 由 drain 调用方跨批共享：本轮已经选中过的 Schedule 不再重复选中，
-        无进展的坏数据（revision 缺失/非法 recurrence）不会在同一 drain 内热循环。
-        每轮只处理一条时，同一分钟到期的 Schedule 一多就会排队超过 `misfire_grace_sec`
-        被误判为错过；这里在一轮内逐条处理，且 misfire 统一以本轮起点判定——排队等待
-        的时间不算错过。单条失败只记日志，不影响同轮其它 Schedule。
+        每批领取量 `min(scheduler_batch_size, scheduler_admission_concurrency)`，且只补当前
+        空闲许可；领取即开始处理，不让已领取任务排队耗租约。单条失败只记日志，不影响同批。
         """
         moment = now if now is not None else await self._pg_clock()
-        drain_seen = seen if seen is not None else set()
-        processed = 0
-        for _ in range(self._settings.scheduler_batch_size):
-            due = await self._claim_due_schedule(moment, exclude=drain_seen)
-            if due is None:
-                break
-            drain_seen.add(due.id)
-            processed += 1
+        cache = settings_cache if settings_cache is not None else {}
+        batch_limit = self._settings.scheduler_batch_size
+        concurrency = max(1, self._settings.scheduler_admission_concurrency)
+        claimed_total = 0
+        pending: set[asyncio.Task[Any]] = set()
+
+        async def process_one(due: DueSchedule) -> None:
             try:
-                await self._process(due, moment, settings_cache=settings_cache)
+                await self._process(due, moment, settings_cache=cache)
             except Exception:
-                logger.exception("schedule_trigger_failed", extra={"schedule_id": str(due.id)})
-        return processed
+                logger.exception(
+                    "schedule_trigger_failed",
+                    extra=structured_log_fields(
+                        schedule_id=str(due.id), tenant_id=due.tenant_id
+                    ),
+                )
+
+        while claimed_total < batch_limit:
+            free = min(concurrency - len(pending), batch_limit - claimed_total)
+            if free <= 0:
+                _done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                continue
+            batch = await self._claim_due_schedules(moment, limit=free)
+            if not batch:
+                if pending:
+                    await asyncio.gather(*pending)
+                break
+            for tenant_id in {item.tenant_id for item in batch if item.tenant_id not in cache}:
+                try:
+                    cache[tenant_id] = await self._task_settings(tenant_id)
+                except Exception:
+                    # 让对应任务在自身路径显式失败并隔离，不影响同批其他租户。
+                    continue
+            for due in batch:
+                pending.add(asyncio.create_task(process_one(due)))
+            claimed_total += len(batch)
+        if pending:
+            await asyncio.gather(*pending)
+        return claimed_total
 
     async def run_once(self, *, now: datetime | None = None) -> uuid.UUID | None:
         """处理一条到期 Schedule；返回本次新建的根 Execution id（无执行返回 None）。"""
         moment = now if now is not None else await self._pg_clock()
-        due = await self._claim_due_schedule(moment)
-        if due is None:
+        claimed = await self._claim_due_schedules(moment, limit=1)
+        if not claimed:
             return None
-        return await self._process(due, moment)
+        return await self._process(claimed[0], moment)
 
     # ----------------------------------------------------------------- 锁外的读与准入
 
-    async def _claim_due_schedule(
-        self, moment: datetime, *, exclude: set[uuid.UUID] | None = None
-    ) -> DueSchedule | None:
-        """只用于选行；事务结束即释放锁，准入与写库之间不持锁。
+    def _batch_token(self) -> str:
+        token = f"{self._owner[:96]}:{uuid.uuid4().hex}"
+        if len(token) > 128:  # pragma: no cover - owner slice keeps it bounded
+            raise ValueError("schedule fire lease token exceeds 128 chars")
+        return token
 
-        排序是 `(next_fire_at, tenant_id)`：不同租户的 due Schedule 不因固定前缀饿死。
-        """
-        conditions = [
-            TaskSchedule.status == ScheduleStatus.ACTIVE.value,
-            TaskSchedule.next_fire_at.is_not(None),
-            TaskSchedule.next_fire_at <= moment,
-            TaskSchedule.is_deleted.is_(False),
-            TaskSchedule.current_revision_id.is_not(None),
-        ]
-        if exclude:
-            conditions.append(TaskSchedule.id.not_in(exclude))
+    async def _claim_due_schedules(
+        self, moment: datetime, *, limit: int
+    ) -> list[DueSchedule]:
+        """单 SQL 批量领取（PG statement_timestamp 计租约，FOR UPDATE SKIP LOCKED）。"""
+        if limit <= 0:
+            return []
+        token = self._batch_token()
         async with self._session_factory() as session, session.begin():
-            row = (
+            rows = (
                 await session.execute(
-                    select(
-                        TaskSchedule.id,
-                        TaskSchedule.tenant_id,
-                        TaskSchedule.agent_id,
-                        TaskSchedule.owner_user_id,
-                        TaskSchedule.current_revision_id,
-                        TaskSchedule.next_fire_at,
-                        TaskSchedule.occurrence_count,
-                    )
-                    .where(*conditions)
-                    .order_by(TaskSchedule.next_fire_at.asc(), TaskSchedule.tenant_id.asc())
-                    .with_for_update(skip_locked=True)
-                    .limit(1)
+                    _CLAIM_SQL,
+                    {
+                        "moment": moment,
+                        "limit": limit,
+                        "token": token,
+                        "lease_sec": self._settings.scheduler_fire_lease_sec,
+                    },
                 )
-            ).one_or_none()
-        if row is None:
-            return None
-        return DueSchedule(
-            id=row.id,
-            tenant_id=row.tenant_id,
-            agent_id=row.agent_id,
-            owner_user_id=row.owner_user_id,
-            current_revision_id=row.current_revision_id,
-            next_fire_at=row.next_fire_at,
-            occurrence_count=row.occurrence_count,
-        )
+            ).all()
+        return [
+            DueSchedule(
+                id=row.id,
+                tenant_id=row.tenant_id,
+                agent_id=row.agent_id,
+                owner_user_id=row.owner_user_id,
+                current_revision_id=row.current_revision_id,
+                next_fire_at=row.next_fire_at,
+                occurrence_count=row.occurrence_count,
+                lease_token=token,
+            )
+            for row in rows
+        ]
 
     async def _revision(self, due: DueSchedule) -> TaskScheduleRevision | None:
         async with self._session_factory() as session:
@@ -393,20 +455,12 @@ class SchedulerLoop:
         workday_calendar: str,
     ) -> OccurrencePlan | None:
         """纯计算本次 occurrence（触发/错过/终态）；DST gap 以计划内的 `dst_events` 一起给出。"""
-        try:
-            rule = build_rule(
-                kind=revision.recurrence_kind,
-                timezone=revision.timezone,
-                cron=revision.cron_expr,
-                run_at=revision.run_at,
-            )
-        except ValueError as exc:
-            logger.warning(
-                "schedule_recurrence_invalid",
-                extra={"schedule_id": str(due.id), "reason": str(exc)},
-            )
-            increment(SCHEDULE_TIMEZONE_ERROR_METRIC)
-            return None
+        rule = build_rule(
+            kind=revision.recurrence_kind,
+            timezone=revision.timezone,
+            cron=revision.cron_expr,
+            run_at=revision.run_at,
+        )
         plan = plan_occurrence(
             rule=rule,
             policy=policy,
@@ -431,28 +485,43 @@ class SchedulerLoop:
         *,
         settings_cache: dict[str, PlatformSettings] | None = None,
     ) -> uuid.UUID | None:
+        if due.current_revision_id is None:
+            await self._flag_invalid_schedule(due, "REVISION_MISSING", moment)
+            return None
         revision = await self._revision(due)
         if revision is None:
-            logger.warning(
-                "schedule_revision_missing",
-                extra={"schedule_id": str(due.id), "revision_id": str(due.current_revision_id)},
-            )
+            await self._flag_invalid_schedule(due, "REVISION_MISSING", moment)
             return None
         settings = None if settings_cache is None else settings_cache.get(due.tenant_id)
         if settings is None:
             settings = await self._task_settings(due.tenant_id)
             if settings_cache is not None:
                 settings_cache[due.tenant_id] = settings
-        policy = self._policy(revision)
-        plan = self._plan(
-            due,
-            revision,
-            moment,
-            settings.task.misfire_grace_sec,
-            policy,
-            settings.locale.workday_calendar,
-        )
+        try:
+            policy = self._policy(revision)
+            plan = self._plan(
+                due,
+                revision,
+                moment,
+                settings.task.misfire_grace_sec,
+                policy,
+                settings.locale.workday_calendar,
+            )
+        except ValueError as exc:
+            logger.warning(
+                "schedule_invalid_recurrence",
+                extra=structured_log_fields(
+                    tenant_id=due.tenant_id,
+                    schedule_id=str(due.id),
+                    revision_id=str(revision.id),
+                    reason=type(exc).__name__,
+                ),
+            )
+            increment(SCHEDULE_TIMEZONE_ERROR_METRIC)
+            await self._flag_invalid_schedule(due, "RECURRENCE_INVALID", moment)
+            return None
         if plan is None:
+            await self._flag_invalid_schedule(due, "RECURRENCE_INVALID", moment)
             return None
         admission: AdmissionOutcome | None = None
         deadline_at: datetime | None = None
@@ -482,6 +551,7 @@ class SchedulerLoop:
                     task_defaults=settings.task,
                     workday_calendar=settings.locale.workday_calendar,
                     deadline_at=deadline_at,
+                    lease_token=due.lease_token,
                 )
         except FireConflict:
             await resolve_fire_conflict(
@@ -490,10 +560,15 @@ class SchedulerLoop:
                 schedule_id=due.id,
                 revision_id=revision.id,
                 expected_next_fire_at=due.next_fire_at,
+                lease_token=due.lease_token,
                 now=moment,
             )
             return None
-        if outcome.result in (WRITE_FIRE_SUPERSEDED, PRECHECK_RACED_ALLOW):
+        if outcome.result in (
+            WRITE_FIRE_SUPERSEDED,
+            WRITE_FIRE_LEASE_LOST,
+            PRECHECK_RACED_ALLOW,
+        ):
             return None
         if plan.entries:
             latest = max(entry.scheduled_at for entry in plan.entries)
@@ -503,6 +578,62 @@ class SchedulerLoop:
             )
         self._record(outcome)
         return outcome.execution_id
+
+    async def _flag_invalid_schedule(
+        self, due: DueSchedule, reason: str, moment: datetime
+    ) -> None:
+        """锁内复核租约栅栏后，把坏 Schedule 转 NEEDS_ATTENTION 并清理指针/租约。"""
+        async with self._session_factory() as session, session.begin():
+            schedule = await session.scalar(
+                select(TaskSchedule)
+                .where(
+                    TaskSchedule.id == due.id,
+                    TaskSchedule.tenant_id == due.tenant_id,
+                )
+                .with_for_update()
+            )
+            if schedule is None:
+                return
+            checked_at = await database_now(session)
+            if not (
+                schedule.status == ScheduleStatus.ACTIVE.value
+                and not schedule.is_deleted
+                and schedule.current_revision_id == due.current_revision_id
+                and schedule.next_fire_at == due.next_fire_at
+                and schedule.fire_lease_owner == due.lease_token
+                and schedule.fire_lease_until is not None
+                and schedule.fire_lease_until > checked_at
+            ):
+                return
+            schedule.status = ScheduleStatus.NEEDS_ATTENTION.value
+            schedule.attention_reason = reason[:64]
+            schedule.attention_since = moment
+            schedule.next_fire_at = None
+            schedule.fire_lease_owner = None
+            schedule.fire_lease_until = None
+            schedule.update_time = moment
+            await append_events(
+                session,
+                [
+                    TaskEventSeed(
+                        tenant_id=due.tenant_id,
+                        entity_type=EntityType.SCHEDULE,
+                        entity_id=due.id,
+                        event_type=TaskEventType.NEEDS_ATTENTION,
+                        payload={"reason": reason},
+                        occurred_at=moment,
+                    )
+                ],
+            )
+        record_label(SCHEDULE_INVALID_STATE_METRIC, "reason", reason)
+        logger.warning(
+            "schedule_invalid_state",
+            extra=structured_log_fields(
+                tenant_id=due.tenant_id,
+                schedule_id=str(due.id),
+                reason=reason,
+            ),
+        )
 
     @staticmethod
     def _record(outcome: FireOutcome) -> None:

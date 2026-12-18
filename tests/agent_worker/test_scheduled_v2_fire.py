@@ -845,20 +845,23 @@ class _BarrierClient(MaterialsClient):
 
 async def test_two_schedulers_create_exactly_one_execution(tenant: TenantContext) -> None:
     seeded = await seed(tenant, next_fire_at=SLOT)
-    client = _BarrierClient(parties=2)
+    client = MaterialsClient(materials_for())
     first = loop_for(tenant, client)
     second = loop_for(tenant, client)
 
-    pending = asyncio.create_task(first.run_once(now=SLOT + timedelta(seconds=1)))
-    await asyncio.wait_for(client.arrived.wait(), timeout=10)
-    outcomes = await asyncio.gather(pending, second.run_once(now=SLOT + timedelta(seconds=1)))
+    outcomes = await asyncio.gather(
+        first.run_once(now=SLOT + timedelta(seconds=1)),
+        second.run_once(now=SLOT + timedelta(seconds=1)),
+    )
 
     assert len([item for item in outcomes if item is not None]) == 1
+    assert len(client.calls) == 1, "租约领取后另一副本不得重复准入同一 occurrence"
     assert len(await fires(tenant, seeded.schedule_id)) == 1
     assert len(await executions(tenant, seeded.schedule_id)) == 1
     refreshed = await fetch_schedule(tenant, seeded.schedule_id)
     assert refreshed.occurrence_count == 1, "进度只推进一次"
     assert refreshed.next_fire_at == SLOT + timedelta(days=1)
+    assert refreshed.fire_lease_owner is None and refreshed.fire_lease_until is None
 
 
 async def test_pause_winning_the_race_discards_the_admission(
@@ -1218,6 +1221,7 @@ async def test_conflict_resolution_supersedes_when_authoritative_state_changed(
         schedule_id=seeded.schedule_id,
         revision_id=seeded.revision_id,
         expected_next_fire_at=SLOT + timedelta(hours=1),
+        lease_token="unused",
         now=SLOT + timedelta(seconds=1),
     )
 
@@ -1248,6 +1252,14 @@ async def test_precheck_raced_allow_exits_with_zero_business_writes(
     )
     assert len(plan.entries) == 2, "计划同时含 MISFIRE 与 FIRE"
     settings = default_platform_settings()
+    lease_token = f"precheck-lease-{uuid.uuid4().hex}"
+    lease_until = datetime.now(UTC) + timedelta(minutes=5)
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskSchedule)
+            .where(TaskSchedule.id == seeded.schedule_id)
+            .values(fire_lease_owner=lease_token, fire_lease_until=lease_until)
+        )
 
     async with tenant.session_factory() as session, session.begin():
         revision = await session.get(TaskScheduleRevision, seeded.revision_id)
@@ -1264,6 +1276,7 @@ async def test_precheck_raced_allow_exits_with_zero_business_writes(
             admission=None,
             quota=ScheduleQuota.from_settings(settings),
             task_defaults=settings.task,
+            lease_token=lease_token,
             precheck_reason=SkipReason.QUOTA,
         )
 
@@ -1276,6 +1289,8 @@ async def test_precheck_raced_allow_exits_with_zero_business_writes(
     assert refreshed.status == "ACTIVE"
     assert refreshed.next_fire_at == SLOT
     assert refreshed.occurrence_count == 0
+    assert refreshed.fire_lease_owner == lease_token
+    assert refreshed.fire_lease_until is not None
 
 
 async def test_precheck_still_denied_writes_all_entries_and_advances_once(
@@ -1310,6 +1325,16 @@ async def test_precheck_still_denied_writes_all_entries_and_advances_once(
     settings = parse_platform_settings(
         {"schedule": {"max_fires_per_day_per_user": 1}}
     )
+    lease_token = f"precheck-denied-{uuid.uuid4().hex}"
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskSchedule)
+            .where(TaskSchedule.id == seeded.schedule_id)
+            .values(
+                fire_lease_owner=lease_token,
+                fire_lease_until=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
 
     async with tenant.session_factory() as session, session.begin():
         revision = await session.get(TaskScheduleRevision, seeded.revision_id)
@@ -1326,6 +1351,7 @@ async def test_precheck_still_denied_writes_all_entries_and_advances_once(
             admission=None,
             quota=ScheduleQuota.from_settings(settings),
             task_defaults=settings.task,
+            lease_token=lease_token,
             precheck_reason=SkipReason.QUOTA,
         )
 
@@ -1342,3 +1368,4 @@ async def test_precheck_still_denied_writes_all_entries_and_advances_once(
     assert refreshed.occurrence_count == plan.slots_consumed == 4
     assert refreshed.next_fire_at == SLOT + timedelta(hours=4)
     assert refreshed.last_fire_at is None
+    assert refreshed.fire_lease_owner is None and refreshed.fire_lease_until is None
