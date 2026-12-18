@@ -44,6 +44,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "ix_task_schedule_due",
         "ix_task_schedule_owner",
         "ix_task_schedule_agent",
+        "ix_task_schedule_invalid",
     ),
     "task_schedule_revision": (
         "uq_task_schedule_revision_no",
@@ -53,6 +54,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "uq_task_schedule_draft_idempotency",
         "uq_task_schedule_draft_confirmation",
         "ix_task_schedule_draft_owner_status",
+        "ix_task_schedule_draft_retention",
     ),
     "schedule_fire": (
         "uq_schedule_fire_occurrence",

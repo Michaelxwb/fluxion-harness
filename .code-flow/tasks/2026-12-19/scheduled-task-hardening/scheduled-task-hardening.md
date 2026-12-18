@@ -986,7 +986,7 @@
   - preview-render PASS exit=0
 ## TASK-014: FEAT-13 Draft 过期单查询派生、保留清理与设置联动
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-007, TASK-013
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-13, #3.5 数据设计, #3.4 INV-16; PRD FEAT-13/RULE-12; OQ-06; RISK-06
 - **Scenarios**: S-09, S-11
@@ -1030,10 +1030,10 @@
 
 ### Checklist
 
-- [ ] 在 `owned_draft`/`load_draft` 实现单查询有效状态派生，更新 `draft_response`/读面与测试；确认读取无额外 `database_now` 往返。
-- [ ] 在保留服务/循环增加 draft expire 与 terminal clean 批（有界、幂等、游标/报告/日志/指标），先摘 task_submission FK 再删除；与 TASK-005 设置字段联动。
-- [ ] 依据 TASK-001/新 EXPLAIN 证据决定是否需要最小索引；确有证据才创建并独占 `migrations/versions/0072_schedule_hardening_indexes.py`（upgrade/downgrade）并记录证据，无证据则不创建迁移；更新保留 wiring/设置测试。
-- [ ] 测试覆盖 S-09 全部路径（过期读/确认/重放/清理/保留确认草稿）与并发/幂等；回归 retention/read 测试并记录结果。
+- [x] 在 `owned_draft`/`load_draft` 实现单查询有效状态派生，更新 `draft_response`/读面与测试；确认读取无额外 `database_now` 往返。
+- [x] 在保留服务/循环增加 draft expire 与 terminal clean 批（有界、幂等、游标/报告/日志/指标），先摘 task_submission FK 再删除；与 TASK-005 设置字段联动。
+- [x] 依据 TASK-001/新 EXPLAIN 证据决定是否需要最小索引；确有证据才创建并独占 `migrations/versions/0072_schedule_hardening_indexes.py`（upgrade/downgrade）并记录证据，无证据则不创建迁移；更新保留 wiring/设置测试。
+- [x] 测试覆盖 S-09 全部路径（过期读/确认/重放/清理/保留确认草稿）与并发/幂等；回归 retention/read 测试并记录结果。
 
 ### Spec Delta
 
@@ -1044,13 +1044,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T19:21:57.545Z] started tests=f4e35520de42
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T19:31:28.085Z PASS commands=1/1 executed=1 deduped=0 elapsed=21267ms tests=f4e35520de42 head=71704cb7317f dirty=1
+  - draft-expiry-retention PASS exit=0
 ## TASK-015: FEAT-15 任务列表/详情最近 Fire 查询有界（LATERAL + 既有唯一索引）
 
 - **Status**: draft

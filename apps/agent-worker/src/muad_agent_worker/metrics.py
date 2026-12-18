@@ -182,6 +182,16 @@ SCHEDULE_FIRE_CLAIM_METRIC: Final = "schedule_fire_claim_total"
 MAINTENANCE_LEADER_COORDINATION_METRIC: Final = "maintenance_leader_coordination_total"
 #: 实际维护业务扫描（counter，label `loop`/`runner` 封闭）；runner 区分 redis/pg_fallback。
 MAINTENANCE_SCAN_METRIC: Final = "maintenance_scan_total"
+#: 调度历史/Draft 保留清理计数（counter，label `kind` 封闭）。
+SCHEDULE_RETENTION_METRIC: Final = "schedule_retention_total"
+RetentionKind = Literal[
+    "executions",
+    "fires",
+    "events",
+    "drafts_expired",
+    "drafts_deleted",
+    "draft_submissions_detached",
+]
 _LATENCY_FAMILIES: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
     (
         SCHEDULE_ADMISSION_DURATION_SECONDS,
@@ -415,6 +425,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         ("loop", "runner"),
         "Maintenance business scans by loop and executing runner",
     ),
+    (
+        SCHEDULE_RETENTION_METRIC,
+        COUNTER,
+        ("kind",),
+        "Schedule history and draft retention counts by closed kind",
+    ),
 ) + _LATENCY_CATALOG
 
 
@@ -480,6 +496,13 @@ def record_maintenance_coordination(source: str, outcome: str) -> None:
 def record_maintenance_scan(loop: str, runner: str) -> None:
     """记一次真实维护业务扫描及执行者（redis / pg_fallback 闭集）。"""
     inc_counter(MAINTENANCE_SCAN_METRIC, 1, {"loop": loop, "runner": runner})
+
+
+def record_schedule_retention(kind: RetentionKind, amount: int = 1) -> None:
+    """记一次有界保留清理计数（kind 为封闭枚举，不含租户/资源 ID）。"""
+    if amount <= 0:
+        return
+    inc_counter(SCHEDULE_RETENTION_METRIC, amount, {"kind": kind})
 
 
 def record_workspace_cleanup(status: WorkspaceCleanupStatus, amount: int = 1) -> None:

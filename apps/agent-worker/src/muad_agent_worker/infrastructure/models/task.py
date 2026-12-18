@@ -218,6 +218,15 @@ class TaskScheduleDraft(StandardColumnsMixin, Base):
             "status",
             "expires_at",
         ),
+        sa.Index(
+            "ix_task_schedule_draft_retention",
+            "tenant_id",
+            "status",
+            "expires_at",
+            postgresql_where=sa.text(
+                "is_deleted = false AND status IN ('PENDING', 'EXPIRED', 'CANCELLED', 'REJECTED')"
+            ),
+        ),
         sa.CheckConstraint("draft_hash ~ '^sha256:[0-9a-f]{64}$'", name="draft_hash"),
         sa.CheckConstraint(
             "(kind = 'UPDATE' AND base_schedule_id IS NOT NULL AND base_config_version IS NOT NULL) "

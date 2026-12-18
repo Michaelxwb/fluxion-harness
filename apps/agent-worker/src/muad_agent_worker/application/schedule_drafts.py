@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from muad_agent_core.skill import SkillInvocationError, validate_skill_invocation
 from muad_api import AppError
@@ -58,7 +58,7 @@ from muad_contracts.tasks import DeliveryRouteInput
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.task import DeliveryRoute, TaskSchedule, TaskScheduleDraft, TaskScheduleRevision
@@ -85,6 +85,7 @@ from .schedule_quota import ScheduleQuota, ensure_min_interval, ensure_schedule_
 
 DRAFT_HASH_PREFIX = "sha256:"
 DRAFT_STATUS_PENDING = str(DraftStatus.PENDING)
+DRAFT_STATUS_EXPIRED = str(DraftStatus.EXPIRED)
 logger = get_logger(__name__)
 
 #: 授权类失败（其余永久失败一律按「依赖缺失」上报，精确原因走 `data.admission_code`）。
@@ -890,12 +891,18 @@ def build_preview(
     return preview
 
 
+def _effective_draft_status(draft: TaskScheduleDraft) -> str:
+    """读面单查询派生的有效状态；无派生列（新建/盘上读取）时退回列值。"""
+    derived = getattr(draft, "effective_status", None)
+    return str(derived) if derived is not None else draft.status
+
+
 def draft_response(draft: TaskScheduleDraft) -> dict[str, Any]:
-    """API-01 响应体（`ScheduleDraftResponse` 同形）。"""
+    """API-01 响应体（`ScheduleDraftResponse` 同形）；状态使用单查询派生结果。"""
     return {
         "draft_id": str(draft.id),
         "draft_hash": draft.draft_hash,
-        "status": draft.status,
+        "status": _effective_draft_status(draft),
         "preview": draft.preview_json,
         "expires_at": draft.expires_at.isoformat(),
     }
@@ -927,17 +934,29 @@ async def owned_draft(
     tenant_id: str,
     owner_user_id: uuid.UUID,
 ) -> TaskScheduleDraft:
-    """按 tenant + owner 读取未删除 Draft；不属于调用方一律 404（不暴露存在性）。"""
-    draft = await session.scalar(
-        select(TaskScheduleDraft).where(
-            TaskScheduleDraft.id == draft_id,
-            TaskScheduleDraft.tenant_id == tenant_id,
-            TaskScheduleDraft.owner_user_id == owner_user_id,
-            TaskScheduleDraft.is_deleted.is_(False),
+    """按 tenant + owner 单查询读取 Draft，并派生有效状态（不单独取 PG 时钟）。"""
+    effective_status = case(
+        (
+            (TaskScheduleDraft.status == DRAFT_STATUS_PENDING)
+            & (TaskScheduleDraft.expires_at <= func.now()),
+            DRAFT_STATUS_EXPIRED,
+        ),
+        else_=TaskScheduleDraft.status,
+    ).label("effective_status")
+    row = (
+        await session.execute(
+            select(TaskScheduleDraft, effective_status).where(
+                TaskScheduleDraft.id == draft_id,
+                TaskScheduleDraft.tenant_id == tenant_id,
+                TaskScheduleDraft.owner_user_id == owner_user_id,
+                TaskScheduleDraft.is_deleted.is_(False),
+            )
         )
-    )
-    if draft is None:
+    ).one_or_none()
+    if row is None:
         raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+    draft = cast(TaskScheduleDraft, row[0])
+    setattr(draft, "effective_status", str(row[1]))  # noqa: B010 - transient read-face status
     return draft
 
 
