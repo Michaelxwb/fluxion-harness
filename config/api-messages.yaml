@@ -1194,6 +1194,18 @@ activity_messages:
     schedule_workdays:
       zh-CN: "仅工作日：{value}"
       en-US: "Workdays only: {value}"
+    schedule_draft_mode:
+      zh-CN: "模式：{value}"
+      en-US: "Mode: {value}"
+    schedule_draft_mode_reminder:
+      zh-CN: "提醒"
+      en-US: "Reminder"
+    schedule_draft_mode_skill:
+      zh-CN: "固定 Skill"
+      en-US: "Fixed Skill"
+    schedule_draft_mode_agentic:
+      zh-CN: "智能体回合"
+      en-US: "Agent turn"
     schedule_draft_what:
       zh-CN: "执行内容：{value}"
       en-US: "What it does: {value}"
@@ -1218,6 +1230,9 @@ activity_messages:
     schedule_draft_dependencies:
       zh-CN: "依赖：{value}"
       en-US: "Depends on: {value}"
+    schedule_draft_dependencies_count:
+      zh-CN: "依赖 {count} 项"
+      en-US: "Depends on {count} items"
     schedule_draft_budget:
       zh-CN: "预算：{value}"
       en-US: "Budget: {value}"

@@ -365,6 +365,7 @@ async def test_create_draft_is_pending_with_a_preview_and_no_side_effects(
     assert data["preview"]["destination"]["kind"] == "NONE"
     assert data["preview"]["timezone"] == TZ
     assert data["preview"]["delivery"] == "NONE"
+    assert data["preview"]["dependency_labels"] == []
     assert datetime.fromisoformat(data["preview"]["first_fire_at"]) > datetime.now(UTC)
     assert materials.calls[0][0] == tenant.tenant_id
 
@@ -604,9 +605,30 @@ async def test_skill_draft_previews_the_resolved_skill_dependency(
     assert response.status_code == 200, response.text
     preview = response.json()["data"]["preview"]
     assert preview["dependencies"] == [f"SKILL:{SKILL_ID}:weekly-report"]
+    assert preview["dependency_labels"] == ["周报"]
     assert preview["what"] == "每天 9 点用周报 Skill 生成简报"
+    assert str(SKILL_ID) not in "、".join(preview["dependency_labels"])
     assert materials.calls[0][1].skill_id == SKILL_ID
     await assert_no_schedule_side_effects(tenant)
+
+
+async def test_missing_business_name_leaves_dependency_labels_empty(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    """材料无法提供业务名称时只保留依赖数量依据，不把内部 key/UUID 塞进标签。"""
+    materials = skill_materials()
+    materials.skills[0] = materials.skills[0].model_copy(update={"name": "  "})
+    install(FakeMaterials(materials))
+    response = await client.post(
+        "/internal/schedule-drafts",
+        json=skill_body(),
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+
+    assert response.status_code == 200, response.text
+    preview = response.json()["data"]["preview"]
+    assert preview["dependencies"] == [f"SKILL:{SKILL_ID}:weekly-report"]
+    assert preview["dependency_labels"] == []
 
 
 def _contract_materials(contract: dict[str, Any]) -> ScheduleAdmissionMaterials:
@@ -890,6 +912,7 @@ async def test_agent_turn_follow_owner_freezes_all_material_tools(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["preview"]["dependencies"] == ["MCP:crm:customer.report"]
+    assert response.json()["data"]["preview"]["dependency_labels"] == ["customer.report"]
     assert await count_rows(tenant, "task_schedule_draft") == 1
 
 

@@ -465,8 +465,14 @@ apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,4
 apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,46,SCHEDULE_DRAFT_PREVIEW_STREAM_TYPE,'message.completed',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,49,DRAFT_PREVIEW_NAMESPACE,uuid.UUID('0c8f5d2e-76b4-4a19-9e63-1f9a7c2d5b08'),python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,70,DIFF_LABEL_KEYS,"{'name': 'schedule_draft_diff_name', 'recurrence': 'schedule_draft_diff_recurrence', 'delivery_intent': 'schedule_draft_diff_delivery', 'policy.workday_only': 'schedule_draft_diff_policy_workday_only'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,111,_MARKDOWN_DYNAMIC,re.compile('([\\\\*_~`\\[\\]|])'),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,112,_MARKDOWN_BLOCK,"re.compile('^([ \\t]*)(?:([#>+-])|(\\d+)([.)]))', re.MULTILINE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,78,PREVIEW_WHAT_MAX_CHARS,240,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,79,PREVIEW_DEPENDENCY_LABEL_MAX_CHARS,120,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,80,PREVIEW_DEPENDENCIES_MAX_CHARS,240,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,81,MODE_LABEL_KEYS,"{'REMINDER': 'schedule_draft_mode_reminder', 'SKILL': 'schedule_draft_mode_skill', 'AGENTIC': 'schedule_draft_mode_agentic'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,86,_UUID_TEXT,re.compile('[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,89,_INTERNAL_TOOL_LABELS,frozenset({'execute_skill'}),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,125,_MARKDOWN_DYNAMIC,re.compile('([\\\\*_~`\\[\\]|])'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/schedule_draft_events.py,126,_MARKDOWN_BLOCK,"re.compile('^([ \\t]*)(?:([#>+-])|(\\d+)([.)]))', re.MULTILINE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/schedule_promotion.py,34,PROMOTE_SKILL_TOOLS,"('execute', 'execute_skill')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/schedule_promotion.py,35,SUCCESS_STATUS,'SUCCEEDED',python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/schedule_promotion.py,36,TOOL_COMPLETED_EVENT,'TOOL_CALL',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -914,6 +920,9 @@ apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py,95,BUDGET
 apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py,98,_SECRET_PATTERNS,"((re.compile('-----BEGIN [A-Z ]*PRIVATE KEY-----'), 'PRIVATE_KEY'), (re.compile('\\b(?:sk|rk)-[A-Za-z0-9_\\-]{20,}'), 'PROVIDER_KEY'), (re.compile('\\bAKIA[0-9A-Z]{16}\\b'), 'AWS_ACCESS_KEY'), (re.compile('\\bgh[pousr]_[A-Za-z0-9]{20,}\\b'), 'GITHUB_TOKEN'), (re.compile('\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b'), 'SLACK_TOKEN'))",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py,107,DIFF_FIELDS,"('name', 'payload', 'session_target', 'delivery_intent', 'tools', 'recurrence', 'context')",python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py,117,POLICY_DIFF_FIELDS,tuple(SchedulePolicy.model_fields),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py,377,DEPENDENCY_LABEL_MAX_CHARS,120,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py,378,_UUID_TEXT,re.compile('[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py,381,_INTERNAL_TOOL_LABELS,frozenset({'execute_skill'}),python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py,74,ACTIVE,ScheduleStatus.ACTIVE.value,python-constant,code,状态或错误码，不是时间参数
 apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py,75,PAUSED,ScheduleStatus.PAUSED.value,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
 apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py,76,NEEDS_ATTENTION,ScheduleStatus.NEEDS_ATTENTION.value,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改

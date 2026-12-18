@@ -918,7 +918,7 @@
   - maintenance-leader-fallback PASS exit=0
 ## TASK-013: FEAT-12 确认预览展示模式、执行内容与业务名称依赖
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-007
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-12, #3.7.5; PRD FEAT-12/RULE-11; RISK-09
 - **Scenarios**: S-08, B-02
@@ -961,10 +961,10 @@
 
 ### Checklist
 
-- [ ] Worker `check_plan_materials`/`build_preview` 生成安全 `dependency_labels`（业务名称/数量），确保预览 JSON 不含 UUID/内部 key 展示。
-- [ ] Runtime 预览渲染接入模式/内容/依赖/预算/投递行，新增 i18n 消息键（zh-CN/en-US）并保持 UPDATE diff；实现截断/转义。
-- [ ] 补测试覆盖三模式、locale、长文本/特殊字符、缺省依赖标签、无 UUID/密钥泄露；更新受影响快照/测试期望。
-- [ ] 运行相关测试并记录输出。
+- [x] Worker `check_plan_materials`/`build_preview` 生成安全 `dependency_labels`（业务名称/数量），确保预览 JSON 不含 UUID/内部 key 展示。
+- [x] Runtime 预览渲染接入模式/内容/依赖/预算/投递行，新增 i18n 消息键（zh-CN/en-US）并保持 UPDATE diff；实现截断/转义。
+- [x] 补测试覆盖三模式、locale、长文本/特殊字符、缺省依赖标签、无 UUID/密钥泄露；更新受影响快照/测试期望。
+- [x] 运行相关测试并记录输出。
 
 ### Spec Delta
 
@@ -975,13 +975,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T19:14:20.910Z] started tests=eee42d4c0348
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T19:21:53.902Z PASS commands=1/1 executed=1 deduped=0 elapsed=33615ms tests=eee42d4c0348 head=d8e55ca6cb6b dirty=1
+  - preview-render PASS exit=0
 ## TASK-014: FEAT-13 Draft 过期单查询派生、保留清理与设置联动
 
 - **Status**: draft

@@ -129,11 +129,12 @@ class DraftIdentity:
 
 @dataclass(frozen=True, slots=True)
 class PreflightResult:
-    """一次静态 Preflight 的结论：首次触发 + 依赖摘要 + 预算 + 解析后的投递意图。"""
+    """一次静态 Preflight 的结论：首次触发 + 依赖摘要 + 业务名称 + 预算 + 投递意图。"""
 
     first_fire_at: datetime
     delivery: DeliveryIntent
     dependencies: tuple[str, ...] = ()
+    dependency_labels: tuple[str, ...] = ()
     budget: dict[str, Any] = field(default_factory=dict)
     budget_source: str = BUDGET_SOURCE_NONE
     dispatch_check: dict[str, Any] | None = None
@@ -372,6 +373,73 @@ def check_plan_materials(
     return ()
 
 
+#: 预览依赖业务名称上限：展示文本另做整体截断，结构化字段也保持有界。
+DEPENDENCY_LABEL_MAX_CHARS = 120
+_UUID_TEXT = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_INTERNAL_TOOL_LABELS = frozenset({"execute_skill"})
+
+
+def _business_label(value: object, *, dependency_key: str | None = None) -> str | None:
+    """依赖业务名称：拒绝 UUID/内部 key/原始 allowlist/控制字符，无法取得返回 None。"""
+    if not isinstance(value, str):
+        return None
+    label = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+    if not label or label == dependency_key:
+        return None
+    if _UUID_TEXT.search(label):
+        return None
+    if label.startswith(("SKILL:", "MCP:")):
+        return None
+    if label in _INTERNAL_TOOL_LABELS:
+        return None
+    return label[:DEPENDENCY_LABEL_MAX_CHARS]
+
+
+def _skill_label(
+    skill_id: uuid.UUID | None, materials: ScheduleAdmissionMaterials
+) -> str | None:
+    if skill_id is None:
+        return None
+    skill = next((item for item in materials.skills if item.skill_id == skill_id), None)
+    return _business_label(skill.name if skill is not None else None)
+
+
+def _dependency_labels(
+    payload: SchedulePayload, materials: ScheduleAdmissionMaterials
+) -> tuple[str, ...]:
+    """与 `check_plan_materials` 同一依赖集的业务名称；任一名称缺失则整体回落数量。"""
+    if isinstance(payload, SkillPlanPayload):
+        label = _skill_label(payload.skill_id, materials)
+        return (label,) if label is not None else ()
+    if isinstance(payload, AgentTurnPayload):
+        follows_owner = not payload.tools_allow or payload.tools_allow == ["*"]
+        labels: list[str] = []
+        if follows_owner:
+            for tool in materials.tools:
+                key = _material_key(tool)
+                if tool.source == "SKILL":
+                    label = _skill_label(tool.skill_id, materials)
+                else:
+                    label = _business_label(tool.tool_name, dependency_key=key)
+                if label is None:
+                    return ()
+                labels.append(label)
+            return tuple(labels)
+        for entry in payload.allowlist_entries():
+            key = allowlist_key(entry)
+            if entry.source == "SKILL":
+                label = _skill_label(entry.skill_id, materials)
+            else:
+                label = _business_label(entry.tool_name, dependency_key=key)
+            if label is None:
+                return ()
+            labels.append(label)
+        return tuple(labels)
+    return ()
+
+
 def _material_key(tool: ScheduleToolMaterials) -> str:
     if tool.source == "MCP" and tool.server_key:
         return f"MCP:{tool.server_key}:{tool.tool_name}"
@@ -583,6 +651,7 @@ class ScheduleDraftPreflight:
         ensure_delivery_target(body)
         materials = await self._materials(body, identity)
         dependencies = check_plan_materials(body.payload, materials)
+        labels = _dependency_labels(body.payload, materials)
         payload = body.payload
         rendered_input: dict[str, Any] = {}
         rendered_argv: list[str] = []
@@ -642,6 +711,7 @@ class ScheduleDraftPreflight:
             first_fire_at=first_fire_at,
             delivery=delivery,
             dependencies=dependencies,
+            dependency_labels=labels,
             budget=_budget(body),
             budget_source=budget_source(payload),
             dispatch_check=check,
@@ -810,6 +880,7 @@ def build_preview(
         "policy": body.policy.model_dump(mode="json"),
         "budget_source": result.budget_source,
         "dependencies": list(result.dependencies),
+        "dependency_labels": list(result.dependency_labels),
         "budget": dict(result.budget),
     }
     if result.dispatch_check is not None:

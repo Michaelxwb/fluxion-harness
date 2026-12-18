@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from muad_api.activity_messages import activity_messages
+from muad_api.activity_messages import ActivityMessages, activity_messages
 from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput
 from muad_contracts.scheduling import ScheduleDestination, SchedulePreview
 from muad_logging import get_logger
@@ -74,6 +74,20 @@ DIFF_LABEL_KEYS = {
     "policy.workday_only": "schedule_draft_diff_policy_workday_only",
 }
 
+#: 预览文本的固定上限：超长指令/依赖名称截断后仍保留确认所需信息。
+PREVIEW_WHAT_MAX_CHARS = 240
+PREVIEW_DEPENDENCY_LABEL_MAX_CHARS = 120
+PREVIEW_DEPENDENCIES_MAX_CHARS = 240
+MODE_LABEL_KEYS = {
+    "REMINDER": "schedule_draft_mode_reminder",
+    "SKILL": "schedule_draft_mode_skill",
+    "AGENTIC": "schedule_draft_mode_agentic",
+}
+_UUID_TEXT = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_INTERNAL_TOOL_LABELS = frozenset({"execute_skill"})
+
 
 def draft_preview_source_event_id(
     *, run_id: uuid.UUID, draft_id: uuid.UUID, draft_hash: str
@@ -118,6 +132,59 @@ def _escape_markdown(value: str) -> str:
     return _MARKDOWN_BLOCK.sub(r"\1\3\\\2\4", inline)
 
 
+def _one_line(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _bounded(value: str, limit: int) -> str:
+    text = _one_line(value)
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)] + "…"
+
+
+def _escaped_bounded(value: str, limit: int) -> str:
+    """先按字面转义再限制最终展示长度；截断不留下半个反斜杠转义。"""
+    escaped = _escape_markdown(_one_line(value))
+    if len(escaped) <= limit:
+        return escaped
+    cut = escaped[: max(1, limit - 1)]
+    trailing = len(cut) - len(cut.rstrip("\\"))
+    if trailing % 2 == 1:
+        cut = cut[:-1]
+    return cut + "…"
+
+
+def _mode_text(mode: object, activity: ActivityMessages) -> str:
+    key = MODE_LABEL_KEYS.get(str(mode))
+    if key is not None:
+        return activity.fixed(key)
+    return activity.fixed("schedule_label_unknown")
+
+
+def _safe_dependency_labels(preview: SchedulePreview) -> tuple[list[str], int]:
+    """返回可安全展示的业务名称与依赖总数；内部 key/UUID 绝不进入正文。"""
+    dependencies = [str(item) for item in preview.dependencies]
+    dependency_keys = set(dependencies)
+    labels: list[str] = []
+    for raw in preview.dependency_labels:
+        if not isinstance(raw, str):
+            continue
+        label = _one_line(raw)
+        if (
+            not label
+            or label in dependency_keys
+            or label in _INTERNAL_TOOL_LABELS
+            or label.startswith(("SKILL:", "MCP:"))
+            or _UUID_TEXT.search(label)
+        ):
+            continue
+        labels.append(_bounded(label, PREVIEW_DEPENDENCY_LABEL_MAX_CHARS))
+    if dependencies and len(labels) != len(dependencies):
+        return [], len(dependencies)
+    return labels, len(dependencies)
+
+
 def destination_text(destination: ScheduleDestination, locale: str) -> str:
     activity = activity_messages(locale)
     if destination.kind == "NONE":
@@ -125,7 +192,14 @@ def destination_text(destination: ScheduleDestination, locale: str) -> str:
     if destination.kind == "CURRENT_IM":
         return activity.fixed("schedule_draft_delivery_push_current")
     if destination.kind == "BOUND_IM":
-        return activity.fixed("schedule_target_bound")
+        display_key = {
+            "WECOM": "schedule_target_display_wecom",
+            "WEBCHAT": "schedule_target_display_webchat",
+        }.get(destination.channel or "", "schedule_target_display_other")
+        return activity.fixed(
+            "schedule_draft_delivery_push",
+            target=activity.fixed(display_key),
+        )
     return activity.fixed("schedule_target_other")
 
 
@@ -157,7 +231,15 @@ def render_schedule_draft_preview(card: ScheduleDraftPreview, *, locale: str) ->
         if str(card.kind) == "UPDATE"
         else "schedule_draft_preview_title"
     )
-    lines = [activity.fixed(title), _escape_markdown(preview.effective_name)]
+    lines = [
+        activity.fixed(title),
+        _escape_markdown(preview.effective_name),
+        activity.fixed("schedule_draft_mode", value=_mode_text(preview.mode, activity)),
+        activity.fixed(
+            "schedule_draft_what",
+            value=_escaped_bounded(preview.what, PREVIEW_WHAT_MAX_CHARS),
+        ),
+    ]
     rule = preview.recurrence
     first = _format_moment(preview.first_fire_at, rule.timezone)
     if rule.cron:
@@ -167,7 +249,35 @@ def render_schedule_draft_preview(card: ScheduleDraftPreview, *, locale: str) ->
         lines.append(activity.fixed("schedule_workdays", value=workdays))
     else:
         lines.append(activity.fixed("schedule_once", value=first))
-    lines.append(destination_text(preview.destination, locale))
+    labels, dependency_count = _safe_dependency_labels(preview)
+    if labels:
+        separator = "、" if locale.startswith("zh") else ", "
+        lines.append(
+            activity.fixed(
+                "schedule_draft_dependencies",
+                value=_escaped_bounded(
+                    separator.join(labels), PREVIEW_DEPENDENCIES_MAX_CHARS
+                ),
+            )
+        )
+    elif dependency_count:
+        lines.append(
+            activity.fixed("schedule_draft_dependencies_count", count=dependency_count)
+        )
+    budget_key = (
+        "schedule_draft_budget_platform"
+        if preview.budget_source == "PLATFORM"
+        else "schedule_draft_budget_none"
+    )
+    lines.append(
+        activity.fixed("schedule_draft_budget", value=activity.fixed(budget_key))
+    )
+    lines.append(
+        activity.fixed(
+            "schedule_draft_delivery",
+            value=destination_text(preview.destination, locale),
+        )
+    )
     lines.extend(_changes(preview, locale))
     lines.append(activity.fixed("schedule_draft_preview_footer"))
     return "\n".join(lines)
