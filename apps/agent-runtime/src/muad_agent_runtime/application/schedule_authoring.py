@@ -113,6 +113,7 @@ class ScheduleFieldError:
     repair: str
     allowed_values: tuple[str, ...] = ()
     required: tuple[str, ...] = ()
+    invocation: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -120,6 +121,10 @@ class ScheduleFieldError:
             "reason": self.reason,
             "repair": self.repair,
         }
+        if self.invocation:
+            data["invocation"] = self.invocation
+            if self.reason == "CHANNEL_MISMATCH":
+                data["use_field"] = "payload.argv" if self.invocation == "argv" else "payload.input"
         if self.allowed_values:
             data["allowed_values"] = list(self.allowed_values)
         if self.required:
@@ -158,6 +163,20 @@ class ScheduleAuthoringContext:
     #: 当前平台默认时区；仅在调用方未提供 timezone 时作为 authoring 默认值。
     default_timezone: str | None = None
     inherit_delivery: bool = False
+
+    def needs_delivery_targets(self, delivery: object) -> bool:
+        if self.inherit_delivery:
+            return False
+        if isinstance(delivery, Mapping):
+            if delivery.get("intent") == "NONE":
+                return False
+            if delivery.get("target") is not None:
+                return True
+        return (
+            self.entry_channel not in OUTBOUND_CHANNELS
+            or self.delivery_route is None
+            or self.delivery_route.channel not in OUTBOUND_CHANNELS
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,21 +220,42 @@ def compile_schedule_plan(
     arguments: Mapping[str, Any], *, context: ScheduleAuthoringContext
 ) -> ScheduleAuthoringResult:
     """Compile tool arguments into `SchedulePlan`, a clarification, or field errors."""
+    body = compile_schedule_payload(arguments, context=context)
+    return finish_schedule_plan(arguments, body, context=context)
+
+
+def compile_schedule_payload(
+    arguments: Mapping[str, Any], *, context: ScheduleAuthoringContext
+) -> SchedulePayload | None:
+    """Validate against frozen materials before fetching delivery targets or settings."""
+    payload = arguments.get("payload")
+    if payload is None:
+        return None
+    if not isinstance(payload, Mapping):
+        raise _failure([_field("payload", "INVALID_SHAPE", "PROVIDE_PAYLOAD_OBJECT")])
+    errors: list[ScheduleFieldError] = []
+    kind = _payload_kind(payload, errors)
+    body: SchedulePayload | None = None
+    if kind == "REMINDER":
+        body = _reminder(payload, errors)
+    elif kind == "SKILL_PLAN":
+        body = _skill_plan(payload, context, errors)
+    elif kind == "AGENT_TURN":
+        body = _agent_turn(payload, context, errors)
+    if errors:
+        raise _failure(errors)
+    return body
+
+
+def finish_schedule_plan(
+    arguments: Mapping[str, Any], body: SchedulePayload | None, *, context: ScheduleAuthoringContext
+) -> ScheduleAuthoringResult:
     errors: list[ScheduleFieldError] = []
     confidence = _confidence(arguments, errors)
     timezone = _timezone(arguments, errors, default=context.default_timezone)
     recurrence = _recurrence(arguments, timezone, errors)
-    raw = arguments.get("payload")
-    payload: Mapping[str, Any] | None
-    if raw is None:
-        payload = None
-    elif isinstance(raw, Mapping):
-        payload = raw
-    else:
-        payload = None
-        errors.append(_field("payload", "INVALID_SHAPE", "PROVIDE_PAYLOAD_OBJECT"))
-    kind = _payload_kind(payload, errors) if payload is not None else None
-    plan = _plan(payload, kind, context, arguments, errors)
+    kind = body.kind if body else None
+    plan = _plan(body, context, arguments, errors)
     if errors:
         raise _failure(errors)
     if plan is None:
@@ -238,21 +278,11 @@ def compile_schedule_plan(
 
 
 def _plan(
-    payload: Mapping[str, Any] | None,
-    kind: str | None,
+    body: SchedulePayload | None,
     context: ScheduleAuthoringContext,
     arguments: Mapping[str, Any],
     errors: list[ScheduleFieldError],
 ) -> SchedulePlan | None:
-    if kind is None:
-        return None
-    body: SchedulePayload | None
-    if kind == "REMINDER":
-        body = _reminder(payload or {}, errors)
-    elif kind == "SKILL_PLAN":
-        body = _skill_plan(payload or {}, context, errors)
-    else:
-        body = _agent_turn(payload or {}, context, errors)
     if body is None:
         return None
     session = _session(arguments, context, errors)
@@ -399,6 +429,24 @@ def _reminder(payload: Mapping[str, Any], errors: list[ScheduleFieldError]) -> R
         return None
 
 
+def _invocation_error(
+    exc: SkillInvocationError, contract: SkillInvocationContract
+) -> ScheduleFieldError:
+    allowed = exc.allowed_values
+    if exc.reason == "CHANNEL_MISMATCH":
+        properties = contract.contract_schema["properties"]
+        prefix = "--" if contract.invocation == "argv" else ""
+        allowed = tuple(prefix + name for name in properties)
+    return ScheduleFieldError(
+        field=exc.field,
+        reason=exc.reason,
+        repair=exc.repair,
+        invocation=contract.invocation,
+        allowed_values=allowed,
+        required=exc.required,
+    )
+
+
 def _skill_plan(
     payload: Mapping[str, Any],
     context: ScheduleAuthoringContext,
@@ -423,15 +471,7 @@ def _skill_plan(
                     phase="shape",
                 )
             except SkillInvocationError as exc:
-                errors.append(
-                    ScheduleFieldError(
-                        field=exc.field,
-                        reason=exc.reason,
-                        repair=exc.repair,
-                        allowed_values=exc.allowed_values,
-                        required=exc.required,
-                    )
-                )
+                errors.append(_invocation_error(exc, contract))
     if skill is None or prompt_input is None or argv is None or window is None:
         return None
     try:
@@ -1110,6 +1150,8 @@ def _failure(errors: Sequence[ScheduleFieldError]) -> ScheduleAuthoringError:
         message = "invalid schedule proposal: " + ", ".join(
             f"{item.field} ({item.reason})" for item in errors
         )
+        if "CHANNEL_MISMATCH" in reasons:
+            message += ". Remove the rejected field. Retry with use_field and allowed_values."
     return ScheduleAuthoringError(code, message, errors)
 
 

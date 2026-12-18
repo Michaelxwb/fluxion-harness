@@ -9,7 +9,7 @@
 
 ## Rules
 
-- [RULE-snapshot-001] 每个新 Run/Task 在执行前冻结其执行契约要求的完整非密钥材料，包括 Agent/Model、模型池与摘要模型、Prompt 模板、执行策略、工具定义及依赖内 Skill/MCP 材料；Task 快照按执行模式约束依赖集合，不能用固定单 Skill 假设覆盖所有模式，也不能以 hash 替代恢复所需内容。任务预算归 execution snapshot，Run 的等价策略载体保持其自身契约。定时任务冻结实际只读记忆块及版本，等待与恢复使用原块；读取失败显式记录降级。快照大小按设置所有者约束，超限拒绝而非截断；快照、检查点随执行保留，配置变化只影响后续新执行，非终态与终态写入均受状态及执行权 CAS 保护。
+- [RULE-snapshot-001] 每个新 Run/Task 在执行前冻结其执行契约要求的完整非密钥材料，包括 Agent/Model、模型池与摘要模型、Prompt 模板、执行策略、工具定义及依赖内 Skill/MCP 材料；Task 快照按执行模式约束依赖集合，不能用固定单 Skill 假设覆盖所有模式，也不能以 hash 替代恢复所需内容。任务预算归 execution snapshot，Run 的等价策略载体保持其自身契约。定时任务冻结实际只读记忆块及版本，等待与恢复使用原块；读取失败显式记录降级。快照大小按设置所有者约束，超限拒绝而非截断；快照内容按租户内容哈希共享只读不可变行，随最后一个引用（Run/Continuation/MemoryJob）释放；检查点随执行保留，配置变化只影响后续新执行，非终态与终态写入均受状态及执行权 CAS 保护。 共享行 content_hash 仅作共享索引不替代完整内容且覆盖全部冻结列；写入冲突读回逐列校验，读路径按 (tenant_id, snapshot_id) 校验归属并按需列读；引用创建持行锁至引用提交，清理只在无引用超期时物理删除。
 
 - [RULE-001] 共享 Agent 执行内核仅依赖中立执行契约和端口，既有 Agent 循环由不同宿主适配，不得复制简化循环或按宿主类型分支。持久检查点必须覆盖完整模型回合与异步工具挂起所需的调用、结果消费和预算状态；恢复同一执行不能重新解析当前定义。上下文压缩失败必须保留原历史，批量工具结果外置失败整轮回滚为内联结果，并记录可观测的降级，不能使主执行失败。
 
@@ -86,3 +86,5 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-006#DELTA-001","op":"add","rule":"RULE-011","payload_sha256":"3160dd045c114233ec6959f91c71519b283fff054bd759cdb64a6cb218bd3dba","at":"2026-12-09T15:44:42.147Z"}
 
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-019#DELTA-001","op":"update","rule":"RULE-003","payload_sha256":"c5db8a841929a2fb2c1b2c67d7cbaf1654649be53e4b0f7be88e05f405c976db","at":"2026-12-09T15:44:42.149Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-004#DELTA-001","op":"update","rule":"RULE-snapshot-001","payload_sha256":"97036d4b6bb42f214fdffe7097d3407c80f99ba6e29eb41eed21fe3652559aae","at":"2026-12-18T17:59:03.848Z"}

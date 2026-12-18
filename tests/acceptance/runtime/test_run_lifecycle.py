@@ -21,6 +21,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunInterrupt,
     RunRecord,
 )
+from muad_agent_runtime.infrastructure.runtime_snapshot_store import RuntimeSnapshotStore
 from muad_contracts import ResolveDefinitionResponse
 
 from tests.acceptance.runtime.conftest import LiveStack, run_db
@@ -147,11 +148,12 @@ def _seed_waiting(
                 # 0019 起活跃 Run 必须有绝对 deadline：resume CAS 以 `deadline_at > now` 为前置。
                 deadline_at=datetime.now(UTC) + timedelta(minutes=10),
             )
-            session.add(run)
-            snapshot = build_snapshot(tenant_id=stack.tenant_id, resolved=resolved)
-            session.add(snapshot)
-            await session.flush()
+            snapshot = await RuntimeSnapshotStore(session).insert_shared(
+                build_snapshot(tenant_id=stack.tenant_id, resolved=resolved)
+            )
             run.snapshot_id = snapshot.id
+            session.add(run)
+            await session.flush()
             session.add(
                 RunInterrupt(
                     tenant_id=stack.tenant_id,

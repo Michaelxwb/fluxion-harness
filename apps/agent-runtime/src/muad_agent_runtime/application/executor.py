@@ -159,7 +159,7 @@ from .attachments.tool_results import (
 from .attachments.tools import AttachmentToolSet
 from .context_compaction import RuntimeContextCompactor, SummaryRunner, make_summary_runner
 from .context_settings import FrozenLearning, PoolExecutionPolicy
-from .draft_authorization import DraftActionAuthorization, draft_action_hint
+from .draft_authorization import DraftActionAuthorization
 from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
@@ -192,6 +192,7 @@ from .model_capacity_service import ModelCapacityService
 from .model_completion_evidence import AuditCallback
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
+from .schedule_draft_events import DraftReply
 from .skill_tools import (
     DraftShellContext,
     TaskSubmissionProtocol,
@@ -204,6 +205,9 @@ from .task_client import TaskSubmissionContext, WorkerTaskClient
 from .task_family import SKILL_TOOLS, skill_key_for_call
 from .task_tools import (
     CONFIRM_SCHEDULE_DRAFT_TOOL,
+    DRAFT_SCHEDULE_TOOL,
+    DRAFT_SCHEDULE_UPDATE_TOOL,
+    PROMOTE_RUN_TOOL,
     REJECT_SCHEDULE_DRAFT_TOOL,
     BackgroundTaskToolSet,
 )
@@ -345,6 +349,7 @@ class ExecutorRequest:
     workspace_maintenance: bool = False
     #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
     draft_action: DraftActionAuthorization | None = None
+    draft_reply: DraftReply = field(default_factory=DraftReply, compare=False)
     skills: tuple[ResolvedSkill, ...] = ()
     mcp_servers: tuple[ResolvedMcpServer, ...] = ()
     history: tuple[ModelMessage, ...] = ()
@@ -583,6 +588,9 @@ class _ExecutorEventEmitter:
         message = turn.message
         if not message.tool_calls:
             return
+        self._request.draft_reply.standalone = len(turn.calls) == 1 and turn.calls[0].name in {
+            DRAFT_SCHEDULE_TOOL, DRAFT_SCHEDULE_UPDATE_TOOL, PROMOTE_RUN_TOOL,
+        }
         calls_by_id = {call.call_id: call for call in turn.calls}
         for call in turn.calls:
             key = skill_key_for_call(call.name, call.arguments)
@@ -758,20 +766,20 @@ class _FlushableEventPort:
     def set_flush(self, flush: Callable[[], Awaitable[None]] | None) -> None:
         self._flush = flush
 
-    async def _before(self) -> None:
+    async def flush_pending(self) -> None:
         if self._flush is not None:
             await self._flush()
 
     async def drain_ready(self, cursor: int, limit: int) -> Any:
-        await self._before()
+        await self.flush_pending()
         return await self._inner.drain_ready(cursor, limit)
 
     async def checkpoint(self, checkpoint: RunnerCheckpoint) -> None:
-        await self._before()
+        await self.flush_pending()
         await self._inner.checkpoint(checkpoint)
 
     async def try_wait(self, checkpoint: RunnerCheckpoint, *, assistant_text: str) -> Any:
-        await self._before()
+        await self.flush_pending()
         return await self._inner.try_wait(checkpoint, assistant_text=assistant_text)
 
 
@@ -780,6 +788,13 @@ def flushable_event_port(port: ExecutionEventPort) -> _FlushableEventPort:
     if isinstance(port, _FlushableEventPort):
         return port
     return _FlushableEventPort(port)
+
+
+def _bound_draft_tool(action: DraftActionAuthorization | None) -> ModelToolCall | None:
+    if action is None:
+        return None
+    name = CONFIRM_SCHEDULE_DRAFT_TOOL if action.action == "CONFIRM" else REJECT_SCHEDULE_DRAFT_TOOL
+    return ModelToolCall(id=f"draft_{uuid.uuid4().hex}", name=name)
 
 
 class AgentRunnerExecutor:
@@ -909,6 +924,7 @@ class AgentRunnerExecutor:
                 data={
                     "status": str(result.status),
                     "final_text": result.final_text,
+                    "preview_published": self._request.draft_reply.published,
                     "termination": (
                         result.termination.as_payload() if result.termination is not None else None
                     ),
@@ -980,13 +996,6 @@ class AgentRunnerExecutor:
             hints.append(ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint))
         if self._request.workspace_maintenance:
             hints.append(ModelMessage(role=ModelRole.SYSTEM, content=WORKSPACE_MAINTENANCE_HINT))
-        if self._request.draft_action is not None:
-            hints.append(
-                ModelMessage(
-                    role=ModelRole.SYSTEM,
-                    content=draft_action_hint(self._request.draft_action.action),
-                )
-            )
         messages = _with_current_turn(tuple(self._request.history), current)
         if hints:
             messages = (*hints, *messages)
@@ -1000,6 +1009,8 @@ class AgentRunnerExecutor:
             else None
         )
         return AgentRunRequest(
+            bound_tool=_bound_draft_tool(self._request.draft_action),
+            reply_published=lambda: self._request.draft_reply.published,
             model_id=self._request.model.model_id,
             instructions=self._request.agent.instructions,
             skills=self._catalog_skills(),
@@ -2694,6 +2705,7 @@ def _register_other_tools(
         BackgroundTaskToolSet(
             client=task_client,
             context=task_context,
+            draft_reply=request.draft_reply,
             skills=request.skills,
             # Draft 确认卡片是同回合写进会话的 canonical 事件（不是 SSE 临时拼的）。
             session_factory=get_session_factory,
@@ -3005,12 +3017,11 @@ def _agent_runner(
     memory: RunMemory | None,
     *,
     suspension_slot: SuspensionSlot | None = None,
-    runtime_events: ExecutionEventPort | None = None,
+    runtime_events: _FlushableEventPort | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
     memory_confirmation = memory.confirmation if memory is not None else None
     context = request.run_context
-    locale = execution_defaults_for(request).locale or "zh-CN"
     question = None
     if request.execution_identity is not None and context is not None and context.submission_id is not None:
         question = HumanQuestion(
@@ -3018,8 +3029,9 @@ def _agent_runner(
             request.execution_identity,
             context.submission_id,
             memory_confirmation,
+            flush_pending=runtime_events.flush_pending if runtime_events is not None else None,
             suspension_slot=suspension_slot,
-            locale=locale,
+            locale=execution_defaults_for(request).locale or "zh-CN",
         )
         registry.register(question.definition())
     workspace_sessions = bool(context and process_settings().internal_service_token) and any(

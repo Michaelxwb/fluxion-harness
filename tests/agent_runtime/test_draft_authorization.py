@@ -15,7 +15,6 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.draft_authorization import (
     DraftActionResolution,
-    draft_action_hint,
     resolve_draft_action,
 )
 from muad_agent_runtime.application.run_events import EventWriter
@@ -34,19 +33,6 @@ from tests.async_tool_submissions import seed_submission
 
 pytestmark = pytest.mark.integration
 INGRESS = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-def test_draft_action_hint_names_the_bound_tool() -> None:
-    """绑定后模型必须先执行工具；提示里不得留出“凭对话印象回答”的空间。"""
-    confirm = draft_action_hint("CONFIRM")
-    reject = draft_action_hint("REJECT")
-
-    assert "confirm_schedule_draft" in confirm
-    assert "reject_schedule_draft" not in confirm
-    assert "reject_schedule_draft" in reject
-    assert "confirm_schedule_draft" not in reject
-    for hint in (confirm, reject):
-        assert "不要凭对话印象回答" in hint
 
 
 @dataclass(frozen=True, slots=True)

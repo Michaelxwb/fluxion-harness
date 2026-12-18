@@ -274,6 +274,9 @@ class AgentRunRequest:
     max_tokens: int | None = None
     params: Mapping[str, Any] = field(default_factory=dict)
     deadline_at: datetime | None = None
+    # 宿主已授权的单个动作。沿用完整工具执行链，跳过模型决策。
+    bound_tool: ModelToolCall | None = None
+    reply_published: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -631,7 +634,10 @@ class AgentRunner:
         )
         self._latest_state = initial
         try:
-            final = await self._execute(initial)
+            if request.bound_tool is not None:
+                final = await self._execute_bound_tool(initial, request.bound_tool)
+            else:
+                final = await self._execute(initial, request.reply_published)
         except RunnerError as exc:
             # 所有异常出口挂同一份 snapshot：Runtime 不依赖进程内 state，也不猜失败事实。
             if exc.termination is None:
@@ -641,6 +647,9 @@ class AgentRunner:
         except Exception:
             await self._emit_stop_hook(final_text="", turns=self._latest_state["turns"], error=True)
             raise
+        return self._run_result(final)
+
+    def _run_result(self, final: AgentRunState) -> AgentRunResult:
         return AgentRunResult(
             final["final_text"],
             AgentRunStatus(final["status"]),
@@ -757,7 +766,25 @@ class AgentRunner:
             next_node=NODE_FINALIZE,
         )
 
-    async def _execute(self, state: AgentRunState) -> AgentRunState:
+    async def _execute_bound_tool(
+        self, state: AgentRunState, tool: ModelToolCall
+    ) -> AgentRunState:
+        self._ensure_runnable(state)
+        calls = self._resolve_tool_calls((tool,))
+        message = ModelMessage(role=ModelRole.ASSISTANT, content="", tool_calls=(tool,))
+        notify = state["on_assistant_turn"]
+        if notify is not None:
+            await notify(AssistantTurn(message, calls))
+        state["messages"].append(message)
+        state["pending_tool_calls"] = list(calls)
+        state = self._remember(await self._execute_tools(state))
+        if state["last_failure"] is not None:
+            state["status"] = str(AgentRunStatus.TOOL_FAILURE)
+        return await self._finalize(state)
+
+    async def _execute(
+        self, state: AgentRunState, reply_published: Callable[[], bool] | None = None
+    ) -> AgentRunState:
         """按阶段推进一次 Run；去向与预算出口全部由既有路由函数决定。
 
         工具止损后只允许基于现有事实给出解释，宿主负责硬停止的收尾。
@@ -774,6 +801,9 @@ class AgentRunner:
             route = self._route_after_model(state)
             if route == NODE_TOOLS:
                 state = self._remember(await self._execute_tools(state))
+                if reply_published is not None and reply_published():
+                    state["final_text"] = ""
+                    break
                 after_tools = self._route_after_tools(state)
                 if after_tools == NODE_FINALIZE:
                     break

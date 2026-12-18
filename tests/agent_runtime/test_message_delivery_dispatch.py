@@ -15,6 +15,7 @@ from muad_agent_runtime.application.message_delivery import (
 from muad_agent_runtime.application.message_delivery_pump import (
     GatewayMessageDeliverySender,
     MessageDeliveryIntent,
+    _delivery_message,
 )
 from muad_contracts import AttachmentRef, DeliveryResponse, DeliveryRouteInput
 
@@ -44,6 +45,13 @@ def _intent() -> MessageDeliveryIntent:
         agent_id=None,
         platform_user_id=None,
     )
+
+
+@pytest.mark.parametrize(("source", "kind"), [("msg-1", "question"), (None, "text")])
+def test_only_standalone_preview_closes_original_reply(source: str | None, kind: str) -> None:
+    intent = replace(_intent(), owner_type="RUN", kind="ASSISTANT", message_id=source)
+    message = _delivery_message(intent, intent.payload)
+    assert message is not None and message.type == kind and message.text == "正文"
 
 
 @pytest.mark.parametrize(

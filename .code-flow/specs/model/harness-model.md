@@ -1,5 +1,8 @@
 ---
-{"description": "模型定义与模型池", "next_rule": 2}
+{
+  "description": "模型定义与模型池",
+  "next_rule": 3
+}
 ---
 
 # harness-model
@@ -7,6 +10,8 @@
 ## Rules
 
 - [RULE-model-001] `model_definition` 不设 `is_default`；每个 Agent 必须显式保存 `model_id`，不存在平台默认模型回退；模型调用只允许 OPENAI 兼容协议。
+
+- [RULE-002] 模型实时容量/调度/租约由 Runtime 的 Redis 同租户 hash tag Lua 原子实现；所有脚本访问的 key 必须由 contracts 显式列入 KEYS 且同 slot，脚本内不得动态拼 key；PG 保留模型配置、凭据、不可变审计与精简 model_call_evidence，renew 不写 PG；attempt 幂等只保证至 max(settled_at+最小保留期, deadline+结算宽限)，不得用更晚 deadline 延长或超原 deadline 新预占；Redis 控制态丢失必须按 READ COMMITTED 配置行恢复栅栏与两个 PG 读取集合重建，PG 终态提交前必须校验身份/状态/证据合法，不能依赖提交后的 Lua 拒绝来阻止污染。
 
 ## Conventions
 
@@ -33,3 +38,7 @@ await runtime_model_gateway.probe(model)  # Runtime 侧实现，Console 批量�
 ## Avoid
 
 - 违反上述任一规则的实现必须修复；与此 Spec 冲突的文档以本 Spec 与 `docs/` V1.4 为准。
+
+## Applied Deltas
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-002#DELTA-001","op":"add","rule":"RULE-002","payload_sha256":"d3fc4ea115fee63282ed77765ba6c5f08fb4d97d8a46ce7169c720ba92c5e9e7","at":"2026-12-18T17:59:03.847Z"}

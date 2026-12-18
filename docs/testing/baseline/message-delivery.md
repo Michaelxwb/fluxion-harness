@@ -36,6 +36,7 @@
 | P-10 | 企微，原位收尾 | `请等待 15 秒，然后回复 STREAM-P-10 完成。` | 原进度气泡里出现最终结果 |
 | P-11 | 企微，长任务断流 | `请等待 11 分钟，然后回复 STREAM-P-11 完成。` | 原流断后，本会话补一条最终结果 |
 | P-12 | 企微，取消 | 先发 P-02，再发 `取消刚才那个后台任务。` | 取消通知一次，未生成文件不出现 |
+| P-13 | 网页，流式取消 | `请写一篇约 3000 字的中文长文，主题是“数据库事务隔离级别”，分 8 个章节，每章至少 300 字，不要调用工具。` | 流式输出中取消后，未完成流式正文清除，只保留用户消息并显示“已停止” |
 
 > P-10/P-11 需要测试 Agent 有可用的等待工具；没有时用测试 Skill 的 sleep 参数，步骤和期望不变。
 
@@ -219,6 +220,21 @@
 
 **算失败**：没收到；收到两条；发到别的会话。
 
+**已知限制（BUG-5，非阻塞）**：Connector 重启导致原回复流租约切换失效时，终态可能降级为主动发送，旧“执行中”进度气泡可能残留；只要最终结果成功送达一次、无重复/丢失/串会话，仍按本场景通过，不要求额外清理机制或放宽租约围栏。
+
+### BL-DEL-24 网页运行中取消后清理未完成流式正文并显示已停止
+
+**优先级：P0**
+
+1. 在 WebChat 新会话发送 **P-13**，等待流式回复开始输出。
+2. 点击“停止生成”，在确认框中点击“确认停止”。
+3. 不刷新页面等待 2 秒，检查当前会话页面。
+4. 刷新页面并检查会话历史与会话列表。
+
+**应该看到**：未完成的流式正文立即清除，页面只保留用户消息和「已停止」；不再显示「处理中」「已断开」、停止按钮或运行操作面；刷新后历史一致，不出现半截助手消息，会话列表已刷新。
+
+**算失败**：取消后仍保留残缺流式正文或光标；页面仍显示「处理中/已断开」；没有出现「已停止」；必须手动刷新才清理；刷新后出现半截助手消息；会话列表未刷新。
+
 ### 外部系统：MSSWWEB 怎么算
 
 - MSSWWEB 是外部 IM 通道，**不做人工宿主测试**。
@@ -399,9 +415,30 @@
 |---|---|---|---|---|---|
 | 2026-12-14 | 当前工作区构建 | 0069 | WebChat 即时/后台/定时带文件、批量下载、断网重试；企微单次送达、重放/重启、发送前失败恢复、UNKNOWN 不重发、部分失败、取消通知、断流补发、15s 原位收尾、失败通知、人工提问、定时 PUSH、草稿确认 | 通过（含 2 个重复交付修复）；MSSWWEB 外部宿主未验证；权限/升级/双副本未手工执行 | `.code-flow/tasks/2026-12-13/unified-message-delivery-completion/baseline-e2e-2026-12-14.md`、`...e2e-report.webchat.md`、`...wecom.md` |
 | 2026-12-15 | 当前工作区构建 | 0069 | 补跑分页边界/旧版失效、提问到期、概览失败数、同租户越权/撤权、英文失败通知与英文 ASYNC 失败汇总、WebChat 跨入口/删除会话/未读、慢附件下载中重启 Connector 与整批重发、旧 schema 混合存量单侧矩阵 | 通过 21/22 条主路径 + B-05/S-03/S-05 WebChat 部分 + BL-DEL-51 验收自动测试 + BL-DEL-52 单侧存量通过（无旧副本双跑）；修复回执竞态与 FINAL_MESSAGES_SQL 重复计入 legacy CANCELLED；05/30 极端分支与 50 跨租户受限；MSSWWeb 外部宿主未验证；新增纯文本 DEGRADED 修复 | `.../baseline-e2e-webchat-2026-12-14.md`、`.../baseline-e2e-2026-12-14.md`、`.../evidence/webchat/13-16-*`、`.../evidence/audit/15-18-*` |
+| 2026-12-18 | 当前工作区构建（HEAD `651ff0c8` + 未提交 BUG-1/2/3/4/6 修复） | 0070 | 企微真机（`fluxion测试 BOT` / `fluxion测试 02 BOT`）：`/new`、P-09/BL-DEL-42（及 `/stop` 取消提问）、P-02/BL-DEL-05/11、P-08/BL-DEL-40、P-01/BL-DEL-01/10、P-05/BL-DEL-30、P-06、P-07/BL-DEL-32、P-10/BL-DEL-22、P-11/BL-DEL-23（Connector 单进程重启）、P-12/BL-DEL-41（40 子任务批次取消通知）、一次性定时任务草稿确认/拒绝/到点 PUSH（BL-DEL-12/43）、定时任务 NONE 到点静默（BL-DEL-13 NONE 分支）、自由文本取消（BL-DEL-06）；WebChat 浏览器：P-13/BL-DEL-24。BUG-4/6 复验：草稿确认/拒绝宿主直执（0 模型调用、草稿 `REJECTED`/`CONFIRMED`）、独立预览单卡无摘要、P-09 提问无旁白 | 通过本轮补跑项（含主路径）；父 Run 均 `COMPLETED`、投递 `attempt=1` 无重复，P-01 观察超 2 分钟无补发；P-11 最终结果仅一条（`DEGRADED` 主动发送、旧执行中气泡残留为已确认 BUG-5 已知限制）；P-12 父任务 `CANCELLED`、取消通知一次且无附件，outbox `APPLIED`；NONE 定时任务到点仅任务中心、0 外发/0 outbox/0 未读；P-03 拒绝后未创建任务（新版草稿状态 `REJECTED`；历史旧草稿仍 `PENDING` 待过期清理），到点 PUSH 仅到绑定目标一次；P-13 取消后仅用户消息+「已停止」且刷新一致；固定 P-03 每日提示词一次模型参数错误 `SCHEDULE_DRAFT_INVALID` 失败，等价一次性草稿通过；其余重启/UNKNOWN/权限/升级等 0070 场景未跑 | `.code-flow/tasks/2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.wecom-uat-report.md`、`.../evidence/wecom-uat/` |
+| 2026-12-18 | 当前工作区构建（HEAD `651ff0c8` + 未提交 BUG-1/2/3/4/6 修复） | 0070 | 补跑：企微 P-08 英文失败通知（BL-DEL-40）、P-09 提问过期分支（BL-DEL-42）、`no_change` 无文件/有文件定时 PUSH（BL-DEL-13）；WebChat 浏览器 P-04/BL-DEL-21 文件下载与旧卡片 | 英文失败通知通过（locale rev40 `en-US` 后恢复 rev41 `zh-CN`）；`no_change` 无文件 0 外发/0 outbox/0 通知、有文件仅收文件卡无完成提示（均通过）；P-04/BL-DEL-21 通过（1200 行 CSV 下载 checksum 一致、新版后旧卡片仍下载旧版 175,975 B/1201 行、刷新后仍 2 张卡无重复）。**P-09 企微提问过期分支异常**：问题只出现一次、Run `FAILED/RUN_DEADLINE_EXCEEDED`、Interrupt `CANCELLED/EXPIRED`、过期后 `1001` 新开 Run，但 `TERMINAL` 记 `DELIVERED`/attempt=1 企微无终止气泡（与提问同 `message_id`，疑 Connector `stream already finished` 跳过），待修复复测；其余重启/UNKNOWN/权限/升级等 0070 场景未跑 | `.code-flow/tasks/2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.wecom-uat-report.md` 第 9 节、`.../evidence/wecom-uat/db-evidence-round5.txt` |
+| 2026-12-18 | 当前工作区构建（HEAD `651ff0c8` + 未提交 BUG-1/2/3/4/6 修复 + BL-DEL-51/P-09 过期/BL-DEL-44 计数修复） | 0070 | 补跑：BL-DEL-02 重放同投递+重启 Runtime/Worker；BL-DEL-03 发送前失败恢复；BL-DEL-04 UNKNOWN 强制回执注入；BL-DEL-20 企微真机桌面手工多附件；BL-DEL-44 Console 详情/导出样本；BL-DEL-45 概览失败数与 DB 对账；BL-DEL-51 验收自动测试复跑。修复复验：BL-DEL-51 验收栈模型控制初始化、P-09 提问过期独立终态通知、BL-DEL-44 取消批次子任务计数 | BL-DEL-02/03/04 通过（重放 `duplicate=true` 无新增、重启后不变；`NOT_SENT` 自动重试 attempt=5 送达一次；UNKNOWN/attempt=1 超 60s 不重发）；BL-DEL-45 通过（days 1/7/30 `failed_runs` 5/12/86、`failed_tasks` 0/5/14、`failed_deliveries` 0/0/35 与 DB 一致）；BL-DEL-44 通过（取消 BATCH `25b0447b` 计数 40/19/0/21 修复，部分失败 3/2/1 保持；导出无内部 `WECOM:`）；BL-DEL-20 真机桌面 2 附件通过（1 Run/1 回复/顺序一致，单 audit RECEIVED 2/2/36B；3 文件首轮第二批次为用户手动补发，非产品重复）；BL-DEL-51 修复后整文件 4 passed in 16.61s、目标用例复跑 1 passed in 14.82s（原失败两次 38-40s）；P-09 企微过期后终态独立气泡送达一次（`DEGRADED`/attempt=1），回归 `test_expired_run_after_question_delivers_terminal_once` passed；取消批次计数回归 passed | `.code-flow/tasks/2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.wecom-uat-report.md` 第 10–12 节、`.../evidence/wecom-uat/` |
+| 2026-12-18 | 当前工作区构建（HEAD `651ff0c8` + 未提交 BUG-1/2/3/4/6 修复 + BL-DEL-51/P-09 过期/BL-DEL-44 计数修复/验收基座修复） | 0070 | 补跑 BL-DEL-05/06/12/30/31/32/43/50：P-02 部分成功（2 成功/1 失败）、单区域附件 UNKNOWN 注入（`TASK_RESULT` `UNKNOWN`/attempt=1 保留华东 `DELIVERED`/华北 `UNKNOWN`，65s 无整条重发）、投递 3 次耗尽 `FAILED/DELIVERY_ATTEMPTS_EXHAUSTED`、确认路由固化后新增绑定不收副本、超限 52.5MB 产物降级取件链接（200/字节/checksum 一致）与并发重复只一条、`file_only` 明确 `FAILED/ATTACHMENT_TOO_LARGE` 无链接原文件保留、WebChat 同名两版本卡片分别下载/刷新/旧版失效、`P-07` 多绑定目标 2 项无内部 ID、双用户访问 404 与撤权 403/恢复 200 | 除 BL-DEL-43 固定每日 P-03 提示词仍失败（模型传未声明 `payload.input`）外，上述补跑均通过；BL-DEL-05/30 为临时代理/超限流量注入并已清理/恢复，BL-DEL-31 浏览器会话语义验证并恢复旧 artifact，BL-DEL-32/50 临时绑定/用户已清理；证据 `runtime-pg-io-reduction.wecom-uat-report.md` §13–§17、`evidence/wecom-uat/`、`evidence/acceptance-0070/bldel32-labels-tests.txt` |
 
 ## 八、变更记录
 
 - 2026-12-13：首版，使用固定 Prompt 和本地 Skill 样本，覆盖即时/后台/定时任务带文件、显式发文件、草稿、权限、重启和升级。
 - 2026-12-14：补“后台部分失败必须有汇总正文和失败项”“企微纯文本确认必须生效”，并把批量附件名固定为 `report-<区域>.*`。
 - 2026-12-15：连接就绪口径统一为连接 `CONNECTED`（握手/退避中出站保持重试，不写失败、死信或推进 cursor）；批次恢复先于建连，单 bot 退避不影响其他 bot；0069 增加 `task.task_delivery.superseded_at`，cutover 显式标记并在读模型、概览、导出共用目标事实规则（不再按存在性推断）；文件链接降级保留为渠道硬上限预留路径，当前产物上限下无正常用户流触发场景。
+- 2026-12-18：补充 P-13 / BL-DEL-24（WebChat 运行中取消后清理未完成流式正文、显示「已停止」并刷新会话列表；来自 `runtime-pg-io-reduction` 浏览器 UAT BUG-3 修复）。
+- 2026-12-18：企微真机（dev 0070）补跑 `/new`、P-09/BL-DEL-42、P-02/BL-DEL-05/11、P-08/BL-DEL-40、P-01/BL-DEL-01/10、P-05/BL-DEL-30、P-06、P-07/BL-DEL-32、P-10/BL-DEL-22、P-03/BL-DEL-43（一次性草稿确认/拒绝/到点 PUSH）、自由文本取消（BL-DEL-06）、P-11/BL-DEL-23（Connector 单进程重启）、P-12/BL-DEL-41（40 子任务取消通知）及 P-09 `/stop` 取消分支；BUG-1 `ask_user` 挂起与 BUG-2 父 Run 终态并发在真实企微链路复验通过；P-13/BL-DEL-24 在 WebChat 浏览器复验通过（BUG-3）。详见 `runtime-pg-io-reduction.wecom-uat-report.md`。
+- 2026-12-18：BUG-4/6 复验通过——草稿确认/拒绝由宿主持久绑定动作直接执行（0 模型调用、草稿 `CONFIRMED`/`REJECTED`、真实回执一次）、P-09 正式提问无中间旁白、独立草稿预览仅一张卡片且 `final_text` 为空不再生成方案摘要；BL-DEL-13 NONE 到点仅任务中心（0 外发/0 outbox/0 未读）；BUG-5（Connector 重启后旧进度气泡残留）确认为已知限制非阻塞。
+- 2026-12-18：企微真机（dev 0070）补跑重放/重启（BL-DEL-02）、发送前失败恢复（BL-DEL-03）、UNKNOWN 注入（BL-DEL-04）、Console 任务详情/导出样本（BL-DEL-44）、概览失败数（BL-DEL-45）；BL-DEL-02/03/04/45 通过，BL-DEL-44 主路径通过（Console Task 详情 API `counts` 对取消 BATCH 仍全 0 的观察保留）；**BL-DEL-51 验收自动测试复跑两次失败**（重启后重发整批的 `RESEND-OK` 终态 15s 内未到，待定位，不算通过）。详见 `runtime-pg-io-reduction.wecom-uat-report.md` 第 10 节。
+- 2026-12-18：修复并复验三个问题——① 验收栈 `start_gateway_stack` 复用模型控制初始化，BL-DEL-51 整文件 4 passed（16.61s）、目标用例复跑 1 passed（14.82s），保留 15s 验收限制；② Connector 区分提问关闭流与终态关闭（`finished_kind`），P-09 提问过期后终态主动发送一次且幂等（`DEGRADED`/attempt=1，真实企微收到终止气泡，回归 `test_expired_run_after_question_delivers_terminal_once` passed）；③ Worker Task 详情复用已加载子任务统计取消 BATCH 计数（`25b0447b` 40/19/0/21，回归 `test_cancelled_batch_detail_counts_actual_children` passed）。详见 `runtime-pg-io-reduction.wecom-uat-report.md` §11。
+- 2026-12-18：补跑真实企微桌面手工多附件（BL-DEL-20）：macOS 企业微信客户端选择 `beta.csv`+`alpha.txt` 与固定 Prompt 一起发出，单一 Run `34672302`、单一 `im_inbound_audit RECEIVED`（2/2，36B）、附件顺序与发送顺序一致、仅一条助手回复（CSV/纯文本类型）；3 文件首轮 14:03:00 的完整三附件批次为用户手动补发（非产品重复），2 文件单发稳定通过；证据 `runtime-pg-io-reduction.wecom-uat-report.md` §12、`evidence/wecom-uat/db-evidence-bldel20-desktop-0070.txt`、`bldel20-multi-attachments-0070.png`。
+- 2026-12-18：按剩余顺序补跑 `BL-DEL-05/06/12/43` 与 `BL-DEL-30`：BL-DEL-06 投递重试耗尽（Task `f863d1b6` 业务 `COMPLETED`，投递 3 次后 `FAILED/DELIVERY_ATTEMPTS_EXHAUSTED`，Console 详情/导出可见失败，企微无消息）通过；BL-DEL-12 确认路由固化、后来新增绑定不收到副本（唯一 outbox/投递目标原始 `WECOM:da4b...`，`delivery_non_original=0`）通过；BL-DEL-05 真机 P-02 主路径 + 回程代理把华北附件 ordinal 3/4 改写为 `UNKNOWN`：`TASK_RESULT` 仅 1 行 `UNKNOWN`/attempt=1、parts 保留华东 `DELIVERED`/华北 `UNKNOWN`，企微仅收 1 次汇总+4 成功文件、65 秒无整条重发（通过）；BL-DEL-30 超限注入（52.5MB 真实产物，正常产物上限 16MiB 无用户流触发）：可直传通道降级发取件链接且链接 HTTP 200/字节/checksum 一致、并发重复投递 `duplicate=true` 仅一条链接（通过）；`file_only=true` 明确 `FAILED/ATTACHMENT_TOO_LARGE` 无链接、原文件保留（通过）；BL-DEL-43 固定每日 P-03 提示词仍因模型 `draft_schedule` 传未声明 `payload.input.company_id` 失败 `RUN_NO_PROGRESS`（未通过），模板/提示仍需修复。证据 `runtime-pg-io-reduction.wecom-uat-report.md` §13–§14 与 `evidence/wecom-uat/`。
+
+- 2026-12-18：补跑 `BL-DEL-31/32`：WebChat 真实浏览器同一会话两次 P-01（客户 1001/1002，日期 2026-11-18）产出同名 `安全事件及威胁实体封堵列表-20261118.xlsx` 两版本（6,698 B/6,817 B，checksum 不同）→ 两张卡片分别下载 200 且字节 SHA-256 对应各自版本；刷新后两卡仍在；旧 artifact 软删后旧卡显示「附件已失效」无下载按钮、新卡仍下载新版校验一致（旧版不返回新版，测后恢复旧行）。企微真机 P-07 多绑定：3 条 WECOM 绑定（两真 bot 同外部用户去重 + 1 临时假绑定）回复 2 个目标 `你的企业微信 1/2`，无内部哈希/外部用户 ID，假绑定已清理；`OUTBOUND_CHANNELS` 仅 WECOM，未知通道标签兜底由 `test_summary`/`test_task_center_deliveries`/`test_schedule_delivery_target` **16 passed** 覆盖。证据 `runtime-pg-io-reduction.wecom-uat-report.md` §15–§16、`evidence/wecom-uat/bldel31-*`、`bldel32-*`、`db-evidence-bldel31-0070.txt`、`db-evidence-bldel32-0070.txt`。
+
+- 2026-12-18：BL-DEL-50 真实双用户/撤权（Console/Gateway/WebChat API）：临时同租户用户 B 访问 A 的 CSV 产物/会话均 404 `COMMON_NOT_FOUND` 且响应不含文件名/大小；撤销 A 的 Agent 授权后 A 下载 403 `FORBIDDEN`，恢复授权后 200 且 6,698 B SHA-256 一致；B 测试数据/授权/token/用户行已清理。跨租户人工账号未建（自动化测试覆盖），BL-DEL-52/53 升级双副本与人工迟到确认仍未人工复跑。证据 `runtime-pg-io-reduction.wecom-uat-report.md` §17、`evidence/wecom-uat/db-evidence-bldel50-0070.txt`。
+
+- 2026-12-18（后续本地）：旧版混合存量/cutover 自动化 4 passed（`bldel52-cutover-legacy-tests-0070.txt`），dev 0070 cutover 只读盘点 `legacy_pending=0/ambiguous=[]/superseded_candidates=1`（`dev-cutover-inventory-readonly-0070.json`），生产升级/回滚未执行；真实企微桌面会话在 22:35 CST 退出到二维码登录，BL-DEL-53 等依赖真实企微的剩余手工项未执行（自动化 recovery/stream/failover 覆盖）；BTR S-06 真实 PG trigger 瞬时失败重试通过，E-04/E-05 连续 DB 失败与 lease 失权真实注入有部分结果，详见 `runtime-pg-io-reduction.wecom-uat-report.md` §18。
+
+- 2026-12-18 晚间（企微重新登录后）：补完 BL-DEL-53 真实企微 P-01 四步——发送前停进程后 attempt 1–5 `ConnectError` 未发、恢复后 attempt 6 两行 `DELIVERED` 且企微只收一次；Gateway/WeCom 已收到但确认未保存（响应被代理扣住/停 Runtime）两行保持 `UNKNOWN`/attempt=1/无 `delivered_at`、无重发；迟到 `DELIVERED` 确认被拒 `DELIVERY_LEASE_LOST`、未改写 `UNKNOWN`；同时启动 Runtime 8001+8005 两个发送副本，最终 ARTIFACT/TERMINAL 各仅 1 行 `DELIVERED`/attempt=1/单次 attempt 记录，企微收到一次。证据 `runtime-pg-io-reduction.wecom-uat-report.md` §19、`evidence/wecom-uat/db-evidence-bldel53*`、`bldel53-*.png`。
+
+- 2026-12-19：BL-DEL-43 修复后真实模型补验——`draft_schedule` 参数提示/纠错与校验前移（未加兼容转换或业务特判），目标回归 **184 passed in 61.63s**、Ruff 通过；原错误 `payload.input` 被拒返回 `use_field=payload.argv`/声明参数且零投递目标/设置请求，改为 argv 后通过；真实企微固定 P-03 Run `55d9b4bb` 首个草稿调用使用 `argv`/无 input、预览一次、文本确认只建 1 个任务 `2597c584`；WebChat 拒绝无任务/无投递，再次确认 Schedule `78cdafab` 后真实调度器首次触发 Execution `96a87510` 完成，日报+xlsx 各交付一次（为不等待自然 09:00 墙钟，测试提前 `next_fire_at` 实跑，随后取消；自然 09:00 到点未等待）；受控真实栈 A/B：错误请求服务调用 2→0、设置/目标 SQL 2→0、p95 ≈9.7/10.0→0.02/0.03 ms，合法请求服务调用/SQL 不增加、p95 与吞吐无回退（见 `runtime-pg-io-reduction.wecom-uat-report.md` §20、`evidence/wecom-uat/db-evidence-bldel43-fixed-0070.txt`、`evidence/acceptance-0070/bldel43-fix-*.txt`）。

@@ -8,8 +8,10 @@ materials itself (Worker admission owns that) and never silently downgrades a pl
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,6 +31,7 @@ from muad_contracts import (
     SkillPlanPayload,
     SkillSource,
 )
+from muad_skill_sdk.skill_package import SkillPackage
 
 pytestmark = pytest.mark.unit
 
@@ -331,6 +334,17 @@ class TestSkillContract:
         assert error["reason"] == "CHANNEL_MISMATCH"
         assert error["repair"] == "USE_DECLARED_CHANNEL"
 
+    def test_stdin_contract_rejects_argv_and_returns_only_input_keys(self) -> None:
+        skill = _skill(frontmatter=_contract(invocation="stdin", required=("company_id",)))
+        with pytest.raises(ScheduleAuthoringError) as caught:
+            compile_schedule_plan(
+                _args({"skill_key": "daily-report", "argv": ["--company-id", "1"]}),
+                context=_context(skills=(skill,)),
+            )
+        error = _fields(caught.value)[0]
+        assert error["use_field"] == "payload.input"
+        assert error["allowed_values"] == ["company_id"]
+
     def test_argv_contract_rejects_missing_required(self) -> None:
         skill = _skill(frontmatter=_contract())
 
@@ -519,6 +533,33 @@ class TestDelivery:
         assert error["field"] == "delivery.route"
         assert error["reason"] == "DELIVERY_ROUTE_UNAVAILABLE"
         assert caught.value.code == "SCHEDULE_DELIVERY_UNSUPPORTED"
+
+    def test_daily_report_repairs_wrong_channel_using_frozen_contract(self) -> None:
+        key = "daily-duty-report-mssp-local"
+        package = SkillPackage.load(Path(__file__).resolve().parents[2] / "skills" / key)
+        contract = package.manifest.invocation_contract
+        assert contract is not None
+        skill = _skill(key=key, frontmatter={"invocation_contract": contract.model_dump(by_alias=True)})
+        context = _context(skills=(skill,), entry_channel="WECOM", delivery_route=self.PUSH_ROUTE)
+        args = _args(
+            {"skill_key": key, "input": {"company_id": "1001"}},
+            instruction="每天 9:00 生成客户 1001 前一天的值守日报，并推送到企微。",
+            delivery={"intent": "PUSH"},
+        )
+        with pytest.raises(ScheduleAuthoringError) as caught:
+            compile_schedule_plan(args, context=context)
+        error = _fields(caught.value)[0]
+        assert error["reason"] == "CHANNEL_MISMATCH"
+        assert error["use_field"] == "payload.argv"
+        assert "--company-id" in error["allowed_values"]
+        assert "company_id" not in error["allowed_values"]
+
+        args["payload"] = json.loads(package.instructions.split("```json\n", 1)[1].split("```", 1)[0])
+        result = compile_schedule_plan(args, context=context)
+        assert result.plan.delivery.route == self.PUSH_ROUTE
+        assert result.plan.payload.argv == ["--company-id", "1001", "--date", "{{previous_day}}"]
+        assert result.plan.payload.window.offset == -1
+        assert not result.plan.payload.input
 
     def test_push_uses_the_authenticated_route(self) -> None:
         result = compile_schedule_plan(

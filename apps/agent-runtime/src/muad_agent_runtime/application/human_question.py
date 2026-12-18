@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -37,6 +37,7 @@ class HumanQuestion:
         submission_id: UUID,
         memory: MemoryConfirmationService | None,
         *,
+        flush_pending: Callable[[], Awaitable[None]] | None = None,
         suspension_slot: SuspensionSlot | None = None,
         locale: str = "zh-CN",
     ) -> None:
@@ -44,6 +45,7 @@ class HumanQuestion:
         self._identity = identity
         self._submission = submission_id
         self._memory = memory
+        self._flush_pending = flush_pending
         self._slot = suspension_slot
         self._locale = locale
         self._question: SuspensionRequest | None = None
@@ -125,6 +127,9 @@ class HumanQuestion:
         return ToolResult('{"waiting_for_user":true}')
 
     async def suspend(self, progress: RunnerCheckpoint) -> None:
+        # 挂起会直接写 checkpoint，必须在取得 Run 锁前提交本轮 TOOL_CALL。
+        if self._flush_pending is not None:
+            await self._flush_pending()
         if self._memory is not None and self._memory.suspend_request is not None:
             await self._memory.suspend(progress)
             return

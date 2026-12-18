@@ -1,7 +1,7 @@
 ---
 {
   "description": "表设计、迁移与索引",
-  "next_rule": 8
+  "next_rule": 9
 }
 ---
 
@@ -28,6 +28,8 @@
 - [RULE-005] 系统设置回滚将目标版本的系统设置与当前版本的出站配置合成，按现有并发保护追加新版本并写入审计。成功回滚保留当前出站总开关及规则。
 
 - [RULE-007] 摘要 coverage 只覆盖被摘要 older 的实际 seq 边界；摘要事件保存 protected_event_ids，重建时按 id 回载 pinned；连续摘要合并旧事实且水位单调；不得用会话最大 seq。
+
+- [RULE-008] 模型调用压缩证据使用 runtime.model_call_evidence（StandardColumnsMixin，主键直接用 call_attempt_id；只建 open(tenant_id,id) WHERE state IN ('ACTIVE','UNKNOWN') 与 settled_retention(tenant_id,retention_until,id) WHERE state='SETTLED' 两个 partial index；不建 lease_until 轮询索引、重复 attempt/reservation 唯一索引或覆盖全部状态的无过滤 partial index）；不新建 Run/Task 窄租约表，续租靠不含 lease_until 的 running partial 索引与 fillfactor；Draft 测试占用使用 control.skill_draft 专用字段与同行短事务；旧 model_capacity/model_dispatch_state/model_call_lease 随直接升级删除；所有索引遵循 partial/表达式策略并以 EXPLAIN 验证。
 
 ## Conventions
 
@@ -93,3 +95,5 @@
 - {"source":"2026-11-21/agent-execution-contracts/agent-execution-contracts.md#TASK-006#DELTA-001","op":"add","rule":"RULE-007","payload_sha256":"df0f499fa1feb458e02bd749fadec76c26d6b289a045d1bd61506d8eb8327d2e","at":"2026-11-28T01:04:28.948Z"}
 
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-003","op":"remove","rule":"RULE-006","payload_sha256":"c3e55dad751c2fb2e3af971f15a54cbfa404d82c8a5c614d7589249a81388e20","at":"2026-12-09T16:00:36.491Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-003#DELTA-001","op":"add","rule":"RULE-008","payload_sha256":"376d8b94338f29d96412319b61320d9cda8d9289ff5d381d4a717076c2e6345b","at":"2026-12-18T17:59:03.848Z"}

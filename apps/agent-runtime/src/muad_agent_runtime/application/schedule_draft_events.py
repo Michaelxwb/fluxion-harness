@@ -26,6 +26,7 @@ from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput
 from muad_contracts.scheduling import ScheduleDestination, SchedulePreview
 from muad_logging import get_logger
 from muad_message_delivery import run_message_key
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactoryProvider
 from ..metrics import CHANNEL_DELIVERY_FAILURE_METRIC, record_reason
@@ -46,6 +47,14 @@ SCHEDULE_DRAFT_PREVIEW_STREAM_TYPE = "message.completed"
 
 #: `source_event_id` 的命名空间（固定值：换命名空间等于换一套幂等身份）。
 DRAFT_PREVIEW_NAMESPACE = uuid.UUID("0c8f5d2e-76b4-4a19-9e63-1f9a7c2d5b08")
+
+@dataclass(slots=True)
+class DraftReply:
+    """仅本执行段的独立草稿回合可以用预览结束原回复流。"""
+
+    standalone: bool = False
+    published: bool = False
+
 
 @dataclass(frozen=True, slots=True)
 class ScheduleDraftPreview:
@@ -173,6 +182,7 @@ async def publish_schedule_draft_preview(
     card: ScheduleDraftPreview,
     locale: str,
     route: DeliveryRouteInput | None = None,
+    message_id: str | None = None,
     agent_id: uuid.UUID | None = None,
     platform_user_id: uuid.UUID | None = None,
 ) -> int:
@@ -204,38 +214,52 @@ async def publish_schedule_draft_preview(
             source_event_id=source_event_id,
         )
         if route is not None and route.channel in OUTBOUND_CHANNELS:
-            delivery_text = text
-            if len(delivery_text) > MAX_DELIVERY_TEXT_CHARS:
-                logger.warning(
-                    "schedule_draft_preview_delivery_truncated draft_id=%s", card.draft_id
-                )
-                delivery_text = delivery_text[:MAX_DELIVERY_TEXT_CHARS]
-            try:
-                async with session.begin_nested():
-                    await enqueue_message_delivery(
-                        session,
-                        tenant_id=tenant_id,
-                        owner_type="RUN",
-                        owner_id=run_id,
-                        message_key=run_message_key(run_id, source_event_id),
-                        kind=MESSAGE_KIND_ASSISTANT,
-                                        route=route,
-                        payload=MessageDeliveryPayload(text=delivery_text),
-                        agent_id=agent_id,
-                        platform_user_id=platform_user_id,
-                    )
-            except Exception as exc:  # noqa: BLE001 - 入队失败不能丢已写好的预览
-                published = False
-                record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "draft_preview_enqueue_failed")
-                logger.warning(
-                    "schedule_draft_preview_delivery_failed draft_id=%s error=%s",
-                    card.draft_id,
-                    type(exc).__name__,
-                )
+            published = await _enqueue_preview(
+                session, tenant_id=tenant_id, run_id=run_id, source_event_id=source_event_id,
+                draft_id=card.draft_id, text=text, route=route, message_id=message_id,
+                agent_id=agent_id, platform_user_id=platform_user_id,
+            )
     await _wake(tenant_id=tenant_id, conversation_id=conversation_id)
     if not published:
         raise RuntimeError("Draft delivery enqueue failed")
     return seq
+
+
+async def _enqueue_preview(
+    session: AsyncSession, *, tenant_id: str, run_id: uuid.UUID, source_event_id: uuid.UUID,
+    draft_id: uuid.UUID, text: str, route: DeliveryRouteInput, message_id: str | None,
+    agent_id: uuid.UUID | None, platform_user_id: uuid.UUID | None,
+) -> bool:
+    delivery_text = text
+    if len(delivery_text) > MAX_DELIVERY_TEXT_CHARS:
+        logger.warning(
+            "schedule_draft_preview_delivery_truncated draft_id=%s", draft_id
+        )
+        delivery_text = delivery_text[:MAX_DELIVERY_TEXT_CHARS]
+    try:
+        async with session.begin_nested():
+            await enqueue_message_delivery(
+                session,
+                tenant_id=tenant_id,
+                owner_type="RUN",
+                owner_id=run_id,
+                message_key=run_message_key(run_id, source_event_id),
+                kind=MESSAGE_KIND_ASSISTANT,
+                route=route,
+                message_id=message_id,
+                payload=MessageDeliveryPayload(text=delivery_text),
+                agent_id=agent_id,
+                platform_user_id=platform_user_id,
+            )
+    except Exception as exc:  # noqa: BLE001 - 入队失败不能丢已写好的预览
+        record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "draft_preview_enqueue_failed")
+        logger.warning(
+            "schedule_draft_preview_delivery_failed draft_id=%s error=%s",
+            draft_id,
+            type(exc).__name__,
+        )
+        return False
+    return True
 
 
 async def _wake(*, tenant_id: str, conversation_id: uuid.UUID) -> None:

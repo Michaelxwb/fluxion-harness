@@ -485,7 +485,8 @@ class ReplyStore:
             )
 
     async def mark_finished(
-        self, *, tenant_id: str, bot_id: str, message_id: str, ttl_sec: int | None = None,
+        self, *, tenant_id: str, bot_id: str, message_id: str,
+        question: bool = False, ttl_sec: int | None = None,
     ) -> None:
         """终态已收尾该消息的流：迟到的 delta/status 必须被拒绝，不能重新打开气泡。"""
         key = self.message_key(tenant_id, bot_id, message_id)
@@ -495,7 +496,7 @@ class ReplyStore:
             pipe.hset(
                 key,
                 mapping={
-                    "finished": "1",
+                    "finished": "question" if question else "terminal",
                     "expires_at": _now() + effective,
                     "ttl_sec": effective,
                 },
@@ -510,12 +511,12 @@ class ReplyStore:
         )
         return _text(raw) if raw is not None else ""
 
-    async def is_finished(self, *, tenant_id: str, bot_id: str, message_id: str) -> bool:
+    async def finished_kind(self, *, tenant_id: str, bot_id: str, message_id: str) -> str | None:
         value = await cast(
             Awaitable[Any],
             self._redis.hget(self.message_key(tenant_id, bot_id, message_id), "finished"),
         )
-        return value is not None
+        return _text(value) if value is not None else None
 
     @staticmethod
     def delivery_key(

@@ -125,6 +125,23 @@ async def test_b124_admin_query_filters_match_internal_contract(
     assert [item["task_id"] for item in filtered.json()["data"]["items"]] == [str(scheduled.id)]
 
 
+async def test_cancelled_batch_detail_counts_actual_children(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    parent = await persist_task(tenant, task_type="BATCH", status="CANCELLED", result_json=None)
+    for index, status in enumerate(("COMPLETED", "FAILED", "CANCELLED", "CANCELLED")):
+        await persist_task(
+            tenant, parent_id=parent.id, root_id=parent.id, item_key=str(index), status=status
+        )
+    response = await client.get(
+        f"/internal/admin/tasks/{parent.id}", headers=_admin_headers(tenant.tenant_id)
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["counts"] == {"total": 4, "succeeded": 1, "failed": 1, "cancelled": 2}
+    assert data["partial_failure"] is False
+
+
 async def test_admin_list_reports_child_progress_without_n_plus_one(
     client: AsyncClient, tenant: TenantContext
 ) -> None:

@@ -272,20 +272,22 @@ def prepare_model_control(tenant_id: str, *, redis_url: str | None = None) -> No
     url = redis_url or os.environ.get("REDIS_URL")
     if not url:
         raise RuntimeError("REDIS_URL is required to prepare model control")
-    client = redis.Redis.from_url(url, decode_responses=True)
+    mode = os.environ.get("REDIS_MODE", "standalone").strip().lower()
+    if mode not in {"cluster", "standalone"}:
+        raise ValueError(f"invalid REDIS_MODE={mode!r}")
+    client_type = redis.RedisCluster if mode == "cluster" else redis.Redis
+    client = client_type.from_url(url, decode_responses=True)
     try:
-        info = client.info("server")
-        run_id = str(info.get("run_id") or "")
-        if not run_id:
-            raise RuntimeError("redis INFO server run_id unavailable")
-        client.hset(
+        # INFO 和 HSET 必须在 meta 所在的同一主节点执行，种子节点可能是副本。
+        client.eval(
+            """
+            local run_id = string.match(redis.call('INFO', 'server'), 'run_id:([0-9a-f]+)')
+            if not run_id then return redis.error_reply('missing Redis server run_id') end
+            return redis.call('HSET', KEYS[1], 'server_run_id', run_id,
+                              'schema', 'v1', 'gen', '1', 'control_state', 'READY')
+            """,
+            1,
             meta_key(tenant_id),
-            mapping={
-                "server_run_id": run_id,
-                "schema": "v1",
-                "gen": "1",
-                "control_state": "READY",
-            },
         )
     finally:
         client.close()

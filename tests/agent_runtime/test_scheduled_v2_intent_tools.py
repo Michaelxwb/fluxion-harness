@@ -30,8 +30,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import sqlalchemy as sa
+from muad_agent_core.agent import AgentRunner
+from muad_agent_core.model import ModelRequest, ModelResponse, ModelToolCall
 from muad_agent_core.tools import ToolCall, ToolError, ToolRegistry
 from muad_agent_runtime.application.draft_authorization import DraftActionAuthorization
+from muad_agent_runtime.application.executor import AgentRunnerExecutor, ExecutorEvent, ExecutorRequest
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
 from muad_agent_runtime.application.task_tools import (
     CONFIRM_SCHEDULE_DRAFT_TOOL,
@@ -1000,6 +1003,75 @@ async def test_preview_without_admission_binding_cannot_be_confirmed(
         )
     assert response.status_code == 409
     assert response.json()["code"] == "SCHEDULE_CONFIRMATION_REQUIRED"
+
+
+class _DraftProvider:
+    def __init__(self, *, preview: bool) -> None:
+        self.preview = preview
+        self.calls = 0
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        self.calls += 1
+        if not self.preview or self.calls != 1:
+            raise AssertionError("unexpected model decision after a bound action or published preview")
+        return ModelResponse(
+            content="", finish_reason="tool_calls",
+            tool_calls=(ModelToolCall(id="draft-1", name=DRAFT_SCHEDULE_TOOL, arguments=_draft_args()),),
+        )
+
+
+async def _execute_draft(context: TaskSubmissionContext, provider: _DraftProvider) -> list[ExecutorEvent]:
+    async def not_cancelled() -> bool:
+        return False
+
+    request = ExecutorRequest(
+        agent=context.agent, model=context.model, input_text=context.input_text,
+        input_message_id=context.input_message_id, draft_action=context.draft_action,
+        is_cancel_requested=not_cancelled,
+    )
+    client = _client()
+    try:
+        registry = ToolRegistry()
+        BackgroundTaskToolSet(
+            client=client, context=context, skills=context.skills,
+            session_factory=runtime_session_factory, draft_reply=request.draft_reply,
+        ).register(registry)
+        runner = AgentRunner(provider=provider, registry=registry)
+        executor = AgentRunnerExecutor(runner=runner, request=request)
+        return [event async for event in executor.run()]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(("word", "expected"), [("确认", "CONFIRMED"), ("拒绝", "REJECTED")])
+async def test_bound_action_executes_once_without_model(
+    tenant: TenantContext, conversation: uuid.UUID, word: str, expected: str
+) -> None:
+    draft = await _create_draft(tenant, conversation)
+    context = _action_context(
+        tenant, conversation, text=word, message_id=f"msg-{uuid.uuid4()}", draft=draft
+    )
+    provider = _DraftProvider(preview=False)
+    events = await _execute_draft(context, provider)
+    assert provider.calls == 0
+    assert [event.type for event in events].count("tool.completed") == 1
+    assert events[-1].type == "runner.outcome"
+    assert events[-1].data["status"] == "COMPLETED"
+    assert events[-1].data["receipt_text"]
+    assert await _draft_status(tenant.tenant_id, draft["draft_id"]) == expected
+    assert await _count("task_schedule", tenant.tenant_id) == int(expected == "CONFIRMED")
+
+
+async def test_published_preview_ends_turn_without_model_summary(
+    tenant: TenantContext, conversation: uuid.UUID
+) -> None:
+    provider = _DraftProvider(preview=True)
+    context = _context(tenant, conversation, input_text="每天 9 点提醒我开周会", input_message_id="msg-1")
+    events = await _execute_draft(context, provider)
+    assert provider.calls == 1
+    assert events[-1].data["preview_published"] is True
+    assert events[-1].data["final_text"] == ""
+    assert len([row for row in await _events(tenant.tenant_id) if row.payload_json.get("draft_id")]) == 1
 
 
 async def test_confirm_applies_the_bound_preview(

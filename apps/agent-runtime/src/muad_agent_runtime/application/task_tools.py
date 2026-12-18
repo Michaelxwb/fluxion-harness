@@ -69,9 +69,15 @@ from .schedule_authoring import (
     ScheduleAuthoringContext,
     ScheduleAuthoringError,
     ScheduleAuthoringResult,
-    compile_schedule_plan,
+    compile_schedule_payload,
+    finish_schedule_plan,
 )
-from .schedule_draft_events import ScheduleDraftPreview, destination_text, publish_schedule_draft_preview
+from .schedule_draft_events import (
+    DraftReply,
+    ScheduleDraftPreview,
+    destination_text,
+    publish_schedule_draft_preview,
+)
 from .schedule_promotion import (
     PromotionError,
     PromotionFacts,
@@ -174,21 +180,28 @@ _PAYLOAD_KIND = {
 }
 _PAYLOAD: Mapping[str, Any] = {
     "type": "object",
+    "description": (
+        "SKILL_PLAN: follow load_skill manifest.invocation_contract over examples. "
+        "argv: omit input. stdin: omit argv."
+    ),
     "properties": {
         "kind": _PAYLOAD_KIND,
         # REMINDER
         "text": {**_STRING, "description": "REMINDER only: the fixed text to deliver."},
         # SKILL_PLAN：input 只走 stdin，argv 追加到脚本。
-        "skill_key": {**_STRING, "description": "SKILL_PLAN only: effective skill key of this run."},
+        "skill_key": {**_STRING, "description": "Effective Skill key for this run."},
         "skill_id": {**_STRING, "description": "SKILL_PLAN only: skill UUID when already known."},
         "input": {
             "type": "object",
-            "description": "SKILL_PLAN only: JSON written to stdin; no control fields.",
+            "description": "stdin only: use declared JSON keys.",
         },
         "argv": {
             "type": "array",
             "items": _STRING,
-            "description": "SKILL_PLAN only: extra CLI arguments (supported in the schedule timezone).",
+            "description": (
+                "argv only: separate declared --options and values. "
+                "For a rolling previous date use {{previous_day}}."
+            ),
         },
         "window": {
             "type": "object",
@@ -524,17 +537,15 @@ def _multi_target_guard(parameters: Mapping[str, Any]) -> dict[str, Any]:
 
 def _authoring_context(
     context: TaskSubmissionContext,
-    targets: Sequence[DeliveryTargetOption] = (),
-    default_timezone: str | None = None,
+    inherit_delivery: bool,
 ) -> ScheduleAuthoringContext:
     return ScheduleAuthoringContext(
         skills={skill.key: skill for skill in context.skills},
         mcp_servers=context.mcp_servers,
         entry_channel=context.entry_channel,
         delivery_route=context.delivery_route,
-        delivery_targets=targets,
         conversation_id=context.conversation_id,
-        default_timezone=default_timezone,
+        inherit_delivery=inherit_delivery,
     )
 
 
@@ -548,6 +559,7 @@ class BackgroundTaskToolSet:
         context: TaskSubmissionContext,
         skills: Sequence[ResolvedSkill],
         session_factory: SessionFactoryProvider | None = None,
+        draft_reply: DraftReply | None = None,
         settings_client: PlatformSettingsClient | None = None,
         fallback_timezone: str | None = None,
         resolve_client: ResolveClient | None = None,
@@ -556,6 +568,7 @@ class BackgroundTaskToolSet:
         self._context = context
         self._skills = {skill.key: skill for skill in skills}
         self._session_factory = session_factory
+        self._draft_reply = draft_reply
         self._settings_client = settings_client
         self._fallback_timezone = fallback_timezone
         self._resolve_client = resolve_client
@@ -1115,14 +1128,17 @@ class BackgroundTaskToolSet:
             "delivery" not in arguments
             or (delivery == {"intent": "PUSH"} and target.get("delivery_intent") == "PUSH")
         )
-        disabled = isinstance(delivery, Mapping) and delivery.get("intent") == "NONE"
-        targets = () if inherit or disabled else await self._delivery_targets()
-        default_timezone = await self._default_timezone(arguments)
+        context = _authoring_context(self._context, inherit)
         try:
-            return compile_schedule_plan(
+            body = compile_schedule_payload(arguments, context=context)
+            targets = await self._delivery_targets() if context.needs_delivery_targets(delivery) else ()
+            return finish_schedule_plan(
                 arguments,
+                body,
                 context=replace(
-                    _authoring_context(self._context, targets, default_timezone), inherit_delivery=inherit
+                    context,
+                    delivery_targets=targets,
+                    default_timezone=await self._default_timezone(arguments),
                 ),
             )
         except ScheduleAuthoringError as exc:
@@ -1276,17 +1292,23 @@ class BackgroundTaskToolSet:
             )
             return None
         try:
-            return await publish_schedule_draft_preview(
+            reply = self._draft_reply
+            standalone = reply is not None and reply.standalone
+            seq = await publish_schedule_draft_preview(
                 self._session_factory,
                 tenant_id=context.tenant_id,
                 conversation_id=context.conversation_id,
                 run_id=run_id,
                 card=card,
+                message_id=context.input_message_id if standalone else None,
                 locale=context.locale,
                 route=context.delivery_route,
                 agent_id=context.agent.id,
                 platform_user_id=context.actor_user_id,
             )
+            if reply is not None and standalone:
+                reply.published = True
+            return seq
         except Exception as exc:  # noqa: BLE001 - 预览写失败不能把已落库的 Draft 报成失败
             logger.warning(
                 "schedule_draft_preview_unpublished draft_id=%s error=%s",

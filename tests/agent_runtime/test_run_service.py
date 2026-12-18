@@ -34,6 +34,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     Conversation,
     MessageDelivery,
     RunRecord,
+    RunSubmission,
 )
 from muad_contracts import (
     AttachmentRef,
@@ -964,6 +965,42 @@ def test_no_progress_maps_to_run_no_progress() -> None:
     from muad_agent_runtime.application.run_service import RunnerNoProgress, _error_code_for
 
     assert _error_code_for(RunnerNoProgress("identical failures")) == "RUN_NO_PROGRESS"
+
+
+async def test_published_draft_only_appends_run_terminal(
+    tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> None:
+    run_id = await _insert_run(tenant, status="RUNNING")
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        submission = RunSubmission(
+            tenant_id=tenant.tenant_id, actor_user_id=tenant.platform_user_id, run_id=run.id,
+            conversation_id=run.conversation_id, endpoint="CREATE", idempotency_key=uuid.uuid4().hex,
+            request_fingerprint="draft",
+        )
+        session.add(submission)
+        await session.flush()
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id, conversation_id=run.conversation_id, run_id=run_id,
+            event_type="ASSISTANT_MESSAGE", stream_type="message.completed",
+            payload={"text": "待确认", "draft_id": str(uuid.uuid4())},
+        )
+        service = RunService(
+            session, fake_resolve, "instance-a", NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        await service._append_success_terminal(
+            session, row=run, target=RunStatus.COMPLETED, cancelled=False,
+            locale=None, final_text=None, submission_id=submission.id,
+        )
+        await session.flush()
+        types = await session.scalars(
+            select(CanonicalEvent.event_type)
+            .where(CanonicalEvent.run_id == run_id)
+            .order_by(CanonicalEvent.seq)
+        )
+        assert list(types) == ["ASSISTANT_MESSAGE", "RUN_COMPLETED"]
 
 
 async def test_repeated_preview_text_is_replaced_with_a_short_prompt(

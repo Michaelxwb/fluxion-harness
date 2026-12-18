@@ -70,17 +70,6 @@ class DraftActionResolution:
     preview_blocked: bool = False
 
 
-def draft_action_hint(action: DraftAction) -> str:
-    """绑定成功后给模型的系统提示：动作已由受理事实决定，模型不能凭对话印象跳过工具。"""
-    tool = "confirm_schedule_draft" if action == "CONFIRM" else "reject_schedule_draft"
-    return (
-        "用户当前这条消息正是定时任务预览的确认/拒绝词，服务端已把它绑定到本会话最近展示的"
-        f"那条预览。先调用一次 {tool}，再根据工具回执回复；不要凭对话印象回答“没有待确认的"
-        "预览”。如果回执说明预览已被拒绝、已过期或已确认，按回执的说明处理，不要自行创建或"
-        "修改定时任务。"
-    )
-
-
 def draft_action_intent(text: str) -> DraftAction | None:
     """当前用户消息是否恰是 Draft 的确认/拒绝词（允许句末标点）。"""
     normalized = text.strip().rstrip("。.!！")

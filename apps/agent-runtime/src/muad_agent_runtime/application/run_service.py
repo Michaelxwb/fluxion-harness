@@ -802,6 +802,7 @@ class SegmentResult:
     snapshot: TerminationSnapshot | None = None
     #: 确认/拒绝工具的用户可见回执：模型没有正文时兜底成一条可见回答。
     receipt_text: str = ""
+    preview_published: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -4329,6 +4330,7 @@ class RunService:
         terminal_seen = False
         snapshot: TerminationSnapshot | None = None
         receipt_text = ""
+        preview_published = False
         consume_started = time.monotonic()
         first_event = True
         first_delta_ms: int | None = None
@@ -4355,6 +4357,7 @@ class RunService:
                     text = str(event.data.get("final_text", text))
                     snapshot = TerminationSnapshot.from_payload(event.data.get("termination"))
                     receipt_text = str(event.data.get("receipt_text") or "")
+                    preview_published = event.data.get("preview_published") is True
                     terminal_seen = True
                     continue
                 is_first_delta = event.type == "message.delta" and first_delta_ms is None
@@ -4408,6 +4411,7 @@ class RunService:
             terminal_seen=terminal_seen,
             snapshot=snapshot,
             receipt_text=receipt_text,
+            preview_published=preview_published,
         )
 
     async def _timed_finalize(self, finalize: Awaitable[ExecutorEvent]) -> ExecutorEvent:
@@ -4465,6 +4469,11 @@ class RunService:
                     agent_key=agent_key,
                     snapshot=result.snapshot,
                 )
+            )
+        if result.preview_published and result.outcome == AgentRunStatus.COMPLETED:
+            # None 表示本轮的助手消息及出站意图均已由预览事务持久化。
+            return await self._timed_finalize(
+                self._finalize_run(run, submission_id, None, agent_key=agent_key)
             )
         if (
             result.outcome == AgentRunStatus.COMPLETED
@@ -4692,7 +4701,7 @@ class RunService:
         )
 
     async def _finalize_run(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str, *, agent_key: str
+        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
     ) -> ExecutorEvent:
         lifecycle = await self._begin_terminal_intent()
         commit: _TerminalCommit = await run_terminal_once_with_fast_retry(
@@ -4784,7 +4793,7 @@ class RunService:
 
     @db_stage_scope("finalize")
     async def _finalize_run_once(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str, *, agent_key: str
+        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
     ) -> _TerminalCommit:
         async with get_session_factory()() as session:
             claim = await self._lock_terminal_source(
@@ -4812,7 +4821,7 @@ class RunService:
         now: datetime,
         identity: ExecutionIdentity,
         submission_id: uuid.UUID,
-        final_text: str,
+        final_text: str | None,
     ) -> _TerminalCommit:
         applied = await self._apply_success_terminal_row(
             session, run=run, row=row, now=now, identity=identity
@@ -4838,7 +4847,8 @@ class RunService:
             now=now,
         )
         receipt = await self._write_success_notification(
-            session, row=row, target=target, terminal_event_id=terminal_event_id
+            session, row=row, target=target, terminal_event_id=terminal_event_id,
+            already_published=final_text is None and not row.cancel_requested,
         )
         if target == RunStatus.COMPLETED:
             await self._finalize_success_activity(session, row=row, now=now, seq=seq)
@@ -4886,15 +4896,23 @@ class RunService:
         target: RunStatus,
         cancelled: bool,
         locale: str | None,
-        final_text: str,
+        final_text: str | None,
         submission_id: uuid.UUID,
     ) -> tuple[int, dict[str, Any], uuid.UUID]:
         writer = EventWriter(session, allow_deleted_conversation=cancelled)
+        terminal_event_id = uuid.uuid4()
+        if final_text is None and not cancelled:
+            payload: dict[str, Any] = {"status": str(target), "final_text": ""}
+            seq = await writer.append(
+                tenant_id=row.tenant_id, conversation_id=row.conversation_id, run_id=row.id,
+                event_type="RUN_COMPLETED", payload=payload, submission_id=submission_id,
+                stream_type=RUN_COMPLETED_EVENT, event_id=terminal_event_id,
+            )
+            return seq, payload, terminal_event_id
         assistant_payload, payload = await self._success_payloads(
             session, row=row, target=target, cancelled=cancelled,
-            locale=locale, final_text=final_text,
+            locale=locale, final_text=final_text or "",
         )
-        terminal_event_id = uuid.uuid4()
         seqs = await writer.append_many(
             [
                 EventAppend(
@@ -4958,15 +4976,20 @@ class RunService:
         row: RunRecord,
         target: RunStatus,
         terminal_event_id: uuid.UUID,
+        already_published: bool,
     ) -> RunNotificationReceipt | None:
-        detached = target == RunStatus.COMPLETED and await _submitted_detached_task(session, row)
+        detached = (
+            not already_published
+            and target == RunStatus.COMPLETED
+            and await _submitted_detached_task(session, row)
+        )
         return await write_run_notification(
             session,
             run=row,
             kind=KIND_RUN_COMPLETED,
             delivery_key=run_terminal_key(row.id),
             event_id=terminal_event_id,
-            push_messages=not detached,
+            push_messages=not already_published and not detached,
         )
 
     async def _finalize_success_activity(

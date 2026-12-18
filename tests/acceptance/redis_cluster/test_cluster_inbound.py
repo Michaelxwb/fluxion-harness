@@ -10,6 +10,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 
+from muad_agent_runtime.infrastructure.model_control_store import ModelControlRedisStore
 from muad_common.redis_client import RedisClient
 from muad_contracts.im import InboundEvent, inbound_stream_key_for_shard
 from redis.asyncio import Redis as PlainRedis
@@ -91,6 +92,8 @@ async def test_s02_cluster_inbound(
     cluster_client: RedisClient, gateway_stack: GatewayStack
 ) -> None:
     stack = gateway_stack
+    control = ModelControlRedisStore(cluster_client)
+    assert not await control.control_needs_recovery(stack.tenant_id), "预热必须绑定 meta 槽位主节点"
     keys = [inbound_stream_key_for_shard(shard) for shard in range(SHARD_COUNT)]
     assert len({key_slot(key.encode()) for key in keys}) == 1
 

@@ -9,7 +9,7 @@
 
 ## Rules
 
-- [RULE-worker-001] PostgreSQL 是 Schedule、Fire、Task Execution 与 lease 的唯一权威，Redis 仅作独立 wake-up/cancel hint。任务执行类型与等待状态由共享 contracts 持有，Reminder、Skill、Agentic 与内部 Batch 使用同一执行权模型；等待释放执行 lease，恢复同一 Execution 不消耗业务重试。Scheduler 在锁外准入、锁内复检，原子写唯一 occurrence Fire、冻结 Execution 与调度进度，Fire 不持有第二套 claim/lease。Worker 使用数据库 claim 与 owner/epoch/有效 lease CAS，按 Schedule 策略原子控制根执行并发及顺序；全局遵守 operation→Schedule→Fire→任务树→事件/发件锁序。claim 与收尾均执行绝对 deadline，过期任务不得执行或提交成功；取消、回收、等待续接及终态共享原子状态/事件边界。
+- [RULE-worker-001] PostgreSQL 是 Schedule、Fire、Task Execution 与 lease 的唯一权威，Redis 仅作独立 wake-up/cancel hint。任务执行类型与等待状态由共享 contracts 持有，Reminder、Skill、Agentic 与内部 Batch 使用同一执行权模型；等待释放执行 lease，恢复同一 Execution 不消耗业务重试。Scheduler 在锁外准入、锁内复检，原子写唯一 occurrence Fire、冻结 Execution 与调度进度，Fire 不持有第二套 claim/lease。Worker 使用数据库 claim 与 owner/epoch/有效 lease CAS，按 Schedule 策略原子控制根执行并发及顺序；全局遵守 operation→Schedule→Fire→任务树→事件/发件锁序。claim 与收尾均执行绝对 deadline，过期任务不得执行或提交成功；取消、回收、等待续接及终态共享原子状态/事件边界。 模型调用实时控制例外：Run/Task 执行权、PG lease、准入与业务状态仍以 PostgreSQL 为唯一权威；模型选择/dispatch/容量窗口/实时租约可由同租户 Redis Lua 原子承载，所有 key 显式 KEYS 且同 slot，reserve 在 PG 配置行共享锁内复核并提交精简证据后才发上游，renew 零 PG IO，settle 先 PG 条件校验/提交终态证据再 Redis SETTLE（Redis 使用已提交 outcome/usage）；Redis 控制态丢失时 READ COMMITTED 恢复栅栏以两个 PG 读取集合重建，缺失 PG 证据的过期预占经恢复栅栏确认未提交后排除；Task 事件/checkpoint 按模型/工具/终态边界成组且不更新 last_checkpoint_id；HPA 指标保持每 Pod 发布。
 
 - [RULE-001] 异步工具调用以租户、owner 与真实工具调用身份唯一，输入指纹用于同身份冲突判断，不能参与唯一身份以放行变参重试。提交与结果必须可持久重放；等待前检查结果就绪，按每个调用保存独立 receipt 与消费水位，结果乱序或重复不得丢失或重复消费。持久收件箱与数据库补扫保证恢复正确性，独立唤醒 hint 仅降低延迟；终态收到迟到结果不得恢复执行，但可幂等物化为会话事实（`BACKGROUND_RESULT`）供下一轮读取；物化失败、会话已删除或跳过必须显式可观测。
 
@@ -116,3 +116,5 @@
 - {"source":"2026-12-12/schedule-draft-preview-ux/schedule-draft-preview-ux.md#TASK-004#DELTA-001","op":"add","rule":"RULE-016","payload_sha256":"e0704ce470b3e9aa541b70a85ad8da2b9fd52c98bf08cae544447f755af80e3b","at":"2026-12-13T07:44:26.027Z"}
 
 - {"source":"2026-12-13/unified-message-delivery-completion/unified-message-delivery-completion.md#TASK-008#DELTA-001","op":"update","rule":"RULE-003","payload_sha256":"5d0b0fe90ca2cf15427c452974960cc3886e28e99d673066915bab8f2aecbae2","at":"2026-12-16T03:43:09.525Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-008#DELTA-001","op":"update","rule":"RULE-worker-001","payload_sha256":"2811c3a6c2efe7687ca1419c380e30ef4a7ce7a08581942c765413f2bf4c60da","at":"2026-12-18T17:59:03.849Z"}

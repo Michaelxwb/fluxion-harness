@@ -53,6 +53,7 @@ from muad_message_delivery import (
     DeliveryJudgement,
     aggregate_parts,
     judge_response,
+    run_terminal_key,
     validate_parts,
 )
 from redis.asyncio import Redis
@@ -1287,7 +1288,7 @@ class CommandExecutor:
             return self._result(
                 command, CommandStatus.ACCEPTED, detail="stream handed off", epoch=lease.epoch,
             )
-        if command.message_id and await self._replies.is_finished(
+        if command.message_id and await self._replies.finished_kind(
             tenant_id=command.tenant_id,
             bot_id=command.bot_id,
             message_id=command.message_id,
@@ -1349,7 +1350,7 @@ class CommandExecutor:
         lease: BotLease,
         attempt: _SendFence | None = None,
     ) -> CommandResult:
-        if command.message_id and await self._replies.is_finished(
+        if command.message_id and await self._replies.finished_kind(
             tenant_id=command.tenant_id,
             bot_id=command.bot_id,
             message_id=command.message_id,
@@ -1409,7 +1410,7 @@ class CommandExecutor:
             return self._result(
                 command, CommandStatus.ACCEPTED, detail="stream handed off", epoch=lease.epoch,
             )
-        if command.message_id and await self._replies.is_finished(
+        if command.message_id and await self._replies.finished_kind(
             tenant_id=command.tenant_id,
             bot_id=command.bot_id,
             message_id=command.message_id,
@@ -1492,10 +1493,12 @@ class CommandExecutor:
         lease: BotLease,
         attempt: _SendFence | None = None,
     ) -> CommandResult:
-        if command.message_id and await self._replies.is_finished(
-            tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
-        ):
-            return await self._finished_terminal(command, route, lease, attempt)
+        if command.message_id:
+            closed_by = await self._replies.finished_kind(
+                tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
+            )
+            if closed_by is not None:
+                return await self._finished_terminal(command, route, lease, attempt, closed_by)
         handoff = await self._handoff_state(command)
         if handoff in {"pending", "unknown"} and reply_ref is not None:
             return self._result(command, CommandStatus.RETRY, epoch=lease.epoch)
@@ -1564,9 +1567,17 @@ class CommandExecutor:
         command: DeliveryCommand,
         route: DeliveryRouteInput,
         lease: BotLease,
-        attempt: _SendFence | None = None,
+        attempt: _SendFence | None,
+        closed_by: str,
     ) -> CommandResult:
-        if (command.payload.get("question") or command.payload.get("receipt")) and command.text:
+        # 提问仅结束了回复流。后续独立的 Run 终态仍需发送，重复命令由交付回执拦截。
+        after_question = (
+            closed_by == "question"
+            and command.run_id is not None
+            and command.delivery_key == run_terminal_key(command.run_id)
+        )
+        independent = after_question or command.payload.get("question") or command.payload.get("receipt")
+        if independent and command.text:
             try:
                 await self._adapter.send_active(
                     route, DeliveryMessage(text=command.text), before_send=self._guard(attempt)
@@ -1575,7 +1586,7 @@ class CommandExecutor:
                 return self._unknown_terminal(command, lease)
             return self._result(
                 command, CommandStatus.DEGRADED, code=RESULT_CODE_REPLY_EXPIRED,
-                detail="question active send (stream already finished)", epoch=lease.epoch,
+                detail="active send (stream already finished)", epoch=lease.epoch,
             )
         return self._result(
             command, CommandStatus.DELIVERED, detail="stream already finished", epoch=lease.epoch,
@@ -1584,9 +1595,8 @@ class CommandExecutor:
     @staticmethod
     def _terminal_text(command: DeliveryCommand, buffered: str) -> str:
         if command.payload.get("question"):
-            if buffered and command.text and command.text not in buffered:
-                return f"{buffered}\n\n{command.text}"
-            return command.text or buffered
+            # 问题本身已包含全部选项和操作说明，覆盖此前的模型旁白。
+            return command.text
         if command.delivery_key:
             return buffered if command.text and command.text in buffered else command.text or buffered
         return buffered + command.text
@@ -1638,6 +1648,7 @@ class CommandExecutor:
         if command.message_id:
             try:
                 await self._replies.mark_finished(
+                    question=bool(command.payload.get("question")),
                     tenant_id=command.tenant_id, bot_id=command.bot_id, message_id=command.message_id,
                 )
             except Exception as exc:  # noqa: BLE001 - acknowledgement has already arrived

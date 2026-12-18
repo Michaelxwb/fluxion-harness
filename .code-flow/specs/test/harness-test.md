@@ -9,7 +9,7 @@
 
 ## Rules
 
-- [RULE-test-001] 跨 API/DB/Runtime 的关键流程必须由自动化集成/契约测试覆盖，并明确“不得 mock 的真实边界”（真实 PostgreSQL、真实 Redis 行为、真实 HTTP）；浏览器流程由人工场景（`S-*`/`E-*`/`B-*`）在真实构建产物、真实浏览器和真实服务上验证并记录，E2E 不再是 CI 门禁。单元测试覆盖纯逻辑与状态机，契约测试覆盖枚举/错误码/迁移一致性。
+- [RULE-test-001] 跨 API/DB/Runtime 的关键流程必须由自动化集成/契约测试覆盖，并明确“不得 mock 的真实边界”（真实 PostgreSQL、真实 Redis 行为、真实 HTTP）；浏览器流程由人工场景（`S-*`/`E-*`/`B-*`）在真实构建产物、真实浏览器和真实服务上验证并记录，E2E 不再是 CI 门禁。单元测试覆盖纯逻辑与状态机，契约测试覆盖枚举/错误码/迁移一致性。 模型控制与存储优化的自动化集成必须跑真实 PostgreSQL 15.x 与 Redis 6.2.20，覆盖 READ COMMITTED 恢复栅栏、PG 证据终态前置校验、ACTIVE/UNKNOWN 对账、缺失 PG 证据预占恢复、管理结算授权顺序与强制性能门禁（单位成功请求 PG 总 IO 明显下降、主要场景吞吐/成功率/关键延迟无重复退化；原始数据/分项完整呈现，必要 evidence/锁分项局部上升计入总成本；近零/噪声项单独解释；Redis 故障与正常性能分开评价）；不得通过减少功能、审计、事件或并发量掩盖退化。
 
 - [RULE-001] 验收耗时优化必须由 `pytest --durations` 归因驱动，分别看 `setup` 与 `call`；禁止按主观猜测优化慢点。
 
@@ -89,3 +89,5 @@
 - {"source":"2026-11-18/spec-rule-promotion/spec-rule-promotion.md#TASK-001#DELTA-012","op":"add","rule":"RULE-002","payload_sha256":"f37c5a83c25dc7eae5fe5a8853a7971f013e0f005b9a50b8509f0e3e0259a6db","at":"2026-11-18T14:06:44.262Z"}
 
 - {"source":"2026-11-20/scheduled-skill-invocation/scheduled-skill-invocation.md#TASK-007#DELTA-007","op":"add","rule":"RULE-003","payload_sha256":"1e80c9f22dd2e2e9dd19d833fe99527b859b359325d869ef7a0c3e05fa69afb7","at":"2026-11-20T13:18:06.408Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-001#DELTA-001","op":"update","rule":"RULE-test-001","payload_sha256":"baf45b17a5c6f8073acdf382884503f09731e5110fb0d764d496988ea636ca2e","at":"2026-12-18T17:59:03.846Z"}

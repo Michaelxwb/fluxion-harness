@@ -432,7 +432,6 @@ class ChannelNotificationQueryService:
         inbox = await self._accepted_result(tenant_id, registration.task_id)
         await self._verify_operation(tenant_id, inbox, registration)
         run = await self._verify_run(tenant_id, inbox, registration)
-        await self._verify_entry_attribution(tenant_id, run, registration.user_id)
         return VerifiedTaskSource(run=run, receipt_event_id=inbox.receipt_event_id)
 
     async def _accepted_result(self, tenant_id: str, task_id: uuid.UUID) -> ToolResultInbox:
@@ -474,32 +473,43 @@ class ChannelNotificationQueryService:
         inbox: ToolResultInbox,
         registration: WebchatTaskResultRegistration,
     ) -> RunRecord:
-        run = await self._session.scalar(
-            sa.select(RunRecord).where(
-                RunRecord.id == inbox.run_id,
-                RunRecord.tenant_id == tenant_id,
-                RunRecord.is_deleted.is_(False),
-            )
-        )
-        if run is None or run.id != registration.run_id or run.user_id != registration.user_id:
+        if inbox.run_id != registration.run_id:
             raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
-        return run
-
-    async def _verify_entry_attribution(
-        self, tenant_id: str, run: RunRecord, user_id: uuid.UUID
-    ) -> None:
-        conversation = await self._session.scalar(
-            sa.select(Conversation).where(
-                Conversation.id == run.conversation_id,
-                Conversation.tenant_id == tenant_id,
-                Conversation.user_id == user_id,
-                Conversation.is_deleted.is_(False),
+        # 与 Run 收尾同序，先取得通知外键需要的锁，再分配 feed 序号。
+        conversation = (
+            await self._session.execute(
+                sa.select(Conversation.id, Conversation.channel_account_id)
+                .join(RunRecord, RunRecord.conversation_id == Conversation.id)
+                .where(
+                    RunRecord.id == inbox.run_id,
+                    RunRecord.tenant_id == tenant_id,
+                    RunRecord.user_id == registration.user_id,
+                    RunRecord.is_deleted.is_(False),
+                    Conversation.tenant_id == tenant_id,
+                    Conversation.user_id == registration.user_id,
+                    Conversation.is_deleted.is_(False),
+                )
+                .with_for_update(read=True, key_share=True, of=Conversation)
             )
-        )
+        ).one_or_none()
         if conversation is None:
             raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
         if conversation.channel_account_id is None:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        run = await self._session.scalar(
+            sa.select(RunRecord)
+            .where(
+                RunRecord.id == inbox.run_id,
+                RunRecord.conversation_id == conversation.id,
+                RunRecord.tenant_id == tenant_id,
+                RunRecord.user_id == registration.user_id,
+                RunRecord.is_deleted.is_(False),
+            )
+            .with_for_update(read=True, key_share=True)
+        )
+        if run is None:
+            raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+        return run
 
     async def _verified_artifacts(
         self, tenant_id: str, registration: WebchatTaskResultRegistration

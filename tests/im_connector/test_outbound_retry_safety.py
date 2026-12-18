@@ -63,8 +63,8 @@ class _Replies:
     async def abort_delivery_attempt(self, **_: object) -> bool:
         return True
 
-    async def is_finished(self, **_: object) -> bool:
-        return False
+    async def finished_kind(self, **_: object) -> str | None:
+        return None
 
     async def mark_finished(self, **_: object) -> None:
         return None

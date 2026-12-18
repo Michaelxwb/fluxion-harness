@@ -63,6 +63,7 @@ from .message_delivery import (
     MESSAGE_DEGRADED,
     MESSAGE_DELIVERED,
     MESSAGE_FAILED,
+    MESSAGE_KIND_ASSISTANT,
     MESSAGE_KIND_HUMAN_QUESTION,
     MESSAGE_NOT_SENT,
     MESSAGE_PENDING,
@@ -794,7 +795,9 @@ def _delivery_message(
             text=payload.text,
             attachments=list(payload.attachments),
         )
-    if intent.kind == MESSAGE_KIND_HUMAN_QUESTION:
+    if intent.kind == MESSAGE_KIND_HUMAN_QUESTION or (
+        intent.kind == MESSAGE_KIND_ASSISTANT and intent.message_id is not None
+    ):
         return DeliveryMessage(type="question", text=payload.text)
     return DeliveryMessage(type="text", text=payload.text)
 

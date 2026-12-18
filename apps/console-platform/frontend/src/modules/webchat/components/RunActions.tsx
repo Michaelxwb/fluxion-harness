@@ -158,6 +158,7 @@ export function runStopErrorKey(code: string | null): string {
 
 /** 展示裁决：终态 Run 不再提供停止动作（已取消的如实展示结果）。 */
 export function runStopView(status: RunStatus, stop: RunStopState): RunStopView {
+  if (status === 'CANCELLED') return { kind: 'stopped' };
   if (stop.phase === 'CONFIRMING') {
     return isTerminalRunStatus(status) ? { kind: 'unavailable' } : { kind: 'confirming' };
   }
@@ -165,10 +166,9 @@ export function runStopView(status: RunStatus, stop: RunStopState): RunStopView 
   if (stop.phase === 'FAILED') return { kind: 'failed', errorCode: stop.errorCode };
   if (stop.phase === 'UNKNOWN') return { kind: 'unknown', errorCode: stop.errorCode };
   if (stop.phase === 'ACCEPTED') {
-    if (status === 'CANCELLED') return { kind: 'stopped' };
     return isTerminalRunStatus(status) ? { kind: 'unavailable' } : { kind: 'stopping' };
   }
-  if (isTerminalRunStatus(status)) return status === 'CANCELLED' ? { kind: 'stopped' } : { kind: 'unavailable' };
+  if (isTerminalRunStatus(status)) return { kind: 'unavailable' };
   return { kind: 'idle' };
 }
 

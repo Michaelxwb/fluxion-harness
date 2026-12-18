@@ -67,8 +67,8 @@ class _Replies:
     async def abort_delivery_attempt(self, **_: object) -> bool:
         return True
 
-    async def is_finished(self, **_: object) -> bool:
-        return self.finished_flag
+    async def finished_kind(self, **_: object) -> str | None:
+        return "terminal" if self.finished_flag else None
 
     async def remember_stream(self, *, stream_id: str, last_text: str, **_: object) -> None:
         self.streams.append((stream_id, last_text))
@@ -313,6 +313,17 @@ async def test_missing_message_target_is_expired_and_active_send_finishes_stream
     assert channel.actives == ["最终答案"]
     assert channel.frames == []
     assert replies.finished and replies.finished[0] == "m-1"
+
+
+async def test_question_replaces_intermediate_model_text() -> None:
+    executor, channel, _ = _executor([100.0])
+    await executor.execute(_command(DeliveryKind.DELTA, text="我先整理一下信息"))
+    result = await executor.execute(
+        _command(DeliveryKind.TERMINAL, text="请选择区域", payload={"question": True})
+    )
+    assert result.status is CommandStatus.DELIVERED
+    assert channel.frames[-1] == ("请选择区域", True)
+    assert not channel.actives
 
 
 async def test_late_question_after_finished_stream_is_actively_sent_not_false_success() -> None:

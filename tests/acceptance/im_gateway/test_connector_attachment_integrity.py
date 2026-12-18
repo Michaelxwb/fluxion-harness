@@ -172,7 +172,7 @@ async def test_restart_during_download_reports_original_batch_failure(
             assert await _run_count(stack, retry) == 1
             async with asyncio.timeout(15):
                 while not any(
-                    "RESEND-OK" in frame_text(frame)
+                    frame_text(frame) == "RESEND-OK" and frame.get("body", {}).get("stream", {}).get("finish")
                     for frame in probe.replies
                     if (frame.get("headers") or {}).get("req_id") == f"req-{retry}"
                 ):

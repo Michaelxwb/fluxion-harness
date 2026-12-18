@@ -381,7 +381,7 @@ async def test_missing_target_stays_closed_if_active_delivery_is_rejected(redis:
     )
 
     assert (await executor.execute(terminal)).status is CommandStatus.FAILED
-    assert not await store.is_finished(**target)
+    assert not await store.finished_kind(**target)
     await store.remember_message(**target, reply_ref="late-callback", epoch=lease.epoch)
     assert await store.resolve_message(**target) is None
     assert channel.streams == []
@@ -389,7 +389,7 @@ async def test_missing_target_stays_closed_if_active_delivery_is_rejected(redis:
     channel.reject = False
     retry = terminal.model_copy(update={"command_id": uuid.uuid4()})
     assert (await executor.execute(retry)).status is CommandStatus.DEGRADED
-    assert await store.is_finished(**target)
+    assert await store.finished_kind(**target)
     assert channel.actives == ["final result"]
 
 
@@ -442,6 +442,32 @@ async def test_window_start_is_preserved_before_first_ack(redis: Redis) -> None:
     assert await redis.hget(key, "stream_acknowledged") == "1"
 
 
+async def test_expired_run_after_question_delivers_terminal_once(redis: Redis) -> None:
+    manager, lease = await _lease(redis)
+    store = ReplyStore(redis)
+    channel = WindowedRecordingChannel()
+    executor = CommandExecutor(adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id)
+    message_id = "expired-question"
+    target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": message_id}
+    await store.remember_message(**target, reply_ref="req-original", epoch=lease.epoch)
+    run_id = uuid.uuid4()
+    question = _command(
+        DeliveryKind.TERMINAL, message_id=message_id, run_id=run_id, text="请选择",
+        delivery_key=f"run:{run_id}:message:{uuid.uuid4()}", payload={"question": True},
+    )
+    assert (await executor.execute(question)).status is CommandStatus.DELIVERED
+    assert await store.finished_kind(**target) == "question"
+    terminal = _command(
+        DeliveryKind.TERMINAL, message_id=message_id, run_id=run_id,
+        delivery_key=f"run:{run_id}:terminal", text="执行未完成，等待已过期",
+    )
+    assert (await executor.execute(terminal)).status is CommandStatus.DEGRADED
+    replay = terminal.model_copy(update={"command_id": uuid.uuid4()})
+    assert (await executor.execute(replay)).status is CommandStatus.DEGRADED
+    assert channel.actives == [terminal.text]
+    assert channel.streams is not None and len(channel.streams) == 1
+
+
 async def test_handoff_close_preserves_first_terminal_delivery(redis: Redis) -> None:
     manager, lease = await _lease(redis)
     store = ReplyStore(redis)
@@ -453,7 +479,7 @@ async def test_handoff_close_preserves_first_terminal_delivery(redis: Redis) -> 
     target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": message_id}
     await store.remember_message(**target, reply_ref="req-original", epoch=lease.epoch)
     await redis.hset(store.message_key(**target), "handoff_state", "closed")
-    assert not await store.is_finished(**target)
+    assert not await store.finished_kind(**target)
 
     late = _command(DeliveryKind.DELTA, message_id=message_id, text="late")
     assert (await executor.execute(late)).status is CommandStatus.ACCEPTED
@@ -565,7 +591,7 @@ async def test_due_window_notice_uses_original_stream_and_live_run_state(
         ("req-original", "original-stream", f"visible text\n\n{notice}", True),
     ]
     assert await store.handoff_state(tenant_id=TENANT, bot_id=BOT, message_id=message_id) == "closed"
-    assert not await store.is_finished(tenant_id=TENANT, bot_id=BOT, message_id=message_id)
+    assert not await store.finished_kind(tenant_id=TENANT, bot_id=BOT, message_id=message_id)
     finish = _command(DeliveryKind.TERMINAL, text="complete", **command_fields)
     assert (await executor.execute(finish)).status is CommandStatus.DEGRADED
     assert channel.actives == ["complete"]
