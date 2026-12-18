@@ -265,3 +265,106 @@ async def test_closed_fact_note_does_not_promise_an_answer(async_tool_database) 
     assert "ANSWERED" not in note
 
 
+
+
+async def test_suspend_command_review_writes_text_prompt_not_card(
+    async_tool_database,
+) -> None:
+    """审核待确认落一条 `ASSISTANT_MESSAGE` 文本提示，不产 `INTERRUPT_REQUIRED`/卡片。
+
+    `ask_user` 改普通文本问答后，review 待确认与普通问答同构：RUN 挂起后用户看到
+    一条命令原文 + 原因 + 回复指引的文本，且 RunInterrupt 不再携带 approve/reject 卡片选项。
+    """
+    factory, run, identity, submission_id = await source(async_tool_database)
+    question = HumanQuestion(factory, identity, submission_id, None)
+    checkpoint = RunnerCheckpoint(
+        pending_reviews=(
+            {
+                "reason": "命中破坏性操作",
+                "frozen_args": {"command": "rm -rf /data"},
+            },
+        )
+    )
+    await question.suspend(checkpoint)
+
+    async with factory() as session:
+        interrupt = await session.scalar(
+            select(RunInterrupt).where(RunInterrupt.run_id == run.id)
+        )
+        rows = (
+            await session.scalars(
+                select(CanonicalEvent).where(CanonicalEvent.run_id == run.id)
+            )
+        ).all()
+
+    assert interrupt is not None
+    assert interrupt.interrupt_type == "COMMAND_REVIEW"
+    assert interrupt.options_json == [], "review 待确认不再携带卡片选项"
+    assert interrupt.proposal_json == {
+        "command": "rm -rf /data",
+        "reason": "命中破坏性操作",
+        "tool_call_id": "",
+    }
+
+    prompts = [row for row in rows if row.event_type == "ASSISTANT_MESSAGE"]
+    assert len(prompts) == 1
+    assert prompts[0].stream_type == "message.completed"
+    text = prompts[0].payload_json["text"]
+    assert "rm -rf /data" in text
+    assert "命中破坏性操作" in text
+    assert "批准" in text and "拒绝" in text
+    assert all(row.event_type != "INTERRUPT_REQUIRED" for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_suspend_review_writes_synthetic_result_and_completes_round(
+    async_tool_database,
+) -> None:
+    """方案甲端到端：带声明命令的挂起不崩，补一条 COMMAND_REVIEW_PENDING 合成结果，
+    且不写审计行。修复前 _ensure_complete_round 会因"声明无结果"抛 ValueError。"""
+    factory, run, identity, submission_id = await source(async_tool_database)
+
+    # 种一条 ASSISTANT_TURN，声明一个工具调用 call_x（完整回合校验要求它有结果）。
+    async with factory.begin() as session:
+        await EventWriter(session).append(
+            tenant_id=run.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            submission_id=submission_id,
+            event_type="ASSISTANT_TURN",
+            payload={"tool_calls": [{"id": "call_x", "name": "execute"}]},
+        )
+
+    question = HumanQuestion(factory, identity, submission_id, None)
+    checkpoint = RunnerCheckpoint(
+        pending_reviews=(
+            {
+                "tool_call_id": "call_x",
+                "tool_name": "execute",
+                "reason": "命中破坏性操作",
+                "frozen_args": {"command": "rm -rf /data"},
+            },
+        )
+    )
+    # 修复前此处会因完整回合校验抛 ValueError。
+    await question.suspend(checkpoint)
+
+    async with factory() as session:
+        rows = (
+            await session.scalars(
+                select(CanonicalEvent).where(CanonicalEvent.run_id == run.id)
+            )
+        ).all()
+
+    synthetic = [
+        r
+        for r in rows
+        if r.event_type == "TOOL_CALL"
+        and (r.payload_json or {}).get("tool_call_id") == "call_x"
+    ]
+    assert len(synthetic) == 1, "应为被拦命令补一条合成结果"
+    payload = synthetic[0].payload_json
+    assert payload["status"] == "BLOCKED"
+    assert payload["handler_entered"] is False
+    assert payload["outcome"]["error_code"] == "COMMAND_REVIEW_PENDING"
+    assert synthetic[0].stream_type is None, "合成事件不作为 tool.completed 推前端"

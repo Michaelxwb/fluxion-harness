@@ -6,7 +6,7 @@ import { CopyableText } from '../../../components/common/CopyableText';
 import { DetailGrid } from '../../../components/common/DetailGrid';
 import { ErrorState } from '../../../components/common/ErrorState';
 import { useRunEventDetail } from '../hooks/useRunEventDetail';
-import { MODEL_SUMMARY_FIELDS, type RunEventDetail } from '../services/runs';
+import { MODEL_SUMMARY_FIELDS, type EventAdjudication, type RunEventDetail } from '../services/runs';
 import { formatDuration } from './timelinePresentation';
 
 export const EVENT_DETAIL_STATUSES = ['OK', 'ERROR', 'RETRY', 'SUCCESS', 'COMPLETED', 'FAILED', 'CANCELLED', 'CREATED', 'RUNNING', 'WAITING_TOOL', 'WAITING_INPUT', 'QUEUED', 'WAITING', 'SUBMIT_PENDING', 'SUBMITTED', 'TASK_ACCEPTED', 'RESULT_RECEIVED', 'MATERIALIZED', 'LATE'] as const;
@@ -53,6 +53,28 @@ function EventFields({ detail, onOpenTask }: { detail: RunEventDetail; onOpenTas
     ) : isId ? <CopyableText display={display} full={String(value)} /> : <span title={String(value)}>{display}</span> };
   });
   return items.length ? <DetailGrid items={items} /> : null;
+}
+
+function AdjudicationSection({ adjudication }: { adjudication: EventAdjudication }) {
+  const { t } = useTranslation();
+  const a = adjudication;
+  const items: { label: string; value: React.ReactNode }[] = [
+    { label: t('run.eventDetail.adjudication.decision'), value: t(`run.eventDetail.adjudicationDecision.${a.decision}`, { defaultValue: a.decision ?? '' }) }
+  ];
+  if (a.source) items.push({ label: t('run.eventDetail.adjudication.source'), value: a.source.toUpperCase() });
+  if (a.latency_ms !== null && a.latency_ms !== undefined) items.push({ label: t('run.eventDetail.adjudication.latency'), value: `${a.latency_ms} ms` });
+  if (a.mode) items.push({ label: t('run.eventDetail.adjudication.mode'), value: a.mode });
+  if (a.on_unavailable) items.push({ label: t('run.eventDetail.adjudication.onUnavailable'), value: a.on_unavailable });
+  if (a.adjudicator_ref) items.push({ label: t('run.eventDetail.adjudication.ref'), value: <CopyableText display={a.adjudicator_ref} full={a.adjudicator_ref} /> });
+  if (a.final_command_hash) items.push({ label: t('run.eventDetail.adjudication.commandHash'), value: <CopyableText display={a.final_command_hash.slice(0, 16)} full={a.final_command_hash} /> });
+  return <section className="run-event-adjudication" data-testid="run-event-adjudication">
+    <div className="run-event-section-heading">{t('run.eventDetail.adjudication.title')}</div>
+    <DetailGrid items={items} />
+    {a.reason ? <div className="run-event-adjudication-reason">
+      <div className="run-event-section-heading">{t('run.eventDetail.adjudication.reason')}</div>
+      <pre className="run-event-text">{a.reason}</pre>
+    </div> : null}
+  </section>;
 }
 
 function EventContent({ detail }: { detail: RunEventDetail }) {
@@ -114,9 +136,10 @@ export function RunEventDetails(props: { runId: string; seq: number; expanded: b
   if (loading) return <div role="status" className="run-event-loading"><Spin size="small" />{t('run.eventDetail.loading')}</div>;
   if (failed) return <ErrorState onRetry={reload} description={t(notFound ? 'run.eventDetail.unavailable' : 'run.eventDetail.failed')} />;
   if (!detail) return null;
-  const empty = !detail.model_state && !detail.text && !detail.fields.length && !detail.arguments.length && !detail.attachments.length && !detail.compaction.length;
+  const empty = !detail.model_state && !detail.text && !detail.fields.length && !detail.arguments.length && !detail.attachments.length && !detail.compaction.length && !detail.adjudication;
   return <div className="run-event-details" data-testid={`run-event-details-${props.seq}`}>
     <EventFields detail={detail} onOpenTask={props.onOpenTask} />
+    {detail.adjudication ? <AdjudicationSection adjudication={detail.adjudication} /> : null}
     <ModelContext detail={detail} />
     <EventContent detail={detail} />
     <EventResources detail={detail} />

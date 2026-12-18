@@ -14,9 +14,14 @@ from typing import Any
 from uuid import UUID
 
 import httpx
-from muad_contracts import ResolveCredentialsRequest, RuntimeExecutionRef
+from muad_contracts import (
+    ResolveCredentialsRequest,
+    ResolveMcpCredentialsRequest,
+    RuntimeExecutionRef,
+)
 
 RESOLVE_CREDENTIALS_PATH = "/internal/runtime/resolve-credentials"
+RESOLVE_MCP_CREDENTIALS_PATH = "/internal/runtime/resolve-mcp-credentials"
 DEFAULT_TIMEOUT_SEC = 5.0
 
 
@@ -86,13 +91,27 @@ class ConsoleCredentialClient:
         body = await self._post(tenant_id, payload.model_dump(mode="json"))
         return _parse(body)
 
-    async def _post(self, tenant_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def resolve_mcp_secrets(
+        self, *, tenant_id: str, mcp_server_ids: tuple[UUID, ...]
+    ) -> dict[UUID, str | None]:
+        """仅解析 MCP server 认证值（无需模型身份）：供 SKILL/BATCH 审核官取钥。"""
+        payload = ResolveMcpCredentialsRequest(mcp_server_ids=list(mcp_server_ids))
+        body = await self._post(
+            tenant_id,
+            payload.model_dump(mode="json"),
+            path=RESOLVE_MCP_CREDENTIALS_PATH,
+        )
+        return _parse_mcp_secrets(body)
+
+    async def _post(
+        self, tenant_id: str, payload: dict[str, Any], *, path: str = RESOLVE_CREDENTIALS_PATH
+    ) -> dict[str, Any]:
         headers = {"X-Tenant-Id": tenant_id}
         if self._service_token:
             headers["X-Internal-Service"] = self._service_token
         try:
             response = await self._client.post(
-                f"{self._base_url}{RESOLVE_CREDENTIALS_PATH}",
+                f"{self._base_url}{path}",
                 json=payload,
                 headers=headers,
                 timeout=self._timeout_sec,
@@ -139,13 +158,21 @@ def _parse(data: dict[str, Any]) -> ResolvedCredentials:
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise CredentialResolutionError("malformed_credentials_response") from exc
+    return ResolvedCredentials(model=resolved, mcp_secrets=_parse_mcp_secrets(data))
+
+
+def _parse_mcp_secrets(data: dict[str, Any]) -> dict[UUID, str | None]:
     secrets: dict[UUID, str | None] = {}
     for entry in data.get("mcp_servers") or ():
         if not isinstance(entry, dict):
             raise CredentialResolutionError("malformed_credentials_response")
         secret = entry.get("auth_secret")
-        secrets[UUID(str(entry["mcp_server_id"]))] = secret if isinstance(secret, str) else None
-    return ResolvedCredentials(model=resolved, mcp_secrets=secrets)
+        try:
+            server_id = UUID(str(entry["mcp_server_id"]))
+        except (KeyError, ValueError) as exc:
+            raise CredentialResolutionError("malformed_credentials_response") from exc
+        secrets[server_id] = secret if isinstance(secret, str) else None
+    return secrets
 
 
 __all__ = [

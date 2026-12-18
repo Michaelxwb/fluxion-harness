@@ -124,13 +124,16 @@ class RuntimeAuditWriter:
         retry_disposition: str | None = None,
         agent_disposition: str | None = None,
         diagnostic_json: Mapping[str, Any] | None = None,
+        adjudication_decision: str | None = None,
+        adjudicator_ref: str | None = None,
+        final_command_hash: str | None = None,
     ) -> None:
-        """写一条工具审计；同一 Run 内同一 `tool_call_id` 只保留**首次**行（幂等重放）。
+        """写一条工具审计；同一 Run 内同一 `tool_call_id` 默认保留**首次**行（幂等重放）。
 
-        模型在已产生正文后重试时可能重复自己（重发同一个工具调用，design §3.6）：操作层按
-        `(run_id, source_tool_call_id)` 返回原操作、业务键不更换；审计层同样按
-        `(run_id, tool_call_id)` 幂等——`ON CONFLICT DO NOTHING` 保留原行，重放不替换审计事实、
-        不把唯一约束冲突升级成 Run 失败。
+        模型在已产生正文后重试时可能重复自己（重发同一个工具调用，design §3.6）：审计层按
+        `(run_id, tool_call_id)` 幂等——保留原行，重放不替换审计事实、不把唯一约束冲突升级成
+        Run 失败。**唯一例外**：审核转人工挂起时落的 `PENDING_REVIEW` 占位行，会在批准重放真实
+        执行后被覆盖为真实结果 + 审核裁决（design §438），以便"事件轮廓"显示最终态。
         """
         if tool_name == "remember":
             args_preview_json = memory_audit_preview(
@@ -161,6 +164,9 @@ class RuntimeAuditWriter:
             retry_disposition=retry_disposition,
             agent_disposition=agent_disposition,
             diagnostic_json=diagnostic_json,
+            adjudication_decision=adjudication_decision,
+            adjudicator_ref=adjudicator_ref,
+            final_command_hash=final_command_hash,
         )
         if inserted is None:
             record_outcome(TOOL_AUDIT_METRIC, "replay_skipped")
@@ -195,6 +201,9 @@ class RuntimeAuditWriter:
         retry_disposition: str | None,
         agent_disposition: str | None,
         diagnostic_json: Mapping[str, Any] | None,
+        adjudication_decision: str | None,
+        adjudicator_ref: str | None,
+        final_command_hash: str | None,
     ) -> uuid.UUID | None:
         """幂等插入：命中原行（重放）返回 None，新行返回其 id。"""
         async with self._session_factory()() as session:
@@ -227,10 +236,42 @@ class RuntimeAuditWriter:
                     retry_disposition=retry_disposition,
                     agent_disposition=agent_disposition,
                     diagnostic_json=bounded_diagnostic(diagnostic_json),
+                    adjudication_decision=adjudication_decision,
+                    adjudicator_ref=adjudicator_ref,
+                    final_command_hash=final_command_hash,
                 )
-                .on_conflict_do_nothing(
+                # 普通重复（模型重试同一调用）保持首次行不变（幂等）；唯一例外是"审核转人工"
+                # 挂起时落的 PENDING_REVIEW 占位行——批准重放真实执行完成后需 UPDATE 它，让
+                # 最终审计反映真实结果 + 审核裁决（design §438），而不是被 DO NOTHING 跳过、
+                # 只剩"待审批"占位。故 set_ 仅在原行 status=PENDING_REVIEW 时生效。
+                .on_conflict_do_update(
                     index_elements=["run_id", "tool_call_id"],
                     index_where=sa.text("run_id IS NOT NULL AND is_deleted = false"),
+                    where=(ToolCallAudit.status == "PENDING_REVIEW"),
+                    set_={
+                        "status": status,
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "latency_ms": latency_ms,
+                        "error_code": error_code,
+                        "artifact_id": artifact_id,
+                        "business_status": business_status or "UNKNOWN",
+                        "execution_status": execution_status,
+                        "failure_layer": failure_layer,
+                        "exit_code": exit_code,
+                        "output_truncated": output_truncated,
+                        "evidence_preview": (
+                            redact_text(evidence_preview) if evidence_preview else None
+                        ),
+                        "retryable": retryable,
+                        "retry_disposition": retry_disposition,
+                        "agent_disposition": agent_disposition,
+                        "diagnostic_json": bounded_diagnostic(diagnostic_json),
+                        # 审核裁决列**不覆盖**：批准重放的这次真实执行不带审核元数据
+                        # （approved 时 policy 跳过审核，event.audit 为空），若在此覆盖会把
+                        # 占位行里的 review 裁决清空，导致"事件轮廓"看不到审核标签。保留原行
+                        # 的 adjudication_decision/adjudicator_ref/final_command_hash（design §438）。
+                    },
                 )
                 .returning(ToolCallAudit.id)
             )

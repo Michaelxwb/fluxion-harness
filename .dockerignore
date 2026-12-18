@@ -32,6 +32,11 @@ build/docker-build/*
 !build/docker-build/sandbox
 !build/docker-build/skill-deps
 !build/docker-build/skill-deps/**
+# 审核 so 制品：Dockerfile.agent-runtime/agent-worker 会 COPY build/docker-build/so-vendor/，
+# 该目录由 CI（build-image.sh 的 stage_adjudication_so）暂存；必须在上下文中放行，
+# 否则 COPY 因上下文缺少目录而失败（缺制品时由脚本写 0 字节占位，运行期降级）。
+!build/docker-build/so-vendor
+!build/docker-build/so-vendor/**
 build/helm-build
 build/dist
 

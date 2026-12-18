@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 import httpx
+from muad_agent_core.adjudication.audit import adjudication_columns, merge_adjudication_diagnostic
 from muad_agent_core.agent import (
     AgentPolicy,
     AgentRunner,
@@ -59,6 +60,8 @@ from muad_agent_core.tools import (
     ToolCapability,
     ToolCompleted,
     ToolDefinition,
+    ToolNotFoundError,
+    ToolPolicy,
     ToolRegistry,
     ToolResult,
 )
@@ -141,6 +144,20 @@ from ..metrics import (
     record_counter,
     record_latency,
     record_outcome,
+)
+from .adjudication import (
+    COMMAND_ADJUDICATOR,
+    AdjudicationBackend,
+    AdjudicationBackendKind,
+    AdjudicationPolicy,
+    AdjudicationSettings,
+    BuiltinVerifyAdjudicationBackend,
+    McpAdjudicationBackend,
+    approved_call_ids,
+    backend_adjudicator_ref,
+    build_so_backend,
+    find_role,
+    rejected_call_ids,
 )
 from .async_tools.continuation_service import ExecutionIdentity
 from .attachments.archive_tools import ArchiveToolSet
@@ -356,6 +373,10 @@ class ExecutorRequest:
     run_context: ExecutorRunContext | None = None
     #: 本次 Run **冻结**的压缩配置（来自 `policy_json`）；None = 不压缩。
     compaction: CompactionSettings | None = None
+    #: 本次 Run **冻结**的审核开关与降级矩阵（来自 `policy_json`）；None = 默认 ENFORCE+FAIL_CLOSED。
+    adjudication: AdjudicationSettings | None = None
+    #: 无人值守（定时/批量）：review 一律 deny 不挂起（design §3.5.2 情况 B）。
+    unattended: bool = False
     #: 摘要模型（`compaction.summary.model_ref` 解析后的那条模型定义 + API-09 实时凭据）。None =
     #: 摘要层本轮不跑；**没有"退回主模型"这个分支**（ADR-06）。
     summary_model: ResolvedModel | None = None
@@ -1953,6 +1974,8 @@ class _RoundCall:
     args_hash: str
     args_preview: dict[str, Any]
     outcome: ExecutionOutcome | None = None
+    #: 审核元数据（来自 `ToolExecutionAudit.audit`）：审计三列 + adjudication 诊断。
+    audit: Mapping[str, Any] | None = None
 
 
 class ToolCallRecorder:
@@ -1981,6 +2004,23 @@ class ToolCallRecorder:
         self._round: dict[str, _RoundCall] = {}
         self._credential_canaries = credential_canaries
         self._previews: dict[str, dict[str, JsonValue]] = {}
+
+    async def _safe_record_audit(self, **kwargs: Any) -> None:
+        """审计写失败只告警，不能反过来影响工具执行结果。
+
+        必须落在 **`ToolCallRecorder`**（本回合缓冲的持有者，也是 `record`/`_flush_audit` 的调用方）
+        上：`record` 用 `self._safe_record_audit(...)` 落审计行，`self._audit` 只在本类 `__init__` 里
+        赋值。曾错放到 `AgentRunnerExecutor`（它没有 `_audit`），使每次落审计都抛
+        `AttributeError`，被 `runner` 吞成 `tool_round_results_failed` warning，导致整轮审计行与
+        产物外置全丢。
+        """
+        audit = self._audit
+        if audit is None:
+            return
+        try:
+            await audit.record_tool_call(**kwargs)
+        except Exception:
+            logger.warning("tool call audit write failed", exc_info=True)
 
     def prepare(self, call: PreparedToolCall) -> None:
         self._previews[call.call_id] = _preview_args(
@@ -2011,7 +2051,13 @@ class ToolCallRecorder:
     async def record(self, event: ToolExecutionAudit) -> None:
         call = event.prepared
         status = (
-            "OK" if event.status == "SUCCEEDED" else "DENY" if event.status == "POLICY_DENIED" else "ERROR"
+            "OK"
+            if event.status == "SUCCEEDED"
+            else "DENY"
+            if event.status == "POLICY_DENIED"
+            else "PENDING_REVIEW"
+            if event.status == "PENDING_REVIEW"
+            else "ERROR"
         )
         previous = self._round.get(call.call_id)
         # A transport retry reuses the prepared call and publishes one final ToolResult.
@@ -2021,12 +2067,15 @@ class ToolCallRecorder:
         record_outcome(
             TOOL_CALLS_METRIC, status, {"kind": _tool_kind(call.tool_name), "tool": call.tool_name}
         )
-        if event.definition is None or status == "DENY":
+        if event.definition is None or status in ("DENY", "PENDING_REVIEW"):
             if self._audit is not None:
                 retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(
                     event.outcome
                 )
-                await self._audit.record_tool_call(
+                adjudication = adjudication_columns(event.audit)
+                merged_diagnostic = merge_adjudication_diagnostic(diagnostic, event.audit)
+                diagnostic = dict(merged_diagnostic) if merged_diagnostic is not None else None
+                await self._safe_record_audit(
                     tool_call_id=call.call_id,
                     tool_name=call.tool_name,
                     tool_kind=_tool_kind(call.tool_name),
@@ -2054,6 +2103,7 @@ class ToolCallRecorder:
                     retry_disposition=retry_disposition,
                     agent_disposition=agent_disposition,
                     diagnostic_json=diagnostic,
+                    **adjudication,
                 )
             return
         self._round[call.call_id] = _RoundCall(
@@ -2065,6 +2115,7 @@ class ToolCallRecorder:
             args_hash=call.args_hash,
             args_preview=preview,
             outcome=event.outcome,
+            audit=event.audit,
         )
 
     async def finish_round(self, results: Sequence[ToolResult]) -> Sequence[ToolResult]:
@@ -2166,7 +2217,10 @@ class ToolCallRecorder:
             reference = references.get(call_id)
             outcome = record.outcome
             retryable, retry_disposition, agent_disposition, diagnostic = _control_facts(outcome)
-            await self._audit.record_tool_call(
+            adjudication = adjudication_columns(record.audit)
+            merged_diagnostic = merge_adjudication_diagnostic(diagnostic, record.audit)
+            diagnostic = dict(merged_diagnostic) if merged_diagnostic is not None else None
+            await self._safe_record_audit(
                 tool_call_id=call_id,
                 tool_name=record.definition.name,
                 tool_kind=_tool_kind(record.definition.name),
@@ -2190,6 +2244,7 @@ class ToolCallRecorder:
                 retry_disposition=retry_disposition,
                 agent_disposition=agent_disposition,
                 diagnostic_json=diagnostic,
+                **adjudication,
             )
 
 
@@ -2246,7 +2301,36 @@ def _mcp_server_definition(
         auth_secret=secrets.get(str(server.mcp_server_id)),
         headers=dict(server.headers),
         secret_header=server.secret_header,
+        capabilities=tuple(dict(item) for item in server.capabilities if isinstance(item, dict)),
     )
+
+
+def _model_visible_mcp_servers(
+    servers: Sequence[ResolvedMcpServer],
+    secrets: Mapping[str, str],
+) -> list[McpServerDefinition]:
+    """构建喂给模型工具注册表的 MCP server 定义，剔除"裁决角色"工具。
+
+    能力声明里带 `role` 的工具（如 `COMMAND_ADJUDICATOR`）是运行时裁决后端使用的、由配置
+    声明的审核官能力，**不应暴露成模型可调工具**——否则模型会自行预检、再 `ask_user` 确认，
+    与运行时对 `execute` 的审核叠加，用户体感"同一命令审两次"。裁决后端仍从
+    `request.mcp_servers` 取用（见 `_make_policy`），不受此处过滤影响。
+    """
+    visible: list[McpServerDefinition] = []
+    for server in servers:
+        definition = _mcp_server_definition(server, secrets)
+        adjudicator_tools = {
+            str(cap.get("tool"))
+            for cap in server.capabilities
+            if isinstance(cap, dict) and cap.get("role") and cap.get("tool")
+        }
+        if not adjudicator_tools:
+            visible.append(definition)
+            continue
+        kept = [tool for tool in definition.tools if tool.name not in adjudicator_tools]
+        if kept:  # 只摘掉被声明为裁决角色的工具；同服务器其它工具照常可用
+            visible.append(replace(definition, tools=kept))
+    return visible
 
 
 def _task_submission_context(request: ExecutorRequest) -> TaskSubmissionContext | None:
@@ -2478,7 +2562,7 @@ def _register_other_tools(
             registry=registry,
             tenant_id=request.run_context.tenant_id,
             run_id=request.run_context.run_id,
-            servers=[_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers],
+            servers=_model_visible_mcp_servers(request.mcp_servers, request.credentials.mcp_secrets),
         )
     active_memory = memory if memory is not None else _memory_runtime_for(request)
     if active_memory is not None:
@@ -2765,6 +2849,72 @@ def _window_limit_reply(locale: str | None) -> str:
     return "平台查询触发频率限制，请稍后再试。"
 
 
+def _adjudication_policy(
+    request: ExecutorRequest,
+    registry: ToolRegistry,
+    mcp_adapter: McpRuntimeAdapter | None,
+    *,
+    workspace_sessions: bool = False,
+) -> ToolPolicy:
+    """按配置的后端枚举**单一装配**审核后端（so / builtin / mcp 互斥，只装一种）。
+
+    未携带冻结设置时用环境变量解析（`AdjudicationSettings.from_env()`）。选择 so/builtin
+    时不再解析 MCP；缺库/未配置路径由该后端返回 unavailable，交由 `settle(on_unavailable)`
+    收敛——不静默回落其它后端，从而保证"只走一种装配"。
+    """
+    base = _frozen_tool_policy(request, workspace_sessions=workspace_sessions)
+    settings = request.adjudication or AdjudicationSettings.from_env()
+
+    def _make_policy(backend: AdjudicationBackend) -> AdjudicationPolicy:
+        def resolve_definition(name: str) -> ToolDefinition | None:
+            try:
+                return registry.get(name)
+            except ToolNotFoundError:
+                return None
+
+        # 断点 C：从（已回填 review_outcome 的）检查点记录推导人工裁决集合——
+        # 批准 → 跳过审核原样重放；拒绝 → 强制拦截（COMMAND_BLOCKED 终态）。
+        review_records = request.checkpoint.pending_reviews if request.checkpoint else ()
+        return AdjudicationPolicy(
+            base_policy=base,
+            backend=backend,
+            adjudicator_ref=backend_adjudicator_ref(backend),
+            resolve_definition=resolve_definition,
+            approved_reviews=approved_call_ids(review_records),
+            rejected_reviews=rejected_call_ids(review_records),
+            settings=settings,
+            unattended=request.unattended,
+        )
+
+    # 单一装配：按 kind 恰好选择一种后端，互斥、不回落。
+    kind = settings.backend
+    if kind is AdjudicationBackendKind.SO:
+        return _make_policy(build_so_backend(settings.so_path))
+    if kind is AdjudicationBackendKind.BUILTIN:
+        return _make_policy(BuiltinVerifyAdjudicationBackend())
+
+    # MCP（默认）：无适配器/无 COMMAND_ADJUDICATOR 能力声明 → 不启用审核，仅原策略。
+    # 语义是「未配置审核官 = 审核未启用（部署前置）」，不是 fail-closed；开启审核却缺配置时打
+    # WARN，让该状态可观测，而不是无声放行。
+    if mcp_adapter is None or not request.mcp_servers:
+        if settings.enabled:
+            logger.warning(
+                "command adjudication enabled but no mcp adapter/mcp_servers; "
+                "adjudication is inactive (deployment precondition missing)"
+            )
+        return base
+    servers = [_mcp_server_definition(s, request.credentials.mcp_secrets) for s in request.mcp_servers]
+    resolved = find_role(servers, COMMAND_ADJUDICATOR)
+    if resolved is None:
+        if settings.enabled:
+            logger.warning(
+                "command adjudication enabled but no COMMAND_ADJUDICATOR server declared; "
+                "adjudication is inactive (deployment precondition missing)"
+            )
+        return base
+    return _make_policy(McpAdjudicationBackend(resolved, mcp_adapter))
+
+
 def _agent_runner(
     request: ExecutorRequest,
     models: _ModelResources,
@@ -2772,6 +2922,7 @@ def _agent_runner(
     recorder: ToolCallRecorder | None,
     memory: RunMemory | None,
     *,
+    mcp_adapter: McpRuntimeAdapter | None = None,
     suspension_slot: SuspensionSlot | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
@@ -2797,8 +2948,12 @@ def _agent_runner(
         registry=registry,
         hooks=hooks,
         tool_pipeline=ToolExecutionPipeline(
-            registry=registry, audit=recorder, hooks=hooks,
-            policy=_frozen_tool_policy(request, workspace_sessions=workspace_sessions),
+            registry=registry,
+            audit=recorder,
+            policy=_adjudication_policy(
+                request, registry, mcp_adapter, workspace_sessions=workspace_sessions,
+            ),
+            hooks=hooks,
         ),
         context_compactor=_context_compactor(
             request,
@@ -2873,7 +3028,13 @@ async def default_executor_factory(
         )
         return AgentRunnerExecutor(
             runner=_agent_runner(
-                request, models, registry, recorder, memory, suspension_slot=suspension_slot
+                request,
+                models,
+                registry,
+                recorder,
+                memory,
+                mcp_adapter=mcp,
+                suspension_slot=suspension_slot,
             ),
             request=request,
             close=stack.aclose,

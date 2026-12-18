@@ -16,6 +16,7 @@ from .executor import ExecutorFactory
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_service import (
     RunService,
+    adjudication_settings_of,
     execution_defaults_of,
     frozen_model_members_of,
     frozen_summary_members_of,
@@ -132,6 +133,7 @@ async def _restore_and_run(service: RunService, run: RunRecord, submission_id: U
         pool=pool_execution_policy_of(snapshot.policy_json),
         members=frozen_model_members_of(snapshot.policy_json),
         summary_members=frozen_summary_members_of(snapshot.policy_json),
+        adjudication=adjudication_settings_of(snapshot.policy_json),
     )
     async for _ in stream:
         pass

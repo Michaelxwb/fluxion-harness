@@ -6,7 +6,12 @@ from typing import Any
 
 from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.failure import FailureSignal, record_unverified_write, update_failure_state
-from muad_agent_core.agent.recovery import NOT_EXECUTED_CODE, fold_events, prepared_fact, replay_failure_state
+from muad_agent_core.agent.recovery import (
+    SYNTHETIC_OR_NOT_EXECUTED_CODES,
+    fold_events,
+    prepared_fact,
+    replay_failure_state,
+)
 from muad_agent_core.agent.termination import FailureState
 from muad_agent_core.tools.outcome import FAILURE_STATUSES, BusinessStatus
 from muad_contracts import AsyncToolPolicy
@@ -16,9 +21,58 @@ from sqlalchemy.orm import aliased
 
 from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.async_tools import RunContinuation
-from ..infrastructure.models.runtime import CanonicalEvent, RunRecord, RuntimeSnapshot
+from ..infrastructure.models.runtime import CanonicalEvent, RunInterrupt, RunRecord, RuntimeSnapshot
+from .adjudication.card import COMMAND_REVIEW_INTERRUPT
+from .adjudication.replay import APPROVED, REJECTED
 from .async_tools.continuation_service import ExecutionIdentity
 from .async_tools.event_port import DurableRuntimeEventPort
+
+#: RunInterrupt 中"已人工答复"的状态；仅此状态可推出 review_outcome。
+_INTERRUPT_RESOLVED = "RESOLVED"
+
+
+async def _synthesize_review_outcomes(
+    session: AsyncSession, run: RunRecord, pending_reviews: tuple[dict[str, Any], ...]
+) -> tuple[dict[str, Any], ...]:
+    """用已 RESOLVED 的 COMMAND_REVIEW 中断回填每条待确认命令的 review_outcome。
+
+    checkpoint 记录本身只存"已准备未派发"事实，人工裁决落在 RunInterrupt.resolution_json。
+    policy 的 approved_reviews 依赖 review_outcome，故恢复时按 tool_call_id 关联合成：
+    resolution_json.input=="approve" → approved，其余 → rejected。CANCELLED/EXPIRED/无受理
+    一律不写 outcome（保持"继续等/不放行"），确保超时与未答复命令绝不误放行。
+    """
+    if not pending_reviews:
+        return pending_reviews
+    rows = (
+        await session.scalars(
+            select(RunInterrupt).where(
+                RunInterrupt.run_id == run.id,
+                RunInterrupt.tenant_id == run.tenant_id,
+                RunInterrupt.interrupt_type == COMMAND_REVIEW_INTERRUPT,
+                RunInterrupt.status == _INTERRUPT_RESOLVED,
+                RunInterrupt.is_deleted.is_(False),
+            )
+        )
+    ).all()
+    decision_by_call: dict[str, str] = {}
+    for row in rows:
+        resolution = row.resolution_json if isinstance(row.resolution_json, Mapping) else {}
+        call_id = resolution.get("tool_call_id")
+        raw = str(resolution.get("input", "")).strip().lower()
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        decision_by_call[call_id] = APPROVED if raw == "approve" else REJECTED
+    if not decision_by_call:
+        return pending_reviews
+    merged: list[dict[str, Any]] = []
+    for record in pending_reviews:
+        call_id = record.get("tool_call_id")
+        outcome = decision_by_call.get(call_id) if isinstance(call_id, str) else None
+        if outcome is not None:
+            merged.append({**record, "review_outcome": outcome})
+        else:
+            merged.append(record)
+    return tuple(merged)
 
 
 def checkpoint_of(row: RunContinuation | None) -> RunnerCheckpoint:
@@ -26,8 +80,27 @@ def checkpoint_of(row: RunContinuation | None) -> RunnerCheckpoint:
         return RunnerCheckpoint()
     if row.checkpoint_schema_version != 1 or row.phase != "BEFORE_MODEL":
         raise ValueError("unsupported continuation checkpoint")
+    state = row.runner_state_json if isinstance(row.runner_state_json, Mapping) else {}
+    raw_reviews = state.get("pending_reviews")
+    pending_reviews: tuple[dict[str, Any], ...] = ()
+    if isinstance(raw_reviews, list):
+        pending_reviews = tuple(
+            dict(item) for item in raw_reviews if isinstance(item, Mapping)
+        )
+    raw_hashes = state.get("approved_command_hashes")
+    approved_hashes: tuple[str, ...] = ()
+    if isinstance(raw_hashes, list):
+        approved_hashes = tuple(
+            hash_ for hash_ in raw_hashes if isinstance(hash_, str) and hash_
+        )
     return RunnerCheckpoint(
-        row.turns, row.tool_calls, row.input_tokens, row.output_tokens, row.consumed_event_seq
+        row.turns,
+        row.tool_calls,
+        row.input_tokens,
+        row.output_tokens,
+        row.consumed_event_seq,
+        pending_reviews=pending_reviews,
+        approved_command_hashes=approved_hashes,
     )
 
 
@@ -51,7 +124,7 @@ def _recover_window_limit(
         if (
             outcome.get("business_status") in FAILURE_STATUSES
             and outcome.get("retryable") is not True
-            and outcome.get("error_code") not in {NOT_EXECUTED_CODE, "TOOL_BUDGET_EXHAUSTED"}
+            and outcome.get("error_code") not in SYNTHETIC_OR_NOT_EXECUTED_CODES
         ):
             failure = update_failure_state(
                 failure,
@@ -213,6 +286,15 @@ async def execution_checkpoint(
             )
         ).one()
         checkpoint = checkpoint_of(saved)
+        # 断点 B：用已 RESOLVED 的 COMMAND_REVIEW 中断回填每条待确认命令的 review_outcome，
+        # 供 executor 装配 policy.approved_reviews（批准跳过审核、拒绝拦截）使用。
+        if checkpoint.pending_reviews:
+            checkpoint = replace(
+                checkpoint,
+                pending_reviews=await _synthesize_review_outcomes(
+                    session, run, checkpoint.pending_reviews
+                ),
+            )
         state = (
             await _replay_state(session, run, snapshot.policy_json)
             if run.execution_epoch > 1 else FailureState()

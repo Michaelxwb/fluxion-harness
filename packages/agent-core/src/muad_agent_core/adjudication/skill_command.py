@@ -1,0 +1,68 @@
+"""技能命令文本抽取（聊天 / 任务两通道共用口径，D5）。
+
+同一技能的"命令"在不同通道必须送审同一串文本，否则同一技能会因通道不同得到不同裁决：
+- 任务 SKILL 通道（`SkillTaskExecutor` → `SkillCommandAdjudicator`）用 `skill_command_text`；
+- agentic / 聊天 `execute(target=skill)` 由 `policy._command_text` 复用同一函数。
+
+技能 `execute` 的调用参数是 `{target, skill_key, argv}`，没有 `command` 字段；若不在这里
+拼出命令文本，通用送审会拿到空串，`so`/`mcp`/`builtin` 恒判 `unavailable`。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+#: 看起来像"可执行命令"的首命令名（与 C-01 `scan_task_command` 同源）。
+_COMMAND_HEADS = frozenset(
+    {
+        "curl",
+        "wget",
+        "fetch",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "ash",
+        "fish",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "php",
+        "sudo",
+        "doas",
+        "env",
+        "busybox",
+        "xargs",
+        "eval",
+        "base64",
+        "openssl",
+    }
+)
+
+
+def looks_like_command(text: str) -> bool:
+    """首词是可执行命令名、或以 `./`/`/`/`~/` 开头时视为命令文本。"""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    first = stripped.split(None, 1)[0]
+    base = first.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base in _COMMAND_HEADS or first.startswith(("./", "../", "/", "~/"))
+
+
+def skill_command_text(*, argv: Sequence[str], input_json: Any = None) -> str:
+    """与 C-01 `scan_task_command` 同源：argv 拼接；input 仅在"看起来像命令"时并入。
+
+    `input_json` 为业务载荷（通常是 dict）时不并审，避免误扫自然语言。
+    """
+    parts: list[str] = []
+    joined = " ".join(str(arg) for arg in argv)
+    if joined.strip():
+        parts.append(joined)
+    if isinstance(input_json, str) and looks_like_command(input_json):
+        parts.append(input_json)
+    return " && ".join(parts)

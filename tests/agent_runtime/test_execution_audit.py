@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC
 from typing import Any
 
 import pytest
@@ -658,3 +659,128 @@ def test_tool_args_preview_strips_nul_before_it_reaches_the_audit_table() -> Non
     assert "\x00" not in preview["command"], "NUL 字节落进了审计预览，写库会失败"
     assert "cat /proc/3193/cmdline" in preview["command"], "非 NUL 内容不得被改动"
     assert preview["target"] == "workspace", "不含 NUL 的值不得被改动"
+
+
+class _RecordingAuditWriter:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def record_tool_call(self, **kwargs: Any) -> None:
+        self.calls.append(kwargs)
+
+
+@pytest.mark.unit
+async def test_safe_record_audit_delegates_to_writer() -> None:
+    """回归：`_safe_record_audit` 必须调 writer，而不是递归调用自己。
+
+    曾写成 `await self._safe_record_audit(**kwargs)`：RecursionError 被吞、只留 warning，
+    导致 `tool_call_audit` 一行都不落库。
+    """
+    recorder = object.__new__(ToolCallRecorder)
+    writer = _RecordingAuditWriter()
+    recorder._audit = writer  # type: ignore[attr-defined]
+
+    await recorder._safe_record_audit(tool_call_id="call-1", status="OK")
+
+    assert writer.calls == [{"tool_call_id": "call-1", "status": "OK"}]
+
+
+@pytest.mark.unit
+async def test_safe_record_audit_swallows_writer_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """审计写失败只告警，不影响工具执行结果。"""
+
+    class _BoomWriter:
+        async def record_tool_call(self, **kwargs: Any) -> None:
+            raise RuntimeError("audit db down")
+
+    recorder = object.__new__(ToolCallRecorder)
+    recorder._audit = _BoomWriter()  # type: ignore[attr-defined]
+
+    with caplog.at_level(logging.WARNING):
+        await recorder._safe_record_audit(tool_call_id="call-2")
+
+    assert "tool call audit write failed" in caplog.text
+
+
+def _mcp_request(enabled: bool) -> object:
+    from types import SimpleNamespace
+
+    from muad_agent_core.adjudication.settings import AdjudicationSettings
+
+    return SimpleNamespace(
+        adjudication=AdjudicationSettings(enabled=enabled),
+        mcp_servers=[],
+        credentials=SimpleNamespace(mcp_secrets={}),
+        checkpoint=None,
+        unattended=False,
+    )
+
+
+@pytest.mark.unit
+def test_mcp_adjudication_missing_adjudicator_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """审核已启用但无 adapter/servers：行为不变（返回 base），但必须打 WARN。"""
+    from muad_agent_runtime.application import executor as executor_module
+
+    monkeypatch.setattr(
+        executor_module, "_frozen_tool_policy", lambda request, **_kw: (lambda call: None)
+    )
+    with caplog.at_level(logging.WARNING):
+        result = executor_module._adjudication_policy(
+            _mcp_request(enabled=True), registry=None, mcp_adapter=None  # type: ignore[arg-type]
+        )
+    assert callable(result)
+    assert "adjudication is inactive" in caplog.text
+
+
+@pytest.mark.unit
+def test_mcp_adjudication_disabled_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """审核总开关关闭时不打 WARN（避免误报）。"""
+    from muad_agent_runtime.application import executor as executor_module
+
+    monkeypatch.setattr(
+        executor_module, "_frozen_tool_policy", lambda request, **_kw: (lambda call: None)
+    )
+    with caplog.at_level(logging.WARNING):
+        executor_module._adjudication_policy(
+            _mcp_request(enabled=False), registry=None, mcp_adapter=None  # type: ignore[arg-type]
+        )
+    assert "adjudication is inactive" not in caplog.text
+
+
+@pytest.mark.integration
+async def test_adjudication_columns_persist_into_tool_call_audit() -> None:
+    """F-02：审核三列（decision/ref/final_hash）与 diagnostic 真实落库，不是只过内存。"""
+    from datetime import datetime
+
+    await _writer().record_tool_call(
+        tool_call_id="call-adj-1",
+        tool_name="execute",
+        tool_kind="SKILL",
+        prepared_args_hash="sha256:abc",
+        args_preview_json={"command": "rm -rf /"},
+        status="OK",
+        start_time=datetime.now(UTC),
+        adjudication_decision="block",
+        adjudicator_ref="so:libmuad_adjudicate.so@abc123456789",
+        final_command_hash="sha256:deadbeef",
+        diagnostic_json={"adjudication": {"mode": "ENFORCE", "reason": "danger"}},
+    )
+
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            sa.select(ToolCallAudit).where(
+                ToolCallAudit.tenant_id == TENANT,
+                ToolCallAudit.tool_call_id == "call-adj-1",
+            )
+        )
+        assert row is not None
+        assert row.adjudication_decision == "block"
+        assert row.adjudicator_ref == "so:libmuad_adjudicate.so@abc123456789"
+        assert row.final_command_hash == "sha256:deadbeef"
+        assert row.diagnostic_json["adjudication"]["mode"] == "ENFORCE"

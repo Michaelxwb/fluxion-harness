@@ -435,6 +435,10 @@ class RunRecord(StandardColumnsMixin, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     agent_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     task_family: Mapped[str | None] = mapped_column(sa.String(64))
+    #: 无人值守 Run（定时/CI/批处理）：命中 review 直接拒绝而非挂起等人（FEAT-06）。
+    unattended: Mapped[bool] = mapped_column(
+        sa.Boolean(), nullable=False, server_default=sa.text("false")
+    )
     snapshot_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     status: Mapped[RunStatus] = mapped_column(
         sa.Enum(RunStatus, native_enum=False, create_constraint=True, name="run_status", length=24)
@@ -1177,6 +1181,7 @@ class ToolCallAudit(StandardColumnsMixin, Base):
     __tablename__ = "tool_call_audit"
     __table_args__ = (
         sa.Index("ix_tool_call_audit_run", "run_id", "create_time"),
+        sa.Index("ix_tool_call_audit_tenant_adjudication", "tenant_id", "adjudication_decision"),
         {"schema": "runtime"},
     )
 
@@ -1213,6 +1218,11 @@ class ToolCallAudit(StandardColumnsMixin, Base):
     agent_disposition: Mapped[str | None] = mapped_column(sa.String(16))
     #: Bounded public diagnostic: validated detail, owner, message source, gate attribution.
     diagnostic_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    #: Command adjudication (TASK-008): NULL means "not adjudicated" (legacy/non-external),
+    #: never backfilled. `adjudicator_ref` is `<backend>:<id>@<version>` with no secrets.
+    adjudication_decision: Mapped[str | None] = mapped_column(sa.String(16))
+    adjudicator_ref: Mapped[str | None] = mapped_column(sa.String(256))
+    final_command_hash: Mapped[str | None] = mapped_column(sa.String(128))
 
 
 class EgressAudit(StandardColumnsMixin, Base):

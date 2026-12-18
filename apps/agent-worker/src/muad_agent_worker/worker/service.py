@@ -50,9 +50,11 @@ from ..application.agentic.checkpoints import (
     TaskCheckpointStore,
     checkpoint_from_state,
 )
+from ..application.agentic.mcp import SnapshotMcpAdjudicatorFactory
 from ..application.batch_fanin import settle_child
 from ..application.batch_fanout import TASK_TYPE_BATCH
 from ..application.ports import NullPlatformSettingsClient, PlatformSettingsClient
+from ..application.skill_command_adjudication import SkillCommandAdjudicator
 from ..application.task_cancel import cancel_children
 from ..application.task_events import (
     EntityType,
@@ -71,6 +73,7 @@ from ..infrastructure.models.task import (
 )
 from ..infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
 from ..infrastructure.task_operation_client import TaskOperationError
+from ..infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ..infrastructure.wakeup_hint import NullWakeupListener, WakeupListener
 from ..metrics import (
     MAINTENANCE_METRIC,
@@ -365,10 +368,35 @@ class WorkerLoop:
                     sessions=self._session_factory,
                     settings=self._settings,
                     artifacts=self._artifacts,
+                    command_adjudicator=self._skill_command_adjudicator(),
                 ),
                 agentic=self._agentic,
             )
         return self._executor
+
+    def _skill_command_adjudicator(self) -> SkillCommandAdjudicator:
+        """技能 argv 送审器（TASK-012）：复用 agentic 的凭据与 MCP 客户端装 MCP 审核官。
+
+        受 `MUAD_ADJUDICATION_TASKS_ENABLED` 即时 kill-switch 与冻结矩阵约束；后端不可用时
+        技能侧按无人值守收敛为拒。
+        """
+        deps = getattr(self._agentic, "deps", None)
+        sessions = getattr(deps, "sessions", None)
+
+        def _audit_writer_factory(task: Any, *, _sessions: Any = sessions) -> Any:
+            tenant_id = getattr(task, "tenant_id", None)
+            task_id = getattr(task, "id", None)
+            if _sessions is None or tenant_id is None or task_id is None:
+                return None
+            return DatabaseToolCallAudit(_sessions, tenant_id=tenant_id, task_id=task_id)
+
+        return SkillCommandAdjudicator(
+            mcp_backend_factory=SnapshotMcpAdjudicatorFactory(
+                credential_resolver=getattr(deps, "credentials", None),
+                mcp_http=getattr(deps, "mcp_http", None),
+            ),
+            audit_writer_factory=_audit_writer_factory,
+        )
 
     @property
     def instance_id(self) -> str:

@@ -62,6 +62,11 @@ class McpServer(StandardColumnsMixin, Base):
     tool_cache_ttl_sec: Mapped[int] = mapped_column(
         sa.Integer(), nullable=False, server_default=sa.text("300")
     )
+    #: 能力声明（TASK-002）：每个 server 可声明自身能力角色（如 COMMAND_ADJUDICATOR）、
+    #: 工具与请求/响应映射。默认空数组，**不含密钥**。
+    capabilities: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, server_default=sa.text("'[]'::jsonb")
+    )
 
 
 class McpUserGrant(StandardColumnsMixin, Base):

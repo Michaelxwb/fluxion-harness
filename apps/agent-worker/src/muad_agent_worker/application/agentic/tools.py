@@ -19,13 +19,23 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+import os
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from muad_agent_core.adjudication import (
+    AdjudicationBackend,
+    AdjudicationBackendKind,
+    AdjudicationPolicy,
+    AdjudicationSettings,
+    BuiltinVerifyAdjudicationBackend,
+    backend_adjudicator_ref,
+    build_so_backend,
+)
 from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.time_tools import TimeToolSet
 from muad_agent_core.tools import (
@@ -36,6 +46,7 @@ from muad_agent_core.tools import (
     ToolDefinition,
     ToolEffect,
     ToolError,
+    ToolNotFoundError,
     ToolPolicyDecision,
     ToolRegistry,
     ToolResult,
@@ -48,6 +59,7 @@ from muad_contracts import (
     ToolRetrySafety,
 )
 from muad_contracts.skill_invocation import validate_skill_argv
+from muad_logging import get_logger
 from muad_skill_sdk.skill_resources import MAX_RESOURCE_PAGE_LINES, RESOURCE_PAGE_LINES
 
 from .mcp import (
@@ -136,18 +148,121 @@ class RegisteredTool:
     server_id: UUID | None = None
 
 
-class AgenticToolRegistry:
-    """装配结果：注册表 + 允许清单 + 每次调用的策略。"""
+class AuditWriterProtocol(Protocol):
+    """任务审核裁决落库 writer（TASK-013）：`record` 是旁路，失败不得抛出。"""
 
-    def __init__(self, registry: ToolRegistry, allowed: Mapping[str, RegisteredTool]) -> None:
+    async def record(
+        self,
+        *,
+        tool_call_id: str,
+        tool_name: str,
+        tool_kind: str,
+        allowed: bool,
+        audit: Mapping[str, Any],
+        decided_text: str | None = None,
+        arguments: Mapping[str, Any] | None = None,
+        args_hash: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        latency_ms: int | None = None,
+    ) -> None: ...
+
+
+class AgenticToolRegistry:
+    """装配结果：注册表 + 允许清单 + 每次调用的策略。
+
+    任务通道的安全边界有两层：先过冻结白名单，再过命令审核（阶段 1 统一按无人值守
+    处理：命中 block/review/unavailable 一律拒绝，不挂起等人）。
+    """
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        allowed: Mapping[str, RegisteredTool],
+        adjudication: AdjudicationPolicy | None = None,
+        *,
+        audit_writer: AuditWriterProtocol | None = None,
+    ) -> None:
         self.registry = registry
         self.allowed = dict(allowed)
+        self.adjudication = adjudication
+        self._audit_writer = audit_writer
+        # 审核拒绝记录：任务通道里出现即判任务失败（不再让 agent 用文字“收尾”成 COMPLETED）。
+        self.denied: list[str] = []
 
-    def policy(self, call: PreparedToolCall) -> ToolPolicyDecision:
+    def allowlist_decision(self, call: PreparedToolCall) -> ToolPolicyDecision:
         entry = self.allowed.get(call.tool_name)
         if entry is None:
             return ToolPolicyDecision(False, "tool is not in the frozen allowlist", TOOL_NOT_ALLOWED)
         return ToolPolicyDecision(True)
+
+    def policy(
+        self, call: PreparedToolCall
+    ) -> ToolPolicyDecision | Awaitable[ToolPolicyDecision]:
+        # 白名单先于审核：不在冻结白名单里的工具绝不触达审核后端。
+        allowlist = self.allowlist_decision(call)
+        if not allowlist.allowed or self.adjudication is None:
+            return allowlist
+        return self._adjudicated(call)
+
+    async def _adjudicated(self, call: PreparedToolCall) -> ToolPolicyDecision:
+        decision = await self.adjudication(call)  # type: ignore[misc]
+        if not decision.allowed:
+            self.denied.append(f"{call.tool_name}:{decision.error_code or 'DENIED'}")
+        audit = decision.audit
+        if audit is None:
+            return decision
+        # 结构化日志 + 落库（`runtime.tool_call_audit`，TASK-013）；字段与表三列对齐。
+        # `diagnostic_json` 结构为 {"adjudication": {"mode": ...}, ...}（audit.build_audit），
+        # mode 在嵌套的 adjudication 段里，不是顶层键。
+        diagnostic = audit.get("diagnostic_json") or {}
+        adjudication_diag = diagnostic.get("adjudication") if isinstance(diagnostic, dict) else None
+        mode = adjudication_diag.get("mode") if isinstance(adjudication_diag, dict) else None
+        if decision.allowed:
+            _LOGGER.info(
+                "task command adjudication allowed tool=%s call_id=%s decision=%s mode=%s"
+                " adjudicator=%s final_hash=%s",
+                call.tool_name,
+                call.call_id,
+                audit.get("adjudication_decision"),
+                mode,
+                audit.get("adjudicator_ref"),
+                audit.get("final_command_hash"),
+            )
+        else:
+            _LOGGER.warning(
+                "task command adjudication denied tool=%s call_id=%s decision=%s mode=%s"
+                " code=%s adjudicator=%s final_hash=%s reason=%s",
+                call.tool_name,
+                call.call_id,
+                audit.get("adjudication_decision"),
+                mode,
+                decision.error_code,
+                audit.get("adjudicator_ref"),
+                audit.get("final_command_hash"),
+                decision.reason,
+            )
+        await self._record_audit(call, decision, audit)
+        return decision
+
+    async def _record_audit(
+        self, call: PreparedToolCall, decision: ToolPolicyDecision, audit: Mapping[str, Any]
+    ) -> None:
+        """把裁决事实落 `runtime.tool_call_audit`（TASK-013）；writer 是旁路，失败不抛出。"""
+        if self._audit_writer is None:
+            return
+        entry = self.allowed.get(call.tool_name)
+        await self._audit_writer.record(
+            tool_call_id=call.call_id,
+            tool_name=call.tool_name,
+            tool_kind=getattr(entry, "source", "TOOL"),
+            allowed=decision.allowed,
+            audit=audit,
+            arguments=call.arguments,
+            args_hash=call.args_hash,
+            error_code=decision.error_code,
+            error_message="" if decision.allowed else decision.reason,
+        )
 
 
 def _utc_now() -> datetime:
@@ -264,6 +379,100 @@ def _register_task_query(
         allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
 
 
+_LOGGER = get_logger(__name__)
+
+#: 任务通道审核开关。默认关闭：不改变既有任务行为；显式开启后任务按无人值守全拒。
+TASK_ADJUDICATION_ENV = "MUAD_ADJUDICATION_TASKS_ENABLED"
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def task_adjudication_enabled() -> bool:
+    return os.environ.get(TASK_ADJUDICATION_ENV, "").strip().lower() in _TRUTHY
+
+
+def task_adjudication_settings(
+    frozen: FrozenAgenticExecution | None,
+) -> AdjudicationSettings | None:
+    """从任务快照读取冻结的审核开关；无分段时返回 None（回退 from_env）。"""
+    if frozen is None:
+        return None
+    snapshot = getattr(frozen, "snapshot", None)
+    policy = getattr(snapshot, "policy", None)
+    section = policy.get("adjudication") if isinstance(policy, dict) else None
+    if not isinstance(section, dict):
+        return None
+    return AdjudicationSettings.parse(section)
+
+
+def _unavailable_note(settings: AdjudicationSettings) -> str:
+    """审核后端不可用时任务通道的实际后果：FAIL_OPEN 放行，其余无人值守拒绝。"""
+    if settings.on_unavailable == "FAIL_OPEN":
+        return "allow without review (on_unavailable=FAIL_OPEN)"
+    return "fail closed (unattended)"
+
+
+def _build_task_adjudication(
+    registry: ToolRegistry,
+    *,
+    frozen: FrozenAgenticExecution | None = None,
+    base_policy: Callable[[PreparedToolCall], ToolPolicyDecision],
+    mcp_adjudicator: AdjudicationBackend | None = None,
+) -> AdjudicationPolicy | None:
+    """任务通道审核策略：白名单先过，再按无人值守收敛（review/block/unavailable → 拒）。"""
+    if not task_adjudication_enabled():
+        return None
+    # 优先使用任务快照冻结的开关；旧快照无分段时回退当前环境。
+    settings = task_adjudication_settings(frozen) or AdjudicationSettings.from_env()
+    if not settings.enabled:
+        return None
+    backend: AdjudicationBackend | None = None
+    if settings.backend is AdjudicationBackendKind.SO:
+        # build_so_backend 是惰性构造：路径空/库缺失都不抛，真正可用性在调用点判定。
+        backend = build_so_backend(settings.so_path)
+    elif settings.backend is AdjudicationBackendKind.BUILTIN:
+        backend = BuiltinVerifyAdjudicationBackend()
+    elif settings.backend is AdjudicationBackendKind.MCP:
+        # 由 run.py 从冻结 MCP catalog 里按 COMMAND_ADJUDICATOR 角色解析并装好；没有则不可用。
+        backend = mcp_adjudicator
+        if backend is None:
+            _LOGGER.warning(
+                "task adjudication backend=mcp has no COMMAND_ADJUDICATOR server; %s",
+                _unavailable_note(settings),
+            )
+    else:
+        _LOGGER.warning(
+            "task adjudication backend=%s not wired; %s",
+            settings.backend.value,
+            _unavailable_note(settings),
+        )
+
+    def resolve_definition(name: str) -> ToolDefinition | None:
+        try:
+            return registry.get(name)
+        except ToolNotFoundError:
+            return None
+
+    policy = AdjudicationPolicy(
+        base_policy=base_policy,
+        backend=backend,
+        adjudicator_ref=(
+            backend_adjudicator_ref(backend) if backend is not None else "task:unavailable"
+        ),
+        resolve_definition=resolve_definition,
+        settings=settings,
+        unattended=True,
+    )
+    _LOGGER.info(
+        "task adjudication enabled backend=%s ref=%s mode=%s on_unavailable=%s",
+        settings.backend.value,
+        policy.adjudicator_ref,
+        settings.mode.value,
+        settings.on_unavailable.value,
+    )
+    return policy
+
+
 def build_registry(
     frozen: FrozenAgenticExecution,
     *,
@@ -272,6 +481,8 @@ def build_registry(
     human: HumanInputPort | None = None,
     platform: ScheduledPlatformTools | None = None,
     attachments: Any = None,
+    mcp_adjudicator: AdjudicationBackend | None = None,
+    audit_writer: AuditWriterProtocol | None = None,
     outputs: ListOutputsTool | None = None,
     workspace: WorkspaceShellTool | None = None,
 ) -> AgenticToolRegistry:
@@ -282,7 +493,7 @@ def build_registry(
     registry = ToolRegistry()
     allowed: dict[str, RegisteredTool] = {}
     if not grants.agent_access:
-        return AgenticToolRegistry(registry, allowed)
+        return AgenticToolRegistry(registry, allowed, audit_writer=audit_writer)
     mcp_ids = set(grants.mcp_grants)
     _register_mcp(frozen, registry, allowed, allowlist, mcp_ids, mcp)
     _register_execute(frozen, registry, allowed, skills, workspace)
@@ -302,12 +513,19 @@ def build_registry(
         attachments.register(registry)
         for name in ("read_attachment", "view_image"):
             allowed[name] = RegisteredTool(name, f"PLATFORM:{name}", "PLATFORM")
+    result = AgenticToolRegistry(registry, allowed, audit_writer=audit_writer)
+    result.adjudication = _build_task_adjudication(
+        registry,
+        frozen=frozen,
+        base_policy=result.allowlist_decision,
+        mcp_adjudicator=mcp_adjudicator,
+    )
     if outputs is not None:
         outputs.register(registry)
         allowed[LIST_OUTPUTS_TOOL] = RegisteredTool(
             LIST_OUTPUTS_TOOL, f"PLATFORM:{LIST_OUTPUTS_TOOL}", "PLATFORM"
         )
-    return AgenticToolRegistry(registry, allowed)
+    return result
 
 
 def _register_human(
@@ -385,9 +603,18 @@ def _register_mcp(
     for server in frozen.snapshot.mcp:
         if server.server_id not in mcp_ids:
             continue
+        # 声明为裁决角色（如 COMMAND_ADJUDICATOR）的工具不暴露给模型：审核由平台在执行前强制做，
+        # 否则模型会“自审自述、审完不执行”。与 chat 侧 `_model_visible_mcp_servers` 保持一致。
+        adjudicator_tools = {
+            str(cap.get("tool"))
+            for cap in getattr(server, "capabilities", ())
+            if isinstance(cap, dict) and cap.get("role") and cap.get("tool")
+        }
         for definition in server.definitions:
             tool_name = definition.get("name")
             if not isinstance(tool_name, str) or not tool_name:
+                continue
+            if tool_name in adjudicator_tools:
                 continue
             key = allowlist_key("MCP", tool_name=tool_name, server_key=server.key)
             if key not in allowlist:
@@ -755,7 +982,9 @@ def _retry_safety(tool: SnapshotTool | None) -> ToolRetrySafety:
         return ToolRetrySafety.NON_RETRYABLE
 
 
-def policy_for(agentic: AgenticToolRegistry) -> Callable[[PreparedToolCall], ToolPolicyDecision]:
+def policy_for(
+    agentic: AgenticToolRegistry,
+) -> Callable[[PreparedToolCall], ToolPolicyDecision | Awaitable[ToolPolicyDecision]]:
     return agentic.policy
 
 

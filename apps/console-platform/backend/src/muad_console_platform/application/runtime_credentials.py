@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hmac
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from muad_api import AppError
@@ -185,3 +186,15 @@ async def resolve_runtime_credentials(
         "model": selected.to_internal_payload(),
         "mcp_servers": await _mcp_credentials(session, tenant_id, payload.mcp_server_ids),
     }
+
+
+async def resolve_mcp_credentials(
+    session: AsyncSession,
+    tenant_id: str,
+    mcp_server_ids: Sequence[uuid.UUID],
+) -> dict[str, Any]:
+    """仅解析 MCP server 认证值，不需要模型身份（供 SKILL/BATCH 审核官取密钥）。
+
+    与 `resolve_runtime_credentials` 共用 `_mcp_credentials` 的租户校验，租户外 server 直接被过滤。
+    """
+    return {"mcp_servers": await _mcp_credentials(session, tenant_id, list(mcp_server_ids))}

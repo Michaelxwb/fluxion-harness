@@ -58,6 +58,17 @@ export interface RunTimelineEvent {
     status_code?: number | null;
     latency_ms?: number | null;
   };
+  /** 工具调用被命令审核时的摘要（由审计表关联得出）；未审核时缺省。 */
+  adjudication?: {
+    decision: string | null;
+    adjudicator_ref: string | null;
+    final_command_hash: string | null;
+    reason?: string | null;
+    latency_ms?: number | null;
+    mode?: string | null;
+    on_unavailable?: string | null;
+    source?: string | null;
+  };
 }
 
 export const EVENT_DETAIL_FIELDS = [
@@ -95,6 +106,18 @@ export interface RunEventDetail {
   compaction: { layer: string; groups: number | null; bytes_saved: number | null; dropped_records: number | null; retained_from_seq: number | null }[];
   model_state: 'LINKED' | 'UNLINKED' | 'PENDING' | null;
   model_summary: ModelRunSummary | null;
+  adjudication: EventAdjudication | null;
+}
+
+export interface EventAdjudication {
+  decision: string | null;
+  source: string | null;
+  reason: string | null;
+  latency_ms: number | null;
+  mode: string | null;
+  on_unavailable: string | null;
+  adjudicator_ref: string | null;
+  final_command_hash: string | null;
 }
 
 export interface RunDetail {

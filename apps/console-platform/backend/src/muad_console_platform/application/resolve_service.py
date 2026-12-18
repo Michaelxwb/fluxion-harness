@@ -43,6 +43,7 @@ from ..infrastructure.models.control import (
 )
 from ..infrastructure.repositories.agent_access_grant_repository import AgentAccessGrantRepository
 from ..infrastructure.repositories.agent_repository import AgentRepository
+from ..infrastructure.repositories.model_credential_repository import ModelCredentialRepository
 from ..infrastructure.repositories.model_deployment_repository import ModelDeploymentRepository
 from ..infrastructure.repositories.skill_repository import SkillRepository
 from ..infrastructure.skill_validator import VALIDATION_READY
@@ -277,6 +278,7 @@ class ScheduleResolveService:
         self._grants = AgentAccessGrantRepository(session)
         self._skills = SkillRepository(session)
         self._deployments = ModelDeploymentRepository(session)
+        self._credentials = ModelCredentialRepository(session)
         self._mcp = AgentMcpService(session)
 
     async def resolve(
@@ -364,15 +366,22 @@ class ScheduleResolveService:
                 ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
             )
         members = await self._deployments.list_members(tenant_id, model.id)
+        # 冻结的是**凭证版本**：worker 解析时按 `credential.revision` 校验
+        # （runtime_credentials._frozen_selection），不是 deployment.revision；
+        # 用错源会让每个 AGENT_TURN 任务都判 MODEL_CREDENTIAL_CHANGED。
+        credentials = await self._credentials.get_many(
+            tenant_id, [member.credential_id for member in members]
+        )
         pool = [
             {
                 "deployment_id": str(member.id),
                 "credential_id": str(member.credential_id),
                 "key": member.key,
                 "weight": member.weight,
-                "revision": member.revision,
+                "revision": credentials[member.credential_id].revision,
             }
             for member in members
+            if member.credential_id in credentials
         ]
         summary_model = await self._summary_model(tenant_id, summary_ref)
         if mode is ScheduleMode.REMINDER:
