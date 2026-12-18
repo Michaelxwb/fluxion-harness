@@ -849,7 +849,7 @@
   - schedule-channel-precheck PASS exit=0
 ## TASK-012: FEAT-11 维护循环 Redis leader 与 PG 跨周期降级、连接安全与扫描指标
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005, TASK-007, TASK-010
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-11, #3.4 INV-18, #3.7.2/3.7.4; PRD FEAT-11/RULE-10; R2-04/三次评审边界2
 - **Scenarios**: E-05, S-11
@@ -892,11 +892,11 @@
 
 ### Checklist
 
-- [ ] 扩展 LeaderLease 失败原因区分；实现 PG 降级 helper 跨维护周期持有执行权 + Redis 恢复探测释放，接入三个不变量循环与主装配。
-- [ ] 实现专用连接预算与释放安全（finally 解锁、失败/取消 invalidate、池归还保证不带锁），核对容量/连接配置。
-- [ ] 接入协调 vs 业务扫描分开指标与日志，登记 CATALOG；保证无资源 ID/敏感 label。
-- [ ] 测试覆盖 E-05 全部路径（含错峰 tick 固定时间窗口累计业务扫描次数、分区 ≤2、取消/断连/恢复、保留全局单 leader 回归）。
-- [ ] 运行新增与既有 leadership/maintenance 测试并记录结果。
+- [x] 扩展 LeaderLease 失败原因区分；实现 PG 降级 helper 跨维护周期持有执行权 + Redis 恢复探测释放，接入三个不变量循环与主装配。
+- [x] 实现专用连接预算与释放安全（finally 解锁、失败/取消 invalidate、池归还保证不带锁），核对容量/连接配置。
+- [x] 接入协调 vs 业务扫描分开指标与日志，登记 CATALOG；保证无资源 ID/敏感 label。
+- [x] 测试覆盖 E-05 全部路径（含错峰 tick 固定时间窗口累计业务扫描次数、分区 ≤2、取消/断连/恢复、保留全局单 leader 回归）。
+- [x] 运行新增与既有 leadership/maintenance 测试并记录结果。
 
 ### Spec Delta
 
@@ -907,13 +907,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T19:01:22.420Z] started tests=08fa06cf9b9f
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T19:14:13.447Z PASS commands=1/1 executed=1 deduped=0 elapsed=17598ms tests=08fa06cf9b9f head=6b8f7d546711 dirty=1
+  - maintenance-leader-fallback PASS exit=0
 ## TASK-013: FEAT-12 确认预览展示模式、执行内容与业务名称依赖
 
 - **Status**: draft

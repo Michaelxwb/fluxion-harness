@@ -113,6 +113,9 @@ SCHEDULE_LOG_FIELDS: Final = frozenset(
         "entry_count",
         "attempt",
         "duration_ms",
+        "loop",
+        "runner",
+        "source",
     }
 )
 
@@ -463,6 +466,20 @@ def record_latency(
 def record_label(name: str, label: str, value: str) -> None:
     """记一次只带**一个**自定义 label 的目录计数（如 `reason`）；label 名与值都必须封闭。"""
     inc_counter(name, 1, {label: value})
+
+
+def record_maintenance_coordination(source: str, outcome: str) -> None:
+    """记一次维护 leader 协调动作（Redis / PG try-lock / unlock）；与业务扫描分开。"""
+    inc_counter(
+        MAINTENANCE_LEADER_COORDINATION_METRIC,
+        1,
+        {"source": source, "outcome": outcome},
+    )
+
+
+def record_maintenance_scan(loop: str, runner: str) -> None:
+    """记一次真实维护业务扫描及执行者（redis / pg_fallback 闭集）。"""
+    inc_counter(MAINTENANCE_SCAN_METRIC, 1, {"loop": loop, "runner": runner})
 
 
 def record_workspace_cleanup(status: WorkspaceCleanupStatus, amount: int = 1) -> None:

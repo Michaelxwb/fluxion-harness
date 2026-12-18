@@ -25,7 +25,7 @@ from muad_common.leader_election import LeaderElector
 from muad_contracts import HumanInteractionStatus, TaskStatus, TerminalStatus
 from muad_logging import get_logger
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.batch_fanin import settle_child
 from ..application.task_events import EntityType, TaskEventSeed, TaskEventType, append_events
@@ -33,6 +33,7 @@ from ..application.terminal_tasks import TerminalChange, lock_task_tree, write_t
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import TaskExecution, TaskHumanInteraction
 from ..metrics import TASK_HUMAN_TIMEOUT_METRIC, increment, record_loop_tick
+from .leader_fallback import run_maintenance_loop
 
 logger = get_logger("muad_agent_worker.worker.human_timeouts")
 
@@ -213,33 +214,33 @@ class HumanTimeoutLoop:
         interval_sec: int,
         leader: LeaderElector | None = None,
         owner: str = "worker",
+        fallback_engine: AsyncEngine | None = None,
     ) -> None:
         self._sweeper = sweeper
         self._interval_sec = interval_sec
         self._leader = leader
         self._owner = owner
+        self._fallback_engine = fallback_engine
 
     async def run_forever(self) -> None:
-        from muad_common.leader_election import leader_lease
+        async def tick() -> None:
+            try:
+                await self._sweeper.sweep()
+            except Exception:
+                logger.exception("human_timeout_sweep_failed")
+                record_loop_tick("worker.human_timeouts", "failed")
+                raise
+            else:
+                record_loop_tick("worker.human_timeouts", "ok")
 
-        lease = leader_lease(
-            self._leader, loop_name="worker.human_timeouts", owner=self._owner
+        await run_maintenance_loop(
+            loop_name="worker.human_timeouts",
+            owner=self._owner,
+            interval_sec=self._interval_sec,
+            work=tick,
+            leader=self._leader,
+            fallback_engine=self._fallback_engine,
         )
-        try:
-            while True:
-                if await lease.ensure():
-                    try:
-                        await self._sweeper.sweep()
-                    except Exception:
-                        logger.exception("human_timeout_sweep_failed")
-                        record_loop_tick("worker.human_timeouts", "failed")
-                    else:
-                        record_loop_tick("worker.human_timeouts", "ok")
-                else:
-                    record_loop_tick("worker.human_timeouts", "ok")
-                await lease.sleep(self._interval_sec)
-        finally:
-            await lease.release()
 
 
 __all__ = [

@@ -50,6 +50,9 @@ class LeaderUnavailable(RuntimeError):
     """Redis 不可用/协议错误：leader 维护循环必须跳过并告警。"""
 
 
+LeaderFailure = Literal["unavailable", "held", "lost"]
+
+
 class LeaderElector(Protocol):
     async def acquire(
         self, *, loop_name: str, scope: str, owner: str, ttl_ms: int
@@ -177,6 +180,7 @@ def default_owner() -> str:
 __all__ = [
     "LEADER_KEY_PREFIX",
     "LeaderElector",
+    "LeaderFailure",
     "LeaderLease",
     "LeaderUnavailable",
     "NullLeaderElector",
@@ -198,6 +202,8 @@ class LeaderLease:
     owner: str
     ttl_ms: int = 30_000
     _held: bool = False
+    #: 最近一次失败原因：区分 Redis 不可用与他人持有/失去租约（降级路径据此决策）。
+    last_failure: LeaderFailure | None = None
 
     @property
     def held(self) -> bool:
@@ -214,17 +220,20 @@ class LeaderLease:
                 ttl_ms=self.ttl_ms,
             )
         except LeaderUnavailable as exc:
+            self.last_failure = "unavailable"
             logger.warning(
                 "maintenance_leader_unavailable",
                 extra={"loop": self.loop_name, "error_type": type(exc).__name__},
             )
             return False
         if not acquired:
+            self.last_failure = "held"
             logger.debug(
                 "maintenance_leader_skipped",
                 extra={"loop": self.loop_name, "scope": self.scope},
             )
             return False
+        self.last_failure = None
         self._held = True
         return True
 
@@ -265,17 +274,21 @@ class LeaderLease:
                 ttl_ms=self.ttl_ms,
             )
         except LeaderUnavailable as exc:
+            self.last_failure = "unavailable"
             logger.warning(
                 "maintenance_leader_unavailable",
                 extra={"loop": self.loop_name, "error_type": type(exc).__name__},
             )
             return False
         if not renewed:
+            self.last_failure = "lost"
             logger.warning(
                 "maintenance_leader_lost",
                 extra={"loop": self.loop_name, "scope": self.scope},
             )
             self._held = False
+        else:
+            self.last_failure = None
         return renewed
 
     async def release(self) -> None:
@@ -289,6 +302,7 @@ class LeaderLease:
                 owner=self.owner,
             )
         except LeaderUnavailable:
+            self.last_failure = "unavailable"
             logger.warning(
                 "maintenance_leader_release_failed",
                 extra={"loop": self.loop_name},

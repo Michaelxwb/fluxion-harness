@@ -112,6 +112,9 @@ ALLOWED_LABEL_NAMES = frozenset(
         "loop",
         "mode",
         "code",
+        # 调度领取/维护降级的封闭结果与执行者枚举。
+        "outcome",
+        "runner",
     }
 )
 SENSITIVE_LABEL_MARKERS = (

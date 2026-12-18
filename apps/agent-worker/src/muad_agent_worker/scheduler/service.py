@@ -36,7 +36,7 @@ from muad_contracts import (
 from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.batch_fanin import settle_child
 from ..application.platform_settings import resolve_platform_settings
@@ -80,6 +80,7 @@ from ..metrics import (
     record_outcome,
     structured_log_fields,
 )
+from ..worker.leader_fallback import run_maintenance_loop
 from .client import ScheduleMaterialsProtocol
 from .fire import (
     PRECHECK_RACED_ALLOW,
@@ -234,6 +235,7 @@ class SchedulerLoop:
         settings_client: PlatformSettingsClient | None = None,
         leader: LeaderElector | None = None,
         owner: str = "worker",
+        fallback_engine: AsyncEngine | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._materials = materials
@@ -246,6 +248,7 @@ class SchedulerLoop:
         self._last_sweep_at: datetime | None = None
         self._leader = leader
         self._owner = owner
+        self._fallback_engine = fallback_engine
 
     async def run_forever(self) -> None:
         """两个**互相独立**的循环：到期 Schedule 的执行，与 deadline sweep。
@@ -280,27 +283,25 @@ class SchedulerLoop:
             await asyncio.sleep(self._settings.scheduler_poll_interval_sec)
 
     async def run_sweep_forever(self) -> None:
-        """leader-only deadline sweep：与到期扫描并列，慢的外部解析不推迟期限收尾。"""
-        from muad_common.leader_election import leader_lease
+        """deadline sweep：与到期扫描并列；Redis leader 优先，不可用时 PG 降级（FEAT-11）。"""
+        async def tick() -> None:
+            try:
+                await self.sweep_deadlines_if_due()
+            except Exception:
+                logger.exception("deadline_sweep_tick_failed")
+                record_loop_tick("worker.scheduler.deadline", "failed")
+                raise
+            else:
+                record_loop_tick("worker.scheduler.deadline", "ok")
 
-        lease = leader_lease(
-            self._leader, loop_name="worker.scheduler.deadline", owner=self._owner
+        await run_maintenance_loop(
+            loop_name="worker.scheduler.deadline",
+            owner=self._owner,
+            interval_sec=self._settings.scheduler_poll_interval_sec,
+            work=tick,
+            leader=self._leader,
+            fallback_engine=self._fallback_engine,
         )
-        try:
-            while True:
-                if await lease.ensure():
-                    try:
-                        await self.sweep_deadlines_if_due()
-                    except Exception:
-                        logger.exception("deadline_sweep_tick_failed")
-                        record_loop_tick("worker.scheduler.deadline", "failed")
-                    else:
-                        record_loop_tick("worker.scheduler.deadline", "ok")
-                else:
-                    record_loop_tick("worker.scheduler.deadline", "ok")
-                await lease.sleep(self._settings.scheduler_poll_interval_sec)
-        finally:
-            await lease.release()
 
     async def _pg_clock(self) -> datetime:
         """PG 服务端时钟：Schedule 触发、misfire 宽限与 Task 期限冻结的裁决时钟（B-235）。"""

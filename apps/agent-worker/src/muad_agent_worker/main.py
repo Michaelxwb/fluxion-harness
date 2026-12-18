@@ -21,7 +21,7 @@ from muad_common.leader_election import LeaderElector, build_leader_elector
 from muad_contracts import ScheduleStatus, TaskStatus
 from muad_logging import configure_logging, get_logger
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .api.admin_results import router as admin_results_router
 from .api.admin_schedules import router as admin_schedules_router
@@ -69,6 +69,7 @@ from .results.dispatcher import ResultDispatcher, ResultDispatchPolicy
 from .scheduler.client import ConsoleResolveClient
 from .scheduler.service import SchedulerLoop
 from .worker.human_timeouts import HumanTimeoutLoop, HumanTimeoutSweeper
+from .worker.leader_fallback import build_maintenance_fallback_engine
 from .worker.service import WorkerLoop, default_instance_id
 from .worker.supervision import LoopBody, LoopSupervisor
 from .worker.workspace_maintenance import WorkspaceMaintenanceLoop
@@ -113,6 +114,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         settings.redis_url, mode=settings.redis_mode, seeds=_seeds
     )
     app.state.leader_elector = leader
+    # 三个不变量维护循环的 PG 降级专用连接预算（独立于业务池，NullPool，每副本每 loop ≤1）。
+    fallback_engine = build_maintenance_fallback_engine(settings)
+    app.state.maintenance_fallback_engine = fallback_engine
     # Redis 只是低延迟 hint：不可用时降级为 PG 扫描，不阻塞就绪；仅作为诊断详情上报。
     app.state.wakeup_mode = "redis" if isinstance(wakeup_notifier, RedisWakeupNotifier) else "disabled"
     # 出站分池：预算唯一来源是启动设置（§3.7），装配根建、装配根关，调用方只借用（TASK-095）。
@@ -148,6 +152,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             wakeup_listener,
             agentic_mcp,
             leader,
+            fallback_engine=fallback_engine,
         )
         supervisor.start()
         background.append(asyncio.create_task(_db_counters_loop(), name="worker.db_counters"))
@@ -173,6 +178,9 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await agentic_mcp.aclose()
         await pools.aclose()
         app.state.http_pools = None
+    if fallback_engine is not None:
+        await fallback_engine.dispose()
+    app.state.maintenance_fallback_engine = None
     await dispose_engine()
     # 测试/同进程重入不继承上一轮启动快照；生产退出后进程即结束。
     app.state.settings = None
@@ -194,6 +202,8 @@ def _start_background(
     wakeup_listener: WakeupListener,
     agentic_mcp: httpx.AsyncClient,
     leader: LeaderElector,
+    *,
+    fallback_engine: AsyncEngine | None = None,
 ) -> LoopSupervisor:
     """装配各**独立**循环并交给监督器：领取、维护（回收）、调度、投递、结果发件互不排队尾。
 
@@ -228,6 +238,7 @@ def _start_background(
         artifacts=artifacts,
         instance_id=instance_id,
         leader=leader,
+        fallback_engine=fallback_engine,
     )
     # 有界任务槽：上限来自每进程启动配置（§3.7 WORKER_EXECUTION_CONCURRENCY），装配根注入。
     app.state.worker_loop = worker
@@ -242,6 +253,7 @@ def _start_background(
         settings_client=settings_client,
         leader=leader,
         owner=instance_id,
+        fallback_engine=fallback_engine,
     )
     app.state.scheduler_loop = scheduler
     delivery = DeliveryLoop(
@@ -280,6 +292,7 @@ def _start_background(
         interval_sec=settings.task_deadline_sweep_interval_sec,
         leader=leader,
         owner=instance_id,
+        fallback_engine=fallback_engine,
     )
     app.state.human_timeout_loop = human_timeouts
     # 调度历史保留清理：独立节拍（与 Runtime 的保留循环同一维护节拍来源），

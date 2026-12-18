@@ -34,7 +34,7 @@ from muad_contracts import (
 from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, func, insert, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.agentic.artifacts import preview_head_tail
 from ..application.agentic.async_results import (
@@ -102,6 +102,7 @@ from .execution_outcomes import (
     interpret_execution,
 )
 from .executor import SkillTaskExecutor, TaskExecutionError, TaskExecutorProtocol
+from .leader_fallback import run_maintenance_loop
 from .reminder import ReminderExecutor
 
 logger = get_logger(__name__)
@@ -350,6 +351,7 @@ class WorkerLoop:
         operations: OperationReader | None = None,
         artifacts: TaskArtifactClient | None = None,
         leader: LeaderElector | None = None,
+        fallback_engine: AsyncEngine | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or SharedSettings()
@@ -358,6 +360,7 @@ class WorkerLoop:
         #: 大结果外置端口：Skill 路径也在终态事务前写内部 TOOL_RESULT Artifact（可缺席）。
         self._artifacts = artifacts
         self._leader = leader
+        self._fallback_engine = fallback_engine
         self._claimer = claimer or TaskClaimer(session_factory, self._settings)
         self._instance_id = instance_id or default_instance_id()
         self._cancel_hints: CancelHintStore = cancel_hints or NullCancelHintStore()
@@ -476,31 +479,27 @@ class WorkerLoop:
             await asyncio.sleep(self._settings.worker_poll_interval_sec)
 
     async def run_maintenance_forever(self) -> None:
-        """纯维护回收循环：leader-only（Redis 不可用/失约跳过并告警），保留有界独立节拍。"""
-        from muad_common.leader_election import leader_lease
+        """纯维护回收循环：Redis leader 优先，不可用时 PG 降级跨周期持有（FEAT-11）。"""
+        async def tick() -> None:
+            try:
+                await self.reclaim_expired()
+            except Exception:
+                logger.exception("worker_maintenance_reclaim_failed")
+                record_outcome(MAINTENANCE_METRIC, "failed")
+                record_loop_tick("worker.maintenance", "failed")
+                raise
+            else:
+                record_outcome(MAINTENANCE_METRIC, "ok")
+                record_loop_tick("worker.maintenance", "ok")
 
-        lease = leader_lease(
-            self._leader,
+        await run_maintenance_loop(
             loop_name="worker.maintenance",
             owner=self._instance_id,
+            interval_sec=self._settings.run_reaper_interval_sec,
+            work=tick,
+            leader=self._leader,
+            fallback_engine=self._fallback_engine,
         )
-        try:
-            while True:
-                if await lease.ensure():
-                    try:
-                        await self.reclaim_expired()
-                    except Exception:
-                        logger.exception("worker_maintenance_reclaim_failed")
-                        record_outcome(MAINTENANCE_METRIC, "failed")
-                        record_loop_tick("worker.maintenance", "failed")
-                    else:
-                        record_outcome(MAINTENANCE_METRIC, "ok")
-                        record_loop_tick("worker.maintenance", "ok")
-                else:
-                    record_loop_tick("worker.maintenance", "ok")
-                await lease.sleep(self._settings.run_reaper_interval_sec)
-        finally:
-            await lease.release()
 
     async def run_async_sweep_forever(self) -> None:
         """异步结果的周期补扫：与领取/维护/调度各自独立的节拍（design §3.1.5 第 4 条）。
