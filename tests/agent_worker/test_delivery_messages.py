@@ -65,6 +65,29 @@ def test_failed_and_deadline_and_cancelled_messages() -> None:
     assert cancelled == "后台任务已取消：A 客户周报", "未知 locale 回落 zh-CN"
 
 
+def test_failed_task_keeps_partial_result_summary() -> None:
+    """审核拒绝先保存部分结果：失败投递也要带上已产出的摘要，而不是只剩错误码。"""
+    text = build_delivery_message(
+        _task(
+            status="FAILED",
+            error_code="COMMAND_BLOCKED",
+            error_message="adjudication denied tool call(s): execute",
+            result_json={
+                "text": "已完成 30.30.12.2 的排查结论",
+                "denied": ["execute:COMMAND_BLOCKED"],
+                "partial": True,
+            },
+        ),
+        "zh-CN",
+        title="A 客户周报",
+    ).text
+    assert text == (
+        "后台任务失败：A 客户周报\n"
+        "原因：COMMAND_BLOCKED adjudication denied tool call(s): execute\n"
+        "已保留部分结果：已完成 30.30.12.2 的排查结论"
+    )
+
+
 def test_task_title_prefers_schedule_name_then_reminder_text() -> None:
     assert task_title(_task(), "A 客户周报", "zh-CN") == "A 客户周报"
     assert (

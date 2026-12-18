@@ -528,10 +528,13 @@ async def execute_agentic(
         )
     if agentic_tools.denied:
         # 任务通道：工具被审核拒绝（review/block → deny）即判任务失败，不允许 agent 用文字“收尾”成 COMPLETED。
+        # 但拒绝前的产出不能丢：把已生成的正文与拒绝摘要放进失败结果，终态仍按 COMMAND_BLOCKED 落库。
+        denied = list(agentic_tools.denied)
         raise AgenticError(
             "COMMAND_BLOCKED",
-            "adjudication denied tool call(s): " + ", ".join(agentic_tools.denied[:5]),
+            "adjudication denied tool call(s): " + ", ".join(denied[:5]),
             retryable=False,
+            result=_denied_partial_result(result, denied, result_status=recorder.status),
         )
     final_text = result.final_text
     final_status = recorder.status
@@ -554,6 +557,30 @@ async def execute_agentic(
         last_failure=result.last_failure,
         result_status=final_status if result.status is AgentRunStatus.COMPLETED else None,
     )
+
+
+def _denied_partial_result(
+    result: AgentRunResult, denied: Sequence[str], *, result_status: str | None
+) -> dict[str, object]:
+    """审核拒绝前的部分结果：报告正文与拒绝摘要随失败一起落库，不整单丢弃。
+
+    拒绝是任务级失败，但已生成的正文仍有交付价值：终态 `result_json` 保留它，
+    任务中心/投递正文都能看到"做到哪一步、为什么停"。
+    """
+    text = user_visible_text(result.final_text, status=result_status)
+    if not text.strip():
+        text = "部分工具调用因审核被拒绝，执行已中止，未生成完整报告。"
+    return {
+        "text": text,
+        "denied": list(denied),
+        "turns": result.turns,
+        "tool_calls": result.tool_calls,
+        "usage": {
+            "input_tokens": result.usage.input_tokens,
+            "output_tokens": result.usage.output_tokens,
+        },
+        "partial": True,
+    }
 
 
 async def _has_output_artifacts(deps: AgenticDependencies, task: Any) -> bool:

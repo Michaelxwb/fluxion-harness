@@ -84,6 +84,7 @@ from ..metrics import (
     record_loop_tick,
     record_outcome,
 )
+from ..metrics import record_counter as _record_adjudication_counter
 from ..scheduler.service import TASK_DEADLINE_EXCEEDED
 from .async_sweep import AsyncResultSweeper
 from .claimer import TaskClaimer
@@ -99,7 +100,6 @@ from .execution_outcomes import (
 )
 from .executor import SkillTaskExecutor, TaskExecutionError, TaskExecutorProtocol
 from .reminder import ReminderExecutor
-from ..metrics import record_counter as _record_adjudication_counter
 
 
 def _record_adjudication_metric(name: str, amount: float, labels: dict[str, str]) -> None:
@@ -612,7 +612,9 @@ class WorkerLoop:
             raise
         except Exception as exc:
             await self._stop_heartbeat(heartbeat)
-            await self._handle_failure(task, exc, now=now)
+            # 执行器在失败前产出的部分结果（如审核拒绝前的报告正文）随错误一起收尾，不整单丢弃。
+            partial = exc.result if isinstance(exc, TaskExecutionError) else None
+            await self._handle_failure(task, exc, now=now, result=partial)
             return False
         await self._stop_heartbeat(heartbeat)
         # 截止判定用**执行真正结束的时刻**，不是本轮 tick 的起点——Skill 可能跑了五分钟。

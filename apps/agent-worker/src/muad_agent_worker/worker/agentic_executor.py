@@ -137,7 +137,9 @@ class AgenticTaskExecutor:
             code = getattr(exc, "code", "MODEL_UNAVAILABLE")
             raise TaskExecutionError(code, str(exc), retryable=False) from exc
         except AgenticError as exc:
-            raise TaskExecutionError(exc.code, exc.message, retryable=exc.retryable) from exc
+            raise TaskExecutionError(
+                exc.code, exc.message, retryable=exc.retryable, result=exc.result
+            ) from exc
         except (MeteringUnavailable, IdentityUnavailable) as exc:
             raise TaskExecutionError("EGRESS_METERING_UNAVAILABLE", str(exc), retryable=False) from exc
         except TaskOperationError as exc:

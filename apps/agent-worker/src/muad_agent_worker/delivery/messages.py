@@ -38,6 +38,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "batch": "共 {total} 项：成功 {succeeded}，失败 {failed}，取消 {cancelled}",
         "artifact": "完整结果见附件：{artifact_id}",
         "failed": "后台任务失败：{title}\n原因：{code} {message}",
+        "partial": "已保留部分结果：{summary}",
         "deadline": "后台任务超过截止时间未完成：{title}",
         "cancelled": "后台任务已取消：{title}",
         "question_short": "任务「{title}」需要你确认；请到任务中心查看并回答，也可以直接问我任务进展。",
@@ -48,6 +49,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "batch": "{total} items: {succeeded} succeeded, {failed} failed, {cancelled} cancelled",
         "artifact": "Full result attached: {artifact_id}",
         "failed": "Background task failed: {title}\nReason: {code} {message}",
+        "partial": "Partial result kept: {summary}",
         "deadline": "Background task missed its deadline: {title}",
         "cancelled": "Background task cancelled: {title}",
         "question_short": (
@@ -122,10 +124,18 @@ def build_delivery_message(
         if task.error_code == DEADLINE_CODE:
             return DeliveryMessage(text=texts["deadline"].format(title=title))
         message = _truncate(task.error_message or "", MAX_ERROR_CHARS)
-        text = texts["failed"].format(
-            title=title, code=task.error_code or "UNKNOWN", message=message
-        )
-        return DeliveryMessage(text=text.strip())
+        lines = [
+            texts["failed"].format(
+                title=title, code=task.error_code or "UNKNOWN", message=message
+            )
+        ]
+        partial = task.result_json if isinstance(task.result_json, Mapping) else None
+        if partial is not None and partial.get("partial") is True:
+            # 失败前已产出的部分结果不只留在库里：投递正文也给用户看到摘要。
+            summary = _result_summary(partial, texts)
+            if summary:
+                lines.append(texts["partial"].format(summary=summary))
+        return DeliveryMessage(text="\n".join(lines).strip())
     return DeliveryMessage(text=texts["cancelled"].format(title=title))
 
 

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from muad_agent_core.adjudication import normalize_risk
 from muad_agent_core.sandbox import (
     WorkspaceDeleting,
     WorkspaceLease,
@@ -25,7 +26,6 @@ from muad_agent_core.skill import (
     SkillExecutor,
     build_sandboxed_skill_executor,
 )
-from muad_agent_core.adjudication import normalize_risk
 from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import load_review_archive, review_target
@@ -54,8 +54,6 @@ from ..application.batch_fanout import (
     BatchPlanError,
     FanoutSummary,
 )
-from muad_agent_core.adjudication import normalize_risk
-
 from ..application.skill_command_adjudication import (
     SkillCommandAdjudicatorProtocol,
     raise_run_effective_risk,
@@ -108,11 +106,13 @@ class TaskExecutionError(Exception):
         *,
         retryable: bool | None = None,
         platform_sessions: dict[str, object] | None = None,
+        result: dict[str, object] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = code not in NON_RETRYABLE_CODES if retryable is None else retryable
         self.platform_sessions = platform_sessions
+        self.result = result
 
 
 def task_env(task: TaskExecution) -> dict[str, str]:
