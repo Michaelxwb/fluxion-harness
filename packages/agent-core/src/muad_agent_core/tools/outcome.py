@@ -16,8 +16,22 @@ from enum import StrEnum
 from typing import Any, Literal, cast
 
 from muad_contracts.skill_results import SkillBusinessConclusion, SkillCallStatus
-from muad_contracts.tool_events import ToolEventOutcome
+from muad_contracts.tool_events import (
+    ToolEventArtifactRef,
+    ToolEventDeliveryFact,
+    ToolEventOutcome,
+    ToolEventRegistrationFailure,
+)
 from muad_logging.redaction import redact_text
+
+SKILL_STDOUT_LIMIT = "SKILL_STDOUT_LIMIT"
+SANDBOX_OUTPUT_LIMIT = "SANDBOX_OUTPUT_LIMIT"
+SKILL_OUTPUT_PATH_INVALID = "SKILL_OUTPUT_PATH_INVALID"
+OUTPUT_NOTICE_MESSAGES: Mapping[str, str] = {
+    SKILL_STDOUT_LIMIT: "Skill standard output or error output exceeded the allowed limit.",
+    SANDBOX_OUTPUT_LIMIT: "Skill output directory exceeded the allowed limit.",
+    SKILL_OUTPUT_PATH_INVALID: "Skill output path is invalid or unsafe.",
+}
 
 TOOL_FAILED_CODE = "TOOL_FAILED"
 SKILL_FAILED_CODE = "SKILL_EXECUTION_FAILED"
@@ -146,6 +160,187 @@ class ExecutionEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class FailureArtifactRef:
+    """本次输出边界失败调用产生且完整性可证明的中立产物引用。"""
+
+    artifact_id: str
+    version: str
+    checksum: str
+    tool_call_id: str
+
+    def as_payload(self) -> dict[str, str]:
+        return {
+            "artifact_id": self.artifact_id,
+            "version": self.version,
+            "checksum": self.checksum,
+            "tool_call_id": self.tool_call_id,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: object) -> FailureArtifactRef | None:
+        if not isinstance(payload, Mapping):
+            return None
+        values = {
+            key: payload.get(key)
+            for key in ("artifact_id", "version", "checksum", "tool_call_id")
+        }
+        if not all(isinstance(value, str) and value for value in values.values()):
+            return None
+        return cls(
+            artifact_id=cast(str, values["artifact_id"]),
+            version=cast(str, values["version"]),
+            checksum=cast(str, values["checksum"]),
+            tool_call_id=cast(str, values["tool_call_id"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryFact:
+    """中立交付事实：Runtime deliver_artifact 回传，Agent Core 只消费数据。"""
+
+    tool_call_id: str
+    artifact_id: str
+    version: str
+    checksum: str
+    confirmed: bool
+    outcome: str = ""
+
+    @property
+    def delivery_outcome(self) -> str:
+        return self.outcome
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "tool_call_id": self.tool_call_id,
+            "artifact_id": self.artifact_id,
+            "version": self.version,
+            "checksum": self.checksum,
+            "confirmed": self.confirmed,
+            "outcome": self.outcome,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: object) -> DeliveryFact | None:
+        if not isinstance(payload, Mapping):
+            return None
+        tool_call_id = payload.get("tool_call_id")
+        artifact_id = payload.get("artifact_id")
+        version = payload.get("version")
+        checksum = payload.get("checksum")
+        confirmed = payload.get("confirmed")
+        outcome = payload.get("outcome")
+        if (
+            not all(
+                isinstance(value, str) and value
+                for value in (tool_call_id, artifact_id, version, checksum)
+            )
+            or not isinstance(confirmed, bool)
+        ):
+            return None
+        return cls(
+            tool_call_id=cast(str, tool_call_id),
+            artifact_id=cast(str, artifact_id),
+            version=cast(str, version),
+            checksum=cast(str, checksum),
+            confirmed=confirmed,
+            outcome=outcome if isinstance(outcome, str) else "",
+        )
+
+
+_AUDIT_OWNER_VALUES = frozenset({"USER", "ADMIN", "NONE"})
+_AUDIT_MESSAGE_SOURCES = frozenset({"PLATFORM", "CATALOG", "LOCAL"})
+_AUDIT_GATE_REASONS = frozenset({"BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED"})
+_AUDIT_OUTPUT_NOTICES = frozenset(
+    {
+        "SKILL_STDOUT_LIMIT",
+        "SANDBOX_OUTPUT_LIMIT",
+        "SKILL_OUTPUT_PATH_INVALID",
+        "SANDBOX_START_FAILED",
+    }
+)
+_AUDIT_PROFILE_CAUSES = frozenset({"CONTRACT", "TRUNCATION"})
+
+
+def _safe_diagnostic_code(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 128
+        and all(
+            char.isupper() or char.isdigit() or char in {"_", "-"} for char in value
+        )
+    )
+
+
+def project_diagnostic(raw: object) -> dict[str, Any] | None:
+    """Closed allowlist for public tool diagnostics (audit/events/export)."""
+    if not isinstance(raw, Mapping):
+        return None
+    diagnostic: dict[str, Any] = {}
+    detail = raw.get("detail")
+    if isinstance(detail, Mapping) and detail:
+        diagnostic["detail"] = dict(detail)
+    owner = raw.get("action_owner")
+    if isinstance(owner, str) and owner in _AUDIT_OWNER_VALUES:
+        diagnostic["action_owner"] = owner
+    hint_known = raw.get("hint_known")
+    if isinstance(hint_known, bool):
+        diagnostic["hint_known"] = hint_known
+    source = raw.get("message_source")
+    if isinstance(source, str) and source in _AUDIT_MESSAGE_SOURCES:
+        diagnostic["message_source"] = source
+    gate = raw.get("gate_reason")
+    if isinstance(gate, str) and gate in _AUDIT_GATE_REASONS:
+        diagnostic["gate_reason"] = gate
+    for key in ("trigger_tool_call_id", "source_tool_call_id", "source_attempt"):
+        value = raw.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 128:
+            diagnostic[key] = value
+    notice = raw.get("output_notice")
+    if isinstance(notice, str) and notice in _AUDIT_OUTPUT_NOTICES:
+        diagnostic["output_notice"] = notice
+    truncated = raw.get("output_truncated")
+    if isinstance(truncated, bool):
+        diagnostic["output_truncated"] = truncated
+    cause = raw.get("profile_failure_cause")
+    if isinstance(cause, str) and cause in _AUDIT_PROFILE_CAUSES:
+        diagnostic["profile_failure_cause"] = cause
+    result_code = raw.get("result_error_code")
+    if _safe_diagnostic_code(result_code):
+        diagnostic["result_error_code"] = result_code
+    required_count = raw.get("required_count")
+    if (
+        isinstance(required_count, int)
+        and not isinstance(required_count, bool)
+        and required_count >= 0
+    ):
+        diagnostic["required_count"] = required_count
+    all_registered = raw.get("all_required_registered")
+    if isinstance(all_registered, bool):
+        diagnostic["all_required_registered"] = all_registered
+    failures = raw.get("registration_failures")
+    if isinstance(failures, (list, tuple)) and 0 < len(failures) <= 32:
+        projected: list[dict[str, str]] = []
+        for item in failures:
+            if not isinstance(item, Mapping):
+                continue
+            relative_path = item.get("relative_path")
+            error_code = item.get("error_code")
+            if (
+                isinstance(relative_path, str)
+                and _safe_diagnostic_code(error_code)
+            ):
+                projected.append(
+                    {
+                        "relative_path": redact_text(relative_path)[:512],
+                        "error_code": str(error_code),
+                    }
+                )
+        if projected:
+            diagnostic["registration_failures"] = projected
+    return diagnostic or None
+
+
+@dataclass(frozen=True, slots=True)
 class ExecutionOutcome:
     call_id: str = ""
     tool_name: str = ""
@@ -161,6 +356,17 @@ class ExecutionOutcome:
     execution_status: SkillCallStatus | None = None
     review_progress: tuple[str, int, int] | None = None
     customer_options: tuple[dict[str, str], ...] = ()
+    #: 输出边界失败的中立产物引用/必需产物登记完整性（不依赖 Runtime 私有类型）。
+    artifact_refs: tuple[FailureArtifactRef, ...] = ()
+    required_count: int = 0
+    all_required_registered: bool = False
+    registration_failures: tuple[dict[str, str], ...] = ()
+    #: `deliver_artifact` 确认交付事实；只有它参与输出失败的 pending 解除。
+    delivery_fact: DeliveryFact | None = None
+
+    @property
+    def failure_artifacts(self) -> tuple[FailureArtifactRef, ...]:
+        return self.artifact_refs
 
     @property
     def is_failure(self) -> bool:
@@ -183,6 +389,11 @@ class ExecutionOutcome:
             execution_status=self.execution_status,
             review_progress=self.review_progress,
             customer_options=self.customer_options,
+            artifact_refs=self.artifact_refs,
+            required_count=self.required_count,
+            all_required_registered=self.all_required_registered,
+            registration_failures=self.registration_failures,
+            delivery_fact=self.delivery_fact,
         )
 
 
@@ -198,6 +409,7 @@ def tool_event_outcome(outcome: ExecutionOutcome) -> ToolEventOutcome:
         business_status=outcome.business_status.value,
         failure_layer=outcome.failure_layer.value,
         error_code=outcome.error_code,
+        error_message=outcome.error_message[:1024],
         retryable=outcome.retryable,
         agent_disposition=control.agent_disposition.value,
         retry_disposition=control.retry_disposition.value,
@@ -227,6 +439,28 @@ def tool_event_outcome(outcome: ExecutionOutcome) -> ToolEventOutcome:
             else None
         ),
         hint_known=hint_known if isinstance(hint_known, bool) else None,
+        artifact_refs=tuple(
+            ToolEventArtifactRef(**item.as_payload()) for item in outcome.artifact_refs
+        ),
+        required_count=outcome.required_count,
+        all_required_registered=outcome.all_required_registered,
+        registration_failures=tuple(
+            ToolEventRegistrationFailure(**dict(item))
+            for item in outcome.registration_failures
+        ),
+        delivery_fact=(
+            ToolEventDeliveryFact(
+                tool_call_id=outcome.delivery_fact.tool_call_id,
+                artifact_id=outcome.delivery_fact.artifact_id,
+                version=outcome.delivery_fact.version,
+                checksum=outcome.delivery_fact.checksum,
+                confirmed=outcome.delivery_fact.confirmed,
+                outcome=outcome.delivery_fact.outcome,
+            )
+            if outcome.delivery_fact is not None
+            else None
+        ),
+        diagnostic=project_diagnostic(outcome.evidence.diagnostic),
     )
 
 
@@ -266,6 +500,7 @@ def evidence_for(
     *texts: str,
     output_truncated: bool = False,
     artifact_id: str | None = None,
+    diagnostic: Mapping[str, object] | None = None,
     limit_bytes: int = DEFAULT_EVIDENCE_PREVIEW_BYTES,
 ) -> ExecutionEvidence:
     """按给定顺序取第一段非空文本作为预览（失败优先 stderr，其次 stdout）。"""
@@ -278,6 +513,7 @@ def evidence_for(
         preview=preview,
         output_truncated=output_truncated,
         artifact_id=artifact_id,
+        diagnostic=dict(diagnostic) if diagnostic else None,
     )
 
 
@@ -486,6 +722,30 @@ def _customer_options(result: object) -> tuple[dict[str, str], ...]:
     )
 
 
+def _skill_output_diagnostic(
+    *,
+    output_notice: str | None,
+    output_truncated: bool,
+    profile_failure_cause: str | None,
+    result_error_code: str | None,
+) -> dict[str, object] | None:
+    if not (
+        output_notice is not None
+        or profile_failure_cause is not None
+        or result_error_code is not None
+        or output_truncated
+    ):
+        return None
+    diagnostic: dict[str, object] = {"output_truncated": bool(output_truncated)}
+    if output_notice is not None:
+        diagnostic["output_notice"] = output_notice
+    if profile_failure_cause is not None:
+        diagnostic["profile_failure_cause"] = profile_failure_cause
+    if result_error_code is not None:
+        diagnostic["result_error_code"] = result_error_code
+    return diagnostic
+
+
 def skill_result_outcome(
     *,
     status: str,
@@ -498,12 +758,55 @@ def skill_result_outcome(
     business_conclusion: SkillBusinessConclusion | None = None,
     result_error_code: str | None = None,
     execution_started: bool | None = None,
+    output_notice: str | None = None,
+    profile_failure_cause: str | None = None,
 ) -> ExecutionOutcome:
     """`execute(target=skill)` 的**类型化执行事实** → `ExecutionOutcome`。
 
     只消费执行器已经给出的 `status/exit_code/result` 与脚本协议要求的 stderr 失败信封；
     stdout 只作证据。
     """
+    diagnostic = _skill_output_diagnostic(
+        output_notice=output_notice,
+        output_truncated=output_truncated,
+        profile_failure_cause=profile_failure_cause,
+        result_error_code=result_error_code,
+    )
+    notice = output_notice
+    if (
+        status != "CANCELLED"
+        and notice is not None
+        and notice in OUTPUT_NOTICE_MESSAGES
+        and profile_failure_cause != "CONTRACT"
+    ):
+        return ExecutionOutcome(
+            business_status=(
+                BusinessStatus.TIMED_OUT if status == "TIMED_OUT" else BusinessStatus.FAILED
+            ),
+            execution_status=execution_status,
+            failure_layer=FailureLayer.CONTENT,
+            error_code=notice,
+            error_message=OUTPUT_NOTICE_MESSAGES[notice],
+            exit_code=exit_code,
+            retryable=False,
+            control=FailureControl(
+                retry_disposition=RetryDisposition.BLOCK,
+                outcome_known=not output_truncated,
+                evidence_status=(
+                    EvidenceStatus.PARTIAL
+                    if output_truncated
+                    else EvidenceStatus.CONFIRMED
+                ),
+                boundary_kind=ExecutionBoundary.OUTPUT,
+            ),
+            review_progress=None,
+            evidence=evidence_for(
+                stderr,
+                stdout,
+                output_truncated=output_truncated,
+                diagnostic=diagnostic,
+            ),
+        )
     if execution_status is SkillCallStatus.COMPLETED and business_conclusion is not None:
         return ExecutionOutcome(
             execution_status=execution_status,
@@ -607,6 +910,7 @@ def skill_result_outcome(
                 stderr,
                 stdout,
                 output_truncated=output_truncated,
+                diagnostic=diagnostic,
             ),
         )
 
@@ -668,10 +972,21 @@ def skill_execution_outcome(payload: Mapping[str, Any]) -> ExecutionOutcome | No
             if isinstance(conclusion, str) and conclusion in SkillBusinessConclusion._value2member_map_
             else None
         ),
-        result_error_code=error if isinstance(error, str) else None,
+            result_error_code=error if isinstance(error, str) else None,
         stdout=stdout if isinstance(stdout, str) else "",
         stderr=stderr if isinstance(stderr, str) else "",
         result=payload.get("result"),
         exit_code=exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
         output_truncated=payload.get("output_truncated") is True,
+        output_notice=(
+            payload.get("output_notice")
+            if isinstance(payload.get("output_notice"), str) and payload.get("output_notice")
+            else None
+        ),
+        profile_failure_cause=(
+            payload.get("profile_failure_cause")
+            if isinstance(payload.get("profile_failure_cause"), str)
+            and payload.get("profile_failure_cause")
+            else None
+        ),
     )

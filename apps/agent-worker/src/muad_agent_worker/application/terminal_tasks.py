@@ -82,6 +82,8 @@ class TerminalChange:
     exit_code: int | None = None
     #: 判定码被改写（如 NON_RETRYABLE → TASK_RESULT_UNVERIFIED）前的原始失败码。
     source_error_code: str | None = None
+    #: 脱敏有界的工具诊断（output_notice/output_truncated/registration_failures 等）。
+    diagnostic: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +171,8 @@ def _failure_evidence_payload(task: TaskExecution, change: TerminalChange) -> di
         fields["source_error_code"] = change.source_error_code
     if change.evidence_preview:
         fields["evidence_preview"] = bounded_preview(change.evidence_preview)
+    if change.diagnostic:
+        fields["diagnostic"] = dict(redact_value(dict(change.diagnostic)))
     return fields
 
 

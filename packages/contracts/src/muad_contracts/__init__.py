@@ -313,8 +313,11 @@ from .tool_events import (
     PreparedCallEvent,
     ToolCompletedEvent,
     ToolEventArtifact,
+    ToolEventArtifactRef,
+    ToolEventDeliveryFact,
     ToolEventFollowUp,
     ToolEventOutcome,
+    ToolEventRegistrationFailure,
 )
 from .tool_runtime import (
     DEFAULT_TOOL_RETRY_SAFETY,
@@ -605,8 +608,11 @@ __all__ = [
     "PreparedCallEvent",
     "ToolCompletedEvent",
     "ToolEventArtifact",
+    "ToolEventArtifactRef",
+    "ToolEventDeliveryFact",
     "ToolEventFollowUp",
     "ToolEventOutcome",
+    "ToolEventRegistrationFailure",
     "ToolAllowlistEntry",
     "ToolPolicy",
     "WaitKind",

@@ -9,8 +9,13 @@ from muad_contracts.platform_settings import MIN_IDENTICAL_FAILURES
 
 from ..tools.outcome import (
     FAILURE_STATUSES,
+    SANDBOX_OUTPUT_LIMIT,
+    SKILL_OUTPUT_PATH_INVALID,
+    SKILL_STDOUT_LIMIT,
     AgentDisposition,
     BusinessStatus,
+    DeliveryFact,
+    FailureArtifactRef,
     FailureLayer,
     FailureScope,
     SecurityDisposition,
@@ -55,6 +60,11 @@ class FailureSignal:
     write_targets: frozenset[str] = frozenset()
     write_operation_key: str | None = None
     review_progress: tuple[str, int, int] | None = None
+    artifact_refs: tuple[FailureArtifactRef, ...] = ()
+    required_count: int = 0
+    all_required_registered: bool = False
+    registration_failures: tuple[dict[str, str], ...] = ()
+    delivery_fact: DeliveryFact | None = None
 
 
 def is_effectful(effect: str, retry_safety: str) -> bool:
@@ -195,6 +205,78 @@ def is_hard_tool_failure(failure: FailureEvidence) -> bool:
     )
 
 
+#: 输出边界 CONTENT failure 的关联解除仅适用于可补救的两个错误码。
+OUTPUT_BOUNDARY_REMEDIABLE_CODES = frozenset({SKILL_STDOUT_LIMIT, SANDBOX_OUTPUT_LIMIT})
+#: 所有输出边界失败：必须走关联判定，不允许同工具成功直接清除 pending。
+OUTPUT_BOUNDARY_CODES = OUTPUT_BOUNDARY_REMEDIABLE_CODES | {SKILL_OUTPUT_PATH_INVALID}
+
+
+def _ref_key(artifact_id: str, version: str, checksum: str) -> tuple[str, str, str]:
+    return artifact_id, version, checksum
+
+
+def _artifact_key(ref: FailureArtifactRef) -> tuple[str, str, str]:
+    return _ref_key(ref.artifact_id, ref.version, ref.checksum)
+
+
+def _delivery_key(fact: DeliveryFact) -> tuple[str, str, str]:
+    return _ref_key(fact.artifact_id, fact.version, fact.checksum)
+
+
+def _is_output_boundary_failure(evidence: FailureEvidence | None) -> bool:
+    return (
+        evidence is not None
+        and evidence.failure_layer == "CONTENT"
+        and evidence.code in OUTPUT_BOUNDARY_CODES
+    )
+
+
+def _confirmed_with_delivery(
+    evidence: FailureEvidence,
+    previously_confirmed: frozenset[FailureArtifactRef],
+    delivery_fact: DeliveryFact | None,
+) -> frozenset[FailureArtifactRef]:
+    if delivery_fact is None or not delivery_fact.confirmed:
+        return previously_confirmed
+    if evidence.code not in OUTPUT_BOUNDARY_REMEDIABLE_CODES:
+        return previously_confirmed
+    if not evidence.all_required_registered or evidence.required_count <= 0:
+        return previously_confirmed
+    refs = evidence.artifact_refs
+    if len(refs) != evidence.required_count:
+        return previously_confirmed
+    matched = next((ref for ref in refs if _artifact_key(ref) == _delivery_key(delivery_fact)), None)
+    if matched is None:
+        return previously_confirmed
+    return previously_confirmed | {matched}
+
+
+def output_failure_fully_remediated(
+    evidence: FailureEvidence | None,
+    delivery_fact: DeliveryFact | None,
+    previously_confirmed: frozenset[FailureArtifactRef] = frozenset(),
+) -> bool:
+    """Only complete, integrity-proven, all-required-registered output artifacts clear pending."""
+    if evidence is None or delivery_fact is None or not delivery_fact.confirmed:
+        return False
+    if not _is_output_boundary_failure(evidence):
+        return False
+    if evidence.code not in OUTPUT_BOUNDARY_REMEDIABLE_CODES:
+        return False
+    if not evidence.all_required_registered or evidence.required_count <= 0:
+        return False
+    refs = evidence.artifact_refs
+    if not refs or len(refs) != evidence.required_count:
+        return False
+    if len({_artifact_key(ref) for ref in refs}) != len(refs):
+        return False
+    if not any(_artifact_key(ref) == _delivery_key(delivery_fact) for ref in refs):
+        return False
+    confirmed = {_artifact_key(ref) for ref in previously_confirmed}
+    confirmed.add(_delivery_key(delivery_fact))
+    return all(_artifact_key(ref) in confirmed for ref in refs)
+
+
 def update_failure_state(
     state: FailureState,
     signal: FailureSignal | None,
@@ -219,6 +301,7 @@ def update_failure_state(
     if evidence is not None and is_hard_tool_failure(evidence):
         return replace(
             state, last_failure=evidence, failure_pending=True, no_progress=True,
+            confirmed_deliveries=frozenset(),
             no_progress_trigger_call_id=signal.tool_call_id,
             no_progress_source_call_id=signal.source_call_id or signal.tool_call_id,
         )
@@ -237,6 +320,29 @@ def update_failure_state(
             state = clear_unverified_write(state, signal.write_operation_key)
             pending = state.failure_pending
             previous = state.last_failure
+            confirmed = state.confirmed_deliveries
+            if _is_output_boundary_failure(previous):
+                assert previous is not None
+                confirmed = _confirmed_with_delivery(
+                    previous, confirmed, signal.delivery_fact
+                )
+                if (
+                    previous.code in OUTPUT_BOUNDARY_REMEDIABLE_CODES
+                    and output_failure_fully_remediated(
+                        previous,
+                        signal.delivery_fact,
+                        state.confirmed_deliveries,
+                    )
+                ):
+                    pending = False
+                # Output-boundary failures are only cleared by associated confirmed
+                # deliveries; an unrelated same-tool success must not bypass it.
+                return replace(
+                    state,
+                    identical_failures=counts,
+                    failure_pending=pending,
+                    confirmed_deliveries=confirmed,
+                )
             if previous is not None:
                 same_operation = (
                     signal.write_operation_key is not None
@@ -307,6 +413,10 @@ def _evidence(signal: FailureSignal) -> FailureEvidence:
         write_targets=signal.write_targets,
         write_operation_key=signal.write_operation_key,
         occurred_at=signal.occurred_at,
+        artifact_refs=signal.artifact_refs,
+        required_count=signal.required_count,
+        all_required_registered=signal.all_required_registered,
+        registration_failures=signal.registration_failures,
     )
 
 
@@ -338,6 +448,7 @@ def _count_failure(
             state,
             last_failure=evidence,
             failure_pending=pending,
+            confirmed_deliveries=frozenset(),
             identical_failures=counts,
             no_progress=no_progress,
             blocked_attempts=blocked,
@@ -352,6 +463,7 @@ def _count_failure(
         state,
         last_failure=evidence,
         failure_pending=pending,
+        confirmed_deliveries=frozenset(),
         identical_failures=counts,
         no_progress=True,
         blocked_attempts=blocked,
@@ -372,7 +484,11 @@ def _review_progress(
         counts = dict(state.identical_failures)
         counts.pop(key, None)
         pending = state.failure_pending
-        if state.last_failure is not None and state.last_failure.tool == signal.tool:
+        if (
+            state.last_failure is not None
+            and state.last_failure.tool == signal.tool
+            and not _is_output_boundary_failure(state.last_failure)
+        ):
             pending = False
         return replace(
             state,
@@ -395,11 +511,14 @@ __all__ = [
     "RETRY_GATE_GUARDED",
     "RETRY_GATE_UNVERIFIED_WRITE",
     "FailureSignal",
+    "OUTPUT_BOUNDARY_CODES",
+    "OUTPUT_BOUNDARY_REMEDIABLE_CODES",
     "attempt_identity",
     "clear_unverified_write",
     "failure_scope",
     "has_unverified_write",
     "is_effectful",
+    "output_failure_fully_remediated",
     "overlaps_unknown_write",
     "record_unverified_write",
     "unverified_write_sources",

@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from ..tools.outcome import FailureArtifactRef
+
 
 class BudgetKind(StrEnum):
     TURN = "TURN"
@@ -69,6 +71,10 @@ class FailureEvidence:
     write_targets: frozenset[str] = frozenset()
     write_operation_key: str | None = None
     occurred_at: str = ""
+    artifact_refs: tuple[FailureArtifactRef, ...] = ()
+    required_count: int = 0
+    all_required_registered: bool = False
+    registration_failures: tuple[dict[str, str], ...] = ()
 
     def as_legacy_dict(self) -> dict[str, str]:
         """宿主既有消费方（worker Task 消息）只读 tool/code/message。"""
@@ -108,6 +114,16 @@ class FailureEvidence:
             payload["write_targets"] = sorted(self.write_targets)
         if self.write_operation_key is not None:
             payload["write_operation_key"] = self.write_operation_key
+        if self.artifact_refs:
+            payload["artifact_refs"] = [item.as_payload() for item in self.artifact_refs]
+        if self.required_count:
+            payload["required_count"] = self.required_count
+        if self.all_required_registered:
+            payload["all_required_registered"] = True
+        if self.registration_failures:
+            payload["registration_failures"] = [
+                dict(item) for item in self.registration_failures
+            ]
         return payload
 
     @classmethod
@@ -157,6 +173,12 @@ class FailureEvidence:
         operation = payload.get("write_operation_key")
         if isinstance(operation, str):
             values["write_operation_key"] = operation
+        values["artifact_refs"] = _artifact_refs_from_payload(payload.get("artifact_refs"))
+        values["required_count"] = _nonnegative_int(payload.get("required_count"))
+        values["all_required_registered"] = payload.get("all_required_registered") is True
+        values["registration_failures"] = _registration_failures_from_payload(
+            payload.get("registration_failures")
+        )
         return cls(**values)
 
 
@@ -182,6 +204,8 @@ class FailureState:
     #: Business failure the trigger points at; same call for a direct failure, explicit
     #: source for a retry-gate block, empty when the relation cannot be proven.
     no_progress_source_call_id: str = ""
+    #: Confirmed deliveries matched to the current output-boundary failure's refs.
+    confirmed_deliveries: frozenset[FailureArtifactRef] = frozenset()
 
     def as_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -206,6 +230,19 @@ class FailureState:
             payload["no_progress_trigger_call_id"] = self.no_progress_trigger_call_id
         if self.no_progress_source_call_id:
             payload["no_progress_source_call_id"] = self.no_progress_source_call_id
+        if self.confirmed_deliveries:
+            payload["confirmed_deliveries"] = [
+                item.as_payload()
+                for item in sorted(
+                    self.confirmed_deliveries,
+                    key=lambda item: (
+                        item.artifact_id,
+                        item.version,
+                        item.checksum,
+                        item.tool_call_id,
+                    ),
+                )
+            ]
         return payload
 
     @classmethod
@@ -271,7 +308,41 @@ class FailureState:
             no_progress=payload.get("no_progress") is True,
             no_progress_trigger_call_id=trigger if isinstance(trigger, str) else "",
             no_progress_source_call_id=source if isinstance(source, str) else "",
+            confirmed_deliveries=frozenset(
+                _artifact_refs_from_payload(payload.get("confirmed_deliveries"))
+            ),
         )
+
+
+def _artifact_refs_from_payload(raw: object) -> tuple[FailureArtifactRef, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    refs: list[FailureArtifactRef] = []
+    for entry in raw:
+        ref = FailureArtifactRef.from_payload(entry)
+        if ref is not None:
+            refs.append(ref)
+    return tuple(refs)
+
+
+def _registration_failures_from_payload(raw: object) -> tuple[dict[str, str], ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    failures: list[dict[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        relative_path = entry.get("relative_path")
+        error_code = entry.get("error_code")
+        if isinstance(relative_path, str) and isinstance(error_code, str):
+            failures.append(
+                {"relative_path": relative_path[:512], "error_code": error_code[:128]}
+            )
+    return tuple(failures)
+
+
+def _nonnegative_int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def _sources_for(raw: object, keys: frozenset[str]) -> dict[str, str]:

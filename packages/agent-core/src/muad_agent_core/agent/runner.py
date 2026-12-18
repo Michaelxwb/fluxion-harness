@@ -70,6 +70,7 @@ from ..tools.outcome import (
     AgentDisposition,
     BusinessStatus,
     ExecutionOutcome,
+    FailureArtifactRef,
     RetryDisposition,
     tool_exception_outcome,
 )
@@ -333,6 +334,7 @@ class AgentRunState(TypedDict):
     #: 同一 (工具, 错误码) 的连续失败计数；任一工具成功即清零（"有进展"）。
     identical_failures: dict[str, int]
     failure_pending: bool
+    confirmed_deliveries: frozenset[FailureArtifactRef]
     blocked_attempts: frozenset[str]
     blocked_attempt_sources: Mapping[str, str]
     unknown_write_targets: frozenset[str]
@@ -428,6 +430,7 @@ def _failure_state_of(state: AgentRunState) -> FailureState:
     return FailureState(
         last_failure=state["last_failure"],
         failure_pending=state["failure_pending"],
+        confirmed_deliveries=state["confirmed_deliveries"],
         identical_failures=state["identical_failures"],
         blocked_attempts=state["blocked_attempts"],
         blocked_attempt_sources=state["blocked_attempt_sources"],
@@ -737,6 +740,7 @@ class AgentRunner:
             assistant_tool_text=progress.recovered_window_text if recovered_limit else "",
             identical_failures=dict(restored.identical_failures),
             failure_pending=restored.failure_pending,
+            confirmed_deliveries=restored.confirmed_deliveries,
             blocked_attempts=restored.blocked_attempts,
             blocked_attempt_sources=dict(restored.blocked_attempt_sources),
             unknown_write_targets=restored.unknown_write_targets,
@@ -1375,6 +1379,11 @@ class AgentRunner:
             stop_confirmed=execution.control.stop_confirmed,
             evidence_preview=execution.evidence.preview,
             occurred_at=now_iso(),
+            artifact_refs=execution.artifact_refs,
+            required_count=execution.required_count,
+            all_required_registered=execution.all_required_registered,
+            registration_failures=execution.registration_failures,
+            delivery_fact=execution.delivery_fact,
         )
         self._apply_failure(state, signal)
 
@@ -1386,6 +1395,7 @@ class AgentRunner:
         )
         state["last_failure"] = updated.last_failure
         state["failure_pending"] = updated.failure_pending
+        state["confirmed_deliveries"] = updated.confirmed_deliveries
         state["identical_failures"] = dict(updated.identical_failures)
         state["blocked_attempts"] = updated.blocked_attempts
         state["blocked_attempt_sources"] = dict(updated.blocked_attempt_sources)

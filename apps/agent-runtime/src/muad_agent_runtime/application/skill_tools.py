@@ -32,12 +32,17 @@ from muad_agent_core.skill import (
     DraftShellRequest,
     DraftShellRunner,
     OutputFile,
+    OutputRegistrationRecord,
+    OutputRegistrationReport,
     SkillExecutionError,
     SkillExecutionRequest,
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
+    apply_output_report,
+    assess_skill_outputs,
     build_sandboxed_skill_executor,
+    output_registration_report,
 )
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import review_target
@@ -1062,7 +1067,9 @@ class SkillToolSet:
                 timeout_sec=timeout_sec,
             )
             self._record_execution(skill, result)
-            return _skill_tool_result(result, await self._register_outputs(result))
+            return _skill_tool_result(
+                result, await self._register_outputs(result), call_id=call_id
+            )
         finally:
             if lease is not None:
                 await self._release_execution_workspace(lease)
@@ -1205,7 +1212,11 @@ class SkillToolSet:
         labels = {"source": str(skill.source)}
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
         record_latency(SKILL_EXECUTION_DURATION_SECONDS, result.duration_ms / 1000.0, labels)
-        if result.output_notice in {"SKILL_OUTPUT_PATH_INVALID", "SANDBOX_OUTPUT_LIMIT"}:
+        if result.output_notice in {
+            "SKILL_OUTPUT_PATH_INVALID",
+            "SANDBOX_OUTPUT_LIMIT",
+            "SKILL_STDOUT_LIMIT",
+        }:
             metric = (
                 SKILL_OUTPUT_PATH_INVALID_METRIC
                 if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"
@@ -1229,6 +1240,7 @@ class SkillToolSet:
         )
 
     async def _register_outputs(self, result: SkillExecutionResult) -> list[dict[str, Any]]:
+        assessment = assess_skill_outputs(result)
         entries: list[dict[str, Any]] = []
         for output in result.outputs:
             entry: dict[str, Any] = {
@@ -1237,18 +1249,59 @@ class SkillToolSet:
                 "checksum": output.checksum,
                 "artifact_id": None,
             }
-            if self._output_registrar is not None and result.output_notice is None:
+            if not assessment.registerable:
+                reason = result.output_notice or assessment.reason
+                entry["error"] = reason
+                self._record_rejected_path(result, output, reason)
+                logger.warning(
+                    "skill_output_registration_rejected path=%s reason=%s notice=%s",
+                    output.relative_path,
+                    assessment.reason,
+                    result.output_notice,
+                )
+            elif self._output_registrar is None:
+                entry["error"] = "OUTPUT_REGISTRATION_UNAVAILABLE"
+                self._record_rejected_path(
+                    result, output, "OUTPUT_REGISTRATION_UNAVAILABLE"
+                )
+                logger.warning(
+                    "skill_output_registration_unavailable path=%s",
+                    output.relative_path,
+                )
+            else:
                 try:
                     entry["artifact_id"] = await self._output_registrar.register(output)
+                    entry["version"] = 1
                 except Exception as exc:  # noqa: BLE001 - 登记失败必须可见，不能吞掉
-                    entry["error"] = str(getattr(exc, "code", type(exc).__name__))
+                    error = str(getattr(exc, "code", type(exc).__name__))
+                    entry["error"] = error
+                    self._record_rejected_path(result, output, error)
                     logger.warning(
                         "skill_output_registration_failed path=%s error=%s",
                         output.relative_path,
-                        entry["error"],
+                        error,
                     )
             entries.append(entry)
         return entries
+
+    def _record_rejected_path(
+        self,
+        result: SkillExecutionResult,
+        output: OutputFile,
+        reason: str,
+    ) -> None:
+        record = getattr(type(self._output_registrar), "record_rejected", None)
+        if not callable(record):
+            return
+        record(self._output_registrar, output.relative_path, reason)
+        workspace = result.workspace_dir
+        if workspace is not None:
+            try:
+                workspace_relative = output.path.relative_to(workspace).as_posix()
+            except ValueError:
+                workspace_relative = ""
+            if workspace_relative and workspace_relative != output.relative_path:
+                record(self._output_registrar, workspace_relative, reason)
 
 
 def _draft_shell_request(
@@ -1401,7 +1454,38 @@ def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
     return payload
 
 
-def _skill_tool_result(result: SkillExecutionResult, outputs: Sequence[Mapping[str, Any]]) -> ToolResult:
+def _registration_records(
+    outputs: Sequence[Mapping[str, Any]],
+) -> tuple[OutputRegistrationRecord, ...]:
+    return tuple(
+        OutputRegistrationRecord(
+            relative_path=str(entry.get("relative_path") or ""),
+            checksum=str(entry.get("checksum") or ""),
+            artifact_id=(
+                str(entry["artifact_id"]) if entry.get("artifact_id") else None
+            ),
+            version=str(entry["version"]) if entry.get("version") is not None else None,
+            error_code=(
+                str(entry["error"]) if entry.get("error") is not None else None
+            ),
+        )
+        for entry in outputs
+    )
+
+
+def _outcome_with_output_report(
+    outcome: ExecutionOutcome,
+    report: OutputRegistrationReport,
+) -> ExecutionOutcome:
+    return apply_output_report(outcome, report)
+
+
+def _skill_tool_result(
+    result: SkillExecutionResult,
+    outputs: Sequence[Mapping[str, Any]],
+    *,
+    call_id: str = "",
+) -> ToolResult:
     if result.platform_window_limited:
         return _window_limited_result(result, outputs)
     outcome = skill_result_outcome(
@@ -1415,8 +1499,21 @@ def _skill_tool_result(result: SkillExecutionResult, outputs: Sequence[Mapping[s
         business_conclusion=result.business_conclusion,
         result_error_code=result.result_error_code,
         execution_started=result.execution_started,
+        output_notice=result.output_notice,
+        profile_failure_cause=(
+            result.profile_failure_cause.value
+            if result.profile_failure_cause is not None
+            else None
+        ),
     )
-    return ToolResult(content=_execution_payload(result, outputs, outcome), outcome=outcome)
+    report = output_registration_report(
+        result, _registration_records(outputs), tool_call_id=call_id
+    )
+    outcome = _outcome_with_output_report(outcome, report)
+    return ToolResult(
+        content=_execution_payload(result, outputs, outcome, report=report),
+        outcome=outcome,
+    )
 
 
 def _window_limited_result(
@@ -1453,7 +1550,11 @@ def _execution_payload(
     result: SkillExecutionResult,
     outputs: Sequence[Mapping[str, Any]] = (),
     outcome: ExecutionOutcome | None = None,
+    *,
+    report: OutputRegistrationReport | None = None,
 ) -> str:
+    if report is None:
+        report = output_registration_report(result, _registration_records(outputs))
     payload: dict[str, Any] = {
         "status": result.status.value,
         "stdout": result.stdout,
@@ -1461,10 +1562,18 @@ def _execution_payload(
         "result": result.result,
         "duration_ms": result.duration_ms,
         "exit_code": result.exit_code,
-        "outputs": list(outputs),
+        "outputs": [dict(entry) for entry in outputs if entry.get("artifact_id")],
         "output_notice": result.output_notice,
         "output_truncated": result.output_truncated,
+        "required_count": report.required_count,
+        "all_required_registered": report.all_required_registered,
+        "registration_failures": [dict(item) for item in report.failures],
+        "artifact_refs": [item.as_payload() for item in report.artifact_refs],
     }
+    if result.profile_failure_cause is not None:
+        payload["profile_failure_cause"] = result.profile_failure_cause.value
+    if outcome is not None and outcome.evidence.diagnostic:
+        payload["diagnostic"] = dict(outcome.evidence.diagnostic)
     if outcome is not None and outcome.error_code:
         # 失败分类回给模型：只有 stderr 自然语言时，模型容易把同一调用原样重发。
         payload["error"] = {
@@ -1476,8 +1585,9 @@ def _execution_payload(
         payload["execution_status"] = result.execution_status.value
     if result.business_conclusion is not None:
         payload["business_status"] = result.business_conclusion.value
-    if result.result_error_code is not None:
-        payload["error_code"] = result.result_error_code
+    primary_code = outcome.error_code if outcome is not None else result.result_error_code
+    if primary_code is not None:
+        payload["error_code"] = primary_code
     if result.platform_sessions:
         payload["platform_sessions"] = result.platform_sessions
     return json.dumps(payload, ensure_ascii=False)

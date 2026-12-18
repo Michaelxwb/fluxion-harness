@@ -22,6 +22,10 @@ from typing import Any
 from xml.etree import ElementTree
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# Running this file as a script puts only ``scripts/`` on sys.path; migration
+# scripts import ``migrations.*`` modules, so make the repository root importable.
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 MIGRATIONS_DIR = REPO_ROOT / "migrations"
 REQUIRED_TABLES = (
     ("task", "task_schedule"),

@@ -12,7 +12,7 @@ import json
 import os
 import socket
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -712,6 +712,7 @@ class WorkerLoop:
                 output_truncated=outcome.output_truncated,
                 failure_layer=outcome.failure_layer,
                 exit_code=outcome.exit_code,
+                diagnostic=outcome.diagnostic,
             ),
             now=now,
             result=outcome.result,
@@ -1196,6 +1197,7 @@ class WorkerLoop:
             output_truncated=evidence_error.output_truncated if evidence_error else None,
             failure_layer=evidence_error.failure_layer if evidence_error else None,
             exit_code=evidence_error.exit_code if evidence_error else None,
+            diagnostic=evidence_error.diagnostic if evidence_error else None,
         ):
             return
         await self._resolve_cas_miss(session, task)
@@ -1297,6 +1299,7 @@ class WorkerLoop:
         failure_layer: str | None = None,
         exit_code: int | None = None,
         source_error_code: str | None = None,
+        diagnostic: Mapping[str, Any] | None = None,
     ) -> bool:
         return await self._terminal(
             session,
@@ -1311,6 +1314,7 @@ class WorkerLoop:
                 failure_layer=failure_layer,
                 exit_code=exit_code,
                 source_error_code=source_error_code,
+                diagnostic=diagnostic,
             ),
             moment,
             require_not_cancelled=True,

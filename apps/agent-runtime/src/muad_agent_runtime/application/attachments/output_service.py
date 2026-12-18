@@ -7,7 +7,7 @@ import hashlib
 import mimetypes
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, cast
 
 import sqlalchemy as sa
@@ -358,6 +358,16 @@ class SkillOutputArtifactRegistrar:
 
     def __init__(self, writer: OutputArtifactWriter) -> None:
         self._writer = writer
+        #: 本次失败调用被共享判定拒绝/不完整的 workspace-relative 路径与原因。
+        self._rejected_paths: dict[str, str] = {}
+
+    def record_rejected(self, relative_path: str, reason: str) -> None:
+        key = _normalized_output_path(relative_path)
+        if key:
+            self._rejected_paths[key] = reason[:128]
+
+    def rejected_reason(self, relative_path: str) -> str | None:
+        return self._rejected_paths.get(_normalized_output_path(relative_path))
 
     async def register(self, output: OutputFile) -> str:
         data = await asyncio.to_thread(_read_output_snapshot, output)
@@ -375,6 +385,13 @@ class SkillOutputArtifactRegistrar:
             kind=kind,
         )
         return str(artifact_id)
+
+
+def _normalized_output_path(relative_path: str) -> str:
+    try:
+        return PurePosixPath(str(relative_path)).as_posix()
+    except (TypeError, ValueError):
+        return ""
 
 
 def _read_output_snapshot(output: OutputFile) -> bytes:

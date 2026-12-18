@@ -219,6 +219,7 @@ def task_event_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
         "exit_code": pick("exit_code"),
         "output_truncated": pick("output_truncated"),
         "evidence_preview": pick("evidence_preview"),
+        "diagnostic": pick("diagnostic"),
     }
 
 
@@ -366,7 +367,7 @@ def _tool_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
                 retryable=row.get("retryable"),
                 retry_disposition=row.get("retry_disposition"),
                 agent_disposition=row.get("agent_disposition"),
-                diagnostic=row.get("diagnostic_json"),
+                diagnostic=row.get("diagnostic_json") or row.get("diagnostic"),
                 occurred_at=row.get("create_time") or row.get("start_time"),
                 related={
                     "tool_call_id": row.get("tool_call_id"),
@@ -460,6 +461,7 @@ def _task_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
                 exit_code=evidence.get("exit_code"),
                 output_truncated=evidence.get("output_truncated"),
                 evidence_preview=evidence.get("evidence_preview"),
+                diagnostic=evidence.get("diagnostic"),
                 occurred_at=row.get("create_time"),
                 seq=row.get("seq"),
                 related={"task_id": row.get("task_id")},
@@ -505,6 +507,7 @@ def _record_candidate(bundle: ExecutionExportBundle) -> FailureCandidate | None:
         exit_code=evidence.get("exit_code"),
         output_truncated=evidence.get("output_truncated"),
         evidence_preview=evidence.get("evidence_preview"),
+        diagnostic=evidence.get("diagnostic"),
         occurred_at=record.get("finished_at") or record.get("end_time") or record.get("update_time"),
         related=related,
     )

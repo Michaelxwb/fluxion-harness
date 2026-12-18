@@ -712,6 +712,15 @@ def _reference_artifact_id(content: str) -> str | None:
 _OWNER_VALUES = frozenset({"USER", "ADMIN", "NONE"})
 _MESSAGE_SOURCES = frozenset({"PLATFORM", "CATALOG", "LOCAL"})
 _GATE_REASONS = frozenset({"BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED"})
+_OUTPUT_NOTICES = frozenset(
+    {
+        "SKILL_STDOUT_LIMIT",
+        "SANDBOX_OUTPUT_LIMIT",
+        "SKILL_OUTPUT_PATH_INVALID",
+        "SANDBOX_START_FAILED",
+    }
+)
+_PROFILE_FAILURE_CAUSES = frozenset({"CONTRACT", "TRUNCATION"})
 
 
 def _audit_diagnostic(outcome: ExecutionOutcome | None) -> dict[str, Any] | None:
@@ -739,7 +748,52 @@ def _audit_diagnostic(outcome: ExecutionOutcome | None) -> dict[str, Any] | None
         value = raw.get(key)
         if isinstance(value, str) and 0 < len(value) <= 128:
             diagnostic[key] = value
+    notice = raw.get("output_notice")
+    if isinstance(notice, str) and notice in _OUTPUT_NOTICES:
+        diagnostic["output_notice"] = notice
+    truncated = raw.get("output_truncated")
+    if isinstance(truncated, bool):
+        diagnostic["output_truncated"] = truncated
+    cause = raw.get("profile_failure_cause")
+    if isinstance(cause, str) and cause in _PROFILE_FAILURE_CAUSES:
+        diagnostic["profile_failure_cause"] = cause
+    result_code = raw.get("result_error_code")
+    if isinstance(result_code, str) and _safe_code(result_code):
+        diagnostic["result_error_code"] = result_code
+    required_count = raw.get("required_count")
+    if isinstance(required_count, int) and not isinstance(required_count, bool) and required_count >= 0:
+        diagnostic["required_count"] = required_count
+    all_registered = raw.get("all_required_registered")
+    if isinstance(all_registered, bool):
+        diagnostic["all_required_registered"] = all_registered
+    failures = raw.get("registration_failures")
+    if isinstance(failures, (list, tuple)) and 0 < len(failures) <= 32:
+        projected: list[dict[str, str]] = []
+        for item in failures:
+            if not isinstance(item, Mapping):
+                continue
+            relative_path = item.get("relative_path")
+            error_code = item.get("error_code")
+            if (
+                isinstance(relative_path, str)
+                and isinstance(error_code, str)
+                and _safe_code(error_code)
+            ):
+                projected.append(
+                    {
+                        "relative_path": redact_text(relative_path)[:512],
+                        "error_code": error_code,
+                    }
+                )
+        if projected:
+            diagnostic["registration_failures"] = projected
     return diagnostic or None
+
+
+def _safe_code(value: str) -> bool:
+    return 0 < len(value) <= 128 and all(
+        char.isupper() or char.isdigit() or char in {"_", "-"} for char in value
+    )
 
 
 def _control_facts(
@@ -2230,6 +2284,9 @@ class ToolCallRecorder:
                     end_time=datetime.now(UTC),
                     latency_ms=event.latency_ms,
                     error_code=event.error_code,
+                    error_message=(
+                        event.outcome.error_message if event.outcome else None
+                    ),
                     business_status=(
                         str(event.outcome.business_status) if event.outcome else None
                     ),
@@ -2385,6 +2442,9 @@ class ToolCallRecorder:
                     end_time=datetime.now(UTC),
                     latency_ms=record.latency_ms,
                     error_code=record.error_code,
+                    error_message=(
+                        outcome.error_message if outcome else None
+                    ),
                     artifact_id=uuid.UUID(str(reference["artifact_id"])) if reference else None,
                     business_status=str(outcome.business_status) if outcome else None,
                     failure_layer=str(outcome.failure_layer) if outcome else None,

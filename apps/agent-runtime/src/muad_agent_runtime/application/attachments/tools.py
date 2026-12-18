@@ -17,6 +17,7 @@ import io
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -34,7 +35,11 @@ from muad_agent_core.tools import (
     static_write_targets,
 )
 from muad_agent_core.tools.attachments import TextCursor, decode_cursor, encode_cursor, read_text_segment
-from muad_agent_core.tools.outcome import unconfirmed_delivery_outcome
+from muad_agent_core.tools.outcome import (
+    DeliveryFact,
+    not_applicable_outcome,
+    unconfirmed_delivery_outcome,
+)
 from muad_agent_tools.ports import DeliveryOutcome, DeliveryReceipt, ExportArtifactSource
 from muad_artifact_store import NfsArtifactStore
 from muad_common import process_settings
@@ -1088,13 +1093,9 @@ class AttachmentToolSet:
         allow_internal = arguments.get("allow_internal") is True
         force = arguments.get("force") is True
         if not force and await self._already_delivered(row):
-            return ToolResult(
-                DELIVERY_RESULT_ALREADY.format(
-                    artifact_id=row.id, filename=_filename(row)
-                )
-            )
+            return self._already_delivered_tool_result(row, call.call_id)
         receipt = await self.deliver_registered(row, allow_internal=allow_internal)
-        return self._delivery_tool_result(receipt)
+        return self._delivery_tool_result(receipt, row=row, call_id=call.call_id)
 
     async def _already_delivered(self, row: Artifact) -> bool:
         """Task 产物已由任务投递链或前一轮显式交付过：默认不再重复发送。"""
@@ -1170,10 +1171,46 @@ class AttachmentToolSet:
         raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前通道不支持交付产物")
 
     @staticmethod
-    def _delivery_tool_result(receipt: DeliveryReceipt) -> ToolResult:
-        if receipt.outcome is DeliveryOutcome.UNCONFIRMED:
-            return ToolResult(receipt.text, outcome=unconfirmed_delivery_outcome())
-        return ToolResult(receipt.text)
+    def _delivery_fact(
+        row: Artifact, *, call_id: str, confirmed: bool, outcome: str
+    ) -> DeliveryFact:
+        return DeliveryFact(
+            tool_call_id=call_id,
+            artifact_id=str(row.id),
+            version=str(row.version),
+            checksum=str(row.checksum or ""),
+            confirmed=confirmed,
+            outcome=outcome,
+        )
+
+    def _already_delivered_tool_result(self, row: Artifact, call_id: str) -> ToolResult:
+        outcome = replace(
+            not_applicable_outcome(),
+            delivery_fact=self._delivery_fact(
+                row, call_id=call_id, confirmed=True, outcome="ALREADY_DELIVERED"
+            ),
+        )
+        return ToolResult(
+            DELIVERY_RESULT_ALREADY.format(artifact_id=row.id, filename=_filename(row)),
+            outcome=outcome,
+        )
+
+    @staticmethod
+    def _delivery_tool_result(
+        receipt: DeliveryReceipt, *, row: Artifact, call_id: str
+    ) -> ToolResult:
+        fact = AttachmentToolSet._delivery_fact(
+            row,
+            call_id=call_id,
+            confirmed=receipt.outcome is DeliveryOutcome.DELIVERED,
+            outcome=receipt.outcome.value,
+        )
+        base = (
+            unconfirmed_delivery_outcome()
+            if receipt.outcome is DeliveryOutcome.UNCONFIRMED
+            else not_applicable_outcome()
+        )
+        return ToolResult(receipt.text, outcome=replace(base, delivery_fact=fact))
 
     async def _publish_to_conversation(
         self, row: Artifact, *, allow_internal: bool = False
@@ -1468,6 +1505,21 @@ class AttachmentToolSet:
             )
         try:
             output = await asyncio.to_thread(resolve_workspace_file, self._workspace_dir, value)
+            rejection_check = getattr(
+                type(self._output_registrar), "rejected_reason", None
+            )
+            if callable(rejection_check):
+                rejected = rejection_check(self._output_registrar, output.relative_path)
+                if rejected:
+                    logger.warning(
+                        "deliver_artifact_rejected_output_path path=%s reason=%s",
+                        output.relative_path,
+                        rejected,
+                    )
+                    raise AttachmentToolError(
+                        ATTACHMENT_WRITE_UNAVAILABLE,
+                        "该文件来自被拒绝或不完整的技能输出，不能登记交付",
+                    )
             artifact_id = await self._output_registrar.register(output)
         except OutputArtifactError as exc:
             raise AttachmentToolError(exc.code, exc.message) from exc

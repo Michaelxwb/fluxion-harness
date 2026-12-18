@@ -95,6 +95,7 @@ class ToolCallAuditEntry:
     end_time: datetime | None = None
     latency_ms: int | None = None
     error_code: str | None = None
+    error_message: str | None = None
     artifact_id: uuid.UUID | None = None
     business_status: str | None = None
     execution_status: str | None = None
@@ -144,6 +145,7 @@ class RuntimeAuditWriter:
         end_time: datetime | None = None,
         latency_ms: int | None = None,
         error_code: str | None = None,
+        error_message: str | None = None,
         artifact_id: uuid.UUID | None = None,
         business_status: str | None = None,
         execution_status: str | None = None,
@@ -169,6 +171,7 @@ class RuntimeAuditWriter:
             end_time=end_time,
             latency_ms=latency_ms,
             error_code=error_code,
+            error_message=error_message,
             artifact_id=artifact_id,
             business_status=business_status,
             execution_status=execution_status,
@@ -230,6 +233,7 @@ class RuntimeAuditWriter:
             "end_time": entry.end_time,
             "latency_ms": entry.latency_ms,
             "error_code": entry.error_code,
+            "error_message": redact_text(entry.error_message) if entry.error_message else None,
             "artifact_id": entry.artifact_id,
             "business_status": entry.business_status or "UNKNOWN",
             "execution_status": entry.execution_status,

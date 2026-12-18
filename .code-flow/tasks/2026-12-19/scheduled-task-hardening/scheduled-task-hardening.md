@@ -1340,7 +1340,7 @@
 
 ## TASK-019: FEAT-17 Skill 输出边界失败与产物/终态/导出口径修复（平台侧）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-007
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 处理逻辑 FEAT-17, #3.2 决策记录, #3.4 INV-20~23, #3.7.1/3.7.4, #3.7.6; scheduled-task-hardening.prd.md US-08/FEAT-17; 复盘 Run `3c3258ae-7d8e-428a-a2c4-be738440b90a`
 - **Scenarios**: S-12, E-07, B-02
@@ -1448,13 +1448,13 @@
 
 ### Checklist
 
-- [ ] 拆分 `SandboxOutputLimit`/输出目录限额/路径错误为 `SKILL_STDOUT_LIMIT`/`SANDBOX_OUTPUT_LIMIT`/`SKILL_OUTPUT_PATH_INVALID`，实现通知优先级（路径 > 目录限额 > 流超限）与准确文案（stdout/stderr 超限）；新增错误码、消息目录、契约映射与 `failure.*` 文案/hint。
-- [ ] 在 runner/SandboxResult/SkillExecutionResult 增加可信完成事实，区分自然完成与宿主强制终止；`result_profiles` 实现契约三态 `PASSED/FAILED/UNVERIFIED_DUE_TO_TRUNCATION`（截断无法验证可主归因 `SKILL_STDOUT_LIMIT` 但保守不可登记/不可补救）；扩展 `skill_result_outcome(..., output_notice)` 透传准确 error_code/message/diagnostic（闭集入审计/导出 allowlist），更新受影响现有测试。
-- [ ] 在 agent-core Skill 层实现共享 `assess_skill_outputs` 纯判定（目录/路径优先、完成事实、契约三态、正常成功）；Runtime `_register_outputs` 与 Worker `register_skill_outputs` 改调共享判定（不绕过路径/租约/版本校验），删除旧条件；失败 payload 仅返回已登记 outputs/artifact_id/不可变版本/必需产物数与登记失败诊断；Runtime 记录被拒输出路径，`deliver_artifact(path)` 拒绝被拒/不完整文件绕过登记。
-- [ ] 实现中立 `FailureArtifactRef`/`DeliveryFact`、必需产物完整登记判定与 `FailureState` 已确认补救交付集合，`agent/failure.py` 纯判定函数由 `update_failure_state` 调用：完整性可证明 AND 必需产物非空 AND 全部登记成功 AND 全部不可变版本确认交付才解除 pending，输出边界关联判定优先于同工具成功清除，重复交付去重，保留 last_failure/安全 gate/未验证写/blocked attempts；验证交付关联矩阵、既有失败回归与成功终态无矛盾脚注。
-- [ ] 将失败产物引用/全部登记标记/已确认交付集合纳入 `termination.py` 序列化、`agent/recovery.py` 事件重放、`execution_checkpoint.py` 与 Worker `agentic/run.py` 恢复；测试部分交付恢复、全部交付重放、新失败不继承旧集合、缺证据保守。
-- [ ] 实现导出单次 `_project_model_calls` 投影分类（明确记忆整理→POST_RUN、明确主模型/Run 内摘要→RUN、缺归属按 Run 结束时间辅助、未结束/缺时间默认 RUN，**BACKGROUND 不单独判定**、Task 保持口径）并让全部 Run 汇总共用（调用数/耗时/模型重试/slowest_steps/Token）；`summary.model_call_scope` 说明依据与限制；Console 侧 `failure_evidence` 投影按 tool_call_id 去重、成功 Run 不虚构 decisive_failure。
-- [ ] 同步 `sandboxed_probe.py`/`test_e_01.py` 既有断言；补齐组合故障、完整性与交付关联、导出边界测试；运行四个声明测试命令（真实 DB 命令用 `run_required_pytest.py` 严门禁）并记录输出/JUnit；按 S-12/E-07 核对场景。
+- [x] 拆分 `SandboxOutputLimit`/输出目录限额/路径错误为 `SKILL_STDOUT_LIMIT`/`SANDBOX_OUTPUT_LIMIT`/`SKILL_OUTPUT_PATH_INVALID`，实现通知优先级（路径 > 目录限额 > 流超限）与准确文案（stdout/stderr 超限）；新增错误码、消息目录、契约映射与 `failure.*` 文案/hint。
+- [x] 在 runner/SandboxResult/SkillExecutionResult 增加可信完成事实，区分自然完成与宿主强制终止；`result_profiles` 实现契约三态 `PASSED/FAILED/UNVERIFIED_DUE_TO_TRUNCATION`（截断无法验证可主归因 `SKILL_STDOUT_LIMIT` 但保守不可登记/不可补救）；扩展 `skill_result_outcome(..., output_notice)` 透传准确 error_code/message/diagnostic（闭集入审计/导出 allowlist），更新受影响现有测试。
+- [x] 在 agent-core Skill 层实现共享 `assess_skill_outputs` 纯判定（目录/路径优先、完成事实、契约三态、正常成功）；Runtime `_register_outputs` 与 Worker `register_skill_outputs` 改调共享判定（不绕过路径/租约/版本校验），删除旧条件；失败 payload 仅返回已登记 outputs/artifact_id/不可变版本/必需产物数与登记失败诊断；Runtime 记录被拒输出路径，`deliver_artifact(path)` 拒绝被拒/不完整文件绕过登记。
+- [x] 实现中立 `FailureArtifactRef`/`DeliveryFact`、必需产物完整登记判定与 `FailureState` 已确认补救交付集合，`agent/failure.py` 纯判定函数由 `update_failure_state` 调用：完整性可证明 AND 必需产物非空 AND 全部登记成功 AND 全部不可变版本确认交付才解除 pending，输出边界关联判定优先于同工具成功清除，重复交付去重，保留 last_failure/安全 gate/未验证写/blocked attempts；验证交付关联矩阵、既有失败回归与成功终态无矛盾脚注。
+- [x] 将失败产物引用/全部登记标记/已确认交付集合纳入 `termination.py` 序列化、`agent/recovery.py` 事件重放、`execution_checkpoint.py` 与 Worker `agentic/run.py` 恢复；测试部分交付恢复、全部交付重放、新失败不继承旧集合、缺证据保守。
+- [x] 实现导出单次 `_project_model_calls` 投影分类（明确记忆整理→POST_RUN、明确主模型/Run 内摘要→RUN、缺归属按 Run 结束时间辅助、未结束/缺时间默认 RUN，**BACKGROUND 不单独判定**、Task 保持口径）并让全部 Run 汇总共用（调用数/耗时/模型重试/slowest_steps/Token）；`summary.model_call_scope` 说明依据与限制；Console 侧 `failure_evidence` 投影按 tool_call_id 去重、成功 Run 不虚构 decisive_failure。
+- [x] 同步 `sandboxed_probe.py`/`test_e_01.py` 既有断言；补齐组合故障、完整性与交付关联、导出边界测试；运行四个声明测试命令（真实 DB 命令用 `run_required_pytest.py` 严门禁）并记录输出/JUnit；按 S-12/E-07 核对场景。
 
 ### Spec Delta
 
@@ -1473,7 +1473,13 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T19:36:58.682Z] started tests=b7f466d97fbb
 
 ### Verification
 
 - 尚未执行
+- 2026-12-18T20:24:13.955Z PASS commands=4/4 executed=4 deduped=0 elapsed=110095ms tests=b7f466d97fbb head=22e31ad63b89 dirty=1
+  - skill-output-boundary-core PASS exit=0
+  - skill-output-boundary-runtime-worker PASS exit=0
+  - skill-output-boundary-export PASS exit=0
+  - skill-output-boundary-acceptance PASS exit=0

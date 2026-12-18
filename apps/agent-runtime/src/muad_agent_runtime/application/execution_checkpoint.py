@@ -9,7 +9,12 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_core.agent.failure import FailureSignal, record_unverified_write, update_failure_state
 from muad_agent_core.agent.recovery import NOT_EXECUTED_CODE, fold_events, prepared_fact, replay_failure_state
 from muad_agent_core.agent.termination import FailureState
-from muad_agent_core.tools.outcome import FAILURE_STATUSES, BusinessStatus
+from muad_agent_core.tools.outcome import (
+    FAILURE_STATUSES,
+    BusinessStatus,
+    DeliveryFact,
+    FailureArtifactRef,
+)
 from muad_contracts import AsyncToolPolicy
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -83,8 +88,39 @@ def _recover_window_limit(
                     business_status=str(outcome["business_status"]),
                     failure_layer=str(outcome.get("failure_layer", "NONE")),
                     error_code=outcome.get("error_code"),
+                    message=str(outcome.get("error_message") or "")[:1024],
                     exit_code=outcome.get("exit_code"),
                     evidence_preview=str(outcome.get("evidence_preview") or ""),
+                    artifact_refs=_artifact_refs(outcome.get("artifact_refs")),
+                    required_count=(
+                        outcome["required_count"]
+                        if isinstance(outcome.get("required_count"), int)
+                        and not isinstance(outcome.get("required_count"), bool)
+                        and outcome["required_count"] >= 0
+                        else 0
+                    ),
+                    all_required_registered=(
+                        outcome.get("all_required_registered") is True
+                    ),
+                    registration_failures=_registration_failures(
+                        outcome.get("registration_failures")
+                    ),
+                    delivery_fact=DeliveryFact.from_payload(outcome.get("delivery_fact")),
+                ),
+                max_identical_failures=1,
+            )
+            continue
+        delivery_fact = DeliveryFact.from_payload(outcome.get("delivery_fact"))
+        if delivery_fact is not None:
+            failure = update_failure_state(
+                failure,
+                FailureSignal(
+                    tool=str(item.get("tool_name") or ""),
+                    tool_call_id=str(item.get("tool_call_id") or ""),
+                    business_status=str(outcome.get("business_status") or "NOT_APPLICABLE"),
+                    failure_layer=str(outcome.get("failure_layer") or "NONE"),
+                    error_code=outcome.get("error_code"),
+                    delivery_fact=delivery_fact,
                 ),
                 max_identical_failures=1,
             )
@@ -92,6 +128,29 @@ def _recover_window_limit(
         checkpoint, recovered_window_limit=True, recovered_window_text=text,
         failure_state=failure.as_payload(),
     )
+
+
+def _artifact_refs(raw: object) -> tuple[FailureArtifactRef, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(
+        ref for entry in raw if (ref := FailureArtifactRef.from_payload(entry)) is not None
+    )
+
+
+def _registration_failures(raw: object) -> tuple[dict[str, str], ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    failures: list[dict[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        relative_path, error_code = entry.get("relative_path"), entry.get("error_code")
+        if isinstance(relative_path, str) and isinstance(error_code, str):
+            failures.append(
+                {"relative_path": relative_path[:512], "error_code": error_code[:128]}
+            )
+    return tuple(failures)
 
 
 async def _latest_completed_tools(

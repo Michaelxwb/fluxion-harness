@@ -537,6 +537,12 @@ codes:
       zh-CN: 脚本输出超过大小限制
       en-US: Script output exceeded the size limit
 
+  SKILL_STDOUT_LIMIT:
+    http_status: 422
+    messages:
+      zh-CN: 技能标准输出或错误输出超过限制
+      en-US: Skill standard output or error output exceeded the limit
+
   SANDBOX_START_FAILED:
     http_status: 503
     retryable: true

@@ -75,6 +75,17 @@ class SandboxResult:
     #: 沙箱在创建/派生命令前失败（父进程 spawn 之外的 bwrap 自身启动失败）：
     #: 命令没有进入执行阶段，可作为安全重试事实；只有 runner 可以设置。
     start_failed: bool = False
+    #: 可信完成事实：仅当进程未被宿主强制终止且自然退出 0 时为真（流截断不改变）。
+    process_completed: bool = False
+    terminated_by_host: bool = False
+
+    @property
+    def completion_proven(self) -> bool:
+        return (
+            self.process_completed
+            and not self.terminated_by_host
+            and self.exit_code == 0
+        )
 
 
 class SandboxError(RuntimeError):

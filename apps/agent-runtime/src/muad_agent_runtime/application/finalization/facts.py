@@ -33,6 +33,13 @@ DIAGNOSTIC_KEYS = frozenset(
         "trigger_tool_call_id",
         "source_tool_call_id",
         "source_attempt",
+        "output_notice",
+        "output_truncated",
+        "profile_failure_cause",
+        "result_error_code",
+        "required_count",
+        "all_required_registered",
+        "registration_failures",
     )
 )
 
@@ -47,6 +54,7 @@ class ToolCallRecord:
     business_status: str | None = None
     failure_layer: str | None = None
     error_code: str | None = None
+    error_message: str = ""
     exit_code: int | None = None
     #: ``None`` for legacy rows or unknown outcomes; false is explicit refusal.
     retryable: bool | None = None
@@ -80,6 +88,7 @@ def tool_call_record(row: Mapping[str, Any]) -> ToolCallRecord:
         business_status=str(raw_status) if isinstance(raw_status, str) and raw_status else None,
         failure_layer=str(raw_layer) if isinstance(raw_layer, str) and raw_layer else None,
         error_code=str(row["error_code"]) if row.get("error_code") else None,
+        error_message=str(row.get("error_message") or ""),
         exit_code=(
             row.get("exit_code")
             if isinstance(row.get("exit_code"), int) and not isinstance(row.get("exit_code"), bool)
@@ -189,6 +198,7 @@ class FailureSummary:
     business_status: str
     failure_layer: str
     error_code: str | None
+    error_message: str
     exit_code: int | None
     retryable: bool | None
     retry_disposition: str | None
@@ -205,6 +215,7 @@ class FailureSummary:
             business_status=record.business_status or "UNKNOWN",
             failure_layer=record.failure_layer or "",
             error_code=record.error_code,
+            error_message=record.error_message,
             exit_code=record.exit_code,
             retryable=record.retryable,
             retry_disposition=record.retry_disposition,
@@ -224,6 +235,7 @@ class FailureSummary:
             business_status=evidence.status,
             failure_layer=evidence.failure_layer,
             error_code=evidence.code,
+            error_message=evidence.message,
             exit_code=evidence.exit_code,
             retryable=evidence.retryable,
             retry_disposition=evidence.retry_disposition,
@@ -465,6 +477,7 @@ def _failure_payload(summary: FailureSummary) -> dict[str, Any]:
         "business_status": summary.business_status,
         "failure_layer": summary.failure_layer,
         "error_code": summary.error_code,
+        "error_message": summary.error_message,
         "exit_code": summary.exit_code,
         "retryable": summary.retryable,
         "retry_disposition": summary.retry_disposition,

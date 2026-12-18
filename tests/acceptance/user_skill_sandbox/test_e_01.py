@@ -15,7 +15,7 @@ def test_e01_stdout_flood_is_bounded_and_process_tree_reaped() -> None:
     assert payload["ok"] is True, payload
     result = payload["result"]
     assert result["status"] == "FAILED"
-    assert result["output_notice"] == "SANDBOX_OUTPUT_LIMIT"
+    assert result["output_notice"] == "SKILL_STDOUT_LIMIT"
     assert payload["stdout_bytes"] <= 64 * 1024
     # 脚本本来会输出 32 MiB：父进程 RSS 只允许有界增长（采集/解码/日志开销）。
     assert payload["rss_delta_kb"] < 32 * 1024, payload

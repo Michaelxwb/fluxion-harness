@@ -29,12 +29,15 @@ from muad_agent_core.sandbox import (
     workspace_layout_from_settings,
 )
 from muad_agent_core.skill import (
+    OutputRegistrationRecord,
     SkillArtifactResolver,
     SkillExecutionError,
     SkillExecutionRequest,
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
+    apply_output_report,
+    output_registration_report,
 )
 from muad_agent_core.tools import ToolResult, skill_result_outcome
 from muad_artifact_store import SkillArtifactCacheError
@@ -198,10 +201,20 @@ class AgenticSkillTools:
         finally:
             if lease is not None:
                 await self._release(lease)
+        registration_failures: list[dict[str, str]] = []
         outputs = await register_skill_outputs(
-            self._artifacts, self._task, result, purpose="TOOL_RESULT"
+            self._artifacts,
+            self._task,
+            result,
+            purpose="TOOL_RESULT",
+            failures=registration_failures,
         )
-        return _result_text(result, outputs=outputs)
+        return _result_text(
+            result,
+            outputs=outputs,
+            registration_failures=registration_failures,
+            call_id=call_id,
+        )
 
     async def _submit(
         self,
@@ -632,10 +645,51 @@ def _child_task_snapshot(
     )
 
 
+def _registration_records(
+    result: SkillExecutionResult,
+    outputs: Sequence[RegisteredSkillOutput],
+    registration_failures: Sequence[Mapping[str, str]],
+) -> tuple[OutputRegistrationRecord, ...]:
+    by_path = {
+        Path(item.relative_path).as_posix(): item
+        for item in outputs
+    }
+    failures = {
+        Path(str(item.get("relative_path") or "")).as_posix(): str(
+            item.get("error_code") or "OUTPUT_NOT_REGISTERED"
+        )
+        for item in registration_failures
+    }
+    records: list[OutputRegistrationRecord] = []
+    for output in result.outputs:
+        key = Path(output.relative_path).as_posix()
+        registered = by_path.get(key)
+        if registered is not None:
+            records.append(
+                OutputRegistrationRecord(
+                    relative_path=output.relative_path,
+                    checksum=registered.checksum,
+                    artifact_id=str(registered.artifact_id),
+                    version=str(registered.version),
+                )
+            )
+        else:
+            records.append(
+                OutputRegistrationRecord(
+                    relative_path=output.relative_path,
+                    checksum=output.checksum,
+                    error_code=failures.get(key) or "OUTPUT_NOT_REGISTERED",
+                )
+            )
+    return tuple(records)
+
+
 def _result_text(
     result: SkillExecutionResult,
     *,
     outputs: Sequence[RegisteredSkillOutput] = (),
+    registration_failures: Sequence[Mapping[str, str]] = (),
+    call_id: str = "",
 ) -> str | ToolResult:
     outcome = skill_result_outcome(
         status=result.status.value,
@@ -648,9 +702,21 @@ def _result_text(
         result_error_code=result.result_error_code,
         output_truncated=result.output_truncated,
         execution_started=result.execution_started,
+        output_notice=result.output_notice,
+        profile_failure_cause=(
+            result.profile_failure_cause.value
+            if result.profile_failure_cause is not None
+            else None
+        ),
     )
+    report = output_registration_report(
+        result,
+        _registration_records(result, outputs, registration_failures),
+        tool_call_id=call_id,
+    )
+    outcome = apply_output_report(outcome, report)
     output_payload = [item.as_payload() for item in outputs]
-    if result.status is not SkillExecutionStatus.SUCCEEDED:
+    if outcome.is_failure or result.status is not SkillExecutionStatus.SUCCEEDED:
         # 失败结果交给模型决定是否重试；不要在这里抛 TaskExecutionError，否则模型看不到。
         payload: dict[str, Any] = {
             "status": result.status.value,
@@ -659,15 +725,22 @@ def _result_text(
             "stderr": result.stderr,
             "result": result.result,
             "output_notice": result.output_notice,
+            "output_truncated": result.output_truncated,
+            "outputs": output_payload,
+            "required_count": report.required_count,
+            "all_required_registered": report.all_required_registered,
+            "registration_failures": [dict(item) for item in report.failures],
+            "artifact_refs": [item.as_payload() for item in report.artifact_refs],
         }
-        if output_payload:
-            payload["outputs"] = output_payload
+        if outcome.evidence.diagnostic:
+            payload["diagnostic"] = dict(outcome.evidence.diagnostic)
         if outcome.error_code:
             payload["error"] = {
                 "code": outcome.error_code,
                 "message": outcome.error_message,
                 "retryable": outcome.retryable,
             }
+            payload["error_code"] = outcome.error_code
         return ToolResult(json.dumps(payload, ensure_ascii=False), outcome=outcome)
     if result.execution_status is not None:
         payload = {

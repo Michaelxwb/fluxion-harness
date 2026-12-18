@@ -126,6 +126,7 @@ class _Collector:
     data: bytearray = field(default_factory=bytearray)
     total: int = 0
     overflow: bool = False
+    overflow_event: asyncio.Event | None = None
 
     async def pump(self, stream: asyncio.StreamReader) -> None:
         while True:
@@ -136,8 +137,10 @@ class _Collector:
             remaining = self.limit - len(self.data)
             if remaining > 0:
                 self.data.extend(chunk[:remaining])
-            if self.total > self.limit:
+            if self.total > self.limit and not self.overflow:
                 self.overflow = True
+                if self.overflow_event is not None:
+                    self.overflow_event.set()
 
     def text(self) -> str:
         return bytes(self.data).decode("utf-8", errors="replace")
@@ -329,11 +332,13 @@ async def _execute(
         raise SandboxStartFailed(f"failed to start sandbox process: {exc}") from exc
 
     assert process.stdout is not None and process.stderr is not None
-    stdout = _Collector(spec.output_limit_bytes)
-    stderr = _Collector(spec.output_limit_bytes)
+    overflow_event = asyncio.Event()
+    stdout = _Collector(spec.output_limit_bytes, overflow_event=overflow_event)
+    stderr = _Collector(spec.output_limit_bytes, overflow_event=overflow_event)
     stdout_task = asyncio.create_task(stdout.pump(process.stdout))
     stderr_task = asyncio.create_task(stderr.pump(process.stderr))
     wait_task = asyncio.create_task(process.wait())
+    overflow_task = asyncio.create_task(overflow_event.wait())
     stdin_task = asyncio.create_task(_write_stdin(process, spec.stdin))
     cancel_task = asyncio.create_task(spec.cancel_event.wait()) if spec.cancel_event is not None else None
 
@@ -341,7 +346,9 @@ async def _execute(
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + spec.timeout_sec
-        watched: set[asyncio.Task[object]] = {wait_task, stdout_task, stderr_task}
+        watched: set[asyncio.Task[object]] = {
+            wait_task, stdout_task, stderr_task, overflow_task
+        }
         if cancel_task is not None:
             watched.add(cancel_task)
         while True:
@@ -363,17 +370,36 @@ async def _execute(
                 break
             watched.difference_update(done)
 
-        if timed_out or cancelled or overflow:
+        terminated_by_host = timed_out or cancelled
+        if overflow and not terminated_by_host:
+            # 溢出不立即强杀：给子进程一个有界窗口自然退出（例如写完输出后 exit 0）。
+            # 只有窗口内仍未退出才由宿主终止；两种结果由 completion facts 区分。
+            if not wait_task.done():
+                grace = min(TERMINATE_GRACE_SEC, max(0.01, deadline - loop.time()))
+                try:
+                    await asyncio.wait_for(asyncio.shield(wait_task), grace)
+                except TimeoutError:
+                    pass
+            if not wait_task.done():
+                terminated_by_host = True
+        if terminated_by_host:
             await _terminate(process, wait_task, inner_pid1=inner_pid1)
         await _drain(stdout_task)
         await _drain(stderr_task)
 
+        process_completed = (
+            wait_task.done()
+            and not terminated_by_host
+            and process.returncode == 0
+        )
         result = SandboxResult(
             exit_code=process.returncode,
             stdout=stdout.text(),
             stderr=stderr.text(),
             duration_ms=int((time.monotonic() - started) * 1000),
             output_truncated=overflow,
+            process_completed=process_completed,
+            terminated_by_host=terminated_by_host,
         )
         if overflow:
             raise SandboxOutputLimit(
@@ -392,6 +418,7 @@ async def _execute(
     finally:
         _cancel_task(cancel_task)
         _cancel_task(stdin_task)
+        _cancel_task(overflow_task if not overflow_task.done() else None)
         _cancel_task(wait_task if not wait_task.done() else None)
         with contextlib.suppress(Exception):
             if process.stdin is not None:

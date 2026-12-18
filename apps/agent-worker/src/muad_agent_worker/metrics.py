@@ -344,13 +344,13 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
     (
         SANDBOX_OUTPUT_LIMIT_METRIC,
         COUNTER,
-        ("source",),
+        ("source", "status"),
         "Skill executions terminated or rejected by an output limit",
     ),
     (
         SKILL_OUTPUT_PATH_INVALID_METRIC,
         COUNTER,
-        ("source",),
+        ("source", "status"),
         "Skill outputs rejected because the output path chain is unsafe",
     ),
     (
