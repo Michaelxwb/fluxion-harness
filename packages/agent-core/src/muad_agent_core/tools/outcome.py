@@ -230,6 +230,11 @@ def tool_event_outcome(outcome: ExecutionOutcome) -> ToolEventOutcome:
     )
 
 
+def visible_nul(text: str) -> str:
+    """正文保留 NUL 的位置，字面量反斜杠转义保持原样。"""
+    return text.replace("\x00", "␀")
+
+
 def strip_nul(text: str) -> str:
     """去掉 NUL 字节（``\\x00``）——PostgreSQL 的 text/jsonb 列不接受它。
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -337,3 +337,34 @@ def test_image_artifact_is_marked_as_image_in_completed_events() -> None:
     completed = completed_from_result(call, result, "SUCCEEDED")
 
     assert completed.artifacts[0].role is ArtifactRole.IMAGE
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_nul_tool_body_matches_model_and_event_after_round(fallback: bool) -> None:
+    raw = "甲" * 3238 + "\x00" * 90 + "乙\n\t\\u0000␀"
+    expected = raw.replace("\x00", "␀")
+    completed: list[ToolCompleted] = []
+    seen: list[str] = []
+
+    async def handler(arguments: Mapping[str, object], *, call: ToolCall) -> ToolResult:
+        return ToolResult(raw)
+
+    class Port:
+        async def finish_round(self, results: Sequence[ToolResult]) -> Sequence[ToolResult]:
+            seen.append(results[0].content)
+            if fallback:
+                raise OSError("artifact storage unavailable")
+            return results
+
+    async def collect(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    provider = _Provider([_tool_call("c1", "mcp__server__lookup"), _text("done")])
+    result = await AgentRunner(
+        provider=provider, registry=_registry(handler), tool_round_results=Port()
+    ).run(_request(), on_tool_completed=collect)
+    assert result.final_text == "done"
+    assert seen == [raw]
+    assert completed[0].nul_count == 90
+    assert completed[0].content == expected
+    assert provider.requests[1].messages[-1].content == expected

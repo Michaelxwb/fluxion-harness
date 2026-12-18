@@ -11,13 +11,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from muad_agent_core.tools.outcome import visible_nul
 from muad_logging import get_logger
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.models.runtime import Artifact
-from ...metrics import ARTIFACT_BYTES_METRIC, record_counter
+from ...metrics import ARTIFACT_BYTES_METRIC, NUL_REPLACEMENTS_TOTAL, record_counter
 from .immutable_store import discard_written, write_immutable
 
 logger = get_logger(__name__)
@@ -152,6 +153,12 @@ class ArtifactResultWriter:
         key = _storage_key(tenant, run, artifact_id)
         checksum = "sha256:" + hashlib.sha256(data).hexdigest()
         preview = preview_head_tail(text, head_bytes=head, tail_bytes=tail)
+        if count := preview.count("\x00"):
+            record_counter(NUL_REPLACEMENTS_TOTAL, count, {"layer": "preview"})
+            logger.warning(
+                "tool_preview_nul_sanitized", extra={"run_id": str(run), "nul_count": count}
+            )
+            preview = visible_nul(preview)
         row = Artifact(
             id=artifact_id,
             tenant_id=tenant,
