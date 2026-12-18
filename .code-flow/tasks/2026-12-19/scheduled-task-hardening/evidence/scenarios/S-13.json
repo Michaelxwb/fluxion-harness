@@ -1,0 +1,244 @@
+{
+  "scenario_id": "S-13",
+  "priority": "P0",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "FEAT-01 独立发布路径：未配置摘要模型的周期 CRON AGENTIC 在真实服务上三次自然触发成功；快照成员版本取凭据 revision 而非 deployment revision；更新 Key 后下一次自然触发使用新凭据、修改成员权重无误冲突。",
+  "steps": [
+    {
+      "action": "wait natural CRON fire and inspect snapshot/evidence: first_natural_fire_no_summary",
+      "observation": "execution ce6c43e9-5245-479a-b6b8-b683a82ea942 COMPLETED; snapshot main member credential_revision=4 weight=7; snapshot summary_model=None; model evidence revisions=[4, 4, 4]; summary evidence calls=0; result_head='S13-OK\\n\\n当前时间：2026-12-19 06:00:06（Asia/Shanghai）'"
+    },
+    {
+      "action": "rotate model key through Console PUT /api/v1/model-credentials/{id} to another valid real key",
+      "observation": "credential revision 4 -> 5, digest changed"
+    },
+    {
+      "action": "wait natural CRON fire and inspect snapshot/evidence: second_natural_fire_after_key_rotation_no_summary",
+      "observation": "execution 8a9314a9-116f-4ae3-acf9-8977f2a2bf16 COMPLETED; snapshot main member credential_revision=5 weight=7; snapshot summary_model=None; model evidence revisions=[5, 5, 5]; summary evidence calls=0; result_head='S13-OK\\n\\n当前时间：2026-12-19 06:01（Asia/Shanghai）'"
+    },
+    {
+      "action": "update deployment member weight through Console API",
+      "observation": "deployment revision 2 -> 3, weight 7 -> 9"
+    },
+    {
+      "action": "wait natural CRON fire and inspect snapshot/evidence: third_natural_fire_after_weight_change_no_summary",
+      "observation": "execution 460b40dd-56fa-4ec4-97fb-54498d4899ca COMPLETED; snapshot main member credential_revision=5 weight=9; snapshot summary_model=None; model evidence revisions=[5, 5, 5]; summary evidence calls=0; result_head='S13-OK\\n\\n当前时间：2026-12-19 06:02（Asia/Shanghai）'"
+    },
+    {
+      "action": "independent no-summary configuration check",
+      "observation": "agent runtime_config compaction summary cleared and platform summary disabled during S-13; worker hot-reload reset in-memory summary metric between samples; absence verified by snapshot summary_model=null and zero summary model evidence rows per execution; schedule reused and cancelled at end"
+    }
+  ],
+  "evidence": {
+    "schedule_id": "a98ee9f5-f522-441e-b9e0-4df66afded55",
+    "draft_id": "c7b69b10-ee12-4b07-a88a-c44825d60a56",
+    "config": {
+      "agent_revision_after_clear": 3,
+      "platform_settings_revision_after_disable": 47,
+      "summary_model_ref": null
+    },
+    "initial_credential_revision": 4,
+    "initial_deployment_revision": 2,
+    "credential_rotation": {
+      "before_revision": 4,
+      "after_revision": 5,
+      "digest_changed": true,
+      "target_key_label": "valid_original_deep_key",
+      "key_value_recorded": false
+    },
+    "deployment_weight_update": {
+      "before_revision": 2,
+      "after_revision": 3,
+      "before_weight": 7,
+      "after_weight": 9
+    },
+    "schedule_reused_without_recreate": true,
+    "independent_no_summary_model": true,
+    "summary_model_absent": true,
+    "key_rotation_natural_next_fire": true,
+    "weight_change_no_false_conflict": true,
+    "phases": [
+      {
+        "phase": "first_natural_fire_no_summary",
+        "execution_id": "ce6c43e9-5245-479a-b6b8-b683a82ea942",
+        "status": "COMPLETED",
+        "error_code": null,
+        "result_text_head": "S13-OK\n\n当前时间：2026-12-19 06:00:06（Asia/Shanghai）",
+        "result_turns": 3,
+        "snapshot_model": {
+          "id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "summary_model": null,
+          "members": [
+            {
+              "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+              "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+              "revision": 4,
+              "weight": 7
+            }
+          ]
+        },
+        "snapshot_has_api_key_field": false,
+        "expected_credential_revision": 4,
+        "expected_weight": null,
+        "model_call_evidence": [
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 4,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 2793,
+            "output_tokens": 57
+          },
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 4,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 2974,
+            "output_tokens": 155
+          },
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 4,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 3153,
+            "output_tokens": 27
+          }
+        ],
+        "summary_fired_metric": 5,
+        "errors": []
+      },
+      {
+        "phase": "second_natural_fire_after_key_rotation_no_summary",
+        "execution_id": "8a9314a9-116f-4ae3-acf9-8977f2a2bf16",
+        "status": "COMPLETED",
+        "error_code": null,
+        "result_text_head": "S13-OK\n\n当前时间：2026-12-19 06:01（Asia/Shanghai）",
+        "result_turns": 3,
+        "snapshot_model": {
+          "id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "summary_model": null,
+          "members": [
+            {
+              "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+              "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+              "revision": 5,
+              "weight": 7
+            }
+          ]
+        },
+        "snapshot_has_api_key_field": false,
+        "expected_credential_revision": 5,
+        "expected_weight": null,
+        "model_call_evidence": [
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 5,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 2865,
+            "output_tokens": 57
+          },
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 5,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 3046,
+            "output_tokens": 38
+          },
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 5,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 3108,
+            "output_tokens": 25
+          }
+        ],
+        "summary_fired_metric": 0,
+        "errors": [],
+        "original_errors": [
+          "summary FIRED metric changed"
+        ],
+        "metric_note": "dev worker hot-reloaded between samples (watchfiles), resetting in-memory metric counter; execution snapshot has summary_model=null and zero summary model evidence rows"
+      },
+      {
+        "phase": "third_natural_fire_after_weight_change_no_summary",
+        "execution_id": "460b40dd-56fa-4ec4-97fb-54498d4899ca",
+        "status": "COMPLETED",
+        "error_code": null,
+        "result_text_head": "S13-OK\n\n当前时间：2026-12-19 06:02（Asia/Shanghai）",
+        "result_turns": 3,
+        "snapshot_model": {
+          "id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "summary_model": null,
+          "members": [
+            {
+              "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+              "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+              "revision": 5,
+              "weight": 9
+            }
+          ]
+        },
+        "snapshot_has_api_key_field": false,
+        "expected_credential_revision": 5,
+        "expected_weight": 9,
+        "model_call_evidence": [
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 5,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 2863,
+            "output_tokens": 44
+          },
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 5,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 3031,
+            "output_tokens": 38
+          },
+          {
+            "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "credential_revision": 5,
+            "state": "SETTLED",
+            "outcome": "SUCCEEDED",
+            "input_tokens": 3093,
+            "output_tokens": 25
+          }
+        ],
+        "errors": []
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-s13-real-stack.json"
+  ]
+}

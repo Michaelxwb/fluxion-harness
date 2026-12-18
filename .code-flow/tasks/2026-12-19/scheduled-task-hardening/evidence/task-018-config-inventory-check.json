@@ -1,0 +1,12 @@
+{
+  "status": "PASS",
+  "pytest_exit": 0,
+  "counts": {
+    "executed": 4,
+    "failed": 0,
+    "skipped": 0
+  },
+  "catalog": "docs/configuration-inventory.csv",
+  "doc": "docs/configuration-inventory.md",
+  "checked_at": "2026-12-18T21:57:50Z"
+}

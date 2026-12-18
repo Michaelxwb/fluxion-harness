@@ -429,6 +429,9 @@ async def test_current_session_target_reads_a_bounded_tail(
         assert turn.history[0].content == "msg 5"
         assert turn.history[-1].content == "msg 24"
         assert turn.history[-1].role is ModelRole.USER
+        seqs = [message.source_event_seq for message in turn.history]
+        assert all(seq is not None and seq > 0 for seq in seqs)
+        assert seqs == sorted(seqs)
 
         Conversation, _ = _runtime_models()
         async with runtime_sessions() as session, session.begin():

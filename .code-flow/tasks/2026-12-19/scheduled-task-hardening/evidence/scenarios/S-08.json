@@ -1,0 +1,76 @@
+{
+  "scenario_id": "S-08",
+  "priority": "P1",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "确认预览与文案：三种模式展示内部模式与执行内容、依赖业务名称/缺失时回退数量、预算来源、投递目标和时区；文本转义/截断且不泄露 UUID/内部 key；真实 WebChat 模型 authoring 预览卡片展示“智能体回合/CRON/首次触发/依赖名称”，确认链路要求用户动作。",
+  "steps": [
+    {
+      "action": "run preview render + authoring compiler + drafts preview tests",
+      "observation": "all modes, dependency labels, markdown escaping/truncation and preview contracts PASS"
+    },
+    {
+      "action": "observe real WebChat model-authored schedule previews during S-01/S-13",
+      "observation": "live assistant replies rendered schedule preview cards with mode 智能体回合, CRON * * * * * Asia/Shanghai, first trigger time, business dependency names and confirmation prompt; confirmation required explicit user idempotent POST"
+    }
+  ],
+  "evidence": {
+    "modules": [
+      {
+        "module": "tests.agent_runtime.test_schedule_draft_preview_render",
+        "tests": 10,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s02_s06_s08"
+        ]
+      },
+      {
+        "module": "tests.agent_runtime.test_schedule_authoring_compiler",
+        "tests": 64,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s03_s04_s09_s10"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_scheduled_v2_drafts",
+        "tests": 50,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s03_s04_s09_s10"
+        ]
+      }
+    ],
+    "live_preview_observed": true,
+    "batches": [
+      {
+        "batch": "s02_s06_s08",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s02_s06_s08-junit.xml",
+        "tests": 21,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      },
+      {
+        "batch": "s03_s04_s09_s10",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s03_s04_s09_s10-junit.xml",
+        "tests": 161,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s02_s06_s08-junit.xml",
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s03_s04_s09_s10-junit.xml"
+  ]
+}

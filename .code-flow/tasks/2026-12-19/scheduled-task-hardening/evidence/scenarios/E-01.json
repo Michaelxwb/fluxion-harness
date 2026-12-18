@@ -1,0 +1,122 @@
+{
+  "scenario_id": "E-01",
+  "priority": "P0",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "真实凭据轮换竞争保护：S-13 真实 Console 更新 Key 后原周期任务下一次自然触发使用最新凭据版本成功；冻结引用版本前进/成员凭据错配返回 MODEL_CREDENTIAL_CHANGED（非密钥定位字段）；Task 容量预占对过期冻结身份零租约、NOT_SENT 结算安全释放。",
+  "steps": [
+    {
+      "action": "real stack S-13 key rotation across natural fires",
+      "observation": "credential revision 4->5 through Console API; next natural fire COMPLETED with snapshot/member/evidence revision 5; no MODEL_CREDENTIAL_CHANGED misclassification"
+    },
+    {
+      "action": "run console credential/identity + worker pool error + runtime task capacity tests",
+      "observation": "frozen mismatch returns MODEL_CREDENTIAL_CHANGED with deployment_id/credential_id/expected_revision/actual_revision only; stale reserve leaves 0 leases; NOT_SENT signals release inflight to 0; summary model frozen credential resolution allowed while other models denied"
+    }
+  ],
+  "evidence": {
+    "modules": [
+      {
+        "module": "tests.agent_worker.test_scheduled_v2_agentic_credential_revision",
+        "tests": 2,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s05_s07_e03_e04_e06_b01"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_scheduled_v2_agentic_adapter",
+        "tests": 27,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "e01_s01_support"
+        ]
+      },
+      {
+        "module": "tests.agent_runtime.test_scheduled_v2_task_capacity",
+        "tests": 14,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "e01_s01_support"
+        ]
+      },
+      {
+        "module": "tests.console_internal.test_scheduled_v2_task_credentials",
+        "tests": 8,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "e01_b02"
+        ]
+      }
+    ],
+    "live_rotation": {
+      "schedule_id": "a98ee9f5-f522-441e-b9e0-4df66afded55",
+      "credential_rotation": {
+        "before_revision": 4,
+        "after_revision": 5,
+        "digest_changed": true,
+        "target_key_label": "valid_original_deep_key",
+        "key_value_recorded": false
+      },
+      "phases": [
+        {
+          "phase": "first_natural_fire_no_summary",
+          "execution_id": "ce6c43e9-5245-479a-b6b8-b683a82ea942",
+          "status": "COMPLETED"
+        },
+        {
+          "phase": "second_natural_fire_after_key_rotation_no_summary",
+          "execution_id": "8a9314a9-116f-4ae3-acf9-8977f2a2bf16",
+          "status": "COMPLETED"
+        },
+        {
+          "phase": "third_natural_fire_after_weight_change_no_summary",
+          "execution_id": "460b40dd-56fa-4ec4-97fb-54498d4899ca",
+          "status": "COMPLETED"
+        }
+      ]
+    },
+    "batches": [
+      {
+        "batch": "s05_s07_e03_e04_e06_b01",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s05_s07_e03_e04_e06_b01-junit.xml",
+        "tests": 84,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      },
+      {
+        "batch": "e01_b02",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e01_b02-junit.xml",
+        "tests": 28,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      },
+      {
+        "batch": "e01_s01_support",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e01_s01_support-junit.xml",
+        "tests": 41,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-s13-real-stack.json",
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e01_s01_support-junit.xml",
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e01_b02-junit.xml"
+  ]
+}

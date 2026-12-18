@@ -1,0 +1,62 @@
+{
+  "scenario_id": "E-05",
+  "priority": "P0",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "维护循环 Redis leader + PG 降级：Redis 正常单 leader；Redis 不可用/局部区段时 PG advisory 跨周期持有至多 Redis+PG 各一扫描者（全故障每周期≤1、分区≤2），错峰 tick 不放大；专用连接异常/取消释放不泄漏；Redis 恢复释放回单 leader；过期/残留执行仍收尾且后续 Fire 不被长期 OVERLAP。",
+  "steps": [
+    {
+      "action": "run maintenance leader fallback + hardening fault/redis recovery tests",
+      "observation": "11 maintenance tests PASS covering healthy single leader, PG fallback cross-cycle/bounded scans, partial partition <=2 runners, redis recovery release, cancel/disconnect lock cleanup, three loops fallback, worker reclaim no duplicate transition; gate maintenance_bounded_scans PASS"
+    }
+  ],
+  "evidence": {
+    "modules": [
+      {
+        "module": "tests.agent_worker.test_maintenance_leader_fallback",
+        "tests": 11,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "e05"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_schedule_hardening_faults",
+        "tests": 7,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s05_s07_e03_e04_e06_b01"
+        ]
+      }
+    ],
+    "performance_gate_verifier": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-s11-gate-verifier.json",
+    "batches": [
+      {
+        "batch": "e05",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e05-junit.xml",
+        "tests": 11,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      },
+      {
+        "batch": "s05_s07_e03_e04_e06_b01",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s05_s07_e03_e04_e06_b01-junit.xml",
+        "tests": 84,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e05-junit.xml",
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s05_s07_e03_e04_e06_b01-junit.xml"
+  ]
+}

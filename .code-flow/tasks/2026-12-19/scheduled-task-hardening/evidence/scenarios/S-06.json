@@ -1,0 +1,81 @@
+{
+  "scenario_id": "S-06",
+  "priority": "P0",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "PUSH 投递路由在 Fire 准入校验：失效路由/非出站通道返回 FAILED_ADMISSION 且不创建 Execution，CRON 转待处理；NONE 不依赖路由；resume 复核冻结路由。",
+  "steps": [
+    {
+      "action": "run channel admission, delivery, wecom route, delivery target tests",
+      "observation": "valid active route admits once; invalid/non-outbound/revoked route fails admission without execution; resume rechecks frozen channel all PASS"
+    }
+  ],
+  "evidence": {
+    "modules": [
+      {
+        "module": "tests.agent_worker.test_schedule_channel_admission",
+        "tests": 7,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s02_s06_s08"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_scheduled_v2_delivery",
+        "tests": 5,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s06_delivery"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_scheduled_v2_wecom_route",
+        "tests": 5,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s06_delivery"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_schedule_delivery_target",
+        "tests": 5,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s06_delivery"
+        ]
+      }
+    ],
+    "batches": [
+      {
+        "batch": "s02_s06_s08",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s02_s06_s08-junit.xml",
+        "tests": 21,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      },
+      {
+        "batch": "s06_delivery",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s06_delivery-junit.xml",
+        "tests": 15,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s02_s06_s08-junit.xml",
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s06_delivery-junit.xml"
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "scenario_id": "S-04",
+  "priority": "P1",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "共享 CRON 5 段严格校验：合法 0 9 * * * 被规范化并按 IANA 时区计算槽位；4/6 段、别名、非法分钟、无合法日期、随机与非标准扩展均显式拒绝；时区缺失/非法明确报错；DST gap/fold 口径一致。",
+  "steps": [
+    {
+      "action": "run recurrence/authoring compiler/draft invalid-cron matrix tests",
+      "observation": "strict cron matrix, UTC/IANA timezone slot, gap/fold, draft/compiler entrypoints all PASS"
+    }
+  ],
+  "evidence": {
+    "modules": [
+      {
+        "module": "tests.agent_worker.test_scheduled_v2_recurrence",
+        "tests": 35,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s03_s04_s09_s10"
+        ]
+      },
+      {
+        "module": "tests.agent_runtime.test_schedule_authoring_compiler",
+        "tests": 64,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s03_s04_s09_s10"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_scheduled_v2_drafts",
+        "tests": 50,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s03_s04_s09_s10"
+        ]
+      }
+    ],
+    "batches": [
+      {
+        "batch": "s03_s04_s09_s10",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s03_s04_s09_s10-junit.xml",
+        "tests": 161,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s03_s04_s09_s10-junit.xml"
+  ]
+}

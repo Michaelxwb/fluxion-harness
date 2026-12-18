@@ -1281,12 +1281,12 @@
   - gate-comparator-synthetic PASS exit=0
 ## TASK-018: 最终功能验收（真实模型、自然触发、更新 Key、场景与证据收口）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-017, TASK-019
 - **Source**: scheduled-task-hardening.backend.design.md#2.5.2, #2.5.3, #3.7, #6 需求追溯矩阵; scheduled-task-hardening.scenarios.md; PRD US-01~US-08
 - **Scenarios**: S-01, S-02, S-03, S-04, S-05, S-06, S-07, S-08, S-09, S-10, S-11, S-12, S-13, E-01, E-02, E-03, E-04, E-05, E-06, E-07, B-01, B-02
 - **Spec-Refs**: test/harness-test#RULE-test-001, worker/harness-worker#RULE-worker-001, time/harness-time#RULE-time-001, time/harness-time#RULE-002, snapshot/harness-snapshot#RULE-snapshot-001, model/harness-model#RULE-model-001, secret/harness-secret#RULE-secret-001, persistence/harness-data#RULE-data-001
-- **Paths**: scripts/verify_scheduled_task_hardening_acceptance.py, .code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/**, .code-flow/tasks/2026-12-19/scheduled-task-hardening/baseline/**, docs/configuration-inventory.md, docs/configuration-inventory.csv
+- **Paths**: scripts/verify_scheduled_task_hardening_acceptance.py, .code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/**, .code-flow/tasks/2026-12-19/scheduled-task-hardening/baseline/**, docs/configuration-inventory.md, docs/configuration-inventory.csv, apps/agent-worker/src/muad_agent_worker/application/agentic/session_context.py, apps/console-platform/backend/src/muad_console_platform/application/runtime_credentials.py, tests/agent_worker/test_scheduled_agent_turn.py, tests/console_internal/test_scheduled_v2_task_credentials.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -1323,10 +1323,10 @@
 
 ### Checklist
 
-- [ ] 在隔离/批准 staging 环境按 `scenarios.md` 执行全部场景（含 S-01 周期 CRON 第二次自然触发、S-13 独立发布回归、S-02 摘要真实调用+降级、S-11 门禁证据核对、FEAT-17 S-12/E-07 的完整性/交付关联矩阵/导出分类与 Runtime+Worker 双端），记录运行标记/时间/环境/非密钥证据/结论（仅 PASS/FAILED/ENV_BLOCKED/NOT_RUN，缺失项显式标注）。
-- [ ] 核对 TASK-017 生成的 11 项性能硬门禁证据、真实 EXPLAIN、基线/优化对比数据、迁移升级/降级/回滚与配置清单；确认无退化被隐藏/合成样本冒充。
-- [ ] 编写并运行 `scripts/verify_scheduled_task_hardening_acceptance.py`（显式脚本、不在 `tests/` 自动收集、归档后仍可独立运行）：校验验收 manifest 场景齐全、仅 PASS 允许通过、P0 场景全 PASS、性能 manifest 通过、无密钥泄漏；`--self-test` 或内置负例验证 FAILED/ENV_BLOCKED/NOT_RUN/缺失证据/缺清单均非零失败。
-- [ ] 汇总最终验收结论与发布/回滚注意事项；任一场景非 PASS 或证据缺失时不得将 TASK-018 标完成。
+- [x] 在隔离/批准 staging 环境按 `scenarios.md` 执行全部场景（含 S-01 周期 CRON 第二次自然触发、S-13 独立发布回归、S-02 摘要真实调用+降级、S-11 门禁证据核对、FEAT-17 S-12/E-07 的完整性/交付关联矩阵/导出分类与 Runtime+Worker 双端），记录运行标记/时间/环境/非密钥证据/结论（仅 PASS/FAILED/ENV_BLOCKED/NOT_RUN，缺失项显式标注）。
+- [x] 核对 TASK-017 生成的 11 项性能硬门禁证据、真实 EXPLAIN、基线/优化对比数据、迁移升级/降级/回滚与配置清单；确认无退化被隐藏/合成样本冒充。
+- [x] 编写并运行 `scripts/verify_scheduled_task_hardening_acceptance.py`（显式脚本、不在 `tests/` 自动收集、归档后仍可独立运行）：校验验收 manifest 场景齐全、仅 PASS 允许通过、P0 场景全 PASS、性能 manifest 通过、无密钥泄漏；`--self-test` 或内置负例验证 FAILED/ENV_BLOCKED/NOT_RUN/缺失证据/缺清单均非零失败。
+- [x] 汇总最终验收结论与发布/回滚注意事项；任一场景非 PASS 或证据缺失时不得将 TASK-018 标完成。
 
 ### Spec Delta
 
@@ -1337,13 +1337,20 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T21:29:38.596Z] started tests=e50d23a30f0e
+- [2026-12-18T22:08:00Z] executed all 22 scenarios on real local dev stack + isolated real-PG/Redis test tenants; evidence manifest `evidence/scheduled-task-hardening-acceptance-manifest.json`; 496 automated integration tests PASS (9 batches), plus 27 code-fix regression tests PASS; real S-01 period CRON 3 natural fires (credential revision 3->4, member revision follows credential, weight 1->7, summary DeepSeek model actually called with `context-summary-1.txt` artifact + `context_compaction_total{layer="summary",status="FIRED"}`), real S-13 no-summary path (credential 4->5, weight 7->9), real S-02 disabled-model SKILL/REMINDER completed + AGENTIC rejected `MODEL_DISABLED`; TASK-017 11-gate verifier + migration + config inventory (4 passed) checked; verifier `--self-test` PASSED negative cases; dev platform settings, summary deployment, model enabled and both valid keys restored (`evidence/task-018-dev-restore.json`).
+- [2026-12-18T22:08:00Z] acceptance found and fixed two FEAT-02 real-path gaps: session-message source_event_seq retained for Worker summary material (`session_context.py`), and API-09 Task owner gate allows the snapshot's frozen summary model in addition to the main model (`runtime_credentials.py`); regression tests added and `docs/configuration-inventory.csv` regenerated (2 rows).
 
 ### Verification
 
-- 尚未执行
+- 场景验收结论：22/22 PASS（含 13 个 P0 全 PASS）；每场景记录/运行标记/证据/结论见 `evidence/scenarios/*.json` 与 `evidence/scheduled-task-hardening-acceptance-manifest.json`。
+- 独立校验：`scripts/verify_scheduled_task_hardening_acceptance.py --manifest ...` PASSED（22 scenarios / 13 P0 / 11 gates）；`--self-test` 对 FAILED/ENV_BLOCKED/NOT_RUN/缺失证据/缺 manifest/密钥泄漏 6 类负例均拒绝，正例通过。
+- 性能/迁移/配置：TASK-017 gate verifier PASSED（11 gates），迁移升级/降级/回滚 evidence passed，配置清单 pytest 4 passed。
+- 发布/回滚注意：本次仅补齐 FEAT-02 摘要真实调用链路（会话历史序号与冻结摘要模型凭据归属校验），无 schema/契约变更；回滚仅需撤回上述两处代码与对应测试/清单行，保留 TASK-017 门禁和迁移 0072。
 
 ---
-
+- 2026-12-18T22:09:39.073Z PASS commands=1/1 executed=1 deduped=0 elapsed=125ms tests=e50d23a30f0e head=939f7efcbf91 dirty=1
+  - acceptance-evidence-check PASS exit=0
 ## TASK-019: FEAT-17 Skill 输出边界失败与产物/终态/导出口径修复（平台侧）
 
 - **Status**: done

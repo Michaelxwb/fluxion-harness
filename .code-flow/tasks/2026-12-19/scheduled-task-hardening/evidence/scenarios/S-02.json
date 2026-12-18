@@ -1,0 +1,124 @@
+{
+  "scenario_id": "S-02",
+  "priority": "P0",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "模型禁用状态下真实 Console 准入与 Worker 执行：SKILL_PLAN 与 REMINDER Fire 均创建 Execution 并 COMPLETED，SKILL 快照 model.pool_members=[]/summary_model=null；AGENTIC 对照 Fire 返回 FAILED_ADMISSION MODEL_DISABLED 且无 Execution；模型随后重新启用。",
+  "steps": [
+    {
+      "action": "disable UAT model via Console PUT then seed SKILL_PLAN/REMINDER/AGENTIC due schedules",
+      "observation": "model enabled=false at revision 6; schedules skill=78eb439f-577f-4911-89dc-462e7fcf6709 reminder=873f7116-83c3-4cbf-aec8-d9de957189c1 agentic=b11bad54-81fd-45ce-a72b-df6e7eaf68ba"
+    },
+    {
+      "action": "observe Fire/Execution ledger for SKILL_PLAN and REMINDER",
+      "observation": "skill fire=EXECUTION_CREATED execution=COMPLETED result={\"ok\": true, \"case\": \"s02-model-disabled\", \"customer\": \"C-42\"}; snapshot model={'id': '22920e3c-e2e6-4bd2-b647-7e38106eea59', 'pool_members': [], 'summary_model': None}; reminder fire=EXECUTION_CREATED execution=COMPLETED result={\"text\": \"S02 提醒模型禁用仍正常\"}"
+    },
+    {
+      "action": "observe AGENTIC control under disabled model",
+      "observation": "fire=FAILED_ADMISSION code=MODEL_DISABLED execution_id=None; schedule={'status': 'NEEDS_ATTENTION', 'attention_reason': 'MODEL_DISABLED', 'next_fire_at': None}"
+    },
+    {
+      "action": "run real PG/Worker SKILL execution and Console mode dependency tests",
+      "observation": "scheduled_skill_plan_e2e + mode_model_dependencies + drafts mode coverage all PASS; live retry reused verified skill cache so dev watcher did not interrupt execution"
+    }
+  ],
+  "evidence": {
+    "live": {
+      "scenario": "S-02",
+      "status": "PASS",
+      "started_at": "2026-12-18T22:06:04.597064+00:00",
+      "steps": [],
+      "model_disabled": {
+        "enabled": false,
+        "revision": 6
+      },
+      "schedules": {
+        "skill": "78eb439f-577f-4911-89dc-462e7fcf6709",
+        "reminder": "873f7116-83c3-4cbf-aec8-d9de957189c1",
+        "agentic": "b11bad54-81fd-45ce-a72b-df6e7eaf68ba"
+      },
+      "skill_fire": {
+        "status": "EXECUTION_CREATED",
+        "admission_error_code": null,
+        "execution_id": "ff4a0e9f-19b7-4f9f-a5bc-3f3658da284c",
+        "execution_status": "COMPLETED",
+        "error_code": null,
+        "result_json": "{\"ok\": true, \"case\": \"s02-model-disabled\", \"customer\": \"C-42\"}",
+        "result_artifact_id": null
+      },
+      "reminder_fire": {
+        "status": "EXECUTION_CREATED",
+        "admission_error_code": null,
+        "execution_id": "e7f6b7e3-00d7-4c8b-8804-dba80bfec6d4",
+        "execution_status": "COMPLETED",
+        "error_code": null,
+        "result_json": "{\"text\": \"S02 提醒模型禁用仍正常\"}"
+      },
+      "agentic_control_fire": {
+        "status": "FAILED_ADMISSION",
+        "admission_error_code": "MODEL_DISABLED",
+        "execution_id": null
+      },
+      "agentic_control_schedule": {
+        "status": "NEEDS_ATTENTION",
+        "attention_reason": "MODEL_DISABLED",
+        "next_fire_at": null
+      },
+      "skill_snapshot_model": {
+        "id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+        "pool_members": [],
+        "summary_model": null
+      },
+      "errors": [],
+      "finished_at": "2026-12-18T22:06:16.881858+00:00",
+      "model_reenabled": 7
+    },
+    "modules": [
+      {
+        "module": "tests.agent_worker.test_scheduled_skill_plan_e2e",
+        "tests": 4,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s02_s06_s08"
+        ]
+      },
+      {
+        "module": "tests.console_internal.test_scheduled_v2_mode_model_dependencies",
+        "tests": 4,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "e02"
+        ]
+      }
+    ],
+    "batches": [
+      {
+        "batch": "s02_s06_s08",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s02_s06_s08-junit.xml",
+        "tests": 21,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      },
+      {
+        "batch": "e02",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e02-junit.xml",
+        "tests": 11,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-s02-live.json",
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e02-junit.xml",
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s02_s06_s08-junit.xml"
+  ]
+}

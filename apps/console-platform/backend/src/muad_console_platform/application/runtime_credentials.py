@@ -45,7 +45,8 @@ from .model_credential_service import derive_key_resource_id
 
 _TASK_EXECUTION_OWNER_SQL = text(
     "SELECT actor_user_id,"
-    " execution_snapshot_json -> 'model' ->> 'id' AS frozen_model_id"
+    " execution_snapshot_json -> 'model' ->> 'id' AS frozen_model_id,"
+    " execution_snapshot_json -> 'model' -> 'summary_model' ->> 'id' AS frozen_summary_model_id"
     " FROM task.task_execution"
     " WHERE id = :task_execution_id AND tenant_id = :tenant_id AND is_deleted = false"
 )
@@ -66,9 +67,16 @@ async def _require_task_owner(
     execution_actor = uuid.UUID(str(row["actor_user_id"]))
     if payload.actor_user_id is None or payload.actor_user_id != execution_actor:
         raise AppError(ErrorCode.TASK_ACCESS_DENIED)
-    # 快照缺 `model.id` 的旧行无法复核 ⇒ 拒绝（不是"放行未限定"）
+    # 快照缺 `model.id` 的旧行无法复核 ⇒ 拒绝（不是"放行未限定"）；
+    # 摘要模型也随快照冻结，允许解析它自己的冻结模型定义，仍拒绝任意其他模型。
     frozen_model_id = row["frozen_model_id"]
-    if frozen_model_id is None or uuid.UUID(str(frozen_model_id)) != payload.model_id:
+    frozen_summary_model_id = row["frozen_summary_model_id"]
+    allowed = {
+        uuid.UUID(str(value))
+        for value in (frozen_model_id, frozen_summary_model_id)
+        if value is not None
+    }
+    if not allowed or payload.model_id not in allowed:
         raise AppError(ErrorCode.TASK_ACCESS_DENIED)
 
 

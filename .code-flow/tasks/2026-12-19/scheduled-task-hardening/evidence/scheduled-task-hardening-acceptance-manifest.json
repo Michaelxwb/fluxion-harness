@@ -1,0 +1,260 @@
+{
+  "manifest_version": 1,
+  "collection_origin": "real",
+  "scenario": "scheduled-task-hardening-acceptance",
+  "captured_at": "2026-12-18T22:07:43.273843+00:00",
+  "environment": {
+    "name": "local-dev-real-stack",
+    "postgres": "15.18",
+    "redis": "6.2.20",
+    "models": "real DeepSeek model pool (real OpenAI-compatible HTTP; no keys in evidence)",
+    "services": [
+      "console:8000",
+      "runtime:8001",
+      "worker:8002",
+      "gateway:8003",
+      "connector:8004"
+    ],
+    "fixture_notes": "UAT model/agent/WebChat entry under tenant default; credential revisions advanced by iterative acceptance runs"
+  },
+  "scenarios": [
+    {
+      "id": "S-01",
+      "title": "周期 CRON AGENTIC：版本分叉、摘要真实调用、更新 Key 后第二次自然触发与权重修改",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "周期 CRON AGENTIC 在真实 Console/Worker/DeepSeek 模型池上三次自然触发：首次成功并真实调用摘要模型、Console 更新 Key 后第二次自然触发使用新凭据版本、修改成员权重后第三次自然触发成功且无 MODEL_CREDENTIAL_CHANGED；原任务未重建。",
+      "evidence": "scenarios/S-01.json",
+      "evidence_sha256": "e0b06966ca8f92f160f41676dbeda0496c60f9930d73fc23b58a0c2af8090f74"
+    },
+    {
+      "id": "S-02",
+      "title": "定时 SKILL/REMINDER：模型禁用/无凭据仍可执行，AGENTIC 对照被拒",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "模型禁用状态下真实 Console 准入与 Worker 执行：SKILL_PLAN 与 REMINDER Fire 均创建 Execution 并 COMPLETED，SKILL 快照 model.pool_members=[]/summary_model=null；AGENTIC 对照 Fire 返回 FAILED_ADMISSION MODEL_DISABLED 且无 Execution；模型随后重新启用。",
+      "evidence": "scenarios/S-02.json",
+      "evidence_sha256": "53e92eb6a5afa591c182e358edf93278875fce3513bee85e536ffc6b1ff17d86"
+    },
+    {
+      "id": "S-03",
+      "title": "批量/并发确认与 Schedule 数量配额",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "配额边界由平台设置与确认事务强制：顺序确认超限被拒且 Draft 仍 PENDING、无 Schedule/Revision 残留；并发确认不超过配额；UPDATE 不占新增名额，Draft 边界同样校验。",
+      "evidence": "scenarios/S-03.json",
+      "evidence_sha256": "82bf4949eda567c121d034664b5efb1348bb828d810d129c5438171ecf24a1f9"
+    },
+    {
+      "id": "S-04",
+      "title": "CRON 5 段严格校验与计划时区",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "共享 CRON 5 段严格校验：合法 0 9 * * * 被规范化并按 IANA 时区计算槽位；4/6 段、别名、非法分钟、无合法日期、随机与非标准扩展均显式拒绝；时区缺失/非法明确报错；DST gap/fold 口径一致。",
+      "evidence": "scenarios/S-04.json",
+      "evidence_sha256": "0766c4b7de94e80b5321dfbd24e265649fa7c5c1a1e39440aba2f2eab82df529"
+    },
+    {
+      "id": "S-05",
+      "title": "错过触发、工作日历与多槽台账原子对账",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "错过窗口/工作日历/多槽台账：每个到期槽唯一归属，occurrence_count 恒等式、DST gap 独立计数、workday_only 只作用到期槽、日历不可用 fail-closed、多槽唯一键冲突整计划回滚且不丢合法槽；S-01/S-13 真实自然触发亦验证正常槽执行。",
+      "evidence": "scenarios/S-05.json",
+      "evidence_sha256": "8b21dd022b1412aea2986b8af0b2c4b8e2148cc4848c6ebaf256193d474cda7a"
+    },
+    {
+      "id": "S-06",
+      "title": "投递通道在 Fire 准入被校验",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "PUSH 投递路由在 Fire 准入校验：失效路由/非出站通道返回 FAILED_ADMISSION 且不创建 Execution，CRON 转待处理；NONE 不依赖路由；resume 复核冻结路由。",
+      "evidence": "scenarios/S-06.json",
+      "evidence_sha256": "25983292d4c656cef94b939ce2faf4409c42b401180f511e309b1ba25bfa03b0"
+    },
+    {
+      "id": "S-07",
+      "title": "同刻大批到期吞吐、去重与跳过预检",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "同刻大批到期：跳过路径不调用材料解析、预检批量只读聚合、竞争恢复复用 claim 零业务写入；多副本同时准入不重复 Fire/Execution；性能门禁 same_moment_batch_latency 与 maintenance 扫描上界通过。",
+      "evidence": "scenarios/S-07.json",
+      "evidence_sha256": "ca222f77e21f027fa177d6724194bc9e85dcc932b8e226faad747753e614ae1f"
+    },
+    {
+      "id": "S-08",
+      "title": "确认预览展示模式、内容与依赖业务名称",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "确认预览与文案：三种模式展示内部模式与执行内容、依赖业务名称/缺失时回退数量、预算来源、投递目标和时区；文本转义/截断且不泄露 UUID/内部 key；真实 WebChat 模型 authoring 预览卡片展示“智能体回合/CRON/首次触发/依赖名称”，确认链路要求用户动作。",
+      "evidence": "scenarios/S-08.json",
+      "evidence_sha256": "8b100320b6716e38fd42f85d0c4ec94ae361c45d46ff4ee230e378c8b373acb1"
+    },
+    {
+      "id": "S-09",
+      "title": "Draft 过期读面、确认、清理与幂等重放",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "Draft 过期读面、确认与清理：读取单 SQL 派生过期状态且无 database_now 往返；过期确认拒绝；幂等重放稳定；保留清理有界、仅清允许终态并保留提交记录；EXPLAIN 验证 draft 读取走索引。",
+      "evidence": "scenarios/S-09.json",
+      "evidence_sha256": "1c745b8f96d5ceaab4ba597dee942ec72d4b5ae183241c71f050ac5f7f5c2fa3"
+    },
+    {
+      "id": "S-10",
+      "title": "长历史下的任务列表/详情最近 Fire 有界查询",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "任务列表/详情最近 Fire 有界查询：LEFT JOIN LATERAL LIMIT 1 复用 uq_schedule_fire_occurrence 反向索引，历史增长下扫描保持有界；字段语义与逐条查询一致；未新增 Fire 索引。",
+      "evidence": "scenarios/S-10.json",
+      "evidence_sha256": "780c22bb8524598355133b9d88bd6055de94f07d620cd1a01ef9579a60f0d32f"
+    },
+    {
+      "id": "S-11",
+      "title": "性能门禁 11 项与 TASK-017 真实证据/迁移/配置清单",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "TASK-017 性能硬门禁证据复核：真实 A/B 四负载（单任务/同用户突发/多用户突发/QUOTA 跳过）、5 项 EXPLAIN、11 项门禁全部 PASS；迁移 0071/0072 升级/降级/恢复 PASS；配置清单 4 项测试 PASS 且 3300 行同步。",
+      "evidence": "scenarios/S-11.json",
+      "evidence_sha256": "b6d427df77237cb55201780b377388706ab2c45f3979c94d4d33d784d4368b46"
+    },
+    {
+      "id": "S-12",
+      "title": "Skill stdout/stderr 超限诊断、产物登记、补救关联与导出统计",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "FEAT-17 Skill 输出边界：stdout/stderr 超限准确诊断 SKILL_STDOUT_LIMIT（非泛化码），自然完成且完整产物登记/强制终止仅诊断；deliver_artifact 关联矩阵、Checkpoint/事件重放、无矛盾脚注；导出投影统一分类/汇总仅 RUN 且无密钥泄漏。",
+      "evidence": "scenarios/S-12.json",
+      "evidence_sha256": "ee20a9421745d43234441529188e3f051bb43093249d89596e78138a8c227e43"
+    },
+    {
+      "id": "S-13",
+      "title": "FEAT-01 独立发布路径：无摘要模型下更新 Key、权重与真实轮换保护",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "FEAT-01 独立发布路径：未配置摘要模型的周期 CRON AGENTIC 在真实服务上三次自然触发成功；快照成员版本取凭据 revision 而非 deployment revision；更新 Key 后下一次自然触发使用新凭据、修改成员权重无误冲突。",
+      "evidence": "scenarios/S-13.json",
+      "evidence_sha256": "fa200f3c3c3d5d1c0f51f54039ee30df2fe332416d2b1a0f4ced48d5b2c4a9ca"
+    },
+    {
+      "id": "E-01",
+      "title": "真实凭据轮换竞争：安全释放与显式失败",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "真实凭据轮换竞争保护：S-13 真实 Console 更新 Key 后原周期任务下一次自然触发使用最新凭据版本成功；冻结引用版本前进/成员凭据错配返回 MODEL_CREDENTIAL_CHANGED（非密钥定位字段）；Task 容量预占对过期冻结身份零租约、NOT_SENT 结算安全释放。",
+      "evidence": "scenarios/E-01.json",
+      "evidence_sha256": "1ce95ebc0d6ac810659a2ed4ddc19c3e2f36d7616f699807506fbd1f1237f193"
+    },
+    {
+      "id": "E-02",
+      "title": "摘要模型不可用：准入显式失败、旧快照/运行期降级与恢复",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "摘要模型可用性：配置引用缺失/禁用/无凭据时新任务准入显式永久拒绝（MODEL_MISSING/MODEL_DISABLED/CREDENTIAL_MISSING）；完整快照形状可被 Worker 解析并真实调用摘要模型；已受理旧快照不可解析与运行期摘要失败均保留原上下文、不终止主任务并记录 warning/context_compaction_total；恢复后新 Fire 成功。",
+      "evidence": "scenarios/E-02.json",
+      "evidence_sha256": "b4fd18ccdb903ec2f39517df988dddb6943b42f822b12185904dccfccdcc1216"
+    },
+    {
+      "id": "E-03",
+      "title": "坏 Revision / 非法 recurrence：不热循环、转待处理",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "坏 Revision/非法 recurrence 隔离：current_revision_id NULL/缺失/删除及非法 cron/时区均被领取转 NEEDS_ATTENTION，写原因清空 next_fire_at 且不热循环、不饿死正常 Schedule；修复后 resume 从当前重算不补发。",
+      "evidence": "scenarios/E-03.json",
+      "evidence_sha256": "6c5873d3147d18729a911ef9829fc547e31b9a82a940dec8832d2f1c5dd26ddf"
+    },
+    {
+      "id": "E-04",
+      "title": "多副本去重准入与租约/锁等待/配额锁恢复",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "多副本去重准入与崩溃/租约恢复：同 occurrence 恰好一条 Fire/至多一条 Execution；租约过期/锁等待/配额 advisory lock 等待后以新 PG 语句复核租约，旧持有者零写入拒绝；claim 量有界且不自动续租。",
+      "evidence": "scenarios/E-04.json",
+      "evidence_sha256": "5e84a2397c0fba312a440d280ab1a3018f5f970e67389eb7a1dccb153d4f3ff2"
+    },
+    {
+      "id": "E-05",
+      "title": "Redis/leader 不可用与局部分区下维护有界扫描与连接安全",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "维护循环 Redis leader + PG 降级：Redis 正常单 leader；Redis 不可用/局部区段时 PG advisory 跨周期持有至多 Redis+PG 各一扫描者（全故障每周期≤1、分区≤2），错峰 tick 不放大；专用连接异常/取消释放不泄漏；Redis 恢复释放回单 leader；过期/残留执行仍收尾且后续 Fire 不被长期 OVERLAP。",
+      "evidence": "scenarios/E-05.json",
+      "evidence_sha256": "e379abaaa498163831b2527ad1d6ccb807062077cf5aef6f92e7502fd236a5fb"
+    },
+    {
+      "id": "E-06",
+      "title": "跳过预检不调用材料解析与竞争零写入重试",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "跳过预检与竞争恢复：稳定 QUOTA/OVERLAP 拒绝不调用 Console 材料解析、Fire SKIPPED 且指针推进；预检批次只读聚合不取 advisory lock；预检拒绝后在写事务前条件恢复时零业务写入退出并复用当前 claim/lease 完成一次正式准入，无热循环/重复执行。",
+      "evidence": "scenarios/E-06.json",
+      "evidence_sha256": "163484d9a92172ee6868a04b7919b26765dc1b3b1e69e8fc58138c2cd06533e5"
+    },
+    {
+      "id": "E-07",
+      "title": "输出目录限额/路径错误与组合故障始终优先拒绝登记",
+      "priority": "P0",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "输出目录限额/路径错误/组合故障始终优先拒绝登记与补救：目录限额保持 SANDBOX_OUTPUT_LIMIT、路径非法保持 SKILL_OUTPUT_PATH_INVALID 且优先于 SKILL_STDOUT_LIMIT；退出码0+目录限额/路径错误/契约截断均不登记不返回 artifact、不可补救；部分必需产物登记失败保留诊断；Runtime/Worker 共用共享判定一致。",
+      "evidence": "scenarios/E-07.json",
+      "evidence_sha256": "8b78bacea941241daad1556ae5e9944799f1609c98bea5fb2914240fc501ddf9"
+    },
+    {
+      "id": "B-01",
+      "title": "Misfire 边界、DST、ONCE、结束条件与槽恒等式",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "Misfire/DST/ONCE/结束条件纯计算与落库一致性：grace 边界、跨 DST gap/fold、ONCE 超 grace、until/max_occurrences 枚举截断、workday_only 仅到期槽、混合 MISFIRE+最近槽及 Fire/Execution 冲突整计划回滚；occurrence_count = Fire 首槽数 + missed_count 总和 + DST gap 槽数，无僵尸 ACTIVE。",
+      "evidence": "scenarios/B-01.json",
+      "evidence_sha256": "4be6d2bf9fcb5d46f538c35f0628e75dca5b69915a41f975d65eefef2c21ef20"
+    },
+    {
+      "id": "B-02",
+      "title": "诊断与预览脱敏/消息目录/指标基数边界",
+      "priority": "P1",
+      "status": "PASS",
+      "executed_at": "2026-12-18T22:07:43.273843+00:00",
+      "summary": "诊断/预览/快照/指标脱敏与基数边界：含疑似密钥指令被拒绝且不回显；任务快照/模型证据/预览/推送/错误诊断不含 api_key/base_url 明文；预览依赖业务名称、markdown 转义、消息目录本地化；指标 label 闭集且准入时延使用延迟桶族；真实 S-01/S-13 快照 api_key 字段与值扫描为无泄漏。",
+      "evidence": "scenarios/B-02.json",
+      "evidence_sha256": "6b13fe68bae123bc99dda7e94c7b3cf278109a7dc4c6587c934e6d0bdb45f9b0"
+    }
+  ],
+  "performance_gate": {
+    "status": "PASS",
+    "manifest": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/baseline/scheduled-task-hardening-gate-manifest.json",
+    "verifier": "scripts/verify_scheduled_task_hardening_gate.py",
+    "evidence": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-017-performance-gate-evidence.json",
+    "migration_evidence": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-017-migration-rollback.json",
+    "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-017-gate-junit.xml"
+  },
+  "configuration_inventory": {
+    "status": "PASS",
+    "catalog": "docs/configuration-inventory.csv",
+    "doc": "docs/configuration-inventory.md",
+    "evidence": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-config-inventory-check.json"
+  },
+  "negative_self_test": {
+    "status": "PASSED",
+    "evidence": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-verifier-self-test.json"
+  }
+}

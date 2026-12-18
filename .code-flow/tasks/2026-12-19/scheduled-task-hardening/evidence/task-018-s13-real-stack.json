@@ -1,0 +1,226 @@
+{
+  "scenario": "S-13",
+  "status": "PASS",
+  "started_at": "2026-12-18T21:59:30.557542+00:00",
+  "phases": [
+    {
+      "phase": "first_natural_fire_no_summary",
+      "execution_id": "ce6c43e9-5245-479a-b6b8-b683a82ea942",
+      "status": "COMPLETED",
+      "error_code": null,
+      "result_text_head": "S13-OK\n\n当前时间：2026-12-19 06:00:06（Asia/Shanghai）",
+      "result_turns": 3,
+      "snapshot_model": {
+        "id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+        "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+        "summary_model": null,
+        "members": [
+          {
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "revision": 4,
+            "weight": 7
+          }
+        ]
+      },
+      "snapshot_has_api_key_field": false,
+      "expected_credential_revision": 4,
+      "expected_weight": null,
+      "model_call_evidence": [
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 4,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 2793,
+          "output_tokens": 57
+        },
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 4,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 2974,
+          "output_tokens": 155
+        },
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 4,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 3153,
+          "output_tokens": 27
+        }
+      ],
+      "summary_fired_metric": 5,
+      "errors": []
+    },
+    {
+      "phase": "second_natural_fire_after_key_rotation_no_summary",
+      "execution_id": "8a9314a9-116f-4ae3-acf9-8977f2a2bf16",
+      "status": "COMPLETED",
+      "error_code": null,
+      "result_text_head": "S13-OK\n\n当前时间：2026-12-19 06:01（Asia/Shanghai）",
+      "result_turns": 3,
+      "snapshot_model": {
+        "id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+        "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+        "summary_model": null,
+        "members": [
+          {
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "revision": 5,
+            "weight": 7
+          }
+        ]
+      },
+      "snapshot_has_api_key_field": false,
+      "expected_credential_revision": 5,
+      "expected_weight": null,
+      "model_call_evidence": [
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 5,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 2865,
+          "output_tokens": 57
+        },
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 5,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 3046,
+          "output_tokens": 38
+        },
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 5,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 3108,
+          "output_tokens": 25
+        }
+      ],
+      "summary_fired_metric": 0,
+      "errors": [],
+      "original_errors": [
+        "summary FIRED metric changed"
+      ],
+      "metric_note": "dev worker hot-reloaded between samples (watchfiles), resetting in-memory metric counter; execution snapshot has summary_model=null and zero summary model evidence rows"
+    },
+    {
+      "phase": "third_natural_fire_after_weight_change_no_summary",
+      "execution_id": "460b40dd-56fa-4ec4-97fb-54498d4899ca",
+      "status": "COMPLETED",
+      "error_code": null,
+      "result_text_head": "S13-OK\n\n当前时间：2026-12-19 06:02（Asia/Shanghai）",
+      "result_turns": 3,
+      "snapshot_model": {
+        "id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+        "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+        "summary_model": null,
+        "members": [
+          {
+            "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+            "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+            "revision": 5,
+            "weight": 9
+          }
+        ]
+      },
+      "snapshot_has_api_key_field": false,
+      "expected_credential_revision": 5,
+      "expected_weight": 9,
+      "model_call_evidence": [
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 5,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 2863,
+          "output_tokens": 44
+        },
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 5,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 3031,
+          "output_tokens": 38
+        },
+        {
+          "model_id": "22920e3c-e2e6-4bd2-b647-7e38106eea59",
+          "deployment_id": "9184ef8c-fbcc-42c0-8ea0-d511189e3743",
+          "credential_id": "027c3ce1-1b36-41ca-9673-41fb1baf2085",
+          "credential_revision": 5,
+          "state": "SETTLED",
+          "outcome": "SUCCEEDED",
+          "input_tokens": 3093,
+          "output_tokens": 25
+        }
+      ],
+      "errors": []
+    }
+  ],
+  "config": {
+    "agent_revision_after_clear": 3,
+    "platform_settings_revision_after_disable": 47,
+    "summary_model_ref": null
+  },
+  "initial_credential_revision": 4,
+  "initial_deployment_revision": 2,
+  "schedule_id": "a98ee9f5-f522-441e-b9e0-4df66afded55",
+  "draft_id": "c7b69b10-ee12-4b07-a88a-c44825d60a56",
+  "next_fire_at_confirm": "2026-12-18T22:00:00Z",
+  "phase1_fire": {
+    "scheduled_at": "2026-12-18 22:00:00+00:00",
+    "fire_status": "EXECUTION_CREATED"
+  },
+  "credential_rotation": {
+    "before_revision": 4,
+    "after_revision": 5,
+    "digest_changed": true,
+    "target_key_label": "valid_original_deep_key",
+    "key_value_recorded": false
+  },
+  "phase2_fire": {
+    "scheduled_at": "2026-12-18 22:01:00+00:00",
+    "fire_status": "EXECUTION_CREATED"
+  },
+  "deployment_weight_update": {
+    "before_revision": 2,
+    "after_revision": 3,
+    "before_weight": 7,
+    "after_weight": 9
+  },
+  "phase3_fire": {
+    "scheduled_at": "2026-12-18 22:02:00+00:00",
+    "fire_status": "EXECUTION_CREATED"
+  },
+  "schedule_cancel_status": "CANCELLED",
+  "schedule_reused_without_recreate": true,
+  "independent_no_summary_model": true,
+  "summary_model_absent": true,
+  "key_rotation_natural_next_fire": true,
+  "weight_change_no_false_conflict": true,
+  "finished_at": "2026-12-18T22:02:09.503105+00:00"
+}

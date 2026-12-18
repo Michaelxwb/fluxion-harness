@@ -1,0 +1,111 @@
+{
+  "scenario_id": "S-12",
+  "priority": "P0",
+  "status": "PASS",
+  "executed_at": "2026-12-18T22:07:43.273843+00:00",
+  "summary": "FEAT-17 Skill 输出边界：stdout/stderr 超限准确诊断 SKILL_STDOUT_LIMIT（非泛化码），自然完成且完整产物登记/强制终止仅诊断；deliver_artifact 关联矩阵、Checkpoint/事件重放、无矛盾脚注；导出投影统一分类/汇总仅 RUN 且无密钥泄漏。",
+  "steps": [
+    {
+      "action": "run core/runtime/worker/console export skill-output boundary tests",
+      "observation": "124 tests PASS: sandboxed executor/disposition/failure state, runtime skill output boundary, worker artifact parity, execution export contract/render/run scope all PASS"
+    }
+  ],
+  "evidence": {
+    "modules": [
+      {
+        "module": "tests.agent_core.test_sandboxed_skill_executor",
+        "tests": 51,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      },
+      {
+        "module": "tests.agent_core.test_skill_output_disposition",
+        "tests": 20,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      },
+      {
+        "module": "tests.agent_runtime.test_skill_output_boundary",
+        "tests": 7,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      },
+      {
+        "module": "tests.agent_worker.test_agentic_artifact_parity",
+        "tests": 15,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      },
+      {
+        "module": "tests.console_platform.test_execution_export_run_scope",
+        "tests": 4,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      },
+      {
+        "module": "tests.console_platform.test_execution_export_render",
+        "tests": 14,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      },
+      {
+        "module": "tests.console_platform.test_execution_export_contract",
+        "tests": 3,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      },
+      {
+        "module": "tests.contracts.test_skill_sandbox_contracts",
+        "tests": 10,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "batches": [
+          "s12_e07"
+        ]
+      }
+    ],
+    "batches": [
+      {
+        "batch": "s12_e07",
+        "junit": ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s12_e07-junit.xml",
+        "tests": 124,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "job": "automated_integration"
+      }
+    ]
+  },
+  "artifacts": [
+    ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s12_e07-junit.xml"
+  ]
+}

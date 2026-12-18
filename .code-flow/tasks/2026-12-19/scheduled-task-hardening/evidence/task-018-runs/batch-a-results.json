@@ -1,0 +1,22 @@
+{
+  "s02_s06_s08": {
+    "exit": 0,
+    "seconds": 19.6,
+    "junit": "/Users/jahan/workspace/fluxion-harness/.code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s02_s06_s08-junit.xml"
+  },
+  "s03_s04_s09_s10": {
+    "exit": 0,
+    "seconds": 44.8,
+    "junit": "/Users/jahan/workspace/fluxion-harness/.code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s03_s04_s09_s10-junit.xml"
+  },
+  "e05": {
+    "exit": 0,
+    "seconds": 13.1,
+    "junit": "/Users/jahan/workspace/fluxion-harness/.code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e05-junit.xml"
+  },
+  "e02": {
+    "exit": 0,
+    "seconds": 13.1,
+    "junit": "/Users/jahan/workspace/fluxion-harness/.code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/e02-junit.xml"
+  }
+}
