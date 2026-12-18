@@ -483,19 +483,36 @@ async def test_missing_timezone_asks_for_one_instead_of_guessing(
     assert await count_rows(tenant, "task_schedule_draft") == 0
 
 
+@pytest.mark.parametrize(
+    "cron",
+    [
+        "not a cron",
+        "0 9 * *",
+        "0 9 * * * 2026",
+        "R * * * *",
+        "@hourly",
+        "0 9 * * MON",
+        "0 9 * * L",
+        "0 9 * * 5#2",
+        "0 9 31 2 *",
+        "60 9 * * *",
+        "0 9 * * ?",
+    ],
+)
 async def test_invalid_cron_is_an_explicit_draft_error(
-    client: AsyncClient, tenant: TenantContext, install: Any
+    client: AsyncClient, tenant: TenantContext, install: Any, cron: str
 ) -> None:
     install(FakeMaterials(reminder_materials()))
     response = await client.post(
         "/internal/schedule-drafts",
-        json=draft_body(recurrence={"kind": "CRON", "cron": "not a cron", "timezone": TZ}),
+        json=draft_body(recurrence={"kind": "CRON", "cron": cron, "timezone": TZ}),
         headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
     )
 
     assert response.status_code == 400
     assert response.json()["code"] == "SCHEDULE_DRAFT_INVALID"
     assert response.json()["data"]["reason"] == "RECURRENCE_INVALID"
+    assert response.json()["data"]["fields"] == ["recurrence"]
     assert await count_rows(tenant, "task_schedule_draft") == 0
 
 

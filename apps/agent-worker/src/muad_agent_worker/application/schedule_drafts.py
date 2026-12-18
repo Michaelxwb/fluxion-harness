@@ -192,7 +192,10 @@ def parse_draft_request(raw: Mapping[str, Any]) -> ScheduleDraftRequest:
             if missing
             else ErrorCode.SCHEDULE_DRAFT_INVALID
         )
-        raise AppError(code, data={"fields": fields}) from exc
+        data: dict[str, Any] = {"fields": fields}
+        if any(loc and loc[0] == "recurrence" for loc, _kind in locations):
+            data["reason"] = "RECURRENCE_INVALID"
+        raise AppError(code, data=data) from exc
 
 
 def _iter_text(value: Any) -> Iterator[str]:

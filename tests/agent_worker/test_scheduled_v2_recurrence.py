@@ -48,9 +48,30 @@ class TestRuleValidation:
         with pytest.raises(ValueError, match="unknown IANA timezone"):
             _cron("0 9 * * *", timezone="Not/AZone")
 
-    def test_invalid_cron_is_rejected(self) -> None:
+    @pytest.mark.parametrize(
+        "cron",
+        [
+            "not a cron",
+            "0 9 * *",
+            "0 9 * * * 2026",
+            "R * * * *",
+            "H 9 * * *",
+            "@hourly",
+            "0 9 * * MON",
+            "0 9 * * L",
+            "0 9 * * 5#2",
+            "0 9 31 2 *",
+            "60 9 * * *",
+            "0 9 * * ?",
+        ],
+    )
+    def test_invalid_cron_is_rejected(self, cron: str) -> None:
         with pytest.raises(ValueError, match="invalid cron"):
-            _cron("not a cron")
+            _cron(cron)
+
+    def test_valid_cron_is_normalized(self) -> None:
+        rule = _cron("  */15  9-17 * * 1-5  ")
+        assert rule.cron == "*/15 9-17 * * 1-5"
 
     def test_cron_and_once_are_mutually_exclusive(self) -> None:
         with pytest.raises(ValueError):

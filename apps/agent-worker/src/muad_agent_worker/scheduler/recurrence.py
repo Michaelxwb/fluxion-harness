@@ -26,6 +26,7 @@ from muad_contracts import (
     RecurrenceKind,
     ScheduleEndReason,
     SchedulePolicy,
+    validate_cron_expression,
 )
 
 #: 一次计划槽在 Python 里无法表达的极小偏移量，用于“严格在其之后”。
@@ -140,10 +141,10 @@ def build_rule(
         if not cron or run_at is not None:
             raise ValueError("CRON recurrence requires cron and forbids run_at")
         try:
-            croniter(cron)
-        except (CroniterBadCronError, ValueError) as exc:
+            normalized = validate_cron_expression(cron)
+        except ValueError as exc:
             raise ValueError(f"invalid cron expression: {cron}") from exc
-        return RecurrenceRule(kind=RecurrenceKind.CRON, timezone=zone, cron=cron)
+        return RecurrenceRule(kind=RecurrenceKind.CRON, timezone=zone, cron=normalized)
     if kind == RecurrenceKind.ONCE:
         if run_at is None or cron is not None:
             raise ValueError("ONCE recurrence requires run_at and forbids cron")

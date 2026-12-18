@@ -441,14 +441,41 @@ class TestScheduleShape:
         assert caught.value.code == "SCHEDULE_DRAFT_INVALID"
         assert _fields(caught.value)[0]["reason"] == "INVALID_TIMEZONE"
 
-    def test_cron_must_have_five_fields(self) -> None:
+    @pytest.mark.parametrize(
+        "cron",
+        [
+            "0 9 * *",
+            "0 9 * * * 2026",
+            "not a cron",
+            "R * * * *",
+            "@hourly",
+            "0 9 * * MON",
+            "0 9 * * L",
+            "0 9 * * 5#2",
+            "0 9 31 2 *",
+            "60 9 * * *",
+            "0 9 * * ?",
+        ],
+    )
+    def test_cron_must_pass_shared_strict_validation(self, cron: str) -> None:
         with pytest.raises(ScheduleAuthoringError) as caught:
             compile_schedule_plan(
-                _args({"text": "开会"}, recurrence={"kind": "CRON", "cron": "0 9 * *"}),
+                _args({"text": "开会"}, recurrence={"kind": "CRON", "cron": cron}),
                 context=_context(),
             )
         assert _fields(caught.value)[0]["field"] == "recurrence.cron"
         assert _fields(caught.value)[0]["reason"] == "INVALID_CRON"
+
+    def test_valid_cron_is_normalized(self) -> None:
+        result = compile_schedule_plan(
+            _args(
+                {"text": "开会"},
+                recurrence={"kind": "CRON", "cron": "  */15  9-17 * * 1-5  "},
+            ),
+            context=_context(),
+        )
+        assert result.recurrence is not None
+        assert result.recurrence["cron"] == "*/15 9-17 * * 1-5"
 
     def test_once_requires_an_iso_timestamp_with_offset(self) -> None:
         with pytest.raises(ScheduleAuthoringError) as caught:

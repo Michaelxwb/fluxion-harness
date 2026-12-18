@@ -415,7 +415,7 @@
   - contracts-foundation PASS exit=0
 ## TASK-006: CRON 严格五段校验在所有入口统一
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-005
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 形态 C（CRON）, #3.2 决策记录; PRD FEAT-05/RULE-05; RISK-07
 - **Scenarios**: S-04, E-03
@@ -473,10 +473,10 @@
 
 ### Checklist
 
-- [ ] 在 `schedule_authoring._recurrence` 使用共享 `validate_cron_expression` 替代仅段数判断，错误码/字段保持既有稳定契约。
-- [ ] 在 Worker `build_rule`（及 Draft 预检路径）调用共享校验；非法 cron 抛出统一 `ValueError`/映射为既有错误，不静默。
-- [ ] 补齐三层一致性与边界测试（含 croniter 无合法下一槽/随机扩展/别名/段数/范围），更新既有测试中依赖旧宽松行为的用例。
-- [ ] 确认合法表达式在时区/DST 场景的现有测试全部通过；记录测试输出。
+- [x] 在 `schedule_authoring._recurrence` 使用共享 `validate_cron_expression` 替代仅段数判断，错误码/字段保持既有稳定契约。
+- [x] 在 Worker `build_rule`（及 Draft 预检路径）调用共享校验；非法 cron 抛出统一 `ValueError`/映射为既有错误，不静默。
+- [x] 补齐三层一致性与边界测试（含 croniter 无合法下一槽/随机扩展/别名/段数/范围），更新既有测试中依赖旧宽松行为的用例。
+- [x] 确认合法表达式在时区/DST 场景的现有测试全部通过；记录测试输出。
 
 ### Spec Delta
 
@@ -487,13 +487,16 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:21:31.965Z] started tests=79f260be744f
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:23:26.548Z PASS commands=2/2 executed=2 deduped=0 elapsed=28557ms tests=79f260be744f head=480de9937bd0 dirty=1
+  - cron-authoring PASS exit=0
+  - cron-worker PASS exit=0
 ## TASK-007: 可观测性基础（延迟桶族、指标目录与诊断字段约定）
 
 - **Status**: draft

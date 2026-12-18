@@ -42,6 +42,7 @@ from muad_contracts import (
     SessionTarget,
     SkillInvocationContract,
     SkillPlanPayload,
+    validate_cron_expression,
 )
 from muad_contracts.enums import (
     OUTBOUND_CHANNELS,
@@ -346,10 +347,12 @@ def _recurrence(
         if not isinstance(cron, str) or not cron.strip():
             errors.append(_field("recurrence.cron", "MISSING", "PROVIDE_FIVE_FIELD_CRON"))
             return None
-        if len(cron.split()) != 5:
+        try:
+            normalized = validate_cron_expression(cron)
+        except ValueError:
             errors.append(_field("recurrence.cron", "INVALID_CRON", "PROVIDE_FIVE_FIELD_CRON"))
             return None
-        result: dict[str, Any] = {"kind": "CRON", "cron": cron.strip()}
+        result: dict[str, Any] = {"kind": "CRON", "cron": normalized}
     else:
         run_at = raw.get("run_at")
         if not isinstance(run_at, str) or not run_at.strip():
