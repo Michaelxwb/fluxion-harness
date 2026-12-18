@@ -75,6 +75,8 @@ class ToolCompleted:
     handler_entered: bool = False
     attempt: str | None = None
     read_scope: str | None = None
+    # 仅供运行时诊断，不进入线上事件协议。
+    nul_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

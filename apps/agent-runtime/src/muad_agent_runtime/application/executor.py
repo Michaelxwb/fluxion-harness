@@ -134,6 +134,7 @@ from ..metrics import (
     CONTEXT_SUMMARY_METRIC,
     MODEL_CALL_SECONDS,
     MODEL_INVOCATIONS_METRIC,
+    NUL_REPLACEMENTS_TOTAL,
     REPLY_DELTA_METRIC,
     RUN_STAGE_PROJECTION_METRIC,
     SKILL_CATALOG_TRUNCATED_METRIC,
@@ -581,37 +582,18 @@ class _ExecutorEventEmitter:
         )
 
     async def on_tool_completed(self, completed: ToolCompleted) -> None:
-        event = ToolCompletedEvent(
-            tool_call_id=completed.tool_call_id,
-            tool_name=completed.tool_name,
-            status=completed.status,
-            handler_entered=completed.handler_entered,
-            attempt=completed.attempt,
-            read_scope=completed.read_scope,
-            outcome=tool_event_outcome(completed.outcome),
-            content=completed.content,
-            artifacts=[
-                ToolEventArtifact(
-                    artifact_id=item.artifact_id,
-                    role=str(item.role),
-                    media_type=item.media_type,
-                    filename=item.filename,
-                    checksum=item.checksum,
-                    size=item.size,
-                )
-                for item in completed.artifacts
-            ],
-            follow_ups=[
-                ToolEventFollowUp(
-                    kind=item.kind,
-                    artifact_id=item.artifact_id,
-                    media_type=item.media_type,
-                    text=item.text,
-                )
-                for item in completed.follow_ups
-            ],
-        )
-        data = event.model_dump(mode="json")
+        if completed.nul_count:
+            context = self._request.run_context
+            record_counter(NUL_REPLACEMENTS_TOTAL, completed.nul_count, {"layer": "tool"})
+            logger.warning(
+                "tool_result_nul_sanitized",
+                extra={
+                    "run_id": str(context.run_id) if context else None,
+                    "tool_name": completed.tool_name,
+                    "nul_count": completed.nul_count,
+                },
+            )
+        data = _completed_event(completed).model_dump(mode="json")
         first_artifact = next(
             (item for item in completed.artifacts if item.role == ArtifactRole.RESULT),
             None,
@@ -647,6 +629,39 @@ class _ExecutorEventEmitter:
         ):
             self.receipt_text = _receipt_message(completed.content)
         await self.emit(ExecutorEvent(type=TOOL_COMPLETED_EVENT, data=data))
+
+
+def _completed_event(completed: ToolCompleted) -> ToolCompletedEvent:
+    return ToolCompletedEvent(
+        tool_call_id=completed.tool_call_id,
+        tool_name=completed.tool_name,
+        status=completed.status,
+        handler_entered=completed.handler_entered,
+        attempt=completed.attempt,
+        read_scope=completed.read_scope,
+        outcome=tool_event_outcome(completed.outcome),
+        content=completed.content,
+        artifacts=[
+            ToolEventArtifact(
+                artifact_id=item.artifact_id,
+                role=str(item.role),
+                media_type=item.media_type,
+                filename=item.filename,
+                checksum=item.checksum,
+                size=item.size,
+            )
+            for item in completed.artifacts
+        ],
+        follow_ups=[
+            ToolEventFollowUp(
+                kind=item.kind,
+                artifact_id=item.artifact_id,
+                media_type=item.media_type,
+                text=item.text,
+            )
+            for item in completed.follow_ups
+        ],
+    )
 
 
 def _receipt_message(content: str) -> str:
