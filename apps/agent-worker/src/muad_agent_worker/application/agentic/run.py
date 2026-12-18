@@ -55,6 +55,7 @@ from ...infrastructure.console_credentials import ConsoleCredentialClient
 from ...infrastructure.mcp_artifact_writer import TaskMcpArtifactWriter
 from ...infrastructure.mcp_audit import DatabaseMcpAudit
 from ...infrastructure.models.task import TaskEvent, TaskExecution, TaskExecutionCheckpoint
+from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
 from ...infrastructure.task_artifact_client import TaskArtifactClient
 from ...infrastructure.task_capacity_client import TaskCapacityClient
 from ...infrastructure.task_operation_client import (
@@ -634,6 +635,12 @@ def _compactor(
                 model_name=summary_target.model_name,
                 max_tokens=_int_param(summary_target.params, "max_tokens"),
             )
+        elif frozen.snapshot.model.summary_model is not None:
+            logger.warning(
+                "agentic_summary_target_unavailable",
+                extra={"execution_id": str(frozen.execution_id)},
+            )
+            record_outcome(CONTEXT_COMPACTION_METRIC, "SKIPPED", {"layer": "summary"})
     return TaskContextCompactor(
         settings,
         tenant_id=frozen.tenant_id,

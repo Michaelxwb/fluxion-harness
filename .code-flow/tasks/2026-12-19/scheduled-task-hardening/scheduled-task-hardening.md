@@ -192,7 +192,7 @@
   - credential-revision-worker PASS exit=0
 ## TASK-003: FEAT-02 摘要模型完整快照与 Worker 降级
 
-- **Status**: in-progress
+- **Status**: done
 - **Depends**: TASK-002
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-01/02/03, #3.4 INV-02, #3.7.1, #3.7.4; PRD FEAT-02/RULE-02; RISK-06/R-01
 - **Scenarios**: S-01, E-02
@@ -249,11 +249,11 @@
 
 ### Checklist
 
-- [ ] Console `_summary_model` 返回完整 SnapshotModel 形状并校验 enabled/可执行成员/引用合法性；失败走永久准入错误与既有修复动作映射；非 AGENTIC 不解析摘要。
-- [ ] 保证摘要模型池成员版本同样取凭据版本（复用 TASK-002 的 JOIN 查询，无额外往返）。
-- [ ] Worker `_compactor` 正常路径构造摘要目标；不可解析时记录 warning + 指标并降级为不摘要（不回退主模型、不抛错终止）。
-- [ ] 测试覆盖 S-01 摘要实际生效、E-02 准入拒绝/恢复、旧快照降级与运行期摘要失败降级；验证无密钥输出与快照 hash/大小校验。
-- [ ] 更新相关既有测试/fixtures 的快照摘要模型形状（如有），确保全量相关套件通过。
+- [x] Console `_summary_model` 返回完整 SnapshotModel 形状并校验 enabled/可执行成员/引用合法性；失败走永久准入错误与既有修复动作映射；非 AGENTIC 不解析摘要。
+- [x] 保证摘要模型池成员版本同样取凭据版本（复用 TASK-002 的 JOIN 查询，无额外往返）。
+- [x] Worker `_compactor` 正常路径构造摘要目标；不可解析时记录 warning + 指标并降级为不摘要（不回退主模型、不抛错终止）。
+- [x] 测试覆盖 S-01 摘要实际生效、E-02 准入拒绝/恢复、旧快照降级与运行期摘要失败降级；验证无密钥输出与快照 hash/大小校验。
+- [x] 更新相关既有测试/fixtures 的快照摘要模型形状（如有），确保全量相关套件通过。
 
 ### Spec Delta
 
@@ -271,7 +271,9 @@
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:12:15.201Z PASS commands=2/2 executed=2 deduped=0 elapsed=7228ms tests=1e1b7045e683 head=f41c77ae0a36 dirty=1
+  - summary-snapshot-console PASS exit=0
+  - summary-worker PASS exit=0
 ## TASK-004: FEAT-03 SKILL/REMINDER 模型依赖裁剪与最小身份快照
 
 - **Status**: draft

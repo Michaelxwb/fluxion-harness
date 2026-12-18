@@ -363,19 +363,7 @@ class ScheduleResolveService:
             raise _admission_error(
                 ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
             )
-        members = await self._deployments.list_members_with_credential_revision(
-            tenant_id, model.id
-        )
-        pool = [
-            {
-                "deployment_id": str(member.id),
-                "credential_id": str(member.credential_id),
-                "key": member.key,
-                "weight": member.weight,
-                "revision": credential_revision,
-            }
-            for member, credential_revision in members
-        ]
+        pool = await self._pool_members(tenant_id, model.id)
         summary_model = await self._summary_model(tenant_id, summary_ref)
         if mode is ScheduleMode.REMINDER:
             return ScheduleModelMaterials(
@@ -407,23 +395,69 @@ class ScheduleResolveService:
             summary_model=summary_model,
         )
 
+    async def _pool_members(self, tenant_id: str, model_id: UUID) -> list[dict[str, Any]]:
+        members = await self._deployments.list_members_with_credential_revision(
+            tenant_id, model_id
+        )
+        return [
+            {
+                "deployment_id": str(member.id),
+                "credential_id": str(member.credential_id),
+                "key": member.key,
+                "weight": member.weight,
+                "revision": credential_revision,
+            }
+            for member, credential_revision in members
+        ]
+
     async def _summary_model(self, tenant_id: str, model_ref: Any) -> dict[str, Any] | None:
-        """摘要模型只冻结引用身份（ADR-06）；解析不到就如实留空，不阻塞受理。"""
-        if not isinstance(model_ref, str) or not model_ref:
+        """摘要模型冻结完整 SnapshotModel 形状；配置了引用就必须可解析。"""
+        if model_ref is None or (isinstance(model_ref, str) and not model_ref.strip()):
             return None
+        if not isinstance(model_ref, str):
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
+            )
         try:
-            summary_id = UUID(model_ref)
+            summary_id = UUID(model_ref.strip())
         except ValueError:
-            return None
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
+            ) from None
         model = await self._session.scalar(
             sa.select(ModelDefinition).where(
                 ModelDefinition.id == summary_id,
                 ModelDefinition.tenant_id == tenant_id,
             )
         )
-        if model is None:
-            return None
-        return {"id": str(model.id), "revision": model.revision, "model_id": model.model_id}
+        if model is None or model.is_deleted:
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
+            )
+        if not model.enabled:
+            raise _admission_error(
+                ErrorCode.MODEL_DISABLED, "MODEL_DISABLED", REPAIR_CONFIGURE_MODEL
+            )
+        selection = await self._deployments.find_execution_selection(tenant_id, model.id)
+        if selection is None:
+            raise _admission_error(
+                ErrorCode.CREDENTIAL_MISSING, "CREDENTIAL_MISSING", REPAIR_RESTORE_MODEL
+            )
+        deployment, credential = selection
+        pool = await self._pool_members(tenant_id, model.id)
+        return {
+            "id": str(model.id),
+            "revision": model.revision,
+            "deployment_id": str(deployment.id),
+            "model_json": {
+                "model_id": model.model_id,
+                "protocol": model.protocol,
+                "params": dict(model.params_json or {}),
+                "base_url": credential.base_url,
+            },
+            "pool_members": pool,
+            "summary_model": None,
+        }
 
     async def _mode_skills(
         self, tenant_id: str, payload: ScheduleAdmissionRequest
