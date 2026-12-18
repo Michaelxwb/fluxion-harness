@@ -29,6 +29,7 @@ from muad_contracts import (
     FireStatus,
     SchedulePolicy,
     ScheduleStatus,
+    SkipReason,
     TerminalStatus,
 )
 from muad_contracts.platform_settings import PlatformSettings
@@ -66,8 +67,15 @@ from ..metrics import (
     record_outcome,
 )
 from .client import ScheduleMaterialsProtocol
-from .fire import FireOutcome, occurrence_workday, write_fire
-from .recurrence import OccurrencePlan, PlanAction, build_rule, plan_occurrence
+from .fire import (
+    PRECHECK_RACED_ALLOW,
+    WRITE_FIRE_SUPERSEDED,
+    FireConflict,
+    FireOutcome,
+    resolve_fire_conflict,
+    write_fire,
+)
+from .recurrence import OccurrencePlan, build_rule, plan_occurrence
 
 logger = get_logger(__name__)
 
@@ -382,6 +390,7 @@ class SchedulerLoop:
         moment: datetime,
         grace_sec: int,
         policy: SchedulePolicy,
+        workday_calendar: str,
     ) -> OccurrencePlan | None:
         """纯计算本次 occurrence（触发/错过/终态）；DST gap 以计划内的 `dst_events` 一起给出。"""
         try:
@@ -405,8 +414,9 @@ class SchedulerLoop:
             now=moment,
             grace_sec=grace_sec,
             occurrence_count=due.occurrence_count,
+            workday_calendar=workday_calendar,
         )
-        return None if plan.action is PlanAction.IDLE else plan
+        return None if plan.is_idle else plan
 
     @staticmethod
     def _policy(revision: TaskScheduleRevision) -> SchedulePolicy:
@@ -434,86 +444,84 @@ class SchedulerLoop:
             if settings_cache is not None:
                 settings_cache[due.tenant_id] = settings
         policy = self._policy(revision)
-        plan = self._plan(due, revision, moment, settings.task.misfire_grace_sec, policy)
+        plan = self._plan(
+            due,
+            revision,
+            moment,
+            settings.task.misfire_grace_sec,
+            policy,
+            settings.locale.workday_calendar,
+        )
         if plan is None:
             return None
         admission: AdmissionOutcome | None = None
         deadline_at: datetime | None = None
-        if plan.action is PlanAction.FIRE:
+        fire_entry = plan.fire_entry
+        if fire_entry is not None:
             deadline_at = moment + timedelta(hours=settings.task.default_deadline_hours)
-            # 非工作日一定跳过：先判日历，省掉无用的材料准入网络调用。
-            if not policy.workday_only or occurrence_workday(
-                plan, revision, settings.locale.workday_calendar
-            ):
-                admission = await self._admit(
-                    due,
-                    revision,
-                    deadline_at=deadline_at,
-                    scheduled_at=plan.scheduled_at,
-                    settings=settings,
-                )
-        async with self._session_factory() as session, session.begin():
-            schedule = await self._lock_schedule(session, due, revision)
-            if schedule is None:
-                logger.info(
-                    "schedule_fire_superseded",
-                    extra={"schedule_id": str(due.id), "tenant_id": due.tenant_id},
-                )
-                return None
-            outcome = await write_fire(
-                session,
-                schedule=schedule,
-                revision=revision,
-                policy=policy,
-                plan=plan,
-                now=moment,
-                admission=admission,
-                quota=ScheduleQuota.from_settings(settings),
-                task_defaults=settings.task,
-                workday_calendar=settings.locale.workday_calendar,
+            admission = await self._admit(
+                due,
+                revision,
                 deadline_at=deadline_at,
+                scheduled_at=fire_entry.scheduled_at,
+                settings=settings,
             )
-        if plan.scheduled_at is not None:
+        try:
+            async with self._session_factory() as session, session.begin():
+                outcome = await write_fire(
+                    session,
+                    schedule_id=due.id,
+                    tenant_id=due.tenant_id,
+                    revision=revision,
+                    expected_next_fire_at=due.next_fire_at,
+                    policy=policy,
+                    plan=plan,
+                    now=moment,
+                    admission=admission,
+                    quota=ScheduleQuota.from_settings(settings),
+                    task_defaults=settings.task,
+                    workday_calendar=settings.locale.workday_calendar,
+                    deadline_at=deadline_at,
+                )
+        except FireConflict:
+            await resolve_fire_conflict(
+                self._session_factory,
+                tenant_id=due.tenant_id,
+                schedule_id=due.id,
+                revision_id=revision.id,
+                expected_next_fire_at=due.next_fire_at,
+                now=moment,
+            )
+            return None
+        if outcome.result in (WRITE_FIRE_SUPERSEDED, PRECHECK_RACED_ALLOW):
+            return None
+        if plan.entries:
+            latest = max(entry.scheduled_at for entry in plan.entries)
             record_gauge(
                 SCHEDULE_DUE_LAG_SECONDS_METRIC,
-                max(0.0, (moment - plan.scheduled_at).total_seconds()),
+                max(0.0, (moment - latest).total_seconds()),
             )
         self._record(outcome)
         return outcome.execution_id
 
-    async def _lock_schedule(
-        self, session: AsyncSession, due: DueSchedule, revision: TaskScheduleRevision
-    ) -> TaskSchedule | None:
-        """锁内复核本轮读到的三个事实：`status / current_revision_id / next_fire_at`。
-
-        竞态里暂停、更新或取消赢了，这里就取不到行，本轮准入结果整份作废。
-        """
-        return cast(
-            TaskSchedule | None,
-            await session.scalar(
-                select(TaskSchedule)
-                .where(
-                    TaskSchedule.id == due.id,
-                    TaskSchedule.tenant_id == due.tenant_id,
-                    TaskSchedule.status == ScheduleStatus.ACTIVE.value,
-                    TaskSchedule.is_deleted.is_(False),
-                    TaskSchedule.current_revision_id == revision.id,
-                    TaskSchedule.next_fire_at == due.next_fire_at,
-                )
-                .with_for_update()
-            ),
-        )
-
     @staticmethod
     def _record(outcome: FireOutcome) -> None:
-        if outcome.status is None:
-            return
-        record_outcome(SCHEDULED_FIRE_METRIC, str(outcome.status))
-        if outcome.misfire:
-            increment(SCHEDULED_MISFIRE_METRIC)
-        if outcome.skip_reason is not None:
-            record_label(SCHEDULE_FIRE_SKIPPED_METRIC, "reason", str(outcome.skip_reason))
-        if outcome.status is FireStatus.EXECUTION_CREATED:
-            increment(SCHEDULE_FIRE_CREATED_METRIC)
-        if outcome.admission_error_code is not None:
-            record_label(SCHEDULE_ADMISSION_FAILED_METRIC, "reason", outcome.admission_error_code)
+        for written in outcome.fires:
+            record_outcome(SCHEDULED_FIRE_METRIC, str(written.status))
+            if (
+                written.status is FireStatus.SKIPPED
+                and written.skip_reason is SkipReason.MISFIRE
+            ):
+                increment(SCHEDULED_MISFIRE_METRIC)
+            if written.skip_reason is not None:
+                record_label(
+                    SCHEDULE_FIRE_SKIPPED_METRIC, "reason", str(written.skip_reason)
+                )
+            if written.status is FireStatus.EXECUTION_CREATED:
+                increment(SCHEDULE_FIRE_CREATED_METRIC)
+            if written.admission_error_code is not None:
+                record_label(
+                    SCHEDULE_ADMISSION_FAILED_METRIC,
+                    "reason",
+                    written.admission_error_code,
+                )

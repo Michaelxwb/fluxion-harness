@@ -635,7 +635,7 @@
   - confirm-quota PASS exit=0
 ## TASK-009: FEAT-06/07 统一 OccurrencePlan、枚举截断与原子 write_fire
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-006
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-06/07（统一计划模型与固定事务顺序）, #3.4 INV-06~09, #3.7.1, #3.7.2; PRD FEAT-06/07/RULE-06/07; OQ-01; RISK-04/R-02
 - **Scenarios**: S-05, B-01, E-06
@@ -681,11 +681,11 @@
 
 ### Checklist
 
-- [ ] 重构 `recurrence.py` 为统一 `entries` 模型与枚举器，实现 `until`/`max_occurrences` 枚举截断、到期槽 workday、DST gap 独立计数，删除旧重复状态字段。
-- [ ] 重写 `fire.py` 固定判定顺序与整计划原子写入；Fire/Execution 任一非预期唯一键冲突整体回滚并重读权威状态；移除旧 `_advance_conflict` 与 Execution 冲突返回已有 ID 分支。
-- [ ] 迁移 `scheduler/service.py`/fixtures 直接调用方到新 plan/API；确保 workday/渠道/重准入零写入阶段的接口可供后续任务使用。
-- [ ] 更新/新增测试覆盖全部边界、恒等式、Fire/Execution 冲突回滚、FIRE_CONFLICT/superseded 语义；更新旧的 DST gap missed_count 口径测试。
-- [ ] 运行相关套件并记录输出，确保既有调度/重试/准入行为回归通过。
+- [x] 重构 `recurrence.py` 为统一 `entries` 模型与枚举器，实现 `until`/`max_occurrences` 枚举截断、到期槽 workday、DST gap 独立计数，删除旧重复状态字段。
+- [x] 重写 `fire.py` 固定判定顺序与整计划原子写入；Fire/Execution 任一非预期唯一键冲突整体回滚并重读权威状态；移除旧 `_advance_conflict` 与 Execution 冲突返回已有 ID 分支。
+- [x] 迁移 `scheduler/service.py`/fixtures 直接调用方到新 plan/API；确保 workday/渠道/重准入零写入阶段的接口可供后续任务使用。
+- [x] 更新/新增测试覆盖全部边界、恒等式、Fire/Execution 冲突回滚、FIRE_CONFLICT/superseded 语义；更新旧的 DST gap missed_count 口径测试。
+- [x] 运行相关套件并记录输出，确保既有调度/重试/准入行为回归通过。
 
 ### Spec Delta
 
@@ -696,13 +696,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:28:12.054Z] started tests=3d4fc6047f8c
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:40:55.234Z PASS commands=1/1 executed=1 deduped=0 elapsed=45892ms tests=3d4fc6047f8c head=dfbc9e6d16f9 dirty=1
+  - plan-entries PASS exit=0
 ## TASK-010: FEAT-10 调度租约领取、领取量、锁后/配额锁后最终复核与坏行隔离
 
 - **Status**: draft

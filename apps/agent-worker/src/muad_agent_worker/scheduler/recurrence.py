@@ -14,12 +14,14 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from croniter import CroniterBadCronError, croniter
+from muad_agent_core.calendar import CalendarUnavailable, WorkdayCalendar
 from muad_contracts import (
     DstEventType,
     DstResolution,
@@ -43,19 +45,13 @@ class SlotKind(StrEnum):
     FOLD = "FOLD"
 
 
-class PlanAction(StrEnum):
-    """这一次 tick 的处理动作。"""
+class PlanOutcome(StrEnum):
+    """一个计划条目的处理结局（至多一个 FIRE）。"""
 
-    #: 没有下一次计划（ENDED/CANCELLED/未配置）。
-    IDLE = "IDLE"
-    #: 触发一次真实 Fire。
     FIRE = "FIRE"
-    #: 本地不存在的时刻：写事件、计一个槽、不建 Fire。
-    DST_GAP = "DST_GAP"
-    #: 错过区间：写一条 SKIPPED(MISFIRE) Fire 并聚合额外错过数。
     MISFIRE = "MISFIRE"
-    #: 计划已到终点（until / max_occurrences / ONCE 已完成）。
-    ENDED = "ENDED"
+    NON_WORKDAY = "NON_WORKDAY"
+    CALENDAR_UNAVAILABLE = "CALENDAR_UNAVAILABLE"
 
 
 @dataclass(frozen=True)
@@ -107,22 +103,52 @@ class Advance:
 
 
 @dataclass(frozen=True)
-class OccurrencePlan:
-    action: PlanAction
-    scheduled_at: datetime | None = None
-    #: 只在 action=FIRE 且该槽是 fold 的第一次时给出。
-    dst_resolution: DstResolution | None = None
-    #: 额外错过的 occurrence 数（MISFIRE 用）。
+class PlanEntry:
+    """一次计划中的一类结局；同组到期槽以首槽 `scheduled_at` + `missed_count` 聚合。"""
+
+    outcome: PlanOutcome
+    scheduled_at: datetime
     missed_count: int = 0
-    #: 本次消耗的本地计划槽数量。
-    slots_consumed: int = 0
+    #: 仅 FIRE 且该槽是 fold 的第一次时给出。
+    dst_resolution: DstResolution | None = None
+
+    @property
+    def slots_count(self) -> int:
+        return 1 + self.missed_count
+
+
+@dataclass(frozen=True)
+class OccurrencePlan:
+    """本次发生的完整计划事实：entries + DST gap + 下一指针/终点。"""
+
+    entries: tuple[PlanEntry, ...] = ()
+    #: 本次消费的 DST 事件（due gap / fold-second 与推进下一指针时跳过的未来 gap）。
+    dst_events: tuple[DstEventRecord, ...] = ()
+    #: 本次消费的 DST gap 计划槽数量（不计入任何 Fire 的 missed_count）。
+    dst_gap_slots: int = 0
     next_fire_at: datetime | None = None
     end_reason: ScheduleEndReason | None = None
-    #: DST 事件审计所需的本地日期/时刻（gap 与 second-fold）。
-    local_date: str | None = None
-    local_time: str | None = None
-    #: 本次 tick 需要一并落库的 DST 事件（gap 跳过 / fold 第二次）。
-    dst_events: tuple[DstEventRecord, ...] = ()
+
+    @property
+    def slots_consumed(self) -> int:
+        """恒等式：entries 覆盖槽数 + missed_count 总和 + DST gap 槽数。"""
+        return sum(entry.slots_count for entry in self.entries) + self.dst_gap_slots
+
+    @property
+    def is_idle(self) -> bool:
+        return (
+            not self.entries
+            and not self.dst_events
+            and self.dst_gap_slots == 0
+            and self.next_fire_at is None
+            and self.end_reason is None
+        )
+
+    @property
+    def fire_entry(self) -> PlanEntry | None:
+        return next(
+            (entry for entry in self.entries if entry.outcome is PlanOutcome.FIRE), None
+        )
 
 
 def build_rule(
@@ -229,16 +255,62 @@ def _next_fireable(rule: RecurrenceRule, after: datetime) -> Advance:
         return Advance(slot.utc, tuple(_gap_event(item) for item in gaps), len(gaps))
 
 
-def _walk(rule: RecurrenceRule, first: LocalSlot, stop_before: datetime) -> list[LocalSlot]:
-    """`first` 起、UTC 早于 `stop_before` 的计划槽（含 gap），按时间顺序。"""
-    slots: list[LocalSlot] = [first]
-    cursor_local = first.local
-    while True:
-        following = _next_local_slot(rule, cursor_local)
-        if following is None or following.utc >= stop_before:
-            return slots
-        slots.append(following)
-        cursor_local = following.local
+def _is_due(slot: LocalSlot, now: datetime, now_local: datetime) -> bool:
+    # gap 没有真实 UTC，按本地计划壁钟判定是否已到期；真实槽严格按 UTC 到期。
+    if slot.kind is SlotKind.GAP:
+        return slot.local <= now_local
+    return slot.utc <= now
+
+
+def _enumerate_due_slots(
+    rule: RecurrenceRule,
+    policy: SchedulePolicy,
+    start_pointer: datetime,
+    now: datetime,
+    *,
+    occurrence_count: int = 0,
+) -> tuple[list[LocalSlot], ScheduleEndReason | None]:
+    """枚举到期本地计划槽（含 gap）；在 until/max_occurrences 边界截断。"""
+    remaining: int | None = None
+    if policy.max_occurrences is not None:
+        remaining = policy.max_occurrences - occurrence_count
+        if remaining <= 0:
+            return [], ScheduleEndReason.EXHAUSTED
+    first = slot_for_pointer(rule, start_pointer)
+    if first.kind is SlotKind.GAP:  # pragma: no cover - 指针由 _next_fireable 保证
+        raise ValueError("gap slots are never trigger pointers")
+    now_local = now.astimezone(rule.timezone).replace(tzinfo=None)
+    slots: list[LocalSlot] = []
+    used = 0
+    cursor: LocalSlot | None = first
+    while cursor is not None:
+        if not _is_due(cursor, now, now_local):
+            return slots, None
+        if policy.until is not None and cursor.utc > policy.until:
+            return slots, ScheduleEndReason.COMPLETED
+        if remaining is not None and used >= remaining:
+            return slots, ScheduleEndReason.EXHAUSTED
+        slots.append(cursor)
+        used += 1
+        if remaining is not None and used >= remaining:
+            return slots, ScheduleEndReason.EXHAUSTED
+        cursor = _next_local_slot(rule, cursor.local)
+    return slots, None
+
+
+def iter_plan_slots(
+    rule: RecurrenceRule,
+    policy: SchedulePolicy,
+    start_pointer: datetime,
+    now: datetime,
+    *,
+    occurrence_count: int = 0,
+) -> Iterator[LocalSlot]:
+    """本次应消费的到期本地计划槽（含 gap）；未来槽只用于推进 next_fire_at。"""
+    slots, _cutoff = _enumerate_due_slots(
+        rule, policy, start_pointer, now, occurrence_count=occurrence_count
+    )
+    yield from slots
 
 
 def plan_occurrence(
@@ -249,73 +321,151 @@ def plan_occurrence(
     now: datetime,
     grace_sec: int,
     occurrence_count: int,
+    workday_calendar: str = "CN",
 ) -> OccurrencePlan:
-    """给定当前指针与时钟，算出这一次该做什么。
-
-    `next_fire_at` 一定是 `_next_fireable` 产出的可触发指针；指针就是本地槽的 UTC 解析，
-    因此 fold 的第一次会在这里被判成 FOLD 并带上 `dst_resolution`。
-    """
+    """统一 OccurrencePlan：到期槽按 Fire/MISFIRE/工作日/DST gap 分组并计槽。"""
     if next_fire_at is None:
-        return OccurrencePlan(action=PlanAction.IDLE)
+        return OccurrencePlan()
     if next_fire_at.tzinfo is None or now.tzinfo is None:
         raise ValueError("next_fire_at and now must be timezone-aware")
     policy = policy or SchedulePolicy()
-    slot = slot_for_pointer(rule, next_fire_at)
-    if slot.kind is SlotKind.GAP:  # pragma: no cover - 指针由 _next_fireable 保证
+    first = slot_for_pointer(rule, next_fire_at)
+    if first.kind is SlotKind.GAP:  # pragma: no cover - 指针由 _next_fireable 保证
         raise ValueError("gap slots are never trigger pointers")
+    if first.utc > now:
+        if policy.max_occurrences is not None and occurrence_count >= policy.max_occurrences:
+            return OccurrencePlan(end_reason=ScheduleEndReason.EXHAUSTED)
+        if policy.until is not None and first.utc > policy.until:
+            return OccurrencePlan(end_reason=ScheduleEndReason.COMPLETED)
+        return OccurrencePlan(next_fire_at=first.utc)
 
-    stale_before = now - timedelta(seconds=grace_sec)
-    if slot.utc < stale_before:
-        skipped = _walk(rule, slot, stale_before)
-        skipped_gaps = [item for item in skipped if item.kind is SlotKind.GAP]
-        missed = len(skipped) - 1
-        advance = _next_fireable(rule, now)
-        return _consumed(
-            rule,
-            policy,
-            plan=OccurrencePlan(
-                action=PlanAction.MISFIRE,
-                scheduled_at=slot.utc,
-                missed_count=missed,
-                next_fire_at=advance.next_fire_at,
-                local_date=slot.local_date,
-                local_time=slot.local_time,
-                dst_events=(*_gap_events(skipped_gaps), *advance.gap_events),
-            ),
-            slots=len(skipped) + advance.slots_consumed,
-            occurrence_count=occurrence_count,
-            now=now,
-        )
-
-    following = _next_local_slot(rule, slot.local)
-    gaps: list[LocalSlot] = []
-    while following is not None and following.kind is SlotKind.GAP:
-        gaps.append(following)
-        following = _next_local_slot(rule, following.local)
-    events = tuple(_gap_event(item) for item in gaps)
-    if slot.kind is SlotKind.FOLD:
-        events = (*events, _fold_event(slot))
-
-    return _consumed(
+    due_slots, cutoff = _enumerate_due_slots(
         rule,
         policy,
-        plan=OccurrencePlan(
-            action=PlanAction.FIRE,
-            scheduled_at=slot.utc,
-            dst_resolution=DstResolution.FOLD_FIRST if slot.kind is SlotKind.FOLD else None,
-            next_fire_at=following.utc if following is not None else None,
-            local_date=slot.local_date,
-            local_time=slot.local_time,
-            dst_events=events,
-        ),
-        slots=1 + len(gaps),
+        next_fire_at,
+        now,
         occurrence_count=occurrence_count,
-        now=now,
     )
 
+    gap_events: list[DstEventRecord] = []
+    fold_events: list[DstEventRecord] = []
+    gap_slots = 0
+    for slot in due_slots:
+        if slot.kind is SlotKind.GAP:
+            gap_slots += 1
+            gap_events.append(_gap_event(slot))
+        elif slot.kind is SlotKind.FOLD:
+            fold_events.append(_fold_event(slot))
 
-def _gap_events(slots: list[LocalSlot]) -> tuple[DstEventRecord, ...]:
-    return tuple(_gap_event(item) for item in slots)
+    next_pointer: datetime | None = None
+    if cutoff is None:
+        advance = _next_fireable(rule, now)
+        if advance.next_fire_at is None:
+            if rule.kind is not RecurrenceKind.ONCE:
+                cutoff = ScheduleEndReason.COMPLETED
+        elif policy.until is not None and advance.next_fire_at > policy.until:
+            cutoff = ScheduleEndReason.COMPLETED
+        else:
+            remaining_after = (
+                None
+                if policy.max_occurrences is None
+                else policy.max_occurrences - occurrence_count - len(due_slots)
+            )
+            if remaining_after is not None and advance.slots_consumed >= remaining_after:
+                if remaining_after > 0:
+                    gap_events.extend(advance.gap_events[:remaining_after])
+                    gap_slots += min(remaining_after, len(advance.gap_events))
+                cutoff = ScheduleEndReason.EXHAUSTED
+            else:
+                next_pointer = advance.next_fire_at
+                gap_events.extend(advance.gap_events)
+                gap_slots += advance.slots_consumed
+
+    raw_entries: list[PlanEntry] = []
+
+    def aggregate(outcome: PlanOutcome, slots: list[LocalSlot]) -> None:
+        if slots:
+            raw_entries.append(
+                PlanEntry(
+                    outcome=outcome,
+                    scheduled_at=to_utc(slots[0].utc),
+                    missed_count=len(slots) - 1,
+                )
+            )
+
+    executable: list[LocalSlot] = []
+    non_workday: list[LocalSlot] = []
+    unavailable: list[LocalSlot] = []
+    calendar: WorkdayCalendar | None = None
+    if policy.workday_only:
+        try:
+            calendar = WorkdayCalendar(workday_calendar)
+        except CalendarUnavailable:
+            calendar = None
+
+    for slot in due_slots:
+        if slot.kind is SlotKind.GAP:
+            continue
+        if not policy.workday_only:
+            executable.append(slot)
+            continue
+        if calendar is None:
+            unavailable.append(slot)
+            continue
+        try:
+            workday = calendar.is_workday(slot.local.date())
+        except CalendarUnavailable:
+            workday = None
+        if workday is True:
+            executable.append(slot)
+        elif workday is False:
+            non_workday.append(slot)
+        else:
+            unavailable.append(slot)
+
+    aggregate(PlanOutcome.NON_WORKDAY, non_workday)
+    aggregate(PlanOutcome.CALENDAR_UNAVAILABLE, unavailable)
+
+    if executable:
+        stale_before = now - timedelta(seconds=grace_sec)
+        recent = [slot for slot in executable if slot.utc >= stale_before]
+        if recent:
+            fire_slot = recent[-1]
+            prior = [slot for slot in executable if slot is not fire_slot]
+            aggregate(PlanOutcome.MISFIRE, prior)
+            raw_entries.append(
+                PlanEntry(
+                    outcome=PlanOutcome.FIRE,
+                    scheduled_at=to_utc(fire_slot.utc),
+                    dst_resolution=(
+                        DstResolution.FOLD_FIRST
+                        if fire_slot.kind is SlotKind.FOLD
+                        else None
+                    ),
+                )
+            )
+        else:
+            aggregate(PlanOutcome.MISFIRE, executable)
+
+    entries = tuple(sorted(raw_entries, key=lambda entry: entry.scheduled_at))
+    if cutoff is not None:
+        end_reason = cutoff
+    elif rule.kind is RecurrenceKind.ONCE:
+        missed = any(entry.outcome is PlanOutcome.MISFIRE for entry in entries)
+        end_reason = ScheduleEndReason.MISSED if missed else ScheduleEndReason.COMPLETED
+    elif next_pointer is None:
+        end_reason = ScheduleEndReason.COMPLETED
+    else:
+        end_reason = None
+    if end_reason is not None:
+        next_pointer = None
+    return OccurrencePlan(
+        entries=entries,
+        dst_events=(*gap_events, *fold_events),
+        dst_gap_slots=gap_slots,
+        next_fire_at=next_pointer,
+        end_reason=end_reason,
+    )
 
 
 def _gap_event(slot: LocalSlot) -> DstEventRecord:
@@ -332,59 +482,6 @@ def _fold_event(slot: LocalSlot) -> DstEventRecord:
         local_date=slot.local_date,
         local_time=slot.local_time,
     )
-
-
-def _consumed(
-    rule: RecurrenceRule,
-    policy: SchedulePolicy,
-    *,
-    plan: OccurrencePlan,
-    slots: int,
-    occurrence_count: int,
-    now: datetime,
-) -> OccurrencePlan:
-    """结算计划槽与结束条件（until / max_occurrences / ONCE 完成）。"""
-    end_reason = _end_reason(
-        rule,
-        policy,
-        total=occurrence_count + slots,
-        next_fire_at=plan.next_fire_at,
-        now=now,
-    )
-    return OccurrencePlan(
-        action=plan.action,
-        scheduled_at=plan.scheduled_at,
-        dst_resolution=plan.dst_resolution,
-        missed_count=plan.missed_count,
-        slots_consumed=slots,
-        next_fire_at=None if end_reason is not None else plan.next_fire_at,
-        end_reason=end_reason,
-        local_date=plan.local_date,
-        local_time=plan.local_time,
-        dst_events=plan.dst_events,
-    )
-
-
-def _end_reason(
-    rule: RecurrenceRule,
-    policy: SchedulePolicy,
-    *,
-    total: int,
-    next_fire_at: datetime | None,
-    now: datetime,
-) -> ScheduleEndReason | None:
-    if policy.max_occurrences is not None and total >= policy.max_occurrences:
-        return ScheduleEndReason.EXHAUSTED
-    if next_fire_at is None:
-        return ScheduleEndReason.COMPLETED
-    if policy.until is not None and next_fire_at > policy.until:
-        return ScheduleEndReason.COMPLETED
-    if rule.kind is RecurrenceKind.ONCE:
-        # ONCE 只有一次；错过由 Misfire 分支承担，成功即完成。
-        return ScheduleEndReason.COMPLETED
-    if policy.until is not None and now > policy.until:
-        return ScheduleEndReason.COMPLETED
-    return None
 
 
 def occurrence_key(schedule_id: uuid.UUID, scheduled_at: datetime) -> tuple[uuid.UUID, datetime]:
@@ -412,7 +509,8 @@ __all__ = [
     "DstEventRecord",
     "LocalSlot",
     "OccurrencePlan",
-    "PlanAction",
+    "PlanEntry",
+    "PlanOutcome",
     "RecurrenceRule",
     "SlotKind",
     "build_rule",
@@ -420,6 +518,7 @@ __all__ = [
     "execution_key",
     "format_rfc3339_us",
     "initial_fire_at",
+    "iter_plan_slots",
     "next_slot",
     "occurrence_key",
     "plan_occurrence",
