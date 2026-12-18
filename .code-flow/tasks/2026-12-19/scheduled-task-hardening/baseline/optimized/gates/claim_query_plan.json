@@ -1,0 +1,32 @@
+{
+  "collection_origin": "real",
+  "synthetic": false,
+  "gate_id": "claim_query_plan",
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "redis_version": "6.2.20",
+    "redis_role": "master",
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "python": "3.12.13",
+    "source": {
+      "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
+      "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+      "git_dirty": true
+    },
+    "workspace": {
+      "digest": "406d48592d98dda2b55d37a30d236b0cb908762df20a7e053040a7590e5a8a8a",
+      "git_dirty": true
+    }
+  },
+  "source": {
+    "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
+    "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+    "git_dirty": true
+  },
+  "notes": "real isolated PostgreSQL/Redis collection",
+  "claim_query_scan_rows": 22,
+  "claim_query_null_revision_scan_rows": 15,
+  "uses_existing_index": true
+}

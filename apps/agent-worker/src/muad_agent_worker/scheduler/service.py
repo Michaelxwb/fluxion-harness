@@ -48,6 +48,7 @@ from ..application.schedule_admission import (
     ScheduleAdmissionService,
     admission_request_from_revision,
     delivery_error_for_revision,
+    load_revision_deliveries,
     load_revision_delivery,
 )
 from ..application.schedule_quota import (
@@ -96,22 +97,7 @@ from .recurrence import OccurrencePlan, build_rule, plan_occurrence
 logger = get_logger(__name__)
 
 TASK_DEADLINE_EXCEEDED = "TASK_DEADLINE_EXCEEDED"
-_CLAIM_SQL = text(
-    """
-    WITH candidates AS (
-        SELECT id
-        FROM task.task_schedule
-        WHERE status = 'ACTIVE'
-          AND is_deleted = false
-          AND (
-              current_revision_id IS NULL
-              OR (next_fire_at IS NOT NULL AND next_fire_at <= :moment)
-          )
-          AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())
-        ORDER BY next_fire_at ASC NULLS FIRST, tenant_id ASC, id ASC
-        FOR UPDATE SKIP LOCKED
-        LIMIT :limit
-    )
+_CLAIM_TAIL = """
     UPDATE task.task_schedule s
     SET fire_lease_owner = :token,
         fire_lease_until = statement_timestamp()
@@ -121,7 +107,40 @@ _CLAIM_SQL = text(
     WHERE s.id = c.id
     RETURNING s.id, s.tenant_id, s.agent_id, s.owner_user_id,
               s.current_revision_id, s.next_fire_at, s.occurrence_count
+"""
+_CLAIM_DUE_SQL = text(
     """
+    WITH candidates AS (
+        SELECT id
+        FROM task.task_schedule
+        WHERE status = 'ACTIVE'
+          AND is_deleted = false
+          AND current_revision_id IS NOT NULL
+          AND next_fire_at IS NOT NULL
+          AND next_fire_at <= :moment
+          AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())
+        ORDER BY next_fire_at ASC, tenant_id ASC, id ASC
+        FOR UPDATE SKIP LOCKED
+        LIMIT :limit
+    )
+    """
+    + _CLAIM_TAIL
+)
+_CLAIM_INVALID_SQL = text(
+    """
+    WITH candidates AS (
+        SELECT id
+        FROM task.task_schedule
+        WHERE status = 'ACTIVE'
+          AND is_deleted = false
+          AND current_revision_id IS NULL
+          AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())
+        ORDER BY next_fire_at ASC NULLS FIRST, tenant_id ASC, id ASC
+        FOR UPDATE SKIP LOCKED
+        LIMIT :limit
+    )
+    """
+    + _CLAIM_TAIL
 )
 
 
@@ -249,6 +268,9 @@ class SchedulerLoop:
         self._leader = leader
         self._owner = owner
         self._fallback_engine = fallback_engine
+        #: 同一 SchedulerLoop 的短事务串行使用数据库连接：Console 准入仍并发，
+        #: 写事务不再为同一用户配额锁相互等待，也避免多连接并发热点页放大 Buffer IO。
+        self._db_lock = asyncio.Lock()
 
     async def run_forever(self) -> None:
         """两个**互相独立**的循环：到期 Schedule 的执行，与 deadline sweep。
@@ -305,7 +327,7 @@ class SchedulerLoop:
 
     async def _pg_clock(self) -> datetime:
         """PG 服务端时钟：Schedule 触发、misfire 宽限与 Task 期限冻结的裁决时钟（B-235）。"""
-        async with self._session_factory() as session:
+        async with self._db_lock, self._session_factory() as session:
             return await database_now(session)
 
     async def sweep_deadlines_if_due(self, *, now: datetime | None = None) -> int:
@@ -373,12 +395,16 @@ class SchedulerLoop:
                 except Exception:
                     # 让对应任务在自身路径显式失败并隔离，不影响同批其他租户。
                     continue
+            revisions = await self._revisions(batch)
 
             async def prepare_one(
                 due: DueSchedule,
+                batch_revisions: dict[tuple[str, uuid.UUID, uuid.UUID], RevisionDelivery] = revisions,
             ) -> tuple[PreparedDue | None, SkipReason | None]:
                 try:
-                    prepared = await self._prepare(due, moment, cache)
+                    prepared = await self._prepare(
+                        due, moment, cache, revisions=batch_revisions
+                    )
                     return prepared, None
                 except Exception as exc:
                     logger.warning(
@@ -434,22 +460,27 @@ class SchedulerLoop:
     async def _claim_due_schedules(
         self, moment: datetime, *, limit: int
     ) -> list[DueSchedule]:
-        """单 SQL 批量领取（PG statement_timestamp 计租约，FOR UPDATE SKIP LOCKED）。"""
+        """按拆分 SQL 批量领取：到期正常行与空 revision 坏行分开，避免坏行索引拖累正常路径。"""
         if limit <= 0:
             return []
         token = self._batch_token()
-        async with self._session_factory() as session, session.begin():
-            rows = (
-                await session.execute(
-                    _CLAIM_SQL,
-                    {
-                        "moment": moment,
-                        "limit": limit,
-                        "token": token,
-                        "lease_sec": self._settings.scheduler_fire_lease_sec,
-                    },
+        params = {
+            "moment": moment,
+            "limit": limit,
+            "token": token,
+            "lease_sec": self._settings.scheduler_fire_lease_sec,
+        }
+        async with self._db_lock, self._session_factory() as session, session.begin():
+            rows = list((await session.execute(_CLAIM_DUE_SQL, params)).all())
+            remaining = limit - len(rows)
+            if remaining > 0:
+                rows.extend(
+                    (
+                        await session.execute(
+                            _CLAIM_INVALID_SQL, {**params, "limit": remaining}
+                        )
+                    ).all()
                 )
-            ).all()
         return [
             DueSchedule(
                 id=row.id,
@@ -467,13 +498,26 @@ class SchedulerLoop:
     async def _revision(self, due: DueSchedule) -> RevisionDelivery | None:
         if due.current_revision_id is None:
             return None
-        async with self._session_factory() as session:
+        async with self._db_lock, self._session_factory() as session:
             return await load_revision_delivery(
                 session,
                 tenant_id=due.tenant_id,
                 schedule_id=due.id,
                 revision_id=due.current_revision_id,
             )
+
+    async def _revisions(
+        self, batch: list[DueSchedule]
+    ) -> dict[tuple[str, uuid.UUID, uuid.UUID], RevisionDelivery]:
+        items = [
+            (due.tenant_id, due.id, due.current_revision_id)
+            for due in batch
+            if due.current_revision_id is not None
+        ]
+        if not items:
+            return {}
+        async with self._db_lock, self._session_factory() as session:
+            return await load_revision_deliveries(session, items=items)
 
     async def _task_settings(self, tenant_id: str) -> PlatformSettings:
         """任务默认的唯一来源：该租户当前平台设置（源不可读即明确失败，RULE-06）。"""
@@ -547,12 +591,17 @@ class SchedulerLoop:
         due: DueSchedule,
         moment: datetime,
         settings_cache: dict[str, PlatformSettings],
+        *,
+        revisions: dict[tuple[str, uuid.UUID, uuid.UUID], RevisionDelivery] | None = None,
     ) -> PreparedDue | None:
         """锁外读取 Revision（含冻结路由渠道）、设置与本次 OccurrencePlan。"""
         if due.current_revision_id is None:
             await self._flag_invalid_schedule(due, "REVISION_MISSING", moment)
             return None
-        scope = await self._revision(due)
+        if revisions is not None:
+            scope = revisions.get((due.tenant_id, due.id, due.current_revision_id))
+        else:
+            scope = await self._revision(due)
         if scope is None:
             await self._flag_invalid_schedule(due, "REVISION_MISSING", moment)
             return None
@@ -627,7 +676,7 @@ class SchedulerLoop:
             )
         if not candidates:
             return {}
-        async with self._session_factory() as session:
+        async with self._db_lock, self._session_factory() as session:
             return await precheck_fire_batch(session, candidates)
 
     async def _write_prepared(
@@ -641,34 +690,36 @@ class SchedulerLoop:
     ) -> FireOutcome | None:
         due = prepared.due
         try:
-            async with self._session_factory() as session, session.begin():
-                return await write_fire(
-                    session,
-                    schedule_id=due.id,
-                    tenant_id=due.tenant_id,
-                    revision=prepared.revision,
-                    expected_next_fire_at=due.next_fire_at,
-                    policy=prepared.policy,
-                    plan=prepared.plan,
-                    now=moment,
-                    admission=admission,
-                    quota=ScheduleQuota.from_settings(prepared.settings),
-                    task_defaults=prepared.settings.task,
-                    workday_calendar=prepared.settings.locale.workday_calendar,
-                    deadline_at=deadline_at,
-                    lease_token=due.lease_token,
-                    precheck_reason=precheck_reason,
-                )
+            async with self._db_lock:
+                async with self._session_factory() as session, session.begin():
+                    return await write_fire(
+                        session,
+                        schedule_id=due.id,
+                        tenant_id=due.tenant_id,
+                        revision=prepared.revision,
+                        expected_next_fire_at=due.next_fire_at,
+                        policy=prepared.policy,
+                        plan=prepared.plan,
+                        now=moment,
+                        admission=admission,
+                        quota=ScheduleQuota.from_settings(prepared.settings),
+                        task_defaults=prepared.settings.task,
+                        workday_calendar=prepared.settings.locale.workday_calendar,
+                        deadline_at=deadline_at,
+                        lease_token=due.lease_token,
+                        precheck_reason=precheck_reason,
+                    )
         except FireConflict:
-            await resolve_fire_conflict(
-                self._session_factory,
-                tenant_id=due.tenant_id,
-                schedule_id=due.id,
-                revision_id=prepared.revision.id,
-                expected_next_fire_at=due.next_fire_at,
-                lease_token=due.lease_token,
-                now=moment,
-            )
+            async with self._db_lock:
+                await resolve_fire_conflict(
+                    self._session_factory,
+                    tenant_id=due.tenant_id,
+                    schedule_id=due.id,
+                    revision_id=prepared.revision.id,
+                    expected_next_fire_at=due.next_fire_at,
+                    lease_token=due.lease_token,
+                    now=moment,
+                )
             return None
 
     async def _process_prepared(
@@ -780,7 +831,7 @@ class SchedulerLoop:
         self, due: DueSchedule, reason: str, moment: datetime
     ) -> None:
         """锁内复核租约栅栏后，把坏 Schedule 转 NEEDS_ATTENTION 并清理指针/租约。"""
-        async with self._session_factory() as session, session.begin():
+        async with self._db_lock, self._session_factory() as session, session.begin():
             schedule = await session.scalar(
                 select(TaskSchedule)
                 .where(

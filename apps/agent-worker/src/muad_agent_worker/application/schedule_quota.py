@@ -132,6 +132,8 @@ class FireAdmission:
     limit: int = 0
     #: 配额锁等待后的权威查询取得的 PG 语句时间（用于最终租约复核）。
     checked_at: datetime | None = None
+    #: `SKIP_IF_RUNNING` 重叠判定（与权威配额同一语句，避免额外往返）。
+    overlap_blocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,76 +185,92 @@ async def precheck_fire_batch(
         column("day_end", DateTime(timezone=True)),
         name="precheck_groups",
     ).data(groups)
-    daily_rows = (
+    groups_cte = group_rows.cte("precheck_groups_cte")
+    daily_cte = (
+        select(
+            groups_cte.c.group_index.label("group_index"),
+            func.count(ScheduleFire.id).label("daily_total"),
+            func.count(ScheduleFire.id)
+            .filter(TaskScheduleRevision.mode == AGENTIC_MODE)
+            .label("daily_agentic"),
+        )
+        .select_from(groups_cte)
+        .outerjoin(
+            TaskSchedule,
+            and_(
+                TaskSchedule.tenant_id == groups_cte.c.tenant_id,
+                TaskSchedule.owner_user_id == groups_cte.c.owner_user_id,
+                TaskSchedule.is_deleted.is_(False),
+            ),
+        )
+        .outerjoin(
+            ScheduleFire,
+            and_(
+                ScheduleFire.tenant_id == TaskSchedule.tenant_id,
+                ScheduleFire.schedule_id == TaskSchedule.id,
+                ScheduleFire.is_deleted.is_(False),
+                ScheduleFire.scheduled_at >= groups_cte.c.day_start,
+                ScheduleFire.scheduled_at < groups_cte.c.day_end,
+                ScheduleFire.status.in_(COUNTED_FIRE_STATUSES),
+            ),
+        )
+        .outerjoin(
+            TaskScheduleRevision,
+            and_(
+                TaskScheduleRevision.id == ScheduleFire.schedule_revision_id,
+                TaskScheduleRevision.tenant_id == ScheduleFire.tenant_id,
+            ),
+        )
+        .group_by(groups_cte.c.group_index)
+        .cte("precheck_daily")
+    )
+    open_cte = (
+        select(
+            groups_cte.c.group_index.label("group_index"),
+            func.count(TaskExecution.id).label("open_agentic"),
+        )
+        .select_from(groups_cte)
+        .outerjoin(
+            TaskExecution,
+            and_(
+                TaskExecution.tenant_id == groups_cte.c.tenant_id,
+                TaskExecution.actor_user_id == groups_cte.c.owner_user_id,
+                TaskExecution.is_deleted.is_(False),
+                TaskExecution.task_type == AGENTIC_TASK_TYPE,
+                TaskExecution.status.in_(OPEN_EXECUTION_STATUSES),
+            ),
+        )
+        .group_by(groups_cte.c.group_index)
+        .cte("precheck_open")
+    )
+    counts_rows = (
         await session.execute(
             select(
-                group_rows.c.group_index,
-                func.count(ScheduleFire.id).label("daily_total"),
-                func.count(ScheduleFire.id)
-                .filter(TaskScheduleRevision.mode == AGENTIC_MODE)
-                .label("daily_agentic"),
+                groups_cte.c.group_index,
+                func.coalesce(daily_cte.c.daily_total, 0).label("daily_total"),
+                func.coalesce(daily_cte.c.daily_agentic, 0).label("daily_agentic"),
+                func.coalesce(open_cte.c.open_agentic, 0).label("open_agentic"),
             )
-            .select_from(group_rows)
-            .outerjoin(
-                TaskSchedule,
-                and_(
-                    TaskSchedule.tenant_id == group_rows.c.tenant_id,
-                    TaskSchedule.owner_user_id == group_rows.c.owner_user_id,
-                    TaskSchedule.is_deleted.is_(False),
-                ),
+            .select_from(
+                groups_cte.outerjoin(
+                    daily_cte, daily_cte.c.group_index == groups_cte.c.group_index
+                ).outerjoin(
+                    open_cte, open_cte.c.group_index == groups_cte.c.group_index
+                )
             )
-            .outerjoin(
-                ScheduleFire,
-                and_(
-                    ScheduleFire.tenant_id == TaskSchedule.tenant_id,
-                    ScheduleFire.schedule_id == TaskSchedule.id,
-                    ScheduleFire.is_deleted.is_(False),
-                    ScheduleFire.scheduled_at >= group_rows.c.day_start,
-                    ScheduleFire.scheduled_at < group_rows.c.day_end,
-                    ScheduleFire.status.in_(COUNTED_FIRE_STATUSES),
-                ),
-            )
-            .outerjoin(
-                TaskScheduleRevision,
-                and_(
-                    TaskScheduleRevision.id == ScheduleFire.schedule_revision_id,
-                    TaskScheduleRevision.tenant_id == ScheduleFire.tenant_id,
-                ),
-            )
-            .group_by(group_rows.c.group_index)
         )
     ).all()
-    daily = {
-        int(row.group_index): (int(row.daily_total or 0), int(row.daily_agentic or 0))
-        for row in daily_rows
-    }
-    open_rows = (
-        await session.execute(
-            select(
-                group_rows.c.group_index,
-                func.count(TaskExecution.id).label("open_agentic"),
-            )
-            .select_from(group_rows)
-            .outerjoin(
-                TaskExecution,
-                and_(
-                    TaskExecution.tenant_id == group_rows.c.tenant_id,
-                    TaskExecution.actor_user_id == group_rows.c.owner_user_id,
-                    TaskExecution.is_deleted.is_(False),
-                    TaskExecution.task_type == AGENTIC_TASK_TYPE,
-                    TaskExecution.status.in_(OPEN_EXECUTION_STATUSES),
-                ),
-            )
-            .group_by(group_rows.c.group_index)
+    counts = {
+        int(row.group_index): (
+            int(row.daily_total or 0),
+            int(row.daily_agentic or 0),
+            int(row.open_agentic or 0),
         )
-    ).all()
-    open_agentic = {
-        int(row.group_index): int(row.open_agentic or 0) for row in open_rows
+        for row in counts_rows
     }
 
     for index, group_candidates in grouped.items():
-        daily_total, daily_agentic = daily.get(index, (0, 0))
-        open_count = open_agentic.get(index, 0)
+        daily_total, daily_agentic, open_count = counts.get(index, (0, 0, 0))
         for item in group_candidates:
             quota = item.quota
             if daily_total >= quota.max_fires_per_day_per_user:
@@ -364,18 +382,26 @@ def ensure_min_interval(occurrences: Sequence[datetime], *, quota: ScheduleQuota
             raise AppError(ErrorCode.SCHEDULE_QUOTA_EXCEEDED, data={"limit": "MIN_INTERVAL"})
 
 
-def _daily_fire_statement(
+def _daily_fire_counts_statement(
     *,
     tenant_id: str,
     owner_user_id: uuid.UUID,
     window: tuple[datetime, datetime],
-    agentic_only: bool,
 ) -> Any:
     start, end = window
-    statement = (
-        select(func.count())
+    return (
+        select(
+            func.count(ScheduleFire.id).label("daily_total"),
+            func.count(ScheduleFire.id)
+            .filter(TaskScheduleRevision.mode == AGENTIC_MODE)
+            .label("daily_agentic"),
+        )
         .select_from(ScheduleFire)
         .join(TaskSchedule, TaskSchedule.id == ScheduleFire.schedule_id)
+        .outerjoin(
+            TaskScheduleRevision,
+            TaskScheduleRevision.id == ScheduleFire.schedule_revision_id,
+        )
         .where(
             ScheduleFire.tenant_id == tenant_id,
             ScheduleFire.is_deleted.is_(False),
@@ -387,64 +413,6 @@ def _daily_fire_statement(
             TaskSchedule.is_deleted.is_(False),
         )
     )
-    if agentic_only:
-        statement = statement.join(
-            TaskScheduleRevision,
-            TaskScheduleRevision.id == ScheduleFire.schedule_revision_id,
-        ).where(TaskScheduleRevision.mode == AGENTIC_MODE)
-    return statement
-
-
-async def _count_daily_fires(
-    session: AsyncSession,
-    *,
-    tenant_id: str,
-    owner_user_id: uuid.UUID,
-    window: tuple[datetime, datetime],
-    agentic_only: bool,
-) -> int:
-    statement = _daily_fire_statement(
-        tenant_id=tenant_id,
-        owner_user_id=owner_user_id,
-        window=window,
-        agentic_only=agentic_only,
-    )
-    return int(await session.scalar(statement) or 0)
-
-
-async def _count_daily_fires_with_clock(
-    session: AsyncSession,
-    *,
-    tenant_id: str,
-    owner_user_id: uuid.UUID,
-    window: tuple[datetime, datetime],
-) -> tuple[int, datetime]:
-    """首次权威计数与 PG 语句时间同一查询取得（配额 advisory 锁之后）。"""
-    statement = _daily_fire_statement(
-        tenant_id=tenant_id,
-        owner_user_id=owner_user_id,
-        window=window,
-        agentic_only=False,
-    ).add_columns(func.statement_timestamp())
-    row = (await session.execute(statement)).one()
-    return int(row[0] or 0), row[1]
-
-
-async def _count_open_agentic_executions(
-    session: AsyncSession, *, tenant_id: str, owner_user_id: uuid.UUID
-) -> int:
-    total = await session.scalar(
-        select(func.count())
-        .select_from(TaskExecution)
-        .where(
-            TaskExecution.tenant_id == tenant_id,
-            TaskExecution.actor_user_id == owner_user_id,
-            TaskExecution.is_deleted.is_(False),
-            TaskExecution.task_type == AGENTIC_TASK_TYPE,
-            TaskExecution.status.in_(OPEN_EXECUTION_STATUSES),
-        )
-    )
-    return int(total or 0)
 
 
 async def admit_fire(
@@ -454,18 +422,64 @@ async def admit_fire(
     revision: TaskScheduleRevision,
     scheduled_at: datetime,
     quota: ScheduleQuota,
+    check_overlap: bool = False,
 ) -> FireAdmission:
-    """Fire 事务内的用户配额复检；必须在写 Fire/Execution 的同一事务里调用。"""
+    """Fire 事务内的用户配额复检；必须在写 Fire/Execution 的同一事务里调用。
+
+    一次权威查询同时给出每日触发/Agentic 触发、并发执行与（按需）重叠阻断，
+    并在同一语句取得锁等待后的 PG 时间用于最终租约复核。
+    """
     await _lock_user_quota(
         session, tenant_id=schedule.tenant_id, owner_user_id=schedule.owner_user_id
     )
     window = local_day_window(scheduled_at, revision.timezone)
-    daily, checked_at = await _count_daily_fires_with_clock(
-        session,
+    daily_cte = _daily_fire_counts_statement(
         tenant_id=schedule.tenant_id,
         owner_user_id=schedule.owner_user_id,
         window=window,
+    ).cte("admit_daily")
+    open_subquery = (
+        select(func.count())
+        .select_from(TaskExecution)
+        .where(
+            TaskExecution.tenant_id == schedule.tenant_id,
+            TaskExecution.actor_user_id == schedule.owner_user_id,
+            TaskExecution.is_deleted.is_(False),
+            TaskExecution.task_type == AGENTIC_TASK_TYPE,
+            TaskExecution.status.in_(OPEN_EXECUTION_STATUSES),
+        )
+        .scalar_subquery()
     )
+    overlap_subquery = (
+        select(func.count())
+        .select_from(TaskExecution)
+        .where(
+            TaskExecution.tenant_id == schedule.tenant_id,
+            TaskExecution.schedule_id == schedule.id,
+            TaskExecution.parent_id.is_(None),
+            TaskExecution.status.in_(BLOCKING_ROOT_STATUSES),
+            TaskExecution.is_deleted.is_(False),
+        )
+        .scalar_subquery()
+        if check_overlap
+        else None
+    )
+    columns: list[Any] = [
+        daily_cte.c.daily_total,
+        daily_cte.c.daily_agentic,
+        open_subquery.label("open_agentic"),
+    ]
+    if overlap_subquery is not None:
+        columns.append(overlap_subquery.label("overlap_blocked"))
+    columns.append(func.statement_timestamp().label("checked_at"))
+    row = (
+        await session.execute(select(*columns).select_from(daily_cte))
+    ).one()
+    daily = int(row.daily_total or 0)
+    agentic_daily = int(row.daily_agentic or 0)
+    concurrent = int(row.open_agentic or 0)
+    checked_at = row.checked_at
+    overlap_blocked = bool(row.overlap_blocked) if check_overlap else False
     if daily >= quota.max_fires_per_day_per_user:
         return _denied(
             QuotaLimit.DAILY_FIRES,
@@ -473,31 +487,16 @@ async def admit_fire(
             limit=quota.max_fires_per_day_per_user,
             checked_at=checked_at,
         )
-    if revision.mode != AGENTIC_MODE:
-        return FireAdmission(
-            allowed=True,
-            used=daily,
-            limit=quota.max_fires_per_day_per_user,
-            checked_at=checked_at,
-        )
-    agentic_daily = await _count_daily_fires(
-        session,
-        tenant_id=schedule.tenant_id,
-        owner_user_id=schedule.owner_user_id,
-        window=window,
-        agentic_only=True,
-    )
-    if agentic_daily >= quota.max_agentic_runs_per_day_per_user:
+    if revision.mode == AGENTIC_MODE and agentic_daily >= quota.max_agentic_runs_per_day_per_user:
         return _denied(
             QuotaLimit.AGENTIC_DAILY,
             used=agentic_daily,
             limit=quota.max_agentic_runs_per_day_per_user,
             checked_at=checked_at,
         )
-    concurrent = await _count_open_agentic_executions(
-        session, tenant_id=schedule.tenant_id, owner_user_id=schedule.owner_user_id
-    )
-    if concurrent >= quota.max_concurrent_agentic_executions_per_user:
+    if revision.mode == AGENTIC_MODE and (
+        concurrent >= quota.max_concurrent_agentic_executions_per_user
+    ):
         return _denied(
             QuotaLimit.AGENTIC_CONCURRENCY,
             used=concurrent,
@@ -509,6 +508,7 @@ async def admit_fire(
         used=daily,
         limit=quota.max_fires_per_day_per_user,
         checked_at=checked_at,
+        overlap_blocked=overlap_blocked,
     )
 
 

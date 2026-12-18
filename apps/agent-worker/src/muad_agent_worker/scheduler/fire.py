@@ -39,14 +39,13 @@ from muad_contracts import (
 )
 from muad_contracts.platform_settings import TaskSettings
 from muad_logging import get_logger
-from sqlalchemy import func, select
+from sqlalchemy import select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..application.schedule_admission import AdmissionError, AdmissionOutcome, execution_snapshot_columns
 from ..application.schedule_quota import (
-    BLOCKING_ROOT_STATUSES,
     ScheduleQuota,
     admit_fire,
 )
@@ -130,24 +129,18 @@ def _entry_skip_reason(entry: PlanEntry) -> SkipReason:
     raise ValueError(f"FIRE entry has no fixed skip reason: {entry.outcome}")
 
 
-async def _has_blocking_root(
-    session: AsyncSession, schedule: TaskSchedule
-) -> tuple[bool, datetime]:
-    """`SKIP_IF_RUNNING` 的阻断集：同 Schedule 的全部非终态**根**执行（含 QUEUED）。"""
-    row = (
-        await session.execute(
-            select(func.count(), func.statement_timestamp())
-            .select_from(TaskExecution)
-            .where(
-                TaskExecution.tenant_id == schedule.tenant_id,
-                TaskExecution.schedule_id == schedule.id,
-                TaskExecution.parent_id.is_(None),
-                TaskExecution.status.in_(BLOCKING_ROOT_STATUSES),
-                TaskExecution.is_deleted.is_(False),
-            )
-        )
-    ).one()
-    return bool(row[0]), row[1]
+def _checked_lease_lost(
+    schedule: TaskSchedule, *, revision_id: uuid.UUID, lease_token: str, checked_at: datetime
+) -> bool:
+    if _lease_matches(schedule, lease_token=lease_token, at=checked_at):
+        return False
+    _record_lease_lost(
+        schedule,
+        revision_id=revision_id,
+        lease_token=lease_token,
+        reason="AUTHORITY_RECHECK",
+    )
+    return True
 
 
 async def _authoritative_skip(
@@ -166,15 +159,13 @@ async def _authoritative_skip(
         revision=revision,
         scheduled_at=to_utc(entry.scheduled_at),
         quota=quota,
+        check_overlap=policy.concurrency_policy is ConcurrencyPolicy.SKIP_IF_RUNNING,
     )
     checked_at = decision.checked_at
     if not decision.allowed:
         return SkipReason.QUOTA, checked_at
-    if policy.concurrency_policy is ConcurrencyPolicy.SKIP_IF_RUNNING:
-        blocked, overlap_checked_at = await _has_blocking_root(session, schedule)
-        checked_at = overlap_checked_at or checked_at
-        if blocked:
-            return SkipReason.OVERLAP, checked_at
+    if decision.overlap_blocked:
+        return SkipReason.OVERLAP, checked_at
     return None, checked_at
 
 
@@ -211,8 +202,6 @@ async def write_fire(
             extra=structured_log_fields(schedule_id=str(schedule_id), tenant_id=tenant_id),
         )
         return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
-    # 锁后新语句取 PG 当前时间并校验栅栏（status/revision/pointer/lease）。
-    lock_checked_at = await database_now(session)
     if not _base_fence_matches(
         schedule,
         revision_id=revision.id,
@@ -228,77 +217,74 @@ async def write_fire(
             ),
         )
         return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
-    if not _lease_matches(schedule, lease_token=lease_token, at=lock_checked_at):
-        _record_lease_lost(
-            schedule,
-            revision_id=revision.id,
-            lease_token=lease_token,
-            reason="LOCK_FENCE",
-        )
-        return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
 
     fire_entry = plan.fire_entry
     fire_skip_reason: SkipReason | None = None
     admission_error: AdmissionError | None = None
-    if fire_entry is not None:
-        if precheck_reason is not None:
-            denied, checked_at = await _authoritative_skip(
-                session,
-                schedule=schedule,
-                revision=revision,
-                entry=fire_entry,
-                policy=policy,
-                quota=quota,
+    checked_at: datetime | None = None
+    if fire_entry is not None and precheck_reason is not None:
+        denied, checked_at = await _authoritative_skip(
+            session,
+            schedule=schedule,
+            revision=revision,
+            entry=fire_entry,
+            policy=policy,
+            quota=quota,
+        )
+        if checked_at is not None and _checked_lease_lost(
+            schedule,
+            revision_id=revision.id,
+            lease_token=lease_token,
+            checked_at=checked_at,
+        ):
+            return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        if denied is None:
+            increment(SCHEDULE_PRECHECK_RACED_METRIC)
+            logger.info(
+                "schedule_precheck_raced",
+                extra=structured_log_fields(
+                    tenant_id=schedule.tenant_id,
+                    schedule_id=str(schedule.id),
+                    reason=str(precheck_reason),
+                ),
             )
-            if checked_at is not None and not _lease_matches(
-                schedule, lease_token=lease_token, at=checked_at
-            ):
-                _record_lease_lost(
-                    schedule,
-                    revision_id=revision.id,
-                    lease_token=lease_token,
-                    reason="AUTHORITY_RECHECK",
-                )
-                return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
-            if denied is None:
-                increment(SCHEDULE_PRECHECK_RACED_METRIC)
-                logger.info(
-                    "schedule_precheck_raced",
-                    extra=structured_log_fields(
-                        tenant_id=schedule.tenant_id,
-                        schedule_id=str(schedule.id),
-                        reason=str(precheck_reason),
-                    ),
-                )
-                return FireOutcome(result=PRECHECK_RACED_ALLOW)
+            return FireOutcome(result=PRECHECK_RACED_ALLOW)
+        fire_skip_reason = denied
+    elif fire_entry is not None and admission is not None and admission.accepted:
+        denied, checked_at = await _authoritative_skip(
+            session,
+            schedule=schedule,
+            revision=revision,
+            entry=fire_entry,
+            policy=policy,
+            quota=quota,
+        )
+        if checked_at is not None and _checked_lease_lost(
+            schedule,
+            revision_id=revision.id,
+            lease_token=lease_token,
+            checked_at=checked_at,
+        ):
+            return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        if denied is not None:
             fire_skip_reason = denied
-        elif admission is None:
-            raise ValueError("a FIRE plan requires an admission outcome or precheck reason")
-        elif not admission.accepted:
+    else:
+        # 非 FIRE 计划或准入失败没有权威配额查询：单独取锁后 PG 时间复核租约。
+        lock_checked_at = await database_now(session)
+        if not _lease_matches(schedule, lease_token=lease_token, at=lock_checked_at):
+            _record_lease_lost(
+                schedule,
+                revision_id=revision.id,
+                lease_token=lease_token,
+                reason="LOCK_FENCE",
+            )
+            return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        if fire_entry is not None:
+            if admission is None:
+                raise ValueError("a FIRE plan requires an admission outcome or precheck reason")
             admission_error = admission.error
             if admission_error is None:  # pragma: no cover
                 raise ValueError("an admission failure requires an error")
-        else:
-            denied, checked_at = await _authoritative_skip(
-                session,
-                schedule=schedule,
-                revision=revision,
-                entry=fire_entry,
-                policy=policy,
-                quota=quota,
-            )
-            if checked_at is not None and not _lease_matches(
-                schedule, lease_token=lease_token, at=checked_at
-            ):
-                _record_lease_lost(
-                    schedule,
-                    revision_id=revision.id,
-                    lease_token=lease_token,
-                    reason="AUTHORITY_RECHECK",
-                )
-                return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
-            if denied is not None:
-                fire_skip_reason = denied
 
     event_seeds: list[TaskEventSeed] = []
     for event in plan.dst_events:
@@ -312,7 +298,14 @@ async def write_fire(
         )
 
     prepared: list[
-        tuple[PlanEntry, ScheduleFire, FireStatus, SkipReason | None, AdmissionError | None]
+        tuple[
+            PlanEntry,
+            uuid.UUID,
+            ScheduleFire | None,
+            FireStatus,
+            SkipReason | None,
+            AdmissionError | None,
+        ]
     ] = []
     for entry in plan.entries:
         if entry.outcome is PlanOutcome.FIRE:
@@ -332,6 +325,9 @@ async def write_fire(
             status = FireStatus.SKIPPED
             skip_reason = _entry_skip_reason(entry)
             error = None
+        if status is FireStatus.CREATED:
+            prepared.append((entry, uuid.uuid4(), None, status, skip_reason, error))
+            continue
         fire = await _insert_fire(
             session,
             schedule=schedule,
@@ -342,11 +338,11 @@ async def write_fire(
             skip_reason=skip_reason,
             admission_error_code=None if error is None else error.code,
         )
-        prepared.append((entry, fire, status, skip_reason, error))
+        prepared.append((entry, fire.id, fire, status, skip_reason, error))
 
     written: list[WrittenFire] = []
     execution_id: uuid.UUID | None = None
-    for entry, fire, status, skip_reason, error in prepared:
+    for entry, fire_id, fire, status, skip_reason, error in prepared:
         if status is FireStatus.CREATED:
             assert admission is not None
             inserted_execution_id = await _insert_execution(
@@ -354,22 +350,19 @@ async def write_fire(
                 schedule=schedule,
                 revision=revision,
                 entry=entry,
-                fire_id=fire.id,
+                fire_id=fire_id,
                 now=now,
                 admission=admission,
                 task_defaults=task_defaults,
                 deadline_at=deadline_at,
             )
             execution_id = inserted_execution_id
-            fire.execution_id = inserted_execution_id
-            fire.status = str(FireStatus.EXECUTION_CREATED)
-            fire.update_time = now
             event_seeds.extend(
                 [
                     TaskEventSeed(
                         tenant_id=schedule.tenant_id,
                         entity_type=EntityType.FIRE,
-                        entity_id=fire.id,
+                        entity_id=fire_id,
                         event_type=TaskEventType.EXECUTION_CREATED,
                         payload={
                             "execution_id": str(inserted_execution_id),
@@ -394,13 +387,13 @@ async def write_fire(
             written.append(
                 WrittenFire(
                     entry=entry,
-                    fire_id=fire.id,
+                    fire_id=fire_id,
                     status=FireStatus.EXECUTION_CREATED,
                     execution_id=inserted_execution_id,
                 )
             )
         elif status is FireStatus.FAILED_ADMISSION:
-            assert error is not None
+            assert error is not None and fire is not None
             event_seeds.append(
                 TaskEventSeed(
                     tenant_id=schedule.tenant_id,
@@ -425,7 +418,7 @@ async def write_fire(
                 )
             )
         else:
-            assert skip_reason is not None
+            assert skip_reason is not None and fire is not None
             payload: dict[str, Any] = {
                 "skip_reason": str(skip_reason),
                 "scheduled_at": _iso(entry.scheduled_at),
@@ -477,7 +470,7 @@ async def write_fire(
             execution_entry=next(
                 (
                     entry
-                    for entry, _fire, status, _skip, _error in prepared
+                    for entry, _fire_id, _fire, status, _skip, _error in prepared
                     if status is FireStatus.CREATED
                 ),
                 None,
@@ -720,9 +713,9 @@ async def _insert_execution(
     task_defaults: TaskSettings,
     deadline_at: datetime | None,
 ) -> uuid.UUID:
-    """冻结 Execution；任何唯一键冲突都抛回滚，绝不返回既有历史执行。"""
+    """同一语句插入终态 Fire 与 Execution（循环 FK 在语句末检查）。"""
     scheduled_at = to_utc(entry.scheduled_at)
-    values = _execution_values(
+    execution_values = _execution_values(
         schedule=schedule,
         revision=revision,
         scheduled_at=scheduled_at,
@@ -732,18 +725,47 @@ async def _insert_execution(
         task_defaults=task_defaults,
         deadline_at=deadline_at,
     )
+    execution_id = execution_values["id"]
+    fire_values = {
+        "id": fire_id,
+        "tenant_id": schedule.tenant_id,
+        "schedule_id": schedule.id,
+        "schedule_revision_id": revision.id,
+        "scheduled_at": scheduled_at,
+        "status": str(FireStatus.EXECUTION_CREATED),
+        "skip_reason": None,
+        "missed_count": entry.missed_count,
+        "dst_resolution": (
+            None if entry.dst_resolution is None else str(entry.dst_resolution)
+        ),
+        "admission_error_code": None,
+        "execution_id": execution_id,
+    }
     try:
-        inserted = (
+        fire_cte = (
+            pg_insert(ScheduleFire)
+            .values(**fire_values)
+            .returning(ScheduleFire.id)
+            .cte("inserted_fire")
+        )
+        execution_cte = (
+            pg_insert(TaskExecution)
+            .values(**execution_values)
+            .returning(TaskExecution.id)
+            .cte("inserted_execution")
+        )
+        row = (
             await session.execute(
-                pg_insert(TaskExecution)
-                .values(**values)
-                .returning(TaskExecution.id)
+                select(fire_cte.c.id, execution_cte.c.id).select_from(
+                    fire_cte.join(execution_cte, true())
+                )
             )
-        ).scalar_one()
+        ).one()
     except IntegrityError as exc:
-        raise FireConflict("EXECUTION") from exc
-    assert inserted is not None
-    return inserted
+        raise FireConflict("FIRE_EXECUTION") from exc
+    if row[0] != fire_id or row[1] != execution_id:
+        raise RuntimeError("fire/execution insert returned unexpected identities")
+    return execution_id
 
 
 def _execution_values(

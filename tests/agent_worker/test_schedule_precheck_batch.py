@@ -231,7 +231,7 @@ async def test_precheck_batch_groups_quota_and_overlap_in_constant_queries(
     assert reasons[open_agentic.schedule_id] is SkipReason.QUOTA
     assert reasons[allowed.schedule_id] is None
     assert reasons[overlapped.schedule_id] is SkipReason.OVERLAP
-    assert len(statements) == 3, f"批次预检应为常数条 SQL，实际 {len(statements)}"
+    assert len(statements) == 2, f"批次预检应为常数条 SQL，实际 {len(statements)}"
     assert not any("pg_advisory" in statement for statement in statements)
     assert any("EXISTS" in statement.upper() for statement in statements)
     assert any("VALUES" in statement.upper() for statement in statements)
@@ -374,3 +374,31 @@ async def test_precheck_batch_runs_once_per_claimed_batch(
     assert sum(batches) == 5
     assert batches and max(batches) <= 2, "每批领取量受 admission_concurrency 限制，预检每批一次"
     assert 'schedule_admission_total{status="ok"}' in render_metrics()
+
+
+async def test_normal_fire_writes_fire_and_execution_in_one_statement_without_update(
+    tenant: TenantContext,
+) -> None:
+    seeded = await seed(tenant, next_fire_at=SLOT)
+    statements: list[str] = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        statements.append(statement)
+
+    engine = get_engine()
+    sa.event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        loop = loop_for(tenant, MaterialsClient(materials_for()))
+        assert await loop.run_once(now=SLOT + timedelta(seconds=1)) is not None
+    finally:
+        sa.event.remove(engine.sync_engine, "before_cursor_execute", capture)
+
+    combined = [
+        statement
+        for statement in statements
+        if "inserted_fire" in statement and "inserted_execution" in statement
+    ]
+    assert len(combined) == 1
+    assert not any("UPDATE task.schedule_fire" in statement for statement in statements)
+    assert len(await fires(tenant, seeded.schedule_id)) == 1
+    assert len(await executions(tenant, seeded.schedule_id)) == 1

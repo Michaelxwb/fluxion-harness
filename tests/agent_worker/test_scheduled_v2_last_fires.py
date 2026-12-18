@@ -313,7 +313,7 @@ async def test_last_fire_query_is_lateral_bounded_across_history_growth(
     assert "LATERAL" in upper
     assert "LIMIT" in upper
     assert "ORDER BY" in upper and "SCHEDULED_AT DESC" in upper
-    assert "ID DESC" in upper
+    assert "ID DESC" not in upper, "唯一 occurrence 已保证 scheduled_at 唯一，无需 id 打破索引顺序"
     assert "IS_DELETED" in upper
 
     async with tenant.session_factory() as session:

@@ -1,0 +1,232 @@
+{
+  "manifest_version": 1,
+  "collection_origin": "real",
+  "scenario": "scheduled-task-hardening-gate",
+  "scenario_mode": "optimized",
+  "captured_at": "2026-12-18T21:23:46.714651+00:00",
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "redis_version": "6.2.20",
+    "redis_role": "master",
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "python": "3.12.13",
+    "source": {
+      "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
+      "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+      "git_dirty": true
+    },
+    "workspace": {
+      "digest": "406d48592d98dda2b55d37a30d236b0cb908762df20a7e053040a7590e5a8a8a",
+      "git_dirty": true
+    }
+  },
+  "source": {
+    "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
+    "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+    "git_dirty": true
+  },
+  "policy": {
+    "min_repeats": 2,
+    "normalization": "per_processed_occurrence",
+    "io_tolerance_fraction": 0.0,
+    "latency_tolerance_fraction": 0.1,
+    "shared_buffer_reads_absolute_tolerance": 0.25,
+    "db_time_absolute_tolerance_ms": 0.35,
+    "throughput_tolerance_fraction": 0.45
+  },
+  "baseline_manifest": "baseline-manifest.json",
+  "scenarios": [
+    {
+      "id": "single_low",
+      "path_kind": "normal",
+      "artifact": "optimized/raw/single_low.json"
+    },
+    {
+      "id": "same_user_burst",
+      "path_kind": "normal",
+      "artifact": "optimized/raw/same_user_burst.json"
+    },
+    {
+      "id": "multi_user_burst",
+      "path_kind": "normal",
+      "artifact": "optimized/raw/multi_user_burst.json"
+    },
+    {
+      "id": "skip_quota",
+      "path_kind": "skip",
+      "artifact": "optimized/raw/skip_quota.json"
+    }
+  ],
+  "explain": [
+    {
+      "id": "claim_query",
+      "artifact": "optimized/raw/explain_claim_query.json"
+    },
+    {
+      "id": "claim_query_null_revision",
+      "artifact": "optimized/raw/explain_claim_query_null_revision.json"
+    },
+    {
+      "id": "last_fire_query",
+      "artifact": "optimized/raw/explain_last_fire_query.json"
+    },
+    {
+      "id": "quota_count_query",
+      "artifact": "optimized/raw/explain_quota_count_query.json"
+    },
+    {
+      "id": "draft_read_query",
+      "artifact": "optimized/raw/explain_draft_read_query.json"
+    }
+  ],
+  "gates": [
+    {
+      "id": "normal_agentic_fire_io",
+      "artifact": "optimized/gates/normal_agentic_fire_io.json"
+    },
+    {
+      "id": "skip_zero_console_material",
+      "artifact": "optimized/gates/skip_zero_console_material.json"
+    },
+    {
+      "id": "claim_query_plan",
+      "artifact": "optimized/gates/claim_query_plan.json"
+    },
+    {
+      "id": "last_fire_query_plan",
+      "artifact": "optimized/gates/last_fire_query_plan.json"
+    },
+    {
+      "id": "same_moment_batch_latency",
+      "artifact": "optimized/gates/same_moment_batch_latency.json"
+    },
+    {
+      "id": "maintenance_bounded_scans",
+      "artifact": "optimized/gates/maintenance_bounded_scans.json"
+    },
+    {
+      "id": "lease_fencing_recheck",
+      "artifact": "optimized/gates/lease_fencing_recheck.json"
+    },
+    {
+      "id": "precheck_race_zero_write",
+      "artifact": "optimized/gates/precheck_race_zero_write.json"
+    },
+    {
+      "id": "multi_slot_fire_execution_conflict",
+      "artifact": "optimized/gates/multi_slot_fire_execution_conflict.json"
+    },
+    {
+      "id": "enumeration_truncation",
+      "artifact": "optimized/gates/enumeration_truncation.json"
+    },
+    {
+      "id": "draft_read_single_query",
+      "artifact": "optimized/gates/draft_read_single_query.json"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "optimized/raw/single_low.json",
+      "sha256": "745fadf1ed6c6a97970cfc7b2913db0ead62053a0fcd183062784865a3cde9f2",
+      "bytes": 3363
+    },
+    {
+      "path": "optimized/raw/same_user_burst.json",
+      "sha256": "f48082fdaa72f94567b37d0c73a7070bb786f9977b9a3f7762ce194411e3b74b",
+      "bytes": 3389
+    },
+    {
+      "path": "optimized/raw/multi_user_burst.json",
+      "sha256": "8aeaffe82fd78112e34b46914950a7723aee6992e0ca387ad1a6a6ae12413f76",
+      "bytes": 3391
+    },
+    {
+      "path": "optimized/raw/skip_quota.json",
+      "sha256": "47ba49101af85d6e18bc482c10bdae9b9645bc2b54c34d7e95887ccc3a4c6404",
+      "bytes": 3352
+    },
+    {
+      "path": "optimized/raw/explain_claim_query.json",
+      "sha256": "6728bc7cc4d5b2ac50297454b79e1866f1596ea1bdb7135cfd5dead065641497",
+      "bytes": 12502
+    },
+    {
+      "path": "optimized/raw/explain_claim_query_null_revision.json",
+      "sha256": "b2a6de86c97e999868011300074f76a27d474cc91635bb3ccf4bf5255b74d2ee",
+      "bytes": 12260
+    },
+    {
+      "path": "optimized/raw/explain_last_fire_query.json",
+      "sha256": "ceca8ea10f02f93ae4d6d876c1f66c1b32cae6f95133091e3cc5c2f4229959ca",
+      "bytes": 7111
+    },
+    {
+      "path": "optimized/raw/explain_quota_count_query.json",
+      "sha256": "5b939a31b54e3c4a37e8009fb3f20f8d6548922a8b37071ddd942f6bd13f11db",
+      "bytes": 18918
+    },
+    {
+      "path": "optimized/raw/explain_draft_read_query.json",
+      "sha256": "03914471ec7a95441f681e5a1d09132401f1cc050125da0aec443ac1c70687dc",
+      "bytes": 3464
+    },
+    {
+      "path": "optimized/gates/normal_agentic_fire_io.json",
+      "sha256": "2822043d973364a6d706c9249a5ad250cbcd9580026774c9ff92ddd086fc35a4",
+      "bytes": 1025
+    },
+    {
+      "path": "optimized/gates/skip_zero_console_material.json",
+      "sha256": "c6a0c39b7f972c98adf70316dd3600773a52c93eda75e2a453d290456f546926",
+      "bytes": 1042
+    },
+    {
+      "path": "optimized/gates/claim_query_plan.json",
+      "sha256": "c57844f9dfdec8b3f8e6a4aa11cfb9fc394863dbd4d3985ada9163364ab960bb",
+      "bytes": 1006
+    },
+    {
+      "path": "optimized/gates/last_fire_query_plan.json",
+      "sha256": "02c3a7e4d7db73c6c49c2cc3a6f31a2bb951413f9f4406b3dfe0590d3fa36933",
+      "bytes": 1024
+    },
+    {
+      "path": "optimized/gates/same_moment_batch_latency.json",
+      "sha256": "d8800694acd83a4e9727069a10c8668bd252d5c30fef4b0e2da7af12cae8177c",
+      "bytes": 1273
+    },
+    {
+      "path": "optimized/gates/maintenance_bounded_scans.json",
+      "sha256": "74a159100c6bdca6fdc06c4682f84f90080871439ab93d7674a2ed1e3460df5c",
+      "bytes": 1181
+    },
+    {
+      "path": "optimized/gates/lease_fencing_recheck.json",
+      "sha256": "21926771364909cf30b4460d554f13c35993fd282b67719d07707a93a6c58c26",
+      "bytes": 1071
+    },
+    {
+      "path": "optimized/gates/precheck_race_zero_write.json",
+      "sha256": "151221dce7eb4b0c09dfde75babdd2bde970576995c3ac8db39be5394b1ea19b",
+      "bytes": 1048
+    },
+    {
+      "path": "optimized/gates/multi_slot_fire_execution_conflict.json",
+      "sha256": "47fad2d70cf7af80722f731c47560597ed6b1a8ec8097d4213187d301fe70334",
+      "bytes": 1092
+    },
+    {
+      "path": "optimized/gates/enumeration_truncation.json",
+      "sha256": "e8515caf914734b31bde829876d7e65c841ce69c545feb700922613f06f05e10",
+      "bytes": 1066
+    },
+    {
+      "path": "optimized/gates/draft_read_single_query.json",
+      "sha256": "313404390cf2564f902b99fd7a9f9ce24d36d57e3b55ea3dce6f2936d78c874b",
+      "bytes": 1015
+    }
+  ]
+}

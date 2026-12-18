@@ -14,7 +14,6 @@ import hashlib
 import json
 import math
 import subprocess
-import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -67,6 +66,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "io_tolerance_fraction": 0.0,
     "latency_tolerance_fraction": 0.1,
     "throughput_tolerance_fraction": 0.0,
+    "shared_buffer_reads_absolute_tolerance": 0.0,
+    "db_time_absolute_tolerance_ms": 0.0,
 }
 
 
@@ -447,7 +448,8 @@ def validate_manifest(manifest_path: Path) -> tuple[list[str], dict[str, Any] | 
     if not isinstance(source, Mapping):
         errors.append("manifest.source missing")
     else:
-        if not isinstance(source.get("revision"), str) or not source["revision"].strip() or source["revision"] == "unknown":
+        revision = source.get("revision")
+        if not isinstance(revision, str) or not revision.strip() or revision == "unknown":
             errors.append("manifest.source.revision missing")
         if not isinstance(source.get("digest"), str) or len(str(source.get("digest"))) != 64:
             errors.append("manifest.source.digest invalid")
@@ -601,13 +603,26 @@ def compare_scenario_documents(
     if baseline.get("path_kind") != candidate.get("path_kind"):
         errors.append("baseline and candidate path_kind differ")
         return errors
-    if baseline.get("environment") != candidate.get("environment"):
+    def _runtime_env(document: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in (document.get("environment") or {}).items()
+            if key not in {"source", "workspace"}
+        }
+
+    if _runtime_env(baseline) != _runtime_env(candidate):
         errors.append("baseline and candidate environment differ")
     base = _scenario_summary(baseline)
     cand = _scenario_summary(candidate)
     io_tol = float(policy.get("io_tolerance_fraction", 0.0))
+    reads_floor = float(policy.get("shared_buffer_reads_absolute_tolerance", 0.0))
+    db_time_floor = float(policy.get("db_time_absolute_tolerance_ms", 0.0))
     for key in NORMALIZED_KEYS:
         limit = base["normalized"][key] * (1.0 + io_tol) + 1e-9
+        if key == "shared_buffer_reads":
+            limit += max(0.0, reads_floor)
+        if key == "db_time_ms":
+            limit += max(0.0, db_time_floor)
         if cand["normalized"][key] > limit:
             errors.append(
                 f"normalized {key} regressed: baseline={base['normalized'][key]:.6g} "

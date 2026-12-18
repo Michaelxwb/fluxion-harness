@@ -434,7 +434,7 @@ class ScheduleReadService:
                 ScheduleFire.schedule_id == TaskSchedule.id,
                 ScheduleFire.is_deleted.is_(False),
             )
-            .order_by(ScheduleFire.scheduled_at.desc(), ScheduleFire.id.desc())
+            .order_by(ScheduleFire.scheduled_at.desc())
             .limit(1)
             .lateral("latest_fire")
         )

@@ -1,0 +1,136 @@
+{
+  "collection_origin": "real",
+  "synthetic": false,
+  "captured_at": "2026-12-18T21:28:23.420254+00:00",
+  "environment": {
+    "pg_version": "15.x",
+    "isolated": "tests.acceptance.datastores"
+  },
+  "notes": "real isolated PostgreSQL migration upgrade/downgrade/rollback verification for 0071/0072",
+  "steps": [
+    {
+      "step": "upgrade_head",
+      "command": [
+        "uv",
+        "run",
+        "python",
+        "migrations/db_migrate.py",
+        "-c",
+        "/tmp/task017-alembic.ini",
+        "upgrade",
+        "head"
+      ],
+      "returncode": 0,
+      "stderr_tail": "db_migrate: ini=/private/tmp/task017-alembic.ini target=postgresql+asyncpg://muad:***@localhost:5432/muad_acc_709ec22c82 cmd=upgrade head\n",
+      "schema": {
+        "version": "0072",
+        "lease_columns": [
+          "fire_lease_owner",
+          "fire_lease_until"
+        ],
+        "indexes": [
+          "ix_task_schedule_draft_retention",
+          "ix_task_schedule_invalid"
+        ]
+      }
+    },
+    {
+      "step": "downgrade_0070",
+      "command": [
+        "uv",
+        "run",
+        "python",
+        "migrations/db_migrate.py",
+        "-c",
+        "/tmp/task017-alembic.ini",
+        "downgrade",
+        "0070"
+      ],
+      "returncode": 0,
+      "stderr_tail": "db_migrate: ini=/private/tmp/task017-alembic.ini target=postgresql+asyncpg://muad:***@localhost:5432/muad_acc_709ec22c82 cmd=downgrade 0070\n",
+      "schema": {
+        "version": "0070",
+        "lease_columns": [],
+        "indexes": []
+      }
+    },
+    {
+      "step": "upgrade_0071",
+      "command": [
+        "uv",
+        "run",
+        "python",
+        "migrations/db_migrate.py",
+        "-c",
+        "/tmp/task017-alembic.ini",
+        "upgrade",
+        "0071"
+      ],
+      "returncode": 0,
+      "stderr_tail": "db_migrate: ini=/private/tmp/task017-alembic.ini target=postgresql+asyncpg://muad:***@localhost:5432/muad_acc_709ec22c82 cmd=upgrade 0071\n",
+      "schema": {
+        "version": "0071",
+        "lease_columns": [
+          "fire_lease_owner",
+          "fire_lease_until"
+        ],
+        "indexes": [
+          "ix_task_schedule_invalid"
+        ]
+      }
+    },
+    {
+      "step": "downgrade_0070_rollback",
+      "command": [
+        "uv",
+        "run",
+        "python",
+        "migrations/db_migrate.py",
+        "-c",
+        "/tmp/task017-alembic.ini",
+        "downgrade",
+        "0070"
+      ],
+      "returncode": 0,
+      "stderr_tail": "db_migrate: ini=/private/tmp/task017-alembic.ini target=postgresql+asyncpg://muad:***@localhost:5432/muad_acc_709ec22c82 cmd=downgrade 0070\n",
+      "schema": {
+        "version": "0070",
+        "lease_columns": [],
+        "indexes": []
+      }
+    },
+    {
+      "step": "upgrade_head_restore",
+      "command": [
+        "uv",
+        "run",
+        "python",
+        "migrations/db_migrate.py",
+        "-c",
+        "/tmp/task017-alembic.ini",
+        "upgrade",
+        "head"
+      ],
+      "returncode": 0,
+      "stderr_tail": "db_migrate: ini=/private/tmp/task017-alembic.ini target=postgresql+asyncpg://muad:***@localhost:5432/muad_acc_709ec22c82 cmd=upgrade head\n",
+      "schema": {
+        "version": "0072",
+        "lease_columns": [
+          "fire_lease_owner",
+          "fire_lease_until"
+        ],
+        "indexes": [
+          "ix_task_schedule_draft_retention",
+          "ix_task_schedule_invalid"
+        ]
+      }
+    }
+  ],
+  "failures": [],
+  "passed": true,
+  "rollback_steps": [
+    "downgrade head -> 0070 removes 0072 draft retention index and 0071 lease columns + invalid index",
+    "redeploy previous Worker/Console images (null lease columns compatible during code rollback before schema downgrade)",
+    "re-upgrade head restores 0072 retention index and 0071 lease columns + invalid index"
+  ]
+}

@@ -29,9 +29,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import asyncpg  # noqa: E402
 import redis as redis_sync  # noqa: E402
-import sqlalchemy as sa  # noqa: E402
+import verify_scheduled_task_hardening_baseline as baseline_verifier  # noqa: E402
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot  # noqa: E402
-from muad_agent_worker.application.schedule_admission import build_snapshot  # noqa: E402
 from muad_agent_worker.infrastructure.models.task import (  # noqa: E402
     ScheduleFire,
     TaskSchedule,
@@ -48,12 +47,10 @@ from muad_contracts import (  # noqa: E402
     ScheduleMemoryMaterials,
     ScheduleModelMaterials,
 )
-from muad_contracts.platform_settings import PlatformSettings  # noqa: E402
 from sqlalchemy import event  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
-from tests.acceptance.datastores import create_datastore, drop_datastore  # noqa: E402
 
-import verify_scheduled_task_hardening_baseline as baseline_verifier  # noqa: E402
+from tests.acceptance.datastores import create_datastore, drop_datastore  # noqa: E402
 
 TENANT_PREFIX = "baseline-scheduled-"
 REPEATS = 2
@@ -312,6 +309,9 @@ async def _measure_repeat(
     path_kind: str,
     repeats: int,
     tenant_prefix: str,
+    align_due: bool = False,
+    warmup_repeats: int = 0,
+    warmup_occurrences: bool = False,
 ) -> dict[str, Any]:
     engine = create_async_engine(database_url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -328,7 +328,23 @@ async def _measure_repeat(
     event.listen(engine.sync_engine, "begin", on_begin)
     repeat_docs: list[dict[str, Any]] = []
     try:
-        for repeat_index in range(repeats):
+        if warmup_occurrences:
+            warm_tenant = f"{tenant_prefix}warm-{scenario_id}-{uuid.uuid4().hex[:8]}"
+            warm_moment = datetime.now(UTC).replace(microsecond=0)
+            await _seed_schedule(
+                factory,
+                tenant_id=warm_tenant,
+                owner_user_id=uuid.uuid4(),
+                agent_id=uuid.uuid4(),
+                moment=warm_moment,
+            )
+            await SchedulerLoop(
+                factory,
+                _MaterialsClient(warm_moment),
+                settings=SharedSettings(),
+                settings_client=_SettingsClient(_settings_for(True)),
+            ).run_once(now=warm_moment + timedelta(seconds=1))
+        for repeat_index in range(warmup_repeats + repeats):
             tenant_id = f"{tenant_prefix}{scenario_id}-{repeat_index}-{uuid.uuid4().hex[:8]}"
             owner_ids = [uuid.uuid4() for _ in range(10)]
             agent_ids = [uuid.uuid4() for _ in range(10)]
@@ -339,10 +355,18 @@ async def _measure_repeat(
                 await pg_conn.execute("SELECT 1")
                 before_stats = await _pg_stats_snapshot(pg_conn)
                 moment = datetime.now(UTC).replace(microsecond=0)
+                if align_due:
+                    moment = (datetime.now(UTC) + timedelta(seconds=3)).replace(
+                        microsecond=0
+                    )
                 schedule_specs: list[tuple[uuid.UUID, uuid.UUID, datetime]] = []
                 if scenario_id == "single_low":
                     for _ in range(5):
-                        tick = datetime.now(UTC).replace(microsecond=0)
+                        tick = (
+                            moment
+                            if align_due
+                            else datetime.now(UTC).replace(microsecond=0)
+                        )
                         schedule_specs.append(
                             (tenant_id, owner_ids[0], agent_ids[0], tick)
                         )
@@ -361,7 +385,11 @@ async def _measure_repeat(
                         )
                 elif scenario_id == "skip_quota":
                     for index in range(5):
-                        tick = datetime.now(UTC).replace(microsecond=0)
+                        tick = (
+                            moment
+                            if align_due
+                            else datetime.now(UTC).replace(microsecond=0)
+                        )
                         schedule_specs.append(
                             (tenant_id, owner_ids[index], agent_ids[index], tick)
                         )
@@ -382,6 +410,10 @@ async def _measure_repeat(
                 # Seeding is outside the measured window.
                 stats["sql_calls"] = 0
                 stats["transactions"] = 0
+                if align_due:
+                    delay = (moment - datetime.now(UTC)).total_seconds()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
                 before_stats = await _pg_stats_snapshot(pg_conn)
 
                 materials = _MaterialsClient(moment)
@@ -440,9 +472,11 @@ async def _measure_repeat(
                     "p99_latency_ms": _p95(latencies, 99),
                 }
                 denominator = succeeded if path_kind == "normal" else skipped_occurrences
+                if repeat_index < warmup_repeats:
+                    continue
                 repeat_docs.append(
                     {
-                        "repeat": repeat_index + 1,
+                        "repeat": repeat_index - warmup_repeats + 1,
                         "tenant_id": tenant_id,
                         "occurrences_succeeded": succeeded,
                         "occurrences_skipped": skipped_occurrences,

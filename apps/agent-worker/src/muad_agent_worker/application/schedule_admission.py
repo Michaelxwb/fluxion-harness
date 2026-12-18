@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -66,7 +66,7 @@ from muad_contracts.memory import MemoryCardinality, MemoryPriority, ScopeState
 from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
 from pydantic import ValidationError
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.task import (
@@ -195,6 +195,49 @@ async def load_revision_delivery(
         delivery_channel=channel if isinstance(channel, str) and channel else None,
         route_active=channel is not None,
     )
+
+
+async def load_revision_deliveries(
+    session: AsyncSession,
+    *,
+    items: Sequence[tuple[str, UUID, UUID]],
+) -> dict[tuple[str, UUID, UUID], RevisionDelivery]:
+    """一批评领候选一次查询取出 Revision 与冻结路由，键按 (tenant, schedule, revision)。"""
+    unique = sorted(set(items), key=lambda item: (item[0], str(item[1]), str(item[2])))
+    if not unique:
+        return {}
+    rows = (
+        await session.execute(
+            select(TaskScheduleRevision, DeliveryRoute.channel)
+            .select_from(TaskScheduleRevision)
+            .outerjoin(
+                DeliveryRoute,
+                and_(
+                    DeliveryRoute.tenant_id == TaskScheduleRevision.tenant_id,
+                    DeliveryRoute.id == TaskScheduleRevision.delivery_route_id,
+                    DeliveryRoute.is_deleted.is_(False),
+                    DeliveryRoute.status == "ACTIVE",
+                ),
+            )
+            .where(
+                tuple_(
+                    TaskScheduleRevision.tenant_id,
+                    TaskScheduleRevision.schedule_id,
+                    TaskScheduleRevision.id,
+                ).in_(unique),
+                TaskScheduleRevision.is_deleted.is_(False),
+            )
+        )
+    ).all()
+    result: dict[tuple[str, UUID, UUID], RevisionDelivery] = {}
+    for revision, channel in rows:
+        key = (revision.tenant_id, revision.schedule_id, revision.id)
+        result[key] = RevisionDelivery(
+            revision=revision,
+            delivery_channel=channel if isinstance(channel, str) and channel else None,
+            route_active=channel is not None,
+        )
+    return result
 
 
 def delivery_error_for_revision(

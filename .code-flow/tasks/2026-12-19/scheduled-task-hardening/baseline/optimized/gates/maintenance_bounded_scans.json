@@ -1,0 +1,39 @@
+{
+  "collection_origin": "real",
+  "synthetic": false,
+  "gate_id": "maintenance_bounded_scans",
+  "environment": {
+    "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
+    "redis_version": "6.2.20",
+    "redis_role": "master",
+    "os": "macOS-27.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 15,
+    "python": "3.12.13",
+    "source": {
+      "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
+      "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+      "git_dirty": true
+    },
+    "workspace": {
+      "digest": "406d48592d98dda2b55d37a30d236b0cb908762df20a7e053040a7590e5a8a8a",
+      "git_dirty": true
+    }
+  },
+  "source": {
+    "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
+    "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+    "git_dirty": true
+  },
+  "notes": "real isolated PostgreSQL/Redis collection",
+  "full_outage_scanning_owners": [
+    "pod-0"
+  ],
+  "full_outage_scans": 2,
+  "full_outage_cycle_cap": 6,
+  "lock_held_between_cycles": true,
+  "lock_released_after_cancel": true,
+  "staggered_ticks_bounded": true,
+  "partial_partition_runners": 2,
+  "redis_down": true
+}

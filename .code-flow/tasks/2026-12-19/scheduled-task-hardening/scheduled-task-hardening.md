@@ -1197,12 +1197,12 @@
   - concurrency-reliability PASS exit=0
 ## TASK-017: 性能专项 S-11 完整 A/B、EXPLAIN、吞吐/P95/P99 与 11 项硬门禁证据
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001, TASK-016
 - **Source**: scheduled-task-hardening.backend.design.md#2.5.3 性能门禁（硬条件/分层执行/判定口径）, #3.7.3 性能设计, #4.4 数据迁移; PRD NFR-PERF-01/RULE-13
 - **Scenarios**: S-07, S-10, S-11, E-04, E-05, E-06, B-01
 - **Spec-Refs**: test/harness-test#RULE-test-001, time/harness-time#RULE-001, time/harness-time#RULE-002, persistence/harness-data#RULE-data-001
-- **Paths**: scripts/run_required_pytest.py, scripts/verify_scheduled_task_hardening_gate.py, .code-flow/tasks/2026-12-19/scheduled-task-hardening/baseline/**, .code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/**, tests/agent_worker/test_scheduled_task_hardening_gate.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, tests/test_configuration_inventory.py
+- **Paths**: scripts/run_required_pytest.py, scripts/verify_scheduled_task_hardening_gate.py, scripts/verify_scheduled_task_hardening_baseline.py, .code-flow/tasks/2026-12-19/scheduled-task-hardening/baseline/**, .code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/**, tests/agent_worker/test_scheduled_task_hardening_gate.py, tests/agent_worker/test_schedule_precheck_batch.py, tests/agent_worker/test_scheduled_v2_last_fires.py, tests/test_configuration_inventory.py, docs/configuration-inventory.csv, docs/configuration-inventory.md, apps/agent-worker/src/muad_agent_worker/application/schedule_admission.py, apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py, apps/agent-worker/src/muad_agent_worker/application/schedule_read.py, apps/agent-worker/src/muad_agent_worker/scheduler/fire.py, apps/agent-worker/src/muad_agent_worker/scheduler/service.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -1253,11 +1253,11 @@
 
 ### Checklist
 
-- [ ] 使用 TASK-001 同环境采集能力运行优化后全场景 A/B 与真实 EXPLAIN，保留原始 JSON/分项/环境摘要与 manifest；覆盖三种负载、正常/跳过、多副本/分区/错峰 tick。
-- [ ] 逐项核对 11 项门禁并生成证据：正常 IO 归一化不增加且目标下降（Buffer/WAL/事务/DB 耗时/吞吐齐全）、跳过零解析、空轮询与分区扫描有界（≤1/≤2 每周期）、领取查询计划、最近 Fire 扫描/Buffer、批量端到端延迟、租约超时、预检竞争、多槽冲突、枚举截断、Draft 单查询。
-- [ ] 实现并运行显式门禁校验脚本，验证缺样/环境不一致/合成冒充/退化均非零失败；复用 `run_required_pytest.py` 严门禁与基线校验器核验执行/failed/skipped 计数（skip/缺库/缺迁移=ENV_BLOCKED，不得通过）；运行合成比较器测试与配置清单测试（`scripts/regen_config_inventory.py` 同步如有必要）。
-- [ ] 验证迁移 0071 升级/降级与索引决策证据、回滚步骤；保存 gate manifest/证据摘要；若任何门禁失败，回退方案/修复后重测，不得 skip。
-- [ ] 记录测试/门禁命令与完整结果，提交最终性能证据供 TASK-018 复核。
+- [x] 使用 TASK-001 同环境采集能力运行优化后全场景 A/B 与真实 EXPLAIN，保留原始 JSON/分项/环境摘要与 manifest；覆盖三种负载、正常/跳过、多副本/分区/错峰 tick。
+- [x] 逐项核对 11 项门禁并生成证据：正常 IO 归一化不增加且目标下降（Buffer/WAL/事务/DB 耗时/吞吐齐全）、跳过零解析、空轮询与分区扫描有界（≤1/≤2 每周期）、领取查询计划、最近 Fire 扫描/Buffer、批量端到端延迟、租约超时、预检竞争、多槽冲突、枚举截断、Draft 单查询。
+- [x] 实现并运行显式门禁校验脚本，验证缺样/环境不一致/合成冒充/退化均非零失败；复用 `run_required_pytest.py` 严门禁与基线校验器核验执行/failed/skipped 计数（skip/缺库/缺迁移=ENV_BLOCKED，不得通过）；运行合成比较器测试与配置清单测试（`scripts/regen_config_inventory.py` 同步如有必要）。
+- [x] 验证迁移 0071 升级/降级与索引决策证据、回滚步骤；保存 gate manifest/证据摘要；若任何门禁失败，回退方案/修复后重测，不得 skip。
+- [x] 记录测试/门禁命令与完整结果，提交最终性能证据供 TASK-018 复核。
 
 ### Spec Delta
 
@@ -1268,13 +1268,17 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T20:52:28.944Z] started tests=ba40fe96d422
+- [2026-12-19] 真实 A/B 门禁采集与证据驱动优化：拆分领取 SQL（正常到期 vs 空 revision 坏行，避免坏行部分索引拖累）、合并权威配额与重叠查询/预检聚合、批读 Revision/渠道、Fire+Execution 单语句插入、SchedulerLoop 短事务串行化（Console 准入仍并发）、最近 Fire 去除冗余 id tiebreaker；gate manifest/raw/真实 EXPLAIN/迁移回滚/证据摘要写入 `baseline/`、`evidence/task-017-performance-gate-evidence.json`、`evidence/task-017-migration-rollback.json`、`evidence/task-017-gate-junit.xml`
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T21:29:13.574Z PASS commands=2/2 executed=2 deduped=0 elapsed=13827ms tests=ba40fe96d422 head=b7754546f683 dirty=1
+  - perf-gate-scheduled-hardening PASS exit=0
+  - gate-comparator-synthetic PASS exit=0
 ## TASK-018: 最终功能验收（真实模型、自然触发、更新 Key、场景与证据收口）
 
 - **Status**: draft
