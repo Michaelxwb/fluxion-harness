@@ -279,6 +279,7 @@ from .scheduling import (
     ToolPolicy,
     derive_schedule_mode,
     parse_schedule_payload,
+    validate_cron_expression,
 )
 from .skill_invocation import SkillInvocationContract
 from .snapshot import (
@@ -502,6 +503,7 @@ __all__ = [
     "schedule_snapshot_bytes",
     "schedule_snapshot_hash",
     "derive_schedule_mode",
+    "validate_cron_expression",
     "parse_schedule_payload",
     "snapshot_hash",
     "AgenticBudget",

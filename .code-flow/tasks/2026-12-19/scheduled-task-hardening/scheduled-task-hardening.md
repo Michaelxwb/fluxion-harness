@@ -344,7 +344,7 @@
   - mode-model-dependencies PASS exit=0
 ## TASK-005: 共享契约与设置基础（CRON 校验器、预览依赖标签、Draft 保留与调度配置）
 
-- **Status**: draft
+- **Status**: done
 - **Depends**: TASK-001
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 形态 C 接口, #3.5, #3.2 决策记录; PRD FEAT-05/12/13/14; RULE-05/12/13; OQ-06
 - **Scenarios**: S-04, S-08, S-09, S-11
@@ -389,11 +389,11 @@
 
 ### Checklist
 
-- [ ] 实现 `validate_cron_expression` 与 `Recurrence` validator；contracts 引入 croniter 依赖并更新 uv.lock，验证与既有 croniter 实例兼容。
-- [ ] 增加 `SchedulePreview.dependency_labels`；更新 scheduling/resolve 契约注释语义（credential revision、summary_model 形状、非 AGENTIC 身份）。
-- [ ] 增加 `ScheduleSettings.max_draft_history_days` 并同步 Console catalog 与前端 i18n 文案；补设置契约测试。
-- [ ] 增加 `SharedSettings.scheduler_admission_concurrency` / `scheduler_fire_lease_sec`（含合理默认/范围），运行配置清单再生与测试，确认 `docs/configuration-inventory.*` 同步。
-- [ ] 补契约测试矩阵并确保现有 contracts/settings/configuration-inventory 套件通过。
+- [x] 实现 `validate_cron_expression` 与 `Recurrence` validator；contracts 引入 croniter 依赖并更新 uv.lock，验证与既有 croniter 实例兼容。
+- [x] 增加 `SchedulePreview.dependency_labels`；更新 scheduling/resolve 契约注释语义（credential revision、summary_model 形状、非 AGENTIC 身份）。
+- [x] 增加 `ScheduleSettings.max_draft_history_days` 并同步 Console catalog 与前端 i18n 文案；补设置契约测试。
+- [x] 增加 `SharedSettings.scheduler_admission_concurrency` / `scheduler_fire_lease_sec`（含合理默认/范围），运行配置清单再生与测试，确认 `docs/configuration-inventory.*` 同步。
+- [x] 补契约测试矩阵并确保现有 contracts/settings/configuration-inventory 套件通过。
 
 ### Spec Delta
 
@@ -404,13 +404,15 @@
 ### Log
 
 - [2026-12-19] created
+- [2026-12-18T18:15:09.669Z] started tests=799047739d4b
 
 ### Verification
 
 - 尚未执行
 
 ---
-
+- 2026-12-18T18:21:24.257Z PASS commands=1/1 executed=1 deduped=0 elapsed=61544ms tests=799047739d4b head=f5248db47ab1 dirty=1
+  - contracts-foundation PASS exit=0
 ## TASK-006: CRON 严格五段校验在所有入口统一
 
 - **Status**: draft

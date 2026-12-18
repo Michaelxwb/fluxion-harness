@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from croniter import CroniterBadCronError, CroniterBadDateError, croniter
 from pydantic import (
     AwareDatetime,
     ConfigDict,
@@ -70,6 +72,25 @@ from .tool_runtime import TaskToolOperationOwner
 SNAPSHOT_HASH_PATTERN = r"^sha256:[0-9a-f]{64}$"
 #: Revision 的 tool_allowlist 条目来源：MCP 或 Skill 工具。
 ToolSource = Literal["MCP", "SKILL"]
+_CRON_PROBE_TIME = datetime(2026, 1, 1, tzinfo=UTC)
+_CRON_ALLOWED_CHARS = frozenset("0123456789*,/-")
+
+
+def validate_cron_expression(value: str) -> str:
+    """严格五段标准 CRON：仅数字/*/,/-//，且必须存在可计算的下一次计划槽。"""
+    if not isinstance(value, str):
+        raise ValueError("cron expression must be a string")
+    normalized = " ".join(value.strip().split())
+    parts = normalized.split(" ")
+    if len(parts) != 5 or any(
+        not part or any(char not in _CRON_ALLOWED_CHARS for char in part) for part in parts
+    ):
+        raise ValueError("cron expression must have 5 standard fields")
+    try:
+        croniter(normalized, _CRON_PROBE_TIME).get_next(datetime)
+    except (CroniterBadCronError, CroniterBadDateError, ValueError) as exc:
+        raise ValueError(f"cron expression has no valid next occurrence: {value}") from exc
+    return normalized
 
 
 class Recurrence(ContractModel):
@@ -80,6 +101,11 @@ class Recurrence(ContractModel):
     cron: str | None = Field(default=None, min_length=5, max_length=128)
     run_at: AwareDatetime | None = None
     timezone: str = Field(min_length=1, max_length=64)
+
+    @field_validator("cron")
+    @classmethod
+    def _validate_cron(cls, value: str | None) -> str | None:
+        return validate_cron_expression(value) if value is not None else None
 
     @field_validator("timezone")
     @classmethod
@@ -505,6 +531,8 @@ class SchedulePreview(ContractModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     reason: str = Field(default="", max_length=2000)
     dependencies: list[str] = Field(default_factory=list)
+    #: 依赖的业务名称（不输出内部 key/UUID）；旧端缺失时为空列表。
+    dependency_labels: list[str] = Field(default_factory=list)
     budget: dict[str, Any] = Field(default_factory=dict)
     #: 只有 UPDATE Draft 才有：CREATE 没有「之前」，空列表就是「没有旧配置可比」。
     diff: list[ScheduleDiffEntry] = Field(default_factory=list)
@@ -1122,6 +1150,12 @@ class SnapshotAgent(ContractModel):
 
 
 class SnapshotModel(ContractModel):
+    """冻结模型材料。
+
+    `deployment_id`/`base_url` 仅 AGENTIC 解析；`pool_members[].revision` 是成员凭据版本；
+    `summary_model` 非空时必须是完整 SnapshotModel 形状（含可执行成员与 `model_json`）。
+    """
+
     id: UUID
     revision: int = Field(ge=1)
     deployment_id: UUID | None = None
@@ -1341,6 +1375,7 @@ __all__ = [
     "ToolPolicy",
     "derive_schedule_mode",
     "parse_schedule_payload",
+    "validate_cron_expression",
     "FORBIDDEN_SNAPSHOT_KEYS",
     "SCHEDULE_SNAPSHOT_SCHEMA_VERSION",
     "SnapshotAgent",

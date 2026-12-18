@@ -2377,6 +2377,7 @@
   "settings.field.schedule.max_concurrent_agentic_executions_per_user": "每人并发 Agentic 执行上限",
   "settings.field.schedule.max_fire_history_days": "Fire 历史保留天数",
   "settings.field.schedule.max_execution_history_days": "执行历史保留天数",
+  "settings.field.schedule.max_draft_history_days": "Draft 历史保留天数",
   "settings.field.schedule.max_snapshot_bytes": "Snapshot 大小上限",
   "settings.field.schedule.confirmation_ttl_sec": "Draft 确认有效期",
   "settings.effect.schedule_draft": "新建或修改 Schedule 的 Draft 校验生效；已创建的任务保留原配置",

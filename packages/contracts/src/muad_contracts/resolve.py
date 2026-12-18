@@ -124,7 +124,9 @@ class ScheduleModelMaterials(ContractModel):
     `base_url` 来自本次选中的成员凭据（非密）；`api_key` 永不进入本结构。
     `pool_members[].revision` 是成员凭据的 `model_credential.revision`，不是成员关系
     `model_deployment.revision`；API-09 按同一字段核对冻结引用，因此两者必须同源。
-    REMINDER 不依赖 Model/凭据，`deployment_id`/`base_url` 显式为空。
+    `summary_model` 为完整 SnapshotModel 形状（含 `deployment_id`/`model_json`/成员池）。
+    SKILL/REMINDER 只冻结模型身份：`pool_members=[]`、`summary_model=None`、
+    `deployment_id`/`base_url` 为空。
     """
 
     id: UUID

@@ -210,6 +210,10 @@ class SharedSettings(BaseSettings):
     batch_platform_limit: int = Field(default=16, ge=1)
     scheduler_poll_interval_sec: int = Field(default=10, ge=1)
     scheduler_batch_size: int = Field(default=100, ge=1)
+    #: 同批到期 Schedule 的并行准入上限；领取量不超过批次与该并发上限的较小值。
+    scheduler_admission_concurrency: int = Field(default=8, ge=1, le=256)
+    #: Fire 准入租约时长；预算覆盖读取/预检/Console 准入/写锁等待，不自动续租。
+    scheduler_fire_lease_sec: int = Field(default=120, ge=30, le=3600)
     task_deadline_sweep_interval_sec: int = Field(default=30, ge=1)
     delivery_poll_interval_sec: int = Field(default=5, ge=1)
     delivery_batch_size: int = Field(default=20, ge=1)

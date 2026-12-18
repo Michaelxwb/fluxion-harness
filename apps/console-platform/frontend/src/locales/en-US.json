@@ -2377,6 +2377,7 @@
   "settings.field.schedule.max_concurrent_agentic_executions_per_user": "Concurrent agentic executions per user",
   "settings.field.schedule.max_fire_history_days": "Fire history retention (days)",
   "settings.field.schedule.max_execution_history_days": "Execution history retention (days)",
+  "settings.field.schedule.max_draft_history_days": "Draft history retention (days)",
   "settings.field.schedule.max_snapshot_bytes": "Snapshot size limit",
   "settings.field.schedule.confirmation_ttl_sec": "Draft confirmation TTL",
   "settings.effect.schedule_draft": "Applies when a schedule draft is validated or confirmed; existing schedules keep their configuration",

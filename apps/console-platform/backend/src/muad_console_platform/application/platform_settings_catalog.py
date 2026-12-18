@@ -161,6 +161,7 @@ _FIELD_META: dict[str, dict[str, Any]] = {
     "schedule.max_snapshot_bytes": {"effect_key": "settings.effect.schedule_fire"},
     "schedule.max_fire_history_days": {"effect_key": "settings.effect.next_cleanup"},
     "schedule.max_execution_history_days": {"effect_key": "settings.effect.next_cleanup"},
+    "schedule.max_draft_history_days": {"effect_key": "settings.effect.next_cleanup"},
 }
 
 #: 非本页管理的项（`.env` + 重启 / 资源页面 / 代码）的归属说明。
