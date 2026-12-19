@@ -63,6 +63,26 @@ def _facts(*, reason_status="NO_PROGRESS", error_code="RUN_NO_PROGRESS", records
                 no_progress_source_call_id=source,
             ),
         )
+    if reason_status == "COMPLETED" and records:
+        record = records[-1]
+        if record.business_status == "FAILED":
+            snapshot = replace(
+                snapshot,
+                failure_state=replace(
+                    snapshot.failure_state,
+                    pending_ordinary_failure=FailureEvidence(
+                        tool=record.tool_name,
+                        tool_call_id=record.tool_call_id or "",
+                        status=record.business_status,
+                        code=record.error_code or "TOOL_FAILED",
+                        message=record.error_message or "",
+                        failure_layer=record.failure_layer or "",
+                        exit_code=record.exit_code,
+                        retryable=record.retryable,
+                        evidence_preview=record.evidence_preview,
+                    ),
+                ),
+            )
     return build_finalization_facts(
         error_code=error_code,
         snapshot=snapshot,
@@ -1092,3 +1112,51 @@ def test_platform_error_is_preferred_over_skill_invocation_noise() -> None:
     assert "9002" in body and "权限" in body
     assert "CHANNEL_MISMATCH" not in body
     assert "具体原因尚无法确认" not in body
+
+
+def test_pending_disclosure_prefers_unresolved_failure_over_last_diagnostic() -> None:
+    output_failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="call-skill",
+        status="FAILED",
+        code="SKILL_STDOUT_LIMIT",
+        message="stdout limit",
+        failure_layer="CONTENT",
+        evidence_preview="",
+    )
+    ordinary_failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="call-auth",
+        status="FAILED",
+        code="PLATFORM_AUTH_REJECTED",
+        message="auth failed",
+        failure_layer="CONTENT",
+        evidence_preview="PLATFORM_AUTH_REJECTED",
+    )
+    only_output_pending = build_finalization_facts(
+        error_code=None,
+        snapshot=TerminationSnapshot(
+            status="COMPLETED",
+            failure_state=FailureState(
+                last_failure=ordinary_failure,
+                pending_output_failures=(output_failure,),
+            ),
+        ),
+    )
+    disclosure = render_pending_failure(only_output_pending)
+    assert "标准输出或错误输出超过限制" in disclosure
+    assert "登录" not in disclosure
+
+    only_ordinary_pending = build_finalization_facts(
+        error_code=None,
+        snapshot=TerminationSnapshot(
+            status="COMPLETED",
+            failure_state=FailureState(
+                last_failure=output_failure,
+                pending_ordinary_failure=ordinary_failure,
+            ),
+        ),
+    )
+    disclosure = render_pending_failure(only_ordinary_pending)
+    assert "登录" in disclosure
+    assert "标准输出或错误输出超过限制" not in disclosure

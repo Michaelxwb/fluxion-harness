@@ -258,6 +258,8 @@ class BusinessFailureFacts:
     decisive_failure: FailureSummary | None = None
     #: How many times this same failure signature was counted before stopping.
     repeat_count: int = 0
+    #: Unresolved failures from the frozen failure state (ordinary first, then outputs).
+    pending_failures: tuple[FailureSummary, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +330,9 @@ class FinalizationFacts:
                     else None
                 ),
                 "repeat_count": failures.repeat_count,
+                "pending_failures": [
+                    _failure_payload(item) for item in failures.pending_failures
+                ],
             },
             "evidence_status": self.evidence_status,
             "evidence_incomplete": self.evidence_incomplete,
@@ -389,6 +394,17 @@ def build_finalization_facts(
         )
         key = f"{counted.tool}:{code}:{counted.failure_layer}"
         repeat_count = snapshot.failure_state.identical_failures.get(key, 0)
+    pending_summaries: list[FailureSummary] = []
+    if snapshot is not None:
+        failure_state = snapshot.failure_state
+        if failure_state.pending_ordinary_failure is not None:
+            pending = FailureSummary.of_evidence(failure_state.pending_ordinary_failure)
+            if pending is not None:
+                pending_summaries.append(pending)
+        for evidence in failure_state.pending_output_failures:
+            pending = FailureSummary.of_evidence(evidence)
+            if pending is not None:
+                pending_summaries.append(pending)
     return FinalizationFacts(
         termination=termination,
         usage=UsageFacts.of(snapshot),
@@ -400,6 +416,7 @@ def build_finalization_facts(
             source_tool_call_id=source_id,
             decisive_failure=decisive,
             repeat_count=repeat_count,
+            pending_failures=tuple(pending_summaries),
         ),
         evidence_status=_evidence_status(records, bool(failures) or snapshot_failure is not None),
         evidence_incomplete=any(record.output_truncated is True for record in records),

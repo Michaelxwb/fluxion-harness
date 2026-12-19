@@ -4509,14 +4509,8 @@ class RunService:
         self, run: RunRecord, snapshot: TerminationSnapshot, final_text: str,
     ) -> str:
         """正常完成时仍有未解决失败：宿主补一段确定性说明，不信任模型一定会写。"""
+        facts = build_finalization_facts(error_code=None, snapshot=snapshot)
         async with get_session_factory()() as session:
-            facts = await self._finalization_facts(
-                session,
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                error_code=None,
-                snapshot=snapshot,
-            )
             locale = disclosure_locale(
                 final_text, fallback=await frozen_run_locale(session, run)
             )

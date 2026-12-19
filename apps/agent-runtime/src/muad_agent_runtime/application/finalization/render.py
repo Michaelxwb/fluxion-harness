@@ -90,24 +90,26 @@ def disclosure_locale(text: str, *, fallback: str | None = "zh-CN") -> str:
 def render_pending_failure(facts: FinalizationFacts, *, locale: str | None = "zh-CN") -> str:
     """正常完成但仍有未解决失败时，只披露用户能理解的具体原因。"""
     zh = _is_chinese(locale)
-    primary = facts.business_failure_evidence.last_failure
-    if primary is None:
+    pending = facts.business_failure_evidence.pending_failures
+    if not pending:
         return ""
-    hint = _hint(
-        primary.error_code, locale=locale, tool=primary.tool, detail=_hint_detail(primary),
-    )
-    platform = _platform_detail(primary.evidence_preview, zh)
-    if platform:
-        lines = [_msg("finalization.platform_response_label", zh) + platform]
-    elif hint.known and primary.failure_layer == "CONTENT":
-        # Content failures are platform/business answers; tool-wrapper noise stays hidden.
-        lines = [_msg("finalization.note_label", zh) + hint.title]
-    else:
-        # No concrete cause for the user; the run record keeps the technical failure.
-        return ""
-    next_step = hint.next_step if hint.known else _generic_next_step(zh)
-    lines.append(_msg("finalization.next_step_label", zh) + next_step)
-    return _msg("finalization.additional_note_label", zh) + "\n" + "\n".join(lines)
+    for primary in pending:
+        hint = _hint(
+            primary.error_code, locale=locale, tool=primary.tool, detail=_hint_detail(primary),
+        )
+        platform = _platform_detail(primary.evidence_preview, zh)
+        if platform:
+            lines = [_msg("finalization.platform_response_label", zh) + platform]
+        elif hint.known and primary.failure_layer == "CONTENT":
+            # Content failures are platform/business answers; tool-wrapper noise stays hidden.
+            lines = [_msg("finalization.note_label", zh) + hint.title]
+        else:
+            # No concrete cause for the user; try the next unresolved failure.
+            continue
+        next_step = hint.next_step if hint.known else _generic_next_step(zh)
+        lines.append(_msg("finalization.next_step_label", zh) + next_step)
+        return _msg("finalization.additional_note_label", zh) + "\n" + "\n".join(lines)
+    return ""
 
 
 def render_technical_details(

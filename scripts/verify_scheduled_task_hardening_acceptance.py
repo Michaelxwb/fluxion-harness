@@ -70,7 +70,7 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 REQUIRED_SELF_TEST_CASES = (
     "failed_status", "env_blocked_status", "not_run_status",
-    "missing_evidence", "missing_manifest", "secret_leak",
+    "missing_evidence", "missing_manifest", "secret_leak", "s12_kind_mismatch",
 )
 
 
@@ -250,6 +250,10 @@ def _validate_s12_execution_export(
     actual_id = execution.get("id") if isinstance(execution, Mapping) else None
     if not isinstance(actual_id, str) or actual_id != execution_id:
         errors.append(f"{prefix} execution.id does not match evidence execution_id")
+    expected_kind = "RUN" if entry_name == "runtime" else "TASK"
+    actual_kind = execution.get("kind") if isinstance(execution, Mapping) else None
+    if actual_kind != expected_kind:
+        errors.append(f"{prefix} execution.kind must be {expected_kind}")
     failure_evidence = document.get("failure_evidence")
     failures = failure_evidence.get("failures") if isinstance(failure_evidence, Mapping) else None
     matched = isinstance(failures, list) and any(
@@ -804,16 +808,16 @@ def _self_test() -> int:
                         "checksum": "sha256:" + "b" * 64,
                     }
                     execution_exports = {}
-                    for entry_name, execution_id, tool_call_id in (
-                        ("runtime", "task-runtime-1", "call-skill-runtime"),
-                        ("worker", "task-worker-1", "call-skill-worker"),
+                    for entry_name, execution_id, tool_call_id, execution_kind in (
+                        ("runtime", "task-runtime-1", "call-skill-runtime", "RUN"),
+                        ("worker", "task-worker-1", "call-skill-worker", "TASK"),
                     ):
                         relative = f".code-flow/evidence/S-12-{entry_name}-export.json"
                         export_path = root / relative
                         export_path.write_text(
                             json.dumps(
                                 {
-                                    "execution": {"id": execution_id},
+                                    "execution": {"id": execution_id, "kind": execution_kind},
                                     "failure_evidence": {
                                         "failures": [
                                             {
@@ -1002,6 +1006,21 @@ def _self_test() -> int:
                         entry["evidence"] = "scenarios/S-02.json"
                         entry["evidence_sha256"] = _sha256(path)
 
+            def mutate_s12_kind(m: dict[str, Any]) -> None:
+                doc = make_evidence("S-12")
+                export_path = evidence_dir / "S-12-runtime-export.json"
+                export_doc = json.loads(export_path.read_text(encoding="utf-8"))
+                export_doc["execution"]["kind"] = "TASK"
+                export_path.write_text(json.dumps(export_doc), encoding="utf-8")
+                doc["evidence"]["execution_exports"]["runtime"]["sha256"] = _sha256(export_path)
+                scenario_path = evidence_dir / "scenarios/S-12.json"
+                scenario_path.write_text(json.dumps(doc), encoding="utf-8")
+                for entry in m["scenarios"]:
+                    if entry["id"] == "S-12":
+                        entry["evidence"] = "scenarios/S-12.json"
+                        entry["evidence_sha256"] = _sha256(scenario_path)
+
+            failures += negative("s12_kind_mismatch", mutate_s12_kind)
             failures += negative("secret_leak", inject_secret)
             status = "FAILED" if failures else "PASSED"
             summary = {"status": status, "cases": results, "errors": failures}

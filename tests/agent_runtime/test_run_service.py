@@ -6,7 +6,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from muad_agent_core.agent.termination import TerminationSnapshot
+from muad_agent_core.agent.termination import (
+    FailureEvidence,
+    FailureState,
+    TerminationSnapshot,
+)
 from muad_agent_runtime.application import run_service as run_service_module
 from muad_agent_runtime.application.async_tools.continuation_service import (
     ExecutionLeaseLost,
@@ -1074,19 +1078,24 @@ async def test_append_pending_failure_wires_disclosure_and_dedup(
                 '"platform": {"code": "9002", "message": "权限不足"}}}'
             ),
         )
-        facts = build_finalization_facts(
-            error_code=None, snapshot=None, tool_calls=[record],
-        )
-
-        async def fake_facts(*args: Any, **kwargs: Any) -> Any:
-            return facts
-
         async def fake_locale(*args: Any, **kwargs: Any) -> str:
             return "zh-CN"
 
-        monkeypatch.setattr(service, "_finalization_facts", fake_facts)
         monkeypatch.setattr(run_service_module, "frozen_run_locale", fake_locale)
-        snapshot = TerminationSnapshot(status="COMPLETED")
+        snapshot = TerminationSnapshot(
+            status="COMPLETED",
+            failure_state=FailureState(
+                pending_ordinary_failure=FailureEvidence(
+                    tool=record.tool_name,
+                    tool_call_id="c1",
+                    status="FAILED",
+                    code="SKILL_EXECUTION_FAILED",
+                    message="平台取数失败",
+                    failure_layer="CONTENT",
+                    evidence_preview=record.evidence_preview,
+                )
+            ),
+        )
 
         text = await service._append_pending_failure(run, snapshot, "已完成。")
         assert "已完成。" in text
