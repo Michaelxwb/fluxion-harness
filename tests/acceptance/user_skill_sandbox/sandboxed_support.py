@@ -118,6 +118,8 @@ def run_probe(
         "linux/amd64",
         "--security-opt",
         "seccomp=unconfined",
+        "--security-opt",
+        "apparmor=unconfined",
         "-v",
         f"{ROOT}:/repo:ro",
         *docker_args,

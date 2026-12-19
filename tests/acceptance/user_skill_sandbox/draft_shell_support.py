@@ -70,6 +70,8 @@ class DockerBwrapRunner:
             name,
             "--security-opt",
             "seccomp=unconfined",
+            "--security-opt",
+            "apparmor=unconfined",
             "--platform",
             "linux/amd64",
         ]

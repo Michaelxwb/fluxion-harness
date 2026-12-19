@@ -166,6 +166,7 @@ async def test_e401_pipeline_closes_real_reply_on_wait_or_task_accept(
         catalog,
         [("run.created", {}), ("model.started", {}), (terminal, data)],
         expect=expected,
+        wait_finished=True,
     )
     streams = [frame for frame in frames if frame.get("body", {}).get("msgtype") == "stream"]
     assert any("思考中" in frame_text(frame) for frame in streams)
@@ -180,7 +181,12 @@ async def test_e401_pipeline_eof_is_failure_and_closes_reply(
     catalog: MessageCatalog,
 ):
     frames = await _run_once(
-        adapter, probe, catalog, [("run.created", {}), ("model.started", {})], expect="服务暂时中断"
+        adapter,
+        probe,
+        catalog,
+        [("run.created", {}), ("model.started", {})],
+        expect="服务暂时中断",
+        wait_finished=True,
     )
     streams = [frame for frame in frames if frame.get("body", {}).get("msgtype") == "stream"]
     assert streams[-1]["body"]["stream"]["finish"] is True

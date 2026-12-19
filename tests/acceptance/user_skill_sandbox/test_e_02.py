@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,7 +31,18 @@ def _pythonpath() -> str:
 
 
 def _native_bwrap() -> str | None:
-    return shutil.which("bwrap")
+    path = shutil.which("bwrap")
+    if path is None:
+        return None
+    completed = subprocess.run(
+        [path, "--version"], capture_output=True, text=True, check=False, timeout=5
+    )
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", completed.stdout or completed.stderr or "")
+    if completed.returncode != 0 or match is None:
+        return None
+    if tuple(int(part) for part in match.groups()) < (0, 13, 1):
+        return None
+    return path
 
 
 def _docker_binary() -> str | None:
@@ -120,6 +132,8 @@ def _run_in_docker(image: str) -> dict[str, object]:
             _image_platform(docker, image),
             "--security-opt",
             "seccomp=unconfined",
+            "--security-opt",
+            "apparmor=unconfined",
             "-e",
             "PYTHONPATH=/repo/packages/agent-core/src",
             "-v",
