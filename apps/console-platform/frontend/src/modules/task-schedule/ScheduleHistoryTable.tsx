@@ -1,3 +1,4 @@
+import { ExecutionResults } from './ExecutionResults';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -169,24 +170,27 @@ export function ScheduleHistoryTable(props: ScheduleHistoryTableProps) {
                 return '-';
               }
               return (
-                <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
-                  <EntityLink
-                    testId={`fire-execution-${row.fire.fire_id}`}
-                    onClick={() => props.onOpenTask(row.fire.execution_id as string)}
-                  >
-                    {row.fire.execution_id.slice(0, 8)}
-                  </EntityLink>
-                  {row.fire.execution_status ? (
-                    <StatusTag
-                      status={row.fire.execution_status}
-                      options={executionOptions}
-                      fallback={{
-                        color: 'grey',
-                        label: taskStatusLabel(translate, row.fire.execution_status)
-                      }}
-                    />
-                  ) : null}
-                </span>
+                <div>
+                  <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+                    <EntityLink
+                      testId={`fire-execution-${row.fire.fire_id}`}
+                      onClick={() => props.onOpenTask(row.fire.execution_id as string)}
+                    >
+                      {row.fire.execution_id.slice(0, 8)}
+                    </EntityLink>
+                    {row.fire.execution_status ? (
+                      <StatusTag
+                        status={row.fire.execution_status}
+                        options={executionOptions}
+                        fallback={{
+                          color: 'grey',
+                          label: taskStatusLabel(translate, row.fire.execution_status)
+                        }}
+                      />
+                    ) : null}
+                  </span>
+                  <ExecutionResults key={row.fire.execution_id} result={row.fire} />
+                </div>
               );
             }
           }

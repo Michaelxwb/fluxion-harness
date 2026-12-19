@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, fields
 
 import pytest
+from muad_common import SharedSettings
 from muad_console_platform.application.platform_settings_catalog import build_groups
 from muad_contracts.platform_settings import (
     PlatformSettings,
@@ -18,6 +19,7 @@ from muad_contracts.platform_settings import (
     default_platform_settings,
     parse_platform_settings,
 )
+from pydantic import ValidationError
 
 pytestmark = pytest.mark.contract
 
@@ -30,6 +32,7 @@ EXPECTED_LEAVES = {
     "max_concurrent_agentic_executions_per_user",
     "max_fire_history_days",
     "max_execution_history_days",
+    "max_draft_history_days",
     "max_snapshot_bytes",
     "confirmation_ttl_sec",
 }
@@ -49,6 +52,7 @@ def test_schedule_group_defaults_are_declared_in_one_place() -> None:
         "max_concurrent_agentic_executions_per_user": 2,
         "max_fire_history_days": 90,
         "max_execution_history_days": 90,
+        "max_draft_history_days": 30,
         "max_snapshot_bytes": 262144,
         "confirmation_ttl_sec": 900,
     }
@@ -129,7 +133,26 @@ def test_catalog_derives_schedule_fields_from_schema() -> None:
         assert item["effect_key"].startswith("settings.effect.")
     for leaf in ("min_schedule_interval_sec", "confirmation_ttl_sec"):
         assert catalog_fields[f"schedule.{leaf}"]["unit_key"] == "settings.unit.seconds"
-    for leaf in ("max_fire_history_days", "max_execution_history_days"):
+    for leaf in ("max_fire_history_days", "max_execution_history_days", "max_draft_history_days"):
         assert catalog_fields[f"schedule.{leaf}"]["unit_key"] == "settings.unit.days"
     assert catalog_fields["schedule.max_snapshot_bytes"]["unit_key"] == "settings.unit.bytes"
     assert catalog_fields["schedule.max_schedules_per_user"]["min"] == 1
+
+
+def test_shared_scheduler_concurrency_and_fire_lease_are_bounded() -> None:
+    settings = SharedSettings(_env_file=None)
+    assert settings.scheduler_admission_concurrency == 8
+    assert settings.scheduler_fire_lease_sec == 120
+    for field_name, bad in (
+        ("scheduler_admission_concurrency", 0),
+        ("scheduler_admission_concurrency", 257),
+        ("scheduler_fire_lease_sec", 29),
+        ("scheduler_fire_lease_sec", 3601),
+    ):
+        with pytest.raises(ValidationError, match=field_name):
+            SharedSettings(_env_file=None, **{field_name: bad})
+    assert SharedSettings(
+        _env_file=None,
+        scheduler_admission_concurrency=1,
+        scheduler_fire_lease_sec=30,
+    ).scheduler_admission_concurrency == 1

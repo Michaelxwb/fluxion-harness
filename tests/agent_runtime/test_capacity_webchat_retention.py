@@ -51,10 +51,6 @@ from muad_agent_runtime.application.attachments.publication import (
     PUBLISH_EVENT_TYPE,
     PUBLISH_STREAM_TYPE,
 )
-from muad_agent_runtime.application.channel_delivery import (
-    ChannelDeliveryService,
-    DeliveryPolicy,
-)
 from muad_agent_runtime.application.channel_notification_queries import (
     ChannelNotificationQueryService,
     NotificationScope,
@@ -312,9 +308,14 @@ async def _seed_notification(
         run=run,
         kind=KIND_RUN_COMPLETED,
         delivery_key=delivery_key,
-        delivery_state=delivery_state,
     )
     assert receipt is not None, "网页入口会话必须有入箱行"
+    if delivery_state != DELIVERY_NOT_REQUIRED:
+        await session.execute(
+            sa.update(ChannelNotification)
+            .where(ChannelNotification.id == receipt.id)
+            .values(delivery_state=delivery_state)
+        )
     await session.execute(
         sa.update(ChannelNotification)
         .where(ChannelNotification.id == receipt.id)
@@ -326,21 +327,19 @@ async def _seed_notification(
 
 
 async def _mark_delivered(tenant_id: str, delivery_key: str, *, outcome: str) -> None:
-    """真实投递协议：reserve → ack（`DELIVERED`/`UNKNOWN` 都保留首次回执）。"""
-    service = ChannelDeliveryService(
-        get_session_factory, DeliveryPolicy(backoff_base_sec=1, replay_retention_days=30)
-    )
-    attempt_id = uuid.uuid4()
-    lease = await service.reserve(tenant_id=tenant_id, delivery_key=delivery_key, attempt_id=attempt_id)
-    await service.ack(
-        tenant_id=tenant_id,
-        notification_id=lease.notification_id,
-        delivery_key=delivery_key,
-        attempt_id=attempt_id,
-        epoch=lease.lease_epoch,
-        outcome=outcome,  # type: ignore[arg-type]
-        result={"delivered": outcome == "DELIVERED"},
-    )
+    """Direct persisted fact for old channel_notification states (legacy read/cleanup)."""
+    async with get_session_factory()() as session, session.begin():
+        await session.execute(
+            sa.update(ChannelNotification)
+            .where(
+                ChannelNotification.tenant_id == tenant_id,
+                ChannelNotification.delivery_key == delivery_key,
+            )
+            .values(
+                delivery_state=outcome,
+                delivery_result={"delivered": outcome == "DELIVERED"},
+            )
+        )
 
 
 async def _seed_staged_upload(
@@ -1002,18 +1001,21 @@ async def test_b269_notification_retention_keeps_pending_receipts_and_feed_water
             )
         assert ahead.value.code == ErrorCode.CURSOR_AHEAD
 
-    # 隐藏行仍保唯一回执：同键 reserve 命中既有回执，不当成新投递
-    service = ChannelDeliveryService(
-        get_session_factory, DeliveryPolicy(backoff_base_sec=1, replay_retention_days=30)
-    )
-    replay = await service.reserve(
-        tenant_id=tenant.tenant_id, delivery_key=keys["delivered"], attempt_id=uuid.uuid4()
-    )
-    assert replay.reused is True and replay.state == "DELIVERED"
-    unknown_replay = await service.reserve(
-        tenant_id=tenant.tenant_id, delivery_key=keys["unknown"], attempt_id=uuid.uuid4()
-    )
-    assert unknown_replay.reused is True and unknown_replay.state == "UNKNOWN"
+    # 隐藏行仍保留唯一投递事实：直接读存量，不重新发送。
+    async with get_session_factory()() as session:
+        replay_rows = {
+            row.delivery_key: row
+            for row in await session.scalars(
+                sa.select(ChannelNotification).where(
+                    ChannelNotification.tenant_id == tenant.tenant_id,
+                    ChannelNotification.delivery_key.in_(
+                        [keys["delivered"], keys["unknown"]]
+                    ),
+                )
+            )
+        }
+    assert replay_rows[keys["delivered"]].delivery_state == "DELIVERED"
+    assert replay_rows[keys["unknown"]].delivery_state == "UNKNOWN"
 
 
 # --------------------------------------------------------------------------------------

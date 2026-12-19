@@ -33,8 +33,9 @@ from typing import Literal
 import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts import OUTBOUND_CHANNELS, AttachmentRef, ChannelContext
+from muad_contracts import OUTBOUND_CHANNELS, AttachmentRef
 from muad_logging import get_logger
+from muad_message_delivery import run_terminal_key, run_waiting_message_key
 from pydantic import ValidationError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,10 +54,7 @@ from .message_delivery import (
     MESSAGE_KIND_HUMAN_QUESTION,
     MESSAGE_KIND_TERMINAL,
     MessageDeliveryPayload,
-    delivery_target_key,
     enqueue_message_delivery,
-    run_terminal_message_key,
-    run_waiting_message_key,
 )
 
 logger = get_logger(__name__)
@@ -78,45 +76,6 @@ DELIVERY_PENDING = "PENDING"
 #: `channel_notification.delivery_state` 取值（与 0026 的 CHECK 同词表）。
 DELIVERY_STATES = (DELIVERY_PENDING, "DELIVERING", "DELIVERED", "UNKNOWN", DELIVERY_NOT_REQUIRED)
 #: 有真实主动投递能力的机器人通道见 `muad_contracts.OUTBOUND_CHANNELS`（词表定义处只此一处）。
-
-
-def terminal_delivery_state(run: RunRecord) -> str:
-    """Run 终态通知的投递状态：机器人入口写 `PENDING` 出站意图，其余（网页入箱）`NOT_REQUIRED`。
-
-    路由只从 Run 自己持久化的 `channel_json` 读。**没有渠道**（内部/异步 Run）才是合法的
-    网页入箱；有渠道但载荷坏、缺接收方属于内部一致性错误——显式留 ERROR 痕迹，但仍在终态
-    事务内按网页入箱完成（通知判定不得回滚用户的结果）。
-    """
-    if not run.channel_json:
-        return DELIVERY_NOT_REQUIRED
-    try:
-        channel = ChannelContext.model_validate(run.channel_json)
-    except ValidationError:
-        logger.error("run_channel_payload_invalid run_id=%s", run.id)
-        return DELIVERY_NOT_REQUIRED
-    if not channel.external_user_id:
-        logger.error(
-            "run_channel_recipient_missing run_id=%s channel=%s", run.id, channel.type
-        )
-        return DELIVERY_NOT_REQUIRED
-    if channel.type not in OUTBOUND_CHANNELS:
-        return DELIVERY_NOT_REQUIRED
-    return DELIVERY_PENDING
-
-
-def run_terminal_delivery_key(run_id: uuid.UUID) -> str:
-    """Run 终态的稳定交付键：一个 Run 只有一个终态，重投必须命中同一回执。"""
-    return f"run:{run_id}:terminal"
-
-
-def run_waiting_delivery_key(run_id: uuid.UUID, interrupt_id: uuid.UUID) -> str:
-    """待确认的稳定交付键：一次中断一份确认，重投按中断身份命中同一回执。"""
-    return f"run:{run_id}:waiting-input:{interrupt_id}"
-
-
-def task_result_delivery_key(task_id: uuid.UUID) -> str:
-    """Task 结果的稳定交付键：一个 Task 一份结果，重投命中同一回执（与交付契约同形）。"""
-    return f"task:{task_id}:final"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +102,6 @@ async def write_run_notification(
     kind: str,
     delivery_key: str,
     event_id: uuid.UUID | None = None,
-    delivery_state: str | None = None,
     task_id: uuid.UUID | None = None,
     artifact_ids: Sequence[uuid.UUID] = (),
     push_messages: bool = True,
@@ -152,33 +110,21 @@ async def write_run_notification(
 
     返回 `None` 表示该会话没有入口归属（不进网页收件箱）。
 
-    `delivery_state=None` 时按**通知类别 + 入口通道**选择（design §3.6）：Run 终态/待确认在
-    机器人入口写 `PENDING` 出站意图，其余写网页持久入箱 `NOT_REQUIRED`。显式传值时以调用方
-    选择为准（本模块不覆盖调用方的判断）。
-
-    `push_messages=True` 是 Run 终态/等待的**默认生产路径**：先在同事务写 `message_delivery`
-    （唯一 push 状态机），入箱行收窄为 `NOT_REQUIRED`（Web 收件箱）。显式传入
-    `delivery_state=DELIVERY_PENDING` 是旧 channel push 协议的兼容入口（历史协议测试/迁移期），
-    此时不会同时写 message_delivery——新旧两条 push 路径不会在同一次调用里同时生效。
+    `push_messages=True` 是 Run 终态/等待的**唯一生产路径**：先在同事务写
+    `message_delivery`（唯一 push 状态机），网页入箱行固定为 `NOT_REQUIRED`。
     """
-    state = delivery_state
-    if state is None:
-        state = (
-            terminal_delivery_state(run)
-            if kind in (KIND_RUN_COMPLETED, KIND_RUN_WAITING_INPUT)
-            else DELIVERY_NOT_REQUIRED
-        )
+    state = DELIVERY_NOT_REQUIRED
     _validate(kind=kind, delivery_state=state, task_id=task_id)
     attribution = await _entry_id_of(session, run)
     requires_question_push = (
-        push_messages and delivery_state is None and kind == KIND_RUN_WAITING_INPUT
+        push_messages and kind == KIND_RUN_WAITING_INPUT
         and (run.channel_json or {}).get("type") in OUTBOUND_CHANNELS
     )
     if attribution.deleted:
         # 用户删除了会话：收尾中的 Run 仍会走这里，但入箱通知不再产生（口径：删除即收口）。
         logger.warning("run_notification_conversation_deleted run_id=%s kind=%s", run.id, kind)
         return None
-    if requires_question_push and (state != DELIVERY_PENDING or attribution.entry_id is None):
+    if requires_question_push and attribution.entry_id is None:
         logger.error("human_question_delivery_route_missing run_id=%s", run.id)
         raise AppError(
             ErrorCode.COMMON_INTERNAL_ERROR, data={"reason": "human_question_delivery_route_missing"},
@@ -188,12 +134,7 @@ async def write_run_notification(
         # 新会话必带入口；命中这里只可能是历史未归属会话（明确留痕，不静默）。
         logger.warning("run_notification_without_entry run_id=%s kind=%s", run.id, kind)
         return None
-    if (
-        push_messages
-        and delivery_state != DELIVERY_PENDING
-        and state != DELIVERY_NOT_REQUIRED
-        and kind in (KIND_RUN_COMPLETED, KIND_RUN_WAITING_INPUT)
-    ):
+    if push_messages and kind in (KIND_RUN_COMPLETED, KIND_RUN_WAITING_INPUT):
         enqueued = await _enqueue_run_push(
             session,
             run=run,
@@ -203,41 +144,49 @@ async def write_run_notification(
         )
         if requires_question_push and not enqueued:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR, data={"reason": "human_question_not_enqueued"})
-        # push 已由 message_delivery 接手；网页收件箱行不再产生出站意图。
-        state = DELIVERY_NOT_REQUIRED
-    feed_id = await _lock_feed(session, run.tenant_id, run.user_id)
     existing = await _existing_receipt(session, run.tenant_id, delivery_key)
     if existing is not None:
         return existing
-    seq = await _next_seq(session, feed_id)
-    row = ChannelNotification(
-        tenant_id=run.tenant_id,
-        feed_id=feed_id,
-        conversation_id=run.conversation_id,
-        run_id=run.id,
-        user_id=run.user_id,
-        entry_id=entry_id,
-        kind=kind,
-        seq=seq,
-        delivery_key=delivery_key,
-        event_id=event_id,
-        task_id=task_id,
-        artifact_ids=list(artifact_ids),
-        delivery_state=state,
+    feed_id, seq = await _allocate_feed_seq(
+        session, tenant_id=run.tenant_id, user_id=run.user_id
     )
-    session.add(row)
-    await session.flush()
+    inserted = await session.execute(
+        pg_insert(ChannelNotification)
+        .values(
+            tenant_id=run.tenant_id,
+            feed_id=feed_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            user_id=run.user_id,
+            entry_id=entry_id,
+            kind=kind,
+            seq=seq,
+            delivery_key=delivery_key,
+            event_id=event_id,
+            task_id=task_id,
+            artifact_ids=list(artifact_ids),
+            delivery_state=state,
+        )
+        .on_conflict_do_nothing(index_elements=["tenant_id", "delivery_key"])
+        .returning(ChannelNotification.id, ChannelNotification.create_time)
+    )
+    row = inserted.one_or_none()
+    if row is None:
+        existing = await _existing_receipt(session, run.tenant_id, delivery_key)
+        if existing is not None:
+            return existing
+        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
     return RunNotificationReceipt(
         id=row.id,
         seq=seq,
         created=True,
-        entry_id=row.entry_id,
-        conversation_id=row.conversation_id,
-        run_id=row.run_id,
-        user_id=row.user_id,
-        kind=row.kind,
-        event_id=row.event_id,
-        task_id=row.task_id,
+        entry_id=entry_id,
+        conversation_id=run.conversation_id,
+        run_id=run.id,
+        user_id=run.user_id,
+        kind=kind,
+        event_id=event_id,
+        task_id=task_id,
         created_at=row.create_time or datetime.now(UTC),
     )
 
@@ -257,16 +206,16 @@ async def _enqueue_run_push(
     if event_id is None:
         logger.error("run_push_event_missing run_id=%s kind=%s", run.id, kind)
         return False
-    event = await session.scalar(
-        sa.select(CanonicalEvent).where(
+    payload_json = await session.scalar(
+        sa.select(CanonicalEvent.payload_json).where(
             CanonicalEvent.id == event_id,
             CanonicalEvent.tenant_id == run.tenant_id,
         )
     )
-    if event is None:
+    if payload_json is None:
         logger.error("run_push_event_not_found run_id=%s event_id=%s", run.id, event_id)
         return False
-    payload = event.payload_json or {}
+    payload = payload_json or {}
     interrupt_id: uuid.UUID | None = None
     if kind == KIND_RUN_WAITING_INPUT:
         try:
@@ -286,7 +235,7 @@ async def _enqueue_run_push(
             logger.error("run_waiting_question_missing run_id=%s", run.id)
             return False
     else:
-        message_key = run_terminal_message_key(run.id)
+        message_key = run_terminal_key(run.id)
         text = _deliverable_text(payload)
         attachments = await _terminal_attachments(session, run)
         status = str(payload.get("status") or "")
@@ -320,7 +269,6 @@ async def _enqueue_run_push(
             if kind == KIND_RUN_WAITING_INPUT
             else MESSAGE_KIND_TERMINAL
         ),
-        target_key=delivery_target_key(route),
         route=route,
         payload=message_payload,
         message_id=run.input_message_id,
@@ -342,17 +290,18 @@ async def _terminal_attachments(
     session: AsyncSession, run: RunRecord
 ) -> tuple[AttachmentRef, ...]:
     """终态消息附件与 Web 历史同源：最新 ASSISTANT_MESSAGE 的 `attachments`。"""
-    event = await session.scalar(
-        sa.select(CanonicalEvent)
+    payload_json = await session.scalar(
+        sa.select(CanonicalEvent.payload_json)
         .where(
             CanonicalEvent.tenant_id == run.tenant_id,
             CanonicalEvent.run_id == run.id,
             CanonicalEvent.event_type == "ASSISTANT_MESSAGE",
+            CanonicalEvent.is_deleted.is_(False),
         )
         .order_by(CanonicalEvent.seq.desc())
         .limit(1)
     )
-    raw = (event.payload_json or {}).get("attachments") if event is not None else None
+    raw = (payload_json or {}).get("attachments")
     if not isinstance(raw, list):
         return ()
     attachments: list[AttachmentRef] = []
@@ -466,34 +415,23 @@ async def _existing_receipt(
     )
 
 
-async def _lock_feed(session: AsyncSession, tenant_id: str, user_id: uuid.UUID) -> uuid.UUID:
-    """注册（首次写入）并锁住该用户的 feed 行；锁序上它必须晚于 Conversation/Run 行锁。"""
-    await session.execute(
-        pg_insert(ChannelNotificationFeed)
-        .values(tenant_id=tenant_id, user_id=user_id)
-        .on_conflict_do_nothing(index_elements=["tenant_id", "user_id"])
-    )
-    feed_id = await session.scalar(
-        sa.select(ChannelNotificationFeed.id)
-        .where(
-            ChannelNotificationFeed.tenant_id == tenant_id,
-            ChannelNotificationFeed.user_id == user_id,
+async def _allocate_feed_seq(
+    session: AsyncSession, *, tenant_id: str, user_id: uuid.UUID
+) -> tuple[uuid.UUID, int]:
+    """单条 UPSERT 注册 feed 并分配下一个提交序号（无 SELECT FOR UPDATE 串行竞争）。"""
+    row = (
+        await session.execute(
+            pg_insert(ChannelNotificationFeed)
+            .values(tenant_id=tenant_id, user_id=user_id, last_seq=1)
+            .on_conflict_do_update(
+                index_elements=["tenant_id", "user_id"],
+                set_={
+                    "last_seq": sa.literal_column("runtime.channel_notification_feed.last_seq") + 1,
+                    "update_time": sa.func.now(),
+                },
+            )
+            .returning(ChannelNotificationFeed.id, ChannelNotificationFeed.last_seq)
         )
-        .with_for_update()
-    )
-    if feed_id is None:
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-    return feed_id
+    ).one()
+    return uuid.UUID(str(row.id)), int(row.last_seq)
 
-
-async def _next_seq(session: AsyncSession, feed_id: uuid.UUID) -> int:
-    """feed 行锁内分配下一个提交序号（不碰 canonical seq：通知不是会话事件）。"""
-    seq = await session.scalar(
-        sa.update(ChannelNotificationFeed)
-        .where(ChannelNotificationFeed.id == feed_id)
-        .values(last_seq=ChannelNotificationFeed.last_seq + 1, update_time=sa.func.now())
-        .returning(ChannelNotificationFeed.last_seq)
-    )
-    if seq is None:
-        raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-    return int(seq)

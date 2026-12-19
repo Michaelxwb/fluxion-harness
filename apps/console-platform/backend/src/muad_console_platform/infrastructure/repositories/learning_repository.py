@@ -593,8 +593,11 @@ class LearningRepository:
         learning: dict[str, Any] = {}
         if run["snapshot_id"] is not None:
             policy = await self._session.scalar(
-                text("SELECT policy_json FROM runtime.runtime_snapshot WHERE id=:sid"),
-                {"sid": run["snapshot_id"]},
+                text(
+                    "SELECT policy_json FROM runtime.runtime_snapshot"
+                    " WHERE tenant_id=:tenant_id AND id=:sid AND is_deleted=false"
+                ),
+                {"tenant_id": tenant_id, "sid": run["snapshot_id"]},
             )
             if isinstance(policy, dict):
                 learning = policy.get("learning") or {}

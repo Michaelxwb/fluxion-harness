@@ -41,8 +41,6 @@ class ConnectorSettings(BaseSettings):
     connector_command_max_age_sec: int = Field(default=600, ge=1)
     #: 出站单次 XREAD 批量。
     connector_outbound_batch: int = Field(default=64, ge=1, le=1000)
-    #: 单条命令执行失败重试次数（之后写 FAILED + dead-letter，不无限重试）。
-    connector_command_max_attempts: int = Field(default=3, ge=1, le=10)
 
     @model_validator(mode="after")
     def _validate(self) -> ConnectorSettings:

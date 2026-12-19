@@ -36,16 +36,21 @@ from muad_im_connector.channels.wecom.adapter import WeComAdapter, _AibotClientP
 from muad_im_connector.channels.wecom.media import (
     MAX_UPLOAD_CHUNKS,
     UPLOAD_CHUNK_BYTES,
+    WECOM_MIN_UPLOAD_BYTES,
     chunk_upload,
     uploadable_media_type,
 )
-from muad_im_connector.channels.wecom.sdk_port import WeComMediaUploadTooLargeError
+from muad_im_connector.channels.wecom.sdk_port import (
+    WeComMediaTooSmallError,
+    WeComMediaUploadTooLargeError,
+)
 from muad_im_connector.lease import BotLease
 from muad_im_connector.outbound import CommandExecutor, CommandStatus
 from muad_im_gateway.api.delivery import _build_command
 from muad_im_gateway.channels.base import (
     ARTIFACT_DEGRADED,
     ARTIFACT_DELIVERED,
+    ARTIFACT_TOO_SMALL,
     ATTACHMENT_TOO_LARGE,
     ArtifactDeliveryError,
 )
@@ -187,6 +192,21 @@ def test_chunk_upload_refuses_more_chunks_than_the_channel_allows() -> None:
         chunk_upload(data)
 
 
+async def test_upload_rejects_a_file_below_the_wecom_minimum() -> None:
+    """企微 init 要求 total_size ≥ 5；更小的文件在发帧前就明确拒绝。"""
+    client = _RecordingClient()
+    port = _AibotClientPort(client, bot_id=BOT_ID)
+
+    with pytest.raises(WeComMediaTooSmallError) as exc:
+        await port.upload_media(
+            b"abc", media_type="file", filename="note.txt"
+        )
+
+    assert exc.value.size == 3
+    assert exc.value.minimum == WECOM_MIN_UPLOAD_BYTES
+    assert client.frames == [], "低于最小字节数不应发出任何上传帧"
+
+
 def test_uploadable_media_type_only_knows_image_and_file() -> None:
     """企微只收 `image`/`file` 两种形态：图片按 `kind` 判（与入站同口径），其余当文件。"""
     assert uploadable_media_type("IMAGE") == "image"
@@ -255,6 +275,65 @@ async def test_deliver_artifact_reads_bytes_and_sends_media(tmp_path: Path) -> N
     assert issuer.asked == [], "发得出去就不该去要链接——降级是**兜底**，不是常规路径"
 
 
+async def test_before_send_fence_runs_after_upload_before_media_send(
+    tmp_path: Path,
+) -> None:
+    """发送资格围栏必须在**上传完成、真正发媒体之前**运行。"""
+    store = NfsArtifactStore(tmp_path)
+    storage_key = "outbound/run-1/artifact-fence/v1"
+    target = store.resolve(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\x89PNG-outbound")
+
+    class _Fenced(Exception):
+        pass
+
+    client = _RecordingClient()
+    seen: list[list[str | None]] = []
+
+    async def guard() -> None:
+        seen.append([cmd for cmd, _body, _req in client.frames])
+        raise _Fenced("fenced")
+
+    async with _running(client, store=store, fetch_links=_RecordingIssuer()) as adapter:
+        with pytest.raises(_Fenced):
+            await adapter.deliver_artifact_with_target(
+                ROUTE,
+                _artifact_ref(storage_key, kind="IMAGE"),
+                tenant_id=TENANT,
+                run_id=None,
+                reply_ref="req-1",
+                before_send=guard,
+            )
+
+    assert len(seen) == 1
+    assert "aibot_upload_media_finish" in (seen[0] or []), "围栏要等到上传完成之后才运行"
+    assert not any(
+        cmd in {"aibot_respond_msg", "aibot_send_msg"} for cmd, _body, _req in client.frames
+    ), "围栏拒绝后不得发送任何用户可见媒体帧"
+
+
+async def test_deliver_artifact_below_the_channel_minimum_is_a_typed_failure(
+    tmp_path: Path,
+) -> None:
+    """小文件不是“通道不可用”，适配器要翻译成 `ARTIFACT_TOO_SMALL`。"""
+    store = NfsArtifactStore(tmp_path)
+    storage_key = "outbound/run-1/tiny/v1"
+    target = store.resolve(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"abc")
+
+    client = _RecordingClient()
+    async with _running(client, store=store, fetch_links=_RecordingIssuer()) as adapter:
+        with pytest.raises(ArtifactDeliveryError) as exc:
+            await adapter.deliver_artifact(
+                ROUTE, _artifact_ref(storage_key), tenant_id=TENANT
+            )
+
+    assert exc.value.code == ARTIFACT_TOO_SMALL
+    assert client.frames == [], "太小应在发送前失败"
+
+
 async def test_deliver_artifact_without_a_store_fails_explicitly() -> None:
     """没配 `ARTIFACT_ROOT` = 部署漏配：**显式失败**，不静默吞掉这次的交付。"""
     client = _RecordingClient()
@@ -306,6 +385,77 @@ async def test_deliver_artifact_over_the_channel_cap_degrades_to_a_fetch_link(
     assert artifact_id is not None
 
 
+@pytest.mark.parametrize("reply_ref", [None, "req-1"])
+async def test_media_send_timeout_is_unknown_not_failed(
+    tmp_path: Path, reply_ref: str | None
+) -> None:
+    from muad_im_connector.channels.outcomes import SendOutcomeUnknown
+
+    class _TimeoutMediaClient(_RecordingClient):
+        async def send_message(self, chatid: str, body: dict[str, Any]) -> object:
+            raise TimeoutError("ack timeout")
+
+        async def reply(
+            self,
+            frame: dict[str, Any],
+            body: dict[str, Any],
+            cmd: str | None = None,
+        ) -> object:
+            if cmd is None:
+                raise TimeoutError("ack timeout")
+            return await super().reply(frame, body, cmd)
+
+    store = NfsArtifactStore(tmp_path)
+    storage_key = "outbound/run-1/timeout/v1"
+    target = store.resolve(storage_key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"report-bytes")
+    async with _running(
+        _TimeoutMediaClient(), store=store, fetch_links=_RecordingIssuer()
+    ) as adapter:
+        with pytest.raises(SendOutcomeUnknown):
+            await adapter.deliver_artifact_with_target(
+                ROUTE,
+                _artifact_ref(storage_key),
+                tenant_id=TENANT,
+                run_id=None,
+                reply_ref=reply_ref,
+            )
+
+
+@pytest.mark.parametrize("reply_ref", [None, "req-1"])
+async def test_degraded_link_send_timeout_is_unknown_not_failed(
+    reply_ref: str | None,
+) -> None:
+    from muad_im_connector.channels.outcomes import SendOutcomeUnknown
+
+    class _TimeoutTextClient(_RecordingClient):
+        async def send_message(self, chatid: str, body: dict[str, Any]) -> object:
+            raise TimeoutError("ack timeout")
+
+        async def reply_stream(
+            self,
+            frame: dict[str, Any],
+            stream_id: str,
+            content: str,
+            finish: bool = False,
+        ) -> object:
+            raise TimeoutError("ack timeout")
+
+    artifact = _artifact_ref("outbound/run-1/link-timeout/v1")
+    async with _running(
+        _TimeoutTextClient(), store=None, fetch_links=_RecordingIssuer()
+    ) as adapter:
+        with pytest.raises(SendOutcomeUnknown):
+            await adapter._degrade_to_fetch_link_to_target(
+                ROUTE,
+                artifact,
+                tenant_id=TENANT,
+                run_id=None,
+                reply_ref=reply_ref,
+            )
+
+
 async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
     tmp_path: Path,
 ) -> None:
@@ -335,7 +485,13 @@ async def test_file_only_artifact_over_the_cap_fails_without_sending_a_link(
             leases=SimpleNamespace(  # type: ignore[arg-type]
                 read=AsyncMock(return_value=BotLease(TENANT, BOT_ID, "connector-1", 1, 0))
             ),
-            replies=SimpleNamespace(delivery_receipt=AsyncMock(return_value=None)),  # type: ignore[arg-type]
+            replies=SimpleNamespace(  # type: ignore[arg-type]
+                delivery_receipt=AsyncMock(return_value=None),
+                start_delivery_attempt=AsyncMock(return_value=True),
+                renew_delivery_intent=AsyncMock(return_value=True),
+                finish_delivery_attempt=AsyncMock(return_value=True),
+                abort_delivery_attempt=AsyncMock(return_value=True),
+            ),
         )
         result = await executor.execute(DeliveryCommand.model_validate_json(command.model_dump_json()))
 

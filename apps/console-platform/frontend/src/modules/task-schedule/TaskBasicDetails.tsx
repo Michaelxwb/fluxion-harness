@@ -1,3 +1,4 @@
+import { ExecutionResults } from './ExecutionResults';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -144,6 +145,8 @@ export function TaskBasicDetails(props: TaskBasicDetailsProps) {
           {props.exportAction}
         </div>
       </div>
+      <ExecutionResults result={detail} />
+      <ResultText result={detail.result} />
       <TaskNotices detail={detail} />
       <section className="task-detail-section">
         <h3>{t('task.detail.source')}</h3>
@@ -155,5 +158,18 @@ export function TaskBasicDetails(props: TaskBasicDetailsProps) {
       </section>
       <Snapshot snapshot={detail.snapshot} />
     </div>
+  );
+}
+
+function ResultText({ result }: { result: TaskDetail['result'] }) {
+  const { t } = useTranslation();
+  const text = [result?.text, result?.summary, result?.message, result?.answer]
+    .find((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+  if (!text) return null;
+  return (
+    <section className="task-detail-section">
+      <h3>{t('task.business.body')}</h3>
+      <div className="schedule-text">{text}</div>
+    </section>
   );
 }

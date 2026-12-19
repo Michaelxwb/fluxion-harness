@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from muad_logging import get_logger
 
@@ -20,6 +21,7 @@ class LateBackgroundResultPump:
         *,
         poll_sec: float = 1.0,
         batch_size: int = 16,
+        wakeup: Any = None,
     ) -> None:
         if not 0 < poll_sec <= 60:
             raise ValueError("late result poll interval must be in (0, 60]")
@@ -28,6 +30,7 @@ class LateBackgroundResultPump:
         self._factory = factory
         self._poll = poll_sec
         self._batch = batch_size
+        self._wakeup = wakeup
 
     async def run_once(self) -> int:
         return await materialize_late_results(self._factory, batch_limit=self._batch)
@@ -41,4 +44,7 @@ class LateBackgroundResultPump:
                 logger.exception("late_background_result_pump_failed")
             else:
                 record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "late-results"})
-            await asyncio.sleep(self._poll)
+            if self._wakeup is None:
+                await asyncio.sleep(self._poll)
+            else:
+                await self._wakeup.wait(self._poll, topic="late_results")

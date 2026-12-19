@@ -537,6 +537,12 @@ codes:
       zh-CN: 脚本输出超过大小限制
       en-US: Script output exceeded the size limit
 
+  SKILL_STDOUT_LIMIT:
+    http_status: 422
+    messages:
+      zh-CN: 技能标准输出或错误输出超过限制
+      en-US: Skill standard output or error output exceeded the limit
+
   SANDBOX_START_FAILED:
     http_status: 503
     retryable: true
@@ -1168,11 +1174,44 @@ activity_messages:
       zh-CN: '**可用技能（{count}）**'
       en-US: '**Available skills ({count})**'
     schedule_draft_preview_title:
-      zh-CN: "定时任务预览（待确认）"
+      zh-CN: "定时任务草稿 · 待确认，尚未生效"
       en-US: "Scheduled task preview (pending confirmation)"
     schedule_draft_preview_title_update:
-      zh-CN: "定时任务变更预览（待确认）"
+      zh-CN: "定时任务变更 · 待确认，尚未生效"
       en-US: "Scheduled task change preview (pending confirmation)"
+    schedule_target_bound:
+      zh-CN: "结果推送到你的企业微信"
+      en-US: "Results go to your WeCom account."
+    schedule_target_other:
+      zh-CN: "结果推送到已配置的推送目标"
+      en-US: "Results go to the configured destination."
+    schedule_target_changed:
+      zh-CN: "推送目标已调整，请核对结果位置"
+      en-US: "The destination has changed. Check where results will go."
+    schedule_content_changed:
+      zh-CN: "执行内容已调整"
+      en-US: "Task instructions have changed."
+    schedule_settings_changed:
+      zh-CN: "执行设置已调整，请核对配置"
+      en-US: "Review the changed execution settings."
+    schedule_once:
+      zh-CN: "{value}，仅执行一次"
+      en-US: "{value}, once only"
+    schedule_workdays:
+      zh-CN: "仅工作日：{value}"
+      en-US: "Workdays only: {value}"
+    schedule_draft_mode:
+      zh-CN: "模式：{value}"
+      en-US: "Mode: {value}"
+    schedule_draft_mode_reminder:
+      zh-CN: "提醒"
+      en-US: "Reminder"
+    schedule_draft_mode_skill:
+      zh-CN: "固定 Skill"
+      en-US: "Fixed Skill"
+    schedule_draft_mode_agentic:
+      zh-CN: "智能体回合"
+      en-US: "Agent turn"
     schedule_draft_what:
       zh-CN: "执行内容：{value}"
       en-US: "What it does: {value}"
@@ -1192,11 +1231,14 @@ activity_messages:
       zh-CN: "推送到当前会话"
       en-US: "Push to this conversation"
     schedule_draft_delivery_none:
-      zh-CN: "不主动推送，结果留在任务中心/会话里"
-      en-US: "No active push; results stay in the task center / conversation"
+      zh-CN: "结果保存在任务中心，不主动推送"
+      en-US: "Results stay in Task Center without push notifications."
     schedule_draft_dependencies:
       zh-CN: "依赖：{value}"
       en-US: "Depends on: {value}"
+    schedule_draft_dependencies_count:
+      zh-CN: "依赖 {count} 项"
+      en-US: "Depends on {count} items"
     schedule_draft_budget:
       zh-CN: "预算：{value}"
       en-US: "Budget: {value}"
@@ -1243,8 +1285,8 @@ activity_messages:
       zh-CN: 否
       en-US: "no"
     schedule_draft_preview_sent:
-      zh-CN: "定时任务预览已发送，请在当前会话回复「确认」创建，或回复「拒绝」放弃。"
-      en-US: 'The schedule preview has been sent. Reply "confirm" here to create it, or "reject" to discard it.'
+      zh-CN: "已生成定时任务草稿。"
+      en-US: 'Scheduled task draft prepared.'
     schedule_draft_preview_footer:
       zh-CN: "回复「确认」使其生效；回复「拒绝」放弃，之后可以重新生成预览。"
       en-US: 'Reply "confirm" to apply it, or "reject" to discard it; you can ask for a new preview later.'
@@ -1278,6 +1320,102 @@ activity_messages:
     schedule_draft_not_ready:
       zh-CN: 暂时无法执行这个确认或拒绝动作。
       en-US: This confirmation or rejection cannot be performed right now.
+    task_delivery_fallback_title:
+      zh-CN: "后台任务"
+      en-US: "Background task"
+    task_delivery_completed:
+      zh-CN: "后台任务已完成：{title}"
+      en-US: "Background task completed: {title}"
+    task_delivery_batch:
+      zh-CN: "共 {total} 项：成功 {succeeded}，失败 {failed}，取消 {cancelled}"
+      en-US: "{total} items: {succeeded} succeeded, {failed} failed, {cancelled} cancelled"
+    task_delivery_batch_failed_items:
+      zh-CN: "失败项：{items}"
+      en-US: "Failed items: {items}"
+    task_delivery_artifact:
+      zh-CN: "完整结果见附件：{artifact_id}"
+      en-US: "Full result attached: {artifact_id}"
+    task_delivery_failed:
+      zh-CN: "后台任务失败：{title}\n原因：{reason}。请稍后重试或联系管理员。（错误码：{code}）"
+      en-US: "Background task failed: {title}\nReason: {reason}. Retry later or contact an administrator. (code: {code})"
+    task_delivery_deadline:
+      zh-CN: "后台任务超过截止时间未完成：{title}"
+      en-US: "Background task missed its deadline: {title}"
+    task_delivery_cancelled:
+      zh-CN: "后台任务已取消：{title}"
+      en-US: "Background task cancelled: {title}"
+    task_delivery_question_short:
+      zh-CN: "任务「{title}」需要你确认；请到任务中心查看并回答，也可以直接问我任务进展。"
+      en-US: "Task \"{title}\" needs your attention; open the task center to review and answer it, or ask me for its status."
+    task_delivery_skill_failed:
+      zh-CN: "技能执行失败"
+      en-US: "The skill execution failed"
+    task_delivery_skill_detail:
+      zh-CN: "技能执行失败：{detail}"
+      en-US: "The skill execution failed: {detail}"
+    task_delivery_contract_failed:
+      zh-CN: "技能执行失败，且没有返回可核验的失败信息"
+      en-US: "The skill failed without a verifiable failure report"
+    task_delivery_failure_fallback:
+      zh-CN: "执行失败"
+      en-US: "The task failed"
+    artifact_too_small:
+      zh-CN: "文件太小，当前渠道无法接收；请补充内容后重新发送。"
+      en-US: "The file is too small for the current channel; add content and send it again."
+    schedule_label_unknown:
+      zh-CN: 未知
+      en-US: Unknown
+    task_type_label_batch:
+      zh-CN: 批量任务
+      en-US: Batch task
+    task_type_label_skill:
+      zh-CN: 技能任务
+      en-US: Skill task
+    task_type_label_agentic:
+      zh-CN: 自主任务
+      en-US: Agent task
+    task_type_label_reminder:
+      zh-CN: 提醒
+      en-US: Reminder
+    task_type_label_unknown:
+      zh-CN: 任务
+      en-US: Task
+    schedule_label_status_pending:
+      zh-CN: 待确认（尚未生效）
+      en-US: Pending confirmation (not active yet)
+    schedule_label_status_confirmed:
+      zh-CN: 已确认
+      en-US: Confirmed
+    schedule_label_status_rejected:
+      zh-CN: 已拒绝
+      en-US: Rejected
+    schedule_label_status_expired:
+      zh-CN: 已过期
+      en-US: Expired
+    schedule_target_display_wecom:
+      zh-CN: 你的企业微信
+      en-US: Your WeCom
+    schedule_target_display_webchat:
+      zh-CN: WebChat 会话
+      en-US: WebChat conversation
+    schedule_target_display_other:
+      zh-CN: 已配置的推送目标
+      en-US: Configured destination
+    schedule_label_schedule_active:
+      zh-CN: 启用中
+      en-US: Active
+    schedule_label_schedule_paused:
+      zh-CN: 已暂停
+      en-US: Paused
+    schedule_label_schedule_needs_attention:
+      zh-CN: 需关注
+      en-US: Needs attention
+    schedule_label_schedule_ended:
+      zh-CN: 已结束
+      en-US: Ended
+    schedule_label_schedule_cancelled:
+      zh-CN: 已取消
+      en-US: Cancelled
     human_input_clarify_header:
       zh-CN: "我还在等你回答：{question}"
       en-US: "I'm still waiting for your answer: {question}"

@@ -14,6 +14,7 @@ RUN python -m pip install --no-cache-dir --disable-pip-version-check \
       "redis>=5,<7" \
       "PyYAML>=6,<7" \
       "httpx>=0.28,<1" \
+      "croniter>=2,<3" \
       "sqlalchemy[asyncio]>=2.0,<3" \
       "jsonschema>=4,<5"
 USER 10001:10001

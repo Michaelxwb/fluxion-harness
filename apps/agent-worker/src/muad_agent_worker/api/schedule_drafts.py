@@ -242,6 +242,7 @@ async def confirm_schedule_draft(
             session,
             submissions=submissions,
             now=now,
+            quota=ScheduleQuota.from_settings(settings),
         )
         response = await service.confirm(
             draft_id,

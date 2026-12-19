@@ -10,6 +10,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libstdc++6 \
  && rm -rf /var/lib/apt/lists/* \
  && node --version
+# 离线中文字体（Skill 的 Pillow 渲染中文卡片用）：随仓库提交 fonts/ 原始字体，构建时直接 COPY，不依赖网络。
+COPY build/docker-build/base/assets/fonts/ /usr/share/fonts/
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \

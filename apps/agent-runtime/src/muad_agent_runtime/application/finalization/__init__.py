@@ -14,7 +14,12 @@ from .facts import (
     build_finalization_facts,
     tool_call_record,
 )
-from .render import render_cancelled, render_finalization, render_pending_failure
+from .render import (
+    disclosure_locale,
+    render_cancelled,
+    render_finalization,
+    render_pending_failure,
+)
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -28,6 +33,7 @@ __all__ = [
     "ToolOutcomeCounts",
     "UsageFacts",
     "build_finalization_facts",
+    "disclosure_locale",
     "render_cancelled",
     "render_finalization",
     "render_pending_failure",

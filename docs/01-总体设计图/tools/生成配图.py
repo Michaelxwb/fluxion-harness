@@ -659,6 +659,242 @@ def flow_skill_import() -> None:
         "制品不可变；服务经理自建需审批；管理员直接导入默认生效；新版本只影响后续执行。",
     )
 
+def flow_card(
+    c: Canvas,
+    key: str,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    step: str,
+    title: str,
+    lines: tuple[str, ...],
+    tone: str = "active",
+) -> None:
+    c.node(key, x, y, w, h, title, lines, tone)
+    number_badge(c, key, step)
+
+
+def side_panel_sections(
+    c: Canvas,
+    x: int,
+    y: int,
+    sections: list[tuple[str, list[str]]],
+) -> None:
+    cursor = y
+    for heading, lines in sections:
+        c.text(x, cursor, heading, 14, 600, color="#3E5E78")
+        cursor += 23
+        for line in lines:
+            c.text(x, cursor, line, 13, color="#536B81")
+            cursor += 21
+        cursor += 7
+
+
+def _run_execution_frame(
+    name: str, title: str, cards: list[tuple[str, str, str, tuple[str, ...], str]],
+    side_sections: list[tuple[str, list[str]]], footer: tuple[str, str],
+) -> None:
+    c = Canvas(name, 1400, 1160)
+    c.text(30, 40, title, 22, 700)
+    c.panel("main", 30, 62, 900, 1010, "主执行链路")
+    c.panel("side", 950, 62, 420, 590, "关键耗时点与量化")
+    for index, (key, step, card_title, lines, tone) in enumerate(cards):
+        y = 105 + index * 118
+        flow_card(c, key, 55, y, 850, 100, step, card_title, lines, tone)
+        if index:
+            prev = cards[index - 1][0]
+            c.edge(prev, key, [(480, y - 15), (480, y)], kind="main")
+    c.edge("s7", "s3", [(905, 863), (924, 863), (924, 391), (905, 391)], kind="return")
+    side_panel_sections(c, 968, 118, side_sections)
+    c.panel("compare", 950, 662, 420, 410, "优化前后差距（同一真实样例）")
+    compare_lines = (
+        "· PG 事务：~3,500→800–1,000（↓72–78%）",
+        "· PG SQL：~15,000→3,000–4,000（↓73–80%）",
+        "· 模型控制 PG 事务：~585→0（Redis Lua）",
+        "· 事件持久化：1,186 批→~194 批",
+        "· checkpoint：~195 事务→并入回合事务",
+        "· workspace/draft：~964→~350 事务",
+        "· draft 长事务：累计 751s→0",
+        "· 审计：628 单行事务→~200–450 事务",
+        "· Redis 新增：~100–200 Lua；控制面热行归零",
+        "· 模型+工具：1,897.1s（96.4% wall）不变",
+        "· 单 Run 墙钟：约省 30–70s（2–4%）",
+        "· 并发：无热行 convoy/长事务；吞吐↑ P95/P99↓",
+    )
+    for index, line in enumerate(compare_lines):
+        c.text(968, 718 + index * 25, line, 13, color="#536B81")
+    reading_guide(c, footer[0], footer[1], y=1088)
+    c.finish()
+
+
+def run_execution_current() -> None:
+    cards = [
+        ("s1", "1", "Gateway 提交 / Runtime 受理（PG 写事务）", (
+            "Gateway 校验身份后 POST /v1/runs；Console 取定义/设置/凭据",
+            "PG 事务：Run + 完整快照 JSONB + Submission + 2 次 seq + 会话/计数",
+            "Redis 唤醒发布 await；首事件/RUN_CREATED/RUN_STAGE 入队",
+        ), "active"),
+        ("s2", "2", "历史装配 / 执行器准备 / 初始压缩", (
+            "load_history 多查询 + 摘要/恢复选项缺索引；快照整行读",
+            "初始摘要模型调用 21.7s（外部模型耗时，不是 PG 时间）",
+            "写 CONTEXT_SUMMARY + CONTEXT_COMPACTED；领取执行权",
+        ), "active"),
+        ("s3", "3", "每回合模型控制（PG 3 个短事务）", (
+            "select → reserve → settle：每次约 15–25 SQL，更新容量/dispatch/lease 热行",
+            "195 次模型调用 ≈ 585 事务 / ~4,000 SQL；长调用另加 renew",
+            "耗时点：容量热行锁竞争（并发下放大）+ 持续消耗 PG 连接",
+        ), "failure"),
+        ("s4", "4", "外部模型网关调用（外部耗时主体）", (
+            "实测 801.6s / 40.8% wall；P50 3.23s · P95 8.80s · max 21.73s",
+            "195 次（194 主循环 + 1 次摘要 21.7s）；累计输入 18.66M tokens",
+            "稳态上下文约 10 万输入 tokens/次；这项不会被 PG/Redis 优化压缩",
+        ), "external"),
+        ("s5", "5", "回合事件逐条持久化（最大事务放大）", (
+            "MODEL_CALL_* / ASSISTANT_TURN / TOOL_CALL_* / CONTEXT_COMPACTED = 1,186 条",
+            "低并发逐事件 await → ≈1,186 批事务 / ~7,100 SQL（跨 Run 才能摊薄）",
+            "每批 3 源行锁 + PG 时钟 + 更新含索引 update_time + INSERT",
+        ), "failure"),
+        ("s6", "6", "工具执行：draft / workspace / skill / egress（外部工作主体）", (
+            "实测 1,095.5s / 55.7% wall；P50 1.61s · P95 22.19s · max 103.7s",
+            "174 execute：draft 94（751s）/ workspace 78 / skill 2；240 egress（66.3s）",
+            "5 次 draft 约 100s；7 次工具 ≥60s 合计 642s（真实脚本/沙箱工作）",
+        ), "external"),
+        ("s7", "7", "回合收口：workspace/draft 事务、审计、checkpoint、压缩", (
+            "draft guard 长事务 94 次累计 751s；workspace 生命周期 ~964 tx / ~1,660 SQL",
+            "审计 628 单行事务（model 195 + tool 193 + egress 240）；每条独立 commit",
+            "checkpoint ~195 tx / ~2,000 SQL + 3 锁；CONTEXT_COMPACTED 194 条（34 零变化）",
+        ), "failure"),
+        ("s8", "8", "终态收尾：finalize + 通知 + 后置事件", (
+            "终态事务 25+ 条 SQL（Run CAS/计数/事件/通知/记忆入队/会话活动）",
+            "Redis 唤醒+通知；LEARNING_SIGNAL/MEMORY_CONSOLIDATED；结果 SUCCEEDED",
+            "全 Run 估算 ~3,500 PG 事务 / ~15,000 SQL；模型+工具占 96.4% wall",
+        ), "active"),
+    ]
+    side_sections = [
+        ("【实测耗时结构】", [
+            "模型调用 195 次：801.6s / 40.8% wall",
+            "  P50 3.23s · P95 8.80s · max 21.73s",
+            "工具调用 193 次：1,095.5s / 55.7% wall",
+            "  P50 1.61s · P95 22.19s · max 103.7s",
+            "模型+工具 96.4% wall；非工作间隙约 60.1s",
+        ]),
+        ("【PG / Redis 放大点（估算）】", [
+            "· 事件：1,186 条 ≈1,186 批 / ~7,100 SQL",
+            "  每批 3 源行锁 + 时钟 + 索引 update_time",
+            "  CONTEXT_COMPACTED 194 条（34 条零变化）",
+            "· 模型控制：~585 tx / ~4,000 SQL + 热行锁",
+            "· 回合 checkpoint：~195 tx / ~2,000 SQL",
+            "  每次 10–12 SQL + conversation/run/continuation 锁",
+            "· workspace/draft：~964 tx / ~1,660 SQL",
+            "  draft 94 次 guard 长事务累计 751s",
+            "· 审计：195 model + 193 tool + 240 egress",
+            "  = 628 单行事务；egress 66.3s 也各写 1 条",
+            "· 预估合计：~3,500 事务 / ~15,000 SQL",
+        ]),
+        ("【并行常驻放大点（本 Run 之外）】", [
+            "· 8 Runtime + 4 Worker 副本各自轮询",
+            "  retention / late inbox / claim 缺索引扫描",
+            "· SSE 每订阅者 5s 查整行 RunRecord",
+            "· 取消探测每 Run 每 5s 两条 PG 查询",
+            "· pool_pre_ping：每次 checkout 多 SELECT 1",
+        ]),
+    ]
+    _run_execution_frame(
+        "当前Run执行流程",
+        "当前 Run 执行流程（真实线上样例：195 模型调用 + 193 工具调用，总耗时 1,966.9s）",
+        cards,
+        side_sections,
+        (
+            "读图：1→2 启动；3↔4↔5↔6↔7 为 194 回合主循环（7 虚线回到 3），最终回答进入 8；图中数字为日志实测或按代码路径估算。",
+            "关键耗时点：外部模型 801.6s + 工具 1,095.5s = 96.4% wall；PG 主要放大来自节点 3/5/7 的事务、行锁和 draft 长事务。",
+        ),
+    )
+
+
+def run_execution_optimized() -> None:
+    cards = [
+        ("s1", "1", "Gateway 提交 / Runtime 受理（精简事务）", (
+            "业务链路不变；Run/Snapshot/Submission/事件同事务",
+            "快照按 content_hash 共享完整只读行，去掉重复大 JSONB 写",
+            "USER_MESSAGE/RUN_CREATED/RUN_STAGE 合并一次 seq；Redis 唤醒异步不阻塞 202",
+        ), "success"),
+        ("s2", "2", "历史装配 / 执行器准备 / 初始压缩", (
+            "补 CONTEXT_SUMMARY/MEMORY_RESUME_OPTIONS 索引；历史查询/分页开销降",
+            "快照只取所需列；初始摘要模型 21.7s（外部耗时不变）",
+            "压缩审计只在变化时写/并入调用事件；首事件与追尾复用",
+        ), "success"),
+        ("s3", "3", "每回合模型控制 → Redis Lua（原子控制面）", (
+            "1–2 次 Lua 完成 attempt 幂等 + 选成员/dispatch + 容量预占/结算/续租",
+            "~100–200 次 Redis Lua 替代 195×3 PG 事务；PG 容量/dispatch/lease live 表下线",
+            "耗时点消除：PG 热行锁/租约续租/3 事务/连接 checkout → 亚毫秒 Redis",
+        ), "success"),
+        ("s4", "4", "外部模型网关调用（外部耗时主体，不变）", (
+            "实测 801.6s / 40.8% wall；P50 3.23s · P95 8.80s · max 21.73s",
+            "195 次（194 主循环 + 1 次摘要 21.7s）；18.66M 输入 tokens 不变",
+            "保持为时间基准；本 Run 主要墙钟仍由模型与真实工具决定",
+        ), "external"),
+        ("s5", "5", "回合级事件 + checkpoint 合并持久化", (
+            "同回合 MODEL_CALL_*/ASSISTANT_TURN/TOOL_CALL_*/压缩事件合并 1 事务",
+            "一次 seq 区间 + 仅改未索引 conversation.last_seq（HOT）",
+            "≈194 tx / ~1,700 SQL（原事件 1,186 tx/~7,100 + checkpoint 195 tx/~2,000）",
+        ), "success"),
+        ("s6", "6", "工具执行：draft / workspace / skill / egress（外部工作主体）", (
+            "实测 1,095.5s / 55.7% wall 不变（draft 94 + workspace 78 + skill 2）",
+            "draft 互斥改 Redis 租约/fencing，不再跨命令持 PG 事务；workspace 生命周期 5–6→2 tx",
+            "egress 240 次 HTTP(66.3s)不变；审计改按命令/批写入；产物按批登记",
+        ), "external"),
+        ("s7", "7", "审计 / egress / 压缩收口（批量写）", (
+            "model+tool 审计按回合批量 INSERT；egress 按命令/批写入（保留失败 spool）",
+            "审计 628 单行事务→~200–450 tx；checkpoint 并入回合事务（0 额外事务）",
+            "CONTEXT_COMPACTED 只在变化时写/并入调用事件（去掉 34 条零变化）",
+        ), "success"),
+        ("s8", "8", "终态收尾：最终回答 + finalize + 通知", (
+            "最终回答分支：无工具调用直接进入终态；finalize 合并冗余语句/计数/feed",
+            "enqueue 记忆移至提交后；终态 25+→显著精简；Redis 唤醒/通知",
+            "全 Run 预期 ~800–1,000 PG 事务 / ~3,000–4,000 SQL（↓72–78% tx，↓73–80% SQL）",
+        ), "success"),
+    ]
+    side_sections = [
+        ("【实测 / 预期耗时结构】", [
+            "模型调用 195 次：801.6s / 40.8%（不变）",
+            "  P50 3.23s · P95 8.80s · max 21.73s",
+            "工具调用 193 次：1,095.5s / 55.7%（不变）",
+            "模型+工具仍占 96.4% wall；单 Run 墙钟预计省约 30–70s",
+            "  （服务侧固定开销 ↓~70%，主要收益在 PG IO/并发尾部）",
+        ]),
+        ("【优化后 PG / Redis 操作（预期）】", [
+            "· 模型控制 → Redis Lua：PG 0 事务/SQL",
+            "  ~100–200 次 Lua 替代 585 事务/容量热行锁",
+            "· 事件+checkpoint 回合批写：~194 tx / ~1,700 SQL",
+            "  一次 seq 区间；仅改未索引 last_seq（HOT）",
+            "  compaction 只记录变化（去掉 34 条零变化）",
+            "· workspace/draft：~964→~350 tx（5–6→2 tx/次）",
+            "  draft 长事务 751s→0（Redis 租约/fencing 替代）",
+            "· 审计：628→~200–450 tx",
+            "  model/tool 回合批写；egress 按命令/批写入",
+            "· 合计：~800–1,000 事务 / ~3,000–4,000 SQL",
+            "  事务 ↓约 72–78%，SQL ↓约 73–80%",
+        ]),
+        ("【并行背景与共享链路】", [
+            "· 维护循环 leader-only；pump 事件唤醒 + 慢兜底",
+            "· SSE 停止判定共享 state_change；取消批量兜底",
+            "· 缺失 partial index 补齐；去 pool_pre_ping",
+            "· 并发收益：无热行 convoy/长事务，吞吐↑ P95/P99↓",
+        ]),
+    ]
+    _run_execution_frame(
+        "优化后Run执行流程",
+        "优化后 Run 执行流程（相同业务样例：195 模型调用 + 193 工具调用，外部耗时不变）",
+        cards,
+        side_sections,
+        (
+            "读图：业务节点与当前一致；变化集中在 3（Redis Lua 控制面）、5/7（回合批写/审计）、6（draft 去长事务、workspace 2 事务）。",
+            "对比：模型/工具仍占 96.4% wall；PG 事务 ~3,500→800–1,000、SQL ~15,000→3,000–4,000；单 Run 省约 30–70s，并发更优。",
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 状态机
 # ---------------------------------------------------------------------------
@@ -794,6 +1030,8 @@ DRAWINGS = {
     "定时与批量任务": flow_schedule_batch,
     "取消当前请求与恢复": flow_cancel_resume,
     "Skill导入与自建": flow_skill_import,
+    "当前Run执行流程": run_execution_current,
+    "优化后Run执行流程": run_execution_optimized,
 }
 
 

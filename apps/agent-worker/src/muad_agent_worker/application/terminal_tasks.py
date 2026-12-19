@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
+from muad_agent_core.tools.outcome import bounded_preview
 from muad_contracts import (
     MAX_TOOL_ERROR_MESSAGE_CHARS,
     CompletionMode,
@@ -25,28 +26,27 @@ from muad_contracts import (
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text, redact_value
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import false, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from ..delivery.records import DeliveryKind, DeliveryState, execution_delivery_key
 from ..infrastructure.models.runtime_operations import RuntimeOperation, RuntimeResultOutbox
 from ..infrastructure.models.task import (
     ScheduleFire,
-    TaskDelivery,
     TaskEvent,
     TaskExecution,
     TaskSchedule,
 )
 from ..metrics import (
     TASK_EXECUTION_DURATION_SECONDS_METRIC,
+    TASK_FAILURE_EVIDENCE_DEGRADED_METRIC,
     TASKS_METRIC,
+    increment,
     record_gauge,
     record_outcome,
 )
 from .task_events import EntityType, TaskEventType, append_event
-from .task_message_outbox import enqueue_task_message_outbox, scheduled_push_route_id
+from .task_message_outbox import enqueue_task_message_outbox
 
 logger = get_logger(__name__)
 
@@ -75,6 +75,26 @@ class TerminalChange:
     cancel_requested: bool = False
     #: 失败分类（`FailureClass`，如 `HUMAN_TIMEOUT`）：终态写入的唯一出口，调用方只给事实。
     failure_class: str | None = None
+    #: Worker 失败证据（TaskOutcome/TaskExecutionError 的脱敏有界投影）。
+    evidence_preview: str = ""
+    output_truncated: bool | None = None
+    failure_layer: str | None = None
+    exit_code: int | None = None
+    #: 判定码被改写（如 NON_RETRYABLE → TASK_RESULT_UNVERIFIED）前的原始失败码。
+    source_error_code: str | None = None
+    #: 脱敏有界的工具诊断（output_notice/output_truncated/registration_failures 等）。
+    diagnostic: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseFence:
+    """执行者终态写入的 owner/epoch 栅栏；时间判定在锁定行后取 PG 实际时间。"""
+
+    owner: str
+    epoch: int
+    require_not_cancelled: bool = False
+    require_cancel_requested: bool = False
+    require_deadline: bool = False
 
 
 async def _lock_row(
@@ -132,6 +152,52 @@ async def lock_task_tree(session: AsyncSession, task: TaskExecution) -> None:
             )
             .with_for_update()
         )
+
+
+def _failure_evidence_payload(task: TaskExecution, change: TerminalChange) -> dict[str, Any]:
+    """失败证据有界、脱敏后并入 TaskEvent；构造失败只降级为空证据。"""
+    fields: dict[str, Any] = {}
+    if change.error_message:
+        message = _bounded_error_message(task, change.error_message)
+        if message:
+            fields["error_message"] = message
+    if change.failure_layer:
+        fields["failure_layer"] = change.failure_layer
+    if change.exit_code is not None:
+        fields["exit_code"] = change.exit_code
+    if change.output_truncated is not None:
+        fields["output_truncated"] = change.output_truncated
+    if change.source_error_code:
+        fields["source_error_code"] = change.source_error_code
+    if change.evidence_preview:
+        fields["evidence_preview"] = bounded_preview(change.evidence_preview)
+    if change.diagnostic:
+        fields["diagnostic"] = dict(redact_value(dict(change.diagnostic)))
+    return fields
+
+
+def _event_payload(
+    task: TaskExecution,
+    change: TerminalChange,
+    event_payload: dict[str, JsonValue] | None,
+) -> dict[str, JsonValue]:
+    payload: dict[str, Any] = {"attempt": task.attempt}
+    if event_payload:
+        payload.update(event_payload)
+    if change.error_code is not None and "error_code" not in payload:
+        payload["error_code"] = change.error_code
+    try:
+        evidence = _failure_evidence_payload(task, change)
+    except Exception as exc:  # noqa: BLE001 - 证据构造失败不得让终态事务失败
+        logger.warning(
+            "task_failure_evidence_degraded",
+            extra={"task_id": str(task.id), "error_type": type(exc).__name__},
+        )
+        increment(TASK_FAILURE_EVIDENCE_DEGRADED_METRIC)
+        return payload
+    for key, value in evidence.items():
+        payload.setdefault(key, value)
+    return payload
 
 
 def _bounded_error_message(task: TaskExecution, value: str | None) -> str | None:
@@ -216,6 +282,79 @@ def _task_owned_payload(
     )
 
 
+def _terminal_values(
+    change: TerminalChange, moment: datetime, stored_error: str | None
+) -> dict[str, object]:
+    return {
+        "status": change.status.value,
+        "result_json": change.result,
+        "error_code": change.error_code,
+        "error_message": stored_error,
+        "result_artifact_id": change.result_artifact_id,
+        "failure_class": change.failure_class,
+        "finished_at": moment,
+        "cancel_requested": change.cancel_requested or TaskExecution.cancel_requested,
+        "lease_owner": None,
+        "lease_until": None,
+        # 终态不再"等待中"：`wait_kind` 与契约（仅 WAITING_EXTERNAL 有效）保持一致。
+        # 载荷保留：取消路径在终态之后仍按 `wait_payload_json.operations[]` 发远端取消意图。
+        "wait_kind": None,
+        "update_time": moment,
+    }
+
+
+async def _fenced_terminal_update(
+    session: AsyncSession,
+    task: TaskExecution,
+    change: TerminalChange,
+    moment: datetime,
+    stored_error: str | None,
+    fence: LeaseFence,
+    conditions: Sequence[ColumnElement[bool]],
+) -> UUID | None:
+    now_expr = func.clock_timestamp()
+    locked = (
+        select(
+            TaskExecution.id,
+            TaskExecution.lease_until,
+            TaskExecution.deadline_at,
+            TaskExecution.cancel_requested,
+        )
+        .where(
+            TaskExecution.id == task.id,
+            TaskExecution.tenant_id == task.tenant_id,
+            TaskExecution.is_deleted.is_(False),
+            TaskExecution.status == str(TaskStatus.RUNNING),
+            TaskExecution.lease_owner == fence.owner,
+            TaskExecution.lease_epoch == fence.epoch,
+            *conditions,
+        )
+        .with_for_update()
+        .cte("locked")
+        .prefix_with("MATERIALIZED")
+    )
+    outer_conditions: list[ColumnElement[bool]] = [
+        TaskExecution.id == locked.c.id,
+        locked.c.lease_until > now_expr,
+    ]
+    if fence.require_not_cancelled:
+        outer_conditions.append(locked.c.cancel_requested.is_(False))
+    if fence.require_cancel_requested:
+        outer_conditions.append(locked.c.cancel_requested.is_(True))
+    if fence.require_deadline:
+        outer_conditions.append(
+            locked.c.deadline_at.is_(None) | (locked.c.deadline_at > now_expr)
+        )
+    updated_id: UUID | None = await session.scalar(
+        update(TaskExecution)
+        .where(*outer_conditions)
+        .values(**_terminal_values(change, moment, stored_error))
+        .returning(TaskExecution.id)
+        .execution_options(synchronize_session="fetch")
+    )
+    return updated_id
+
+
 async def write_terminal(
     session: AsyncSession,
     task: TaskExecution,
@@ -225,38 +364,29 @@ async def write_terminal(
     conditions: Sequence[ColumnElement[bool]] = (),
     event_type: TaskEventType | None = None,
     event_payload: dict[str, JsonValue] | None = None,
+    lease_fence: LeaseFence | None = None,
 ) -> bool:
     """状态 CAS + finished_at + TaskEvent + JOIN outbox + PUSH 意图，同一事务。"""
     await lock_task_tree(session, task)
     stored_error = None if change.error_message is None else redact_text(change.error_message)
-    updated = await session.scalar(
-        update(TaskExecution)
-        .where(
-            TaskExecution.id == task.id,
-            TaskExecution.tenant_id == task.tenant_id,
-            TaskExecution.is_deleted.is_(False),
-            TaskExecution.status.in_(NON_TERMINAL),
-            *conditions,
+    if lease_fence is not None:
+        updated = await _fenced_terminal_update(
+            session, task, change, moment, stored_error, lease_fence, conditions
         )
-        .values(
-            status=change.status.value,
-            result_json=change.result,
-            error_code=change.error_code,
-            error_message=stored_error,
-            result_artifact_id=change.result_artifact_id,
-            failure_class=change.failure_class,
-            finished_at=moment,
-            cancel_requested=change.cancel_requested or TaskExecution.cancel_requested,
-            lease_owner=None,
-            lease_until=None,
-            # 终态不再"等待中"：`wait_kind` 与契约（仅 WAITING_EXTERNAL 有效）保持一致。
-            # 载荷保留：取消路径在终态之后仍按 `wait_payload_json.operations[]` 发远端取消意图。
-            wait_kind=None,
-            update_time=moment,
+    else:
+        updated = await session.scalar(
+            update(TaskExecution)
+            .where(
+                TaskExecution.id == task.id,
+                TaskExecution.tenant_id == task.tenant_id,
+                TaskExecution.is_deleted.is_(False),
+                TaskExecution.status.in_(NON_TERMINAL),
+                *conditions,
+            )
+            .values(**_terminal_values(change, moment, stored_error))
+            .returning(TaskExecution.id)
+            .execution_options(synchronize_session="fetch")
         )
-        .returning(TaskExecution.id)
-        .execution_options(synchronize_session="fetch")
-    )
     if updated is None:
         return False
     event = await append_event(
@@ -265,7 +395,7 @@ async def write_terminal(
         entity_type=EntityType.EXECUTION,
         entity_id=task.id,
         event_type=event_type or TaskEventType(change.status.value),
-        payload=event_payload or {"attempt": task.attempt},
+        payload=_event_payload(task, change, event_payload),
         occurred_at=moment,
     )
     await session.flush()  # outbox 与 delivery 都要看到已落库的事件/实体行。
@@ -277,20 +407,16 @@ async def write_terminal(
             "task_result_publish_failed",
             extra={"task_id": str(task.id), "error_type": type(exc).__name__},
         )
-    outbox_written = False
-    if change.status is TerminalStatus.COMPLETED:
-        try:
-            async with session.begin_nested():
-                outbox_written = await enqueue_task_message_outbox(
-                    session, task, moment, result=change.result
-                )
-        except Exception as exc:  # noqa: BLE001 - 发件箱失败不得回滚已验证的终态
-            logger.warning(
-                "task_message_outbox_write_failed",
-                extra={"task_id": str(task.id), "error_type": type(exc).__name__},
+    try:
+        async with session.begin_nested():
+            await enqueue_task_message_outbox(
+                session, task, moment, status=change.status, result=change.result
             )
-    if not outbox_written and _result_status(change.result) != NO_CHANGE_STATUS:
-        await _enqueue_push_delivery(session, task)
+    except Exception as exc:  # noqa: BLE001 - 发件箱失败不得回滚已验证的终态
+        logger.warning(
+            "task_message_outbox_write_failed",
+            extra={"task_id": str(task.id), "error_type": type(exc).__name__},
+        )
     if change.status is TerminalStatus.COMPLETED:
         await _remember_meaningful_result(session, task, change)
     await session.flush()
@@ -414,48 +540,4 @@ async def _enqueue_result(
             payload_hash="sha256:" + sha256(canonical_json(body).encode()).hexdigest(),
             not_before=moment,
         )
-    )
-
-
-async def _enqueue_push_delivery(session: AsyncSession, task: TaskExecution) -> None:
-    """定时文本结果只使用冻结 Revision 明确授权的 PUSH 路由。"""
-    if task.parent_id is not None or task.schedule_revision_id is None:
-        return
-    route_id = await scheduled_push_route_id(session, task)
-    if route_id is None:
-        return
-    delivery_id = uuid4()
-    inserted = (
-        await session.execute(
-            pg_insert(TaskDelivery)
-            .values(
-                id=delivery_id,
-                tenant_id=task.tenant_id,
-                execution_id=task.id,
-                delivery_route_id=route_id,
-                delivery_kind=str(DeliveryKind.PUSH),
-                delivery_key=execution_delivery_key(task.id),
-                status=str(DeliveryState.PENDING),
-                attempt_count=0,
-            )
-            .on_conflict_do_nothing(
-                index_elements=[
-                    TaskDelivery.tenant_id,
-                    TaskDelivery.delivery_key,
-                    TaskDelivery.delivery_route_id,
-                ],
-                index_where=TaskDelivery.is_deleted == false(),
-            )
-            .returning(TaskDelivery.id)
-        )
-    ).scalar_one_or_none()
-    if inserted is None:
-        return
-    await append_event(
-        session,
-        tenant_id=task.tenant_id,
-        entity_type=EntityType.DELIVERY,
-        entity_id=inserted,
-        event_type=TaskEventType.ENQUEUED,
-        payload={"kind": str(DeliveryKind.PUSH), "execution_id": str(task.id)},
     )

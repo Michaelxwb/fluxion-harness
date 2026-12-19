@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 40
     services:
       postgres:
-        image: postgres:16
+        image: postgres:15.5
         env:
           POSTGRES_USER: muad
           POSTGRES_PASSWORD: muad
@@ -48,7 +48,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7
+        image: redis:6.2.20
         ports:
           - 6379:6379
         options: >-

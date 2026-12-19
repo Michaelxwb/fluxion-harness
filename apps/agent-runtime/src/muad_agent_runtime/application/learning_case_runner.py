@@ -25,7 +25,8 @@ from muad_agent_core.model import (
 from muad_logging import get_logger
 
 from ..infrastructure.db import SessionFactory
-from ..infrastructure.models.runtime import CanonicalEvent, EvalCase, RunRecord, RuntimeSnapshot, UserMemory
+from ..infrastructure.models.runtime import CanonicalEvent, EvalCase, RunRecord, UserMemory
+from ..infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from .learning_replay import CaseOutcome
 
 logger = get_logger(__name__)
@@ -41,10 +42,10 @@ class RunnerLimits:
     timeout_sec: float = 60.0
 
 
-def _reference_answer(events: list[CanonicalEvent]) -> str:
-    for row in reversed(events):
-        if row.event_type == "ASSISTANT_MESSAGE":
-            text = row.payload_json.get("text") if isinstance(row.payload_json, dict) else None
+def _reference_answer(events: list[tuple[str, dict[str, object] | None]]) -> str:
+    for event_type, payload in reversed(events):
+        if event_type == "ASSISTANT_MESSAGE":
+            text = payload.get("text") if isinstance(payload, dict) else None
             if isinstance(text, str) and text.strip():
                 return text
     return ""
@@ -96,42 +97,65 @@ class ProductionCaseRunner:
         self, case: EvalCase, experience_key: str | None, experience_user_id: UUID | None
     ) -> CaseOutcome:
         async with self._factory() as session:
-            run = await session.get(RunRecord, case.source_run_id)
-            snapshot = (
-                await session.get(RuntimeSnapshot, run.snapshot_id)
-                if run is not None and run.snapshot_id is not None
-                else None
-            )
-            if run is None or snapshot is None:
+            run_row = (
+                await session.execute(
+                    sa.select(
+                        RunRecord.id, RunRecord.tenant_id, RunRecord.snapshot_id, RunRecord.input_text
+                    ).where(RunRecord.id == case.source_run_id)
+                )
+            ).mappings().first()
+            if (
+                run_row is None
+                or run_row["tenant_id"] != case.tenant_id
+                or run_row["snapshot_id"] is None
+            ):
                 return CaseOutcome(False, "source run or snapshot missing", 0, 0)
-            events = list(
-                (
-                    await session.scalars(
-                        sa.select(CanonicalEvent)
+            run = RunRecord(
+                id=run_row["id"],
+                tenant_id=run_row["tenant_id"],
+                snapshot_id=run_row["snapshot_id"],
+                input_text=run_row["input_text"],
+            )
+            assert run.snapshot_id is not None
+            try:
+                snapshot = await RuntimeSnapshotStore(session).load_columns(
+                    run.snapshot_id, run.tenant_id, ("model_json", "agent_json")
+                )
+            except RuntimeSnapshotUnavailable:
+                return CaseOutcome(False, "source run or snapshot missing", 0, 0)
+            if snapshot is None:
+                return CaseOutcome(False, "source run or snapshot missing", 0, 0)
+            events = [
+                (event_type, payload)
+                for event_type, payload in (
+                    await session.execute(
+                        sa.select(CanonicalEvent.event_type, CanonicalEvent.payload_json)
                         .where(
                             CanonicalEvent.tenant_id == case.tenant_id,
                             CanonicalEvent.run_id == run.id,
-                            CanonicalEvent.is_deleted.is_(False),
+                            ((CanonicalEvent.is_deleted) == sa.false()),
                         )
                         .order_by(CanonicalEvent.seq)
                     )
                 ).all()
-            )
+            ]
             experience = None
             if experience_key is not None:
-                row = await session.scalar(
-                    sa.select(UserMemory).where(
-                        UserMemory.tenant_id == case.tenant_id,
-                        UserMemory.user_id == experience_user_id,
-                        UserMemory.memory_key == experience_key,
-                        UserMemory.is_deleted.is_(False),
+                row = (
+                    await session.execute(
+                        sa.select(UserMemory.content_json).where(
+                            UserMemory.tenant_id == case.tenant_id,
+                            UserMemory.user_id == experience_user_id,
+                            UserMemory.memory_key == experience_key,
+                            ((UserMemory.is_deleted) == sa.false()),
+                        )
                     )
-                )
-                if row is not None and isinstance(row.content_json, dict):
-                    value = row.content_json.get("value")
+                ).first()
+                if row is not None and isinstance(row[0], dict):
+                    value = row[0].get("value")
                     experience = value if isinstance(value, str) else None
-            model = snapshot.model_json
-            agent = snapshot.agent_json
+            model = snapshot["model_json"]
+            agent = snapshot["agent_json"]
         reference = _reference_answer(events)
         instructions = agent.get("instructions", "") if isinstance(agent, dict) else ""
         model_id = model.get("model_id") if isinstance(model, dict) else None

@@ -298,6 +298,11 @@ class SkillDraft(StandardColumnsMixin, Base):
         nullable=False,
         server_default=sa.text("0"),
     )
+    #: Draft Shell 测试占用（Console PG 行短事务权威；不参与 revision CAS/内容语义）。
+    test_lease_owner_token: Mapped[str | None] = mapped_column(sa.String(128))
+    test_execution_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
+    test_run_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
+    test_lease_until: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
 
 class AgentSkillBinding(StandardColumnsMixin, Base):

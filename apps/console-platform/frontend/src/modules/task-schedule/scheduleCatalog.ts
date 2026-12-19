@@ -3,6 +3,7 @@ import type {
   AgenticBudget,
   ConcurrencyPolicy,
   DeliveryIntent,
+  ScheduleDestination,
   DstEvent,
   DstEventType,
   DstResolution,
@@ -88,8 +89,15 @@ export function endReasonLabel(t: Translate, reason: ScheduleEndReason): string 
   return label(t, 'schedule.endReason', reason);
 }
 
-export function deliveryIntentLabel(t: Translate, intent: DeliveryIntent): string {
-  return label(t, 'schedule.delivery', intent);
+export function destinationLabel(
+  t: Translate, intent: DeliveryIntent, destination: ScheduleDestination | null
+): string {
+  if (intent === 'NONE') return t('schedule.detail.center');
+  if (destination?.label?.trim()) return destination.label;
+  if (destination?.channel === 'WECOM') {
+    return t(destination.kind === 'BOUND_IM' ? 'schedule.detail.bound' : 'schedule.detail.wecom');
+  }
+  return t('schedule.detail.configured');
 }
 
 export function memoryModeLabel(t: Translate, mode: MemoryMode | null): string {

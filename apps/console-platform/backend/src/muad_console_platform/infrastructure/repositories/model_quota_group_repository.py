@@ -3,10 +3,8 @@
 `(tenant_id, key)` 去重与并发由真实 partial unique（`uq_model_quota_group_tenant_key`）
 兜底；本层只做带租户谓词的读写，不提交事务（提交/回滚由调用方决定）。
 
-**为什么读 `runtime.model_call_lease`**：降额/新开限流维度的排空判定需要知道该额度组
-是否仍有在飞/未确定调用——占用事实由 Runtime 的租约表承载，Console 不拥有该表，只读
-同一先例（`audit_query_repository` JOIN `runtime.run_record`、
-`artifact_retention_repository`）。
+降额/新开限流维度的排空判定由 `ModelControlDrainReader` 读取 Redis live 索引完成，本仓储不再
+查询旧 `runtime.model_call_lease`。
 """
 
 from __future__ import annotations
@@ -14,18 +12,10 @@ from __future__ import annotations
 import uuid
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, select, text, update
+from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.control import ModelCredential, ModelQuotaGroup
-
-#: 在飞/未确定租约仍占容量（SETTLED 才是终态；过期 ACTIVE 也不能断言远端已停）。
-_HAS_LIVE_LEASES_SQL = text(
-    "SELECT EXISTS ("
-    "SELECT 1 FROM runtime.model_call_lease "
-    "WHERE tenant_id = :tenant_id AND quota_group_id = :quota_group_id "
-    "AND state IN ('ACTIVE','UNKNOWN') AND is_deleted = false)"
-)
 
 
 class ModelQuotaGroupRepository:
@@ -56,6 +46,20 @@ class ModelQuotaGroupRepository:
                 ModelQuotaGroup.tenant_id == tenant_id,
                 ModelQuotaGroup.is_deleted.is_(False),
             )
+        )
+        return group
+
+    async def get_for_update(
+        self, tenant_id: str, group_id: uuid.UUID
+    ) -> ModelQuotaGroup | None:
+        group: ModelQuotaGroup | None = await self._session.scalar(
+            select(ModelQuotaGroup)
+            .where(
+                ModelQuotaGroup.id == group_id,
+                ModelQuotaGroup.tenant_id == tenant_id,
+                ModelQuotaGroup.is_deleted.is_(False),
+            )
+            .with_for_update()
         )
         return group
 
@@ -109,11 +113,3 @@ class ModelQuotaGroupRepository:
             )
         )
         return int(total or 0)
-
-    async def has_live_leases(self, tenant_id: str, group_id: uuid.UUID) -> bool:
-        """该额度组是否仍有在飞/未确定租约（降额或新开限流维度的排空判定）。"""
-        exists = await self._session.scalar(
-            _HAS_LIVE_LEASES_SQL,
-            {"tenant_id": tenant_id, "quota_group_id": group_id},
-        )
-        return bool(exists)

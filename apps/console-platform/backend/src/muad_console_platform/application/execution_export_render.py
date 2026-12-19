@@ -10,29 +10,14 @@ import csv
 import hashlib
 import io
 import json
-import re
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-REDACTED = "***"
+from muad_logging.redaction import REDACTED, is_sensitive_key, redact_text
 
-#: Credential keys, deliberately excluding diagnostic token-count keys.
-_CREDENTIAL_KEY = re.compile(
-    r"(^|_)(authorization|cookie|set_cookie|api_key|apikey|access_token|refresh_token|"
-    r"id_token|secret|password|passwd|credential|private_key|client_secret|bot_secret|"
-    r"mcp_secret|session_token|dsn|database_url|muad_chat_session|muad_chat_csrf)($|_)",
-    re.IGNORECASE,
-)
-_CREDENTIAL_TEXT = re.compile(
-    r"(?P<key>authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|"
-    r"refresh[_-]?token|id[_-]?token|secret|password|passwd|private[_-]?key|"
-    r"client[_-]?secret|bot[_-]?secret|mcp[_-]?secret|session[_-]?token|dsn|database_url)"
-    r"(?P<sep>\s*[:=]\s*)(?P<value>[^\s,;&'\"]+)",
-    re.IGNORECASE,
-)
-_BEARER = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+from .execution_export_view import REPORT_DATA_POLICY
 
 ZIP_FILES = (
     "report.json",
@@ -66,10 +51,7 @@ class RenderedExport:
 
 
 def _looks_credential_key(key: str) -> bool:
-    lowered = key.lower()
-    if lowered in {"input_tokens", "output_tokens", "max_tokens", "token_coverage"}:
-        return False
-    return bool(_CREDENTIAL_KEY.search(lowered))
+    return is_sensitive_key(key)
 
 
 def _masked_value(value: Any) -> str:
@@ -80,8 +62,7 @@ def _masked_value(value: Any) -> str:
 
 
 def _mask_text(value: str) -> str:
-    value = _BEARER.sub(lambda match: f"{match.group('scheme')} {REDACTED}", value)
-    return _CREDENTIAL_TEXT.sub(lambda match: f"{match.group('key')}{match.group('sep')}{REDACTED}", value)
+    return redact_text(value)
 
 
 def mask_credentials(value: Any) -> Any:
@@ -116,8 +97,15 @@ def _json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
+def _masked_report(report: Mapping[str, Any]) -> dict[str, Any]:
+    masked: dict[str, Any] = mask_credentials(report)
+    if "data_policy" in report:
+        masked["data_policy"] = dict(REPORT_DATA_POLICY)
+    return masked
+
+
 def render_json(report: Mapping[str, Any]) -> bytes:
-    return _encode_json(mask_credentials(report))
+    return _encode_json(_masked_report(report))
 
 
 def _encode_json(report: Mapping[str, Any]) -> bytes:
@@ -147,7 +135,7 @@ def _failure_rows(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
-    return _render_markdown(mask_credentials(report))
+    return _render_markdown(_masked_report(report))
 
 
 def _render_markdown(report: Mapping[str, Any]) -> str:
@@ -170,6 +158,14 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         "## 失败定位",
         "",
     ]
+    if execution.get("kind") == "TASK":
+        scope = "仅统计可见事件" if summary.get("calls_partial") else "根任务"
+        lines.extend([
+            f"- 业务结果 {execution.get('result_status') or '未知'}",
+            f"- 消息交付 {execution.get('delivery_status') or 'UNKNOWN'}",
+            f"- 调用次数（{scope}） 模型 {summary.get('model_call_count')}，"
+            f"工具 {summary.get('tool_call_count')}",
+        ])
     primary = diagnosis.get("primary_failure")
     if isinstance(primary, Mapping):
         lines.extend(
@@ -180,8 +176,22 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
                 f"- 依据: {primary.get('basis') or '-'}",
             ]
         )
+        if primary.get("source_error_code"):
+            lines.append(f"- 原始失败码: {primary.get('source_error_code')}")
+        if primary.get("failure_layer"):
+            lines.append(f"- 失败层: {primary.get('failure_layer')}")
+        if primary.get("exit_code") is not None:
+            lines.append(f"- 退出码: {primary.get('exit_code')}")
+        if primary.get("output_truncated") is not None:
+            lines.append(f"- 输出截断: {primary.get('output_truncated')}")
+        if primary.get("evidence_preview"):
+            lines.append(f"- 失败证据: {primary.get('evidence_preview')}")
     elif _mapping(report.get("diagnosis")).get("outcome") == "CANCELLED":
         lines.append("- 已取消，无错误码")
+    elif _failure_rows(report):
+        lines.append("- 执行过程中的失败见下表")
+    elif execution.get("kind") == "TASK":
+        lines.append("- 可见事件中未记录失败节点")
     else:
         lines.append("- 未发现失败节点（成功执行不伪造失败）")
     lines.extend(["", "## 失败候选", "", "| 节点 | seq | 状态 | 错误码 | 服务 |", "|---|---|---|---|---|"])
@@ -218,6 +228,33 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
                     f" / code={item.get('error_code') or '-'}"
                     f" / evidence={item.get('evidence_preview') or '-'}"
                 )
+    failure_evidence = _mapping(report.get("failure_evidence"))
+    evidence_failures = _list(failure_evidence.get("failures"))
+    if evidence_failures:
+        lines.extend(["", "## 失败证据", ""])
+        for item in evidence_failures:
+            if not isinstance(item, Mapping):
+                continue
+            label = (
+                item.get("event_type")
+                or item.get("tool")
+                or item.get("source")
+                or "failure"
+            )
+            parts = [f"- {label}"]
+            if item.get("error_code"):
+                parts.append(f"code={item.get('error_code')}")
+            if item.get("source_error_code"):
+                parts.append(f"source_code={item.get('source_error_code')}")
+            if item.get("failure_layer"):
+                parts.append(f"layer={item.get('failure_layer')}")
+            if item.get("exit_code") is not None:
+                parts.append(f"exit_code={item.get('exit_code')}")
+            if item.get("output_truncated") is not None:
+                parts.append(f"output_truncated={item.get('output_truncated')}")
+            if item.get("evidence_preview"):
+                parts.append(f"evidence={item.get('evidence_preview')}")
+            lines.append(" / ".join(parts))
     lines.extend(["", "## 耗时", ""])
     timing = _mapping(summary.get("timing"))
     lines.extend(_timing_lines(timing))
@@ -288,7 +325,7 @@ def _render_events_csv(report: Mapping[str, Any]) -> str:
 
 
 def render_failures_csv(report: Mapping[str, Any]) -> str:
-    return _render_failures_csv(mask_credentials(report))
+    return _render_failures_csv(_masked_report(report))
 
 
 def _render_failures_csv(report: Mapping[str, Any]) -> str:
@@ -319,7 +356,7 @@ def _render_failures_csv(report: Mapping[str, Any]) -> str:
 
 
 def render_calls_csv(report: Mapping[str, Any]) -> str:
-    return _render_calls_csv(mask_credentials(report))
+    return _render_calls_csv(_masked_report(report))
 
 
 def _render_calls_csv(report: Mapping[str, Any]) -> str:
@@ -428,7 +465,7 @@ def _render_readme(report: Mapping[str, Any]) -> str:
 
 
 def render_zip(report: Mapping[str, Any]) -> bytes:
-    report = mask_credentials(report)
+    report = _masked_report(report)
     payloads = {
         "report.json": _encode_json(report),
         "report.md": _render_markdown(report).encode("utf-8"),

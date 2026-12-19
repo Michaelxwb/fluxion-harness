@@ -92,6 +92,13 @@ MODEL_SETTLEMENT_METRIC: Final = "model_settlement_total"
 MODEL_LEASE_LOST_METRIC: Final = "model_lease_lost_total"
 #: 过期 ACTIVE 租约的单轮清扫批量记在 **amount**（条数进 label 会裂出无界时间序列）。
 MODEL_SWEEP_METRIC: Final = "model_capacity_sweep_total"
+#: 模型控制面当前状态（AUTO_RECOVERING/READY）与错误/恢复/对账观测。
+MODEL_CONTROL_STATE_METRIC: Final = "model_control_state"
+MODEL_CONTROL_ERRORS_METRIC: Final = "model_control_errors_total"
+MODEL_CONTROL_RECOVERY_SEEDED_METRIC: Final = "model_control_recovery_seeded"
+MODEL_CONTROL_EVIDENCE_RECONCILED_METRIC: Final = "model_control_evidence_reconciled_total"
+MODEL_CONTROL_MISSING_EVIDENCE_RECOVERY_METRIC: Final = "model_control_missing_evidence_recovery_total"
+MODEL_CONTROL_UNKNOWN_SWEEP_BATCHES_METRIC: Final = "model_control_unknown_sweep_batches"
 
 # --- 准入、排队与执行槽（TASK-029/030/031/032/036） ---------------------------------------
 RUN_ADMISSION_METRIC: Final = "run_admission_total"
@@ -127,6 +134,8 @@ RUNTIME_MAINTENANCE_METRIC: Final = "runtime_maintenance_total"
 EVENT_STREAM_HINT_METRIC: Final = "event_stream_hint_total"
 #: 共享追尾的关键路径（唤醒/补查/游标分型/窗口重建）：慢消费者重建不静默。
 EVENT_TAIL_HUB_METRIC: Final = "event_tail_hub_total"
+#: RuntimeWakeupHint 定向提示：按封闭 topic/event 区分通知、跨进程接收、被提示唤醒与超时兜底。
+RUNTIME_WAKEUP_HINT_METRIC: Final = "runtime_wakeup_hint_total"
 #: 回复增量：真实产出与旧尝试迟到输出被围栏是不同样本（design §3.6）。
 REPLY_DELTA_METRIC: Final = "reply_delta_total"
 #: 工具审计幂等：写入与重放跳过（保留原行）都可对账。
@@ -172,6 +181,8 @@ RUN_CHECKPOINT_SECONDS: Final = "run_checkpoint_seconds"
 RUN_CONSUME_SECONDS: Final = "run_consume_seconds"
 #: 终态收尾（`_finalize_run`/`_finalize_failed`）的时长。
 RUN_FINALIZE_SECONDS: Final = "run_finalize_seconds"
+#: 终态提交后的通知发布/追尾唤醒失败或超时（不得改变已提交终态）。
+RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL: Final = "run_post_commit_notice_failures_total"
 #: 终态事务分段：lock/cancel/run_cas/release/events/submission/notification/activity/memory/commit。
 RUN_FINALIZE_STAGE_SECONDS: Final = "run_finalize_stage_seconds"
 #: 事件批量化：flush 时长、从 submit 到 commit 的等待、最近一批大小、累计提交事件数。
@@ -302,6 +313,9 @@ TailHubOutcome = Literal[
     "cursor_expired",
     "hint_failure",
 ]
+#: RuntimeWakeupHint topic/event 封闭词表（进程内低基数提示计数）。
+WakeupTopic = Literal["continuation", "late_results", "control", "delivery", "memory"]
+WakeupEvent = Literal["notify", "remote", "woken", "timeout"]
 #: 独立维护循环名的封闭词表（`runtime_maintenance_total` 的 label 取值）。
 RuntimeLoop = Literal[
     "resume",
@@ -312,6 +326,7 @@ RuntimeLoop = Literal[
     "execution_slot",
     "delivery",
     "retention",
+    "model_control",
 ]
 #: 失约操作的封闭词表（`model_lease_lost_total` 的 label 取值）。
 LeaseLostOperation = Literal["transition", "renew", "execute"]
@@ -364,13 +379,13 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
     (
         SANDBOX_OUTPUT_LIMIT_METRIC,
         COUNTER,
-        ("source",),
+        ("source", "status"),
         "Skill executions terminated or rejected by an output limit",
     ),
     (
         SKILL_OUTPUT_PATH_INVALID_METRIC,
         COUNTER,
-        ("source",),
+        ("source", "status"),
         "Skill outputs rejected because the output path chain is unsafe",
     ),
     (
@@ -495,6 +510,42 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         "Expired active model leases marked UNKNOWN by the bounded sweep",
     ),
     (
+        MODEL_CONTROL_STATE_METRIC,
+        GAUGE,
+        ("state",),
+        "Current model control state (AUTO_RECOVERING/READY)",
+    ),
+    (
+        MODEL_CONTROL_ERRORS_METRIC,
+        COUNTER,
+        ("code",),
+        "Model control recovery/sweep errors by low-cardinality code",
+    ),
+    (
+        MODEL_CONTROL_RECOVERY_SEEDED_METRIC,
+        COUNTER,
+        ("kind",),
+        "Model control rebuild seeded entries by kind",
+    ),
+    (
+        MODEL_CONTROL_EVIDENCE_RECONCILED_METRIC,
+        COUNTER,
+        ("source_kind",),
+        "Model call evidence reconciled to Redis by source kind",
+    ),
+    (
+        MODEL_CONTROL_MISSING_EVIDENCE_RECOVERY_METRIC,
+        COUNTER,
+        (),
+        "Missing-evidence recoveries triggered by sweep",
+    ),
+    (
+        MODEL_CONTROL_UNKNOWN_SWEEP_BATCHES_METRIC,
+        COUNTER,
+        (),
+        "Bounded unknown-index sweep batches",
+    ),
+    (
         RUN_ADMISSION_METRIC,
         COUNTER,
         ("status",),
@@ -559,6 +610,12 @@ CATALOG: Final[tuple[tuple[str, str, tuple[str, ...], str], ...]] = (
         COUNTER,
         ("outcome",),
         "Shared event tail hub by bounded outcome (wakeup/fallback/cursor/rebuild)",
+    ),
+    (
+        RUNTIME_WAKEUP_HINT_METRIC,
+        COUNTER,
+        ("topic", "event"),
+        "Runtime wakeup hint by bounded topic and event (notify/remote/woken/timeout)",
     ),
     (REPLY_DELTA_METRIC, COUNTER, ("status",), "Reply deltas by outcome (emitted/fenced)"),
     (
@@ -639,6 +696,11 @@ def record_counter(name: str, amount: float = 1.0, labels: Mapping[str, str] | N
 def record_outcome(name: str, status: str, labels: Mapping[str, str] | None = None) -> None:
     """按 `{status}` 记一次结果；status 取审计表口径（`OK`/`FAILED`）或 catalog 错误码。"""
     inc_counter(name, 1, {**(labels or {}), "status": status})
+
+
+def record_wakeup_hint(topic: WakeupTopic, event: WakeupEvent) -> None:
+    """RuntimeWakeupHint 定向提示计数：label 只取封闭 topic/event，无资源 ID。"""
+    record_counter(RUNTIME_WAKEUP_HINT_METRIC, 1, {"topic": topic, "event": event})
 
 
 def record_tail_outcome(outcome: TailHubOutcome) -> None:

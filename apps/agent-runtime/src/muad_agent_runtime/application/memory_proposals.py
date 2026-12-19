@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from muad_agent_core.memory.evidence import verify_quote
 from muad_api import AppError
+from muad_api.activity_messages import activity_messages
 from muad_api.error_codes import ErrorCode
 from muad_contracts.canonical import canonical_json
 from muad_contracts.memory import (
@@ -31,7 +32,6 @@ from ..infrastructure.models.runtime import (
     RunSubmission,
     UserMemory,
 )
-from .activity_messages import activity_messages
 from .async_tools.continuation_service import ExecutionIdentity, ensure_execution, lock_execution
 from .memory_identity import memory_key as build_memory_key
 from .run_cancellation import finalize_cancelled_run

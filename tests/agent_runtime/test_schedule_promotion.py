@@ -390,12 +390,22 @@ async def test_promotion_copies_the_recorded_skill_call_and_binds_dates(
     run_id = await _seed_run(tenant, conversation)
     result = await _invoke(_registry(_context(tenant, conversation)), PROMOTE_RUN_TOOL, _promote_args(run_id))
 
-    assert result["status"] == "PENDING"
-    assert result["mode"] == "SKILL"
-    assert result["promotion"]["run_id"] == str(run_id)
-    assert result["promotion"]["tool_call_id"] == CALL_ID
+    async with worker_session_factory()() as session:
+        draft = (
+            await session.execute(
+                sa.text(
+                    "SELECT status, preview_json FROM task.task_schedule_draft "
+                    "WHERE tenant_id = :t"
+                ),
+                {"t": tenant.tenant_id},
+            )
+        ).one()
+    assert draft.status == "PENDING"
+    assert draft.preview_json["mode"] == "SKILL"
+    assert not {"run_id", "tool_call_id", "skill_id"} & result["promotion"].keys()
+    assert "draft_id" not in result and "draft_hash" not in result
     assert result["promotion"]["bindings"] == {"previous_day": 1}
-    assert result["resolved_payload"]["skill_id"] == str(SKILL_ID)
+    assert "skill_id" not in result["resolved_payload"]
     assert result["resolved_payload"]["input"] == {
         "company_id": "22921947",
         "date": "{{previous_day}}",

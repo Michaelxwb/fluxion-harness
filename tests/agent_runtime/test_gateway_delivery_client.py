@@ -67,8 +67,8 @@ async def test_successful_delivery_returns_the_real_outcome() -> None:
     assert response.fallback_url == link
 
 
-async def test_gateway_rejection_becomes_a_delivery_failure() -> None:
-    """网关显式拒绝（502 + 封套码）⇒ 抛出**带原因码**的失败，不外泄响应正文。"""
+async def test_gateway_artifact_failure_is_not_assumed_unsent() -> None:
+    """产物失败可能是部分发送；没有分项证据时保留未知，不判成确定未发。"""
     client = _client(
         lambda _request: httpx.Response(502, json={"code": "ARTIFACT_DELIVERY_FAILED", "msg": "x"})
     )
@@ -77,6 +77,7 @@ async def test_gateway_rejection_becomes_a_delivery_failure() -> None:
         await client.deliver(_request())
 
     assert str(exc.value) == "ARTIFACT_DELIVERY_FAILED"
+    assert not isinstance(exc.value, DeliveryNotSentError)
 
 
 async def test_transport_error_is_a_failure_not_a_success() -> None:
@@ -87,6 +88,20 @@ async def test_transport_error_is_a_failure_not_a_success() -> None:
 
     with pytest.raises(DeliveryUnavailableError):
         await _client(handler).deliver(_request())
+
+
+@pytest.mark.parametrize("status", [502, 504, 200])
+async def test_unrecognized_proxy_error_is_not_a_rejection(status: int) -> None:
+    client = _client(lambda _: httpx.Response(status, json={
+        "code": "UPSTREAM_TIMEOUT",
+        "data": {"accepted": True, "delivered": True, "deduplicated": False},
+    }))
+    try:
+        with pytest.raises(DeliveryUnavailableError) as exc:
+            await client.deliver(_request())
+        assert not isinstance(exc.value, DeliveryNotSentError)
+    finally:
+        await client.aclose()
 
 
 async def test_gateway_timeout_cannot_be_retried_as_not_sent() -> None:

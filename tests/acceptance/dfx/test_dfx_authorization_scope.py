@@ -335,6 +335,7 @@ def _snapshot_of(run_id: uuid.UUID) -> dict[str, Any]:
                         "SELECT s.content_hash, s.skill_catalog_json, s.mcp_catalog_json"
                         " FROM runtime.runtime_snapshot s"
                         " JOIN runtime.run_record r ON r.snapshot_id = s.id"
+                        "   AND r.tenant_id = s.tenant_id"
                         " WHERE r.id = :id"
                     ),
                     {"id": run_id},

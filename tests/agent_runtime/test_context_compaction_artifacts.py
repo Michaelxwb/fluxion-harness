@@ -54,7 +54,8 @@ def _messages(count: int = 4) -> list[ModelMessage]:
 
 class _BrokenSession:
     def add(self, row: Any) -> None:
-        return None
+        del row
+        raise RuntimeError("db down")
 
     async def commit(self) -> None:
         raise RuntimeError("db down")
@@ -181,3 +182,60 @@ def test_rule06_preview_bounds_are_honoured(head: int, tail: int) -> None:
     preview = preview_head_tail("中" * 100, head_bytes=head, tail_bytes=tail)
     assert "已省略" in preview
     assert "�" not in preview
+
+
+class _AckLostTranscriptSession:
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def commit(self) -> None:
+        await self._inner.commit()
+        raise RuntimeError("commit acknowledgement lost")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def test_transcript_commit_ack_lost_after_commit_keeps_file_and_returns_reference(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    root = tmp_path / "artifacts"
+    writer = TranscriptWriter(root)
+    async with get_session_factory()() as raw:
+        reference = await writer.persist_with_session(
+            _AckLostTranscriptSession(raw),
+            tenant_id=tenant.tenant_id,
+            conversation_id=CONVERSATION_ID,
+            run_id=RUN_ID,
+            task_id=None,
+            messages=_messages(2),
+        )
+    assert reference is not None
+    async with get_session_factory()() as session:
+        row = await session.get(Artifact, uuid.UUID(reference["artifact_id"]))
+    assert row is not None
+    assert (root / reference["storage_key"]).is_file()
+
+
+async def test_transcript_commit_unconfirmed_preserves_file(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    class _CommitFails:
+        def add(self, row: Any) -> None:
+            del row
+
+        async def commit(self) -> None:
+            raise RuntimeError("db down")
+
+    root = tmp_path / "artifacts"
+    writer = TranscriptWriter(root)
+    result = await writer.persist_with_session(
+        _CommitFails(),  # type: ignore[arg-type]
+        tenant_id=tenant.tenant_id,
+        conversation_id=CONVERSATION_ID,
+        run_id=RUN_ID,
+        task_id=None,
+        messages=_messages(2),
+    )
+    assert result is None
+    assert len(list(root.rglob("*.jsonl"))) == 1, "unconfirmed commit must preserve transcript"

@@ -83,7 +83,7 @@ def build_bwrap_argv(spec: SandboxSpec, bwrap_path: str) -> list[str]:
         extra_keys=policy.env_inject,
     )
 
-    argv = [bwrap_path, "--unshare-all", "--die-with-parent", "--new-session"]
+    argv = [bwrap_path, "--unshare-all", "--die-with-parent", "--new-session", "--as-pid-1"]
     if policy.network:
         argv.append("--share-net")
     argv.append("--clearenv")
@@ -139,7 +139,7 @@ class BwrapRunner:
         argv = build_bwrap_argv(spec, self._probe.path)
         # bwrap itself only needs a minimal env; --clearenv handles the sandboxed child.
         env = {"PATH": SANDBOX_DEFAULT_PATH, "HOME": "/tmp"}
-        result = await _execute(spec, argv, cwd=None, env=env)
+        result = await _execute(spec, argv, cwd=None, env=env, inner_pid1=True)
         if _start_failed(result):
             head = result.stderr.lstrip().splitlines()[0][:300]
             logger.warning(

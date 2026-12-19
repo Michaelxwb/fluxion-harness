@@ -1,7 +1,7 @@
 """Runtime 内置任务工具（docs/04 §7.5，scheduled-task-v2 design §2.3.5 / §3.2.8）。
 
 **模型侧只有一条写路径：产 Draft。** `draft_schedule` / `draft_schedule_update` 把候选配置交给
-Worker 的 Draft API（API-01），回执只有 `draft_id / draft_hash / preview / expires_at`；同一
+Worker 的 Draft API（API-01），模型回执只含业务说明所需的信息；同一
 回合 Runtime 再写一条普通助手消息（`message.completed`），聊天流按普通文本展示预览。生效只能
 由用户后续回复「确认」触发本回合的受门禁确认工具（API-27）——这里没有 surface 的用户动作来源，
 「同轮自确认」在网络协议层不可达（`SCHEDULE_CONFIRMATION_REQUIRED`）。
@@ -44,31 +44,40 @@ from muad_agent_core.tools import (
 )
 from muad_agent_core.tools.outcome import AgentDisposition, ExecutionOutcome
 from muad_api import AppError
+from muad_api.activity_messages import ActivityMessages, activity_messages
 from muad_api.error_codes import ErrorCode
 from muad_contracts import (
+    CHANNEL_DISPLAY_KEYS,
     DeliveryRouteInput,
     DraftKind,
     ResolveDefinitionRequest,
     ResolvedSkill,
     SchedulePreview,
     SkillInvocationContract,
+    delivery_target_key,
 )
 from muad_contracts.enums import ScheduleStatus
 from muad_contracts.platform_settings import PlatformSettingsError, parse_platform_settings
+from muad_contracts.scheduling import ScheduleDestination
 from muad_logging import get_logger
 from pydantic import ValidationError
 
 from ..infrastructure.db import SessionFactoryProvider
-from .activity_messages import activity_messages
 from .ports import PlatformSettingsClient, ResolveClient
 from .schedule_authoring import (
     DeliveryTargetOption,
     ScheduleAuthoringContext,
     ScheduleAuthoringError,
     ScheduleAuthoringResult,
-    compile_schedule_plan,
+    compile_schedule_payload,
+    finish_schedule_plan,
 )
-from .schedule_draft_events import ScheduleDraftPreview, publish_schedule_draft_preview
+from .schedule_draft_events import (
+    DraftReply,
+    ScheduleDraftPreview,
+    destination_text,
+    publish_schedule_draft_preview,
+)
 from .schedule_promotion import (
     PromotionError,
     PromotionFacts,
@@ -102,6 +111,30 @@ CONFIRM_SCHEDULE_DRAFT_TOOL = "confirm_schedule_draft"
 REJECT_SCHEDULE_DRAFT_TOOL = "reject_schedule_draft"
 DRAFT_STATUS_PENDING = "PENDING"
 
+#: 模型可见状态码 → `activity_messages.fixed` 词条；用户只看到本地化标签。
+_DISPLAY_KEYS: Mapping[str, Mapping[str, str]] = {
+    "status": {
+        "PENDING": "schedule_label_status_pending",
+        "CONFIRMED": "schedule_label_status_confirmed",
+        "REJECTED": "schedule_label_status_rejected",
+        "EXPIRED": "schedule_label_status_expired",
+    },
+    "schedule_status": {
+        "ACTIVE": "schedule_label_schedule_active",
+        "PAUSED": "schedule_label_schedule_paused",
+        "NEEDS_ATTENTION": "schedule_label_schedule_needs_attention",
+        "ENDED": "schedule_label_schedule_ended",
+        "CANCELLED": "schedule_label_schedule_cancelled",
+    },
+}
+
+
+def _display_text(activity: ActivityMessages, group: str, code: object) -> str:
+    """把内部枚举翻译成回复 locale 的标签；未知值不把裸码带回用户正文。"""
+    value = str(code or "")
+    key = _DISPLAY_KEYS[group].get(value)
+    return activity.fixed(key) if key else activity.fixed("schedule_label_unknown")
+
 
 #: 终态任务：只能新建，不能改时间也不能恢复（design §3.2.10 / E-13）。
 TERMINAL_SCHEDULE_STATUSES = frozenset({ScheduleStatus.ENDED.value, ScheduleStatus.CANCELLED.value})
@@ -109,7 +142,7 @@ TERMINAL_SCHEDULE_STATUSES = frozenset({ScheduleStatus.ENDED.value, ScheduleStat
 TASK_SUMMARY_KEYS = (
     "task_id",
     "status",
-    "task_type",
+    "task_type_label",
     "skill_execution_mode",
     "trigger_type",
     "schedule_id",
@@ -147,21 +180,28 @@ _PAYLOAD_KIND = {
 }
 _PAYLOAD: Mapping[str, Any] = {
     "type": "object",
+    "description": (
+        "SKILL_PLAN: follow load_skill manifest.invocation_contract over examples. "
+        "argv: omit input. stdin: omit argv."
+    ),
     "properties": {
         "kind": _PAYLOAD_KIND,
         # REMINDER
         "text": {**_STRING, "description": "REMINDER only: the fixed text to deliver."},
         # SKILL_PLAN：input 只走 stdin，argv 追加到脚本。
-        "skill_key": {**_STRING, "description": "SKILL_PLAN only: effective skill key of this run."},
+        "skill_key": {**_STRING, "description": "Effective Skill key for this run."},
         "skill_id": {**_STRING, "description": "SKILL_PLAN only: skill UUID when already known."},
         "input": {
             "type": "object",
-            "description": "SKILL_PLAN only: JSON written to stdin; no control fields.",
+            "description": "stdin only: use declared JSON keys.",
         },
         "argv": {
             "type": "array",
             "items": _STRING,
-            "description": "SKILL_PLAN only: extra CLI arguments (supported in the schedule timezone).",
+            "description": (
+                "argv only: separate declared --options and values. "
+                "For a rolling previous date use {{previous_day}}."
+            ),
         },
         "window": {
             "type": "object",
@@ -178,7 +218,9 @@ _PAYLOAD: Mapping[str, Any] = {
                 "AGENT_TURN only: the complete, self-contained business prompt. Carry every "
                 "constraint the user stated in this conversation (columns, filters, file name, "
                 "working-day rules); nobody can answer questions during a scheduled run, so "
-                "state the expected deliverable."
+                "state the expected deliverable. Preserve the business interval and timezone, "
+                "derive epoch milliseconds at execution, never hand-write timestamps. "
+                "The host delivers registered outputs. Do not prescribe deliver_artifact or a chat route."
             ),
         },
         "model_ref": {**_STRING, "description": "AGENT_TURN only: optional model reference."},
@@ -226,7 +268,8 @@ _DRAFT_ARGS: Mapping[str, Any] = {
         "required": ["intent"],
         "additionalProperties": False,
         "description": (
-            "Optional delivery override. Normally OMIT: the platform derives delivery from "
+            "Use NONE without target for no push or task-center-only. Omit on update to keep delivery. "
+            "Normally OMIT: the platform derives delivery from "
             "the source conversation and the configured route. Never ask the user to choose "
             "a channel or target. Only set PUSH when the user explicitly asks to send to an "
             "external channel; never expose channel names or target labels in the question."
@@ -395,12 +438,28 @@ def _query(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return params
 
 
-def _task_summary(data: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: data.get(key) for key in TASK_SUMMARY_KEYS}
+_TASK_TYPE_LABEL_KEYS = {
+    "BATCH": "task_type_label_batch",
+    "SKILL": "task_type_label_skill",
+    "AGENTIC": "task_type_label_agentic",
+    "REMINDER": "task_type_label_reminder",
+}
 
 
-def _task_detail(data: Mapping[str, Any]) -> dict[str, Any]:
-    detail = _task_summary(data)
+def _task_type_label(data: Mapping[str, Any], activity: ActivityMessages) -> str:
+    """模型可见任务类型只用本地化标签，不把内部枚举带回正文。"""
+    key = _TASK_TYPE_LABEL_KEYS.get(str(data.get("task_type") or ""), "task_type_label_unknown")
+    return activity.fixed(key)
+
+
+def _task_summary(data: Mapping[str, Any], activity: ActivityMessages) -> dict[str, Any]:
+    summary = {key: data.get(key) for key in TASK_SUMMARY_KEYS}
+    summary["task_type_label"] = _task_type_label(data, activity)
+    return summary
+
+
+def _task_detail(data: Mapping[str, Any], activity: ActivityMessages) -> dict[str, Any]:
+    detail = _task_summary(data, activity)
     pending = data.get("pending_human")
     detail["pending_human"] = dict(pending) if isinstance(pending, Mapping) else None
     return detail
@@ -478,17 +537,15 @@ def _multi_target_guard(parameters: Mapping[str, Any]) -> dict[str, Any]:
 
 def _authoring_context(
     context: TaskSubmissionContext,
-    targets: Sequence[DeliveryTargetOption] = (),
-    default_timezone: str | None = None,
+    inherit_delivery: bool,
 ) -> ScheduleAuthoringContext:
     return ScheduleAuthoringContext(
         skills={skill.key: skill for skill in context.skills},
         mcp_servers=context.mcp_servers,
         entry_channel=context.entry_channel,
         delivery_route=context.delivery_route,
-        delivery_targets=targets,
         conversation_id=context.conversation_id,
-        default_timezone=default_timezone,
+        inherit_delivery=inherit_delivery,
     )
 
 
@@ -502,6 +559,7 @@ class BackgroundTaskToolSet:
         context: TaskSubmissionContext,
         skills: Sequence[ResolvedSkill],
         session_factory: SessionFactoryProvider | None = None,
+        draft_reply: DraftReply | None = None,
         settings_client: PlatformSettingsClient | None = None,
         fallback_timezone: str | None = None,
         resolve_client: ResolveClient | None = None,
@@ -510,6 +568,7 @@ class BackgroundTaskToolSet:
         self._context = context
         self._skills = {skill.key: skill for skill in skills}
         self._session_factory = session_factory
+        self._draft_reply = draft_reply
         self._settings_client = settings_client
         self._fallback_timezone = fallback_timezone
         self._resolve_client = resolve_client
@@ -694,7 +753,9 @@ class BackgroundTaskToolSet:
         specs: list[ToolSpec] = [
             (
                 LIST_DELIVERY_TARGETS_TOOL,
-                "List the user's safe outbound push targets. Call it only when the user "
+                "List the user's safe outbound push targets. Each item has a `display` for "
+                "user-facing text and an opaque `label` for the delivery.target argument; never "
+                "print `label` or any external identifier. Call it only when the user "
                 "explicitly asks to send to an external channel; never call it for ordinary "
                 "schedule creation and never invent a target label. Normal tasks omit delivery "
                 "and let the platform use the source conversation / configured route.",
@@ -706,14 +767,16 @@ class BackgroundTaskToolSet:
             ),
             (
                 DRAFT_SCHEDULE_TOOL,
+                "Runtime supplies the preview. Explain only the business requirements. "
+                "Do not ask for a channel by default. Use NONE to stop push or PUSH to restore it. "
                 "Prepare a NEW scheduled task for the user to confirm. It only creates a draft: "
                 "nothing runs and nothing is saved until the user confirms the card in the chat. "
                 "Decide from the business request, without asking the user to pick internals: "
                 "pure notification -> REMINDER; fixed skill and fixed parameters -> SKILL_PLAN; "
                 "runtime judgment, multiple tools or context -> AGENT_TURN. If the intent is "
                 "ambiguous, ask ONE business question (for example whether the customer/scope "
-                "is fixed) instead of guessing or offering an internal option menu. Delivery is "
-                "a platform default, not a user choice: never ask about channels/targets and "
+                "is fixed) instead of guessing or offering an internal option menu. "
+                "Use delivery.intent=NONE when asked not to push. Otherwise "
                 "normally omit delivery. Call it once per independent customer/target. Omit "
                 "timezone to use the platform default; ask only when the user's intent depends "
                 "on a different IANA timezone.",
@@ -725,9 +788,11 @@ class BackgroundTaskToolSet:
             ),
             (
                 DRAFT_SCHEDULE_UPDATE_TOOL,
+                "Runtime supplies the preview. Explain only the business requirements. "
+                "Do not ask for a channel by default. Use NONE to stop push or PUSH to restore it. "
                 "Prepare a CHANGE to one of the user's schedules (same fields as "
                 f"{DRAFT_SCHEDULE_TOOL}, plus schedule_id or query to locate it). Repeat the "
-                "COMPLETE new configuration, including parts that do not change; the preview "
+                "COMPLETE new configuration except delivery: omit delivery unless changing it. The preview "
                 "shows the before/after diff. It only creates a draft — the user must confirm it.",
                 update_schema,
                 ToolEffect.WRITE,
@@ -737,6 +802,8 @@ class BackgroundTaskToolSet:
             ),
             (
                 PROMOTE_RUN_TOOL,
+                "Runtime supplies the preview. Explain only the business requirements. "
+                "Do not ask for a channel by default. Use NONE to stop push or PUSH to restore it. "
                 "Turn one of the user's completed Runs into a NEW scheduled task draft. It reuses "
                 "the exact skill, stdin input and argv recorded from a successful "
                 "execute(target=skill) call in that run, binds date values to scheduler "
@@ -827,7 +894,9 @@ class BackgroundTaskToolSet:
                     "Apply the scheduled-task draft the user just saw. Only available when the "
                     "user's current message is exactly the confirmation word. The server binds "
                     "this action to the exact preview and draft hash admitted with that message; "
-                    "it takes no draft id. Call it once, then tell the user the result.",
+                    "it takes no draft id. Call it once, then tell the user the result using the localized "
+                    "message and display labels; do not print the schedule ID, draft ID or raw "
+                    "status codes.",
                     _schema({}, ()),
                     ToolEffect.WRITE,
                     self._confirm_schedule_draft,
@@ -843,7 +912,8 @@ class BackgroundTaskToolSet:
                     "user's current message is exactly the rejection word. The server binds this "
                     "action to the exact preview admitted with that message and immediately "
                     "invalidates it. It takes no draft id. Call it once, then tell the user the "
-                    "result.",
+                    "result using the localized message and display labels; do not print the "
+                    "schedule ID, draft ID or raw status codes.",
                     _schema({}, ()),
                     ToolEffect.WRITE,
                     self._reject_schedule_draft,
@@ -914,11 +984,21 @@ class BackgroundTaskToolSet:
         self, arguments: Mapping[str, Any], *, call_id: str
     ) -> dict[str, Any]:
         targets = await self._delivery_targets()
-        return {
-            "targets": [
-                {"label": target.label, "channel": target.route.channel} for target in targets
-            ]
-        }
+        activity = activity_messages(self._context.locale)
+        totals: dict[str, int] = {}
+        for target in targets:
+            totals[target.route.channel] = totals.get(target.route.channel, 0) + 1
+        seen: dict[str, int] = {}
+        items: list[dict[str, str]] = []
+        for target in targets:
+            channel = target.route.channel
+            seen[channel] = seen.get(channel, 0) + 1
+            key = CHANNEL_DISPLAY_KEYS.get(channel, "schedule_target_display_other")
+            display = activity.fixed(key)
+            if totals[channel] > 1:
+                display = f"{display} {seen[channel]}"
+            items.append({"label": target.label, "display": display, "channel": channel})
+        return {"targets": items}
 
     async def _draft_schedule(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
         return await self._draft(arguments, kind=DraftKind.CREATE)
@@ -937,7 +1017,7 @@ class BackgroundTaskToolSet:
         kind: DraftKind,
         target: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        authoring = await self._authoring(arguments)
+        authoring = await self._authoring(arguments, target=target)
         if authoring.clarification is not None:
             return self._clarification(authoring)
         return await self._submit_draft(arguments, kind=kind, target=target, authoring=authoring)
@@ -985,15 +1065,11 @@ class BackgroundTaskToolSet:
     def _promotion_payload(self, facts: PromotionFacts) -> dict[str, Any]:
         """Tool receipt facts: what was copied and which dates were bound."""
         return {
-            "run_id": str(facts.run_id),
-            "tool_call_id": facts.tool_call_id,
             "skill_key": facts.skill_key,
-            "skill_id": facts.skill_id,
             "executed_at": facts.executed_at.isoformat(),
             "input": dict(facts.input),
             "argv": list(facts.argv),
             "bindings": dict(facts.bindings),
-            "source": "RECORDED_SKILL_CALL",
         }
 
     async def _submit_draft(
@@ -1030,50 +1106,40 @@ class BackgroundTaskToolSet:
             ),
         )
         seq = await self._publish_preview(card)
-        return self._draft_receipt(card, response, authoring=authoring, seq=seq, extra=extra)
-
-    def _draft_receipt(
-        self,
-        card: ScheduleDraftPreview,
-        response: Mapping[str, Any],
-        *,
-        authoring: ScheduleAuthoringResult,
-        seq: int | None,
-        extra: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        plan = authoring.plan
-        assert plan is not None
         receipt = {
-            "draft_id": str(card.draft_id),
-            "draft_hash": card.draft_hash,
-            "status": response.get("status"),
-            "kind": str(card.kind),
-            "mode": str(card.preview.mode),
-            "preview": card.preview.model_dump(mode="json"),
-            "resolved_plan": plan.model_dump(mode="json"),
-            "resolved_payload": plan.payload.model_dump(mode="json"),
-            "confidence": authoring.confidence,
-            "reason": authoring.reason,
-            "budget_source": authoring.budget_source,
-            "session_target": str(plan.session_target),
-            "delivery": str(plan.delivery.intent),
-            "tools_allow": authoring.tools_allow,
-            "expires_at": response.get("expires_at"),
-            "preview_event_seq": seq,
+            "resolved_payload": plan.payload.model_dump(
+                mode="json", include={"text", "prompt", "input", "argv", "window"}
+            ),
             "preview_publication": "PUBLISHED" if seq is not None else "UNPUBLISHED",
-            "next_step": self._next_step(),
+            "next_step": (
+                self._next_step() if seq is not None
+                else "Report preview publication failure. Request a new preview."
+            ),
         }
         if extra:
             receipt.update(extra)
         return receipt
 
-    async def _authoring(self, arguments: Mapping[str, Any]) -> ScheduleAuthoringResult:
-        targets = await self._delivery_targets()
-        default_timezone = await self._default_timezone(arguments)
+    async def _authoring(
+        self, arguments: Mapping[str, Any], *, target: Mapping[str, Any] | None = None,
+    ) -> ScheduleAuthoringResult:
+        delivery = arguments.get("delivery")
+        inherit = target is not None and (
+            "delivery" not in arguments
+            or (delivery == {"intent": "PUSH"} and target.get("delivery_intent") == "PUSH")
+        )
+        context = _authoring_context(self._context, inherit)
         try:
-            return compile_schedule_plan(
+            body = compile_schedule_payload(arguments, context=context)
+            targets = await self._delivery_targets() if context.needs_delivery_targets(delivery) else ()
+            return finish_schedule_plan(
                 arguments,
-                context=_authoring_context(self._context, targets, default_timezone),
+                body,
+                context=replace(
+                    context,
+                    delivery_targets=targets,
+                    default_timezone=await self._default_timezone(arguments),
+                ),
             )
         except ScheduleAuthoringError as exc:
             raise TaskToolError(exc.code, exc.message, exc.data) from exc
@@ -1144,11 +1210,12 @@ class BackgroundTaskToolSet:
 
     def _next_step(self) -> str:
         return (
-            "The preview has already been published to the chat as a normal assistant message, "
-            "so the user can see it right now. Do not repeat, quote, re-render or summarize the "
-            "preview text; the user already has it. Reply with one short sentence asking the "
-            "user to reply `确认` to create it or `拒绝` to discard it; you cannot confirm or "
-            "create it yourself."
+            "Explain only the business requirements from the complete task: customer/scope, "
+            "deliverables, filters, reporting window, columns and parameters. Runtime supplies "
+            "status, schedule time, destination, budget, preflight and confirmation in its own "
+            "preview; do not repeat them, even if the user mentioned them. Never print enum codes, "
+            "UUIDs, hashes, route IDs, delivery target labels or external user identifiers. "
+            "Do not repeat the confirm/reject instruction."
         )
 
     def _draft_body(
@@ -1182,8 +1249,11 @@ class BackgroundTaskToolSet:
             "context": context,
             "payload": plan.payload.model_dump(mode="json"),
             "session_target": str(plan.session_target),
-            "delivery": plan.delivery.model_dump(mode="json", exclude_none=True),
         }
+        if self._context.delivery_route is not None:
+            body["source_target_key"] = delivery_target_key(self._context.delivery_route)
+        if "delivery" in plan.model_fields_set:
+            body["delivery"] = plan.delivery.model_dump(mode="json", exclude_none=True)
         if kind is DraftKind.UPDATE:
             if target is None:
                 raise TaskToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, "update needs a target")
@@ -1222,17 +1292,23 @@ class BackgroundTaskToolSet:
             )
             return None
         try:
-            return await publish_schedule_draft_preview(
+            reply = self._draft_reply
+            standalone = reply is not None and reply.standalone
+            seq = await publish_schedule_draft_preview(
                 self._session_factory,
                 tenant_id=context.tenant_id,
                 conversation_id=context.conversation_id,
                 run_id=run_id,
                 card=card,
+                message_id=context.input_message_id if standalone else None,
                 locale=context.locale,
                 route=context.delivery_route,
                 agent_id=context.agent.id,
                 platform_user_id=context.actor_user_id,
             )
+            if reply is not None and standalone:
+                reply.published = True
+            return seq
         except Exception as exc:  # noqa: BLE001 - 预览写失败不能把已落库的 Draft 报成失败
             logger.warning(
                 "schedule_draft_preview_unpublished draft_id=%s error=%s",
@@ -1292,7 +1368,6 @@ class BackgroundTaskToolSet:
                 preview.get("timezone") if isinstance(preview, Mapping) else None
             )
             return self._confirmed_result(
-                draft_id,
                 response,
                 timezone_name=timezone_name if isinstance(timezone_name, str) else None,
             )
@@ -1306,7 +1381,7 @@ class BackgroundTaskToolSet:
             trace_id=context.trace_id,
             locale=context.locale,
         )
-        return self._rejected_result(draft_id, response)
+        return self._rejected_result(response)
 
     def _draft_is_live(self, draft: Mapping[str, Any]) -> bool:
         expires_at = draft.get("expires_at")
@@ -1334,6 +1409,7 @@ class BackgroundTaskToolSet:
         }
 
     def _draft_state_result(self, status: str, action: str) -> dict[str, Any]:
+        activity = activity_messages(self._context.locale)
         if status == "REJECTED" and action == "REJECT":
             # 对已拒绝的预览再拒绝：事实已成立，不需要也不应该重新生成。
             key = "schedule_draft_receipt_rejected"
@@ -1346,12 +1422,16 @@ class BackgroundTaskToolSet:
             key = keys.get(status, "schedule_draft_state_unavailable")
         return {
             "status": status or "UNAVAILABLE",
-            "message": activity_messages(self._context.locale).fixed(key),
+            "display": {"status": _display_text(activity, "status", status)},
+            "next_step": (
+                "Use the localized message. Do not print raw status codes, draft IDs "
+                "or the error code."
+            ),
+            "message": activity.fixed(key),
         }
 
     def _confirmed_result(
         self,
-        draft_id: uuid.UUID,
         response: Mapping[str, Any],
         *,
         timezone_name: str | None,
@@ -1363,25 +1443,39 @@ class BackgroundTaskToolSet:
             if next_fire_at is not None
             else activity.fixed("schedule_draft_receipt_confirmed_no_fire")
         )
+        destination = None
+        if response.get("destination"):
+            target = ScheduleDestination.model_validate(response["destination"])
+            destination = destination_text(target, self._context.locale)
+            message = "\n".join((str(response["effective_name"]), message, destination))
         return {
             "status": "CONFIRMED",
-            "draft_id": str(draft_id),
-            "schedule_id": response.get("schedule_id"),
-            "schedule_status": response.get("status"),
             "next_fire_at": response.get("next_fire_at"),
+            "display": {
+                "status": _display_text(activity, "schedule_status", response.get("status")),
+                "first_fire_at": next_fire_at,
+                "destination": destination,
+            },
+            "next_step": (
+                "Use the localized status and first-run time. Never print the schedule ID, "
+                "draft ID or raw status code. Do not repeat the confirm/reject instruction."
+            ),
             "message": message,
         }
 
     def _rejected_result(
-        self, draft_id: uuid.UUID, response: Mapping[str, Any]
+        self, response: Mapping[str, Any]
     ) -> dict[str, Any]:
+        activity = activity_messages(self._context.locale)
         return {
             "status": "REJECTED",
-            "draft_id": str(draft_id),
             "rejected_at": response.get("rejected_at"),
-            "message": activity_messages(self._context.locale).fixed(
-                "schedule_draft_receipt_rejected"
+            "display": {"status": _display_text(activity, "status", "REJECTED")},
+            "next_step": (
+                "Use the localized message. Do not print the draft ID, raw status code "
+                "or schedule IDs."
             ),
+            "message": activity.fixed("schedule_draft_receipt_rejected"),
         }
 
     # ------------------------------------------------------------ Lifecycle
@@ -1518,7 +1612,7 @@ class BackgroundTaskToolSet:
             trace_id=self._context.trace_id,
             actor_user_id=self._context.actor_user_id,
         )
-        return _task_detail(data)
+        return _task_detail(data, activity_messages(self._context.locale))
 
     async def _list_tasks(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
         data = await self._client.list_tasks(
@@ -1528,7 +1622,13 @@ class BackgroundTaskToolSet:
             **_query(arguments),
         )
         items = data.get("items") or []
-        return {**data, "items": [_task_summary(item) for item in items if isinstance(item, Mapping)]}
+        activity = activity_messages(self._context.locale)
+        return {
+            **data,
+            "items": [
+                _task_summary(item, activity) for item in items if isinstance(item, Mapping)
+            ],
+        }
 
     async def _cancel_task(self, arguments: Mapping[str, Any], *, call_id: str) -> dict[str, Any]:
         return await self._client.cancel_task(

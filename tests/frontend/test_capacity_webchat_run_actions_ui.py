@@ -587,6 +587,7 @@ const obs = {};
     idleActive: runStopView('RUNNING', idleStop),
     idleCompleted: runStopView('COMPLETED', idleStop),
     idleCancelled: runStopView('CANCELLED', idleStop),
+    cancelling: runStopView('CANCELLED', stopState({ phase: 'STOPPING', runId: RUN_A })),
     confirming: runStopView('RUNNING', stopState({ phase: 'CONFIRMING', runId: RUN_A })),
     confirmingTerminal: runStopView('COMPLETED', stopState({ phase: 'CONFIRMING', runId: RUN_A })),
     stopping: runStopView('RUNNING', stopState({ phase: 'STOPPING', runId: RUN_A })),
@@ -1209,6 +1210,7 @@ def test_b283_stop_view_never_offers_stop_on_terminal_runs(actions_logic: dict[s
     matrix = actions_logic["stopViewMatrix"]
     assert matrix["idleActive"] == {"kind": "idle"}
     assert matrix["idleCompleted"] == {"kind": "unavailable"}, "已完成不再提供停止"
+    assert matrix["cancelling"] == {"kind": "stopped"}
     assert matrix["idleCancelled"] == {"kind": "stopped"}, "已取消如实展示结果"
     assert matrix["confirming"] == {"kind": "confirming"}
     assert matrix["confirmingTerminal"] == {"kind": "unavailable"}, "终态不保留待确认"

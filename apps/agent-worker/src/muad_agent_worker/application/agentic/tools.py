@@ -42,6 +42,7 @@ from muad_agent_core.tools import (
     static_write_targets,
 )
 from muad_agent_core.tools.pipeline import compute_args_hash
+from muad_agent_tools.shared.execute import execute_definition
 from muad_contracts import (
     SnapshotSkill,
     SnapshotTool,
@@ -480,26 +481,7 @@ def _register_execute(
         else None
     )
 
-    async def execute(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        target = arguments.get("target")
-        if target == "workspace":
-            extra = set(arguments) - {"target", "command", "cwd", "timeout_sec"}
-            if extra:
-                raise ToolError(
-                    "COMMON_VALIDATION_ERROR",
-                    f"workspace target does not accept {sorted(extra)}",
-                )
-            if workspace is None:
-                raise ToolError("WORKSPACE_UNAVAILABLE", "workspace shell is not configured")
-            return await workspace.execute(arguments, call=call)
-        if target != "skill":
-            raise ToolError("COMMON_VALIDATION_ERROR", "target must be skill or workspace")
-        extra = set(arguments) - {"target", "skill_key", "tool", "input", "argv", "timeout_sec"}
-        if extra:
-            raise ToolError(
-                "COMMON_VALIDATION_ERROR",
-                f"skill target does not accept {sorted(extra)}",
-            )
+    async def execute_skill(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         if skills is None or router is None:
             raise ToolError("SKILL_NOT_EFFECTIVE", "no skill is effective")
         route = router.resolve(arguments.get("skill_key"), arguments.get("tool"))
@@ -527,48 +509,18 @@ def _register_execute(
             ) from exc
         return content if isinstance(content, ToolResult) else ToolResult(content)
 
-    registry.register(
-        ToolDefinition(
-            name=EXECUTE_TOOL,
-            description=(
-                "Execute a frozen skill or run a command in the user's workspace. "
-                "target=skill: pass skill_key; tool only for multi-tool skills; input is JSON "
-                "stdin and argv are literal CLI arguments. target=workspace: pass command; "
-                "write deliverables under $SKILL_OUTPUT_DIR so they are registered and delivered. "
-                "For instructions-only skills use load_skill and MCP tools instead."
-            ),
-            input_schema={
-                "type": "object",
-                "required": ["target"],
-                "additionalProperties": False,
-                "properties": {
-                    "target": {"type": "string", "enum": ["skill", "workspace"]},
-                    "skill_key": {"type": "string", "minLength": 1},
-                    "tool": {"type": "string", "minLength": 1},
-                    "input": {"type": "object"},
-                    "argv": {"type": "array", "items": {"type": "string"}},
-                    "command": {"type": "string", "minLength": 1},
-                    "cwd": {"type": "string", "minLength": 1},
-                    "timeout_sec": {"type": "number", "exclusiveMinimum": 0},
-                },
-            },
-            effect=ToolEffect.EXTERNAL,
-            write_targets=lambda arguments: frozenset(
-                {
-                    _workspace_write_target(frozen.task.id)
-                    if arguments.get("target") == "workspace"
-                    else (
-                        f"skill:{arguments.get('skill_key')}"
-                        if isinstance(arguments.get("skill_key"), str)
-                        and arguments.get("skill_key")
-                        else "skill"
-                    )
-                }
-            ),
-            handler=execute,
-            capabilities=frozenset({ToolCapability.SKILL_EXECUTE}),
-        )
-    )
+    def write_targets(arguments: Mapping[str, Any]) -> frozenset[str]:
+        if arguments.get("target") == "workspace":
+            return frozenset({_workspace_write_target(frozen.task.id)})
+        key = arguments.get("skill_key")
+        return frozenset({f"skill:{key}" if isinstance(key, str) and key else "skill"})
+
+    registry.register(execute_definition(
+        skill=execute_skill if skills is not None else None,
+        workspace=workspace.execute if workspace else None,
+        platforms=bool(workspace and workspace.supports_platforms),
+        multi_tool=True, write_targets=write_targets,
+    ))
     allowed[EXECUTE_TOOL] = RegisteredTool(
         EXECUTE_TOOL,
         "SKILL:execute" if skills is not None else "PLATFORM:execute",

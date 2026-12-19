@@ -24,7 +24,7 @@ from muad_agent_core.skill import (
     SkillExecutionStatus,
     collect_outputs,
 )
-from muad_agent_core.tools import ToolCall
+from muad_agent_core.tools import ToolCall, ToolResult
 from muad_agent_worker.application.agentic.outputs import RegisteredSkillOutput
 from muad_agent_worker.application.agentic.snapshot import load_frozen_execution
 from muad_agent_worker.application.agentic.tools import build_registry
@@ -198,6 +198,8 @@ async def test_execute_registry_supports_workspace_target(tenant: TenantContext)
     seen: list[str] = []
 
     class Workspace:
+        supports_platforms = False
+
         async def execute(self, arguments: dict[str, Any], *, call: ToolCall) -> Any:
             seen.append(arguments["command"])
             from muad_agent_core.tools import ToolResult
@@ -417,3 +419,199 @@ def test_checksum_cache_skips_read_when_stat_signature_matches(tmp_path: Path) -
     assert cached is None
     assert cached_size == size
     assert cached_signature == signature
+
+
+def _worker_output_file(tmp_path: Path, name: str = "report.txt") -> Path:
+    path = tmp_path / name
+    path.write_bytes(b"payload")
+    return path
+
+
+def _output(name: str, path: Path) -> OutputFile:
+    import hashlib
+
+    data = path.read_bytes()
+    return OutputFile(
+        relative_path=name,
+        size=len(data),
+        checksum="sha256:" + hashlib.sha256(data).hexdigest(),
+        path=path,
+    )
+
+
+def _worker_task() -> _Task:
+    return _Task(
+        id=uuid.uuid4(),
+        tenant_id="default",
+        actor_user_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+    )
+
+
+async def test_worker_stdout_limit_natural_completion_registers_with_shared_assessment(
+    tmp_path: Path,
+) -> None:
+    path = _worker_output_file(tmp_path)
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        exit_code=0,
+        output_notice="SKILL_STDOUT_LIMIT",
+        output_truncated=True,
+        process_completed=True,
+        completion_proven=True,
+        outputs=(_output("report.txt", path),),
+    )
+    artifacts = _Artifacts()
+    failures: list[dict[str, str]] = []
+
+    registered = await register_skill_outputs(
+        artifacts,  # type: ignore[arg-type]
+        _worker_task(),  # type: ignore[arg-type]
+        result,
+        purpose="TOOL_RESULT",
+        failures=failures,
+    )
+
+    assert len(registered) == 1
+    assert len(artifacts.calls) == 1
+    assert failures == []
+    rendered = _result_text(
+        result,
+        outputs=registered,
+        registration_failures=failures,
+        call_id="call-worker-stdout",
+    )
+    assert isinstance(rendered, ToolResult)
+    payload = json.loads(rendered.content)
+    assert payload["error"]["code"] == "SKILL_STDOUT_LIMIT"
+    assert payload["output_notice"] == "SKILL_STDOUT_LIMIT"
+    assert payload["output_truncated"] is True
+    assert payload["required_count"] == 1
+    assert payload["all_required_registered"] is True
+    assert payload["outputs"][0]["artifact_id"] == str(registered[0].artifact_id)
+    assert payload["outputs"][0]["version"] == 1
+    assert payload["artifact_refs"][0]["tool_call_id"] == "call-worker-stdout"
+    assert rendered.outcome is not None
+    assert rendered.outcome.error_code == "SKILL_STDOUT_LIMIT"
+    assert rendered.outcome.artifact_refs[0].artifact_id == str(registered[0].artifact_id)
+    assert rendered.outcome.all_required_registered is True
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        (
+            {
+                "output_notice": "SKILL_STDOUT_LIMIT",
+                "output_truncated": True,
+                "process_completed": False,
+                "terminated_by_host": True,
+                "completion_proven": False,
+            },
+            "SKILL_STDOUT_LIMIT",
+        ),
+        (
+            {
+                "status": SkillExecutionStatus.SUCCEEDED,
+                "output_notice": "SANDBOX_OUTPUT_LIMIT",
+            },
+            "SANDBOX_OUTPUT_LIMIT",
+        ),
+        (
+            {"output_notice": "SKILL_OUTPUT_PATH_INVALID"},
+            "SKILL_OUTPUT_PATH_INVALID",
+        ),
+    ],
+)
+async def test_worker_rejected_output_cases_never_register_and_keep_diagnostics(
+    tmp_path: Path, kwargs: dict[str, object], reason: str
+) -> None:
+    path = _worker_output_file(tmp_path)
+    defaults: dict[str, object] = {
+        "status": SkillExecutionStatus.FAILED,
+        "exit_code": 0,
+        "outputs": (_output("report.txt", path),),
+    }
+    defaults.update(kwargs)
+    result = SkillExecutionResult(**defaults)  # type: ignore[arg-type]
+    artifacts = _Artifacts()
+    failures: list[dict[str, str]] = []
+
+    registered = await register_skill_outputs(
+        artifacts,  # type: ignore[arg-type]
+        _worker_task(),  # type: ignore[arg-type]
+        result,
+        failures=failures,
+    )
+
+    assert registered == ()
+    assert artifacts.calls == []
+    assert failures == [{"relative_path": "report.txt", "error_code": reason}]
+    rendered = _result_text(
+        result,
+        outputs=registered,
+        registration_failures=failures,
+        call_id="call-worker-rejected",
+    )
+    assert isinstance(rendered, ToolResult)
+    payload = json.loads(rendered.content)
+    assert payload["outputs"] == []
+    assert payload["required_count"] == 1
+    assert payload["all_required_registered"] is False
+    assert payload["registration_failures"] == [
+        {"relative_path": "report.txt", "error_code": reason}
+    ]
+    assert rendered.outcome is not None
+    if reason == "SKILL_STDOUT_LIMIT":
+        assert rendered.outcome.error_code == "SKILL_STDOUT_LIMIT"
+    else:
+        assert rendered.outcome.error_code == reason
+    assert rendered.outcome.artifact_refs == ()
+
+
+async def test_worker_partial_registration_failure_keeps_required_set_and_diagnostic(
+    tmp_path: Path,
+) -> None:
+    first = _worker_output_file(tmp_path, "a.txt")
+    second = _worker_output_file(tmp_path, "b.txt")
+
+    class _PartialArtifacts(_Artifacts):
+        async def write_from_workspace(self, **kwargs: Any) -> TaskArtifactWriteResponse:
+            if kwargs["relative_path"] == "b.txt":
+                raise OSError("disk full")
+            return await super().write_from_workspace(**kwargs)
+
+    result = SkillExecutionResult(
+        status=SkillExecutionStatus.FAILED,
+        exit_code=0,
+        output_notice="SKILL_STDOUT_LIMIT",
+        output_truncated=True,
+        process_completed=True,
+        completion_proven=True,
+        outputs=(_output("a.txt", first), _output("b.txt", second)),
+    )
+    failures: list[dict[str, str]] = []
+    registered = await register_skill_outputs(
+        _PartialArtifacts(),  # type: ignore[arg-type]
+        _worker_task(),  # type: ignore[arg-type]
+        result,
+        failures=failures,
+    )
+    assert [item.relative_path for item in registered] == ["a.txt"]
+    assert failures == [{"relative_path": "b.txt", "error_code": "OSError"}]
+
+    rendered = _result_text(
+        result,
+        outputs=registered,
+        registration_failures=failures,
+        call_id="call-worker-partial",
+    )
+    assert isinstance(rendered, ToolResult)
+    payload = json.loads(rendered.content)
+    assert payload["required_count"] == 2
+    assert payload["all_required_registered"] is False
+    assert payload["registration_failures"] == [
+        {"relative_path": "b.txt", "error_code": "OSError"}
+    ]
+    assert rendered.outcome.artifact_refs == ()
+    assert rendered.outcome.required_count == 2

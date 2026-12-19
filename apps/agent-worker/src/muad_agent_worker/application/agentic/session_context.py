@@ -29,7 +29,7 @@ _CONVERSATION_QUERY = text(
     "AND agent_id = :agent_id AND is_deleted = false"
 )
 _MESSAGES_QUERY = text(
-    "SELECT event_type, payload_json FROM runtime.canonical_event "
+    "SELECT seq, event_type, payload_json FROM runtime.canonical_event "
     "WHERE tenant_id = :tenant_id AND conversation_id = :conversation_id "
     "AND run_id IS NOT NULL AND event_type IN ('USER_MESSAGE', 'ASSISTANT_MESSAGE') "
     "AND is_deleted = false ORDER BY seq DESC LIMIT :limit"
@@ -120,7 +120,14 @@ def _messages(rows: Sequence[object]) -> tuple[ModelMessage, ...]:
         content = text_value.strip()
         if len(content) > MAX_SESSION_MESSAGE_CHARS:
             content = content[: MAX_SESSION_MESSAGE_CHARS - 1] + "…"
-        messages.append(ModelMessage(role=role, content=content))
+        seq = getattr(row, "seq", None)
+        messages.append(
+            ModelMessage(
+                role=role,
+                content=content,
+                source_event_seq=int(seq) if seq is not None else None,
+            )
+        )
     return tuple(messages)
 
 

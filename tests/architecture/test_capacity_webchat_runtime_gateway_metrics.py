@@ -37,7 +37,6 @@ from muad_agent_runtime import metrics as runtime_metrics
 from muad_api import render_metrics
 from muad_common import SharedSettings
 from muad_im_gateway import metrics as gateway_metrics
-from muad_im_gateway.application.channel_delivery import TerminalDeliveryStatus
 from muad_im_gateway.application.sse import SseEvent
 from muad_im_gateway.application.webchat_streams import (
     SseBufferLedger,
@@ -67,9 +66,6 @@ RUNTIME_CAPACITY_SOURCE = (
 RUNTIME_TAIL_HUB_SOURCE = (
     ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/event_tail_hub.py"
 )
-RUNTIME_DELIVERY_PUMP_SOURCE = (
-    ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/channel_delivery_pump.py"
-)
 RUNTIME_RETENTION_SOURCE = (
     ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/channel_retention.py"
 )
@@ -80,9 +76,6 @@ GATEWAY_STREAMS_SOURCE = (
 )
 GATEWAY_RUNTIME_CLIENT_SOURCE = (
     ROOT / "apps/im-gateway/src/muad_im_gateway/application/runtime_client.py"
-)
-GATEWAY_CHANNEL_DELIVERY_SOURCE = (
-    ROOT / "apps/im-gateway/src/muad_im_gateway/application/channel_delivery.py"
 )
 
 #: 每个运行时角色：各自在独立进程里安装自己的目录并渲染 `/metrics`（互不 import、互不泄漏）。
@@ -128,6 +121,7 @@ ALLOWED_LABEL_NAMES = frozenset(
         "service",
         "pool",
         "stage",
+        "topic",
         "workload",
         "loop",
         "caller",
@@ -136,6 +130,7 @@ ALLOWED_LABEL_NAMES = frozenset(
         "generation",
         # 事件批大小桶：固定上界，低基数。
         "bucket",
+        "source_kind",
     }
 )
 SENSITIVE_LABEL_MARKERS = (
@@ -414,6 +409,10 @@ def test_b298_runtime_catalog_covers_model_admission_stream_delivery_and_retenti
     assert catalog[runtime_metrics.RUNTIME_MAINTENANCE_METRIC] == ("counter", ("loop", "status"))
     assert catalog[runtime_metrics.EVENT_STREAM_HINT_METRIC] == ("counter", ("status",))
     assert catalog[runtime_metrics.EVENT_TAIL_HUB_METRIC] == ("counter", ("outcome",))
+    assert catalog[runtime_metrics.RUNTIME_WAKEUP_HINT_METRIC] == (
+        "counter",
+        ("topic", "event"),
+    )
     assert catalog[runtime_metrics.REPLY_DELTA_METRIC] == ("counter", ("status",))
     assert catalog[runtime_metrics.TOOL_AUDIT_METRIC] == ("counter", ("status",))
     assert catalog[runtime_metrics.CHANNEL_DELIVERY_METRIC] == ("counter", ("status",))
@@ -458,6 +457,12 @@ def test_b298_label_values_are_closed_bounded_enums() -> None:
         tail_outcomes
     )
     assert len(tail_outcomes) <= 8, f"tail hub outcome 词表必须封闭（当前 {sorted(tail_outcomes)}）"
+
+    wake_topics = set(get_args(runtime_metrics.WakeupTopic))
+    assert wake_topics <= {"continuation", "late_results", "control", "delivery", "memory"}
+    assert len(wake_topics) <= 8
+    wake_events = set(get_args(runtime_metrics.WakeupEvent))
+    assert wake_events == {"notify", "remote", "woken", "timeout"}
 
     loops = set(get_args(runtime_metrics.RuntimeLoop))
     assert {"reaper", "deadline", "execution_slot", "delivery", "retention"} <= loops
@@ -634,27 +639,31 @@ def test_b298_runtime_queue_and_slots_are_visible() -> None:
 
 
 def test_b298_runtime_model_capacity_settlement_and_unknown_are_visible() -> None:
-    """[B-298] 模型容量：预占/结算（含 UNKNOWN 保留）/失约/过期清扫都在目录里。"""
+    """[B-298] Redis model control: reserve/settle/UNKNOWN/lease-lost/sweep stay observable."""
     tree = _parse_source(RUNTIME_CAPACITY_SOURCE)
     assert "muad_agent_runtime.metrics" in _imports(RUNTIME_CAPACITY_SOURCE)
-    reserve = _class_method(tree, "ModelCapacityService", "reserve")
-    assert {"REUSED", "RESERVED"} <= _recorded_literals(
-        reserve, "record_outcome", "MODEL_CAPACITY_METRIC"
-    ) or _metric_references(reserve, "MODEL_CAPACITY_METRIC") >= 1, (
-        "预占必须按 workload/status 计数"
-    )
-    assert _metric_references(tree, "MODEL_CAPACITY_METRIC") >= 2, "拒绝分支与成功分支都要计数"
-    assert _returned_literals(_function(tree, "_settlement_status")) == {"SETTLED", "UNKNOWN"}, (
-        "UNKNOWN 保留占用必须与 SETTLED 一样可见（词表封闭）"
-    )
-    advance = _class_method(tree, "ModelCapacityService", "_advance")
-    assert _metric_references(advance, "MODEL_SETTLEMENT_METRIC") >= 1, "结算必须记结果状态"
-    transition = _function(tree, "_advance_transition")
-    assert _metric_references(transition, "MODEL_LEASE_LOST_METRIC") >= 1, "失约必须留痕"
-    sweep = _class_method(tree, "ModelCapacityService", "sweep_expired")
-    assert _metric_references(sweep, "MODEL_SWEEP_METRIC") >= 1, "过期清扫的批量必须可见"
-    renew = _class_method(tree, "ModelCapacityService", "renew")
+    reserve = _class_method(tree, "ModelControlService", "_reservation_result")
+    assert {"REUSED", "RESERVED"} <= {
+        str(item.value)
+        for item in ast.walk(reserve)
+        if isinstance(item, ast.Constant) and isinstance(item.value, str)
+    }
+    assert _metric_references(reserve, "MODEL_CAPACITY_METRIC") >= 1
+    assert _metric_references(tree, "MODEL_CAPACITY_METRIC") >= 2
+    settle = _class_method(tree, "ModelControlService", "_settle_terminal_flow")
+    assert _metric_references(settle, "MODEL_SETTLEMENT_METRIC") >= 1
+    unknown_flow = _class_method(tree, "ModelControlService", "_settle_unknown_flow")
+    assert any(
+        isinstance(item, ast.Constant) and item.value == "UNKNOWN"
+        for item in ast.walk(unknown_flow)
+    ), "UNKNOWN retention must stay explicit"
+    renew = _class_method(tree, "ModelControlService", "renew")
     assert _metric_references(renew, "MODEL_LEASE_LOST_METRIC") >= 1
+    sweep_source = (
+        ROOT / "apps/agent-runtime/src/muad_agent_runtime/application/model_control_sweep.py"
+    )
+    sweep_tree = _parse_source(sweep_source)
+    assert _metric_references(sweep_tree, "MODEL_SWEEP_METRIC") >= 1
 
 
 def test_b298_runtime_event_stream_and_fencing_are_visible() -> None:
@@ -694,23 +703,6 @@ def test_b298_runtime_event_stream_and_fencing_are_visible() -> None:
 
 def test_b298_runtime_delivery_and_retention_are_visible() -> None:
     """[B-298] 交付泵的诚实结局（含 UNKNOWN）与保留清理的四类回收量都在目录里。"""
-    pump = _parse_source(RUNTIME_DELIVERY_PUMP_SOURCE)
-    assert "muad_agent_runtime.metrics" in _imports(RUNTIME_DELIVERY_PUMP_SOURCE)
-    assert _returned_literals(_function(pump, "_delivery_status")) == {
-        "DELIVERED",
-        "NOT_SENT",
-        "UNKNOWN",
-    }, "交付结局必须按实际发送结果分档（词表封闭）"
-    deliver_once = _class_method(pump, "ChannelDeliveryPump", "_deliver_once")
-    assert _metric_references(deliver_once, "CHANNEL_DELIVERY_METRIC") >= 2, (
-        "未授租约的重放与真实结局都要计数"
-    )
-    reasons = _recorded_literals(pump, "record_reason", "CHANNEL_DELIVERY_FAILURE_METRIC")
-    assert {"pump_failed", "attempt_failed", "crashed"} <= reasons, (
-        f"泵失败/尝试失败/崩溃必须可区分：{sorted(reasons)}"
-    )
-    assert reasons <= set(get_args(runtime_metrics.DeliveryFailureReason))
-
     retention = _parse_source(RUNTIME_RETENTION_SOURCE)
     kinds = _label_literals(retention, "record_counter", "WEBCHAT_RETENTION_REMOVED_METRIC", "kind")
     assert kinds == {"stream_replay", "history", "notifications", "staging_upload"}, (
@@ -774,19 +766,7 @@ def test_b298_gateway_pool_wait_and_delivery_are_visible() -> None:
     assert pools == {"stream", "egress"}, f"池等待必须按真实池名计数：{sorted(pools)}"
     assert pools <= set(get_args(gateway_metrics.GatewayPool))
 
-    delivery_tree = _parse_source(GATEWAY_CHANNEL_DELIVERY_SOURCE)
-    recorder = _function(delivery_tree, "_record_outcome")
-    assert _metric_references(recorder, "CHANNEL_DELIVERY_METRIC") >= 1, (
-        "交付结局必须落在网关交付家族上"
-    )
-    statuses = _helper_literals(delivery_tree, "_record_outcome")
-    assert {"delivered", "deduplicated", "failed"} <= statuses, (
-        f"交付/去重/失败必须可区分：{sorted(statuses)}"
-    )
-    assert statuses <= set(get_args(gateway_metrics.DeliveryStatus))
-    assert set(get_args(gateway_metrics.DeliveryStatus)) == set(
-        get_args(TerminalDeliveryStatus)
-    ), "指标词表与领域结局词表必须同源（不各写一份）"
+
 
 
 # --- 1/2/3. 真实公开流：缓冲回压、订阅上限与低基数（真实账本，无共享数据） -----------------
@@ -935,7 +915,6 @@ def test_b298_runtime_families_record_real_samples_without_leaking_identifiers()
     gateway_metrics.record_subscription("resumed")
     gateway_metrics.record_sse_close("total_buffer")
     gateway_metrics.record_pool_wait("stream")
-    gateway_metrics.record_outcome(gateway_metrics.CHANNEL_DELIVERY_METRIC, "deduplicated")
     after = render_metrics()
 
     assert _delta(
@@ -959,5 +938,4 @@ def test_b298_runtime_families_record_real_samples_without_leaking_identifiers()
     assert _delta(after, before, "gateway_sse_subscription_total", {"status": "resumed"}) >= 1
     assert _delta(after, before, "gateway_sse_closed_total", {"reason": "total_buffer"}) >= 1
     assert _delta(after, before, "gateway_http_pool_wait_total", {"pool": "stream"}) >= 1
-    assert _delta(after, before, "gateway_channel_delivery_total", {"status": "deduplicated"}) >= 1
     assert str(run_id) not in after and CANARY_SESSION not in after

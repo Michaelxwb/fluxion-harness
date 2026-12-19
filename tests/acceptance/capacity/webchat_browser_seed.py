@@ -41,7 +41,6 @@ from muad_agent_core.agent.continuation import RunnerCheckpoint
 from muad_agent_runtime.application.async_tools.continuation_service import ExecutionIdentity
 from muad_agent_runtime.application.channel_notifications import (
     KIND_RUN_COMPLETED,
-    run_terminal_delivery_key,
     write_run_notification,
 )
 from muad_agent_runtime.application.checkpoint import suspend_memory_confirmation
@@ -57,6 +56,7 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunSubmission,
 )
 from muad_contracts.memory import MemoryConfirmationProposal, RememberMemoryInput, memory_hash
+from muad_message_delivery import run_terminal_key
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 #: 内部事件 canary：写入 canonical 行后必须被公开投影过滤掉（E-13）。
@@ -306,7 +306,7 @@ async def complete_run(args: argparse.Namespace) -> dict[str, Any]:
                 session,
                 run=run,
                 kind=KIND_RUN_COMPLETED,
-                delivery_key=run_terminal_delivery_key(run.id),
+                delivery_key=run_terminal_key(run.id),
             )
             return {
                 "run_id": str(run.id),
@@ -381,7 +381,6 @@ async def _seed_snapshot(
     }
     snapshot = RuntimeSnapshot(
         tenant_id=tenant_id,
-        run_id=run_id,
         schema_version=1,
         agent_revision=int(agent.revision),
         model_revision=int(model.revision),
@@ -599,7 +598,7 @@ async def renotify(args: argparse.Namespace) -> dict[str, Any]:
                 session,
                 run=run,
                 kind=KIND_RUN_COMPLETED,
-                delivery_key=run_terminal_delivery_key(run.id),
+                delivery_key=run_terminal_key(run.id),
             )
             return {
                 "notification_id": None if receipt is None else str(receipt.id),

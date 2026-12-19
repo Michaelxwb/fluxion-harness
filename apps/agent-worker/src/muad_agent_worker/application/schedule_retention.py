@@ -46,6 +46,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import sqlalchemy as sa
+from muad_common.leader_election import LeaderElector
 from muad_contracts import TaskStatus
 from muad_logging import get_logger
 from sqlalchemy import Row
@@ -63,9 +64,10 @@ from ..infrastructure.models.task import (
     TaskExecutionCheckpoint,
     TaskHumanInteraction,
     TaskMessageOutbox,
+    TaskScheduleDraft,
 )
 from ..infrastructure.models.task_submission import TaskSubmission
-from ..metrics import record_loop_tick
+from ..metrics import record_loop_tick, record_schedule_retention
 from .platform_settings import resolve_platform_settings
 from .ports import PlatformSettingsClient
 from .task_events import EntityType
@@ -88,16 +90,28 @@ TERMINAL_TASK_STATUSES: tuple[str, ...] = (
 PENDING_DELIVERY_STATUS = "PENDING"
 PENDING_OUTBOX_STATUS = "PENDING"
 
-#: 位置游标：`(create_time, id)` 的字典序；两个流各持一条。
+#: Draft 过期转换与终态清理状态；CONFIRMED 永不清理。
+DRAFT_STATUS_PENDING = "PENDING"
+DRAFT_STATUS_EXPIRED = "EXPIRED"
+DRAFT_STATUS_CANCELLED = "CANCELLED"
+DRAFT_STATUS_REJECTED = "REJECTED"
+TERMINAL_DRAFT_STATUSES: tuple[str, ...] = (
+    DRAFT_STATUS_EXPIRED,
+    DRAFT_STATUS_CANCELLED,
+    DRAFT_STATUS_REJECTED,
+)
+
+#: 位置游标：`(create_time, id)` 的字典序；三个流各持一条。
 Position = tuple[datetime, uuid.UUID]
 
 
 @dataclass(frozen=True, slots=True)
 class RetentionCursor:
-    """两个清理流各自的下一批起点；`None` 表示该流已扫到末尾（下一轮从头发起）。"""
+    """清理流各自的下一批起点；`None` 表示该流已扫到末尾（下一轮从头发起）。"""
 
     execution: Position | None = None
     fire: Position | None = None
+    draft: Position | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +129,12 @@ class RetentionBatchReport:
     message_outbox_rows: int = 0
     submissions_detached: int = 0
     operations_detached: int = 0
+    drafts_expired: int = 0
+    drafts_deleted: int = 0
+    draft_submissions_detached: int = 0
     inspected_executions: int = 0
     inspected_fires: int = 0
+    inspected_drafts: int = 0
     cursor: RetentionCursor | None = None
 
     def summary(self) -> str:
@@ -128,7 +146,11 @@ class RetentionBatchReport:
             f"message_outbox={self.message_outbox_rows} "
             f"submissions_detached={self.submissions_detached} "
             f"operations_detached={self.operations_detached} "
-            f"inspected=({self.inspected_executions},{self.inspected_fires})"
+            f"drafts_expired={self.drafts_expired} "
+            f"drafts_deleted={self.drafts_deleted} "
+            f"draft_submissions_detached={self.draft_submissions_detached} "
+            f"inspected=({self.inspected_executions},{self.inspected_fires},"
+            f"{self.inspected_drafts})"
         )
 
 
@@ -228,6 +250,34 @@ def _fire_candidate_query(
     return query
 
 
+def _draft_candidate_query(
+    *, tenant_id: str, cutoff: datetime, cursor: Position | None, limit: int
+) -> sa.Select[tuple[uuid.UUID, datetime]]:
+    """过期/取消/拒绝且超过保留期的 Draft；CONFIRMED 永不进入候选。"""
+    query = (
+        sa.select(TaskScheduleDraft.id, TaskScheduleDraft.create_time)
+        .where(
+            TaskScheduleDraft.tenant_id == tenant_id,
+            TaskScheduleDraft.is_deleted.is_(False),
+            TaskScheduleDraft.status.in_(TERMINAL_DRAFT_STATUSES),
+            sa.func.least(
+                TaskScheduleDraft.expires_at,
+                TaskScheduleDraft.update_time,
+                TaskScheduleDraft.create_time,
+            )
+            < cutoff,
+        )
+        .order_by(TaskScheduleDraft.create_time, TaskScheduleDraft.id)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    if cursor is not None:
+        query = query.where(
+            sa.tuple_(TaskScheduleDraft.create_time, TaskScheduleDraft.id) > cursor
+        )
+    return query
+
+
 def _next_cursor(rows: Sequence[Row[tuple[uuid.UUID, datetime]]]) -> Position:
     """游标停在**本批最后一条被检视的行**：被保护的行不会把后面的候选永久挡住。"""
     identifier, created = rows[-1]
@@ -252,6 +302,16 @@ class _StreamCounts:
     inspected: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _DraftCounts:
+    """单批 Draft 过期/清理计数。"""
+
+    expired: int = 0
+    deleted: int = 0
+    submissions_detached: int = 0
+    inspected: int = 0
+
+
 class ScheduleRetentionService:
     """一批有界的任务历史清理；**不提交**，事务边界由调用方持有。"""
 
@@ -267,12 +327,16 @@ class ScheduleRetentionService:
         tenant_id: str,
         fire_history_days: int,
         execution_history_days: int,
+        draft_history_days: int | None = None,
         cursor: RetentionCursor | None = None,
         now: datetime | None = None,
     ) -> RetentionBatchReport:
-        """删一批；返回本批的可对账计数与**前进后的**游标（`None` = 两个流都已扫完）。"""
+        """处理一批；返回可对账计数与前进后的游标（`None` = 各流都已扫完）。"""
         moment = now if now is not None else await database_now(self._session)
         cursor = cursor or RetentionCursor()
+        drafts_expired = await self._expire_due_drafts(
+            tenant_id=tenant_id, moment=moment
+        )
         executions, execution_cursor = await self._clean_executions(
             tenant_id=tenant_id,
             cutoff=moment - timedelta(days=execution_history_days),
@@ -282,6 +346,18 @@ class ScheduleRetentionService:
             tenant_id=tenant_id,
             cutoff=moment - timedelta(days=fire_history_days),
             cursor=cursor.fire,
+        )
+        if draft_history_days is None:
+            drafts, draft_cursor = _DraftCounts(), None
+        else:
+            drafts, draft_cursor = await self._clean_drafts(
+                tenant_id=tenant_id,
+                cutoff=moment - timedelta(days=draft_history_days),
+                cursor=cursor.draft,
+            )
+        has_cursor = any(
+            item is not None
+            for item in (execution_cursor, fire_cursor, draft_cursor)
         )
         return RetentionBatchReport(
             executions=executions.executions,
@@ -295,11 +371,87 @@ class ScheduleRetentionService:
             message_outbox_rows=executions.message_outbox_rows,
             submissions_detached=executions.submissions_detached,
             operations_detached=executions.operations_detached,
+            drafts_expired=drafts_expired,
+            drafts_deleted=drafts.deleted,
+            draft_submissions_detached=drafts.submissions_detached,
             inspected_executions=executions.inspected,
             inspected_fires=fires.inspected,
-            cursor=None
-            if execution_cursor is None and fire_cursor is None
-            else RetentionCursor(execution=execution_cursor, fire=fire_cursor),
+            inspected_drafts=drafts.inspected,
+            cursor=RetentionCursor(
+                execution=execution_cursor,
+                fire=fire_cursor,
+                draft=draft_cursor,
+            )
+            if has_cursor
+            else None,
+        )
+
+    async def _expire_due_drafts(self, *, tenant_id: str, moment: datetime) -> int:
+        """有界把过期 PENDING 置 EXPIRED；行锁跳过并发确认/清理的行，幂等。"""
+        due = (
+            sa.select(TaskScheduleDraft.id)
+            .where(
+                TaskScheduleDraft.tenant_id == tenant_id,
+                TaskScheduleDraft.is_deleted.is_(False),
+                TaskScheduleDraft.status == DRAFT_STATUS_PENDING,
+                TaskScheduleDraft.expires_at <= moment,
+            )
+            .order_by(TaskScheduleDraft.expires_at, TaskScheduleDraft.id)
+            .with_for_update(skip_locked=True)
+            .limit(self._batch_size)
+            .cte("due_drafts")
+        )
+        result = await self._session.execute(
+            sa.update(TaskScheduleDraft)
+            .where(
+                TaskScheduleDraft.id.in_(sa.select(due.c.id)),
+                TaskScheduleDraft.tenant_id == tenant_id,
+                TaskScheduleDraft.is_deleted.is_(False),
+                TaskScheduleDraft.status == DRAFT_STATUS_PENDING,
+            )
+            .values(status=DRAFT_STATUS_EXPIRED, update_time=moment)
+        )
+        return int(cast(CursorResult[Any], result).rowcount or 0)
+
+    async def _clean_drafts(
+        self, *, tenant_id: str, cutoff: datetime, cursor: Position | None
+    ) -> tuple[_DraftCounts, Position | None]:
+        rows = (
+            await self._session.execute(
+                _draft_candidate_query(
+                    tenant_id=tenant_id,
+                    cutoff=cutoff,
+                    cursor=cursor,
+                    limit=self._batch_size,
+                )
+            )
+        ).all()
+        if not rows:
+            return _DraftCounts(), None
+        ids = [row[0] for row in rows]
+        detached = await self._execute(
+            sa.update(TaskSubmission)
+            .where(
+                TaskSubmission.tenant_id == tenant_id,
+                TaskSubmission.schedule_draft_id.in_(ids),
+            )
+            .values(schedule_draft_id=None)
+        )
+        removed = await self._execute(
+            sa.delete(TaskScheduleDraft).where(
+                TaskScheduleDraft.tenant_id == tenant_id,
+                TaskScheduleDraft.id.in_(ids),
+                TaskScheduleDraft.is_deleted.is_(False),
+                TaskScheduleDraft.status.in_(TERMINAL_DRAFT_STATUSES),
+            )
+        )
+        return (
+            _DraftCounts(
+                deleted=removed,
+                submissions_detached=detached,
+                inspected=len(rows),
+            ),
+            _next_cursor(rows) if len(rows) == self._batch_size else None,
         )
 
     async def _clean_executions(
@@ -447,6 +599,9 @@ class RetentionTick:
     executions: int = 0
     fires: int = 0
     events: int = 0
+    drafts_expired: int = 0
+    drafts_deleted: int = 0
+    draft_submissions_detached: int = 0
     batches: int = 0
     settings_revision: int = 0
 
@@ -466,6 +621,8 @@ class ScheduleRetentionLoop:
         interval_sec: float,
         batch_size: int = RETENTION_BATCH_SIZE,
         max_batches: int = RETENTION_MAX_BATCHES_PER_TICK,
+        leader: LeaderElector | None = None,
+        owner: str = "worker",
     ) -> None:
         if interval_sec <= 0:
             raise ValueError("schedule retention interval must be positive")
@@ -477,13 +634,23 @@ class ScheduleRetentionLoop:
         self._interval_sec = interval_sec
         self._batch_size = batch_size
         self._max_batches = max_batches
+        self._leader = leader
+        self._owner = owner
 
-    async def run_once(self, *, now: datetime | None = None) -> RetentionTick:
+    async def run_once(
+        self,
+        *,
+        now: datetime | None = None,
+        leader_check: Any = None,
+    ) -> RetentionTick:
         snapshot = await self._settings_client.fetch_snapshot(tenant_id=self._tenant_id)
         settings = resolve_platform_settings(snapshot).schedule
         cursor: RetentionCursor | None = RetentionCursor()
-        executions = fires = events = batches = 0
+        executions = fires = events = drafts_expired = drafts_deleted = 0
+        draft_submissions_detached = batches = 0
         while cursor is not None and batches < self._max_batches:
+            if leader_check is not None and not await leader_check():
+                break
             async with self._session_factory() as session, session.begin():
                 report = await ScheduleRetentionService(
                     session, batch_size=self._batch_size
@@ -491,48 +658,90 @@ class ScheduleRetentionLoop:
                     tenant_id=self._tenant_id,
                     fire_history_days=settings.max_fire_history_days,
                     execution_history_days=settings.max_execution_history_days,
+                    draft_history_days=settings.max_draft_history_days,
                     cursor=cursor,
                     now=now,
                 )
             executions += report.executions
             fires += report.fires
             events += report.events
+            drafts_expired += report.drafts_expired
+            drafts_deleted += report.drafts_deleted
+            draft_submissions_detached += report.draft_submissions_detached
+            record_schedule_retention("executions", report.executions)
+            record_schedule_retention("fires", report.fires)
+            record_schedule_retention("events", report.events)
+            record_schedule_retention("drafts_expired", report.drafts_expired)
+            record_schedule_retention("drafts_deleted", report.drafts_deleted)
+            record_schedule_retention(
+                "draft_submissions_detached", report.draft_submissions_detached
+            )
             batches += 1
             cursor = report.cursor
-            if report.executions or report.fires:
+            if (
+                report.executions
+                or report.fires
+                or report.drafts_expired
+                or report.drafts_deleted
+                or report.draft_submissions_detached
+            ):
                 logger.info("schedule_retention_batch", extra={"summary": report.summary()})
         return RetentionTick(
             executions=executions,
             fires=fires,
             events=events,
+            drafts_expired=drafts_expired,
+            drafts_deleted=drafts_deleted,
+            draft_submissions_detached=draft_submissions_detached,
             batches=batches,
             settings_revision=snapshot.revision,
         )
 
     async def run_forever(self) -> None:
-        """独立节拍；单次失败记日志后继续，不杀死循环。"""
-        while True:
-            try:
-                tick = await self.run_once()
-                if tick.executions or tick.fires:
-                    logger.info(
-                        "schedule_retention_tick",
-                        extra={
-                            "executions": tick.executions,
-                            "fires": tick.fires,
-                            "events": tick.events,
-                            "batches": tick.batches,
-                            "settings_revision": tick.settings_revision,
-                        },
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - 维护循环必须继续，失败要留痕
-                logger.exception("schedule_retention_failed")
-                record_loop_tick("worker.schedule_retention", "failed")
-            else:
-                record_loop_tick("worker.schedule_retention", "ok")
-            await asyncio.sleep(self._interval_sec)
+        """leader-only 维护节拍；失败留痕，租约失约/Redis 不可用跳过并告警。"""
+        from muad_common.leader_election import leader_lease
+
+        lease = leader_lease(
+            self._leader, loop_name="worker.schedule_retention", owner=self._owner
+        )
+        try:
+            while True:
+                if await lease.ensure():
+                    try:
+                        tick = await self.run_once(leader_check=lease.confirm)
+                        if (
+                            tick.executions
+                            or tick.fires
+                            or tick.drafts_expired
+                            or tick.drafts_deleted
+                        ):
+                            logger.info(
+                                "schedule_retention_tick",
+                                extra={
+                                    "executions": tick.executions,
+                                    "fires": tick.fires,
+                                    "events": tick.events,
+                                    "drafts_expired": tick.drafts_expired,
+                                    "drafts_deleted": tick.drafts_deleted,
+                                    "draft_submissions_detached": (
+                                        tick.draft_submissions_detached
+                                    ),
+                                    "batches": tick.batches,
+                                    "settings_revision": tick.settings_revision,
+                                },
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - 维护循环必须继续，失败要留痕
+                        logger.exception("schedule_retention_failed")
+                        record_loop_tick("worker.schedule_retention", "failed")
+                    else:
+                        record_loop_tick("worker.schedule_retention", "ok")
+                else:
+                    record_loop_tick("worker.schedule_retention", "ok")
+                await lease.sleep(self._interval_sec)
+        finally:
+            await lease.release()
 
 
 __all__ = [

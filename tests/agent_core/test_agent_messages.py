@@ -100,6 +100,14 @@ def test_normalized_error_contract_keeps_platform_detail_optional() -> None:
         AgentErrorEnvelope.model_validate({"message": "missing code"})
 
 
+def test_run_shutdown_hint_names_the_platform_restart() -> None:
+    zh = failure_hint("RUN_SHUTDOWN", locale="zh-CN")
+    en = failure_hint("RUN_SHUTDOWN", locale="en-US")
+    assert zh.known and en.known
+    assert "重启" in zh.title and "不需要修改参数" in zh.next_step
+    assert "restart" in en.title.lower() and "without changing" in en.next_step.lower()
+
+
 def test_unknown_message_key_falls_back() -> None:
     text = agent_message("finalization.key_that_does_not_exist", "en-US")
     assert text == "The message is unavailable."
@@ -111,6 +119,7 @@ def test_unknown_message_key_falls_back() -> None:
         "PLATFORM_AUTH_REJECTED",
         "COMMON_VALIDATION_ERROR",
         "RUN_BUDGET_EXCEEDED",
+        "RUN_SHUTDOWN",
         "SCHEDULE_TIMEZONE_REQUIRED",
         "TOOL_FAILED",
     ],

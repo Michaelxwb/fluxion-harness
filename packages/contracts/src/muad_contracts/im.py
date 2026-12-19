@@ -33,6 +33,7 @@ __all__ = [
     "lease_key",
     "outbound_cursor_key",
     "outbound_stream_key",
+    "outbound_dead_seen_key",
     "outbound_dead_stream_key",
     "outbound_stream_key_for",
     "route_key",
@@ -233,6 +234,13 @@ def outbound_stream_key(command: DeliveryCommand) -> str:
 def outbound_dead_stream_key() -> str:
     """出站死信流（单 key，不参与 hash tag 契约）。"""
     return "muad:im.outbound:dead"
+
+
+def outbound_dead_seen_key(identity: str) -> str:
+    """死信去重标记键：以死信 Stream 全名作 hash tag，与 Stream 落在同一 Redis Cluster slot。"""
+    if not identity:
+        raise ValueError("dead-letter identity is required")
+    return f"muad:im.outbound:{{muad:im.outbound:dead}}:seen:{identity}"
 
 
 def command_result_key(command_id: UUID | str) -> str:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-import uuid
 from typing import Any, cast
 
 import httpx
@@ -48,29 +47,48 @@ def _submit_final_only(live_stack: LiveStack) -> str:
     return str(run_async(submit)["task_id"])
 
 
-def _task_row(live_stack: LiveStack, task_id: str) -> tuple[Any, ...]:
-    async def query(factory: Any) -> Any:
+def _task_row(live_stack: LiveStack, task_id: str) -> dict[str, Any]:
+    """投递事实以 `task.message_outbox` + `runtime.message_delivery` 为准。"""
+
+    async def query(factory: Any) -> dict[str, Any]:
         async with factory() as session:
             status = (
                 await session.execute(
                     text("SELECT status FROM task.task_execution WHERE id = :id"),
-                    {"id": uuid.UUID(task_id)},
+                    {"id": task_id},
                 )
             ).scalar_one()
+            outbox = (
+                await session.execute(
+                    text(
+                        "SELECT status, message_key, attempts FROM task.message_outbox"
+                        " WHERE tenant_id = :t AND task_id = :id AND kind = 'TASK_RESULT'"
+                    ),
+                    {"t": live_stack.tenant_id, "id": task_id},
+                )
+            ).one_or_none()
             delivery = (
                 await session.execute(
                     text(
-                        "SELECT status, delivery_key, sent_at, attempt_count "
-                        "FROM task.task_delivery WHERE tenant_id = :t AND execution_id = :id"
+                        "SELECT status, target_key, delivered_at, attempt_count"
+                        " FROM runtime.message_delivery"
+                        " WHERE tenant_id = :t AND owner_type = 'TASK' AND owner_id = :id"
                     ),
-                    {"t": live_stack.tenant_id, "id": uuid.UUID(task_id)},
+                    {"t": live_stack.tenant_id, "id": task_id},
                 )
             ).one_or_none()
-            if delivery is None:
-                return (status, None, None, None, 0)
-            return (status, str(delivery[0]), str(delivery[1]), delivery[2], int(delivery[3]))
+            return {
+                "status": status,
+                "outbox_status": outbox[0] if outbox else None,
+                "message_key": outbox[1] if outbox else None,
+                "outbox_attempts": int(outbox[2]) if outbox else 0,
+                "delivery_status": delivery[0] if delivery else None,
+                "target_key": delivery[1] if delivery else None,
+                "delivered_at": delivery[2] if delivery else None,
+                "delivery_attempts": int(delivery[3]) if delivery else 0,
+            }
 
-    return cast(tuple[Any, ...], run_db(query))
+    return cast(dict[str, Any], run_db(query))
 
 
 def _wait(predicate: Any, timeout_sec: float = 90.0) -> Any:
@@ -103,14 +121,15 @@ def test_s03_final_delivery_reaches_probe_once_and_is_deduped(
     task_id = _submit_final_only(live_stack)
 
     def delivered() -> bool:
-        return bool(_task_row(live_stack, task_id)[1] == "SENT")
+        return bool(_task_row(live_stack, task_id)["delivery_status"] == "DELIVERED")
 
     assert _wait(delivered), f"投递必须成功: {_task_row(live_stack, task_id)}"
-    status, delivery_status, delivery_key, delivered_at, attempts = _task_row(live_stack, task_id)
-    assert status == "COMPLETED"
-    assert delivery_status == "SENT"
-    assert delivery_key == f"execution:{task_id}:final"
-    assert delivered_at is not None and attempts >= 1
+    state = _task_row(live_stack, task_id)
+    assert state["status"] == "COMPLETED"
+    assert state["outbox_status"] == "APPLIED"
+    assert state["delivery_status"] == "DELIVERED"
+    assert state["message_key"] == f"execution:{task_id}:final"
+    assert state["delivered_at"] is not None and state["delivery_attempts"] >= 1
 
     deliveries = _my_deliveries(live_stack, http)
     assert len(deliveries) == 1, deliveries
@@ -129,7 +148,7 @@ def test_s03_final_delivery_reaches_probe_once_and_is_deduped(
             # 交付契约要求 `tenant_id`（交付审计的幂等键要用它）
             "tenant_id": TENANT,
             "task_id": task_id,
-            "delivery_key": delivery_key,
+            "delivery_key": state["message_key"],
             # 去重身份是 (delivery_key, target_key)：重放必须带同一条路由的目标键。
             "target_key": delivery_target_key(DeliveryRouteInput.model_validate(route)),
             "route": route,
@@ -142,22 +161,23 @@ def test_s03_final_delivery_reaches_probe_once_and_is_deduped(
     assert http.get(f"{live_stack.channel_url}/probe/deliveries").json()["deliveries"] == deliveries
 
 
-def test_e05_channel_failure_retries_without_fake_sent(live_stack: LiveStack, http: httpx.Client) -> None:
+def test_e05_channel_rejection_is_not_reported_as_delivered(
+    live_stack: LiveStack, http: httpx.Client
+) -> None:
+    """渠道明确拒绝时保留 FAILED，不伪造送达；业务执行结论仍是 COMPLETED。"""
     http.post(f"{live_stack.channel_url}/probe/reset")
     http.post(f"{live_stack.channel_url}/probe/fail-next", json={"count": 1})
     task_id = _submit_final_only(live_stack)
 
-    def sent() -> bool:
-        return bool(_task_row(live_stack, task_id)[1] == "SENT")
+    def settled() -> bool:
+        return bool(_task_row(live_stack, task_id)["delivery_status"] == "FAILED")
 
-    assert _wait(sent), "首次渠道失败后必须重试成功（不伪造 SENT）"
-    status, delivery_status, _, _, attempts = _task_row(live_stack, task_id)
-    assert delivery_status == "SENT"
-    # TASK-009 起渠道重试在 Connector 内部完成（`command_max_attempts`），worker 的 attempt
-    # 不再增长；用探针的真实失败计数证明失败确实发生过，再用"只成功投递一次"证明没伪造 SENT。
-    assert attempts == 1, "worker 只发起一次投递命令（重试在 Connector 内部）"
+    assert _wait(settled), f"渠道失败必须落 FAILED: {_task_row(live_stack, task_id)}"
+    state = _task_row(live_stack, task_id)
+    assert state["outbox_status"] == "APPLIED", "交接受理成功，发送失败发生在 Runtime 泵"
+    assert state["delivery_status"] == "FAILED"
+    assert state["delivery_attempts"] >= 1
     probe_state = http.get(f"{live_stack.channel_url}/probe/state").json()
     assert probe_state["failures"] == 1, probe_state
-    deliveries = _my_deliveries(live_stack, http)
-    assert len(deliveries) == 1, deliveries
-    assert status == "COMPLETED"
+    assert _my_deliveries(live_stack, http) == []
+    assert state["status"] == "COMPLETED"

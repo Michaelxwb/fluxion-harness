@@ -178,9 +178,8 @@ async def test_new_task_writes_v2_execution_chain_columns(tenant: TenantContext)
     assert task.skill_execution_mode == "ASYNC"
     assert task.trigger_type == "IMMEDIATE"
     assert task.skill_id is not None and task.skill_artifact_id is not None
-    assert [(row.delivery_key, row.status) for row in deliveries] == [
-        (f"execution:{task.id}:final", "PENDING")
-    ], "创建时的 route 落成独立投递意图，不再写执行行"
+    assert task.immediate_route_id is not None, "创建时的 route 冻结在 Task 上"
+    assert deliveries == [], "外部目标由终态 task_message_outbox 投递，不在创建时建 task_delivery"
 
 
 async def test_replayed_task_keeps_frozen_timeout_after_settings_change(tenant: TenantContext) -> None:

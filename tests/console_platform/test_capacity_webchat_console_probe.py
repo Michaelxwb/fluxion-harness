@@ -35,6 +35,7 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from agent_runtime.model_control_support import ready_control
 from httpx import ASGITransport, AsyncClient
 from muad_agent_runtime.application.model_capacity_service import ModelCapacityService
 from muad_agent_runtime.infrastructure.db import get_session_factory as runtime_session_factory
@@ -54,6 +55,7 @@ from muad_contracts.model_pool import (
     RunCallOwner,
     derive_model_key_resource_id,
 )
+from redis.asyncio import Redis
 from sqlalchemy import text
 
 from console_platform.conftest import ADMIN_PASSWORD, TenantContext
@@ -241,14 +243,14 @@ async def capacity_client() -> AsyncIterator[ProbeCapacityClient]:
 
 @pytest.fixture()
 async def probe_tenant(tenant: TenantContext) -> AsyncIterator[TenantContext]:
+    await ready_control(tenant.tenant_id)
     try:
         yield tenant
     finally:
         factory = get_session_factory()
         async with factory() as session:
             for statement in (
-                "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_capacity WHERE tenant_id = :tenant_id",
+                "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.run_record WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.conversation WHERE tenant_id = :tenant_id",
@@ -338,42 +340,75 @@ def _pair(model_id: str, credential_id: str) -> dict[str, str]:
 # --------------------------------------------------------------------------------------
 
 
+async def _redis_client() -> Redis:
+    from muad_common import SharedSettings
+
+    return Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+
+
 async def _lease_rows(tenant_id: str) -> list[dict[str, Any]]:
     async with get_session_factory()() as session:
         rows = (
             await session.execute(
                 text(
-                    "SELECT id, workload, lease_owner, probe_id, credential_id, state,"
-                    " reserved_tokens FROM runtime.model_call_lease"
+                    "SELECT id, reservation_id, owner_type, owner_id, workload, lease_owner,"
+                    " credential_id, state, reserved_tokens FROM runtime.model_call_evidence"
                     " WHERE tenant_id = :tenant_id ORDER BY create_time"
                 ),
                 {"tenant_id": tenant_id},
             )
         ).mappings()
-        return [dict(row) for row in rows]
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        owner_type = row["owner_type"]
+        result.append(
+            {
+                "id": row["reservation_id"],
+                "call_attempt_id": row["id"],
+                "workload": row["workload"],
+                "lease_owner": row["lease_owner"],
+                "probe_id": row["owner_id"] if owner_type == "PROBE" else None,
+                "run_id": row["owner_id"] if owner_type == "RUN" else None,
+                "task_execution_id": row["owner_id"] if owner_type == "TASK" else None,
+                "owner_type": owner_type,
+                "credential_id": row["credential_id"],
+                "state": row["state"],
+                "reserved_tokens": row["reserved_tokens"],
+            }
+        )
+    return result
 
 
 async def _capacity_rows(tenant_id: str) -> list[dict[str, Any]]:
-    async with get_session_factory()() as session:
-        rows = (
-            await session.execute(
-                text(
-                    "SELECT resource_type, resource_id, inflight, reserved_requests,"
-                    " reserved_tokens FROM runtime.model_capacity"
-                    " WHERE tenant_id = :tenant_id ORDER BY resource_type"
-                ),
-                {"tenant_id": tenant_id},
+    client = await _redis_client()
+    try:
+        keys = [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:cap:*")]
+        rows: list[dict[str, Any]] = []
+        for key in keys:
+            fields = await client.hgetall(key)
+            parts = key.split(":")
+            resource_type = parts[-2]
+            resource_id = uuid.UUID(parts[-1])
+            rows.append(
+                {
+                    "resource_type": resource_type,
+                    "resource_id": resource_id,
+                    "inflight": int(fields.get("inflight", "0")),
+                    "reserved_requests": int(fields.get("req", "0")),
+                    "reserved_tokens": int(fields.get("tokens", "0")),
+                }
             )
-        ).mappings()
-        return [dict(row) for row in rows]
+        return sorted(rows, key=lambda item: item["resource_type"])
+    finally:
+        await client.aclose()
 
 
 async def _lease_attempt(tenant_id: str, reservation_id: uuid.UUID) -> uuid.UUID:
     async with get_session_factory()() as session:
         attempt = await session.scalar(
             text(
-                "SELECT call_attempt_id FROM runtime.model_call_lease"
-                " WHERE tenant_id = :tenant_id AND id = :reservation_id"
+                "SELECT id FROM runtime.model_call_evidence"
+                " WHERE tenant_id = :tenant_id AND reservation_id = :reservation_id"
             ),
             {"tenant_id": tenant_id, "reservation_id": reservation_id},
         )
@@ -425,15 +460,33 @@ async def _occupy_key_as_run(
 ) -> uuid.UUID:
     """主调用路径在同一物理 Key 上真实预占（TASK-025 池化执行链的同一服务）。"""
     run_id = await _seed_run(tenant_id)
+    async with get_session_factory()() as session:
+        deployment_id = await session.scalar(
+            text(
+                "SELECT id FROM control.model_deployment"
+                " WHERE tenant_id = :tenant_id AND model_id = :model_id"
+                " AND credential_id = :credential_id AND is_deleted = false"
+            ),
+            {
+                "tenant_id": tenant_id,
+                "model_id": uuid.UUID(model_id),
+                "credential_id": uuid.UUID(credential_id),
+            },
+        )
+        credential_revision = await session.scalar(
+            text("SELECT revision FROM control.model_credential WHERE id = :id"),
+            {"id": uuid.UUID(credential_id)},
+        )
+    assert deployment_id is not None and credential_revision is not None
     reservation = await ModelCapacityService(runtime_session_factory).reserve(
         tenant_id=tenant_id,
         lease_owner="run-executor",
         request=ModelCapacityReservationRequest(
             call_attempt_id=uuid.uuid4(),
             model_id=uuid.UUID(model_id),
-            deployment_id=uuid.uuid4(),
+            deployment_id=uuid.UUID(str(deployment_id)),
             credential_id=uuid.UUID(credential_id),
-            credential_revision=1,
+            credential_revision=int(credential_revision),
             key_resource_id=derive_model_key_resource_id(tenant_id, PROVIDER, _digest(api_key)),
             quota_group_id=None,
             owner=RunCallOwner(run_id=run_id),
@@ -892,3 +945,36 @@ async def test_b228_admin_only_and_csrf_gate_with_zero_side_effects(
     assert probe_server.requests == []
     assert await _lease_rows(probe_tenant.tenant_id) == []
     assert await _capacity_rows(probe_tenant.tenant_id) == []
+
+
+async def test_b228_probe_expired_grant_is_not_executed_and_released_without_http(
+    client: AsyncClient,
+    probe_tenant: TenantContext,
+    probe_server: ProbeModelServer,
+    capacity_client: ProbeCapacityClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    credential_id = await _create_credential(
+        client, probe_tenant, api_key=GOOD_KEY, base_url=f"{probe_server.url}/v1"
+    )
+    model_id = await _create_model(client, probe_tenant)
+    await _bind_member(client, probe_tenant, model_id, credential_id)
+    original_reserve = capacity_client.reserve
+
+    async def expired_reserve(**kwargs: Any):
+        grant = await original_reserve(**kwargs)
+        return grant.model_copy(
+            update={"lease_until": datetime.now(UTC) - timedelta(seconds=1)}
+        )
+
+    monkeypatch.setattr(capacity_client, "reserve", expired_reserve)
+    response = await _probe(client, probe_tenant, [_pair(model_id, credential_id)])
+    assert response.status_code == 200, response.text
+    item = response.json()["data"]["items"][0]
+    assert item["status"] == "NOT_EXECUTED"
+    assert item["error_code"] == "MODEL_CALL_LEASE_LOST"
+    assert probe_server.requests == [], "expired grant must not send probe HTTP"
+    leases = await _lease_rows(probe_tenant.tenant_id)
+    assert len(leases) == 1 and leases[0]["state"] == "SETTLED"
+    capacities = await _capacity_rows(probe_tenant.tenant_id)
+    assert all(row["inflight"] == 0 for row in capacities)

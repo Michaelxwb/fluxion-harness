@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -29,11 +30,16 @@ from muad_contracts import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..task_events import EntityType, TaskEventSeed, TaskEventType, append_events
+from ..task_events import (
+    EntityType,
+    TaskEventBatcher,
+    TaskEventSeed,
+    TaskEventType,
+)
 
 
 class TaskEventSink:
-    """把 Kernel 的回合回调写成 `task_event`（实体 = 本次 Execution）。"""
+    """把 Kernel 的回合回调缓冲为边界组，经 `TaskEventBatcher.submit_group` 单事务落库。"""
 
     def __init__(
         self,
@@ -42,22 +48,46 @@ class TaskEventSink:
         tenant_id: str,
         execution_id: UUID,
         model_id: str,
+        batcher: TaskEventBatcher | None = None,
+        identity: Any | None = None,
     ) -> None:
         self._factory = factory
         self._tenant_id = tenant_id
         self._execution_id = execution_id
         self._model_id = model_id
+        self._identity = identity
+        self._batcher = batcher or TaskEventBatcher(factory)
+        self._pending: list[TaskEventSeed] = []
+        self._lock = asyncio.Lock()
+
+    async def flush(self) -> None:
+        async with self._lock:
+            await self._flush_locked()
+
+    async def _flush_locked(self) -> None:
+        if not self._pending:
+            return
+        seeds = tuple(self._pending)
+        self._pending = []
+        await self._batcher.submit_group(
+            self._tenant_id,
+            self._execution_id,
+            seeds,
+            identity=self._identity,
+        )
 
     async def on_model_started(self) -> None:
         await self._append(
             TaskEventType.MODEL_CALL,
             {"state": "STARTED", "model_id": self._model_id},
+            flush=True,
         )
 
     async def on_model_completed(self) -> None:
         await self._append(
             TaskEventType.MODEL_CALL,
             {"state": "COMPLETED", "model_id": self._model_id},
+            flush=False,
         )
 
     async def on_assistant_turn(self, turn: AssistantTurn) -> None:
@@ -81,6 +111,7 @@ class TaskEventSink:
                     for call in message.tool_calls
                 ],
             ).model_dump(mode="json"),
+            flush=False,
         )
 
     async def on_tool_prepared(self, prepared: PreparedCall) -> None:
@@ -102,6 +133,7 @@ class TaskEventSink:
                 write_targets=tuple(sorted(prepared.write_targets)),
                 write_operation_key=prepared.write_operation_key,
             ).model_dump(mode="json"),
+            flush=True,
         )
 
     async def on_tool_completed(self, completed: ToolCompleted) -> None:
@@ -136,23 +168,25 @@ class TaskEventSink:
                     for item in completed.follow_ups
                 ],
             ).model_dump(mode="json"),
+            flush=False,
         )
 
-    async def _append(self, event_type: TaskEventType, payload: dict[str, Any]) -> None:
-        async with self._factory() as session, session.begin():
-            await append_events(
-                session,
-                [
-                    TaskEventSeed(
-                        tenant_id=self._tenant_id,
-                        entity_type=EntityType.EXECUTION,
-                        entity_id=self._execution_id,
-                        event_type=event_type,
-                        payload=payload,
-                        occurred_at=datetime.now(UTC),
-                    )
-                ],
+    async def _append(
+        self, event_type: TaskEventType, payload: dict[str, Any], *, flush: bool
+    ) -> None:
+        async with self._lock:
+            self._pending.append(
+                TaskEventSeed(
+                    tenant_id=self._tenant_id,
+                    entity_type=EntityType.EXECUTION,
+                    entity_id=self._execution_id,
+                    event_type=event_type,
+                    payload=payload,
+                    occurred_at=datetime.now(UTC),
+                )
             )
+            if flush:
+                await self._flush_locked()
 
 
 __all__ = ["TaskEventSink"]

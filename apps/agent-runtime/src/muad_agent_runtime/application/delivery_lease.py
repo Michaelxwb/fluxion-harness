@@ -18,14 +18,31 @@ from typing import Literal
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_contracts.channel_delivery import (
-    DELIVERY_LEASE_DEFAULT_SEC,
-    DELIVERY_LEASE_MAX_SEC,
-    DELIVERY_LEASE_MIN_SEC,
-    DeliveryAckOutcome,
-    validate_delivery_result,
-)
+from muad_contracts.canonical import canonical_json, ensure_strict_json
+from muad_contracts.platform_settings import parse_platform_settings
 from pydantic import JsonValue
+
+#: 租约时长的线协议边界：发送方按自己的 HTTP 预算选择，协议只保证有界。
+DELIVERY_LEASE_MIN_SEC = 5
+DELIVERY_LEASE_MAX_SEC = 3600
+DELIVERY_LEASE_DEFAULT_SEC = 60
+#: ack 结果 JSON 的字节上限：回执会被重放，不能成为无界载荷。
+DELIVERY_RESULT_MAX_BYTES = 4096
+#: 只有实际送达是成功；NOT_SENT 可重试，UNKNOWN 保留核实。
+DeliveryAckOutcome = Literal["DELIVERED", "NOT_SENT", "UNKNOWN"]
+
+
+def validate_delivery_result(
+    result: Mapping[str, JsonValue] | None,
+) -> dict[str, JsonValue] | None:
+    """ack 结果必须是严格 JSON 对象且在字节上限内。"""
+    if result is None:
+        return None
+    payload = dict(ensure_strict_json(result))
+    if len(canonical_json(payload).encode("utf-8")) > DELIVERY_RESULT_MAX_BYTES:
+        raise ValueError("delivery result exceeds the receipt bound")
+    return payload
+
 
 #: 首次授租的 epoch（列默认 0；接管只前进不倒退）。
 INITIAL_DELIVERY_EPOCH = 1
@@ -50,6 +67,17 @@ class DeliveryPolicy:
     def __post_init__(self) -> None:
         if self.backoff_base_sec < 1 or self.replay_retention_days < 1:
             raise ValueError("delivery policy bounds must be positive")
+
+
+def delivery_policy_from_settings(
+    settings: Mapping[str, object] | None,
+) -> DeliveryPolicy:
+    """平台设置快照 → 投递协议边界；缺省分组回落 schema 默认。"""
+    parsed = parse_platform_settings(settings)
+    return DeliveryPolicy(
+        backoff_base_sec=parsed.task.delivery_backoff_base_sec,
+        replay_retention_days=parsed.webchat.notification_retention_days,
+    )
 
 
 @dataclass(frozen=True, slots=True)

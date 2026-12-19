@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,7 +31,18 @@ def _pythonpath() -> str:
 
 
 def _native_bwrap() -> str | None:
-    return shutil.which("bwrap")
+    path = shutil.which("bwrap")
+    if path is None:
+        return None
+    completed = subprocess.run(
+        [path, "--version"], capture_output=True, text=True, check=False, timeout=5
+    )
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", completed.stdout or completed.stderr or "")
+    if completed.returncode != 0 or match is None:
+        return None
+    if tuple(int(part) for part in match.groups()) < (0, 13, 1):
+        return None
+    return path
 
 
 def _docker_binary() -> str | None:
@@ -43,6 +55,13 @@ def _docker_image() -> str | None:
     docker = _docker_binary()
     if docker is None:
         return None
+    if not configured:
+        from tests.acceptance.user_skill_sandbox.sandboxed_support import probe_image
+
+        try:
+            return probe_image()
+        except RuntimeError:
+            pass
     for image in candidates:
         assert image is not None
         completed = subprocess.run(
@@ -113,6 +132,8 @@ def _run_in_docker(image: str) -> dict[str, object]:
             _image_platform(docker, image),
             "--security-opt",
             "seccomp=unconfined",
+            "--security-opt",
+            "apparmor=unconfined",
             "-e",
             "PYTHONPATH=/repo/packages/agent-core/src",
             "-v",
@@ -140,15 +161,37 @@ def test_e02_timeout_cancel_parent_death_reap_complete_tree() -> None:
         )
         payload = _run_in_docker(image)
 
+    normal = payload["normal"]
     timeout = payload["timeout"]
     cancel = payload["cancel"]
+    overflow = payload["overflow"]
+    prepare_cancel = payload["prepare_cancel"]
+    proc_failure = payload["proc_read_failure"]
     parent_death = payload["parent_death"]
     subsequent = payload["subsequent"]
 
+    assert normal["exit_code"] == 0
+    assert normal["stdout"] == "1", f"业务命令必须作为沙箱 PID 1 运行: {normal}"
+    assert normal["zombies"] == [], f"正常退出后仍有 zombie: {normal}"
     assert timeout["status"] == "SANDBOX_TIMEOUT"
+    assert timeout["inner_pid"] == 1
     assert timeout["orphans"] == [], f"超时后仍有孤儿: {timeout}"
+    assert timeout["zombies"] == [], f"超时后仍有 zombie: {timeout}"
     assert cancel["status"] == "SANDBOX_CANCELLED"
+    assert cancel["inner_pid"] == 1
     assert cancel["orphans"] == [], f"取消后仍有孤儿: {cancel}"
+    assert cancel["zombies"] == [], f"取消后仍有 zombie: {cancel}"
+    assert overflow["status"] == "SANDBOX_OUTPUT_LIMIT"
+    assert overflow["orphans"] == [], f"输出超限后仍有孤儿: {overflow}"
+    assert overflow["zombies"] == [], f"输出超限后仍有 zombie: {overflow}"
+    assert prepare_cancel["status"] == "SANDBOX_CANCELLED"
+    assert prepare_cancel["orphans"] == [], f"准备阶段取消后仍有孤儿: {prepare_cancel}"
+    assert prepare_cancel["zombies"] == [], f"准备阶段取消后仍有 zombie: {prepare_cancel}"
+    assert proc_failure["status"] == "SANDBOX_CANCELLED"
+    assert proc_failure["inner_pid"] == 1
+    assert proc_failure["orphans"] == [], f"/proc 读取失败回退后仍有孤儿: {proc_failure}"
+    assert proc_failure["zombies"] == [], f"/proc 读取失败回退后仍有 zombie: {proc_failure}"
     assert parent_death["orphans"] == [], f"父进程退出后仍有孤儿: {parent_death}"
     assert subsequent["exit_code"] == 0
     assert "ok-after-timeout" in subsequent["stdout"]
+    assert subsequent["zombies"] == [], f"后续执行后仍有 zombie: {subsequent}"

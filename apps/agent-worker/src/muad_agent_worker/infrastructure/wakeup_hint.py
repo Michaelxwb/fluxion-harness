@@ -112,7 +112,7 @@ class RedisWakeupListener:
 
     def __init__(self, client: Redis) -> None:
         self._client = client
-        self._event = asyncio.Event()
+        self._waiters: set[asyncio.Event] = set()
         self._task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -126,15 +126,24 @@ class RedisWakeupListener:
                     await pubsub.subscribe(TASK_WAKEUP_KEY)
                     async for message in pubsub.listen():
                         if message.get("type") == "message":
-                            self._event.set()
+                            for waiter in list(self._waiters):
+                                waiter.set()
             except (RedisError, RedisClusterException):
                 logger.warning("task_wakeup_listen_failed")
             await asyncio.sleep(LISTEN_RETRY_SEC)
 
+    def notify(self) -> None:
+        for waiter in list(self._waiters):
+            waiter.set()
+
     async def wait(self, timeout: float) -> None:
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._event.wait(), timeout)
-        self._event.clear()
+        waiter = asyncio.Event()
+        self._waiters.add(waiter)
+        try:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(waiter.wait(), timeout)
+        finally:
+            self._waiters.discard(waiter)
 
     async def aclose(self) -> None:
         if self._task is not None:

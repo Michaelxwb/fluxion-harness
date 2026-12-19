@@ -1,0 +1,22 @@
+BL-DEL-45 Console overview failure counts (2026-12-15 00:25-00:26 CST)
+Console: http://localhost:5173/ (admin), Asia/Shanghai
+UI values:
+- 今日: failed_runs 0, failed_tasks 0, failed_deliveries 0 (just after local midnight; no runs/tasks since 00:00)
+- 近 7 天: failed_runs 12, failed_tasks 7, failed_deliveries 12; run_count 294; success rate 95.9%
+- 近 30 天: failed_runs 79, failed_tasks 17, failed_deliveries 35; run_count 689; success rate 88.2%
+
+API cross-check:
+- GET /api/v1/overview?days=7 -> 12 / 7 / 12
+- GET /api/v1/overview?days=30 -> 79 / 17 / 35
+- GET /api/v1/overview?days=2 (2026-12-14 00:00 onward) -> 4 / 1 / 0
+
+Database cross-check for the 7-day window:
+- runtime.run_record FAILED = 12
+- task.task_execution (parent) FAILED = 7
+- task delivery truth in the window: 23 UNKNOWN, 2 DEGRADED, 14 DELIVERED, 0 FAILED in runtime.message_delivery
+- the 12 failed deliveries are the 12 distinct legacy target rows on 2026-12-11; each row has attempt_count=5. The overview counts one per target row, not once per send attempt.
+- UNKNOWN and DEGRADED rows are not counted; the 1 no_change (silent) sample has no outbox/delivery row and is not counted.
+- Failed task de936acb-a5cf-47ce-b977-4720dc161852: task detail status FAILED; its runtime.message_delivery row is DELIVERED, so it appears in failed_tasks but not failed_deliveries. The task export (format=json) is named task-de936acb-...-failed.json and its execution.delivery_status is DELIVERED, matching the page.
+- "retry" does not multiply the count: legacy row 3a34cd7a-... has two target rows with attempt_count=5 each and the overview counts exactly 2, not 10.
+
+Screenshots: evidence/audit/14-overview-7d.png, 15-overview-30d.png.

@@ -50,6 +50,8 @@ def test_reply_timezone_uses_execution_zone_and_allows_explicit_override() -> No
         instructions="be helpful", skills=(), reply_timezone="America/New_York"
     )
     assert "Display times in America/New_York by default" in prompt
+    assert "Never present UTC as the user-facing completion time" in prompt
+    assert "Convert UTC tool output to America/New_York" in prompt
     assert "explicit time zone" in prompt
     assert "Do not guess the source time zone" in prompt
     assert "## Reply time zone" not in DefaultPromptBuilder().build(instructions="x", skills=())
@@ -63,6 +65,7 @@ def test_reply_language_section_sits_between_instructions_and_skills() -> None:
     assert "## Reply language" in prompt
     assert "- Reply in English (en-US) by default" in prompt
     assert "explicit request" in prompt
+    assert "entire reply" in prompt and "failure notifications" in prompt
     assert "memory" not in prompt
     assert "Do not infer a language preference" in prompt
     assert (

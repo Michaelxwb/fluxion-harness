@@ -190,7 +190,8 @@ def _batch_plan(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _safe_name(target: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", target).strip("-._")
+    # Keep letters from any language: Chinese targets must not collapse to "target".
+    cleaned = re.sub(r"[^\w.-]+", "-", target, flags=re.UNICODE).strip("-._")
     return (cleaned or "target")[:80]
 
 

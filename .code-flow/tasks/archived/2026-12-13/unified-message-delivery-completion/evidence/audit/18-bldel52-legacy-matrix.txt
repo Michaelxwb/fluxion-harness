@@ -1,0 +1,36 @@
+BL-DEL-52 single-sided legacy-data guarantee (no old build copy) (2026-12-15)
+Test: tests/migrations/test_delivery_completion.py::test_cutover_mixed_legacy_states_read_model
+
+Method:
+- Created an isolated PostgreSQL database at revision 0068 (old schema).
+- Seeded a mixed legacy matrix directly through SQL:
+  - delivered: COMPLETED execution + task_delivery SENT
+  - failed: COMPLETED execution + task_delivery FAILED
+  - pending: COMPLETED execution + task.task_delivery PENDING with valid active route
+  - unknown_outbox: legacy PENDING + pre-existing task.message_outbox APPLIED
+  - unknown_runtime: legacy PENDING + pre-existing runtime.message_delivery UNKNOWN
+  - silent: result_json {"result_status":"no_change"} with no delivery row
+- Ran real migration 0068 -> 0069 and scripts.delivery_cutover.inventory(apply=True) twice.
+- Read task final messages via FINAL_MESSAGES_SQL + delivery_summary.
+
+Observed:
+- First cutover: legacy_pending=3, legacy_migrated=1, already_handed_over=2, ambiguous=[].
+- Only the definite pending row became one outbox PREPARING; legacy row CANCELLED.
+- unknown_outbox kept one outbox APPLIED (no new outbox); unknown_runtime kept one runtime UNKNOWN (no outbox); both legacy rows cancelled.
+- delivered stayed SENT and failed stayed FAILED; silent has no delivery/outbox row.
+- 0069 backfill set immediate_route_id for the five executions with a unique legacy PUSH route; silent stayed NULL.
+- Second cutover: legacy_pending=0, legacy_migrated=0; outbox count stayed 2, runtime count stayed 1.
+- Read model summary: delivered=DELIVERED, failed=FAILED, pending=PENDING, unknown_outbox=UNKNOWN, unknown_runtime=UNKNOWN, silent=NOT_PUSHED.
+
+Bug found and fixed during this test:
+- Before the fix, unknown_runtime summed as MIXED because FINAL_MESSAGES_SQL included the cutover-cancelled legacy row alongside the runtime UNKNOWN fact (it only excluded legacy CANCELLED when an outbox row existed).
+- packages/common/src/muad_common/task_delivery.py now excludes legacy CANCELLED when either an outbox fact or a runtime TASK_RESULT fact exists for the same final message key.
+- This affects Task detail/task center/export read models; export and task center tests rerun green.
+
+Verification:
+- tests/migrations/test_delivery_completion.py -> 5 passed (new matrix test included)
+- tests/migrations/test_delivery_completion.py + test_summary + test_delivery + retentions + export task events + part status -> 37 passed
+- tests/agent_worker/test_scheduled_v2_read_api.py + tests/console_platform/test_execution_export_api.py -> 23 passed
+- ruff check passed.
+
+Scope limitation: this is a new-side compatibility/cutover guarantee against legacy schema rows; it does not exercise an old-version process running concurrently or compare two UI snapshots. No old build copy was available.

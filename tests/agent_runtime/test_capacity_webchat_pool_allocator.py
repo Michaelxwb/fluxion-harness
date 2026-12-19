@@ -20,7 +20,7 @@ import asyncio
 import hashlib
 import socket
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -44,20 +44,21 @@ from muad_agent_runtime.application.model_capacity_service import (
     PoolLockGate,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.model_capacity_store import (
-    RESOURCE_KEY,
-    RESOURCE_QUOTA_GROUP,
-)
-from muad_agent_runtime.infrastructure.model_dispatch_store import (
-    ModelDispatchStore,
-)
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings
-from muad_contracts.model_pool import ModelCapacityReservationRequest, ProbeCallOwner
-from sqlalchemy.ext.asyncio import AsyncSession
+from muad_contracts.model_pool import (
+    ModelCapacityReservationRequest,
+    ProbeCallOwner,
+    derive_model_key_resource_id,
+)
+from redis.asyncio import Redis
+
+from agent_runtime.model_control_support import ready_control
 
 pytestmark = pytest.mark.integration
+RESOURCE_KEY = "KEY"
+RESOURCE_QUOTA_GROUP = "GROUP"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,15 +91,14 @@ class Member:
 async def tenant() -> AsyncIterator[Tenant]:
     """每用例独立租户；结束只删本租户行，不动共享库其它批次数据。"""
     context = Tenant(tenant_id=f"test-{uuid.uuid4().hex[:20]}")
+    await ready_control(context.tenant_id)
     try:
         yield context
     finally:
         factory = get_session_factory()
         async with factory() as session:
             for statement in (
-                "DELETE FROM runtime.model_dispatch_state WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_capacity WHERE tenant_id = :tenant_id",
+                "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
                 "DELETE FROM control.model_deployment WHERE tenant_id = :tenant_id",
                 "DELETE FROM control.model_credential WHERE tenant_id = :tenant_id",
                 "DELETE FROM control.model_quota_group WHERE tenant_id = :tenant_id",
@@ -169,7 +169,9 @@ async def _seed_member(
     `key_resource_id` 由测试给出：真实派生在 Console（ADR-08），本用例只验证调度与预占
     对同一冻结身份的合并，不复制 Owner 的派生实现。
     """
-    credential_id, deployment_id, key_resource_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    credential_id, deployment_id = uuid.uuid4(), uuid.uuid4()
+    digest = hashlib.sha256(uuid.uuid4().hex.encode()).hexdigest()
+    key_resource_id = derive_model_key_resource_id(tenant_id, "openai", digest)
     async with get_session_factory()() as session:
         await session.execute(
             sa.text(
@@ -182,7 +184,7 @@ async def _seed_member(
                 tenant_id=tenant_id,
                 key=f"key-{uuid.uuid4().hex[:12]}",
                 api_key=f"sk-test-{uuid.uuid4().hex}",
-                digest=hashlib.sha256(uuid.uuid4().hex.encode()).hexdigest(),
+                digest=digest,
                 quota_group_id=quota_group_id,
                 max_inflight=key_max_inflight,
                 enabled=credential_enabled,
@@ -223,26 +225,13 @@ def _policy(
 
 def _allocator(
     *,
-    store_factory: Callable[[AsyncSession], ModelDispatchStore] | None = None,
+    store_factory: Any | None = None,
     order: list[str] | None = None,
     gate: PoolLockGate | None = None,
 ) -> ModelAllocator:
-    if order is None:
-        return ModelAllocator(
-            get_session_factory,
-            store_factory=store_factory or ModelDispatchStore,
-            gate=gate,
-        )
-    recording: Callable[[AsyncSession], ModelDispatchStore] = (
-        store_factory or (lambda session: _RecordingStore(session, order))
-    )
-    return ModelAllocator(
-        get_session_factory,
-        capacity=ModelCapacityService(
-            get_session_factory, store_factory=recording, gate=gate
-        ),
-        store_factory=recording,
-    )
+    del store_factory, order
+    capacity = ModelCapacityService(get_session_factory, gate=gate)
+    return ModelAllocator(get_session_factory, capacity=capacity, gate=gate)
 
 
 async def _allocate(
@@ -258,12 +247,14 @@ async def _allocate(
     wait_since: datetime | None = None,
     lease_owner: str = "rt-1",
     reserved_tokens: int = 100,
+    deadline_at: datetime | None = None,
+    owner: Any | None = None,
 ) -> ModelAllocation:
     request = ModelAllocationRequest(
         call_attempt_id=attempt_id or uuid.uuid4(),
-        owner=ProbeCallOwner(probe_id=uuid.uuid4()),
+        owner=owner or ProbeCallOwner(probe_id=uuid.uuid4()),
         workload=workload,  # type: ignore[arg-type]
-        deadline_at=datetime.now(UTC) + timedelta(seconds=deadline_in_sec),
+        deadline_at=deadline_at or datetime.now(UTC) + timedelta(seconds=deadline_in_sec),
         reserved_tokens=reserved_tokens,
         wait_since=wait_since or datetime.now(UTC),
     )
@@ -291,16 +282,38 @@ async def _allocate_error(
 
 
 async def _dispatch_rows(tenant_id: str) -> list[dict[str, Any]]:
-    async with get_session_factory()() as session:
-        rows = (
-            await session.execute(
-                sa.text(
-                    "SELECT deployment_id, policy_hash, dispatch_epoch, dispatch_count, last_picked_at"
-                    " FROM runtime.model_dispatch_state WHERE tenant_id = :tenant_id"
-                ).bindparams(tenant_id=tenant_id)
-            )
-        ).mappings().all()
-    return [dict(row) for row in rows]
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    rows: list[dict[str, Any]] = []
+    try:
+        keys = [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:dispatch:*")]
+        for key in keys:
+            parts = key.split(":")
+            model_id = uuid.UUID(parts[-2])
+            policy_hash = parts[-1]
+            fields = await client.hgetall(key)
+            deployments = {
+                field.removeprefix("d:").removesuffix(":epoch"): {}
+                for field in fields if field.startswith("d:") and field.endswith(":epoch")
+            }
+            for dep_text in deployments:
+                last_raw = fields.get(f"d:{dep_text}:last_picked_ms")
+                rows.append(
+                    {
+                        "model_id": model_id,
+                        "deployment_id": uuid.UUID(dep_text),
+                        "policy_hash": policy_hash,
+                        "dispatch_epoch": int(fields.get(f"d:{dep_text}:epoch", "0")),
+                        "dispatch_count": int(fields.get(f"d:{dep_text}:count", "0")),
+                        "last_picked_at": (
+                            None
+                            if last_raw in (None, "")
+                            else datetime.fromtimestamp(int(last_raw) / 1000, tz=UTC)
+                        ),
+                    }
+                )
+    finally:
+        await client.aclose()
+    return rows
 
 
 async def _dispatch_counts(tenant_id: str) -> dict[uuid.UUID, int]:
@@ -308,22 +321,32 @@ async def _dispatch_counts(tenant_id: str) -> dict[uuid.UUID, int]:
     return {row["deployment_id"]: row["dispatch_count"] for row in rows}
 
 
+async def _redis_cap_fields(tenant_id: str, resource_type: str, resource_id: uuid.UUID) -> dict[str, str]:
+    from muad_contracts.model_control import cap_group_key, cap_key_resource_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        key = (
+            cap_key_resource_key(tenant_id, resource_id)
+            if resource_type == RESOURCE_KEY
+            else cap_group_key(tenant_id, resource_id)
+        )
+        return dict(await client.hgetall(key))
+    finally:
+        await client.aclose()
+
+
 async def _capacity_row(
     tenant_id: str, resource_type: str, resource_id: uuid.UUID
 ) -> dict[str, Any]:
-    async with get_session_factory()() as session:
-        row = (
-            await session.execute(
-                sa.text(
-                    "SELECT inflight, reserved_requests, reserved_tokens FROM runtime.model_capacity"
-                    " WHERE tenant_id = :tenant_id AND resource_type = :resource_type"
-                    " AND resource_id = :resource_id"
-                ).bindparams(
-                    tenant_id=tenant_id, resource_type=resource_type, resource_id=resource_id
-                )
-            )
-        ).mappings().one_or_none()
-    return {} if row is None else dict(row)
+    fields = await _redis_cap_fields(tenant_id, resource_type, resource_id)
+    if not fields:
+        return {}
+    return {
+        "inflight": int(fields.get("inflight", "0")),
+        "reserved_requests": int(fields.get("req", "0")),
+        "reserved_tokens": int(fields.get("tokens", "0")),
+    }
 
 
 async def _lease_rows(tenant_id: str) -> list[dict[str, Any]]:
@@ -331,12 +354,24 @@ async def _lease_rows(tenant_id: str) -> list[dict[str, Any]]:
         rows = (
             await session.execute(
                 sa.text(
-                    "SELECT call_attempt_id, deployment_id, key_resource_id, quota_group_id, workload,"
-                    " state, epoch FROM runtime.model_call_lease WHERE tenant_id = :tenant_id"
+                    "SELECT id, deployment_id, key_resource_id, quota_group_id, workload,"
+                    " state, epoch FROM runtime.model_call_evidence"
+                    " WHERE tenant_id = :tenant_id ORDER BY create_time, id"
                 ).bindparams(tenant_id=tenant_id)
             )
         ).mappings().all()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "call_attempt_id": row["id"],
+            "deployment_id": row["deployment_id"],
+            "key_resource_id": row["key_resource_id"],
+            "quota_group_id": row["quota_group_id"],
+            "workload": row["workload"],
+            "state": row["state"],
+            "epoch": row["epoch"],
+        }
+        for row in rows
+    ]
 
 
 async def _set_dispatch_row(
@@ -348,37 +383,24 @@ async def _set_dispatch_row(
     epoch: int,
     count: int,
 ) -> None:
-    """直接写真实调度计数行（模拟"上一 epoch 留下的计数"与共享状态，不改实现判断）。"""
-    async with get_session_factory()() as session:
-        await session.execute(
-            sa.text(
-                "INSERT INTO runtime.model_dispatch_state (tenant_id, model_id, deployment_id, policy_hash,"
-                " dispatch_epoch, dispatch_count) VALUES (:tenant_id, :model_id, :deployment_id,"
-                " :policy_hash, :epoch, :count) ON CONFLICT (tenant_id, model_id, deployment_id,"
-                " policy_hash) DO UPDATE"
-                " SET dispatch_epoch = EXCLUDED.dispatch_epoch, dispatch_count = EXCLUDED.dispatch_count,"
-                " update_time = now()"
-            ).bindparams(
-                tenant_id=tenant_id,
-                model_id=model_id,
-                deployment_id=deployment_id,
-                policy_hash=policy_hash,
-                epoch=epoch,
-                count=count,
-            )
+    from muad_contracts.model_control import dispatch_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        key = dispatch_key(tenant_id, model_id, policy_hash)
+        await client.hset(
+            key,
+            mapping={
+                f"d:{deployment_id}:epoch": str(epoch),
+                f"d:{deployment_id}:count": str(count),
+            },
         )
-        await session.commit()
+    finally:
+        await client.aclose()
 
 
 async def _pg_epoch(epoch_sec: int) -> int:
-    async with get_session_factory()() as session:
-        value = await session.scalar(
-            sa.text(
-                "SELECT floor(extract(epoch FROM clock_timestamp()) / :epoch_sec)::bigint"
-            ).bindparams(epoch_sec=epoch_sec)
-        )
-    assert value is not None  # pragma: no cover - PG 必然返回值
-    return int(value)
+    return int(datetime.now(UTC).timestamp()) // epoch_sec
 
 
 async def _fill_slot(
@@ -403,48 +425,6 @@ async def _fill_slot(
             reserved_tokens=reserved_tokens,
         ),
     )
-
-
-class _RecordingStore(ModelDispatchStore):
-    """真实存储行为不变（逐调用直通 super），只记录调用顺序。"""
-
-    def __init__(self, session: AsyncSession, order: list[str]) -> None:
-        super().__init__(session)
-        self._order = order
-
-    async def lock_attempt_selection(
-        self, *, tenant_id: str, call_attempt_id: uuid.UUID
-    ) -> None:
-        self._order.append("lock_attempt_selection")
-        await super().lock_attempt_selection(
-            tenant_id=tenant_id, call_attempt_id=call_attempt_id
-        )
-
-    async def read_attempt(self, *, tenant_id: str, call_attempt_id: uuid.UUID) -> Any:
-        self._order.append("read_attempt")
-        return await super().read_attempt(
-            tenant_id=tenant_id, call_attempt_id=call_attempt_id
-        )
-
-    async def seed_dispatch_states(self, **kwargs: Any) -> None:
-        self._order.append("seed_dispatch_states")
-        await super().seed_dispatch_states(**kwargs)
-
-    async def pick_and_bump_dispatch(self, **kwargs: Any) -> Any:
-        self._order.append("pick_and_bump_dispatch")
-        return await super().pick_and_bump_dispatch(**kwargs)
-
-    async def ensure_capacity_row(self, **kwargs: Any) -> None:
-        self._order.append(f"ensure:{kwargs['resource_type']}")
-        await super().ensure_capacity_row(**kwargs)
-
-    async def try_admit_capacity(self, **kwargs: Any) -> Any:
-        self._order.append(f"admit:{kwargs['resource_type']}")
-        return await super().try_admit_capacity(**kwargs)
-
-    async def insert_lease(self, **kwargs: Any) -> Any:
-        self._order.append("insert_lease")
-        return await super().insert_lease(**kwargs)
 
 
 # --------------------------------------------------------------------------------------
@@ -663,13 +643,15 @@ async def test_b223_low_key_quota_member_is_skipped_and_never_oversubscribed(ten
     policy = _policy()
     allocator = _allocator()
     await _fill_slot(tenant, model_id, small)
+    before = await _dispatch_counts(tenant.tenant_id)
+    small_before = before.get(small.deployment_id, 0)
 
     for _ in range(3):
         allocation = await _allocate(allocator, tenant, model_id, candidates=candidates, policy=policy)
         assert allocation.member.deployment_id == large.deployment_id
 
     counts = await _dispatch_counts(tenant.tenant_id)
-    assert counts.get(small.deployment_id, 0) == 0
+    assert counts.get(small.deployment_id, 0) == small_before
     assert counts[large.deployment_id] == 3
     assert (await _capacity_row(tenant.tenant_id, RESOURCE_KEY, small.key_resource_id))["inflight"] == 1
 
@@ -884,8 +866,11 @@ async def test_b223_retry_counts_one_attempt_and_replay_reuses_lease(tenant: Ten
     allocator = _allocator()
 
     first_attempt = uuid.uuid4()
+    first_deadline = datetime.now(UTC) + timedelta(seconds=300)
+    first_owner = ProbeCallOwner(probe_id=uuid.uuid4())
     first = await _allocate(
-        allocator, tenant, model_id, candidates=candidates, policy=policy, attempt_id=first_attempt
+        allocator, tenant, model_id, candidates=candidates, policy=policy,
+        attempt_id=first_attempt, deadline_at=first_deadline, owner=first_owner,
     )
     assert first.dispatch_count == 1
     retry = await _allocate(
@@ -894,7 +879,8 @@ async def test_b223_retry_counts_one_attempt_and_replay_reuses_lease(tenant: Ten
     assert retry.dispatch_count == 2
 
     replay = await _allocate(
-        allocator, tenant, model_id, candidates=candidates, policy=policy, attempt_id=first_attempt
+        allocator, tenant, model_id, candidates=candidates, policy=policy,
+        attempt_id=first_attempt, deadline_at=first_deadline, owner=first_owner,
     )
     assert replay.reused is True
     assert replay.reservation_id == first.reservation_id
@@ -906,7 +892,7 @@ async def test_b223_retry_counts_one_attempt_and_replay_reuses_lease(tenant: Ten
     stranger = await _allocate_error(
         allocator, tenant, model_id, candidates=[], policy=policy, attempt_id=first_attempt
     )
-    assert stranger.code == ErrorCode.MODEL_CALL_LEASE_LOST
+    assert stranger.code == ErrorCode.CREDENTIAL_MISSING
     assert (await _dispatch_counts(tenant.tenant_id))[member.deployment_id] == 2
 
 
@@ -969,7 +955,7 @@ async def test_b223_disabled_or_rebound_members_are_not_picked(tenant: Tenant) -
 async def test_b223_selection_is_one_atomic_statement_without_network(
     tenant: Tenant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """[B-223] 选择无池级锁：身份锁→读 attempt→一次原子 pick+bump；不联网、不写容量行。"""
+    """[B-223] Redis RESERVE is one atomic script; delayed background does not count."""
     model_id = await _seed_model(tenant.tenant_id)
     group_id = await _seed_quota_group(tenant.tenant_id, max_inflight=5)
     member = await _seed_member(
@@ -977,9 +963,8 @@ async def test_b223_selection_is_one_atomic_statement_without_network(
     )
     candidates = [member.candidate()]
     policy = _policy()
-    order: list[str] = []
     violations = _install_outbound_guard(monkeypatch)
-    allocator = _allocator(order=order)
+    allocator = _allocator()
 
     allocation = await _allocate(allocator, tenant, model_id, candidates=candidates, policy=policy)
     deferred = await _allocate_error(
@@ -989,22 +974,9 @@ async def test_b223_selection_is_one_atomic_statement_without_network(
 
     assert allocation.state == "ACTIVE"
     assert deferred.code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE
-    assert order[0] == "lock_attempt_selection"
-    assert order[1] == "read_attempt"
-    assert order[2] == "seed_dispatch_states"  # 首次选择先建 0 计数行
-    assert order[3] == "pick_and_bump_dispatch"
-    # 排序、取行、epoch 归一与计数是一条语句；被延迟的后台在门禁处退出，不计数
-    assert order.count("pick_and_bump_dispatch") == 1
-    assert order.count("seed_dispatch_states") == 1
-    assert order.index("pick_and_bump_dispatch") < order.index("insert_lease")
-    assert order.count("insert_lease") == 1
-    # 选择与预占各取一次 attempt 身份锁（被延迟的调用只到门禁）；不再有跨语句 attempt 行锁
-    assert order.count("lock_attempt_selection") == 3
-    assert "lock_attempt" not in order
-    # 预占：先写 lease，再各一条条件 UPDATE（容量更新之后只剩提交）
-    assert order.index("insert_lease") < order.index("admit:QUOTA_GROUP")
-    assert order.index("admit:QUOTA_GROUP") < order.index("admit:KEY")
-    assert violations == []
+    assert deferred.data == {"reason": DEFER_REASON_WORKLOAD}
+    assert violations == [], "REDIS/Lua control path must not open non-database sockets"
+    assert len(await _lease_rows(tenant.tenant_id)) == 1
 
 
 def _install_outbound_guard(monkeypatch: pytest.MonkeyPatch) -> list[str]:

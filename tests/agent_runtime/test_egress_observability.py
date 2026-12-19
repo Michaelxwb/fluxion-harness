@@ -6,7 +6,6 @@ from muad_agent_runtime.application.egress_observability import (
     aggregate_interface_events,
     deduplicate_attempt_events,
 )
-from muad_agent_runtime.application.egress_spool import EgressAuditSpool
 
 
 def event(attempt, phase, result="COMPLETED", *, second=1):
@@ -42,15 +41,3 @@ def test_aggregation_keeps_allowed_and_actual_send_distinct():
 def test_invalid_bucket_is_rejected():
     with pytest.raises(ValueError):
         aggregate_interface_events([], bucket_seconds=0)
-
-
-def test_spool_is_bounded_and_replayable(tmp_path):
-    spool = EgressAuditSpool(tmp_path / "egress.jsonl", max_bytes=128)
-    assert spool.append({"attempt_id": "a", "phase": "send"})
-    assert spool.drain() == [{"attempt_id": "a", "phase": "send"}]
-    assert spool.drain() == []
-
-
-def test_spool_overflow_is_explicit(tmp_path):
-    spool = EgressAuditSpool(tmp_path / "egress.jsonl", max_bytes=4)
-    assert spool.append({"attempt_id": "too-large"}) is False

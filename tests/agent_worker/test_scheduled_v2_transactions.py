@@ -22,9 +22,9 @@ from muad_agent_worker.infrastructure.models.runtime_operations import (
 )
 from muad_agent_worker.infrastructure.models.task import (
     ScheduleFire,
-    TaskDelivery,
     TaskEvent,
     TaskExecution,
+    TaskMessageOutbox,
     TaskSchedule,
     TaskScheduleRevision,
 )
@@ -473,11 +473,13 @@ async def test_push_delivery_intent_is_written_with_the_terminal(tenant: TenantC
             session, task, TerminalChange(status=TerminalStatus.COMPLETED, result={}), moment
         )
     async with factory() as session:
-        delivery = (
-            await session.scalars(sa.select(TaskDelivery).where(TaskDelivery.execution_id == task.id))
+        outbox = (
+            await session.scalars(
+                sa.select(TaskMessageOutbox).where(TaskMessageOutbox.task_id == task.id)
+            )
         ).one()
-        assert delivery.delivery_key == f"execution:{task.id}:final"
-        assert delivery.delivery_kind == "PUSH" and delivery.status == "PENDING"
+        assert outbox.message_key == f"execution:{task.id}:final"
+        assert outbox.kind == "TASK_RESULT" and outbox.status == "PREPARING"
 
 
 async def test_none_delivery_intent_creates_no_delivery(tenant: TenantContext) -> None:
@@ -492,8 +494,8 @@ async def test_none_delivery_intent_creates_no_delivery(tenant: TenantContext) -
         assert (
             await session.scalar(
                 sa.select(sa.func.count())
-                .select_from(TaskDelivery)
-                .where(TaskDelivery.execution_id == task.id)
+                .select_from(TaskMessageOutbox)
+                .where(TaskMessageOutbox.task_id == task.id)
             )
             == 0
         )

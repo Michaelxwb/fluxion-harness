@@ -190,6 +190,7 @@ def smoke_module(
     seeded = seed_delivery_control(
         datastore.database_url,
         stack.tenant_id,
+        redis_url=datastore.redis_url,
         artifacts_root=stack.artifacts_root,
         platform_settings=SMOKE_PLATFORM_SETTINGS,
     )

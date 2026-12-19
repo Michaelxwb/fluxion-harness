@@ -40,6 +40,15 @@ class WeComMediaDecryptError(WeComMediaError):
     """解密失败：密钥缺失或密钥不匹配。**不得**退化为"返回密文"。"""
 
 
+class WeComMediaTooSmallError(WeComMediaError):
+    """文件低于企微上传接口的最小字节数（实测 5 字节）。"""
+
+    def __init__(self, size: int, minimum: int) -> None:
+        super().__init__(f"wecom media {size} bytes is below the {minimum}-byte minimum")
+        self.size = size
+        self.minimum = minimum
+
+
 class WeComMediaUploadTooLargeError(WeComMediaError):
     """上传分片数超上限（≈50 MB）。
 

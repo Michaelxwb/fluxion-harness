@@ -26,5 +26,8 @@
   "bugs": {
     "url": "https://github.com/Michaelxwb/fluxion-harness/issues"
   },
-  "homepage": "https://github.com/Michaelxwb/fluxion-harness#readme"
+  "homepage": "https://github.com/Michaelxwb/fluxion-harness#readme",
+  "devDependencies": {
+    "@douyinfe/semi-mcp": "^1.0.22"
+  }
 }

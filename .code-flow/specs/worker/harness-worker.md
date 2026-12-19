@@ -1,7 +1,7 @@
 ---
 {
   "description": "任务、调度与投递",
-  "next_rule": 16
+  "next_rule": 17
 }
 ---
 
@@ -9,13 +9,13 @@
 
 ## Rules
 
-- [RULE-worker-001] PostgreSQL 是 Schedule、Fire、Task Execution 与 lease 的唯一权威，Redis 仅作独立 wake-up/cancel hint。任务执行类型与等待状态由共享 contracts 持有，Reminder、Skill、Agentic 与内部 Batch 使用同一执行权模型；等待释放执行 lease，恢复同一 Execution 不消耗业务重试。Scheduler 在锁外准入、锁内复检，原子写唯一 occurrence Fire、冻结 Execution 与调度进度，Fire 不持有第二套 claim/lease。Worker 使用数据库 claim 与 owner/epoch/有效 lease CAS，按 Schedule 策略原子控制根执行并发及顺序；全局遵守 operation→Schedule→Fire→任务树→事件/发件锁序。claim 与收尾均执行绝对 deadline，过期任务不得执行或提交成功；取消、回收、等待续接及终态共享原子状态/事件边界。
+- [RULE-worker-001] PostgreSQL 是 Schedule、Fire、Task Execution 与 lease 的唯一权威，Redis 仅作独立 wake-up/cancel hint。任务执行类型与等待状态由共享 contracts 持有，Reminder、Skill、Agentic 与内部 Batch 使用同一执行权模型；等待释放执行 lease，恢复同一 Execution 不消耗业务重试。Scheduler 在锁外准入、锁内复检，原子写唯一 occurrence Fire、冻结 Execution 与调度进度，Fire 不持有第二套 claim/lease。Worker 使用数据库 claim 与 owner/epoch/有效 lease CAS，按 Schedule 策略原子控制根执行并发及顺序；全局遵守 operation→Schedule→Fire→任务树→事件/发件锁序。claim 与收尾均执行绝对 deadline，过期任务不得执行或提交成功；取消、回收、等待续接及终态共享原子状态/事件边界。 模型调用实时控制例外：Run/Task 执行权、PG lease、准入与业务状态仍以 PostgreSQL 为唯一权威；模型选择/dispatch/容量窗口/实时租约可由同租户 Redis Lua 原子承载，所有 key 显式 KEYS 且同 slot，reserve 在 PG 配置行共享锁内复核并提交精简证据后才发上游，renew 零 PG IO，settle 先 PG 条件校验/提交终态证据再 Redis SETTLE（Redis 使用已提交 outcome/usage）；Redis 控制态丢失时 READ COMMITTED 恢复栅栏以两个 PG 读取集合重建，缺失 PG 证据的过期预占经恢复栅栏确认未提交后排除；Task 事件/checkpoint 按模型/工具/终态边界成组且不更新 last_checkpoint_id；HPA 指标保持每 Pod 发布。
 
 - [RULE-001] 异步工具调用以租户、owner 与真实工具调用身份唯一，输入指纹用于同身份冲突判断，不能参与唯一身份以放行变参重试。提交与结果必须可持久重放；等待前检查结果就绪，按每个调用保存独立 receipt 与消费水位，结果乱序或重复不得丢失或重复消费。持久收件箱与数据库补扫保证恢复正确性，独立唤醒 hint 仅降低延迟；终态收到迟到结果不得恢复执行，但可幂等物化为会话事实（`BACKGROUND_RESULT`）供下一轮读取；物化失败、会话已删除或跳过必须显式可观测。
 
 - [RULE-002] 人工交互是 Execution 所属的持久待处理状态；问题、检查点、进入等待与释放执行权必须原子提交，问题有效期不得超出执行 deadline。回答须同时核对交互 OPEN、执行确在等待、取消标记与有效期，再原子保存回答并排队续接；相同回答幂等，变化冲突。仅停止未来调度时保留已开始执行与 OPEN 问题，终止全部或超时时才原子关闭；任何回答或迟到结果都不得复活终态。
 
-- [RULE-003] 投递意图与业务执行状态分离：PUSH 的最终结果及人工问题先持久化独立投递记录，再以稳定业务键、持久尝试和有效发送租约驱动；只有接收方明确证明送达才能确认成功，失败不得改写业务执行终态。NONE 的定时结果与问题只由任务中心读取，禁止产生投递、会话消息或通知未读。投递采用创建时的明确目标，路由失效不得猜测其他会话，跨租户扫描和崩溃恢复必须有界且可前进。Schedule 的 PUSH 目标是 Schedule 的显式配置，独立于创建入口；没有有效目标时为 NONE，任务中心 pull 始终可用。
+- [RULE-003] 投递意图与业务执行状态分离：PUSH 的最终结果及人工问题先持久化独立投递记录，再以稳定业务键、持久尝试和有效发送租约驱动；只有接收方明确证明送达才能确认成功，失败不得改写业务执行终态。NONE 的定时结果与问题只由任务中心读取，禁止产生投递、会话消息或通知未读。即时正文采用创建时的明确目标，允许扇出的即时产物按业务授权冻结逐目标意图，路由失效不得猜测其他会话，跨租户扫描和崩溃恢复必须有界且可前进。Schedule 的 PUSH 目标是 Schedule 的显式配置，独立于创建入口；没有有效目标时为 NONE，任务中心 pull 始终可用。Worker 持久化外发意图，Runtime 持有外发尝试与回执，站内入箱单独确认。仅确定未发且可恢复才自动重试外发。受理重放沿用原身份，不能据此确认送达。
 
 - [RULE-004] 扇出前必须在父任务行锁内同时确认 `status=RUNNING`、`cancel_requested=false`、`lease_until > now`、`lease_owner` 与本执行一致；已取消或已失约的父任务不得创建可执行 Child（`_require_live_owner`）。
 
@@ -41,6 +41,8 @@
 
 - [RULE-015] Worker 的 Skill 任务重试裁决先看识别到的未启动事实：父进程 spawn 失败，或 bwrap 在创建/派生命令前失败（按 stderr 前缀识别）时，即使冻结 retry_safety 为 NON_RETRYABLE 也按可重试失败计入任务重试预算；进入命令后的失败仍按冻结安全性分流，除已知 bwrap 启动前缀外不得用普通 stderr 推断未启动。
 
+- [RULE-016] 更新定时任务时，省略投递设置须继承基准修订的投递意图与目标。显式关闭推送优先于入口默认策略。目标变化须可核对并重新确认。✅ 跨入口只改时间仍保留原目标或不推送。❌ 因当前入口或最近绑定变化自动改投。
+
 ## Conventions
 
 - **结算与回执保留验证结果**（RULE-007）：✅ 结构化审查发现保留原始退出事实并按已完成结算；❌ 把报告当成等待或扇出指令，或用投递失败改写业务结论。
@@ -56,7 +58,7 @@
 - **取消的状态判断与写入必须在同一 Task 行锁内**：`TaskService.cancel` 按上述锁序取锁后 refresh；`QUEUED/WAITING` 通过共享终态函数写 CANCELLED、取消标记、事件与结果发件，`RUNNING` 保留状态并持久化 cancel_requested，由 Worker 协作停止。✅ 锁内复检再写取消意图，claim 赢了也留下 RUNNING/true；❌ 无锁读 QUEUED 后挑 CAS 分支，claim 抢跑导致两条 CAS 都不匹配并丢掉取消。
 - **结果确认必须有 durable 证据**：`results/dispatcher.py` 发送前在 PG 预留 attempts/lease 并提交，网络在事务外；只有同 event_id 且 persisted=true 才写 SENT，旧租约不能确认。超时/5xx/非法回执退避，确定性 4xx 或耗尽保留 FAILED 并告警；有界前进游标保证其他租户能被扫描。启动参数从 SharedSettings 注入，具体默认值以设置定义为准。✅ durable duplicate 同样确认；❌ 仅凭 HTTP 2xx 或 Redis hint 清掉发件。
 - **取消可以先于 Task 到达**：可信来源在同 operation 行锁内写 cancellation tombstone，submission_hash 可为空；后续提交复核 tenant/run/call/actor 和指纹，已取消则 TASK_OPERATION_CANCELLED，不建 Task。FAILED 结果发件通过内部 admin retry 入口恢复，保持原 event_id/payload，并在 TaskEvent 留下操作者与原因。✅ 同来源取消重放、保留原结果重投；❌ 跳过 tombstone 创建 Task，或为修复投递重建业务任务。
-- **Final Delivery 与 Human 问题共表、按 kind/稳定键去重**：`task_delivery` 是投递唯一状态源，`delivery_kind` 仅 `PUSH` / `HUMAN_QUESTION`；最终结果键为 `execution:{execution_id}:final`，Human 问题键为 `human:{interaction_id}`，同一键重放不新增。**可投递状态只有 `PENDING`**，`FAILED` 是终态（4xx / 路由缺失 / 次数耗尽）：可重试失败写回 `PENDING`，否则「还在退避中」和「已经没救了」在库里长得一样，耗尽的租户会永远占着跨租户扫描名额（`delivery/service.py` 的 `_query_pending_tenants` 与可重试失败分支）。**HTTP 2xx 不等于送达**：只有封套里**明确** `data.delivered == true` 才置 `SENT`，解析不了按可重试失败退避重投（`delivery/client.py` 的 ack 解析）。✅ `{"accepted": true, "delivered": true}` ⇒ SENT；❌ 非法 JSON / 缺 `delivered` 字段也当成功（结果再也不会重投，用户就是收不到）。
+> **任务投递按目标记账**（RULE-003）：结果按执行、问题按交互绑定稳定身份。Worker 记录外部交接，Runtime 记录外发尝试与结局。本地流目标按持久入箱回执确认。✅ 整条确定未发且可恢复才退避重试，耗尽及时结算。❌ 把 APPLIED 当送达、以 task_delivery 作为唯一外发事实、解析失败重发或用外发覆盖站内入箱。
 - **投递队列跨租户，必须公平且互不连坐**：按 `(最早待投递记录的 create_time, tenant_id)` 的**前进游标**逐租户取快照（`delivery/service.py` 的 `_query_pending_tenants`），单租户取快照失败只跳过它自己；预留（发送前自增 `delivery_attempts` 并提交）超过 `DELIVERY_RESERVATION_LEASE_SEC` 仍未回执的，按「那次尝试随进程没了」结算成 `FAILED`，不留永远无法再被领取的 `PENDING`（`delivery/service.py` 的预留结算路径）。✅ 固定前缀之外的租户每轮都会被看到；❌ 取「最早的前 N 个」且失败即抛——前 N 个选不出候选或读不到设置时，后面的租户永远轮不到。
 - **回收同样受重试预算与退避约束**：`attempt >= max_attempts` 的崩溃任务终态 `FAILED(TASK_ATTEMPTS_EXHAUSTED)`，其余置回 `QUEUED` 并退避 `RETRY_BACKOFF_BASE_SEC * 2**(attempt-1)`（`worker/service.py` 的 reclaim 与退避路径）。
 - **指标归属见 `harness-arch.md`**：回收指标归 Runtime，Worker 对应指标见各自 catalog；带 label 的计数器只进 `/metrics`，不写结构化 metric 日志。
@@ -110,3 +112,9 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-017#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"d8909e793fa85c159c5a9974877b19442f4878a839301b14b41a6f41c3d7c3b3","at":"2026-12-09T15:44:42.149Z"}
 
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-019#DELTA-002","op":"add","rule":"RULE-015","payload_sha256":"3882f49099aaf1d238a0b6bb2054c8e42570df9d3328599ce0cb9ce604a62275","at":"2026-12-09T15:44:42.149Z"}
+
+- {"source":"2026-12-12/schedule-draft-preview-ux/schedule-draft-preview-ux.md#TASK-004#DELTA-001","op":"add","rule":"RULE-016","payload_sha256":"e0704ce470b3e9aa541b70a85ad8da2b9fd52c98bf08cae544447f755af80e3b","at":"2026-12-13T07:44:26.027Z"}
+
+- {"source":"2026-12-13/unified-message-delivery-completion/unified-message-delivery-completion.md#TASK-008#DELTA-001","op":"update","rule":"RULE-003","payload_sha256":"5d0b0fe90ca2cf15427c452974960cc3886e28e99d673066915bab8f2aecbae2","at":"2026-12-16T03:43:09.525Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-008#DELTA-001","op":"update","rule":"RULE-worker-001","payload_sha256":"2811c3a6c2efe7687ca1419c380e30ef4a7ce7a08581942c765413f2bf4c60da","at":"2026-12-18T17:59:03.849Z"}

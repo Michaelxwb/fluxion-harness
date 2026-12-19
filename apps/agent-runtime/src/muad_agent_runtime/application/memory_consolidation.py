@@ -176,7 +176,7 @@ class ConsolidationInvoker:
         模型输出的脱敏都靠它。池化路径的实际调用密钥由资源池在每次尝试里按冻结成员引用解析
         （`PooledModelProvider`），密钥只进调用内存，不进日志/回执/快照。
         """
-        if (snapshot.id, snapshot.tenant_id, snapshot.run_id) != (job.snapshot_id, job.tenant_id, job.run_id):
+        if (snapshot.id, snapshot.tenant_id) != (job.snapshot_id, job.tenant_id):
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
         policy = execution_defaults_of(snapshot.policy_json).memory_policy
         model = ResolvedModel.model_validate(snapshot.model_json)

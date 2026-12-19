@@ -1,0 +1,4 @@
+BL-DEL-21 old/new version cards (2026-12-14 17:45-17:46)
+- Old card: note2.txt, 21 B, content: first-version-content
+- New card: note2 (1).txt, 43 B, content: first-version-contentsecond-version-content
+- Old card downloaded the old snapshot; new card downloaded the appended version. No new-version substitution for the old card.

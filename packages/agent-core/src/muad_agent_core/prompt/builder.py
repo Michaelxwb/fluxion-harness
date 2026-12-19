@@ -123,6 +123,9 @@ class DefaultPromptBuilder:
                 f"- Display times in {reply_timezone} by default and label the time zone.\n"
                 "- Honor an explicit time zone requested by the user and identify any "
                 "business time zone when relevant.\n"
+                "- Never present UTC as the user-facing completion time. Convert UTC tool "
+                f"output to {reply_timezone}; keep a raw technical timestamp only in a "
+                "separate technical note when it is genuinely needed.\n"
                 "- Use current_time to convert offset-aware timestamps when available. "
                 "Do not guess the source time zone of an ambiguous timestamp."
             )
@@ -157,6 +160,8 @@ def _reply_language_section(reply_locale: str) -> str:
             "the user writes in.",
             "- Only an explicit request in the current user message to use another language "
             "overrides this default.",
+            "- When the current user message asks for a language, use it for the entire reply "
+            "(including failure notifications and explanatory text), not only a quoted payload.",
             "- Do not infer a language preference from the language of the user's message.",
         ]
     )

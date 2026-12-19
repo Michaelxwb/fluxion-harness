@@ -148,6 +148,12 @@ def _execution_hint(code: str, tool: str | None) -> _Hint | None:
         return _Hint("failure.SKILL_NOT_EFFECTIVE")
     if code == "SKILL_EXECUTION_FAILED":
         return _Hint("failure.SKILL_EXECUTION_FAILED")
+    if code == "SKILL_STDOUT_LIMIT":
+        return _Hint("failure.SKILL_STDOUT_LIMIT")
+    if code == "SANDBOX_OUTPUT_LIMIT":
+        return _Hint("failure.SANDBOX_OUTPUT_LIMIT")
+    if code == "SKILL_OUTPUT_PATH_INVALID":
+        return _Hint("failure.SKILL_OUTPUT_PATH_INVALID")
     if code.startswith("MODEL_"):
         return _Hint("failure.MODEL")
     if code.startswith("SANDBOX_") or code.startswith("WORKSPACE_"):
@@ -172,6 +178,8 @@ def _run_hint(code: str) -> _Hint | None:
         return _Hint("failure.RUN_EVENT_PERSISTENCE_FAILED")
     if code == "RUN_ABANDONED":
         return _Hint("failure.RUN_ABANDONED")
+    if code == "RUN_SHUTDOWN":
+        return _Hint("failure.RUN_SHUTDOWN", action_owner="NONE")
     if code == "RUN_NO_PROGRESS":
         return _Hint("failure.RUN_NO_PROGRESS")
     if code == "RUN_TOOL_FAILURE_UNRESOLVED":

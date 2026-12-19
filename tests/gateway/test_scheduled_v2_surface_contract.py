@@ -289,6 +289,8 @@ class _FakeOwner:
     ) -> dict[str, Any]:
         self.confirmations.append((surface, ref, draft_id))
         return {
+            "effective_name": "爆料汇总",
+            "destination": {"kind": "NONE"},
             "schedule_id": str(CONFIRMED_SCHEDULE),
             "status": "ACTIVE",
             "revision_no": 1,

@@ -287,7 +287,6 @@ def _snapshot_row(tenant: TenantContext, run_id: uuid.UUID, skill_id: uuid.UUID)
     """冻结快照行：真实快照的 model_json 含模型密钥，端点只能投影摘要、不得透传。"""
     return RuntimeSnapshot(
         tenant_id=tenant.tenant_id,
-        run_id=run_id,
         schema_version=1,
         agent_revision=3,
         model_revision=2,

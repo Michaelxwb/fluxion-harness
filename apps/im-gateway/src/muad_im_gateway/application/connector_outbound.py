@@ -37,6 +37,7 @@ class ConnectorOutboundCommands:
         status: bool = False,
         priority: bool = False,
         delivery_key: str | None = None,
+        target_key: str | None = None,
         receipt: bool = False,
     ) -> uuid.UUID:
         payload: dict[str, bool] = {"status": True} if status else {}
@@ -58,6 +59,7 @@ class ConnectorOutboundCommands:
             payload=payload,
             stream_id=stream_id,
             delivery_key=delivery_key,
+            target_key=target_key,
             created_at=datetime.now(UTC),
         )
         await self._streams.enqueue(command)

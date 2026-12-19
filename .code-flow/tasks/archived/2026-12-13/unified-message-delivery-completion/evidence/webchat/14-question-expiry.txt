@@ -1,0 +1,20 @@
+BL-DEL-42 human-question expiry branch (2026-12-15 00:28-00:30 CST)
+Transport: real Chrome WebChat entry 2ebfbf9b-..., conversation d96f49a8-0b41-4c03-b6b8-ed414701b2bc
+Prompt: 查一下客户的资产明细。
+
+Observed:
+- The question appeared once: "要查哪个客户的资产明细？..." (ASSISTANT_MESSAGE).
+- Run 436e4333-5a58-44b7-8f28-ea092eed2ecc was WAITING_INPUT; RunInterrupt a518c8e2-... was WAITING with expires_at == run.deadline_at.
+- To exercise the expiry branch without waiting one hour, PG rows were moved into the past:
+  UPDATE runtime.run_record SET deadline_at=now()-'5 seconds'
+  UPDATE runtime.run_interrupt SET expires_at=now()-'5 seconds'
+- The 30s deadline sweeper then wrote:
+  - Run status FAILED, error_code RUN_DEADLINE_EXCEEDED, end_time 16:29:42Z
+  - Interrupt status CANCELLED, resolution_json {"reason":"RUN_DEADLINE_EXCEEDED"}, resolved_at same instant
+  - HUMAN_INPUT_RESOLVED with outcome EXPIRED, input_text empty
+  - Exactly one terminal ASSISTANT_MESSAGE: "执行未完成。原因：本轮执行超过期限，已停止。下一步：请缩小范围或延长期限后重试。..."
+- No reminder and no second copy of the question were sent while the Run expired.
+- A later user message "1001" did not resume the expired Run: a new Run 47b0c58d-480b-4196-8779-41e1f623ed99 was created (COMPLETED); old Run 436e4333 remains FAILED and the old interrupt remains CANCELLED/EXPIRED.
+- Normal path (answer 1001 -> assets result) was already verified on real WeCom client earlier; this run covers the missing expiry branch on the same Runtime behavior.
+
+Screenshots: evidence/webchat/14-question-expiry-before.png (question once) and 14-question-expiry-after.png (expired terminal + fresh run).

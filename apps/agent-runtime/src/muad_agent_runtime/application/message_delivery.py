@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 import sqlalchemy as sa
 from muad_api import AppError
@@ -25,7 +25,7 @@ from muad_contracts import (
     DeliveryRouteInput,
 )
 from muad_contracts import delivery_target_key as delivery_target_key
-from muad_contracts.canonical import ensure_strict_json
+from muad_contracts.canonical import canonical_json, ensure_strict_json
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,10 +49,13 @@ from .message_delivery_wake import notify_message_delivery_on_commit
 #: `message_delivery.status` 词表（数据库 CHECK 是权威）。
 MESSAGE_PENDING = "PENDING"
 MESSAGE_DELIVERING = "DELIVERING"
-MESSAGE_DELIVERED = "DELIVERED"
-MESSAGE_DEGRADED = "DEGRADED"
-MESSAGE_UNKNOWN = "UNKNOWN"
-MESSAGE_FAILED = "FAILED"
+MESSAGE_DELIVERED: Final = "DELIVERED"
+MESSAGE_DEGRADED: Final = "DEGRADED"
+MESSAGE_UNKNOWN: Final = "UNKNOWN"
+MESSAGE_FAILED: Final = "FAILED"
+MESSAGE_CANCELLED: Final = "CANCELLED"
+#: 发送未发生/连接失败：回库 PENDING，按退避重新领取。
+MESSAGE_NOT_SENT: Final = "NOT_SENT"
 MESSAGE_DELIVERY_STATES = (
     MESSAGE_PENDING,
     MESSAGE_DELIVERING,
@@ -60,6 +63,7 @@ MESSAGE_DELIVERY_STATES = (
     MESSAGE_DEGRADED,
     MESSAGE_UNKNOWN,
     MESSAGE_FAILED,
+    MESSAGE_CANCELLED,
 )
 
 MessageOwnerType = Literal["RUN", "TASK"]
@@ -81,40 +85,18 @@ _MESSAGE_STATES = DeliveryStates(
     ack_states={
         "DELIVERED": MESSAGE_DELIVERED,
         "DEGRADED": MESSAGE_DEGRADED,
-        "NOT_SENT": MESSAGE_PENDING,
+        MESSAGE_NOT_SENT: MESSAGE_PENDING,
         "UNKNOWN": MESSAGE_UNKNOWN,
         "FAILED": MESSAGE_FAILED,
+        "CANCELLED": MESSAGE_CANCELLED,
     },
     replay_states=frozenset({MESSAGE_DELIVERED, MESSAGE_DEGRADED}),
-    no_lease_states=frozenset({MESSAGE_UNKNOWN, MESSAGE_FAILED}),
+    no_lease_states=frozenset({MESSAGE_UNKNOWN, MESSAGE_FAILED, MESSAGE_CANCELLED}),
 )
 #: 快照上限：正文与附件是**有界**载荷，重试只读快照，不随产出增长。
 MAX_DELIVERY_TEXT_CHARS = 20_000
 MAX_DELIVERY_ATTACHMENTS = 20
 
-
-def run_terminal_message_key(run_id: uuid.UUID) -> str:
-    """Run 终态的稳定消息身份（一个 Run 只有一个终态）。"""
-    return f"run:{run_id}:terminal"
-
-
-def run_message_key(run_id: uuid.UUID, message_id: uuid.UUID | str) -> str:
-    """Run 内一条独立消息的身份；显式重发用新 `message_id`，允许再次发送。"""
-    return f"run:{run_id}:message:{message_id}"
-
-
-def run_waiting_message_key(run_id: uuid.UUID, interrupt_id: uuid.UUID) -> str:
-    """等待人工确认的消息身份（一次中断一份，重投命中同一行）。"""
-    return f"run:{run_id}:message:{interrupt_id}"
-
-
-def execution_final_message_key(task_id: uuid.UUID) -> str:
-    """Task 最终结果的消息身份（Task 侧 outbox 在 TASK-004 接入）。"""
-    return f"execution:{task_id}:final"
-
-
-def execution_message_key(task_id: uuid.UUID, message_id: uuid.UUID | str) -> str:
-    return f"execution:{task_id}:message:{message_id}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,12 +109,23 @@ class MessageDeliveryPayload:
     error_code: str | None = None
     #: 等待提示所属的中断：投递前据此复核中断仍在等待（普通消息为空）。
     interrupt_id: str | None = None
+    #: 显式单件形态；组合消息为空。
+    single_type: Literal["image", "artifact"] | None = None
+    #: 仅直传（导出产物）；组合消息为 False。
+    file_only: bool = False
 
     def __post_init__(self) -> None:
         if len(self.text) > MAX_DELIVERY_TEXT_CHARS:
             raise ValueError("delivery text exceeds the snapshot bound")
         if len(self.attachments) > MAX_DELIVERY_ATTACHMENTS:
             raise ValueError("delivery attachments exceed the snapshot bound")
+        if self.single_type is not None:
+            if self.text:
+                raise ValueError("single artifact delivery cannot carry text")
+            if len(self.attachments) != 1:
+                raise ValueError("single artifact delivery requires exactly one attachment")
+        if self.file_only and self.single_type is None:
+            raise ValueError("file_only requires single_type")
         if not self.text and not self.attachments and not self.status:
             raise ValueError("delivery payload must carry text, attachments or terminal status")
 
@@ -149,6 +142,10 @@ class MessageDeliveryPayload:
             payload["error_code"] = self.error_code
         if self.interrupt_id:
             payload["interrupt_id"] = self.interrupt_id
+        if self.single_type:
+            payload["single_type"] = self.single_type
+        if self.file_only:
+            payload["file_only"] = True
         return ensure_strict_json(payload)
 
     @classmethod
@@ -164,6 +161,12 @@ class MessageDeliveryPayload:
             interrupt_id = value.get("interrupt_id")
             if interrupt_id is not None and not isinstance(interrupt_id, str):
                 raise ValueError("interrupt_id must be a string")
+            single_type = value.get("single_type")
+            if single_type is not None and single_type not in ("image", "artifact"):
+                raise ValueError("single_type must be image or artifact")
+            file_only = value.get("file_only", False)
+            if not isinstance(file_only, bool):
+                raise ValueError("file_only must be a boolean")
             raw_attachments = value.get("attachments") or []
             if not isinstance(raw_attachments, list):
                 raise ValueError("attachments must be a list")
@@ -179,6 +182,8 @@ class MessageDeliveryPayload:
                 status=status,
                 error_code=error_code,
                 interrupt_id=interrupt_id,
+                single_type=single_type,
+                file_only=file_only,
             )
         except ValueError as exc:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
@@ -225,14 +230,17 @@ async def enqueue_message_delivery(
     owner_id: uuid.UUID,
     message_key: str,
     kind: MessageKind,
-    target_key: str,
     route: DeliveryRouteInput,
+    target_key: str | None = None,
     payload: MessageDeliveryPayload,
     message_id: str | None = None,
     agent_id: uuid.UUID | None = None,
     platform_user_id: uuid.UUID | None = None,
 ) -> MessageDeliveryReceipt:
-    """同一事务内写一条消息级意图；同 `(message_key, target_key)` 幂等返回原行。"""
+    """同一事务内写一条消息级意图；目标身份只由受信 route 派生。"""
+    expected_target = delivery_target_key(route)
+    if target_key is not None and target_key != expected_target:
+        raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
     inserted = await session.scalar(
         pg_insert(MessageDelivery)
         .values(
@@ -241,7 +249,7 @@ async def enqueue_message_delivery(
             owner_id=owner_id,
             message_key=message_key,
             kind=kind,
-            target_key=target_key,
+            target_key=expected_target,
             route_json=route.model_dump(mode="json"),
             payload_json=payload.to_json(),
             message_id=message_id,
@@ -258,12 +266,25 @@ async def enqueue_message_delivery(
         sa.select(MessageDelivery).where(
             MessageDelivery.tenant_id == tenant_id,
             MessageDelivery.message_key == message_key,
-            MessageDelivery.target_key == target_key,
+            MessageDelivery.target_key == expected_target,
         )
     )
     if row is None:
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-    notify_message_delivery_on_commit(session)
+    if inserted is None:
+        _assert_same_delivery(
+            row,
+            owner_type=owner_type,
+            owner_id=owner_id,
+            kind=kind,
+            route=route,
+            payload=payload,
+            message_id=message_id,
+            agent_id=agent_id,
+            platform_user_id=platform_user_id,
+        )
+    else:
+        notify_message_delivery_on_commit(session)
     return MessageDeliveryReceipt(
         id=row.id,
         created=inserted is not None,
@@ -271,6 +292,39 @@ async def enqueue_message_delivery(
         message_key=row.message_key,
         target_key=row.target_key,
     )
+
+
+def _assert_same_delivery(
+    row: MessageDelivery,
+    *,
+    owner_type: MessageOwnerType,
+    owner_id: uuid.UUID,
+    kind: MessageKind,
+    route: DeliveryRouteInput,
+    payload: MessageDeliveryPayload,
+    message_id: str | None,
+    agent_id: uuid.UUID | None,
+    platform_user_id: uuid.UUID | None,
+) -> None:
+    """同 `(message_key, target_key)` 必须是同一条事实；任何差异都不得覆盖原行。"""
+    expected_route = canonical_json(route.model_dump(mode="json"))
+    actual_route = canonical_json(dict(row.route_json or {}))
+    expected_payload = canonical_json(payload.to_json())
+    actual_payload = canonical_json(dict(row.payload_json or {}))
+    if (
+        row.owner_type != owner_type
+        or row.owner_id != owner_id
+        or row.kind != kind
+        or actual_route != expected_route
+        or actual_payload != expected_payload
+        or row.message_id != message_id
+        or row.agent_id != agent_id
+        or row.platform_user_id != platform_user_id
+    ):
+        raise AppError(
+            ErrorCode.COMMON_CONFLICT,
+            data={"reason": "MESSAGE_DELIVERY_IDENTITY_CONFLICT"},
+        )
 
 
 class TenantMessageDelivery:
@@ -349,7 +403,7 @@ class TenantMessageDelivery:
         )
 
     async def _service(self, tenant_id: str) -> MessageDeliveryService:
-        from .channel_delivery import delivery_policy_from_settings
+        from .delivery_lease import delivery_policy_from_settings
 
         snapshot = await self._settings.fetch_snapshot(tenant_id=tenant_id)
         return MessageDeliveryService(
@@ -484,15 +538,20 @@ class MessageDeliveryService:
             return _confirmation(row, receipt, reused=False)
 
 
+def _delivery_now(now: datetime | None) -> Any:
+    return sa.func.statement_timestamp() if now is None else now
+
+
 def message_delivery_due_statement(
-    *, now: datetime, max_attempts: int, limit: int
+    *, now: datetime | None = None, max_attempts: int, limit: int
 ) -> sa.Select[Any]:
     """到期消息的领取谓词：与 `ix_message_delivery_due` 同形。"""
+    now_expr = _delivery_now(now)
     return (
         sa.select(MessageDelivery)
         .where(
             MessageDelivery.status == MESSAGE_PENDING,
-            MessageDelivery.next_attempt_at <= now,
+            MessageDelivery.next_attempt_at <= now_expr,
             MessageDelivery.attempt_count < max_attempts,
         )
         .order_by(
@@ -505,12 +564,14 @@ def message_delivery_due_statement(
 
 
 DELIVERY_ATTEMPTS_EXHAUSTED = "DELIVERY_ATTEMPTS_EXHAUSTED"
+DELIVERY_LEASE_EXPIRED = "DELIVERY_LEASE_EXPIRED"
 
 
 async def settle_exhausted_deliveries(
-    session: AsyncSession, *, now: datetime, max_attempts: int
+    session: AsyncSession, *, now: datetime | None = None, max_attempts: int
 ) -> int:
     """把无租约或租约已过期的耗尽 PENDING 结算为 FAILED；有活动租约的不动。"""
+    now_expr = _delivery_now(now)
     settled = list(
         await session.scalars(
             sa.update(MessageDelivery)
@@ -519,7 +580,7 @@ async def settle_exhausted_deliveries(
                 MessageDelivery.attempt_count >= max_attempts,
                 sa.or_(
                     MessageDelivery.lease_until.is_(None),
-                    MessageDelivery.lease_until < now,
+                    MessageDelivery.lease_until < now_expr,
                 ),
             )
             .values(
@@ -528,12 +589,72 @@ async def settle_exhausted_deliveries(
                 last_error_message="delivery attempts exhausted",
                 lease_owner=None,
                 lease_until=None,
-                update_time=now,
+                update_time=now_expr,
             )
             .returning(MessageDelivery.id)
             .execution_options(synchronize_session=False)
         )
     )
+    return len(settled)
+
+
+async def settle_expired_deliveries(
+    session: AsyncSession, *, now: datetime | None = None, limit: int
+) -> int:
+    """Expired DELIVERING has no trusted receipt: settle it as UNKNOWN, never auto-resend."""
+    now_expr = _delivery_now(now)
+    rows = list(
+        await session.scalars(
+            sa.select(MessageDelivery)
+            .where(
+                MessageDelivery.status == MESSAGE_DELIVERING,
+                MessageDelivery.lease_until.is_not(None),
+                MessageDelivery.lease_until < now_expr,
+            )
+            .order_by(MessageDelivery.tenant_id, MessageDelivery.lease_until, MessageDelivery.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    if not rows:
+        return 0
+    ids = [row.id for row in rows]
+    settled = list(
+        await session.scalars(
+            sa.update(MessageDelivery)
+            .where(
+                MessageDelivery.id.in_(ids),
+                MessageDelivery.status == MESSAGE_DELIVERING,
+                MessageDelivery.lease_until < now_expr,
+            )
+            .values(
+                status=MESSAGE_UNKNOWN,
+                last_error_code=DELIVERY_LEASE_EXPIRED,
+                last_error_message="delivery lease expired without a trusted receipt",
+                lease_owner=None,
+                lease_until=None,
+                update_time=now_expr,
+            )
+            .returning(MessageDelivery.id)
+            .execution_options(synchronize_session=False)
+        )
+    )
+    if settled:
+        await session.execute(
+            sa.update(MessageDeliveryAttempt)
+            .where(
+                MessageDeliveryAttempt.delivery_id.in_(settled),
+                MessageDeliveryAttempt.status == MESSAGE_DELIVERING,
+            )
+            .values(
+                status=MESSAGE_UNKNOWN,
+                error_code=DELIVERY_LEASE_EXPIRED,
+                error_message="delivery lease expired without a trusted receipt",
+                finished_at=now_expr,
+                update_time=now_expr,
+            )
+            .execution_options(synchronize_session=False)
+        )
     return len(settled)
 
 

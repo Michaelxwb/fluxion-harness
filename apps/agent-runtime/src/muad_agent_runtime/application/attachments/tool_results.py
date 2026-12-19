@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.models.runtime import Artifact
 from ...metrics import ARTIFACT_BYTES_METRIC, NUL_REPLACEMENTS_TOTAL, record_counter
+from .commit_verification import verify_artifacts_committed
 from .immutable_store import discard_written, write_immutable
 
 logger = get_logger(__name__)
@@ -272,6 +273,8 @@ class ArtifactResultWriter:
         if run_id is not None and task_id is not None:
             raise ValueError("run_id/task_id are mutually exclusive (XOR)")
         written: list[str] = []
+        reference: dict[str, Any] = {}
+        commit_attempted = False
         try:
             reference = await self._persist_one_with_session(
                 session,
@@ -286,12 +289,36 @@ class ArtifactResultWriter:
                 preview_tail_bytes=preview_tail_bytes,
                 written=written,
             )
+            commit_attempted = True
             await session.commit()
-        except BaseException:
-            # 行没落成，盘上的文件也不留（提交移到这里之后，这一步由调用方负责）
+        except BaseException as exc:
+            if commit_attempted and reference:
+                artifact_ids = [uuid.UUID(str(reference["artifact_id"]))]
+                await self._confirm_commit_outcome(artifact_ids, exc)
+                return reference
+            # 提交前明确失败：行没落成，盘上的文件也不留
             self._discard(written)
             raise
         return reference
+
+    async def _confirm_commit_outcome(
+        self, artifact_ids: Sequence[uuid.UUID], exc: BaseException
+    ) -> None:
+        """COMMIT 异常后核实：仅确认已提交时返回结果；其余保留文件并传播异常/取消。"""
+        verified = await verify_artifacts_committed(self._session_factory, artifact_ids)
+        if verified == "committed":
+            if isinstance(exc, asyncio.CancelledError):
+                raise exc
+            return
+        logger.warning(
+            "tool_result_commit_unverified",
+            extra={
+                "artifact_count": len(artifact_ids),
+                "error_type": type(exc).__name__,
+                "verification": verified,
+            },
+        )
+        raise exc
 
     async def persist_round_results_with_session(
         self,
@@ -304,37 +331,72 @@ class ArtifactResultWriter:
         results: Sequence[tuple[str, str, str]],
         preview_head_bytes: int,
         preview_tail_bytes: int,
+        before_commit: Callable[
+            [AsyncSession, dict[str, dict[str, Any]]], Awaitable[None]
+        ]
+        | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """整轮批次落盘：一批一起写、**中途失败回滚本批已写产物**。
-
-        `results` 是 `(tool_call_id, tool_name, result_text)` 三元组序列，只包含
-        `select_round_persists` 选中的那些。返回 `tool_call_id -> 引用`。
-
-        **文件与行一起成败**：整批只在最后提交一次事务。此前是逐条提交，中途失败时文件回滚了
-        而已经提交的行留在库里指向已删文件 —— "整批回滚"名不副实。
-        """
+        """整轮批次落盘：一批一起写、中途失败回滚文件；返回 tool_call_id -> 引用。"""
         written: list[str] = []
         references: dict[str, dict[str, Any]] = {}
+        commit_attempted = False
         try:
-            for tool_call_id, tool_name, result_text in results:
-                references[tool_call_id] = await self._persist_one_with_session(
-                    session,
-                    tenant_id=tenant_id,
-                    conversation_id=conversation_id,
-                    run_id=run_id,
-                    task_id=task_id,
-                    tool_call_id=tool_call_id,
-                    tool_name=tool_name,
-                    result_text=result_text,
-                    preview_head_bytes=preview_head_bytes,
-                    preview_tail_bytes=preview_tail_bytes,
-                    written=written,
-                )
+            await self._persist_round_entries(
+                session,
+                references=references,
+                written=written,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                task_id=task_id,
+                results=results,
+                preview_head_bytes=preview_head_bytes,
+                preview_tail_bytes=preview_tail_bytes,
+            )
+            if before_commit is not None:
+                await before_commit(session, references)
+            commit_attempted = True
             await session.commit()
-        except BaseException:
+        except BaseException as exc:
+            if commit_attempted and references:
+                artifact_ids = [
+                    uuid.UUID(str(reference["artifact_id"]))
+                    for reference in references.values()
+                ]
+                await self._confirm_commit_outcome(artifact_ids, exc)
+                return references
             self._discard(written)
             raise
         return references
+
+    async def _persist_round_entries(
+        self,
+        session: AsyncSession,
+        *,
+        references: dict[str, dict[str, Any]],
+        written: list[str],
+        tenant_id: str,
+        conversation_id: uuid.UUID,
+        run_id: uuid.UUID,
+        task_id: uuid.UUID | None,
+        results: Sequence[tuple[str, str, str]],
+        preview_head_bytes: int,
+        preview_tail_bytes: int,
+    ) -> None:
+        for tool_call_id, tool_name, result_text in results:
+            references[tool_call_id] = await self._persist_one_with_session(
+                session,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                task_id=task_id,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                result_text=result_text,
+                preview_head_bytes=preview_head_bytes,
+                preview_tail_bytes=preview_tail_bytes,
+                written=written,
+            )
 
     async def _persist_one_with_session(
         self,

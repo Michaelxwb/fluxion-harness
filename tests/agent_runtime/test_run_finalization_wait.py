@@ -79,7 +79,6 @@ async def _insert_running(
 
             snapshot = RuntimeSnapshot(
                 tenant_id=tenant.tenant_id,
-                run_id=run.id,
                 schema_version=1,
                 agent_revision=resolved.agent.revision,
                 model_revision=resolved.model.revision,
@@ -570,7 +569,6 @@ async def test_new_active_run_during_wait_is_not_answered_by_the_earlier_message
             await session.flush()
             snapshot = RuntimeSnapshot(
                 tenant_id=tenant.tenant_id,
-                run_id=run.id,
                 schema_version=1,
                 agent_revision=1,
                 model_revision=1,

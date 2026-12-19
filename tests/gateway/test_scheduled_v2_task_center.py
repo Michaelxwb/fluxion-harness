@@ -479,6 +479,8 @@ class _WorkerProbe:
             return _json(
                 {
                     "schedule_id": str(S6_CONFIRMED),
+                    "effective_name": "A 客户周报",
+                    "destination": {"kind": "NONE"},
                     "status": "ACTIVE",
                     "revision_no": 1,
                     "config_version": 1,
@@ -930,6 +932,7 @@ async def test_confirm_supplies_surface_and_stable_ref(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["schedule_id"] == str(S6_CONFIRMED)
+    assert response.json()["data"]["destination"]["kind"] == "NONE"
     assert worker_probe.confirm_calls == 1
     call = worker_probe.calls[-1]
     assert call.path == f"/internal/schedule-drafts/{DRAFT_ID}/confirm"

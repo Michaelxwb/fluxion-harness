@@ -63,7 +63,7 @@ _MEDIA_TYPE_PATTERN = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$"
 )
 #: 入口/Agent 核属：只读 Console 拥有的 `control.bot_account` 当前事实（同一 PG，先例见
-#: `infrastructure/model_dispatch_store`）；跨 Owner 不落副本、不双写。
+#: `infrastructure/model_config_reader`）；跨 Owner 不落副本、不双写。
 _ENTRY_BINDING_SQL = sa.text(
     "SELECT agent_id, enabled FROM control.bot_account"
     " WHERE id = :entry_id AND tenant_id = :tenant_id AND is_deleted = false"

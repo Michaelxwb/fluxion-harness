@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -64,21 +65,48 @@ class ConsoleDraftShellClient:
         )
         if response.status_code >= 400:
             raise _response_error(response)
-        revision = response.headers.get(REVISION_HEADER, "")
-        if not revision.isdigit():
-            logger.warning("draft_shell_archive_missing_revision draft_id=%s", request.draft_id)
-            raise DraftShellError("COMMON_INTERNAL_ERROR", "draft archive revision is missing")
-        try:
-            agent_id = str(uuid.UUID(response.headers.get("X-Draft-Agent-Id", "")))
-        except ValueError as exc:
-            logger.warning("draft_shell_archive_invalid_agent draft_id=%s", request.draft_id)
-            raise DraftShellError("COMMON_INTERNAL_ERROR", "draft archive agent is invalid") from exc
-        return DraftShellArchive(
-            draft_id=str(uuid.UUID(request.draft_id)),
-            revision=int(revision),
-            zip_bytes=response.content,
-            agent_id=agent_id,
+        return _archive_from_response(request, response)
+
+    async def acquire_test_occupancy(
+        self,
+        request: DraftShellRequest,
+        *,
+        deadline_at: datetime,
+        owner_token: str,
+    ) -> DraftShellArchive:
+        response = await self._request(
+            "POST",
+            f"/internal/skills/drafts/{request.draft_id}/test-occupancy",
+            json={
+                "tenant_id": request.tenant_id,
+                "owner_user_id": request.owner_user_id,
+                "agent_id": request.agent_id,
+                "owner_token": owner_token,
+                "execution_id": str(_execution_uuid(request.execution_id)),
+                "run_id": _optional_uuid(request.run_id),
+                "deadline_at": deadline_at.isoformat(),
+            },
+            accept="application/zip",
         )
+        if response.status_code >= 400:
+            raise _response_error(response)
+        return _archive_from_response(request, response)
+
+    async def release_test_occupancy(
+        self, request: DraftShellRequest, *, owner_token: str
+    ) -> None:
+        response = await self._request(
+            "POST",
+            f"/internal/skills/drafts/{request.draft_id}/test-occupancy/release",
+            json={
+                "tenant_id": request.tenant_id,
+                "owner_user_id": request.owner_user_id,
+                "agent_id": request.agent_id,
+                "owner_token": owner_token,
+            },
+        )
+        if response.status_code >= 400:
+            raise _response_error(response)
 
     async def apply_changes(
         self,
@@ -87,6 +115,7 @@ class ConsoleDraftShellClient:
         expected_revision: int,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> DraftShellApplyResult:
         body: dict[str, Any] = {
             "tenant_id": request.tenant_id,
@@ -96,6 +125,8 @@ class ConsoleDraftShellClient:
             "changes": [_encoded_change(change) for change in changes],
             "deletions": list(deletions),
         }
+        if owner_token is not None:
+            body["owner_token"] = owner_token
         response = await self._request(
             "POST",
             f"/internal/skills/drafts/{request.draft_id}/apply",
@@ -149,6 +180,41 @@ class ConsoleDraftShellClient:
             ) from exc
 
 
+
+def _archive_from_response(request: DraftShellRequest, response: httpx.Response) -> DraftShellArchive:
+    revision = response.headers.get(REVISION_HEADER, "")
+    if not revision.isdigit():
+        logger.warning("draft_shell_archive_missing_revision draft_id=%s", request.draft_id)
+        raise DraftShellError("COMMON_INTERNAL_ERROR", "draft archive revision is missing")
+    try:
+        agent_id = str(uuid.UUID(response.headers.get("X-Draft-Agent-Id", "")))
+    except ValueError as exc:
+        logger.warning("draft_shell_archive_invalid_agent draft_id=%s", request.draft_id)
+        raise DraftShellError("COMMON_INTERNAL_ERROR", "draft archive agent is invalid") from exc
+    return DraftShellArchive(
+        draft_id=str(uuid.UUID(request.draft_id)),
+        revision=int(revision),
+        zip_bytes=response.content,
+        agent_id=agent_id,
+    )
+
+
+def _execution_uuid(raw: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(raw)
+    except (ValueError, AttributeError):
+        return uuid.uuid5(uuid.NAMESPACE_URL, f"muad:draft-test-execution:{raw}")
+
+
+def _optional_uuid(raw: str) -> str | None:
+    if not raw:
+        return None
+    try:
+        return str(uuid.UUID(raw))
+    except (ValueError, AttributeError):
+        return None
+
+
 def _encoded_change(change: DraftShellChange) -> dict[str, str]:
     try:
         return {"path": change.path, "content": change.content.decode("utf-8")}
@@ -177,10 +243,12 @@ def _response_error(response: httpx.Response) -> DraftShellError:
     code = payload.get("code") if isinstance(payload, dict) else None
     message = payload.get("msg") if isinstance(payload, dict) else None
     data = payload.get("data") if isinstance(payload, dict) else None
+    error_code = code if isinstance(code, str) and code else "COMMON_INTERNAL_ERROR"
     return DraftShellError(
-        code if isinstance(code, str) and code else "COMMON_INTERNAL_ERROR",
+        error_code,
         message if isinstance(message, str) and message else f"console returned HTTP {response.status_code}",
         data=data if isinstance(data, dict) else None,
+        retryable=True if error_code == "DRAFT_TEST_BUSY" else None,
     )
 
 

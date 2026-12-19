@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
+from muad_common.task_delivery import FINAL_MESSAGES_SQL
 from muad_logging import get_logger
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...application.execution_calls import Calls, task_calls
 from ...application.execution_export_settings import ExecutionExportSettings
 from ...metrics import EXECUTION_EXPORT_COUNT_FALLBACK_METRIC, FAILED_STATUS, record_outcome
 
@@ -44,6 +47,17 @@ class ExecutionExportBundle:
     database_snapshot: dict[str, str]
     warnings: tuple[dict[str, str], ...] = ()
     truncation: dict[str, int | bool] = field(default_factory=dict)
+
+
+    @cached_property
+    def calls(self) -> Calls:
+        def rows(name: str) -> tuple[dict[str, Any], ...]:
+            section = self.sections.get(name)
+            return section.rows if section and section.status == "ok" else ()
+
+        if self.kind == "TASK":
+            return task_calls(str(self.record["id"]), rows("task.task_event"))
+        return Calls(rows("runtime.model_invocation_audit"), rows("runtime.tool_call_audit"))
 
 
 _RUN_SQL = text(
@@ -95,9 +109,13 @@ _SNAPSHOT_SQL = text(
 #: Run 的补充段与核心段；键即 Owner 表名，渲染层按表名映射为报告字段。
 _RUN_SECTION_SQL: dict[str, str] = {
     "runtime.runtime_snapshot": """
-        SELECT to_jsonb(r) AS record FROM runtime.runtime_snapshot r
-         WHERE r.tenant_id = :tenant_id AND r.run_id = :run_id AND r.is_deleted = false
-         ORDER BY r.create_time, r.id
+        SELECT to_jsonb(s) AS record
+          FROM runtime.runtime_snapshot s
+          JOIN runtime.run_record r
+            ON r.snapshot_id = s.id AND r.tenant_id = s.tenant_id
+         WHERE r.tenant_id = :tenant_id AND r.id = :run_id AND NOT r.is_deleted
+           AND s.tenant_id = :tenant_id AND NOT s.is_deleted
+         ORDER BY s.create_time, s.id
     """,
     "runtime.canonical_event": """
         SELECT to_jsonb(e) AS record FROM runtime.canonical_event e
@@ -627,6 +645,11 @@ class ExecutionExportRepository:
         sections["task.task_event.children"] = child_events
 
         # TASK 自己的审计/操作/产物不依赖 source_run_id：定时任务没有来源 Run 也要可复盘。
+        sections["task.final_messages"] = await self._read(
+            "task.final_messages",
+            f"SELECT to_jsonb(m) AS record FROM ({FINAL_MESSAGES_SQL}) m",
+            {**params, "execution_ids": [task_id]},
+        )
         for name, sql in _TASK_AUDIT_SQL.items():
             sections[name] = await self._read(name, sql, {**params, "task_id": task_id})
         sections["runtime.tool_operation"] = await self._read(

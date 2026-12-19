@@ -308,7 +308,7 @@ async def test_s01_revision_bumps_and_frozen_snapshot_not_drifted(
 
     async with session_factory() as session:
         snapshot = build_snapshot(
-            run_id=uuid.uuid4(), tenant_id=tenant.tenant_id, resolved=resolved_v1
+            tenant_id=tenant.tenant_id, resolved=resolved_v1
         )
         session.add(snapshot)
         await session.commit()

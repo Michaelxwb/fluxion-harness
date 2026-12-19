@@ -131,6 +131,7 @@ def chaos_harness(
         "agent-runtime": {
             **EXECUTION_CADENCE_ENV["agent-runtime"],
             "REDIS_URL": _proxied(datastore.redis_url, redis_proxy),
+            "MODEL_CALL_LEASE_SEC": "30",
         },
     }
     stack = build_stack(
@@ -139,7 +140,9 @@ def chaos_harness(
         datastore=datastore,
         service_env=service_env,
     )
-    seeded = seed_delivery_control(datastore.database_url, stack.tenant_id)
+    seeded = seed_delivery_control(
+        datastore.database_url, stack.tenant_id, redis_url=datastore.redis_url
+    )
     _disable_memory_writes(datastore.database_url, seeded.agent_id)
     stack.start()
     bind_probe_credential(

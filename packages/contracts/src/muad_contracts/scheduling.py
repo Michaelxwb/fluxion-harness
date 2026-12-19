@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from croniter import CroniterBadCronError, CroniterBadDateError, croniter
 from pydantic import (
     AwareDatetime,
     ConfigDict,
@@ -70,6 +72,25 @@ from .tool_runtime import TaskToolOperationOwner
 SNAPSHOT_HASH_PATTERN = r"^sha256:[0-9a-f]{64}$"
 #: Revision 的 tool_allowlist 条目来源：MCP 或 Skill 工具。
 ToolSource = Literal["MCP", "SKILL"]
+_CRON_PROBE_TIME = datetime(2026, 1, 1, tzinfo=UTC)
+_CRON_ALLOWED_CHARS = frozenset("0123456789*,/-")
+
+
+def validate_cron_expression(value: str) -> str:
+    """严格五段标准 CRON：仅数字/*/,/-//，且必须存在可计算的下一次计划槽。"""
+    if not isinstance(value, str):
+        raise ValueError("cron expression must be a string")
+    normalized = " ".join(value.strip().split())
+    parts = normalized.split(" ")
+    if len(parts) != 5 or any(
+        not part or any(char not in _CRON_ALLOWED_CHARS for char in part) for part in parts
+    ):
+        raise ValueError("cron expression must have 5 standard fields")
+    try:
+        croniter(normalized, _CRON_PROBE_TIME).get_next(datetime)
+    except (CroniterBadCronError, CroniterBadDateError, ValueError) as exc:
+        raise ValueError(f"cron expression has no valid next occurrence: {value}") from exc
+    return normalized
 
 
 class Recurrence(ContractModel):
@@ -80,6 +101,11 @@ class Recurrence(ContractModel):
     cron: str | None = Field(default=None, min_length=5, max_length=128)
     run_at: AwareDatetime | None = None
     timezone: str = Field(min_length=1, max_length=64)
+
+    @field_validator("cron")
+    @classmethod
+    def _validate_cron(cls, value: str | None) -> str | None:
+        return validate_cron_expression(value) if value is not None else None
 
     @field_validator("timezone")
     @classmethod
@@ -410,6 +436,7 @@ class ScheduleJob(SchedulePlan):
 class ScheduleDraftRequest(ScheduleJob):
     """API-01：创建 Draft（CREATE 新建，UPDATE 绑定 base_config_version 做 CAS）。"""
 
+    source_target_key: str | None = Field(default=None, exclude=True, max_length=256)
     kind: DraftKind = DraftKind.CREATE
     base_schedule_id: UUID | None = None
     base_config_version: int | None = Field(default=None, ge=1)
@@ -473,6 +500,12 @@ class ScheduleDispatchCheck(ContractModel):
     snapshot_bytes: int = Field(default=0, ge=0)
 
 
+class ScheduleDestination(ContractModel):
+    kind: Literal["CURRENT_IM", "BOUND_IM", "OTHER", "NONE"]
+    channel: str | None = None
+    label: str | None = None
+
+
 class SchedulePreview(ContractModel):
     """确认卡片上的事实：做什么、何时、在哪看、依赖、预算（UPDATE 另带前后差异）。"""
 
@@ -481,13 +514,13 @@ class SchedulePreview(ContractModel):
     payload: SchedulePayload
     session_target: SessionTarget
     what: str = Field(min_length=1)
-    when: str = Field(min_length=1)
+    effective_name: str = Field(min_length=1, max_length=160)
+    recurrence: Recurrence
     first_fire_at: AwareDatetime
     #: `first_fire_at` 展示所用的 IANA 时区（与调度时区一致，用户看到的是本地墙钟）。
     timezone: str = Field(min_length=1, max_length=64)
     delivery: DeliveryIntent
-    #: PUSH 的安全目标标签（不暴露内部 route id）；NONE 为 null。
-    push_target_label: str | None = Field(default=None, max_length=320)
+    destination: ScheduleDestination
     tools_allow: list[str] = Field(default_factory=list)
     #: 调度策略；UPDATE 预览用它展示工作日等策略差异。
     policy: SchedulePolicy = Field(default_factory=SchedulePolicy)
@@ -498,6 +531,8 @@ class SchedulePreview(ContractModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     reason: str = Field(default="", max_length=2000)
     dependencies: list[str] = Field(default_factory=list)
+    #: 依赖的业务名称（不输出内部 key/UUID）；旧端缺失时为空列表。
+    dependency_labels: list[str] = Field(default_factory=list)
     budget: dict[str, Any] = Field(default_factory=dict)
     #: 只有 UPDATE Draft 才有：CREATE 没有「之前」，空列表就是「没有旧配置可比」。
     diff: list[ScheduleDiffEntry] = Field(default_factory=list)
@@ -530,6 +565,8 @@ class ScheduleDraftConfirmRequest(ContractModel):
 
 
 class ScheduleDraftConfirmResponse(ContractModel):
+    effective_name: str
+    destination: ScheduleDestination
     schedule_id: UUID
     status: ScheduleStatus
     revision_no: int = Field(ge=1)
@@ -598,6 +635,7 @@ class ScheduleListItem(ContractModel):
 
 
 class ScheduleDetail(ScheduleListItem):
+    destination: ScheduleDestination | None = None
     revision_no: int = Field(ge=1)
     instruction: str
     normalized_goal: str
@@ -615,7 +653,36 @@ class ScheduleDetail(ScheduleListItem):
     attention_reason: str | None = None
 
 
+BusinessStatus = Literal["done", "progress", "blocked", "needs_attention", "no_change"]
+TargetStatus = Literal["PENDING", "DELIVERED", "DEGRADED", "UNKNOWN", "FAILED", "CANCELLED"]
+
+
+DeliveryItemPartKind = Literal["TEXT", "ATTACHMENT"]
+
+
+class DeliveryItemPart(ContractModel):
+    """一个可独立证明的发送分项：正文序号 0，附件从 1 起。"""
+
+    kind: DeliveryItemPartKind
+    ordinal: int = Field(ge=0)
+    status: TargetStatus
+
+
+class DeliveryItem(ContractModel):
+    target_label: str | None = None
+    status: TargetStatus
+    parts: list[DeliveryItemPart] = Field(default_factory=list)
+
+
+class DeliverySummary(ContractModel):
+    status: TargetStatus | Literal["MIXED", "NOT_PUSHED", "SUPPRESSED"]
+    items: list[DeliveryItem] = Field(default_factory=list)
+    intent_mismatch: bool = False
+
+
 class FireItem(ContractModel):
+    result_status: BusinessStatus | None = None
+    delivery_summary: DeliverySummary | None = None
     fire_id: UUID
     scheduled_at: AwareDatetime
     status: FireStatus
@@ -734,6 +801,8 @@ class AsyncWaitPayload(ContractModel):
 
 
 class ExecutionDetail(ContractModel):
+    result_status: BusinessStatus | None = None
+    delivery_summary: DeliverySummary | None = None
     execution_id: UUID
     #: 后台任务详情必填；定时任务既有构造点也逐步补齐。
     agent_id: UUID | None = None
@@ -1081,6 +1150,12 @@ class SnapshotAgent(ContractModel):
 
 
 class SnapshotModel(ContractModel):
+    """冻结模型材料。
+
+    `deployment_id`/`base_url` 仅 AGENTIC 解析；`pool_members[].revision` 是成员凭据版本；
+    `summary_model` 非空时必须是完整 SnapshotModel 形状（含可执行成员与 `model_json`）。
+    """
+
     id: UUID
     revision: int = Field(ge=1)
     deployment_id: UUID | None = None
@@ -1300,6 +1375,7 @@ __all__ = [
     "ToolPolicy",
     "derive_schedule_mode",
     "parse_schedule_payload",
+    "validate_cron_expression",
     "FORBIDDEN_SNAPSHOT_KEYS",
     "SCHEDULE_SNAPSHOT_SCHEMA_VERSION",
     "SnapshotAgent",

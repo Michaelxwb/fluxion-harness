@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -106,7 +107,7 @@ def _scope_source(scope: MemoryReadScope) -> FromClause:
         .where(
             MemoryScope.tenant_id == scope.tenant_id,
             MemoryScope.user_id == scope.user_id,
-            MemoryScope.is_deleted.is_(False),
+            ((MemoryScope.is_deleted) == sa.false()),
         )
         .subquery("memory_read_scope")
     )
@@ -122,24 +123,61 @@ def _head_statement(scope: MemoryReadScope) -> Select[tuple[int, int, datetime]]
     ).select_from(source)
 
 
-def _snapshot_statement(scope: MemoryReadScope) -> Select[tuple[int, int, datetime, UserMemory]]:
+_SNAPSHOT_USER_COLUMNS: tuple[str, ...] = (
+    "id",
+    "tenant_id",
+    "user_id",
+    "memory_key",
+    "category",
+    "memory_kind",
+    "predicate",
+    "scope_state",
+    "scope_json",
+    "title",
+    "summary",
+    "tags_json",
+    "cardinality",
+    "priority",
+    "activation_state",
+    "authority",
+    "task_signature",
+    "trigger_text",
+    "content_json",
+    "author",
+    "explicit_request",
+    "last_confirmed_at",
+    "expires_at",
+    "source_quote",
+    "version",
+    "enabled",
+    "is_deleted",
+    "update_time",
+)
+
+
+def _memory_row(mapping: Any) -> UserMemory:
+    return UserMemory(**{name: mapping[name] for name in _SNAPSHOT_USER_COLUMNS})
+
+
+def _snapshot_statement(scope: MemoryReadScope) -> Select[Any]:
     head = _head_statement(scope)
     source = head.get_final_froms()[0]
     live = (
         (UserMemory.tenant_id == scope.tenant_id)
         & (UserMemory.user_id == scope.user_id)
-        & UserMemory.enabled.is_(True)
-        & UserMemory.is_deleted.is_(False)
+        & ((UserMemory.enabled) == sa.true())
+        & ((UserMemory.is_deleted) == sa.false())
         & (UserMemory.expires_at.is_(None) | (UserMemory.expires_at > func.statement_timestamp()))
         & ~sa.exists().where(
             LearningFamilyControl.tenant_id == scope.tenant_id,
             LearningFamilyControl.family == UserMemory.task_signature,
-            LearningFamilyControl.paused.is_(True),
-            LearningFamilyControl.is_deleted.is_(False),
+            ((LearningFamilyControl.paused) == sa.true()),
+            ((LearningFamilyControl.is_deleted) == sa.false()),
         )
     )
+    selected = [getattr(UserMemory, name) for name in _SNAPSHOT_USER_COLUMNS]
     return (
-        select(*head.selected_columns, UserMemory)
+        select(*head.selected_columns, *selected)
         .select_from(
             source.outerjoin(UserMemory.__table__, live),
         )
@@ -269,17 +307,23 @@ class MemoryQueries:
         """Read both lanes from one SQL snapshot; neither lane is derived from the other."""
 
         async with self._sessions()() as session:
-            records = (await session.execute(_snapshot_statement(scope))).tuples().all()
-            _validate_snapshot_bounds(tuple(row for _, _, _, row in records if row is not None))
-            revision, epoch, as_of, _ = records[0]
-            rows = tuple(_candidate_v2(row) for _, _, _, row in records if _is_v2_row(row))
-            legacy = tuple(_candidate(row) for _, _, _, row in records if _is_legacy_row(row))
+            records = (await session.execute(_snapshot_statement(scope))).mappings().all()
+            loaded = tuple(_memory_row(row) for row in records if row["id"] is not None)
+            _validate_snapshot_bounds(loaded)
+            revision = records[0]["scope_revision"]
+            epoch = records[0]["forget_epoch"]
+            as_of = records[0]["as_of"]
+            rows = tuple(_candidate_v2(row) for row in loaded if _is_v2_row(row))
+            legacy = tuple(_candidate(row) for row in loaded if _is_legacy_row(row))
             return MemorySnapshot(scope, revision, epoch, as_of, rows, legacy)
 
     @staticmethod
     async def _read_experience_snapshot(session: AsyncSession, scope: MemoryReadScope) -> ExperienceSnapshot:
-        records = (await session.execute(_snapshot_statement(scope))).tuples().all()
-        revision, epoch, as_of, _ = records[0]
-        rows = tuple(_candidate(row) for _, _, _, row in records if _is_legacy_row(row))
+        records = (await session.execute(_snapshot_statement(scope))).mappings().all()
+        loaded = tuple(_memory_row(row) for row in records if row["id"] is not None)
+        revision = records[0]["scope_revision"]
+        epoch = records[0]["forget_epoch"]
+        as_of = records[0]["as_of"]
+        rows = tuple(_candidate(row) for row in loaded if _is_legacy_row(row))
         _validate_bounds(rows)
         return ExperienceSnapshot(scope, revision, epoch, as_of, rows)

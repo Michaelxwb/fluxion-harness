@@ -9,7 +9,7 @@
 
 ## Rules
 
-- [RULE-test-001] 跨 API/DB/Runtime 的关键流程必须由自动化集成/契约测试覆盖，并明确“不得 mock 的真实边界”（真实 PostgreSQL、真实 Redis 行为、真实 HTTP）；浏览器流程由人工场景（`S-*`/`E-*`/`B-*`）在真实构建产物、真实浏览器和真实服务上验证并记录，E2E 不再是 CI 门禁。单元测试覆盖纯逻辑与状态机，契约测试覆盖枚举/错误码/迁移一致性。
+- [RULE-test-001] 跨 API/DB/Runtime 的关键流程必须由自动化集成/契约测试覆盖，并明确“不得 mock 的真实边界”（真实 PostgreSQL、真实 Redis 行为、真实 HTTP）；浏览器流程由人工场景（`S-*`/`E-*`/`B-*`）在真实构建产物、真实浏览器和真实服务上验证并记录，E2E 不再是 CI 门禁。单元测试覆盖纯逻辑与状态机，契约测试覆盖枚举/错误码/迁移一致性。 模型控制与存储优化的自动化集成必须跑真实 PostgreSQL 15.x 与 Redis 6.2.20，覆盖 READ COMMITTED 恢复栅栏、PG 证据终态前置校验、ACTIVE/UNKNOWN 对账、缺失 PG 证据预占恢复、管理结算授权顺序与强制性能门禁（单位成功请求 PG 总 IO 明显下降、主要场景吞吐/成功率/关键延迟无重复退化；原始数据/分项完整呈现，必要 evidence/锁分项局部上升计入总成本；近零/噪声项单独解释；Redis 故障与正常性能分开评价）；不得通过减少功能、审计、事件或并发量掩盖退化。
 
 - [RULE-001] 验收耗时优化必须由 `pytest --durations` 归因驱动，分别看 `setup` 与 `call`；禁止按主观猜测优化慢点。
 
@@ -62,9 +62,9 @@
 - **测试租户清理覆盖 runtime 记忆表**：租户 fixture 必须删 `user_memory_history`/`user_memory`/`memory_scope`/`memory_command_receipt`/`memory_consolidation_job`；共享 dev 库的残留会被 runtime 维护循环扫到（实例：`test-*` 旧 content 触发每秒 `memory_background_pump_failed`）。
 - **微基准不作为单测性能门禁**：5 chunk/1 repeat 的跨场景耗时排序会被预热/调度噪声翻转；单测只断言结构（场景存在、事件数、正数耗时），耗时只作诊断输出（`test_capacity_chunk_bench.py`）。
 - **本地跑测/Playwright 前停 dev 服务**：`scripts/dev.sh stop` 按精确仓库根 cwd + 端口持有者清理 multiprocessing/uvicorn reload 子进程；e2e 的 `pretest` 先停 dev，避免 `--reload` Worker 抢共享库任务。
-- **后端 CI 并行分片**：`backend-static` 只跑 compile/i18n/error-message/lint/typecheck（无 DB）；`backend-tests` 按目录切 `fast`/`runtime`/`console`/`worker` 四个 matrix job，**每个 job 自带 PG/Redis service**，互不共享库与 Redis 号位。`acceptance` 按模块切 `dfx`/`gateway`/`im_gateway`/`runtime`/`capacity`/`task_schedule`/`rest` 七片，各自一套 PG/Redis 与临时库——起真实 Worker/Runtime 的模块串在一个 job 会污染后续模块。CI 预建 `.data/artifacts` 与 `.data/skill-cache`。分片是人工清单：新增顶层测试目录（含 `tests/acceptance` 子目录）必须同步 `.github/workflows/check.yml`，否则静默漏跑；四个单测分片收集条数应互不重叠并等于拆分前的收集数。
+- **后端 CI 并行分片**：`backend-static` 只跑 compile/i18n/error-message/lint/typecheck（无 DB）；`backend-tests` 按目录切 `fast`/`runtime`/`console`/`worker` 四个 matrix job，**每个 job 自带 PG/Redis service**，互不共享库与 Redis 号位。`acceptance` 按模块切独立分片（清单以 `.github/workflows/check.yml` 的 acceptance matrix 为准），各自一套 PG/Redis 与临时库——起真实 Worker/Runtime 的模块串在一个 job 会污染后续模块。CI 预建 `.data/artifacts` 与 `.data/skill-cache`；`user_skill_sandbox` 分片自建带 bwrap 的 `fx-sandbox-test:local` 测试基础镜像。分片是人工清单：新增顶层测试目录（含 `tests/acceptance` 子目录）必须同步 `.github/workflows/check.yml`，否则静默漏跑（机检：`tests/test_collection_layout.py::test_ci_check_workflow_runs_every_test_module`）；四个单测分片收集条数应互不重叠并等于拆分前的收集数。
 - **本地单测分片必须与 CI 同口径**：`fast`/`runtime`/`console`/`worker` 静态分片各自独立进程执行，并带 `-m "not capacity_load"`。✅ 本地路径与 `.github/workflows/check.yml` 逐项一致、新增顶层目录同步 CI；❌ 单进程 `pytest --ignore=tests/acceptance` 跑全量——前序模块创建的 engine/日志/租户状态会污染后续文件（实测多条「单文件绿、整批红」：SQL 捕获为空、指标样本混入其它模块 label）。
-- **CI 是全量验收的权威入口**：`check.yml` 的 `backend-tests` 四片与 acceptance 七片各自带 PG/Redis service；需要复用 CI 结果时按 `docs/operations/ci-validation-cache.md` 手动 `workflow_dispatch`、下载 artifact 并记录 run URL。v1 的 `task archive` 不消费验证缓存；归档前由人工确认全量结果。✅ 在分支 HEAD 上 dispatch；❌ 另写一份“差不多”的 pytest 命令或改分片路径。
+- **CI 是全量验收的权威入口**：`check.yml` 的 `backend-tests` 四片与 acceptance 全部分片各自带 PG/Redis service；需要复用 CI 结果时按 `docs/operations/ci-validation-cache.md` 手动 `workflow_dispatch`、下载 artifact 并记录 run URL。v1 的 `task archive` 不消费验证缓存；归档前由人工确认全量结果。✅ 在分支 HEAD 上 dispatch；❌ 另写一份“差不多”的 pytest 命令或改分片路径。
 
 **验收反模式（Anti-Patterns）**：
 
@@ -89,3 +89,5 @@
 - {"source":"2026-11-18/spec-rule-promotion/spec-rule-promotion.md#TASK-001#DELTA-012","op":"add","rule":"RULE-002","payload_sha256":"f37c5a83c25dc7eae5fe5a8853a7971f013e0f005b9a50b8509f0e3e0259a6db","at":"2026-11-18T14:06:44.262Z"}
 
 - {"source":"2026-11-20/scheduled-skill-invocation/scheduled-skill-invocation.md#TASK-007#DELTA-007","op":"add","rule":"RULE-003","payload_sha256":"1e80c9f22dd2e2e9dd19d833fe99527b859b359325d869ef7a0c3e05fa69afb7","at":"2026-11-20T13:18:06.408Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-001#DELTA-001","op":"update","rule":"RULE-test-001","payload_sha256":"baf45b17a5c6f8073acdf382884503f09731e5110fb0d764d496988ea636ca2e","at":"2026-12-18T17:59:03.846Z"}

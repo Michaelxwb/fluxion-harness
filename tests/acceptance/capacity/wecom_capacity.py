@@ -225,6 +225,7 @@ async def open_wecom_capacity_harness(
     seeded = seed_delivery_control(
         datastore.database_url,
         stack.tenant_id,
+        redis_url=datastore.redis_url,
         wecom=True,
         wecom_users=users,
         # 与 WebChat 1000×1 诊断口径一致：2000 个模型槽，避免 16 槽把 1000 个 Run 串成

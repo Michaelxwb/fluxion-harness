@@ -19,12 +19,15 @@ from uuid import UUID
 import redis.asyncio
 from muad_contracts.im import DeliveryCommand, command_result_key, outbound_stream_key
 from redis.asyncio.cluster import RedisCluster
+from redis.exceptions import ResponseError
 
 RESULT_POLL_SEC = 0.1
 
 
 class DeliveryStreamsError(Exception):
-    pass
+    def __init__(self, message: str, *, uncertain: bool = False) -> None:
+        super().__init__(message)
+        self.uncertain = uncertain
 
 
 class DeliveryStreams:
@@ -53,6 +56,11 @@ class DeliveryStreams:
                 minid=f"{int(time.time() * 1000) - self._retention_ms}-0",
                 approximate=False,
             )
+        except ResponseError as exc:
+            raise DeliveryStreamsError(f"enqueue failed: {exc}") from exc
+        except redis.exceptions.TimeoutError as exc:
+            # The command may have reached Redis before the acknowledgement timed out.
+            raise DeliveryStreamsError(f"enqueue failed: {exc}", uncertain=True) from exc
         except (redis.RedisError, OSError) as exc:
             raise DeliveryStreamsError(f"enqueue failed: {exc}") from exc
         return str(entry_id)

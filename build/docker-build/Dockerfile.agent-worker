@@ -15,6 +15,9 @@ ARG NPM_REGISTRY=http://npm.uedc.sangfor.com.cn/
 USER root
 WORKDIR /app
 
+# 离线中文字体（Skill 的 Pillow 渲染中文卡片用）：基础镜像不可重建，随业务镜像直接 COPY。
+COPY build/docker-build/base/assets/fonts/ /usr/share/fonts/
+
 COPY requirements.txt /tmp/requirements.txt
 COPY build/docker-build/skill-deps /tmp/skill-deps
 RUN python -m pip install --no-cache-dir -i "${PIP_INDEX_URL}" \

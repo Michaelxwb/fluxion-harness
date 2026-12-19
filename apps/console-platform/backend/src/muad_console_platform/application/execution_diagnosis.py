@@ -50,6 +50,7 @@ class FailureCandidate:
     status: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    source_error_code: str | None = None
     #: 业务判定（transport OK 但内容失败时，status 仍是 OK）。
     business_status: str | None = None
     failure_layer: str | None = None
@@ -74,6 +75,7 @@ class FailureCandidate:
             "status": self.status,
             "error_code": self.error_code,
             "error_message": self.error_message,
+            "source_error_code": self.source_error_code,
             "business_status": self.business_status,
             "failure_layer": self.failure_layer,
             "exit_code": self.exit_code,
@@ -198,6 +200,29 @@ def service_for(node_type: str, error_code: str | None, *, has_task: bool = Fals
     return "muad-agent-runtime"
 
 
+def task_event_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """从 TaskEvent payload（顶层或嵌套 outcome）提取失败证据投影。"""
+    outcome = _mapping(payload.get("outcome"))
+
+    def pick(key: str) -> Any:
+        value = payload.get(key)
+        if value is None or value == "":
+            value = outcome.get(key)
+        return value
+
+    return {
+        "error_code": pick("error_code"),
+        "error_message": pick("error_message"),
+        "source_error_code": pick("source_error_code"),
+        "business_status": pick("business_status"),
+        "failure_layer": pick("failure_layer"),
+        "exit_code": pick("exit_code"),
+        "output_truncated": pick("output_truncated"),
+        "evidence_preview": pick("evidence_preview"),
+        "diagnostic": pick("diagnostic"),
+    }
+
+
 def _candidate(
     *,
     node_type: str,
@@ -206,6 +231,7 @@ def _candidate(
     status: Any = None,
     error_code: Any = None,
     error_message: Any = None,
+    source_error_code: Any = None,
     business_status: Any = None,
     failure_layer: Any = None,
     exit_code: Any = None,
@@ -234,6 +260,9 @@ def _candidate(
         status=status_text,
         error_code=code_text,
         error_message=str(error_message) if error_message not in (None, "") else None,
+        source_error_code=(
+            str(source_error_code) if source_error_code not in (None, "") else None
+        ),
         business_status=str(business_status) if business_status not in (None, "") else None,
         failure_layer=str(failure_layer) if failure_layer not in (None, "") else None,
         exit_code=exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
@@ -285,7 +314,7 @@ def _event_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
 
 def _model_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
     found: list[FailureCandidate] = []
-    for row in _rows(bundle, "runtime.model_invocation_audit"):
+    for row in bundle.calls.models:
         status = row.get("status")
         retry = str(status) in RETRY_STATUSES
         if status not in FAILURE_STATUSES and not retry:
@@ -307,11 +336,11 @@ def _model_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
 
 def _tool_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
     found: list[FailureCandidate] = []
-    for row in _rows(bundle, "runtime.tool_call_audit"):
+    for row in bundle.calls.tools:
         transport_failed = str(row.get("status")) in FAILURE_STATUSES
         business_failed = (
             str(row.get("business_status")) in FAILURE_STATUSES
-            and str(row.get("failure_layer")) in {"TOOL", "CONTENT"}
+            and (bundle.kind == "TASK" or str(row.get("failure_layer")) in {"TOOL", "CONTENT"})
         )
         if not transport_failed and not business_failed:
             continue
@@ -324,6 +353,7 @@ def _tool_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
         found.append(
             _candidate(
                 node_type="TOOL_CALL",
+                seq=row.get("seq"),
                 node_id=row.get("id"),
                 basis=basis,
                 status=row.get("status"),
@@ -337,7 +367,7 @@ def _tool_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
                 retryable=row.get("retryable"),
                 retry_disposition=row.get("retry_disposition"),
                 agent_disposition=row.get("agent_disposition"),
-                diagnostic=row.get("diagnostic_json"),
+                diagnostic=row.get("diagnostic_json") or row.get("diagnostic"),
                 occurred_at=row.get("create_time") or row.get("start_time"),
                 related={
                     "tool_call_id": row.get("tool_call_id"),
@@ -408,8 +438,14 @@ def _task_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
             )
         )
     for row in _rows(bundle, "task.task_event"):
+        if bundle.kind == "TASK" and (
+            row.get("event_type") in {"MODEL_CALL", "TOOL_CALL"}
+            or str(row.get("entity_id")) != str(bundle.record["id"])
+        ):
+            continue
         payload = _mapping(row.get("payload_json"))
-        if row.get("event_type") not in {"FAILED", "DELIVERY_FAILED"} and not payload.get("error_code"):
+        evidence = task_event_evidence(payload)
+        if row.get("event_type") not in {"FAILED", "DELIVERY_FAILED"} and not evidence.get("error_code"):
             continue
         found.append(
             _candidate(
@@ -417,14 +453,35 @@ def _task_candidates(bundle: ExecutionExportBundle) -> list[FailureCandidate]:
                 node_id=row.get("id"),
                 basis="EARLIEST_TERMINAL_FAILURE",
                 status=row.get("event_type"),
-                error_code=payload.get("error_code"),
-                error_message=payload.get("error_message"),
+                error_code=evidence.get("error_code"),
+                error_message=evidence.get("error_message"),
+                source_error_code=evidence.get("source_error_code"),
+                business_status=evidence.get("business_status"),
+                failure_layer=evidence.get("failure_layer"),
+                exit_code=evidence.get("exit_code"),
+                output_truncated=evidence.get("output_truncated"),
+                evidence_preview=evidence.get("evidence_preview"),
+                diagnostic=evidence.get("diagnostic"),
                 occurred_at=row.get("create_time"),
                 seq=row.get("seq"),
                 related={"task_id": row.get("task_id")},
             )
         )
     return found
+
+
+def _task_event_record_evidence(bundle: ExecutionExportBundle) -> dict[str, Any]:
+    if bundle.kind != "TASK":
+        return {}
+    task_id = str(bundle.record.get("id"))
+    evidence: dict[str, Any] = {}
+    for row in _rows(bundle, "task.task_event"):
+        if str(row.get("entity_id")) != task_id:
+            continue
+        if row.get("event_type") not in {"FAILED", "DEADLINE_EXCEEDED", "DELIVERY_FAILED"}:
+            continue
+        evidence = task_event_evidence(_mapping(row.get("payload_json")))
+    return evidence
 
 
 def _record_candidate(bundle: ExecutionExportBundle) -> FailureCandidate | None:
@@ -437,6 +494,7 @@ def _record_candidate(bundle: ExecutionExportBundle) -> FailureCandidate | None:
         if bundle.kind == "RUN"
         else {"task_id": record.get("id"), "run_id": record.get("source_run_id")}
     )
+    evidence = _task_event_record_evidence(bundle)
     return _candidate(
         node_type=node_type,
         node_id=record.get("id"),
@@ -444,6 +502,12 @@ def _record_candidate(bundle: ExecutionExportBundle) -> FailureCandidate | None:
         status=record.get("status"),
         error_code=record.get("error_code"),
         error_message=record.get("error_message"),
+        source_error_code=evidence.get("source_error_code"),
+        failure_layer=evidence.get("failure_layer"),
+        exit_code=evidence.get("exit_code"),
+        output_truncated=evidence.get("output_truncated"),
+        evidence_preview=evidence.get("evidence_preview"),
+        diagnostic=evidence.get("diagnostic"),
         occurred_at=record.get("finished_at") or record.get("end_time") or record.get("update_time"),
         related=related,
     )
@@ -454,7 +518,8 @@ def collect_failure_candidates(bundle: ExecutionExportBundle) -> tuple[FailureCa
     record = _record_candidate(bundle)
     if record is not None:
         candidates.append(record)
-    candidates.extend(_event_candidates(bundle))
+    if bundle.kind == "RUN":
+        candidates.extend(_event_candidates(bundle))
     candidates.extend(_model_candidates(bundle))
     candidates.extend(_tool_candidates(bundle))
     candidates.extend(_egress_candidates(bundle))
@@ -568,7 +633,10 @@ def build_diagnosis(bundle: ExecutionExportBundle) -> Diagnosis:
         insights.append(Insight("MODEL_RETRY", {"count": len(retries)}))
     if outcome == "FAILED" and primary is None:
         insights.append(Insight("NO_FAILURE_NODE", {}))
-    if outcome == "SUCCEEDED" and not candidates:
+    result = _mapping(bundle.record.get("result_json")).get("result_status")
+    if bundle.kind == "TASK" and result in ("blocked", "needs_attention"):
+        insights.append(Insight("BUSINESS_ATTENTION", {"result_status": result}))
+    elif outcome == "SUCCEEDED" and not candidates and bundle.kind == "RUN":
         insights.append(Insight("SUCCEEDED_WITHOUT_FAILURES", {}))
     return Diagnosis(
         outcome=outcome,

@@ -103,10 +103,13 @@ async def test_run_due_does_not_reclaim_non_advancing_schedule_in_same_drain(
             .values(is_deleted=True)
         )
     loop = loop_for(tenant, MaterialsClient(materials_for()))
-    seen: set[uuid.UUID] = set()
 
-    assert await loop.run_due(now=SLOT, seen=seen) == 1
-    assert await loop.run_due(now=SLOT, seen=seen) == 0
+    assert await loop.run_due(now=SLOT) == 1
+    refreshed = await _schedule(tenant, seeded.schedule_id)
+    assert refreshed.status == "NEEDS_ATTENTION"
+    assert refreshed.attention_reason == "REVISION_MISSING"
+    assert refreshed.fire_lease_owner is None and refreshed.fire_lease_until is None
+    assert await loop.run_due(now=SLOT) == 0
 
     async with tenant.session_factory() as session, session.begin():
         await session.execute(

@@ -47,6 +47,7 @@ class _Streams:
         code: str = "",
         fallback_url: str | None = None,
         route_key: str = "bot-1:ext-1",
+        parts: list[dict[str, Any]] | None = None,
         timeout: bool = False,
         error: Exception | None = None,
     ) -> None:
@@ -54,6 +55,7 @@ class _Streams:
         self.code = code
         self.fallback_url = fallback_url
         self.route_key = route_key
+        self.parts = parts or []
         self.timeout = timeout
         self.error = error
         self.commands: list[Any] = []
@@ -72,6 +74,7 @@ class _Streams:
             "code": self.code,
             "fallback_url": self.fallback_url,
             "route_key": self.route_key,
+            "parts": self.parts,
         }
 
     async def aclose(self) -> None:
@@ -244,9 +247,12 @@ async def test_stream_timeout_returns_unknown_outcome_and_releases_placeholder()
     async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client:
         response = await client.post(DELIVERIES_URL, json=body)
 
-    assert response.status_code == 504
-    assert response.json()["code"] == "IM_DELIVERY_OUTCOME_UNKNOWN"
-    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "UNKNOWN"
+    assert data["error_code"] == "DELIVERY_OUTCOME_UNKNOWN"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is True
 
 
 async def test_stream_failed_result_is_not_reported_as_delivered() -> None:
@@ -256,9 +262,12 @@ async def test_stream_failed_result_is_not_reported_as_delivered() -> None:
     async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client:
         response = await client.post(DELIVERIES_URL, json=body)
 
-    assert response.status_code == 500
-    assert response.json()["code"] == "COMMON_INTERNAL_ERROR"
-    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "FAILED"
+    assert data["error_code"] == "COMMAND_EXECUTION_FAILED"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is True
 
 
 async def test_stream_enqueue_failure_is_explicit() -> None:
@@ -266,8 +275,30 @@ async def test_stream_enqueue_failure_is_explicit() -> None:
     async with _client(ChannelRegistry(), streams) as client:
         response = await client.post(DELIVERIES_URL, json=_body())
 
-    assert response.status_code == 500
-    assert response.json()["code"] == "COMMON_INTERNAL_ERROR"
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "NOT_SENT"
+    assert data["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
+
+
+async def test_stream_result_read_failure_after_enqueue_is_unknown() -> None:
+    class _ReadFailureStreams(_Streams):
+        async def await_result(self, command_id: Any, *, timeout_sec: float) -> Any:
+            raise DeliveryStreamsError("redis read down after enqueue")
+
+    dedupe = InMemoryDedupeStore()
+    streams = _ReadFailureStreams()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client:
+        response = await client.post(DELIVERIES_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "UNKNOWN"
+    assert data["error_code"] == "DELIVERY_OUTCOME_UNKNOWN"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is True
 
 
 async def test_degraded_artifact_result_surfaces_outcome_and_adapter_route_key() -> None:
@@ -320,5 +351,122 @@ async def test_non_success_connector_statuses_are_not_delivered(status: str) -> 
     async with _client(ChannelRegistry(), streams) as client:
         response = await client.post(DELIVERIES_URL, json=_body())
 
-    assert response.status_code == 500
-    assert response.json()["code"] == "COMMON_INTERNAL_ERROR"
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == ("FAILED" if status == "FAILED" else "UNKNOWN")
+
+
+async def test_gateway_failure_envelope_preserves_delivery_parts() -> None:
+    streams = _Streams(
+        status="FAILED",
+        code="COMMAND_EXECUTION_FAILED",
+        parts=[
+            {"kind": "TEXT", "ordinal": 0, "status": "DELIVERED"},
+            {"kind": "ATTACHMENT", "ordinal": 1, "status": "FAILED", "reason_code": "ATTACHMENT_TOO_LARGE"},
+            {"kind": "ATTACHMENT", "ordinal": 2, "status": "CANCELLED", "reason_code": "NOT_ATTEMPTED"},
+        ],
+    )
+    async with _client(ChannelRegistry(), streams) as client:
+        response = await client.post(DELIVERIES_URL, json=_body())
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "FAILED"
+    assert [(item["kind"], item["ordinal"], item["status"]) for item in data["parts"]] == [
+        ("TEXT", 0, "DELIVERED"),
+        ("ATTACHMENT", 1, "FAILED"),
+        ("ATTACHMENT", 2, "CANCELLED"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_outcome"),
+    [("DELIVERED", None), ("UNKNOWN", "UNKNOWN")],
+)
+async def test_gateway_success_and_unknown_envelopes_keep_parts(
+    status: str, expected_outcome: str | None
+) -> None:
+    streams = _Streams(
+        status=status,
+        parts=[{"kind": "TEXT", "ordinal": 0, "status": "DELIVERED"}],
+    )
+    async with _client(ChannelRegistry(), streams) as client:
+        response = await client.post(DELIVERIES_URL, json=_body())
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data.get("outcome") == expected_outcome
+    assert data["parts"] == [{"kind": "TEXT", "ordinal": 0, "status": "DELIVERED", "reason_code": None}]
+
+
+async def test_stream_enqueue_lost_acknowledgement_is_unknown_and_keeps_dedupe() -> None:
+    import redis.exceptions as redis_exceptions
+    from muad_im_gateway.infrastructure.streams import DeliveryStreams
+
+    class _LostAckRedis:
+        def __init__(self) -> None:
+            self.xadd_calls = 0
+
+        async def xadd(self, *args: Any, **kwargs: Any) -> str:
+            self.xadd_calls += 1
+            raise redis_exceptions.TimeoutError("xadd acknowledgement lost")
+
+    client = _LostAckRedis()
+    streams = DeliveryStreams(client)  # type: ignore[arg-type]
+    dedupe = InMemoryDedupeStore()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client_http:  # type: ignore[arg-type]
+        response = await client_http.post(DELIVERIES_URL, json=body)
+
+    assert client.xadd_calls == 1
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "UNKNOWN"
+    assert data["error_code"] == "DELIVERY_OUTCOME_UNKNOWN"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is True
+
+
+async def test_stream_enqueue_definite_redis_rejection_is_not_sent() -> None:
+    import redis.exceptions as redis_exceptions
+    from muad_im_gateway.infrastructure.streams import DeliveryStreams
+
+    class _RejectingRedis:
+        async def xadd(self, *args: Any, **kwargs: Any) -> str:
+            raise redis_exceptions.ResponseError("WRONGTYPE")
+
+    streams = DeliveryStreams(_RejectingRedis())  # type: ignore[arg-type]
+    dedupe = InMemoryDedupeStore()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client_http:  # type: ignore[arg-type]
+        response = await client_http.post(DELIVERIES_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["outcome"] == "NOT_SENT"
+    assert data["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False
+
+
+async def test_stream_enqueue_connection_failure_is_not_sent() -> None:
+    import redis.exceptions as redis_exceptions
+    from muad_im_gateway.infrastructure.streams import DeliveryStreams
+
+    class _RefusingRedis:
+        async def xadd(self, *args: Any, **kwargs: Any) -> str:
+            raise redis_exceptions.ConnectionError("connection refused")
+
+    streams = DeliveryStreams(_RefusingRedis())  # type: ignore[arg-type]
+    dedupe = InMemoryDedupeStore()
+    body = _body()
+    async with _client(ChannelRegistry(), streams, dedupe=dedupe) as client_http:  # type: ignore[arg-type]
+        response = await client_http.post(DELIVERIES_URL, json=body)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["accepted"] is False and data["delivered"] is False
+    assert data["outcome"] == "NOT_SENT"
+    assert data["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
+    assert await dedupe.exists(f"muad:delivery:dedupe:{body['delivery_key']}") is False

@@ -25,8 +25,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
-from zoneinfo import ZoneInfo
+from typing import Any, cast
 
 from muad_agent_core.skill import SkillInvocationError, validate_skill_invocation
 from muad_api import AppError
@@ -36,7 +35,6 @@ from muad_contracts import (
     DeliveryIntent,
     DraftKind,
     DraftStatus,
-    RecurrenceKind,
     ReminderPayload,
     ScheduleAdmissionMaterials,
     ScheduleAdmissionRequest,
@@ -48,19 +46,22 @@ from muad_contracts import (
     SkillPlanPayload,
     ToolAllowlistEntry,
     canonical_json,
+    delivery_target_key,
     derive_schedule_mode,
     parse_schedule_payload,
     snapshot_hash,
 )
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_contracts.platform_settings import PlatformSettings
+from muad_contracts.scheduling import DeliveryPlan, ScheduleDestination
+from muad_contracts.tasks import DeliveryRouteInput
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..infrastructure.models.task import TaskSchedule, TaskScheduleDraft, TaskScheduleRevision
+from ..infrastructure.models.task import DeliveryRoute, TaskSchedule, TaskScheduleDraft, TaskScheduleRevision
 from ..metrics import SCHEDULE_PREFLIGHT_METRIC, record_outcome
 from ..scheduler.client import ScheduleMaterialsError, ScheduleMaterialsProtocol
 from ..scheduler.recurrence import RecurrenceRule, build_rule, initial_fire_at, next_slot
@@ -71,6 +72,7 @@ from ..scheduler.templates import (
     render_input_template,
     validate_input_template,
 )
+from .delivery_routes import compute_route_hash
 from .schedule_admission import (
     REPAIR_ACTIONS,
     AdmissionRequest,
@@ -78,10 +80,12 @@ from .schedule_admission import (
     build_snapshot,
     classify_failure,
 )
+from .schedule_destination import destination_for, is_bound
 from .schedule_quota import ScheduleQuota, ensure_min_interval, ensure_schedule_capacity
 
 DRAFT_HASH_PREFIX = "sha256:"
 DRAFT_STATUS_PENDING = str(DraftStatus.PENDING)
+DRAFT_STATUS_EXPIRED = str(DraftStatus.EXPIRED)
 logger = get_logger(__name__)
 
 #: 授权类失败（其余永久失败一律按「依赖缺失」上报，精确原因走 `data.admission_code`）。
@@ -126,11 +130,12 @@ class DraftIdentity:
 
 @dataclass(frozen=True, slots=True)
 class PreflightResult:
-    """一次静态 Preflight 的结论：首次触发 + 依赖摘要 + 预算 + 解析后的投递意图。"""
+    """一次静态 Preflight 的结论：首次触发 + 依赖摘要 + 业务名称 + 预算 + 投递意图。"""
 
     first_fire_at: datetime
     delivery: DeliveryIntent
     dependencies: tuple[str, ...] = ()
+    dependency_labels: tuple[str, ...] = ()
     budget: dict[str, Any] = field(default_factory=dict)
     budget_source: str = BUDGET_SOURCE_NONE
     dispatch_check: dict[str, Any] | None = None
@@ -189,7 +194,10 @@ def parse_draft_request(raw: Mapping[str, Any]) -> ScheduleDraftRequest:
             if missing
             else ErrorCode.SCHEDULE_DRAFT_INVALID
         )
-        raise AppError(code, data={"fields": fields}) from exc
+        data: dict[str, Any] = {"fields": fields}
+        if any(loc and loc[0] == "recurrence" for loc, _kind in locations):
+            data["reason"] = "RECURRENCE_INVALID"
+        raise AppError(code, data=data) from exc
 
 
 def _iter_text(value: Any) -> Iterator[str]:
@@ -363,6 +371,73 @@ def check_plan_materials(
         if follows_owner:
             return tuple(_material_key(tool) for tool in materials.tools)
         return tuple(allowlist_key(entry) for entry in entries)
+    return ()
+
+
+#: 预览依赖业务名称上限：展示文本另做整体截断，结构化字段也保持有界。
+DEPENDENCY_LABEL_MAX_CHARS = 120
+_UUID_TEXT = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_INTERNAL_TOOL_LABELS = frozenset({"execute_skill"})
+
+
+def _business_label(value: object, *, dependency_key: str | None = None) -> str | None:
+    """依赖业务名称：拒绝 UUID/内部 key/原始 allowlist/控制字符，无法取得返回 None。"""
+    if not isinstance(value, str):
+        return None
+    label = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+    if not label or label == dependency_key:
+        return None
+    if _UUID_TEXT.search(label):
+        return None
+    if label.startswith(("SKILL:", "MCP:")):
+        return None
+    if label in _INTERNAL_TOOL_LABELS:
+        return None
+    return label[:DEPENDENCY_LABEL_MAX_CHARS]
+
+
+def _skill_label(
+    skill_id: uuid.UUID | None, materials: ScheduleAdmissionMaterials
+) -> str | None:
+    if skill_id is None:
+        return None
+    skill = next((item for item in materials.skills if item.skill_id == skill_id), None)
+    return _business_label(skill.name if skill is not None else None)
+
+
+def _dependency_labels(
+    payload: SchedulePayload, materials: ScheduleAdmissionMaterials
+) -> tuple[str, ...]:
+    """与 `check_plan_materials` 同一依赖集的业务名称；任一名称缺失则整体回落数量。"""
+    if isinstance(payload, SkillPlanPayload):
+        label = _skill_label(payload.skill_id, materials)
+        return (label,) if label is not None else ()
+    if isinstance(payload, AgentTurnPayload):
+        follows_owner = not payload.tools_allow or payload.tools_allow == ["*"]
+        labels: list[str] = []
+        if follows_owner:
+            for tool in materials.tools:
+                key = _material_key(tool)
+                if tool.source == "SKILL":
+                    label = _skill_label(tool.skill_id, materials)
+                else:
+                    label = _business_label(tool.tool_name, dependency_key=key)
+                if label is None:
+                    return ()
+                labels.append(label)
+            return tuple(labels)
+        for entry in payload.allowlist_entries():
+            key = allowlist_key(entry)
+            if entry.source == "SKILL":
+                label = _skill_label(entry.skill_id, materials)
+            else:
+                label = _business_label(entry.tool_name, dependency_key=key)
+            if label is None:
+                return ()
+            labels.append(label)
+        return tuple(labels)
     return ()
 
 
@@ -577,6 +652,7 @@ class ScheduleDraftPreflight:
         ensure_delivery_target(body)
         materials = await self._materials(body, identity)
         dependencies = check_plan_materials(body.payload, materials)
+        labels = _dependency_labels(body.payload, materials)
         payload = body.payload
         rendered_input: dict[str, Any] = {}
         rendered_argv: list[str] = []
@@ -636,6 +712,7 @@ class ScheduleDraftPreflight:
             first_fire_at=first_fire_at,
             delivery=delivery,
             dependencies=dependencies,
+            dependency_labels=labels,
             budget=_budget(body),
             budget_source=budget_source(payload),
             dispatch_check=check,
@@ -682,15 +759,6 @@ def draft_what(body: ScheduleDraftRequest) -> str:
     if isinstance(payload, AgentTurnPayload):
         return payload.prompt
     return body.instruction
-
-
-def draft_when(body: ScheduleDraftRequest, first_fire_at: datetime) -> str:
-    """与语言无关的时间摘要；精确时刻另有结构化的 `first_fire_at`。"""
-    recurrence = body.recurrence
-    if recurrence.kind is RecurrenceKind.CRON:
-        return f"CRON {recurrence.cron} ({recurrence.timezone})"
-    local = first_fire_at.astimezone(ZoneInfo(recurrence.timezone))
-    return f"ONCE {local.isoformat()} ({recurrence.timezone})"
 
 
 def _as_utc_iso(value: Any) -> Any:
@@ -783,20 +851,17 @@ def update_diff(
     return entries
 
 
-def delivery_target_label(body: ScheduleDraftRequest) -> str | None:
-    """PUSH 的安全目标标签；不退化成内部 route id。"""
-    route = body.delivery.route
-    if route is None:
-        return None
-    if route.external_user_id:
-        return f"{route.channel}:{route.external_user_id}"
-    return route.channel
+def effective_name(body: ScheduleDraftRequest) -> str:
+    if body.name and body.name.strip():
+        return body.name
+    return (body.instruction.strip() or body.instruction)[:160]
 
 
 def build_preview(
     body: ScheduleDraftRequest,
     result: PreflightResult,
     *,
+    destination: ScheduleDestination,
     diff: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """确认卡片数据：payload/session/投递/工具/预算来源 + 何时、首次触发、依赖。"""
@@ -806,15 +871,17 @@ def build_preview(
         "payload": body.payload.model_dump(mode="json"),
         "session_target": str(body.session_target),
         "what": draft_what(body),
-        "when": draft_when(body, result.first_fire_at),
+        "effective_name": effective_name(body),
+        "recurrence": body.recurrence.model_dump(mode="json"),
         "first_fire_at": result.first_fire_at.isoformat(),
         "timezone": body.recurrence.timezone,
         "delivery": str(result.delivery),
-        "push_target_label": delivery_target_label(body),
+        "destination": destination.model_dump(mode="json"),
         "tools_allow": list(tools.tools_allow),
         "policy": body.policy.model_dump(mode="json"),
         "budget_source": result.budget_source,
         "dependencies": list(result.dependencies),
+        "dependency_labels": list(result.dependency_labels),
         "budget": dict(result.budget),
     }
     if result.dispatch_check is not None:
@@ -824,12 +891,18 @@ def build_preview(
     return preview
 
 
+def _effective_draft_status(draft: TaskScheduleDraft) -> str:
+    """读面单查询派生的有效状态；无派生列（新建/盘上读取）时退回列值。"""
+    derived = getattr(draft, "effective_status", None)
+    return str(derived) if derived is not None else draft.status
+
+
 def draft_response(draft: TaskScheduleDraft) -> dict[str, Any]:
-    """API-01 响应体（`ScheduleDraftResponse` 同形）。"""
+    """API-01 响应体（`ScheduleDraftResponse` 同形）；状态使用单查询派生结果。"""
     return {
         "draft_id": str(draft.id),
         "draft_hash": draft.draft_hash,
-        "status": draft.status,
+        "status": _effective_draft_status(draft),
         "preview": draft.preview_json,
         "expires_at": draft.expires_at.isoformat(),
     }
@@ -861,17 +934,29 @@ async def owned_draft(
     tenant_id: str,
     owner_user_id: uuid.UUID,
 ) -> TaskScheduleDraft:
-    """按 tenant + owner 读取未删除 Draft；不属于调用方一律 404（不暴露存在性）。"""
-    draft = await session.scalar(
-        select(TaskScheduleDraft).where(
-            TaskScheduleDraft.id == draft_id,
-            TaskScheduleDraft.tenant_id == tenant_id,
-            TaskScheduleDraft.owner_user_id == owner_user_id,
-            TaskScheduleDraft.is_deleted.is_(False),
+    """按 tenant + owner 单查询读取 Draft，并派生有效状态（不单独取 PG 时钟）。"""
+    effective_status = case(
+        (
+            (TaskScheduleDraft.status == DRAFT_STATUS_PENDING)
+            & (TaskScheduleDraft.expires_at <= func.now()),
+            DRAFT_STATUS_EXPIRED,
+        ),
+        else_=TaskScheduleDraft.status,
+    ).label("effective_status")
+    row = (
+        await session.execute(
+            select(TaskScheduleDraft, effective_status).where(
+                TaskScheduleDraft.id == draft_id,
+                TaskScheduleDraft.tenant_id == tenant_id,
+                TaskScheduleDraft.owner_user_id == owner_user_id,
+                TaskScheduleDraft.is_deleted.is_(False),
+            )
         )
-    )
-    if draft is None:
+    ).one_or_none()
+    if row is None:
         raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+    draft = cast(TaskScheduleDraft, row[0])
+    setattr(draft, "effective_status", str(row[1]))  # noqa: B010 - transient read-face status
     return draft
 
 
@@ -899,6 +984,11 @@ class ScheduleDraftService:
             if body.kind is DraftKind.UPDATE
             else (None, None)
         )
+        if target is not None and "delivery" not in body.model_fields_set:
+            if revision is None:
+                raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+            delivery = await self._base_delivery(revision, identity)
+            body = body.model_copy(update={"delivery": delivery})
         scan_draft_secrets(body)
         quota = ScheduleQuota.from_settings(self._settings)
         if body.kind is DraftKind.CREATE:
@@ -946,6 +1036,23 @@ class ScheduleDraftService:
             if target is not None
             else None
         )
+        if revision and diff is not None and revision.delivery_intent == "PUSH" and body.delivery.route:
+            old_hash = await self._session.scalar(select(DeliveryRoute.route_hash).where(
+                DeliveryRoute.id == revision.delivery_route_id,
+                DeliveryRoute.tenant_id == identity.tenant_id,
+                DeliveryRoute.platform_user_id == identity.owner_user_id,
+            ))
+            if old_hash != compute_route_hash(
+                identity.tenant_id, identity.owner_user_id, body.delivery.route
+            ):
+                diff.append({"field": "delivery_target", "before": None, "after": None})
+        route = body.delivery.route
+        current = bool(route and route.channel == identity.entry_channel
+                       and delivery_target_key(route) == body.source_target_key)
+        destination = await destination_for(
+            self._session, identity.tenant_id, identity.owner_user_id, identity.agent_id,
+            route, current=current,
+        )
         draft = TaskScheduleDraft(
             id=uuid.uuid4(),
             tenant_id=identity.tenant_id,
@@ -956,7 +1063,10 @@ class ScheduleDraftService:
             base_config_version=body.base_config_version,
             draft_hash=schedule_draft_hash(payload),
             payload_json=payload,
-            preview_json=build_preview(body, result, diff=diff),
+            preview_json=build_preview(
+                body.model_copy(update={"name": payload.get("name")}), result,
+                diff=diff, destination=destination,
+            ),
             status=DRAFT_STATUS_PENDING,
             expires_at=self._now
             + timedelta(seconds=self._settings.schedule.confirmation_ttl_sec),
@@ -965,6 +1075,32 @@ class ScheduleDraftService:
         self._session.add(draft)
         await self._session.flush()
         return draft
+
+    async def _base_delivery(
+        self, revision: TaskScheduleRevision, identity: DraftIdentity,
+    ) -> DeliveryPlan:
+        if revision.delivery_intent == "NONE":
+            return DeliveryPlan(intent=DeliveryIntent.NONE)
+        route = await self._session.scalar(select(DeliveryRoute).where(
+            DeliveryRoute.id == revision.delivery_route_id,
+            DeliveryRoute.tenant_id == identity.tenant_id,
+            DeliveryRoute.platform_user_id == identity.owner_user_id,
+            DeliveryRoute.status == "ACTIVE",
+            DeliveryRoute.is_deleted.is_(False),
+        ))
+        if route is None or revision.delivery_intent != "PUSH":
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+        try:
+            value = DeliveryRouteInput.model_validate(route.route_json)
+        except ValidationError as exc:
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE") from exc
+        if compute_route_hash(identity.tenant_id, identity.owner_user_id, value) != route.route_hash:
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+        if not await is_bound(
+            self._session, identity.tenant_id, identity.owner_user_id, identity.agent_id, value
+        ):
+            raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
+        return DeliveryPlan(intent=DeliveryIntent.PUSH, route=value)
 
     async def _update_target(
         self, body: ScheduleDraftRequest, identity: DraftIdentity
@@ -983,9 +1119,16 @@ class ScheduleDraftService:
             or schedule.agent_id != identity.agent_id
         ):
             raise AppError(ErrorCode.SCHEDULE_NOT_FOUND)
+        if schedule.config_version != body.base_config_version:
+            raise AppError(ErrorCode.SCHEDULE_VERSION_CONFLICT)
         revision = None
         if schedule.current_revision_id is not None:
-            revision = await self._session.get(TaskScheduleRevision, schedule.current_revision_id)
+            revision = await self._session.scalar(select(TaskScheduleRevision).where(
+                TaskScheduleRevision.id == schedule.current_revision_id,
+                TaskScheduleRevision.tenant_id == identity.tenant_id,
+                TaskScheduleRevision.schedule_id == schedule.id,
+                TaskScheduleRevision.is_deleted.is_(False),
+            ))
         return schedule, revision
 
 
@@ -1008,7 +1151,6 @@ __all__ = [
     "draft_payload",
     "draft_response",
     "draft_what",
-    "draft_when",
     "ensure_delivery_target",
     "load_draft",
     "materials_error",

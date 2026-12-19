@@ -310,3 +310,14 @@ def test_terminal_delivery_message_allows_empty_text_with_status() -> None:
 
     with pytest.raises(ValidationError):
         DeliveryMessage(type="terminal")
+
+
+def test_package_root_does_not_export_ambiguous_lease_key() -> None:
+    import muad_contracts
+    from muad_contracts.im import lease_key as im_lease_key
+    from muad_contracts.model_control import lease_key as control_lease_key
+
+    assert "lease_key" not in muad_contracts.__all__
+    assert not hasattr(muad_contracts, "lease_key")
+    assert im_lease_key("tenant", "bot") == "muad:connector:bot:{tenant:bot}:lease"
+    assert control_lease_key("tenant", uuid.uuid4()).startswith("muad:modelctl:{tenant}:lease:")

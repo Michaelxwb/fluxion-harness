@@ -201,7 +201,7 @@ async def test_b212_misfire_and_admission_failures_are_labelled_by_closed_reason
     tenant: TenantContext,
 ) -> None:
     """B-212：MISFIRE 与准入失败分别计数；label 只取 `SkipReason` / 目录错误码。"""
-    await seed(tenant, next_fire_at=SLOT - timedelta(hours=2))
+    await seed(tenant, next_fire_at=SLOT - timedelta(hours=2), cron="0 7 * * *")
     failure = ScheduleMaterialsError(
         "denied", code="SCHEDULE_DEPENDENCY_MISSING", data={"admission_code": "SKILL_DISABLED"}
     )

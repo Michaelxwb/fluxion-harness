@@ -78,6 +78,7 @@ class TaskOutcome:
     retryable: bool | None = None
     evidence_preview: str = ""
     output_truncated: bool | None = None
+    diagnostic: dict[str, Any] | None = None
 
 
 class FailureDisposition(StrEnum):
@@ -185,6 +186,7 @@ def interpret_execution(execution: Mapping[str, Any], *, now: datetime) -> TaskO
             retryable=fields.get("retryable"),
             evidence_preview=fields.get("evidence_preview", ""),
             output_truncated=fields.get("output_truncated"),
+            diagnostic=fields.get("diagnostic"),
         )
     payload = _result_payload(execution)
     if execution.get("execution_status") == "COMPLETED":
@@ -241,6 +243,11 @@ def _outcome_fields(execution: Mapping[str, Any]) -> dict[str, Any]:
         "retryable": outcome.retryable,
         "evidence_preview": outcome.evidence.preview,
         "output_truncated": outcome.evidence.output_truncated,
+        "diagnostic": (
+            dict(outcome.evidence.diagnostic)
+            if outcome.evidence.diagnostic is not None
+            else None
+        ),
     }
 
 

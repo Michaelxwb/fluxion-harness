@@ -14,27 +14,28 @@
 
 from __future__ import annotations
 
-import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput, delivery_target_key
-from muad_contracts.scheduling import SchedulePreview
+from muad_api.activity_messages import ActivityMessages, activity_messages
+from muad_contracts import CHANNEL_DISPLAY_KEYS, OUTBOUND_CHANNELS, DeliveryRouteInput
+from muad_contracts.scheduling import ScheduleDestination, SchedulePreview
 from muad_logging import get_logger
+from muad_message_delivery import run_message_key
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactoryProvider
 from ..metrics import CHANNEL_DELIVERY_FAILURE_METRIC, record_reason
-from .activity_messages import activity_messages
 from .event_tail_hub import get_event_tail_hub
 from .message_delivery import (
     MAX_DELIVERY_TEXT_CHARS,
     MESSAGE_KIND_ASSISTANT,
     MessageDeliveryPayload,
     enqueue_message_delivery,
-    run_message_key,
 )
 from .run_events import EventWriter
 
@@ -47,6 +48,14 @@ SCHEDULE_DRAFT_PREVIEW_STREAM_TYPE = "message.completed"
 #: `source_event_id` 的命名空间（固定值：换命名空间等于换一套幂等身份）。
 DRAFT_PREVIEW_NAMESPACE = uuid.UUID("0c8f5d2e-76b4-4a19-9e63-1f9a7c2d5b08")
 
+@dataclass(slots=True)
+class DraftReply:
+    """仅本执行段的独立草稿回合可以用预览结束原回复流。"""
+
+    standalone: bool = False
+    published: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class ScheduleDraftPreview:
     """预览渲染所需的 Draft 事实（不是公开卡片 DTO）。"""
@@ -58,17 +67,26 @@ class ScheduleDraftPreview:
     preview: SchedulePreview
 
 
-#: UPDATE 差异的字段 → 文案 key；未知字段回落原键名（不隐藏差异）。
-DIFF_LABEL_KEYS: dict[str, str] = {
+DIFF_LABEL_KEYS = {
     "name": "schedule_draft_diff_name",
-    "payload": "schedule_draft_diff_payload",
     "recurrence": "schedule_draft_diff_recurrence",
     "delivery_intent": "schedule_draft_diff_delivery",
-    "tools": "schedule_draft_diff_tools",
-    "session_target": "schedule_draft_diff_session_target",
-    "context": "schedule_draft_diff_context",
     "policy.workday_only": "schedule_draft_diff_policy_workday_only",
 }
+
+#: 预览文本的固定上限：超长指令/依赖名称截断后仍保留确认所需信息。
+PREVIEW_WHAT_MAX_CHARS = 240
+PREVIEW_DEPENDENCY_LABEL_MAX_CHARS = 120
+PREVIEW_DEPENDENCIES_MAX_CHARS = 240
+MODE_LABEL_KEYS = {
+    "REMINDER": "schedule_draft_mode_reminder",
+    "SKILL": "schedule_draft_mode_skill",
+    "AGENTIC": "schedule_draft_mode_agentic",
+}
+_UUID_TEXT = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_INTERNAL_TOOL_LABELS = frozenset({"execute_skill"})
 
 
 def draft_preview_source_event_id(
@@ -80,18 +98,22 @@ def draft_preview_source_event_id(
     )
 
 
-def _short(value: Any, *, limit: int = 120) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
 def _display_diff_value(value: Any, field: str, locale: str) -> str:
+    activity = activity_messages(locale)
     if field == "policy.workday_only" and isinstance(value, bool):
-        activity = activity_messages(locale)
-        return activity.fixed(
-            "schedule_draft_diff_yes" if value else "schedule_draft_diff_no"
-        )
-    return _short(value)
+        return activity.fixed("schedule_draft_diff_yes" if value else "schedule_draft_diff_no")
+    if field == "name" and isinstance(value, str):
+        return _escape_markdown(value)
+    if field == "delivery_intent":
+        return activity.fixed("schedule_draft_delivery_none" if value == "NONE" else "schedule_target_other")
+    if field == "recurrence" and isinstance(value, dict):
+        cron = value.get("cron")
+        zone = value.get("timezone")
+        if isinstance(cron, str):
+            return f"{cron} ({zone})" if zone else cron
+        if isinstance(value.get("run_at"), str) and isinstance(zone, str):
+            return _format_moment(datetime.fromisoformat(value["run_at"]), zone)
+    return "—"
 
 
 def _format_moment(value: datetime, timezone_name: str) -> str:
@@ -100,71 +122,163 @@ def _format_moment(value: datetime, timezone_name: str) -> str:
     return f"{local.strftime('%Y-%m-%d %H:%M')} ({timezone_name})"
 
 
-def _delivery_text(card: ScheduleDraftPreview, locale: str) -> str:
+_MARKDOWN_DYNAMIC = re.compile(r"([\\*_~`\[\]|])")
+_MARKDOWN_BLOCK = re.compile(r"^([ \t]*)(?:([#>+-])|(\d+)([.)]))", re.MULTILINE)
+
+
+def _escape_markdown(value: str) -> str:
+    """任务名与差异值按字面展示，包括行首标题、列表和引用。"""
+    inline = _MARKDOWN_DYNAMIC.sub(r"\\\1", value)
+    return _MARKDOWN_BLOCK.sub(r"\1\3\\\2\4", inline)
+
+
+def _one_line(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _bounded(value: str, limit: int) -> str:
+    text = _one_line(value)
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)] + "…"
+
+
+def _escaped_bounded(value: str, limit: int) -> str:
+    """先按字面转义再限制最终展示长度；截断不留下半个反斜杠转义。"""
+    escaped = _escape_markdown(_one_line(value))
+    if len(escaped) <= limit:
+        return escaped
+    cut = escaped[: max(1, limit - 1)]
+    trailing = len(cut) - len(cut.rstrip("\\"))
+    if trailing % 2 == 1:
+        cut = cut[:-1]
+    return cut + "…"
+
+
+def _mode_text(mode: object, activity: ActivityMessages) -> str:
+    key = MODE_LABEL_KEYS.get(str(mode))
+    if key is not None:
+        return activity.fixed(key)
+    return activity.fixed("schedule_label_unknown")
+
+
+def _safe_dependency_labels(preview: SchedulePreview) -> tuple[list[str], int]:
+    """返回可安全展示的业务名称与依赖总数；内部 key/UUID 绝不进入正文。"""
+    dependencies = [str(item) for item in preview.dependencies]
+    dependency_keys = set(dependencies)
+    labels: list[str] = []
+    for raw in preview.dependency_labels:
+        if not isinstance(raw, str):
+            continue
+        label = _one_line(raw)
+        if (
+            not label
+            or label in dependency_keys
+            or label in _INTERNAL_TOOL_LABELS
+            or label.startswith(("SKILL:", "MCP:"))
+            or _UUID_TEXT.search(label)
+        ):
+            continue
+        labels.append(_bounded(label, PREVIEW_DEPENDENCY_LABEL_MAX_CHARS))
+    if dependencies and len(labels) != len(dependencies):
+        return [], len(dependencies)
+    return labels, len(dependencies)
+
+
+def destination_text(destination: ScheduleDestination, locale: str) -> str:
     activity = activity_messages(locale)
-    preview = card.preview
-    if str(preview.delivery) != "PUSH":
+    if destination.kind == "NONE":
         return activity.fixed("schedule_draft_delivery_none")
-    if preview.push_target_label:
-        return activity.fixed("schedule_draft_delivery_push", target=preview.push_target_label)
-    return activity.fixed("schedule_draft_delivery_push_current")
+    if destination.kind == "CURRENT_IM":
+        return activity.fixed("schedule_draft_delivery_push_current")
+    if destination.kind == "BOUND_IM":
+        display_key = CHANNEL_DISPLAY_KEYS.get(
+            destination.channel or "", "schedule_target_display_other"
+        )
+        return activity.fixed(
+            "schedule_draft_delivery_push",
+            target=activity.fixed(display_key),
+        )
+    return activity.fixed("schedule_target_other")
 
 
-def _budget_text(card: ScheduleDraftPreview, locale: str) -> str:
+def _changes(preview: SchedulePreview, locale: str) -> list[str]:
     activity = activity_messages(locale)
-    if card.preview.budget_source == "PLATFORM":
-        return activity.fixed("schedule_draft_budget_platform")
-    return activity.fixed("schedule_draft_budget_none")
+    lines: list[str] = []
+    for entry in preview.diff or []:
+        label = DIFF_LABEL_KEYS.get(entry.field)
+        if label:
+            lines.append(activity.fixed(
+                "schedule_draft_diff_line", field=activity.fixed(label),
+                before=_display_diff_value(entry.before, entry.field, locale),
+                after=_display_diff_value(entry.after, entry.field, locale),
+            ))
+        elif entry.field == "delivery_target":
+            lines.append(activity.fixed("schedule_target_changed"))
+        elif entry.field in ("payload", "context"):
+            lines.append(activity.fixed("schedule_content_changed"))
+        else:
+            lines.append(activity.fixed("schedule_settings_changed"))
+    return list(dict.fromkeys(lines))
 
 
-def render_schedule_draft_preview(
-    card: ScheduleDraftPreview, *, locale: str
-) -> str:
-    """Draft DTO → 普通消息正文：做什么/何时/首次触发/结果去哪看/依赖/预算/UPDATE 差异。"""
+def render_schedule_draft_preview(card: ScheduleDraftPreview, *, locale: str) -> str:
     activity = activity_messages(locale)
     preview = card.preview
-    title_key = (
+    title = (
         "schedule_draft_preview_title_update"
         if str(card.kind) == "UPDATE"
         else "schedule_draft_preview_title"
     )
     lines = [
-        activity.fixed(title_key),
-        "",
-        activity.fixed("schedule_draft_what", value=preview.what),
-        activity.fixed("schedule_draft_when", value=preview.when),
+        activity.fixed(title),
+        _escape_markdown(preview.effective_name),
+        activity.fixed("schedule_draft_mode", value=_mode_text(preview.mode, activity)),
         activity.fixed(
-            "schedule_draft_first_fire",
-            value=_format_moment(preview.first_fire_at, preview.timezone),
+            "schedule_draft_what",
+            value=_escaped_bounded(preview.what, PREVIEW_WHAT_MAX_CHARS),
         ),
-        activity.fixed("schedule_draft_delivery", value=_delivery_text(card, locale)),
     ]
-    if preview.dependencies:
+    rule = preview.recurrence
+    first = _format_moment(preview.first_fire_at, rule.timezone)
+    if rule.cron:
+        lines.append(activity.fixed("schedule_draft_when", value=f"CRON {rule.cron} ({rule.timezone})"))
+        lines.append(activity.fixed("schedule_draft_first_fire", value=first))
+        workdays = _display_diff_value(preview.policy.workday_only, "policy.workday_only", locale)
+        lines.append(activity.fixed("schedule_workdays", value=workdays))
+    else:
+        lines.append(activity.fixed("schedule_once", value=first))
+    labels, dependency_count = _safe_dependency_labels(preview)
+    if labels:
+        separator = "、" if locale.startswith("zh") else ", "
         lines.append(
             activity.fixed(
-                "schedule_draft_dependencies", value="、".join(preview.dependencies)
+                "schedule_draft_dependencies",
+                value=_escaped_bounded(
+                    separator.join(labels), PREVIEW_DEPENDENCIES_MAX_CHARS
+                ),
             )
         )
-    lines.append(activity.fixed("schedule_draft_budget", value=_budget_text(card, locale)))
-    if preview.diff:
-        lines.append("")
-        lines.append(activity.fixed("schedule_draft_diff_header"))
-        for entry in preview.diff:
-            label_key = DIFF_LABEL_KEYS.get(entry.field)
-            label = (
-                activity.fixed(label_key, field=entry.field)
-                if label_key is not None
-                else entry.field
-            )
-            lines.append(
-                activity.fixed(
-                    "schedule_draft_diff_line",
-                    field=label,
-                    before=_display_diff_value(entry.before, entry.field, locale),
-                    after=_display_diff_value(entry.after, entry.field, locale),
-                )
-            )
-    lines.extend(["", activity.fixed("schedule_draft_preview_footer")])
+    elif dependency_count:
+        lines.append(
+            activity.fixed("schedule_draft_dependencies_count", count=dependency_count)
+        )
+    budget_key = (
+        "schedule_draft_budget_platform"
+        if preview.budget_source == "PLATFORM"
+        else "schedule_draft_budget_none"
+    )
+    lines.append(
+        activity.fixed("schedule_draft_budget", value=activity.fixed(budget_key))
+    )
+    lines.append(
+        activity.fixed(
+            "schedule_draft_delivery",
+            value=destination_text(preview.destination, locale),
+        )
+    )
+    lines.extend(_changes(preview, locale))
+    lines.append(activity.fixed("schedule_draft_preview_footer"))
     return "\n".join(lines)
 
 
@@ -177,6 +291,7 @@ async def publish_schedule_draft_preview(
     card: ScheduleDraftPreview,
     locale: str,
     route: DeliveryRouteInput | None = None,
+    message_id: str | None = None,
     agent_id: uuid.UUID | None = None,
     platform_user_id: uuid.UUID | None = None,
 ) -> int:
@@ -196,6 +311,7 @@ async def publish_schedule_draft_preview(
     source_event_id = draft_preview_source_event_id(
         run_id=run_id, draft_id=card.draft_id, draft_hash=card.draft_hash
     )
+    published = True
     async with session_factory()() as session, session.begin():
         seq = await EventWriter(session).append(
             tenant_id=tenant_id,
@@ -207,36 +323,52 @@ async def publish_schedule_draft_preview(
             source_event_id=source_event_id,
         )
         if route is not None and route.channel in OUTBOUND_CHANNELS:
-            delivery_text = text
-            if len(delivery_text) > MAX_DELIVERY_TEXT_CHARS:
-                logger.warning(
-                    "schedule_draft_preview_delivery_truncated draft_id=%s", card.draft_id
-                )
-                delivery_text = delivery_text[:MAX_DELIVERY_TEXT_CHARS]
-            try:
-                async with session.begin_nested():
-                    await enqueue_message_delivery(
-                        session,
-                        tenant_id=tenant_id,
-                        owner_type="RUN",
-                        owner_id=run_id,
-                        message_key=run_message_key(run_id, source_event_id),
-                        kind=MESSAGE_KIND_ASSISTANT,
-                        target_key=delivery_target_key(route),
-                        route=route,
-                        payload=MessageDeliveryPayload(text=delivery_text),
-                        agent_id=agent_id,
-                        platform_user_id=platform_user_id,
-                    )
-            except Exception as exc:  # noqa: BLE001 - 入队失败不能丢已写好的预览
-                record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "draft_preview_enqueue_failed")
-                logger.warning(
-                    "schedule_draft_preview_delivery_failed draft_id=%s error=%s",
-                    card.draft_id,
-                    type(exc).__name__,
-                )
+            published = await _enqueue_preview(
+                session, tenant_id=tenant_id, run_id=run_id, source_event_id=source_event_id,
+                draft_id=card.draft_id, text=text, route=route, message_id=message_id,
+                agent_id=agent_id, platform_user_id=platform_user_id,
+            )
     await _wake(tenant_id=tenant_id, conversation_id=conversation_id)
+    if not published:
+        raise RuntimeError("Draft delivery enqueue failed")
     return seq
+
+
+async def _enqueue_preview(
+    session: AsyncSession, *, tenant_id: str, run_id: uuid.UUID, source_event_id: uuid.UUID,
+    draft_id: uuid.UUID, text: str, route: DeliveryRouteInput, message_id: str | None,
+    agent_id: uuid.UUID | None, platform_user_id: uuid.UUID | None,
+) -> bool:
+    delivery_text = text
+    if len(delivery_text) > MAX_DELIVERY_TEXT_CHARS:
+        logger.warning(
+            "schedule_draft_preview_delivery_truncated draft_id=%s", draft_id
+        )
+        delivery_text = delivery_text[:MAX_DELIVERY_TEXT_CHARS]
+    try:
+        async with session.begin_nested():
+            await enqueue_message_delivery(
+                session,
+                tenant_id=tenant_id,
+                owner_type="RUN",
+                owner_id=run_id,
+                message_key=run_message_key(run_id, source_event_id),
+                kind=MESSAGE_KIND_ASSISTANT,
+                route=route,
+                message_id=message_id,
+                payload=MessageDeliveryPayload(text=delivery_text),
+                agent_id=agent_id,
+                platform_user_id=platform_user_id,
+            )
+    except Exception as exc:  # noqa: BLE001 - 入队失败不能丢已写好的预览
+        record_reason(CHANNEL_DELIVERY_FAILURE_METRIC, "draft_preview_enqueue_failed")
+        logger.warning(
+            "schedule_draft_preview_delivery_failed draft_id=%s error=%s",
+            draft_id,
+            type(exc).__name__,
+        )
+        return False
+    return True
 
 
 async def _wake(*, tenant_id: str, conversation_id: uuid.UUID) -> None:

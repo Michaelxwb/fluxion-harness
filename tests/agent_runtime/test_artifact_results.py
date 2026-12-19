@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
@@ -100,7 +101,7 @@ async def test_b111_db_failure_cleans_file(writer, tmp_path, _conversation) -> N
             raise sqlalchemy.exc.OperationalError("stmt", {}, Exception("db down"))
 
         def add(self, *a, **k):
-            pass
+            raise sqlalchemy.exc.OperationalError("stmt", {}, Exception("db down"))
 
         async def flush(self):
             raise sqlalchemy.exc.OperationalError("stmt", {}, Exception("db down"))
@@ -111,7 +112,7 @@ async def test_b111_db_failure_cleans_file(writer, tmp_path, _conversation) -> N
         async def commit(self):
             raise sqlalchemy.exc.OperationalError("stmt", {}, Exception("db down"))
 
-    broken_writer = ArtifactResultWriter(artifact_root=tmp_path, session_factory=lambda: None)
+    broken_writer = ArtifactResultWriter(artifact_root=tmp_path)
     with pytest.raises(sqlalchemy.exc.OperationalError):
         await broken_writer.persist_tool_result_with_session(
             BrokenSession(),
@@ -129,3 +130,152 @@ async def test_b111_db_failure_cleans_file(writer, tmp_path, _conversation) -> N
 
     files = list(tmp_path.rglob("*"))
     assert not [f for f in files if f.is_file() and f.suffix == ".bin"]
+
+
+class _AckLostCommitSession:
+    def __init__(self, inner: object, *, commit_then_raise: bool) -> None:
+        self._inner = inner
+        self._commit_then_raise = commit_then_raise
+
+    async def commit(self) -> None:
+        if self._commit_then_raise:
+            await self._inner.commit()  # type: ignore[attr-defined]
+            raise RuntimeError("commit acknowledgement lost")
+        raise __import__("sqlalchemy.exc", fromlist=["OperationalError"]).OperationalError(
+            "COMMIT", {}, Exception("db down")
+        )
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._inner, name)
+
+
+async def test_round_commit_ack_lost_after_commit_keeps_files_and_rows(
+    writer, tmp_path, _conversation
+) -> None:
+    async with get_session_factory()() as raw:
+        session = _AckLostCommitSession(raw, commit_then_raise=True)
+        references = await writer.persist_round_results_with_session(
+            session,
+            tenant_id=TENANT,
+            conversation_id=CONV_ID,
+            run_id=RUN_ID,
+            task_id=None,
+            results=[("ack-1", "t1", "a" * 100), ("ack-2", "t2", "b" * 100)],
+            preview_head_bytes=_PREVIEW.preview_head_bytes,
+            preview_tail_bytes=_PREVIEW.preview_tail_bytes,
+        )
+    assert set(references) == {"ack-1", "ack-2"}
+    ids = [uuid.UUID(str(ref["artifact_id"])) for ref in references.values()]
+    async with get_session_factory()() as session:
+        rows = list(await session.scalars(Artifact.__table__.select().where(Artifact.id.in_(ids))))
+    assert len(rows) == 2
+    assert len(list(tmp_path.rglob("*.bin"))) == 2, "committed batch files must be kept"
+
+
+async def test_round_commit_absent_preserves_files(
+    writer, tmp_path, _conversation
+) -> None:
+    async with get_session_factory()() as raw:
+        session = _AckLostCommitSession(raw, commit_then_raise=False)
+        with pytest.raises(Exception, match="db down"):
+            await writer.persist_round_results_with_session(
+                session,
+                tenant_id=TENANT,
+                conversation_id=CONV_ID,
+                run_id=RUN_ID,
+                task_id=None,
+                results=[("absent-1", "t1", "a" * 100)],
+                preview_head_bytes=_PREVIEW.preview_head_bytes,
+                preview_tail_bytes=_PREVIEW.preview_tail_bytes,
+            )
+    assert len(list(tmp_path.rglob("*.bin"))) == 1, "unconfirmed commit must preserve files"
+    async with get_session_factory()() as session:
+        rows = list(
+            await session.scalars(
+                Artifact.__table__.select().where(
+                    Artifact.metadata_json["tool_call_id"].astext == "absent-1"
+                )
+            )
+        )
+    assert rows == []
+
+
+async def test_round_commit_unverifiable_keeps_file_and_raises(tmp_path, _conversation) -> None:
+    writer = ArtifactResultWriter(artifact_root=tmp_path, session_factory=lambda: None)
+    async with get_session_factory()() as raw:
+        session = _AckLostCommitSession(raw, commit_then_raise=False)
+        with pytest.raises(Exception, match="db down"):
+            await writer.persist_tool_result_with_session(
+                session,
+                tenant_id=TENANT,
+                conversation_id=CONV_ID,
+                run_id=RUN_ID,
+                task_id=None,
+                tool_call_id="unverified-1",
+                tool_name="t",
+                result_text="x" * 100,
+                user_id=USER_ID,
+                preview_head_bytes=_PREVIEW.preview_head_bytes,
+                preview_tail_bytes=_PREVIEW.preview_tail_bytes,
+            )
+    assert len(list(tmp_path.rglob("*.bin"))) == 1, "unverifiable commit must keep the file"
+
+
+class _CancelCommitSession:
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    async def commit(self) -> None:
+        await self._inner.commit()  # type: ignore[attr-defined]
+        raise asyncio.CancelledError()
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._inner, name)
+
+
+async def test_round_commit_cancelled_after_commit_preserves_files_and_propagates(
+    writer, tmp_path, _conversation
+) -> None:
+    async with get_session_factory()() as raw:
+        session = _CancelCommitSession(raw)
+        with pytest.raises(asyncio.CancelledError):
+            await writer.persist_round_results_with_session(
+                session,
+                tenant_id=TENANT,
+                conversation_id=CONV_ID,
+                run_id=RUN_ID,
+                task_id=None,
+                results=[("cancel-1", "t1", "a" * 100)],
+                preview_head_bytes=_PREVIEW.preview_head_bytes,
+                preview_tail_bytes=_PREVIEW.preview_tail_bytes,
+            )
+    assert len(list(tmp_path.rglob("*.bin"))) == 1
+    async with get_session_factory()() as session:
+        row = await session.scalar(
+            Artifact.__table__.select().where(
+                Artifact.metadata_json["tool_call_id"].astext == "cancel-1"
+            )
+        )
+    assert row is not None
+
+
+async def test_tool_result_commit_cancelled_after_commit_preserves_file_and_propagates(
+    writer, tmp_path, _conversation
+) -> None:
+    async with get_session_factory()() as raw:
+        session = _CancelCommitSession(raw)
+        with pytest.raises(asyncio.CancelledError):
+            await writer.persist_tool_result_with_session(
+                session,
+                tenant_id=TENANT,
+                conversation_id=CONV_ID,
+                run_id=RUN_ID,
+                task_id=None,
+                tool_call_id="cancel-single-1",
+                tool_name="t",
+                result_text="a" * 100,
+                user_id=USER_ID,
+                preview_head_bytes=_PREVIEW.preview_head_bytes,
+                preview_tail_bytes=_PREVIEW.preview_tail_bytes,
+            )
+    assert len(list(tmp_path.rglob("*.bin"))) == 1

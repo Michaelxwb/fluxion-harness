@@ -37,7 +37,7 @@
 
 - [RULE-014] 外部 JWT 平台的通道名必须匹配 ^[A-Za-z0-9]+web$（不区分大小写地以 web 结尾、其余为字母数字），该约束在平台配置解析期显式校验：Console 抛 PlatformConfigError 硬失败，Gateway 跳过该平台并记 ERROR，判定口径唯一来自 muad_contracts.is_valid_external_channel_name。通道名决定路由前缀 /api/v1/<channel 小写>，反代用一条正则覆盖所有外部平台前缀且不误吞 Console 的 /api/v1/* 业务前缀与 webchat；契约层 ChannelName 不约束字符集，故须在解析期校验，不合规名会导致运行期静默 404。环境/部署标识（如 UAT/PRD）放 display_name，不得进入 channel。✅ MSSWWEB、MSSPWEB；❌ MSSPWEBUAT、mssp-web、custom-channel。
 
-- [RULE-015] 业务执行、产物生成和渠道交付必须是可独立对账的事实。交付可重试时沿用稳定交付身份，不得重跑业务；发送结果未知时不得自动重发。DEGRADED 只有在实际交付替代形式时成立，未交付不得渲染为已送达。
+- [RULE-015] 业务执行、产物生成和渠道交付必须是可独立对账的事实。交付可重试时沿用稳定交付身份，不得重跑业务；发送结果未知时不得自动重发。DEGRADED 只有在实际交付替代形式时成立，未交付不得渲染为已送达。持久外发须在发送前按逻辑身份原子占位。去重证据丢失、命令重放或租约过期均不得单独作为未发证明。过期尝试须有界结算，迟到确认仅能核实同一目标同一尝试且无更新事实的未知结果。部分成功保留分项证据，禁止整条重发。
 
 - [RULE-016] 有持久出站能力的入口，待确认正文只由 Runtime 投递泵按稳定交付键发送并负责最终收尾；SSE/StreamRenderer 只停段、flush 已输出正文并 abort，不得写、补发问题正文或抢先 finish。普通文本只进入聊天 Run，不恢复隐式后台回答分流。固定提示仍按 RULE-012 本地化。
 
@@ -68,7 +68,7 @@
 
 - **入站按 `message_id` 去重，且只有「已受理」才落终值**：键由去重实现定义、TTL 按实现配置。入口先 `reserve` 占位（值带所有者 token），**受理之后**才升级终值；受理前的依赖故障（设置拉取/授权解析/附件落盘/Runtime 提交被拒）一律**释放占位**让平台重投。受理后的重复由下游幂等键兜底（`message_id` 作 `Idempotency-Key` 透传）。去重存储不可用时降级 at-least-once（`NullDedupeStore` 放行 + 告警），不阻断投递（`application/inbound.py`、`infrastructure/dedupe.py`）。
 - **Bot 快照按固定节拍轮询并整批发布**：固定节拍与分页上限由快照实现定义；跨页 `revision`/`total` 不一致、页数超上限、实收条目数 ≠ `total` 三种不完整读取都整批丢弃、保留旧快照；拉取失败保留最近一次完整快照。**适配器应用成功后才认定 revision 生效**（回调抛错保留待应用状态、下一轮重试）。共享实现在 `packages/im-core/src/muad_im_core/snapshot.py` 的 `BotSnapshotCache`。
-- **投递确认语义 `reserve` → 发送 → `mark`，且占位「有主」**：`reserve` 是带 TTL 的 in-flight 占位，只有 `mark` 的送达标记代表成功；占位冲突有界等待，超时回可重试 500；发送失败释放占位。占位值带 owner token，释放/升级/续租都是「比较值再动作」（Lua 脚本）；长发送按 `DELIVERY_IN_FLIGHT_RENEW_SEC` 续租。✅ 成功键存首次交付结果（`outcome`/`fallback_url`）供重放；❌ 把「占位存在」当「已送达」，或无条件 `DEL` 误删新主人的标记。
+- **持久出站确认**（RULE-015）：占位、续租、释放与确认均校验所有者。成功键重放首次真实结论，进行中只等待。✅ 只有证实整条未派发且可恢复时释放并按原身份重试。❌ 把占位当成功、读超时后释放、去重证据丢失后直接放行或升代重发已交付分项。
 - **幂等指纹含 `endpoint` 与 `tenant_id`，但不含正文文案**：Worker 每次尝试按当前 locale 重渲染正文，把文案算进指纹会让无害重试变成不可重试的 409（`RULE-api-002`）。
 - **`/internal/deliveries` 是受信内部端点，产物归属由网关自己核**：要求 `X-Internal-Service`；投递 `tenant_id` 必须等于本网关部署租户；产物形态必须按 `artifact_id` 经 Runtime `/internal/artifacts/{id}` 在本租户内解析出权威引用，调用方 `storage_key` 只用于比对。❌ 相信调用方 `storage_key` 直接读共享存储。
 - **通道注册由 contracts/registry 驱动**：`ChannelName` 是开放 string，内建名只在 `packages/contracts/src/muad_contracts/enums.py` 声明一次（当前 `("WECOM","WEBCHAT")`），路由由 `ChannelRegistry` 的适配器名决定；新增通道必须同步内建名/适配器/DB 列/能力清单，不能只加 adapter。重名直接抛 `DuplicateChannelAdapterError`（`channels/base.py`；Gateway 装配根 `channels/registry.py`，Connector 适配器在 `apps/im-connector/.../channels/`）。
@@ -174,3 +174,5 @@
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-005","op":"remove","rule":"RULE-013","payload_sha256":"43a2eef0881c92eacaa8cff84ee83048e15da98ed6acf2648c9a9437a395f174","at":"2026-12-09T16:00:36.492Z"}
 
 - {"source":"2026-12-06/wecom-processing-indicator/wecom-processing-indicator.md#TASK-003#DELTA-001","op":"add","rule":"RULE-023","payload_sha256":"3e34505e5f5f8c35d0fea0dd1b8f2fa6f32cc301988e0ed4fb0b125e2d87766a","at":"2026-12-10T02:25:24.856Z"}
+
+- {"source":"2026-12-13/unified-message-delivery-completion/unified-message-delivery-completion.md#TASK-005#DELTA-001","op":"update","rule":"RULE-015","payload_sha256":"5b1ef986f1df97bb3287c342cca8415c75f462e6b0e2755977477d33ec92cc16","at":"2026-12-16T03:43:09.524Z"}

@@ -211,6 +211,19 @@ async def _server_key(tenant: TenantContext, materials: Materials) -> str:
     return str(key)
 
 
+async def _set_agent_model(
+    tenant: TenantContext, model_id: uuid.UUID, runtime_config: dict[str, object]
+) -> None:
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        await session.execute(
+            sa.update(AgentDefinition)
+            .where(AgentDefinition.id == tenant.agent_id)
+            .values(model_id=model_id, runtime_config=runtime_config)
+        )
+        await session.commit()
+
+
 async def test_agentic_materials_are_complete_and_secret_free(
     client: AsyncClient, tenant: TenantContext, materials: Materials
 ) -> None:
@@ -329,6 +342,94 @@ async def test_reminder_materials_need_no_skill_model_or_credential(
     assert data["memory"] is None
     assert data["model"]["base_url"] is None
     assert data["model"]["revision"] == 7
+
+
+async def test_skill_and_reminder_need_only_model_identity(
+    client: AsyncClient, tenant: TenantContext, materials: Materials
+) -> None:
+    """模型禁用/软删/无凭据/坏摘要引用都不阻断 SKILL/REMINDER，快照只留身份。"""
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        credentialless = ModelDefinition(
+            tenant_id=tenant.tenant_id,
+            key=f"bare-{uuid.uuid4()}",
+            name="Credentialless Model",
+            protocol="OPENAI",
+            model_id="gpt-bare",
+            provider_key="openai",
+            revision=6,
+            enabled=True,
+        )
+        session.add(credentialless)
+        await session.commit()
+        credentialless_id = credentialless.id
+
+    invalid_summary = {
+        "compaction": {"summary": {"enabled": True, "model_ref": "not-a-uuid"}}
+    }
+    for model_id in (
+        tenant.disabled_model_id,
+        tenant.deleted_model_id,
+        credentialless_id,
+    ):
+        await _set_agent_model(tenant, model_id, invalid_summary)
+        for mode, payload in (
+            (
+                "SKILL",
+                _payload(tenant, mode="SKILL", skill_id=materials.skill_id),
+            ),
+            ("REMINDER", _payload(tenant, mode="REMINDER")),
+        ):
+            response = await client.post(
+                URL, json=payload, headers=service_headers(tenant.tenant_id)
+            )
+            assert response.status_code == 200, (model_id, mode, response.text)
+            data = response.json()["data"]
+            model = data["model"]
+            assert model["id"] == str(model_id)
+            assert model["revision"] >= 1
+            assert model["base_url"] is None
+            assert model["deployment_id"] is None
+            assert model["pool_members"] == []
+            assert model["summary_model"] is None
+            assert tenant.model_api_key not in response.text
+
+
+async def test_agentic_still_rejects_unavailable_model_dependencies(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        credentialless = ModelDefinition(
+            tenant_id=tenant.tenant_id,
+            key=f"bare-{uuid.uuid4()}",
+            name="Credentialless Model",
+            protocol="OPENAI",
+            model_id="gpt-bare",
+            provider_key="openai",
+            revision=6,
+            enabled=True,
+        )
+        session.add(credentialless)
+        await session.commit()
+        credentialless_id = credentialless.id
+
+    cases = [
+        (tenant.disabled_model_id, "MODEL_DISABLED", "CONFIGURE_AGENT_MODEL"),
+        (tenant.deleted_model_id, "MODEL_MISSING", "CONFIGURE_AGENT_MODEL"),
+        (credentialless_id, "CREDENTIAL_MISSING", "RESTORE_MODEL_CREDENTIAL"),
+    ]
+    for model_id, admission_code, repair in cases:
+        await _set_agent_model(tenant, model_id, {})
+        response = await client.post(
+            URL,
+            json=_payload(tenant, mode="AGENTIC"),
+            headers=service_headers(tenant.tenant_id),
+        )
+        assert response.status_code >= 400, (admission_code, response.text)
+        body = response.json()
+        assert body["data"]["admission_code"] == admission_code, body
+        assert body["data"]["repair"] == repair, body
 
 
 async def test_skill_mode_rejects_each_permanent_dependency(

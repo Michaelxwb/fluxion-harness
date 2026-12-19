@@ -1049,17 +1049,14 @@ def _write_outputs(
     company_name: str,
     company_id: str,
     date_str: str,
-    body: str,
     *,
     entities: list[dict[str, Any]],
     events: list[dict[str, Any]],
-) -> tuple[Path, Path | None]:
+) -> Path | None:
+    """只写 xlsx 附件；正文由 stdout/任务正文交付，不再落重复的 report.txt。"""
     target = _archive_dir(company_name, company_id, date_str)
     target.mkdir(parents=True, exist_ok=True)
-    report_path = target / "report.txt"
-    report_path.write_text(body + "\n", encoding="utf-8")
-    attachment_path = _write_xlsx(target, entities=entities, events=events, date_str=date_str)
-    return report_path, attachment_path
+    return _write_xlsx(target, entities=entities, events=events, date_str=date_str)
 
 
 def event_stats(company_id: str, date_str: str | None = None) -> str:
@@ -1177,18 +1174,16 @@ def generate(
         missing=missing,
         attachment_name=attachment_name,
     )
-    report_path, attachment_path = _write_outputs(
+    attachment_path = _write_outputs(
         company_name,
         company_id,
         date_str,
-        body,
         entities=list(entity.get("objects") or []),
         events=rows,
     )
     return {
         "body": body,
         "tail": tail,
-        "report_path": str(report_path),
         "attachment_path": str(attachment_path) if attachment_path is not None else "",
         "attachment_name": attachment_path.name if attachment_path is not None else "",
         "company_id": str(company_id),

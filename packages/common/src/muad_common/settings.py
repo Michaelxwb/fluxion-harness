@@ -173,6 +173,13 @@ class SharedSettings(BaseSettings):
     run_event_fallback_poll_sec: float = Field(default=5.0, gt=0)
     model_call_lease_sec: int = Field(default=60, ge=1)
     model_call_heartbeat_sec: int = Field(default=20, ge=1)
+    #: 模型控制 SETTLED tombstone 的最小保留期与结算宽限（毫秒）；RETAIN=max(settled+min, deadline+grace)
+    model_control_tombstone_min_retention_ms: int = Field(default=300_000, ge=1)
+    model_control_settlement_grace_ms: int = Field(default=300_000, ge=0)
+    #: 每租户 UNKNOWN 未决占用上限；超过后新预占据为上限保留占用，不自动清零
+    model_control_max_unknown: int = Field(default=10_000, ge=1)
+    #: 每租户模型控制保留 attempt 数量硬上限候选值（单租户内存安全阀，待实测校准）
+    model_control_max_retained_attempts: int = Field(default=500_000, ge=1)
     stream_delta_flush_interval_ms: int = Field(default=300, ge=10, le=500)
     stream_delta_flush_bytes: int = Field(default=8192, ge=1024, le=65536)
     sse_event_max_bytes: int = Field(default=262144, ge=1)
@@ -203,9 +210,15 @@ class SharedSettings(BaseSettings):
     batch_platform_limit: int = Field(default=16, ge=1)
     scheduler_poll_interval_sec: int = Field(default=10, ge=1)
     scheduler_batch_size: int = Field(default=100, ge=1)
+    #: 同批到期 Schedule 的并行准入上限；领取量不超过批次与该并发上限的较小值。
+    scheduler_admission_concurrency: int = Field(default=8, ge=1, le=256)
+    #: Fire 准入租约时长；预算覆盖读取/预检/Console 准入/写锁等待，不自动续租。
+    scheduler_fire_lease_sec: int = Field(default=120, ge=30, le=3600)
     task_deadline_sweep_interval_sec: int = Field(default=30, ge=1)
     delivery_poll_interval_sec: int = Field(default=5, ge=1)
     delivery_batch_size: int = Field(default=20, ge=1)
+    #: 一批完整 UTF-8 JSON 请求的字节上限；单项超限明确失败，整批不截断。
+    delivery_batch_max_bytes: int = Field(default=524288, ge=1024)
     # Technical dispatcher settings are frozen at service startup, never model controlled.
     async_tool_dispatch_timeout_sec: float = Field(default=5, gt=0)
     async_tool_dispatch_lease_sec: float = Field(default=30, gt=5)

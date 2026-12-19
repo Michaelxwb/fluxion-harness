@@ -142,6 +142,8 @@ async def test_task_bundle_without_source_run_collects_task_events_and_artifacts
     assert bundle.sections["task.task_event"].status == "ok"
     assert bundle.sections["task.task_event"].rows
     assert bundle.sections["runtime.artifact"].status == "ok"
+    assert bundle.sections["task.final_messages"].status == "ok"
+    assert "route_json" not in str(bundle.sections["task.final_messages"].rows)
     assert bundle.sections["runtime.artifact"].rows
 
 
