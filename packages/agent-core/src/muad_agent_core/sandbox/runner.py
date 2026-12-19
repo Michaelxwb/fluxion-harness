@@ -217,9 +217,14 @@ def _signal_group(process: asyncio.subprocess.Process, sig: int) -> None:
         ) from exc
 
 
-async def _wait_exit(wait_task: asyncio.Task[int]) -> bool:
+async def _wait_exit(
+    wait_task: asyncio.Task[int], *, timeout_sec: float | None = None
+) -> bool:
     try:
-        await asyncio.wait_for(asyncio.shield(wait_task), TERMINATE_GRACE_SEC)
+        await asyncio.wait_for(
+            asyncio.shield(wait_task),
+            TERMINATE_GRACE_SEC if timeout_sec is None else timeout_sec,
+        )
     except TimeoutError:
         return False
     return True
@@ -270,6 +275,7 @@ async def _terminate(
             inner_pids = _inner_pid1_children(process.pid)
         except OSError:
             inner_pids = ()
+    kill_confirm = TERMINATE_GRACE_SEC * 2.0
     if inner_pids:
         for pid in inner_pids:
             _signal_inner_group(pid, signal.SIGTERM)
@@ -277,10 +283,10 @@ async def _terminate(
             return
         for pid in inner_pids:
             _signal_inner_group(pid, signal.SIGKILL)
-        if await _wait_exit(wait_task):
+        if await _wait_exit(wait_task, timeout_sec=kill_confirm):
             return
         _signal_group(process, signal.SIGKILL)
-        if await _wait_exit(wait_task):
+        if await _wait_exit(wait_task, timeout_sec=kill_confirm):
             return
         raise SandboxUnavailable("sandbox termination not confirmed", started=True) from None
     _signal_group(process, signal.SIGTERM)
@@ -288,7 +294,7 @@ async def _terminate(
     # 子进程自己退出但 setsid/双重 fork 的后代仍在组里时，SIGTERM 可能被忽略；
     # 即使父进程已退出，也必须升级 SIGKILL 清理整组（组空了 killpg 会 ESRCH，无副作用）。
     _signal_group(process, signal.SIGKILL)
-    if await _wait_exit(wait_task):
+    if await _wait_exit(wait_task, timeout_sec=kill_confirm):
         return
     raise SandboxUnavailable("sandbox termination not confirmed", started=True) from None
 

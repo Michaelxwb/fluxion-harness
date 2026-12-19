@@ -47,6 +47,8 @@ from muad_agent_core.sandbox import (  # noqa: E402
 )
 from muad_agent_core.sandbox import runner as sandbox_runner  # noqa: E402
 
+_SCENARIO = "init"
+
 
 def _inner_script(marker: str) -> str:
     """在沙箱内写 marker、拉起后台子进程和 setsid 双重 fork daemon，然后挂住等待被杀。"""
@@ -356,6 +358,8 @@ async def _async_main() -> dict[str, Any]:
         timeout_sec=30.0,
         name="e02-normal-pid1",
     )
+    global _SCENARIO
+    _SCENARIO = "normal"
     normal_result = await runner.run(normal_spec)
     normal = {
         "exit_code": normal_result.exit_code,
@@ -363,6 +367,7 @@ async def _async_main() -> dict[str, Any]:
         "zombies": _zombie_pids(),
     }
 
+    _SCENARIO = "timeout"
     timeout_marker = "E02_TIMEOUT_MARKER_9f3c"
     _clear_ready_files(workspace)
     timeout = await _run_and_observe(
@@ -378,6 +383,7 @@ async def _async_main() -> dict[str, Any]:
         workspace=workspace,
     )
 
+    _SCENARIO = "cancel"
     cancel_marker = "E02_CANCEL_MARKER_6a1d"
     cancel_event = asyncio.Event()
     _clear_ready_files(workspace)
@@ -396,10 +402,14 @@ async def _async_main() -> dict[str, Any]:
         cancel_after_ready=True,
     )
 
+    _SCENARIO = "overflow"
     overflow = await _overflow_scenario(runner, workspace, package)
+    _SCENARIO = "prepare_cancel"
     prepare_cancel = await _prepare_cancel_scenario(runner, workspace, package)
+    _SCENARIO = "proc_read_failure"
     proc_failure = await _proc_read_failure_scenario(runner, workspace, package)
 
+    _SCENARIO = "subsequent"
     _clear_ready_files(workspace)
     again = SandboxSpec(
         policy=SandboxPolicy.for_source("USER"),
@@ -416,6 +426,7 @@ async def _async_main() -> dict[str, Any]:
         "zombies": _zombie_pids(),
     }
 
+    _SCENARIO = "parent_death"
     _clear_ready_files(workspace)
     parent_marker = "E02_PARENT_DEATH_MARKER_b7e2"
     parent_death = await asyncio.to_thread(
@@ -469,7 +480,11 @@ def main() -> int:
     try:
         payload = asyncio.run(_async_main())
     except Exception as exc:  # noqa: BLE001 - 探针要把失败原因原样带回宿主测试
-        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        payload = {
+            "ok": False,
+            "scenario": _SCENARIO,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
         print(json.dumps(payload, ensure_ascii=False))
         return 1
     print(json.dumps(payload, ensure_ascii=False))

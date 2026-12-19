@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -41,11 +42,20 @@ def _skill_dir(root: Path) -> Path:
     return skill
 
 
+def _open_permissions(root: Path) -> None:
+    """容器内以 UID 10001 运行 bwrap；宿主 /tmp 临时目录默认 0700/0755，需放开写权限。"""
+    for directory, dirnames, _filenames in os.walk(root):
+        os.chmod(directory, 0o777)
+        for name in dirnames:
+            os.chmod(os.path.join(directory, name), 0o777)
+
+
 def _install_into_workspace(image: str, workspace: Path, skill: Path) -> None:
     """Pod A：在真实沙箱内把本地测试包安装到 workspace 的 target 目录。"""
     workspace.mkdir(parents=True, exist_ok=True)
     package_source = workspace / "package-src"
     shutil.copytree(FIXTURE, package_source)
+    _open_permissions(workspace)
     result = support.run_in_bwrap(
         image,
         [

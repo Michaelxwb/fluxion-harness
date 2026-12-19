@@ -14,6 +14,7 @@ COPY build/docker-build/skill-deps /tmp/skill-deps
 RUN PIP_INDEX_URL="${PIP_INDEX_URL}" \
       NPM_REGISTRY="${NPM_REGISTRY}" \
       sh /tmp/skill-deps/install.sh /tmp/skill-deps \
+ && node -e "require.resolve('uuid/package.json')" \
  && rm -rf /tmp/skill-deps
 # workspace_shell probe imports muad_contracts, which imports croniter; runtime/worker
 # images get it from requirements.txt, so the probe image must match that boundary.
