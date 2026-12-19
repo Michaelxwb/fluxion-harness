@@ -210,10 +210,17 @@ def _signal_group(process: asyncio.subprocess.Process, sig: int) -> None:
     try:
         os.killpg(process.pid, sig)
     except ProcessLookupError:
-        try:
-            os.kill(process.pid, sig)
-        except ProcessLookupError:
-            return
+        pass
+    except OSError as exc:
+        raise SandboxUnavailable(
+            "sandbox process group signal failed", started=True
+        ) from exc
+    # 同时直发进程本身：某些容器/内核组合下进程可能不在期望的进程组内，
+    # 仅靠 killpg 会漏掉外层 monitor 而让终止确认超时。
+    try:
+        os.kill(process.pid, sig)
+    except ProcessLookupError:
+        return
     except OSError as exc:
         raise SandboxUnavailable(
             "sandbox process group signal failed", started=True
@@ -291,7 +298,10 @@ async def _terminate(
         _signal_group(process, signal.SIGKILL)
         if await _wait_exit(wait_task, timeout_sec=kill_confirm):
             return
-        raise SandboxUnavailable("sandbox termination not confirmed", started=True) from None
+        raise SandboxUnavailable(
+        f"sandbox termination not confirmed pid={process.pid} rc={process.returncode}",
+        started=True,
+    ) from None
     _signal_group(process, signal.SIGTERM)
     await _wait_exit(wait_task)
     # 子进程自己退出但 setsid/双重 fork 的后代仍在组里时，SIGTERM 可能被忽略；
@@ -299,7 +309,10 @@ async def _terminate(
     _signal_group(process, signal.SIGKILL)
     if await _wait_exit(wait_task, timeout_sec=kill_confirm):
         return
-    raise SandboxUnavailable("sandbox termination not confirmed", started=True) from None
+    raise SandboxUnavailable(
+        f"sandbox termination not confirmed pid={process.pid} rc={process.returncode}",
+        started=True,
+    ) from None
 
 
 async def _drain(task: asyncio.Task[None]) -> None:

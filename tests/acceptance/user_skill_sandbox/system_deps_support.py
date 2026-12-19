@@ -174,6 +174,9 @@ def _bwrap_argv(
         "--setenv",
         "HOME",
         "/tmp",
+        "--setenv",
+        "NODE_PATH",
+        "/usr/local/lib/node",
     ]
     for key, value in extra_env:
         argv.extend(("--setenv", key, value))

@@ -277,6 +277,7 @@ async def grant_agent(
     await auth_cache_directory(session, request.app.state).invalidate(
         tenant_id, plan=InvalidationPlan(user_ids=(user_id,))
     )
+    await session.commit()
     return ok(
         request.app.state.message_catalog,
         {
@@ -304,6 +305,7 @@ async def revoke_agent(
     await auth_cache_directory(session, request.app.state).invalidate(
         tenant_id, plan=InvalidationPlan(user_ids=(user_id,))
     )
+    await session.commit()
     return ok(
         request.app.state.message_catalog,
         {"user_id": str(user_id), "agent_id": str(agent_id), "revoked": True},
@@ -395,6 +397,7 @@ async def update_user(
         await auth_cache_directory(session, request.app.state).invalidate(
             tenant_id, plan=InvalidationPlan(user_ids=(user_id,))
         )
+    await session.commit()
     return ok(request.app.state.message_catalog, _basic(user))
 
 
