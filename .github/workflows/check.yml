@@ -231,6 +231,17 @@ jobs:
         run: uv run python scripts/clean_acceptance_claims.py
       - name: 预建干净检出缺失的 .data 挂载目录
         run: mkdir -p .data/artifacts .data/skill-cache
+      - name: 允许容器内 bwrap 创建用户命名空间（Ubuntu 24.04 AppArmor 限制）
+        if: matrix.shard.name == 'user_skill_sandbox'
+        run: |
+          # Ubuntu 24.04 默认限制无特权 user namespace，容器内 bwrap 会报
+          # "setting up uid map: Permission denied"；runner 是一次性环境，测试前放开。
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if sysctl -n kernel.unprivileged_userns_clone >/dev/null 2>&1; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
       - name: 构建 user_skill_sandbox 测试基础镜像（Python 3.12 + Node 24 + bwrap）
         if: matrix.shard.name == 'user_skill_sandbox'
         run: docker build --platform linux/amd64 -t fx-sandbox-test:local -f tests/acceptance/user_skill_sandbox/fixtures/sandbox_test/Dockerfile .
