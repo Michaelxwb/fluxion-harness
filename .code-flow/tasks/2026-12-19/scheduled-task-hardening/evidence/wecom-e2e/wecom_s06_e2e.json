@@ -1,0 +1,25 @@
+{
+  "scenario": "S-06-wecom",
+  "status": "PASS",
+  "started_at": "2026-12-19T01:26:26.401874+00:00",
+  "route_status": "INVALID",
+  "schedule_id": "39cda6a7-ecce-4c32-97c8-d6e896cb58a9",
+  "fire": {
+    "id": "b9737a32-200c-42aa-8acc-5c7b99a20f97",
+    "scheduled_at": "2026-12-19 01:26:25.432256+00:00",
+    "status": "FAILED_ADMISSION",
+    "admission_error_code": "SCHEDULE_DELIVERY_UNSUPPORTED",
+    "execution_id": "None",
+    "skip_reason": "None",
+    "create_time": "2026-12-19 01:26:27.759493+00:00"
+  },
+  "schedule": {
+    "status": "NEEDS_ATTENTION",
+    "attention_reason": "SCHEDULE_DELIVERY_UNSUPPORTED",
+    "next_fire_at": "None"
+  },
+  "execution_count": 0,
+  "deliveries": 0,
+  "errors": [],
+  "finished_at": "2026-12-19T01:26:28.179773+00:00"
+}

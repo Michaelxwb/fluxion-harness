@@ -131,20 +131,28 @@ def _executor_request() -> ExecutorRequest:
 class _ReceiptThenEmptyRunner:
     """工具回执成功落库后，模型最后一轮返回空正文。"""
 
-    def __init__(self, receipt: str | None) -> None:
+    def __init__(self, receipt: str | None, *, externalized: bool = False) -> None:
         self._receipt = receipt
+        self._externalized = externalized
 
     async def run(self, request, **callbacks):
         if self._receipt is not None:
+            raw = json.dumps({"status": "CONFIRMED", "message": self._receipt}, ensure_ascii=False)
+            content = (
+                json.dumps(
+                    {"artifact": {"artifact_id": str(uuid4()), "size": len(raw), "preview": raw}},
+                    ensure_ascii=False,
+                )
+                if self._externalized
+                else raw
+            )
             await callbacks["on_tool_completed"](
                 ToolCompleted(
                     tool_call_id="call-confirm",
                     tool_name=CONFIRM_SCHEDULE_DRAFT_TOOL,
                     status="OK",
                     outcome=not_applicable_outcome(),
-                    content=json.dumps(
-                        {"status": "CONFIRMED", "message": self._receipt}, ensure_ascii=False
-                    ),
+                    content=content,
                 )
             )
         raise RunnerEmptyReply("model returned an empty reply")
@@ -161,6 +169,21 @@ async def test_empty_reply_after_a_confirmation_receipt_completes_with_the_recei
     events = [event async for event in executor.run()]
 
     assert [event.type for event in events] == ["tool.completed", "runner.outcome"]
+    assert events[-1].data["status"] == "COMPLETED"
+    assert events[-1].data["final_text"] == receipt
+    assert events[-1].data["receipt_text"] == receipt
+
+
+async def test_empty_reply_after_externalized_confirmation_receipt_completes_with_the_receipt() -> None:
+    receipt = "已拒绝该定时任务预览，未创建或修改定时任务。"
+    executor = AgentRunnerExecutor(
+        runner=_ReceiptThenEmptyRunner(receipt, externalized=True),
+        request=_executor_request(),
+        delta_window=DeltaWindow(flush_interval_sec=1.0, flush_bytes=1024),
+    )
+
+    events = [event async for event in executor.run()]
+
     assert events[-1].data["status"] == "COMPLETED"
     assert events[-1].data["final_text"] == receipt
     assert events[-1].data["receipt_text"] == receipt

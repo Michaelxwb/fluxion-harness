@@ -1,0 +1,43 @@
+{
+  "captured_at": "2026-12-19T01:33:00Z",
+  "scope": "real WeCom UI + real Console/Runtime/Worker/Gateway/Connector/DeepSeek model pool/local-dev stack",
+  "verified_subflows": {
+    "S-01": "real WeCom authoring/preview → confirm → 3 natural fires → summary model called+archive+metric → Console key rotation rev5->6 → weight 9->11 → each result PUSH DELIVERED in WeCom",
+    "S-13": "real WeCom no-summary confirm/no-summary 3 natural fires → key rotation rev6->7 → weight 11->13 → PUSH DELIVERED in WeCom",
+    "S-02": "real WeCom PUSH: model disabled rev8, SKILL_PLAN executed via Worker/sandbox, result C-42 pushed and DELIVERED to WeCom; skill snapshot pool_members=[]",
+    "S-04": "real WeCom tool call rejected 6-field CRON with recurrence.cron INVALID_CRON, no draft created",
+    "S-06": "real WeCom route set INVALID before fire: FAILED_ADMISSION SCHEDULE_DELIVERY_UNSUPPORTED, no execution, schedule NEEDS_ATTENTION; route restored ACTIVE",
+    "S-08": "real WeCom preview card showed mode AGENTIC, instruction, CRON/timezone/first-fire, dependency business names, delivery, confirm/reject prompt",
+    "S-09": "real WeCom reject and confirm receipts verified after fix; TTL=30s draft expired, confirm returned localized expired and created no schedule; TTL restored 900",
+    "S-12": "real WeCom interactive agent invoked uat-stdout-a: continue? outcome SKILL_STDOUT_LIMIT, exit_code=0, tool audit FAILED/CONTENT, output_truncated true, required 1/1 report.json registered; diagnostic and attachment reply delivered",
+    "B-02": "real WeCom screenshots/DB checks show no api_key/secret in previews/replies/evidence; secret matrix remains automated"
+  },
+  "found_defect": {
+    "summary": "confirm/reject tool receipt lost on externalized artifact envelope causing user-visible MODEL_EMPTY_REPLY after successful schedule action",
+    "status": "fixed + regression test + real WeCom re-verified",
+    "evidence": "wecom_receipt_fix.json"
+  },
+  "not_yet_real_wecom_e2e": [
+    "S-03 quota concurrency through WeCom UI",
+    "S-05 multi-slot misfire/workday/calendar via WeCom UI",
+    "S-07 same-moment batch stress via WeCom",
+    "S-10 long-history query UI",
+    "S-11 performance gates (TASK-017 re-verified; not WeCom-specific)",
+    "S-12 forced-termination/export/matrix remaining surfaces",
+    "E-01 injected rotation race (real key rotation verified; race seam automated)",
+    "E-02 summary unavailable admission/degrade via WeCom UI",
+    "E-03 bad revision isolation via WeCom UI",
+    "E-04 multi-replica crash/lease via WeCom",
+    "E-05 Redis partition/leader fallback via WeCom",
+    "E-06 precheck race via WeCom",
+    "E-07 directory/path/combo faults via WeCom",
+    "B-01 DST/misfire/end-condition matrix via WeCom",
+    "B-02 full secret/metric label regression via WeCom"
+  ],
+  "dev_environment_notes": [
+    "real connectors aib5HBI... and aiblnVCK... connected",
+    "dev worker/runtime --reload watched .data/skill-cache temporary .py files, restarting an interactive skill run (RUN_ABANDONED); pre-warmed cache avoided repeat for final S-12 run",
+    "bot account 0dc617e5... temporarily rebound to UAT agent and restored to demo01; platform settings/agent runtime config/keys/deployment weights and WeCom conversation were restored"
+  ],
+  "restore_evidence": "wecom_restore_report.json"
+}

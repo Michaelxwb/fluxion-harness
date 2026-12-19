@@ -1,0 +1,45 @@
+{
+  "scenario_subset": "S-12 natural completion stdout limit via real WeCom agent chat",
+  "run": {
+    "id": "2042ff2d-2b18-444b-81b3-b2fdcf10d437",
+    "status": "COMPLETED",
+    "error_code": null,
+    "input_text": "请调用 execute 工具执行技能 uat-stdout-a（参数 target=\"skill\"、skill_key=\"uat-stdout-a\"、input={}），然后告诉我执行结果、错误码和产出产物情况。"
+  },
+  "assistant_reply": "已执行技能 `uat-stdout-a`（执行目标 target=skill，输入为空），结果如下：\n\n**执行结果**\n- 技能自身返回的状态为 **FAILED**（技能返回的 exit_code 为 0，耗时约 0.44 秒；失败原因是输出规模超限，并非脚本崩溃）\n- stdout 是大量重复的 “Z” 内容，长度超过平台允许的上限，因此平台在注册输出时判定为超限，并将本次执行的 stdout 预览截断。\n- stderr 为空\n\n**错误码**\n- `SKILL_STDOUT_LIMIT` —「Skill 标准输出或错误输出超出允许上限」；该错误不可重试（retryable = false）\n\n**产出产物**\n- 已注册 1 个必需输出文件：`report.json`（约 400 KB，已登记成功，必需输出 1/1 全部登记，无登记失败）\n- 该报告文件目前保存在任务/运行产物中，没有自动发送到对话；如需我把它发给你确认，请告诉我。\n- 另有一份约 66 KB 的执行原始结果快照（内含被截断的 stdout），同样保存在运行产物里。\n\n**建议**：该技能会向标准输出写入超长内容。若要正常通过，需要减少 stdout 输出量（例如改由文件输出），或让脚本自身做截断，避免触发 `SKILL_STDOUT_LIMIT`。\n\n补充说明：\n说明：技能标准输出或错误输出超过限制。\n下一步：请减少标准输出或错误输出的内容（大结果请写入输出目录或文件）后再试。",
+  "tool_audit": [
+    {
+      "tool_name": "execute",
+      "business_status": "FAILED",
+      "error_code": "SKILL_STDOUT_LIMIT",
+      "failure_layer": "CONTENT",
+      "output_truncated": true,
+      "artifact_id": "90b7e2e9-38f2-413f-bcec-aed47981c20c",
+      "diagnostic": {
+        "output_notice": "SKILL_STDOUT_LIMIT",
+        "required_count": 1,
+        "output_truncated": true,
+        "all_required_registered": true
+      },
+      "evidence_preview_head": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "f7408ad3-7abe-484f-8246-faaf05a1ca24",
+      "artifact_type": "OUTPUT",
+      "size": 400031,
+      "checksum": "sha256:3f597e5549575cdabe18030ea16304af5c84e1bd404d5422ba19b6dccdb5c57e",
+      "metadata": "{\"kind\": \"DOCUMENT\", \"source\": \"agent\", \"filename\": \"report.json\", \"skill_output\": true, \"relative_path\": \"report.json\"}"
+    },
+    {
+      "id": "90b7e2e9-38f2-413f-bcec-aed47981c20c",
+      "artifact_type": "TOOL_RESULT",
+      "size": 66546,
+      "checksum": "sha256:7d3ee61c9b9cc20a2efc4e786f0ae8977205c9d40abd804b6fbc2a22dd568fc8",
+      "metadata": "{\"tool_name\": \"execute\", \"tool_call_id\": \"call_00_M77PwZgfjkVwmv9FYmeH4495\"}"
+    }
+  ],
+  "screenshot": "screenshots/wecom-s12-stdout-limit-reply.jpg",
+  "notes": "Runtime real WeCom interactive skill; B forced termination and E-07 combinations remain covered by automated tests in TASK-018 evidence."
+}

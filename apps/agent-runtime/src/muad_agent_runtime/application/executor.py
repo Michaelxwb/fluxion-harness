@@ -687,12 +687,26 @@ class _ExecutorEventEmitter:
 
 
 def _receipt_message(content: str) -> str:
-    """Draft 确认/拒绝工具回执里的用户可见文本；坏形状不猜测。"""
+    """Draft 确认/拒绝工具回执里的用户可见文本；坏形状不猜测。
+
+    未外置的结果是原始 JSON；超过预览阈值时 Executor 把它包成
+    `{"artifact": {..., "preview": "<原始 JSON>"}}`（真实模型/微信链路走这条）。
+    两种形状都只读取本地化 message，解析失败返回空串由上层保守失败。
+    """
     try:
         payload = json.loads(content)
     except ValueError:
         return ""
-    message = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return ""
+    nested: object = payload
+    artifact = payload.get("artifact")
+    if isinstance(artifact, dict) and isinstance(artifact.get("preview"), str):
+        try:
+            nested = json.loads(artifact["preview"])
+        except ValueError:
+            return ""
+    message = nested.get("message") if isinstance(nested, dict) else None
     return message if isinstance(message, str) else ""
 
 

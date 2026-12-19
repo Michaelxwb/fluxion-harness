@@ -1,0 +1,58 @@
+{
+  "scenario_subset": "S-09 draft reject/expire/confirm via real WeCom",
+  "reject": {
+    "draft": {
+      "id": "3682f153-8423-4f1e-b3f4-44153dded766",
+      "status": "REJECTED",
+      "schedule_id": "None",
+      "create_time": "2026-12-19 01:23:13.488397+00:00",
+      "expires_at": "2026-12-19 01:38:13.496323+00:00"
+    },
+    "run": {
+      "id": "b9b94142-7fbf-4604-9574-bfe5cb07a5c8",
+      "status": "COMPLETED",
+      "error_code": null,
+      "input_text": "拒绝",
+      "assistant_reply": "已拒绝该定时任务预览，未创建或修改定时任务。"
+    }
+  },
+  "expired_confirm": {
+    "draft_after_ttl": {
+      "id": "2931e02b-ee66-497a-a834-58bb5a17c008",
+      "status": "EXPIRED",
+      "schedule_id": "None",
+      "create_time": "2026-12-19 01:23:50.870327+00:00",
+      "expires_at": "2026-12-19 01:24:20.879273+00:00"
+    },
+    "run": {
+      "id": "efccf9b4-3384-4e7d-b351-ee1568787535",
+      "status": "COMPLETED",
+      "error_code": null,
+      "input_text": "确认",
+      "assistant_reply": "这个定时任务预览已过期；需要的话我可以重新生成预览。"
+    },
+    "schedule_created": false
+  },
+  "confirm_receipt_after_fix": {
+    "draft": {
+      "id": "cedde23f-06cf-4e44-8b7e-30fff40c7530",
+      "status": "CONFIRMED",
+      "schedule_id": "9918a4c8-bd4d-47bc-8bf1-07253a131a4d",
+      "create_time": "2026-12-19 01:22:21.727958+00:00",
+      "expires_at": "2026-12-19 01:37:21.739716+00:00"
+    },
+    "run": {
+      "id": "392ff4e3-e84c-45d7-8bcc-8246c6991e12",
+      "status": "COMPLETED",
+      "error_code": null,
+      "input_text": "确认",
+      "assistant_reply": "企微确认修复验证\n已确认，定时任务已生效。首次触发：2026-12-20 09:00 (Asia/Shanghai)\n结果保存在任务中心，不主动推送"
+    },
+    "schedule_cancelled_after_verification": true
+  },
+  "screenshots": [
+    "screenshots/wecom-wecom-expired-confirm.jpg",
+    "screenshots/wecom-confirm-receipt-fixed.jpg"
+  ],
+  "notes": "Idempotent replay/retention cleanup SQL-count paths remain covered by automated TASK-018 runs; TTL was lowered to 30s only during this check and restored to 900."
+}
