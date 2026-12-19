@@ -2,6 +2,8 @@
 
 from alembic import op
 
+from migrations.task_lock_order import lock_task_tables
+
 revision = "0068"
 down_revision = "0067"
 branch_labels = None
@@ -9,6 +11,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    lock_task_tables()
     op.execute("""
         WITH pending AS (
             SELECT id, tenant_id, (preview_json - 'when' - 'push_target_label') ||

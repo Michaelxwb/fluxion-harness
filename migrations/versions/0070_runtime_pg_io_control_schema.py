@@ -15,6 +15,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.sql.schema import SchemaItem
 
+from migrations.task_lock_order import lock_task_tables
+
 revision = "0070"
 down_revision = "0069"
 branch_labels = None
@@ -495,6 +497,7 @@ def _scheduled_task_hardening() -> None:
 
 
 def upgrade() -> None:
+    lock_task_tables()
     _create_evidence()
     _add_draft_columns()
     _create_query_indexes()

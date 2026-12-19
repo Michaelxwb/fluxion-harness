@@ -16,6 +16,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
+from migrations.task_lock_order import lock_task_tables
+
 revision = "0069"
 down_revision = "0068"
 branch_labels = None
@@ -48,6 +50,7 @@ def _backfill_immediate_route() -> None:
 
 
 def upgrade() -> None:
+    lock_task_tables()
     op.add_column(
         "task_execution",
         sa.Column("immediate_route_id", sa.Uuid(), nullable=True),
