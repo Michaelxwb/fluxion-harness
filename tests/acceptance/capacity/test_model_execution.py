@@ -765,7 +765,7 @@ def test_e16_shared_group_quota_holds_unknown_until_proof_releases_it(
     group_rows = _capacity_rows(
         stack.database_url, tenant.tenant_id, pool.seed.quota_group_id
     )
-    assert group_rows[0]["resource_type"] == "QUOTA_GROUP" and group_rows[0]["inflight"] == 1, (
+    assert group_rows[0]["resource_type"] == "GROUP" and group_rows[0]["inflight"] == 1, (
         group_rows
     )
     key_rows = _capacity_rows(stack.database_url, tenant.tenant_id, pool.seed.key_resource_ids[0])

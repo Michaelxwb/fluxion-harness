@@ -381,7 +381,7 @@ async def test_tenant_settings_load_is_bounded_concurrent_and_isolated(
     from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 
     good_tenants = [f"{tenant.tenant_id}-good-{index}" for index in range(3)]
-    for index, tenant_id in enumerate(good_tenants):
+    for _index, tenant_id in enumerate(good_tenants):
         await seed(
             tenant,
             tenant_id=tenant_id,

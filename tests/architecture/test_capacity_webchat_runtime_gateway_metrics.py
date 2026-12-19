@@ -642,15 +642,15 @@ def test_b298_runtime_model_capacity_settlement_and_unknown_are_visible() -> Non
     """[B-298] Redis model control: reserve/settle/UNKNOWN/lease-lost/sweep stay observable."""
     tree = _parse_source(RUNTIME_CAPACITY_SOURCE)
     assert "muad_agent_runtime.metrics" in _imports(RUNTIME_CAPACITY_SOURCE)
-    flow = _class_method(tree, "ModelControlService", "_reserve_flow")
+    reserve = _class_method(tree, "ModelControlService", "_reservation_result")
     assert {"REUSED", "RESERVED"} <= {
         str(item.value)
-        for item in ast.walk(flow)
+        for item in ast.walk(reserve)
         if isinstance(item, ast.Constant) and isinstance(item.value, str)
     }
-    assert _metric_references(flow, "MODEL_CAPACITY_METRIC") >= 1
+    assert _metric_references(reserve, "MODEL_CAPACITY_METRIC") >= 1
     assert _metric_references(tree, "MODEL_CAPACITY_METRIC") >= 2
-    settle = _class_method(tree, "ModelControlService", "settle")
+    settle = _class_method(tree, "ModelControlService", "_settle_terminal_flow")
     assert _metric_references(settle, "MODEL_SETTLEMENT_METRIC") >= 1
     unknown_flow = _class_method(tree, "ModelControlService", "_settle_unknown_flow")
     assert any(

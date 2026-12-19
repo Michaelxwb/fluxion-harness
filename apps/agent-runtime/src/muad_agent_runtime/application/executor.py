@@ -2136,10 +2136,13 @@ class PooledModelProvider:
                 routing=allocation.routing,
                 audit=self._take_pending_audit(),
             )
-        except AppError as exc:
+        except (AppError, SQLAlchemyError) as exc:
             logger.warning(
                 "model_call_unknown_mark_failed",
-                extra={"run_id": str(self._scope.run_id), "code": exc.code},
+                extra={
+                    "run_id": str(self._scope.run_id),
+                    "code": exc.code if isinstance(exc, AppError) else type(exc).__name__,
+                },
             )
 
     def _take_pending_audit(self) -> AuditCallback | None:
@@ -2180,10 +2183,13 @@ class PooledModelProvider:
                 routing=allocation.routing,
                 audit=self._take_pending_audit(),
             )
-        except AppError as exc:
+        except (AppError, SQLAlchemyError) as exc:
             logger.warning(
                 "model_call_settle_failed",
-                extra={"run_id": str(self._scope.run_id), "code": exc.code},
+                extra={
+                    "run_id": str(self._scope.run_id),
+                    "code": exc.code if isinstance(exc, AppError) else type(exc).__name__,
+                },
             )
             record_outcome(
                 MODEL_INVOCATIONS_METRIC,

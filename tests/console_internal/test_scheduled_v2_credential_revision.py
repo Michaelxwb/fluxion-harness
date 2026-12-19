@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
-
-import sqlalchemy as sa
 from httpx import AsyncClient
 from muad_console_platform.infrastructure.db import get_engine, get_session_factory
 from muad_console_platform.infrastructure.models.control import (

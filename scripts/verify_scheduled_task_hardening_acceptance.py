@@ -311,15 +311,23 @@ def _validate_s12_evidence(evidence: Mapping[str, Any], manifest_dir: Path, erro
             if runtime[1] and worker[1] and runtime[1] == worker[1]:
                 errors.append("scenario S-12: runtime and worker tool_call_ids must differ")
     natural = evidence.get("natural_completion")
-    if not isinstance(natural, Mapping) or natural.get("exit_code") != 0 or natural.get("completed") is not True:
-        errors.append("scenario S-12: evidence.natural_completion must record completed exit_code=0")
+    if (
+        not isinstance(natural, Mapping)
+        or natural.get("exit_code") != 0
+        or natural.get("completed") is not True
+    ):
+        errors.append(
+            "scenario S-12: evidence.natural_completion must record completed exit_code=0"
+        )
     forced = evidence.get("forced_termination")
     if (
         not isinstance(forced, Mapping)
         or forced.get("terminated_by_host") is not True
         or forced.get("output_registered") is not False
     ):
-        errors.append("scenario S-12: evidence.forced_termination must record host termination and no registration")
+        errors.append(
+            "scenario S-12: evidence.forced_termination must record host termination and no registration"
+        )
     artifacts = evidence.get("artifacts")
     required_keys: set[tuple[str, str, str]] = set()
     if not isinstance(artifacts, list) or len(artifacts) < 2:
@@ -336,7 +344,11 @@ def _validate_s12_evidence(evidence: Mapping[str, Any], manifest_dir: Path, erro
             checksum = item.get("checksum")
             if not isinstance(checksum, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", checksum) is None:
                 errors.append(f"scenario S-12: artifacts[{index}].checksum invalid")
-            if isinstance(item.get("artifact_id"), str) and str(item.get("version") or "").strip() and isinstance(checksum, str):
+            if (
+                isinstance(item.get("artifact_id"), str)
+                and str(item.get("version") or "").strip()
+                and isinstance(checksum, str)
+            ):
                 required_keys.add((item["artifact_id"], str(item["version"]), checksum))
     receipts = evidence.get("delivery_receipts")
     delivered: set[tuple[str, str, str]] = set()
@@ -392,7 +404,8 @@ def _validate_s12_evidence(evidence: Mapping[str, Any], manifest_dir: Path, erro
                     )
             if not partial_keys or not partial_keys < required_keys:
                 errors.append(
-                    "scenario S-12: remediation.partial must cover a proper non-empty subset of required artifacts"
+                    "scenario S-12: remediation.partial must cover a proper non-empty subset "
+                    "of required artifacts"
                 )
 
 
@@ -799,7 +812,9 @@ def _self_test() -> int:
             )
             (evidence_dir / "scenarios").mkdir()
 
-            def make_evidence(scenario_id: str, *, status: str = "PASS", secret: bool = False) -> dict[str, Any]:
+            def make_evidence(
+                scenario_id: str, *, status: str = "PASS", secret: bool = False
+            ) -> dict[str, Any]:
                 evidence: dict[str, Any] = {"scenario": scenario_id, "checks": ["executed"]}
                 if scenario_id == "S-01":
                     evidence.update(

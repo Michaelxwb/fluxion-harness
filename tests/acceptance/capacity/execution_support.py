@@ -807,10 +807,17 @@ def _probe_call(
         parsed = response.json()
     except ValueError:
         return ProbeCapacity(response.status_code, {}, None)
-    if isinstance(parsed, Mapping) and isinstance(parsed.get("data"), Mapping):
-        return ProbeCapacity(response.status_code, dict(parsed["data"]), None)
     code = parsed.get("code") if isinstance(parsed, Mapping) else None
-    return ProbeCapacity(response.status_code, {}, str(code) if code else None)
+    data = parsed.get("data") if isinstance(parsed, Mapping) else None
+    if code not in (None, "0", 0):
+        return ProbeCapacity(
+            response.status_code,
+            dict(data) if isinstance(data, Mapping) else {},
+            str(code),
+        )
+    if isinstance(data, Mapping):
+        return ProbeCapacity(response.status_code, dict(data), None)
+    return ProbeCapacity(response.status_code, {}, None)
 
 
 # --------------------------------------------------------------------------------------

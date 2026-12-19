@@ -421,7 +421,8 @@ async def test_missing_main_identity_is_rejected_even_with_valid_summary_identit
             await session.execute(
                 sa.text(
                     "UPDATE task.task_execution SET execution_snapshot_json = "
-                    "'{\"schema_version\": 4, \"mode\": \"AGENTIC\", \"model\": {\"summary_model\": {\"id\": \""
+                    "'{\"schema_version\": 4, \"mode\": \"AGENTIC\", "
+                    "\"model\": {\"summary_model\": {\"id\": \""
                     + str(summary_model.id)
                     + "\"}}}'::jsonb WHERE id = :id"
                 ).bindparams(id=execution.id)

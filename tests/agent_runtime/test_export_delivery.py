@@ -17,6 +17,7 @@ from muad_contracts import DeliveryRouteInput
 def _row(*, conversation_id: uuid.UUID) -> SimpleNamespace:
     return SimpleNamespace(
         id=uuid.uuid4(),
+        version=1,
         artifact_type="OUTPUT",
         conversation_id=conversation_id,
         media_type="application/zip",

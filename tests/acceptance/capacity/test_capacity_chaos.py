@@ -131,6 +131,7 @@ def chaos_harness(
         "agent-runtime": {
             **EXECUTION_CADENCE_ENV["agent-runtime"],
             "REDIS_URL": _proxied(datastore.redis_url, redis_proxy),
+            "MODEL_CALL_LEASE_SEC": "30",
         },
     }
     stack = build_stack(

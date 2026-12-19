@@ -147,7 +147,13 @@ def _write_manifest(tmp_path: Path, *, overrides: dict[str, Any] | None = None) 
         doc = _scenario_artifact(scenario_id, path_kind)
         target = tmp_path / "baseline" / relative
         target.write_text(json.dumps(doc), encoding="utf-8")
-        artifacts.append({"path": relative, "sha256": __import__("hashlib").sha256(target.read_bytes()).hexdigest(), "bytes": target.stat().st_size})
+        artifacts.append(
+            {
+                "path": relative,
+                "sha256": __import__("hashlib").sha256(target.read_bytes()).hexdigest(),
+                "bytes": target.stat().st_size,
+            }
+        )
         scenarios.append({"id": scenario_id, "path_kind": path_kind, "artifact": relative})
     explain = []
     for explain_id in (
@@ -161,7 +167,13 @@ def _write_manifest(tmp_path: Path, *, overrides: dict[str, Any] | None = None) 
         doc = _explain(explain_id)
         target = tmp_path / "baseline" / relative
         target.write_text(json.dumps(doc), encoding="utf-8")
-        artifacts.append({"path": relative, "sha256": __import__("hashlib").sha256(target.read_bytes()).hexdigest(), "bytes": target.stat().st_size})
+        artifacts.append(
+            {
+                "path": relative,
+                "sha256": __import__("hashlib").sha256(target.read_bytes()).hexdigest(),
+                "bytes": target.stat().st_size,
+            }
+        )
         explain.append({"id": explain_id, "artifact": relative})
     manifest = {
         "manifest_version": 1,

@@ -381,7 +381,7 @@ async def write_fire(
     written: list[WrittenFire] = []
     execution_id: uuid.UUID | None = None
     new_entities: set[tuple[str, EntityType, uuid.UUID]] = set()
-    for entry, fire_id, fire, status, skip_reason, error in prepared:
+    for entry, fire_id, fire_row, status, skip_reason, error in prepared:
         if status is FireStatus.CREATED:
             assert admission is not None
             inserted_execution_id, execution_trace_id = await _insert_execution(
@@ -437,13 +437,13 @@ async def write_fire(
                 )
             )
         elif status is FireStatus.FAILED_ADMISSION:
-            assert error is not None and fire is not None
-            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire.id))
+            assert error is not None and fire_row is not None
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire_row.id))
             event_seeds.append(
                 TaskEventSeed(
                     tenant_id=schedule.tenant_id,
                     entity_type=EntityType.FIRE,
-                    entity_id=fire.id,
+                    entity_id=fire_row.id,
                     event_type=TaskEventType.FAILED_ADMISSION,
                     payload={
                         "admission_error_code": error.code,
@@ -457,14 +457,14 @@ async def write_fire(
             written.append(
                 WrittenFire(
                     entry=entry,
-                    fire_id=fire.id,
+                    fire_id=fire_row.id,
                     status=FireStatus.FAILED_ADMISSION,
                     admission_error_code=error.code,
                 )
             )
         else:
-            assert skip_reason is not None and fire is not None
-            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire.id))
+            assert skip_reason is not None and fire_row is not None
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire_row.id))
             payload: dict[str, Any] = {
                 "skip_reason": str(skip_reason),
                 "scheduled_at": _iso(entry.scheduled_at),
@@ -483,7 +483,7 @@ async def write_fire(
                 TaskEventSeed(
                     tenant_id=schedule.tenant_id,
                     entity_type=EntityType.FIRE,
-                    entity_id=fire.id,
+                    entity_id=fire_row.id,
                     event_type=TaskEventType.SKIPPED,
                     payload=payload,
                     occurred_at=now,
@@ -492,7 +492,7 @@ async def write_fire(
             written.append(
                 WrittenFire(
                     entry=entry,
-                    fire_id=fire.id,
+                    fire_id=fire_row.id,
                     status=FireStatus.SKIPPED,
                     skip_reason=skip_reason,
                 )

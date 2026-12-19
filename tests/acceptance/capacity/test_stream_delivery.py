@@ -276,6 +276,13 @@ def stream_harness(
     seeded = seed_delivery_control(
         datastore.database_url, stack.tenant_id, redis_url=datastore.redis_url
     )
+    db_execute(
+        datastore.database_url,
+        "UPDATE control.agent_definition"
+        " SET runtime_config_json = runtime_config_json || '{\"memory_write\": false}'::jsonb"
+        " WHERE id = $1",
+        seeded.agent_id,
+    )
     stack.start()
     bind_probe_credential(
         datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1"
@@ -563,8 +570,11 @@ def test_e02_redis_hint_loss_falls_back_to_pg_and_is_visible(
     """
     stack, seeded, session = fault_harness.stack, fault_harness.seeded, fault_harness.session
     probe = stack.model_probe
+    calls_before = int(probe_state(probe.url)["call_count"])
     set_probe_behavior(
-        probe.url, {"latency_ms": 50, "deltas": ["提示", "丢失", "补拉"]}, api_key=PROBE_API_KEY
+        probe.url,
+        {"latency_ms": 1000, "chunk_interval_ms": 250, "deltas": ["提示", "丢失", "补拉"]},
+        api_key=PROBE_API_KEY,
     )
     runtime = stack.instance("agent-runtime", index=0)
 
@@ -572,13 +582,17 @@ def test_e02_redis_hint_loss_falls_back_to_pg_and_is_visible(
         ready = client.get(f"{runtime.url}/readyz")
     assert ready.status_code == 200, f"Redis 提示故障不得让就绪失败：{ready.status_code} {ready.text}"
 
-    fault_harness.redis_proxy.set_fault(FaultProxyMode.DROP)
-    assert fault_harness.redis_proxy.mode is FaultProxyMode.DROP
-
     conversation_id = create_conversation(stack.proxy.url, session, seeded.entry_id)
     run_id = submit_message(
         stack.proxy.url, session, seeded.entry_id, conversation_id, "提示丢失补拉"
     )
+    wait_until(
+        lambda: int(probe_state(probe.url)["call_count"]) > calls_before,
+        what="模型调用未在超时内开始（Redis 控制面不可在 reserve 前切断）",
+        timeout=30.0,
+    )
+    fault_harness.redis_proxy.set_fault(FaultProxyMode.DROP)
+    assert fault_harness.redis_proxy.mode is FaultProxyMode.DROP
     terminal, text = read_public_stream(stack.proxy.url, session, run_id)
     assert terminal == "COMPLETED", f"提示丢失后公开流必须仍到终态：{terminal!r}"
     assert text == "提示丢失补拉", f"正文不得因提示丢失缺失：{text!r}"

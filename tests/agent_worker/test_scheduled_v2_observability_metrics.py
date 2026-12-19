@@ -25,6 +25,7 @@ from muad_agent_worker.metrics import (
     record_latency,
     structured_log_fields,
 )
+from muad_api import metrics as api_metrics
 from muad_api import render_metrics
 
 pytestmark = pytest.mark.unit
@@ -115,7 +116,10 @@ def test_record_latency_buckets_are_cumulative_and_clamp_negative_samples() -> N
     assert _bound_suffix(1.0) == "1s"
 
 
-def test_record_latency_separates_labels_and_computes_p95_p99() -> None:
+def test_record_latency_separates_labels_and_computes_p95_p99(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(api_metrics, "REGISTRY", api_metrics.MetricsRegistry())
     record_latency("test_latency_labels", 0.01, {"status": "ok"})
     record_latency("test_latency_labels", 1.0, {"status": "fail"})
     samples = _samples(render_metrics())

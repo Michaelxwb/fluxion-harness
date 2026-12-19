@@ -21,7 +21,7 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import ExecutorEvent, ExecutorFactory
-from muad_agent_runtime.application.finalization import ToolCallRecord, build_finalization_facts
+from muad_agent_runtime.application.finalization import ToolCallRecord
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import (

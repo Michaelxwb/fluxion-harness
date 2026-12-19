@@ -37,10 +37,13 @@ async def execute(
     events = []
     async with model_endpoint(calls) as (url, captured):
         request = executor_request(run, url, cancelled)
+        from muad_agent_runtime.application.async_tools.event_port import DurableRuntimeEventPort
+
         request = replace(
             request,
             execution_identity=identity,
             history=history,
+            runtime_events=DurableRuntimeEventPort(factory, identity),
             run_context=replace(
                 request.run_context, submission_id=submission_id, memory_resume_ref=resume_ref
             ),

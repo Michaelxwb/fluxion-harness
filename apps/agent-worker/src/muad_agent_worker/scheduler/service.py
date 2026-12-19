@@ -37,7 +37,7 @@ from muad_contracts import (
 )
 from muad_contracts.platform_settings import PlatformSettings
 from muad_logging import get_logger
-from sqlalchemy import and_, false, func, or_, select, text, tuple_
+from sqlalchemy import and_, false, func, literal, or_, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.batch_fanin import settle_child
@@ -140,11 +140,11 @@ def _scan_statement(
         conditions.append(
             tuple_(*order)
             > tuple_(
-                after.current_revision_id is None,
-                after.next_fire_at is not None,
-                after.next_fire_at or moment,
-                after.tenant_id,
-                after.id,
+                literal(after.current_revision_id is None),
+                literal(after.next_fire_at is not None),
+                literal(after.next_fire_at or moment),
+                literal(after.tenant_id),
+                literal(after.id),
             )
         )
     return (

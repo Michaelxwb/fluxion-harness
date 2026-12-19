@@ -22,7 +22,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from muad_api.activity_messages import ActivityMessages, activity_messages
-from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput
+from muad_contracts import CHANNEL_DISPLAY_KEYS, OUTBOUND_CHANNELS, DeliveryRouteInput
 from muad_contracts.scheduling import ScheduleDestination, SchedulePreview
 from muad_logging import get_logger
 from muad_message_delivery import run_message_key
@@ -192,10 +192,9 @@ def destination_text(destination: ScheduleDestination, locale: str) -> str:
     if destination.kind == "CURRENT_IM":
         return activity.fixed("schedule_draft_delivery_push_current")
     if destination.kind == "BOUND_IM":
-        display_key = {
-            "WECOM": "schedule_target_display_wecom",
-            "WEBCHAT": "schedule_target_display_webchat",
-        }.get(destination.channel or "", "schedule_target_display_other")
+        display_key = CHANNEL_DISPLAY_KEYS.get(
+            destination.channel or "", "schedule_target_display_other"
+        )
         return activity.fixed(
             "schedule_draft_delivery_push",
             target=activity.fixed(display_key),

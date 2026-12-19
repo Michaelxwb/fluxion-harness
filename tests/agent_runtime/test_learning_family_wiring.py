@@ -144,7 +144,7 @@ async def test_emitter_switches_task_family_only_after_successful_skill_turn() -
     emitter = _ExecutorEventEmitter(
         queue=__import__("asyncio").Queue(),
         window=DeltaWindow(flush_interval_sec=0.05, flush_bytes=4096),
-        request=SimpleNamespace(),
+        request=SimpleNamespace(draft_reply=SimpleNamespace(standalone=False)),
         model_trace=None,
         memory=SimpleNamespace(loader=_Loader()),
     )
