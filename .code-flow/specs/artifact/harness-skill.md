@@ -1,7 +1,7 @@
 ---
 {
   "description": "Skill 产物、缓存与子进程",
-  "next_rule": 19
+  "next_rule": 20
 }
 ---
 
@@ -46,6 +46,8 @@
 - [RULE-017] 只有识别到沙箱进程未启动（父进程 spawn 失败，或 bwrap 在创建/派生命令前的 fork/clone/namespace 失败；bwrap 按 stderr 前缀识别，子进程可伪造，产品接受该风险）才可以记 execution_started=False；bwrap 的其他退出、stderr 和退出码不能单独证明脚本未执行。其余启动失败保持未知并沿用既有副作用和重试约束。
 
 - [RULE-018] 登记共享工作区输出时，宿主基于可信执行归属、当前尝试和有效租约定位相对输出文件，经受控读取发布为独立不可变版本；只有版本提交后才产生可下载引用。续接使用同一次尝试的目录和已登记版本。任务交付和交付列表只读取各产物所有者当前尝试的交付产物。
+
+- [RULE-019] Skill 输出流超限（stdout/stderr 合并口径）、输出目录限额与路径/符号链接安全拒绝必须分别识别且目录安全拒绝优先。结果契约必须区分已验证通过、已验证失败、因输出截断无法验证；截断无法验证时可准确归因输出流超限，但不得视为契约通过，要求显式结果契约时保守不可登记/不可补救。仅当正常退出且输出完整，或输出流超限但可信完成事实（进程未被宿主强制终止、正常退出成功）证明输出目录文件完整、契约已验证通过或无显式契约且无目录/路径错误时，才可将输出登记为正常交付物并作为失败补救证据；进程被强制终止/完整性无法证明、目录限额、路径违规或契约失败时不得登记或补救，不解析业务文件猜测完整性；强制终止留下的不完整文件不得经受控 workspace 路径重新登记绕过资格判定。输出边界失败解除 pending 必须满足产物完整性可证明、必需产物集合非空且全部必需产物登记成功、交付已确认且全部对应不可变版本匹配（重复交付去重）；关联判定优先于同工具无关成功，登记失败/新失败替换/缺证据保守保留，失败产物引用与已确认交付集合随现有序列化、Checkpoint 与事件重放保留，并保留安全 gate/未验证写等技术证据。导出 Run 汇总仅统计 Run 执行期模型调用（BACKGROUND 仅表示资源调度类别不得单独判定 POST_RUN），保留后置调用明细与分类限制，成功 Run 的 failure_evidence 不虚构 decisive_failure。
 
 ## Conventions
 
@@ -143,3 +145,5 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-018#DELTA-001","op":"add","rule":"RULE-018","payload_sha256":"c57f366cd772ac54799493ca481d07acfb4af0217340ff0191f5ba7b142725c4","at":"2026-12-09T15:44:42.149Z"}
 
 - {"source":"2026-12-11/schedule-prompt-constraint-regression/schedule-prompt-constraint-regression.md#TASK-027#DELTA-001","op":"update","rule":"RULE-018","payload_sha256":"5ae652add9f52c4e8ea0b233827d1ccf33ff7bca8d3b2426a5edb0e04024c0f6","at":"2026-12-11T10:00:45.020Z"}
+
+- {"source":"2026-12-19/scheduled-task-hardening/scheduled-task-hardening.md#TASK-019#DELTA-002","op":"add","rule":"RULE-019","payload_sha256":"6b731c1faafacf7075a5d0b39b8087f2d185163a1dc83e9b82b25260e11e6d80","at":"2026-12-19T13:15:15.524Z"}

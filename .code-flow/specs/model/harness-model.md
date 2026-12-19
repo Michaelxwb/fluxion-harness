@@ -1,7 +1,7 @@
 ---
 {
   "description": "模型定义与模型池",
-  "next_rule": 3
+  "next_rule": 4
 }
 ---
 
@@ -12,6 +12,8 @@
 - [RULE-model-001] `model_definition` 不设 `is_default`；每个 Agent 必须显式保存 `model_id`，不存在平台默认模型回退；模型调用只允许 OPENAI 兼容协议。
 
 - [RULE-002] 模型实时容量/调度/租约由 Runtime 的 Redis 同租户 hash tag Lua 原子实现；所有脚本访问的 key 必须由 contracts 显式列入 KEYS 且同 slot，脚本内不得动态拼 key；PG 保留模型配置、凭据、不可变审计与精简 model_call_evidence，renew 不写 PG；attempt 幂等只保证至 max(settled_at+最小保留期, deadline+结算宽限)，不得用更晚 deadline 延长或超原 deadline 新预占；Redis 控制态丢失必须按 READ COMMITTED 配置行恢复栅栏与两个 PG 读取集合重建，PG 终态提交前必须校验身份/状态/证据合法，不能依赖提交后的 Lua 拒绝来阻止污染。
+
+- [RULE-003] 模型执行快照中的凭据版本必须来自实际凭据记录（model_credential.revision）；模型池成员关系版本（model_deployment.revision）不得替代凭据版本。凭据冻结引用解析与 API-09 版本校验必须使用同一凭据版本事实源。
 
 ## Conventions
 
@@ -42,3 +44,5 @@ await runtime_model_gateway.probe(model)  # Runtime 侧实现，Console 批量�
 ## Applied Deltas
 
 - {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-002#DELTA-001","op":"add","rule":"RULE-002","payload_sha256":"d3fc4ea115fee63282ed77765ba6c5f08fb4d97d8a46ce7169c720ba92c5e9e7","at":"2026-12-18T17:59:03.847Z"}
+
+- {"source":"2026-12-19/scheduled-task-hardening/scheduled-task-hardening.md#TASK-002#DELTA-001","op":"add","rule":"RULE-003","payload_sha256":"0125b07021802f8d7a4fdebf754c651fc2390e72f684f577023f3caf9fd8ef7d","at":"2026-12-19T13:15:15.523Z"}

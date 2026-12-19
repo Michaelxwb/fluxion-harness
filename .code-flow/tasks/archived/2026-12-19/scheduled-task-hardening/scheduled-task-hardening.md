@@ -839,6 +839,7 @@
 
 - [2026-12-19] created
 - [2026-12-18T18:53:04.158Z] started tests=70bfcedbd59f
+- [2026-12-19T11:07:19.531Z] reopen: 修复配额锁快照、轮询失败重试和事务范围
 
 ### Verification
 
@@ -846,6 +847,8 @@
 
 ---
 - 2026-12-18T19:01:17.484Z PASS commands=1/1 executed=1 deduped=0 elapsed=21023ms tests=70bfcedbd59f head=cc59107c88f9 dirty=1
+  - schedule-channel-precheck PASS exit=0
+- 2026-12-19T11:15:56.700Z PASS commands=1/1 executed=1 deduped=0 elapsed=29432ms tests=70bfcedbd59f head=830fd692f861 dirty=1
   - schedule-channel-precheck PASS exit=0
 ## TASK-012: FEAT-11 维护循环 Redis leader 与 PG 跨周期降级、连接安全与扫描指标
 
@@ -1270,6 +1273,7 @@
 - [2026-12-19] created
 - [2026-12-18T20:52:28.944Z] started tests=ba40fe96d422
 - [2026-12-19] 真实 A/B 门禁采集与证据驱动优化：拆分领取 SQL（正常到期 vs 空 revision 坏行，避免坏行部分索引拖累）、合并权威配额与重叠查询/预检聚合、批读 Revision/渠道、Fire+Execution 单语句插入、SchedulerLoop 短事务串行化（Console 准入仍并发）、最近 Fire 去除冗余 id tiebreaker；gate manifest/raw/真实 EXPLAIN/迁移回滚/证据摘要写入 `baseline/`、`evidence/task-017-performance-gate-evidence.json`、`evidence/task-017-migration-rollback.json`、`evidence/task-017-gate-junit.xml`
+- [2026-12-19T11:16:02.990Z] reopen: 统一基线与候选采集条件，核验调度 IO 和并发修复
 
 ### Verification
 
@@ -1279,6 +1283,9 @@
 - 2026-12-18T21:29:13.574Z PASS commands=2/2 executed=2 deduped=0 elapsed=13827ms tests=ba40fe96d422 head=b7754546f683 dirty=1
   - perf-gate-scheduled-hardening PASS exit=0
   - gate-comparator-synthetic PASS exit=0
+- 2026-12-19T12:23:27.373Z FAIL commands=0/2 executed=1 deduped=0 elapsed=113ms tests=ba40fe96d422 head=830fd692f861 dirty=1
+  - perf-gate-scheduled-hardening FAIL exit=1
+  - gate-comparator-synthetic NOT-RUN
 ## TASK-018: 最终功能验收（真实模型、自然触发、更新 Key、场景与证据收口）
 
 - **Status**: done
@@ -1341,6 +1348,7 @@
 - [2026-12-18T22:08:00Z] executed all 22 scenarios on real local dev stack + isolated real-PG/Redis test tenants; evidence manifest `evidence/scheduled-task-hardening-acceptance-manifest.json`; 496 automated integration tests PASS (9 batches), plus 27 code-fix regression tests PASS; real S-01 period CRON 3 natural fires (credential revision 3->4, member revision follows credential, weight 1->7, summary DeepSeek model actually called with `context-summary-1.txt` artifact + `context_compaction_total{layer="summary",status="FIRED"}`), real S-13 no-summary path (credential 4->5, weight 7->9), real S-02 disabled-model SKILL/REMINDER completed + AGENTIC rejected `MODEL_DISABLED`; TASK-017 11-gate verifier + migration + config inventory (4 passed) checked; verifier `--self-test` PASSED negative cases; dev platform settings, summary deployment, model enabled and both valid keys restored (`evidence/task-018-dev-restore.json`).
 - [2026-12-18T22:08:00Z] acceptance found and fixed two FEAT-02 real-path gaps: session-message source_event_seq retained for Worker summary material (`session_context.py`), and API-09 Task owner gate allows the snapshot's frozen summary model in addition to the main model (`runtime_credentials.py`); regression tests added and `docs/configuration-inventory.csv` regenerated (2 rows).
 - [2026-12-19T01:33:00Z] 真实企微端到端补充验收（第一阶段，证据 `evidence/wecom-e2e/`）：真实企微机器人连接、入站回复与主动 PUSH；通过真实企微完成 S-01（作者预览→确认→3 次自然触发→摘要真实调用→更新 Key→改权重→每条 PUSH 送达）、S-13（无摘要模型 3 次自然触发/凭据权重更新）、S-02（模型禁用 SKILL 执行并 PUSH）、S-04 非法 6 段 CRON 拒绝、S-06 失效路由准入失败、S-08 预览卡片、S-09 拒绝/过期确认、S-12 stdout 超限诊断与产物登记。发现真实缺陷：确认/拒绝工具回执经 artifact 信封外置后 `_receipt_message` 取不到 message，导致动作成功却回 `MODEL_EMPTY_REPLY`；已修复 `executor.py` 并添加信封形状回归测试（`test_run_empty_reply.py` 6 passed）且企微复验显示本地化回执/COMPLETED。其余故障注入/多副本/导出矩阵仍为 TASK-018 自动化证据，尚待继续真实企微 E2E 收口。
+- [2026-12-19T12:23:33.790Z] reopen: S-11 真实严格性能门禁失败，撤销旧验收通过状态
 
 ### Verification
 
