@@ -22,11 +22,12 @@ import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
+from muad_agent_core.tools.outcome import visible_nul
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common.db_counters import db_stage_scope
@@ -63,6 +64,7 @@ from ..metrics import (
     EVENT_BATCH_SEQ_SECONDS,
     EVENT_BATCH_SIZE,
     EVENT_BATCH_WAIT_SECONDS,
+    NUL_REPLACEMENTS_TOTAL,
     record_counter,
     record_gauge,
     record_latency,
@@ -142,6 +144,72 @@ class _RunFence:
     deadline_at: datetime | None
 
 
+def _safe_value(value: object, key: str = "") -> tuple[object, int]:
+    if isinstance(value, str):
+        count = value.count("\x00")
+        if count and (key == "id" or key.endswith("_id")):
+            raise ValueError("NUL in event identifier")
+        return (visible_nul(value), count) if count else (value, 0)
+    if isinstance(value, dict):
+        return _safe_payload(value)
+    if isinstance(value, (list, tuple)):
+        items: list[object] = []
+        total = 0
+        for item in value:
+            clean, count = _safe_value(item, key)
+            items.append(clean)
+            total += count
+        if total:
+            return (tuple(items) if isinstance(value, tuple) else items), total
+    return value, 0
+
+
+def _safe_payload(payload: dict[str, object]) -> tuple[dict[str, object], int]:
+    """只复制受影响的分支。拒绝非法键，避免替换后覆盖用户已有的同名字段。"""
+    result = payload
+    total = 0
+    for key, value in payload.items():
+        if isinstance(key, str) and "\x00" in key:
+            raise ValueError("NUL in event key")
+        clean, count = _safe_value(value, key if isinstance(key, str) else "")
+        if count:
+            if result is payload:
+                result = payload.copy()
+            result[key] = clean
+            total += count
+    return result, total
+
+
+def _prepare_entry(entry: EventBatchEntry) -> EventBatchEntry:
+    context = {"run_id": str(entry.run_id), "event_type": entry.event_type}
+    try:
+        payload, count = _safe_payload(entry.payload)
+    except ValueError as exc:
+        logger.warning("event_nul_rejected", extra=context)
+        raise AppError(
+            ErrorCode.RUN_EVENT_PERSISTENCE_FAILED, data={"event_type": entry.event_type}
+        ) from exc
+    if not count:
+        return entry
+    record_counter(NUL_REPLACEMENTS_TOTAL, count, {"layer": "event"})
+    logger.warning("event_nul_sanitized", extra={**context, "nul_count": count})
+    return replace(entry, payload=payload)
+
+
+def _failure_context(batch: Sequence[_Pending], exc: BaseException) -> dict[str, object]:
+    """只记录驱动异常类型和 SQLSTATE，异常正文可能含整批 SQL 参数。"""
+    original = getattr(exc, "orig", exc)
+    driver = original.__cause__ or original
+    return {
+        "batch_size": len(batch),
+        "error_type": type(exc).__name__,
+        "driver_error_type": type(driver).__name__,
+        "sqlstate": getattr(original, "sqlstate", None) or getattr(driver, "sqlstate", None),
+        "run_ids": sorted({str(item.entry.run_id) for item in batch}),
+        "event_types": sorted({item.entry.event_type for item in batch}),
+    }
+
+
 class EventBatcher:
     """进程/事件循环级的跨 Run 批量写入器；`submit_group` 的 Future 在 commit 后完成。"""
 
@@ -175,7 +243,7 @@ class EventBatcher:
         """一次提交整个边界组；返回与 entries 一一对应的连续 seq。"""
         if self._closed:
             raise RuntimeError("event batcher is closed")
-        items = tuple(entries)
+        items = tuple(_prepare_entry(entry) for entry in entries)
         if not items:
             return ()
         future: asyncio.Future[tuple[int, ...]] = asyncio.get_running_loop().create_future()
@@ -277,7 +345,7 @@ class EventBatcher:
             self._fail_all(grouped, exc)
             logger.warning(
                 "event_batch_flush_failed",
-                extra={"batch_size": len(batch), "error_type": type(exc).__name__},
+                extra=_failure_context(batch, exc),
             )
         finally:
             self._finish(grouped)

@@ -893,3 +893,58 @@ async def test_b259_event_batch_rolls_back_all_sequences_on_insert_failure(
         assert await _delta_rows(first.run_id) == []
         assert await _delta_rows(second.run_id) == []
         assert await asyncio.gather(batcher.submit(first), batcher.submit(second)) == [1, 1]
+
+
+async def test_event_batch_nul_jsonb_replay_and_peer(durable_tenant: DurableTenant) -> None:
+    first = await _seed_batch_delta(durable_tenant, "original")
+    peer = await _seed_batch_delta(durable_tenant, "正常")
+    raw = "甲\x00乙\n\t\\u0000"
+    entry = replace(
+        first,
+        event_type="TOOL_CALL",
+        stream_type="tool.result",
+        source_event_id=uuid.uuid4(),
+        payload={"content": raw, "nested": [{"text": raw}, 3, False, None]},
+    )
+    async with _batch_writer(2) as batcher:
+        assert await asyncio.gather(batcher.submit(entry), batcher.submit(peer)) == [1, 1]
+    async with _batch_writer(1) as batcher:
+        assert await batcher.submit(entry) == 1
+    assert entry.payload["nested"][0]["text"] == raw
+    assert _texts(await _delta_rows(peer.run_id)) == "正常"
+    async with get_session_factory()() as session:
+        stored = await session.scalar(
+            sa.select(CanonicalEvent.payload_json).where(
+                CanonicalEvent.tenant_id == entry.tenant_id,
+                CanonicalEvent.run_id == entry.run_id,
+                CanonicalEvent.seq == 1,
+            )
+        )
+    expected = "甲␀乙\n\t\\u0000"
+    assert stored == {"content": expected, "nested": [{"text": expected}, 3, False, None]}
+
+
+async def test_nul_artifact_preview_preserves_original_bytes(tmp_path: Path) -> None:
+    from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
+
+    raw = "甲\x00乙\\u0000"
+    prepared = await ArtifactResultWriter(tmp_path).prepare_round(
+        tenant_id="test",
+        conversation_id=uuid.uuid4(),
+        run_id=uuid.uuid4(),
+        results=[("call", "execute", raw)],
+        preview_head_bytes=128,
+        preview_tail_bytes=0,
+    )
+    row = prepared.rows[0]
+    assert (tmp_path / row.storage_key).read_bytes() == raw.encode()
+    assert row.preview_text == prepared.references["call"]["preview"] == "甲␀乙\\u0000"
+
+
+def test_nul_payload_rejects_ambiguous_keys_and_identifiers() -> None:
+    from muad_agent_runtime.application.event_batcher import _safe_payload
+
+    with pytest.raises(ValueError, match="key"):
+        _safe_payload({"a\x00": 1, "a␀": 2})
+    with pytest.raises(ValueError, match="identifier"):
+        _safe_payload({"tool_call_id": "a\x00b"})

@@ -82,7 +82,8 @@ MSS 平台配置模型声明非空字符串字段 `login_sign_path`。MSSW HMAC 
 - 以 PR #42 前后的源码对比过客户端签名。旧网关验签路径以联调记录和目标环境为准。
 - 在基于 221792ec 的独立测试分支复跑声明测试，63 项通过。
 - 定向 pytest 共 63 项通过，包含真实测试 HTTP、隔离 PostgreSQL 和 Redis。Ruff 与三处实现文件的 mypy 检查通过。
-- 测试基于未提交工作区，声明测试未变更。真实 SIT 和生产只读联调待按 S-01、S-02 验收。
+- 测试基于未提交工作区，声明测试未变更。
+- [2026-12-12] 用户现场确认测试环境省略 `host_header` 可以登录。生产返回 HTTP 302 后，仅补充 `"host_header": "inner.sangfor.com.cn"` 即可获取 Session。只读业务查询结果本次未记录，见 S-01、S-02。
 - 2026-12-11T07:17:28.237Z PASS commands=1/1 executed=1 deduped=0 elapsed=43916ms tests=d9b13afceccc head=a652752ca293 dirty=1
   - mssw-login-signing PASS exit=0
 - 2026-12-11T07:23:11.281Z PASS commands=1/1 executed=1 deduped=0 elapsed=46263ms tests=d9b13afceccc head=221792ec229e dirty=1

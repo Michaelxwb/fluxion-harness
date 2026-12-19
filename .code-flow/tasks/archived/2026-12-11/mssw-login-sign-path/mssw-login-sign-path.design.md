@@ -4,17 +4,18 @@
 
 # MSSW 登录请求路径与签名路径分离设计
 
-> MOD-MSSW-LOGIN-SIGN-PATH-v0.4 · 2026-12-11 · 设计已确认
+> MOD-MSSW-LOGIN-SIGN-PATH-v0.5 · 2026-12-12 · 补录现场登录配置
 
 ## 1. 需求与范围
 
-依据 [PRD v0.5](mssw-login-sign-path.prd.md) 的 US-01、FEAT-01。同一版本的 `mss-session` Adapter 支持生产网关和 SIT 直连。配置入口是 Console「项目平台 → 编辑 → 配置 JSON」，沿用项目平台现有的配置 API 和存储。
+依据 [PRD v0.6](mssw-login-sign-path.prd.md) 的 US-01、FEAT-01。同一版本的 `mss-session` Adapter 支持生产网关和 SIT 直连。配置入口是 Console「项目平台 → 编辑 → 配置 JSON」，沿用项目平台现有的配置 API 和存储。
 
 ## 2. 配置契约
 
 | 字段 | 适用范围 | 行为 |
 | --- | --- | --- |
 | Base URL 与 `session_endpoint` | 登录 POST | 按现有 URL 校验及拼接规则构造请求地址。 |
+| `host_header` | 平台 HTTP 路由 | 指定 HTTP Host。连接地址仍取 Base URL。当前生产网关需要显式配置该字段。 |
 | `login_sign_path` | MSSW HMAC 登录 | 必填。原样作为 HMAC 的路径部分。 |
 | 省略 `login_sign_path` | MSSW HMAC 登录 | 执行期返回配置错误。 |
 
@@ -22,7 +23,7 @@
 
 ### SIT 直连
 
-Base URL 填该环境的直连地址。把下面字段合并进现有平台配置，保留环境使用的 Host、CSRF 和健康检查配置。
+Base URL 填该环境的直连地址。已验证的 SIT 入口可以省略 `host_header`。把下面字段合并进现有平台配置，保留环境使用的 CSRF 和健康检查配置。
 
 ```json
 {
@@ -35,16 +36,19 @@ Base URL 填该环境的直连地址。把下面字段合并进现有平台配�
 
 ### 生产网关
 
-Base URL 填生产网关地址。下例适用于 2026-11-23 联调记录中的旧网关验签口径，网关移除 `/gateway` 后仍保留服务名前缀用于验签。若当前生产由后端服务以短路径验签，`login_sign_path` 填服务端实际使用的 `/v1/certification/login_agent`。
+Base URL 填 `http://mssp-nginx.mss-pro:8200`，在配置 JSON 中合并以下字段。2026-12-12 现场验证使用短签名路径，缺少 `host_header` 时 Session 获取返回 HTTP 302，补齐后登录成功。
 
 ```json
 {
   "branch_tag": "MSSW-ADAPTER",
   "auth_mode": "hmac",
+  "host_header": "inner.sangfor.com.cn",
   "session_endpoint": "/gateway/mss-auth-acl-service/v1/certification/login_agent",
-  "login_sign_path": "/mss-auth-acl-service/v1/certification/login_agent"
+  "login_sign_path": "/v1/certification/login_agent"
 }
 ```
+
+其他网关入口的 `login_sign_path` 以该入口的验签口径为准。2026-11-23 联调材料中带服务名的验签路径保留为历史案例。
 
 ## 3. 技术设计
 

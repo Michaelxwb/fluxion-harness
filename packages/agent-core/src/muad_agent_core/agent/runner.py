@@ -73,6 +73,7 @@ from ..tools.outcome import (
     FailureArtifactRef,
     RetryDisposition,
     tool_exception_outcome,
+    visible_nul,
 )
 from ..tools.pipeline import (
     PreparedToolCall,
@@ -1425,39 +1426,16 @@ class AgentRunner:
         结果：canonical 回合必须始终是「assistant 声明 + 每个声明的 tool 结果」的完整单元，
         否则 checkpoint 的完整回合校验和后续历史重建都会看到孤儿声明。
         """
-        if not executed:
-            for call in unexecuted:
-                await self._notify_tool_completed(
-                    state,
-                    call.call_id,
-                    call.tool_name,
-                    "ERROR",
-                    TOOL_BUDGET_EXHAUSTED,
-                    tool_exception_outcome(
-                        code="TOOL_BUDGET_EXHAUSTED",
-                        message=TOOL_BUDGET_EXHAUSTED,
-                        retryable=False,
-                    ),
-                )
-            return
         results = [item[3].result for item in executed]
-        if self._round_results is not None:
+        if results and self._round_results is not None:
             replaced = await self._round_results_or_inline(tuple(results))
             if replaced is not None:
                 results = list(replaced)
         for (index, call_id, name, outcome), result in zip(
             executed, results, strict=True
         ):
-            messages[index] = replace(messages[index], content=result.content)
-            completed = replace(
-                completed_from_result(outcome.call, result, outcome.status),
-                handler_entered=outcome.handler_entered,
-                attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
-                read_scope=(
-                    outcome.prepared.read_operation.scope
-                    if outcome.prepared and outcome.prepared.read_operation else None
-                ),
-            )
+            completed = self._inline_completion(outcome, result)
+            messages[index] = replace(messages[index], content=completed.content)
             await self._notify_tool_completed(
                 state,
                 call_id,
@@ -1480,6 +1458,23 @@ class AgentRunner:
                     retryable=False,
                 ),
             )
+
+    @staticmethod
+    def _inline_completion(outcome: _CallOutcome, result: ToolResult) -> ToolCompleted:
+        # 外置完成后再处理内联结果（包括外置失败回退），不改变原始产物字节。
+        nul_count = result.content.count("\x00")
+        if nul_count:
+            result = replace(result, content=visible_nul(result.content))
+        return replace(
+            completed_from_result(outcome.call, result, outcome.status),
+            nul_count=nul_count,
+            handler_entered=outcome.handler_entered,
+            attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
+            read_scope=(
+                outcome.prepared.read_operation.scope
+                if outcome.prepared and outcome.prepared.read_operation else None
+            ),
+        )
 
     async def _round_results_or_inline(
         self, results: Sequence[ToolResult]
