@@ -72,6 +72,8 @@ class DockerBwrapRunner:
             "seccomp=unconfined",
             "--security-opt",
             "apparmor=unconfined",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
             "--platform",
             "linux/amd64",
         ]

@@ -333,6 +333,8 @@ def _run_in_sandbox(image: str, command: Sequence[str]) -> subprocess.CompletedP
         "10001:10001",
         "--security-opt",
         "seccomp=unconfined",
+        "--security-opt",
+        "apparmor=unconfined",
         "--entrypoint",
         "sh",
         image,

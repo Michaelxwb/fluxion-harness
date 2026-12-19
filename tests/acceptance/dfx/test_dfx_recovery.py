@@ -813,7 +813,8 @@ def test_b03_schedule_misfire_skip_and_once_terminal(
         http,
         live_stack,
         name=f"dfx-recovery-cron-{uuid.uuid4().hex[:8]}",
-        schedule={"type": "CRON", "cron": "*/5 * * * *", "timezone": "UTC"},
+        # 闰日 cron：下一次计划槽远在未来，避免最近槽落在 misfire_grace_sec 内被当成正常触发。
+        schedule={"type": "CRON", "cron": "0 0 29 2 *", "timezone": "UTC"},
         route=SCHEDULE_ROUTE,
     )
     cron_id = uuid.UUID(str(cron["schedule_id"]))

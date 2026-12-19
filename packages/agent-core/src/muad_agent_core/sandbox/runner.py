@@ -317,6 +317,17 @@ async def _execute(
 ) -> SandboxResult:
     started = time.monotonic()
     argv = tuple(command)
+    if spec.cancel_event is not None and spec.cancel_event.is_set():
+        raise SandboxCancelled(
+            "sandbox execution was cancelled before start",
+            result=SandboxResult(
+                exit_code=None,
+                stdout="",
+                stderr="",
+                duration_ms=0,
+                terminated_by_host=True,
+            ),
+        )
     try:
         process = await asyncio.create_subprocess_exec(
             *argv,
