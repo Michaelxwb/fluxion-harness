@@ -39,8 +39,7 @@ from muad_contracts import (
 )
 from muad_contracts.platform_settings import TaskSettings
 from muad_logging import get_logger
-from sqlalchemy import select, true
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import insert, select, text, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -117,6 +116,7 @@ class FireOutcome:
     result: str = WRITE_FIRE_WRITTEN
     fires: tuple[WrittenFire, ...] = ()
     execution_id: uuid.UUID | None = None
+    claimed_lease_token: str | None = None
 
 
 def _entry_skip_reason(entry: PlanEntry) -> SkipReason:
@@ -186,6 +186,8 @@ async def write_fire(
     deadline_at: datetime | None = None,
     lease_token: str,
     precheck_reason: SkipReason | None = None,
+    lease_sec: int = 0,
+    claim_token: str | None = None,
 ) -> FireOutcome:
     """在一个事务里写入整份计划；调用方负责提交/回滚。"""
     schedule = await session.scalar(
@@ -231,13 +233,17 @@ async def write_fire(
             policy=policy,
             quota=quota,
         )
-        if checked_at is not None and _checked_lease_lost(
-            schedule,
-            revision_id=revision.id,
-            lease_token=lease_token,
-            checked_at=checked_at,
-        ):
-            return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        if checked_at is not None:
+            if lease_token:
+                if _checked_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    checked_at=checked_at,
+                ):
+                    return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+            elif _active_lease_held(schedule, checked_at):
+                return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
         if denied is None:
             increment(SCHEDULE_PRECHECK_RACED_METRIC)
             logger.info(
@@ -248,7 +254,30 @@ async def write_fire(
                     reason=str(precheck_reason),
                 ),
             )
-            return FireOutcome(result=PRECHECK_RACED_ALLOW)
+            if lease_token:
+                return FireOutcome(result=PRECHECK_RACED_ALLOW)
+            if not claim_token or lease_sec <= 0:
+                raise ValueError(
+                    "precheck raced allow needs a claim token and lease budget"
+                )
+            await session.execute(
+                text(
+                    "UPDATE task.task_schedule "
+                    "SET fire_lease_owner = :token, "
+                    "fire_lease_until = statement_timestamp() + "
+                    "(CAST(:lease_sec AS bigint) * interval '1 second') "
+                    "WHERE id = :schedule_id AND tenant_id = :tenant_id"
+                ),
+                {
+                    "token": claim_token,
+                    "lease_sec": lease_sec,
+                    "schedule_id": schedule.id,
+                    "tenant_id": schedule.tenant_id,
+                },
+            )
+            return FireOutcome(
+                result=PRECHECK_RACED_ALLOW, claimed_lease_token=claim_token
+            )
         fire_skip_reason = denied
     elif fire_entry is not None and admission is not None and admission.accepted:
         denied, checked_at = await _authoritative_skip(
@@ -259,26 +288,35 @@ async def write_fire(
             policy=policy,
             quota=quota,
         )
-        if checked_at is not None and _checked_lease_lost(
-            schedule,
-            revision_id=revision.id,
-            lease_token=lease_token,
-            checked_at=checked_at,
-        ):
-            return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        if checked_at is not None:
+            if lease_token:
+                if _checked_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    checked_at=checked_at,
+                ):
+                    return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+            elif _active_lease_held(schedule, checked_at):
+                return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
         if denied is not None:
             fire_skip_reason = denied
     else:
         # 非 FIRE 计划或准入失败没有权威配额查询：单独取锁后 PG 时间复核租约。
         lock_checked_at = await database_now(session)
-        if not _lease_matches(schedule, lease_token=lease_token, at=lock_checked_at):
-            _record_lease_lost(
-                schedule,
-                revision_id=revision.id,
-                lease_token=lease_token,
-                reason="LOCK_FENCE",
-            )
-            return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        if lease_token:
+            if not _lease_matches(
+                schedule, lease_token=lease_token, at=lock_checked_at
+            ):
+                _record_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    reason="LOCK_FENCE",
+                )
+                return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        elif _active_lease_held(schedule, lock_checked_at):
+            return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
         if fire_entry is not None:
             if admission is None:
                 raise ValueError("a FIRE plan requires an admission outcome or precheck reason")
@@ -342,10 +380,11 @@ async def write_fire(
 
     written: list[WrittenFire] = []
     execution_id: uuid.UUID | None = None
+    new_entities: set[tuple[str, EntityType, uuid.UUID]] = set()
     for entry, fire_id, fire, status, skip_reason, error in prepared:
         if status is FireStatus.CREATED:
             assert admission is not None
-            inserted_execution_id = await _insert_execution(
+            inserted_execution_id, execution_trace_id = await _insert_execution(
                 session,
                 schedule=schedule,
                 revision=revision,
@@ -357,6 +396,10 @@ async def write_fire(
                 deadline_at=deadline_at,
             )
             execution_id = inserted_execution_id
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire_id))
+            new_entities.add(
+                (schedule.tenant_id, EntityType.EXECUTION, inserted_execution_id)
+            )
             event_seeds.extend(
                 [
                     TaskEventSeed(
@@ -380,6 +423,7 @@ async def write_fire(
                             "schedule_id": str(schedule.id),
                             "scheduled_at": _iso(entry.scheduled_at),
                         },
+                        trace_id=execution_trace_id,
                         occurred_at=now,
                     ),
                 ]
@@ -394,6 +438,7 @@ async def write_fire(
             )
         elif status is FireStatus.FAILED_ADMISSION:
             assert error is not None and fire is not None
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire.id))
             event_seeds.append(
                 TaskEventSeed(
                     tenant_id=schedule.tenant_id,
@@ -419,6 +464,7 @@ async def write_fire(
             )
         else:
             assert skip_reason is not None and fire is not None
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire.id))
             payload: dict[str, Any] = {
                 "skip_reason": str(skip_reason),
                 "scheduled_at": _iso(entry.scheduled_at),
@@ -479,7 +525,7 @@ async def write_fire(
         )
 
     await _log_plan_entries(schedule, plan, revision, now)
-    await append_events(session, event_seeds)
+    await append_events(session, event_seeds, new_entities=tuple(new_entities))
     return FireOutcome(
         result=WRITE_FIRE_WRITTEN,
         fires=tuple(written),
@@ -498,6 +544,14 @@ def _base_fence_matches(
         and not schedule.is_deleted
         and schedule.current_revision_id == revision_id
         and schedule.next_fire_at == expected_next_fire_at
+    )
+
+
+def _active_lease_held(schedule: TaskSchedule, at: datetime) -> bool:
+    return bool(
+        schedule.fire_lease_owner
+        and schedule.fire_lease_until is not None
+        and schedule.fire_lease_until > at
     )
 
 
@@ -676,7 +730,7 @@ async def _insert_fire(
     try:
         fire = (
             await session.execute(
-                pg_insert(ScheduleFire)
+                insert(ScheduleFire)
                 .values(
                     id=uuid.uuid4(),
                     tenant_id=schedule.tenant_id,
@@ -712,7 +766,7 @@ async def _insert_execution(
     admission: AdmissionOutcome,
     task_defaults: TaskSettings,
     deadline_at: datetime | None,
-) -> uuid.UUID:
+) -> tuple[uuid.UUID, str | None]:
     """同一语句插入终态 Fire 与 Execution（循环 FK 在语句末检查）。"""
     scheduled_at = to_utc(entry.scheduled_at)
     execution_values = _execution_values(
@@ -743,20 +797,20 @@ async def _insert_execution(
     }
     try:
         fire_cte = (
-            pg_insert(ScheduleFire)
+            insert(ScheduleFire)
             .values(**fire_values)
             .returning(ScheduleFire.id)
             .cte("inserted_fire")
         )
         execution_cte = (
-            pg_insert(TaskExecution)
+            insert(TaskExecution)
             .values(**execution_values)
-            .returning(TaskExecution.id)
+            .returning(TaskExecution.id, TaskExecution.trace_id)
             .cte("inserted_execution")
         )
         row = (
             await session.execute(
-                select(fire_cte.c.id, execution_cte.c.id).select_from(
+                select(fire_cte.c.id, execution_cte.c.id, execution_cte.c.trace_id).select_from(
                     fire_cte.join(execution_cte, true())
                 )
             )
@@ -765,7 +819,7 @@ async def _insert_execution(
         raise FireConflict("FIRE_EXECUTION") from exc
     if row[0] != fire_id or row[1] != execution_id:
         raise RuntimeError("fire/execution insert returned unexpected identities")
-    return execution_id
+    return execution_id, row[2]
 
 
 def _execution_values(
@@ -949,12 +1003,17 @@ async def resolve_fire_conflict(
         ):
             return WRITE_FIRE_SUPERSEDED
         checked_at = await database_now(session)
+        lease_ok = (
+            _lease_matches(schedule, lease_token=lease_token, at=checked_at)
+            if lease_token
+            else not _active_lease_held(schedule, checked_at)
+        )
         if not (
             schedule.status == str(ScheduleStatus.ACTIVE)
             and not schedule.is_deleted
             and schedule.current_revision_id == revision_id
             and schedule.next_fire_at == expected_next_fire_at
-            and _lease_matches(schedule, lease_token=lease_token, at=checked_at)
+            and lease_ok
         ):
             return WRITE_FIRE_SUPERSEDED
         schedule.status = str(ScheduleStatus.NEEDS_ATTENTION)

@@ -46,19 +46,24 @@ async def test_claim_batch_sets_pg_lease_and_blocks_second_claim(
 ) -> None:
     seeded = [await seed(tenant, next_fire_at=SLOT) for _ in range(3)]
     loop = loop_for(tenant, MaterialsClient(materials_for()))
+    loop._owner = "worker-" + "x" * 128
     moment = SLOT + timedelta(seconds=1)
 
-    claimed = await loop._claim_due_schedules(moment, limit=10)  # noqa: SLF001
+    scanned = await loop._scan_due_schedules(moment, limit=10)  # noqa: SLF001
+    assert len(scanned) == 3 and all(item.lease_token == "" for item in scanned)
+    updated = {item.id: (await fetch_schedule(tenant, item.id)).update_time for item in scanned}
+    claimed = await loop._claim_due_candidates(scanned, moment)  # noqa: SLF001
     assert len(claimed) == 3
     tokens = {item.lease_token for item in claimed}
     assert len(tokens) == 1 and len(next(iter(tokens))) <= 128
     for due in claimed:
         row = await fetch_schedule(tenant, due.id)
+        assert row.update_time == updated[due.id]
         assert row.fire_lease_owner == due.lease_token
         assert row.fire_lease_until is not None
         assert row.fire_lease_until > moment
 
-    assert await loop._claim_due_schedules(moment, limit=10) == []  # noqa: SLF001
+    assert await loop._scan_due_schedules(moment, limit=10) == []  # noqa: SLF001
 
     first = seeded[0]
     async with tenant.session_factory() as session, session.begin():
@@ -67,8 +72,9 @@ async def test_claim_batch_sets_pg_lease_and_blocks_second_claim(
             .where(TaskSchedule.id == first.schedule_id)
             .values(fire_lease_until=sa.text("statement_timestamp() - interval '1 second'"))
         )
-    reclaimed = await loop._claim_due_schedules(moment, limit=10)  # noqa: SLF001
-    assert [item.id for item in reclaimed] == [first.schedule_id]
+    reclaimed_scan = await loop._scan_due_schedules(moment, limit=10)  # noqa: SLF001
+    assert [item.id for item in reclaimed_scan] == [first.schedule_id]
+    reclaimed = await loop._claim_due_candidates(reclaimed_scan, moment)  # noqa: SLF001
     assert reclaimed[0].lease_token != claimed[0].lease_token
 
 
@@ -78,13 +84,13 @@ async def test_run_due_limits_each_claim_to_admission_concurrency(
     seeded = [await seed(tenant, next_fire_at=SLOT) for _ in range(5)]
     loop = loop_for(tenant, MaterialsClient(materials_for()))
     limits: list[int] = []
-    original = loop._claim_due_schedules  # noqa: SLF001
+    original = loop._scan_due_schedules  # noqa: SLF001
 
-    async def spy(moment: datetime, *, limit: int):
+    async def spy(moment: datetime, *, limit: int, **kwargs):
         limits.append(limit)
-        return await original(moment, limit=limit)
+        return await original(moment, limit=limit, **kwargs)
 
-    monkeypatch.setattr(loop, "_claim_due_schedules", spy)
+    monkeypatch.setattr(loop, "_scan_due_schedules", spy)
     loop._settings = loop._settings.model_copy(  # noqa: SLF001
         update={"scheduler_batch_size": 5, "scheduler_admission_concurrency": 2}
     )

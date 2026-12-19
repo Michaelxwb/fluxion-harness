@@ -284,7 +284,6 @@ def _write_fixture(tmp_path: Path, *, overrides: dict[str, Any] | None = None) -
     ]
     _write_json(root / "baseline-manifest.json", base_manifest)
 
-    opt_root = root
     artifacts: list[str] = []
     cand_scenarios: dict[str, dict[str, Any]] = {}
     scenario_entries: list[dict[str, Any]] = []
@@ -308,7 +307,9 @@ def _write_fixture(tmp_path: Path, *, overrides: dict[str, Any] | None = None) -
 
     plans = {
         "claim_query": "Actual Rows 1 Execution Time 0.1 ms Index Scan using ix_task_schedule_due",
-        "claim_query_null_revision": "Actual Rows 1 Execution Time 0.1 ms Index Scan using ix_task_schedule_invalid",
+        "claim_query_null_revision": (
+            "Actual Rows 1 Execution Time 0.1 ms Index Scan using ix_task_schedule_invalid"
+        ),
         "last_fire_query": "Actual Rows 1 Shared Hit Blocks 2 Index Scan using uq_schedule_fire_occurrence",
         "quota_count_query": "Actual Rows 1 Index Scan using ix_task_schedule_owner",
         "draft_read_query": "Actual Rows 1 Index Scan using uq_task_schedule_draft_idempotency",
@@ -530,6 +531,7 @@ def test_gate_rejects_io_regression(gate: Any, tmp_path: Path) -> None:
     _rewrite_artifact(tmp_path / "baseline", manifest, "optimized/raw/same_user_burst.json", doc)
     errors, _ = gate.validate_manifest(manifest)
     assert any("scenario same_user_burst regression" in error for error in errors)
+    assert not any("same_moment_batch_latency regression" in error for error in errors)
 
 
 def test_gate_rejects_skip_console_calls(gate: Any, tmp_path: Path) -> None:

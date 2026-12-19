@@ -231,10 +231,46 @@ async def test_precheck_batch_groups_quota_and_overlap_in_constant_queries(
     assert reasons[open_agentic.schedule_id] is SkipReason.QUOTA
     assert reasons[allowed.schedule_id] is None
     assert reasons[overlapped.schedule_id] is SkipReason.OVERLAP
-    assert len(statements) == 2, f"批次预检应为常数条 SQL，实际 {len(statements)}"
+    assert len(statements) == 1, f"批次预检应为单条 SQL，实际 {len(statements)}"
     assert not any("pg_advisory" in statement for statement in statements)
     assert any("EXISTS" in statement.upper() for statement in statements)
-    assert any("VALUES" in statement.upper() for statement in statements)
+    assert any(
+        "VALUES" in statement.upper() or "JSONB_TO_RECORDSET" in statement.upper() for statement in statements
+    )
+
+
+async def test_precheck_without_owned_ids_counts_all_owner_schedules(
+    tenant: TenantContext,
+) -> None:
+    owner = uuid.uuid4()
+    prior = await seed(tenant, owner=owner, next_fire_at=SLOT)
+    target = await seed(tenant, owner=owner, next_fire_at=SLOT)
+    await _add_fire(
+        tenant,
+        schedule_id=prior.schedule_id,
+        revision_id=prior.revision_id,
+        scheduled_at=SLOT - timedelta(hours=1),
+    )
+    quota = ScheduleQuota(
+        max_schedules_per_user=50,
+        min_schedule_interval_sec=60,
+        max_fires_per_day_per_user=1,
+        max_agentic_runs_per_day_per_user=100,
+        max_concurrent_agentic_executions_per_user=100,
+    )
+    candidate = PrecheckCandidate(
+        schedule_id=target.schedule_id,
+        tenant_id=tenant.tenant_id,
+        owner_user_id=owner,
+        timezone="UTC",
+        scheduled_at=SLOT,
+        mode="SKILL",
+        concurrency_policy=SchedulePolicy().concurrency_policy,
+        quota=quota,
+    )
+    async with tenant.session_factory() as session:
+        reasons = await precheck_fire_batch(session, [candidate])
+    assert reasons == {target.schedule_id: SkipReason.QUOTA}
 
 
 async def test_precheck_quota_denial_skips_console_and_writes_skipped_quota(
@@ -248,9 +284,7 @@ async def test_precheck_quota_denial_skips_console_and_writes_skipped_quota(
         scheduled_at=SLOT - timedelta(hours=1),
     )
     client = MaterialsClient(materials_for())
-    loop = loop_for(
-        tenant, client, settings_client=settings_with(max_fires_per_day_per_user=1)
-    )
+    loop = loop_for(tenant, client, settings_client=settings_with(max_fires_per_day_per_user=1))
 
     assert await loop.run_once(now=SLOT + timedelta(seconds=1)) is None
 
@@ -309,18 +343,17 @@ async def test_precheck_raced_allow_reuses_lease_and_never_commits_partial_plan(
         return {item.schedule_id: SkipReason.QUOTA for item in candidates}
 
     monkeypatch.setattr(service_module, "precheck_fire_batch", force_precheck_denial)
-    calls: list[tuple[str | None, str, str]] = []
+    calls: list[tuple[str | None, str, str, str | None]] = []
     original_write = fire_module.write_fire
 
     async def spy_write(session: Any, **kwargs: Any):
         outcome = await original_write(session, **kwargs)
         calls.append(
             (
-                None
-                if kwargs.get("precheck_reason") is None
-                else str(kwargs["precheck_reason"]),
+                None if kwargs.get("precheck_reason") is None else str(kwargs["precheck_reason"]),
                 kwargs["lease_token"],
                 outcome.result,
+                outcome.claimed_lease_token,
             )
         )
         return outcome
@@ -335,8 +368,10 @@ async def test_precheck_raced_allow_reuses_lease_and_never_commits_partial_plan(
     assert execution_id is not None
     assert len(client.calls) == 1, "预检竞争恢复后同一 claim 只需一次正式准入"
     assert len(calls) == 2
-    assert calls[0][0] == "QUOTA" and calls[0][1] == calls[1][1]
+    assert calls[0][0] == "QUOTA" and calls[0][1] == ""
     assert calls[0][2] == "PRECHECK_RACED_ALLOW"
+    claimed_token = calls[0][3]
+    assert claimed_token and calls[1][1] == claimed_token
     assert calls[1][0] is None and calls[1][2] == "WRITTEN"
     assert value(SCHEDULE_PRECHECK_RACED_METRIC) == raced_before + 1
 
@@ -381,9 +416,11 @@ async def test_normal_fire_writes_fire_and_execution_in_one_statement_without_up
 ) -> None:
     seeded = await seed(tenant, next_fire_at=SLOT)
     statements: list[str] = []
+    autocommit: list[bool] = []
 
     def capture(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
         statements.append(statement)
+        autocommit.append(_conn.get_execution_options().get("isolation_level") == "AUTOCOMMIT")
 
     engine = get_engine()
     sa.event.listen(engine.sync_engine, "before_cursor_execute", capture)
@@ -398,7 +435,55 @@ async def test_normal_fire_writes_fire_and_execution_in_one_statement_without_up
         for statement in statements
         if "inserted_fire" in statement and "inserted_execution" in statement
     ]
+    assert autocommit[0] and not any(autocommit[1:])
     assert len(combined) == 1
     assert not any("UPDATE task.schedule_fire" in statement for statement in statements)
     assert len(await fires(tenant, seeded.schedule_id)) == 1
     assert len(await executions(tenant, seeded.schedule_id)) == 1
+
+
+@pytest.mark.parametrize("entry", ["run_due", "run_once"])
+async def test_settings_fetch_releases_scan_connection(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    await seed(tenant, next_fire_at=SLOT)
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+    original = loop._task_settings
+    pool = get_engine().sync_engine.pool
+    initial = pool.checkedout()
+    observed: list[int] = []
+
+    async def fetch(tenant_id: str):
+        observed.append(pool.checkedout())
+        return await original(tenant_id)
+
+    monkeypatch.setattr(loop, "_task_settings", fetch)
+    await getattr(loop, entry)(now=SLOT)
+    assert observed == [initial]
+
+
+async def test_unleased_write_failure_does_not_keep_drain_running(
+    tenant: TenantContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seeded = await seed(tenant, next_fire_at=SLOT)
+    await _add_fire(
+        tenant,
+        schedule_id=seeded.schedule_id,
+        revision_id=seeded.revision_id,
+        scheduled_at=SLOT - timedelta(hours=1),
+    )
+    loop = loop_for(
+        tenant, MaterialsClient(materials_for()), settings_client=settings_with(max_fires_per_day_per_user=1)
+    )
+    attempts = 0
+
+    async def fail(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("injected write failure")
+
+    monkeypatch.setattr(loop, "_write_prepared", fail)
+    assert await loop.run_due(now=SLOT) == 0
+    assert attempts == 1
+    schedule = await fetch_schedule(tenant, seeded.schedule_id)
+    assert schedule.fire_lease_owner is None and schedule.next_fire_at == SLOT

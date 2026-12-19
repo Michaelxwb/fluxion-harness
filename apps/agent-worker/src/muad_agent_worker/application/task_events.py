@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from uuid import UUID
 from muad_logging import get_logger
 from muad_logging.redaction import redact_value
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..infrastructure.models.task import (
@@ -258,33 +260,47 @@ def _check_event_type(seed: TaskEventSeed) -> None:
         )
 
 
-async def append_events(session: AsyncSession, seeds: Sequence[TaskEventSeed]) -> list[TaskEvent]:
+async def append_events(
+    session: AsyncSession,
+    seeds: Sequence[TaskEventSeed],
+    *,
+    new_entities: Sequence[EntityKey] = (),
+) -> list[TaskEvent]:
     if not seeds:
         return []
     for seed in seeds:
         _check_event_type(seed)
-    keys = tuple((seed.tenant_id, seed.entity_type, seed.entity_id) for seed in seeds)
-    traces = await _lock_entities(session, keys)
-    floor = await _seq_floor(session, tuple(set(keys)))
+    keys = {(seed.tenant_id, seed.entity_type, seed.entity_id) for seed in seeds}
+    new_keys = set(new_entities)
+    for key in new_keys:
+        if key[1] not in _ENTITY_ROWS:
+            raise ValueError(f"entity type {key[1]} cannot be declared newly created")
+        if key not in keys:
+            raise ValueError("newly created entity has no event seed")
+    existing_keys = tuple(keys - new_keys)
+    traces = await _lock_entities(session, existing_keys) if existing_keys else {}
+    floor = await _seq_floor(session, existing_keys) if existing_keys else {}
     counters: dict[EntityKey, int] = {}
-    events: list[TaskEvent] = []
+    rows: list[dict[str, Any]] = []
     for seed in seeds:
         key = (seed.tenant_id, seed.entity_type, seed.entity_id)
         seq = counters.get(key, floor.get(key, 0)) + 1
         counters[key] = seq
-        event = TaskEvent(
-            tenant_id=seed.tenant_id,
-            entity_type=seed.entity_type.value,
-            entity_id=seed.entity_id,
-            seq=seq,
-            event_type=str(seed.event_type),
-            payload_json=redact_value(seed.payload),
-            occurred_at=seed.occurred_at or datetime.now(UTC),
-            trace_id=traces.get(key, seed.trace_id),
+        rows.append(
+            {
+                "id": uuid.uuid4(),
+                "tenant_id": seed.tenant_id,
+                "entity_type": seed.entity_type.value,
+                "entity_id": seed.entity_id,
+                "seq": seq,
+                "event_type": str(seed.event_type),
+                "payload_json": redact_value(seed.payload),
+                "occurred_at": seed.occurred_at or datetime.now(UTC),
+                "trace_id": traces.get(key, seed.trace_id),
+            }
         )
-        session.add(event)
-        events.append(event)
-    return events
+    await session.execute(pg_insert(TaskEvent).values(rows))
+    return [TaskEvent(**row) for row in rows]
 
 
 async def append_event(

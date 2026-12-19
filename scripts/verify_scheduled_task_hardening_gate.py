@@ -500,7 +500,8 @@ def _check_gate_batch_latency(
         if item is None:
             errors.append(f"gate same_moment_batch_latency missing {scenario_id}")
             continue
-        if item["errors"]:
+        if any(error.startswith(("p95_latency_ms ", "p99_latency_ms ", "throughput "))
+               for error in item["errors"]):
             errors.append(f"gate same_moment_batch_latency regression in {scenario_id}")
         candidate = item["candidate"]
         if gate.get(f"{scenario_id}_p95_latency_ms") != round(

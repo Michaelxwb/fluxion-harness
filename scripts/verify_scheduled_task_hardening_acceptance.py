@@ -71,6 +71,7 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 REQUIRED_SELF_TEST_CASES = (
     "failed_status", "env_blocked_status", "not_run_status",
     "missing_evidence", "missing_manifest", "secret_leak", "s12_kind_mismatch",
+    "s12_worker_task_mismatch",
 )
 
 
@@ -219,8 +220,13 @@ def _validate_s12_execution_export(
     tool_call_id = entry.get("tool_call_id")
     if not isinstance(execution_id, str) or not execution_id.strip():
         errors.append(f"{prefix}.execution_id missing")
-    if not isinstance(tool_call_id, str) or not tool_call_id.strip():
-        errors.append(f"{prefix}.tool_call_id missing")
+    if entry_name == "runtime":
+        if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+            errors.append(f"{prefix}.tool_call_id missing")
+    elif tool_call_id is not None and (
+        not isinstance(tool_call_id, str) or not tool_call_id.strip()
+    ):
+        errors.append(f"{prefix}.tool_call_id invalid")
     relative = entry.get("path")
     digest = entry.get("sha256")
     if not isinstance(relative, str) or not relative.strip():
@@ -256,17 +262,34 @@ def _validate_s12_execution_export(
         errors.append(f"{prefix} execution.kind must be {expected_kind}")
     failure_evidence = document.get("failure_evidence")
     failures = failure_evidence.get("failures") if isinstance(failure_evidence, Mapping) else None
+    def _matched_failure(record: object) -> bool:
+        if not isinstance(record, Mapping):
+            return False
+        if (
+            record.get("error_code") != "SKILL_STDOUT_LIMIT"
+            or record.get("output_truncated") is not True
+        ):
+            return False
+        if (
+            entry_name == "worker"
+            and record.get("source") == "TASK_EVENT"
+            and not record.get("tool_call_id")
+            and str(record.get("task_id") or "") == str(execution_id or "")
+        ):
+            return True
+        return bool(
+            isinstance(tool_call_id, str)
+            and tool_call_id.strip()
+            and str(record.get("tool_call_id") or "") == tool_call_id
+        )
+
     matched = isinstance(failures, list) and any(
-        isinstance(record, Mapping)
-        and record.get("error_code") == "SKILL_STDOUT_LIMIT"
-        and record.get("output_truncated") is True
-        and str(record.get("tool_call_id") or "") == str(tool_call_id or "")
-        for record in failures
+        _matched_failure(record) for record in failures
     )
     if not matched:
         errors.append(
             f"{prefix} must contain SKILL_STDOUT_LIMIT with output_truncated=true "
-            "linked to the entry tool_call_id"
+            "linked to the entry execution/tool_call_id"
         )
     return (str(execution_id or ""), str(tool_call_id or ""))
 
@@ -285,7 +308,7 @@ def _validate_s12_evidence(evidence: Mapping[str, Any], manifest_dir: Path, erro
         if runtime is not None and worker is not None:
             if runtime[0] == worker[0]:
                 errors.append("scenario S-12: runtime and worker execution ids must differ")
-            if runtime[1] == worker[1]:
+            if runtime[1] and worker[1] and runtime[1] == worker[1]:
                 errors.append("scenario S-12: runtime and worker tool_call_ids must differ")
     natural = evidence.get("natural_completion")
     if not isinstance(natural, Mapping) or natural.get("exit_code") != 0 or natural.get("completed") is not True:
@@ -810,33 +833,41 @@ def _self_test() -> int:
                     execution_exports = {}
                     for entry_name, execution_id, tool_call_id, execution_kind in (
                         ("runtime", "task-runtime-1", "call-skill-runtime", "RUN"),
-                        ("worker", "task-worker-1", "call-skill-worker", "TASK"),
+                        ("worker", "task-worker-1", None, "TASK"),
                     ):
                         relative = f".code-flow/evidence/S-12-{entry_name}-export.json"
                         export_path = root / relative
+                        failure = (
+                            {
+                                "tool_call_id": tool_call_id,
+                                "error_code": "SKILL_STDOUT_LIMIT",
+                                "output_truncated": True,
+                            }
+                            if tool_call_id is not None
+                            else {
+                                "source": "TASK_EVENT",
+                                "task_id": execution_id,
+                                "error_code": "SKILL_STDOUT_LIMIT",
+                                "output_truncated": True,
+                            }
+                        )
                         export_path.write_text(
                             json.dumps(
                                 {
                                     "execution": {"id": execution_id, "kind": execution_kind},
-                                    "failure_evidence": {
-                                        "failures": [
-                                            {
-                                                "tool_call_id": tool_call_id,
-                                                "error_code": "SKILL_STDOUT_LIMIT",
-                                                "output_truncated": True,
-                                            }
-                                        ]
-                                    },
+                                    "failure_evidence": {"failures": [failure]},
                                 }
                             ),
                             encoding="utf-8",
                         )
-                        execution_exports[entry_name] = {
+                        export_entry = {
                             "execution_id": execution_id,
-                            "tool_call_id": tool_call_id,
                             "path": relative,
                             "sha256": _sha256(export_path),
                         }
+                        if tool_call_id is not None:
+                            export_entry["tool_call_id"] = tool_call_id
+                        execution_exports[entry_name] = export_entry
                     evidence.update(
                         {
                             "runtime_execution_observed": True,
@@ -1020,7 +1051,22 @@ def _self_test() -> int:
                         entry["evidence"] = "scenarios/S-12.json"
                         entry["evidence_sha256"] = _sha256(scenario_path)
 
+            def mutate_s12_worker_task(m: dict[str, Any]) -> None:
+                doc = make_evidence("S-12")
+                export_path = evidence_dir / "S-12-worker-export.json"
+                export_doc = json.loads(export_path.read_text(encoding="utf-8"))
+                export_doc["failure_evidence"]["failures"][0]["task_id"] = "task-other"
+                export_path.write_text(json.dumps(export_doc), encoding="utf-8")
+                doc["evidence"]["execution_exports"]["worker"]["sha256"] = _sha256(export_path)
+                scenario_path = evidence_dir / "scenarios/S-12.json"
+                scenario_path.write_text(json.dumps(doc), encoding="utf-8")
+                for entry in m["scenarios"]:
+                    if entry["id"] == "S-12":
+                        entry["evidence"] = "scenarios/S-12.json"
+                        entry["evidence_sha256"] = _sha256(scenario_path)
+
             failures += negative("s12_kind_mismatch", mutate_s12_kind)
+            failures += negative("s12_worker_task_mismatch", mutate_s12_worker_task)
             failures += negative("secret_leak", inject_secret)
             status = "FAILED" if failures else "PASSED"
             summary = {"status": status, "cases": results, "errors": failures}

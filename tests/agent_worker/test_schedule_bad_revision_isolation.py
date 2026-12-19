@@ -70,18 +70,19 @@ async def _schedule_events(
     return list(rows)
 
 
-async def _metric_line(reason: str) -> str:
+def _invalid_count(reason: str) -> int:
     text = render_metrics()
     prefix = f'{SCHEDULE_INVALID_STATE_METRIC}{{reason="{reason}"}}'
     for line in text.splitlines():
         if line.startswith(prefix):
-            return line
-    return ""
+            return int(line.split()[-1])
+    return 0
 
 
 async def test_null_revision_rows_are_claimed_flagged_and_do_not_starve_healthy(
     tenant: TenantContext,
 ) -> None:
+    initial = _invalid_count("REVISION_MISSING")
     without_pointer = await _seed_schedule_without_revision(tenant, next_fire_at=None)
     with_pointer = await _seed_schedule_without_revision(
         tenant, next_fire_at=SLOT
@@ -89,6 +90,7 @@ async def test_null_revision_rows_are_claimed_flagged_and_do_not_starve_healthy(
     healthy = await seed(tenant, next_fire_at=SLOT)
     loop = loop_for(tenant, MaterialsClient(materials_for()))
 
+    loop._settings = loop._settings.model_copy(update={"scheduler_admission_concurrency": 1})
     processed = await loop.run_due(now=SLOT + timedelta(seconds=1))
 
     assert processed == 3
@@ -103,7 +105,7 @@ async def test_null_revision_rows_are_claimed_flagged_and_do_not_starve_healthy(
         assert [event.event_type for event in events] == ["NEEDS_ATTENTION"]
         assert events[0].payload_json["reason"] == "REVISION_MISSING"
         assert await fires(tenant, schedule_id) == []
-    assert (await _metric_line("REVISION_MISSING")).split()[-1] == "2"
+    assert _invalid_count("REVISION_MISSING") - initial == 2
     # 坏行已转 NEEDS_ATTENTION 并清指针/租约，同一 drain 不热循环。
     assert await loop.run_due(now=SLOT + timedelta(seconds=2)) == 0
 
