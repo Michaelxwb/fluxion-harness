@@ -210,7 +210,10 @@ def _signal_group(process: asyncio.subprocess.Process, sig: int) -> None:
     try:
         os.killpg(process.pid, sig)
     except ProcessLookupError:
-        return
+        try:
+            os.kill(process.pid, sig)
+        except ProcessLookupError:
+            return
     except OSError as exc:
         raise SandboxUnavailable(
             "sandbox process group signal failed", started=True

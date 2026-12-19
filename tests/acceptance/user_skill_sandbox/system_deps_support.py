@@ -205,7 +205,7 @@ def run_in_bwrap(
         "--platform",
         "linux/amd64",
         "--user",
-        "10001:10001",
+        f"{os.getuid()}:{os.getgid()}",
         "--security-opt",
         "seccomp=unconfined",
         "--security-opt",
