@@ -40,6 +40,7 @@ from muad_agent_worker.infrastructure.models.task import (  # noqa: E402
     TaskScheduleDraft,
     TaskScheduleRevision,
 )
+from muad_agent_worker.scheduler import service as scheduler_service  # noqa: E402
 from muad_agent_worker.scheduler.fire import (  # noqa: E402
     PRECHECK_RACED_ALLOW,
     WRITE_FIRE_LEASE_LOST,
@@ -58,6 +59,7 @@ from muad_common import SharedSettings  # noqa: E402
 from muad_common.leader_election import LeaderUnavailable, RedisLeaderElector  # noqa: E402
 from muad_contracts import SchedulePolicy  # noqa: E402
 from muad_contracts.platform_settings import default_platform_settings  # noqa: E402
+from sqlalchemy.dialects import postgresql  # noqa: E402
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
 
 from tests.acceptance.datastores import create_datastore, drop_datastore  # noqa: E402
@@ -116,57 +118,18 @@ async def _advisory_lock_free(database_url: str, key: str) -> bool:
         await conn.close()
 
 
-_CLAIM_TAIL_EXPLAIN_SQL = """
-UPDATE task.task_schedule s
-SET fire_lease_owner = $3,
-    fire_lease_until = statement_timestamp()
-        + (CAST($4 AS bigint) * interval '1 second'),
-    update_time = statement_timestamp()
-FROM candidates c
-WHERE s.id = c.id
-RETURNING s.id, s.tenant_id, s.agent_id, s.owner_user_id,
-          s.current_revision_id, s.next_fire_at, s.occurrence_count
-"""
-_CLAIM_DUE_EXPLAIN_SQL = (
-    """
-WITH candidates AS (
-    SELECT id
-    FROM task.task_schedule
-    WHERE status = 'ACTIVE'
-      AND is_deleted = false
-      AND current_revision_id IS NOT NULL
-      AND next_fire_at IS NOT NULL
-      AND next_fire_at <= $1
-      AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())
-    ORDER BY next_fire_at ASC, tenant_id ASC, id ASC
-    FOR UPDATE SKIP LOCKED
-    LIMIT $2
-)
-"""
-    + _CLAIM_TAIL_EXPLAIN_SQL
-)
-_CLAIM_INVALID_EXPLAIN_SQL = """
-WITH candidates AS (
-    SELECT id
-    FROM task.task_schedule
-    WHERE status = 'ACTIVE'
-      AND is_deleted = false
-      AND current_revision_id IS NULL
-      AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())
-    ORDER BY next_fire_at ASC NULLS FIRST, tenant_id ASC, id ASC
-    FOR UPDATE SKIP LOCKED
-    LIMIT $1
-)
-UPDATE task.task_schedule s
-SET fire_lease_owner = $2,
-    fire_lease_until = statement_timestamp()
-        + (CAST($3 AS bigint) * interval '1 second'),
-    update_time = statement_timestamp()
-FROM candidates c
-WHERE s.id = c.id
-RETURNING s.id, s.tenant_id, s.agent_id, s.owner_user_id,
-          s.current_revision_id, s.next_fire_at, s.occurrence_count
-"""
+def _claim_explain_sql(
+    *, moment: datetime, limit: int, token: str, lease_sec: int
+) -> str:
+    """Compile the production claim SQL (single source of truth) for EXPLAIN."""
+    compiled = scheduler_service._CLAIM_DUE_SQL.bindparams(
+        moment=moment, limit=limit, token=token, lease_sec=lease_sec
+    ).compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    return str(compiled)
+
+
 _LAST_FIRE_EXPLAIN_SQL = """
 SELECT s.id AS schedule_id
 FROM task.task_schedule s
@@ -344,17 +307,31 @@ async def _collect_candidate_explains(
             ):
                 schedule.current_revision_id = revision_id
         await pg_conn.execute("VACUUM (ANALYZE) task.task_schedule")
+        claim_sql = _claim_explain_sql(
+            moment=moment, limit=100, token="gate-explain-token", lease_sec=120
+        )
         await pg_conn.execute("BEGIN")
         try:
             results["claim_query"] = await _explain_claimed_fire_sql(
                 pg_conn,
                 explain_id="claim_query",
-                sql=_CLAIM_DUE_EXPLAIN_SQL,
-                params=(moment, 100, "gate-explain-token", 120),
+                sql=claim_sql,
+                params=(),
             )
         finally:
             await pg_conn.execute("ROLLBACK")
         async with factory() as session, session.begin():
+            # Move healthy due rows out of the way so the second plan exercises
+            # the invalid-row branch of the same production SQL statement.
+            await session.execute(
+                sa.update(TaskSchedule)
+                .where(
+                    TaskSchedule.tenant_id == claim_tenant,
+                    TaskSchedule.next_fire_at.is_not(None),
+                    TaskSchedule.next_fire_at <= moment,
+                )
+                .values(next_fire_at=moment + timedelta(hours=1))
+            )
             for index in range(2):
                 session.add(
                     TaskSchedule(
@@ -377,8 +354,8 @@ async def _collect_candidate_explains(
             results["claim_query_null_revision"] = await _explain_claimed_fire_sql(
                 pg_conn,
                 explain_id="claim_query_null_revision",
-                sql=_CLAIM_INVALID_EXPLAIN_SQL,
-                params=(100, "gate-explain-token", 120),
+                sql=claim_sql,
+                params=(),
             )
         finally:
             await pg_conn.execute("ROLLBACK")
@@ -912,14 +889,12 @@ async def _collect(output_dir: Path) -> dict[str, Any]:
                 path_kind=path_kind,
                 repeats=2,
                 tenant_prefix="gate-cand-",
-                align_due=True,
-                warmup_occurrences=True,
             )
             document["environment"] = environment
             document["source"] = source
             document["notes"] = (
-                "collected on isolated PostgreSQL/Redis stack; due moment aligned to "
-                "post-seed wall second so latency excludes seeding phase"
+                "collected on isolated PostgreSQL/Redis stack with the shared baseline "
+                "driver (aligned due, warmup, sequential single_low)"
             )
             relative = f"raw/{scenario_id}.json"
             registered = write_artifact(relative, document)
@@ -1068,15 +1043,7 @@ async def _collect(output_dir: Path) -> dict[str, Any]:
             "captured_at": datetime.now(UTC).isoformat(),
             "environment": environment,
             "source": source,
-            "policy": {
-                "min_repeats": 2,
-                "normalization": "per_processed_occurrence",
-                "io_tolerance_fraction": 0.0,
-                "latency_tolerance_fraction": 0.1,
-                "shared_buffer_reads_absolute_tolerance": 0.25,
-                "db_time_absolute_tolerance_ms": 0.35,
-                "throughput_tolerance_fraction": 0.45,
-            },
+            "policy_source": "baseline-manifest.json",
             "baseline_manifest": "baseline-manifest.json",
             "scenarios": scenario_entries,
             "explain": explain_entries,

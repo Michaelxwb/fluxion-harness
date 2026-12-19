@@ -462,12 +462,23 @@ def validate_manifest(manifest_path: Path) -> tuple[list[str], dict[str, Any] | 
         errors.append("manifest.policy missing")
     else:
         value = policy.get("min_repeats")
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 2:
             min_repeats = value
         else:
-            errors.append("manifest.policy.min_repeats invalid")
+            errors.append("manifest.policy.min_repeats must be >= 2")
         if policy.get("normalization") != "per_processed_occurrence":
             errors.append("manifest.policy.normalization unsupported")
+        # The baseline policy is the sole owner of the performance constraints.
+        if float(policy.get("io_tolerance_fraction", 0.0)) != 0.0:
+            errors.append("manifest.policy.io_tolerance_fraction must be 0")
+        if float(policy.get("throughput_tolerance_fraction", 0.0)) != 0.0:
+            errors.append("manifest.policy.throughput_tolerance_fraction must be 0")
+        if float(policy.get("latency_tolerance_fraction", 0.0)) > 0.1:
+            errors.append("manifest.policy.latency_tolerance_fraction too permissive")
+        if float(policy.get("shared_buffer_reads_absolute_tolerance", 0.0)) != 0.0:
+            errors.append("manifest.policy.shared_buffer_reads_absolute_tolerance must be 0")
+        if float(policy.get("db_time_absolute_tolerance_ms", 0.0)) != 0.0:
+            errors.append("manifest.policy.db_time_absolute_tolerance_ms must be 0")
     artifacts, artifact_errors = _check_artifact_index(manifest, manifest_dir)
     errors.extend(artifact_errors)
     scenarios_raw = manifest.get("scenarios")

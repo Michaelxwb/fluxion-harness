@@ -35,9 +35,7 @@ POLICY = {
     "normalization": "per_processed_occurrence",
     "io_tolerance_fraction": 0.0,
     "latency_tolerance_fraction": 0.1,
-    "throughput_tolerance_fraction": 0.3,
-    "shared_buffer_reads_absolute_tolerance": 0.25,
-    "db_time_absolute_tolerance_ms": 0.35,
+    "throughput_tolerance_fraction": 0.0,
 }
 SCENARIO_IDS = ("single_low", "same_user_burst", "multi_user_burst", "skip_quota")
 EXPLAIN_IDS = (
@@ -441,7 +439,7 @@ def _write_fixture(tmp_path: Path, *, overrides: dict[str, Any] | None = None) -
         "captured_at": "2026-12-19T00:00:00+00:00",
         "environment": CAND_ENV,
         "source": CAND_SOURCE,
-        "policy": POLICY,
+        "policy_source": "baseline-manifest.json",
         "baseline_manifest": "baseline-manifest.json",
         "scenarios": scenario_entries,
         "explain": explain_entries,
@@ -561,7 +559,7 @@ def test_gate_rejects_missing_gate_and_bad_plan(gate: Any, tmp_path: Path) -> No
 def test_gate_rejects_permissive_policy(gate: Any, tmp_path: Path) -> None:
     manifest = _write_fixture(tmp_path)
     data = json.loads(manifest.read_text(encoding="utf-8"))
-    data["policy"] = {**data["policy"], "throughput_tolerance_fraction": 0.9}
+    data["policy"] = {**POLICY, "throughput_tolerance_fraction": 0.9}
     _write_json(manifest, data)
     errors, _ = gate.validate_manifest(manifest)
     assert any("throughput_tolerance_fraction" in error for error in errors)
@@ -579,7 +577,7 @@ def test_gate_rejects_lease_outcome_mismatch(gate: Any, tmp_path: Path) -> None:
     assert any("lease_fencing_recheck" in error for error in errors)
 
 
-def test_comparator_supports_noise_floors_but_rejects_real_regression(
+def test_comparator_rejects_noise_and_real_regression(
     baseline_verifier: Any,
 ) -> None:
     base = _scenario("single_low", "normal", environment=BASE_ENV, source=BASE_SOURCE)
@@ -591,9 +589,6 @@ def test_comparator_supports_noise_floors_but_rejects_real_regression(
     strict_errors = baseline_verifier.compare_scenario_documents(base, noisy)
     assert any("shared_buffer_reads" in error for error in strict_errors)
     assert any("db_time_ms" in error for error in strict_errors)
-    assert (
-        baseline_verifier.compare_scenario_documents(base, noisy, policy=POLICY) == []
-    )
     degraded = copy.deepcopy(base)
     for repeat in degraded["repeats"]:
         repeat["normalized"]["wal_bytes"] *= 1.5

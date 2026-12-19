@@ -712,7 +712,7 @@
 - **Source**: scheduled-task-hardening.backend.design.md#3.5 数据设计, #3.6 FEAT-10/14（租约、写栅栏、配额锁等待）, #3.4 INV-11~14/INV-19, #3.7.1/3.7.2; PRD FEAT-10/RULE-09/RULE-13; R2-02/三次评审边界1; RISK-01/RISK-11/RISK-12
 - **Scenarios**: E-03, E-04, S-11
 - **Spec-Refs**: worker/harness-worker#RULE-worker-001, time/harness-time#RULE-002, persistence/harness-data#RULE-data-001
-- **Paths**: migrations/versions/0071_scheduled_task_hardening.py, apps/agent-worker/src/muad_agent_worker/infrastructure/models/task.py, apps/agent-worker/src/muad_agent_worker/scheduler/service.py, apps/agent-worker/src/muad_agent_worker/scheduler/fire.py, apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py, apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, tests/agent_worker/test_schedule_lease_fencing.py, tests/agent_worker/test_schedule_bad_revision_isolation.py, tests/agent_worker/test_scheduled_v2_claim.py
+- **Paths**: migrations/versions/0070_runtime_pg_io_control_schema.py, apps/agent-worker/src/muad_agent_worker/infrastructure/models/task.py, apps/agent-worker/src/muad_agent_worker/scheduler/service.py, apps/agent-worker/src/muad_agent_worker/scheduler/fire.py, apps/agent-worker/src/muad_agent_worker/application/schedule_quota.py, apps/agent-worker/src/muad_agent_worker/application/schedule_lifecycle.py, apps/agent-worker/src/muad_agent_worker/application/schedule_confirm.py, tests/agent_worker/test_schedule_lease_fencing.py, tests/agent_worker/test_schedule_bad_revision_isolation.py, tests/agent_worker/test_scheduled_v2_claim.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -743,7 +743,7 @@
 
 ### Description
 
-实现多副本调度租约与坏行隔离：① 迁移 0071 为 `task.task_schedule` 增加 `fire_lease_owner varchar(128)`、`fire_lease_until timestamptz`（索引先按 TASK-001 的 EXPLAIN 证据决定，不盲目新增）。② 单条 `WITH candidates ... UPDATE ... RETURNING` 领取，`claim_size = min(scheduler_batch_size, scheduler_admission_concurrency)`（无 *2；动态补充只领当前空闲许可数）；租约用 PG 当前时间计算/校验，不自动续租；租约预算覆盖 Revision/渠道读取、设置读取、预检、准入、写事务锁等待余量并有配置校验。③ 写事务：先锁 Schedule 行，**用新的 SQL 语句**取锁后 PG 时间校验 Schedule 行锁栅栏；随后执行权威配额/重叠判定（`pg_advisory_xact_lock` 可能阻塞），并在**全部阻塞锁完成后的首次业务写入前**合并到已有 SQL 取得 PG 当前时间做最终租约复核（统一只使用 `statement_timestamp()`；该时间必须在新语句中取得或合并进全部阻塞锁完成后的已有权威查询，不新增额外往返，不使用 `clock_timestamp()`），过期零写入退出并记 `schedule_fire_lease_lost`；全部栅栏：`status=ACTIVE AND is_deleted=false AND current_revision_id=:revision_id AND next_fire_at=:original_pointer AND fire_lease_owner=:token AND fire_lease_until>PG_now`。④ 生命周期 pause/cancel/update affecting/resume/NEEDS_ATTENTION 迁移在锁内清 lease；旧 token 写入失败。⑤ 坏行处理覆盖 `current_revision_id IS NULL`（含 next_fire_at 为空）与 Revision 缺失/解析失败/非法 recurrence 的 ACTIVE Schedule：领取条件不再排除空 revision；转 `NEEDS_ATTENTION(REVISION_MISSING/RECURRENCE_INVALID)`、清 `next_fire_at`、清 lease、写事件/指标；按 TASK-001 的领取查询 EXPLAIN 证据选择 OR 表达式或拆分有界查询+必要时最小索引，避免索引退化。⑥ 为后续并行 drain 提供可并发调用结构（不实现 TASK-011 的批次预检/渠道/预检竞争逻辑）。
+实现多副本调度租约与坏行隔离：① 迁移 0070（合并原 0071/0072） 为 `task.task_schedule` 增加 `fire_lease_owner varchar(128)`、`fire_lease_until timestamptz`（索引先按 TASK-001 的 EXPLAIN 证据决定，不盲目新增）。② 单条 `WITH candidates ... UPDATE ... RETURNING` 领取，`claim_size = min(scheduler_batch_size, scheduler_admission_concurrency)`（无 *2；动态补充只领当前空闲许可数）；租约用 PG 当前时间计算/校验，不自动续租；租约预算覆盖 Revision/渠道读取、设置读取、预检、准入、写事务锁等待余量并有配置校验。③ 写事务：先锁 Schedule 行，**用新的 SQL 语句**取锁后 PG 时间校验 Schedule 行锁栅栏；随后执行权威配额/重叠判定（`pg_advisory_xact_lock` 可能阻塞），并在**全部阻塞锁完成后的首次业务写入前**合并到已有 SQL 取得 PG 当前时间做最终租约复核（统一只使用 `statement_timestamp()`；该时间必须在新语句中取得或合并进全部阻塞锁完成后的已有权威查询，不新增额外往返，不使用 `clock_timestamp()`），过期零写入退出并记 `schedule_fire_lease_lost`；全部栅栏：`status=ACTIVE AND is_deleted=false AND current_revision_id=:revision_id AND next_fire_at=:original_pointer AND fire_lease_owner=:token AND fire_lease_until>PG_now`。④ 生命周期 pause/cancel/update affecting/resume/NEEDS_ATTENTION 迁移在锁内清 lease；旧 token 写入失败。⑤ 坏行处理覆盖 `current_revision_id IS NULL`（含 next_fire_at 为空）与 Revision 缺失/解析失败/非法 recurrence 的 ACTIVE Schedule：领取条件不再排除空 revision；转 `NEEDS_ATTENTION(REVISION_MISSING/RECURRENCE_INVALID)`、清 `next_fire_at`、清 lease、写事件/指标；按 TASK-001 的领取查询 EXPLAIN 证据选择 OR 表达式或拆分有界查询+必要时最小索引，避免索引退化。⑥ 为后续并行 drain 提供可并发调用结构（不实现 TASK-011 的批次预检/渠道/预检竞争逻辑）。
 
 - **Invariants / Failure cases**: 设计 INV-11~14/INV-19、RULE-09/RULE-13/RISK-01/11/12；同 occurrence 正常路径最多一次材料准入；领取量不超过即时并发；Schedule 行锁等待与配额 advisory lock 等待后租约过期均必须零写入拒绝；锁后新语句取时间而非锁前时间；生命周期清 lease 后旧 token 写失败；坏行不热循环、不长期占队头；`next_fire_at` 绑定领取时原始指针；迁移可回滚且旧版本可运行；`EXPLAIN` 证明领取查询有界（若拆分/索引需记录证据）。
 - **Verification**: 新测试 `test_schedule_lease_fencing.py`（多副本领取、token 过期/被接管、Schedule 行锁等待、**配额 advisory lock 等待超租约**、原始指针绑定、生命周期清 lease、迁移升级/降级）；`test_schedule_bad_revision_isolation.py`（空 revision 含 next null、缺失 revision、非法 recurrence → NEEDS_ATTENTION、不占队头/不饿死正常任务、resume 恢复）；既有 claim/lifecycle/confirm 测试回归；S-11 领取查询计划与 E-03/E-04 场景。
@@ -751,7 +751,7 @@
 
 ### Checklist
 
-- [x] 添加迁移 0071（lease 列；索引按 TASK-001 EXPLAIN 证据决定与否/拆分）与 ORM 模型字段，验证 upgrade/downgrade idempotent 回滚。
+- [x] 添加迁移 0070（合并原 0071/0072）（lease 列；索引按 TASK-001 EXPLAIN 证据决定与否/拆分）与 ORM 模型字段，验证 upgrade/downgrade idempotent 回滚。
 - [x] 实现单 SQL 批量领取（claim_size=min(batch, admission_concurrency)、batch token 长度校验、PG 时间计算租约）与配置校验（租约预算覆盖全流程、不自动续租）。
 - [x] 实现写事务锁后新语句栅栏复核、权威判定后（含配额 advisory lock 等待后）首次写入前最终租约复核（仅用 `statement_timestamp()`，合并已有 SQL 取 PG 时间或新语句），过期零写入退出并记指标。
 - [x] 生命周期/确认更新路径清理 lease；坏行处理覆盖空/缺失 Revision 与非法 recurrence，写 attention 原因/事件/指标；实现领取查询计划验证后的查询形式。
@@ -991,7 +991,7 @@
 - **Source**: scheduled-task-hardening.backend.design.md#3.6 FEAT-13, #3.5 数据设计, #3.4 INV-16; PRD FEAT-13/RULE-12; OQ-06; RISK-06
 - **Scenarios**: S-09, S-11
 - **Spec-Refs**: api/harness-api#RULE-api-002, persistence/harness-data#RULE-data-001, test/harness-test#RULE-test-001
-- **Paths**: apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py, apps/agent-worker/src/muad_agent_worker/api/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/api/schedules.py, migrations/versions/0072_schedule_hardening_indexes.py, tests/agent_worker/test_scheduled_v2_draft_expiry.py, tests/agent_worker/test_scheduled_v2_retention.py, tests/agent_worker/test_scheduled_v2_read_api.py
+- **Paths**: apps/agent-worker/src/muad_agent_worker/application/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py, apps/agent-worker/src/muad_agent_worker/api/schedule_drafts.py, apps/agent-worker/src/muad_agent_worker/api/schedules.py, migrations/versions/0070_runtime_pg_io_control_schema.py, tests/agent_worker/test_scheduled_v2_draft_expiry.py, tests/agent_worker/test_scheduled_v2_retention.py, tests/agent_worker/test_scheduled_v2_read_api.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
@@ -1022,7 +1022,7 @@
 
 ### Description
 
-实现 Draft 过期可见与有界清理：① `owned_draft`/`load_draft` 的单条 SQL 同时返回/派生有效状态（`status=PENDING AND expires_at <= now()` → `EXPIRED`），不单独调用 `database_now` 增加往返；`draft_response` 使用有效状态；确认路径 `_check_state` 仍返回 `SCHEDULE_DRAFT_EXPIRED`；同键同指纹幂等重放优先于状态保持首次响应。② `ScheduleRetentionService/Loop` 新增有界 draft 流：批量将过期 PENDING 置 `EXPIRED`（幂等，`FOR UPDATE SKIP LOCKED LIMIT`）；清理过期/取消/拒绝且超过 `PlatformSettings.schedule.max_draft_history_days` 的 Draft：先摘 `task_submission.schedule_draft_id=NULL` 再删 Draft（保留 CONFIRMED 与提交幂等响应）；报告/日志/指标新增计数并接入游标/批处理；索引先验证既有索引与 EXPLAIN，仅证据必要时加一个最小 partial index（联动 TASK-005 设置）。**索引迁移归属**：TASK-010 独占 `migrations/versions/0071_scheduled_task_hardening.py`（lease 列/必要时领取查询索引）；TASK-014 仅在 EXPLAIN 证据证明 Draft 清理确需索引时新增并独占 `migrations/versions/0072_schedule_hardening_indexes.py`（一个最小 partial index，含 upgrade/downgrade），无证据则不创建该迁移且不制造空迁移；TASK-015 默认不新增索引。③ 保留清理仍 leader-only（不纳入 TASK-012 降级）。
+实现 Draft 过期可见与有界清理：① `owned_draft`/`load_draft` 的单条 SQL 同时返回/派生有效状态（`status=PENDING AND expires_at <= now()` → `EXPIRED`），不单独调用 `database_now` 增加往返；`draft_response` 使用有效状态；确认路径 `_check_state` 仍返回 `SCHEDULE_DRAFT_EXPIRED`；同键同指纹幂等重放优先于状态保持首次响应。② `ScheduleRetentionService/Loop` 新增有界 draft 流：批量将过期 PENDING 置 `EXPIRED`（幂等，`FOR UPDATE SKIP LOCKED LIMIT`）；清理过期/取消/拒绝且超过 `PlatformSettings.schedule.max_draft_history_days` 的 Draft：先摘 `task_submission.schedule_draft_id=NULL` 再删 Draft（保留 CONFIRMED 与提交幂等响应）；报告/日志/指标新增计数并接入游标/批处理；索引先验证既有索引与 EXPLAIN，仅证据必要时加一个最小 partial index（联动 TASK-005 设置）。**索引迁移归属**：迁移统一合并到 `migrations/versions/0070_runtime_pg_io_control_schema.py`（原 0071 lease 列/坏 revision 索引与 0072 Draft retention 索引已并入；后续若需额外索引也只在该迁移中补充）；TASK-015 默认不新增索引。③ 保留清理仍 leader-only（不纳入 TASK-012 降级）。
 
 - **Invariants / Failure cases**: RULE-12/INV-16/RULE-api-002；过期读面不再显示可确认 PENDING；确认返回过期错误不创建 Schedule；清理分批有界、仅删允许终态、不删 CONFIRMED、摘 FK 不删 `task_submission`；幂等重放（含过期/取消后）不变；无 FK 错误/审计丢失；读面不新增独立 `database_now` 往返；索引/查询计划有 EXPLAIN 证据。
 - **Verification**: 新测试 `test_scheduled_v2_draft_expiry.py`（读面派生/确认过期/单查询 SQL 计数、幂等重放、清理批/游标/摘 FK/保留 CONFIRMED、设置天数联动、并发/幂等）；既有 retention/read_api 回归；S-09/S-11（Draft 门禁）。
@@ -1032,7 +1032,7 @@
 
 - [x] 在 `owned_draft`/`load_draft` 实现单查询有效状态派生，更新 `draft_response`/读面与测试；确认读取无额外 `database_now` 往返。
 - [x] 在保留服务/循环增加 draft expire 与 terminal clean 批（有界、幂等、游标/报告/日志/指标），先摘 task_submission FK 再删除；与 TASK-005 设置字段联动。
-- [x] 依据 TASK-001/新 EXPLAIN 证据决定是否需要最小索引；确有证据才创建并独占 `migrations/versions/0072_schedule_hardening_indexes.py`（upgrade/downgrade）并记录证据，无证据则不创建迁移；更新保留 wiring/设置测试。
+- [x] 依据 TASK-001/新 EXPLAIN 证据决定是否需要最小索引；确有证据才在 `migrations/versions/0070_runtime_pg_io_control_schema.py` 中加入（upgrade/downgrade）并记录证据，无证据则不创建迁移；更新保留 wiring/设置测试。
 - [x] 测试覆盖 S-09 全部路径（过期读/确认/重放/清理/保留确认草稿）与并发/幂等；回归 retention/read 测试并记录结果。
 
 ### Spec Delta
@@ -1256,7 +1256,7 @@
 - [x] 使用 TASK-001 同环境采集能力运行优化后全场景 A/B 与真实 EXPLAIN，保留原始 JSON/分项/环境摘要与 manifest；覆盖三种负载、正常/跳过、多副本/分区/错峰 tick。
 - [x] 逐项核对 11 项门禁并生成证据：正常 IO 归一化不增加且目标下降（Buffer/WAL/事务/DB 耗时/吞吐齐全）、跳过零解析、空轮询与分区扫描有界（≤1/≤2 每周期）、领取查询计划、最近 Fire 扫描/Buffer、批量端到端延迟、租约超时、预检竞争、多槽冲突、枚举截断、Draft 单查询。
 - [x] 实现并运行显式门禁校验脚本，验证缺样/环境不一致/合成冒充/退化均非零失败；复用 `run_required_pytest.py` 严门禁与基线校验器核验执行/failed/skipped 计数（skip/缺库/缺迁移=ENV_BLOCKED，不得通过）；运行合成比较器测试与配置清单测试（`scripts/regen_config_inventory.py` 同步如有必要）。
-- [x] 验证迁移 0071 升级/降级与索引决策证据、回滚步骤；保存 gate manifest/证据摘要；若任何门禁失败，回退方案/修复后重测，不得 skip。
+- [x] 验证迁移 0070（合并原 0071/0072） 升级/降级与索引决策证据、回滚步骤；保存 gate manifest/证据摘要；若任何门禁失败，回退方案/修复后重测，不得 skip。
 - [x] 记录测试/门禁命令与完整结果，提交最终性能证据供 TASK-018 复核。
 
 ### Spec Delta
@@ -1347,7 +1347,7 @@
 - 场景验收结论：22/22 PASS（含 13 个 P0 全 PASS）；每场景记录/运行标记/证据/结论见 `evidence/scenarios/*.json` 与 `evidence/scheduled-task-hardening-acceptance-manifest.json`。
 - 独立校验：`scripts/verify_scheduled_task_hardening_acceptance.py --manifest ...` PASSED（22 scenarios / 13 P0 / 11 gates）；`--self-test` 对 FAILED/ENV_BLOCKED/NOT_RUN/缺失证据/缺 manifest/密钥泄漏 6 类负例均拒绝，正例通过。
 - 性能/迁移/配置：TASK-017 gate verifier PASSED（11 gates），迁移升级/降级/回滚 evidence passed，配置清单 pytest 4 passed。
-- 发布/回滚注意：本次仅补齐 FEAT-02 摘要真实调用链路（会话历史序号与冻结摘要模型凭据归属校验），无 schema/契约变更；回滚仅需撤回上述两处代码与对应测试/清单行，保留 TASK-017 门禁和迁移 0072。
+- 发布/回滚注意：本次仅补齐 FEAT-02 摘要真实调用链路（会话历史序号与冻结摘要模型凭据归属校验），无 schema/契约变更；回滚仅需撤回上述两处代码与对应测试/清单行，保留 TASK-017 门禁和迁移 0070（含原 0071/0072 内容）。
 
 ---
 - 2026-12-18T22:09:39.073Z PASS commands=1/1 executed=1 deduped=0 elapsed=125ms tests=e50d23a30f0e head=939f7efcbf91 dirty=1

@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -110,7 +112,7 @@ _CLAIM_TAIL = """
 """
 _CLAIM_DUE_SQL = text(
     """
-    WITH candidates AS (
+    WITH due AS (
         SELECT id
         FROM task.task_schedule
         WHERE status = 'ACTIVE'
@@ -122,13 +124,8 @@ _CLAIM_DUE_SQL = text(
         ORDER BY next_fire_at ASC, tenant_id ASC, id ASC
         FOR UPDATE SKIP LOCKED
         LIMIT :limit
-    )
-    """
-    + _CLAIM_TAIL
-)
-_CLAIM_INVALID_SQL = text(
-    """
-    WITH candidates AS (
+    ),
+    invalid AS (
         SELECT id
         FROM task.task_schedule
         WHERE status = 'ACTIVE'
@@ -137,10 +134,23 @@ _CLAIM_INVALID_SQL = text(
           AND (fire_lease_until IS NULL OR fire_lease_until < statement_timestamp())
         ORDER BY next_fire_at ASC NULLS FIRST, tenant_id ASC, id ASC
         FOR UPDATE SKIP LOCKED
-        LIMIT :limit
+        LIMIT GREATEST(:limit - (SELECT count(*) FROM due), 0)
+    ),
+    candidates AS (
+        SELECT id FROM due
+        UNION ALL
+        SELECT id FROM invalid
     )
+    UPDATE task.task_schedule s
+    SET fire_lease_owner = :token,
+        fire_lease_until = statement_timestamp()
+            + (CAST(:lease_sec AS bigint) * interval '1 second'),
+        update_time = statement_timestamp()
+    FROM candidates c
+    WHERE s.id = c.id
+    RETURNING s.id, s.tenant_id, s.agent_id, s.owner_user_id,
+              s.current_revision_id, s.next_fire_at, s.occurrence_count
     """
-    + _CLAIM_TAIL
 )
 
 
@@ -268,9 +278,10 @@ class SchedulerLoop:
         self._leader = leader
         self._owner = owner
         self._fallback_engine = fallback_engine
-        #: 同一 SchedulerLoop 的短事务串行使用数据库连接：Console 准入仍并发，
-        #: 写事务不再为同一用户配额锁相互等待，也避免多连接并发热点页放大 Buffer IO。
-        self._db_lock = asyncio.Lock()
+        #: Per-user write serialization only (never a process-wide DB lock).
+        #: Entries are reference-counted for active holders/waiters and removed
+        #: when the last one exits, so long-lived Workers retain no history.
+        self._owner_write_locks: dict[tuple[str, uuid.UUID], tuple[asyncio.Lock, int]] = {}
 
     async def run_forever(self) -> None:
         """两个**互相独立**的循环：到期 Schedule 的执行，与 deadline sweep。
@@ -289,9 +300,12 @@ class SchedulerLoop:
             try:
                 moment = await self._pg_clock()
                 settings_cache: dict[str, PlatformSettings] = {}
+                settings_failures: set[str] = set()
                 while True:
                     processed = await self.run_due(
-                        now=moment, settings_cache=settings_cache
+                        now=moment,
+                        settings_cache=settings_cache,
+                        settings_failures=settings_failures,
                     )
                     if processed == 0:
                         break
@@ -327,7 +341,7 @@ class SchedulerLoop:
 
     async def _pg_clock(self) -> datetime:
         """PG 服务端时钟：Schedule 触发、misfire 宽限与 Task 期限冻结的裁决时钟（B-235）。"""
-        async with self._db_lock, self._session_factory() as session:
+        async with self._session_factory() as session:
             return await database_now(session)
 
     async def sweep_deadlines_if_due(self, *, now: datetime | None = None) -> int:
@@ -348,6 +362,7 @@ class SchedulerLoop:
         *,
         now: datetime | None = None,
         settings_cache: dict[str, PlatformSettings] | None = None,
+        settings_failures: set[str] | None = None,
     ) -> int:
         """一轮内有界并行处理到期 Schedule（上限 `scheduler_batch_size`），返回本轮领取数。
 
@@ -356,6 +371,7 @@ class SchedulerLoop:
         """
         moment = now if now is not None else await self._pg_clock()
         cache = settings_cache if settings_cache is not None else {}
+        failed_tenants = settings_failures if settings_failures is not None else set()
         batch_limit = self._settings.scheduler_batch_size
         concurrency = max(1, self._settings.scheduler_admission_concurrency)
         claimed_total = 0
@@ -389,48 +405,118 @@ class SchedulerLoop:
                 if pending:
                     await asyncio.gather(*pending)
                 break
-            for tenant_id in {item.tenant_id for item in batch if item.tenant_id not in cache}:
-                try:
-                    cache[tenant_id] = await self._task_settings(tenant_id)
-                except Exception:
-                    # 让对应任务在自身路径显式失败并隔离，不影响同批其他租户。
-                    continue
-            revisions = await self._revisions(batch)
-
-            async def prepare_one(
-                due: DueSchedule,
-                batch_revisions: dict[tuple[str, uuid.UUID, uuid.UUID], RevisionDelivery] = revisions,
-            ) -> tuple[PreparedDue | None, SkipReason | None]:
-                try:
-                    prepared = await self._prepare(
-                        due, moment, cache, revisions=batch_revisions
-                    )
-                    return prepared, None
-                except Exception as exc:
-                    logger.warning(
-                        "schedule_prepare_failed",
-                        extra=structured_log_fields(
-                            schedule_id=str(due.id),
-                            tenant_id=due.tenant_id,
-                            error_type=type(exc).__name__,
-                        ),
-                    )
-                    return None, None
-
-            prepared_batch = await asyncio.gather(
-                *(prepare_one(due) for due in batch)
-            )
-            prepared_items = [
-                item for item, _error in prepared_batch if item is not None
-            ]
-            precheck = await self._precheck_prepared(prepared_items)
-            for prepared in prepared_items:
-                pending.add(
-                    asyncio.create_task(
-                        process_one(prepared, precheck.get(prepared.due.id))
-                    )
+            needed_tenants = list(
+                dict.fromkeys(
+                    item.tenant_id
+                    for item in batch
+                    if item.tenant_id not in cache
+                    and item.tenant_id not in failed_tenants
                 )
+            )
+            if needed_tenants:
+                if len(needed_tenants) == 1:
+                    tenant_id = needed_tenants[0]
+                    try:
+                        cache[tenant_id] = await self._task_settings(tenant_id)
+                    except Exception as exc:  # noqa: BLE001 - isolate tenant failures
+                        failed_tenants.add(tenant_id)
+                        logger.warning(
+                            "schedule_settings_load_failed",
+                            extra=structured_log_fields(
+                                tenant_id=tenant_id,
+                                error_type=type(exc).__name__,
+                            ),
+                        )
+                else:
+                    settings_sem = asyncio.Semaphore(concurrency)
+
+                    async def load_settings(
+                        tenant_id: str,
+                    ) -> tuple[str, PlatformSettings | None, Exception | None]:
+                        async with settings_sem:
+                            try:
+                                return tenant_id, await self._task_settings(tenant_id), None
+                            except Exception as exc:  # noqa: BLE001 - isolate tenant failures
+                                return tenant_id, None, exc
+
+                    loaded_settings = await asyncio.gather(
+                        *(load_settings(tenant_id) for tenant_id in needed_tenants)
+                    )
+                    for tenant_id, settings_value, error in loaded_settings:
+                        if settings_value is not None:
+                            cache[tenant_id] = settings_value
+                        elif error is not None:
+                            failed_tenants.add(tenant_id)
+                            logger.warning(
+                                "schedule_settings_load_failed",
+                                extra=structured_log_fields(
+                                    tenant_id=tenant_id,
+                                    error_type=type(error).__name__,
+                                ),
+                            )
+            items = [
+                (due.tenant_id, due.id, due.current_revision_id)
+                for due in batch
+                if due.current_revision_id is not None
+            ]
+            async with self._session_factory() as session:
+                revisions = (
+                    await load_revision_deliveries(session, items=items)
+                    if items
+                    else {}
+                )
+
+                async def prepare_one(
+                    due: DueSchedule,
+                    batch_revisions: dict[tuple[str, uuid.UUID, uuid.UUID], RevisionDelivery] = revisions,
+                ) -> tuple[PreparedDue | None, SkipReason | None]:
+                    if due.tenant_id in failed_tenants:
+                        return None, None
+                    try:
+                        prepared = await self._prepare(
+                            due, moment, cache, revisions=batch_revisions
+                        )
+                        return prepared, None
+                    except Exception as exc:
+                        logger.warning(
+                            "schedule_prepare_failed",
+                            extra=structured_log_fields(
+                                schedule_id=str(due.id),
+                                tenant_id=due.tenant_id,
+                                error_type=type(exc).__name__,
+                            ),
+                        )
+                        return None, None
+
+                if len(batch) == 1:
+                    prepared_one, _error = await prepare_one(batch[0])
+                    prepared_items = [prepared_one] if prepared_one is not None else []
+                else:
+                    prepared_batch = await asyncio.gather(
+                        *(prepare_one(due) for due in batch)
+                    )
+                    prepared_items = [
+                        item for item, _error in prepared_batch if item is not None
+                    ]
+                precheck = await self._precheck_prepared(
+                    prepared_items, session=session
+                )
+            if len(prepared_items) == 1 and not pending:
+                await process_one(
+                    prepared_items[0], precheck.get(prepared_items[0].due.id)
+                )
+            else:
+                for prepared in prepared_items:
+                    pending.add(
+                        asyncio.create_task(
+                            process_one(prepared, precheck.get(prepared.due.id))
+                        )
+                    )
             claimed_total += len(batch)
+            if len(batch) < free:
+                # This claim exhausted the currently available due rows; do not
+                # spend another empty claim transaction in the same tick.
+                break
         if pending:
             await asyncio.gather(*pending)
         return claimed_total
@@ -470,17 +556,8 @@ class SchedulerLoop:
             "token": token,
             "lease_sec": self._settings.scheduler_fire_lease_sec,
         }
-        async with self._db_lock, self._session_factory() as session, session.begin():
+        async with self._session_factory() as session, session.begin():
             rows = list((await session.execute(_CLAIM_DUE_SQL, params)).all())
-            remaining = limit - len(rows)
-            if remaining > 0:
-                rows.extend(
-                    (
-                        await session.execute(
-                            _CLAIM_INVALID_SQL, {**params, "limit": remaining}
-                        )
-                    ).all()
-                )
         return [
             DueSchedule(
                 id=row.id,
@@ -498,7 +575,7 @@ class SchedulerLoop:
     async def _revision(self, due: DueSchedule) -> RevisionDelivery | None:
         if due.current_revision_id is None:
             return None
-        async with self._db_lock, self._session_factory() as session:
+        async with self._session_factory() as session:
             return await load_revision_delivery(
                 session,
                 tenant_id=due.tenant_id,
@@ -516,7 +593,7 @@ class SchedulerLoop:
         ]
         if not items:
             return {}
-        async with self._db_lock, self._session_factory() as session:
+        async with self._session_factory() as session:
             return await load_revision_deliveries(session, items=items)
 
     async def _task_settings(self, tenant_id: str) -> PlatformSettings:
@@ -647,7 +724,10 @@ class SchedulerLoop:
         )
 
     async def _precheck_prepared(
-        self, prepared_list: list[PreparedDue]
+        self,
+        prepared_list: list[PreparedDue],
+        *,
+        session: AsyncSession | None = None,
     ) -> dict[uuid.UUID, SkipReason | None]:
         """每批只读预检一次；没有到期 FIRE 或路由已无效的条目无需进入批次。"""
         candidates: list[PrecheckCandidate] = []
@@ -676,8 +756,34 @@ class SchedulerLoop:
             )
         if not candidates:
             return {}
-        async with self._db_lock, self._session_factory() as session:
+        if session is not None:
             return await precheck_fire_batch(session, candidates)
+        async with self._session_factory() as session:
+            return await precheck_fire_batch(session, candidates)
+
+    @asynccontextmanager
+    async def _owner_write_guard(
+        self, tenant_id: str, owner_user_id: uuid.UUID
+    ) -> AsyncIterator[None]:
+        key = (tenant_id, owner_user_id)
+        entry = self._owner_write_locks.get(key)
+        if entry is None:
+            lock, refs = asyncio.Lock(), 1
+        else:
+            lock, refs = entry
+            refs += 1
+        self._owner_write_locks[key] = (lock, refs)
+        try:
+            async with lock:
+                yield
+        finally:
+            current = self._owner_write_locks.get(key)
+            if current is not None:
+                current_lock, current_refs = current
+                if current_refs <= 1:
+                    self._owner_write_locks.pop(key, None)
+                else:
+                    self._owner_write_locks[key] = (current_lock, current_refs - 1)
 
     async def _write_prepared(
         self,
@@ -689,8 +795,8 @@ class SchedulerLoop:
         precheck_reason: SkipReason | None,
     ) -> FireOutcome | None:
         due = prepared.due
-        try:
-            async with self._db_lock:
+        async with self._owner_write_guard(due.tenant_id, due.owner_user_id):
+            try:
                 async with self._session_factory() as session, session.begin():
                     return await write_fire(
                         session,
@@ -709,8 +815,7 @@ class SchedulerLoop:
                         lease_token=due.lease_token,
                         precheck_reason=precheck_reason,
                     )
-        except FireConflict:
-            async with self._db_lock:
+            except FireConflict:
                 await resolve_fire_conflict(
                     self._session_factory,
                     tenant_id=due.tenant_id,
@@ -720,7 +825,7 @@ class SchedulerLoop:
                     lease_token=due.lease_token,
                     now=moment,
                 )
-            return None
+                return None
 
     async def _process_prepared(
         self,
@@ -831,7 +936,7 @@ class SchedulerLoop:
         self, due: DueSchedule, reason: str, moment: datetime
     ) -> None:
         """锁内复核租约栅栏后，把坏 Schedule 转 NEEDS_ATTENTION 并清理指针/租约。"""
-        async with self._db_lock, self._session_factory() as session, session.begin():
+        async with self._session_factory() as session, session.begin():
             schedule = await session.scalar(
                 select(TaskSchedule)
                 .where(

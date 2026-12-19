@@ -159,6 +159,11 @@ class _MaterialsClient:
         )
 
 
+def _collector_settings() -> SharedSettings:
+    """Single collector settings entry point for both baseline and candidate code."""
+    return SharedSettings()
+
+
 def _settings_for(normal: bool) -> dict[str, Any]:
     if normal:
         return {
@@ -264,7 +269,7 @@ async def _pg_stats_snapshot(conn: asyncpg.Connection) -> dict[str, dict[str, fl
             continue
         key = f"{row['queryid']}:{query}"
         snapshot[key] = {
-            "calls": float(row["calls"] or 0),
+            "pg_calls": float(row["calls"] or 0),
             "db_time_ms": float(row["total_exec_time"] or 0.0),
             "shared_buffer_hits": float(row["shared_blks_hit"] or 0),
             "shared_buffer_reads": float(row["shared_blks_read"] or 0),
@@ -309,9 +314,9 @@ async def _measure_repeat(
     path_kind: str,
     repeats: int,
     tenant_prefix: str,
-    align_due: bool = False,
+    align_due: bool = True,
     warmup_repeats: int = 0,
-    warmup_occurrences: bool = False,
+    warmup_occurrences: bool = True,
 ) -> dict[str, Any]:
     engine = create_async_engine(database_url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -330,7 +335,7 @@ async def _measure_repeat(
     try:
         if warmup_occurrences:
             warm_tenant = f"{tenant_prefix}warm-{scenario_id}-{uuid.uuid4().hex[:8]}"
-            warm_moment = datetime.now(UTC).replace(microsecond=0)
+            warm_moment = (datetime.now(UTC) + timedelta(seconds=2)).replace(microsecond=0)
             await _seed_schedule(
                 factory,
                 tenant_id=warm_tenant,
@@ -338,12 +343,15 @@ async def _measure_repeat(
                 agent_id=uuid.uuid4(),
                 moment=warm_moment,
             )
+            delay = (warm_moment - datetime.now(UTC)).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(delay)
             await SchedulerLoop(
                 factory,
                 _MaterialsClient(warm_moment),
-                settings=SharedSettings(),
+                settings=_collector_settings(),
                 settings_client=_SettingsClient(_settings_for(True)),
-            ).run_once(now=warm_moment + timedelta(seconds=1))
+            ).run_due(now=warm_moment)
         for repeat_index in range(warmup_repeats + repeats):
             tenant_id = f"{tenant_prefix}{scenario_id}-{repeat_index}-{uuid.uuid4().hex[:8]}"
             owner_ids = [uuid.uuid4() for _ in range(10)]
@@ -361,9 +369,10 @@ async def _measure_repeat(
                     )
                 schedule_specs: list[tuple[uuid.UUID, uuid.UUID, datetime]] = []
                 if scenario_id == "single_low":
-                    for _ in range(5):
+                    # Five strictly sequential single-schedule ticks (never batched).
+                    for index in range(5):
                         tick = (
-                            moment
+                            moment + timedelta(seconds=2 * index)
                             if align_due
                             else datetime.now(UTC).replace(microsecond=0)
                         )
@@ -386,7 +395,7 @@ async def _measure_repeat(
                 elif scenario_id == "skip_quota":
                     for index in range(5):
                         tick = (
-                            moment
+                            moment + timedelta(seconds=2 * index)
                             if align_due
                             else datetime.now(UTC).replace(microsecond=0)
                         )
@@ -410,10 +419,6 @@ async def _measure_repeat(
                 # Seeding is outside the measured window.
                 stats["sql_calls"] = 0
                 stats["transactions"] = 0
-                if align_due:
-                    delay = (moment - datetime.now(UTC)).total_seconds()
-                    if delay > 0:
-                        await asyncio.sleep(delay)
                 before_stats = await _pg_stats_snapshot(pg_conn)
 
                 materials = _MaterialsClient(moment)
@@ -421,17 +426,28 @@ async def _measure_repeat(
                 scheduler = SchedulerLoop(
                     factory,
                     materials,
-                    settings=SharedSettings(),
+                    settings=_collector_settings(),
                     settings_client=settings_client,
                 )
-                wall_start = time.perf_counter()
                 processed = 0
+                active_wall = 0.0
                 if scenario_id == "single_low" or scenario_id == "skip_quota":
                     for _tenant, _owner, _agent, tick in seeded:
+                        delay = (tick - datetime.now(UTC)).total_seconds()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        tick_started = time.perf_counter()
                         processed += await scheduler.run_due(now=tick)
+                        active_wall += time.perf_counter() - tick_started
                 else:
+                    if align_due:
+                        delay = (moment - datetime.now(UTC)).total_seconds()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    wall_start = time.perf_counter()
                     processed = await scheduler.run_due(now=moment)
-                wall_seconds = max(time.perf_counter() - wall_start, 1e-6)
+                    active_wall = time.perf_counter() - wall_start
+                wall_seconds = max(active_wall, 1e-6)
                 await asyncio.sleep(0.05)
                 after_stats = await _pg_stats_snapshot(pg_conn)
 

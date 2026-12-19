@@ -1068,7 +1068,13 @@ class SkillToolSet:
             )
             self._record_execution(skill, result)
             return _skill_tool_result(
-                result, await self._register_outputs(result), call_id=call_id
+                result,
+                await self._register_outputs(
+                    result,
+                    workspace_dir=lease.workspace_dir if lease is not None else self._workspace_dir,
+                    execution_id=execution_id,
+                ),
+                call_id=call_id,
             )
         finally:
             if lease is not None:
@@ -1239,8 +1245,27 @@ class SkillToolSet:
             },
         )
 
-    async def _register_outputs(self, result: SkillExecutionResult) -> list[dict[str, Any]]:
+    async def _register_outputs(
+        self,
+        result: SkillExecutionResult,
+        *,
+        workspace_dir: Path | None = None,
+        execution_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         assessment = assess_skill_outputs(result)
+        registrar = self._output_registrar
+        workspace = result.workspace_dir or workspace_dir
+        managed_dir = ""
+        if workspace_dir is not None and execution_id:
+            managed_dir = f"outputs/{execution_id}"
+        mark = getattr(type(registrar), "mark_skill_execution", None)
+        if callable(mark) and managed_dir:
+            mark(
+                registrar,
+                managed_dir,
+                registerable=assessment.registerable,
+                reason=result.output_notice or assessment.reason,
+            )
         entries: list[dict[str, Any]] = []
         for output in result.outputs:
             entry: dict[str, Any] = {
@@ -1249,33 +1274,56 @@ class SkillToolSet:
                 "checksum": output.checksum,
                 "artifact_id": None,
             }
+            workspace_relative = _workspace_relative_output_path(
+                workspace, output, managed_dir=managed_dir
+            )
             if not assessment.registerable:
                 reason = result.output_notice or assessment.reason
                 entry["error"] = reason
-                self._record_rejected_path(result, output, reason)
+                self._record_rejected_path(
+                    result, output, reason, workspace_relative=workspace_relative
+                )
                 logger.warning(
                     "skill_output_registration_rejected path=%s reason=%s notice=%s",
                     output.relative_path,
                     assessment.reason,
                     result.output_notice,
                 )
-            elif self._output_registrar is None:
+            elif registrar is None:
                 entry["error"] = "OUTPUT_REGISTRATION_UNAVAILABLE"
                 self._record_rejected_path(
-                    result, output, "OUTPUT_REGISTRATION_UNAVAILABLE"
+                    result,
+                    output,
+                    "OUTPUT_REGISTRATION_UNAVAILABLE",
+                    workspace_relative=workspace_relative,
                 )
                 logger.warning(
                     "skill_output_registration_unavailable path=%s",
                     output.relative_path,
                 )
             else:
+                allow = getattr(type(registrar), "allow_output", None)
+                if callable(allow) and workspace_relative:
+                    allow(registrar, workspace_relative, output.checksum)
                 try:
-                    entry["artifact_id"] = await self._output_registrar.register(output)
+                    register_skill = getattr(
+                        type(registrar), "register_skill_output", None
+                    )
+                    if callable(register_skill) and workspace_relative:
+                        entry["artifact_id"] = await register_skill(
+                            registrar,
+                            output,
+                            workspace_relative_path=workspace_relative,
+                        )
+                    else:
+                        entry["artifact_id"] = await registrar.register(output)
                     entry["version"] = 1
                 except Exception as exc:  # noqa: BLE001 - 登记失败必须可见，不能吞掉
                     error = str(getattr(exc, "code", type(exc).__name__))
                     entry["error"] = error
-                    self._record_rejected_path(result, output, error)
+                    self._record_rejected_path(
+                        result, output, error, workspace_relative=workspace_relative
+                    )
                     logger.warning(
                         "skill_output_registration_failed path=%s error=%s",
                         output.relative_path,
@@ -1289,19 +1337,43 @@ class SkillToolSet:
         result: SkillExecutionResult,
         output: OutputFile,
         reason: str,
+        *,
+        workspace_relative: str = "",
     ) -> None:
         record = getattr(type(self._output_registrar), "record_rejected", None)
         if not callable(record):
             return
         record(self._output_registrar, output.relative_path, reason)
         workspace = result.workspace_dir
-        if workspace is not None:
+        if not workspace_relative and workspace is not None:
             try:
                 workspace_relative = output.path.relative_to(workspace).as_posix()
             except ValueError:
                 workspace_relative = ""
-            if workspace_relative and workspace_relative != output.relative_path:
-                record(self._output_registrar, workspace_relative, reason)
+        if workspace_relative and workspace_relative != output.relative_path:
+            record(self._output_registrar, workspace_relative, reason)
+
+
+def _workspace_relative_output_path(
+    workspace: Path | None,
+    output: OutputFile,
+    *,
+    managed_dir: str = "",
+) -> str:
+    if workspace is not None:
+        try:
+            return (
+                output.path.resolve()
+                .relative_to(workspace.resolve())
+                .as_posix()
+            )
+        except (OSError, ValueError):
+            pass
+    if output.relative_path.startswith("outputs/"):
+        return output.relative_path
+    if managed_dir:
+        return f"{managed_dir}/{output.relative_path}"
+    return output.relative_path
 
 
 def _draft_shell_request(

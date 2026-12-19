@@ -96,7 +96,7 @@ design_template: full
 
 | 类别 | 内容 |
 |---|---|
-| **范围（In Scope）** | FEAT-01~17；Contracts、Console 准入材料、Worker 调度/准入/执行/读取/保留、Runtime authoring 与确认预览、Agent Core Skill 输出边界/交付补救事实、Console 导出投影、迁移 0071、Spec Delta、测试与性能门禁验证 |
+| **范围（In Scope）** | FEAT-01~17；Contracts、Console 准入材料、Worker 调度/准入/执行/读取/保留、Runtime authoring 与确认预览、Agent Core Skill 输出边界/交付补救事实、Console 导出投影、迁移 0070（合并原 0071/0072）、Spec Delta、测试与性能门禁验证 |
 | **非范围（Out of Scope）** | 提前批量生成 Fire/Execution；新增调度模式或改变 REMINDER/SKILL/AGENTIC 模式派生；改变 Worker 槽位数/副本数；改变 `WAITING_*` 阻断/占槽语义（保持现状并记录）；多租户轮转公平调度；调整平台配额默认值；前端页面改动；**具体 Skill 脚本（如 `incident-db-query`）自身的 stdout/文件输出行为由生产侧单独修复，不在本需求代码范围** |
 | **前置假设** | 保持 Fire/Revision/Snapshot v4/Delivery 核心模型；不保留服务于旧实现的 `write_fire` 兼容分支，直接调用方/测试同步迁移；Console/Worker 可滚动部署并先执行迁移 |
 | **有意妥协 / 技术债** | ① **不预生成**：9:00 批次在准入阶段按有界并发逐条创建，执行仍受进程槽位限制；② **OQ-03 保持立即 `SKIPPED(QUOTA)`**；③ **`WAITING_*` 保持阻断与占槽**；④ 不引入跨 Pod 租户公平轮转；⑤ 不主动扩缩容/不改配额默认值（运维项） |
@@ -358,7 +358,7 @@ graph TB
 
 ### 3.5 数据设计
 
-**迁移 `0071_scheduled_task_hardening.py`**（down_revision = 当前 head `0070`）
+**迁移 `0070_runtime_pg_io_control_schema.py`（合并原 0071/0072，down_revision = `0069`）**
 
 **新增表**：无新表。
 
@@ -383,7 +383,7 @@ graph TB
 |----|------|
 | 旧数据兼容 | 新列可空；老 Schedule 无 lease 视为可 claim；老 Snapshot v4 可读（摘要不可解析按 INV-02 降级）；老 Draft 读取派生 EXPIRED |
 | 迁移 / 回填 | 仅加列（+经验证确需的最小索引），无回填；迁移幂等；先迁移后滚动部署 |
-| 回滚路径 | 先回退应用版本，再 drop 新增列/索引；lease 为瞬态无数据丢失；`0071` downgrade 提供逆操作 |
+| 回滚路径 | 先回退应用版本，再 drop 新增列/索引；lease 为瞬态无数据丢失；迁移合并后随 0070 发布（0070 降级不可逆，回退走备份） |
 
 **容量预估**：`task_schedule` 每行新增约 24–40 字节可忽略；默认不新增索引，避免写放大；有界清理控制 Draft/Fire 历史。
 

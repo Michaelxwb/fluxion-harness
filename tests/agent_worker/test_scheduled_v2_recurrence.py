@@ -161,6 +161,20 @@ class TestWallClockSlots:
         assert slot.kind is SlotKind.FOLD
         assert slot.utc == datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
 
+    def test_fold_backward_clock_never_moves_next_pointer_backwards(self) -> None:
+        rule = _cron("*/15 * * * *", timezone=NEW_YORK)
+        pointer = datetime(2026, 11, 1, 5, 45, tzinfo=UTC)
+        now = datetime(2026, 11, 1, 6, 5, tzinfo=UTC)
+        plan = plan_occurrence(
+            rule=rule,
+            next_fire_at=pointer,
+            now=now,
+            grace_sec=3600,
+            occurrence_count=0,
+        )
+        assert plan.next_fire_at == datetime(2026, 11, 1, 7, 0, tzinfo=UTC)
+        assert plan.next_fire_at > max(pointer, now)
+
 
 class TestMisfire:
     def test_misfire_aggregates_extra_misses_into_one_fire(self) -> None:

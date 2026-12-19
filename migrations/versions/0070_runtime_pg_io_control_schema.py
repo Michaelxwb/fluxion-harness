@@ -1,9 +1,10 @@
-"""Merged runtime PG IO reduction schema migration (former 0070-0073).
+"""Merged runtime PG IO reduction and scheduled hardening schema migration.
 
-按需求发布口径合并原 0070-0073：新增 model_call_evidence、Draft 测试占用列与查询匹配索引；
-共享 RuntimeSnapshot（去重/repoint/去 run_id）；running partial index/fillfactor/drop
-last_checkpoint_id；最后删除旧 PG 模型实时控制三表。降级不可逆（旧表随直接升级删除，
-回退走维护窗口备份）。
+按需求发布口径合并原 0070-0073 及定时任务加固 0071/0072：新增 model_call_evidence、
+Draft 测试占用列与查询匹配索引；共享 RuntimeSnapshot（去重/repoint/去 run_id）；
+running partial index/fillfactor/drop last_checkpoint_id；最后删除旧 PG 模型实时控制三表；
+同时加入 task_schedule fire lease 列、坏 revision partial index 与 Draft retention index。
+降级不可逆（旧表随直接升级删除，回退走维护窗口备份）。
 """
 
 from __future__ import annotations
@@ -461,6 +462,38 @@ def _drop_legacy_model_control() -> None:
         op.drop_table(table, schema=RUNTIME)
 
 
+def _scheduled_task_hardening() -> None:
+    """Former 0071/0072: fire claim lease columns and bounded scheduler indexes."""
+    op.add_column(
+        "task_schedule",
+        sa.Column("fire_lease_owner", sa.String(length=128), nullable=True),
+        schema=TASK,
+    )
+    op.add_column(
+        "task_schedule",
+        sa.Column("fire_lease_until", sa.DateTime(timezone=True), nullable=True),
+        schema=TASK,
+    )
+    op.create_index(
+        "ix_task_schedule_invalid",
+        "task_schedule",
+        ["next_fire_at", "tenant_id"],
+        schema=TASK,
+        postgresql_where=sa.text(
+            "status = 'ACTIVE' AND is_deleted = false AND current_revision_id IS NULL"
+        ),
+    )
+    op.create_index(
+        "ix_task_schedule_draft_retention",
+        "task_schedule_draft",
+        ["tenant_id", "status", "expires_at"],
+        schema=TASK,
+        postgresql_where=sa.text(
+            "is_deleted = false AND status IN ('PENDING', 'EXPIRED', 'CANCELLED', 'REJECTED')"
+        ),
+    )
+
+
 def upgrade() -> None:
     _create_evidence()
     _add_draft_columns()
@@ -468,6 +501,7 @@ def upgrade() -> None:
     _share_snapshots()
     _hot_schema()
     _drop_legacy_model_control()
+    _scheduled_task_hardening()
 
 
 def downgrade() -> None:

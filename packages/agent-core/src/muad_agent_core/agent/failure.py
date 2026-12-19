@@ -231,6 +231,28 @@ def _is_output_boundary_failure(evidence: FailureEvidence | None) -> bool:
     )
 
 
+def _scoped_confirmed(
+    evidence: FailureEvidence, confirmed: frozenset[FailureArtifactRef]
+) -> frozenset[FailureArtifactRef]:
+    if not evidence.tool_call_id:
+        return confirmed
+    return frozenset(
+        ref for ref in confirmed if ref.tool_call_id in {evidence.tool_call_id, ""}
+    )
+
+
+def _upsert_pending_output(
+    pending: tuple[FailureEvidence, ...], evidence: FailureEvidence
+) -> tuple[FailureEvidence, ...]:
+    key = evidence.tool_call_id or f"{evidence.tool}:{evidence.code}"
+    kept = tuple(
+        item
+        for item in pending
+        if (item.tool_call_id or f"{item.tool}:{item.code}") != key
+    )
+    return (*kept, evidence)
+
+
 def _confirmed_with_delivery(
     evidence: FailureEvidence,
     previously_confirmed: frozenset[FailureArtifactRef],
@@ -272,7 +294,10 @@ def output_failure_fully_remediated(
         return False
     if not any(_artifact_key(ref) == _delivery_key(delivery_fact) for ref in refs):
         return False
-    confirmed = {_artifact_key(ref) for ref in previously_confirmed}
+    confirmed = {
+        _artifact_key(ref)
+        for ref in _scoped_confirmed(evidence, previously_confirmed)
+    }
     confirmed.add(_delivery_key(delivery_fact))
     return all(_artifact_key(ref) in confirmed for ref in refs)
 
@@ -283,6 +308,7 @@ def update_failure_state(
     *,
     max_identical_failures: int,
 ) -> FailureState:
+    """Ordinary failures and output obligations resolve independently."""
     if signal is None:
         return state
     if state.no_progress and state.last_failure is not None and is_hard_tool_failure(state.last_failure):
@@ -299,9 +325,25 @@ def update_failure_state(
         _evidence(signal) if signal.business_status in FAILURE_STATUSES else None
     )
     if evidence is not None and is_hard_tool_failure(evidence):
+        pending_outputs = state.pending_output_failures
+        confirmed = state.confirmed_deliveries
+        pending_ordinary = state.pending_ordinary_failure
+        if _is_output_boundary_failure(evidence):
+            pending_outputs = _upsert_pending_output(pending_outputs, evidence)
+            if evidence.tool_call_id:
+                confirmed = frozenset(
+                    ref for ref in confirmed
+                    if ref.tool_call_id != evidence.tool_call_id
+                )
+        else:
+            pending_ordinary = evidence
         return replace(
-            state, last_failure=evidence, failure_pending=True, no_progress=True,
-            confirmed_deliveries=frozenset(),
+            state,
+            last_failure=evidence,
+            pending_ordinary_failure=pending_ordinary,
+            no_progress=True,
+            confirmed_deliveries=confirmed,
+            pending_output_failures=pending_outputs,
             no_progress_trigger_call_id=signal.tool_call_id,
             no_progress_source_call_id=signal.source_call_id or signal.tool_call_id,
         )
@@ -318,45 +360,45 @@ def update_failure_state(
                 if not key.startswith(signal.tool + ":")
             }
             state = clear_unverified_write(state, signal.write_operation_key)
-            pending = state.failure_pending
-            previous = state.last_failure
             confirmed = state.confirmed_deliveries
-            if _is_output_boundary_failure(previous):
-                assert previous is not None
-                confirmed = _confirmed_with_delivery(
-                    previous, confirmed, signal.delivery_fact
-                )
-                if (
-                    previous.code in OUTPUT_BOUNDARY_REMEDIABLE_CODES
-                    and output_failure_fully_remediated(
-                        previous,
-                        signal.delivery_fact,
-                        state.confirmed_deliveries,
+            pending_outputs = state.pending_output_failures
+            if pending_outputs:
+                remaining: list[FailureEvidence] = []
+                for obligation in pending_outputs:
+                    confirmed = _confirmed_with_delivery(
+                        obligation, confirmed, signal.delivery_fact
                     )
-                ):
-                    pending = False
-                # Output-boundary failures are only cleared by associated confirmed
-                # deliveries; an unrelated same-tool success must not bypass it.
-                return replace(
-                    state,
-                    identical_failures=counts,
-                    failure_pending=pending,
-                    confirmed_deliveries=confirmed,
-                )
-            if previous is not None:
+                    remediated = (
+                        obligation.code in OUTPUT_BOUNDARY_REMEDIABLE_CODES
+                        and output_failure_fully_remediated(
+                            obligation,
+                            signal.delivery_fact,
+                            state.confirmed_deliveries,
+                        )
+                    )
+                    if not remediated:
+                        remaining.append(obligation)
+                pending_outputs = tuple(remaining)
+            pending_ordinary = state.pending_ordinary_failure
+            if pending_ordinary is not None:
                 same_operation = (
                     signal.write_operation_key is not None
-                    and signal.write_operation_key == previous.write_operation_key
+                    and signal.write_operation_key == pending_ordinary.write_operation_key
                 )
                 same_target = bool(
-                    previous.write_targets
+                    pending_ordinary.write_targets
                     and signal.write_targets
-                    and previous.write_targets & signal.write_targets
+                    and pending_ordinary.write_targets & signal.write_targets
                 )
-                if previous.tool == signal.tool or same_operation or same_target:
-                    # A successful corrective call for the same tool/operation resolves it.
-                    pending = False
-            return replace(state, identical_failures=counts, failure_pending=pending)
+                if pending_ordinary.tool == signal.tool or same_operation or same_target:
+                    pending_ordinary = None
+            return replace(
+                state,
+                identical_failures=counts,
+                pending_ordinary_failure=pending_ordinary,
+                confirmed_deliveries=confirmed,
+                pending_output_failures=pending_outputs,
+            )
         return state
 
     blocked, attempt_sources = _blocked_attempts(state, signal)
@@ -371,7 +413,6 @@ def update_failure_state(
         source_call_id=signal.source_call_id,
         blocked_attempts=blocked,
         blocked_attempt_sources=attempt_sources,
-        failure_pending=True,
     )
 
 
@@ -429,7 +470,6 @@ def _count_failure(
     source_call_id: str = "",
     blocked_attempts: frozenset[str] | None = None,
     blocked_attempt_sources: Mapping[str, str] | None = None,
-    failure_pending: bool | None = None,
 ) -> FailureState:
     counts = dict(state.identical_failures)
     counts[key] = counts.get(key, 0) + 1
@@ -442,13 +482,26 @@ def _count_failure(
         if blocked_attempt_sources is not None
         else state.blocked_attempt_sources
     )
-    pending = failure_pending if failure_pending is not None else state.failure_pending
+    output_failure = _is_output_boundary_failure(evidence)
+    pending_outputs = state.pending_output_failures
+    confirmed = state.confirmed_deliveries
+    pending_ordinary = state.pending_ordinary_failure
+    if output_failure:
+        pending_outputs = _upsert_pending_output(pending_outputs, evidence)
+        if evidence.tool_call_id:
+            confirmed = frozenset(
+                ref for ref in confirmed
+                if ref.tool_call_id != evidence.tool_call_id
+            )
+    else:
+        pending_ordinary = evidence
     if state.no_progress or not no_progress:
         return replace(
             state,
             last_failure=evidence,
-            failure_pending=pending,
-            confirmed_deliveries=frozenset(),
+            pending_ordinary_failure=pending_ordinary,
+            confirmed_deliveries=confirmed,
+            pending_output_failures=pending_outputs,
             identical_failures=counts,
             no_progress=no_progress,
             blocked_attempts=blocked,
@@ -462,8 +515,9 @@ def _count_failure(
     return replace(
         state,
         last_failure=evidence,
-        failure_pending=pending,
-        confirmed_deliveries=frozenset(),
+        pending_ordinary_failure=pending_ordinary,
+        confirmed_deliveries=confirmed,
+        pending_output_failures=pending_outputs,
         identical_failures=counts,
         no_progress=True,
         blocked_attempts=blocked,
@@ -483,18 +537,17 @@ def _review_progress(
     if previous is None or errors == 0 or (revision > previous[0] and errors < previous[1]):
         counts = dict(state.identical_failures)
         counts.pop(key, None)
-        pending = state.failure_pending
+        pending_ordinary = state.pending_ordinary_failure
         if (
-            state.last_failure is not None
-            and state.last_failure.tool == signal.tool
-            and not _is_output_boundary_failure(state.last_failure)
+            pending_ordinary is not None
+            and pending_ordinary.tool == signal.tool
         ):
-            pending = False
+            pending_ordinary = None
         return replace(
             state,
             reviews={**state.reviews, draft: (revision, errors)},
             identical_failures=counts,
-            failure_pending=pending,
+            pending_ordinary_failure=pending_ordinary,
         )
     evidence = replace(_evidence(signal), code="SKILL_REVIEW_NO_PROGRESS")
     return _count_failure(
@@ -502,7 +555,6 @@ def _review_progress(
         evidence,
         key=key,
         max_identical_failures=max_identical_failures,
-        failure_pending=True,
     )
 
 

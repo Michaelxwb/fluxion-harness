@@ -183,6 +183,192 @@ def _validate_junit(path: Path, label: str, errors: list[str]) -> tuple[int, int
     return tests, failures, errors_n, skipped
 
 
+def _migration_heads(root: Path) -> set[str] | None:
+    versions = root / "migrations" / "versions"
+    if not versions.is_dir():
+        return None
+    revisions: set[str] = set()
+    downs: set[str] = set()
+    for path in versions.glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        revision = re.search(r'^revision\s*=\s*["\']([^"\']+)["\']', text, re.M)
+        if revision is None:
+            continue
+        revisions.add(revision.group(1))
+        down = re.search(r'^down_revision\s*=\s*["\']([^"\']+)["\']', text, re.M)
+        if down is not None:
+            downs.add(down.group(1))
+    return revisions - downs
+
+
+def _sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _validate_s12_execution_export(
+    entry_name: str,
+    entry: object,
+    root: Path,
+    errors: list[str],
+) -> tuple[str, str] | None:
+    prefix = f"scenario S-12: {entry_name}_export"
+    if not isinstance(entry, Mapping):
+        errors.append(f"{prefix} mapping required")
+        return None
+    execution_id = entry.get("execution_id")
+    tool_call_id = entry.get("tool_call_id")
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        errors.append(f"{prefix}.execution_id missing")
+    if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+        errors.append(f"{prefix}.tool_call_id missing")
+    relative = entry.get("path")
+    digest = entry.get("sha256")
+    if not isinstance(relative, str) or not relative.strip():
+        errors.append(f"{prefix}.path missing")
+        return None
+    if not isinstance(digest, str) or len(digest) != 64:
+        errors.append(f"{prefix}.sha256 invalid")
+        return None
+    path = _repo_path(root, relative, f"{prefix}.path", errors)
+    if path is None:
+        return None
+    if not path.is_file():
+        errors.append(f"{prefix} file missing: {relative}")
+        return None
+    if _sha256(path) != digest:
+        errors.append(f"{prefix} sha256 mismatch")
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        errors.append(f"{prefix} must be parseable JSON")
+        return None
+    if not isinstance(document, Mapping):
+        errors.append(f"{prefix} root must be an object")
+        return None
+    execution = document.get("execution")
+    actual_id = execution.get("id") if isinstance(execution, Mapping) else None
+    if not isinstance(actual_id, str) or actual_id != execution_id:
+        errors.append(f"{prefix} execution.id does not match evidence execution_id")
+    failure_evidence = document.get("failure_evidence")
+    failures = failure_evidence.get("failures") if isinstance(failure_evidence, Mapping) else None
+    matched = isinstance(failures, list) and any(
+        isinstance(record, Mapping)
+        and record.get("error_code") == "SKILL_STDOUT_LIMIT"
+        and record.get("output_truncated") is True
+        and str(record.get("tool_call_id") or "") == str(tool_call_id or "")
+        for record in failures
+    )
+    if not matched:
+        errors.append(
+            f"{prefix} must contain SKILL_STDOUT_LIMIT with output_truncated=true "
+            "linked to the entry tool_call_id"
+        )
+    return (str(execution_id or ""), str(tool_call_id or ""))
+
+
+def _validate_s12_evidence(evidence: Mapping[str, Any], manifest_dir: Path, errors: list[str]) -> None:
+    exports = evidence.get("execution_exports")
+    if not isinstance(exports, Mapping):
+        errors.append("scenario S-12: evidence.execution_exports mapping required")
+    else:
+        runtime = _validate_s12_execution_export(
+            "runtime", exports.get("runtime"), REPO_ROOT, errors
+        )
+        worker = _validate_s12_execution_export(
+            "worker", exports.get("worker"), REPO_ROOT, errors
+        )
+        if runtime is not None and worker is not None:
+            if runtime[0] == worker[0]:
+                errors.append("scenario S-12: runtime and worker execution ids must differ")
+            if runtime[1] == worker[1]:
+                errors.append("scenario S-12: runtime and worker tool_call_ids must differ")
+    natural = evidence.get("natural_completion")
+    if not isinstance(natural, Mapping) or natural.get("exit_code") != 0 or natural.get("completed") is not True:
+        errors.append("scenario S-12: evidence.natural_completion must record completed exit_code=0")
+    forced = evidence.get("forced_termination")
+    if (
+        not isinstance(forced, Mapping)
+        or forced.get("terminated_by_host") is not True
+        or forced.get("output_registered") is not False
+    ):
+        errors.append("scenario S-12: evidence.forced_termination must record host termination and no registration")
+    artifacts = evidence.get("artifacts")
+    required_keys: set[tuple[str, str, str]] = set()
+    if not isinstance(artifacts, list) or len(artifacts) < 2:
+        errors.append("scenario S-12: evidence.artifacts must contain at least two required artifacts")
+    else:
+        for index, item in enumerate(artifacts):
+            if not isinstance(item, Mapping):
+                errors.append(f"scenario S-12: artifacts[{index}] invalid")
+                continue
+            if not isinstance(item.get("artifact_id"), str) or not item["artifact_id"].strip():
+                errors.append(f"scenario S-12: artifacts[{index}].artifact_id missing")
+            if not str(item.get("version") or "").strip():
+                errors.append(f"scenario S-12: artifacts[{index}].version missing")
+            checksum = item.get("checksum")
+            if not isinstance(checksum, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", checksum) is None:
+                errors.append(f"scenario S-12: artifacts[{index}].checksum invalid")
+            if isinstance(item.get("artifact_id"), str) and str(item.get("version") or "").strip() and isinstance(checksum, str):
+                required_keys.add((item["artifact_id"], str(item["version"]), checksum))
+    receipts = evidence.get("delivery_receipts")
+    delivered: set[tuple[str, str, str]] = set()
+    if not isinstance(receipts, list) or not receipts:
+        errors.append("scenario S-12: evidence.delivery_receipts must be non-empty")
+    else:
+        for index, receipt in enumerate(receipts):
+            if not isinstance(receipt, Mapping) or receipt.get("confirmed") is not True:
+                errors.append(f"scenario S-12: delivery_receipts[{index}] must be confirmed")
+                continue
+            for key in ("artifact_id", "version", "checksum"):
+                if not str(receipt.get(key) or "").strip():
+                    errors.append(f"scenario S-12: delivery_receipts[{index}].{key} missing")
+            key = (
+                str(receipt.get("artifact_id") or ""),
+                str(receipt.get("version") or ""),
+                str(receipt.get("checksum") or ""),
+            )
+            if key not in required_keys:
+                errors.append(
+                    f"scenario S-12: delivery_receipts[{index}] does not match a required artifact"
+                )
+            delivered.add(key)
+    if required_keys and delivered != required_keys:
+        errors.append("scenario S-12: confirmed deliveries do not cover all required artifacts")
+    remediation = evidence.get("remediation")
+    if (
+        not isinstance(remediation, Mapping)
+        or not isinstance(remediation.get("before"), Mapping)
+        or not isinstance(remediation.get("partial"), Mapping)
+        or not isinstance(remediation.get("after"), Mapping)
+        or remediation["before"].get("pending") is not True
+        or remediation["partial"].get("pending") is not True
+        or remediation["after"].get("pending") is not False
+    ):
+        errors.append(
+            "scenario S-12: evidence.remediation requires before/partial pending=true and after pending=false"
+        )
+    else:
+        partial_delivered = remediation["partial"].get("delivered")
+        if not isinstance(partial_delivered, list) or not partial_delivered:
+            errors.append("scenario S-12: remediation.partial.delivered must be a non-empty list")
+        else:
+            partial_keys: set[tuple[str, str, str]] = set()
+            for item in partial_delivered:
+                if isinstance(item, Mapping):
+                    partial_keys.add(
+                        (
+                            str(item.get("artifact_id") or ""),
+                            str(item.get("version") or ""),
+                            str(item.get("checksum") or ""),
+                        )
+                    )
+            if not partial_keys or not partial_keys < required_keys:
+                errors.append(
+                    "scenario S-12: remediation.partial must cover a proper non-empty subset of required artifacts"
+                )
+
+
 def _validate_scenario_evidence(
     scenario_id: str, entry: Mapping[str, Any], manifest_dir: Path, errors: list[str]
 ) -> None:
@@ -238,10 +424,23 @@ def _validate_scenario_evidence(
                 "key_rotation_natural_next_fire",
                 "weight_change_no_false_conflict",
             ),
+            "S-12": (
+                "runtime_execution_observed",
+                "worker_execution_observed",
+                "natural_completion_observed",
+                "forced_termination_observed",
+                "unlisted_output_not_registered",
+                "media_and_path_delivery_blocked",
+                "confirmed_delivery_receipts",
+                "multi_artifact_remediation_state",
+                "export_package_verified",
+            ),
         }
         for field in required_true.get(scenario_id, ()):
             if evidence.get(field) is not True:
                 errors.append(f"scenario {scenario_id}: evidence.{field} must be true")
+        if scenario_id == "S-12":
+            _validate_s12_evidence(evidence, manifest_dir, errors)
     artifacts = document.get("artifacts", [])
     if artifacts is not None:
         if not isinstance(artifacts, list):
@@ -320,6 +519,21 @@ def _validate_performance_gate(manifest: Mapping[str, Any], errors: list[str]) -
                 not isinstance(step, Mapping) or step.get("returncode") != 0 for step in steps
             ):
                 errors.append("migration evidence steps incomplete/failed")
+            else:
+                heads = _migration_heads(REPO_ROOT)
+                last_schema = steps[-1].get("schema")
+                evidence_version = (
+                    str(last_schema.get("version") or "")
+                    if isinstance(last_schema, Mapping)
+                    else ""
+                )
+                if heads is None:
+                    errors.append("current migration chain missing for revision verification")
+                elif evidence_version not in heads:
+                    errors.append(
+                        "migration evidence final revision "
+                        f"{evidence_version!r} does not match current alembic head {sorted(heads)!r}"
+                    )
     if junit_path is not None:
         _validate_junit(junit_path, "performance_gate.junit", errors)
 
@@ -480,6 +694,10 @@ def _self_test() -> int:
         REPO_ROOT = root
         try:
             (root / "docs").mkdir(parents=True)
+            (root / "migrations/versions").mkdir(parents=True)
+            (root / "migrations/versions/0070_self_test.py").write_text(
+                'revision = "0070"\ndown_revision = "0069"\n', encoding="utf-8"
+            )
             (root / "docs/configuration-inventory.csv").write_text("path\n", encoding="utf-8")
             (root / "docs/configuration-inventory.md").write_text("# inventory\n", encoding="utf-8")
             (root / "scripts").mkdir(parents=True)
@@ -517,7 +735,10 @@ def _self_test() -> int:
                         "passed": True,
                         "failures": [],
                         "steps": [
-                            {"step": f"step-{i}", "returncode": 0} for i in range(4)
+                            {"step": "step-0", "returncode": 0, "schema": {"version": "0069"}},
+                            {"step": "step-1", "returncode": 0, "schema": {"version": "0070"}},
+                            {"step": "step-2", "returncode": 0, "schema": {"version": "0069"}},
+                            {"step": "step-3", "returncode": 0, "schema": {"version": "0070"}},
                         ],
                     }
                 ),
@@ -569,6 +790,80 @@ def _self_test() -> int:
                             "summary_model_absent": True,
                             "key_rotation_natural_next_fire": True,
                             "weight_change_no_false_conflict": True,
+                        }
+                    )
+                if scenario_id == "S-12":
+                    artifact_a = {
+                        "artifact_id": "art-1",
+                        "version": "1",
+                        "checksum": "sha256:" + "a" * 64,
+                    }
+                    artifact_b = {
+                        "artifact_id": "art-2",
+                        "version": "1",
+                        "checksum": "sha256:" + "b" * 64,
+                    }
+                    execution_exports = {}
+                    for entry_name, execution_id, tool_call_id in (
+                        ("runtime", "task-runtime-1", "call-skill-runtime"),
+                        ("worker", "task-worker-1", "call-skill-worker"),
+                    ):
+                        relative = f".code-flow/evidence/S-12-{entry_name}-export.json"
+                        export_path = root / relative
+                        export_path.write_text(
+                            json.dumps(
+                                {
+                                    "execution": {"id": execution_id},
+                                    "failure_evidence": {
+                                        "failures": [
+                                            {
+                                                "tool_call_id": tool_call_id,
+                                                "error_code": "SKILL_STDOUT_LIMIT",
+                                                "output_truncated": True,
+                                            }
+                                        ]
+                                    },
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        execution_exports[entry_name] = {
+                            "execution_id": execution_id,
+                            "tool_call_id": tool_call_id,
+                            "path": relative,
+                            "sha256": _sha256(export_path),
+                        }
+                    evidence.update(
+                        {
+                            "runtime_execution_observed": True,
+                            "worker_execution_observed": True,
+                            "natural_completion_observed": True,
+                            "forced_termination_observed": True,
+                            "unlisted_output_not_registered": True,
+                            "media_and_path_delivery_blocked": True,
+                            "confirmed_delivery_receipts": True,
+                            "multi_artifact_remediation_state": True,
+                            "export_package_verified": True,
+                            "execution_exports": execution_exports,
+                            "natural_completion": {"exit_code": 0, "completed": True},
+                            "forced_termination": {
+                                "terminated_by_host": True,
+                                "output_registered": False,
+                            },
+                            "artifacts": [artifact_a, artifact_b],
+                            "delivery_receipts": [
+                                {**artifact_a, "confirmed": True},
+                                {**artifact_b, "confirmed": True},
+                            ],
+                            "remediation": {
+                                "before": {"pending": True},
+                                "before_partial": {"pending": True},
+                                "partial": {
+                                    "pending": True,
+                                    "delivered": [artifact_a],
+                                },
+                                "after": {"pending": False},
+                            },
                         }
                     )
                 if secret:

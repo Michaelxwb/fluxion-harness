@@ -439,3 +439,170 @@ async def test_runner_confirmed_delivery_clears_pending_and_keeps_failure_eviden
     assert failure_state.last_failure.artifact_refs[0].artifact_id == "art-1"
     assert len(failure_state.confirmed_deliveries) == 1
     assert failure_state.blocked_attempts
+
+
+@pytest.mark.asyncio
+async def test_registration_trust_is_shared_across_registrars_and_blocks_media_bypass(
+    tmp_path: Path,
+) -> None:
+    from muad_agent_runtime.application.attachments.final_media import FinalMediaRegistrar
+    from muad_agent_runtime.application.attachments.output_service import (
+        OutputScope,
+        SkillOutputArtifactRegistrar,
+    )
+
+    run_id = uuid.uuid4()
+    conversation_id = uuid.uuid4()
+    scope = OutputScope(
+        tenant_id="tenant-trust",
+        run_id=run_id,
+        conversation_id=conversation_id,
+    )
+    workspace = tmp_path / "workspace"
+    execution_id = "skill-" + uuid.uuid4().hex
+    output_dir = workspace / "outputs" / execution_id
+    output_dir.mkdir(parents=True)
+    target = output_dir / "partial.txt"
+    target.write_text("partial", encoding="utf-8")
+    relative = target.relative_to(workspace).as_posix()
+
+    class _FakeWriter:
+        def __init__(self) -> None:
+            self.scope = scope
+            self.saves: list[str] = []
+
+        async def save_registered(self, data, *, relative_path, media_type, kind, metadata=None):
+            del data, media_type, kind, metadata
+            self.saves.append(relative_path)
+            return uuid.uuid4()
+
+    first_writer = _FakeWriter()
+    first = SkillOutputArtifactRegistrar(first_writer)  # type: ignore[arg-type]
+    first.record_rejected(relative, "SKILL_STDOUT_LIMIT")
+
+    second_writer = _FakeWriter()
+    second = SkillOutputArtifactRegistrar(second_writer)  # type: ignore[arg-type]
+    media = FinalMediaRegistrar(workspace_dir=workspace, registrar=second)
+    rendered = await media.apply(f"结论\n\nMEDIA: {relative}")
+
+    assert "未能附加文件" in rendered
+    assert second_writer.saves == []
+
+
+@pytest.mark.asyncio
+async def test_rejected_execution_directory_blocks_unenumerated_file_and_changed_version(
+    tmp_path: Path,
+) -> None:
+    from muad_agent_runtime.application.attachments.final_media import FinalMediaRegistrar
+    from muad_agent_runtime.application.attachments.output_service import (
+        OutputScope,
+        SkillOutputArtifactRegistrar,
+    )
+
+    run_id = uuid.uuid4()
+    scope = OutputScope(tenant_id="tenant-trust-2", run_id=run_id, conversation_id=uuid.uuid4())
+    workspace = tmp_path / "workspace"
+    execution_id = "skill-" + uuid.uuid4().hex
+    output_dir = workspace / "outputs" / execution_id
+    output_dir.mkdir(parents=True)
+    unlisted = output_dir / "unlisted.txt"
+    unlisted.write_text("should not register", encoding="utf-8")
+    relative = unlisted.relative_to(workspace).as_posix()
+
+    class _FakeWriter:
+        def __init__(self) -> None:
+            self.scope = scope
+            self.saves: list[str] = []
+
+        async def save_registered(self, data, *, relative_path, media_type, kind, metadata=None):
+            del data, media_type, kind, metadata
+            self.saves.append(relative_path)
+            return uuid.uuid4()
+
+    writer = _FakeWriter()
+    registrar = SkillOutputArtifactRegistrar(writer)  # type: ignore[arg-type]
+    registrar.mark_skill_execution(
+        f"outputs/{execution_id}", registerable=False, reason="SANDBOX_OUTPUT_LIMIT"
+    )
+    media = FinalMediaRegistrar(
+        workspace_dir=workspace,
+        registrar=SkillOutputArtifactRegistrar(_FakeWriter()),  # type: ignore[arg-type]
+    )
+    rendered = await media.apply(f"MEDIA: {relative}")
+    assert "未能附加文件" in rendered
+    assert writer.saves == []
+
+    allowed_execution = "skill-" + uuid.uuid4().hex
+    allowed_dir = workspace / "outputs" / allowed_execution
+    allowed_dir.mkdir(parents=True)
+    allowed_file = allowed_dir / "allowed.txt"
+    allowed_file.write_text("v1", encoding="utf-8")
+    allowed_rel = allowed_file.relative_to(workspace).as_posix()
+    allowed_checksum = checksum_file(allowed_file)
+    allowed_writer = _FakeWriter()
+    allowed_registrar = SkillOutputArtifactRegistrar(allowed_writer)  # type: ignore[arg-type]
+    allowed_registrar.mark_skill_execution(
+        f"outputs/{allowed_execution}", registerable=True, reason="OK"
+    )
+    allowed_registrar.allow_output(allowed_rel, allowed_checksum)
+    assert await allowed_registrar.register(
+        OutputFile("allowed.txt", allowed_file.stat().st_size, allowed_checksum, allowed_file),
+        workspace_relative_path=allowed_rel,
+    )
+    allowed_file.write_text("v2", encoding="utf-8")
+    changed = FinalMediaRegistrar(
+        workspace_dir=workspace,
+        registrar=SkillOutputArtifactRegistrar(_FakeWriter()),  # type: ignore[arg-type]
+    )
+    rendered_changed = await changed.apply(f"MEDIA: {allowed_rel}")
+    assert "未能附加文件" in rendered_changed
+
+
+@pytest.mark.asyncio
+async def test_same_file_registered_via_skill_and_workspace_path_reuses_identity(
+    tmp_path: Path,
+) -> None:
+    from muad_agent_runtime.application.attachments.output_service import (
+        OutputScope,
+        SkillOutputArtifactRegistrar,
+    )
+
+    workspace = tmp_path / "workspace"
+    execution = "skill-" + uuid.uuid4().hex
+    output_dir = workspace / "outputs" / execution
+    output_dir.mkdir(parents=True)
+    target = output_dir / "report.txt"
+    target.write_text("same bytes", encoding="utf-8")
+    relative = target.relative_to(workspace).as_posix()
+    checksum = checksum_file(target)
+    scope = OutputScope(tenant_id="tenant-identity", run_id=uuid.uuid4(), conversation_id=uuid.uuid4())
+
+    class _DedupWriter:
+        def __init__(self) -> None:
+            self.scope = scope
+            self.ids: dict[tuple[str, str], uuid.UUID] = {}
+            self.calls: list[tuple[str, str]] = []
+
+        async def save_registered(self, data, *, relative_path, media_type, kind, metadata=None):
+            del data, media_type, kind, metadata
+            key = (relative_path, checksum)
+            self.calls.append(key)
+            return self.ids.setdefault(key, uuid.uuid4())
+
+    writer = _DedupWriter()
+    registrar = SkillOutputArtifactRegistrar(writer)  # type: ignore[arg-type]
+    registrar.mark_skill_execution(
+        f"outputs/{execution}", registerable=True, reason="OK"
+    )
+    registrar.allow_output(relative, checksum)
+
+    skill_id = await registrar.register_skill_output(
+        OutputFile("report.txt", target.stat().st_size, checksum, target),
+        workspace_relative_path=relative,
+    )
+    path_id = await registrar.register(
+        OutputFile(relative, target.stat().st_size, checksum, target)
+    )
+
+    assert skill_id == path_id
+    assert writer.calls == [(relative, checksum), (relative, checksum)]

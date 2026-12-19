@@ -333,8 +333,9 @@ class AgentRunState(TypedDict):
     assistant_tool_text: str
     #: 同一 (工具, 错误码) 的连续失败计数；任一工具成功即清零（"有进展"）。
     identical_failures: dict[str, int]
-    failure_pending: bool
+    pending_ordinary_failure: FailureEvidence | None
     confirmed_deliveries: frozenset[FailureArtifactRef]
+    pending_output_failures: tuple[FailureEvidence, ...]
     blocked_attempts: frozenset[str]
     blocked_attempt_sources: Mapping[str, str]
     unknown_write_targets: frozenset[str]
@@ -429,8 +430,9 @@ class _CallOutcome:
 def _failure_state_of(state: AgentRunState) -> FailureState:
     return FailureState(
         last_failure=state["last_failure"],
-        failure_pending=state["failure_pending"],
+        pending_ordinary_failure=state["pending_ordinary_failure"],
         confirmed_deliveries=state["confirmed_deliveries"],
+        pending_output_failures=state["pending_output_failures"],
         identical_failures=state["identical_failures"],
         blocked_attempts=state["blocked_attempts"],
         blocked_attempt_sources=state["blocked_attempt_sources"],
@@ -501,10 +503,9 @@ def _diagnostic_hint_known(diagnostic: Mapping[str, object] | None) -> bool | No
 
 
 def _host_owned_failure(state: Mapping[str, Any]) -> bool:
-    failure = state.get("last_failure")
+    failure = state.get("pending_ordinary_failure")
     return bool(
-        state.get("failure_pending")
-        and failure is not None
+        failure is not None
         and (
             failure.action_owner in {"ADMIN", "NONE"}
             or (failure.hint_known is True and failure.action_owner is None)
@@ -739,8 +740,9 @@ class AgentRunner:
             reply_append=None,
             assistant_tool_text=progress.recovered_window_text if recovered_limit else "",
             identical_failures=dict(restored.identical_failures),
-            failure_pending=restored.failure_pending,
+            pending_ordinary_failure=restored.pending_ordinary_failure,
             confirmed_deliveries=restored.confirmed_deliveries,
+            pending_output_failures=restored.pending_output_failures,
             blocked_attempts=restored.blocked_attempts,
             blocked_attempt_sources=dict(restored.blocked_attempt_sources),
             unknown_write_targets=restored.unknown_write_targets,
@@ -1168,22 +1170,21 @@ class AgentRunner:
             blocked_read = _blocked_read(call, failure_state, _attempt_of(call))
             if blocked_read is not None:
                 return blocked_read
-            last_failure = failure_state.last_failure
+            pending_failure = failure_state.pending_ordinary_failure
             host_owned_interaction = bool(
-                failure_state.failure_pending
-                and last_failure is not None
-                and last_failure.action_owner in {"ADMIN", "NONE"}
+                pending_failure is not None
+                and pending_failure.action_owner in {"ADMIN", "NONE"}
                 and call.call.name == "ask_user"
             )
             if not host_owned_interaction:
                 return None
             effectful = is_effectful(call.effect, call.retry_safety.value)
             detail: dict[str, object] = {"gate_reason": "FAILURE_UNRESOLVED"}
-            source = last_failure.tool_call_id if last_failure is not None else ""
+            source = pending_failure.tool_call_id if pending_failure is not None else ""
             if source:
                 detail["source_tool_call_id"] = source
-            if last_failure is not None:
-                detail["failure_code"] = last_failure.code
+            if pending_failure is not None:
+                detail["failure_code"] = pending_failure.code
             diagnostic: dict[str, object] = {
                 "gate_reason": "FAILURE_UNRESOLVED",
                 "trigger_tool_call_id": call.call.call_id,
@@ -1394,8 +1395,9 @@ class AgentRunner:
             max_identical_failures=state["policy"].max_identical_failures,
         )
         state["last_failure"] = updated.last_failure
-        state["failure_pending"] = updated.failure_pending
+        state["pending_ordinary_failure"] = updated.pending_ordinary_failure
         state["confirmed_deliveries"] = updated.confirmed_deliveries
+        state["pending_output_failures"] = updated.pending_output_failures
         state["identical_failures"] = dict(updated.identical_failures)
         state["blocked_attempts"] = updated.blocked_attempts
         state["blocked_attempt_sources"] = dict(updated.blocked_attempt_sources)

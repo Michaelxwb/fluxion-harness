@@ -1,0 +1,127 @@
+{
+  "started_at": "2026-12-19T04:10:17.496665+00:00",
+  "transport": "real Worker replicas (8002 dev + 8011 extra) + real Console API + real PostgreSQL/Redis; due burst fixture via DB seed",
+  "burst": {
+    "schedule_count": 30,
+    "per_user": 15,
+    "worker_replicas": [
+      {
+        "id": "dev-8002",
+        "metrics_url": "http://127.0.0.1:8002/metrics"
+      },
+      {
+        "id": "extra-8011",
+        "metrics_url": "http://127.0.0.1:8011/metrics"
+      }
+    ],
+    "activated_slot": "2026-12-19T04:10:18.285876+00:00",
+    "processed_schedules": 30,
+    "pending_count": 0,
+    "total_fire_rows": 30,
+    "execution_created_fires": 30,
+    "unique_occurrences": 30,
+    "scheduled_times": [
+      "2026-12-19T04:10:18.285876+00:00"
+    ],
+    "total_execution_rows": 30,
+    "execution_status_counts": {
+      "COMPLETED": 30
+    },
+    "every_execution_fire_has_execution": true,
+    "owner_counts": {},
+    "metrics_before": {
+      "dev-8002": {
+        "schedule_admission_duration_seconds_count": 42.0,
+        "schedule_admission_total{status=\"failed_permanent\"}": 1.0,
+        "schedule_admission_total{status=\"ok\"}": 41.0,
+        "schedule_fire_skipped_total{reason=\"MISFIRE\"}": 12.0,
+        "schedule_fire_skipped_total{reason=\"NON_WORKDAY\"}": 2.0,
+        "schedule_preflight_total{code=\"OK\",mode=\"AGENTIC\",status=\"PASSED\"}": 5.0,
+        "schedule_preflight_total{code=\"SCHEDULE_DEPENDENCY_MISSING\",mode=\"AGENTIC\",status=\"FAILED\"}": 1.0,
+        "scheduled_fire_total{status=\"EXECUTION_CREATED\"}": 41.0,
+        "scheduled_fire_total{status=\"FAILED_ADMISSION\"}": 1.0,
+        "scheduled_fire_total{status=\"SKIPPED\"}": 14.0
+      },
+      "extra-8011": {}
+    },
+    "metrics_after": {
+      "dev-8002": {
+        "schedule_admission_duration_seconds_count": 64.0,
+        "schedule_admission_total{status=\"failed_permanent\"}": 1.0,
+        "schedule_admission_total{status=\"ok\"}": 63.0,
+        "schedule_fire_skipped_total{reason=\"MISFIRE\"}": 12.0,
+        "schedule_fire_skipped_total{reason=\"NON_WORKDAY\"}": 2.0,
+        "schedule_preflight_total{code=\"OK\",mode=\"AGENTIC\",status=\"PASSED\"}": 5.0,
+        "schedule_preflight_total{code=\"SCHEDULE_DEPENDENCY_MISSING\",mode=\"AGENTIC\",status=\"FAILED\"}": 1.0,
+        "scheduled_fire_total{status=\"EXECUTION_CREATED\"}": 63.0,
+        "scheduled_fire_total{status=\"FAILED_ADMISSION\"}": 1.0,
+        "scheduled_fire_total{status=\"SKIPPED\"}": 14.0
+      },
+      "extra-8011": {
+        "schedule_admission_duration_seconds_count": 8.0,
+        "schedule_admission_total{status=\"ok\"}": 8.0,
+        "scheduled_fire_total{status=\"EXECUTION_CREATED\"}": 8.0
+      }
+    },
+    "metrics_delta": {
+      "dev-8002": {
+        "schedule_admission_total{status=\"ok\"}": 22.0,
+        "scheduled_fire_total{status=\"EXECUTION_CREATED\"}": 22.0
+      },
+      "extra-8011": {
+        "schedule_admission_total{status=\"ok\"}": 8.0,
+        "scheduled_fire_total{status=\"EXECUTION_CREATED\"}": 8.0
+      }
+    },
+    "execution_status_counts_after_wait": {
+      "COMPLETED": 30
+    }
+  },
+  "quota_skip": {
+    "max_fires_per_day_per_user": 3,
+    "original_quota": 500,
+    "schedule_count": 5,
+    "fire_statuses": [
+      {
+        "status": "EXECUTION_CREATED",
+        "skip_reason": null,
+        "admission_error_code": null
+      },
+      {
+        "status": "EXECUTION_CREATED",
+        "skip_reason": null,
+        "admission_error_code": null
+      },
+      {
+        "status": "EXECUTION_CREATED",
+        "skip_reason": null,
+        "admission_error_code": null
+      },
+      {
+        "status": "SKIPPED",
+        "skip_reason": "QUOTA",
+        "admission_error_code": null
+      },
+      {
+        "status": "SKIPPED",
+        "skip_reason": "QUOTA",
+        "admission_error_code": null
+      }
+    ],
+    "execution_count": 3,
+    "total_fire_rows": 5,
+    "every_execution_fire_has_execution": true,
+    "metrics_delta": {
+      "dev-8002": {},
+      "extra-8011": {
+        "schedule_admission_total{status=\"ok\"}": 5.0,
+        "schedule_fire_skipped_total{reason=\"QUOTA\"}": 2.0,
+        "scheduled_fire_total{status=\"EXECUTION_CREATED\"}": 3.0,
+        "scheduled_fire_total{status=\"SKIPPED\"}": 2.0
+      }
+    }
+  },
+  "status": "PASS",
+  "errors": [],
+  "finished_at": "2026-12-19T04:10:39.359627+00:00"
+}

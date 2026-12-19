@@ -3,7 +3,7 @@
   "collection_origin": "real",
   "scenario": "scheduled-task-hardening-baseline",
   "scenario_mode": "baseline",
-  "captured_at": "2026-12-18T18:03:32.817801+00:00",
+  "captured_at": "2026-12-19T01:53:52.346068+00:00",
   "environment": {
     "pg_version": "15.18 (Debian 15.18-1.pgdg13+1)",
     "redis_version": "6.2.20",
@@ -18,7 +18,7 @@
       "git_dirty": true
     },
     "workspace": {
-      "digest": "faf961c0525a79212a066b4dca758ecb079c1f4a9a4922709144492c44e0cb7b",
+      "digest": "26791143ef124a76f96675178cbe25195221693123f2fae4fd4c1e4a56e5ef04",
       "git_dirty": true
     }
   },
@@ -81,47 +81,47 @@
   "artifacts": [
     {
       "path": "raw/single_low.json",
-      "sha256": "5359f0063371868e0886289d2d286ffdda868ee91b29653b079d5fa144a36e08",
-      "bytes": 3301
+      "sha256": "e52014e28210fb8652443db4020fbfc4910c4c88b06ab844286d21e2f04e2574",
+      "bytes": 3298
     },
     {
       "path": "raw/same_user_burst.json",
-      "sha256": "4fd1a9eea33b11a6ffe06da2d6434e999344e5fbc984d95471078e3f604a93bd",
-      "bytes": 3330
+      "sha256": "61a8056e8a669dc2208a3cce92ee6a95f7a818d9853cd32214898360b4e565bb",
+      "bytes": 3334
     },
     {
       "path": "raw/multi_user_burst.json",
-      "sha256": "82a92033c390b84834188130a686ca9df84d8161be57f8e92342f4a9e2d91abf",
-      "bytes": 3333
+      "sha256": "e260c48bd08c5058261735738d5d351cb89a00eaf5616b45aad9d0509aaf61fd",
+      "bytes": 3338
     },
     {
       "path": "raw/skip_quota.json",
-      "sha256": "57a042aa66a682c55cd9d5c40bf2b50a65164561f64858621063019ef4c1a3e2",
-      "bytes": 3296
+      "sha256": "7f12cc525baf40eb380e9bf06f6ef246d04e08751be8a615863d1005c4178ce7",
+      "bytes": 3292
     },
     {
       "path": "raw/explain_claim_query.json",
-      "sha256": "388f817cee6fa86b298a74bf370cb0adf15a89d4556e811ed24955e4ba5d96b9",
+      "sha256": "0c29e2a693eca0ddb0897795b04df70b7fe4aa0077a3bb02b9483d07b1138c7c",
       "bytes": 6862
     },
     {
       "path": "raw/explain_claim_query_null_revision.json",
-      "sha256": "aede96911abd63f996789bf0e0b33447e3d014b2e23f0402a41d73574370e4bf",
+      "sha256": "69c40741bfb9be798b471cc8b9e20afe7747060979dcd20a7f45a1e56b0e8a04",
       "bytes": 6941
     },
     {
       "path": "raw/explain_last_fire_query.json",
-      "sha256": "934243bd92472195c60fda52ec9a373c2c7829f75be783113bbc3d5d71ea03c8",
-      "bytes": 7291
+      "sha256": "1c27d0fcad5ee8c218625a6b4f38ed1919d7768e7bcfd9239669b97bc9d6679b",
+      "bytes": 7293
     },
     {
       "path": "raw/explain_quota_count_query.json",
-      "sha256": "4b96c2a9f98c51146bf3796de0114008711b49828ca46b80bf95ae928cbfa765",
+      "sha256": "c1e3cde7cba022ebc08356ee439e4329efeec29267513008c509899ed04c65d7",
       "bytes": 7283
     },
     {
       "path": "raw/explain_draft_read_query.json",
-      "sha256": "e36d98261cc974c904c1021253be8c339e597dd2cd2260fc14dc87aa9a335841",
+      "sha256": "8bff827fa9b412c92099e753acd237ea9946fd97af464400a5d0480993acf547",
       "bytes": 3085
     }
   ],

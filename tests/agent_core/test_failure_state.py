@@ -593,10 +593,22 @@ def test_new_failure_does_not_inherit_old_confirmed_deliveries() -> None:
         ),
         max_identical_failures=5,
     )
-    assert state.confirmed_deliveries == frozenset()
+    # Old obligation keeps its own partial progress; the new call does not inherit it.
+    assert len(state.confirmed_deliveries) == 1
+    assert len(state.pending_output_failures) == 2
+    assert state.failure_pending is True
+    state = update_failure_state(
+        state,
+        _delivery(artifact_id="art-3", checksum="sha256:" + "c" * 64),
+        max_identical_failures=5,
+    )
+    assert [item.tool_call_id for item in state.pending_output_failures] == [
+        "call-skill",
+        "call-skill-2",
+    ]
     assert state.failure_pending is True
     restored = FailureState.from_payload(state.as_payload())
-    assert restored.confirmed_deliveries == frozenset()
+    assert len(restored.pending_output_failures) == 2
     assert restored.last_failure.code == "SANDBOX_OUTPUT_LIMIT"
 
 
@@ -725,3 +737,276 @@ def test_event_replay_restores_partial_delivery_then_completes() -> None:
     complete = replay_failure_state(complete_fold, max_identical_failures=5)
     assert complete.failure_pending is False
     assert len(complete.confirmed_deliveries) == 2
+
+
+def _output_failure_signal(
+    refs: tuple[FailureArtifactRef, ...] | None = None,
+) -> FailureSignal:
+    values = refs or (
+        FailureArtifactRef("art-1", "1", "sha256:" + "a" * 64, "call-skill"),
+    )
+    return FailureSignal(
+        tool="execute",
+        tool_call_id="call-skill",
+        business_status="FAILED",
+        failure_layer="CONTENT",
+        error_code="SKILL_STDOUT_LIMIT",
+        retryable=False,
+        artifact_refs=values,
+        required_count=len(values),
+        all_required_registered=True,
+    )
+
+
+def _delivery_success(
+    artifact_id: str, checksum: str, *, call_id: str = "call-deliver"
+) -> FailureSignal:
+    return FailureSignal(
+        tool="deliver_artifact",
+        tool_call_id=call_id,
+        business_status="SUCCEEDED",
+        failure_layer="NONE",
+        delivery_fact=DeliveryFact(
+            tool_call_id=call_id,
+            artifact_id=artifact_id,
+            version="1",
+            checksum=checksum,
+            confirmed=True,
+            outcome="DELIVERED",
+        ),
+    )
+
+
+def test_intermediate_failure_does_not_overwrite_pending_output_remediation() -> None:
+    a = "sha256:" + "a" * 64
+    b = "sha256:" + "b" * 64
+    state = update_failure_state(
+        FailureState(), _output_failure_signal(), max_identical_failures=5
+    )
+    state = update_failure_state(
+        state,
+        FailureSignal(
+            tool="deliver_artifact",
+            tool_call_id="call-deliver-fail",
+            business_status="FAILED",
+            failure_layer="TOOL",
+            error_code="ATTACHMENT_NOT_FOUND",
+            retryable=False,
+        ),
+        max_identical_failures=5,
+    )
+    assert state.failure_pending is True
+    assert state.pending_output_failures
+    assert state.last_failure is not None
+    assert state.last_failure.code == "ATTACHMENT_NOT_FOUND"
+
+    state = update_failure_state(
+        state,
+        _delivery_success("unrelated-b", b, call_id="call-deliver-b"),
+        max_identical_failures=5,
+    )
+    assert state.failure_pending is True
+    assert state.pending_output_failures
+    assert state.pending_output_failures[0].code == "SKILL_STDOUT_LIMIT"
+
+    state = update_failure_state(
+        state, _delivery_success("art-1", a, call_id="call-deliver-a"), max_identical_failures=5
+    )
+    assert state.failure_pending is False
+    assert not state.pending_output_failures
+
+
+def test_partial_delivery_then_other_failure_then_restore_and_complete() -> None:
+    a = "sha256:" + "a" * 64
+    b = "sha256:" + "b" * 64
+    refs = (
+        FailureArtifactRef("art-1", "1", a, "call-skill"),
+        FailureArtifactRef("art-2", "1", b, "call-skill"),
+    )
+    state = update_failure_state(
+        FailureState(), _output_failure_signal(refs), max_identical_failures=5
+    )
+    state = update_failure_state(
+        state, _delivery_success("art-1", a, call_id="call-deliver-1"), max_identical_failures=5
+    )
+    assert state.failure_pending is True
+    assert len(state.confirmed_deliveries) == 1
+
+    state = update_failure_state(
+        state,
+        FailureSignal(
+            tool="read_attachment",
+            tool_call_id="call-read",
+            business_status="FAILED",
+            failure_layer="TOOL",
+            error_code="ATTACHMENT_NOT_FOUND",
+            retryable=False,
+        ),
+        max_identical_failures=5,
+    )
+    assert state.failure_pending is True
+    assert state.pending_output_failures
+    assert len(state.confirmed_deliveries) == 1
+
+    restored = FailureState.from_payload(state.as_payload())
+    assert restored.pending_output_failures
+    assert len(restored.confirmed_deliveries) == 1
+    restored = update_failure_state(
+        restored,
+        _delivery_success("art-2", b, call_id="call-deliver-2"),
+        max_identical_failures=5,
+    )
+    assert not restored.pending_output_failures
+
+
+def test_review_progress_cannot_clear_pending_output_failure() -> None:
+    state = update_failure_state(
+        FailureState(), _output_failure_signal(), max_identical_failures=5
+    )
+    state = update_failure_state(
+        state,
+        FailureSignal(
+            tool="skill_review",
+            tool_call_id="call-review-1",
+            business_status="FAILED",
+            failure_layer="TOOL",
+            error_code="SKILL_REVIEW_NO_PROGRESS",
+            retryable=False,
+            review_progress=("draft-1", 1, 1),
+        ),
+        max_identical_failures=5,
+    )
+    assert state.failure_pending is True
+    assert state.pending_output_failures
+
+    state = update_failure_state(
+        state,
+        FailureSignal(
+            tool="skill_review",
+            tool_call_id="call-review-2",
+            business_status="SUCCEEDED",
+            failure_layer="NONE",
+            review_progress=("draft-1", 2, 0),
+        ),
+        max_identical_failures=5,
+    )
+    assert state.pending_output_failures
+    assert state.failure_pending is True
+
+    restored = FailureState.from_payload(
+        {**state.as_payload(), "failure_pending": False}
+    )
+    assert restored.pending_output_failures
+    assert restored.failure_pending is True
+
+
+def test_consecutive_output_failures_keep_each_obligation_until_delivered() -> None:
+    a_checksum = "sha256:" + "a" * 64
+    b_checksum = "sha256:" + "b" * 64
+    failure_a = replace(
+        _output_failure_signal(
+            (FailureArtifactRef("art-a", "1", a_checksum, "call-skill-a"),)
+        ),
+        tool_call_id="call-skill-a",
+    )
+    failure_b = replace(
+        _output_failure_signal(
+            (FailureArtifactRef("art-b", "1", b_checksum, "call-skill-b"),)
+        ),
+        tool_call_id="call-skill-b",
+    )
+    state = update_failure_state(FailureState(), failure_a, max_identical_failures=5)
+    state = update_failure_state(state, failure_b, max_identical_failures=5)
+    assert len(state.pending_output_failures) == 2
+    assert state.failure_pending is True
+
+    state = update_failure_state(
+        state,
+        _delivery_success("art-b", b_checksum, call_id="call-deliver-b"),
+        max_identical_failures=5,
+    )
+    assert [item.tool_call_id for item in state.pending_output_failures] == [
+        "call-skill-a"
+    ]
+    assert state.failure_pending is True
+
+    state = update_failure_state(
+        state,
+        _delivery_success("art-a", a_checksum, call_id="call-deliver-a"),
+        max_identical_failures=5,
+    )
+    assert state.pending_output_failures == ()
+    assert state.failure_pending is False
+
+
+def test_ordinary_failure_resolves_independently_while_output_obligation_remains() -> None:
+    checksum = "sha256:" + "a" * 64
+    state = update_failure_state(
+        FailureState(), _output_failure_signal(), max_identical_failures=5
+    )
+    read_failure = FailureSignal(
+        tool="read_attachment",
+        tool_call_id="call-read-fail",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="ATTACHMENT_NOT_FOUND",
+        retryable=False,
+    )
+    read_success = FailureSignal(
+        tool="read_attachment",
+        tool_call_id="call-read-ok",
+        business_status="SUCCEEDED",
+        failure_layer="NONE",
+    )
+    state = FailureState.from_payload(
+        update_failure_state(state, read_failure, max_identical_failures=5).as_payload()
+    )
+    state = FailureState.from_payload(
+        update_failure_state(state, read_success, max_identical_failures=5).as_payload()
+    )
+    assert state.pending_ordinary_failure is None
+    assert state.failure_pending is True
+    assert len(state.pending_output_failures) == 1
+
+    state = update_failure_state(
+        state,
+        _delivery_success("art-1", checksum, call_id="call-deliver-a"),
+        max_identical_failures=5,
+    )
+    assert state.pending_output_failures == ()
+    assert state.failure_pending is False
+    assert state.last_failure is not None
+    assert state.last_failure.code == "ATTACHMENT_NOT_FOUND"
+
+
+def test_ordinary_failure_before_output_failure_resolves_in_either_success_order() -> None:
+    checksum = "sha256:" + "a" * 64
+    read_failure = FailureSignal(
+        tool="read_attachment",
+        tool_call_id="call-read-fail",
+        business_status="FAILED",
+        failure_layer="TOOL",
+        error_code="ATTACHMENT_NOT_FOUND",
+        retryable=False,
+    )
+    read_success = FailureSignal(
+        tool="read_attachment",
+        tool_call_id="call-read-ok",
+        business_status="SUCCEEDED",
+        failure_layer="NONE",
+    )
+    delivery_success = _delivery_success("art-1", checksum, call_id="call-deliver-a")
+    for order in ((read_success, delivery_success), (delivery_success, read_success)):
+        state = update_failure_state(
+            FailureState(), read_failure, max_identical_failures=5
+        )
+        state = update_failure_state(
+            state, _output_failure_signal(), max_identical_failures=5
+        )
+        for signal in order:
+            state = FailureState.from_payload(
+                update_failure_state(state, signal, max_identical_failures=5).as_payload()
+            )
+        assert state.failure_pending is False
+        assert state.pending_ordinary_failure is None
+        assert state.pending_output_failures == ()

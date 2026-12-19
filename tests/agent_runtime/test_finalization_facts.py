@@ -342,7 +342,14 @@ def test_tool_failure_uses_the_same_frozen_source_rule() -> None:
             "TOOL_FAILURE",
             failure_state=FailureState(
                 no_progress=False,
-                failure_pending=True,
+                pending_ordinary_failure=FailureEvidence(
+                    tool="draft_schedule",
+                    tool_call_id="call-guard",
+                    code="TOOL_RETRY_UNSAFE",
+                    message="pending",
+                    status="FAILED",
+                    failure_layer="TOOL",
+                ),
                 no_progress_trigger_call_id="call-guard",
                 no_progress_source_call_id="call-business",
             ),

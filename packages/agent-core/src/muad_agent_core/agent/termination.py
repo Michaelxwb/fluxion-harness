@@ -185,8 +185,8 @@ class FailureEvidence:
 @dataclass(frozen=True, slots=True)
 class FailureState:
     last_failure: FailureEvidence | None = None
-    #: A failure has not yet been followed by a successful corrective call.
-    failure_pending: bool = False
+    #: Most recent still-unresolved ordinary (non-output) failure.
+    pending_ordinary_failure: FailureEvidence | None = None
     identical_failures: Mapping[str, int] = field(default_factory=dict)
     no_progress: bool = False
     blocked_attempts: frozenset[str] = frozenset()
@@ -206,11 +206,25 @@ class FailureState:
     no_progress_source_call_id: str = ""
     #: Confirmed deliveries matched to the current output-boundary failure's refs.
     confirmed_deliveries: frozenset[FailureArtifactRef] = frozenset()
+    #: Output-boundary failures kept separate from the latest tool-failure diagnostic,
+    #: one obligation per failed tool_call_id; only until fully remediated.
+    pending_output_failures: tuple[FailureEvidence, ...] = ()
+
+    @property
+    def failure_pending(self) -> bool:
+        return (
+            self.pending_ordinary_failure is not None
+            or bool(self.pending_output_failures)
+        )
 
     def as_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "last_failure": self.last_failure.as_payload() if self.last_failure else None,
-            "failure_pending": self.failure_pending,
+            "pending_ordinary_failure": (
+                self.pending_ordinary_failure.as_payload()
+                if self.pending_ordinary_failure is not None
+                else None
+            ),
             "identical_failures": dict(self.identical_failures),
             "no_progress": self.no_progress,
             "blocked_attempts": sorted(self.blocked_attempts),
@@ -242,6 +256,10 @@ class FailureState:
                         item.tool_call_id,
                     ),
                 )
+            ]
+        if self.pending_output_failures:
+            payload["pending_output_failures"] = [
+                item.as_payload() for item in self.pending_output_failures
             ]
         return payload
 
@@ -285,6 +303,17 @@ class FailureState:
         operation_sources = payload.get("unknown_operation_sources")
         trigger = payload.get("no_progress_trigger_call_id")
         source = payload.get("no_progress_source_call_id")
+        last_failure = FailureEvidence.from_payload(payload.get("last_failure"))
+        pending_output_failures: list[FailureEvidence] = []
+        raw_pending = payload.get("pending_output_failures")
+        if isinstance(raw_pending, list | tuple):
+            for entry in raw_pending:
+                parsed = FailureEvidence.from_payload(entry)
+                if parsed is not None:
+                    pending_output_failures.append(parsed)
+        pending_ordinary_failure = FailureEvidence.from_payload(
+            payload.get("pending_ordinary_failure")
+        )
         return cls(
             blocked_attempts=blocked_set,
             blocked_attempt_sources=(
@@ -302,8 +331,8 @@ class FailureState:
                 if isinstance(operation_sources, Mapping) else {}
             ),
             reviews=reviews,
-            last_failure=FailureEvidence.from_payload(payload.get("last_failure")),
-            failure_pending=payload.get("failure_pending") is True,
+            last_failure=last_failure,
+            pending_ordinary_failure=pending_ordinary_failure,
             identical_failures=counts,
             no_progress=payload.get("no_progress") is True,
             no_progress_trigger_call_id=trigger if isinstance(trigger, str) else "",
@@ -311,6 +340,7 @@ class FailureState:
             confirmed_deliveries=frozenset(
                 _artifact_refs_from_payload(payload.get("confirmed_deliveries"))
             ),
+            pending_output_failures=tuple(pending_output_failures),
         )
 
 

@@ -1,9 +1,9 @@
 {
   "scenario_id": "S-12",
   "priority": "P0",
-  "status": "PASS",
+  "status": "NOT_RUN",
   "executed_at": "2026-12-18T22:07:43.273843+00:00",
-  "summary": "FEAT-17 Skill 输出边界：stdout/stderr 超限准确诊断 SKILL_STDOUT_LIMIT（非泛化码），自然完成且完整产物登记/强制终止仅诊断；deliver_artifact 关联矩阵、Checkpoint/事件重放、无矛盾脚注；导出投影统一分类/汇总仅 RUN 且无密钥泄漏。",
+  "summary": "评审发现 Skill 产物登记与 pending 解除缺陷；相关修复已落地，但当前证据仅有模块测试统计，缺少 Runtime/Worker 实际执行 ID、自然退出/强制终止事实、产物不可变版本与校验和、真实交付回执、多产物补救状态变化与实际导出包；需按 S-12 在真实环境重新验收。",
   "steps": [
     {
       "action": "run core/runtime/worker/console export skill-output boundary tests",
@@ -103,7 +103,8 @@
         "skipped": 0,
         "job": "automated_integration"
       }
-    ]
+    ],
+    "status": "INSUFFICIENT_REAL_SCENARIO_EVIDENCE"
   },
   "artifacts": [
     ".code-flow/tasks/2026-12-19/scheduled-task-hardening/evidence/task-018-runs/s12_e07-junit.xml"

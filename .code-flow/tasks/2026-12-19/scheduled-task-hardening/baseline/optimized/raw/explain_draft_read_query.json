@@ -4,9 +4,9 @@
   "explain_id": "draft_read_query",
   "explain_analyze_buffers": true,
   "sql": "\nSELECT task.task_schedule_draft.*,\n       CASE\n           WHEN task.task_schedule_draft.status = 'PENDING'\n            AND task.task_schedule_draft.expires_at <= now()\n           THEN 'EXPIRED'\n           ELSE task.task_schedule_draft.status\n       END AS effective_status\nFROM task.task_schedule_draft\nWHERE task.task_schedule_draft.id = $1\n  AND task.task_schedule_draft.tenant_id = $2\n  AND task.task_schedule_draft.owner_user_id = $3\n  AND task.task_schedule_draft.is_deleted = false\n",
-  "plan": "{\n  \"Plan\": {\n    \"Node Type\": \"Index Scan\",\n    \"Parallel Aware\": false,\n    \"Async Capable\": false,\n    \"Scan Direction\": \"Forward\",\n    \"Index Name\": \"uq_task_schedule_draft_idempotency\",\n    \"Relation Name\": \"task_schedule_draft\",\n    \"Alias\": \"task_schedule_draft\",\n    \"Startup Cost\": 0.14,\n    \"Total Cost\": 2.37,\n    \"Plan Rows\": 1,\n    \"Plan Width\": 1479,\n    \"Actual Startup Time\": 0.004,\n    \"Actual Total Time\": 0.004,\n    \"Actual Rows\": 1,\n    \"Actual Loops\": 1,\n    \"Index Cond\": \"((tenant_id)::text = 'gate-explain-draft-19b4907e'::text)\",\n    \"Rows Removed by Index Recheck\": 0,\n    \"Filter\": \"((id = '112436d8-606a-414e-8e80-48f589ec6b61'::uuid) AND (owner_user_id = 'af740222-375b-48ba-b5b7-aa6706fc2855'::uuid))\",\n    \"Rows Removed by Filter\": 0,\n    \"Shared Hit Blocks\": 2,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0\n  },\n  \"Planning\": {\n    \"Shared Hit Blocks\": 154,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0\n  },\n  \"Planning Time\": 0.626,\n  \"Triggers\": [],\n  \"Execution Time\": 0.009\n}",
-  "execution_time_ms": 0.009,
-  "planning_time_ms": 0.626,
+  "plan": "{\n  \"Plan\": {\n    \"Node Type\": \"Index Scan\",\n    \"Parallel Aware\": false,\n    \"Async Capable\": false,\n    \"Scan Direction\": \"Forward\",\n    \"Index Name\": \"uq_task_schedule_draft_idempotency\",\n    \"Relation Name\": \"task_schedule_draft\",\n    \"Alias\": \"task_schedule_draft\",\n    \"Startup Cost\": 0.14,\n    \"Total Cost\": 2.37,\n    \"Plan Rows\": 1,\n    \"Plan Width\": 1479,\n    \"Actual Startup Time\": 0.005,\n    \"Actual Total Time\": 0.005,\n    \"Actual Rows\": 1,\n    \"Actual Loops\": 1,\n    \"Index Cond\": \"((tenant_id)::text = 'gate-explain-draft-aacc5f8d'::text)\",\n    \"Rows Removed by Index Recheck\": 0,\n    \"Filter\": \"((id = '5daa5c7a-4df2-448e-bd1c-8d65815d64d9'::uuid) AND (owner_user_id = '4dcdc1b5-b9d1-47a9-b749-f8ed581df548'::uuid))\",\n    \"Rows Removed by Filter\": 0,\n    \"Shared Hit Blocks\": 2,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0\n  },\n  \"Planning\": {\n    \"Shared Hit Blocks\": 154,\n    \"Shared Read Blocks\": 0,\n    \"Shared Dirtied Blocks\": 0,\n    \"Shared Written Blocks\": 0,\n    \"Local Hit Blocks\": 0,\n    \"Local Read Blocks\": 0,\n    \"Local Dirtied Blocks\": 0,\n    \"Local Written Blocks\": 0,\n    \"Temp Read Blocks\": 0,\n    \"Temp Written Blocks\": 0,\n    \"I/O Read Time\": 0.0,\n    \"I/O Write Time\": 0.0,\n    \"Temp I/O Read Time\": 0.0,\n    \"Temp I/O Write Time\": 0.0\n  },\n  \"Planning Time\": 0.595,\n  \"Triggers\": [],\n  \"Execution Time\": 0.01\n}",
+  "execution_time_ms": 0.01,
+  "planning_time_ms": 0.595,
   "scan_rows": 1,
   "shared_buffer_hits": 2,
   "shared_buffer_reads": 0,
@@ -19,18 +19,18 @@
     "cpu_count": 15,
     "python": "3.12.13",
     "source": {
-      "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
-      "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+      "revision": "b7656c9cbde3113723daaa840c8c98c27647df0c",
+      "digest": "7f315f5c5c24c87f767bed4b31f890dbc66a8c07bd11d7c344438187fd8414d9",
       "git_dirty": true
     },
     "workspace": {
-      "digest": "406d48592d98dda2b55d37a30d236b0cb908762df20a7e053040a7590e5a8a8a",
+      "digest": "5fef8c1dcd33e4481985c009ec25140ce43099e545e687951766356a2a08196b",
       "git_dirty": true
     }
   },
   "source": {
-    "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
-    "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+    "revision": "b7656c9cbde3113723daaa840c8c98c27647df0c",
+    "digest": "7f315f5c5c24c87f767bed4b31f890dbc66a8c07bd11d7c344438187fd8414d9",
     "git_dirty": true
   },
   "notes": "EXPLAIN (ANALYZE, BUFFERS) on isolated PostgreSQL"

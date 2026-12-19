@@ -67,3 +67,17 @@ def test_deliver_artifact_accepts_either_artifact_id_or_path() -> None:
     schema = registry.get(DELIVER_ARTIFACT_TOOL).input_schema
     assert set(schema["properties"]) == {"artifact_id", "path", "allow_internal", "force"}
     assert "required" not in schema
+
+
+def test_internal_symlink_alias_resolves_to_canonical_workspace_identity(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    canonical = workspace / "outputs/call-1/report.pdf"
+    alias = workspace / "data/alias.txt"
+    alias.symlink_to(canonical)
+
+    via_alias = resolve_workspace_file(workspace, "data/alias.txt")
+    via_dot = resolve_workspace_file(workspace, "outputs/./call-1/report.pdf")
+
+    assert via_alias.relative_path == "outputs/call-1/report.pdf"
+    assert via_dot.relative_path == "outputs/call-1/report.pdf"
+    assert via_alias.checksum == via_dot.checksum

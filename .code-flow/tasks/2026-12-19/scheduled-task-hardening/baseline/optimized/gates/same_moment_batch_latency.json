@@ -11,18 +11,18 @@
     "cpu_count": 15,
     "python": "3.12.13",
     "source": {
-      "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
-      "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+      "revision": "b7656c9cbde3113723daaa840c8c98c27647df0c",
+      "digest": "7f315f5c5c24c87f767bed4b31f890dbc66a8c07bd11d7c344438187fd8414d9",
       "git_dirty": true
     },
     "workspace": {
-      "digest": "406d48592d98dda2b55d37a30d236b0cb908762df20a7e053040a7590e5a8a8a",
+      "digest": "5fef8c1dcd33e4481985c009ec25140ce43099e545e687951766356a2a08196b",
       "git_dirty": true
     }
   },
   "source": {
-    "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
-    "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+    "revision": "b7656c9cbde3113723daaa840c8c98c27647df0c",
+    "digest": "7f315f5c5c24c87f767bed4b31f890dbc66a8c07bd11d7c344438187fd8414d9",
     "git_dirty": true
   },
   "notes": "real isolated PostgreSQL/Redis collection",
@@ -30,10 +30,10 @@
     "same_user_burst",
     "multi_user_burst"
   ],
-  "same_user_burst_p95_latency_ms": 152.305,
-  "same_user_burst_p99_latency_ms": 152.305,
-  "same_user_burst_throughput_occ_per_sec": 106.704,
-  "multi_user_burst_p95_latency_ms": 176.796,
-  "multi_user_burst_p99_latency_ms": 176.796,
-  "multi_user_burst_throughput_occ_per_sec": 79.316
+  "same_user_burst_p95_latency_ms": 143.26,
+  "same_user_burst_p99_latency_ms": 143.26,
+  "same_user_burst_throughput_occ_per_sec": 66.882,
+  "multi_user_burst_p95_latency_ms": 111.59,
+  "multi_user_burst_p99_latency_ms": 111.59,
+  "multi_user_burst_throughput_occ_per_sec": 84.335
 }

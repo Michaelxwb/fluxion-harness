@@ -447,7 +447,16 @@ def test_tool_failure_shows_the_business_cause_and_the_protecting_gate() -> None
         status="TOOL_FAILURE",
         failure_state=FailureState(
             no_progress=True,
-            failure_pending=True,
+            pending_ordinary_failure=FailureEvidence(
+                tool="execute",
+                tool_call_id="call-retry",
+                code="TOOL_RETRY_UNSAFE",
+                message="pending",
+                status="FAILED",
+                failure_layer="TOOL",
+                action_owner="NONE",
+                hint_known=True,
+            ),
             no_progress_trigger_call_id="call-retry",
             no_progress_source_call_id="call-timeout",
         ),
@@ -682,7 +691,7 @@ def test_repeated_failure_shows_count_and_platform_detail() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -733,7 +742,7 @@ def test_failure_without_platform_detail_shows_adapter_message(
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -800,7 +809,7 @@ def test_error_code_is_hidden_but_adapter_message_or_platform_detail_is_visible(
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -952,7 +961,7 @@ def test_message_key_is_localized_by_run_locale() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -984,7 +993,7 @@ def test_unknown_message_key_falls_back_to_safe_message() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -1015,7 +1024,7 @@ def test_numeric_platform_code_and_missing_platform_message_are_shown() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",

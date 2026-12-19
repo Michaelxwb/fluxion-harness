@@ -6,67 +6,67 @@
   "repeats": [
     {
       "repeat": 1,
-      "tenant_id": "gate-cand-skip_quota-0-40343914",
+      "tenant_id": "gate-cand-skip_quota-0-8caa17db",
       "occurrences_succeeded": 0,
       "occurrences_skipped": 5,
       "executions_created": 0,
       "scheduler_processed": 5,
       "metrics": {
-        "sql_calls": 54,
-        "transactions": 13,
-        "pg_stat_statements_calls": 0,
-        "shared_buffer_hits": 457,
+        "sql_calls": 55,
+        "transactions": 15,
+        "pg_stat_statements_calls": 95,
+        "shared_buffer_hits": 438,
         "shared_buffer_reads": 0,
-        "wal_bytes": 13916,
-        "db_time_ms": 1.412,
+        "wal_bytes": 13782,
+        "db_time_ms": 3.854,
         "console_material_calls": 0,
-        "wall_seconds": 0.062028,
-        "throughput_occ_per_sec": 80.609,
-        "p95_latency_ms": 98.635,
-        "p99_latency_ms": 98.635
+        "wall_seconds": 0.141298,
+        "throughput_occ_per_sec": 35.386,
+        "p95_latency_ms": 21.062,
+        "p99_latency_ms": 21.062
       },
       "normalized": {
-        "sql_calls": 10.8,
-        "transactions": 2.6,
+        "sql_calls": 11.0,
+        "transactions": 3.0,
         "shared_buffer_reads": 0.0,
-        "shared_buffer_hits": 91.4,
-        "wal_bytes": 2783.2,
-        "db_time_ms": 0.2824
+        "shared_buffer_hits": 87.6,
+        "wal_bytes": 2756.4,
+        "db_time_ms": 0.7708
       },
-      "collection_started_at": "2026-12-18T21:23:30.201169+00:00",
-      "collection_finished_at": "2026-12-18T21:23:30.201180+00:00"
+      "collection_started_at": "2026-12-19T02:13:09.133478+00:00",
+      "collection_finished_at": "2026-12-19T02:13:09.133496+00:00"
     },
     {
       "repeat": 2,
-      "tenant_id": "gate-cand-skip_quota-1-1482407c",
+      "tenant_id": "gate-cand-skip_quota-1-30690aba",
       "occurrences_succeeded": 0,
       "occurrences_skipped": 5,
       "executions_created": 0,
       "scheduler_processed": 5,
       "metrics": {
-        "sql_calls": 54,
-        "transactions": 13,
-        "pg_stat_statements_calls": 0,
-        "shared_buffer_hits": 442,
+        "sql_calls": 55,
+        "transactions": 15,
+        "pg_stat_statements_calls": 95,
+        "shared_buffer_hits": 437,
         "shared_buffer_reads": 0,
-        "wal_bytes": 14008,
-        "db_time_ms": 1.228,
+        "wal_bytes": 13586,
+        "db_time_ms": 3.932,
         "console_material_calls": 0,
-        "wall_seconds": 0.047099,
-        "throughput_occ_per_sec": 106.159,
-        "p95_latency_ms": 82.489,
-        "p99_latency_ms": 82.489
+        "wall_seconds": 0.109527,
+        "throughput_occ_per_sec": 45.651,
+        "p95_latency_ms": 16.221,
+        "p99_latency_ms": 16.221
       },
       "normalized": {
-        "sql_calls": 10.8,
-        "transactions": 2.6,
+        "sql_calls": 11.0,
+        "transactions": 3.0,
         "shared_buffer_reads": 0.0,
-        "shared_buffer_hits": 88.4,
-        "wal_bytes": 2801.6,
-        "db_time_ms": 0.2456
+        "shared_buffer_hits": 87.4,
+        "wal_bytes": 2717.2,
+        "db_time_ms": 0.7864
       },
-      "collection_started_at": "2026-12-18T21:23:33.194076+00:00",
-      "collection_finished_at": "2026-12-18T21:23:33.194092+00:00"
+      "collection_started_at": "2026-12-19T02:13:20.118486+00:00",
+      "collection_finished_at": "2026-12-19T02:13:20.118499+00:00"
     }
   ],
   "aggregate": {
@@ -74,12 +74,12 @@
     "occurrences_skipped": 10,
     "executions_created": 0,
     "normalized": {
-      "sql_calls": 10.8,
-      "transactions": 2.6,
+      "sql_calls": 11.0,
+      "transactions": 3.0,
       "shared_buffer_reads": 0.0,
-      "shared_buffer_hits": 89.9,
-      "wal_bytes": 2792.4,
-      "db_time_ms": 0.264
+      "shared_buffer_hits": 87.5,
+      "wal_bytes": 2736.8,
+      "db_time_ms": 0.7786
     },
     "console_material_calls": 0
   },
@@ -92,19 +92,19 @@
     "cpu_count": 15,
     "python": "3.12.13",
     "source": {
-      "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
-      "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+      "revision": "b7656c9cbde3113723daaa840c8c98c27647df0c",
+      "digest": "7f315f5c5c24c87f767bed4b31f890dbc66a8c07bd11d7c344438187fd8414d9",
       "git_dirty": true
     },
     "workspace": {
-      "digest": "406d48592d98dda2b55d37a30d236b0cb908762df20a7e053040a7590e5a8a8a",
+      "digest": "5fef8c1dcd33e4481985c009ec25140ce43099e545e687951766356a2a08196b",
       "git_dirty": true
     }
   },
   "source": {
-    "revision": "b7754546f6837c67b373291fb2b590bf5b09e30a",
-    "digest": "f345b205568cfab3ebd056b4f8bd0d53843d81d38aceba90b093e2c29e5ab28b",
+    "revision": "b7656c9cbde3113723daaa840c8c98c27647df0c",
+    "digest": "7f315f5c5c24c87f767bed4b31f890dbc66a8c07bd11d7c344438187fd8414d9",
     "git_dirty": true
   },
-  "notes": "collected on isolated PostgreSQL/Redis stack; due moment aligned to post-seed wall second so latency excludes seeding phase"
+  "notes": "collected on isolated PostgreSQL/Redis stack with the shared baseline driver (aligned due, warmup, sequential single_low)"
 }

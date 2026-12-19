@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import mimetypes
+import re
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, cast
@@ -152,6 +154,29 @@ class OutputArtifactWriter:
             return None
         async with self._session_factory()() as session:
             return await self._registered_id_in(session, relative_path, checksum)
+
+    async def find_trusted_skill_output(
+        self, *, workspace_relative_path: str, checksum: str
+    ) -> uuid.UUID | None:
+        """Recovery lookup for a previously integrity-approved Skill output (one query)."""
+        if self.scope.run_id is None:
+            return None
+        async with self._session_factory()() as session:
+            found: uuid.UUID | None = await session.scalar(
+                sa.select(Artifact.id)
+                .where(
+                    Artifact.tenant_id == self.scope.tenant_id,
+                    Artifact.run_id == self.scope.run_id,
+                    Artifact.artifact_type == OUTPUT_ARTIFACT_TYPE,
+                    Artifact.checksum == checksum,
+                    Artifact.is_deleted.is_(False),
+                    Artifact.metadata_json["skill_output_trusted"].astext == "true",
+                    Artifact.metadata_json["workspace_relative_path"].astext
+                    == workspace_relative_path,
+                )
+                .limit(1)
+            )
+            return found
 
     @staticmethod
     def _insert_values(row: Artifact) -> dict[str, object]:
@@ -349,27 +374,163 @@ class OutputArtifactWriter:
         )
 
 
+#: Skill 输出目录固定为 workspace/outputs/<execution_id>；交互式调用是
+#: `skill-<uuid5>`，Worker Task 是 UUID，草稿试跑也复用 `skill-...`。
+_MANAGED_SKILL_OUTPUT_PATH = re.compile(
+    r"^outputs/(?:skill-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)"
+)
+
+
+class SkillOutputTrust:
+    """Run 级共享的可信 Skill 产物事实（进程内按 tenant+run 共享）。
+
+    `register` 是所有登记入口的唯一门：Skill 自动登记先登记执行目录与允许的
+    (路径, checksum)，拒绝的执行目录整目录拒绝；deliver_artifact(path)、最终
+    MEDIA 与恢复登记都必须通过同一 `check`。普通 workspace 文件不在托管目录内，
+    仍走既有路径校验。
+    """
+
+    def __init__(self) -> None:
+        self._managed_dirs: set[str] = set()
+        self._denied_dirs: dict[str, str] = {}
+        self._allowed: dict[str, str] = {}
+        self._rejected_paths: dict[str, str] = {}
+
+    @staticmethod
+    def _path(relative_path: str) -> str:
+        return _normalized_output_path(relative_path)
+
+    @staticmethod
+    def _under(path: str, prefix: str) -> bool:
+        return path == prefix or path.startswith(prefix + "/")
+
+    def mark_execution(
+        self, workspace_relative_dir: str, *, registerable: bool, reason: str
+    ) -> None:
+        prefix = self._path(workspace_relative_dir).rstrip("/")
+        if not prefix:
+            return
+        self._managed_dirs.add(prefix)
+        if not registerable:
+            self._denied_dirs[prefix] = reason[:128]
+            for key in list(self._allowed):
+                if self._under(key, prefix):
+                    del self._allowed[key]
+
+    def allow_output(self, workspace_relative_path: str, checksum: str) -> None:
+        key = self._path(workspace_relative_path)
+        if key:
+            self._allowed[key] = checksum
+
+    def record_rejected(self, relative_path: str, reason: str) -> None:
+        key = self._path(relative_path)
+        if not key:
+            return
+        self._rejected_paths[key] = reason[:128]
+        self._allowed.pop(key, None)
+
+    def rejected_reason(self, relative_path: str) -> str | None:
+        key = self._path(relative_path)
+        if not key:
+            return None
+        if key in self._rejected_paths:
+            return self._rejected_paths[key]
+        for prefix, reason in self._denied_dirs.items():
+            if self._under(key, prefix):
+                return reason
+        return None
+
+    def check(self, relative_path: str, checksum: str) -> str | None:
+        key = self._path(relative_path)
+        if not key:
+            return "SKILL_OUTPUT_PATH_INVALID"
+        rejected = self.rejected_reason(key)
+        if rejected is not None:
+            return rejected
+        for prefix in self._managed_dirs:
+            if self._under(key, prefix):
+                allowed = self._allowed.get(key)
+                if allowed is None:
+                    return "SKILL_OUTPUT_UNTRUSTED"
+                if allowed != checksum:
+                    return "SKILL_OUTPUT_CHANGED"
+                return None
+        if _MANAGED_SKILL_OUTPUT_PATH.match(key):
+            return "SKILL_OUTPUT_UNTRUSTED"
+        return None
+
+
+_TRUST_REGISTRY: OrderedDict[tuple[str, uuid.UUID], SkillOutputTrust] = OrderedDict()
+_MAX_RUN_TRUST_ENTRIES = 512
+
+
+def run_output_trust(scope: OutputScope | None) -> SkillOutputTrust:
+    """All registrars/writers of the same Run share one trust store."""
+    if scope is None or scope.run_id is None:
+        return SkillOutputTrust()
+    key = (scope.tenant_id, scope.run_id)
+    trust = _TRUST_REGISTRY.get(key)
+    if trust is None:
+        trust = SkillOutputTrust()
+        _TRUST_REGISTRY[key] = trust
+        while len(_TRUST_REGISTRY) > _MAX_RUN_TRUST_ENTRIES:
+            _TRUST_REGISTRY.popitem(last=False)
+    else:
+        _TRUST_REGISTRY.move_to_end(key)
+    return trust
+
+
 class SkillOutputArtifactRegistrar:
     """把 ``SKILL_OUTPUT_DIR`` 中已登记的产物写入既有 Artifact Store。
 
     只复用 ``OutputArtifactWriter``：产物行仍是 ``AGENT_OUTPUT`` + 本次 Run，
-    因此后续仍由现有 ``deliver_artifact``/附件机制交付，不新增下载面。
+    因此后续仍由现有 ``deliver_artifact``/附件机制交付，不新增下载面。所有入口
+    （Skill 自动登记、路径交付、最终 MEDIA、恢复登记）都经过同一可信事实校验。
     """
 
     def __init__(self, writer: OutputArtifactWriter) -> None:
         self._writer = writer
-        #: 本次失败调用被共享判定拒绝/不完整的 workspace-relative 路径与原因。
-        self._rejected_paths: dict[str, str] = {}
+        scope = getattr(writer, "scope", None)
+        self._trust = (
+            run_output_trust(scope) if isinstance(scope, OutputScope) else SkillOutputTrust()
+        )
+
+    def mark_skill_execution(
+        self, workspace_relative_dir: str, *, registerable: bool, reason: str
+    ) -> None:
+        self._trust.mark_execution(
+            workspace_relative_dir, registerable=registerable, reason=reason
+        )
+
+    def allow_output(self, workspace_relative_path: str, checksum: str) -> None:
+        self._trust.allow_output(workspace_relative_path, checksum)
 
     def record_rejected(self, relative_path: str, reason: str) -> None:
-        key = _normalized_output_path(relative_path)
-        if key:
-            self._rejected_paths[key] = reason[:128]
+        self._trust.record_rejected(relative_path, reason)
 
     def rejected_reason(self, relative_path: str) -> str | None:
-        return self._rejected_paths.get(_normalized_output_path(relative_path))
+        return self._trust.rejected_reason(relative_path)
 
-    async def register(self, output: OutputFile) -> str:
+    async def register(
+        self, output: OutputFile, *, workspace_relative_path: str | None = None
+    ) -> str:
+        check_path = workspace_relative_path or output.relative_path
+        reason = self._trust.check(check_path, output.checksum)
+        if reason == "SKILL_OUTPUT_UNTRUSTED":
+            finder = getattr(type(self._writer), "find_trusted_skill_output", None)
+            if callable(finder):
+                existing = await finder(
+                    self._writer,
+                    workspace_relative_path=check_path,
+                    checksum=output.checksum,
+                )
+                if existing is not None:
+                    return str(existing)
+        if reason is not None:
+            raise OutputArtifactError(
+                "ATTACHMENT_WRITE_UNAVAILABLE",
+                "该文件来自被拒绝、不完整或未经完整性判定的技能输出，不能登记交付",
+            )
         data = await asyncio.to_thread(_read_output_snapshot, output)
         media_type = mimetypes.guess_type(output.relative_path)[0] or "application/octet-stream"
         kind: OutputKind = (
@@ -377,14 +538,29 @@ class SkillOutputArtifactRegistrar:
             if media_type.startswith("image/") and media_type in ALLOWED_ATTACHMENT_MEDIA_TYPES
             else "DOCUMENT"
         )
+        # 统一用规范化 workspace 相对路径作为产物身份（展示文件名仍是 basename）；
+        # 所有入口（Skill 自动登记 / 路径交付 / MEDIA / 恢复）共享同一去重键。
+        canonical_path = _normalized_output_path(check_path) or output.relative_path
+        metadata = None
+        if workspace_relative_path:
+            metadata = {
+                "workspace_relative_path": canonical_path,
+                "skill_output_trusted": True,
+            }
         # 同一 Run 内对同一路径同一内容的重复登记在单事务内复用原行：重试/并发都只产生一行。
         artifact_id = await self._writer.save_registered(
             data,
-            relative_path=output.relative_path,
+            relative_path=canonical_path,
             media_type=media_type,
             kind=kind,
+            metadata=metadata,
         )
         return str(artifact_id)
+
+    async def register_skill_output(
+        self, output: OutputFile, *, workspace_relative_path: str
+    ) -> str:
+        return await self.register(output, workspace_relative_path=workspace_relative_path)
 
 
 def _normalized_output_path(relative_path: str) -> str:

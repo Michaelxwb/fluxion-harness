@@ -1,0 +1,92 @@
+{
+  "phase": "wecom-e07-e2e",
+  "started_at": "2026-12-19T03:38:02.376708+00:00",
+  "cases": [
+    {
+      "skill": "uat-dir-limit",
+      "run_id": "807607b2-2afc-450d-9e34-b3d1aaad999b",
+      "run_status": "COMPLETED",
+      "run_error_code": null,
+      "assistant_reply": "已执行技能 `uat-dir-limit`（target=skill，input 为空）。技能自身的运行是成功的，但产物登记被平台拒绝。\n\n**执行结果**\n- 技能脚本状态 SUCCEEDED，退出码 0，耗时约 0.49 秒\n- 技能自己的输出：`{\"ok\": true, \"files\": 101}`（它在输出目录里生成了 101 个文件 f000.txt ~ f100.txt），标准错误为空\n\n**错误码**\n- `SANDBOX_OUTPUT_LIMIT` —「技能的输出目录超出允许上限」，不可重试\n\n**产物登记情况**\n- 已登记的必需输出：**0 个**（必需输出共 100 个，登记失败 100 个）\n- 失败明细：f000.txt ~ f099.txt 全部以 `SANDBOX_OUTPUT_LIMIT` 登记失败，逐条列在失败清单里；因此没有任何产物进入可交付/可引用的产物列表\n- 本次运行没有可交付的产物文件。\n\n**说明**：技能声明了 100 个必需输出文件，但平台对单次运行的输出目录有总量上限，这次 101 个文件直接触顶，导致整批登记失败。要让它通过，需要减少单次输出文件数量或总体积（例如合并成一个文件、清理临时文件后再登记），再重跑验证。\n\n补充说明：\n说明：技能输出目录超过限额。\n下一步：请减少输出文件数量或单个/总大小后再试。",
+      "tool_outcomes": [],
+      "audit": [
+        {
+          "tool_name": "execute",
+          "business_status": "FAILED",
+          "error_code": "SANDBOX_OUTPUT_LIMIT",
+          "failure_layer": "CONTENT",
+          "output_truncated": false,
+          "artifact_id": "38adab67-ab81-4295-a3bb-bb2337013cb9",
+          "diagnostic": {
+            "output_notice": "SANDBOX_OUTPUT_LIMIT",
+            "required_count": 100,
+            "output_truncated": false,
+            "all_required_registered": false
+          },
+          "evidence_preview_head": "{\"ok\": true, \"files\": 101}"
+        }
+      ],
+      "artifacts": [],
+      "errors": []
+    },
+    {
+      "skill": "uat-path-invalid",
+      "run_id": "665b18fd-de12-4bc0-b715-1e7b6c14d539",
+      "run_status": "COMPLETED",
+      "run_error_code": null,
+      "assistant_reply": "已执行技能 `uat-path-invalid`（target=skill，input 为空）。\n\n**执行结果**\n- 状态：SUCCEEDED，退出码 0，耗时约 0.43 秒\n- 技能自身输出：`{\"ok\": true, \"path\": \"invalid\"}`，标准错误为空\n\n**错误码**\n- 无。本次运行未返回任何错误码，也没有输出截断或输出目录超限的提示。\n\n**产物登记情况**\n- 声明的必需输出数量为 0，登记失败清单为空，因此没有产物被登记。\n- 因此本次运行没有可交付/可引用的产物文件，产物引用列表为空。\n- 注：结果里“全部必需产物已登记”为否，是因为本来就没有声明必需产物，并非登记失败。\n\n**补充**：该技能返回的路径字段为 \"invalid\"，但平台未报路径类错误，说明本次调用被视为正常成功。如果你原本期望它验证“非法路径被拒绝”的行为，目前这个现象不符合预期，可以再看下该技能的参数要求或实现。",
+      "tool_outcomes": [],
+      "audit": [
+        {
+          "tool_name": "execute",
+          "business_status": "SUCCEEDED",
+          "error_code": null,
+          "failure_layer": "NONE",
+          "output_truncated": false,
+          "artifact_id": null,
+          "diagnostic": null,
+          "evidence_preview_head": "None"
+        }
+      ],
+      "artifacts": [],
+      "errors": [
+        "missing audit error SKILL_OUTPUT_PATH_INVALID"
+      ]
+    },
+    {
+      "skill": "uat-stdout-b",
+      "run_id": "8a491405-df05-41ee-8429-b051de463afe",
+      "run_status": "COMPLETED",
+      "run_error_code": null,
+      "assistant_reply": "已执行技能 `uat-stdout-b`（target=skill，input 为空），以下是本次执行的结果：\n\n**执行结果**\n- 状态 FAILED；技能脚本的运行退出码是 **-15**，也就是被 SIGTERM 信号终止\n- 耗时约 2.39 秒，stderr 为空\n- stdout 中写出了大量重复的 “Z” 内容，导致平台按标准输出超限处理，其预览也被截断\n\n**自然完成还是被终止**\n- **被终止**：退出码为 -15，脚本没有正常跑完；平台因标准输出超出上限而中止了这次执行（`output_truncated` 为真）\n\n**错误码**\n- `SKILL_STDOUT_LIMIT`，即“技能的标准输出或错误输出超出允许上限”，该错误不可重试\n\n**产物登记情况**\n- 声明的必需输出共 1 个，即 `partial.txt`；它因 `SKILL_STDOUT_LIMIT` **登记失败**\n- 已登记的必需产物为 0 个，因此没有可交付的产物文件，产物引用列表为空\n\n**对比说明**（与前面 uat-stdout-a 的差别）：两者报的都是标准输出超限，但 uat-stdout-a 的脚本自己正常退出了（退出码 0），并成功登记了 report.json；而 uat-stdout-b 是被中途终止的，唯一的产出文件既没有写完，也没有登记成功。\n\n补充说明：\n说明：技能标准输出或错误输出超过限制。\n下一步：请减少标准输出和错误输出的内容（大结果请写入输出目录或文件）后再试。\n\n补充说明：\n说明：技能标准输出或错误输出超过限制。\n下一步：请减少标准输出或错误输出的内容（大结果请写入输出目录或文件）后再试。",
+      "tool_outcomes": [],
+      "audit": [
+        {
+          "tool_name": "execute",
+          "business_status": "FAILED",
+          "error_code": "SKILL_STDOUT_LIMIT",
+          "failure_layer": "CONTENT",
+          "output_truncated": true,
+          "artifact_id": "413aa8fd-7614-4468-8ba6-e63dc0203bf1",
+          "diagnostic": {
+            "output_notice": "SKILL_STDOUT_LIMIT",
+            "required_count": 1,
+            "output_truncated": true,
+            "registration_failures": [
+              {
+                "error_code": "SKILL_STDOUT_LIMIT",
+                "relative_path": "partial.txt"
+              }
+            ],
+            "all_required_registered": false
+          },
+          "evidence_preview_head": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+        }
+      ],
+      "artifacts": [],
+      "errors": []
+    }
+  ],
+  "status": "FAILED",
+  "finished_at": "2026-12-19T03:38:28.689397+00:00"
+}

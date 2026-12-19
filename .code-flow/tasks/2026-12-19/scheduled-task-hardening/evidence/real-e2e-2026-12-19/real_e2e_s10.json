@@ -1,0 +1,170 @@
+{
+  "scenario": "S-10",
+  "started_at": "2026-12-19T04:11:41.668932+00:00",
+  "transport": "real Console API + real Worker read API via Console + real PostgreSQL; fixture 5100 Fire history rows for one Schedule",
+  "worker_admission_histogram": {
+    "bucket_lines": 10,
+    "count_lines": [
+      "schedule_admission_duration_seconds_count 64"
+    ],
+    "sum_lines": [
+      "schedule_admission_duration_seconds_sum 3.25893"
+    ],
+    "sample_buckets": [
+      "schedule_admission_duration_seconds_le_100ms 59",
+      "schedule_admission_duration_seconds_le_10s 64",
+      "schedule_admission_duration_seconds_le_1s 64",
+      "schedule_admission_duration_seconds_le_20ms 2",
+      "schedule_admission_duration_seconds_le_250ms 64"
+    ]
+  },
+  "before": {
+    "rows": 100,
+    "list": {
+      "samples_ms": [
+        17.37,
+        14.88,
+        13.8,
+        14.48,
+        13.88
+      ],
+      "median_ms": 14.48,
+      "max_ms": 17.37
+    },
+    "detail": {
+      "samples_ms": [
+        22.82,
+        14.37,
+        17.7,
+        15.45,
+        14.68
+      ],
+      "median_ms": 15.45,
+      "max_ms": 22.82
+    },
+    "fires": {
+      "samples_ms": [
+        26.49,
+        25.13,
+        31.66,
+        24.31,
+        21.28
+      ],
+      "median_ms": 25.13,
+      "max_ms": 31.66
+    },
+    "detail_last_fire": {
+      "scheduled_at": "2026-12-19 04:10:41+00:00",
+      "status": "SKIPPED",
+      "execution_status": null,
+      "missed_count": 0,
+      "dst_resolution": null,
+      "execution_id": null,
+      "duration_ms": null,
+      "artifact_count": 0
+    },
+    "list_items": [
+      {
+        "id": null,
+        "last_fire": {
+          "scheduled_at": "2026-12-19 04:10:41+00:00",
+          "status": "SKIPPED",
+          "execution_status": null,
+          "missed_count": 0,
+          "dst_resolution": null,
+          "execution_id": null,
+          "duration_ms": null,
+          "artifact_count": 0
+        }
+      }
+    ],
+    "fires_total": 100
+  },
+  "after": {
+    "rows": 5100,
+    "list": {
+      "samples_ms": [
+        18.29,
+        11.5,
+        11.09,
+        11.91,
+        11.99
+      ],
+      "median_ms": 11.91,
+      "max_ms": 18.29
+    },
+    "detail": {
+      "samples_ms": [
+        12.04,
+        12.44,
+        12.39,
+        12.37,
+        14.05
+      ],
+      "median_ms": 12.39,
+      "max_ms": 14.05
+    },
+    "fires": {
+      "samples_ms": [
+        21.63,
+        55.49,
+        17.95,
+        17.48,
+        17.04
+      ],
+      "median_ms": 17.95,
+      "max_ms": 55.49
+    },
+    "detail_last_fire": {
+      "scheduled_at": "2026-12-19 04:10:41+00:00",
+      "status": "SKIPPED",
+      "execution_status": null,
+      "missed_count": 0,
+      "dst_resolution": null,
+      "execution_id": null,
+      "duration_ms": null,
+      "artifact_count": 0
+    },
+    "list_items": [
+      {
+        "id": null,
+        "last_fire": {
+          "scheduled_at": "2026-12-19 04:10:41+00:00",
+          "status": "SKIPPED",
+          "execution_status": null,
+          "missed_count": 0,
+          "dst_resolution": null,
+          "execution_id": null,
+          "duration_ms": null,
+          "artifact_count": 0
+        }
+      }
+    ],
+    "fires_total": 5100,
+    "fires_first": {
+      "result_status": null,
+      "delivery_summary": null,
+      "fire_id": "74134687-8e66-45ce-83dc-145af89694ec",
+      "scheduled_at": "2026-12-19 04:10:41+00:00",
+      "status": "SKIPPED",
+      "skip_reason": "MISFIRE",
+      "missed_count": 0,
+      "dst_resolution": null,
+      "admission_error_code": null,
+      "execution_id": null,
+      "execution_status": null,
+      "duration_ms": null,
+      "artifact_count": 0
+    }
+  },
+  "latest_expected": {
+    "schedule_time": "2026-12-19T04:10:41.811660+00:00",
+    "status": "SKIPPED",
+    "skip_reason": "MISFIRE",
+    "missed_count": 0
+  },
+  "status": "PASS",
+  "cleanup_error": "update or delete on table \"task_schedule_revision\" violates foreign key constraint \"fk_task_schedule_current_revision\" on table \"task_schedule\"\nDETAIL:  Key (id)=(fbbac9b4-86c9-4e5f-a60a-7eb490b52a2f) is still referenced from table \"task_schedule\".",
+  "errors": [],
+  "finished_at": "2026-12-19T04:11:43.176190+00:00"
+}

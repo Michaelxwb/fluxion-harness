@@ -435,15 +435,17 @@ def resolve_workspace_file(workspace_dir: Path, value: object) -> OutputFile:
     只接受当前 agent 目录内的常规文件：绝对路径、``..``、反斜杠、NUL、symlink 逃逸
     与超大文件都被拒绝。
     """
-    raw = value.strip() if isinstance(value, str) else ""
     target = resolve_workspace_path(workspace_dir, value)
     size = target.stat().st_size
     if size > MAX_OUTPUT_BYTES:
         raise AttachmentToolError(
             ATTACHMENT_TOO_LARGE, f"文件超过可交付上限（{MAX_OUTPUT_BYTES} 字节）"
         )
+    # Canonical workspace-relative identity comes from the resolved file, not
+    # the caller's raw alias (internal symlinks or dot segments).
+    canonical = target.relative_to(workspace_dir.resolve()).as_posix()
     return OutputFile(
-        relative_path=PurePosixPath(raw).as_posix(),
+        relative_path=canonical,
         size=size,
         checksum=checksum_file(target),
         path=target,

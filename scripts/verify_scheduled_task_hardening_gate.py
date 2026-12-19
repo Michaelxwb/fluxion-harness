@@ -90,10 +90,10 @@ DEFAULT_POLICY = {
     "shared_buffer_reads_absolute_tolerance": 0.0,
     "db_time_absolute_tolerance_ms": 0.0,
 }
-MAX_BUFFER_READS_ABSOLUTE_TOLERANCE = 0.25
-MAX_DB_TIME_ABSOLUTE_TOLERANCE_MS = 0.35
+MAX_BUFFER_READS_ABSOLUTE_TOLERANCE = 0.0
+MAX_DB_TIME_ABSOLUTE_TOLERANCE_MS = 0.0
 MAX_LATENCY_TOLERANCE_FRACTION = 0.10
-MAX_THROUGHPUT_TOLERANCE_FRACTION = 0.50
+MAX_THROUGHPUT_TOLERANCE_FRACTION = 0.0
 LEASE_LOST_OUTCOME = "LEASE_LOST"
 
 
@@ -223,8 +223,8 @@ def _check_policy(manifest: Mapping[str, Any], errors: list[str]) -> dict[str, A
     ):
         if not _non_negative(values.get(key)):
             errors.append(f"policy.{key} invalid")
-    if float(values.get("io_tolerance_fraction", 0.0)) > 0.0:
-        errors.append("policy.io_tolerance_fraction must not allow IO regression")
+    if float(values.get("io_tolerance_fraction", 0.0)) != 0.0:
+        errors.append("policy.io_tolerance_fraction must be 0 (no IO regression tolerance)")
     if (
         float(values.get("shared_buffer_reads_absolute_tolerance", 0.0))
         > MAX_BUFFER_READS_ABSOLUTE_TOLERANCE
@@ -246,11 +246,8 @@ def _check_policy(manifest: Mapping[str, Any], errors: list[str]) -> dict[str, A
         > MAX_LATENCY_TOLERANCE_FRACTION
     ):
         errors.append("policy.latency_tolerance_fraction too permissive")
-    if (
-        float(values.get("throughput_tolerance_fraction", 0.0))
-        > MAX_THROUGHPUT_TOLERANCE_FRACTION
-    ):
-        errors.append("policy.throughput_tolerance_fraction too permissive")
+    if float(values.get("throughput_tolerance_fraction", 0.0)) != 0.0:
+        errors.append("policy.throughput_tolerance_fraction must be 0 (no throughput regression tolerance)")
     return values
 
 
@@ -324,9 +321,7 @@ def _compare_normal_gates(
     errors: list[str],
 ) -> dict[str, dict[str, Any]]:
     comparisons: dict[str, dict[str, Any]] = {}
-    for scenario_id, path_kind in REQUIRED_SCENARIOS.items():
-        if path_kind != "normal":
-            continue
+    for scenario_id, _path_kind in REQUIRED_SCENARIOS.items():
         baseline = baseline_scenarios.get(scenario_id)
         candidate = candidate_scenarios.get(scenario_id)
         if baseline is None or candidate is None:
@@ -385,12 +380,19 @@ def _check_gate_skip(
     baseline_scenarios: Mapping[str, dict[str, Any]],
     candidate_scenarios: Mapping[str, dict[str, Any]],
     errors: list[str],
+    *,
+    comparison: Mapping[str, Any] | None = None,
 ) -> None:
     doc = candidate_scenarios.get("skip_quota")
     base_doc = baseline_scenarios.get("skip_quota")
     if doc is None:
         errors.append("gate skip_zero_console_material missing skip scenario")
         return
+    if comparison is None:
+        errors.append("gate skip_zero_console_material missing baseline comparison")
+    elif comparison.get("errors"):
+        for error in comparison["errors"]:
+            errors.append(f"gate skip_zero_console_material regression: {error}")
     if int(doc.get("aggregate", {}).get("console_material_calls", -1)) != 0:
         errors.append("skip path must make zero Console material calls")
     if int(doc.get("aggregate", {}).get("executions_created", -1)) != 0:
@@ -629,12 +631,22 @@ def validate_manifest(
         errors.append("manifest.captured_at missing")
     environment = _check_environment(manifest, errors)
     _check_source(manifest, errors)
-    policy = _check_policy(manifest, errors)
+    if "policy" in manifest:
+        offending = (
+            ", ".join(sorted(manifest["policy"])) if isinstance(manifest.get("policy"), Mapping) else "policy"
+        )
+        errors.append(
+            "candidate manifest must not define policy; reference baseline-manifest.json"
+            f" (offending keys: {offending})"
+        )
+    if manifest.get("policy_source") != "baseline-manifest.json":
+        errors.append("manifest.policy_source must reference baseline-manifest.json")
 
     baseline_relative = manifest.get("baseline_manifest")
     baseline_path, baseline_error = _resolve_artifact(manifest_dir, baseline_relative)
     baseline_scenarios: dict[str, dict[str, Any]] = {}
     baseline_manifest: Mapping[str, Any] | None = None
+    policy: dict[str, Any] = dict(DEFAULT_POLICY)
     if baseline_error or baseline_path is None:
         errors.append(f"manifest.baseline_manifest invalid: {baseline_error}")
     else:
@@ -644,6 +656,10 @@ def validate_manifest(
         if baseline_parsed is not None:
             baseline_manifest = baseline_parsed["manifest"]
             baseline_scenarios = dict(baseline_parsed["scenarios"])
+            policy_errors: list[str] = []
+            policy = _check_policy(baseline_manifest, policy_errors)
+            for error in policy_errors:
+                errors.append(f"baseline policy invalid: {error}")
             new_runtime = _runtime_environment(environment)
             base_runtime = _runtime_environment(baseline_manifest.get("environment"))
             if base_runtime != new_runtime:
@@ -794,6 +810,7 @@ def validate_manifest(
             baseline_scenarios,
             candidate_scenarios,
             errors,
+            comparison=comparisons.get("skip_quota"),
         )
     if "maintenance_bounded_scans" in gates:
         _check_gate_maintenance(gates["maintenance_bounded_scans"], errors)

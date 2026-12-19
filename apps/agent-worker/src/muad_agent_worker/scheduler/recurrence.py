@@ -252,6 +252,11 @@ def _next_fireable(rule: RecurrenceRule, after: datetime) -> Advance:
             gaps.append(slot)
             cursor_local = slot.local
             continue
+        if slot.utc <= after:
+            # DST 回拨后重复墙钟的 FIRST 映射可能早于/等于当前 UTC；真实触发指针
+            # 必须严格晚于 after，否则会把指针倒退成已经消费过的槽。
+            cursor_local = slot.local
+            continue
         return Advance(slot.utc, tuple(_gap_event(item) for item in gaps), len(gaps))
 
 

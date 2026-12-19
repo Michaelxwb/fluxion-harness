@@ -360,3 +360,79 @@ async def test_run_execution_ref_keeps_its_audit_only_actor_semantics(
     )
     assert response.status_code == 200, response.text
     assert response.json()["data"]["model"]["api_key"] == MODEL_API_KEY
+
+
+async def test_invalid_summary_identity_does_not_break_valid_main_model(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    execution = await _insert_execution(
+        tenant_id=tenant.tenant_id,
+        actor_user_id=tenant.actor_user_id,
+        agent_id=tenant.agent_id,
+        frozen_model_id=tenant.model_id,
+    )
+    try:
+        async with get_session_factory()() as session:
+            await session.execute(
+                sa.text(
+                    "UPDATE task.task_execution SET execution_snapshot_json = "
+                    "jsonb_set(execution_snapshot_json, '{model,summary_model}', "
+                    "'{\"id\": \"not-a-uuid\"}'::jsonb) WHERE id = :id"
+                ).bindparams(id=execution.id)
+            )
+            await session.commit()
+        revision = await _credential_revision(tenant)
+        response = await client.post(
+            URL,
+            json=_task_payload(tenant, execution, expected_revision=revision),
+            headers=_headers(tenant),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["model"]["api_key"] == MODEL_API_KEY
+    finally:
+        await _delete_executions(tenant.tenant_id)
+
+
+async def test_missing_main_identity_is_rejected_even_with_valid_summary_identity(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    summary_model = ModelDefinition(
+        tenant_id=tenant.tenant_id,
+        key=f"summary-{uuid.uuid4().hex[:8]}",
+        name="Summary Model",
+        protocol="OPENAI",
+        model_id="gpt-4o-mini",
+        provider_key="openai",
+        params_json={"max_tokens": 128},
+        enabled=True,
+    )
+    async with get_session_factory()() as session:
+        session.add(summary_model)
+        await session.commit()
+    execution = await _insert_execution(
+        tenant_id=tenant.tenant_id,
+        actor_user_id=tenant.actor_user_id,
+        agent_id=tenant.agent_id,
+        frozen_model_id=tenant.model_id,
+        frozen_summary_model_id=summary_model.id,
+    )
+    try:
+        async with get_session_factory()() as session:
+            await session.execute(
+                sa.text(
+                    "UPDATE task.task_execution SET execution_snapshot_json = "
+                    "'{\"schema_version\": 4, \"mode\": \"AGENTIC\", \"model\": {\"summary_model\": {\"id\": \""
+                    + str(summary_model.id)
+                    + "\"}}}'::jsonb WHERE id = :id"
+                ).bindparams(id=execution.id)
+            )
+            await session.commit()
+        response = await client.post(
+            URL,
+            json=_task_payload(tenant, execution, model_id=summary_model.id),
+            headers=_headers(tenant),
+        )
+        assert response.status_code == 403, response.text
+        assert _error_code(response) == "TASK_ACCESS_DENIED"
+    finally:
+        await _delete_executions(tenant.tenant_id)

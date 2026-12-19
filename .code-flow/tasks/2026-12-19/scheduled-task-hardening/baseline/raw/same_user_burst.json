@@ -6,7 +6,7 @@
   "repeats": [
     {
       "repeat": 1,
-      "tenant_id": "baseline-scheduled-same_user_burst-0-71b0d6d1",
+      "tenant_id": "baseline-scheduled-same_user_burst-0-ff0e04ae",
       "occurrences_succeeded": 10,
       "occurrences_skipped": 0,
       "executions_created": 10,
@@ -14,31 +14,31 @@
       "metrics": {
         "sql_calls": 171,
         "transactions": 31,
-        "pg_stat_statements_calls": 0,
-        "shared_buffer_hits": 1827,
+        "pg_stat_statements_calls": 313,
+        "shared_buffer_hits": 1762,
         "shared_buffer_reads": 2,
-        "wal_bytes": 75270,
-        "db_time_ms": 3.468,
+        "wal_bytes": 75316,
+        "db_time_ms": 14.363,
         "console_material_calls": 10,
-        "wall_seconds": 0.096023,
-        "throughput_occ_per_sec": 104.142,
-        "p95_latency_ms": 543.535,
-        "p99_latency_ms": 543.535
+        "wall_seconds": 0.227997,
+        "throughput_occ_per_sec": 43.86,
+        "p95_latency_ms": 211.809,
+        "p99_latency_ms": 211.809
       },
       "normalized": {
         "sql_calls": 17.1,
         "transactions": 3.1,
         "shared_buffer_reads": 0.2,
-        "shared_buffer_hits": 182.7,
-        "wal_bytes": 7527.0,
-        "db_time_ms": 0.3468
+        "shared_buffer_hits": 176.2,
+        "wal_bytes": 7531.6,
+        "db_time_ms": 1.4363
       },
-      "collection_started_at": "2026-12-18T18:03:31.620414+00:00",
-      "collection_finished_at": "2026-12-18T18:03:31.620420+00:00"
+      "collection_started_at": "2026-12-19T01:53:17.330431+00:00",
+      "collection_finished_at": "2026-12-19T01:53:17.330449+00:00"
     },
     {
       "repeat": 2,
-      "tenant_id": "baseline-scheduled-same_user_burst-1-fd61498a",
+      "tenant_id": "baseline-scheduled-same_user_burst-1-e78101d2",
       "occurrences_succeeded": 10,
       "occurrences_skipped": 0,
       "executions_created": 10,
@@ -46,27 +46,27 @@
       "metrics": {
         "sql_calls": 171,
         "transactions": 31,
-        "pg_stat_statements_calls": 0,
-        "shared_buffer_hits": 1859,
+        "pg_stat_statements_calls": 313,
+        "shared_buffer_hits": 1863,
         "shared_buffer_reads": 0,
-        "wal_bytes": 75640,
-        "db_time_ms": 2.746,
+        "wal_bytes": 75606,
+        "db_time_ms": 10.26,
         "console_material_calls": 10,
-        "wall_seconds": 0.080561,
-        "throughput_occ_per_sec": 124.13,
-        "p95_latency_ms": 760.035,
-        "p99_latency_ms": 760.035
+        "wall_seconds": 0.169215,
+        "throughput_occ_per_sec": 59.097,
+        "p95_latency_ms": 156.347,
+        "p99_latency_ms": 156.347
       },
       "normalized": {
         "sql_calls": 17.1,
         "transactions": 3.1,
         "shared_buffer_reads": 0.0,
-        "shared_buffer_hits": 185.9,
-        "wal_bytes": 7564.0,
-        "db_time_ms": 0.2746
+        "shared_buffer_hits": 186.3,
+        "wal_bytes": 7560.6,
+        "db_time_ms": 1.026
       },
-      "collection_started_at": "2026-12-18T18:03:31.835248+00:00",
-      "collection_finished_at": "2026-12-18T18:03:31.835253+00:00"
+      "collection_started_at": "2026-12-19T01:53:20.268088+00:00",
+      "collection_finished_at": "2026-12-19T01:53:20.268104+00:00"
     }
   ],
   "aggregate": {
@@ -77,9 +77,9 @@
       "sql_calls": 17.1,
       "transactions": 3.1,
       "shared_buffer_reads": 0.1,
-      "shared_buffer_hits": 184.3,
-      "wal_bytes": 7545.5,
-      "db_time_ms": 0.3107
+      "shared_buffer_hits": 181.25,
+      "wal_bytes": 7546.1,
+      "db_time_ms": 1.23115
     },
     "console_material_calls": 20
   },
@@ -97,7 +97,7 @@
       "git_dirty": true
     },
     "workspace": {
-      "digest": "faf961c0525a79212a066b4dca758ecb079c1f4a9a4922709144492c44e0cb7b",
+      "digest": "26791143ef124a76f96675178cbe25195221693123f2fae4fd4c1e4a56e5ef04",
       "git_dirty": true
     }
   },
