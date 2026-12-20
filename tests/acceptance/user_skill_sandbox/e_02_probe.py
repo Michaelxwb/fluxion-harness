@@ -10,7 +10,7 @@
 1. 超时：脚本自身、同进程组的后台子进程、``setsid`` + 双重 fork 的 daemon 全部回收；
 2. 取消：同样回收完整后代，并返回 ``SANDBOX_CANCELLED``；
 3. 父进程退出：用真实 bwrap argv（含 ``--die-with-parent``）起一个中间父进程，
-   杀掉父进程后 daemon 不能残留；
+   杀掉父进程后不能残留 daemon 或僵尸进程；
 4. 超时后再次执行：资源/进程组已释放，新执行可以正常启动。
 
 输出最后一行是 JSON；失败时也输出 JSON 并以非零退出码结束，方便宿主测试断言。
@@ -93,7 +93,7 @@ def _leftover_pids(marker: str) -> list[int]:
 
 
 def _zombie_pids() -> list[int]:
-    """返回当前 PID namespace 内所有 zombie；探针容器以本进程为 PID 1，孤儿 zombie 会挂到这里。"""
+    """返回当前 PID namespace 内所有 zombie；包含已经由 PID 1 接管的孤儿。"""
     found: list[int] = []
     proc = Path("/proc")
     if not proc.is_dir():
@@ -230,7 +230,11 @@ def _parent_death_scenario(workspace: Path, package: Path, marker: str, bwrap_pa
         os.kill(parent.pid, signal.SIGKILL)
         parent.wait(timeout=10)
         time.sleep(2.0)
-        return {"status": "PARENT_KILLED", "orphans": _leftover_pids(marker)}
+        return {
+            "status": "PARENT_KILLED",
+            "orphans": _leftover_pids(marker),
+            "zombies": _zombie_pids(),
+        }
     finally:
         if parent.poll() is None:
             parent.kill()
@@ -303,13 +307,14 @@ async def _proc_read_failure_scenario(
     runner: Any, workspace: Path, package: Path
 ) -> dict[str, Any]:
     marker = "E02_PROC_FAILURE_MARKER_8b1f"
+    _clear_ready_files(workspace)
     cancel_event = asyncio.Event()
-    original = sandbox_runner._inner_pid1_children
+    original = sandbox_runner._read_proc_children
 
     def fail_read(_pid: int) -> tuple[int, ...]:
         raise OSError("simulated /proc children read failure")
 
-    sandbox_runner._inner_pid1_children = fail_read  # type: ignore[assignment]
+    sandbox_runner._read_proc_children = fail_read  # type: ignore[assignment]
     try:
         return await _run_and_observe(
             runner,
@@ -326,7 +331,7 @@ async def _proc_read_failure_scenario(
             cancel_after_ready=True,
         )
     finally:
-        sandbox_runner._inner_pid1_children = original  # type: ignore[assignment]
+        sandbox_runner._read_proc_children = original  # type: ignore[assignment]
 
 
 def _clear_ready_files(workspace: Path) -> None:
@@ -439,6 +444,7 @@ async def _async_main() -> dict[str, Any]:
         overflow,
         prepare_cancel,
         proc_failure,
+        parent_death,
     )
     zero_zombie = (
         all(not item["zombies"] for item in observations)
@@ -460,7 +466,6 @@ async def _async_main() -> dict[str, Any]:
             and prepare_cancel["status"] == "SANDBOX_CANCELLED"
             and proc_failure["status"] == "SANDBOX_CANCELLED"
             and proc_failure["inner_pid"] == 1
-            and parent_death["orphans"] == []
             and subsequent["exit_code"] == 0
             and "ok-after-timeout" in subsequent["stdout"]
         ),

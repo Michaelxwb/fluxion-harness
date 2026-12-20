@@ -60,3 +60,40 @@ for (const width of [1024, 2048]) {
     await page.screenshot({ path: testInfo.outputPath(`audit-filters-${width}.png`) });
   });
 }
+
+for (const path of ['/models', '/agents', '/skills', '/mcp', '/platforms', '/users', '/tasks', '/audits']) {
+  test(`${path}: refresh submits the current keyword once`, async ({ page }) => {
+    await prepare(page);
+    await page.goto(path);
+    const refresh = page.getByRole('button', { name: '刷新', exact: true });
+    await expect(refresh).toBeEnabled();
+    if (path === '/tasks') await page.clock.install();
+    const pages: (string | null)[] = [];
+    page.on('request', (request) => {
+      const params = new URL(request.url()).searchParams;
+      if (params.get('keyword') === 'tester') pages.push(params.get('page'));
+    });
+    await page.locator('input.semi-input:visible').first().fill('tester');
+    await refresh.click();
+    await expect.poll(() => pages).toEqual(['1']);
+    if (path === '/tasks') {
+      await page.clock.fastForward(1000);
+      expect(pages).toEqual(['1']);
+    }
+  });
+}
+
+test('audit reset clears an unsubmitted draft before refresh', async ({ page }) => {
+  await prepare(page);
+  await page.goto('/audits');
+  const keyword = page.getByTestId('audit-filter-keyword');
+  await keyword.fill('stale');
+  await page.getByTestId('audit-reset').click();
+  await expect(keyword).toHaveValue('');
+  await keyword.fill('another draft');
+  await page.getByRole('button', { name: '重置', exact: true }).filter({ hasText: '重置' }).click();
+  await expect(keyword).toHaveValue('');
+  const request = page.waitForRequest('**/audits?*');
+  await page.getByTestId('audit-refresh').click();
+  expect(new URL((await request).url()).searchParams.has('keyword')).toBe(false);
+});

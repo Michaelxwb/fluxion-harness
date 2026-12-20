@@ -128,6 +128,7 @@ def _run_in_docker(image: str) -> dict[str, object]:
             docker,
             "run",
             "--rm",
+            "--init",
             "--platform",
             _image_platform(docker, image),
             "--security-opt",
@@ -192,6 +193,7 @@ def test_e02_timeout_cancel_parent_death_reap_complete_tree() -> None:
     assert proc_failure["orphans"] == [], f"/proc 读取失败回退后仍有孤儿: {proc_failure}"
     assert proc_failure["zombies"] == [], f"/proc 读取失败回退后仍有 zombie: {proc_failure}"
     assert parent_death["orphans"] == [], f"父进程退出后仍有孤儿: {parent_death}"
+    assert parent_death["zombies"] == [], f"父进程退出后仍有 zombie: {parent_death}"
     assert subsequent["exit_code"] == 0
     assert "ok-after-timeout" in subsequent["stdout"]
     assert subsequent["zombies"] == [], f"后续执行后仍有 zombie: {subsequent}"

@@ -205,71 +205,66 @@ def _preexec(limits: SandboxLimits) -> Callable[[], None]:
     return apply
 
 
-def _signal_group(process: asyncio.subprocess.Process, sig: int) -> None:
-    """信号发给子进程所在**整个进程组**；组 id 直接用 process.pid（start_new_session）。"""
+def _signal_process(pid: int, sig: int) -> None:
     try:
-        os.killpg(process.pid, sig)
-    except ProcessLookupError:
-        pass
-    except OSError as exc:
-        raise SandboxUnavailable(
-            "sandbox process group signal failed", started=True
-        ) from exc
-    # 同时直发进程本身：某些容器/内核组合下进程可能不在期望的进程组内，
-    # 仅靠 killpg 会漏掉外层 monitor 而让终止确认超时。
-    try:
-        os.kill(process.pid, sig)
+        os.kill(pid, sig)
     except ProcessLookupError:
         return
     except OSError as exc:
-        raise SandboxUnavailable(
-            "sandbox process group signal failed", started=True
-        ) from exc
+        raise SandboxUnavailable("sandbox process signal failed", started=True) from exc
 
 
-async def _wait_exit(
-    wait_task: asyncio.Task[int], *, timeout_sec: float | None = None
-) -> bool:
-    try:
-        await asyncio.wait_for(
-            asyncio.shield(wait_task),
-            TERMINATE_GRACE_SEC if timeout_sec is None else timeout_sec,
-        )
-    except TimeoutError:
-        return False
-    return True
-
-
-def _inner_pid1_children(monitor_pid: int) -> tuple[int, ...]:
-    """``--as-pid-1`` 下外层 bwrap monitor 的直接子进程（内层 PID 1）。
-
-    只在异常终止路径读取；正常退出不访问 ``/proc``。
-    """
-    try:
-        with open(
-            f"/proc/{monitor_pid}/task/{monitor_pid}/children",
-            encoding="ascii",
-        ) as handle:
-            raw = handle.read()
-    except OSError:
-        return ()
-    pids: list[int] = []
-    for token in raw.split():
-        if token.isdigit():
-            pids.append(int(token))
-    return tuple(pids)
-
-
-def _signal_inner_group(pid: int, sig: int) -> None:
+def _signal_group(pid: int, sig: int, *, inner: bool = False) -> None:
     try:
         os.killpg(pid, sig)
     except ProcessLookupError:
-        try:
-            os.kill(pid, sig)
-        except ProcessLookupError:
-            return
+        # 内层 PID 1 在创建新会话前可能还没有独立进程组。
+        if inner:
+            _signal_process(pid, sig)
     except OSError as exc:
         raise SandboxUnavailable("sandbox process group signal failed", started=True) from exc
+
+
+async def _wait_exit(wait_task: asyncio.Task[int], timeout: float) -> bool:
+    if not wait_task.done():
+        await asyncio.wait((wait_task,), timeout=timeout)
+    if not wait_task.done():
+        return False
+    wait_task.result()  # 只有成功取得退出码才确认回收。
+    return True
+
+
+def _read_proc_children(monitor_pid: int) -> tuple[int, ...]:
+    with open(f"/proc/{monitor_pid}/task/{monitor_pid}/children", "rb") as handle:
+        return tuple(int(pid) for pid in handle.read().split() if pid.isdigit())
+
+
+def _scan_proc_children(monitor_pid: int) -> tuple[int, ...]:
+    """仅在 children 不可读时按 PPID 查找；进程名可以包含任意字节和右括号。"""
+    parent = str(monitor_pid).encode("ascii")
+    children: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return ()
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                fields = handle.read().rpartition(b")")[2].split(None, 2)
+        except OSError:
+            continue  # 枚举后进程可能已退出。
+        if len(fields) >= 2 and fields[1] == parent:
+            children.append(int(name))
+    return tuple(children)
+
+
+async def _inner_pid1_children(monitor_pid: int) -> tuple[int, ...]:
+    try:
+        return _read_proc_children(monitor_pid)
+    except OSError:
+        return await asyncio.to_thread(_scan_proc_children, monitor_pid)
 
 
 async def _terminate(
@@ -278,41 +273,30 @@ async def _terminate(
     *,
     inner_pid1: bool = False,
 ) -> None:
-    """SIGTERM → 有界等待 → SIGKILL 整组；不按 returncode 早返回（后代可能还活着）。"""
-    inner_pids: tuple[int, ...] = ()
-    if inner_pid1:
-        try:
-            inner_pids = _inner_pid1_children(process.pid)
-        except OSError:
-            inner_pids = ()
-    kill_confirm = TERMINATE_GRACE_SEC * 2.0
+    """优先让 bwrap 回收内层 PID 1，外层组和单进程共用原有的强杀确认预算。"""
+    grace = TERMINATE_GRACE_SEC
+    inner_pids = await _inner_pid1_children(process.pid) if inner_pid1 else ()
     if inner_pids:
-        for pid in inner_pids:
-            _signal_inner_group(pid, signal.SIGTERM)
-        if await _wait_exit(wait_task):
-            return
-        for pid in inner_pids:
-            _signal_inner_group(pid, signal.SIGKILL)
-        if await _wait_exit(wait_task, timeout_sec=kill_confirm):
-            return
-        _signal_group(process, signal.SIGKILL)
-        if await _wait_exit(wait_task, timeout_sec=kill_confirm):
-            return
-        raise SandboxUnavailable(
-        f"sandbox termination not confirmed pid={process.pid} rc={process.returncode}",
-        started=True,
-    ) from None
-    _signal_group(process, signal.SIGTERM)
-    await _wait_exit(wait_task)
-    # 子进程自己退出但 setsid/双重 fork 的后代仍在组里时，SIGTERM 可能被忽略；
-    # 即使父进程已退出，也必须升级 SIGKILL 清理整组（组空了 killpg 会 ESRCH，无副作用）。
-    _signal_group(process, signal.SIGKILL)
-    if await _wait_exit(wait_task, timeout_sec=kill_confirm):
+        for sig, timeout in ((signal.SIGTERM, grace), (signal.SIGKILL, 2 * grace)):
+            for pid in inner_pids:
+                _signal_group(pid, sig, inner=True)
+            if await _wait_exit(wait_task, timeout):
+                return
+    else:
+        _signal_group(process.pid, signal.SIGTERM)
+        await _wait_exit(wait_task, grace)
+
+    # 组长退出后，同组后代仍可能存活，必须清理整个进程组。
+    _signal_group(process.pid, signal.SIGKILL)
+    if await _wait_exit(wait_task, grace):
         return
-    raise SandboxUnavailable(
-        f"sandbox termination not confirmed pid={process.pid} rc={process.returncode}",
-        started=True,
-    ) from None
+    if process.returncode is None:
+        _signal_process(process.pid, signal.SIGKILL)
+    if not await _wait_exit(wait_task, grace):
+        raise SandboxUnavailable(
+            f"sandbox termination not confirmed pid={process.pid} rc={process.returncode}",
+            started=True,
+        )
 
 
 async def _drain(task: asyncio.Task[None]) -> None:

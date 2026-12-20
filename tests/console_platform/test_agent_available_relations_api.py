@@ -275,3 +275,57 @@ async def test_available_users_requires_admin(
     )
     assert unknown.status_code == 404
     assert unknown.json()["code"] == "AGENT_NOT_FOUND"
+
+
+async def test_relations_bound_to_one_agent_stay_available_for_another(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    """同一用户/Skill/MCP 可分别绑定到多个 Agent，已绑定 A 不排除其出现在 B。"""
+    agent_a = await _make_agent(client, tenant)
+    agent_b = await _make_agent(client, tenant)
+    skill_id = await _make_skill(client, tenant)
+    mcp_id = await _make_mcp(client, tenant)
+    user_id, _ = (await _make_users(tenant, 1))[0]
+
+    for path in (
+        f"/api/v1/agents/{agent_a}/skills/{skill_id}",
+        f"/api/v1/agents/{agent_a}/mcp-servers/{mcp_id}",
+        f"/api/v1/agents/{agent_a}/users/{user_id}",
+    ):
+        response = await client.post(path, headers=_headers(tenant))
+        assert response.status_code == 200, response.text
+
+    skills_b = await _page(
+        client, tenant, f"/api/v1/agents/{agent_b}/available-skills", page_size=100
+    )
+    mcps_b = await _page(
+        client, tenant, f"/api/v1/agents/{agent_b}/available-mcps", page_size=100
+    )
+    users_b = await _page(
+        client, tenant, f"/api/v1/agents/{agent_b}/available-users", page_size=100
+    )
+    assert skill_id in {item["skill_id"] for item in skills_b["items"]}
+    assert mcp_id in {item["mcp_id"] for item in mcps_b["items"]}
+    assert user_id in {item["user_id"] for item in users_b["items"]}
+
+    for path in (
+        f"/api/v1/agents/{agent_b}/skills/{skill_id}",
+        f"/api/v1/agents/{agent_b}/mcp-servers/{mcp_id}",
+        f"/api/v1/agents/{agent_b}/users/{user_id}",
+    ):
+        response = await client.post(path, headers=_headers(tenant))
+        assert response.status_code == 200, response.text
+
+    for agent_id in (agent_a, agent_b):
+        skills = await _page(
+            client, tenant, f"/api/v1/agents/{agent_id}/skills", page_size=100
+        )
+        mcps = await _page(
+            client, tenant, f"/api/v1/agents/{agent_id}/mcp-servers", page_size=100
+        )
+        users = await _page(
+            client, tenant, f"/api/v1/agents/{agent_id}/users", page_size=100
+        )
+        assert skill_id in {item["skill_id"] for item in skills["items"]}
+        assert mcp_id in {item["mcp_server_id"] for item in mcps["items"]}
+        assert user_id in {item["user_id"] for item in users["items"]}

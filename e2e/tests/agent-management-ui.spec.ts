@@ -301,3 +301,40 @@ test('E-08/E-09 bot_id 冲突：通道表单保留并提示', async ({ page }) =
   await expect(modal).toContainText('已被占用');
   await expect(sheet.getByRole('tabpanel', { name: 'IM 接入' }).locator('.semi-table-wrapper')).toContainText('First');
 });
+
+test('远程选中项独立于候选，绑定失败后不可重复提交', async ({ page }) => {
+  await mockApi(page, mockState());
+  const endpoint = '/api/v1/agents/agent-1/available-skills';
+  await page.route('**' + endpoint + '*', (route) => {
+    const keyword = new URL(route.request().url()).searchParams.get('keyword');
+    const items = keyword === 'Beta' ? [{ skill_id: 'beta', name: 'Beta', key: 'beta' }] : [];
+    return route.fulfill({ json: envelope(pageData(items)) });
+  });
+  await page.route('**/api/v1/agents/agent-1/skills/beta', (route) =>
+    route.fulfill({ status: 409, json: failure('SKILL_ALREADY_BOUND', '已绑定') })
+  );
+  await page.goto('/agents');
+  await page.getByTestId('agent-link-e2e-agent').click();
+  const sheet = page.locator('.semi-sidesheet');
+  await sheet.getByRole('tab', { name: 'Skill', exact: true }).click();
+  const picker = page.getByTestId('bind-skill-select');
+  const add = sheet.getByRole('button', { name: '添加', exact: true });
+  await picker.click();
+  await picker.locator('input').fill('Beta');
+  const beta = page.locator('.semi-select-option').filter({ hasText: 'Beta' });
+  await expect(beta).toBeVisible();
+  const defaults = () => page.waitForResponse((res) => {
+    const url = new URL(res.url());
+    return url.pathname === endpoint && !url.searchParams.get('keyword');
+  });
+  await Promise.all([defaults(), beta.click()]);
+  await expect(picker).toContainText('Beta');
+  await picker.click();
+  await picker.locator('input').fill('none');
+  await expect(page.getByText('无匹配结果')).toBeVisible();
+  await expect(beta).toHaveCount(0);
+  await picker.locator('input').press('Escape');
+  await Promise.all([page.waitForResponse('**/skills/beta'), add.click()]);
+  await expect(add).toBeDisabled();
+  await expect(picker).not.toContainText('Beta');
+});

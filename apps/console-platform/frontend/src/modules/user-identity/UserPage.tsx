@@ -83,6 +83,15 @@ export function UserPage() {
     setParams(DEFAULT_PARAMS);
   };
 
+  /** 刷新前提交最新筛选（含未回车的 keyword 草稿）；条件未变则按当前页重取。 */
+  const refreshList = (): void => {
+    if (filters.keyword !== params.keyword || filters.status !== params.status) {
+      applyFilters();
+      return;
+    }
+    void reload();
+  };
+
   const openDetail = async (id: string): Promise<void> => {
     try {
       setDetail(await getUser(id));
@@ -147,7 +156,7 @@ export function UserPage() {
               onChange={(value) => applyFilter({ status: value ? String(value) : '' })}
             />
             <ListActionButton data-testid="reset-user" onClick={resetFilters} action="reset" />
-            <ListActionButton onClick={() => void reload()} action="refresh" />
+            <ListActionButton onClick={refreshList} action="refresh" />
           </>
         }
       />

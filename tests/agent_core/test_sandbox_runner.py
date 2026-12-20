@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import logging
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -562,6 +564,56 @@ async def test_timeout_reaps_process_group_and_next_run_works(tmp_path: Path) ->
     assert result.stdout.strip() == "after-timeout"
 
 
+@pytest.mark.parametrize("already_done", [True, False])
+async def test_wait_exit_propagates_wait_failure(already_done: bool) -> None:
+    from muad_agent_core.sandbox import runner
+
+    async def fail_wait() -> int:
+        raise RuntimeError("wait failed")
+
+    task = asyncio.create_task(fail_wait())
+    if already_done:
+        await asyncio.wait((task,))
+    with pytest.raises(RuntimeError, match="wait failed"):
+        await runner._wait_exit(task, 1)
+
+
+async def test_proc_fallback_reads_binary_stat_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from muad_agent_core.sandbox import runner
+
+    loop_thread = threading.get_ident()
+
+    def read_stat(path: str, mode: str) -> io.BytesIO:
+        assert mode == "rb"
+        if path.endswith("/children"):
+            raise PermissionError
+        assert threading.get_ident() != loop_thread
+        if path == "/proc/11/stat":
+            return io.BytesIO(b"11 (name) with \xff) S 42 1 2")
+        if path == "/proc/12/stat":
+            return io.BytesIO(b"12 (other) S 420 1 2")
+        raise FileNotFoundError
+
+    monkeypatch.setattr(runner, "open", read_stat, raising=False)
+    monkeypatch.setattr(runner.os, "listdir", lambda path: ["self", "11", "12", "13"])
+    assert await runner._inner_pid1_children(42) == (11,)
+
+
+async def test_timeout_does_not_cancel_exit_confirmation() -> None:
+    from muad_agent_core.sandbox import runner
+
+    ready = asyncio.Event()
+
+    async def wait() -> int:
+        await ready.wait()
+        return 0
+
+    task = asyncio.create_task(wait())
+    assert not await runner._wait_exit(task, 0)
+    ready.set()
+    assert await runner._wait_exit(task, 1)
+
+
 async def test_normal_execution_does_not_read_proc_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -570,7 +622,7 @@ async def test_normal_execution_does_not_read_proc_children(
     def unexpected_read(_pid: int) -> tuple[int, ...]:
         raise AssertionError("正常退出路径不得读取 /proc children")
 
-    monkeypatch.setattr(runner_module, "_inner_pid1_children", unexpected_read)
+    monkeypatch.setattr(runner_module, "_read_proc_children", unexpected_read)
     spec = _spec(tmp_path, command=(sys.executable, "-c", "print('ok')"))
 
     result = await runner_module._execute(
@@ -601,7 +653,7 @@ async def test_bwrap_termination_falls_back_when_inner_children_unreadable(
     def fail_read(_pid: int) -> tuple[int, ...]:
         raise OSError("proc unavailable")
 
-    monkeypatch.setattr(runner_module, "_inner_pid1_children", fail_read)
+    monkeypatch.setattr(runner_module, "_read_proc_children", fail_read)
 
     await runner_module._terminate(process, wait_task, inner_pid1=True)
 
