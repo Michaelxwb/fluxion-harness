@@ -14,8 +14,7 @@
 **/.mypy_cache
 **/.venv
 
-# 前端源码与依赖：运行镜像只复制 Task0 生成的 build/frontend/dist
-apps/console-platform/frontend
+# 前端依赖：Console Dockerfile 在镜像内从源码构建前端，不能排除 frontend 目录
 **/node_modules
 
 # 与镜像无关的目录（文档、测试、E2E、部署清单、脚本、本地运行数据）
