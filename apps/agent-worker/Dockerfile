@@ -8,9 +8,11 @@ FROM node:24-bookworm-slim AS node-runtime
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libstdc++6 \
+ && apt-get install -y --no-install-recommends libstdc++6 dumb-init \
  && rm -rf /var/lib/apt/lists/* \
  && node --version
+# 离线中文字体（Skill 的 Pillow 渲染中文卡片用）：随仓库提交 fonts/ 原始字体，构建时直接 COPY，不依赖网络。
+COPY build/docker-build/base/assets/fonts/ /usr/share/fonts/
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -32,4 +34,6 @@ RUN groupadd --gid 10001 muad \
 USER muad
 
 EXPOSE 8002
+# bwrap 的父进程被强杀后，由 PID 1 回收孤儿，停止信号只转发给服务主进程。
+ENTRYPOINT ["dumb-init", "--single-child", "--"]
 CMD ["uvicorn", "muad_agent_worker.main:app", "--host", "0.0.0.0", "--port", "8002"]

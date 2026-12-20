@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -272,6 +273,7 @@ class RunSubmissionService:
         status: str,
         last_seq: int | None,
         terminal_result_json: dict[str, Any] | None = None,
+        now: datetime | None = None,
     ) -> None:
         """终态：同一事务内关闭提交记录并记录 last_seq/终态结果。"""
         await session.execute(
@@ -281,7 +283,7 @@ class RunSubmissionService:
                 status=status,
                 last_seq=last_seq,
                 terminal_result_json=terminal_result_json,
-                update_time=_now(),
+                update_time=now if now is not None else sa.func.statement_timestamp(),
             )
         )
 
@@ -295,9 +297,3 @@ class RunSubmissionService:
             "last_seq": row.last_seq,
             "status": row.status,
         }
-
-
-def _now() -> Any:
-    from datetime import UTC, datetime
-
-    return datetime.now(UTC)

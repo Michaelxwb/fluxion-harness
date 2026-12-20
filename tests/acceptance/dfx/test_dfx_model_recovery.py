@@ -144,6 +144,7 @@ class FaultProbe:
         self.plan: list[str] = []      # 队列：'ok' | '429:<seconds>' | '500' | 'reset' | 'hang'
         self.calls: list[float] = []   # 目标 Run 每次请求到达的 monotonic 时刻
         self.background_calls: list[float] = []  # 非目标调用（记忆提炼等后台维护）
+        self.background_markers: list[str] = []  # 每次后台调用命中的当前 marker（便于隔离并发）
         self.marker: str = ""          # 目标 Run 的 token；空 = 业务调用不区分（按目标处理）
         self.auth_headers: list[str] = []
         self._server: uvicorn.Server | None = None
@@ -161,6 +162,10 @@ class FaultProbe:
             off_target = self.marker and self.marker not in json.dumps(body, ensure_ascii=False)
             if _is_consolidation(body) or off_target:
                 self.background_calls.append(time.monotonic())
+                encoded = json.dumps(body, ensure_ascii=False)
+                self.background_markers.append(
+                    self.marker if self.marker and self.marker in encoded else ""
+                )
                 return Response(content=_OK_BODY, media_type="application/json")
             self.calls.append(time.monotonic())
             step = self.plan.pop(0) if self.plan else "ok"
@@ -534,6 +539,7 @@ def test_e09_probe_classifies_consolidation_call_as_background(fault_probe: Faul
     fault_probe.plan = ["500", "ok"]
     fault_probe.calls.clear()
     fault_probe.background_calls.clear()
+    fault_probe.background_markers.clear()
 
     response = _probe_completion(
         fault_probe,
@@ -546,7 +552,10 @@ def test_e09_probe_classifies_consolidation_call_as_background(fault_probe: Faul
     assert response.status_code == 200, "提炼调用不得消费 500 故障脚本"
     assert fault_probe.plan == ["500", "ok"], "提炼调用不得弹出业务脚本"
     assert fault_probe.calls == [], "提炼调用不得计入目标 Run 的 calls"
-    assert len(fault_probe.background_calls) == 1, fault_probe.background_calls
+    assert fault_probe.background_markers.count(fault_probe.marker) == 1, (
+        fault_probe.background_calls,
+        fault_probe.background_markers,
+    )
 
 
 def test_e09_probe_keeps_business_call_target_classification(fault_probe: FaultProbe) -> None:
@@ -555,6 +564,7 @@ def test_e09_probe_keeps_business_call_target_classification(fault_probe: FaultP
     fault_probe.plan = ["500"]
     fault_probe.calls.clear()
     fault_probe.background_calls.clear()
+    fault_probe.background_markers.clear()
 
     response = _probe_completion(
         fault_probe,

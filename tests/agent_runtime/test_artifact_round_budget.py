@@ -199,8 +199,8 @@ async def test_rule_artifact_write_is_atomic_under_concurrency(
 async def test_db_failure_removes_the_written_file(tmp_path: Path) -> None:
     writer = ArtifactResultWriter(tmp_path, session_factory=None)
     with pytest.raises(RuntimeError):
-        await _persist(writer, _StubSession(fail_after=1))
-    assert list(tmp_path.rglob("*.bin")) == [], "DB 失败必须清掉已写文件，不留孤儿"
+        await _persist(writer, _StubSession(fail_on_add=1))
+    assert list(tmp_path.rglob("*.bin")) == [], "提交前失败必须清掉已写文件，不留孤儿"
 
 
 async def test_round_batch_rolls_back_every_file_it_wrote(tmp_path: Path) -> None:

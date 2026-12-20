@@ -105,6 +105,7 @@ class RunContinuation(StandardColumnsMixin, Base):
             "run_id",
             postgresql_where=sa.text("ready = true AND is_deleted = false"),
         ),
+        sa.Index("ix_run_continuation_snapshot_id", "snapshot_id"),
         sa.CheckConstraint("phase = 'BEFORE_MODEL'", name="phase"),
         sa.CheckConstraint(
             "wait_generation >= 0 AND context_upto_seq >= 0 AND consumed_event_seq >= 0 "
@@ -148,6 +149,14 @@ class ToolResultInbox(StandardColumnsMixin, Base):
             "run_id",
             "receipt_seq",
             postgresql_where=sa.text("materialized = false AND late = false AND is_deleted = false"),
+        ),
+        sa.Index(
+            "ix_tool_result_inbox_late_unmaterialized",
+            "create_time",
+            "id",
+            postgresql_where=sa.text(
+                "late = true AND materialized = false AND is_deleted = false"
+            ),
         ),
         sa.CheckConstraint(
             "(receipt_event_type = 'RUN_EVENT' AND run_id IS NOT NULL AND task_execution_id IS NULL) "

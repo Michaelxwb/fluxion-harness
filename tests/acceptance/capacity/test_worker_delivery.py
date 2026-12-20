@@ -219,6 +219,7 @@ def worker_harness(
     seeded = seed_delivery_control(
         datastore.database_url,
         stack.tenant_id,
+        redis_url=datastore.redis_url,
         artifacts_root=root / "shared" / "artifacts",
         platform_settings={"task": {"max_attempts": 3, "delivery_backoff_base_sec": 1}},
     )

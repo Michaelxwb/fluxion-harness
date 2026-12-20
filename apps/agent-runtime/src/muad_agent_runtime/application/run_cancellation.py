@@ -9,14 +9,11 @@ import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_contracts import RunStatus
+from muad_message_delivery import run_terminal_key
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.models.runtime import RunInterrupt, RunRecord
-from .channel_notifications import (
-    KIND_RUN_COMPLETED,
-    run_terminal_delivery_key,
-    write_run_notification,
-)
+from .channel_notifications import KIND_RUN_COMPLETED, write_run_notification
 from .human_input_resolution import CANCELLED, append_human_input_resolved
 from .memory_confirmation_outcome import confirmation_result_text
 from .run_admission import release_admission_in
@@ -138,7 +135,7 @@ async def _append_cancelled_events(
         session,
         run=run,
         kind=KIND_RUN_COMPLETED,
-        delivery_key=run_terminal_delivery_key(run.id),
+        delivery_key=run_terminal_key(run.id),
         event_id=terminal_event_id,
         push_messages=True,
     )

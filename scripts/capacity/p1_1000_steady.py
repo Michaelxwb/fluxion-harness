@@ -13,7 +13,7 @@
 
 - `MUAD_PGBOUNCER=1`：四单元 `DATABASE_URL` 走 6432（PgBouncer）。
 - `MUAD_PROD_CADENCE=1`：lease/heartbeat/reaper 用生产节拍。
-- `MUAD_MODEL_SLOTS=N`：把模型槽抬到 N，并同步改测试的 `MODEL_MAX_INFLIGHT`
+- `MUAD_MODEL_SLOTS=N`：把模型槽抬到 N，测试按实际 `N/MUAD_MODEL_KEYS` 校验每 Key 与总槽位
   （**诊断口径**；正式验收保持 seed 的 16）。
 - `MUAD_MODEL_KEYS=K`：把总槽拆到 K 个凭据（本机甜点 4）。
 - `MUAD_LOOP_LAG/MUAD_GC_PROBE/MUAD_DB_PROBE`：运行时诊断探针。
@@ -62,11 +62,6 @@ def pytest_configure(config: pytest.Config) -> None:
             return env
 
         CapacityStack._service_env_for = patched  # type: ignore[method-assign]
-    slots = os.environ.get("MUAD_MODEL_SLOTS")
-    if slots:
-        from tests.acceptance.capacity import test_capacity
-
-        test_capacity.MODEL_MAX_INFLIGHT = int(slots)
 
 
 @pytest.hookimpl(hookwrapper=True)

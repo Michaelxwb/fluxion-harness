@@ -169,9 +169,10 @@ def conversation_recency_key() -> ColumnElement[datetime]:
     last_user_message_at = (
         sa.select(sa.func.max(CanonicalEvent.create_time))
         .where(
+            CanonicalEvent.tenant_id == Conversation.tenant_id,
             CanonicalEvent.conversation_id == Conversation.id,
             CanonicalEvent.event_type == USER_MESSAGE_EVENT,
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
         )
         .correlate(Conversation)
         .scalar_subquery()
@@ -226,7 +227,7 @@ def _scope_conditions(scope: ConversationScope) -> list[Any]:
         Conversation.tenant_id == scope.tenant_id,
         Conversation.user_id == scope.user_id,
         Conversation.agent_id == scope.agent_id,
-        Conversation.is_deleted.is_(False),
+        ((Conversation.is_deleted) == sa.false()),
     ]
     channel_condition = channel_types_condition(
         scope.tenant_id, scope.entry_id, scope.channel_types
@@ -270,7 +271,7 @@ def _no_active_run() -> Any:
     return ~sa.exists().where(
         RunRecord.conversation_id == Conversation.id,
         RunRecord.status.in_(_ACTIVE_RUN_STATUSES),
-        RunRecord.is_deleted.is_(False),
+        ((RunRecord.is_deleted) == sa.false()),
     )
 
 
@@ -430,7 +431,7 @@ async def load_explicit_conversation_with_active_run(
         .where(
             active.conversation_id == Conversation.id,
             active.status.in_(active_statuses),
-            active.is_deleted.is_(False),
+            ((active.is_deleted) == sa.false()),
         )
         .limit(1)
         .scalar_subquery()
@@ -471,7 +472,7 @@ def _pointer_conditions(scope: ConversationScope) -> list[Any]:
         ChannelConversation.agent_id == scope.agent_id,
         ChannelConversation.channel_account_id == scope.entry_id,
         ChannelConversation.external_thread_id == scope.external_thread_id,
-        ChannelConversation.is_deleted.is_(False),
+        ((ChannelConversation.is_deleted) == sa.false()),
     ]
 
 

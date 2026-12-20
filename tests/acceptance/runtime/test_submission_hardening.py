@@ -11,9 +11,9 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from muad_agent_runtime.infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
-from muad_agent_runtime.infrastructure.models.runtime import RunRecord
+from muad_agent_runtime.infrastructure.models.runtime import MessageDelivery, RunRecord
 from muad_agent_worker.infrastructure.models.runtime_operations import RuntimeOperation
-from muad_agent_worker.infrastructure.models.task import TaskDelivery, TaskExecution
+from muad_agent_worker.infrastructure.models.task import TaskExecution, TaskMessageOutbox
 from muad_common import SharedSettings
 from muad_contracts import CompletionMode, ControlCommand, OperationStatus, ResolveDefinitionResponse
 from sqlalchemy import func, select
@@ -148,7 +148,20 @@ def test_s02_detach_completion_and_independent_delivery(live_stack, http, routed
     async def delivery_row(factory):
         async with factory() as session:
             return await session.scalar(
-                select(TaskDelivery).where(TaskDelivery.execution_id == task.id)
+                select(MessageDelivery).where(
+                    MessageDelivery.tenant_id == live_stack.tenant_id,
+                    MessageDelivery.owner_type == "TASK",
+                    MessageDelivery.owner_id == task.id,
+                )
+            )
+
+    async def outbox_row(factory):
+        async with factory() as session:
+            return await session.scalar(
+                select(TaskMessageOutbox).where(
+                    TaskMessageOutbox.tenant_id == live_stack.tenant_id,
+                    TaskMessageOutbox.task_id == task.id,
+                )
             )
 
     http.post(
@@ -159,17 +172,20 @@ def test_s02_detach_completion_and_independent_delivery(live_stack, http, routed
     if routed:
         final = _wait(
             lambda: value if (value := _db(delivery_row)) is not None
-            and value.status == "SENT"
+            and value.status in ("DELIVERED", "DEGRADED")
             else None
         )
-        assert final.delivery_kind == "PUSH"
-        assert final.delivery_key == f"execution:{task.id}:final"
+        assert final.kind == "TASK_RESULT"
+        assert final.message_key == f"execution:{task.id}:final"
+        outbox = _db(outbox_row)
+        assert outbox is not None and outbox.status == "APPLIED"
         # 探针负载不带 delivery_key（适配器只发渠道字段），按既有口径用 DB 行断言幂等键、
         # 用本 bot 的探针投递条数断言「恰好触达一次」。
         deliveries = _probe_deliveries(live_stack, http, terminal)
         assert len(deliveries) == 1, deliveries
     else:
         assert _db(delivery_row) is None, "NONE 不建投递行，结果只回原消息的回复流"
+        assert _db(outbox_row) is None, "NONE 不写外部发件箱"
         # 只按**本 Run 的会话**断言：探针是共享的，前一参数化用例迟到的投递会污染全局计数。
         assert _probe_deliveries(live_stack, http, terminal) == []
 

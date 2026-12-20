@@ -43,9 +43,9 @@ def test_prompt_uses_the_frozen_occurrence_not_the_wall_clock() -> None:
     assert rendered.startswith(
         f"[schedule:{JOB_ID} 每日汇总] 汇总 2026-03-07 的定时任务执行"
     )
-    assert "Current time: 2026-03-08T09:00:00+08:00 (Asia/Shanghai)" in rendered
+    assert "Scheduled time: 2026-03-08T09:00:00+08:00 (Asia/Shanghai)" in rendered
     assert "Reference UTC: 2026-03-08T01:00:00+00:00" in rendered
-    assert "Window: 2026-03-07T00:00:00+08:00 ~ 2026-03-08T00:00:00+08:00" in rendered
+    assert "Reference day: 2026-03-07T00:00:00+08:00 ~ 2026-03-08T00:00:00+08:00" in rendered
     # Retry renders the same prompt as long as the occurrence is the same.
     assert _prompt() == rendered
 
@@ -54,6 +54,8 @@ def test_prompt_contains_the_unattended_contract() -> None:
     rendered = _prompt()
 
     assert UNATTENDED_CONTRACT in rendered
+    assert "Do not substitute earlier files" in rendered
+    assert "successful empty query is a valid result" in rendered
     assert "Nobody is available" in rendered
     assert "Your final reply is the deliverable" in rendered
     assert "record_result(no_change)" in rendered

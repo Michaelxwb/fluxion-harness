@@ -20,6 +20,7 @@ import sqlalchemy as sa
 from muad_agent_core.model import ModelRole, ModelToolCall
 from muad_agent_worker.application.agentic.run import AgenticDependencies
 from muad_agent_worker.infrastructure.models.task import (
+    DeliveryRoute,
     TaskDelivery,
     TaskExecution,
     TaskMessageOutbox,
@@ -53,6 +54,7 @@ from agent_worker.test_scheduled_v2_agentic_adapter import (
     RecordingOperations,
     StubResolver,
 )
+from agent_worker.test_scheduled_v2_delivery import _bind_wecom
 from agent_worker.test_scheduled_v2_fire import set_next
 from tests.kernel_adapter_contract import ScriptedModelProvider, text_reply, tool_call_reply
 
@@ -172,7 +174,7 @@ def _agentic_materials() -> ScheduleAdmissionMaterials:
     )
 
 
-def _agent_body() -> dict[str, Any]:
+def _agent_body(route: dict[str, str] | None = None) -> dict[str, Any]:
     return {
         "instruction": "每天 9 点汇总昨天的定时任务执行，按失败原因分类",
         "name": "每日执行汇总",
@@ -183,7 +185,7 @@ def _agent_body() -> dict[str, Any]:
             "tools_allow": ["PLATFORM:current_time", "PLATFORM:list_tasks"],
         },
         "session_target": "isolated",
-        "delivery": {"intent": "PUSH", "route": ROUTE},
+        "delivery": {"intent": "PUSH", "route": route or ROUTE},
     }
 
 
@@ -285,7 +287,19 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
         worker_app.state, "platform_settings_client", settings_client, raising=False
     )
 
-    body = _agent_body()
+    route_id = await _bind_wecom(
+        tenant, TaskSchedule(owner_user_id=actor, agent_id=agent)
+    )
+    async with tenant.session_factory() as session:
+        bound_route = await session.get(DeliveryRoute, route_id)
+    assert bound_route is not None
+    body = _agent_body(
+        {
+            "channel": bound_route.channel,
+            "bot_id": bound_route.bot_id,
+            "external_user_id": bound_route.external_user_id,
+        }
+    )
     assert "mode" not in body, "payload kind is derived; the user never picks a mode"
     draft = await _create_draft(client, tenant, body, actor=actor, agent=agent)
     preview = draft["preview"]
@@ -405,10 +419,10 @@ async def test_confirmed_agent_turn_runs_with_frozen_prompt_tools_budget_and_sil
     assert prompt.startswith(
         f"[schedule:{schedule_id} 每日执行汇总] 汇总 {PREVIOUS_DAY} 的定时任务执行，按失败原因分类"
     )
-    assert "Current time: 2036-11-19T09:00:00+08:00 (Asia/Shanghai)" in prompt
+    assert "Scheduled time: 2036-11-19T09:00:00+08:00 (Asia/Shanghai)" in prompt
     assert "Reference UTC: 2036-11-19T01:00:00+00:00" in prompt
     assert (
-        "Window: 2036-11-18T00:00:00+08:00 ~ 2036-11-19T00:00:00+08:00" in prompt
+        "Reference day: 2036-11-18T00:00:00+08:00 ~ 2036-11-19T00:00:00+08:00" in prompt
     )
     assert "Unattended scheduled run:" in prompt
     assert "Nobody is available to answer questions" in prompt

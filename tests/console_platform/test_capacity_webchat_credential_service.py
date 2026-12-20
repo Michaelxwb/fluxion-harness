@@ -41,6 +41,7 @@ from muad_contracts.model_pool import ModelCredentialCreate
 from sqlalchemy import select, text
 
 from console_platform.conftest import TenantContext
+from console_platform.model_control_drain_support import seed_ready_meta
 
 AUDIT_RESOURCE_TYPE = "MODEL_CREDENTIAL"
 PROVIDER = "openai"
@@ -85,6 +86,7 @@ async def credential_tenant(tenant: TenantContext) -> AsyncIterator[CredentialCo
         session.add(group)
         await session.commit()
         quota_group_id = group.id
+    await seed_ready_meta(tenant.tenant_id)
     try:
         yield CredentialContext(
             tenant_id=tenant.tenant_id,

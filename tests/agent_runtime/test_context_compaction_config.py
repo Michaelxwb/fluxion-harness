@@ -50,7 +50,7 @@ async def _snapshot_row(run_id: uuid.UUID) -> dict[str, Any]:
         run = await session.get(RunRecord, run_id)
         assert run is not None and run.snapshot_id is not None
         snapshot = await session.get(RuntimeSnapshot, run.snapshot_id)
-        assert snapshot is not None and snapshot.run_id == run_id
+        assert snapshot is not None and snapshot.tenant_id == run.tenant_id
         return {
             "agent_json": snapshot.agent_json,
             "model_json": snapshot.model_json,

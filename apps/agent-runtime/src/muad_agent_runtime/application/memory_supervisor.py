@@ -1,13 +1,16 @@
 """Bounded process tasks consume PostgreSQL leases and close before clients."""
 
 import asyncio
+import time
 from functools import partial
+from typing import Any
 from uuid import UUID
 
 from muad_logging import get_logger
 from pydantic import JsonValue
 
 from ..metrics import RUNTIME_MAINTENANCE_METRIC, record_outcome
+from .leader_election import LeaderElector, leader_lease
 from .memory_confirmation_expiry import expire_confirmations
 from .memory_consolidation_effects import ConsolidationWorker
 from .memory_expiry import expire_memories
@@ -25,6 +28,8 @@ class MemorySupervisor:
         max_concurrency: int = 4,
         poll_sec: float = 1,
         close_timeout_sec: float = 10,
+        leader: LeaderElector | None = None,
+        wakeup: Any = None,
     ) -> None:
         if not instance_id or len(instance_id) > 128:
             raise ValueError("invalid memory supervisor identity")
@@ -36,6 +41,8 @@ class MemorySupervisor:
         self._poll, self._close_timeout = poll_sec, close_timeout_sec
         self._tasks: dict[UUID, asyncio.Task[dict[str, JsonValue] | None]] = {}
         self._lock, self._closing = asyncio.Lock(), False
+        self._leader = leader
+        self._wakeup = wakeup
 
     @property
     def execution_count(self) -> int:
@@ -64,18 +71,34 @@ class MemorySupervisor:
             observe("memory_consolidation_total", labels={"outcome": "ERROR"})
 
     async def run_forever(self) -> None:
-        while True:
-            try:
-                await self.run_once()
-                await expire_memories(self._worker.factory)
-                await expire_confirmations(self._worker.factory)
-            except Exception as exc:
-                record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "memory"})
-                logger.warning("memory_background_pump_failed", extra={"error_type": type(exc).__name__})
-                observe("memory_consolidation_total", labels={"outcome": "ERROR"})
-            else:
-                record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "memory"})
-            await asyncio.sleep(self._poll)
+        lease = leader_lease(
+            self._leader, loop_name="runtime.memory_maintenance", owner=self._instance
+        )
+        next_maintenance = 0.0
+        try:
+            while True:
+                now = time.monotonic()
+                maintain = now >= next_maintenance
+                if maintain:
+                    next_maintenance = now + self._poll
+                try:
+                    # 工作领取保持多 Pod 竞争；过期/确认清理仅在本地维护节拍内 leader-only。
+                    await self.run_once()
+                    if maintain and await lease.ensure():
+                        await expire_memories(self._worker.factory)
+                        await expire_confirmations(self._worker.factory)
+                except Exception as exc:
+                    record_outcome(RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "memory"})
+                    logger.warning("memory_background_pump_failed", extra={"error_type": type(exc).__name__})
+                    observe("memory_consolidation_total", labels={"outcome": "ERROR"})
+                else:
+                    record_outcome(RUNTIME_MAINTENANCE_METRIC, "ok", {"loop": "memory"})
+                if self._wakeup is None:
+                    await lease.sleep(self._poll)
+                else:
+                    await self._wakeup.wait(self._poll, topic="memory")
+        finally:
+            await lease.release()
 
     async def close(self) -> None:
         async with self._lock:

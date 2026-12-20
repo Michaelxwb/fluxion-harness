@@ -337,7 +337,7 @@ async def test_stdout_flood_is_bounded_and_reported(tmp_path: Path) -> None:
     result = await _executor(stdout_limit_bytes=4096).execute(_request(root))
 
     assert result.status is SkillExecutionStatus.FAILED
-    assert result.output_notice == "SANDBOX_OUTPUT_LIMIT"
+    assert result.output_notice == "SKILL_STDOUT_LIMIT"
     assert len(result.stdout.encode("utf-8")) <= 4096 + 1
 
 
@@ -574,3 +574,52 @@ async def test_managed_review_uses_ephemeral_workspace_and_no_network(tmp_path: 
     assert len(runner.spec.mounts) == 1
     assert runner.spec.mounts[0].source == draft
     assert runner.spec.mounts[0].readonly
+
+
+async def test_stdout_limit_natural_exit_records_completed_facts_and_outputs(
+    tmp_path: Path,
+) -> None:
+    root = _package(
+        tmp_path / "skill",
+        "import os, sys\n"
+        "out = os.environ['SKILL_OUTPUT_DIR']\n"
+        "open(os.path.join(out, 'report.txt'), 'w').write('complete')\n"
+        "sys.stdout.write('x' * 8192)\n"
+        "sys.stdout.flush()\n",
+    )
+
+    result = await _executor(stdout_limit_bytes=1024).execute(_request(root))
+
+    assert result.status is SkillExecutionStatus.FAILED
+    assert result.output_notice == "SKILL_STDOUT_LIMIT"
+    assert result.exit_code == 0
+    assert result.process_completed is True
+    assert result.terminated_by_host is False
+    assert result.completion_proven is True
+    assert [item.relative_path for item in result.outputs] == ["report.txt"]
+
+
+async def test_stdout_limit_forced_termination_does_not_claim_completion(
+    tmp_path: Path,
+) -> None:
+    root = _package(
+        tmp_path / "skill",
+        "import os, sys, time\n"
+        "out = os.environ['SKILL_OUTPUT_DIR']\n"
+        "open(os.path.join(out, 'partial.txt'), 'w').write('partial')\n"
+        "sys.stdout.write('x' * 8192)\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(30)\n",
+    )
+
+    result = await _executor(stdout_limit_bytes=1024).execute(
+        _request(root, timeout_sec=0.6)
+    )
+
+    assert result.status is SkillExecutionStatus.FAILED
+    assert result.output_notice == "SKILL_STDOUT_LIMIT"
+    assert result.output_truncated is True
+    assert result.process_completed is False
+    assert result.terminated_by_host is True
+    assert result.completion_proven is False
+    assert [item.relative_path for item in result.outputs] == ["partial.txt"]

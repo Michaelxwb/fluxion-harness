@@ -94,11 +94,12 @@ _SNAPSHOT_HASH = "sha256:" + "a" * 64
 _INSERT_SNAPSHOT = text(
     """
     INSERT INTO runtime.runtime_snapshot
-        (id, tenant_id, run_id, schema_version, agent_revision, model_revision, agent_json,
+        (id, tenant_id, schema_version, agent_revision, model_revision, agent_json,
          model_json, skill_catalog_json, mcp_catalog_json, policy_json, prompt_template_version,
          content_hash)
-    VALUES (:snapshot_id, :tenant_id, :run_id, 1, 1, 1, '{}'::jsonb, '{}'::jsonb,
+    VALUES (:snapshot_id, :tenant_id, 1, 1, 1, '{}'::jsonb, '{}'::jsonb,
             '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '1', :content_hash)
+    ON CONFLICT (tenant_id, content_hash) WHERE is_deleted = false DO NOTHING
     """
 )
 _INSERT_CONTINUATION = text(
@@ -345,16 +346,23 @@ async def _seed_continuation(
     ready: bool,
     wait_generation: int,
 ) -> None:
-    snapshot_id = uuid.uuid4()
     await session.execute(
         _INSERT_SNAPSHOT,
         {
-            "snapshot_id": snapshot_id,
+            "snapshot_id": uuid.uuid4(),
             "tenant_id": tenant.tenant_id,
-            "run_id": seed.run_id,
             "content_hash": _SNAPSHOT_HASH,
         },
     )
+    snapshot_id = await session.scalar(
+        text(
+            "SELECT id FROM runtime.runtime_snapshot WHERE tenant_id = :tenant_id "
+            "AND content_hash = :content_hash AND is_deleted = false"
+        ),
+        {"tenant_id": tenant.tenant_id, "content_hash": _SNAPSHOT_HASH},
+    )
+    if snapshot_id is None:
+        raise RuntimeError("snapshot seed failed")
     await session.execute(
         _INSERT_CONTINUATION,
         {

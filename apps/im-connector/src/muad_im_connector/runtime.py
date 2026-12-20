@@ -365,11 +365,30 @@ class ConnectorRuntime:
             if self._stopped.is_set():
                 return
             self._apply_event.clear()
-            items = self._desired_items
+            items = tuple(
+                item for item in self._desired_items
+                if (self._tenant_id, item.bot_id) in self._owned
+            )
+            keys = tuple((self._tenant_id, item.bot_id) for item in items)
+            expected_epochs = {
+                (self._tenant_id, item.bot_id): owned.lease.epoch
+                for item in items
+                if (owned := self._owned.get((self._tenant_id, item.bot_id))) is not None
+            }
             try:
-                await self._recover_batches()
-                items = tuple(item for item in items if (self._tenant_id, item.bot_id) in self._owned)
-                await self._adapter.apply_snapshot(items)
+                # 恢复先于建连：旧连接已随失权断开，此时不会有新入站；
+                # 恢复发布后的回执由 outbound 在连接未就绪时保持 RETRY。
+                await self._recover_batches(keys)
+                if self._stopped.is_set():
+                    return
+                # 恢复期间可能失权或换 epoch：只提交仍是当前租约的 bot，避免旧快照重新建连。
+                live_items = tuple(
+                    item
+                    for item in self._desired_items
+                    if (owned := self._owned.get((self._tenant_id, item.bot_id))) is not None
+                    and expected_epochs.get((self._tenant_id, item.bot_id)) == owned.lease.epoch
+                )
+                await self._adapter.apply_snapshot(live_items)
             except Exception as exc:  # noqa: BLE001 - 连接失败由适配器退避，下一拍重试
                 logger.warning(
                     "connector_apply_snapshot_failed error=%s: %s",
@@ -500,17 +519,22 @@ class ConnectorRuntime:
             await self._batch_coordinator.suspend_bot(tenant_id, bot_id)
         self._recovered.pop((tenant_id, bot_id), None)
 
-    async def _recover_batches(self) -> None:
+    async def _recover_batches(
+        self, keys: Sequence[tuple[str, str]] | None = None
+    ) -> None:
         if self._batch_coordinator is None:
             return
-        for key, owned in tuple(self._owned.items()):
-            if self._recovered.get(key) != owned.lease.epoch:
-                await self._batch_coordinator.recover(*key)
-                current = self._owned.get(key)
-                if current is not None and current.lease.epoch == owned.lease.epoch:
-                    self._recovered[key] = owned.lease.epoch
-                else:
-                    await self._batch_coordinator.suspend_bot(*key)
+        candidates = tuple(self._owned) if keys is None else tuple(keys)
+        for key in candidates:
+            owned = self._owned.get(key)
+            if owned is None or self._recovered.get(key) == owned.lease.epoch:
+                continue
+            await self._batch_coordinator.recover(*key)
+            current = self._owned.get(key)
+            if current is not None and current.lease.epoch == owned.lease.epoch:
+                self._recovered[key] = owned.lease.epoch
+            else:
+                await self._batch_coordinator.suspend_bot(*key)
 
     def _batch_frame(self, message: WeComInboundMessage) -> BatchFrame:
         return BatchFrame(

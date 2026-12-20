@@ -1,0 +1,20 @@
+S-03/S-05 WebChat unread and bound/unbound external copy (2026-12-15 01:14-01:21 CST)
+
+Bound user A (Jahan001, WebChat entry 2ebfbf9b-..., conversation 440c9da2-...):
+- Before the background task: notifications high-water through_seq=866, unread_count=438.
+- Sent "用 fake-platform-async-batch 后台生成一个区域1的报表..." from WebChat; confirmed; task b9a8a136-... COMPLETED, 1/1 succeeded, task center row "含产物".
+- After completion: notifications after_seq=866 returned exactly 2 new rows:
+  - seq 867 TASK_RESULT, read_at null (unread)
+  - seq 868 RUN_COMPLETED, already read (the user was on the conversation page)
+- unread_count 438 -> 439 (+1), exactly one unread TASK_RESULT.
+- Task delivery rows for b9a8a136: task.message_outbox=0, runtime.message_delivery (TASK)=0; WebChat task result stayed station-side, no external copy even though user A has WeCom binding.
+- Marked notification 0463d39b-... read: unread 439 -> 438; reloaded /chat/tasks?view=background: unread stayed 438, read_at unchanged, no duplicate notification.
+- Screenshot: evidence/audit/16-webchat-task-center-unread.png
+
+Unbound user B (Jahan02, no control.channel_identity rows; WebChat conversation b4cd41d8-...):
+- Sent the same ASYNC batch prompt via WebChat API; confirmed; task 8b17682a-... COMPLETED.
+- task.message_outbox=0, runtime.message_delivery (TASK)=0: no WeCom copy.
+- Station notifications: seq 4 RUN_WAITING_INPUT, seq 5 TASK_RESULT, seq 6 RUN_COMPLETED; exactly one TASK_RESULT.
+- This covers the unbound-vs-bound WebChat control: bound A also produced no external task-result copy for a WebChat-origin task, and unbound B has no external rows at all.
+
+Conclusion: background task result adds one station unread notification, marking read is idempotent across refresh, and WebChat-origin tasks do not create external WeCom delivery rows.

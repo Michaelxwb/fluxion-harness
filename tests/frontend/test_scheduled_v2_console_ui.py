@@ -84,6 +84,11 @@ const rows = catalog.fireHistoryRows({
 });
 
 const out = {
+  destinations: [
+    catalog.destinationLabel(t, 'NONE', null),
+    catalog.destinationLabel(t, 'PUSH', null),
+    catalog.destinationLabel(t, 'PUSH', {kind:'BOUND_IM', channel:'WECOM'})
+  ],
   scheduleStatuses: catalog.SCHEDULE_STATUSES,
   scheduleModes: catalog.SCHEDULE_MODES,
   modeLabels: catalog.SCHEDULE_MODES.map((mode) => catalog.scheduleModeLabel(t, mode)),
@@ -177,6 +182,9 @@ def catalog_facts(tmp_path_factory: pytest.TempPathFactory) -> dict:
 
 def test_catalog_maps_every_v2_schedule_status_and_mode(catalog_facts: dict) -> None:
     """五种状态与三种模式都有词条；不再出现 v1 的 COMPLETED/MISSED 状态。"""
+    assert catalog_facts["destinations"] == [
+        "schedule.detail.center", "schedule.detail.configured", "schedule.detail.bound"
+    ]
     assert catalog_facts["scheduleStatuses"] == [
         "ACTIVE",
         "PAUSED",
@@ -320,6 +328,15 @@ def test_schedule_detail_shows_revision_dependencies_delivery_budget_and_end_rea
         "detail.end_reason",
         "detail.dependencies",
         "detail.delivery_intent",
+        "detail.destination",
+        "payload.prompt",
+        "payload.text",
+        "payload.kind === 'SKILL_PLAN'",
+        "aria-expanded={expanded}",
+        "CopyButton value={text}",
+        "key={props.scheduleId}",
+        "key={detail.revision_no}",
+        "schedule.detail.unavailable",
         "detail.budget",
         "detail.memory_mode",
         "budgetSummary",

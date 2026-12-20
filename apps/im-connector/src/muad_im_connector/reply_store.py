@@ -11,21 +11,171 @@ owner 会把它当成"没有会话上下文"→ 主动发送。那是合法降�
 
 from __future__ import annotations
 
+import json
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
+from muad_contracts import DeliveryPart
 from muad_contracts.im import DeliveryCommand, reply_handoff_index_key
 from redis.asyncio import Redis
 from redis.asyncio.cluster import RedisCluster
+
+
+class RedisScript(Protocol):
+    def __call__(
+        self, *, keys: list[str], args: list[str]
+    ) -> Awaitable[object]: ...
+
+
+def register_redis_script(redis: Redis | RedisCluster, source: str) -> RedisScript:
+    """Register a Lua script once; EVALSHA is used with SCRIPT LOAD fallback."""
+    # redis-py's RedisCluster stub reuses Redis.register_script's self type.
+    return cast(RedisScript, cast(Any, redis).register_script(source))
+
+
+async def run_redis_script(
+    script: RedisScript, *, keys: list[str], args: list[str]
+) -> int:
+    result = await script(keys=keys, args=args)
+    if isinstance(result, bool):
+        return int(result)
+    if isinstance(result, (int, bytes, str)):
+        return int(result)
+    raise TypeError(f"redis script returned unexpected result: {type(result).__name__}")
+
 
 DEFAULT_MESSAGE_TTL_SEC = 3600
 DEFAULT_RUN_TTL_SEC = 3600
 DEFAULT_STREAM_TTL_SEC = 3600
 #: 逻辑投递键（终态）回执的保留期：与 Gateway 的 delivery dedupe 同口径（7 天）。
 DEFAULT_DELIVERY_TTL_SEC = 604800
+#: 意图（派发中）的存活期；失去续租或进程崩溃后由它判定原执行者失效。
+DEFAULT_DELIVERY_INTENT_TTL_SEC = 300
 
+# Claim a fresh delivery intent. Without expected identity only an absent record is claimed;
+# with expected identity a validated retryable FAILED record is CAS-replaced atomically.
+_START_DELIVERY_ATTEMPT = """
+local expected_epoch = ARGV[6]
+local expected_command = ARGV[7]
+local exists = redis.call('EXISTS', KEYS[1])
+if expected_epoch == '' then
+  if exists == 1 then
+    return 0
+  end
+else
+  if exists == 0 then
+    return 0
+  end
+  local phase = redis.call('HGET', KEYS[1], 'phase')
+  local status = redis.call('HGET', KEYS[1], 'status')
+  local blocking = redis.call('HGET', KEYS[1], 'blocking')
+  local dispatched = redis.call('HGET', KEYS[1], 'dispatched')
+  local epoch = redis.call('HGET', KEYS[1], 'delivery_epoch')
+  local command = redis.call('HGET', KEYS[1], 'delivery_command_id')
+  if (phase ~= 'final' and phase ~= 'aborted')
+      or status ~= 'FAILED' or blocking ~= '0' then
+    return 0
+  end
+  if epoch ~= expected_epoch or command ~= expected_command then
+    return 0
+  end
+  local cur_epoch = tonumber(epoch)
+  local new_epoch = tonumber(ARGV[2])
+  if cur_epoch == nil or new_epoch == nil then
+    return 0
+  end
+  if command == ARGV[3] then
+    if phase ~= 'aborted' or dispatched ~= '0' or cur_epoch ~= new_epoch then
+      return 0
+    end
+  elseif not (cur_epoch < new_epoch or (cur_epoch == 0 and new_epoch == 0)) then
+    return 0
+  end
+  redis.call('DEL', KEYS[1])
+end
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call('HSET', KEYS[1],
+  'phase', 'intent',
+  'delivery_epoch', ARGV[2],
+  'delivery_owner', ARGV[1],
+  'delivery_command_id', ARGV[3],
+  'status', 'UNKNOWN',
+  'bot_lease_epoch', ARGV[8],
+  'intent_deadline_ms', tostring(now_ms + tonumber(ARGV[4]) * 1000))
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return 1
+"""
+
+# Extend only a still-live intent owned by this attempt; an expired intent never resurrects.
+_RENEW_DELIVERY_INTENT = """
+if redis.call('HGET', KEYS[1], 'phase') ~= 'intent'
+    or redis.call('HGET', KEYS[1], 'delivery_owner') ~= ARGV[1]
+    or redis.call('HGET', KEYS[1], 'delivery_epoch') ~= ARGV[2] then
+  return 0
+end
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local deadline = tonumber(redis.call('HGET', KEYS[1], 'intent_deadline_ms') or '0')
+if deadline <= now_ms then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'intent_deadline_ms', tostring(now_ms + tonumber(ARGV[3]) * 1000))
+return 1
+"""
+
+# Finish only our own open intent; an identical final replay is a no-op success.
+_FINISH_DELIVERY_ATTEMPT = """
+local phase = redis.call('HGET', KEYS[1], 'phase')
+local status = redis.call('HGET', KEYS[1], 'status')
+local epoch = redis.call('HGET', KEYS[1], 'delivery_epoch') or ''
+local owner = redis.call('HGET', KEYS[1], 'delivery_owner') or ''
+if phase ~= 'intent' then
+  if phase == 'final' and epoch == ARGV[2] and owner == ARGV[1] and status == ARGV[3] then
+    return 1
+  end
+  return 0
+end
+if owner ~= ARGV[1] or epoch ~= ARGV[2] then
+  return 0
+end
+redis.call('HSET', KEYS[1],
+  'phase', 'final',
+  'status', ARGV[3],
+  'code', ARGV[4],
+  'detail', ARGV[5],
+  'fallback_url', ARGV[6],
+  'parts', ARGV[7],
+  'blocking', ARGV[9],
+  'dispatched', ARGV[10])
+redis.call('HDEL', KEYS[1], 'intent_deadline_ms')
+redis.call('EXPIRE', KEYS[1], ARGV[8])
+return 1
+"""
+
+# End our own open intent with proof that nothing user-visible was dispatched. The record is
+# retained so the observed epoch and command identity keep fencing older commands.
+_ABORT_DELIVERY_ATTEMPT = """
+if redis.call('HGET', KEYS[1], 'phase') ~= 'intent'
+    or redis.call('HGET', KEYS[1], 'delivery_owner') ~= ARGV[1]
+    or redis.call('HGET', KEYS[1], 'delivery_epoch') ~= ARGV[2] then
+  return 0
+end
+redis.call('HSET', KEYS[1],
+  'phase', 'aborted',
+  'status', 'FAILED',
+  'code', ARGV[3],
+  'detail', ARGV[4],
+  'fallback_url', '',
+  'parts', '[]',
+  'blocking', '0',
+  'dispatched', '0')
+redis.call('HDEL', KEYS[1], 'intent_deadline_ms')
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return 1
+"""
 
 # Keep the original target after a stream has started, including on redelivery.
 _REMEMBER_MESSAGE = """
@@ -179,6 +329,10 @@ class ReplyStore:
         self._message_ttl = message_ttl_sec
         self._run_ttl = run_ttl_sec
         self._stream_ttl = stream_ttl_sec
+        self._start_delivery_script = register_redis_script(redis, _START_DELIVERY_ATTEMPT)
+        self._renew_delivery_script = register_redis_script(redis, _RENEW_DELIVERY_INTENT)
+        self._finish_delivery_script = register_redis_script(redis, _FINISH_DELIVERY_ATTEMPT)
+        self._abort_delivery_script = register_redis_script(redis, _ABORT_DELIVERY_ATTEMPT)
 
     # ---- keys -----------------------------------------------------------------
     @staticmethod
@@ -331,7 +485,8 @@ class ReplyStore:
             )
 
     async def mark_finished(
-        self, *, tenant_id: str, bot_id: str, message_id: str, ttl_sec: int | None = None,
+        self, *, tenant_id: str, bot_id: str, message_id: str,
+        question: bool = False, ttl_sec: int | None = None,
     ) -> None:
         """终态已收尾该消息的流：迟到的 delta/status 必须被拒绝，不能重新打开气泡。"""
         key = self.message_key(tenant_id, bot_id, message_id)
@@ -341,7 +496,7 @@ class ReplyStore:
             pipe.hset(
                 key,
                 mapping={
-                    "finished": "1",
+                    "finished": "question" if question else "terminal",
                     "expires_at": _now() + effective,
                     "ttl_sec": effective,
                 },
@@ -356,12 +511,12 @@ class ReplyStore:
         )
         return _text(raw) if raw is not None else ""
 
-    async def is_finished(self, *, tenant_id: str, bot_id: str, message_id: str) -> bool:
+    async def finished_kind(self, *, tenant_id: str, bot_id: str, message_id: str) -> str | None:
         value = await cast(
             Awaitable[Any],
             self._redis.hget(self.message_key(tenant_id, bot_id, message_id), "finished"),
         )
-        return value is not None
+        return _text(value) if value is not None else None
 
     @staticmethod
     def delivery_key(
@@ -369,11 +524,12 @@ class ReplyStore:
     ) -> str:
         """投递回执键：同一逻辑投递键对**不同目标**必须各自仲裁。
 
-        `target_key` 是渠道中立的稳定目标身份（Gateway 用 `WECOM:<route-hash>` 区分
-        bot/会话）。缺省时保留旧键形状——单目标旧调用与既有回执的语义不变。
+        单个 key 同时承载占位、续租、释放与确认；Hash tag 让所有操作落在同一 Redis Cluster slot。
         """
-        base = f"muad:im:delivery:{tenant_id}:{delivery_key}"
-        return base if target_key is None else f"{base}:{target_key}"
+        identity = f"{tenant_id}:{delivery_key}"
+        if target_key is not None:
+            identity = f"{identity}:{target_key}"
+        return f"muad:im:delivery:{{{identity}}}"
 
     async def delivery_receipt(
         self, *, tenant_id: str, delivery_key: str, target_key: str | None = None
@@ -386,38 +542,119 @@ class ReplyStore:
         )
         if not raw:
             return None
-        decoded = {
-            (key.decode() if isinstance(key, bytes) else key): (
-                value.decode() if isinstance(value, bytes) else value
-            )
-            for key, value in raw.items()
-        }
-        return decoded
+        return {_text(key): _text(value) for key, value in raw.items()}
 
-    async def remember_delivery(
+    async def start_delivery_attempt(
         self,
         *,
         tenant_id: str,
         delivery_key: str,
         target_key: str | None = None,
+        owner: str,
+        delivery_epoch: int,
+        command_id: str,
+        bot_lease_epoch: int,
+        expected_epoch: str | None = None,
+        expected_command_id: str | None = None,
+        receipt_ttl_sec: int = DEFAULT_DELIVERY_TTL_SEC,
+        intent_ttl_sec: int = DEFAULT_DELIVERY_INTENT_TTL_SEC,
+    ) -> bool:
+        """Claim an absent identity, or CAS-replace a validated retryable record."""
+        key = self.delivery_key(tenant_id, delivery_key, target_key)
+        return await run_redis_script(
+            self._start_delivery_script,
+            keys=[key],
+            args=[
+                owner,
+                str(delivery_epoch),
+                str(command_id),
+                str(intent_ttl_sec),
+                str(receipt_ttl_sec),
+                expected_epoch or "",
+                expected_command_id or "",
+                str(bot_lease_epoch),
+            ],
+        ) == 1
+
+    async def renew_delivery_intent(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        owner: str,
+        delivery_epoch: int,
+        intent_ttl_sec: int = DEFAULT_DELIVERY_INTENT_TTL_SEC,
+    ) -> bool:
+        key = self.delivery_key(tenant_id, delivery_key, target_key)
+        return await run_redis_script(
+            self._renew_delivery_script,
+            keys=[key],
+            args=[owner, str(delivery_epoch), str(intent_ttl_sec)],
+        ) == 1
+
+    async def finish_delivery_attempt(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        owner: str,
         delivery_epoch: int,
         status: str,
         code: str = "",
         detail: str = "",
-    ) -> None:
+        fallback_url: str | None = None,
+        parts: Sequence[DeliveryPart] = (),
+        dispatched: bool,
+        receipt_ttl_sec: int = DEFAULT_DELIVERY_TTL_SEC,
+    ) -> bool:
+        """Finish our own open intent; an identical final replay is a no-op success."""
         key = self.delivery_key(tenant_id, delivery_key, target_key)
-        async with self._redis.pipeline(transaction=False) as pipe:
-            pipe.hset(
-                key,
-                mapping={
-                    "delivery_epoch": delivery_epoch,
-                    "status": status,
-                    "code": code,
-                    "detail": detail,
-                },
-            )
-            pipe.expire(key, DEFAULT_DELIVERY_TTL_SEC)
-            await pipe.execute()
+        parts_json = json.dumps(
+            [part.model_dump(mode="json") for part in parts],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        blocking = status in {"DELIVERED", "DEGRADED", "UNKNOWN"} or any(
+            part.status in {"DELIVERED", "DEGRADED", "UNKNOWN"} for part in parts
+        )
+        return await run_redis_script(
+            self._finish_delivery_script,
+            keys=[key],
+            args=[
+                owner,
+                str(delivery_epoch),
+                status,
+                code,
+                detail,
+                fallback_url or "",
+                parts_json,
+                str(receipt_ttl_sec),
+                "1" if blocking else "0",
+                "1" if dispatched else "0",
+            ],
+        ) == 1
+
+    async def abort_delivery_attempt(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        target_key: str | None = None,
+        owner: str,
+        delivery_epoch: int,
+        code: str = "",
+        detail: str = "",
+        receipt_ttl_sec: int = DEFAULT_DELIVERY_TTL_SEC,
+    ) -> bool:
+        """End our own open intent with proof that nothing user-visible was dispatched."""
+        key = self.delivery_key(tenant_id, delivery_key, target_key)
+        return await run_redis_script(
+            self._abort_delivery_script,
+            keys=[key],
+            args=[owner, str(delivery_epoch), code, detail, str(receipt_ttl_sec)],
+        ) == 1
 
     async def remember_route(
         self,

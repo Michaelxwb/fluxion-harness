@@ -361,9 +361,11 @@ async def test_create_draft_is_pending_with_a_preview_and_no_side_effects(
     assert data["preview"]["budget_source"] == "NONE"
     assert data["preview"]["mode"] == "REMINDER"
     assert data["preview"]["what"] == "开会"
-    assert data["preview"]["when"] == f"CRON 0 8 * * * ({TZ})"
+    assert data["preview"]["recurrence"]["cron"] == "0 8 * * *"
+    assert data["preview"]["destination"]["kind"] == "NONE"
     assert data["preview"]["timezone"] == TZ
     assert data["preview"]["delivery"] == "NONE"
+    assert data["preview"]["dependency_labels"] == []
     assert datetime.fromisoformat(data["preview"]["first_fire_at"]) > datetime.now(UTC)
     assert materials.calls[0][0] == tenant.tenant_id
 
@@ -482,19 +484,36 @@ async def test_missing_timezone_asks_for_one_instead_of_guessing(
     assert await count_rows(tenant, "task_schedule_draft") == 0
 
 
+@pytest.mark.parametrize(
+    "cron",
+    [
+        "not a cron",
+        "0 9 * *",
+        "0 9 * * * 2026",
+        "R * * * *",
+        "@hourly",
+        "0 9 * * MON",
+        "0 9 * * L",
+        "0 9 * * 5#2",
+        "0 9 31 2 *",
+        "60 9 * * *",
+        "0 9 * * ?",
+    ],
+)
 async def test_invalid_cron_is_an_explicit_draft_error(
-    client: AsyncClient, tenant: TenantContext, install: Any
+    client: AsyncClient, tenant: TenantContext, install: Any, cron: str
 ) -> None:
     install(FakeMaterials(reminder_materials()))
     response = await client.post(
         "/internal/schedule-drafts",
-        json=draft_body(recurrence={"kind": "CRON", "cron": "not a cron", "timezone": TZ}),
+        json=draft_body(recurrence={"kind": "CRON", "cron": cron, "timezone": TZ}),
         headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
     )
 
     assert response.status_code == 400
     assert response.json()["code"] == "SCHEDULE_DRAFT_INVALID"
     assert response.json()["data"]["reason"] == "RECURRENCE_INVALID"
+    assert response.json()["data"]["fields"] == ["recurrence"]
     assert await count_rows(tenant, "task_schedule_draft") == 0
 
 
@@ -586,9 +605,30 @@ async def test_skill_draft_previews_the_resolved_skill_dependency(
     assert response.status_code == 200, response.text
     preview = response.json()["data"]["preview"]
     assert preview["dependencies"] == [f"SKILL:{SKILL_ID}:weekly-report"]
+    assert preview["dependency_labels"] == ["周报"]
     assert preview["what"] == "每天 9 点用周报 Skill 生成简报"
+    assert str(SKILL_ID) not in "、".join(preview["dependency_labels"])
     assert materials.calls[0][1].skill_id == SKILL_ID
     await assert_no_schedule_side_effects(tenant)
+
+
+async def test_missing_business_name_leaves_dependency_labels_empty(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    """材料无法提供业务名称时只保留依赖数量依据，不把内部 key/UUID 塞进标签。"""
+    materials = skill_materials()
+    materials.skills[0] = materials.skills[0].model_copy(update={"name": "  "})
+    install(FakeMaterials(materials))
+    response = await client.post(
+        "/internal/schedule-drafts",
+        json=skill_body(),
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+
+    assert response.status_code == 200, response.text
+    preview = response.json()["data"]["preview"]
+    assert preview["dependencies"] == [f"SKILL:{SKILL_ID}:weekly-report"]
+    assert preview["dependency_labels"] == []
 
 
 def _contract_materials(contract: dict[str, Any]) -> ScheduleAdmissionMaterials:
@@ -872,6 +912,7 @@ async def test_agent_turn_follow_owner_freezes_all_material_tools(
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["preview"]["dependencies"] == ["MCP:crm:customer.report"]
+    assert response.json()["data"]["preview"]["dependency_labels"] == ["customer.report"]
     assert await count_rows(tenant, "task_schedule_draft") == 1
 
 
@@ -1240,3 +1281,51 @@ async def test_update_diff_shows_policy_workday_only_as_atomic_field(
     assert diff == [
         {"field": "policy.workday_only", "before": False, "after": True}
     ]
+
+
+async def test_pending_preview_migration_preserves_hash_and_replay(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from muad_agent_worker.infrastructure.models.task_submission import TaskSubmission
+    from muad_contracts import SchedulePreview
+
+    install(FakeMaterials(reminder_materials()))
+    response = await client.post(
+        "/internal/schedule-drafts", json=draft_body(),
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+    data = response.json()["data"]
+    draft_id = uuid.UUID(data["draft_id"])
+    migration = import_module("migrations.versions.0068_schedule_preview")
+
+    def upgrade(connection: sa.Connection) -> None:
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+
+    async with tenant.session_factory() as session:
+        draft = await session.get(TaskScheduleDraft, draft_id)
+        receipt = await session.scalar(sa.select(TaskSubmission).where(
+            TaskSubmission.tenant_id == tenant.tenant_id, TaskSubmission.schedule_draft_id == draft_id
+        ))
+        assert draft and receipt
+        legacy = dict(draft.preview_json)
+        for key in ("effective_name", "destination", "recurrence"):
+            legacy.pop(key)
+        legacy.update(when="legacy", push_target_label="internal-id")
+        draft.preview_json = legacy
+        receipt.response_json = {**data, "preview": legacy}
+        await session.flush()
+        connection = await session.connection()
+        await connection.run_sync(upgrade)
+        await session.refresh(draft)
+        await session.refresh(receipt)
+        assert receipt.response_json["preview"] == draft.preview_json
+        preview = SchedulePreview.model_validate(draft.preview_json)
+        assert preview.destination.kind == "NONE"
+        assert "internal-id" not in str(draft.preview_json)
+        assert schedule_draft_hash(draft.payload_json) == draft.draft_hash == data["draft_hash"]
+        await session.rollback()

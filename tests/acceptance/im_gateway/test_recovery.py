@@ -177,31 +177,25 @@ async def test_e03_terminal_run_and_snapshot_are_not_overwritten(
     run_id = await _seed_run(gateway_stack, status="COMPLETED", lease_expired=True)
     # 终态 Run + 其 Snapshot（拷贝真实快照内容）
     await _execute(
-        "INSERT INTO runtime.runtime_snapshot "
-        "(id, tenant_id, run_id, schema_version, agent_revision, model_revision, agent_json, "
-        "model_json, skill_catalog_json, mcp_catalog_json, policy_json, prompt_template_version, "
-        "content_hash) "
-        "SELECT gen_random_uuid(), tenant_id, :r, schema_version, agent_revision, model_revision, "
-        "agent_json, model_json, skill_catalog_json, mcp_catalog_json, policy_json, "
-        "prompt_template_version, content_hash FROM runtime.runtime_snapshot WHERE tenant_id = :t "
-        "ORDER BY create_time DESC LIMIT 1",
-        {"r": uuid.UUID(run_id), "t": gateway_stack.tenant_id},
-    )
-    await _execute(
         "UPDATE runtime.run_record SET snapshot_id = (SELECT id FROM runtime.runtime_snapshot "
-        "WHERE run_id = :r) WHERE id = :r",
-        {"r": uuid.UUID(run_id)},
+        "WHERE tenant_id = :t AND is_deleted = false ORDER BY create_time DESC LIMIT 1) "
+        "WHERE id = :r",
+        {"r": uuid.UUID(run_id), "t": gateway_stack.tenant_id},
     )
     before = await _run_row(run_id, "status", "error_code", "snapshot_id")
     hash_before = await _scalar(
-        "SELECT content_hash FROM runtime.runtime_snapshot WHERE run_id = :r", {"r": uuid.UUID(run_id)}
+        "SELECT s.content_hash FROM runtime.runtime_snapshot s "
+        "JOIN runtime.run_record r ON r.snapshot_id = s.id WHERE r.id = :r",
+        {"r": uuid.UUID(run_id)},
     )
 
     # 等至少一个 Reaper 周期：终态 Run 即使租约过期也不得被覆盖（终态 CAS 的守卫）
     await asyncio.sleep(35.0)
     after = await _run_row(run_id, "status", "error_code", "snapshot_id")
     hash_after = await _scalar(
-        "SELECT content_hash FROM runtime.runtime_snapshot WHERE run_id = :r", {"r": uuid.UUID(run_id)}
+        "SELECT s.content_hash FROM runtime.runtime_snapshot s "
+        "JOIN runtime.run_record r ON r.snapshot_id = s.id WHERE r.id = :r",
+        {"r": uuid.UUID(run_id)},
     )
     assert after == before, f"终态 Run 被覆盖：{before} -> {after}"
     assert str(hash_after or "") == str(hash_before or "") and hash_before, "Snapshot 必须冻结"

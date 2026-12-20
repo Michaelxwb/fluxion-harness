@@ -292,3 +292,17 @@ def test_offline_parent_and_child_failure_are_explicit(tmp_path: Path) -> None:
     assert broken.returncode != 0
     assert "simulated failure" in broken.stderr
     assert not (tmp_path / "broken" / "report-broken.json").exists()
+
+
+def test_chinese_target_keeps_its_region_in_file_names(tmp_path: Path) -> None:
+    parent = _run_skill(
+        {"targets": ["华东"], "offline": True},
+        output_dir=tmp_path / "parent",
+        tmp_dir=tmp_path,
+    )
+    assert parent.returncode == 0, parent.stderr
+    item = json.loads(parent.stdout)["batch"]["items"][0]
+    child = _run_skill(item, output_dir=tmp_path / "child", tmp_dir=tmp_path)
+    assert child.returncode == 0, child.stderr
+    names = {entry["relative_path"] for entry in json.loads(child.stdout)["files"]}
+    assert names == {"report-华东.json", "report-华东.csv"}

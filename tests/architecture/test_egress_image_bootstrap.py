@@ -1,4 +1,4 @@
-"""Every Runtime/Worker image must install the trusted Skill startup hook."""
+"""Runtime/Worker images must install the Skill hook and reap orphaned children."""
 
 from __future__ import annotations
 
@@ -41,3 +41,6 @@ def test_service_image_installs_egress_hook_after_packages_as_root(
     assert not users_before or users_before[-1] == "USER root", f"{path}: install as root"
     runtime_user = "USER 10001:10001" if intranet else "USER muad"
     assert runtime_user in steps[hook_index + 1:], f"{path}: retain non-root execution"
+
+    assert 'ENTRYPOINT ["dumb-init", "--single-child", "--"]' in steps, path
+    assert any(step.startswith("RUN ") and "dumb-init" in step for step in steps[:hook_index]), path

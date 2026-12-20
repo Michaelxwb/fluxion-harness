@@ -81,6 +81,22 @@ class ModelDeploymentRepository:
         )
         return list(rows.all())
 
+    async def list_members_with_credential_revision(
+        self, tenant_id: str, model_id: uuid.UUID
+    ) -> list[tuple[ModelDeployment, int]]:
+        """成员池及其真实凭据版本：一次 JOIN 取齐，版本以 `model_credential.revision` 为准。"""
+        rows = await self._session.execute(
+            select(ModelDeployment, ModelCredential.revision)
+            .select_from(_member_join())
+            .where(
+                ModelDeployment.tenant_id == tenant_id,
+                ModelDeployment.model_id == model_id,
+                ModelDeployment.is_deleted.is_(False),
+            )
+            .order_by(ModelDeployment.create_time, ModelDeployment.id)
+        )
+        return [(deployment, int(revision)) for deployment, revision in rows.all()]
+
     async def get(
         self, tenant_id: str, model_id: uuid.UUID, deployment_id: uuid.UUID
     ) -> ModelDeployment | None:

@@ -11,6 +11,7 @@ from .deps import get_current_account, require_admin
 from .external_platforms import router as external_platforms_router
 from .internal_artifacts import router as internal_artifacts_router
 from .internal_channel import router as internal_channel_router
+from .internal_model_control import router as internal_model_control_router
 from .internal_platform_settings import router as internal_platform_settings_router
 from .internal_runtime import router as internal_runtime_router
 from .internal_skill_drafts import router as internal_skill_drafts_router
@@ -70,6 +71,8 @@ admin.include_router(platform_settings_admin_router)
 admin.include_router(model_resources_router)
 # 共享账号额度组管理仅 ADMIN（API-02「ADMIN 维护」；删除被引用项明确冲突）。
 admin.include_router(model_quota_groups_router)
+# UNKNOWN 管理结算（API-30）仅 ADMIN（写请求带 CSRF）。
+admin.include_router(internal_model_control_router)
 router.include_router(admin)
 
 router.include_router(internal_runtime_router)

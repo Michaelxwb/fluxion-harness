@@ -52,6 +52,8 @@ async def flag_schedule_attention(
     schedule.attention_reason = code[:64]
     schedule.attention_since = now
     schedule.next_fire_at = None
+    schedule.fire_lease_owner = None
+    schedule.fire_lease_until = None
     schedule.update_time = now
     await append_event(
         session,

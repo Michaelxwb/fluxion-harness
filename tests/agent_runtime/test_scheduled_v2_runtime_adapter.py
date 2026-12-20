@@ -339,7 +339,9 @@ async def test_production_factory_assembles_the_neutral_runtime_adapter(
     executor = await executor_module.default_executor_factory(request)
     try:
         runner = executor._runner  # noqa: SLF001 —— 装配断言：执行器内部就是这一份 Kernel
-        assert isinstance(runner._runtime_events, DurableRuntimeEventPort)  # noqa: SLF001
+        assert isinstance(  # noqa: SLF001
+            getattr(runner._runtime_events, "_inner", None), DurableRuntimeEventPort
+        )
         assert isinstance(runner._tool_suspension, HumanQuestion)  # noqa: SLF001
         assert runner._tool_suspension.suspend_request is None  # noqa: SLF001
         # 清单第 2 条：模型池/压缩/结果外置/工具策略仍是这条生产路径的组成部分。

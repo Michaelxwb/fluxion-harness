@@ -20,6 +20,7 @@ from muad_common import SharedSettings
 from muad_contracts.platform_settings import PlatformSettings, parse_platform_settings
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from tests.acceptance.capacity.execution_support import prepare_model_control
 from tests.acceptance.datastores import seed_platform_settings
 from tests.acceptance.task_schedule.environment import (  # 复用 09 真实验收栈原语
     CONTROL_CLEANUP,
@@ -289,6 +290,9 @@ def start_gateway_stack(
     # 入站交接经 Stream：先清掉上一栈留下的事件/消费组，否则会被本栈当成新消息消费。
     reset_redis_state(redis_url)
     seeded = seed_control(llm_url)
+    # 新建隔离栈没有在途模型调用，显式完成初始化，避免首个请求等待维护节拍。
+    if os.environ.get("MUAD_ACCEPTANCE_SHARED_DB") != "1":
+        prepare_model_control(TENANT, redis_url=redis_url)
     # 与生产同构：把原先 env 注入的业务默认按本栈租户种一行平台设置（服务在此之后才起）。
     seed_platform_settings(database_url, TENANT, PLATFORM_SETTINGS_OVERRIDES)
     console.start()

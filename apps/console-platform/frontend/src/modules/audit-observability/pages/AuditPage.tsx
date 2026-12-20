@@ -100,6 +100,8 @@ function useAuditQueryState() {
   const [searchParams] = useSearchParams();
   const linkQuery = searchParams.toString();
   const lastLink = useRef(linkQuery);
+  // 已提交的关键字可能本来就为空，重置时仍需丢弃筛选栏的输入草稿。
+  const [resetVersion, setResetVersion] = useState(0);
   const [query, setQuery] = useState<AuditListQuery>(() => auditQueryFromLink(searchParams));
 
   useEffect(() => {
@@ -123,13 +125,14 @@ function useAuditQueryState() {
   /** 重置：清空全部筛选并回到第 1 页（设计 §3.3.1「重置」）。 */
   const handleReset = useCallback(() => {
     setQuery(DEFAULT_QUERY);
+    setResetVersion((version) => version + 1);
   }, []);
 
   const handlePageChange = useCallback((page: number, pageSize: number) => {
     setQuery((prev) => ({ ...prev, page, pageSize }));
   }, []);
 
-  return { query, handleFilterChange, handleReset, handlePageChange };
+  return { query, resetVersion, handleFilterChange, handleReset, handlePageChange };
 }
 
 /** 详情选择态（设计 §3.5）：打开落选择态、关闭清空（SideSheet 随之卸载）。 */
@@ -153,6 +156,7 @@ function useAuditDetailSelection() {
 
 /** 工具栏入参（设计 §3.3.1）：筛选/分页状态 + 三个出口；导出筛选与列表筛选同源、不含分页。 */
 interface AuditPageToolbarProps {
+  resetVersion: number;
   query: AuditListQuery;
   filterOptions?: AuditFilterOptions;
   exportFilters: AuditExportCreateRequest['filters'];
@@ -168,6 +172,7 @@ function AuditPageToolbar(props: AuditPageToolbarProps) {
       actions={<AuditExportButton filters={props.exportFilters} />}
       search={
         <AuditFilterBar
+          key={props.resetVersion}
           value={props.query}
           options={props.filterOptions}
           onChange={props.onChange}
@@ -232,7 +237,7 @@ function AuditRefreshNotice(props: AuditRefreshNoticeProps) {
 export function AuditPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { query, handleFilterChange, handleReset, handlePageChange } = useAuditQueryState();
+  const { query, resetVersion, handleFilterChange, handleReset, handlePageChange } = useAuditQueryState();
   /** Trace 详情选择态：与筛选无关，列表保持原样。 */
   const [traceId, setTraceId] = useState<string | null>(null);
   const [egressQuery, setEgressQuery] = useState<AuditListQuery | null>(null);
@@ -306,6 +311,7 @@ export function AuditPage() {
       <PageHeader title={t('audit.title')} description={t('audit.subtitle')} />
       <PageSection>
         <AuditPageToolbar
+          resetVersion={resetVersion}
           query={query}
           filterOptions={filterOptions}
           exportFilters={exportFilters}

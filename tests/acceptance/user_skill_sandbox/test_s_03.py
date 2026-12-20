@@ -139,7 +139,9 @@ async def _call_draft_shell(toolset: SkillToolSet, *, command: str) -> dict[str,
     }
     call = ToolCall(call_id="call-s03", name="execute", arguments=arguments)
     try:
-        result = await toolset.execute(arguments, call=call)
+        handler = toolset.registry().get("execute").handler
+        assert handler is not None
+        result = await handler(arguments, call=call)
     except ToolError as exc:
         return json.loads(exc.content())
     return json.loads(result.content)

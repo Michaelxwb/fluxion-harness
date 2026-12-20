@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
-from typing import cast
+from typing import Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from muad_api import AppError
@@ -28,6 +28,7 @@ from .async_tools.task_facts import (
     read_task_execution_snapshot,
 )
 from .run_events import EventWriter
+from .runtime_wakeup import arm_runtime_wakeup_on_commit
 
 INBOX_TASK_EVENT = "TASK_EVENT"
 INBOX_RUN_EVENT = "RUN_EVENT"
@@ -41,18 +42,33 @@ OP_TERMINAL = (
 JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 
+class RunSourceRef(Protocol):
+    @property
+    def id(self) -> UUID: ...
+    @property
+    def tenant_id(self) -> str: ...
+    @property
+    def conversation_id(self) -> UUID: ...
+
+
 async def lock_run_source(
-    session: AsyncSession, tenant: str, run: RunRecord
+    session: AsyncSession,
+    tenant: str,
+    run: RunSourceRef,
+    *,
+    conversation_locked: bool = False,
+    with_continuation: bool = True,
 ) -> tuple[RunRecord, RunContinuation | None]:
-    await session.execute(
-        select(Conversation.id)
-        .where(
-            Conversation.id == run.conversation_id,
-            Conversation.tenant_id == tenant,
-            Conversation.is_deleted.is_(False),
+    if not conversation_locked:
+        await session.execute(
+            select(Conversation.id)
+            .where(
+                Conversation.id == run.conversation_id,
+                Conversation.tenant_id == tenant,
+                Conversation.is_deleted.is_(False),
+            )
+            .with_for_update()
         )
-        .with_for_update()
-    )
     locked = await session.scalar(
         select(RunRecord)
         .where(RunRecord.id == run.id, RunRecord.tenant_id == tenant, RunRecord.is_deleted.is_(False))
@@ -61,6 +77,8 @@ async def lock_run_source(
     )
     if locked is None:
         raise AppError(ErrorCode.TOOL_RESULT_BINDING_MISMATCH)
+    if not with_continuation:
+        return locked, None
     continuation = await session.scalar(
         select(RunContinuation)
         .where(
@@ -218,6 +236,10 @@ async def receive_result(session: AsyncSession, tenant: str, request: ToolResult
     if continuation is not None and not late:
         continuation.ready, continuation.update_time = True, now
     await session.flush()
+    if late:
+        arm_runtime_wakeup_on_commit(session, "late_results")
+    elif continuation is not None:
+        arm_runtime_wakeup_on_commit(session, "continuation")
     return ToolResultReceipt(event_id=request.event_id, persisted=True, duplicate=False)
 
 

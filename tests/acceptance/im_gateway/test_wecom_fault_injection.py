@@ -81,6 +81,8 @@ async def test_b131_handshake_rejection_is_isolated_and_recovers(probe: WeComPro
         assert adapter.connection_states[BAD_BOT] is not ConnectionState.CONNECTED
         assert adapter.connection_states[GOOD_BOT] is ConnectionState.CONNECTED
         assert adapter.last_error is not None
+        assert adapter.has_bot(GOOD_BOT) is True
+        assert adapter.has_bot(BAD_BOT) is False
 
         # 清除注入后可恢复
         probe.clear_injections()

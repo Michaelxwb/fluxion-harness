@@ -84,37 +84,58 @@ async def record_compaction(
     )
 
 
+def _summary_event(row: Any) -> CanonicalEvent:
+    return CanonicalEvent(
+        id=row[0],
+        tenant_id=row[1],
+        conversation_id=row[2],
+        seq=row[3],
+        event_type=CONTEXT_SUMMARY_EVENT,
+        payload_json=row[4],
+    )
+
+
 async def latest_summary(
     session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID
 ) -> CanonicalEvent | None:
     """最新一份摘要事件——重建时的前缀来源（按 `seq` 取最大，不是按时间戳）。"""
-    row = await session.scalar(
-        sa.select(CanonicalEvent)
-        .where(
-            CanonicalEvent.tenant_id == tenant_id,
-            CanonicalEvent.conversation_id == conversation_id,
-            CanonicalEvent.event_type == CONTEXT_SUMMARY_EVENT,
-            CanonicalEvent.is_deleted.is_(False),
+    row = (
+        await session.execute(
+            sa.select(
+                CanonicalEvent.id,
+                CanonicalEvent.tenant_id,
+                CanonicalEvent.conversation_id,
+                CanonicalEvent.seq,
+                CanonicalEvent.payload_json,
+            )
+            .where(
+                CanonicalEvent.tenant_id == tenant_id,
+                CanonicalEvent.conversation_id == conversation_id,
+                CanonicalEvent.event_type == CONTEXT_SUMMARY_EVENT,
+                ((CanonicalEvent.is_deleted) == sa.false()),
+            )
+            .order_by(CanonicalEvent.seq.desc())
+            .limit(1)
         )
-        .order_by(CanonicalEvent.seq.desc())
-        .limit(1)
-    )
-    return row
+    ).first()
+    return None if row is None else _summary_event(row)
 
 
 async def summary_through(
     session: AsyncSession, tenant_id: str, conversation_id: uuid.UUID, through_seq: int,
 ) -> CanonicalEvent | None:
     """Select only a summary created within the immutable job input boundary."""
-    rows = await session.stream_scalars(sa.select(CanonicalEvent).where(
+    rows = await session.stream(sa.select(
+        CanonicalEvent.id, CanonicalEvent.tenant_id, CanonicalEvent.conversation_id,
+        CanonicalEvent.seq, CanonicalEvent.payload_json).where(
         CanonicalEvent.tenant_id == tenant_id, CanonicalEvent.conversation_id == conversation_id,
         CanonicalEvent.event_type == CONTEXT_SUMMARY_EVENT, CanonicalEvent.seq <= through_seq,
-        CanonicalEvent.is_deleted.is_(False)).order_by(CanonicalEvent.seq.desc()))
+        ((CanonicalEvent.is_deleted) == sa.false())).order_by(CanonicalEvent.seq.desc()))
     try:
         async for row in rows:
             covered = row.payload_json.get("covers_up_to_seq")
             if isinstance(covered, int) and not isinstance(covered, bool) and 0 <= covered <= through_seq:
-                return row
+                return _summary_event(row)
         return None
     finally:
         await rows.close()

@@ -13,7 +13,7 @@ from muad_agent_worker.infrastructure.models.task import (
 )
 from muad_agent_worker.main import app
 from muad_api import AppError
-from muad_contracts import CompletionMode, RuntimeOperationInput
+from muad_contracts import CompletionMode, DeliveryRouteInput, RuntimeOperationInput
 from muad_contracts.platform_settings import (
     TASK_EXECUTION_TIMEOUT_MAX_SEC,
     default_platform_settings,
@@ -77,7 +77,9 @@ async def test_create_reuses_delivery_route(tenant: TenantContext) -> None:
             )
         )
         await session.commit()
-    assert (await _delivery_route_id(tenant, first.id)) == (await _delivery_route_id(tenant, second.id))
+    assert first.immediate_route_id == second.immediate_route_id
+    assert first.immediate_route_id is not None
+    assert await _delivery_row(tenant, first.id) is None
     async with tenant.session_factory() as session, session.begin():
         routes = (
             (await session.execute(select(DeliveryRoute).where(DeliveryRoute.tenant_id == tenant.tenant_id)))
@@ -101,7 +103,8 @@ async def test_create_initial_fields(tenant: TenantContext) -> None:
     assert task.task_type == "SKILL"
     assert task.attempt == 0
     assert task.max_attempts == default_platform_settings().task.max_attempts
-    assert await _delivery_status(tenant, task.id) == "PENDING"
+    assert task.immediate_route_id is not None
+    assert await _delivery_row(tenant, task.id) is None
     assert task.cancel_requested is False
     assert task.not_before >= before - timedelta(seconds=5)
     deadline = task.deadline_at
@@ -405,3 +408,22 @@ async def test_task_creation_freezes_egress_activation_from_trusted_settings(ten
     assert task.execution_snapshot_json['egress_enabled'] is True
     from muad_contracts.snapshot import snapshot_hash
     assert task.snapshot_hash == snapshot_hash(task.execution_snapshot_json)
+
+
+async def test_webchat_route_keeps_one_local_inbox_row(
+    tenant: TenantContext,
+) -> None:
+    route = DeliveryRouteInput(
+        channel="WEBCHAT", bot_id="web-bot", external_user_id="web-user"
+    )
+    async with tenant.session_factory() as session:
+        task = await TaskService(session, tenant.settings).create(
+            create_task_payload(
+                tenant, idempotency_key="web-inbox", delivery_route=route
+            )
+        )
+        await session.commit()
+    row = await _delivery_row(tenant, task.id)
+    assert row is not None and row.status == "PENDING"
+    assert row.delivery_route_id == task.immediate_route_id
+    assert [event.event_type for event in await fetch_events(tenant, task.id)] == ["QUEUED"]

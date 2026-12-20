@@ -6,7 +6,7 @@
 按 `tasks/{tenant}/{execution_id}/{artifact_id}/v{n}` 生成，也不要求 Conversation。
 
 **归属只在 Owner 复核**：写入请求只携带 `task_execution_id`，不携带 actor/agent。Runtime 只读
-同一 PG 里 Worker 拥有的 `task.task_execution` 当前事实（先例：`model_dispatch_store` 只读
+同一 PG 里 Worker 拥有的 `task.task_execution` 当前事实（先例：`model_config_reader` 只读
 `control.model_credential`、`channel_uploads` 只读 `control.bot_account`），拿
 `tenant_id/actor_user_id/agent_id` 复核后写进产物行——调用方无法自报归属，跨租户一律 404。
 
@@ -48,9 +48,11 @@ from muad_logging import get_logger
 from muad_skill_sdk.path_safety import UnsafePathError, open_file_no_follow
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ...infrastructure.db import SessionFactoryProvider, get_session_factory
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.runtime import Artifact
 from ...metrics import TASK_ARTIFACT_DOWNLOAD_METRIC, record_outcome
+from .commit_verification import verify_artifacts_committed
 from .output_service import MAX_OUTPUT_BYTES
 from .reference import attachment_ref
 
@@ -77,12 +79,25 @@ _TASK_OWNER_FOR_UPDATE_SQL = sa.text(_TASK_OWNER_COLUMNS + " FOR UPDATE")
 _TASK_EXECUTION_TABLE = sa.table(
     "task_execution",
     sa.column("id", sa.Uuid()),
+    sa.column("parent_id", sa.Uuid()),
     sa.column("tenant_id", sa.String()),
     sa.column("actor_user_id", sa.Uuid()),
     sa.column("agent_id", sa.Uuid()),
     sa.column("is_deleted", sa.Boolean()),
     schema="task",
 )
+
+
+def task_scope_predicate(
+    *, tenant_id: str, task_id: uuid.UUID, artifact: type[Artifact] = Artifact
+) -> sa.ColumnElement[bool]:
+    """任务范围的产物：该执行自身 + 直接子任务（BATCH 父任务聚合子产物）。"""
+    children = sa.select(_TASK_EXECUTION_TABLE.c.id).where(
+        _TASK_EXECUTION_TABLE.c.parent_id == task_id,
+        _TASK_EXECUTION_TABLE.c.tenant_id == tenant_id,
+        _TASK_EXECUTION_TABLE.c.is_deleted.is_(False),
+    )
+    return sa.or_(artifact.task_id == task_id, artifact.task_id.in_(children))
 
 
 def task_owner_predicate(
@@ -211,8 +226,72 @@ async def _commit_task_artifact(
     publish: Callable[[str], None] | None = None,
     staged: Path | None = None,
     guard: TaskArtifactOwner | None = None,
+    session_factory: SessionFactoryProvider | None = None,
 ) -> TaskArtifactWriteResponse:
     """完成版本规划、发布与落库；`guard` 存在时在短事务内先锁 Task 行并复核租约。"""
+    artifact_type, owner, row, current, target = await _plan_task_artifact(
+        session, tenant_id=tenant_id, request=request, guard=guard
+    )
+    if target is None:
+        if row is None or current is None:  # plan 已保证两者同时存在；显式失败而不是 `assert`
+            raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
+        return TaskArtifactWriteResponse(
+            artifact_id=current.artifact_id,
+            version=str(current.version),
+            checksum=current.checksum,
+        )
+    artifact_id, logical_file_id, storage_key = _task_artifact_identity(
+        tenant_id=tenant_id, execution_id=owner.execution_id, row=row, version=target
+    )
+    await _publish_task_artifact(store, storage_key, request, staged, publish)
+    artifact_row = _new_row(
+        owner,
+        request,
+        artifact_id=artifact_id,
+        logical_file_id=logical_file_id,
+        version=target,
+        storage_key=storage_key,
+        artifact_type=artifact_type,
+        metadata=dict(row.metadata_json or {}) if row is not None else None,
+    )
+    response = TaskArtifactWriteResponse(
+        artifact_id=artifact_id, version=str(target), checksum=request.checksum
+    )
+    return await _persist_task_artifact_row(
+        session,
+        store=store,
+        artifact_row=artifact_row,
+        response=response,
+        storage_key=storage_key,
+        session_factory=session_factory,
+    )
+
+
+def _task_artifact_identity(
+    *,
+    tenant_id: str,
+    execution_id: uuid.UUID,
+    row: Artifact | None,
+    version: int,
+) -> tuple[uuid.UUID, uuid.UUID, str]:
+    artifact_id = uuid.uuid4()
+    logical_file_id = row.logical_file_id if row is not None else uuid.uuid4()
+    storage_key = task_artifact_storage_key(
+        tenant_id=tenant_id,
+        execution_id=execution_id,
+        artifact_id=artifact_id,
+        version=version,
+    )
+    return artifact_id, logical_file_id, storage_key
+
+
+async def _plan_task_artifact(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    request: TaskArtifactWriteRequest,
+    guard: TaskArtifactOwner | None,
+) -> tuple[str, TaskArtifactOwner, Artifact | None, CurrentVersion | None, int | None]:
     artifact_type = _artifact_type_for_purpose(request.purpose)
     owner = await _load_owner(
         session,
@@ -220,13 +299,7 @@ async def _commit_task_artifact(
         execution_id=request.task_execution_id,
         for_update=guard is not None,
     )
-    if guard is not None and (
-        owner.attempt != guard.attempt
-        or owner.lease_epoch != guard.lease_epoch
-        or owner.cancel_requested
-        or owner.status != "RUNNING"
-        or (owner.deadline_at is not None and owner.deadline_at <= await database_now(session))
-    ):
+    if guard is not None and not await _task_guard_current(session, owner, guard):
         raise AppError(ErrorCode.TASK_ARTIFACT_NOT_FOUND)
     # 锁序 Task → 产物：先持 Task 行锁，再取产物逻辑键锁（design §16.6 item 3）。
     await _lock_artifact_identity(
@@ -245,26 +318,32 @@ async def _commit_task_artifact(
         attempt=owner.attempt,
     )
     current = _current_version(row) if row is not None else None
-    target = plan_task_artifact_version(request, current)
-    if target is None:
-        if row is None or current is None:  # plan 已保证两者同时存在；显式失败而不是 `assert`
-            raise AppError(ErrorCode.ARTIFACT_VERSION_CONFLICT)
-        return TaskArtifactWriteResponse(
-            artifact_id=current.artifact_id,
-            version=str(current.version),
-            checksum=current.checksum,
-        )
+    return artifact_type, owner, row, current, plan_task_artifact_version(request, current)
 
-    # 版本即行：每个版本一个 artifact_id；追加不修改旧行。
-    artifact_id = uuid.uuid4()
-    logical_file_id = row.logical_file_id if row is not None else uuid.uuid4()
-    storage_key = task_artifact_storage_key(
-        tenant_id=tenant_id,
-        execution_id=owner.execution_id,
-        artifact_id=artifact_id,
-        version=target,
-    )
-    # 先落字节再落行：键是「产物+版本」的确定身份，崩溃后重试复用同一份字节（见 _publish）。
+
+async def _task_guard_current(
+    session: AsyncSession, owner: TaskArtifactOwner, guard: TaskArtifactOwner
+) -> bool:
+    if (
+        owner.attempt != guard.attempt
+        or owner.lease_epoch != guard.lease_epoch
+        or owner.cancel_requested
+        or owner.status != "RUNNING"
+    ):
+        return False
+    if owner.deadline_at is None:
+        return True
+    return owner.deadline_at > await database_now(session)
+
+
+async def _publish_task_artifact(
+    store: NfsArtifactStore,
+    storage_key: str,
+    request: TaskArtifactWriteRequest,
+    staged: Path | None,
+    publish: Callable[[str], None] | None,
+) -> None:
+    """先落字节再落行：键是「产物+版本」的确定身份，崩溃后重试复用同一份字节。"""
     if staged is not None:
         try:
             await asyncio.to_thread(store.publish_staged, staged, storage_key)
@@ -282,27 +361,44 @@ async def _commit_task_artifact(
         await asyncio.to_thread(publish, storage_key)
     else:
         raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+
+
+async def _persist_task_artifact_row(
+    session: AsyncSession,
+    *,
+    store: NfsArtifactStore,
+    artifact_row: Artifact,
+    response: TaskArtifactWriteResponse,
+    storage_key: str,
+    session_factory: SessionFactoryProvider | None,
+) -> TaskArtifactWriteResponse:
+    commit_attempted = False
     try:
-        session.add(
-            _new_row(
-                owner,
-                request,
-                artifact_id=artifact_id,
-                logical_file_id=logical_file_id,
-                version=target,
-                storage_key=storage_key,
-                artifact_type=artifact_type,
-                metadata=dict(row.metadata_json or {}) if row is not None else None,
-            )
-        )
+        session.add(artifact_row)
+        commit_attempted = True
         await session.commit()
-    except BaseException:
-        # 行没落成，本次写的文件也不留（历史版本字节不受影响）
+    except BaseException as exc:
+        if commit_attempted:
+            verified = await verify_artifacts_committed(
+                session_factory or get_session_factory, [response.artifact_id]
+            )
+            if verified == "committed":
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return response
+            logger.warning(
+                "task_artifact_commit_unverified",
+                extra={
+                    "artifact_id": str(response.artifact_id),
+                    "storage_key": storage_key,
+                    "verification": verified,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise
         await asyncio.to_thread(_discard, store, storage_key)
         raise
-    return TaskArtifactWriteResponse(
-        artifact_id=artifact_id, version=str(target), checksum=request.checksum
-    )
+    return response
 
 
 async def write_task_artifact_from_workspace(
@@ -664,5 +760,6 @@ __all__ = [
     "resolve_task_artifact_version",
     "task_artifact_storage_key",
     "task_owner_predicate",
+    "task_scope_predicate",
     "write_task_artifact",
 ]

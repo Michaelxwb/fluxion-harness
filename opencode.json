@@ -5,7 +5,7 @@
     "servers": {
       "semi-mcp": {
         "type": "local",
-        "command": ["npx", "-y", "@douyinfe/semi-mcp"],
+        "command": ["npx", "--no-install", "semi-mcp"],
         "timeout": {
           "startup": 60000,
           "catalog": 30000

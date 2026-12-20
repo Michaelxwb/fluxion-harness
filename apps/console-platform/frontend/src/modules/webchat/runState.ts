@@ -247,7 +247,7 @@ export function streamingReply(
   run: ActiveRunState | null,
   connection: RunConnectionSnapshot
 ): StreamingReplyProps | null {
-  if (run === null) return null;
+  if (run === null || run.status === 'CANCELLED') return null;
   const status = run.executionStatus;
   return {
     runId: run.runId,
@@ -278,10 +278,20 @@ export function withoutPersistedReply(
 ): StreamingReplyProps | null {
   if (reply === null || reply.text === '' || reply.replySeq === null) return reply;
   const { replySeq, runId, text } = reply;
-  return history.some(
+  const stored = history.find(
     (message) => message.run_id === runId && message.role === 'ASSISTANT' &&
       message.seq >= replySeq && message.text === text
-  ) ? { ...reply, text: '' } : reply;
+  );
+  if (stored === undefined) return reply;
+  const persisted = new Set((stored.attachments ?? []).map(attachmentVersionKey));
+  return {
+    ...reply,
+    text: '',
+    // 正文与附件独立判重：历史没带的版本继续留在流式卡片上。
+    attachments: reply.attachments.filter(
+      (attachment) => !persisted.has(attachmentVersionKey(attachment))
+    )
+  };
 }
 
 /** 可见 Run 目标：只由所选会话的权威详情派生（无会话/无活跃 Run/终态都不订阅）。 */
@@ -341,6 +351,18 @@ function initialRunState(target: RunSubscriptionTarget): ActiveRunState {
   };
 }
 
+function setRunStatus(run: ActiveRunState, status: RunStatus): void {
+  run.status = status;
+  if (status !== 'CANCELLED') return;
+  // 已完成消息仍归消息列表，取消只丢弃未完成的流式回复。
+  run.text = '';
+  run.replyGeneration = null;
+  run.replySeq = null;
+  run.attachments = [];
+  run.tool = null;
+  run.recovery = null;
+}
+
 /** 同一 Run 再次被观察：只刷新更权威的事实，绝不把已收敛的终态降级回活跃。 */
 function refreshRunFacts(run: ActiveRunState, target: RunSubscriptionTarget): void {
   if (target.submissionId !== null) run.submissionId = target.submissionId;
@@ -349,10 +371,11 @@ function refreshRunFacts(run: ActiveRunState, target: RunSubscriptionTarget): vo
   // 或把「正在执行」打回「排队」。终态仍允许由快照收敛（流可能停在终态之前）。
   // 新 Run（lastAppliedSeq 仍为 0，例如重开会话）没有流事实，才取目标快照。
   if (
+    !isTerminalRunStatus(run.status) &&
     target.status !== run.status &&
     (run.lastAppliedSeq === 0 || isTerminalRunStatus(target.status))
   ) {
-    run.status = target.status;
+    setRunStatus(run, target.status);
   }
   if (run.lastAppliedSeq === 0 && target.executionStatus !== null) {
     run.executionStatus = target.executionStatus;
@@ -368,22 +391,43 @@ export function mergeMessages(
   completed: readonly WebchatHistoryMessage[]
 ): WebchatHistoryMessage[] {
   if (completed.length === 0) return history as WebchatHistoryMessage[];
-  const seen = new Set(history.map((item) => `${item.run_id}:${item.seq}`));
+  const indexByKey = new Map(
+    history.map((item, index) => [`${item.run_id}:${item.seq}`, index])
+  );
+  const mergedHistory = [...history];
   const extra: WebchatHistoryMessage[] = [];
   for (const item of completed) {
     const key = `${item.run_id}:${item.seq}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    extra.push(item);
+    const index = indexByKey.get(key);
+    if (index === undefined) {
+      indexByKey.set(key, mergedHistory.length + extra.length);
+      extra.push(item);
+      continue;
+    }
+    // 历史是服务端权威；流式完成消息只补历史尚未携带的附件版本，不覆盖已持久正文。
+    const stored = mergedHistory[index];
+    const byVersion = new Map<string, WebchatAttachment>();
+    for (const attachment of stored.attachments ?? []) {
+      byVersion.set(attachmentVersionKey(attachment), attachment);
+    }
+    for (const attachment of item.attachments ?? []) {
+      const version = attachmentVersionKey(attachment);
+      if (!byVersion.has(version)) byVersion.set(version, attachment);
+    }
+    mergedHistory[index] = {
+      ...stored,
+      text: stored.text === '' ? item.text : stored.text,
+      attachments: [...byVersion.values()]
+    };
   }
-  if (extra.length === 0) return history as WebchatHistoryMessage[];
+  if (extra.length === 0) return mergedHistory;
   const merged: WebchatHistoryMessage[] = [];
   let left = 0;
   let right = 0;
-  while (left < history.length && right < extra.length) {
-    merged.push(history[left].seq <= extra[right].seq ? history[left++] : extra[right++]);
+  while (left < mergedHistory.length && right < extra.length) {
+    merged.push(mergedHistory[left].seq <= extra[right].seq ? mergedHistory[left++] : extra[right++]);
   }
-  while (left < history.length) merged.push(history[left++]);
+  while (left < mergedHistory.length) merged.push(mergedHistory[left++]);
   while (right < extra.length) merged.push(extra[right++]);
   return merged;
 }
@@ -419,7 +463,7 @@ export function attachmentVersionKey(attachment: WebchatAttachment): string {
 function applyStage(run: ActiveRunState, status: WebchatExecutionStatus): void {
   run.executionStatus = status;
   if (TERMINAL_STAGES.has(status.stage)) run.tool = null;
-  if (TERMINAL_STAGES.has(status.stage)) run.status = status.stage as RunStatus;
+  if (TERMINAL_STAGES.has(status.stage)) setRunStatus(run, status.stage as RunStatus);
   else if (status.stage === 'WAITING_INPUT' || status.stage === 'WAITING_TOOL') {
     run.status = status.stage;
   } else if (status.stage === 'RUNNING') {
@@ -586,7 +630,7 @@ function applyApplied(
         ? { name: update.data.name, startedAt: update.startedAt }
         : null;
   } else if (update.kind === 'terminal') {
-    run.status = update.status;
+    setRunStatus(run, update.status);
     run.tool = null;
   } else if (update.kind === 'error') {
     run.status = 'FAILED';
@@ -614,6 +658,7 @@ function applyUpdate(runtime: RunEventsRuntime, generation: number, update: Repl
   const run = runtime.runs.get(sub.conversationId);
   if (run === undefined || run.runId !== sub.runId) return;
   if (update.kind === 'ignored') return;
+  if (run.status === 'CANCELLED' && update.kind !== 'terminal') return;
   const opened = runtime.connection.state !== 'open';
   if (opened) {
     runtime.connection = { ...runtime.connection, state: 'open', cursor: null };
@@ -651,7 +696,7 @@ function applyStop(runtime: RunEventsRuntime, generation: number, stop: WebchatR
   sub.stopped = true;
   const run = runtime.runs.get(sub.conversationId);
   if (run !== undefined && run.runId === sub.runId) {
-    if (stop.kind === 'terminal') run.status = stop.status;
+    if (stop.kind === 'terminal') setRunStatus(run, stop.status);
     else {
       if (stop.kind === 'run-error') {
         // run.error 是持久终态：即使错误帧没进入 onUpdate（连接在帧后立即结束），

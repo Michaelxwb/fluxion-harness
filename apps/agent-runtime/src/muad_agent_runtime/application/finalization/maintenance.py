@@ -3,10 +3,11 @@
 import uuid
 
 import sqlalchemy as sa
+from muad_message_delivery import run_terminal_key
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission, RuntimeSnapshot
-from ..channel_notifications import KIND_RUN_COMPLETED, run_terminal_delivery_key, write_run_notification
+from ..channel_notifications import KIND_RUN_COMPLETED, write_run_notification
 from ..run_events import EventAppend, EventWriter, delta_payload
 from .facts import build_finalization_facts
 from .render import render_finalization
@@ -17,6 +18,7 @@ async def frozen_run_locale(session: AsyncSession, run: RunRecord) -> str | None
         return None
     policy = await session.scalar(sa.select(RuntimeSnapshot.policy_json).where(
         RuntimeSnapshot.id == run.snapshot_id, RuntimeSnapshot.tenant_id == run.tenant_id,
+        RuntimeSnapshot.is_deleted.is_(False),
     ))
     locale = (policy or {}).get("locale")
     value = locale.get("default_locale") if isinstance(locale, dict) else None
@@ -71,7 +73,7 @@ async def write_maintenance_failure(session: AsyncSession, run: RunRecord, code:
                     submission_id=submission_id, stream_type="run.failed", event_id=terminal_event_id),
     ))
     await write_run_notification(
-        session, run=run, kind=KIND_RUN_COMPLETED, delivery_key=run_terminal_delivery_key(run.id),
+        session, run=run, kind=KIND_RUN_COMPLETED, delivery_key=run_terminal_key(run.id),
         event_id=terminal_event_id, push_messages=True,
     )
     return seq

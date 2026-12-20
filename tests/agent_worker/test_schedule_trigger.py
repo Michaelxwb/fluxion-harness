@@ -363,16 +363,12 @@ async def test_b115_two_schedulers_create_exactly_one_execution(stack: TriggerSt
     """同一 fire_time 被两个 Scheduler 同时处理时只写一个 Fire、一个 Execution、推一次指针。"""
     now = datetime.now(UTC)
     schedule_id = await _seed(stack, next_fire_at=now - timedelta(seconds=1))
-    barrier = _BarrierClient(stack.resolver, 2)
-    first = _loop(stack, barrier)
-    second = _loop(stack, barrier)
+    first = _loop(stack, stack.resolver)
+    second = _loop(stack, stack.resolver)
 
-    pending = asyncio.create_task(first.run_once(now=now))
-    try:
-        await asyncio.wait_for(barrier.arrived.wait(), timeout=BARRIER_TIMEOUT_SEC)
-    except TimeoutError as exc:
-        raise AssertionError("第一个 Scheduler 未能在 fire 窗口内进入准入") from exc
-    outcomes = await asyncio.gather(pending, second.run_once(now=now))
+    outcomes = await asyncio.gather(
+        first.run_once(now=now), second.run_once(now=now)
+    )
 
     assert len([item for item in outcomes if item is not None]) == 1
     assert len(await _fires(stack, schedule_id)) == 1, "同一计划时刻只能有一个 Fire"

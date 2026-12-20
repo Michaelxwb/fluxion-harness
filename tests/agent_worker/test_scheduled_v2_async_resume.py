@@ -461,6 +461,7 @@ async def seed_turn_boundary(
                 content=receipt,
             )
         )
+    await sink.flush()
     store = TaskCheckpointStore(
         tenant.session_factory,
         ExecutionIdentity(task.tenant_id, task.id, WORKER_INSTANCE, task.lease_epoch),
@@ -515,6 +516,7 @@ async def test_no_checkpoint_recovery_rebuilds_counters_and_failure_state(
             content="rejected",
         )
     )
+    await sink.flush()
 
     resume = await load_resume_state(tenant.session_factory, task, operations=None)
 
@@ -862,6 +864,7 @@ async def _append_tool_result(
             content="rejected" if code else "ok",
         )
     )
+    await sink.flush()
 
 
 async def _failure_state_from_events(harness: AsyncHarness, task: TaskExecution) -> Any:
@@ -915,6 +918,7 @@ async def test_unexecuted_results_preserve_the_original_failure(harness: AsyncHa
         tool_call_id=call.call_id, tool_name=call.name, status="ERROR", content="not executed",
         outcome=tool_exception_outcome(code=code, message="not executed", retryable=False),
     ))
+    await sink.flush()
     assert await _failure_state_from_events(harness, task) == before
 
 
@@ -1097,6 +1101,7 @@ async def test_checkpoint_failure_state_does_not_mask_newer_events(harness: Asyn
             content="rejected",
         )
     )
+    await sink.flush()
 
     resume = await load_resume_state(
         tenant.session_factory, await fetch(tenant, task.id), operations=None

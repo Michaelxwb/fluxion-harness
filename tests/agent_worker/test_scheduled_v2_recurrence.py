@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from muad_agent_worker.scheduler.recurrence import (
-    PlanAction,
+    PlanOutcome,
     SlotKind,
     build_rule,
     classify_local,
@@ -48,9 +48,30 @@ class TestRuleValidation:
         with pytest.raises(ValueError, match="unknown IANA timezone"):
             _cron("0 9 * * *", timezone="Not/AZone")
 
-    def test_invalid_cron_is_rejected(self) -> None:
+    @pytest.mark.parametrize(
+        "cron",
+        [
+            "not a cron",
+            "0 9 * *",
+            "0 9 * * * 2026",
+            "R * * * *",
+            "H 9 * * *",
+            "@hourly",
+            "0 9 * * MON",
+            "0 9 * * L",
+            "0 9 * * 5#2",
+            "0 9 31 2 *",
+            "60 9 * * *",
+            "0 9 * * ?",
+        ],
+    )
+    def test_invalid_cron_is_rejected(self, cron: str) -> None:
         with pytest.raises(ValueError, match="invalid cron"):
-            _cron("not a cron")
+            _cron(cron)
+
+    def test_valid_cron_is_normalized(self) -> None:
+        rule = _cron("  */15  9-17 * * 1-5  ")
+        assert rule.cron == "*/15 9-17 * * 1-5"
 
     def test_cron_and_once_are_mutually_exclusive(self) -> None:
         with pytest.raises(ValueError):
@@ -105,7 +126,9 @@ class TestWallClockSlots:
             grace_sec=300,
             occurrence_count=0,
         )
-        assert plan.action is PlanAction.FIRE
+        fire = plan.fire_entry
+        assert fire is not None and fire.outcome is PlanOutcome.FIRE
+        assert fire.scheduled_at == first.next_fire_at
         assert plan.next_fire_at == datetime(2026, 3, 8, 8, 0, tzinfo=UTC)  # 04:00 EDT
 
     def test_cron_at_0200_and_0300_fires_the_0300_slot(self) -> None:
@@ -125,9 +148,10 @@ class TestWallClockSlots:
             grace_sec=300,
             occurrence_count=0,
         )
-        assert plan.action is PlanAction.FIRE
-        assert plan.scheduled_at == pointer
-        assert plan.dst_resolution == "FOLD_FIRST"
+        fire = plan.fire_entry
+        assert fire is not None and fire.outcome is PlanOutcome.FIRE
+        assert fire.scheduled_at == pointer
+        assert fire.dst_resolution == "FOLD_FIRST"
         assert plan.slots_consumed == 1
         assert [event.type for event in plan.dst_events] == ["DST_FOLD_SECOND_SKIPPED"]
 
@@ -136,6 +160,20 @@ class TestWallClockSlots:
         slot = slot_for_local(datetime(2026, 11, 1, 1, 30), zone)
         assert slot.kind is SlotKind.FOLD
         assert slot.utc == datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+
+    def test_fold_backward_clock_never_moves_next_pointer_backwards(self) -> None:
+        rule = _cron("*/15 * * * *", timezone=NEW_YORK)
+        pointer = datetime(2026, 11, 1, 5, 45, tzinfo=UTC)
+        now = datetime(2026, 11, 1, 6, 5, tzinfo=UTC)
+        plan = plan_occurrence(
+            rule=rule,
+            next_fire_at=pointer,
+            now=now,
+            grace_sec=3600,
+            occurrence_count=0,
+        )
+        assert plan.next_fire_at == datetime(2026, 11, 1, 7, 0, tzinfo=UTC)
+        assert plan.next_fire_at > max(pointer, now)
 
 
 class TestMisfire:
@@ -150,9 +188,13 @@ class TestMisfire:
             grace_sec=300,
             occurrence_count=0,
         )
-        assert plan.action is PlanAction.MISFIRE
-        # grace 边界是 now-5min=05:05：00:00-05:00 都算过期，处理 00:00，额外错过 5 次。
-        assert plan.missed_count == 5
+        assert plan.fire_entry is None
+        assert len(plan.entries) == 1
+        entry = plan.entries[0]
+        assert entry.outcome is PlanOutcome.MISFIRE
+        # grace 边界是 now-5min=05:05：00:00-05:00 都算过期，聚合 00:00 首槽 + 5 次额外错过。
+        assert entry.scheduled_at == pointer
+        assert entry.missed_count == 5
         assert plan.slots_consumed == 6
         assert plan.next_fire_at == datetime(2026, 3, 8, 6, 0, tzinfo=UTC)
 
@@ -166,9 +208,13 @@ class TestMisfire:
             grace_sec=300,
             occurrence_count=3,
         )
-        # 01:00 正好落在 grace 边界上：不算错过，本次只处理 00:00 这一个槽。
-        assert plan.slots_consumed == 1
-        assert plan.missed_count == 0
+        # 01:00 正好落在 grace 边界上：不算错过并执行最近槽；00:00 聚合为 MISFIRE。
+        assert plan.fire_entry is not None and plan.fire_entry.scheduled_at == datetime(
+            2026, 3, 8, 1, 0, tzinfo=UTC
+        )
+        misfire = [entry for entry in plan.entries if entry.outcome is PlanOutcome.MISFIRE]
+        assert len(misfire) == 1 and misfire[0].missed_count == 0
+        assert plan.slots_consumed == 2
 
     def test_misfire_across_dst_counts_wall_clock_slots(self) -> None:
         rule = _cron("30 2 * * *")
@@ -181,10 +227,13 @@ class TestMisfire:
             grace_sec=0,
             occurrence_count=0,
         )
-        assert plan.action is PlanAction.MISFIRE
-        # 03-06、03-07、03-09、03-10 是真实槽，03-08 是 gap：5 个计划槽里额外错过 4 个。
+        assert plan.fire_entry is None
+        entry = plan.entries[0]
+        assert entry.outcome is PlanOutcome.MISFIRE
+        # 03-06、03-07、03-09、03-10 是真实到期槽，03-08 gap 独立计槽、不进 missed_count。
         assert plan.slots_consumed == 5
-        assert plan.missed_count == 4
+        assert plan.dst_gap_slots == 1
+        assert entry.missed_count == 3
         assert [event.local_date for event in plan.dst_events if event.type == "DST_GAP_SKIPPED"] == [
             "2026-03-08"
         ]
@@ -201,7 +250,7 @@ class TestEndConditions:
             grace_sec=300,
             occurrence_count=0,
         )
-        assert plan.action is PlanAction.FIRE
+        assert plan.fire_entry is not None
         assert plan.end_reason == "EXHAUSTED"
         assert plan.next_fire_at is None
 
@@ -227,7 +276,8 @@ class TestEndConditions:
             grace_sec=300,
             occurrence_count=0,
         )
-        assert plan.action is PlanAction.FIRE
+        assert plan.fire_entry is not None
+        assert plan.fire_entry.scheduled_at == run_at
         assert plan.end_reason == "COMPLETED"
 
     def test_once_missed_beyond_grace_does_not_backfill(self) -> None:
@@ -239,9 +289,10 @@ class TestEndConditions:
             grace_sec=300,
             occurrence_count=0,
         )
-        assert plan.action is PlanAction.MISFIRE
-        assert plan.missed_count == 0
-        assert plan.end_reason == "COMPLETED"
+        assert plan.fire_entry is None
+        assert plan.entries[0].outcome is PlanOutcome.MISFIRE
+        assert plan.entries[0].missed_count == 0
+        assert plan.end_reason == "MISSED"
 
     def test_resume_recomputes_from_now_without_backfill(self) -> None:
         rule = _cron("0 9 * * *", timezone=SHANGHAI)

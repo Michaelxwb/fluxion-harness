@@ -1,0 +1,3 @@
+node_type,node_id,seq,occurred_at,status,business_status,failure_layer,exit_code,output_truncated,evidence_preview,retryable,retry_disposition,agent_disposition,diagnostic,error_code,error_message,service,basis,is_primary
+RUN,4928f779-7c98-438a-ae6a-d1f121fbb065,,2026-12-14T03:40:53.795451+00:00,FAILED,,,,,,,,,,RUN_DEADLINE_EXCEEDED,RUN_DEADLINE_EXCEEDED,muad-agent-runtime,RUN_ERROR_CODE,True
+EVENT,56,56,2026-12-14T03:40:53.788254+00:00,FAILED,,,,,,,,,,RUN_DEADLINE_EXCEEDED,,muad-agent-runtime,EARLIEST_TERMINAL_FAILURE,False

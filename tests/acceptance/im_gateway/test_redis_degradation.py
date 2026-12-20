@@ -147,7 +147,7 @@ def _delivery_body(stack: GatewayStack, key: str) -> dict[str, object]:
 async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable(
     gateway_stack: GatewayStack, degraded_gateway: ServiceProcess
 ) -> None:
-    """Redis 不可用：就绪显式 503、投递显式 500；入站事实留在 Stream 里等恢复。"""
+    """Redis 不可用：就绪 503、投递明确 NOT_SENT；入站事实留在 Stream 里等恢复。"""
     assert (await _status_of(degraded_gateway.url)) == 503, (
         "Redis 不可用时 /readyz 必须显式 503（im.inbound/im.outbound 都在 Redis 之后）"
     )
@@ -161,8 +161,12 @@ async def test_e06_dead_redis_gateway_fails_explicitly_and_keeps_inbound_durable
         headers=gateway_stack.service_headers(),
     ) as client:
         response = await client.post(DELIVERIES_PATH, json=_delivery_body(gateway_stack, key))
-    assert response.status_code == 500, response.text
-    assert response.json()["code"] != "", "失败必须带显式错误码，不得假装送达"
+    assert response.status_code == 200, response.text
+    envelope = response.json()
+    assert envelope["code"] == "0"
+    assert envelope["data"]["outcome"] == "NOT_SENT"
+    assert envelope["data"]["delivered"] is False
+    assert envelope["data"]["error_code"] == "DELIVERY_STREAM_UNAVAILABLE"
     await asyncio.sleep(1.0)
     assert len(_sent_texts(gateway_stack)) == delivered_before, "Redis 不可用时不得真实发出任何消息"
 

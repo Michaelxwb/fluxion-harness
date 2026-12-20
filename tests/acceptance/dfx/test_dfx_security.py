@@ -839,16 +839,18 @@ def test_e07_canary_never_reaches_run_audit_tables(
     # 负例非空：真实 MCP 调用确实发生（canary 作为 auth_secret 真实走过 Egress 链路）。
     assert probe.call_count >= 1, f"授权 MCP 未被真实调用：{probe.methods}"
 
-    counts = {
-        table: int(
-            _scalar(
-                f"SELECT count(*) FROM {table} WHERE tenant_id = :t AND run_id = :r",
-                {"t": stack.tenant_id, "r": run_id},
+    def _run_table_count(table: str) -> int:
+        if table == "runtime.runtime_snapshot":
+            statement = (
+                "SELECT count(*) FROM runtime.runtime_snapshot s"
+                " JOIN runtime.run_record r ON r.snapshot_id = s.id"
+                " WHERE r.tenant_id = :t AND r.id = :r"
             )
-            or 0
-        )
-        for table in AUDIT_TABLES
-    }
+        else:
+            statement = f"SELECT count(*) FROM {table} WHERE tenant_id = :t AND run_id = :r"
+        return int(_scalar(statement, {"t": stack.tenant_id, "r": run_id}) or 0)
+
+    counts = {table: _run_table_count(table) for table in AUDIT_TABLES}
     assert all(value >= 1 for value in counts.values()), f"本次 Run 未写全四张表：{counts}"
 
     leaked = {table: _canary_hits(table, stack.tenant_id) for table in AUDIT_TABLES}

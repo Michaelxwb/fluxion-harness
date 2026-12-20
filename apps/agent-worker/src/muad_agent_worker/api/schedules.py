@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from muad_api import ApiResponse, AppError, ok, paginate
 from muad_api.error_codes import ErrorCode
 from muad_api.security import require_internal_service
-from muad_contracts import CancelScope, ScheduleActionRequest, ScheduleStatus
+from muad_contracts import CancelScope, ScheduleActionRequest, ScheduleStatus, delivery_target_key
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -207,7 +207,6 @@ async def delivery_targets(
     )
     seen: set[tuple[str, str, str | None]] = set()
     items: list[dict[str, Any]] = []
-    labels: list[str] = []
     for route in routes:
         key = (
             route.channel,
@@ -217,13 +216,9 @@ async def delivery_targets(
         if key in seen:
             continue
         seen.add(key)
-        label = f"{route.channel}:{route.external_user_id}"
-        if label in labels:
-            label = f"{label}#{(route.external_conversation_id or route.bot_id)[-6:]}"
-        labels.append(label)
         items.append(
             {
-                "label": label,
+                "label": delivery_target_key(route),
                 "channel": route.channel,
                 "route": route.model_dump(mode="json"),
             }

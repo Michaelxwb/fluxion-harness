@@ -12,7 +12,7 @@ import json
 import os
 import socket
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -21,6 +21,7 @@ from typing import Any, cast
 import sqlalchemy as sa
 from muad_api.context import context_scope
 from muad_common import SharedSettings
+from muad_common.leader_election import LeaderElector
 from muad_contracts import (
     MAX_TOOL_RESULT_BYTES,
     HumanInteractionStatus,
@@ -32,8 +33,8 @@ from muad_contracts import (
 )
 from muad_logging import get_logger
 from pydantic import JsonValue
-from sqlalchemy import CursorResult, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import CursorResult, func, insert, select, text, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..application.agentic.artifacts import preview_head_tail
 from ..application.agentic.async_results import (
@@ -61,7 +62,13 @@ from ..application.task_events import (
     append_event,
     append_events,
 )
-from ..application.terminal_tasks import TerminalChange, lock_task_tree, write_terminal
+from ..application.task_message_outbox import enqueue_human_question_outbox
+from ..application.terminal_tasks import (
+    LeaseFence,
+    TerminalChange,
+    lock_task_tree,
+    write_terminal,
+)
 from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import (
@@ -88,12 +95,14 @@ from .execution_outcomes import (
     DEFAULT_WAIT_SEC,
     TASK_RESULT_UNVERIFIED,
     FailureDisposition,
+    FailureOutcome,
     OutcomeKind,
     TaskOutcome,
     classify_failure,
     interpret_execution,
 )
 from .executor import SkillTaskExecutor, TaskExecutionError, TaskExecutorProtocol
+from .leader_fallback import run_maintenance_loop
 from .reminder import ReminderExecutor
 
 logger = get_logger(__name__)
@@ -303,6 +312,30 @@ class LeaseRenewal:
     expired: bool
 
 
+# 高频续租复用参数化语句。只在取得行锁后读取 PG 时钟，返回失约与超期的区别。
+_RENEW_LEASE = text("""
+    WITH locked AS MATERIALIZED (
+        SELECT id, lease_until, deadline_at, cancel_requested
+        FROM task.task_execution
+        WHERE id = :task_id AND status = 'RUNNING' AND NOT is_deleted
+          AND lease_owner = :owner AND lease_epoch = :epoch
+        FOR UPDATE
+    ), renewed AS (
+        UPDATE task.task_execution AS task
+        SET heartbeat_at = clock_timestamp(),
+            lease_until = clock_timestamp() + make_interval(secs => :lease_sec),
+            update_time = clock_timestamp()
+        FROM locked
+        WHERE task.id = locked.id AND locked.lease_until > clock_timestamp()
+          AND locked.deadline_at > clock_timestamp()
+        RETURNING task.id
+    )
+    SELECT EXISTS (SELECT 1 FROM renewed) AS owned, cancel_requested,
+           deadline_at <= clock_timestamp() AS expired
+    FROM locked
+""")
+
+
 class WorkerLoop:
     def __init__(
         self,
@@ -317,6 +350,8 @@ class WorkerLoop:
         agentic: TaskExecutorProtocol | None = None,
         operations: OperationReader | None = None,
         artifacts: TaskArtifactClient | None = None,
+        leader: LeaderElector | None = None,
+        fallback_engine: AsyncEngine | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or SharedSettings()
@@ -324,6 +359,8 @@ class WorkerLoop:
         self._agentic = agentic
         #: 大结果外置端口：Skill 路径也在终态事务前写内部 TOOL_RESULT Artifact（可缺席）。
         self._artifacts = artifacts
+        self._leader = leader
+        self._fallback_engine = fallback_engine
         self._claimer = claimer or TaskClaimer(session_factory, self._settings)
         self._instance_id = instance_id or default_instance_id()
         self._cancel_hints: CancelHintStore = cancel_hints or NullCancelHintStore()
@@ -336,6 +373,7 @@ class WorkerLoop:
                 session_factory,
                 operations,
                 interval_sec=self._settings.worker_poll_interval_sec,
+                wakeup=self._wakeup,
             )
             if operations is not None
             else None
@@ -441,24 +479,27 @@ class WorkerLoop:
             await asyncio.sleep(self._settings.worker_poll_interval_sec)
 
     async def run_maintenance_forever(self) -> None:
-        """维护循环：Task 租约回收的**独立节拍**（design §3.2「reclaim/调度/投递独立循环」）。
-
-        与领取循环分开的理由是双向的：一次慢的回收扫描不再推迟空闲槽补齐，一次慢的领取也不会
-        让过期租约的回收迟到。节拍沿用 §3.7 的 `RUN_REAPER_INTERVAL_SEC`（一处来源，不另设
-        同义键）；单次失败记日志与 `worker_maintenance_total{status="failed"}` 后继续，不静默
-        吞掉——回收失败必须看得见，且不得杀死维护循环本身。
-        """
-        while True:
+        """纯维护回收循环：Redis leader 优先，不可用时 PG 降级跨周期持有（FEAT-11）。"""
+        async def tick() -> None:
             try:
                 await self.reclaim_expired()
             except Exception:
                 logger.exception("worker_maintenance_reclaim_failed")
                 record_outcome(MAINTENANCE_METRIC, "failed")
                 record_loop_tick("worker.maintenance", "failed")
+                raise
             else:
                 record_outcome(MAINTENANCE_METRIC, "ok")
                 record_loop_tick("worker.maintenance", "ok")
-            await asyncio.sleep(self._settings.run_reaper_interval_sec)
+
+        await run_maintenance_loop(
+            loop_name="worker.maintenance",
+            owner=self._instance_id,
+            interval_sec=self._settings.run_reaper_interval_sec,
+            work=tick,
+            leader=self._leader,
+            fallback_engine=self._fallback_engine,
+        )
 
     async def run_async_sweep_forever(self) -> None:
         """异步结果的周期补扫：与领取/维护/调度各自独立的节拍（design §3.1.5 第 4 条）。
@@ -667,6 +708,11 @@ class WorkerLoop:
                 outcome.error_code or "SKILL_EXECUTION_FAILED",
                 outcome.error_message,
                 retryable=outcome.retryable,
+                evidence_preview=outcome.evidence_preview,
+                output_truncated=outcome.output_truncated,
+                failure_layer=outcome.failure_layer,
+                exit_code=outcome.exit_code,
+                diagnostic=outcome.diagnostic,
             ),
             now=now,
             result=outcome.result,
@@ -726,8 +772,7 @@ class WorkerLoop:
                     require_not_cancelled=True,
                 )
                 if rowcount != 1:
-                    # 执行期间已被请求取消：按取消收尾，不能留成无 lease 的 RUNNING。
-                    await self._mark_cancelled(session, task, moment)
+                    await self._resolve_cas_miss(session, task)
                     return False
                 await self._persist_wait_checkpoint(session, task, outcome)
                 await append_events(
@@ -840,7 +885,7 @@ class WorkerLoop:
                     require_not_cancelled=True,
                 )
                 if rowcount != 1:
-                    await self._mark_cancelled(session, task, moment)
+                    await self._resolve_cas_miss(session, task)
                     return
                 interaction = TaskHumanInteraction(
                     tenant_id=task.tenant_id,
@@ -855,6 +900,17 @@ class WorkerLoop:
                 )
                 session.add(interaction)
                 await session.flush()
+                try:
+                    async with session.begin_nested():
+                        await enqueue_human_question_outbox(
+                            session, task, interaction, moment
+                        )
+                except Exception:  # noqa: BLE001 - 登记失败不得回滚已确认的等待
+                    logger.warning(
+                        "task_question_outbox_failed",
+                        extra={"task_id": str(task.id)},
+                        exc_info=True,
+                    )
                 await self._persist_wait_checkpoint(session, task, outcome)
                 await append_events(
                     session,
@@ -893,27 +949,21 @@ class WorkerLoop:
         """挂起边界上的 Kernel checkpoint：与等待状态同一事务（恢复的唯一依据）。"""
         if outcome.checkpoint_state is None:
             return
-        latest = await session.scalar(
-            select(TaskExecutionCheckpoint.checkpoint_no)
+        next_no = (
+            select(func.coalesce(func.max(TaskExecutionCheckpoint.checkpoint_no), 0) + 1)
             .where(
                 TaskExecutionCheckpoint.tenant_id == task.tenant_id,
                 TaskExecutionCheckpoint.execution_id == task.id,
             )
-            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
-            .limit(1)
+            .scalar_subquery()
         )
-        checkpoint = TaskExecutionCheckpoint(
-            tenant_id=task.tenant_id,
-            execution_id=task.id,
-            checkpoint_no=int(latest or 0) + 1,
-            state_json=dict(outcome.checkpoint_state),
-        )
-        session.add(checkpoint)
-        await session.flush()
         await session.execute(
-            update(TaskExecution)
-            .where(TaskExecution.id == task.id, TaskExecution.tenant_id == task.tenant_id)
-            .values(last_checkpoint_id=checkpoint.id)
+            insert(TaskExecutionCheckpoint).values(
+                tenant_id=task.tenant_id,
+                execution_id=task.id,
+                checkpoint_no=next_no,
+                state_json=dict(outcome.checkpoint_state),
+            )
         )
 
     async def reclaim_expired(self, *, now: datetime | None = None) -> int:
@@ -1091,15 +1141,7 @@ class WorkerLoop:
         result: dict[str, Any] | None = None,
         execution_started: bool | None = None,
     ) -> None:
-        """失败的收尾裁决：确定性错误直接终态；可重试形状按**冻结** retry_safety 分流。
-
-        冻结值来自 Task 的 execution snapshot（`budget.retry_safety`，未声明/未知一律
-        NON_RETRYABLE）：非幂等效果在响应丢失后不得自动重做，落 `TASK_RESULT_UNVERIFIED`
-        待核实，保留现场等待人工/业务确认（design §3.6「重试与外部副作用」）。
-
-        `execution_started=False` 是宿主确认命令未启动的例外：没有外部副作用，按可重试
-        失败计入任务预算；只有明确的 False 才放宽，None/True 保持原安全性分流。
-        """
+        """失败的收尾裁决：确定性错误直接终态；可重试形状按**冻结** retry_safety 分流。"""
         error_code, error_message, retryable = _describe_error(exc)
         outcome = classify_failure(
             retry_safety=task_retry_safety(task.execution_snapshot_json),
@@ -1108,20 +1150,69 @@ class WorkerLoop:
             retryable=retryable,
             execution_started=execution_started,
         )
+        evidence_error = exc if isinstance(exc, TaskExecutionError) else None
+        source_error_code = error_code if outcome.error_code != error_code else None
         async with self._session_factory() as session:
             async with session.begin():
                 moment = now if now is not None else await database_now(session)
                 await self._lock_parent(session, task)
-                if outcome.disposition is FailureDisposition.RETRY and task.attempt < task.max_attempts:
-                    if await self._schedule_retry(
-                        session, task, outcome.error_code, outcome.error_message, moment
-                    ):
-                        return
-                elif await self._mark_failed(
-                    session, task, outcome.error_code, outcome.error_message, moment, result=result,
-                ):
-                    return
-                await self._mark_cancelled(session, task, moment)
+                await self._apply_failure_disposition(
+                    session,
+                    task,
+                    outcome,
+                    moment=moment,
+                    result=result,
+                    source_error_code=source_error_code,
+                    evidence_error=evidence_error,
+                )
+
+    async def _apply_failure_disposition(
+        self,
+        session: AsyncSession,
+        task: TaskExecution,
+        outcome: FailureOutcome,
+        *,
+        moment: datetime,
+        result: dict[str, Any] | None,
+        source_error_code: str | None,
+        evidence_error: TaskExecutionError | None,
+    ) -> None:
+        if (
+            outcome.disposition is FailureDisposition.RETRY
+            and task.attempt < task.max_attempts
+        ):
+            if await self._schedule_retry(
+                session, task, outcome.error_code, outcome.error_message, moment
+            ):
+                return
+        elif await self._mark_failed(
+            session,
+            task,
+            outcome.error_code,
+            outcome.error_message,
+            moment,
+            result=result,
+            source_error_code=source_error_code,
+            evidence_preview=evidence_error.evidence_preview if evidence_error else "",
+            output_truncated=evidence_error.output_truncated if evidence_error else None,
+            failure_layer=evidence_error.failure_layer if evidence_error else None,
+            exit_code=evidence_error.exit_code if evidence_error else None,
+            diagnostic=evidence_error.diagnostic if evidence_error else None,
+        ):
+            return
+        await self._resolve_cas_miss(session, task)
+
+    async def _resolve_cas_miss(self, session: AsyncSession, task: TaskExecution) -> None:
+        """仅在写入被拒时取锁后时间。失约不写，明确取消优先于超期。"""
+        moment = await database_now(session)
+        if await self._terminal(
+            session, task,
+            TerminalChange(status=TerminalStatus.CANCELLED, cancel_requested=True),
+            moment, require_cancel_requested=True,
+        ):
+            return
+        if moment >= task.deadline_at:
+            await self._deadline_terminal(session, task, moment)
 
     async def _mark_deadline_exceeded(self, task: TaskExecution, *, now: datetime | None) -> None:
         async with self._session_factory() as session, session.begin():
@@ -1203,6 +1294,12 @@ class WorkerLoop:
         moment: datetime,
         *,
         result: dict[str, Any] | None = None,
+        evidence_preview: str = "",
+        output_truncated: bool | None = None,
+        failure_layer: str | None = None,
+        exit_code: int | None = None,
+        source_error_code: str | None = None,
+        diagnostic: Mapping[str, Any] | None = None,
     ) -> bool:
         return await self._terminal(
             session,
@@ -1212,6 +1309,12 @@ class WorkerLoop:
                 error_code=error_code,
                 error_message=error_message,
                 result=result,
+                evidence_preview=evidence_preview,
+                output_truncated=output_truncated,
+                failure_layer=failure_layer,
+                exit_code=exit_code,
+                source_error_code=source_error_code,
+                diagnostic=diagnostic,
             ),
             moment,
             require_not_cancelled=True,
@@ -1233,25 +1336,19 @@ class WorkerLoop:
         require_cancel_requested: bool = False,
         event_type: TaskEventType | None = None,
     ) -> bool:
-        conditions = [
-            TaskExecution.status == str(TaskStatus.RUNNING),
-            TaskExecution.lease_owner == self._instance_id,
-            TaskExecution.lease_epoch == task.lease_epoch,
-            TaskExecution.lease_until > moment,
-        ]
-        if require_not_cancelled:
-            conditions.append(TaskExecution.cancel_requested.is_(False))
-        if require_cancel_requested:
-            conditions.append(TaskExecution.cancel_requested.is_(True))
-        if change.status is TerminalStatus.COMPLETED:
-            # 收尾侧的硬 deadline（RULE-worker-001）：跑过期限的执行不得提交成功结论。
-            conditions.append(TaskExecution.deadline_at > moment)
         written = await write_terminal(
             session,
             task,
             change,
             moment,
-            conditions=conditions,
+            lease_fence=LeaseFence(
+                owner=self._instance_id,
+                epoch=task.lease_epoch,
+                require_not_cancelled=require_not_cancelled,
+                require_cancel_requested=require_cancel_requested,
+                # 收尾侧的硬 deadline（RULE-worker-001）：跑过期限的执行不得提交成功结论。
+                require_deadline=change.status is TerminalStatus.COMPLETED,
+            ),
             event_type=event_type,
             event_payload={"attempt": task.attempt, "error_code": change.error_code},
         )
@@ -1271,18 +1368,34 @@ class WorkerLoop:
         lease_epoch: int,
         require_not_cancelled: bool = False,
     ) -> int:
-        conditions: list[Any] = [
-            TaskExecution.id == task_id,
-            TaskExecution.status == str(TaskStatus.RUNNING),
-            TaskExecution.lease_owner == self._instance_id,
-            TaskExecution.lease_epoch == lease_epoch,
+        now_expr = func.clock_timestamp()
+        locked = (
+            select(
+                TaskExecution.id,
+                TaskExecution.lease_until,
+                TaskExecution.deadline_at,
+                TaskExecution.cancel_requested,
+            )
+            .where(
+                TaskExecution.id == task_id,
+                TaskExecution.status == str(TaskStatus.RUNNING),
+                TaskExecution.lease_owner == self._instance_id,
+                TaskExecution.lease_epoch == lease_epoch,
+                TaskExecution.is_deleted.is_(False),
+            )
+            .with_for_update()
+            .cte("locked")
+            .prefix_with("MATERIALIZED")
+        )
+        conditions: list[sa.ColumnElement[bool]] = [
+            TaskExecution.id == locked.c.id,
             # 租约失效即失约：即使还没被 reclaim，持有者也不能再写状态，
             # 否则一个卡住后恢复的 Worker 会用过期结果覆盖别人的执行。
-            TaskExecution.lease_until > moment,
-            TaskExecution.is_deleted.is_(False),
+            locked.c.lease_until > now_expr,
+            locked.c.deadline_at > now_expr,
         ]
         if require_not_cancelled:
-            conditions.append(TaskExecution.cancel_requested.is_(False))
+            conditions.append(locked.c.cancel_requested.is_(False))
         result = await session.execute(update(TaskExecution).where(*conditions).values(**values))
         return int(cast(CursorResult[Any], result).rowcount)
 
@@ -1325,7 +1438,7 @@ class WorkerLoop:
                 )
             if execution is None:
                 continue
-            if renewal.cancel_requested or not renewal.owned:
+            if renewal.cancel_requested:
                 if cancelled is not None:
                     cancelled.set()
                 execution.cancel()
@@ -1333,6 +1446,11 @@ class WorkerLoop:
             if renewal.expired:
                 if expired is not None:
                     expired.set()
+                execution.cancel()
+                return
+            if not renewal.owned:
+                if cancelled is not None:
+                    cancelled.set()
                 execution.cancel()
                 return
 
@@ -1356,46 +1474,20 @@ class WorkerLoop:
         return None
 
     async def _renew_lease(self, task_id: uuid.UUID, *, lease_epoch: int) -> LeaseRenewal:
-        """续租并回读取消标记与绝对期限：一次行读取给出 `LeaseRenewal`。
-
-        续租条件与终态 CAS 同口径：**当前租约必须仍然有效**（`lease_until > now`）。少了
-        这一格，进程/DB 卡顿超过租期之后，一次心跳就能把已经失效的执行权续到未来（评审
-        #2 实测：旧实例续租成功、陈旧结果随后通过终态 CAS 写成 COMPLETED）。失约的实例
-        只能停手，重新 claim 才能拿回执行权。
-        """
-        async with self._session_factory() as session:
-            async with session.begin():
-                moment = await database_now(session)
-                heartbeat_result = await session.execute(
-                    update(TaskExecution)
-                    .where(
-                        TaskExecution.id == task_id,
-                        TaskExecution.status == str(TaskStatus.RUNNING),
-                        TaskExecution.lease_owner == self._instance_id,
-                        TaskExecution.lease_epoch == lease_epoch,
-                        TaskExecution.lease_until > moment,
-                        TaskExecution.is_deleted.is_(False),
-                    )
-                    .values(
-                        heartbeat_at=moment,
-                        lease_until=moment + timedelta(seconds=self._settings.task_lease_sec),
-                        update_time=moment,
-                    )
-                )
-                rowcount = int(cast(CursorResult[Any], heartbeat_result).rowcount)
-                observed = (
-                    await session.execute(
-                        select(TaskExecution.cancel_requested, TaskExecution.deadline_at).where(
-                            TaskExecution.id == task_id
-                        )
-                    )
-                ).one_or_none()
+        """续租并回读取消标记与绝对期限：单条 SQL 锁后按实际时间给出 `LeaseRenewal`。"""
+        async with self._session_factory.begin() as session:
+            observed = (await session.execute(_RENEW_LEASE, {
+                "task_id": task_id,
+                "owner": self._instance_id,
+                "epoch": lease_epoch,
+                "lease_sec": float(self._settings.task_lease_sec),
+            })).one_or_none()
         if observed is None:
-            return LeaseRenewal(owned=rowcount == 1, cancel_requested=False, expired=False)
+            return LeaseRenewal(owned=False, cancel_requested=False, expired=False)
         return LeaseRenewal(
-            owned=rowcount == 1,
-            cancel_requested=bool(observed[0]),
-            expired=observed[1] is not None and observed[1] <= moment,
+            owned=observed.owned,
+            cancel_requested=observed.cancel_requested,
+            expired=observed.expired,
         )
 
     async def _stop_heartbeat(self, heartbeat: asyncio.Task[None]) -> None:

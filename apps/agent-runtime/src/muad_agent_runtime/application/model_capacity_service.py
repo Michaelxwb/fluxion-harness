@@ -1,22 +1,9 @@
-"""物理 Key / 共享额度组的原子预占、续租、usage 结算与 UNKNOWN 保留（设计 §3.2/§3.3/§3.7）。
+"""模型调用实时控制：Redis Lua 容量/租约 + 精简 PG 执行证据（TASK-007）。
 
-- 预占只按 quota_group → key_resource → attempt 固定锁序加行锁（不再取池锁：同一
-  (tenant, model) 的全局 advisory 锁曾把每次模型调用串成一条队列）；事务内不发起任何
-  网络请求（凭据解析在提交之后另行进行）；
-- 成员选择没有池级 advisory 锁（由单条原子语句完成排序与计数）；进程内闸门只限制**同时
-  在 DB 上排队**的会话数：其余调用在 asyncio 信号量上排队、不占 DB 连接（800 用户实测：
-  数百个等待者占满连接池会把准入饿死）；
-- 重复 `call_attempt_id` 不重复占位：既有租约原样复用（含已 SETTLED 的尝试），冻结身份不一致
-  则明确拒绝（`MODEL_CALL_LEASE_LOST`）；
-- 额度窗口固定为保守滚动 60 秒并按 60 秒桶有界分桶：保留与窗口相交的边界桶（保守侧取整），
-  只有整个窗口与边界桶都过期才清零，绝不清空仍在窗口内的在飞预占；
-- 只有“确定未发送”才能释放占用；取消/异常退出按 UNKNOWN 保留占用，UNKNOWN 不能被当成
-  未发送释放（`MODEL_CALL_OUTCOME_UNKNOWN`），本地租约过期也不等于远端已停；
-- 续租只前进不倒退且不越过调用冻结的绝对期限；失约（非 ACTIVE、已过期、epoch/owner 不符）
-  一律 `MODEL_CALL_LEASE_LOST`，执行方必须停手；
-- 结算按证据分档：成功按实际 usage 释放多余预占；有完成证据但缺 usage、失败、UNKNOWN 一律
-  保守保留（失败不假定供应商未计费）；SETTLED 幂等，重复结算不再二次扣减；
-- 过期 ACTIVE 由有界清扫标记 UNKNOWN：只保留占用（不释放、不超发），等证据再结算释放。
+正常路径预算：reserve = 1 个 PG 配置 `FOR SHARE` 短事务（合并读模型/部署/凭据/额度组）
++ 1 次主要 Lua + 同事务 evidence 提交；renew = 0 PG + 1 次 Lua（API 先读 routing ≤2 RTT）；
+settle = 1 个 PG 证据终态短事务（可带审计回调）+ 1 次 Lua（API 先读 routing ≤2 RTT）。
+PG/Redis 任一失败显式映射为既有业务错误码，绝不静默降级到旧控制表。
 """
 
 from __future__ import annotations
@@ -25,73 +12,94 @@ import asyncio
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal, cast
 
+import sqlalchemy as sa
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common import process_settings
+from muad_common.redis_client import RedisConfigError, create_redis_client
+from muad_contracts.model_control import (
+    ModelControlRetention,
+    ReservationRouting,
+    reservation_id_for,
+)
 from muad_contracts.model_pool import (
-    MemoryJobCallOwner,
     ModelCallOwner,
     ModelCallSettlement,
     ModelCapacityReservationRequest,
+    ModelTokenUsage,
     ProbeCallOwner,
     RunCallOwner,
     TaskCallOwner,
 )
 from muad_logging import get_logger
+from redis.asyncio import BlockingConnectionPool, Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..infrastructure.db import SessionFactoryProvider
-from ..infrastructure.model_capacity_store import (
-    RESOURCE_KEY,
-    RESOURCE_QUOTA_GROUP,
-    CapacityLimits,
-    CapacitySnapshot,
-    LeaseSnapshot,
-    LeaseWrite,
-    ModelCapacityStore,
+from ..infrastructure.model_call_evidence import (
+    REASON_REPLAY_PENDING,
+    EvidenceFinalization,
+    EvidenceRecord,
+    EvidenceRejected,
+    ModelCallEvidenceStore,
 )
+from ..infrastructure.model_config_reader import (
+    MemberRef,
+    ModelConfigMissing,
+    ModelConfigReader,
+)
+from ..infrastructure.model_control_store import (
+    Candidate,
+    ModelControlRedisStore,
+    ModelControlRejected,
+    ModelControlUnavailable,
+    ReserveGrant,
+    ReserveSpec,
+)
+from ..infrastructure.models.runtime import ModelCallEvidence
 from ..metrics import (
     MODEL_CALL_SECONDS,
     MODEL_CAPACITY_METRIC,
     MODEL_LEASE_LOST_METRIC,
     MODEL_SETTLEMENT_METRIC,
-    MODEL_SWEEP_METRIC,
-    record_counter,
     record_latency,
     record_outcome,
 )
+from .model_completion_evidence import AuditCallback, CompletionEvidenceWriter
 
-#: 额度窗口固定 60 秒（design §3.7：不提供任意算法切换）
+if TYPE_CHECKING:
+    from .model_allocator import ModelDispatchPolicy
+
+logger = get_logger(__name__)
+
 QUOTA_WINDOW_SECONDS = 60
-#: 保守滚动窗口保留的桶数：当前桶 + 与窗口相交的上一桶（边界桶向保守侧取整）
-QUOTA_WINDOW_BUCKETS = 2
-#: 首次预占的租约代次（续租/接管由 TASK-022 在同 attempt 上推进）
 INITIAL_LEASE_EPOCH = 1
-#: 过期 ACTIVE 租约单次清扫为 UNKNOWN 的默认/最大批量（有界批处理，避免长事务与热点锁）
 EXPIRED_SWEEP_LIMIT = 50
 EXPIRED_SWEEP_LIMIT_MAX = 200
+TERMINAL_TASK_STATUSES = ("COMPLETED", "FAILED", "CANCELLED")
+PROBE_LEASE_OWNER = "console-probe"
+TASK_LEASE_OWNER_PREFIX = "task:"
+DEFAULT_POLICY_VALUES = {
+    "dispatch_epoch_sec": 60,
+    "interactive_weight": 8,
+    "background_weight": 1,
+    "aging_interval_sec": 30,
+}
 
-StoreFactory = Callable[[AsyncSession], ModelCapacityStore]
-
-
-@dataclass(frozen=True, slots=True)
-class WindowState:
-    """一个容量资源的窗口计数（预占/释放后写回的绝对值）。"""
-
-    window_start: datetime
-    reserved_requests: int
-    reserved_tokens: int
+SessionResolver = Callable[
+    [AsyncSession],
+    Awaitable[tuple[ModelCapacityReservationRequest, tuple[Candidate, ...]]],
+]
 
 
 @dataclass(frozen=True, slots=True)
 class CapacityReservation:
-    """预占结果；`reused` 表示本次调用复用了既有 attempt 的租约（未再次占位）。"""
-
     reservation_id: uuid.UUID
     call_attempt_id: uuid.UUID
     epoch: int
@@ -101,12 +109,13 @@ class CapacityReservation:
     lease_until: datetime
     reserved_tokens: int
     reused: bool
+    routing: ReservationRouting | None = None
+    dispatch_epoch: int | None = None
+    dispatch_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class CapacityRelease:
-    """释放/保留结果；`released` 表示本次调用真的释放了占用。"""
-
     reservation_id: uuid.UUID
     call_attempt_id: uuid.UUID
     epoch: int
@@ -116,8 +125,6 @@ class CapacityRelease:
 
 @dataclass(frozen=True, slots=True)
 class CapacityRenewal:
-    """续租结果：租约身份与只前进不倒退的新期限（不超过冻结的绝对期限）。"""
-
     reservation_id: uuid.UUID
     call_attempt_id: uuid.UUID
     epoch: int
@@ -126,301 +133,20 @@ class CapacityRenewal:
     state: str
 
 
-@dataclass(frozen=True, slots=True)
-class _CapacityPlan:
-    """一次租约状态推进对容量的影响（释放、结算与保留共用一份计划）。"""
+@dataclass(slots=True)
+class _ReserveAttempt:
+    """一次 reserve 的中间状态：异常路径据此决定是否释放未提交预占。"""
 
-    target: str
-    release_inflight: bool
-    release_request: bool = False
-    #: 结算后该调用留在窗口里的 token 数；`None` = 保守保留原预占
-    tokens_after: int | None = None
-
-
-def _bucket_start(now: datetime) -> datetime:
-    """近似 PG `date_trunc('minute', now())`：分桶边界固定，窗口长度恰好 60 秒。"""
-    return now.replace(second=0, microsecond=0)
-
-
-def _window_after_rollover(current: WindowState, bucket: datetime) -> WindowState:
-    """整个窗口与相交边界桶都过期才清零；否则保留，不提前清掉在飞预占。"""
-    span = timedelta(seconds=QUOTA_WINDOW_SECONDS * QUOTA_WINDOW_BUCKETS)
-    if bucket - current.window_start >= span:
-        return WindowState(window_start=bucket, reserved_requests=0, reserved_tokens=0)
-    return current
-
-
-def _lease_until(now: datetime, deadline_at: datetime, lease_seconds: int) -> datetime:
-    """租约到 `now + 租期`，但不越过本次调用的绝对期限；期限已过即不再预占。"""
-    lease_until = min(now + timedelta(seconds=lease_seconds), deadline_at)
-    if lease_until <= now:
-        raise AppError(ErrorCode.MODEL_WAIT_TIMEOUT)
-    return lease_until
-
-
-@dataclass(frozen=True, slots=True)
-class _OwnerRef:
-    """`ModelCallOwner` 在四选一 owner 列上的投影（`owner_type` 由同一个 kind 得到）。"""
-
-    run_id: uuid.UUID | None = None
-    memory_job_id: uuid.UUID | None = None
-    probe_id: uuid.UUID | None = None
-    task_execution_id: uuid.UUID | None = None
-
-
-def _owner_reference(owner: ModelCallOwner) -> _OwnerRef:
-    """owner 联合 → 四选一的列：四类 owner 都在这里，不靠"最后一个分支兜底"。"""
-    if isinstance(owner, RunCallOwner):
-        return _OwnerRef(run_id=owner.run_id)
-    if isinstance(owner, MemoryJobCallOwner):
-        return _OwnerRef(memory_job_id=owner.memory_job_id)
-    if isinstance(owner, ProbeCallOwner):
-        return _OwnerRef(probe_id=owner.probe_id)
-    if isinstance(owner, TaskCallOwner):
-        return _OwnerRef(task_execution_id=owner.task_execution_id)
-    raise TypeError(f"unknown model call owner: {type(owner).__name__}")
-
-
-def _require_same_attempt(
-    lease: LeaseSnapshot, request: ModelCapacityReservationRequest
-) -> None:
-    """同一 attempt 必须复用同一冻结身份；身份变了说明执行方不能继续提交。"""
-    reference = _owner_reference(request.owner)
-    if (
-        lease.deployment_id != request.deployment_id
-        or lease.credential_id != request.credential_id
-        or lease.key_resource_id != request.key_resource_id
-        or lease.quota_group_id != request.quota_group_id
-        or lease.credential_revision != request.credential_revision
-        or lease.workload != request.workload
-        or lease.owner_type != request.owner.kind
-        or (
-            lease.run_id,
-            lease.memory_job_id,
-            lease.probe_id,
-            lease.task_execution_id,
-        )
-        != (
-            reference.run_id,
-            reference.memory_job_id,
-            reference.probe_id,
-            reference.task_execution_id,
-        )
-    ):
-        raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
-
-
-def _require_lease_holder(lease: LeaseSnapshot, *, epoch: int, lease_owner: str) -> None:
-    if lease.epoch != epoch or lease.lease_owner != lease_owner:
-        raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
-
-
-def _plan_admission(
-    row: CapacitySnapshot, limits: CapacityLimits, *, now: datetime, tokens: int
-) -> WindowState:
-    """行锁内的准入判定：在飞用精确计数，RPM/TPM 用保守滚动窗口；超限抛清晰错误。"""
-    if row.inflight + 1 > limits.max_inflight:
-        raise AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
-    window = _window_after_rollover(
-        WindowState(row.window_start, row.reserved_requests, row.reserved_tokens), _bucket_start(now)
-    )
-    if limits.rpm is not None and window.reserved_requests + 1 > limits.rpm:
-        raise AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
-    if limits.tpm is not None and window.reserved_tokens + tokens > limits.tpm:
-        raise AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
-    return WindowState(
-        window_start=window.window_start,
-        reserved_requests=window.reserved_requests + 1,
-        reserved_tokens=window.reserved_tokens + tokens,
-    )
-
-
-async def _require_limits(
-    store: ModelCapacityStore, *, tenant_id: str, request: ModelCapacityReservationRequest
-) -> tuple[CapacityLimits, CapacityLimits | None, datetime]:
-    limits, now = await store.read_limits_and_clock(
-        tenant_id=tenant_id,
-        credential_id=request.credential_id,
-        quota_group_id=request.quota_group_id,
-    )
-    if limits is None or now is None:
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    if request.quota_group_id is not None and limits.quota_group is None:
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    if not limits.enabled:
-        raise AppError(ErrorCode.MODEL_DISABLED)
-    return limits.key, limits.quota_group, now
-
-
-def _lease_write(
-    request: ModelCapacityReservationRequest,
-    *,
-    lease_owner: str,
-    epoch: int,
-    lease_until: datetime,
-) -> LeaseWrite:
-    reference = _owner_reference(request.owner)
-    return LeaseWrite(
-        call_attempt_id=request.call_attempt_id,
-        deployment_id=request.deployment_id,
-        credential_id=request.credential_id,
-        key_resource_id=request.key_resource_id,
-        quota_group_id=request.quota_group_id,
-        credential_revision=request.credential_revision,
-        workload=request.workload,
-        lease_owner=lease_owner,
-        epoch=epoch,
-        lease_until=lease_until,
-        reserved_tokens=request.reserved_tokens,
-        owner_type=request.owner.kind,
-        run_id=reference.run_id,
-        memory_job_id=reference.memory_job_id,
-        probe_id=reference.probe_id,
-        task_execution_id=reference.task_execution_id,
-    )
-
-
-def _reservation(lease: LeaseSnapshot, *, reused: bool) -> CapacityReservation:
-    return CapacityReservation(
-        reservation_id=lease.reservation_id,
-        call_attempt_id=lease.call_attempt_id,
-        epoch=lease.epoch,
-        lease_owner=lease.lease_owner,
-        state=lease.state,
-        issued_at=lease.create_time,
-        lease_until=lease.lease_until,
-        reserved_tokens=lease.reserved_tokens,
-        reused=reused,
-    )
-
-
-def _settlement_plan(settlement: ModelCallSettlement) -> _CapacityPlan:
-    """结算分支：只有完成证据（或确定未发送）才释放在飞；缺 usage 一律保守保留预占。"""
-    if not settlement.can_release_capacity:
-        return _CapacityPlan(target="UNKNOWN", release_inflight=False)
-    if settlement.outcome == "NOT_SENT":
-        return _CapacityPlan(
-            target="SETTLED", release_inflight=True, release_request=True, tokens_after=0
-        )
-    tokens_after = None if settlement.usage is None else settlement.usage.total_tokens
-    return _CapacityPlan(target="SETTLED", release_inflight=True, tokens_after=tokens_after)
-
-
-def _finished_release(lease: LeaseSnapshot, released: bool) -> CapacityRelease:
-    """把租约当前状态投影为结果（不动任何计数）。"""
-    return CapacityRelease(
-        lease.reservation_id, lease.call_attempt_id, lease.epoch, lease.state, released
-    )
-
-
-def _settlement_status(state: str) -> str:
-    """结算结局的**封闭词表**：只有 `SETTLED` 与 `UNKNOWN`（UNKNOWN 保留占用）两种终态。
-
-    词表外的状态说明租约表被写坏：显式失败（`ValueError`），不把未知状态当标签发出去。
-    """
-    if state == "SETTLED":
-        return "SETTLED"
-    if state == "UNKNOWN":
-        return "UNKNOWN"
-    raise ValueError(f"unexpected model lease state {state!r}")
-
-
-def _parked_release(lease: LeaseSnapshot, plan: _CapacityPlan) -> CapacityRelease | None:
-    """已终态/UNKNOWN 租约的幂等分支：`None` = 本次要真的推进容量与状态。
-
-    - SETTLED 幂等：重复结算/释放只回放既有终态，不再二次扣减；
-    - UNKNOWN 上声称“确定未发送”是自相矛盾，明确拒绝（`MODEL_CALL_OUTCOME_UNKNOWN`）；
-    - UNKNOWN 上无完成证据的结算保持原样（保留占用），有证据才允许结算释放。
-    """
-    if lease.state == "SETTLED":
-        return _finished_release(lease, False)
-    if lease.state != "UNKNOWN":
-        return None
-    if plan.release_request:
-        raise AppError(ErrorCode.MODEL_CALL_OUTCOME_UNKNOWN)
-    if plan.release_inflight:
-        return None
-    return _finished_release(lease, False)
-
-
-async def _advance_transition(
-    store: ModelCapacityStore,
-    *,
-    tenant_id: str,
-    call_attempt_id: uuid.UUID,
-    epoch: int,
-    lease_owner: str,
-    plan: _CapacityPlan,
-) -> CapacityRelease:
-    """状态推进的共用路径：先租约行、后共享容量行，经 `_parked_release` 处理幂等与拒绝。
-
-    锁序改为 attempt 行 → 容量行（组→Key）：释放/结算与预占一样，**共享容量行是最后一步**，
-    行锁只覆盖“加锁+写回+提交”，不再跨租约状态写入与幂等判定。`renew` 只锁 attempt 行、
-    预占不锁既有 attempt 行，因此不存在“持容量等 attempt”的反向路径，无死锁环。
-    """
-    now = await store.database_clock()
-    identity = await store.read_lease(tenant_id=tenant_id, call_attempt_id=call_attempt_id)
-    if identity is None:
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    lease = await store.lock_attempt(tenant_id=tenant_id, call_attempt_id=call_attempt_id)
-    if lease is None:  # pragma: no cover - 无锁读与行锁之间不可能删除
-        raise AppError(ErrorCode.COMMON_NOT_FOUND)
-    try:
-        _require_lease_holder(lease, epoch=epoch, lease_owner=lease_owner)
-    except AppError:
-        # 失约停手必须留痕：执行方不能靠一次状态推进把失效的执行权续到未来。
-        record_outcome(MODEL_LEASE_LOST_METRIC, "transition")
-        raise
-    parked = _parked_release(lease, plan)
-    if parked is not None:
-        return parked
-    updated = await store.write_lease_state(
-        tenant_id=tenant_id, call_attempt_id=call_attempt_id, state=plan.target, now=now
-    )
-    # 共享容量行是最后一步：每行一条 UPDATE，行锁只覆盖语句到提交。
-    released_tokens = (
-        0
-        if plan.tokens_after is None
-        else lease.reserved_tokens - plan.tokens_after
-    )
-    for resource_type, resource_id in (
-        (RESOURCE_QUOTA_GROUP, identity.quota_group_id),
-        (RESOURCE_KEY, identity.key_resource_id),
-    ):
-        if resource_id is None:
-            continue
-        await store.ensure_capacity_row(
-            tenant_id=tenant_id,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            window_start=_bucket_start(now),
-        )
-        await store.release_capacity(
-            tenant_id=tenant_id,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            release_inflight=plan.release_inflight,
-            release_request=plan.release_request,
-            released_tokens=released_tokens,
-            lease_create_time=lease.create_time,
-            now=now,
-        )
-    return _finished_release(updated, plan.release_inflight)
-
-
-#: 每个进程允许同时在数据库上等待池锁的会话数（其余调用在 asyncio 信号量上排队）。
-DEFAULT_POOL_LOCK_CONCURRENCY = 64
+    grant: ReserveGrant | None = None
+    request: ModelCapacityReservationRequest | None = None
+    record: EvidenceRecord | None = None
+    committed: bool = False
 
 
 class PoolLockGate:
-    """限制同时在 DB 上排队（持行锁/退避重试）的会话数：其余调用不占数据库连接。
+    """限制同时在 PG 短事务上等待的会话数（其余在进程内信号量排队，不占连接）。"""
 
-    等待中的每个会话都持有一条 DB 连接（事务未提交）。800 用户实测：数百个模型调用同时
-    排队吃光 runtime 连接池，把准入拖到 16s。闸门只改变**谁在 DB 上排队**，不改变选择
-    语义与吞吐；`max_concurrency` 是可观测的实际上限（供容量测试断言）。
-    """
-
-    def __init__(self, limit: int = DEFAULT_POOL_LOCK_CONCURRENCY) -> None:
+    def __init__(self, limit: int = 64) -> None:
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError("pool lock concurrency limit must be a positive int")
         self._limit = limit
@@ -434,7 +160,6 @@ class PoolLockGate:
 
     @property
     def max_concurrency(self) -> int:
-        """观测到的同时在 DB 上等锁的最大会话数（不超过 `limit`）。"""
         return self._max_concurrency
 
     @asynccontextmanager
@@ -448,14 +173,12 @@ class PoolLockGate:
                 self._active -= 1
 
 
-#: 每个事件循环一份闸门：分配器按 Run/调用装配，闸门必须进程级共享才有效。
 _process_gates: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, PoolLockGate] = (
     weakref.WeakKeyDictionary()
 )
 
 
-def process_pool_lock_gate(limit: int = DEFAULT_POOL_LOCK_CONCURRENCY) -> PoolLockGate:
-    """取当前事件循环的进程级闸门（无运行循环时退化为独立实例，仅测试装配期发生）。"""
+def process_pool_lock_gate(limit: int = 64) -> PoolLockGate:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -467,174 +190,726 @@ def process_pool_lock_gate(limit: int = DEFAULT_POOL_LOCK_CONCURRENCY) -> PoolLo
     return gate
 
 
-logger = get_logger(__name__)
+_DEFAULT_STORES: dict[tuple[int, str, str, str], ModelControlRedisStore] = {}
 
 
-class ModelCapacityService:
+def _create_model_control_client(settings: Any, seeds: str) -> Any:
+    seed_list = [item.strip() for item in seeds.split(",") if item.strip()]
+    if settings.redis_mode != "standalone":
+        return create_redis_client(
+            settings.redis_url,
+            mode=settings.redis_mode,
+            seeds=seed_list,
+            decode_responses=True,
+            max_connections=settings.redis_max_connections,
+        )
+    pool = BlockingConnectionPool.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        max_connections=settings.redis_max_connections,
+    )
+    return Redis(connection_pool=pool)
+
+
+def default_model_control_store() -> ModelControlRedisStore:
+    """进程级共享 Redis 控制 store（按事件循环/连接配置区分，不每请求新建）。"""
+    settings = process_settings()
+    if not settings.redis_url:
+        raise ModelControlUnavailable("redis_not_configured")
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    seeds = str(settings.redis_cluster_seeds or "")
+    key = (loop_id, settings.redis_url, str(settings.redis_mode), seeds)
+    store = _DEFAULT_STORES.get(key)
+    if store is None:
+        try:
+            client = _create_model_control_client(settings, seeds)
+        except (RedisConfigError, ValueError) as exc:
+            raise ModelControlUnavailable(type(exc).__name__) from exc
+        store = ModelControlRedisStore(cast(Any, client))
+        _DEFAULT_STORES[key] = store
+    return store
+
+
+def _ms(value: datetime) -> int:
+    if value.tzinfo is None:
+        raise ValueError("datetime must be timezone-aware")
+    return int(value.timestamp() * 1000)
+
+
+def _dt(ms: int) -> datetime:
+    return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
+
+
+def _default_policy() -> ModelDispatchPolicy:
+    from .model_allocator import ModelDispatchPolicy
+
+    return ModelDispatchPolicy.frozen(**DEFAULT_POLICY_VALUES)
+
+
+def _owner_id(owner: ModelCallOwner) -> uuid.UUID:
+    if isinstance(owner, RunCallOwner):
+        return owner.run_id
+    if isinstance(owner, ProbeCallOwner):
+        return owner.probe_id
+    if isinstance(owner, TaskCallOwner):
+        return owner.task_execution_id
+    return owner.memory_job_id
+
+
+def _owner_ref(owner: ModelCallOwner) -> uuid.UUID:
+    return _owner_id(owner)
+
+
+def _map_control_error(exc: BaseException) -> AppError:
+    if isinstance(exc, ModelControlRejected):
+        raw = exc.business_code
+    else:
+        raw = str(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
+    try:
+        code = ErrorCode(raw)
+    except ValueError:
+        code = ErrorCode.COMMON_INTERNAL_ERROR
+    if code == ErrorCode.MODEL_CAPACITY_UNAVAILABLE:
+        reason = getattr(exc, "reason", None) or "NO_CAPACITY"
+        return AppError(code, data={"reason": reason})
+    return AppError(code)
+
+
+def _map_evidence_error(exc: EvidenceRejected) -> AppError:
+    reason = exc.reason
+    if reason == "EVIDENCE_REPLAY_PENDING":
+        return AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE, data={"reason": "EVIDENCE_PENDING"})
+    if reason == "EVIDENCE_NOT_FOUND":
+        return AppError(ErrorCode.COMMON_NOT_FOUND)
+    if reason == "EVIDENCE_DEADLINE_EXPIRED":
+        return AppError(ErrorCode.MODEL_WAIT_TIMEOUT)
+    if reason == "EVIDENCE_NOT_SENT_REJECTED":
+        return AppError(ErrorCode.MODEL_CALL_OUTCOME_UNKNOWN)
+    if reason == "EVIDENCE_ACTOR_MISMATCH":
+        return AppError(ErrorCode.TASK_ACCESS_DENIED)
+    if reason in {
+        "EVIDENCE_OWNER_MISMATCH",
+        "EVIDENCE_EPOCH_MISMATCH",
+        "EVIDENCE_CONFLICT",
+        "EVIDENCE_STATE_CONFLICT",
+        "EVIDENCE_DEADLINE_CHANGED",
+        "EVIDENCE_IDENTITY_MISMATCH",
+    }:
+        return AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
+    if reason == "EVIDENCE_COMPLETION_REQUIRED":
+        return AppError(ErrorCode.MODEL_CALL_OUTCOME_UNKNOWN)
+    if reason == "EVIDENCE_INVALID":
+        return AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+    return AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+
+
+def _task_actor(owner: ModelCallOwner, actor: uuid.UUID | None) -> uuid.UUID | None:
+    if isinstance(owner, TaskCallOwner):
+        if actor is None:
+            raise AppError(ErrorCode.TASK_ACCESS_DENIED)
+        return actor
+    return None
+
+
+def _verify_request_target(
+    request: ModelCapacityReservationRequest, candidate: Candidate
+) -> None:
+    if (
+        candidate.deployment_id != request.deployment_id
+        or candidate.credential_id != request.credential_id
+    ):
+        raise AppError(ErrorCode.COMMON_NOT_FOUND)
+    if (
+        candidate.credential_revision != request.credential_revision
+        or candidate.key_resource_id != request.key_resource_id
+        or candidate.quota_group_id != request.quota_group_id
+    ):
+        raise AppError(ErrorCode.MODEL_CREDENTIAL_CHANGED)
+
+
+def _require_grant_identity(
+    *,
+    routing: ReservationRouting,
+    request: ModelCapacityReservationRequest,
+    actor_user_id: uuid.UUID | None,
+    explicit: bool,
+) -> None:
+    if (
+        routing.call_attempt_id != request.call_attempt_id
+        or routing.model_id != request.model_id
+        or routing.owner_type != request.owner.kind
+        or routing.owner_id != _owner_ref(request.owner)
+        or routing.workload != request.workload
+        or routing.task_actor_user_id != actor_user_id
+    ):
+        raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
+    if explicit and (
+        routing.deployment_id != request.deployment_id
+        or routing.credential_id != request.credential_id
+        or routing.credential_revision != request.credential_revision
+        or routing.key_resource_id != request.key_resource_id
+        or routing.quota_group_id != request.quota_group_id
+    ):
+        raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
+
+
+async def _authorize_task(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    task_execution_id: uuid.UUID,
+    actor_user_id: uuid.UUID | None,
+) -> None:
+    row = (
+        await session.execute(
+            sa.text(
+                "SELECT actor_user_id, status FROM task.task_execution"
+                " WHERE id = :id AND tenant_id = :tenant_id AND is_deleted = false FOR SHARE"
+            ),
+            {"id": task_execution_id, "tenant_id": tenant_id},
+        )
+    ).mappings().one_or_none()
+    if row is None:
+        raise AppError(ErrorCode.COMMON_NOT_FOUND)
+    if actor_user_id is None or row["actor_user_id"] != actor_user_id:
+        raise AppError(ErrorCode.TASK_ACCESS_DENIED)
+    if row["status"] in TERMINAL_TASK_STATUSES:
+        raise AppError(ErrorCode.COMMON_NOT_FOUND)
+
+
+def _evidence_record(
+    *,
+    tenant_id: str,
+    request: ModelCapacityReservationRequest,
+    routing: ReservationRouting,
+    lease_owner: str,
+    epoch: int,
+    reserved_tokens: int,
+    issued_ms: int,
+    lease_until_ms: int,
+    deadline_ms: int,
+) -> EvidenceRecord:
+    return EvidenceRecord(
+        tenant_id=tenant_id,
+        call_attempt_id=request.call_attempt_id,
+        reservation_id=routing.reservation_id,
+        owner_type=routing.owner_type,
+        owner_id=routing.owner_id,
+        task_actor_user_id=routing.task_actor_user_id,
+        model_id=routing.model_id,
+        deployment_id=routing.deployment_id,
+        credential_id=routing.credential_id,
+        credential_revision=routing.credential_revision,
+        key_resource_id=routing.key_resource_id,
+        quota_group_id=routing.quota_group_id,
+        workload=routing.workload,
+        lease_owner=lease_owner,
+        epoch=epoch,
+        reserved_tokens=reserved_tokens,
+        issued_at=_dt(issued_ms),
+        lease_until=_dt(lease_until_ms),
+        deadline_at=_dt(deadline_ms),
+    )
+
+
+class ModelControlService:
+    """模型调用实时控制面：reserve/renew/settle 与旧控制表完全解耦。"""
+
     def __init__(
         self,
         session_factory_provider: SessionFactoryProvider,
         *,
+        redis_store: ModelControlRedisStore | None = None,
         lease_duration_sec: int | None = None,
-        store_factory: StoreFactory = ModelCapacityStore,
+        retention: ModelControlRetention | None = None,
+        unknown_limit: int | None = None,
+        max_retained_attempts: int | None = None,
         gate: PoolLockGate | None = None,
     ) -> None:
-        self._session_factory_provider = session_factory_provider
-        self._gate = gate or process_pool_lock_gate()
+        settings = process_settings()
+        self._sessions = session_factory_provider
+        self._redis_store = redis_store
         self._lease_seconds = (
             lease_duration_sec
             if lease_duration_sec is not None
-            else process_settings().model_call_lease_sec
+            else settings.model_call_lease_sec
         )
-        self._store_factory = store_factory
+        self._retention = retention or ModelControlRetention(
+            tombstone_min_retention_ms=settings.model_control_tombstone_min_retention_ms,
+            settlement_grace_ms=settings.model_control_settlement_grace_ms,
+        )
+        self._unknown_limit = (
+            unknown_limit
+            if unknown_limit is not None
+            else settings.model_control_max_unknown
+        )
+        self._max_retained_attempts = (
+            max_retained_attempts
+            if max_retained_attempts is not None
+            else settings.model_control_max_retained_attempts
+        )
+        self._gate = gate or process_pool_lock_gate()
 
     @property
     def gate(self) -> PoolLockGate:
-        """进程内闸门：调用方（分配器）必须与预占共享同一实例。"""
         return self._gate
 
+    def _store(self) -> ModelControlRedisStore:
+        if self._redis_store is not None:
+            return self._redis_store
+        return default_model_control_store()
+
     async def reserve(
-        self, *, tenant_id: str, lease_owner: str, request: ModelCapacityReservationRequest
+        self,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        request: ModelCapacityReservationRequest,
+        candidates: list[MemberRef] | tuple[MemberRef, ...] | None = None,
+        policy: ModelDispatchPolicy | None = None,
+        task_actor_user_id: uuid.UUID | None = None,
+        wait_since: datetime | None = None,
     ) -> CapacityReservation:
-        """原子预占：按 workload 记裁决结局（拒绝按目录错误码，不静默降级）。"""
-        try:
-            reservation = await self._reserve_in(
-                tenant_id=tenant_id, lease_owner=lease_owner, request=request
+        """reserve：配置 FOR SHARE → Redis RESERVE → 同事务 evidence 提交。"""
+        selected_policy = policy or _default_policy()
+        actor = _task_actor(request.owner, task_actor_user_id)
+        explicit = candidates is None
+
+        async def resolver(
+            session: AsyncSession,
+        ) -> tuple[ModelCapacityReservationRequest, tuple[Candidate, ...]]:
+            reader = ModelConfigReader(session)
+            if isinstance(request.owner, TaskCallOwner):
+                await _authorize_task(
+                    session,
+                    tenant_id=tenant_id,
+                    task_execution_id=request.owner.task_execution_id,
+                    actor_user_id=actor,
+                )
+                if request.workload != "BACKGROUND":
+                    raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+            if explicit:
+                try:
+                    candidate = await reader.read_task_candidate(
+                        tenant_id=tenant_id,
+                        model_id=request.model_id,
+                        deployment_id=request.deployment_id,
+                        credential_id=request.credential_id,
+                    )
+                except ModelConfigMissing as exc:
+                    raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
+                _verify_request_target(request, candidate)
+                return request, (candidate,)
+            assert candidates is not None
+            refs = [
+                item
+                if isinstance(item, MemberRef)
+                else MemberRef(
+                    deployment_id=item.deployment_id,
+                    credential_id=item.credential_id,
+                    weight=item.weight,
+                )
+                for item in candidates
+            ]
+            configured = await reader.read_candidates_for_reserve(
+                tenant_id=tenant_id, model_id=request.model_id, members=refs
             )
+            if not configured or not any(candidate.enabled for candidate in configured):
+                raise AppError(ErrorCode.CREDENTIAL_MISSING)
+            return request, configured
+
+        return await self._reserve_flow(
+            tenant_id=tenant_id,
+            lease_owner=lease_owner,
+            resolver=resolver,
+            policy=selected_policy,
+            actor_user_id=actor,
+            explicit=explicit,
+            request_owner_hint=request,
+            wait_since=wait_since,
+        )
+
+    async def reserve_probe(
+        self,
+        *,
+        tenant_id: str,
+        probe_id: uuid.UUID,
+        model_id: uuid.UUID,
+        credential_id: uuid.UUID,
+        call_attempt_id: uuid.UUID,
+        deadline_at: datetime,
+        reserved_tokens: int,
+        lease_owner: str = PROBE_LEASE_OWNER,
+    ) -> CapacityReservation:
+        """API-17 探针：同一短 PG 事务内解析当前成员配置并预占。"""
+
+        async def resolver(
+            session: AsyncSession,
+        ) -> tuple[ModelCapacityReservationRequest, tuple[Candidate, ...]]:
+            reader = ModelConfigReader(session)
+            try:
+                candidate = await reader.read_probe_candidate(
+                    tenant_id=tenant_id, model_id=model_id, credential_id=credential_id
+                )
+            except ModelConfigMissing as exc:
+                raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
+            request = ModelCapacityReservationRequest(
+                call_attempt_id=call_attempt_id,
+                model_id=model_id,
+                deployment_id=candidate.deployment_id,
+                credential_id=candidate.credential_id,
+                credential_revision=candidate.credential_revision,
+                key_resource_id=candidate.key_resource_id,
+                quota_group_id=candidate.quota_group_id,
+                owner=ProbeCallOwner(probe_id=probe_id),
+                workload="PROBE",
+                deadline_at=deadline_at,
+                reserved_tokens=reserved_tokens,
+            )
+            return request, (candidate,)
+
+        return await self._reserve_flow(
+            tenant_id=tenant_id,
+            lease_owner=lease_owner,
+            resolver=resolver,
+            policy=_default_policy(),
+            actor_user_id=None,
+            explicit=True,
+            request_owner_hint=None,
+            wait_since=None,
+        )
+
+    async def _reserve_flow(
+        self,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        resolver: SessionResolver,
+        policy: ModelDispatchPolicy,
+        actor_user_id: uuid.UUID | None,
+        explicit: bool,
+        request_owner_hint: ModelCapacityReservationRequest | None,
+        wait_since: datetime | None,
+    ) -> CapacityReservation:
+        started = time.monotonic()
+        attempt = _ReserveAttempt()
+        try:
+            await self._run_reserve(
+                attempt,
+                tenant_id=tenant_id,
+                lease_owner=lease_owner,
+                resolver=resolver,
+                policy=policy,
+                actor_user_id=actor_user_id,
+                explicit=explicit,
+                wait_since=wait_since,
+            )
+            grant = attempt.grant
+            if grant is None or attempt.request is None:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+            self._require_fresh_grant(grant)
+            return self._reservation_result(grant, attempt.request, started)
+        except EvidenceRejected as exc:
+            await self._release_unless_committed(tenant_id, attempt)
+            error = _map_evidence_error(exc)
+            self._record_reserve_error(error.code, attempt.grant, request_owner_hint)
+            raise error from exc
         except AppError as exc:
-            record_outcome(MODEL_CAPACITY_METRIC, exc.code, {"workload": request.workload})
+            await self._release_unless_committed(tenant_id, attempt)
+            self._record_reserve_error(exc.code, attempt.grant, request_owner_hint)
             raise
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            await self._release_unless_committed(tenant_id, attempt)
+            error = _map_control_error(exc)
+            self._record_reserve_error(error.code, attempt.grant, request_owner_hint)
+            raise error from exc
+        except Exception:
+            await self._release_unless_committed(tenant_id, attempt)
+            raise
+
+    async def _run_reserve(
+        self,
+        attempt: _ReserveAttempt,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        resolver: SessionResolver,
+        policy: ModelDispatchPolicy,
+        actor_user_id: uuid.UUID | None,
+        explicit: bool,
+        wait_since: datetime | None,
+    ) -> None:
+        async with self._gate.hold():
+            async with self._sessions()() as session:
+                await self._reserve_transaction(
+                    session,
+                    attempt,
+                    tenant_id=tenant_id,
+                    lease_owner=lease_owner,
+                    resolver=resolver,
+                    policy=policy,
+                    actor_user_id=actor_user_id,
+                    explicit=explicit,
+                    wait_since=wait_since,
+                )
+
+    async def _reserve_transaction(
+        self,
+        session: AsyncSession,
+        attempt: _ReserveAttempt,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        resolver: SessionResolver,
+        policy: ModelDispatchPolicy,
+        actor_user_id: uuid.UUID | None,
+        explicit: bool,
+        wait_since: datetime | None,
+    ) -> None:
+        body_done = False
+        try:
+            async with session.begin():
+                await self._prepare_reserve_body(
+                    session,
+                    attempt,
+                    tenant_id=tenant_id,
+                    lease_owner=lease_owner,
+                    resolver=resolver,
+                    policy=policy,
+                    actor_user_id=actor_user_id,
+                    explicit=explicit,
+                    wait_since=wait_since,
+                )
+                body_done = True
+        except BaseException as exc:
+            if body_done and isinstance(exc, Exception) and attempt.record is not None:
+                await self._handle_reserve_commit_error(attempt, attempt.record, exc)
+            else:
+                raise
+        attempt.committed = True
+
+    async def _prepare_reserve_body(
+        self,
+        session: AsyncSession,
+        attempt: _ReserveAttempt,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        resolver: SessionResolver,
+        policy: ModelDispatchPolicy,
+        actor_user_id: uuid.UUID | None,
+        explicit: bool,
+        wait_since: datetime | None,
+    ) -> None:
+        request, configured = await resolver(session)
+        attempt.request = request
+        grant = await self._redis_reserve(
+            tenant_id=tenant_id,
+            lease_owner=lease_owner,
+            request=request,
+            configured=configured,
+            policy=policy,
+            actor_user_id=actor_user_id,
+            wait_since=wait_since,
+        )
+        attempt.grant = grant
+        _require_grant_identity(
+            routing=grant.routing,
+            request=request,
+            actor_user_id=actor_user_id,
+            explicit=explicit,
+        )
+        record = _evidence_record(
+            tenant_id=tenant_id,
+            request=request,
+            routing=grant.routing,
+            lease_owner=lease_owner,
+            epoch=grant.epoch,
+            reserved_tokens=grant.reserved_tokens,
+            issued_ms=grant.issued_ms,
+            lease_until_ms=grant.lease_until_ms,
+            deadline_ms=grant.deadline_ms,
+        )
+        attempt.record = record
+        evidence = ModelCallEvidenceStore(retention=self._retention)
+        if grant.reused:
+            await evidence.replay_existing(session, record)
+        else:
+            await evidence.insert(session, record)
+
+    async def _handle_reserve_commit_error(
+        self,
+        attempt: _ReserveAttempt,
+        record: EvidenceRecord,
+        exc: Exception,
+    ) -> None:
+        status, evidence_error = await self._classify_reserve_commit(record)
+        attempt.committed = True
+        if status == "committed":
+            return
+        if status == "conflict" and evidence_error is not None:
+            raise evidence_error from exc
+        logger.warning(
+            "model_reserve_commit_unconfirmed_retained",
+            extra={"attempt_id": str(record.call_attempt_id), "status": status},
+        )
+        raise exc
+
+    def _require_fresh_grant(self, grant: ReserveGrant) -> None:
+        now_ms = _ms(datetime.now(UTC))
+        if grant.deadline_ms > now_ms and grant.lease_until_ms > now_ms:
+            return
+        logger.warning(
+            "model_reserve_grant_expired_after_commit",
+            extra={"attempt_id": str(grant.routing.call_attempt_id)},
+        )
+        code = (
+            ErrorCode.MODEL_WAIT_TIMEOUT
+            if grant.deadline_ms <= now_ms
+            else ErrorCode.MODEL_CALL_LEASE_LOST
+        )
+        raise AppError(code)
+
+    def _reservation_result(
+        self,
+        grant: ReserveGrant,
+        request: ModelCapacityReservationRequest,
+        started: float,
+    ) -> CapacityReservation:
+        reservation = CapacityReservation(
+            reservation_id=grant.routing.reservation_id,
+            call_attempt_id=grant.routing.call_attempt_id,
+            epoch=grant.epoch,
+            lease_owner=grant.lease_owner,
+            state=grant.state,
+            issued_at=_dt(grant.issued_ms),
+            lease_until=_dt(grant.lease_until_ms),
+            reserved_tokens=grant.reserved_tokens,
+            reused=grant.reused,
+            routing=grant.routing,
+            dispatch_epoch=grant.dispatch_epoch,
+            dispatch_count=grant.dispatch_count,
+        )
         record_outcome(
             MODEL_CAPACITY_METRIC,
-            "REUSED" if reservation.reused else "RESERVED",
+            "REUSED" if grant.reused else "RESERVED",
             {"workload": request.workload},
+        )
+        record_latency(
+            MODEL_CALL_SECONDS,
+            time.monotonic() - started,
+            {"stage": "reserve_total"},
         )
         return reservation
 
-    async def _reserve_in(
-        self, *, tenant_id: str, lease_owner: str, request: ModelCapacityReservationRequest
-    ) -> CapacityReservation:
-        """预占本体：判定与计数由每条条件 UPDATE 完成，不跨语句持共享行锁。
-
-        顺序：读上限/时钟（无锁）→ 按需建行（不锁）→ 同 attempt 身份锁 → 读 attempt
-        （重放即复用）→ 写 lease → 组行/Key 行各一条条件 UPDATE。容量更新失败时整个事务
-        回滚（lease 与组行计数一起消失）。旧实现在行锁内读-判-写 6 条语句，单 Key 的并发
-        因此串行（800 用户实测：预占 P50 等待 3.3s）；现在行锁只覆盖一条 UPDATE 到提交。
-        """
-        waited = time.monotonic()
-        async with self._gate.hold(), self._session_factory_provider()() as session, session.begin():
-            gate_ms = int((time.monotonic() - waited) * 1000)
-            # 预占阶段的闸门等待单独成 stage：与 gate_select 相加得到模型调用总闸门。
-            record_latency(
-                MODEL_CALL_SECONDS, gate_ms / 1000.0, {"stage": "gate_reserve"}
-            )
-            started = time.monotonic()
-            store = self._store_factory(session)
-            key_limits, group_limits, now = await _require_limits(
-                store, tenant_id=tenant_id, request=request
-            )
-            lease_until = _lease_until(now, request.deadline_at, self._lease_seconds)
-            bucket = _bucket_start(now)
-            ensure_started = time.monotonic()
-            if request.quota_group_id is not None:
-                await store.ensure_capacity_row(
-                    tenant_id=tenant_id,
-                    resource_type=RESOURCE_QUOTA_GROUP,
-                    resource_id=request.quota_group_id,
-                    window_start=bucket,
-                )
-            await store.ensure_capacity_row(
-                tenant_id=tenant_id,
-                resource_type=RESOURCE_KEY,
-                resource_id=request.key_resource_id,
-                window_start=bucket,
-            )
-            record_latency(
-                MODEL_CALL_SECONDS,
-                time.monotonic() - ensure_started,
-                {"stage": "capacity_ensure"},
-            )
-            await store.lock_attempt_selection(
-                tenant_id=tenant_id, call_attempt_id=request.call_attempt_id
-            )
-            attempt = await store.read_attempt(
-                tenant_id=tenant_id, call_attempt_id=request.call_attempt_id
-            )
-            if attempt is not None:
-                _require_same_attempt(attempt, request)
-                return _reservation(attempt, reused=True)
-            lease = await store.insert_lease(
-                tenant_id=tenant_id,
-                write=_lease_write(
-                    request, lease_owner=lease_owner, epoch=INITIAL_LEASE_EPOCH,
-                    lease_until=lease_until,
-                ),
-                now=now,
-            )
-            span = QUOTA_WINDOW_SECONDS * QUOTA_WINDOW_BUCKETS
-            if request.quota_group_id is not None and group_limits is not None:
-                admitted = await store.try_admit_capacity(
-                    tenant_id=tenant_id,
-                    resource_type=RESOURCE_QUOTA_GROUP,
-                    resource_id=request.quota_group_id,
-                    bucket=bucket,
-                    span_seconds=span,
-                    tokens=request.reserved_tokens,
-                    limits=group_limits,
-                    now=now,
-                )
-                if admitted is None:
-                    raise AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
-            admitted = await store.try_admit_capacity(
-                tenant_id=tenant_id,
-                resource_type=RESOURCE_KEY,
-                resource_id=request.key_resource_id,
-                bucket=bucket,
-                span_seconds=span,
-                tokens=request.reserved_tokens,
-                limits=key_limits,
-                now=now,
-            )
-            if admitted is None:
-                raise AppError(ErrorCode.MODEL_CAPACITY_UNAVAILABLE)
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            if gate_ms + elapsed_ms > 1000:
-                logger.warning(
-                    "model_reserve_slow",
-                    extra={
-                        "tenant_id": tenant_id,
-                        "gate_ms": gate_ms,
-                        "elapsed_ms": elapsed_ms,
-                        "model_id": str(request.model_id),
-                    },
-                )
-            return _reservation(lease, reused=False)
-
-    async def release_unsent(
-        self, *, tenant_id: str, call_attempt_id: uuid.UUID, epoch: int, lease_owner: str
-    ) -> CapacityRelease:
-        """“确定未发送”释放：回收在飞与窗口计数；重复释放只回放既有终态。"""
-        return await self._advance(
-            tenant_id=tenant_id,
-            call_attempt_id=call_attempt_id,
-            epoch=epoch,
-            lease_owner=lease_owner,
-            plan=_CapacityPlan(
-                target="SETTLED", release_inflight=True, release_request=True, tokens_after=0
-            ),
+    def _record_reserve_error(
+        self,
+        code: str,
+        grant: ReserveGrant | None,
+        request_owner_hint: ModelCapacityReservationRequest | None,
+    ) -> None:
+        record_outcome(
+            MODEL_CAPACITY_METRIC,
+            code,
+            {"workload": _workload_of(request_owner_hint, grant)},
         )
 
-    async def mark_unknown(
-        self, *, tenant_id: str, call_attempt_id: uuid.UUID, epoch: int, lease_owner: str
-    ) -> CapacityRelease:
-        """无法确认远端结束时保留占用（取消/异常退出），不释放任何容量。"""
-        return await self._advance(
-            tenant_id=tenant_id,
-            call_attempt_id=call_attempt_id,
-            epoch=epoch,
+    async def _release_unless_committed(
+        self, tenant_id: str, attempt: _ReserveAttempt
+    ) -> None:
+        if attempt.grant is not None and not attempt.grant.reused and not attempt.committed:
+            await self._release_grant_quietly(tenant_id, attempt.grant)
+
+    async def _redis_reserve(
+        self,
+        *,
+        tenant_id: str,
+        lease_owner: str,
+        request: ModelCapacityReservationRequest,
+        configured: tuple[Candidate, ...],
+        policy: ModelDispatchPolicy,
+        actor_user_id: uuid.UUID | None,
+        wait_since: datetime | None,
+    ) -> ReserveGrant:
+        # 同一 attempt 的 reservation 映射键稳定：重放时 Lua 仍用显式 KEYS 命中既有映射。
+        reservation_id = reservation_id_for(tenant_id, request.call_attempt_id)
+        spec = ReserveSpec(
+            call_attempt_id=request.call_attempt_id,
+            reservation_id=reservation_id,
+            owner_type=request.owner.kind,
+            owner_id=_owner_ref(request.owner),
+            task_actor_user_id=actor_user_id,
+            workload=request.workload,
+            model_id=request.model_id,
+            policy_hash=policy.policy_hash,
             lease_owner=lease_owner,
-            plan=_CapacityPlan(target="UNKNOWN", release_inflight=False),
+            reserved_tokens=request.reserved_tokens,
+            deadline_at=request.deadline_at,
+            lease_ttl_ms=self._lease_seconds * 1000,
+            candidates=configured,
+            dispatch_epoch_sec=policy.dispatch_epoch_sec,
+            window_ms=QUOTA_WINDOW_SECONDS * 1000,
+            unknown_limit=self._unknown_limit,
+            max_retained_attempts=self._max_retained_attempts,
+            interactive_weight=policy.interactive_weight,
+            background_weight=policy.background_weight,
+            aging_interval_sec=policy.aging_interval_sec,
+            wait_since_ms=None if wait_since is None else _ms(wait_since),
         )
+        return await self._store().reserve(tenant_id, spec)
+
+    async def _classify_reserve_commit(
+        self, record: EvidenceRecord
+    ) -> tuple[Literal["committed", "absent", "unverifiable", "conflict"], EvidenceRejected | None]:
+        """COMMIT 异常后的新短事务核实：仅确认已提交时恢复成功；其余保守保留预占。"""
+        try:
+            async with self._sessions()() as check_session:
+                await ModelCallEvidenceStore(retention=self._retention).replay_existing(
+                    check_session, record
+                )
+        except EvidenceRejected as exc:
+            if exc.reason == REASON_REPLAY_PENDING:
+                return "absent", None
+            return "conflict", exc
+        except Exception as verify_exc:  # noqa: BLE001 —— 核验本身就是异常路径的最后防线
+            logger.warning(
+                "model_reserve_commit_verify_failed",
+                extra={
+                    "attempt_id": str(record.call_attempt_id),
+                    "error_type": type(verify_exc).__name__,
+                },
+            )
+            return "unverifiable", None
+        return "committed", None
+
+    async def _release_grant_quietly(self, tenant_id: str, grant: ReserveGrant) -> None:
+        try:
+            await self._store().settle(
+                tenant_id,
+                call_attempt_id=grant.routing.call_attempt_id,
+                epoch=grant.epoch,
+                lease_owner=grant.lease_owner,
+                outcome="NOT_SENT",
+                trusted_evidence=True,
+                routing=grant.routing,
+            )
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            logger.warning(
+                "model_control_release_unsent_failed",
+                extra={"code": getattr(exc, "code", type(exc).__name__)},
+            )
+
+    async def routing_for_reservation(
+        self, tenant_id: str, reservation_id: uuid.UUID
+    ) -> ReservationRouting | None:
+        """API-17/29 一次 GET 定位 routing；缺失返回 None（由端口映射 404）。"""
+        try:
+            return await self._store().get_routing(tenant_id, reservation_id)
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            raise _map_control_error(exc) from exc
 
     async def renew(
         self,
@@ -643,42 +918,43 @@ class ModelCapacityService:
         call_attempt_id: uuid.UUID,
         epoch: int,
         lease_owner: str,
-        deadline_at: datetime,
+        deadline_at: datetime | None = None,  # noqa: ARG002 - frozen deadline lives in Redis
+        routing: ReservationRouting | None = None,
+        reservation_id: uuid.UUID | None = None,
     ) -> CapacityRenewal:
-        """续租：核 epoch/owner 且当前租约仍有效；期限只前进不倒退且不越过绝对期限。
-
-        失约（非 ACTIVE、已过期、epoch/owner 不符）一律 `MODEL_CALL_LEASE_LOST`：执行方必须
-        停手，不能靠一次心跳把失效的执行权续到未来（同 Worker 租约续租口径）。续租不触碰
-        容量行，只取 attempt 行锁（固定锁序的最后一步），不引入新的锁序。
-        """
-        async with self._session_factory_provider()() as session, session.begin():
-            store = self._store_factory(session)
-            now = await store.database_clock()
-            lease = await store.lock_attempt(tenant_id=tenant_id, call_attempt_id=call_attempt_id)
-            if lease is None:
-                raise AppError(ErrorCode.COMMON_NOT_FOUND)
-            try:
-                _require_lease_holder(lease, epoch=epoch, lease_owner=lease_owner)
-                if lease.state != "ACTIVE" or lease.lease_until <= now:
-                    raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
-            except AppError:
-                record_outcome(MODEL_LEASE_LOST_METRIC, "renew")
-                raise
-            extended = max(lease.lease_until, _lease_until(now, deadline_at, self._lease_seconds))
-            updated = await store.write_lease_until(
+        """只核 Redis（零 PG IO）；routing 未知时按 lease/reservation 读取一次（≤2 RTT）。"""
+        try:
+            store = self._store()
+            resolved = await self._resolve_routing(
+                store,
                 tenant_id=tenant_id,
                 call_attempt_id=call_attempt_id,
-                lease_until=extended,
-                now=now,
+                routing=routing,
+                reservation_id=reservation_id,
+            )
+            grant = await store.renew(
+                tenant_id,
+                call_attempt_id=call_attempt_id,
+                epoch=epoch,
+                lease_owner=lease_owner,
+                lease_ttl_ms=self._lease_seconds * 1000,
+                requested_deadline_ms=None if deadline_at is None else _ms(deadline_at),
+                routing=resolved,
             )
             return CapacityRenewal(
-                updated.reservation_id,
-                updated.call_attempt_id,
-                updated.epoch,
-                updated.lease_owner,
-                updated.lease_until,
-                updated.state,
+                reservation_id=grant.reservation_id,
+                call_attempt_id=grant.call_attempt_id,
+                epoch=grant.epoch,
+                lease_owner=grant.lease_owner,
+                lease_until=_dt(grant.lease_until_ms),
+                state=grant.state,
             )
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            error = _map_control_error(exc)
+            if error.code == ErrorCode.MODEL_CALL_LEASE_LOST:
+                record_outcome(MODEL_LEASE_LOST_METRIC, "renew")
+            record_outcome(MODEL_SETTLEMENT_METRIC, error.code)
+            raise error from exc
 
     async def settle(
         self,
@@ -686,86 +962,320 @@ class ModelCapacityService:
         tenant_id: str,
         call_attempt_id: uuid.UUID,
         settlement: ModelCallSettlement,
+        routing: ReservationRouting | None = None,
+        reservation_id: uuid.UUID | None = None,
+        trusted_not_sent: bool = True,
+        internal_reconcile: bool = False,
+        audit: AuditCallback | None = None,
     ) -> CapacityRelease:
-        """按完成证据结算：成功按实际 usage 释放多余预占，缺证据一律保留占用。
+        """PG 前置校验/终态提交后才 Redis SETTLE；UNKNOWN 走 PG-first 标记。"""
+        store = self._store()
+        try:
+            resolved = await self._resolve_routing(
+                store,
+                tenant_id=tenant_id,
+                call_attempt_id=call_attempt_id,
+                routing=routing,
+                reservation_id=reservation_id,
+            )
+            if not _releases_capacity(settlement):
+                return await self._settle_unknown_flow(
+                    store=store,
+                    tenant_id=tenant_id,
+                    call_attempt_id=call_attempt_id,
+                    epoch=settlement.epoch,
+                    lease_owner=settlement.lease_owner,
+                    routing=resolved,
+                    audit=audit,
+                )
+            return await self._settle_terminal_flow(
+                store=store,
+                tenant_id=tenant_id,
+                call_attempt_id=call_attempt_id,
+                settlement=settlement,
+                routing=resolved,
+                trusted_not_sent=trusted_not_sent,
+                internal_reconcile=internal_reconcile,
+                audit=audit,
+            )
+        except EvidenceRejected as exc:
+            error = _map_evidence_error(exc)
+            record_outcome(MODEL_SETTLEMENT_METRIC, error.code)
+            raise error from exc
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            error = _map_control_error(exc)
+            record_outcome(MODEL_SETTLEMENT_METRIC, error.code)
+            raise error from exc
 
-        - `NOT_SENT`（确定未发送）→ SETTLED，回收在飞与窗口计数；
-        - `SUCCEEDED`/`FAILED` + 远端完成证据 → SETTLED 并释放在飞；有 usage 按实际用量替换
-          预占，无 usage 保留保守预占（失败不假定供应商未计费）；
-        - `UNKNOWN` 或缺完成证据 → UNKNOWN 保留占用（不释放、不超发），等证据再结算；
-        - SETTLED 幂等：重复结算不再二次扣减；UNKNOWN 上声称未发送即
-          `MODEL_CALL_OUTCOME_UNKNOWN`。
-        """
-        return await self._advance(
+    async def _settle_terminal_flow(
+        self,
+        *,
+        store: ModelControlRedisStore,
+        tenant_id: str,
+        call_attempt_id: uuid.UUID,
+        settlement: ModelCallSettlement,
+        routing: ReservationRouting,
+        trusted_not_sent: bool,
+        internal_reconcile: bool,
+        audit: AuditCallback | None,
+    ) -> CapacityRelease:
+        outcome = str(settlement.outcome)
+        request = EvidenceFinalization(
             tenant_id=tenant_id,
+            call_attempt_id=call_attempt_id,
+            owner_type=routing.owner_type,
+            owner_id=routing.owner_id,
+            lease_owner=settlement.lease_owner,
+            epoch=settlement.epoch,
+            outcome=outcome,
+            task_actor_user_id=routing.task_actor_user_id,
+            usage=settlement.usage,
+            completion_proof=settlement.remote_completion,
+            trusted_not_sent=bool(trusted_not_sent and outcome == "NOT_SENT"),
+            internal_reconcile=internal_reconcile,
+        )
+        writer = CompletionEvidenceWriter(
+            ModelCallEvidenceStore(retention=self._retention), self._sessions
+        )
+        result = await writer.finalize(request, audit=audit)
+        settled = await store.settle(
+            tenant_id,
             call_attempt_id=call_attempt_id,
             epoch=settlement.epoch,
             lease_owner=settlement.lease_owner,
-            plan=_settlement_plan(settlement),
+            outcome=result.outcome,
+            usage=result.usage,
+            trusted_evidence=result.outcome in {"NOT_SENT", "ADMIN_SETTLED"},
+            retention_until_ms=_ms(result.retention_until),
+            routing=routing,
+        )
+        record_outcome(MODEL_SETTLEMENT_METRIC, settled.state)
+        return CapacityRelease(
+            reservation_id=routing.reservation_id,
+            call_attempt_id=call_attempt_id,
+            epoch=settlement.epoch,
+            state=settled.state,
+            released=settled.released,
         )
 
-    async def sweep_expired(
-        self, *, tenant_id: str, limit: int = EXPIRED_SWEEP_LIMIT
-    ) -> list[CapacityRelease]:
-        """把已过期仍 ACTIVE 的租约标记 UNKNOWN（有界批处理，只保留占用不释放）。
-
-        本地租约过期只说明本进程失去执行权，不证明远端已停：清扫不写容量行，`inflight` 与
-        窗口计数原样保留，后续只能凭完成证据经 `settle` 释放。扫描取行锁且 `SKIP LOCKED`，
-        多实例重复清扫幂等。
-        """
-        if not 1 <= limit <= EXPIRED_SWEEP_LIMIT_MAX:
-            raise ValueError(f"limit must be within 1..{EXPIRED_SWEEP_LIMIT_MAX}")
-        async with self._session_factory_provider()() as session, session.begin():
-            store = self._store_factory(session)
-            now = await store.database_clock()
-            expired = await store.lock_expired_active(tenant_id=tenant_id, now=now, limit=limit)
-            swept: list[CapacityRelease] = []
-            for lease in expired:
-                updated = await store.write_lease_state(
+    async def _settle_unknown_flow(
+        self,
+        *,
+        store: ModelControlRedisStore,
+        tenant_id: str,
+        call_attempt_id: uuid.UUID,
+        epoch: int,
+        lease_owner: str,
+        routing: ReservationRouting,
+        audit: AuditCallback | None = None,
+    ) -> CapacityRelease:
+        evidence = ModelCallEvidenceStore(retention=self._retention)
+        async with self._sessions()() as session:
+            async with session.begin():
+                row = await evidence.mark_unknown_checked(
+                    session,
                     tenant_id=tenant_id,
-                    call_attempt_id=lease.call_attempt_id,
-                    state="UNKNOWN",
-                    now=now,
+                    call_attempt_id=call_attempt_id,
+                    owner_type=routing.owner_type,
+                    owner_id=routing.owner_id,
+                    task_actor_user_id=routing.task_actor_user_id,
+                    lease_owner=lease_owner,
+                    epoch=epoch,
                 )
-                swept.append(_finished_release(updated, False))
-            if swept:
-                # 批量记在 amount：条数进 label 会裂出无界时间序列（同 artifact 字节口径）。
-                record_counter(MODEL_SWEEP_METRIC, len(swept))
-            return swept
+                if audit is not None:
+                    await audit(session)
+        if row.state == "SETTLED":
+            usage = _usage_from_row(row)
+            settled = await store.settle(
+                tenant_id,
+                call_attempt_id=call_attempt_id,
+                epoch=epoch,
+                lease_owner=lease_owner,
+                outcome=str(row.outcome),
+                usage=usage,
+                trusted_evidence=True,
+                retention_until_ms=_ms(row.retention_until) if row.retention_until else None,
+                routing=routing,
+            )
+        else:
+            settled = await store.settle(
+                tenant_id,
+                call_attempt_id=call_attempt_id,
+                epoch=epoch,
+                lease_owner=lease_owner,
+                outcome="UNKNOWN",
+                routing=routing,
+            )
+        record_outcome(MODEL_SETTLEMENT_METRIC, settled.state)
+        return CapacityRelease(
+            reservation_id=routing.reservation_id,
+            call_attempt_id=call_attempt_id,
+            epoch=epoch,
+            state=settled.state,
+            released=settled.released,
+        )
 
-    async def ensure_lease_held(
-        self, *, tenant_id: str, call_attempt_id: uuid.UUID, epoch: int, lease_owner: str
-    ) -> None:
-        """执行前的失约核验：租约被结算/接管/过期即 `MODEL_CALL_LEASE_LOST`（停手）。"""
-        async with self._session_factory_provider()() as session:
-            store = self._store_factory(session)
-            lease = await store.read_lease(tenant_id=tenant_id, call_attempt_id=call_attempt_id)
-            now = await store.database_clock()
-        if lease is None or lease.epoch != epoch or lease.lease_owner != lease_owner:
-            record_outcome(MODEL_LEASE_LOST_METRIC, "execute")
-            raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
-        if lease.state != "ACTIVE" or lease.lease_until <= now:
-            record_outcome(MODEL_LEASE_LOST_METRIC, "execute")
-            raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
-
-    async def _advance(
+    async def mark_unknown(
         self,
         *,
         tenant_id: str,
         call_attempt_id: uuid.UUID,
         epoch: int,
         lease_owner: str,
-        plan: _CapacityPlan,
+        routing: ReservationRouting | None = None,
+        audit: AuditCallback | None = None,
     ) -> CapacityRelease:
-        async with self._session_factory_provider()() as session, session.begin():
-            release = await _advance_transition(
-                self._store_factory(session),
+        store = self._store()
+        resolved = await self._resolve_routing(
+            store,
+            tenant_id=tenant_id,
+            call_attempt_id=call_attempt_id,
+            routing=routing,
+            reservation_id=None,
+        )
+        try:
+            return await self._settle_unknown_flow(
+                store=store,
                 tenant_id=tenant_id,
                 call_attempt_id=call_attempt_id,
                 epoch=epoch,
                 lease_owner=lease_owner,
-                plan=plan,
+                routing=resolved,
+                audit=audit,
             )
-        # 结算结局按**结果状态**计数：UNKNOWN（保留占用）与 SETTLED 是不同样本。
-        record_outcome(MODEL_SETTLEMENT_METRIC, _settlement_status(release.state))
-        return release
+        except EvidenceRejected as exc:
+            raise _map_evidence_error(exc) from exc
+        except (ModelControlRejected, ModelControlUnavailable) as exc:
+            raise _map_control_error(exc) from exc
+
+    async def release_unsent(
+        self,
+        *,
+        tenant_id: str,
+        call_attempt_id: uuid.UUID,
+        epoch: int,
+        lease_owner: str,
+        routing: ReservationRouting | None = None,
+        audit: AuditCallback | None = None,
+    ) -> CapacityRelease:
+        settlement = ModelCallSettlement(
+            epoch=epoch, lease_owner=lease_owner, outcome="NOT_SENT"
+        )
+        return await self.settle(
+            tenant_id=tenant_id,
+            call_attempt_id=call_attempt_id,
+            settlement=settlement,
+            routing=routing,
+            audit=audit,
+        )
+
+    async def sweep_expired(
+        self, *, tenant_id: str, limit: int = EXPIRED_SWEEP_LIMIT
+    ) -> Any:
+        """Leader SWEEP (TASK-008): reconcile terminal evidence and mark expired UNKNOWN."""
+        from .model_control_sweep import ModelControlSweep
+
+        sweep = ModelControlSweep(
+            self._sessions, redis_store=self._redis_store, limit=limit
+        )
+        return await sweep.sweep_tenant(tenant_id, limit=limit)
+
+    async def _resolve_routing(
+        self,
+        store: ModelControlRedisStore,
+        *,
+        tenant_id: str,
+        call_attempt_id: uuid.UUID,
+        routing: ReservationRouting | None,
+        reservation_id: uuid.UUID | None,
+    ) -> ReservationRouting:
+        if routing is not None:
+            if routing.call_attempt_id != call_attempt_id:
+                raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
+            return routing
+        if reservation_id is not None:
+            resolved = await store.get_routing(tenant_id, reservation_id)
+            if resolved is None:
+                raise AppError(ErrorCode.COMMON_NOT_FOUND)
+            if resolved.call_attempt_id != call_attempt_id:
+                raise AppError(ErrorCode.MODEL_CALL_LEASE_LOST)
+            return resolved
+        resolved = await store.get_lease_routing(tenant_id, call_attempt_id)
+        if resolved is None:
+            resolved = await self._routing_from_evidence(tenant_id, call_attempt_id)
+        return resolved
+
+    async def _routing_from_evidence(
+        self, tenant_id: str, call_attempt_id: uuid.UUID
+    ) -> ReservationRouting:
+        async with self._sessions()() as session:
+            row = await session.scalar(
+                sa.select(ModelCallEvidence).where(
+                    ModelCallEvidence.tenant_id == tenant_id,
+                    ModelCallEvidence.id == call_attempt_id,
+                    ModelCallEvidence.is_deleted.is_(False),
+                )
+            )
+        if row is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        return ReservationRouting(
+            call_attempt_id=row.id,
+            reservation_id=row.reservation_id,
+            owner_type=cast(Literal["RUN", "MEMORY_JOB", "PROBE", "TASK"], row.owner_type),
+            owner_id=row.owner_id,
+            workload=cast(Literal["INTERACTIVE", "BACKGROUND", "PROBE"], row.workload),
+            model_id=row.model_id,
+            policy_hash="0" * 64,
+            deployment_id=row.deployment_id,
+            credential_id=row.credential_id,
+            credential_revision=row.credential_revision,
+            key_resource_id=row.key_resource_id,
+            quota_group_id=row.quota_group_id,
+            task_actor_user_id=row.task_actor_user_id,
+            task_execution_id=row.owner_id if row.owner_type == "TASK" else None,
+        )
+
+
+def _workload_of(
+    request: ModelCapacityReservationRequest | None, grant: ReserveGrant | None
+) -> str:
+    if request is not None:
+        return request.workload
+    if grant is not None:
+        return str(grant.routing.workload)
+    return "UNKNOWN"
+
+
+def _releases_capacity(settlement: ModelCallSettlement) -> bool:
+    if settlement.outcome == "UNKNOWN":
+        return False
+    return bool(settlement.can_release_capacity)
+
+
+def _usage_from_row(row: EvidenceRecord) -> ModelTokenUsage | None:
+    if row.input_tokens is None:
+        return None
+    return ModelTokenUsage(
+        input_tokens=row.input_tokens, output_tokens=row.output_tokens or 0
+    )
+
+
+ModelCapacityService = ModelControlService
+
+
+__all__ = [
+    "CapacityRelease",
+    "CapacityRenewal",
+    "CapacityReservation",
+    "EXPIRED_SWEEP_LIMIT",
+    "EXPIRED_SWEEP_LIMIT_MAX",
+    "INITIAL_LEASE_EPOCH",
+    "ModelCapacityService",
+    "ModelControlService",
+    "PROBE_LEASE_OWNER",
+    "PoolLockGate",
+    "QUOTA_WINDOW_SECONDS",
+    "TASK_LEASE_OWNER_PREFIX",
+    "default_model_control_store",
+    "process_pool_lock_gate",
+]

@@ -781,3 +781,38 @@ class TestVocabulary:
             "TASK_ACCESS_DENIED",
         ):
             assert getattr(ErrorCode, name) == name
+
+
+def test_schedule_preview_dependency_labels_default_and_roundtrip() -> None:
+    from muad_contracts import SchedulePreview
+
+    base: dict[str, Any] = {
+        "mode": "SKILL",
+        "payload": {
+            "kind": "SKILL_PLAN",
+            "skill_id": str(uuid.uuid4()),
+            "input": {},
+            "argv": [],
+            "window": {"kind": "DAY", "offset": 0},
+        },
+        "session_target": "isolated",
+        "what": "生成日报",
+        "effective_name": "日报任务",
+        "recurrence": {"kind": "CRON", "cron": "0 9 * * *", "timezone": "Asia/Shanghai"},
+        "first_fire_at": NOW,
+        "timezone": "Asia/Shanghai",
+        "delivery": "NONE",
+        "destination": {"kind": "NONE"},
+        "dependencies": ["SKILL:a"],
+    }
+    preview = SchedulePreview.model_validate(base)
+    assert preview.dependency_labels == []
+    assert preview.model_dump(mode="json")["dependency_labels"] == []
+
+    labelled = SchedulePreview.model_validate(
+        {**base, "dependency_labels": ["客户周报", "MCP CRM 查询"]}
+    )
+    assert labelled.dependency_labels == ["客户周报", "MCP CRM 查询"]
+    assert SchedulePreview.model_validate(
+        labelled.model_dump(mode="json")
+    ).dependency_labels == labelled.dependency_labels

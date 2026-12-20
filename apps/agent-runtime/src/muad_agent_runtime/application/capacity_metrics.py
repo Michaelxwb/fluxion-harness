@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
+import sqlalchemy as sa
 from muad_common.db_counters import db_stage_scope
 from muad_logging import get_logger
 from sqlalchemy import func, select
@@ -55,65 +56,88 @@ class CapacityGauges:
     admission_waiting: int
 
 
-async def read_capacity_gauges(
-    factory: SessionFactory, *, tenant_id: str
-) -> CapacityGauges:
+async def _read_gauges_row(factory: SessionFactory, tenant_id: str) -> sa.Row[Any]:
     age_expr = func.extract(
-        "epoch", func.now() - func.coalesce(RunRecord.queued_at, RunRecord.create_time)
+        "epoch",
+        func.statement_timestamp()
+        - func.coalesce(RunRecord.queued_at, RunRecord.create_time),
     )
-    async with factory() as session:
-        queue_rows = await session.execute(
-            select(RunRecord.queue_stage, func.count(), func.max(age_expr))
-            .where(
-                RunRecord.tenant_id == tenant_id,
-                RunRecord.is_deleted.is_(False),
-                RunRecord.status.in_(ACTIVE_RUN_STATUSES),
-                RunRecord.queue_stage.in_(QUEUE_STAGES),
-            )
-            .group_by(RunRecord.queue_stage)
-        )
-        queue_depth = {stage: 0 for stage in QUEUE_STAGES}
-        oldest = {stage: 0.0 for stage in QUEUE_STAGES}
-        for stage, count, max_age in queue_rows:
-            queue_depth[str(stage)] = int(count or 0)
-            oldest[str(stage)] = float(max_age or 0.0)
-        inflight = await session.scalar(
-            select(func.count())
-            .select_from(RunRecord)
-            .where(
-                RunRecord.tenant_id == tenant_id,
-                RunRecord.is_deleted.is_(False),
+    active = RunRecord.status.in_(ACTIVE_RUN_STATUSES)
+    columns: list[Any] = []
+    for stage in QUEUE_STAGES:
+        stage_condition = sa.and_(active, RunRecord.queue_stage == stage)
+        columns.append(func.count().filter(stage_condition).label(f"count_{stage}"))
+        columns.append(func.max(age_expr).filter(stage_condition).label(f"age_{stage}"))
+    columns.append(
+        func.count()
+        .filter(
+            sa.and_(
                 RunRecord.status == "RUNNING",
                 RunRecord.queue_stage.is_(None),
             )
         )
-        open_runs = await session.scalar(
-            select(func.count())
-            .select_from(RunRecord)
-            .where(
-                RunRecord.tenant_id == tenant_id,
-                RunRecord.is_deleted.is_(False),
-                RunRecord.status.in_(ACTIVE_RUN_STATUSES),
+        .label("inflight")
+    )
+    columns.append(func.count().filter(active).label("open_runs"))
+    memory_sub = (
+        select(
+            MemoryConsolidationJob.status.label("state"),
+            func.count().label("job_count"),
+        )
+        .where(
+            MemoryConsolidationJob.tenant_id == tenant_id,
+            MemoryConsolidationJob.is_deleted.is_(False),
+        )
+        .group_by(MemoryConsolidationJob.status)
+        .subquery()
+    )
+    memory_json = (
+        select(
+            func.coalesce(
+                func.jsonb_object_agg(memory_sub.c.state, memory_sub.c.job_count),
+                sa.text("'{}'::jsonb"),
             )
         )
-        memory_rows = await session.execute(
-            select(MemoryConsolidationJob.status, func.count())
-            .where(
-                MemoryConsolidationJob.tenant_id == tenant_id,
-                MemoryConsolidationJob.is_deleted.is_(False),
-            )
-            .group_by(MemoryConsolidationJob.status)
+        .select_from(memory_sub)
+        .scalar_subquery()
+    )
+    columns.append(memory_json.label("memory_jobs"))
+    statement = (
+        select(*columns)
+        .select_from(RunRecord)
+        .where(
+            RunRecord.tenant_id == tenant_id,
+            RunRecord.is_deleted.is_(False),
         )
-        memory = {state: 0 for state in MEMORY_JOB_STATES}
-        for state, count in memory_rows:
+    )
+    async with factory() as session:
+        return (await session.execute(statement)).one()
+
+
+async def read_capacity_gauges(
+    factory: SessionFactory, *, tenant_id: str
+) -> CapacityGauges:
+    row = await _read_gauges_row(factory, tenant_id)
+    queue_depth: dict[str, int] = {}
+    oldest: dict[str, float] = {}
+    for index, stage in enumerate(QUEUE_STAGES):
+        queue_depth[stage] = int(row[index * 2] or 0)
+        oldest[stage] = float(row[index * 2 + 1] or 0.0)
+    offset = len(QUEUE_STAGES) * 2
+    inflight = int(row[offset] or 0)
+    open_runs = int(row[offset + 1] or 0)
+    raw_memory = row[offset + 2] or {}
+    memory = {state: 0 for state in MEMORY_JOB_STATES}
+    if isinstance(raw_memory, dict):
+        for state, count in raw_memory.items():
             if str(state) in memory:
                 memory[str(state)] = int(count or 0)
     stats = admission_gate_stats()
     return CapacityGauges(
         queue_depth=queue_depth,
         oldest_queue_age_sec=oldest,
-        execution_inflight=int(inflight or 0),
-        open_runs=int(open_runs or 0),
+        execution_inflight=inflight,
+        open_runs=open_runs,
         memory_jobs=memory,
         admission_inflight=stats.inflight,
         admission_waiting=stats.waiting,

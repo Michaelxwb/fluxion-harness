@@ -58,16 +58,16 @@ jobs:
       matrix:
         shard:
           - name: fast
-            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/contracts tests/frontend tests/architecture tests/agent_core tests/tools tests/test_*.py'
+            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/contracts tests/frontend tests/architecture tests/agent_core tests/tools tests/common tests/im_core tests/message_delivery tests/platform_sdk tests/skills tests/test_*.py'
           - name: runtime
             command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/agent_runtime tests/sdk'
           - name: console
-            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/gateway tests/console_auth tests/console_channel tests/console_internal tests/console_mcp tests/console_platform tests/console_skill tests/console_tasks tests/e2e'
+            command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/gateway tests/console_auth tests/console_channel tests/console_internal tests/console_mcp tests/console_platform tests/console_skill tests/console_tasks tests/im_connector tests/e2e'
           - name: worker
             command: 'uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/agent_worker && uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/capacity && uv run python -m pytest --tb=short -q -m "not capacity_load" --durations=30 tests/migrations'
     services:
       postgres:
-        image: postgres:16
+        image: postgres:15.5
         env:
           POSTGRES_USER: muad
           POSTGRES_PASSWORD: muad
@@ -82,7 +82,7 @@ jobs:
       # 全量测试里有大量用例要求真实 Redis（如 tests/agent_worker/test_worker_lifecycle.py 的
       # wakeup hint），缺了会直接红：`AssertionError: REDIS_URL 未配置或不可达：该用例需要真实 Redis`
       redis:
-        image: redis:7
+        image: redis:6.2.20
         ports:
           - 6379:6379
         options: >-
@@ -163,13 +163,17 @@ jobs:
             paths: "tests/acceptance/capacity"
           - name: task_schedule
             paths: "tests/acceptance/task_schedule"
+          - name: msswweb
+            paths: "tests/acceptance/msswweb"
+          - name: user_skill_sandbox
+            paths: "tests/acceptance/user_skill_sandbox"
           - name: redis_cluster
             paths: "tests/acceptance/redis_cluster"
           - name: rest
             paths: "tests/acceptance/attachment_round_trip tests/acceptance/audit_observability tests/acceptance/console_auth_flow tests/acceptance/overview tests/acceptance/security tests/acceptance/wecom_attachments tests/acceptance/test_*.py"
     services:
       postgres:
-        image: postgres:16
+        image: postgres:15.5
         env:
           POSTGRES_USER: muad
           POSTGRES_PASSWORD: muad
@@ -182,7 +186,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7
+        image: redis:6.2.20
         ports:
           - 6379:6379
         options: >-
@@ -227,6 +231,20 @@ jobs:
         run: uv run python scripts/clean_acceptance_claims.py
       - name: 预建干净检出缺失的 .data 挂载目录
         run: mkdir -p .data/artifacts .data/skill-cache
+      - name: 允许容器内 bwrap 创建用户命名空间（Ubuntu 24.04 AppArmor 限制）
+        if: matrix.shard.name == 'user_skill_sandbox'
+        run: |
+          # Ubuntu 24.04 默认限制无特权 user namespace，容器内 bwrap 会报
+          # "setting up uid map: Permission denied"；runner 是一次性环境，测试前放开。
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if sysctl -n kernel.unprivileged_userns_clone >/dev/null 2>&1; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+      - name: 构建 user_skill_sandbox 测试基础镜像（Python 3.12 + Node 24 + bwrap）
+        if: matrix.shard.name == 'user_skill_sandbox'
+        run: docker build --platform linux/amd64 -t fx-sandbox-test:local -f tests/acceptance/user_skill_sandbox/fixtures/sandbox_test/Dockerfile .
       - name: 启动真实 3M3R Redis Cluster
         if: matrix.shard.name == 'redis_cluster'
         run: ./scripts/ci/start_redis_cluster.sh

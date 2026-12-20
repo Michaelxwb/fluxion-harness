@@ -120,6 +120,19 @@ export function ModelPage() {
     setParams(DEFAULT_PARAMS);
   };
 
+  /** 刷新前提交最新筛选（含未回车的 keyword 草稿）；条件未变则按当前页重取。 */
+  const refreshList = (): void => {
+    if (
+      filters.keyword !== params.keyword ||
+      filters.enabled !== params.enabled ||
+      filters.last_test_status !== params.last_test_status
+    ) {
+      applyFilters();
+      return;
+    }
+    void reload();
+  };
+
   const openDetail = async (id: string): Promise<void> => {
     try {
       setDetailTab('basic');
@@ -252,7 +265,7 @@ export function ModelPage() {
                 onChange={(value) => applyFilter({ last_test_status: value ? String(value) : '' })}
               />
               <ListActionButton data-testid="reset-model" onClick={resetFilters} action="reset" />
-              <ListActionButton onClick={() => void reload()} action="refresh" />
+              <ListActionButton onClick={refreshList} action="refresh" />
             </>
           }
         />

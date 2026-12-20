@@ -15,6 +15,7 @@ Task 链上凭据解析的口径与 Run 链不同：
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -23,6 +24,10 @@ import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient, Response
 from muad_console_platform.infrastructure.db import get_session_factory
+from muad_console_platform.infrastructure.models.control import (
+    ModelDefinition,
+    ModelDeployment,
+)
 from muad_console_platform.infrastructure.settings import reset_settings_cache
 
 from console_internal.conftest import MODEL_API_KEY, MODEL_BASE_URL, TenantContext
@@ -40,6 +45,7 @@ class TaskExecution:
     actor_user_id: uuid.UUID
     agent_id: uuid.UUID
     frozen_model_id: uuid.UUID
+    frozen_summary_model_id: uuid.UUID | None = None
 
 
 @pytest.fixture(autouse=True)
@@ -63,15 +69,20 @@ async def _insert_execution(
     actor_user_id: uuid.UUID,
     agent_id: uuid.UUID,
     frozen_model_id: uuid.UUID,
+    frozen_summary_model_id: uuid.UUID | None = None,
     is_deleted: bool = False,
 ) -> TaskExecution:
     execution_id = uuid.uuid4()
-    snapshot = (
-        '{"schema_version": 4, "mode": "AGENTIC", "agent": {"id": "'
-        + str(agent_id)
-        + '"}, "model": {"id": "'
-        + str(frozen_model_id)
-        + '"}}'
+    model: dict[str, object] = {"id": str(frozen_model_id)}
+    if frozen_summary_model_id is not None:
+        model["summary_model"] = {"id": str(frozen_summary_model_id)}
+    snapshot = json.dumps(
+        {
+            "schema_version": 4,
+            "mode": "AGENTIC",
+            "agent": {"id": str(agent_id)},
+            "model": model,
+        }
     )
     async with get_session_factory()() as session:
         await session.execute(
@@ -100,6 +111,7 @@ async def _insert_execution(
         actor_user_id=actor_user_id,
         agent_id=agent_id,
         frozen_model_id=frozen_model_id,
+        frozen_summary_model_id=frozen_summary_model_id,
     )
 
 
@@ -240,6 +252,64 @@ async def test_task_execution_only_resolves_its_frozen_model(
     assert _error_code(response) == "TASK_ACCESS_DENIED"
 
 
+async def test_task_execution_resolves_its_frozen_summary_model(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    """摘要模型随快照冻结：允许解析它的成员凭据，但其他模型仍被拒绝。"""
+    async with get_session_factory()() as session:
+        summary_model = ModelDefinition(
+            tenant_id=tenant.tenant_id,
+            key=f"summary-{uuid.uuid4().hex[:8]}",
+            name="Summary Model",
+            protocol="OPENAI",
+            model_id="gpt-4o-mini",
+            provider_key="openai",
+            params_json={"max_tokens": 128},
+            enabled=True,
+        )
+        session.add(summary_model)
+        await session.flush()
+        deployment = ModelDeployment(
+            tenant_id=tenant.tenant_id,
+            key=f"summary-member-{uuid.uuid4().hex[:8]}",
+            model_id=summary_model.id,
+            credential_id=tenant.model_credential_id,
+            weight=1,
+        )
+        session.add(deployment)
+        await session.commit()
+    execution = await _insert_execution(
+        tenant_id=tenant.tenant_id,
+        actor_user_id=tenant.actor_user_id,
+        agent_id=tenant.agent_id,
+        frozen_model_id=tenant.model_id,
+        frozen_summary_model_id=summary_model.id,
+    )
+    try:
+        revision = await _credential_revision(tenant)
+        payload = _task_payload(tenant, execution, model_id=summary_model.id)
+        payload |= {
+            "deployment_id": str(deployment.id),
+            "credential_id": str(tenant.model_credential_id),
+            "expected_revision": revision,
+        }
+        response = await client.post(URL, json=payload, headers=_headers(tenant))
+        assert response.status_code == 200, response.text
+        model = response.json()["data"]["model"]
+        assert model["model_id"] == str(summary_model.id)
+        assert model["credential_revision"] == revision
+
+        foreign = await client.post(
+            URL,
+            json=_task_payload(tenant, execution, model_id=tenant.disabled_model_id),
+            headers=_headers(tenant),
+        )
+        assert foreign.status_code == 403
+        assert _error_code(foreign) == "TASK_ACCESS_DENIED"
+    finally:
+        await _delete_executions(tenant.tenant_id)
+
+
 async def test_deleted_task_execution_is_not_found(
     client: AsyncClient, tenant: TenantContext
 ) -> None:
@@ -290,3 +360,80 @@ async def test_run_execution_ref_keeps_its_audit_only_actor_semantics(
     )
     assert response.status_code == 200, response.text
     assert response.json()["data"]["model"]["api_key"] == MODEL_API_KEY
+
+
+async def test_invalid_summary_identity_does_not_break_valid_main_model(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    execution = await _insert_execution(
+        tenant_id=tenant.tenant_id,
+        actor_user_id=tenant.actor_user_id,
+        agent_id=tenant.agent_id,
+        frozen_model_id=tenant.model_id,
+    )
+    try:
+        async with get_session_factory()() as session:
+            await session.execute(
+                sa.text(
+                    "UPDATE task.task_execution SET execution_snapshot_json = "
+                    "jsonb_set(execution_snapshot_json, '{model,summary_model}', "
+                    "'{\"id\": \"not-a-uuid\"}'::jsonb) WHERE id = :id"
+                ).bindparams(id=execution.id)
+            )
+            await session.commit()
+        revision = await _credential_revision(tenant)
+        response = await client.post(
+            URL,
+            json=_task_payload(tenant, execution, expected_revision=revision),
+            headers=_headers(tenant),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["model"]["api_key"] == MODEL_API_KEY
+    finally:
+        await _delete_executions(tenant.tenant_id)
+
+
+async def test_missing_main_identity_is_rejected_even_with_valid_summary_identity(
+    client: AsyncClient, tenant: TenantContext
+) -> None:
+    summary_model = ModelDefinition(
+        tenant_id=tenant.tenant_id,
+        key=f"summary-{uuid.uuid4().hex[:8]}",
+        name="Summary Model",
+        protocol="OPENAI",
+        model_id="gpt-4o-mini",
+        provider_key="openai",
+        params_json={"max_tokens": 128},
+        enabled=True,
+    )
+    async with get_session_factory()() as session:
+        session.add(summary_model)
+        await session.commit()
+    execution = await _insert_execution(
+        tenant_id=tenant.tenant_id,
+        actor_user_id=tenant.actor_user_id,
+        agent_id=tenant.agent_id,
+        frozen_model_id=tenant.model_id,
+        frozen_summary_model_id=summary_model.id,
+    )
+    try:
+        async with get_session_factory()() as session:
+            await session.execute(
+                sa.text(
+                    "UPDATE task.task_execution SET execution_snapshot_json = "
+                    "'{\"schema_version\": 4, \"mode\": \"AGENTIC\", "
+                    "\"model\": {\"summary_model\": {\"id\": \""
+                    + str(summary_model.id)
+                    + "\"}}}'::jsonb WHERE id = :id"
+                ).bindparams(id=execution.id)
+            )
+            await session.commit()
+        response = await client.post(
+            URL,
+            json=_task_payload(tenant, execution, model_id=summary_model.id),
+            headers=_headers(tenant),
+        )
+        assert response.status_code == 403, response.text
+        assert _error_code(response) == "TASK_ACCESS_DENIED"
+    finally:
+        await _delete_executions(tenant.tenant_id)

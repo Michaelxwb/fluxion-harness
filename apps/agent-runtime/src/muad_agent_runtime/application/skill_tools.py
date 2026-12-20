@@ -22,24 +22,27 @@ from muad_agent_core.sandbox import (
     WorkspaceError,
     WorkspaceLease,
     WorkspaceQuotaExceeded,
-    WorkspaceQuotaWarning,
     WorkspaceShellRequest,
     WorkspaceShellRunner,
     WorkspaceStore,
     WorkspaceUnavailable,
-    quota_warning_text,
 )
 from muad_agent_core.skill import (
     DraftShellError,
     DraftShellRequest,
     DraftShellRunner,
     OutputFile,
+    OutputRegistrationRecord,
+    OutputRegistrationReport,
     SkillExecutionError,
     SkillExecutionRequest,
     SkillExecutionResult,
     SkillExecutionStatus,
     SkillExecutor,
+    apply_output_report,
+    assess_skill_outputs,
     build_sandboxed_skill_executor,
+    output_registration_report,
 )
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import review_target
@@ -61,6 +64,7 @@ from muad_agent_core.tools import (
     skill_result_outcome,
 )
 from muad_agent_core.tools.outcome import BusinessStatus, FailureLayer
+from muad_agent_tools.shared.execute import execute_definition, workspace_result
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache, SkillArtifactCacheError
@@ -76,7 +80,6 @@ from muad_contracts import (
 from muad_contracts.egress_identity import egress_operation_key
 from muad_contracts.enums import OUTBOUND_CHANNELS
 from muad_contracts.skill_invocation import (
-    MAX_SKILL_ARGV_ITEMS,
     validate_skill_argv,
 )
 from muad_contracts.skill_results import SkillResultProfile, frozen_skill_result_contract
@@ -91,6 +94,7 @@ from muad_platform_sdk.skill_access import (
     SkillPlatformContext,
     collect_workspace_platform_sessions,
 )
+from muad_platform_sdk.workspace_access import workspace_scope
 from muad_skill_sdk.skill_package import (
     SkillPackage,
     SkillPackageError,
@@ -134,7 +138,6 @@ SEARCH_SKILL_RESOURCE_TOOL = "search_skill_resource"
 EXECUTE_SKILL_TOOL = "execute_skill"
 SEARCH_SKILLS_TOOL = "search_skills"
 EXECUTE_TOOL = "execute"
-SESSION_MANAGER_LIST_COMMAND = "session-manager list-platforms"
 LOAD_SKILL_DESCRIPTION = (
     "Load a skill manifest, its SKILL.md instructions and a bounded resource index. "
     "Use read_skill_resource or search_skill_resource for references."
@@ -161,14 +164,6 @@ SKILL_RESOURCE_NOT_FOUND = "SKILL_RESOURCE_NOT_FOUND"
 SKILL_EXECUTION_FAILED = "SKILL_EXECUTION_FAILED"
 BACKGROUND_SUBMIT_FAILED = "BACKGROUND_SUBMIT_FAILED"
 _STRING_SCHEMA: Mapping[str, Any] = {"type": "string"}
-_OBJECT_SCHEMA: Mapping[str, Any] = {"type": "object"}
-_ARGV_SCHEMA: Mapping[str, Any] = {
-    "type": "array",
-    "items": {"type": "string"},
-    "maxItems": MAX_SKILL_ARGV_ITEMS,
-    "description": "Script arguments in order, preserving spaces and repeated flags as separate items.",
-}
-_NUMBER_SCHEMA: Mapping[str, Any] = {"type": "number", "exclusiveMinimum": 0}
 _CATALOG_RESOURCE_KEY = "skills:catalog"
 logger = get_logger(__name__)
 
@@ -428,117 +423,17 @@ class SkillToolSet:
             return frozenset({"workspace"})
         return frozenset({"execute"})
 
-    def _execute_targets(self) -> dict[str, set[str]]:
-        allowed = {
-            "skill": {"target", "skill_key", "input", "argv", "timeout_sec"},
-            "draft": {"target", "draft_id", "command", "cwd", "timeout_sec", "reset_data"},
-            "workspace": {"target", "command", "cwd", "timeout_sec", "platforms"},
-        }
-        if not self._skills:
-            del allowed["skill"]
-        if self._draft_shell is None or self._draft_shell_context is None:
-            del allowed["draft"]
-        if self._workspace_shell is None or self._workspace_shell_context is None:
-            del allowed["workspace"]
-        return allowed
-
-    async def execute(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
-        target = arguments.get("target")
-        allowed = self._execute_targets()
-        if not isinstance(target, str) or target not in allowed:
-            targets = ", ".join(allowed)
-            raise ToolError("COMMON_VALIDATION_ERROR", f"Available execution targets: {targets or 'none'}")
-        unsupported = sorted(set(arguments) - allowed[target])
-        if unsupported:
-            # 键名必须回给模型：只说"不匹配"会让它挨个换形状重试，永远猜不到是多带了哪个键。
-            raise ToolError(
-                "COMMON_VALIDATION_ERROR",
-                f"parameters do not match execution target: target={target} cannot use "
-                f"{', '.join(unsupported)}; accepted: {', '.join(sorted(allowed[target]))}",
-            )
-        payload = {key: value for key, value in arguments.items() if key != "target"}
-        if target == "skill":
-            return await self.execute_skill(payload, call=call)
-        if target == "draft":
-            return await self.skill_draft_shell(payload, call=call)
-        return await self.workspace_shell(payload, call=call)
-
     def _execute_definition(self) -> ToolDefinition:
-        targets = self._execute_targets()
-        properties = {
-            "target": {"type": "string", "enum": list(targets)},
-            "skill_key": _STRING_SCHEMA, "input": _OBJECT_SCHEMA, "argv": _ARGV_SCHEMA,
-            "draft_id": _STRING_SCHEMA, "command": _STRING_SCHEMA, "cwd": _STRING_SCHEMA,
-            "timeout_sec": _NUMBER_SCHEMA, "reset_data": {"type": "boolean"},
-            "platforms": {"type": "array", "items": _STRING_SCHEMA, "minItems": 1},
-        }
-        keys = {key for fields in targets.values() for key in fields}
-        schema = _input_schema({key: val for key, val in properties.items() if key in keys}, ("target",))
-        capabilities = {
-            "skill": ToolCapability.SKILL_EXECUTE,
-            "workspace": ToolCapability.WORKSPACE,
-            "draft": ToolCapability.DRAFT,
-        }
-        return ToolDefinition(
-            name=EXECUTE_TOOL,
-            description=self._execute_description(
-                targets,
-                platform_sessions=bool(self._platform_context and self._platform_context.service_token),
-            ),
-            input_schema=schema,
-            effect=ToolEffect.EXTERNAL,
+        return execute_definition(
+            skill=self.execute_skill if self._skills else None,
+            draft=self.skill_draft_shell if self._draft_shell and self._draft_shell_context else None,
+            workspace=self.workspace_shell
+            if self._workspace_shell and self._workspace_shell_context
+            else None,
+            platforms=bool(self._platform_context and self._platform_context.service_token),
             write_targets=self._execute_write_targets,
-            handler=self.execute,
-            capabilities=frozenset(capabilities[target] for target in targets),
             retry_safety=self._async_retry_safety,
         )
-
-    @staticmethod
-    def _execute_description(targets: Mapping[str, set[str]], *, platform_sessions: bool) -> str:
-        descriptions = {
-            "skill": (
-                "Execute a skill with target=skill, skill_key, JSON input and optional literal argv. "
-                "SYNC skills accept timeout_sec. ASYNC skills return a background task receipt; "
-                "their results appear in the task center and are delivered to the conversation. "
-                "For an ASYNC skill, present the resolved argument summary and ask the user to "
-                "confirm with ask_user before calling execute; call it only after the user agrees. "
-                "Once the user has confirmed the summary, call execute immediately; do not ask for "
-                "another confirmation, even if you fill in optional defaults. "
-                "Invalid arguments return a fixable error before any task is created. "
-                "For instructions-only or MCP-only skills, load the skill and use its MCP tools directly. "
-                "A skill's scripts can use session-manager get-state for platforms in its manifest."
-            ),
-            "draft": (
-                "Test a draft copy with target=draft, draft_id and command. "
-                "Writes are revision-checked. SKILL_DATA_DIR persists and reset_data clears draft test data. "
-                "SKILL_OUTPUT_DIR is temporary."
-            ),
-            "workspace": (
-                "Run a command in the user's workspace with target=workspace and command. "
-                "Workspace files are shared across this user's runs for the agent. "
-                "For a complete user artifact, write the desired format directly to a workspace file. "
-                "Keep stdout bounded and use the generated file when stdout is truncated."
-            ),
-        }
-        parts = [descriptions[target] for target in targets]
-        if "workspace" in targets and platform_sessions:
-            parts.append(
-                "session-manager is a workspace CLI. For a platform session status request, call "
-                f'execute with target=workspace and command="{SESSION_MANAGER_LIST_COMMAND}". '
-                "Omit platforms to check all authorized sessions. "
-                "If the user names platforms, pass those keys. "
-                "Report each platform's status. For a state file or an explicit refresh, pass platforms and "
-                "run session-manager get-state --platform <key> or session-manager refresh --platform <key>."
-            )
-        if "draft" in targets and "workspace" in targets:
-            parts.append("Test draft code with target=draft. Do not write under skill-drafts/ in workspace.")
-        parts.append(
-            "Tool output may report a failure even when the command exits successfully. "
-            "Use a corrected invocation supplied by a tool error when it serves the user's request. "
-            "Explain unresolved failures to the user and avoid repeating the failed call unchanged."
-        )
-        parts.append("Platform access is fail-closed. Do not output credentials.")
-        return " ".join(parts)
 
     async def load_skill(self, arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
         skill = self._require_skill(arguments)
@@ -761,7 +656,7 @@ class SkillToolSet:
             raise ToolError(exc.code, exc.message) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result, context.locale)
+        return workspace_result(result, context.locale)
 
     def _workspace_session_context(self) -> SkillPlatformContext | None:
         if self._platform_context is None:
@@ -794,14 +689,7 @@ class SkillToolSet:
         if runner is None or context is None or platform is None:
             raise ToolError("WORKSPACE_UNAVAILABLE", "platform workspace is not configured")
         try:
-            keys = arguments.get("platforms")
-            if not isinstance(keys, list) or not keys or any(
-                not isinstance(key, str) or not key.strip() for key in keys
-            ):
-                raise SkillToolError(
-                    ErrorCode.COMMON_VALIDATION_ERROR.value, "platforms must be a non-empty list"
-                )
-            selected = tuple(dict.fromkeys(key.strip() for key in keys))
+            selected = tuple(arguments["platforms"])
             platform = replace(platform, platform_keys=selected, authorize_selection=True)
             timeout_sec = _optional_timeout(arguments, limit=self._timeout_sec)
             platform, broker = await self._workspace_platform_scope(platform, call_id, timeout_sec)
@@ -849,7 +737,7 @@ class SkillToolSet:
             raise ToolError(code, str(exc)) from exc
         except ValueError as exc:
             raise ToolError(ErrorCode.COMMON_VALIDATION_ERROR.value, str(exc)) from exc
-        return _workspace_result(result, context.locale)
+        return workspace_result(result, context.locale)
 
     async def _workspace_platform_scope(
         self, platform: SkillPlatformContext, call_id: str, timeout_sec: float,
@@ -857,15 +745,7 @@ class SkillToolSet:
         host = self._egress
         if host is None:
             return platform, self._trace_broker(timeout_sec)
-        invocation = await host.host_invocation(
-            operation_key=egress_operation_key("TOOL_CALL", call_id), skill_key="workspace_shell",
-        )
-        broker = host.broker(
-            invocation, deadline_seconds=timeout_sec, load_platform_base_urls=self._load_platform_base_urls,
-        )
-        return replace(platform, transport_factory=lambda verify: host.transport(
-            invocation, verify=verify, on_limit=broker.note_limit,
-        )), broker
+        return await workspace_scope(platform, host, call_id, timeout_sec, self._load_platform_base_urls)
 
     def _trace_broker(self, timeout_sec: float) -> InvocationEgressBroker | None:
         if self._trace_observer is None:
@@ -1187,7 +1067,15 @@ class SkillToolSet:
                 timeout_sec=timeout_sec,
             )
             self._record_execution(skill, result)
-            return _skill_tool_result(result, await self._register_outputs(result))
+            return _skill_tool_result(
+                result,
+                await self._register_outputs(
+                    result,
+                    workspace_dir=lease.workspace_dir if lease is not None else self._workspace_dir,
+                    execution_id=execution_id,
+                ),
+                call_id=call_id,
+            )
         finally:
             if lease is not None:
                 await self._release_execution_workspace(lease)
@@ -1318,15 +1206,7 @@ class SkillToolSet:
     async def _release_execution_workspace(self, lease: WorkspaceLease) -> None:
         assert self._workspace_store is not None
         try:
-            await self._workspace_store.refresh_usage(lease)
-        except Exception as exc:  # noqa: BLE001 - 统计失败不得覆盖执行结果
-            logger.warning(
-                "skill_workspace_usage_refresh_failed execution_id=%s error=%s",
-                lease.execution_id,
-                type(exc).__name__,
-            )
-        try:
-            await self._workspace_store.release(lease)
+            await self._workspace_store.finish(lease)
         except Exception as exc:  # noqa: BLE001 - 释放失败不得覆盖执行结果
             logger.warning(
                 "skill_workspace_release_failed execution_id=%s error=%s",
@@ -1338,7 +1218,11 @@ class SkillToolSet:
         labels = {"source": str(skill.source)}
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
         record_latency(SKILL_EXECUTION_DURATION_SECONDS, result.duration_ms / 1000.0, labels)
-        if result.output_notice in {"SKILL_OUTPUT_PATH_INVALID", "SANDBOX_OUTPUT_LIMIT"}:
+        if result.output_notice in {
+            "SKILL_OUTPUT_PATH_INVALID",
+            "SANDBOX_OUTPUT_LIMIT",
+            "SKILL_STDOUT_LIMIT",
+        }:
             metric = (
                 SKILL_OUTPUT_PATH_INVALID_METRIC
                 if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"
@@ -1361,7 +1245,27 @@ class SkillToolSet:
             },
         )
 
-    async def _register_outputs(self, result: SkillExecutionResult) -> list[dict[str, Any]]:
+    async def _register_outputs(
+        self,
+        result: SkillExecutionResult,
+        *,
+        workspace_dir: Path | None = None,
+        execution_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        assessment = assess_skill_outputs(result)
+        registrar = self._output_registrar
+        workspace = result.workspace_dir or workspace_dir
+        managed_dir = ""
+        if workspace_dir is not None and execution_id:
+            managed_dir = f"outputs/{execution_id}"
+        mark = getattr(type(registrar), "mark_skill_execution", None)
+        if callable(mark) and managed_dir:
+            mark(
+                registrar,
+                managed_dir,
+                registerable=assessment.registerable,
+                reason=result.output_notice or assessment.reason,
+            )
         entries: list[dict[str, Any]] = []
         for output in result.outputs:
             entry: dict[str, Any] = {
@@ -1370,18 +1274,106 @@ class SkillToolSet:
                 "checksum": output.checksum,
                 "artifact_id": None,
             }
-            if self._output_registrar is not None and result.output_notice is None:
+            workspace_relative = _workspace_relative_output_path(
+                workspace, output, managed_dir=managed_dir
+            )
+            if not assessment.registerable:
+                reason = result.output_notice or assessment.reason
+                entry["error"] = reason
+                self._record_rejected_path(
+                    result, output, reason, workspace_relative=workspace_relative
+                )
+                logger.warning(
+                    "skill_output_registration_rejected path=%s reason=%s notice=%s",
+                    output.relative_path,
+                    assessment.reason,
+                    result.output_notice,
+                )
+            elif registrar is None:
+                entry["error"] = "OUTPUT_REGISTRATION_UNAVAILABLE"
+                self._record_rejected_path(
+                    result,
+                    output,
+                    "OUTPUT_REGISTRATION_UNAVAILABLE",
+                    workspace_relative=workspace_relative,
+                )
+                logger.warning(
+                    "skill_output_registration_unavailable path=%s",
+                    output.relative_path,
+                )
+            else:
+                allow = getattr(type(registrar), "allow_output", None)
+                if callable(allow) and workspace_relative:
+                    allow(registrar, workspace_relative, output.checksum)
                 try:
-                    entry["artifact_id"] = await self._output_registrar.register(output)
+                    register_skill = getattr(
+                        type(registrar), "register_skill_output", None
+                    )
+                    if callable(register_skill) and workspace_relative:
+                        entry["artifact_id"] = await register_skill(
+                            registrar,
+                            output,
+                            workspace_relative_path=workspace_relative,
+                        )
+                    else:
+                        entry["artifact_id"] = await registrar.register(output)
+                    entry["version"] = 1
                 except Exception as exc:  # noqa: BLE001 - 登记失败必须可见，不能吞掉
-                    entry["error"] = str(getattr(exc, "code", type(exc).__name__))
+                    error = str(getattr(exc, "code", type(exc).__name__))
+                    entry["error"] = error
+                    self._record_rejected_path(
+                        result, output, error, workspace_relative=workspace_relative
+                    )
                     logger.warning(
                         "skill_output_registration_failed path=%s error=%s",
                         output.relative_path,
-                        entry["error"],
+                        error,
                     )
             entries.append(entry)
         return entries
+
+    def _record_rejected_path(
+        self,
+        result: SkillExecutionResult,
+        output: OutputFile,
+        reason: str,
+        *,
+        workspace_relative: str = "",
+    ) -> None:
+        record = getattr(type(self._output_registrar), "record_rejected", None)
+        if not callable(record):
+            return
+        record(self._output_registrar, output.relative_path, reason)
+        workspace = result.workspace_dir
+        if not workspace_relative and workspace is not None:
+            try:
+                workspace_relative = output.path.relative_to(workspace).as_posix()
+            except ValueError:
+                workspace_relative = ""
+        if workspace_relative and workspace_relative != output.relative_path:
+            record(self._output_registrar, workspace_relative, reason)
+
+
+def _workspace_relative_output_path(
+    workspace: Path | None,
+    output: OutputFile,
+    *,
+    managed_dir: str = "",
+) -> str:
+    if workspace is not None:
+        try:
+            return (
+                output.path.resolve()
+                .relative_to(workspace.resolve())
+                .as_posix()
+            )
+        except (OSError, ValueError):
+            pass
+    if output.relative_path.startswith("outputs/"):
+        return output.relative_path
+    if managed_dir:
+        return f"{managed_dir}/{output.relative_path}"
+    return output.relative_path
 
 
 def _draft_shell_request(
@@ -1534,7 +1526,38 @@ def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
     return payload
 
 
-def _skill_tool_result(result: SkillExecutionResult, outputs: Sequence[Mapping[str, Any]]) -> ToolResult:
+def _registration_records(
+    outputs: Sequence[Mapping[str, Any]],
+) -> tuple[OutputRegistrationRecord, ...]:
+    return tuple(
+        OutputRegistrationRecord(
+            relative_path=str(entry.get("relative_path") or ""),
+            checksum=str(entry.get("checksum") or ""),
+            artifact_id=(
+                str(entry["artifact_id"]) if entry.get("artifact_id") else None
+            ),
+            version=str(entry["version"]) if entry.get("version") is not None else None,
+            error_code=(
+                str(entry["error"]) if entry.get("error") is not None else None
+            ),
+        )
+        for entry in outputs
+    )
+
+
+def _outcome_with_output_report(
+    outcome: ExecutionOutcome,
+    report: OutputRegistrationReport,
+) -> ExecutionOutcome:
+    return apply_output_report(outcome, report)
+
+
+def _skill_tool_result(
+    result: SkillExecutionResult,
+    outputs: Sequence[Mapping[str, Any]],
+    *,
+    call_id: str = "",
+) -> ToolResult:
     if result.platform_window_limited:
         return _window_limited_result(result, outputs)
     outcome = skill_result_outcome(
@@ -1548,8 +1571,21 @@ def _skill_tool_result(result: SkillExecutionResult, outputs: Sequence[Mapping[s
         business_conclusion=result.business_conclusion,
         result_error_code=result.result_error_code,
         execution_started=result.execution_started,
+        output_notice=result.output_notice,
+        profile_failure_cause=(
+            result.profile_failure_cause.value
+            if result.profile_failure_cause is not None
+            else None
+        ),
     )
-    return ToolResult(content=_execution_payload(result, outputs, outcome), outcome=outcome)
+    report = output_registration_report(
+        result, _registration_records(outputs), tool_call_id=call_id
+    )
+    outcome = _outcome_with_output_report(outcome, report)
+    return ToolResult(
+        content=_execution_payload(result, outputs, outcome, report=report),
+        outcome=outcome,
+    )
 
 
 def _window_limited_result(
@@ -1586,7 +1622,11 @@ def _execution_payload(
     result: SkillExecutionResult,
     outputs: Sequence[Mapping[str, Any]] = (),
     outcome: ExecutionOutcome | None = None,
+    *,
+    report: OutputRegistrationReport | None = None,
 ) -> str:
+    if report is None:
+        report = output_registration_report(result, _registration_records(outputs))
     payload: dict[str, Any] = {
         "status": result.status.value,
         "stdout": result.stdout,
@@ -1594,10 +1634,18 @@ def _execution_payload(
         "result": result.result,
         "duration_ms": result.duration_ms,
         "exit_code": result.exit_code,
-        "outputs": list(outputs),
+        "outputs": [dict(entry) for entry in outputs if entry.get("artifact_id")],
         "output_notice": result.output_notice,
         "output_truncated": result.output_truncated,
+        "required_count": report.required_count,
+        "all_required_registered": report.all_required_registered,
+        "registration_failures": [dict(item) for item in report.failures],
+        "artifact_refs": [item.as_payload() for item in report.artifact_refs],
     }
+    if result.profile_failure_cause is not None:
+        payload["profile_failure_cause"] = result.profile_failure_cause.value
+    if outcome is not None and outcome.evidence.diagnostic:
+        payload["diagnostic"] = dict(outcome.evidence.diagnostic)
     if outcome is not None and outcome.error_code:
         # 失败分类回给模型：只有 stderr 自然语言时，模型容易把同一调用原样重发。
         payload["error"] = {
@@ -1609,8 +1657,9 @@ def _execution_payload(
         payload["execution_status"] = result.execution_status.value
     if result.business_conclusion is not None:
         payload["business_status"] = result.business_conclusion.value
-    if result.result_error_code is not None:
-        payload["error_code"] = result.result_error_code
+    primary_code = outcome.error_code if outcome is not None else result.result_error_code
+    if primary_code is not None:
+        payload["error_code"] = primary_code
     if result.platform_sessions:
         payload["platform_sessions"] = result.platform_sessions
     return json.dumps(payload, ensure_ascii=False)
@@ -1670,32 +1719,6 @@ def _workspace_quota_error(exc: WorkspaceQuotaExceeded, locale: str) -> ToolErro
         _quota_text("workspace.quota_exceeded", exc.reason, used, limit, locale),
         detail=detail,
         diagnostic={"detail": detail},
-    )
-
-
-def _workspace_result(result: Any, locale: str) -> ToolResult:
-    payload: dict[str, Any] = {
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-        "exit_code": result.exit_code,
-        "duration_ms": result.duration_ms,
-        "changed_files": list(result.changed_files),
-        "output_truncated": result.output_truncated,
-    }
-    platform_sessions = getattr(result, "platform_sessions", None)
-    if platform_sessions:
-        payload["platform_sessions"] = platform_sessions
-    warning = getattr(result, "quota_warning", None)
-    if isinstance(warning, WorkspaceQuotaWarning):
-        payload["quota_warning"] = quota_warning_text(warning, locale)
-    return ToolResult(
-        content=json.dumps(payload, ensure_ascii=False),
-        outcome=shell_outcome(
-            stdout=result.stdout,
-            stderr=result.stderr,
-            exit_code=result.exit_code,
-            output_truncated=result.output_truncated,
-        ),
     )
 
 

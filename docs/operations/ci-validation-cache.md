@@ -167,9 +167,10 @@ CI 环境依赖的现行处理：
 - `tests/acceptance/redis_cluster`：CI 在 `acceptance (redis_cluster)` 和 `review-cache` job 内
   启动真实 3M3R Redis Cluster（单容器 6 进程，6391–6396），不 skip；集群不可达仍按
   `env_blocked` 失败。
-- `tests/acceptance/user_skill_sandbox`：需要带 bwrap 的测试镜像。GitHub runner 不提供该私有
-  镜像，CI 内由该域 `conftest.py` 在镜像不可用时明确 skip；本地有 `fx-sandbox-test:local` 或
-  显式 `MUAD_SKILL_EXECUTOR_*` 镜像时仍真实执行。
+- `tests/acceptance/user_skill_sandbox`：CI 的 acceptance 独立分片；该分片先用公开基础镜像构建
+  `fx-sandbox-test:local`（Python 3.12 + Node 24 + bwrap，见
+  `tests/acceptance/user_skill_sandbox/fixtures/sandbox_test/Dockerfile`），再由用例按其依赖缓存
+  构建探针镜像并真实执行；不再因 GitHub runner 无私有镜像而整域 skip。
 
 ## 8. 常见故障
 

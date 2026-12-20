@@ -329,14 +329,15 @@ async def load_human_answer(
     口径是"回答发生在最近 checkpoint 之后"：续接跑出新 checkpoint 后再次恢复（回收/重试）
     不会重复注入；没有新回答时返回 None，恢复按 checkpoint 继续但不注入用户消息。
     """
-    if task.last_checkpoint_id is None:
-        return None
     async with sessions() as session:
         checkpoint_at = await session.scalar(
-            select(TaskExecutionCheckpoint.create_time).where(
-                TaskExecutionCheckpoint.id == task.last_checkpoint_id,
+            select(TaskExecutionCheckpoint.create_time)
+            .where(
+                TaskExecutionCheckpoint.execution_id == task.id,
                 TaskExecutionCheckpoint.tenant_id == task.tenant_id,
             )
+            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
+            .limit(1)
         )
         if checkpoint_at is None:
             return None

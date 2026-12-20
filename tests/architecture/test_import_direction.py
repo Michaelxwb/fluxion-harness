@@ -55,3 +55,10 @@ def test_import_direction_detects_console_import_violation(tmp_path: Path) -> No
     roots = _imported_roots(violation)
     assert "muad_console_platform" in roots
     assert roots & APP_MODULES, "dependency-direction check must flag cross-layer app imports"
+
+
+def test_contracts_do_not_import_message_delivery() -> None:
+    for path in _python_files("packages/contracts"):
+        assert "muad_message_delivery" not in _imported_roots(path), (
+            f"{path.relative_to(ROOT)} imports muad_message_delivery"
+        )

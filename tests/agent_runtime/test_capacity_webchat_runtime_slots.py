@@ -69,7 +69,10 @@ from muad_agent_runtime.application.executor import (
     ExecutorRequest,
     RunExecutor,
 )
-from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+from muad_agent_runtime.application.ports import (
+    NullPlatformSettingsClient,
+    PlatformSettingsSnapshot,
+)
 from muad_agent_runtime.application.run_service import (
     RunService,
     reap_abandoned_runs,
@@ -78,8 +81,9 @@ from muad_agent_runtime.application.run_service import (
 from muad_agent_runtime.application.task_client import TaskSubmissionContext
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.model_dispatch_store import MemberRef
+from muad_agent_runtime.infrastructure.model_config_reader import MemberRef
 from muad_agent_runtime.infrastructure.models.runtime import (
+    CanonicalEvent,
     Conversation,
     RunRecord,
     RunSubmission,
@@ -191,7 +195,6 @@ async def _seed_claimable_run(
         session.add(conversation)
         await session.flush()
         snapshot = RuntimeSnapshot(
-            run_id=run_id,
             tenant_id=tenant_id,
             agent_revision=agent.revision,
             model_revision=model.revision,
@@ -993,9 +996,11 @@ async def test_continuation_keeps_frozen_model_pool_and_members(
     source = await _seed_claimable_run(factory)
     member = MemberRef(deployment_id=uuid.uuid4(), credential_id=uuid.uuid4(), weight=1)
     async with factory() as session, session.begin():
+        run = await session.get(RunRecord, source.run_id)
+        assert run is not None and run.snapshot_id is not None
         snapshot = (
             await session.scalars(
-                sa.select(RuntimeSnapshot).where(RuntimeSnapshot.run_id == source.run_id)
+                sa.select(RuntimeSnapshot).where(RuntimeSnapshot.id == run.snapshot_id)
             )
         ).one()
         snapshot.policy_json = snapshot_policy(
@@ -1044,3 +1049,526 @@ async def test_continuation_keeps_frozen_model_pool_and_members(
     assert request.pool is not None, "队列领取路径丢了冻结的 model_pool"
     assert request.model_members == (member,), request.model_members
     assert request.credentials_client is not None
+
+@pytest.mark.parametrize("mode", ["exhausted", "lost"])
+async def test_b232_heartbeat_stop_cancels_local_execution_and_releases_slot(
+    isolated_runtime: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+    from sqlalchemy.exc import OperationalError
+
+    factory = isolated_runtime
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
+    # 试验注入的失败等待执行器真正启动；预算必须覆盖准备阶段，不能用极小值把等待误判为耗尽。
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 5.0)
+    tenant_id, agent_id, user_id = f"slots-{uuid.uuid4().hex[:12]}", uuid.uuid4(), uuid.uuid4()
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class _BlockedExecutor:
+        async def run(self) -> AsyncIterator[ExecutorEvent]:
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+            if False:  # pragma: no cover - 保持 async generator 形状
+                yield ExecutorEvent(type="noop", data={})
+
+    async def _blocked_factory(request: ExecutorRequest) -> RunExecutor:
+        return _BlockedExecutor()
+
+    resolve = FakeResolveClient(response=_resolve_response(agent_id))
+    try:
+        async with factory() as session:
+            service = RunService(
+                session,
+                resolve,
+                INSTANCE,
+                NullPlatformSettingsClient(),
+                executor_factory=_blocked_factory,
+                supervisor=supervisor,
+            )
+            service._settings = service._settings.model_copy(
+                update={"run_heartbeat_sec": 0.02}
+            )
+            if mode == "exhausted":
+                async def _failing(_run: RunRecord) -> bool:
+                    await started.wait()
+                    raise OperationalError("UPDATE", {}, Exception("db down"))
+                service._renew_lease = _failing  # type: ignore[method-assign]
+            else:
+                async def _denied(_run: RunRecord) -> bool:
+                    await started.wait()
+                    return False
+                service._renew_lease = _denied  # type: ignore[method-assign]
+            started_run = await service.start(
+                _run_request(agent_id=agent_id, user_id=user_id, conversation_id=None),
+                tenant_id,
+            )
+            iterator = started_run.events
+            first = await anext(iterator)
+            assert first.type == "run.created"
+            await iterator.aclose()
+        async with asyncio.timeout(5):
+            await started.wait()
+        begin = asyncio.get_running_loop().time()
+        async with asyncio.timeout(5):
+            while supervisor.execution_count != 0:
+                await asyncio.sleep(0.01)
+        elapsed = asyncio.get_running_loop().time() - begin
+        assert elapsed < 1.5, f"心跳停止后本地执行/槽释放耗时应受固定预算约束：{elapsed:.3f}s"
+        assert stopped.is_set(), "取消后本地执行必须已经结束，槽才能释放"
+        state = await _run_state(factory, started_run.run_id)
+        assert state.status == "RUNNING", "心跳耗尽/失权不得写终态"
+        assert state.lease_owner == INSTANCE
+        async with factory() as session:
+            terminal_events = await session.scalar(
+                sa.select(sa.func.count())
+                .select_from(CanonicalEvent)
+                .where(
+                    CanonicalEvent.run_id == started_run.run_id,
+                    CanonicalEvent.event_type.in_(
+                        ("RUN_COMPLETED", "RUN_FAILED", "RUN_CANCELLED")
+                    ),
+                )
+            )
+            assert terminal_events == 0
+        # 之后必须由既有 Reaper 兜底 RUN_ABANDONED，而不是等待故障执行器自行收尾
+        from muad_agent_runtime.application.run_service import reap_abandoned_runs
+
+        async with factory() as session, session.begin():
+            row = await session.get(RunRecord, started_run.run_id)
+            assert row is not None
+            row.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        assert await reap_abandoned_runs(factory) >= 1
+        reaped = await _run_state(factory, started_run.run_id)
+        assert (reaped.status, reaped.lease_owner, reaped.error_code) == (
+            "FAILED",
+            None,
+            "RUN_ABANDONED",
+        )
+    finally:
+        await supervisor.close()
+
+
+async def test_continuation_heartbeat_covers_preparation(
+    isolated_runtime: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime.application import continuation_execution
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    factory = isolated_runtime
+    source = await _seed_claimable_run(factory)
+    original_process_settings = run_service_module.process_settings
+    settings = original_process_settings().model_copy(update={"run_heartbeat_sec": 0.02})
+    monkeypatch.setattr(run_service_module, "process_settings", lambda: settings)
+    original_renew = RunService._renew_lease
+    renewed = asyncio.Event()
+    events: list[str] = []
+
+    async def recording_renew(self: RunService, run: RunRecord) -> bool:
+        result = await original_renew(self, run)
+        events.append("renew")
+        renewed.set()
+        return result
+
+    async def fake_restore(
+        service: RunService,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        *,
+        heartbeat_task: asyncio.Task[None] | None = None,
+        lifecycle: object = None,
+    ) -> None:
+        assert heartbeat_task is not None and lifecycle is not None
+        events.append("prep_started")
+        await asyncio.wait_for(renewed.wait(), timeout=5)
+        events.append("prep_done")
+
+    async def _unused_factory(request: ExecutorRequest) -> RunExecutor:
+        raise AssertionError("fake restore must not build an executor")
+
+    monkeypatch.setattr(RunService, "_renew_lease", recording_renew)
+    monkeypatch.setattr(continuation_execution, "_restore_and_run", fake_restore)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    execute = continuation_executor(
+        FakeResolveClient(response=_resolve_response(source.agent_id)),
+        None,  # type: ignore[arg-type]
+        NullPlatformSettingsClient(),
+        supervisor,
+        _unused_factory,
+        instance_id=INSTANCE,
+    )
+    pump = ContinuationPump(
+        factory, supervisor, execute, instance_id=INSTANCE, lease_sec=60, poll_sec=0.05
+    )
+    try:
+        assert await pump.run_once() == 1
+        await _wait_until(lambda: supervisor.execution_count == 0)
+    finally:
+        await supervisor.close()
+
+    assert "prep_started" in events and "renew" in events and "prep_done" in events
+    assert events.index("prep_started") < events.index("renew") < events.index("prep_done")
+
+
+async def test_continuation_terminal_attempt_is_not_reclassified(
+    isolated_runtime: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime.application import continuation_execution
+
+    factory = isolated_runtime
+    source = await _seed_claimable_run(factory)
+    finalize_calls: list[str] = []
+    original_finalize = RunService._finalize_failed
+
+    async def recording_finalize(self: RunService, *args: Any, **kwargs: Any) -> Any:
+        finalize_calls.append("called")
+        return await original_finalize(self, *args, **kwargs)
+
+    async def fake_restore(
+        service: RunService,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        *,
+        heartbeat_task: asyncio.Task[None] | None = None,
+        lifecycle: Any = None,
+    ) -> None:
+        assert lifecycle is not None
+        assert lifecycle.claim_terminal_intent()
+        raise RuntimeError("terminal commit outcome already attempted")
+
+    async def _unused_factory(request: ExecutorRequest) -> RunExecutor:
+        raise AssertionError("fake restore must not build an executor")
+
+    monkeypatch.setattr(RunService, "_finalize_failed", recording_finalize)
+    monkeypatch.setattr(continuation_execution, "_restore_and_run", fake_restore)
+    supervisor = ExecutionSupervisor(max_concurrency=1)
+    execute = continuation_executor(
+        FakeResolveClient(response=_resolve_response(source.agent_id)),
+        None,  # type: ignore[arg-type]
+        NullPlatformSettingsClient(),
+        supervisor,
+        _unused_factory,
+        instance_id=INSTANCE,
+    )
+    pump = ContinuationPump(
+        factory, supervisor, execute, instance_id=INSTANCE, lease_sec=60, poll_sec=0.05
+    )
+    try:
+        assert await pump.run_once() == 1
+        await _wait_until(lambda: supervisor.execution_count == 0)
+    finally:
+        await supervisor.close()
+
+    assert finalize_calls == [], "已尝试过终态提交后外层不得再次结算"
+    state = await _run_state(factory, source.run_id)
+    assert state.status == "RUNNING"
+
+
+async def test_b232_wait_transitions_mark_active_yield_for_heartbeat_race(
+    isolated_runtime: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application.async_tools.continuation_service import (
+        ExecutionLifecycle,
+        bind_execution_lifecycle,
+        reset_execution_lifecycle,
+        try_wait,
+    )
+    from muad_agent_runtime.application.run_events import EventWriter
+
+    factory = isolated_runtime
+    source = await _seed_claimable_run(factory, with_skill=True)
+    claimed = await claim_continuation(
+        factory, instance_id=INSTANCE, lease_sec=60, run_id=source.run_id
+    )
+    assert claimed is not None
+    await reserve_operation(
+        factory,
+        _context(source),
+        skill=_context(source).skills[0],
+        input_data={},
+        call_id="call-yield",
+        completion_mode=CompletionMode.JOIN,
+    )
+    lifecycle = ExecutionLifecycle()
+    token = bind_execution_lifecycle(lifecycle)
+    try:
+        decision = await try_wait(
+            factory,
+            ExecutionIdentity.of(claimed),
+            RunnerCheckpoint(turns=1),
+            assistant_text="working",
+        )
+    finally:
+        reset_execution_lifecycle(token)
+    assert decision == WaitDecision.WAIT
+    assert lifecycle.active_yield is True
+
+    # BTR-C07：事务回滚时不能留下 active_yield 保护（否则后续心跳失权被误判为主动交还）。
+    rollback_source = await _seed_claimable_run(factory, with_skill=True)
+    rollback_claimed = await claim_continuation(
+        factory, instance_id=INSTANCE, lease_sec=60, run_id=rollback_source.run_id
+    )
+    assert rollback_claimed is not None
+    await reserve_operation(
+        factory,
+        _context(rollback_source),
+        skill=_context(rollback_source).skills[0],
+        input_data={},
+        call_id="call-rollback",
+        completion_mode=CompletionMode.JOIN,
+    )
+
+    async def fail_stage(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("stage write failed before commit")
+
+    monkeypatch.setattr(EventWriter, "append_run_stage", fail_stage)
+    rollback_lifecycle = ExecutionLifecycle()
+    token = bind_execution_lifecycle(rollback_lifecycle)
+    try:
+        with pytest.raises(RuntimeError, match="stage write failed"):
+            await try_wait(
+                factory,
+                ExecutionIdentity.of(rollback_claimed),
+                RunnerCheckpoint(turns=1),
+                assistant_text="working",
+            )
+    finally:
+        reset_execution_lifecycle(token)
+    assert rollback_lifecycle.active_yield is False
+    state = await _run_state(factory, rollback_source.run_id)
+    assert state.status == "RUNNING" and state.lease_owner == INSTANCE
+
+
+class _CapacitySettingsClient:
+    def __init__(self, *, revision: int, user_limit: int, tenant_limit: int) -> None:
+        self._snapshot = PlatformSettingsSnapshot(
+            revision=revision,
+            settings={
+                "capacity": {
+                    "max_open_runs_per_user": user_limit,
+                    "max_open_runs_per_tenant": tenant_limit,
+                    "queue_wait_timeout_sec": 60,
+                    "model_wait_timeout_sec": 30,
+                }
+            },
+        )
+
+    async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
+        return self._snapshot
+
+
+def _capacity_request(*, agent_id: uuid.UUID, user_id: uuid.UUID) -> RunRequest:
+    return RunRequest(
+        agent_id=agent_id,
+        platform_user_id=user_id,
+        conversation_id=None,
+        channel=ChannelContext(
+            type="WECOM", entry_id=ENTRY_ID, bot_id=f"capacity-{uuid.uuid4().hex[:8]}"
+        ),
+        message=MessageInput(id=f"msg-{uuid.uuid4()}", text="capacity"),
+    )
+
+
+async def _start_capacity_run(
+    factory: async_sessionmaker[AsyncSession],
+    settings_client: _CapacitySettingsClient,
+    supervisor: ExecutionSupervisor,
+    *,
+    tenant_id: str,
+    agent_id: uuid.UUID,
+    user_id: uuid.UUID,
+    failure_event: asyncio.Event,
+    events: dict[str, dict[uuid.UUID, asyncio.Event]],
+    immediate: bool,
+) -> uuid.UUID:
+    async def executor_factory(request: ExecutorRequest) -> RunExecutor:
+        run_id = request.run_context.run_id if request.run_context is not None else uuid.uuid4()
+        if immediate:
+            class _Immediate:
+                async def run(self) -> AsyncIterator[ExecutorEvent]:
+                    yield ExecutorEvent(
+                        type="runner.outcome",
+                        data={"status": "COMPLETED", "final_text": "ok"},
+                    )
+            return _Immediate()
+        started = events.setdefault("started", {}).setdefault(run_id, asyncio.Event())
+        stopped = events.setdefault("stopped", {}).setdefault(run_id, asyncio.Event())
+
+        class _Blocked:
+            async def run(self) -> AsyncIterator[ExecutorEvent]:
+                started.set()
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    stopped.set()
+                if False:  # pragma: no cover
+                    yield ExecutorEvent(type="noop", data={})
+
+        return _Blocked()
+
+    async with factory() as session:
+        service = RunService(
+            session,
+            FakeResolveClient(response=_resolve_response(agent_id)),
+            INSTANCE,
+            settings_client,
+            executor_factory=executor_factory,
+            supervisor=supervisor,
+        )
+        service._settings = service._settings.model_copy(
+            update={"run_heartbeat_sec": 0.02}
+        )
+        if not immediate:
+            from sqlalchemy.exc import OperationalError
+
+            async def _failing(_run: RunRecord) -> bool:
+                await failure_event.wait()
+                raise OperationalError("UPDATE", {}, Exception("db down"))
+
+            service._renew_lease = _failing  # type: ignore[method-assign]
+        started_run = await service.start(
+            _capacity_request(agent_id=agent_id, user_id=user_id),
+            tenant_id,
+        )
+    if immediate:
+        return started_run.run_id
+    async with asyncio.timeout(5):
+        while started_run.run_id not in events["started"]:
+            await asyncio.sleep(0.01)
+        await events["started"][started_run.run_id].wait()
+    return started_run.run_id
+
+
+async def test_b232_db_outage_releases_local_slots_but_user_admission_needs_reaper(
+    isolated_runtime: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+    from muad_api import AppError
+    from muad_api.error_codes import ErrorCode
+
+    factory = isolated_runtime
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.05)
+    settings_client = _CapacitySettingsClient(revision=1, user_limit=2, tenant_limit=3)
+    tenant_id = f"slots-{uuid.uuid4().hex[:12]}"
+    user_a = uuid.uuid4()
+    failure_event = asyncio.Event()
+    events: dict[str, dict[uuid.UUID, asyncio.Event]] = {"started": {}, "stopped": {}}
+    supervisor = ExecutionSupervisor(max_concurrency=3)
+    try:
+        a_runs = [
+            await _start_capacity_run(
+                factory, settings_client, supervisor, tenant_id=tenant_id,
+                agent_id=uuid.uuid4(), user_id=user_a, failure_event=failure_event,
+                events=events, immediate=False,
+            )
+            for _ in range(2)
+        ]
+        await _wait_until(lambda: all(events["started"][rid].is_set() for rid in a_runs))
+        failure_event.set()
+        await _wait_until(lambda: supervisor.execution_count == 0)
+        for run_id in a_runs:
+            assert events["stopped"][run_id].is_set()
+            state = await _run_state(factory, run_id)
+            assert state.status == "RUNNING" and state.lease_owner == INSTANCE
+
+        # ① 不同用户（有可用 PG 额度）在本地槽释放后可立即获得槽并完成。
+        user_b = uuid.uuid4()
+        b_id = await _start_capacity_run(
+            factory, settings_client, supervisor, tenant_id=tenant_id,
+            agent_id=uuid.uuid4(), user_id=user_b, failure_event=failure_event,
+            events=events, immediate=True,
+        )
+        b_final = await _wait_state(factory, b_id, lambda item: item.status == "COMPLETED", timeout=5)
+        assert b_final.status == "COMPLETED"
+
+        # ② 同一用户达到 USER 上限：即使本地槽空闲，在 Reaper 释放 PG 准入前仍被拒绝。
+        with pytest.raises(AppError) as denied:
+            await _start_capacity_run(
+                factory, settings_client, supervisor, tenant_id=tenant_id,
+                agent_id=uuid.uuid4(), user_id=user_a, failure_event=failure_event,
+                events=events, immediate=True,
+            )
+        assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+
+        async with factory() as session, session.begin():
+            rows = list(await session.scalars(sa.select(RunRecord).where(RunRecord.id.in_(a_runs))))
+            for row in rows:
+                row.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        from muad_agent_runtime.application.run_service import reap_abandoned_runs
+
+        assert await reap_abandoned_runs(factory) >= 1
+        a_retry = await _start_capacity_run(
+            factory, settings_client, supervisor, tenant_id=tenant_id,
+            agent_id=uuid.uuid4(), user_id=user_a, failure_event=failure_event,
+            events=events, immediate=True,
+        )
+        await _wait_state(factory, a_retry, lambda item: item.status == "COMPLETED", timeout=5)
+    finally:
+        await supervisor.close()
+
+
+async def test_b232_db_outage_releases_local_slots_but_tenant_admission_needs_reaper(
+    isolated_runtime: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+    from muad_api import AppError
+    from muad_api.error_codes import ErrorCode
+
+    factory = isolated_runtime
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.05)
+    settings_client = _CapacitySettingsClient(revision=1, user_limit=2, tenant_limit=2)
+    tenant_id = f"slots-{uuid.uuid4().hex[:12]}"
+    failure_event = asyncio.Event()
+    events: dict[str, dict[uuid.UUID, asyncio.Event]] = {"started": {}, "stopped": {}}
+    supervisor = ExecutionSupervisor(max_concurrency=2)
+    try:
+        stuck = [
+            await _start_capacity_run(
+                factory, settings_client, supervisor, tenant_id=tenant_id,
+                agent_id=uuid.uuid4(), user_id=uuid.uuid4(), failure_event=failure_event,
+                events=events, immediate=False,
+            )
+            for _ in range(2)
+        ]
+        await _wait_until(lambda: all(events["started"][rid].is_set() for rid in stuck))
+        failure_event.set()
+        await _wait_until(lambda: supervisor.execution_count == 0)
+        for run_id in stuck:
+            state = await _run_state(factory, run_id)
+            assert state.status == "RUNNING"
+
+        with pytest.raises(AppError) as denied:
+            await _start_capacity_run(
+                factory, settings_client, supervisor, tenant_id=tenant_id,
+                agent_id=uuid.uuid4(), user_id=uuid.uuid4(), failure_event=failure_event,
+                events=events, immediate=True,
+            )
+        assert denied.value.code == ErrorCode.RUN_CAPACITY_EXCEEDED
+
+        async with factory() as session, session.begin():
+            row = await session.get(RunRecord, stuck[0])
+            assert row is not None
+            row.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        from muad_agent_runtime.application.run_service import reap_abandoned_runs
+
+        assert await reap_abandoned_runs(factory) >= 1
+        fresh = await _start_capacity_run(
+            factory, settings_client, supervisor, tenant_id=tenant_id,
+            agent_id=uuid.uuid4(), user_id=uuid.uuid4(), failure_event=failure_event,
+            events=events, immediate=True,
+        )
+        await _wait_state(factory, fresh, lambda item: item.status == "COMPLETED", timeout=5)
+    finally:
+        await supervisor.close()

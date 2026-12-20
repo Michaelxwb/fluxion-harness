@@ -26,23 +26,22 @@ from typing import Any, cast
 import sqlalchemy as sa
 from muad_common import SharedSettings
 from muad_contracts import (
-    OUTBOUND_CHANNELS,
-    AttachmentRef,
     ControlOutboxStatus,
     DeliveryIntent,
-    DeliveryRequest,
     DeliveryRouteInput,
     HumanInteractionStatus,
     TaskStatus,
-    delivery_target_key,
     is_local_stream_channel,
     web_surface_channels_from_settings,
 )
 from muad_contracts.platform_settings import PlatformSettings, TaskSettings
 from muad_contracts.webchat_events import WebchatTaskResultRegistration
 from muad_logging import get_logger
-from sqlalchemy import CursorResult, false, or_, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from muad_message_delivery import (
+    HUMAN_KEY_PREFIX,
+    interaction_id_from_key,
+)
+from sqlalchemy import CursorResult, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -66,8 +65,8 @@ from ..infrastructure.models.task import (
     TaskSchedule,
     TaskScheduleRevision,
 )
+from ..infrastructure.wakeup_hint import WakeupListener
 from ..metrics import (
-    DELIVERY_ARTIFACT_GONE_METRIC,
     DELIVERY_ATTEMPT_METRIC,
     DELIVERY_FAILED_METRIC,
     DELIVERY_METRIC,
@@ -75,22 +74,12 @@ from ..metrics import (
     record_loop_tick,
     record_outcome,
 )
-from .artifact_client import ArtifactGoneError, ArtifactResolveClient, ArtifactResolveError
 from .client import (
-    DeliveryClientProtocol,
-    DeliveryResult,
     DeliveryTransportError,
     WebchatInboxClientProtocol,
     WebchatInboxReceipt,
 )
-from .messages import build_delivery_message, build_human_question_message, task_title
-from .records import (
-    HUMAN_KEY_PREFIX,
-    DeliveryKind,
-    DeliveryState,
-    human_delivery_key,
-    interaction_id_from_key,
-)
+from .records import DeliveryKind, DeliveryState
 
 logger = get_logger(__name__)
 
@@ -172,18 +161,14 @@ class DeliveryLoop:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
-        client: DeliveryClientProtocol,
         settings: SharedSettings | None = None,
-        resolver: ArtifactResolveClient | None = None,
         *,
         settings_client: PlatformSettingsClient | None = None,
         webchat_inbox: WebchatInboxClientProtocol | None = None,
         lease_owner: str | None = None,
+        wakeup: WakeupListener | None = None,
     ) -> None:
         self._session_factory = session_factory
-        self._client = client
-        #: 产物引用解析（TASK-006）：worker 只有不透明的 artifact_id，解析口径在 runtime 一处
-        self._resolver = resolver
         self._settings = settings or SharedSettings()
         self._settings_client: PlatformSettingsClient = (
             settings_client or NullPlatformSettingsClient()
@@ -195,6 +180,7 @@ class DeliveryLoop:
         #: 跨租户公平游标 `(该租户最早待投递记录的 create_time, tenant_id)`：每轮从这一格
         #: **之后**继续取，取空则回到开头。见 `_pending_tenants`。
         self._tenant_cursor: tuple[datetime, str] | None = None
+        self._wakeup = wakeup
 
     async def run_forever(self) -> None:
         """每轮最多连续投递 `delivery_batch_size` 条，积压时不再每 poll 间隔只发一条。"""
@@ -211,11 +197,13 @@ class DeliveryLoop:
                 record_loop_tick("worker.delivery", "failed")
             else:
                 record_loop_tick("worker.delivery", "ok")
-            await asyncio.sleep(self._settings.delivery_poll_interval_sec)
+            if self._wakeup is None:
+                await asyncio.sleep(self._settings.delivery_poll_interval_sec)
+            else:
+                await self._wakeup.wait(self._settings.delivery_poll_interval_sec)
 
     async def run_once(self, *, now: datetime | None = None) -> DeliveryOutcome | None:
         moment = now or datetime.now(UTC)
-        await self._enqueue_human_questions(moment)
         # 已经不可能送达的记录不依赖任何租户设置：全局有界作废，之后才谈候选。
         await self._cancel_dead_deliveries(moment)
         # 投递尝试边界：只有确实有可投递记录（设置无关谓词）时才取快照；空闲轮询零调用。
@@ -235,26 +223,6 @@ class DeliveryLoop:
                 continue
             return await self._attempt_delivery(reserved, platform=platform, now=moment)
         return None
-
-    # ------------------------------------------------------------------ 入队（Human 问题）
-
-    async def _enqueue_human_questions(self, moment: datetime) -> int:
-        """为 OPEN 的 Human 问题补记投递（有界、幂等）。
-
-        问题由等待事务先持久化（`task_human_interaction`），投递边界只读它并补一条
-        `human:{interaction_id}` 投递——同键唯一约束保证重跑不新增；投递失败也回滚不了等待。
-        能力判定用共享通道词表：只有 `delivery_intent=PUSH` 且通道在 `OUTBOUND_CHANNELS` 的
-        来源 Revision 才推送，网页入口只在任务中心 pull。
-        """
-        async with self._session_factory() as session:
-            async with session.begin():
-                rows = (await session.execute(_pending_question_query())).all()
-                if not rows:
-                    return 0
-                inserted = await _insert_question_deliveries(session, rows, moment)
-        if inserted:
-            logger.info("delivery_human_questions_enqueued count=%d", len(inserted))
-        return len(inserted)
 
     # -------------------------------------------------------------- 租户扫描与公平性
 
@@ -636,27 +604,22 @@ class DeliveryLoop:
                 now=now,
                 max_attempts=max_attempts,
             )
-        locale = platform.locale.default_locale
-        if reserved.delivery_kind == str(DeliveryKind.HUMAN_QUESTION):
-            prepared = self._question_request(reserved, context, route, locale)
-        elif is_local_stream_channel(
+        if not is_local_stream_channel(
             route.channel, web_surface_channels_from_settings(self._settings)
         ):
-            # 站内入口（内建 Web 面 ∪ 外部平台通道）没有可推送的外部目标：送达 = Runtime
-            # 持久用户收件箱提交（TASK-068）。外部平台也是站内入口，判错会让它们的定时
-            # 结果走外部推送路径而失败。
-            return await self._attempt_inbox(reserved, context, now=now, max_attempts=max_attempts)
-        else:
-            prepared = await self._final_request(reserved, context, route, locale)
-        if isinstance(prepared, _Failure):
+            # 外部目标由 Worker outbox → Runtime 统一发送；这里只处理遗留站内行。
             return await self._fail(
                 reserved,
-                failure=prepared,
+                failure=_Failure(
+                    CODE_UNSUPPORTED_CHANNEL,
+                    "external targets are owned by the runtime delivery pump",
+                    False,
+                ),
                 now=now,
                 max_attempts=max_attempts,
             )
-        return await self._send_and_interpret(
-            reserved, prepared, now=now, max_attempts=max_attempts
+        return await self._attempt_inbox(
+            reserved, context, now=now, max_attempts=max_attempts
         )
 
     async def _load_context(self, reserved: _Reserved) -> _DeliveryContext | None:
@@ -700,146 +663,10 @@ class DeliveryLoop:
             execution=execution, route=route, schedule_name=schedule_name, interaction=interaction
         )
 
-    def _question_request(
-        self,
-        reserved: _Reserved,
-        context: _DeliveryContext,
-        route: DeliveryRoute,
-        locale: str,
-    ) -> DeliveryRequest | _Failure:
-        interaction = context.interaction
-        if interaction is None:
-            return _Failure(CODE_INTERACTION_MISSING, "human interaction no longer exists", False)
-        if interaction.status != OPEN:
-            return _Failure(
-                CODE_INTERACTION_CLOSED, f"human interaction is {interaction.status}", False
-            )
-        if route.channel not in OUTBOUND_CHANNELS:
-            return _Failure(
-                CODE_UNSUPPORTED_CHANNEL,
-                f"channel {route.channel} cannot push a human question",
-                False,
-            )
-        question_title = task_title(context.execution, context.schedule_name, locale)
-        route_input = _route_input(route)
-        return DeliveryRequest(
-            tenant_id=reserved.tenant_id,
-            task_id=context.execution.id,
-            delivery_key=reserved.delivery_key,
-            target_key=delivery_target_key(route_input),
-            route=route_input,
-            message=build_human_question_message(
-                title=question_title,
-                locale=locale,
-            ),
-            agent_id=context.execution.agent_id,
-            platform_user_id=route.platform_user_id,
-        )
 
-    async def _final_request(
-        self,
-        reserved: _Reserved,
-        context: _DeliveryContext,
-        route: DeliveryRoute,
-        locale: str,
-    ) -> DeliveryRequest | _Failure:
-        execution = context.execution
-        try:
-            artifact = await self._resolve_artifact(execution)
-        except ArtifactResolveError as exc:
-            return _Failure("DELIVERY_ARTIFACT_UNRESOLVED", f"artifact resolve: {exc}", True)
-        route_input = _route_input(route)
-        return DeliveryRequest(
-            tenant_id=reserved.tenant_id,
-            task_id=execution.id,
-            delivery_key=reserved.delivery_key,
-            target_key=delivery_target_key(route_input),
-            route=route_input,
-            message=build_delivery_message(
-                execution,
-                locale,
-                title=task_title(execution, context.schedule_name, locale),
-                artifact=artifact,
-            ),
-            artifact_ids=[execution.result_artifact_id] if execution.result_artifact_id else [],
-            agent_id=execution.agent_id,
-            platform_user_id=route.platform_user_id,
-        )
 
-    async def _resolve_artifact(self, task: TaskExecution) -> AttachmentRef | None:
-        """把 `result_artifact_id` 解析成渠道中立的引用。
 
-        **两类失败分开对待**（这是本方法存在的全部理由）：
-        - 产物**没了**（404）⇒ 重试多少次都不会好 ⇒ 退回**文本形态**（含任务结论），
-          而不是让这条投递永远卡住、也不是给用户一串死 ID；
-        - **没拿到结论**（超时/5xx）⇒ 可重试，**不**降级成文本：降级会把"该发文件却发了
-          串 ID"**固化**下来，而那正是本需求要消灭的东西。
-        """
-        if task.result_artifact_id is None or self._resolver is None:
-            return None
-        try:
-            return await self._resolver.resolve(task.result_artifact_id, tenant_id=task.tenant_id)
-        except ArtifactGoneError:
-            increment(DELIVERY_ARTIFACT_GONE_METRIC)
-            logger.warning("delivery_artifact_gone task_id=%s", task.id)
-            return None
 
-    async def _send_and_interpret(
-        self,
-        reserved: _Reserved,
-        request: DeliveryRequest,
-        *,
-        now: datetime,
-        max_attempts: int,
-    ) -> DeliveryOutcome:
-        try:
-            result = await self._client.deliver(request)
-        except DeliveryTransportError as exc:
-            return await self._fail(
-                reserved,
-                failure=_Failure(CODE_TRANSPORT, str(exc), True),
-                now=now,
-                max_attempts=max_attempts,
-            )
-        return await self._interpret_result(
-            reserved, result, now=now, max_attempts=max_attempts
-        )
-
-    async def _interpret_result(
-        self,
-        reserved: _Reserved,
-        result: DeliveryResult,
-        *,
-        now: datetime,
-        max_attempts: int,
-    ) -> DeliveryOutcome:
-        status_code = result.status_code
-        if 200 <= status_code < 300 and result.delivered:
-            return await self._mark_sent(
-                reserved, response_ref=str(status_code), now=now, http_status=status_code
-            )
-        if 200 <= status_code < 300:
-            # Gateway 只占位/未确认送达：不得置 SENT，按可重试失败退避后重试。
-            failure = _Failure(
-                result.error_code or CODE_UNCONFIRMED,
-                "delivery accepted as in-flight placeholder, not delivered yet",
-                True,
-            )
-        else:
-            failure = _Failure(
-                result.error_code or f"HTTP_{status_code}",
-                f"delivery returned status {status_code}",
-                not (400 <= status_code < 500),
-            )
-        return await self._fail(
-            reserved,
-            failure=failure,
-            now=now,
-            max_attempts=max_attempts,
-            http_status=status_code,
-        )
-
-    # ---------------------------------------------------------------- 网页收件箱路径
 
     async def _attempt_inbox(
         self,
@@ -1279,106 +1106,6 @@ def _dead_delivery_targets(moment: datetime) -> ColumnElement[uuid.UUID]:
     )
 
 
-def _pending_question_query() -> Any:
-    """待推送的 OPEN 问题：PUSH 来源 + 外发通道 + 还没有同键投递。"""
-    key = sa.func.concat(HUMAN_KEY_PREFIX, sa.cast(TaskHumanInteraction.id, sa.String))
-    no_delivery = ~(
-        select(TaskDelivery.id)
-        .where(
-            TaskDelivery.tenant_id == TaskHumanInteraction.tenant_id,
-            TaskDelivery.delivery_key == key,
-            TaskDelivery.is_deleted.is_(False),
-        )
-        .exists()
-    )
-    return (
-        select(
-            TaskHumanInteraction.id,
-            TaskHumanInteraction.tenant_id,
-            TaskHumanInteraction.execution_id,
-            TaskScheduleRevision.delivery_route_id,
-        )
-        .join(
-            TaskExecution,
-            sa.and_(
-                TaskExecution.id == TaskHumanInteraction.execution_id,
-                TaskExecution.tenant_id == TaskHumanInteraction.tenant_id,
-            ),
-        )
-        .join(
-            TaskScheduleRevision,
-            sa.and_(
-                TaskScheduleRevision.id == TaskExecution.schedule_revision_id,
-                TaskScheduleRevision.tenant_id == TaskExecution.tenant_id,
-                TaskScheduleRevision.is_deleted.is_(False),
-            ),
-        )
-        .join(DeliveryRoute, DeliveryRoute.id == TaskScheduleRevision.delivery_route_id)
-        .where(
-            TaskHumanInteraction.status == OPEN,
-            TaskHumanInteraction.is_deleted.is_(False),
-            TaskExecution.is_deleted.is_(False),
-            TaskScheduleRevision.delivery_intent == PUSH_INTENT,
-            DeliveryRoute.is_deleted.is_(False),
-            DeliveryRoute.channel.in_(sorted(OUTBOUND_CHANNELS)),
-            no_delivery,
-        )
-        .order_by(TaskHumanInteraction.create_time.asc())
-        .limit(MAX_QUESTION_ENQUEUES_PER_TICK)
-    )
-
-
-async def _insert_question_deliveries(
-    session: AsyncSession, rows: Any, moment: datetime
-) -> list[tuple[uuid.UUID, str]]:
-    """按发现结果补记投递行并记 `DELIVERY/ENQUEUED`；同键冲突（并发另一副本）不算失败。"""
-    inserted = (
-        await session.execute(
-            pg_insert(TaskDelivery)
-            .values(
-                [
-                    {
-                        "id": uuid.uuid4(),
-                        "tenant_id": tenant_id,
-                        "execution_id": execution_id,
-                        "delivery_route_id": route_id,
-                        "delivery_kind": str(DeliveryKind.HUMAN_QUESTION),
-                        "delivery_key": human_delivery_key(interaction_id),
-                        "status": PENDING,
-                        "attempt_count": 0,
-                    }
-                    for interaction_id, tenant_id, execution_id, route_id in rows
-                ]
-            )
-            .on_conflict_do_nothing(
-                index_elements=[
-                    TaskDelivery.tenant_id,
-                    TaskDelivery.delivery_key,
-                    TaskDelivery.delivery_route_id,
-                ],
-                index_where=TaskDelivery.is_deleted == false(),
-            )
-            .returning(TaskDelivery.id, TaskDelivery.tenant_id)
-        )
-    ).all()
-    pairs = [(row[0], row[1]) for row in inserted]
-    await append_events(
-        session,
-        [
-            TaskEventSeed(
-                tenant_id=tenant_id,
-                entity_type=EntityType.DELIVERY,
-                entity_id=delivery_id,
-                event_type=TaskEventType.ENQUEUED,
-                occurred_at=moment,
-                payload={"kind": str(DeliveryKind.HUMAN_QUESTION)},
-            )
-            for delivery_id, tenant_id in pairs
-        ],
-    )
-    return pairs
-
-
 def _live_execution_exists() -> ColumnElement[bool]:
     return (
         select(TaskExecution.id)
@@ -1459,6 +1186,8 @@ def _route_input(route: DeliveryRoute) -> DeliveryRouteInput:
             "external_conversation_id": route.external_conversation_id,
         }
     )
+
+
 
 
 __all__ = ["DELIVERY_RESERVATION_LEASE_SEC", "MAX_TENANTS_PER_TICK", "DeliveryLoop", "DeliveryOutcome"]

@@ -1,4 +1,5 @@
 import logging
+import time
 from datetime import datetime
 from typing import Any
 
@@ -165,3 +166,78 @@ def test_configure_logging_writes_extra_fields_and_redacts_them(tmp_path):
     line = text.strip().splitlines()[-1]
     assert 'schedule_id=sch-1' in line
     assert 'api_key=***' in line
+
+
+def test_redact_text_masks_structured_quoted_credentials_and_pem() -> None:
+    json_line = 'KeyError: "access_token":"DUMMY_A","display":"visible"'
+    redacted = redact_text(json_line)
+    assert "DUMMY_A" not in redacted
+    assert '"access_token":"***"' in redacted
+    assert "visible" in redacted
+
+    quoted = redact_text("access_token='DUMMY_B' password=plain")
+    assert "DUMMY_B" not in quoted and "plain" not in quoted
+
+    pem = "before\n-----BEGIN PRIVATE KEY-----\nPEM_BODY_SECRET\n-----END PRIVATE KEY-----\nafter"
+    redacted_pem = redact_text(pem)
+    assert "PEM_BODY_SECRET" not in redacted_pem
+    assert "before" in redacted_pem and "after" in redacted_pem
+
+
+def test_redact_text_masks_every_cookie_pair_and_keeps_attributes() -> None:
+    cookie = redact_text("Cookie: first=SECRET1; second=SECRET2; third=SECRET3")
+    assert "SECRET1" not in cookie and "SECRET2" not in cookie and "SECRET3" not in cookie
+    set_cookie = redact_text(
+        "Set-Cookie: muad_chat_session=SECRET1; Path=/; HttpOnly; SameSite=strict"
+    )
+    assert "SECRET1" not in set_cookie
+    assert "Path=/" in set_cookie and "HttpOnly" in set_cookie
+
+
+def test_redact_value_keeps_diagnostic_token_counts_and_masks_credentials() -> None:
+    redacted = redact_value(
+        {
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "token_coverage": 1.0,
+            "authToken": "AUTH_SECRET",
+            "DBPassword": "DB_SECRET",
+            "credentials": "CRED_SECRET",
+        }
+    )
+    assert redacted == {
+        "input_tokens": 3,
+        "output_tokens": 4,
+        "token_coverage": 1.0,
+        "authToken": "***",
+        "DBPassword": "***",
+        "credentials": "***",
+    }
+
+
+def test_redact_text_masks_prefixed_cookie_and_truncated_json() -> None:
+    prefixed = redact_text("request Cookie: first=SAFE_FIRST; second=COOKIE_SECOND")
+    assert "SAFE_FIRST" not in prefixed and "COOKIE_SECOND" not in prefixed
+    assert "request Cookie:" in prefixed
+
+    truncated = redact_text('{"api_key":"CANARY')
+    assert "CANARY" not in truncated
+
+
+def test_redact_text_cookie_processing_is_linear() -> None:
+    payload = "Cookie: " + "x" * 100_000
+    started = time.monotonic()
+    redacted = redact_text(payload)
+    elapsed = time.monotonic() - started
+    assert "x" in redacted or redacted.startswith("Cookie:")
+    assert elapsed < 0.5, f"long cookie redaction took {elapsed:.3f}s"
+
+
+def test_json_text_uses_structured_key_policy_even_when_truncated() -> None:
+    for key in ("authToken", "DBPassword", "credentials", "x-api-key"):
+        prefix = 'stderr: {"input_tokens":12,"nested":{"' + key + '":"CANARY'
+        for suffix in ('"}}', "", chr(92)):
+            result = redact_text(prefix + suffix)
+            assert "CANARY" not in result
+            assert '"input_tokens":12' in result
+    assert "CANARY" not in redact_text('{"credentials":{"key":"CANARY"}}')

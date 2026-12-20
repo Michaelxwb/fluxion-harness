@@ -5,16 +5,24 @@
 显式的测试注入点，生产调用一律不传 ⇒ 默认走 PG 时钟。
 """
 
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
+from typing import Any
 from uuid import UUID
 
+import sqlalchemy as sa
 from muad_agent_core.agent.continuation import RunnerCheckpoint, WaitDecision
 from muad_agent_core.agent.runner import RunnerCancelled
 from muad_contracts import CompletionMode, OperationStatus, RunStatus
 from pydantic import JsonValue, TypeAdapter
-from sqlalchemy import func, select, true, update
+from sqlalchemy import DateTime, func, literal, select, text, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from ...infrastructure.db import SessionFactory
@@ -27,9 +35,11 @@ from ...infrastructure.models.runtime import (
     RunSubmission,
     RuntimeSnapshot,
 )
+from ...infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from ..execution_status import project_execution_status
 from ..run_cancellation import finalize_cancelled_run
 from ..run_events import EventWriter
+from ..runtime_wakeup import arm_runtime_wakeup_on_commit
 from ..tool_result_receipts import OP_TERMINAL, lock_run_source
 
 CONSUMABLE_TYPES = ("TOOL_TASK_ACCEPTED", "BACKGROUND_RESULT", "TOOL_SUBMISSION_FAILED")
@@ -38,6 +48,135 @@ JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 class ExecutionLeaseLost(RunnerCancelled):
     pass
+
+
+class ExecutionStopReason(StrEnum):
+    """本进程内的执行生命周期退出原因（不落库；租约状态仍以 PostgreSQL 为权威）。"""
+
+    LEASE_LOST = "LEASE_LOST"
+    HEARTBEAT_EXHAUSTED = "HEARTBEAT_EXHAUSTED"
+
+
+class ExecutionLifecycle:
+    """单次执行片段的内存生命周期：区分主动交还/终态提交与被动失权。
+
+    不是持久状态机，也不替代 PG fence；仅用于同一进程内心跳与执行协程协调取消。
+    """
+
+    def __init__(self) -> None:
+        self.terminal_intent = False
+        self.terminal_stage = False
+        self.terminal_committed = False
+        self.active_yield = False
+        self.stop_reason: ExecutionStopReason | None = None
+        self._yield_pending = 0
+        self._yield_resolved = asyncio.Event()
+        self._yield_resolved.set()
+
+    def claim_terminal_intent(self) -> bool:
+        if self.terminal_intent:
+            return False
+        self.terminal_intent = True
+        self.terminal_stage = True
+        return True
+
+    def mark_terminal_committed(self) -> None:
+        self.terminal_stage = True
+        self.terminal_committed = True
+
+    def mark_active_yield(self) -> None:
+        self.active_yield = True
+
+    def begin_active_yield(self) -> None:
+        self._yield_pending += 1
+        self._yield_resolved.clear()
+
+    def confirm_active_yield(self) -> None:
+        self.active_yield = True
+        self._finish_yield_attempt()
+
+    def abort_active_yield(self) -> None:
+        self._finish_yield_attempt()
+
+    def _finish_yield_attempt(self) -> None:
+        if self._yield_pending > 0:
+            self._yield_pending -= 1
+        if self._yield_pending == 0:
+            self._yield_resolved.set()
+
+    async def wait_for_yield_resolution(self) -> None:
+        if self._yield_pending > 0:
+            await self._yield_resolved.wait()
+
+    @property
+    def yield_in_progress(self) -> bool:
+        return self._yield_pending > 0
+
+    async def stop_heartbeat(self, heartbeat: asyncio.Task[None]) -> None:
+        # 心跳主动停止执行后，续租任务已经由它负责回收，不能再打断清理。
+        if self.stop_reason is None:
+            heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            if not heartbeat.cancelled():
+                raise
+
+    def request_stop(self, reason: ExecutionStopReason) -> None:
+        if self.stop_reason is None:
+            self.stop_reason = reason
+
+    @property
+    def protected_from_heartbeat_loss(self) -> bool:
+        return self.active_yield or self.terminal_intent or self.terminal_stage
+
+
+_CURRENT_EXECUTION_LIFECYCLE: ContextVar[ExecutionLifecycle | None] = ContextVar(
+    "muad_execution_lifecycle", default=None
+)
+
+
+def bind_execution_lifecycle(lifecycle: ExecutionLifecycle) -> Token[ExecutionLifecycle | None]:
+    return _CURRENT_EXECUTION_LIFECYCLE.set(lifecycle)
+
+
+def reset_execution_lifecycle(token: Token[ExecutionLifecycle | None]) -> None:
+    _CURRENT_EXECUTION_LIFECYCLE.reset(token)
+
+
+def current_execution_lifecycle() -> ExecutionLifecycle | None:
+    return _CURRENT_EXECUTION_LIFECYCLE.get()
+
+
+class ActiveYieldScope:
+    """事务内暂缓失权裁决：提交成功确认主动交还，失败/回滚撤销保护。"""
+
+    def __init__(self) -> None:
+        self._lifecycle = _CURRENT_EXECUTION_LIFECYCLE.get()
+        self._begun = False
+
+    def begin(self) -> None:
+        if self._lifecycle is not None and not self._begun:
+            self._lifecycle.begin_active_yield()
+            self._begun = True
+
+    def __enter__(self) -> "ActiveYieldScope":
+        return self
+
+    def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
+        if self._lifecycle is None or not self._begun:
+            return
+        if exc_type is None:
+            self._lifecycle.confirm_active_yield()
+        else:
+            self._lifecycle.abort_active_yield()
+
+
+@contextmanager
+def active_yield_scope() -> Iterator[ActiveYieldScope]:
+    scope = ActiveYieldScope()
+    with scope:
+        yield scope
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +214,7 @@ async def lock_execution(
         select(RunRecord).where(
             RunRecord.id == identity.run_id,
             RunRecord.tenant_id == identity.tenant_id,
-            RunRecord.is_deleted.is_(False),
+            ((RunRecord.is_deleted) == sa.false()),
         )
     )
     if run is None:
@@ -93,14 +232,27 @@ async def _write_checkpoint(
     now: datetime,
 ) -> RunContinuation:
     await _ensure_complete_round(session, run)
+    max_seq = (
+        select(func.coalesce(func.max(CanonicalEvent.seq), 0))
+        .where(
+            CanonicalEvent.tenant_id == run.tenant_id,
+            CanonicalEvent.run_id == run.id,
+            ((CanonicalEvent.is_deleted) == sa.false()),
+        )
+        .scalar_subquery()
+    )
     if saved is None:
         if run.snapshot_id is None:
             raise ValueError("checkpoint requires a frozen snapshot")
+        try:
+            await RuntimeSnapshotStore(session).lock_reference(run.snapshot_id, run.tenant_id)
+        except RuntimeSnapshotUnavailable as exc:
+            raise ValueError("checkpoint requires a frozen snapshot") from exc
         saved = RunContinuation(
             tenant_id=run.tenant_id,
             run_id=run.id,
             snapshot_id=run.snapshot_id,
-            context_upto_seq=0,
+            context_upto_seq=max_seq,
             consumed_event_seq=0,
             turns=0,
             tool_calls=0,
@@ -114,16 +266,7 @@ async def _write_checkpoint(
         or progress.consumed_event_seq < saved.consumed_event_seq
     ):
         raise ValueError("checkpoint cannot reset persisted counters or consumption cursor")
-    saved.context_upto_seq = int(
-        await session.scalar(
-            select(func.max(CanonicalEvent.seq)).where(
-                CanonicalEvent.tenant_id == run.tenant_id,
-                CanonicalEvent.run_id == run.id,
-                CanonicalEvent.is_deleted.is_(False),
-            )
-        )
-        or 0
-    )
+    saved.context_upto_seq = max_seq
     saved.turns, saved.tool_calls = progress.turns, progress.tool_calls
     saved.input_tokens, saved.output_tokens = progress.input_tokens, progress.output_tokens
     saved.consumed_event_seq, saved.update_time = progress.consumed_event_seq, now
@@ -147,7 +290,7 @@ async def _ensure_complete_round(session: AsyncSession, run: RunRecord) -> None:
             CanonicalEvent.tenant_id == run.tenant_id,
             CanonicalEvent.run_id == run.id,
             CanonicalEvent.event_type == "ASSISTANT_TURN",
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
         )
         .order_by(CanonicalEvent.seq.desc())
         .limit(1)
@@ -166,7 +309,7 @@ async def _ensure_complete_round(session: AsyncSession, run: RunRecord) -> None:
                 CanonicalEvent.run_id == run.id,
                 CanonicalEvent.event_type == "TOOL_CALL",
                 CanonicalEvent.seq > declared.seq,
-                CanonicalEvent.is_deleted.is_(False),
+                ((CanonicalEvent.is_deleted) == sa.false()),
             )
         )
     )
@@ -182,11 +325,11 @@ async def _complete_consumed(session: AsyncSession, run: RunRecord, cursor: int,
         .where(
             ToolResultInbox.tenant_id == run.tenant_id,
             ToolResultInbox.run_id == run.id,
-            ToolResultInbox.materialized.is_(True),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
+            ((ToolResultInbox.materialized) == sa.true()),
+            ((ToolResultInbox.late) == sa.false()),
+            ((ToolResultInbox.is_deleted) == sa.false()),
             CanonicalEvent.tenant_id == run.tenant_id,
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
             CanonicalEvent.seq <= cursor,
         )
     )
@@ -196,7 +339,7 @@ async def _complete_consumed(session: AsyncSession, run: RunRecord, cursor: int,
             .where(
                 ToolOperation.id.in_(consumed),
                 ToolOperation.tenant_id == run.tenant_id,
-                ToolOperation.is_deleted.is_(False),
+                ((ToolOperation.is_deleted) == sa.false()),
                 ToolOperation.status == OperationStatus.MATERIALIZED,
             )
             .order_by(ToolOperation.id)
@@ -232,10 +375,10 @@ async def has_ready(session: AsyncSession, run: RunRecord, cursor: int) -> bool:
         .where(
             ToolResultInbox.tenant_id == run.tenant_id,
             ToolResultInbox.run_id == run.id,
-            ToolResultInbox.materialized.is_(False),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
-            ToolOperation.is_deleted.is_(False),
+            ((ToolResultInbox.materialized) == sa.false()),
+            ((ToolResultInbox.late) == sa.false()),
+            ((ToolResultInbox.is_deleted) == sa.false()),
+            ((ToolOperation.is_deleted) == sa.false()),
             # 只有 JOIN 结果属于「Run 正在等待」；DETACH 可被物化，但不得唤醒 WAITING_TOOL。
             ToolOperation.completion_mode == CompletionMode.JOIN,
         )
@@ -250,7 +393,7 @@ async def has_ready(session: AsyncSession, run: RunRecord, cursor: int) -> bool:
             CanonicalEvent.run_id == run.id,
             CanonicalEvent.event_type.in_(CONSUMABLE_TYPES),
             CanonicalEvent.seq > cursor,
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
         )
         .limit(1)
     )
@@ -264,7 +407,7 @@ async def _has_dependency(session: AsyncSession, run: RunRecord) -> bool:
             .where(
                 ToolOperation.tenant_id == run.tenant_id,
                 ToolOperation.run_id == run.id,
-                ToolOperation.is_deleted.is_(False),
+                ((ToolOperation.is_deleted) == sa.false()),
             )
             .order_by(ToolOperation.id)
             .with_for_update()
@@ -284,81 +427,103 @@ async def try_wait(
     now: datetime | None = None,
 ) -> WaitDecision:
     """进入/恢复等待片段：期限/租约按 PG 时钟判定（`now` 仅测试注入）。"""
-    async with factory() as session, session.begin():
-        instant = now if now is not None else await database_now(session)
-        run, saved = await lock_execution(session, identity, instant)
-        # 行锁后二次 fence：锁等待跨过租约/期限时拒绝已过期执行。
-        instant = now if now is not None else await database_now(session)
-        ensure_execution(run, identity, instant)
-        if run.cancel_requested:
-            await finalize_cancelled_run(session, run, instant, expected_status=run.status)
-            return WaitDecision.FINISH
-        saved = await _write_checkpoint(session, run, saved, progress, instant)
-        pending = await _has_dependency(session, run)
-        saved.ready = await has_ready(session, run, progress.consumed_event_seq)
-        if saved.ready:
-            return WaitDecision.CONTINUE
-        if not pending:
-            return WaitDecision.FINISH
-        saved.wait_generation += 1
-        saved.phase = "BEFORE_MODEL"
-        writer = EventWriter(session)
-        if assistant_text:
-            await writer.append(
+    with active_yield_scope() as yield_scope:
+        async with factory() as session, session.begin():
+            instant = now if now is not None else await database_now(session)
+            run, saved = await lock_execution(session, identity, instant)
+            instant = now if now is not None else await database_now(session)
+            ensure_execution(run, identity, instant)
+            if run.cancel_requested:
+                await finalize_cancelled_run(session, run, instant, expected_status=run.status)
+                return WaitDecision.FINISH
+            saved = await _write_checkpoint(session, run, saved, progress, instant)
+            pending = await _has_dependency(session, run)
+            saved.ready = await has_ready(session, run, progress.consumed_event_seq)
+            if saved.ready:
+                arm_runtime_wakeup_on_commit(session, "continuation")
+                return WaitDecision.CONTINUE
+            if not pending:
+                return WaitDecision.FINISH
+            saved.wait_generation += 1
+            saved.phase = "BEFORE_MODEL"
+            writer = EventWriter(session)
+            if assistant_text:
+                await writer.append(
+                    tenant_id=run.tenant_id,
+                    conversation_id=run.conversation_id,
+                    run_id=run.id,
+                    event_type="ASSISTANT_MESSAGE",
+                    payload={"text": assistant_text, "intermediate": True},
+                )
+            saved.context_upto_seq = await writer.append(
                 tenant_id=run.tenant_id,
                 conversation_id=run.conversation_id,
                 run_id=run.id,
-                event_type="ASSISTANT_MESSAGE",
-                payload={"text": assistant_text, "intermediate": True},
+                event_type="RUN_WAITING_TOOL",
+                stream_type="run.waiting_tool",
+                payload={
+                    "status": "WAITING_TOOL",
+                    "wait_generation": saved.wait_generation,
+                    "intermediate_text": assistant_text,
+                },
             )
-        saved.context_upto_seq = await writer.append(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            event_type="RUN_WAITING_TOOL",
-            stream_type="run.waiting_tool",
-            payload={
-                "status": "WAITING_TOOL",
-                "wait_generation": saved.wait_generation,
-                "intermediate_text": assistant_text,
-            },
-        )
-        run.status, run.lease_owner, run.lease_until, run.update_time = (
-            RunStatus.WAITING_TOOL,
-            None,
-            None,
-            instant,
-        )
-        # 工具阶段与既有 `run.waiting_tool` 同事务投影（两入口同一阶段词表；B-236）
-        await EventWriter(session).append_run_stage(
-            tenant_id=run.tenant_id,
-            conversation_id=run.conversation_id,
-            run_id=run.id,
-            status=project_execution_status(run),
-        )
+            yield_scope.begin()
+            run.status, run.lease_owner, run.lease_until, run.update_time = (
+                RunStatus.WAITING_TOOL,
+                None,
+                None,
+                instant,
+            )
+            await EventWriter(session).append_run_stage(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                status=project_execution_status(run),
+            )
     return WaitDecision.WAIT
-
 
 async def renew_execution(
     factory: SessionFactory, identity: ExecutionIdentity, *, lease_sec: int, now: datetime | None = None
 ) -> bool:
-    """续租：租约与绝对期限按 PG 时钟判定（`now` 仅测试注入），失约显式返回 False。"""
+    """续租：先锁 Run 行，再以锁后的 PG 实际时间判定租约与绝对期限（`now` 仅测试注入）。
+
+    单条 SQL（锁定 CTE + 外层 UPDATE）完成，避免等待行锁期间跨过租约/期限后仍按语句
+    起点时间把过期租约复活。
+    """
     async with factory() as session, session.begin():
-        instant = now if now is not None else await database_now(session)
-        changed = await session.scalar(
-            update(RunRecord)
+        instant = (
+            func.clock_timestamp()
+            if now is None
+            else literal(now, type_=DateTime(timezone=True))
+        )
+        lease_delta = text("make_interval(secs => :lease_sec)").bindparams(
+            lease_sec=float(lease_sec)
+        )
+        locked = (
+            select(RunRecord.id, RunRecord.lease_until, RunRecord.deadline_at)
             .where(
                 RunRecord.id == identity.run_id,
                 RunRecord.tenant_id == identity.tenant_id,
-                RunRecord.is_deleted.is_(False),
+                ((RunRecord.is_deleted) == sa.false()),
                 RunRecord.status == RunStatus.RUNNING,
                 RunRecord.lease_owner == identity.owner,
                 RunRecord.execution_epoch == identity.epoch,
-                RunRecord.lease_until > instant,
-                (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > instant)),
+            )
+            .with_for_update()
+            .cte("locked")
+            .prefix_with("MATERIALIZED")
+        )
+        changed = await session.scalar(
+            update(RunRecord)
+            .where(
+                RunRecord.id == locked.c.id,
+                locked.c.lease_until > instant,
+                (locked.c.deadline_at.is_(None) | (locked.c.deadline_at > instant)),
             )
             .values(
-                lease_until=instant + timedelta(seconds=lease_sec), heartbeat_at=instant, update_time=instant
+                lease_until=instant + lease_delta,
+                heartbeat_at=instant,
+                update_time=instant,
             )
             .returning(RunRecord.id)
         )
@@ -384,11 +549,10 @@ async def claim_continuation(
         candidates = list(
             await session.scalars(
                 select(RunRecord)
-                .outerjoin(RunContinuation, RunContinuation.run_id == RunRecord.id)
                 .where(
                     _claimable_predicate(),
-                    RunRecord.cancel_requested.is_(False),
-                    RunRecord.is_deleted.is_(False),
+                    ((RunRecord.cancel_requested) == sa.false()),
+                    ((RunRecord.is_deleted) == sa.false()),
                     RunRecord.id.not_in(exclude_runs),
                     (RunRecord.deadline_at.is_(None) | (RunRecord.deadline_at > func.now())),
                     RunRecord.id == run_id if run_id is not None else true(),
@@ -405,23 +569,30 @@ async def claim_continuation(
 
 
 def _claimable_predicate() -> ColumnElement[bool]:
+    """可领取谓词：用 EXISTS 半连接替代 outerjoin，命中 run_continuation 唯一/partial 索引。"""
     frozen = select(RuntimeSnapshot.id).where(
         RuntimeSnapshot.id == RunRecord.snapshot_id,
         RuntimeSnapshot.tenant_id == RunRecord.tenant_id,
-        RuntimeSnapshot.is_deleted.is_(False),
+        ((RuntimeSnapshot.is_deleted) == sa.false()),
     ).exists()
     submitted = select(RunSubmission.id).where(
         RunSubmission.run_id == RunRecord.id,
         RunSubmission.tenant_id == RunRecord.tenant_id,
-        RunSubmission.status == "OPEN", RunSubmission.is_deleted.is_(False),
+        RunSubmission.status == "OPEN", ((RunSubmission.is_deleted) == sa.false()),
     ).exists()
-    waiting = (RunRecord.status == RunStatus.WAITING_TOOL) & (
-        RunContinuation.tenant_id == RunRecord.tenant_id
-    ) & RunContinuation.is_deleted.is_(False) & _ready_predicate()
+    continuation = aliased(RunContinuation)
+    waiting = (RunRecord.status == RunStatus.WAITING_TOOL) & select(
+        continuation.id
+    ).where(
+        continuation.run_id == RunRecord.id,
+        continuation.tenant_id == RunRecord.tenant_id,
+        ((continuation.is_deleted) == sa.false()),
+        _ready_predicate(continuation),
+    ).exists()
     return frozen & (waiting | ((RunRecord.status == RunStatus.CREATED) & submitted))
 
 
-def _ready_predicate() -> ColumnElement[bool]:
+def _ready_predicate(continuation: Any) -> ColumnElement[bool]:
     inbox = (
         select(ToolResultInbox.id)
         .join(
@@ -432,21 +603,22 @@ def _ready_predicate() -> ColumnElement[bool]:
         .where(
             ToolResultInbox.run_id == RunRecord.id,
             ToolResultInbox.tenant_id == RunRecord.tenant_id,
-            ToolResultInbox.materialized.is_(False),
-            ToolResultInbox.late.is_(False),
-            ToolResultInbox.is_deleted.is_(False),
-            ToolOperation.is_deleted.is_(False),
+            ((ToolResultInbox.materialized) == sa.false()),
+            ((ToolResultInbox.late) == sa.false()),
+            ((ToolResultInbox.is_deleted) == sa.false()),
+            ((ToolOperation.is_deleted) == sa.false()),
             ToolOperation.completion_mode == CompletionMode.JOIN,
         )
+        .correlate(RunRecord)
         .exists()
     )
     events = select(CanonicalEvent.id).where(
         CanonicalEvent.run_id == RunRecord.id,
         CanonicalEvent.tenant_id == RunRecord.tenant_id,
         CanonicalEvent.event_type.in_(CONSUMABLE_TYPES),
-        CanonicalEvent.seq > RunContinuation.consumed_event_seq,
-        CanonicalEvent.is_deleted.is_(False),
-    ).exists()
+        CanonicalEvent.seq > continuation.consumed_event_seq,
+        ((CanonicalEvent.is_deleted) == sa.false()),
+    ).correlate(RunRecord, continuation).exists()
     return inbox | events
 
 
@@ -479,13 +651,15 @@ async def _claim_one(
             .where(
                 Conversation.id == candidate.conversation_id,
                 Conversation.tenant_id == candidate.tenant_id,
-                Conversation.is_deleted.is_(False),
+                ((Conversation.is_deleted) == sa.false()),
             )
             .with_for_update(skip_locked=True)
         )
         if conversation is None:
             return None
-        run, saved = await lock_run_source(session, candidate.tenant_id, candidate)
+        run, saved = await lock_run_source(
+            session, candidate.tenant_id, candidate, conversation_locked=True
+        )
         instant = now if now is not None else await database_now(session)
         starting = run.status == RunStatus.CREATED
         if run.cancel_requested or (not starting and (saved is None or run.status != RunStatus.WAITING_TOOL)):

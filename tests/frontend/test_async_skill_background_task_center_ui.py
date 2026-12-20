@@ -943,6 +943,40 @@ def _failed_detail() -> dict[str, Any]:
     return state
 
 
+def _cancelled_detail() -> dict[str, Any]:
+    state = json.loads(json.dumps(DETAIL_OVERRIDES))
+    state["detail"].update(
+        {
+            "status": "CANCELLED",
+            "partial_failure": False,
+            "counts": {"total": 20, "succeeded": 7, "failed": 0, "cancelled": 13},
+            "result_artifacts": state["detail"]["result_artifacts"][:2],
+            "artifact_total": 2,
+            "children": {
+                "items": [
+                    {
+                        "task_id": TASK_CHILD,
+                        "item_key": "region-cancelled",
+                        "label": "区域20",
+                        "status": "CANCELLED",
+                        "error_code": None,
+                        "error_message_summary": None,
+                        "artifact_count": 0,
+                        "started_at": CREATED_AT,
+                        "finished_at": FINISHED_AT,
+                    }
+                ],
+                "page": 1,
+                "page_size": 3,
+                "total": 20,
+            },
+            "error_code": None,
+            "error_message": None,
+        }
+    )
+    return state
+
+
 def _running_detail() -> dict[str, Any]:
     state = json.loads(json.dumps(DETAIL_OVERRIDES))
     state["detail"].update(
@@ -1081,6 +1115,7 @@ SCENARIOS = (
     {"id": "detail-zh", "locale": "zh-CN", "kind": "detail", "state": DETAIL_OVERRIDES},
     {"id": "detail-en", "locale": "en-US", "kind": "detail", "state": DETAIL_OVERRIDES},
     {"id": "detail-failed-zh", "locale": "zh-CN", "kind": "detail", "state": _failed_detail()},
+    {"id": "detail-cancelled-zh", "locale": "zh-CN", "kind": "detail", "state": _cancelled_detail()},
     {"id": "detail-running-zh", "locale": "zh-CN", "kind": "detail", "state": _running_detail()},
     {"id": "detail-child-zh", "locale": "zh-CN", "kind": "detail", "state": _child_detail()},
     {"id": "detail-no-children-zh", "locale": "zh-CN", "kind": "detail", "state": _no_children_detail()},
@@ -1425,6 +1460,17 @@ def test_running_task_is_not_rendered_as_failure(background_render: dict[str, An
     assert "执行中，结果尚未生成" in markup
     assert "任务失败" not in markup
     assert 'data-testid="chat-background-error"' not in markup
+
+
+def test_cancelled_batch_shows_cancel_counts_not_completed_all(
+    background_render: dict[str, Any],
+) -> None:
+    markup = background_render["markup"]["detail-cancelled-zh"]
+    assert "任务已取消" in markup
+    assert "成功 7" in markup and "取消 13" in markup
+    assert "子任务全部完成" not in markup
+    assert "所有子任务均已完成" not in markup
+    assert "已生成的 2 个结果文件仍可下载" in markup
 
 
 def test_child_table_has_labels_summaries_and_pagination(background_render: dict[str, Any]) -> None:

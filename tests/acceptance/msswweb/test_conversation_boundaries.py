@@ -91,11 +91,10 @@ def test_b03_client_config_exposes_text_limit_for_client_side_guard(
 def test_e06_duplicate_message_id_does_not_create_second_run(
     mssw_stack: MsswStack, gateway_client: httpx.Client
 ) -> None:
-    """同一 `message_id` 连发两次：绝不产生第二个执行。
+    """同一 `Idempotency-Key` + `message_id` 重放：绝不产生第二个 Run。
 
-    实测终态（2026-11）：首次 202 建 Run；紧接着重发得到 **409 `RUN_BUSY`**——会话正在执行，
-    新提交被拒。也就是说「重复提交」的防护落在**会话级并发闸**上，而不是「返回同一个 run_id」。
-    两者都满足「不会跑两遍」，本用例接受这两种终态，但拒绝「两个不同 run_id 同时受理」。
+    按 E-06 的口径，重试必须沿用同一个 `Idempotency-Key` 和 `message_id`；受理层按幂等键
+    重放首次结果，返回同一个 `run_id`，不会重复执行。
     """
     headers = _headers(mssw_stack)
     conversation = gateway_client.post(
@@ -113,23 +112,21 @@ def test_e06_duplicate_message_id_does_not_create_second_run(
         "text": "hi",
     }
     # 发消息也必须带幂等键（路由级 `Header(min_length=1)`）；但**去重**依据是 body 里的
-    # `message_id`——两次用不同的键、同一 `message_id`，仍须复用同一 Run。
+    # 幂等重试必须沿用同一 `Idempotency-Key`（E-06）；换键会被受理成一条新消息。
+    retry_key = f"e06-msg-{uuid.uuid4().hex[:8]}"
     first = gateway_client.post(
         f"{mssw_stack.gateway_url}{_entry_path(mssw_stack, 'messages')}",
-        headers={**headers, "Idempotency-Key": f"e06-a-{uuid.uuid4().hex[:8]}"},
+        headers={**headers, "Idempotency-Key": retry_key},
         json=body,
     )
     second = gateway_client.post(
         f"{mssw_stack.gateway_url}{_entry_path(mssw_stack, 'messages')}",
-        headers={**headers, "Idempotency-Key": f"e06-b-{uuid.uuid4().hex[:8]}"},
+        headers={**headers, "Idempotency-Key": retry_key},
         json=body,
     )
 
     assert first.status_code == 202, first.text
-    if second.status_code == 202:
-        assert first.json()["data"]["run_id"] == second.json()["data"]["run_id"], (
-            "同一 message_id 不得开出第二个 Run"
-        )
-    else:
-        assert second.status_code == 409, second.text
-        assert second.json()["code"] == "RUN_BUSY", "并发提交必须被会话级闸拦下，而不是静默排队再跑一遍"
+    assert second.status_code == 202, second.text
+    assert first.json()["data"]["run_id"] == second.json()["data"]["run_id"], (
+        "同一 Idempotency-Key + message_id 重放不得开出第二个 Run"
+    )

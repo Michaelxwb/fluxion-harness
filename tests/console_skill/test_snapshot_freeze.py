@@ -64,7 +64,6 @@ async def test_s03_run_a_keeps_frozen_artifact_after_v2_import(
     resolved_response = ResolveDefinitionResponse.model_validate(resolved_v1)
     async with get_session_factory()() as session:
         snapshot = build_snapshot(
-            run_id=uuid.uuid4(),
             tenant_id=skill_env.tenant_id,
             resolved=resolved_response,
         )

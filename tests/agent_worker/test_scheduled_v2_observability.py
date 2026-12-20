@@ -61,6 +61,8 @@ CLOSED_LABELS = frozenset(
         "action",
         "mode",
         "code",
+        "outcome",
+        "runner",
     }
 )
 SENSITIVE_LABEL_MARKERS = ("token", "secret", "password", "credential", "authorization", "cookie")

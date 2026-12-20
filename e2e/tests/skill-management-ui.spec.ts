@@ -250,3 +250,16 @@ test('selected ZIP stays local without progress and displays a full-width wrappi
   await card.locator('.semi-upload-file-card-close').click();
   await expect(card).toHaveCount(0);
 });
+
+test('Skill key remains readable on narrow screens and grows on wide screens', async ({ page }) => {
+  await mockApi(page, { importError: null, imported: true });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/skills');
+  const key = page.locator('.skill-table tbody tr td').nth(1);
+  await expect(key).toContainText(SKILL.key);
+  const width = () => key.evaluate((cell) => cell.getBoundingClientRect().width);
+  await expect.poll(width).toBeGreaterThanOrEqual(170);
+  const narrow = await width();
+  await page.setViewportSize({ width: 2300, height: 800 });
+  await expect.poll(width).toBeGreaterThan(narrow);
+});

@@ -15,10 +15,19 @@ from muad_agent_core.agent.termination import (
 from muad_agent_runtime.application.finalization import (
     ToolCallRecord,
     build_finalization_facts,
+    disclosure_locale,
     render_cancelled,
     render_finalization,
     render_pending_failure,
 )
+
+
+def test_disclosure_locale_follows_the_visible_reply_language() -> None:
+    english = "Run result: FAILED. Error code: UAT_ALWAYS_FAIL. The skill failed once."
+    chinese = "执行事实：技能失败，错误码 UAT_ALWAYS_FAIL，未产生任何文件或副作用。"
+    assert disclosure_locale(english, fallback="zh-CN") == "en-US"
+    assert disclosure_locale(chinese, fallback="en-US") == "zh-CN"
+    assert disclosure_locale("FAILED 失败", fallback="zh-CN") == "zh-CN"
 
 
 def test_pending_non_query_failure_is_disclosed_after_completion() -> None:
@@ -54,6 +63,26 @@ def _facts(*, reason_status="NO_PROGRESS", error_code="RUN_NO_PROGRESS", records
                 no_progress_source_call_id=source,
             ),
         )
+    if reason_status == "COMPLETED" and records:
+        record = records[-1]
+        if record.business_status == "FAILED":
+            snapshot = replace(
+                snapshot,
+                failure_state=replace(
+                    snapshot.failure_state,
+                    pending_ordinary_failure=FailureEvidence(
+                        tool=record.tool_name,
+                        tool_call_id=record.tool_call_id or "",
+                        status=record.business_status,
+                        code=record.error_code or "TOOL_FAILED",
+                        message=record.error_message or "",
+                        failure_layer=record.failure_layer or "",
+                        exit_code=record.exit_code,
+                        retryable=record.retryable,
+                        evidence_preview=record.evidence_preview,
+                    ),
+                ),
+            )
     return build_finalization_facts(
         error_code=error_code,
         snapshot=snapshot,
@@ -438,7 +467,16 @@ def test_tool_failure_shows_the_business_cause_and_the_protecting_gate() -> None
         status="TOOL_FAILURE",
         failure_state=FailureState(
             no_progress=True,
-            failure_pending=True,
+            pending_ordinary_failure=FailureEvidence(
+                tool="execute",
+                tool_call_id="call-retry",
+                code="TOOL_RETRY_UNSAFE",
+                message="pending",
+                status="FAILED",
+                failure_layer="TOOL",
+                action_owner="NONE",
+                hint_known=True,
+            ),
             no_progress_trigger_call_id="call-retry",
             no_progress_source_call_id="call-timeout",
         ),
@@ -673,7 +711,7 @@ def test_repeated_failure_shows_count_and_platform_detail() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -724,7 +762,7 @@ def test_failure_without_platform_detail_shows_adapter_message(
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -791,7 +829,7 @@ def test_error_code_is_hidden_but_adapter_message_or_platform_detail_is_visible(
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -943,7 +981,7 @@ def test_message_key_is_localized_by_run_locale() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -975,7 +1013,7 @@ def test_unknown_message_key_falls_back_to_safe_message() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -1006,7 +1044,7 @@ def test_numeric_platform_code_and_missing_platform_message_are_shown() -> None:
         status="NO_PROGRESS",
         failure_state=FailureState(
             last_failure=failure,
-            failure_pending=True,
+            pending_ordinary_failure=failure,
             no_progress=True,
             no_progress_trigger_call_id="c1",
             no_progress_source_call_id="c1",
@@ -1074,3 +1112,51 @@ def test_platform_error_is_preferred_over_skill_invocation_noise() -> None:
     assert "9002" in body and "权限" in body
     assert "CHANNEL_MISMATCH" not in body
     assert "具体原因尚无法确认" not in body
+
+
+def test_pending_disclosure_prefers_unresolved_failure_over_last_diagnostic() -> None:
+    output_failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="call-skill",
+        status="FAILED",
+        code="SKILL_STDOUT_LIMIT",
+        message="stdout limit",
+        failure_layer="CONTENT",
+        evidence_preview="",
+    )
+    ordinary_failure = FailureEvidence(
+        tool="execute",
+        tool_call_id="call-auth",
+        status="FAILED",
+        code="PLATFORM_AUTH_REJECTED",
+        message="auth failed",
+        failure_layer="CONTENT",
+        evidence_preview="PLATFORM_AUTH_REJECTED",
+    )
+    only_output_pending = build_finalization_facts(
+        error_code=None,
+        snapshot=TerminationSnapshot(
+            status="COMPLETED",
+            failure_state=FailureState(
+                last_failure=ordinary_failure,
+                pending_output_failures=(output_failure,),
+            ),
+        ),
+    )
+    disclosure = render_pending_failure(only_output_pending)
+    assert "标准输出或错误输出超过限制" in disclosure
+    assert "登录" not in disclosure
+
+    only_ordinary_pending = build_finalization_facts(
+        error_code=None,
+        snapshot=TerminationSnapshot(
+            status="COMPLETED",
+            failure_state=FailureState(
+                last_failure=output_failure,
+                pending_ordinary_failure=ordinary_failure,
+            ),
+        ),
+    )
+    disclosure = render_pending_failure(only_ordinary_pending)
+    assert "登录" in disclosure
+    assert "标准输出或错误输出超过限制" not in disclosure

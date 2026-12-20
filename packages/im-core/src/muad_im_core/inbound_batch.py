@@ -191,6 +191,8 @@ class InboundBatchCoordinator:
             if len(self._active) >= self._capacity:
                 raise RuntimeError("batch recovery capacity exceeded")
             self._active[batch.id] = batch
+            # 恢复出的批次已在 _restore 封口，只由自己的 timer 发布；不写入 _batches[route]：
+            # 否则同路由新消息的 register 会拿到 sealed 批次并递归等锁，新消息应另起批次。
             for member in batch.members.values():
                 self._member_index[self._identity(member.frame)] = batch.id
             self._arm(batch)

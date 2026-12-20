@@ -44,7 +44,8 @@ SELECT r.id AS run_id,
        r.cancel_requested,
        r.error_code,
        r.start_time,
-       r.end_time
+       r.end_time,
+       r.snapshot_id
 """
 
 _RUN_FROM = """
@@ -61,7 +62,7 @@ _SNAPSHOT_SQL = text(
     SELECT id AS snapshot_id, schema_version, agent_revision, model_revision,
            prompt_template_version, content_hash
       FROM runtime.runtime_snapshot
-     WHERE tenant_id = :tenant_id AND run_id = :run_id AND is_deleted = false
+     WHERE tenant_id = :tenant_id AND id = :snapshot_id AND is_deleted = false
      LIMIT 1
     """
 )
@@ -152,8 +153,8 @@ def _scope(
         clauses.append(
             "EXISTS (SELECT 1 FROM runtime.runtime_snapshot s"
             " JOIN LATERAL jsonb_array_elements(s.skill_catalog_json) sk ON true"
-            " WHERE s.run_id = r.id AND s.is_deleted = false"
-            " AND sk->>'skill_id' = :skill_id)"
+            " WHERE s.id = r.snapshot_id AND s.tenant_id = r.tenant_id"
+            " AND s.is_deleted = false AND sk->>'skill_id' = :skill_id)"
         )
         params["skill_id"] = str(filters.skill_id)
     return "\n   AND ".join(clauses), params
@@ -202,9 +203,13 @@ class AdminRunRepository:
         )
         return rows[0] if rows else None
 
-    async def get_snapshot(self, tenant_id: str, run_id: uuid.UUID) -> dict[str, Any] | None:
+    async def get_snapshot(
+        self, tenant_id: str, snapshot_id: uuid.UUID
+    ) -> dict[str, Any] | None:
         rows = await _mappings(
-            self._session, _SNAPSHOT_SQL, {"tenant_id": tenant_id, "run_id": run_id}
+            self._session,
+            _SNAPSHOT_SQL,
+            {"tenant_id": tenant_id, "snapshot_id": snapshot_id},
         )
         return rows[0] if rows else None
 

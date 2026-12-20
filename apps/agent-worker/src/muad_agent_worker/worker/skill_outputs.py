@@ -8,7 +8,7 @@ from __future__ import annotations
 import mimetypes
 from pathlib import Path
 
-from muad_agent_core.skill import SkillExecutionResult, SkillExecutionStatus
+from muad_agent_core.skill import SkillExecutionResult, assess_skill_outputs
 from muad_contracts import ArtifactPurpose
 from muad_logging import get_logger
 
@@ -25,14 +25,42 @@ async def register_skill_outputs(
     result: SkillExecutionResult,
     *,
     purpose: ArtifactPurpose = "OUTPUT",
+    failures: list[dict[str, str]] | None = None,
 ) -> tuple[RegisteredSkillOutput, ...]:
     """把 `SKILL_OUTPUT_DIR` 的文件登记为 Task-owned artifact。
 
-    登记失败只降级、不回滚执行；返回成功登记的事实，供 Agentic 工具回投给模型。
+    登记资格统一来自共享 `assess_skill_outputs`；失败只降级、不回滚执行，
+    返回已登记事实并把逐项失败写入诊断列表，供 Agentic 工具回投给模型。
     """
-    if artifacts is None or not result.outputs:
+    if not result.outputs:
         return ()
-    if result.status is not SkillExecutionStatus.SUCCEEDED:
+    assessment = assess_skill_outputs(result)
+    if not assessment.registerable:
+        reason = result.output_notice or assessment.reason
+        logger.warning(
+            "task_output_registration_rejected",
+            extra={
+                "task_id": str(task.id),
+                "reason": assessment.reason,
+                "output_notice": result.output_notice,
+                "outputs": len(result.outputs),
+            },
+        )
+        if failures is not None:
+            failures.extend(
+                {"relative_path": output.relative_path, "error_code": reason}
+                for output in result.outputs
+            )
+        return ()
+    if artifacts is None:
+        if failures is not None:
+            failures.extend(
+                {
+                    "relative_path": output.relative_path,
+                    "error_code": "OUTPUT_REGISTRATION_UNAVAILABLE",
+                }
+                for output in result.outputs
+            )
         return ()
 
     registered: list[RegisteredSkillOutput] = []
@@ -42,6 +70,10 @@ async def register_skill_outputs(
                 "task_output_missing",
                 extra={"task_id": str(task.id), "relative_path": output.relative_path},
             )
+            if failures is not None:
+                failures.append(
+                    {"relative_path": output.relative_path, "error_code": "OUTPUT_MISSING"}
+                )
             continue
         media_type = mimetypes.guess_type(output.relative_path)[0] or "application/octet-stream"
         try:
@@ -58,14 +90,19 @@ async def register_skill_outputs(
                 purpose=purpose,
             )
         except (OSError, TaskArtifactError) as exc:
+            error_code = str(getattr(exc, "code", type(exc).__name__))
             logger.warning(
                 "task_output_registration_failed",
                 extra={
                     "task_id": str(task.id),
                     "relative_path": output.relative_path,
-                    "error_code": getattr(exc, "code", type(exc).__name__),
+                    "error_code": error_code,
                 },
             )
+            if failures is not None:
+                failures.append(
+                    {"relative_path": output.relative_path, "error_code": error_code}
+                )
             continue
         registered.append(
             RegisteredSkillOutput(

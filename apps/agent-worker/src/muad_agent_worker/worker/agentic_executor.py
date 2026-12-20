@@ -159,9 +159,14 @@ class AgenticTaskExecutor:
     ) -> AgenticOutcome:
         async with AsyncExitStack() as stack:
             deps = self._deps
-            egress = await stack.enter_async_context(task_egress(
-                task, deps.settings, deps.sessions, tuple(skill.key for skill in frozen.snapshot.skills),
-            ))
+            egress = await stack.enter_async_context(
+                task_egress(
+                    task,
+                    deps.settings,
+                    deps.sessions,
+                    (*[skill.key for skill in frozen.snapshot.skills], "workspace_shell"),
+                )
+            )
             if egress is not None and deps.mcp_http is not None:
                 invocation = await egress.host_invocation(
                     operation_key="mcp:transport", skill_key="mcp:transport",
@@ -173,7 +178,7 @@ class AgenticTaskExecutor:
 
             async def execute() -> AgenticOutcome:
                 return await execute_agentic(
-                    deps, task, frozen, identity=identity, resume=resume,
+                    deps, task, frozen, identity=identity, resume=resume, workspace_egress=egress,
                     skill_runner_factory=lambda suspension: self._skill_runner(task, suspension, egress),
                 )
 

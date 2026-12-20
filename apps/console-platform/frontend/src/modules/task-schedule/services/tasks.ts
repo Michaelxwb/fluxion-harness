@@ -1,3 +1,4 @@
+import type { ExecutionResult } from './schedules';
 import { api, newRequestId, type ApiResponse } from '../../../api/client';
 import type { Page } from '../../user-identity/services/users';
 
@@ -99,7 +100,7 @@ export interface TaskHumanSummary {
   open: boolean;
 }
 
-export interface TaskDetail extends TaskListItem {
+export interface TaskDetail extends TaskListItem, ExecutionResult {
   parent_id: string | null;
   root_id: string | null;
   item_key: string | null;

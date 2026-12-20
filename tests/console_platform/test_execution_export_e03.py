@@ -51,3 +51,22 @@ def test_e03_masking_does_not_touch_token_counts() -> None:
     assert masked["max_tokens"] == 4096
     assert "sk-live" not in json.dumps(masked)
     assert "token-value-123" not in json.dumps(masked)
+
+
+def test_e03_masking_covers_quoted_json_cookie_pem_credentials() -> None:
+    masked = mask_credentials(
+        {
+            "evidence_preview": 'KeyError: "access_token":"DUMMY_A"',
+            "error_message": (
+                "Cookie: first=SECRET1; second=SECRET2\n"
+                "-----BEGIN PRIVATE KEY-----\nPEM_BODY\n-----END PRIVATE KEY-----"
+            ),
+            "safe": "visible",
+            "input_tokens": 10,
+        }
+    )
+    rendered = json.dumps(masked)
+    for secret in ("DUMMY_A", "SECRET1", "SECRET2", "PEM_BODY"):
+        assert secret not in rendered
+    assert masked["safe"] == "visible"
+    assert masked["input_tokens"] == 10

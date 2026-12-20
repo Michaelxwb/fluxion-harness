@@ -2,14 +2,14 @@
 
 真实边界（业务路径不 mock）：
 - **真实 Console HTTP/应用服务**：ASGI 直连真实应用，真实登录会话裁决 ADMIN 角色与 CSRF；
-- **真实 PostgreSQL**：凭据/成员/额度组、`control.skill_import_idempotency` 与 Runtime 的
-  `runtime.model_call_lease` 都用真实行构造，引用计数、revision CAS、事务 advisory 锁与
-  partial unique 均由数据库裁决；密钥从库里真实回读；
+- **真实 PostgreSQL + Redis**：凭据/成员/额度组用真实行构造，排空读取真实 Redis `live:cred`
+  索引（meta 控制态 READY），引用计数、revision CAS、事务 advisory 锁与 partial unique 均由
+  数据库裁决；密钥从库里真实回读；
 - 外部模型探针不属于本任务（物理 Key 检测是 TASK-028 的 `POST /api/v1/model-credentials/test`）。
 
 清库隔离：conftest 的 tenant 清理不含模型池新表，`credential_tenant` 夹具自带
 model_deployment/model_credential/model_quota_group/skill_import_idempotency/
-config_audit_log 与 runtime.model_call_lease 的清理（tenant_id 每用例唯一）。
+config_audit_log 清理与 Redis meta/live 索引种子（tenant_id 每用例唯一）。
 """
 
 from __future__ import annotations
@@ -27,10 +27,7 @@ from httpx import ASGITransport, AsyncClient
 from muad_console_platform.api.security import CSRF_COOKIE, CSRF_HEADER
 from muad_console_platform.application.audit_service import AuditActor
 from muad_console_platform.application.auth_service import hash_password
-from muad_console_platform.application.model_credential_service import (
-    ModelCredentialService,
-    derive_key_resource_id,
-)
+from muad_console_platform.application.model_credential_service import ModelCredentialService
 from muad_console_platform.infrastructure.db import get_session_factory
 from muad_console_platform.infrastructure.models.auth import ROLE_BUILDER, ConsoleAccount
 from muad_console_platform.infrastructure.models.control import (
@@ -43,6 +40,11 @@ from muad_contracts.model_pool import ModelCredentialCreate
 from sqlalchemy import text
 
 from console_platform.conftest import ADMIN_PASSWORD, TenantContext
+from console_platform.model_control_drain_support import (
+    create_console_redis_client,
+    seed_ready_meta,
+    set_credential_live,
+)
 
 URL = "/api/v1/model-credentials"
 PROVIDER = "openai"
@@ -80,7 +82,7 @@ def _digest(value: str) -> str:
 
 
 async def _purge_tenant(tenant_id: str) -> None:
-    """删本租户的成员/凭据/额度组/幂等回执/审计与在飞租约，不影响其他租户。"""
+    """删本租户的成员/凭据/额度组/幂等回执/审计，不影响其他租户。"""
     factory = get_session_factory()
     async with factory() as session:
         for statement in (
@@ -89,7 +91,6 @@ async def _purge_tenant(tenant_id: str) -> None:
             "DELETE FROM control.model_quota_group WHERE tenant_id = :tenant_id",
             "DELETE FROM control.skill_import_idempotency WHERE tenant_id = :tenant_id",
             "DELETE FROM control.config_audit_log WHERE tenant_id = :tenant_id",
-            "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
         ):
             await session.execute(text(statement), {"tenant_id": tenant_id})
         await session.commit()
@@ -113,6 +114,7 @@ async def credential_tenant(tenant: TenantContext) -> AsyncIterator[ApiContext]:
         session.add_all(groups)
         await session.commit()
         group_ids = [group.id for group in groups]
+    await seed_ready_meta(tenant.tenant_id)
     try:
         yield ApiContext(
             tenant_id=tenant.tenant_id,
@@ -219,47 +221,12 @@ async def _db_credential(tenant_id: str, credential_id: str | uuid.UUID) -> dict
         return dict(row) if row is not None else None
 
 
-async def _insert_lease(
-    ctx: ApiContext, credential_id: str, *, api_key: str = SECRET_ONE, state: str = "ACTIVE"
-) -> uuid.UUID:
-    """真实在飞租约（Runtime 表）：ACTIVE/UNKNOWN 都保留占用，供降额冲突裁决。"""
-    lease_id = uuid.uuid4()
-    factory = get_session_factory()
-    async with factory() as session:
-        await session.execute(
-            text(
-                "INSERT INTO runtime.model_call_lease "
-                "(id, tenant_id, call_attempt_id, probe_id, deployment_id, credential_id, "
-                " key_resource_id, quota_group_id, credential_revision, workload, lease_owner, "
-                " lease_until, reserved_tokens, state) "
-                "VALUES (:id, :tenant_id, :attempt_id, :probe_id, :deployment_id, :credential_id, "
-                " :key_resource_id, :quota_group_id, 1, 'PROBE', 'b216-test', "
-                " now() + interval '5 minutes', 1, :state)"
-            ),
-            {
-                "id": lease_id,
-                "tenant_id": ctx.tenant_id,
-                "attempt_id": uuid.uuid4(),
-                "probe_id": uuid.uuid4(),
-                "deployment_id": uuid.uuid4(),
-                "credential_id": uuid.UUID(credential_id),
-                "key_resource_id": derive_key_resource_id(ctx.tenant_id, PROVIDER, _digest(api_key)),
-                "quota_group_id": ctx.quota_group_id,
-                "state": state,
-            },
-        )
-        await session.commit()
-    return lease_id
-
-
-async def _set_lease_state(lease_id: uuid.UUID, state: str) -> None:
-    factory = get_session_factory()
-    async with factory() as session:
-        await session.execute(
-            text("UPDATE runtime.model_call_lease SET state = :state WHERE id = :id"),
-            {"state": state, "id": lease_id},
-        )
-        await session.commit()
+async def _set_credential_live(ctx: ApiContext, credential_id: str, *, live: bool) -> None:
+    client = create_console_redis_client()
+    try:
+        await set_credential_live(client, ctx.tenant_id, credential_id, live=live)
+    finally:
+        await client.aclose()
 
 
 async def test_b216_admin_and_csrf_guard_every_write(
@@ -448,7 +415,7 @@ async def test_b216_downgrade_and_ownership_change_require_drain(
     ctx = credential_tenant
     created = await _create(client, ctx, key=f"cred-{uuid.uuid4().hex[:8]}")
     item = await _get_item(client, ctx, created["id"])
-    lease = await _insert_lease(ctx, created["id"], state="ACTIVE")
+    await _set_credential_live(ctx, created["id"], live=True)
 
     downgrade = await client.put(
         f"{URL}/{created['id']}",
@@ -471,7 +438,7 @@ async def test_b216_downgrade_and_ownership_change_require_drain(
     )
     assert rotation.status_code == 200, "相同调用目标的值轮换可实时生效"
 
-    await _set_lease_state(lease, "UNKNOWN")
+    # UNKNOWN 仍留在 live:cred 索引（排空检查只看 live 集合）
     moved = await client.put(
         f"{URL}/{created['id']}",
         json=_put_body(item, expected_revision=3, max_inflight=12, quota_group_id=str(ctx.other_group_id)),
@@ -481,7 +448,7 @@ async def test_b216_downgrade_and_ownership_change_require_drain(
         "远端是否停止未知时保留占用，也按未排空处理"
     )
 
-    await _set_lease_state(lease, "SETTLED")
+    await _set_credential_live(ctx, created["id"], live=False)
     settled = await client.put(
         f"{URL}/{created['id']}",
         json=_put_body(item, expected_revision=3, max_inflight=4, quota_group_id=str(ctx.other_group_id)),

@@ -10,6 +10,7 @@ dependencies = [
   "muad-api",
   "muad-common",
   "muad-contracts",
+  "muad-message-delivery",
   "muad-artifact-store",
   "muad-agent-core",
   "muad-agent-tools",
@@ -23,6 +24,7 @@ dependencies = [
   "python-docx>=1.1,<2",
   "openpyxl>=3.1,<4",
   "python-pptx>=1.0,<2",
+  "pillow>=12,<13",
 ]
 
 [build-system]
@@ -36,6 +38,7 @@ where = ["src"]
 muad-api = { workspace = true }
 muad-common = { workspace = true }
 muad-contracts = { workspace = true }
+muad-message-delivery = { workspace = true }
 muad-artifact-store = { workspace = true }
 muad-agent-core = { workspace = true }
 muad-agent-tools = { workspace = true }

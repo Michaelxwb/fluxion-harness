@@ -2,7 +2,7 @@
 
 import uuid
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from muad_agent_runtime.infrastructure.models.runtime import EgressAudit
@@ -40,7 +40,7 @@ async def test_terminal_audits_are_idempotent_tenant_scoped_and_visible_to_overv
         rows = (await session.scalars(select(EgressAudit).where(
             EgressAudit.tenant_id == identity.tenant_id,
         ))).all()
-        now = datetime.now(UTC)
+        now = await session.scalar(text("SELECT now()"))
         overview = await session.scalar(text(OVERVIEW_SQL), {
             "tenant_id": identity.tenant_id, "now": now, "start": now - timedelta(days=1), "tz": "UTC",
         })
@@ -115,7 +115,7 @@ async def test_overview_separates_platform_method_and_url(async_tool_database, m
                       True, "COMPLETED", 200, 2, None)
     )
     async with sessions() as session:
-        now = datetime.now(UTC)
+        now = await session.scalar(text("SELECT now()"))
         overview = await session.scalar(text(OVERVIEW_SQL), {
             "tenant_id": identity.tenant_id, "now": now, "start": now - timedelta(days=1), "tz": "UTC",
         })

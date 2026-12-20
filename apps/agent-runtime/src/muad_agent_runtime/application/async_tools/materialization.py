@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+import sqlalchemy as sa
 from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     ToolResultBudget,
@@ -22,12 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ...infrastructure.db import SessionFactory
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolOperation, ToolResultInbox
-from ...infrastructure.models.runtime import (
-    CanonicalEvent,
-    Conversation,
-    RunRecord,
-    RuntimeSnapshot,
-)
+from ...infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
+from ...infrastructure.runtime_snapshot_store import RuntimeSnapshotStore, RuntimeSnapshotUnavailable
 from ...metrics import (
     BACKGROUND_RESULT_LATE_DISCARDED_METRIC,
     CONTEXT_COMPACTION_METRIC,
@@ -64,15 +61,28 @@ async def _read_batch(
     factory: SessionFactory, identity: ExecutionIdentity, limit: int
 ) -> tuple[RunRecord, tuple[ToolResultInbox, ...], ToolResultBudget]:
     async with factory() as session:
-        run = await session.scalar(
-            select(RunRecord).where(
-                RunRecord.id == identity.run_id,
-                RunRecord.tenant_id == identity.tenant_id,
-                RunRecord.is_deleted.is_(False),
+        run_row = (
+            await session.execute(
+                select(
+                    RunRecord.id,
+                    RunRecord.tenant_id,
+                    RunRecord.conversation_id,
+                    RunRecord.snapshot_id,
+                    RunRecord.status,
+                    RunRecord.lease_owner,
+                    RunRecord.execution_epoch,
+                    RunRecord.lease_until,
+                    RunRecord.deadline_at,
+                ).where(
+                    RunRecord.id == identity.run_id,
+                    RunRecord.tenant_id == identity.tenant_id,
+                    ((RunRecord.is_deleted) == sa.false()),
+                )
             )
-        )
-        if run is None:
+        ).mappings().first()
+        if run_row is None:
             raise ExecutionLeaseLost("materialization source missing")
+        run = RunRecord(**dict(run_row))
         ensure_execution(run, identity, await database_now(session))
         rows = tuple(
             await session.scalars(
@@ -80,22 +90,26 @@ async def _read_batch(
                 .where(
                     ToolResultInbox.tenant_id == identity.tenant_id,
                     ToolResultInbox.run_id == identity.run_id,
-                    ToolResultInbox.materialized.is_(False),
-                    ToolResultInbox.late.is_(False),
-                    ToolResultInbox.is_deleted.is_(False),
+                    ((ToolResultInbox.materialized) == sa.false()),
+                    ((ToolResultInbox.late) == sa.false()),
+                    ((ToolResultInbox.is_deleted) == sa.false()),
                 )
                 .order_by(ToolResultInbox.receipt_seq, ToolResultInbox.id)
                 .limit(limit)
             )
         )
-        snapshot = await session.scalar(
-            select(RuntimeSnapshot).prefix_with("/* materialization */").where(
-                RuntimeSnapshot.id == run.snapshot_id,
-                RuntimeSnapshot.tenant_id == identity.tenant_id,
-                RuntimeSnapshot.is_deleted.is_(False),
+        if run.snapshot_id is None:
+            raise ExecutionLeaseLost("materialization snapshot missing")
+        try:
+            policy_row = await RuntimeSnapshotStore(session).load_columns(
+                run.snapshot_id, identity.tenant_id, ("policy_json",)
             )
-        )
-        frozen = compaction_settings_of(snapshot.policy_json) if snapshot else None
+        except RuntimeSnapshotUnavailable as exc:
+            raise ExecutionLeaseLost("materialization snapshot missing") from exc
+        if policy_row is None:
+            raise ExecutionLeaseLost("materialization snapshot missing")
+        policy_json = policy_row["policy_json"]
+        frozen = compaction_settings_of(policy_json)
     return run, rows, derive_tool_result_budget(frozen)
 
 
@@ -197,7 +211,7 @@ async def _commit(
                     ToolOperation.tenant_id == identity.tenant_id,
                     ToolOperation.run_id == identity.run_id,
                     ToolOperation.id.in_([row.operation_id for row in original]),
-                    ToolOperation.is_deleted.is_(False),
+                    ((ToolOperation.is_deleted) == sa.false()),
                 )
                 .order_by(ToolOperation.id)
                 .with_for_update()
@@ -210,9 +224,9 @@ async def _commit(
                     ToolResultInbox.id.in_([row.id for row in original]),
                     ToolResultInbox.tenant_id == identity.tenant_id,
                     ToolResultInbox.run_id == identity.run_id,
-                    ToolResultInbox.materialized.is_(False),
-                    ToolResultInbox.late.is_(False),
-                    ToolResultInbox.is_deleted.is_(False),
+                    ((ToolResultInbox.materialized) == sa.false()),
+                    ((ToolResultInbox.late) == sa.false()),
+                    ((ToolResultInbox.is_deleted) == sa.false()),
                 )
                 .order_by(ToolResultInbox.receipt_seq, ToolResultInbox.id)
                 .with_for_update()
@@ -275,7 +289,7 @@ async def _append_result(
                 CanonicalEvent.tenant_id == run.tenant_id,
                 CanonicalEvent.run_id == run.id,
                 CanonicalEvent.seq == seq,
-                CanonicalEvent.is_deleted.is_(False),
+                ((CanonicalEvent.is_deleted) == sa.false()),
             )
         )
     ).one()
@@ -290,7 +304,12 @@ async def _late_batch(
     async with factory() as session:
         rows = (
             await session.execute(
-                select(ToolResultInbox, RunRecord)
+                select(
+                    ToolResultInbox,
+                    RunRecord.id.label("run_id"),
+                    RunRecord.tenant_id.label("run_tenant_id"),
+                    RunRecord.conversation_id.label("run_conversation_id"),
+                )
                 .join(
                     RunRecord,
                     (RunRecord.id == ToolResultInbox.run_id)
@@ -302,21 +321,24 @@ async def _late_batch(
                     & (Conversation.tenant_id == RunRecord.tenant_id),
                 )
                 .where(
-                    ToolResultInbox.late.is_(True),
-                    ToolResultInbox.materialized.is_(False),
-                    ToolResultInbox.is_deleted.is_(False),
-                    RunRecord.is_deleted.is_(False),
-                    Conversation.is_deleted.is_(False),
+                    ((ToolResultInbox.late) == sa.true()),
+                    ((ToolResultInbox.materialized) == sa.false()),
+                    ((ToolResultInbox.is_deleted) == sa.false()),
+                    ((RunRecord.is_deleted) == sa.false()),
+                    ((Conversation.is_deleted) == sa.false()),
                 )
                 .order_by(ToolResultInbox.create_time, ToolResultInbox.id)
                 .limit(limit)
             )
         ).all()
     grouped: dict[UUID, tuple[RunRecord, list[ToolResultInbox]]] = {}
-    for inbox, run in rows:
-        entry = grouped.get(run.id)
+    for inbox, run_id, run_tenant_id, run_conversation_id in rows:
+        entry = grouped.get(run_id)
         if entry is None:
-            grouped[run.id] = (run, [inbox])
+            run = RunRecord(
+                id=run_id, tenant_id=run_tenant_id, conversation_id=run_conversation_id
+            )
+            grouped[run_id] = (run, [inbox])
         else:
             entry[1].append(inbox)
     return tuple((run, tuple(inboxes)) for run, inboxes in grouped.values())
@@ -340,7 +362,7 @@ async def _commit_late(
             select(Conversation.id).where(
                 Conversation.id == run.conversation_id,
                 Conversation.tenant_id == run.tenant_id,
-                Conversation.is_deleted.is_(False),
+                ((Conversation.is_deleted) == sa.false()),
             )
         )
         if conversation is None:
@@ -352,9 +374,9 @@ async def _commit_late(
                     ToolResultInbox.id.in_([row.id for row in original]),
                     ToolResultInbox.tenant_id == run.tenant_id,
                     ToolResultInbox.run_id == run.id,
-                    ToolResultInbox.late.is_(True),
-                    ToolResultInbox.materialized.is_(False),
-                    ToolResultInbox.is_deleted.is_(False),
+                    ((ToolResultInbox.late) == sa.true()),
+                    ((ToolResultInbox.materialized) == sa.false()),
+                    ((ToolResultInbox.is_deleted) == sa.false()),
                 )
                 .order_by(ToolResultInbox.create_time, ToolResultInbox.id)
                 .with_for_update()
@@ -369,7 +391,7 @@ async def _commit_late(
                 .where(
                     ToolOperation.tenant_id == run.tenant_id,
                     ToolOperation.id.in_([row.operation_id for row in rows]),
-                    ToolOperation.is_deleted.is_(False),
+                    ((ToolOperation.is_deleted) == sa.false()),
                 )
                 .order_by(ToolOperation.id)
                 .with_for_update()

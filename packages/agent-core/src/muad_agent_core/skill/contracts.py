@@ -37,6 +37,15 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查导入，运行时不加�
 
 #: stdout/stderr 单流上限（字节）；与 SandboxSpec 的默认上限同口径。
 MAX_OUTPUT_BYTES = 64 * 1024
+#: Skill 结果边界通知（闭集；优先级 path > directory limit > stream limit）。
+SKILL_STDOUT_LIMIT = "SKILL_STDOUT_LIMIT"
+SANDBOX_OUTPUT_LIMIT = "SANDBOX_OUTPUT_LIMIT"
+SKILL_OUTPUT_PATH_INVALID = "SKILL_OUTPUT_PATH_INVALID"
+OUTPUT_NOTICE_PRIORITY: tuple[str, ...] = (
+    SKILL_OUTPUT_PATH_INVALID,
+    SANDBOX_OUTPUT_LIMIT,
+    SKILL_STDOUT_LIMIT,
+)
 DEFAULT_OUTPUT_MAX_FILES = 100
 DEFAULT_OUTPUT_MAX_FILE_BYTES = 16 * 1024 * 1024
 DEFAULT_OUTPUT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -45,6 +54,21 @@ class SkillExecutionStatus(StrEnum):
     FAILED = "FAILED"
     TIMED_OUT = "TIMED_OUT"
     CANCELLED = "CANCELLED"
+
+
+class SkillResultContractState(StrEnum):
+    """显式结果契约的三态：校验通过/失败/因输出截断无法完成校验。"""
+
+    PASSED = "PASSED"
+    FAILED = "FAILED"
+    UNVERIFIED_DUE_TO_TRUNCATION = "UNVERIFIED_DUE_TO_TRUNCATION"
+
+
+class ProfileFailureCause(StrEnum):
+    """结果契约失败原因：显式契约校验失败 vs 仅由输出截断诱发。"""
+
+    CONTRACT = "CONTRACT"
+    TRUNCATION = "TRUNCATION"
 
 
 class SkillExecutionError(RuntimeError):
@@ -195,6 +219,20 @@ class SkillExecutionResult:
     business_conclusion: SkillBusinessConclusion | None = None
     result_error_code: str | None = None
     execution_started: bool | None = None
+    #: 沙箱进程可信完成事实：未遭宿主强制终止且自然退出 0；流截断不改变该事实。
+    process_completed: bool = False
+    terminated_by_host: bool = False
+    #: 兼容显式完成事实（设置后优先于 process_completed/terminated_by_host 的组合）。
+    completion_proven: bool | None = None
+    #: 显式结果契约状态与失败原因（仅在有/需校验结果契约时设置）。
+    contract_state: SkillResultContractState | None = None
+    profile_failure_cause: ProfileFailureCause | None = None
+
+    @property
+    def output_complete(self) -> bool:
+        if self.completion_proven is not None:
+            return self.completion_proven and not self.terminated_by_host
+        return self.process_completed and not self.terminated_by_host and self.exit_code == 0
 
 
 @dataclass(frozen=True, slots=True)

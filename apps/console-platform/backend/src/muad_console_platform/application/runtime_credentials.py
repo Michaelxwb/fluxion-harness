@@ -45,7 +45,8 @@ from .model_credential_service import derive_key_resource_id
 
 _TASK_EXECUTION_OWNER_SQL = text(
     "SELECT actor_user_id,"
-    " execution_snapshot_json -> 'model' ->> 'id' AS frozen_model_id"
+    " execution_snapshot_json -> 'model' ->> 'id' AS frozen_model_id,"
+    " execution_snapshot_json -> 'model' -> 'summary_model' ->> 'id' AS frozen_summary_model_id"
     " FROM task.task_execution"
     " WHERE id = :task_execution_id AND tenant_id = :tenant_id AND is_deleted = false"
 )
@@ -66,10 +67,25 @@ async def _require_task_owner(
     execution_actor = uuid.UUID(str(row["actor_user_id"]))
     if payload.actor_user_id is None or payload.actor_user_id != execution_actor:
         raise AppError(ErrorCode.TASK_ACCESS_DENIED)
-    # 快照缺 `model.id` 的旧行无法复核 ⇒ 拒绝（不是"放行未限定"）
+    # 主模型身份必须有效且必须匹配；摘要模型是脆弱可降级的独立引用，
+    # 它的 id 非法/缺失不能让合法主模型请求失败，也不能替代主模型身份。
     frozen_model_id = row["frozen_model_id"]
-    if frozen_model_id is None or uuid.UUID(str(frozen_model_id)) != payload.model_id:
+    try:
+        main_model_id = uuid.UUID(str(frozen_model_id)) if frozen_model_id is not None else None
+    except (TypeError, ValueError):
+        main_model_id = None
+    if main_model_id is None:
         raise AppError(ErrorCode.TASK_ACCESS_DENIED)
+    if main_model_id != payload.model_id:
+        frozen_summary_model_id = row["frozen_summary_model_id"]
+        summary_model_id: uuid.UUID | None = None
+        if frozen_summary_model_id is not None:
+            try:
+                summary_model_id = uuid.UUID(str(frozen_summary_model_id))
+            except (TypeError, ValueError):
+                summary_model_id = None
+        if summary_model_id is None or summary_model_id != payload.model_id:
+            raise AppError(ErrorCode.TASK_ACCESS_DENIED)
 
 
 def require_service_identity(token: str | None, expected: str | None) -> None:
@@ -123,8 +139,17 @@ async def _frozen_selection(
     if deployment is None or credential is None:
         raise AppError(ErrorCode.COMMON_NOT_FOUND)
     if deployment.credential_id != credential.id or credential.revision != payload.expected_revision:
-        # 冻结的非密钥引用已经与当前事实不符：重新选择成员/预占，而不是拿新 Key 消费旧槽位
-        raise AppError(ErrorCode.MODEL_CREDENTIAL_CHANGED)
+        # 冻结的非密钥引用已经与当前事实不符：重新选择成员/预占，而不是拿新 Key 消费旧槽位。
+        # 只回非密钥定位字段，便于 Worker/运维区分版本前进与成员-凭据错配。
+        raise AppError(
+            ErrorCode.MODEL_CREDENTIAL_CHANGED,
+            data={
+                "deployment_id": str(deployment.id),
+                "credential_id": str(credential.id),
+                "expected_revision": payload.expected_revision,
+                "actual_revision": credential.revision,
+            },
+        )
     return selected_credential(tenant_id, model_id, deployment.id, credential)
 
 

@@ -42,6 +42,7 @@ from muad_platform_sdk.skill_access import SkillPlatformContext
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..application.agentic.outputs import RegisteredSkillOutput
 from ..application.batch_fanout import (
     BATCH_PLAN_KEY,
     BATCH_REF_KEY,
@@ -101,11 +102,21 @@ class TaskExecutionError(Exception):
         *,
         retryable: bool | None = None,
         platform_sessions: dict[str, object] | None = None,
+        evidence_preview: str = "",
+        output_truncated: bool | None = None,
+        failure_layer: str | None = None,
+        exit_code: int | None = None,
+        diagnostic: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = code not in NON_RETRYABLE_CODES if retryable is None else retryable
         self.platform_sessions = platform_sessions
+        self.evidence_preview = evidence_preview
+        self.output_truncated = output_truncated
+        self.failure_layer = failure_layer
+        self.exit_code = exit_code
+        self.diagnostic = dict(diagnostic) if diagnostic else None
 
 
 def task_env(task: TaskExecution) -> dict[str, str]:
@@ -291,6 +302,8 @@ def skill_result_facts(result: SkillExecutionResult) -> dict[str, Any]:
     facts: dict[str, Any] = {}
     if result.execution_started is not None:
         facts["execution_started"] = result.execution_started
+    if result.profile_failure_cause is not None:
+        facts["profile_failure_cause"] = result.profile_failure_cause.value
     if result.execution_status is None:
         return facts
     facts.update(
@@ -418,7 +431,10 @@ class SkillTaskExecutor:
     async def _finish_skill_result(self, task: TaskExecution, source: str,
                                    result: SkillExecutionResult) -> dict[str, Any]:
         self._record_result(source, result)
-        await self._register_outputs(task, result)
+        registration_failures: list[dict[str, str]] = []
+        registered = await self._register_outputs(
+            task, result, failures=registration_failures
+        )
         payload = dict(result.result) if result.result else {}
         plan = self._parse_plan(payload) if result.execution_status is None else None
         if plan is not None:
@@ -432,8 +448,15 @@ class SkillTaskExecutor:
                 # 父任务已经不归本次执行所有：不写任何东西，等 CAS 拦下收尾。
                 raise TaskExecutionError(exc.code, str(exc)) from exc
             return self._batch_envelope(task, summary)
+        effective_status = str(result.status)
+        if (
+            result.status is SkillExecutionStatus.SUCCEEDED
+            and result.output_notice
+            in {"SKILL_STDOUT_LIMIT", "SANDBOX_OUTPUT_LIMIT", "SKILL_OUTPUT_PATH_INVALID"}
+        ):
+            effective_status = str(SkillExecutionStatus.FAILED)
         return {
-            "status": str(result.status),
+            "status": effective_status,
             **skill_result_facts(result),
             # `is not None` 而不是真值判断：脚本打印 `{}` 是**一个合法的结构化结果**，
             # 用真值判断会把它折成 `None`，随后 `interpret_execution` 的 stdout 兜底
@@ -443,25 +466,30 @@ class SkillTaskExecutor:
             "stderr": result.stderr,
             "duration_ms": result.duration_ms,
             "exit_code": result.exit_code,
-            "outputs": [
-                {
-                    "relative_path": output.relative_path,
-                    "size": output.size,
-                    "checksum": output.checksum,
-                }
-                for output in result.outputs
-            ],
+            "outputs": [item.as_payload() for item in registered],
+            "required_count": len(result.outputs),
+            "all_required_registered": bool(result.outputs)
+            and len(registered) == len(result.outputs)
+            and not registration_failures,
+            "registration_failures": registration_failures,
             "output_notice": result.output_notice,
+            "output_truncated": result.output_truncated,
         }
 
     async def _register_outputs(
-        self, task: TaskExecution, result: SkillExecutionResult
-    ) -> None:
+        self,
+        task: TaskExecution,
+        result: SkillExecutionResult,
+        *,
+        failures: list[dict[str, str]] | None = None,
+    ) -> tuple[RegisteredSkillOutput, ...]:
         """Agentic 的异步操作子任务只登记内部源文件。"""
         purpose: ArtifactPurpose = (
             "TOOL_RESULT" if task.parent_id is not None and task.source_operation_id is not None else "OUTPUT"
         )
-        await register_skill_outputs(self._artifacts, task, result, purpose=purpose)
+        return await register_skill_outputs(
+            self._artifacts, task, result, purpose=purpose, failures=failures
+        )
 
     async def _acquire_workspace(
         self, task: TaskExecution, identity: FrozenWorkspace
@@ -491,15 +519,7 @@ class SkillTaskExecutor:
     async def _finish_workspace(self, lease: WorkspaceLease) -> None:
         assert self._workspace_store is not None
         try:
-            await self._workspace_store.refresh_usage(lease)
-        except Exception as exc:  # noqa: BLE001 - 统计失败不得覆盖执行结果
-            logger.warning(
-                "skill_workspace_usage_refresh_failed execution_id=%s error=%s",
-                lease.execution_id,
-                type(exc).__name__,
-            )
-        try:
-            await self._workspace_store.release(lease)
+            await self._workspace_store.finish(lease)
         except Exception as exc:  # noqa: BLE001 - 释放失败不得覆盖执行结果
             logger.warning(
                 "skill_workspace_release_failed execution_id=%s error=%s",
@@ -510,7 +530,11 @@ class SkillTaskExecutor:
     def _record_result(self, source: str, result: SkillExecutionResult) -> None:
         labels = {"source": source}
         record_outcome(SKILL_EXECUTION_METRIC, result.status.value, labels)
-        if result.output_notice in {"SKILL_OUTPUT_PATH_INVALID", "SANDBOX_OUTPUT_LIMIT"}:
+        if result.output_notice in {
+            "SKILL_OUTPUT_PATH_INVALID",
+            "SANDBOX_OUTPUT_LIMIT",
+            "SKILL_STDOUT_LIMIT",
+        }:
             metric = (
                 SKILL_OUTPUT_PATH_INVALID_METRIC
                 if result.output_notice == "SKILL_OUTPUT_PATH_INVALID"

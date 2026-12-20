@@ -1,7 +1,6 @@
 """TASK-006（functional）：Gateway 等待态、SSE 断流重连与终态主动投递。
 
-真实边界：生产 `InboundPipeline` + 生产 `ExecutionProgress`/`StreamRenderer`/SSE 解析 +
-生产 `ActiveChannelDelivery`（真实 reserve→发送→ack 状态转换，API-18 端口是进程内替身）；
+真实边界：生产 `InboundPipeline` + 生产 `ExecutionProgress`/`StreamRenderer`/SSE 解析；
 Runtime 以带 canonical seq 的事件源替身模拟"等待 → 断流 → 按 `after_seq` 重连"，
 断言不重复 POST、不重置预算、终态只出一次。
 """
@@ -11,22 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID, uuid4
 
 from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
-from muad_api import AppError
 from muad_api.catalog import MessageCatalog
-from muad_contracts import DeliveryMessage, DeliveryRouteInput
-from muad_contracts.channel_delivery import (
-    DeliveryAck,
-    DeliveryAckReceipt,
-    DeliveryLeaseGrant,
-    DeliveryReceiptPayload,
-    DeliveryReservationRequest,
-)
-from muad_im_gateway.application.channel_delivery import ActiveChannelDelivery
+from muad_contracts import DeliveryRouteInput
 from muad_im_gateway.application.inbound import InboundPipeline
 from muad_im_gateway.application.progress import ExecutionProgress, ProgressPhase
 from muad_im_gateway.application.sse import SseEvent, iter_sse_events
@@ -96,104 +84,11 @@ class ExpiredSessionAdapter(FakeChannelAdapter):
         raise ChannelAdapterUnavailable("inbound callback context expired")
 
 
-class NoActiveAdapter:
-    """最小适配器：没有 `send_active` 主动投递能力。"""
-
-    name = "WECOM"
-
-    def __init__(self) -> None:
-        self.sent: list[DeliveryMessage] = []
-
-    async def start(self) -> None: ...
-    async def stop(self) -> None: ...
-
-    async def iter_events(self):  # type: ignore[no-untyped-def]
-        return
-        yield
-
-    async def send(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
-        self.sent.append(message)
-
-    async def stream(self, route: DeliveryRouteInput, chunks: Any) -> None: ...
-
-
-class FailingActiveAdapter(FakeChannelAdapter):
-    async def send_active(self, route: DeliveryRouteInput, message: DeliveryMessage) -> None:
-        raise ChannelAdapterUnavailable("active channel down")
-
-
-class FakeChannelDeliveryProtocol:
-    """API-18 协调端口的进程内替身（真实验收边界见 B-267 的 HTTP/PG 证据）。
-
-    只实现本文件断言所需的状态转换：首次 reserve 授租约；`DELIVERED` 冻结首次回执并在重放时
-    原样返回；`NOT_SENT` 释放投递资格（可重试）；失约 ack 显式失败（停手）。
-    """
-
-    def __init__(self) -> None:
-        self.reserves: list[DeliveryReservationRequest] = []
-        self.acks: list[DeliveryAck] = []
-        self._ids: dict[str, UUID] = {}
-        self._epochs: dict[str, int] = {}
-        self._owners: dict[str, UUID | None] = {}
-        self._receipts: dict[str, DeliveryReceiptPayload] = {}
-
-    async def reserve_delivery(
-        self, request: DeliveryReservationRequest, *, tenant_id: str
-    ) -> DeliveryLeaseGrant:
-        self.reserves.append(request)
-        key = request.delivery_key
-        if key in self._receipts:
-            return self._grant(key, lease=False)
-        self._epochs[key] = self._epochs.get(key, 0) + 1
-        self._owners[key] = request.attempt_id
-        return self._grant(key, lease=True)
-
-    async def ack_delivery(
-        self, notification_id: UUID, body: DeliveryAck, *, tenant_id: str
-    ) -> DeliveryAckReceipt:
-        self.acks.append(body)
-        key = body.delivery_key
-        if self._owners.get(key) != body.attempt_id or self._epochs.get(key) != body.epoch:
-            raise AppError("DELIVERY_LEASE_LOST")
-        if body.outcome == "DELIVERED":
-            self._receipts[key] = DeliveryReceiptPayload(
-                outcome="DELIVERED",
-                attempt=body.epoch,
-                attempt_id=body.attempt_id,
-                lease_epoch=body.epoch,
-                acked_at=datetime.now(UTC),
-                result=body.result,
-            )
-        self._owners[key] = None
-        return DeliveryAckReceipt(
-            notification_id=notification_id,
-            delivery_key=key,
-            state="DELIVERED" if body.outcome == "DELIVERED" else "PENDING",
-            attempt=body.epoch,
-            reused=False,
-            receipt=self._receipts.get(key),
-        )
-
-    def _grant(self, key: str, *, lease: bool) -> DeliveryLeaseGrant:
-        receipt = self._receipts.get(key)
-        return DeliveryLeaseGrant(
-            notification_id=self._ids.setdefault(key, uuid4()),
-            delivery_key=key,
-            state="DELIVERING" if lease else ("DELIVERED" if receipt else "PENDING"),
-            lease_epoch=self._epochs.get(key, 0) if lease else 0,
-            lease_until=datetime.now(UTC) + timedelta(seconds=30) if lease else None,
-            attempt=self._epochs.get(key, 0),
-            reused=receipt is not None,
-            receipt=receipt,
-        )
-
-
 def _pipeline(
     catalog: MessageCatalog,
     runtime: FakeRuntimeClient,
     *,
     dedupe: InMemoryDedupeStore | None = None,
-    channel_delivery: ActiveChannelDelivery | None = None,
     attempts: int = 0,
 ) -> InboundPipeline:
     console = FakeConsoleClient()
@@ -205,7 +100,6 @@ def _pipeline(
         catalog=catalog,
         tenant_id="tenant-waiting",
         delta_flush_interval_sec=0.0,
-        channel_delivery=channel_delivery,
         runtime_reconnect_attempts=attempts,
         runtime_reconnect_delay_sec=0.0,
     )
@@ -397,14 +291,11 @@ async def test_lost_reply_session_leaves_terminal_to_the_pump(
     )
     session = RecordingSession(fail_stream=True)
     adapter = SessionAdapter(session)
-    protocol = FakeChannelDeliveryProtocol()
-    delivery = ActiveChannelDelivery(protocol)
-    pipeline = _pipeline(catalog, runtime, channel_delivery=delivery)
+    pipeline = _pipeline(catalog, runtime)
 
     assert await pipeline.handle(adapter, make_envelope("兜底")) is True
     # Gateway 不再主动发送终态、不占投递键；持久投递泵按稳定键负责唯一一次真实发送。
     assert adapter.sent_active == ()
-    assert protocol.reserves == [] and protocol.acks == []
 
 
 async def test_expired_reply_session_leaves_terminal_to_the_pump(
@@ -425,50 +316,3 @@ async def test_expired_reply_session_leaves_terminal_to_the_pump(
     assert await pipeline.handle(adapter, make_envelope("过期")) is True
     assert adapter.sent_active == ()
     assert adapter.streamed == () and adapter.sent == ()
-
-
-async def test_missing_active_capability_is_an_explicit_failure() -> None:
-    adapter = NoActiveAdapter()
-    protocol = FakeChannelDeliveryProtocol()
-    delivery = ActiveChannelDelivery(protocol)
-    route = DeliveryRouteInput(
-        channel="WECOM", bot_id="bot-1", external_user_id="ext-1", external_conversation_id="c"
-    )
-    assert (
-        await delivery.deliver(
-            adapter, route, tenant_id="tenant-1", run_id="run-no-cap", text="答案"
-        )
-        == "failed"
-    )
-    assert adapter.sent == []
-    assert protocol.reserves == [], "没有发送能力就不该占投递资格"
-
-
-async def test_active_send_failure_releases_the_claim_and_reports_failure() -> None:
-    route = DeliveryRouteInput(
-        channel="WECOM", bot_id="bot-1", external_user_id="ext-1", external_conversation_id="c"
-    )
-    protocol = FakeChannelDeliveryProtocol()
-    delivery = ActiveChannelDelivery(protocol)
-    failing = FailingActiveAdapter()
-    assert (
-        await delivery.deliver(
-            failing, route, tenant_id="tenant-1", run_id="run-fail", text="答案"
-        )
-        == "failed"
-    )
-    # 没送达 ⇒ ack NOT_SENT（回到可重试状态），不宣称成功、也不留成功回执
-    assert [ack.outcome for ack in protocol.acks] == ["NOT_SENT"]
-    assert await delivery.deliver(
-        failing, route, tenant_id="tenant-1", run_id="run-fail", text="答案"
-    ) == "failed"
-    # 能力恢复时仍可真实补发：重试拿到新租约、发送成功后冻结回执
-    recovered = FakeChannelAdapter()
-    assert (
-        await delivery.deliver(
-            recovered, route, tenant_id="tenant-1", run_id="run-fail", text="答案"
-        )
-        == "delivered"
-    )
-    assert [message.text for _route, message in recovered.sent_active] == ["答案"]
-    assert [ack.outcome for ack in protocol.acks][-1] == "DELIVERED"

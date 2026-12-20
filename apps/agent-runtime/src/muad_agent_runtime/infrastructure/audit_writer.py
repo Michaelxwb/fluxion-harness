@@ -1,26 +1,33 @@
-"""tool/egress/model 三类审计写入 port 的 DB 实现（runtime schema 三张审计表）。"""
+"""tool/egress/model 三类审计写入 port 的 DB 实现（runtime schema 三张审计表）。
+
+TASK-011：工具回合批量写入；有调用方事务时复用同一 session/保存点批写；独立模型/egress
+审计走进程级按表 AuditBatcher，caller await commit；移除 EgressAuditSpool 补偿链。
+"""
 
 from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-import sqlalchemy as sa
 from muad_logging import get_logger
 from muad_logging.redaction import redact_text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..application.egress_spool import EgressAuditSpool
+from ..application.audit_batcher import (
+    AuditBatcher,
+    AuditEntry,
+    AuditWriteError,
+    AuditWriteOutcome,
+    get_process_audit_batcher,
+    shutdown_process_audit_batchers,
+    write_audit_entries_in_session,
+)
 from ..application.memory_observability import memory_audit_preview
 from ..infrastructure.db import SessionFactoryProvider, get_session_factory
-from ..infrastructure.models.runtime import (
-    EgressAudit,
-    ModelInvocationAudit,
-    ToolCallAudit,
-)
 from ..metrics import TOOL_AUDIT_METRIC, record_outcome
 
 logger = get_logger(__name__)
@@ -76,8 +83,35 @@ def bounded_diagnostic(value: object) -> dict[str, Any] | None:
     return redacted if isinstance(redacted, dict) else None
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCallAuditEntry:
+    tool_call_id: str
+    tool_name: str
+    tool_kind: str
+    prepared_args_hash: str
+    args_preview_json: dict[str, Any]
+    status: str
+    start_time: datetime
+    end_time: datetime | None = None
+    latency_ms: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    artifact_id: uuid.UUID | None = None
+    business_status: str | None = None
+    execution_status: str | None = None
+    failure_layer: str | None = None
+    exit_code: int | None = None
+    output_truncated: bool | None = None
+    evidence_preview: str | None = None
+    retryable: bool | None = None
+    retry_disposition: str | None = None
+    agent_disposition: str | None = None
+    diagnostic_json: Mapping[str, Any] | None = None
+    audit_id: uuid.UUID | None = None
+
+
 class RuntimeAuditWriter:
-    """注入执行链的审计 port；每个事件独立短事务，不携带凭据字段。"""
+    """注入执行链的审计 port；不携带凭据字段，session-aware 路径不嵌套事务。"""
 
     def __init__(
         self,
@@ -89,7 +123,6 @@ class RuntimeAuditWriter:
         user_id: uuid.UUID,
         session_factory: SessionFactoryProvider | None = None,
         credential_canaries: tuple[str, ...] = (),
-        egress_spool: EgressAuditSpool | None = None,
     ) -> None:
         self._tenant_id = tenant_id
         self._run_id = run_id
@@ -98,7 +131,6 @@ class RuntimeAuditWriter:
         self._user_id = user_id
         self._session_factory = session_factory or get_session_factory
         self._credential_canaries = credential_canaries
-        self._egress_spool = egress_spool
 
     async def record_tool_call(
         self,
@@ -113,6 +145,7 @@ class RuntimeAuditWriter:
         end_time: datetime | None = None,
         latency_ms: int | None = None,
         error_code: str | None = None,
+        error_message: str | None = None,
         artifact_id: uuid.UUID | None = None,
         business_status: str | None = None,
         execution_status: str | None = None,
@@ -124,22 +157,10 @@ class RuntimeAuditWriter:
         retry_disposition: str | None = None,
         agent_disposition: str | None = None,
         diagnostic_json: Mapping[str, Any] | None = None,
+        session: AsyncSession | None = None,
     ) -> None:
-        """写一条工具审计；同一 Run 内同一 `tool_call_id` 只保留**首次**行（幂等重放）。
-
-        模型在已产生正文后重试时可能重复自己（重发同一个工具调用，design §3.6）：操作层按
-        `(run_id, source_tool_call_id)` 返回原操作、业务键不更换；审计层同样按
-        `(run_id, tool_call_id)` 幂等——`ON CONFLICT DO NOTHING` 保留原行，重放不替换审计事实、
-        不把唯一约束冲突升级成 Run 失败。
-        """
-        if tool_name == "remember":
-            args_preview_json = memory_audit_preview(
-                args_preview_json,
-                args_hash=prepared_args_hash,
-                status=status,
-                canaries=self._credential_canaries,
-            )
-        inserted = await self._insert_tool_call(
+        """写一条工具审计；同一 Run 内同一 `tool_call_id` 幂等保留首次行。"""
+        entry = ToolCallAuditEntry(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             tool_kind=tool_kind,
@@ -150,6 +171,7 @@ class RuntimeAuditWriter:
             end_time=end_time,
             latency_ms=latency_ms,
             error_code=error_code,
+            error_message=error_message,
             artifact_id=artifact_id,
             business_status=business_status,
             execution_status=execution_status,
@@ -162,80 +184,93 @@ class RuntimeAuditWriter:
             agent_disposition=agent_disposition,
             diagnostic_json=diagnostic_json,
         )
-        if inserted is None:
-            record_outcome(TOOL_AUDIT_METRIC, "replay_skipped")
-            logger.info(
-                "tool_call_audit_replay_skipped",
-                extra={"run_id": str(self._run_id), "tool_call_id": tool_call_id},
+        outcomes = await self.record_tool_calls([entry], session=session)
+        if outcomes and outcomes[0].error is not None:
+            raise AuditWriteError(
+                "tool_call_audit", outcomes[0].entry_id, type(outcomes[0].error).__name__
             )
-            return
-        record_outcome(TOOL_AUDIT_METRIC, "inserted")
 
-    async def _insert_tool_call(
+    async def record_tool_calls(
         self,
+        entries: Sequence[ToolCallAuditEntry],
         *,
-        tool_call_id: str,
-        tool_name: str,
-        tool_kind: str,
-        prepared_args_hash: str,
-        args_preview_json: dict[str, Any],
-        status: str,
-        start_time: datetime,
-        end_time: datetime | None,
-        latency_ms: int | None,
-        error_code: str | None,
-        artifact_id: uuid.UUID | None,
-        business_status: str | None,
-        execution_status: str | None,
-        failure_layer: str | None,
-        exit_code: int | None,
-        output_truncated: bool | None,
-        evidence_preview: str | None,
-        retryable: bool | None,
-        retry_disposition: str | None,
-        agent_disposition: str | None,
-        diagnostic_json: Mapping[str, Any] | None,
-    ) -> uuid.UUID | None:
-        """幂等插入：命中原行（重放）返回 None，新行返回其 id。"""
-        async with self._session_factory()() as session:
-            inserted = await session.scalar(
-                pg_insert(ToolCallAudit)
-                .values(
-                    tenant_id=self._tenant_id,
-                    run_id=self._run_id,
-                    task_id=self._task_id,
-                    conversation_id=self._conversation_id,
-                    tool_call_id=tool_call_id,
-                    tool_name=tool_name,
-                    tool_kind=tool_kind,
-                    prepared_args_hash=prepared_args_hash,
-                    args_preview_json=redact_sensitive(args_preview_json),
-                    status=status,
-                    start_time=start_time,
-                    end_time=end_time,
-                    latency_ms=latency_ms,
-                    error_code=error_code,
-                    artifact_id=artifact_id,
-                    business_status=business_status or "UNKNOWN",
-                    execution_status=execution_status,
-                    failure_layer=failure_layer,
-                    exit_code=exit_code,
-                    output_truncated=output_truncated,
-                    # skill stdout 不默认可信：写入前必须脱敏（design §4.7）。
-                    evidence_preview=redact_text(evidence_preview) if evidence_preview else None,
-                    retryable=retryable,
-                    retry_disposition=retry_disposition,
-                    agent_disposition=agent_disposition,
-                    diagnostic_json=bounded_diagnostic(diagnostic_json),
-                )
-                .on_conflict_do_nothing(
-                    index_elements=["run_id", "tool_call_id"],
-                    index_where=sa.text("run_id IS NOT NULL AND is_deleted = false"),
-                )
-                .returning(ToolCallAudit.id)
+        session: AsyncSession | None = None,
+    ) -> list[AuditWriteOutcome]:
+        """工具回合批写：一个事务（或调用方 session）内多行 INSERT + 冲突幂等。"""
+        if not entries:
+            return []
+        audit_entries = [self._tool_entry(entry) for entry in entries]
+        if session is not None:
+            outcomes = await write_audit_entries_in_session(session, audit_entries)
+        else:
+            outcomes = await self._write_independent(audit_entries)
+        self._record_tool_outcomes(outcomes)
+        return outcomes
+
+    def _tool_entry(self, entry: ToolCallAuditEntry) -> AuditEntry:
+        entry_id = entry.audit_id or uuid.uuid4()
+        args_preview = entry.args_preview_json
+        if entry.tool_name == "remember":
+            args_preview = memory_audit_preview(
+                args_preview,
+                args_hash=entry.prepared_args_hash,
+                status=entry.status,
+                canaries=self._credential_canaries,
             )
-            await session.commit()
-        return inserted
+        values = {
+            "id": entry_id,
+            "tenant_id": self._tenant_id,
+            "run_id": self._run_id,
+            "task_id": self._task_id,
+            "conversation_id": self._conversation_id,
+            "tool_call_id": entry.tool_call_id,
+            "tool_name": entry.tool_name,
+            "tool_kind": entry.tool_kind,
+            "prepared_args_hash": entry.prepared_args_hash,
+            "args_preview_json": redact_sensitive(args_preview),
+            "status": entry.status,
+            "start_time": entry.start_time,
+            "end_time": entry.end_time,
+            "latency_ms": entry.latency_ms,
+            "error_code": entry.error_code,
+            "error_message": redact_text(entry.error_message) if entry.error_message else None,
+            "artifact_id": entry.artifact_id,
+            "business_status": entry.business_status or "UNKNOWN",
+            "execution_status": entry.execution_status,
+            "failure_layer": entry.failure_layer,
+            "exit_code": entry.exit_code,
+            "output_truncated": entry.output_truncated,
+            "evidence_preview": redact_text(entry.evidence_preview) if entry.evidence_preview else None,
+            "retryable": entry.retryable,
+            "retry_disposition": entry.retry_disposition,
+            "agent_disposition": entry.agent_disposition,
+            "diagnostic_json": bounded_diagnostic(entry.diagnostic_json),
+        }
+        return AuditEntry(
+            table="tool_call_audit",
+            entry_id=entry_id,
+            values=values,
+            conflict_elements=("run_id", "tool_call_id"),
+            conflict_where="run_id IS NOT NULL AND is_deleted = false",
+        )
+
+    async def _write_independent(self, entries: Sequence[AuditEntry]) -> list[AuditWriteOutcome]:
+        async with self._session_factory()() as session:
+            async with session.begin():
+                return await write_audit_entries_in_session(session, entries)
+
+    def _record_tool_outcomes(self, outcomes: Sequence[AuditWriteOutcome]) -> None:
+        for outcome in outcomes:
+            if outcome.inserted:
+                record_outcome(TOOL_AUDIT_METRIC, "inserted")
+            elif outcome.error is None:
+                record_outcome(TOOL_AUDIT_METRIC, "replay_skipped")
+                logger.info("tool_call_audit_replay_skipped", extra={"run_id": str(self._run_id)})
+            else:
+                logger.warning(
+                    "tool_call_audit_write_failed",
+                    extra={"run_id": str(self._run_id), "error_type": type(outcome.error).__name__},
+                )
 
     async def record_egress(
         self,
@@ -251,59 +286,47 @@ class RuntimeAuditWriter:
         error_code: str | None = None,
         attempt_id: str | None = None,
         phase: str = "completed",
+        session: AsyncSession | None = None,
     ) -> None:
-        """Write one redacted egress phase; replay of the same attempt phase is ignored."""
-        attempt_id = attempt_id or uuid.uuid4().hex
-        try:
-            async with self._session_factory()() as session:
-                inserted = await session.scalar(
-                    pg_insert(EgressAudit)
-                    .values(
-                        tenant_id=self._tenant_id,
-                        run_id=self._run_id,
-                        task_id=self._task_id,
-                        user_id=self._user_id,
-                        target_type=target_type,
-                        target=target,
-                        operation=operation,
-                        method=method,
-                        policy_decision=policy_decision,
-                        status_code=status_code,
-                        result_status=result_status,
-                        latency_ms=latency_ms,
-                        error_code=error_code,
-                        attempt_id=attempt_id,
-                        phase=phase,
-                    )
-                    .on_conflict_do_nothing(index_elements=["tenant_id", "attempt_id", "phase"])
-                    .returning(EgressAudit.id)
-                )
-                await session.commit()
-        except Exception:
-            if self._egress_spool is None:
-                raise
-            event = {
+        """写一条已脱敏 egress 阶段；同 attempt/phase 幂等；DB 失败显式上抛，无补偿 spool。"""
+        attempt = attempt_id or uuid.uuid4().hex
+        entry_id = uuid.uuid4()
+        entry = AuditEntry(
+            table="egress_audit",
+            entry_id=entry_id,
+            values={
+                "id": entry_id,
                 "tenant_id": self._tenant_id,
-                "run_id": str(self._run_id),
-                "task_id": str(self._task_id) if self._task_id else None,
-                "user_id": str(self._user_id),
+                "run_id": self._run_id,
+                "task_id": self._task_id,
+                "user_id": self._user_id,
                 "target_type": target_type,
                 "target": target,
-                "policy_decision": policy_decision,
                 "operation": operation,
                 "method": method,
+                "policy_decision": policy_decision,
                 "status_code": status_code,
                 "result_status": result_status,
                 "latency_ms": latency_ms,
                 "error_code": error_code,
-                "attempt_id": attempt_id,
+                "attempt_id": attempt,
                 "phase": phase,
-            }
-            if not self._egress_spool.append(event):
-                logger.error("egress_audit_spool_overflow", extra={"tenant_id": self._tenant_id})
-            return
-        if inserted is None:
-            logger.info("egress_audit_replay_skipped", extra={"attempt_id": attempt_id, "phase": phase})
+            },
+            conflict_elements=("tenant_id", "attempt_id", "phase"),
+        )
+        if session is not None:
+            outcomes = await write_audit_entries_in_session(session, [entry])
+            outcome = outcomes[0]
+        else:
+            batcher = get_process_audit_batcher(self._session_factory, "egress_audit")
+            outcome = await batcher.submit(entry)
+        if outcome.error is not None:
+            raise AuditWriteError("egress_audit", entry_id, type(outcome.error).__name__)
+        if not outcome.inserted:
+            logger.info(
+                "egress_audit_replay_skipped",
+                extra={"attempt_id": attempt, "phase": phase},
+            )
 
     async def record_model_invocation(
         self,
@@ -318,23 +341,50 @@ class RuntimeAuditWriter:
         status: str,
         error_code: str | None = None,
         audit_id: uuid.UUID | None = None,
+        session: AsyncSession | None = None,
     ) -> None:
-        async with self._session_factory()() as session:
-            session.add(
-                ModelInvocationAudit(
-                    id=audit_id or uuid.uuid4(),
-                    tenant_id=self._tenant_id,
-                    run_id=self._run_id,
-                    task_id=self._task_id,
-                    provider=provider,
-                    model=model,
-                    attempt=attempt,
-                    retry_reason=retry_reason,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    latency_ms=latency_ms,
-                    status=status,
-                    error_code=error_code,
-                )
+        entry_id = audit_id or uuid.uuid4()
+        entry = AuditEntry(
+            table="model_invocation_audit",
+            entry_id=entry_id,
+            values={
+                "id": entry_id,
+                "tenant_id": self._tenant_id,
+                "run_id": self._run_id,
+                "task_id": self._task_id,
+                "provider": provider,
+                "model": model,
+                "attempt": attempt,
+                "retry_reason": retry_reason,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "latency_ms": latency_ms,
+                "status": status,
+                "error_code": error_code,
+            },
+            conflict_elements=("id",),
+        )
+        if session is not None:
+            outcome = (await write_audit_entries_in_session(session, [entry]))[0]
+        else:
+            batcher: AuditBatcher = get_process_audit_batcher(
+                self._session_factory, "model_invocation_audit"
             )
-            await session.commit()
+            outcome = await batcher.submit(entry)
+        if outcome.error is not None:
+            raise AuditWriteError("model_invocation_audit", entry_id, type(outcome.error).__name__)
+        if not outcome.inserted:
+            logger.info("model_invocation_audit_replay_skipped", extra={"audit_id": str(entry_id)})
+
+    async def aclose(self) -> None:
+        await shutdown_process_audit_batchers(self._session_factory)
+
+
+__all__ = [
+    "MAX_DIAGNOSTIC_BYTES",
+    "SENSITIVE_KEY_MARKERS",
+    "RuntimeAuditWriter",
+    "ToolCallAuditEntry",
+    "bounded_diagnostic",
+    "redact_sensitive",
+]

@@ -1,0 +1,20 @@
+HTTP/1.1 200 OK
+date: Mon, 14 Dec 2026 08:21:44 GMT
+server: uvicorn
+content-disposition: attachment; filename="run-cbcbf426-919f-4f92-81e6-d0503ce9cc1f-partial.json"
+cache-control: no-store
+x-export-filename: run-cbcbf426-919f-4f92-81e6-d0503ce9cc1f-partial.json
+x-export-truncated: false
+x-export-complete: true
+x-export-event-count: 25
+x-export-omitted-events: 0
+x-export-total-events: 25
+content-length: 74803
+content-type: application/json
+x-trace-id: d641cef6-8e56-4ab5-b452-6c687f4c438b
+x-request-id: d641cef6-8e56-4ab5-b452-6c687f4c438b
+content-language: zh-CN
+vary: X-Locale, Accept-Language
+set-cookie: muad_session=4kQT75S3S_lx0IaOADPQKZtXdS22KOutSFRkHONd_Vs; HttpOnly; Max-Age=43200; Path=/; SameSite=strict
+set-cookie: muad_csrf=SNvpLkZzZ_WZlOOUxsilpgnMc38wynv00-Ye6d-bWc8; Max-Age=43200; Path=/; SameSite=strict
+

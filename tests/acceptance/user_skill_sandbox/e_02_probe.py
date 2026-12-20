@@ -10,7 +10,7 @@
 1. 超时：脚本自身、同进程组的后台子进程、``setsid`` + 双重 fork 的 daemon 全部回收；
 2. 取消：同样回收完整后代，并返回 ``SANDBOX_CANCELLED``；
 3. 父进程退出：用真实 bwrap argv（含 ``--die-with-parent``）起一个中间父进程，
-   杀掉父进程后 daemon 不能残留；
+   杀掉父进程后不能残留 daemon 或僵尸进程；
 4. 超时后再次执行：资源/进程组已释放，新执行可以正常启动。
 
 输出最后一行是 JSON；失败时也输出 JSON 并以非零退出码结束，方便宿主测试断言。
@@ -37,6 +37,7 @@ for candidate in sorted((REPO_ROOT / "packages").glob("*/src")) + sorted((REPO_R
 
 from muad_agent_core.sandbox import (  # noqa: E402
     SandboxCancelled,
+    SandboxOutputLimit,
     SandboxPolicy,
     SandboxSpec,
     SandboxTimeout,
@@ -44,6 +45,9 @@ from muad_agent_core.sandbox import (  # noqa: E402
     build_sandbox_runner,
     sanitize_env,
 )
+from muad_agent_core.sandbox import runner as sandbox_runner  # noqa: E402
+
+_SCENARIO = "init"
 
 
 def _inner_script(marker: str) -> str:
@@ -88,6 +92,28 @@ def _leftover_pids(marker: str) -> list[int]:
     return sorted(found)
 
 
+def _zombie_pids() -> list[int]:
+    """返回当前 PID namespace 内所有 zombie；包含已经由 PID 1 接管的孤儿。"""
+    found: list[int] = []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return found
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        closing = stat.rfind(")")
+        if closing < 0:
+            continue
+        fields = stat[closing + 2 :].split()
+        if fields and fields[0] == "Z":
+            found.append(int(entry.name))
+    return sorted(found)
+
+
 def _wait_for_file(path: Path, *, timeout_sec: float = 20.0) -> None:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
@@ -105,7 +131,11 @@ def _new_spec(
     timeout_sec: float,
     cancel_event: asyncio.Event | None = None,
     name: str,
+    output_limit_bytes: int | None = None,
 ) -> SandboxSpec:
+    kwargs: dict[str, Any] = {}
+    if output_limit_bytes is not None:
+        kwargs["output_limit_bytes"] = output_limit_bytes
     return SandboxSpec(
         policy=SandboxPolicy.for_source("USER"),
         command=(sys.executable, "-c", _inner_script(marker)),
@@ -115,6 +145,7 @@ def _new_spec(
         timeout_sec=timeout_sec,
         cancel_event=cancel_event,
         name=name,
+        **kwargs,
     )
 
 
@@ -148,6 +179,8 @@ async def _run_and_observe(
             "status": outcome,
             "elapsed_ms": elapsed_ms,
             "orphans": _leftover_pids(marker),
+            "zombies": _zombie_pids(),
+            "inner_pid": _read_pid(workspace / "ready"),
             "daemon_pid": _read_pid(workspace / "daemon.pid"),
         }
     finally:
@@ -197,11 +230,113 @@ def _parent_death_scenario(workspace: Path, package: Path, marker: str, bwrap_pa
         os.kill(parent.pid, signal.SIGKILL)
         parent.wait(timeout=10)
         time.sleep(2.0)
-        return {"status": "PARENT_KILLED", "orphans": _leftover_pids(marker)}
+        return {
+            "status": "PARENT_KILLED",
+            "orphans": _leftover_pids(marker),
+            "zombies": _zombie_pids(),
+        }
     finally:
         if parent.poll() is None:
             parent.kill()
             parent.wait(timeout=10)
+
+
+async def _overflow_scenario(
+    runner: Any, workspace: Path, package: Path
+) -> dict[str, Any]:
+    marker = "E02_OVERFLOW_MARKER_4c8e"
+    script = (
+        f"marker = {marker!r}\n"
+        "import sys\n"
+        "sys.stdout.write('x' * 65536)\n"
+        "sys.stdout.flush()\n"
+    )
+    spec = SandboxSpec(
+        policy=SandboxPolicy.for_source("USER"),
+        command=(sys.executable, "-c", script),
+        workspace_dir=workspace,
+        package_dir=package,
+        env={"SKILL_OUTPUT_DIR": "/workspace/outputs/e02", "SKILL_DATA_DIR": "/workspace/data"},
+        timeout_sec=30.0,
+        output_limit_bytes=4096,
+        name="e02-output-overflow",
+    )
+    try:
+        await runner.run(spec)
+    except SandboxOutputLimit:
+        outcome = "SANDBOX_OUTPUT_LIMIT"
+    else:
+        raise AssertionError("沙箱输出超限应当被终止")
+    await asyncio.sleep(0.5)
+    return {
+        "status": outcome,
+        "orphans": _leftover_pids(marker),
+        "zombies": _zombie_pids(),
+    }
+
+
+async def _prepare_cancel_scenario(
+    runner: Any, workspace: Path, package: Path
+) -> dict[str, Any]:
+    marker = "E02_PREPARE_CANCEL_MARKER_2d7a"
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+    spec = _new_spec(
+        workspace=workspace,
+        package=package,
+        marker=marker,
+        timeout_sec=30.0,
+        cancel_event=cancel_event,
+        name="e02-prepare-cancel",
+    )
+    try:
+        await runner.run(spec)
+    except SandboxCancelled:
+        outcome = "SANDBOX_CANCELLED"
+    else:
+        raise AssertionError("准备阶段取消应当返回 SANDBOX_CANCELLED")
+    await asyncio.sleep(0.5)
+    return {
+        "status": outcome,
+        "orphans": _leftover_pids(marker),
+        "zombies": _zombie_pids(),
+    }
+
+
+async def _proc_read_failure_scenario(
+    runner: Any, workspace: Path, package: Path
+) -> dict[str, Any]:
+    marker = "E02_PROC_FAILURE_MARKER_8b1f"
+    _clear_ready_files(workspace)
+    cancel_event = asyncio.Event()
+    original = sandbox_runner._read_proc_children
+
+    def fail_read(_pid: int) -> tuple[int, ...]:
+        raise OSError("simulated /proc children read failure")
+
+    sandbox_runner._read_proc_children = fail_read  # type: ignore[assignment]
+    try:
+        return await _run_and_observe(
+            runner,
+            _new_spec(
+                workspace=workspace,
+                package=package,
+                marker=marker,
+                timeout_sec=120.0,
+                cancel_event=cancel_event,
+                name="e02-proc-read-failure",
+            ),
+            marker=marker,
+            workspace=workspace,
+            cancel_after_ready=True,
+        )
+    finally:
+        sandbox_runner._read_proc_children = original  # type: ignore[assignment]
+
+
+def _clear_ready_files(workspace: Path) -> None:
+    (workspace / "ready").unlink(missing_ok=True)
+    (workspace / "daemon.pid").unlink(missing_ok=True)
 
 
 async def _async_main() -> dict[str, Any]:
@@ -216,7 +351,30 @@ async def _async_main() -> dict[str, Any]:
     bwrap_path = shutil.which("bwrap")
     assert bwrap_path is not None
 
+    normal_spec = SandboxSpec(
+        policy=SandboxPolicy.for_source("USER"),
+        command=(
+            sys.executable,
+            "-c",
+            "import os; print(os.getpid())",
+        ),
+        workspace_dir=workspace,
+        package_dir=package,
+        timeout_sec=30.0,
+        name="e02-normal-pid1",
+    )
+    global _SCENARIO
+    _SCENARIO = "normal"
+    normal_result = await runner.run(normal_spec)
+    normal = {
+        "exit_code": normal_result.exit_code,
+        "stdout": normal_result.stdout.strip(),
+        "zombies": _zombie_pids(),
+    }
+
+    _SCENARIO = "timeout"
     timeout_marker = "E02_TIMEOUT_MARKER_9f3c"
+    _clear_ready_files(workspace)
     timeout = await _run_and_observe(
         runner,
         _new_spec(
@@ -230,10 +388,10 @@ async def _async_main() -> dict[str, Any]:
         workspace=workspace,
     )
 
-    (workspace / "ready").unlink(missing_ok=True)
-    (workspace / "daemon.pid").unlink(missing_ok=True)
+    _SCENARIO = "cancel"
     cancel_marker = "E02_CANCEL_MARKER_6a1d"
     cancel_event = asyncio.Event()
+    _clear_ready_files(workspace)
     cancelled = await _run_and_observe(
         runner,
         _new_spec(
@@ -249,13 +407,15 @@ async def _async_main() -> dict[str, Any]:
         cancel_after_ready=True,
     )
 
-    (workspace / "ready").unlink(missing_ok=True)
-    (workspace / "daemon.pid").unlink(missing_ok=True)
-    parent_marker = "E02_PARENT_DEATH_MARKER_b7e2"
-    parent_death = await asyncio.to_thread(
-        _parent_death_scenario, workspace, package, parent_marker, bwrap_path
-    )
+    _SCENARIO = "overflow"
+    overflow = await _overflow_scenario(runner, workspace, package)
+    _SCENARIO = "prepare_cancel"
+    prepare_cancel = await _prepare_cancel_scenario(runner, workspace, package)
+    _SCENARIO = "proc_read_failure"
+    proc_failure = await _proc_read_failure_scenario(runner, workspace, package)
 
+    _SCENARIO = "subsequent"
+    _clear_ready_files(workspace)
     again = SandboxSpec(
         policy=SandboxPolicy.for_source("USER"),
         command=(sys.executable, "-c", "print('ok-after-timeout')"),
@@ -265,25 +425,59 @@ async def _async_main() -> dict[str, Any]:
         name="e02-after-timeout",
     )
     result = await runner.run(again)
+    subsequent = {
+        "exit_code": result.exit_code,
+        "stdout": result.stdout.strip(),
+        "zombies": _zombie_pids(),
+    }
 
+    _SCENARIO = "parent_death"
+    _clear_ready_files(workspace)
+    parent_marker = "E02_PARENT_DEATH_MARKER_b7e2"
+    parent_death = await asyncio.to_thread(
+        _parent_death_scenario, workspace, package, parent_marker, bwrap_path
+    )
+
+    observations = (
+        timeout,
+        cancelled,
+        overflow,
+        prepare_cancel,
+        proc_failure,
+        parent_death,
+    )
+    zero_zombie = (
+        all(not item["zombies"] for item in observations)
+        and not normal["zombies"]
+        and not subsequent["zombies"]
+    )
+    no_orphans = all(not item["orphans"] for item in observations)
     return {
         "ok": (
-            timeout["status"] == "SANDBOX_TIMEOUT"
-            and not timeout["orphans"]
+            zero_zombie
+            and no_orphans
+            and normal["exit_code"] == 0
+            and normal["stdout"] == "1"
+            and timeout["status"] == "SANDBOX_TIMEOUT"
+            and timeout["inner_pid"] == 1
             and cancelled["status"] == "SANDBOX_CANCELLED"
-            and not cancelled["orphans"]
-            and parent_death["orphans"] == []
-            and result.exit_code == 0
-            and "ok-after-timeout" in result.stdout
+            and cancelled["inner_pid"] == 1
+            and overflow["status"] == "SANDBOX_OUTPUT_LIMIT"
+            and prepare_cancel["status"] == "SANDBOX_CANCELLED"
+            and proc_failure["status"] == "SANDBOX_CANCELLED"
+            and proc_failure["inner_pid"] == 1
+            and subsequent["exit_code"] == 0
+            and "ok-after-timeout" in subsequent["stdout"]
         ),
         "bwrap": bwrap_path,
+        "normal": normal,
         "timeout": timeout,
         "cancel": cancelled,
+        "overflow": overflow,
+        "prepare_cancel": prepare_cancel,
+        "proc_read_failure": proc_failure,
         "parent_death": parent_death,
-        "subsequent": {
-            "exit_code": result.exit_code,
-            "stdout": result.stdout.strip(),
-        },
+        "subsequent": subsequent,
     }
 
 
@@ -291,7 +485,11 @@ def main() -> int:
     try:
         payload = asyncio.run(_async_main())
     except Exception as exc:  # noqa: BLE001 - 探针要把失败原因原样带回宿主测试
-        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        payload = {
+            "ok": False,
+            "scenario": _SCENARIO,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
         print(json.dumps(payload, ensure_ascii=False))
         return 1
     print(json.dumps(payload, ensure_ascii=False))

@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import muad_agent_core.sandbox.workspace as workspace_module
 import pytest
 from muad_agent_core.sandbox import (
     DevUnsafeRunner,
@@ -153,10 +154,10 @@ async def test_scan_failure_keeps_old_usage_and_does_not_fake_recovery(
     try:
         root = await _seed_files(store, **key)
 
-        async def fail_refresh(lease):
+        def fail_refresh(_directory, *, file_limit=None):
             raise OSError("storage temporarily unavailable")
 
-        monkeypatch.setattr(store, "refresh_usage", fail_refresh)
+        monkeypatch.setattr(workspace_module, "scan_workspace_usage", fail_refresh)
         result = await _runner(store).run(
             WorkspaceShellRequest(
                 **key,

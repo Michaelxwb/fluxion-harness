@@ -35,16 +35,16 @@ import sqlalchemy as sa
 import uvicorn
 from muad_agent_runtime.application.model_capacity_service import ModelCapacityService
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.model_capacity_store import (
-    RESOURCE_KEY,
-    RESOURCE_QUOTA_GROUP,
-)
 from muad_agent_runtime.main import app as runtime_app
+from muad_common import SharedSettings
 from muad_contracts.model_pool import (
     ModelCapacityReservationRequest,
     RunCallOwner,
     derive_model_key_resource_id,
 )
+from redis.asyncio import Redis
+
+from agent_runtime.model_control_support import ready_control
 
 pytestmark = pytest.mark.integration
 
@@ -218,6 +218,7 @@ async def _seed_tenant(
                 )
             )
         await session.commit()
+    await ready_control(tenant_id)
     return ProbeTenant(
         tenant_id=tenant_id,
         model_id=model_id,
@@ -230,8 +231,7 @@ async def _cleanup_tenant(tenant_id: str) -> None:
     async with get_session_factory()() as session:
         for statement in (
             "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
-            "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
-            "DELETE FROM runtime.model_capacity WHERE tenant_id = :tenant_id",
+            "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
             "DELETE FROM control.model_deployment WHERE tenant_id = :tenant_id",
             "DELETE FROM control.model_credential WHERE tenant_id = :tenant_id",
             "DELETE FROM control.model_definition WHERE tenant_id = :tenant_id",
@@ -300,15 +300,32 @@ async def _lease_row(tenant_id: str, attempt_id: uuid.UUID) -> dict[str, Any]:
         row = (
             await session.execute(
                 sa.text(
-                    "SELECT id, call_attempt_id, run_id, memory_job_id, probe_id, deployment_id,"
+                    "SELECT id, reservation_id, owner_type, owner_id, deployment_id,"
                     " credential_id, key_resource_id, quota_group_id, credential_revision, workload,"
                     " lease_owner, epoch, lease_until, reserved_tokens, state"
-                    " FROM runtime.model_call_lease WHERE tenant_id = :tenant_id"
-                    " AND call_attempt_id = :attempt_id"
+                    " FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id"
+                    " AND id = :attempt_id"
                 ).bindparams(tenant_id=tenant_id, attempt_id=attempt_id)
             )
         ).mappings().one()
-    return dict(row)
+    return {
+        "id": row["reservation_id"],
+        "call_attempt_id": row["id"],
+        "run_id": row["owner_id"] if row["owner_type"] == "RUN" else None,
+        "memory_job_id": row["owner_id"] if row["owner_type"] == "MEMORY_JOB" else None,
+        "probe_id": row["owner_id"] if row["owner_type"] == "PROBE" else None,
+        "deployment_id": row["deployment_id"],
+        "credential_id": row["credential_id"],
+        "key_resource_id": row["key_resource_id"],
+        "quota_group_id": row["quota_group_id"],
+        "credential_revision": row["credential_revision"],
+        "workload": row["workload"],
+        "lease_owner": row["lease_owner"],
+        "epoch": row["epoch"],
+        "lease_until": row["lease_until"],
+        "reserved_tokens": row["reserved_tokens"],
+        "state": row["state"],
+    }
 
 
 async def _lease_by_reservation(tenant_id: str, reservation_id: uuid.UUID) -> dict[str, Any]:
@@ -316,42 +333,72 @@ async def _lease_by_reservation(tenant_id: str, reservation_id: uuid.UUID) -> di
         row = (
             await session.execute(
                 sa.text(
-                    "SELECT id, call_attempt_id, run_id, memory_job_id, probe_id, workload,"
+                    "SELECT id, reservation_id, owner_type, owner_id, workload,"
                     " lease_owner, epoch, lease_until, reserved_tokens, state"
-                    " FROM runtime.model_call_lease WHERE tenant_id = :tenant_id AND id = :reservation_id"
+                    " FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id"
+                    " AND reservation_id = :reservation_id"
                 ).bindparams(tenant_id=tenant_id, reservation_id=reservation_id)
             )
         ).mappings().one()
-    return dict(row)
+    return {
+        "id": row["reservation_id"],
+        "call_attempt_id": row["id"],
+        "run_id": row["owner_id"] if row["owner_type"] == "RUN" else None,
+        "memory_job_id": row["owner_id"] if row["owner_type"] == "MEMORY_JOB" else None,
+        "probe_id": row["owner_id"] if row["owner_type"] == "PROBE" else None,
+        "workload": row["workload"],
+        "lease_owner": row["lease_owner"],
+        "epoch": row["epoch"],
+        "lease_until": row["lease_until"],
+        "reserved_tokens": row["reserved_tokens"],
+        "state": row["state"],
+    }
+
+
+async def _redis_cap_fields(tenant_id: str, resource_type: str, resource_id: uuid.UUID) -> dict[str, str]:
+    from muad_contracts.model_control import cap_group_key, cap_key_resource_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        key = (
+            cap_key_resource_key(tenant_id, resource_id)
+            if resource_type == "KEY"
+            else cap_group_key(tenant_id, resource_id)
+        )
+        return dict(await client.hgetall(key))
+    finally:
+        await client.aclose()
 
 
 async def _capacity_row(
     tenant_id: str, resource_type: str, resource_id: uuid.UUID
 ) -> dict[str, Any]:
-    async with get_session_factory()() as session:
-        row = (
-            await session.execute(
-                sa.text(
-                    "SELECT inflight, reserved_requests, reserved_tokens FROM runtime.model_capacity"
-                    " WHERE tenant_id = :tenant_id AND resource_type = :resource_type"
-                    " AND resource_id = :resource_id"
-                ).bindparams(
-                    tenant_id=tenant_id, resource_type=resource_type, resource_id=resource_id
-                )
-            )
-        ).mappings().one()
-    return dict(row)
+    fields = await _redis_cap_fields(tenant_id, resource_type, resource_id)
+    return {
+        "inflight": int(fields.get("inflight", "0")),
+        "reserved_requests": int(fields.get("req", "0")),
+        "reserved_tokens": int(fields.get("tokens", "0")),
+    }
+
+
+async def _redis_lease(tenant_id: str, attempt_id: uuid.UUID) -> dict[str, str]:
+    from muad_contracts.model_control import lease_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        return dict(await client.hgetall(lease_key(tenant_id, attempt_id)))
+    finally:
+        await client.aclose()
 
 
 async def _counts(
     tenant: ProbeTenant, member: ProbeMember
 ) -> tuple[tuple[int, int, int], tuple[int, int, int] | None]:
-    """(KEY 计数, 组计数)，均为 (inflight, reserved_requests, reserved_tokens)。"""
-    key_row = await _capacity_row(tenant.tenant_id, RESOURCE_KEY, member.key_resource_id(tenant.tenant_id))
+    key_row = await _capacity_row(tenant.tenant_id, "KEY", member.key_resource_id(tenant.tenant_id))
     key_counts = (key_row["inflight"], key_row["reserved_requests"], key_row["reserved_tokens"])
     if member.quota_group_id is None:
         return key_counts, None
-    group_row = await _capacity_row(tenant.tenant_id, RESOURCE_QUOTA_GROUP, member.quota_group_id)
+    group_row = await _capacity_row(tenant.tenant_id, "GROUP", member.quota_group_id)
     return key_counts, (
         group_row["inflight"],
         group_row["reserved_requests"],
@@ -370,14 +417,18 @@ async def _scalar_count(tenant_id: str, statement: str) -> int:
 
 async def _lease_count(tenant_id: str) -> int:
     return await _scalar_count(
-        tenant_id, "SELECT count(*) FROM runtime.model_call_lease WHERE tenant_id = :tenant_id"
+        tenant_id, "SELECT count(*) FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id"
     )
 
 
 async def _capacity_row_count(tenant_id: str) -> int:
-    return await _scalar_count(
-        tenant_id, "SELECT count(*) FROM runtime.model_capacity WHERE tenant_id = :tenant_id"
-    )
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        return len(
+            [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:cap:*")]
+        )
+    finally:
+        await client.aclose()
 
 
 async def _audit_count(tenant_id: str) -> int:
@@ -706,7 +757,11 @@ async def test_b227_renew_verifies_epoch_and_frozen_deadline(
     )
     lease = await _lease_row(tenant.tenant_id, uuid.UUID(body["attempt_id"]))
     assert lease["state"] == "ACTIVE"
-    assert lease["lease_until"] == datetime.fromisoformat(renewed["lease_until"])
+    redis_lease = await _redis_lease(tenant.tenant_id, uuid.UUID(body["attempt_id"]))
+    assert int(redis_lease["lease_until_ms"]) == int(
+        datetime.fromisoformat(renewed["lease_until"]).timestamp() * 1000
+    )
+    renewed_until_ms = int(redis_lease["lease_until_ms"])
     assert await _counts(tenant, member) == ((1, 1, DEFAULT_RESERVED_TOKENS), None)
 
     # epoch 不符 → 失约停手，期限不变
@@ -718,9 +773,8 @@ async def test_b227_renew_verifies_epoch_and_frozen_deadline(
     )
     assert stale.status_code == 409, stale.text
     assert stale.json()["code"] == "MODEL_CALL_LEASE_LOST"
-    assert (await _lease_row(tenant.tenant_id, uuid.UUID(body["attempt_id"])))["lease_until"] == (
-        datetime.fromisoformat(renewed["lease_until"])
-    )
+    redis_lease = await _redis_lease(tenant.tenant_id, uuid.UUID(body["attempt_id"]))
+    assert int(redis_lease["lease_until_ms"]) == renewed_until_ms
 
     # 绝对期限已过 → 不再续租（调用必须停手），期限不变
     expired = await _renew(
@@ -731,9 +785,8 @@ async def test_b227_renew_verifies_epoch_and_frozen_deadline(
     )
     assert expired.status_code == 504, expired.text
     assert expired.json()["code"] == "MODEL_WAIT_TIMEOUT"
-    assert (await _lease_row(tenant.tenant_id, uuid.UUID(body["attempt_id"])))["lease_until"] == (
-        datetime.fromisoformat(renewed["lease_until"])
-    )
+    redis_lease = await _redis_lease(tenant.tenant_id, uuid.UUID(body["attempt_id"]))
+    assert int(redis_lease["lease_until_ms"]) == renewed_until_ms
 
     # 结算后不得续租
     settled = await _settle(
@@ -813,12 +866,24 @@ async def test_b227_settle_releases_only_with_evidence_and_is_idempotent(
         (0, 1, DEFAULT_RESERVED_TOKENS),
     )
 
-    # 结算幂等：重复结算只回放终态，不再二次扣减；epoch 仍须正确
+    # 矛盾结算（已 FAILED 后改称 NOT_SENT）必须拒绝且 PG/占用不变
     repeat = await _settle(
         probe_client, tenant, reservation_id, {"epoch": grant["epoch"], "outcome": "NOT_SENT"}
     )
-    assert repeat.status_code == 200, repeat.text
-    assert repeat.json()["data"] == {
+    assert repeat.status_code == 409, repeat.text
+    assert repeat.json()["code"] == "MODEL_CALL_LEASE_LOST"
+    same = await _settle(
+        probe_client,
+        tenant,
+        reservation_id,
+        {
+            "epoch": grant["epoch"],
+            "outcome": "FAILED",
+            "remote_completion": _proof("SERVER_HARD_TIMEOUT", "probe-b227-timeout"),
+        },
+    )
+    assert same.status_code == 200, same.text
+    assert same.json()["data"] == {
         "reservation_id": reservation_id,
         "state": "SETTLED",
         "released": False,

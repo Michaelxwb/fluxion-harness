@@ -115,6 +115,12 @@ async def test_b220_credential_revision_mismatch_requires_a_new_reservation(
     stale = await client.post(URL, json=_payload(tenant), headers=_headers(tenant))
     assert stale.status_code == 409, stale.text
     assert stale.json()["code"] == "MODEL_CREDENTIAL_CHANGED"
+    assert stale.json()["data"] == {
+        "deployment_id": str(tenant.model_deployment_id),
+        "credential_id": str(tenant.model_credential_id),
+        "expected_revision": 1,
+        "actual_revision": 2,
+    }
     # 冲突响应不得回显新旧任何明文
     assert MODEL_API_KEY not in stale.text and rotated not in stale.text
 
@@ -153,6 +159,10 @@ async def test_b220_frozen_member_credential_pair_must_still_match(
     )
     assert mismatched.status_code == 409, mismatched.text
     assert mismatched.json()["code"] == "MODEL_CREDENTIAL_CHANGED"
+    assert mismatched.json()["data"]["deployment_id"] == str(tenant.model_deployment_id)
+    assert mismatched.json()["data"]["credential_id"] == str(other_id)
+    assert mismatched.json()["data"]["expected_revision"] == 1
+    assert mismatched.json()["data"]["actual_revision"] == 1
     assert other_secret not in mismatched.text
 
 

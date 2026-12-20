@@ -389,7 +389,6 @@ def test_run_snapshot_freezes_non_secret_headers_without_secret() -> None:
     )
 
     snapshot = build_snapshot(
-        run_id=uuid.uuid4(),
         tenant_id="tenant-1",
         resolved=ResolveDefinitionResponse(
             agent=agent,

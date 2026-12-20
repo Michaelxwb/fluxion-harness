@@ -5,8 +5,9 @@
   `IDEMPOTENCY_MISMATCH`；指纹为**规范化 JSON**（`sort_keys` + 紧凑分隔符）的 SHA256，
   判别键含 `endpoint`/`tenant_id`/`actor`；并发由 `(tenant_id, key, endpoint)` 事务
   advisory 锁串行（`control.skill_import_idempotency` 兜底）；
-- 降额/新开限流维度先排空（§3.6）：`runtime.model_call_lease` 仍有该组的
-  `ACTIVE`/`UNKNOWN` 行时，改小任一限流或从「不设限」新开限流是显式冲突，不静默丢弃占用；
+- 降额/新开限流维度先排空（§3.6）：Console 在配置行 `FOR UPDATE` 短事务内读取 Redis
+  `live:group` 索引（校验 control_state=READY），有活跃/UNKNOWN 占用时改小限流或从
+  「不设限」新开限流是显式冲突；Redis 不可用/恢复中 fail-closed；
 - 删除是软删；仍被活跃凭据引用时显式冲突（设计 §3.4「删除被引用项明确冲突」）。
 """
 
@@ -24,6 +25,11 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..infrastructure.model_control_drain_reader import (
+    ModelControlDrainReader,
+    ModelControlDrainUnavailable,
+    get_default_drain_reader,
+)
 from ..infrastructure.models.control import ModelQuotaGroup, SkillImportIdempotency
 from ..infrastructure.repositories.model_quota_group_repository import ModelQuotaGroupRepository
 from .audit_service import AuditActor, AuditService
@@ -89,10 +95,13 @@ def requires_drain(group: ModelQuotaGroup, payload: ModelQuotaGroupInput) -> boo
 
 
 class ModelQuotaGroupService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self, session: AsyncSession, *, drain_reader: ModelControlDrainReader | None = None
+    ) -> None:
         self._session = session
         self._groups = ModelQuotaGroupRepository(session)
         self._audit = AuditService(session)
+        self._drain_reader = drain_reader
 
     async def list_groups(
         self, tenant_id: str, page: int, page_size: int
@@ -148,12 +157,14 @@ class ModelQuotaGroupService:
         actor: AuditActor,
     ) -> ModelQuotaGroup:
         """整份替换可编辑字段 + revision CAS；降额前必须已排空在飞调用。"""
-        group = await self.get_group(tenant_id, group_id)
+        group = await self._groups.get_for_update(tenant_id, group_id)
+        if group is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
         before = quota_group_snapshot(group)
         duplicate = await self._groups.find_by_key(tenant_id, payload.key)
         if duplicate is not None and duplicate.id != group_id:
             raise AppError(ErrorCode.MODEL_QUOTA_GROUP_EXISTS)
-        if requires_drain(group, payload) and await self._groups.has_live_leases(tenant_id, group_id):
+        if requires_drain(group, payload) and await self._has_live_group(tenant_id, group_id):
             raise AppError(ErrorCode.MODEL_CAPACITY_DRAIN_REQUIRED)
         values: dict[str, Any] = {
             "key": payload.key,
@@ -182,6 +193,13 @@ class ModelQuotaGroupService:
         group.is_deleted = True
         await self._session.flush()
         await self._record_audit(tenant_id, actor, "DELETE", group, before, None)
+
+    async def _has_live_group(self, tenant_id: str, group_id: uuid.UUID) -> bool:
+        reader = self._drain_reader or get_default_drain_reader()
+        try:
+            return await reader.has_live_for_group(tenant_id, group_id)
+        except ModelControlDrainUnavailable as exc:
+            raise AppError(ErrorCode.MODEL_CAPACITY_DRAIN_REQUIRED) from exc
 
     async def _lock_idempotency(self, tenant_id: str, idempotency_key: str) -> None:
         """同一 (tenant, key, endpoint) 事务内串行：后到者等首个写者提交后再判定重放。"""

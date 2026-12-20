@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -41,7 +41,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ...infrastructure.db_clock import database_now
 from ...infrastructure.models.async_tools import ToolControlOutbox, ToolOperation
 from ...infrastructure.models.runtime import RunRecord, RuntimeSnapshot
+from ...infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    RuntimeSnapshotUnavailable,
+    snapshot_from_columns,
+)
 from ..run_events import EventWriter
+from ..runtime_wakeup import arm_runtime_wakeup_on_commit
 from ..skill_invocation_guard import SkillContractError, guard_skill_invocation
 from ..task_client import TaskSubmissionContext, build_task_snapshot
 from ..tool_result_receipts import OP_TERMINAL, lock_run_source
@@ -74,17 +80,19 @@ async def _source(session: AsyncSession, context: TaskSubmissionContext) -> tupl
     run, _ = await lock_run_source(session, context.tenant_id, run)
     if run.user_id != context.actor_user_id or run.agent_id != context.agent.id:
         raise AppError(ErrorCode.FORBIDDEN)
-    snapshot = await session.scalar(
-        select(RuntimeSnapshot).prefix_with("/* async_source */").where(
-            RuntimeSnapshot.id == run.snapshot_id,
-            RuntimeSnapshot.run_id == run.id,
-            RuntimeSnapshot.tenant_id == context.tenant_id,
-            RuntimeSnapshot.is_deleted.is_(False),
-        )
-    )
-    if snapshot is None:
+    if run.snapshot_id is None:
         raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID)
-    return run, snapshot
+    try:
+        row = await RuntimeSnapshotStore(session).load_columns(
+            run.snapshot_id,
+            context.tenant_id,
+            ("id", "skill_catalog_json", "policy_json"),
+        )
+    except RuntimeSnapshotUnavailable as exc:
+        raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID) from exc
+    if row is None:
+        raise AppError(ErrorCode.RUN_CHECKPOINT_INVALID)
+    return run, snapshot_from_columns(row, tenant_id=context.tenant_id)
 
 
 def _authorize(snapshot: RuntimeSnapshot, skill: ResolvedSkill) -> None:
@@ -257,10 +265,11 @@ async def _insert_operation(
         )
     )
     await session.flush()
+    arm_runtime_wakeup_on_commit(session, "control")
     return operation
 
 
-async def cancel_operations(session: AsyncSession, run: RunRecord) -> None:
+async def cancel_operations(session: AsyncSession, run: RunRecord, *, now: datetime) -> None:
     operations = list(
         await session.scalars(
             select(ToolOperation)
@@ -276,7 +285,6 @@ async def cancel_operations(session: AsyncSession, run: RunRecord) -> None:
             .with_for_update()
         )
     )
-    now = datetime.now(UTC)
     for operation in operations:
         operation.cancel_requested, operation.status, operation.update_time = (
             True,
@@ -289,7 +297,7 @@ async def cancel_operations(session: AsyncSession, run: RunRecord) -> None:
 async def add_cancel_command(session: AsyncSession, operation: ToolOperation, now: datetime) -> None:
     from sqlalchemy.dialects.postgresql import insert
 
-    await session.execute(
+    inserted = await session.scalar(
         insert(ToolControlOutbox)
         .values(
             tenant_id=operation.tenant_id,
@@ -301,7 +309,10 @@ async def add_cancel_command(session: AsyncSession, operation: ToolOperation, no
             index_elements=[ToolControlOutbox.operation_id, ToolControlOutbox.command],
             index_where=ToolControlOutbox.is_deleted == false(),
         )
+        .returning(ToolControlOutbox.id)
     )
+    if inserted is not None:
+        arm_runtime_wakeup_on_commit(session, "control")
 
 
 def _submission_error(row: ToolOperation, locale: str) -> AppError:

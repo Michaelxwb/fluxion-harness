@@ -118,6 +118,8 @@ async def update_agent(
         await auth_cache_directory(session, request.app.state).invalidate(
             tenant_id, plan=InvalidationPlan(user_ids=user_ids)
         )
+    # 失效后的状态必须在响应前提交：客户端拿到成功响应后的下一次请求要看到既成事实。
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
@@ -137,6 +139,7 @@ async def delete_agent(
         await auth_cache_directory(session, request.app.state).invalidate(
             tenant_id, plan=InvalidationPlan(user_ids=user_ids)
         )
+    await session.commit()
     return ok(
         request.app.state.message_catalog, {"id": str(agent_id), "is_deleted": True}
     )
@@ -366,6 +369,7 @@ async def grant_agent_user(
     await auth_cache_directory(session, request.app.state).invalidate(
         tenant_id, plan=InvalidationPlan(user_ids=(user_id,))
     )
+    await session.commit()
     return ok(
         request.app.state.message_catalog,
         {
@@ -399,6 +403,7 @@ async def revoke_agent_user(
     await auth_cache_directory(session, request.app.state).invalidate(
         tenant_id, plan=InvalidationPlan(user_ids=(user_id,))
     )
+    await session.commit()
     return ok(
         request.app.state.message_catalog,
         {"agent_id": str(agent_id), "user_id": str(user_id), "is_deleted": True},
@@ -463,6 +468,7 @@ async def update_agent_channel(
         await auth_cache_directory(session, request.app.state).invalidate(
             tenant_id, plan=InvalidationPlan(user_ids=user_ids)
         )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)
 
 
@@ -487,4 +493,5 @@ async def remove_agent_channel(
             tenant_id,
             plan=InvalidationPlan(user_ids=user_ids, delete_credentials_for=platform_scopes),
         )
+    await session.commit()
     return ok(request.app.state.message_catalog, data)

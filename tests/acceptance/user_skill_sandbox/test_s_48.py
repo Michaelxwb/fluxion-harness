@@ -82,9 +82,15 @@ def test_s48_skill_imports_python_and_requires_node_inside_bwrap_without_workspa
     python = baseline["python"]
     node = baseline["node"]
     assert isinstance(python, dict) and isinstance(node, dict)
-
-    python_module, python_version = next(iter(python.items()))
-    node_module, node_version = next(iter(node.items()))
+    baseline_doc = json.loads(
+        (ROOT / "build/docker-build/skill-deps/baseline.json").read_text(encoding="utf-8")
+    )
+    python_entry = baseline_doc["python"][0]
+    node_entry = baseline_doc["node"][0]
+    python_module = str(python_entry["module"])
+    python_version = str(python[str(python_entry["distribution"])])
+    node_module = str(node_entry["module"])
+    node_version = str(node[str(node_entry["package"])])
 
     skill = shared_tmp_path / "skill"
     skill.mkdir()

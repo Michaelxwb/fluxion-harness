@@ -31,8 +31,7 @@ invocation_contract:
 
 这是 `skills/` 下的**手动验证用 Skill**，不是生产 Skill：
 
-- 与 `daily-duty-report-mssp` 同形态：`scripts/run.py` 保留 argparse 入口，
-  `scripts/cron_entry.py` 读 stdin，二者共用 `scripts/report.py`。
+- 平台只调用 `scripts/run.py`，按 `invocation_contract` 通过 argv 传参。
 - 只访问本仓库共享 fake 平台的 MSSP 端点（`tools/fake-business-platform` 的 `platform`
   服务，和 Console 里的 Smoke 测试平台同一地址），**不访问内网、不需要 session-manager、
   不依赖 requests**；xlsx 附件使用平台已有的 openpyxl。
@@ -59,7 +58,7 @@ invocation_contract:
 fixtures 见 `tools/fake-business-platform/fixtures/mssp.json`。
 `MSSP_BASE_URL` / `MSSP_HOST_HEADER` / `MSSP_CSRF_TOKEN` 可覆盖默认值。
 
-## 入口 1：argparse
+## 命令行调用
 
 ```bash
 MSSP_BASE_URL=http://127.0.0.1:18080 \
@@ -89,22 +88,13 @@ python3 scripts/run.py --customer 河北机电 --date 2026-11-18 --events-only
 二级类型：暴力破解 8；可疑外联 5
 ```
 
-## 入口 2：stdin
+## 平台定时任务
 
-兼容 Fire 信封与直接业务输入：
+每天生成前一天的日报时，草稿的 `payload` 如下。日期在每次执行时计算，不填创建草稿当天的具体日期。
 
-```bash
-echo '{"mode":"SKILL_PLAN","skill_id":"daily-duty-report-mssp-local",
-       "input":{"company_id":"1001","date":"2026-11-18","no_wecom_push":true},
-       "context":{}}' | python3 scripts/cron_entry.py
-
-echo '{"company_id":"1001","date":"2026-11-18","no_wecom_push":true}' \
-  | python3 scripts/cron_entry.py
+```json
+{"skill_key":"daily-duty-report-mssp-local","argv":["--company-id","1001","--date","{{previous_day}}"],"window":{"kind":"DAY","offset":-1}}
 ```
-
-业务字段优先级：`input` > `context` > 顶层。缺 `company_id` 时退出码 2，
-stderr 输出通用错误封套；平台细节放在 `platform`，例如：
-`{"error":{"code":"SKILL_EXECUTION_FAILED","message":"接口返回错误","message_key":"skill.error.fetch_failed","platform":{"code":"9002","message":"权限不足"}}}`。
 
 ## 输出
 
@@ -134,13 +124,13 @@ stdout 只有正文；诊断走 stderr。正文结构：
 
 | 用户说法 | 参数 |
 |---|---|
-| “客户 1001” | `company_id=1001` |
-| “河北机电” | `customer=河北机电`（自动解析客户 ID） |
-| “2026-11-18 的值守日报” / “昨天的日报” | `date=2026-11-18` |
-| “只看今天的事件数量/二级类型” | 加 `events_only=true`，不生成日报 |
+| “客户 1001” | `--company-id 1001` |
+| “河北机电” | `--customer 河北机电`（自动解析客户 ID） |
+| “2026-11-18 的值守日报” | `--date 2026-11-18` |
+| “只看今天的事件数量/二级类型” | 加 `--events-only`，不生成日报 |
 | “按默认方式发我” | 平台按已绑定 IM 身份默认投递；Skill 不自己发企微 |
 
-平台调度会设置 `MUAD_TASK_ID`，此时 `run.py` / `cron_entry.py` 自动跳过 Skill
+平台调度会设置 `MUAD_TASK_ID`，此时 `run.py` 自动跳过 Skill
 自己的企微查群/推送，避免和平台投递重复。手工 CLI 仍可显式测试 `--no-wecom-push`
 之外的行为。
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -303,7 +304,7 @@ async def test_run_cancel_does_not_cancel_detached_operations(async_tool_databas
             .where(ToolOperation.id.in_((detach_op.id, join_op.id)))
             .values(status=OperationStatus.SUBMITTED)
         )
-        await cancel_operations(session, run)
+        await cancel_operations(session, run, now=datetime.now(UTC))
     async with factory() as session:
         rows = {
             row.id: row

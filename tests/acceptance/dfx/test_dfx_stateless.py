@@ -7,7 +7,7 @@
 
 覆盖（design S-12 + RULE-snapshot-001）：
 - **快照冻结**：配置变更只影响后续新 Run —— R1 的 Snapshot 行在变更前后逐列（`content_hash`
-  + 四个 JSON 列 + revision/run_id）完全不变，且 `run_record.snapshot_id` 未变。
+  + 四个 JSON 列 + revision）完全不变，且 `run_record.snapshot_id` 未变。
 - **无 sticky session**：同一 `conversation_id` 由另一个 Pod（Pod B）接受并真实 `COMPLETED`。
 - **确定性口径**：`content_hash` 以 `sha256:` 前缀；相同配置跨 Pod 两次 Run 相等、改配置后不等；
   `api_key` 不进入 `model_json`，真实 PG 轮换凭据后同配置 Run 的 hash 不变（不进 hash 输入）。
@@ -195,11 +195,12 @@ def _read_experience_snapshot(run_id: uuid.UUID) -> dict[str, Any]:
             row = (
                 await session.execute(
                     text(
-                        "SELECT s.id, s.run_id, s.schema_version, s.agent_revision, s.model_revision,"
+                        "SELECT s.id, s.schema_version, s.agent_revision, s.model_revision,"
                         " s.agent_json, s.model_json, s.skill_catalog_json, s.mcp_catalog_json,"
                         " s.policy_json, s.prompt_template_version, s.content_hash"
                         " FROM runtime.runtime_snapshot s"
                         " JOIN runtime.run_record r ON r.snapshot_id = s.id"
+                        "   AND r.tenant_id = s.tenant_id"
                         " WHERE r.id = :id"
                     ),
                     {"id": run_id},
@@ -209,17 +210,16 @@ def _read_experience_snapshot(run_id: uuid.UUID) -> dict[str, Any]:
             raise AssertionError(f"Run {run_id} 没有冻结 Snapshot 行")
         return {
             "snapshot_id": row[0],
-            "run_id": row[1],
-            "schema_version": row[2],
-            "agent_revision": row[3],
-            "model_revision": row[4],
-            "agent_json": row[5],
-            "model_json": row[6],
-            "skill_catalog_json": row[7],
-            "mcp_catalog_json": row[8],
-            "policy_json": row[9],
-            "prompt_template_version": row[10],
-            "content_hash": row[11],
+            "schema_version": row[1],
+            "agent_revision": row[2],
+            "model_revision": row[3],
+            "agent_json": row[4],
+            "model_json": row[5],
+            "skill_catalog_json": row[6],
+            "mcp_catalog_json": row[7],
+            "policy_json": row[8],
+            "prompt_template_version": row[9],
+            "content_hash": row[10],
         }
 
     return cast("dict[str, Any]", run_db(query))
@@ -462,7 +462,7 @@ def test_s12_stateless_pod_replacement_freezes_snapshot_and_deterministic_hash(
             time.sleep(POLL_INTERVAL_SEC)
         snapshot1 = _read_experience_snapshot(run1)
         run1_before = _read_run(run1)
-        assert snapshot1["run_id"] == run1
+        assert str(snapshot1["snapshot_id"]) == str(run1_before["snapshot_id"])
         assert snapshot1["content_hash"].startswith("sha256:")
         assert "api_key" not in snapshot1["model_json"]
         assert MODEL_API_KEY not in json.dumps(snapshot1["model_json"])
@@ -485,7 +485,7 @@ def test_s12_stateless_pod_replacement_freezes_snapshot_and_deterministic_hash(
             snapshot0["content_hash"],
             snapshot1["content_hash"],
         )
-        assert snapshot0["run_id"] != snapshot1["run_id"]
+        assert snapshot0["snapshot_id"] == snapshot1["snapshot_id"]
         assert snapshot0["agent_json"] == snapshot1["agent_json"]
 
         # 4) 凭据轮换不进 content_hash / model_json：同配置 Run 的 hash 仍相等
@@ -538,7 +538,7 @@ def test_s12_stateless_pod_replacement_freezes_snapshot_and_deterministic_hash(
         assert "api_key" not in snapshot2["model_json"]
         assert MODEL_API_KEY not in json.dumps(snapshot2["model_json"])
 
-        # 8) R1 的快照行完全不漂移：content_hash + 四个 JSON 列逐列相等，run_id/snapshot_id 未变
+        # 8) R1 的快照行完全不漂移：content_hash + 四个 JSON 列逐列相等，snapshot_id 未变
         snapshot1_after = _read_experience_snapshot(run1)
         run1_after = _read_run(run1)
         assert snapshot1_after == snapshot1
@@ -547,7 +547,6 @@ def test_s12_stateless_pod_replacement_freezes_snapshot_and_deterministic_hash(
         assert snapshot1_after["skill_catalog_json"] == snapshot1["skill_catalog_json"]
         assert snapshot1_after["mcp_catalog_json"] == snapshot1["mcp_catalog_json"]
         assert run1_after["snapshot_id"] == run1_before["snapshot_id"]
-        assert snapshot1_after["run_id"] == run1
     finally:
         _set_probe_delay(stack, int(original_delay) if original_delay is not None else None)
         if pod_b is not None:

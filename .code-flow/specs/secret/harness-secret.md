@@ -1,7 +1,7 @@
 ---
 {
   "description": "密钥归属与脱敏",
-  "next_rule": 5
+  "next_rule": 6
 }
 ---
 
@@ -22,6 +22,8 @@
   - ❌ 把公钥或 salt 写进表、写进快照、写进响应；缺因子时整个服务起不来。
 
 - [RULE-003] 平台失败原因在离开适配器前，除 `ak`/`sk`/`headers` 外还须擦除本次 CSRF token 与登录响应中可取得的 Cookie 值；进入 Skill stderr、工具错误 `platform_sessions`、有界摘要或日志前完成替换，日志只记 code 与状态。
+
+- [RULE-005] Redis 模型控制 key/value 只允许非密控制字段（容量/dispatch 计数、租约状态/owner/资源标识、routing 最小身份、时间戳、UNKNOWN/SETTLED 索引与 tombstone）；API key、token、Cookie、base64 凭据、消息正文与凭据明文/指纹不得进入任何 Redis 控制 key/value、脚本 ARGV、日志或审计摘要；验收以 Redis key 扫描与 secret canary 反查覆盖。
 
 ## Conventions
 
@@ -96,3 +98,5 @@ api_key = model.api_key or os.environ.get("MODEL_API_KEY")   # 密钥清空时�
 - {"source":"2026-11-13/mssw-external-im-channel/mssw-external-im-channel.md#TASK-002#DELTA-003","op":"add","rule":"RULE-004","payload_sha256":"2dabb8ade23a6f532a05ba38fb2aba0624b5f6b83c298a009583078a02a8df9e","at":"2026-11-24T03:55:12.843Z"}
 
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-004","op":"remove","rule":"RULE-004","payload_sha256":"c0cf16381f8ff5c64ec139e2cfda6fddb9b2bc80f9b9e8e71bbd6057b4865730","at":"2026-12-09T16:00:36.491Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-002#DELTA-002","op":"add","rule":"RULE-005","payload_sha256":"261612bbe6b650e982c56e662d9a71f73f11b512ec1f55f27c89e9499ee86fbc","at":"2026-12-18T17:59:03.847Z"}

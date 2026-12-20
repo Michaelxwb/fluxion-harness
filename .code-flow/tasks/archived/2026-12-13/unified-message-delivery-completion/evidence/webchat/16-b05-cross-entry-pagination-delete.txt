@@ -1,0 +1,31 @@
+B-05 WebChat cross-entry, pagination file cards and deleted conversation (2026-12-15 01:03-01:08 CST)
+User A: Jahan001 (3d1a4df0-...), chat session 03e5dc72-... (fresh token revision 36 after earlier 12h session expiry)
+
+1) File cards across a page boundary (API with page_size=3, conversation 05ecabfc-...):
+- page 1 seqs [197,217,219]
+- page 2 seqs [170,172,195]
+- page 3 seqs [117,144,146]
+- page 4 seqs [83,86,114]
+- page 5 seqs [40,54,65], files: 08c7e504 note2.txt 21B, 3777707b note2.txt 43B
+- page 6 seqs [1,37], file: 5329543c asset-query CSV 175975B
+- 6 pages: 17 items, 17 unique event ids, 17 unique seqs; no duplicate card, no overlap.
+- The boundary between page 5 and page 6 has file cards on both sides; page 5's note2 cards and page 6's CSV card are each exactly once.
+
+2) Second WebChat entry:
+- Opened http://localhost:5173/chat/66d16192-...?conversation=05ecabfc-... with the same user chat session.
+- DOM: 15 chat-message-item, 3 chat-message-attachment cards:
+  - asset-query-9001-20261214T001805Z.csv 171.9 KB
+  - note2.txt 21 B
+  - note2.txt 43 B
+- No duplicate card, no extra delivery; same versions as entry 1.
+- Reloaded the same second-entry URL: 15 messages, exactly 3 available attachment cards with the same names/sizes; no new card, no duplicate.
+- Screenshot: evidence/webchat/16-entry2-shared-conversation.png
+
+3) Deleted conversation old address:
+- Created delete-test.txt (artifact 90f0b087-..., 19 bytes) in disposable conversation d96f49a8-...
+- Before delete: artifact GET 200/19 bytes, conversation GET 200
+- DELETE conversation: 200 {"deleted":true}
+- After delete: same artifact URL 404 COMMON_NOT_FOUND (221-byte envelope), conversation GET 404
+- Conversation was our earlier question-expiry test conversation; the deletion is intentional.
+
+Conclusion: cross-entry sharing, file-card pagination boundary and delete isolation all pass; no duplicate cards and old artifact address reveals nothing after delete.

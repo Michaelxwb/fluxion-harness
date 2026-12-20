@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 from alembic import context
 from sqlalchemy import Connection, pool
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 config = context.config
@@ -26,15 +28,43 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
+_DEADLOCK_SQLSTATE = "40P01"
+_DEADLOCK_ATTEMPTS = 5
+
+
+def _is_deadlock(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "sqlstate", None) == _DEADLOCK_SQLSTATE:
+            return True
+        current = current.orig if isinstance(current, DBAPIError) else current.__cause__
+    return False
+
+
 async def run_async_migrations() -> None:
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section) or {},
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
+    try:
+        for attempt in range(1, _DEADLOCK_ATTEMPTS + 1):
+            try:
+                async with connectable.connect() as connection:
+                    await connection.run_sync(do_run_migrations)
+                return
+            except DBAPIError as exc:
+                if not _is_deadlock(exc) or attempt == _DEADLOCK_ATTEMPTS:
+                    raise
+                print(
+                    f"db_migrate: deadlock detected, retrying ({attempt}/{_DEADLOCK_ATTEMPTS - 1})",
+                    file=sys.stderr,
+                )
+                await asyncio.sleep(0.5 * attempt)
+    finally:
+        await connectable.dispose()
 
 
 asyncio.run(run_async_migrations())

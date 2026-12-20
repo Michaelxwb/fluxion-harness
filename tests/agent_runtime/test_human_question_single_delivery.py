@@ -5,17 +5,14 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from muad_agent_runtime.application.activity_messages import activity_messages
-from muad_agent_runtime.application.channel_delivery_pump import DeliveryPumpPolicy
 from muad_agent_runtime.application.human_question import _parse_options, _question_with_options
 from muad_agent_runtime.application.message_delivery import (
     MESSAGE_KIND_HUMAN_QUESTION,
     MessageDeliveryPayload,
     enqueue_message_delivery,
-    run_message_key,
-    run_waiting_message_key,
 )
 from muad_agent_runtime.application.message_delivery_pump import (
+    DeliveryPumpPolicy,
     MessageDeliveryIntent,
     MessageDeliveryPump,
 )
@@ -25,7 +22,9 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunInterrupt,
     RunRecord,
 )
-from muad_contracts import DeliveryRouteInput
+from muad_api.activity_messages import activity_messages
+from muad_contracts import DeliveryRouteInput, delivery_target_key
+from muad_message_delivery import run_message_key, run_waiting_message_key
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -122,7 +121,7 @@ async def test_same_waiting_interrupt_enqueues_one_delivery(async_tool_database)
             owner_id=run.id,
             message_key=message_key,
             kind=MESSAGE_KIND_HUMAN_QUESTION,
-            target_key="wecom:test",
+            target_key=delivery_target_key(ROUTE),
             route=ROUTE,
             payload=payload,
         )
@@ -133,7 +132,7 @@ async def test_same_waiting_interrupt_enqueues_one_delivery(async_tool_database)
             owner_id=run.id,
             message_key=message_key,
             kind=MESSAGE_KIND_HUMAN_QUESTION,
-            target_key="wecom:test",
+            target_key=delivery_target_key(ROUTE),
             route=ROUTE,
             payload=payload,
         )
@@ -161,7 +160,7 @@ async def test_commit_wakes_the_delivery_pump(async_tool_database) -> None:
             owner_id=run.id,
             message_key=run_waiting_message_key(run.id, uuid.uuid4()),
             kind=MESSAGE_KIND_HUMAN_QUESTION,
-            target_key="wecom:wake",
+            target_key=delivery_target_key(ROUTE),
             route=ROUTE,
             payload=MessageDeliveryPayload(text="问题"),
         )
@@ -195,7 +194,7 @@ async def test_closed_or_expired_question_is_not_sent(async_tool_database) -> No
         delivery_id=uuid.uuid4(),
         tenant_id=run.tenant_id,
         message_key=run_waiting_message_key(run.id, interrupt_id),
-        target_key="wecom:test",
+        target_key=delivery_target_key(ROUTE),
         kind=MESSAGE_KIND_HUMAN_QUESTION,
         owner_type="RUN",
         owner_id=run.id,
@@ -256,7 +255,7 @@ async def test_clarify_prompt_payload_finds_the_same_waiting_interrupt(
         delivery_id=uuid.uuid4(),
         tenant_id=run.tenant_id,
         message_key=run_message_key(run.id, prompt_id),
-        target_key="wecom:test",
+        target_key=delivery_target_key(ROUTE),
         kind=MESSAGE_KIND_HUMAN_QUESTION,
         owner_type="RUN",
         owner_id=run.id,

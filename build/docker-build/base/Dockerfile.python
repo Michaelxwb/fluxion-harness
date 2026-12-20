@@ -23,6 +23,9 @@ ARG PIP_INDEX_URL=http://mirrors.sangfor.org/pypi/simple
 ARG PIP_TRUSTED_HOST=mirrors.sangfor.org
 
 USER root
+# 离线中文字体（PlatOS 底座与 Python standalone 均不带字体）：随仓库提交 fonts/ 原始字体，
+# 构建时直接 COPY，不依赖网络。
+COPY assets/fonts/ /usr/share/fonts/
 ENV PATH=/opt/python3.12/bin:${PATH} \
     PYTHON_VERSION=3.12.13 \
     PYTHONDONTWRITEBYTECODE=1 \

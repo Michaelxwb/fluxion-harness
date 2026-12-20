@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .output_service import SkillOutputArtifactRegistrar
+from .output_service import OutputArtifactError, SkillOutputArtifactRegistrar
 from .tools import AttachmentToolError, resolve_workspace_file
 
 #: 一条消息最多兼容解析多少个附件；超出的引用同样生成可见失败说明。
@@ -97,6 +97,8 @@ class FinalMediaRegistrar:
                 output = resolve_workspace_file(self._workspace_dir, path)
                 await self._registrar.register(output)
             except AttachmentToolError as exc:
+                notes.append(f"未能附加文件「{path}」：{exc.message}")
+            except OutputArtifactError as exc:
                 notes.append(f"未能附加文件「{path}」：{exc.message}")
             except OSError:
                 notes.append(f"未能附加文件「{path}」：文件不可读。")

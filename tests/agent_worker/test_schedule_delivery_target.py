@@ -21,6 +21,7 @@ from muad_contracts import (
     Recurrence,
     RecurrenceKind,
     ScheduleDraftRequest,
+    delivery_target_key,
 )
 
 from agent_worker.conftest import TenantContext, app
@@ -128,7 +129,7 @@ async def test_delivery_targets_endpoint_returns_safe_items(
     items = response.json()["data"]["items"]
     assert items == [
         {
-            "label": "WECOM:user-1",
+            "label": delivery_target_key(DeliveryRouteInput.model_validate(items[0]["route"])),
             "channel": "WECOM",
             "route": {
                 "channel": "WECOM",

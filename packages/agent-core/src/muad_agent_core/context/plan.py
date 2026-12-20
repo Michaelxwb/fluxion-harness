@@ -94,21 +94,30 @@ def plan_context(
         for index, group in enumerate(groups)
         if current_index is not None and index > current_index and index not in pinned_indexes
     )
-    pinned_groups = tuple(groups[index] for index in sorted(pinned_indexes))
-
     budget = protected_budget_bytes
-    kept: list[Group] = []
+    kept_indexes: list[int] = []
     omitted: list[str] = []
     used = 0
-    for index in sorted(pinned_indexes, key=lambda value: _pinned_order(value, current_index, groups)):
+    # 预算先保当前输入，再按渲染顺序装技能组；超预算只允许丢指令组，不能丢当前输入。
+    budget_order = sorted(
+        pinned_indexes,
+        key=lambda value: (
+            current_index is not None and value != current_index,
+            _pinned_order(value, current_index, groups),
+        ),
+    )
+    for index in budget_order:
         group = groups[index]
         size = history_bytes(group)
-        if budget > 0 and kept and used + size > budget:
+        if budget > 0 and kept_indexes and used + size > budget:
             omitted.extend(_group_skill_keys(group))
             continue
-        kept.append(group)
+        kept_indexes.append(index)
         used += size
-    pinned_groups = tuple(sorted(kept, key=lambda group: not _is_previous_exchange(group)))
+    pinned_groups = tuple(
+        groups[index]
+        for index in sorted(kept_indexes, key=lambda value: _pinned_order(value, current_index, groups))
+    )
     material_end = _material_end_seq(
         older_groups,
         covered_seq=covered_seq,
@@ -234,11 +243,13 @@ def _pinned_indexes(
 
 
 def _pinned_order(index: int, current_index: int | None, groups: Sequence[Group]) -> tuple[int, int]:
+    # 技能/指令组必须排在当前输入之前：模型请求以当前用户消息结尾，否则回答会被
+    # 技能清单顶到旧历史位置，resume 后重复确认同一问题。
     if current_index is not None and index == current_index:
-        return (0, index)
+        return (2, index)
     if _is_previous_exchange(groups[index]):
         return (1, index)
-    return (2, index)
+    return (0, index)
 
 
 def _is_previous_exchange(group: Group) -> bool:

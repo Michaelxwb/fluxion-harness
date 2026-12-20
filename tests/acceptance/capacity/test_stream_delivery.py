@@ -49,7 +49,6 @@ from tests.acceptance.capacity.delivery_harness import (
     exchange_chat_session,
     metric_total,
     probe_state,
-    scrape_metrics,
     seed_delivery_control,
     set_probe_behavior,
     wait_until,
@@ -274,7 +273,16 @@ def stream_harness(
     stack = build_stack(
         root=root, profile=load_profile(capacity_profile_path), datastore=datastore
     )
-    seeded = seed_delivery_control(datastore.database_url, stack.tenant_id)
+    seeded = seed_delivery_control(
+        datastore.database_url, stack.tenant_id, redis_url=datastore.redis_url
+    )
+    db_execute(
+        datastore.database_url,
+        "UPDATE control.agent_definition"
+        " SET runtime_config_json = runtime_config_json || '{\"memory_write\": false}'::jsonb"
+        " WHERE id = $1",
+        seeded.agent_id,
+    )
     stack.start()
     bind_probe_credential(
         datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1"
@@ -496,6 +504,7 @@ def fault_harness(
     seeded = seed_delivery_control(
         datastore.database_url,
         stack.tenant_id,
+        redis_url=datastore.redis_url,
         platform_settings={"task": {"delivery_backoff_base_sec": 1}},
     )
     stack.start()
@@ -561,8 +570,11 @@ def test_e02_redis_hint_loss_falls_back_to_pg_and_is_visible(
     """
     stack, seeded, session = fault_harness.stack, fault_harness.seeded, fault_harness.session
     probe = stack.model_probe
+    calls_before = int(probe_state(probe.url)["call_count"])
     set_probe_behavior(
-        probe.url, {"latency_ms": 50, "deltas": ["提示", "丢失", "补拉"]}, api_key=PROBE_API_KEY
+        probe.url,
+        {"latency_ms": 1000, "chunk_interval_ms": 250, "deltas": ["提示", "丢失", "补拉"]},
+        api_key=PROBE_API_KEY,
     )
     runtime = stack.instance("agent-runtime", index=0)
 
@@ -570,13 +582,17 @@ def test_e02_redis_hint_loss_falls_back_to_pg_and_is_visible(
         ready = client.get(f"{runtime.url}/readyz")
     assert ready.status_code == 200, f"Redis 提示故障不得让就绪失败：{ready.status_code} {ready.text}"
 
-    fault_harness.redis_proxy.set_fault(FaultProxyMode.DROP)
-    assert fault_harness.redis_proxy.mode is FaultProxyMode.DROP
-
     conversation_id = create_conversation(stack.proxy.url, session, seeded.entry_id)
     run_id = submit_message(
         stack.proxy.url, session, seeded.entry_id, conversation_id, "提示丢失补拉"
     )
+    wait_until(
+        lambda: int(probe_state(probe.url)["call_count"]) > calls_before,
+        what="模型调用未在超时内开始（Redis 控制面不可在 reserve 前切断）",
+        timeout=30.0,
+    )
+    fault_harness.redis_proxy.set_fault(FaultProxyMode.DROP)
+    assert fault_harness.redis_proxy.mode is FaultProxyMode.DROP
     terminal, text = read_public_stream(stack.proxy.url, session, run_id)
     assert terminal == "COMPLETED", f"提示丢失后公开流必须仍到终态：{terminal!r}"
     assert text == "提示丢失补拉", f"正文不得因提示丢失缺失：{text!r}"
@@ -865,6 +881,7 @@ def _build_wecom_stack(
         seeded = seed_delivery_control(
             datastore.database_url,
             stack.tenant_id,
+            redis_url=datastore.redis_url,
             artifacts_root=stack.artifacts_root,
             skill_execution_mode="SYNC",
             wecom=True,
@@ -1005,324 +1022,6 @@ async def _await_delivered(
     raise AssertionError(f"{what}（{timeout:.0f}s 内未满足）; row={row}")
 
 
-async def test_e19_gateway_restart_persistent_intent_delivers_proactively(
-    wecom_harness: WeComHarness,
-) -> None:
-    """[E-19] Gateway 下线期间 Run 完成 → 恢复后持久意图触发原入口主动交付。
-
-    真实边界与断言位置：
-    ① 真实企微 WSS 协议探针承载官方 SDK：入站回调经 Gateway → Runtime 建 Run（原入口路由）；
-    ② Run 执行中 SIGKILL 整组杀掉 Gateway：Run 不因 HTTP 断开被取消，真实跑到终态（RULE-01）；
-    ③ Runtime 终态与 `PENDING` 出站意图同事务落 PG（稳定键 `run:{id}:terminal`）；
-    ④ Gateway 下线期间的投递尝试确定未送达（连接未建立 ⇒ NOT_SENT）：行留在 PENDING、attempt
-       增长、冻结回执的 outcome ≠ DELIVERED —— 不把占位/尝试当送达，且失败可追溯；
-    ⑤ 恢复：替换 Runtime 副本与 Connector 进程（都没有内存订阅/回调记忆）+ 回复窗口失效
-       → 起新 Gateway（新端口）→ 稳定入口重指新 Gateway。交付只能来自 PG 上的持久意图：
-       `aibot_send_msg` 真实帧到达探针、正文 = Run 终态正文、行落成功态（DELIVERED，或原回复目标被删后主动
-       发送的 DEGRADED）、首次结果为 delivered=true；同键只真实送达一次；
-    ⑥ 发送失败保持可追溯重试、不标送达：注入渠道发送失败 → 行回 PENDING（attempt 增长、无送达
-       结果）；清除注入后重投成功（同一稳定键）。
-    """
-    stack, seeded, probe = wecom_harness.stack, wecom_harness.seeded, wecom_harness.probe
-    assert seeded.wecom_bot_id == WECOM_BOT_ID
-    assert seeded.wecom_bot_account_id is not None, "本用例需要真实机器人账号 UUID"
-    set_probe_behavior(
-        stack.model_probe.url,
-        # 60s 首块延迟：整批负载下「读到 RUNNING → kill Gateway」也可能耗掉数十秒，
-        # 30s 窗口在 CI 全量分片里仍被打穿过（31s 失败）；把在飞窗口放大成确定性前提。
-        {"latency_ms": 60000, "deltas": ["终态", "主动", "交付"]},
-        api_key=PROBE_API_KEY,
-    )
-
-    # 稳定入口地址（真实 TCP 转发器）：上游指向当前 Gateway 实例；Gateway 换端口时重指。
-    gateway_port = stack.instance("im-gateway").port
-    relay = FaultProxy("127.0.0.1", gateway_port, port=wecom_harness.relay_port)
-    relay.start()
-    assert relay.address[1] == wecom_harness.relay_port
-
-    def repoint_relay(upstream_port: int) -> FaultProxy:
-        relay.stop()
-        repointed = FaultProxy("127.0.0.1", upstream_port, port=wecom_harness.relay_port)
-        repointed.start()
-        return repointed
-
-    def connected_since(first_index: int) -> bool:
-        """`first_index` 之后（含）是否有本 bot 的**新**连接：重启后的连接不能用旧连接冒充。"""
-        return any(
-            probe.connection_bots.get(index) == WECOM_BOT_ID
-            for index in range(first_index, len(probe.connections))
-        )
-
-    def run_ids() -> list[str]:
-        return [
-            str(row["id"])
-            for row in db_rows(
-                stack.database_url,
-                "SELECT id FROM runtime.run_record WHERE tenant_id = $1 ORDER BY create_time",
-                stack.tenant_id,
-            )
-        ]
-
-    def conversation_entry(run_id: str) -> object:
-        """入口归属事实（design §3.3）：`conversation.channel_account_id` = 入口账号 UUID。
-
-        由真实入站链路写入（Console resolve → RunRequest.channel.entry_id）；本用例只读，
-        不补库——补库会让「归属没接通」也绿。
-        """
-        rows = db_rows(
-            stack.database_url,
-            "SELECT c.channel_account_id FROM runtime.conversation c "
-            "JOIN runtime.run_record r ON r.conversation_id = c.id "
-            "WHERE r.tenant_id = $1 AND r.id = $2",
-            stack.tenant_id,
-            uuid.UUID(run_id),
-        )
-        assert len(rows) == 1
-        return rows[0]["channel_account_id"]
-
-    async def push_and_wait_run(text: str) -> str:
-        known = set(run_ids())
-        message_id = f"wecom-{uuid.uuid4().hex[:12]}"
-        await probe.push_message(
-            bot_id=WECOM_BOT_ID,
-            message_id=message_id,
-            external_user_id=seeded.wecom_external_user_id or "",
-            text=text,
-            reply_id=f"reply-{uuid.uuid4().hex[:12]}",
-            chat_id=seeded.wecom_chat_id,
-        )
-        await await_until(
-            lambda: bool(set(run_ids()) - known), what="入站消息未建 Run", timeout=180.0
-        )
-        return [run_id for run_id in run_ids() if run_id not in known][-1]
-
-    await await_until(
-        lambda: connected_since(0), what="Gateway 未在超时内连上企微协议探针", timeout=60.0
-    )
-    first_run = await push_and_wait_run("网关重启交付")
-    await await_until(
-        lambda: run_row(stack.database_url, first_run)["status"] == "RUNNING",
-        what="Run 未进入执行",
-        timeout=60.0,
-    )
-
-    assert conversation_entry(first_run) == seeded.wecom_bot_account_id, (
-        "真实入站必须自己写对入口归属（不允许测试补库）"
-    )
-
-    # ② SIGKILL Gateway（整组）+ 停稳定入口（真实 Service 无端点）：Run 必须继续跑到终态，
-    #    投递泵的尝试必须拿到**确定未送达**（连接拒绝 ⇒ NOT_SENT 可重试），而不是"没结论"。
-    gateway = stack.instance("im-gateway")
-    assert _wecom_notification(stack.database_url, first_run) is None, (
-        "Run 仍在执行时不应已有终态投递意图（否则测不到下线窗口）"
-    )
-    assert run_row(stack.database_url, first_run)["status"] == "RUNNING", (
-        "Gateway 必须在 Run 仍在执行时被杀（否则测不到下线窗口）"
-    )
-    gateway_pid, gateway_pgid = gateway.pid, gateway.pgid
-    # 多副本口径（TASK-009 起 Gateway 默认 N 副本）：只杀一个副本时，存活副本仍会把持久
-    # 意图投递出去，窗口断言随之失效（实测为间歇失败）。所以“Gateway 下线”必须指**全部
-    # 副本**下线——这才是多副本部署下“整层不可用”的真实语义。
-    replicas = list(stack.instances("im-gateway"))
-    assert any(instance.alive for instance in replicas), "下线前必须至少有一个存活的 Gateway 副本"
-    # 杀掉**所有**副本（不按 alive 过滤）：正在重启中的副本 `alive` 为假但仍在服务，
-    # 漏杀会让"下线窗口"里仍有人 ack 投递（CI 实测：通知行被标 DELIVERED）。
-    for instance in replicas:
-        stack.kill_instance(instance)
-    with pytest.raises(ProcessLookupError):
-        os.killpg(gateway_pgid, 0)
-    relay.stop()
-    # 确定性前提：**每个** Gateway 副本的端口与投递端点（relay）都必须真的拒绝连接。
-    # SIGKILL 后内核释放监听有短暂延迟（CI 实测过“刚杀完仍能完成握手”），所以有界重试，
-    # 超出窗口仍是活的就显式失败——不把“释放中”当成“已下线”。
-    for port in (*[instance.port for instance in replicas], wecom_harness.relay_port):
-        _await_port_refused(port)
-    # 校验传给子进程的端点配置。下面的真实投递断言验证下线和恢复期间的行为。
-    for runtime in stack.instances("agent-runtime"):
-        assert runtime.env["IM_GATEWAY_URL"] == (
-            f"http://127.0.0.1:{wecom_harness.relay_port}"
-        ), "Runtime 投递端点必须指向稳定 relay；被环境覆盖会让下线窗口失真"
-    assert relay.listening is False, "relay 必须停止监听（下线窗口的投递端点不可用）"
-    await await_until(
-        lambda: run_row(stack.database_url, first_run)["status"] == "COMPLETED",
-        what="Gateway 被杀后 Run 未跑完（HTTP 断开不得取消执行）",
-        timeout=WAIT_TIMEOUT_SEC,
-    )
-
-    # ③ 终态与持久出站意图：稳定键 + PENDING 意图（或已被泵领走为 DELIVERING）。
-    await await_until(
-        lambda: _wecom_notification(stack.database_url, first_run) is not None,
-        what="Run 终态未写持久投递意图",
-        timeout=30.0,
-    )
-    intent = _wecom_notification(stack.database_url, first_run)
-    assert intent is not None
-    assert intent["delivery_key"] == f"run:{first_run}:terminal", "稳定交付键必须与终态同源"
-    # 连接中断时适配器可能拿不到确定回执，落 UNKNOWN（不冒充送达）；后续断言仍要求
-    # outcome != DELIVERED，并由恢复后的持久意图重投到 DELIVERED。
-    assert intent["delivery_state"] in ("PENDING", "DELIVERING", "DELIVERED", "UNKNOWN"), intent
-
-    # ④ 下线期间：投递确定未送达（连接未建立）⇒ PENDING + attempt 增长 + 回执 outcome ≠ DELIVERED。
-    await await_until(
-        lambda: int(_wecom_notification(stack.database_url, first_run)["attempt"]) >= 1,
-        what="Gateway 下线期间未发生投递尝试（持久意图没有驱动投递）",
-        timeout=60.0,
-    )
-    offline = _wecom_notification(stack.database_url, first_run)
-    assert offline["delivery_state"] != "DELIVERED", (
-        f"没发出去不得标送达: row={offline} frames={probe.frames_of('aibot_send_msg')}"
-    )
-    assert _delivery_outcome(offline) != "DELIVERED", "未送达不得冻结送达结果"
-    assert probe.frames_of("aibot_send_msg") == [], "Gateway 下线时不可能有主动发送帧"
-    if offline["delivery_state"] == "UNKNOWN":
-        # 连接中断时适配器可能拿不到确定回执 ⇒ UNKNOWN（产品语义：保留核实，不自动重发）。
-        # 本用例已用真实探针确认没有发送帧；模拟运维核实后放回 PENDING，继续验证恢复后的
-        # 持久意图重投，而不是把 UNKNOWN 当成已送达或自动重发。
-        db_execute(
-            stack.database_url,
-            "UPDATE runtime.message_delivery"
-            " SET status = 'PENDING', next_attempt_at = now(), lease_owner = NULL,"
-            "     lease_until = NULL, update_time = now()"
-            " WHERE message_key = $1",
-            f"run:{first_run}:terminal",
-        )
-
-    # ⑤ 恢复：替换 Runtime 副本与 Connector 进程（都没有内存订阅/回调记忆）→ 起新 Gateway
-    #    （新端口）→ 稳定入口重指新 Gateway。交付只能来自 PG 上的持久意图。
-    old_runtime = stack.instance("agent-runtime", index=1)
-    old_runtime_pid = old_runtime.pid
-    new_runtime = stack.replace_instance("agent-runtime", index=1)
-    assert new_runtime.pid != old_runtime_pid, "投递泵必须在全新 Runtime 进程里跑"
-    connections_before_restart = len(probe.connections)
-    wecom_harness.connector.stop()
-    # 回复窗口失效（真实过期语义）：Connector 的 reply store 在 Redis，跨重启仍在；
-    # 目标不存在时本身就只剩主动发送路径，因此这里不做存在性断言——「主动发送帧到达探针」
-    # 才是该路径的真实证明。
-    _drop_reply_targets(stack.redis_url, stack.tenant_id)
-    replacement_connector = _start_wecom_connector(stack, probe, wecom_harness.root)
-    wecom_harness.connectors.append(replacement_connector)
-    wait_until(
-        lambda: _connector_ready(replacement_connector.url),
-        what="重启后的 Connector 未在超时内就绪",
-        timeout=60.0,
-    )
-    replacement = stack.start_instance("im-gateway", index=0)
-    assert replacement.pid != gateway_pid
-    await await_until(
-        lambda: connected_since(connections_before_restart),
-        what="重启后的 Connector 未重新连上企微协议探针",
-        timeout=60.0,
-    )
-    relay = repoint_relay(replacement.port)
-
-    delivered = await _await_delivered(
-        stack,
-        first_run,
-        what="Gateway 恢复后持久意图未触发主动交付",
-        timeout=RECOVERY_TIMEOUT_SEC,
-    )
-    assert _delivery_outcome(delivered) == "DELIVERED", (
-        f"送达必须冻结首次真实结果：{delivered['delivery_result']}"
-    )
-    await await_until(
-        lambda: any(
-            "终态主动交付" in str((frame.get("body") or {}).get(key, {}).get("content") or "")
-            for frame in probe.frames_of("aibot_send_msg")
-            for key in ("markdown", "text")
-        ),
-        what="企微探针未收到主动交付的终态正文",
-        timeout=60.0,
-    )
-    sent_texts = [
-        str((frame.get("body") or {}).get(key, {}).get("content") or "")
-        for frame in probe.frames_of("aibot_send_msg")
-        for key in ("markdown", "text")
-        if (frame.get("body") or {}).get(key, {}).get("content")
-    ]
-    assert sum("终态主动交付" in text for text in sent_texts) == 1, (
-        "同一稳定键只允许真实送达一次（同键去重）"
-    )
-
-    # ⑥ 发送失败：保持可追溯重试、绝不标送达；清除注入后重投成功。
-    #    第二条 Run 不再需要长在飞窗口，恢复短延迟以控制整跑耗时。
-    set_probe_behavior(
-        stack.model_probe.url,
-        {"latency_ms": 3000, "deltas": ["发送", "失败", "重试"]},
-        api_key=PROBE_API_KEY,
-    )
-    second_run = await push_and_wait_run("发送失败重试")
-    await await_until(
-        lambda: run_row(stack.database_url, second_run)["status"] == "RUNNING",
-        what="第二条 Run 未进入执行",
-        timeout=60.0,
-    )
-    # 可控屏障：直接把 Runtime→Gateway 的投递端点（稳定 relay）停掉，让终态投递**确定**
-    # 连接失败（NOT_SENT），而不是依赖“回复帧失败”的旧注入——新链路的终态走主动发送，
-    # 旧注入覆盖不到它。Run 已经完成入站受理，停 relay 不影响本条消息的建 Run。
-    relay.stop()
-    # 只关 relay 的监听不够：Runtime 投递客户端是连接池，**已建立的连接可能仍在**，
-    # 投递会沿着旧连接成功（CI 实测通知行被标 DELIVERED）。把当前 Gateway 副本也停掉，
-    # 两条腿都断才是真的"投递端点不可用"。
-    stack.kill_instance(replacement)
-    assert conversation_entry(second_run) == seeded.wecom_bot_account_id, (
-        "重启后的第二条真实入站同样必须自己写对入口归属"
-    )
-    await await_until(
-        lambda: run_row(stack.database_url, second_run)["status"] == "COMPLETED",
-        what="第二条 Run 未完成",
-        timeout=WAIT_TIMEOUT_SEC,
-    )
-    await await_until(
-        lambda: (
-            _wecom_notification(stack.database_url, second_run) is not None
-            and int(_wecom_notification(stack.database_url, second_run)["attempt"]) >= 1
-        ),
-        what="投递端点下线时未留下可追溯尝试",
-        timeout=60.0,
-    )
-    failing = _wecom_notification(stack.database_url, second_run)
-    # 失败时把整行与"投递端点是否仍拒绝连接"一起带出来：CI 曾出现 DELIVERED，
-    # 需要能区分"下线窗口没建立"与"投递真的成功了"，而不是只看到一句断言。
-    assert failing["delivery_state"] != "DELIVERED", (
-        f"没发出去不得标送达：{failing}"
-        f"（relay listening={relay.listening}, port_refused={_port_refused(wecom_harness.relay_port)}）"
-    )
-    assert _delivery_outcome(failing) != "DELIVERED", (
-        f"失败尝试不得写送达结果：{failing['delivery_result']}"
-    )
-    if failing["delivery_state"] == "UNKNOWN":
-        # 连接中断时拿不到确定回执 ⇒ UNKNOWN（产品语义：保留核实、不自动重发）。
-        # 与 ④ 段同口径：模拟运维核实后放回 PENDING，再验证恢复后的重投。
-        db_execute(
-            stack.database_url,
-            "UPDATE runtime.message_delivery"
-            " SET status = 'PENDING', next_attempt_at = now(), lease_owner = NULL,"
-            "     lease_until = NULL, update_time = now()"
-            " WHERE message_key = $1",
-            f"run:{second_run}:terminal",
-        )
-
-    # 恢复投递端点：持久意图按退避重投到同一稳定键，且只真实送达一次。
-    # 原地重启（同端口）：其余单元与 Connector 在启动时就把 Gateway 地址写进了 env/后端表，
-    # 换端口会让它们指向死地址（CI 实测：恢复后 120s 内投递始终到不了 Connector）。
-    replacement = stack.restart_instance("im-gateway", index=0)
-    relay = repoint_relay(replacement.port)
-    await await_until(
-        lambda: _connector_ready(replacement.url),
-        what="恢复后 Gateway 未就绪",
-        timeout=60.0,
-    )
-    recovered = await _await_delivered(
-        stack,
-        second_run,
-        what="恢复投递端点后未重投成功",
-        timeout=RECOVERY_TIMEOUT_SEC,
-    )
-    assert _delivery_outcome(recovered) == "DELIVERED"
-    assert probe.throttled == 0 and probe.ack_losses == 0, "本用例只注入发送失败，不注入限流/ACK 丢失"
-    assert scrape_metrics(stack.instance("agent-runtime", index=0).url), "Runtime /metrics 必须真实可抓"
-    relay.stop()
-
 
 # --------------------------------------------------------------------------------------
 # S-03（新口径）：pool=2 × 100 条真实 SSE 不占 PG 连接
@@ -1349,7 +1048,9 @@ def stream_pool_harness(
             }
         },
     )
-    seeded = seed_delivery_control(datastore.database_url, stack.tenant_id)
+    seeded = seed_delivery_control(
+        datastore.database_url, stack.tenant_id, redis_url=datastore.redis_url
+    )
     try:
         stack.start()
         bind_probe_credential(

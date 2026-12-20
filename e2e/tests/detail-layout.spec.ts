@@ -65,9 +65,13 @@ const cases = [
       missed_count: 0, dst_resolution: null },
     revision_no: 1, instruction: longText, normalized_goal: longText,
     context: { parameters: {}, output: {} }, dependencies: ['SKILL:skill'],
+    payload: { kind: 'REMINDER', text: longText },
+    session_target: 'isolated', tools_allow: [], budget_source: 'NONE',
+    destination: { kind: 'OTHER', channel: 'WECOM', label: 'WECOM' },
     delivery_intent: 'PUSH',
     policy: { concurrency_policy: 'QUEUE', max_concurrency: 1, until: null,
-      max_occurrences: null, dst_gap_policy: 'SKIP', dst_fold_policy: 'FIRST' },
+      max_occurrences: null, dst_gap_policy: 'SKIP', dst_fold_policy: 'FIRST',
+      workday_only: false },
     budget: null, memory_mode: null, end_reason: null, attention_reason: 'ERROR'
   } },
   { path: 'tasks', api: 'tasks', link: 'task-link-layout', data: {

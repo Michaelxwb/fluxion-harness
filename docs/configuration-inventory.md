@@ -22,24 +22,24 @@
 
 扫描不把每个 SQL `.limit(1)`、计数器初始零、CSS 尺寸或循环算术都当作配置；调用方传入且没有默认值的参数不属于常量默认。本清单是当前源码快照，不能宣称通过语法扫描穷尽所有隐含业务策略。
 
-**当前声明点合计 1953**：`code` 1663、`environment` 163、`business` 115、`business-resource` 12。其中大量 `code` 行是状态码、事件名、协议文本与各服务持有的实现常量。分类由 `tests/test_configuration_inventory.py` 的机检与分类断言兜底（路径/行号/符号/默认值直接与源码 AST 对齐；分类主张逐条钉住）。
+**当前声明点合计 3298**：`code` 2994、`environment` 186、`business` 106、`business-resource` 12（2026-12-19 随定时任务健壮性修复 TASK-005/007/009/010/012/013/014 新增 `scheduler_admission_concurrency`、`scheduler_fire_lease_sec`、`schedule.max_draft_history_days`、共享 CRON 校验常量、调度观测指标/延迟桶/日志字段白名单、维护降级协调常量、预览依赖/长度上限常量与 Draft 保留清理常量/指标，并由 `scripts/regen_config_inventory.py` 重新校准；TASK-019 新增 Skill 输出评估/登记记录、失败产物引用与交付事实、输出通知/事件诊断及导出模型调用 scope 常量；行号按 AST 对齐）。其中大量 `code` 行是状态码、事件名、协议文本与各服务持有的实现常量。分类由 `tests/test_configuration_inventory.py` 的机检与分类断言兜底（路径/行号/符号/默认值直接与源码 AST 对齐；分类主张逐条钉住）。
 
-## SharedSettings：当前 110 项全部是环境设置
+## SharedSettings：当前 156 项全部是环境设置
 
-迁移已把 12 个业务键从启动 settings 摘除（`default_locale`、`default_timezone`、`artifact_retention_days`、`mcp_max_tools_per_server`、`im_progress_interval_sec`、`task_default_deadline_hours`、`task_max_attempts`、`batch_max_concurrency`、`misfire_grace_sec`、`delivery_max_attempts`、`delivery_backoff_base_sec`、`context_settings_cache_ttl_sec`）；它们的值现由平台设置提供（见下节）。`.env.example` 已补全为 **110 个键**，与 `SharedSettings` 的字段集一一对应，形成完整运维契约。
+迁移已把 12 个业务键从启动 settings 摘除（`default_locale`、`default_timezone`、`artifact_retention_days`、`mcp_max_tools_per_server`、`im_progress_interval_sec`、`task_default_deadline_hours`、`task_max_attempts`、`batch_max_concurrency`、`misfire_grace_sec`、`delivery_max_attempts`、`delivery_backoff_base_sec`、`context_settings_cache_ttl_sec`）；它们的值现由平台设置提供（见下节）。`.env.example` 已补全为 **156 个键**，与 `SharedSettings` 的字段集一一对应，形成完整运维契约。
 
-余下 110 项**全部保留为环境项**（`packages/common/src/muad_common/settings.py`；下表为分组示例，完整键集以 `.env.example` 为准），分三类：
+余下 156 项**全部保留为环境项**（`packages/common/src/muad_common/settings.py`；下表为分组示例，完整键集以 `.env.example` 为准），分三类：
 
 | 类别 | 字段 |
 |---|---|
 | 运行环境与路径 | `env` / `log_dir` / `log_level` / `api_messages_file` / `artifact_root` / `skill_cache_root` / `migrations_dir` |
 | 连接与身份 | `default_tenant_id` / `database_url` / `redis_url` / `internal_service_token` / `channel_probe_url` / `wecom_ws_url` / `wecom_ws_ca_file` |
 | Redis 接入与 Stream 保留 | `redis_mode` / `redis_cluster_seeds` / `redis_max_connections` / `inbound_stream_shards` / `inbound_stream_maxlen` / `inbound_stream_lost_after_sec` / `inbound_stream_retention_sec` / `outbound_stream_retention_sec` |
-| 服务 URL 与租约/心跳/轮询/批次 | `console_platform_url` / `agent_runtime_url` / `agent_worker_url` / `im_gateway_url` / `run_lease_sec` / `run_heartbeat_sec` / `run_reaper_interval_sec` / `run_event_heartbeat_sec` / `task_lease_sec` / `task_heartbeat_sec` / `task_cancel_check_sec` / `worker_poll_interval_sec` / `batch_platform_limit` / `scheduler_poll_interval_sec` / `scheduler_batch_size` / `task_deadline_sweep_interval_sec` / `delivery_poll_interval_sec` / `delivery_batch_size` / `im_progress_updates_per_second` / `async_tool_dispatch_timeout_sec` / `async_tool_dispatch_lease_sec` / `async_tool_dispatch_poll_sec` / `async_tool_dispatch_batch_size` / `async_tool_dispatch_retry_base_sec` / `async_tool_dispatch_retry_cap_sec` / `async_tool_dispatch_max_attempts` |
+| 服务 URL 与租约/心跳/轮询/批次 | `console_platform_url` / `agent_runtime_url` / `agent_worker_url` / `im_gateway_url` / `run_lease_sec` / `run_heartbeat_sec` / `run_reaper_interval_sec` / `run_event_heartbeat_sec` / `task_lease_sec` / `task_heartbeat_sec` / `task_cancel_check_sec` / `worker_poll_interval_sec` / `batch_platform_limit` / `scheduler_poll_interval_sec` / `scheduler_batch_size` / `scheduler_admission_concurrency` / `scheduler_fire_lease_sec` / `task_deadline_sweep_interval_sec` / `delivery_poll_interval_sec` / `delivery_batch_size` / `im_progress_updates_per_second` / `async_tool_dispatch_timeout_sec` / `async_tool_dispatch_lease_sec` / `async_tool_dispatch_poll_sec` / `async_tool_dispatch_batch_size` / `async_tool_dispatch_retry_base_sec` / `async_tool_dispatch_retry_cap_sec` / `async_tool_dispatch_max_attempts` |
 
 `im_progress_updates_per_second` 是每机器人状态刷新的**服务资源预算上限**，留在环境；面向用户的刷新节拍是平台设置 `im.progress_interval_sec`（见下节），两者语义不同。
 
-## 平台设置已接管的业务默认（57 个叶子）
+## 平台设置已接管的业务默认（58 个叶子）
 
 设置文档 schema、默认值与跨字段联动校验落在 `packages/contracts/src/muad_contracts/platform_settings.py`（9 个分组的唯一权威声明，Console 与三个执行服务共用）。分组与叶子：
 
@@ -52,6 +52,7 @@
 - `locale`（2）：`default_locale` / `default_timezone`
 - `im`（1）：`progress_interval_sec`
 - `mcp`（1）：`max_tools_per_server`
+- `schedule`（10）：`max_schedules_per_user` / `min_schedule_interval_sec` / `max_fires_per_day_per_user` / `max_agentic_runs_per_day_per_user` / `max_concurrent_agentic_executions_per_user` / `max_fire_history_days` / `max_execution_history_days` / `max_draft_history_days` / `max_snapshot_bytes` / `confirmation_ttl_sec`
 
 联动校验必须保留（服务端单一来源，前端只做预检）：`history_budget_tokens` 落在 schema 范围内且不得超过部署最小模型窗口的预留上限、摘要启用需要有效 `model_ref`（引用既有 `model_definition`，不引入平台默认模型）、memory 各叶子落在 `MEMORY_SETTING_BOUNDS`（召回条数上界 `RECALL_MAX_LIMIT`、硬配额上界 `MEMORY_MAX_RECORDS`/`MEMORY_MAX_BYTES`）、`memory.consolidation_lease_sec ≥ consolidation_timeout_sec + 15`、`task.batch_max_concurrency ≤ batch_platform_limit`（环境项）、未知键拒绝（fail-closed）。memory 硬额度（`max_entries_per_user`/`max_memory_bytes_per_user`）在线只能提高，降低需维护窗口排空。
 

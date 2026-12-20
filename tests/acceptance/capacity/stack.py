@@ -279,10 +279,21 @@ def redis_value(redis_url: str, key: str) -> str | None:
 # --------------------------------------------------------------------------------------
 
 
+_ISSUED_PORTS: set[int] = set()
+_ISSUED_PORTS_LOCK = threading.Lock()
+
+
 def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    """分配本进程内不重复的临时端口（关闭 socket 后 OS 仍可能立刻复用同一端口）。"""
+    for _ in range(128):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        with _ISSUED_PORTS_LOCK:
+            if port not in _ISSUED_PORTS:
+                _ISSUED_PORTS.add(port)
+                return port
+    raise StackError("无法分配唯一的空闲端口")
 
 
 def port_is_free(port: int) -> bool:

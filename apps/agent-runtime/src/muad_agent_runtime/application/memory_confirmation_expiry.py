@@ -3,6 +3,7 @@
 import asyncio
 from uuid import UUID
 
+import sqlalchemy as sa
 from muad_logging import get_logger
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -33,7 +34,7 @@ async def expire_confirmations(factory: SessionFactory, *, batch_size: int = 100
                 .where(
                     RunInterrupt.interrupt_type == "MEMORY_CONFIRMATION",
                     RunInterrupt.status == "WAITING",
-                    RunInterrupt.is_deleted.is_(False),
+                    ((RunInterrupt.is_deleted) == sa.false()),
                     RunInterrupt.expires_at <= func.statement_timestamp(),
                 )
                 .order_by(RunInterrupt.expires_at, RunInterrupt.id)
@@ -76,11 +77,11 @@ async def _expire(
     owned = await _locked_confirmation(session, interrupt_id, tenant, run_id, conversation_id)
     if owned is None:
         return False
-    interrupt, run = owned
+    interrupt, user_id = owned
     await MemoryService.lock_scope(
         session,
         MemoryWriteContext(
-            tenant_id=tenant, user_id=run.user_id, actor_type="SYSTEM", actor_id="memory-confirmation-expiry"
+            tenant_id=tenant, user_id=user_id, actor_type="SYSTEM", actor_id="memory-confirmation-expiry"
         ),
     )
     now = await database_now(session)
@@ -111,30 +112,34 @@ async def _expire(
 
 async def _locked_confirmation(
     session: AsyncSession, interrupt_id: UUID, tenant: str, run_id: UUID, conversation_id: UUID
-) -> tuple[RunInterrupt, RunRecord] | None:
-    conversation = await session.scalar(
-        select(Conversation)
-        .where(
-            Conversation.id == conversation_id,
-            Conversation.tenant_id == tenant,
-            Conversation.is_deleted.is_(False),
+) -> tuple[RunInterrupt, UUID] | None:
+    conversation = (
+        await session.execute(
+            select(Conversation.id, Conversation.user_id)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.tenant_id == tenant,
+                ((Conversation.is_deleted) == sa.false()),
+            )
+            .with_for_update()
         )
-        .with_for_update()
-    )
-    run = await session.scalar(
-        select(RunRecord)
-        .where(
-            RunRecord.id == run_id,
-            RunRecord.tenant_id == tenant,
-            RunRecord.conversation_id == conversation_id,
-            RunRecord.is_deleted.is_(False),
+    ).first()
+    run = (
+        await session.execute(
+            select(RunRecord.id, RunRecord.user_id)
+            .where(
+                RunRecord.id == run_id,
+                RunRecord.tenant_id == tenant,
+                RunRecord.conversation_id == conversation_id,
+                ((RunRecord.is_deleted) == sa.false()),
+            )
+            .with_for_update()
         )
-        .with_for_update()
-    )
+    ).first()
     if run is None or conversation is None or run.user_id != conversation.user_id:
         return None
     await session.scalar(
-        select(RunContinuation)
+        select(RunContinuation.id)
         .where(RunContinuation.tenant_id == tenant, RunContinuation.run_id == run_id)
         .with_for_update()
     )
@@ -150,4 +155,4 @@ async def _locked_confirmation(
     )
     if interrupt is None or interrupt.status != "WAITING" or interrupt.is_deleted:
         return None
-    return interrupt, run
+    return interrupt, run.user_id

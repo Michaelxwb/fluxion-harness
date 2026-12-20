@@ -21,6 +21,7 @@ from typing import Literal
 
 from muad_contracts import OUTBOUND_CHANNELS, DeliveryRouteInput, delivery_target_key
 from muad_logging import get_logger
+from muad_message_delivery import run_message_key
 from sqlalchemy import and_, literal, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -40,7 +41,6 @@ from .message_delivery import (
     MESSAGE_DELIVERING,
     MESSAGE_KIND_ASSISTANT,
     MESSAGE_UNKNOWN,
-    run_message_key,
 )
 
 logger = get_logger(__name__)
@@ -68,17 +68,6 @@ class DraftActionResolution:
 
     authorization: DraftActionAuthorization | None = None
     preview_blocked: bool = False
-
-
-def draft_action_hint(action: DraftAction) -> str:
-    """绑定成功后给模型的系统提示：动作已由受理事实决定，模型不能凭对话印象跳过工具。"""
-    tool = "confirm_schedule_draft" if action == "CONFIRM" else "reject_schedule_draft"
-    return (
-        "用户当前这条消息正是定时任务预览的确认/拒绝词，服务端已把它绑定到本会话最近展示的"
-        f"那条预览。先调用一次 {tool}，再根据工具回执回复；不要凭对话印象回答“没有待确认的"
-        "预览”。如果回执说明预览已被拒绝、已过期或已确认，按回执的说明处理，不要自行创建或"
-        "修改定时任务。"
-    )
 
 
 def draft_action_intent(text: str) -> DraftAction | None:
@@ -283,7 +272,6 @@ async def _preview_was_delivered(
             selected.delivered_at < cutoff,
             sent.is_deleted.is_(False),
             sent.status.in_(_SUCCESS),
-            sent.result_json["delivered"].as_boolean().is_(True),
             ~_competing_preview_exists(selected, sent, cutoff),
         )
     ) is not None

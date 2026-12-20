@@ -361,6 +361,7 @@ async def test_two_schedulers_racing_for_the_last_daily_fire_yield_one_skip(
     occurrence = _fire_at(timedelta(hours=1))
     lock_held = asyncio.Event()
     release = asyncio.Event()
+    waiter_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
 
     async def attempt(
         schedule_id: uuid.UUID, revision_id: uuid.UUID, hold: bool
@@ -369,6 +370,8 @@ async def test_two_schedulers_racing_for_the_last_daily_fire_yield_one_skip(
             async with session.begin():
                 schedule = await session.get(TaskSchedule, schedule_id)
                 revision = await session.get(TaskScheduleRevision, revision_id)
+                if not hold:
+                    waiter_pid.set_result((await session.execute(select(func.pg_backend_pid()))).scalar_one())
                 decision = await admit_fire(
                     session, schedule=schedule, revision=revision, scheduled_at=occurrence, quota=quota
                 )
@@ -388,8 +391,11 @@ async def test_two_schedulers_racing_for_the_last_daily_fire_yield_one_skip(
     await asyncio.wait_for(lock_held.wait(), timeout=5)
     second = asyncio.create_task(attempt(second_schedule.id, second_revision.id, hold=False))
     try:
-        await asyncio.sleep(0.3)
-        assert not second.done(), "第二个 Scheduler 没有被用户配额锁挡住（单会话断言证明不了原子性）"
+        async with asyncio.timeout(5), factory() as observer:
+            pid = await waiter_pid
+            while not await observer.scalar(select(func.cardinality(func.pg_blocking_pids(pid)))):
+                assert not second.done(), "第二个 Scheduler 应等待持有配额的事务提交"
+                await asyncio.sleep(0.01)
     finally:
         release.set()
     results = sorted(await asyncio.gather(first, second))

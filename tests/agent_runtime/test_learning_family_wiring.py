@@ -124,7 +124,7 @@ def test_s02_freezes_learning_settings_into_snapshot() -> None:
         agent=ResolvedAgent(id=AGENT_ID, key="demo", revision=1, instructions="fixed", runtime_config={}),
         model=ResolvedModel(id=uuid.uuid4(), revision=1, model_id="probe", base_url="http://127.0.0.1:1"),
     )
-    snapshot = build_snapshot(run_id=uuid.uuid4(), tenant_id="t", resolved=resolved, learning=payload)
+    snapshot = build_snapshot(tenant_id="t", resolved=resolved, learning=payload)
     frozen = learning_of(snapshot.policy_json)
     assert frozen.enabled is True
     assert frozen.min_score == 0.7
@@ -144,7 +144,7 @@ async def test_emitter_switches_task_family_only_after_successful_skill_turn() -
     emitter = _ExecutorEventEmitter(
         queue=__import__("asyncio").Queue(),
         window=DeltaWindow(flush_interval_sec=0.05, flush_bytes=4096),
-        request=SimpleNamespace(),
+        request=SimpleNamespace(draft_reply=SimpleNamespace(standalone=False)),
         model_trace=None,
         memory=SimpleNamespace(loader=_Loader()),
     )

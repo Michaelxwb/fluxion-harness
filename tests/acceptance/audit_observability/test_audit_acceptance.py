@@ -30,7 +30,7 @@ from typing import Any
 import httpx
 import pytest
 from muad_agent_runtime.application.run_events import EventWriter
-from muad_agent_runtime.infrastructure.models.runtime import Artifact, RuntimeSnapshot
+from muad_agent_runtime.infrastructure.models.runtime import Artifact, RunRecord, RuntimeSnapshot
 from muad_api.audit import write_config_audit
 from muad_api.context import set_trace_context
 from muad_common import SharedSettings
@@ -432,7 +432,6 @@ def _snapshot_row(stack: AuditStack, snapshot_id: uuid.UUID) -> RuntimeSnapshot:
     return RuntimeSnapshot(
         id=snapshot_id,
         tenant_id=TENANT,
-        run_id=stack.seed.context.run_id,
         schema_version=1,
         agent_revision=3,
         model_revision=2,
@@ -468,6 +467,9 @@ async def _seed_run_detail_facts(stack: AuditStack) -> _RunDetailFacts:
     artifact_id = uuid.uuid4()
     async with _own_session() as session:
         session.add(_snapshot_row(stack, snapshot_id))
+        run = await session.get(RunRecord, context.run_id)
+        assert run is not None
+        run.snapshot_id = snapshot_id
         writer = EventWriter(session)
         seqs: list[int] = []
         for event_type, payload in zip(TIMELINE_EVENT_TYPES, TIMELINE_PAYLOADS, strict=True):
