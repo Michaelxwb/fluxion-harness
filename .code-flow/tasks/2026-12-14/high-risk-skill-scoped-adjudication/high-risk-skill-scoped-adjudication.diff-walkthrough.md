@@ -492,3 +492,40 @@ code-flow task status <任务文档>                       # 11 × done
   回归：`test_settings_domain_mode.py` 新增 3 例（完全未配置 / 只设全局 / 全局+显式域）。
 
 > 按用户要求，本轮修改**未推送**；等复核通过后再完整跑一遍测试并推送。
+
+---
+
+## 14. 第四轮复核（提交 `530db2b1`）
+
+### 14.1 已确认修好
+
+- **F30 ✅**：`tests/frontend/test_skill_risk_ui_contract.py` 断言已同步为 `value === 'normal' ? 'normal' : 'high'`，与 `RiskBadge` 的 fail-safe high 一致；本机该文件 **8 passed**。
+- **F29 主路径 ✅**：`from_env` 现在区分「完全未配置任何 `MUAD_ADJUDICATION_*` → 全局 `OBSERVE` + skill `HIGH_RISK_ONLY`」与「显式配置后各域继承全局」；只设 `MODE=ENFORCE` 时 skill 继承 `ENFORCE`。`test_settings_domain_mode.py` 新增 3 例（完全未配置 / 只设全局 / 全局+显式域）。
+
+### 14.2 新发现
+
+| 编号 | 严重度 | 问题 | 位置 | 状态 |
+|---|---|---|---|---|
+| F31 | 低-中·代码 | `configured` 以**前缀** `MUAD_ADJUDICATION_` 判定，只设 `MUAD_ADJUDICATION_BACKEND` / `_SO_PATH` / `_SO_TIMEOUT_SECONDS` / `_VERIFY_BUILTIN` 也会关掉部署默认：skill 域从 `HIGH_RISK_ONLY` 变为继承全局 `OBSERVE`（高危不再拦）。runbook §7.3 切换步骤正是「只设 BACKEND + SO_PATH」的口径。建议把判定收窄到 `MODE` / `MODE_*` 键，并补「只设 backend」用例。 | `settings.py:180`、`:204-208` | ✅ 已修复，待复核（§15） |
+
+### 14.3 行为变化提示（非缺陷）
+
+- 按 runbook「完整 `.env` 示例」（只设 `MODE=ENFORCE`、未设 `MODE_SKILL`）部署时，skill 域现在继承 `ENFORCE`（此前是 `HIGH_RISK_ONLY`），normal skill 命令也会送审——审核量与 MCP 成本上升。若仍要「只审高危」，示例应显式加 `MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY`，并在升级说明点明该变化。
+
+### 14.4 验证记录
+
+- `tests/agent_core/adjudication`（排除 6 个本地不可收集文件）+ `test_configuration_inventory`：**392 passed, 8 skipped**。
+- `test_settings_domain_mode.py` + `test_settings_freeze.py` + `test_skill_risk_ui_contract.py`：**33 passed**。
+
+---
+
+## 15. 第四轮待办处理结果（2026-12-21，未推送）
+
+- **F31（低-中·代码）**：`configured` 收窄到档位键 `MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`
+  （`_SCOPING_ENV_KEYS`）；只设 `BACKEND` / `SO_PATH` / `SO_TIMEOUT_SECONDS` / `VERIFY_BUILTIN`
+  时不再关掉部署默认，skill 域保持 `HIGH_RISK_ONLY`。回归：新增「只设 BACKEND」「只设 SO_PATH」两例。
+- **文档提醒（非缺陷）**：runbook 的完整 `.env` 示例显式写上 `MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY`
+  并加注「设了全局 MODE 后未显式配置的域会继承它，normal skill 也会送审」；§7.3 切换步骤补了
+  升级行为变化说明（只设通路键时 skill 仍只审高危；另设 `MODE`/`MODE_*` 才继承全局）。
+
+> 按用户要求，本轮修改**未推送**；复核通过后再完整跑一遍测试并推送。

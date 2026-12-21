@@ -78,6 +78,15 @@ class BackendOutcome(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+_SCOPING_ENV_KEYS = (
+    "MUAD_ADJUDICATION_MODE",
+    "MUAD_ADJUDICATION_MODE_SKILL",
+    "MUAD_ADJUDICATION_MODE_CHAT",
+    "MUAD_ADJUDICATION_MODE_TASK",
+    "MUAD_ADJUDICATION_MODE_EGRESS",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class AdjudicationSettings:
     mode: AdjudicationMode = AdjudicationMode.ENFORCE
@@ -171,13 +180,15 @@ class AdjudicationSettings:
         `MUAD_ADJUDICATION_MODE_SKILL/CHAT/TASK/EGRESS`（显式值优先，否则继承全局 MODE）。
         兼容旧开关 `MUAD_ADJUDICATION_VERIFY_BUILTIN=1`（未显式指定 backend 时等价 builtin）。
 
-        部署默认只在**完全未配置任何 `MUAD_ADJUDICATION_*`** 时生效：
+        部署默认只在**未配置任何档位键（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）** 时生效：
         全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`。一旦运维显式配置了任意一项
         （例如只设 `MUAD_ADJUDICATION_MODE=ENFORCE`），未配置的域档位必须继承全局，
         不能把 skill 域静默降成 `HIGH_RISK_ONLY`（那会让 normal skill 免审，属 fail-open）。
         """
         source = os.environ if env is None else env
-        configured = any(str(key).startswith("MUAD_ADJUDICATION_") for key in source)
+        # 只有档位键才算"运维显式决定了审核范围"；BACKEND/SO_PATH 等是通路细节，
+        # 单设它们不能把 skill 域的部署默认（HIGH_RISK_ONLY）关掉。
+        configured = any(key in source for key in _SCOPING_ENV_KEYS)
         backend = _coerce(
             AdjudicationBackendKind,
             source.get("MUAD_ADJUDICATION_BACKEND"),

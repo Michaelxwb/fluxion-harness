@@ -250,8 +250,10 @@ MUAD_ADJUDICATION_SO_PATH=/app/lib/libmuad_adjudicate.so
 MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS=20
 MUAD_ADJUDICATION_MODE=ENFORCE
 MUAD_ADJUDICATION_ON_UNAVAILABLE=FAIL_CLOSED
-# 可选：按域收窄（未配继承全局 MODE）；skill 域可设 HIGH_RISK_ONLY（只审高危 skill）
-# MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY
+# 注意：一旦设了全局 MODE，未显式配置的域档位会继承它。要保持"只审高危 skill"，必须显式写下一行；
+# 不写的话 skill 域会继承 ENFORCE，normal skill 命令也会送审（审核量与 MCP 成本明显上升）。
+MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY
+# 可选：按域收窄（未配继承全局 MODE）
 # MUAD_ADJUDICATION_MODE_TASK=OFF
 
 # ===== so 库侧（cmdinspect-core 内核读取）=====
@@ -426,7 +428,7 @@ so 的 ABI 与参考实现由 `cmdinspect-core` 仓库提供（`cmd/cshared`）�
 
 1. 在 `cmdinspect-core` 编译出 `.so`（§7.2 A），校验架构与运行容器一致（当前 `linux/amd64`）；
 2. 放进容器可访问路径：docker 放 `/opt/muad/lib/`（→ 容器 `/app/lib/`），k8s 打进镜像 `/app/lib/`；
-3. 设两组环境变量：`MUAD_ADJUDICATION_BACKEND=so` + `MUAD_ADJUDICATION_SO_PATH=<容器内路径>`，以及 `CMDINSPECT_*`（§6.2 / §6.3 / §6.4）；
+3. 设两组环境变量：`MUAD_ADJUDICATION_BACKEND=so` + `MUAD_ADJUDICATION_SO_PATH=<容器内路径>`，以及 `CMDINSPECT_*`（§6.2 / §6.3 / §6.4）。只设这些通路键时，skill 域仍保持部署默认 `HIGH_RISK_ONLY`；一旦另外设了 `MODE` / `MODE_*`，未显式配置的域会改为继承全局——升级时要留意这个行为变化，需要继续只审高危就显式写 `MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY`；
 4. 重启 runtime / worker（配置与 so 均启动期读取）；
 5. 按 §8 跑回归 + 人工审核 E2E 验证。
 

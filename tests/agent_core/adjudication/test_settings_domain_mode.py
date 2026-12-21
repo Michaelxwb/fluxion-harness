@@ -157,3 +157,17 @@ def test_from_env_explicit_domain_still_wins_when_global_set() -> None:
         }
     )
     assert settings.effective_mode("skill") is DomainMode.HIGH_RISK_ONLY
+
+
+def test_from_env_backend_only_keeps_skill_deployment_default() -> None:
+    """只设 BACKEND（runbook §7.3 的切换步骤）不能关掉 skill 域的高危默认。"""
+    settings = AdjudicationSettings.from_env({"MUAD_ADJUDICATION_BACKEND": "so"})
+    assert settings.mode is AdjudicationMode.OBSERVE
+    assert settings.mode_skill is DomainMode.HIGH_RISK_ONLY
+
+
+def test_from_env_so_path_only_keeps_skill_deployment_default() -> None:
+    settings = AdjudicationSettings.from_env(
+        {"MUAD_ADJUDICATION_SO_PATH": "/app/lib/libmuad_adjudicate.so"}
+    )
+    assert settings.mode_skill is DomainMode.HIGH_RISK_ONLY

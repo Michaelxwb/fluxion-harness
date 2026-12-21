@@ -2089,6 +2089,7 @@ packages/agent-core/src/muad_agent_core/adjudication/settings.py,75,ALLOW,'allow
 packages/agent-core/src/muad_agent_core/adjudication/settings.py,76,BLOCK,'block',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/settings.py,77,REVIEW,'review',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/settings.py,78,UNAVAILABLE,'unavailable',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,81,_SCOPING_ENV_KEYS,"('MUAD_ADJUDICATION_MODE', 'MUAD_ADJUDICATION_MODE_SKILL', 'MUAD_ADJUDICATION_MODE_CHAT', 'MUAD_ADJUDICATION_MODE_TASK', 'MUAD_ADJUDICATION_MODE_EGRESS')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/skill_command.py,18,_COMMAND_HEADS,"frozenset({'curl', 'wget', 'fetch', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'python', 'python3', 'perl', 'ruby', 'node', 'php', 'sudo', 'doas', 'env', 'busybox', 'xargs', 'eval', 'base64', 'openssl'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/skill_command.py,60,_COMMAND_FLAGS,"('command', 'cmd')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/so_backend.py,37,_CALL_TIMEOUT_SECONDS,20.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
