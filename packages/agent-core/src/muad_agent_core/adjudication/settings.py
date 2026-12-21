@@ -1,7 +1,7 @@
 """审核开关与降级矩阵（design §3.2.5 / §3.4.2）：纯函数，无 I/O，便于单测与快照冻结。
 
 审核开关随 Run 快照冻结（只影响新 Run）：
-- 全局 `mode`：ENFORCE（默认）/ OBSERVE / OFF；
+- 全局 `mode`：OBSERVE（默认，只记录不拦截）/ ENFORCE / OFF；skill 域默认 `HIGH_RISK_ONLY`（只审高危）；
 - 四个域档位 `mode_skill/mode_chat/mode_task/mode_egress`：显式值优先，未配继承全局；
   `HIGH_RISK_ONLY` 仅 skill 域合法；
 - `on_unavailable`：FAIL_CLOSED（默认）/ REQUIRE_HUMAN / FAIL_OPEN。
@@ -77,7 +77,7 @@ class BackendOutcome(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class AdjudicationSettings:
-    mode: AdjudicationMode = AdjudicationMode.ENFORCE
+    mode: AdjudicationMode = AdjudicationMode.OBSERVE
     on_unavailable: OnUnavailable = OnUnavailable.FAIL_CLOSED
     #: 后端装配形态（互斥，只装配一种）。
     backend: AdjudicationBackendKind = AdjudicationBackendKind.MCP
@@ -86,7 +86,7 @@ class AdjudicationSettings:
     #: `backend=so` 时外层调用超时（秒）；需大于 .so 内部 LLM 超时 `CMDINSPECT_LLM_TIMEOUT`。
     so_timeout_seconds: float = 20.0
     #: 域档位（显式值优先、未配继承全局 mode；HIGH_RISK_ONLY 仅 skill 域合法）。
-    mode_skill: DomainMode | None = None
+    mode_skill: DomainMode | None = DomainMode.HIGH_RISK_ONLY
     mode_chat: DomainMode | None = None
     mode_task: DomainMode | None = None
     mode_egress: DomainMode | None = None
@@ -134,10 +134,14 @@ class AdjudicationSettings:
 
     @classmethod
     def parse(cls, raw: object) -> AdjudicationSettings:
-        """从快照/设置的松散字典解析，非法值回落到最严默认（ENFORCE + FAIL_CLOSED）。"""
+        """从快照/设置的松散字典解析；缺失值回落默认（全局 OBSERVE、skill 域 HIGH_RISK_ONLY）。
+
+        旧快照（审核上线前，无 adjudication 段）续跑据此按 OBSERVE 放行，符合"不回溯"；
+        仅当字段值非法时 `_coerce` 才回落到该 enum 首项（保守）。
+        """
         if not isinstance(raw, dict):
             return cls()
-        mode = _coerce(AdjudicationMode, raw.get("adjudication_mode"), AdjudicationMode.ENFORCE)
+        mode = _coerce(AdjudicationMode, raw.get("adjudication_mode"), AdjudicationMode.OBSERVE)
         on_unavail = _coerce(
             OnUnavailable, raw.get("on_unavailable"), OnUnavailable.FAIL_CLOSED
         )
@@ -153,7 +157,7 @@ class AdjudicationSettings:
             so_timeout_seconds=_coerce_positive_float(
                 raw.get("adjudication_so_timeout_seconds"), 20.0
             ),
-            mode_skill=_coerce_domain_mode(raw.get("mode_skill")),
+            mode_skill=_coerce_domain_mode(raw.get("mode_skill")) or DomainMode.HIGH_RISK_ONLY,
             mode_chat=_coerce_domain_mode(raw.get("mode_chat")),
             mode_task=_coerce_domain_mode(raw.get("mode_task")),
             mode_egress=_coerce_domain_mode(raw.get("mode_egress")),
@@ -179,7 +183,7 @@ class AdjudicationSettings:
         ):
             backend = AdjudicationBackendKind.BUILTIN
         mode = _coerce(
-            AdjudicationMode, source.get("MUAD_ADJUDICATION_MODE"), AdjudicationMode.ENFORCE
+            AdjudicationMode, source.get("MUAD_ADJUDICATION_MODE"), AdjudicationMode.OBSERVE
         )
         on_unavail = _coerce(
             OnUnavailable, source.get("MUAD_ADJUDICATION_ON_UNAVAILABLE"), OnUnavailable.FAIL_CLOSED
@@ -192,7 +196,8 @@ class AdjudicationSettings:
             so_timeout_seconds=_coerce_positive_float(
                 source.get("MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS"), 20.0
             ),
-            mode_skill=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL")),
+            mode_skill=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL"))
+            or DomainMode.HIGH_RISK_ONLY,
             mode_chat=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_CHAT")),
             mode_task=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_TASK")),
             mode_egress=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_EGRESS")),
