@@ -31,13 +31,23 @@ class _AddFailsSession:
         raise DBAPIError("INSERT", {}, Exception("db down"))
 
 
-async def test_database_failure_removes_written_artifact(tenant: TenantContext, tmp_path: Path) -> None:
+async def test_database_failure_removes_written_artifact(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     run_id, conversation_id = await _seed_run(tenant)
     writer = OutputArtifactWriter(
         artifact_root=tmp_path,
-        session_factory=lambda: lambda: _AddFailsSession(),
+        session_factory=get_session_factory,
         scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
     )
+    original = OutputArtifactWriter._insert_values
+
+    def failing_values(row):
+        values = original(row)
+        values["tenant_id"] = "x" * 100
+        return values
+
+    monkeypatch.setattr(writer, "_insert_values", failing_values)
     with pytest.raises(DBAPIError):
         await writer.save(b"payload", filename="a.zip", media_type="application/zip", kind="OTHER")
     assert not any(path.is_file() for path in tmp_path.rglob("*"))
@@ -82,7 +92,8 @@ async def test_registrar_does_not_publish_bytes_changed_after_inspection(tmp_pat
     ))
     with pytest.raises(OutputArtifactError, match="已变化"):
         await registrar.register(output)
-    assert not artifact_root.exists()
+    assert not [path for path in artifact_root.rglob("*") if path.is_file()]
+    assert not list((artifact_root / ".staging").glob("*"))
 
 
 async def test_find_artifact_is_scoped_by_source(tenant: TenantContext, tmp_path: Path) -> None:
@@ -181,26 +192,36 @@ async def test_save_commit_cancelled_after_commit_preserves_file_and_propagates(
 
 
 class _CommitFailsSaveSession:
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return None
-
-    def add(self, row) -> None:
-        del row
+    def __init__(self, inner) -> None:
+        self._inner = inner
 
     async def commit(self) -> None:
         raise DBAPIError("COMMIT", {}, Exception("db down"))
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 
 
 async def test_save_commit_failure_without_visible_row_preserves_file(
     tenant: TenantContext, tmp_path: Path
 ) -> None:
     run_id, conversation_id = await _seed_run(tenant)
+    real_factory = get_session_factory
+
+    def factory():
+        maker = real_factory()
+        return lambda: _CommitFailsSaveSession(maker())
+
     writer = OutputArtifactWriter(
         artifact_root=tmp_path,
-        session_factory=lambda: lambda: _CommitFailsSaveSession(),
+        session_factory=factory,
         scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
     )
     with pytest.raises(DBAPIError):

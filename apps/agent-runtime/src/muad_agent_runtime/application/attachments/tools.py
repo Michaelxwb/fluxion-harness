@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import io
 import uuid
 from collections import OrderedDict
@@ -56,7 +55,6 @@ from muad_contracts.tool_runtime import ToolRetrySafety
 from muad_logging import get_logger
 from muad_message_delivery import run_artifact_key
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.db import SessionFactoryProvider
 from ...infrastructure.gateway_delivery_client import (
@@ -89,9 +87,6 @@ from .output_service import (
     OutputArtifactWriter,
     OutputScope,
     SkillOutputArtifactRegistrar,
-)
-from .output_service import (
-    output_version_key as _version_key,
 )
 from .publication import PublicationError, publish_artifact_to_conversation
 from .reference import artifact_kind, attachment_ref
@@ -463,6 +458,7 @@ def resolve_workspace_file(workspace_dir: Path, value: object) -> OutputFile:
         size=size,
         checksum=checksum_file(target),
         path=target,
+        workspace_root=workspace_dir.resolve(),
     )
 
 
@@ -1001,82 +997,39 @@ class AttachmentToolSet:
         追加合并的是**当前版本**的全文；新版本有新 `artifact_id`、`storage_key`、checksum，
         共享 `logical_file_id`。交付要用返回的新 id，旧 id 仍然指向旧内容。
         """
-        async with self._session_factory()() as session:
-            row = await self._load_for_update(session, arguments.get("artifact_id"))
-            if row.artifact_type != AGENT_OUTPUT_ARTIFACT_TYPE or row.run_id != self._run_id:
-                raise AttachmentToolError(
-                    ATTACHMENT_TYPE_UNSUPPORTED,
-                    f"{_filename(row)}：只能追加本次运行自己写出的产物",
-                )
-            # 逻辑文件级锁：并发的追加都从“最新版本”继续，而不是各自从同一旧版本
-            # 生成同一个 version 号（唯一约束会把后者打成 500）。
-            await session.execute(
-                sa.select(
-                    sa.func.pg_advisory_xact_lock(
-                        sa.cast(
-                            sa.func.hashtext(
-                                f"run-artifact:{row.tenant_id}:{row.logical_file_id}"
-                            ),
-                            sa.BigInteger,
-                        )
-                    )
-                )
+        if self._run_id is None:
+            raise AttachmentToolError(ATTACHMENT_WRITE_UNAVAILABLE, "当前运行不支持写出产物")
+        content = arguments.get("content")
+        if not isinstance(content, str) or not content:
+            raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, "content 必填且为非空字符串")
+        raw_id = arguments.get("artifact_id")
+        try:
+            artifact_id = uuid.UUID(str(raw_id))
+        except (ValueError, TypeError):
+            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问") from None
+        data = content.encode("utf-8")
+        writer = OutputArtifactWriter(
+            artifact_root=self._artifact_root,
+            session_factory=self._session_factory,
+            scope=OutputScope(
+                self._tenant_id,
+                self._run_id,
+                self._conversation_id,
+                agent_id=self._agent_id,
+                user_id=self._user_id,
+            ),
+        )
+        try:
+            new_row = await writer.append_artifact(
+                artifact_id, data, max_bytes=MAX_READ_BYTES
             )
-            latest = await session.scalar(
-                sa.select(Artifact)
-                .where(
-                    Artifact.tenant_id == row.tenant_id,
-                    Artifact.logical_file_id == row.logical_file_id,
-                    Artifact.is_deleted.is_(False),
-                )
-                .order_by(Artifact.version.desc())
-                .limit(1)
-                .with_for_update()
-            )
-            if latest is not None:
-                row = latest
-            content = arguments.get("content")
-            if not isinstance(content, str) or not content:
-                raise AttachmentToolError(ATTACHMENT_TYPE_UNSUPPORTED, "content 必填且为非空字符串")
-            data = content.encode("utf-8")
-
-            # 先算再写：超限必须在落任何字节之前拒绝
-            existing = self._read_bytes(row)
-            merged = existing + data
-            if len(merged) > MAX_READ_BYTES:
-                raise AttachmentToolError(
-                    ATTACHMENT_TOO_LARGE,
-                    f"{_filename(row)}：追加后超过上限（{MAX_READ_BYTES} 字节），已有内容未改动",
-                )
-
-            new_id = uuid.uuid4()
-            storage_key = _version_key(row.run_id, new_id, uuid.uuid4().hex)
-            self._store().write(storage_key, merged)
-            session.add(
-                Artifact(
-                    id=new_id,
-                    tenant_id=row.tenant_id,
-                    run_id=row.run_id,
-                    task_id=None,
-                    conversation_id=row.conversation_id,
-                    agent_id=row.agent_id,
-                    user_id=row.user_id,
-                    artifact_type=row.artifact_type,
-                    logical_file_id=row.logical_file_id,
-                    version=row.version + 1,
-                    storage_key=storage_key,
-                    media_type=row.media_type,
-                    size=len(merged),
-                    checksum="sha256:" + hashlib.sha256(merged).hexdigest(),
-                    metadata_json=dict(row.metadata_json or {}),
-                )
-            )
-            await session.commit()
-
-        self._text_cache.pop(row.id, None)
-        self._text_cache.pop(new_id, None)
+        except OutputArtifactError as exc:
+            raise AttachmentToolError(exc.code, exc.message) from exc
+        self._text_cache.pop(artifact_id, None)
+        self._text_cache.pop(new_row.id, None)
         return ToolResult(
-            f"已追加到产物（附件 ID {new_id}）：{_filename(row)}，当前 {len(merged)} 字符"
+            f"已追加到产物（附件 ID {new_row.id}）：{_filename(new_row)}，"
+            f"当前 {new_row.size} 字符"
         )
 
     async def deliver_artifact(
@@ -1414,9 +1367,6 @@ class AttachmentToolSet:
                 type(exc).__name__,
             )
 
-    def _store(self) -> NfsArtifactStore:
-        return NfsArtifactStore(self._artifact_root)
-
     def _image_message(self, row: Artifact) -> tuple[ModelMessage, ...]:
         """工具结果 → 补一条带图像块的 user 消息。
 
@@ -1548,20 +1498,6 @@ class AttachmentToolSet:
         文件名或标识本身（`harness-auth#RULE-auth-001`：未授权资源不得进入 ToolRegistry 视野）。"""
         async with self._session_factory()() as session:
             row = (await session.execute(self._scoped_query(artifact_id))).scalar_one_or_none()
-        if row is None or row.is_deleted or row.tenant_id != self._tenant_id:
-            raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
-        return row
-
-    async def _load_for_update(self, session: AsyncSession, artifact_id: object) -> Artifact:
-        """`_load` 的**加锁**版本：读-改-写路径必须持有这一行的锁直到提交。
-
-        租户/归属/软删的判定与 `_load` 完全一致，唯一的差别是 `SELECT … FOR UPDATE`。追加写的
-        `storage_key`、`size`、`checksum`、`metadata_json` 全由旧值推出，没有这把锁时两个并发
-        追加会各自读到同一份旧值，后提交的把前一个覆盖掉（2026-10-03 review）。
-        """
-        row = (
-            await session.execute(self._scoped_query(artifact_id).with_for_update())
-        ).scalar_one_or_none()
         if row is None or row.is_deleted or row.tenant_id != self._tenant_id:
             raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "附件不存在或不可访问")
         return row

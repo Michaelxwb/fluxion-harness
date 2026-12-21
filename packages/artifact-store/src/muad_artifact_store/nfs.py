@@ -40,6 +40,23 @@ class NfsArtifactStore:
             raise FileExistsError(f"artifact already exists and is immutable: {storage_key}") from exc
         return target
 
+    def stage_bytes(self, data: bytes) -> Path:
+        """Write already-hashed bytes into a bounded staging temp file for later publish."""
+        staging = self.root / STAGING_DIR
+        staging.mkdir(parents=True, exist_ok=True)
+        temp = staging / f".tmp-{os.getpid()}-{uuid.uuid4().hex}"
+        try:
+            with temp.open("wb") as handle:
+                handle.write(data)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            try:
+                staging.rmdir()
+            except OSError:
+                pass
+            raise
+        return temp
+
     def stage_stream(
         self,
         source: BinaryIO,

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,7 +95,9 @@ class FinalMediaRegistrar:
         registered = 0
         for path in parsed.paths:
             try:
-                output = resolve_workspace_file(self._workspace_dir, path)
+                output = await asyncio.to_thread(
+                    resolve_workspace_file, self._workspace_dir, path
+                )
                 await self._registrar.register(output)
             except AttachmentToolError as exc:
                 notes.append(f"未能附加文件「{path}」：{exc.message}")

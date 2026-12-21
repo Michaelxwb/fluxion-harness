@@ -100,7 +100,7 @@ async def _artifact_rows(tenant_id: str, run_id: uuid.UUID) -> list[Artifact]:
         )
 
 
-async def test_register_uses_one_transaction_and_reuses_existing_id(
+async def test_register_prechecks_reuses_existing_id_and_reuses_one_connection(
     tenant: TenantContext, tmp_path: Path
 ) -> None:
     run_id, conversation_id = await _seed_run(tenant)
@@ -121,14 +121,17 @@ async def test_register_uses_one_transaction_and_reuses_existing_id(
     output = _output_file(tmp_path)
 
     first = await registrar.register(output)
-    assert sessions["count"] == 1, "registration must use one session/transaction"
+    assert sessions["count"] == 2, "precheck query plus one pinned connection for publish+commit"
     second = await registrar.register(output)
-    assert sessions["count"] == 2, "second call still uses exactly one session"
+    assert sessions["count"] == 3, "precheck hit returns without lock or write transaction"
     assert first == second
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1
     assert str(rows[0].id) == first
     assert len(_files(artifact_root)) == 1
+    output.path.unlink()
+    third = await registrar.register(output)
+    assert third == first and len(_files(artifact_root)) == 1, "precheck hit must not read the file"
 
 
 async def test_register_conflict_reads_winner_and_removes_duplicate_file(
@@ -210,7 +213,7 @@ async def test_register_commit_ack_lost_after_commit_keeps_file_and_row(
     assert len(_files(artifact_root)) == 1, "committed artifact file must be kept"
 
 
-async def test_register_commit_ack_lost_confirmed_absent_preserves_file(
+async def test_register_commit_ack_lost_confirmed_absent_retries_and_commits(
     tenant: TenantContext, tmp_path: Path
 ) -> None:
     run_id, conversation_id = await _seed_run(tenant)
@@ -223,11 +226,11 @@ async def test_register_commit_ack_lost_confirmed_absent_preserves_file(
         scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
     )
     registrar = SkillOutputArtifactRegistrar(writer)
-    with pytest.raises(RuntimeError, match="commit acknowledgement lost"):
-        await registrar.register(_output_file(tmp_path))
+    artifact_id = await registrar.register(_output_file(tmp_path))
     assert state["raised"] is True
-    assert await _artifact_rows(tenant.tenant_id, run_id) == []
-    assert len(_files(artifact_root)) == 1, "unconfirmed commit must preserve the artifact file"
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and str(rows[0].id) == artifact_id
+    assert len(_files(artifact_root)) == 1, "idempotent retry under lock commits and keeps the file"
 
 
 async def test_register_commit_cancelled_after_commit_preserves_file_and_propagates(
@@ -252,8 +255,10 @@ async def test_register_commit_cancelled_after_commit_preserves_file_and_propaga
 class _SessionExitCancelSession:
     def __init__(self, inner: object) -> None:
         self._inner = inner
+        self._commit_started = False
 
     def begin(self):
+        self._commit_started = True
         return self._inner.begin()  # type: ignore[attr-defined]
 
     async def __aenter__(self):
@@ -262,7 +267,7 @@ class _SessionExitCancelSession:
 
     async def __aexit__(self, exc_type, exc, tb):
         result = await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
-        if exc_type is None:
+        if exc_type is None and self._commit_started:
             raise asyncio.CancelledError()
         return result
 
