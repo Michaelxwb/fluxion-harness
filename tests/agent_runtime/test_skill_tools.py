@@ -173,6 +173,7 @@ def _env_for(
     *,
     execution_mode: str = "SYNC",
     contract: dict[str, Any] | None = None,
+    entrypoint: str | None = None,
 ) -> SkillEnv:
     if contract is not None:
         files = {**files, "SKILL.md": _skill_md_with_contract(contract)}
@@ -192,7 +193,8 @@ def _env_for(
         storage_key=STORAGE_KEY,
         execution_mode=execution_mode,
         frontmatter=(
-            {"invocation_contract": contract} if contract is not None else {}
+            ({"invocation_contract": contract} if contract is not None else {})
+            | ({"entrypoint": entrypoint} if entrypoint else {})
         ),
         source="ADMIN",
     )
@@ -513,7 +515,7 @@ async def test_execute_skill_runs_entry_script(skill_env: SkillEnv) -> None:
     assert payload["result"] == {"echo": {"question": "hi"}, "script": "main"}
 
 
-async def test_node_skill_runs_through_runtime_tool(tmp_path: Path) -> None:
+async def test_runtime_rejects_node_without_isolation(tmp_path: Path) -> None:
     env = _env_for(
         tmp_path,
         {
@@ -525,8 +527,8 @@ async def test_node_skill_runs_through_runtime_tool(tmp_path: Path) -> None:
     )
     arguments = {"skill_key": SKILL_KEY}
     payload = await _call(env.registry, EXECUTE_SKILL_TOOL, arguments)
-    assert payload["status"] == "SUCCEEDED", payload
-    assert payload["result"] == {"message": "你好，见到你很高兴"}
+    assert payload["error"]["code"] == "SKILL_EXECUTION_FAILED"
+    assert "isolated sandbox" in payload["error"]["message"]
 
 
 async def test_execute_skill_parses_indented_multi_line_result(tmp_path: Path) -> None:
@@ -547,6 +549,29 @@ async def test_execute_skill_parses_indented_multi_line_result(tmp_path: Path) -
 
     assert payload["status"] == "SUCCEEDED", payload
     assert payload["result"] == {"ok": True, "created": 2}
+
+
+async def test_frozen_entrypoint_overrides_package_default(tmp_path: Path) -> None:
+    env = _env_for(tmp_path, {
+        "scripts/main.py": "raise RuntimeError('wrong script')",
+        "scripts/report.py": 'import json; print(json.dumps(dict(selected=True)))',
+    }, contract=CLI_CONTRACT, entrypoint="scripts/report.py")
+    loaded = await _call(env.registry, LOAD_SKILL_TOOL, {"skill_key": SKILL_KEY})
+    assert loaded["manifest"]["entrypoint"] == "scripts/report.py"
+    payload = await _call(env.registry, EXECUTE_SKILL_TOOL, {
+        "skill_key": SKILL_KEY, "argv": ["--company-id", "1"],
+    })
+    assert payload["result"] == {"selected": True}
+
+
+@pytest.mark.parametrize("entrypoint", ["scripts/missing.js", "../main.py", "/main.py"])
+async def test_invalid_frozen_entrypoint_never_falls_back(tmp_path: Path, entrypoint: str) -> None:
+    env = _env_for(
+        tmp_path, {"scripts/main.py": "print(123)"}, contract=STDIN_CONTRACT, entrypoint=entrypoint,
+    )
+    payload = await _call(env.registry, EXECUTE_SKILL_TOOL, {"skill_key": SKILL_KEY})
+    assert payload["error"]["code"] == "SKILL_EXECUTION_FAILED"
+    assert payload["error"]["retryable"] is False
 
 
 async def test_execute_skill_passes_cli_args_without_shell(tmp_path: Path) -> None:

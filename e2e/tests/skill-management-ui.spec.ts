@@ -94,6 +94,8 @@ function pageData(items: unknown[]) {
 interface MockState {
   importError: 'package' | 'duplicate' | null;
   imported: boolean;
+  detail?: { reason: string; path?: string };
+  failRefresh?: boolean;
 }
 
 async function mockApi(page: Page, state: MockState, platforms: string[] = SKILL.platforms): Promise<void> {
@@ -108,7 +110,7 @@ async function mockApi(page: Page, state: MockState, platforms: string[] = SKILL
     if (path === '/api/v1/skills/import' && request.method() === 'POST') {
       if (state.importError !== null) {
         const msg = state.importError === 'package' ? '包结构不合法' : '版本已存在';
-        await route.fulfill({ status: 400, json: failure('SKILL_PACKAGE_INVALID', msg) });
+        await route.fulfill({ status: 400, json: { ...failure('SKILL_PACKAGE_INVALID', msg), data: state.detail ?? null } });
         return;
       }
       state.imported = true;
@@ -116,6 +118,10 @@ async function mockApi(page: Page, state: MockState, platforms: string[] = SKILL
       return;
     }
     if (path === '/api/v1/skills') {
+      if (state.imported && state.failRefresh) {
+        await route.fulfill({ status: 503, json: failure('UNAVAILABLE', 'refresh failed') });
+        return;
+      }
       await route.fulfill({ json: envelope(pageData([{ ...SKILL, platforms }])) });
       return;
     }
@@ -263,3 +269,36 @@ test('Skill key remains readable on narrow screens and grows on wide screens', a
   await page.setViewportSize({ width: 2300, height: 800 });
   await expect.poll(width).toBeGreaterThan(narrow);
 });
+
+for (const [locale, expected] of [['zh-CN', '相对路径'], ['en-US', 'relative path']]) {
+  test(`entrypoint validation and keyboard retry in ${locale}`, async ({ page }) => {
+    await page.addInitScript(value => localStorage.setItem('muad.locale', value), locale);
+    const state: MockState = {
+      importError: 'package', imported: false, failRefresh: true,
+      detail: { reason: 'DEFAULT_SCRIPT_INVALID', path: 'scripts/<bad>.mjs' }
+    };
+    let imports = 0;
+    page.on('request', request => {
+      if (request.method() === 'POST' && request.url().endsWith('/skills/import')) imports++;
+    });
+    await mockApi(page, state);
+    await openImport(page);
+    const modal = page.locator('.semi-modal');
+    const banner = modal.locator('.semi-banner');
+    const confirm = modal.getByRole('button', { name: 'confirm', exact: true });
+    await expect(banner).toContainText(expected);
+    await expect(banner).toContainText('scripts/<bad>.mjs');
+    state.detail = { reason: 'DEFAULT_SCRIPT_INVALID' };
+    await confirm.press('Enter');
+    await expect(banner).toContainText(/ -$/);
+    state.detail = { reason: 'UNKNOWN' };
+    await confirm.press('Enter');
+    await expect(banner).toContainText('包结构不合法');
+    state.importError = null;
+    const refresh = page.waitForResponse(r => r.status() === 503);
+    await confirm.press('Enter');
+    await refresh;
+    await expect(modal).toBeHidden();
+    expect(imports).toBe(4);
+  });
+}

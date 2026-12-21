@@ -4,10 +4,10 @@
 
 | 规则 | 级别 | 检查内容 |
 |------|------|----------|
-| SS-R001 | error | 文件类型：只允许 `.md/.json/.py/.txt/.yaml/.yml/.csv/.tsv` 与常见图片；TS/Shell 脚本已下线；禁止 symlink |
+| SS-R001 | error | 文件类型：允许 `.md/.json/.py/.txt/.yaml/.yml/.csv/.html/.css/.js/.mjs/.cjs` 与 `.png/.jpg/.svg`；禁止 symlink；平台不支持的 `.ts/.sh` 等脚本报错 |
 | SS-R002 | error | `muad.skill.json` 存在、JSON 合法；`name` 非空；`runtime` 只能是 `script`；`version` 为 semver；`platforms` 为字符串数组 |
 | SS-R003 | error | `SKILL.md` frontmatter 的 `name`、manifest `name`、目录名三者一致 |
-| SS-R004 | error | `entrypoint` 声明时必须指向存在的 `.py` 文件 |
+| SS-R004 | error | `entrypoint` 声明时必须指向包内存在的 `.py/.js/.mjs/.cjs` 相对路径。声明入口或含 scripts/ 直属脚本须有 invocation_contract，完整格式由平台验证 |
 | SS-R005 | error | 声明了 `platforms` 的 Skill 必须 import 并使用 `requests`，且通过 `session-manager get-state --skill-name <skill>` 获取登录态；Skill 脚本不得使用 `--platform`（那是 agent 工作区/排查工具的入口） |
 | SS-R006 | error | 业务请求统一使用 `requests`；禁止 `httpx` / `aiohttp` / `urllib.request` / `http.client` |
 | SS-R007 | warning | 禁止手工拼装 CSRF / `TraceId` 等敏感头（仅检查 headers/cookies 容器；普通响应字段如 `{"traceId": ...}` 不告警）；Runtime Guard 对业务主机统一构造 |
@@ -102,6 +102,7 @@ except Exception:
 - **产物 best-effort**：写 `SKILL_OUTPUT_DIR` 失败不得吞掉已经成功的 stdout 结果。
 - **常量收敛**：平台名、接口路径不要在多处重复；从共享常量或 manifest 读取。
 - **接口语义**：不要把 `healthEndpoint` 当作业务冒烟接口；健康检查不保证返回用户/Traceid。内部 endpoint 路径在文档中用占位符。
+- **非 Python 脚本边界**：`.html/.css/.js/.mjs/.cjs` 可以用于本地渲染、模板和浏览器交互；若其中出现平台登录态、凭据、业务请求或网络访问，必须要求迁到 Python（`requests` + `session-manager`）。
 
 ## 稳定性与停止条件
 

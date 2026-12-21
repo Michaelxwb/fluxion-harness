@@ -14,7 +14,7 @@ import re
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -23,7 +23,13 @@ from muad_platform_sdk.adapter.mss_config import PlatformAuthError
 from muad_platform_sdk.egress_ipc_protocol import WINDOW_LIMIT_EXIT, WINDOW_LIMIT_MARKER
 from muad_platform_sdk.skill_bridge import PlatformSessionEnvironment, skill_platform_environment
 from muad_platform_sdk.skill_egress import ScriptEgressEnvironment, skill_egress_environment
-from muad_skill_sdk.skill_package import SkillPackage, SkillPackageError, locate_package_root
+from muad_skill_sdk.path_safety import UnsafePathError, open_dir_no_follow, write_bytes_at
+from muad_skill_sdk.skill_package import (
+    SkillPackage,
+    SkillPackageError,
+    locate_package_root,
+    resolve_entrypoint,
+)
 from redis.exceptions import RedisClusterException, RedisError
 
 from ..sandbox import (
@@ -62,6 +68,7 @@ from .contracts import (
     collect_outputs_async,
 )
 from .executor import attach_platform_report, parse_result
+from .outputs import assess_skill_outputs
 from .result_profiles import ensure_result_entrypoint, review_argv, validate_result_profile
 from .selection import SCRIPTS_DIR, SKILL_FILE, sandbox_script_path, script_command, select_script
 
@@ -167,16 +174,15 @@ def _sandbox_spec(request: SkillExecutionRequest, source: str, package_root: Pat
                   session: PlatformSessionEnvironment, egress: ScriptEgressEnvironment,
                   *, allow_dev_unsafe: bool, stdout_limit_bytes: int,
                   limits: SandboxLimits) -> SandboxSpec:
+    policy = SandboxPolicy.for_source(
+        source, dev_unsafe=allow_dev_unsafe, limits=limits, env_inject=(*session.env, *egress.env),
+    )
+    offline = script.suffix.lower() != ".py"
+    if offline:
+        mounts = tuple(m for m in policy.system_mounts if m.target in {"/usr", "/lib", "/lib64", "/bin"})
+        policy = replace(policy, system_mounts=mounts)
     return SandboxSpec(
-        policy=replace(
-            SandboxPolicy.for_source(
-                source,
-                dev_unsafe=allow_dev_unsafe,
-                limits=limits,
-                env_inject=(*session.env, *egress.env),
-            ),
-            network=request.review_target is None,
-        ),
+        policy=replace(policy, network=not offline and request.review_target is None),
         command=(
             *_sandbox_command(script, package_root, dev_unsafe, egress),
             *review_argv(request, native=dev_unsafe),
@@ -331,20 +337,26 @@ class SandboxedSkillExecutor:
         package_root = resolve_package_root(request.ready_dir)
         script = select_script(package_root, request.script)
         ensure_result_entrypoint(request, root=package_root, script=script)
-        if request.review_target is not None:
-            # A report may drive review progress only from this isolated invocation.
-            with tempfile.TemporaryDirectory(prefix="muad-review-workspace-") as workspace:
-                broker = request.egress_broker
-                result = await self._execute_prepared(
-                    replace(
-                        request, workspace_dir=Path(workspace), env={},
-                        egress_broker=None, platform_context=None,
-                        budget_exhausted_event=broker.exhausted if broker else request.budget_exhausted_event,
-                    ),
-                    source, package_root, script,
-                )
+        review = request.review_target is not None
+        if not review and script.suffix.lower() == ".py":
+            return await self._execute_prepared(request, source, package_root, script)
+        if review and script.suffix.lower() != ".py":
+            raise SkillExecutionError("SKILL_EXECUTION_INVALID")
+        # Neither offline scripts nor review reports may observe the shared workspace.
+        broker = request.egress_broker
+        with tempfile.TemporaryDirectory(prefix="muad-isolated-") as root:
+            isolated = replace(
+                request, workspace_dir=Path(root), env={}, platform_context=None, egress_broker=None,
+                budget_exhausted_event=broker.exhausted if broker else request.budget_exhausted_event,
+            )
+            result = await self._execute_prepared(isolated, source, package_root, script)
+            if review:
                 return replace(result, outputs=(), workspace_dir=None)
-        return await self._execute_prepared(request, source, package_root, script)
+            if not result.outputs or not assess_skill_outputs(result).registerable:
+                return replace(result, workspace_dir=request.workspace_dir, outputs=())
+            return await asyncio.to_thread(
+                _publish_offline, result, Path(root).resolve(), request.workspace_dir,
+            )
 
     async def _execute_prepared(
         self, request: SkillExecutionRequest, source: str, package_root: Path, script: Path,
@@ -384,10 +396,8 @@ class SandboxedSkillExecutor:
         runner: SandboxRunner,
     ) -> SkillExecutionResult:
         """按受信 platform_context 注入 session-manager；无平台时行为不变。"""
-        if request.egress_broker is not None and script.suffix.lower() != ".py":
-            if request.egress_broker.enforces_limits:
-                raise SkillExecutionError("EGRESS_CLIENT_UNSUPPORTED")
-            request = replace(request, egress_broker=None)
+        if script.suffix.lower() != ".py" and getattr(runner, "name", "") != "bwrap":
+            raise SkillExecutionError("JavaScript requires an isolated sandbox", code="SANDBOX_UNAVAILABLE")
         dev_unsafe = getattr(runner, "name", "") == "dev-unsafe"
         skill_name = ""
         if request.platform_context is not None:
@@ -545,6 +555,19 @@ def resolve_package_root(ready_dir: Path) -> Path:
     return located.resolve()
 
 
+def frozen_script(ready_dir: Path, metadata: Mapping[str, object]) -> Path | None:
+    if "entrypoint" not in metadata:
+        return None
+    root = resolve_package_root(ready_dir)
+    try:
+        script = resolve_entrypoint(root, metadata["entrypoint"])
+    except SkillPackageError as exc:
+        raise SkillExecutionError(exc.message, code="SKILL_PACKAGE_INVALID") from exc
+    if not script.is_file():
+        raise SkillExecutionError("missing frozen entrypoint", code="SKILL_PACKAGE_INVALID")
+    return script
+
+
 def _package_skill_name(package_root: Path) -> str:
     """broker 只认本次执行包的 SKILL.md 名称；Skill 无法用参数换身份。"""
     try:
@@ -560,6 +583,29 @@ def _safe_component(value: str, label: str) -> str:
             f"invalid skill execution {label}: {value!r}", code="SKILL_EXECUTION_INVALID"
         )
     return text
+
+
+def _publish_offline(
+    result: SkillExecutionResult, root: Path, workspace: Path | None,
+) -> SkillExecutionResult:
+    try:
+        destination = workspace or Path(tempfile.mkdtemp(prefix="muad-skill-workspace-"))
+        destination.mkdir(parents=True, exist_ok=True)
+        destination = destination.resolve(strict=True)
+        outputs: list[OutputFile] = []
+        for output in result.outputs:
+            relative = output.path.relative_to(root)
+            directory = open_dir_no_follow(destination, relative.parent.parts, create=True)
+            try:
+                write_bytes_at(directory, relative.name, output.path.read_bytes())
+            finally:
+                os.close(directory)
+            outputs.append(replace(output, path=destination / relative))
+    except (UnsafePathError, OSError) as exc:
+        raise SkillExecutionError(
+            "offline output publication failed", code=SKILL_OUTPUT_PATH_INVALID,
+        ) from exc
+    return replace(result, workspace_dir=destination, outputs=tuple(outputs))
 
 
 def _prepare_workspace(request: SkillExecutionRequest, package_root: Path) -> tuple[Path, Path, str]:

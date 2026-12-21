@@ -200,12 +200,18 @@ async def test_sync_skill_request_passes_input_and_argv_separately(
         create_async_child=False,
     )
 
+    (tmp_path / "scripts").mkdir()
+    selected = tmp_path / "scripts/report.mjs"
+    selected.touch()
+    skill = _skill()
+    skill.frontmatter["entrypoint"] = "scripts/report.mjs"
     result = await tools.call(
-        _skill(), "run", {"company_id": "22921947"}, ("--date", "2026-03-07"), call_id="call-1"
+        skill, "run", {"company_id": "22921947"}, ("--date", "2026-03-07"), call_id="call-1"
     )
 
     assert result == "ok"
     assert executor.request is not None
+    assert executor.request.script == selected
     assert executor.request.input == {"company_id": "22921947"}
     assert executor.request.argv == ("--date", "2026-03-07")
     assert "argv" not in executor.request.input

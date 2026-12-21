@@ -20,9 +20,9 @@ from muad_skill_sdk import (
     SkillManifest,
     SkillPackage,
     SkillPackageError,
-    declared_entrypoint,
     locate_package_root,
 )
+from muad_skill_sdk.skill_package import resolve_entrypoint
 from muad_skill_sdk.skill_resources import MAX_INSTRUCTION_BYTES, WARN_INSTRUCTION_BYTES
 from pydantic import ValidationError
 
@@ -88,7 +88,7 @@ class ValidatedSkillPackage:
     #: SKILL.md 超过硬上限时只保留前缀；导入侧已拒绝，历史制品读取时标出。
     instructions_truncated: bool = False
     author: str | None = None
-    #: `muad.skill.json` 声明的入口（包内相对路径）；未声明或声明但文件缺失时为 None。
+    #: 经发布校验选定的包内相对路径。
     entrypoint: str | None = None
 
 
@@ -168,17 +168,19 @@ def review_package(
 ) -> PackageReview:
     """只读校验草稿 zip：返回 pass/warn/error 明细，不写 artifact、不碰数据库。"""
     try:
-        with validated_package(data) as package:
+        with validated_package(data, default_script=default_script) as package:
             checks = [
                 PackageCheck("PACKAGE_ARCHIVE", "pass", "zip 结构合法"),
                 PackageCheck("MANIFEST", "pass", f"manifest: {package.manifest.name}"),
                 PackageCheck("FILE_SAFETY", "pass", f"{len(package.files)} 个文件通过安全检查"),
                 PackageCheck("SECRET_SCAN", "pass", "未发现明显密钥"),
             ]
-            require_result_entrypoint(default_script, package)
-            entrypoint = _entrypoint_check(default_script, package)
-            if entrypoint is not None:
-                checks.append(entrypoint)
+            if package.entrypoint is None:
+                checks.append(PackageCheck("ENTRYPOINT", "warn", "未指定默认脚本，执行时按包内约定选择"))
+            else:
+                checks.append(PackageCheck(
+                    "ENTRYPOINT", "pass", f"默认脚本: {package.entrypoint}", package.entrypoint,
+                ))
             if package.manifest.platforms:
                 checks.append(PackageCheck("PLATFORMS", "pass", "已声明平台登录态"))
             else:
@@ -207,43 +209,20 @@ def review_package(
         )
 
 
-def _entrypoint_check(
-    value: str | None,
-    package: ValidatedSkillPackage,
-) -> PackageCheck | None:
-    """入口校验：显式 default_script 优先，否则回退 manifest 声明的 entrypoint。
-
-    只认调用参数会让「manifest 已声明入口」的包永远显示“未指定默认脚本”——那是误报，
-    而且声明本身也就没人校验了。执行侧（`select_entry_script`）本来就会回退 manifest。
-    """
-    declared = value or package.entrypoint
-    if declared is None:
-        return PackageCheck("ENTRYPOINT", "warn", "未指定默认脚本，执行时按 SKILL.md 约定选择")
-    path = PurePosixPath(declared)
-    if path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".py":
-        return PackageCheck("ENTRYPOINT", "error", "默认脚本必须是包内相对 .py 路径", declared)
-    if not any(
-        entry["path"] == declared or entry["path"].endswith(f"/{declared}")
-        for entry in package.files
-    ):
-        return PackageCheck("ENTRYPOINT", "error", "默认脚本不在包内", declared)
-    return PackageCheck("ENTRYPOINT", "pass", f"默认脚本: {declared}", declared)
-
-
-def _declared_entrypoint(package_root: Path) -> str | None:
-    """manifest 声明的入口（包内相对路径）；未声明或声明但文件缺失返回 None。"""
-    declared = declared_entrypoint(package_root)
-    if declared is None:
-        return None
+def _checked_script(root: Path, value: str) -> str:
     try:
-        return declared.resolve().relative_to(package_root.resolve()).as_posix()
-    except ValueError:
-        return None
+        path = resolve_entrypoint(root, value)
+    except SkillPackageError as exc:
+        raise invalid_package("DEFAULT_SCRIPT_INVALID", path=_display_path(value)) from exc
+    if not path.is_file():
+        raise invalid_package("DEFAULT_SCRIPT_INVALID", path=_display_path(value))
+    return path.relative_to(root.resolve()).as_posix()
 
 
 def _reason_message(reason: str) -> str:
     return {
         "SKILL_MD_MISSING": "缺少 SKILL.md",
+        "DEFAULT_SCRIPT_INVALID": "默认脚本须为包内存在且受支持的相对路径",
         "MANIFEST_INVALID": "SKILL.md frontmatter 不合法",
         "RESULT_CONTRACT_ENTRYPOINT_MISMATCH": "默认脚本必须与结果契约入口一致",
         "PATH_INVALID": "包含路径穿越或 symlink",
@@ -257,16 +236,16 @@ def _reason_message(reason: str) -> str:
 
 
 @contextmanager
-def validated_package(data: bytes) -> Iterator[ValidatedSkillPackage]:
+def validated_package(data: bytes, *, default_script: str | None = None) -> Iterator[ValidatedSkillPackage]:
     if not data:
         raise invalid_package()
     if len(data) > ZIP_BYTES_LIMIT:
         raise invalid_package("PACKAGE_TOO_LARGE", limit=size_label(ZIP_BYTES_LIMIT))
     with tempfile.TemporaryDirectory(prefix="skill-import-") as temp_dir:
-        yield _validate_package(data, Path(temp_dir))
+        yield _validate_package(data, Path(temp_dir), default_script)
 
 
-def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
+def _validate_package(data: bytes, temp_root: Path, default_script: str | None) -> ValidatedSkillPackage:
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
@@ -286,6 +265,12 @@ def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
         _extract(archive, temp_root)
     _scan_nested_archives(temp_root)
     package_root, inner_dir = _locate_package_root(temp_root)
+    return _validate_contents(data, package_root, inner_dir, total_size, default_script)
+
+
+def _validate_contents(
+    data: bytes, package_root: Path, inner_dir: str, total_size: int, default_script: str | None,
+) -> ValidatedSkillPackage:
     instruction_bytes = (package_root / SKILL_FILE_NAME).stat().st_size
     if instruction_bytes > MAX_INSTRUCTION_BYTES:
         raise AppError(
@@ -301,10 +286,17 @@ def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
         )
     package = _load_package(package_root)
     _scan_secrets(package_root)
-    entrypoint = _declared_entrypoint(package_root)
+    author, declared = _package_metadata(package_root)
+    entrypoint = _checked_script(package_root, declared) if declared is not None else None
+    if default_script is not None:
+        selected = _checked_script(package_root, default_script)
+        if package.manifest.result_contract is not None and selected != entrypoint:
+            raise invalid_package("RESULT_CONTRACT_ENTRYPOINT_MISMATCH")
+        entrypoint = selected
     _require_invocation_contract(package, entrypoint)
-    author = _package_author(package_root)
     frontmatter = _frontmatter(package.manifest)
+    if entrypoint is not None:
+        frontmatter["entrypoint"] = entrypoint
     bound_contract = _bind_result_contract(package.manifest, entrypoint, data)
     if bound_contract is not None:
         frontmatter["result_contract"] = bound_contract.model_dump(mode="json")
@@ -321,11 +313,6 @@ def _validate_package(data: bytes, temp_root: Path) -> ValidatedSkillPackage:
         author=author,
         entrypoint=entrypoint,
     )
-
-
-def require_result_entrypoint(value: str | None, package: ValidatedSkillPackage) -> None:
-    if package.manifest.result_contract is not None and value not in (None, package.entrypoint):
-        raise invalid_package("RESULT_CONTRACT_ENTRYPOINT_MISMATCH")
 
 
 def _require_invocation_contract(
@@ -359,21 +346,22 @@ def _bind_result_contract(
         raise invalid_package("RESULT_CONTRACT_ENTRYPOINT_MISMATCH") from exc
 
 
-def _package_author(root: Path) -> str | None:
-    """作者是展示用自由文本，来源固定为 `muad.skill.json`；缺失/非法类型按无作者处理。"""
+def _package_metadata(root: Path) -> tuple[str | None, str | None]:
     manifest_file = root / "muad.skill.json"
     if not manifest_file.is_file():
-        return None
+        return None, None
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        raise invalid_package("MANIFEST_INVALID") from exc
     if not isinstance(data, dict):
-        return None
+        raise invalid_package("MANIFEST_INVALID")
     author = data.get("author")
-    if not isinstance(author, str) or not author.strip():
-        return None
-    return author.strip()[:128]
+    declared = data.get("entrypoint")
+    if declared is not None and not isinstance(declared, str):
+        raise invalid_package("MANIFEST_INVALID")
+    display_author = author.strip()[:128] if isinstance(author, str) else None
+    return display_author or None, declared
 
 
 def _check_member(member: zipfile.ZipInfo) -> None:

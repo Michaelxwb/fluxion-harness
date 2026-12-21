@@ -66,14 +66,42 @@ async def test_shared_binding_injects_private_mount_and_trusted_file_launcher(tm
     assert not context.socket_path.parent.exists()
 
 
-async def test_controlled_javascript_is_rejected_before_starting(tmp_path):
+async def test_javascript_requires_isolation(tmp_path):
     root, script = package(tmp_path, suffix="js")
     runner = CaptureRunner()
-    with pytest.raises(SkillExecutionError, match="EGRESS_CLIENT_UNSUPPORTED"):
+    runner.name = "dev-unsafe"
+    with pytest.raises(SkillExecutionError, match="isolated sandbox"):
         await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
             ready_dir=root, script=script, input={}, source="USER", timeout_sec=5, egress_broker=broker(),
         ))
     assert not runner.started
+
+
+@pytest.mark.parametrize("metered", [False, True])
+async def test_offline_javascript(tmp_path, monkeypatch, metered):
+    from muad_agent_core.sandbox.bwrap import build_bwrap_argv
+
+    root, script = package(tmp_path, suffix="MJS")
+    runner = CaptureRunner()
+    monkeypatch.setattr("muad_agent_core.skill.selection.shutil.which", lambda *a, **kw: "/usr/bin/node")
+    context = broker() if metered else None
+    await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
+        ready_dir=root, script=script, input={}, source="USER", timeout_sec=5, egress_broker=context,
+        workspace_dir=tmp_path, env={"MUAD_EGRESS_SOCKET": "forbidden"},
+    ))
+    spec = runner.spec
+    argv = build_bwrap_argv(spec, "bwrap")
+    assert "--unshare-all" in argv and "--share-net" not in argv
+    assert not spec.mounts and "forbidden" not in argv and "/etc" not in argv
+    assert spec.workspace_dir != tmp_path and not spec.workspace_dir.exists()
+    if context:
+        context.exhausted.set()
+        runner.started = False
+        with pytest.raises(SkillExecutionError, match="LOCAL_BUDGET_EXHAUSTED"):
+            await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
+                ready_dir=root, script=script, input={}, source="USER", timeout_sec=5, egress_broker=context,
+            ))
+        assert not runner.started
 
 
 async def test_trace_only_binding_preserves_javascript_execution(tmp_path, monkeypatch):
@@ -179,3 +207,25 @@ def test_process_group_signal_failure_is_explicit(monkeypatch):
     monkeypatch.setattr(native.os, "killpg", denied)
     with pytest.raises(SandboxUnavailable, match="process group signal failed"):
         native._signal_group(12345, signal.SIGTERM)
+
+
+async def test_offline_output_rejects_symlinked_destination(tmp_path, monkeypatch):
+    root, script = package(tmp_path, suffix="js")
+    workspace = tmp_path / "shared"
+    workspace.mkdir()
+    (workspace / "outputs").symlink_to(root, target_is_directory=True)
+    monkeypatch.setattr("muad_agent_core.skill.selection.shutil.which", lambda *a, **kw: "/usr/bin/node")
+
+    class Writer(CaptureRunner):
+        async def run(self, spec):
+            (spec.workspace_dir / "outputs/job/result").write_text("card")
+            return await super().run(spec)
+
+    runner = Writer()
+    with pytest.raises(SkillExecutionError, match="publication failed"):
+        await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
+            ready_dir=root, script=script, input={}, source="USER", timeout_sec=5,
+            workspace_dir=workspace, execution_id="job",
+        ))
+    assert not (root / "job").exists()
+    assert not runner.spec.workspace_dir.exists()

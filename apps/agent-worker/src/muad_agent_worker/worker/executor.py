@@ -28,6 +28,7 @@ from muad_agent_core.skill import (
 from muad_agent_core.skill.draft_shell import DraftShellArchive
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import load_review_archive, review_target
+from muad_agent_core.skill.sandboxed import frozen_script
 from muad_artifact_store import SkillArtifactCacheError
 from muad_common import SharedSettings, process_settings
 from muad_contracts import ArtifactPurpose, TriggerType, WaitKind
@@ -270,6 +271,10 @@ async def apply_worker_result_contract(
     metadata = skill.get("frontmatter")
     if not isinstance(metadata, Mapping):
         metadata = skill
+    try:
+        request = replace(request, script=frozen_script(request.ready_dir, metadata))
+    except SkillExecutionError as exc:
+        raise TaskExecutionError(exc.code, exc.message, retryable=False) from exc
     try:
         contract = frozen_skill_result_contract(metadata, checksum=str(skill["checksum"]))
     except (ValueError, ValidationError) as exc:

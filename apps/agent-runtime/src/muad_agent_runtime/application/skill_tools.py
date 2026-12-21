@@ -46,6 +46,7 @@ from muad_agent_core.skill import (
 )
 from muad_agent_core.skill.result_profiles import RESULT_INVALID
 from muad_agent_core.skill.review_archive import review_target
+from muad_agent_core.skill.sandboxed import frozen_script
 from muad_agent_core.skill.selection import select_entry_script
 from muad_agent_core.tools import (
     ArtifactRef,
@@ -441,7 +442,7 @@ class SkillToolSet:
         raw = package.instructions.encode("utf-8")
         resources, index_truncated = resource_index(package.root)
         data: dict[str, object] = {
-            "manifest": _manifest_payload(package),
+            "manifest": _manifest_payload(package, skill.frontmatter),
             "instructions": raw[:MAX_INLINE_SKILL_BYTES].decode("utf-8", errors="ignore"),
             "resources": resources,
         }
@@ -1097,6 +1098,7 @@ class SkillToolSet:
             broker, platform_context = await self._execution_egress(skill, invocation_id, deadline)
             request = SkillExecutionRequest(
                 ready_dir=ready_dir,
+                script=frozen_script(ready_dir, skill.frontmatter),
                 input=input_data,
                 argv=argv,
                 timeout_sec=deadline,
@@ -1505,7 +1507,7 @@ def _guard_invocation(
         ) from exc
 
 
-def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
+def _manifest_payload(package: SkillPackage, metadata: Mapping[str, object]) -> dict[str, Any]:
     manifest = package.manifest
     payload: dict[str, Any] = {
         "name": manifest.name,
@@ -1514,7 +1516,7 @@ def _manifest_payload(package: SkillPackage) -> dict[str, Any]:
         "platform_label": manifest.platform_label,
     }
     try:
-        entrypoint = select_entry_script(package.root)
+        entrypoint = frozen_script(package.root, metadata) or select_entry_script(package.root)
     except SkillExecutionError:
         entrypoint = None
     if entrypoint is not None:

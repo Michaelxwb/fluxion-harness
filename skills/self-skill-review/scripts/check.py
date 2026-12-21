@@ -18,12 +18,11 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-ALLOWED_SUFFIXES = {
-    ".md", ".json", ".py", ".txt", ".yaml", ".yml", ".csv", ".tsv",
-    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf",
+SCRIPT_SUFFIXES = {".py", ".js", ".mjs", ".cjs"}
+TEXT_SUFFIXES = SCRIPT_SUFFIXES | {
+    ".md", ".json", ".yaml", ".yml", ".txt", ".csv", ".html", ".css", ".svg",
 }
-RETIRED_SUFFIXES = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".sh", ".bash"}
-TEXT_SUFFIXES = {".md", ".json", ".py", ".yaml", ".yml", ".txt"}
+ALLOWED_SUFFIXES = TEXT_SUFFIXES | {".png", ".jpg"}
 DIRECT_HTTP_MODULES = {
     "httpx", "aiohttp", "urllib.request", "http.client",
 }
@@ -117,11 +116,6 @@ def _check_file_types(target: Path, files) -> list[Finding]:
         suffix = path.suffix.lower()
         if path.is_symlink():
             findings.append(_finding("SS-R001", path, target, 1, "symlinks are not allowed in a Skill"))
-        elif suffix in RETIRED_SUFFIXES:
-            findings.append(_finding(
-                "SS-R001", path, target, 1,
-                f"{suffix} is retired; self-built Skills must be Python (scripts/run.py)",
-            ))
         elif suffix not in ALLOWED_SUFFIXES:
             findings.append(_finding(
                 "SS-R001", path, target, 1, f"unsupported file type: {suffix or '<none>'}",
@@ -164,7 +158,7 @@ def _load_manifest(target: Path, findings: list[Finding]):
     return data
 
 
-def _load_frontmatter(target: Path, findings: list[Finding]):
+def _load_frontmatter(target: Path, findings: list[Finding], executable: bool):
     path = target / "SKILL.md"
     if not path.is_file():
         findings.append(_finding("SS-R003", path, target, 1, "SKILL.md is missing"))
@@ -180,7 +174,12 @@ def _load_frontmatter(target: Path, findings: list[Finding]):
     for index in range(1, len(lines)):
         if lines[index].strip() != "---":
             continue
-        for number, line in enumerate(lines[1:index], 2):
+        header = lines[1:index]
+        if executable and not any(re.match(r"^invocation_contract\s*:", line) for line in header):
+            findings.append(_finding(
+                "SS-R004", path, target, 1, "executable Skills require invocation_contract",
+            ))
+        for number, line in enumerate(header, 2):
             match = re.match(r"^name:\s*(.+?)\s*$", line)
             if match:
                 return match.group(1).strip("'\""), number
@@ -236,16 +235,26 @@ def _check_manifest_fields(target: Path, manifest) -> list[Finding]:
                 "manifest platforms must be an array of platform names",
             )
         )
-    entrypoint = manifest.get("entrypoint")
-    if entrypoint is not None:
-        line = _line_containing(path, '"entrypoint"')
-        if not isinstance(entrypoint, str) or not entrypoint.endswith(".py"):
-            findings.append(_finding("SS-R004", path, target, line, "entrypoint must be a .py file"))
-        elif not (target / entrypoint).is_file():
-            findings.append(
-                _finding("SS-R004", path, target, line, f"entrypoint does not exist: {entrypoint}")
-            )
+    if "entrypoint" in manifest and not _valid_entrypoint(target, manifest["entrypoint"]):
+        findings.append(_finding(
+            "SS-R004", path, target, _line_containing(path, '"entrypoint"'),
+            "entrypoint must be an existing package-relative .py/.js/.mjs/.cjs file",
+        ))
     return findings
+
+
+def _valid_entrypoint(target: Path, value: object) -> bool:
+    if not isinstance(value, str) or "\x00" in value or "\\" in value or re.match(r"^[A-Za-z]:", value):
+        return False
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts or path.suffix.lower() not in SCRIPT_SUFFIXES:
+        return False
+    candidate = target
+    for part in path.parts:
+        candidate /= part
+        if candidate.is_symlink():
+            return False
+    return candidate.is_file()
 
 
 def _check_identity(target: Path, manifest, frontmatter, frontmatter_line: int) -> list[Finding]:
@@ -668,7 +677,10 @@ def check_skill(target: Path) -> list[Finding]:
     files = _iter_files(target)
     findings = _check_file_types(target, files)
     manifest = _load_manifest(target, findings)
-    frontmatter, frontmatter_line = _load_frontmatter(target, findings)
+    executable = (isinstance(manifest, dict) and "entrypoint" in manifest) or any(
+        path.parent == target / "scripts" and path.suffix.lower() in SCRIPT_SUFFIXES for path in files
+    )
+    frontmatter, frontmatter_line = _load_frontmatter(target, findings, executable)
     findings += _check_manifest_fields(target, manifest)
     findings += _check_identity(target, manifest, frontmatter, frontmatter_line)
 
@@ -759,6 +771,12 @@ def _render_markdown(target: Path, findings: list[Finding]) -> str:
 
 
 def _write_report(path: Path, text: str) -> bool:
+    env_out = (os.environ.get("SKILL_OUTPUT_DIR") or "").strip()
+    if env_out:
+        root = os.path.realpath(env_out)
+        if os.path.commonpath([root, os.path.realpath(str(path))]) != root:
+            sys.stderr.write("self-skill-review: report path must be inside SKILL_OUTPUT_DIR\n")
+            return False
     try:
         path.write_text(text, encoding="utf-8")
     except OSError as exc:

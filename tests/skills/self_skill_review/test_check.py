@@ -106,7 +106,7 @@ def test_violating_skill_reports_rules_with_file_line() -> None:
     expected = {
         "SS-R001",  # Shell file type
         "SS-R003",  # frontmatter/manifest/dir name mismatch
-        "SS-R004",  # entrypoint is not .py
+        "SS-R004",  # unsupported Shell entrypoint
         "SS-R007",  # manual Cookie/CSRF headers
         "SS-R008",  # subprocess sends business request
         "SS-R009",  # exception path writes stdout
@@ -184,6 +184,18 @@ def test_output_option_writes_report(tmp_path: Path) -> None:
     assert data["findings"] == []
 
 
+def test_output_option_respects_skill_output_dir(tmp_path: Path) -> None:
+    env = dict(os.environ, SKILL_OUTPUT_DIR=str(tmp_path / "out"))
+    output = tmp_path / "escape" / "report.json"
+    result = run_check(
+        FIXTURES / "compliant-skill", "--format", "json", "--output", str(output), env=env
+    )
+
+    assert result.returncode == 2
+    assert not output.exists()
+    assert "SKILL_OUTPUT_DIR" in result.stderr
+
+
 def test_missing_target_fails_loud(tmp_path: Path) -> None:
     result = run_check(tmp_path / "does-not-exist", "--format", "json")
 
@@ -245,3 +257,80 @@ def test_write_without_data_or_output_is_error(tmp_path: Path) -> None:
     assert result.returncode == 1
     findings = findings_by_rule(json.loads(result.stdout))["SS-R010"]
     assert findings and findings[0]["severity"] == "error"
+
+
+def test_web_assets_and_js_are_allowed(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    (target / "assets").mkdir()
+    (target / "assets" / "card.html").write_text("<div>card</div>\n", encoding="utf-8")
+    (target / "assets" / "card.css").write_text(".card { color: #000; }\n", encoding="utf-8")
+    (target / "scripts" / "render.mjs").write_text(
+        "export const render = () => '<div>card</div>';\n", encoding="utf-8"
+    )
+
+    result = run_check(target, "--format", "json")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SS-R001" not in findings_by_rule(json.loads(result.stdout))
+
+
+def test_js_secret_is_scanned(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    (target / "scripts" / "render.js").write_text(
+        'const api_key = "supersecret12345";\n', encoding="utf-8"
+    )
+
+    result = run_check(target, "--format", "json")
+
+    assert result.returncode == 1
+    grouped = findings_by_rule(json.loads(result.stdout))
+    assert any(item["file"] == "scripts/render.js" for item in grouped["SS-R012"])
+
+
+def test_unsupported_shell_script_is_still_rejected(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    (target / "scripts" / "helper.sh").write_text("echo helper\n", encoding="utf-8")
+
+    result = run_check(target, "--format", "json")
+
+    assert result.returncode == 1
+    grouped = findings_by_rule(json.loads(result.stdout))
+    assert any(item["file"] == "scripts/helper.sh" for item in grouped["SS-R001"])
+
+
+def test_javascript_contract_and_entrypoint_boundary(tmp_path: Path) -> None:
+    target = tmp_path / "card"
+    (target / "assets").mkdir(parents=True)
+    manifest = target / "muad.skill.json"
+    metadata = {"name": "card", "author": "tester"}
+    manifest.write_text(json.dumps(metadata))
+    md = target / "SKILL.md"
+    md.write_text("---\nname: card\n---\ninvocation_contract: body only")
+    asset = target / "assets/card.js"
+    asset.write_text("throw Error('must never run');")
+    assert run_check(target).returncode == 0
+    (target / "scripts").mkdir()
+    asset.rename(target / "scripts/render.MJS")
+    assert "invocation_contract" in run_check(target).stdout
+    md.write_text("---\nname: card\ninvocation_contract: {}\n---\n")
+    for script in ["scripts/render.MJS", "scripts/render.js", "scripts/render.cjs"]:
+        (target / script).touch()
+        manifest.write_text(json.dumps({**metadata, "entrypoint": script}))
+        assert run_check(target).returncode == 0
+    for script in ["../card/scripts/render.js", str(target / "scripts/render.js"), "scripts/missing.js"]:
+        manifest.write_text(json.dumps({**metadata, "entrypoint": script}))
+        assert "SS-R004" in run_check(target, "--format", "json").stdout
+
+
+def test_resource_allowlist_matches_console(tmp_path: Path) -> None:
+    from muad_console_platform.infrastructure.skill_validator import ALLOWED_EXTENSIONS
+
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    for ext in ALLOWED_EXTENSIONS | {".pdf", ".jpeg", ".gif", ".tsv", ".ts", ".sh"}:
+        (target / ("asset" + ext)).touch()
+    blocked = findings_by_rule(json.loads(run_check(target, "--format", "json").stdout))["SS-R001"]
+    assert {Path(item["file"]).suffix for item in blocked} == {".pdf", ".jpeg", ".gif", ".tsv", ".ts", ".sh"}

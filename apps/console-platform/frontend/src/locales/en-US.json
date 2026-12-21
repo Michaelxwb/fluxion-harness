@@ -629,7 +629,7 @@
   "skill.import.error.secretDetected": "A file appears to contain a secret or credential: {{path}}",
   "skill.import.error.skillMdMissing": "SKILL.md not found: place it at the ZIP root or at the root of the only subdirectory",
   "skill.import.error.skillKeyMissing": "Cannot derive a Skill key from SKILL.md; enter a Skill key when importing",
-  "skill.import.error.defaultScriptInvalid": "The default script must be an existing .py file inside the package: {{path}}",
+  "skill.import.error.defaultScriptInvalid": "Choose a supported script that exists in the package and use a relative path. Current path is {{path}}",
   "skill.import.error.manifestInvalid": "SKILL.md or muad.skill.json is invalid: {{detail}}",
   "skill.scope.all": "All users",
   "skill.scope.selected": "Selected users",

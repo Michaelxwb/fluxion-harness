@@ -73,6 +73,8 @@ def _skill_entry(skill: ResolvedSkill, workspace: WorkspaceRef) -> dict[str, Any
         },
         "platforms": list(dict.fromkeys(platforms)),
     }
+    if "entrypoint" in skill.frontmatter:
+        entry["entrypoint"] = skill.frontmatter["entrypoint"]
     if contract is not None:
         entry["result_contract"] = contract.model_dump(mode="json")
     return entry
