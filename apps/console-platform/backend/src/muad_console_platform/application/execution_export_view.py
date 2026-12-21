@@ -77,6 +77,70 @@ def _duration_ms(start: Any, end: Any) -> int | None:
     return max(0, int((last - first).total_seconds() * 1000))
 
 
+def _compaction_stats(timeline: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Derive compaction counts from existing events; no new storage or DB writes."""
+    budget_fired = 0
+    groups_dropped = 0
+    dropped_records = 0
+    marker_only = 0
+    degraded_events = 0
+    degraded_occurrences = 0
+    unique_degraded: set[str] = set()
+    summary_fired = 0
+    summary_groups = 0
+    summary_bytes_saved = 0
+    for event in timeline:
+        if event.get("event_type") != "CONTEXT_COMPACTED":
+            continue
+        payload = _mapping(event.get("payload"))
+        layers = _mapping(payload.get("layers"))
+        for name, raw_layer in layers.items():
+            layer = _mapping(raw_layer)
+            if layer.get("fired") is not True:
+                continue
+            layer_name = str(layer.get("layer") or name)
+            if layer_name == "summary":
+                summary_fired += 1
+                summary_groups += _int(layer.get("groups")) or 0
+                summary_bytes_saved += _int(layer.get("bytes_saved")) or 0
+            if layer_name != "budget":
+                continue
+            budget_fired += 1
+            groups = _int(layer.get("groups")) or 0
+            bytes_saved = _int(layer.get("bytes_saved")) or 0
+            groups_dropped += groups
+            dropped_records += _int(layer.get("dropped_records")) or 0
+            degraded_groups = _int(layer.get("degraded_groups")) or 0
+            if groups == 0 and bytes_saved == 0:
+                marker_only += 1
+            if degraded_groups > 0:
+                degraded_events += 1
+                degraded_occurrences += degraded_groups
+                call_ids = layer.get("degraded_call_ids")
+                if isinstance(call_ids, list) and call_ids:
+                    unique_degraded.update(
+                        f"call:{item}" for item in call_ids if isinstance(item, str) and item
+                    )
+                else:
+                    tools = layer.get("degraded_tools")
+                    if isinstance(tools, list):
+                        unique_degraded.update(
+                            f"label:{item}" for item in tools if isinstance(item, str) and item
+                        )
+    return {
+        "budget_fired": budget_fired,
+        "groups_dropped": groups_dropped,
+        "dropped_records": dropped_records,
+        "marker_only": marker_only,
+        "degraded_occurrences": degraded_occurrences,
+        "degraded_unique_results": len(unique_degraded),
+        "degraded_event_count": degraded_events,
+        "summary_fired": summary_fired,
+        "summary_groups": summary_groups,
+        "summary_bytes_saved": summary_bytes_saved,
+    }
+
+
 def _summary(
     bundle: ExecutionExportBundle,
     diagnosis: Diagnosis,
@@ -150,6 +214,7 @@ def _summary(
     slow.sort(key=lambda item: item["duration_ms"], reverse=True)
     scope_counts = Counter(str(row["scope"]) for row in projected_models)
     basis_counts = Counter(str(row["scope_basis"]) for row in projected_models)
+    compaction = _compaction_stats(timeline)
     return {
         "calls_partial": bundle.calls.incomplete
         or bool(bundle.truncation.get("truncated") or bundle.warnings),
@@ -165,6 +230,9 @@ def _summary(
         "total_tool_latency_ms": sum(_int(row.get("latency_ms")) or 0 for row in tools),
         "timing": timing,
         "slowest_steps": slow[:5],
+        "compaction": compaction,
+        "degraded_occurrences": compaction["degraded_occurrences"],
+        "degraded_unique_results": compaction["degraded_unique_results"],
         "model_call_scope": {
             "basis": (
                 "Run aggregates count only model calls with scope=RUN; model_calls retains "

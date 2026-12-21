@@ -24,7 +24,13 @@ _SENSITIVE_KEY = (
 )
 _SENSITIVE_KEY_PATTERN = re.compile(_SENSITIVE_KEY, re.IGNORECASE)
 _DIAGNOSTIC_TOKEN_KEYS = frozenset(
-    {"input_tokens", "output_tokens", "max_tokens", "token_coverage"}
+    {
+        "input_tokens",
+        "output_tokens",
+        "max_tokens",
+        "token_coverage",
+        "history_budget_tokens",
+    }
 )
 _VALUE_PATTERN = (
     r'"(?:\\.|[^"\\])*(?:"|\\?\Z)|'

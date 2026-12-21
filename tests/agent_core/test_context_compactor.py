@@ -152,10 +152,12 @@ def test_oversized_tool_result_is_degraded_to_a_resumable_placeholder() -> None:
     assert layer is not None and layer.fired
     assert layer.groups == 0, "内容没丢，只是换成了占位"
     assert layer.degraded_groups == 1
+    assert layer.degraded_call_ids == ("call-read",)
     assert layer.degraded_tools == (
         'read_skill_resource{"path": "scripts/fetch.py", "skill_key": "demo"}',
     )
     assert layer.as_layer_payload()["degraded_groups"] == 1
+    assert layer.as_layer_payload()["degraded_call_ids"] == ["call-read"]
     tool_group = next(
         group
         for group in compacted.older
