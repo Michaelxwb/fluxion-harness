@@ -27,7 +27,7 @@ def test_from_env_default_is_mcp() -> None:
     settings = AdjudicationSettings.from_env({})
     assert settings.backend is AdjudicationBackendKind.MCP
     assert settings.so_path == ""
-    assert settings.mode is AdjudicationMode.ENFORCE
+    assert settings.mode is AdjudicationMode.OBSERVE
     assert settings.on_unavailable is OnUnavailable.FAIL_CLOSED
 
 

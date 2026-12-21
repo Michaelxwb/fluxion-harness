@@ -135,14 +135,10 @@ class AdjudicationSettings:
 
     @classmethod
     def parse(cls, raw: object) -> AdjudicationSettings:
-        """从快照/设置的松散字典解析；缺失值回落默认（全局 OBSERVE、skill 域 HIGH_RISK_ONLY）。
-
-        旧快照（审核上线前，无 adjudication 段）续跑据此按 OBSERVE 放行，符合"不回溯"；
-        仅当字段值非法时 `_coerce` 才回落到该 enum 首项（保守）。
-        """
+        """从快照/设置的松散字典解析，非法值回落到最严默认（ENFORCE + FAIL_CLOSED）。"""
         if not isinstance(raw, dict):
             return cls()
-        mode = _coerce(AdjudicationMode, raw.get("adjudication_mode"), AdjudicationMode.OBSERVE)
+        mode = _coerce(AdjudicationMode, raw.get("adjudication_mode"), AdjudicationMode.ENFORCE)
         on_unavail = _coerce(
             OnUnavailable, raw.get("on_unavailable"), OnUnavailable.FAIL_CLOSED
         )
@@ -158,7 +154,7 @@ class AdjudicationSettings:
             so_timeout_seconds=_coerce_positive_float(
                 raw.get("adjudication_so_timeout_seconds"), 20.0
             ),
-            mode_skill=_coerce_domain_mode(raw.get("mode_skill")) or DomainMode.HIGH_RISK_ONLY,
+            mode_skill=_coerce_domain_mode(raw.get("mode_skill")),
             mode_chat=_coerce_domain_mode(raw.get("mode_chat")),
             mode_task=_coerce_domain_mode(raw.get("mode_task")),
             mode_egress=_coerce_domain_mode(raw.get("mode_egress")),
