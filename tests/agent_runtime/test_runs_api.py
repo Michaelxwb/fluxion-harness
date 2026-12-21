@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import uuid
 from collections.abc import Sequence
@@ -21,6 +20,11 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunInterrupt,
     RunRecord,
     RuntimeSnapshot,
+)
+from muad_agent_runtime.infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    snapshot_content_hash,
+    snapshot_content_values,
 )
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
@@ -66,25 +70,26 @@ def _attachment_ref(storage_key: str) -> dict[str, Any]:
 
 
 def _expected_hash(resolved: ResolveDefinitionResponse) -> str:
+    from muad_agent_runtime.infrastructure.runtime_snapshot_store import snapshot_content_hash
+
     policy = snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env())
     policy["learning"] = frozen_learning_payload({})
     policy["egress_budget"] = EffectiveEgressBudget().model_dump(mode="json")
-    canonical = json.dumps(
+    return snapshot_content_hash(
         {
-            "agent": resolved.agent.model_dump(mode="json"),
-            # 08 TASK-004：Snapshot hash/model_json 剥离 api_key
-            "model": {k: v for k, v in resolved.model.model_dump(mode="json").items() if k != "api_key"},
-            "skills": [skill.model_dump(mode="json") for skill in resolved.skills],
-            "mcp_servers": [server.model_dump(mode="json") for server in resolved.mcp_servers],
-            # 真实创建路径冻结成员事实（B-224）：该租户的模型没有成员 ⇒ 空列表也在 hash 里
-            "policy": policy,
+            "schema_version": 1,
+            "agent_revision": resolved.agent.revision,
+            "model_revision": resolved.model.revision,
+            "agent_json": resolved.agent.model_dump(mode="json"),
+            "model_json": {
+                k: v for k, v in resolved.model.model_dump(mode="json").items() if k != "api_key"
+            },
+            "skill_catalog_json": [skill.model_dump(mode="json") for skill in resolved.skills],
+            "mcp_catalog_json": [server.model_dump(mode="json") for server in resolved.mcp_servers],
+            "policy_json": policy,
             "prompt_template_version": "1",
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
+        }
     )
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 async def _insert_run(
@@ -129,7 +134,6 @@ async def _insert_run(
         if resolved is not None:
             snapshot = RuntimeSnapshot(
                 tenant_id=tenant.tenant_id,
-                run_id=run.id,
                 schema_version=1,
                 agent_revision=resolved.agent.revision,
                 model_revision=resolved.model.revision,
@@ -141,11 +145,12 @@ async def _insert_run(
                 # （`run_service._frozen_memory_policy`），手写残缺快照会被拒。
                 policy_json=snapshot_policy(),
                 prompt_template_version="1",
-                content_hash="sha256:" + "0" * 64,
+                content_hash="",
             )
-            session.add(snapshot)
+            snapshot.content_hash = snapshot_content_hash(snapshot_content_values(snapshot))
+            shared = await RuntimeSnapshotStore(session).insert_shared(snapshot)
             await session.flush()
-            run.snapshot_id = snapshot.id
+            run.snapshot_id = shared.id
         if with_interrupt:
             session.add(
                 RunInterrupt(
@@ -212,7 +217,7 @@ async def test_create_run_streams_events_and_persists_records(
 
         snapshot = await session.get(RuntimeSnapshot, run.snapshot_id)
         assert snapshot is not None
-        assert snapshot.run_id == run_id
+        assert snapshot.tenant_id == tenant.tenant_id
         assert snapshot.prompt_template_version == "1"
         # 真实创建路径的 policy_json = 直构策略 + 冻结的成员事实（该租户模型没有成员 ⇒ 空列表）
         expected = snapshot_policy(members=(), adjudication=AdjudicationSettings.from_env())

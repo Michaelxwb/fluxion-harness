@@ -63,7 +63,7 @@ async def _seed(tenant: str, user: uuid.UUID) -> tuple[RunRecord, EvalCase]:
             ),
             model=ResolvedModel(id=uuid.uuid4(), revision=1, model_id="probe", base_url="http://replay.test"),
         )
-        snapshot = build_snapshot(run_id=run.id, tenant_id=tenant, resolved=resolved)
+        snapshot = build_snapshot(tenant_id=tenant, resolved=resolved)
         session.add(snapshot)
         await session.flush()
         run.snapshot_id = snapshot.id
@@ -114,11 +114,19 @@ async def _cleanup(tenant: str) -> None:
         await session.execute(sa.delete(EvalCase).where(EvalCase.tenant_id == tenant))
         await session.execute(sa.delete(UserMemory).where(UserMemory.tenant_id == tenant))
         await session.execute(sa.delete(CanonicalEvent).where(CanonicalEvent.tenant_id == tenant))
-        run_ids = list(
-            (await session.scalars(sa.select(RunRecord.id).where(RunRecord.tenant_id == tenant))).all()
-        )
-        if run_ids:
-            await session.execute(sa.delete(RuntimeSnapshot).where(RuntimeSnapshot.run_id.in_(run_ids)))
+        snapshot_ids = [
+            snapshot_id
+            for snapshot_id in (
+                await session.scalars(
+                    sa.select(RunRecord.snapshot_id).where(RunRecord.tenant_id == tenant)
+                )
+            ).all()
+            if snapshot_id is not None
+        ]
+        if snapshot_ids:
+            await session.execute(
+                sa.delete(RuntimeSnapshot).where(RuntimeSnapshot.id.in_(snapshot_ids))
+            )
         await session.execute(sa.delete(RunRecord).where(RunRecord.tenant_id == tenant))
         await session.execute(sa.delete(Conversation).where(Conversation.tenant_id == tenant))
         await session.commit()

@@ -14,6 +14,7 @@ from sqlalchemy import or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..infrastructure.models.runtime_operations import RuntimeResultOutbox
+from ..infrastructure.wakeup_hint import WakeupListener
 from ..metrics import record_loop_tick, record_outcome
 
 logger = get_logger(__name__)
@@ -53,11 +54,13 @@ class ResultDispatcher:
         service_token: str | None = None,
         policy: ResultDispatchPolicy | None = None,
         instance_id: str | None = None,
+        wakeup: WakeupListener | None = None,
     ) -> None:
         self._factory, self._client, self._url = factory, client, runtime_url.rstrip("/")
         self._token, self._policy = service_token, policy or ResultDispatchPolicy()
         self._owner = instance_id or f"result-dispatch:{uuid4()}"
         self._cursor: tuple[datetime, datetime, UUID] | None = None
+        self._wakeup = wakeup
         if self._policy.lease_sec <= self._policy.timeout_sec:
             raise ValueError("result lease must exceed HTTP timeout")
 
@@ -71,7 +74,10 @@ class ResultDispatcher:
                 record_loop_tick("worker.results", "failed")
             else:
                 record_loop_tick("worker.results", "ok")
-            await asyncio.sleep(self._policy.poll_sec)
+            if self._wakeup is None:
+                await asyncio.sleep(self._policy.poll_sec)
+            else:
+                await self._wakeup.wait(self._policy.poll_sec)
 
     async def claim(self, now: datetime) -> list[RuntimeResultOutbox]:
         async with self._factory() as session, session.begin():

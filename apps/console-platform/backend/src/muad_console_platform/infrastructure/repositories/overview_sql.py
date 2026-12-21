@@ -1,6 +1,8 @@
 # ruff: noqa: E501
 """One read-only SQL snapshot: aggregate before joining to avoid multiplying facts."""
 
+from muad_common.task_delivery import target_facts_sql
+
 _EGRESS_REQUESTS = """
 egress_requests AS MATERIALIZED (
   SELECT CASE WHEN method IS NOT NULL AND left(operation, length(method) + 2) = method || ' /'
@@ -83,16 +85,25 @@ WITH all_runs AS MATERIALIZED (
 ), period_runs AS (
   SELECT * FROM all_runs WHERE create_time >= :start
 ), all_tasks AS MATERIALIZED (
-  SELECT id, status, create_time, finished_at, deadline_at
+  SELECT id, tenant_id, status, create_time, finished_at, deadline_at
   FROM task.task_execution
   WHERE tenant_id = :tenant_id AND NOT is_deleted
     AND parent_id IS NULL AND create_time <= :now
 ), period_tasks AS (
   SELECT * FROM all_tasks WHERE create_time >= :start
 ), period_failed_deliveries AS MATERIALIZED (
-  SELECT count(*) AS total FROM task.task_delivery d
-  JOIN period_tasks t ON t.id = d.execution_id
-  WHERE d.is_deleted = false AND d.status = 'FAILED'
+  SELECT count(*) AS total FROM (
+    SELECT DISTINCT t.id, facts.message_key, facts.target_key
+    FROM period_tasks t
+    JOIN LATERAL (
+      {target_facts_sql(tenant_expr="t.tenant_id", execution_expr="t.id")}
+    ) facts ON TRUE
+    WHERE CASE
+      WHEN facts.status = 'SENT' THEN 'DELIVERED'
+      WHEN facts.status IN ('PREPARING', 'DELIVERING', 'PENDING') THEN 'PENDING'
+      WHEN facts.status = 'APPLIED' THEN 'UNKNOWN'
+      ELSE facts.status END = 'FAILED'
+  ) failed
 ), model_requests AS MATERIALIZED (
   SELECT a.create_time, a.input_tokens, a.output_tokens
   FROM runtime.model_invocation_audit a

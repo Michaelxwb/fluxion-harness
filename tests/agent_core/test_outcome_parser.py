@@ -246,3 +246,88 @@ def test_confirmed_start_failure_allows_model_retry() -> None:
     assert outcome.control.retry_disposition.value == "ALLOW"
     assert outcome.control.agent_disposition.value == "CONTINUE"
     assert outcome.control.outcome_known is True
+
+
+def test_failure_envelope_must_be_the_last_json_object() -> None:
+    envelope = json.dumps(
+        {"ok": False, "code": "UPSTREAM_5XX", "message": "upstream 502", "retryable": True}
+    )
+    outcome = skill_execution_outcome(
+        _skill_payload(
+            "FAILED",
+            stderr=f"{envelope}\n{json.dumps({'status': 'completed'})}",
+            exit_code=3,
+        )
+    )
+    assert outcome is not None
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert outcome.retryable is False
+
+
+def test_failed_truncated_output_is_partial_boundary_not_contract_violation() -> None:
+    outcome = skill_execution_outcome(
+        _skill_payload(
+            "FAILED",
+            stderr="Traceback: output was cut before failure envelope",
+            exit_code=2,
+            output_truncated=True,
+        )
+    )
+    assert outcome is not None
+    assert outcome.business_status is BusinessStatus.FAILED
+    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.control.boundary_kind.value == "OUTPUT"
+    assert outcome.control.outcome_known is False
+    assert outcome.control.evidence_status.value == "PARTIAL"
+    assert outcome.control.retry_disposition.value == "BLOCK"
+
+
+def test_timeout_without_envelope_is_time_boundary_not_contract_violation() -> None:
+    outcome = skill_result_outcome(status="TIMED_OUT", stderr="sleeping too long")
+    assert outcome.business_status is BusinessStatus.TIMED_OUT
+    assert outcome.error_code == "SKILL_EXECUTION_FAILED"
+    assert outcome.control.boundary_kind.value == "TIME"
+    assert outcome.control.outcome_known is False
+    assert outcome.control.retry_disposition.value == "BLOCK"
+
+
+def test_skill_execution_outcome_reads_output_notice_and_profile_cause_from_envelope() -> None:
+    payload = _skill_payload("FAILED", stderr="", exit_code=0, output_truncated=True)
+    payload.update(
+        {
+            "output_notice": "SKILL_STDOUT_LIMIT",
+            "error_code": "SKILL_RESULT_INVALID",
+            "profile_failure_cause": "TRUNCATION",
+        }
+    )
+
+    outcome = skill_execution_outcome(payload)
+
+    assert outcome is not None
+    assert outcome.error_code == "SKILL_STDOUT_LIMIT"
+    assert outcome.failure_layer is FailureLayer.CONTENT
+    assert outcome.evidence.diagnostic == {
+        "output_truncated": True,
+        "output_notice": "SKILL_STDOUT_LIMIT",
+        "profile_failure_cause": "TRUNCATION",
+        "result_error_code": "SKILL_RESULT_INVALID",
+    }
+
+
+def test_explicit_contract_failure_keeps_contract_code_with_notice_diagnostic() -> None:
+    payload = _skill_payload("FAILED", stderr="", exit_code=0, output_truncated=True)
+    payload.update(
+        {
+            "output_notice": "SKILL_STDOUT_LIMIT",
+            "error_code": "SKILL_RESULT_INVALID",
+            "profile_failure_cause": "CONTRACT",
+        }
+    )
+
+    outcome = skill_execution_outcome(payload)
+
+    assert outcome is not None
+    assert outcome.error_code == "SKILL_RESULT_INVALID"
+    assert outcome.failure_layer is FailureLayer.TOOL
+    assert outcome.evidence.diagnostic["output_notice"] == "SKILL_STDOUT_LIMIT"
+    assert outcome.evidence.diagnostic["profile_failure_cause"] == "CONTRACT"

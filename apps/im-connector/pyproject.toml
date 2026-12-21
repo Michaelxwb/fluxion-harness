@@ -11,6 +11,7 @@ dependencies = [
   "muad-artifact-store",
   "muad-common",
   "muad-contracts",
+  "muad-message-delivery",
   "muad-im-core",
   # Connector 是 im-gateway 的**有状态运行时角色**：复用 Gateway 的渠道中立协议面
   # （`channels/base.py`）与控制面客户端；渠道实现（含 SDK）只活在本包 `channels/`。
@@ -32,6 +33,7 @@ muad-api = { workspace = true }
 muad-artifact-store = { workspace = true }
 muad-common = { workspace = true }
 muad-contracts = { workspace = true }
+muad-message-delivery = { workspace = true }
 muad-im-core = { workspace = true }
 muad-im-gateway = { workspace = true }
 muad-logging = { workspace = true }

@@ -12,7 +12,7 @@ docker run -d --name "$NAME" \
   -p 6391-6396:6391-6396 \
   -v "$ROOT/scripts/ci/redis_cluster_entrypoint.sh:/entrypoint.sh:ro" \
   --entrypoint /entrypoint.sh \
-  redis:6.2.18 >/dev/null
+  redis:6.2.20 >/dev/null
 
 for _ in $(seq 1 60); do
   if docker exec "$NAME" redis-cli -p 6391 cluster info 2>/dev/null | grep -q 'cluster_state:ok'; then

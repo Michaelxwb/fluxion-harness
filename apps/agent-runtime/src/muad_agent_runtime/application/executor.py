@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, TypedDict, Unpack, cast
 
 import httpx
 from muad_agent_core.adjudication import AdjudicationMode
@@ -89,6 +89,7 @@ from muad_agent_tools.runtime.exports import (
     register_execution_export_tool,
     register_skill_package_export_tool,
 )
+from muad_agent_tools.shared.execute import SESSION_MANAGER_LIST_COMMAND
 from muad_api import AppError
 from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
@@ -133,16 +134,18 @@ from muad_platform_sdk.skill_access import SkillPlatformContext
 from muad_platform_sdk.types import SecretValue
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..infrastructure.audit_writer import RuntimeAuditWriter
+from ..infrastructure.audit_writer import RuntimeAuditWriter, ToolCallAuditEntry
 from ..infrastructure.console_client import ConsoleExecutionExportClient
 from ..infrastructure.db import SessionFactoryProvider, get_session_factory
 from ..infrastructure.gateway_delivery_client import GatewayDeliveryClient
-from ..infrastructure.model_dispatch_store import MemberRef, ModelDispatchStore
+from ..infrastructure.model_config_reader import MemberRef
 from ..metrics import (
     CONTEXT_SUMMARY_METRIC,
     MODEL_CALL_SECONDS,
     MODEL_INVOCATIONS_METRIC,
+    NUL_REPLACEMENTS_TOTAL,
     REPLY_DELTA_METRIC,
     RUN_STAGE_PROJECTION_METRIC,
     SKILL_CATALOG_TRUNCATED_METRIC,
@@ -181,7 +184,7 @@ from .attachments.tool_results import (
 from .attachments.tools import AttachmentToolSet
 from .context_compaction import RuntimeContextCompactor, SummaryRunner, make_summary_runner
 from .context_settings import FrozenLearning, PoolExecutionPolicy
-from .draft_authorization import DraftActionAuthorization, draft_action_hint
+from .draft_authorization import DraftActionAuthorization
 from .draft_shell import build_draft_shell_runner, build_draft_tools
 from .draft_tools import SkillDraftTools
 from .egress_execution import run_egress, run_platform_trace_loader, run_trace_observer
@@ -207,15 +210,15 @@ from .model_allocator import (
     ModelAllocationRequest,
     ModelAllocator,
     ModelDispatchPolicy,
-    ModelMemberCandidate,
     WorkloadName,
 )
 from .model_call_trace import ModelCallTrace
 from .model_capacity_service import ModelCapacityService
+from .model_completion_evidence import AuditCallback
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
+from .schedule_draft_events import DraftReply
 from .skill_tools import (
-    SESSION_MANAGER_LIST_COMMAND,
     DraftShellContext,
     TaskSubmissionProtocol,
     WorkspaceShellContext,
@@ -227,6 +230,9 @@ from .task_client import TaskSubmissionContext, WorkerTaskClient
 from .task_family import SKILL_TOOLS, skill_key_for_call
 from .task_tools import (
     CONFIRM_SCHEDULE_DRAFT_TOOL,
+    DRAFT_SCHEDULE_TOOL,
+    DRAFT_SCHEDULE_UPDATE_TOOL,
+    PROMOTE_RUN_TOOL,
     REJECT_SCHEDULE_DRAFT_TOOL,
     BackgroundTaskToolSet,
 )
@@ -268,6 +274,9 @@ class ExecutorEvent:
     data: dict[str, Any]
     seq: int | None = None
     timestamp: str | None = None
+    #: 非 delta 事件进入同一个边界组时共享；组尾事件标记 `group_last=True`。
+    group_id: str | None = None
+    group_last: bool = False
 
 
 def _delta_event(text: str, *, reply_generation: int) -> ExecutorEvent:
@@ -365,6 +374,7 @@ class ExecutorRequest:
     workspace_maintenance: bool = False
     #: 受理事实绑定的一次 Draft 确认/拒绝；工具注册与目标都只消费这一份结果。
     draft_action: DraftActionAuthorization | None = None
+    draft_reply: DraftReply = field(default_factory=DraftReply, compare=False)
     skills: tuple[ResolvedSkill, ...] = ()
     mcp_servers: tuple[ResolvedMcpServer, ...] = ()
     history: tuple[ModelMessage, ...] = ()
@@ -486,6 +496,8 @@ class _ExecutorEventEmitter:
         self._model_trace = model_trace if model_trace is not None else ModelCallTrace(audit_enabled=False)
         self._generation = self._model_trace.reply_generation
         self.delta_emitted = False
+        self._group: list[ExecutorEvent] = []
+        self._group_lock = asyncio.Lock()
         # call_id -> skill key：只在对应工具成功完成后切换任务族（与 Run 族判定同源）。
         self._skill_keys: dict[str, str] = {}
         #: 确认/拒绝工具的用户可见回执：模型最终正文为空时由它兜底，不能落空气泡。
@@ -514,9 +526,30 @@ class _ExecutorEventEmitter:
         if event is not None:
             await self.push(event)
 
+    async def flush_group(self) -> None:
+        """把已缓冲的边界组原子提交；消费者确认持久化后才返回（副作用前必须完成）。"""
+        async with self._group_lock:
+            if not self._group:
+                return
+            events = self._group
+            self._group = []
+            group_id = uuid.uuid4().hex
+            for index, event in enumerate(events):
+                await self._queue.put(
+                    replace(
+                        event,
+                        group_id=group_id,
+                        group_last=index == len(events) - 1,
+                    )
+                )
+            await self._queue.join()
+
     async def emit(self, event: ExecutorEvent) -> None:
         if event.type != MESSAGE_DELTA_EVENT:
             await self.flush_deltas()
+            async with self._group_lock:
+                self._group.append(event)
+            return
         await self.push(event)
 
     async def on_delta(self, text: str) -> None:
@@ -545,8 +578,9 @@ class _ExecutorEventEmitter:
         await self.flush_deltas()  # 旧代缓冲先落库（按旧代号），再切换新代
         if opened.supersedes:
             self._generation = opened.generation
-            await self.push(_snapshot_event(self._generation))
-        await self.push(ExecutorEvent(type=MODEL_STARTED_EVENT, data=opened.event_fields))
+            await self.emit(_snapshot_event(self._generation))
+        await self.emit(ExecutorEvent(type=MODEL_STARTED_EVENT, data=opened.event_fields))
+        await self.flush_group()
 
     async def on_model_completed(self) -> None:
         self._model_trace.close_round()
@@ -573,6 +607,7 @@ class _ExecutorEventEmitter:
             read_parameters_hash=prepared.read_operation.parameters_hash if prepared.read_operation else None,
         ).model_dump(mode="json")
         await self.emit(ExecutorEvent(type=TOOL_STARTED_EVENT, data=data))
+        await self.flush_group()
 
     async def on_assistant_turn(self, turn: AssistantTurn) -> None:
         """把带 tool_calls 的 assistant 回合**原样**落事件，供后续 Run 重建合法历史。
@@ -584,6 +619,9 @@ class _ExecutorEventEmitter:
         message = turn.message
         if not message.tool_calls:
             return
+        self._request.draft_reply.standalone = len(turn.calls) == 1 and turn.calls[0].name in {
+            DRAFT_SCHEDULE_TOOL, DRAFT_SCHEDULE_UPDATE_TOOL, PROMOTE_RUN_TOOL,
+        }
         calls_by_id = {call.call_id: call for call in turn.calls}
         for call in turn.calls:
             key = skill_key_for_call(call.name, call.arguments)
@@ -611,37 +649,18 @@ class _ExecutorEventEmitter:
         )
 
     async def on_tool_completed(self, completed: ToolCompleted) -> None:
-        event = ToolCompletedEvent(
-            tool_call_id=completed.tool_call_id,
-            tool_name=completed.tool_name,
-            status=completed.status,
-            handler_entered=completed.handler_entered,
-            attempt=completed.attempt,
-            read_scope=completed.read_scope,
-            outcome=tool_event_outcome(completed.outcome),
-            content=completed.content,
-            artifacts=[
-                ToolEventArtifact(
-                    artifact_id=item.artifact_id,
-                    role=str(item.role),
-                    media_type=item.media_type,
-                    filename=item.filename,
-                    checksum=item.checksum,
-                    size=item.size,
-                )
-                for item in completed.artifacts
-            ],
-            follow_ups=[
-                ToolEventFollowUp(
-                    kind=item.kind,
-                    artifact_id=item.artifact_id,
-                    media_type=item.media_type,
-                    text=item.text,
-                )
-                for item in completed.follow_ups
-            ],
-        )
-        data = event.model_dump(mode="json")
+        if completed.nul_count:
+            context = self._request.run_context
+            record_counter(NUL_REPLACEMENTS_TOTAL, completed.nul_count, {"layer": "tool"})
+            logger.warning(
+                "tool_result_nul_sanitized",
+                extra={
+                    "run_id": str(context.run_id) if context else None,
+                    "tool_name": completed.tool_name,
+                    "nul_count": completed.nul_count,
+                },
+            )
+        data = _completed_event(completed).model_dump(mode="json")
         first_artifact = next(
             (item for item in completed.artifacts if item.role == ArtifactRole.RESULT),
             None,
@@ -679,13 +698,60 @@ class _ExecutorEventEmitter:
         await self.emit(ExecutorEvent(type=TOOL_COMPLETED_EVENT, data=data))
 
 
+def _completed_event(completed: ToolCompleted) -> ToolCompletedEvent:
+    return ToolCompletedEvent(
+        tool_call_id=completed.tool_call_id,
+        tool_name=completed.tool_name,
+        status=completed.status,
+        handler_entered=completed.handler_entered,
+        attempt=completed.attempt,
+        read_scope=completed.read_scope,
+        outcome=tool_event_outcome(completed.outcome),
+        content=completed.content,
+        artifacts=[
+            ToolEventArtifact(
+                artifact_id=item.artifact_id,
+                role=str(item.role),
+                media_type=item.media_type,
+                filename=item.filename,
+                checksum=item.checksum,
+                size=item.size,
+            )
+            for item in completed.artifacts
+        ],
+        follow_ups=[
+            ToolEventFollowUp(
+                kind=item.kind,
+                artifact_id=item.artifact_id,
+                media_type=item.media_type,
+                text=item.text,
+            )
+            for item in completed.follow_ups
+        ],
+    )
+
+
 def _receipt_message(content: str) -> str:
-    """Draft 确认/拒绝工具回执里的用户可见文本；坏形状不猜测。"""
+    """Draft 确认/拒绝工具回执里的用户可见文本；坏形状不猜测。
+
+    未外置的结果是原始 JSON；超过预览阈值时 Executor 把它包成
+    `{"artifact": {..., "preview": "<原始 JSON>"}}`（真实模型/微信链路走这条）。
+    两种形状都只读取本地化 message，解析失败返回空串由上层保守失败。
+    """
     try:
         payload = json.loads(content)
     except ValueError:
         return ""
-    message = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return ""
+    nested: object = payload
+    artifact = payload.get("artifact")
+    if isinstance(artifact, dict) and isinstance(artifact.get("preview"), str):
+        try:
+            nested = json.loads(artifact["preview"])
+        except ValueError:
+            return ""
+    message = nested.get("message") if isinstance(nested, dict) else None
     return message if isinstance(message, str) else ""
 
 
@@ -705,6 +771,15 @@ def _reference_artifact_id(content: str) -> str | None:
 _OWNER_VALUES = frozenset({"USER", "ADMIN", "NONE"})
 _MESSAGE_SOURCES = frozenset({"PLATFORM", "CATALOG", "LOCAL"})
 _GATE_REASONS = frozenset({"BLOCKED_ATTEMPT", "UNVERIFIED_WRITE", "RETRY_GUARDED"})
+_OUTPUT_NOTICES = frozenset(
+    {
+        "SKILL_STDOUT_LIMIT",
+        "SANDBOX_OUTPUT_LIMIT",
+        "SKILL_OUTPUT_PATH_INVALID",
+        "SANDBOX_START_FAILED",
+    }
+)
+_PROFILE_FAILURE_CAUSES = frozenset({"CONTRACT", "TRUNCATION"})
 
 
 def _audit_diagnostic(outcome: ExecutionOutcome | None) -> dict[str, Any] | None:
@@ -732,7 +807,52 @@ def _audit_diagnostic(outcome: ExecutionOutcome | None) -> dict[str, Any] | None
         value = raw.get(key)
         if isinstance(value, str) and 0 < len(value) <= 128:
             diagnostic[key] = value
+    notice = raw.get("output_notice")
+    if isinstance(notice, str) and notice in _OUTPUT_NOTICES:
+        diagnostic["output_notice"] = notice
+    truncated = raw.get("output_truncated")
+    if isinstance(truncated, bool):
+        diagnostic["output_truncated"] = truncated
+    cause = raw.get("profile_failure_cause")
+    if isinstance(cause, str) and cause in _PROFILE_FAILURE_CAUSES:
+        diagnostic["profile_failure_cause"] = cause
+    result_code = raw.get("result_error_code")
+    if isinstance(result_code, str) and _safe_code(result_code):
+        diagnostic["result_error_code"] = result_code
+    required_count = raw.get("required_count")
+    if isinstance(required_count, int) and not isinstance(required_count, bool) and required_count >= 0:
+        diagnostic["required_count"] = required_count
+    all_registered = raw.get("all_required_registered")
+    if isinstance(all_registered, bool):
+        diagnostic["all_required_registered"] = all_registered
+    failures = raw.get("registration_failures")
+    if isinstance(failures, (list, tuple)) and 0 < len(failures) <= 32:
+        projected: list[dict[str, str]] = []
+        for item in failures:
+            if not isinstance(item, Mapping):
+                continue
+            relative_path = item.get("relative_path")
+            error_code = item.get("error_code")
+            if (
+                isinstance(relative_path, str)
+                and isinstance(error_code, str)
+                and _safe_code(error_code)
+            ):
+                projected.append(
+                    {
+                        "relative_path": redact_text(relative_path)[:512],
+                        "error_code": error_code,
+                    }
+                )
+        if projected:
+            diagnostic["registration_failures"] = projected
     return diagnostic or None
+
+
+def _safe_code(value: str) -> bool:
+    return 0 < len(value) <= 128 and all(
+        char.isupper() or char.isdigit() or char in {"_", "-"} for char in value
+    )
 
 
 def _control_facts(
@@ -749,6 +869,47 @@ def _control_facts(
     )
 
 
+class _FlushableEventPort:
+    """在 checkpoint/try_wait/drain_ready 前先 flush 当前边界事件组的端口代理。"""
+
+    def __init__(self, inner: ExecutionEventPort) -> None:
+        self._inner = inner
+        self._flush: Callable[[], Awaitable[None]] | None = None
+
+    def set_flush(self, flush: Callable[[], Awaitable[None]] | None) -> None:
+        self._flush = flush
+
+    async def flush_pending(self) -> None:
+        if self._flush is not None:
+            await self._flush()
+
+    async def drain_ready(self, cursor: int, limit: int) -> Any:
+        await self.flush_pending()
+        return await self._inner.drain_ready(cursor, limit)
+
+    async def checkpoint(self, checkpoint: RunnerCheckpoint) -> None:
+        await self.flush_pending()
+        await self._inner.checkpoint(checkpoint)
+
+    async def try_wait(self, checkpoint: RunnerCheckpoint, *, assistant_text: str) -> Any:
+        await self.flush_pending()
+        return await self._inner.try_wait(checkpoint, assistant_text=assistant_text)
+
+
+def flushable_event_port(port: ExecutionEventPort) -> _FlushableEventPort:
+    """Return the shared flush-before-checkpoint wrapper for a runtime event port."""
+    if isinstance(port, _FlushableEventPort):
+        return port
+    return _FlushableEventPort(port)
+
+
+def _bound_draft_tool(action: DraftActionAuthorization | None) -> ModelToolCall | None:
+    if action is None:
+        return None
+    name = CONFIRM_SCHEDULE_DRAFT_TOOL if action.action == "CONFIRM" else REJECT_SCHEDULE_DRAFT_TOOL
+    return ModelToolCall(id=f"draft_{uuid.uuid4().hex}", name=name)
+
+
 class AgentRunnerExecutor:
     def __init__(
         self,
@@ -761,6 +922,7 @@ class AgentRunnerExecutor:
         memory: RunMemory | None = None,
         egress: HostEgressExecution | None = None,
         cancel_event: asyncio.Event | None = None,
+        event_port: _FlushableEventPort | None = None,
     ) -> None:
         self._runner = runner
         self._request = request
@@ -769,6 +931,15 @@ class AgentRunnerExecutor:
         self._memory = memory
         self._egress = egress
         self._cancel_event = cancel_event or asyncio.Event()
+        self._event_port = (
+            event_port
+            if event_port is not None
+            else (
+                request.runtime_events
+                if isinstance(request.runtime_events, _FlushableEventPort)
+                else None
+            )
+        )
         # 有界合并窗口：装配根显式注入（`default_executor_factory`）；直构调用点按启动设置
         # 取值——窗口参数是每进程容量配置（design §3.7），不在调用点另立第二份默认。
         self._delta_window = (
@@ -866,6 +1037,7 @@ class AgentRunnerExecutor:
                 data={
                     "status": str(result.status),
                     "final_text": result.final_text,
+                    "preview_published": self._request.draft_reply.published,
                     "termination": (
                         result.termination.as_payload() if result.termination is not None else None
                     ),
@@ -892,18 +1064,36 @@ class AgentRunnerExecutor:
             return None
 
     async def _run_agent(self, cancelled: asyncio.Event, emitter: _ExecutorEventEmitter) -> AgentRunResult:
-        return await self._runner.run(
-            self._build_run_request(),
-            is_cancelled=cancelled.is_set,
-            on_delta=emitter.on_delta,
-            on_model_started=emitter.on_model_started,
-            on_model_completed=emitter.on_model_completed,
-            on_tool_prepared=emitter.on_tool_prepared,
-            on_assistant_turn=emitter.on_assistant_turn,
-            on_tool_completed=emitter.on_tool_completed,
-            checkpoint=self._request.checkpoint,
-            context_cursor=self._request.context_cursor,
-        )
+        if self._event_port is not None:
+            self._event_port.set_flush(emitter.flush_group)
+        try:
+            result = await self._runner.run(
+                self._build_run_request(),
+                is_cancelled=cancelled.is_set,
+                on_delta=emitter.on_delta,
+                on_model_started=emitter.on_model_started,
+                on_model_completed=emitter.on_model_completed,
+                on_tool_prepared=emitter.on_tool_prepared,
+                on_assistant_turn=emitter.on_assistant_turn,
+                on_tool_completed=emitter.on_tool_completed,
+                checkpoint=self._request.checkpoint,
+                context_cursor=self._request.context_cursor,
+            )
+        except BaseException:
+            try:
+                await emitter.flush_group()
+            except Exception as exc:  # noqa: BLE001 —— 保留原异常并留痕显式失败
+                logger.warning(
+                    "run_event_group_flush_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
+            raise
+        else:
+            await emitter.flush_group()
+            return result
+        finally:
+            if self._event_port is not None:
+                self._event_port.set_flush(None)
 
     def _build_run_request(self) -> AgentRunRequest:
         params = dict(self._request.model.params)
@@ -919,13 +1109,6 @@ class AgentRunnerExecutor:
             hints.append(ModelMessage(role=ModelRole.SYSTEM, content=self._request.resume_hint))
         if self._request.workspace_maintenance:
             hints.append(ModelMessage(role=ModelRole.SYSTEM, content=WORKSPACE_MAINTENANCE_HINT))
-        if self._request.draft_action is not None:
-            hints.append(
-                ModelMessage(
-                    role=ModelRole.SYSTEM,
-                    content=draft_action_hint(self._request.draft_action.action),
-                )
-            )
         messages = _with_current_turn(tuple(self._request.history), current)
         if hints:
             messages = (*hints, *messages)
@@ -939,6 +1122,8 @@ class AgentRunnerExecutor:
             else None
         )
         return AgentRunRequest(
+            bound_tool=_bound_draft_tool(self._request.draft_action),
+            reply_published=lambda: self._request.draft_reply.published,
             model_id=self._request.model.model_id,
             instructions=self._request.agent.instructions,
             skills=self._catalog_skills(),
@@ -1005,8 +1190,34 @@ class ModelAttemptLedger:
         return index
 
 
+class _ModelAuditKwargs(TypedDict):
+    audit_id: uuid.UUID | None
+    provider: str
+    model: str
+    attempt: int
+    retry_reason: str | None
+    input_tokens: int | None
+    output_tokens: int | None
+    latency_ms: int | None
+    status: str
+    error_code: str | None
+
+
+def _model_audit_callback(
+    writer: RuntimeAuditWriter, **kwargs: Unpack[_ModelAuditKwargs]
+) -> AuditCallback:
+    async def write(session: AsyncSession) -> None:
+        await writer.record_model_invocation(session=session, **kwargs)
+
+    return write
+
+
 class AuditedModelProvider:
-    """逐 attempt 模型审计：成功/重试/失败都落 model_invocation_audit。"""
+    """逐 attempt 模型审计：成功/重试/失败都落 model_invocation_audit。
+
+    `audit_sink` 非空时只收集回调，由持有完成证据事务的调用方在同一 PG 事务里落审计；
+    独立/Probe 调用不传 sink，保持原 AuditBatcher/AuditWriter 提交路径。
+    """
 
     def __init__(
         self,
@@ -1017,6 +1228,7 @@ class AuditedModelProvider:
         provider: str = PROVIDER_NAME,
         model_trace: ModelCallTrace | None = None,
         ledger: ModelAttemptLedger | None = None,
+        audit_sink: list[AuditCallback] | None = None,
     ) -> None:
         self._inner = inner
         self._writer = writer
@@ -1025,6 +1237,7 @@ class AuditedModelProvider:
         self._attempt = 0
         self._model_trace = model_trace
         self._ledger = ledger
+        self._audit_sink = audit_sink
 
     def bind(self, inner: ModelProvider) -> None:
         """换绑底层 provider：资源池每次尝试按解析出的 Key/连接重建，尝试计数保持连续。"""
@@ -1157,18 +1370,22 @@ class AuditedModelProvider:
     ) -> None:
         attempt = self._ledger.take() if self._ledger is not None else self._attempt
         self._attempt += 1
-        await self._writer.record_model_invocation(
-            audit_id=self._model_trace.audit_id if self._model_trace is not None else None,
-            provider=self._provider,
-            model=self._model,
-            attempt=attempt,
-            retry_reason=retry_reason,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            latency_ms=int((time.monotonic() - started) * 1000),
-            status=status,
-            error_code=error_code,
-        )
+        audit_kwargs: _ModelAuditKwargs = {
+            "audit_id": self._model_trace.audit_id if self._model_trace is not None else None,
+            "provider": self._provider,
+            "model": self._model,
+            "attempt": attempt,
+            "retry_reason": retry_reason,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "status": status,
+            "error_code": error_code,
+        }
+        if self._audit_sink is not None:
+            self._audit_sink.append(_model_audit_callback(self._writer, **audit_kwargs))
+        else:
+            await self._writer.record_model_invocation(**audit_kwargs)
         record_outcome(
             MODEL_INVOCATIONS_METRIC,
             status,
@@ -1416,6 +1633,7 @@ class PooledModelProvider:
         self._ledger = ledger if ledger is not None else ModelAttemptLedger()
         self._session_factory_provider = session_factory_provider
         self._audited: AuditedModelProvider | None = None
+        self._pending_audits: list[AuditCallback] = []
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         return await self._invoke(request, None)
@@ -1478,15 +1696,8 @@ class PooledModelProvider:
         """选择 + 预占 → 按冻结引用解析 Key；轮换竞争按未发送释放并有界重选。"""
         reselects = 0
         while True:
-            candidates_started = time.monotonic()
-            candidates = await self._candidates()
-            record_latency(
-                MODEL_CALL_SECONDS,
-                time.monotonic() - candidates_started,
-                {"stage": "candidates"},
-            )
             reserve_started = time.monotonic()
-            allocation = await self._allocate(candidates, reserved_tokens)
+            allocation = await self._allocate(self._scope.members, reserved_tokens)
             record_latency(
                 MODEL_CALL_SECONDS,
                 time.monotonic() - reserve_started,
@@ -1509,18 +1720,8 @@ class PooledModelProvider:
                 )
             return _PoolAttempt(allocation=allocation, credential=credential)
 
-    async def _candidates(self) -> tuple[ModelMemberCandidate, ...]:
-        """短事务外读冻结成员的非密钥候选元信息（不持锁、不联网、不含密钥明文）。"""
-        async with self._session_factory_provider()() as session:
-            frozen = await ModelDispatchStore(session).read_frozen_candidates(
-                tenant_id=self._scope.tenant_id,
-                model_id=self._scope.model_id,
-                members=self._scope.members,
-            )
-        return tuple(ModelMemberCandidate.of(candidate) for candidate in frozen)
-
     async def _allocate(
-        self, candidates: Sequence[ModelMemberCandidate], reserved_tokens: int
+        self, candidates: Sequence[Any], reserved_tokens: int
     ) -> ModelAllocation:
         """池锁内选择并预占；额度暂不可用时在冻结等待预算内退避重试（重试不刷新预算）。
 
@@ -1539,23 +1740,20 @@ class PooledModelProvider:
                 raise RunnerCancelled("cancelled while waiting for model capacity")
             allocate_started = time.monotonic()
             try:
-                allocation = cast(
-                    ModelAllocation,
-                    await self._allocator.allocate(
-                        tenant_id=self._scope.tenant_id,
-                        lease_owner=self._scope.lease_owner,
-                        model_id=self._scope.model_id,
-                        request=ModelAllocationRequest(
-                            call_attempt_id=uuid.uuid4(),
-                            owner=self._scope.owner,
-                            workload=self._scope.workload,
-                            deadline_at=self._scope.deadline_at,
-                            reserved_tokens=reserved_tokens,
-                            wait_since=self._wait_since,
-                        ),
-                        candidates=candidates,
-                        policy=self._dispatch_policy,
+                allocation = await self._allocator.allocate(
+                    tenant_id=self._scope.tenant_id,
+                    lease_owner=self._scope.lease_owner,
+                    model_id=self._scope.model_id,
+                    request=ModelAllocationRequest(
+                        call_attempt_id=uuid.uuid4(),
+                        owner=self._scope.owner,
+                        workload=self._scope.workload,
+                        deadline_at=self._scope.deadline_at,
+                        reserved_tokens=reserved_tokens,
+                        wait_since=self._wait_since,
                     ),
+                    candidates=candidates,
+                    policy=self._dispatch_policy,
                 )
             except AppError as exc:
                 if exc.code != str(ErrorCode.MODEL_CAPACITY_UNAVAILABLE) or datetime.now(UTC) >= wait_until:
@@ -1694,20 +1892,34 @@ class PooledModelProvider:
             self._trace.begin_attempt()
 
     async def _release_unsent(self, allocation: ModelAllocation, *, reason: str, error_code: str) -> None:
-        """确定未发送：释放该预占（回收在飞与窗口计数），并留一条 attempt 审计行。"""
+        """确定未发送：释放该预占，并把该 attempt 审计与 NOT_SENT 证据同事务提交。"""
+        if allocation.reused:
+            # REUSED 由同 attempt 其他请求创建，可能已经派发；不能按未发送释放，交给过期/UNKNOWN 对账。
+            logger.warning(
+                "model_call_reused_unsent_release_skipped",
+                extra={"run_id": str(self._scope.run_id), "reason": reason},
+            )
+            return
+        audit = self._attempt_audit_callback(
+            status="RETRY", retry_reason=reason, error_code=error_code
+        )
         await self._capacity.release_unsent(
             tenant_id=self._scope.tenant_id,
             call_attempt_id=allocation.call_attempt_id,
             epoch=allocation.lease_epoch,
             lease_owner=allocation.lease_owner,
+            routing=allocation.routing,
+            audit=audit,
         )
-        await self._record_attempt(status="RETRY", retry_reason=reason, error_code=error_code)
 
-    async def _record_attempt(self, *, status: str, retry_reason: str, error_code: str) -> None:
-        """逐 attempt 审计：资源池的每次尝试（含轮换释放）都有自己的审计行与尝试序号。"""
+    def _attempt_audit_callback(
+        self, *, status: str, retry_reason: str, error_code: str
+    ) -> AuditCallback | None:
         if self._audit_writer is None:
-            return
-        await self._audit_writer.record_model_invocation(
+            return None
+        return _model_audit_callback(
+            self._audit_writer,
+            audit_id=self._trace.audit_id if self._trace is not None else None,
             provider=self._provider_name,
             model=self._model,
             attempt=self._ledger.take(),
@@ -1717,8 +1929,15 @@ class PooledModelProvider:
             latency_ms=None,
             status=status,
             error_code=error_code,
-            audit_id=self._trace.audit_id if self._trace is not None else None,
         )
+
+    async def _record_attempt(self, *, status: str, retry_reason: str, error_code: str) -> None:
+        """逐 attempt 审计：资源池的每次尝试（含失去租约）都有自己的审计行与尝试序号。"""
+        callback = self._attempt_audit_callback(
+            status=status, retry_reason=retry_reason, error_code=error_code
+        )
+        if callback is not None:
+            self._pending_audits.append(callback)
 
     def _audited_for(self, inner: ModelProvider) -> ModelProvider:
         """把每次尝试的上游 provider 接到同一个审计包装上（尝试序号跨尝试连续）。"""
@@ -1732,6 +1951,7 @@ class PooledModelProvider:
                 provider=self._provider_name,
                 model_trace=self._trace,
                 ledger=self._ledger,
+                audit_sink=self._pending_audits,
             )
         else:
             self._audited.bind(inner)
@@ -1745,6 +1965,14 @@ class PooledModelProvider:
         emitted: _Emitted,
     ) -> ModelResponse:
         """发上游（带续租心跳）并按证据结算；上游 provider 每次尝试独立创建并关闭。"""
+        allocation = attempt.allocation
+        if allocation.lease_until <= datetime.now(UTC):
+            await self._release_unsent(
+                allocation,
+                reason="LEASE_EXPIRED",
+                error_code=str(ErrorCode.MODEL_CALL_LEASE_LOST),
+            )
+            raise ModelUnavailableError("model call lease expired before send")
         inner = self._provider_factory(attempt.credential)
         provider = self._audited_for(inner)
         lost, stop = asyncio.Event(), asyncio.Event()
@@ -1826,41 +2054,70 @@ class PooledModelProvider:
     async def _renew_loop(
         self, allocation: ModelAllocation, *, stop: asyncio.Event, lost: asyncio.Event
     ) -> None:
-        """调用期间续租心跳：失约（非 ACTIVE/已过期/epoch/owner 不符）即置 lost，执行方停手。
-
-        瞬时故障（数据库抖动）不退出：下一拍照续（与 Run 租约心跳同一口径）。
-        """
+        """调用期间续租心跳：成功更新本地 lease_until；失约或控制不可达超过已知有效期即停手。"""
+        known_until = allocation.lease_until
         while not stop.is_set():
+            remaining = (known_until - datetime.now(UTC)).total_seconds()
+            if remaining <= 0:
+                self._lease_lost(lost, allocation, code=str(ErrorCode.MODEL_CALL_LEASE_LOST))
+                return
             try:
-                await asyncio.wait_for(stop.wait(), timeout=self._heartbeat_sec)
+                await asyncio.wait_for(
+                    stop.wait(), timeout=min(self._heartbeat_sec, remaining)
+                )
                 return
             except TimeoutError:
                 pass
+            now = datetime.now(UTC)
+            if now >= known_until:
+                self._lease_lost(lost, allocation, code=str(ErrorCode.MODEL_CALL_LEASE_LOST))
+                return
             try:
-                await self._capacity.renew(
-                    tenant_id=self._scope.tenant_id,
-                    call_attempt_id=allocation.call_attempt_id,
-                    epoch=allocation.lease_epoch,
-                    lease_owner=allocation.lease_owner,
-                    deadline_at=self._scope.deadline_at,
-                )
+                async with asyncio.timeout((known_until - now).total_seconds()):
+                    renewal = await self._capacity.renew(
+                        tenant_id=self._scope.tenant_id,
+                        call_attempt_id=allocation.call_attempt_id,
+                        epoch=allocation.lease_epoch,
+                        lease_owner=allocation.lease_owner,
+                        deadline_at=self._scope.deadline_at,
+                        routing=allocation.routing,
+                    )
+            except TimeoutError:
+                self._lease_lost(lost, allocation, code=str(ErrorCode.MODEL_CALL_LEASE_LOST))
+                return
             except AppError as exc:
+                if exc.code == ErrorCode.MODEL_CALL_LEASE_LOST:
+                    self._lease_lost(lost, allocation, code=exc.code)
+                    return
                 logger.warning(
-                    "model_call_lease_lost",
+                    "model_call_renew_failed",
                     extra={"run_id": str(self._scope.run_id), "code": exc.code},
                 )
-                record_outcome(
-                    MODEL_INVOCATIONS_METRIC,
-                    "LEASE_LOST",
-                    {"provider": self._provider_name, "model": self._model},
-                )
-                lost.set()
-                return
-            except Exception as exc:  # noqa: BLE001 —— 心跳是后台任务，瞬时故障不得带走调用
+                continue
+            except Exception as exc:  # noqa: BLE001 —— 心跳是后台任务，瞬时故障有界重试
                 logger.warning(
                     "model_call_renew_failed",
                     extra={"run_id": str(self._scope.run_id), "error": type(exc).__name__},
                 )
+                continue
+            if renewal.lease_until > known_until:
+                known_until = renewal.lease_until
+                allocation.lease_until = known_until
+
+    def _lease_lost(
+        self, lost: asyncio.Event, allocation: ModelAllocation, *, code: str
+    ) -> None:
+        del allocation
+        logger.warning(
+            "model_call_lease_lost",
+            extra={"run_id": str(self._scope.run_id), "code": code},
+        )
+        record_outcome(
+            MODEL_INVOCATIONS_METRIC,
+            "LEASE_LOST",
+            {"provider": self._provider_name, "model": self._model},
+        )
+        lost.set()
 
     async def _settle_response(self, allocation: ModelAllocation, response: ModelResponse) -> None:
         """按响应结算：有收尾信号才算远端确认结束；缺 usage 一律保守保留预占。"""
@@ -1906,12 +2163,32 @@ class PooledModelProvider:
                 call_attempt_id=allocation.call_attempt_id,
                 epoch=allocation.lease_epoch,
                 lease_owner=allocation.lease_owner,
+                routing=allocation.routing,
+                audit=self._take_pending_audit(),
             )
-        except AppError as exc:
+        except (AppError, SQLAlchemyError) as exc:
             logger.warning(
                 "model_call_unknown_mark_failed",
-                extra={"run_id": str(self._scope.run_id), "code": exc.code},
+                extra={
+                    "run_id": str(self._scope.run_id),
+                    "code": exc.code if isinstance(exc, AppError) else type(exc).__name__,
+                },
             )
+
+    def _take_pending_audit(self) -> AuditCallback | None:
+        if not self._pending_audits:
+            return None
+        pending = list(self._pending_audits)
+        self._pending_audits.clear()
+        audit = pending[0] if len(pending) == 1 else None
+
+        async def write(session: Any) -> None:
+            for callback in pending:
+                await callback(session)
+
+        if audit is not None:
+            return audit
+        return write
 
     async def _settle(
         self,
@@ -1933,11 +2210,16 @@ class PooledModelProvider:
                     usage=usage,
                     remote_completion=proof,
                 ),
+                routing=allocation.routing,
+                audit=self._take_pending_audit(),
             )
-        except AppError as exc:
+        except (AppError, SQLAlchemyError) as exc:
             logger.warning(
                 "model_call_settle_failed",
-                extra={"run_id": str(self._scope.run_id), "code": exc.code},
+                extra={
+                    "run_id": str(self._scope.run_id),
+                    "code": exc.code if isinstance(exc, AppError) else type(exc).__name__,
+                },
             )
             record_outcome(
                 MODEL_INVOCATIONS_METRIC,
@@ -2095,6 +2377,9 @@ class ToolCallRecorder:
                     end_time=datetime.now(UTC),
                     latency_ms=event.latency_ms,
                     error_code=event.error_code,
+                    error_message=(
+                        event.outcome.error_message if event.outcome else None
+                    ),
                     business_status=(
                         str(event.outcome.business_status) if event.outcome else None
                     ),
@@ -2134,8 +2419,9 @@ class ToolCallRecorder:
         call_ids = [result.call_id for result in results]
         contents = [result.content for result in results]
         selected = self._select(call_ids, contents)
-        references = await self._persist(call_ids, contents, selected)
-        await self._flush_audit(call_ids, references)
+        references, audit_written = await self._persist(call_ids, contents, selected)
+        if not audit_written:
+            await self._flush_audit(call_ids, references)
         replaced: list[ToolResult] = []
         for result, call_id in zip(results, call_ids, strict=True):
             reference = references.get(call_id)
@@ -2187,16 +2473,24 @@ class ToolCallRecorder:
 
     async def _persist(
         self, call_ids: list[str], contents: list[str], selected: set[int]
-    ) -> dict[str, dict[str, Any]]:
-        """批量落盘。失败**整批回滚**并退化成"这批不外置"（外置是尽力而为，不得让 Run 失败）。"""
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        """批量落盘并尽量把工具审计批插到同一事务；落盘失败回退内联且审计仍单独批写。"""
         if not selected or self._artifacts is None:
-            return {}
+            return {}, False
         payload = [
             (call_ids[index], self._tool_name(call_ids[index]), contents[index]) for index in sorted(selected)
         ]
         try:
             async with get_session_factory()() as session:
-                return await self._artifacts.persist_round_results_with_session(
+
+                async def write_audit(
+                    audit_session: Any, references: Mapping[str, Mapping[str, Any]]
+                ) -> None:
+                    entries = self._audit_entries(call_ids, references)
+                    if entries and self._audit is not None:
+                        await self._write_audit_entries(entries, session=audit_session)
+
+                references = await self._artifacts.persist_round_results_with_session(
                     session,
                     tenant_id=self._context.tenant_id,
                     conversation_id=self._context.conversation_id,
@@ -2205,22 +2499,27 @@ class ToolCallRecorder:
                     results=payload,
                     preview_head_bytes=self._settings.preview_head_bytes,
                     preview_tail_bytes=self._settings.preview_tail_bytes,
+                    before_commit=write_audit,
                 )
-        except Exception as exc:  # noqa: BLE001 —— 退化后正文照旧内联，Run 不受影响
+            self._drop_audit_round(call_ids)
+            return references, True
+        except Exception as exc:  # noqa: BLE001 —— 退化后正文照旧内联，Run 不受失败外置影响
             logger.warning(
                 "tool_round_persist_failed",
                 extra={"run_id": str(self._context.run_id), "error": str(exc)},
             )
-            return {}
+            return {}, False
 
     def _tool_name(self, call_id: str) -> str:
         record = self._round.get(call_id)
         return record.definition.name if record is not None else ""
 
-    async def _flush_audit(self, call_ids: list[str], references: Mapping[str, Mapping[str, Any]]) -> None:
-        """逐条写审计行（带最终 `artifact_id`）并清空本回合缓冲。"""
+    def _audit_entries(
+        self, call_ids: Sequence[str], references: Mapping[str, Mapping[str, Any]]
+    ) -> list[ToolCallAuditEntry]:
+        entries: list[ToolCallAuditEntry] = []
         for call_id in call_ids:
-            record = self._round.pop(call_id, None)
+            record = self._round.get(call_id)
             if record is None or self._audit is None:
                 continue
             reference = references.get(call_id)
@@ -2229,32 +2528,74 @@ class ToolCallRecorder:
             adjudication = adjudication_columns(record.audit)
             merged_diagnostic = merge_adjudication_diagnostic(diagnostic, record.audit)
             diagnostic = dict(merged_diagnostic) if merged_diagnostic is not None else None
-            await self._safe_record_audit(
-                tool_call_id=call_id,
-                tool_name=record.definition.name,
-                tool_kind=_tool_kind(record.definition.name),
-                prepared_args_hash=record.args_hash,
-                args_preview_json=record.args_preview,
-                status=record.status,
-                start_time=record.started_wall,
-                end_time=datetime.now(UTC),
-                latency_ms=record.latency_ms,
-                error_code=record.error_code,
-                artifact_id=uuid.UUID(str(reference["artifact_id"])) if reference else None,
-                business_status=str(outcome.business_status) if outcome else None,
-                failure_layer=str(outcome.failure_layer) if outcome else None,
-                execution_status=(
-                    outcome.execution_status.value if outcome and outcome.execution_status else None
-                ),
-                exit_code=outcome.exit_code if outcome else None,
-                output_truncated=outcome.evidence.output_truncated if outcome else None,
-                evidence_preview=outcome.evidence.preview if outcome else None,
-                retryable=retryable,
-                retry_disposition=retry_disposition,
-                agent_disposition=agent_disposition,
-                diagnostic_json=diagnostic,
-                **adjudication,
+            entries.append(
+                ToolCallAuditEntry(
+                    tool_call_id=call_id,
+                    tool_name=record.definition.name,
+                    tool_kind=_tool_kind(record.definition.name),
+                    prepared_args_hash=record.args_hash,
+                    args_preview_json=record.args_preview,
+                    status=record.status,
+                    start_time=record.started_wall,
+                    end_time=datetime.now(UTC),
+                    latency_ms=record.latency_ms,
+                    error_code=record.error_code,
+                    error_message=(
+                        outcome.error_message if outcome else None
+                    ),
+                    artifact_id=uuid.UUID(str(reference["artifact_id"])) if reference else None,
+                    business_status=str(outcome.business_status) if outcome else None,
+                    failure_layer=str(outcome.failure_layer) if outcome else None,
+                    execution_status=(
+                        outcome.execution_status.value
+                        if outcome and outcome.execution_status else None
+                    ),
+                    exit_code=outcome.exit_code if outcome else None,
+                    output_truncated=outcome.evidence.output_truncated if outcome else None,
+                    evidence_preview=outcome.evidence.preview if outcome else None,
+                    retryable=retryable,
+                    retry_disposition=retry_disposition,
+                    agent_disposition=agent_disposition,
+                    diagnostic_json=diagnostic,
+                    adjudication_decision=adjudication["adjudication_decision"],
+                    adjudicator_ref=adjudication["adjudicator_ref"],
+                    final_command_hash=adjudication["final_command_hash"],
+                    risk_level=adjudication["risk_level"],
+                )
             )
+        return entries
+
+    def _drop_audit_round(self, call_ids: Sequence[str]) -> None:
+        for call_id in call_ids:
+            self._round.pop(call_id, None)
+
+    async def _write_audit_entries(
+        self, entries: Sequence[ToolCallAuditEntry], *, session: Any | None = None
+    ) -> None:
+        if self._audit is None:
+            return
+        if session is not None:
+            outcomes = await self._audit.record_tool_calls(entries, session=session)
+        else:
+            async with get_session_factory()() as owned:
+                async with owned.begin():
+                    outcomes = await self._audit.record_tool_calls(entries, session=owned)
+        for outcome in outcomes:
+            if outcome.error is not None:
+                logger.warning(
+                    "tool_call_audit_entry_failed",
+                    extra={
+                        "run_id": str(self._context.run_id),
+                        "error_type": type(outcome.error).__name__,
+                    },
+                )
+
+    async def _flush_audit(self, call_ids: list[str], references: Mapping[str, Mapping[str, Any]]) -> None:
+        """整批写本回合工具审计行（带最终 `artifact_id`）并清空缓冲。"""
+        entries = self._audit_entries(call_ids, references)
+        self._drop_audit_round(call_ids)
+        if entries:
+            await self._write_audit_entries(entries)
 
 
 def _preview_args(
@@ -2555,6 +2896,7 @@ def _register_other_tools(
         BackgroundTaskToolSet(
             client=task_client,
             context=task_context,
+            draft_reply=request.draft_reply,
             skills=request.skills,
             # Draft 确认卡片是同回合写进会话的 canonical 事件（不是 SSE 临时拼的）。
             session_factory=get_session_factory,
@@ -3078,11 +3420,11 @@ def _agent_runner(
     *,
     mcp_adapter: McpRuntimeAdapter | None = None,
     suspension_slot: SuspensionSlot | None = None,
+    runtime_events: _FlushableEventPort | None = None,
 ) -> AgentRunner:
     hooks = HookPipeline()
     memory_confirmation = memory.confirmation if memory is not None else None
     context = request.run_context
-    locale = execution_defaults_for(request).locale or "zh-CN"
     question = None
     if request.execution_identity is not None and context is not None and context.submission_id is not None:
         question = HumanQuestion(
@@ -3090,8 +3432,9 @@ def _agent_runner(
             request.execution_identity,
             context.submission_id,
             memory_confirmation,
+            flush_pending=runtime_events.flush_pending if runtime_events is not None else None,
             suspension_slot=suspension_slot,
-            locale=locale,
+            locale=execution_defaults_for(request).locale or "zh-CN",
         )
         registry.register(question.definition())
     workspace_sessions = bool(context and process_settings().internal_service_token) and any(
@@ -3116,7 +3459,7 @@ def _agent_runner(
             artifact_root=process_settings().artifact_root,
         ),
         tool_round_results=recorder,
-        runtime_events=request.runtime_events,
+        runtime_events=request.runtime_events if runtime_events is None else runtime_events,
         context_loader=memory.loader if memory is not None else None,
         tool_suspension=question or memory_confirmation,
         event_batch_size=request.event_batch_size,
@@ -3180,6 +3523,11 @@ async def default_executor_factory(
             memory=memory,
             egress=egress,
         )
+        event_port = (
+            flushable_event_port(request.runtime_events)
+            if request.runtime_events is not None
+            else None
+        )
         return AgentRunnerExecutor(
             runner=_agent_runner(
                 request,
@@ -3189,6 +3537,7 @@ async def default_executor_factory(
                 memory,
                 mcp_adapter=mcp,
                 suspension_slot=suspension_slot,
+                runtime_events=event_port,
             ),
             request=request,
             close=stack.aclose,
@@ -3197,6 +3546,7 @@ async def default_executor_factory(
             delta_window=delta_window_from_settings(process_settings()),
             egress=egress,
             cancel_event=cancel_event,
+            event_port=event_port,
         )
     except BaseException:
         await stack.aclose()

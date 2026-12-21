@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -187,10 +188,17 @@ def detail_payload(
     pending_human: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Task 详情 = 摘要 + 设计 §3.4「Task 详情额外字段」+ Timeline + 子任务。"""
-    payload = _payload(
-        task,
-        (len(children), sum(1 for child in children if child.status in TERMINAL_STATUSES)),
-    )
+    statuses = Counter(child.status for child in children)
+    done = sum(statuses[status] for status in TERMINAL_STATUSES)
+    payload = _payload(task, (len(children), done))
+    if children and task.task_type == TaskType.BATCH.value and task.status in TERMINAL_STATUSES:
+        counts = {
+            "total": len(children),
+            "succeeded": statuses[TaskStatus.COMPLETED.value],
+            "failed": statuses[TaskStatus.FAILED.value],
+            "cancelled": statuses[TaskStatus.CANCELLED.value],
+        }
+        payload.update(counts=counts, partial_failure=_partial_failure(task, counts))
     payload.update(
         parent_id=str(task.parent_id) if task.parent_id else None,
         root_id=str(task.root_id) if task.root_id else None,

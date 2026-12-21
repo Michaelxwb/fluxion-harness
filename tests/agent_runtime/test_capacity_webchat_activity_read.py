@@ -55,7 +55,6 @@ from muad_agent_runtime.application.channel_notifications import (
     KIND_RUN_COMPLETED,
     KIND_TASK_RESULT,
     RunNotificationReceipt,
-    task_result_delivery_key,
     write_run_notification,
 )
 from muad_agent_runtime.application.executor import (
@@ -90,6 +89,7 @@ from muad_contracts import (
     RunStatus,
 )
 from muad_contracts.webchat_events import WebchatTaskResultRegistration
+from muad_message_delivery import task_result_key
 from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
@@ -310,9 +310,14 @@ async def _write_notification(
             run=run,
             kind=kind,
             delivery_key=delivery_key or f"probe:{uuid.uuid4()}",
-            delivery_state=delivery_state,
         )
         assert receipt is not None
+        if delivery_state != DELIVERY_NOT_REQUIRED:
+            await session.execute(
+                sa.update(ChannelNotification)
+                .where(ChannelNotification.id == receipt.id)
+                .values(delivery_state=delivery_state)
+            )
         await session.commit()
         return receipt
 
@@ -883,6 +888,52 @@ async def test_b264_read_is_explicit_idempotent_and_independent_from_delivery(
 # --------------------------------------------------------------------------------------
 
 
+async def test_task_result_waits_for_parent_before_allocating_feed_seq(
+    activity_tenant: ActivityTenant,
+) -> None:
+    source = await _seed_task_source(activity_tenant)
+    factory = runtime_db.get_session_factory()
+    async with factory() as parent, factory() as incoming:
+        await parent.scalar(
+            sa.select(Conversation.id)
+            .where(Conversation.id == source.run.conversation_id)
+            .with_for_update()
+        )
+        await parent.scalar(
+            sa.select(RunRecord.id).where(RunRecord.id == source.run.id).with_for_update()
+        )
+        pid = await incoming.scalar(sa.select(sa.func.pg_backend_pid()))
+        registration = WebchatTaskResultRegistration(
+            task_id=source.task_id,
+            run_id=source.run.id,
+            user_id=activity_tenant.platform_user_id,
+            artifact_ids=[source.artifact_id],
+        )
+        task = asyncio.create_task(
+            ChannelNotificationQueryService(incoming).register_task_result(
+                tenant_id=activity_tenant.tenant_id, registration=registration
+            )
+        )
+        try:
+            async with asyncio.timeout(3):
+                while not await parent.scalar(
+                    sa.text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": pid}
+                ):
+                    await asyncio.sleep(0.01)
+            await parent.execute(sa.text("SET LOCAL lock_timeout = '500ms'"))
+            receipt = await write_run_notification(
+                parent, run=source.run, kind=KIND_RUN_COMPLETED, delivery_key="parent-completed"
+            )
+            await parent.commit()
+            result = await task
+            await incoming.commit()
+            assert receipt is not None and result.seq == receipt.seq + 1
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_b264_task_result_inbox_port_verifies_source_and_persists_before_ack(
     client: AsyncClient, activity_tenant: ActivityTenant, activity_db: dict[str, str]
 ):
@@ -914,7 +965,7 @@ async def test_b264_task_result_inbox_port_verifies_source_and_persists_before_a
         await side_engine.dispose()
     assert row.id == uuid.UUID(receipt["notification_id"]) and row.seq == 1
     assert row.kind == KIND_TASK_RESULT
-    assert row.delivery_key == task_result_delivery_key(source.task_id)
+    assert row.delivery_key == task_result_key(source.task_id)
     assert row.delivery_state == DELIVERY_NOT_REQUIRED and row.read_at is None
     assert [uuid.UUID(str(value)) for value in row.artifact_ids] == [source.artifact_id]
     assert row.event_id == source.receipt_event_id

@@ -166,6 +166,7 @@ async def test_e401_pipeline_closes_real_reply_on_wait_or_task_accept(
         catalog,
         [("run.created", {}), ("model.started", {}), (terminal, data)],
         expect=expected,
+        wait_finished=True,
     )
     streams = [frame for frame in frames if frame.get("body", {}).get("msgtype") == "stream"]
     assert any("思考中" in frame_text(frame) for frame in streams)
@@ -180,7 +181,12 @@ async def test_e401_pipeline_eof_is_failure_and_closes_reply(
     catalog: MessageCatalog,
 ):
     frames = await _run_once(
-        adapter, probe, catalog, [("run.created", {}), ("model.started", {})], expect="服务暂时中断"
+        adapter,
+        probe,
+        catalog,
+        [("run.created", {}), ("model.started", {})],
+        expect="服务暂时中断",
+        wait_finished=True,
     )
     streams = [frame for frame in frames if frame.get("body", {}).get("msgtype") == "stream"]
     assert streams[-1]["body"]["stream"]["finish"] is True
@@ -801,3 +807,14 @@ async def test_b402_a_finish_that_never_succeeds_stays_reported_not_silently_clo
         await reply.finish()
 
     assert reply._closed is False  # noqa: SLF001 - 收尾没成功就不算关闭
+
+
+async def test_status_receipt_finishes_once_and_late_text_is_independent() -> None:
+    sdk = Sdk()
+    reply = ReplySession(client=lambda: sdk, reply_ref="ref", stream_id="stream")
+    await reply.update_status("working")
+    await reply.reply_once("done")
+    await reply.finish()
+    await reply.send("late")
+    assert sdk.frames == [("ref", "stream", "working", False), ("ref", "stream", "done", True)]
+    assert sdk.replied_texts == [("ref", "late")]

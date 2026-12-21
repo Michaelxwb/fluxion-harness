@@ -8,16 +8,19 @@ is responsible for masking credential-shaped keys before writing the artifact.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
+
+from muad_common.task_delivery import business_status, delivery_summary
 
 from ..infrastructure.repositories.execution_export_repository import (
     ExecutionExportBundle,
     ExportSection,
 )
 from .audit_query_service import format_console_time
-from .execution_diagnosis import Diagnosis, service_for
+from .execution_diagnosis import Diagnosis, service_for, task_event_evidence
 
 SCHEMA_VERSION = 1
 SUPPLEMENTAL_SECTIONS = (
@@ -76,11 +79,20 @@ def _duration_ms(start: Any, end: Any) -> int | None:
 
 
 def _summary(
-    bundle: ExecutionExportBundle, diagnosis: Diagnosis, timeline: list[dict[str, Any]]
+    bundle: ExecutionExportBundle,
+    diagnosis: Diagnosis,
+    timeline: list[dict[str, Any]],
+    projected_models: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     record = bundle.record
-    models = _section_rows(bundle, "runtime.model_invocation_audit")
-    tools = _section_rows(bundle, "runtime.tool_call_audit")
+    if projected_models is None:
+        projected_models = _project_model_calls(bundle)
+    counted_models = [
+        row
+        for row in projected_models
+        if row["scope"] == ("TASK" if bundle.kind == "TASK" else "RUN")
+    ]
+    tools = bundle.calls.tools
     egress = _section_rows(bundle, "runtime.egress_audit")
     operations = _section_rows(bundle, "runtime.tool_operation")
     tasks = _section_rows(bundle, "task.task_execution")
@@ -98,7 +110,7 @@ def _summary(
         timing["seconds_before_absolute_deadline"] = round(gap, 3)
         timing["ended_before_absolute_deadline"] = gap > 0
     slow: list[dict[str, Any]] = []
-    for row in models:
+    for row in counted_models:
         latency = _int(row.get("latency_ms"))
         if latency is not None:
             slow.append(
@@ -108,6 +120,8 @@ def _summary(
                     "duration_ms": latency,
                     "status": row.get("status"),
                     "error_code": row.get("error_code"),
+                    "scope": row["scope"],
+                    "scope_basis": row["scope_basis"],
                 }
             )
     for row in tools:
@@ -135,19 +149,44 @@ def _summary(
                 }
             )
     slow.sort(key=lambda item: item["duration_ms"], reverse=True)
+    scope_counts = Counter(str(row["scope"]) for row in projected_models)
+    basis_counts = Counter(str(row["scope_basis"]) for row in projected_models)
     return {
+        "calls_partial": bundle.calls.incomplete
+        or bool(bundle.truncation.get("truncated") or bundle.warnings),
         "event_count": len(timeline),
-        "model_call_count": len(models),
+        "model_call_count": len(counted_models),
         "tool_call_count": len(tools),
         "egress_call_count": len(egress),
         "operation_count": len(operations),
         "task_count": len(tasks),
         "failure_count": len(diagnosis.contributing_failures) + (1 if diagnosis.primary_failure else 0),
-        "retry_count": sum(1 for row in models if row.get("status") == "RETRY"),
-        "total_model_latency_ms": sum(_int(row.get("latency_ms")) or 0 for row in models),
+        "retry_count": sum(1 for row in counted_models if row.get("status") == "RETRY"),
+        "total_model_latency_ms": sum(_int(row.get("latency_ms")) or 0 for row in counted_models),
         "total_tool_latency_ms": sum(_int(row.get("latency_ms")) or 0 for row in tools),
         "timing": timing,
         "slowest_steps": slow[:5],
+        "model_call_scope": {
+            "basis": (
+                "Run aggregates count only model calls with scope=RUN; model_calls retains "
+                "all rows with scope and scope_basis. TASK exports keep their own execution scope."
+            ),
+            "limitations": [
+                "model_invocation_audit has no workload/scope column; classification uses "
+                "explicit memory-job attribution, dedicated model-call events, then run end_time "
+                "vs audit create_time, otherwise defaults to RUN",
+                "create_time is the audit write timestamp, not the exact model call start time",
+                "BACKGROUND is only a model-pool scheduling class and never classifies POST_RUN "
+                "by itself (run summary compression and post-run memory consolidation both use it)",
+                "post-run calls without explicit attribution and outside the run end_time bound "
+                "cannot be distinguished and remain visible in model_calls",
+            ],
+            "scope_counts": {
+                key: scope_counts.get(key, 0)
+                for key in ("RUN", "POST_RUN", "TASK")
+            },
+            "scope_basis_counts": dict(sorted(basis_counts.items())),
+        },
     }
 
 
@@ -279,8 +318,7 @@ def _finalization(bundle: ExecutionExportBundle) -> dict[str, Any] | None:
 def _timeline(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
     if bundle.kind == "TASK":
         task_rows = _section_rows(bundle, "task.task_event")
-        if task_rows:
-            return _task_event_timeline(bundle, list(task_rows))
+        return _task_event_timeline(bundle, list(task_rows))
     rows = _section_rows(bundle, "runtime.canonical_event")
     events: list[dict[str, Any]] = []
     previous = None
@@ -338,7 +376,8 @@ def _task_event_timeline(
         if previous and current:
             interval = max(0, int((current - previous).total_seconds() * 1000))
         previous = current
-        error_code = payload.get("error_code")
+        error_code = _mapping(payload.get("outcome")).get("error_code") or payload.get("error_code")
+        evidence = task_event_evidence(payload)
         text = payload.get("text") if isinstance(payload.get("text"), str) else None
         events.append(
             {
@@ -349,6 +388,11 @@ def _task_event_timeline(
                 "interval_ms": interval,
                 "status": payload.get("status") or payload.get("state"),
                 "error_code": error_code,
+                "source_error_code": evidence.get("source_error_code"),
+                "failure_layer": evidence.get("failure_layer"),
+                "exit_code": evidence.get("exit_code"),
+                "output_truncated": evidence.get("output_truncated"),
+                "evidence_preview": evidence.get("evidence_preview"),
                 "service": service_for(
                     "EVENT",
                     str(error_code or "") or None,
@@ -365,23 +409,125 @@ def _task_event_timeline(
     return events
 
 
+_RUN_MODEL_EVENT_TYPES = frozenset(
+    {"model.started", "model.completed", "MODEL_CALL_STARTED", "MODEL_CALL_COMPLETED"}
+)
+_MEMORY_EVENT_TYPES = frozenset(
+    {"MEMORY_CONSOLIDATED", "MEMORY_CONSOLIDATION", "MEMORY_CONSOLIDATION_CALL"}
+)
+_ACTIVE_RUN_STATUSES = frozenset(
+    {"CREATED", "RUNNING", "WAITING_TOOL", "WAITING_INPUT", "QUEUED", "WAITING"}
+)
+
+
+def _event_model_ids(bundle: ExecutionExportBundle) -> tuple[set[str], set[str]]:
+    run_ids: set[str] = set()
+    memory_ids: set[str] = set()
+    for row in _section_rows(bundle, "runtime.canonical_event"):
+        event_type = str(row.get("event_type") or "")
+        payload = _mapping(row.get("payload_json"))
+        audit_id = payload.get("model_audit_id")
+        if not isinstance(audit_id, str) or not audit_id:
+            continue
+        if event_type in _MEMORY_EVENT_TYPES:
+            memory_ids.add(audit_id)
+        elif event_type in _RUN_MODEL_EVENT_TYPES:
+            run_ids.add(audit_id)
+    return run_ids, memory_ids
+
+
+def _explicit_row_scope(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Read only explicit attribution columns if a bundle provides them."""
+    for key in ("owner_type", "owner_kind", "call_owner_type"):
+        value = row.get(key)
+        if not isinstance(value, str):
+            continue
+        normalized = value.strip().upper()
+        if normalized in {"MEMORY_JOB", "MEMORY_CONSOLIDATION", "POST_RUN"}:
+            return "POST_RUN", "WORKLOAD"
+        if normalized in {"RUN", "MAIN", "SUMMARY"}:
+            return "RUN", "WORKLOAD"
+    owner = row.get("call_owner") or row.get("owner")
+    if isinstance(owner, Mapping):
+        kind = owner.get("kind")
+        if isinstance(kind, str):
+            normalized = kind.strip().upper()
+            if normalized in {"MEMORY_JOB", "MEMORY_CONSOLIDATION", "POST_RUN"}:
+                return "POST_RUN", "WORKLOAD"
+            if normalized in {"RUN", "MAIN", "SUMMARY"}:
+                return "RUN", "WORKLOAD"
+    return None, None
+
+
+def _model_scope(
+    bundle: ExecutionExportBundle,
+    row: Mapping[str, Any],
+    *,
+    run_event_ids: set[str],
+    memory_event_ids: set[str],
+    run_ended: bool,
+    end_time: datetime | None,
+) -> tuple[str, str]:
+    if bundle.kind == "TASK":
+        return "TASK", "TASK_EXECUTION"
+    audit_id = str(row.get("id") or "")
+    if audit_id and audit_id in memory_event_ids:
+        return "POST_RUN", "DEDICATED_EVENT"
+    explicit_scope, explicit_basis = _explicit_row_scope(row)
+    if explicit_scope == "POST_RUN":
+        return explicit_scope, explicit_basis or "WORKLOAD"
+    if audit_id and audit_id in run_event_ids:
+        return "RUN", "DEDICATED_EVENT"
+    if explicit_scope == "RUN":
+        return "RUN", explicit_basis or "WORKLOAD"
+    created = _parse_time(row.get("create_time"))
+    if run_ended and end_time is not None and created is not None:
+        return ("POST_RUN" if created > end_time else "RUN"), "RUN_END_TIME"
+    return "RUN", "DEFAULT_RUN_UNKNOWN"
+
+
+def _project_model_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
+    """Single projection consumed by model_calls and every Run summary aggregate."""
+    run_event_ids: set[str] = set()
+    memory_event_ids: set[str] = set()
+    if bundle.kind == "RUN":
+        run_event_ids, memory_event_ids = _event_model_ids(bundle)
+    record = bundle.record
+    end_time = _parse_time(record.get("end_time") or record.get("finished_at"))
+    status = str(record.get("status") or "").upper()
+    run_ended = end_time is not None and status not in _ACTIVE_RUN_STATUSES
+    projected: list[dict[str, Any]] = []
+    for row in bundle.calls.models:
+        scope, basis = _model_scope(
+            bundle,
+            row,
+            run_event_ids=run_event_ids,
+            memory_event_ids=memory_event_ids,
+            run_ended=run_ended,
+            end_time=end_time,
+        )
+        projected.append(
+            {
+                "audit_id": str(row.get("id")),
+                "occurred_at": _time_text(row.get("create_time")),
+                "provider": row.get("provider"),
+                "model": row.get("model"),
+                "attempt": row.get("attempt"),
+                "status": row.get("status"),
+                "retry_reason": row.get("retry_reason"),
+                "error_code": row.get("error_code"),
+                "input_tokens": row.get("input_tokens"),
+                "output_tokens": row.get("output_tokens"),
+                "latency_ms": row.get("latency_ms"),
+                "scope": scope,
+                "scope_basis": basis,
+            }
+        )
+    return projected
+
+
 def _model_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
-    return [
-        {
-            "audit_id": str(row.get("id")),
-            "occurred_at": _time_text(row.get("create_time")),
-            "provider": row.get("provider"),
-            "model": row.get("model"),
-            "attempt": row.get("attempt"),
-            "status": row.get("status"),
-            "retry_reason": row.get("retry_reason"),
-            "error_code": row.get("error_code"),
-            "input_tokens": row.get("input_tokens"),
-            "output_tokens": row.get("output_tokens"),
-            "latency_ms": row.get("latency_ms"),
-        }
-        for row in _section_rows(bundle, "runtime.model_invocation_audit")
-    ]
+    return _project_model_calls(bundle)
 
 
 def _tool_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
@@ -413,7 +559,7 @@ def _tool_calls(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
             "final_command_hash": row.get("final_command_hash"),
             "adjudication_detail": _adjudication_detail(row.get("diagnostic_json")),
         }
-        for row in _section_rows(bundle, "runtime.tool_call_audit")
+        for row in bundle.calls.tools
     ]
 
 
@@ -575,6 +721,118 @@ def _supplemental(bundle: ExecutionExportBundle) -> dict[str, Any]:
     }
 
 
+def _task_event_failure_evidence(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
+    failures: list[dict[str, Any]] = []
+    for row in _section_rows(bundle, "task.task_event"):
+        payload = _mapping(row.get("payload_json"))
+        evidence = task_event_evidence(payload)
+        if (
+            row.get("event_type") not in {"FAILED", "DEADLINE_EXCEEDED", "DELIVERY_FAILED"}
+            and not evidence.get("error_code")
+        ):
+            continue
+        if not any(
+            evidence.get(key) not in (None, "")
+            for key in (
+                "error_code",
+                "source_error_code",
+                "error_message",
+                "failure_layer",
+                "exit_code",
+                "evidence_preview",
+            )
+        ):
+            continue
+        failures.append(
+            {
+                "source": "TASK_EVENT",
+                "task_id": str(row.get("entity_id")) if row.get("entity_id") else None,
+                "event_type": row.get("event_type"),
+                "seq": row.get("seq"),
+                "occurred_at": _time_text(row.get("create_time")),
+                **evidence,
+            }
+        )
+    return failures
+
+
+_CONFIRMED_TOOL_FAILURES = frozenset({"FAILED", "TIMED_OUT", "DENIED"})
+_CONFIRMED_FAILURE_LAYERS = frozenset({"TOOL", "CONTENT"})
+
+
+def _tool_failure_evidence(bundle: ExecutionExportBundle) -> list[dict[str, Any]]:
+    """Project confirmed tool-audit failures without importing Runtime application code."""
+    failures: list[dict[str, Any]] = []
+    for row in bundle.calls.tools:
+        if (
+            str(row.get("business_status") or "") not in _CONFIRMED_TOOL_FAILURES
+            or str(row.get("failure_layer") or "") not in _CONFIRMED_FAILURE_LAYERS
+        ):
+            continue
+        failures.append(
+            {
+                "source": "TOOL_CALL_AUDIT",
+                "tool": row.get("tool_name"),
+                "tool_call_id": row.get("tool_call_id"),
+                "status": row.get("status"),
+                "business_status": row.get("business_status"),
+                "failure_layer": row.get("failure_layer"),
+                "error_code": row.get("error_code"),
+                "error_message": row.get("error_message"),
+                "exit_code": row.get("exit_code"),
+                "output_truncated": row.get("output_truncated"),
+                "diagnostic": row.get("diagnostic_json") or row.get("diagnostic"),
+                "evidence_preview": row.get("evidence_preview"),
+                "retryable": row.get("retryable"),
+                "retry_disposition": row.get("retry_disposition"),
+                "agent_disposition": row.get("agent_disposition"),
+                "occurred_at": _time_text(
+                    row.get("create_time") or row.get("start_time")
+                ),
+            }
+        )
+    return failures
+
+
+def _failure_identity(item: Mapping[str, Any]) -> tuple[str, ...]:
+    tool_call_id = item.get("tool_call_id")
+    if isinstance(tool_call_id, str) and tool_call_id:
+        return ("tool_call_id", tool_call_id)
+    return (
+        "fallback",
+        str(item.get("source") or ""),
+        str(item.get("task_id") or ""),
+        str(item.get("event_type") or ""),
+        str(item.get("seq") or ""),
+        str(item.get("tool") or ""),
+        str(item.get("error_code") or ""),
+    )
+
+
+def _merge_failure_evidence(
+    existing: Sequence[Any],
+    tool_failures: Sequence[dict[str, Any]],
+    task_failures: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    index: dict[tuple[str, ...], int] = {}
+    for raw in (*existing, *tool_failures, *task_failures):
+        if not isinstance(raw, Mapping):
+            continue
+        item = dict(raw)
+        key = _failure_identity(item)
+        position = index.get(key)
+        if position is None:
+            index[key] = len(merged)
+            merged.append(item)
+            continue
+        current = merged[position]
+        for field, value in item.items():
+            if current.get(field) in (None, "") and value not in (None, ""):
+                current[field] = value
+    return merged
+
+
 def _data_quality(bundle: ExecutionExportBundle, finalization: Mapping[str, Any] | None) -> dict[str, Any]:
     db_complete = not bundle.warnings
     export_truncated = bool(bundle.truncation.get("truncated"))
@@ -595,18 +853,38 @@ def build_report(
     timeline = _timeline(bundle)
     tasks = _tasks(bundle)
     execution = _execution(bundle)
+    projected_model_calls = _project_model_calls(bundle)
     execution["outcome"] = diagnosis.outcome
+    if bundle.kind == "TASK":
+        result = _mapping(bundle.record.get("result_json"))
+        execution["result_status"] = business_status(result.get("result_status"))
+        messages = _section_rows(bundle, "task.final_messages")
+        summary = delivery_summary(messages, has_outputs=bool(messages and messages[0].get("artifact_count")))
+        execution["delivery_summary"] = summary.model_dump(mode="json")
+        execution["delivery_status"] = summary.status
     finalization = execution.get("finalization")
-    failure_evidence = _mapping((finalization or {}).get("business_failure_evidence"))
+    failure_evidence = dict(_mapping((finalization or {}).get("business_failure_evidence")))
+    tool_failures = _tool_failure_evidence(bundle)
+    task_failures = _task_event_failure_evidence(bundle)
+    existing_failures = _list(failure_evidence.get("failures"))
+    if existing_failures or tool_failures or task_failures:
+        failures = _merge_failure_evidence(existing_failures, tool_failures, task_failures)
+        failure_evidence["failures"] = failures
+        if not failure_evidence.get("last_failure") and failures:
+            failure_evidence["last_failure"] = failures[-1]
+        if execution.get("status") == "COMPLETED":
+            failure_evidence["decisive_failure"] = None
+        else:
+            failure_evidence.setdefault("decisive_failure", None)
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": format_console_time(datetime.now(UTC)),
         "locale": locale,
         "execution": execution,
-        "summary": _summary(bundle, diagnosis, timeline),
+        "summary": _summary(bundle, diagnosis, timeline, projected_model_calls),
         "diagnosis": diagnosis.as_dict(),
         "timeline": timeline,
-        "model_calls": _model_calls(bundle),
+        "model_calls": projected_model_calls,
         "tool_calls": _tool_calls(bundle),
         "egress_calls": _egress_calls(bundle),
         "operations": _operations(bundle),

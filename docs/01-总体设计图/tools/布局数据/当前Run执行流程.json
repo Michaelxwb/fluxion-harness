@@ -1,0 +1,320 @@
+{
+  "name": "当前Run执行流程",
+  "size": [
+    1400,
+    1160
+  ],
+  "nodes": {
+    "s1": {
+      "rect": [
+        55,
+        105,
+        850,
+        100
+      ],
+      "label": "Gateway 提交 / Runtime 受理（PG 写事务）",
+      "lines": [
+        "Gateway 校验身份后 POST /v1/runs；Console 取定义/设置/凭据",
+        "PG 事务：Run + 完整快照 JSONB + Submission + 2 次 seq + 会话/计数",
+        "Redis 唤醒发布 await；首事件/RUN_CREATED/RUN_STAGE 入队"
+      ],
+      "state": false,
+      "tone": "active",
+      "step": "1",
+      "group": "main"
+    },
+    "s2": {
+      "rect": [
+        55,
+        223,
+        850,
+        100
+      ],
+      "label": "历史装配 / 执行器准备 / 初始压缩",
+      "lines": [
+        "load_history 多查询 + 摘要/恢复选项缺索引；快照整行读",
+        "初始摘要模型调用 21.7s（外部模型耗时，不是 PG 时间）",
+        "写 CONTEXT_SUMMARY + CONTEXT_COMPACTED；领取执行权"
+      ],
+      "state": false,
+      "tone": "active",
+      "step": "2",
+      "group": "main"
+    },
+    "s3": {
+      "rect": [
+        55,
+        341,
+        850,
+        100
+      ],
+      "label": "每回合模型控制（PG 3 个短事务）",
+      "lines": [
+        "select → reserve → settle：每次约 15–25 SQL，更新容量/dispatch/lease 热行",
+        "195 次模型调用 ≈ 585 事务 / ~4,000 SQL；长调用另加 renew",
+        "耗时点：容量热行锁竞争（并发下放大）+ 持续消耗 PG 连接"
+      ],
+      "state": false,
+      "tone": "failure",
+      "step": "3",
+      "group": "main"
+    },
+    "s4": {
+      "rect": [
+        55,
+        459,
+        850,
+        100
+      ],
+      "label": "外部模型网关调用（外部耗时主体）",
+      "lines": [
+        "实测 801.6s / 40.8% wall；P50 3.23s · P95 8.80s · max 21.73s",
+        "195 次（194 主循环 + 1 次摘要 21.7s）；累计输入 18.66M tokens",
+        "稳态上下文约 10 万输入 tokens/次；这项不会被 PG/Redis 优化压缩"
+      ],
+      "state": false,
+      "tone": "external",
+      "step": "4",
+      "group": "main"
+    },
+    "s5": {
+      "rect": [
+        55,
+        577,
+        850,
+        100
+      ],
+      "label": "回合事件逐条持久化（最大事务放大）",
+      "lines": [
+        "MODEL_CALL_* / ASSISTANT_TURN / TOOL_CALL_* / CONTEXT_COMPACTED = 1,186 条",
+        "低并发逐事件 await → ≈1,186 批事务 / ~7,100 SQL（跨 Run 才能摊薄）",
+        "每批 3 源行锁 + PG 时钟 + 更新含索引 update_time + INSERT"
+      ],
+      "state": false,
+      "tone": "failure",
+      "step": "5",
+      "group": "main"
+    },
+    "s6": {
+      "rect": [
+        55,
+        695,
+        850,
+        100
+      ],
+      "label": "工具执行：draft / workspace / skill / egress（外部工作主体）",
+      "lines": [
+        "实测 1,095.5s / 55.7% wall；P50 1.61s · P95 22.19s · max 103.7s",
+        "174 execute：draft 94（751s）/ workspace 78 / skill 2；240 egress（66.3s）",
+        "5 次 draft 约 100s；7 次工具 ≥60s 合计 642s（真实脚本/沙箱工作）"
+      ],
+      "state": false,
+      "tone": "external",
+      "step": "6",
+      "group": "main"
+    },
+    "s7": {
+      "rect": [
+        55,
+        813,
+        850,
+        100
+      ],
+      "label": "回合收口：workspace/draft 事务、审计、checkpoint、压缩",
+      "lines": [
+        "draft guard 长事务 94 次累计 751s；workspace 生命周期 ~964 tx / ~1,660 SQL",
+        "审计 628 单行事务（model 195 + tool 193 + egress 240）；每条独立 commit",
+        "checkpoint ~195 tx / ~2,000 SQL + 3 锁；CONTEXT_COMPACTED 194 条（34 零变化）"
+      ],
+      "state": false,
+      "tone": "failure",
+      "step": "7",
+      "group": "main"
+    },
+    "s8": {
+      "rect": [
+        55,
+        931,
+        850,
+        100
+      ],
+      "label": "终态收尾：finalize + 通知 + 后置事件",
+      "lines": [
+        "终态事务 25+ 条 SQL（Run CAS/计数/事件/通知/记忆入队/会话活动）",
+        "Redis 唤醒+通知；LEARNING_SIGNAL/MEMORY_CONSOLIDATED；结果 SUCCEEDED",
+        "全 Run 估算 ~3,500 PG 事务 / ~15,000 SQL；模型+工具占 96.4% wall"
+      ],
+      "state": false,
+      "tone": "active",
+      "step": "8",
+      "group": "main"
+    }
+  },
+  "groups": {
+    "main": {
+      "rect": [
+        30,
+        62,
+        900,
+        1010
+      ],
+      "title": "主执行链路"
+    },
+    "side": {
+      "rect": [
+        950,
+        62,
+        420,
+        590
+      ],
+      "title": "关键耗时点与量化"
+    },
+    "compare": {
+      "rect": [
+        950,
+        662,
+        420,
+        410
+      ],
+      "title": "优化前后差距（同一真实样例）"
+    }
+  },
+  "edges": [
+    {
+      "from": "s1",
+      "to": "s2",
+      "points": [
+        [
+          480,
+          208
+        ],
+        [
+          480,
+          223
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s2",
+      "to": "s3",
+      "points": [
+        [
+          480,
+          326
+        ],
+        [
+          480,
+          341
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s3",
+      "to": "s4",
+      "points": [
+        [
+          480,
+          444
+        ],
+        [
+          480,
+          459
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s4",
+      "to": "s5",
+      "points": [
+        [
+          480,
+          562
+        ],
+        [
+          480,
+          577
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s5",
+      "to": "s6",
+      "points": [
+        [
+          480,
+          680
+        ],
+        [
+          480,
+          695
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s6",
+      "to": "s7",
+      "points": [
+        [
+          480,
+          798
+        ],
+        [
+          480,
+          813
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s7",
+      "to": "s8",
+      "points": [
+        [
+          480,
+          916
+        ],
+        [
+          480,
+          931
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s7",
+      "to": "s3",
+      "points": [
+        [
+          905,
+          863
+        ],
+        [
+          924,
+          863
+        ],
+        [
+          924,
+          391
+        ],
+        [
+          905,
+          391
+        ]
+      ],
+      "label": "",
+      "both": false
+    }
+  ]
+}

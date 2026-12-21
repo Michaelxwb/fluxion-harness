@@ -135,7 +135,6 @@ def _build_resources(settings: SharedSettings) -> ConnectorResources:
         leases=leases,
         batch=connector.connector_outbound_batch,
         max_age_sec=connector.connector_command_max_age_sec,
-        max_attempts=connector.connector_command_max_attempts,
     )
     holder: dict[str, ConnectorRuntime] = {}
     snapshot = BotSnapshotCache(

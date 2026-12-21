@@ -101,7 +101,7 @@ def _wait_dispatch(moment: datetime) -> Any:
     )
 
 
-def _claimable_conditions(moment: datetime) -> tuple[Any, ...]:
+def _claimable_conditions(moment: Any) -> tuple[Any, ...]:
     """可 claim 条件：`task_queue_depth` 与 claim 本身共用同一口径。
 
     `deadline_at > moment` 是 2026-10-06 评审 #8 补上的一格：此前 claim 完全不看
@@ -200,7 +200,7 @@ def _queue_order() -> tuple[Any, ...]:
     )
 
 
-async def _claimable_depth(session: AsyncSession, moment: datetime) -> int:
+async def _claimable_depth(session: AsyncSession, moment: Any) -> int:
     depth = await session.scalar(
         select(sa.func.count())
         .select_from(TaskExecution)
@@ -245,9 +245,9 @@ class TaskClaimer:
         return task
 
     async def sample_queue_depth(self, *, now: datetime | None = None) -> int:
-        """周期采样可领取深度；与领取事务独立，失败不伪造零值。"""
+        """周期采样可领取深度；单语句合并 PG 时钟，与领取事务独立，失败不伪造零值。"""
+        moment = now if now is not None else sa.func.statement_timestamp()
         async with self._session_factory() as session:
-            moment = now if now is not None else await database_now(session)
             depth = await _claimable_depth(session, moment)
         record_gauge(TASK_QUEUE_DEPTH_METRIC, float(depth))
         return depth

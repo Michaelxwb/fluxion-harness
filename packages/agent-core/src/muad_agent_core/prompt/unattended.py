@@ -39,6 +39,13 @@ UNATTENDED_CONTRACT = """Unattended scheduled run:
 - Your final reply is the deliverable the user will read.
 - Use record_result(no_change) when nothing changed; the platform then suppresses the text
   message while still delivering attachments.
+- Check exits and business results. If fresh data is unavailable, stop the report and
+  record_result(blocked). Do not substitute earlier files without permission. Reusing
+  a layout excludes data. Cite authorized sources and gaps. A successful empty query is a valid result.
+- Use requested dates over reference days. Check start < end. Compute epoch_ms from
+  offset dates. Stop on conflicts. Use actual query and generation times.
+- Only final files go in $SKILL_OUTPUT_DIR. Report registration failures.
+  The host sends files. Never claim receipt.
 - If blocked, state the blocker and what you already tried.
 - Do not ask for facts the platform already knows (dates, customers, paths).
 - Do not output NO_REPLY or internal error codes/tokens."""
@@ -154,13 +161,13 @@ def render_scheduled_turn_prompt(
     header = f"[schedule:{job_id}] {prompt}" if not name else f"[schedule:{job_id} {name}] {prompt}"
     lines = [
         header,
-        f"Current time: {local_at.isoformat(timespec='seconds')} ({zone.key})",
+        f"Scheduled time: {local_at.isoformat(timespec='seconds')} ({zone.key})",
         f"Reference UTC: {utc_at.isoformat(timespec='seconds')}",
     ]
     if window is not None:
         start = window.start.astimezone(zone).isoformat(timespec="seconds")
         end = window.end.astimezone(zone).isoformat(timespec="seconds")
-        lines.append(f"Window: {start} ~ {end}")
+        lines.append(f"Reference day: {start} ~ {end}")
     sections = ["\n".join(lines), UNATTENDED_CONTRACT]
     if previous_result is not None and _has_content(previous_result):
         sections.append(

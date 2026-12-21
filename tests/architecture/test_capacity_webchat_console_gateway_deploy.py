@@ -336,6 +336,14 @@ def test_console_image_builds_the_frontend_and_serves_it_from_the_same_image() -
     build_commands = _runtime_commands(build_stages[0])
     assert "RUN npm run build" in build_commands, "构建阶段必须跑真实前端构建命令"
     assert any(command.startswith("COPY apps/console-platform/frontend/") for command in build_commands)
+    dockerignore = {
+        line.strip().rstrip("/")
+        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    assert "apps/console-platform/frontend" not in dockerignore, (
+        "Console Dockerfile 需要从构建上下文 COPY 前端源码，.dockerignore 不能排除该目录"
+    )
 
     runtime_base, _ = stages[-1]
     assert not runtime_base.startswith("node:"), "运行阶段不得基于 Node 镜像"

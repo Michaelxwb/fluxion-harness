@@ -1,5 +1,6 @@
 """Immediate read TTL is authoritative; cleanup uses the same atomic writer."""
 
+import sqlalchemy as sa
 from muad_api import AppError
 from muad_contracts.memory import MemoryRetirementReason, memory_hash
 from muad_logging import get_logger
@@ -24,7 +25,10 @@ async def expire_memories(factory: SessionFactory, *, scope_limit: int = 16) -> 
         scopes = (
             await session.execute(
                 select(UserMemory.tenant_id, UserMemory.user_id)
-                .where(UserMemory.is_deleted.is_(False), UserMemory.expires_at <= func.statement_timestamp())
+                .where(
+                    ((UserMemory.is_deleted) == sa.false()),
+                    UserMemory.expires_at <= func.statement_timestamp(),
+                )
                 .distinct()
                 .order_by(UserMemory.tenant_id, UserMemory.user_id)
                 .limit(scope_limit)
@@ -51,17 +55,19 @@ async def _expire_scope(factory: SessionFactory, context: MemoryWriteContext) ->
         await MemoryService.lock_scope(session, context)
         now = await database_now(session)
         rows = list(
-            await session.scalars(
-                select(UserMemory)
-                .where(
-                    UserMemory.tenant_id == context.tenant_id,
-                    UserMemory.user_id == context.user_id,
-                    UserMemory.is_deleted.is_(False),
-                    UserMemory.expires_at <= now,
+            (
+                await session.execute(
+                    select(UserMemory.id, UserMemory.memory_key, UserMemory.version)
+                    .where(
+                        UserMemory.tenant_id == context.tenant_id,
+                        UserMemory.user_id == context.user_id,
+                        ((UserMemory.is_deleted) == sa.false()),
+                        UserMemory.expires_at <= now,
+                    )
+                    .order_by(UserMemory.memory_key)
+                    .limit(1000)
                 )
-                .order_by(UserMemory.memory_key)
-                .limit(1000)
-            )
+            ).all()
         )
         if rows:
             command = MemoryCommand(

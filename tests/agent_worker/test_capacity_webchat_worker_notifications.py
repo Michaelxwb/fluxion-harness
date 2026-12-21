@@ -31,7 +31,6 @@
 
 from __future__ import annotations
 
-import json
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict, dataclass
@@ -57,11 +56,8 @@ from muad_agent_runtime.infrastructure.models.runtime import (
 from muad_agent_worker.application.delivery_routes import WEBCHAT_CHANNEL, upsert_delivery_route
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.task_events import EntityType
-from muad_agent_worker.delivery.client import (
-    HttpDeliveryClient,
-    HttpWebchatInboxClient,
-)
-from muad_agent_worker.delivery.records import DeliveryKind, DeliveryState, execution_delivery_key
+from muad_agent_worker.delivery.client import HttpWebchatInboxClient
+from muad_agent_worker.delivery.records import DeliveryKind, DeliveryState
 from muad_agent_worker.delivery.service import DeliveryLoop
 from muad_agent_worker.infrastructure import db as worker_db
 from muad_agent_worker.infrastructure.db import get_session_factory
@@ -88,9 +84,9 @@ from muad_contracts import (
     TaskStatus,
 )
 from muad_contracts.platform_settings import default_platform_settings, parse_platform_settings
+from muad_message_delivery import execution_final_key
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from agent_worker.helpers import DELIVERED_ENVELOPE
 from tests.acceptance.runtime.conftest import _Server
 
 pytestmark = pytest.mark.integration
@@ -411,7 +407,7 @@ async def _seed_offline_task(
                 execution_id=task_id,
                 delivery_route_id=route_id,
                 delivery_kind=str(DeliveryKind.PUSH),
-                delivery_key=execution_delivery_key(task_id),
+                delivery_key=execution_final_key(task_id),
                 status=str(DeliveryState.PENDING),
                 attempt_count=0,
             )
@@ -503,13 +499,11 @@ def _delivery_loop(
     isolated: IsolatedWorker,
     client: httpx.AsyncClient,
     *,
-    gateway: Any | None = None,
     inbox_url: str | None = None,
 ) -> DeliveryLoop:
-    """一条真实投递循环：Gateway 出站默认禁用（WEBCHAT 不得走 socket 写入）。"""
+    """一条真实投递循环：外部目标不再由 Worker 发送。"""
     return DeliveryLoop(
         isolated.factory,
-        gateway if gateway is not None else _ForbiddenGatewayClient(),
         _worker_settings(),
         settings_client=_TaskSettingsClient(),
         webchat_inbox=HttpWebchatInboxClient(
@@ -850,7 +844,7 @@ async def test_b268_webchat_delivery_without_source_run_or_entry_fails_explicitl
 # --------------------------------------------------------------------------------------
 
 
-async def test_b268_non_webchat_routes_keep_gateway_delivery_and_runtime_publication(
+async def test_b268_non_webchat_routes_are_not_sent_by_the_worker(
     isolated_worker: IsolatedWorker,
     http_client: httpx.AsyncClient,
 ) -> None:
@@ -863,22 +857,12 @@ async def test_b268_non_webchat_routes_keep_gateway_delivery_and_runtime_publica
         "Run-owned DETACH 结果仍需发 Runtime（任务中心/模型可见）"
     )
 
-    calls: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        calls.append(request)
-        return httpx.Response(200, json=DELIVERED_ENVELOPE)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as gateway_http:
-        gateway = HttpDeliveryClient("http://im-gateway", gateway_http)
-        # 入箱端口指向死地址：若 WEBCHAT 分支被误用，这条投递不可能成功
-        loop = _delivery_loop(isolated, http_client, gateway=gateway, inbox_url="http://127.0.0.1:9")
-        outcome = await loop.run_once()
-    assert outcome is not None and outcome.sent is True
-    assert len(calls) == 1
-    body = json.loads(calls[0].content)
-    assert body["route"]["channel"] == "WECOM"
-    assert (await _delivery_row(factory, seed.task_id)).status == str(DeliveryState.SENT)
+    loop = _delivery_loop(isolated, http_client, inbox_url="http://127.0.0.1:9")
+    outcome = await loop.run_once()
+    assert outcome is not None and outcome.sent is False
+    row = await _delivery_row(factory, seed.task_id)
+    assert row.status == str(DeliveryState.FAILED)
+    assert row.last_error_code == "DELIVERY_CHANNEL_UNSUPPORTED"
     assert await _notification_rows(factory, seed) == []
 
 

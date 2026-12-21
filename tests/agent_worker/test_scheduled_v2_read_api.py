@@ -421,6 +421,15 @@ async def test_fire_history_returns_end_to_end_duration_and_artifact_count(
     assert response.status_code == 200, response.text
     item = response.json()["data"]["items"][0]
     assert item["execution_status"] == "COMPLETED"
+    summary = item["delivery_summary"]
+    assert summary["status"] == "MIXED"
+    assert summary["intent_mismatch"] is True
+    assert sorted(entry["status"] for entry in summary["items"]) == [
+        "DELIVERED",
+        "DELIVERED",
+        "PENDING",
+    ]
+    assert "target_key" not in str(summary)
     assert item["duration_ms"] == 12_000, "取最后一个目标的 delivered_at，忽略 pending/其他租户"
     assert item["artifact_count"] == 2, "同一 logical_file_id 的多版本只算一个文件"
 
@@ -516,6 +525,7 @@ async def test_execution_detail_hides_wait_payload_outside_the_wait(
     assert shown.json()["data"]["wait_kind"] == "ASYNC_OPERATION"
     assert shown.json()["data"]["wait_payload"]["operations"]
     assert masked.status_code == 200, masked.text
+    assert masked.json()["data"]["delivery_summary"]["status"] == "NOT_PUSHED"
     assert masked.json()["data"]["wait_kind"] is None
     assert masked.json()["data"]["wait_payload"] is None
 
@@ -603,3 +613,17 @@ async def test_page_size_above_the_cap_is_rejected(tenant: TenantContext, client
         "/internal/schedules", headers=headers(tenant), params={"page_size": 101}
     )
     assert over.status_code == 422
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("APPLIED", "UNKNOWN"), ("CANCELLED", "CANCELLED"), ("DELIVERING", "PENDING"),
+    ("SENT", "DELIVERED"), ("DEGRADED", "DEGRADED"), (None, "UNKNOWN"),
+])
+async def test_delivery_evidence(raw: str | None, expected: str) -> None:
+    from muad_common.task_delivery import delivery_summary
+
+    rows = [{"delivery_intent": "PUSH", "status": raw}]
+    assert delivery_summary(rows, has_outputs=False).status == expected
+    silent = [{"delivery_intent": "PUSH", "result_status": "no_change"}]
+    assert delivery_summary(silent, has_outputs=False).status == "SUPPRESSED"
+    assert delivery_summary(silent, has_outputs=True).status == "UNKNOWN"

@@ -7,12 +7,11 @@ import json
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
-from muad_common.draft_testing import draft_test_lock_key
 from muad_contracts import SkillReviewStatus, SkillSource
 from muad_logging import get_logger
 from sqlalchemy import func, select
@@ -61,6 +60,8 @@ DRAFT_NOT_FOUND_REPAIR = (
     "if it was deleted"
 )
 logger = get_logger(__name__)
+
+TEST_OCCUPANCY_SAFETY_SEC = 15.0
 
 
 def draft_view(draft: SkillDraft) -> dict[str, Any]:
@@ -164,6 +165,48 @@ class SkillDraftService:
         await self._ensure_storage(draft)
         return {**draft_view(draft), **await self._diagnostics(draft)}
 
+    async def _db_now(self) -> datetime:
+        # clock_timestamp(): 行锁等待后的真实执行时刻，不能用事务开始时刻掩盖锁等待。
+        now = await self._session.scalar(select(func.clock_timestamp()))
+        if not isinstance(now, datetime):
+            raise RuntimeError("database clock unavailable")
+        return now
+
+    @staticmethod
+    def _ensure_apply_occupancy(
+        draft: SkillDraft, owner_token: str | None, now: datetime
+    ) -> None:
+        active = (
+            draft.test_lease_owner_token is not None
+            and draft.test_lease_until is not None
+            and draft.test_lease_until > now
+        )
+        if active:
+            if owner_token is None or owner_token != draft.test_lease_owner_token:
+                raise AppError(ErrorCode.DRAFT_TEST_BUSY)
+            return
+        if owner_token is not None:
+            raise AppError(ErrorCode.DRAFT_TEST_BUSY)
+
+    @staticmethod
+    def _ensure_not_occupied(draft: SkillDraft, now: datetime) -> None:
+        if (
+            draft.test_lease_owner_token
+            and draft.test_lease_until is not None
+            and draft.test_lease_until > now
+        ):
+            raise AppError(ErrorCode.DRAFT_TEST_BUSY)
+
+    async def _archive_locked(
+        self, draft: SkillDraft, if_none_match: str | None
+    ) -> tuple[dict[str, Any], bytes | None, str]:
+        view = draft_view(draft)
+        etag = f'"{draft.id}-r{draft.revision}"'
+        if if_none_match == etag:
+            return view, None, etag
+        await self._ensure_storage(draft)
+        return draft_view(draft), self._store.export_zip(draft), etag
+
     async def archive(
         self,
         tenant_id: str,
@@ -175,12 +218,60 @@ class SkillDraftService:
     ) -> tuple[dict[str, Any], bytes | None, str]:
         """Read the revision and ZIP under the same lock as draft writes."""
         draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
-        view = draft_view(draft)
-        etag = f'"{draft.id}-r{draft.revision}"'
-        if if_none_match == etag:
-            return view, None, etag
-        await self._ensure_storage(draft)
-        return draft_view(draft), self._store.export_zip(draft), etag
+        self._ensure_not_occupied(draft, await self._db_now())
+        return await self._archive_locked(draft, if_none_match)
+
+    async def acquire_test_occupancy(
+        self,
+        tenant_id: str,
+        owner_user_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        draft_id: uuid.UUID,
+        *,
+        owner_token: str,
+        execution_id: uuid.UUID,
+        run_id: uuid.UUID | None,
+        deadline_at: datetime,
+    ) -> tuple[dict[str, Any], bytes, str, datetime]:
+        if not owner_token.strip() or len(owner_token) > 128:
+            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+        if deadline_at.tzinfo is None or deadline_at.utcoffset() is None:
+            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+        draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
+        now = await self._db_now()
+        self._ensure_not_occupied(draft, now)
+        if deadline_at <= now:
+            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+        expires_at = deadline_at + timedelta(seconds=TEST_OCCUPANCY_SAFETY_SEC)
+        draft.test_lease_owner_token = owner_token
+        draft.test_execution_id = execution_id
+        draft.test_run_id = run_id
+        draft.test_lease_until = expires_at
+        await self._session.flush()
+        view, data, etag = await self._archive_locked(draft, None)
+        assert data is not None
+        return view, data, etag, expires_at
+
+    async def release_test_occupancy(
+        self,
+        tenant_id: str,
+        owner_user_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        draft_id: uuid.UUID,
+        *,
+        owner_token: str,
+    ) -> dict[str, Any]:
+        if not owner_token.strip() or len(owner_token) > 128:
+            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR)
+        draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
+        if draft.test_lease_owner_token != owner_token:
+            return {"draft_id": str(draft_id), "released": False}
+        draft.test_lease_owner_token = None
+        draft.test_execution_id = None
+        draft.test_run_id = None
+        draft.test_lease_until = None
+        await self._session.flush()
+        return {"draft_id": str(draft_id), "released": True}
 
     async def review_archive_by_key(
         self, tenant_id: str, owner_user_id: uuid.UUID, agent_id: uuid.UUID, key: str,
@@ -273,12 +364,15 @@ class SkillDraftService:
         expected_revision: int,
         changes: Sequence[DraftChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> dict[str, Any]:
         """草稿 Shell 一次性回写：所有变更在同一个 revision CAS 内提交。
 
         先校验全部路径与配额，再推进 revision，最后落盘；任一校验失败不会推进 revision。
+        持有活跃测试占用时必须携带一致的 owner_token，过期执行者不得回写新占用者的草稿。
         """
         draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
+        self._ensure_apply_occupancy(draft, owner_token, await self._db_now())
         await self._ensure_storage(draft)
         if draft.revision != expected_revision:
             raise AppError(ErrorCode.DRAFT_REVISION_CONFLICT)
@@ -415,9 +509,7 @@ class SkillDraftService:
         draft_id: uuid.UUID,
     ) -> dict[str, Any]:
         draft = await self._require_for_update(tenant_id, owner_user_id, agent_id, draft_id)
-        key = draft_test_lock_key(tenant_id, str(owner_user_id), str(draft_id))
-        if not await self._session.scalar(select(func.pg_try_advisory_xact_lock(key))):
-            raise AppError(ErrorCode.DRAFT_TEST_BUSY)
+        self._ensure_not_occupied(draft, await self._db_now())
         self._store.remove_draft(draft)
         deleted = await self._drafts.soft_delete(tenant_id, owner_user_id, agent_id, draft_id)
         if not deleted:

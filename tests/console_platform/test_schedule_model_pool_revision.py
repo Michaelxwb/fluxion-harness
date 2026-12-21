@@ -27,8 +27,11 @@ class _FakeDeployments:
         self._member = member
         self._credential = credential
 
-    async def list_members(self, tenant_id: str, model_id: uuid.UUID):
-        return [self._member]
+    async def list_members_with_credential_revision(
+        self, tenant_id: str, model_id: uuid.UUID
+    ):
+        # 与真实仓储一致：一条 JOIN 同时给出成员与**凭证** revision（不是 deployment.revision）。
+        return [(self._member, self._credential.revision)]
 
     async def find_execution_selection(self, tenant_id: str, model_id: uuid.UUID):
         return (self._member, self._credential)

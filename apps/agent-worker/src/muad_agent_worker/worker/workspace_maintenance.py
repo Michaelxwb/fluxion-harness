@@ -24,6 +24,7 @@ from typing import Any, cast
 
 import sqlalchemy as sa
 from muad_agent_core.sandbox.workspace import WorkspaceLayout
+from muad_common.leader_election import LeaderElector
 from muad_common.workspaces import DRAFT_ACTIVITY_MARKER
 from muad_logging import get_logger
 from sqlalchemy import CursorResult, select, update
@@ -100,6 +101,8 @@ class WorkspaceMaintenanceLoop:
         batch_size: int = DEFAULT_BATCH_SIZE,
         interval_sec: float = 30.0,
         remover: Callable[[Path], None] = shutil.rmtree,
+        leader: LeaderElector | None = None,
+        owner: str = "worker",
     ) -> None:
         if isinstance(batch_size, bool) or not 1 <= batch_size <= 1000:
             raise ValueError("invalid workspace cleanup batch size")
@@ -110,6 +113,8 @@ class WorkspaceMaintenanceLoop:
         self._batch_size = batch_size
         self._interval_sec = interval_sec
         self._remover = remover
+        self._leader = leader
+        self._owner = owner
 
     async def run_once(self, *, now: datetime | None = None) -> MaintenanceSummary:
         """一轮清理：认领 → 删目录 → 置终态/失败；返回可测试的显式计数。"""
@@ -173,30 +178,41 @@ class WorkspaceMaintenanceLoop:
             )
 
     async def run_forever(self) -> None:
-        """独立维护节拍；单次失败记日志/指标后继续，不杀死循环。"""
-        while True:
-            try:
-                summary = await self.run_once()
-                if summary.scanned:
-                    logger.info(
-                        "workspace_maintenance_tick",
-                        extra={
-                            "scanned": summary.scanned,
-                            "deleted": summary.deleted,
-                            "skipped": summary.skipped,
-                            "failed": summary.failed,
-                            "released_bytes": summary.released_bytes,
-                        },
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - 维护循环必须继续，失败要可见
-                logger.exception("workspace_maintenance_failed")
-                record_workspace_cleanup("FAILED")
-                record_loop_tick("worker.workspace.maintenance", "failed")
-            else:
-                record_loop_tick("worker.workspace.maintenance", "ok")
-            await asyncio.sleep(self._interval_sec)
+        """leader-only 维护节拍；失败留痕，租约失约/Redis 不可用跳过并告警。"""
+        from muad_common.leader_election import leader_lease
+
+        lease = leader_lease(
+            self._leader, loop_name="worker.workspace.maintenance", owner=self._owner
+        )
+        try:
+            while True:
+                if await lease.ensure():
+                    try:
+                        summary = await self.run_once()
+                        if summary.scanned:
+                            logger.info(
+                                "workspace_maintenance_tick",
+                                extra={
+                                    "scanned": summary.scanned,
+                                    "deleted": summary.deleted,
+                                    "skipped": summary.skipped,
+                                    "failed": summary.failed,
+                                    "released_bytes": summary.released_bytes,
+                                },
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - 维护循环必须继续，失败要可见
+                        logger.exception("workspace_maintenance_failed")
+                        record_workspace_cleanup("FAILED")
+                        record_loop_tick("worker.workspace.maintenance", "failed")
+                    else:
+                        record_loop_tick("worker.workspace.maintenance", "ok")
+                else:
+                    record_loop_tick("worker.workspace.maintenance", "ok")
+                await lease.sleep(self._interval_sec)
+        finally:
+            await lease.release()
 
     async def _reference_time(
         self, session: AsyncSession, now: datetime | None

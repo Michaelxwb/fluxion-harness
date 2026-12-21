@@ -86,7 +86,7 @@ def test_snapshot_builders_freeze_normalized_policy():
                           storage_key="skills/a.zip", source="ADMIN")
     resolved = ResolveDefinitionResponse(agent=agent, model=model, skills=[skill])
     workspace = WorkspaceRef(tenant_id="t", user_id=uuid.uuid4(), agent_id=agent.id)
-    run = build_snapshot(run_id=uuid.uuid4(), tenant_id="t", resolved=resolved)
+    run = build_snapshot(tenant_id="t", resolved=resolved)
     task = build_task_snapshot(agent=agent, model=model, skill=skill, workspace=workspace)
     before = run.policy_json["egress_budget"]
     assert before == task["budget"]["egress_budget"]
@@ -94,7 +94,7 @@ def test_snapshot_builders_freeze_normalized_policy():
     agent.runtime_config["egress_budget"]["execution"]["max_requests"] = 1
     assert execution_defaults_of(run.policy_json).egress_budget.execution.max_requests == 200
     assert task["budget"]["egress_budget"]["execution"]["max_requests"] == 200
-    new_run = build_snapshot(run_id=uuid.uuid4(), tenant_id="t", resolved=resolved)
+    new_run = build_snapshot(tenant_id="t", resolved=resolved)
     assert new_run.policy_json["egress_budget"]["execution"]["max_requests"] == 1
     assert new_run.content_hash != run.content_hash
 

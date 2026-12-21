@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import shlex
@@ -94,7 +95,8 @@ def probe_image() -> str:
 
     module = load_system_deps_module()
     digest = str(module.baseline_digest(ROOT))
-    tag = f"muad-skill-deps-probe:{digest[:12]}"
+    dockerfile_sha = hashlib.sha256(PROBE_DOCKERFILE.read_bytes()).hexdigest()
+    tag = f"muad-skill-deps-probe:{digest[:8]}-{dockerfile_sha[:4]}"
     if image_exists(tag):
         return tag
 
@@ -172,6 +174,9 @@ def _bwrap_argv(
         "--setenv",
         "HOME",
         "/tmp",
+        "--setenv",
+        "NODE_PATH",
+        "/usr/local/lib/node",
     ]
     for key, value in extra_env:
         argv.extend(("--setenv", key, value))
@@ -203,9 +208,11 @@ def run_in_bwrap(
         "--platform",
         "linux/amd64",
         "--user",
-        "10001:10001",
+        f"{os.getuid()}:{os.getgid()}",
         "--security-opt",
         "seccomp=unconfined",
+        "--security-opt",
+        "apparmor=unconfined",
     ]
     for host, container_path, _sandbox_target, mode in mounts:
         docker_command.extend(("-v", f"{host}:{container_path}:{mode}"))

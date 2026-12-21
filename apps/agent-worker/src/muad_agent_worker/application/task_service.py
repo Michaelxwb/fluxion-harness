@@ -11,6 +11,7 @@ from muad_api.audit import SENSITIVE_KEY_MARKERS
 from muad_api.error_codes import ErrorCode
 from muad_common import SharedSettings
 from muad_contracts import (
+    OUTBOUND_CHANNELS,
     REQUIRED_SNAPSHOT_KEYS,
     TASK_SNAPSHOT_SCHEMA_VERSION,
     CreateTaskRequest,
@@ -18,15 +19,17 @@ from muad_contracts import (
     TaskStatus,
     TerminalStatus,
     TriggerType,
+    web_surface_channels_from_settings,
 )
 from muad_contracts.platform_settings import PlatformSettings, TaskSettings, validate_task_execution_timeout
 from muad_contracts.snapshot import freeze_task_execution_timeout, snapshot_hash, task_execution_timeout
+from muad_message_delivery import execution_final_key
 from pydantic import JsonValue
 from sqlalchemy import String, false, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..delivery.records import DeliveryKind, DeliveryState, execution_delivery_key
+from ..delivery.records import DeliveryKind, DeliveryState
 from ..infrastructure.models.task import TaskDelivery, TaskEvent, TaskExecution
 from .delivery_routes import upsert_delivery_route
 from .platform_settings import resolve_platform_settings
@@ -100,9 +103,14 @@ class TaskService:
         operation_settings = await self._task_settings(payload.tenant_id)
         task_settings = operation_settings.task
         route_id = await self._resolve_route(payload)
+        local_channels = web_surface_channels_from_settings(self._settings)
+        channel = payload.delivery_route.channel if payload.delivery_route else None
+        if channel is not None and channel not in local_channels and channel not in OUTBOUND_CHANNELS:
+            raise AppError(ErrorCode.COMMON_VALIDATION_ERROR, data={"reason": "UNKNOWN_CHANNEL"})
         values = self._creation_values(
             payload, task_settings, egress_enabled=operation_settings.egress.enabled
         )
+        values["immediate_route_id"] = route_id
         statement = (
             pg_insert(TaskExecution)
             .values(**values)
@@ -130,7 +138,7 @@ class TaskService:
         task = await self._session.get(TaskExecution, inserted_id)
         if task is None:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        if route_id is not None:
+        if route_id is not None and channel in local_channels:
             await enqueue_execution_delivery(
                 self._session, tenant_id=payload.tenant_id, task_id=task.id, route_id=route_id
             )
@@ -479,10 +487,10 @@ async def enqueue_execution_delivery(
     task_id: uuid.UUID,
     route_id: uuid.UUID,
 ) -> None:
-    """立即任务的投递意图：创建时的 route 落成独立投递记录（design §3.2.11）。
+    """本地流立即任务的站内入箱意图（design §3.2）；外部目标由 outbox 交接。
 
-    执行终态由投递边界读取，不写回 Execution；`PUSH` 只对创建时给了 route 的立即任务生效。
-    稳定键归 `delivery.records`——与终态入队同一份口径，同键重放不新增。
+    执行终态由投递边界读取，不写回 Execution；这里的 `PUSH` 指站内持久收件箱。
+    稳定键归 `delivery.records`——同键重放不新增。
     """
     delivery_id = (
         await session.execute(
@@ -493,7 +501,7 @@ async def enqueue_execution_delivery(
                 execution_id=task_id,
                 delivery_route_id=route_id,
                 delivery_kind=str(DeliveryKind.PUSH),
-                delivery_key=execution_delivery_key(task_id),
+                delivery_key=execution_final_key(task_id),
                 status=str(DeliveryState.PENDING),
                 attempt_count=0,
             )

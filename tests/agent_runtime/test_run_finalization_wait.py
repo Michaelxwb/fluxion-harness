@@ -79,7 +79,6 @@ async def _insert_running(
 
             snapshot = RuntimeSnapshot(
                 tenant_id=tenant.tenant_id,
-                run_id=run.id,
                 schema_version=1,
                 agent_revision=resolved.agent.revision,
                 model_revision=resolved.model.revision,
@@ -302,22 +301,36 @@ async def test_committed_terminal_wakes_the_wait_instead_of_burning_the_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """提交后唤醒：终态落库后立即受理新消息，不再睡满整段预算。"""
-    from muad_agent_runtime.application.event_tail_hub import get_event_tail_hub
+    from muad_agent_runtime.application.event_tail_hub import ChangeWaiter, get_event_tail_hub
 
     monkeypatch.setenv("RUN_FINALIZATION_WAIT_MS", "2000")
     conversation_id, previous_run_id = await _insert_running(tenant)
+    waiting = asyncio.Event()
+    original_wait = ChangeWaiter.wait
+    notified_at: float | None = None
 
-    async def finish_and_wake() -> None:
-        await asyncio.sleep(0.15)
+    async def observe_wait(self: ChangeWaiter, timeout_sec: float) -> bool:
+        nonlocal notified_at
+        waiting.set()
+        notified = await original_wait(self, timeout_sec)
+        if notified:
+            notified_at = time.monotonic()
+        return notified
+
+    monkeypatch.setattr(ChangeWaiter, "wait", observe_wait)
+
+    async def finish_and_wake() -> float:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
         await _set_status(previous_run_id, "COMPLETED")
+        committed_at = time.monotonic()
         await get_event_tail_hub().publish(
             tenant_id=tenant.tenant_id,
             conversation_id=conversation_id,
             state_change=True,
         )
+        return committed_at
 
     task = asyncio.create_task(finish_and_wake())
-    started = time.monotonic()
     try:
         response = await client.post(
             "/v1/runs",
@@ -325,12 +338,15 @@ async def test_committed_terminal_wakes_the_wait_instead_of_burning_the_budget(
             headers={"X-Tenant-Id": tenant.tenant_id},
         )
     finally:
-        await task
-    elapsed = time.monotonic() - started
+        committed_at = await task
 
+    # HTTP 客户端会读完整条 SSE 流，新 Run 的执行时间不属于上一个 Run 的唤醒延迟。
+    assert notified_at is not None, "等待者必须收到终态通知，不能靠超时补查通过"
+    assert 0 <= notified_at - committed_at < 1.0, "提交后应及时唤醒等待者"
     assert response.status_code == 200, response.text
-    assert parse_sse(response.text)[0]["data"]["resumed"] is False
-    assert elapsed < 1.0, "提交后唤醒应立刻结束等待，而不是睡满 2s 预算"
+    first = parse_sse(response.text)[0]
+    assert first["data"]["resumed"] is False
+    assert uuid.UUID(first["run_id"]) != previous_run_id
     assert await _status(previous_run_id) == "COMPLETED"
 
 
@@ -553,7 +569,6 @@ async def test_new_active_run_during_wait_is_not_answered_by_the_earlier_message
             await session.flush()
             snapshot = RuntimeSnapshot(
                 tenant_id=tenant.tenant_id,
-                run_id=run.id,
                 schema_version=1,
                 agent_revision=1,
                 model_revision=1,

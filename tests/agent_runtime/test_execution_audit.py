@@ -789,3 +789,56 @@ async def test_adjudication_columns_persist_into_tool_call_audit() -> None:
         assert row.adjudicator_ref == "so:libmuad_adjudicate.so@abc123456789"
         assert row.final_command_hash == "sha256:deadbeef"
         assert row.diagnostic_json["adjudication"]["mode"] == "ENFORCE"
+
+
+async def test_tool_audit_and_externalized_result_share_one_transaction(tmp_path) -> None:
+    recorder = ToolCallRecorder(
+        context=ExecutorRunContext(
+            tenant_id=TENANT, run_id=RUN_ID, conversation_id=CONV_ID, user_id=USER_ID
+        ),
+        audit_writer=_writer(),
+        artifact_writer=ArtifactResultWriter(tmp_path),
+    )
+    definition = ToolDefinition(
+        name="demo_tool_tx",
+        description="d",
+        input_schema={"type": "object"},
+        effect=ToolEffect.READ,
+    )
+    large = "x" * (9 * 1024)
+
+    async def handler(arguments: Any, *, call: ToolCall) -> ToolResult:
+        del arguments, call
+        return ToolResult(large)
+
+    result = await recorder(
+        definition,
+        {"q": "x"},
+        handler=handler,
+        call=ToolCall(call_id="call-tx-1", name=definition.name),
+    )
+    async with get_session_factory()() as session:
+        engine = session.bind.sync_engine
+    commits: list[str] = []
+
+    def capture(_conn):
+        commits.append("commit")
+
+    sa.event.listen(engine, "commit", capture)
+    try:
+        await _close_round(recorder, call_id="call-tx-1", content=result.content)
+    finally:
+        sa.event.remove(engine, "commit", capture)
+    assert len(commits) == 1, "外置产物与工具审计必须同事务一次提交"
+    async with get_session_factory()() as session:
+        audit = (
+            await session.execute(
+                sa.select(ToolCallAudit).where(ToolCallAudit.tenant_id == TENANT)
+            )
+        ).scalar_one()
+        artifact = (
+            await session.execute(
+                sa.select(Artifact).where(Artifact.tenant_id == TENANT)
+            )
+        ).scalar_one()
+    assert audit.artifact_id == artifact.id

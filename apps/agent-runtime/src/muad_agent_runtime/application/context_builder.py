@@ -47,6 +47,33 @@ READ_HEADROOM = 1.25
 #: 头部锚点最多保留的组数（首个 user 组 + 其后首个 assistant/tool 组）。
 HEAD_ANCHOR_GROUPS = 2
 
+_EVENT_COLUMNS = (
+    CanonicalEvent.id,
+    CanonicalEvent.tenant_id,
+    CanonicalEvent.conversation_id,
+    CanonicalEvent.run_id,
+    CanonicalEvent.seq,
+    CanonicalEvent.event_type,
+    CanonicalEvent.payload_json,
+    CanonicalEvent.artifact_id,
+)
+
+
+def _select_events() -> sa.Select[Any]:
+    return select(*_EVENT_COLUMNS)
+
+
+def _event_from_mapping(row: Mapping[str, Any]) -> CanonicalEvent:
+    return CanonicalEvent(**dict(row))
+
+
+def _events_from_mappings(rows: Sequence[Mapping[str, Any]]) -> list[CanonicalEvent]:
+    return [_event_from_mapping(row) for row in rows]
+
+
+def _event_mappings(result: Any) -> list[Mapping[str, Any]]:
+    return list(result.mappings().all())
+
 
 @dataclass(frozen=True, slots=True)
 class LoadedHistory:
@@ -85,15 +112,21 @@ class DbBackedContextBuilder:
     ) -> ActiveSkillContext:
         """Read this Run's completed Skill loads independently of the recent-history window."""
         async with self._session_factory()() as session:
-            events = list(await session.scalars(
-                select(CanonicalEvent).where(
-                    CanonicalEvent.tenant_id == tenant_id,
-                    CanonicalEvent.conversation_id == conversation_id,
-                    CanonicalEvent.run_id == run_id,
-                    CanonicalEvent.event_type.in_(("ASSISTANT_TURN", "TOOL_CALL")),
-                    CanonicalEvent.is_deleted.is_(False),
-                ).order_by(CanonicalEvent.seq)
-            ))
+            events = _events_from_mappings(
+                _event_mappings(
+                    await session.execute(
+                        _select_events()
+                        .where(
+                            CanonicalEvent.tenant_id == tenant_id,
+                            CanonicalEvent.conversation_id == conversation_id,
+                            CanonicalEvent.run_id == run_id,
+                            CanonicalEvent.event_type.in_(("ASSISTANT_TURN", "TOOL_CALL")),
+                            ((CanonicalEvent.is_deleted) == sa.false()),
+                        )
+                        .order_by(CanonicalEvent.seq)
+                    )
+                )
+            )
             references = await self._artifact_references(
                 session, tenant_id, [event.artifact_id for event in events if event.artifact_id]
             )
@@ -121,7 +154,7 @@ class DbBackedContextBuilder:
                         Conversation.id == conversation_id,
                         Conversation.tenant_id == tenant_id,
                         Conversation.user_id == user_id,
-                        Conversation.is_deleted.is_(False),
+                        ((Conversation.is_deleted) == sa.false()),
                     )
                 )
                 if owned is None:
@@ -248,7 +281,7 @@ class DbBackedContextBuilder:
         base_scope = (
             event.tenant_id == tenant_id,
             event.conversation_id == conversation_id,
-            event.is_deleted.is_(False),
+            ((event.is_deleted) == sa.false()),
             event.seq <= through_seq if through_seq is not None else true(),
         )
         current = select(sa.func.max(event.seq)).where(
@@ -259,27 +292,31 @@ class DbBackedContextBuilder:
         previous = select(sa.func.max(event.seq)).where(
             *base_scope, event.event_type == "USER_MESSAGE", event.seq < current,
         ).correlate(None).scalar_subquery()
-        events = list(await session.scalars(
-            select(event)
-            .where(
-                *base_scope,
-                event.seq >= previous,
-                event.seq < current,
-                event.seq > covered,
-                event.event_type.in_(
-                    (
-                        "USER_MESSAGE",
-                        "ASSISTANT_TURN",
-                        "TOOL_CALL",
-                        "ASSISTANT_MESSAGE",
-                        "TOOL_TASK_ACCEPTED",
-                        "BACKGROUND_RESULT",
-                        "TOOL_SUBMISSION_FAILED",
+        events = _events_from_mappings(
+            _event_mappings(
+                await session.execute(
+                    _select_events()
+                    .where(
+                        *base_scope,
+                        event.seq >= previous,
+                        event.seq < current,
+                        event.seq > covered,
+                        event.event_type.in_(
+                            (
+                                "USER_MESSAGE",
+                                "ASSISTANT_TURN",
+                                "TOOL_CALL",
+                                "ASSISTANT_MESSAGE",
+                                "TOOL_TASK_ACCEPTED",
+                                "BACKGROUND_RESULT",
+                                "TOOL_SUBMISSION_FAILED",
+                            )
+                        ),
                     )
-                ),
+                    .order_by(event.seq)
+                )
             )
-            .order_by(event.seq)
-        ))
+        )
         if not events:
             return []
         if _estimate_events_tokens(events) <= budget_tokens // 2:
@@ -311,7 +348,7 @@ class DbBackedContextBuilder:
         cursor: int | None = None
         reached_boundary = False
         while True:
-            statement = select(CanonicalEvent).where(
+            statement = _select_events().where(
                 *self._history_conditions(
                     tenant_id,
                     conversation_id,
@@ -323,7 +360,9 @@ class DbBackedContextBuilder:
                 CanonicalEvent.seq > covered,
                 CanonicalEvent.seq < cursor if cursor is not None else true(),
             ).order_by(CanonicalEvent.seq.desc()).limit(READ_PAGE_SIZE)
-            page = list((await session.execute(statement)).scalars().all())
+            page = _events_from_mappings(
+                _event_mappings(await session.execute(statement))
+            )
             if not page:
                 reached_boundary = True
                 break
@@ -363,7 +402,7 @@ class DbBackedContextBuilder:
         material: list[CanonicalEvent] = []
         cursor: int | None = None
         while True:
-            statement = select(CanonicalEvent).where(
+            statement = _select_events().where(
                 *self._history_conditions(
                     tenant_id,
                     conversation_id,
@@ -377,7 +416,9 @@ class DbBackedContextBuilder:
             ).order_by(CanonicalEvent.seq).limit(READ_PAGE_SIZE)
             page = [
                 event
-                for event in (await session.execute(statement)).scalars().all()
+                for event in _events_from_mappings(
+                    _event_mappings(await session.execute(statement))
+                )
                 if not _is_current_input(event, current_message_id)
             ]
             if not page:
@@ -405,7 +446,7 @@ class DbBackedContextBuilder:
     ) -> tuple[list[CanonicalEvent], int | None]:
         if covered != 0:
             return [], None
-        statement = select(CanonicalEvent).where(
+        statement = _select_events().where(
             *self._history_conditions(
                 tenant_id,
                 conversation_id,
@@ -418,7 +459,9 @@ class DbBackedContextBuilder:
         ).order_by(CanonicalEvent.seq).limit(READ_PAGE_SIZE)
         rows = [
             event
-            for event in (await session.execute(statement)).scalars().all()
+            for event in _events_from_mappings(
+                _event_mappings(await session.execute(statement))
+            )
             if not _is_current_input(event, current_message_id)
         ]
         user_index = next(
@@ -457,14 +500,16 @@ class DbBackedContextBuilder:
     ) -> list[CanonicalEvent]:
         if not protected:
             return []
-        statement = select(CanonicalEvent).where(
+        statement = _select_events().where(
             CanonicalEvent.tenant_id == tenant_id,
             CanonicalEvent.conversation_id == conversation_id,
             CanonicalEvent.id.in_(protected),
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
             CanonicalEvent.seq <= through_seq if through_seq is not None else true(),
         )
-        return list((await session.execute(statement)).scalars().all())
+        return _events_from_mappings(
+            _event_mappings(await session.execute(statement))
+        )
 
     async def _earlier_records(
         self,
@@ -520,7 +565,7 @@ class DbBackedContextBuilder:
             CanonicalEvent.tenant_id == tenant_id,
             CanonicalEvent.conversation_id == conversation_id,
             CanonicalEvent.event_type.in_(HISTORY_EVENT_TYPES),
-            CanonicalEvent.is_deleted.is_(False),
+            ((CanonicalEvent.is_deleted) == sa.false()),
             CanonicalEvent.seq > covered,
             CanonicalEvent.seq <= through_seq if through_seq is not None else true(),
         ]
@@ -550,24 +595,22 @@ class DbBackedContextBuilder:
         if not artifact_ids:
             return {}
         rows = (
-            (
-                await session.execute(
-                    select(Artifact).where(
-                        Artifact.id.in_(artifact_ids),
-                        Artifact.tenant_id == tenant_id,
-                        Artifact.is_deleted.is_(False),
-                    )
+            await session.execute(
+                select(
+                    Artifact.id, Artifact.size, Artifact.checksum, Artifact.preview_text
+                ).where(
+                    Artifact.id.in_(artifact_ids),
+                    Artifact.tenant_id == tenant_id,
+                    ((Artifact.is_deleted) == sa.false()),
                 )
             )
-            .scalars()
-            .all()
-        )
+        ).mappings().all()
         return {
-            row.id: {
-                "artifact_id": str(row.id),
-                "size": row.size,
-                "checksum": row.checksum,
-                "preview": row.preview_text or "",
+            row["id"]: {
+                "artifact_id": str(row["id"]),
+                "size": row["size"],
+                "checksum": row["checksum"],
+                "preview": row["preview_text"] or "",
             }
             for row in rows
         }

@@ -31,6 +31,7 @@ from muad_agent_runtime.application.task_tools import (
 from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.infrastructure.db import get_session_factory as worker_session_factory
 from muad_agent_worker.infrastructure.models.task import (
+    DeliveryRoute,
     TaskDelivery,
     TaskExecution,
     TaskSchedule,
@@ -267,14 +268,19 @@ async def test_b123_async_skill_tool_submits_task_with_frozen_snapshot() -> None
     assert task.execution_snapshot_json["skills"][0]["artifact_id"] == str(skill.artifact_id)
     assert task.skill_execution_mode == str(skill.execution_mode)
     assert task.completion_mode == str(CompletionMode.DETACH), "Run 侧 ASYNC 恒为后台任务"
+    assert task.immediate_route_id is not None, "后台任务冻结 Run 的 delivery route"
     async with worker_session_factory()() as session:
+        route = await session.get(DeliveryRoute, task.immediate_route_id)
         deliveries = list(
             await session.scalars(
                 select(TaskDelivery).where(TaskDelivery.execution_id == task.id)
             )
         )
-    assert len(deliveries) == 1, "后台任务按 Run 的 delivery route 独立投递"
-    assert deliveries[0].delivery_kind == "PUSH"
+    assert route is not None
+    assert (route.channel, route.bot_id, route.external_user_id) == (
+        "WECOM", "bot-1", "wotv-1",
+    )
+    assert deliveries == [], "外部目标由终态 task_message_outbox 交接，不在提交时建 task_delivery"
     assert task.max_attempts == 1
     assert task.deadline_at > datetime.now(UTC), "后台任务按 Task deadline 收尾，不再依赖 Run 期限"
 
@@ -404,6 +410,14 @@ def schedule_materials(monkeypatch: pytest.MonkeyPatch) -> _FakeMaterials:
     return holder
 
 
+async def _owner_draft(actor: uuid.UUID) -> TaskScheduleDraft:
+    async with worker_session_factory()() as session:
+        rows = await session.scalars(select(TaskScheduleDraft).where(
+            TaskScheduleDraft.tenant_id == TENANT, TaskScheduleDraft.owner_user_id == actor,
+        ))
+        return rows.one()
+
+
 async def _confirm_draft(
     client: WorkerTaskClient, *, actor: uuid.UUID, draft: dict[str, Any]
 ) -> dict[str, Any]:
@@ -457,6 +471,25 @@ async def test_b123_runtime_task_client_does_not_touch_task_schema() -> None:
     assert "muad_agent_worker" not in source
     assert "get_session" not in source
     assert "infrastructure.models" not in source
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected"),
+    [("zh-CN", "批量任务"), ("en-US", "Batch task")],
+)
+def test_task_summary_localizes_task_type_instead_of_raw_enum(
+    locale: str, expected: str
+) -> None:
+    from muad_agent_runtime.application.task_tools import _task_summary
+    from muad_api.activity_messages import activity_messages
+
+    summary = _task_summary(
+        {"task_id": "task-1", "status": "COMPLETED", "task_type": "BATCH"},
+        activity_messages(locale),
+    )
+
+    assert summary["task_type_label"] == expected
+    assert "task_type" not in summary
 
 
 def test_b125_get_task_contract_relays_result_verbatim() -> None:
@@ -522,12 +555,11 @@ async def test_b123_draft_tool_uses_run_actor_and_never_creates_a_schedule(
     finally:
         await client.aclose()
 
-    assert first["draft_id"] == replay["draft_id"]
+    assert first == replay
+    assert "draft_id" not in first and "draft_hash" not in first
     assert first["preview_publication"] == "UNPUBLISHED", "没有会话事件 sink 时必须显式降级"
     assert listed["items"] == [], "Draft 不生效：确认前不得出现 Schedule"
-    async with worker_session_factory()() as session:
-        draft = await session.get(TaskScheduleDraft, uuid.UUID(first["draft_id"]))
-    assert draft is not None
+    draft = await _owner_draft(actor)
     assert draft.owner_user_id == actor
     assert draft.agent_id == context.agent.id
     assert draft.payload_json["payload"]["skill_id"] == str(skill.skill_id)
@@ -576,7 +608,11 @@ async def test_b123_tools_cannot_touch_other_users_schedule(
                 "payload": {"kind": "SKILL_PLAN", "skill_key": skill.key, "input": {}, "argv": []},
             },
         )
-        schedule = await _confirm_draft(client, actor=owner, draft=draft)
+        assert draft["preview_publication"] == "UNPUBLISHED"
+        stored = await _owner_draft(owner)
+        schedule = await _confirm_draft(
+            client, actor=owner, draft={"draft_id": str(stored.id), "draft_hash": stored.draft_hash}
+        )
         paused = await _invoke(
             intruder_tools, PAUSE_SCHEDULE_TOOL, {"schedule_id": schedule["schedule_id"]}
         )

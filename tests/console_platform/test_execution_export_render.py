@@ -245,3 +245,12 @@ def test_calls_export_preserves_window_limit_without_a_run_failure() -> None:
     assert "LOCAL_RATE_LIMITED" in calls
     assert "LIMIT_WINDOW" in calls
     assert "RATE_LIMITED" not in render_failures_csv(report)
+
+
+def test_only_system_report_policy_is_restored_after_masking() -> None:
+    policy = {"password": "SECRET_CANARY", "credentials": "SECRET_CANARY"}
+    report = {"data_policy": policy, "events": [{"payload": {"data_policy": policy}}]}
+    rendered = render_json(report)
+    assert b"SECRET_CANARY" not in rendered
+    assert json.loads(rendered)["data_policy"]["credentials"] == "masked"
+    assert "SECRET_CANARY" not in str(mask_credentials(report))

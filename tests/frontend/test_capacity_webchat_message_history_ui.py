@@ -175,7 +175,7 @@ LOGIC_ENTRY = """export * from '{thread}';
 export * from '{download}';
 export * from '{messages}';
 export * from '{state}';
-export {{ withoutPersistedReply }} from '{run_state}';
+export {{ withoutPersistedReply, mergeMessages }} from '{run_state}';
 export * from '{config}';
 export * from '{service}';
 export * from '{types}';
@@ -218,7 +218,8 @@ const {
   parseInlineTokens,
   safeLinkHref,
   formatAttachmentSize,
-  withoutPersistedReply
+  withoutPersistedReply,
+  mergeMessages
 } = mod;
 
 const CONTEXT_A = '__CONTEXT_A__';
@@ -372,7 +373,20 @@ const controller = async () => {
 };
 
 const obs = {};
+const versionA = {artifact_id:ARTIFACT_A, checksum:'sum-a'};
+const versionB = {artifact_id:ARTIFACT_A, checksum:'sum-b'};
+const storedVersions = {run_id:RUN_1, role:'ASSISTANT', seq:10, text:'Result', attachments:[versionA]};
+const completedVersions = {run_id:RUN_1, role:'ASSISTANT', seq:10, text:'Result', attachments:[versionA, versionB]};
+const mergedVersions = mergeMessages([storedVersions], [completedVersions]);
 const deduped = withoutPersistedReply(waitReply, [storedWait]);
+obs.attachmentDedupe = {
+  historyCount: mergedVersions.length,
+  historyVersions: mergedVersions[0].attachments.map((item) => item.checksum),
+  streamVersions: withoutPersistedReply(
+    {runId:RUN_1, text:'Result', replySeq:10, attachments:[versionA, versionB]},
+    [storedVersions]
+  ).attachments.map((item) => item.checksum)
+};
 obs.joinReplay = {
   replay: deduped.text,
   attachments: deduped.attachments,
@@ -414,6 +428,9 @@ obs.joinReplay = {
     taskKey: parseInlineTokens(`任务 ${TASK_KEY} 结束`),
     // 通配 cron 的 `* * *` 不能被当成斜体；整行必须是一段普通文本（S-07/S-15 的预览）。
     cron: parseInlineTokens('执行计划：CRON 0 12 * * * (Asia/Shanghai)'),
+    emphasis: parseInlineTokens('__重要__ _note_'),
+    literal: parseInlineTokens('华东\\_制造\\_日报 \\~\\~旧\\~\\~ \\[日报\\](https://example.com)'),
+    escaped: parseInlineTokens('名称 A\\_B\\_C'),
     blank: parseMessageBlocks(''),
     sizes: [0, -5, 512, 2048, 1572864].map(formatAttachmentSize)
   };
@@ -1360,6 +1377,21 @@ def test_b280_text_stays_text_and_links_need_safe_protocols(message_logic: dict[
     assert observed["cron"] == [
         {"kind": "text", "value": "执行计划：CRON 0 12 * * * (Asia/Shanghai)"},
     ], "cron 通配符是普通文本，不能被解析成斜体标记"
+    assert observed["emphasis"] == [
+        {"kind": "strong", "value": "重要"},
+        {"kind": "text", "value": " "},
+        {"kind": "emphasis", "value": "note"},
+    ]
+    assert all(token["kind"] == "text" for token in observed["literal"])
+    assert "".join(token["value"] for token in observed["literal"]) == (
+        "华东_制造_日报 ~~旧~~ [日报](https://example.com)"
+    )
+    assert all(token["kind"] == "text" for token in observed["escaped"]), (
+        "反斜杠转义不能产出强调 token"
+    )
+    assert "".join(token["value"] for token in observed["escaped"]) == "名称 A_B_C", (
+        "反斜杠转义只还原字面字符"
+    )
     assert observed["blank"] == [], "空文本不产出任何块"
     assert observed["sizes"] == ["0 B", "0 B", "512 B", "2.0 KB", "1.5 MB"], "附件大小按字节展示"
 
@@ -1531,6 +1563,11 @@ def test_b280_local_failures_map_to_stable_codes(message_logic: dict[str, Any]) 
 
 
 def test_join_reply_replay_does_not_duplicate_durable_history(message_logic: dict[str, Any]) -> None:
+    assert message_logic["attachmentDedupe"] == {
+        "historyCount": 1,
+        "historyVersions": ["sum-a", "sum-b"],
+        "streamVersions": ["sum-b"],
+    }
     assert message_logic["joinReplay"] == {
         "replay": "",
         "attachments": [{"filename": "report"}],

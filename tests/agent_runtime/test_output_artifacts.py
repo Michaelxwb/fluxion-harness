@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 
@@ -18,13 +19,24 @@ from agent_runtime.conftest import TenantContext
 from agent_runtime.test_attachment_tools import _seed_run
 
 
+class _AddFailsSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+    def add(self, row) -> None:
+        del row
+        raise DBAPIError("INSERT", {}, Exception("db down"))
+
+
 async def test_database_failure_removes_written_artifact(tenant: TenantContext, tmp_path: Path) -> None:
     run_id, conversation_id = await _seed_run(tenant)
-    # A real VARCHAR constraint failure, after the file has been saved.
     writer = OutputArtifactWriter(
         artifact_root=tmp_path,
-        session_factory=get_session_factory,
-        scope=OutputScope("x" * 1000, run_id, conversation_id),
+        session_factory=lambda: lambda: _AddFailsSession(),
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
     )
     with pytest.raises(DBAPIError):
         await writer.save(b"payload", filename="a.zip", media_type="application/zip", kind="OTHER")
@@ -102,3 +114,97 @@ async def test_find_artifact_is_scoped_by_source(tenant: TenantContext, tmp_path
     assert found is not None
     assert found.id == export.id
     assert found.size == 6
+
+
+class _AckLostSaveSession:
+    def __init__(self, inner, exc: BaseException | None = None):
+        self._inner = inner
+        self._exc = exc or RuntimeError("commit acknowledgement lost")
+
+    async def commit(self):
+        await self._inner.commit()
+        raise self._exc
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._inner.__aexit__(exc_type, exc, tb)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+async def test_save_commit_ack_lost_after_commit_keeps_file_and_row(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    real_factory = get_session_factory
+
+    def factory():
+        maker = real_factory()
+        return lambda: _AckLostSaveSession(maker())
+
+    writer = OutputArtifactWriter(
+        artifact_root=tmp_path,
+        session_factory=factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    artifact = await writer.save(
+        b"payload", filename="a.zip", media_type="application/zip", kind="OTHER"
+    )
+    assert artifact.id is not None
+    assert any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+async def test_save_commit_cancelled_after_commit_preserves_file_and_propagates(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    real_factory = get_session_factory
+
+    def factory():
+        maker = real_factory()
+        return lambda: _AckLostSaveSession(maker(), asyncio.CancelledError())
+
+    writer = OutputArtifactWriter(
+        artifact_root=tmp_path,
+        session_factory=factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await writer.save(
+            b"payload", filename="a.zip", media_type="application/zip", kind="OTHER"
+        )
+    assert any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+class _CommitFailsSaveSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+    def add(self, row) -> None:
+        del row
+
+    async def commit(self) -> None:
+        raise DBAPIError("COMMIT", {}, Exception("db down"))
+
+
+async def test_save_commit_failure_without_visible_row_preserves_file(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    writer = OutputArtifactWriter(
+        artifact_root=tmp_path,
+        session_factory=lambda: lambda: _CommitFailsSaveSession(),
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    with pytest.raises(DBAPIError):
+        await writer.save(
+            b"payload", filename="a.zip", media_type="application/zip", kind="OTHER"
+        )
+    assert any(path.is_file() for path in tmp_path.rglob("*"))

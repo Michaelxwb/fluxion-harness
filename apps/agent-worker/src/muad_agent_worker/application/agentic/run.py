@@ -53,6 +53,7 @@ from muad_common import SharedSettings
 from muad_contracts import OperationWatermark
 from muad_logging import get_logger
 from muad_platform_sdk.egress_audit_store import EgressAuditIdentity
+from muad_platform_sdk.host_egress_execution import HostEgressExecution
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -68,6 +69,7 @@ from ...infrastructure.task_operation_client import (
     operation_result_content,
 )
 from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
+from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
 from ..task_events import EntityType, TaskEventType
@@ -106,7 +108,7 @@ from .tools import (
     task_adjudication_settings,
 )
 from .turn_result import NO_CHANGE, ResultRecorder, user_visible_text
-from .workspace import WorkspaceShellTool
+from .workspace import WorkspaceAccess, WorkspaceShellTool
 
 logger = get_logger("muad_agent_worker.application.agentic.run")
 
@@ -347,6 +349,7 @@ async def execute_agentic(
     frozen: FrozenAgenticExecution,
     *,
     identity: ExecutionIdentity,
+    workspace_egress: HostEgressExecution | None = None,
     skill_runner_factory: Callable[[AgenticSuspension], SkillToolRunner] | None = None,
     resume: ResumeState | None = None,
 ) -> AgenticOutcome:
@@ -370,8 +373,11 @@ async def execute_agentic(
         tenant_id=frozen.tenant_id,
         execution_id=frozen.execution_id,
         model_id=target.model_name,
+        identity=identity,
     )
-    checkpoints = TaskCheckpointStore(deps.sessions, identity)
+    checkpoints = TaskCheckpointStore(
+        deps.sessions, identity, before_persist=events.flush
+    )
     platform_defaults = await _platform_defaults(deps, frozen.tenant_id)
     scheduled = await load_scheduled_turn(
         deps.sessions,
@@ -452,6 +458,7 @@ async def execute_agentic(
     workspace_tool = (
         WorkspaceShellTool(
             runner=deps.workspace_shell,
+            access=WorkspaceAccess(deps.settings, deps.sessions, workspace_egress),
             artifacts=deps.artifacts,
             task=frozen.task,
             locale=platform_defaults.reply_locale,
@@ -523,9 +530,21 @@ async def execute_agentic(
         deadline_at=frozen.deadline_at,
     )
     async with probe:
-        result = await _run_kernel(
-            runner, request, events, probe, resume.checkpoint if resume is not None else None
-        )
+        try:
+            result = await _run_kernel(
+                runner, request, events, probe, resume.checkpoint if resume is not None else None
+            )
+        except BaseException:
+            try:
+                await events.flush()
+            except Exception as exc:  # noqa: BLE001 —— 保留原异常并留痕未提交事件失败
+                logger.warning(
+                    "task_event_flush_failed_after_kernel_error",
+                    extra={"error_type": type(exc).__name__},
+                )
+            raise
+        else:
+            await events.flush()
     if agentic_tools.denied:
         # 任务通道：工具被审核拒绝（review/block → deny）即判任务失败，不允许 agent 用文字“收尾”成 COMPLETED。
         # 但拒绝前的产出不能丢：把已生成的正文与拒绝摘要放进失败结果，终态仍按 COMMAND_BLOCKED 落库。
@@ -696,6 +715,12 @@ def _compactor(
                 model_name=summary_target.model_name,
                 max_tokens=_int_param(summary_target.params, "max_tokens"),
             )
+        elif frozen.snapshot.model.summary_model is not None:
+            logger.warning(
+                "agentic_summary_target_unavailable",
+                extra={"execution_id": str(frozen.execution_id)},
+            )
+            record_outcome(CONTEXT_COMPACTION_METRIC, "SKIPPED", {"layer": "summary"})
     return TaskContextCompactor(
         settings,
         tenant_id=frozen.tenant_id,
@@ -794,17 +819,19 @@ async def load_resume_state(
     """
     checkpoint = RunnerCheckpoint()
     has_checkpoint = False
-    if task.last_checkpoint_id is not None:
-        async with sessions() as session:
-            row = await session.scalar(
-                select(TaskExecutionCheckpoint).where(
-                    TaskExecutionCheckpoint.id == task.last_checkpoint_id,
-                    TaskExecutionCheckpoint.tenant_id == task.tenant_id,
-                )
+    async with sessions() as session:
+        row = await session.scalar(
+            select(TaskExecutionCheckpoint)
+            .where(
+                TaskExecutionCheckpoint.execution_id == task.id,
+                TaskExecutionCheckpoint.tenant_id == task.tenant_id,
             )
-        if row is not None:
-            checkpoint = checkpoint_from_state(row.state_json)
-            has_checkpoint = True
+            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
+            .limit(1)
+        )
+    if row is not None:
+        checkpoint = checkpoint_from_state(row.state_json)
+        has_checkpoint = True
     frozen = load_frozen_execution(task)
     scheduled = await load_scheduled_turn(sessions, frozen, session_context)
     async_tools = _async_skill_tools(frozen)

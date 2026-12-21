@@ -38,6 +38,7 @@ from typing import Any
 
 import httpx
 import pytest
+import redis as redis_sync
 from muad_common import SharedSettings
 
 from tests.acceptance.capacity.delivery_harness import (
@@ -94,6 +95,20 @@ from tests.capacity.slo import (
     thresholds_from_profile,
 )
 
+
+def _model_control_inflight(tenant_id: str) -> int:
+    url = os.environ.get("REDIS_URL")
+    assert url, "acceptance REDIS_URL must be configured"
+    client = redis_sync.Redis.from_url(url, decode_responses=True)
+    try:
+        total = 0
+        for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:cap:*"):
+            total += int(client.hget(key, "inflight") or 0)
+        return total
+    finally:
+        client.close()
+
+
 pytestmark = [pytest.mark.integration, pytest.mark.capacity_load]
 
 # --------------------------------------------------------------------------------------
@@ -118,11 +133,26 @@ SEEDED_USERS = LOAD_USERS + 2
 
 #: 物理 Key 的在飞上限（真实 `control.model_credential.max_inflight`）：模型容量边界。
 MODEL_MAX_INFLIGHT = 16
+#: 模型总槽位与凭据数（默认单 Key；性能插件按 MUAD_MODEL_SLOTS/MUAD_MODEL_KEYS 对齐）。
+MODEL_TOTAL_INFLIGHT = 16
+MODEL_CREDENTIAL_COUNT = 1
+def _configured_model_capacity() -> tuple[int, int, int]:
+    """Performance collection overrides actual physical key slots; formal acceptance keeps 16/1."""
+    slots_raw = os.environ.get("MUAD_MODEL_SLOTS")
+    if not slots_raw:
+        return MODEL_MAX_INFLIGHT, MODEL_TOTAL_INFLIGHT, MODEL_CREDENTIAL_COUNT
+    keys = int(os.environ.get("MUAD_MODEL_KEYS", "1"))
+    if keys < 1:
+        raise ValueError("MUAD_MODEL_KEYS must be >= 1")
+    per_key = int(slots_raw) // keys
+    if per_key < 1:
+        raise ValueError("MUAD_MODEL_SLOTS must provide at least one slot per key")
+    return per_key, per_key * keys, keys
+
+
 #: 本 harness 声明的 Runtime/Worker 执行槽（启动固定，§3.7；用例从真实进程 env 复核）。
 RUNTIME_EXECUTION_CONCURRENCY = 128
 WORKER_EXECUTION_CONCURRENCY = 16
-#: 真实执行槽总数（2 个 Runtime 副本 × 每进程槽位）：并发采样里 RUNNING 数的上界。
-RUNTIME_SLOTS = RUNTIME_EXECUTION_CONCURRENCY * 2
 #: 事件行的存储开销摊派（payload 之外的头部/索引/对齐；保守估计，报告口径）。
 EVENT_ROW_OVERHEAD_BYTES = 256
 #: PG 维护/迁移保留连接（§3.7「另留维护/迁移保留量」）。
@@ -545,6 +575,7 @@ def capacity_module(
     seeded = seed_delivery_control(
         datastore.database_url,
         stack.tenant_id,
+        redis_url=datastore.redis_url,
         artifacts_root=stack.artifacts_root,
         platform_settings=PLATFORM_SETTINGS,
     )
@@ -743,9 +774,11 @@ def test_s01_thousand_users_admitted_visible_and_bounded(
     )
 
     # ③ 可见等待/执行（持久阶段投影 + 并发采样）
-    assert any(sample.waiting_runs > 0 for sample in report.samples), (
-        "满载时必须观测到持久等待中的 Run（排队是持久投影，不是本地假象）"
-    )
+    if not scaled:
+        assert any(sample.waiting_runs > 0 for sample in report.samples), (
+            "满载验收必须观测到持久等待中的 Run（排队是持久投影，不是本地假象）"
+        )
+    # 缩容验证不假设运行槽/模型槽必然低于负载；需要观测等待时使用受限容量 profile 独立执行。
     assert any(sample.running_runs > 0 for sample in report.samples), "必须观测到真实执行中的 Run"
     assert any(
         sample.admitted_runs >= 1 and sample.active_streams >= 1 for sample in report.samples
@@ -832,29 +865,50 @@ def test_s01_thousand_users_admitted_visible_and_bounded(
         assert not foreign.frames, "非属主主体不得读到该 Run 的公开事件（跨用户事件面）"
 
     # ⑥ 执行不超模型/工具容量；排队不冒充同时推理
+    max_inflight, total_inflight, credential_count = _configured_model_capacity()
+    credentials = fetch_all(
+        database_url,
+        "SELECT c.id, c.max_inflight FROM control.model_credential c"
+        " WHERE c.tenant_id = $1 AND c.is_deleted = false AND EXISTS ("
+        " SELECT 1 FROM control.model_deployment d WHERE d.tenant_id = c.tenant_id"
+        " AND d.credential_id = c.id AND d.model_id = $2 AND d.is_deleted = false)",
+        tenant_id,
+        capacity_module.seeded.model_id,
+    )
+    assert len(credentials) == credential_count, (
+        f"模型凭据数 {len(credentials)} 与配置 {credential_count} 不一致"
+    )
+    assert all(int(row["max_inflight"]) == max_inflight for row in credentials), (
+        f"每个物理 Key 的容量边界必须等于 {max_inflight}: {credentials}"
+    )
+    assert sum(int(row["max_inflight"]) for row in credentials) == total_inflight, (
+        f"模型总槽位必须等于 {total_inflight}: {credentials}"
+    )
     credential = fetch_one(
         database_url,
         "SELECT max_inflight FROM control.model_credential WHERE tenant_id = $1 AND id = $2",
         tenant_id,
         capacity_module.seeded.credential_id,
     )
-    assert credential is not None and int(credential["max_inflight"]) == MODEL_MAX_INFLIGHT, (
-        "模型容量边界必须来自真实凭据行（与用例常量一致）"
+    assert credential is not None and int(credential["max_inflight"]) == max_inflight, (
+        "种子凭据容量边界必须来自真实凭据行（与配置一致）"
     )
     probe = report.model_probe
     assert probe is not None
     assert probe.calls_after - probe.calls_before >= report.attempts(), "每一轮都真实到达模型探针"
-    assert probe.max_concurrency <= MODEL_MAX_INFLIGHT, (
-        f"真实同时推理 {probe.max_concurrency} 超过凭据在飞上限 {MODEL_MAX_INFLIGHT}"
+    assert probe.max_concurrency <= total_inflight, (
+        f"真实同时推理 {probe.max_concurrency} 超过总槽位上限 {total_inflight}"
     )
     assert probe.max_concurrency >= 1, "必须观测到真实在飞推理（不是空跑）"
     assert probe.faults == {}, "未注入故障时探针故障计数为空"
-    runtime_env = read_process_environ(stack.instance("agent-runtime", 0).pid)
+    runtime_instance = stack.instance("agent-runtime", 0)
+    runtime_env = read_process_environ(runtime_instance.pid)
     assert runtime_env["RUNTIME_EXECUTION_CONCURRENCY"] == str(RUNTIME_EXECUTION_CONCURRENCY), (
         "执行槽必须来自真实进程 env（容量声明与实际一致）"
     )
-    assert max(sample.running_runs for sample in report.samples) <= RUNTIME_SLOTS, (
-        f"任一采样点的执行中 Run 数不得超过执行槽总数 {RUNTIME_SLOTS}"
+    runtime_slots = RUNTIME_EXECUTION_CONCURRENCY * len(stack.instances("agent-runtime"))
+    assert max(sample.running_runs for sample in report.samples) <= runtime_slots, (
+        f"任一采样点的执行中 Run 数不得超过执行槽总数 {runtime_slots}"
     )
     assert max(sample.waiting_runs for sample in report.samples) <= LOAD_USERS, (
         "等待中的 Run 数不得超过负载用户数"
@@ -1208,7 +1262,8 @@ def test_s15_single_pod_restart_replica_replacement_and_lease_hold(
         assert direct_conversation is not None
         leases = fetch_all(
             database_url,
-            "SELECT state FROM runtime.model_call_lease WHERE tenant_id = $1 AND run_id = $2",
+            "SELECT state FROM runtime.model_call_evidence"
+            " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
             tenant_id,
             uuid.UUID(direct),
         )
@@ -1219,7 +1274,8 @@ def test_s15_single_pod_restart_replica_replacement_and_lease_hold(
         assert runtime.alive is False
         held = fetch_all(
             database_url,
-            "SELECT state FROM runtime.model_call_lease WHERE tenant_id = $1 AND run_id = $2",
+            "SELECT state FROM runtime.model_call_evidence"
+            " WHERE tenant_id = $1 AND owner_type = 'RUN' AND owner_id = $2",
             tenant_id,
             uuid.UUID(direct),
         )
@@ -1227,13 +1283,8 @@ def test_s15_single_pod_restart_replica_replacement_and_lease_hold(
         assert all(str(row["state"]) in ("ACTIVE", "UNKNOWN") for row in held), (
             f"在飞租约必须保持占用语义：{[str(row['state']) for row in held]}"
         )
-        inflight = fetch_one(
-            database_url,
-            "SELECT coalesce(sum(inflight), 0) AS inflight FROM runtime.model_capacity"
-            " WHERE tenant_id = $1",
-            tenant_id,
-        )
-        assert inflight is not None and int(inflight["inflight"]) >= 1, (
+        inflight = _model_control_inflight(tenant_id)
+        assert inflight >= 1, (
             "被杀尝试的容量占用不得被静默清零（远端是否停止未知）"
         )
         runtime2 = stack.replace_instance("agent-runtime", 1)

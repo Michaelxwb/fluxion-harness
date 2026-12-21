@@ -202,7 +202,7 @@ def test_s02_snapshot_freeze_and_api09_credentials_on_resume(
             )
             session.add(run)
             snapshot = build_snapshot(
-                run_id=waiting_run_id, tenant_id=live_stack.tenant_id, resolved=resolved
+                tenant_id=live_stack.tenant_id, resolved=resolved
             )
             session.add(snapshot)
             await session.flush()

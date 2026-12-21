@@ -1,0 +1,293 @@
+"""TASK-017: single-transaction skill output registration with expression-unique dedup."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from muad_agent_runtime.application.attachments.output_service import (
+    OutputArtifactError,
+    OutputArtifactWriter,
+    OutputScope,
+    SkillOutputArtifactRegistrar,
+)
+from muad_agent_runtime.application.attachments.tools import resolve_workspace_file
+from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.models.runtime import Artifact
+
+from agent_runtime.conftest import TenantContext
+from agent_runtime.test_attachment_tools import _seed_run
+
+pytestmark = pytest.mark.integration
+
+
+def _output_file(tmp_path: Path, name: str = "report.txt", data: bytes = b"report") -> object:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    path = workspace / name
+    path.write_bytes(data)
+    return resolve_workspace_file(workspace, name)
+
+
+def _files(root: Path) -> list[Path]:
+    return [path for path in root.rglob("*") if path.is_file()]
+
+
+class _AckLostTransaction:
+    def __init__(self, inner: object, state: dict[str, bool]) -> None:
+        self._inner = inner
+        self._state = state
+
+    async def __aenter__(self) -> object:
+        await self._inner.__aenter__()  # type: ignore[attr-defined]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):  # noqa: ANN001, ANN201
+        if exc_type is None and self._state["arm"]:
+            self._state["arm"] = False
+            self._state["raised"] = True
+            if self._state["mode"] == "rollback":
+                await self._inner.__aexit__(  # type: ignore[attr-defined]
+                    RuntimeError, RuntimeError("commit failed"), None
+                )
+            else:
+                await self._inner.__aexit__(None, None, None)  # type: ignore[attr-defined]
+            if self._state["mode"] == "cancel":
+                raise asyncio.CancelledError()
+            raise RuntimeError("commit acknowledgement lost")
+        return await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
+
+
+class _AckLostSession:
+    def __init__(self, inner: object, state: dict[str, object]) -> None:
+        self._inner = inner
+        self._state = state
+
+    def begin(self):  # noqa: ANN201
+        return _AckLostTransaction(self._inner.begin(), self._state)  # type: ignore[attr-defined]
+
+    async def __aenter__(self):  # noqa: ANN204
+        await self._inner.__aenter__()  # type: ignore[attr-defined]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):  # noqa: ANN001, ANN201
+        return await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._inner, name)
+
+
+def _ack_lost_factory(real_factory, state: dict[str, object]):  # noqa: ANN001, ANN202
+    maker = real_factory()
+
+    def factory():  # noqa: ANN202
+        return _AckLostSession(maker(), state)
+
+    return lambda: factory
+
+
+async def _artifact_rows(tenant_id: str, run_id: uuid.UUID) -> list[Artifact]:
+    async with get_session_factory()() as session:
+        return list(
+            await session.scalars(
+                sa.select(Artifact).where(
+                    Artifact.tenant_id == tenant_id, Artifact.run_id == run_id
+                )
+            )
+        )
+
+
+async def test_register_uses_one_transaction_and_reuses_existing_id(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    sessions = {"count": 0}
+    real_factory = get_session_factory
+
+    def counting_factory():
+        sessions["count"] += 1
+        return real_factory()
+
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=counting_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    output = _output_file(tmp_path)
+
+    first = await registrar.register(output)
+    assert sessions["count"] == 1, "registration must use one session/transaction"
+    second = await registrar.register(output)
+    assert sessions["count"] == 2, "second call still uses exactly one session"
+    assert first == second
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1
+    assert str(rows[0].id) == first
+    assert len(_files(artifact_root)) == 1
+
+
+async def test_register_conflict_reads_winner_and_removes_duplicate_file(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    output = _output_file(tmp_path)
+
+    winner = await registrar.register(output)
+    assert len(_files(artifact_root)) == 1
+    original_lookup = writer._registered_id_in
+    calls = {"count": 0}
+
+    async def miss_first_check(session, relative_path, checksum):  # noqa: ANN001
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return None
+        return await original_lookup(session, relative_path, checksum)
+
+    monkeypatch.setattr(writer, "_registered_id_in", miss_first_check)
+    winner_again = await registrar.register(output)
+
+    assert winner_again == winner
+    assert calls["count"] >= 2
+    assert len(_files(artifact_root)) == 1, "losing duplicate file must be removed"
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1, "expression unique index guarantees a single row"
+
+
+async def test_register_db_failure_removes_written_file_and_is_explicit(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact_root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, uuid.uuid4(), uuid.uuid4()),
+    )
+
+    def invalid_values(row):  # noqa: ANN001
+        values = OutputArtifactWriter._insert_values(row)
+        values["tenant_id"] = "x" * 100
+        return values
+
+    monkeypatch.setattr(writer, "_insert_values", invalid_values)
+    registrar = SkillOutputArtifactRegistrar(writer)
+    output = _output_file(tmp_path)
+
+    with pytest.raises(OutputArtifactError) as raised:
+        await registrar.register(output)
+    assert raised.value.code == "ARTIFACT_WRITE_FAILED"
+    assert _files(artifact_root) == [], "failed registration must not leave orphan files"
+
+
+async def test_register_commit_ack_lost_after_commit_keeps_file_and_row(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "commit"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    artifact_id = await registrar.register(_output_file(tmp_path))
+    assert state["raised"] is True
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and str(rows[0].id) == artifact_id
+    assert len(_files(artifact_root)) == 1, "committed artifact file must be kept"
+
+
+async def test_register_commit_ack_lost_confirmed_absent_preserves_file(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "rollback"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    with pytest.raises(RuntimeError, match="commit acknowledgement lost"):
+        await registrar.register(_output_file(tmp_path))
+    assert state["raised"] is True
+    assert await _artifact_rows(tenant.tenant_id, run_id) == []
+    assert len(_files(artifact_root)) == 1, "unconfirmed commit must preserve the artifact file"
+
+
+async def test_register_commit_cancelled_after_commit_preserves_file_and_propagates(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "cancel"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    with pytest.raises(asyncio.CancelledError):
+        await registrar.register(_output_file(tmp_path))
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and len(_files(artifact_root)) == 1
+
+
+class _SessionExitCancelSession:
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    def begin(self):
+        return self._inner.begin()  # type: ignore[attr-defined]
+
+    async def __aenter__(self):
+        await self._inner.__aenter__()  # type: ignore[attr-defined]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        result = await self._inner.__aexit__(exc_type, exc, tb)  # type: ignore[attr-defined]
+        if exc_type is None:
+            raise asyncio.CancelledError()
+        return result
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+async def test_register_session_exit_cancelled_after_commit_preserves_file_and_propagates(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    real_factory = get_session_factory
+
+    def factory():
+        maker = real_factory()
+        return lambda: _SessionExitCancelSession(maker())
+
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    with pytest.raises(asyncio.CancelledError):
+        await registrar.register(_output_file(tmp_path))
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and len(_files(artifact_root)) == 1

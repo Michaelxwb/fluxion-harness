@@ -1,0 +1,523 @@
+"""TASK-012: Run event group atomicity, boundary flushes, immediate deltas and sync tools."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from muad_agent_core.agent import AgentRunner
+from muad_agent_core.agent.continuation import RunnerCheckpoint
+from muad_agent_core.hooks import HookPipeline
+from muad_agent_core.model import ModelResponse, ModelToolCall
+from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolRegistry
+from muad_agent_runtime.application.async_tools.continuation_service import (
+    ExecutionIdentity,
+    ExecutionLeaseLost,
+)
+from muad_agent_runtime.application.event_batcher import EventBatchEntry, EventBatcher
+from muad_agent_runtime.application.executor import (
+    AgentRunnerExecutor,
+    ExecutorEvent,
+    ExecutorRequest,
+    _ExecutorEventEmitter,
+    _FlushableEventPort,
+)
+from muad_agent_runtime.application.run_events import DeltaWindow
+from muad_agent_runtime.infrastructure import db as runtime_db
+from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.models.runtime import (
+    CanonicalEvent,
+    Conversation,
+    RunRecord,
+)
+from muad_contracts import ResolvedAgent, ResolvedModel, RunStatus
+from sqlalchemy import event, text
+from sqlalchemy.engine import Connection, ExecutionContext
+
+pytestmark = pytest.mark.integration
+INSTANCE = "event-group-boundary"
+
+
+@dataclass(frozen=True)
+class RunSeed:
+    tenant_id: str
+    conversation_id: uuid.UUID
+    run_id: uuid.UUID
+    run: RunRecord
+
+
+async def _seed_run(*, tenant_id: str | None = None) -> RunSeed:
+    tenant = tenant_id or f"eg-{uuid.uuid4().hex[:12]}"
+    now = datetime.now(UTC)
+    async with get_session_factory()() as session, session.begin():
+        conversation = Conversation(
+            tenant_id=tenant,
+            user_id=uuid.uuid4(),
+            agent_id=uuid.uuid4(),
+            status="ACTIVE",
+            last_seq=0,
+        )
+        session.add(conversation)
+        await session.flush()
+        run = RunRecord(
+            tenant_id=tenant,
+            conversation_id=conversation.id,
+            user_id=uuid.uuid4(),
+            agent_id=uuid.uuid4(),
+            status=RunStatus.RUNNING,
+            input_text="event group",
+            trace_id=uuid.uuid4().hex,
+            lease_owner=INSTANCE,
+            execution_epoch=1,
+            lease_until=now + timedelta(minutes=10),
+            deadline_at=now + timedelta(minutes=15),
+        )
+        session.add(run)
+        await session.flush()
+        return RunSeed(tenant, conversation.id, run.id, run)
+
+
+def _entry(
+    seed: RunSeed,
+    event_type: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    source_event_id: uuid.UUID | None = None,
+    event_id: uuid.UUID | None = None,
+    flush_now: bool = False,
+    on_commit: Callable[[], Any] | None = None,
+) -> EventBatchEntry:
+    identity = ExecutionIdentity(seed.tenant_id, seed.run_id, INSTANCE, 1)
+    return EventBatchEntry(
+        tenant_id=seed.tenant_id,
+        conversation_id=seed.conversation_id,
+        run_id=seed.run_id,
+        identity=identity,
+        event_type=event_type,
+        payload=payload or {"ok": True},
+        source_event_id=source_event_id,
+        event_id=event_id,
+        flush_now=flush_now,
+        on_commit=on_commit,
+    )
+
+
+async def _rows(seed: RunSeed) -> list[CanonicalEvent]:
+    async with get_session_factory()() as session:
+        return list(
+            await session.scalars(
+                sa.select(CanonicalEvent)
+                .where(CanonicalEvent.conversation_id == seed.conversation_id)
+                .order_by(CanonicalEvent.seq)
+            )
+        )
+
+
+async def _last_seq(conversation_id: uuid.UUID) -> int:
+    async with get_session_factory()() as session:
+        value = await session.scalar(
+            sa.select(Conversation.last_seq).where(Conversation.id == conversation_id)
+        )
+    return int(value or 0)
+
+
+def _count_sql(fragment: str) -> tuple[list[int], Callable[[], None]]:
+    hits = [0]
+    engine = runtime_db.get_engine().sync_engine
+
+    def listener(
+        conn: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: ExecutionContext,
+        executemany: bool,
+    ) -> None:
+        del conn, cursor, parameters, context, executemany
+        if fragment in statement:
+            hits[0] += 1
+
+    event.listen(engine, "before_cursor_execute", listener)
+
+    def stop() -> None:
+        event.remove(engine, "before_cursor_execute", listener)
+
+    return hits, stop
+
+
+async def test_submit_group_commits_contiguous_seqs_with_one_last_seq_update() -> None:
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8, flush_interval_sec=5.0)
+    updates, stop = _count_sql("UPDATE runtime.conversation SET")
+    try:
+        entries = (
+            _entry(seed, "RUN_CREATED", {"n": 0}),
+            _entry(seed, "ASSISTANT_TURN", {"n": 1}),
+            _entry(seed, "TOOL_CALL", {"n": 2}),
+        )
+        seqs = await batcher.submit_group(entries)
+    finally:
+        stop()
+        await batcher.aclose()
+    assert seqs == (1, 2, 3)
+    assert updates[0] == 1
+    assert await _last_seq(seed.conversation_id) == 3
+    rows = await _rows(seed)
+    assert [(row.seq, row.event_type) for row in rows] == [
+        (1, "RUN_CREATED"),
+        (2, "ASSISTANT_TURN"),
+        (3, "TOOL_CALL"),
+    ]
+
+
+async def test_submit_group_failure_rolls_back_whole_group() -> None:
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8)
+    try:
+        bad = _entry(seed, "X" * 300)
+        with pytest.raises((sa.exc.DBAPIError, sa.exc.StatementError)):
+            await batcher.submit_group((_entry(seed, "FIRST"), bad))
+        assert await _rows(seed) == []
+        assert await _last_seq(seed.conversation_id) == 0
+        seqs = await batcher.submit_group((_entry(seed, "FIRST"), _entry(seed, "SECOND")))
+    finally:
+        await batcher.aclose()
+    assert seqs == (1, 2)
+    assert [row.event_type for row in await _rows(seed)] == ["FIRST", "SECOND"]
+
+    other = await _seed_run()
+    expired = replace(
+        _entry(other, "FIRST"),
+        identity=ExecutionIdentity(other.tenant_id, other.run_id, "other-owner", 1),
+    )
+    batcher2 = EventBatcher(get_session_factory, max_batch=8)
+    try:
+        with pytest.raises(ExecutionLeaseLost):
+            await batcher2.submit_group((expired, _entry(other, "SECOND")))
+    finally:
+        await batcher2.aclose()
+    assert await _rows(other) == []
+    assert await _last_seq(other.conversation_id) == 0
+
+
+async def test_submit_group_source_event_idempotency_reuses_original_seq() -> None:
+    seed = await _seed_run()
+    source_a = uuid.uuid4()
+    source_b = uuid.uuid4()
+    entries = (
+        _entry(seed, "A", {"v": 1}, source_event_id=source_a),
+        _entry(seed, "B", {"v": 2}, source_event_id=source_b),
+    )
+    batcher = EventBatcher(get_session_factory, max_batch=8)
+    try:
+        first = await batcher.submit_group(entries)
+        replay = await batcher.submit_group(entries)
+        mixed = await batcher.submit_group(
+            (_entry(seed, "B", {"v": 2}, source_event_id=source_b), _entry(seed, "C", {"v": 3}))
+        )
+    finally:
+        await batcher.aclose()
+    assert first == (1, 2)
+    assert replay == (1, 2)
+    assert mixed == (2, 3)
+    rows = await _rows(seed)
+    assert [(row.seq, row.event_type) for row in rows] == [(1, "A"), (2, "B"), (3, "C")]
+    assert await _last_seq(seed.conversation_id) == 3
+
+
+async def test_ready_concurrent_groups_merge_while_serial_groups_do_not_wait() -> None:
+    first = await _seed_run()
+    second = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8, flush_interval_sec=5.0)
+    try:
+        started = time.monotonic()
+        single = await batcher.submit_group((_entry(first, "FIRST"),))
+        elapsed = time.monotonic() - started
+        assert single == (1,)
+        assert elapsed < 1.0, "低并发单组不应等待 batch 窗口"
+        updates, stop = _count_sql("UPDATE runtime.conversation SET")
+        try:
+            results = await asyncio.gather(
+                batcher.submit_group((_entry(first, "MERGE_A"),)),
+                batcher.submit_group((_entry(second, "MERGE_B"),)),
+            )
+        finally:
+            stop()
+        assert results == [(2,), (1,)]
+        assert updates[0] == 1, "跨 Run 已就绪并发组应合并为一次 last_seq UPDATE"
+    finally:
+        await batcher.aclose()
+
+
+async def test_submit_group_dedupes_wake_once_per_conversation_and_flush_now_is_immediate() -> None:
+    seed = await _seed_run()
+    wakes = [0]
+
+    async def wake() -> None:
+        wakes[0] += 1
+
+    batcher = EventBatcher(get_session_factory, max_batch=8, flush_interval_sec=5.0)
+    try:
+        started = time.monotonic()
+        await batcher.submit_group((_entry(seed, "QUICK", flush_now=True, on_commit=wake),))
+        assert time.monotonic() - started < 1.0, "flush_now 不得进入等待窗口"
+        groups = await asyncio.gather(
+            batcher.submit_group(
+                (_entry(seed, "G1", on_commit=wake), _entry(seed, "G2", on_commit=wake))
+            ),
+            batcher.submit_group((_entry(seed, "G3", on_commit=wake),)),
+        )
+    finally:
+        await batcher.aclose()
+    assert groups[0] == (2, 3)
+    assert groups[1] == (4,)
+    assert wakes[0] == 2, "按会话去重：每批只唤醒一次"
+
+
+async def test_event_batcher_aclose_fails_uncommitted_group_future() -> None:
+    entered = asyncio.Event()
+
+    class _BlockingSessionContext:
+        async def __aenter__(self) -> Any:
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    def factory() -> Callable[[], Any]:
+        def session_provider() -> Any:
+            return _BlockingSessionContext()
+
+        return session_provider
+
+    batcher = EventBatcher(factory)  # type: ignore[arg-type]
+    seed = await _seed_run()
+    task = asyncio.create_task(batcher.submit_group((_entry(seed, "PENDING"),)))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    await batcher.aclose()
+    with pytest.raises(RuntimeError, match="closed"):
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+async def test_executor_commits_boundary_groups_before_tool_and_next_model() -> None:
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=32)
+    groups: list[list[str]] = []
+    pending: list[ExecutorEvent] = []
+    side_effect_rows: list[list[str]] = []
+    model_call_rows: list[list[str]] = []
+
+    async def event_types() -> list[str]:
+        rows = await _rows(seed)
+        return [str(row.event_type) for row in rows]
+
+    async def work(arguments: dict[str, Any], *, call: Any) -> str:
+        del arguments, call
+        side_effect_rows.append(await event_types())
+        return "worked"
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="work",
+            description="work",
+            input_schema={"type": "object", "properties": {}},
+            effect=ToolEffect.READ,
+            handler=work,
+        )
+    )
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, request: Any) -> ModelResponse:
+            del request
+            self.calls += 1
+            model_call_rows.append(await event_types())
+            if self.calls == 1:
+                return ModelResponse(
+                    content="",
+                    finish_reason="tool_calls",
+                    tool_calls=(ModelToolCall(id="call-1", name="work", arguments={}),),
+                )
+            return ModelResponse(content="done", finish_reason="stop")
+
+    runner = AgentRunner(provider=Provider(), registry=registry, hooks=HookPipeline())
+    request = ExecutorRequest(
+        agent=ResolvedAgent(
+            id=uuid.uuid4(), key="event-group", revision=1, instructions="", runtime_config={}
+        ),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            model_id="test",
+            revision=1,
+            protocol="OPENAI",
+            base_url="http://localhost",
+            params={},
+        ),
+        input_text="go",
+        is_cancel_requested=_not_cancelled,
+    )
+    executor = AgentRunnerExecutor(runner=runner, request=request)
+    try:
+        async for item in executor.run():
+            if item.type == "runner.outcome":
+                continue
+            if item.group_id is not None:
+                pending.append(item)
+                if not item.group_last:
+                    continue
+                current = pending
+                pending = []
+                await batcher.submit_group(
+                    tuple(
+                        _entry(seed, event.type, event.data)
+                        for event in current
+                    )
+                )
+                groups.append([event.type for event in current])
+            else:
+                await batcher.submit_group((_entry(seed, item.type, item.data),))
+                groups.append([item.type])
+    finally:
+        await batcher.aclose()
+
+    assert side_effect_rows, "工具副作用应已执行"
+    pre_tool = side_effect_rows[0]
+    assert ["model.completed", "assistant.turn", "tool.started"] == [
+        item for item in pre_tool if item in {"model.completed", "assistant.turn", "tool.started"}
+    ]
+    assert "model.started" in model_call_rows[0]
+    assert "tool.completed" in model_call_rows[1]
+    assert "model.started" in model_call_rows[1]
+    assert ["model.completed", "assistant.turn", "tool.started"] in groups
+    assert ["tool.completed", "model.started"] in groups
+    rows = await _rows(seed)
+    assert [int(row.seq) for row in rows] == list(range(1, len(rows) + 1))
+    async with get_session_factory()() as session:
+        operations = await session.scalar(text("SELECT count(*) FROM runtime.tool_operation"))
+    assert int(operations or 0) == 0, "同步工具不得新增 ToolOperation"
+
+
+async def test_delta_is_committed_immediately_without_event_group_delay() -> None:
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8)
+    queue: asyncio.Queue[ExecutorEvent] = asyncio.Queue()
+    request = ExecutorRequest(
+        agent=ResolvedAgent(
+            id=uuid.uuid4(), key="delta", revision=1, instructions="", runtime_config={}
+        ),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            model_id="test",
+            revision=1,
+            protocol="OPENAI",
+            base_url="http://localhost",
+            params={},
+        ),
+        input_text="go",
+        is_cancel_requested=_not_cancelled,
+    )
+    emitter = _ExecutorEventEmitter(
+        queue=queue,
+        window=DeltaWindow(flush_interval_sec=5.0, flush_bytes=65536, flush_first=True),
+        request=request,
+        model_trace=None,
+    )
+
+    async def consume() -> None:
+        while True:
+            item = await queue.get()
+            try:
+                await batcher.submit_group((_entry(seed, item.type, item.data),))
+            finally:
+                queue.task_done()
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(emitter.on_model_started(), timeout=2.0)
+        await asyncio.wait_for(emitter.on_delta("hello"), timeout=2.0)
+        rows = await _rows(seed)
+        assert [row.event_type for row in rows] == ["model.started", "message.delta"]
+        assert rows[1].payload_json["delta"] == "hello"
+    finally:
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        await batcher.aclose()
+
+
+async def test_checkpoint_port_flushes_buffered_group_before_checkpoint() -> None:
+    seed = await _seed_run()
+    batcher = EventBatcher(get_session_factory, max_batch=8)
+    queue: asyncio.Queue[ExecutorEvent] = asyncio.Queue()
+    request = ExecutorRequest(
+        agent=ResolvedAgent(
+            id=uuid.uuid4(), key="checkpoint", revision=1, instructions="", runtime_config={}
+        ),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            model_id="test",
+            revision=1,
+            protocol="OPENAI",
+            base_url="http://localhost",
+            params={},
+        ),
+        input_text="go",
+        is_cancel_requested=_not_cancelled,
+    )
+    emitter = _ExecutorEventEmitter(
+        queue=queue,
+        window=DeltaWindow(flush_interval_sec=5.0, flush_bytes=65536, flush_first=True),
+        request=request,
+        model_trace=None,
+    )
+
+    async def consume() -> None:
+        while True:
+            item = await queue.get()
+            try:
+                await batcher.submit_group((_entry(seed, item.type, item.data),))
+            finally:
+                queue.task_done()
+
+    consumer = asyncio.create_task(consume())
+    seen_before_checkpoint: list[str] = []
+
+    class _InnerPort:
+        async def drain_ready(self, cursor: int, limit: int) -> Any:
+            raise AssertionError("not used")
+
+        async def checkpoint(self, checkpoint: RunnerCheckpoint) -> None:
+            del checkpoint
+            seen_before_checkpoint.extend(row.event_type for row in await _rows(seed))
+
+        async def try_wait(self, checkpoint: RunnerCheckpoint, *, assistant_text: str) -> Any:
+            raise AssertionError("not used")
+
+    port = _FlushableEventPort(_InnerPort())  # type: ignore[arg-type]
+    port.set_flush(emitter.flush_group)
+    try:
+        await emitter.on_model_started()
+        await emitter.on_model_completed()
+        assert [row.event_type for row in await _rows(seed)] == ["model.started"]
+        await port.checkpoint(RunnerCheckpoint())
+        assert seen_before_checkpoint == ["model.started", "model.completed"]
+    finally:
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        await batcher.aclose()
+
+
+async def _not_cancelled() -> bool:
+    return False

@@ -22,6 +22,7 @@ import io
 import os
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
@@ -85,6 +86,8 @@ DRAFT_SHELL_MOUNT_ROOT = "/workspace/draft"
 DRAFT_SHELL_TEMP_PREFIX = "muad-draft-shell-"
 DRAFT_SHELL_PATH_LIMIT = 1024
 DRAFT_SHELL_DEFAULT_TIMEOUT_SEC = 60.0
+#: 完整受保护链路中除 Shell 命令外的抓取/解包/准备/差异/回写预算。
+DRAFT_SHELL_PREP_BUDGET_SEC = 30.0
 ZIP_SYMLINK_MODE = 0o120000
 
 
@@ -128,6 +131,8 @@ class DraftShellRequest:
     execution_id: str = ""
     run_id: str = ""
     reset_data: bool = False
+    #: 整条草稿测试链路的绝对单调时钟截止点；由 Runner 统一注入并传给 Workspace/Console。
+    operation_deadline_monotonic: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("tenant_id", "owner_user_id", "agent_id", "draft_id", "command"):
@@ -146,6 +151,8 @@ class DraftShellArchive:
     revision: int
     zip_bytes: bytes
     agent_id: str
+    #: 草稿测试占用的 owner token；由具备占用能力的 workspace guard 注入并随 apply 回传。
+    occupancy_owner_token: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +193,7 @@ class DraftShellStore(Protocol):
         expected_revision: int,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> DraftShellApplyResult: ...
 
 
@@ -193,7 +201,9 @@ PlatformContextFactory = Callable[[DraftShellRequest, tuple[str, ...]], SkillPla
 
 
 class DraftShellWorkspaceStore(Protocol):
-    def guard(self, request: DraftShellRequest) -> AbstractAsyncContextManager[None]: ...
+    def guard(
+        self, request: DraftShellRequest
+    ) -> AbstractAsyncContextManager[DraftShellArchive | None]: ...
 
     def open(
         self, request: DraftShellRequest, archive: DraftShellArchive
@@ -239,10 +249,21 @@ class DraftShellRunner:
     async def run(self, request: DraftShellRequest) -> DraftShellResult:
         if not request.execution_id:
             request = replace(request, execution_id=f"draft-{uuid.uuid4()}")
-        async with self._workspaces.guard(request):
-            archive = await self._store.fetch_archive(request)
+        deadline = request.operation_deadline_monotonic
+        if deadline is None:
+            deadline = time.monotonic() + request.timeout_sec + DRAFT_SHELL_PREP_BUDGET_SEC
+            request = replace(request, operation_deadline_monotonic=deadline)
+        async with self._workspaces.guard(request) as held_archive:
+            archive = held_archive if held_archive is not None else await self._store.fetch_archive(request)
             async with self._workspaces.open(request, archive) as data_dir:
                 return await self._run_copy(request, archive, data_dir)
+
+    @staticmethod
+    def _remaining(request: DraftShellRequest) -> float:
+        deadline = request.operation_deadline_monotonic
+        if deadline is None:
+            return request.timeout_sec
+        return deadline - time.monotonic()
 
     async def _run_copy(
         self, request: DraftShellRequest, archive: DraftShellArchive, data_dir: Path
@@ -251,6 +272,7 @@ class DraftShellRunner:
         try:
             draft_root = workspace / "draft"
             draft_root.mkdir()
+            self._require_time(request)
             extract_draft_archive(
                 archive,
                 draft_root,
@@ -267,6 +289,7 @@ class DraftShellRunner:
                 package_root=package_root,
                 data_dir=data_dir,
             )
+            self._require_time(request)
             changes, deletions = _collect_changes(
                 draft_root,
                 baseline,
@@ -274,8 +297,9 @@ class DraftShellRunner:
                 max_total_bytes=self._max_total_bytes,
                 max_files=self._max_files,
             )
+            self._require_time(request)
             return await self._apply_result(
-                request, archive.revision, result, changes, deletions, report=report
+                request, archive, result, changes, deletions, report=report
             )
         finally:
             try:
@@ -283,10 +307,16 @@ class DraftShellRunner:
             except OSError as exc:
                 logger.warning("draft_shell_temp_cleanup_failed error=%s", type(exc).__name__)
 
+    def _require_time(self, request: DraftShellRequest) -> None:
+        if self._remaining(request) <= 0:
+            raise DraftShellError(
+                "SANDBOX_TIMEOUT", "draft test operation deadline exceeded", outcome_known=False
+            )
+
     async def _apply_result(
         self,
         request: DraftShellRequest,
-        revision: int,
+        archive: DraftShellArchive,
         result: SandboxResult,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
@@ -294,9 +324,14 @@ class DraftShellRunner:
         report: PlatformSessionReport | None = None,
     ) -> DraftShellResult:
         changed_paths: tuple[str, ...] = ()
+        revision = archive.revision
         if changes or deletions:
             applied = await self._store.apply_changes(
-                request, expected_revision=revision, changes=changes, deletions=deletions
+                request,
+                expected_revision=revision,
+                changes=changes,
+                deletions=deletions,
+                owner_token=archive.occupancy_owner_token,
             )
             changed_paths = tuple([change.path for change in changes] + list(deletions))
             revision = applied.revision
@@ -363,6 +398,12 @@ class DraftShellRunner:
             if self._platform_context_factory is not None
             else None
         )
+        remaining = self._remaining(request)
+        if remaining <= 0:
+            raise DraftShellError(
+                "SANDBOX_TIMEOUT", "draft test operation deadline exceeded", outcome_known=False
+            )
+        effective_timeout = min(request.timeout_sec, remaining)
         runner = self._runner_factory()
         dev_unsafe = getattr(runner, "name", "") == "dev-unsafe"
         async with skill_platform_environment(
@@ -383,6 +424,7 @@ class DraftShellRunner:
                     session_mounts=session.mounts,
                     output_limit_bytes=self._output_limit_bytes,
                     sandbox_limits=self._sandbox_limits,
+                    timeout_sec=effective_timeout,
                 )
             )
             return result, session.report
@@ -516,6 +558,7 @@ def _sandbox_spec(
     session_mounts: Sequence[SessionMount],
     output_limit_bytes: int,
     sandbox_limits: SandboxLimits,
+    timeout_sec: float | None = None,
 ) -> SandboxSpec:
     env, dev_unsafe_cwd = _sandbox_environment(
         request, draft_root, cwd_rel, data_dir, output_dir, dev_unsafe, session_env
@@ -538,7 +581,7 @@ def _sandbox_spec(
         command=("sh", "-c", request.command),
         workspace_dir=workspace,
         env=env,
-        timeout_sec=request.timeout_sec,
+        timeout_sec=request.timeout_sec if timeout_sec is None else timeout_sec,
         output_limit_bytes=output_limit_bytes,
         cwd=f"{DRAFT_SHELL_MOUNT_ROOT}/{cwd_rel}",
         dev_unsafe_cwd=dev_unsafe_cwd,

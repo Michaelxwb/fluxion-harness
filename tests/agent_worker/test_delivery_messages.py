@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from muad_agent_worker.delivery.messages import (
+    MAX_ERROR_CHARS,
     MAX_RESULT_CHARS,
     build_delivery_message,
     build_human_question_message,
@@ -54,7 +55,44 @@ def test_failed_and_deadline_and_cancelled_messages() -> None:
         "zh-CN",
         title="A 客户周报",
     ).text
-    assert failed == "后台任务失败：A 客户周报\n原因：SKILL_EXECUTION_FAILED boom"
+    assert failed == (
+        "后台任务失败：A 客户周报\n原因：技能执行失败：boom。请稍后重试或联系管理员。"
+        "（错误码：SKILL_EXECUTION_FAILED）"
+    )
+    contract = build_delivery_message(
+        _task(
+            status="FAILED",
+            error_code="SKILL_OUTPUT_CONTRACT_VIOLATION",
+            error_message="Skill exited non-zero without a failure envelope",
+        ),
+        "zh-CN",
+        title="A 客户周报",
+    ).text
+    assert "没有返回可核验的失败信息" in contract
+    assert "SKILL_OUTPUT_CONTRACT_VIOLATION" in contract
+    assert "Skill exited" not in contract
+    assert "任务中心" not in contract
+    platform_503 = build_delivery_message(
+        _task(
+            status="FAILED",
+            error_code="SKILL_EXECUTION_FAILED",
+            error_message="接口返回 HTTP 503",
+        ),
+        "zh-CN",
+        title="A 客户周报",
+    ).text
+    assert "接口返回 HTTP 503" in platform_503
+    assert "稍后重试" in platform_503
+    english = build_delivery_message(
+        _task(status="FAILED", error_code="SKILL_EXECUTION_FAILED", error_message="boom"),
+        "en-US",
+        title="Weekly report",
+    ).text
+    assert english == (
+        "Background task failed: Weekly report\n"
+        "Reason: The skill execution failed: boom. Retry later or contact an administrator. "
+        "(code: SKILL_EXECUTION_FAILED)"
+    )
     deadline = build_delivery_message(
         _task(status="FAILED", error_code="TASK_DEADLINE_EXCEEDED"), "en-US", title="Weekly report"
     ).text
@@ -83,9 +121,20 @@ def test_failed_task_keeps_partial_result_summary() -> None:
     ).text
     assert text == (
         "后台任务失败：A 客户周报\n"
-        "原因：COMMAND_BLOCKED adjudication denied tool call(s): execute\n"
+        "原因：执行失败。请稍后重试或联系管理员。（错误码：COMMAND_BLOCKED）\n"
         "已保留部分结果：已完成 30.30.12.2 的排查结论"
     )
+
+
+def test_too_small_failure_explains_the_channel_limit() -> None:
+    text = build_delivery_message(
+        _task(status="FAILED", error_code="ARTIFACT_TOO_SMALL"),
+        "zh-CN",
+        title="A 客户周报",
+    ).text
+
+    assert "文件太小" in text
+    assert "ARTIFACT_TOO_SMALL" in text
 
 
 def test_task_title_prefers_schedule_name_then_reminder_text() -> None:
@@ -102,3 +151,15 @@ def test_human_question_message_is_a_short_task_center_pointer() -> None:
     assert "任务中心" in text
     assert "请选择客户" not in text
     assert "message_id" not in text and "secret" not in text.lower()
+
+
+def test_failure_detail_is_bounded_and_unknown_errors_stay_private() -> None:
+    task = _task(status="FAILED", error_code="SKILL_EXECUTION_FAILED", error_message="x" * 9000)
+    text = build_delivery_message(task, "zh-CN", title="日报").text
+    assert "x" * (MAX_ERROR_CHARS - 1) + "…" in text
+    assert text.endswith("（错误码：SKILL_EXECUTION_FAILED）")
+    task.error_code = "UNEXPECTED"
+    task.error_message = "internal details"
+    text = build_delivery_message(task, "en-US", title="Report").text
+    assert "internal details" not in text
+    assert "The task failed" in text

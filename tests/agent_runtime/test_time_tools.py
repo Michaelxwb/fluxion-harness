@@ -92,7 +92,22 @@ async def test_convert_instant(arguments: dict[str, str], expected: str, zone: s
 
     tool = _registry_for("Asia/Shanghai").get(CURRENT_TIME_TOOL)
     result = await tool.handler(arguments, call=ToolCall(call_id="c", name=CURRENT_TIME_TOOL))
-    assert json.loads(result.content) == {"datetime": expected, "timezone": zone}
+    payload = json.loads(result.content)
+    assert payload["datetime"] == expected and payload["timezone"] == zone
+    assert payload["epoch_ms"] == int(datetime.fromisoformat(expected).timestamp() * 1000)
+
+
+@pytest.mark.parametrize(("value", "milliseconds"), [
+    ("2026-12-11T09:00:00+08:00", 1796950800000),
+    ("2026-12-12T09:00:00+08:00", 1797037200000),
+    ("1969-12-31T23:59:59.999999Z", -1),
+])
+async def test_query_window_milliseconds(value: str, milliseconds: int) -> None:
+    import json
+
+    tool = _registry_for("Asia/Shanghai").get(CURRENT_TIME_TOOL)
+    result = await tool.handler({"datetime": value}, call=ToolCall(call_id="c", name=CURRENT_TIME_TOOL))
+    assert json.loads(result.content)["epoch_ms"] == milliseconds
 
 
 @pytest.mark.parametrize("arguments", [

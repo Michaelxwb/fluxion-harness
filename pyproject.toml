@@ -32,6 +32,7 @@ dev = [
   "muad-artifact-store",
   "muad-common",
   "muad-contracts",
+  "muad-message-delivery",
   "muad-logging",
   "muad-platform-sdk",
   "muad-skill-sdk",
@@ -50,6 +51,7 @@ muad-api = { workspace = true }
 muad-artifact-store = { workspace = true }
 muad-common = { workspace = true }
 muad-contracts = { workspace = true }
+muad-message-delivery = { workspace = true }
 muad-logging = { workspace = true }
 muad-platform-sdk = { workspace = true }
 muad-skill-sdk = { workspace = true }
@@ -71,6 +73,7 @@ members = [
   "packages/artifact-store",
   "packages/common",
   "packages/contracts",
+  "packages/message-delivery",
   "packages/logging-kit",
   "packages/platform-sdk",
   "packages/skill-sdk",

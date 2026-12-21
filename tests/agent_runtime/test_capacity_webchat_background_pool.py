@@ -49,7 +49,7 @@ from muad_agent_runtime.application.model_capacity_service import ModelCapacityS
 from muad_agent_runtime.application.run_service import snapshot_policy
 from muad_agent_runtime.infrastructure.console_client import ConsoleCredentialsClient
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.model_dispatch_store import MemberRef
+from muad_agent_runtime.infrastructure.model_config_reader import MemberRef
 from muad_agent_runtime.infrastructure.models.runtime import RunRecord, RuntimeSnapshot
 from muad_api import render_metrics
 from muad_common import SharedSettings
@@ -63,9 +63,13 @@ from muad_contracts.model_pool import (
     derive_model_key_resource_id,
 )
 from muad_contracts.platform_settings import MemoryPolicySettings
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from agent_runtime.model_control_support import ready_control
+
 ENTRY_ID = uuid.uuid4()
+
 
 pytestmark = pytest.mark.integration
 
@@ -248,42 +252,64 @@ async def console_url() -> AsyncIterator[str]:
 
 
 async def _lease_rows(tenant_id: str, *, run_id: uuid.UUID | None = None) -> list[dict[str, Any]]:
-    where = "tenant_id = :tenant_id" + ("" if run_id is None else " AND run_id = :run_id")
+    where = "tenant_id = :tenant_id"
+    if run_id is not None:
+        where += " AND owner_type = 'RUN' AND owner_id = :run_id"
     async with get_session_factory()() as session:
         rows = (
             await session.execute(
                 sa.text(
-                    "SELECT call_attempt_id, deployment_id, credential_id, key_resource_id,"
-                    " workload, lease_owner, state, reserved_tokens, run_id, memory_job_id"
-                    " FROM runtime.model_call_lease WHERE " + where + " ORDER BY create_time"
+                    "SELECT id, owner_type, owner_id, deployment_id, credential_id, key_resource_id,"
+                    " workload, lease_owner, state, reserved_tokens"
+                    " FROM runtime.model_call_evidence WHERE " + where + " ORDER BY create_time, id"
                 ).bindparams(tenant_id=tenant_id, run_id=run_id)
             )
         ).mappings().all()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "call_attempt_id": row["id"],
+            "deployment_id": row["deployment_id"],
+            "credential_id": row["credential_id"],
+            "key_resource_id": row["key_resource_id"],
+            "workload": row["workload"],
+            "lease_owner": row["lease_owner"],
+            "state": row["state"],
+            "reserved_tokens": row["reserved_tokens"],
+            "run_id": row["owner_id"] if row["owner_type"] == "RUN" else None,
+            "memory_job_id": row["owner_id"] if row["owner_type"] == "MEMORY_JOB" else None,
+        }
+        for row in rows
+    ]
+
+
+async def _redis_cap_fields(tenant_id: str, key_resource_id: uuid.UUID) -> dict[str, str]:
+    from muad_contracts.model_control import cap_key_resource_key
+
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        return dict(await client.hgetall(cap_key_resource_key(tenant_id, key_resource_id)))
+    finally:
+        await client.aclose()
 
 
 async def _capacity_row(tenant_id: str, key_resource_id: uuid.UUID) -> dict[str, Any]:
-    async with get_session_factory()() as session:
-        row = (
-            await session.execute(
-                sa.text(
-                    "SELECT inflight, reserved_requests, reserved_tokens FROM runtime.model_capacity"
-                    " WHERE tenant_id = :tenant_id AND resource_type = 'KEY' AND resource_id = :id"
-                ).bindparams(tenant_id=tenant_id, id=key_resource_id)
-            )
-        ).mappings().one_or_none()
-    assert row is not None, "同一物理 Key 必须有且只有一行容量"
-    return dict(row)
+    fields = await _redis_cap_fields(tenant_id, key_resource_id)
+    assert fields, "同一物理 Key 必须有且只有一行容量"
+    return {
+        "inflight": int(fields.get("inflight", "0")),
+        "reserved_requests": int(fields.get("req", "0")),
+        "reserved_tokens": int(fields.get("tokens", "0")),
+    }
 
 
 async def _capacity_row_count(tenant_id: str) -> int:
-    async with get_session_factory()() as session:
-        return int(
-            await session.scalar(
-                sa.text("SELECT count(*) FROM runtime.model_capacity WHERE tenant_id = :tenant_id")
-                .bindparams(tenant_id=tenant_id)
-            )
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        return len(
+            [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:cap:*")]
         )
+    finally:
+        await client.aclose()
 
 
 async def _audit_rows(tenant_id: str, run_id: uuid.UUID) -> list[dict[str, Any]]:
@@ -301,16 +327,23 @@ async def _audit_rows(tenant_id: str, run_id: uuid.UUID) -> list[dict[str, Any]]
 
 
 async def _dispatch_counts(tenant_id: str) -> dict[uuid.UUID, int]:
-    async with get_session_factory()() as session:
-        rows = (
-            await session.execute(
-                sa.text(
-                    "SELECT model_id, dispatch_count FROM runtime.model_dispatch_state"
-                    " WHERE tenant_id = :tenant_id"
-                ).bindparams(tenant_id=tenant_id)
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    counts: dict[uuid.UUID, int] = {}
+    try:
+        keys = [key async for key in client.scan_iter(match=f"muad:modelctl:{{{tenant_id}}}:dispatch:*")]
+        for key in keys:
+            parts = key.split(":")
+            model_id = uuid.UUID(parts[-2])
+            fields = await client.hgetall(key)
+            total = sum(
+                int(value)
+                for field, value in fields.items()
+                if field.startswith("d:") and field.endswith(":count")
             )
-        ).mappings().all()
-    return {row["model_id"]: int(row["dispatch_count"]) for row in rows}
+            counts[model_id] = counts.get(model_id, 0) + total
+    finally:
+        await client.aclose()
+    return counts
 
 
 async def _run_status(tenant_id: str, run_id: uuid.UUID) -> str:
@@ -484,6 +517,7 @@ async def _seed_background_tenant(probe_url: str) -> BackgroundTenant:
             session, tenant_id=tenant_id, model_id=summary_model_id, credential_id=credential_id
         )
         await session.commit()
+    await ready_control(tenant_id)
     return BackgroundTenant(
         tenant_id=tenant_id,
         agent_id=uuid.uuid4(),
@@ -512,9 +546,7 @@ async def background_tenant(
         async with get_session_factory()() as session:
             for statement in (
                 "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_dispatch_state WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_capacity WHERE tenant_id = :tenant_id",
+                "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.memory_consolidation_job WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.memory_command_receipt WHERE tenant_id = :tenant_id",
                 "DELETE FROM runtime.user_memory_history WHERE tenant_id = :tenant_id",
@@ -924,6 +956,7 @@ async def _seed_isolated_control(factory: Any, *, probe_url: str, tenant_id: str
         deployment_id = await _insert_deployment(
             session, tenant_id=tenant_id, model_id=model_id, credential_id=credential_id
         )
+    await ready_control(tenant_id)
     return FrozenMember(
         model_id=model_id,
         deployment_id=deployment_id,
@@ -1042,29 +1075,36 @@ async def _isolated_leases(factory: Any, tenant_id: str) -> list[dict[str, Any]]
         rows = (
             await session.execute(
                 sa.text(
-                    "SELECT call_attempt_id, workload, lease_owner, epoch, state, reserved_tokens,"
-                    " key_resource_id, run_id, memory_job_id"
-                    " FROM runtime.model_call_lease WHERE tenant_id = :tenant_id ORDER BY create_time"
+                    "SELECT id, owner_type, owner_id, deployment_id, credential_id, key_resource_id,"
+                    " workload, lease_owner, epoch, state, reserved_tokens"
+                    " FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id"
+                    " ORDER BY create_time, id"
                 ).bindparams(tenant_id=tenant_id)
             )
         ).mappings().all()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "call_attempt_id": row["id"],
+            "deployment_id": row["deployment_id"],
+            "credential_id": row["credential_id"],
+            "workload": row["workload"],
+            "lease_owner": row["lease_owner"],
+            "epoch": row["epoch"],
+            "state": row["state"],
+            "reserved_tokens": row["reserved_tokens"],
+            "key_resource_id": row["key_resource_id"],
+            "run_id": row["owner_id"] if row["owner_type"] == "RUN" else None,
+            "memory_job_id": row["owner_id"] if row["owner_type"] == "MEMORY_JOB" else None,
+        }
+        for row in rows
+    ]
 
 
 async def _isolated_capacity(
     factory: Any, tenant_id: str, key_resource_id: uuid.UUID
 ) -> dict[str, Any]:
-    async with factory() as session:
-        row = (
-            await session.execute(
-                sa.text(
-                    "SELECT inflight, reserved_requests, reserved_tokens FROM runtime.model_capacity"
-                    " WHERE tenant_id = :tenant_id AND resource_type = 'KEY' AND resource_id = :id"
-                ).bindparams(tenant_id=tenant_id, id=key_resource_id)
-            )
-        ).mappings().one_or_none()
-    assert row is not None, "同一物理 Key 必须有且只有一行容量"
-    return dict(row)
+    del factory
+    return await _capacity_row(tenant_id, key_resource_id)
 
 
 async def _memory_row_count(factory: Any, tenant_id: str) -> int:

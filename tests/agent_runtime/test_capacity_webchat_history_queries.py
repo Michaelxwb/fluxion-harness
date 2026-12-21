@@ -1353,6 +1353,57 @@ async def test_b250_published_attachment_rides_on_the_run_answer(
     assert page.items[1].attachments[0].available is True
 
 
+async def test_b250_publication_merges_into_the_last_answer_and_keeps_originals(
+    tenant: TenantContext, client: AsyncClient
+) -> None:
+    """同页多条助手答复只把发布挂到最后一条，原附件不被覆盖。"""
+    conversation_id = await _seed_conversation(tenant)
+    run_id = await _seed_active_run(tenant, conversation_id)
+    first = await _seed_artifact(
+        tenant, conversation_id, run_id=run_id, filename="first.txt"
+    )
+    second = await _seed_artifact(
+        tenant, conversation_id, run_id=run_id, filename="second.txt"
+    )
+    published = await _seed_artifact(
+        tenant, conversation_id, run_id=run_id, filename="published.txt"
+    )
+    await _append_message(
+        tenant.tenant_id,
+        conversation_id,
+        text="中间答复",
+        event_type="ASSISTANT_MESSAGE",
+        run_id=run_id,
+        attachment_ids=(first,),
+    )
+    await publish_artifact_to_conversation(
+        get_session_factory,
+        tenant_id=tenant.tenant_id,
+        conversation_id=conversation_id,
+        run_id=run_id,
+        artifact_id=published,
+    )
+    await _append_message(
+        tenant.tenant_id,
+        conversation_id,
+        text="最终答复",
+        event_type="ASSISTANT_MESSAGE",
+        run_id=run_id,
+        attachment_ids=(second,),
+    )
+
+    response = await _get(
+        client, _messages_path(conversation_id), tenant, **_read_scope(tenant),
+        page=1, page_size=50,
+    )
+    page = _page_data(response, WebchatMessagePage)
+
+    answers = [item for item in page.items if item.role == "ASSISTANT"]
+    assert [item.text for item in answers] == ["中间答复", "最终答复"]
+    assert [item.artifact_id for item in answers[0].attachments] == [first]
+    assert [item.artifact_id for item in answers[1].attachments] == [second, published]
+
+
 async def test_b250_published_attachment_survives_a_run_without_an_answer(
     tenant: TenantContext, client: AsyncClient
 ) -> None:

@@ -61,6 +61,7 @@ def build_draft_shell_runner(
         workspaces=SqlDraftTestWorkspaceStore(
             build_workspace_store(resolved, session_factory_provider=session_factory_provider),
             session_factory_provider,
+            occupancy_client=console,
         ),
         runner_factory=runner_factory,
         max_file_bytes=resolved.skill_draft_file_max_bytes,

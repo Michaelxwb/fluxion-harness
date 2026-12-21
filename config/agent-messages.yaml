@@ -393,6 +393,24 @@ messages:
   failure.SKILL_EXECUTION_FAILED.next:
     zh-CN: "请根据返回的信息处理；若持续失败，请联系管理员查看运行记录。"
     en-US: "Use the returned information to resolve the issue; if it persists, ask an administrator to check the run record."
+  failure.SKILL_STDOUT_LIMIT.title:
+    zh-CN: "技能标准输出或错误输出超过限制。"
+    en-US: "The skill standard output or error output exceeded the allowed limit."
+  failure.SKILL_STDOUT_LIMIT.next:
+    zh-CN: "请减少标准输出或错误输出的内容（大结果请写入输出目录或文件）后再试。"
+    en-US: "Reduce standard output/error output (write large results to output files) and try again."
+  failure.SANDBOX_OUTPUT_LIMIT.title:
+    zh-CN: "技能输出目录超过限额。"
+    en-US: "The skill output directory exceeded its limit."
+  failure.SANDBOX_OUTPUT_LIMIT.next:
+    zh-CN: "请减少输出文件数量或单个/总大小后再试。"
+    en-US: "Reduce the number or size of output files and try again."
+  failure.SKILL_OUTPUT_PATH_INVALID.title:
+    zh-CN: "技能输出路径不安全或无效。"
+    en-US: "The skill output path is invalid or unsafe."
+  failure.SKILL_OUTPUT_PATH_INVALID.next:
+    zh-CN: "请修正输出路径或输出目录结构（不要使用越界或符号链接路径）后再试。"
+    en-US: "Fix the output path or output directory layout (no escaping or symlink paths) and try again."
   failure.SKILL_OUTPUT_CONTRACT_VIOLATION.title:
     zh-CN: "技能未按约定报告失败原因。"
     en-US: "The skill did not report its failure as required."
@@ -432,6 +450,12 @@ messages:
   failure.RUN_ABANDONED.next:
     zh-CN: "可在当前对话继续；如涉及写入，请先核对是否已生效。"
     en-US: "Continue in this chat. Check whether any changes took effect before retrying."
+  failure.RUN_SHUTDOWN.title:
+    zh-CN: "执行服务重启，本轮已中断。"
+    en-US: "The execution service restarted, so this run was interrupted."
+  failure.RUN_SHUTDOWN.next:
+    zh-CN: "这是平台重启导致的中断，不需要修改参数；请在当前对话重试。"
+    en-US: "This interruption was caused by a platform restart; retry in this chat without changing the request."
   failure.RUN_NO_PROGRESS.title:
     zh-CN: "执行失败且无法继续，已停止。"
     en-US: "The run failed and could not continue, so it stopped."
@@ -541,8 +565,8 @@ messages:
     zh-CN: "触发时间已经过去。"
     en-US: "The trigger time has passed."
   failure.SCHEDULE_NO_FUTURE_OCCURRENCE.next:
-    zh-CN: "请重新选择未来的时间。"
-    en-US: "Choose a future time."
+    zh-CN: "请重新选择未来的时间；不要输出错误码，也不要声称草稿已被删除或作废。"
+    en-US: "Choose a future time; do not print the error code or claim the draft was deleted."
   failure.SCHEDULE_DEPENDENCY_MISSING.title:
     zh-CN: "定时任务依赖的技能或工具不可用。"
     en-US: "A skill or tool required by the schedule is unavailable."

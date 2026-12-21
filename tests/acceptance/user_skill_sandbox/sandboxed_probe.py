@@ -301,7 +301,7 @@ time.sleep(0.2)
     await asyncio.sleep(0.5)
     orphans = _matching_processes(marker)
     return {
-        "ok": result.output_notice == "SANDBOX_OUTPUT_LIMIT",
+        "ok": result.output_notice == "SKILL_STDOUT_LIMIT",
         "result": _result_payload(result),
         "stdout_bytes": len(result.stdout.encode("utf-8")),
         "rss_delta_kb": after - before,

@@ -127,7 +127,7 @@ def _conversation_conditions(
         Conversation.tenant_id == scope.tenant_id,
         Conversation.user_id == scope.user_id,
         Conversation.agent_id == scope.agent_id,
-        Conversation.is_deleted.is_(False),
+        ((Conversation.is_deleted) == sa.false()),
     ]
     if not scope.entry_agnostic:
         # 严格模式仍按入口过滤；跨入口共享会话时按 user + Agent 聚合，入口只作来源。
@@ -183,7 +183,7 @@ def _message_conditions(
         # 无 Run 归属的历史事件无法证实来源，不冒认成网页历史（与「无法证实归属保留审计」同口径）。
         CanonicalEvent.run_id.is_not(None),
         CanonicalEvent.seq <= watermark,
-        CanonicalEvent.is_deleted.is_(False),
+        ((CanonicalEvent.is_deleted) == sa.false()),
     ]
 
 
@@ -196,7 +196,7 @@ def _hidden_confirmation_receipt(watermark: int) -> sa.ColumnElement[bool]:
         later_event.c.run_id == CanonicalEvent.run_id,
         later_event.c.seq > CanonicalEvent.seq,
         later_event.c.seq <= watermark,
-        later_event.c.is_deleted.is_(False),
+        ((later_event.c.is_deleted) == sa.false()),
     )
     answer_exists = sa.exists().where(*same_run, later_event.c.event_type == "ASSISTANT_MESSAGE")
     # 取消与正常完成都写 RUN_COMPLETED；失败（含 deadline/reaper）写 RUN_FAILED。
@@ -379,7 +379,7 @@ class WebchatHistoryService:
                 Conversation.id == conversation_id,
                 Conversation.tenant_id == tenant_id,
                 Conversation.user_id == user_id,
-                Conversation.is_deleted.is_(False),
+                ((Conversation.is_deleted) == sa.false()),
             )
         )
         if conversation is None or conversation.channel_account_id is None:
@@ -466,7 +466,7 @@ class WebchatHistoryService:
                 ChannelNotification.user_id == scope.user_id,
                 ChannelNotification.conversation_id.in_(conversation_ids),
                 ChannelNotification.read_at.is_(None),
-                ChannelNotification.is_deleted.is_(False),
+                ((ChannelNotification.is_deleted) == sa.false()),
             )
             .distinct()
         )
@@ -490,7 +490,7 @@ class WebchatHistoryService:
                     ChannelNotification.tenant_id == scope.tenant_id,
                     ChannelNotification.user_id == scope.user_id,
                     ChannelNotification.conversation_id == conversation_id,
-                    ChannelNotification.is_deleted.is_(False),
+                    ((ChannelNotification.is_deleted) == sa.false()),
                 )
             )
         ).one()
@@ -507,22 +507,35 @@ class WebchatHistoryService:
                 RunRecord.tenant_id == scope.tenant_id,
                 RunRecord.conversation_id.in_(conversation_ids),
                 RunRecord.status.in_(ACTIVE_RUN_STATUSES),
-                RunRecord.is_deleted.is_(False),
+                ((RunRecord.is_deleted) == sa.false()),
             )
         )
         return {row.conversation_id: _active_run_status(row.status) for row in rows}
 
     async def _active_run_view(self, conversation: Conversation) -> WebchatActiveRun | None:
-        run = await self._session.scalar(
-            sa.select(RunRecord).where(
-                RunRecord.tenant_id == conversation.tenant_id,
-                RunRecord.conversation_id == conversation.id,
-                RunRecord.status.in_(ACTIVE_RUN_STATUSES),
-                RunRecord.is_deleted.is_(False),
+        row = (
+            await self._session.execute(
+                sa.select(
+                    RunRecord.id,
+                    RunRecord.tenant_id,
+                    RunRecord.status,
+                    RunRecord.queue_stage,
+                    RunRecord.queue_reason,
+                    RunRecord.queued_at,
+                    RunRecord.queue_deadline_at,
+                    RunRecord.start_time,
+                    RunRecord.deadline_at,
+                ).where(
+                    RunRecord.tenant_id == conversation.tenant_id,
+                    RunRecord.conversation_id == conversation.id,
+                    RunRecord.status.in_(ACTIVE_RUN_STATUSES),
+                    ((RunRecord.is_deleted) == sa.false()),
+                )
             )
-        )
-        if run is None:
+        ).mappings().first()
+        if row is None:
             return None
+        run = RunRecord(**dict(row))
         if conversation.last_run_id != run.id:
             # 活跃 Run 必是最近一轮（`_create_run` 同事务写指针）；不一致是数据异常，显式失败。
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
@@ -577,7 +590,7 @@ class WebchatHistoryService:
         """
         publications: dict[uuid.UUID, list[WebchatHistoryMessage]] = {}
         entries: list[tuple[int, WebchatHistoryMessage]] = []
-        answers: set[int] = set()
+        answer_index: dict[uuid.UUID, int] = {}
         for row in reversed(rows):
             if row.event_type == PUBLISH_EVENT_TYPE:
                 published = _publication_message(row, artifacts)
@@ -586,23 +599,25 @@ class WebchatHistoryService:
             item = _visible_message(row, artifacts)
             if item is not None:
                 if row.event_type == "ASSISTANT_MESSAGE":
-                    answers.add(len(entries))
+                    # 只合入同页**最后一条**后续助手答复；更早的回复保持原样。
+                    answer_index[item.run_id] = len(entries)
                 entries.append((item.seq, item))
         merged: set[uuid.UUID] = set()
-        for index, (seq, item) in enumerate(entries):
-            if index not in answers or item.run_id not in publications:
-                continue
-            attachments = [
-                attachment
-                for message in publications[item.run_id]
-                for attachment in message.attachments
-            ]
-            entries[index] = (seq, item.model_copy(update={"attachments": attachments}))
-            merged.add(item.run_id)
         for run_id, messages in publications.items():
-            if run_id in merged:
+            index = answer_index.get(run_id)
+            if index is None:
+                entries.extend((message.seq, message) for message in messages)
                 continue
-            entries.extend((message.seq, message) for message in messages)
+            seq, item = entries[index]
+            ordered = {attachment.artifact_id: attachment for attachment in item.attachments}
+            for message in messages:
+                for attachment in message.attachments:
+                    ordered.setdefault(attachment.artifact_id, attachment)
+            entries[index] = (
+                seq,
+                item.model_copy(update={"attachments": list(ordered.values())}),
+            )
+            merged.add(run_id)
         entries.sort(key=lambda pair: pair[0])
         return [item for _, item in entries]
 

@@ -96,6 +96,7 @@ async def test_console_list_detail_carry_worker_v2_facts(
     assert data["revision_no"] == 2
     assert data["dependencies"] == ["MCP:crm:customer.report"]
     assert data["delivery_intent"] == "NONE"
+    assert data["destination"]["kind"] == "NONE"
     assert data["payload"]["kind"] == "AGENT_TURN"
     assert data["session_target"] == "isolated"
     assert data["tools_allow"] == ["MCP:crm:customer.report"]
@@ -428,6 +429,9 @@ async def test_console_task_views_carry_wait_snapshot_and_human(
     detail = await client.get(f"/api/v1/tasks/{waiting_human}", headers=headers)
     assert detail.status_code == 200, detail.text
     data = detail.json()["data"]
+    assert data["result_status"] is None
+    assert data["delivery_summary"]["status"] in ("UNKNOWN", "NOT_PUSHED")
+    assert data["delivery_summary"]["items"] == []
     assert data["status"] == "WAITING_HUMAN"
     assert data["task_type"] == "AGENTIC"
     assert data["snapshot"]["schema_version"] == 4

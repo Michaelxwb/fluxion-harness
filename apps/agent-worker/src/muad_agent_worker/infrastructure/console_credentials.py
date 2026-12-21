@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -28,9 +29,33 @@ DEFAULT_TIMEOUT_SEC = 5.0
 class CredentialResolutionError(Exception):
     """凭据不可解析：`code` 是 Console 的稳定错误码（无结论时 `CREDENTIAL_UNAVAILABLE`）。"""
 
-    def __init__(self, message: str, *, code: str = "CREDENTIAL_UNAVAILABLE") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "CREDENTIAL_UNAVAILABLE",
+        data: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.data = _diagnostic_data(data)
+
+
+_DIAGNOSTIC_KEYS = ("deployment_id", "credential_id", "expected_revision", "actual_revision")
+
+
+def _diagnostic_data(data: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Only expose non-secret locator fields; never carry plaintext or endpoint data."""
+    if not isinstance(data, Mapping):
+        return {}
+    result: dict[str, Any] = {}
+    for key in _DIAGNOSTIC_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            result[key] = value
+        elif isinstance(value, int) and not isinstance(value, bool):
+            result[key] = value
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +146,12 @@ class ConsoleCredentialClient:
         body = _envelope(response)
         code = body.get("code")
         if code != "0":
-            raise CredentialResolutionError(str(code), code=str(code))
+            raw_data = body.get("data")
+            raise CredentialResolutionError(
+                str(code),
+                code=str(code),
+                data=raw_data if isinstance(raw_data, Mapping) else None,
+            )
         data = body.get("data")
         if not isinstance(data, dict):
             raise CredentialResolutionError("malformed_credentials_response")

@@ -15,10 +15,12 @@ from muad_logging.redaction import redact_text
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
 
 from .contracts import (
+    ProfileFailureCause,
     SkillExecutionError,
     SkillExecutionRequest,
     SkillExecutionResult,
     SkillExecutionStatus,
+    SkillResultContractState,
     SkillReviewTarget,
 )
 
@@ -204,7 +206,27 @@ def validate_result_profile(
     if result.platform_window_limited:
         return replace(result, execution_status=SkillCallStatus.RATE_LIMITED)
     if result.status in {SkillExecutionStatus.TIMED_OUT, SkillExecutionStatus.CANCELLED}:
+        if result.output_truncated:
+            return replace(
+                result,
+                execution_status=SkillCallStatus(result.status.value),
+                contract_state=SkillResultContractState.UNVERIFIED_DUE_TO_TRUNCATION,
+                profile_failure_cause=ProfileFailureCause.TRUNCATION,
+                result_error_code=RESULT_INVALID,
+            )
         return replace(result, execution_status=SkillCallStatus(result.status.value))
+    if result.output_truncated:
+        # 输出被截断无法完成契约校验：可归因流超限（由 output_notice 决定主错误码），
+        # 但不得视为契约通过/可补救。
+        return replace(
+            result,
+            status=SkillExecutionStatus.FAILED,
+            result=None,
+            execution_status=SkillCallStatus.FAILED,
+            result_error_code=RESULT_INVALID,
+            contract_state=SkillResultContractState.UNVERIFIED_DUE_TO_TRUNCATION,
+            profile_failure_cause=ProfileFailureCause.TRUNCATION,
+        )
     try:
         payload, conclusion = _verified_payload(request, result, contract.profile, native=native)
     except (ValueError, ValidationError, RecursionError):
@@ -214,9 +236,19 @@ def validate_result_profile(
             result=None,
             execution_status=SkillCallStatus.FAILED,
             result_error_code=RESULT_INVALID,
+            contract_state=SkillResultContractState.FAILED,
+            profile_failure_cause=ProfileFailureCause.CONTRACT,
         )
     if result.status is SkillExecutionStatus.FAILED:
-        return replace(result, result=payload, stdout="", stderr="", execution_status=SkillCallStatus.FAILED)
+        return replace(
+            result,
+            result=payload,
+            stdout="",
+            stderr="",
+            execution_status=SkillCallStatus.FAILED,
+            contract_state=SkillResultContractState.PASSED,
+            profile_failure_cause=None,
+        )
     return replace(
         result,
         result=payload,
@@ -224,6 +256,8 @@ def validate_result_profile(
         stderr="",
         execution_status=SkillCallStatus.COMPLETED,
         business_conclusion=conclusion,
+        contract_state=SkillResultContractState.PASSED,
+        profile_failure_cause=None,
     )
 
 

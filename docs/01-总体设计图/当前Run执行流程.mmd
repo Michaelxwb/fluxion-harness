@@ -1,0 +1,23 @@
+flowchart LR
+  subgraph main["主执行链路"]
+    s1["1 Gateway 提交 / Runtime 受理（PG 写事务）"]
+    s2["2 历史装配 / 执行器准备 / 初始压缩"]
+    s3["3 每回合模型控制（PG 3 个短事务）"]
+    s4["4 外部模型网关调用（外部耗时主体）"]
+    s5["5 回合事件逐条持久化（最大事务放大）"]
+    s6["6 工具执行：draft / workspace / skill / egress（外部工作主体）"]
+    s7["7 回合收口：workspace/draft 事务、审计、checkpoint、压缩"]
+    s8["8 终态收尾：finalize + 通知 + 后置事件"]
+  end
+  subgraph side["关键耗时点与量化"]
+  end
+  subgraph compare["优化前后差距（同一真实样例）"]
+  end
+  s1 --> s2
+  s2 --> s3
+  s3 --> s4
+  s4 --> s5
+  s5 --> s6
+  s6 --> s7
+  s7 --> s8
+  s7 --> s3

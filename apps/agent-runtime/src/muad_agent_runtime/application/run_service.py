@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
+import random
 import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import sqlalchemy as sa
@@ -28,6 +28,7 @@ from muad_agent_core.agent.termination import TerminationReason, TerminationSnap
 from muad_agent_core.model import ModelMessage
 from muad_agent_core.sandbox.workspace import workspace_layout_from_settings
 from muad_api import AppError
+from muad_api.activity_messages import activity_messages
 from muad_api.context import current_locale, current_trace_id
 from muad_api.error_codes import ErrorCode
 from muad_api.errors import TERMINAL_RUN_ADMISSION_ERRORS
@@ -51,7 +52,6 @@ from muad_contracts import (
     ResolveModelRequest,
     RunRequest,
     RunStatus,
-    delivery_target_key,
     tool_waiting_reason,
 )
 from muad_contracts.egress_budget import EffectiveEgressBudget, resolve_egress_budget
@@ -69,6 +69,7 @@ from muad_contracts.platform_settings import (
     validate_task_execution_timeout,
 )
 from muad_logging import get_logger
+from muad_message_delivery import run_message_key, run_terminal_key
 from muad_platform_sdk.egress_source_authority import (
     SourceCancellationRequested,
     SourceDeadlineReached,
@@ -76,13 +77,20 @@ from muad_platform_sdk.egress_source_authority import (
 )
 from pydantic import ValidationError
 from sqlalchemy.engine import RowMapping
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import (
+    DisconnectionError,
+    IntegrityError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import (
+    TimeoutError as SQLAlchemyTimeoutError,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..infrastructure.cancel_hint import CancelHintStore, NullCancelHintStore
 from ..infrastructure.db import get_session_factory
 from ..infrastructure.db_clock import database_now
-from ..infrastructure.model_dispatch_store import MemberRef, ModelDispatchStore
+from ..infrastructure.model_config_reader import MemberRef, ModelConfigReader
 from ..infrastructure.models.async_tools import RunContinuation, ToolOperation
 from ..infrastructure.models.runtime import (
     Artifact,
@@ -96,6 +104,13 @@ from ..infrastructure.models.runtime import (
     ToolCallAudit,
 )
 from ..infrastructure.notification_publisher import get_notification_publisher
+from ..infrastructure.runtime_snapshot_store import (
+    RuntimeSnapshotStore,
+    RuntimeSnapshotUnavailable,
+    snapshot_content_hash,
+    snapshot_content_values,
+    snapshot_from_columns,
+)
 from ..metrics import (
     AGENT_RUNS_METRIC,
     CHANNEL_DELIVERY_FAILURE_METRIC,
@@ -105,10 +120,10 @@ from ..metrics import (
     RUN_ADMISSION_STAGE_SECONDS,
     RUN_CONSUME_SECONDS,
     RUN_FINALIZE_SECONDS,
-    RUN_FINALIZE_STAGE_SECONDS,
     RUN_LEASE_RENEW_FAILURES_TOTAL,
     RUN_LEASE_RENEW_SECONDS,
     RUN_PERSIST_EVENT_SECONDS,
+    RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL,
     RUN_QUEUE_TIMEOUT_METRIC,
     RUN_RECLAIM_METRIC,
     record_counter,
@@ -121,9 +136,14 @@ from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .async_tools.continuation_service import (
     ExecutionIdentity,
     ExecutionLeaseLost,
+    ExecutionLifecycle,
+    ExecutionStopReason,
+    bind_execution_lifecycle,
     claim_continuation,
+    current_execution_lifecycle,
     ensure_execution,
     renew_execution,
+    reset_execution_lifecycle,
 )
 from .async_tools.supervisor import ExecutionSupervisor
 from .attachments.final_media import FinalMediaRegistrar
@@ -168,11 +188,9 @@ from .channel_conversations import (
 )
 from .channel_notification_queries import KIND_SUMMARIES
 from .channel_notifications import (
-    DELIVERY_NOT_REQUIRED,
     KIND_RUN_COMPLETED,
     NotificationKind,
     RunNotificationReceipt,
-    run_terminal_delivery_key,
     write_run_notification,
 )
 from .channel_uploads import (
@@ -200,6 +218,7 @@ from .draft_authorization import DraftActionAuthorization, resolve_draft_action
 from .dto import RunWaitSummary
 from .event_batcher import EventBatchEntry, get_event_batcher
 from .event_tail_hub import (
+    MISSING_RUN_STATUS,
     CanonicalEventView,
     EventTailHub,
     TailBatch,
@@ -216,11 +235,13 @@ from .executor import (
     ExecutorRunContext,
     RunExecutor,
     default_executor_factory,
+    flushable_event_port,
 )
 from .finalization import (
     EvidenceStatus,
     FinalizationFacts,
     build_finalization_facts,
+    disclosure_locale,
     render_cancelled,
     render_finalization,
     render_pending_failure,
@@ -248,7 +269,6 @@ from .message_delivery import (
     MESSAGE_KIND_HUMAN_QUESTION,
     MessageDeliveryPayload,
     enqueue_message_delivery,
-    run_message_key,
 )
 from .ports import (
     AdmissionMaterialsClient,
@@ -297,6 +317,120 @@ logger = get_logger(__name__)
 
 ACTIVE_RUN_STATUSES = (RunStatus.CREATED, RunStatus.RUNNING, RunStatus.WAITING_INPUT, RunStatus.WAITING_TOOL)
 TERMINAL_RUN_STATUSES = (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
+
+#: 方案 C 有限快速恢复固定预算（不从心跳/租约窗口推导；测试可注入缩短）。
+_DB_RECOVERY_TOTAL_BUDGET_SEC = 2.0
+_DB_RECOVERY_RETRY_DELAY_SEC = 0.1
+_DB_RECOVERY_CLEANUP_RESERVE_SEC = 1.0
+_POST_COMMIT_NOTICE_BUDGET_SEC = 1.0
+_HEARTBEAT_RECOVERY_MAX_ATTEMPTS = 3
+_HEARTBEAT_RECOVERY_RETRY_SEC = 0.2
+_HEARTBEAT_RECOVERY_BUDGET_SEC = 1.0
+
+
+_CONNECTION_SQLSTATES = frozenset({"57P01", "57P02", "57P03"})
+_ASYNC_CONNECTION_ERRORS = frozenset(
+    {"CannotConnectNowError", "ConnectionDoesNotExistError", "ConnectionFailureError"}
+)
+
+
+def _is_connection_error_evidence(exc: BaseException) -> bool:
+    module = type(exc).__module__
+    name = type(exc).__name__
+    if module.startswith("asyncpg") and name in _ASYNC_CONNECTION_ERRORS:
+        return True
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if isinstance(sqlstate, str):
+        return sqlstate.startswith("08") or sqlstate in _CONNECTION_SQLSTATES
+    return False
+
+
+def is_transient_db_error(exc: BaseException) -> bool:
+    """只识别有明确连接失效证据的数据库瞬时错误；普通 DB 错误/业务异常不重试。"""
+    if isinstance(
+        exc,
+        (
+            ExecutionLeaseLost,
+            AppError,
+            IntegrityError,
+            asyncio.CancelledError,
+            TimeoutError,
+            SQLAlchemyTimeoutError,
+        ),
+    ):
+        return False
+    if isinstance(exc, DisconnectionError):
+        return True
+    if isinstance(
+        exc,
+        (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ConnectionRefusedError),
+    ):
+        return True
+    if _is_connection_error_evidence(exc):
+        return True
+    if isinstance(exc, SQLAlchemyError):
+        if getattr(exc, "connection_invalidated", False):
+            return True
+        orig = getattr(exc, "orig", None)
+        if isinstance(orig, BaseException) and orig is not exc:
+            return is_transient_db_error(orig)
+        return False
+    cause = exc.__cause__
+    if isinstance(cause, BaseException) and cause is not exc:
+        return is_transient_db_error(cause)
+    return False
+
+
+async def run_terminal_once_with_fast_retry[T](
+    operation: Callable[[], Awaitable[T]],
+    *,
+    run_id: uuid.UUID,
+    operation_name: str,
+) -> T:
+    """成功/失败终态写入：首次尝试 + 剩余固定预算内最多一次快速重试。
+
+    预算覆盖首次尝试、唯一重试、池/DB/锁等待与取消清理：为 wait_for 取消后的
+    Session 回滚/连接释放预留固定时间；超过总预算只记录告警，不提前释放仍在清理的槽。
+    """
+    started = time.monotonic()
+    deadline = started + _DB_RECOVERY_TOTAL_BUDGET_SEC
+    reserve = min(_DB_RECOVERY_CLEANUP_RESERVE_SEC, _DB_RECOVERY_TOTAL_BUDGET_SEC * 0.5)
+    attempt = 0
+    try:
+        while True:
+            attempt += 1
+            remaining = deadline - reserve - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("terminal recovery budget exhausted")
+            try:
+                return await asyncio.wait_for(operation(), timeout=remaining)
+            except Exception as exc:
+                remaining = deadline - reserve - time.monotonic()
+                if not is_transient_db_error(exc) or attempt >= 2 or remaining <= 0:
+                    raise
+                logger.warning(
+                    "run_terminal_retry",
+                    extra={
+                        "run_id": str(run_id),
+                        "operation": operation_name,
+                        "attempt": attempt,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                delay = min(_DB_RECOVERY_RETRY_DELAY_SEC, max(0.0, remaining / 2))
+                if delay > 0:
+                    await asyncio.sleep(delay * random.uniform(0.5, 1.0))
+    finally:
+        elapsed = time.monotonic() - started
+        if elapsed > _DB_RECOVERY_TOTAL_BUDGET_SEC:
+            logger.warning(
+                "terminal_recovery_budget_exceeded",
+                extra={
+                    "run_id": str(run_id),
+                    "operation": operation_name,
+                    "elapsed_ms": int(elapsed * 1000),
+                },
+            )
 def _effective_waiting(
     rows: Sequence[RunInterrupt], now: datetime
 ) -> list[RunInterrupt]:
@@ -695,6 +829,7 @@ class SegmentResult:
     snapshot: TerminationSnapshot | None = None
     #: 确认/拒绝工具的用户可见回执：模型没有正文时兜底成一条可见回答。
     receipt_text: str = ""
+    preview_published: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -744,7 +879,6 @@ def _canonical_json(payload: Any) -> str:
 
 def build_snapshot(
     *,
-    run_id: uuid.UUID,
     tenant_id: str,
     resolved: ResolveDefinitionResponse,
     compaction: CompactionSettings | None = None,
@@ -784,9 +918,8 @@ def build_snapshot(
     policy["async_tools"] = AsyncToolPolicy.model_validate(
         resolved.agent.runtime_config.get("async_tools", {})
     ).model_dump(mode="json")
-    return RuntimeSnapshot(
+    snapshot = RuntimeSnapshot(
         tenant_id=tenant_id,
-        run_id=run_id,
         schema_version=1,
         agent_revision=resolved.agent.revision,
         model_revision=resolved.model.revision,
@@ -796,8 +929,10 @@ def build_snapshot(
         mcp_catalog_json=[server.model_dump(mode="json") for server in resolved.mcp_servers],
         policy_json=policy,
         prompt_template_version=PROMPT_TEMPLATE_VERSION,
-        content_hash=_snapshot_hash(resolved, policy),
+        content_hash="",
     )
+    snapshot.content_hash = snapshot_content_hash(snapshot_content_values(snapshot))
+    return snapshot
 
 
 def entry_channel_of(channel_json: dict[str, Any] | None) -> str | None:
@@ -830,24 +965,53 @@ def _snapshot_model(model: Any) -> dict[str, Any]:
 
 
 def _snapshot_hash(resolved: ResolveDefinitionResponse, policy: dict[str, Any]) -> str:
-    canonical = _canonical_json(
+    return snapshot_content_hash(
         {
-            "agent": resolved.agent.model_dump(mode="json"),
-            "model": _snapshot_model(resolved.model),
-            "skills": [skill.model_dump(mode="json") for skill in resolved.skills],
-            "mcp_servers": [server.model_dump(mode="json") for server in resolved.mcp_servers],
-            "policy": policy,
+            "schema_version": 1,
+            "agent_revision": resolved.agent.revision,
+            "model_revision": resolved.model.revision,
+            "agent_json": resolved.agent.model_dump(mode="json"),
+            "model_json": _snapshot_model(resolved.model),
+            "skill_catalog_json": [skill.model_dump(mode="json") for skill in resolved.skills],
+            "mcp_catalog_json": [server.model_dump(mode="json") for server in resolved.mcp_servers],
+            "policy_json": policy,
             "prompt_template_version": PROMPT_TEMPLATE_VERSION,
         }
     )
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _executor_terminal_event(
+    event_type: str, data: dict[str, Any], seq: int
+) -> ExecutorEvent:
+    return ExecutorEvent(
+        type=event_type,
+        data=data,
+        seq=seq,
+        timestamp=_utcnow().isoformat(),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _TerminalCommit:
+    event: ExecutorEvent
+    target: RunStatus
+    wake: bool = True
+    receipt: RunNotificationReceipt | None = None
+    record_metric: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _ReapCandidate:
+    id: uuid.UUID
+    tenant_id: str
+    conversation_id: uuid.UUID
 
 
 async def reap_abandoned_runs(session_factory: async_sessionmaker[AsyncSession]) -> int:
     async with session_factory() as session:
-        candidates = list(
-            await session.scalars(
-                sa.select(RunRecord)
+        rows = (
+            await session.execute(
+                sa.select(RunRecord.id, RunRecord.tenant_id, RunRecord.conversation_id)
                 .where(
                     RunRecord.status == RunStatus.RUNNING,
                     RunRecord.lease_until < sa.func.now(),
@@ -856,7 +1020,15 @@ async def reap_abandoned_runs(session_factory: async_sessionmaker[AsyncSession])
                 .order_by(RunRecord.lease_until, RunRecord.id)
                 .limit(128)
             )
-        )
+        ).all()
+        candidates = [
+            _ReapCandidate(
+                id=row.id,
+                tenant_id=row.tenant_id,
+                conversation_id=row.conversation_id,
+            )
+            for row in rows
+        ]
     reaped = 0
     for candidate in candidates:
         reaped += await _reap_one(session_factory, candidate)
@@ -865,16 +1037,18 @@ async def reap_abandoned_runs(session_factory: async_sessionmaker[AsyncSession])
     return reaped
 
 
-async def _reap_one(factory: async_sessionmaker[AsyncSession], candidate: RunRecord) -> int:
+async def _reap_one(factory: async_sessionmaker[AsyncSession], candidate: _ReapCandidate) -> int:
     from .async_tools.operations import cancel_operations
     from .tool_result_receipts import lock_run_source
 
     async with factory() as session, session.begin():
-        run, _ = await lock_run_source(session, candidate.tenant_id, candidate)
+        run, _ = await lock_run_source(
+            session, candidate.tenant_id, candidate, with_continuation=False
+        )
         now = await database_now(session)
         if run.status != RunStatus.RUNNING or run.lease_until is None or run.lease_until >= now:
             return 0
-        await cancel_operations(session, run)
+        await cancel_operations(session, run, now=now)
         changed = await session.scalar(
             sa.update(RunRecord)
             .where(
@@ -1004,7 +1178,7 @@ async def _close_queued_run(session: AsyncSession, run: RunRecord) -> None:
         session,
         run=run,
         kind=KIND_RUN_COMPLETED,
-        delivery_key=run_terminal_delivery_key(run.id),
+        delivery_key=run_terminal_key(run.id),
         event_id=terminal_event_id,
         push_messages=True,
     )
@@ -1250,6 +1424,187 @@ class _CancelProbe:
         self._last_db_check = now
         return await self._check_db()
 
+
+@dataclass(slots=True)
+class _CancelCheck:
+    identity: ExecutionIdentity
+    future: asyncio.Future[bool]
+
+
+def _cancel_verdict(
+    identity: ExecutionIdentity,
+    row: Any,
+    moment: datetime,
+) -> bool:
+    """进程级批量取消判定：与 `_cancel_state_in_db`/`ensure_execution` 同一口径。"""
+    if row is None:
+        return True
+    (
+        run_id,
+        tenant_id,
+        status,
+        is_deleted,
+        cancel_requested,
+        lease_owner,
+        execution_epoch,
+        lease_until,
+        deadline_at,
+    ) = row[:9]
+    if (
+        is_deleted
+        or run_id != identity.run_id
+        or tenant_id != identity.tenant_id
+        or cancel_requested
+    ):
+        return True
+    if (
+        str(status) != str(RunStatus.RUNNING)
+        or lease_owner != identity.owner
+        or int(execution_epoch) != identity.epoch
+        or lease_until is None
+        or lease_until <= moment
+        or (deadline_at is not None and deadline_at <= moment)
+    ):
+        return True
+    return False
+
+
+class CancelProbeCoordinator:
+    """进程级取消探测合批：活跃 Run 的 PG 兜底检查合并为一次 `IN (...)` 查询。
+
+    Redis hint 仍逐 Run 即时生效；hint 未命中时的 PG 兜底按进程活跃集合批量执行，
+    结果按 Run 身份/epoch/lease/deadline 逐条判定，失败显式回传给全部等待者。
+    """
+
+    def __init__(self) -> None:
+        self._pending: list[_CancelCheck] = []
+        self._task: asyncio.Task[None] | None = None
+
+    async def check(self, identity: ExecutionIdentity) -> bool:
+        loop = asyncio.get_running_loop()
+        check = _CancelCheck(identity=identity, future=loop.create_future())
+        self._pending.append(check)
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._flush(), name="cancel-probe-batch")
+        return await check.future
+
+    async def _flush(self) -> None:
+        # 让同一事件循环节拍内的并发探测先入队，再合并为一条查询。
+        await asyncio.sleep(0)
+        while self._pending:
+            batch, self._pending = self._pending, []
+            try:
+                results = await self._query(batch)
+            except Exception as exc:  # noqa: BLE001 - 显式回传给每个等待者
+                for item in batch:
+                    if not item.future.done():
+                        item.future.set_exception(exc)
+                continue
+            for item, verdict in zip(batch, results, strict=True):
+                if not item.future.done():
+                    item.future.set_result(verdict)
+
+    async def _query(self, batch: list[_CancelCheck]) -> list[bool]:
+        if not batch:
+            return []
+        identities = {
+            (item.identity.tenant_id, item.identity.run_id): item.identity
+            for item in batch
+        }.values()
+        conditions = [
+            sa.and_(
+                RunRecord.tenant_id == identity.tenant_id,
+                RunRecord.id == identity.run_id,
+            )
+            for identity in identities
+        ]
+        async with get_session_factory()() as session:
+            rows = (
+                await session.execute(
+                    sa.select(
+                        RunRecord.id,
+                        RunRecord.tenant_id,
+                        RunRecord.status,
+                        RunRecord.is_deleted,
+                        RunRecord.cancel_requested,
+                        RunRecord.lease_owner,
+                        RunRecord.execution_epoch,
+                        RunRecord.lease_until,
+                        RunRecord.deadline_at,
+                        sa.func.statement_timestamp(),
+                    ).where(sa.or_(*conditions))
+                )
+            ).all()
+        by_key = {(row[1], row[0]): tuple(row) for row in rows}
+        moment = tuple(rows[0])[9] if rows else None
+        verdicts = []
+        for item in batch:
+            row = by_key.get((item.identity.tenant_id, item.identity.run_id))
+            if row is not None and row[3]:
+                row = None
+            if row is None:
+                verdicts.append(True)
+                continue
+            assert moment is not None
+            verdicts.append(_cancel_verdict(item.identity, row, moment))
+        return verdicts
+
+
+_CANCEL_COORDINATOR: CancelProbeCoordinator | None = None
+
+
+def cancel_probe_coordinator() -> CancelProbeCoordinator:
+    global _CANCEL_COORDINATOR
+    if _CANCEL_COORDINATOR is None:
+        _CANCEL_COORDINATOR = CancelProbeCoordinator()
+    return _CANCEL_COORDINATOR
+
+
+_RUN_OUTPUT_ATTACHMENTS_SQL = sa.text(
+    """
+    WITH latest AS (
+        SELECT DISTINCT ON (a.logical_file_id)
+            a.id, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json,
+            a.logical_file_id
+        FROM runtime.artifact a
+        WHERE a.tenant_id = :tenant_id
+          AND a.run_id = :run_id
+          AND a.artifact_type = :artifact_type
+          AND a.is_deleted = false
+        ORDER BY a.logical_file_id, a.version DESC
+    )
+    SELECT l.id, l.storage_key, l.media_type, l.size, l.checksum, l.metadata_json
+    FROM latest l
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM runtime.canonical_event e
+        WHERE e.tenant_id = :tenant_id
+          AND e.run_id = :run_id
+          AND e.event_type = 'ARTIFACT_CREATED'
+          AND e.artifact_id = l.id
+          AND e.is_deleted = false
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM runtime.message_delivery d
+        CROSS JOIN LATERAL jsonb_array_elements(
+            CASE
+                WHEN jsonb_typeof(d.payload_json -> 'attachments') = 'array'
+                THEN d.payload_json -> 'attachments'
+                ELSE '[]'::jsonb
+            END
+        ) AS att(value)
+        WHERE d.tenant_id = :tenant_id
+          AND d.owner_type = 'RUN'
+          AND d.owner_id = :run_id
+          AND d.kind = 'ARTIFACT'
+          AND d.status IN ('PENDING','DELIVERING','UNKNOWN','DELIVERED','DEGRADED')
+          AND d.is_deleted = false
+          AND att.value ->> 'artifact_id' = l.id::text
+    )
+    ORDER BY l.logical_file_id
+    """
+)
 
 class RunService:
     def __init__(
@@ -1880,12 +2235,58 @@ class RunService:
         run_id: uuid.UUID,
         tenant_id: str,
     ) -> tuple[RunRecord, RuntimeSnapshot | None, RunWaitSummary]:
-        run = await self._load_run_in(session, run_id, tenant_id)
+        run_row = (
+            await session.execute(
+                sa.select(
+                    RunRecord.id,
+                    RunRecord.tenant_id,
+                    RunRecord.conversation_id,
+                    RunRecord.user_id,
+                    RunRecord.agent_id,
+                    RunRecord.snapshot_id,
+                    RunRecord.status,
+                    RunRecord.cancel_requested,
+                    RunRecord.trace_id,
+                    RunRecord.error_code,
+                    RunRecord.error_message,
+                    RunRecord.start_time,
+                    RunRecord.end_time,
+                    RunRecord.deadline_at,
+                    RunRecord.queue_stage,
+                    RunRecord.queue_reason,
+                    RunRecord.queued_at,
+                    RunRecord.queue_deadline_at,
+                ).where(
+                    RunRecord.id == run_id,
+                    RunRecord.tenant_id == tenant_id,
+                    RunRecord.is_deleted.is_(False),
+                )
+            )
+        ).mappings().first()
+        if run_row is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        run = RunRecord(**dict(run_row))
         snapshot = None
         if run.snapshot_id is not None:
-            snapshot = await session.scalar(
-                sa.select(RuntimeSnapshot).where(RuntimeSnapshot.id == run.snapshot_id)
-            )
+            try:
+                row = await RuntimeSnapshotStore(session).load_columns(
+                    run.snapshot_id,
+                    run.tenant_id,
+                    (
+                        "id",
+                        "schema_version",
+                        "agent_revision",
+                        "model_revision",
+                        "prompt_template_version",
+                        "content_hash",
+                        "mcp_catalog_json",
+                    ),
+                )
+            except RuntimeSnapshotUnavailable as exc:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+            if row is None:
+                raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
+            snapshot = snapshot_from_columns(row, tenant_id=run.tenant_id)
         return run, snapshot, await self._wait_summary(run, session=session)
 
     async def get_run_scope(self, run_id: uuid.UUID, tenant_id: str, *, user_id: uuid.UUID) -> dict[str, Any]:
@@ -1950,24 +2351,28 @@ class RunService:
                 )
             )
         ).one()
-        continuation = await active.scalar(
-            sa.select(RunContinuation).where(
-                RunContinuation.tenant_id == run.tenant_id,
-                RunContinuation.run_id == run.id,
-                RunContinuation.is_deleted.is_(False),
+        continuation_row = (
+            await active.execute(
+                sa.select(RunContinuation.ready, RunContinuation.wait_generation).where(
+                    RunContinuation.tenant_id == run.tenant_id,
+                    RunContinuation.run_id == run.id,
+                    RunContinuation.is_deleted.is_(False),
+                )
             )
-        )
+        ).first()
+        resume_ready = bool(continuation_row[0]) if continuation_row is not None else False
+        wait_generation = int(continuation_row[1]) if continuation_row is not None else 0
         return RunWaitSummary(
             waiting_since=await self._waiting_since(run, session=active),
             waiting_reason=tool_waiting_reason(
                 run.status,
-                resume_ready=continuation.ready if continuation is not None else False,
+                resume_ready=resume_ready,
                 pending_submission_count=int(submission_count),
                 pending_join_count=int(join_count),
             ),
             pending_join_count=int(join_count),
             pending_submission_count=int(submission_count),
-            continuation_count=continuation.wait_generation if continuation is not None else 0,
+            continuation_count=wait_generation,
         )
 
     async def _waiting_since(self, run: RunRecord, *, session: AsyncSession | None = None) -> datetime | None:
@@ -2179,14 +2584,24 @@ class RunService:
     async def _load_snapshot(self, run: RunRecord) -> RuntimeSnapshot:
         if run.snapshot_id is None:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        snapshot = await self._session.scalar(
-            sa.select(RuntimeSnapshot)
-            .prefix_with("/* load_snapshot */")
-            .where(RuntimeSnapshot.id == run.snapshot_id)
-        )
-        if snapshot is None:
+        try:
+            row = await RuntimeSnapshotStore(self._session).load_columns(
+                run.snapshot_id,
+                run.tenant_id,
+                (
+                    "id",
+                    "agent_json",
+                    "model_json",
+                    "skill_catalog_json",
+                    "mcp_catalog_json",
+                    "policy_json",
+                ),
+            )
+        except RuntimeSnapshotUnavailable as exc:
+            raise AppError(ErrorCode.COMMON_INTERNAL_ERROR) from exc
+        if row is None:
             raise AppError(ErrorCode.COMMON_INTERNAL_ERROR)
-        return snapshot
+        return snapshot_from_columns(row, tenant_id=run.tenant_id)
 
     async def _resolve_conversation(self, request: RunRequest, tenant_id: str) -> Conversation:
         """会话解析（design §3.4 API-06 / ADR-07）：
@@ -2313,7 +2728,7 @@ class RunService:
         model_ids = tuple(
             dict.fromkeys([resolved.model.id] + ([summary_model.id] if summary_model is not None else []))
         )
-        member_refs = await ModelDispatchStore(self._session).read_member_refs_many(
+        member_refs = await ModelConfigReader(self._session).read_member_refs_many(
             tenant_id=tenant_id, model_ids=model_ids
         )
         members = member_refs.get(resolved.model.id, ())
@@ -2365,7 +2780,6 @@ class RunService:
         try:
             await self._session.flush()
             snapshot = self._build_snapshot(
-                run.id,
                 tenant_id,
                 resolved,
                 compaction,
@@ -2376,9 +2790,9 @@ class RunService:
                 members,
                 summary_members,
             )
-            self._session.add(snapshot)
+            shared = await RuntimeSnapshotStore(self._session).insert_shared(snapshot)
             await self._session.flush()
-            run.snapshot_id = snapshot.id
+            run.snapshot_id = shared.id
             mark("inserts")
             submission = await self._submissions.record_in(
                 self._session,
@@ -3220,8 +3634,7 @@ class RunService:
                     owner_id=run.id,
                     message_key=run_message_key(run.id, source_event_id),
                     kind=MESSAGE_KIND_HUMAN_QUESTION,
-                    target_key=delivery_target_key(route),
-                    route=route,
+                                route=route,
                     payload=MessageDeliveryPayload(
                         text=text, interrupt_id=str(interrupt_id)
                     ),
@@ -3384,8 +3797,8 @@ class RunService:
                 "origin": origin,
             },
         )
-        await cancel_operations(self._session, run)
         now = await database_now(self._session)
+        await cancel_operations(self._session, run, now=now)
         # 未开始执行（CREATED 排队 / WAITING_*）：直接 CAS 终态并释放份额；执行中才走协作取消。
         cooperative = run.status not in (
             RunStatus.CREATED,
@@ -3445,7 +3858,6 @@ class RunService:
 
     def _build_snapshot(
         self,
-        run_id: uuid.UUID,
         tenant_id: str,
         resolved: ResolveDefinitionResponse,
         compaction: CompactionSettings | None = None,
@@ -3457,7 +3869,6 @@ class RunService:
         summary_members: Sequence[MemberRef] | None = None,
     ) -> RuntimeSnapshot:
         return build_snapshot(
-            run_id=run_id,
             tenant_id=tenant_id,
             resolved=resolved,
             compaction=compaction,
@@ -3471,6 +3882,11 @@ class RunService:
 
     def _event_writer(self) -> EventWriter:
         return EventWriter(self._session)
+
+    def _cancel_probe_check(self, run: RunRecord) -> Any:
+        """构造批次化取消探测回调：进程内全部活跃 Run 合并为一条 PG 兜底查询。"""
+        identity = ExecutionIdentity.of(run)
+        return lambda: cancel_probe_coordinator().check(identity)
 
     async def _cancel_state_in_db(self, run: RunRecord) -> bool:
         """PG 权威判定：Run 仍存在、未请求取消、执行身份仍有效（失约即停）。"""
@@ -3508,32 +3924,139 @@ class RunService:
         return NfsArtifactStore(self._artifact_root).resolve(storage_key).read_bytes()
 
     @db_stage_scope("bg:lease")
-    async def _renew_lease_loop(self, run: RunRecord) -> None:
-        """续租心跳：**失去租约才退出**，瞬时故障不退出。
-
-        以前 `_renew_lease` 一抛错就让这个后台任务带着异常结束（异常只在 `_stream_run` 的
-        finally 里 `await` 时才炸出来），租约随之到期、Reaper 把**仍在执行**的 Run 置 FAILED
-        —— 那正是"回收后旧执行器还在跑"的可达路径（2026-10-06 review）。瞬时故障下一轮照续；
-        返回 False 才是真的不再由本实例负责（状态已变 / owner 被接管），此时退出，交给
-        `_cancel_state_in_db` 的状态判据让执行器停下。
-        """
+    async def _renew_lease_loop(
+        self,
+        run: RunRecord,
+        *,
+        lifecycle: ExecutionLifecycle | None = None,
+        execution_task: asyncio.Task[Any] | None = None,
+    ) -> None:
+        """续租心跳：瞬时 DB 故障有界快速恢复；持续失败或确定失权时停止执行。"""
+        active = lifecycle or current_execution_lifecycle() or ExecutionLifecycle()
         while True:
             await asyncio.sleep(self._settings.run_heartbeat_sec)
+            if active.stop_reason is not None or active.terminal_committed:
+                return
+            deadline = asyncio.get_running_loop().time() + _HEARTBEAT_RECOVERY_BUDGET_SEC
+            outcome, pending = await self._renew_lease_round(run, deadline=deadline)
+            if outcome == "renewed":
+                continue
+            # 只有明确未续租才可能是主动交还。耗尽预算时不能等同一个故障库提交。
+            if outcome == "lost" and active.yield_in_progress:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await active.wait_for_yield_resolution()
+                except TimeoutError:
+                    outcome = "exhausted"
+            protected = active.protected_from_heartbeat_loss
+            if not protected:
+                active.request_stop(
+                    ExecutionStopReason.LEASE_LOST
+                    if outcome == "lost"
+                    else ExecutionStopReason.HEARTBEAT_EXHAUSTED
+                )
+                if execution_task is not None and not execution_task.done():
+                    execution_task.cancel()
+            if pending is not None:
+                await self._cancel_renew_task(pending)
+            return
+
+    async def _cancel_renew_task(self, task: asyncio.Task[bool]) -> None:
+        started = time.monotonic()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - 清理失败只记录，不覆盖已完成心跳裁决
+            logger.warning(
+                "run_lease_renew_cleanup_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if elapsed_ms >= 1:
+            logger.info(
+                "run_lease_renew_cleanup_elapsed",
+                extra={"elapsed_ms": elapsed_ms},
+            )
+
+    async def _wait_renew_attempt(
+        self, task: asyncio.Task[bool], timeout: float
+    ) -> bool:
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            await self._cancel_renew_task(task)
+            raise
+        return bool(done)
+
+    def _renew_error_outcome(
+        self,
+        run: RunRecord,
+        exc: Exception,
+        *,
+        attempt: int,
+        deadline: float,
+    ) -> tuple[str, asyncio.Task[bool] | None] | None:
+        record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
+        logger.warning(
+            "run_lease_renew_failed",
+            extra={
+                "run_id": str(run.id),
+                "error": type(exc).__name__,
+                "attempt": attempt,
+            },
+        )
+        if (
+            not is_transient_db_error(exc)
+            or attempt >= _HEARTBEAT_RECOVERY_MAX_ATTEMPTS
+            or deadline - asyncio.get_running_loop().time() <= 0
+        ):
+            return "exhausted", None
+        return None
+
+    async def _renew_lease_round(
+        self, run: RunRecord, *, deadline: float
+    ) -> tuple[str, asyncio.Task[bool] | None]:
+        """一次心跳周期内的有界快速恢复；返回结论与需回收的遗留 DB 任务。
+
+        截止时间到达时立即返回（不等待被取消 DB 操作的清理），由调用方先停止业务执行，
+        再回收 DB 任务清理；业务停止硬预算与资源清理实际耗时分开计量。
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return "exhausted", None
+            task: asyncio.Task[bool] = asyncio.create_task(self._renew_lease(run))
             renew_started = time.monotonic()
             try:
-                renewed = await self._renew_lease(run)
-            except Exception as exc:  # noqa: BLE001 —— 心跳是后台任务，异常不得带走整条流
-                record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
-                logger.warning(
-                    "run_lease_renew_failed",
-                    extra={"run_id": str(run.id), "error": type(exc).__name__},
-                )
-                continue
+                done = await self._wait_renew_attempt(task, remaining)
             finally:
-                record_latency(RUN_LEASE_RENEW_SECONDS, time.monotonic() - renew_started)
-            if not renewed:
+                record_latency(
+                    RUN_LEASE_RENEW_SECONDS, time.monotonic() - renew_started
+                )
+            if not done:
                 record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
-                return
+                return "exhausted", task
+            try:
+                renewed = task.result()
+            except Exception as exc:  # noqa: BLE001 —— 心跳异常不得直接带走整条流
+                outcome = self._renew_error_outcome(
+                    run, exc, attempt=attempt, deadline=deadline
+                )
+                if outcome is not None:
+                    return outcome
+                remaining = deadline - asyncio.get_running_loop().time()
+                delay = min(_HEARTBEAT_RECOVERY_RETRY_SEC, max(0.0, remaining))
+                if delay > 0:
+                    await asyncio.sleep(delay * random.uniform(0.5, 1.0))
+                continue
+            if renewed:
+                return "renewed", None
+            record_counter(RUN_LEASE_RENEW_FAILURES_TOTAL)
+            return "lost", None
 
     async def _renew_lease(self, run: RunRecord) -> bool:
         return await renew_execution(
@@ -3572,7 +4095,8 @@ class RunService:
         )
         from .execution_checkpoint import execution_checkpoint
 
-        progress, port, async_policy = await execution_checkpoint(get_session_factory(), run)
+        progress, raw_port, async_policy = await execution_checkpoint(get_session_factory(), run)
+        port = flushable_event_port(raw_port)
         history = await self._restored_history(run, history, progress, compaction)
         skill_context = (
             await self._context_builder.load_skill_context(
@@ -3596,7 +4120,7 @@ class RunService:
                 ),
                 is_cancel_requested=_CancelProbe(
                     hint_set=lambda: self._cancel_hints.is_set(run.id),
-                    check_db=lambda: self._cancel_state_in_db(run),
+                    check_db=self._cancel_probe_check(run),
                 ).check,
                 skills=tuple(skills),
                 mcp_servers=tuple(mcp_servers),
@@ -3691,11 +4215,23 @@ class RunService:
         members: Sequence[MemberRef] | None = None,
         summary_members: Sequence[MemberRef] | None = None,
         adjudication: AdjudicationSettings | None = None,
+        heartbeat_task: asyncio.Task[None] | None = None,
+        lifecycle: ExecutionLifecycle | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
         # 租约心跳必须覆盖**领取后的全部准备阶段**（history/凭据/executor 构建），不能只在
         # 执行器循环里：100 用户实测准备阶段可超过 30s lease，Reaper 会把仍在准备的 Run 判成
         # RUN_ABANDONED。心跳与执行器分离后，准备再慢也不会失约。
-        heartbeat = asyncio.create_task(cast(Coroutine[Any, Any, None], self._renew_lease_loop(run)))
+        active = lifecycle or current_execution_lifecycle() or ExecutionLifecycle()
+        token = bind_execution_lifecycle(active)
+        owns_heartbeat = heartbeat_task is None
+        heartbeat = heartbeat_task or asyncio.create_task(
+            cast(
+                Coroutine[Any, Any, None],
+                self._renew_lease_loop(
+                    run, lifecycle=active, execution_task=asyncio.current_task()
+                ),
+            )
+        )
         try:
             if history is None:
                 if history_loader is None:
@@ -3765,9 +4301,11 @@ class RunService:
                 if terminal is not None:
                     yield terminal
         finally:
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
+            try:
+                if owns_heartbeat:
+                    await active.stop_heartbeat(heartbeat)
+            finally:
+                reset_execution_lifecycle(token)
 
     async def _start_segment_event(
         self, run: RunRecord, submission_id: uuid.UUID, resumed: bool
@@ -3814,22 +4352,15 @@ class RunService:
                 await self._consume_executor(run, submission_id, await build()),
             )
         except (ExecutionLeaseLost, SourceCancellationRequested, SourceLeaseEnded) as exc:
-            # 任期仍有效才能收尾；真正失权后只能由维护回收方写终态。
-            async with get_session_factory()() as session:
-                current = await session.scalar(sa.select(RunRecord).where(RunRecord.id == run.id))
-                if current is not None and (current.cancel_requested or isinstance(exc, SourceLeaseEnded)):
-                    try:
-                        ensure_execution(current, ExecutionIdentity.of(run), await database_now(session))
-                    except ExecutionLeaseLost:
-                        logger.debug("run_segment_owner_unavailable", extra={"run_id": str(run.id)})
-                    else:
-                        return SegmentResult(
-                            failure=None if current.cancel_requested else exc, terminal_seen=False,
-                        )
-            return None
+            return await self._lease_lost_segment(run, exc)
         except SourceDeadlineReached as exc:
             return SegmentResult(failure=RunnerDeadlineExceeded(str(exc)))
         except asyncio.CancelledError:
+            lifecycle = current_execution_lifecycle()
+            if lifecycle is not None and (
+                lifecycle.stop_reason is not None or lifecycle.protected_from_heartbeat_loss
+            ):
+                raise
             await self._finalize_failed(
                 run, submission_id, RunnerShutdown("runtime shutdown"), agent_key=agent_key
             )
@@ -3847,6 +4378,26 @@ class RunService:
                 snapshot=getattr(exc, "termination", None),
             )
 
+    async def _lease_lost_segment(
+        self, run: RunRecord, exc: Exception
+    ) -> SegmentResult | None:
+        # 任期仍有效才能收尾；真正失权后只能由维护回收方写终态。
+        async with get_session_factory()() as session:
+            current = await session.scalar(sa.select(RunRecord).where(RunRecord.id == run.id))
+            if current is None:
+                return None
+            if not (current.cancel_requested or isinstance(exc, SourceLeaseEnded)):
+                return None
+            try:
+                ensure_execution(current, ExecutionIdentity.of(run), await database_now(session))
+            except ExecutionLeaseLost:
+                logger.debug("run_segment_owner_unavailable", extra={"run_id": str(run.id)})
+                return None
+            return SegmentResult(
+                failure=None if current.cancel_requested else exc,
+                terminal_seen=False,
+            )
+
     @db_stage_scope("turn")
     async def _consume_executor(
         self, run: RunRecord, submission_id: uuid.UUID, executor: RunExecutor
@@ -3855,10 +4406,12 @@ class RunService:
         terminal_seen = False
         snapshot: TerminationSnapshot | None = None
         receipt_text = ""
+        preview_published = False
         consume_started = time.monotonic()
         first_event = True
         first_delta_ms: int | None = None
         persist_seconds = 0.0
+        pending_group: list[ExecutorEvent] = []
         try:
             async for event in executor.run():
                 if first_event:
@@ -3880,6 +4433,7 @@ class RunService:
                     text = str(event.data.get("final_text", text))
                     snapshot = TerminationSnapshot.from_payload(event.data.get("termination"))
                     receipt_text = str(event.data.get("receipt_text") or "")
+                    preview_published = event.data.get("preview_published") is True
                     terminal_seen = True
                     continue
                 is_first_delta = event.type == "message.delta" and first_delta_ms is None
@@ -3896,6 +4450,23 @@ class RunService:
                                 },
                             )
                     text += str(event.data.get("delta", ""))
+                if event.group_id is not None:
+                    pending_group.append(event)
+                    if event.group_last:
+                        persist_started = time.monotonic()
+                        await self._persist_event_group(run, submission_id, pending_group)
+                        pending_group = []
+                        elapsed = time.monotonic() - persist_started
+                        persist_seconds += elapsed
+                        record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
+                    continue
+                if pending_group:
+                    persist_started = time.monotonic()
+                    await self._persist_event_group(run, submission_id, pending_group)
+                    pending_group = []
+                    elapsed = time.monotonic() - persist_started
+                    persist_seconds += elapsed
+                    record_latency(RUN_PERSIST_EVENT_SECONDS, elapsed)
                 if event.seq is None:
                     persist_started = time.monotonic()
                     await self._persist_event(
@@ -3916,6 +4487,7 @@ class RunService:
             terminal_seen=terminal_seen,
             snapshot=snapshot,
             receipt_text=receipt_text,
+            preview_published=preview_published,
         )
 
     async def _timed_finalize(self, finalize: Awaitable[ExecutorEvent]) -> ExecutorEvent:
@@ -3929,6 +4501,9 @@ class RunService:
     async def _finish_segment(
         self, run: RunRecord, submission_id: uuid.UUID, agent_key: str, result: SegmentResult
     ) -> ExecutorEvent | None:
+        lifecycle = current_execution_lifecycle()
+        if lifecycle is not None and lifecycle.stop_reason is not None:
+            return None
         if result.failure is not None:
             return await self._timed_finalize(
                 self._finalize_failed(
@@ -3971,6 +4546,11 @@ class RunService:
                     snapshot=result.snapshot,
                 )
             )
+        if result.preview_published and result.outcome == AgentRunStatus.COMPLETED:
+            # None 表示本轮的助手消息及出站意图均已由预览事务持久化。
+            return await self._timed_finalize(
+                self._finalize_run(run, submission_id, None, agent_key=agent_key)
+            )
         if (
             result.outcome == AgentRunStatus.COMPLETED
             and result.terminal_seen
@@ -4005,15 +4585,11 @@ class RunService:
         self, run: RunRecord, snapshot: TerminationSnapshot, final_text: str,
     ) -> str:
         """正常完成时仍有未解决失败：宿主补一段确定性说明，不信任模型一定会写。"""
+        facts = build_finalization_facts(error_code=None, snapshot=snapshot)
         async with get_session_factory()() as session:
-            facts = await self._finalization_facts(
-                session,
-                tenant_id=run.tenant_id,
-                run_id=run.id,
-                error_code=None,
-                snapshot=snapshot,
+            locale = disclosure_locale(
+                final_text, fallback=await frozen_run_locale(session, run)
             )
-            locale = await frozen_run_locale(session, run)
         disclosure = render_pending_failure(facts, locale=locale)
         if not disclosure or disclosure in final_text:
             return final_text
@@ -4071,185 +4647,432 @@ class RunService:
             ) from exc
         return ExecutorEvent(type=sse_type, data=data, seq=int(seq), timestamp=_utcnow().isoformat())
 
-    @db_stage_scope("finalize")
-    async def _finalize_run(
-        self, run: RunRecord, submission_id: uuid.UUID, final_text: str, *, agent_key: str
+    async def _persist_event_group(
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        events: Sequence[ExecutorEvent],
+    ) -> None:
+        """把一批边界事件作为一个原子组提交（同事务锁源、连续 seq、一次唤醒）。"""
+        if not events:
+            return
+        tenant_id = run.tenant_id
+        conversation_id = run.conversation_id
+        identity = ExecutionIdentity.of(run)
+        entries = tuple(
+            EventBatchEntry(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                run_id=run.id,
+                identity=identity,
+                event_type=STREAM_BUSINESS_TYPES.get(event.type, event.type),
+                payload=event.data,
+                submission_id=submission_id,
+                stream_type=event.type,
+                artifact_id=_event_artifact_id(event.data),
+                on_commit=lambda: self._wake_tail(tenant_id, conversation_id),
+            )
+            for event in events
+        )
+        try:
+            seqs = await get_event_batcher(get_session_factory).submit_group(entries)
+        except SQLAlchemyError as exc:
+            raise AppError(
+                ErrorCode.RUN_EVENT_PERSISTENCE_FAILED,
+                data={"event_type": entries[-1].event_type},
+            ) from exc
+        if len(seqs) != len(entries):
+            raise AppError(
+                ErrorCode.RUN_EVENT_PERSISTENCE_FAILED,
+                data={"event_type": entries[-1].event_type},
+            )
+
+    async def _lock_terminal_source(
+        self,
+        session: AsyncSession,
+        run: RunRecord,
+        *,
+        map_missing_to_not_found: bool,
+    ) -> tuple[RunRecord, datetime, ExecutionIdentity] | ExecutorEvent:
+        from .tool_result_receipts import lock_run_source
+
+        try:
+            row, _ = await lock_run_source(
+                session, run.tenant_id, run, with_continuation=False
+            )
+        except AppError as exc:
+            if map_missing_to_not_found and exc.code == ErrorCode.TOOL_RESULT_BINDING_MISMATCH:
+                raise AppError(ErrorCode.COMMON_NOT_FOUND) from exc
+            raise
+        if row.status in TERMINAL_RUN_STATUSES:
+            return await self._terminal_event(session, row)
+        identity = ExecutionIdentity.of(run)
+        now = await database_now(session)
+        ensure_execution(row, identity, now)
+        return row, now, identity
+
+    async def _apply_terminal_run_update(
+        self,
+        session: AsyncSession,
+        *,
+        identity: ExecutionIdentity,
+        target: RunStatus,
+        now: datetime,
+        extra_values: Mapping[str, Any] | None = None,
+    ) -> uuid.UUID | None:
+        values: dict[str, Any] = {
+            "status": target,
+            "end_time": now,
+            "update_time": now,
+            "lease_owner": None,
+            "lease_until": None,
+            "queue_stage": None,
+            "admission_released_at": sa.func.coalesce(RunRecord.admission_released_at, now),
+        }
+        if extra_values:
+            values.update(extra_values)
+        updated = await session.execute(
+            sa.update(RunRecord)
+            .where(
+                RunRecord.id == identity.run_id,
+                RunRecord.tenant_id == identity.tenant_id,
+                RunRecord.is_deleted.is_(False),
+                RunRecord.status == RunStatus.RUNNING,
+                RunRecord.lease_owner == identity.owner,
+                RunRecord.execution_epoch == identity.epoch,
+                RunRecord.lease_until > sa.func.statement_timestamp(),
+                (
+                    RunRecord.deadline_at.is_(None)
+                    | (RunRecord.deadline_at > sa.func.statement_timestamp())
+                ),
+            )
+            .values(**values)
+            .returning(RunRecord.id)
+        )
+        return updated.scalar_one_or_none()
+
+    async def _resolve_terminal_update_miss(
+        self, session: AsyncSession, run: RunRecord
     ) -> ExecutorEvent:
-        def mark(stage: str, started: float) -> float:
-            record_latency(
-                RUN_FINALIZE_STAGE_SECONDS,
-                time.monotonic() - started,
-                {"stage": stage},
+        await session.rollback()
+        fresh = await session.scalar(
+            sa.select(RunRecord).where(
+                RunRecord.id == run.id,
+                RunRecord.tenant_id == run.tenant_id,
+                RunRecord.is_deleted.is_(False),
             )
-            return time.monotonic()
+        )
+        if fresh is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
+        if fresh.status in TERMINAL_RUN_STATUSES:
+            return await self._terminal_event(session, fresh)
+        raise ExecutionLeaseLost(
+            "terminal update rejected: lease, owner, epoch or deadline changed"
+        )
 
-        marker = time.monotonic()
-        receipt: RunNotificationReceipt | None = None
-        async with get_session_factory()() as session:
-            marker = mark("session_open", marker)
-            row = await session.scalar(sa.select(RunRecord).where(RunRecord.id == run.id))
-            if row is None:
-                raise AppError(ErrorCode.COMMON_NOT_FOUND)
-            if row.status in TERMINAL_RUN_STATUSES:
-                return await self._terminal_event(session, row)
-            from .async_tools.operations import cancel_operations
-            from .tool_result_receipts import lock_run_source
+    async def _finalize_run(
+        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
+    ) -> ExecutorEvent:
+        lifecycle = await self._begin_terminal_intent()
+        commit: _TerminalCommit = await run_terminal_once_with_fast_retry(
+            lambda: self._finalize_run_once(
+                run, submission_id, final_text, agent_key=agent_key
+            ),
+            run_id=run.id,
+            operation_name="run_completed",
+        )
+        if lifecycle is not None:
+            lifecycle.mark_terminal_committed()
+        await self._complete_terminal_commit(run, commit, agent_key=agent_key)
+        return commit.event
 
-            row, _ = await lock_run_source(session, run.tenant_id, row)
-            ensure_execution(row, ExecutionIdentity.of(run), await database_now(session))
-            marker = mark("lock", marker)
-            cancelled = row.cancel_requested
-            locale = await frozen_run_locale(session, row) if cancelled else None
-            if cancelled:
-                await cancel_operations(session, row)
-            marker = mark("cancel", marker)
-            target = RunStatus.CANCELLED if cancelled else RunStatus.COMPLETED
-            task_family = await read_run_task_family(session, row)
-            updated = await session.execute(
-                sa.update(RunRecord)
-                .where(RunRecord.id == run.id, RunRecord.status == RunStatus.RUNNING)
-                .values(
-                    status=target,
-                    task_family=task_family,
-                    end_time=sa.func.now(),
-                    update_time=sa.func.now(),
-                    lease_owner=None,
-                    lease_until=None,
-                    queue_stage=None,
-                )
-                .returning(RunRecord.id)
-            )
-            if updated.scalar_one_or_none() is None:
-                await session.rollback()
-                # rollback 之后 `row` 已过期：异步会话下碰它的任何属性都会抛 MissingGreenlet
-                # （2026-10-06 review）。与 `_finalize_failed` 同形——重新取一行再交给
-                # `_terminal_event`（它要读 id/conversation_id/status）。
-                fresh = await session.scalar(sa.select(RunRecord).where(RunRecord.id == run.id))
-                if fresh is None:
-                    raise AppError(ErrorCode.COMMON_NOT_FOUND)
-                return await self._terminal_event(session, fresh)
-            marker = mark("run_cas", marker)
-            # 终态释放与终态更新同事务：CAS 落败（并发收尾/回收已释放）即不递减。
-            await release_admission_in(session, run=row)
-            marker = mark("release", marker)
-            writer = EventWriter(session, allow_deleted_conversation=cancelled)
-            # 业务事实行（ContextBuilder 读取）与对外 SSE 行分开，保证重放与历史互不混淆；
-            # 两条事件同一会话、同一事务，用一次 seq 区间分配（assistant 在前、终态在后）。
-            cancelled_text = (
-                render_cancelled(locale=locale, run_id=str(row.id)) if cancelled else ""
-            )
-            assistant_payload: dict[str, Any] = (
-                {"reason": "cancelled", "final_text": cancelled_text}
-                if cancelled
-                else {"text": final_text}
-            )
-            if not cancelled:
-                attachments = await self._run_output_attachments(
-                    session, tenant_id=row.tenant_id, run_id=row.id
-                )
-                if attachments:
-                    assistant_payload["attachments"] = attachments
-            payload: dict[str, Any] = {
-                "status": str(target),
-                "final_text": cancelled_text if cancelled else final_text,
-            }
-            if cancelled:
-                payload["reason"] = "cancelled"
-            terminal_event_id = uuid.uuid4()
-            seqs = await writer.append_many(
-                [
-                    EventAppend(
-                        tenant_id=row.tenant_id,
-                        conversation_id=row.conversation_id,
-                        run_id=row.id,
-                        event_type=CANCEL_EVENT if cancelled else ASSISTANT_MESSAGE_EVENT,
-                        payload=assistant_payload,
-                        submission_id=submission_id,
-                    ),
-                    EventAppend(
-                        tenant_id=row.tenant_id,
-                        conversation_id=row.conversation_id,
-                        run_id=row.id,
-                        event_type="RUN_COMPLETED",
-                        payload=payload,
-                        submission_id=submission_id,
-                        stream_type=RUN_COMPLETED_EVENT,
-                        event_id=terminal_event_id,
-                    ),
-                ]
-            )
-            seq = int(seqs[-1])
-            marker = mark("events", marker)
-            await self._submissions.finalize_in(
-                session,
-                submission_id,
-                status=SUBMISSION_CLOSED,
-                last_seq=int(seq),
-                terminal_result_json={"status": str(target)},
-            )
-            marker = mark("submission", marker)
-            # 用户通知与终态**同一事务**（design §3.6）：feed 锁在 Conversation/Run 锁之后；
-            # 写不进去就整体回滚，绝不先提交终态再补通知。
-            # DETACH 后台任务自己投递结果：Run 终态不再重复外发（否则用户收到两条）。
-            detached = target == RunStatus.COMPLETED and await _submitted_detached_task(session, row)
-            receipt = await write_run_notification(
-                session,
-                run=row,
-                kind=KIND_RUN_COMPLETED,
-                delivery_key=run_terminal_delivery_key(row.id),
-                event_id=terminal_event_id,
-                delivery_state=DELIVERY_NOT_REQUIRED if detached else None,
-                push_messages=not detached,
-            )
-            marker = mark("notification", marker)
-            if target == RunStatus.COMPLETED:
-                # 终态 assistant 正文是真实可见消息：会话活动时间与它同事务更新（design §3.3）；
-                # 取消/失败不写可见 assistant 正文，不刷新（heartbeat/订阅同样不刷新）。
-                await session.execute(
-                    sa.update(Conversation)
-                    .where(Conversation.id == row.conversation_id)
-                    .values(last_message_at=sa.func.now())
-                )
-                marker = mark("activity", marker)
-                from .memory_job_enqueue import enqueue_completed
+    async def _begin_terminal_intent(self) -> ExecutionLifecycle | None:
+        lifecycle = current_execution_lifecycle()
+        if lifecycle is not None:
+            if lifecycle.stop_reason is not None:
+                raise ExecutionLeaseLost("execution stopped; terminal settlement skipped")
+            if not lifecycle.claim_terminal_intent():
+                raise ExecutionLeaseLost("terminal settlement already attempted for this epoch")
+        return lifecycle
 
-                await enqueue_completed(session, row, through_seq=int(seq))
-                marker = mark("memory", marker)
-            await session.commit()
-            mark("commit", marker)
-        if receipt is not None and receipt.created:
-            # 通知事实已提交：实时通道只做加速；发布失败由客户端按持久 seq 回填。
-            await get_notification_publisher().publish(
-                tenant_id=run.tenant_id,
-                user_id=run.user_id,
-                notification_id=receipt.id,
-                seq=receipt.seq,
-                notification={
-                    "id": str(receipt.id),
-                    "seq": receipt.seq,
-                    "entry_id": str(receipt.entry_id),
-                    "agent_id": str(run.agent_id),
-                    "conversation_id": str(receipt.conversation_id),
-                    "run_id": str(receipt.run_id),
-                    "task_id": None if receipt.task_id is None else str(receipt.task_id),
-                    "event_id": None if receipt.event_id is None else str(receipt.event_id),
-                    "kind": receipt.kind,
-                    "summary": KIND_SUMMARIES[cast(NotificationKind, receipt.kind)],
-                    "attachments": [],
-                    "created_at": receipt.created_at.isoformat(),
-                    "read_at": None,
+    def _replayed_commit(self, event: ExecutorEvent) -> _TerminalCommit:
+        target = RunStatus.FAILED
+        if event.type == RUN_COMPLETED_EVENT:
+            status = event.data.get("status")
+            target = RunStatus(str(status)) if status in {"COMPLETED", "CANCELLED"} else RunStatus.COMPLETED
+        return _TerminalCommit(event=event, target=target, wake=False, record_metric=False)
+
+    async def _complete_terminal_commit(
+        self, run: RunRecord, commit: _TerminalCommit, *, agent_key: str
+    ) -> None:
+        if commit.receipt is not None and commit.receipt.created:
+            await self._bounded_post_commit(
+                run,
+                "notification",
+                self._publish_terminal_notification(run, commit.receipt),
+            )
+        if commit.wake:
+            await self._bounded_post_commit(
+                run,
+                "wake",
+                self._wake_tail(run.tenant_id, run.conversation_id, state_change=True),
+            )
+        if commit.record_metric:
+            record_outcome(AGENT_RUNS_METRIC, str(commit.target), {"agent": agent_key})
+
+    async def _bounded_post_commit(
+        self, run: RunRecord, stage: str, operation: Awaitable[None]
+    ) -> None:
+        try:
+            await asyncio.wait_for(operation, timeout=_POST_COMMIT_NOTICE_BUDGET_SEC)
+        except Exception as exc:  # noqa: BLE001 - 提交后提示失败不得改变终态
+            record_counter(RUN_POST_COMMIT_NOTICE_FAILURES_TOTAL)
+            logger.warning(
+                "run_post_commit_notice_failed",
+                extra={
+                    "run_id": str(run.id),
+                    "stage": stage,
+                    "error_type": type(exc).__name__,
                 },
             )
-        await self._wake_tail(
-            run.tenant_id, run.conversation_id, state_change=True
-        )  # 提交后唤醒（ADR-02）
-        record_outcome(AGENT_RUNS_METRIC, str(target), {"agent": agent_key})
-        return ExecutorEvent(
-            type=RUN_COMPLETED_EVENT,
-            data=payload,
-            seq=int(seq),
-            timestamp=_utcnow().isoformat(),
+
+    async def _publish_terminal_notification(
+        self, run: RunRecord, receipt: RunNotificationReceipt
+    ) -> None:
+        await get_notification_publisher().publish(
+            tenant_id=run.tenant_id,
+            user_id=run.user_id,
+            notification_id=receipt.id,
+            seq=receipt.seq,
+            notification={
+                "id": str(receipt.id),
+                "seq": receipt.seq,
+                "entry_id": str(receipt.entry_id),
+                "agent_id": str(run.agent_id),
+                "conversation_id": str(receipt.conversation_id),
+                "run_id": str(receipt.run_id),
+                "task_id": None if receipt.task_id is None else str(receipt.task_id),
+                "event_id": None if receipt.event_id is None else str(receipt.event_id),
+                "kind": receipt.kind,
+                "summary": KIND_SUMMARIES[cast(NotificationKind, receipt.kind)],
+                "attachments": [],
+                "created_at": receipt.created_at.isoformat(),
+                "read_at": None,
+            },
         )
+
+    @db_stage_scope("finalize")
+    async def _finalize_run_once(
+        self, run: RunRecord, submission_id: uuid.UUID, final_text: str | None, *, agent_key: str
+    ) -> _TerminalCommit:
+        async with get_session_factory()() as session:
+            claim = await self._lock_terminal_source(
+                session, run, map_missing_to_not_found=True
+            )
+            if isinstance(claim, ExecutorEvent):
+                return self._replayed_commit(claim)
+            row, now, identity = claim
+            return await self._finalize_run_in_session(
+                session,
+                run=run,
+                row=row,
+                now=now,
+                identity=identity,
+                submission_id=submission_id,
+                final_text=final_text,
+            )
+
+    async def _finalize_run_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        run: RunRecord,
+        row: RunRecord,
+        now: datetime,
+        identity: ExecutionIdentity,
+        submission_id: uuid.UUID,
+        final_text: str | None,
+    ) -> _TerminalCommit:
+        applied = await self._apply_success_terminal_row(
+            session, run=run, row=row, now=now, identity=identity
+        )
+        if isinstance(applied, _TerminalCommit):
+            return applied
+        target, locale = applied
+        seq, payload, terminal_event_id = await self._append_success_terminal(
+            session,
+            row=row,
+            target=target,
+            cancelled=row.cancel_requested,
+            locale=locale,
+            final_text=final_text,
+            submission_id=submission_id,
+        )
+        await self._submissions.finalize_in(
+            session,
+            submission_id,
+            status=SUBMISSION_CLOSED,
+            last_seq=seq,
+            terminal_result_json={"status": str(target)},
+            now=now,
+        )
+        receipt = await self._write_success_notification(
+            session, row=row, target=target, terminal_event_id=terminal_event_id,
+            already_published=final_text is None and not row.cancel_requested,
+        )
+        if target == RunStatus.COMPLETED:
+            await self._finalize_success_activity(session, row=row, now=now, seq=seq)
+        await session.commit()
+        event = _executor_terminal_event(RUN_COMPLETED_EVENT, payload, seq)
+        return _TerminalCommit(event=event, target=target, receipt=receipt)
+
+    async def _apply_success_terminal_row(
+        self,
+        session: AsyncSession,
+        *,
+        run: RunRecord,
+        row: RunRecord,
+        now: datetime,
+        identity: ExecutionIdentity,
+    ) -> tuple[RunStatus, str | None] | _TerminalCommit:
+        from .async_tools.operations import cancel_operations
+
+        cancelled = row.cancel_requested
+        locale = await frozen_run_locale(session, row) if cancelled else None
+        if cancelled:
+            await cancel_operations(session, row, now=now)
+        target = RunStatus.CANCELLED if cancelled else RunStatus.COMPLETED
+        task_family = await read_run_task_family(session, row)
+        release_needed = row.admission_released_at is None
+        updated_id = await self._apply_terminal_run_update(
+            session,
+            identity=identity,
+            target=target,
+            now=now,
+            extra_values={"task_family": task_family},
+        )
+        if updated_id is None:
+            missed = await self._resolve_terminal_update_miss(session, run)
+            return self._replayed_commit(missed)
+        if release_needed:
+            await release_admission_in(session, run=row, terminal_released=True)
+        return target, locale
+
+    async def _append_success_terminal(
+        self,
+        session: AsyncSession,
+        *,
+        row: RunRecord,
+        target: RunStatus,
+        cancelled: bool,
+        locale: str | None,
+        final_text: str | None,
+        submission_id: uuid.UUID,
+    ) -> tuple[int, dict[str, Any], uuid.UUID]:
+        writer = EventWriter(session, allow_deleted_conversation=cancelled)
+        terminal_event_id = uuid.uuid4()
+        if final_text is None and not cancelled:
+            payload: dict[str, Any] = {"status": str(target), "final_text": ""}
+            seq = await writer.append(
+                tenant_id=row.tenant_id, conversation_id=row.conversation_id, run_id=row.id,
+                event_type="RUN_COMPLETED", payload=payload, submission_id=submission_id,
+                stream_type=RUN_COMPLETED_EVENT, event_id=terminal_event_id,
+            )
+            return seq, payload, terminal_event_id
+        assistant_payload, payload = await self._success_payloads(
+            session, row=row, target=target, cancelled=cancelled,
+            locale=locale, final_text=final_text or "",
+        )
+        seqs = await writer.append_many(
+            [
+                EventAppend(
+                    tenant_id=row.tenant_id,
+                    conversation_id=row.conversation_id,
+                    run_id=row.id,
+                    event_type=CANCEL_EVENT if cancelled else ASSISTANT_MESSAGE_EVENT,
+                    payload=assistant_payload,
+                    submission_id=submission_id,
+                ),
+                EventAppend(
+                    tenant_id=row.tenant_id,
+                    conversation_id=row.conversation_id,
+                    run_id=row.id,
+                    event_type="RUN_COMPLETED",
+                    payload=payload,
+                    submission_id=submission_id,
+                    stream_type=RUN_COMPLETED_EVENT,
+                    event_id=terminal_event_id,
+                ),
+            ]
+        )
+        return int(seqs[-1]), payload, terminal_event_id
+
+    async def _success_payloads(
+        self,
+        session: AsyncSession,
+        *,
+        row: RunRecord,
+        target: RunStatus,
+        cancelled: bool,
+        locale: str | None,
+        final_text: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        cancelled_text = (
+            render_cancelled(locale=locale, run_id=str(row.id)) if cancelled else ""
+        )
+        assistant_payload: dict[str, Any] = (
+            {"reason": "cancelled", "final_text": cancelled_text}
+            if cancelled
+            else {"text": final_text}
+        )
+        if not cancelled:
+            attachments = await self._run_output_attachments(
+                session, tenant_id=row.tenant_id, run_id=row.id
+            )
+            if attachments:
+                assistant_payload["attachments"] = attachments
+        payload: dict[str, Any] = {
+            "status": str(target),
+            "final_text": cancelled_text if cancelled else final_text,
+        }
+        if cancelled:
+            payload["reason"] = "cancelled"
+        return assistant_payload, payload
+
+    async def _write_success_notification(
+        self,
+        session: AsyncSession,
+        *,
+        row: RunRecord,
+        target: RunStatus,
+        terminal_event_id: uuid.UUID,
+        already_published: bool,
+    ) -> RunNotificationReceipt | None:
+        detached = (
+            not already_published
+            and target == RunStatus.COMPLETED
+            and await _submitted_detached_task(session, row)
+        )
+        return await write_run_notification(
+            session,
+            run=row,
+            kind=KIND_RUN_COMPLETED,
+            delivery_key=run_terminal_key(row.id),
+            event_id=terminal_event_id,
+            push_messages=not already_published and not detached,
+        )
+
+    async def _finalize_success_activity(
+        self, session: AsyncSession, *, row: RunRecord, now: datetime, seq: int
+    ) -> None:
+        await session.execute(
+            sa.update(Conversation)
+            .where(Conversation.id == row.conversation_id)
+            .values(last_message_at=now)
+        )
+        from .memory_job_enqueue import enqueue_completed
+
+        await enqueue_completed(session, row, through_seq=seq)
 
     async def _finalization_facts(
         self,
@@ -4340,131 +5163,261 @@ class RunService:
         agent_key: str,
         snapshot: TerminationSnapshot | None = None,
     ) -> ExecutorEvent:
+        lifecycle = await self._begin_terminal_intent()
+        commit: _TerminalCommit = await run_terminal_once_with_fast_retry(
+            lambda: self._finalize_failed_once(
+                run,
+                submission_id,
+                exc,
+                agent_key=agent_key,
+                snapshot=snapshot,
+            ),
+            run_id=run.id,
+            operation_name="run_failed",
+        )
+        if lifecycle is not None:
+            lifecycle.mark_terminal_committed()
+        await self._complete_terminal_commit(run, commit, agent_key=agent_key)
+        return commit.event
+
+    async def _finalize_failed_once(
+        self,
+        run: RunRecord,
+        submission_id: uuid.UUID,
+        exc: Exception,
+        *,
+        agent_key: str,
+        snapshot: TerminationSnapshot | None = None,
+    ) -> _TerminalCommit:
         code = _error_code_for(exc)
         async with get_session_factory()() as session:
-            from .async_tools.operations import cancel_operations
-            from .tool_result_receipts import lock_run_source
-
-            current, _ = await lock_run_source(session, run.tenant_id, run)
-            if current.status in TERMINAL_RUN_STATUSES:
-                return await self._terminal_event(session, current)
-            ensure_execution(current, ExecutionIdentity.of(run), await database_now(session))
-            await cancel_operations(session, current)
-            facts = await self._finalization_facts(
+            claim = await self._lock_terminal_source(
+                session, run, map_missing_to_not_found=False
+            )
+            if isinstance(claim, ExecutorEvent):
+                return self._replayed_commit(claim)
+            current, now, identity = claim
+            return await self._finalize_failed_in_session(
                 session,
-                tenant_id=current.tenant_id,
-                run_id=current.id,
-                error_code=code,
+                run=run,
+                current=current,
+                now=now,
+                identity=identity,
+                submission_id=submission_id,
+                code=code,
                 snapshot=snapshot,
             )
-            locale = await frozen_run_locale(session, current)
-            suffix = render_finalization(facts, locale=locale, include_technical=False)
-            partial, generation = await partial_submission_reply(session, current, submission_id)
-            delta = f"\n\n{suffix}" if partial else suffix
-            final_text = partial + delta
-            updated = await session.execute(
-                sa.update(RunRecord)
-                .where(RunRecord.id == run.id, RunRecord.status == RunStatus.RUNNING)
-                .values(
-                    status=RunStatus.FAILED,
-                    error_code=code,
-                    error_message=code,
-                    lease_owner=None,
-                    lease_until=None,
-                    queue_stage=None,
-                    end_time=sa.func.now(),
-                    update_time=sa.func.now(),
-                )
-                .returning(RunRecord.id)
-            )
-            if updated.scalar_one_or_none() is None:
-                await session.rollback()
-                row = await session.scalar(sa.select(RunRecord).where(RunRecord.id == run.id))
-                if row is None:
-                    raise AppError(ErrorCode.COMMON_NOT_FOUND)
-                return await self._terminal_event(session, row)
-            # 终态释放与终态更新同事务：CAS 落败（并发收尾/回收已释放）即不递减。
-            await release_admission_in(session, run=current)
-            payload = {
-                "status": str(RunStatus.FAILED),
-                "error_code": code,
-                "finalization": facts.to_payload(),
-                "final_text": final_text,
-            }
-            # 站内入口（WebChat）的历史只投影可见消息：结论先落一条 ASSISTANT_MESSAGE，
-            # 页面刷新后看到的才是平台事实，而不是只有「任务执行失败」的提示。
-            await EventWriter(session).append(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                event_type="ASSISTANT_MESSAGE",
-                payload={
-                    "text": final_text,
-                    "attachments": await self._run_output_attachments(
-                        session, tenant_id=run.tenant_id, run_id=run.id,
-                    ),
-                },
-                submission_id=submission_id,
-            )
-            await EventWriter(session).append(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                event_type="ASSISTANT_DELTA",
-                stream_type="message.delta",
-                payload={"reply_generation": generation, "delta": delta},
-                submission_id=submission_id,
-            )
-            terminal_event_id = uuid.uuid4()
-            seq = await EventWriter(session).append(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                event_type="RUN_FAILED",
-                payload=payload,
-                submission_id=submission_id,
-                stream_type=RUN_FAILED_EVENT,
-                event_id=terminal_event_id,
-            )
-            await self._submissions.finalize_in(
-                session,
-                submission_id,
-                status=SUBMISSION_CLOSED,
-                last_seq=int(seq),
-                terminal_result_json={"status": str(RunStatus.FAILED), "error_code": code},
-            )
-            # 失败也是用户可见的终态：通知与终态同一事务（design §3.6）。
-            await write_run_notification(
-                session,
-                run=current,
-                kind=KIND_RUN_COMPLETED,
-                delivery_key=run_terminal_delivery_key(current.id),
-                event_id=terminal_event_id,
-                push_messages=True,
-            )
-            await session.commit()
-        await self._wake_tail(
-            run.tenant_id, run.conversation_id, state_change=True
-        )  # 提交后唤醒（ADR-02）
-        record_outcome(AGENT_RUNS_METRIC, str(RunStatus.FAILED), {"agent": agent_key})
-        return ExecutorEvent(
-            type=RUN_FAILED_EVENT,
-            data=payload,
-            seq=int(seq),
-            timestamp=_utcnow().isoformat(),
+
+    async def _finalize_failed_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        run: RunRecord,
+        current: RunRecord,
+        now: datetime,
+        identity: ExecutionIdentity,
+        submission_id: uuid.UUID,
+        code: str,
+        snapshot: TerminationSnapshot | None,
+    ) -> _TerminalCommit:
+        facts, final_text, delta, generation = await self._prepare_failed_terminal(
+            session, current=current, now=now, submission_id=submission_id,
+            code=code, snapshot=snapshot,
         )
+        applied = await self._apply_failed_terminal_row(
+            session, run=run, current=current, now=now, identity=identity, code=code
+        )
+        if applied is not None:
+            return applied
+        payload = {
+            "status": str(RunStatus.FAILED),
+            "error_code": code,
+            "finalization": facts.to_payload(),
+            "final_text": final_text,
+        }
+        seq, terminal_event_id = await self._append_failed_terminal(
+            session,
+            current=current,
+            payload=payload,
+            final_text=final_text,
+            delta=delta,
+            generation=generation,
+            submission_id=submission_id,
+        )
+        await self._close_failed_terminal(
+            session,
+            current=current,
+            submission_id=submission_id,
+            code=code,
+            seq=seq,
+            terminal_event_id=terminal_event_id,
+            now=now,
+        )
+        await session.commit()
+        event = _executor_terminal_event(RUN_FAILED_EVENT, payload, seq)
+        return _TerminalCommit(event=event, target=RunStatus.FAILED)
+
+    async def _close_failed_terminal(
+        self,
+        session: AsyncSession,
+        *,
+        current: RunRecord,
+        submission_id: uuid.UUID,
+        code: str,
+        seq: int,
+        terminal_event_id: uuid.UUID,
+        now: datetime,
+    ) -> None:
+        await self._submissions.finalize_in(
+            session,
+            submission_id,
+            status=SUBMISSION_CLOSED,
+            last_seq=seq,
+            terminal_result_json={"status": str(RunStatus.FAILED), "error_code": code},
+            now=now,
+        )
+        await write_run_notification(
+            session,
+            run=current,
+            kind=KIND_RUN_COMPLETED,
+            delivery_key=run_terminal_key(current.id),
+            event_id=terminal_event_id,
+            push_messages=True,
+        )
+
+    async def _prepare_failed_terminal(
+        self,
+        session: AsyncSession,
+        *,
+        current: RunRecord,
+        now: datetime,
+        submission_id: uuid.UUID,
+        code: str,
+        snapshot: TerminationSnapshot | None,
+    ) -> tuple[FinalizationFacts, str, str, int]:
+        from .async_tools.operations import cancel_operations
+
+        await cancel_operations(session, current, now=now)
+        facts = await self._finalization_facts(
+            session,
+            tenant_id=current.tenant_id,
+            run_id=current.id,
+            error_code=code,
+            snapshot=snapshot,
+        )
+        final_text, delta, generation = await self._failed_final_text(
+            session, current=current, submission_id=submission_id, facts=facts
+        )
+        return facts, final_text, delta, generation
+
+    async def _apply_failed_terminal_row(
+        self,
+        session: AsyncSession,
+        *,
+        run: RunRecord,
+        current: RunRecord,
+        now: datetime,
+        identity: ExecutionIdentity,
+        code: str,
+    ) -> _TerminalCommit | None:
+        release_needed = current.admission_released_at is None
+        updated_id = await self._apply_terminal_run_update(
+            session,
+            identity=identity,
+            target=RunStatus.FAILED,
+            now=now,
+            extra_values={"error_code": code, "error_message": code},
+        )
+        if updated_id is None:
+            missed = await self._resolve_terminal_update_miss(session, run)
+            return self._replayed_commit(missed)
+        if release_needed:
+            await release_admission_in(session, run=current, terminal_released=True)
+        return None
+
+    async def _failed_final_text(
+        self,
+        session: AsyncSession,
+        *,
+        current: RunRecord,
+        submission_id: uuid.UUID,
+        facts: FinalizationFacts,
+    ) -> tuple[str, str, int]:
+        locale = await frozen_run_locale(session, current)
+        partial, generation = await partial_submission_reply(session, current, submission_id)
+        locale = disclosure_locale(partial, fallback=locale)
+        suffix = render_finalization(facts, locale=locale, include_technical=False)
+        delta = f"\n\n{suffix}" if partial else suffix
+        return partial + delta, delta, generation
+
+    async def _append_failed_terminal(
+        self,
+        session: AsyncSession,
+        *,
+        current: RunRecord,
+        payload: dict[str, Any],
+        final_text: str,
+        delta: str,
+        generation: int,
+        submission_id: uuid.UUID,
+    ) -> tuple[int, uuid.UUID]:
+        attachments = await self._run_output_attachments(
+            session, tenant_id=current.tenant_id, run_id=current.id
+        )
+        terminal_event_id = uuid.uuid4()
+        seqs = await EventWriter(session).append_many(
+            [
+                EventAppend(
+                    tenant_id=current.tenant_id,
+                    conversation_id=current.conversation_id,
+                    run_id=current.id,
+                    event_type="ASSISTANT_MESSAGE",
+                    payload={"text": final_text, "attachments": attachments},
+                    submission_id=submission_id,
+                ),
+                EventAppend(
+                    tenant_id=current.tenant_id,
+                    conversation_id=current.conversation_id,
+                    run_id=current.id,
+                    event_type="ASSISTANT_DELTA",
+                    stream_type="message.delta",
+                    payload={"reply_generation": generation, "delta": delta},
+                    submission_id=submission_id,
+                ),
+                EventAppend(
+                    tenant_id=current.tenant_id,
+                    conversation_id=current.conversation_id,
+                    run_id=current.id,
+                    event_type="RUN_FAILED",
+                    payload=payload,
+                    submission_id=submission_id,
+                    stream_type=RUN_FAILED_EVENT,
+                    event_id=terminal_event_id,
+                ),
+            ]
+        )
+        return int(seqs[-1]), terminal_event_id
 
     async def _terminal_event(self, session: AsyncSession, run: RunRecord) -> ExecutorEvent:
         """已有终态（并发收尾/Reaper）：返回已持久化的终态事件或按 Run 记录合成。"""
-        row = await session.scalar(
-            sa.select(CanonicalEvent)
-            .where(
-                CanonicalEvent.run_id == run.id,
-                CanonicalEvent.stream_type.in_(TERMINAL_STREAM_TYPES),
+        row = (
+            await session.execute(
+                sa.select(
+                    CanonicalEvent.stream_type,
+                    CanonicalEvent.payload_json,
+                    CanonicalEvent.seq,
+                    CanonicalEvent.create_time,
+                )
+                .where(
+                    CanonicalEvent.tenant_id == run.tenant_id,
+                    CanonicalEvent.run_id == run.id,
+                    CanonicalEvent.is_deleted.is_(False),
+                    CanonicalEvent.stream_type.in_(TERMINAL_STREAM_TYPES),
+                )
+                .order_by(CanonicalEvent.seq.desc())
+                .limit(1)
             )
-            .order_by(CanonicalEvent.seq.desc())
-            .limit(1)
-        )
+        ).first()
         if row is not None:
             return ExecutorEvent(
                 type=str(row.stream_type),
@@ -4473,7 +5426,11 @@ class RunService:
                 timestamp=row.create_time.isoformat() if row.create_time else None,
             )
         last_seq = await session.scalar(
-            sa.select(Conversation.last_seq).where(Conversation.id == run.conversation_id)
+            sa.select(Conversation.last_seq).where(
+                Conversation.id == run.conversation_id,
+                Conversation.tenant_id == run.tenant_id,
+                Conversation.is_deleted.is_(False),
+            )
         )
         if run.status == RunStatus.FAILED:
             return ExecutorEvent(
@@ -4512,7 +5469,7 @@ class RunService:
         )
 
     async def _drop_repeated_preview(self, run: RunRecord, text: str) -> str:
-        """预览已作为独立消息发布；模型复述同一段预览时收成一句确认提示。
+        """预览已作为独立消息发布；模型逐字复述时只保留简短的生成回执。
 
         预览正文由工具侧按同一份卡片渲染并落库，模型拿到的回执里带着预览字段，偶尔会
         整段复述。这里只在正文**逐字等于**本 Run 已发布的预览时替换，不做相似度猜测。
@@ -4571,38 +5528,32 @@ class RunService:
     async def _run_output_attachments(
         self, session: AsyncSession, *, tenant_id: str, run_id: uuid.UUID
     ) -> list[dict[str, Any]]:
-        """Run 终态消息的附件：每个逻辑文件只挂最新版本，且只挂成功 Run 的 OUTPUT。"""
+        """Run 终态消息的附件：单查询取每个逻辑文件最新版本，排除已显式交付的产物。"""
         rows = (
             await session.execute(
-                sa.select(Artifact)
-                .where(
-                    Artifact.tenant_id == tenant_id,
-                    Artifact.run_id == run_id,
-                    Artifact.artifact_type == OUTPUT_ARTIFACT_TYPE,
-                    Artifact.is_deleted.is_(False),
-                )
-                .order_by(Artifact.logical_file_id, Artifact.version.desc())
+                _RUN_OUTPUT_ATTACHMENTS_SQL,
+                {
+                    "tenant_id": tenant_id,
+                    "run_id": run_id,
+                    "artifact_type": OUTPUT_ARTIFACT_TYPE,
+                },
             )
-        ).scalars()
-        explicitly_delivered = set(
-            await session.scalars(
-                sa.select(CanonicalEvent.artifact_id).where(
-                    CanonicalEvent.tenant_id == tenant_id,
-                    CanonicalEvent.run_id == run_id,
-                    CanonicalEvent.event_type == "ARTIFACT_CREATED",
-                    CanonicalEvent.artifact_id.is_not(None),
-                    CanonicalEvent.is_deleted.is_(False),
-                )
-            )
-        )
-        latest: dict[uuid.UUID, Artifact] = {}
+        ).mappings().all()
+        attachments: list[dict[str, Any]] = []
         for row in rows:
-            latest.setdefault(row.logical_file_id, row)
-        return [
-            attachment_ref(row).model_dump(mode="json")
-            for row in latest.values()
-            if row.id not in explicitly_delivered
-        ]
+            metadata = row["metadata_json"]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            artifact = SimpleNamespace(
+                id=uuid.UUID(str(row["id"])),
+                storage_key=row["storage_key"],
+                media_type=row["media_type"],
+                size=int(row["size"]),
+                checksum=row["checksum"],
+                metadata_json=metadata if isinstance(metadata, dict) else {},
+            )
+            attachments.append(attachment_ref(cast(Any, artifact)).model_dump(mode="json"))
+        return attachments
 
     def _replay_events(self, submission: RunSubmission) -> AsyncIterator[ExecutorEvent]:
         """重放已持久化事件并接续未结束流；不调用 LLM/Tool，不分配新序号。
@@ -4700,6 +5651,7 @@ class RunService:
             tenant_id=tenant_id,
             conversation_id=conversation_id,
             after_seq=max(0, after_seq),
+            run_id=run_id,
         ):
             rows = [row for row in batch.rows if row.run_id == run_id and row.stream_type is not None]
             for row in rows:
@@ -4715,11 +5667,22 @@ class RunService:
                 return
 
     async def _tail_stop(self, batch: TailBatch, run_id: uuid.UUID, tenant_id: str) -> _TailStop:
-        """本批没有本 Run 的行：按 Run 行事实判定停止（只在空闲轮/无关行批次上查一次）。
+        """本批没有本 Run 的行：用进程级批量 Run 终态缓存判定停止。
 
-        终态可能刚提交而终态行尚未读入：此时**不合成**，让下一轮把已提交的终态行追平后送出
-        —— 终态不能先于最后持久正文。
+        活跃非终态 Run 的空闲轮只读共享缓存、零 DB 查询；缓存未命中时刷新一次覆盖全部
+        活跃订阅者的批量查询（单进程一次）。终态可能刚提交而终态行尚未读入：此时**不合成**，
+        让下一轮把已提交的终态行追平后送出——终态不能先于最后持久正文。
         """
+        status = self._tail_hub.cached_run_status(tenant_id, run_id)
+        if status is None:
+            await self._tail_hub.refresh_run_states(
+                force=False, tenant_id=tenant_id, run_id=run_id
+            )
+            status = self._tail_hub.cached_run_status(tenant_id, run_id)
+        if status == MISSING_RUN_STATUS:
+            return _TailStop(stop=True)
+        if status is not None and status not in TERMINAL_RUN_STATUSES:
+            return _TailStop(stop=False)
         async with get_session_factory()() as session:
             row = await session.scalar(
                 sa.select(RunRecord).where(

@@ -82,7 +82,7 @@ export function SkillPage() {
   const [deleteAgentsError, setDeleteAgentsError] = useState<string | null>(null);
   const requestSeq = useRef(0);
 
-  /** 关键字：回车才写入查询参数并复位第 1 页（值未变则不产生新 params，避免无谓重查）。 */
+  /** 关键字：回车或刷新时写入查询参数并复位第 1 页（值未变则不产生新 params，避免无谓重查）。 */
   const commitKeyword = (): void => {
     setParams((prev) =>
       prev.keyword === keywordInput ? prev : { ...prev, keyword: keywordInput, page: 1 }
@@ -250,20 +250,19 @@ export function SkillPage() {
                   }))
                 }
               />
-              <ListActionButton onClick={() => void reload()} action="refresh" />
+              <ListActionButton action="refresh" onClick={keywordInput === params.keyword ? reload : commitKeyword} />
             </>
           }
         />
         <RemoteTable<SkillListItem>
           className="skill-table app-table-fit app-table-nowrap"
-          scroll={{ x: 1600 }}
+          columnGrowth={{ name: 1 / 3, key: 1 / 3, platforms: 1 / 3 }}
           rowKey="id"
           loading={loading}
           columns={[
             {
               title: t('skill.form.name'),
               dataIndex: 'name',
-              width: 'auto',
               ellipsis: true,
               render: (value: string, record: SkillListItem) => (
                 <EntityLink testId={`skill-link-${record.key}`} onClick={() => setDetail(record)}>
@@ -274,7 +273,6 @@ export function SkillPage() {
             {
               title: t('skill.form.key'),
               dataIndex: 'key',
-              width: 'auto',
               render: (value: string) => <CopyableText display={value} full={value} copyLabel={t('skill.actions.copyKey')} />
             },
             { title: t('skill.columns.currentVersion'), dataIndex: 'current_version', width: 116, ellipsis: true },
@@ -308,7 +306,6 @@ export function SkillPage() {
             {
               title: t('skill.columns.platforms'),
               dataIndex: 'platforms',
-              width: 'auto',
               render: (platforms: string[]) => <SkillPlatforms platforms={platforms} />
             },
             {

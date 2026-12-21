@@ -154,7 +154,7 @@ def test_runtime_snapshot_freezes_skill_source() -> None:
     agent, model, skill = _agent(), _model(), _skill(SkillSource.SYSTEM)
     resolved = ResolveDefinitionResponse(agent=agent, model=model, skills=[skill], mcp_servers=[])
 
-    snapshot = build_snapshot(run_id=uuid.uuid4(), tenant_id="tenant-1", resolved=resolved)
+    snapshot = build_snapshot(tenant_id="tenant-1", resolved=resolved)
 
     assert snapshot.skill_catalog_json[0]["source"] == "SYSTEM"
     assert snapshot.skill_catalog_json[0]["artifact_id"] == str(skill.artifact_id)
@@ -183,6 +183,7 @@ SKILL_SANDBOX_ERROR_CODES: dict[str, tuple[int, bool]] = {
     "SANDBOX_UNAVAILABLE": (503, True),
     "SANDBOX_TIMEOUT": (504, True),
     "SANDBOX_OUTPUT_LIMIT": (422, False),
+    "SKILL_STDOUT_LIMIT": (422, False),
     "SANDBOX_START_FAILED": (503, True),
     "WORKSPACE_QUOTA_EXCEEDED": (413, False),
     "WORKSPACE_UNAVAILABLE": (503, True),

@@ -40,6 +40,8 @@ def _render_content(content: ModelContent) -> str | list[dict[str, Any]]:
 
 
 CHAT_COMPLETIONS_PATH = "/chat/completions"
+#: 官方 Chat Completions 端点：新式模型（o 系列等）只认 max_completion_tokens。
+OPENAI_OFFICIAL_BASE_URL = "https://api.openai.com/v1"
 RATE_LIMIT_STATUS = 429
 SERVER_ERROR_STATUS = 500
 #: 单次请求 I/O 超时不再独立取默认：由预算层级的上限派生（见 `model/budget.py`）。
@@ -288,6 +290,19 @@ class OpenAICompatibleProvider:
             payload["max_tokens"] = request.max_tokens
         if request.tools:
             payload["tools"] = [self._tool(definition) for definition in request.tools]
+        # 判定用的小写副本：模型名在请求体里必须原样保留，只有比对不区分大小写。
+        model = self._model.lower()
+        # 内部预占仍使用 max_tokens，输出预算字段名在这里按上游契约换算：
+        # GPT 系列（包括经代理/网关访问，如自建 OpenAI 兼容网关）与官方端点的
+        # 新式模型都只认 max_completion_tokens；其余模型沿用 max_tokens。
+        if "max_tokens" in payload and (
+            model.startswith("gpt") or self._base_url == OPENAI_OFFICIAL_BASE_URL
+        ):
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+        # gpt-6-luna 在 /chat/completions 下不允许「函数工具 + 推理强度」并存，
+        # 带工具时必须显式声明不推理；这与走官方还是走网关无关。
+        if model == "gpt-6-luna" and payload.get("tools"):
+            payload["reasoning_effort"] = "none"
         return payload
 
     @staticmethod

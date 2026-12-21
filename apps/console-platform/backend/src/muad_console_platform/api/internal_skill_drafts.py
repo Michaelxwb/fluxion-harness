@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import uuid
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
@@ -62,11 +63,29 @@ class DraftChangePayload(BaseModel):
     content_base64: str | None = None
 
 
+class DraftTestOccupancyAcquireRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=64)
+    owner_user_id: uuid.UUID
+    agent_id: uuid.UUID
+    owner_token: str = Field(min_length=1, max_length=128)
+    execution_id: uuid.UUID
+    run_id: uuid.UUID | None = None
+    deadline_at: datetime
+
+
+class DraftTestOccupancyReleaseRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=64)
+    owner_user_id: uuid.UUID
+    agent_id: uuid.UUID
+    owner_token: str = Field(min_length=1, max_length=128)
+
+
 class DraftApplyRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=64)
     owner_user_id: uuid.UUID
     agent_id: uuid.UUID
     expected_revision: int = Field(ge=1)
+    owner_token: str | None = Field(default=None, min_length=1, max_length=128)
     changes: list[DraftChangePayload] = Field(default_factory=list, max_length=10000)
     deletions: list[str] = Field(default_factory=list, max_length=10000)
 
@@ -152,6 +171,49 @@ def _archive_response(view: dict[str, Any], data: bytes | None, etag: str) -> Re
     )
 
 
+@router.post("/{draft_id}/test-occupancy")
+async def acquire_draft_test_occupancy(
+    draft_id: uuid.UUID,
+    payload: DraftTestOccupancyAcquireRequest,
+    session: Session,
+    _internal: InternalServiceDep,
+) -> Response:
+    view, data, etag, expires_at = await SkillDraftService(session).acquire_test_occupancy(
+        payload.tenant_id,
+        payload.owner_user_id,
+        payload.agent_id,
+        draft_id,
+        owner_token=payload.owner_token,
+        execution_id=payload.execution_id,
+        run_id=payload.run_id,
+        deadline_at=payload.deadline_at,
+    )
+    await session.commit()
+    response = _archive_response(view, data, etag)
+    response.headers["X-Draft-Test-Token"] = payload.owner_token
+    response.headers["X-Draft-Test-Until"] = expires_at.isoformat()
+    return response
+
+
+@router.post("/{draft_id}/test-occupancy/release")
+async def release_draft_test_occupancy(
+    draft_id: uuid.UUID,
+    payload: DraftTestOccupancyReleaseRequest,
+    request: Request,
+    session: Session,
+    _internal: InternalServiceDep,
+) -> ApiResponse[Any]:
+    data = await SkillDraftService(session).release_test_occupancy(
+        payload.tenant_id,
+        payload.owner_user_id,
+        payload.agent_id,
+        draft_id,
+        owner_token=payload.owner_token,
+    )
+    await session.commit()
+    return ok(request.app.state.message_catalog, data)
+
+
 @router.post("/{draft_id}/apply")
 async def apply_draft_changes(
     draft_id: uuid.UUID,
@@ -167,6 +229,7 @@ async def apply_draft_changes(
         payload.agent_id,
         draft_id,
         expected_revision=payload.expected_revision,
+        owner_token=payload.owner_token,
         changes=[_decode_change(change) for change in payload.changes],
         deletions=payload.deletions,
     )

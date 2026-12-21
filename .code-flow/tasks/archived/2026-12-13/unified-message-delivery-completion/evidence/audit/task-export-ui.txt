@@ -1,0 +1,4 @@
+BL-DEL-44 Console task detail export (2026-12-14 19:08)
+- Entry: Console 后台任务 → task 3720328d... → 任务详情 SideSheet → 导出链路
+- Downloaded: task-3720328d-77cb-4268-9413-c91cd8f58237-succeeded.zip (6.6 KB)
+- The WebChat task center has no export entry; the Console admin task detail does.

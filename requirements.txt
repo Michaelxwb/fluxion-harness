@@ -120,7 +120,10 @@ multidict==6.8.0
 openpyxl==3.1.5
     # via muad-agent-runtime
 pillow==12.3.0
-    # via python-pptx
+    # via
+    #   muad-agent-runtime
+    #   muad-agent-worker
+    #   python-pptx
 propcache==0.5.4
     # via
     #   aiohttp

@@ -16,6 +16,7 @@ from muad_api.security import InternalServiceDep
 from muad_contracts import TaskStatus, TriggerType
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..application.schedule_read import ScheduleReadService
 from ..application.task_service import TaskService
 from ..infrastructure.db import get_session
 from .deps import get_tenant_id
@@ -83,8 +84,14 @@ async def admin_get_task(
     session: Session,
     _guard: InternalServiceDep,
 ) -> ApiResponse[Any]:
-    task, events, children = await TaskService(session).detail(tenant_id, task_id)
-    return ok(request.app.state.message_catalog, detail_payload(task, events, children))
+    service = TaskService(session)
+    task, events, children = await service.detail(tenant_id, task_id)
+    payload = detail_payload(task, events, children)
+    facts = await ScheduleReadService(session).execution_facts(task)
+    payload["has_artifacts"] = facts.artifact_count > 0
+    payload["delivery_summary"] = facts.delivery_summary.model_dump(mode="json")
+    payload["result_status"] = facts.result_status
+    return ok(request.app.state.message_catalog, payload)
 
 
 @router.post("/{task_id}/cancel")

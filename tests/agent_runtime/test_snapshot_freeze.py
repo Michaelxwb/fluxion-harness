@@ -86,10 +86,9 @@ async def _snapshot_row(run_id: uuid.UUID) -> dict[str, Any]:
         assert run.snapshot_id is not None
         snapshot = await session.get(RuntimeSnapshot, run.snapshot_id)
         assert snapshot is not None
-        assert snapshot.run_id == run_id
+        assert snapshot.tenant_id == run.tenant_id
         return {
             "snapshot_id": snapshot.id,
-            "run_id": snapshot.run_id,
             "schema_version": snapshot.schema_version,
             "agent_revision": snapshot.agent_revision,
             "model_revision": snapshot.model_revision,
@@ -148,7 +147,7 @@ async def test_b104_definition_change_only_affects_new_runs(
     assert second.status_code == 200, second.text
     run2 = uuid.UUID(str(parse_sse(second.text)[0]["run_id"]))
     after_agent = await _snapshot_row(run2)
-    assert after_agent["run_id"] == run2
+    assert after_agent["snapshot_id"] != before["snapshot_id"]
     assert after_agent["agent_json"]["instructions"] == "changed agent"
     assert after_agent["agent_json"] != before["agent_json"]
     assert after_agent["agent_revision"] == resolved.agent.revision + 1
@@ -168,7 +167,7 @@ async def test_b104_definition_change_only_affects_new_runs(
     assert third.status_code == 200, third.text
     run3 = uuid.UUID(str(parse_sse(third.text)[0]["run_id"]))
     after_model = await _snapshot_row(run3)
-    assert after_model["run_id"] == run3
+    assert after_model["snapshot_id"] != after_agent["snapshot_id"]
     assert after_model["model_json"]["base_url"] == "https://api.example.com/v2"
     assert after_model["model_json"]["params"] == {"temperature": 0.9}
     assert after_model["model_json"] != after_agent["model_json"]

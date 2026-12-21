@@ -354,6 +354,10 @@ class ScheduleSettings:
         default=90,
         metadata={"minimum": 1, "maximum": 3650, "unit": "days"},
     )
+    max_draft_history_days: int = field(
+        default=30,
+        metadata={"minimum": 1, "maximum": 3650, "unit": "days"},
+    )
     max_snapshot_bytes: int = field(
         default=262144,
         metadata={"minimum": 1024, "maximum": 1073741824, "unit": "bytes"},

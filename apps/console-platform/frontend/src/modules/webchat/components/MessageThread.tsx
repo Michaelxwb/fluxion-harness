@@ -163,7 +163,7 @@ export const MESSAGE_ROLE_KEYS: Record<WebchatMessageRole, string> = {
 
 const SAFE_LINK_PROTOCOLS: readonly string[] = ['http:', 'https:', 'mailto:'];
 const INLINE_PATTERN =
-  /`([^`\n]+)`|\*\*(\S(?:[^*\n]*\S)?)\*\*|__(\S(?:[^_\n]*\S)?)__|~~(\S(?:[^~\n]*\S)?)~~|\*(\S(?:[^*\n]*\S)?)\*|(?<!\w)_(\S(?:[^_\n]*\S)?)_(?!\w)|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+  /`(?<code>[^`\n]+)`|\*\*(?<strong>\S(?:[^*\n]*\S)?)\*\*|__(?<boldUnderscore>\S(?:[^_\n]*\S)?)__|~~(?<strike>\S(?:[^~\n]*\S)?)~~|\*(?<emphasis>\S(?:[^*\n]*\S)?)\*|(?<!\w)_(?<italicUnderscore>\S(?:[^_\n]*\S)?)_(?!\w)|\[(?<label>[^\]\n]+)\]\((?<href>[^)\s]+)\)|\\(?<escaped>[\\`*_{}[\]()#+\-.!|>~])/g;
 const FENCE = '```';
 const HEADING_PATTERN = /^(#{1,6})\s+(.*)$/;
 const LIST_ITEM_PATTERN = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
@@ -206,16 +206,19 @@ export function parseInlineTokens(text: string): MessageInlineToken[] {
   for (const match of text.matchAll(INLINE_PATTERN)) {
     const start = match.index ?? 0;
     pushText(tokens, text.slice(cursor, start));
-    const href = match[8] === undefined ? null : safeLinkHref(match[8]);
-    if (match[1] !== undefined) tokens.push({ kind: 'code', value: match[1] });
-    else if (match[2] !== undefined) tokens.push({ kind: 'strong', value: match[2] });
-    else if (match[3] !== undefined) tokens.push({ kind: 'strong', value: match[3] });
-    else if (match[4] !== undefined) tokens.push({ kind: 'strike', value: match[4] });
-    else if (match[5] !== undefined) tokens.push({ kind: 'emphasis', value: match[5] });
-    else if (match[6] !== undefined) tokens.push({ kind: 'emphasis', value: match[6] });
-    else if (href !== null && match[7] !== undefined) {
-      tokens.push({ kind: 'link', label: match[7], href });
-    } else pushText(tokens, match[0]);
+    const groups = match.groups ?? {};
+    const strong = groups.strong ?? groups.boldUnderscore;
+    const emphasis = groups.emphasis ?? groups.italicUnderscore;
+    const href = groups.href === undefined ? null : safeLinkHref(groups.href);
+    if (groups.code !== undefined) tokens.push({ kind: 'code', value: groups.code });
+    else if (strong !== undefined) tokens.push({ kind: 'strong', value: strong });
+    else if (groups.strike !== undefined) tokens.push({ kind: 'strike', value: groups.strike });
+    else if (emphasis !== undefined) {
+      tokens.push({ kind: 'emphasis', value: emphasis });
+    } else if (href !== null && groups.label !== undefined) {
+      tokens.push({ kind: 'link', label: groups.label, href });
+    } else if (groups.escaped !== undefined) pushText(tokens, groups.escaped);
+    else pushText(tokens, match[0]);
     cursor = start + match[0].length;
   }
   pushText(tokens, text.slice(cursor));

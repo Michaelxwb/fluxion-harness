@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -83,6 +84,8 @@ def _docker(mode: str) -> dict[str, object]:
             "10001:10001",
             "--security-opt",
             "seccomp=unconfined",
+            "--security-opt",
+            "apparmor=unconfined",
             "-e",
             "PYTHONPATH=/repo/packages/agent-core/src",
             "-e",
@@ -100,8 +103,21 @@ def _docker(mode: str) -> dict[str, object]:
     return _parse(completed)
 
 
+def _compatible_native_bwrap() -> bool:
+    path = shutil.which("bwrap")
+    if path is None:
+        return False
+    completed = subprocess.run(
+        [path, "--version"], capture_output=True, text=True, check=False, timeout=5
+    )
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", completed.stdout or completed.stderr or "")
+    return completed.returncode == 0 and match is not None and tuple(
+        int(part) for part in match.groups()
+    ) >= (0, 13, 1)
+
+
 def run_probe(mode: str) -> dict[str, object]:
-    if shutil.which("bwrap"):
+    if _compatible_native_bwrap():
         return _native(mode)
     return _docker(mode)
 

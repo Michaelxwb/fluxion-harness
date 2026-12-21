@@ -73,6 +73,8 @@ class ErrorCode(StrEnum):
     SANDBOX_UNAVAILABLE = "SANDBOX_UNAVAILABLE"
     SANDBOX_TIMEOUT = "SANDBOX_TIMEOUT"
     SANDBOX_OUTPUT_LIMIT = "SANDBOX_OUTPUT_LIMIT"
+    #: Skill stdout/stderr 流超过上限（平台侧 Skill 结果通知；底层 Sandbox 仍用 SANDBOX_OUTPUT_LIMIT）。
+    SKILL_STDOUT_LIMIT = "SKILL_STDOUT_LIMIT"
     #: 父进程未能启动沙箱进程；只覆盖宿主确认的 spawn 失败。
     SANDBOX_START_FAILED = "SANDBOX_START_FAILED"
     #: 输出根链包含 symlink/越界；不登记任何产物。

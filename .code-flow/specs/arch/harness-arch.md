@@ -1,7 +1,7 @@
 ---
 {
   "description": "部署单元、边界与容量",
-  "next_rule": 14
+  "next_rule": 15
 }
 ---
 
@@ -36,6 +36,8 @@
 - [RULE-012] Skill/平台适配层必须把任意平台错误归一化为 AgentErrorEnvelope（通用 code、安全 message、可选 platform.code/message）；agent-runtime 只展示归一化后的 platform 或 message，不得递归猜测平台响应结构，也不得识别平台/Skill 专属错误码。
 
 - [RULE-013] 沙箱启动的进程上限必须有安全默认值并可配置（`SharedSettings.sandbox_max_processes`，按 per-UID `RLIMIT_NPROC` 生效）；不得依赖 kubelet Pod PID 限额，Pod PID 限额只作为后续可选硬化。
+
+- [RULE-014] Redis 模型控制面属于四部署单元共享基础设施，不放宽固定四逻辑部署单元与 Runtime/Worker 无 Pod 绑定约束；纯维护/清理循环可由 Redis leader 租约单实例执行，工作领取/投递/追尾保持多 Pod 竞争 + PG durable 提交后的轻量事件 wake hint + 有界慢兜底（不建持久 token 队列/通用 WakeupBus）；HPA 指标保持每 Pod 发布；Run/Task 执行权与准入仍以 PostgreSQL 唯一权威，Redis 仅存可重建实时控制/提示。
 
 ## Conventions
 - **限流与失败收尾**（RULE-004、RULE-005）
@@ -135,3 +137,5 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-015#DELTA-001","op":"add","rule":"RULE-013","payload_sha256":"d7f9d1b4b5e2d5729d769ad5617622e12b706d0f46598165212653f3d8eca2cc","at":"2026-12-09T15:44:42.148Z"}
 
 - {"source":"2026-12-09/spec-cleanup/spec-cleanup.md#TASK-001#DELTA-002","op":"update","rule":"RULE-013","payload_sha256":"6f69cf4ed42b4385bb4421da9e5ef6fc7258c8301e177b8893f90607e1f2fcb5","at":"2026-12-09T16:00:36.491Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-016#DELTA-001","op":"add","rule":"RULE-014","payload_sha256":"8f369e8d5c83a5dedd2f2eaec4489175b154ba82c232a186f9b1b5a952619421","at":"2026-12-18T17:59:03.850Z"}

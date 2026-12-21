@@ -246,6 +246,75 @@ async def test_degraded_attachment_stays_degraded_in_the_response() -> None:
     assert data["delivered"] is True
 
 
+async def test_local_attachment_success_returns_complete_parts() -> None:
+    first, second = _attachment("a.txt"), _attachment("b.txt")
+    registry = ChannelRegistry()
+    adapter = _ArtifactAdapter()
+    registry.register(adapter)
+    async with _client(registry, _Resolver([first, second])) as client:
+        response = await client.post(DELIVERIES_URL, json=_body([first, second]))
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert [
+        (item["kind"], item["ordinal"], item["status"])
+        for item in data.get("parts", [])
+    ] == [
+        ("TEXT", 0, "DELIVERED"),
+        ("ATTACHMENT", 1, "DELIVERED"),
+        ("ATTACHMENT", 2, "DELIVERED"),
+    ]
+
+
+async def test_local_degraded_attachment_parts_keep_fallback_status() -> None:
+    first, second = _attachment("a.txt"), _attachment("b.txt")
+    registry = ChannelRegistry()
+    adapter = _ArtifactAdapter(
+        [
+            ArtifactDeliveryOutcome(outcome="DELIVERED"),
+            ArtifactDeliveryOutcome(
+                outcome="DEGRADED", fallback_url="https://example.test/f/2"
+            ),
+        ]
+    )
+    registry.register(adapter)
+    async with _client(registry, _Resolver([first, second])) as client:
+        response = await client.post(DELIVERIES_URL, json=_body([first, second]))
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert [
+        (item["kind"], item["ordinal"], item["status"])
+        for item in data.get("parts", [])
+    ] == [
+        ("TEXT", 0, "DELIVERED"),
+        ("ATTACHMENT", 1, "DELIVERED"),
+        ("ATTACHMENT", 2, "DEGRADED"),
+    ]
+
+
+async def test_local_single_artifact_returns_attachment_part() -> None:
+    artifact = _attachment("single.txt")
+    body = {
+        "tenant_id": GATEWAY_TENANT,
+        "delivery_key": f"run:{uuid.uuid4()}:message:{uuid.uuid4()}",
+        "route": ROUTE,
+        "message": {
+            "type": "artifact",
+            "artifact": artifact.model_dump(mode="json"),
+        },
+        "artifact_ids": [str(artifact.artifact_id)],
+    }
+    registry = ChannelRegistry()
+    registry.register(_ArtifactAdapter())
+    async with _client(registry, _Resolver([artifact])) as client:
+        response = await client.post(DELIVERIES_URL, json=body)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert [
+        (item["kind"], item["ordinal"], item["status"])
+        for item in data.get("parts", [])
+    ] == [("ATTACHMENT", 1, "DELIVERED")]
+
+
 async def test_stream_command_carries_attachments_and_degraded_outcome() -> None:
     first, second = _attachment("a.txt"), _attachment("b.txt")
     streams = _Streams(status="DEGRADED", fallback_url="https://example.test/f/9")

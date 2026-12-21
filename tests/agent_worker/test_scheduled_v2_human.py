@@ -549,11 +549,6 @@ async def test_human_answer_is_injected_into_resume_messages(
                 state_json={"schema_version": 1},
             )
         )
-    async with tenant.session_factory() as session, session.begin():
-        await session.execute(
-            sa.text("UPDATE task.task_execution SET last_checkpoint_id = :cid WHERE id = :id"),
-            {"cid": checkpoint_id, "id": seed.execution_id},
-        )
     assert (await answer(client, tenant, seed)).status_code == 200
     task = await fetch_task(tenant, seed.execution_id)
 
@@ -582,11 +577,6 @@ async def test_human_answer_is_injected_into_resume_messages(
                 checkpoint_no=2,
                 state_json={"schema_version": 1},
             )
-        )
-    async with tenant.session_factory() as session, session.begin():
-        await session.execute(
-            sa.text("UPDATE task.task_execution SET last_checkpoint_id = :cid WHERE id = :id"),
-            {"cid": newer, "id": seed.execution_id},
         )
     task = await fetch_task(tenant, seed.execution_id)
     assert await load_human_answer(tenant.session_factory, task) is None

@@ -268,3 +268,14 @@ def test_every_tool_facing_code_has_a_semantic_hint_in_both_locales(locale: str)
     ]
 
     assert not missing, f"codes without a hint: {missing}"
+
+
+def test_schedule_past_fire_time_keeps_localized_recovery() -> None:
+    zh = failure_hint("SCHEDULE_NO_FUTURE_OCCURRENCE", locale="zh-CN")
+    en = failure_hint("SCHEDULE_NO_FUTURE_OCCURRENCE", locale="en-US")
+
+    assert zh.known and en.known
+    assert "未来的时间" in zh.next_step
+    assert "错误码" in zh.next_step
+    assert "future time" in en.next_step
+    assert "error code" in en.next_step

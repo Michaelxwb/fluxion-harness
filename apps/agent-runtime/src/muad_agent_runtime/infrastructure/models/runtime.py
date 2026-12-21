@@ -75,6 +75,13 @@ class ChannelUpload(StandardColumnsMixin, Base):
             "entry_id",
             "expires_at",
         ),
+        sa.Index(
+            "ix_channel_upload_expiry",
+            "tenant_id",
+            "expires_at",
+            "id",
+            postgresql_where=sa.text("is_deleted = false"),
+        ),
         sa.CheckConstraint("size > 0", name="size"),
         sa.CheckConstraint("kind IN ('IMAGE','DOCUMENT','OTHER')", name="kind"),
         sa.CheckConstraint("expires_at > create_time", name="expires_after_created"),
@@ -190,6 +197,24 @@ class ChannelNotification(StandardColumnsMixin, Base):
             "lease_until",
             postgresql_where=sa.text("delivery_state = 'DELIVERING'"),
         ),
+        sa.Index(
+            "ix_channel_notification_retention",
+            "tenant_id",
+            "create_time",
+            "id",
+            postgresql_where=sa.text(
+                "delivery_state IN ('DELIVERED','NOT_REQUIRED') AND is_deleted = false"
+            ),
+        ),
+        sa.Index(
+            "ix_channel_notification_conversation",
+            "tenant_id",
+            "user_id",
+            "conversation_id",
+            "seq",
+            postgresql_include=["read_at"],
+            postgresql_where=sa.text("is_deleted = false"),
+        ),
         sa.CheckConstraint("kind IN ('RUN_COMPLETED','RUN_WAITING_INPUT','TASK_RESULT')", name="kind"),
         sa.CheckConstraint("seq > 0", name="seq"),
         sa.CheckConstraint(
@@ -289,7 +314,7 @@ class MessageDelivery(StandardColumnsMixin, Base):
             "kind IN ('TERMINAL','ARTIFACT','HUMAN_QUESTION','TASK_RESULT','ASSISTANT')", name="kind"
         ),
         sa.CheckConstraint(
-            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED')",
+            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED','CANCELLED')",
             name="status",
         ),
         sa.CheckConstraint("attempt_count >= 0 AND lease_epoch >= 0", name="counters"),
@@ -350,7 +375,7 @@ class MessageDeliveryAttempt(StandardColumnsMixin, Base):
         ),
         sa.CheckConstraint("attempt_no > 0 AND lease_epoch > 0", name="counters"),
         sa.CheckConstraint(
-            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED')",
+            "status IN ('PENDING','DELIVERING','DELIVERED','DEGRADED','UNKNOWN','FAILED','CANCELLED')",
             name="status",
         ),
         {"schema": "runtime"},
@@ -397,11 +422,21 @@ class RunRecord(StandardColumnsMixin, Base):
             postgresql_where=sa.text("is_deleted = false"),
         ),
         sa.Index(
-            "ix_run_record_running_lease_until",
-            "lease_until",
+            "ix_run_record_running",
+            "id",
             postgresql_where=sa.text("status = 'RUNNING'"),
         ),
+        sa.Index(
+            "ix_run_record_claimable",
+            "status",
+            "update_time",
+            "id",
+            postgresql_where=sa.text(
+                "status IN ('CREATED','WAITING_TOOL') AND is_deleted = false"
+            ),
+        ),
         sa.Index("ix_run_record_trace_id", "trace_id"),
+        sa.Index("ix_run_record_snapshot_id", "snapshot_id"),
         sa.Index(
             "ix_run_record_open_tenant",
             "tenant_id",
@@ -474,13 +509,17 @@ class RunRecord(StandardColumnsMixin, Base):
 class RuntimeSnapshot(StandardColumnsMixin, Base):
     __tablename__ = "runtime_snapshot"
     __table_args__ = (
-        sa.UniqueConstraint("run_id", name="uq_runtime_snapshot_run_id"),
-        sa.Index("ix_runtime_snapshot_content_hash", "content_hash"),
+        sa.Index(
+            "uq_runtime_snapshot_tenant_content_hash",
+            "tenant_id",
+            "content_hash",
+            unique=True,
+            postgresql_where=sa.text("is_deleted = false"),
+        ),
         {"schema": "runtime"},
     )
 
     tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    run_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     schema_version: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default=sa.text("1"))
     agent_revision: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
     model_revision: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
@@ -535,6 +574,60 @@ class CanonicalEvent(StandardColumnsMixin, Base):
             "artifact_id",
             postgresql_where=sa.text("event_type = 'ARTIFACT_CREATED' AND is_deleted = false"),
         ),
+        sa.Index(
+            "ix_canonical_event_summary",
+            "tenant_id",
+            "conversation_id",
+            sa.text("seq DESC"),
+            postgresql_where=sa.text(
+                "event_type = 'CONTEXT_SUMMARY' AND is_deleted = false"
+            ),
+        ),
+        sa.Index(
+            "ix_canonical_event_memory_resume",
+            "tenant_id",
+            "conversation_id",
+            sa.text("seq DESC"),
+            postgresql_where=sa.text(
+                "event_type = 'MEMORY_RESUME_OPTIONS' AND is_deleted = false"
+            ),
+        ),
+        sa.Index(
+            "ix_canonical_event_artifacts",
+            "tenant_id",
+            "conversation_id",
+            sa.text("seq DESC"),
+            postgresql_where=sa.text(
+                "event_type = 'ARTIFACT_CREATED' AND is_deleted = false"
+            ),
+        ),
+        sa.Index(
+            "ix_canonical_event_stream_retention",
+            "tenant_id",
+            "create_time",
+            "id",
+            postgresql_where=sa.text(
+                "stream_type IS NOT NULL AND event_type <> 'ARTIFACT_CREATED' "
+                "AND is_deleted = false"
+            ),
+        ),
+        sa.Index(
+            "ix_canonical_event_visible_retention",
+            "tenant_id",
+            "create_time",
+            "id",
+            postgresql_where=sa.text(
+                "event_type IN ('USER_MESSAGE','ASSISTANT_MESSAGE') "
+                "AND stream_type IS NULL AND is_deleted = false"
+            ),
+        ),
+        sa.Index(
+            "ix_canonical_event_user_message_recency",
+            "tenant_id",
+            "conversation_id",
+            sa.text("create_time DESC"),
+            postgresql_where=sa.text("event_type = 'USER_MESSAGE' AND is_deleted = false"),
+        ),
         {"schema": "runtime"},
     )
 
@@ -572,6 +665,15 @@ class RunInterrupt(StandardColumnsMixin, Base):
             "run_id",
             "expires_at",
             postgresql_where=sa.text("interrupt_type = 'MEMORY_CONFIRMATION' AND status = 'WAITING'"),
+        ),
+        sa.Index(
+            "ix_run_interrupt_confirm_expiry_global",
+            "expires_at",
+            "id",
+            postgresql_where=sa.text(
+                "interrupt_type = 'MEMORY_CONFIRMATION' AND status = 'WAITING' "
+                "AND is_deleted = false"
+            ),
         ),
         {"schema": "runtime"},
     )
@@ -647,6 +749,13 @@ class UserMemory(StandardColumnsMixin, Base):
             "expires_at",
             "user_id",
             postgresql_where=sa.text("is_deleted = false AND expires_at IS NOT NULL"),
+        ),
+        sa.Index(
+            "ix_user_memory_expiry_global",
+            "expires_at",
+            "tenant_id",
+            "user_id",
+            postgresql_where=sa.text("expires_at IS NOT NULL AND is_deleted = false"),
         ),
         sa.Index(
             "ix_user_memory_active_learning",
@@ -1097,6 +1206,23 @@ class MemoryConsolidationJob(StandardColumnsMixin, Base):
         sa.Index(
             "ix_memory_job_lease", "tenant_id", "lease_until", postgresql_where=sa.text("status = 'RUNNING'")
         ),
+        sa.Index(
+            "ix_memory_job_claim_global",
+            "next_attempt_at",
+            "create_time",
+            "id",
+            postgresql_where=sa.text(
+                "status IN ('PENDING','RETRY') AND is_deleted = false"
+            ),
+        ),
+        sa.Index(
+            "ix_memory_job_lease_global",
+            "lease_until",
+            "create_time",
+            "id",
+            postgresql_where=sa.text("status = 'RUNNING' AND is_deleted = false"),
+        ),
+        sa.Index("ix_memory_job_snapshot_id", "snapshot_id"),
         sa.CheckConstraint("is_deleted = false", name="not_deleted"),
         sa.CheckConstraint(
             "status IN ('PENDING','RUNNING','RETRY','DONE','SKIPPED','FAILED')", name="status"
@@ -1149,6 +1275,17 @@ class Artifact(StandardColumnsMixin, Base):
             "tenant_id", "logical_file_id", "version", name="uq_artifact_logical_version"
         ),
         sa.Index("ix_artifact_logical_file", "tenant_id", "logical_file_id"),
+        sa.Index(
+            "uq_artifact_output_registration",
+            "tenant_id",
+            "run_id",
+            "checksum",
+            sa.text("(metadata_json ->> 'relative_path')"),
+            unique=True,
+            postgresql_where=sa.text(
+                "is_deleted = false AND artifact_type = 'OUTPUT'"
+            ),
+        ),
         {"schema": "runtime"},
     )
 
@@ -1326,118 +1463,87 @@ class ModelInvocationAudit(StandardColumnsMixin, Base):
     error_code: Mapped[str | None] = mapped_column(sa.String(64))
 
 
-class ModelCapacity(StandardColumnsMixin, Base):
-    """实际 Key / 额度组的计量身份（容量以 PG 预占为权威）。
+class ModelCallEvidence(StandardColumnsMixin, Base):
+    """模型调用的最小持久执行证据（自动恢复/对账事实；不是实时容量控制表）。
 
-    完整唯一含 tombstone：轮换或删除重录不重置旧计量，同一实际 Key 在所有池中
-    合并为一行；窗口与调度计数分开，`window_start` 只表示当前额度窗口起点。
+    PK 直接使用 call_attempt_id（StandardColumnsMixin.id），不建重复 reservation/attempt 唯一索引；
+    仅 open(tenant_id,id) 与 settled_retention(tenant_id,retention_until,id) 两个 partial index。
     """
 
-    __tablename__ = "model_capacity"
+    __tablename__ = "model_call_evidence"
     __table_args__ = (
-        sa.UniqueConstraint("tenant_id", "resource_type", "resource_id", name="uq_model_capacity_resource"),
-        sa.CheckConstraint("resource_type IN ('KEY','QUOTA_GROUP')", name="resource_type"),
-        sa.CheckConstraint("capacity_revision >= 1", name="capacity_revision"),
-        sa.CheckConstraint("inflight >= 0", name="inflight"),
-        sa.CheckConstraint("reserved_tokens >= 0", name="reserved_tokens"),
-        sa.CheckConstraint("reserved_requests >= 0", name="reserved_requests"),
-        {"schema": "runtime"},
-    )
-
-    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    resource_type: Mapped[str] = mapped_column(sa.String(16), nullable=False)
-    resource_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
-    capacity_revision: Mapped[int] = mapped_column(
-        sa.BigInteger(), nullable=False, server_default=sa.text("1")
-    )
-    inflight: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default=sa.text("0"))
-    window_start: Mapped[datetime] = mapped_column(
-        sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")
-    )
-    reserved_tokens: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False, server_default=sa.text("0"))
-    reserved_requests: Mapped[int] = mapped_column(
-        sa.BigInteger(), nullable=False, server_default=sa.text("0")
-    )
-
-
-class ModelDispatchState(StandardColumnsMixin, Base):
-    """按冻结策略版本（policy_hash）分别解释的调度计数；池锁内更新，不承载物理额度。"""
-
-    __tablename__ = "model_dispatch_state"
-    __table_args__ = (
-        sa.UniqueConstraint(
-            "tenant_id", "model_id", "deployment_id", "policy_hash", name="uq_model_dispatch_state_policy"
-        ),
-        sa.CheckConstraint("dispatch_epoch >= 0", name="dispatch_epoch"),
-        sa.CheckConstraint("dispatch_count >= 0", name="dispatch_count"),
-        {"schema": "runtime"},
-    )
-
-    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    model_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
-    deployment_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
-    policy_hash: Mapped[str] = mapped_column(sa.String(128), nullable=False)
-    dispatch_epoch: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False, server_default=sa.text("0"))
-    dispatch_count: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False, server_default=sa.text("0"))
-    last_picked_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
-
-
-class ModelCallLease(StandardColumnsMixin, Base):
-    """单次模型调用尝试的容量租约：冻结实际 Key 身份，UNKNOWN 保留占用。
-
-    一次 call_attempt 恰好归属 run/memory_job/probe 之一（同 Owner 物理 FK，probe 逻辑
-    UUID）；`is_deleted = false` 保证 UNKNOWN 隔离证据不能被软删除隐藏。
-    """
-
-    __tablename__ = "model_call_lease"
-    __table_args__ = (
-        sa.UniqueConstraint("tenant_id", "call_attempt_id", name="uq_model_call_lease_attempt"),
         sa.Index(
-            "ix_model_call_lease_active",
+            "ix_model_call_evidence_open",
             "tenant_id",
-            "key_resource_id",
-            postgresql_where=sa.text("state IN ('ACTIVE','UNKNOWN') AND is_deleted = false"),
+            "id",
+            postgresql_where=sa.text("state IN ('ACTIVE','UNKNOWN')"),
+        ),
+        sa.Index(
+            "ix_model_call_evidence_settled_retention",
+            "tenant_id",
+            "retention_until",
+            "id",
+            postgresql_where=sa.text("state = 'SETTLED'"),
         ),
         sa.CheckConstraint(
-            "num_nonnulls(run_id, memory_job_id, probe_id, task_execution_id) = 1", name="owner"
+            "owner_type IN ('RUN','MEMORY_JOB','PROBE','TASK')", name="owner_type"
         ),
-        sa.CheckConstraint("owner_type IN ('RUN','MEMORY_JOB','PROBE','TASK')", name="owner_type"),
         sa.CheckConstraint(
-            "(owner_type = 'TASK') = (task_execution_id IS NOT NULL)", name="task_owner"
+            "(owner_type = 'TASK') = (task_actor_user_id IS NOT NULL)", name="task_actor"
         ),
-        sa.CheckConstraint("state IN ('ACTIVE','UNKNOWN','SETTLED')", name="state"),
-        sa.CheckConstraint("workload IN ('INTERACTIVE','BACKGROUND','PROBE')", name="workload"),
+        sa.CheckConstraint(
+            "workload IN ('INTERACTIVE','BACKGROUND','PROBE')", name="workload"
+        ),
+        sa.CheckConstraint(
+            "state IN ('ACTIVE','UNKNOWN','SETTLED')", name="state"
+        ),
+        sa.CheckConstraint(
+            "outcome IS NULL OR outcome IN ('NOT_SENT','SUCCEEDED','FAILED','ADMIN_SETTLED')",
+            name="outcome",
+        ),
         sa.CheckConstraint("credential_revision >= 1", name="credential_revision"),
         sa.CheckConstraint("epoch >= 1", name="epoch"),
         sa.CheckConstraint("reserved_tokens >= 0", name="reserved_tokens"),
+        sa.CheckConstraint(
+            "(input_tokens IS NULL OR input_tokens >= 0) AND "
+            "(output_tokens IS NULL OR output_tokens >= 0)",
+            name="usage",
+        ),
+        sa.CheckConstraint(
+            "state <> 'SETTLED' OR "
+            "(settled_at IS NOT NULL AND retention_until IS NOT NULL AND outcome IS NOT NULL)",
+            name="settled_fields",
+        ),
         sa.CheckConstraint("is_deleted = false", name="not_deleted"),
         {"schema": "runtime"},
     )
 
     tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
-    call_attempt_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
-    run_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid(), sa.ForeignKey("runtime.run_record.id"))
-    memory_job_id: Mapped[uuid.UUID | None] = mapped_column(
-        sa.Uuid(), sa.ForeignKey("runtime.memory_consolidation_job.id")
-    )
-    probe_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
-    #: Task owner（值 = `task.task_execution.id`）；跨 schema 不建物理 FK。
-    task_execution_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
-    #: 与四选一的 owner 列保持同一事实（`task_owner` 约束钉住一致性）。
-    owner_type: Mapped[str] = mapped_column(
-        sa.String(16), nullable=False, server_default=sa.text("'RUN'")
-    )
+    reservation_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
+    owner_type: Mapped[str] = mapped_column(sa.String(16), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
+    task_actor_user_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
+    model_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     deployment_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     credential_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
+    credential_revision: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
     key_resource_id: Mapped[uuid.UUID] = mapped_column(sa.Uuid(), nullable=False)
     quota_group_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
-    credential_revision: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
     workload: Mapped[str] = mapped_column(sa.String(16), nullable=False)
     lease_owner: Mapped[str] = mapped_column(sa.String(128), nullable=False)
-    epoch: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False, server_default=sa.text("1"))
-    lease_until: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    epoch: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
     reserved_tokens: Mapped[int] = mapped_column(sa.BigInteger(), nullable=False)
-    state: Mapped[str] = mapped_column(sa.String(16), nullable=False, server_default=sa.text("'ACTIVE'"))
+    issued_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    lease_until: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    deadline_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    state: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, server_default=sa.text("'ACTIVE'")
+    )
+    outcome: Mapped[str | None] = mapped_column(sa.String(24))
+    input_tokens: Mapped[int | None] = mapped_column(sa.BigInteger())
+    output_tokens: Mapped[int | None] = mapped_column(sa.BigInteger())
+    settled_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    retention_until: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
 
 class RunAdmissionPolicy(StandardColumnsMixin, Base):

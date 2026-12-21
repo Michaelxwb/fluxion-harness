@@ -9,8 +9,10 @@
   `IDEMPOTENCY_MISMATCH`；指纹为**规范化 JSON**（`sort_keys` + 紧凑分隔符）的 SHA256，
   判别键含 `endpoint`/`tenant_id`/`actor`，密钥只以摘要入指纹。并发由
   `(tenant_id, key, endpoint)` 事务 advisory 锁串行（`control.skill_import_idempotency` 兜底）；
-- 降额/换归属先排空（§3.6、§3.7 `max_inflight` 行）：`runtime.model_call_lease` 仍有
-  `ACTIVE`/`UNKNOWN` 行时，改小容量或改 provider/endpoint/额度组是显式冲突，不静默丢弃占用。
+- 降额/换归属先排空（§3.6、§3.7 `max_inflight` 行）：Console 在配置行 `FOR UPDATE`
+  短事务内读取 Redis `live:cred` 索引（`ModelControlDrainReader`，校验 control_state=READY）；
+  仍有活跃/UNKNOWN 占用时改小容量或改 provider/endpoint/额度组是显式冲突；Redis 不可用/
+  AUTO_RECOVERING fail-closed；扩容、同目标换密钥与紧急停用不被在途阻塞。
 """
 
 from __future__ import annotations
@@ -31,6 +33,11 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..infrastructure.model_control_drain_reader import (
+    ModelControlDrainReader,
+    ModelControlDrainUnavailable,
+    get_default_drain_reader,
+)
 from ..infrastructure.models.control import ModelCredential, SkillImportIdempotency
 from ..infrastructure.repositories.model_credential_repository import ModelCredentialRepository
 from .audit_service import AuditActor, AuditService
@@ -122,10 +129,13 @@ def requires_drain(
 
 
 class ModelCredentialService:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self, session: AsyncSession, *, drain_reader: ModelControlDrainReader | None = None
+    ) -> None:
         self._session = session
         self._credentials = ModelCredentialRepository(session)
         self._audit = AuditService(session)
+        self._drain_reader = drain_reader
 
     async def list_credentials(
         self, tenant_id: str, page: int, page_size: int
@@ -190,7 +200,9 @@ class ModelCredentialService:
 
         缺省 `api_key` 表示保留原值（密钥仅写入，留空保留原值——空串在契约层即 422）。
         """
-        credential = await self.get_credential(tenant_id, credential_id)
+        credential = await self._credentials.get_for_update(tenant_id, credential_id)
+        if credential is None:
+            raise AppError(ErrorCode.COMMON_NOT_FOUND)
         before = credential_snapshot(credential)
         secret = payload.api_key.get_secret_value() if payload.api_key is not None else None
         digest = compute_api_key_digest(secret) if secret is not None else credential.api_key_digest
@@ -198,7 +210,7 @@ class ModelCredentialService:
             tenant_id, payload.key, payload.provider_key, digest, exclude_id=credential_id
         )
         await self._assert_quota_group(tenant_id, payload.quota_group_id)
-        if requires_drain(credential, payload) and await self._credentials.has_live_leases(
+        if requires_drain(credential, payload) and await self._has_live_credential(
             tenant_id, credential_id
         ):
             raise AppError(ErrorCode.MODEL_CAPACITY_DRAIN_REQUIRED)
@@ -239,6 +251,13 @@ class ModelCredentialService:
         credential.is_deleted = True
         await self._session.flush()
         await self._record_audit(tenant_id, actor, "DELETE", credential, before, None)
+
+    async def _has_live_credential(self, tenant_id: str, credential_id: uuid.UUID) -> bool:
+        reader = self._drain_reader or get_default_drain_reader()
+        try:
+            return await reader.has_live_for_credential(tenant_id, credential_id)
+        except ModelControlDrainUnavailable as exc:
+            raise AppError(ErrorCode.MODEL_CAPACITY_DRAIN_REQUIRED) from exc
 
     async def _assert_identity_free(
         self,

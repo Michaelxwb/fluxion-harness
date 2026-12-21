@@ -250,3 +250,21 @@ async def test_reply_window_registration_is_scoped_to_the_wecom_route(channel: s
         assert (payload["kind"], payload["message_id"], payload["run_id"]) == (
             DeliveryKind.BIND_REPLY_WINDOW, "message", run_id,
         )
+
+
+async def test_wecom_status_receipt_uses_the_original_terminal_command_once() -> None:
+    sink = AsyncMock()
+    sink.await_result.return_value = {"status": "DELIVERED"}
+    route = DeliveryRouteInput(channel="WECOM", bot_id="bot", external_user_id="user")
+    reply = RoutedChannelAdapter("WECOM", sink=sink).open_reply(route, "message")
+    await reply.reply_once("attachment")
+    await reply.update_status("working")
+    await reply.reply_once("done")
+    await reply.finish()
+    await reply.send("late")
+    commands = [call.kwargs for call in sink.enqueue.await_args_list]
+    assert [command["kind"] for command in commands] == [
+        DeliveryKind.TEXT, DeliveryKind.DELTA, DeliveryKind.TERMINAL, DeliveryKind.TEXT,
+    ]
+    assert commands[2]["stream_id"] == commands[1]["stream_id"]
+    assert commands[2]["text"] == "done"

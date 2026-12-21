@@ -43,6 +43,7 @@ from muad_console_platform.infrastructure.models.control import (
 )
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests.acceptance.capacity.execution_support import prepare_model_control
 from tests.acceptance.capacity.stack import (
     UNITS,
     CapacityStack,
@@ -245,6 +246,7 @@ def capacity_harness(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Capac
         datastore=datastore,
     )
     seeded = _seed_console(datastore.database_url, stack.tenant_id)
+    prepare_model_control(stack.tenant_id, redis_url=datastore.redis_url)
     stack.start()
     _bind_probe_credential(datastore.database_url, seeded.credential_id, f"{stack.model_probe.url}/v1")
     try:

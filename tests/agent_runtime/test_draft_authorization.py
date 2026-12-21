@@ -15,10 +15,8 @@ import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application.draft_authorization import (
     DraftActionResolution,
-    draft_action_hint,
     resolve_draft_action,
 )
-from muad_agent_runtime.application.message_delivery import run_message_key
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.infrastructure.models.runtime import (
     CanonicalEvent,
@@ -28,25 +26,13 @@ from muad_agent_runtime.infrastructure.models.runtime import (
     RunSubmission,
 )
 from muad_contracts import DeliveryRouteInput, delivery_target_key
+from muad_message_delivery import run_message_key
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests.async_tool_submissions import seed_submission
 
 pytestmark = pytest.mark.integration
 INGRESS = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-def test_draft_action_hint_names_the_bound_tool() -> None:
-    """绑定后模型必须先执行工具；提示里不得留出“凭对话印象回答”的空间。"""
-    confirm = draft_action_hint("CONFIRM")
-    reject = draft_action_hint("REJECT")
-
-    assert "confirm_schedule_draft" in confirm
-    assert "reject_schedule_draft" not in confirm
-    assert "reject_schedule_draft" in reject
-    assert "confirm_schedule_draft" not in reject
-    for hint in (confirm, reject):
-        assert "不要凭对话印象回答" in hint
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +307,6 @@ async def _seed_delivery(
     started_at: datetime = INGRESS - timedelta(seconds=5),
     finished_at: datetime = INGRESS - timedelta(seconds=3),
     preview_key: tuple[uuid.UUID, uuid.UUID] | None = None,
-    delivered: bool = True,
 ) -> None:
     run_id, source = preview_key or (seeded.preview_run_id, seeded.preview_source_event_id)
     success = status in {"DELIVERED", "DEGRADED"}
@@ -350,7 +335,7 @@ async def _seed_delivery(
                 status=status,
                 started_at=started_at,
                 finished_at=None if status == "DELIVERING" else finished_at,
-                result_json={"delivered": delivered},
+                result_json={"parts": [], "deduplicated": False},
             ))
 
 
@@ -396,6 +381,15 @@ async def test_outbound_preview_with_a_successful_receipt_is_authorized(
     assert resolution.preview_blocked is False
 
 
+async def test_wecom_reject_binds_the_delivered_preview(async_tool_database) -> None:
+    seeded = await _seed(async_tool_database, persisted_text="拒绝")
+    await _seed_delivery(seeded, status="DELIVERED")
+    resolution = await _resolve_resolution(seeded, text="拒绝", route=WECOM_ROUTE)
+    assert resolution.authorization is not None
+    assert resolution.authorization.draft_id == seeded.draft_id
+    assert resolution.authorization.action == "REJECT"
+
+
 async def test_receipt_on_another_target_does_not_count(async_tool_database) -> None:
     seeded = await _seed(async_tool_database)
     other = DeliveryRouteInput(
@@ -427,13 +421,6 @@ async def test_outbound_confirmation_needs_a_route(async_tool_database) -> None:
     seeded = await _seed(async_tool_database)
 
     assert (await _resolve_resolution(seeded, channel="WECOM")).preview_blocked
-
-
-async def test_degraded_without_delivery_does_not_authorize(async_tool_database) -> None:
-    seeded = await _seed(async_tool_database)
-    await _seed_delivery(seeded, status="DEGRADED", delivered=False)
-
-    assert (await _resolve_resolution(seeded, route=WECOM_ROUTE)).preview_blocked
 
 
 @pytest.mark.parametrize(

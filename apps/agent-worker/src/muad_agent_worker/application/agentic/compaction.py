@@ -29,7 +29,11 @@ from muad_contracts.platform_settings import CompactionSettings, parse_frozen_co
 from muad_logging import get_logger
 
 from ...infrastructure.task_artifact_client import TaskArtifactClient, TaskArtifactError
-from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
+from ...metrics import (
+    CONTEXT_COMPACTION_METRIC,
+    record_outcome,
+    structured_log_fields,
+)
 
 logger = get_logger("muad_agent_worker.application.agentic.compaction")
 
@@ -84,7 +88,10 @@ class SummaryGenerator:
                 )
             )
         except Exception as exc:  # noqa: BLE001 —— 摘要失败只作废这一层
-            logger.warning("agentic_summary_call_failed", extra={"error_type": type(exc).__name__})
+            logger.warning(
+                "agentic_summary_call_failed",
+                extra=structured_log_fields(error_type=type(exc).__name__),
+            )
             return None
         fields, reason = try_parse_summary(
             response.content,
@@ -92,7 +99,9 @@ class SummaryGenerator:
             tool_calls=response.tool_calls,
         )
         if fields is None:
-            logger.warning("agentic_summary_rejected", extra={"reason": reason})
+            logger.warning(
+                "agentic_summary_rejected", extra=structured_log_fields(reason=reason)
+            )
             record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "summary"})
         return fields
 
@@ -151,7 +160,9 @@ class TaskContextCompactor:
             record_outcome(CONTEXT_COMPACTION_METRIC, "FAILED", {"layer": "*"})
             logger.warning(
                 "agentic_context_compaction_failed",
-                extra={"execution_id": str(self._execution_id), "error_type": type(exc).__name__},
+                extra=structured_log_fields(
+                    execution_id=str(self._execution_id), error_type=type(exc).__name__
+                ),
             )
             return plan
 
@@ -179,7 +190,9 @@ class TaskContextCompactor:
         except TaskArtifactError as exc:
             logger.warning(
                 "agentic_summary_archive_failed",
-                extra={"execution_id": str(self._execution_id), "code": exc.code},
+                extra=structured_log_fields(
+                    execution_id=str(self._execution_id), code=exc.code
+                ),
             )
             return False
         return True

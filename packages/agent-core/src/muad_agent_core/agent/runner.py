@@ -71,8 +71,10 @@ from ..tools.outcome import (
     AgentDisposition,
     BusinessStatus,
     ExecutionOutcome,
+    FailureArtifactRef,
     RetryDisposition,
     tool_exception_outcome,
+    visible_nul,
 )
 from ..tools.pipeline import (
     PreparedToolCall,
@@ -289,6 +291,9 @@ class AgentRunRequest:
     max_tokens: int | None = None
     params: Mapping[str, Any] = field(default_factory=dict)
     deadline_at: datetime | None = None
+    # 宿主已授权的单个动作。沿用完整工具执行链，跳过模型决策。
+    bound_tool: ModelToolCall | None = None
+    reply_published: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,7 +349,9 @@ class AgentRunState(TypedDict):
     assistant_tool_text: str
     #: 同一 (工具, 错误码) 的连续失败计数；任一工具成功即清零（"有进展"）。
     identical_failures: dict[str, int]
-    failure_pending: bool
+    pending_ordinary_failure: FailureEvidence | None
+    confirmed_deliveries: frozenset[FailureArtifactRef]
+    pending_output_failures: tuple[FailureEvidence, ...]
     blocked_attempts: frozenset[str]
     blocked_attempt_sources: Mapping[str, str]
     unknown_write_targets: frozenset[str]
@@ -522,7 +529,9 @@ class _CallOutcome:
 def _failure_state_of(state: AgentRunState) -> FailureState:
     return FailureState(
         last_failure=state["last_failure"],
-        failure_pending=state["failure_pending"],
+        pending_ordinary_failure=state["pending_ordinary_failure"],
+        confirmed_deliveries=state["confirmed_deliveries"],
+        pending_output_failures=state["pending_output_failures"],
         identical_failures=state["identical_failures"],
         blocked_attempts=state["blocked_attempts"],
         blocked_attempt_sources=state["blocked_attempt_sources"],
@@ -593,10 +602,9 @@ def _diagnostic_hint_known(diagnostic: Mapping[str, object] | None) -> bool | No
 
 
 def _host_owned_failure(state: Mapping[str, Any]) -> bool:
-    failure = state.get("last_failure")
+    failure = state.get("pending_ordinary_failure")
     return bool(
-        state.get("failure_pending")
-        and failure is not None
+        failure is not None
         and (
             failure.action_owner in {"ADMIN", "NONE"}
             or (failure.hint_known is True and failure.action_owner is None)
@@ -729,7 +737,10 @@ class AgentRunner:
         )
         self._latest_state = initial
         try:
-            final = await self._execute(initial)
+            if request.bound_tool is not None:
+                final = await self._execute_bound_tool(initial, request.bound_tool)
+            else:
+                final = await self._execute(initial, request.reply_published)
         except RunnerError as exc:
             # 所有异常出口挂同一份 snapshot：Runtime 不依赖进程内 state，也不猜失败事实。
             if exc.termination is None:
@@ -739,6 +750,9 @@ class AgentRunner:
         except Exception:
             await self._emit_stop_hook(final_text="", turns=self._latest_state["turns"], error=True)
             raise
+        return self._run_result(final)
+
+    def _run_result(self, final: AgentRunState) -> AgentRunResult:
         return AgentRunResult(
             final["final_text"],
             AgentRunStatus(final["status"]),
@@ -825,7 +839,9 @@ class AgentRunner:
             reply_append=None,
             assistant_tool_text=progress.recovered_window_text if recovered_limit else "",
             identical_failures=dict(restored.identical_failures),
-            failure_pending=restored.failure_pending,
+            pending_ordinary_failure=restored.pending_ordinary_failure,
+            confirmed_deliveries=restored.confirmed_deliveries,
+            pending_output_failures=restored.pending_output_failures,
             blocked_attempts=restored.blocked_attempts,
             blocked_attempt_sources=dict(restored.blocked_attempt_sources),
             unknown_write_targets=restored.unknown_write_targets,
@@ -857,7 +873,25 @@ class AgentRunner:
             next_node=NODE_FINALIZE,
         )
 
-    async def _execute(self, state: AgentRunState) -> AgentRunState:
+    async def _execute_bound_tool(
+        self, state: AgentRunState, tool: ModelToolCall
+    ) -> AgentRunState:
+        self._ensure_runnable(state)
+        calls = self._resolve_tool_calls((tool,))
+        message = ModelMessage(role=ModelRole.ASSISTANT, content="", tool_calls=(tool,))
+        notify = state["on_assistant_turn"]
+        if notify is not None:
+            await notify(AssistantTurn(message, calls))
+        state["messages"].append(message)
+        state["pending_tool_calls"] = list(calls)
+        state = self._remember(await self._execute_tools(state))
+        if state["last_failure"] is not None:
+            state["status"] = str(AgentRunStatus.TOOL_FAILURE)
+        return await self._finalize(state)
+
+    async def _execute(
+        self, state: AgentRunState, reply_published: Callable[[], bool] | None = None
+    ) -> AgentRunState:
         """按阶段推进一次 Run；去向与预算出口全部由既有路由函数决定。
 
         工具止损后只允许基于现有事实给出解释，宿主负责硬停止的收尾。
@@ -886,6 +920,9 @@ class AgentRunner:
             route = self._route_after_model(state)
             if route == NODE_TOOLS:
                 state = self._remember(await self._execute_tools(state))
+                if reply_published is not None and reply_published():
+                    state["final_text"] = ""
+                    break
                 after_tools = self._route_after_tools(state)
                 if after_tools == NODE_FINALIZE:
                     break
@@ -1276,22 +1313,21 @@ class AgentRunner:
             blocked_read = _blocked_read(call, failure_state, _attempt_of(call))
             if blocked_read is not None:
                 return blocked_read
-            last_failure = failure_state.last_failure
+            pending_failure = failure_state.pending_ordinary_failure
             host_owned_interaction = bool(
-                failure_state.failure_pending
-                and last_failure is not None
-                and last_failure.action_owner in {"ADMIN", "NONE"}
+                pending_failure is not None
+                and pending_failure.action_owner in {"ADMIN", "NONE"}
                 and call.call.name == "ask_user"
             )
             if not host_owned_interaction:
                 return None
             effectful = is_effectful(call.effect, call.retry_safety.value)
             detail: dict[str, object] = {"gate_reason": "FAILURE_UNRESOLVED"}
-            source = last_failure.tool_call_id if last_failure is not None else ""
+            source = pending_failure.tool_call_id if pending_failure is not None else ""
             if source:
                 detail["source_tool_call_id"] = source
-            if last_failure is not None:
-                detail["failure_code"] = last_failure.code
+            if pending_failure is not None:
+                detail["failure_code"] = pending_failure.code
             diagnostic: dict[str, object] = {
                 "gate_reason": "FAILURE_UNRESOLVED",
                 "trigger_tool_call_id": call.call.call_id,
@@ -1535,6 +1571,11 @@ class AgentRunner:
             stop_confirmed=execution.control.stop_confirmed,
             evidence_preview=execution.evidence.preview,
             occurred_at=now_iso(),
+            artifact_refs=execution.artifact_refs,
+            required_count=execution.required_count,
+            all_required_registered=execution.all_required_registered,
+            registration_failures=execution.registration_failures,
+            delivery_fact=execution.delivery_fact,
         )
         self._apply_failure(state, signal)
 
@@ -1545,7 +1586,9 @@ class AgentRunner:
             max_identical_failures=state["policy"].max_identical_failures,
         )
         state["last_failure"] = updated.last_failure
-        state["failure_pending"] = updated.failure_pending
+        state["pending_ordinary_failure"] = updated.pending_ordinary_failure
+        state["confirmed_deliveries"] = updated.confirmed_deliveries
+        state["pending_output_failures"] = updated.pending_output_failures
         state["identical_failures"] = dict(updated.identical_failures)
         state["blocked_attempts"] = updated.blocked_attempts
         state["blocked_attempt_sources"] = dict(updated.blocked_attempt_sources)
@@ -1710,43 +1753,21 @@ class AgentRunner:
         """
         # 收集本轮审核待确认命令，供回合末挂起与检查点（design §3.2.4）。
         state["pending_reviews"] = [o.review for o in (r[3] for r in executed) if o.review is not None]
-        if not executed:
-            for call in unexecuted:
-                await self._notify_tool_completed(
-                    state,
-                    call.call_id,
-                    call.tool_name,
-                    "ERROR",
-                    TOOL_BUDGET_EXHAUSTED,
-                    tool_exception_outcome(
-                        code="TOOL_BUDGET_EXHAUSTED",
-                        message=TOOL_BUDGET_EXHAUSTED,
-                        retryable=False,
-                    ),
-                )
-            return
         results = [item[3].result for item in executed]
-        if self._round_results is not None:
+        if results and self._round_results is not None:
             replaced = await self._round_results_or_inline(tuple(results))
             if replaced is not None:
                 results = list(replaced)
         for (index, call_id, name, outcome), result in zip(
             executed, results, strict=True
         ):
-            messages[index] = replace(messages[index], content=result.content)
             if outcome.status == "PENDING_REVIEW":
                 # 待人工确认不报 tool.completed（未完成）；canonical 行仍以受控正文闭合，
                 # 保证「声明 + 结果」完整单元与历史重建不出现孤儿声明（design §3.2.4）。
+                messages[index] = replace(messages[index], content=result.content)
                 continue
-            completed = replace(
-                completed_from_result(outcome.call, result, outcome.status),
-                handler_entered=outcome.handler_entered,
-                attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
-                read_scope=(
-                    outcome.prepared.read_operation.scope
-                    if outcome.prepared and outcome.prepared.read_operation else None
-                ),
-            )
+            completed = self._inline_completion(outcome, result)
+            messages[index] = replace(messages[index], content=completed.content)
             await self._notify_tool_completed(
                 state,
                 call_id,
@@ -1769,6 +1790,23 @@ class AgentRunner:
                     retryable=False,
                 ),
             )
+
+    @staticmethod
+    def _inline_completion(outcome: _CallOutcome, result: ToolResult) -> ToolCompleted:
+        # 外置完成后再处理内联结果（包括外置失败回退），不改变原始产物字节。
+        nul_count = result.content.count("\x00")
+        if nul_count:
+            result = replace(result, content=visible_nul(result.content))
+        return replace(
+            completed_from_result(outcome.call, result, outcome.status),
+            nul_count=nul_count,
+            handler_entered=outcome.handler_entered,
+            attempt=_attempt_of(outcome.prepared) if outcome.prepared else None,
+            read_scope=(
+                outcome.prepared.read_operation.scope
+                if outcome.prepared and outcome.prepared.read_operation else None
+            ),
+        )
 
     async def _round_results_or_inline(
         self, results: Sequence[ToolResult]

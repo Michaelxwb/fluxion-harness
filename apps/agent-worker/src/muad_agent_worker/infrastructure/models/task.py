@@ -75,6 +75,14 @@ class TaskSchedule(StandardColumnsMixin, Base):
             sa.text("update_time DESC"),
         ),
         sa.Index("ix_task_schedule_agent", "agent_id", "status"),
+        sa.Index(
+            "ix_task_schedule_invalid",
+            "next_fire_at",
+            "tenant_id",
+            postgresql_where=sa.text(
+                "status = 'ACTIVE' AND is_deleted = false AND current_revision_id IS NULL"
+            ),
+        ),
         {"schema": "task"},
     )
 
@@ -106,6 +114,8 @@ class TaskSchedule(StandardColumnsMixin, Base):
     )
     attention_reason: Mapped[str | None] = mapped_column(sa.String(64))
     attention_since: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    fire_lease_owner: Mapped[str | None] = mapped_column(sa.String(128))
+    fire_lease_until: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     end_reason: Mapped[str | None] = mapped_column(sa.String(32))
     #: 有界的最近一次 meaningful result 与 automation scratch（state，不是配置）。
@@ -207,6 +217,15 @@ class TaskScheduleDraft(StandardColumnsMixin, Base):
             "owner_user_id",
             "status",
             "expires_at",
+        ),
+        sa.Index(
+            "ix_task_schedule_draft_retention",
+            "tenant_id",
+            "status",
+            "expires_at",
+            postgresql_where=sa.text(
+                "is_deleted = false AND status IN ('PENDING', 'EXPIRED', 'CANCELLED', 'REJECTED')"
+            ),
         ),
         sa.CheckConstraint("draft_hash ~ '^sha256:[0-9a-f]{64}$'", name="draft_hash"),
         sa.CheckConstraint(
@@ -320,8 +339,8 @@ class TaskExecution(StandardColumnsMixin, Base):
             postgresql_where=sa.text("scheduled_at IS NOT NULL"),
         ),
         sa.Index(
-            "ix_task_execution_running_lease_until",
-            "lease_until",
+            "ix_task_execution_running",
+            "id",
             postgresql_where=sa.text("status = 'RUNNING'"),
         ),
         sa.Index("ix_task_execution_root_parent_status", "root_id", "parent_id", "status"),
@@ -365,6 +384,10 @@ class TaskExecution(StandardColumnsMixin, Base):
     )
     schedule_revision_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.Uuid(), sa.ForeignKey("task.task_schedule_revision.id")
+    )
+    #: 即时任务创建时冻结的单一外部路由；附件扇出仍按授权集合在终态决定。
+    immediate_route_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(), sa.ForeignKey("task.delivery_route.id", ondelete="SET NULL")
     )
     scheduled_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     trace_id: Mapped[str | None] = mapped_column(
@@ -444,7 +467,6 @@ class TaskExecution(StandardColumnsMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     resume_count: Mapped[int] = mapped_column(sa.Integer(), nullable=False, server_default=sa.text("0"))
     last_resume_reason: Mapped[str | None] = mapped_column(sa.String(16))
-    last_checkpoint_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
 
 
 class TaskExecutionCheckpoint(StandardColumnsMixin, Base):
@@ -536,6 +558,8 @@ class TaskDelivery(StandardColumnsMixin, Base):
     last_error_code: Mapped[str | None] = mapped_column(sa.String(64))
     last_error_message: Mapped[str | None] = mapped_column(sa.Text())
     sent_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    #: cutover 用显式事实标记“已由新 outbox/runtime 事实接管”，读模型不再靠存在性推断。
+    superseded_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
 
 class TaskDeliveryAttempt(StandardColumnsMixin, Base):
@@ -579,11 +603,16 @@ class TaskMessageOutbox(StandardColumnsMixin, Base):
             "ix_task_message_outbox_due",
             "tenant_id",
             "next_attempt_at",
-            postgresql_where=sa.text("status = 'PENDING'"),
+            postgresql_where=sa.text("status IN ('PREPARING','PENDING')"),
         ),
         sa.Index("ix_task_message_outbox_task", "task_id"),
-        sa.CheckConstraint("status IN ('PENDING','APPLIED','FAILED')", name="status"),
+        sa.CheckConstraint(
+            "status IN ('PREPARING','PENDING','APPLIED','FAILED','CANCELLED','UNKNOWN')",
+            name="status",
+        ),
+        sa.CheckConstraint("kind IN ('TASK_RESULT','HUMAN_QUESTION')", name="kind"),
         sa.CheckConstraint("attempts >= 0", name="attempts"),
+        sa.CheckConstraint("prepare_attempts >= 0", name="prepare_attempts"),
         {"schema": "task"},
     )
 
@@ -604,6 +633,10 @@ class TaskMessageOutbox(StandardColumnsMixin, Base):
         sa.String(16), nullable=False, server_default=sa.text("'PENDING'")
     )
     attempts: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, server_default=sa.text("0")
+    )
+    #: 准备/重建失败预算；与真实交接 attempts 分开。
+    prepare_attempts: Mapped[int] = mapped_column(
         sa.Integer(), nullable=False, server_default=sa.text("0")
     )
     next_attempt_at: Mapped[datetime] = mapped_column(

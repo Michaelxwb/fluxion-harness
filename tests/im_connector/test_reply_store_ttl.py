@@ -169,6 +169,6 @@ async def test_mark_finished_keeps_message_closed_on_late_delta(redis: Redis) ->
 
     await store.mark_finished(tenant_id=tenant, bot_id=bot, message_id=message)
 
-    assert await store.is_finished(tenant_id=tenant, bot_id=bot, message_id=message)
+    assert await store.finished_kind(tenant_id=tenant, bot_id=bot, message_id=message)
     key = ReplyStore.message_key(tenant, bot, message)
     assert 0 < await redis.ttl(key) <= DEFAULT_MESSAGE_TTL_SEC

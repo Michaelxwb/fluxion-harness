@@ -355,45 +355,31 @@ class ScheduleResolveService:
         mode: ScheduleMode,
         summary_ref: Any = None,
     ) -> ScheduleModelMaterials:
-        """REMINDER 只要模型**身份**；其余模式必须 enabled 且有可执行成员凭据。"""
+        """仅 AGENTIC 需要 enabled/凭据/成员池/摘要；SKILL/REMINDER 只读模型身份。"""
         model = await self._session.scalar(
             sa.select(ModelDefinition).where(
                 ModelDefinition.id == model_id,
                 ModelDefinition.tenant_id == tenant_id,
             )
         )
-        if model is None or (mode is not ScheduleMode.REMINDER and model.is_deleted):
+        if model is None:
             raise _admission_error(
                 ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
             )
-        members = await self._deployments.list_members(tenant_id, model.id)
-        # 冻结的是**凭证版本**：worker 解析时按 `credential.revision` 校验
-        # （runtime_credentials._frozen_selection），不是 deployment.revision；
-        # 用错源会让每个 AGENT_TURN 任务都判 MODEL_CREDENTIAL_CHANGED。
-        credentials = await self._credentials.get_many(
-            tenant_id, [member.credential_id for member in members]
+        identity = ScheduleModelMaterials(
+            id=model.id,
+            revision=model.revision,
+            model_id=model.model_id,
+            protocol=model.protocol,
+            params=dict(model.params_json or {}),
+            pool_members=[],
+            summary_model=None,
         )
-        pool = [
-            {
-                "deployment_id": str(member.id),
-                "credential_id": str(member.credential_id),
-                "key": member.key,
-                "weight": member.weight,
-                "revision": credentials[member.credential_id].revision,
-            }
-            for member in members
-            if member.credential_id in credentials
-        ]
-        summary_model = await self._summary_model(tenant_id, summary_ref)
-        if mode is ScheduleMode.REMINDER:
-            return ScheduleModelMaterials(
-                id=model.id,
-                revision=model.revision,
-                model_id=model.model_id,
-                protocol=model.protocol,
-                params=dict(model.params_json or {}),
-                pool_members=pool,
-                summary_model=summary_model,
+        if mode is not ScheduleMode.AGENTIC:
+            return identity
+        if model.is_deleted:
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
             )
         if not model.enabled:
             raise _admission_error(ErrorCode.MODEL_DISABLED, "MODEL_DISABLED", REPAIR_CONFIGURE_MODEL)
@@ -403,35 +389,78 @@ class ScheduleResolveService:
                 ErrorCode.CREDENTIAL_MISSING, "CREDENTIAL_MISSING", REPAIR_RESTORE_MODEL
             )
         deployment, credential = selection
-        return ScheduleModelMaterials(
-            id=model.id,
-            revision=model.revision,
-            model_id=model.model_id,
-            protocol=model.protocol,
-            params=dict(model.params_json or {}),
-            base_url=credential.base_url,
-            deployment_id=deployment.id,
-            pool_members=pool,
-            summary_model=summary_model,
+        return identity.model_copy(
+            update={
+                "base_url": credential.base_url,
+                "deployment_id": deployment.id,
+                "pool_members": await self._pool_members(tenant_id, model.id),
+                "summary_model": await self._summary_model(tenant_id, summary_ref),
+            }
         )
 
+    async def _pool_members(self, tenant_id: str, model_id: UUID) -> list[dict[str, Any]]:
+        members = await self._deployments.list_members_with_credential_revision(
+            tenant_id, model_id
+        )
+        return [
+            {
+                "deployment_id": str(member.id),
+                "credential_id": str(member.credential_id),
+                "key": member.key,
+                "weight": member.weight,
+                "revision": credential_revision,
+            }
+            for member, credential_revision in members
+        ]
+
     async def _summary_model(self, tenant_id: str, model_ref: Any) -> dict[str, Any] | None:
-        """摘要模型只冻结引用身份（ADR-06）；解析不到就如实留空，不阻塞受理。"""
-        if not isinstance(model_ref, str) or not model_ref:
+        """摘要模型冻结完整 SnapshotModel 形状；配置了引用就必须可解析。"""
+        if model_ref is None or (isinstance(model_ref, str) and not model_ref.strip()):
             return None
+        if not isinstance(model_ref, str):
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
+            )
         try:
-            summary_id = UUID(model_ref)
+            summary_id = UUID(model_ref.strip())
         except ValueError:
-            return None
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
+            ) from None
         model = await self._session.scalar(
             sa.select(ModelDefinition).where(
                 ModelDefinition.id == summary_id,
                 ModelDefinition.tenant_id == tenant_id,
             )
         )
-        if model is None:
-            return None
-        return {"id": str(model.id), "revision": model.revision, "model_id": model.model_id}
+        if model is None or model.is_deleted:
+            raise _admission_error(
+                ErrorCode.COMMON_NOT_FOUND, "MODEL_MISSING", REPAIR_CONFIGURE_MODEL
+            )
+        if not model.enabled:
+            raise _admission_error(
+                ErrorCode.MODEL_DISABLED, "MODEL_DISABLED", REPAIR_CONFIGURE_MODEL
+            )
+        selection = await self._deployments.find_execution_selection(tenant_id, model.id)
+        if selection is None:
+            raise _admission_error(
+                ErrorCode.CREDENTIAL_MISSING, "CREDENTIAL_MISSING", REPAIR_RESTORE_MODEL
+            )
+        deployment, credential = selection
+        pool = await self._pool_members(tenant_id, model.id)
+        return {
+            "id": str(model.id),
+            "revision": model.revision,
+            "deployment_id": str(deployment.id),
+            "model_json": {
+                "model_id": model.model_id,
+                "protocol": model.protocol,
+                "params": dict(model.params_json or {}),
+                "base_url": credential.base_url,
+            },
+            "pool_members": pool,
+            "summary_model": None,
+        }
 
     async def _mode_skills(
         self, tenant_id: str, payload: ScheduleAdmissionRequest

@@ -312,10 +312,6 @@ def _artifact_named(rows: list[dict[str, Any]], name: str) -> dict[str, Any]:
     raise AssertionError(f"artifact {name!r} not found in {list(rows)}")
 
 
-def _read_artifact(root: Path, row: dict[str, Any]) -> str:
-    return (root / str(row["storage_key"])).read_text(encoding="utf-8")
-
-
 async def _drift_revision(tenant: TenantContext, revision_id: uuid.UUID) -> None:
     """Revision 后续改动不得影响已触发执行的重试（只读 Fire 冻结快照）。"""
     async with tenant.session_factory() as session, session.begin():
@@ -451,12 +447,12 @@ async def test_draft_trial_confirm_fire_and_retry_run_the_local_skill(
         fired_names = {
             str((row["metadata_json"] or {}).get("filename") or "") for row in fired_artifacts
         }
-        assert any(name.endswith("report.txt") for name in fired_names)
         assert any(name.endswith(REPORT_ATTACHMENT) for name in fired_names)
-        report = _artifact_named(fired_artifacts, "report.txt")
+        assert not any(name.endswith("report.txt") for name in fired_names), (
+            "正文由 stdout 交付，不重复写 report.txt"
+        )
         attachment = _artifact_named(fired_artifacts, REPORT_ATTACHMENT)
         artifact_root = tmp_path / "artifacts"
-        assert _read_artifact(artifact_root, report).strip() == first["stdout"].strip()
         assert (artifact_root / str(attachment["storage_key"])).read_bytes()[:2] == b"PK"
 
         stats = platform.stats()["counts"]
@@ -481,9 +477,8 @@ async def test_draft_trial_confirm_fire_and_retry_run_the_local_skill(
         assert {row["logical_file_id"] for row in retried_only}.isdisjoint(
             {row["logical_file_id"] for row in fired_artifacts}
         )
-        assert _read_artifact(artifact_root, _artifact_named(retried_only, "report.txt")).strip() == (
-            first["stdout"].strip()
-        )
+        retried_attachment = _artifact_named(retried_only, REPORT_ATTACHMENT)
+        assert (artifact_root / str(retried_attachment["storage_key"])).read_bytes()[:2] == b"PK"
 
 
 async def test_cron_entrypoint_receives_only_business_input_on_stdin(
@@ -562,7 +557,7 @@ async def test_cron_entrypoint_receives_only_business_input_on_stdin(
 
         rows = await _artifacts(tenant, execution.id)
         names = {str((row["metadata_json"] or {}).get("filename") or "") for row in rows}
-        assert any(name.endswith("report.txt") for name in names)
+        assert not any(name.endswith("report.txt") for name in names)
         assert any(name.endswith("安全事件及威胁实体封堵列表-20260307.xlsx") for name in names)
 
 

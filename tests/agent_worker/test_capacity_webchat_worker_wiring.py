@@ -51,12 +51,6 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from muad_agent_worker.application.delivery_routes import upsert_delivery_route
-from muad_agent_worker.delivery.records import (
-    DeliveryKind,
-    DeliveryState,
-    execution_delivery_key,
-)
 from muad_agent_worker.infrastructure import db as worker_db
 from muad_agent_worker.infrastructure.db import get_session_factory
 from muad_agent_worker.infrastructure.http_clients import (
@@ -65,12 +59,17 @@ from muad_agent_worker.infrastructure.http_clients import (
     pool_limits,
     pool_timeout,
 )
-from muad_agent_worker.infrastructure.models.task import TaskDelivery, TaskExecution
+from muad_agent_worker.infrastructure.models.task import (
+    TaskDelivery,
+    TaskExecution,
+    TaskMessageOutbox,
+)
 from muad_agent_worker.worker.execution_outcomes import TASK_RESULT_UNVERIFIED
 from muad_artifact_store import NfsArtifactStore, SkillArtifactCache
 from muad_common import SharedSettings
-from muad_contracts import DeliveryRouteInput
+from muad_contracts import DeliveryRouteInput, delivery_target_key
 from muad_contracts.platform_settings import default_platform_settings, parse_platform_settings
+from muad_message_delivery import execution_final_key
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -86,6 +85,7 @@ LOOP_NAMES = (
     "worker.scheduler.fire",
     "worker.scheduler.deadline",
     "worker.delivery",
+    "worker.message_outbox",
     "worker.results",
 )
 
@@ -351,25 +351,27 @@ async def _seed_skill_task(
     )
 
 
-async def _attach_wecom_route(factory: async_sessionmaker[AsyncSession], task: TaskExecution) -> None:
-    """给行挂一条真实 WECOM 投递路由：投递循环会走 Gateway 出站（不是 Runtime 收件箱）。"""
+async def _attach_wecom_outbox(
+    factory: async_sessionmaker[AsyncSession], task: TaskExecution
+) -> None:
+    """给终态任务挂一条待交接的外部发件箱行：消费者会阻塞在 Runtime 的 HTTP 读上。"""
+    route = DeliveryRouteInput(
+        channel="WECOM", bot_id="bot-b295", external_user_id="wotv-b295"
+    )
     async with factory() as session, session.begin():
-        route_id = await upsert_delivery_route(
-            session,
-            tenant_id=task.tenant_id,
-            platform_user_id=task.actor_user_id,
-            route=DeliveryRouteInput(channel="WECOM", bot_id="bot-b295", external_user_id="wotv-b295"),
-        )
         session.add(
-            TaskDelivery(
+            TaskMessageOutbox(
                 id=uuid.uuid4(),
                 tenant_id=task.tenant_id,
-                execution_id=task.id,
-                delivery_route_id=route_id,
-                delivery_kind=str(DeliveryKind.PUSH),
-                delivery_key=execution_delivery_key(task.id),
-                status=str(DeliveryState.PENDING),
-                attempt_count=0,
+                task_id=task.id,
+                message_key=execution_final_key(task.id),
+                kind="TASK_RESULT",
+                target_key=delivery_target_key(route),
+                route_json=route.model_dump(mode="json"),
+                payload_json={"text": "done", "attachments": []},
+                status="PENDING",
+                attempts=0,
+                next_attempt_at=datetime.now(UTC),
             )
         )
 
@@ -513,9 +515,8 @@ async def test_b295_assembly_root_injects_per_pool_budgets_concurrency_and_loops
         # 调用方消费装配根注入的**同一实例**（不是各自再造一个池）
         assert main.app.state.platform_settings_client._client is pools.control
         assert main.app.state.scheduler_loop._materials._client is pools.control
-        assert main.app.state.delivery_loop._client._client is pools.egress
         assert main.app.state.delivery_loop._webchat_inbox._client is pools.egress
-        assert main.app.state.delivery_loop._resolver._client is pools.egress
+        assert main.app.state.message_outbox_loop._client._client is pools.egress
         assert main.app.state.result_dispatcher._client is pools.egress
 
         # 并发：任务槽上限取 WORKER_EXECUTION_CONCURRENCY
@@ -581,7 +582,8 @@ async def test_b295_reclaim_claim_heartbeat_and_schedule_do_not_block_on_deliver
 ) -> None:
     """[B-295] 投递循环阻塞在真实 HTTP 读上时，其余四条循环照常按各自节拍推进。"""
     monkeypatch.setenv("CONSOLE_PLATFORM_URL", settings_probe)
-    monkeypatch.setenv("IM_GATEWAY_URL", hanging_gateway.url)
+    monkeypatch.setenv("IM_GATEWAY_URL", DEAD_GATEWAY_URL)
+    monkeypatch.setenv("AGENT_RUNTIME_URL", hanging_gateway.url)
     monkeypatch.setenv("WORKER_EXECUTION_CONCURRENCY", "1")
     monkeypatch.setenv("WORKER_POLL_INTERVAL_SEC", "1")
     monkeypatch.setenv("RUN_REAPER_INTERVAL_SEC", "1")
@@ -629,7 +631,7 @@ async def test_b295_reclaim_claim_heartbeat_and_schedule_do_not_block_on_deliver
         priority=300,
         deadline_at=datetime.now(UTC) - timedelta(minutes=1),
     )
-    # 待投递：终态行 + 真实 WECOM 路由 ⇒ 投递循环走 Gateway 出站并阻塞
+    # 待投递：终态行 + 真实 WECOM 发件箱 ⇒ outbox 消费者走 Runtime HTTP 并阻塞
     deliverable = await _seed_skill_task(
         factory,
         storage_key=failing_key,
@@ -638,7 +640,7 @@ async def test_b295_reclaim_claim_heartbeat_and_schedule_do_not_block_on_deliver
         status="COMPLETED",
         finished_at=datetime.now(UTC),
     )
-    await _attach_wecom_route(factory, deliverable)
+    await _attach_wecom_outbox(factory, deliverable)
 
     from muad_agent_worker import main
 
@@ -676,12 +678,16 @@ async def test_b295_reclaim_claim_heartbeat_and_schedule_do_not_block_on_deliver
             lambda state: state.status == "FAILED" and state.error_code == "TASK_DEADLINE_EXCEEDED",
         )
 
-        # 投递循环仍在同一条真实请求上（尚未拿到任何结论）
+        # 发件箱消费者仍在同一条真实请求上（尚未拿到任何结论）
         assert hanging_gateway.accepted >= 1
-        assert not _loop_task("worker.delivery").done(), "投递循环不应因其它循环而退出"
-        pending = await _state(factory, deliverable.id)
-        assert pending.delivery_status == "PENDING", "投递没有结论：不得置 SENT/FAILED"
-        assert pending.delivery_attempts == 1, "预留的这次尝试仍在飞"
+        assert not _loop_task("worker.message_outbox").done(), "投递循环不应因其它循环而退出"
+        async with factory() as session:
+            pending = await session.scalar(
+                select(TaskMessageOutbox).where(TaskMessageOutbox.task_id == deliverable.id)
+            )
+        assert pending is not None
+        assert pending.status == "PENDING", "交接没有结论：不得置 APPLIED/FAILED"
+        assert pending.attempts == 1, "预留的这次交接仍在飞"
     leftover = [task for task in asyncio.all_tasks() - before if not task.done()]
     assert leftover == [], f"存在悬挂后台任务: {leftover}"
 

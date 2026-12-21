@@ -1,5 +1,6 @@
 """Unit checks of trusted sandbox compilation and stop scheduling, not E-02."""
 import asyncio
+import signal
 import sys
 from pathlib import Path
 
@@ -167,11 +168,18 @@ async def test_native_runner_raises_if_termination_cannot_be_confirmed(monkeypat
     from muad_agent_core.sandbox import runner as native
 
     monkeypatch.setattr(native, "TERMINATE_GRACE_SEC", .01)
-    monkeypatch.setattr(native, "_signal_group", lambda process, sig: None)
+    signals = []
+    monkeypatch.setattr(native.os, "killpg", lambda pid, sig: signals.append(("group", pid, sig)))
+    monkeypatch.setattr(native.os, "kill", lambda pid, sig: signals.append(("process", pid, sig)))
     pending = asyncio.create_task(asyncio.Event().wait())
     try:
         with pytest.raises(SandboxUnavailable, match="termination not confirmed"):
-            await native._terminate(SimpleNamespace(pid=0), pending)
+            await native._terminate(SimpleNamespace(pid=12345, returncode=None), pending)
+        assert signals == [
+            ("group", 12345, signal.SIGTERM),
+            ("group", 12345, signal.SIGKILL),
+            ("process", 12345, signal.SIGKILL),
+        ]
     finally:
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
@@ -185,8 +193,6 @@ def test_shared_and_legacy_accounting_cannot_be_combined(tmp_path):
 
 
 def test_process_group_signal_failure_is_explicit(monkeypatch):
-    from types import SimpleNamespace
-
     from muad_agent_core.sandbox import SandboxUnavailable
     from muad_agent_core.sandbox import runner as native
 
@@ -194,4 +200,4 @@ def test_process_group_signal_failure_is_explicit(monkeypatch):
         raise PermissionError("signal denied")
     monkeypatch.setattr(native.os, "killpg", denied)
     with pytest.raises(SandboxUnavailable, match="process group signal failed"):
-        native._signal_group(SimpleNamespace(pid=0), 15)
+        native._signal_group(12345, signal.SIGTERM)

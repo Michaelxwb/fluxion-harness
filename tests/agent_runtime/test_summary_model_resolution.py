@@ -38,6 +38,7 @@ from muad_contracts import ResolvedModel
 from muad_contracts.model_pool import derive_model_key_resource_id
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext, parse_sse
+from agent_runtime.model_control_support import ready_control
 from tests.internal_service import TOKEN as INTERNAL_SERVICE_TOKEN
 
 #: 稳定入口身份：同一测试的多条消息必须落在同一条会话上（入口是会话作用域的一部分）。
@@ -285,6 +286,7 @@ async def _stack(
         api_key=f"key-for-{SUMMARY_MODEL_ID}",
         params={"temperature": 0.0, "max_tokens": SUMMARY_MAX_TOKENS},
     )
+    await ready_control(tenant.tenant_id)
     seen: list[httpx.Request] = []
     credentials = _Credentials((main_member, summary_member))
     app.dependency_overrides[get_resolve_client] = lambda: fake_resolve
@@ -302,9 +304,7 @@ async def _stack(
         async with get_session_factory()() as session:
             for statement in (
                 "DELETE FROM runtime.model_invocation_audit WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_dispatch_state WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
-                "DELETE FROM runtime.model_capacity WHERE tenant_id = :tenant_id",
+                "DELETE FROM runtime.model_call_evidence WHERE tenant_id = :tenant_id",
                 "DELETE FROM control.model_deployment WHERE tenant_id = :tenant_id",
                 "DELETE FROM control.model_credential WHERE tenant_id = :tenant_id",
                 "DELETE FROM control.model_definition WHERE tenant_id = :tenant_id",

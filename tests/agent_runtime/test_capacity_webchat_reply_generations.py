@@ -90,9 +90,11 @@ from muad_contracts.webchat_events import (
 )
 
 from agent_runtime.conftest import FakeResolveClient
+from agent_runtime.model_control_support import ready_control
 from tests.async_tool_submissions import FIXTURE_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
+
 
 pytestmark = pytest.mark.integration
 
@@ -414,6 +416,7 @@ async def _seed_members(
                 )
             )
         await session.commit()
+    await ready_control(tenant.tenant_id)
     return replace(tenant, members=tuple(members), skill=skill)
 
 
@@ -558,13 +561,23 @@ async def _lease_rows(tenant_id: str, run_id: uuid.UUID) -> list[dict[str, Any]]
         rows = (
             await session.execute(
                 sa.text(
-                    "SELECT call_attempt_id, credential_id, key_resource_id, state, reserved_tokens"
-                    " FROM runtime.model_call_lease WHERE tenant_id = :tenant_id AND run_id = :run_id"
-                    " ORDER BY create_time, call_attempt_id"
+                    "SELECT id, credential_id, key_resource_id, state, reserved_tokens"
+                    " FROM runtime.model_call_evidence"
+                    " WHERE tenant_id = :tenant_id AND owner_type = 'RUN' AND owner_id = :run_id"
+                    " ORDER BY create_time, id"
                 ).bindparams(tenant_id=tenant_id, run_id=run_id)
             )
         ).mappings().all()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "call_attempt_id": row["id"],
+            "credential_id": row["credential_id"],
+            "key_resource_id": row["key_resource_id"],
+            "state": row["state"],
+            "reserved_tokens": row["reserved_tokens"],
+        }
+        for row in rows
+    ]
 
 
 async def _audit_rows(tenant_id: str, run_id: uuid.UUID) -> list[dict[str, Any]]:

@@ -185,12 +185,20 @@ async def _run_once(
     steps: list[tuple[str, dict[str, Any]]],
     *,
     expect: str,
+    wait_finished: bool = False,
 ) -> list[dict[str, Any]]:
     """真实入站（探针推送）→ 生产 Pipeline/Renderer → 真实 WS 出站帧（等到 expect 出现）。"""
     events = await _parse_real_sse(steps)
     pipeline = _pipeline(events, catalog)
     since = len(probe.received)
     consumer = asyncio.create_task(pipeline.consume(adapter))
+
+    def _observed() -> bool:
+        frames = _outbound_frames(probe, since)
+        if not any(expect in _frame_text(frame) for frame in frames):
+            return False
+        return not wait_finished or any(_stream_finished(frame) for frame in frames)
+
     try:
         await probe.push_message(
             bot_id=B115_BOT,
@@ -201,7 +209,7 @@ async def _run_once(
             chat_id=B115_CHAT,
         )
         await _wait_for(
-            lambda: any(expect in _frame_text(frame) for frame in _outbound_frames(probe, since)),
+            _observed,
             what=f"未在真实 WS 上观测到出站内容 {expect!r}",
         )
     finally:

@@ -45,6 +45,10 @@ from ..sandbox import (
 from ..sandbox.workspace import task_attempt_directory
 from .contracts import (
     MAX_OUTPUT_BYTES,
+    OUTPUT_NOTICE_PRIORITY,
+    SANDBOX_OUTPUT_LIMIT,
+    SKILL_OUTPUT_PATH_INVALID,
+    SKILL_STDOUT_LIMIT,
     OutputFile,
     OutputLimits,
     SkillExecutionError,
@@ -67,7 +71,6 @@ VALID_SOURCES = frozenset({"SYSTEM", "ADMIN", "USER"})
 _SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _WORKSPACE_DATA = "data"
 _WORKSPACE_OUTPUTS = "outputs"
-_OUTPUT_LIMIT_NOTICE = "SANDBOX_OUTPUT_LIMIT"
 #: 沙箱内 broker 目录固定挂载点；每个 bwrap 进程有独立 mount namespace。
 SESSION_SANDBOX_ROOT = "/tmp/fx-session"
 
@@ -244,16 +247,33 @@ async def _sandbox_outcome(
                 sandbox_result = replace(sandbox_result, stderr=stderr.removesuffix("\n"))
     except SandboxOutputLimit as exc:
         sandbox_result = exc.result or SandboxResult(
-            exit_code=None, stdout="", stderr="", duration_ms=0, output_truncated=True
+            exit_code=None,
+            stdout="",
+            stderr="",
+            duration_ms=0,
+            output_truncated=True,
+            terminated_by_host=True,
         )
         status = SkillExecutionStatus.FAILED
-        output_notice = _OUTPUT_LIMIT_NOTICE
+        output_notice = SKILL_STDOUT_LIMIT
     except SandboxTimeout as exc:
-        sandbox_result = exc.result or SandboxResult(exit_code=None, stdout="", stderr="", duration_ms=0)
+        sandbox_result = exc.result or SandboxResult(
+            exit_code=None,
+            stdout="",
+            stderr="",
+            duration_ms=0,
+            terminated_by_host=True,
+        )
         status = SkillExecutionStatus.TIMED_OUT
         output_notice = None
     except SandboxCancelled as exc:
-        sandbox_result = exc.result or SandboxResult(exit_code=None, stdout="", stderr="", duration_ms=0)
+        sandbox_result = exc.result or SandboxResult(
+            exit_code=None,
+            stdout="",
+            stderr="",
+            duration_ms=0,
+            terminated_by_host=True,
+        )
         status = SkillExecutionStatus.CANCELLED
         output_notice = None
     except SandboxStartFailed as exc:
@@ -274,6 +294,19 @@ async def _sandbox_outcome(
         output_notice = None
 
     return sandbox_result, status, output_notice, limited, execution_started
+
+
+def _higher_priority_notice(current: str | None, candidate: str) -> str:
+    """多故障并存时的闭集通知优先级：路径 > 目录限额 > 流超限。"""
+    if current not in OUTPUT_NOTICE_PRIORITY:
+        return candidate
+    if candidate not in OUTPUT_NOTICE_PRIORITY:
+        return current
+    return min(
+        current,
+        candidate,
+        key=OUTPUT_NOTICE_PRIORITY.index,
+    )
 
 
 class SandboxedSkillExecutor:
@@ -433,7 +466,7 @@ class SandboxedSkillExecutor:
             )
         except SkillOutputLimitError as exc:
             outputs = exc.partial
-            output_notice = exc.code
+            output_notice = _higher_priority_notice(output_notice, SANDBOX_OUTPUT_LIMIT)
         except SkillOutputPathError as exc:
             logger.warning(
                 "skill_output_path_invalid workspace=%s output=%s error=%s",
@@ -442,7 +475,9 @@ class SandboxedSkillExecutor:
                 type(exc).__name__,
             )
             outputs = ()
-            output_notice = exc.code
+            output_notice = _higher_priority_notice(
+                output_notice, SKILL_OUTPUT_PATH_INVALID
+            )
         duration_ms = sandbox_result.duration_ms or int((time.monotonic() - started) * 1000)
         result = SkillExecutionResult(
             status=status,
@@ -457,6 +492,9 @@ class SandboxedSkillExecutor:
             output_truncated=sandbox_result.output_truncated,
             workspace_dir=workspace,
             platform_window_limited=limited,
+            process_completed=sandbox_result.process_completed,
+            terminated_by_host=sandbox_result.terminated_by_host,
+            completion_proven=sandbox_result.completion_proven,
         )
         result = validate_result_profile(request, result, native=dev_unsafe)
         self._emit_result(source, result)

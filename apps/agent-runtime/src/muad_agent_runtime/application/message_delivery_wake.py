@@ -9,9 +9,9 @@ from __future__ import annotations
 import asyncio
 import weakref
 
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session
+
+from .runtime_wakeup import arm_runtime_commit_callback, arm_runtime_wakeup_on_commit
 
 
 class MessageDeliveryWakeHub:
@@ -29,8 +29,6 @@ class MessageDeliveryWakeHub:
 
 
 _WAKE_HUB = MessageDeliveryWakeHub()
-#: One listener per SQLAlchemy Session; additional notifications on the same session are redundant.
-_WAKE_REGISTERED = "message_delivery_wake_registered"
 
 
 def message_delivery_wake_hub() -> MessageDeliveryWakeHub:
@@ -38,16 +36,11 @@ def message_delivery_wake_hub() -> MessageDeliveryWakeHub:
 
 
 def notify_message_delivery_on_commit(session: AsyncSession) -> None:
-    """Wake the pump after this Session commits a new due delivery row."""
-    sync: Session = session.sync_session
-    if sync.info.get(_WAKE_REGISTERED):
-        return
-    sync.info[_WAKE_REGISTERED] = True
-
-    def _notify(_session: Session) -> None:
-        _WAKE_HUB.notify()
-
-    event.listen(sync, "after_commit", _notify)
+    """Wake the pump after the outermost transaction commits a new delivery row."""
+    arm_runtime_wakeup_on_commit(session, "delivery")
+    arm_runtime_commit_callback(
+        session, key="message_delivery_local", callback=_WAKE_HUB.notify
+    )
 
 
 __all__ = [

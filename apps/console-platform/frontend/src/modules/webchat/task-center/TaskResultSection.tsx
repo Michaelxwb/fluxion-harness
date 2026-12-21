@@ -72,8 +72,9 @@ export function TaskResultSection(props: {
   const counts = detail.counts;
   const errorMessage = (detail.error_message ?? '').trim();
   const active = ACTIVE_STATUSES.has(detail.status);
+  const cancelledTask = detail.status === 'CANCELLED';
   const failed =
-    detail.status === 'FAILED' || (detail.status === 'CANCELLED' && detail.error_code !== null);
+    detail.status === 'FAILED' || (cancelledTask && detail.error_code !== null);
   const hasChildren = detail.children.total > 0;
   const total = counts.total > 0 ? counts.total : detail.children.total;
   const succeeded = Math.max(0, Math.min(counts.succeeded, total));
@@ -140,31 +141,37 @@ export function TaskResultSection(props: {
           </div>
           <div className="chat-background-summary-copy">
             <h3>
-              {hasChildren
-                ? failedCount > 0
-                  ? t('chat.taskCenter.background.partialFailureTitle', {
-                      total,
-                      failed: failedCount
-                    })
-                  : t('chat.taskCenter.background.summary.completedAll', { total })
-                : t('chat.taskCenter.background.single.completed')}
+              {cancelledTask
+                ? t('chat.taskCenter.background.summary.cancelledTitle')
+                : hasChildren
+                  ? failedCount > 0
+                    ? t('chat.taskCenter.background.partialFailureTitle', {
+                        total,
+                        failed: failedCount
+                      })
+                    : t('chat.taskCenter.background.summary.completedAll', { total })
+                  : t('chat.taskCenter.background.single.completed')}
             </h3>
             <p>
-              {hasChildren
-                ? failedChild === undefined
-                  ? t('chat.taskCenter.background.summary.completedAllHint')
-                  : t('chat.taskCenter.background.summary.failedChild', {
-                      label: failedChild.label,
-                      reason:
-                        failedChild.error_message_summary ??
-                        failedChild.error_code ??
-                        t('chat.taskCenter.background.fact.unknown')
-                    })
-                : result === ''
-                  ? t('chat.taskCenter.background.single.noResult')
-                  : result.length > 220
-                    ? `${result.slice(0, 220)}…`
-                    : result}
+              {cancelledTask
+                ? t('chat.taskCenter.background.summary.cancelledHint', {
+                    count: Math.max(detail.artifact_total, detail.result_artifacts.length)
+                  })
+                : hasChildren
+                  ? failedChild === undefined
+                    ? t('chat.taskCenter.background.summary.completedAllHint')
+                    : t('chat.taskCenter.background.summary.failedChild', {
+                        label: failedChild.label,
+                        reason:
+                          failedChild.error_message_summary ??
+                          failedChild.error_code ??
+                          t('chat.taskCenter.background.fact.unknown')
+                      })
+                  : result === ''
+                    ? t('chat.taskCenter.background.single.noResult')
+                    : result.length > 220
+                      ? `${result.slice(0, 220)}…`
+                      : result}
             </p>
             {hasChildren && failedCount > 0 && props.onLocateFailedChild !== undefined ? (
               <div className="chat-background-summary-actions">

@@ -31,10 +31,32 @@ class ToolEventFollowUp(_ToolEventModel):
     text: str | None = None
 
 
+class ToolEventArtifactRef(_ToolEventModel):
+    artifact_id: str
+    version: str
+    checksum: str
+    tool_call_id: str
+
+
+class ToolEventRegistrationFailure(_ToolEventModel):
+    relative_path: str
+    error_code: str
+
+
+class ToolEventDeliveryFact(_ToolEventModel):
+    tool_call_id: str
+    artifact_id: str
+    version: str
+    checksum: str
+    confirmed: bool
+    outcome: str = ""
+
+
 class ToolEventOutcome(_ToolEventModel):
     business_status: str
     failure_layer: str
     error_code: str | None = None
+    error_message: str = ""
     retryable: bool = False
     agent_disposition: Literal["CONTINUE", "WAIT", "STOP"] = "CONTINUE"
     retry_disposition: Literal["ALLOW", "WAIT_THEN_RETRY", "BLOCK"] = "ALLOW"
@@ -62,6 +84,12 @@ class ToolEventOutcome(_ToolEventModel):
     action_owner: Literal["USER", "ADMIN", "NONE"] | None = None
     #: Whether the shared mapping actually matched this code.
     hint_known: bool | None = None
+    artifact_refs: tuple[ToolEventArtifactRef, ...] = ()
+    required_count: int = 0
+    all_required_registered: bool = False
+    registration_failures: tuple[ToolEventRegistrationFailure, ...] = ()
+    delivery_fact: ToolEventDeliveryFact | None = None
+    diagnostic: dict[str, Any] | None = None
 
 
 class AssistantToolCallEvent(_ToolEventModel):
@@ -121,6 +149,9 @@ __all__ = [
     "PreparedCallEvent",
     "ToolCompletedEvent",
     "ToolEventArtifact",
+    "ToolEventArtifactRef",
+    "ToolEventDeliveryFact",
+    "ToolEventRegistrationFailure",
     "ToolEventFollowUp",
     "ToolEventOutcome",
 ]

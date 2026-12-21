@@ -99,12 +99,15 @@ from muad_contracts import (
 from muad_contracts.model_pool import derive_model_key_resource_id
 from muad_contracts.webchat import WebchatActiveRun, WebchatExecutionStatus
 from muad_contracts.webchat_events import WebchatStageEvent, parse_public_event
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from agent_runtime.conftest import CLEANUP_ORDER, FakeResolveClient, TenantContext
+from agent_runtime.model_control_support import ready_control
 from tests.async_tool_submissions import EMPTY_STDIN_CONTRACT
 
 ENTRY_ID = uuid.uuid4()
+
 
 pytestmark = pytest.mark.integration
 
@@ -130,9 +133,6 @@ _PURGE_EXTRA_TABLES = (
     "run_admission_policy",
     "run_admission_counter",
     "model_invocation_audit",
-    "model_dispatch_state",
-    "model_call_lease",
-    "model_capacity",
 )
 _CONTROL_TABLES = ("model_deployment", "model_credential", "model_definition")
 
@@ -991,6 +991,7 @@ async def _seed_pool_tenant(model_base_url: str) -> PoolTenant:
             )
         )
         await session.commit()
+    await ready_control(tenant_id)
     return PoolTenant(
         tenant_id=tenant_id,
         model_id=model_id,
@@ -1014,29 +1015,36 @@ async def pool_tenant(model_probe: tuple[ModelProbe, str]) -> AsyncIterator[Pool
         await _purge_tenant(tenant.tenant_id)
 
 
+async def _redis_cap_key(tenant: PoolTenant) -> str:
+    from muad_contracts.model_control import cap_key_resource_key
+
+    return cap_key_resource_key(tenant.tenant_id, tenant.key_resource_id())
+
+
 async def _saturate_key_capacity(tenant: PoolTenant) -> None:
-    """真实容量行占满该物理 Key（max_inflight=1）：分配器按 NO_CAPACITY 明确回压。"""
-    async with get_session_factory()() as session:
-        await session.execute(
-            sa.text(
-                "INSERT INTO runtime.model_capacity (tenant_id, resource_type, resource_id,"
-                " capacity_revision, inflight, window_start, reserved_tokens, reserved_requests)"
-                " VALUES (:tenant_id, 'KEY', :resource_id, 1, 1, now(), 0, 1)"
-            ).bindparams(tenant_id=tenant.tenant_id, resource_id=tenant.key_resource_id())
+    """在真实 Redis 容量槽占满该物理 Key（max_inflight=1），触发 NO_CAPACITY 回压。"""
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        await client.hset(
+            await _redis_cap_key(tenant),
+            mapping={
+                "inflight": "1",
+                "req": "0",
+                "tokens": "0",
+                "win_start_ms": str(now_ms - now_ms % 60000),
+            },
         )
-        await session.commit()
+    finally:
+        await client.aclose()
 
 
 async def _free_key_capacity(tenant: PoolTenant) -> None:
-    async with get_session_factory()() as session:
-        await session.execute(
-            sa.text(
-                "UPDATE runtime.model_capacity SET inflight = 0, reserved_requests = 0,"
-                " update_time = now() WHERE tenant_id = :tenant_id AND resource_type = 'KEY'"
-                " AND resource_id = :resource_id"
-            ).bindparams(tenant_id=tenant.tenant_id, resource_id=tenant.key_resource_id())
-        )
-        await session.commit()
+    client = Redis.from_url(SharedSettings().require_redis_url(), decode_responses=True)
+    try:
+        await client.hset(await _redis_cap_key(tenant), "inflight", "0")
+    finally:
+        await client.aclose()
 
 
 def _pool_resolved_definition(tenant: PoolTenant) -> ResolveDefinitionResponse:
@@ -1188,7 +1196,6 @@ async def _seed_claimable_run(tenant: TenantContext, skill: ResolvedSkill) -> di
             )
         )
         snapshot = RuntimeSnapshot(
-            run_id=run_id,
             tenant_id=tenant.tenant_id,
             agent_revision=agent.revision,
             model_revision=model.revision,

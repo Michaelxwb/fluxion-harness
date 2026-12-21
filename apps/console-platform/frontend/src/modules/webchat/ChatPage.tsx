@@ -900,7 +900,7 @@ interface ChatRunActionsProps {
 /** 运行操作面：可见 Run 的持久状态 + 停止状态机 + 恢复动作；无可见 Run 不渲染空占位。 */
 function ChatRunActions(props: ChatRunActionsProps) {
   const run = props.run;
-  if (run === null) return null;
+  if (run === null || run.status === 'CANCELLED') return null;
   return (
     <RunActions
       status={run.status}
@@ -1029,7 +1029,7 @@ function ChatComposerSurface(props: {
     if (stopView.kind === 'idle') props.stop.controller.requestStop(run.runId);
   };
   const stopNotice =
-    runActive && stopView !== null && stopView.kind !== 'idle' ? (
+    stopView !== null && stopView.kind !== 'idle' && (runActive || stopView.kind === 'stopped') ? (
       <RunStopRegion
         view={stopView}
         showAction={false}
@@ -1223,20 +1223,23 @@ function useTerminalRunRefresh(
 ): void {
   const { t } = useTranslation();
   const refreshed = useRef<string | null>(null);
+  const refresh = conversations.refresh;
   const select = conversations.select;
   useEffect(() => {
     if (conversationId === null || run === null) return;
     if (runActivityPhase(run.status, run.executionStatus) !== 'terminal') return;
-    // 取消没有最终 assistant 消息；刷新会把运行面移除，用户看不到「已停止」。保留停止态，
-    // 由 RunActions 继续展示；完成/失败才需要重读历史收敛最终正文。
-    if (run.status === 'CANCELLED') return;
     if (refreshed.current === run.runId) return;
     refreshed.current = run.runId;
+    if (run.status === 'CANCELLED') {
+      // 只刷新会话列表，保留当前 Run 的「已停止」提示。
+      fireAndForget(refresh());
+      return;
+    }
     // 失败已落结论消息时不再弹通用提示（否则和结论正文自相矛盾，还让用户重发）。
     if (run.status === 'FAILED' && !run.hasReply) Tips.error(t('chat.run.failure'));
     fireAndForget(select(conversationId));
     // Run 状态在控制器内原地更新：依赖必须取标量字段，不能只依赖 run 引用。
-  }, [conversationId, run?.runId, run?.status, run?.executionStatus?.stage, select, t]);
+  }, [conversationId, run?.runId, run?.status, run?.executionStatus?.stage, refresh, select, t]);
 }
 
 /**
@@ -1310,6 +1313,7 @@ export function ChatWorkspace(props: ChatWorkspaceProps) {
   return (
     <>
       <WebchatShell
+        stoppedRunId={state.run?.status === 'CANCELLED' ? state.run.runId : null}
         entry={props.entry}
         conversations={props.conversations}
         unreadCounts={props.notifications.snapshot.unreadByConversation}

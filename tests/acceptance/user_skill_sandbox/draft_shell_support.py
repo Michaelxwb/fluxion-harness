@@ -70,6 +70,10 @@ class DockerBwrapRunner:
             name,
             "--security-opt",
             "seccomp=unconfined",
+            "--security-opt",
+            "apparmor=unconfined",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
             "--platform",
             "linux/amd64",
         ]
@@ -134,7 +138,9 @@ class MemoryDraftStore:
         expected_revision: int,
         changes: Sequence[DraftShellChange],
         deletions: Sequence[str],
+        owner_token: str | None = None,
     ) -> DraftShellApplyResult:
+        del owner_token
         self.changes = list(changes)
         self.deletions = list(deletions)
         self.revision = expected_revision + 1

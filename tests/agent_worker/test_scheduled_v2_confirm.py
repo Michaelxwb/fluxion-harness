@@ -157,7 +157,7 @@ async def confirm(
     surface: str | None = "WEBCHAT",
     ref: str | None = None,
 ) -> Any:
-    body = request if request is not None else {"draft_hash": draft.draft_hash, "name": "开会提醒"}
+    body = request if request is not None else {"draft_hash": draft.draft_hash}
     return await client.post(
         f"/internal/schedule-drafts/{draft.id}/confirm",
         json=body,
@@ -277,7 +277,7 @@ async def test_confirm_create_writes_confirmation_schedule_revision_and_receipt_
     assert schedule.tenant_id == tenant.tenant_id
     assert schedule.owner_user_id == owner and schedule.agent_id == agent
     assert schedule.status == "ACTIVE" and schedule.config_version == 1
-    assert schedule.name == "开会提醒"
+    assert schedule.name == data["effective_name"] == "每天 8 点提醒我开会"
     assert schedule.created_by == owner
     assert revision.revision_no == 1
     assert revision.mode == "REMINDER"

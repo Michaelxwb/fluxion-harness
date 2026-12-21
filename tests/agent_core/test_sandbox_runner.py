@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import logging
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -327,7 +330,14 @@ def test_bwrap_argv_is_isolated_and_env_is_allowlisted(tmp_path: Path) -> None:
     argv = build_bwrap_argv(spec, "/usr/bin/bwrap")
 
     assert argv[0] == "/usr/bin/bwrap"
-    for flag in ("--unshare-all", "--die-with-parent", "--new-session", "--share-net", "--clearenv"):
+    for flag in (
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--as-pid-1",
+        "--share-net",
+        "--clearenv",
+    ):
         assert flag in argv, f"缺少隔离参数 {flag}: {argv!r}"
 
     assert _pair_index(argv, "--ro-bind", "/usr", "/usr") >= 0
@@ -554,6 +564,103 @@ async def test_timeout_reaps_process_group_and_next_run_works(tmp_path: Path) ->
     assert result.stdout.strip() == "after-timeout"
 
 
+@pytest.mark.parametrize("already_done", [True, False])
+async def test_wait_exit_propagates_wait_failure(already_done: bool) -> None:
+    from muad_agent_core.sandbox import runner
+
+    async def fail_wait() -> int:
+        raise RuntimeError("wait failed")
+
+    task = asyncio.create_task(fail_wait())
+    if already_done:
+        await asyncio.wait((task,))
+    with pytest.raises(RuntimeError, match="wait failed"):
+        await runner._wait_exit(task, 1)
+
+
+async def test_proc_fallback_reads_binary_stat_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from muad_agent_core.sandbox import runner
+
+    loop_thread = threading.get_ident()
+
+    def read_stat(path: str, mode: str) -> io.BytesIO:
+        assert mode == "rb"
+        if path.endswith("/children"):
+            raise PermissionError
+        assert threading.get_ident() != loop_thread
+        if path == "/proc/11/stat":
+            return io.BytesIO(b"11 (name) with \xff) S 42 1 2")
+        if path == "/proc/12/stat":
+            return io.BytesIO(b"12 (other) S 420 1 2")
+        raise FileNotFoundError
+
+    monkeypatch.setattr(runner, "open", read_stat, raising=False)
+    monkeypatch.setattr(runner.os, "listdir", lambda path: ["self", "11", "12", "13"])
+    assert await runner._inner_pid1_children(42) == (11,)
+
+
+async def test_timeout_does_not_cancel_exit_confirmation() -> None:
+    from muad_agent_core.sandbox import runner
+
+    ready = asyncio.Event()
+
+    async def wait() -> int:
+        await ready.wait()
+        return 0
+
+    task = asyncio.create_task(wait())
+    assert not await runner._wait_exit(task, 0)
+    ready.set()
+    assert await runner._wait_exit(task, 1)
+
+
+async def test_normal_execution_does_not_read_proc_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_core.sandbox import runner as runner_module
+
+    def unexpected_read(_pid: int) -> tuple[int, ...]:
+        raise AssertionError("正常退出路径不得读取 /proc children")
+
+    monkeypatch.setattr(runner_module, "_read_proc_children", unexpected_read)
+    spec = _spec(tmp_path, command=(sys.executable, "-c", "print('ok')"))
+
+    result = await runner_module._execute(
+        spec,
+        (sys.executable, "-c", "print('ok')"),
+        cwd=None,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        inner_pid1=True,
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout.strip() == "ok"
+
+
+async def test_bwrap_termination_falls_back_when_inner_children_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_core.sandbox import runner as runner_module
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+        start_new_session=True,
+    )
+    wait_task = asyncio.create_task(process.wait())
+
+    def fail_read(_pid: int) -> tuple[int, ...]:
+        raise OSError("proc unavailable")
+
+    monkeypatch.setattr(runner_module, "_read_proc_children", fail_read)
+
+    await runner_module._terminate(process, wait_task, inner_pid1=True)
+
+    assert process.returncode is not None
+    assert not _process_alive(process.pid)
+
+
 async def test_cancel_reaps_process_group(tmp_path: Path) -> None:
     workspace = _workspace(tmp_path)
     marker = workspace / "cancel-child.pid"
@@ -585,3 +692,38 @@ async def test_cancel_reaps_process_group(tmp_path: Path) -> None:
 
     assert excinfo.value.code == "SANDBOX_CANCELLED"
     assert not _process_alive(int(marker.read_text(encoding="utf-8")))
+
+
+async def test_dev_unsafe_terminate_kills_term_ignoring_group_child(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    marker = workspace / "child.pid"
+    child_code = (
+        "import signal,time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    script = (
+        "import subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    spec = _spec(
+        tmp_path,
+        policy=_policy(dev_unsafe=True),
+        command=(sys.executable, "-c", script),
+        timeout_sec=0.5,
+    )
+    try:
+        with pytest.raises(SandboxTimeout):
+            await DevUnsafeRunner().run(spec)
+        child_pid = int(marker.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5.0
+        while _process_alive(child_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _process_alive(child_pid), "DevUnsafe 终止时遗漏忽略 SIGTERM 的进程组子进程"
+    finally:
+        if marker.exists():
+            child_pid = int(marker.read_text(encoding="utf-8"))
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(child_pid, signal.SIGKILL)

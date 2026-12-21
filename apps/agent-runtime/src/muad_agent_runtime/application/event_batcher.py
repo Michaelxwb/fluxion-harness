@@ -22,11 +22,12 @@ import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
+from muad_agent_core.tools.outcome import visible_nul
 from muad_api import AppError
 from muad_api.error_codes import ErrorCode
 from muad_common.db_counters import db_stage_scope
@@ -63,17 +64,15 @@ from ..metrics import (
     EVENT_BATCH_SEQ_SECONDS,
     EVENT_BATCH_SIZE,
     EVENT_BATCH_WAIT_SECONDS,
+    NUL_REPLACEMENTS_TOTAL,
     record_counter,
     record_gauge,
     record_latency,
 )
-from .async_tools.continuation_service import (
-    ExecutionIdentity,
-    ExecutionLeaseLost,
-    ensure_execution,
-)
+from .async_tools.continuation_service import ExecutionIdentity, ExecutionLeaseLost
 
 logger = get_logger(__name__)
+_RUNNING_STATUS = "RUNNING"
 
 #: 一批最多合并的事件数：过大让首事件等待变长，过小摊薄不了事务。
 DEFAULT_MAX_BATCH = 32
@@ -113,9 +112,19 @@ def _batch_bucket(size: int) -> str:
 
 
 @dataclass(slots=True)
+class _BatchGroup:
+    """一次原子提交请求：同组事件共享事务、锁与提交结果。"""
+
+    entries: tuple[EventBatchEntry, ...]
+    future: asyncio.Future[tuple[int, ...]]
+    enqueued_at: float = field(default_factory=time.monotonic)
+
+
+@dataclass(slots=True)
 class _Pending:
     entry: EventBatchEntry
-    future: asyncio.Future[int]
+    group: _BatchGroup
+    index: int
     seq: int | None = None
     error: BaseException | None = None
     event_id: uuid.UUID = field(default_factory=uuid.uuid4)
@@ -123,8 +132,86 @@ class _Pending:
     enqueued_at: float = field(default_factory=time.monotonic)
 
 
+@dataclass(frozen=True, slots=True)
+class _RunFence:
+    id: uuid.UUID
+    tenant_id: str
+    conversation_id: uuid.UUID
+    status: Any
+    lease_owner: str | None
+    execution_epoch: int
+    lease_until: datetime | None
+    deadline_at: datetime | None
+
+
+def _safe_value(value: object, key: str = "") -> tuple[object, int]:
+    if isinstance(value, str):
+        count = value.count("\x00")
+        if count and (key == "id" or key.endswith("_id")):
+            raise ValueError("NUL in event identifier")
+        return (visible_nul(value), count) if count else (value, 0)
+    if isinstance(value, dict):
+        return _safe_payload(value)
+    if isinstance(value, (list, tuple)):
+        items: list[object] = []
+        total = 0
+        for item in value:
+            clean, count = _safe_value(item, key)
+            items.append(clean)
+            total += count
+        if total:
+            return (tuple(items) if isinstance(value, tuple) else items), total
+    return value, 0
+
+
+def _safe_payload(payload: dict[str, object]) -> tuple[dict[str, object], int]:
+    """只复制受影响的分支。拒绝非法键，避免替换后覆盖用户已有的同名字段。"""
+    result = payload
+    total = 0
+    for key, value in payload.items():
+        if isinstance(key, str) and "\x00" in key:
+            raise ValueError("NUL in event key")
+        clean, count = _safe_value(value, key if isinstance(key, str) else "")
+        if count:
+            if result is payload:
+                result = payload.copy()
+            result[key] = clean
+            total += count
+    return result, total
+
+
+def _prepare_entry(entry: EventBatchEntry) -> EventBatchEntry:
+    context = {"run_id": str(entry.run_id), "event_type": entry.event_type}
+    try:
+        payload, count = _safe_payload(entry.payload)
+    except ValueError as exc:
+        logger.warning("event_nul_rejected", extra=context)
+        raise AppError(
+            ErrorCode.RUN_EVENT_PERSISTENCE_FAILED, data={"event_type": entry.event_type}
+        ) from exc
+    if not count:
+        return entry
+    record_counter(NUL_REPLACEMENTS_TOTAL, count, {"layer": "event"})
+    logger.warning("event_nul_sanitized", extra={**context, "nul_count": count})
+    return replace(entry, payload=payload)
+
+
+def _failure_context(batch: Sequence[_Pending], exc: BaseException) -> dict[str, object]:
+    """只记录驱动异常类型和 SQLSTATE，异常正文可能含整批 SQL 参数。"""
+    original = getattr(exc, "orig", exc)
+    driver = original.__cause__ or original
+    return {
+        "batch_size": len(batch),
+        "error_type": type(exc).__name__,
+        "driver_error_type": type(driver).__name__,
+        "sqlstate": getattr(original, "sqlstate", None) or getattr(driver, "sqlstate", None),
+        "run_ids": sorted({str(item.entry.run_id) for item in batch}),
+        "event_types": sorted({item.entry.event_type for item in batch}),
+    }
+
+
 class EventBatcher:
-    """进程/事件循环级的跨 Run 批量写入器；`submit` 的 Future 在 commit 后完成。"""
+    """进程/事件循环级的跨 Run 批量写入器；`submit_group` 的 Future 在 commit 后完成。"""
 
     def __init__(
         self,
@@ -143,16 +230,24 @@ class EventBatcher:
         self._session_factory = session_factory
         self._max_batch = max_batch
         self._flush_interval_sec = flush_interval_sec
-        self._queue: asyncio.Queue[_Pending] = asyncio.Queue(maxsize=queue_size)
+        self._queue: asyncio.Queue[_BatchGroup] = asyncio.Queue(maxsize=queue_size)
         self._task: asyncio.Task[None] | None = None
         self._closed = False
 
     async def submit(self, entry: EventBatchEntry) -> int:
-        """入队并等待本批提交；队列满时等待（背压），关闭后显式失败。"""
+        """单条提交（兼容入口）：按单事件组原子提交。"""
+        seqs = await self.submit_group((entry,))
+        return seqs[0]
+
+    async def submit_group(self, entries: Sequence[EventBatchEntry]) -> tuple[int, ...]:
+        """一次提交整个边界组；返回与 entries 一一对应的连续 seq。"""
         if self._closed:
             raise RuntimeError("event batcher is closed")
-        future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
-        await self._queue.put(_Pending(entry=entry, future=future))
+        items = tuple(_prepare_entry(entry) for entry in entries)
+        if not items:
+            return ()
+        future: asyncio.Future[tuple[int, ...]] = asyncio.get_running_loop().create_future()
+        await self._queue.put(_BatchGroup(entries=items, future=future))
         self._ensure_task()
         return await future
 
@@ -164,55 +259,59 @@ class EventBatcher:
     async def _run(self) -> None:
         while True:
             first = await self._queue.get()
-            batch = [first]
-            deadline = asyncio.get_running_loop().time() + self._flush_interval_sec
-            while len(batch) < self._max_batch:
-                timeout = deadline - asyncio.get_running_loop().time()
-                if timeout <= 0:
-                    break
-                try:
-                    batch.append(await asyncio.wait_for(self._queue.get(), timeout))
-                    if batch[-1].entry.flush_now:
+            groups = [first]
+            total = len(first.entries)
+            if not self._group_flush_now(first):
+                while total < self._max_batch:
+                    try:
+                        nxt = self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
                         break
-                except TimeoutError:
-                    break
-            await self._flush(batch)
+                    groups.append(nxt)
+                    total += len(nxt.entries)
+                    if self._group_flush_now(nxt):
+                        break
+            await self._flush(groups)
+
+    @staticmethod
+    def _group_flush_now(group: _BatchGroup) -> bool:
+        return any(entry.flush_now for entry in group.entries)
 
     @db_stage_scope("event")
-    async def _flush(self, batch: Sequence[_Pending]) -> None:
+    async def _flush(self, groups: Sequence[_BatchGroup]) -> None:
         started = time.monotonic()
-        run_count = len({p.entry.run_id for p in batch})
-        conversation_count = len({p.entry.conversation_id for p in batch})
-        record_gauge(EVENT_BATCH_SIZE, len(batch))
-        record_gauge(EVENT_BATCH_RUNS, run_count)
-        record_gauge(EVENT_BATCH_CONVERSATIONS, conversation_count)
-        record_counter(EVENT_BATCH_FLUSHES_TOTAL)
-        record_counter(EVENT_BATCH_RUNS_TOTAL, run_count)
-        record_counter(EVENT_BATCH_CONVERSATIONS_TOTAL, conversation_count)
-        record_counter(EVENT_BATCH_RUN_BUCKET, 1, {"bucket": _batch_bucket(run_count)})
-        record_counter(
-            EVENT_BATCH_CONVERSATION_BUCKET,
-            1,
-            {"bucket": _batch_bucket(conversation_count)},
-        )
-        record_gauge(EVENT_BATCH_QUEUE_DEPTH, self._queue.qsize())
+        grouped: list[tuple[_BatchGroup, list[_Pending]]] = []
+        batch: list[_Pending] = []
+        for group in groups:
+            pendings = [
+                _Pending(
+                    entry=entry,
+                    group=group,
+                    index=index,
+                    event_id=entry.event_id or uuid.uuid4(),
+                )
+                for index, entry in enumerate(group.entries)
+            ]
+            grouped.append((group, pendings))
+            batch.extend(pendings)
+        self._record_batch_metrics(batch)
         committed: list[_Pending] = []
         try:
             async with self._session_factory()() as session:
                 lock_started = time.monotonic()
-                present, run_rows = await self._lock_sources(session, batch)
+                present, fences = await self._lock_sources(session, batch)
                 record_latency(EVENT_BATCH_LOCK_SECONDS, time.monotonic() - lock_started)
                 clock_started = time.monotonic()
                 now = await database_now(session)
                 record_latency(EVENT_BATCH_CLOCK_SECONDS, time.monotonic() - clock_started)
-                ready = self._validate(batch, present, run_rows, now)
-                if not ready:
-                    self._finish(batch)
-                    return
+                ready = self._validate(batch, present, fences, now)
+                ready = self._filter_group_errors(grouped, ready)
                 ready = await self._resolve_idempotent(session, ready)
+                ready = self._filter_group_errors(grouped, ready)
                 seq_started = time.monotonic()
                 await self._assign_sequences(session, ready)
                 record_latency(EVENT_BATCH_SEQ_SECONDS, time.monotonic() - seq_started)
+                ready = self._filter_group_errors(grouped, ready)
                 session.add_all(
                     [
                         CanonicalEvent(
@@ -240,37 +339,70 @@ class EventBatcher:
                 record_latency(EVENT_BATCH_COMMIT_SECONDS, time.monotonic() - commit_started)
                 committed = ready
         except asyncio.CancelledError:
-            for pending in batch:
-                if pending.error is None and pending.future.done() is False:
-                    pending.error = RuntimeError("event batcher closed")
-            self._finish(batch)
+            self._fail_all(grouped, RuntimeError("event batcher closed"))
             raise
         except BaseException as exc:  # noqa: BLE001 —— DB/连接错误整批失败，等待方显式收到
-            for pending in batch:
-                if pending.error is None and pending.future.done() is False:
-                    pending.error = exc
+            self._fail_all(grouped, exc)
             logger.warning(
                 "event_batch_flush_failed",
-                extra={"batch_size": len(batch), "error_type": type(exc).__name__},
+                extra=_failure_context(batch, exc),
             )
         finally:
-            self._finish(batch)
+            self._finish(grouped)
             record_latency(EVENT_BATCH_FLUSH_SECONDS, time.monotonic() - started)
         record_counter(EVENT_BATCH_EVENTS_TOTAL, len(committed))
         for pending in committed:
-            record_latency(
-                EVENT_BATCH_WAIT_SECONDS, time.monotonic() - pending.enqueued_at
-            )
-            record_latency(
-                EVENT_BATCH_QUEUE_SECONDS, started - pending.enqueued_at
-            )
-        for pending in committed:
-            await self._wake(pending)
+            record_latency(EVENT_BATCH_WAIT_SECONDS, time.monotonic() - pending.enqueued_at)
+            record_latency(EVENT_BATCH_QUEUE_SECONDS, started - pending.enqueued_at)
+        await self._wake(committed)
+
+    def _record_batch_metrics(self, batch: Sequence[_Pending]) -> None:
+        if not batch:
+            return
+        run_count = len({p.entry.run_id for p in batch})
+        conversation_count = len({p.entry.conversation_id for p in batch})
+        record_gauge(EVENT_BATCH_SIZE, len(batch))
+        record_gauge(EVENT_BATCH_RUNS, run_count)
+        record_gauge(EVENT_BATCH_CONVERSATIONS, conversation_count)
+        record_counter(EVENT_BATCH_FLUSHES_TOTAL)
+        record_counter(EVENT_BATCH_RUNS_TOTAL, run_count)
+        record_counter(EVENT_BATCH_CONVERSATIONS_TOTAL, conversation_count)
+        record_counter(EVENT_BATCH_RUN_BUCKET, 1, {"bucket": _batch_bucket(run_count)})
+        record_counter(
+            EVENT_BATCH_CONVERSATION_BUCKET,
+            1,
+            {"bucket": _batch_bucket(conversation_count)},
+        )
+        record_gauge(EVENT_BATCH_QUEUE_DEPTH, self._queue.qsize())
+
+    @staticmethod
+    def _fail_all(
+        grouped: Sequence[tuple[_BatchGroup, list[_Pending]]], error: BaseException
+    ) -> None:
+        for _group, pendings in grouped:
+            for pending in pendings:
+                if pending.error is None:
+                    pending.error = error
+
+    @staticmethod
+    def _filter_group_errors(
+        grouped: Sequence[tuple[_BatchGroup, list[_Pending]]], ready: list[_Pending]
+    ) -> list[_Pending]:
+        failed: set[int] = set()
+        for group, pendings in grouped:
+            error = next((p.error for p in pendings if p.error is not None), None)
+            if error is None:
+                continue
+            failed.add(id(group))
+            for pending in pendings:
+                if pending.error is None:
+                    pending.error = error
+        return [pending for pending in ready if id(pending.group) not in failed]
 
     async def _lock_sources(
         self, session: AsyncSession, batch: Sequence[_Pending]
-    ) -> tuple[set[tuple[str, uuid.UUID]], dict[uuid.UUID, RunRecord]]:
-        """按 conversation → run → continuation 的固定顺序锁住本批全部来源。"""
+    ) -> tuple[set[tuple[str, uuid.UUID]], dict[uuid.UUID, _RunFence]]:
+        """按 conversation → run → continuation 的固定顺序锁住本批全部来源 fence 列。"""
         conversation_ids = sorted({p.entry.conversation_id for p in batch})
         tenant_ids = sorted({p.entry.tenant_id for p in batch})
         run_ids = sorted({p.entry.run_id for p in batch})
@@ -298,15 +430,35 @@ class EventBatcher:
         run_started = time.monotonic()
         run_rows = (
             await session.execute(
-                sa.select(RunRecord)
+                sa.select(
+                    RunRecord.id,
+                    RunRecord.tenant_id,
+                    RunRecord.conversation_id,
+                    RunRecord.status,
+                    RunRecord.lease_owner,
+                    RunRecord.execution_epoch,
+                    RunRecord.lease_until,
+                    RunRecord.deadline_at,
+                )
                 .where(RunRecord.id.in_(run_ids), RunRecord.is_deleted.is_(False))
                 .order_by(RunRecord.id)
                 .with_for_update()
-                .execution_options(populate_existing=True)
             )
-        ).scalars().all()
+        ).all()
         record_latency(EVENT_BATCH_RUN_LOCK_SECONDS, time.monotonic() - run_started)
-        runs = {run.id: run for run in run_rows}
+        fences = {
+            cast_uuid(row.id): _RunFence(
+                id=cast_uuid(row.id),
+                tenant_id=str(row.tenant_id),
+                conversation_id=cast_uuid(row.conversation_id),
+                status=row.status,
+                lease_owner=row.lease_owner,
+                execution_epoch=int(row.execution_epoch),
+                lease_until=row.lease_until,
+                deadline_at=row.deadline_at,
+            )
+            for row in run_rows
+        }
         continuation_started = time.monotonic()
         await session.execute(
             sa.select(RunContinuation.run_id)
@@ -321,30 +473,37 @@ class EventBatcher:
             EVENT_BATCH_CONTINUATION_LOCK_SECONDS,
             time.monotonic() - continuation_started,
         )
-        return present, runs
+        return present, fences
 
     def _validate(
         self,
         batch: Sequence[_Pending],
         present: set[tuple[str, uuid.UUID]],
-        runs: dict[uuid.UUID, RunRecord],
+        fences: dict[uuid.UUID, _RunFence],
         now: datetime,
     ) -> list[_Pending]:
-        """Plan B：失效 Run/缺失会话只失败自己的 Future；返回可提交条目。"""
+        """Plan B：失效 Run/缺失会话只失败它所在组；返回可提交条目。"""
         ready: list[_Pending] = []
         for pending in batch:
             entry = pending.entry
-            run = runs.get(entry.run_id)
-            if run is None or (entry.tenant_id, entry.conversation_id) not in present:
+            fence = fences.get(entry.run_id)
+            if fence is None or (entry.tenant_id, entry.conversation_id) not in present:
                 pending.error = ExecutionLeaseLost("event source missing")
                 continue
-            if run.tenant_id != entry.tenant_id or run.conversation_id != entry.conversation_id:
+            if fence.tenant_id != entry.tenant_id or fence.conversation_id != entry.conversation_id:
                 pending.error = ExecutionLeaseLost("event source mismatch")
                 continue
-            try:
-                ensure_execution(run, entry.identity, now)
-            except ExecutionLeaseLost as exc:
-                pending.error = exc
+            if (
+                str(fence.status) != str(_RUNNING_STATUS)
+                or fence.lease_owner != entry.identity.owner
+                or fence.execution_epoch != entry.identity.epoch
+                or fence.lease_until is None
+                or fence.lease_until <= now
+                or (fence.deadline_at is not None and fence.deadline_at <= now)
+            ):
+                pending.error = ExecutionLeaseLost(
+                    "execution owner, epoch, lease or absolute deadline rejected"
+                )
                 continue
             ready.append(pending)
         return ready
@@ -352,7 +511,7 @@ class EventBatcher:
     async def _resolve_idempotent(
         self, session: AsyncSession, ready: Sequence[_Pending]
     ) -> list[_Pending]:
-        """`source_event_id` 去重：已存在且一致 → 复用 seq；不一致/批内重复 → 只失败该条。"""
+        """`source_event_id` 去重：已存在且一致 → 复用 seq；不一致/批内重复 → 整组失败。"""
         source_ids = {
             pending.entry.source_event_id
             for pending in ready
@@ -450,24 +609,35 @@ class EventBatcher:
             for offset, pending in enumerate(group):
                 pending.seq = start + offset
 
-    def _finish(self, batch: Sequence[_Pending]) -> None:
-        for pending in batch:
-            if pending.future.done():
+    @staticmethod
+    def _finish(grouped: Sequence[tuple[_BatchGroup, list[_Pending]]]) -> None:
+        for group, pendings in grouped:
+            if group.future.done():
                 continue
-            if pending.error is not None:
-                pending.future.set_exception(pending.error)
-            elif pending.seq is not None:
-                pending.future.set_result(pending.seq)
+            error = next((p.error for p in pendings if p.error is not None), None)
+            if error is not None:
+                group.future.set_exception(error)
+                continue
+            if all(p.seq is not None for p in pendings):
+                group.future.set_result(
+                    tuple(int(p.seq) for p in pendings if p.seq is not None)
+                )
             else:
-                pending.future.set_exception(RuntimeError("event batch produced no sequence"))
+                group.future.set_exception(RuntimeError("event batch produced no sequence"))
 
-    async def _wake(self, pending: _Pending) -> None:
-        if pending.entry.on_commit is None:
-            return
-        try:
-            await pending.entry.on_commit()
-        except Exception:  # noqa: BLE001 —— 唤醒只是加速，失败降级为 PG 补查
-            logger.warning("event_batch_wake_failed", extra={"run_id": str(pending.entry.run_id)})
+    async def _wake(self, committed: Sequence[_Pending]) -> None:
+        callbacks: dict[tuple[str, uuid.UUID], Callable[[], Awaitable[None]]] = {}
+        for pending in committed:
+            entry = pending.entry
+            callback = entry.on_commit
+            if callback is None:
+                continue
+            callbacks.setdefault((entry.tenant_id, entry.conversation_id), callback)
+        for key, callback in callbacks.items():
+            try:
+                await callback()
+            except Exception:  # noqa: BLE001 —— 唤醒只是加速，失败降级为 PG 补查
+                logger.warning("event_batch_wake_failed", extra={"run_id": str(key[1])})
 
     async def aclose(self) -> None:
         """测试/进程收尾：取消写入任务并让未完成提交显式失败。"""
@@ -480,9 +650,9 @@ class EventBatcher:
             except asyncio.CancelledError:
                 pass
         while not self._queue.empty():
-            pending = self._queue.get_nowait()
-            if not pending.future.done():
-                pending.future.set_exception(RuntimeError("event batcher closed"))
+            group = self._queue.get_nowait()
+            if not group.future.done():
+                group.future.set_exception(RuntimeError("event batcher closed"))
 
     def cancel(self) -> None:
         """同步收尾（测试 fixture）：只取消任务，不等待；不用于生产 shutdown。"""

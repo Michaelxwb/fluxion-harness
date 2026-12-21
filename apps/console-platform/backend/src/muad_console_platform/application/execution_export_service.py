@@ -27,6 +27,15 @@ SUPPORTED_FORMATS = frozenset({"ZIP", "JSON"})
 BundleFactory = Callable[[], Awaitable[ExecutionExportBundle | None]]
 
 
+def export_filename_status(diagnosis: Diagnosis) -> str:
+    """运行级成功但存在失败节点时用 partial，避免文件名谎称 succeeded。"""
+    if diagnosis.outcome == "SUCCEEDED" and (
+        diagnosis.primary_failure is not None or diagnosis.contributing_failures
+    ):
+        return "partial"
+    return diagnosis.outcome.lower()
+
+
 @dataclass(frozen=True)
 class ExportedExecution:
     content: bytes
@@ -113,7 +122,10 @@ class ExecutionExportService:
                 )
 
             diagnosis, rendered = await asyncio.to_thread(_render)
-            filename = f"{kind.lower()}-{execution_id}-{diagnosis.outcome.lower()}.{rendered.extension}"
+            filename = (
+                f"{kind.lower()}-{execution_id}-{export_filename_status(diagnosis)}"
+                f".{rendered.extension}"
+            )
             logger.info(
                 "execution_export",
                 extra={

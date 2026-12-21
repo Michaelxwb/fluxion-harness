@@ -3,6 +3,7 @@ name = "muad-contracts"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "croniter>=2,<3",
     "holidays>=0.110,<1",
     "pydantic>=2.9",
 ]

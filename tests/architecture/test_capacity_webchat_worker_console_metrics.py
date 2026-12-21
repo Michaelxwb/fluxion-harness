@@ -116,6 +116,9 @@ ALLOWED_LABEL_NAMES = frozenset(
         "risk_level",
         "decision",
         "skip_reason",
+        # 调度领取/维护降级的封闭结果与执行者枚举。
+        "outcome",
+        "runner",
     }
 )
 SENSITIVE_LABEL_MARKERS = (

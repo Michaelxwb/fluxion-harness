@@ -45,8 +45,6 @@ from muad_agent_runtime.application.channel_notifications import (
     DELIVERY_NOT_REQUIRED,
     KIND_RUN_COMPLETED,
     KIND_RUN_WAITING_INPUT,
-    run_terminal_delivery_key,
-    run_waiting_delivery_key,
     write_run_notification,
 )
 from muad_agent_runtime.application.executor import (
@@ -78,6 +76,7 @@ from muad_contracts import (
     RunRequest,
     RunStatus,
 )
+from muad_message_delivery import run_terminal_key, run_waiting_delivery_key
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from tests.agent_runtime.memory_confirmation_support import (
@@ -466,7 +465,7 @@ async def test_b263_completed_run_notifies_in_terminal_transaction(
     assert row.run_id == started.run_id and row.conversation_id == conversation_id
     assert row.entry_id == ENTRY_ID and row.user_id == tenant.platform_user_id
     assert row.kind == KIND_RUN_COMPLETED
-    assert row.delivery_key == run_terminal_delivery_key(started.run_id)
+    assert row.delivery_key == run_terminal_key(started.run_id)
     assert row.delivery_state == DELIVERY_NOT_REQUIRED
     assert row.read_at is None, "入箱写入不得代替用户已读"
     assert row.artifact_ids == [] and row.task_id is None
@@ -504,7 +503,7 @@ async def test_b263_failed_run_notifies_terminal(activity_tenant: ActivityTenant
     rows = await _notifications(tenant.tenant_id, tenant.platform_user_id)
     assert len(rows) == 1
     assert rows[0].kind == KIND_RUN_COMPLETED
-    assert rows[0].delivery_key == run_terminal_delivery_key(started.run_id)
+    assert rows[0].delivery_key == run_terminal_key(started.run_id)
     assert rows[0].read_at is None
 
 
@@ -521,7 +520,7 @@ async def test_b263_cancelled_run_notifies_terminal(activity_tenant: ActivityTen
     rows = await _notifications(tenant.tenant_id, tenant.platform_user_id)
     assert len(rows) == 1
     assert rows[0].run_id == run.id and rows[0].kind == KIND_RUN_COMPLETED
-    assert rows[0].delivery_key == run_terminal_delivery_key(run.id)
+    assert rows[0].delivery_key == run_terminal_key(run.id)
     assert rows[0].read_at is None
     terminal = await _terminal_events(run.id)
     assert [str(event.payload_json["status"]) for event in terminal] == ["CANCELLED"]
@@ -639,7 +638,7 @@ async def test_b263_feed_lock_is_acquired_after_run_lock(
         row = await _wait_for_notification(
             tenant.tenant_id, tenant.platform_user_id, started.run_id
         )
-        assert row.delivery_key == run_terminal_delivery_key(started.run_id)
+        assert row.delivery_key == run_terminal_key(started.run_id)
         assert (await _run_row(started.run_id)).status == RunStatus.COMPLETED
         async with side.connect() as control:
             await control.execute(
@@ -774,7 +773,7 @@ async def test_b263_duplicate_delivery_reuses_receipt_without_new_unread(
     """同 delivery_key 重投（崩溃重放/补投）返回原行原 seq：不新占 seq、不新增未读。"""
     factory, _context, _skill, run, _identity = await running_source(runtime_db.get_engine())
     await _entry_attributed(factory, run.conversation_id)
-    key = run_terminal_delivery_key(run.id)
+    key = run_terminal_key(run.id)
 
     async with factory() as session:
         source = await session.get(RunRecord, run.id)
@@ -887,7 +886,7 @@ async def test_b263_conversation_without_entry_has_no_inbox_row(
             session,
             run=run,
             kind=KIND_RUN_COMPLETED,
-            delivery_key=run_terminal_delivery_key(run.id),
+            delivery_key=run_terminal_key(run.id),
         )
         await session.commit()
     assert receipt is None

@@ -18,57 +18,42 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from muad_api.activity_messages import ActivityMessages, activity_messages
 from muad_contracts import AttachmentRef, DeliveryMessage, TaskStatus
 
 from ..infrastructure.models.task import TaskExecution
 
 MAX_RESULT_CHARS = 1500
-#: 外部通道展示上限；完整脱敏原文在任务记录，不由投递正文承担。
-MAX_ERROR_CHARS = 4096
 MAX_TITLE_CHARS = 120
 SUMMARY_KEYS = ("summary", "text", "message", "answer")
 BATCH_KEYS = ("total", "succeeded", "failed", "cancelled")
 DEADLINE_CODE = "TASK_DEADLINE_EXCEEDED"
 REMINDER_TEXT_KEY = "reminder_text"
-
-TEMPLATES: dict[str, dict[str, str]] = {
-    "zh-CN": {
-        "fallback_title": "后台任务",
-        "completed": "后台任务已完成：{title}",
-        "batch": "共 {total} 项：成功 {succeeded}，失败 {failed}，取消 {cancelled}",
-        "artifact": "完整结果见附件：{artifact_id}",
-        "failed": "后台任务失败：{title}\n原因：{code} {message}",
-        "partial": "已保留部分结果：{summary}",
-        "deadline": "后台任务超过截止时间未完成：{title}",
-        "cancelled": "后台任务已取消：{title}",
-        "question_short": "任务「{title}」需要你确认；请到任务中心查看并回答，也可以直接问我任务进展。",
-    },
-    "en-US": {
-        "fallback_title": "Background task",
-        "completed": "Background task completed: {title}",
-        "batch": "{total} items: {succeeded} succeeded, {failed} failed, {cancelled} cancelled",
-        "artifact": "Full result attached: {artifact_id}",
-        "failed": "Background task failed: {title}\nReason: {code} {message}",
-        "partial": "Partial result kept: {summary}",
-        "deadline": "Background task missed its deadline: {title}",
-        "cancelled": "Background task cancelled: {title}",
-        "question_short": (
-            'Task "{title}" needs your attention; open the task center to review and answer '
-            "it, or ask me for its status."
-        ),
-    },
-}
+MAX_ERROR_CHARS = 4096
 
 
-def _texts(locale: str) -> Mapping[str, str]:
-    return TEMPLATES.get(locale, TEMPLATES["zh-CN"])
+def _texts(locale: str) -> ActivityMessages:
+    return activity_messages(locale if locale in ("en-US", "zh-CN") else "zh-CN")
+
+
+def _failure_reason(task: TaskExecution, texts: ActivityMessages) -> str:
+    if task.error_code == "ARTIFACT_TOO_SMALL":
+        return texts.fixed("artifact_too_small")
+    if task.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION":
+        return texts.fixed("task_delivery_contract_failed")
+    if task.error_code == "SKILL_EXECUTION_FAILED":
+        detail = (task.error_message or "")[:MAX_ERROR_CHARS + 1].strip().rstrip("。.")
+        if detail:
+            return texts.fixed("task_delivery_skill_detail", detail=_truncate(detail, MAX_ERROR_CHARS))
+        return texts.fixed("task_delivery_skill_failed")
+    return texts.fixed("task_delivery_failure_fallback")
 
 
 def _truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _result_summary(result: Mapping[str, Any] | None, texts: Mapping[str, str]) -> str | None:
+def _result_summary(result: Mapping[str, Any] | None, texts: ActivityMessages) -> str | None:
     if not result:
         return None
     for key in SUMMARY_KEYS:
@@ -76,30 +61,36 @@ def _result_summary(result: Mapping[str, Any] | None, texts: Mapping[str, str]) 
         if isinstance(value, str) and value.strip():
             return _truncate(value.strip(), MAX_RESULT_CHARS)
     if all(isinstance(result.get(key), int) for key in BATCH_KEYS):
-        return texts["batch"].format(**{key: result[key] for key in BATCH_KEYS})
+        return texts.fixed("task_delivery_batch", **{key: result[key] for key in BATCH_KEYS})
     compact = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return _truncate(compact, MAX_RESULT_CHARS)
 
 
 def task_title(task: TaskExecution, schedule_name: str | None, locale: str) -> str:
     """投递正文里的任务名：Schedule 名称优先，立即任务退回冻结的提醒正文。"""
-    texts = _texts(locale)
     if schedule_name and schedule_name.strip():
         return _truncate(schedule_name.strip(), MAX_TITLE_CHARS)
     payload = task.input_json if isinstance(task.input_json, Mapping) else {}
     reminder = payload.get(REMINDER_TEXT_KEY)
     if isinstance(reminder, str) and reminder.strip():
         return _truncate(reminder.strip(), MAX_TITLE_CHARS)
-    return texts["fallback_title"]
+    return _texts(locale).fixed("task_delivery_fallback_title")
 
 
-def _completed_text(task: TaskExecution, title: str, texts: Mapping[str, str]) -> str:
-    lines = [texts["completed"].format(title=title)]
+def _completed_text(
+    task: TaskExecution,
+    title: str,
+    texts: ActivityMessages,
+    failed_items: tuple[str, ...] = (),
+) -> str:
+    lines = [texts.fixed("task_delivery_completed", title=title)]
     summary = _result_summary(task.result_json, texts)
     if summary:
         lines.append(summary)
+    if failed_items:
+        lines.append(texts.fixed("task_delivery_batch_failed_items", items=", ".join(failed_items)))
     if task.result_artifact_id is not None:
-        lines.append(texts["artifact"].format(artifact_id=task.result_artifact_id))
+        lines.append(texts.fixed("task_delivery_artifact", artifact_id=task.result_artifact_id))
     return "\n".join(lines)
 
 
@@ -109,6 +100,7 @@ def build_delivery_message(
     *,
     title: str,
     artifact: AttachmentRef | None = None,
+    failed_items: tuple[str, ...] = (),
 ) -> DeliveryMessage:
     texts = _texts(locale)
     if task.status == str(TaskStatus.COMPLETED):
@@ -119,24 +111,22 @@ def build_delivery_message(
                 type="image" if artifact.kind == "IMAGE" else "artifact",
                 artifact=artifact,
             )
-        return DeliveryMessage(text=_completed_text(task, title, texts))
+        return DeliveryMessage(text=_completed_text(task, title, texts, failed_items))
     if task.status == str(TaskStatus.FAILED):
         if task.error_code == DEADLINE_CODE:
-            return DeliveryMessage(text=texts["deadline"].format(title=title))
-        message = _truncate(task.error_message or "", MAX_ERROR_CHARS)
-        lines = [
-            texts["failed"].format(
-                title=title, code=task.error_code or "UNKNOWN", message=message
-            )
-        ]
+            return DeliveryMessage(text=texts.fixed("task_delivery_deadline", title=title))
+        text = texts.fixed(
+            "task_delivery_failed", title=title, reason=_failure_reason(task, texts),
+            code=task.error_code or "UNKNOWN",
+        )
         partial = task.result_json if isinstance(task.result_json, Mapping) else None
         if partial is not None and partial.get("partial") is True:
             # 失败前已产出的部分结果不只留在库里：投递正文也给用户看到摘要。
             summary = _result_summary(partial, texts)
             if summary:
-                lines.append(texts["partial"].format(summary=summary))
-        return DeliveryMessage(text="\n".join(lines).strip())
-    return DeliveryMessage(text=texts["cancelled"].format(title=title))
+                text = "\n".join([text, texts.fixed("task_delivery_partial", summary=summary)])
+        return DeliveryMessage(text=text)
+    return DeliveryMessage(text=texts.fixed("task_delivery_cancelled", title=title))
 
 
 def build_human_question_message(
@@ -145,7 +135,7 @@ def build_human_question_message(
     locale: str,
 ) -> DeliveryMessage:
     """IM 短提醒：完整问题只留任务中心，渠道不投问题正文（design §3.7）。"""
-    return DeliveryMessage(text=_texts(locale)["question_short"].format(title=title))
+    return DeliveryMessage(text=_texts(locale).fixed("task_delivery_question_short", title=title))
 
 
 __all__ = ["build_delivery_message", "build_human_question_message", "task_title"]

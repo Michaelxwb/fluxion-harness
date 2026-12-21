@@ -38,10 +38,26 @@ _RUN_SCOPED_KEY = re.compile(r"^run:([0-9a-fA-F-]{36}):")
 #: 消息级投递快照边界（与 Runtime `MessageDeliveryPayload` 同一口径）。
 MAX_MESSAGE_DELIVERY_TEXT_CHARS = 20_000
 MAX_MESSAGE_DELIVERY_ATTACHMENTS = 20
+#: 正文（存在时序号 0）+ 附件（从 1 起）的有界分项集合。
+MAX_MESSAGE_DELIVERY_PARTS = MAX_MESSAGE_DELIVERY_ATTACHMENTS + 1
+#: 单批条目的线协议上限；运行时仍按 SharedSettings.delivery_batch_size 收紧。
+MAX_MESSAGE_DELIVERY_BATCH_ITEMS = 100
+
+DeliveryPartKind = Literal["TEXT", "ATTACHMENT"]
+DeliveryPartStatus = Literal["DELIVERED", "DEGRADED", "FAILED", "UNKNOWN", "CANCELLED"]
+
+
+class DeliveryPart(ContractModel):
+    """一个可独立证明的发送分项；序号由冻结内容唯一确定。"""
+
+    kind: DeliveryPartKind
+    ordinal: int = Field(ge=0, le=MAX_MESSAGE_DELIVERY_PARTS)
+    status: DeliveryPartStatus
+    reason_code: str | None = Field(default=None, max_length=64)
 
 #: `message_delivery.status` 的公开词表。
 MessageDeliveryStatus = Literal[
-    "PENDING", "DELIVERING", "DELIVERED", "DEGRADED", "UNKNOWN", "FAILED"
+    "PENDING", "DELIVERING", "DELIVERED", "DEGRADED", "UNKNOWN", "FAILED", "CANCELLED"
 ]
 
 
@@ -196,19 +212,32 @@ class DeliveryResponse(ContractModel):
     #: 报成了失败**（用户端表现为"文件发不出去、可重试"，而文件其实已经到了）。真机实测两次复现。
     #: worker 那条路径读得松散（`response.json().get("data")`）所以一直没露。
     duplicate: bool = False
-    #: 交付结局：`DELIVERED` 直发成功 / `DEGRADED` 降级为签名取件链接（TASK-006）
-    outcome: Literal["DELIVERED", "DEGRADED"] | None = None
+    #: 交付结局：成功或四种失败封套；文本成功允许省略。
+    outcome: Literal[
+        "DELIVERED", "DEGRADED", "NOT_SENT", "CANCELLED", "FAILED", "UNKNOWN"
+    ] | None = None
     #: 仅降级时有值——用户实际收到的取件直链
     fallback_url: str | None = None
+    #: 脱敏原因码（不承载正文、凭据或外部用户标识）
+    error_code: str | None = Field(default=None, max_length=64)
+    #: 有界分项证据；缺证据为空数组，禁止用空数组推导成功。
+    parts: list[DeliveryPart] = Field(
+        default_factory=list, max_length=MAX_MESSAGE_DELIVERY_PARTS
+    )
 
 
 class MessageDeliveryPayloadInput(ContractModel):
-    """Task outbox → Runtime 的消息快照：正文 + 附件，至少一个非空。"""
+    """Task outbox → Runtime 的消息快照：正文 + 附件，至少一个非空。
+
+    `single_type` / `file_only` 只用于显式单件交付；组合消息必须保持为空/False。
+    """
 
     text: str = Field(default="", max_length=MAX_MESSAGE_DELIVERY_TEXT_CHARS)
     attachments: list[AttachmentRef] = Field(
         default_factory=list, max_length=MAX_MESSAGE_DELIVERY_ATTACHMENTS
     )
+    single_type: Literal["image", "artifact"] | None = None
+    file_only: bool = False
 
     @model_validator(mode="after")
     def _payload_not_empty(self) -> Self:
@@ -219,6 +248,13 @@ class MessageDeliveryPayloadInput(ContractModel):
         identities = [attachment.artifact_id for attachment in self.attachments]
         if len(set(identities)) != len(identities):
             raise ValueError("attachment artifact_ids must be distinct")
+        if self.single_type is not None:
+            if self.text:
+                raise ValueError("single artifact delivery cannot carry text")
+            if len(self.attachments) != 1:
+                raise ValueError("single artifact delivery requires exactly one attachment")
+        if self.file_only and self.single_type is None:
+            raise ValueError("file_only requires single_type")
         return self
 
 
@@ -233,13 +269,17 @@ class MessageDeliveryEnqueueRequest(ContractModel):
     owner_type: Literal["TASK"]
     owner_id: UUID
     message_key: str = Field(min_length=1, max_length=128)
-    kind: Literal["TASK_RESULT"]
+    kind: Literal["TASK_RESULT", "HUMAN_QUESTION"]
     target_key: str = Field(min_length=1, max_length=256)
     route: DeliveryRouteInput
     payload: MessageDeliveryPayloadInput
 
     @model_validator(mode="after")
     def _message_key_matches_owner(self) -> Self:
+        if self.kind == "HUMAN_QUESTION":
+            if not HUMAN_DELIVERY_KEY.match(self.message_key):
+                raise ValueError("HUMAN_QUESTION message_key must be human:{interaction_id}")
+            return self
         final_key = f"execution:{self.owner_id}:final"
         message_prefix = f"execution:{self.owner_id}:message:"
         if self.message_key == final_key:
@@ -261,3 +301,41 @@ class MessageDeliveryEnqueueReceipt(ContractModel):
     message_key: str
     target_key: str
     duplicate: bool = False
+
+
+class MessageDeliveryEnqueueBatchRequest(ContractModel):
+    """Worker → Runtime 的同租户有界批次；每项复用单条请求的身份形状。
+
+    重复三元组是调用方的真错误（同一批里同一条消息出现两次），整批拒绝而不是猜哪条。
+    """
+
+    tenant_id: str = Field(min_length=1, max_length=64)
+    items: list[MessageDeliveryEnqueueRequest] = Field(
+        min_length=1, max_length=MAX_MESSAGE_DELIVERY_BATCH_ITEMS
+    )
+
+    @model_validator(mode="after")
+    def _same_tenant_and_unique(self) -> Self:
+        if any(item.tenant_id != self.tenant_id for item in self.items):
+            raise ValueError("all batch items must use the request tenant")
+        triplets = [
+            (item.owner_id, item.message_key, item.target_key) for item in self.items
+        ]
+        if len(set(triplets)) != len(triplets):
+            raise ValueError("batch items must be unique by owner/message/target")
+        return self
+
+
+class MessageDeliveryEnqueueBatchItem(ContractModel):
+    """逐项结果：按稳定三元组关联，顺序无关；坏项不拖累同批其它项。"""
+
+    owner_id: UUID
+    message_key: str
+    target_key: str
+    outcome: Literal["ACCEPTED", "REPLAYED", "REJECTED"]
+    receipt: MessageDeliveryEnqueueReceipt | None = None
+    error_code: str | None = Field(default=None, max_length=64)
+
+
+class MessageDeliveryEnqueueBatchReceipt(ContractModel):
+    items: list[MessageDeliveryEnqueueBatchItem]

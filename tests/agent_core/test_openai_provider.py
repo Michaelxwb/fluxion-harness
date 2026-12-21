@@ -82,6 +82,55 @@ def _request_with_tools() -> ModelRequest:
     )
 
 
+@pytest.mark.parametrize(
+    ("base_url", "model", "budget", "effort"),
+    [
+        ("https://api.openai.com/v1/", "gpt-6-luna", "max_completion_tokens", "none"),
+        ("https://api.openai.com/v1", "gpt-4o-mini", "max_completion_tokens", None),
+        (BASE_URL, "gpt-6-luna", "max_completion_tokens", "none"),
+        ("https://api.openai.com.example.org/v1", "gpt-6-luna", "max_completion_tokens", "none"),
+        ("http://127.0.0.1:8081/v1", "GPT-6-Luna", "max_completion_tokens", "none"),
+        ("http://127.0.0.1:8081/v1", "deepseek-chat", "max_tokens", None),
+    ],
+)
+async def test_chat_budget_field_follows_model(
+    base_url: str, model: str, budget: str, effort: str | None
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    async def on_delta(text: str) -> None:
+        assert text == "ok"
+
+    provider = OpenAICompatibleProvider(
+        base_url=base_url, model=model, api_key=None, transport=httpx.MockTransport(handler)
+    )
+    params = {"max_tokens": 65535}
+    try:
+        await provider.complete(ModelRequest(model_id=model, messages=_request().messages, params=params))
+        await provider.stream(
+            ModelRequest(
+                model_id=model, messages=_request().messages, params=params,
+                max_tokens=64, tools=_request_with_tools().tools,
+            ),
+            on_delta,
+        )
+    finally:
+        await provider.aclose()
+
+    assert params == {"max_tokens": 65535}
+    assert [body[budget] for body in sent] == [65535, 64]
+    # 大小写只影响本地判定，发给上游的模型名必须原样保留
+    assert [body["model"] for body in sent] == [model, model]
+    assert all(("max_tokens" in body) != ("max_completion_tokens" in body) for body in sent)
+    assert "reasoning_effort" not in sent[0]
+    assert sent[1]["stream"] and sent[1]["tools"]
+    assert sent[1].get("reasoning_effort") == effort
+
+
 async def test_success_maps_choices_tool_calls_and_usage() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_tool_choice_payload())
@@ -120,7 +169,7 @@ async def test_request_carries_headers_body_and_tool_schema() -> None:
     assert body["model"] == "gpt-4o-mini"
     assert body["messages"][0] == {"role": "system", "content": "be helpful"}
     assert body["temperature"] == 0.2
-    assert body["max_tokens"] == 64
+    assert body["max_completion_tokens"] == 64
     assert body["tools"][0]["function"]["name"] == "echo"
 
 

@@ -96,7 +96,9 @@ async def test_merge_keeps_materialization_failure(batch_redis: RedisClient) -> 
         entries = await batch_redis.xrange(inbound_stream_key(failed, shards=1))
         merged = json.loads(entries[0][1]["event"])
         assert merged["require_complete_attachments"] is True
-        assert merged["attachment_failures"] == [{"key": "f1#0", "code": "ATTACHMENT_FETCH_FAILED"}]
+        assert merged["attachment_failures"] == [
+            {"key": "f1#0", "code": "ATTACHMENT_FETCH_FAILED", "media_type": None}
+        ]
     finally:
         await coordinator.flush_all()
 

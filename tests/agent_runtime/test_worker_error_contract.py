@@ -6,11 +6,15 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from muad_agent_core.tools import AgentDisposition, ToolExecutionPipeline, ToolRegistry
+from muad_agent_runtime.application.ports import PlatformSettingsClient
 from muad_agent_runtime.application.task_client import TaskSubmissionContext, WorkerTaskClient
 from muad_agent_runtime.application.task_tools import (
     DRAFT_SCHEDULE_TOOL,
@@ -19,6 +23,7 @@ from muad_agent_runtime.application.task_tools import (
 )
 from muad_agent_runtime.application.worker_errors import WorkerResponseError
 from muad_contracts import (
+    DeliveryRouteInput,
     ResolvedAgent,
     ResolveDefinitionResponse,
     ResolvedModel,
@@ -26,6 +31,7 @@ from muad_contracts import (
     ScheduleDraftRequest,
     SkillExecutionMode,
 )
+from muad_skill_sdk.skill_package import SkillPackage
 
 pytestmark = pytest.mark.unit
 
@@ -76,6 +82,8 @@ async def _run(
     status: int = 422,
     locale: str = "zh-CN",
     arguments: Mapping[str, Any] | None = None,
+    context: TaskSubmissionContext | None = None,
+    settings: PlatformSettingsClient | None = None,
     malformed_success: bool = False,
     raised: httpx.HTTPError | None = None,
 ) -> tuple[Any, list[httpx.Request]]:
@@ -93,7 +101,10 @@ async def _run(
 
     client = WorkerTaskClient("http://worker", transport=httpx.MockTransport(handler))
     registry = ToolRegistry()
-    BackgroundTaskToolSet(client=client, context=_context(locale), skills=[]).register(registry)
+    context = context or _context(locale)
+    BackgroundTaskToolSet(
+        client=client, context=context, skills=context.skills, settings_client=settings
+    ).register(registry)
     pipeline = ToolExecutionPipeline(registry=registry)
     try:
         execution = await pipeline.execute(
@@ -188,6 +199,66 @@ async def test_worker_contract_error_without_detail_does_not_invent_a_repair() -
     assert diagnostic["detail"] == {}
     assert diagnostic["action_owner"] is None
     assert diagnostic["message_source"] == "PLATFORM"
+
+
+async def test_daily_report_wrong_channel_returns_repair_before_any_lookup() -> None:
+    key = "daily-duty-report-mssp-local"
+    package = SkillPackage.load(Path(__file__).resolve().parents[2] / "skills" / key)
+    contract = package.manifest.invocation_contract
+    assert contract is not None
+    skill = ResolvedSkill(
+        skill_id=uuid.uuid4(),
+        artifact_id=uuid.uuid4(),
+        key=key,
+        name="值守日报",
+        description="日报",
+        version="1.0.0",
+        checksum="sha256:" + "c" * 64,
+        storage_key="skills/report.tar.gz",
+        execution_mode=SkillExecutionMode.SYNC,
+        frontmatter={"invocation_contract": contract.model_dump(by_alias=True)},
+        source="ADMIN",
+    )
+    context = replace(_context(), skills=(skill,))
+    args = {
+        "instruction": "每天 9:00 生成客户 1001 前一天的值守日报，并推送到企微。",
+        "recurrence": {"kind": "CRON", "cron": "0 9 * * *"},
+        "payload": {"skill_key": key, "input": {"company_id": "1001"}},
+    }
+    settings = AsyncMock(spec=PlatformSettingsClient)
+    execution, requests = await _run(None, arguments=args, context=context, settings=settings)
+    settings.fetch_snapshot.assert_not_awaited()
+    assert not requests
+    error = _error(execution)
+    assert error["retryable"] is True
+    assert "use_field" in error["message"]
+    field = error["detail"]["fields"][0]
+    assert field["field"] == "payload.input"
+    assert field["use_field"] == "payload.argv"
+    assert "--company-id" in field["allowed_values"]
+
+    args["payload"] = {"skill_key": key, "argv": ["--company-id", "1001", "--date", "{{previous_day}}"]}
+    _, requests = await _run(None, arguments={**args, "timezone": "Asia/Shanghai"}, context=context)
+    posts = [request for request in requests if request.method == "POST"]
+    assert len(posts) == 1
+    draft = json.loads(posts[0].content)
+    assert draft["payload"]["argv"] == args["payload"]["argv"]
+    assert not draft["payload"]["input"]
+    assert draft["recurrence"]["cron"] == "0 9 * * *"
+
+
+async def test_wecom_source_skips_target_lookup_unless_named() -> None:
+    route = DeliveryRouteInput(
+        channel="WECOM", bot_id="bot", external_user_id="user", external_conversation_id="chat"
+    )
+    context = replace(_context(), entry_channel="WECOM", delivery_route=route)
+    _, requests = await _run(None, context=context)
+    assert [req.method for req in requests] == ["POST"]
+    args = _draft_args()
+    args["delivery"] = {"intent": "PUSH", "target": "other"}
+    _, requests = await _run(None, context=context, arguments=args)
+    assert [req.method for req in requests] == ["GET"]
+    assert requests[0].url.path.endswith("/delivery-targets")
 
 
 async def test_local_task_tool_error_keeps_its_detail_and_grounded_owner() -> None:

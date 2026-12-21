@@ -234,6 +234,20 @@ export function TaskPage() {
     setParams(DEFAULT_PARAMS);
   }, []);
 
+  /** 刷新前取消防抖并提交最新关键字草稿；条件未变则按当前页重取。 */
+  const refreshList = useCallback(() => {
+    if (searchTimer.current) {
+      clearTimeout(searchTimer.current);
+      searchTimer.current = null;
+    }
+    const keyword = searchText.trim() || undefined;
+    if (keyword !== params.keyword) {
+      setParams((prev) => ({ ...prev, keyword, page: 1 }));
+      return;
+    }
+    void reload();
+  }, [params.keyword, reload, searchText]);
+
   return (
     <>
       <PageHeader title={t('task.title')} />
@@ -334,7 +348,7 @@ export function TaskPage() {
               }}
             />
             <ListActionButton data-testid="task-reset" onClick={resetFilters} action="reset" />
-            <ListActionButton onClick={() => void reload()} action="refresh" />
+            <ListActionButton onClick={refreshList} action="refresh" />
           </div>
         </div>
         {params.schedule_id ? (

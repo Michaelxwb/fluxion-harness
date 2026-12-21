@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
@@ -11,6 +11,7 @@ from muad_agent_core.agent.recovery import COMMAND_REVIEW_PENDING_CODE
 from muad_agent_core.agent.suspension import SuspensionRequest
 from muad_agent_core.tools import ToolCall, ToolDefinition, ToolEffect, ToolError, ToolResult
 from muad_api import AppError
+from muad_api.activity_messages import activity_messages
 from muad_contracts import RunStatus
 from muad_logging.redaction import redact_text
 
@@ -18,7 +19,11 @@ from ..infrastructure.db import SessionFactory
 from ..infrastructure.models.runtime import RunInterrupt
 from .activity_messages import activity_messages
 from .adjudication.card import COMMAND_REVIEW_INTERRUPT, command_review_prompt
-from .async_tools.continuation_service import ExecutionIdentity, _write_checkpoint
+from .async_tools.continuation_service import (
+    ExecutionIdentity,
+    _write_checkpoint,
+    active_yield_scope,
+)
 from .checkpoint import _notify_waiting_confirmation
 from .execution_status import project_execution_status
 from .memory_confirmation import MemoryConfirmationService
@@ -63,6 +68,7 @@ class HumanQuestion:
         submission_id: UUID,
         memory: MemoryConfirmationService | None,
         *,
+        flush_pending: Callable[[], Awaitable[None]] | None = None,
         suspension_slot: SuspensionSlot | None = None,
         locale: str = "zh-CN",
     ) -> None:
@@ -70,6 +76,7 @@ class HumanQuestion:
         self._identity = identity
         self._submission = submission_id
         self._memory = memory
+        self._flush_pending = flush_pending
         self._slot = suspension_slot
         self._locale = locale
         self._question: SuspensionRequest | None = None
@@ -151,6 +158,9 @@ class HumanQuestion:
         return ToolResult('{"waiting_for_user":true}')
 
     async def suspend(self, progress: RunnerCheckpoint) -> None:
+        # 挂起会直接写 checkpoint，必须在取得 Run 锁前提交本轮 TOOL_CALL。
+        if self._flush_pending is not None:
+            await self._flush_pending()
         if self._memory is not None and self._memory.suspend_request is not None:
             await self._memory.suspend(progress)
             return
@@ -160,74 +170,68 @@ class HumanQuestion:
         request = self._question
         if request is None:
             raise RuntimeError("question was not staged")
-        async with self._factory.begin() as session:
-            run, saved, now, cancelled = await locked_confirmation_execution(session, self._identity)
-            if cancelled:
-                return
-            progress_row = await _write_checkpoint(session, run, saved, progress, now)
-            # 题型只由本次 `ask_user` 参数决定：没有 options 就是自由文本，绝不从同一
-            # submission 的历史工具结果里推断候选（那会把自由问答悄悄变成严格选择题）。
-            # 统一成 `[{"id", "name"}]`：`resolve_generic_interrupts` 按 `id` 严格匹配、
-            # `_question_with_options` 按 `name` 排版。
-            options = [
-                {"id": item["id"], "name": item["label"]} for item in self._options
-            ]
-            prompt = _question_with_options(
-                request.prompt,
-                options,
-                multi_select=self._multi_select,
-                locale=self._locale,
-            )
-            session.add(
-                RunInterrupt(
-                    id=request.interrupt_id,
-                    tenant_id=run.tenant_id,
-                    run_id=run.id,
-                    conversation_id=run.conversation_id,
-                    interrupt_type=request.reason,
-                    prompt_text=prompt,
-                    status="WAITING",
-                    options_json=options,
-                    # HUMAN_INPUT 不用 proposal；借该列存 multi_select 与原始问题，
-                    # 零迁移且不污染 options 结构。
-                    proposal_json={
-                        "multi_select": self._multi_select,
-                        # 存原始问题；纠错回执只应重复问题本身，不能再带一遍已渲染的选项。
-                        "question": request.prompt,
-                    },
-                    expires_at=run.deadline_at,
+        with active_yield_scope() as yield_scope:
+            async with self._factory.begin() as session:
+                run, saved, now, cancelled = await locked_confirmation_execution(
+                    session, self._identity
                 )
-            )
-            run.status, run.lease_owner, run.lease_until, run.update_time = (
-                RunStatus.WAITING_INPUT,
-                None,
-                None,
-                now,
-            )
-            writer = EventWriter(session)
-            event_id = uuid4()
-            # 题干就是一条普通助手消息：历史与 SSE 读同一份 canonical 事实，
-            # 客户端不需要解析卡片或调用 Run 专有 resume 接口。
-            progress_row.context_upto_seq = await writer.append(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                submission_id=self._submission,
-                event_type="ASSISTANT_MESSAGE",
-                payload={"text": prompt},
-                event_id=event_id,
-                stream_type="message.completed",
-            )
-            await writer.append_run_stage(
-                tenant_id=run.tenant_id,
-                conversation_id=run.conversation_id,
-                run_id=run.id,
-                status=project_execution_status(run),
-            )
-            await _notify_waiting_confirmation(
-                session, run=run, interrupt_id=request.interrupt_id, event_id=event_id
-            )
-
+                if cancelled:
+                    return
+                progress_row = await _write_checkpoint(session, run, saved, progress, now)
+                options = [
+                    {"id": item["id"], "name": item["label"]} for item in self._options
+                ]
+                prompt = _question_with_options(
+                    request.prompt,
+                    options,
+                    multi_select=self._multi_select,
+                    locale=self._locale,
+                )
+                session.add(
+                    RunInterrupt(
+                        id=request.interrupt_id,
+                        tenant_id=run.tenant_id,
+                        run_id=run.id,
+                        conversation_id=run.conversation_id,
+                        interrupt_type=request.reason,
+                        prompt_text=prompt,
+                        status="WAITING",
+                        options_json=options,
+                        proposal_json={
+                            "multi_select": self._multi_select,
+                            "question": request.prompt,
+                        },
+                        expires_at=run.deadline_at,
+                    )
+                )
+                yield_scope.begin()
+                run.status, run.lease_owner, run.lease_until, run.update_time = (
+                    RunStatus.WAITING_INPUT,
+                    None,
+                    None,
+                    now,
+                )
+                writer = EventWriter(session)
+                event_id = uuid4()
+                progress_row.context_upto_seq = await writer.append(
+                    tenant_id=run.tenant_id,
+                    conversation_id=run.conversation_id,
+                    run_id=run.id,
+                    submission_id=self._submission,
+                    event_type="ASSISTANT_MESSAGE",
+                    payload={"text": prompt},
+                    event_id=event_id,
+                    stream_type="message.completed",
+                )
+                await writer.append_run_stage(
+                    tenant_id=run.tenant_id,
+                    conversation_id=run.conversation_id,
+                    run_id=run.id,
+                    status=project_execution_status(run),
+                )
+                await _notify_waiting_confirmation(
+                    session, run=run, interrupt_id=request.interrupt_id, event_id=event_id
+                )
 
     async def _suspend_command_review(self, progress: RunnerCheckpoint) -> None:
         """审核待确认挂起：串行逐条呈现待确认文本提示（文本回复批准/拒绝），不聚合命令内容。"""

@@ -201,6 +201,7 @@ def test_t032_retention_quantities_come_from_platform_settings() -> None:
     source = RETENTION_SOURCE.read_text(encoding="utf-8")
     assert "settings.max_fire_history_days" in source
     assert "settings.max_execution_history_days" in source
+    assert "settings.max_draft_history_days" in source
     assert not re.search(r"timedelta\(days=\d", source), "保留期不得写死天数"
 
 

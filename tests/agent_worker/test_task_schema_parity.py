@@ -44,6 +44,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "ix_task_schedule_due",
         "ix_task_schedule_owner",
         "ix_task_schedule_agent",
+        "ix_task_schedule_invalid",
     ),
     "task_schedule_revision": (
         "uq_task_schedule_revision_no",
@@ -53,6 +54,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "uq_task_schedule_draft_idempotency",
         "uq_task_schedule_draft_confirmation",
         "ix_task_schedule_draft_owner_status",
+        "ix_task_schedule_draft_retention",
     ),
     "schedule_fire": (
         "uq_schedule_fire_occurrence",
@@ -67,7 +69,7 @@ EXPECTED_INDEXES: dict[str, tuple[str, ...]] = {
         "uq_task_execution_root_fire",
         "ix_task_execution_status_not_before_priority_create_time",
         "ix_task_execution_claim_scheduled",
-        "ix_task_execution_running_lease_until",
+        "ix_task_execution_running",
         "ix_task_execution_root_parent_status",
         "ix_task_execution_source_run",
         "ix_task_execution_actor_user_create_time",
@@ -130,6 +132,7 @@ EXPECTED_FOREIGN_KEYS: dict[str, set[tuple[str, str]]] = {
         ("schedule_id", "task.task_schedule.id"),
         ("schedule_fire_id", "task.schedule_fire.id"),
         ("schedule_revision_id", "task.task_schedule_revision.id"),
+        ("immediate_route_id", "task.delivery_route.id"),
     },
     "task_execution_checkpoint": {("execution_id", "task.task_execution.id")},
     "task_human_interaction": {

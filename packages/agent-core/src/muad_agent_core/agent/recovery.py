@@ -15,6 +15,7 @@ from typing import Any
 
 from ..model.provider import ModelMessage, ModelRole, ModelToolCall
 from ..tools.identity import ReadOperation
+from ..tools.outcome import DeliveryFact, FailureArtifactRef
 from .failure import (
     FailureSignal,
     attempt_identity,
@@ -106,6 +107,7 @@ class CompletedFact:
     business_status: str = "NOT_APPLICABLE"
     failure_layer: str = "NONE"
     error_code: str | None = None
+    error_message: str = ""
     retryable: bool = False
     exit_code: int | None = None
     review_progress: tuple[str, int, int] | None = None
@@ -123,6 +125,11 @@ class CompletedFact:
     source_tool_call_id: str = ""
     action_owner: str | None = None
     hint_known: bool | None = None
+    artifact_refs: tuple[FailureArtifactRef, ...] = ()
+    required_count: int = 0
+    all_required_registered: bool = False
+    registration_failures: tuple[dict[str, str], ...] = ()
+    delivery_fact: DeliveryFact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +304,7 @@ def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> 
                 tool=scope, tool_call_id=completed.call_id,
                 business_status=completed.business_status, failure_layer=completed.failure_layer,
                 error_code=completed.error_code, exit_code=completed.exit_code,
+                message=completed.error_message,
                 retryable=completed.retryable, evidence_preview=completed.content[:1024],
                 agent_disposition=completed.agent_disposition,
                 scope=completed.scope,
@@ -312,6 +320,11 @@ def replay_failure_state(fold: RecoveryFold, *, max_identical_failures: int) -> 
                 write_operation_key=prepared.write_operation_key if prepared else None,
                 sent=completed.sent, outcome_known=completed.outcome_known,
                 review_progress=completed.review_progress,
+                artifact_refs=completed.artifact_refs,
+                required_count=completed.required_count,
+                all_required_registered=completed.all_required_registered,
+                registration_failures=completed.registration_failures,
+                delivery_fact=completed.delivery_fact,
             ),
             max_identical_failures=max_identical_failures,
         )
@@ -486,6 +499,11 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
             if isinstance(outcome_map.get("error_code"), str)
             else None
         ),
+        error_message=(
+            str(outcome_map["error_message"])
+            if isinstance(outcome_map.get("error_message"), str)
+            else ""
+        ),
         retryable=outcome_map.get("retryable") is True,
         exit_code=outcome_map.get("exit_code") if type(outcome_map.get("exit_code")) is int else None,
         review_progress=_progress_fact(outcome_map.get("review_progress")),
@@ -514,6 +532,19 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
             if isinstance(outcome_map.get("hint_known"), bool)
             else None
         ),
+        artifact_refs=_artifact_refs(outcome_map.get("artifact_refs")),
+        required_count=(
+            outcome_map["required_count"]
+            if isinstance(outcome_map.get("required_count"), int)
+            and not isinstance(outcome_map.get("required_count"), bool)
+            and outcome_map["required_count"] >= 0
+            else 0
+        ),
+        all_required_registered=outcome_map.get("all_required_registered") is True,
+        registration_failures=_registration_failures(
+            outcome_map.get("registration_failures")
+        ),
+        delivery_fact=DeliveryFact.from_payload(outcome_map.get("delivery_fact")),
 
         artifacts=tuple(
             item for item in payload.get("artifacts") or () if isinstance(item, Mapping)
@@ -522,6 +553,29 @@ def _completed_fact(call_id: str, payload: Mapping[str, Any]) -> CompletedFact:
             item for item in payload.get("follow_ups") or () if isinstance(item, Mapping)
         ),
     )
+
+
+def _artifact_refs(raw: object) -> tuple[FailureArtifactRef, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    refs = [FailureArtifactRef.from_payload(entry) for entry in raw]
+    return tuple(ref for ref in refs if ref is not None)
+
+
+def _registration_failures(raw: object) -> tuple[dict[str, str], ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    failures: list[dict[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        relative_path = entry.get("relative_path")
+        error_code = entry.get("error_code")
+        if isinstance(relative_path, str) and isinstance(error_code, str):
+            failures.append(
+                {"relative_path": relative_path[:512], "error_code": error_code[:128]}
+            )
+    return tuple(failures)
 
 
 def _operation_ready(operation: OperationFact) -> bool:

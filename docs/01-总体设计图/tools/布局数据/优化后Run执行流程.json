@@ -1,0 +1,320 @@
+{
+  "name": "优化后Run执行流程",
+  "size": [
+    1400,
+    1160
+  ],
+  "nodes": {
+    "s1": {
+      "rect": [
+        55,
+        105,
+        850,
+        100
+      ],
+      "label": "Gateway 提交 / Runtime 受理（精简事务）",
+      "lines": [
+        "业务链路不变；Run/Snapshot/Submission/事件同事务",
+        "快照按 content_hash 共享完整只读行，去掉重复大 JSONB 写",
+        "USER_MESSAGE/RUN_CREATED/RUN_STAGE 合并一次 seq；Redis 唤醒异步不阻塞 202"
+      ],
+      "state": false,
+      "tone": "success",
+      "step": "1",
+      "group": "main"
+    },
+    "s2": {
+      "rect": [
+        55,
+        223,
+        850,
+        100
+      ],
+      "label": "历史装配 / 执行器准备 / 初始压缩",
+      "lines": [
+        "补 CONTEXT_SUMMARY/MEMORY_RESUME_OPTIONS 索引；历史查询/分页开销降",
+        "快照只取所需列；初始摘要模型 21.7s（外部耗时不变）",
+        "压缩审计只在变化时写/并入调用事件；首事件与追尾复用"
+      ],
+      "state": false,
+      "tone": "success",
+      "step": "2",
+      "group": "main"
+    },
+    "s3": {
+      "rect": [
+        55,
+        341,
+        850,
+        100
+      ],
+      "label": "每回合模型控制 → Redis Lua（原子控制面）",
+      "lines": [
+        "1–2 次 Lua 完成 attempt 幂等 + 选成员/dispatch + 容量预占/结算/续租",
+        "~100–200 次 Redis Lua 替代 195×3 PG 事务；PG 容量/dispatch/lease live 表下线",
+        "耗时点消除：PG 热行锁/租约续租/3 事务/连接 checkout → 亚毫秒 Redis"
+      ],
+      "state": false,
+      "tone": "success",
+      "step": "3",
+      "group": "main"
+    },
+    "s4": {
+      "rect": [
+        55,
+        459,
+        850,
+        100
+      ],
+      "label": "外部模型网关调用（外部耗时主体，不变）",
+      "lines": [
+        "实测 801.6s / 40.8% wall；P50 3.23s · P95 8.80s · max 21.73s",
+        "195 次（194 主循环 + 1 次摘要 21.7s）；18.66M 输入 tokens 不变",
+        "保持为时间基准；本 Run 主要墙钟仍由模型与真实工具决定"
+      ],
+      "state": false,
+      "tone": "external",
+      "step": "4",
+      "group": "main"
+    },
+    "s5": {
+      "rect": [
+        55,
+        577,
+        850,
+        100
+      ],
+      "label": "回合级事件 + checkpoint 合并持久化",
+      "lines": [
+        "同回合 MODEL_CALL_*/ASSISTANT_TURN/TOOL_CALL_*/压缩事件合并 1 事务",
+        "一次 seq 区间 + 仅改未索引 conversation.last_seq（HOT）",
+        "≈194 tx / ~1,700 SQL（原事件 1,186 tx/~7,100 + checkpoint 195 tx/~2,000）"
+      ],
+      "state": false,
+      "tone": "success",
+      "step": "5",
+      "group": "main"
+    },
+    "s6": {
+      "rect": [
+        55,
+        695,
+        850,
+        100
+      ],
+      "label": "工具执行：draft / workspace / skill / egress（外部工作主体）",
+      "lines": [
+        "实测 1,095.5s / 55.7% wall 不变（draft 94 + workspace 78 + skill 2）",
+        "draft 互斥改 Redis 租约/fencing，不再跨命令持 PG 事务；workspace 生命周期 5–6→2 tx",
+        "egress 240 次 HTTP(66.3s)不变；审计改按命令/批写入；产物按批登记"
+      ],
+      "state": false,
+      "tone": "external",
+      "step": "6",
+      "group": "main"
+    },
+    "s7": {
+      "rect": [
+        55,
+        813,
+        850,
+        100
+      ],
+      "label": "审计 / egress / 压缩收口（批量写）",
+      "lines": [
+        "model+tool 审计按回合批量 INSERT；egress 按命令/批写入（保留失败 spool）",
+        "审计 628 单行事务→~200–450 tx；checkpoint 并入回合事务（0 额外事务）",
+        "CONTEXT_COMPACTED 只在变化时写/并入调用事件（去掉 34 条零变化）"
+      ],
+      "state": false,
+      "tone": "success",
+      "step": "7",
+      "group": "main"
+    },
+    "s8": {
+      "rect": [
+        55,
+        931,
+        850,
+        100
+      ],
+      "label": "终态收尾：最终回答 + finalize + 通知",
+      "lines": [
+        "最终回答分支：无工具调用直接进入终态；finalize 合并冗余语句/计数/feed",
+        "enqueue 记忆移至提交后；终态 25+→显著精简；Redis 唤醒/通知",
+        "全 Run 预期 ~800–1,000 PG 事务 / ~3,000–4,000 SQL（↓72–78% tx，↓73–80% SQL）"
+      ],
+      "state": false,
+      "tone": "success",
+      "step": "8",
+      "group": "main"
+    }
+  },
+  "groups": {
+    "main": {
+      "rect": [
+        30,
+        62,
+        900,
+        1010
+      ],
+      "title": "主执行链路"
+    },
+    "side": {
+      "rect": [
+        950,
+        62,
+        420,
+        590
+      ],
+      "title": "关键耗时点与量化"
+    },
+    "compare": {
+      "rect": [
+        950,
+        662,
+        420,
+        410
+      ],
+      "title": "优化前后差距（同一真实样例）"
+    }
+  },
+  "edges": [
+    {
+      "from": "s1",
+      "to": "s2",
+      "points": [
+        [
+          480,
+          208
+        ],
+        [
+          480,
+          223
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s2",
+      "to": "s3",
+      "points": [
+        [
+          480,
+          326
+        ],
+        [
+          480,
+          341
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s3",
+      "to": "s4",
+      "points": [
+        [
+          480,
+          444
+        ],
+        [
+          480,
+          459
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s4",
+      "to": "s5",
+      "points": [
+        [
+          480,
+          562
+        ],
+        [
+          480,
+          577
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s5",
+      "to": "s6",
+      "points": [
+        [
+          480,
+          680
+        ],
+        [
+          480,
+          695
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s6",
+      "to": "s7",
+      "points": [
+        [
+          480,
+          798
+        ],
+        [
+          480,
+          813
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s7",
+      "to": "s8",
+      "points": [
+        [
+          480,
+          916
+        ],
+        [
+          480,
+          931
+        ]
+      ],
+      "label": "",
+      "both": false
+    },
+    {
+      "from": "s7",
+      "to": "s3",
+      "points": [
+        [
+          905,
+          863
+        ],
+        [
+          924,
+          863
+        ],
+        [
+          924,
+          391
+        ],
+        [
+          905,
+          391
+        ]
+      ],
+      "label": "",
+      "both": false
+    }
+  ]
+}

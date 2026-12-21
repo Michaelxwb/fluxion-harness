@@ -195,6 +195,35 @@ async def test_ask_user_without_options_stays_free_text_with_prior_needs_input(
     assert row.proposal_json["multi_select"] is False
 
 
+async def test_ask_user_flushes_pending_result_before_checkpoint(async_tool_database) -> None:
+    factory, run, identity, submission_id = await source(async_tool_database)
+    async with factory.begin() as session:
+        await EventWriter(session).append(
+            tenant_id=run.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            event_type="ASSISTANT_TURN",
+            payload={"tool_calls": [{"id": "call-1", "name": "ask_user"}]},
+        )
+
+    async def flush_pending() -> None:
+        async with factory.begin() as session:
+            await EventWriter(session).append(
+                tenant_id=run.tenant_id,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+                event_type="TOOL_CALL",
+                payload={"tool_call_id": "call-1", "preview": '{"waiting_for_user":true}'},
+            )
+
+    question = HumanQuestion(factory, identity, submission_id, None, flush_pending=flush_pending)
+    await question.ask({"question": "请输入名称"}, call=ToolCall("call-1", "ask_user", {}))
+    await question.suspend(RunnerCheckpoint())
+    async with factory() as session:
+        row = await session.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run.id))
+    assert row is not None and row.prompt_text.startswith("请输入名称")
+
+
 async def test_ask_user_writes_one_completed_assistant_message(async_tool_database) -> None:
     """题干只落一条 `ASSISTANT_MESSAGE + message.completed`，不再产生确认卡事件。"""
     factory, run, identity, submission_id = await source(async_tool_database)

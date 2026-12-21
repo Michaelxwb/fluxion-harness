@@ -2,13 +2,13 @@
 
 真实边界（业务路径不 mock）：
 - **真实 Console HTTP/应用服务**：ASGI 直连真实应用，真实登录会话裁决 ADMIN 角色与 CSRF；
-- **真实 PostgreSQL**：额度组、凭据引用与 Runtime 的 `runtime.model_call_lease` 都用真实行构造，
-  revision CAS、partial unique、复合 FK 与 `control.skill_import_idempotency` 均由数据库裁决；
+- **真实 PostgreSQL + Redis**：额度组/凭据引用用真实行构造，排空读取真实 Redis live 索引
+  （meta 控制态 READY + `live:group`），revision CAS、partial unique、复合 FK 与幂等表由真实库裁决；
 - `rpm`/`tpm` 的 `null` 在 SQL 层真实落 NULL，读取投影与库内回读都核对「未设限 ≠ 零额度」。
 
 清库隔离：conftest 的 tenant 清理不含模型池新表，`quota_tenant` 夹具自带
-model_credential/model_quota_group/skill_import_idempotency/config_audit_log 与
-runtime.model_call_lease 的清理（tenant_id 每用例唯一）。
+model_credential/model_quota_group/skill_import_idempotency/config_audit_log 的清理
+（tenant_id 每用例唯一；Redis 键按唯一 tenant hash tag 隔离）。
 """
 
 from __future__ import annotations
@@ -30,6 +30,11 @@ from muad_console_platform.main import app
 from sqlalchemy import text
 
 from console_platform.conftest import ADMIN_PASSWORD, TenantContext
+from console_platform.model_control_drain_support import (
+    create_console_redis_client,
+    seed_ready_meta,
+    set_group_live,
+)
 
 URL = "/api/v1/model-quota-groups"
 READ_FIELDS = {"id", "key", "max_inflight", "rpm", "tpm", "revision"}
@@ -43,11 +48,10 @@ def _h(ctx: TenantContext) -> dict[str, str]:
 
 
 async def _purge_tenant(tenant_id: str) -> None:
-    """删本租户的在飞租约/凭据/额度组/幂等回执/审计，不影响其他租户。"""
+    """删本租户的凭据/额度组/幂等回执/审计，不影响其他租户。"""
     factory = get_session_factory()
     async with factory() as session:
         for statement in (
-            "DELETE FROM runtime.model_call_lease WHERE tenant_id = :tenant_id",
             "DELETE FROM control.model_credential WHERE tenant_id = :tenant_id",
             "DELETE FROM control.model_quota_group WHERE tenant_id = :tenant_id",
             "DELETE FROM control.skill_import_idempotency WHERE tenant_id = :tenant_id",
@@ -59,7 +63,8 @@ async def _purge_tenant(tenant_id: str) -> None:
 
 @pytest.fixture
 async def quota_tenant(tenant: TenantContext) -> AsyncIterator[TenantContext]:
-    """本用例租户；结束清理模型池新表与在飞租约行。"""
+    """本用例租户；结束清理模型池新表与 Redis 排空状态。"""
+    await seed_ready_meta(tenant.tenant_id)
     try:
         yield tenant
     finally:
@@ -147,45 +152,12 @@ async def _db_group(tenant_id: str, group_id: str | uuid.UUID) -> dict[str, Any]
         return dict(row) if row is not None else None
 
 
-async def _insert_lease(ctx: TenantContext, group_id: str | uuid.UUID, *, state: str = "ACTIVE") -> uuid.UUID:
-    """真实在飞租约（Runtime 表）：按 quota_group_id 归属，ACTIVE/UNKNOWN 都保留占用。"""
-    lease_id = uuid.uuid4()
-    factory = get_session_factory()
-    async with factory() as session:
-        await session.execute(
-            text(
-                "INSERT INTO runtime.model_call_lease "
-                "(id, tenant_id, call_attempt_id, probe_id, deployment_id, credential_id, "
-                " key_resource_id, quota_group_id, credential_revision, workload, lease_owner, "
-                " lease_until, reserved_tokens, state) "
-                "VALUES (:id, :tenant_id, :attempt_id, :probe_id, :deployment_id, :credential_id, "
-                " :key_resource_id, :quota_group_id, 1, 'PROBE', 'b218-test', "
-                " now() + interval '5 minutes', 1, :state)"
-            ),
-            {
-                "id": lease_id,
-                "tenant_id": ctx.tenant_id,
-                "attempt_id": uuid.uuid4(),
-                "probe_id": uuid.uuid4(),
-                "deployment_id": uuid.uuid4(),
-                "credential_id": uuid.uuid4(),
-                "key_resource_id": uuid.uuid4(),
-                "quota_group_id": uuid.UUID(str(group_id)),
-                "state": state,
-            },
-        )
-        await session.commit()
-    return lease_id
-
-
-async def _set_lease_state(lease_id: uuid.UUID, state: str) -> None:
-    factory = get_session_factory()
-    async with factory() as session:
-        await session.execute(
-            text("UPDATE runtime.model_call_lease SET state = :state WHERE id = :id"),
-            {"state": state, "id": lease_id},
-        )
-        await session.commit()
+async def _set_group_live(ctx: TenantContext, group_id: str | uuid.UUID, *, live: bool) -> None:
+    client = create_console_redis_client()
+    try:
+        await set_group_live(client, ctx.tenant_id, group_id, live=live)
+    finally:
+        await client.aclose()
 
 
 async def test_b218_admin_and_csrf_guard_every_write(
@@ -302,7 +274,7 @@ async def test_b218_tightening_requires_drain_but_relaxation_and_expansion_do_no
     ctx = quota_tenant
     group_a = await _create(client, ctx, key="group-a", max_inflight=8, rpm=600, tpm=1000)
     group_b = await _create(client, ctx, key="group-b", max_inflight=8)
-    await _insert_lease(ctx, group_b["id"], state="ACTIVE")
+    await _set_group_live(ctx, group_b["id"], live=True)
 
     item = await _get_item(client, ctx, group_a["id"])
     others_lease = await client.put(
@@ -312,7 +284,7 @@ async def test_b218_tightening_requires_drain_but_relaxation_and_expansion_do_no
     )
     assert others_lease.status_code == 200, "别的额度组的在飞占用不阻塞本组降额"
 
-    lease = await _insert_lease(ctx, group_a["id"], state="ACTIVE")
+    await _set_group_live(ctx, group_a["id"], live=True)
     for label, body in (
         ("rpm 调小", _put_body(item, expected_revision=2, max_inflight=4, rpm=300)),
         ("max_inflight 调小", _put_body(item, expected_revision=2, max_inflight=2)),
@@ -337,7 +309,7 @@ async def test_b218_tightening_requires_drain_but_relaxation_and_expansion_do_no
     assert expanded.status_code == 200, "扩容不回收在飞调用"
     assert expanded.json()["data"]["max_inflight"] == 12 and expanded.json()["data"]["rpm"] == 700
 
-    await _set_lease_state(lease, "UNKNOWN")
+    # UNKNOWN 仍保留 live/group 占用（排空检查只看 live 索引）
     unknown_blocked = await client.put(
         f"{URL}/{group_a['id']}",
         json=_put_body(item, expected_revision=4, max_inflight=4, rpm=700, tpm=None),
@@ -353,7 +325,7 @@ async def test_b218_tightening_requires_drain_but_relaxation_and_expansion_do_no
     )
     assert no_op.status_code == 200, "未变更任何限流维度不涉及回收占用"
 
-    await _set_lease_state(lease, "SETTLED")
+    await _set_group_live(ctx, group_a["id"], live=False)
     tightened = await client.put(
         f"{URL}/{group_a['id']}",
         json=_put_body(item, expected_revision=5, max_inflight=4, rpm=None, tpm=2000),

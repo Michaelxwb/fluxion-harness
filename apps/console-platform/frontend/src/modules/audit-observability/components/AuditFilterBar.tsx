@@ -5,7 +5,7 @@
  * 所有变更统一经 `emit` 出口，把 `page` 重置为 1（设计 §3.4）；`undefined` 表示清空该筛选项
  * （service 层会丢弃未设置项，不会污染查询串）。后端 snake_case 只出现在 service 层。
  *
- * 关键字文本是**例外**：输入期间只改本地草稿（`keywordDraft`），**回车**才经 `emit` 提交 ——
+ * 关键字文本是**例外**：输入期间只改本地草稿（`keywordDraft`），**回车或刷新**时经 `emit` 提交 ——
  * 否则每敲一键都会触发一次查询。下拉/日期保持选中即生效。
  */
 
@@ -96,7 +96,7 @@ export function AuditFilterBar(props: AuditFilterBarProps) {
   const resources = withSelection(props.options?.resourceTypes, value.resourceType);
   const statuses = withSelection(props.options?.resultStatuses, value.resultStatus);
 
-  /** 关键字草稿：输入期间不查询，回车才经 `emit` 提交。 */
+  /** 关键字草稿：输入期间不查询，回车或刷新时经 `emit` 提交。 */
   const [keywordDraft, setKeywordDraft] = useState(value.keyword ?? '');
 
   // 仅在「已生效的 keyword」变化时回填草稿（回车提交、重置清空）。
@@ -108,6 +108,16 @@ export function AuditFilterBar(props: AuditFilterBarProps) {
   /** 唯一上抛出口：任一筛选变更都把 page 重置为 1（设计 §3.4）。 */
   function emit(patch: Partial<AuditListQuery>): void {
     props.onChange({ ...patch, page: 1 });
+  }
+
+  /** 刷新前提交关键字草稿：条件变化走 emit（复位第 1 页），未变才按当前页重取。 */
+  function refresh(): void {
+    const keyword = keywordDraft || undefined;
+    if (keyword === (value.keyword ?? undefined)) {
+      props.onRefresh();
+      return;
+    }
+    emit({ keyword });
   }
 
   const timeRange: Date[] =
@@ -175,7 +185,7 @@ export function AuditFilterBar(props: AuditFilterBarProps) {
         }}
       />
       <ListActionButton data-testid="audit-reset" onClick={() => props.onReset()} action="reset" />
-      <ListActionButton data-testid="audit-refresh" onClick={() => props.onRefresh()} action="refresh" />
+      <ListActionButton data-testid="audit-refresh" onClick={refresh} action="refresh" />
     </>
   );
 }

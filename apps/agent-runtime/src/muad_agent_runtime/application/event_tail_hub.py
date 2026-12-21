@@ -45,7 +45,7 @@ from muad_logging import get_logger
 from redis.exceptions import RedisClusterException, RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..infrastructure.models.runtime import CanonicalEvent, Conversation
+from ..infrastructure.models.runtime import CanonicalEvent, Conversation, RunRecord
 from ..metrics import (
     EVENT_STREAM_HINT_METRIC,
     record_outcome,
@@ -308,6 +308,8 @@ class TailHubStats:
     cursor_ahead: int = 0
     cursor_expired: int = 0
     active_channels: int = 0
+    #: 进程级批量 Run 终态查询次数（覆盖当前全部受观察活跃 Run，不随订阅者数增长）。
+    run_state_queries: int = 0
     hint_degraded: bool = False
 
 
@@ -315,6 +317,7 @@ class TailHubStats:
 class _Subscriber:
     cursor: int
     waiter: asyncio.Event
+    run_id: uuid.UUID | None = None
 
 
 @dataclass(slots=True)
@@ -330,6 +333,9 @@ class _Channel:
     idle: bool = True
     subscribers: list[_Subscriber] = field(default_factory=list)
     inflight: asyncio.Task[None] | None = None
+
+
+MISSING_RUN_STATUS = "MISSING_RUN_STATUS"
 
 
 def _default_session_factory() -> async_sessionmaker[AsyncSession]:
@@ -458,6 +464,13 @@ class EventTailHub:
         self._listener: asyncio.Task[None] | None = None
         #: 进程级补查调度：一次批量水位查询覆盖所有活跃会话，避免每流一个超时查询。
         self._scheduler: asyncio.Task[None] | None = None
+        #: 受观察 Run 的终态批量缓存：`(tenant_id, run_id) -> status | MISSING`。
+        self._run_states: dict[tuple[str, uuid.UUID], str] = {}
+        #: 每个受观察 Run 的订阅引用数：订阅关闭 O(1) 回收，不扫描全部订阅者。
+        self._run_watch_counts: dict[tuple[str, uuid.UUID], int] = {}
+        self._run_state_lock = asyncio.Lock()
+        self._watch_revision = 0
+        self._last_refresh_revision = -1
 
     def bind_session_factory(
         self, session_factory: Callable[[], async_sessionmaker[AsyncSession]]
@@ -533,12 +546,29 @@ class EventTailHub:
     # ------------------------------------------------------------------- 追尾
 
     async def tail(
-        self, *, tenant_id: str, conversation_id: uuid.UUID, after_seq: int = 0
+        self,
+        *,
+        tenant_id: str,
+        conversation_id: uuid.UUID,
+        after_seq: int = 0,
+        run_id: uuid.UUID | None = None,
     ) -> AsyncIterator[TailBatch]:
-        """共享追尾一个会话的 canonical 流；退出读取事务后才向调用方 yield。"""
+        """共享追尾一个会话的 canonical 流；退出读取事务后才向调用方 yield。
+
+        传入 `run_id` 时把该 Run 纳入进程级批量终态观察（共享一次批量查询，空闲轮不再
+        每订阅者各查 RunRecord）。
+        """
         channel = self._channel(tenant_id, conversation_id)
-        subscriber = _Subscriber(cursor=max(0, after_seq), waiter=asyncio.Event())
+        subscriber = _Subscriber(
+            cursor=max(0, after_seq), waiter=asyncio.Event(), run_id=run_id
+        )
         channel.subscribers.append(subscriber)
+        if run_id is not None:
+            key = (tenant_id, run_id)
+            previous = self._run_watch_counts.get(key, 0)
+            self._run_watch_counts[key] = previous + 1
+            if previous == 0:
+                self._watch_revision += 1
         self._ensure_listener()
         self._ensure_scheduler()
         try:
@@ -548,6 +578,7 @@ class EventTailHub:
             channel.subscribers.remove(subscriber)
             if not channel.subscribers:
                 self._channels.pop((tenant_id, conversation_id), None)
+            self._release_run_watch(tenant_id, subscriber.run_id)
 
     async def _follow(self, channel: _Channel, subscriber: _Subscriber) -> AsyncIterator[TailBatch]:
         """注册唤醒 → 读水位 → 按页追到水位 → 等待（补查由进程级批量任务负责）。
@@ -559,15 +590,16 @@ class EventTailHub:
         skip_read = False
         while True:
             # ① 先注册：读取期间到达的唤醒留在 waiter 上，不会掉进读取/等待之间的缝隙。
+            woken = subscriber.waiter.is_set()
             subscriber.waiter.clear()
-            if not skip_read:
+            if not skip_read or woken:
                 await self._shared_read(channel)  # ② 读水位 + 至多一页（同会话共享）
                 if first_round:
                     self._assert_cursor_in_range(channel, subscriber.cursor)
                     first_round = False
-            skip_read = False
-            async for batch in self._drain(channel, subscriber):
-                yield batch
+                skip_read = False
+                async for batch in self._drain(channel, subscriber):
+                    yield batch
             if channel.read_seq < channel.through_seq or subscriber.cursor < channel.read_seq:
                 continue  # 上游还有未读页，或本订阅者还落后于已读入的行：立刻继续追（不等待）
             if not await self._wait(subscriber):
@@ -682,8 +714,8 @@ class EventTailHub:
         self._scheduler.add_done_callback(_consume_task_exception)
 
     async def _poll_loop(self) -> None:
-        """进程级补查：一次批量水位查询覆盖所有活跃会话，逐会话唤醒订阅者。"""
-        while self._channels:
+        """进程级补查：一次批量水位+Run 终态查询覆盖所有活跃会话，逐会话唤醒订阅者。"""
+        while any(channel.subscribers for channel in self._channels.values()):
             await asyncio.sleep(self._fallback_poll_sec)
             try:
                 await self._poll_channels()
@@ -724,6 +756,111 @@ class EventTailHub:
                 if int(last_seq) > target.through_seq:
                     target.through_seq = int(last_seq)
                     self._wake(target)
+        await self.refresh_run_states()
+
+    def _release_run_watch(self, tenant_id: str, run_id: uuid.UUID | None) -> None:
+        if run_id is None:
+            return
+        key = (tenant_id, run_id)
+        remaining = self._run_watch_counts.get(key, 0) - 1
+        if remaining > 0:
+            self._run_watch_counts[key] = remaining
+            return
+        self._run_watch_counts.pop(key, None)
+        self._run_states.pop(key, None)
+        self._watch_revision += 1
+
+    def _watched_runs(self) -> dict[str, set[uuid.UUID]]:
+        watched: dict[str, set[uuid.UUID]] = {}
+        for (tenant_id, run_id), count in self._run_watch_counts.items():
+            if count > 0:
+                watched.setdefault(tenant_id, set()).add(run_id)
+        return watched
+
+    def cached_run_status(self, tenant_id: str, run_id: uuid.UUID) -> str | None:
+        """返回进程级批量缓存中的 Run 状态；未观察/未刷新返回 None。"""
+        return self._run_states.get((tenant_id, run_id))
+
+    async def refresh_run_states(
+        self,
+        *,
+        force: bool = True,
+        tenant_id: str | None = None,
+        run_id: uuid.UUID | None = None,
+    ) -> None:
+        """按租户一次 `ANY(ids)` 批量刷新活跃订阅 Run 的终态；订阅为空零查询。
+
+        `force=False` 只补缺失缓存；冷缓存调用方可传 `(tenant_id, run_id)`，锁外/锁内
+        均 O(1) 命中即返回，只有仍缺失的调用者才批量刷新全部活跃缺失 Run。
+        """
+        targeted = tenant_id is not None and run_id is not None
+        if not force and targeted and (tenant_id, run_id) in self._run_states:
+            return
+        revision = self._watch_revision
+        async with self._run_state_lock:
+            if not force and targeted and (tenant_id, run_id) in self._run_states:
+                return
+            if not force and not targeted and self._last_refresh_revision >= revision:
+                return
+            watched = self._watched_runs()
+            if not watched:
+                return
+            if not force:
+                watched = self._missing_runs(watched)
+                if not watched:
+                    return
+            observed = await self._query_run_states(watched)
+            self._apply_run_states(observed)
+            self._last_refresh_revision = revision
+
+    async def _query_run_states(
+        self, watched: dict[str, set[uuid.UUID]]
+    ) -> dict[tuple[str, uuid.UUID], str]:
+        observed: dict[tuple[str, uuid.UUID], str] = {}
+        for tenant_id, run_ids in watched.items():
+            async with self._session_factory()() as session:
+                rows = (
+                    await session.execute(
+                        sa.select(RunRecord.id, RunRecord.status).where(
+                            RunRecord.tenant_id == tenant_id,
+                            RunRecord.id.in_(tuple(run_ids)),
+                            RunRecord.is_deleted.is_(False),
+                        )
+                    )
+                ).all()
+            self._stats.run_state_queries += 1
+            found = {run_id: str(status) for run_id, status in rows}
+            for run_id in run_ids:
+                observed[(tenant_id, run_id)] = found.get(run_id, MISSING_RUN_STATUS)
+        return observed
+
+    def _apply_run_states(self, observed: dict[tuple[str, uuid.UUID], str]) -> None:
+        changed: set[tuple[str, uuid.UUID]] = set()
+        for key, status in observed.items():
+            if key not in self._run_watch_counts:
+                continue  # 订阅在查询期间关闭：不回填已无人观察的状态
+            if self._run_states.get(key) != status:
+                changed.add(key)
+            self._run_states[key] = status
+        if changed:
+            for channel in self._channels.values():
+                for subscriber in channel.subscribers:
+                    if (
+                        subscriber.run_id is not None
+                        and (channel.tenant_id, subscriber.run_id) in changed
+                    ):
+                        self._wake(channel)
+                        break
+
+    def _missing_runs(
+        self, watched: dict[str, set[uuid.UUID]]
+    ) -> dict[str, set[uuid.UUID]]:
+        missing: dict[str, set[uuid.UUID]] = {}
+        for tenant_id, run_ids in watched.items():
+            absent = {run_id for run_id in run_ids if (tenant_id, run_id) not in self._run_states}
+            if absent:
+                missing[tenant_id] = absent
+        return missing
 
     def _channel(self, tenant_id: str, conversation_id: uuid.UUID) -> _Channel:
         key = (tenant_id, conversation_id)

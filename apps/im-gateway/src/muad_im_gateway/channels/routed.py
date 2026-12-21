@@ -15,11 +15,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Protocol, runtime_checkable
 
-from muad_contracts import ChannelEnvelope, DeliveryMessage, DeliveryRouteInput
+from muad_contracts import (
+    ChannelEnvelope,
+    DeliveryMessage,
+    DeliveryRouteInput,
+    delivery_target_key,
+)
 from muad_contracts.im import DeliveryKind, message_stream_id
 from muad_logging import get_logger
 
@@ -53,6 +59,7 @@ class ConnectorCommandSink(Protocol):
         status: bool = False,
         priority: bool = False,
         delivery_key: str | None = None,
+        target_key: str | None = None,
         receipt: bool = False,
     ) -> uuid.UUID: ...
 
@@ -104,12 +111,21 @@ class OutboundReplySession:
             if message_id
             else uuid.uuid4().hex
         )
+        self._message_identity = (
+            message_stream_id(route.bot_id, message_id)
+            if message_id
+            else f"{route.bot_id}:{self._stream_id}"
+        )
+        self._target_key = delivery_target_key(route)
         self._wait_sec = wait_sec
         self.has_reply_window = has_reply_window
         self._run_id: str | None = None
         self._sent = False
+        self._status_started = False
         self._closed = False
         self._closing = False
+        self._reply_occurrences: dict[str, int] = {}
+        self._failed_replies: dict[str, str] = {}
 
     def bind_run(self, run_id: str) -> None:
         self._run_id = run_id
@@ -142,6 +158,7 @@ class OutboundReplySession:
                 status=True,
                 priority=force,
             )
+            self._status_started = True
         except Exception as exc:  # noqa: BLE001 - 状态帧失败不改变回复生命周期
             logger.warning("routed_status_enqueue_failed channel=%s error=%s",
                            self._route.channel, type(exc).__name__)
@@ -182,15 +199,29 @@ class OutboundReplySession:
         """
         if not text:
             return
+        finish_status = (
+            self.has_reply_window and self._status_started
+            and not (self._sent or self._closed or self._closing)
+        )
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        delivery_key = self._failed_replies.get(text)
+        if delivery_key is None:
+            occurrence = self._reply_occurrences.get(digest, 0) + 1
+            self._reply_occurrences[digest] = occurrence
+            delivery_key = f"gateway:reply:{self._message_identity}:{digest}:{occurrence}"
+        # Register before any await so cancellation/timeout retries keep the same identity.
+        self._failed_replies[text] = delivery_key
         try:
             command_id = await self._sink.enqueue(
                 channel=self._route.channel,
                 route=self._route,
-                kind=DeliveryKind.TEXT,
+                kind=DeliveryKind.TERMINAL if finish_status else DeliveryKind.TEXT,
                 text=text,
                 message_id=self._message_id,
                 run_id=self._run_id,
                 stream_id=self._stream_id,
+                delivery_key=delivery_key,
+                target_key=self._target_key,
             )
             result = await self._sink.await_result(
                 command_id, timeout_sec=self._wait_sec
@@ -199,6 +230,9 @@ class OutboundReplySession:
             raise ChannelAdapterUnavailable("reply text enqueue failed") from exc
         if result is None or str(result.get("status")) not in ("DELIVERED", "DEGRADED"):
             raise ChannelAdapterUnavailable("reply text not confirmed")
+        self._failed_replies.pop(text, None)
+        if finish_status:
+            self._closed = True
 
     async def fail_receipt(self, text: str, *, delivery_key: str) -> None:
         """终态错误回执：稳定交付键 + TERMINAL，关闭原状态流，不等待 Connector。"""
@@ -215,6 +249,7 @@ class OutboundReplySession:
                     run_id=self._run_id,
                     stream_id=self._stream_id,
                     delivery_key=delivery_key,
+                    target_key=self._target_key,
                     receipt=True,
                 )
             except Exception as exc:  # noqa: BLE001 - 入队失败先做有界重试
@@ -244,6 +279,7 @@ class OutboundReplySession:
             self._closed = True
             return
         self._closing = True
+        delivery_key = f"gateway:finish:{self._message_identity}:{self._run_id or ''}"
         try:
             for attempt in range(FINISH_ATTEMPTS):
                 try:
@@ -254,6 +290,8 @@ class OutboundReplySession:
                         message_id=self._message_id,
                         run_id=self._run_id,
                         stream_id=self._stream_id,
+                        delivery_key=delivery_key,
+                        target_key=self._target_key,
                     )
                     result = await self._sink.await_result(
                         command_id, timeout_sec=self._wait_sec

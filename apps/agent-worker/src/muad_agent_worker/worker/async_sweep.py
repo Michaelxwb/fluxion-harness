@@ -48,6 +48,7 @@ from ..application.task_service import TERMINAL_STATUSES
 from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import TaskExecution
 from ..infrastructure.task_operation_client import TaskOperationError
+from ..infrastructure.wakeup_hint import WakeupListener
 from ..metrics import record_loop_tick
 
 logger = get_logger("muad_agent_worker.worker.async_sweep")
@@ -63,6 +64,7 @@ class AsyncResultSweeper:
         *,
         interval_sec: float,
         batch_size: int = 32,
+        wakeup: WakeupListener | None = None,
     ) -> None:
         if isinstance(batch_size, bool) or batch_size < 1:
             raise ValueError("invalid async result sweep batch size")
@@ -72,6 +74,7 @@ class AsyncResultSweeper:
         self._operations = operations
         self._interval_sec = float(interval_sec)
         self._batch_size = batch_size
+        self._wakeup = wakeup
 
     async def run_forever(self) -> None:
         """独立节拍：单次失败记日志与指标后继续，不杀死循环（同维护循环口径）。"""
@@ -83,7 +86,10 @@ class AsyncResultSweeper:
                 record_loop_tick("worker.async_sweep", "failed")
             else:
                 record_loop_tick("worker.async_sweep", "ok")
-            await asyncio.sleep(self._interval_sec)
+            if self._wakeup is None:
+                await asyncio.sleep(self._interval_sec)
+            else:
+                await self._wakeup.wait(self._interval_sec)
 
     async def sweep(self, *, now: datetime | None = None) -> int:
         """扫一批等待中的执行；返回推进了水位的行数。"""

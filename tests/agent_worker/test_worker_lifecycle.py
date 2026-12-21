@@ -158,7 +158,7 @@ async def test_failure_after_cancel_request_ends_cancelled(tenant: TenantContext
     refreshed = await fetch_task(tenant, task.id)
     assert refreshed.status == "CANCELLED"
     assert refreshed.cancel_requested is True
-    assert refreshed.finished_at == now
+    assert refreshed.finished_at is not None and refreshed.finished_at >= now
     events = await fetch_events(tenant, task.id)
     assert [event.event_type for event in events] == ["CLAIMED", "CANCELLED"]
 

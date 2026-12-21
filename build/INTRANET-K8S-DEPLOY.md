@@ -179,6 +179,35 @@ kubectl -n muad create secret generic muad-connector-external \
   --from-literal=REDIS_URL="redis://:${REDIS_PASSWORD}@${REDIS_SEED}/0" \
   --from-literal=INTERNAL_SERVICE_TOKEN="$INTERNAL_TOKEN" \
   --dry-run=client -o yaml | kubectl apply -f -
+
+# 添加MSSW的对接配置
+cat > ./eap.json <<'JSON'
+{
+    "mssw": {
+        "display_name": "MSSW 智能客服",
+        "issuer": "bce0e2127824dea11cb153bad3ae4512",
+        "audience": "9d7cdc4178c342482b0fb26fa75b8f71",
+        "public_key": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAklKq8iJB1t+GHZm6qpU5ncwca49sPBNKqFAwaYsMm2xOCkARnrfs\nTunagxF3Jp+7hgVfwhf22QmZUPNBacBaGQyDN4gFXbFY7YNBhA/zlEvOeHbLmzJ5\njH1Pzx287EAJiaBoUIBSWMTj7fU1EpQqxma6lkvf/KjS4hbqMcbhq5ksk9dWyxMs\nchNnnQXUKM87NspeVUCZFYgD8l7Zv6Huhtpu4BlqplHc91F66kVEKOa5BDszlDXR\n9KNHbmobD/5pQHqbXyiMLF0jj4o/ibToTNxZIApdsU7FzzQn2doK6MlufV0cW+hB\nTTBJSDAg3rpKJ5gRYAEUR2n9Vdim37uVvQIDAQAB\n-----END RSA PUBLIC KEY-----",
+        "salt": "dxbwzhls2019qflzwcwwyc510zxgwlzm",
+        "identity_keys": [
+            "_id"
+        ],
+        "identity_field_labels": {
+            "_id": "专家 ID"
+        },
+        "channel": "MSSWWEB"
+    }
+}
+JSON
+
+# patch追加到 muad-external 里面
+B64=$(base64 -w0 ./eap.json)
+kubectl -n muad patch secret muad-external --type merge \
+  --patch "{\"data\":{\"EXTERNAL_ASSERTION_PLATFORMS_JSON\":\"${B64}\"}}"
+ 
+# 检查MSSW的对接配置添加成功
+kubectl -n muad get secret muad-external \
+  -o jsonpath='{.data.EXTERNAL_ASSERTION_PLATFORMS_JSON}' | base64 -d | jq .
 ```
 
 `DATABASE_URL` 用 `postgresql+asyncpg://`；两个 Secret 的 `INTERNAL_SERVICE_TOKEN` 与
@@ -204,7 +233,7 @@ REDIS_CLUSTER_SEEDS=<seed1>:6393,<seed2>:6393,<seed3>:6393
   分别监听 `10.74.145.46:6393`（5461–10922）、`10.74.145.46:6394`（0–5460）、
   `10.74.145.47:6393`（10923–16383）。防火墙必须放行 **6 个通告地址**
   （`10.74.145.45/46/47` × `6393/6394`），否则部分 key 无法路由。
-- 服务端版本必须 ≥ 6.2（`XAUTOCLAIM` 下限；内网实测 6.2.18）。
+- 服务端版本必须 ≥ 6.2（`XAUTOCLAIM` 下限；内网实测 6.2.20）。
 - 上线前跑两条只读探针：
   - `python scripts/probe_redis_cluster.py --url "$REDIS_URL" --nodes <6 个通告地址>`：
     地址可达、`redis_mode=cluster`、版本、槽位全覆盖、`maxmemory`/`maxclients`；

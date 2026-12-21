@@ -1,27 +1,14 @@
-"""生成 Fire 并原子提交 Execution 与调度进度（design §3.2.9 / §3.5.2 / §3.5.3 / §3.5.11）。
+"""按统一 OccurrencePlan 原子写入全部 Fire/Execution/事件并推进调度进度。
 
-调用方（`SchedulerLoop`）已经完成锁外的工作：短事务选出 due Schedule、读当前 Revision、
-按 `(next_fire_at, tenant_id)` 计算 occurrence、在事务外做 Admission 与设置解析。本模块只在
-同一个事务里写锁内事实：
+固定事务顺序（design §3.6 FEAT-06/07）：
 
-0. **DST 不是一条独立分支**：`next_fire_at` 是 UTC 指针，经 `astimezone` 还原必然是存在的本地
-   时刻，gap 只可能出现在「本地计划槽」的遍历里。`recurrence` 把 gap/second-fold 作为本次计划的
-   `dst_events` 与 `slots_consumed` 一起给出，本模块在同一事务里写 SCHEDULE 事件并按本地槽计数
-   —— 与设计 §3.5.2 的 gap 分支等价，且绝不伪造 Fire。
-1. **occurrence 身份是 `(tenant_id, schedule_id, scheduled_at)`**；`revision` 是 Fire 的属性。
-   `INSERT ... ON CONFLICT (uq_schedule_fire_occurrence) DO NOTHING`，冲突=已处理，绝不建第二个
-   Execution；冲突时只把扫描指针前移（该 occurrence 的计数早就结过了）。
-2. **Execution 幂等键**来自 `recurrence.execution_key`（固定 UTC、微秒、`Z` 结尾）；冲突=已存在，
-   Fire 关联已有的 Execution，不重复执行。
-3. 进度只写 `next_fire_at / occurrence_count / last_fire_at`；`config_version` 只随配置变更，
-   Scheduler 的推进绝不碰它（否则待确认 Draft 会被正常触发打失效）。
-4. 跳过与失败都留台账：Fire 行 + 实体事件，没有静默丢弃。
-5. 同一事务保证不会出现「Fire 有 Execution 却无关联」或「Execution 无 Fire」：非
-   SKIPPED/FAILED_ADMISSION 的 Fire 一定有 Execution。
-
-锁序：Schedule（调用方已 `FOR UPDATE` 持有）→ Fire → root Execution → 事件。Fire 创建时执行树
-还不存在，因此这里不取 operation/Parent/Child 锁；`task_events` 按 SCHEDULE→FIRE→EXECUTION
-顺序取实体锁，与全局锁序一致。网络（Admission/设置）一律在锁外，锁内不做任何 IO。
+1. 锁定 Schedule 行（`FOR UPDATE`）；
+2. 用新 SQL 语句取得锁后 PG 时间并复核现有栅栏（status/revision/原指针；租约列由后续任务叠加）；
+3. 涉及 FIRE 条目时，在任何业务写入前完成权威配额（含用户 advisory 锁）与重叠判定；
+4. 预检拒绝但锁内已允许时，零业务写入退出并返回 `PRECHECK_RACED_ALLOW`（保留 claim 给调用方）；
+5. 确定结果后统一写全部 Fire/Execution/事件，一次更新 `occurrence_count`/指针；
+6. Fire 或 Execution 的非预期唯一键冲突整计划回滚；调用方在短事务中重读权威状态，
+   仅原状态全部匹配才标记 `NEEDS_ATTENTION(FIRE_CONFLICT)`，否则按 superseded 丢弃。
 """
 
 from __future__ import annotations
@@ -29,15 +16,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any, Final
 from zoneinfo import ZoneInfo
 
-from muad_agent_core.calendar import CalendarUnavailable, WorkdayCalendar
 from muad_contracts import (
     AgentTurnPayload,
     ConcurrencyPolicy,
-    DstResolution,
     FireStatus,
     RecurrenceKind,
     ReminderPayload,
@@ -54,73 +39,143 @@ from muad_contracts import (
 )
 from muad_contracts.platform_settings import TaskSettings
 from muad_logging import get_logger
-from sqlalchemy import false, func, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import insert, select, text, true
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..application.schedule_admission import (
-    AdmissionOutcome,
-    execution_snapshot_columns,
-    record_admission_failure,
+from ..application.schedule_admission import AdmissionError, AdmissionOutcome, execution_snapshot_columns
+from ..application.schedule_quota import (
+    ScheduleQuota,
+    admit_fire,
 )
-from ..application.schedule_quota import ScheduleQuota, admit_fire
 from ..application.task_events import EntityType, TaskEventSeed, TaskEventType, append_events
 from ..application.task_service import INITIAL_PRIORITY
+from ..infrastructure.db_clock import database_now
 from ..infrastructure.models.task import (
     ScheduleFire,
     TaskExecution,
     TaskSchedule,
     TaskScheduleRevision,
 )
-from ..metrics import SCHEDULE_FIRE_DUPLICATE_METRIC, increment
-from .recurrence import OccurrencePlan, PlanAction, execution_key, to_utc
+from ..metrics import (
+    SCHEDULE_FIRE_DUPLICATE_METRIC,
+    SCHEDULE_FIRE_LEASE_LOST_METRIC,
+    SCHEDULE_INVALID_STATE_METRIC,
+    SCHEDULE_PRECHECK_RACED_METRIC,
+    increment,
+    record_label,
+    structured_log_fields,
+)
+from .recurrence import (
+    OccurrencePlan,
+    PlanEntry,
+    PlanOutcome,
+    execution_key,
+    to_utc,
+)
 
 logger = get_logger(__name__)
-
-#: 阻断集（`SKIP_IF_RUNNING` 的 Fire 创建）：**全部非终态根执行，含 QUEUED**。占槽集在 claim
-#: 侧不含 QUEUED（避免候选自己挡自己），两套集合不同，不能合并成一个常量。
-BLOCKING_ROOT_STATUSES: Final = (
-    str(TaskStatus.QUEUED),
-    str(TaskStatus.RUNNING),
-    str(TaskStatus.WAITING_EXTERNAL),
-    str(TaskStatus.WAITING_HUMAN),
-)
 
 #: 连续多少次临时准入失败才把 CRON 升级到 `NEEDS_ATTENTION`（design §3.5.5 的「连续 N 次」）。
 #: 永久错误立即升级；这里防的是网络抖动把用户任务直接判死。
 TRANSIENT_FAILURES_BEFORE_ATTENTION: Final = 5
 
-@dataclass(frozen=True, slots=True)
-class FireOutcome:
-    """一次 occurrence 的处理结果；`status` 为空表示没有写 Fire（DST gap）。"""
+#: 写事务结果：正常落库 / 预检竞争恢复允许（零写入退出）/ 权威状态已变化 / 租约失效。
+WRITE_FIRE_WRITTEN: Final = "WRITTEN"
+PRECHECK_RACED_ALLOW: Final = "PRECHECK_RACED_ALLOW"
+WRITE_FIRE_SUPERSEDED: Final = "SUPERSEDED"
+WRITE_FIRE_LEASE_LOST: Final = "LEASE_LOST"
 
-    action: PlanAction
-    status: FireStatus | None = None
-    fire_id: uuid.UUID | None = None
+FIRE_CONFLICT_REASON: Final = "FIRE_CONFLICT"
+
+
+class FireConflict(RuntimeError):
+    """Fire 或 Execution 非预期唯一键冲突：整计划必须回滚后重读权威状态。"""
+
+    def __init__(self, target: str) -> None:
+        self.target = target
+        super().__init__(f"{target} uniqueness conflict")
+
+
+@dataclass(frozen=True, slots=True)
+class WrittenFire:
+    """一条已写入的 Fire 台账结果。"""
+
+    entry: PlanEntry
+    fire_id: uuid.UUID
+    status: FireStatus
     execution_id: uuid.UUID | None = None
-    misfire: bool = False
-    #: 跳过原因（封闭 `SkipReason`）：指标按它分档，原始指令/参数不进 label。
     skip_reason: SkipReason | None = None
-    #: 准入失败的目录错误码（`config/api-messages.yaml` 的稳定码）：同样是有界 label。
     admission_error_code: str | None = None
 
 
-def occurrence_workday(
-    plan: OccurrencePlan, revision: TaskScheduleRevision, workday_calendar: str
-) -> bool | None:
-    """本次 occurrence 的本地日期是否工作日；日历不可用返回 None（调用方 fail-closed）。"""
-    local_date = _scheduled_at(plan).astimezone(ZoneInfo(revision.timezone)).date()
-    try:
-        return WorkdayCalendar(workday_calendar).is_workday(local_date)
-    except CalendarUnavailable:
-        return None
+@dataclass(frozen=True, slots=True)
+class FireOutcome:
+    """一次 write_fire 的汇总结果（计划最多含一个 FIRE 执行）。"""
+
+    result: str = WRITE_FIRE_WRITTEN
+    fires: tuple[WrittenFire, ...] = ()
+    execution_id: uuid.UUID | None = None
+    claimed_lease_token: str | None = None
+
+
+def _entry_skip_reason(entry: PlanEntry) -> SkipReason:
+    if entry.outcome is PlanOutcome.MISFIRE:
+        return SkipReason.MISFIRE
+    if entry.outcome is PlanOutcome.NON_WORKDAY:
+        return SkipReason.NON_WORKDAY
+    if entry.outcome is PlanOutcome.CALENDAR_UNAVAILABLE:
+        return SkipReason.CALENDAR_UNAVAILABLE
+    raise ValueError(f"FIRE entry has no fixed skip reason: {entry.outcome}")
+
+
+def _checked_lease_lost(
+    schedule: TaskSchedule, *, revision_id: uuid.UUID, lease_token: str, checked_at: datetime
+) -> bool:
+    if _lease_matches(schedule, lease_token=lease_token, at=checked_at):
+        return False
+    _record_lease_lost(
+        schedule,
+        revision_id=revision_id,
+        lease_token=lease_token,
+        reason="AUTHORITY_RECHECK",
+    )
+    return True
+
+
+async def _authoritative_skip(
+    session: AsyncSession,
+    *,
+    schedule: TaskSchedule,
+    revision: TaskScheduleRevision,
+    entry: PlanEntry,
+    policy: SchedulePolicy,
+    quota: ScheduleQuota,
+) -> tuple[SkipReason | None, datetime | None]:
+    """任何业务写入前完成权威配额（含 advisory 锁）与重叠判定；返回 PG 检查时间。"""
+    decision = await admit_fire(
+        session,
+        schedule=schedule,
+        revision=revision,
+        scheduled_at=to_utc(entry.scheduled_at),
+        quota=quota,
+        check_overlap=policy.concurrency_policy is ConcurrencyPolicy.SKIP_IF_RUNNING,
+    )
+    checked_at = decision.checked_at
+    if not decision.allowed:
+        return SkipReason.QUOTA, checked_at
+    if decision.overlap_blocked:
+        return SkipReason.OVERLAP, checked_at
+    return None, checked_at
 
 
 async def write_fire(
     session: AsyncSession,
     *,
-    schedule: TaskSchedule,
+    schedule_id: uuid.UUID,
+    tenant_id: str,
     revision: TaskScheduleRevision,
+    expected_next_fire_at: datetime | None,
     policy: SchedulePolicy,
     plan: OccurrencePlan,
     now: datetime,
@@ -129,419 +184,472 @@ async def write_fire(
     task_defaults: TaskSettings,
     workday_calendar: str = "CN",
     deadline_at: datetime | None = None,
+    lease_token: str,
+    precheck_reason: SkipReason | None = None,
+    lease_sec: int = 0,
+    claim_token: str | None = None,
 ) -> FireOutcome:
-    """在一个事务里写入本次 occurrence 的全部事实；调用方负责提交/回滚。
+    """在一个事务里写入整份计划；调用方负责提交/回滚。"""
+    schedule = await session.scalar(
+        select(TaskSchedule)
+        .where(
+            TaskSchedule.id == schedule_id,
+            TaskSchedule.tenant_id == tenant_id,
+        )
+        .with_for_update()
+    )
+    if schedule is None:
+        logger.info(
+            "schedule_fire_superseded",
+            extra=structured_log_fields(schedule_id=str(schedule_id), tenant_id=tenant_id),
+        )
+        return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
+    if not _base_fence_matches(
+        schedule,
+        revision_id=revision.id,
+        expected_next_fire_at=expected_next_fire_at,
+    ):
+        logger.info(
+            "schedule_fire_superseded",
+            extra=structured_log_fields(
+                schedule_id=str(schedule.id),
+                tenant_id=schedule.tenant_id,
+                revision_id=str(revision.id),
+                reason="FENCE_MISMATCH",
+            ),
+        )
+        return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
 
-    `admission` 只在 `plan.action is FIRE` 时给出，且必须来自锁外的一次性解析。
-    """
-    await _append_dst_events(session, schedule, plan, now)
-    if policy.workday_only and plan.action is PlanAction.FIRE:
-        local_date = _scheduled_at(plan).astimezone(ZoneInfo(revision.timezone)).date()
-        workday = occurrence_workday(plan, revision, workday_calendar)
-        if workday is None:
-            logger.warning(
-                "schedule_calendar_unavailable",
-                extra={"schedule_id": str(schedule.id), "region": workday_calendar},
+    fire_entry = plan.fire_entry
+    fire_skip_reason: SkipReason | None = None
+    admission_error: AdmissionError | None = None
+    checked_at: datetime | None = None
+    if fire_entry is not None and precheck_reason is not None:
+        denied, checked_at = await _authoritative_skip(
+            session,
+            schedule=schedule,
+            revision=revision,
+            entry=fire_entry,
+            policy=policy,
+            quota=quota,
+        )
+        if checked_at is not None:
+            if lease_token:
+                if _checked_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    checked_at=checked_at,
+                ):
+                    return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+            elif _active_lease_held(schedule, checked_at):
+                return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
+        if denied is None:
+            increment(SCHEDULE_PRECHECK_RACED_METRIC)
+            logger.info(
+                "schedule_precheck_raced",
+                extra=structured_log_fields(
+                    tenant_id=schedule.tenant_id,
+                    schedule_id=str(schedule.id),
+                    reason=str(precheck_reason),
+                ),
             )
-        if not workday:
-            return await _write_skipped_non_workday(
+            if lease_token:
+                return FireOutcome(result=PRECHECK_RACED_ALLOW)
+            if not claim_token or lease_sec <= 0:
+                raise ValueError(
+                    "precheck raced allow needs a claim token and lease budget"
+                )
+            await session.execute(
+                text(
+                    "UPDATE task.task_schedule "
+                    "SET fire_lease_owner = :token, "
+                    "fire_lease_until = statement_timestamp() + "
+                    "(CAST(:lease_sec AS bigint) * interval '1 second') "
+                    "WHERE id = :schedule_id AND tenant_id = :tenant_id"
+                ),
+                {
+                    "token": claim_token,
+                    "lease_sec": lease_sec,
+                    "schedule_id": schedule.id,
+                    "tenant_id": schedule.tenant_id,
+                },
+            )
+            return FireOutcome(
+                result=PRECHECK_RACED_ALLOW, claimed_lease_token=claim_token
+            )
+        fire_skip_reason = denied
+    elif fire_entry is not None and admission is not None and admission.accepted:
+        denied, checked_at = await _authoritative_skip(
+            session,
+            schedule=schedule,
+            revision=revision,
+            entry=fire_entry,
+            policy=policy,
+            quota=quota,
+        )
+        if checked_at is not None:
+            if lease_token:
+                if _checked_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    checked_at=checked_at,
+                ):
+                    return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+            elif _active_lease_held(schedule, checked_at):
+                return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
+        if denied is not None:
+            fire_skip_reason = denied
+    else:
+        # 非 FIRE 计划或准入失败没有权威配额查询：单独取锁后 PG 时间复核租约。
+        lock_checked_at = await database_now(session)
+        if lease_token:
+            if not _lease_matches(
+                schedule, lease_token=lease_token, at=lock_checked_at
+            ):
+                _record_lease_lost(
+                    schedule,
+                    revision_id=revision.id,
+                    lease_token=lease_token,
+                    reason="LOCK_FENCE",
+                )
+                return FireOutcome(result=WRITE_FIRE_LEASE_LOST)
+        elif _active_lease_held(schedule, lock_checked_at):
+            return FireOutcome(result=WRITE_FIRE_SUPERSEDED)
+        if fire_entry is not None:
+            if admission is None:
+                raise ValueError("a FIRE plan requires an admission outcome or precheck reason")
+            admission_error = admission.error
+            if admission_error is None:  # pragma: no cover
+                raise ValueError("an admission failure requires an error")
+
+    event_seeds: list[TaskEventSeed] = []
+    for event in plan.dst_events:
+        event_seeds.append(
+            _schedule_event(
+                schedule,
+                TaskEventType(event.type.value),
+                {"local_date": event.local_date, "local_time": event.local_time},
+                now,
+            )
+        )
+
+    prepared: list[
+        tuple[
+            PlanEntry,
+            uuid.UUID,
+            ScheduleFire | None,
+            FireStatus,
+            SkipReason | None,
+            AdmissionError | None,
+        ]
+    ] = []
+    for entry in plan.entries:
+        if entry.outcome is PlanOutcome.FIRE:
+            if admission_error is not None:
+                status = FireStatus.FAILED_ADMISSION
+                skip_reason: SkipReason | None = None
+                error: AdmissionError | None = admission_error
+            elif fire_skip_reason is not None:
+                status = FireStatus.SKIPPED
+                skip_reason = fire_skip_reason
+                error = None
+            else:
+                status = FireStatus.CREATED
+                skip_reason = None
+                error = None
+        else:
+            status = FireStatus.SKIPPED
+            skip_reason = _entry_skip_reason(entry)
+            error = None
+        if status is FireStatus.CREATED:
+            prepared.append((entry, uuid.uuid4(), None, status, skip_reason, error))
+            continue
+        fire = await _insert_fire(
+            session,
+            schedule=schedule,
+            revision_id=revision.id,
+            entry=entry,
+            status=status,
+            now=now,
+            skip_reason=skip_reason,
+            admission_error_code=None if error is None else error.code,
+        )
+        prepared.append((entry, fire.id, fire, status, skip_reason, error))
+
+    written: list[WrittenFire] = []
+    execution_id: uuid.UUID | None = None
+    new_entities: set[tuple[str, EntityType, uuid.UUID]] = set()
+    for entry, fire_id, fire_row, status, skip_reason, error in prepared:
+        if status is FireStatus.CREATED:
+            assert admission is not None
+            inserted_execution_id, execution_trace_id = await _insert_execution(
                 session,
                 schedule=schedule,
                 revision=revision,
-                plan=plan,
+                entry=entry,
+                fire_id=fire_id,
                 now=now,
-                local_date=local_date,
-                reason=(
-                    SkipReason.NON_WORKDAY
-                    if workday is False
-                    else SkipReason.CALENDAR_UNAVAILABLE
-                ),
+                admission=admission,
+                task_defaults=task_defaults,
+                deadline_at=deadline_at,
             )
-    if plan.action is PlanAction.MISFIRE:
-        return await _write_misfire(
-            session, schedule=schedule, revision=revision, plan=plan, now=now
-        )
-    if plan.action is not PlanAction.FIRE:
-        raise ValueError(f"unsupported occurrence plan: {plan.action}")
+            execution_id = inserted_execution_id
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire_id))
+            new_entities.add(
+                (schedule.tenant_id, EntityType.EXECUTION, inserted_execution_id)
+            )
+            event_seeds.extend(
+                [
+                    TaskEventSeed(
+                        tenant_id=schedule.tenant_id,
+                        entity_type=EntityType.FIRE,
+                        entity_id=fire_id,
+                        event_type=TaskEventType.EXECUTION_CREATED,
+                        payload={
+                            "execution_id": str(inserted_execution_id),
+                            "scheduled_at": _iso(entry.scheduled_at),
+                            "schedule_revision_id": str(revision.id),
+                        },
+                        occurred_at=now,
+                    ),
+                    TaskEventSeed(
+                        tenant_id=schedule.tenant_id,
+                        entity_type=EntityType.EXECUTION,
+                        entity_id=inserted_execution_id,
+                        event_type=TaskEventType.QUEUED,
+                        payload={
+                            "schedule_id": str(schedule.id),
+                            "scheduled_at": _iso(entry.scheduled_at),
+                        },
+                        trace_id=execution_trace_id,
+                        occurred_at=now,
+                    ),
+                ]
+            )
+            written.append(
+                WrittenFire(
+                    entry=entry,
+                    fire_id=fire_id,
+                    status=FireStatus.EXECUTION_CREATED,
+                    execution_id=inserted_execution_id,
+                )
+            )
+        elif status is FireStatus.FAILED_ADMISSION:
+            assert error is not None and fire_row is not None
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire_row.id))
+            event_seeds.append(
+                TaskEventSeed(
+                    tenant_id=schedule.tenant_id,
+                    entity_type=EntityType.FIRE,
+                    entity_id=fire_row.id,
+                    event_type=TaskEventType.FAILED_ADMISSION,
+                    payload={
+                        "admission_error_code": error.code,
+                        "permanent": error.permanent,
+                        "repair": error.repair,
+                        "scheduled_at": _iso(entry.scheduled_at),
+                    },
+                    occurred_at=now,
+                )
+            )
+            written.append(
+                WrittenFire(
+                    entry=entry,
+                    fire_id=fire_row.id,
+                    status=FireStatus.FAILED_ADMISSION,
+                    admission_error_code=error.code,
+                )
+            )
+        else:
+            assert skip_reason is not None and fire_row is not None
+            new_entities.add((schedule.tenant_id, EntityType.FIRE, fire_row.id))
+            payload: dict[str, Any] = {
+                "skip_reason": str(skip_reason),
+                "scheduled_at": _iso(entry.scheduled_at),
+                "missed_count": entry.missed_count,
+            }
+            if entry.outcome in (
+                PlanOutcome.NON_WORKDAY,
+                PlanOutcome.CALENDAR_UNAVAILABLE,
+            ):
+                payload["local_date"] = (
+                    entry.scheduled_at.astimezone(ZoneInfo(revision.timezone))
+                    .date()
+                    .isoformat()
+                )
+            event_seeds.append(
+                TaskEventSeed(
+                    tenant_id=schedule.tenant_id,
+                    entity_type=EntityType.FIRE,
+                    entity_id=fire_row.id,
+                    event_type=TaskEventType.SKIPPED,
+                    payload=payload,
+                    occurred_at=now,
+                )
+            )
+            written.append(
+                WrittenFire(
+                    entry=entry,
+                    fire_id=fire_row.id,
+                    status=FireStatus.SKIPPED,
+                    skip_reason=skip_reason,
+                )
+            )
 
-    return await _write_due(
-        session,
-        schedule=schedule,
-        revision=revision,
-        policy=policy,
-        plan=plan,
-        now=now,
-        admission=admission,
-        quota=quota,
-        task_defaults=task_defaults,
-        deadline_at=deadline_at,
-    )
-
-
-async def _write_misfire(
-    session: AsyncSession,
-    *,
-    schedule: TaskSchedule,
-    revision: TaskScheduleRevision,
-    plan: OccurrencePlan,
-    now: datetime,
-) -> FireOutcome:
-    """错过区间聚合成一条 `SKIPPED(MISFIRE)`：`missed_count` 只记**额外**次数。"""
-    fire = await _insert_fire(
-        session,
-        schedule=schedule,
-        revision_id=revision.id,
-        plan=plan,
-        status=FireStatus.SKIPPED,
-        now=now,
-        skip_reason=SkipReason.MISFIRE,
-        missed_count=plan.missed_count,
-    )
-    if fire is None:
-        _advance_conflict(schedule, plan=plan, revision=revision, now=now)
-        return FireOutcome(action=plan.action)
-    await _append_fire_event(
-        session,
-        schedule=schedule,
-        fire_id=fire.id,
-        event_type=TaskEventType.SKIPPED,
-        payload={
-            "skip_reason": str(SkipReason.MISFIRE),
-            "missed_count": plan.missed_count,
-            "scheduled_at": _iso(plan.scheduled_at),
-        },
-        now=now,
-    )
-    _advance(
-        schedule,
-        plan=plan,
-        now=now,
-        last_fire_at=None,
-        end_reason=_end_reason(plan, revision),
-    )
-    logger.warning(
-        "schedule_fire_misfire",
-        extra={
-            "tenant_id": schedule.tenant_id,
-            "schedule_id": str(schedule.id),
-            "scheduled_at": _iso(plan.scheduled_at),
-            "missed_count": plan.missed_count,
-        },
-    )
-    return FireOutcome(
-        action=plan.action,
-        status=FireStatus.SKIPPED,
-        fire_id=fire.id,
-        misfire=True,
-        skip_reason=SkipReason.MISFIRE,
-    )
-
-
-async def _write_skipped_non_workday(
-    session: AsyncSession,
-    *,
-    schedule: TaskSchedule,
-    revision: TaskScheduleRevision,
-    plan: OccurrencePlan,
-    now: datetime,
-    local_date: date,
-    reason: SkipReason,
-) -> FireOutcome:
-    fire = await _insert_fire(
-        session,
-        schedule=schedule,
-        revision_id=revision.id,
-        plan=plan,
-        status=FireStatus.SKIPPED,
-        now=now,
-        skip_reason=reason,
-    )
-    if fire is None:
-        _advance_conflict(schedule, plan=plan, revision=revision, now=now)
-        return FireOutcome(action=plan.action, status=FireStatus.SKIPPED, skip_reason=reason)
-    await _append_fire_event(
-        session,
-        schedule=schedule,
-        fire_id=fire.id,
-        event_type=TaskEventType.SKIPPED,
-        payload={
-            "skip_reason": str(reason),
-            "scheduled_at": _iso(plan.scheduled_at),
-            "local_date": local_date.isoformat(),
-        },
-        now=now,
-    )
-    _advance(
-        schedule,
-        plan=plan,
-        now=now,
-        last_fire_at=None,
-        end_reason=_end_reason(plan, revision),
-    )
-    logger.info(
-        "schedule_fire_skipped_workday",
-        extra={
-            "tenant_id": schedule.tenant_id,
-            "schedule_id": str(schedule.id),
-            "local_date": local_date.isoformat(),
-            "skip_reason": str(reason),
-        },
-    )
-    return FireOutcome(action=plan.action, status=FireStatus.SKIPPED, fire_id=fire.id, skip_reason=reason)
-
-
-async def _write_due(
-    session: AsyncSession,
-    *,
-    schedule: TaskSchedule,
-    revision: TaskScheduleRevision,
-    policy: SchedulePolicy,
-    plan: OccurrencePlan,
-    now: datetime,
-    admission: AdmissionOutcome | None,
-    quota: ScheduleQuota,
-    task_defaults: TaskSettings,
-    deadline_at: datetime | None,
-) -> FireOutcome:
-    """FIRE 计划：准入失败 → 配额 → 并发策略 → Execution，顺序固定（design §3.2.9）。"""
-    if admission is None:
-        raise ValueError("a FIRE plan requires an admission outcome")
-    if not admission.accepted:
-        return await _write_admission_failure(
-            session, schedule=schedule, revision=revision, plan=plan, now=now, admission=admission
-        )
-    decision = await admit_fire(
-        session,
-        schedule=schedule,
-        revision=revision,
-        scheduled_at=to_utc(_scheduled_at(plan)),
-        quota=quota,
-    )
-    if not decision.allowed:
-        return await _write_skip(
+    if admission_error is not None:
+        await _apply_admission_failure(
             session,
             schedule=schedule,
             revision=revision,
             plan=plan,
+            error=admission_error,
+            fire_entry=fire_entry,
+            event_seeds=event_seeds,
             now=now,
-            reason=SkipReason.QUOTA,
-            payload={"denied_by": decision.denied_by, "used": decision.used, "limit": decision.limit},
         )
-    if policy.concurrency_policy is ConcurrencyPolicy.SKIP_IF_RUNNING and await _has_blocking_root(
-        session, schedule
-    ):
-        return await _write_skip(
-            session,
-            schedule=schedule,
-            revision=revision,
+    else:
+        _apply_success_progress(
+            schedule,
             plan=plan,
+            execution_entry=next(
+                (
+                    entry
+                    for entry, _fire_id, _fire, status, _skip, _error in prepared
+                    if status is FireStatus.CREATED
+                ),
+                None,
+            ),
             now=now,
-            reason=SkipReason.OVERLAP,
-            payload={"concurrency_policy": str(policy.concurrency_policy)},
         )
-    return await _write_execution(
-        session,
-        schedule=schedule,
-        revision=revision,
-        plan=plan,
-        now=now,
-        admission=admission,
-        task_defaults=task_defaults,
-        deadline_at=deadline_at,
-    )
 
-
-async def _write_skip(
-    session: AsyncSession,
-    *,
-    schedule: TaskSchedule,
-    revision: TaskScheduleRevision,
-    plan: OccurrencePlan,
-    now: datetime,
-    reason: SkipReason,
-    payload: dict[str, Any],
-) -> FireOutcome:
-    """写一条 `SKIPPED(reason)` Fire 台账；不创建 Execution。"""
-    fire = await _insert_fire(
-        session,
-        schedule=schedule,
-        revision_id=revision.id,
-        plan=plan,
-        status=FireStatus.SKIPPED,
-        now=now,
-        skip_reason=reason,
-    )
-    if fire is None:
-        _advance_conflict(schedule, plan=plan, revision=revision, now=now)
-        return FireOutcome(action=plan.action)
-    await _append_fire_event(
-        session,
-        schedule=schedule,
-        fire_id=fire.id,
-        event_type=TaskEventType.SKIPPED,
-        payload={
-            "skip_reason": str(reason),
-            "scheduled_at": _iso(plan.scheduled_at),
-            **{key: value for key, value in payload.items() if value is not None},
-        },
-        now=now,
-    )
-    _advance(schedule, plan=plan, now=now, last_fire_at=None, end_reason=_end_reason(plan, revision))
-    logger.warning(
-        "schedule_fire_skipped",
-        extra={
-            "tenant_id": schedule.tenant_id,
-            "schedule_id": str(schedule.id),
-            "scheduled_at": _iso(plan.scheduled_at),
-            "skip_reason": str(reason),
-        },
-    )
+    await _log_plan_entries(schedule, plan, revision, now)
+    await append_events(session, event_seeds, new_entities=tuple(new_entities))
     return FireOutcome(
-        action=plan.action, status=FireStatus.SKIPPED, fire_id=fire.id, skip_reason=reason
-    )
-
-
-async def _write_execution(
-    session: AsyncSession,
-    *,
-    schedule: TaskSchedule,
-    revision: TaskScheduleRevision,
-    plan: OccurrencePlan,
-    now: datetime,
-    admission: AdmissionOutcome,
-    task_defaults: TaskSettings,
-    deadline_at: datetime | None,
-) -> FireOutcome:
-    """Fire `EXECUTION_CREATED` + 冻结 Execution + 进度推进，同一事务。"""
-    fire = await _insert_fire(
-        session,
-        schedule=schedule,
-        revision_id=revision.id,
-        plan=plan,
-        status=FireStatus.CREATED,
-        now=now,
-        dst_resolution=plan.dst_resolution,
-    )
-    if fire is None:
-        _advance_conflict(schedule, plan=plan, revision=revision, now=now)
-        return FireOutcome(action=plan.action)
-    execution_id = await _insert_execution(
-        session,
-        schedule=schedule,
-        revision=revision,
-        plan=plan,
-        fire_id=fire.id,
-        now=now,
-        admission=admission,
-        task_defaults=task_defaults,
-        deadline_at=deadline_at,
-    )
-    # 循环 FK（fire.execution_id ↔ execution.schedule_fire_id）不是 DEFERRABLE：先落 Execution
-    # 再回填 Fire，两步都在同一事务里。
-    fire.execution_id = execution_id
-    fire.status = str(FireStatus.EXECUTION_CREATED)
-    fire.update_time = now
-    await append_events(
-        session,
-        [
-            TaskEventSeed(
-                tenant_id=schedule.tenant_id,
-                entity_type=EntityType.FIRE,
-                entity_id=fire.id,
-                event_type=TaskEventType.EXECUTION_CREATED,
-                payload={
-                    "execution_id": str(execution_id),
-                    "scheduled_at": _iso(plan.scheduled_at),
-                    "schedule_revision_id": str(revision.id),
-                },
-                occurred_at=now,
-            ),
-            TaskEventSeed(
-                tenant_id=schedule.tenant_id,
-                entity_type=EntityType.EXECUTION,
-                entity_id=execution_id,
-                event_type=TaskEventType.QUEUED,
-                payload={"schedule_id": str(schedule.id), "scheduled_at": _iso(plan.scheduled_at)},
-                occurred_at=now,
-            ),
-        ],
-    )
-    _advance(
-        schedule,
-        plan=plan,
-        now=now,
-        last_fire_at=to_utc(_scheduled_at(plan)),
-        end_reason=_end_reason(plan, revision),
-    )
-    return FireOutcome(
-        action=plan.action,
-        status=FireStatus.EXECUTION_CREATED,
-        fire_id=fire.id,
+        result=WRITE_FIRE_WRITTEN,
+        fires=tuple(written),
         execution_id=execution_id,
     )
 
 
-async def _write_admission_failure(
+def _base_fence_matches(
+    schedule: TaskSchedule,
+    *,
+    revision_id: uuid.UUID,
+    expected_next_fire_at: datetime | None,
+) -> bool:
+    return bool(
+        schedule.status == str(ScheduleStatus.ACTIVE)
+        and not schedule.is_deleted
+        and schedule.current_revision_id == revision_id
+        and schedule.next_fire_at == expected_next_fire_at
+    )
+
+
+def _active_lease_held(schedule: TaskSchedule, at: datetime) -> bool:
+    return bool(
+        schedule.fire_lease_owner
+        and schedule.fire_lease_until is not None
+        and schedule.fire_lease_until > at
+    )
+
+
+def _lease_matches(schedule: TaskSchedule, *, lease_token: str, at: datetime) -> bool:
+    return bool(
+        schedule.fire_lease_owner == lease_token
+        and schedule.fire_lease_until is not None
+        and schedule.fire_lease_until > at
+    )
+
+
+def _record_lease_lost(
+    schedule: TaskSchedule, *, revision_id: uuid.UUID, lease_token: str, reason: str
+) -> None:
+    increment(SCHEDULE_FIRE_LEASE_LOST_METRIC)
+    logger.warning(
+        "schedule_fire_lease_lost",
+        extra=structured_log_fields(
+            tenant_id=schedule.tenant_id,
+            schedule_id=str(schedule.id),
+            revision_id=str(revision_id),
+            reason=reason,
+        ),
+    )
+
+
+def _clear_lease(schedule: TaskSchedule) -> None:
+    schedule.fire_lease_owner = None
+    schedule.fire_lease_until = None
+
+
+def _apply_success_progress(
+    schedule: TaskSchedule,
+    *,
+    plan: OccurrencePlan,
+    execution_entry: PlanEntry | None,
+    now: datetime,
+) -> None:
+    schedule.occurrence_count += plan.slots_consumed
+    schedule.update_time = now
+    _clear_lease(schedule)
+    if execution_entry is not None:
+        schedule.last_fire_at = to_utc(execution_entry.scheduled_at)
+    if plan.end_reason is not None:
+        schedule.status = str(ScheduleStatus.ENDED)
+        schedule.end_reason = str(plan.end_reason)
+        schedule.ended_at = now
+        schedule.next_fire_at = None
+        return
+    if plan.next_fire_at is None:
+        raise ValueError("an occurrence plan without a next pointer must carry an end reason")
+    schedule.next_fire_at = plan.next_fire_at
+
+
+async def _apply_admission_failure(
     session: AsyncSession,
     *,
     schedule: TaskSchedule,
     revision: TaskScheduleRevision,
     plan: OccurrencePlan,
+    error: AdmissionError,
+    fire_entry: PlanEntry | None,
+    event_seeds: list[TaskEventSeed],
     now: datetime,
-    admission: AdmissionOutcome,
-) -> FireOutcome:
-    """准入失败：Fire `FAILED_ADMISSION`，绝不建「假执行」的 Execution。
-
-    - 永久错误：CRON `NEEDS_ATTENTION`，ONCE `ENDED(ADMISSION_FAILED)`；
-    - 临时错误：CRON 继续下一次 occurrence，连续失败达阈值才 `NEEDS_ATTENTION`；
-      ONCE 的有界重试只发生在锁外的那一次 Admission 内，重试仍失败即
-      `ENDED(ADMISSION_FAILED)`——Fire 落库后不再有第二条 Fire 或补建 Execution。
-    """
-    error = admission.error
-    if error is None:  # pragma: no cover - accepted outcome 不走这里
-        raise ValueError("an admission failure requires an error")
+) -> None:
     is_once = revision.recurrence_kind == RecurrenceKind.ONCE.value
-    fire = await _insert_fire(
-        session,
-        schedule=schedule,
-        revision_id=revision.id,
-        plan=plan,
-        status=FireStatus.FAILED_ADMISSION,
-        now=now,
-        admission_error_code=error.code,
-    )
-    if fire is None:
-        _advance_conflict(schedule, plan=plan, revision=revision, now=now)
-        return FireOutcome(action=plan.action)
-    await record_admission_failure(
-        session, fire=fire, schedule=schedule, error=error, is_once=is_once, moment=now
-    )
-    events = [
-        TaskEventSeed(
-            tenant_id=schedule.tenant_id,
-            entity_type=EntityType.FIRE,
-            entity_id=fire.id,
-            event_type=TaskEventType.FAILED_ADMISSION,
-            payload={
-                "admission_error_code": error.code,
-                "permanent": error.permanent,
-                "repair": error.repair,
-                "scheduled_at": _iso(plan.scheduled_at),
-            },
-            occurred_at=now,
-        )
-    ]
+    schedule.occurrence_count += plan.slots_consumed
+    schedule.update_time = now
+    _clear_lease(schedule)
+    scheduled_at = _iso(fire_entry.scheduled_at if fire_entry is not None else None)
     if is_once:
-        events.append(
-            await _end_once_on_admission_failure(session, schedule=schedule, code=error.code, now=now)
+        schedule.status = str(ScheduleStatus.ENDED)
+        schedule.end_reason = str(ScheduleEndReason.ADMISSION_FAILED)
+        schedule.ended_at = now
+        schedule.next_fire_at = None
+        schedule.attention_reason = None
+        schedule.attention_since = None
+        event_seeds.append(
+            _schedule_event(
+                schedule,
+                TaskEventType.ENDED,
+                {
+                    "reason": str(ScheduleEndReason.ADMISSION_FAILED),
+                    "admission_error_code": error.code,
+                },
+                now,
+            )
         )
     elif error.permanent:
+        schedule.status = str(ScheduleStatus.NEEDS_ATTENTION)
+        schedule.attention_reason = error.code[:64]
+        schedule.attention_since = now
         schedule.next_fire_at = None
-        events.append(
+        event_seeds.append(
             _schedule_event(
                 schedule,
                 TaskEventType.NEEDS_ATTENTION,
-                {"reason": error.code, "scheduled_at": _iso(plan.scheduled_at)},
+                {"reason": error.code, "scheduled_at": scheduled_at},
                 now,
             )
         )
@@ -550,66 +658,38 @@ async def _write_admission_failure(
         schedule.attention_reason = error.code[:64]
         schedule.attention_since = now
         schedule.next_fire_at = None
-        events.append(
+        event_seeds.append(
             _schedule_event(
                 schedule,
                 TaskEventType.NEEDS_ATTENTION,
-                {"reason": error.code, "consecutive_failures": TRANSIENT_FAILURES_BEFORE_ATTENTION},
+                {
+                    "reason": error.code,
+                    "consecutive_failures": TRANSIENT_FAILURES_BEFORE_ATTENTION,
+                },
                 now,
             )
         )
     elif plan.end_reason is not None:
-        # 本次是策略允许的最后一次 occurrence（until/max_occurrences/ONCE）：失败也要如实终止，
-        # 不能留一条 ACTIVE 但没有 next_fire_at 的僵尸 Schedule。
         schedule.status = str(ScheduleStatus.ENDED)
         schedule.end_reason = str(plan.end_reason)
         schedule.ended_at = now
         schedule.next_fire_at = None
-        events.append(
+        event_seeds.append(
             _schedule_event(
                 schedule, TaskEventType.ENDED, {"reason": str(plan.end_reason)}, now
             )
         )
-    await append_events(session, events)
-    schedule.occurrence_count += plan.slots_consumed
-    schedule.update_time = now
-    if schedule.status == str(ScheduleStatus.ACTIVE):
+    else:
         schedule.next_fire_at = plan.next_fire_at
     logger.warning(
-        "schedule_fire_admission_failed",
-        extra={
-            "tenant_id": schedule.tenant_id,
-            "schedule_id": str(schedule.id),
-            "scheduled_at": _iso(plan.scheduled_at),
-            "admission_error_code": error.code,
-            "permanent": error.permanent,
-            "schedule_status": schedule.status,
-        },
-    )
-    return FireOutcome(
-        action=plan.action,
-        status=FireStatus.FAILED_ADMISSION,
-        fire_id=fire.id,
-        admission_error_code=error.code,
-    )
-
-
-async def _end_once_on_admission_failure(
-    session: AsyncSession, *, schedule: TaskSchedule, code: str, now: datetime
-) -> TaskEventSeed:
-    """ONCE 准入失败即终态：`ENDED(ADMISSION_FAILED)`，不留在 ACTIVE、不进 NEEDS_ATTENTION。"""
-    schedule.status = str(ScheduleStatus.ENDED)
-    schedule.end_reason = str(ScheduleEndReason.ADMISSION_FAILED)
-    schedule.ended_at = now
-    schedule.next_fire_at = None
-    schedule.attention_reason = None
-    schedule.attention_since = None
-    schedule.update_time = now
-    return _schedule_event(
-        schedule,
-        TaskEventType.ENDED,
-        {"reason": str(ScheduleEndReason.ADMISSION_FAILED), "admission_error_code": code},
-        now,
+        "schedule_admission_failed",
+        extra=structured_log_fields(
+            tenant_id=schedule.tenant_id,
+            schedule_id=str(schedule.id),
+            admission_error_code=error.code,
+            permanent=error.permanent,
+            status=schedule.status,
+        ),
     )
 
 
@@ -640,43 +720,38 @@ async def _insert_fire(
     *,
     schedule: TaskSchedule,
     revision_id: uuid.UUID,
-    plan: OccurrencePlan,
+    entry: PlanEntry,
     status: FireStatus,
     now: datetime,
     skip_reason: SkipReason | None = None,
-    missed_count: int = 0,
-    dst_resolution: DstResolution | None = None,
     admission_error_code: str | None = None,
-) -> ScheduleFire | None:
-    """唯一 occurrence 台账：冲突=该 occurrence 已处理，返回 None（调用方只前移指针）。"""
-    fire = (
-        await session.execute(
-            pg_insert(ScheduleFire)
-            .values(
-                tenant_id=schedule.tenant_id,
-                schedule_id=schedule.id,
-                schedule_revision_id=revision_id,
-                scheduled_at=to_utc(_scheduled_at(plan)),
-                status=str(status),
-                skip_reason=None if skip_reason is None else str(skip_reason),
-                missed_count=missed_count,
-                dst_resolution=None if dst_resolution is None else str(dst_resolution),
-                admission_error_code=admission_error_code,
+) -> ScheduleFire:
+    """普通 INSERT：非预期唯一键冲突向上抛，整计划回滚（不做静默关联）。"""
+    try:
+        fire = (
+            await session.execute(
+                insert(ScheduleFire)
+                .values(
+                    id=uuid.uuid4(),
+                    tenant_id=schedule.tenant_id,
+                    schedule_id=schedule.id,
+                    schedule_revision_id=revision_id,
+                    scheduled_at=to_utc(entry.scheduled_at),
+                    status=str(status),
+                    skip_reason=None if skip_reason is None else str(skip_reason),
+                    missed_count=entry.missed_count,
+                    dst_resolution=(
+                        None
+                        if entry.dst_resolution is None
+                        else str(entry.dst_resolution)
+                    ),
+                    admission_error_code=admission_error_code,
+                )
+                .returning(ScheduleFire)
             )
-            .on_conflict_do_nothing(constraint="uq_schedule_fire_occurrence")
-            .returning(ScheduleFire)
-        )
-    ).scalar_one_or_none()
-    if fire is None:
-        increment(SCHEDULE_FIRE_DUPLICATE_METRIC)
-        logger.info(
-            "schedule_fire_duplicate",
-            extra={
-                "tenant_id": schedule.tenant_id,
-                "schedule_id": str(schedule.id),
-                "scheduled_at": _iso(plan.scheduled_at),
-            },
-        )
+        ).scalar_one()
+    except IntegrityError as exc:
+        raise FireConflict("FIRE") from exc
     return fire
 
 
@@ -685,69 +760,79 @@ async def _insert_execution(
     *,
     schedule: TaskSchedule,
     revision: TaskScheduleRevision,
-    plan: OccurrencePlan,
+    entry: PlanEntry,
     fire_id: uuid.UUID,
     now: datetime,
     admission: AdmissionOutcome,
     task_defaults: TaskSettings,
     deadline_at: datetime | None,
-) -> uuid.UUID:
-    """冻结 Execution；幂等键冲突=已存在，关联它（同一 occurrence 绝不执行两次）。"""
-    values = _execution_values(
+) -> tuple[uuid.UUID, str | None]:
+    """同一语句插入终态 Fire 与 Execution（循环 FK 在语句末检查）。"""
+    scheduled_at = to_utc(entry.scheduled_at)
+    execution_values = _execution_values(
         schedule=schedule,
         revision=revision,
-        plan=plan,
+        scheduled_at=scheduled_at,
         fire_id=fire_id,
         now=now,
         admission=admission,
         task_defaults=task_defaults,
         deadline_at=deadline_at,
     )
-    inserted = (
-        await session.execute(
-            pg_insert(TaskExecution)
-            .values(**values)
-            .on_conflict_do_nothing(
-                index_elements=[TaskExecution.tenant_id, TaskExecution.idempotency_key],
-                index_where=TaskExecution.is_deleted == false(),
+    execution_id = execution_values["id"]
+    fire_values = {
+        "id": fire_id,
+        "tenant_id": schedule.tenant_id,
+        "schedule_id": schedule.id,
+        "schedule_revision_id": revision.id,
+        "scheduled_at": scheduled_at,
+        "status": str(FireStatus.EXECUTION_CREATED),
+        "skip_reason": None,
+        "missed_count": entry.missed_count,
+        "dst_resolution": (
+            None if entry.dst_resolution is None else str(entry.dst_resolution)
+        ),
+        "admission_error_code": None,
+        "execution_id": execution_id,
+    }
+    try:
+        fire_cte = (
+            insert(ScheduleFire)
+            .values(**fire_values)
+            .returning(ScheduleFire.id)
+            .cte("inserted_fire")
+        )
+        execution_cte = (
+            insert(TaskExecution)
+            .values(**execution_values)
+            .returning(TaskExecution.id, TaskExecution.trace_id)
+            .cte("inserted_execution")
+        )
+        row = (
+            await session.execute(
+                select(fire_cte.c.id, execution_cte.c.id, execution_cte.c.trace_id).select_from(
+                    fire_cte.join(execution_cte, true())
+                )
             )
-            .returning(TaskExecution.id)
-        )
-    ).scalar_one_or_none()
-    if inserted is not None:
-        return inserted
-    existing = await session.scalar(
-        select(TaskExecution.id).where(
-            TaskExecution.tenant_id == schedule.tenant_id,
-            TaskExecution.idempotency_key == values["idempotency_key"],
-            TaskExecution.is_deleted.is_(False),
-        )
-    )
-    if existing is None:  # pragma: no cover - 冲突只可能来自该幂等键
-        raise RuntimeError("execution conflict without an existing row")
-    logger.info(
-        "schedule_execution_duplicate",
-        extra={
-            "tenant_id": schedule.tenant_id,
-            "schedule_id": str(schedule.id),
-            "execution_id": str(existing),
-        },
-    )
-    return existing
+        ).one()
+    except IntegrityError as exc:
+        raise FireConflict("FIRE_EXECUTION") from exc
+    if row[0] != fire_id or row[1] != execution_id:
+        raise RuntimeError("fire/execution insert returned unexpected identities")
+    return execution_id, row[2]
 
 
 def _execution_values(
     *,
     schedule: TaskSchedule,
     revision: TaskScheduleRevision,
-    plan: OccurrencePlan,
+    scheduled_at: datetime,
     fire_id: uuid.UUID,
     now: datetime,
     admission: AdmissionOutcome,
     task_defaults: TaskSettings,
     deadline_at: datetime | None,
 ) -> dict[str, Any]:
-    scheduled_at = to_utc(_scheduled_at(plan))
     snapshot = execution_snapshot_columns(admission)
     skill = _skill_columns(revision.mode, snapshot["execution_snapshot_json"])
     deadline = deadline_at or now
@@ -839,123 +924,6 @@ def _skill_columns(mode: str, snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _advance(
-    schedule: TaskSchedule,
-    *,
-    plan: OccurrencePlan,
-    now: datetime,
-    last_fire_at: datetime | None,
-    end_reason: ScheduleEndReason | None,
-    count_slots: bool = True,
-) -> None:
-    """推进扫描指针与本地计划槽计数；`config_version` 不参与。
-
-    `count_slots=False` 只用于「Fire 冲突=该 occurrence 已处理」：指针必须前移（否则同一指针
-    每轮都被选中形成热循环），但槽位与 `last_fire_at` 早已结过账，不能再记一次。
-    """
-    schedule.update_time = now
-    if count_slots:
-        schedule.occurrence_count += plan.slots_consumed
-    if last_fire_at is not None:
-        schedule.last_fire_at = last_fire_at
-    if end_reason is not None:
-        schedule.status = str(ScheduleStatus.ENDED)
-        schedule.end_reason = str(end_reason)
-        schedule.ended_at = now
-        schedule.next_fire_at = None
-        return
-    if plan.next_fire_at is None:  # pragma: no cover - 引擎保证二者同现
-        raise ValueError("an occurrence plan without a next pointer must carry an end reason")
-    schedule.next_fire_at = plan.next_fire_at
-
-
-def _advance_conflict(
-    schedule: TaskSchedule,
-    *,
-    plan: OccurrencePlan,
-    revision: TaskScheduleRevision,
-    now: datetime,
-) -> None:
-    """Fire 冲突=该 occurrence 已处理：只前移指针，不重复计槽、不改 `last_fire_at`。"""
-    _advance(
-        schedule,
-        plan=plan,
-        now=now,
-        last_fire_at=None,
-        end_reason=_end_reason(plan, revision),
-        count_slots=False,
-    )
-
-
-def _end_reason(
-    plan: OccurrencePlan, revision: TaskScheduleRevision
-) -> ScheduleEndReason | None:
-    """ONCE 错过触发的终态是 `MISSED`（recurrence 的 misfire 分支把「成功即完成」留给调用方定性）。"""
-    if plan.action is PlanAction.MISFIRE and revision.recurrence_kind == RecurrenceKind.ONCE.value:
-        return ScheduleEndReason.MISSED
-    return plan.end_reason
-
-
-async def _has_blocking_root(session: AsyncSession, schedule: TaskSchedule) -> bool:
-    """`SKIP_IF_RUNNING` 的阻断集：同 Schedule 的全部非终态**根**执行（含 QUEUED）。"""
-    total = await session.scalar(
-        select(func.count())
-        .select_from(TaskExecution)
-        .where(
-            TaskExecution.tenant_id == schedule.tenant_id,
-            TaskExecution.schedule_id == schedule.id,
-            TaskExecution.parent_id.is_(None),
-            TaskExecution.status.in_(BLOCKING_ROOT_STATUSES),
-            TaskExecution.is_deleted.is_(False),
-        )
-    )
-    return bool(total)
-
-
-async def _append_dst_events(
-    session: AsyncSession, schedule: TaskSchedule, plan: OccurrencePlan, now: datetime
-) -> None:
-    """DST gap / second-fold 只写 SCHEDULE 事件（Fire 只承载真实 UTC occurrence）。"""
-    if not plan.dst_events:
-        return
-    await append_events(
-        session,
-        [
-            _schedule_event(
-                schedule,
-                TaskEventType(event.type.value),
-                {"local_date": event.local_date, "local_time": event.local_time},
-                now,
-            )
-            for event in plan.dst_events
-        ],
-    )
-
-
-async def _append_fire_event(
-    session: AsyncSession,
-    *,
-    schedule: TaskSchedule,
-    fire_id: uuid.UUID,
-    event_type: TaskEventType,
-    payload: dict[str, Any],
-    now: datetime,
-) -> None:
-    await append_events(
-        session,
-        [
-            TaskEventSeed(
-                tenant_id=schedule.tenant_id,
-                entity_type=EntityType.FIRE,
-                entity_id=fire_id,
-                event_type=event_type,
-                payload=payload,
-                occurred_at=now,
-            )
-        ],
-    )
-
-
 def _schedule_event(
     schedule: TaskSchedule, event_type: TaskEventType, payload: dict[str, Any], now: datetime
 ) -> TaskEventSeed:
@@ -969,10 +937,115 @@ def _schedule_event(
     )
 
 
-def _scheduled_at(plan: OccurrencePlan) -> datetime:
-    if plan.scheduled_at is None:  # pragma: no cover - 非 DST gap 计划必有 scheduled_at
-        raise ValueError("a fire plan requires scheduled_at")
-    return plan.scheduled_at
+async def _log_plan_entries(
+    schedule: TaskSchedule,
+    plan: OccurrencePlan,
+    revision: TaskScheduleRevision,
+    now: datetime,
+) -> None:
+    for entry in plan.entries:
+        if entry.outcome is PlanOutcome.MISFIRE:
+            logger.warning(
+                "schedule_fire_misfire",
+                extra=structured_log_fields(
+                    tenant_id=schedule.tenant_id,
+                    schedule_id=str(schedule.id),
+                    missed_count=entry.missed_count,
+                    slots_consumed=plan.slots_consumed,
+                    entry_count=len(plan.entries),
+                ),
+            )
+        elif entry.outcome is PlanOutcome.CALENDAR_UNAVAILABLE:
+            logger.warning(
+                "schedule_calendar_unavailable",
+                extra=structured_log_fields(
+                    tenant_id=schedule.tenant_id,
+                    schedule_id=str(schedule.id),
+                    reason="CALENDAR_UNAVAILABLE",
+                ),
+            )
+        elif entry.outcome is PlanOutcome.NON_WORKDAY:
+            logger.info(
+                "schedule_fire_skipped_workday",
+                extra=structured_log_fields(
+                    tenant_id=schedule.tenant_id,
+                    schedule_id=str(schedule.id),
+                    reason=str(SkipReason.NON_WORKDAY),
+                ),
+            )
+
+
+async def resolve_fire_conflict(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: str,
+    schedule_id: uuid.UUID,
+    revision_id: uuid.UUID,
+    expected_next_fire_at: datetime | None,
+    lease_token: str,
+    now: datetime,
+) -> str:
+    """冲突回滚后重读权威状态：原状态与有效租约仍匹配才 FIRE_CONFLICT。"""
+    async with session_factory() as session, session.begin():
+        schedule = await session.scalar(
+            select(TaskSchedule)
+            .where(
+                TaskSchedule.id == schedule_id,
+                TaskSchedule.tenant_id == tenant_id,
+            )
+            .with_for_update()
+        )
+        if schedule is None:
+            return WRITE_FIRE_SUPERSEDED
+        if (
+            schedule.status == str(ScheduleStatus.NEEDS_ATTENTION)
+            and schedule.attention_reason == FIRE_CONFLICT_REASON
+        ):
+            return WRITE_FIRE_SUPERSEDED
+        checked_at = await database_now(session)
+        lease_ok = (
+            _lease_matches(schedule, lease_token=lease_token, at=checked_at)
+            if lease_token
+            else not _active_lease_held(schedule, checked_at)
+        )
+        if not (
+            schedule.status == str(ScheduleStatus.ACTIVE)
+            and not schedule.is_deleted
+            and schedule.current_revision_id == revision_id
+            and schedule.next_fire_at == expected_next_fire_at
+            and lease_ok
+        ):
+            return WRITE_FIRE_SUPERSEDED
+        schedule.status = str(ScheduleStatus.NEEDS_ATTENTION)
+        schedule.attention_reason = FIRE_CONFLICT_REASON
+        schedule.attention_since = now
+        schedule.next_fire_at = None
+        _clear_lease(schedule)
+        schedule.update_time = now
+        await append_events(
+            session,
+            [
+                _schedule_event(
+                    schedule,
+                    TaskEventType.NEEDS_ATTENTION,
+                    {"reason": FIRE_CONFLICT_REASON},
+                    now,
+                )
+            ],
+        )
+    increment(SCHEDULE_FIRE_DUPLICATE_METRIC)
+    record_label(SCHEDULE_INVALID_STATE_METRIC, "reason", FIRE_CONFLICT_REASON)
+    logger.error(
+        "schedule_fire_conflict",
+        extra=structured_log_fields(
+            tenant_id=tenant_id,
+            schedule_id=str(schedule_id),
+            revision_id=str(revision_id),
+            reason=FIRE_CONFLICT_REASON,
+        ),
+    )
+    return str(ScheduleStatus.NEEDS_ATTENTION)
+
 
 
 def _iso(moment: datetime | None) -> str | None:

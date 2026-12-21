@@ -444,6 +444,19 @@ const selectConversation = async (state, conversationId, runId, status) => {
 
 const obs = {};
 
+{
+  const { config, state } = await boot();
+  const controller = controllerOf(state, config);
+  planSse([
+    { id: 'a1', frames: deltaFrame(RUN_A, CONVERSATION_1, 1, 0, '未完成的回复') },
+    { id: 'a2', frames: terminalFrame(RUN_A, CONVERSATION_1, 2, 'CANCELLED') }
+  ]);
+  controller.watch(targetOf(CONVERSATION_1, RUN_A));
+  await until('取消收尾', () => controller.snapshot().run?.status === 'CANCELLED');
+  const { run, streaming } = controller.snapshot();
+  obs.cancelledReply = { text: run.text, seq: run.replySeq, streaming };
+}
+
 // ---- 1) 仅订阅可见 Run + 断网只重连 GET（游标排他续传、终态收敛） ---------------------------------
 {
   const { config, state } = await boot();
@@ -1143,6 +1156,10 @@ def events(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     )
     assert completed.returncode == 0, f"node 执行失败：{completed.stderr}"
     return json.loads(completed.stdout)
+
+
+def test_cancelled_run_discards_unfinished_reply(events: dict[str, Any]) -> None:
+    assert events["cancelledReply"] == {"text": "", "seq": None, "streaming": None}
 
 
 def test_b282_only_the_visible_run_is_subscribed_and_reconnects_by_get(events: dict[str, Any]) -> None:

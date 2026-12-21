@@ -156,12 +156,22 @@ class AdminRunService:
         run = await self._repository.get_run(tenant_id, run_id)
         if run is None:
             raise AppError(ErrorCode.COMMON_NOT_FOUND)
-        return {"run": _run_detail(run), **await self._sections(tenant_id, run_id)}
+        return {
+            "run": _run_detail(run),
+            **await self._sections(tenant_id, run_id, run.get("snapshot_id")),
+        }
 
-    async def _sections(self, tenant_id: str, run_id: uuid.UUID) -> dict[str, Any]:
+    async def _sections(
+        self,
+        tenant_id: str,
+        run_id: uuid.UUID,
+        snapshot_id: uuid.UUID | None,
+    ) -> dict[str, Any]:
         return {
             "snapshot": _snapshot_section(
-                await self._repository.get_snapshot(tenant_id, run_id)
+                await self._repository.get_snapshot(tenant_id, snapshot_id)
+                if snapshot_id is not None
+                else None
             ),
             "timeline": _rows(await self._repository.list_timeline(tenant_id, run_id), _timeline_row),
             "tool_audits": _rows(

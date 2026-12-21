@@ -15,7 +15,7 @@ import pytest
 import uvicorn
 from fakes import FakeConsoleClient
 from httpx import ASGITransport, AsyncClient
-from muad_agent_worker.delivery.client import HttpDeliveryClient
+from muad_agent_runtime.infrastructure.gateway_delivery_client import GatewayDeliveryClient
 from muad_contracts import (
     AttachmentRef,
     BotSnapshotItem,
@@ -93,7 +93,7 @@ class _FailingAdapter(FakeChannelAdapter):
         raise ChannelAdapterUnavailable("sdk missing")
 
 
-class _RecordingDeliveryClient(HttpDeliveryClient):
+class _RecordingDeliveryClient(GatewayDeliveryClient):
     """记下 Worker 真正发出去的那份请求体，供测试逐字节重放（指纹比对需要同一份请求）。"""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -411,29 +411,32 @@ async def test_channel_without_local_adapter_is_delegated_to_connector_stream() 
     assert len(streams.commands) == 1
 
 
-async def test_dedupe_failure_degrades_to_at_least_once_send() -> None:
-    """RULE-13：运行期 Redis 故障不停发，降级为 at-least-once 并如实标注未去重。"""
+async def test_dedupe_failure_returns_recoverable_not_sent_without_sending() -> None:
+    """去重存储不可用时没有派发证据：返回可恢复未发，不绕过去重直接发。"""
     adapter = FakeChannelAdapter()
     async with api_client(_registry_with(adapter), _FailingDedupeStore()) as client:
         response = await client.post("/internal/deliveries", json=delivery_body())
 
     assert response.status_code == 200
     assert response.json()["data"] == {
-        "accepted": True,
+        "accepted": False,
         "duplicate": False,
-        "delivered": True,
+        "delivered": False,
         "deduplicated": False,
+        "outcome": "NOT_SENT",
+        "error_code": "DELIVERY_DEDUPE_UNAVAILABLE",
     }
-    assert len(adapter.sent) == 1
+    assert not adapter.sent
 
 
-async def test_dedupe_failure_with_send_failure_is_not_faked_as_delivered() -> None:
+async def test_dedupe_failure_with_failing_adapter_still_does_not_send() -> None:
     adapter = _FailingAdapter()
     async with api_client(_registry_with(adapter), _FailingDedupeStore()) as client:
         response = await client.post("/internal/deliveries", json=delivery_body())
 
-    assert response.status_code == 500
-    assert response.json()["code"] == "COMMON_INTERNAL_ERROR"
+    assert response.status_code == 200
+    assert response.json()["data"]["outcome"] == "NOT_SENT"
+    assert response.json()["data"]["accepted"] is False
 
 
 async def test_invalid_delivery_key_is_rejected() -> None:
@@ -710,12 +713,22 @@ async def test_b121_redis_unavailable_degrades_to_at_least_once() -> None:
     probe.stop()
 
 
-async def test_e05_worker_http_to_gateway_redis_probe_end_to_end() -> None:
-    """E-05：Worker HTTP → 真实 Gateway（ASGI）→ 真实 Redis → 本地渠道探针。"""
+async def test_e05_runtime_pump_http_to_gateway_redis_probe_end_to_end() -> None:
+    """E-05：Runtime 泵 → 真实 Gateway（ASGI）→ 真实 Redis → 本地渠道探针。"""
+    from muad_agent_runtime.application.delivery_lease import delivery_policy_from_settings
+    from muad_agent_runtime.application.message_delivery import (
+        MessageDeliveryPayload,
+        MessageDeliveryService,
+    )
+    from muad_agent_runtime.application.message_delivery_pump import (
+        DeliveryPumpPolicy,
+        GatewayMessageDeliverySender,
+        MessageDeliveryPump,
+    )
+    from muad_agent_runtime.infrastructure.db import get_session_factory
+    from muad_agent_runtime.infrastructure.models.runtime import MessageDelivery
     from muad_agent_worker.application.delivery_routes import upsert_delivery_route
-    from muad_agent_worker.delivery.service import DeliveryLoop
-    from muad_agent_worker.infrastructure.db import get_session_factory
-    from muad_agent_worker.infrastructure.models.task import TaskDelivery, TaskExecution
+    from muad_agent_worker.infrastructure.models.task import TaskExecution
     from muad_common import SharedSettings
     from muad_contracts import DeliveryRouteInput
     from sqlalchemy import text
@@ -731,56 +744,60 @@ async def test_e05_worker_http_to_gateway_redis_probe_end_to_end() -> None:
     tenant_id = f"test-{uuid.uuid4()}"
     task_id = uuid.uuid4()
     now = datetime.now(UTC)
-    key = f"muad:delivery:dedupe:execution:{task_id}:final"
     try:
-        async with session_factory() as session:
-            async with session.begin():
-                # 交付前的接收者复核要求"原入口同一个人"：路由、执行、Console 复核三处一致。
-                route_id = await upsert_delivery_route(
-                    session,
+        async with session_factory() as session, session.begin():
+            # 交付前的接收者复核要求"原入口同一个人"：路由、执行、Console 复核三处一致。
+            route = DeliveryRouteInput(
+                channel="WECOM", bot_id="bot-e05", external_user_id="ext-e05"
+            )
+            await upsert_delivery_route(
+                session,
+                tenant_id=tenant_id,
+                platform_user_id=E05_PLATFORM_USER,
+                route=route,
+            )
+            session.add(
+                TaskExecution(
+                    id=task_id,
                     tenant_id=tenant_id,
-                    platform_user_id=E05_PLATFORM_USER,
-                    route=DeliveryRouteInput(
-                        channel="WECOM", bot_id="bot-e05", external_user_id="ext-e05"
-                    ),
+                    agent_id=E05_AGENT,
+                    actor_user_id=uuid.uuid4(),
+                    skill_id=uuid.uuid4(),
+                    skill_artifact_id=uuid.uuid4(),
+                    trigger_type="IMMEDIATE",
+                    skill_execution_mode="ASYNC",
+                    task_type="SKILL",
+                    status="COMPLETED",
+                    input_json={},
+                    execution_snapshot_schema_version=1,
+                    execution_snapshot_json={"schema_version": 1},
+                    snapshot_hash="sha256:" + "a" * 64,
+                    idempotency_key=f"e05-{task_id}",
+                    priority=100,
+                    attempt=0,
+                    max_attempts=3,
+                    not_before=now,
+                    deadline_at=now + timedelta(hours=1),
+                    finished_at=now,
                 )
-                session.add(
-                    TaskExecution(
-                        id=task_id,
-                        tenant_id=tenant_id,
-                        agent_id=E05_AGENT,
-                        actor_user_id=uuid.uuid4(),
-                        skill_id=uuid.uuid4(),
-                        skill_artifact_id=uuid.uuid4(),
-                        trigger_type="IMMEDIATE",
-                        skill_execution_mode="ASYNC",
-                        task_type="SKILL",
-                        status="COMPLETED",
-                        input_json={},
-                        execution_snapshot_schema_version=1,
-                        execution_snapshot_json={"schema_version": 1},
-                        snapshot_hash="sha256:" + "a" * 64,
-                        idempotency_key=f"e05-{task_id}",
-                        priority=100,
-                        attempt=0,
-                        max_attempts=3,
-                        not_before=now,
-                        deadline_at=now + timedelta(hours=1),
-                        finished_at=now,
-                    )
-                )
-                # v2：投递是独立台账，执行行不再携带投递列。
-                await session.flush()
-                session.add(
-                    TaskDelivery(
-                        tenant_id=tenant_id,
-                        execution_id=task_id,
-                        delivery_route_id=route_id,
-                        delivery_kind="PUSH",
-                        delivery_key=f"execution:{task_id}:final",
-                        status="PENDING",
-                    )
-                )
+            )
+            await session.flush()
+            from muad_agent_runtime.application.message_delivery import (
+                enqueue_message_delivery,
+            )
+
+            await enqueue_message_delivery(
+                session,
+                tenant_id=tenant_id,
+                owner_type="TASK",
+                owner_id=task_id,
+                message_key=f"execution:{task_id}:final",
+                kind="TASK_RESULT",
+                route=route,
+                payload=MessageDeliveryPayload(text="结果"),
+                agent_id=E05_AGENT,
+                platform_user_id=E05_PLATFORM_USER,
+            )
         # 网关按**单租户**部署：投递声明的租户必须等于它配置的租户（这条链路里就是任务租户）
         async with api_client(
             _registry_with(adapter),
@@ -794,14 +811,24 @@ async def test_e05_worker_http_to_gateway_redis_probe_end_to_end() -> None:
                 authorized=True,
             ),
         ) as gateway_http:
-            # 重放要**逐字节用 Worker 真正发过的那份请求体**：投递端点现在按请求指纹判
-            # "同 key 是不是同一次请求"，自己另拼一份等于换了个请求（会正确地报 IDEMPOTENCY_MISMATCH）。
+            # 重放要**逐字节用真实发过的那份请求体**：投递端点按请求指纹判
+            # "同 key 是不是同一次请求"，自己另拼一份等于换了个请求。
             worker_client = _RecordingDeliveryClient(
-                "http://gateway", gateway_http, service_token=INTERNAL_TOKEN
+                "http://gateway", client=gateway_http, service_token=INTERNAL_TOKEN
             )
-            worker = DeliveryLoop(session_factory, worker_client, settings)
-            first = await worker.run_once()
-            assert first is not None and first.sent is True
+            provider = lambda: session_factory  # noqa: E731 - typed provider
+            pump = MessageDeliveryPump(
+                provider,
+                MessageDeliveryService(provider, delivery_policy_from_settings(None)),
+                GatewayMessageDeliverySender(worker_client),
+                DeliveryPumpPolicy.from_settings(settings),
+            )
+            try:
+                await pump.run_once()
+                await pump.drain()
+            finally:
+                await pump.close()
+                await worker_client.aclose()
             assert len(probe.requests) == 1
 
             assert worker_client.last_body is not None
@@ -816,15 +843,23 @@ async def test_e05_worker_http_to_gateway_redis_probe_end_to_end() -> None:
             assert len(probe.requests) == 1, "Redis 正常时重放不得重复发送"
 
         async with session_factory() as session:
-            # v2：投递状态在独立台账上，执行行不再有 delivery_status。
-            delivery = await session.scalar(
-                select(TaskDelivery).where(TaskDelivery.execution_id == task_id)
+            state = await session.scalar(
+                select(MessageDelivery.status).where(
+                    MessageDelivery.tenant_id == tenant_id,
+                    MessageDelivery.owner_id == task_id,
+                )
             )
-            assert delivery is not None and delivery.status == "SENT"
+            assert state == "DELIVERED"
     finally:
-        await client.delete(key)
         await client.aclose()
         async with session_factory() as session:
+            await session.execute(
+                text("DELETE FROM runtime.message_delivery_attempt WHERE tenant_id = :t"),
+                {"t": tenant_id},
+            )
+            await session.execute(
+                text("DELETE FROM runtime.message_delivery WHERE tenant_id = :t"), {"t": tenant_id}
+            )
             await session.execute(
                 text("DELETE FROM task.task_event WHERE tenant_id = :t"), {"t": tenant_id}
             )
@@ -842,7 +877,6 @@ async def test_e05_worker_http_to_gateway_redis_probe_end_to_end() -> None:
             )
             await session.commit()
         probe.stop()
-
 
 # ---------------------------------------------------------------------------
 # B-117: 主动投递响应与渠道错误（真实 Gateway HTTP→生产 WeComAdapter→真实 Redis/本地 WS）

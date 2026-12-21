@@ -6,15 +6,27 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 import sqlalchemy as sa
+from muad_agent_worker.application import terminal_tasks
 from muad_agent_worker.infrastructure.models.task import TaskExecution
-from muad_agent_worker.metrics import TASK_LEASE_EXPIRED_METRIC, value
+from muad_agent_worker.metrics import (
+    TASK_FAILURE_EVIDENCE_DEGRADED_METRIC,
+    TASK_LEASE_EXPIRED_METRIC,
+    value,
+)
 from muad_agent_worker.worker import service as worker_service
 from muad_agent_worker.worker.claimer import TaskClaimer
+from muad_agent_worker.worker.execution_outcomes import (
+    TASK_RESULT_UNVERIFIED,
+    OutcomeKind,
+    TaskOutcome,
+)
 from muad_agent_worker.worker.service import TASK_ATTEMPTS_EXHAUSTED, WorkerLoop
 from muad_common import SharedSettings
 
@@ -497,3 +509,540 @@ async def test_reclaim_does_not_replay_a_non_retryable_side_effect(tenant: Tenan
     state = await _status(tenant, task.id)
     assert state["status"] == "FAILED"
     assert state["error_code"] == TASK_RESULT_UNVERIFIED
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    assert failed.payload_json["error_code"] == TASK_RESULT_UNVERIFIED
+    assert failed.payload_json["error_message"]
+
+
+async def test_failed_outcome_persists_evidence_in_same_terminal_event(
+    tenant: TenantContext,
+) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_OUTPUT_CONTRACT_VIOLATION",
+        error_message="skill exited 3 without envelope",
+        retryable=False,
+        evidence_preview="stderr: missing failure envelope",
+        output_truncated=True,
+        failure_layer="CONTENT",
+        exit_code=3,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    payload = failed.payload_json
+    assert payload["error_code"] == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert payload["failure_layer"] == "CONTENT"
+    assert payload["exit_code"] == 3
+    assert payload["output_truncated"] is True
+    assert payload["evidence_preview"] == "stderr: missing failure envelope"
+    assert "without envelope" in payload["error_message"]
+
+
+async def test_non_retryable_outcome_keeps_source_error_code_in_event(
+    tenant: TenantContext,
+) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json={
+            "schema_version": 4,
+            "budget": {"retry_safety": "NON_RETRYABLE"},
+        },
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_EXECUTION_FAILED",
+        error_message="upstream response lost",
+        retryable=True,
+        evidence_preview="cursor=abc",
+        failure_layer="TOOL",
+        exit_code=1,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    state = await _status(tenant, task.id)
+    assert state["status"] == "FAILED"
+    assert state["error_code"] == TASK_RESULT_UNVERIFIED
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    assert failed.payload_json["error_code"] == TASK_RESULT_UNVERIFIED
+    assert failed.payload_json["source_error_code"] == "SKILL_EXECUTION_FAILED"
+    assert failed.payload_json["evidence_preview"] == "cursor=abc"
+
+
+async def test_evidence_build_failure_degrades_without_failing_terminal(
+    tenant: TenantContext, monkeypatch: Any
+) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    before = value(TASK_FAILURE_EVIDENCE_DEGRADED_METRIC)
+
+    def fail_preview(_value: str) -> str:
+        raise RuntimeError("redaction failed")
+
+    monkeypatch.setattr(terminal_tasks, "bounded_preview", fail_preview)
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_EXECUTION_FAILED",
+        error_message="failed with secret",
+        retryable=False,
+        evidence_preview="stderr: secret",
+        failure_layer="CONTENT",
+        exit_code=2,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    state = await _status(tenant, task.id)
+    assert state["status"] == "FAILED"
+    assert value(TASK_FAILURE_EVIDENCE_DEGRADED_METRIC) == before + 1
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    assert failed.payload_json["error_code"] == "SKILL_EXECUTION_FAILED"
+    assert "evidence_preview" not in failed.payload_json
+
+
+async def test_failed_outcome_bounds_and_redacts_evidence_preview(tenant: TenantContext) -> None:
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = TaskOutcome(
+        kind=OutcomeKind.RETRYABLE_FAILURE,
+        error_code="SKILL_EXECUTION_FAILED",
+        error_message="Authorization: Bearer secret-token",
+        retryable=False,
+        evidence_preview="Authorization: Bearer secret-token\n" + "x" * 5000,
+        failure_layer="CONTENT",
+        exit_code=1,
+    )
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    preview = failed.payload_json["evidence_preview"]
+    assert "secret-token" not in preview
+    assert len(preview) < 3000
+    assert "Authorization: Bearer secret-token" not in failed.payload_json["error_message"]
+
+
+async def _wait_for_task_lock_waiter(tenant: TenantContext, *, holder_pid: int) -> None:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        async with tenant.session_factory() as probe:
+            pid = await probe.scalar(
+                sa.text(
+                    "SELECT pid FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND pid <> :holder"
+                    " AND wait_event_type = 'Lock'"
+                    " AND :holder = ANY(pg_blocking_pids(pid)) LIMIT 1"
+                ),
+                {"holder": holder_pid},
+            )
+        if pid is not None:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("_renew_lease 从未在 Task 行锁上等待")
+
+
+async def test_worker_renew_lock_wait_does_not_revive_expired_lease(
+    tenant: TenantContext,
+) -> None:
+    """BTR-21：A 持锁 -> B 在租约有效时续租并等待 -> PG 时间跨过租约 -> A 释放 -> B 失约。"""
+    lease_until = _now() + timedelta(seconds=1)
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=1,
+        lease_until=lease_until,
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    async with tenant.session_factory() as holder:
+        transaction = await holder.begin()
+        holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+        await holder.execute(
+            sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+            {"id": task.id},
+        )
+        renewal_task = asyncio.create_task(
+            worker._renew_lease(task.id, lease_epoch=1)
+        )
+        try:
+            await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+            assert not renewal_task.done(), "B 必须在 A 释放锁前保持等待"
+            while _now() <= lease_until + timedelta(milliseconds=100):
+                await asyncio.sleep(0.05)
+            await transaction.rollback()
+            renewal = await renewal_task
+        finally:
+            if transaction.is_active:
+                await transaction.rollback()
+            if not renewal_task.done():
+                renewal_task.cancel()
+
+    assert renewal.owned is False
+    stored = await fetch_task(tenant, task.id)
+    assert stored.lease_until == lease_until, "过期后不得续租或改写租约字段"
+
+
+async def test_contract_violation_evidence_export_chain(tenant: TenantContext) -> None:
+    from muad_agent_worker.worker.execution_outcomes import interpret_execution
+
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    outcome = interpret_execution(
+        {
+            "status": "FAILED",
+            "stderr": "Traceback (most recent call last):\nKeyError: 'push_config'\n",
+            "stdout": "",
+            "result": None,
+            "exit_code": 2,
+        },
+        now=_now(),
+    )
+    assert outcome.error_code == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    payload = failed.payload_json
+    assert payload["error_code"] == "SKILL_OUTPUT_CONTRACT_VIOLATION"
+    assert payload["failure_layer"] == "CONTENT"
+    assert payload["exit_code"] == 2
+    assert "KeyError" in payload["evidence_preview"]
+
+
+async def test_worker_renew_lock_wait_under_alternate_plan_respects_expiry(
+    tenant: TenantContext,
+) -> None:
+    for rejected_by in ("lease", "deadline"):
+        pg = await _now_pg(tenant)
+        lease_until = pg + timedelta(seconds=30 if rejected_by == "deadline" else 1)
+        deadline_at = pg + timedelta(seconds=1 if rejected_by == "deadline" else 30)
+        task = await persist_task(
+            tenant,
+            status="RUNNING",
+            attempt=1,
+            lease_owner="worker-a",
+            lease_epoch=1,
+            lease_until=lease_until,
+            deadline_at=deadline_at,
+        )
+        worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+        expiry = deadline_at if rejected_by == "deadline" else lease_until
+
+        def force_hash_plan(_session: object, _transaction: object, connection: object) -> None:
+            connection.execute(sa.text("SET LOCAL enable_nestloop = off"))  # type: ignore[attr-defined]
+            connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))  # type: ignore[attr-defined]
+
+        sa.event.listen(sa.orm.Session, "after_begin", force_hash_plan)
+        try:
+            async with tenant.session_factory() as holder:
+                transaction = await holder.begin()
+                holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+                await holder.execute(
+                    sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+                    {"id": task.id},
+                )
+                renewal_task = asyncio.create_task(
+                    worker._renew_lease(task.id, lease_epoch=1)
+                )
+                try:
+                    await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+                    assert not renewal_task.done()
+                    while await _now_pg(tenant) <= expiry:
+                        await asyncio.sleep(0.05)
+                    await transaction.rollback()
+                    renewal = await renewal_task
+                finally:
+                    if transaction.is_active:
+                        await transaction.rollback()
+                    if not renewal_task.done():
+                        renewal_task.cancel()
+        finally:
+            sa.event.remove(sa.orm.Session, "after_begin", force_hash_plan)
+
+        assert renewal.owned is False
+        assert renewal.expired is (rejected_by == "deadline")
+        stored = await fetch_task(tenant, task.id)
+        assert stored.lease_until == lease_until, "锁等待跨过期/期限后不得续租"
+
+
+async def _now_pg(tenant: TenantContext) -> datetime:
+    async with tenant.session_factory() as session:
+        value = await session.scalar(sa.select(sa.func.clock_timestamp()))
+    assert isinstance(value, datetime)
+    return value
+
+
+async def test_worker_evidence_redacts_secrets_through_pg_and_console_export(
+    tenant: TenantContext,
+) -> None:
+    import json
+
+    from muad_agent_worker.worker.execution_outcomes import interpret_execution
+    from muad_console_platform.application.execution_diagnosis import build_diagnosis
+    from muad_console_platform.application.execution_export_render import (
+        render_failures_csv,
+        render_json,
+        render_markdown,
+    )
+    from muad_console_platform.application.execution_export_view import build_report
+    from muad_console_platform.infrastructure.repositories.execution_export_repository import (
+        ExecutionExportBundle,
+        ExportSection,
+    )
+
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=0,
+        lease_until=_now() + timedelta(minutes=1),
+        execution_snapshot_json=retry_safe_snapshot(),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    secrets = (
+        "DUMMY_JSON",
+        "DUMMY_AUTH",
+        "SAFE_FIRST",
+        "COOKIE_SECOND",
+        "TRUNCATED_CANARY",
+        "PEM_PRIVATE_BODY",
+    )
+    stderr = (
+        '{"authToken":"DUMMY_AUTH"}\n'
+        'KeyError: "access_token":"DUMMY_JSON"\n'
+        "request Cookie: first=SAFE_FIRST; second=COOKIE_SECOND\n"
+        '{"api_key":"TRUNCATED_CANARY\n'
+        "-----BEGIN PRIVATE KEY-----\nPEM_PRIVATE_BODY\n-----END PRIVATE KEY-----\n"
+    )
+    outcome = interpret_execution(
+        {
+            "status": "FAILED",
+            "stderr": stderr,
+            "stdout": "",
+            "result": None,
+            "exit_code": 2,
+        },
+        now=_now(),
+    )
+    await worker._handle_outcome(task, outcome, now=_now())
+
+    events = await fetch_events(tenant, task.id)
+    failed = next(event for event in events if event.event_type == "FAILED")
+    raw_db = json.dumps(failed.payload_json)
+    for secret in secrets:
+        assert secret not in raw_db, f"敏感字段进入 PostgreSQL TaskEvent: {secret}"
+
+    rows = tuple(
+        {
+            "id": event.id,
+            "entity_id": event.entity_id,
+            "entity_type": event.entity_type,
+            "seq": event.seq,
+            "event_type": event.event_type,
+            "payload_json": event.payload_json,
+            "create_time": event.create_time.isoformat(),
+        }
+        for event in events
+    )
+    record = {
+        "id": str(task.id),
+        "source_run_id": None,
+        "status": "FAILED",
+        "error_code": "SKILL_EXECUTION_FAILED",
+        "error_message": "failed",
+        "finished_at": _now().isoformat(),
+        "execution_snapshot_json": {},
+        "snapshot_hash": "sha256:" + "a" * 64,
+    }
+    bundle = ExecutionExportBundle(
+        kind="TASK",
+        record=record,
+        sections={
+            "task.task_execution": ExportSection(status="ok", rows=(record,)),
+            "task.task_event": ExportSection(status="ok", rows=rows),
+        },
+        database_snapshot={"snapshot_time": _now().isoformat()},
+    )
+    report = build_report(bundle, build_diagnosis(bundle))
+    exported = "\n".join(
+        [
+            render_json(report).decode("utf-8"),
+            render_markdown(report),
+            render_failures_csv(report),
+        ]
+    )
+    for secret in secrets:
+        assert secret not in exported, f"敏感字段进入 Console 导出: {secret}"
+
+
+async def test_worker_terminal_lock_wait_does_not_commit_after_lease_or_deadline_expiry(
+    tenant: TenantContext,
+) -> None:
+    for rejected_by in ("lease", "deadline"):
+        pg = await _now_pg(tenant)
+        lease_until = pg + timedelta(seconds=30 if rejected_by == "deadline" else 1)
+        deadline_at = pg + timedelta(seconds=1 if rejected_by == "deadline" else 30)
+        task = await persist_task(
+            tenant,
+            status="RUNNING",
+            attempt=1,
+            lease_owner="worker-a",
+            lease_epoch=1,
+            lease_until=lease_until,
+            deadline_at=deadline_at,
+        )
+        worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+        expiry = deadline_at if rejected_by == "deadline" else lease_until
+        async with tenant.session_factory() as holder:
+            transaction = await holder.begin()
+            holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+            await holder.execute(
+                sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+                {"id": task.id},
+            )
+            completion = asyncio.create_task(
+                worker._handle_success(task, {"ok": True}, now=None)
+            )
+            try:
+                await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+                assert not completion.done()
+                while await _now_pg(tenant) <= expiry:
+                    await asyncio.sleep(0.05)
+                await transaction.rollback()
+                await completion
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+                if not completion.done():
+                    completion.cancel()
+
+        stored = await fetch_task(tenant, task.id)
+        assert stored.status == "RUNNING", "锁等待跨过期/期限后不得写 COMPLETED"
+        assert stored.lease_owner == "worker-a"
+        events = await fetch_events(tenant, task.id)
+        terminal = [
+            event.event_type
+            for event in events
+            if event.event_type in {"COMPLETED", "FAILED", "CANCELLED"}
+        ]
+        assert terminal == []
+
+
+@pytest.mark.parametrize("expired", ["lease", "deadline"])
+async def test_worker_cas_lock_wait_does_not_update_after_expiry(
+    tenant: TenantContext, expired: str,
+) -> None:
+    pg = await _now_pg(tenant)
+    task = await persist_task(
+        tenant,
+        status="RUNNING",
+        attempt=1,
+        lease_owner="worker-a",
+        lease_epoch=1,
+        lease_until=pg + timedelta(seconds=1 if expired == "lease" else 30),
+        deadline_at=pg + timedelta(seconds=1 if expired == "deadline" else 30),
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    async with tenant.session_factory() as holder:
+        transaction = await holder.begin()
+        holder_pid = await holder.scalar(sa.text("SELECT pg_backend_pid()"))
+        await holder.execute(
+            sa.text("SELECT id FROM task.task_execution WHERE id = :id FOR UPDATE"),
+            {"id": task.id},
+        )
+
+        async def update_after_lock() -> int:
+            async with tenant.session_factory() as session, session.begin():
+                return await worker._cas(
+                    session,
+                    task.id,
+                    {"status": "QUEUED", "lease_owner": None, "lease_until": None},
+                    moment=await _now_pg(tenant),
+                    lease_epoch=1,
+                    require_not_cancelled=True,
+                )
+
+        cas_task = asyncio.create_task(update_after_lock())
+        try:
+            await _wait_for_task_lock_waiter(tenant, holder_pid=int(holder_pid))
+            assert not cas_task.done()
+            while await _now_pg(tenant) <= pg + timedelta(seconds=1):
+                await asyncio.sleep(0.05)
+            await transaction.rollback()
+            assert await cas_task == 0
+        finally:
+            if transaction.is_active:
+                await transaction.rollback()
+            if not cas_task.done():
+                cas_task.cancel()
+
+    stored = await fetch_task(tenant, task.id)
+    assert stored.status == "RUNNING" and stored.lease_owner == "worker-a"
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_expired_wait_is_not_requeued_or_misclassified(
+    tenant: TenantContext, cancelled: bool,
+) -> None:
+    pg = await _now_pg(tenant)
+    task = await persist_task(
+        tenant, status="RUNNING", attempt=1, lease_owner="worker-a", lease_epoch=1,
+        lease_until=pg + timedelta(minutes=1), deadline_at=pg - timedelta(seconds=1),
+        cancel_requested=cancelled,
+    )
+    worker = WorkerLoop(tenant.session_factory, tenant.settings, instance_id="worker-a")
+    await worker._wait(task, TaskOutcome(kind=OutcomeKind.WAITING), now=None)
+    stored = await fetch_task(tenant, task.id)
+    assert stored.status == ("CANCELLED" if cancelled else "FAILED")
+    if not cancelled:
+        assert stored.error_code == "TASK_DEADLINE_EXCEEDED"

@@ -311,11 +311,9 @@ def test_argv_entry_renders_counts_scene_entities_events_and_attachment(
     assert "1）10.10.1.11 外网暴力破解攻击 已闭环" in report
     assert "附件：《安全事件及威胁实体封堵列表-20261118.xlsx》" in report
 
-    reports = list(tmp_path.rglob("report.txt"))
+    assert not list(tmp_path.rglob("report.txt")), "正文不再重复落 report.txt"
     attachments = list(tmp_path.rglob("安全事件及威胁实体封堵列表-20261118.xlsx"))
-    assert len(reports) == 1
     assert len(attachments) == 1
-    assert reports[0].read_text(encoding="utf-8").strip() == report.strip()
     assert attachments[0].read_bytes()[:2] == b"PK"
 
 
@@ -438,7 +436,8 @@ def test_500_on_event_table_degrades_and_keeps_the_report(tmp_path: Path) -> Non
     assert "安全告警24条" in report
     assert "生成有效事件0条" in report
     assert "本期以下项目取数暂不可用：有效事件数量。" in report
-    assert list(tmp_path.rglob("report.txt"))
+    assert not list(tmp_path.rglob("report.txt"))
+    assert list(tmp_path.rglob("*.xlsx"))
 
 
 def test_401_on_xdr_table_marks_alert_and_threat_sections_missing(tmp_path: Path) -> None:

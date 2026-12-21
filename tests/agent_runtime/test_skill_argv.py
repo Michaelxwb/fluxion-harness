@@ -66,7 +66,10 @@ async def test_background_tool_freezes_argv_separately_from_stdin(tmp_path: Path
     tools = SkillToolSet(cache=env.cache, skills=[skill], timeout_sec=10,
                          task_client=submitter, task_context=context)
     arguments = {"target": "skill", "skill_key": skill.key, "argv": ARGV}
-    await tools.execute(
+    registry = tools.registry()
+    definition = registry.get("execute")
+    assert definition is not None and definition.handler is not None
+    await definition.handler(
         arguments,
         call=ToolCall(call_id="cli", name="execute", arguments=arguments),
     )

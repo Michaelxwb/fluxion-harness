@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_worker.application.schedule_quota import ScheduleQuota
 from muad_agent_worker.application.task_events import EntityType
 from muad_agent_worker.infrastructure.models.task import (
     ScheduleFire,
@@ -31,10 +32,30 @@ from muad_agent_worker.infrastructure.models.task import (
 )
 from muad_agent_worker.scheduler import fire as fire_module
 from muad_agent_worker.scheduler.client import ScheduleMaterialsError
-from muad_agent_worker.scheduler.fire import TRANSIENT_FAILURES_BEFORE_ATTENTION
-from muad_agent_worker.scheduler.recurrence import execution_key
+from muad_agent_worker.scheduler.fire import (
+    PRECHECK_RACED_ALLOW,
+    TRANSIENT_FAILURES_BEFORE_ATTENTION,
+    WRITE_FIRE_SUPERSEDED,
+    resolve_fire_conflict,
+    write_fire,
+)
+from muad_agent_worker.scheduler.recurrence import (
+    build_rule,
+    execution_key,
+    plan_occurrence,
+)
 from muad_agent_worker.scheduler.service import SchedulerLoop
-from muad_contracts import ScheduleAdmissionMaterials, ScheduleAdmissionRequest, ScheduleMode
+from muad_contracts import (
+    ScheduleAdmissionMaterials,
+    ScheduleAdmissionRequest,
+    ScheduleMode,
+    SchedulePolicy,
+    SkipReason,
+)
+from muad_contracts.platform_settings import (
+    default_platform_settings,
+    parse_platform_settings,
+)
 
 from agent_worker.conftest import TenantContext
 from agent_worker.helpers import fetch_events, persist_task
@@ -160,6 +181,8 @@ async def seed(
     payload: dict[str, Any] | None = None,
     status: str = "ACTIVE",
     context: dict[str, Any] | None = None,
+    delivery_intent: str = "NONE",
+    delivery_route_id: uuid.UUID | None = None,
 ) -> Seeded:
     """种一条 Schedule + Revision 1；不退化成 Draft/确认流程（那是 TASK-012 的用例面）。"""
     once = kind == "ONCE"
@@ -197,7 +220,8 @@ async def seed(
                 context_json=context or {},
                 payload_kind={"REMINDER": "REMINDER", "SKILL": "SKILL_PLAN", "AGENTIC": "AGENT_TURN"}[mode],
                 payload_json=payload or payload_for(mode),
-                delivery_intent="NONE",
+                delivery_intent=delivery_intent,
+                delivery_route_id=delivery_route_id,
                 preflight_json={},
                 created_by=owner,
             )
@@ -436,7 +460,9 @@ async def test_fire_identity_ignores_revision_and_never_executes_twice(
     refreshed = await fetch_schedule(tenant, seeded.schedule_id)
     assert refreshed.occurrence_count == 1, "冲突的 occurrence 不重复计槽"
     assert refreshed.last_fire_at == SLOT
-    assert refreshed.next_fire_at is not None and refreshed.next_fire_at > SLOT, "指针必须前移"
+    assert refreshed.status == "NEEDS_ATTENTION"
+    assert refreshed.attention_reason == "FIRE_CONFLICT"
+    assert refreshed.next_fire_at is None
     assert refreshed.config_version == 2
 
 
@@ -822,20 +848,23 @@ class _BarrierClient(MaterialsClient):
 
 async def test_two_schedulers_create_exactly_one_execution(tenant: TenantContext) -> None:
     seeded = await seed(tenant, next_fire_at=SLOT)
-    client = _BarrierClient(parties=2)
+    client = MaterialsClient(materials_for())
     first = loop_for(tenant, client)
     second = loop_for(tenant, client)
 
-    pending = asyncio.create_task(first.run_once(now=SLOT + timedelta(seconds=1)))
-    await asyncio.wait_for(client.arrived.wait(), timeout=10)
-    outcomes = await asyncio.gather(pending, second.run_once(now=SLOT + timedelta(seconds=1)))
+    outcomes = await asyncio.gather(
+        first.run_once(now=SLOT + timedelta(seconds=1)),
+        second.run_once(now=SLOT + timedelta(seconds=1)),
+    )
 
     assert len([item for item in outcomes if item is not None]) == 1
+    assert len(client.calls) == 1, "租约领取后另一副本不得重复准入同一 occurrence"
     assert len(await fires(tenant, seeded.schedule_id)) == 1
     assert len(await executions(tenant, seeded.schedule_id)) == 1
     refreshed = await fetch_schedule(tenant, seeded.schedule_id)
     assert refreshed.occurrence_count == 1, "进度只推进一次"
     assert refreshed.next_fire_at == SLOT + timedelta(days=1)
+    assert refreshed.fire_lease_owner is None and refreshed.fire_lease_until is None
 
 
 async def test_pause_winning_the_race_discards_the_admission(
@@ -1087,10 +1116,10 @@ async def test_fire_reuses_admission_rendered_skill_input_once(
     assert calls == 1, "admission 之外的第二次渲染会把参数回退成未冻结值"
 
 
-async def test_workday_only_misfire_keeps_aggregate_reason_and_missed_count(
+async def test_workday_only_skips_weekend_and_fires_recent_monday(
     tenant: TenantContext,
 ) -> None:
-    """错过区间从周六跨到周一：保留 MISFIRE 聚合，不因首槽非工作日丢掉 missed_count。"""
+    """到期窗口含周末+周一：周末聚合 NON_WORKDAY，最近合法槽仍正常执行。"""
     saturday = datetime(2026, 3, 7, 1, 0, tzinfo=UTC)  # 2026-03-07 09:00 Asia/Shanghai
     monday = datetime(2026, 3, 9, 1, 0, tzinfo=UTC)  # 2026-03-09 09:00 Asia/Shanghai
     seeded = await seed(
@@ -1102,10 +1131,244 @@ async def test_workday_only_misfire_keeps_aggregate_reason_and_missed_count(
 
     execution_id = await loop.run_once(now=monday)
 
-    assert execution_id is None
+    assert execution_id is not None
     rows = await fires(tenant, seeded.schedule_id)
-    assert len(rows) == 1
-    assert rows[0].status == "SKIPPED"
-    assert rows[0].skip_reason == "MISFIRE"
-    assert rows[0].missed_count >= 1
+    assert [(row.status, row.skip_reason) for row in rows] == [
+        ("SKIPPED", "NON_WORKDAY"),
+        ("EXECUTION_CREATED", None),
+    ]
+    assert rows[0].scheduled_at == saturday and rows[0].missed_count == 1
+    assert rows[1].scheduled_at == monday
+    assert len(await executions(tenant, seeded.schedule_id)) == 1
+    refreshed = await fetch_schedule(tenant, seeded.schedule_id)
+    assert refreshed.occurrence_count == 3
+    assert refreshed.last_fire_at == monday
+
+
+# --------------------------------------------------------------------- 7. 多槽冲突与预检竞争
+
+
+async def test_fire_conflict_rolls_back_whole_plan_and_marks_attention(
+    tenant: TenantContext,
+) -> None:
+    """首个 MISFIRE 条目冲突也必须回滚整计划（含最近 FIRE），重读仍匹配才 FIRE_CONFLICT。"""
+    seeded = await seed(
+        tenant, next_fire_at=SLOT, cron="0 * * * *", timezone="UTC"
+    )
+    async with tenant.session_factory() as session, session.begin():
+        session.add(
+            ScheduleFire(
+                id=uuid.uuid4(),
+                tenant_id=tenant.tenant_id,
+                schedule_id=seeded.schedule_id,
+                schedule_revision_id=seeded.revision_id,
+                scheduled_at=SLOT,
+                status="SKIPPED",
+                skip_reason="MISFIRE",
+                missed_count=0,
+            )
+        )
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+    now = SLOT + timedelta(hours=3, seconds=30)
+
+    assert await loop.run_once(now=now) is None
+
+    rows = await fires(tenant, seeded.schedule_id)
+    assert [(row.scheduled_at, row.skip_reason) for row in rows] == [
+        (SLOT, "MISFIRE")
+    ], "预置冲突之外不得留下本计划的 MISFIRE/FIRE 条目"
     assert await executions(tenant, seeded.schedule_id) == []
+    refreshed = await fetch_schedule(tenant, seeded.schedule_id)
+    assert refreshed.status == "NEEDS_ATTENTION"
+    assert refreshed.attention_reason == "FIRE_CONFLICT"
+    assert refreshed.next_fire_at is None
+    assert refreshed.occurrence_count == 0
+    assert await event_types(tenant, seeded.schedule_id, EntityType.SCHEDULE) == [
+        "NEEDS_ATTENTION"
+    ]
+
+
+async def test_execution_conflict_rolls_back_fire_and_never_reuses_existing_execution(
+    tenant: TenantContext,
+) -> None:
+    """Execution 幂等键冲突绝不静默关联已有行；Fire 与整计划一起回滚。"""
+    seeded = await seed(tenant, next_fire_at=SLOT)
+    existing = await persist_task(
+        tenant,
+        idempotency_key=execution_key(seeded.schedule_id, SLOT),
+    )
+    loop = loop_for(tenant, MaterialsClient(materials_for()))
+
+    assert await loop.run_once(now=SLOT + timedelta(seconds=1)) is None
+
+    assert await fires(tenant, seeded.schedule_id) == []
+    assert await executions(tenant, seeded.schedule_id) == []
+    refreshed = await fetch_schedule(tenant, seeded.schedule_id)
+    assert refreshed.status == "NEEDS_ATTENTION"
+    assert refreshed.attention_reason == "FIRE_CONFLICT"
+    assert refreshed.next_fire_at is None
+    assert refreshed.occurrence_count == 0
+    async with tenant.session_factory() as session:
+        untouched = await session.get(TaskExecution, existing.id)
+    assert untouched is not None and untouched.schedule_id is None
+
+
+async def test_conflict_resolution_supersedes_when_authoritative_state_changed(
+    tenant: TenantContext,
+) -> None:
+    seeded = await seed(tenant, next_fire_at=SLOT)
+
+    resolution = await resolve_fire_conflict(
+        tenant.session_factory,
+        tenant_id=tenant.tenant_id,
+        schedule_id=seeded.schedule_id,
+        revision_id=seeded.revision_id,
+        expected_next_fire_at=SLOT + timedelta(hours=1),
+        lease_token="unused",
+        now=SLOT + timedelta(seconds=1),
+    )
+
+    assert resolution == WRITE_FIRE_SUPERSEDED
+    refreshed = await fetch_schedule(tenant, seeded.schedule_id)
+    assert refreshed.status == "ACTIVE"
+    assert refreshed.next_fire_at == SLOT
+    assert await events(tenant, seeded.schedule_id, EntityType.SCHEDULE) == []
+
+
+async def test_precheck_raced_allow_exits_with_zero_business_writes(
+    tenant: TenantContext,
+) -> None:
+    """预检拒绝但锁内权威判定允许：包括前置 MISFIRE 条目在内零写入退出。"""
+    seeded = await seed(
+        tenant, next_fire_at=SLOT, cron="0 * * * *", timezone="UTC"
+    )
+    now = SLOT + timedelta(hours=3, seconds=30)
+    rule = build_rule(kind="CRON", timezone="UTC", cron="0 * * * *")
+    policy = SchedulePolicy()
+    plan = plan_occurrence(
+        rule=rule,
+        policy=policy,
+        next_fire_at=SLOT,
+        now=now,
+        grace_sec=60,
+        occurrence_count=0,
+    )
+    assert len(plan.entries) == 2, "计划同时含 MISFIRE 与 FIRE"
+    settings = default_platform_settings()
+    lease_token = f"precheck-lease-{uuid.uuid4().hex}"
+    lease_until = datetime.now(UTC) + timedelta(minutes=5)
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskSchedule)
+            .where(TaskSchedule.id == seeded.schedule_id)
+            .values(fire_lease_owner=lease_token, fire_lease_until=lease_until)
+        )
+
+    async with tenant.session_factory() as session, session.begin():
+        revision = await session.get(TaskScheduleRevision, seeded.revision_id)
+        assert revision is not None
+        outcome = await write_fire(
+            session,
+            schedule_id=seeded.schedule_id,
+            tenant_id=tenant.tenant_id,
+            revision=revision,
+            expected_next_fire_at=SLOT,
+            policy=policy,
+            plan=plan,
+            now=now,
+            admission=None,
+            quota=ScheduleQuota.from_settings(settings),
+            task_defaults=settings.task,
+            lease_token=lease_token,
+            precheck_reason=SkipReason.QUOTA,
+        )
+
+    assert outcome.result == PRECHECK_RACED_ALLOW
+    assert outcome.fires == () and outcome.execution_id is None
+    assert await fires(tenant, seeded.schedule_id) == []
+    assert await executions(tenant, seeded.schedule_id) == []
+    assert await events(tenant, seeded.schedule_id, EntityType.SCHEDULE) == []
+    refreshed = await fetch_schedule(tenant, seeded.schedule_id)
+    assert refreshed.status == "ACTIVE"
+    assert refreshed.next_fire_at == SLOT
+    assert refreshed.occurrence_count == 0
+    assert refreshed.fire_lease_owner == lease_token
+    assert refreshed.fire_lease_until is not None
+
+
+async def test_precheck_still_denied_writes_all_entries_and_advances_once(
+    tenant: TenantContext,
+) -> None:
+    seeded = await seed(
+        tenant, next_fire_at=SLOT, cron="0 * * * *", timezone="UTC"
+    )
+    async with tenant.session_factory() as session, session.begin():
+        session.add(
+            ScheduleFire(
+                id=uuid.uuid4(),
+                tenant_id=tenant.tenant_id,
+                schedule_id=seeded.schedule_id,
+                schedule_revision_id=seeded.revision_id,
+                scheduled_at=SLOT - timedelta(hours=1),
+                status="EXECUTION_CREATED",
+                missed_count=0,
+            )
+        )
+    now = SLOT + timedelta(hours=3, seconds=30)
+    rule = build_rule(kind="CRON", timezone="UTC", cron="0 * * * *")
+    policy = SchedulePolicy()
+    plan = plan_occurrence(
+        rule=rule,
+        policy=policy,
+        next_fire_at=SLOT,
+        now=now,
+        grace_sec=60,
+        occurrence_count=0,
+    )
+    settings = parse_platform_settings(
+        {"schedule": {"max_fires_per_day_per_user": 1}}
+    )
+    lease_token = f"precheck-denied-{uuid.uuid4().hex}"
+    async with tenant.session_factory() as session, session.begin():
+        await session.execute(
+            sa.update(TaskSchedule)
+            .where(TaskSchedule.id == seeded.schedule_id)
+            .values(
+                fire_lease_owner=lease_token,
+                fire_lease_until=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+
+    async with tenant.session_factory() as session, session.begin():
+        revision = await session.get(TaskScheduleRevision, seeded.revision_id)
+        assert revision is not None
+        outcome = await write_fire(
+            session,
+            schedule_id=seeded.schedule_id,
+            tenant_id=tenant.tenant_id,
+            revision=revision,
+            expected_next_fire_at=SLOT,
+            policy=policy,
+            plan=plan,
+            now=now,
+            admission=None,
+            quota=ScheduleQuota.from_settings(settings),
+            task_defaults=settings.task,
+            lease_token=lease_token,
+            precheck_reason=SkipReason.QUOTA,
+        )
+
+    assert outcome.result == "WRITTEN"
+    rows = await fires(tenant, seeded.schedule_id)
+    assert [(row.skip_reason, row.scheduled_at) for row in rows] == [
+        (None, SLOT - timedelta(hours=1)),
+        ("MISFIRE", SLOT),
+        ("QUOTA", SLOT + timedelta(hours=3)),
+    ]
+    assert await executions(tenant, seeded.schedule_id) == []
+    refreshed = await fetch_schedule(tenant, seeded.schedule_id)
+    assert refreshed.status == "ACTIVE"
+    assert refreshed.occurrence_count == plan.slots_consumed == 4
+    assert refreshed.next_fire_at == SLOT + timedelta(hours=4)
+    assert refreshed.last_fire_at is None
+    assert refreshed.fire_lease_owner is None and refreshed.fire_lease_until is None

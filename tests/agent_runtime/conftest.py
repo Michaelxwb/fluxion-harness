@@ -44,10 +44,10 @@ from tests.internal_service import internal_service_token  # noqa: F401, E402  (
 RUNTIME_TABLES = ("conversation", "run_record", "runtime_snapshot", "canonical_event", "run_interrupt")
 #: 清理顺序：通知行先于 feed 与 run_record/conversation（同 Owner 物理 FK）；终端 Run 会留通知行。
 CLEANUP_ORDER = (
+    "model_call_evidence",
     "channel_notification",
     "channel_notification_feed",
     "channel_conversation",
-    "model_call_lease",
     "memory_consolidation_job",
     "memory_command_receipt",
     "user_memory_history",

@@ -13,7 +13,7 @@
 
 - [RULE-001] 新建 Schedule Draft 未指定时区时，允许在 Draft 创建边界读取当前平台设置 locale.default_timezone 作为默认值，并在 Draft/Revision 显式存储具体 IANA 时区；用户显式提供的时区优先，更新 Draft 仍要求完整配置；禁止使用服务器本地时区或硬编码 UTC 作为静默兜底。本条是 RULE-time-001 的 authoring 默认值例外。
 
-- [RULE-002] Run/Task 的租约、迟到、排队期限判断统一使用 PostgreSQL now()/statement_timestamp；取消检查在同一行锁事务内完成；宿主时钟只用于计时、退避和展示。
+- [RULE-002] Run/Task 的租约、迟到、排队期限判断统一使用 PostgreSQL now()/statement_timestamp；取消检查在同一行锁事务内完成；宿主时钟只用于计时、退避和展示。 例外：模型调用实时容量/租约窗口、续租、清扫与重建的原子判定使用 Redis 6.2.20 服务端 Lua TIME（不依赖客户端墙钟），Run/Task 执行权、准入、业务期限与取消仍使用 PostgreSQL 时间。
 
 - [RULE-003] Agent 回复时间默认采用执行冻结的时区并标注时区，用户明确指定时区优先；带 offset 的输入可按 IANA 时区确定性换算，来源时区未知时不得猜测。
 
@@ -45,3 +45,5 @@
 - {"source":"2026-12-06/audit-remediation/audit-remediation.md#TASK-005#DELTA-001","op":"add","rule":"RULE-002","payload_sha256":"dd88bd7639ba7407c9dbe6316b8455f03b22d21a2d29d260bd994ddc4fc5057d","at":"2026-12-09T15:44:42.146Z"}
 
 - {"source":"2026-12-12/workspace-session-discovery/workspace-session-discovery.md#TASK-002#DELTA-001","op":"add","rule":"RULE-003","payload_sha256":"8f33fccf93a3b899ac7846c9df5b39a4b44f3b8ed3663692280767bf536ff064","at":"2026-12-11T16:49:45.483Z"}
+
+- {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-007#DELTA-001","op":"update","rule":"RULE-002","payload_sha256":"9f88513818c6d885aefd18bf95dec6a49a3162ceed4c6342cafff261e1fb1f0f","at":"2026-12-18T17:59:03.849Z"}

@@ -96,15 +96,18 @@ class GatewayDeliveryClient:
             # 连接从未建立（拒绝/DNS/池超时）：请求没有发出去 ⇒ 确定没送达，可安全重试。
             raise DeliveryNotSentError(type(exc).__name__) from exc
         except httpx.HTTPError as exc:
-            # 连接之后的超时/传输错误：都没拿到结论 ⇒ 未知 ⇒ 失败可重试（但不得声称未发送）。
+            # 连接之后的超时/传输错误：都没拿到结论 ⇒ 未知，保留核实。
             raise DeliveryUnavailableError(type(exc).__name__) from exc
         if response.status_code != 200:
             raise _error_from(response)
-        payload = response.json()
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise DeliveryUnavailableError("malformed_delivery_response")
-        return DeliveryResponse.model_validate(data)
+        try:
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get("code") != "0":
+                raise DeliveryUnavailableError("malformed_delivery_response")
+            data = payload.get("data")
+            return DeliveryResponse.model_validate(data)
+        except ValueError as exc:
+            raise DeliveryUnavailableError("malformed_delivery_response") from exc
 
 
 def _error_from(response: httpx.Response) -> DeliveryUnavailableError:
@@ -115,17 +118,25 @@ def _error_from(response: httpx.Response) -> DeliveryUnavailableError:
     会话内交付拿到 `COMMON_VALIDATION_ERROR`，工具结果里既没有字段名也没有网关响应体，
     只能靠翻网关日志定位。把字段名留下来，下一次同样的问题一眼可见。
     """
-    code = "ARTIFACT_DELIVERY_FAILED"
     try:
         payload = response.json()
     except ValueError:
         payload = {}
-    candidate = payload.get("code") if isinstance(payload, dict) else None
-    if isinstance(candidate, str) and candidate:
-        code = candidate
+    code = payload.get("code") if isinstance(payload, dict) else None
     if code == ErrorCode.IM_DELIVERY_OUTCOME_UNKNOWN:
         return DeliveryUnavailableError(code)
-    if code == "COMMON_VALIDATION_ERROR" and isinstance(payload, dict):
+    # 产物交付失败既可能发生在发送前，也可能发生在渠道已收到部分内容之后：
+    # 没有结构化分项证据时只能保留核实，不能判成"确定未发"。
+    if code == ErrorCode.ARTIFACT_DELIVERY_FAILED:
+        return DeliveryUnavailableError(code)
+    # 代理错误和未知封套不能证明渠道尚未发送。
+    if code not in (
+        ErrorCode.UNAUTHORIZED, ErrorCode.FORBIDDEN, ErrorCode.COMMON_NOT_FOUND,
+        ErrorCode.BOT_NOT_FOUND, ErrorCode.IDEMPOTENCY_MISMATCH,
+        ErrorCode.COMMON_VALIDATION_ERROR,
+    ):
+        return DeliveryUnavailableError("gateway_response_unknown")
+    if code == ErrorCode.COMMON_VALIDATION_ERROR and isinstance(payload, dict):
         data = payload.get("data")
         fields = [
             ", ".join(str(part) for part in item.get("loc", ()) if part != "body")

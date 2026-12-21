@@ -817,7 +817,13 @@ async def test_suspension_persists_checkpoint_and_execution_state(
             )
         )
         assert checkpoints, "wait must persist the kernel checkpoint in the same transaction"
-        assert current.last_checkpoint_id == checkpoints[-1].id
+        latest = await session.scalar(
+            select(TaskExecutionCheckpoint)
+            .where(TaskExecutionCheckpoint.execution_id == task.id)
+            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
+            .limit(1)
+        )
+        assert latest is not None and latest.id == checkpoints[-1].id
         events = await session.scalars(
             select(TaskEvent).where(TaskEvent.entity_id == task.id)
         )
@@ -855,7 +861,12 @@ async def test_human_question_opens_interaction_and_checkpoint(
         assert interaction.status == str(HumanInteractionStatus.OPEN)
         assert interaction.question == "请确认客户名单"
         assert interaction.deadline_at <= task.deadline_at
-        checkpoint = await session.get(TaskExecutionCheckpoint, current.last_checkpoint_id)
+        checkpoint = await session.scalar(
+            select(TaskExecutionCheckpoint)
+            .where(TaskExecutionCheckpoint.execution_id == task.id)
+            .order_by(TaskExecutionCheckpoint.checkpoint_no.desc())
+            .limit(1)
+        )
         assert checkpoint is not None and checkpoint.state_json["schema_version"] == 1
         human_events = list(
             await session.scalars(

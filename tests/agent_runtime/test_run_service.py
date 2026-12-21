@@ -1,28 +1,44 @@
 import asyncio
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from muad_agent_core.agent.termination import TerminationSnapshot
+from muad_agent_core.agent.termination import (
+    FailureEvidence,
+    FailureState,
+    TerminationSnapshot,
+)
 from muad_agent_runtime.application import run_service as run_service_module
-from muad_agent_runtime.application.async_tools.continuation_service import ExecutionLeaseLost
+from muad_agent_runtime.application.async_tools.continuation_service import (
+    ExecutionLeaseLost,
+    ExecutionLifecycle,
+    ExecutionStopReason,
+    bind_execution_lifecycle,
+    reset_execution_lifecycle,
+)
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
 from muad_agent_runtime.application.executor import ExecutorEvent, ExecutorFactory
-from muad_agent_runtime.application.finalization import ToolCallRecord, build_finalization_facts
+from muad_agent_runtime.application.finalization import ToolCallRecord
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import (
     RunService,
     build_snapshot,
+    is_transient_db_error,
     reap_abandoned_runs,
+    run_terminal_once_with_fast_retry,
 )
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import (
     Artifact,
     CanonicalEvent,
     Conversation,
+    MessageDelivery,
     RunRecord,
+    RunSubmission,
 )
 from muad_contracts import (
     AttachmentRef,
@@ -32,6 +48,7 @@ from muad_contracts import (
     RunStatus,
 )
 from sqlalchemy import select
+from sqlalchemy.exc import DisconnectionError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_runtime.conftest import FakeResolveClient, TenantContext
@@ -358,7 +375,7 @@ async def _seed_waiting_run_with_snapshot(
             cancel_requested=False,
         )
         session.add(run)
-        snapshot = build_snapshot(run_id=run_id, tenant_id=tenant.tenant_id, resolved=resolved)
+        snapshot = build_snapshot(tenant_id=tenant.tenant_id, resolved=resolved)
         session.add(snapshot)
         await session.flush()
         run.snapshot_id = snapshot.id
@@ -423,9 +440,9 @@ async def test_continuation_uses_api09_credentials_in_memory(
     assert payload["model_id"] == str(resolved.model.id)
 
     async with get_session_factory()() as session:
-        snapshot = await session.scalar(
-            select(RuntimeSnapshot).where(RuntimeSnapshot.run_id == run_id)
-        )
+        run = await session.get(RunRecord, run_id)
+        assert run is not None and run.snapshot_id is not None
+        snapshot = await session.get(RuntimeSnapshot, run.snapshot_id)
         assert snapshot is not None
         assert "api_key" not in snapshot.model_json
 
@@ -576,6 +593,92 @@ async def test_finalize_with_lost_terminal_cas_does_not_crash(
     assert [r.event_type for r in rows if r.event_type in ("RUN_COMPLETED", "RUN_FAILED")] == []
 
 
+async def test_finalize_run_fences_lease_expiry_after_ensure(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ensure 通过后租约在终态 UPDATE 前过期：SQL 栅栏拒绝，不写终态/事件。"""
+    run_id = await _insert_run(
+        tenant,
+        "RUNNING",
+        lease_until=datetime.now(UTC) + timedelta(milliseconds=250),
+    )
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+
+        async def slow_task_family(*_args: Any, **_kwargs: Any) -> None:
+            await asyncio.sleep(0.5)
+            return None
+
+        monkeypatch.setattr(run_service_module, "read_run_task_family", slow_task_family)
+        with pytest.raises(ExecutionLeaseLost):
+            await service._finalize_run(run, uuid.uuid4(), "done", agent_key="agent")
+    async with get_session_factory()() as session:
+        row = await session.get(RunRecord, run_id)
+        assert row is not None and row.status == "RUNNING"
+        assert row.lease_owner == "instance-a"
+        events = (
+            await session.scalars(
+                select(CanonicalEvent).where(CanonicalEvent.run_id == run_id)
+            )
+        ).all()
+    assert [e.event_type for e in events if e.event_type in ("RUN_COMPLETED", "RUN_FAILED")] == []
+
+
+@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("rejected", ["owner", "epoch"])
+async def test_finalize_rejects_owner_or_epoch_switched_before_lock(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    failure: bool,
+    rejected: str,
+) -> None:
+    run_id = await _insert_run(tenant, "RUNNING")
+    async with get_session_factory()() as session:
+        stale = await session.get(RunRecord, run_id)
+        assert stale is not None
+        async with get_session_factory()() as other:
+            row = await other.get(RunRecord, run_id)
+            assert row is not None
+            if rejected == "owner":
+                row.lease_owner = "new-owner"
+            else:
+                row.execution_epoch += 1
+            await other.commit()
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        with pytest.raises(ExecutionLeaseLost):
+            if failure:
+                await service._finalize_failed(
+                    stale, uuid.uuid4(), RuntimeError("failed"), agent_key="agent"
+                )
+            else:
+                await service._finalize_run(stale, uuid.uuid4(), "done", agent_key="agent")
+    async with get_session_factory()() as session:
+        row = await session.get(RunRecord, run_id)
+        assert row is not None and row.status == "RUNNING"
+        events = (
+            await session.scalars(
+                select(CanonicalEvent).where(CanonicalEvent.run_id == run_id)
+            )
+        ).all()
+    assert [e.event_type for e in events if e.event_type in ("RUN_COMPLETED", "RUN_FAILED")] == []
+
+
 async def test_auto_resume_keeps_attachments_of_the_new_message(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
@@ -589,7 +692,7 @@ async def test_auto_resume_keeps_attachments_of_the_new_message(
     run_id = await _insert_run(tenant, "WAITING_INPUT")
     async with get_session_factory()() as session:
         # 续跑从**已落库的快照**重建 Agent/Model/Skill/MCP ⇒ 这一行必须真的存在
-        snapshot = build_snapshot(run_id=run_id, tenant_id=tenant.tenant_id, resolved=fake_resolve.response)
+        snapshot = build_snapshot(tenant_id=tenant.tenant_id, resolved=fake_resolve.response)
         session.add(snapshot)
         await session.flush()
         run = await session.get(RunRecord, run_id)
@@ -658,7 +761,7 @@ async def test_auto_resume_keeps_attachments_of_the_new_message(
     assert event.payload_json["text"] == "补充一句"
     assert [item["artifact_id"] for item in event.payload_json["attachments"]] == [str(rows[0].id)]
 
-    # ③ 执行器看到的当前消息里带着它
+    # ③ 执行器看到的当前消息里带着它，且当前消息身份是这次答复而不是原 Run 的输入
     assert captured, "自动 resume 必须真的起执行器"
     content = captured[-1].input_content
     assert content is not None and "补充.txt" in str(content)
@@ -868,11 +971,47 @@ def test_no_progress_maps_to_run_no_progress() -> None:
     assert _error_code_for(RunnerNoProgress("identical failures")) == "RUN_NO_PROGRESS"
 
 
+async def test_published_draft_only_appends_run_terminal(
+    tenant: TenantContext, fake_resolve: FakeResolveClient
+) -> None:
+    run_id = await _insert_run(tenant, status="RUNNING")
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        submission = RunSubmission(
+            tenant_id=tenant.tenant_id, actor_user_id=tenant.platform_user_id, run_id=run.id,
+            conversation_id=run.conversation_id, endpoint="CREATE", idempotency_key=uuid.uuid4().hex,
+            request_fingerprint="draft",
+        )
+        session.add(submission)
+        await session.flush()
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id, conversation_id=run.conversation_id, run_id=run_id,
+            event_type="ASSISTANT_MESSAGE", stream_type="message.completed",
+            payload={"text": "待确认", "draft_id": str(uuid.uuid4())},
+        )
+        service = RunService(
+            session, fake_resolve, "instance-a", NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        await service._append_success_terminal(
+            session, row=run, target=RunStatus.COMPLETED, cancelled=False,
+            locale=None, final_text=None, submission_id=submission.id,
+        )
+        await session.flush()
+        types = await session.scalars(
+            select(CanonicalEvent.event_type)
+            .where(CanonicalEvent.run_id == run_id)
+            .order_by(CanonicalEvent.seq)
+        )
+        assert list(types) == ["ASSISTANT_MESSAGE", "RUN_COMPLETED"]
+
+
 async def test_repeated_preview_text_is_replaced_with_a_short_prompt(
     tenant: TenantContext, fake_resolve: FakeResolveClient
 ) -> None:
     """工具已发布的预览被模型逐字复述时，最终正文收成一句确认提示。"""
-    from muad_agent_runtime.application.activity_messages import activity_messages
+    from muad_api.activity_messages import activity_messages
 
     run_id = await _insert_run(tenant, status="RUNNING")
     activity = activity_messages("zh-CN")
@@ -939,19 +1078,24 @@ async def test_append_pending_failure_wires_disclosure_and_dedup(
                 '"platform": {"code": "9002", "message": "权限不足"}}}'
             ),
         )
-        facts = build_finalization_facts(
-            error_code=None, snapshot=None, tool_calls=[record],
-        )
-
-        async def fake_facts(*args: Any, **kwargs: Any) -> Any:
-            return facts
-
         async def fake_locale(*args: Any, **kwargs: Any) -> str:
             return "zh-CN"
 
-        monkeypatch.setattr(service, "_finalization_facts", fake_facts)
         monkeypatch.setattr(run_service_module, "frozen_run_locale", fake_locale)
-        snapshot = TerminationSnapshot(status="COMPLETED")
+        snapshot = TerminationSnapshot(
+            status="COMPLETED",
+            failure_state=FailureState(
+                pending_ordinary_failure=FailureEvidence(
+                    tool=record.tool_name,
+                    tool_call_id="c1",
+                    status="FAILED",
+                    code="SKILL_EXECUTION_FAILED",
+                    message="平台取数失败",
+                    failure_layer="CONTENT",
+                    evidence_preview=record.evidence_preview,
+                )
+            ),
+        )
 
         text = await service._append_pending_failure(run, snapshot, "已完成。")
         assert "已完成。" in text
@@ -961,3 +1105,573 @@ async def test_append_pending_failure_wires_disclosure_and_dedup(
 
         again = await service._append_pending_failure(run, snapshot, text)
         assert again == text
+
+
+async def test_terminal_attachments_pick_latest_output_and_exclude_explicit(
+    tenant: TenantContext,
+) -> None:
+    """每个逻辑文件只挂最新版本；已显式发布/结果未知的产物不再由终态补发。"""
+    run_id = await _insert_run(tenant, "COMPLETED")
+    logical = uuid.uuid4()
+    async with get_session_factory()() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        old = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=logical,
+            version=1,
+            storage_key="runs/report-v1.txt",
+            media_type="text/plain",
+            size=1,
+            checksum="sha256:" + "a" * 64,
+            metadata_json={},
+        )
+        new = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=logical,
+            version=2,
+            storage_key="runs/report-v2.txt",
+            media_type="text/plain",
+            size=2,
+            checksum="sha256:" + "b" * 64,
+            metadata_json={},
+        )
+        explicit = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=uuid.uuid4(),
+            version=1,
+            storage_key="runs/explicit.txt",
+            media_type="text/plain",
+            size=3,
+            checksum="sha256:" + "c" * 64,
+            metadata_json={},
+        )
+        unknown_explicit = Artifact(
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+            task_id=None,
+            conversation_id=run.conversation_id,
+            artifact_type="OUTPUT",
+            logical_file_id=uuid.uuid4(),
+            version=1,
+            storage_key="runs/unknown-explicit.txt",
+            media_type="text/plain",
+            size=4,
+            checksum="sha256:" + "d" * 64,
+            metadata_json={},
+        )
+        session.add_all([old, new, explicit, unknown_explicit])
+        await session.flush()
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id,
+            conversation_id=run.conversation_id,
+            run_id=run_id,
+            event_type="ARTIFACT_CREATED",
+            payload={"artifact_id": str(explicit.id)},
+            artifact_id=explicit.id,
+        )
+        session.add(
+            MessageDelivery(
+                tenant_id=tenant.tenant_id,
+                owner_type="RUN",
+                owner_id=run_id,
+                message_key=f"run:{run_id}:artifact:{unknown_explicit.id}",
+                kind="ARTIFACT",
+                target_key="WECOM:test",
+                payload_json={
+                    "attachments": [{"artifact_id": str(unknown_explicit.id)}]
+                },
+                status="UNKNOWN",
+                attempt_count=1,
+            )
+        )
+        await session.commit()
+
+    async with get_session_factory()() as session:
+        attachments = await RunService._run_output_attachments(
+            object.__new__(RunService),
+            session,
+            tenant_id=tenant.tenant_id,
+            run_id=run_id,
+        )
+    assert [item["artifact_id"] for item in attachments] == [str(new.id)]
+    assert attachments[0]["checksum"] == new.checksum
+
+
+class _HeartbeatSubject:
+    """只复用 RunService 心跳方法的最小主体，避免为每次心跳重试拉起完整服务。"""
+
+    _renew_lease_loop = RunService._renew_lease_loop
+    _renew_lease_round = RunService._renew_lease_round
+    _wait_renew_attempt = RunService._wait_renew_attempt
+    _renew_error_outcome = RunService._renew_error_outcome
+    _cancel_renew_task = RunService._cancel_renew_task
+
+    def __init__(self, renew: Any) -> None:
+        self._settings = SimpleNamespace(run_heartbeat_sec=0.01, run_lease_sec=60)
+        self.renew = renew
+        self.calls = 0
+
+    async def _renew_lease(self, run: Any) -> bool:
+        self.calls += 1
+        return await self.renew(run)
+
+
+def test_transient_db_error_classification() -> None:
+    from sqlalchemy.exc import DisconnectionError, InterfaceError
+
+    assert is_transient_db_error(OperationalError("stmt", {}, Exception("db down"))) is False
+    assert is_transient_db_error(InterfaceError("stmt", {}, Exception("bad"))) is False
+    assert is_transient_db_error(IntegrityError("stmt", {}, Exception("dup"))) is False
+    assert is_transient_db_error(ExecutionLeaseLost("lost")) is False
+    assert is_transient_db_error(RuntimeError("business")) is False
+    assert is_transient_db_error(TimeoutError("pool wait")) is False
+    assert is_transient_db_error(DisconnectionError("disconnected")) is True
+    assert is_transient_db_error(ConnectionResetError("reset")) is True
+
+    class _CannotConnectNowError(Exception):
+        sqlstate = "57P03"
+    _CannotConnectNowError.__module__ = "asyncpg.exceptions"
+    _CannotConnectNowError.__name__ = "CannotConnectNowError"
+    assert is_transient_db_error(_CannotConnectNowError("recovery")) is True
+
+
+async def test_terminal_fast_retry_retries_transient_once_and_returns() -> None:
+    calls = 0
+
+    async def operation() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise DisconnectionError("db down")
+        return "ok"
+
+    result = await run_terminal_once_with_fast_retry(
+        operation, run_id=uuid.uuid4(), operation_name="test"
+    )
+
+    assert result == "ok" and calls == 2
+
+
+async def test_terminal_fast_retry_success_and_failure_share_one_retry() -> None:
+    calls = 0
+
+    async def always_transient() -> str:
+        nonlocal calls
+        calls += 1
+        raise DisconnectionError("db down")
+
+    with pytest.raises(DisconnectionError):
+        await run_terminal_once_with_fast_retry(
+            always_transient, run_id=uuid.uuid4(), operation_name="test"
+        )
+    assert calls == 2, "连续瞬时失败最多一次快速重试"
+
+    for error in (RuntimeError("business"), ExecutionLeaseLost("lost")):
+        calls = 0
+
+        async def non_transient(bound_error: Exception = error) -> str:
+            nonlocal calls
+            calls += 1
+            raise bound_error
+
+        with pytest.raises(type(error)):
+            await run_terminal_once_with_fast_retry(
+                non_transient, run_id=uuid.uuid4(), operation_name="test"
+            )
+        assert calls == 1, f"{type(error).__name__} 不得重试"
+
+
+async def test_terminal_fast_retry_budget_covers_slow_cancellation_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_TOTAL_BUDGET_SEC", 0.4)
+    monkeypatch.setattr(run_service_module, "_DB_RECOVERY_CLEANUP_RESERVE_SEC", 0.2)
+    calls = 0
+    cleaned_up = False
+
+    async def slow_cancel_cleanup() -> str:
+        nonlocal calls, cleaned_up
+        calls += 1
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.15)
+            cleaned_up = True
+            raise
+        return "never"
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await run_terminal_once_with_fast_retry(
+            slow_cancel_cleanup, run_id=uuid.uuid4(), operation_name="test"
+        )
+    elapsed = time.monotonic() - started
+
+    assert calls == 1
+    assert cleaned_up is True
+    assert 0.34 <= elapsed <= 0.48, (
+        f"预算必须为取消清理预留时间且总耗时受总预算约束：{elapsed:.3f}s"
+    )
+
+async def test_terminal_fast_retry_does_not_retry_pool_saturation() -> None:
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    calls = 0
+
+    async def saturated() -> str:
+        nonlocal calls
+        calls += 1
+        raise PoolTimeout("connection pool timeout")
+
+    started = time.monotonic()
+    with pytest.raises(PoolTimeout):
+        await run_terminal_once_with_fast_retry(
+            saturated, run_id=uuid.uuid4(), operation_name="test"
+        )
+    assert calls == 1
+    assert time.monotonic() - started < 0.2
+
+
+async def test_heartbeat_transient_retry_succeeds_without_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
+    lifecycle = ExecutionLifecycle()
+    failures = 0
+
+    async def renew(_run: Any) -> bool:
+        nonlocal failures
+        if failures == 0:
+            failures += 1
+            raise DisconnectionError("db down")
+        return True
+
+    subject = _HeartbeatSubject(renew)
+    run = SimpleNamespace(id=uuid.uuid4())
+    task = asyncio.create_task(subject._renew_lease_loop(run, lifecycle=lifecycle))
+    try:
+        await asyncio.sleep(0.08)
+        assert task.done() is False
+        assert lifecycle.stop_reason is None
+        assert subject.calls >= 2, "瞬时故障后应快速恢复续租"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def test_heartbeat_persistent_failure_is_bounded_and_stops_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_RETRY_SEC", 0.01)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.2)
+    lifecycle = ExecutionLifecycle()
+    subject = _HeartbeatSubject(_always_raises_db)
+    execution_task = asyncio.create_task(asyncio.sleep(30))
+    started = time.monotonic()
+    await asyncio.wait_for(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        ),
+        timeout=0.5,
+    )
+    elapsed = time.monotonic() - started
+    assert subject.calls == 2, "心跳重试次数必须有界且不形成重试风暴"
+    assert lifecycle.stop_reason is ExecutionStopReason.HEARTBEAT_EXHAUSTED
+    assert execution_task.cancelling() > 0
+    with pytest.raises(asyncio.CancelledError):
+        await execution_task
+    assert elapsed < 0.45
+
+
+async def _always_raises_db(_run: Any) -> bool:
+    raise DisconnectionError("db down")
+
+
+async def test_heartbeat_non_transient_error_does_not_retry() -> None:
+    lifecycle = ExecutionLifecycle()
+    subject = _HeartbeatSubject(_always_raises_business)
+    execution_task = asyncio.create_task(asyncio.sleep(30))
+    await asyncio.wait_for(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        ),
+        timeout=0.5,
+    )
+    assert subject.calls == 1
+    assert lifecycle.stop_reason is ExecutionStopReason.HEARTBEAT_EXHAUSTED
+    assert execution_task.cancelling() > 0
+    with pytest.raises(asyncio.CancelledError):
+        await execution_task
+
+
+async def _always_raises_business(_run: Any) -> bool:
+    raise RuntimeError("not transient")
+
+
+async def test_heartbeat_false_during_active_yield_or_terminal_does_not_cancel() -> None:
+    for state in ("yield", "terminal"):
+        lifecycle = ExecutionLifecycle()
+        if state == "yield":
+            lifecycle.mark_active_yield()
+        else:
+            assert lifecycle.claim_terminal_intent()
+
+        async def denied(_run: Any) -> bool:
+            return False
+
+        subject = _HeartbeatSubject(denied)
+        execution_task = asyncio.create_task(asyncio.sleep(30))
+        try:
+            await asyncio.wait_for(
+                subject._renew_lease_loop(
+                    SimpleNamespace(id=uuid.uuid4()),
+                    lifecycle=lifecycle,
+                    execution_task=execution_task,
+                ),
+                timeout=0.5,
+            )
+            assert lifecycle.stop_reason is None
+            assert not execution_task.cancelled()
+        finally:
+            execution_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await execution_task
+
+
+async def test_heartbeat_timeout_stops_business_before_db_cleanup_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from muad_agent_runtime.application import run_service as run_service_module
+
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.15)
+    monkeypatch.setattr(run_service_module, "_HEARTBEAT_RECOVERY_MAX_ATTEMPTS", 1)
+    renew_started = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    business_stopped: list[float] = []
+
+    async def slow_renew(_run: Any) -> bool:
+        renew_started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)
+            cleanup_finished.set()
+            raise
+        return True
+
+    async def business() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            business_stopped.append(time.monotonic())
+            raise
+
+    lifecycle = ExecutionLifecycle()
+    subject = _HeartbeatSubject(slow_renew)
+    execution_task = asyncio.create_task(business())
+    loop_task = asyncio.create_task(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        )
+    )
+    try:
+        await asyncio.wait_for(renew_started.wait(), timeout=1)
+        started = time.monotonic()
+        async with asyncio.timeout(0.5):
+            while not business_stopped:
+                await asyncio.sleep(0.005)
+        stop_delay = business_stopped[0] - started
+        assert stop_delay <= 0.25, f"业务应在心跳硬预算耗尽时立即停止：{stop_delay:.3f}s"
+        assert not cleanup_finished.is_set(), "业务停止不等待 DB 操作完成取消清理"
+        assert lifecycle.stop_reason is ExecutionStopReason.HEARTBEAT_EXHAUSTED
+        with pytest.raises(asyncio.CancelledError):
+            await execution_task
+        await asyncio.wait_for(loop_task, timeout=1)
+        assert cleanup_finished.is_set()
+    finally:
+        for task in (loop_task, execution_task):
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+
+async def test_heartbeat_defers_loss_decision_while_yield_transaction_in_progress() -> None:
+    for outcome in ("commit", "rollback"):
+        lifecycle = ExecutionLifecycle()
+        lifecycle.begin_active_yield()
+
+        async def denied(_run: Any) -> bool:
+            return False
+
+        subject = _HeartbeatSubject(denied)
+        execution_task = asyncio.create_task(asyncio.sleep(30))
+        loop_task = asyncio.create_task(
+            subject._renew_lease_loop(
+                SimpleNamespace(id=uuid.uuid4()),
+                lifecycle=lifecycle,
+                execution_task=execution_task,
+            )
+        )
+        try:
+            await asyncio.sleep(0.05)
+            assert not loop_task.done(), "提交窗口内心跳必须暂缓失权裁决"
+            assert lifecycle.stop_reason is None
+            assert not execution_task.cancelled()
+            if outcome == "commit":
+                lifecycle.confirm_active_yield()
+                await asyncio.wait_for(loop_task, timeout=0.5)
+                assert lifecycle.active_yield is True
+                assert lifecycle.stop_reason is None
+                assert not execution_task.cancelled()
+            else:
+                lifecycle.abort_active_yield()
+                await asyncio.wait_for(loop_task, timeout=0.5)
+                assert lifecycle.active_yield is False
+                assert lifecycle.stop_reason is ExecutionStopReason.LEASE_LOST
+                assert execution_task.cancelling() > 0
+                with pytest.raises(asyncio.CancelledError):
+                    await execution_task
+        finally:
+            if not loop_task.done():
+                loop_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await loop_task
+            if not execution_task.done():
+                execution_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await execution_task
+
+
+async def test_heartbeat_false_while_executing_marks_lease_lost_and_cancels() -> None:
+    lifecycle = ExecutionLifecycle()
+
+    async def denied(_run: Any) -> bool:
+        return False
+
+    subject = _HeartbeatSubject(denied)
+    execution_task = asyncio.create_task(asyncio.sleep(30))
+    await asyncio.wait_for(
+        subject._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()),
+            lifecycle=lifecycle,
+            execution_task=execution_task,
+        ),
+        timeout=0.5,
+    )
+    assert lifecycle.stop_reason is ExecutionStopReason.LEASE_LOST
+    assert execution_task.cancelling() > 0
+    with pytest.raises(asyncio.CancelledError):
+        await execution_task
+
+
+async def test_finalize_wrapper_claims_single_terminal_intent(
+    tenant: TenantContext,
+    fake_resolve: FakeResolveClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = await _insert_run(tenant, "RUNNING")
+    async with get_session_factory()() as session:
+        service = RunService(
+            session,
+            fake_resolve,
+            "instance-a",
+            NullPlatformSettingsClient(),
+            supervisor=ExecutionSupervisor(),
+        )
+        attempts: list[str] = []
+
+        async def always_transient(*_args: Any, **_kwargs: Any) -> Any:
+            attempts.append("attempt")
+            raise DisconnectionError("db down")
+
+        monkeypatch.setattr(service, "_finalize_run_once", always_transient)
+        monkeypatch.setattr(service, "_finalize_failed_once", always_transient)
+        lifecycle = ExecutionLifecycle()
+        token = bind_execution_lifecycle(lifecycle)
+        try:
+            with pytest.raises(DisconnectionError):
+                await service._finalize_run(
+                    await session.get(RunRecord, run_id), uuid.uuid4(), "done", agent_key="agent"
+                )
+            assert len(attempts) == 2
+            assert lifecycle.terminal_intent is True
+            with pytest.raises(ExecutionLeaseLost):
+                await service._finalize_failed(
+                    await session.get(RunRecord, run_id),
+                    uuid.uuid4(),
+                    RuntimeError("must not reclassify"),
+                    agent_key="agent",
+                )
+            assert len(attempts) == 2, "已尝试过终态结算后不得再次结算"
+        finally:
+            reset_execution_lifecycle(token)
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_pending_yield_cannot_extend_heartbeat_or_interrupt_cleanup(
+    monkeypatch: pytest.MonkeyPatch, blocked: bool,
+) -> None:
+    from muad_agent_runtime.application import run_service as module
+
+    monkeypatch.setattr(module, "_HEARTBEAT_RECOVERY_BUDGET_SEC", 0.05)
+    lifecycle = ExecutionLifecycle()
+    lifecycle.begin_active_yield()
+    cleanup_started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def renew(_run: Any) -> bool:
+        if not blocked:
+            return False
+        try:
+            await asyncio.sleep(30)
+        finally:
+            cleanup_started.set()
+            await asyncio.sleep(0.05)
+            cleaned.set()
+        return True
+
+    async def execute() -> None:
+        heartbeat = asyncio.create_task(_HeartbeatSubject(renew)._renew_lease_loop(
+            SimpleNamespace(id=uuid.uuid4()), lifecycle=lifecycle,
+            execution_task=asyncio.current_task(),
+        ))
+        try:
+            await asyncio.sleep(30)
+        finally:
+            lifecycle.abort_active_yield()
+            if blocked:
+                await cleanup_started.wait()
+            await lifecycle.stop_heartbeat(heartbeat)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(execute(), timeout=1)
+    assert lifecycle.stop_reason == ExecutionStopReason.HEARTBEAT_EXHAUSTED
+    assert cleaned.is_set() == blocked

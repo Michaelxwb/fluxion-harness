@@ -64,7 +64,9 @@ class RecordingDraftClient:
                 "payload": payload,
                 "session_target": draft["session_target"],
                 "what": payload.get("text") or payload.get("prompt") or draft["instruction"],
-                "when": "CRON 0 9 * * * (Asia/Shanghai)",
+                "effective_name": draft.get("name") or draft["instruction"][:160],
+                "recurrence": draft["recurrence"],
+                "destination": {"kind": "OTHER" if draft["delivery"]["intent"] == "PUSH" else "NONE"},
                 "first_fire_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
                 "timezone": "Asia/Shanghai",
                 "delivery": draft["delivery"]["intent"],
@@ -180,20 +182,23 @@ async def test_daily_report_golden_case_compiles_to_skill_plan() -> None:
         ),
     )
 
-    assert result["resolved_payload"]["kind"] == "SKILL_PLAN"
-    assert result["resolved_payload"]["skill_id"] == str(SKILL_ID)
-    assert result["preview"]["confidence"] == 1.0
-    assert result["preview"]["reason"]
-    assert result["budget_source"] == "NONE"
-    assert result["session_target"] == "isolated"
-    assert result["delivery"] == "NONE"
-    assert result["tools_allow"] == []
-    assert result["resolved_plan"]["payload"]["argv"][-1] == "{{previous_day}}"
+    assert result["preview_publication"] == "UNPUBLISHED"
+    assert result["resolved_payload"] == {
+        "input": {"company_id": "22921947"},
+        "argv": ["--company-id", "22921947", "--date", "{{previous_day}}"],
+        "window": {"kind": "DAY", "offset": -1},
+    }
+    for key in (
+        "status", "kind", "mode", "skill_id", "preview", "resolved_plan",
+        "delivery", "display", "expires_at", "budget_source", "session_target", "tools_allow",
+    ):
+        assert key not in result, f"模型回执不得携带 Runtime 预览字段 {key}"
 
     assert len(client.calls) == 1
     body = client.calls[0]["draft"]
     assert body["payload"]["kind"] == "SKILL_PLAN"
     assert body["payload"]["skill_id"] == str(SKILL_ID)
+    assert body["payload"]["argv"][-1] == "{{previous_day}}"
 
 
 async def test_summary_golden_case_compiles_to_agent_turn() -> None:
@@ -209,14 +214,17 @@ async def test_summary_golden_case_compiles_to_agent_turn() -> None:
         ),
     )
 
-    assert result["resolved_payload"]["kind"] == "AGENT_TURN"
-    assert result["budget_source"] == "PLATFORM"
-    assert result["tools_allow"] == [
+    assert result["preview_publication"] == "UNPUBLISHED"
+    assert result["resolved_payload"] == {
+        "prompt": "汇总 {{previous_day}} 的定时任务执行并指出阻塞项"
+    }
+    assert "kind" not in result["resolved_payload"]
+    payload = client.calls[0]["draft"]["payload"]
+    assert payload["kind"] == "AGENT_TURN"
+    assert payload["tools_allow"] == [
         "PLATFORM:list_tasks",
         f"SKILL:{SKILL_ID}:report.render",
     ]
-    assert result["preview"]["budget_source"] == "PLATFORM"
-    assert client.calls[0]["draft"]["payload"]["tools_allow"] == result["tools_allow"]
 
 
 async def test_reminder_golden_case_compiles_to_reminder() -> None:
@@ -224,10 +232,11 @@ async def test_reminder_golden_case_compiles_to_reminder() -> None:
     registry = _registry(client)
     result = await _invoke(registry, _args({"text": "9 点开周会"}))
 
-    assert result["resolved_payload"]["kind"] == "REMINDER"
-    assert result["resolved_payload"]["text"] == "9 点开周会"
-    assert result["budget_source"] == "NONE"
-    assert result["delivery"] == "NONE"
+    assert result["preview_publication"] == "UNPUBLISHED"
+    assert result["resolved_payload"] == {"text": "9 点开周会"}
+    assert "kind" not in result["resolved_payload"]
+    assert client.calls[0]["draft"]["payload"]["kind"] == "REMINDER"
+    assert client.calls[0]["draft"]["payload"]["text"] == "9 点开周会"
 
 
 async def test_ambiguous_golden_case_asks_one_business_question_without_a_draft() -> None:

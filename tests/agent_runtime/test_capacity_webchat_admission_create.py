@@ -346,7 +346,12 @@ async def _read_run_row(run_id: uuid.UUID) -> dict[str, Any] | None:
         row = await session.get(RunRecord, run_id)
         if row is None:
             return None
-        return {"status": str(row.status), "user_id": row.user_id, "tenant_id": row.tenant_id}
+        return {
+            "status": str(row.status),
+            "user_id": row.user_id,
+            "tenant_id": row.tenant_id,
+            "snapshot_id": row.snapshot_id,
+        }
 
 
 async def _read_frozen_policy(run_id: uuid.UUID) -> dict[str, Any]:
@@ -469,7 +474,9 @@ async def test_b230_create_run_commits_run_and_counts_in_one_transaction(
             run_row = await _read_run_row(started.run_id)
             assert run_row is not None, "受理返回前 Run 行必须已提交"
             assert run_row["user_id"] == tenant.platform_user_id
-            assert await _count_rows("runtime_snapshot", tenant.tenant_id, run_id=started.run_id) == 1
+            run_snapshot_id = (await _read_run_row(started.run_id) or {}).get("snapshot_id")
+            assert run_snapshot_id is not None
+            assert await _count_rows("runtime_snapshot", tenant.tenant_id, id=run_snapshot_id) == 1
             assert await _count_rows("run_submission", tenant.tenant_id, idempotency_key="b230-commit-1") == 1
             events = await _count_rows("canonical_event", tenant.tenant_id, run_id=started.run_id)
             assert events >= 2, "返回前 USER_MESSAGE/RUN_CREATED 必须已落库"

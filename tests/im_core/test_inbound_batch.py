@@ -202,6 +202,39 @@ async def test_published_member_is_not_registered_again() -> None:
     assert journal.batches[next(iter(journal.batches))].state == BATCH_STATE_PUBLISHED
 
 
+async def test_recover_and_new_message_on_same_route_both_publish() -> None:
+    journal = MemoryJournal()
+    old = InboundBatchCoordinator(journal=journal, publish=Publisher())
+    settings = BatchSettings(quiet_ms=1000, max_wait_ms=2000, max_attachments=5)
+    await old.register(_frame("t1", text="old"), settings)
+    await old.complete(_event("t1", text="old"))
+    await old.suspend_bot("tenant", "bot")
+
+    gate = asyncio.Event()
+    events: list[tuple[str, tuple[str, ...]]] = []
+
+    async def publish(event: InboundEvent, members: Any) -> None:
+        if event.external_message_id == "t1":
+            await gate.wait()
+        events.append((event.external_message_id, tuple(members)))
+
+    coordinator = InboundBatchCoordinator(journal=journal, publish=publish)
+    await coordinator.recover("tenant", "bot")
+    assert await coordinator.register(_frame("t1", text="old"), settings) is False
+    assert await coordinator.register(_frame("t2", text="new"), settings)
+    await coordinator.complete(_event("t2", text="new"))
+    gate.set()
+    for _ in range(100):
+        if events:
+            break
+        await asyncio.sleep(0.01)
+    assert [member for member, _ in events] == ["t1"]
+    assert coordinator.remaining(_frame("t2", text="new")) is not None
+    await coordinator.flush_route(_frame("t2", text="new"), "test")
+    assert sorted(member for member, _ in events) == ["t1", "t2"]
+    await coordinator.flush_all()
+
+
 async def test_explicit_flush_is_owned_by_batch_task_and_suspend_unblocks_caller() -> None:
     journal = MemoryJournal()
     entered = asyncio.Event()
