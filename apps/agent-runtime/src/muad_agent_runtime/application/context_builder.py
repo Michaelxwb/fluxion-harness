@@ -40,6 +40,9 @@ HISTORY_EVENT_TYPES = (
     "TOOL_SUBMISSION_FAILED",
 )
 
+#: Confirmed terminal facts that may turn an unmatched tool call into an unknown/cancelled fact.
+TERMINAL_TOOL_FACT_EVENT_TYPES = ("CANCEL", "RUN_COMPLETED", "RUN_FAILED")
+
 #: keyset 分页的单页事件数：只是查询分块，不是历史上限。
 READ_PAGE_SIZE = 20
 #: 尾部读取留出的组边界余量。
@@ -224,6 +227,13 @@ class DbBackedContextBuilder:
             events = _merge_events(
                 head_events, material_events, tail_events, protected_events, previous_exchange,
             )
+            events = await self._attach_terminal_tool_facts(
+                session,
+                tenant_id,
+                conversation_id,
+                events,
+                through_seq=through_seq,
+            )
             references = await self._artifact_references(
                 session, tenant_id, [event.artifact_id for event in events if event.artifact_id]
             )
@@ -263,6 +273,44 @@ class DbBackedContextBuilder:
             head_end_seq=head_end,
             earlier_records=earlier,
         )
+
+    @staticmethod
+    async def _attach_terminal_tool_facts(
+        session: AsyncSession,
+        tenant_id: str,
+        conversation_id: uuid.UUID,
+        events: list[CanonicalEvent],
+        *,
+        through_seq: int | None,
+    ) -> list[CanonicalEvent]:
+        """Read cancel/interruption facts only when an assistant turn left a tool call unmatched."""
+        paired = _paired_tool_results(events, {})
+        incomplete = [
+            event
+            for event in events
+            if event.event_type == "ASSISTANT_TURN"
+            and any(
+                call.id not in paired.get(event.seq, {})
+                for call in _tool_calls((event.payload_json or {}).get("tool_calls"))
+            )
+        ]
+        if not incomplete:
+            return events
+        minimum_seq = min(event.seq for event in incomplete)
+        statement = _select_events().where(
+            CanonicalEvent.tenant_id == tenant_id,
+            CanonicalEvent.conversation_id == conversation_id,
+            ((CanonicalEvent.is_deleted) == sa.false()),
+            CanonicalEvent.event_type.in_(TERMINAL_TOOL_FACT_EVENT_TYPES),
+            CanonicalEvent.seq > minimum_seq,
+            CanonicalEvent.seq <= through_seq if through_seq is not None else true(),
+        ).order_by(CanonicalEvent.seq)
+        terminal = _events_from_mappings(
+            _event_mappings(await session.execute(statement))
+        )
+        if not terminal:
+            return events
+        return _merge_events(events, terminal)
 
     @staticmethod
     async def _read_previous_exchange(
@@ -673,16 +721,58 @@ def _active_skill_context(
     return ActiveSkillContext(tuple(latest), tuple(group for group in groups if group))
 
 
+def _terminal_tool_fact(
+    events: Sequence[CanonicalEvent], turn: CanonicalEvent
+) -> tuple[str, CanonicalEvent] | None:
+    """Confirmed terminal fact after an assistant turn: user cancel or execution interruption."""
+    for event in events:
+        if event.seq <= turn.seq or event.run_id != turn.run_id:
+            continue
+        if event.event_type == "CANCEL":
+            return "cancelled", event
+        if event.event_type == "RUN_FAILED":
+            return "interrupted", event
+        if event.event_type == "RUN_COMPLETED":
+            status = (event.payload_json or {}).get("status")
+            if status == "CANCELLED":
+                return "cancelled", event
+            if status == "FAILED":
+                return "interrupted", event
+            if status in ("COMPLETED", "SUCCEEDED"):
+                return None
+    return None
+
+
+def _synthetic_tool_content(kind: str) -> str:
+    if kind == "cancelled":
+        return (
+            "[工具调用未完成：结果未知（用户已取消）；"
+            "用户已停止，未再次明确要求不得自动恢复全量执行。]"
+        )
+    return (
+        "[工具调用未完成：结果未知（执行中断）；"
+        "未确认的外部副作用保持未知，不要自动恢复全量执行。]"
+    )
+
+
 def _paired_tool_results(
     events: list[CanonicalEvent], references: Mapping[uuid.UUID, dict[str, JsonValue]]
 ) -> dict[int, dict[str, ModelMessage]]:
-    """按 Run 与声明轮次配对；跨轮可复用调用 ID，孤儿和重复结果不回放。"""
+    """按 Run 与声明轮次配对；跨轮可复用调用 ID，孤儿和重复结果不回放。
+
+    Unmatched calls only get a synthetic unknown TOOL message when a later
+    CANCEL/RUN_FAILED fact confirms the turn was cancelled/interrupted.
+    """
     pending: dict[tuple[uuid.UUID | None, str], int] = {}
     results: dict[int, dict[str, ModelMessage]] = {}
+    declared: dict[int, tuple[CanonicalEvent, tuple[ModelToolCall, ...]]] = {}
     for event in events:
         payload = event.payload_json or {}
         if event.event_type == "ASSISTANT_TURN":
-            for call in _tool_calls(payload.get("tool_calls")):
+            calls = _tool_calls(payload.get("tool_calls"))
+            if calls:
+                declared[event.seq] = (event, calls)
+            for call in calls:
                 pending[event.run_id, call.id] = event.seq
         elif event.event_type == "TOOL_CALL":
             call_id = payload.get("tool_call_id")
@@ -698,6 +788,24 @@ def _paired_tool_results(
                 tool_call_id=call_id,
                 source_event_id=str(event.id),
                 source_event_seq=event.seq,
+                origin="TOOL",
+            )
+    for turn_seq, (turn, calls) in declared.items():
+        missing = [call for call in calls if call.id not in results.get(turn_seq, {})]
+        if not missing:
+            continue
+        fact = _terminal_tool_fact(events, turn)
+        if fact is None:
+            continue
+        kind, terminal = fact
+        content = _synthetic_tool_content(kind)
+        for call in missing:
+            results.setdefault(turn_seq, {})[call.id] = ModelMessage(
+                role=ModelRole.TOOL,
+                content=content,
+                tool_call_id=call.id,
+                source_event_id=str(terminal.id),
+                source_event_seq=terminal.seq,
                 origin="TOOL",
             )
     return results
