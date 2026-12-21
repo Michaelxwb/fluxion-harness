@@ -52,6 +52,7 @@ async def test_shared_binding_injects_private_mount_and_trusted_file_launcher(tm
     context = broker()
     result = await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
         ready_dir=root, input={}, source="USER", timeout_sec=5, egress_broker=context,
+        risk_level="normal",
         argv=("--literal", "$HOME"), env={"MUAD_EGRESS_SOCKET": "/untrusted/socket"},
     ))
     assert result.exit_code == 0
@@ -78,6 +79,7 @@ async def test_dev_unsafe_runs_host_launcher_without_sandbox_mount(tmp_path):
     result = await SandboxedSkillExecutor(runner=runner, dev_unsafe=True).execute(
         SkillExecutionRequest(
             ready_dir=root, input={}, source="USER", timeout_sec=5, egress_broker=context,
+            risk_level="normal",
         ),
     )
     assert result.exit_code == 0
@@ -93,7 +95,8 @@ async def test_controlled_javascript_is_rejected_before_starting(tmp_path):
     runner = CaptureRunner()
     with pytest.raises(SkillExecutionError, match="EGRESS_CLIENT_UNSUPPORTED"):
         await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
-            ready_dir=root, script=script, input={}, source="USER", timeout_sec=5, egress_broker=broker(),
+            ready_dir=root, script=script, input={}, source="USER", timeout_sec=5,
+            egress_broker=broker(), risk_level="normal",
         ))
     assert not runner.started
 
@@ -109,6 +112,7 @@ async def test_trace_only_binding_preserves_javascript_execution(tmp_path, monke
 
     result = await SandboxedSkillExecutor(runner=runner).execute(SkillExecutionRequest(
         ready_dir=root, script=script, input={}, source="USER", timeout_sec=5,
+        risk_level="normal",
         egress_broker=InvocationEgressBroker.for_tracing(
             observe=observe, deadline_seconds=5, cleanup_seconds=1,
         ),

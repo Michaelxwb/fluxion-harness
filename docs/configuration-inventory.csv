@@ -2065,31 +2065,31 @@ packages/agent-core/src/muad_agent_core/adjudication/mcp_backend.py,26,COMMAND_A
 packages/agent-core/src/muad_agent_core/adjudication/mcp_backend.py,29,_MAPPABLE_SOURCES,"frozenset({'command', 'command_id', 'target'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/metrics.py,12,ADJUDICATION_DECISIONS_METRIC,'adjudication_decisions_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/policy.py,41,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,28,MCP,'mcp',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,29,BUILTIN,'builtin',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,30,SO,'so',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,34,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,35,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,36,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,42,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,43,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,44,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,45,HIGH_RISK_ONLY,'HIGH_RISK_ONLY',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,48,ADJUDICATION_DOMAINS,"('skill', 'chat', 'task', 'egress')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,51,ADJUDICATION_POLICY_SCHEMA_VERSION,2,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,59,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,60,REQUIRE_HUMAN,'REQUIRE_HUMAN',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,61,FAIL_OPEN,'FAIL_OPEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,67,EXECUTE,'EXECUTE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,68,BLOCK,'BLOCK',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,69,REVIEW,'REVIEW',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,70,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,71,EXECUTE_UNREVIEWED,'EXECUTE_UNREVIEWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,75,ALLOW,'allow',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,76,BLOCK,'block',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,77,REVIEW,'review',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,78,UNAVAILABLE,'unavailable',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,81,_SCOPING_ENV_KEYS,"('MUAD_ADJUDICATION_MODE', 'MUAD_ADJUDICATION_MODE_SKILL', 'MUAD_ADJUDICATION_MODE_CHAT', 'MUAD_ADJUDICATION_MODE_TASK', 'MUAD_ADJUDICATION_MODE_EGRESS')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,29,MCP,'mcp',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,30,BUILTIN,'builtin',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,31,SO,'so',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,35,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,36,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,37,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,43,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,44,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,45,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,46,HIGH_RISK_ONLY,'HIGH_RISK_ONLY',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,49,ADJUDICATION_DOMAINS,"('skill', 'chat', 'task', 'egress')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,52,ADJUDICATION_POLICY_SCHEMA_VERSION,2,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,60,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,61,REQUIRE_HUMAN,'REQUIRE_HUMAN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,62,FAIL_OPEN,'FAIL_OPEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,68,EXECUTE,'EXECUTE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,69,BLOCK,'BLOCK',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,70,REVIEW,'REVIEW',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,71,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,72,EXECUTE_UNREVIEWED,'EXECUTE_UNREVIEWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,76,ALLOW,'allow',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,77,BLOCK,'block',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,78,REVIEW,'review',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,79,UNAVAILABLE,'unavailable',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,82,_SCOPING_ENV_KEYS,"('MUAD_ADJUDICATION_MODE', 'MUAD_ADJUDICATION_MODE_SKILL', 'MUAD_ADJUDICATION_MODE_CHAT', 'MUAD_ADJUDICATION_MODE_TASK', 'MUAD_ADJUDICATION_MODE_EGRESS')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/skill_command.py,18,_COMMAND_HEADS,"frozenset({'curl', 'wget', 'fetch', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'python', 'python3', 'perl', 'ruby', 'node', 'php', 'sudo', 'doas', 'env', 'busybox', 'xargs', 'eval', 'base64', 'openssl'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/skill_command.py,60,_COMMAND_FLAGS,"('command', 'cmd')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/so_backend.py,37,_CALL_TIMEOUT_SECONDS,20.0,python-constant,code,协议标识、枚举、schema、文本或实现常量

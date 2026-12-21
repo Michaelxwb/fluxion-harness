@@ -529,3 +529,57 @@ code-flow task status <任务文档>                       # 11 × done
   升级行为变化说明（只设通路键时 skill 仍只审高危；另设 `MODE`/`MODE_*` 才继承全局）。
 
 > 按用户要求，本轮修改**未推送**；复核通过后再完整跑一遍测试并推送。
+
+---
+
+## 16. 第五轮复核（提交 `db06bf6e`）
+
+### 16.1 复核结论
+
+- **F31 ✅ 修复有效**。实测（`from_env`）：
+  `{}` → `OBSERVE / HIGH_RISK_ONLY`；`{BACKEND:so}` → `OBSERVE / HIGH_RISK_ONLY`；`{SO_PATH:/x}` → `OBSERVE / HIGH_RISK_ONLY`；`{VERIFY_BUILTIN:1}` → `OBSERVE / HIGH_RISK_ONLY`；`{MODE:ENFORCE}` → `ENFORCE / ENFORCE`；`{MODE_SKILL:OFF}` → `OBSERVE / OFF`。新增「只设 BACKEND」「只设 SO_PATH」两例覆盖。
+- **runbook 同步 ✅**：完整 `.env` 示例显式 `MODE_SKILL=HIGH_RISK_ONLY` 并注明继承规则；§7.3 补齐升级行为变化说明。
+
+### 16.2 残留（轻微·注释，待开发者）
+
+- **F32**：`settings.py` 模块头 docstring 仍写「完全未配置任何 `MUAD_ADJUDICATION_*` … 一旦显式配置任意一项」，与实现（仅按档位键 `_SCOPING_ENV_KEYS` 判定）不一致。~~已同步 `backend.design.md` 的变量表；代码注释因会触发行号漂移、需重生成配置清单，留给开发者随下次改动一并处理。~~ ✅ **已修复，待复核**（§17）：docstring 改为「未配置任何**档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）…；一旦显式配置了档位键…（只设 `BACKEND` / `SO_PATH` 等通路键不算决定审核范围）」，同步重生成 `docs/configuration-inventory.csv`。
+
+### 16.3 验证记录
+
+- 干净工作区：`tests/agent_core/adjudication`（排除 6 个本地不可收集文件）+ `test_configuration_inventory`：**394 passed, 8 skipped**。
+- `test_settings_domain_mode.py` + `test_settings_freeze.py` + `test_skill_risk_ui_contract.py` + inventory：**32 passed**。
+
+---
+
+## 17. 第六轮处理（F32 + 完整测试暴露的 F18 回归，2026-12-21，未推送）
+
+### 17.1 F32 ✅ 已修复
+
+- `settings.py` 模块头 docstring 的 `from_env()` 条目改为档位键口径：「未配置任何**档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）…；一旦显式配置了档位键，未显式设置的域档位继承全局 `MODE`（只设 `BACKEND` / `SO_PATH` 等通路键不算决定审核范围）」，与 `_SCOPING_ENV_KEYS` 判定一致。
+- docstring 增 1 行触发配置清单行号漂移，已重跑 `scripts/regen_config_inventory.py`（3387 行，25 处 +1），`test_configuration_inventory` 通过。
+
+### 17.2 F18 的回归（完整测试暴露，非 F32 引入）
+
+- **现象**：F18 把 `SkillExecutionRequest.risk_level` 缺省改为 `"high"`（fail-safe），但若干既有测试用 `DevUnsafeRunner` 且不传 `risk_level`，被 `_require_isolated_for_risk` 判为高危后拒绝：
+  - `test_sandboxed_skill_executor.py`：19 例 `high-risk skill requires bwrap isolation (runner=dev-unsafe)`；
+  - `test_high_risk_sandbox.py::test_request_risk_defaults_and_normalizes`：仍断言缺省 `normal`；
+  - `test_skill_egress_binding.py::test_dev_unsafe_runs_host_launcher_without_sandbox_mount` 等。
+- **判定**：产品侧默认 high 是正确方向（F18 本意，防未来漏传 fail-open）；`sandbox/workspace_shell.py` 的 `SkillExecutionRequest` 只走 `_run_controlled`、不经过 `_require_isolated_for_risk`，默认 high 对普通 shell 无行为影响。因此**修测试口径，不改产品默认**：
+  - `test_high_risk_sandbox.py`：缺省断言改为 `high`，并保留显式 `normal`/`high` 归一化断言；
+  - `test_sandboxed_skill_executor.py`：`_request` 辅助显式 `risk_level="normal"`（该文件只测执行器路径/环境/输出/协议，RULE-D7 门禁用例在 `test_high_risk_sandbox.py`）；
+  - `test_skill_egress_binding.py`：4 处执行构造显式 `risk_level="normal"`。
+- CI 此前 17/17 全绿不覆盖这份改动（尚未推送），故该回归只在本次完整本地跑中暴露。
+
+### 17.3 完整测试结果（本地 Windows，无 PG/Redis/bwrap）
+
+- 集合：`tests/agent_core` + `tests/console_skill` + `tests/frontend/test_skill_risk_ui_contract.py` + `tests/test_configuration_inventory.py` + `tests/agent_runtime/test_audit_upsert_sql.py` + `tests/agent_runtime/test_workspace_shell_tool.py`。
+- 结果：**1077 passed, 78 failed, 92 skipped**；78 个失败**全部为本地环境限制**，无一会因审核/风险改动而失败：
+  - `sandbox mount source must be absolute: '\usr'`、`bwrap probe failed [WinError 193]`：Windows 无 bwrap（`test_sandboxed_skill_executor`、`test_sandbox_runner`、`test_workspace_shell_tool`、`test_skill_egress_binding`、`test_draft_shell_limits`）；
+  - `os.killpg` / `asyncio.start_unix_server`：POSIX-only API（`test_skill_executor`、`test_skill_egress_binding`、`egress_ipc`）；
+  - `WinError 1314`（符号链接需管理员权限）：`test_skill_output_path`、`test_sandboxed_skill_executor` 的 collect_outputs 用例；
+  - `REDIS_URL is required`：本地无 Redis（`test_workspace_shell_tool` 2 例）；
+  - CRLF 换行断言（`test_skill_context_window`）、浮点计时抖动（`test_runner` 3 例）。
+- 与本次改动直接相关的集合全部通过：`tests/test_configuration_inventory.py`、`tests/agent_core/adjudication`（426 passed, 8 skipped）、`tests/console_skill`、`tests/frontend/test_skill_risk_ui_contract.py`、`tests/agent_runtime/test_audit_upsert_sql.py`。
+- 依赖 PG/Redis 的 `tests/migrations`、`tests/agent_runtime/test_run_service.py` 等本地无法初始化（`DATABASE_URL is required`），按项目策略交 CI/验收容器执行。
+
+> 仍未推送；等待第六轮复核与用户确认后再推送。

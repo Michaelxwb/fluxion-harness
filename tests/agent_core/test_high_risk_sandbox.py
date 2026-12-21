@@ -54,7 +54,9 @@ class _BwrapStubRunner:
 
 def test_request_risk_defaults_and_normalizes() -> None:
     root = Path(".")
-    assert _request(root).risk_level == "normal"
+    # 缺省也必须是 high（fail-safe）：调用方漏传时不能静默降级成 normal。
+    assert _request(root).risk_level == "high"
+    assert _request(root, risk_level="normal").risk_level == "normal"
     assert _request(root, risk_level="high").risk_level == "high"
     assert _request(root, risk_level="HIGH").risk_level == "high"
     # 缺失/非法值按 high（fail-safe，A 维度）。

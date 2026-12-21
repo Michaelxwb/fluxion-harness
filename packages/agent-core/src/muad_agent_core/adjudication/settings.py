@@ -1,8 +1,9 @@
 """审核开关与降级矩阵（design §3.2.5 / §3.4.2）：纯函数，无 I/O，便于单测与快照冻结。
 
 审核开关随 Run 快照冻结（只影响新 Run）。三个入口的缺省不同，别混用：
-- `from_env()`：完全未配置任何 `MUAD_ADJUDICATION_*` 时取全局 `OBSERVE`（只记录不拦截）+ skill 域
-  `HIGH_RISK_ONLY`（只审高危）；一旦显式配置任意一项，未显式设置的域档位继承全局 `MODE`；
+- `from_env()`：完全未配置任何**档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）时取全局
+  `OBSERVE`（只记录不拦截）+ skill 域 `HIGH_RISK_ONLY`（只审高危）；一旦显式配置了档位键，未显式
+  设置的域档位继承全局 `MODE`（只设 `BACKEND` / `SO_PATH` 等通路键不算决定审核范围）；
 - `parse()`（快照/设置段）：缺省与非法值回落到最严 `ENFORCE` + `FAIL_CLOSED`，域档位缺省继承全局；
 - dataclass 裸构造：`ENFORCE` + `FAIL_CLOSED`（供内部/测试基线）。
 - 四个域档位 `mode_skill/mode_chat/mode_task/mode_egress`：显式值优先，未配继承全局；

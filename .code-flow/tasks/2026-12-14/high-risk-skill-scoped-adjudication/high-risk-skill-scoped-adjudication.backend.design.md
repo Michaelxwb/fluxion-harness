@@ -277,7 +277,7 @@ env 变量（经 resolver 统一读取）：
 | 变量 | 作用 | 缺省 |
 |------|------|------|
 | `MUAD_ADJUDICATION_MODE` | 全局档位 | `OBSERVE`（部署默认只观察；`parse`/裸构造仍 `ENFORCE`） |
-| `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（可 `HIGH_RISK_ONLY`） | 未配置任何变量时 `HIGH_RISK_ONLY`；显式配置全局时继承全局 |
+| `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（可 `HIGH_RISK_ONLY`） | 未配置任何档位键（`MODE`/`MODE_*`）时 `HIGH_RISK_ONLY`；配置了档位键后未显式设置则继承全局 |
 | `MUAD_ADJUDICATION_MODE_CHAT` | chat 域档位 | 继承全局 |
 | `MUAD_ADJUDICATION_MODE_TASK` | task 域档位（`OFF` 只关闭非高危的异步任务送审；Run `effective_risk=high` 与高危 skill 仍强制送审） | 继承全局 |
 | `MUAD_ADJUDICATION_MODE_EGRESS` | egress 域档位（本期无触发点，仅解析/冻结/校验；实际出口不拦截） | 继承全局 |
