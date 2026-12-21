@@ -149,7 +149,7 @@ apps/agent-runtime/src/muad_agent_runtime/application/attachments/transcripts.py
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/transcripts.py,28,TRANSCRIPT_PREFIX,'transcripts',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/audit_batcher.py,35,RUNTIME_AUDIT_WRITE_FAILURES_METRIC,'audit_write_failures_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/audit_batcher.py,75,_TABLE_MODELS,"{'tool_call_audit': ToolCallAudit, 'model_invocation_audit': ModelInvocationAudit, 'egress_audit': EgressAudit}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/audit_batcher.py,347,_PROCESS_BATCHERS,{},python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/audit_batcher.py,355,_PROCESS_BATCHERS,{},python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/capacity_metrics.py,43,QUEUE_STAGES,"('WAITING_RUNTIME', 'WAITING_MODEL')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/capacity_metrics.py,44,ACTIVE_RUN_STATUSES,"('CREATED', 'RUNNING', 'WAITING_TOOL', 'WAITING_INPUT')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/capacity_metrics.py,45,MEMORY_JOB_STATES,"('PENDING', 'RUNNING', 'RETRY')",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -273,8 +273,8 @@ apps/agent-runtime/src/muad_agent_runtime/application/executor.py,772,_MESSAGE_S
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,773,_GATE_REASONS,"frozenset({'BLOCKED_ATTEMPT', 'UNVERIFIED_WRITE', 'RETRY_GUARDED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,774,_OUTPUT_NOTICES,"frozenset({'SKILL_STDOUT_LIMIT', 'SANDBOX_OUTPUT_LIMIT', 'SKILL_OUTPUT_PATH_INVALID', 'SANDBOX_START_FAILED'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/executor.py,782,_PROFILE_FAILURE_CAUSES,"frozenset({'CONTRACT', 'TRUNCATION'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/executor.py,2976,SKILL_FAMILY_TOOLS,frozenset({'execute'}),python-constant,code,实现常量；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/executor.py,3203,_SKILL_CONTEXT_TOOL_NAMES,"frozenset({'load_skill', 'read_skill_resource'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,2978,SKILL_FAMILY_TOOLS,frozenset({'execute'}),python-constant,code,实现常量；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/executor.py,3205,_SKILL_CONTEXT_TOOL_NAMES,"frozenset({'load_skill', 'read_skill_resource'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/experience_candidates.py,39,EXPERIENCE_TTL,timedelta(days=365),python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/experience_candidates.py,40,PROCEDURE,MemoryCategory.PROCEDURE,python-constant,code,学习链路新常量；协议/实现常量，不开放任意修改
 apps/agent-runtime/src/muad_agent_runtime/application/export_ports.py,34,_TERMINAL_STATUSES,"{'any': (RunStatus.COMPLETED.value, RunStatus.FAILED.value, RunStatus.CANCELLED.value), 'failed': (RunStatus.FAILED.value,), 'completed': (RunStatus.COMPLETED.value,), 'cancelled': (RunStatus.CANCELLED.value,)}",python-constant,code,协议标识、枚举、schema、文本或实现常量

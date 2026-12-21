@@ -297,7 +297,8 @@ class RuntimeAuditWriter:
                 "agent_disposition",
                 "diagnostic_json",
             ),
-            update_where="status = 'PENDING_REVIEW'",
+            # ON CONFLICT DO UPDATE 的 WHERE 与 SET 同作用域：裸列名会与 excluded 歧义。
+            update_where="tool_call_audit.status = 'PENDING_REVIEW'",
             preserve_json_keys=(("diagnostic_json", "adjudication"),),
         )
 

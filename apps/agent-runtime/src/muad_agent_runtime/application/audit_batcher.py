@@ -122,10 +122,10 @@ def _update_assignment(excluded: Any, entry: AuditEntry) -> dict[str, Any]:
         new_value = excluded[column]
         if column in preserved:
             key = preserved[column]
-            # ON CONFLICT DO UPDATE 的 SET 表达式里只能引用不带 schema 的目标表列：
-            # `getattr(model, column)` 会渲染成 `runtime.tool_call_audit.<col>`，PostgreSQL
-            # 解析为三段名后报 missing FROM-clause entry（ProgrammingError）。用裸列名引用。
-            prior = sa.column(column, JSONB()).op("->")(key)
+            # ON CONFLICT DO UPDATE 的 SET 表达式里引用目标行必须用「表名.列」限定，
+            # 且不能带 schema（三段名会报 missing FROM-clause entry）；裸列名又会与
+            # `excluded` 的同名列歧义（AmbiguousColumnError）。故用两段限定名。
+            prior = sa.literal_column(f"{entry.table}.{column}", JSONB()).op("->")(key)
             assignment[column] = sa.case(
                 (prior.is_(None), new_value),
                 else_=sa.func.coalesce(new_value, sa.literal({}, type_=JSONB)).op("||")(

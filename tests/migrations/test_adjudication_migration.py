@@ -1,4 +1,4 @@
-"""Migration 0069 (consolidated): adjudication capability + audit + run unattended.
+"""Migration 0071 (consolidated): adjudication capability + audit + run unattended.
 
 合并自原 0067_adjudication_fields 与 0068_run_unattended，置于迁移链末尾：
 
@@ -32,7 +32,7 @@ _requires_db = pytest.mark.skipif(
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-MIGRATION = ROOT / "migrations/versions/0069_adjudication_consolidated.py"
+MIGRATION = ROOT / "migrations/versions/0071_adjudication_consolidated.py"
 
 AUDIT_COLUMNS = {"adjudication_decision", "adjudicator_ref", "final_command_hash"}
 
@@ -81,8 +81,8 @@ async def _run_record_columns(engine: AsyncEngine) -> set[str]:
 
 def test_migration_revision_chain_and_columns() -> None:
     source = MIGRATION.read_text(encoding="utf-8")
-    assert 'revision = "0069"' in source
-    assert 'down_revision = "0067"' in source
+    assert 'revision = "0071"' in source
+    assert 'down_revision = "0070"' in source
     assert '"capabilities"' in source
     for column in AUDIT_COLUMNS:
         assert f'"{column}"' in source
@@ -95,7 +95,7 @@ def test_migration_revision_chain_and_columns() -> None:
 async def test_upgrade_adds_capabilities_audit_columns_and_unattended(
     datastore_at_revision, tmp_path: Path
 ) -> None:
-    info = datastore_at_revision("0063")
+    info = datastore_at_revision("0070")
     engine = create_async_engine(info["database_url"])
     legacy_id = uuid.uuid4()
     tenant = f"adjudication-migration-{uuid.uuid4()}"
@@ -118,7 +118,7 @@ async def test_upgrade_adds_capabilities_audit_columns_and_unattended(
                 },
             )
 
-        result = await _migrate(info, tmp_path, "upgrade", "0069")
+        result = await _migrate(info, tmp_path, "upgrade", "0071")
         assert result.returncode == 0, result.stderr
         assert AUDIT_COLUMNS <= await _audit_columns(engine)
         assert "unattended" in await _run_record_columns(engine)
@@ -145,25 +145,25 @@ async def test_upgrade_adds_capabilities_audit_columns_and_unattended(
         assert tuple(legacy) == (None, None, None)
         # 没有该租户的 mcp_server 行时标量为 None；有行时默认空数组。二者都不应报错。
         assert mcp_default in (None, [])
-        assert revision == "0069"
+        assert revision == "0071"
     finally:
         await engine.dispose()
 
 
 @_requires_db
 async def test_downgrade_removes_columns(datastore_at_revision, tmp_path: Path) -> None:
-    info = datastore_at_revision("0069")
+    info = datastore_at_revision("0071")
     engine = create_async_engine(info["database_url"])
     try:
         assert AUDIT_COLUMNS <= await _audit_columns(engine)
         assert "unattended" in await _run_record_columns(engine)
-        result = await _migrate(info, tmp_path, "downgrade", "0067")
+        result = await _migrate(info, tmp_path, "downgrade", "0070")
         assert result.returncode == 0, result.stderr
         assert not (AUDIT_COLUMNS & await _audit_columns(engine))
         assert "unattended" not in await _run_record_columns(engine)
         async with engine.connect() as connection:
             revision = await connection.scalar(sa.text("SELECT version_num FROM alembic_version"))
-        assert revision == "0067"
+        assert revision == "0070"
     finally:
         await engine.dispose()
 
@@ -189,16 +189,16 @@ def test_migration_chain_has_single_head_at_review_tail() -> None:
 async def test_upgrade_downgrade_upgrade_round_trip(
     datastore_at_revision, tmp_path: Path
 ) -> None:
-    """0067 → 0069 → 0067 → 0069 往返：重复升降不残留、不报错。"""
-    info = datastore_at_revision("0067")
+    """0070 → 0071 → 0070 → 0071 往返：重复升降不残留、不报错。"""
+    info = datastore_at_revision("0070")
     engine = create_async_engine(info["database_url"])
     try:
         assert not (AUDIT_COLUMNS & await _audit_columns(engine))
         for _ in range(2):
-            upgraded = await _migrate(info, tmp_path, "upgrade", "0069")
+            upgraded = await _migrate(info, tmp_path, "upgrade", "0071")
             assert upgraded.returncode == 0, upgraded.stderr
             assert AUDIT_COLUMNS <= await _audit_columns(engine)
-            downgraded = await _migrate(info, tmp_path, "downgrade", "0067")
+            downgraded = await _migrate(info, tmp_path, "downgrade", "0070")
             assert downgraded.returncode == 0, downgraded.stderr
             assert not (AUDIT_COLUMNS & await _audit_columns(engine))
     finally:
