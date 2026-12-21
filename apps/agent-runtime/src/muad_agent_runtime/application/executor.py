@@ -158,6 +158,7 @@ from .adjudication import (
     COMMAND_ADJUDICATOR,
     AdjudicationBackend,
     AdjudicationBackendKind,
+    AdjudicationConfigResolver,
     AdjudicationPolicy,
     AdjudicationSettings,
     BuiltinVerifyAdjudicationBackend,
@@ -3341,7 +3342,8 @@ def _adjudication_policy(
     时 normal 仍走原策略（未配置=不审），Run/当前 high 改走 `backend=None`（缺省 fail-closed）。
     """
     base = _frozen_tool_policy(request, workspace_sessions=workspace_sessions)
-    settings = request.adjudication or AdjudicationSettings.from_env()
+    # 走 resolver 而不直接 from_env：resolver 会 validate，非法域档位在运行期也能兜住。
+    settings = request.adjudication or AdjudicationConfigResolver.resolve()
 
     def _make_policy(backend: AdjudicationBackend | None) -> AdjudicationPolicy:
         def resolve_definition(name: str) -> ToolDefinition | None:

@@ -124,7 +124,7 @@
 
 ### Description
 
-新增迁移 0070（接审核迁移 `0069_adjudication_consolidated`，保持单 head）：`control.skill.risk_level String(16) NOT NULL server_default 'normal'`（存量刷新 normal，Q2）；`runtime.run_record.effective_risk String(16) NULL`；`runtime.tool_call_audit.risk_level String(16) NULL`。三列均可空/有默认，兼容存量行，`downgrade` 逆序删除。**审核相关迁移（含 mss-command-inspector-integration 的 0069 与本迁移）必须始终位于迁移链最后一个节点**：合并 main 若带入更高编号迁移，需重排 revision/down_revision 保证单 head 且审核迁移在链尾。
+新增迁移 0072（接审核合并迁移 `0071_adjudication_consolidated`，保持单 head）：`control.skill.risk_level String(16) NOT NULL server_default 'normal'`（存量刷新 normal，Q2）；`runtime.run_record.effective_risk String(16) NULL`；`runtime.tool_call_audit.risk_level String(16) NULL`。三列均可空/有默认，兼容存量行，`downgrade` 逆序删除。**审核相关迁移（0071 与本迁移 0072）必须始终位于迁移链最后一个节点**：合并 main 若带入更高编号迁移，需重排 revision/down_revision 保证单 head 且审核迁移在链尾。
 
 ### Spec Delta
 

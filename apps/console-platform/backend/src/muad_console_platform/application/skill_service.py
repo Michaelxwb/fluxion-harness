@@ -64,8 +64,12 @@ USER_SCOPE_SELECTED = "SELECTED"
 
 
 def _risk_level_of(skill: Skill) -> Literal["high", "normal"]:
-    """读取风险标记：仅 high 视为高危，缺失/非法统一回退 normal（读取默认 normal）。"""
-    return "high" if skill.risk_level == "high" else "normal"
+    """读取风险标记：只有显式 normal 才放行，缺失/非法一律 fail-safe 为 high。
+
+    与执行侧 `SkillExecutionRequest.__post_init__` 的口径一致；DB 层暂无 CHECK 约束，
+    读取侧不能把非法值当成普通，否则展示 normal、执行 high。
+    """
+    return "normal" if skill.risk_level == "normal" else "high"
 
 
 def skill_snapshot(skill: Skill) -> dict[str, Any]:
@@ -302,6 +306,9 @@ class SkillService:
         before = skill_snapshot(skill)
         updates = payload.model_dump(exclude_unset=True)
         if "risk_level" in updates:
+            # 风险标记只允许 ADMIN 调整：BUILDER 绕过 UI 直接调 API 也不能把高危降级。
+            if actor.role != ROLE_ADMIN:
+                raise AppError(ErrorCode.FORBIDDEN)
             raw_risk = updates.pop("risk_level")
             if raw_risk is not None:
                 updates["risk_level"] = self._validated_risk_level(raw_risk)

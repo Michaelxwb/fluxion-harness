@@ -230,12 +230,13 @@ class AdjudicationPolicy:
                 skip_reason="mode_off",
             )
             return ToolPolicyDecision(True)
-        skipped = self._skip_not_high_risk(self.risk_level)
-        if skipped is not None:
-            return skipped
         definition = self._definition(call)
         if not self._triggered(call, definition):
             return ToolPolicyDecision(True)
+        # 只在「本会送审」的调用上记 not_high_risk_skill，避免未触发审核的普通工具稀释指标。
+        skipped = self._skip_not_high_risk(self.risk_level)
+        if skipped is not None:
+            return skipped
         if self.intent_unknown:
             return await self._handle_intent_unknown(call, definition)
         return await self._adjudicate(call, definition)
@@ -417,7 +418,7 @@ class AdjudicationPolicy:
         request: AdjudicationRequest,
         latency_ms: int,
         *,
-        risk_level: str = "normal",
+        risk_level: str = "high",
     ) -> ToolPolicyDecision:
         # 审核元数据：policy 是唯一审计组装点，executor 只透传落库（TASK-008）。
         # 注意：审计列存**后端原始裁决**（verdict.decision），指标 decision 是**最终动作**
@@ -433,6 +434,9 @@ class AdjudicationPolicy:
                 skip_reason = "mode_observe"
             elif mode is DomainMode.OFF:
                 skip_reason = "mode_off"
+            elif verdict.decision == "unavailable":
+                # on_unavailable=FAIL_OPEN：后端不可用时放行，原因要可区分，不能记成空串。
+                skip_reason = "backend_fail_open"
             self._record_decision(
                 risk_level=risk_level,
                 decision="execute_unreviewed",

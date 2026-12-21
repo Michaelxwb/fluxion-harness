@@ -105,6 +105,8 @@
 
 优先级链：**全局 `OFF` ＞ Run high ＞ 域档位 ＞ 全局兜底**。
 
+> 注意两处例外：①`OBSERVE` 域里连"命令文本不可见 / 意图不可判"也放行（只记录 `intent_unknown`），异步任务的 `ENFORCE`/`HIGH_RISK_ONLY` 才会拒绝；②`MODE_TASK=OFF` 关闭整个异步任务送审，优先级高于"Run high 强制送审"。
+
 **两个正交的"无法判定"维度（勿混用）**：
 - **skill 风险缺失（risk 维度）** → fail-safe 按 `high`（FEAT-03）。
 - **命令意图不可判（intent 维度）** → `intent_unknown`：chat 转人工 / 异步拒（E-06），**不是 high 也不是 normal**。

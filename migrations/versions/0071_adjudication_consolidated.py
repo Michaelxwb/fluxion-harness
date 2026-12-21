@@ -1,6 +1,7 @@
 """Adjudication capability + audit fields + run unattended (mss-command-inspector-integration).
 
-合并自原 `adjudication_fields` 与 `run_unattended` 两份迁移，置于迁移链末尾（接在 `0070_runtime_pg_io_control_schema` 之后）：
+合并自原 `adjudication_fields` 与 `run_unattended` 两份迁移，接在 `0070_runtime_pg_io_control_schema`
+之后（其后仅剩 0072 skill 风险迁移，审核列的这次变更仍是本段最早的一步）：
 
 - `control.mcp_server` gains `capabilities`: per-server capability declarations
   (`[{"role":"COMMAND_ADJUDICATOR","tool":...,"request_map":...,"verdict_paths":...}]`).

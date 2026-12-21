@@ -466,7 +466,13 @@ class _TaskScopeAdjudicationPolicy:
         return self.policy.adjudicator_ref
 
     def _is_skill_call(self, call: PreparedToolCall) -> bool:
-        return call.tool_name == "execute" and call.arguments.get("target") == "skill"
+        if call.tool_name == "execute" and call.arguments.get("target") == "skill":
+            return True
+        # 读高危 skill 的指令/资源同样属于 skill 域：在这里提前抬升，
+        # 后续工具调用才会按抬升后的 effective_risk 归入 skill 域。
+        return call.tool_name in {"load_skill", "read_skill_resource"} and (
+            call.arguments.get("skill_key") is not None
+        )
 
     def _skill_risk(self, call: PreparedToolCall) -> str | None:
         raw_key = call.arguments.get("skill_key")

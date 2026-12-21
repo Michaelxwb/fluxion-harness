@@ -181,7 +181,7 @@ class AdjudicationVerdict:
 | `MUAD_ADJUDICATION_BACKEND` | 后端形态（互斥单选） | **mcp** / builtin / so |
 | `MUAD_ADJUDICATION_SO_PATH` | `backend=so` 时 `.so` 的**容器内**绝对路径 | 空串（so 形态必设） |
 | `MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS` | 外层调用 so 的超时（秒）；**须大于 `CMDINSPECT_LLM_TIMEOUT` 并留 5~10s 缓冲**，否则外层先截断为 `so_timeout`/`unavailable` | **20** |
-| `MUAD_ADJUDICATION_MODE` | 全局审核档位（兜底） | **ENFORCE** / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_MODE` | 全局审核档位（兜底） | **OBSERVE** / ENFORCE / OFF |
 | `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（未配继承全局） | ENFORCE / **HIGH_RISK_ONLY** / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_MODE_CHAT` | chat 域档位（未配继承全局） | ENFORCE / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_MODE_TASK` | task 域档位（未配继承全局即可；关闭任务通道用 `OFF`） | ENFORCE / OBSERVE / OFF |
@@ -191,9 +191,13 @@ class AdjudicationVerdict:
 
 > 生效优先级（RULE-D1）：全局 `MODE=OFF` 总闸 ＞ Run `effective_risk=high` 强制送审（域 OFF 跳过不了，仍按 ENFORCE；OBSERVE 只记录不拦）＞ 域档位 ＞ 全局兜底。`HIGH_RISK_ONLY` 仅 skill 域合法。
 
-审核是**进程级**配置：`agent-runtime` 与 `agent-worker` 都执行命令工具，**二者必须设同一组**；只配一个会出现"有的 Run 审核、有的不审核"。`console-platform` 不执行命令，配了也不起作用（无害）。
+> 缺省别混用：部署未配置任何 `MUAD_ADJUDICATION_*` 时，`from_env()` 取**全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`**（默认只观察、只审高危）。快照/设置段解析（`parse`）与 dataclass 裸构造回落到最严 `ENFORCE`，用于内部基线与非法值兜底。
+
+审核是**进程级**配置：`agent-runtime` 与 `agent-worker` 都执行命令工具，**二者必须设同一组**；只配一个会出现"有的 Run 审核、有的不审核"。`console-platform` 不执行命令，配了也不起作用（无害）。改完这组变量（含 `MODE` / `ON_UNAVAILABLE` / `*_MODE`）**必须重启 agent-runtime 与 agent-worker**；新值只影响重启后新开始的 Run（闸门在 Run 开始时冻结进快照），进行中的 Run 沿用旧值。
 
 > 任务通道不再有独立开关：worker 的定时任务、后台/即时任务沿用同一组变量与冻结设置，由 `MODE_TASK` 域档位控制（未配继承全局 `MODE`，关闭用 `OFF`），**任务一律按无人值守收敛**；高危 skill 无论域档位如何都会强制送审与强制沙箱（见 §6.7）。
+
+> 定时任务预扫（`task_command_preflight`）与运行期同口径：有 `argv` 用 argv，契约声明了 `command_field` 时还会扫该字段的参数值；预扫只在明确高风险时提前失败，**不因预扫不确定就拦截**，最终是否送审以运行期判定为准。
 
 **`backend=so` 时还有第二组变量**：它们不是 fluxion 读的，而是 **so 库自身**（`cmdinspect-core` 内核）在初始化时读的。两组都要设，缺一不可：
 
@@ -587,20 +591,21 @@ pytest tests/agent_core/adjudication/test_task_channel_policy.py -v
 
 ## 11. 升级已有环境（DB 迁移基线）
 
-审核/无人值守的 DDL 已合并为**末位迁移** `0069_adjudication_consolidated`（`down_revision=0067`），迁移链为 `… → 0066 → 0067(task_execution_trace_id) → 0069`，**单头 `0069`**。
+审核与无人值守的 DDL 已合并为 `0071_adjudication_consolidated`（`down_revision=0070`），其后是 skill 风险迁移 `0072_skill_risk_and_run_effective_risk`（`down_revision=0071`）。迁移链为 `… → 0069 → 0070(runtime_pg_io_control_schema) → 0071 → 0072`，**单头 `0072`**。
 
-**全新环境（测试/生产新建库）**：直接 `alembic upgrade head`，线性到 `0069`，无需额外操作。
+**全新环境（测试/生产新建库）**：直接 `alembic upgrade head`，线性到 `0072`，无需额外操作。
 
-**曾执行过旧 `0067_adjudication_fields` / `0068_run_unattended` 的环境**（`alembic_version` 指向已删除的 revision）：升级会报 `Can't locate revision identified by '00xx'`，需先做**无损基线**（先确认列，避免重复加列）：
+**曾执行过旧 `0067_adjudication_fields` / `0068_run_unattended`（或旧编号 `0069`）的环境**（`alembic_version` 指向已删除的 revision）：升级会报 `Can't locate revision identified by '00xx'`，需先做**无损基线**（先确认列，避免重复加列）：
 
-1. 查缺哪块 schema：`task.task_execution.trace_id`（来自 `0067`）；`runtime.tool_call_audit` 三列 + `runtime.run_record.unattended` + `control.mcp_server.capabilities`（来自 `0069`）。
+1. 查缺哪块 schema：`task.task_execution.trace_id`（来自 `0067`）；`runtime.tool_call_audit` 三列 + `runtime.run_record.unattended` + `control.mcp_server.capabilities`（来自 `0071`）；`control.skill.risk_level` + `runtime.run_record.effective_risk` + `runtime.tool_call_audit.risk_level`（来自 `0072`）。
 2. 若**只缺 `trace_id`**（审核列已在）：
    ```bash
    alembic stamp --purge 0066     # 清空版本表并置 0066（squash 后标准基线）
    alembic upgrade 0067           # 补 task_execution.trace_id
-   alembic stamp 0069             # 审核合并迁移的 DDL 已应用，基线到 head
+   alembic stamp 0072             # 审核与 skill 风险列已在，基线到 head
    ```
-3. 若审核列与 `trace_id` **都已存在**：直接 `alembic stamp --purge 0069`。
-4. 校验：`alembic current` = `0069`，上述列均存在。
+3. 若审核列与 `trace_id` 都已存在、仅缺 skill 风险列：`alembic stamp --purge 0071 && alembic upgrade 0072`。
+4. 若上述列**全部存在**：直接 `alembic stamp --purge 0072`。
+5. 校验：`alembic current` = `0072`（head），上述列均存在。
 
 > 注意：直接 `alembic stamp 0067` 会**跳过** `0067` 的 `trace_id` DDL，仅执行过旧审核迁移的环境会缺列；以本节"`stamp --purge 0066 → upgrade 0067 → stamp 0069`"为准（dev 环境已按此验证通过，数据无损）。

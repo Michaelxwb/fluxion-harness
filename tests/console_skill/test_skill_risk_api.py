@@ -150,7 +150,8 @@ async def test_import_skill_rejects_invalid_risk_before_package_parse() -> None:
     assert exc.value.data == {"field": "risk_level"}
 
 
-def test_risk_reading_defaults_normal_when_missing() -> None:
+def test_risk_reading_defaults_high_when_missing() -> None:
+    # 读取侧与执行侧（SkillExecutionRequest.__post_init__）同口径：缺失/非法一律 fail-safe 为 high。
     row = _skill_row(risk_level=None)  # type: ignore[arg-type]
-    assert skill_list_item(row, None).risk_level == "normal"
-    assert skill_snapshot(row)["risk_level"] == "normal"
+    assert skill_list_item(row, None).risk_level == "high"
+    assert skill_snapshot(row)["risk_level"] == "high"

@@ -187,7 +187,8 @@ class SkillExecutionRequest:
     review_target: SkillReviewTarget | None = None
     task_attempt: int | None = None
     #: 执行风险等级（high/normal）；`high` 要求 bwrap 隔离（RULE-D7），缺失/非法按 high fail-safe。
-    risk_level: str = "normal"
+    #: 默认也必须是 high：调用方漏传时不能静默降级成 normal。
+    risk_level: str = "high"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "argv", validate_skill_argv(self.argv))

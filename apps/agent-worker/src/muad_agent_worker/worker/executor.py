@@ -438,7 +438,9 @@ class SkillTaskExecutor:
         risk = raw_risk if isinstance(raw_risk, str) else None
         try:
             async with self._sessions() as session:
-                await raise_run_effective_risk(session, run_id, risk)
+                await raise_run_effective_risk(
+                    session, run_id, risk, tenant_id=task.tenant_id
+                )
                 await session.commit()
         except LookupError:
             logger.warning(

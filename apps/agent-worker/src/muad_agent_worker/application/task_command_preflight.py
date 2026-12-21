@@ -94,11 +94,31 @@ def payload_skill_risk(payload: Any) -> str:
     return "high" if any(risk == "high" for risk in risks) else "normal"
 
 
+def _command_field_of(data: Mapping[str, Any]) -> str | None:
+    field = data.get("command_field")
+    if isinstance(field, str) and field:
+        return field
+    contract = data.get("invocation_contract")
+    if isinstance(contract, Mapping):
+        declared = contract.get("command_field")
+        if isinstance(declared, str) and declared:
+            return declared
+    return None
+
+
 def _scan_section(data: Mapping[str, Any]) -> str | None:
     argv = data.get("argv")
     decision = scan_task_command(argv=argv if isinstance(argv, list) else None)
     if decision is not None:
         return decision
+    # 契约声明了 command_field 时，命令主体在该字段的参数值里；预扫口径要与运行期一致。
+    declared_field = _command_field_of(data)
+    if declared_field is not None:
+        declared_value = data.get(declared_field)
+        if isinstance(declared_value, str):
+            decision = scan_task_command(input_text=declared_value)
+            if decision is not None:
+                return decision
     for key in ("script", "command", "input", "input_json"):
         value = data.get(key)
         if isinstance(value, str):

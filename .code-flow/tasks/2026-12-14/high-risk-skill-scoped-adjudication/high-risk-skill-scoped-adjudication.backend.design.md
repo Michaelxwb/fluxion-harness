@@ -203,7 +203,7 @@ graph LR
 
 #### 迁移
 
-新建 `migrations/versions/0070_skill_risk_and_run_effective_risk.py`，`down_revision` 接当前 head（当前链唯一 head 为审核迁移 `0069_adjudication_consolidated`）。**迁移编号仅示意**：每次合并 main 若带入更高编号迁移，需重排 `revision`/`down_revision`，使审核相关迁移（`0069` 及本需求新增迁移）始终位于迁移链最后一个节点：
+新建 `migrations/versions/0072_skill_risk_and_run_effective_risk.py`，`down_revision` 接审核合并迁移 `0071_adjudication_consolidated`（其 `down_revision=0070`）。**迁移编号仅示意**：每次合并 main 若带入更高编号迁移，需重排 `revision`/`down_revision`，使审核相关迁移（`0071` 及本需求新增迁移）始终位于迁移链最后一个节点：
 
 ```mermaid
 flowchart TD
@@ -276,11 +276,11 @@ env 变量（经 resolver 统一读取）：
 
 | 变量 | 作用 | 缺省 |
 |------|------|------|
-| `MUAD_ADJUDICATION_MODE` | 全局档位 | `ENFORCE` |
-| `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（可 `HIGH_RISK_ONLY`） | 继承全局 |
+| `MUAD_ADJUDICATION_MODE` | 全局档位 | `OBSERVE`（部署默认只观察；`parse`/裸构造仍 `ENFORCE`） |
+| `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（可 `HIGH_RISK_ONLY`） | 未配置任何变量时 `HIGH_RISK_ONLY`；显式配置全局时继承全局 |
 | `MUAD_ADJUDICATION_MODE_CHAT` | chat 域档位 | 继承全局 |
-| `MUAD_ADJUDICATION_MODE_TASK` | task 域档位 | 继承全局 |
-| `MUAD_ADJUDICATION_MODE_EGRESS` | egress 域档位（本期无触发点，仅解析/冻结/校验） | 继承全局 |
+| `MUAD_ADJUDICATION_MODE_TASK` | task 域档位（`OFF` 即关闭异步任务送审，优先于 Run high 强制送审） | 继承全局 |
+| `MUAD_ADJUDICATION_MODE_EGRESS` | egress 域档位（本期无触发点，仅解析/冻结/校验；实际出口不拦截） | 继承全局 |
 | `MUAD_ADJUDICATION_ON_UNAVAILABLE` | 不可用处置 | `FAIL_CLOSED` |
 | `MUAD_ADJUDICATION_BACKEND` / `_SO_PATH` | 审核后端 | `MCP` |
 | ~~`MUAD_ADJUDICATION_TASKS_ENABLED`~~ | **删除**：合并为 `MODE_TASK=OFF`（Q-E / D-9），避免与域档位双重表达 | — |

@@ -1,8 +1,10 @@
 """审核开关与降级矩阵（design §3.2.5 / §3.4.2）：纯函数，无 I/O，便于单测与快照冻结。
 
-审核开关随 Run 快照冻结（只影响新 Run）：
-- 运行时默认（`from_env`/`parse`）：全局 `OBSERVE`（只记录不拦截）+ skill 域 `HIGH_RISK_ONLY`（只审高危）；
-  其余域继承 OBSERVE。dataclass 裸构造默认仍为 `ENFORCE`（供内部/测试基线）。
+审核开关随 Run 快照冻结（只影响新 Run）。三个入口的缺省不同，别混用：
+- `from_env()`（部署未配置时）：全局 `OBSERVE`（只记录不拦截）+ skill 域 `HIGH_RISK_ONLY`（只审高危），
+  其余域继承 OBSERVE；
+- `parse()`（快照/设置段）：缺省与非法值回落到最严 `ENFORCE` + `FAIL_CLOSED`，域档位缺省继承全局；
+- dataclass 裸构造：`ENFORCE` + `FAIL_CLOSED`（供内部/测试基线）。
 - 四个域档位 `mode_skill/mode_chat/mode_task/mode_egress`：显式值优先，未配继承全局；
   `HIGH_RISK_ONLY` 仅 skill 域合法；
 - `on_unavailable`：FAIL_CLOSED（默认）/ REQUIRE_HUMAN / FAIL_OPEN。

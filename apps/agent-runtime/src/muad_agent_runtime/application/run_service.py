@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import sqlalchemy as sa
+from muad_agent_core.adjudication.resolver import AdjudicationConfigResolver
 from muad_agent_core.adjudication.settings import AdjudicationSettings
 from muad_agent_core.agent import (
     AgentPolicy,
@@ -906,7 +907,8 @@ def build_snapshot(
         pool,
         members,
         summary_members,
-        adjudication=AdjudicationSettings.from_env(),
+        # 冻结面板同样走 resolver：与启动期一致地 validate，避免运行期才暴露非法配置。
+        adjudication=AdjudicationConfigResolver.resolve(),
     )
     policy["egress_budget"] = resolve_egress_budget(
         resolved.agent.runtime_config.get("egress_budget", {})

@@ -109,16 +109,20 @@ def raised_effective_risk(current: str | None, skill_risk: str | None) -> str | 
     return "normal"
 
 
-async def raise_run_effective_risk(session: Any, run_id: Any, skill_risk: str | None) -> str:
+async def raise_run_effective_risk(
+    session: Any, run_id: Any, skill_risk: str | None, *, tenant_id: str
+) -> str:
     """A1：送审前把 Run `effective_risk` 抬升到该 skill 风险（与 runtime 同口径 CASE，只升不降）。"""
     risk = normalize_risk(skill_risk)
     statement = sa.text(
         "UPDATE runtime.run_record SET effective_risk = CASE "
         "WHEN effective_risk = 'high' OR :risk = 'high' THEN 'high' "
         "ELSE 'normal' END "
-        "WHERE id = :run_id RETURNING effective_risk"
+        "WHERE id = :run_id AND tenant_id = :tenant_id RETURNING effective_risk"
     )
-    value = await session.scalar(statement, {"run_id": run_id, "risk": risk})
+    value = await session.scalar(
+        statement, {"run_id": run_id, "risk": risk, "tenant_id": tenant_id}
+    )
     if value is None:
         raise LookupError(f"run_record not found: {run_id}")
     return str(value)
