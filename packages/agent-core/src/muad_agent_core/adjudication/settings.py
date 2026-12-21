@@ -1,7 +1,8 @@
 """审核开关与降级矩阵（design §3.2.5 / §3.4.2）：纯函数，无 I/O，便于单测与快照冻结。
 
 审核开关随 Run 快照冻结（只影响新 Run）：
-- 全局 `mode`：OBSERVE（默认，只记录不拦截）/ ENFORCE / OFF；skill 域默认 `HIGH_RISK_ONLY`（只审高危）；
+- 运行时默认（`from_env`/`parse`）：全局 `OBSERVE`（只记录不拦截）+ skill 域 `HIGH_RISK_ONLY`（只审高危）；
+  其余域继承 OBSERVE。dataclass 裸构造默认仍为 `ENFORCE`（供内部/测试基线）。
 - 四个域档位 `mode_skill/mode_chat/mode_task/mode_egress`：显式值优先，未配继承全局；
   `HIGH_RISK_ONLY` 仅 skill 域合法；
 - `on_unavailable`：FAIL_CLOSED（默认）/ REQUIRE_HUMAN / FAIL_OPEN。
@@ -77,7 +78,7 @@ class BackendOutcome(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class AdjudicationSettings:
-    mode: AdjudicationMode = AdjudicationMode.OBSERVE
+    mode: AdjudicationMode = AdjudicationMode.ENFORCE
     on_unavailable: OnUnavailable = OnUnavailable.FAIL_CLOSED
     #: 后端装配形态（互斥，只装配一种）。
     backend: AdjudicationBackendKind = AdjudicationBackendKind.MCP
@@ -86,7 +87,7 @@ class AdjudicationSettings:
     #: `backend=so` 时外层调用超时（秒）；需大于 .so 内部 LLM 超时 `CMDINSPECT_LLM_TIMEOUT`。
     so_timeout_seconds: float = 20.0
     #: 域档位（显式值优先、未配继承全局 mode；HIGH_RISK_ONLY 仅 skill 域合法）。
-    mode_skill: DomainMode | None = DomainMode.HIGH_RISK_ONLY
+    mode_skill: DomainMode | None = None
     mode_chat: DomainMode | None = None
     mode_task: DomainMode | None = None
     mode_egress: DomainMode | None = None
