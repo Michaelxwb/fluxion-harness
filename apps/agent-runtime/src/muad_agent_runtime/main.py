@@ -115,6 +115,7 @@ REAPER_LOOP_NAME = "runtime.reaper"
 EXECUTION_SLOT_LOOP_NAME = "runtime.execution_slots"
 DELIVERY_LOOP_NAME = "runtime.delivery"
 RETENTION_LOOP_NAME = "runtime.retention"
+ORPHAN_OUTPUT_LOOP_NAME = "runtime.orphan_outputs"
 CAPACITY_METRICS_LOOP_NAME = "runtime.capacity_metrics"
 MODEL_CONTROL_LOOP_NAME = "runtime.model_control"
 
@@ -317,6 +318,48 @@ async def _retention_loop(
                 artifact_root=artifact_root,
                 leader_check=lease.confirm,
             )
+    finally:
+        await lease.release()
+
+
+async def _orphan_output_loop(
+    artifact_root: str,
+    *,
+    interval_sec: float,
+    leader: Any = None,
+    owner: str = "runtime",
+) -> None:
+    """Low-frequency leader-only bounded cleanup of unreferenced ``outbound/**`` files."""
+    from .application.attachments.orphan_outputs import (
+        OrphanScanCursor,
+        cleanup_orphan_outputs,
+    )
+    from .application.leader_election import leader_lease
+
+    lease = leader_lease(leader, loop_name=ORPHAN_OUTPUT_LOOP_NAME, owner=owner)
+    cursor = OrphanScanCursor()
+    try:
+        while True:
+            await lease.sleep(interval_sec)
+            if not await lease.ensure():
+                continue
+            try:
+                report = await cleanup_orphan_outputs(
+                    get_session_factory(),
+                    artifact_root=artifact_root,
+                    cursor=cursor,
+                )
+            except Exception:
+                record_outcome(
+                    RUNTIME_MAINTENANCE_METRIC, "failed", {"loop": "orphan_outputs"}
+                )
+                logger.exception("orphan_output_cleanup_failed")
+            else:
+                record_outcome(
+                    RUNTIME_MAINTENANCE_METRIC,
+                    "failed" if report.database_unavailable else "ok",
+                    {"loop": "orphan_outputs"},
+                )
     finally:
         await lease.release()
 
@@ -702,6 +745,15 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
             ),
             MODEL_CONTROL_LOOP_NAME,
         ),
+        (
+            _orphan_output_loop(
+                settings.artifact_root,
+                interval_sec=max(60.0, float(settings.run_reaper_interval_sec) * 60.0),
+                leader=outbound.leader,
+                owner=app.state.instance_id,
+            ),
+            ORPHAN_OUTPUT_LOOP_NAME,
+        ),
     )
     tasks = [
         asyncio.create_task(cast(Coroutine[Any, Any, None], loop), name=name)
@@ -731,6 +783,7 @@ def _start_loops(app: FastAPI, settings: SharedSettings, outbound: _Outbound) ->
     app.state.delivery_pump_task = named[DELIVERY_LOOP_NAME]
     app.state.retention_task = named[RETENTION_LOOP_NAME]
     app.state.model_control_task = named[MODEL_CONTROL_LOOP_NAME]
+    app.state.orphan_output_task = named[ORPHAN_OUTPUT_LOOP_NAME]
     return tasks
 
 

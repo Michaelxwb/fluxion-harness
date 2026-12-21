@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ...infrastructure.db import SessionFactoryProvider
 from ...infrastructure.models.runtime import Artifact
+from .outbound_locks import logical_artifact_lock_identity, output_artifact_lock_identity
 
 logger = get_logger(__name__)
 
@@ -40,16 +41,6 @@ OutputKind = Literal["IMAGE", "DOCUMENT", "OTHER"]
 COMMIT_RETRY_ATTEMPTS = 2
 _LOCK_SQL = sa.text("SELECT pg_advisory_lock(hashtextextended(:identity, 0))")
 _UNLOCK_SQL = sa.text("SELECT pg_advisory_unlock(hashtextextended(:identity, 0))")
-_OUTBOUND_LOCK_PREFIX = "artifact-outbound"
-
-
-def output_artifact_lock_identity(tenant_id: str, storage_key: str) -> str:
-    """Advisory-lock identity shared by outbound writers and orphan cleanup."""
-    return f"{_OUTBOUND_LOCK_PREFIX}:{tenant_id}:{storage_key}"
-
-
-def logical_artifact_lock_identity(tenant_id: str, logical_file_id: uuid.UUID) -> str:
-    return f"run-artifact:{tenant_id}:{logical_file_id}"
 
 
 class _CommitUnverified(RuntimeError):
@@ -1001,6 +992,39 @@ def _normalized_output_path(relative_path: str) -> str:
         return PurePosixPath(str(relative_path)).as_posix()
     except (TypeError, ValueError):
         return ""
+
+
+from .orphan_outputs import (  # noqa: E402 - re-exported cleanup entry point
+    ORPHAN_DB_BATCH_SIZE,
+    ORPHAN_OUTPUT_GRACE_SEC,
+    ORPHAN_SCAN_MAX_FILES,
+    ORPHAN_SCAN_TIME_BUDGET_SEC,
+    OrphanCleanupReport,
+    OrphanScanCursor,
+    cleanup_orphan_outputs,
+)
+
+__all__ = [
+    "AGENT_OUTPUT_ARTIFACT_TYPE",
+    "MAX_OUTPUT_BYTES",
+    "ORPHAN_DB_BATCH_SIZE",
+    "ORPHAN_OUTPUT_GRACE_SEC",
+    "ORPHAN_SCAN_MAX_FILES",
+    "ORPHAN_SCAN_TIME_BUDGET_SEC",
+    "OUTPUT_ARTIFACT_TYPE",
+    "OrphanCleanupReport",
+    "OrphanScanCursor",
+    "OutputArtifactError",
+    "OutputArtifactWriter",
+    "OutputKind",
+    "OutputScope",
+    "SkillOutputArtifactRegistrar",
+    "SkillOutputTrust",
+    "cleanup_orphan_outputs",
+    "output_artifact_lock_identity",
+    "output_version_key",
+    "run_output_trust",
+]
 
 
 
