@@ -92,6 +92,8 @@ OTHER_SCRIPT = "import json\nprint(json.dumps({'script': 'other'}))\n"
 ARGV_CONTRACT = {
     "version": 1,
     "invocation": "argv",
+    # 归一化会补全未声明的可选字段，与导入/持久化契约保持一致。
+    "command_field": None,
     "schema": {
         "type": "object",
         "properties": {
@@ -106,6 +108,7 @@ ARGV_CONTRACT = {
 STDIN_CONTRACT = {
     "version": 1,
     "invocation": "stdin",
+    "command_field": None,
     "schema": {
         "type": "object",
         "properties": {
@@ -118,6 +121,7 @@ STDIN_CONTRACT = {
 CLI_CONTRACT = {
     "version": 1,
     "invocation": "argv",
+    "command_field": None,
     "schema": {
         "type": "object",
         "properties": {

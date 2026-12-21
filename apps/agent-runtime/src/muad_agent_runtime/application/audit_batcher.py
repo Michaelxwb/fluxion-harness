@@ -126,11 +126,16 @@ def _update_assignment(excluded: Any, entry: AuditEntry) -> dict[str, Any]:
             # 且不能带 schema（三段名会报 missing FROM-clause entry）；裸列名又会与
             # `excluded` 的同名列歧义（AmbiguousColumnError）。故用两段限定名。
             prior = sa.literal_column(f"{entry.table}.{column}", JSONB()).op("->")(key)
+            # JSONB 列的 Python None 会绑定成 JSONB 标量 `null`（不是 SQL NULL），
+            # `coalesce` 认不出来，`null || {...}` 会拼成数组 `[null, {...}]`。
+            # 先用 nullif 把 JSONB null 折成 SQL NULL，再 coalesce 成空对象。
+            base = sa.func.coalesce(
+                sa.func.nullif(new_value, sa.literal(None, type_=JSONB)),
+                sa.literal({}, type_=JSONB),
+            )
             assignment[column] = sa.case(
                 (prior.is_(None), new_value),
-                else_=sa.func.coalesce(new_value, sa.literal({}, type_=JSONB)).op("||")(
-                    sa.func.jsonb_build_object(key, prior)
-                ),
+                else_=base.op("||")(sa.func.jsonb_build_object(key, prior)),
             )
         else:
             assignment[column] = new_value
