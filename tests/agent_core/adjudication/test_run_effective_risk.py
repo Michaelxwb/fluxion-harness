@@ -13,7 +13,8 @@ from muad_agent_runtime.application.run_effective_risk import (
     next_effective_risk,
     raise_effective_risk,
 )
-from tests.async_tool_datastores import async_tool_datastore  # noqa: F401
+
+from tests.async_tool_datastores import async_tool_datastore as async_tool_datastore  # noqa: F401
 
 # ---------------------------------------------------------------------------
 # 纯逻辑：next_effective_risk 与 SQL CASE 等价矩阵

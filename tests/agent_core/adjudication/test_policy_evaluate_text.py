@@ -6,7 +6,6 @@
 
 
 import pytest
-
 from muad_agent_core.adjudication.contracts import AdjudicationVerdict
 from muad_agent_core.adjudication.mapping import COMMAND_BLOCKED
 from muad_agent_core.adjudication.policy import AdjudicationPolicy

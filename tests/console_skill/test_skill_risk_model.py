@@ -6,14 +6,14 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
+from muad_api import AppError
+from muad_api.error_codes import ErrorCode
 from muad_console_platform.application.dto import SkillListItem, SkillUpdateRequest
 from muad_console_platform.application.skill_service import (
     SkillService,
     skill_list_item,
     skill_snapshot,
 )
-from muad_api import AppError
-from muad_api.error_codes import ErrorCode
 from muad_console_platform.infrastructure.models.control import Skill
 from pydantic import ValidationError
 

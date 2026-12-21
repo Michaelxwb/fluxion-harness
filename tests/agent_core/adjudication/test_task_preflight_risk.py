@@ -56,7 +56,6 @@ def test_high_risk_only_skips_normal() -> None:
 
 
 def test_agentic_missing_skill_risk_defaults_normal() -> None:
-    settings = _settings()
     assert scan_task_payload({"prompt": "自然语言"}) is None
 
 

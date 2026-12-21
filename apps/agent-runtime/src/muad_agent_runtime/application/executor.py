@@ -168,7 +168,6 @@ from .adjudication import (
     find_role,
     rejected_call_ids,
 )
-from .run_effective_risk import next_effective_risk, raise_effective_risk
 from .async_tools.continuation_service import ExecutionIdentity
 from .attachments.archive_tools import ArchiveToolSet
 from .attachments.output_service import (
@@ -216,6 +215,7 @@ from .model_call_trace import ModelCallTrace
 from .model_capacity_service import ModelCapacityService
 from .model_completion_evidence import AuditCallback
 from .ports import CredentialsClient, PlatformSettingsClient, ResolveClient
+from .run_effective_risk import next_effective_risk, raise_effective_risk
 from .run_events import DeltaWindow, delta_payload, delta_window_from_settings
 from .schedule_draft_events import DraftReply
 from .skill_tools import (

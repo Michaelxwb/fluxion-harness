@@ -131,7 +131,6 @@ from ..metrics import (
     record_outcome,
     record_reason,
 )
-from .activity_messages import activity_messages
 from .adjudication.card import COMMAND_REVIEW_INTERRUPT
 from .async_tools.continuation_service import (
     ExecutionIdentity,
