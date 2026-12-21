@@ -112,8 +112,30 @@ def _mask_json_fields(text: str) -> str:
     return "".join(pieces)
 
 
+def _mask_escaped_json_fields(text: str) -> str:
+    """Nested JSON strings in exports/logs escape quotes; mask those keys too."""
+    key_pattern = re.compile(r'(?P<quote>\\+")(?P<key>[\w.:-]+)(?P=quote)\s*:\s*')
+    value_pattern = re.compile(r'\\+"(?:\\.|[^"\\])*\\+"')
+    pieces: list[str] = []
+    cursor = 0
+    for key in key_pattern.finditer(text):
+        if key.start() < cursor or not is_sensitive_key(key["key"]):
+            continue
+        value = value_pattern.match(text, key.end())
+        if value is None:
+            continue
+        pieces.append(text[cursor:value.start()])
+        pieces.append('\\"***\\"')
+        cursor = value.end()
+    if not pieces:
+        return text
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
 def redact_text(value: str) -> str:
     value = _PEM_PRIVATE_KEY_PATTERN.sub("***", value)
+    value = _mask_escaped_json_fields(value)
     value = _mask_json_fields(value)
     value = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, value)
     value = _SET_COOKIE_PATTERN.sub(

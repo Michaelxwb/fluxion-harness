@@ -134,7 +134,14 @@ async def test_s03_gateway_consumes_bot_secret_from_db(engine: AsyncEngine) -> N
 
 
 async def test_e02_logs_and_audit_never_contain_plaintext_keys(engine: AsyncEngine) -> None:
+    from muad_logging.redaction import redact_text
+
     assert sanitize_audit_payload({"api_key": "sk-x", "secret": "s", "name": "ok"}) == {"name": "ok"}
+    nested = json.dumps({"content": json.dumps({"api_key": "sk-nested-export-secret"})})
+    assert "sk-nested-export-secret" not in redact_text(nested)
+    assert "sk-e2e-business-secret" not in redact_text(
+        '{"content": "{\\"api_key\\": \\"sk-e2e-business-secret\\"}"}'
+    )
 
     tenant_id = SharedSettings().default_tenant_id
     user_id = uuid.uuid4()
