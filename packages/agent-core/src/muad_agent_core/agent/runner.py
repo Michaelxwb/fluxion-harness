@@ -115,6 +115,7 @@ from .termination import (
     FailureEvidence,
     FailureState,
     PendingToolCall,
+    ReviewState,
     TerminationSnapshot,
     now_iso,
 )
@@ -343,7 +344,7 @@ class AgentRunState(TypedDict):
     unknown_target_sources: Mapping[str, str]
     unknown_write_operations: Mapping[str, frozenset[str]]
     unknown_operation_sources: Mapping[str, str]
-    reviews: dict[str, tuple[int, int]]
+    reviews: dict[str, ReviewState]
     #: 失败重复次数达到上限：停止工具派发，普通失败可在剩余预算内解释。
     no_progress: bool
     #: 第一次触发 no_progress 的调用与它指向的业务失败（门禁触发时不同）。

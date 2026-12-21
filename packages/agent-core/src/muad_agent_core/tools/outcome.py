@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -354,7 +355,7 @@ class ExecutionOutcome:
     control: FailureControl = field(default_factory=FailureControl)
     evidence: ExecutionEvidence = field(default_factory=ExecutionEvidence)
     execution_status: SkillCallStatus | None = None
-    review_progress: tuple[str, int, int] | None = None
+    review_progress: tuple[str, int, int, int, str] | None = None
     customer_options: tuple[dict[str, str], ...] = ()
     #: 输出边界失败的中立产物引用/必需产物登记完整性（不依赖 Runtime 私有类型）。
     artifact_refs: tuple[FailureArtifactRef, ...] = ()
@@ -703,7 +704,7 @@ def _failure_envelope(stderr: str) -> tuple[str | None, str, bool | None]:
     )
 
 
-def _review_progress(result: object) -> tuple[str, int, int] | None:
+def _review_progress(result: object) -> tuple[str, int, int, int, str] | None:
     if not isinstance(result, Mapping):
         return None
     draft = result.get("reviewed_draft")
@@ -711,9 +712,26 @@ def _review_progress(result: object) -> tuple[str, int, int] | None:
     if not isinstance(draft, Mapping) or not isinstance(summary, Mapping):
         return None
     draft_id, revision, errors = draft.get("draft_id"), draft.get("revision"), summary.get("errors")
-    if isinstance(draft_id, str) and type(revision) is int and type(errors) is int:
-        return draft_id, revision, errors
-    return None
+    if not (isinstance(draft_id, str) and type(revision) is int and type(errors) is int):
+        return None
+    warnings = summary.get("warnings")
+    if type(warnings) is not int:
+        warnings = 0
+    fingerprint = summary.get("fingerprint")
+    findings = result.get("findings")
+    canonical = json.dumps(
+        {
+            "errors": errors,
+            "warnings": warnings,
+            "fingerprint": fingerprint if isinstance(fingerprint, str) else "",
+            "findings": findings if isinstance(findings, list) else [],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return draft_id, revision, errors, warnings, digest
 
 
 def _customer_options(result: object) -> tuple[dict[str, str], ...]:

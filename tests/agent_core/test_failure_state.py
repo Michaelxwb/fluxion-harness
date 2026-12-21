@@ -872,7 +872,7 @@ def test_review_progress_cannot_clear_pending_output_failure() -> None:
             failure_layer="TOOL",
             error_code="SKILL_REVIEW_NO_PROGRESS",
             retryable=False,
-            review_progress=("draft-1", 1, 1),
+            review_progress=("draft-1", 1, 1, 0, "sha256:a"),
         ),
         max_identical_failures=5,
     )
@@ -886,7 +886,7 @@ def test_review_progress_cannot_clear_pending_output_failure() -> None:
             tool_call_id="call-review-2",
             business_status="SUCCEEDED",
             failure_layer="NONE",
-            review_progress=("draft-1", 2, 0),
+            review_progress=("draft-1", 2, 0, 0, "sha256:b"),
         ),
         max_identical_failures=5,
     )
