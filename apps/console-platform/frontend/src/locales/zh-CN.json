@@ -626,7 +626,6 @@
   "skill.import.error.pathInvalid": "包内路径或链接非法：{{path}}",
   "skill.import.error.fileTypeUnsupported": "包内包含不支持的文件类型：{{path}}",
   "skill.import.error.nestedArchive": "包内不能包含压缩包：{{path}}",
-  "skill.import.error.secretDetected": "文件疑似包含密钥或凭据：{{path}}",
   "skill.import.error.skillMdMissing": "找不到 SKILL.md：请把它放在 ZIP 根目录，或作为唯一子目录中的包根",
   "skill.import.error.skillKeyMissing": "无法从 SKILL.md 生成 Skill key，请在导入时填写 Skill key",
   "skill.import.error.defaultScriptInvalid": "请指定包内存在且受支持的入口脚本，使用相对路径。当前路径为 {{path}}",

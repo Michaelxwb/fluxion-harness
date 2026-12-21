@@ -51,8 +51,6 @@ function importErrorMessage(detail: SkillImportErrorDetail | null, t: TFunction)
       return t('skill.import.error.fileTypeUnsupported', { path });
     case 'NESTED_ARCHIVE':
       return t('skill.import.error.nestedArchive', { path });
-    case 'SECRET_DETECTED':
-      return t('skill.import.error.secretDetected', { path });
     case 'SKILL_MD_MISSING':
       return t('skill.import.error.skillMdMissing');
     case 'SKILL_KEY_MISSING':

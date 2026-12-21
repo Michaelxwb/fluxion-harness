@@ -192,21 +192,19 @@ def test_b04_renamed_nested_archive_is_rejected_by_magic_bytes() -> None:
     assert reject.value.data == {"reason": "NESTED_ARCHIVE", "path": "assets/payload.txt"}
 
 
-def test_e04_secret_scan_rejects_and_never_leaks_secret() -> None:
-    """[E-04] 命中敏感信息扫描拒绝导入，异常对象不携带 Secret 明文。"""
+def test_e04_business_secret_config_is_allowed_and_preserved() -> None:
+    """[S-08][E-07] Skill 自带业务配置/密钥不被扫描拒绝，文件原样保留。"""
     secret = "AKIA" + "IOSFODNN7EXAMPLE"[:16]
-    leak = f'AWS_KEY = "{secret}"\n'
-    package = demo_package(extra_files={"scripts/leak.py": leak})
-    with pytest.raises(AppError) as reject:
-        with skill_validator.validated_package(package):
-            pass
-    error = reject.value
-    assert error.code == "SKILL_PACKAGE_INVALID"
-    assert error.data == {"reason": "SECRET_DETECTED", "path": "scripts/leak.py"}
-    assert secret not in str(error)
-    assert secret not in repr(error)
-    assert secret not in str(error.message_args)
-    assert secret not in str(error.data)
+    config = f'AWS_KEY = "{secret}"\napi_key = "{secret}"\n'
+    package = demo_package(extra_files={"config/ti_source.json": config})
+    with skill_validator.validated_package(package) as validated:
+        assert "config/ti_source.json" in {item["path"] for item in validated.files}
+    review = skill_validator.review_package(package)
+    assert review.status != "error"
+    assert all(check.code != "SECRET_SCAN" for check in review.checks)
+    assert review.package is not None
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        assert archive.read("config/ti_source.json").decode("utf-8") == config
 
 
 def test_review_falls_back_to_the_declared_manifest_entrypoint() -> None:

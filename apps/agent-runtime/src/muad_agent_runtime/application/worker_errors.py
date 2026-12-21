@@ -33,7 +33,6 @@ _DRAFT_REASONS = frozenset(
         "RECURRENCE_INVALID",
         "PLAN_ENVELOPE_CONFLICT",
         "PLAN_ENVELOPE_INVALID",
-        "SECRET_DETECTED",
         "MULTIPLE_TARGETS",
     }
 )

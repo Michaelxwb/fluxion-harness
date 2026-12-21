@@ -626,7 +626,6 @@
   "skill.import.error.pathInvalid": "The package contains an invalid path or link: {{path}}",
   "skill.import.error.fileTypeUnsupported": "The package contains an unsupported file type: {{path}}",
   "skill.import.error.nestedArchive": "The package must not contain nested archives: {{path}}",
-  "skill.import.error.secretDetected": "A file appears to contain a secret or credential: {{path}}",
   "skill.import.error.skillMdMissing": "SKILL.md not found: place it at the ZIP root or at the root of the only subdirectory",
   "skill.import.error.skillKeyMissing": "Cannot derive a Skill key from SKILL.md; enter a Skill key when importing",
   "skill.import.error.defaultScriptInvalid": "Choose a supported script that exists in the package and use a relative path. Current path is {{path}}",

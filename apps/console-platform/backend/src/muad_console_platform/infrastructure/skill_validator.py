@@ -53,17 +53,6 @@ ALLOWED_EXTENSIONS = frozenset(
         ".svg",
     }
 )
-TEXT_EXTENSIONS = frozenset(
-    {".md", ".py", ".json", ".yaml", ".yml", ".txt", ".csv", ".html", ".css", ".js", ".mjs", ".cjs", ".svg"}
-)
-SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"(?i)\b(api[_-]?key|secret|token|password)\b\s*[:=]\s*['\"][^'\"]{16,}['\"]"),
-)
 SYMLINK_MODE = 0o120000
 ARCHIVE_MAGICS = (
     b"PK\x03\x04",
@@ -173,7 +162,6 @@ def review_package(
                 PackageCheck("PACKAGE_ARCHIVE", "pass", "zip 结构合法"),
                 PackageCheck("MANIFEST", "pass", f"manifest: {package.manifest.name}"),
                 PackageCheck("FILE_SAFETY", "pass", f"{len(package.files)} 个文件通过安全检查"),
-                PackageCheck("SECRET_SCAN", "pass", "未发现明显密钥"),
             ]
             if package.entrypoint is None:
                 checks.append(PackageCheck("ENTRYPOINT", "warn", "未指定默认脚本，执行时按包内约定选择"))
@@ -228,7 +216,6 @@ def _reason_message(reason: str) -> str:
         "PATH_INVALID": "包含路径穿越或 symlink",
         "NESTED_ARCHIVE": "包含嵌套压缩包",
         "FILE_TYPE_UNSUPPORTED": "包含不允许的文件类型",
-        "SECRET_DETECTED": "发现疑似密钥",
         "PACKAGE_TOO_LARGE": "压缩包过大",
         "UNPACKED_TOO_LARGE": "解压后过大",
         "TOO_MANY_FILES": "文件数过多",
@@ -285,7 +272,6 @@ def _validate_contents(
             package_root.name,
         )
     package = _load_package(package_root)
-    _scan_secrets(package_root)
     author, declared = _package_metadata(package_root)
     entrypoint = _checked_script(package_root, declared) if declared is not None else None
     if default_script is not None:
@@ -416,16 +402,6 @@ def _load_package(root: Path) -> SkillPackage:
         ) from exc
 
 
-def _scan_secrets(root: Path) -> None:
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in TEXT_EXTENSIONS:
-            continue
-        if _contains_secret(path):
-            raise invalid_package(
-                "SECRET_DETECTED", path=_display_path(path.relative_to(root).as_posix())
-            )
-
-
 def _scan_nested_archives(root: Path) -> None:
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -437,14 +413,6 @@ def _scan_nested_archives(root: Path) -> None:
             raise invalid_package("NESTED_ARCHIVE", path=relative)
         if len(header) >= 262 and header[257:262] == b"ustar":
             raise invalid_package("NESTED_ARCHIVE", path=relative)
-
-
-def _contains_secret(path: Path) -> bool:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return False
-    return any(pattern.search(text) for pattern in SECRET_PATTERNS)
 
 
 def _file_listing(root: Path, inner_dir: str) -> tuple[dict[str, Any], ...]:
