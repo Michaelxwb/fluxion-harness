@@ -478,9 +478,8 @@ def _frontmatter(manifest: SkillManifest) -> dict[str, Any]:
         "platform_label": manifest.platform_label,
     }
     if manifest.invocation_contract is not None:
-        # 未声明 command_field 时不写 null 键，导入应原样保留用户声明的契约。
         result["invocation_contract"] = manifest.invocation_contract.model_dump(
-            mode="json", by_alias=True, exclude_none=True
+            mode="json", by_alias=True
         )
     if manifest.platforms:
         result["platforms"] = list(manifest.platforms)
