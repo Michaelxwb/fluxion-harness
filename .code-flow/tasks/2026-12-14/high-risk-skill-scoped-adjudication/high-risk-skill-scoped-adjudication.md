@@ -387,7 +387,7 @@
 
 ### Description
 
-`POST /skills/import`（multipart Form）增 `risk_level`（默认 normal，可选 high/normal）；`PUT /skills/{id}` 请求体增 `risk_level`（部分更新）。非法值返回 400。改标落审计（操作者/时间/前后值，沿用现有审计通道口径），并校验现有 skill 编辑权限。列表/详情响应带 `risk_level`（缺省 normal）。
+`POST /skills/import`（multipart Form）增 `risk_level`（默认 normal，可选 high/normal）；`PUT /skills/{id}` 请求体增 `risk_level`（部分更新）。非法值返回 400。改标落审计（操作者/时间/前后值，沿用现有审计通道口径），并校验现有 skill 编辑权限。列表/详情响应带 `risk_level`（写入缺省 normal；读取缺失/非法按 fail-safe high 返回）。
 
 ### Spec Delta
 

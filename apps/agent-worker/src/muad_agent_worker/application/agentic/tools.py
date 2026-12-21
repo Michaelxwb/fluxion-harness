@@ -38,6 +38,7 @@ from muad_agent_core.adjudication import (
     RunContext,
     backend_adjudicator_ref,
     build_so_backend,
+    normalize_risk,
 )
 from muad_agent_core.calendar import WorkdayCalendar
 from muad_agent_core.time_tools import TimeToolSet
@@ -494,7 +495,12 @@ class _TaskScopeAdjudicationPolicy:
         decision = self._decide(call)
         if self._is_skill_call(call):
             # A1 先升再审：任务内前向窗口只升不降，后续调用读取新的 effective_risk。
-            self.effective_risk = _raise_local_risk(self.effective_risk, decision.risk)
+            # 用 skill 自身声明风险抬升（缺失/非法 fail-safe high），不能用 decision.risk：
+            # RiskDomainResolver 只在 execute+target=skill 时读 skill_risk，
+            # load_skill/read_skill_resource 会落到 task 通道判成 normal，等于没抬升。
+            self.effective_risk = _raise_local_risk(
+                self.effective_risk, normalize_risk(self._skill_risk(call))
+            )
         forced = self.effective_risk == "high"
         if self.backend_unavailable and not forced and decision.risk != "high":
             result = self.base(call)

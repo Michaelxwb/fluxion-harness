@@ -155,3 +155,20 @@ def test_risk_reading_defaults_high_when_missing() -> None:
     row = _skill_row(risk_level=None)  # type: ignore[arg-type]
     assert skill_list_item(row, None).risk_level == "high"
     assert skill_snapshot(row)["risk_level"] == "high"
+
+
+async def test_builder_cannot_change_risk_level() -> None:
+    """F14：risk_level 变更只允许 ADMIN，BUILDER 绕过 UI 直接调 API 也不行。"""
+    row = _skill_row(risk_level="high")
+    service, session, audit = _service(row)
+    actor = AuditActor(account_id=uuid.uuid4(), role="BUILDER")
+
+    with pytest.raises(AppError) as exc:
+        await service.update_skill(
+            "t1", row.id, SkillUpdateRequest(risk_level="normal"), actor
+        )
+
+    assert exc.value.code == ErrorCode.FORBIDDEN.value
+    assert row.risk_level == "high"
+    assert session.flushed == 0
+    assert audit.records == []

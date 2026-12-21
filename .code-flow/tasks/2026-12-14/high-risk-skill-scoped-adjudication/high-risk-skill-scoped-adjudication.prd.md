@@ -97,7 +97,7 @@
 | 顺序 | 条件 | 是否送审 | 审后处置 |
 |------|------|---------|---------|
 | 1（总闸） | 全局 `MODE=OFF` | 不送审 | 全放行（含高危）+ 告警 |
-| 2 | Run `effective_risk=high`（已进 skill 窗口） | **强制送审**（域 `OFF` 也跳过不了，A1） | 按 `ENFORCE` 拦 |
+| 2 | Run `effective_risk=high`（已进 skill 窗口） | **强制送审**（域 `OFF` 也跳过不了，A1） | 按 `ENFORCE` 拦（域 `OBSERVE` 例外：只记录） |
 | 3a | 域档位 `ENFORCE` / `HIGH_RISK_ONLY` | 送审（`HIGH_RISK_ONLY` 仅 high 送） | 拦 |
 | 3b | 域档位 `OBSERVE` | 送审 | 只记录不拦（含高危） |
 | 3c | 域档位 `OFF` | 不送审 | 放行 |
@@ -105,7 +105,7 @@
 
 优先级链：**全局 `OFF` ＞ Run high ＞ 域档位 ＞ 全局兜底**。
 
-> 注意两处例外：①`OBSERVE` 域里连"命令文本不可见 / 意图不可判"也放行（只记录 `intent_unknown`），异步任务的 `ENFORCE`/`HIGH_RISK_ONLY` 才会拒绝；②`MODE_TASK=OFF` 关闭整个异步任务送审，优先级高于"Run high 强制送审"。
+> 注意两处例外：①`OBSERVE` 域里连"命令文本不可见 / 意图不可判"也放行（只记录 `intent_unknown`），异步任务的 `ENFORCE`/`HIGH_RISK_ONLY` 才会拒绝；②`MODE_TASK=OFF` 只关闭**非高危**的异步任务送审，Run `effective_risk=high` 或高危 skill 仍强制送审（`OFF` 不能跳过 high，与设计 RULE-D1 一致）。
 
 **两个正交的"无法判定"维度（勿混用）**：
 - **skill 风险缺失（risk 维度）** → fail-safe 按 `high`（FEAT-03）。

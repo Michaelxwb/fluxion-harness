@@ -258,7 +258,7 @@ erDiagram
 |-----------|------|------|---------|
 | `SkillService.import_skill(... risk_level: str = "normal")` | zip/version/key/...、`risk_level` | 新 skill | 非法值（非 high/normal）→`400` |
 | `SkillService.update_skill(id, ..., risk_level: str \| None)` | 部分更新 | 更新后 skill | 非法值→`400`；改标落审计（操作者/前后值） |
-| `SkillDetail/SkillListItem.risk_level: Literal["high","normal"]` | — | — | 读取默认 `normal` |
+| `SkillDetail/SkillListItem.risk_level: Literal["high","normal"]` | — | — | 读取缺失/非法 fail-safe `high`（与运行期同口径；写入默认仍 `normal`） |
 
 > HTTP 契约见前端设计 §3.4（`POST /skills/import` multipart 增 `risk_level`；`PUT /skills/{id}` body 增 `risk_level`）。
 
@@ -279,7 +279,7 @@ env 变量（经 resolver 统一读取）：
 | `MUAD_ADJUDICATION_MODE` | 全局档位 | `OBSERVE`（部署默认只观察；`parse`/裸构造仍 `ENFORCE`） |
 | `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（可 `HIGH_RISK_ONLY`） | 未配置任何变量时 `HIGH_RISK_ONLY`；显式配置全局时继承全局 |
 | `MUAD_ADJUDICATION_MODE_CHAT` | chat 域档位 | 继承全局 |
-| `MUAD_ADJUDICATION_MODE_TASK` | task 域档位（`OFF` 即关闭异步任务送审，优先于 Run high 强制送审） | 继承全局 |
+| `MUAD_ADJUDICATION_MODE_TASK` | task 域档位（`OFF` 只关闭非高危的异步任务送审；Run `effective_risk=high` 与高危 skill 仍强制送审） | 继承全局 |
 | `MUAD_ADJUDICATION_MODE_EGRESS` | egress 域档位（本期无触发点，仅解析/冻结/校验；实际出口不拦截） | 继承全局 |
 | `MUAD_ADJUDICATION_ON_UNAVAILABLE` | 不可用处置 | `FAIL_CLOSED` |
 | `MUAD_ADJUDICATION_BACKEND` / `_SO_PATH` | 审核后端 | `MCP` |

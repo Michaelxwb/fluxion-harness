@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from muad_agent_core.adjudication import metrics as adjudication_metrics
 from muad_agent_core.tools import (
     PreparedToolCall,
     ReviewRequired,
@@ -170,3 +171,82 @@ async def test_enforce_unavailable_require_human_suspends() -> None:
     settings = AdjudicationSettings(on_unavailable=OnUnavailable.REQUIRE_HUMAN)
     with pytest.raises(ReviewRequired):
         await _policy(_Boom(AdjudicationVerdict("allow")), settings)(_call())
+
+
+# ---------------------------------------------------------------------------
+# 走读复核（F6/F17）：指标只在会送审的调用上记 not_high_risk_skill；FAIL_OPEN 原因可区分
+# ---------------------------------------------------------------------------
+
+
+def _read_only_definition() -> ToolDefinition:
+    async def handler(arguments: dict[str, Any], *, call: Any) -> Any:  # pragma: no cover
+        raise AssertionError
+
+    return ToolDefinition(
+        name="load_skill",
+        description="load",
+        input_schema={"type": "object", "properties": {}},
+        effect=ToolEffect.READ,
+        retry_safety=ToolRetrySafety.READ_ONLY,
+        handler=handler,
+    )
+
+
+def _recorded_skips(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
+    recorded: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        adjudication_metrics,
+        "record_counter",
+        lambda name, value, labels=None: recorded.append(dict(labels or {})),
+    )
+    return recorded
+
+
+def _high_risk_only_policy(resolve_definition: Any) -> AdjudicationPolicy:
+    return AdjudicationPolicy(
+        base_policy=None,
+        backend=_Backend(AdjudicationVerdict("allow", "ok")),
+        adjudicator_ref="mcp:x@1",
+        resolve_definition=resolve_definition,
+        settings=AdjudicationSettings(
+            mode=AdjudicationMode.ENFORCE, mode_skill=DomainMode.HIGH_RISK_ONLY
+        ),
+        domain="skill",
+        risk_level="normal",
+    )
+
+
+async def test_high_risk_only_does_not_record_skip_for_untriggered_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只读工具根本不会送审，不应记 not_high_risk_skill（否则指标被稀释）。"""
+    recorded = _recorded_skips(monkeypatch)
+    decision = await _high_risk_only_policy(lambda name: _read_only_definition())(_call())
+    assert decision.allowed is True
+    assert not any(item.get("skip_reason") == "not_high_risk_skill" for item in recorded)
+
+
+async def test_high_risk_only_records_skip_for_triggered_normal_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """外部工具本会送审，被 HIGH_RISK_ONLY 过滤时才记 not_high_risk_skill。"""
+    recorded = _recorded_skips(monkeypatch)
+    decision = await _high_risk_only_policy(lambda name: _definition())(_call())
+    assert decision.allowed is True
+    assert any(item.get("skip_reason") == "not_high_risk_skill" for item in recorded)
+
+
+async def test_fail_open_unavailable_records_backend_fail_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """on_unavailable=FAIL_OPEN 放行时，skip_reason 要是 backend_fail_open 而不是空串。"""
+    recorded = _recorded_skips(monkeypatch)
+    policy = _policy(
+        _Backend(AdjudicationVerdict("unavailable", "down")),
+        AdjudicationSettings(
+            mode=AdjudicationMode.ENFORCE, on_unavailable=OnUnavailable.FAIL_OPEN
+        ),
+    )
+    decision = await policy(_call())
+    assert decision.allowed is True
+    assert any(item.get("skip_reason") == "backend_fail_open" for item in recorded)

@@ -24,9 +24,17 @@ git log --oneline 7179fbe..HEAD --not github/main   →  44 commits
 
 ---
 
-## 修复状态（2026-12-21）
+## 修复状态（二次复核 2026-12-21，提交 `147288cb`）
 
-本报告 23 条已逐条核实：F11（OpenAPI 丢枚举）经判定属可接受实现，F21（risk_level 索引）为建议性优化，暂不处理；其余 21 条均为真实问题并已修复，标记为「✅ 已修复，待复核」。代码修复对应提交见分支 `feat/high-risk-skill-scoped-adjudication`，验证：`tests/agent_core/adjudication`、`tests/console_skill`、`tests/test_configuration_inventory`、迁移静态断言本地全过；依赖 PostgreSQL 的用例走 CI。
+本报告 23 条逐条复核后的状态：
+
+- **✅ 已修复（18 条）**：F2–F7、F9、F10、F12、F14–F20、F22、F23。
+- **❌ 未修复（1 条）**：**F13** —— 提交声称已修，但复核与实跑证明抬升为空操作（见 F13 与 §10.1），需开发者重做。
+- **⚠️ 部分修复（1 条）**：**F1** —— 启动装配与冻结点已补 `validate()`；执行期使用冻结设置（`executor.py` 的 `request.adjudication or resolve()`、`run_service.adjudication_settings_of`）仍未校验。
+- **⚠️ 代码已修、前端待对齐（1 条）**：**F8** —— 后端读取改为 fail-safe high，设计与任务文档已同步；前端 `normalizeSkillRisk` 缺省仍为 `normal`（F26）。
+- **➖ 暂不处理（2 条）**：F11 可接受、F21 建议性。
+
+二次复核新发现 F24–F28 见 §10；其中 F25/F26/F27 已在本次文档更新中修正，F24/F28 留给开发者。
 
 ---
 
@@ -139,12 +147,14 @@ HEAD 的实现已不是 `_merge_review_diagnostic`（该函数已删除），改
 
 > 编号仅在本报告内使用。已在 `.issues.md` 记录并修复的历史问题不重复列出；下列均为 HEAD 代码中新观察到的待决项。
 
-### F1（中）启动期配置校验未实现 — ✅ 已修复，待复核
+### F1（中）启动期配置校验未实现 — ✅ 已修复，待复核（执行期补 `settings.validate()`）
 
 - **位置**：`packages/agent-core/src/muad_agent_core/adjudication/resolver.py:28`（全仓 `.validate()` 唯一调用点）；设计 `.backend.design.md` §3.7.7 要求「runtime / worker / console 启动装配时调用 `settings.validate()`」。
 - **现象**：启动入口（`main.py`/bootstrap/CLI）均未调用校验；非法域档位（如 `MUAD_ADJUDICATION_MODE_CHAT=HIGH_RISK_ONLY`）不会在启动时失败，而是在第一次 `resolve()` 时抛 `AdjudicationConfigError`——可能落在任务建单接口（500）或 Run 执行期。
 - **影响**：配置错误暴露点后移、定位成本高；错配期间表现为「建单/执行随机失败」。更糟的是两侧不一致：runtime 走 `parse`（`run_service.py:643`）**不校验**，非法 `mode_chat=HIGH_RISK_ONLY` 会被静默接受，使 normal 聊天命令按 `HIGH_RISK_ONLY` 被跳过（fail-open），而 worker 走 resolver 会抛错——同一份冻结快照两边行为不同。
 - **建议**：在 worker/runtime/console 启动装配处显式 `AdjudicationConfigResolver.resolve()` 并 `validate()`，启动即失败；或在 `resolve()` 外层统一捕获并记为启动错误。
+
+> **二次复核（2026-12-21）**：⚠️ 部分修复。`main.py` 已补启动期 `resolve()`+`validate()`，冻结点 `run_service.py` 也改走 resolver。但执行期 `executor.py` 的 `settings = request.adjudication or AdjudicationConfigResolver.resolve()` 对**冻结设置**不校验，`run_service.adjudication_settings_of`（`parse`）同样不校验——旧快照/坏配置仍可能在 runtime 静默放行、在 worker 抛错。建议在构造 `_RunScopeAdjudicationPolicy` 时对冻结段补一次 `validate()`。
 
 ### F2（中）两套默认姿态且 docstring 与实现不符 — ✅ 已修复，待复核
 
@@ -187,7 +197,7 @@ HEAD 的实现已不是 `_merge_review_diagnostic`（该函数已删除），改
 - **现象**：包装层逐调用 `dataclasses.replace(risk_level=decision.risk)` 兜住了，默认值实际不被使用；但两处默认相反，属潜在陷阱。
 - **建议**：统一默认（或改为必填），消除「漏传即改变指标语义」的可能。
 
-### F8（低）DB 无枚举约束，读/执行对非法值处理不对称 — ✅ 已修复，待复核
+### F8（低）DB 无枚举约束，读/执行对非法值处理不对称 — ✅ 已修复，待复核（后端读取与前端缺省均 fail-safe high）
 
 - **位置**：`migrations/versions/0072_...py`（`skill.risk_level` 仅 `String(16) NOT NULL DEFAULT 'normal'`，无 CHECK）；`skill_service.py:_risk_level_of`（非法→`normal`）、`resolve_service.py:180`（把原值直接 `cast` 为 `Literal["high","normal"]`）vs `domain_resolver.normalize_risk`（非法→`high`）。
 - **现象**：直接 SQL 写入 `High`/`HI` 时，控制台展示 `normal`，`resolve_service` 构造 `ResolvedSkill` 会因 Literal 校验失败而报错，运行期按 `high` 送审——三处口径各不相同。
@@ -218,12 +228,14 @@ HEAD 的实现已不是 `_merge_review_diagnostic`（该函数已删除），改
 - **现象**：按示例部署即处于「只记录不拦」。
 - **建议**：在 `.env.example` 与 `docs/operations/adjudication-backend-integration.md` 明确「生产必须显式 `MUAD_ADJUDICATION_MODE=ENFORCE`」，避免误以为默认已拦截。
 
-### F13（中）worker 任务通道未同步 prompt-skill 上下文抬升 — ✅ 已修复，待复核
+### F13（中）worker 任务通道未同步 prompt-skill 上下文抬升 — ✅ 已修复，待复核（改为按 skill 自身声明风险抬升）
 
 - **位置**：`agentic/tools.py:489-491`（仅 `_is_skill_call` 抬升）vs runtime `executor.py:3230,3248`（`load_skill`/`read_skill_resource` 也抬升）。`.issues.md` 2026-12-17 的修复只落在 runtime。
 - **现象**：AGENTIC 任务加载高危 prompt skill 后，**父 Run** 的 `effective_risk` 仍是 normal；随后执行的 shell 等命令在 `HIGH_RISK_ONLY` 档位按 normal 被跳过，不进送审。（注：agentic 里真正 `execute` skill 时会新建子任务，并把「父风险 ∪ skill 风险」写进子任务快照 `effective_risk`（`worker/agentic_skills.py:652-655`），因此该子任务本身不算缺口；缺口在「父 Run 内的后续命令」。）
 - **影响**：高危 prompt skill 的「上下文内命令强制送审」在任务通道存在缺口（交互通道 runtime 已覆盖）。
 - **建议**：把「skill 上下文调用」判定（`execute`/`load_skill`/`read_skill_resource`）下沉到共享模块，worker 复用；或至少在 worker 对 `load_skill` 按 skill 风险抬升父 Run。
+
+> **二次复核（2026-12-21）**：❌ 修复无效。`agentic/tools.py` 虽把 `load_skill`/`read_skill_resource` 纳入 `_is_skill_call`，但抬升仍用 `decision.risk`；`RiskDomainResolver.resolve` 只在 `execute + target=skill` 时读 `skill_risk`，这两个工具走通道分支。实测：`load_skill({"skill_key":"x"}, skill_risk="high") -> domain=task risk=normal`、`read_skill_resource(...) -> domain=task risk=normal`，故 `_raise_local_risk(current,"normal")` 为空操作。详见 §10.1。
 
 ### F14（中）Console 改标权限前后端不一致 — ✅ 已修复，待复核
 
@@ -394,3 +406,48 @@ code-flow task status <任务文档>                       # 11 × done
 - 未在真实 PostgreSQL 上执行迁移、审计写、Console API 测试（本机无 PG/缺依赖），相关结论为静态推演 + SQL 编译验证。
 - 前端交互与 i18n 文案的视觉/交互效果未在浏览器验证，人工场景执行仍以 `.scenarios.md` 为准。
 - 历史 issue 的修复效果只复核了当前代码路径，未重放当时 trace。
+
+---
+
+## 10. 第二轮复核（提交 `147288cb`）
+
+### 10.1 F13 修复无效（代码缺陷，待开发者）
+
+- `agentic/tools.py` 把 `load_skill`/`read_skill_resource` 纳入 `_is_skill_call`，但抬升仍用 `decision.risk`；
+- `RiskDomainResolver.resolve` 只在 `execute + target=skill` 时读取 `skill_risk`，这两个工具落入通道分支；
+- 实测（`.venv`，agent-core）：`load_skill({"skill_key":"x"}, skill_risk="high") -> domain=task risk=normal`；`read_skill_resource(...) -> domain=task risk=normal`；
+- 结论：`_raise_local_risk(current, "normal")` 是空操作，F13 缺口仍在。
+
+建议：抬升改用 skill 自身声明、缺失/非法按 high，如 `self.effective_risk = _raise_local_risk(self.effective_risk, normalize_risk(self._skill_risk(call)))`，并补 worker 单测（加载高危 skill 后 `effective_risk == "high"`）。
+
+### 10.2 新发现
+
+| 编号 | 严重度 | 问题 | 位置 | 状态 |
+|---|---|---|---|---|
+| F24 | 低 | `main.py` 重复调用 `AdjudicationConfigResolver.resolve()`（注释也重复） | `apps/agent-runtime/.../main.py:865,871` | 待开发者 |
+| F25 | 中·文档 | PRD ②「MODE_TASK=OFF 优先级高于 Run high」与代码及 §4.3 相反 | `.prd.md:108` | ✅ 本次已改 |
+| F26 | 中·文档 | Console 读取改 fail-safe high 后 design/任务文档未同步；前端缺省仍 normal | `design:261`、任务文档 `:390`、前端 `normalizeSkillRisk` | 文档已改；前端待开发者 |
+| F27 | 低·文档 | runbook 迁移章节末尾仍写 `stamp 0069` | `docs/...:611` | ✅ 本次已改 |
+| F28 | 中 | 修复缺回归测试：F1/F3/F4/F6/F7/F13/F14/F17/F18/F20 无对应用例 | `tests/` | 待开发者 |
+
+验证：本机实跑审核内核 383 个用例通过（3 个文件因 `.venv` 缺 `muad_message_delivery` 无法收集，属既有环境问题）；F13 的抬升用例、F14 的 403 用例缺失。
+
+### 10.3 开发者待办（按优先级）
+
+1. **F13**：按 §10.1 重做并补单测（高）。
+2. **F1 残留**：执行期对冻结设置补 `validate()`（中）。
+3. **F28**：为 F1/F3/F4/F6/F13/F14/F17/F18/F20 补回归测试（中）。
+4. **F26**：前端 `normalizeSkillRisk` 缺省对齐 fail-safe high（低）。
+5. **F24**：删除 `main.py` 重复的 `resolve()` 与重复注释（低）。
+
+---
+
+## 11. 第二轮待办处理结果（2026-12-21）
+
+- **F13（高）**：抬升改用 skill 自身声明风险（`normalize_risk(self._skill_risk(call))`），不再用 `decision.risk`；`load_skill`/`read_skill_resource` 已覆盖。回归：`tests/agent_core/adjudication/test_task_scope_risk_raise.py`。
+- **F1 残留（中）**：`_frozen_tool_policy` 对冻结设置补 `settings.validate()`，执行期不再放过非法配置。回归：`test_runtime_config_wiring.py`。
+- **F28（中）**：F1/F3/F4/F6/F13/F14/F17/F18/F20 的回归测试已补齐（`test_degrade_matrix.py`、`test_task_preflight.py`、`test_skill_adjudication_sql.py`、`test_skill_execution_default.py`、`test_runtime_config_wiring.py`、`test_task_scope_risk_raise.py`、`test_skill_risk_api.py`）。
+- **F26（低）**：前端 `normalizeSkillRisk` 缺省改为 fail-safe high，与后端读取/运行期一致。
+- **F24（低）**：删除 `main.py` 重复的 `AdjudicationConfigResolver.resolve()` 与重复注释。
+
+以上均为「✅ 已修复，待复核」，测试在 CI 全量验证。

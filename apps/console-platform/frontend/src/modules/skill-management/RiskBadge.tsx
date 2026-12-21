@@ -3,9 +3,9 @@ import { useTranslation } from 'react-i18next';
 
 import type { SkillRiskLevel } from './services/skills';
 
-/** 缺失/非法风险标记统一按 normal 展示（与后端读取默认一致）。 */
+/** 缺失/非法风险标记统一按 high 展示（与后端读取、运行期 fail-safe 口径一致）。 */
 export function normalizeSkillRisk(value: string | null | undefined): SkillRiskLevel {
-  return value === 'high' ? 'high' : 'normal';
+  return value === 'normal' ? 'normal' : 'high';
 }
 
 export interface RiskBadgeProps {

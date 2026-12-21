@@ -880,14 +880,14 @@ apps/agent-worker/src/muad_agent_worker/application/agentic/suspension.py,27,ASY
 apps/agent-worker/src/muad_agent_worker/application/agentic/suspension.py,135,TERMINAL_OPERATION_VALUES,"frozenset({'COMPLETED', 'FAILED', 'CANCELLED', 'LATE'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/task_query.py,18,MAX_LIST_TASKS,20,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/task_query.py,19,SUMMARY_KEYS,"('summary', 'text', 'message', 'answer')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,82,TOOL_NOT_ALLOWED,'TOOL_NOT_ALLOWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,83,EXECUTE_TOOL,'execute',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,85,FREE_FORM_TOOL_SCHEMA,"{'type': 'object', 'additionalProperties': True}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,86,ASK_USER_TOOL,'ask_user',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,87,ASK_USER_ALLOWLIST_KEY,'PLATFORM:ask_user',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,88,ASK_USER_SCHEMA,"{'type': 'object', 'required': ['question'], 'properties': {'question': {'type': 'string', 'minLength': 1, 'maxLength': 2000}, 'input_schema': {'type': 'object'}}, 'additionalProperties': False}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,393,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,693,WORKSPACE_WRITE_TARGET,'workspace',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,83,TOOL_NOT_ALLOWED,'TOOL_NOT_ALLOWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,84,EXECUTE_TOOL,'execute',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,86,FREE_FORM_TOOL_SCHEMA,"{'type': 'object', 'additionalProperties': True}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,87,ASK_USER_TOOL,'ask_user',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,88,ASK_USER_ALLOWLIST_KEY,'PLATFORM:ask_user',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,89,ASK_USER_SCHEMA,"{'type': 'object', 'required': ['question'], 'properties': {'question': {'type': 'string', 'minLength': 1, 'maxLength': 2000}, 'input_schema': {'type': 'object'}}, 'additionalProperties': False}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,394,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,699,WORKSPACE_WRITE_TARGET,'workspace',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/turn_result.py,20,RECORD_RESULT_TOOL,'record_result',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/turn_result.py,21,RECORD_RESULT_ALLOWLIST_KEY,f'PLATFORM:{RECORD_RESULT_TOOL}',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/turn_result.py,22,NO_CHANGE,'no_change',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -980,6 +980,7 @@ apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py,96,DRA
 apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py,97,DRAFT_STATUS_REJECTED,'REJECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py,98,TERMINAL_DRAFT_STATUSES,"(DRAFT_STATUS_EXPIRED, DRAFT_STATUS_CANCELLED, DRAFT_STATUS_REJECTED)",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py,34,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py,112,_RAISE_EFFECTIVE_RISK_SQL,"""UPDATE runtime.run_record SET effective_risk = CASE WHEN effective_risk = 'high' OR :risk = 'high' THEN 'high' ELSE 'normal' END WHERE id = :run_id AND tenant_id = :tenant_id RETURNING effective_risk""",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/submissions.py,29,IDEMPOTENCY_HEADER,'Idempotency-Key',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/submissions.py,30,FINGERPRINT_PREFIX,'sha256:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/submissions.py,36,TASKS,'tasks',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改

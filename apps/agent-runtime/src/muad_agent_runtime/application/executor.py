@@ -3334,7 +3334,7 @@ def _adjudication_policy(
 ) -> ToolPolicy:
     """按配置的后端枚举**单一装配**审核后端（so / builtin / mcp 互斥，只装一种）。
 
-    未携带冻结设置时用环境变量解析（`AdjudicationSettings.from_env()`）。选择 so/builtin
+    未携带冻结设置时走 `AdjudicationConfigResolver.resolve()`（解析后即 validate）。选择 so/builtin
     时不再解析 MCP；缺库/未配置路径由该后端返回 unavailable，交由 `settle(on_unavailable)`
     收敛——不静默回落其它后端，从而保证"只走一种装配"。
 
@@ -3344,6 +3344,8 @@ def _adjudication_policy(
     base = _frozen_tool_policy(request, workspace_sessions=workspace_sessions)
     # 走 resolver 而不直接 from_env：resolver 会 validate，非法域档位在运行期也能兜住。
     settings = request.adjudication or AdjudicationConfigResolver.resolve()
+    # 冻结段来自快照（parse 路径）没经 resolver，这里补一次校验，执行期同样不放过非法配置。
+    settings.validate()
 
     def _make_policy(backend: AdjudicationBackend | None) -> AdjudicationPolicy:
         def resolve_definition(name: str) -> ToolDefinition | None:

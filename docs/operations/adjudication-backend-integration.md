@@ -608,4 +608,4 @@ pytest tests/agent_core/adjudication/test_task_channel_policy.py -v
 4. 若上述列**全部存在**：直接 `alembic stamp --purge 0072`。
 5. 校验：`alembic current` = `0072`（head），上述列均存在。
 
-> 注意：直接 `alembic stamp 0067` 会**跳过** `0067` 的 `trace_id` DDL，仅执行过旧审核迁移的环境会缺列；以本节"`stamp --purge 0066 → upgrade 0067 → stamp 0069`"为准（dev 环境已按此验证通过，数据无损）。
+> 注意：直接 `alembic stamp 0067` 会**跳过** `0067` 的 `trace_id` DDL，仅执行过旧审核迁移的环境会缺列；以本节"`stamp --purge 0066 → upgrade 0067 → stamp 0072`"为准（dev 环境已按此验证通过，数据无损）。
