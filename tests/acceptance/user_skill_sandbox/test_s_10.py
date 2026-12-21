@@ -52,6 +52,7 @@ def _snapshot() -> tuple[dict, ResolvedSkill, WorkspaceRef]:
         artifact_id=uuid.uuid4(),
         key="report-skill",
         name="Report Skill",
+        risk_level="normal",
         description="generate report",
         version="1.0.0",
         checksum="sha256:" + "e" * 64,

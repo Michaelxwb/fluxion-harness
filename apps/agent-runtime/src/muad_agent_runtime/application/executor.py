@@ -2557,10 +2557,12 @@ class ToolCallRecorder:
                     retry_disposition=retry_disposition,
                     agent_disposition=agent_disposition,
                     diagnostic_json=diagnostic,
-                    adjudication_decision=adjudication["adjudication_decision"],
-                    adjudicator_ref=adjudication["adjudicator_ref"],
-                    final_command_hash=adjudication["final_command_hash"],
-                    risk_level=adjudication["risk_level"],
+                    # 无审核（非 external / 未触发）时 `adjudication_columns` 返回空 dict，
+                    # 这些列必须保持 NULL，不能硬下标。
+                    adjudication_decision=adjudication.get("adjudication_decision"),
+                    adjudicator_ref=adjudication.get("adjudicator_ref"),
+                    final_command_hash=adjudication.get("final_command_hash"),
+                    risk_level=adjudication.get("risk_level"),
                 )
             )
         return entries

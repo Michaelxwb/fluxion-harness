@@ -202,8 +202,10 @@ class RuntimeAuditWriter:
         )
         outcomes = await self.record_tool_calls([entry], session=session)
         if outcomes and outcomes[0].error is not None:
+            error = outcomes[0].error
+            # 仅保留异常类名会丢掉 SQL 层根因（缺列/约束不匹配等），排查时无从定位。
             raise AuditWriteError(
-                "tool_call_audit", outcomes[0].entry_id, type(outcomes[0].error).__name__
+                "tool_call_audit", outcomes[0].entry_id, f"{type(error).__name__}: {error}"[:500]
             )
 
     async def record_tool_calls(

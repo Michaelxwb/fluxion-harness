@@ -56,12 +56,14 @@ def load_resolved(live_stack: LiveStack) -> dict[str, Any]:
                     {"skill_id": live_stack.skill_id},
                 )
             ).one()
-            skill_key = (
+            # 风险标记随真实 control 行带入快照：审核按 skill 域档位判定时依赖它，
+            # 不能依赖 ResolvedSkill 的 fail-safe 默认（缺失按 high，会被误送审）。
+            skill_key, skill_risk = (
                 await session.execute(
-                    text("SELECT key FROM control.skill WHERE id = :id"),
+                    text("SELECT key, risk_level FROM control.skill WHERE id = :id"),
                     {"id": live_stack.skill_id},
                 )
-            ).scalar_one()
+            ).one()
         return {
             "agent": ResolvedAgent(
                 id=agent[0],
@@ -82,6 +84,7 @@ def load_resolved(live_stack: LiveStack) -> dict[str, Any]:
                 artifact_id=artifact[0],
                 key=skill_key,
                 name=skill_key,
+                risk_level=skill_risk,
                 description="",
                 version="1.0.0",
                 checksum=artifact[1],

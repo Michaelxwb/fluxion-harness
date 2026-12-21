@@ -109,7 +109,7 @@ def _entry_values(entry: AuditEntry) -> dict[str, Any]:
     return values
 
 
-def _update_assignment(model: Any, excluded: Any, entry: AuditEntry) -> dict[str, Any]:
+def _update_assignment(excluded: Any, entry: AuditEntry) -> dict[str, Any]:
     """条件覆盖的 SET 子句：各列取本次插入值（`excluded`）；指定 JSONB 列保留原行子键。
 
     `excluded` 指本次尝试插入的该行值，因此多行批量插入时每行各取自己的新值，符合
@@ -122,7 +122,10 @@ def _update_assignment(model: Any, excluded: Any, entry: AuditEntry) -> dict[str
         new_value = excluded[column]
         if column in preserved:
             key = preserved[column]
-            prior = getattr(model, column).op("->")(key)
+            # ON CONFLICT DO UPDATE 的 SET 表达式里只能引用不带 schema 的目标表列：
+            # `getattr(model, column)` 会渲染成 `runtime.tool_call_audit.<col>`，PostgreSQL
+            # 解析为三段名后报 missing FROM-clause entry（ProgrammingError）。用裸列名引用。
+            prior = sa.column(column, JSONB()).op("->")(key)
             assignment[column] = sa.case(
                 (prior.is_(None), new_value),
                 else_=sa.func.coalesce(new_value, sa.literal({}, type_=JSONB)).op("||")(
@@ -151,7 +154,7 @@ async def insert_audit_entries(session: AsyncSession, entries: Sequence[AuditEnt
             index_elements=list(first.conflict_elements),
             index_where=sa.text(first.conflict_where) if first.conflict_where else None,
             where=sa.text(first.update_where) if first.update_where else None,
-            set_=_update_assignment(table, insert_stmt.excluded, first),
+            set_=_update_assignment(insert_stmt.excluded, first),
         ).returning(table.id)
     else:
         statement = insert_stmt.on_conflict_do_nothing(
@@ -282,8 +285,13 @@ class AuditBatcher:
                     if future.done():
                         continue
                     if outcome.error is not None:
+                        error = outcome.error
                         future.set_exception(
-                            AuditWriteError(entry.table, entry.entry_id, type(outcome.error).__name__)
+                            AuditWriteError(
+                                entry.table,
+                                entry.entry_id,
+                                f"{type(error).__name__}: {error}"[:500],
+                            )
                         )
                     else:
                         future.set_result(outcome)

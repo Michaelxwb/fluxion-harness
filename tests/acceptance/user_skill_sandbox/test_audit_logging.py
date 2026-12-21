@@ -42,6 +42,7 @@ def _skill(key: str = "demo-skill") -> ResolvedSkill:
         artifact_id=uuid.uuid4(),
         key=key,
         name="Demo Skill",
+        risk_level="normal",
         description="log acceptance skill",
         version="1.0.0",
         checksum="sha256:" + "a" * 64,

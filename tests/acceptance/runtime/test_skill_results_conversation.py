@@ -95,6 +95,8 @@ def seed_review_skill(stack, db):
         artifact_id=artifact_id,
         key=REVIEW_KEY,
         name=REVIEW_KEY,
+        # 与 control.skill.risk_level 的存量默认一致（normal）；缺省会被 fail-safe 当作 high 送审。
+        risk_level="normal",
         description="Review a draft",
         version="0.1.4",
         checksum=checksum,
