@@ -1,6 +1,6 @@
-"""Migration 0070: skill.risk_level / run_record.effective_risk / tool_call_audit.risk_level.
+"""Migration 0072: skill.risk_level / run_record.effective_risk / tool_call_audit.risk_level.
 
-接审核迁移 0069 之后，保持单 head 且审核相关迁移在迁移链末尾：
+接审核合并迁移 0071 之后，保持单 head 且审核相关迁移在迁移链末尾：
 
 - `control.skill.risk_level` NOT NULL default 'normal'（存量行回填 normal）；
 - `runtime.run_record.effective_risk` nullable（NULL = 未调用过 skill）；
@@ -31,7 +31,7 @@ _requires_db = pytest.mark.skipif(
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-MIGRATION = ROOT / "migrations/versions/0070_skill_risk_and_run_effective_risk.py"
+MIGRATION = ROOT / "migrations/versions/0072_skill_risk_and_run_effective_risk.py"
 
 
 def _migration_ini(directory: Path, database_url: str) -> Path:
@@ -73,8 +73,8 @@ async def _revision(engine: AsyncEngine) -> str | None:
 
 def test_migration_revision_chain_and_columns() -> None:
     source = MIGRATION.read_text(encoding="utf-8")
-    assert 'revision = "0070"' in source
-    assert 'down_revision = "0069"' in source
+    assert 'revision = "0072"' in source
+    assert 'down_revision = "0071"' in source
     for column in ("risk_level", "effective_risk"):
         assert f'"{column}"' in source
     assert "nullable=True" in source
@@ -82,8 +82,8 @@ def test_migration_revision_chain_and_columns() -> None:
     assert "'normal'" in source
 
 
-def test_migration_chain_has_single_head_at_0070() -> None:
-    """迁移链单头，且审核相关迁移（0069 + 本迁移 0070）位于链尾。"""
+def test_migration_chain_has_single_head_at_review_tail() -> None:
+    """迁移链单头，且审核相关迁移（0069/0071 + 本迁移 0072）位于链尾。"""
     revisions: set[str] = set()
     parents: set[str] = set()
     for path in (ROOT / "migrations/versions").glob("*.py"):
@@ -94,14 +94,14 @@ def test_migration_chain_has_single_head_at_0070() -> None:
             revisions.add(revision.group(1))
         if down:
             parents.add(down.group(1))
-    assert revisions - parents == {"0070"}
+    assert revisions - parents == {"0072"}
 
 
 @_requires_db
 async def test_upgrade_backfills_skill_normal_and_keeps_legacy_audit_null(
     datastore_at_revision, tmp_path: Path
 ) -> None:
-    info = datastore_at_revision("0069")
+    info = datastore_at_revision("0071")
     engine = create_async_engine(info["database_url"])
     skill_id = uuid.uuid4()
     audit_id = uuid.uuid4()
@@ -132,7 +132,7 @@ async def test_upgrade_backfills_skill_normal_and_keeps_legacy_audit_null(
                 },
             )
 
-        result = await _migrate(info, tmp_path, "upgrade", "0070")
+        result = await _migrate(info, tmp_path, "upgrade", "0072")
         assert result.returncode == 0, result.stderr
         assert "risk_level" in await _columns(engine, "control", "skill")
         assert "effective_risk" in await _columns(engine, "runtime", "run_record")
@@ -150,25 +150,25 @@ async def test_upgrade_backfills_skill_normal_and_keeps_legacy_audit_null(
         # 存量 skill 行回填 normal；存量审计行保持 NULL（未审核语义）。
         assert skill_risk == "normal"
         assert legacy_audit_risk is None
-        assert await _revision(engine) == "0070"
+        assert await _revision(engine) == "0072"
     finally:
         await engine.dispose()
 
 
 @_requires_db
 async def test_downgrade_removes_columns(datastore_at_revision, tmp_path: Path) -> None:
-    info = datastore_at_revision("0070")
+    info = datastore_at_revision("0072")
     engine = create_async_engine(info["database_url"])
     try:
         assert "risk_level" in await _columns(engine, "control", "skill")
         assert "effective_risk" in await _columns(engine, "runtime", "run_record")
         assert "risk_level" in await _columns(engine, "runtime", "tool_call_audit")
-        result = await _migrate(info, tmp_path, "downgrade", "0069")
+        result = await _migrate(info, tmp_path, "downgrade", "0071")
         assert result.returncode == 0, result.stderr
         assert "risk_level" not in await _columns(engine, "control", "skill")
         assert "effective_risk" not in await _columns(engine, "runtime", "run_record")
         assert "risk_level" not in await _columns(engine, "runtime", "tool_call_audit")
-        assert await _revision(engine) == "0069"
+        assert await _revision(engine) == "0071"
     finally:
         await engine.dispose()
 
@@ -177,16 +177,16 @@ async def test_downgrade_removes_columns(datastore_at_revision, tmp_path: Path) 
 async def test_upgrade_downgrade_upgrade_round_trip(
     datastore_at_revision, tmp_path: Path
 ) -> None:
-    """0069 → 0070 → 0069 → 0070 往返：重复升降不残留、不报错。"""
-    info = datastore_at_revision("0069")
+    """0071 → 0072 → 0071 → 0072 往返：重复升降不残留、不报错。"""
+    info = datastore_at_revision("0071")
     engine = create_async_engine(info["database_url"])
     try:
         assert "effective_risk" not in await _columns(engine, "runtime", "run_record")
         for _ in range(2):
-            upgraded = await _migrate(info, tmp_path, "upgrade", "0070")
+            upgraded = await _migrate(info, tmp_path, "upgrade", "0072")
             assert upgraded.returncode == 0, upgraded.stderr
             assert "effective_risk" in await _columns(engine, "runtime", "run_record")
-            downgraded = await _migrate(info, tmp_path, "downgrade", "0069")
+            downgraded = await _migrate(info, tmp_path, "downgrade", "0071")
             assert downgraded.returncode == 0, downgraded.stderr
             assert "effective_risk" not in await _columns(engine, "runtime", "run_record")
     finally:

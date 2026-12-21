@@ -109,7 +109,7 @@
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.3
 - **Scenarios**: S-08, E-05
 - **Spec-Refs**: persistence/harness-data#RULE-008
-- **Paths**: migrations/versions/0070_skill_risk_and_run_effective_risk.py, tests/migrations/test_skill_risk_migration.py
+- **Paths**: migrations/versions/0072_skill_risk_and_run_effective_risk.py, tests/migrations/test_skill_risk_migration.py
 - **E2E**:
 - **Skip-Tests**:
 - **Skip-Reason**:
