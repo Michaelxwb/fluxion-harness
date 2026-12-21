@@ -50,6 +50,7 @@ from .registry import (
     static_write_targets,
 )
 from .result import (
+    REFERENCE_READ_HINT,
     ArtifactRef,
     ArtifactRole,
     ToolCompleted,
@@ -59,6 +60,7 @@ from .result import (
     ToolFollowUp,
     ToolResult,
     completed_from_result,
+    reference_payload,
 )
 
 __all__ = [
@@ -83,6 +85,7 @@ __all__ = [
     "PlannedToolCall",
     "PreparedCall",
     "PreparedToolCall",
+    "REFERENCE_READ_HINT",
     "ResolvedAttachment",
     "RunnableToolCall",
     "ToolAlreadyRegisteredError",
@@ -113,6 +116,7 @@ __all__ = [
     "evidence_for",
     "not_applicable_outcome",
     "plan_tool_batches",
+    "reference_payload",
     "shell_outcome",
     "skill_execution_outcome",
     "skill_result_outcome",

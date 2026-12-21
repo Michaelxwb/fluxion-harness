@@ -93,6 +93,8 @@ def test_definitions_expose_one_action_tool() -> None:
     }
     assert "artifact_id" in schema["properties"]
     assert "skill_key" in schema["properties"]
+    assert schema["properties"]["offset_line"] == {"type": "integer", "minimum": 0}
+    assert schema["properties"]["limit_lines"]["maximum"] == 2000
     assert schema["additionalProperties"] is False
 
 
@@ -219,6 +221,136 @@ async def test_read_defaults_to_the_draft_root_listing() -> None:
     _, _, kwargs = client.calls[0]
     assert kwargs["path"] == ""
     assert kwargs["agent_id"] == _Context().agent_id
+
+
+async def test_read_pages_utf8_text_and_preserves_binary_directory_shapes() -> None:
+    class _Files(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mode = "text"
+
+        async def read(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(("read", args, kwargs))
+            path = kwargs["path"]
+            if self.mode == "dir":
+                return {
+                    "type": "directory",
+                    "path": "",
+                    "entries": [],
+                    "revision": 6,
+                }
+            if path == "assets/logo.png":
+                return {
+                    "type": "file",
+                    "path": path,
+                    "content": "iVBORw0KGgo=",
+                    "encoding": "base64",
+                    "size": 8,
+                    "revision": 6,
+                }
+            return {
+                "type": "file",
+                "path": path,
+                "content": "".join(f"line-{i}\n" for i in range(300)),
+                "encoding": "utf-8",
+                "size": 2400,
+                "revision": 6,
+            }
+
+    client = _Files()
+    tools = _tools(client)
+    first = json.loads(
+        await tools.read(
+            {"draft_id": "draft-1", "path": "scripts/run.py"}, call_id="c1"
+        )
+    )
+    assert first["revision"] == 6
+    assert first["total_lines"] == 300
+    assert first["truncated"] is True
+    assert first["next_offset_line"] == 200
+    assert first["content"].startswith("line-0\n") and first["content"].endswith("line-199\n")
+
+    rest = json.loads(
+        await tools.read(
+            {
+                "draft_id": "draft-1",
+                "path": "scripts/run.py",
+                "offset_line": first["next_offset_line"],
+                "limit_lines": 200,
+            },
+            call_id="c2",
+        )
+    )
+    assert rest["truncated"] is False
+    assert rest["next_offset_line"] == 300
+    assert first["content"] + rest["content"] == "".join(
+        f"line-{i}\n" for i in range(300)
+    )
+
+    beyond = json.loads(
+        await tools.read(
+            {
+                "draft_id": "draft-1",
+                "path": "scripts/run.py",
+                "offset_line": 999,
+            },
+            call_id="c3",
+        )
+    )
+    assert beyond["content"] == ""
+    assert beyond["truncated"] is False
+    assert beyond["total_lines"] == 300
+
+    binary = json.loads(
+        await tools.read(
+            {"draft_id": "draft-1", "path": "assets/logo.png"}, call_id="c4"
+        )
+    )
+    assert binary == {
+        "type": "file",
+        "path": "assets/logo.png",
+        "content": "iVBORw0KGgo=",
+        "encoding": "base64",
+        "size": 8,
+        "revision": 6,
+    }
+
+    client.mode = "dir"
+    directory = json.loads(
+        await tools.read({"draft_id": "draft-1"}, call_id="c5")
+    )
+    assert directory == {
+        "type": "directory",
+        "path": "",
+        "entries": [],
+        "revision": 6,
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"offset_line": -1},
+        {"offset_line": "0"},
+        {"offset_line": True},
+        {"limit_lines": 0},
+        {"limit_lines": 2001},
+        {"limit_lines": "10"},
+        {"limit_lines": False},
+    ],
+)
+async def test_read_rejects_invalid_paging_parameters_before_http(
+    arguments: dict[str, Any],
+) -> None:
+    client = _FakeClient()
+    payload = await _payload(
+        _tools(client).read(
+            {"draft_id": "draft-1", "path": "SKILL.md", **arguments},
+            call_id="c1",
+        )
+    )
+    assert payload["error"]["code"] == "COMMON_VALIDATION_ERROR"
+    assert client.calls == []
 
 
 async def test_get_and_status_use_the_run_agent_scope() -> None:

@@ -303,8 +303,9 @@ class SkillDraftService:
                 "content": result.content,
                 "encoding": result.encoding,
                 "size": result.size,
+                "revision": draft.revision,
             }
-        return result
+        return {**result, "revision": draft.revision}
 
     async def write(
         self,

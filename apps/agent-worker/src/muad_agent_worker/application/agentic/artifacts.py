@@ -9,12 +9,11 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Sequence
 from dataclasses import replace
 from uuid import UUID
 
-from muad_agent_core.tools import ArtifactRef, ToolResult
+from muad_agent_core.tools import ArtifactRef, ToolResult, reference_payload
 from muad_agent_core.tools.result_budget import (
     RoundCandidate,
     ToolResultBudget,
@@ -38,23 +37,6 @@ def preview_head_tail(text: str, *, head_bytes: int, tail_bytes: int) -> str:
     tail = data[len(data) - tail_bytes :].decode("utf-8", errors="ignore") if tail_bytes else ""
     omitted = len(data) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
     return f"{head}\n…（中间 {omitted} 字节已省略）…\n{tail}"
-
-
-def reference_payload(
-    *, artifact_id: UUID, size: int, checksum: str, preview: str
-) -> str:
-    """外置结果的模型可见形态（与读取侧 `artifact.artifact_id` 的约定一致）。"""
-    return json.dumps(
-        {
-            "artifact": {
-                "artifact_id": str(artifact_id),
-                "size": size,
-                "checksum": checksum,
-                "preview": preview,
-            }
-        },
-        ensure_ascii=False,
-    )
 
 
 class TaskArtifactRoundWriter:
@@ -118,7 +100,7 @@ class TaskArtifactRoundWriter:
         return replace(
             result,
             content=reference_payload(
-                artifact_id=response.artifact_id,
+                artifact_id=str(response.artifact_id),
                 size=len(data),
                 checksum=response.checksum,
                 preview=preview,

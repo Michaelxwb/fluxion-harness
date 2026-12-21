@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 
 import pytest
 from muad_agent_core.tools.result_budget import derive_tool_result_budget
-from muad_agent_runtime.application.attachments.tool_results import ArtifactResultWriter
+from muad_agent_core.tools import reference_payload as shared_reference_payload
+from muad_agent_runtime.application.attachments.tool_results import (
+    ArtifactResultWriter,
+    reference_payload,
+)
 from muad_agent_runtime.infrastructure.db import get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact, Conversation
 
@@ -44,6 +49,33 @@ async def _conversation():
 @pytest.fixture()
 def writer(tmp_path):
     return ArtifactResultWriter(artifact_root=tmp_path)
+
+
+def test_reference_payload_keeps_four_keys_and_adds_deterministic_read_hint() -> None:
+    reference = {
+        "artifact_id": "a1",
+        "size": 12,
+        "checksum": "sha256:abc",
+        "preview": "preview",
+    }
+    raw = reference_payload(reference)
+
+    assert json.loads(raw) == {
+        "artifact": {
+            "artifact_id": "a1",
+            "size": 12,
+            "checksum": "sha256:abc",
+            "preview": "preview",
+        },
+        "read_hint": (
+            "需要原文/完整内容时调用 read_attachment(artifact_id, offset, limit)；"
+            "每页最多 20000 字符，可用 cursor/offset 分段续读"
+        ),
+    }
+    assert raw == reference_payload(reference)
+    assert raw == shared_reference_payload(
+        artifact_id="a1", size=12, checksum="sha256:abc", preview="preview"
+    )
 
 
 async def test_b111_large_result_persisted_not_in_prompt(
