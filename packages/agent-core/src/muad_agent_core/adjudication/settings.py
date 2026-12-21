@@ -1,8 +1,8 @@
 """审核开关与降级矩阵（design §3.2.5 / §3.4.2）：纯函数，无 I/O，便于单测与快照冻结。
 
 审核开关随 Run 快照冻结（只影响新 Run）。三个入口的缺省不同，别混用：
-- `from_env()`（部署未配置时）：全局 `OBSERVE`（只记录不拦截）+ skill 域 `HIGH_RISK_ONLY`（只审高危），
-  其余域继承 OBSERVE；
+- `from_env()`：完全未配置任何 `MUAD_ADJUDICATION_*` 时取全局 `OBSERVE`（只记录不拦截）+ skill 域
+  `HIGH_RISK_ONLY`（只审高危）；一旦显式配置任意一项，未显式设置的域档位继承全局 `MODE`；
 - `parse()`（快照/设置段）：缺省与非法值回落到最严 `ENFORCE` + `FAIL_CLOSED`，域档位缺省继承全局；
 - dataclass 裸构造：`ENFORCE` + `FAIL_CLOSED`（供内部/测试基线）。
 - 四个域档位 `mode_skill/mode_chat/mode_task/mode_egress`：显式值优先，未配继承全局；
@@ -168,10 +168,16 @@ class AdjudicationSettings:
 
         键：`MUAD_ADJUDICATION_BACKEND`(mcp|builtin|so)、`MUAD_ADJUDICATION_SO_PATH`、
         `MUAD_ADJUDICATION_MODE`、`MUAD_ADJUDICATION_ON_UNAVAILABLE`，以及四个域档位
-        `MUAD_ADJUDICATION_MODE_SKILL/CHAT/TASK/EGRESS`（缺省继承全局 MODE）。
+        `MUAD_ADJUDICATION_MODE_SKILL/CHAT/TASK/EGRESS`（显式值优先，否则继承全局 MODE）。
         兼容旧开关 `MUAD_ADJUDICATION_VERIFY_BUILTIN=1`（未显式指定 backend 时等价 builtin）。
+
+        部署默认只在**完全未配置任何 `MUAD_ADJUDICATION_*`** 时生效：
+        全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`。一旦运维显式配置了任意一项
+        （例如只设 `MUAD_ADJUDICATION_MODE=ENFORCE`），未配置的域档位必须继承全局，
+        不能把 skill 域静默降成 `HIGH_RISK_ONLY`（那会让 normal skill 免审，属 fail-open）。
         """
         source = os.environ if env is None else env
+        configured = any(str(key).startswith("MUAD_ADJUDICATION_") for key in source)
         backend = _coerce(
             AdjudicationBackendKind,
             source.get("MUAD_ADJUDICATION_BACKEND"),
@@ -195,8 +201,11 @@ class AdjudicationSettings:
             so_timeout_seconds=_coerce_positive_float(
                 source.get("MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS"), 20.0
             ),
-            mode_skill=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL"))
-            or DomainMode.HIGH_RISK_ONLY,
+            mode_skill=(
+                _coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL"))
+                if configured
+                else DomainMode.HIGH_RISK_ONLY
+            ),
             mode_chat=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_CHAT")),
             mode_task=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_TASK")),
             mode_egress=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_EGRESS")),

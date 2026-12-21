@@ -442,6 +442,32 @@ code-flow task status <任务文档>                       # 11 × done
 
 ---
 
+## 12. 第三轮复核（提交 `6e65e522`）
+
+### 12.1 已确认修好
+
+- **F13 ✅**：抬升改为 `normalize_risk(self._skill_risk(call))`，`load_skill`/`read_skill_resource` 均按 skill 自身风险抬升、缺失/非法 fail-safe high；`test_task_scope_risk_raise.py` 是行为断言（含未知 skill → high）。
+- **F1 ✅**：`_adjudication_policy` 对冻结设置补 `settings.validate()`（与 `resolver.resolve()` 内校验重复一次，无害）；`test_runtime_config_wiring.py` 覆盖启动校验与「不再直接 `from_env()`」。
+- **F24 ✅**：`main.py` 重复的 `AdjudicationConfigResolver.resolve()` 与重复注释已删。
+- **F28 ✅（除 F30）**：F4（SQL tenant 断言）、F6（只读不记/触发才记）、F14（403）、F17（`backend_fail_open`）、F18（默认 high）、F20（`command_field` 预扫）均补了用例，断言为行为/SQL 级。
+
+### 12.2 新发现
+
+| 编号 | 严重度 | 问题 | 位置 | 状态 |
+|---|---|---|---|---|
+| F29 | 中-高·代码 | `from_env` 的 `mode_skill` **无条件**回落 `HIGH_RISK_ONLY`，与模块 docstring「显式值优先，未配继承全局」及 PRD FEAT-02、design:280、runbook:185 的「域未配继承全局」矛盾。只设 `MUAD_ADJUDICATION_MODE=ENFORCE` 时 skill 域实际是 `HIGH_RISK_ONLY`（normal skill 不审），与配置意图相反，属 fail-open。 | `settings.py:8` vs `:198-199` | ✅ 已修复，待复核（§13） |
+| F30 | 高·测试红 | `RiskBadge` 默认改成 fail-safe high 后，契约测试仍断言旧串 `value === 'high' ? 'high' : 'normal'`；本机 `pytest tests/frontend/test_skill_risk_ui_contract.py` **1 failed / 8 passed**。 | `tests/frontend/test_skill_risk_ui_contract.py:54` | ✅ 已修复，待复核（§13） |
+
+> F29 建议：`from_env` 区分「完全未配置任何 `MUAD_ADJUDICATION_*` → OBSERVE + skill `HIGH_RISK_ONLY`」与「显式配置了全局 → 域未配继承全局」；或把 skill 默认改为 `None`（继承），仅在完全未配置时特判。
+
+### 12.3 验证记录
+
+- `pytest tests/agent_core/adjudication`（排除 6 个需 worker/runtime 的本地不可收集文件）+ `test_configuration_inventory`：**389 passed, 8 skipped**。
+- `pytest tests/frontend/test_skill_risk_ui_contract.py`：**1 failed / 8 passed**（F30）。
+- `tests/frontend` 其余失败多为 Windows GBK 解码 / 缺 node 的 setup 错误，与本需求无关。
+
+---
+
 ## 11. 第二轮待办处理结果（2026-12-21）
 
 - **F13（高）**：抬升改用 skill 自身声明风险（`normalize_risk(self._skill_risk(call))`），不再用 `decision.risk`；`load_skill`/`read_skill_resource` 已覆盖。回归：`tests/agent_core/adjudication/test_task_scope_risk_raise.py`。
@@ -451,3 +477,18 @@ code-flow task status <任务文档>                       # 11 × done
 - **F24（低）**：删除 `main.py` 重复的 `AdjudicationConfigResolver.resolve()` 与重复注释。
 
 以上均为「✅ 已修复，待复核」，测试在 CI 全量验证。
+
+> **第三轮复核（提交 `6e65e522`）结论见 §12**：F13/F1/F24/F28 已确认有效；F26 的契约测试未同步（F30，本机红）；另发现 F29（`from_env` 的 skill 默认与「未配继承全局」矛盾）。
+
+---
+
+## 13. 第三轮待办处理结果（2026-12-21，未推送）
+
+- **F30（高·测试红）**：`tests/frontend/test_skill_risk_ui_contract.py` 断言同步为
+  `value === 'normal' ? 'normal' : 'high'`，与 `RiskBadge` 的 fail-safe high 一致；本地该文件 **8 passed**。
+- **F29（中-高·代码/文档矛盾）**：`from_env` 改为「完全未配置任何 `MUAD_ADJUDICATION_*` →
+  全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`；一旦显式配置任意一项，未配置的域档位继承全局 `MODE`」。
+  只设 `MUAD_ADJUDICATION_MODE=ENFORCE` 时 skill 域现在继承 `ENFORCE`，不再被静默降成 `HIGH_RISK_ONLY`。
+  回归：`test_settings_domain_mode.py` 新增 3 例（完全未配置 / 只设全局 / 全局+显式域）。
+
+> 按用户要求，本轮修改**未推送**；等复核通过后再完整跑一遍测试并推送。

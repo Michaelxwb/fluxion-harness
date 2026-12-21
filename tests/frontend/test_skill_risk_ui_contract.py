@@ -49,9 +49,9 @@ def test_services_expose_risk_level_contract() -> None:
     assert "form.append('risk_level', input.risk_level)" in source
 
 
-def test_risk_badge_falls_back_to_normal_and_uses_tags() -> None:
+def test_risk_badge_falls_back_to_high_and_uses_tags() -> None:
     source = _read(RISK_BADGE)
-    assert "value === 'high' ? 'high' : 'normal'" in source
+    assert "value === 'normal' ? 'normal' : 'high'" in source
     assert "color={level === 'high' ? 'red' : 'grey'}" in source
     assert "t(`skill.risk.${level}`)" in source
 

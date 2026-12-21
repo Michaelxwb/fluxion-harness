@@ -131,3 +131,29 @@ def test_so_timeout_seconds_defaults_and_ignores_invalid_values() -> None:
             {"MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS": raw}
         )
         assert settings.so_timeout_seconds == 20.0
+
+
+def test_from_env_unconfigured_uses_deployment_default() -> None:
+    """完全未配置任何 MUAD_ADJUDICATION_*：全局 OBSERVE + skill HIGH_RISK_ONLY。"""
+    settings = AdjudicationSettings.from_env({})
+    assert settings.mode is AdjudicationMode.OBSERVE
+    assert settings.mode_skill is DomainMode.HIGH_RISK_ONLY
+    assert settings.effective_mode("chat") is DomainMode.OBSERVE
+
+
+def test_from_env_explicit_global_mode_inherits_for_unset_domains() -> None:
+    """只设全局 MODE=ENFORCE 时，skill 域必须继承 ENFORCE，而不是静默降成 HIGH_RISK_ONLY。"""
+    settings = AdjudicationSettings.from_env({"MUAD_ADJUDICATION_MODE": "ENFORCE"})
+    assert settings.mode is AdjudicationMode.ENFORCE
+    assert settings.mode_skill is None
+    assert settings.effective_mode("skill") is DomainMode.ENFORCE
+
+
+def test_from_env_explicit_domain_still_wins_when_global_set() -> None:
+    settings = AdjudicationSettings.from_env(
+        {
+            "MUAD_ADJUDICATION_MODE": "ENFORCE",
+            "MUAD_ADJUDICATION_MODE_SKILL": "HIGH_RISK_ONLY",
+        }
+    )
+    assert settings.effective_mode("skill") is DomainMode.HIGH_RISK_ONLY
