@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from muad_agent_core.sandbox import (
@@ -629,7 +629,7 @@ def _child_task_snapshot(
         artifact_id=skill.artifact_id,
         key=key,
         name=str(skill.frontmatter.get("name") or key),
-        risk_level=skill.risk_level,
+        risk_level=cast(Literal["high", "normal"], skill.risk_level),
         description=str(skill.frontmatter.get("description") or ""),
         version=skill.version,
         checksum=skill.checksum,
