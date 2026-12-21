@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 import sqlalchemy as sa
 from muad_agent_core.model import ImagePart, ModelMessage, ModelRole
+from muad_agent_core.sandbox import WORKSPACE_DRAFT_ENTRIES
 from muad_agent_core.skill import OutputFile, checksum_file
 from muad_agent_core.tools import (
     ToolCall,
@@ -410,6 +411,17 @@ def _task_id_argument(value: object) -> uuid.UUID:
         ) from exc
 
 
+_PROTECTED_WORKSPACE_ENTRIES = frozenset((*WORKSPACE_DRAFT_ENTRIES, ".draft-activity"))
+
+
+def _reject_protected_workspace_entry(relative: PurePosixPath) -> None:
+    if relative.parts and relative.parts[0] in _PROTECTED_WORKSPACE_ENTRIES:
+        raise AttachmentToolError(
+            ATTACHMENT_PATH_INVALID,
+            "draft workspace entries are not accessible through workspace tools",
+        )
+
+
 def resolve_workspace_path(workspace_dir: Path, value: object) -> Path:
     """校验 workspace 相对路径并返回常规文件路径（不计算 checksum）。"""
     if not isinstance(value, str) or not value.strip():
@@ -418,12 +430,14 @@ def resolve_workspace_path(workspace_dir: Path, value: object) -> Path:
     relative = PurePosixPath(raw)
     if relative.is_absolute() or ".." in relative.parts or "\\" in raw or "\x00" in raw:
         raise AttachmentToolError(ATTACHMENT_PATH_INVALID, "path must be workspace-relative")
+    _reject_protected_workspace_entry(relative)
     root = workspace_dir.resolve()
     target = (root / relative).resolve()
     if target == root or root not in target.parents:
         raise AttachmentToolError(
             ATTACHMENT_PATH_INVALID, "path escapes the current agent workspace"
         )
+    _reject_protected_workspace_entry(target.relative_to(root))
     if not target.is_file():
         raise AttachmentToolError(ATTACHMENT_NOT_FOUND, "文件不存在或路径不可访问")
     return target

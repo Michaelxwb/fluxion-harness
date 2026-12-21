@@ -40,7 +40,7 @@ description: 指导用户写一个符合本平台格式的自建 Skill。用户�
 
 1. **`muad.skill.json` 清单文件**：声明 name/author/platforms/version 等元数据。`author` 必填，写作者姓名/工号/用户名，便于追溯。详见 [`references/skill-manifest.md`](references/skill-manifest.md)。
 2. **对接平台 → 先取登录态，再用 requests 发请求**：脚本先用 `session-manager get-state --skill-name <skill>` 获取登录态（单平台/多平台都用这一种；平台集合由 Console 中该 Skill 关联的 `platforms` 决定），再从返回的 `sessionStateFile` 读取 `platforms.<平台名>.cookies` 和 `requestProfile`（`baseUrl` / `hostHeader` / `staticHeaders`），用 `requests` 发请求。平台名按字面量写，必须与 `muad.skill.json` 的 `platforms` 一致；`--platform` 是 agent 工作区/排查工具的单平台入口，不用于 Skill 脚本。取登录态失败时，从 CLI 的 `platform_sessions` 读实际失败平台，不要写死平台名。详见 [`references/http-headers.md`](references/http-headers.md) 与 [`references/session-manager.md`](references/session-manager.md)。
-3. **状态和结果分开保存**：需要跨轮次状态时用 Python 入口，写到平台提供的 `SKILL_DATA_DIR`；报告、单次运行结果写到 `SKILL_OUTPUT_DIR`。不要覆盖这两个环境变量，也不要把持久状态写到 Skill 根目录或 `/tmp`。详见 [`references/skill-output-dir.md`](references/skill-output-dir.md)。
+3. **状态和结果分开保存**：需要跨轮次状态时用 Python 入口，写到平台提供的 `SKILL_DATA_DIR`；报告、单次运行结果写到 `SKILL_OUTPUT_DIR`。不要覆盖这两个环境变量，也不要把持久状态写到 Skill 根目录或 `/tmp`。同一用户同一 Agent 下所有正式 Skill、会话与定时任务共享 `SKILL_DATA_DIR`：业务数据可跨 Skill 读写，自身缓存/临时状态放独立子目录，完整写用同目录临时文件 + `os.replace`，并发读改写按业务需要做版本检查或互斥；共享业务密钥同 Agent 可见，建议独立子目录并明确共享范围，平台 Owner 凭据不得进入共享目录。详见 [`references/skill-output-dir.md`](references/skill-output-dir.md)。
 4. **调用契约（默认可执行 Skill 必填）**：本流程默认创建带 `scripts/run.py` 的可执行 Python Skill，因此 `SKILL.md` frontmatter 必须声明 `invocation_contract`，写明默认入口用 `argv` 还是 `stdin`，以及参数 schema。只有用户明确要求纯指令 / MCP-only Skill 且不生成脚本时才省略；缺失或非法契约会在导入/激活期直接失败。详见 [`references/invocation-contract.md`](references/invocation-contract.md)。
 
 ## 创作流程
@@ -147,7 +147,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 若 Step 1 确认要对接平台或需要网络请求，必须用 Python 在 `scripts/` 下实现（默认入口 `scripts/run.py`）。纯本地渲染、模板或浏览器交互可使用平台支持的 `.html/.css/.js/.mjs/.cjs` 资源，但不得绕过以下约束：
 
 1. **登录态与业务请求拆分**：先调用 `session-manager get-state --skill-name <skill>`（`<skill>` 硬编码且等于 manifest `name`；单平台/多平台都用这一种），从返回的 `sessionStateFile` 读取平台 `cookies` 与 `requestProfile`（`baseUrl` / `hostHeader` / `staticHeaders`），再用 `requests` 发请求。平台名按字面量写，必须与 `muad.skill.json` 的 `platforms` 一致（不是 skill 名）。`--platform` 是 agent 工作区/排查工具的单平台入口，不用于 Skill 脚本。不要用 `subprocess` 调 `curl`/`wget` 发业务请求。
-2. **状态与交付物分开**：Python 入口的跨调用状态、缓存、原始响应、过程 JSON 写 `SKILL_DATA_DIR/<skill-name>/`；本次最终交付物写 `SKILL_OUTPUT_DIR`；临时文件只写 `/tmp`。不要覆盖这两个变量，也不要把过程文件写进输出目录。
+2. **状态与交付物分开**：Python 入口的跨调用状态、缓存、原始响应、过程 JSON 写 `SKILL_DATA_DIR/<skill-name>/`；本次最终交付物写 `SKILL_OUTPUT_DIR`；临时文件只写 `/tmp`。不要覆盖这两个变量，也不要把过程文件写进输出目录。同一 Agent 的正式 Skill 共享 `SKILL_DATA_DIR` 业务数据；自身缓存放独立子目录，更新共享文件用同目录临时文件 + `os.replace` 原子写，并发读改写按业务需要做版本检查/互斥；共享目录中的业务密钥对同 Agent 正式 Skill 可见，平台 Owner 凭据不得写入共享目录。
 3. **真实执行失败写 stderr 并 exit 非 0**（fail loud）。成功 stdout 只保留一个机器可读结果。接入 `customer-devices` 契约时，有效空结果和需要选择使用对应的结构化业务结果并正常退出。
 
 每个文件都用 `skill_draft`（action=`write`） 写；每次 write 成功后 revision 会递增，下一次写入必须用新 revision。

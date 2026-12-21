@@ -10,9 +10,17 @@
 | 报告、单次执行结果 | `SKILL_OUTPUT_DIR` | 每次执行独立；草稿测试的输出目录为临时目录 |
 | 无需保留的临时文件 | `/tmp` | 当前沙箱结束即丢弃 |
 
-草稿通过 `execute(target="draft", ...)` 执行时，`SKILL_DATA_DIR` 是该草稿独享的测试目录。
-正式 Skill 的 data 按用户与 Agent 共享，状态文件应放在业务自己的子目录中，避免同名覆盖。
-草稿测试数据不进入提交包，审批通过后也不迁移到正式 data。
+正式 Skill 的 `SKILL_DATA_DIR` 按**同用户 + 同 Agent**共享：该 Agent 下所有正式 Python Skill、会话与定时任务都能读写同一份 `data/`（跨 Agent 隔离）。业务数据（如 `companies.json`、`incidents.json`）可以直接跨 Skill 共享；草稿通过 `execute(target="draft", ...)` 执行时，`SKILL_DATA_DIR` 是该草稿独享的测试目录 `draft-tests/<draft_id>/data`，测试数据不进入提交包，审批通过后也不迁移到正式 data，`reset_data=true` 只清本草稿数据。
+`outputs/`（正式 Skill 登记）与 `deliverables/`（workspace shell/Worker Task）仍按执行隔离，不属于共享数据；正式 JavaScript/offline 入口不挂共享数据，每次使用隔离临时工作区并使用 `SKILL_DATA_DIR` 的隔离临时目录（仅本次可见）。
+
+### 共享数据文件规范
+
+- **业务数据共享**：允许跨 Skill 读写业务文件；不要假设只有当前 Skill 能访问或修改共享数据。
+- **自身缓存独立子目录**：Skill 自己的缓存、临时状态、原始响应、日志写在 `SKILL_DATA_DIR/<skill-name>/` 或独立缓存子目录（如 `cache/<skill-name>/`），避免与其他 Skill 同名文件互相覆盖。平台不按 Skill 限制目录，也不提供全局分布式锁。
+- **原子写**：更新共享文件时先写同目录临时文件，再 `os.replace` 原子替换，避免其他 Skill/定时任务读到半写文件。
+- **并发读改写**：多个执行同时修改同一业务文件时，按业务需要做版本检查、CAS、文件锁或互斥更新，并确认最终保留的内容；平台不提供跨 Skill 分布式锁。
+- **业务密钥与平台凭据边界**：Skill 自带的业务配置/密钥（如 `config/ti_source.json`）在共享 `data/` 中时，同 Agent 下所有正式 Skill 都可读取；建议放在该 Skill 独立子目录并明确共享范围。平台 Owner 凭据（模型/Bot/MCP/用户凭据）不得进入共享目录、日志、快照或导出。
+- **草稿目录保护**：`skill-drafts/`、`draft-tests/` 仅平台与草稿测试路径使用；workspace shell、正式 Python Skill 与宿主 workspace 工具不能读取或写入，也不能通过符号链接绕过。
 
 ## Python 最小用法
 

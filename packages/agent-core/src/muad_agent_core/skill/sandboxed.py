@@ -48,7 +48,7 @@ from ..sandbox import (
     build_sandbox_runner_from_settings,
     sandbox_limits_from_settings,
 )
-from ..sandbox.workspace import task_attempt_directory
+from ..sandbox.workspace import WORKSPACE_DRAFT_ENTRIES, task_attempt_directory
 from .contracts import (
     MAX_OUTPUT_BYTES,
     OUTPUT_NOTICE_PRIORITY,
@@ -189,6 +189,11 @@ def _sandbox_spec(request: SkillExecutionRequest, source: str, package_root: Pat
         ),
         workspace_dir=workspace,
         package_dir=package_root,
+        hidden_workspace_entries=(
+            WORKSPACE_DRAFT_ENTRIES
+            if not offline and request.review_target is None
+            else ()
+        ),
         env=_sandbox_environment(request, workspace, output_dir, dev_unsafe, session, egress),
         timeout_sec=request.timeout_sec,
         output_limit_bytes=stdout_limit_bytes,

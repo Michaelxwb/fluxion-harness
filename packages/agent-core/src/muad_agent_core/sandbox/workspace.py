@@ -33,6 +33,8 @@ MIB = 1024 * 1024
 DAY_SECONDS = 24 * 60 * 60
 WORKSPACE_MOUNT = "/workspace"
 WORKSPACE_DATA_MOUNT = f"{WORKSPACE_MOUNT}/data"
+#: Platform-owned draft/metadata entries under the agent root; never exposed to production sandboxes.
+WORKSPACE_DRAFT_ENTRIES: tuple[str, ...] = ("skill-drafts", "draft-tests")
 WORKSPACE_STATE_ACTIVE = "ACTIVE"
 #: 达到某个配额维度的 80% 时提示接近上限，不阻塞。
 WORKSPACE_QUOTA_WARNING_RATIO = 0.8
@@ -642,6 +644,7 @@ __all__ = [
     "DAY_SECONDS",
     "MIB",
     "WORKSPACE_DATA_MOUNT",
+    "WORKSPACE_DRAFT_ENTRIES",
     "WORKSPACE_MOUNT",
     "WORKSPACE_STATE_ACTIVE",
     "WorkspaceDeleting",
