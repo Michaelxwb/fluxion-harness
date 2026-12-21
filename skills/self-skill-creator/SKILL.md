@@ -158,7 +158,7 @@ body 用祈使句写指令，遵循“渐进式披露”——核心流程放 SK
 - [ ] `author` 非空且可追溯
 - [ ] `entrypoint` 若声明，使用包内存在的相对路径，支持 `.py/.js/.mjs/.cjs`，HTML 和 CSS 仅作资源
 - [ ] 若声明了 `platforms`：脚本调用 `session-manager get-state`，从状态文件取 cookies/baseUrl；平台名与 `platforms` 一致
-- [ ] 脚本用 `requests` 发业务请求；没有手工拼装凭据/内部 URL
+- [ ] 脚本用 `requests` 发业务请求；没有手工拼装平台凭据/内部 URL；业务密钥放独立配置或 `SKILL_DATA_DIR` 子目录
 - [ ] JS 入口不依赖跨次状态；Python 入口的持久状态写 `SKILL_DATA_DIR`，运行结果写 `SKILL_OUTPUT_DIR`，不写 Skill 根目录或覆盖平台目录变量
 - [ ] 跑完后逐个确认 `SKILL_OUTPUT_DIR` 里每个文件都是用户要拿到的最终结果；状态、缓存、原始响应、调试日志、临时文件无论名字都移到 `SKILL_DATA_DIR` 或 `/tmp`
 - [ ] 失败路径写 stderr 且 exit 非 0；成功 stdout 只有一个机器可读结果

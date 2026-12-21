@@ -15,7 +15,7 @@
 | SS-R009 | error | 异常路径不得只写 stdout，也不得 `exit(0)`；必须 stderr + 非 0 |
 | SS-R010 | error | 交付物写 `SKILL_OUTPUT_DIR`；状态/缓存/原始响应/过程数据写 `SKILL_DATA_DIR`；`/tmp` 只允许临时文件；其他绝对路径禁止 |
 | SS-R011 | error | `session-manager get-state --skill-name` 的值必须是硬编码字符串，且等于 manifest `name` |
-| SS-R012 | error | 不得硬编码密码、Token、Cookie 等凭据或内部 URL |
+| SS-R012 | error | 不得硬编码内部 URL/内部地址；Skill 自带业务配置/密钥允许随包或数据目录提供，不按凭据报错（同 Agent 共享 data 可见，建议独立子目录并明确共享范围） |
 | SS-R013 | error | Python 文件必须能解析（语法错误无法审查） |
 | SS-R014 | error | `muad.skill.json.author` 必须存在且为非空字符串（作者姓名/工号/用户名） |
 

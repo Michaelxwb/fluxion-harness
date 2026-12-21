@@ -49,11 +49,6 @@ INTERNAL_URL_RE = re.compile(
     r"|192\.168\.\d{1,3}\.\d{1,3}"
     r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?=[:/]|$)"
 )
-CREDENTIAL_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|cookie)\b"
-    r"\s*[:=]\s*([\"'])(?P<value>[^\"']{8,})\2"
-)
-PLACEHOLDER_MARKERS = ("<", "example", "placeholder", "your-", "xxxx", "****", "redacted")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 # Rule ids are for tracking and suppression. User-facing reports lead with the
@@ -70,7 +65,7 @@ RULE_TITLES = {
     "SS-R009": "失败路径没有正确报错",
     "SS-R010": "文件写入位置不安全",
     "SS-R011": "session-manager 的 Skill 名称不匹配",
-    "SS-R012": "硬编码凭据或内部地址",
+    "SS-R012": "硬编码内部地址",
     "SS-R013": "Python 语法错误",
     "SS-R014": "缺少作者信息",
 }
@@ -644,7 +639,7 @@ def _check_python(path: Path, target: Path, source: str, tree, expected_name) ->
 # text checks and report
 # --------------------------------------------------------------------------- #
 
-def _check_text_secrets(target: Path, files) -> list[Finding]:
+def _check_internal_urls(target: Path, files) -> list[Finding]:
     findings = []
     for path in files:
         if path.suffix.lower() not in TEXT_SUFFIXES or path.is_symlink():
@@ -656,9 +651,6 @@ def _check_text_secrets(target: Path, files) -> list[Finding]:
         for number, line in enumerate(lines, 1):
             if INTERNAL_URL_RE.search(line):
                 findings.append(_finding("SS-R012", path, target, number, "hard-coded internal URL"))
-            match = CREDENTIAL_RE.search(line)
-            if match and not any(marker in match.group("value").lower() for marker in PLACEHOLDER_MARKERS):
-                findings.append(_finding("SS-R012", path, target, number, "hard-coded credential"))
     return findings
 
 
@@ -700,7 +692,7 @@ def check_skill(target: Path) -> list[Finding]:
     findings += _check_platform_usage(target, manifest, parsed)
     for path, source, tree in parsed:
         findings += _check_python(path, target, source, tree, expected_name)
-    findings += _check_text_secrets(target, files)
+    findings += _check_internal_urls(target, files)
     return _deduplicate(findings)
 
 

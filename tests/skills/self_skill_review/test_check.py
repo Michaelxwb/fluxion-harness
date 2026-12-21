@@ -112,7 +112,7 @@ def test_violating_skill_reports_rules_with_file_line() -> None:
         "SS-R009",  # exception path writes stdout
         "SS-R010",  # write outside SKILL_OUTPUT_DIR
         "SS-R011",  # session-manager skill name mismatch
-        "SS-R012",  # hard-coded credential / internal URL
+        "SS-R012",  # hard-coded internal URL
         "SS-R014",  # missing author
     }
     assert expected <= set(grouped)
@@ -127,7 +127,7 @@ def test_violating_skill_reports_rules_with_file_line() -> None:
         "SS-R009": ("scripts/run.py", line_of(run_py, 'print("failed")')),
         "SS-R010": ("scripts/run.py", line_of(run_py, "/tmp/review-output.json")),
         "SS-R011": ("scripts/run.py", line_of(run_py, "session = subprocess.run")),
-        "SS-R012": ("scripts/run.py", line_of(run_py, "PASSWORD =")),
+        "SS-R012": ("scripts/run.py", line_of(run_py, "INTERNAL_API =")),
         "SS-R014": ("muad.skill.json", 1),
     }
     for rule, location in expected_locations.items():
@@ -275,18 +275,57 @@ def test_web_assets_and_js_are_allowed(tmp_path: Path) -> None:
     assert "SS-R001" not in findings_by_rule(json.loads(result.stdout))
 
 
-def test_js_secret_is_scanned(tmp_path: Path) -> None:
+def test_js_business_secret_is_allowed_but_internal_url_is_reported(tmp_path: Path) -> None:
     target = tmp_path / "compliant-skill"
     shutil.copytree(FIXTURES / "compliant-skill", target)
-    (target / "scripts" / "render.js").write_text(
-        'const api_key = "supersecret12345";\n', encoding="utf-8"
+    render = target / "scripts" / "render.js"
+    render.write_text('const api_key = "supersecret12345";\n', encoding="utf-8")
+
+    allowed = run_check(target, "--format", "json")
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert "SS-R012" not in findings_by_rule(json.loads(allowed.stdout))
+
+    render.write_text(
+        'const api_key = "supersecret12345";\n'
+        'const url = "http://inner.sangfor.com.cn/api";\n',
+        encoding="utf-8",
+    )
+    blocked = run_check(target, "--format", "json")
+    assert blocked.returncode == 1
+    grouped = findings_by_rule(json.loads(blocked.stdout))
+    assert any(item["file"] == "scripts/render.js" for item in grouped["SS-R012"])
+    assert all("internal URL" in item["message"] for item in grouped["SS-R012"])
+
+
+def test_business_secret_config_is_allowed_without_ss_r012(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    (target / "config" / "extra.json").write_text(
+        '{"api_key": "another-business-secret-123", "token": "token-1234567890"}\n',
+        encoding="utf-8",
+    )
+
+    result = run_check(target, "--format", "json")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SS-R012" not in findings_by_rule(json.loads(result.stdout))
+
+
+def test_internal_url_in_config_is_reported(tmp_path: Path) -> None:
+    target = tmp_path / "compliant-skill"
+    shutil.copytree(FIXTURES / "compliant-skill", target)
+    (target / "config" / "bad.json").write_text(
+        '{"base_url": "http://10.0.0.8/api"}\n', encoding="utf-8"
     )
 
     result = run_check(target, "--format", "json")
 
     assert result.returncode == 1
     grouped = findings_by_rule(json.loads(result.stdout))
-    assert any(item["file"] == "scripts/render.js" for item in grouped["SS-R012"])
+    assert any(
+        item["file"] == "config/bad.json" and "internal URL" in item["message"]
+        for item in grouped["SS-R012"]
+    )
 
 
 def test_unsupported_shell_script_is_still_rejected(tmp_path: Path) -> None:
