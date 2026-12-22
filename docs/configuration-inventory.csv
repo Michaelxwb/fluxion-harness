@@ -3208,11 +3208,11 @@ packages/logging-kit/src/muad_logging/redaction.py,48,_ESCAPED_QUOTE,"re.compile
 packages/logging-kit/src/muad_logging/redaction.py,49,_UNESCAPED_QUOTE,"re.compile('(?<!\\\\)""')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/logging-kit/src/muad_logging/redaction.py,50,_MAX_JSON_REDACTION_DEPTH,32,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/logging-kit/src/muad_logging/redaction.py,51,_NO_JSON,object(),python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,52,_AUTH_SCHEME_PATTERN,"re.compile('\\b(?P<scheme>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,53,_AUTH_HEADER_PATTERN,"re.compile('(?P<key>\\b(?:proxy-)?authorization)(?P<sep>\\s*:\\s*)(?P<value>(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]+|[^\\s,;]+)', re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,58,_COOKIE_HEADER_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>cookie\\s*:\\s*)(?P<value>[^\\r\\n]+)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,61,_SET_COOKIE_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>set-cookie\\s*:\\s*)(?P<name>[^=;\\s]+)=(?P<value>[^;]*)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,65,_PEM_PRIVATE_KEY_PATTERN,"re.compile('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\Z)', re.DOTALL)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,65,_AUTH_SCHEME_PATTERN,"re.compile('\\b(?P<scheme>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,66,_AUTH_HEADER_PATTERN,"re.compile('(?P<key>\\b(?:proxy-)?authorization)(?P<sep>\\s*:\\s*)(?P<value>(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]+|[^\\s,;]+)', re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,71,_COOKIE_HEADER_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>cookie\\s*:\\s*)(?P<value>[^\\r\\n]+)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,74,_SET_COOKIE_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>set-cookie\\s*:\\s*)(?P<name>[^=;\\s]+)=(?P<value>[^;]*)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,78,_PEM_PRIVATE_KEY_PATTERN,"re.compile('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\Z)', re.DOTALL)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 packages/message-delivery/src/muad_message_delivery/identity.py,12,HUMAN_KEY_PREFIX,'human:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/message-delivery/src/muad_message_delivery/receipts.py,24,_PART_STATUSES,frozenset(get_args(DeliveryPartStatus)),python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/message-delivery/src/muad_message_delivery/receipts.py,25,_FAILURE_OUTCOMES,"frozenset({'NOT_SENT', 'CANCELLED', 'FAILED', 'UNKNOWN'})",python-constant,code,协议标识、枚举、schema、文本或实现常量

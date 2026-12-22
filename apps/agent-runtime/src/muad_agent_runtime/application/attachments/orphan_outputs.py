@@ -225,29 +225,49 @@ class _CleanupDatabase:
     broken: bool = False
 
     async def close(self) -> None:
+        cancelled: asyncio.CancelledError | None = None
         if self.connection is not None:
             try:
                 await self.session.close()
+            except asyncio.CancelledError as exc:
+                self.discarded = True
+                cancelled = exc
             except BaseException:
                 self.discarded = True
-            try:
-                if self.discarded:
+            if self.discarded:
+                try:
                     await self.connection.invalidate()
+                except asyncio.CancelledError as exc:
+                    cancelled = cancelled or exc
+                except BaseException as exc:  # noqa: BLE001
+                    logger.warning(
+                        "orphan_output_connection_close_failed",
+                        extra={"error_type": type(exc).__name__},
+                    )
+            try:
                 await self.connection.close()
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
             except BaseException as exc:  # noqa: BLE001
                 logger.warning(
                     "orphan_output_connection_close_failed",
                     extra={"error_type": type(exc).__name__},
                 )
+            if cancelled is not None:
+                raise cancelled
             return
         if self.stack is not None:
             try:
                 await self.stack.aclose()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
             except BaseException as exc:  # noqa: BLE001
                 logger.warning(
                     "orphan_output_db_close_failed",
                     extra={"error_type": type(exc).__name__},
                 )
+            if cancelled is not None:
+                raise cancelled
 
     def discard(self) -> None:
         self.discarded = True

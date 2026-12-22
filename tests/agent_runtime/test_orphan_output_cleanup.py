@@ -580,6 +580,47 @@ async def test_cancel_during_verify_unlocks_and_propagates(
         stale.unlink()
 
 
+async def test_cancel_during_database_close_propagates_after_cleanup(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    stale = _touch(root, _key(run_id))
+    started = asyncio.Event()
+    closed = {"session": False}
+    original_close = orphan_outputs.AsyncSession.close
+
+    calls = {"count": 0}
+
+    async def slow_close(session):  # noqa: ANN001
+        calls["count"] += 1
+        if calls["count"] > 1:
+            await original_close(session)
+            return
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await original_close(session)
+            closed["session"] = True
+
+    monkeypatch.setattr(orphan_outputs.AsyncSession, "close", slow_close)
+    task = asyncio.create_task(
+        cleanup_orphan_outputs(
+            get_session_factory,
+            artifact_root=root,
+            tenant_id=tenant.tenant_id,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not stale.exists()
+    assert closed["session"] is True, "session close must complete before cancellation propagates"
+
+
 async def test_database_verify_deadline_stops_before_delete(
     tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

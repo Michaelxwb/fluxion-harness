@@ -365,3 +365,24 @@ def test_redact_text_preserves_normal_trailing_backslash_field_in_nested_json() 
 )
 def test_redact_text_leaves_plain_json_exactly_unchanged(text: str) -> None:
     assert redact_text(text) == text
+
+def test_redact_text_masks_all_duplicate_json_key_occurrences() -> None:
+    for text in (
+        '{"api_key":"TEST_CANARY","api_key":"***"}',
+        '{"api_key":"TEST_CANARY","api_key":"***","name":"keep"}',
+        '{"payload":{"api_key":"TEST_CANARY"},"payload":{"api_key":"***"},"name":"keep"}',
+    ):
+        redacted = redact_text(text)
+        assert "TEST_CANARY" not in redacted
+        json.loads(redacted)
+    assert redact_text('{"a":1,"a":2}') == '{"a":1,"a":2}'
+
+    inner = '{"api_key":"TEST_CANARY","api_key":"***","name":"keep"}'
+    outer = redact_text(json.dumps({"content": inner}))
+    assert "TEST_CANARY" not in outer
+    inner_redacted = json.loads(json.loads(outer)["content"])
+    assert inner_redacted["api_key"] == "***" and inner_redacted["name"] == "keep"
+
+    raw_rescaped = redact_text(inner.replace('"', '\\"'))
+    assert "TEST_CANARY" not in raw_rescaped
+    assert json.loads(raw_rescaped.replace('\\"', '"'))["api_key"] == "***"

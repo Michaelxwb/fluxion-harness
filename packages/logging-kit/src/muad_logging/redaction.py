@@ -49,6 +49,19 @@ _ESCAPED_QUOTE = re.compile(r'\\+"')
 _UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
 _MAX_JSON_REDACTION_DEPTH = 32
 _NO_JSON = object()
+
+
+class _DuplicateJsonKeys(ValueError):
+    pass
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJsonKeys(key)
+        result[key] = value
+    return result
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _AUTH_HEADER_PATTERN = re.compile(
     r"(?P<key>\b(?:proxy-)?authorization)(?P<sep>\s*:\s*)"
@@ -125,7 +138,7 @@ def _redact_text_layers(value: str, depth: int) -> str:
         parsed: Any = _NO_JSON
         if value.lstrip()[:1] in {"{", "[", '"'}:
             try:
-                parsed = json.loads(value)
+                parsed = json.loads(value, object_pairs_hook=_reject_duplicate_json_keys)
             except (TypeError, ValueError):
                 pass
         if parsed is not _NO_JSON:
