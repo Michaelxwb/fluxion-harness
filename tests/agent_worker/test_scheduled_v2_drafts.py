@@ -23,6 +23,7 @@ from muad_agent_worker.application.ports import PlatformSettingsSnapshot
 from muad_agent_worker.application.schedule_drafts import (
     draft_payload,
     schedule_draft_hash,
+    secret_category,
 )
 from muad_agent_worker.infrastructure.models.task import (
     TaskSchedule,
@@ -1024,6 +1025,51 @@ async def test_push_without_a_target_is_rejected_by_the_contract(
 
     assert response.status_code == 400
     assert await count_rows(tenant, "task_schedule_draft") == 0
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"city":"杭州","limit":5}',
+        '{"city": "杭州", "limit": 5}',
+        "[1,2]",
+        "1.00",
+        "1e3",
+        '{"nested":{"values":[1,2],"enabled":true,"none":null}}',
+        '{\"city\":\"杭州\",\"limit\":5}',
+    ],
+)
+def test_plain_json_values_are_not_classified_as_secrets(value: Any) -> None:
+    assert secret_category(value) is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "api_key=SECRET",
+        '{"api_key":123}',
+        '{"credentials":{"key":"CANARY"}}',
+        '{"api_key": "CANARY", "name": "keep"}',
+        '{\"api_key\": \"CANARY\"}',
+    ],
+)
+def test_real_secret_key_value_shapes_remain_detected(value: Any) -> None:
+    assert secret_category(value) is not None
+
+
+async def test_compact_json_instruction_is_allowed_without_false_secret(
+    client: AsyncClient, tenant: TenantContext, install: Any
+) -> None:
+    install(FakeMaterials(reminder_materials()))
+    response = await client.post(
+        "/internal/schedule-drafts",
+        json=draft_body(instruction='{"city":"杭州","limit":5}'),
+        headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == "0"
+    assert await count_rows(tenant, "task_schedule_draft") == 1
 
 
 async def test_secret_in_the_instruction_is_rejected_without_echo(

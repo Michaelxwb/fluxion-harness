@@ -349,3 +349,19 @@ def test_redact_text_preserves_normal_trailing_backslash_field_in_nested_json() 
     outer = redact_text(json.dumps({"content": inner}))
     assert "CANARY" not in outer
     assert json.loads(json.loads(outer)["content"]) == expected
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"city":"杭州","limit":5}',
+        '{"city": "杭州", "limit": 5}',
+        '[1,2]',
+        '1.00',
+        '1e3',
+        '{"nested":{"values":[1,2],"enabled":true,"none":null}}',
+        '{\"city\":\"杭州\",\"limit\":5}',
+        '{\"city\": \"杭州\", \"limit\": 5}',
+    ],
+)
+def test_redact_text_leaves_plain_json_exactly_unchanged(text: str) -> None:
+    assert redact_text(text) == text

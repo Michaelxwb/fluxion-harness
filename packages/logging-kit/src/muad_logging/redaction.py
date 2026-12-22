@@ -122,15 +122,18 @@ def _redact_json_data(value: Any, depth: int) -> Any:
 
 def _redact_text_layers(value: str, depth: int) -> str:
     if depth <= _MAX_JSON_REDACTION_DEPTH:
-        try:
-            parsed = json.loads(value)
-        except (TypeError, ValueError):
-            parsed = _NO_JSON
-        if parsed is not _NO_JSON:
+        parsed: Any = _NO_JSON
+        if value.lstrip()[:1] in {"{", "[", '"'}:
             try:
-                return json.dumps(
-                    _redact_json_data(parsed, depth), ensure_ascii=False
-                )
+                parsed = json.loads(value)
+            except (TypeError, ValueError):
+                pass
+        if parsed is not _NO_JSON:
+            redacted = _redact_json_data(parsed, depth)
+            if redacted == parsed:
+                return value
+            try:
+                return json.dumps(redacted, ensure_ascii=False)
             except (TypeError, ValueError, RecursionError):
                 pass
         if _ESCAPED_JSON_KEY.search(value):
@@ -150,12 +153,15 @@ def _redact_text_layers(value: str, depth: int) -> str:
                 except (TypeError, ValueError):
                     pass
                 else:
-                    return json.dumps(
-                        _redact_text_layers(decoded, depth + 1), ensure_ascii=False
-                    )[1:-1]
+                    redacted_decoded = _redact_text_layers(decoded, depth + 1)
+                    if redacted_decoded == decoded:
+                        return value
+                    return json.dumps(redacted_decoded, ensure_ascii=False)[1:-1]
             if not _UNESCAPED_QUOTE.search(value):
                 decoded = value.replace('\\"', '"')
                 redacted = _redact_text_layers(decoded, depth + 1)
+                if redacted == decoded:
+                    return value
                 return redacted.replace('"', '\\"')
     value = _PEM_PRIVATE_KEY_PATTERN.sub("***", value)
     value = _mask_escaped_json_fields(value)

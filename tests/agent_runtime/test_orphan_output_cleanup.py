@@ -460,6 +460,126 @@ async def test_cancel_during_slow_scan_waits_for_worker_before_closing_cursor(
     assert stale.exists(), "cancelling must not delete the scanned file"
 
 
+async def test_cancel_during_database_batch_query_propagates(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    stale = _touch(root, _key(run_id))
+    cursor = OrphanScanCursor()
+    started = asyncio.Event()
+
+    async def slow_load(session, batch, *, tenant_id):  # noqa: ANN001
+        del session, batch, tenant_id
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(orphan_outputs, "_load_existing_and_tenants", slow_load)
+    task = asyncio.create_task(
+        cleanup_orphan_outputs(
+            get_session_factory,
+            artifact_root=root,
+            cursor=cursor,
+            tenant_id=tenant.tenant_id,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cursor._generator is None
+    assert stale.exists()
+
+
+async def test_cancel_during_lock_query_propagates(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    stale = _touch(root, _key(run_id))
+    cursor = OrphanScanCursor()
+    started = asyncio.Event()
+
+    async def slow_lock(session, identity):  # noqa: ANN001
+        del session, identity
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(orphan_outputs, "_try_lock", slow_lock)
+    task = asyncio.create_task(
+        cleanup_orphan_outputs(
+            get_session_factory,
+            artifact_root=root,
+            cursor=cursor,
+            tenant_id=tenant.tenant_id,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cursor._generator is None
+    assert stale.exists()
+
+
+async def test_cancel_during_verify_unlocks_and_propagates(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    key = _key(run_id)
+    stale = _touch(root, key)
+    cursor = OrphanScanCursor()
+    started = threading.Event()
+    finished = threading.Event()
+    original_unlink = orphan_outputs._unlink_regular
+
+    def slow_unlink(path):  # noqa: ANN001, ANN201
+        started.set()
+        time.sleep(0.2)
+        try:
+            return original_unlink(path)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(orphan_outputs, "_unlink_regular", slow_unlink)
+    task = asyncio.create_task(
+        cleanup_orphan_outputs(
+            get_session_factory,
+            artifact_root=root,
+            cursor=cursor,
+            tenant_id=tenant.tenant_id,
+        )
+    )
+    for _ in range(200):
+        if started.is_set():
+            break
+        await asyncio.sleep(0.005)
+    assert started.is_set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await asyncio.to_thread(finished.wait, 2.0)
+
+    assert cursor._generator is None
+    identity = output_artifact_lock_identity(tenant.tenant_id, key)
+    async with get_engine().connect() as connection:
+        acquired = await connection.scalar(
+            sa.text("SELECT pg_try_advisory_lock(hashtextextended(:identity, 0))"),
+            {"identity": identity},
+        )
+        assert acquired is True, "verification cancellation must release the advisory lock"
+        await connection.execute(
+            sa.text("SELECT pg_advisory_unlock(hashtextextended(:identity, 0))"),
+            {"identity": identity},
+        )
+        await connection.rollback()
+    if stale.exists():
+        stale.unlink()
+
+
 async def test_database_verify_deadline_stops_before_delete(
     tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

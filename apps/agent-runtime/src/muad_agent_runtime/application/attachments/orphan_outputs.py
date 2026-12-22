@@ -256,7 +256,11 @@ class _CleanupDatabase:
         try:
             await self.session.rollback()
             return True
-        except BaseException:
+        except asyncio.CancelledError:
+            self.discarded = True
+            self.broken = True
+            raise
+        except Exception:
             self.discarded = True
             self.broken = True
             return False
@@ -382,7 +386,11 @@ async def _unlock(session: AsyncSession, identity: str, database: _CleanupDataba
             await session.scalar(_UNLOCK_IDENTITY_SQL, {"identity": identity})
         )
         await session.rollback()
-    except BaseException as exc:  # noqa: BLE001 - never leave a pooled connection locked
+    except asyncio.CancelledError:
+        database.discard()
+        database.broken = True
+        raise
+    except Exception as exc:  # noqa: BLE001 - never leave a pooled connection locked
         logger.warning(
             "orphan_output_unlock_failed",
             extra={"error_type": type(exc).__name__},
@@ -572,7 +580,10 @@ async def cleanup_orphan_outputs(
             existing, run_tenants = await _load_existing_and_tenants(
                 handle.session, batch, tenant_id=tenant_id
             )
-        except BaseException as exc:  # noqa: BLE001 - fail closed, skip this round
+        except asyncio.CancelledError:
+            handle.discard()
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed, skip this round
             database_unavailable = True
             stats["skipped_db_error"] += len(batch)
             logger.warning(
@@ -606,7 +617,10 @@ async def cleanup_orphan_outputs(
             lock_acquired = False
             try:
                 lock_acquired = await _try_lock(handle.session, identity)
-            except BaseException as exc:  # noqa: BLE001
+            except asyncio.CancelledError:
+                handle.discard()
+                raise
+            except Exception as exc:  # noqa: BLE001
                 database_unavailable = True
                 stats["skipped_db_error"] += 1
                 logger.warning(
@@ -662,7 +676,9 @@ async def cleanup_orphan_outputs(
                 if removed_size is not None:
                     stats["removed_files"] += 1
                     stats["removed_bytes"] += removed_size
-            except BaseException as exc:  # noqa: BLE001
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
                 failure = exc
                 database_unavailable = True
                 stats["skipped_db_error"] += 1
