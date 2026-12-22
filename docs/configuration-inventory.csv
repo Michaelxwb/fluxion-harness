@@ -71,9 +71,9 @@ apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,41,COMMIT_RETRY_ATTEMPTS,2,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,42,_LOCK_SQL,"sa.text('SELECT pg_advisory_lock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,43,_UNLOCK_SQL,"sa.text('SELECT pg_advisory_unlock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,802,_MANAGED_SKILL_OUTPUT_PATH,re.compile('^outputs/(?:skill-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)'),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,886,_TRUST_REGISTRY,OrderedDict(),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,887,_MAX_RUN_TRUST_ENTRIES,512,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,798,_MANAGED_SKILL_OUTPUT_PATH,re.compile('^outputs/(?:skill-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,882,_TRUST_REGISTRY,OrderedDict(),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,883,_MAX_RUN_TRUST_ENTRIES,512,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,39,PUBLISH_EVENT_TYPE,'ARTIFACT_CREATED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,40,PUBLISH_STREAM_TYPE,'artifact.created',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,43,PUBLISH_NAMESPACE,uuid.UUID('6f0e4d3a-2c1b-4b8f-9a77-5f1d2c3e4a50'),python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）

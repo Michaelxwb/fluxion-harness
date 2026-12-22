@@ -576,10 +576,6 @@ class OutputArtifactWriter:
         relative_path: str | None,
         dedupe: bool,
     ) -> tuple[uuid.UUID, bool]:
-        if dedupe and relative_path is not None:
-            existing = await self._registered_id_in(session, relative_path, row.checksum)
-            if existing is not None:
-                return existing, existing != row.id
         inserted = await session.scalar(
             pg_insert(Artifact)
             .values(**self._insert_values(row))

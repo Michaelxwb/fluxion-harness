@@ -134,6 +134,33 @@ async def test_register_prechecks_reuses_existing_id_and_reuses_one_connection(
     assert third == first and len(_files(artifact_root)) == 1, "precheck hit must not read the file"
 
 
+async def test_fresh_register_queries_existing_rows_once_for_precheck(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    original_lookup = writer._registered_id_in
+    calls = {"count": 0}
+
+    async def count_lookup(session, relative_path, checksum):  # noqa: ANN001
+        calls["count"] += 1
+        return await original_lookup(session, relative_path, checksum)
+
+    monkeypatch.setattr(writer, "_registered_id_in", count_lookup)
+    artifact_id = await registrar.register(_output_file(tmp_path))
+
+    assert calls["count"] == 1, "fresh registration relies on insert conflict, no in-transaction prequery"
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and str(rows[0].id) == artifact_id
+    assert len(_files(artifact_root)) == 1
+
+
 async def test_register_conflict_reads_winner_and_removes_duplicate_file(
     tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -269,7 +296,7 @@ async def test_register_ack_lost_verify_and_retry_lookup_failure_preserves_own_f
 
     async def fail_second_lookup(session, relative_path, checksum):  # noqa: ANN001
         calls["lookup"] += 1
-        if calls["lookup"] == 3:
+        if calls["lookup"] == 2:
             raise RuntimeError("temporary lookup failure")
         return await original_registered(session, relative_path, checksum)
 
@@ -278,7 +305,7 @@ async def test_register_ack_lost_verify_and_retry_lookup_failure_preserves_own_f
     with pytest.raises(RuntimeError):
         await registrar.register(_output_file(tmp_path))
 
-    assert calls == {"lookup": 3, "verify": 1}
+    assert calls == {"lookup": 2, "verify": 1}
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1
     assert len(_files(artifact_root)) == 1, "own committed artifact file must be preserved"
