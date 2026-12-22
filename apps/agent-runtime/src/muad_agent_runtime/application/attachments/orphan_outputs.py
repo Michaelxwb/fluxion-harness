@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import os
 import stat
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -72,11 +73,15 @@ class OrphanScanCursor:
     pass_complete: bool = False
     _generator: Iterator[str | None] | None = field(default=None, init=False, repr=False)
     _outbound: Path | None = field(default=None, init=False, repr=False)
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False, compare=False
+    )
 
     def reset(self) -> None:
-        self._close_generator()
-        self.shard_index = 0
-        self.pass_complete = False
+        with self._lock:
+            self._close_generator()
+            self.shard_index = 0
+            self.pass_complete = False
 
     def _close_generator(self) -> None:
         generator = self._generator
@@ -101,14 +106,15 @@ class OrphanScanCursor:
         raise StopIteration
 
     def next_path(self, outbound: Path) -> str | None:
-        if self.pass_complete:
-            return None
         while True:
-            try:
-                item = self._next_item(outbound)
-            except StopIteration:
-                self.pass_complete = True
-                return None
+            with self._lock:
+                if self.pass_complete:
+                    return None
+                try:
+                    item = self._next_item(outbound)
+                except StopIteration:
+                    self.pass_complete = True
+                    return None
             if item is not None:
                 return item
 
@@ -123,8 +129,9 @@ class OrphanScanCursor:
         files: list[_ScannedFile] = []
         entries = 0
         budget_hit = False
-        if self.pass_complete:
-            return _ScanBatch((), 0, True, False)
+        with self._lock:
+            if self.pass_complete:
+                return _ScanBatch((), 0, True, False)
         while len(files) < max_files:
             if entries >= max_entries:
                 budget_hit = True
@@ -132,11 +139,14 @@ class OrphanScanCursor:
             if deadline is not None and time.monotonic() >= deadline:
                 budget_hit = True
                 break
-            try:
-                item = self._next_item(outbound)
-            except StopIteration:
-                self.pass_complete = True
-                return _ScanBatch(tuple(files), entries, True, budget_hit)
+            with self._lock:
+                if self.pass_complete:
+                    return _ScanBatch(tuple(files), entries, True, budget_hit)
+                try:
+                    item = self._next_item(outbound)
+                except StopIteration:
+                    self.pass_complete = True
+                    return _ScanBatch(tuple(files), entries, True, budget_hit)
             entries += 1
             if item is None:
                 continue
@@ -149,7 +159,9 @@ class OrphanScanCursor:
             files.append(
                 _ScannedFile(Path(item), int(info.st_size), float(info.st_mtime))
             )
-        return _ScanBatch(tuple(files), entries, self.pass_complete, budget_hit)
+        with self._lock:
+            pass_complete = self.pass_complete
+        return _ScanBatch(tuple(files), entries, pass_complete, budget_hit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +436,41 @@ async def _load_existing_and_tenants(
     return existing, tenants
 
 
+async def _collect_scan_batch(
+    cursor: OrphanScanCursor,
+    outbound: Path,
+    *,
+    max_files: int,
+    max_entries: int,
+    deadline: float,
+) -> _ScanBatch:
+    task = asyncio.create_task(
+        asyncio.to_thread(
+            cursor.collect_batch,
+            outbound,
+            max_files=max_files,
+            max_entries=max_entries,
+            deadline=deadline,
+        )
+    )
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if task.done() and not task.cancelled():
+            try:
+                task.exception()
+            except BaseException:
+                pass
+        raise
+
+
 async def cleanup_orphan_outputs(
     session_factory: SessionFactoryProvider,
     *,
@@ -457,7 +504,11 @@ async def cleanup_orphan_outputs(
     active_cursor = cursor if cursor is not None else OrphanScanCursor()
     if active_cursor.pass_complete:
         active_cursor.reset()
-    root = await asyncio.to_thread(_scan_root, artifact_root)
+    try:
+        root = await asyncio.to_thread(_scan_root, artifact_root)
+    except BaseException:
+        active_cursor.reset()
+        raise
     if root is None:
         active_cursor.reset()
         return OrphanCleanupReport(cursor=active_cursor)
@@ -648,8 +699,8 @@ async def cleanup_orphan_outputs(
                 break
             remaining_files = max_files_value - stats["scanned_files"]
             remaining_entries = max_entries_value - stats["scanned_entries"]
-            batch = await asyncio.to_thread(
-                active_cursor.collect_batch,
+            batch = await _collect_scan_batch(
+                active_cursor,
                 outbound,
                 max_files=min(remaining_files, batch_size),
                 max_entries=remaining_entries,

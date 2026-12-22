@@ -246,6 +246,44 @@ async def test_register_ack_lost_verify_error_retry_preserves_own_file(
     assert len(_files(artifact_root)) == 1, "own committed artifact file must be preserved"
 
 
+async def test_register_ack_lost_verify_and_retry_lookup_failure_preserves_own_file(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """确认丢失后核实失败、下一次查重再失败，仍不得删除自身已提交文件。"""
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "commit"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    original_registered = writer._registered_id_in
+    calls = {"lookup": 0, "verify": 0}
+
+    async def fail_verify(session, row):  # noqa: ANN001
+        calls["verify"] += 1
+        raise RuntimeError("temporary verify failure")
+
+    async def fail_second_lookup(session, relative_path, checksum):  # noqa: ANN001
+        calls["lookup"] += 1
+        if calls["lookup"] == 3:
+            raise RuntimeError("temporary lookup failure")
+        return await original_registered(session, relative_path, checksum)
+
+    monkeypatch.setattr(writer, "_verified_row_id", fail_verify)
+    monkeypatch.setattr(writer, "_registered_id_in", fail_second_lookup)
+    with pytest.raises(RuntimeError):
+        await registrar.register(_output_file(tmp_path))
+
+    assert calls == {"lookup": 3, "verify": 1}
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1
+    assert len(_files(artifact_root)) == 1, "own committed artifact file must be preserved"
+
+
 async def test_register_ack_lost_verify_cancelled_preserves_file_and_propagates(
     tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

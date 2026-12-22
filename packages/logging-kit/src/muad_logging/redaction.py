@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any
@@ -45,6 +46,9 @@ _JSON_KEY = re.compile(r"""(?P<quote>["'])(?P<key>[\w.:-]+)(?P=quote)\s*:\s*""")
 _JSON_VALUE = re.compile(_VALUE_PATTERN)
 _ESCAPED_JSON_KEY = re.compile(r'(?P<quote>\\+")(?P<key>[\w.:-]+)(?P=quote)\s*:\s*')
 _ESCAPED_QUOTE = re.compile(r'\\+"')
+_UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
+_MAX_JSON_REDACTION_DEPTH = 32
+_NO_JSON = object()
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _AUTH_HEADER_PATTERN = re.compile(
     r"(?P<key>\b(?:proxy-)?authorization)(?P<sep>\s*:\s*)"
@@ -92,6 +96,102 @@ def _mask_cookie_header(match: re.Match[str]) -> str:
     return prefix + ";".join(parts)
 
 
+def _mask_json_value_literal(value: str) -> str:
+    if value[:1] in {'"', "'"}:
+        quote = value[0]
+        return f"{quote}***{quote}"
+    return '"***"'
+
+
+def _redact_json_data(value: Any, depth: int) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: (
+                REDACTED
+                if is_sensitive_key(str(key))
+                else _redact_json_data(item, depth)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_json_data(item, depth) for item in value]
+    if isinstance(value, str):
+        return _redact_text_layers(value, depth + 1)
+    return value
+
+
+def _redact_text_layers(value: str, depth: int) -> str:
+    if depth <= _MAX_JSON_REDACTION_DEPTH:
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            parsed = _NO_JSON
+        if parsed is not _NO_JSON:
+            try:
+                return json.dumps(
+                    _redact_json_data(parsed, depth), ensure_ascii=False
+                )
+            except (TypeError, ValueError, RecursionError):
+                pass
+        if _ESCAPED_JSON_KEY.search(value):
+            try:
+                decoded = json.loads('"' + value + '"')
+            except (TypeError, ValueError):
+                decoded = None
+            if (
+                isinstance(decoded, str)
+                and (
+                    json.dumps(decoded, ensure_ascii=False)[1:-1] == value
+                    or json.dumps(decoded)[1:-1] == value
+                )
+            ):
+                try:
+                    json.loads(decoded)
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    return json.dumps(
+                        _redact_text_layers(decoded, depth + 1), ensure_ascii=False
+                    )[1:-1]
+            if not _UNESCAPED_QUOTE.search(value):
+                decoded = value.replace('\\"', '"')
+                redacted = _redact_text_layers(decoded, depth + 1)
+                return redacted.replace('"', '\\"')
+    value = _PEM_PRIVATE_KEY_PATTERN.sub("***", value)
+    value = _mask_escaped_json_fields(value)
+    value = _mask_json_fields(value)
+    value = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, value)
+    value = _SET_COOKIE_PATTERN.sub(
+        lambda match: f"{match.group('prefix')}{match.group('name')}=***", value
+    )
+    value = _AUTH_HEADER_PATTERN.sub(
+        lambda match: f"{match.group('key')}{match.group('sep')}***", value
+    )
+    value = _AUTH_SCHEME_PATTERN.sub(lambda match: f"{match.group('scheme')} {REDACTED}", value)
+    return _KEY_VALUE_PATTERN.sub(
+        lambda match: (
+            f"{match.group('key')}{match.group('sep')}"
+            f"{_mask_value_literal(match.group('value'))}"
+        ),
+        value,
+    )
+
+
+def _escaped_quote_matches(token: str, candidate: str) -> bool:
+    base = len(token) - 1
+    run = len(candidate) - 1
+    if base <= 0 or run < base:
+        return False
+    return (run - base) % (base + 1) == 0
+
+
+def _escaped_string_close(text: str, start: int, token: str) -> int | None:
+    for close in _ESCAPED_QUOTE.finditer(text, start):
+        if _escaped_quote_matches(token, close.group(0)):
+            return close.end()
+    return None
+
+
 def _json_container_end(text: str, start: int) -> int:
     opener = text[start]
     closer = "}" if opener == "{" else "]"
@@ -126,25 +226,12 @@ def _escaped_container_end(text: str, start: int) -> int:
     index = start
     while index < len(text):
         if quote_token is not None:
-            if quote_token in {'"', "'"}:
-                if text[index] == "\\":
-                    index += 2
-                    continue
-                if text[index] == quote_token:
-                    quote_token = None
-                index += 1
-                continue
-            match = _ESCAPED_QUOTE.match(text, index)
-            if match is not None:
-                if match.group(0) == quote_token:
-                    quote_token = None
-                index = match.end()
-                continue
-            index += 1
-            continue
-        if text[index] in {'"', "'"}:
-            quote_token = text[index]
-            index += 1
+            match = _ESCAPED_QUOTE.search(text, index)
+            if match is None:
+                return len(text)
+            if _escaped_quote_matches(quote_token, match.group(0)):
+                quote_token = None
+            index = match.end()
             continue
         match = _ESCAPED_QUOTE.match(text, index)
         if match is not None:
@@ -178,9 +265,9 @@ def _mask_json_fields(text: str) -> str:
             continue
         value = _JSON_VALUE.match(text, start)
         if value is None:
-            pieces.append(REDACTED)
+            pieces.append('"***"')
             return "".join(pieces)
-        pieces.append(_mask_value_literal(value[0]))
+        pieces.append(_mask_json_value_literal(value[0]))
         cursor = value.end()
     if not pieces:
         return text
@@ -196,10 +283,8 @@ def _escaped_json_value_span(
     quote = _ESCAPED_QUOTE.match(text, start)
     if quote is not None:
         token = quote.group(0)
-        for close in _ESCAPED_QUOTE.finditer(text, quote.end()):
-            if close.group(0) == token:
-                return start, close.end(), f"{token}***{token}"
-        return start, len(text), f"{token}***{token}"
+        close_end = _escaped_string_close(text, quote.end(), token)
+        return start, close_end if close_end is not None else len(text), f"{token}***{token}"
     if text[start] in "{[":
         return (
             start,
@@ -213,7 +298,7 @@ def _escaped_json_value_span(
         end -= 1
     if end == start:
         return None
-    return start, end, REDACTED
+    return start, end, f"{quote_prefix}***{quote_prefix}"
 
 
 def _mask_escaped_json_fields(text: str) -> str:
@@ -237,24 +322,7 @@ def _mask_escaped_json_fields(text: str) -> str:
 
 
 def redact_text(value: str) -> str:
-    value = _PEM_PRIVATE_KEY_PATTERN.sub("***", value)
-    value = _mask_escaped_json_fields(value)
-    value = _mask_json_fields(value)
-    value = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, value)
-    value = _SET_COOKIE_PATTERN.sub(
-        lambda match: f"{match.group('prefix')}{match.group('name')}=***", value
-    )
-    value = _AUTH_HEADER_PATTERN.sub(
-        lambda match: f"{match.group('key')}{match.group('sep')}***", value
-    )
-    value = _AUTH_SCHEME_PATTERN.sub(lambda match: f"{match.group('scheme')} {REDACTED}", value)
-    return _KEY_VALUE_PATTERN.sub(
-        lambda match: (
-            f"{match.group('key')}{match.group('sep')}"
-            f"{_mask_value_literal(match.group('value'))}"
-        ),
-        value,
-    )
+    return _redact_text_layers(value, 0)
 
 
 def redact_value(value: Any) -> Any:

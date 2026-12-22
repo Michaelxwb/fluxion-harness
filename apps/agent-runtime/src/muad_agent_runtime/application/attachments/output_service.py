@@ -520,17 +520,23 @@ class OutputArtifactWriter:
         dedupe: bool,
     ) -> tuple[uuid.UUID, bool]:
         last_error: BaseException | None = None
+        uncertain = False
         for attempt in range(COMMIT_RETRY_ATTEMPTS + 1):
             if attempt > 0:
                 try:
                     await session.rollback()
+                except asyncio.CancelledError:
+                    raise
                 except BaseException as exc:
-                    raise _CommitUnverified(last_error or exc) from exc
+                    cause = last_error or exc
+                    raise _CommitUnverified(cause) from cause
                 try:
                     found = await self._verified_row_id(session, row)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
+                    if uncertain and last_error is None:
+                        last_error = exc
                     found = None
                 if found is not None:
                     return found, False
@@ -550,7 +556,11 @@ class OutputArtifactWriter:
                 raise
             except BaseException as exc:
                 if not body_done:
+                    if uncertain:
+                        cause = last_error or exc
+                        raise _CommitUnverified(cause) from cause
                     raise
+                uncertain = True
                 last_error = exc
                 if attempt >= COMMIT_RETRY_ATTEMPTS:
                     raise _CommitUnverified(exc) from exc

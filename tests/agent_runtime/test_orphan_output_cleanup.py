@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -413,6 +414,50 @@ async def test_slow_scandir_runs_off_event_loop(
     assert calls["count"] >= 1
     assert report.scanned_files >= 1
     assert ticks["count"] >= 3, "slow filesystem scan must not block the event loop"
+
+
+async def test_cancel_during_slow_scan_waits_for_worker_before_closing_cursor(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    stale = _touch(root, _key(run_id))
+    cursor = OrphanScanCursor()
+    original_scandir = os.scandir
+    started = threading.Event()
+    finished = threading.Event()
+
+    def slow_scandir(path):  # noqa: ANN001, ANN201
+        started.set()
+        time.sleep(0.2)
+        try:
+            return original_scandir(path)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(orphan_outputs.os, "scandir", slow_scandir)
+    task = asyncio.create_task(
+        cleanup_orphan_outputs(
+            get_session_factory,
+            artifact_root=root,
+            cursor=cursor,
+            tenant_id=tenant.tenant_id,
+        )
+    )
+    for _ in range(200):
+        if started.is_set():
+            break
+        await asyncio.sleep(0.005)
+    assert started.is_set()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert finished.is_set(), "background scan must finish before generator close"
+    assert cursor._generator is None
+    assert cursor.shard_index == 0 and cursor.pass_complete is False
+    assert stale.exists(), "cancelling must not delete the scanned file"
 
 
 async def test_database_verify_deadline_stops_before_delete(

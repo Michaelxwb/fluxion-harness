@@ -314,3 +314,38 @@ def test_redact_text_handles_structured_object_value_without_dropping_siblings()
         "name": "keep",
         "success": True,
     }
+
+@pytest.mark.parametrize(
+    "value",
+    [123, True, False, None, "CANARY\\", {"nested": "CANARY\\"}, ["CANARY\\"]],
+)
+def test_redact_text_keeps_nested_json_valid_for_special_sensitive_values(value: Any) -> None:
+    inner = json.dumps({"api_key": value, "name": "keep", "success": True})
+    expected = {"api_key": "***", "name": "keep", "success": True}
+
+    plain_redacted = redact_text(inner)
+    assert "CANARY" not in plain_redacted
+    assert json.loads(plain_redacted) == expected
+
+    outer_redacted = redact_text(json.dumps({"content": inner}))
+    assert "CANARY" not in outer_redacted
+    assert json.loads(json.loads(outer_redacted)["content"]) == expected
+
+    raw_redacted = redact_text(inner.replace('"', '\\"'))
+    assert "CANARY" not in raw_redacted
+    assert json.loads(raw_redacted.replace('\\"', '"')) == expected
+
+
+def test_redact_text_preserves_normal_trailing_backslash_field_in_nested_json() -> None:
+    inner = json.dumps(
+        {"api_key": "CANARY\\", "name": "keep\\", "success": True}
+    )
+    expected = {"api_key": "***", "name": "keep\\", "success": True}
+
+    plain = redact_text(inner)
+    assert "CANARY" not in plain
+    assert json.loads(plain) == expected
+
+    outer = redact_text(json.dumps({"content": inner}))
+    assert "CANARY" not in outer
+    assert json.loads(json.loads(outer)["content"]) == expected

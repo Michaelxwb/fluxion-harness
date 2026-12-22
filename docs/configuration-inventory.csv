@@ -55,15 +55,15 @@ apps/agent-runtime/src/muad_agent_runtime/application/attachments/inbound.py,30,
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/inbound.py,32,_ARTIFACT_TYPE_BY_KIND,"{'IMAGE': INBOUND_IMAGE, 'DOCUMENT': INBOUND_DOCUMENT, 'OTHER': INBOUND_OTHER}",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/inbound.py,39,MAX_INLINE_IMAGES,5,python-constant,code,附件 / 工具限额实现常量（design §2.4 技术债③：留在各自服务，不迁入平台设置）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/member_paths.py,17,MAX_ARCHIVE_PATH_BYTES,1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,40,ORPHAN_SCAN_MAX_FILES,500,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,41,ORPHAN_SCAN_TIME_BUDGET_SEC,5.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,42,ORPHAN_SCAN_MAX_ENTRIES,10000,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,43,ORPHAN_DB_BATCH_SIZE,100,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,44,ORPHAN_OUTPUT_GRACE_SEC,3600.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,45,ORPHAN_DB_CONNECT_TIMEOUT_SEC,0.5,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,46,ORPHAN_SCAN_SHARDS,16,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,48,_LOCK_IDENTITY_SQL,"sa.text('SELECT pg_try_advisory_lock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,49,_UNLOCK_IDENTITY_SQL,"sa.text('SELECT pg_advisory_unlock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,41,ORPHAN_SCAN_MAX_FILES,500,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,42,ORPHAN_SCAN_TIME_BUDGET_SEC,5.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,43,ORPHAN_SCAN_MAX_ENTRIES,10000,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,44,ORPHAN_DB_BATCH_SIZE,100,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,45,ORPHAN_OUTPUT_GRACE_SEC,3600.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,46,ORPHAN_DB_CONNECT_TIMEOUT_SEC,0.5,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,47,ORPHAN_SCAN_SHARDS,16,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,49,_LOCK_IDENTITY_SQL,"sa.text('SELECT pg_try_advisory_lock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/orphan_outputs.py,50,_UNLOCK_IDENTITY_SQL,"sa.text('SELECT pg_advisory_unlock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/outbound_locks.py,7,_OUTBOUND_LOCK_PREFIX,'artifact-outbound',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,35,OUTPUT_ARTIFACT_TYPE,'OUTPUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,37,AGENT_OUTPUT_ARTIFACT_TYPE,OUTPUT_ARTIFACT_TYPE,python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -71,9 +71,9 @@ apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,41,COMMIT_RETRY_ATTEMPTS,2,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,42,_LOCK_SQL,"sa.text('SELECT pg_advisory_lock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,43,_UNLOCK_SQL,"sa.text('SELECT pg_advisory_unlock(hashtextextended(:identity, 0))')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,792,_MANAGED_SKILL_OUTPUT_PATH,re.compile('^outputs/(?:skill-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)'),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,876,_TRUST_REGISTRY,OrderedDict(),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,877,_MAX_RUN_TRUST_ENTRIES,512,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,802,_MANAGED_SKILL_OUTPUT_PATH,re.compile('^outputs/(?:skill-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)'),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,886,_TRUST_REGISTRY,OrderedDict(),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/attachments/output_service.py,887,_MAX_RUN_TRUST_ENTRIES,512,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,39,PUBLISH_EVENT_TYPE,'ARTIFACT_CREATED',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,40,PUBLISH_STREAM_TYPE,'artifact.created',python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
 apps/agent-runtime/src/muad_agent_runtime/application/attachments/publication.py,43,PUBLISH_NAMESPACE,uuid.UUID('6f0e4d3a-2c1b-4b8f-9a77-5f1d2c3e4a50'),python-constant,code,实现常量；由 AST 盘点补录（2026-11-08）
@@ -3195,21 +3195,24 @@ packages/im-core/src/muad_im_core/snapshot.py,27,BOT_SNAPSHOT_MAX_PAGES,100,pyth
 packages/logging-kit/src/muad_logging/extras.py,18,_STANDARD_ATTRS,"frozenset(logging.LogRecord('', 0, '', 0, '', (), None).__dict__) | {'message', 'asctime'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/logging-kit/src/muad_logging/extras.py,23,RESERVED_KEYS,"frozenset({'timestamp', 'service', 'level', 'logger', 'message', 'exception'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/logging-kit/src/muad_logging/formatter.py,13,_QUOTE_FIELD,"re.compile('[\\s|\\""]')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,9,REDACTED,'***',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,18,_SENSITIVE_KEY,'authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|password|passwd|credential|private[_-]?key|token|muad[_-]?chat[_-]?session|muad[_-]?chat[_-]?csrf|session[_-]?token|client[_-]?secret|bot[_-]?secret|mcp[_-]?secret|dsn|database_url',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,25,_SENSITIVE_KEY_PATTERN,"re.compile(_SENSITIVE_KEY, re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,26,_DIAGNOSTIC_TOKEN_KEYS,"frozenset({'input_tokens', 'output_tokens', 'max_tokens', 'token_coverage', 'history_budget_tokens'})",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,35,_VALUE_PATTERN,"'""(?:\\\\.|[^""\\\\])*(?:""|\\\\?\\Z)|\'(?:\\\\.|[^\'\\\\])*(?:\'|\\\\?\\Z)|[^\\s,;&\'""]+'",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,40,_KEY_VALUE_PATTERN,"re.compile(f'(?P<key>{_SENSITIVE_KEY})(?P<sep>\\s*[:=]\\s*)(?P<value>{_VALUE_PATTERN})', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,44,_JSON_KEY,"re.compile('(?P<quote>[""\'])(?P<key>[\\w.:-]+)(?P=quote)\\s*:\\s*')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,45,_JSON_VALUE,re.compile(_VALUE_PATTERN),python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,46,_ESCAPED_JSON_KEY,"re.compile('(?P<quote>\\\\+"")(?P<key>[\\w.:-]+)(?P=quote)\\s*:\\s*')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,47,_ESCAPED_QUOTE,"re.compile('\\\\+""')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,48,_AUTH_SCHEME_PATTERN,"re.compile('\\b(?P<scheme>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/logging-kit/src/muad_logging/redaction.py,49,_AUTH_HEADER_PATTERN,"re.compile('(?P<key>\\b(?:proxy-)?authorization)(?P<sep>\\s*:\\s*)(?P<value>(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]+|[^\\s,;]+)', re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,54,_COOKIE_HEADER_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>cookie\\s*:\\s*)(?P<value>[^\\r\\n]+)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,57,_SET_COOKIE_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>set-cookie\\s*:\\s*)(?P<name>[^=;\\s]+)=(?P<value>[^;]*)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
-packages/logging-kit/src/muad_logging/redaction.py,61,_PEM_PRIVATE_KEY_PATTERN,"re.compile('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\Z)', re.DOTALL)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,10,REDACTED,'***',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,19,_SENSITIVE_KEY,'authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|password|passwd|credential|private[_-]?key|token|muad[_-]?chat[_-]?session|muad[_-]?chat[_-]?csrf|session[_-]?token|client[_-]?secret|bot[_-]?secret|mcp[_-]?secret|dsn|database_url',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,26,_SENSITIVE_KEY_PATTERN,"re.compile(_SENSITIVE_KEY, re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,27,_DIAGNOSTIC_TOKEN_KEYS,"frozenset({'input_tokens', 'output_tokens', 'max_tokens', 'token_coverage', 'history_budget_tokens'})",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,36,_VALUE_PATTERN,"'""(?:\\\\.|[^""\\\\])*(?:""|\\\\?\\Z)|\'(?:\\\\.|[^\'\\\\])*(?:\'|\\\\?\\Z)|[^\\s,;&\'""]+'",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,41,_KEY_VALUE_PATTERN,"re.compile(f'(?P<key>{_SENSITIVE_KEY})(?P<sep>\\s*[:=]\\s*)(?P<value>{_VALUE_PATTERN})', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,45,_JSON_KEY,"re.compile('(?P<quote>[""\'])(?P<key>[\\w.:-]+)(?P=quote)\\s*:\\s*')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,46,_JSON_VALUE,re.compile(_VALUE_PATTERN),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,47,_ESCAPED_JSON_KEY,"re.compile('(?P<quote>\\\\+"")(?P<key>[\\w.:-]+)(?P=quote)\\s*:\\s*')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,48,_ESCAPED_QUOTE,"re.compile('\\\\+""')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,49,_UNESCAPED_QUOTE,"re.compile('(?<!\\\\)""')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,50,_MAX_JSON_REDACTION_DEPTH,32,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,51,_NO_JSON,object(),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,52,_AUTH_SCHEME_PATTERN,"re.compile('\\b(?P<scheme>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+', re.IGNORECASE)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/logging-kit/src/muad_logging/redaction.py,53,_AUTH_HEADER_PATTERN,"re.compile('(?P<key>\\b(?:proxy-)?authorization)(?P<sep>\\s*:\\s*)(?P<value>(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]+|[^\\s,;]+)', re.IGNORECASE)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,58,_COOKIE_HEADER_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>cookie\\s*:\\s*)(?P<value>[^\\r\\n]+)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,61,_SET_COOKIE_PATTERN,re.compile('(?i)(?<![a-z0-9_-])(?P<prefix>set-cookie\\s*:\\s*)(?P<name>[^=;\\s]+)=(?P<value>[^;]*)'),python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
+packages/logging-kit/src/muad_logging/redaction.py,65,_PEM_PRIVATE_KEY_PATTERN,"re.compile('-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\Z)', re.DOTALL)",python-constant,code,实现常量；随权限/资源/协议边界或版本化契约维护
 packages/message-delivery/src/muad_message_delivery/identity.py,12,HUMAN_KEY_PREFIX,'human:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/message-delivery/src/muad_message_delivery/receipts.py,24,_PART_STATUSES,frozenset(get_args(DeliveryPartStatus)),python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/message-delivery/src/muad_message_delivery/receipts.py,25,_FAILURE_OUTCOMES,"frozenset({'NOT_SENT', 'CANCELLED', 'FAILED', 'UNKNOWN'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
