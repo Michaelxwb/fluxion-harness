@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -56,6 +56,7 @@ from muad_contracts.platform_settings import PlatformSettings
 from muad_contracts.scheduling import DeliveryPlan, ScheduleDestination
 from muad_contracts.tasks import DeliveryRouteInput
 from muad_logging import get_logger
+from muad_logging.redaction import redact_text
 from pydantic import ValidationError
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -93,6 +94,15 @@ _GRANT_ADMISSION_CODES = frozenset({"GRANT_REVOKED", "TOOL_REVOKED"})
 #: 预算来源：AGENT_TURN 只引用平台设置；其它 payload 不消费模型预算。
 BUDGET_SOURCE_PLATFORM = "PLATFORM"
 BUDGET_SOURCE_NONE = "NONE"
+
+#: Secret 形状：只判类别，绝不回显命中内容。
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "PRIVATE_KEY"),
+    (re.compile(r"\b(?:sk|rk)-[A-Za-z0-9_\-]{20,}"), "PROVIDER_KEY"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS_ACCESS_KEY"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "GITHUB_TOKEN"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "SLACK_TOKEN"),
+)
 
 #: UPDATE 预览的差异字段：只比配置事实，不比运行时进度。
 DIFF_FIELDS = (
@@ -188,6 +198,46 @@ def parse_draft_request(raw: Mapping[str, Any]) -> ScheduleDraftRequest:
         if any(loc and loc[0] == "recurrence" for loc, _kind in locations):
             data["reason"] = "RECURRENCE_INVALID"
         raise AppError(code, data=data) from exc
+
+
+def _iter_text(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield str(key)
+            yield from _iter_text(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_text(item)
+
+
+def secret_category(value: Any) -> str | None:
+    """命中类别（不含原文）；键值型 Secret 复用日志脱敏的同一套形状。"""
+    for text in _iter_text(value):
+        for pattern, category in _SECRET_PATTERNS:
+            if pattern.search(text):
+                return category
+        if redact_text(text) != text:
+            return "KEY_VALUE_PATTERN"
+    return None
+
+
+def scan_draft_secrets(body: ScheduleDraftRequest) -> None:
+    """instruction/context/payload 不落 Secret：命中即明确拒绝（design §3.5.13）。"""
+    fields = {
+        "instruction": body.instruction,
+        "name": body.name,
+        "context": body.context.model_dump(mode="json"),
+        "payload": body.payload.model_dump(mode="json"),
+    }
+    for name, value in fields.items():
+        category = secret_category(value)
+        if category is not None:
+            raise AppError(
+                ErrorCode.SCHEDULE_DRAFT_INVALID,
+                data={"reason": "SECRET_DETECTED", "field": name, "category": category},
+            )
 
 
 def resolve_delivery_intent(requested: DeliveryIntent) -> DeliveryIntent:
@@ -939,6 +989,7 @@ class ScheduleDraftService:
                 raise _delivery_error("DELIVERY_ROUTE_UNAVAILABLE")
             delivery = await self._base_delivery(revision, identity)
             body = body.model_copy(update={"delivery": delivery})
+        scan_draft_secrets(body)
         quota = ScheduleQuota.from_settings(self._settings)
         if body.kind is DraftKind.CREATE:
             # UPDATE 不新增名额；只有 CREATE 在确认后才占一个 Schedule。
@@ -1107,6 +1158,8 @@ __all__ = [
     "parse_draft_request",
     "recurrence_rule",
     "resolve_delivery_intent",
+    "scan_draft_secrets",
     "schedule_draft_hash",
+    "secret_category",
     "update_diff",
 ]

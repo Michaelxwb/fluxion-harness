@@ -345,7 +345,7 @@ async def _orphan_output_loop(
                 continue
             try:
                 report = await cleanup_orphan_outputs(
-                    get_session_factory(),
+                    get_session_factory,
                     artifact_root=artifact_root,
                     cursor=cursor,
                 )
@@ -361,6 +361,7 @@ async def _orphan_output_loop(
                     {"loop": "orphan_outputs"},
                 )
     finally:
+        cursor.reset()
         await lease.release()
 
 

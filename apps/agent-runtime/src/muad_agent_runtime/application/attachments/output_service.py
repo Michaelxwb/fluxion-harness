@@ -528,7 +528,9 @@ class OutputArtifactWriter:
                     raise _CommitUnverified(last_error or exc) from exc
                 try:
                     found = await self._verified_row_id(session, row)
-                except BaseException:
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
                     found = None
                 if found is not None:
                     return found, False
@@ -567,7 +569,7 @@ class OutputArtifactWriter:
         if dedupe and relative_path is not None:
             existing = await self._registered_id_in(session, relative_path, row.checksum)
             if existing is not None:
-                return existing, True
+                return existing, existing != row.id
         inserted = await session.scalar(
             pg_insert(Artifact)
             .values(**self._insert_values(row))
@@ -589,7 +591,7 @@ class OutputArtifactWriter:
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记冲突但未找到既有记录")
         if not dedupe and existing != row.id:
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记冲突但未找到既有记录")
-        return existing, dedupe
+        return existing, dedupe and existing != row.id
 
     def _prepare_append_row(
         self,
@@ -997,6 +999,7 @@ def _normalized_output_path(relative_path: str) -> str:
 from .orphan_outputs import (  # noqa: E402 - re-exported cleanup entry point
     ORPHAN_DB_BATCH_SIZE,
     ORPHAN_OUTPUT_GRACE_SEC,
+    ORPHAN_SCAN_MAX_ENTRIES,
     ORPHAN_SCAN_MAX_FILES,
     ORPHAN_SCAN_TIME_BUDGET_SEC,
     OrphanCleanupReport,
@@ -1009,6 +1012,7 @@ __all__ = [
     "MAX_OUTPUT_BYTES",
     "ORPHAN_DB_BATCH_SIZE",
     "ORPHAN_OUTPUT_GRACE_SEC",
+    "ORPHAN_SCAN_MAX_ENTRIES",
     "ORPHAN_SCAN_MAX_FILES",
     "ORPHAN_SCAN_TIME_BUDGET_SEC",
     "OUTPUT_ARTIFACT_TYPE",

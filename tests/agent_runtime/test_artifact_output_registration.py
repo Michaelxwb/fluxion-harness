@@ -213,6 +213,64 @@ async def test_register_commit_ack_lost_after_commit_keeps_file_and_row(
     assert len(_files(artifact_root)) == 1, "committed artifact file must be kept"
 
 
+async def test_register_ack_lost_verify_error_retry_preserves_own_file(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """提交成功但确认丢失，按 id 核实失败后重试查到同一行时不得删除自己的文件。"""
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "commit"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    original_verified = writer._verified_row_id
+    calls = {"count": 0}
+
+    async def fail_verify_once(session, row):  # noqa: ANN001
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("temporary verify failure")
+        return await original_verified(session, row)
+
+    monkeypatch.setattr(writer, "_verified_row_id", fail_verify_once)
+    artifact_id = await registrar.register(_output_file(tmp_path))
+
+    assert state["raised"] is True
+    assert calls["count"] == 1
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and str(rows[0].id) == artifact_id
+    assert len(_files(artifact_root)) == 1, "own committed artifact file must be preserved"
+
+
+async def test_register_ack_lost_verify_cancelled_preserves_file_and_propagates(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    state: dict[str, object] = {"arm": True, "raised": False, "mode": "commit"}
+    factory = _ack_lost_factory(get_session_factory, state)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=factory,  # type: ignore[arg-type]
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+
+    async def cancel_verify(session, row):  # noqa: ANN001
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(writer, "_verified_row_id", cancel_verify)
+    with pytest.raises(asyncio.CancelledError):
+        await registrar.register(_output_file(tmp_path))
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1
+    assert len(_files(artifact_root)) == 1
+
+
 async def test_register_commit_ack_lost_confirmed_absent_retries_and_commits(
     tenant: TenantContext, tmp_path: Path
 ) -> None:

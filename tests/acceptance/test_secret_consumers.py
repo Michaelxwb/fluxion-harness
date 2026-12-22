@@ -137,10 +137,28 @@ async def test_e02_logs_and_audit_never_contain_plaintext_keys(engine: AsyncEngi
     from muad_logging.redaction import redact_text
 
     assert sanitize_audit_payload({"api_key": "sk-x", "secret": "s", "name": "ok"}) == {"name": "ok"}
-    nested = json.dumps({"content": json.dumps({"api_key": "sk-nested-export-secret"})})
-    assert "sk-nested-export-secret" not in redact_text(nested)
+    nested = json.dumps(
+        {
+            "content": json.dumps(
+                {
+                    "api_key": "sk-nested-export-secret",
+                    "name": "kept-normal-field",
+                    "success": True,
+                }
+            )
+        }
+    )
+    nested_redacted = redact_text(nested)
+    assert "sk-nested-export-secret" not in nested_redacted
+    outer = json.loads(nested_redacted)
+    assert json.loads(outer["content"]) == {
+        "api_key": "***",
+        "name": "kept-normal-field",
+        "success": True,
+    }
     assert "sk-e2e-business-secret" not in redact_text(
-        '{"content": "{\\"api_key\\": \\"sk-e2e-business-secret\\"}"}'
+        '{"content": "{\\"api_key\\": \\"sk-e2e-business-secret\\", '
+        '\\"name\\": \\"kept-normal-field\\", \\"success\\": true}"}'
     )
 
     tenant_id = SharedSettings().default_tenant_id

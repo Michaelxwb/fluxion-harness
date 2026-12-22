@@ -1026,7 +1026,7 @@ async def test_push_without_a_target_is_rejected_by_the_contract(
     assert await count_rows(tenant, "task_schedule_draft") == 0
 
 
-async def test_business_secret_in_the_instruction_is_not_rejected(
+async def test_secret_in_the_instruction_is_rejected_without_echo(
     client: AsyncClient, tenant: TenantContext, install: Any
 ) -> None:
     install(FakeMaterials(reminder_materials()))
@@ -1037,9 +1037,13 @@ async def test_business_secret_in_the_instruction_is_not_rejected(
         headers=headers(tenant, actor=uuid.uuid4(), agent=uuid.uuid4()),
     )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["code"] == "0"
-    assert await count_rows(tenant, "task_schedule_draft") == 1
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["code"] == "SCHEDULE_DRAFT_INVALID"
+    assert payload["data"]["reason"] == "SECRET_DETECTED"
+    assert payload["data"]["field"] == "instruction"
+    assert secret not in response.text
+    assert await count_rows(tenant, "task_schedule_draft") == 0
 
 
 async def test_schedule_quota_is_enforced_at_the_draft_boundary(

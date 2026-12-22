@@ -39,6 +39,7 @@ logger = get_logger(__name__)
 #: Named code constants (not configuration): bounded maintenance constants.
 ORPHAN_SCAN_MAX_FILES = 500
 ORPHAN_SCAN_TIME_BUDGET_SEC = 5.0
+ORPHAN_SCAN_MAX_ENTRIES = 10_000
 ORPHAN_DB_BATCH_SIZE = 100
 ORPHAN_OUTPUT_GRACE_SEC = 3600.0
 ORPHAN_DB_CONNECT_TIMEOUT_SEC = 0.5
@@ -48,17 +49,34 @@ _LOCK_IDENTITY_SQL = sa.text("SELECT pg_try_advisory_lock(hashtextextended(:iden
 _UNLOCK_IDENTITY_SQL = sa.text("SELECT pg_advisory_unlock(hashtextextended(:identity, 0))")
 
 
+@dataclass(frozen=True, slots=True)
+class _ScannedFile:
+    path: Path
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True, slots=True)
+class _ScanBatch:
+    files: tuple[_ScannedFile, ...]
+    entries: int
+    pass_complete: bool
+    budget_hit: bool
+
+
 @dataclass
 class OrphanScanCursor:
-    """Leader-local scanning cursor: deterministic shard rotation without directory snapshots."""
+    """Leader-local scanning cursor: one deterministic shard pass per round."""
 
     shard_index: int = 0
-    _generator: Iterator[str] | None = field(default=None, init=False, repr=False)
+    pass_complete: bool = False
+    _generator: Iterator[str | None] | None = field(default=None, init=False, repr=False)
     _outbound: Path | None = field(default=None, init=False, repr=False)
 
     def reset(self) -> None:
         self._close_generator()
         self.shard_index = 0
+        self.pass_complete = False
 
     def _close_generator(self) -> None:
         generator = self._generator
@@ -68,20 +86,70 @@ class OrphanScanCursor:
             if callable(close):
                 close()
 
-    def _next_in_shard(self, outbound: Path) -> str | None:
-        if self._generator is None or self._outbound != outbound:
-            self._outbound = outbound
-            self._generator = _iter_shard(outbound, self.shard_index)
-        return next(self._generator)
-
-    def next_path(self, outbound: Path) -> str | None:
-        for _ in range(ORPHAN_SCAN_SHARDS):
+    def _next_item(self, outbound: Path) -> str | None:
+        while self.shard_index < ORPHAN_SCAN_SHARDS and not self.pass_complete:
+            if self._generator is None or self._outbound != outbound:
+                self._close_generator()
+                self._outbound = outbound
+                self._generator = _iter_shard_entries(outbound, self.shard_index)
             try:
-                return self._next_in_shard(outbound)
+                return next(self._generator)
             except StopIteration:
                 self._close_generator()
-                self.shard_index = (self.shard_index + 1) % ORPHAN_SCAN_SHARDS
-        return None
+                self.shard_index += 1
+        self.pass_complete = True
+        raise StopIteration
+
+    def next_path(self, outbound: Path) -> str | None:
+        if self.pass_complete:
+            return None
+        while True:
+            try:
+                item = self._next_item(outbound)
+            except StopIteration:
+                self.pass_complete = True
+                return None
+            if item is not None:
+                return item
+
+    def collect_batch(
+        self,
+        outbound: Path,
+        *,
+        max_files: int,
+        max_entries: int,
+        deadline: float | None = None,
+    ) -> _ScanBatch:
+        files: list[_ScannedFile] = []
+        entries = 0
+        budget_hit = False
+        if self.pass_complete:
+            return _ScanBatch((), 0, True, False)
+        while len(files) < max_files:
+            if entries >= max_entries:
+                budget_hit = True
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_hit = True
+                break
+            try:
+                item = self._next_item(outbound)
+            except StopIteration:
+                self.pass_complete = True
+                return _ScanBatch(tuple(files), entries, True, budget_hit)
+            entries += 1
+            if item is None:
+                continue
+            try:
+                info = os.lstat(item)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            files.append(
+                _ScannedFile(Path(item), int(info.st_size), float(info.st_mtime))
+            )
+        return _ScanBatch(tuple(files), entries, self.pass_complete, budget_hit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +160,7 @@ class OrphanCleanupReport:
     artifact_batch_queries: int = 0
     removed_files: int = 0
     removed_bytes: int = 0
+    scanned_entries: int = 0
     skipped_locked: int = 0
     skipped_existing: int = 0
     skipped_db_error: int = 0
@@ -116,6 +185,7 @@ class OrphanCleanupReport:
     def summary(self) -> str:
         return (
             f"orphan-output-cleanup: scanned={self.scanned_files} "
+            f"entries={self.scanned_entries} "
             f"candidates={self.candidate_files} batches={self.batches} "
             f"batch_queries={self.artifact_batch_queries} removed={self.removed_files} "
             f"skipped_locked={self.skipped_locked} skipped_db={self.skipped_db_error} "
@@ -217,36 +287,52 @@ def _shard_index(name: str) -> int:
     return digest[0] % ORPHAN_SCAN_SHARDS
 
 
-def _walk_files(directory: Path) -> Iterator[str]:
+def _walk_entries(directory: Path) -> Iterator[str | None]:
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        yield from _walk_files(Path(entry.path))
+                        yield None
+                        yield from _walk_entries(Path(entry.path))
                     elif entry.is_file(follow_symlinks=False) and not entry.name.startswith("."):
                         yield entry.path
+                    else:
+                        yield None
                 except OSError:
-                    continue
+                    yield None
     except OSError:
         return
 
 
-def _iter_shard(outbound: Path, shard: int) -> Iterator[str]:
+def _iter_shard_entries(outbound: Path, shard: int) -> Iterator[str | None]:
     try:
         with os.scandir(outbound) as entries:
             for entry in entries:
                 if _shard_index(entry.name) != shard:
+                    yield None
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        yield from _walk_files(Path(entry.path))
+                        yield None
+                        yield from _walk_entries(Path(entry.path))
                     elif entry.is_file(follow_symlinks=False) and not entry.name.startswith("."):
                         yield entry.path
+                    else:
+                        yield None
                 except OSError:
-                    continue
+                    yield None
     except OSError:
         return
+
+
+def _scan_root(artifact_root: str | Path) -> Path | None:
+    store = NfsArtifactStore(artifact_root)
+    root = store.root
+    outbound = root / "outbound"
+    if not outbound.is_dir() or outbound.is_symlink():
+        return None
+    return root
 
 
 def _run_id_from_storage_key(storage_key: str) -> uuid.UUID | None:
@@ -345,6 +431,7 @@ async def cleanup_orphan_outputs(
     cursor: OrphanScanCursor | None = None,
     tenant_id: str | None = None,
     max_files: int | None = None,
+    max_entries: int | None = None,
     time_budget_sec: float | None = None,
     db_batch_size: int | None = None,
     grace_sec: float | None = None,
@@ -352,11 +439,14 @@ async def cleanup_orphan_outputs(
 ) -> OrphanCleanupReport:
     """One bounded leader-side cleanup round for ``outbound/**`` final orphan files."""
     max_files_value = ORPHAN_SCAN_MAX_FILES if max_files is None else max_files
+    max_entries_value = ORPHAN_SCAN_MAX_ENTRIES if max_entries is None else max_entries
     time_budget = ORPHAN_SCAN_TIME_BUDGET_SEC if time_budget_sec is None else time_budget_sec
     batch_size = ORPHAN_DB_BATCH_SIZE if db_batch_size is None else db_batch_size
     grace = ORPHAN_OUTPUT_GRACE_SEC if grace_sec is None else grace_sec
     if isinstance(max_files_value, bool) or max_files_value < 1:
         raise ValueError("max_files must be positive")
+    if isinstance(max_entries_value, bool) or max_entries_value < 1:
+        raise ValueError("max_entries must be positive")
     if time_budget <= 0:
         raise ValueError("time_budget_sec must be positive")
     if isinstance(batch_size, bool) or batch_size < 1:
@@ -365,11 +455,13 @@ async def cleanup_orphan_outputs(
         raise ValueError("grace_sec must be non-negative")
 
     active_cursor = cursor if cursor is not None else OrphanScanCursor()
-    store = NfsArtifactStore(artifact_root)
-    root = store.root
-    outbound = root / "outbound"
-    if not outbound.is_dir() or outbound.is_symlink():
+    if active_cursor.pass_complete:
+        active_cursor.reset()
+    root = await asyncio.to_thread(_scan_root, artifact_root)
+    if root is None:
+        active_cursor.reset()
         return OrphanCleanupReport(cursor=active_cursor)
+    outbound = root / "outbound"
 
     stats = {
         "scanned_files": 0,
@@ -378,6 +470,7 @@ async def cleanup_orphan_outputs(
         "artifact_batch_queries": 0,
         "removed_files": 0,
         "removed_bytes": 0,
+        "scanned_entries": 0,
         "skipped_locked": 0,
         "skipped_existing": 0,
         "skipped_db_error": 0,
@@ -411,8 +504,12 @@ async def cleanup_orphan_outputs(
             return None
 
     async def flush() -> None:
-        nonlocal database, database_unavailable
+        nonlocal database, database_unavailable, budget_exhausted
         if not candidates:
+            return
+        if time.monotonic() >= deadline:
+            candidates.clear()
+            budget_exhausted = True
             return
         batch = list(candidates)
         candidates.clear()
@@ -439,6 +536,9 @@ async def cleanup_orphan_outputs(
         stats["batches"] += 1
         stats["artifact_batch_queries"] += 1
         for candidate in batch:
+            if time.monotonic() >= deadline:
+                budget_exhausted = True
+                break
             if candidate.storage_key in existing:
                 stats["skipped_existing"] += 1
                 continue
@@ -479,6 +579,9 @@ async def cleanup_orphan_outputs(
                 continue
             failure: BaseException | None = None
             try:
+                if time.monotonic() >= deadline:
+                    budget_exhausted = True
+                    continue
                 async with handle.session.begin():
                     still_present = await handle.session.scalar(
                         sa.select(Artifact.id)
@@ -487,6 +590,9 @@ async def cleanup_orphan_outputs(
                     )
                 if still_present is not None:
                     stats["skipped_existing"] += 1
+                    continue
+                if time.monotonic() >= deadline:
+                    budget_exhausted = True
                     continue
                 try:
                     removed_size = await asyncio.to_thread(
@@ -534,40 +640,56 @@ async def cleanup_orphan_outputs(
             if stats["scanned_files"] >= max_files_value:
                 budget_exhausted = True
                 break
+            if stats["scanned_entries"] >= max_entries_value:
+                budget_exhausted = True
+                break
             if time.monotonic() >= deadline:
                 budget_exhausted = True
                 break
-            path_text = active_cursor.next_path(outbound)
-            if path_text is None:
-                break
-            stats["scanned_files"] += 1
-            path = Path(path_text)
-            try:
-                info = os.lstat(path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            if current_time - float(info.st_mtime) < grace:
-                continue
-            try:
-                storage_key = path.relative_to(root).as_posix()
-            except ValueError:
-                continue
-            candidates.append(
-                _OrphanCandidate(
-                    storage_key=storage_key,
-                    path=path,
-                    size=int(info.st_size),
-                )
+            remaining_files = max_files_value - stats["scanned_files"]
+            remaining_entries = max_entries_value - stats["scanned_entries"]
+            batch = await asyncio.to_thread(
+                active_cursor.collect_batch,
+                outbound,
+                max_files=min(remaining_files, batch_size),
+                max_entries=remaining_entries,
+                deadline=deadline,
             )
-            stats["candidate_files"] += 1
-            if len(candidates) >= batch_size:
-                await flush()
-                if database_unavailable:
-                    break
+            stats["scanned_entries"] += batch.entries
+            for scanned in batch.files:
+                stats["scanned_files"] += 1
+                if current_time - scanned.mtime < grace:
+                    continue
+                try:
+                    storage_key = scanned.path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                candidates.append(
+                    _OrphanCandidate(
+                        storage_key=storage_key,
+                        path=scanned.path,
+                        size=scanned.size,
+                    )
+                )
+                stats["candidate_files"] += 1
+                if len(candidates) >= batch_size:
+                    await flush()
+                    if database_unavailable or budget_exhausted:
+                        break
+            if database_unavailable:
+                break
+            if budget_exhausted:
+                break
+            if batch.budget_hit:
+                budget_exhausted = True
+                break
+            if batch.pass_complete:
+                break
         if candidates:
             await flush()
+    except BaseException:
+        active_cursor.reset()
+        raise
     finally:
         if database is not None:
             await database.close()
@@ -577,6 +699,7 @@ async def cleanup_orphan_outputs(
                 "orphan_output_scan_budget_exhausted",
                 extra={
                     "scanned_files": stats["scanned_files"],
+                    "scanned_entries": stats["scanned_entries"],
                     "time_budget_sec": time_budget,
                 },
             )
@@ -595,6 +718,7 @@ async def cleanup_orphan_outputs(
 __all__ = [
     "ORPHAN_DB_BATCH_SIZE",
     "ORPHAN_OUTPUT_GRACE_SEC",
+    "ORPHAN_SCAN_MAX_ENTRIES",
     "ORPHAN_SCAN_MAX_FILES",
     "ORPHAN_SCAN_TIME_BUDGET_SEC",
     "OrphanCleanupReport",

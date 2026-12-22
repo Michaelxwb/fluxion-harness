@@ -43,6 +43,8 @@ _KEY_VALUE_PATTERN = re.compile(
 )
 _JSON_KEY = re.compile(r"""(?P<quote>["'])(?P<key>[\w.:-]+)(?P=quote)\s*:\s*""")
 _JSON_VALUE = re.compile(_VALUE_PATTERN)
+_ESCAPED_JSON_KEY = re.compile(r'(?P<quote>\\+")(?P<key>[\w.:-]+)(?P=quote)\s*:\s*')
+_ESCAPED_QUOTE = re.compile(r'\\+"')
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _AUTH_HEADER_PATTERN = re.compile(
     r"(?P<key>\b(?:proxy-)?authorization)(?P<sep>\s*:\s*)"
@@ -90,6 +92,76 @@ def _mask_cookie_header(match: re.Match[str]) -> str:
     return prefix + ";".join(parts)
 
 
+def _json_container_end(text: str, start: int) -> int:
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    quote_char: str | None = None
+    index = start
+    while index < len(text):
+        char = text[index]
+        if quote_char is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote_char:
+                quote_char = None
+        elif char in {'"', "'"}:
+            quote_char = char
+        elif char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return len(text)
+
+
+def _escaped_container_end(text: str, start: int) -> int:
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    quote_token: str | None = None
+    index = start
+    while index < len(text):
+        if quote_token is not None:
+            if quote_token in {'"', "'"}:
+                if text[index] == "\\":
+                    index += 2
+                    continue
+                if text[index] == quote_token:
+                    quote_token = None
+                index += 1
+                continue
+            match = _ESCAPED_QUOTE.match(text, index)
+            if match is not None:
+                if match.group(0) == quote_token:
+                    quote_token = None
+                index = match.end()
+                continue
+            index += 1
+            continue
+        if text[index] in {'"', "'"}:
+            quote_token = text[index]
+            index += 1
+            continue
+        match = _ESCAPED_QUOTE.match(text, index)
+        if match is not None:
+            quote_token = match.group(0)
+            index = match.end()
+            continue
+        char = text[index]
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return len(text)
+
+
 def _mask_json_fields(text: str) -> str:
     """stderr 可能含前缀、多个 JSON 或半个值，逐键处理，不要求整段可解析。"""
     pieces: list[str] = []
@@ -99,9 +171,13 @@ def _mask_json_fields(text: str) -> str:
             continue
         start = key.end()
         pieces.append(text[cursor:start])
-        # 复合凭据或损坏的值无法可靠确定边界，保守遮住余下内容。
+        if start < len(text) and text[start] in "{[":
+            end = _json_container_end(text, start)
+            pieces.append('"***"')
+            cursor = end
+            continue
         value = _JSON_VALUE.match(text, start)
-        if value is None or text[start] in "{[":
+        if value is None:
             pieces.append(REDACTED)
             return "".join(pieces)
         pieces.append(_mask_value_literal(value[0]))
@@ -112,21 +188,48 @@ def _mask_json_fields(text: str) -> str:
     return "".join(pieces)
 
 
+def _escaped_json_value_span(
+    text: str, start: int, quote_prefix: str
+) -> tuple[int, int, str] | None:
+    if start >= len(text):
+        return None
+    quote = _ESCAPED_QUOTE.match(text, start)
+    if quote is not None:
+        token = quote.group(0)
+        for close in _ESCAPED_QUOTE.finditer(text, quote.end()):
+            if close.group(0) == token:
+                return start, close.end(), f"{token}***{token}"
+        return start, len(text), f"{token}***{token}"
+    if text[start] in "{[":
+        return (
+            start,
+            _escaped_container_end(text, start),
+            f"{quote_prefix}***{quote_prefix}",
+        )
+    end = start
+    while end < len(text) and text[end] not in ",}]\n\r":
+        end += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    if end == start:
+        return None
+    return start, end, REDACTED
+
+
 def _mask_escaped_json_fields(text: str) -> str:
-    """Nested JSON strings in exports/logs escape quotes; mask those keys too."""
-    key_pattern = re.compile(r'(?P<quote>\\+")(?P<key>[\w.:-]+)(?P=quote)\s*:\s*')
-    value_pattern = re.compile(r'\\+"(?:\\.|[^"\\])*\\+"')
+    """Nested JSON strings in exports/logs escape quotes; mask only that value span."""
     pieces: list[str] = []
     cursor = 0
-    for key in key_pattern.finditer(text):
+    for key in _ESCAPED_JSON_KEY.finditer(text):
         if key.start() < cursor or not is_sensitive_key(key["key"]):
             continue
-        value = value_pattern.match(text, key.end())
-        if value is None:
+        span = _escaped_json_value_span(text, key.end(), key["quote"])
+        if span is None:
             continue
-        pieces.append(text[cursor:value.start()])
-        pieces.append('\\"***\\"')
-        cursor = value.end()
+        start, end, replacement = span
+        pieces.append(text[cursor:start])
+        pieces.append(replacement)
+        cursor = end
     if not pieces:
         return text
     pieces.append(text[cursor:])

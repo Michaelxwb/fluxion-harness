@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
+from muad_agent_runtime.application.attachments import orphan_outputs
 from muad_agent_runtime.application.attachments.orphan_outputs import (
     OrphanCleanupReport,
     OrphanScanCursor,
@@ -20,7 +23,6 @@ from muad_agent_runtime.application.attachments.output_service import (
     OutputScope,
     output_artifact_lock_identity,
 )
-from muad_agent_runtime.application.attachments import orphan_outputs
 from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 
 from agent_runtime.conftest import TenantContext
@@ -100,6 +102,7 @@ async def test_scan_is_bounded_and_cursor_advances_across_calls(
     assert first.removed_files <= 3
 
     removed_total = first.removed_files
+    scanned_total = first.scanned_files
     for _ in range(6):
         report = await cleanup_orphan_outputs(
             get_session_factory,
@@ -111,9 +114,11 @@ async def test_scan_is_bounded_and_cursor_advances_across_calls(
         )
         assert report.scanned_files <= 3
         removed_total += report.removed_files
+        scanned_total += report.scanned_files
         if all(not path.exists() for path in stale):
             break
     assert removed_total == 7
+    assert scanned_total == 7, "resumed rounds must not rescan earlier files"
     assert all(not path.exists() for path in stale)
 
 
@@ -124,7 +129,11 @@ async def test_time_budget_stops_scan_immediately(
     root = tmp_path / "artifacts"
     _touch(root, _key(run_id))
     ticks = iter([0.0, 10.0])
-    monkeypatch.setattr(orphan_outputs.time, "monotonic", lambda: next(ticks, 10.0))
+    monkeypatch.setattr(
+        orphan_outputs,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks, 10.0), time=time.time),
+    )
     report = await cleanup_orphan_outputs(
         get_session_factory,
         artifact_root=root,
@@ -239,3 +248,236 @@ async def test_database_unavailable_skips_round_preserves_file_and_recovers(
     )
     assert recovered.removed_files == 1
     assert not path.exists()
+
+def _top_level_names_for_two_shards() -> tuple[str, ...]:
+    from muad_agent_runtime.application.attachments.orphan_outputs import _shard_index
+
+    names: list[str] = []
+    seen: set[int] = set()
+    index = 0
+    while len(names) < 2:
+        candidate = f"shard-item-{index}"
+        shard = _shard_index(candidate)
+        if shard not in seen:
+            seen.add(shard)
+            names.append(candidate)
+        index += 1
+    return tuple(names)
+
+
+async def test_scan_cursor_traverses_each_file_once_per_pass(tmp_path: Path) -> None:
+    outbound = tmp_path / "artifacts" / "outbound"
+    outbound.mkdir(parents=True)
+    names = _top_level_names_for_two_shards()
+    for name in names:
+        (outbound / name).write_text("x", encoding="utf-8")
+    cursor = OrphanScanCursor()
+
+    found = [cursor.next_path(outbound) for _ in range(6)]
+
+    assert sorted(Path(item).name for item in found if item is not None) == sorted(names)
+    assert found.count(None) == 4
+    assert cursor.pass_complete is True
+    assert cursor._generator is None, "completed pass must release scan FD"
+
+    cursor.reset()
+    refreshed = [cursor.next_path(outbound) for _ in range(3)]
+    assert sorted(Path(item).name for item in refreshed if item is not None) == sorted(names)
+
+
+async def test_one_round_does_not_rescan_same_referenced_files(
+    tenant: TenantContext, tmp_path: Path, database_guard: None
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    first = _touch(root, _key(run_id), age_sec=10)
+    second = _touch(root, _key(run_id), age_sec=10)
+    cursor = OrphanScanCursor()
+
+    report = await cleanup_orphan_outputs(
+        get_session_factory,
+        artifact_root=root,
+        cursor=cursor,
+        tenant_id=tenant.tenant_id,
+        max_files=100,
+    )
+
+    assert report.scanned_files == 2
+    assert report.budget_exhausted is False
+    assert report.cursor.pass_complete is True
+    assert first.exists() and second.exists()
+
+    second_round = await cleanup_orphan_outputs(
+        get_session_factory,
+        artifact_root=root,
+        cursor=cursor,
+        tenant_id=tenant.tenant_id,
+        max_files=100,
+    )
+    assert second_round.scanned_files == 2, "next round restarts a fresh full pass"
+
+
+async def test_one_round_scans_files_in_different_shards_without_repeating(
+    tenant: TenantContext, tmp_path: Path, database_guard: None
+) -> None:
+    root = tmp_path / "artifacts"
+    names = _top_level_names_for_two_shards()
+    paths = [
+        _touch(root, f"outbound/{name}/{uuid.uuid4()}/v1")
+        for name in names
+    ]
+
+    report = await cleanup_orphan_outputs(
+        get_session_factory,
+        artifact_root=root,
+        tenant_id=tenant.tenant_id,
+        max_files=100,
+        max_entries=1000,
+    )
+
+    assert report.scanned_files == 2
+    assert report.removed_files == 2
+    assert report.budget_exhausted is False
+    assert all(not path.exists() for path in paths)
+
+
+async def test_entry_budget_bounds_empty_directories_and_resumes(
+    tenant: TenantContext, tmp_path: Path, database_guard: None
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    outbound = root / "outbound"
+    for index in range(12):
+        (outbound / f"empty-{index}").mkdir(parents=True)
+    cursor = OrphanScanCursor()
+
+    limited = await cleanup_orphan_outputs(
+        get_session_factory,
+        artifact_root=root,
+        cursor=cursor,
+        tenant_id=tenant.tenant_id,
+        max_files=100,
+        max_entries=7,
+    )
+    assert limited.budget_exhausted is True
+    assert limited.scanned_entries == 7
+    assert limited.cursor.pass_complete is False
+
+    continued = await cleanup_orphan_outputs(
+        get_session_factory,
+        artifact_root=root,
+        cursor=cursor,
+        tenant_id=tenant.tenant_id,
+        max_files=100,
+        max_entries=1000,
+    )
+    assert continued.scanned_entries >= 1
+    assert continued.cursor.pass_complete is True
+
+
+async def test_slow_scandir_runs_off_event_loop(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    _touch(root, _key(run_id))
+    original_scandir = os.scandir
+    calls = {"count": 0}
+
+    def slow_scandir(path):  # noqa: ANN001, ANN201
+        calls["count"] += 1
+        time.sleep(0.12)
+        return original_scandir(path)
+
+    monkeypatch.setattr(orphan_outputs.os, "scandir", slow_scandir)
+    stop = asyncio.Event()
+    ticks = {"count": 0}
+
+    async def heartbeat() -> None:
+        while not stop.is_set():
+            ticks["count"] += 1
+            await asyncio.sleep(0.01)
+
+    task = asyncio.create_task(heartbeat())
+    try:
+        report = await cleanup_orphan_outputs(
+            get_session_factory,
+            artifact_root=root,
+            tenant_id=tenant.tenant_id,
+            max_files=100,
+        )
+    finally:
+        stop.set()
+        await task
+
+    assert calls["count"] >= 1
+    assert report.scanned_files >= 1
+    assert ticks["count"] >= 3, "slow filesystem scan must not block the event loop"
+
+
+async def test_database_verify_deadline_stops_before_delete(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    key = _key(run_id)
+    path = _touch(root, key)
+    clock = SimpleNamespace(now=100.0, time=time.time)
+    clock.monotonic = lambda: clock.now  # type: ignore[attr-defined]
+    monkeypatch.setattr(orphan_outputs, "time", clock)
+    original_try_lock = orphan_outputs._try_lock
+
+    async def slow_try_lock(session, identity):  # noqa: ANN001
+        clock.now = 105.0
+        return await original_try_lock(session, identity)
+
+    monkeypatch.setattr(orphan_outputs, "_try_lock", slow_try_lock)
+    report = await cleanup_orphan_outputs(
+        get_session_factory,
+        artifact_root=root,
+        tenant_id=tenant.tenant_id,
+        time_budget_sec=1.0,
+    )
+
+    assert report.budget_exhausted is True
+    assert report.removed_files == 0
+    assert path.exists(), "deadline during DB verify must not delete the file"
+
+
+async def test_orphan_output_loop_passes_session_factory_provider(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime import main as runtime_main
+    from muad_agent_runtime.application import leader_election
+
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    stale = _touch(root, _key(run_id))
+
+    class _StopLoop(Exception):
+        pass
+
+    class _Lease:
+        sleeps = 0
+        released = False
+
+        async def sleep(self, interval: float) -> None:
+            del interval
+            self.sleeps += 1
+            if self.sleeps > 1:
+                raise _StopLoop
+
+        async def ensure(self) -> bool:
+            return True
+
+        async def release(self) -> None:
+            self.released = True
+
+    lease = _Lease()
+    monkeypatch.setattr(leader_election, "leader_lease", lambda *a, **k: lease)
+
+    with pytest.raises(_StopLoop):
+        await runtime_main._orphan_output_loop(str(root), interval_sec=0.01)
+
+    assert not stale.exists(), "production loop must invoke cleanup with the session provider"
+    assert lease.released is True
