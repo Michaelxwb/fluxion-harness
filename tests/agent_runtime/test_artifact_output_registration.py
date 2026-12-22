@@ -141,9 +141,11 @@ async def test_register_prechecks_reuses_existing_id_and_reuses_one_connection(
     output = _output_file(tmp_path)
 
     first = await registrar.register(output)
-    assert sessions["count"] == 1, "preload, stage and publish reuse one pinned connection"
+    assert sessions["count"] == 2, (
+        "cold writer precheck and publish use one connection each, not during stage"
+    )
     second = await registrar.register(output)
-    assert sessions["count"] == 1, "registered-key cache hit returns without DB connection or read"
+    assert sessions["count"] == 2, "registered-key cache hit returns without DB connection or read"
     assert first == second
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1
@@ -187,6 +189,97 @@ async def test_fresh_register_preloads_registered_cache_without_per_file_query(
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1 and str(rows[0].id) == artifact_id
     assert len(_files(artifact_root)) == 1
+
+
+async def test_stale_snapshot_miss_reuses_registered_file_when_source_deleted(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    scope = OutputScope(tenant.tenant_id, run_id, conversation_id)
+    writer_a = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=scope,
+    )
+    registrar_a = SkillOutputArtifactRegistrar(writer_a)
+    await registrar_a.register(_output_file(tmp_path, "prime.txt", b"prime"))
+    output = _output_file(tmp_path, "report.xlsx", b"spreadsheet")
+
+    writer_b = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=scope,
+    )
+    winner = await SkillOutputArtifactRegistrar(writer_b).register(output)
+    output.path.unlink()
+
+    reused = await registrar_a.register(output)
+
+    assert reused == winner
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 2
+    assert any(str(row.id) == winner for row in rows)
+    assert (writer_a._registered_cache or {}).get(
+        ("report.xlsx", output.checksum)
+    ) == uuid.UUID(winner)
+
+
+async def test_stale_snapshot_stage_failure_without_registered_row_keeps_original_error(
+    tenant: TenantContext, tmp_path: Path
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    scope = OutputScope(tenant.tenant_id, run_id, conversation_id)
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=scope,
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    await registrar.register(_output_file(tmp_path, "prime2.txt", b"prime"))
+    output = _output_file(tmp_path, "missing.txt", b"missing")
+    output.path.unlink()
+
+    with pytest.raises(OutputArtifactError) as raised:
+        await registrar.register(output)
+
+    assert raised.value.code == "ATTACHMENT_NOT_FOUND"
+
+
+async def test_registered_cache_drops_snapshot_when_limit_reached(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muad_agent_runtime.application.attachments import output_service
+
+    monkeypatch.setattr(output_service, "_REGISTERED_CACHE_LIMIT", 2)
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    for index in range(2):
+        await registrar.register(
+            _output_file(tmp_path, f"cache-{index}.txt", f"cache-{index}".encode())
+        )
+    assert isinstance(writer._registered_cache, dict)
+    assert len(writer._registered_cache) == 2
+
+    third = await registrar.register(
+        _output_file(tmp_path, "cache-3.txt", b"cache-3")
+    )
+
+    assert third
+    assert writer._registered_cache is None
+    assert writer._registered_cache_disabled is True
+    fourth = await registrar.register(
+        _output_file(tmp_path, "cache-4.txt", b"cache-4")
+    )
+    assert fourth
+    assert writer._registered_cache is None
 
 
 async def test_register_lock_is_after_stage_and_before_publish_and_released(
@@ -233,6 +326,9 @@ async def test_register_lock_is_after_stage_and_before_publish_and_released(
     monkeypatch.setattr(writer, "_publish_staged_for_attempt", pause_publish)
     task = asyncio.create_task(registrar.register(_output_file(tmp_path)))
     assert await asyncio.to_thread(stage_started.wait, 2)
+    assert get_engine().pool.checkedout() == 0, (
+        "streaming stage must not hold a pooled database connection"
+    )
     assert await _try_output_lock(tenant.tenant_id, keys["storage_key"]) is True, (
         "advisory lock must not be held during streaming stage"
     )
