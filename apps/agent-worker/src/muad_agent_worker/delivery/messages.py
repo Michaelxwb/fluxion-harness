@@ -46,6 +46,12 @@ def _failure_reason(task: TaskExecution, texts: ActivityMessages) -> str:
         if detail:
             return texts.fixed("task_delivery_skill_detail", detail=_truncate(detail, MAX_ERROR_CHARS))
         return texts.fixed("task_delivery_skill_failed")
+    if task.error_code == "COMMAND_BLOCKED":
+        return texts.fixed("task_delivery_command_blocked")
+    if task.error_code == "SANDBOX_UNAVAILABLE":
+        return texts.fixed("task_delivery_sandbox_unavailable")
+    if task.error_code == "TASK_COMMAND_BLOCKED":
+        return texts.fixed("task_delivery_task_command_blocked")
     return texts.fixed("task_delivery_failure_fallback")
 
 

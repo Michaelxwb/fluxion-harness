@@ -64,19 +64,21 @@ class _FakeSession:
 async def test_raise_effective_risk_uses_case_not_greatest_and_normalizes_risk() -> None:
     session = _FakeSession("high")
     run_id = uuid.uuid4()
-    value = await raise_effective_risk(session, run_id, None)
+    value = await raise_effective_risk(session, run_id, None, tenant_id="tenant-1")
     assert value == "high"
     sql = str(session.statement)
     assert "CASE" in sql
     assert "'high'" in sql
     assert "GREATEST" not in sql.upper()
-    assert session.params == {"run_id": run_id, "risk": "high"}
+    # F2：抬升 SQL 带 tenant 作用域（防御纵深，与 worker 共用同一常量）。
+    assert "tenant_id = :tenant_id" in sql
+    assert session.params == {"run_id": run_id, "risk": "high", "tenant_id": "tenant-1"}
 
 
 async def test_raise_effective_risk_raises_when_run_missing() -> None:
     session = _FakeSession(None)
     with pytest.raises(LookupError):
-        await raise_effective_risk(session, uuid.uuid4(), "normal")
+        await raise_effective_risk(session, uuid.uuid4(), "normal", tenant_id="tenant-1")
 
 
 # ---------------------------------------------------------------------------
@@ -135,13 +137,22 @@ async def test_raise_effective_risk_persists_high_and_never_lowers(
             await session.commit()
 
         async with factory() as session:
-            assert await raise_effective_risk(session, run_id, "normal") == "normal"
-            assert await raise_effective_risk(session, run_id, "high") == "high"
+            assert (
+                await raise_effective_risk(session, run_id, "normal", tenant_id=tenant_id)
+                == "normal"
+            )
+            assert (
+                await raise_effective_risk(session, run_id, "high", tenant_id=tenant_id)
+                == "high"
+            )
             await session.commit()
 
         # 再次用 normal 调用：不得降级（只升不降）。
         async with factory() as session:
-            assert await raise_effective_risk(session, run_id, "normal") == "high"
+            assert (
+                await raise_effective_risk(session, run_id, "normal", tenant_id=tenant_id)
+                == "high"
+            )
             await session.commit()
 
         async with factory() as session:

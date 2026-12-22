@@ -24,7 +24,7 @@ export interface SkillListItem {
   review_status: SkillReviewStatus | null;
   user_scope: 'ALL' | 'SELECTED';
   enabled: boolean;
-  /** 旧接口缺失时按 normal 展示。 */
+  /** 旧接口缺失/非法时按 high 展示（fail-safe，与后端 `_risk_level_of`、运行期同口径）。 */
   risk_level?: SkillRiskLevel;
   current_artifact_id: string | null;
   current_version: string | null;

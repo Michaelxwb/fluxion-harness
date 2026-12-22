@@ -632,8 +632,9 @@ def adjudication_settings_of(policy: Mapping[str, Any] | None) -> AdjudicationSe
     """从**已冻结**的 `policy_json` 还原审核开关（resume 与执行期都走这条）。
 
     没有这个段（本需求上线前创建的行 / 配置里没开审核）⇒ 返回 None：执行器边界回退
-    `AdjudicationConfigResolver.resolve()`（`_adjudication_policy`，解析后即 validate）。`parse` 是全函数——段内非法值
-    收敛为最严默认（ENFORCE + FAIL_CLOSED），故这里不吞异常。冻结语义保证改环境变量只影响
+    `AdjudicationConfigResolver.resolve()`（`_adjudication_policy`，解析后即 validate）。
+    `parse` 是全函数——段内非法值收敛为最严默认（ENFORCE + FAIL_CLOSED），故这里不吞异常。
+    冻结语义保证改环境变量只影响
     后续新 Run，在飞 Run 用它自己那份。
     """
     if not isinstance(policy, Mapping):
@@ -4141,7 +4142,8 @@ class RunService:
                 deadline_at=run.deadline_at,
                 unattended=run.unattended,
                 # 审核开关由调用方从本 Run 冻结快照解析后传入；无冻结段（旧 Run）为 None，
-                # 执行器边界回退 from_env（`_adjudication_policy`）。
+                # 执行器边界回退 `AdjudicationConfigResolver.resolve()`
+                # （解析后即 validate，见 `_adjudication_policy`）。
                 adjudication=adjudication,
                 # 前向窗口：从 run_record.effective_risk 读回（崩溃恢复/续跑重建窗口）。
                 effective_risk=run.effective_risk,

@@ -457,6 +457,9 @@ class _TaskScopeAdjudicationPolicy:
     effective_risk: str | None = None
     backend_unavailable: bool = False
     resolver: RiskDomainResolver = field(default_factory=RiskDomainResolver)
+    #: F12：把 skill 抬升落 `run_record.effective_risk`（与 runtime/SKILL 同口径），
+    #: 入参是本次 skill 风险，返回 SQL 抬升后的权威值；None 表示无 Run 可写（仅内存前向窗口）。
+    persist_effective_risk: Callable[[str], Awaitable[str]] | None = None
 
     @property
     def backend(self) -> AdjudicationBackend | None:
@@ -498,15 +501,31 @@ class _TaskScopeAdjudicationPolicy:
             # 用 skill 自身声明风险抬升（缺失/非法 fail-safe high），不能用 decision.risk：
             # RiskDomainResolver 只在 execute+target=skill 时读 skill_risk，
             # load_skill/read_skill_resource 会落到 task 通道判成 normal，等于没抬升。
-            self.effective_risk = _raise_local_risk(
-                self.effective_risk, normalize_risk(self._skill_risk(call))
-            )
+            skill_risk = normalize_risk(self._skill_risk(call))
+            if self.persist_effective_risk is not None:
+                try:
+                    # F12：落 run_record.effective_risk，续跑/Human 恢复时读回，避免「恢复即降级」。
+                    self.effective_risk = await self.persist_effective_risk(skill_risk)
+                except Exception:  # noqa: BLE001 - 降级必须不中断执行；失败可见（warning 日志）
+                    _LOGGER.warning(
+                        "adjudication: persist effective_risk failed for %s; "
+                        "degrade to in-memory forward window",
+                        call.tool_name,
+                        exc_info=True,
+                    )
+                    self.effective_risk = _raise_local_risk(self.effective_risk, skill_risk)
+            else:
+                self.effective_risk = _raise_local_risk(self.effective_risk, skill_risk)
         forced = self.effective_risk == "high"
         if self.backend_unavailable and not forced and decision.risk != "high":
-            result = self.base(call)
-            if hasattr(result, "__await__"):
-                result = await result
-            return result
+            base_result = self.base(call)
+            if hasattr(base_result, "__await__"):
+                base_result = await base_result
+            if not base_result.allowed:
+                return base_result
+            # F13：未配置审核官时正常放行（E-02）也必须落 `tool_call_audit`——复用 policy 的统一
+            # 组装点产出 execute_unreviewed/backend_fail_open 的审计+指标，不再只记指标而丢审计。
+            return self.policy.unreviewed_unavailable(call, risk_level=decision.risk)
         policy = replace(
             self.policy,
             domain=decision.domain,
@@ -524,6 +543,8 @@ def _build_task_adjudication(
     frozen: FrozenAgenticExecution | None = None,
     base_policy: Callable[[PreparedToolCall], ToolPolicyDecision],
     mcp_adjudicator: AdjudicationBackend | None = None,
+    resumed_effective_risk: str | None = None,
+    persist_effective_risk: Callable[[str], Awaitable[str]] | None = None,
 ) -> _TaskScopeAdjudicationPolicy:
     """任务通道审核策略：白名单先过，再按无人值守与域档位收敛。"""
     # 优先使用任务快照冻结的设置；旧快照无分段时回退当前环境。
@@ -578,12 +599,19 @@ def _build_task_adjudication(
         settings.mode_task.value if settings.mode_task is not None else "inherit",
         settings.on_unavailable.value,
     )
+    # 续跑/恢复优先用 run_record 已抬升的权威值（F12）；否则退回快照继承值。
+    seeded_effective_risk = (
+        resumed_effective_risk
+        if resumed_effective_risk in ("high", "normal")
+        else _frozen_effective_risk(frozen)
+    )
     return _TaskScopeAdjudicationPolicy(
         policy=policy,
         base=base_policy,
         skills=_frozen_skills(frozen),
-        effective_risk=_frozen_effective_risk(frozen),
+        effective_risk=seeded_effective_risk,
         backend_unavailable=backend_unavailable,
+        persist_effective_risk=persist_effective_risk,
     )
 
 
@@ -599,6 +627,8 @@ def build_registry(
     audit_writer: AuditWriterProtocol | None = None,
     outputs: ListOutputsTool | None = None,
     workspace: WorkspaceShellTool | None = None,
+    resumed_effective_risk: str | None = None,
+    persist_effective_risk: Callable[[str], Awaitable[str]] | None = None,
 ) -> AgenticToolRegistry:
     """按快照构造注册表；未注册 = 模型看不到、调用即 `unknown tool`。"""
     snapshot = frozen.snapshot
@@ -633,6 +663,8 @@ def build_registry(
         frozen=frozen,
         base_policy=result.allowlist_decision,
         mcp_adjudicator=mcp_adjudicator,
+        resumed_effective_risk=resumed_effective_risk,
+        persist_effective_risk=persist_effective_risk,
     )
     if outputs is not None:
         outputs.register(registry)

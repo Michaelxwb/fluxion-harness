@@ -3222,6 +3222,7 @@ class _RunScopeAdjudicationPolicy:
     unattended: bool
     effective_risk: str | None
     run_id: uuid.UUID | None
+    tenant_id: str | None = None
     backend_unavailable: bool = False
     resolver: RiskDomainResolver = field(default_factory=RiskDomainResolver)
 
@@ -3237,8 +3238,10 @@ class _RunScopeAdjudicationPolicy:
         """
         if self._is_skill_call(call):
             return True
-        return call.tool_name in _SKILL_CONTEXT_TOOL_NAMES and isinstance(
-            call.arguments.get("skill_key"), str
+        # 与 worker 同口径：`skill_key` 只要非 None 就视为进入 skill 上下文（fail-safe，
+        # 非字符串也在 `_skill_risk` 里 `str()` 后查表、查不到按 high）。
+        return call.tool_name in _SKILL_CONTEXT_TOOL_NAMES and (
+            call.arguments.get("skill_key") is not None
         )
 
     def _skill_risk(self, call: PreparedToolCall) -> str | None:
@@ -3283,7 +3286,9 @@ class _RunScopeAdjudicationPolicy:
         if self.run_id is None:
             return next_effective_risk(self.effective_risk, risk)
         async with get_session_factory()() as session:
-            value = await raise_effective_risk(session, self.run_id, risk)
+            value = await raise_effective_risk(
+                session, self.run_id, risk, tenant_id=self.tenant_id
+            )
             await session.commit()
         return value
 
@@ -3381,6 +3386,7 @@ def _adjudication_policy(
             unattended=request.unattended,
             effective_risk=request.effective_risk,
             run_id=request.run_context.run_id if request.run_context else None,
+            tenant_id=request.run_context.tenant_id if request.run_context else None,
             backend_unavailable=backend_unavailable,
         )
 

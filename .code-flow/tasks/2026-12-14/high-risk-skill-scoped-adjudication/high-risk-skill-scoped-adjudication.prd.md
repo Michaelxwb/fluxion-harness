@@ -165,7 +165,7 @@
 ## 评审反馈（已决）
 
 - **Q1 = 多租户后置**：本期配置走 env（经单一 `AdjudicationConfigResolver`）；对 `rel/harness-rel#RULE-002` 打 **Spec Delta** 明确本期 env 合规；多租户 / `PlatformSettings` 后置。
-- **Q2 = 存量刷新 normal（已确认接受）**：**上线后把所有存量 skill 刷新为 `normal`（豁免）**；之后单独导入的按高危打标。此决定覆盖 gaps 的 D7（原定"存量 NULL→按 high 审"）。**兜底 = 管理员可随时修改 skill 风险标记（人工控制）**：识别出高危即改回 `high`，其后新 Run/新任务按 high 审；建议叠加"高危未审放行告警"作为可观测兜底。
+- **Q2 = 存量刷新 normal（已确认接受）**：**上线后把所有存量 skill 刷新为 `normal`（豁免）**；之后单独导入的默认按 `normal`（导入时可在 Q4 里显式选 `high`）。此决定覆盖 gaps 的 D7（原定"存量 NULL→按 high 审"）。**兜底 = 管理员可随时修改 skill 风险标记（人工控制）**：识别出高危即改回 `high`，其后新 Run/新任务按 high 审；建议叠加"高危未审放行告警"作为可观测兜底。
 - **Q3 = 确认**：`MODE_SKILL=HIGH_RISK_ONLY` × 全局 `MODE=OBSERVE` → 域优先、不继承 OBSERVE。
 - **Q4 = 导入时可选**：导入/编辑 skill 时显式选风险等级（默认建议 `normal`，可选 `high`）。
 

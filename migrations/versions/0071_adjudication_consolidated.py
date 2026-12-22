@@ -21,7 +21,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "0071"
-# 接在 main 的 0067_task_execution_trace_id 之后（本分支原 0067 与之撞号，合并时改挂到链尾）。
+# 接在 0070 之后（本分支原 0067 与 main 的 0067_task_execution_trace_id 撞号，合并时改挂到链尾 0070 之后）。
 down_revision = "0070"
 branch_labels = None
 depends_on = None

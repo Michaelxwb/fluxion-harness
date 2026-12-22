@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -21,6 +21,7 @@ from uuid import UUID
 import httpx
 from muad_agent_core.adjudication import (
     COMMAND_ADJUDICATOR,
+    READ_EFFECTIVE_RISK_SQL,
     AdjudicationBackendKind,
     AdjudicationConfigResolver,
     AdjudicationMode,
@@ -54,7 +55,7 @@ from muad_contracts import OperationWatermark
 from muad_logging import get_logger
 from muad_platform_sdk.egress_audit_store import EgressAuditIdentity
 from muad_platform_sdk.host_egress_execution import HostEgressExecution
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ...infrastructure.console_credentials import ConsoleCredentialClient
@@ -72,6 +73,7 @@ from ...infrastructure.tool_call_audit import DatabaseToolCallAudit
 from ...metrics import CONTEXT_COMPACTION_METRIC, record_outcome
 from ..platform_settings import resolve_platform_settings
 from ..ports import PlatformSettingsClient
+from ..skill_command_adjudication import raise_run_effective_risk
 from ..task_events import EntityType, TaskEventType
 from ..task_outputs import load_task_outputs
 from .artifacts import TaskArtifactRoundWriter
@@ -343,6 +345,49 @@ async def _platform_defaults(
         return fallback
 
 
+async def _effective_risk_bridge(
+    deps: AgenticDependencies, frozen: FrozenAgenticExecution
+) -> tuple[str | None, Callable[[str], Awaitable[str]] | None]:
+    """F12：AGENTIC 父 Run 的 `effective_risk` 抬升**持久化 + 续跑读回**。
+
+    - 无 `source_run_id`（非 Run 触发）或无可写会话时不做持久化，仅内存前向窗口
+      （`persist=None`），与 SKILL 路径的降级口径一致；
+    - 有 Run 时：`resumed` 从 `run_record` 读回上次已抬升的权威值（Human 恢复后不降级）；
+      `persist` 写回 `run_record.effective_risk`（与 `_run_skill`/runtime 共用同一 SQL）。
+    """
+    run_id = getattr(frozen.task, "source_run_id", None)
+    session_factory = deps.sessions
+    if run_id is None or session_factory is None:
+        return None, None
+    tenant_id = frozen.tenant_id
+
+    async def _read() -> str | None:
+        # F12：读回失败（DB 抖动/Run 缺失）不能中断执行——降级为 None（退回快照继承值）+ warning。
+        try:
+            async with session_factory() as session:
+                value = await session.scalar(
+                    text(READ_EFFECTIVE_RISK_SQL),
+                    {"run_id": run_id, "tenant_id": tenant_id},
+                )
+        except Exception:  # noqa: BLE001 - 降级不中断；失败可见（warning 日志）
+            logger.warning(
+                "adjudication: read effective_risk failed for run %s; degrade to snapshot", run_id,
+                exc_info=True,
+            )
+            return None
+        return str(value) if value is not None else None
+
+    async def _persist(skill_risk: str) -> str:
+        async with session_factory() as session:
+            value = await raise_run_effective_risk(
+                session, run_id, skill_risk, tenant_id=tenant_id
+            )
+            await session.commit()
+        return value
+
+    return await _read(), _persist
+
+
 async def execute_agentic(
     deps: AgenticDependencies,
     task: TaskExecution,
@@ -466,6 +511,7 @@ async def execute_agentic(
         if deps.workspace_shell is not None
         else None
     )
+    resumed_effective_risk, persist_effective_risk = await _effective_risk_bridge(deps, frozen)
     agentic_tools: AgenticToolRegistry = build_registry(
         frozen,
         mcp=mcp_box,
@@ -474,6 +520,8 @@ async def execute_agentic(
         platform=platform,
         attachments=attachments,
         mcp_adjudicator=mcp_adjudicator,
+        resumed_effective_risk=resumed_effective_risk,
+        persist_effective_risk=persist_effective_risk,
         audit_writer=DatabaseToolCallAudit(
             deps.sessions,
             tenant_id=frozen.tenant_id,

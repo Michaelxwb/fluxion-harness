@@ -11,6 +11,10 @@ from collections.abc import Callable
 #: 审核决策计数：`{risk_level, decision, skip_reason}`（替代旧 unreviewed 指标，不双写）。
 ADJUDICATION_DECISIONS_METRIC = "adjudication_decisions_total"
 
+#: 启动快照计数（F19/RULE-D9）：仅在宽松档（OBSERVE/OFF/FAIL_OPEN）自增一次，作为「宽松档
+#: 生效=env 变更」的可审计留痕。标签 `{adjudication_mode, leak}` 由 startup 模块填。
+ADJUDICATION_STARTUP_METRIC = "adjudication_startup_total"
+
 Recorder = Callable[[str, float, dict[str, str]], None]
 
 

@@ -29,6 +29,7 @@ from .contracts import (
     unavailable_verdict,
 )
 from .domain_resolver import DomainDecision, RiskDomainResolver, RunContext, normalize_risk
+from .effective_risk import RAISE_EFFECTIVE_RISK_SQL, READ_EFFECTIVE_RISK_SQL
 from .heuristics import classify as classify_script_command
 from .mapping import COMMAND_ADJUDICATOR_UNAVAILABLE, COMMAND_BLOCKED, map_verdict
 from .mcp_backend import (
@@ -85,6 +86,8 @@ __all__ = [
     "RunContext",
     "command_text_for",
     "normalize_risk",
+    "RAISE_EFFECTIVE_RISK_SQL",
+    "READ_EFFECTIVE_RISK_SQL",
     "backend_adjudicator_ref",
     "McpAdjudicationBackend",
     "McpCapability",

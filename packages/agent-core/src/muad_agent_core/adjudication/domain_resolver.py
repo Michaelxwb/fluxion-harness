@@ -29,8 +29,9 @@ _SKILL_TOOL = "execute"
 
 
 def normalize_risk(risk: str | None) -> str:
-    """风险值归一：缺失/非法一律按 `high`（fail-safe，A 维度）。"""
-    return risk if risk in _VALID_RISKS else RISK_HIGH
+    """风险值归一：去空白并小写后匹配；缺失/非法一律按 `high`（fail-safe，A 维度）。"""
+    normalized = risk.strip().lower() if isinstance(risk, str) else None
+    return normalized if normalized in _VALID_RISKS else RISK_HIGH
 
 
 @dataclass(frozen=True, slots=True)

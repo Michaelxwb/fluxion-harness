@@ -14,6 +14,7 @@ from typing import Any
 
 import sqlalchemy as sa
 from muad_agent_core.adjudication.domain_resolver import RISK_HIGH, RISK_NORMAL, normalize_risk
+from muad_agent_core.adjudication.effective_risk import RAISE_EFFECTIVE_RISK_SQL
 
 
 def next_effective_risk(current: str | None, skill_risk: str | None) -> str:
@@ -24,21 +25,21 @@ def next_effective_risk(current: str | None, skill_risk: str | None) -> str:
     return RISK_NORMAL
 
 
-async def raise_effective_risk(session: Any, run_id: Any, skill_risk: str | None) -> str:
+async def raise_effective_risk(
+    session: Any, run_id: Any, skill_risk: str | None, *, tenant_id: Any
+) -> str:
     """把 Run 的 `effective_risk` 抬升为 max(当前, skill_risk)，返回抬升后的值。
 
     - 幂等：重复调用不改变结果；`high` 一旦写入永不降级；
     - `skill_risk` 缺失/非法按 high（fail-safe，A 维度）；
-    - `WHERE id = :run_id` 行级更新；Run 不存在抛 `LookupError`（不静默吞掉）。
+    - `WHERE id = :run_id AND tenant_id = :tenant_id` 行级更新（与 worker 共用同一 SQL 常量）；
+      Run 不存在抛 `LookupError`（不静默吞掉）。
     """
     risk = normalize_risk(skill_risk)
-    statement = sa.text(
-        "UPDATE runtime.run_record SET effective_risk = CASE "
-        "WHEN effective_risk = 'high' OR :risk = 'high' THEN 'high' "
-        "ELSE 'normal' END "
-        "WHERE id = :run_id RETURNING effective_risk"
+    value = await session.scalar(
+        sa.text(RAISE_EFFECTIVE_RISK_SQL),
+        {"run_id": run_id, "risk": risk, "tenant_id": tenant_id},
     )
-    value = await session.scalar(statement, {"run_id": run_id, "risk": risk})
     if value is None:
         raise LookupError(f"run_record not found: {run_id}")
     return str(value)
@@ -57,7 +58,7 @@ async def inherited_effective_risk(
         "SELECT effective_risk FROM runtime.run_record "
         "WHERE tenant_id = :tenant_id AND conversation_id = :conversation_id "
         "AND effective_risk IS NOT NULL "
-        "ORDER BY start_time DESC, id DESC LIMIT 1"
+        "ORDER BY start_time DESC NULLS LAST, id DESC LIMIT 1"
     )
     value = await session.scalar(
         statement, {"tenant_id": tenant_id, "conversation_id": conversation_id}

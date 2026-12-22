@@ -86,6 +86,8 @@ class AdjudicationDiagnostic:
     domain_mode: str = ""
     #: 全局档位（settings.mode），保留备查，不再作为展示口径。
     global_mode: str = ""
+    #: 命中的启发式（block/review）；未命中或未生效为空串。落审计以统计命中率（D-5/FEAT-10）。
+    heuristic: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +101,7 @@ class AdjudicationDiagnostic:
             "domain": self.domain,
             "domain_mode": self.domain_mode,
             "global_mode": self.global_mode,
+            "heuristic": self.heuristic,
         }
 
 

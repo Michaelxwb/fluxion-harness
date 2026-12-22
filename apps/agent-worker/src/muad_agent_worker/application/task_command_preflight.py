@@ -61,6 +61,8 @@ def _preflight_runs(settings: AdjudicationSettings, skill_risk: str | None) -> b
     mode = settings.effective_mode("task")
     if mode in (DomainMode.OFF, DomainMode.OBSERVE):
         return False
+    # 生产链路经 `AdjudicationConfigResolver.resolve()` 校验，task 域不会取到 HIGH_RISK_ONLY；
+    # 但本函数显式支持未校验 settings（旧调用方/单测），保留该过滤作为防御（见 test_task_preflight_risk）。
     if mode is DomainMode.HIGH_RISK_ONLY and skill_risk != "high":
         return False
     return True

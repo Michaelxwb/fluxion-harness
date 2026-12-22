@@ -171,3 +171,17 @@ def test_from_env_so_path_only_keeps_skill_deployment_default() -> None:
         {"MUAD_ADJUDICATION_SO_PATH": "/app/lib/libmuad_adjudicate.so"}
     )
     assert settings.mode_skill is DomainMode.HIGH_RISK_ONLY
+
+
+def test_from_env_invalid_global_mode_fails_closed_to_enforce() -> None:
+    """F15：配置了但非法的 MODE（大小写/拼写错误）不能静默回落 OBSERVE，按最严 ENFORCE。"""
+    settings = AdjudicationSettings.from_env({"MUAD_ADJUDICATION_MODE": "enforce"})
+    assert settings.mode is AdjudicationMode.ENFORCE
+    # skill 域继承到全局 ENFORCE，而不是部署默认的 HIGH_RISK_ONLY。
+    assert settings.effective_mode("skill") is DomainMode.ENFORCE
+
+
+def test_from_env_empty_global_mode_fails_closed_to_enforce() -> None:
+    """F15：显式空串同样视为非法配置，fail-closed。"""
+    settings = AdjudicationSettings.from_env({"MUAD_ADJUDICATION_MODE": ""})
+    assert settings.mode is AdjudicationMode.ENFORCE

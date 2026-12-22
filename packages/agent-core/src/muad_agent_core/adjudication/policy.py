@@ -376,6 +376,7 @@ class AdjudicationPolicy:
                 request,
                 _elapsed_ms(started),
                 risk_level=risk,
+                heuristic=heuristic_hit or "",
             )
         if self.backend is None:
             outcome = BackendOutcome.UNAVAILABLE
@@ -409,6 +410,7 @@ class AdjudicationPolicy:
             request,
             _elapsed_ms(started),
             risk_level=risk,
+            heuristic=heuristic_hit or "",
         )
 
     def _apply(
@@ -419,11 +421,12 @@ class AdjudicationPolicy:
         latency_ms: int,
         *,
         risk_level: str = "high",
+        heuristic: str = "",
     ) -> ToolPolicyDecision:
         # 审核元数据：policy 是唯一审计组装点，executor 只透传落库（TASK-008）。
         # 注意：审计列存**后端原始裁决**（verdict.decision），指标 decision 是**最终动作**
         # （含 execute_unreviewed / unavailable），两者语义不同。
-        audit = self._audit_meta(verdict, request, latency_ms)
+        audit = self._audit_meta(verdict, request, latency_ms, heuristic=heuristic)
         mode = self._mode()
         if action is AdjudicationAction.EXECUTE:
             self._record_decision(risk_level=risk_level, decision="allow")
@@ -447,12 +450,14 @@ class AdjudicationPolicy:
             self._record_decision(risk_level=risk_level, decision="block")
             return ToolPolicyDecision(False, verdict.reason, COMMAND_BLOCKED, audit=audit)
         if action is AdjudicationAction.REVIEW:
-            self._record_decision(risk_level=risk_level, decision="review")
             if self.unattended:
                 # 无人值守：review 一律 deny 不挂起（design §3.5.2 情况 B）。
+                # 记为 block（不是 review）——实际拒掉了，与 `_intent_unknown_decision` 同口径。
+                self._record_decision(risk_level=risk_level, decision="block")
                 return ToolPolicyDecision(
                     False, verdict.reason or "command requires review", COMMAND_BLOCKED, audit=audit
                 )
+            self._record_decision(risk_level=risk_level, decision="review")
             raise ReviewSignal(
                 verdict,
                 command_id=request.command_id,
@@ -467,8 +472,37 @@ class AdjudicationPolicy:
             audit=audit,
         )
 
+    def unreviewed_unavailable(
+        self, call: PreparedToolCall, *, risk_level: str
+    ) -> ToolPolicyDecision:
+        """E-02「未配置审核官」的快速放行，也必须产出与 `_apply(EXECUTE_UNREVIEWED)` 一致的审计/指标。
+
+        供调用方在后端不可用时复用统一组装点，避免绕过 policy 导致 `tool_call_audit` 缺记录
+        （F13：只记指标不落审计不算可观测）。
+        """
+        started = monotonic()
+        request = _build_request(call, self._definition(call), risk_level=risk_level)
+        verdict = AdjudicationVerdict(
+            "unavailable",
+            "command adjudicator unavailable",
+            self.adjudicator_ref,
+            "unavailable",
+        )
+        return self._apply(
+            AdjudicationAction.EXECUTE_UNREVIEWED,
+            verdict,
+            request,
+            _elapsed_ms(started),
+            risk_level=risk_level,
+        )
+
     def _audit_meta(
-        self, verdict: AdjudicationVerdict, request: AdjudicationRequest, latency_ms: int
+        self,
+        verdict: AdjudicationVerdict,
+        request: AdjudicationRequest,
+        latency_ms: int,
+        *,
+        heuristic: str = "",
     ) -> dict[str, Any]:
         diagnostic = AdjudicationDiagnostic(
             decision=verdict.decision,
@@ -482,6 +516,7 @@ class AdjudicationPolicy:
             domain=self.domain or "",
             domain_mode=self.settings.effective_mode(self.domain).value,
             global_mode=self.settings.mode.value,
+            heuristic=heuristic,
         )
         meta = build_audit(
             decision=verdict.decision,

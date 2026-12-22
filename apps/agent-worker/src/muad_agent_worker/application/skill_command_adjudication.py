@@ -14,6 +14,7 @@ import sqlalchemy as sa
 
 # 与 agentic/聊天 `execute(target=skill)` 共用同一口径（见 `policy._command_text`）。
 from muad_agent_core.adjudication import (
+    RAISE_EFFECTIVE_RISK_SQL,
     AdjudicationBackend,
     AdjudicationBackendKind,
     AdjudicationConfigResolver,
@@ -28,6 +29,7 @@ from muad_agent_core.adjudication import (
     normalize_risk,
     skill_command_text,  # noqa: F401  (re-export)
 )
+from muad_agent_core.adjudication import metrics as adjudication_metrics
 from muad_agent_core.tools import ToolPolicyDecision
 from muad_logging import get_logger
 
@@ -109,20 +111,12 @@ def raised_effective_risk(current: str | None, skill_risk: str | None) -> str | 
     return "normal"
 
 
-_RAISE_EFFECTIVE_RISK_SQL = (
-    "UPDATE runtime.run_record SET effective_risk = CASE "
-    "WHEN effective_risk = 'high' OR :risk = 'high' THEN 'high' "
-    "ELSE 'normal' END "
-    "WHERE id = :run_id AND tenant_id = :tenant_id RETURNING effective_risk"
-)
-
-
 async def raise_run_effective_risk(
     session: Any, run_id: Any, skill_risk: str | None, *, tenant_id: str
 ) -> str:
-    """A1：送审前把 Run `effective_risk` 抬升到该 skill 风险（与 runtime 同口径 CASE，只升不降）。"""
+    """A1：送审前把 Run `effective_risk` 抬升到该 skill 风险（与 runtime 共用同一 SQL 常量，只升不降）。"""
     risk = normalize_risk(skill_risk)
-    statement = sa.text(_RAISE_EFFECTIVE_RISK_SQL)
+    statement = sa.text(RAISE_EFFECTIVE_RISK_SQL)
     value = await session.scalar(
         statement, {"run_id": run_id, "risk": risk, "tenant_id": tenant_id}
     )
@@ -161,6 +155,17 @@ async def evaluate_skill_command(
         and not domain_decision.intent_unknown
     ):
         # 后端不可用（未配置审核官）且普通风险：按“未配置=不审”放行（E-02），与 runtime 同口径。
+        # F13：fail-open 也要可观测——记一条 execute_unreviewed/backend_unavailable，便于统计
+        # “因缺审核官而放行”的调用量（不新增指标标签，复用既有 decision/skip_reason）。
+        adjudication_metrics.record_counter(
+            adjudication_metrics.ADJUDICATION_DECISIONS_METRIC,
+            1.0,
+            {
+                "risk_level": domain_decision.risk,
+                "decision": "execute_unreviewed",
+                "skip_reason": "backend_unavailable",
+            },
+        )
         return ToolPolicyDecision(True)
     policy = AdjudicationPolicy(
         base_policy=None,
@@ -258,8 +263,11 @@ class SkillCommandAdjudicator:
         skill_risk = skill_risk_from_task(task)
         command_field = skill_command_field_from_task(task)
         effective_risk = raised_effective_risk(task_effective_risk(task), skill_risk)
-        # 旧 TASKS_ENABLED kill-switch 合并为 MODE_TASK=OFF：任务域关闭时非高危直接放行；
+        # 旧 TASKS_ENABLED kill-switch 合并为 MODE_TASK=OFF：任务通道关闭时非高危直接放行；
         # 高危/前向窗口仍强制送审（RULE-D1：Run high 或高危 skill 不可被 OFF 跳过）。
+        # 语义说明：SKILL/BATCH 同样走 task 通道（`_run_skill`），故 `MODE_TASK=OFF` 对它们**整体**
+        # 生效——这是合并后 kill-switch 的既定语义（有专项测试守护），并非“绕过 skill 域审核”。
+        # 若只想关 task 域命令而保留 skill 域审核，请勿用 `MODE_TASK=OFF`，改配 skill 域自身档位。
         if (
             settings.effective_mode("task") is DomainMode.OFF
             and effective_risk != "high"

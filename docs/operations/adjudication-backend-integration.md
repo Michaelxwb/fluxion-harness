@@ -71,6 +71,7 @@ class AdjudicationVerdict:
 - `decision` 必须是上面四种之一；构造 `AdjudicationVerdict` 时非法值会抛 `ValueError`。
 - 后端异常**不要**直接抛到执行层：抛了也会被 policy 兜底成 `unavailable`，但更推荐你自己 try/except 后返回 `unavailable_verdict(ref, reason)`，让原因更明确。
 - `command_text` 必须是最终要执行的同一份字符串——审的文本和跑的文本不一致会被审计层判 fail-closed。
+- **已知限制（F1）**：`command_text` 目前只覆盖 `skill`（argv 拼串）与 `script`/`command`（命令工具取 `arguments.command`）两条路径；MCP / 其它以结构化参数为输入的工具**不把其余参数序列化进 `command_text`**，后端看不到这些参数内容。影响面：仅"参数里藏敏感语义"的自定义工具；对高危 skill 与命令工具不构成静默放行（argv/command 完整可见）。**当前实现不支持这种覆盖**：`skill_command.command_text_for` 的非 skill 分支只读 `arguments["command"]`、忽略 `command_field`；`PreparedToolCall.command_field` 也仅对 skill 由 `_skill_command_field` 填充，`ToolDefinition.command_field` 尚未被任何代码消费。要覆盖需先接通「`ToolDefinition.command_field` → `PreparedToolCall.command_field` → `command_text_for` 非 skill 分支」这条链路（属后续改动），在此之前请勿寄望于在工具契约里声明字段生效。
 - `source` 是**可选**字段，后端可上报裁决来源（`rule` / `llm` / `unavailable` 等）；缺省为空，**不参与任何判定**，只落进审计（`diagnostic_json.adjudication.source`），用于排查"这条是规则判的还是模型判的"。
 
 ---
@@ -191,11 +192,11 @@ class AdjudicationVerdict:
 
 > 生效优先级（RULE-D1）：全局 `MODE=OFF` 总闸 ＞ Run `effective_risk=high` 强制送审（域 OFF 跳过不了，仍按 ENFORCE；OBSERVE 只记录不拦）＞ 域档位 ＞ 全局兜底。`HIGH_RISK_ONLY` 仅 skill 域合法。
 
-> 缺省别混用：部署未配置任何 `MUAD_ADJUDICATION_*` 时，`from_env()` 取**全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`**（默认只观察、只审高危）。快照/设置段解析（`parse`）与 dataclass 裸构造回落到最严 `ENFORCE`，用于内部基线与非法值兜底。
+> 缺省别混用：部署未配置任何**档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）时，`from_env()` 取**全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`**（默认只观察、只审高危）；只设 `BACKEND` / `SO_PATH` 等通路键不算配置档位，仍走该部署默认。**档位键非法值**（大小写/拼写错误）按最严 `ENFORCE` 处理并打 WARNING，不静默回落到 `OBSERVE`。快照/设置段解析（`parse`）与 dataclass 裸构造回落到最严 `ENFORCE`，用于内部基线与非法值兜底。
 
 审核是**进程级**配置：`agent-runtime` 与 `agent-worker` 都执行命令工具，**二者必须设同一组**；只配一个会出现"有的 Run 审核、有的不审核"。`console-platform` 不执行命令，配了也不起作用（无害）。改完这组变量（含 `MODE` / `ON_UNAVAILABLE` / `*_MODE`）**必须重启 agent-runtime 与 agent-worker**；新值只影响重启后新开始的 Run（闸门在 Run 开始时冻结进快照），进行中的 Run 沿用旧值。
 
-> 任务通道不再有独立开关：worker 的定时任务、后台/即时任务沿用同一组变量与冻结设置，由 `MODE_TASK` 域档位控制（未配继承全局 `MODE`，关闭用 `OFF`），**任务一律按无人值守收敛**；高危 skill 无论域档位如何都会强制送审与强制沙箱（见 §6.7）。
+> 任务通道不再有独立开关：worker 的定时任务、后台/即时任务沿用同一组变量与冻结设置，由 `MODE_TASK` 域档位控制（未配继承全局 `MODE`，关闭用 `OFF`），**任务一律按无人值守收敛**；高危 skill 无论域档位如何都会强制送审与强制沙箱（见 §6.7）。注意：`MODE_TASK=OFF` 是**任务通道总开关**——`SKILL`/`BATCH` 也在 `_run_skill` 里走任务通道，因此 `OFF` 会连同它们的非高危审核一并放行（高危始终强制送审，不受影响）。只想关 task 域命令而保留 skill 域审核时，不要用 `MODE_TASK=OFF`，而应改用 skill 域自身档位控制。
 
 > 定时任务预扫（`task_command_preflight`）与运行期同口径：有 `argv` 用 argv，契约声明了 `command_field` 时还会扫该字段的参数值；预扫只在明确高风险时提前失败，**不因预扫不确定就拦截**，最终是否送审以运行期判定为准。
 

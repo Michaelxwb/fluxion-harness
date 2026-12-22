@@ -22,6 +22,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from muad_logging import get_logger
+
+_LOGGER = get_logger(__name__)
+
 
 class AdjudicationBackendKind(StrEnum):
     """审核后端装配形态：**互斥**，只装配一种。"""
@@ -199,9 +203,16 @@ class AdjudicationSettings:
             source.get("MUAD_ADJUDICATION_VERIFY_BUILTIN")
         ):
             backend = AdjudicationBackendKind.BUILTIN
-        mode = _coerce(
-            AdjudicationMode, source.get("MUAD_ADJUDICATION_MODE"), AdjudicationMode.OBSERVE
-        )
+        # 全局 `MODE`：未配置→部署默认 OBSERVE；**配置了但非法**（大小写/拼写错误）不能静默
+        # 回落到 OBSERVE（那等于把全局降成只观察、fail-open），改按最严 ENFORCE 并告警。
+        raw_mode = source.get("MUAD_ADJUDICATION_MODE")
+        mode = _coerce(AdjudicationMode, raw_mode, AdjudicationMode.OBSERVE)
+        if raw_mode is not None and not _is_valid_enum(AdjudicationMode, raw_mode):
+            _LOGGER.warning(
+                "invalid MUAD_ADJUDICATION_MODE=%r; falling back to ENFORCE (fail-closed)",
+                raw_mode,
+            )
+            mode = AdjudicationMode.ENFORCE
         on_unavail = _coerce(
             OnUnavailable, source.get("MUAD_ADJUDICATION_ON_UNAVAILABLE"), OnUnavailable.FAIL_CLOSED
         )
@@ -243,6 +254,17 @@ def _coerce[E: StrEnum](enum_type: type[E], value: object, default: E) -> E:
         except ValueError:
             return default
     return default
+
+
+def _is_valid_enum(enum_type: type[StrEnum], value: object) -> bool:
+    """`value` 是否是该枚举的合法成员（严格大小写，不做归一）。"""
+    if not isinstance(value, str):
+        return False
+    try:
+        enum_type(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _coerce_domain_mode(value: object) -> DomainMode | None:

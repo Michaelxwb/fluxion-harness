@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from fastapi import FastAPI, Request, Response
 from muad_agent_core.adjudication.resolver import AdjudicationConfigResolver
+from muad_agent_core.adjudication.startup import emit_startup_snapshot
 from muad_agent_core.messages import configure_agent_messages
 from muad_api import (
     database_readiness,
@@ -866,7 +867,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.workspace_policy = workspace_policy_from_settings(settings)
     configure_agent_messages(settings.agent_messages_file)
     # 启动期校验审核配置：非法域档位/取值立即失败，而不是等到第一个 Run。
-    AdjudicationConfigResolver.resolve()
+    # 校验通过后再打一条启动快照（F19/RULE-D9）：宽松档结构化日志 + 告警指标留痕。
+    emit_startup_snapshot(AdjudicationConfigResolver.resolve(), source="env")
     artifact_store = NfsArtifactStore(settings.artifact_root)
     await validate_startup(
         settings,
