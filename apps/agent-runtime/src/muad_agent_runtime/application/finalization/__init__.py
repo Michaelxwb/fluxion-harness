@@ -15,7 +15,6 @@ from .facts import (
     tool_call_record,
 )
 from .render import (
-    disclosure_locale,
     render_cancelled,
     render_finalization,
     render_pending_failure,
@@ -33,7 +32,6 @@ __all__ = [
     "ToolOutcomeCounts",
     "UsageFacts",
     "build_finalization_facts",
-    "disclosure_locale",
     "render_cancelled",
     "render_finalization",
     "render_pending_failure",

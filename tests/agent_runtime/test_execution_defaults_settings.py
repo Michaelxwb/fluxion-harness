@@ -227,6 +227,21 @@ async def test_e20_new_run_freezes_nine_execution_leaves(
     assert "cleanup_batch_size" not in policy["artifact"]
 
 
+async def test_changing_console_locale_only_changes_new_run_defaults(
+    tenant: TenantContext, fake_resolve: FakeResolveClient,
+) -> None:
+    capture = _CapturingExecutorFactory()
+    client = _PgSettingsClient()
+    await _save_settings(tenant.tenant_id, locale=LOCALE_OVERRIDE)
+    first = await _start_run(tenant, fake_resolve, capture, client)
+    await _save_settings(tenant.tenant_id, locale=replace(LOCALE_OVERRIDE, default_locale="zh-CN"))
+    second = await _start_run(tenant, fake_resolve, capture, client)
+    assert execution_defaults_of(await _policy_json(first)).locale == "en-US"
+    assert execution_defaults_of(await _policy_json(second)).locale == "zh-CN"
+    assert [req.execution.locale for req in capture.requests if req.execution] == ["en-US", "zh-CN"]
+    assert all(req.freeze_reply_locale is not None for req in capture.requests)
+
+
 async def test_e20_agent_policy_applies_frozen_defaults(
     tenant: TenantContext, fake_resolve: FakeResolveClient
 ) -> None:

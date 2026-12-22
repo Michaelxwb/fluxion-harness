@@ -16,14 +16,26 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from muad_agent_runtime.application import run_service as run_service_module
-from muad_agent_runtime.application.async_tools.continuation_service import ExecutionIdentity
+from muad_agent_runtime.application.async_tools.continuation_service import (
+    ExecutionIdentity,
+    ExecutionLeaseLost,
+)
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
+from muad_agent_runtime.application.context_builder import HISTORY_EVENT_TYPES
 from muad_agent_runtime.application.event_tail_hub import EventTailHub, NullWakeupHint, TailBatch
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+from muad_agent_runtime.application.public_events import project_public_fact
+from muad_agent_runtime.application.reply_locale import freeze_reply_locale, read_reply_locale
+from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import RunService
 from muad_agent_runtime.infrastructure import db as runtime_db
 from muad_agent_runtime.infrastructure.db import get_session_factory
-from muad_agent_runtime.infrastructure.models.runtime import Conversation, RunRecord
+from muad_agent_runtime.infrastructure.models.runtime import (
+    CanonicalEvent,
+    Conversation,
+    RunRecord,
+    RunSubmission,
+)
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, ExecutionContext
@@ -533,4 +545,139 @@ async def test_cold_targeted_run_state_refresh_visits_watch_map_once(
     finally:
         for consumer in consumers:
             await consumer.close()
+        await hub.aclose()
+
+
+def _language_submission(run: RunRecord) -> RunSubmission:
+    return RunSubmission(
+        id=uuid.uuid4(),
+        tenant_id=run.tenant_id,
+        conversation_id=run.conversation_id,
+        run_id=run.id,
+        idempotency_key=uuid.uuid4().hex,
+        endpoint="create-run",
+        request_fingerprint="sha256:" + "1" * 64,
+        actor_user_id=run.user_id,
+        status="OPEN",
+    )
+
+
+@pytest.fixture
+async def locale_source(tenant: TenantContext) -> tuple[RunRecord, uuid.UUID]:
+    _, run_id = await _seed_run(
+        tenant, lease_owner="locale-owner", lease_until=datetime.now(UTC) + timedelta(minutes=2)
+    )
+    async with get_session_factory().begin() as session:
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        submission = _language_submission(run)
+        session.add(submission)
+    return run, submission.id
+
+
+async def test_concurrent_reply_locale_is_decided_once(locale_source: tuple[RunRecord, uuid.UUID]) -> None:
+    run, submission_id = locale_source
+
+    async def decide(candidate: str) -> str | None:
+        async with get_session_factory().begin() as session:
+            return await freeze_reply_locale(session, run, submission_id, candidate)
+
+    writes, stop = _capture_sql("INSERT INTO runtime.canonical_event")
+    try:
+        first, second = await asyncio.gather(decide("en-US"), decide("zh-CN"))
+        assert first == second and first in ("en-US", "zh-CN")
+        assert await decide("zh-CN" if first == "en-US" else "en-US") == first
+    finally:
+        stop()
+    assert len(writes) == 1
+    reads, stop = _capture_sql("FROM runtime.canonical_event")
+    try:
+        async with get_session_factory()() as session:
+            assert await read_reply_locale(session, run, submission_id) == first
+    finally:
+        stop()
+    assert len(reads) == 1
+
+
+async def test_reply_locale_fences_rollback_and_owner_change(
+    locale_source: tuple[RunRecord, uuid.UUID],
+) -> None:
+    run, submission_id = locale_source
+    async with get_session_factory()() as session:
+        assert await freeze_reply_locale(session, run, submission_id, "en-US") == "en-US"
+        await session.flush()
+        await session.rollback()
+    async with get_session_factory().begin() as session:
+        assert await read_reply_locale(session, run, submission_id) is None
+        assert await freeze_reply_locale(session, run, submission_id, None) is None
+        assert await freeze_reply_locale(session, run, submission_id, "fr-FR") is None
+        await session.execute(
+            sa.update(RunRecord).where(RunRecord.id == run.id).values(execution_epoch=run.execution_epoch + 1)
+        )
+    async with get_session_factory()() as session:
+        with pytest.raises(ExecutionLeaseLost):
+            await freeze_reply_locale(session, run, submission_id, "zh-CN")
+        assert await session.scalar(
+            sa.select(Conversation.last_seq).where(Conversation.id == run.conversation_id)
+        ) == 0
+
+
+async def test_reply_locale_is_scoped_to_the_submission(
+    locale_source: tuple[RunRecord, uuid.UUID],
+) -> None:
+    run, first = locale_source
+    following = _language_submission(run)
+    async with get_session_factory().begin() as session:
+        assert await freeze_reply_locale(session, run, first, "zh-CN") == "zh-CN"
+        await session.execute(
+            sa.update(RunSubmission).where(RunSubmission.id == first).values(status="CLOSED")
+        )
+        session.add(following)
+    async with get_session_factory().begin() as session:
+        with pytest.raises(ExecutionLeaseLost):
+            await freeze_reply_locale(session, run, first, "en-US")
+        assert await read_reply_locale(session, run, None) is None
+        assert await read_reply_locale(session, run, following.id) is None
+        assert await freeze_reply_locale(session, run, following.id, "en-US") == "en-US"
+    async with get_session_factory()() as session:
+        assert await read_reply_locale(session, run, first) == "zh-CN"
+        assert await read_reply_locale(session, run, following.id) == "en-US"
+        assert await read_reply_locale(session, run, uuid.uuid4()) is None
+        for field in ("tenant_id", "conversation_id", "id"):
+            scope = dict(tenant_id=run.tenant_id, conversation_id=run.conversation_id, id=run.id)
+            scope[field] = "other-tenant" if field == "tenant_id" else uuid.uuid4()
+            assert await read_reply_locale(session, RunRecord(**scope), first) is None
+
+
+async def test_reply_locale_replays_internally_without_entering_public_or_model_history(
+    locale_source: tuple[RunRecord, uuid.UUID],
+) -> None:
+    run, submission_id = locale_source
+    async with get_session_factory().begin() as session:
+        await freeze_reply_locale(session, run, submission_id, "en-US")
+        await EventWriter(session).append(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id,
+            run_id=run.id, submission_id=submission_id, event_type="RUN_COMPLETED",
+            stream_type="run.completed", payload={"status": "COMPLETED", "final_text": "done"},
+        )
+    scope = dict(tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id)
+    hub = EventTailHub(fallback_poll_sec=30.0, hint=NullWakeupHint())
+    service, session = _service(hub)
+    try:
+        async with asyncio.timeout(5):
+            tail = [e async for e in service._tail_events(**scope, after_seq=0)]
+            events = service._persisted_submission_events(**scope, submission_id=submission_id)
+            replay = [e async for e in events]
+            resumed = [e async for e in service._tail_events(**scope, after_seq=1)]
+        assert [(e.seq, e.type) for e in tail] == [(1, "run.reply_locale"), (2, "run.completed")]
+        assert tail[0].data == {"reply_locale": "en-US"}
+        assert tail == replay and resumed == tail[1:]
+        internal = await session.scalar(sa.select(CanonicalEvent).where(
+            CanonicalEvent.submission_id == submission_id, CanonicalEvent.seq == 1,
+        ))
+        assert internal is not None and internal.event_type == "REPLY_LOCALE_RESOLVED"
+        assert internal.event_type not in HISTORY_EVENT_TYPES
+        assert project_public_fact(internal, {}) is None
+    finally:
+        await session.close()
         await hub.aclose()

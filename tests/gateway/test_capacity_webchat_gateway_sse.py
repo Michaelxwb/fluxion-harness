@@ -722,17 +722,23 @@ async def test_b261_legal_cursor_resumes_by_after_seq_and_last_event_id(
 # --- B-261：合法跳号、checkpoint 与心跳不推进游标 --------------------------------------------
 
 
+@pytest.mark.parametrize("private_event", ["model.started", "run.reply_locale"])
 async def test_b261_legal_filtered_gaps_stream_once_with_checkpoints_and_no_repull(
     stub_console: StubConsole,
     console_probe: _ConsoleProbe,
     runtime_probe: _RuntimeProbe,
+    private_event: str,
 ) -> None:
     """过滤跳号按真实 seq 下发、只读一次 Owner 流；checkpoint 推进已扫描水位；心跳不推进游标。"""
+    private_data = (
+        {"reply_locale": "zh-CN"} if private_event == "run.reply_locale"
+        else {"model": "internal-canary-b261"}
+    )
     runtime_probe.plan = _StreamPlan(
         frames=[
             (1, "tool.completed", {"arguments": INTERNAL_CANARY, "result": INTERNAL_CANARY}),
             (3, "message.delta", {"delta": "第一段", "reply_generation": 0}),
-            (7, "model.started", {"model": "internal-canary-b261"}),
+            (7, private_event, private_data),
             (9, "message.delta", {"delta": "第二段", "reply_generation": 0}),
             (11, "run.completed", {"status": "COMPLETED", "final_text": "第一段第二段"}),
         ],
@@ -756,6 +762,7 @@ async def test_b261_legal_filtered_gaps_stream_once_with_checkpoints_and_no_repu
         "run.terminal",
     ]
     assert INTERNAL_CANARY not in text and "internal-canary-b261" not in text
+    assert "reply_locale" not in text
     # 安全 checkpoint：只推进已扫描水位（严格小于下一条公开事件的 seq），不追加正文。
     checkpoints = [event for event in events if event["type"] == "checkpoint"]
     assert [checkpoint["seq"] for checkpoint in checkpoints] == [1, 7]
@@ -1303,7 +1310,9 @@ def test_b261_stream_modules_hold_no_database_and_only_speak_the_public_contract
         "model.completed",
         "reasoning.delta",
         "run.created",
+        "run.reply_locale",
     }
+    assert "run.reply_locale" in KNOWN_EVENT_TYPES
     assert internal.isdisjoint(webchat_streams.PUBLIC_STREAM_EVENT_TYPES)
     # 公开词表的 canonical 键必须先被 Owner 流解析器认识：否则公开事件会被解析层静默丢弃。
     assert set(webchat_streams.PUBLIC_STREAM_EVENT_TYPES) <= KNOWN_EVENT_TYPES

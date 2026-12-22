@@ -13,11 +13,22 @@ from muad_agent_runtime.application.human_input_resolution import (
     append_human_input_resolved,
 )
 from muad_agent_runtime.application.human_question import HumanQuestion
+from muad_agent_runtime.application.reply_locale import (
+    freeze_reply_locale,
+    read_reply_locale,
+    submission_language_request,
+)
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_resume import resolve_generic_interrupts
 from muad_agent_runtime.application.suspension_slot import SuspensionSlot
-from muad_agent_runtime.infrastructure.models.runtime import CanonicalEvent, RunInterrupt
+from muad_agent_runtime.infrastructure.models.runtime import (
+    CanonicalEvent,
+    RunInterrupt,
+    RunRecord,
+    RunSubmission,
+)
 from muad_api import AppError
+from muad_api.activity_messages import activity_messages
 from sqlalchemy import select
 
 from agent_runtime.memory_confirmation_support import source
@@ -151,6 +162,50 @@ async def test_resolve_generic_interrupts_writes_answer_fact(async_tool_database
     assert note is not None and "客户二" in note
 
 
+@pytest.mark.parametrize(
+    ("answer", "candidate", "explicit", "effective"),
+    [
+        ("3", "en-US", None, "en-US"),
+        ("3", "zh-CN", None, "zh-CN"),
+        ("用中文回答", "en-US", None, "en-US"),
+        ("3. Reply in English.", "zh-CN", "en-US", "en-US"),
+        ("3。请用中文回答。", "en-US", "zh-CN", "zh-CN"),
+    ],
+)
+async def test_followup_uses_own_message_and_frozen_options(
+    async_tool_database, answer: str, candidate: str, explicit: str | None, effective: str,
+) -> None:
+    factory, original, _, first = await source(async_tool_database)
+    second = uuid.uuid4()
+    async with factory.begin() as session:
+        run = await session.get(RunRecord, original.id)
+        assert await freeze_reply_locale(session, run, first, "zh-CN") == "zh-CN"
+        prior = await session.get(RunSubmission, first)
+        prior.status = "CLOSED"
+        await session.flush()
+        session.add(RunSubmission(
+            id=second, tenant_id=run.tenant_id, actor_user_id=run.user_id, run_id=run.id,
+            conversation_id=run.conversation_id, idempotency_key=uuid.uuid4().hex,
+            endpoint="resume-run", request_fingerprint="fixture",
+        ))
+        question = _interrupt(run)
+        question.options_json = [*question.options_json, {"id": "c3", "name": "用中文回答"}]
+        session.add(question)
+        await session.flush()
+        await EventWriter(session).append(
+            tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+            submission_id=second, event_type="USER_MESSAGE", payload={"text": answer},
+        )
+        await resolve_generic_interrupts(session, run, [question], answer, submission_id=second)
+    async with factory.begin() as session:
+        assert await submission_language_request(session, run, second) == explicit
+        assert await freeze_reply_locale(session, run, second, candidate) == effective
+    async with factory.begin() as session:
+        changed = "zh-CN" if effective == "en-US" else "en-US"
+        assert await freeze_reply_locale(session, run, second, changed) == effective
+        assert await read_reply_locale(session, run, first) == "zh-CN"
+
+
 async def test_suspension_slot_rejects_second_owner() -> None:
     slot = SuspensionSlot()
     await slot.claim("human_question")
@@ -224,9 +279,16 @@ async def test_ask_user_flushes_pending_result_before_checkpoint(async_tool_data
     assert row is not None and row.prompt_text.startswith("请输入名称")
 
 
-async def test_ask_user_writes_one_completed_assistant_message(async_tool_database) -> None:
+@pytest.mark.parametrize("locale", [None, "en-US"])
+async def test_ask_user_writes_one_completed_assistant_message(
+    async_tool_database, locale: str | None,
+) -> None:
     """题干只落一条 `ASSISTANT_MESSAGE + message.completed`，不再产生确认卡事件。"""
     factory, run, identity, submission_id = await source(async_tool_database)
+    if locale is not None:
+        async with factory.begin() as session:
+            row = await session.get(RunRecord, run.id)
+            assert await freeze_reply_locale(session, row, submission_id, locale) == locale
     question = HumanQuestion(factory, identity, submission_id, None)
     await question.ask(
         {
@@ -249,7 +311,9 @@ async def test_ask_user_writes_one_completed_assistant_message(async_tool_databa
     assert prompts[0].stream_type == "message.completed"
     text = prompts[0].payload_json["text"]
     assert "1. 设备一" in text and "2. 设备二" in text
-    assert "回复编号或选项内容" in text
+    assert text.startswith("选择设备")
+    assert activity_messages(locale or "zh-CN").fixed("human_input_clarify_select") in text
+    assert ("回复编号或选项内容" in text) == (locale is None)
     assert all(row.event_type != "INTERRUPT_REQUIRED" for row in rows)
 
 

@@ -1264,6 +1264,70 @@ async def test_frozen_memory_language_is_used_when_no_context_loader_exists() ->
     assert "- Reply in Chinese (zh-CN) by default" in provider.requests[0].messages[0].content
 
 
+async def test_submission_locale_is_frozen_once_before_tools_retries_and_compaction() -> None:
+    provider = ScriptedModelProvider([
+        ModelUnavailableError("retry"), _tool_call("c1", "echo", {"text": "用中文回答"}), _text("done")
+    ])
+    calls: list[dict[str, Any]] = []
+    registry = ToolRegistry()
+    _echo_tool(registry, calls)
+    loader = _MemoryLoader("zh-CN")
+    candidates: list[str | None] = []
+
+    async def freeze(candidate: str | None) -> str:
+        assert not provider.requests
+        candidates.append(candidate)
+        return "en-US"
+
+    runner = AgentRunner(
+        provider=provider, registry=registry, context_loader=loader, context_compactor=RecordingCompactor()
+    )
+    request = replace(_request(), reply_locale="en-US", freeze_reply_locale=freeze)
+    await runner.run(request)
+    assert candidates == ["zh-CN"]
+    assert calls == [{"text": "用中文回答"}]
+    assert len(provider.requests) == 3
+    for sent in provider.requests:
+        system = str(sent.messages[0].content)
+        assert system.count("## Reply language") == 1
+        assert "Use English (en-US)" in system
+        assert "Use Chinese" not in system
+
+
+async def test_bound_action_freezes_locale_before_the_tool_without_a_model() -> None:
+    calls: list[dict[str, Any]] = []
+    registry = ToolRegistry()
+    _echo_tool(registry, calls)
+    provider = ScriptedModelProvider([])
+    decisions: list[str | None] = []
+
+    async def freeze(candidate: str | None) -> str:
+        assert calls == []
+        decisions.append(candidate)
+        return "en-US"
+
+    request = replace(
+        _request(), reply_locale="zh-CN", freeze_reply_locale=freeze,
+        bound_tool=ModelToolCall(id="echo-1", name="echo", arguments={"text": "中文原文"}),
+    )
+    await AgentRunner(provider=provider, registry=registry).run(request)
+    assert decisions == ["zh-CN"]
+    assert calls == [{"text": "中文原文"}]
+    assert provider.requests == []
+
+
+async def test_freeze_error_stops_before_first_model_request() -> None:
+    async def fail(candidate: str | None) -> str:
+        raise RuntimeError("locale commit failed")
+
+    provider = ScriptedModelProvider([_text("must not run")])
+    with pytest.raises(RuntimeError, match="locale commit failed"):
+        await AgentRunner(provider=provider, registry=ToolRegistry()).run(
+            replace(_request(), reply_locale="en-US", freeze_reply_locale=fail)
+        )
+    assert provider.requests == []
+
+
 async def test_runner_passes_execution_timezone_to_model() -> None:
     provider = ScriptedModelProvider([_text("done")])
     await AgentRunner(provider=provider, registry=ToolRegistry()).run(
