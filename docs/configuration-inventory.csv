@@ -449,23 +449,23 @@ apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,331,_CONNEC
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,332,_ASYNC_CONNECTION_ERRORS,"frozenset({'CannotConnectNowError', 'ConnectionDoesNotExistError', 'ConnectionFailureError'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,478,PROMPT_TEMPLATE_VERSION,'1',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,480,ADJUDICATION_POLICY_KEY,'adjudication',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,748,DEFAULT_POLICY,snapshot_policy(),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,749,RUN_ABANDONED,'RUN_ABANDONED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,751,RUN_QUEUE_TIMEOUT,'RUN_QUEUE_TIMEOUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,752,ASSISTANT_MESSAGE_EVENT,'ASSISTANT_MESSAGE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,753,RUN_CREATED_EVENT,'run.created',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,754,RUN_FAILED_EVENT,'run.failed',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,755,INTERRUPT_RESOLVED,'RESOLVED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,756,TERMINAL_STREAM_TYPES,"(RUN_COMPLETED_EVENT, RUN_FAILED_EVENT)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,775,STREAM_BUSINESS_TYPES,"{RUN_CREATED_EVENT: 'RUN_CREATED', 'message.delta': 'ASSISTANT_DELTA', 'message.snapshot': 'ASSISTANT_DELTA', 'model.started': 'MODEL_CALL_STARTED', 'model.completed': 'MODEL_CALL_COMPLETED', 'tool.started': 'TOOL_CALL_STARTED', 'tool.completed': 'TOOL_CALL', 'assistant.turn': 'ASSISTANT_TURN', 'skill.loaded': 'SKILL_LOADED', 'artifact.created': 'ARTIFACT_CREATED', 'interrupt.required': 'INTERRUPT_REQUIRED', 'task.accepted': 'TASK_ACCEPTED', RUN_COMPLETED_EVENT: ASSISTANT_MESSAGE_EVENT, RUN_FAILED_EVENT: 'RUN_FAILED'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,795,MODEL_MEMBERS_POLICY_KEY,'model_members',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,797,SUMMARY_MODEL_MEMBERS_POLICY_KEY,'summary_model_members',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,799,FROZEN_MEMBER_KEYS,"('deployment_id', 'credential_id', 'weight')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1251,ADMISSION_CONCURRENCY_LIMIT,64,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1385,CANCEL_DB_FALLBACK_SEC,5.0,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1554,_CANCEL_COORDINATOR,None,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1560,_CANCEL_COORDINATOR,CancelProbeCoordinator(),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1564,_RUN_OUTPUT_ATTACHMENTS_SQL,"sa.text(""\n    WITH latest AS (\n        SELECT DISTINCT ON (a.logical_file_id)\n            a.id, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json,\n            a.logical_file_id\n        FROM runtime.artifact a\n        WHERE a.tenant_id = :tenant_id\n          AND a.run_id = :run_id\n          AND a.artifact_type = :artifact_type\n          AND a.is_deleted = false\n        ORDER BY a.logical_file_id, a.version DESC\n    )\n    SELECT l.id, l.storage_key, l.media_type, l.size, l.checksum, l.metadata_json\n    FROM latest l\n    WHERE NOT EXISTS (\n        SELECT 1\n        FROM runtime.canonical_event e\n        WHERE e.tenant_id = :tenant_id\n          AND e.run_id = :run_id\n          AND e.event_type = 'ARTIFACT_CREATED'\n          AND e.artifact_id = l.id\n          AND e.is_deleted = false\n    )\n    AND NOT EXISTS (\n        SELECT 1\n        FROM runtime.message_delivery d\n        CROSS JOIN LATERAL jsonb_array_elements(\n            CASE\n                WHEN jsonb_typeof(d.payload_json -> 'attachments') = 'array'\n                THEN d.payload_json -> 'attachments'\n                ELSE '[]'::jsonb\n            END\n        ) AS att(value)\n        WHERE d.tenant_id = :tenant_id\n          AND d.owner_type = 'RUN'\n          AND d.owner_id = :run_id\n          AND d.kind = 'ARTIFACT'\n          AND d.status IN ('PENDING','DELIVERING','UNKNOWN','DELIVERED','DEGRADED')\n          AND d.is_deleted = false\n          AND att.value ->> 'artifact_id' = l.id::text\n    )\n    ORDER BY l.logical_file_id\n    "")",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,749,DEFAULT_POLICY,snapshot_policy(),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,750,RUN_ABANDONED,'RUN_ABANDONED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,752,RUN_QUEUE_TIMEOUT,'RUN_QUEUE_TIMEOUT',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,753,ASSISTANT_MESSAGE_EVENT,'ASSISTANT_MESSAGE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,754,RUN_CREATED_EVENT,'run.created',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,755,RUN_FAILED_EVENT,'run.failed',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,756,INTERRUPT_RESOLVED,'RESOLVED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,757,TERMINAL_STREAM_TYPES,"(RUN_COMPLETED_EVENT, RUN_FAILED_EVENT)",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,776,STREAM_BUSINESS_TYPES,"{RUN_CREATED_EVENT: 'RUN_CREATED', 'message.delta': 'ASSISTANT_DELTA', 'message.snapshot': 'ASSISTANT_DELTA', 'model.started': 'MODEL_CALL_STARTED', 'model.completed': 'MODEL_CALL_COMPLETED', 'tool.started': 'TOOL_CALL_STARTED', 'tool.completed': 'TOOL_CALL', 'assistant.turn': 'ASSISTANT_TURN', 'skill.loaded': 'SKILL_LOADED', 'artifact.created': 'ARTIFACT_CREATED', 'interrupt.required': 'INTERRUPT_REQUIRED', 'task.accepted': 'TASK_ACCEPTED', RUN_COMPLETED_EVENT: ASSISTANT_MESSAGE_EVENT, RUN_FAILED_EVENT: 'RUN_FAILED'}",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,796,MODEL_MEMBERS_POLICY_KEY,'model_members',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,798,SUMMARY_MODEL_MEMBERS_POLICY_KEY,'summary_model_members',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,800,FROZEN_MEMBER_KEYS,"('deployment_id', 'credential_id', 'weight')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1252,ADMISSION_CONCURRENCY_LIMIT,64,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1386,CANCEL_DB_FALLBACK_SEC,5.0,python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1555,_CANCEL_COORDINATOR,None,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1561,_CANCEL_COORDINATOR,CancelProbeCoordinator(),python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/application/run_service.py,1565,_RUN_OUTPUT_ATTACHMENTS_SQL,"sa.text(""\n    WITH latest AS (\n        SELECT DISTINCT ON (a.logical_file_id)\n            a.id, a.storage_key, a.media_type, a.size, a.checksum, a.metadata_json,\n            a.logical_file_id\n        FROM runtime.artifact a\n        WHERE a.tenant_id = :tenant_id\n          AND a.run_id = :run_id\n          AND a.artifact_type = :artifact_type\n          AND a.is_deleted = false\n        ORDER BY a.logical_file_id, a.version DESC\n    )\n    SELECT l.id, l.storage_key, l.media_type, l.size, l.checksum, l.metadata_json\n    FROM latest l\n    WHERE NOT EXISTS (\n        SELECT 1\n        FROM runtime.canonical_event e\n        WHERE e.tenant_id = :tenant_id\n          AND e.run_id = :run_id\n          AND e.event_type = 'ARTIFACT_CREATED'\n          AND e.artifact_id = l.id\n          AND e.is_deleted = false\n    )\n    AND NOT EXISTS (\n        SELECT 1\n        FROM runtime.message_delivery d\n        CROSS JOIN LATERAL jsonb_array_elements(\n            CASE\n                WHEN jsonb_typeof(d.payload_json -> 'attachments') = 'array'\n                THEN d.payload_json -> 'attachments'\n                ELSE '[]'::jsonb\n            END\n        ) AS att(value)\n        WHERE d.tenant_id = :tenant_id\n          AND d.owner_type = 'RUN'\n          AND d.owner_id = :run_id\n          AND d.kind = 'ARTIFACT'\n          AND d.status IN ('PENDING','DELIVERING','UNKNOWN','DELIVERED','DEGRADED')\n          AND d.is_deleted = false\n          AND att.value ->> 'artifact_id' = l.id::text\n    )\n    ORDER BY l.logical_file_id\n    "")",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py,25,SUBMISSION_OPEN,'OPEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py,26,SUBMISSION_CLOSED,'CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/application/run_submission.py,27,SUBMISSION_REJECTED,'REJECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -686,24 +686,24 @@ apps/agent-runtime/src/muad_agent_runtime/infrastructure/runtime_snapshot_store.
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/runtime_snapshot_store.py,33,_SNAPSHOT_READABLE_COLUMNS,"frozenset(('id', 'tenant_id', 'content_hash', *SNAPSHOT_CONTENT_COLUMNS))",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/runtime_snapshot_store.py,34,_REFERENCE_TABLES,"(RunRecord, RunContinuation, MemoryConsolidationJob)",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/infrastructure/runtime_snapshot_store.py,39,_JSON_COLUMNS,"frozenset(('agent_json', 'model_json', 'skill_catalog_json', 'mcp_catalog_json', 'policy_json'))",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,106,SERVICE_NAME,'muad-agent-runtime',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,109,CONTINUATION_LOOP_NAME,'runtime.continuation',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,110,MEMORY_LOOP_NAME,'runtime.memory',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,111,LEARNING_LOOP_NAME,'runtime.learning',python-constant,code,实现常量；不开放任意修改
-apps/agent-runtime/src/muad_agent_runtime/main.py,112,LEARNING_JOBS_LOOP_NAME,'runtime.learning_jobs',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
-apps/agent-runtime/src/muad_agent_runtime/main.py,113,DEADLINE_LOOP_NAME,'runtime.deadline',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,114,CONTROL_LOOP_NAME,'runtime.control',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,115,REAPER_LOOP_NAME,'runtime.reaper',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,116,EXECUTION_SLOT_LOOP_NAME,'runtime.execution_slots',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,117,DELIVERY_LOOP_NAME,'runtime.delivery',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,118,RETENTION_LOOP_NAME,'runtime.retention',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,119,CAPACITY_METRICS_LOOP_NAME,'runtime.capacity_metrics',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,120,MODEL_CONTROL_LOOP_NAME,'runtime.model_control',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,755,_GC_RING_SIZE,256,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,756,_GC_RING,[0.0] * _GC_RING_SIZE,python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,757,_GC_RING_WRITE,[0],python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,758,_GC_STARTED,"[0.0, 0.0, 0.0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-runtime/src/muad_agent_runtime/main.py,759,_GC_TOTALS,"[0, 0, 0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,107,SERVICE_NAME,'muad-agent-runtime',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,110,CONTINUATION_LOOP_NAME,'runtime.continuation',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,111,MEMORY_LOOP_NAME,'runtime.memory',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,112,LEARNING_LOOP_NAME,'runtime.learning',python-constant,code,实现常量；不开放任意修改
+apps/agent-runtime/src/muad_agent_runtime/main.py,113,LEARNING_JOBS_LOOP_NAME,'runtime.learning_jobs',python-constant,code,实现常量；由 AST 盘点补录（2026-11-02）
+apps/agent-runtime/src/muad_agent_runtime/main.py,114,DEADLINE_LOOP_NAME,'runtime.deadline',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,115,CONTROL_LOOP_NAME,'runtime.control',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,116,REAPER_LOOP_NAME,'runtime.reaper',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,117,EXECUTION_SLOT_LOOP_NAME,'runtime.execution_slots',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,118,DELIVERY_LOOP_NAME,'runtime.delivery',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,119,RETENTION_LOOP_NAME,'runtime.retention',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,120,CAPACITY_METRICS_LOOP_NAME,'runtime.capacity_metrics',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,121,MODEL_CONTROL_LOOP_NAME,'runtime.model_control',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,756,_GC_RING_SIZE,256,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,757,_GC_RING,[0.0] * _GC_RING_SIZE,python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,758,_GC_RING_WRITE,[0],python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,759,_GC_STARTED,"[0.0, 0.0, 0.0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-runtime/src/muad_agent_runtime/main.py,760,_GC_TOTALS,"[0, 0, 0]",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/metrics.py,38,AGENT_RUNS_METRIC,'agent_runs_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/metrics.py,39,MODEL_INVOCATIONS_METRIC,'model_invocations_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-runtime/src/muad_agent_runtime/metrics.py,40,TOOL_CALLS_METRIC,'tool_calls_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -850,9 +850,9 @@ apps/agent-worker/src/muad_agent_worker/application/agentic/model.py,67,MIN_RESE
 apps/agent-worker/src/muad_agent_worker/application/agentic/model.py,69,MAX_UNKNOWN_RENEWALS,3,python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/output_tools.py,15,LIST_OUTPUTS_TOOL,'list_outputs',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/output_tools.py,16,OUTPUT_LOOKUP_FAILED,'OUTPUT_LOOKUP_FAILED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/run.py,116,TASK_BUDGET_EXCEEDED,'TASK_BUDGET_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/run.py,117,TASK_NO_PROGRESS,'TASK_NO_PROGRESS',python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/run.py,118,TOKEN_BUDGET_EXCEEDED,'TASK_BUDGET_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/run.py,118,TASK_BUDGET_EXCEEDED,'TASK_BUDGET_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/run.py,119,TASK_NO_PROGRESS,'TASK_NO_PROGRESS',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/run.py,120,TOKEN_BUDGET_EXCEEDED,'TASK_BUDGET_EXCEEDED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/scheduled_turn.py,49,DEFAULT_SESSION_TARGET,'isolated',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/scheduled_turn.py,50,SESSION_CONTEXT_UNAVAILABLE,'SESSION_CONTEXT_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/scheduled_turn.py,51,SESSION_UNAVAILABLE,'SESSION_UNAVAILABLE',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -887,7 +887,7 @@ apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,87,ASK_USER
 apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,88,ASK_USER_ALLOWLIST_KEY,'PLATFORM:ask_user',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,89,ASK_USER_SCHEMA,"{'type': 'object', 'required': ['question'], 'properties': {'question': {'type': 'string', 'minLength': 1, 'maxLength': 2000}, 'input_schema': {'type': 'object'}}, 'additionalProperties': False}",python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,394,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,699,WORKSPACE_WRITE_TARGET,'workspace',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/agentic/tools.py,731,WORKSPACE_WRITE_TARGET,'workspace',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/turn_result.py,20,RECORD_RESULT_TOOL,'record_result',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/turn_result.py,21,RECORD_RESULT_ALLOWLIST_KEY,f'PLATFORM:{RECORD_RESULT_TOOL}',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/agentic/turn_result.py,22,NO_CHANGE,'no_change',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -979,8 +979,7 @@ apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py,95,DRA
 apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py,96,DRAFT_STATUS_CANCELLED,'CANCELLED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py,97,DRAFT_STATUS_REJECTED,'REJECTED',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/schedule_retention.py,98,TERMINAL_DRAFT_STATUSES,"(DRAFT_STATUS_EXPIRED, DRAFT_STATUS_CANCELLED, DRAFT_STATUS_REJECTED)",python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py,34,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
-apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py,112,_RAISE_EFFECTIVE_RISK_SQL,"""UPDATE runtime.run_record SET effective_risk = CASE WHEN effective_risk = 'high' OR :risk = 'high' THEN 'high' ELSE 'normal' END WHERE id = :run_id AND tenant_id = :tenant_id RETURNING effective_risk""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/application/skill_command_adjudication.py,36,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/submissions.py,29,IDEMPOTENCY_HEADER,'Idempotency-Key',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/submissions.py,30,FINGERPRINT_PREFIX,'sha256:',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/application/submissions.py,36,TASKS,'tasks',python-constant,code,协议、数据契约、字段长度或 UI 原语；不开放任意修改
@@ -1151,7 +1150,7 @@ apps/agent-worker/src/muad_agent_worker/infrastructure/tool_call_audit.py,32,TOO
 apps/agent-worker/src/muad_agent_worker/infrastructure/tool_call_audit.py,34,_INSERT,"sa.text('\n    INSERT INTO runtime.tool_call_audit (\n        tenant_id, run_id, task_id, conversation_id,\n        tool_call_id, tool_name, tool_kind,\n        prepared_args_hash, args_preview_json,\n        status, start_time, latency_ms, error_code, error_message,\n        diagnostic_json,\n        adjudication_decision, adjudicator_ref, final_command_hash, risk_level\n    ) VALUES (\n        :tenant_id, NULL, :task_id, NULL,\n        :tool_call_id, :tool_name, :tool_kind,\n        :prepared_args_hash, CAST(:args_preview AS jsonb),\n        :status, now(), :latency_ms, :error_code, :error_message,\n        CAST(:diagnostic AS jsonb),\n        :adjudication_decision, :adjudicator_ref, :final_command_hash, :risk_level\n    )\n    ON CONFLICT (task_id, tool_call_id)\n        WHERE task_id IS NOT NULL AND is_deleted = false\n    DO NOTHING\n    ')",python-constant,code,请求审计 SQL 与内部协议常量；不属于可配置业务参数
 apps/agent-worker/src/muad_agent_worker/infrastructure/wakeup_hint.py,15,TASK_WAKEUP_KEY,'muad:task:wakeup',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/infrastructure/wakeup_hint.py,16,LISTEN_RETRY_SEC,5.0,python-constant,environment,网络、缓存、资源上限或服务节拍；启动时注入
-apps/agent-worker/src/muad_agent_worker/main.py,78,SERVICE_NAME,'muad-agent-worker',python-constant,code,协议标识、枚举、schema、文本或实现常量
+apps/agent-worker/src/muad_agent_worker/main.py,79,SERVICE_NAME,'muad-agent-worker',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/metrics.py,29,TASKS_METRIC,'tasks_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/metrics.py,30,TASK_QUEUE_DEPTH_METRIC,'task_queue_depth',python-constant,code,协议标识、枚举、schema、文本或实现常量
 apps/agent-worker/src/muad_agent_worker/metrics.py,31,TASK_RECLAIM_METRIC,'task_reclaim_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2049,6 +2048,8 @@ packages/agent-core/src/muad_agent_core/adjudication/domain_resolver.py,25,RISK_
 packages/agent-core/src/muad_agent_core/adjudication/domain_resolver.py,26,_VALID_RISKS,"frozenset({RISK_HIGH, RISK_NORMAL})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/domain_resolver.py,27,_TASK_CHANNELS,"frozenset({'task', 'batch', 'schedule'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/domain_resolver.py,28,_SKILL_TOOL,'execute',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/effective_risk.py,16,RAISE_EFFECTIVE_RISK_SQL,"""UPDATE runtime.run_record SET effective_risk = CASE WHEN effective_risk = 'high' OR :risk = 'high' THEN 'high' ELSE 'normal' END WHERE id = :run_id AND tenant_id = :tenant_id RETURNING effective_risk""",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/effective_risk.py,24,READ_EFFECTIVE_RISK_SQL,'SELECT effective_risk FROM runtime.run_record WHERE id = :run_id AND tenant_id = :tenant_id',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/heuristics.py,19,SHELLS,"frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'csh', 'tcsh'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/heuristics.py,20,FETCHERS,"frozenset({'curl', 'wget', 'fetch'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/heuristics.py,21,DECODERS,"frozenset({'base64', 'openssl'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
@@ -2064,37 +2065,42 @@ packages/agent-core/src/muad_agent_core/adjudication/mapping.py,17,COMMAND_ADJUD
 packages/agent-core/src/muad_agent_core/adjudication/mcp_backend.py,26,COMMAND_ADJUDICATOR,'COMMAND_ADJUDICATOR',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/mcp_backend.py,29,_MAPPABLE_SOURCES,"frozenset({'command', 'command_id', 'target'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/metrics.py,12,ADJUDICATION_DECISIONS_METRIC,'adjudication_decisions_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/metrics.py,16,ADJUDICATION_STARTUP_METRIC,'adjudication_startup_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/policy.py,41,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,29,MCP,'mcp',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,30,BUILTIN,'builtin',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,31,SO,'so',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,35,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,36,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,37,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,43,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,44,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,45,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,46,HIGH_RISK_ONLY,'HIGH_RISK_ONLY',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,49,ADJUDICATION_DOMAINS,"('skill', 'chat', 'task', 'egress')",python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,52,ADJUDICATION_POLICY_SCHEMA_VERSION,2,python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,60,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,61,REQUIRE_HUMAN,'REQUIRE_HUMAN',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,62,FAIL_OPEN,'FAIL_OPEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,68,EXECUTE,'EXECUTE',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,69,BLOCK,'BLOCK',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,70,REVIEW,'REVIEW',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,71,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,72,EXECUTE_UNREVIEWED,'EXECUTE_UNREVIEWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,76,ALLOW,'allow',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,77,BLOCK,'block',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,78,REVIEW,'review',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,79,UNAVAILABLE,'unavailable',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/settings.py,82,_SCOPING_ENV_KEYS,"('MUAD_ADJUDICATION_MODE', 'MUAD_ADJUDICATION_MODE_SKILL', 'MUAD_ADJUDICATION_MODE_CHAT', 'MUAD_ADJUDICATION_MODE_TASK', 'MUAD_ADJUDICATION_MODE_EGRESS')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,27,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,33,MCP,'mcp',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,34,BUILTIN,'builtin',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,35,SO,'so',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,39,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,40,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,41,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,47,ENFORCE,'ENFORCE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,48,OBSERVE,'OBSERVE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,49,OFF,'OFF',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,50,HIGH_RISK_ONLY,'HIGH_RISK_ONLY',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,53,ADJUDICATION_DOMAINS,"('skill', 'chat', 'task', 'egress')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,56,ADJUDICATION_POLICY_SCHEMA_VERSION,2,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,64,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,65,REQUIRE_HUMAN,'REQUIRE_HUMAN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,66,FAIL_OPEN,'FAIL_OPEN',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,72,EXECUTE,'EXECUTE',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,73,BLOCK,'BLOCK',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,74,REVIEW,'REVIEW',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,75,FAIL_CLOSED,'FAIL_CLOSED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,76,EXECUTE_UNREVIEWED,'EXECUTE_UNREVIEWED',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,80,ALLOW,'allow',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,81,BLOCK,'block',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,82,REVIEW,'review',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,83,UNAVAILABLE,'unavailable',python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/settings.py,86,_SCOPING_ENV_KEYS,"('MUAD_ADJUDICATION_MODE', 'MUAD_ADJUDICATION_MODE_SKILL', 'MUAD_ADJUDICATION_MODE_CHAT', 'MUAD_ADJUDICATION_MODE_TASK', 'MUAD_ADJUDICATION_MODE_EGRESS')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/skill_command.py,18,_COMMAND_HEADS,"frozenset({'curl', 'wget', 'fetch', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'python', 'python3', 'perl', 'ruby', 'node', 'php', 'sudo', 'doas', 'env', 'busybox', 'xargs', 'eval', 'base64', 'openssl'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/skill_command.py,60,_COMMAND_FLAGS,"('command', 'cmd')",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/so_backend.py,37,_CALL_TIMEOUT_SECONDS,20.0,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/so_backend.py,38,_MAX_COMMAND_BYTES,8 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/so_backend.py,39,_MAX_RESULT_BYTES,64 * 1024,python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/startup.py,20,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/startup.py,22,_DOMAINS,"('skill', 'chat', 'task', 'egress')",python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/startup.py,24,_LOOSE_MODES,"frozenset({'OBSERVE', 'OFF'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/agent/continuation.py,17,CONTINUE,'CONTINUE',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/agent/continuation.py,18,WAIT,'WAIT',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/agent/continuation.py,19,FINISH,'FINISH',python-constant,code,协议标识、枚举、schema、文本或实现常量
