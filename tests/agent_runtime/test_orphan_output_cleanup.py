@@ -598,11 +598,9 @@ async def test_cancel_during_database_close_propagates_after_cleanup(
             await original_close(session)
             return
         started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await original_close(session)
-            closed["session"] = True
+        await asyncio.sleep(0.2)
+        await original_close(session)
+        closed["session"] = True
 
     monkeypatch.setattr(orphan_outputs.AsyncSession, "close", slow_close)
     task = asyncio.create_task(
@@ -619,6 +617,44 @@ async def test_cancel_during_database_close_propagates_after_cleanup(
 
     assert not stale.exists()
     assert closed["session"] is True, "session close must complete before cancellation propagates"
+
+
+async def test_cancel_during_connection_close_waits_for_close_and_propagates(
+    tenant: TenantContext, tmp_path: Path, database_guard: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, _ = await _seed_run(tenant)
+    root = tmp_path / "artifacts"
+    stale = _touch(root, _key(run_id))
+    started = asyncio.Event()
+    closed = {"connection": False}
+    original_close = orphan_outputs.AsyncConnection.close
+    calls = {"count": 0}
+
+    async def slow_close(connection):  # noqa: ANN001
+        calls["count"] += 1
+        if calls["count"] > 1:
+            await original_close(connection)
+            return
+        started.set()
+        await asyncio.sleep(0.2)
+        await original_close(connection)
+        closed["connection"] = True
+
+    monkeypatch.setattr(orphan_outputs.AsyncConnection, "close", slow_close)
+    task = asyncio.create_task(
+        cleanup_orphan_outputs(
+            get_session_factory,
+            artifact_root=root,
+            tenant_id=tenant.tenant_id,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not stale.exists()
+    assert closed["connection"] is True, "connection close must finish before cancellation propagates"
 
 
 async def test_database_verify_deadline_stops_before_delete(

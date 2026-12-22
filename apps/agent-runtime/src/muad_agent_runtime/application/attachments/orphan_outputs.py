@@ -15,7 +15,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -216,6 +216,32 @@ class _DatabaseUnavailable(RuntimeError):
     pass
 
 
+async def _run_cleanup_to_completion(
+    awaitable: Awaitable[Any],
+) -> tuple[bool, BaseException | None, asyncio.CancelledError | None]:
+    task = asyncio.ensure_future(awaitable)
+    try:
+        await asyncio.shield(task)
+        return True, None, None
+    except asyncio.CancelledError as canceled:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if task.cancelled():
+            return False, None, canceled
+        try:
+            task.result()
+        except BaseException as exc:
+            return False, exc, canceled
+        return True, None, canceled
+    except BaseException as exc:
+        return False, exc, None
+
+
 @dataclass
 class _CleanupDatabase:
     session: AsyncSession
@@ -226,46 +252,39 @@ class _CleanupDatabase:
 
     async def close(self) -> None:
         cancelled: asyncio.CancelledError | None = None
-        if self.connection is not None:
-            try:
-                await self.session.close()
-            except asyncio.CancelledError as exc:
+
+        async def step(
+            awaitable: Awaitable[Any], event: str | None
+        ) -> None:
+            nonlocal cancelled
+            ok, error, canceled = await _run_cleanup_to_completion(awaitable)
+            if canceled is not None:
+                cancelled = cancelled or canceled
                 self.discarded = True
-                cancelled = exc
-            except BaseException:
+            if not ok:
                 self.discarded = True
-            if self.discarded:
-                try:
-                    await self.connection.invalidate()
-                except asyncio.CancelledError as exc:
-                    cancelled = cancelled or exc
-                except BaseException as exc:  # noqa: BLE001
+                if error is not None and event is not None:
                     logger.warning(
-                        "orphan_output_connection_close_failed",
-                        extra={"error_type": type(exc).__name__},
+                        event,
+                        extra={"error_type": type(error).__name__},
                     )
-            try:
-                await self.connection.close()
-            except asyncio.CancelledError as exc:
-                cancelled = cancelled or exc
-            except BaseException as exc:  # noqa: BLE001
-                logger.warning(
+
+        if self.connection is not None:
+            await step(self.session.close(), None)
+            if self.discarded:
+                await step(
+                    self.connection.invalidate(),
                     "orphan_output_connection_close_failed",
-                    extra={"error_type": type(exc).__name__},
                 )
+            await step(
+                self.connection.close(),
+                "orphan_output_connection_close_failed",
+            )
             if cancelled is not None:
                 raise cancelled
             return
         if self.stack is not None:
-            try:
-                await self.stack.aclose()
-            except asyncio.CancelledError as exc:
-                cancelled = exc
-            except BaseException as exc:  # noqa: BLE001
-                logger.warning(
-                    "orphan_output_db_close_failed",
-                    extra={"error_type": type(exc).__name__},
-                )
+            await step(self.stack.aclose(), "orphan_output_db_close_failed")
             if cancelled is not None:
                 raise cancelled
 

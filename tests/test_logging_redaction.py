@@ -386,3 +386,23 @@ def test_redact_text_masks_all_duplicate_json_key_occurrences() -> None:
     raw_rescaped = redact_text(inner.replace('"', '\\"'))
     assert "TEST_CANARY" not in raw_rescaped
     assert json.loads(raw_rescaped.replace('\\"', '"'))["api_key"] == "***"
+
+def test_redact_text_masks_duplicate_json_keys_with_unicode_escapes() -> None:
+    for text in (
+        '{"api_key":"TEST_CANARY","\\u0061pi_key":"***"}',
+        '{"\\u0061pi_key":"TEST_CANARY","api_key":"***"}',
+        '{"\\u0061pi_key":123,"api_key":"***"}',
+        '{"\\u0061pi_key":"TEST_CANARY"}',
+        '{"payload":{"\\u0061pi_key":"TEST_CANARY","api_key":"***"},"payload":{"\\u0061pi_key":"***"}}',
+    ):
+        redacted = redact_text(text)
+        assert "TEST_CANARY" not in redacted
+        json.loads(redacted)
+    assert redact_text('{"\\u0063ity":"杭州","city":"上海"}') == '{"\\u0063ity":"杭州","city":"上海"}'
+
+    inner = '{"api_key":"TEST_CANARY","\\u0061pi_key":"***"}'
+    outer = redact_text(json.dumps({"content": inner}))
+    assert "TEST_CANARY" not in outer
+    assert "TEST_CANARY" not in json.loads(outer)["content"]
+    raw = redact_text(inner.replace('"', '\\"'))
+    assert "TEST_CANARY" not in raw

@@ -1051,6 +1051,8 @@ def test_plain_json_values_are_not_classified_as_secrets(value: Any) -> None:
         '{"credentials":{"key":"CANARY"}}',
         '{"api_key": "CANARY", "name": "keep"}',
         '{"api_key":"TEST_CANARY","api_key":"***"}',
+        '{"api_key":"TEST_CANARY","\\u0061pi_key":"***"}',
+        '{"\\u0061pi_key":"TEST_CANARY","api_key":"***"}',
         '{"payload":{"api_key":"TEST_CANARY"},"payload":{"api_key":"***"}}',
         '{\"api_key\": \"CANARY\"}',
     ],

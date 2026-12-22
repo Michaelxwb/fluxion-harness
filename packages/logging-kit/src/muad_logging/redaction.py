@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from .extras import extra_fields
@@ -51,17 +52,34 @@ _MAX_JSON_REDACTION_DEPTH = 32
 _NO_JSON = object()
 
 
-class _DuplicateJsonKeys(ValueError):
-    pass
+@dataclass(frozen=True, slots=True)
+class _JsonPairs:
+    pairs: tuple[tuple[str, Any], ...]
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _json_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any] | _JsonPairs:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise _DuplicateJsonKeys(key)
+            return _JsonPairs(tuple(pairs))
         result[key] = value
     return result
+
+
+def _dump_json_value(value: Any) -> str:
+    if isinstance(value, _JsonPairs):
+        return "{" + ", ".join(
+            f"{json.dumps(key, ensure_ascii=False)}: {_dump_json_value(item)}"
+            for key, item in value.pairs
+        ) + "}"
+    if isinstance(value, dict):
+        return "{" + ", ".join(
+            f"{json.dumps(key, ensure_ascii=False)}: {_dump_json_value(item)}"
+            for key, item in value.items()
+        ) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_dump_json_value(item) for item in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?P<scheme>bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _AUTH_HEADER_PATTERN = re.compile(
     r"(?P<key>\b(?:proxy-)?authorization)(?P<sep>\s*:\s*)"
@@ -117,6 +135,16 @@ def _mask_json_value_literal(value: str) -> str:
 
 
 def _redact_json_data(value: Any, depth: int) -> Any:
+    if isinstance(value, _JsonPairs):
+        return _JsonPairs(tuple(
+            (
+                key,
+                REDACTED
+                if is_sensitive_key(str(key))
+                else _redact_json_data(item, depth),
+            )
+            for key, item in value.pairs
+        ))
     if isinstance(value, dict):
         return {
             key: (
@@ -138,7 +166,7 @@ def _redact_text_layers(value: str, depth: int) -> str:
         parsed: Any = _NO_JSON
         if value.lstrip()[:1] in {"{", "[", '"'}:
             try:
-                parsed = json.loads(value, object_pairs_hook=_reject_duplicate_json_keys)
+                parsed = json.loads(value, object_pairs_hook=_json_object_pairs)
             except (TypeError, ValueError):
                 pass
         if parsed is not _NO_JSON:
@@ -147,7 +175,9 @@ def _redact_text_layers(value: str, depth: int) -> str:
                 return value
             try:
                 return json.dumps(redacted, ensure_ascii=False)
-            except (TypeError, ValueError, RecursionError):
+            except TypeError:
+                return _dump_json_value(redacted)
+            except (ValueError, RecursionError):
                 pass
         if _ESCAPED_JSON_KEY.search(value):
             try:
