@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 from pathlib import Path
 
@@ -13,15 +14,34 @@ from muad_agent_runtime.application.attachments.output_service import (
     OutputArtifactWriter,
     OutputScope,
     SkillOutputArtifactRegistrar,
+    output_artifact_lock_identity,
 )
 from muad_agent_runtime.application.attachments.tools import resolve_workspace_file
-from muad_agent_runtime.infrastructure.db import get_session_factory
+from muad_agent_runtime.infrastructure.db import get_engine, get_session_factory
 from muad_agent_runtime.infrastructure.models.runtime import Artifact
 
 from agent_runtime.conftest import TenantContext
 from agent_runtime.test_attachment_tools import _seed_run
 
 pytestmark = pytest.mark.integration
+
+
+async def _try_output_lock(tenant_id: str, storage_key: str) -> bool:
+    identity = output_artifact_lock_identity(tenant_id, storage_key)
+    async with get_engine().connect() as connection:
+        acquired = bool(
+            await connection.scalar(
+                sa.text("SELECT pg_try_advisory_lock(hashtextextended(:identity, 0))"),
+                {"identity": identity},
+            )
+        )
+        if acquired:
+            await connection.execute(
+                sa.text("SELECT pg_advisory_unlock(hashtextextended(:identity, 0))"),
+                {"identity": identity},
+            )
+        await connection.rollback()
+        return acquired
 
 
 def _output_file(tmp_path: Path, name: str = "report.txt", data: bytes = b"report") -> object:
@@ -121,9 +141,9 @@ async def test_register_prechecks_reuses_existing_id_and_reuses_one_connection(
     output = _output_file(tmp_path)
 
     first = await registrar.register(output)
-    assert sessions["count"] == 2, "precheck query plus one pinned connection for publish+commit"
+    assert sessions["count"] == 1, "preload, stage and publish reuse one pinned connection"
     second = await registrar.register(output)
-    assert sessions["count"] == 3, "precheck hit returns without lock or write transaction"
+    assert sessions["count"] == 1, "registered-key cache hit returns without DB connection or read"
     assert first == second
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1
@@ -134,7 +154,7 @@ async def test_register_prechecks_reuses_existing_id_and_reuses_one_connection(
     assert third == first and len(_files(artifact_root)) == 1, "precheck hit must not read the file"
 
 
-async def test_fresh_register_queries_existing_rows_once_for_precheck(
+async def test_fresh_register_preloads_registered_cache_without_per_file_query(
     tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run_id, conversation_id = await _seed_run(tenant)
@@ -146,18 +166,155 @@ async def test_fresh_register_queries_existing_rows_once_for_precheck(
     )
     registrar = SkillOutputArtifactRegistrar(writer)
     original_lookup = writer._registered_id_in
-    calls = {"count": 0}
+    original_load = writer._load_registered_cache
+    calls = {"lookup": 0, "load": 0}
 
     async def count_lookup(session, relative_path, checksum):  # noqa: ANN001
-        calls["count"] += 1
+        calls["lookup"] += 1
         return await original_lookup(session, relative_path, checksum)
 
+    async def count_load(session, relative_path, checksum):  # noqa: ANN001
+        calls["load"] += 1
+        return await original_load(session, relative_path, checksum)
+
     monkeypatch.setattr(writer, "_registered_id_in", count_lookup)
+    monkeypatch.setattr(writer, "_load_registered_cache", count_load)
     artifact_id = await registrar.register(_output_file(tmp_path))
 
-    assert calls["count"] == 1, "fresh registration relies on insert conflict, no in-transaction prequery"
+    assert calls == {"lookup": 0, "load": 1}, (
+        "fresh registration preloads run snapshot once without per-file or in-transaction query"
+    )
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1 and str(rows[0].id) == artifact_id
+    assert len(_files(artifact_root)) == 1
+
+
+async def test_register_lock_is_after_stage_and_before_publish_and_released(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    original_new_row = writer._new_row
+    keys: dict[str, str] = {}
+
+    def capture_row(**kwargs):  # noqa: ANN003, ANN202
+        row = original_new_row(**kwargs)
+        keys["storage_key"] = row.storage_key
+        return row
+
+    monkeypatch.setattr(writer, "_new_row", capture_row)
+    original_stage = writer._stage_output_file
+    stage_started = threading.Event()
+    stage_release = threading.Event()
+
+    def blocking_stage(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        stage_started.set()
+        assert stage_release.wait(5)
+        return original_stage(*args, **kwargs)
+
+    monkeypatch.setattr(writer, "_stage_output_file", blocking_stage)
+    original_publish = writer._publish_staged_for_attempt
+    publish_started = asyncio.Event()
+    publish_release = asyncio.Event()
+
+    async def pause_publish(staged, storage_key, *, retry, publish_state):  # noqa: ANN001, ANN202
+        publish_started.set()
+        await publish_release.wait()
+        await original_publish(
+            staged, storage_key, retry=retry, publish_state=publish_state
+        )
+
+    monkeypatch.setattr(writer, "_publish_staged_for_attempt", pause_publish)
+    task = asyncio.create_task(registrar.register(_output_file(tmp_path)))
+    assert await asyncio.to_thread(stage_started.wait, 2)
+    assert await _try_output_lock(tenant.tenant_id, keys["storage_key"]) is True, (
+        "advisory lock must not be held during streaming stage"
+    )
+    stage_release.set()
+    await asyncio.wait_for(publish_started.wait(), timeout=2)
+    assert await _try_output_lock(tenant.tenant_id, keys["storage_key"]) is False, (
+        "transaction advisory lock must cover publish through commit"
+    )
+    publish_release.set()
+    artifact_id = await task
+
+    assert artifact_id
+    assert await _try_output_lock(tenant.tenant_id, keys["storage_key"]) is True, (
+        "transaction advisory lock must be released after commit"
+    )
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and str(rows[0].id) == artifact_id
+
+
+async def test_register_cancel_releases_xact_lock_and_discards_stage(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=OutputScope(tenant.tenant_id, run_id, conversation_id),
+    )
+    registrar = SkillOutputArtifactRegistrar(writer)
+    publish_started = asyncio.Event()
+    keys: dict[str, str] = {}
+
+    async def pause_publish(staged, storage_key, *, retry, publish_state):  # noqa: ANN001, ANN202
+        del staged, retry, publish_state
+        keys["storage_key"] = storage_key
+        publish_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(writer, "_publish_staged_for_attempt", pause_publish)
+    task = asyncio.create_task(registrar.register(_output_file(tmp_path)))
+    await asyncio.wait_for(publish_started.wait(), timeout=2)
+    assert await _try_output_lock(tenant.tenant_id, keys["storage_key"]) is False
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await _try_output_lock(tenant.tenant_id, keys["storage_key"]) is True
+    assert not [path for path in artifact_root.rglob("*") if path.is_file()]
+    assert len(await _artifact_rows(tenant.tenant_id, run_id)) == 0
+
+
+async def test_new_writer_preloads_existing_registered_rows_and_returns_zero_read(
+    tenant: TenantContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, conversation_id = await _seed_run(tenant)
+    artifact_root = tmp_path / "artifacts"
+    scope = OutputScope(tenant.tenant_id, run_id, conversation_id)
+    first_writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=scope,
+    )
+    output = _output_file(tmp_path)
+    winner = await SkillOutputArtifactRegistrar(first_writer).register(output)
+    output.path.unlink()
+
+    second_writer = OutputArtifactWriter(
+        artifact_root=artifact_root,
+        session_factory=get_session_factory,
+        scope=scope,
+    )
+
+    async def fail_lookup(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("preloaded cache hit must not perform per-file precheck query")
+
+    monkeypatch.setattr(second_writer, "_registered_id_in", fail_lookup)
+    reused = await SkillOutputArtifactRegistrar(second_writer).register(output)
+
+    assert reused == winner
+    rows = await _artifact_rows(tenant.tenant_id, run_id)
+    assert len(rows) == 1 and str(rows[0].id) == winner
     assert len(_files(artifact_root)) == 1
 
 
@@ -179,17 +336,16 @@ async def test_register_conflict_reads_winner_and_removes_duplicate_file(
     original_lookup = writer._registered_id_in
     calls = {"count": 0}
 
-    async def miss_first_check(session, relative_path, checksum):  # noqa: ANN001
+    async def count_lookup(session, relative_path, checksum):  # noqa: ANN001
         calls["count"] += 1
-        if calls["count"] == 1:
-            return None
         return await original_lookup(session, relative_path, checksum)
 
-    monkeypatch.setattr(writer, "_registered_id_in", miss_first_check)
+    writer._registered_cache = {}
+    monkeypatch.setattr(writer, "_registered_id_in", count_lookup)
     winner_again = await registrar.register(output)
 
     assert winner_again == winner
-    assert calls["count"] >= 2
+    assert calls["count"] == 1, "only conflict path queries DB; cache precheck missed staled snapshot"
     assert len(_files(artifact_root)) == 1, "losing duplicate file must be removed"
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1, "expression unique index guarantees a single row"
@@ -294,18 +450,18 @@ async def test_register_ack_lost_verify_and_retry_lookup_failure_preserves_own_f
         calls["verify"] += 1
         raise RuntimeError("temporary verify failure")
 
-    async def fail_second_lookup(session, relative_path, checksum):  # noqa: ANN001
+    async def fail_conflict_lookup(session, relative_path, checksum):  # noqa: ANN001
         calls["lookup"] += 1
-        if calls["lookup"] == 2:
+        if calls["lookup"] == 1:
             raise RuntimeError("temporary lookup failure")
         return await original_registered(session, relative_path, checksum)
 
     monkeypatch.setattr(writer, "_verified_row_id", fail_verify)
-    monkeypatch.setattr(writer, "_registered_id_in", fail_second_lookup)
+    monkeypatch.setattr(writer, "_registered_id_in", fail_conflict_lookup)
     with pytest.raises(RuntimeError):
         await registrar.register(_output_file(tmp_path))
 
-    assert calls == {"lookup": 2, "verify": 1}
+    assert calls == {"lookup": 1, "verify": 1}
     rows = await _artifact_rows(tenant.tenant_id, run_id)
     assert len(rows) == 1
     assert len(_files(artifact_root)) == 1, "own committed artifact file must be preserved"

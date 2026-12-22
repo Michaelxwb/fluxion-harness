@@ -24,7 +24,7 @@ from muad_logging import get_logger
 from muad_skill_sdk.path_safety import UnsafePathError, open_file_no_follow
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 from ...infrastructure.db import SessionFactoryProvider
 from ...infrastructure.models.runtime import Artifact
@@ -37,10 +37,33 @@ OUTPUT_ARTIFACT_TYPE = "OUTPUT"
 AGENT_OUTPUT_ARTIFACT_TYPE = OUTPUT_ARTIFACT_TYPE
 MAX_OUTPUT_BYTES = 50 * 1024 * 1024
 OutputKind = Literal["IMAGE", "DOCUMENT", "OTHER"]
+PinnedSession = AsyncSession | AsyncConnection
 #: Finite idempotent retries while the session advisory lock is still held.
 COMMIT_RETRY_ATTEMPTS = 2
 _LOCK_SQL = sa.text("SELECT pg_advisory_lock(hashtextextended(:identity, 0))")
 _UNLOCK_SQL = sa.text("SELECT pg_advisory_unlock(hashtextextended(:identity, 0))")
+_XACT_LOCK_SQL = sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))")
+_REGISTERED_ID_SQL = sa.text(
+    "SELECT artifact.id FROM runtime.artifact "
+    "WHERE artifact.tenant_id = :tenant_id "
+    "AND artifact.run_id = :run_id "
+    "AND artifact.artifact_type = :artifact_type "
+    "AND artifact.checksum = :checksum "
+    "AND artifact.is_deleted = false "
+    "AND artifact.metadata_json ->> 'relative_path' = :relative_path "
+    "LIMIT 1"
+)
+_REGISTERED_CACHE_LIMIT = 512
+_REGISTERED_CACHE_SQL = sa.text(
+    "SELECT artifact.id, artifact.checksum, artifact.metadata_json ->> 'relative_path' "
+    "FROM runtime.artifact "
+    "WHERE artifact.tenant_id = :tenant_id "
+    "AND artifact.run_id = :run_id "
+    "AND artifact.artifact_type = :artifact_type "
+    "AND artifact.is_deleted = false "
+    "AND artifact.metadata_json ->> 'relative_path' IS NOT NULL "
+    "LIMIT :limit"
+)
 
 
 class _CommitUnverified(RuntimeError):
@@ -82,6 +105,8 @@ class OutputArtifactWriter:
         self._store = NfsArtifactStore(artifact_root)
         self._session_factory = session_factory
         self.scope = scope
+        self._registered_cache: dict[tuple[str, str], uuid.UUID] | None = None
+        self._registered_cache_disabled = False
 
     def _engine_of(self, maker: object) -> AsyncEngine | None:
         if isinstance(maker, async_sessionmaker):
@@ -91,8 +116,10 @@ class OutputArtifactWriter:
         return None
 
     @asynccontextmanager
-    async def _pinned_database(self) -> AsyncIterator[tuple[AsyncSession, Any]]:
-        """One physical connection for session advisory lock + short transaction + unlock."""
+    async def _pinned_database(
+        self, *, autocommit_precheck: bool = False
+    ) -> AsyncIterator[tuple[PinnedSession, Any]]:
+        """One physical connection for registration precheck + xact lock + short transaction."""
         maker = self._session_factory()
         engine = self._engine_of(maker)
         if engine is None:
@@ -111,13 +138,17 @@ class OutputArtifactWriter:
         async def discard() -> None:
             discarded["value"] = True
 
-        session = AsyncSession(bind=connection, expire_on_commit=False)
         try:
-            yield session, discard
+            if autocommit_precheck:
+                await connection.execution_options(isolation_level="AUTOCOMMIT")
+            yield connection, discard
         finally:
             failed = False
             try:
-                await session.close()
+                if autocommit_precheck:
+                    if connection.in_transaction():
+                        await connection.rollback()
+                    await connection.execution_options(isolation_level="READ COMMITTED")
             except BaseException:
                 failed = True
             try:
@@ -131,6 +162,15 @@ class OutputArtifactWriter:
                 )
 
     @staticmethod
+    async def _finish_precheck(session: PinnedSession) -> None:
+        if isinstance(session, AsyncConnection):
+            if session.in_transaction():
+                await session.rollback()
+            await session.execution_options(isolation_level="READ COMMITTED")
+        else:
+            await session.rollback()
+
+    @staticmethod
     async def _acquire_session_lock(session: AsyncSession, identity: str) -> None:
         await session.execute(_LOCK_SQL, {"identity": identity})
         await session.rollback()
@@ -142,7 +182,6 @@ class OutputArtifactWriter:
         try:
             result = await session.execute(_UNLOCK_SQL, {"identity": identity})
             unlocked = bool(result.scalar())
-            await session.rollback()
             if not unlocked:
                 logger.warning(
                     "output_artifact_lock_not_held",
@@ -191,29 +230,71 @@ class OutputArtifactWriter:
             await asyncio.to_thread(self._store.discard_staged, staged)
         return row
 
-    def _registered_query(self, relative_path: str, checksum: str) -> sa.Select[tuple[uuid.UUID]]:
+    async def _registered_id_in(
+        self, session: PinnedSession, relative_path: str, checksum: str
+    ) -> uuid.UUID | None:
         if self.scope.run_id is None:
             raise OutputArtifactError("ATTACHMENT_WRITE_UNAVAILABLE", "当前运行不支持写出产物")
-        return (
-            sa.select(Artifact.id)
-            .where(
-                Artifact.tenant_id == self.scope.tenant_id,
-                Artifact.run_id == self.scope.run_id,
-                Artifact.artifact_type == OUTPUT_ARTIFACT_TYPE,
-                Artifact.checksum == checksum,
-                ((Artifact.is_deleted) == sa.false()),
-                Artifact.metadata_json["relative_path"].astext == relative_path,
-            )
-            .limit(1)
-        )
-
-    async def _registered_id_in(
-        self, session: AsyncSession, relative_path: str, checksum: str
-    ) -> uuid.UUID | None:
         found: uuid.UUID | None = await session.scalar(
-            self._registered_query(relative_path, checksum)
+            _REGISTERED_ID_SQL,
+            {
+                "tenant_id": self.scope.tenant_id,
+                "run_id": self.scope.run_id,
+                "artifact_type": OUTPUT_ARTIFACT_TYPE,
+                "checksum": checksum,
+                "relative_path": relative_path,
+            },
         )
         return found
+
+    def _cached_precheck(
+        self, relative_path: str, checksum: str
+    ) -> tuple[uuid.UUID | None, str]:
+        cache = self._registered_cache
+        if cache is not None:
+            found = cache.get((relative_path, checksum))
+            if found is not None:
+                return found, "hit"
+            return None, "miss"
+        if self._registered_cache_disabled:
+            return None, "query"
+        return None, "load"
+
+    async def _load_registered_cache(
+        self, session: PinnedSession, relative_path: str, checksum: str
+    ) -> uuid.UUID | None:
+        if self.scope.run_id is None:
+            raise OutputArtifactError("ATTACHMENT_WRITE_UNAVAILABLE", "当前运行不支持写出产物")
+        rows = (
+            await session.execute(
+                _REGISTERED_CACHE_SQL,
+                {
+                    "tenant_id": self.scope.tenant_id,
+                    "run_id": self.scope.run_id,
+                    "artifact_type": OUTPUT_ARTIFACT_TYPE,
+                    "limit": _REGISTERED_CACHE_LIMIT + 1,
+                },
+            )
+        ).all()
+        if len(rows) > _REGISTERED_CACHE_LIMIT:
+            self._registered_cache_disabled = True
+            return await self._registered_id_in(session, relative_path, checksum)
+        cache: dict[tuple[str, str], uuid.UUID] = {}
+        for artifact_id, row_checksum, row_path in rows:
+            if row_path is None:
+                continue
+            cache[(str(row_path), str(row_checksum))] = uuid.UUID(str(artifact_id))
+        self._registered_cache = cache
+        return cache.get((relative_path, checksum))
+
+    def _remember_registered(
+        self, relative_path: str, checksum: str, artifact_id: uuid.UUID
+    ) -> None:
+        if isinstance(self._registered_cache, dict):
+            self._registered_cache[(relative_path, checksum)] = artifact_id
+
+    def _invalidate_registered_cache(self) -> None:
+        self._registered_cache = None
 
     async def find_registered(self, *, relative_path: str, checksum: str) -> uuid.UUID | None:
         """本 Run 里已经登记过的**同路径同内容**产物（重试复用；内容变了就是新产物）。"""
@@ -347,33 +428,56 @@ class OutputArtifactWriter:
         if output.size > MAX_OUTPUT_BYTES:
             raise OutputArtifactError("ATTACHMENT_TOO_LARGE", "产物文件超过可交付上限")
         canonical = _normalized_output_path(relative_path) or relative_path
-        existing = await self.find_registered(
-            relative_path=canonical, checksum=output.checksum
-        )
-        if existing is not None:
-            return existing
+        cached, precheck_mode = self._cached_precheck(canonical, output.checksum)
+        if cached is not None:
+            return cached
         root, parts = self._output_location(output, canonical)
-        row = self._new_row(
-            checksum=output.checksum,
-            size=output.size,
-            filename=Path(canonical).name,
-            media_type=media_type,
-            kind=kind,
-            metadata={
-                "relative_path": canonical,
-                "skill_output": True,
-                **(metadata or {}),
-            },
-        )
-        staged = await asyncio.to_thread(self._stage_output_file, output, root, parts)
         try:
-            return await self._publish_staged_row(
-                row, staged, relative_path=canonical, dedupe=True
-            )
+            async with self._pinned_database(
+                autocommit_precheck=precheck_mode != "miss"
+            ) as (session, discard):
+                if precheck_mode == "load":
+                    existing = await self._load_registered_cache(
+                        session, canonical, output.checksum
+                    )
+                    await self._finish_precheck(session)
+                    if existing is not None:
+                        return existing
+                elif precheck_mode == "query":
+                    existing = await self._registered_id_in(
+                        session, canonical, output.checksum
+                    )
+                    await self._finish_precheck(session)
+                    if existing is not None:
+                        return existing
+                row = self._new_row(
+                    checksum=output.checksum,
+                    size=output.size,
+                    filename=Path(canonical).name,
+                    media_type=media_type,
+                    kind=kind,
+                    metadata={
+                        "relative_path": canonical,
+                        "skill_output": True,
+                        **(metadata or {}),
+                    },
+                )
+                staged = await asyncio.to_thread(
+                    self._stage_output_file, output, root, parts
+                )
+                try:
+                    return await self._publish_staged_locked(
+                        session,
+                        discard,
+                        row,
+                        staged,
+                        relative_path=canonical,
+                        dedupe=True,
+                    )
+                finally:
+                    await asyncio.to_thread(self._store.discard_staged, staged)
         except SQLAlchemyError as exc:
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
-        finally:
-            await asyncio.to_thread(self._store.discard_staged, staged)
 
     async def save_registered(
         self,
@@ -392,32 +496,53 @@ class OutputArtifactWriter:
         checksum = await asyncio.to_thread(
             lambda: "sha256:" + hashlib.sha256(data).hexdigest()
         )
-        existing = await self.find_registered(
-            relative_path=canonical, checksum=checksum
-        )
-        if existing is not None:
-            return existing
-        row = self._new_row(
-            checksum=checksum,
-            size=len(data),
-            filename=Path(canonical).name,
-            media_type=media_type,
-            kind=kind,
-            metadata={
-                "relative_path": canonical,
-                "skill_output": True,
-                **(metadata or {}),
-            },
-        )
-        staged = await asyncio.to_thread(self._stage_bytes, data)
+        cached, precheck_mode = self._cached_precheck(canonical, checksum)
+        if cached is not None:
+            return cached
         try:
-            return await self._publish_staged_row(
-                row, staged, relative_path=canonical, dedupe=True
-            )
+            async with self._pinned_database(
+                autocommit_precheck=precheck_mode != "miss"
+            ) as (session, discard):
+                if precheck_mode == "load":
+                    existing = await self._load_registered_cache(
+                        session, canonical, checksum
+                    )
+                    await self._finish_precheck(session)
+                    if existing is not None:
+                        return existing
+                elif precheck_mode == "query":
+                    existing = await self._registered_id_in(
+                        session, canonical, checksum
+                    )
+                    await self._finish_precheck(session)
+                    if existing is not None:
+                        return existing
+                row = self._new_row(
+                    checksum=checksum,
+                    size=len(data),
+                    filename=Path(canonical).name,
+                    media_type=media_type,
+                    kind=kind,
+                    metadata={
+                        "relative_path": canonical,
+                        "skill_output": True,
+                        **(metadata or {}),
+                    },
+                )
+                staged = await asyncio.to_thread(self._stage_bytes, data)
+                try:
+                    return await self._publish_staged_locked(
+                        session,
+                        discard,
+                        row,
+                        staged,
+                        relative_path=canonical,
+                        dedupe=True,
+                    )
+                finally:
+                    await asyncio.to_thread(self._store.discard_staged, staged)
         except SQLAlchemyError as exc:
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败") from exc
-        finally:
-            await asyncio.to_thread(self._store.discard_staged, staged)
 
     async def _publish_staged_row(
         self,
@@ -439,7 +564,7 @@ class OutputArtifactWriter:
 
     async def _publish_staged_locked(
         self,
-        session: AsyncSession,
+        session: PinnedSession,
         discard: Any,
         row: Artifact,
         staged: Path,
@@ -448,34 +573,31 @@ class OutputArtifactWriter:
         dedupe: bool,
     ) -> uuid.UUID:
         identity = output_artifact_lock_identity(row.tenant_id, row.storage_key)
-        lock_acquired = False
-        published = False
+        publish_state = {"published": False}
         cleanup_own = False
         preserve = False
         result_id: uuid.UUID | None = None
         try:
-            await self._acquire_session_lock(session, identity)
-            lock_acquired = True
-            try:
-                await asyncio.to_thread(self._store.publish_staged, staged, row.storage_key)
-                published = True
-            except FileExistsError as exc:
-                raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物文件保存失败") from exc
-            except OSError as exc:
-                raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物文件保存失败") from exc
             try:
                 result_id, duplicate = await self._commit_registration_with_retry(
                     session,
                     row,
+                    staged,
                     relative_path=relative_path,
                     dedupe=dedupe,
+                    identity=identity,
+                    publish_state=publish_state,
                 )
                 cleanup_own = duplicate
             except asyncio.CancelledError:
                 preserve = True
+                self._invalidate_registered_cache()
+                await discard()
                 raise
             except _CommitUnverified as exc:
                 preserve = True
+                self._invalidate_registered_cache()
+                await discard()
                 logger.warning(
                     "output_artifact_commit_unverified",
                     extra={
@@ -485,20 +607,44 @@ class OutputArtifactWriter:
                     },
                 )
                 raise exc.cause from exc.cause
-            except BaseException as exc:
-                cleanup_own = published
+            except BaseException:
+                cleanup_own = bool(publish_state["published"])
+                self._invalidate_registered_cache()
                 raise
         finally:
-            if lock_acquired:
-                await self._release_session_lock(session, identity, discard)
-            if published and cleanup_own and not preserve:
+            if publish_state["published"] and cleanup_own and not preserve:
                 await asyncio.to_thread(self._discard_published_key, row.storage_key)
         if result_id is None:
             raise OutputArtifactError("ARTIFACT_WRITE_FAILED", "产物登记失败")
+        if relative_path is not None:
+            self._remember_registered(relative_path, row.checksum, result_id)
         return result_id
 
+    async def _publish_staged_for_attempt(
+        self,
+        staged: Path,
+        storage_key: str,
+        *,
+        retry: bool,
+        publish_state: dict[str, bool],
+    ) -> None:
+        try:
+            await asyncio.to_thread(self._store.publish_staged, staged, storage_key)
+        except FileExistsError as exc:
+            if retry:
+                publish_state["published"] = True
+                return
+            raise OutputArtifactError(
+                "ARTIFACT_WRITE_FAILED", "产物文件保存失败"
+            ) from exc
+        except OSError as exc:
+            raise OutputArtifactError(
+                "ARTIFACT_WRITE_FAILED", "产物文件保存失败"
+            ) from exc
+        publish_state["published"] = True
+
     async def _verified_row_id(
-        self, session: AsyncSession, row: Artifact
+        self, session: PinnedSession, row: Artifact
     ) -> uuid.UUID | None:
         async with session.begin():
             return cast(
@@ -513,11 +659,14 @@ class OutputArtifactWriter:
 
     async def _commit_registration_with_retry(
         self,
-        session: AsyncSession,
+        session: PinnedSession,
         row: Artifact,
+        staged: Path,
         *,
         relative_path: str | None,
         dedupe: bool,
+        identity: str,
+        publish_state: dict[str, bool],
     ) -> tuple[uuid.UUID, bool]:
         last_error: BaseException | None = None
         uncertain = False
@@ -543,6 +692,13 @@ class OutputArtifactWriter:
             body_done = False
             try:
                 async with session.begin():
+                    await session.execute(_XACT_LOCK_SQL, {"identity": identity})
+                    await self._publish_staged_for_attempt(
+                        staged,
+                        row.storage_key,
+                        retry=attempt > 0,
+                        publish_state=publish_state,
+                    )
                     outcome = await self._registration_transaction_body(
                         session,
                         row,
@@ -570,7 +726,7 @@ class OutputArtifactWriter:
 
     async def _registration_transaction_body(
         self,
-        session: AsyncSession,
+        session: PinnedSession,
         row: Artifact,
         *,
         relative_path: str | None,
@@ -675,16 +831,23 @@ class OutputArtifactWriter:
                 await self._acquire_session_lock(session, logical_identity)
                 logical_locked = True
                 async with session.begin():
-                    latest = await session.scalar(
-                        sa.select(Artifact)
-                        .where(
-                            Artifact.tenant_id == row.tenant_id,
-                            Artifact.logical_file_id == row.logical_file_id,
-                            Artifact.is_deleted.is_(False),
+                    latest_mapping = (
+                        await session.execute(
+                            sa.select(Artifact.__table__)
+                            .where(
+                                Artifact.tenant_id == row.tenant_id,
+                                Artifact.logical_file_id == row.logical_file_id,
+                                Artifact.is_deleted.is_(False),
+                            )
+                            .order_by(Artifact.version.desc())
+                            .limit(1)
                         )
-                        .order_by(Artifact.version.desc())
-                        .limit(1)
-                    )
+                    ).mappings().one_or_none()
+                latest = (
+                    Artifact(**latest_mapping)
+                    if latest_mapping is not None
+                    else None
+                )
                 if latest is None:
                     raise OutputArtifactError("ATTACHMENT_NOT_FOUND", "附件不存在或不可访问")
                 new_id = uuid.uuid4()
