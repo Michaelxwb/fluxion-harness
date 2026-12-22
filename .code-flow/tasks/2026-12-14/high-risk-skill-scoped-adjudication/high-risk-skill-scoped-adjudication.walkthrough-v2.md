@@ -328,9 +328,9 @@ from_env({})                     mode=OBSERVE  unavail=FAIL_CLOSED  skill=HIGH_R
 | F9 | runtime 与 worker 统一「`skill_key` 非 None 即进入 skill 上下文」+ `str()` 查表 | `executor.py:3239-3254`、`tools.py:484-494` | 定向测试通过 |
 | F10 | `heuristic` 写入 `AdjudicationDiagnostic` → 审计 JSONB | `policy.py:361-379,413,495` | 有审计断言用例 |
 | F11 | 不改行为，改为**文档+注释+测试**固化「`MODE_TASK=OFF` 是任务通道总开关（SKILL/BATCH 一并放行）」 | runbook「注意：`MODE_TASK=OFF` 是任务通道总开关…」；`skill_command_adjudication.py:262` 注释；`test_skill_command_adjudicator_wiring.py:67`、`test_skill_command_risk_routing.py:101` | 测试守护 |
-| F12 | AGENTIC 父 Run 抬升**落库 + 续跑读回** | `agentic/run.py:348-380`（`_effective_risk_bridge`）、`tools.py:506-508`（`persist_effective_risk`） | 无专项测试（见 7.3） |
-| F13 | fail-open 分支补指标 `execute_unreviewed/backend_unavailable` | `tools.py:505-520`、`skill_command_adjudication.py` fail-open 分支 | 无专项测试（见 7.3） |
-| F14 | 三个错误码补中英文案 | `config/api-messages.yaml`、`delivery/messages.py` | 文案存在 |
+| F12 | AGENTIC 父 Run 抬升**落库 + 续跑读回**；落库/读回失败降级为内存前向窗口 + WARNING | `agentic/run.py:348-380`（`_effective_risk_bridge`）、`tools.py:506-508`（`persist_effective_risk`） | `test_task_scope_risk_raise.py::test_persist_failure_degrades_to_in_memory_raise`（见 7.4/7.5） |
+| F13 | fail-open 分支改为复用 `unreviewed_unavailable()` 走 `_apply(EXECUTE_UNREVIEWED)`，审计 + 指标同口径 | `tools.py:505-520`、`policy.py` `unreviewed_unavailable`、`skill_command_adjudication.py` fail-open 分支 | `test_backend_unavailable_fail_open_records_audit_and_metric`（见 7.4/7.5） |
+| F14 | 三个错误码补中英文案 | `config/api-messages.yaml`、`delivery/messages.py` | `test_delivery_messages.py`（含审核错误码专用文案用例） |
 | F15 | 非法 `MODE` → **ENFORCE + WARNING**（不再静默回 OBSERVE） | `settings.py:201-210` | 有非法值/空串用例 |
 | F16 | unattended 的 review→deny 记 `block`（与 `_intent_unknown_decision` 同口径） | `policy.py:453-459` | `test_unattended_deny.py` |
 | F17 | `normalize_risk` 做 `strip().lower()` 归一 | `domain_resolver.py:31-33` | 有大小写用例 |
