@@ -1169,6 +1169,144 @@ async def test_cancel_cleanup_base_exception_logs_warning_without_fake_result(
     )
 
 
+async def test_repeated_outer_cancel_still_preserves_completed_parallel_result() -> None:
+    quick_started = asyncio.Event()
+    slow_started = asyncio.Event()
+    slow_cleanup_started = asyncio.Event()
+    slow_cleaned = asyncio.Event()
+
+    async def quick(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        quick_started.set()
+        return ToolResult("quick-ok")
+
+    async def slow(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        slow_started.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            slow_cleanup_started.set()
+            await asyncio.sleep(0.15)
+            slow_cleaned.set()
+        return ToolResult("late")
+
+    registry = ToolRegistry()
+    for name, handler in (("quick", quick), ("slow", slow)):
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                effect=ToolEffect.READ,
+                handler=handler,
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=lambda arguments, name=name: name,
+            )
+        )
+    provider = ScriptedModelProvider([_multi_tool_call(("c1", "quick"), ("c2", "slow"))])
+    completed: list[ToolCompleted] = []
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry, parallel_limit=4).run(
+            _request(), on_tool_completed=on_completed
+        )
+    )
+    await asyncio.wait_for(
+        asyncio.gather(quick_started.wait(), slow_started.wait()), 1.0
+    )
+    await asyncio.sleep(0.1)
+    task.cancel("shutdown")
+    await asyncio.wait_for(slow_cleanup_started.wait(), 1.0)
+    task.cancel("second-cancel")
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, 1.0)
+    assert str(caught.value) == "shutdown"
+    assert slow_cleaned.is_set()
+    assert [(item.tool_call_id, item.status, item.content) for item in completed] == [
+        ("c1", "OK", "quick-ok")
+    ]
+
+
+async def test_outer_cancel_preserves_message_and_cleanup_result() -> None:
+    entered = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def confirm(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            cleaned.set()
+            return ToolResult("outer-confirmed")
+        return ToolResult("unexpected")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="confirm",
+            description="confirm",
+            input_schema={"type": "object"},
+            effect=ToolEffect.READ,
+            handler=confirm,
+        )
+    )
+    provider = ScriptedModelProvider([_tool_call("c1", "confirm")])
+    cancel = asyncio.Event()
+    completed: list[ToolCompleted] = []
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry).run(
+            _request(), cancel_event=cancel, on_tool_completed=on_completed
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 1.0)
+    task.cancel("shutdown")
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, 1.0)
+    assert str(caught.value) == "shutdown"
+    assert cleaned.is_set()
+    assert [(item.tool_call_id, item.status, item.content) for item in completed] == [
+        ("c1", "OK", "outer-confirmed")
+    ]
+
+
+async def test_asyncio_timeout_is_not_masked_by_tool_cancel_cleanup() -> None:
+    entered = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def slow(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.02)
+            cleaned.set()
+        return ToolResult("late")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="slow",
+            description="slow",
+            input_schema={"type": "object"},
+            effect=ToolEffect.READ,
+            handler=slow,
+        )
+    )
+    provider = ScriptedModelProvider([_tool_call("c1", "slow")])
+    runner = AgentRunner(provider=provider, registry=registry)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await runner.run(_request(), cancel_event=asyncio.Event())
+    assert entered.is_set() and cleaned.is_set()
+
+
 async def test_asyncio_cancellation_propagates() -> None:
     entered = asyncio.Event()
 
