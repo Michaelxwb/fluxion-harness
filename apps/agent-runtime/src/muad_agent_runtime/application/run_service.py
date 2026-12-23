@@ -1380,14 +1380,15 @@ class _CancelProbe:
         self._last_db_check = float("-inf")
 
     async def check(self) -> bool:
-        if await self._hint_set():
-            self._last_db_check = time.monotonic()
-            return await self._check_db()
-        now = time.monotonic()
-        if now - self._last_db_check < self._fallback_sec:
-            return False
-        self._last_db_check = now
-        return await self._check_db()
+        if not await self._hint_set():
+            now = time.monotonic()
+            if now - self._last_db_check < self._fallback_sec:
+                return False
+        # 只有成功返回的 PG 核对才推进兜底节流；失败由外层探测按有界退避重试，
+        # 不能被这里的节流误判为一次成功探测。
+        decision = await self._check_db()
+        self._last_db_check = time.monotonic()
+        return decision
 
 
 @dataclass(slots=True)

@@ -1151,3 +1151,64 @@ async def test_poll_cancel_cancellation_during_backoff_propagates(
             await poller
     assert str(caught.value) == "cleanup-cancel"
     assert len([r for r in caplog.records if "cancel_probe_failed" in r.getMessage()]) == 1
+
+
+@pytest.mark.unit
+async def test_cancel_poll_with_real_cancel_probe_backs_off_until_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    import muad_agent_runtime.application.executor as executor_module
+    import muad_agent_runtime.application.run_service as run_service_module
+
+    clock = {"now": 0.0}
+
+    async def fake_sleep(delay: float) -> None:
+        clock["now"] += delay
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 1.0)
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_BACKOFF_MAX_FACTOR", 32)
+    monkeypatch.setattr(executor_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        run_service_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"]),
+    )
+    expected_query_times = [0.0, 1.0, 3.0, 7.0, 15.0, 31.0, 63.0, 95.0]
+
+    def make_callbacks(
+        hint_hit: bool, query_times: list[float]
+    ) -> tuple[Any, Any]:
+        async def hint_set() -> bool:
+            return hint_hit
+
+        async def check_db() -> bool:
+            query_times.append(clock["now"])
+            if len(query_times) <= 7:
+                raise RuntimeError("db-down")
+            return True
+
+        return hint_set, check_db
+
+    for redis_hint_hit in (True, False):
+        clock["now"] = 0.0
+        query_times: list[float] = []
+        hint_set, check_db = make_callbacks(redis_hint_hit, query_times)
+        probe = run_service_module._CancelProbe(
+            hint_set=hint_set, check_db=check_db, fallback_sec=5.0
+        )
+        executor = _probe_executor(probe.check, name=f"real-probe-{redis_hint_hit}")
+        cancelled = asyncio.Event()
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="muad_agent_runtime.application.executor"
+        ):
+            await executor._poll_cancel(cancelled)
+        assert cancelled.is_set()
+        assert query_times == expected_query_times
+        assert (
+            len([r for r in caplog.records if "cancel_probe_failed" in r.getMessage()])
+            == 7
+        )
