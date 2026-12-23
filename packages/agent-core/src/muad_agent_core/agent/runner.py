@@ -432,6 +432,15 @@ class _CallOutcome:
         return self.result.follow_ups
 
 
+@dataclass(frozen=True, slots=True)
+class _BatchResult:
+    """并行批次结果：未完成调用为 None；取消与真实异常分开保留，已完成结果不丢。"""
+
+    outcomes: tuple[_CallOutcome | None, ...]
+    cancelled: bool = False
+    error: BaseException | None = None
+
+
 def _failure_state_of(state: AgentRunState) -> FailureState:
     return FailureState(
         last_failure=state["last_failure"],
@@ -1002,8 +1011,10 @@ class AgentRunner:
                         ),
                     )
                     continue
-                outcomes = await self._run_batch(state, batch)
-                for planned, outcome in zip(batch.calls, outcomes, strict=True):
+                result = await self._run_batch(state, batch)
+                for planned, outcome in zip(batch.calls, result.outcomes, strict=True):
+                    if outcome is None:
+                        continue
                     messages.append(_tool_message(planned.call_id, outcome.content))
                     executed.append(
                         (
@@ -1021,6 +1032,10 @@ class AgentRunner:
                         state["active_skills"].add(str(planned.arguments["skill_key"]))
                     self._track_failure(state, planned.tool_name, outcome)
                     followed.extend(outcome.follow_ups)
+                if result.error is not None:
+                    raise result.error
+                if result.cancelled:
+                    raise RunnerCancelled("run cancelled during tool batch")
         finally:
             # 补消息**必须先于回合收口、且落在整回合之后**：它是 `user` 角色，若插在两条 tool
             # 结果之间，后面那条结果就与声明它的 assistant 隔开了 —— 压缩器的 `split_groups`
@@ -1099,27 +1114,101 @@ class AgentRunner:
             used += 1
         return runnable, exhausted, used
 
-    async def _run_batch(self, state: AgentRunState, batch: ToolBatch) -> list[_CallOutcome]:
-        """先按原序校验/授权，再把 handler IO 放进 TaskGroup（仅 lookup 与授权串行）。"""
+    async def _run_batch(self, state: AgentRunState, batch: ToolBatch) -> _BatchResult:
+        """先按原序校验/授权，再把 handler IO 放进受控并发任务（仅 lookup 与授权串行）。"""
         prepared = [await self._prepare_call(state, call) for call in batch.calls]
         if not batch.parallel:
-            return [await self._run_prepared(state, item) for item in prepared]
+            outcomes: list[_CallOutcome | None] = [None] * len(prepared)
+            for index, item in enumerate(prepared):
+                try:
+                    outcomes[index] = await self._run_prepared(state, item)
+                except RunnerCancelled:
+                    return _BatchResult(tuple(outcomes), cancelled=True)
+                except Exception as exc:
+                    return _BatchResult(tuple(outcomes), error=exc)
+            return _BatchResult(tuple(outcomes))
         return await self._run_concurrently(state, prepared)
 
     async def _run_concurrently(
         self, state: AgentRunState, prepared: list[RunnableToolCall | _CallOutcome]
-    ) -> list[_CallOutcome]:
+    ) -> _BatchResult:
         outcomes: list[_CallOutcome | None] = [None] * len(prepared)
         semaphore = asyncio.Semaphore(self._parallel_limit)
 
         async def run(index: int, item: RunnableToolCall | _CallOutcome) -> None:
+            if isinstance(item, _CallOutcome):
+                outcomes[index] = item
+                return
+            if self._is_cancel_requested(state):
+                raise RunnerCancelled("run cancelled before parallel tool dispatch")
             async with semaphore:
+                if self._is_cancel_requested(state):
+                    raise RunnerCancelled("run cancelled before parallel tool dispatch")
                 outcomes[index] = await self._run_prepared(state, item)
 
-        async with asyncio.TaskGroup() as group:
-            for index, item in enumerate(prepared):
-                group.create_task(run(index, item))
-        return [cast(_CallOutcome, outcome) for outcome in outcomes]
+        pending = {
+            asyncio.create_task(run(index, item))
+            for index, item in enumerate(prepared)
+        }
+        errors = await self._collect_parallel_tasks(pending, state["cancel_event"])
+        real_errors = [item for item in errors if not isinstance(item, RunnerCancelled)]
+        cancelled = self._is_cancel_requested(state) or any(
+            isinstance(item, RunnerCancelled) for item in errors
+        )
+        return _BatchResult(
+            tuple(outcomes), cancelled=cancelled, error=self._parallel_error(real_errors)
+        )
+
+    async def _collect_parallel_tasks(
+        self, pending: set[asyncio.Task[None]], cancel_event: asyncio.Event | None
+    ) -> list[BaseException]:
+        errors: list[BaseException] = []
+        aborted = False
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    try:
+                        task.result()
+                    except asyncio.CancelledError as exc:
+                        if not aborted:
+                            errors.append(exc)
+                    except BaseException as exc:
+                        errors.append(exc)
+                real_errors = [
+                    item for item in errors if not isinstance(item, RunnerCancelled)
+                ]
+                if pending and not aborted and (
+                    real_errors
+                    or (
+                        errors
+                        and not (cancel_event is not None and cancel_event.is_set())
+                    )
+                ):
+                    for task in pending:
+                        task.cancel()
+                    aborted = True
+        except asyncio.CancelledError:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            raise
+        return errors
+
+    @staticmethod
+    def _parallel_error(errors: list[BaseException]) -> BaseException | None:
+        if not errors:
+            return None
+        if len(errors) == 1:
+            return errors[0]
+        if all(isinstance(item, Exception) for item in errors):
+            return ExceptionGroup(
+                "parallel tool execution failed",
+                [cast(Exception, item) for item in errors],
+            )
+        return BaseExceptionGroup("parallel tool execution failed", errors)
 
     async def _prepare_call(
         self, state: AgentRunState, call: PlannedToolCall
@@ -1222,6 +1311,9 @@ class AgentRunner:
     ) -> _CallOutcome:
         if isinstance(item, _CallOutcome):
             return item
+        if self._is_cancel_requested(state):
+            raise RunnerCancelled("run cancelled before tool call")
+        self._ensure_runnable(state)
         prepared = build_prepared_call(item.prepared, item.definition)
         effectful = is_effectful(prepared.effect, prepared.retry_safety.value)
         notify_prepared = state["on_tool_prepared"]
@@ -1260,6 +1352,9 @@ class AgentRunner:
                 return call.result()
             await self._cancel_tool_call(call)
             raise RunnerCancelled("run cancelled during tool call")
+        except asyncio.CancelledError:
+            await self._cancel_tool_call(call)
+            raise
         finally:
             if not cancelled.done():
                 cancelled.cancel()
@@ -1271,10 +1366,17 @@ class AgentRunner:
     async def _cancel_tool_call(self, call: asyncio.Task[_CallOutcome]) -> None:
         if not call.done():
             call.cancel()
-        try:
-            await call
-        except (asyncio.CancelledError, Exception):
-            pass
+        while not call.done():
+            try:
+                await asyncio.shield(call)
+            except asyncio.CancelledError:
+                if call.done():
+                    break
+            except Exception:
+                break
+        if call.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                call.result()
 
     async def _invoke_prepared(self, item: RunnableToolCall, prepared: PreparedCall) -> _CallOutcome:
         try:
@@ -1758,9 +1860,16 @@ class AgentRunner:
             return NODE_FINALIZE
         return NODE_PREPARE_CONTEXT
 
-    def _ensure_runnable(self, state: AgentRunState) -> None:
+    @staticmethod
+    def _is_cancel_requested(state: AgentRunState) -> bool:
+        event = state["cancel_event"]
+        if event is not None and event.is_set():
+            return True
         check = state["is_cancelled"]
-        if check is not None and check():
+        return bool(check is not None and check())
+
+    def _ensure_runnable(self, state: AgentRunState) -> None:
+        if self._is_cancel_requested(state):
             raise RunnerCancelled("run cancelled")
         elapsed_ms = (time.monotonic() - state["started_at"]) * 1000
         deadline = state["deadline_at"]

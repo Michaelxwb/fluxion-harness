@@ -656,6 +656,219 @@ async def test_cancel_event_aborts_inflight_tool_without_completion() -> None:
     assert completed == [], "an aborted tool call must not emit a completed result"
 
 
+async def test_parallel_cancel_event_waits_for_all_cleanups_and_raises_cancelled() -> None:
+    started = {"one": asyncio.Event(), "two": asyncio.Event()}
+    cleanup_done = {"one": asyncio.Event(), "two": asyncio.Event()}
+    cleanup_order: list[str] = []
+
+    def parallel_tool(name: str, delay: float):
+        async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+            started[name].set()
+            try:
+                await asyncio.sleep(30)
+            finally:
+                cleanup_order.append(f"{name}-cleanup-start")
+                await asyncio.sleep(delay)
+                cleanup_order.append(f"{name}-cleanup-done")
+                cleanup_done[name].set()
+            return ToolResult("late")
+
+        return handler
+
+    registry = ToolRegistry()
+    for name, delay in (("one", 0.01), ("two", 0.15)):
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                effect=ToolEffect.READ,
+                handler=parallel_tool(name, delay),
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=lambda arguments, name=name: name,
+            )
+        )
+    provider = ScriptedModelProvider([_multi_tool_call(("c1", "one"), ("c2", "two"))])
+    cancel = asyncio.Event()
+    completed: list[ToolCompleted] = []
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry, parallel_limit=4).run(
+            _request(), cancel_event=cancel, on_tool_completed=on_completed
+        )
+    )
+    await asyncio.wait_for(
+        asyncio.gather(started["one"].wait(), started["two"].wait()), 1.0
+    )
+    cancel.set()
+    with pytest.raises(RunnerCancelled):
+        await asyncio.wait_for(task, 1.0)
+    assert cleanup_done["one"].is_set() and cleanup_done["two"].is_set()
+    assert cleanup_order.count("one-cleanup-done") == 1
+    assert cleanup_order.count("two-cleanup-done") == 1
+    assert completed == []
+
+
+async def test_parallel_cancel_preserves_completed_result_and_aborts_running() -> None:
+    quick_started = asyncio.Event()
+    slow_started = asyncio.Event()
+    slow_cleaned = asyncio.Event()
+
+    async def quick(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        quick_started.set()
+        return ToolResult("quick-ok")
+
+    async def slow(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        slow_started.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.05)
+            slow_cleaned.set()
+        return ToolResult("late")
+
+    registry = ToolRegistry()
+    for name, handler in (("quick", quick), ("slow", slow)):
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                effect=ToolEffect.READ,
+                handler=handler,
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=lambda arguments, name=name: name,
+            )
+        )
+    provider = ScriptedModelProvider([_multi_tool_call(("c1", "quick"), ("c2", "slow"))])
+    cancel = asyncio.Event()
+    completed: list[ToolCompleted] = []
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry, parallel_limit=4).run(
+            _request(), cancel_event=cancel, on_tool_completed=on_completed
+        )
+    )
+    await asyncio.wait_for(
+        asyncio.gather(quick_started.wait(), slow_started.wait()), 1.0
+    )
+    await asyncio.sleep(0.05)  # 让 quick 的结果先完成落定
+    cancel.set()
+    with pytest.raises(RunnerCancelled):
+        await asyncio.wait_for(task, 1.0)
+    assert slow_cleaned.is_set()
+    assert [(item.tool_call_id, item.status, item.content) for item in completed] == [
+        ("c1", "OK", "quick-ok")
+    ]
+
+
+async def test_parallel_cancel_preserves_real_tool_failure_fact() -> None:
+    slow_started = asyncio.Event()
+    slow_cleaned = asyncio.Event()
+
+    async def failing(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        raise RuntimeError("tool boom")
+
+    async def slow(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        slow_started.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.05)
+            slow_cleaned.set()
+        return ToolResult("late")
+
+    registry = ToolRegistry()
+    for name, handler in (("failing", failing), ("slow", slow)):
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                effect=ToolEffect.READ,
+                handler=handler,
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=lambda arguments, name=name: name,
+            )
+        )
+    provider = ScriptedModelProvider([_multi_tool_call(("c1", "failing"), ("c2", "slow"))])
+    cancel = asyncio.Event()
+    completed: list[ToolCompleted] = []
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry, parallel_limit=4).run(
+            _request(), cancel_event=cancel, on_tool_completed=on_completed
+        )
+    )
+    await asyncio.wait_for(slow_started.wait(), 1.0)
+    await asyncio.sleep(0.05)  # 让 failing 的异常先转成结果
+    cancel.set()
+    with pytest.raises(RunnerCancelled):
+        await asyncio.wait_for(task, 1.0)
+    assert slow_cleaned.is_set()
+    assert [(item.tool_call_id, item.status) for item in completed] == [("c1", "ERROR")]
+    assert "RuntimeError: tool boom" in completed[0].content
+
+
+async def test_parallel_cancel_does_not_swallow_non_cancellation_exception() -> None:
+    class _FatalToolAbort(BaseException):
+        pass
+
+    slow_started = asyncio.Event()
+    slow_cleaned = asyncio.Event()
+    release_fatal = asyncio.Event()
+
+    async def fatal(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        await release_fatal.wait()
+        raise _FatalToolAbort("real failure")
+
+    async def slow(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        slow_started.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.05)
+            slow_cleaned.set()
+        return ToolResult("late")
+
+    registry = ToolRegistry()
+    for name, handler in (("fatal", fatal), ("slow", slow)):
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                effect=ToolEffect.READ,
+                handler=handler,
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=lambda arguments, name=name: name,
+            )
+        )
+    provider = ScriptedModelProvider([_multi_tool_call(("c1", "fatal"), ("c2", "slow"))])
+    cancel = asyncio.Event()
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry, parallel_limit=4).run(
+            _request(), cancel_event=cancel
+        )
+    )
+    await asyncio.wait_for(slow_started.wait(), 1.0)
+    cancel.set()
+    release_fatal.set()
+    with pytest.raises(_FatalToolAbort) as caught:
+        await asyncio.wait_for(task, 1.0)
+    assert str(caught.value) == "real failure"
+    assert slow_cleaned.is_set()
+
+
 async def test_asyncio_cancellation_propagates() -> None:
     entered = asyncio.Event()
 

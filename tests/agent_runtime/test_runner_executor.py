@@ -21,7 +21,7 @@ from muad_agent_core.prompt import (
     prompt_skill,
     render_skill_entry,
 )
-from muad_agent_core.tools import ToolRegistry
+from muad_agent_core.tools import ToolConcurrency, ToolRegistry
 from muad_agent_runtime.api.deps import get_executor_factory
 from muad_agent_runtime.application.executor import (
     AgentRunnerExecutor,
@@ -567,5 +567,91 @@ async def test_cancel_event_aborts_inflight_tool_without_tool_completed(
     cancelled["value"] = True
     events = await asyncio.wait_for(task, 2.0)
     assert aborted.is_set()
+    assert provider.calls == 1
+    assert not any(event.type == "tool.completed" for event in events)
+
+
+@pytest.mark.unit
+async def test_parallel_cancel_event_aborts_all_tools_without_exception_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolResult
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.01)
+    started = {"one": asyncio.Event(), "two": asyncio.Event()}
+    cleaned = {"one": asyncio.Event(), "two": asyncio.Event()}
+    cancelled = {"value": False}
+
+    async def is_cancel_requested() -> bool:
+        return cancelled["value"]
+
+    def slow_handler(name: str, delay: float):
+        async def slow(arguments: Any, *, call: Any) -> ToolResult:
+            started[name].set()
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(delay)
+                cleaned[name].set()
+            return ToolResult("late")
+
+        return slow
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(
+                    ModelToolCall(id="slow-1", name="one", arguments={}),
+                    ModelToolCall(id="slow-2", name="two", arguments={}),
+                ),
+            )
+
+    registry = ToolRegistry()
+    for name, delay in (("one", 0.01), ("two", 0.15)):
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=name,
+                input_schema={"type": "object"},
+                effect=ToolEffect.READ,
+                handler=slow_handler(name, delay),
+                concurrency=ToolConcurrency.PARALLEL_READ,
+                resource_key=lambda arguments, name=name: name,
+            )
+        )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="demo", revision=1, instructions="be helpful"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=is_cancel_requested,
+    )
+    provider = ToolProvider()
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=provider, registry=registry, parallel_limit=4),
+        request=request,
+    )
+
+    async def consume() -> list[Any]:
+        return [event async for event in executor.run()]
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(
+        asyncio.gather(started["one"].wait(), started["two"].wait()), 1.0
+    )
+    cancelled["value"] = True
+    events = await asyncio.wait_for(task, 2.0)
+    assert cleaned["one"].is_set() and cleaned["two"].is_set()
     assert provider.calls == 1
     assert not any(event.type == "tool.completed" for event in events)
