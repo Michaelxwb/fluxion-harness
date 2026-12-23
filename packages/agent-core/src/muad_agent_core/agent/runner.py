@@ -441,6 +441,14 @@ class _BatchResult:
     error: BaseException | None = None
 
 
+class _OuterCancelled(asyncio.CancelledError):
+    """外层任务被取消时，携带取消清理中已确认的工具结果，收口后再传播取消。"""
+
+    def __init__(self, outcome: _CallOutcome | None = None) -> None:
+        self.outcome = outcome
+        super().__init__()
+
+
 def _failure_state_of(state: AgentRunState) -> FailureState:
     return FailureState(
         last_failure=state["last_failure"],
@@ -1122,11 +1130,17 @@ class AgentRunner:
             for index, item in enumerate(prepared):
                 try:
                     outcomes[index] = await self._run_prepared(state, item)
+                except asyncio.CancelledError as exc:
+                    if isinstance(exc, _OuterCancelled) and exc.outcome is not None:
+                        outcomes[index] = exc.outcome
+                    return _BatchResult(tuple(outcomes), error=exc)
                 except RunnerCancelled:
                     return _BatchResult(tuple(outcomes), cancelled=True)
                 except Exception as exc:
                     return _BatchResult(tuple(outcomes), error=exc)
-            return _BatchResult(tuple(outcomes))
+            return _BatchResult(
+                tuple(outcomes), cancelled=self._is_cancel_requested(state)
+            )
         return await self._run_concurrently(state, prepared)
 
     async def _run_concurrently(
@@ -1144,13 +1158,22 @@ class AgentRunner:
             async with semaphore:
                 if self._is_cancel_requested(state):
                     raise RunnerCancelled("run cancelled before parallel tool dispatch")
-                outcomes[index] = await self._run_prepared(state, item)
+                try:
+                    outcomes[index] = await self._run_prepared(state, item)
+                except _OuterCancelled as exc:
+                    if exc.outcome is not None:
+                        outcomes[index] = exc.outcome
+                    raise
 
         pending = {
             asyncio.create_task(run(index, item))
             for index, item in enumerate(prepared)
         }
-        errors = await self._collect_parallel_tasks(pending, state["cancel_event"])
+        errors, outer_cancelled = await self._collect_parallel_tasks(
+            pending, state["cancel_event"]
+        )
+        if outer_cancelled is not None:
+            return _BatchResult(tuple(outcomes), error=outer_cancelled)
         real_errors = [item for item in errors if not isinstance(item, RunnerCancelled)]
         cancelled = self._is_cancel_requested(state) or any(
             isinstance(item, RunnerCancelled) for item in errors
@@ -1161,7 +1184,7 @@ class AgentRunner:
 
     async def _collect_parallel_tasks(
         self, pending: set[asyncio.Task[None]], cancel_event: asyncio.Event | None
-    ) -> list[BaseException]:
+    ) -> tuple[list[BaseException], BaseException | None]:
         errors: list[BaseException] = []
         aborted = False
         try:
@@ -1190,12 +1213,12 @@ class AgentRunner:
                     for task in pending:
                         task.cancel()
                     aborted = True
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            raise
-        return errors
+            return errors, exc
+        return errors, None
 
     @staticmethod
     def _parallel_error(errors: list[BaseException]) -> BaseException | None:
@@ -1324,11 +1347,18 @@ class AgentRunner:
                 # 没有持久 prepared 事实就不得发生外部执行。
                 return self._exception_outcome(prepared.call, exc)
         outcome = await self._invoke_prepared_cancellable(state, item, prepared)
-        if (not effectful or outcome.outcome.control.outcome_known) and await self._wait_for_tool_retry(
-            state, outcome.outcome
-        ):
-            state["tool_calls_used"] += 1
-            return await self._invoke_prepared_cancellable(state, item, prepared)
+        if self._is_cancel_requested(state):
+            return outcome
+        if not effectful or outcome.outcome.control.outcome_known:
+            try:
+                retry = await self._wait_for_tool_retry(state, outcome.outcome)
+            except RunnerCancelled:
+                return outcome
+            except asyncio.CancelledError:
+                raise _OuterCancelled(outcome) from None
+            if retry:
+                state["tool_calls_used"] += 1
+                return await self._invoke_prepared_cancellable(state, item, prepared)
         return outcome
 
     async def _invoke_prepared_cancellable(
@@ -1345,25 +1375,35 @@ class AgentRunner:
         call = asyncio.create_task(self._invoke_prepared(item, prepared))
         cancelled = asyncio.create_task(cancel_event.wait())
         try:
-            done, _ = await asyncio.wait(
-                {call, cancelled}, return_when=asyncio.FIRST_COMPLETED
-            )
+            try:
+                done, _ = await asyncio.wait(
+                    {call, cancelled}, return_when=asyncio.FIRST_COMPLETED
+                )
+            except asyncio.CancelledError:
+                outcome, _ = await self._cancel_tool_call(call, prepared=prepared)
+                raise _OuterCancelled(outcome) from None
             if call in done:
                 return call.result()
-            await self._cancel_tool_call(call)
+            outcome, outer_cancelled = await self._cancel_tool_call(
+                call, prepared=prepared
+            )
+            if outer_cancelled:
+                raise _OuterCancelled(outcome)
+            if outcome is not None:
+                return outcome
             raise RunnerCancelled("run cancelled during tool call")
-        except asyncio.CancelledError:
-            await self._cancel_tool_call(call)
-            raise
         finally:
             if not cancelled.done():
                 cancelled.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await cancelled
             if not call.done():
-                await self._cancel_tool_call(call)
+                await self._cancel_tool_call(call, prepared=prepared)
 
-    async def _cancel_tool_call(self, call: asyncio.Task[_CallOutcome]) -> None:
+    async def _cancel_tool_call(
+        self, call: asyncio.Task[_CallOutcome], *, prepared: PreparedCall | None = None
+    ) -> tuple[_CallOutcome | None, bool]:
+        outer_cancelled = False
         if not call.done():
             call.cancel()
         while not call.done():
@@ -1372,11 +1412,58 @@ class AgentRunner:
             except asyncio.CancelledError:
                 if call.done():
                     break
-            except Exception:
+                outer_cancelled = True
+            except BaseException:
                 break
-        if call.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                call.result()
+        if not call.done():
+            return None, outer_cancelled
+        tool_call_id = prepared.call.call_id if prepared is not None else None
+        tool_name = prepared.call.name if prepared is not None else None
+        try:
+            outcome = call.result()
+        except asyncio.CancelledError:
+            return None, outer_cancelled
+        except Exception as exc:
+            logger.warning(
+                "tool_cancel_cleanup_failed",
+                extra={
+                    "tool_call_id": tool_call_id,
+                    "tool": tool_name,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            if prepared is None:
+                return None, outer_cancelled
+            return (
+                self._exception_outcome(
+                    prepared.call,
+                    exc,
+                    handler_entered=is_effectful(
+                        prepared.effect, prepared.retry_safety.value
+                    ),
+                ),
+                outer_cancelled,
+            )
+        except BaseException as exc:
+            logger.warning(
+                "tool_cancel_cleanup_failed",
+                extra={
+                    "tool_call_id": tool_call_id,
+                    "tool": tool_name,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return None, outer_cancelled
+        if outcome.status == "ERROR":
+            logger.warning(
+                "tool_cancel_result_failed",
+                extra={
+                    "tool_call_id": tool_call_id,
+                    "tool": tool_name,
+                    "error_type": outcome.outcome.error_code or "TOOL_ERROR",
+                },
+            )
+        return outcome, outer_cancelled
 
     async def _invoke_prepared(self, item: RunnableToolCall, prepared: PreparedCall) -> _CallOutcome:
         try:
