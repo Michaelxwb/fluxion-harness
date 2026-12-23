@@ -227,6 +227,8 @@ TOOL_COMPLETED_EVENT = "tool.completed"
 # 一个 assistant 回合（含 tool_calls 与思维链）原样落库；历史重建靠它产出**合法**的消息序列
 ASSISTANT_TURN_EVENT = "assistant.turn"
 CANCEL_POLL_INTERVAL_SEC = 1.0
+#: 取消探测持续异常时的有界退避倍率上限（相对正常轮询间隔），避免 DB 故障期间放大查询压力。
+CANCEL_POLL_BACKOFF_MAX_FACTOR = 32
 #: 事件队列轮询节拍（秒）：也是增量时间窗口刷新的**最大等待粒度**（到界即提前醒来落库）。
 QUEUE_POLL_SEC = 0.05
 # 内容投递类工具（`externalizable_result=False`）的内联上限：**不是无限直通**。
@@ -1252,11 +1254,31 @@ class AgentRunnerExecutor:
         return catalog
 
     async def _poll_cancel(self, cancelled: asyncio.Event) -> None:
+        failures = 0
         while not cancelled.is_set():
-            if await self._request.is_cancel_requested():
-                cancelled.set()
-                return
-            await asyncio.sleep(CANCEL_POLL_INTERVAL_SEC)
+            try:
+                if await self._request.is_cancel_requested():
+                    cancelled.set()
+                    return
+            except Exception as exc:  # noqa: BLE001 —— 瞬时探测失败立即告警，有界退避后继续探测
+                failures += 1
+                context = self._request.run_context
+                logger.warning(
+                    "cancel_probe_failed",
+                    extra={
+                        "run_id": str(context.run_id) if context is not None else None,
+                        "error_type": type(exc).__name__,
+                        "consecutive_failures": failures,
+                    },
+                )
+                delay = CANCEL_POLL_INTERVAL_SEC * min(
+                    1 << min(failures - 1, 16),
+                    CANCEL_POLL_BACKOFF_MAX_FACTOR,
+                )
+            else:
+                failures = 0
+                delay = CANCEL_POLL_INTERVAL_SEC
+            await asyncio.sleep(delay)
 
 
 class ModelAttemptLedger:

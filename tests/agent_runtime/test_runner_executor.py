@@ -966,3 +966,188 @@ async def test_cancel_probe_failure_still_cancels_cleans_and_preserves_cancel() 
             consumer.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await consumer
+
+
+def _probe_executor(probe: Any, *, name: str) -> AgentRunnerExecutor:
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key=name, revision=1, instructions="help"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=probe,
+    )
+    return AgentRunnerExecutor(
+        runner=AgentRunner(provider=StaticProvider(content="ok"), registry=ToolRegistry()),
+        request=request,
+    )
+
+
+@pytest.mark.unit
+async def test_cancel_probe_transient_failure_recovers_and_cancels_inflight_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolResult
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.02)
+    entered, failed, aborted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    state = {"cancelled": False, "calls": 0}
+
+    async def is_cancel_requested() -> bool:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            failed.set()
+            raise RuntimeError("transient-cancel-probe-db-error")
+        return bool(state["cancelled"])
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        del arguments, call
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            aborted.set()
+        return ToolResult("late")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-recover", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="probe-recover", revision=1, instructions="help"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=is_cancel_requested,
+    )
+    provider = ToolProvider()
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=provider, registry=registry), request=request
+    )
+
+    async def consume() -> list[Any]:
+        return [event async for event in executor.run()]
+
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(entered.wait(), 2.0)
+        await asyncio.wait_for(failed.wait(), 2.0)
+        for _ in range(50):
+            if "cancel_probe_failed" in caplog.text:
+                break
+            await asyncio.sleep(0.01)
+        assert "cancel_probe_failed" in caplog.text
+        assert not aborted.is_set()
+        state["cancelled"] = True
+        events = await asyncio.wait_for(task, 2.0)
+    assert aborted.is_set()
+    assert state["calls"] >= 2
+    assert provider.calls == 1
+    assert not any(event.type == "tool.completed" for event in events)
+
+
+@pytest.mark.unit
+async def test_poll_cancel_continuous_failures_backoff_and_recover(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+
+    real_sleep = asyncio.sleep
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_BACKOFF_MAX_FACTOR", 4)
+    monkeypatch.setattr(executor_module.asyncio, "sleep", fake_sleep)
+    calls = 0
+
+    async def is_cancel_requested() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls <= 6:
+            raise RuntimeError("db-down")
+        return True
+
+    executor = _probe_executor(is_cancel_requested, name="probe-backoff")
+    cancelled = asyncio.Event()
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        task = asyncio.create_task(executor._poll_cancel(cancelled))
+        done, _ = await asyncio.wait({task}, timeout=1.0)
+        assert task in done
+        await task
+    assert cancelled.is_set()
+    assert calls == 7
+    assert delays == pytest.approx([0.01, 0.02, 0.04, 0.04, 0.04, 0.04])
+    warnings = [r for r in caplog.records if "cancel_probe_failed" in r.getMessage()]
+    assert len(warnings) == 6
+
+
+@pytest.mark.unit
+async def test_poll_cancel_propagates_cancelled_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def is_cancel_requested() -> bool:
+        raise asyncio.CancelledError("probe-cancelled")
+
+    executor = _probe_executor(is_cancel_requested, name="probe-cancelled")
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await executor._poll_cancel(asyncio.Event())
+    assert str(caught.value) == "probe-cancelled"
+    assert "cancel_probe_failed" not in caplog.text
+
+
+@pytest.mark.unit
+async def test_poll_cancel_cancellation_during_backoff_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+
+    real_sleep = asyncio.sleep
+    sleeping = asyncio.Event()
+
+    async def observed_sleep(delay: float) -> None:
+        sleeping.set()
+        await real_sleep(delay)
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 5.0)
+    monkeypatch.setattr(executor_module.asyncio, "sleep", observed_sleep)
+
+    async def is_cancel_requested() -> bool:
+        raise RuntimeError("db-down")
+
+    executor = _probe_executor(is_cancel_requested, name="probe-backoff-cancel")
+    with caplog.at_level(logging.WARNING, logger="muad_agent_runtime.application.executor"):
+        poller = asyncio.create_task(executor._poll_cancel(asyncio.Event()))
+        await asyncio.wait_for(sleeping.wait(), 1.0)
+        poller.cancel("cleanup-cancel")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await poller
+    assert str(caught.value) == "cleanup-cancel"
+    assert len([r for r in caplog.records if "cancel_probe_failed" in r.getMessage()]) == 1
