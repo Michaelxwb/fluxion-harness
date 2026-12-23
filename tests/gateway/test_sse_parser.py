@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
+import pytest
 from muad_im_gateway.application.sse import SseEvent, iter_sse_events
 
 B114_RUN_ID = "run-b114"
@@ -122,6 +123,30 @@ async def test_b114_preserves_envelope_fields_and_inner_data() -> None:
     }
     assert created.data["resumed"] is True
     assert events[1].data == {"delta": "你"}
+
+
+@pytest.mark.unit
+async def test_reply_locale_is_a_sequenced_internal_frame() -> None:
+    frame = _envelope_frame("run.reply_locale", {"reply_locale": "en-US"}, seq=8)
+    raw = frame + frame + _envelope_frame("message.delta", {"delta": "甲.pdf"}, seq=9)
+    chunks = _lines(*(raw[i : i + 9] for i in range(0, len(raw), 9)))
+    events = [event async for event in iter_sse_events(chunks)]
+    assert events == [
+        SseEvent("run.reply_locale", {"reply_locale": "en-US"}, B114_RUN_ID, 8, B114_TIMESTAMP),
+        SseEvent("message.delta", {"delta": "甲.pdf"}, B114_RUN_ID, 9, B114_TIMESTAMP),
+    ]
+
+
+@pytest.mark.unit
+async def test_unrelated_locale_cannot_displace_current_run_frames() -> None:
+    frames = [
+        _envelope_frame("run.created", {}, seq=1),
+        _envelope_frame("run.reply_locale", {"reply_locale": "zh-CN"}, seq=98, run_id="other"),
+        _envelope_frame("run.reply_locale", {"reply_locale": "en-US"}, seq=2),
+        _envelope_frame("model.started", {}, seq=3),
+    ]
+    events = [event async for event in iter_sse_events(_lines(*frames))]
+    assert [event.seq for event in events if event.run_id == B114_RUN_ID] == [1, 2, 3]
 
 
 async def test_b114_seq_is_strictly_monotonic_and_repeats_are_dropped() -> None:

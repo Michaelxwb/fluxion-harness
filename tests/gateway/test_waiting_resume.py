@@ -12,6 +12,7 @@ import json
 from contextlib import suppress
 from typing import Any
 
+import pytest
 from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
 from muad_api.catalog import MessageCatalog
 from muad_contracts import DeliveryRouteInput
@@ -21,6 +22,7 @@ from muad_im_gateway.application.sse import SseEvent, iter_sse_events
 from muad_im_gateway.channels.base import ChannelAdapterUnavailable
 from muad_im_gateway.channels.fake import FakeChannelAdapter
 from muad_im_gateway.infrastructure.dedupe import InMemoryDedupeStore
+from test_inbound import _LocaleSettingsClient
 
 WAITING_TEXT = "等待任务结果"
 BROKEN_STREAM_TEXT = "服务暂时中断，请重发消息"
@@ -90,6 +92,9 @@ def _pipeline(
     *,
     dedupe: InMemoryDedupeStore | None = None,
     attempts: int = 0,
+    entry_locale: str | None = None,
+    tenant_id: str = "tenant-waiting",
+    flush_interval: float = 0.0,
 ) -> InboundPipeline:
     console = FakeConsoleClient()
     console.resolve_response = resolved_response()
@@ -98,8 +103,9 @@ def _pipeline(
         console=console,
         runtime=runtime,
         catalog=catalog,
-        tenant_id="tenant-waiting",
-        delta_flush_interval_sec=0.0,
+        tenant_id=tenant_id,
+        settings_client=_LocaleSettingsClient(entry_locale) if entry_locale else None,
+        delta_flush_interval_sec=flush_interval,
         runtime_reconnect_attempts=attempts,
         runtime_reconnect_delay_sec=0.0,
     )
@@ -259,6 +265,116 @@ async def test_broken_stream_reconnects_from_confirmed_seq_without_creating_run(
     assert len(runtime.run_requests) == 1, "重连不得重复 POST 创建 Run"
     assert session.finished == 1
     assert "恢复答案" in "".join(session.streamed)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cut", [1, 2])
+@pytest.mark.parametrize(
+    "entry, decided, thinking, waiting, broken",
+    [
+        ("en-US", "zh-CN", "思考中", WAITING_TEXT, BROKEN_STREAM_TEXT),
+        (
+            "zh-CN", "en-US", "Thinking", "Waiting for task result",
+            "The service was interrupted. Please resend your message.",
+        ),
+    ],
+)
+async def test_reply_locale_survives_reconnect_and_tool_resume(
+    catalog: MessageCatalog, cut: int, entry: str, decided: str,
+    thinking: str, waiting: str, broken: str,
+) -> None:
+    events = [
+        SseEvent("run.created", {}, run_id="same", seq=1),
+        SseEvent("run.reply_locale", {"reply_locale": decided}, run_id="same", seq=2),
+    ]
+    runtime = FakeRuntimeClient(events[:cut])
+    runtime.reconnect_events = [
+        *events[cut:],
+        events[1],
+        SseEvent("run.reply_locale", {"reply_locale": entry}, run_id="same", seq=3),
+        SseEvent("model.started", {"reply_locale": entry}, seq=4),
+        SseEvent("tool.started", {"tool_call_id": "c1"}, seq=5),
+        SseEvent("run.waiting_tool", {}, seq=6),
+        SseEvent("run.resumed", {}, seq=7),
+        SseEvent("message.delta", {"delta": "File: "}, seq=8),
+        SseEvent("message.delta", {"delta": "客户甲.xlsx"}, seq=9),
+    ]
+    session = RecordingSession()
+    pipeline = _pipeline(catalog, runtime, attempts=1, entry_locale=entry)
+    assert await pipeline.handle(SessionAdapter(session), make_envelope("3"))
+    assert runtime.open_calls == [("same", cut)]
+    assert len(runtime.run_requests) == 1
+    assert thinking in session.statuses[2] and waiting in session.statuses[4]
+    assert len(session.statuses) == 7  # 两次准备、思考、执行、等待、接续、失败
+    assert session.streamed == ["File: ", "客户甲.xlsx"]
+    assert session.texts == [broken]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("decided", [False, True])
+async def test_only_first_valid_bound_locale_drives_model_free_receipts(
+    catalog: MessageCatalog, decided: bool,
+) -> None:
+    zh: dict[str, Any] = {"reply_locale": "zh-CN"}
+    events = [
+        SseEvent("run.created", zh, run_id="same", seq=1),
+        SseEvent("run.reply_locale", zh, run_id="foreign", seq=99),
+        SseEvent("run.reply_locale", zh, seq=98),
+        SseEvent("run.reply_locale", zh, run_id="same", seq=1),
+    ]
+    if decided:
+        events.append(SseEvent("run.reply_locale", zh, run_id="same", seq=2))
+    invalid: list[dict[str, Any]] = [
+        {}, {"reply_locale": ""}, {"reply_locale": "fr-FR"}, {"reply_locale": None}
+    ]
+    events.extend(
+        SseEvent("run.reply_locale", data, run_id="same", seq=seq)
+        for seq, data in enumerate(invalid, start=3)
+    )
+    events.append(SseEvent("task.accepted", zh, run_id="same", seq=7))
+    session = RecordingSession()
+    pipeline = _pipeline(catalog, FakeRuntimeClient(events), entry_locale="en-US")
+    assert await pipeline.handle(SessionAdapter(session), make_envelope("3"))
+    expected = (
+        "任务已受理，完成后会通知你" if decided
+        else "Task accepted. You will be notified when it finishes."
+    )
+    assert session.texts == [expected]
+    assert session.streamed == []
+
+
+@pytest.mark.unit
+async def test_parallel_tenants_and_followups_do_not_share_language_or_drop_buffered_deltas(
+    catalog: MessageCatalog,
+) -> None:
+    async def submit_twice(tenant: str, entry: str, first: str) -> list[str]:
+        runtime = FakeRuntimeClient()
+        pipeline = _pipeline(
+            catalog, runtime, entry_locale=entry, tenant_id=tenant, flush_interval=60,
+        )
+        receipts = []
+        for offset, locale in ((0, first), (5, entry)):
+            runtime.events = [
+                SseEvent("run.created", {}, run_id="same", seq=offset + 1),
+                SseEvent("message.delta", {"delta": "客户甲"}, seq=offset + 2),
+                SseEvent("run.reply_locale", {"reply_locale": locale}, "same", offset + 3),
+                SseEvent("message.delta", {"delta": " - OK"}, seq=offset + 4),
+                SseEvent("task.accepted", {}, seq=offset + 5),
+            ]
+            session = RecordingSession()
+            envelope = make_envelope("3", message_id=f"msg-{offset}")
+            assert await pipeline.handle(SessionAdapter(session), envelope)
+            assert session.streamed == ["客户甲 - OK"]
+            receipts.extend(session.texts)
+        assert runtime.run_keys == ["msg-0", "msg-5"]
+        return receipts
+
+    en = "Task accepted. You will be notified when it finishes."
+    zh = "任务已受理，完成后会通知你"
+    assert await asyncio.gather(
+        submit_twice("tenant-a", "en-US", "zh-CN"),
+        submit_twice("tenant-b", "zh-CN", "en-US"),
+    ) == [[zh, en], [en, zh]]
 
 
 async def test_reconnect_exhaustion_reports_broken_stream_once(catalog: MessageCatalog) -> None:

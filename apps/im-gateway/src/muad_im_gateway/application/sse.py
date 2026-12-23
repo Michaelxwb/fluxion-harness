@@ -24,6 +24,7 @@ logger = get_logger(__name__)
 KNOWN_EVENT_TYPES = frozenset(
     {
         "run.created",
+        "run.reply_locale",
         "model.started",
         "model.completed",
         "message.delta",
@@ -113,7 +114,7 @@ def _build_event(event_type: str, data_lines: list[str]) -> SseEvent | None:
         return _known_event(event_type, data=payload)
     # 封套字段非法按错误帧显式记录并丢弃（不污染 seq 判定与流状态）
     seq = payload.get("seq")
-    if seq is not None and not isinstance(seq, int):
+    if seq is not None and type(seq) is not int:
         logger.warning("sse_invalid_envelope event_type=%s field=seq", event_type)
         return None
     inner = payload.get("data")
@@ -158,25 +159,26 @@ class _FrameBuilder:
 
 
 class _SeqGuard:
-    """seq 严格单调：重复/乱序帧不重复输出（无 seq 的合成帧不参与判定）。"""
+    """同一 Run 的 seq 严格单调，异 Run 的异常帧不能挤掉当前回复后续帧。"""
 
     def __init__(self) -> None:
-        self._last_seq: int | None = None
+        self._last_seq: dict[str | None, int] = {}
 
     def accept(self, event: SseEvent | None) -> SseEvent | None:
         if event is None:
             return None
         if event.seq is None:
             return event
-        if self._last_seq is not None and event.seq <= self._last_seq:
+        last_seq = self._last_seq.get(event.run_id)
+        if last_seq is not None and event.seq <= last_seq:
             logger.warning(
                 "sse_out_of_order_dropped type=%s seq=%s last_seq=%s",
                 event.type,
                 event.seq,
-                self._last_seq,
+                last_seq,
             )
             return None
-        self._last_seq = event.seq
+        self._last_seq[event.run_id] = event.seq
         return event
 
 

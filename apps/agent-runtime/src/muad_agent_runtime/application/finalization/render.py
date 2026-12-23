@@ -71,22 +71,6 @@ def render_finalization(
     return "\n".join(lines)
 
 
-def disclosure_locale(text: str, *, fallback: str | None = "zh-CN") -> str:
-    """Choose the deterministic failure note's language from the visible reply.
-
-    A model may switch language because the current user message asked for it;
-    the host-appended note must not contradict the body with the platform default.
-    Clearly mixed/ambiguous bodies keep the frozen run/default locale.
-    """
-    cjk = sum(1 for char in text if 0x4E00 <= ord(char) <= 0x9FFF)
-    latin = sum(1 for char in text if char.isascii() and char.isalpha())
-    if cjk >= 8 and latin <= cjk * 2:
-        return "zh-CN"
-    if latin >= 40 and cjk * 10 <= latin:
-        return "en-US"
-    return fallback or "zh-CN"
-
-
 def render_pending_failure(facts: FinalizationFacts, *, locale: str | None = "zh-CN") -> str:
     """正常完成但仍有未解决失败时，只披露用户能理解的具体原因。"""
     zh = _is_chinese(locale)

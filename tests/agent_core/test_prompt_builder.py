@@ -1,6 +1,7 @@
 import dataclasses
 import uuid
 
+import pytest
 from muad_agent_core.prompt import (
     CATALOG_TRUNCATED_NOTE,
     MAX_CATALOG_BYTES,
@@ -73,6 +74,19 @@ def test_reply_language_section_sits_between_instructions_and_skills() -> None:
         < prompt.index("## Reply language")
         < prompt.index("## Available skills")
     ), prompt
+
+
+@pytest.mark.parametrize(("locale", "language"), [("en-US", "English"), ("zh-CN", "Chinese")])
+def test_frozen_submission_language_covers_the_entire_turn(locale: str, language: str) -> None:
+    prompt = DefaultPromptBuilder().build(
+        instructions="base", skills=(), reply_locale=locale, reply_locale_fixed=True
+    )
+    assert prompt.count("## Reply language") == 1
+    assert f"Use {language} ({locale})" in prompt
+    assert "by default" not in prompt
+    assert "overrides this default" not in prompt
+    for scope in ("acknowledgments", "progress", "questions", "errors", "conclusions"):
+        assert scope in prompt
 
 
 def test_unknown_reply_locale_falls_back_to_chinese() -> None:
