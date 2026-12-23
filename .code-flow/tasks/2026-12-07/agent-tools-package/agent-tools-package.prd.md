@@ -2,6 +2,8 @@
 
 2026-12-12 · v0.2 · 范围调整，待评审
 
+> **范围承接说明（2026-12-23）**：附件读取工具（`read_attachment`、`view_image`，含图片误读引导）的统一已由 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 承接，实现落点为 `packages/agent-tools/src/muad_agent_tools/shared/attachments.py`；本文其余工具迁移、同名契约统一与定时任务增强范围不变，实施与任务拆解时不再重复纳入附件读取工具。
+
 ## 第一原则
 
 **用户功能和体验不退化。** 用户已有的正常操作、存量任务和执行结果应持续可用。对本期范围内已确认的功能缺陷或体验问题，在本需求内统一优化所有受影响的入口。若下文的行为保持要求与已确认的优化冲突，以本原则为准。
@@ -32,7 +34,7 @@
 | 08 能力不可用 | 创建、预览时指出后台用不了的工具，提示与实际可用能力一致 | 若新校验会阻止已有计划执行、编辑或恢复 |
 | 09 技能搜索 | 在授权范围内统一名称、描述、平台和多词搜索，保留精确命中和结果预算 | 无 |
 | 10 执行时限 | 说明各执行方式实际生效的时限，保留现有总期限 | 让原本可完成的任务提前中止，或拒绝原可提交的调用 |
-| 11 图片与长文本 | 图片误读时引导查看，超长行可完整续读，保留权限校验及行游标 | 无 |
+| 11 图片与长文本 | 图片误读时引导查看（附件读图部分已由 A09 承接，不在本期），超长行可完整续读，保留权限校验及行游标 | 无 |
 
 ## 背景与目标
 
@@ -93,7 +95,7 @@ Runtime 和 Worker 分别实现了执行、Skill 读取、附件和任务查询�
 - `execute`：一个定义工厂 + capability 裁剪；纯搬迁阶段各宿主 schema 逐字不变，逻辑只有一套；
 - `list_tasks` 统一为 `status/page/page_size`，`get_task` 共享参数和 DTO；
 - `read_skill_resource` 保留 `offset_line/limit_lines` 和 `next_offset_line`。
-- `read_attachment` 共享 `AttachmentResolver`，Runtime 的抽取/缓存留在 adapter/实例，不做模块级全局缓存；
+- ~~`read_attachment` 共享 `AttachmentResolver`，Runtime 的抽取/缓存留在 adapter/实例，不做模块级全局缓存~~（已由 A09 承接，不在本期实施）；
 - 定时任务感知增强放在最后阶段，和本需求一起改；
 - `blocked` 不暂停计划。成功条件满足且没有显式 `record_result` 时保留默认 `done`，增加告警日志和指标。
 
@@ -149,7 +151,7 @@ Runtime 和 Worker 分别实现了执行、Skill 读取、附件和任务查询�
 | 阶段 | 内容 | 门禁 |
 |---|---|---|
 | 0 | 只读盘点、契约/调用链/测试/性能基线 | 基线报告评审通过 |
-| 1 | 复用已有时间工具，合并附件读图与 Skill 目录读取的重复实现 | 纯搬迁 diff 为空 |
+| 1 | 复用已有时间工具，合并 Skill 目录读取的重复实现（附件读图已由 A09 承接，不在本期） | 纯搬迁 diff 为空 |
 | 2 | 搬迁 Runtime-only：artifact/archive/draft/schedule/memory | 纯搬迁 diff 为空 |
 | 3 | 搬迁 Worker-only：`record_result`、Worker task query | 纯搬迁 diff 为空 |
 | 4 | 同名契约统一：`list_tasks`/`get_task`/`read_skill_resource`/`execute` | 模型可见 diff 单独审批 + 回归 |
@@ -169,7 +171,7 @@ Runtime 和 Worker 分别实现了执行、Skill 读取、附件和任务查询�
 | 规范 | 约束 |
 |---|---|
 | `arch/harness-arch#RULE-001` | `packages/*` 不依赖 app 模块；跨部署单元只走 HTTP 契约 |
-| `artifact/harness-skill#RULE-010` | `read_attachment`/`view_image` 由共享工具实现 |
+| `artifact/harness-skill#RULE-010` | `read_attachment`/`view_image` 由共享工具实现（由 A09 承接验收） |
 | `snapshot/harness-snapshot#RULE-snapshot-001` | 工具与材料随 Run/Task 冻结；配置变化只影响后续执行 |
 | `artifact/harness-skill#RULE-009` | `execute(target=...)` 是唯一执行入口，不存在隐藏别名 |
 | `worker/harness-worker#RULE-003` | 执行与投递分离，目标冻结。关联的唯一状态源表述与附件交付冲突，按后端设计 §6.4 修订 |

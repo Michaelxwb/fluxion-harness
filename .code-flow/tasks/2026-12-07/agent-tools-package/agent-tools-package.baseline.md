@@ -3,6 +3,8 @@
 2026-12-07 · v0.1 · 只读分析，未改代码
 >
 > 需求基线：[PRD](agent-tools-package.prd.md)
+>
+> 范围承接（2026-12-23）：本文为历史只读快照；其中附件读取工具（`read_attachment`/`view_image`）部分已由 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 承接，不在本需求实施。
 
 ## 1. 分析方法和范围
 

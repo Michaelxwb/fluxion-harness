@@ -8,6 +8,8 @@ design_template: full
 >
 > 后台人工交互与企微异常问答已移出本期。其余设计仍待结合[复核报告](agent-tools-package.review.md)评审。
 >
+> 范围承接（2026-12-23）：`read_attachment`/`view_image` 共享实现已移交 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md)；落点仍为本文 §2 的 `packages/agent-tools/src/muad_agent_tools/shared/attachments.py`，由 A09 实施，不在本需求排期。
+>
 > 需求：[PRD](agent-tools-package.prd.md)
 >
 > 基线：[Stage 0](agent-tools-package.baseline.md)
@@ -20,7 +22,7 @@ design_template: full
 
 1. 把内置工具统一到 `packages/agent-tools`（`muad_agent_tools`）；
 2. 按 capability/port 保留 Runtime/Worker 差异，纯搬迁行为不变；
-3. 同名工具统一：`execute` capability 裁剪、`list_tasks`/`get_task` 共享、`read_skill_resource` 分页、`read_attachment` 共享 resolver；
+3. 同名工具统一：`execute` capability 裁剪、`list_tasks`/`get_task` 共享、`read_skill_resource` 分页（`read_attachment`/`view_image` 已移交 A09）；
 4. 定时结果通知与投递失败处理，保留现有任务管理能力。
 5. 复用既有导出工具和端口。
 
@@ -42,7 +44,7 @@ packages/agent-tools/
     __init__.py
     ports.py
     shared/
-      attachments.py
+      attachments.py         # 由 A09 实施，不在本需求排期
       skills.py
       task_query.py
       execute.py
@@ -92,8 +94,8 @@ Runtime 和 Worker 沿用各自的注册入口，保持注册顺序和权限判�
 | 工具 | 方案 | 行为要求 |
 |---|---|---|
 | `current_time` | 复用已有共享实现 | 输出格式/时区逐字保留 |
-| `read_attachment` | 共享 handler + `AttachmentPort` | 保留核属、抽取、分页和实例缓存，图片误读时引导使用 `view_image`，验证原有错误处理和重试 |
-| `view_image` | 共享 handler | 输出图片消息，描述逐字保留 |
+| `read_attachment` | 已移交 A09，不在本期实施 | 验收见 agent-run-effectiveness A09 |
+| `view_image` | 已移交 A09，不在本期实施 | 验收见 agent-run-effectiveness A09 |
 | `load_skill` | 共享 handler + `SkillCatalogPort` | 截断/描述/`manifest` 逐字保留 |
 | `search_skills` | 共享 handler | 仅搜索已授权目录，统一键名、名称、描述、平台与多词匹配，保留精确命中、空查询、预算与截断提示 |
 | `read_skill_resource` | 共享 handler | 复用 `offset_line/limit_lines` 与 `next_offset_line`，超长行按预算续读，逐页拼接验证无重漏、无死循环 |

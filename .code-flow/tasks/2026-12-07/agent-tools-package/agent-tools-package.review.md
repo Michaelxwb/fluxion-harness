@@ -4,6 +4,8 @@
 
 [PRD](agent-tools-package.prd.md) · [后端设计](agent-tools-package.backend.design.md) · [原始基线](agent-tools-package.baseline.md)
 
+> 范围承接（2026-12-23）：附件读取工具（`read_attachment`/`view_image`）部分已由 [agent-run-effectiveness · A09](../../2026-12-23/agent-run-effectiveness/agent-run-effectiveness.prd.md) 承接；本文其余内容仍作为本需求复核记录。
+
 **本期统一优化明确改善体验的部分。** 可能影响后续执行、交付或已有用法的部分按 [PRD 体验清单](agent-tools-package.prd.md#体验优化与单独对齐) 逐项对齐。
 
 下文的 Runtime、Worker 分别指 `apps/agent-runtime/src/muad_agent_runtime`、`apps/agent-worker/src/muad_agent_worker`。代码路径相对这两个目录，包路径相对对应 Python 模块。
