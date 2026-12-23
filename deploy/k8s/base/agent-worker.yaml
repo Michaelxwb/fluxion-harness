@@ -53,6 +53,14 @@ spec:
                 secretKeyRef:
                   name: muad-external
                   key: INTERNAL_SERVICE_TOKEN
+            # 审核模型复核凭据：与 Runtime 同源同键，只从 Secret 注入。
+            # optional：未配置时 so 走纯规则模式（规则无结论即 unavailable，按 ON_UNAVAILABLE 收敛）。
+            - name: CMDINSPECT_LLM_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: muad-external
+                  key: CMDINSPECT_LLM_KEY
+                  optional: true
             # —— 启动预算（design §3.7「启动/部署配置（每进程）」）——
             # 只声明本进程**真实消费**的键（消费点见 infrastructure/http_clients.py 与
             # worker/service.py）；别的单元才建的池（stream/upload 属 Gateway、MCP 属 Runtime）不写。

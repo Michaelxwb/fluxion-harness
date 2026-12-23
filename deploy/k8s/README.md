@@ -25,6 +25,8 @@ uv run python scripts/check_agent_capacity_deployment.py
 kubectl apply -f deploy/k8s/base/namespace.yaml
 
 # 2) Secret：键名见 secret.example.yaml —— DATABASE_URL / REDIS_URL / INTERNAL_SERVICE_TOKEN
+#    后加的键（EXTERNAL_ASSERTION_PLATFORMS_JSON、CMDINSPECT_LLM_KEY 等）不在这里重建 Secret，
+#    一律对已有 Secret 用 patch 追加：见 docs/operations/adjudication-backend-integration.md §6.4.2
 kubectl -n muad create secret generic muad-external \
   --from-literal=DATABASE_URL='postgresql+asyncpg://muad:***@postgres:5432/muad' \
   --from-literal=REDIS_URL='redis://redis:6379/0' \

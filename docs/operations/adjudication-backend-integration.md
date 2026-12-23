@@ -1,8 +1,8 @@
 # 审核后端接入指南
 
 > **适用对象**：要把一个"命令审核能力"接入 fluxion 的开发者 / 集成方 / 运维（MCP 工具、内置函数、so 动态库等任意形态）。
-> **更新日期**：2026-12-10
-> **文档修订**：v1.2，以当前代码事实为准（新增任务通道审核开关 §6.7；审核核心迁至 agent-core 共享包）。
+> **更新日期**：2026-12-23
+> **文档修订**：v1.3，以当前代码事实为准（新增高危 skill 沙箱自检 §6.4.1、模型复核凭据写入 Secret §6.4.2；v1.2 起含任务通道审核开关 §6.7）。
 
 本文回答三件事：命令执行前**怎么过审核**、审核后端**怎么接**、审核配置**怎么在 docker / k8s 落地并验证**。
 
@@ -205,7 +205,7 @@ class AdjudicationVerdict:
 | 环境变量 | 作用 | 取值（默认加粗） |
 |---|---|---|
 | `CMDINSPECT_LLM_URL` | 模型复核端点（chat/completions 完整 URL）；**留空 = 纯规则模式**（规则无结论即 `unavailable`） | 空 |
-| `CMDINSPECT_LLM_KEY` | Bearer Key（自建内网网关可空） | 空 |
+| `CMDINSPECT_LLM_KEY` | Bearer Key（自建内网网关可空）；**只放 Secret，k8s 写法见 §6.4.2** | 空 |
 | `CMDINSPECT_LLM_MODEL` | 模型名 | 空 |
 | `CMDINSPECT_LLM_TIMEOUT` | 单次复核总超时（Go duration，如 `40s` / `2m`）；**须小于外层 `MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS`** | `40s` |
 | `CMDINSPECT_LLM_REASONING_EFFORT` | 推理强度 `low` / `medium` / `high` | 空（按 low） |
@@ -332,7 +332,7 @@ kubectl -n muad rollout restart deploy/muad-agent-runtime deploy/muad-agent-work
 4. 取判定 smoke：benign 命令 `allow`、`rm -rf /` 类 `block`、模糊命令 `review`。
 5. 迁移顺序：`migrate-job` 执行 `alembic upgrade head`，审核相关迁移在链尾（`0070 → 0071 → 0072`，单头 0072，见 §11）；两个需求同批上线时按此顺序最后应用。
 
-**凭据**：`CMDINSPECT_LLM_KEY` 只放 Secret（`deploy/k8s/base/secret.example.yaml` 已留位），不要放 ConfigMap。
+**凭据**：`CMDINSPECT_LLM_KEY` 只放 Secret，不要放 ConfigMap；具体写法见 §6.4.2。
 
 | 配置 | 落在哪 | 做法 |
 |---|---|---|
@@ -354,6 +354,23 @@ ConfigMap **不适合**承载 `.so`：它是二进制的，且单键有大小限
 | `skill-cache` | emptyDir | — | `/var/cache/muad/skills` | **每 Pod 独立，不共享**（RULE-skill-001 明确禁止改共享） |
 
 要点：两个 RWX PVC 的 `storageClassName` 在清单里是**注释状态**，需按环境填（如 `nfs-rwx` / `muad-nfs-public-provisoner`），否则 PVC 无法绑定；二者语义上是**数据卷**，把 so 塞进去虽可共享，但版本/可执行权限不好管，生产建议仍把 so 打进镜像。
+
+### 6.4.2 模型复核凭据（`CMDINSPECT_LLM_KEY`）写入 Secret
+
+`CMDINSPECT_LLM_KEY` 是 LLM 网关的 Bearer Key，只进 Secret，不进 ConfigMap。基础三键（`DATABASE_URL` / `REDIS_URL` / `INTERNAL_SERVICE_TOKEN`）仍由 README 第 2 步的 `create` 建，这个键对已有 Secret patch 追加就行——`stringData` 由 k8s 自动转 base64，`--type merge` 不动其它键：
+
+```bash
+kubectl -n muad patch secret muad-external --type merge \
+  -p '{"stringData":{"CMDINSPECT_LLM_KEY":"<LLM 网关签发的 Key>"}}'
+
+# 可选：解出来长度非 0 即可，不要打印值
+kubectl -n muad get secret muad-external \
+  -o jsonpath='{.data.CMDINSPECT_LLM_KEY}' | base64 -d | wc -c
+
+kubectl -n muad rollout restart deploy/muad-agent-runtime deploy/muad-agent-worker
+```
+
+两个 Deployment 已声明该键的 `secretKeyRef`（`optional: true`），重启后生效。不配也能启动：so 回落纯规则模式（规则无结论即 `unavailable`，再按 `MUAD_ADJUDICATION_ON_UNAVAILABLE` 收敛），症状是模糊命令拿不到模型结论，不是 CrashLoop。轮换同理：patch 新值 → 重启 → 再吊销旧 Key。外部平台因子 `EXTERNAL_ASSERTION_PLATFORMS_JSON` 是多行 JSON，才需要用 `build/INTRANET-K8S-DEPLOY.md` §1.2 的「写文件 + base64」方式（详见 `mssw-channel-deploy.md` §4.3）。
 
 ### 6.5 MCP 能力声明（Console 配置，非环境变量）
 
