@@ -394,6 +394,8 @@ class ExecutorRequest:
     credentials_client: CredentialsClient | None = None
     #: 失败路径读取当前 Skill invocation contract；只用于校验 allowed_values。
     resolve_client: ResolveClient | None = None
+    #: 消费者退出后仍把队列中已确认事件落成事实的宿主端口（Runtime→canonical_event；直构单测可为 None）。
+    persist_drained_events: Callable[[Sequence[ExecutorEvent]], Awaitable[None]] | None = None
 
 
 def execution_defaults_for(request: ExecutorRequest) -> ExecutionDefaults:
@@ -893,10 +895,16 @@ class AgentRunnerExecutor:
         egress: HostEgressExecution | None = None,
         cancel_event: asyncio.Event | None = None,
         event_port: _FlushableEventPort | None = None,
+        persist_drained_events: Callable[[Sequence[ExecutorEvent]], Awaitable[None]] | None = None,
     ) -> None:
         self._runner = runner
         self._request = request
         self._close = close
+        self._persist_drained_events = (
+            persist_drained_events
+            if persist_drained_events is not None
+            else request.persist_drained_events
+        )
         self._model_trace = model_trace
         self._memory = memory
         self._egress = egress
@@ -945,7 +953,8 @@ class AgentRunnerExecutor:
                     drainer.cancel()
                     await self._settle_task(drainer)
                 if self._close is not None:
-                    await self._close()
+                    close_task = asyncio.create_task(self._close())
+                    await self._settle_task(close_task)
 
     @staticmethod
     async def _settle_task(task: asyncio.Task[Any]) -> None:
@@ -960,12 +969,29 @@ class AgentRunnerExecutor:
         with contextlib.suppress(asyncio.CancelledError):
             task.result()
 
-    @staticmethod
-    async def _drain_event_queue(queue: asyncio.Queue[ExecutorEvent]) -> None:
-        """消费者已退出时释放事件入队方的 queue.join 等待，避免取消收口死锁。"""
+    async def _drain_event_queue(self, queue: asyncio.Queue[ExecutorEvent]) -> None:
+        """消费者已退出时持久化队列中未消费事件并确认 queue.join，再释放等待。"""
         while True:
-            await queue.get()
-            queue.task_done()
+            event = await queue.get()
+            batch: list[ExecutorEvent] = [event]
+            try:
+                if event.group_id is not None:
+                    while not batch[-1].group_last:
+                        batch.append(await queue.get())
+                if self._persist_drained_events is not None:
+                    try:
+                        await self._persist_drained_events(tuple(batch))
+                    except Exception as exc:  # noqa: BLE001 —— 收口不得因持久化失败再次阻塞/掩盖原取消
+                        logger.warning(
+                            "drained_events_persist_failed",
+                            extra={
+                                "event_types": sorted({item.type for item in batch}),
+                                "error_type": type(exc).__name__,
+                            },
+                        )
+            finally:
+                for _item in batch:
+                    queue.task_done()
 
     async def _consume_queue(
         self,
@@ -3258,6 +3284,7 @@ async def default_executor_factory(
             egress=egress,
             cancel_event=cancel_event,
             event_port=event_port,
+            persist_drained_events=request.persist_drained_events,
         )
     except BaseException:
         await stack.aclose()

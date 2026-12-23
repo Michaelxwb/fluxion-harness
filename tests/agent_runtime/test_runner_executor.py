@@ -669,6 +669,8 @@ async def test_outer_consumer_cancel_during_tool_cleanup_does_not_deadlock() -> 
 
     entered = asyncio.Event()
     cleanup_started = asyncio.Event()
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
     cleaned = asyncio.Event()
     audits: list[Any] = []
     closed = {"value": False}
@@ -725,6 +727,8 @@ async def test_outer_consumer_cancel_during_tool_cleanup_does_not_deadlock() -> 
     )
 
     async def close() -> None:
+        close_started.set()
+        await release_close.wait()
         closed["value"] = True
 
     executor = AgentRunnerExecutor(runner=runner, request=request, close=close)
@@ -738,6 +742,9 @@ async def test_outer_consumer_cancel_during_tool_cleanup_does_not_deadlock() -> 
     consumer.cancel("consumer-stop")
     await asyncio.wait_for(cleanup_started.wait(), 1.0)
     consumer.cancel("again")
+    await asyncio.wait_for(close_started.wait(), 1.0)
+    consumer.cancel("close-again")
+    release_close.set()
     with pytest.raises(asyncio.CancelledError) as caught:
         await asyncio.wait_for(consumer, 1.0)
     assert str(caught.value) == "consumer-stop"

@@ -4037,6 +4037,10 @@ class RunService:
             if run.execution_epoch > 1 else ActiveSkillContext()
         )
         merged_messages = skill_context.merge(history.messages)
+
+        async def persist_drained_events(events: Sequence[ExecutorEvent]) -> None:
+            await self._persist_event_group(run, submission_id, events)
+
         return await self._executor_factory(
             ExecutorRequest(
                 agent=agent,
@@ -4081,6 +4085,7 @@ class RunService:
                 summary_model_members=None if summary_members is None else tuple(summary_members),
                 credentials_client=self._credentials_client,
                 resolve_client=self._resolve_client,
+                persist_drained_events=persist_drained_events,
                 run_context=ExecutorRunContext(
                     tenant_id=run.tenant_id,
                     run_id=run.id,
