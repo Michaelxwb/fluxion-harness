@@ -20,9 +20,10 @@ from muad_agent_runtime.application.async_tools.continuation_service import (
     reset_execution_lifecycle,
 )
 from muad_agent_runtime.application.async_tools.supervisor import ExecutionSupervisor
-from muad_agent_runtime.application.executor import ExecutorEvent, ExecutorFactory
-from muad_agent_runtime.application.finalization import ToolCallRecord
+from muad_agent_runtime.application.executor import ExecutionDefaults, ExecutorEvent, ExecutorFactory
 from muad_agent_runtime.application.ports import NullPlatformSettingsClient
+from muad_agent_runtime.application.reply_locale import freeze_reply_locale
+from muad_agent_runtime.application.run_deadline import expire_run
 from muad_agent_runtime.application.run_events import EventWriter
 from muad_agent_runtime.application.run_service import (
     RunService,
@@ -1049,61 +1050,132 @@ async def test_repeated_preview_text_is_replaced_with_a_short_prompt(
     assert untouched.endswith("补充一句")
 
 
+async def _record_submission_language(
+    session: AsyncSession, run: RunRecord, *, user_text: str, locale: str | None,
+) -> uuid.UUID:
+    submission = RunSubmission(
+        tenant_id=run.tenant_id, actor_user_id=run.user_id, run_id=run.id,
+        conversation_id=run.conversation_id, endpoint="create-run", idempotency_key=uuid.uuid4().hex,
+        request_fingerprint="finalization",
+    )
+    session.add(submission)
+    await session.flush()
+    submission.first_seq = await EventWriter(session).append(
+        tenant_id=run.tenant_id, conversation_id=run.conversation_id, run_id=run.id,
+        submission_id=submission.id, event_type="USER_MESSAGE", payload={"text": user_text},
+    )
+    if locale is not None:
+        assert await freeze_reply_locale(session, run, submission.id, locale) == locale
+    return submission.id
+
+
+@pytest.mark.parametrize(
+    ("user_text", "locale", "frozen", "expected"),
+    [
+        ("3", "en-US", "zh-CN", "The run exceeded its deadline"),
+        ("3", "zh-CN", "en-US", "超过期限"),
+        ("Please answer in English.", None, "zh-CN", "The run exceeded its deadline"),
+        ("3", None, "en-US", "The run exceeded its deadline"),
+    ],
+    ids=["saved-english", "saved-chinese", "early-instruction", "early-default"],
+)
+async def test_deadline_uses_the_submission_language_once(
+    tenant: TenantContext, fake_resolve: FakeResolveClient, user_text: str, locale: str | None,
+    frozen: str, expected: str,
+) -> None:
+    factory = get_session_factory()
+    run_id = await _insert_run(tenant, "RUNNING")
+    async with factory() as session, session.begin():
+        run = await session.get(RunRecord, run_id)
+        assert run is not None
+        snapshot = build_snapshot(
+            tenant_id=tenant.tenant_id, resolved=fake_resolve.response,
+            execution=ExecutionDefaults(locale=frozen),
+        )
+        session.add(snapshot)
+        await session.flush()
+        run.snapshot_id = snapshot.id
+        run.input_text = user_text
+        await session.flush()
+        submission_id = await _record_submission_language(session, run, user_text=user_text, locale=locale)
+    now = datetime.now(UTC) + timedelta(minutes=5)
+    assert await expire_run(factory, tenant_id=tenant.tenant_id, run_id=run_id, now=now)
+    assert not await expire_run(factory, tenant_id=tenant.tenant_id, run_id=run_id, now=now)
+
+    async with factory() as session:
+        rows = await session.scalars(
+            select(CanonicalEvent).where(
+                CanonicalEvent.tenant_id == tenant.tenant_id,
+                CanonicalEvent.run_id == run_id,
+                CanonicalEvent.submission_id == submission_id,
+                CanonicalEvent.event_type.in_(("RUN_FAILED", "ASSISTANT_MESSAGE")),
+            ).order_by(CanonicalEvent.seq)
+        )
+        message, terminal = rows.all()
+    text = terminal.payload_json["final_text"]
+    assert terminal.payload_json["error_code"] == "RUN_DEADLINE_EXCEEDED"
+    assert expected in text
+    assert message.payload_json["text"] == text
+
+
+@pytest.mark.parametrize(
+    ("locale", "body", "title", "detail"),
+    [
+        ("zh-CN", "已完成。", "补充说明", "权限不足"),
+        (
+            "zh-CN",
+            "A partial report was generated successfully for the available period.",
+            "补充说明",
+            "权限不足",
+        ),
+        ("en-US", "已完成本次查询，文件保存在 报告.csv。", "Additional note:", "permission denied"),
+    ],
+)
 async def test_append_pending_failure_wires_disclosure_and_dedup(
     tenant: TenantContext,
     fake_resolve: FakeResolveClient,
-    monkeypatch: pytest.MonkeyPatch,
+    locale: str,
+    body: str,
+    title: str,
+    detail: str,
 ) -> None:
-    run_id = await _insert_run(tenant, "COMPLETED")
+    run_id = await _insert_run(tenant, "RUNNING")
     async with get_session_factory()() as session:
         run = await session.get(RunRecord, run_id)
         assert run is not None
+        submission_id = await _record_submission_language(session, run, user_text="3", locale=locale)
+        run.status = RunStatus.COMPLETED
+        await session.commit()
         service = RunService(
-            session,
-            fake_resolve,
-            "instance-a",
-            NullPlatformSettingsClient(),
+            session, fake_resolve, "instance-a", NullPlatformSettingsClient(),
             supervisor=ExecutionSupervisor(),
         )
-        record = ToolCallRecord(
-            tool_name="execute",
-            tool_call_id="c1",
-            status="OK",
-            business_status="FAILED",
-            failure_layer="CONTENT",
-            error_code="SKILL_EXECUTION_FAILED",
-            evidence_preview=(
-                '{"error": {"code": "SKILL_EXECUTION_FAILED", '
-                '"message": "平台取数失败", '
-                '"platform": {"code": "9002", "message": "权限不足"}}}'
-            ),
-        )
-        async def fake_locale(*args: Any, **kwargs: Any) -> str:
-            return "zh-CN"
-
-        monkeypatch.setattr(run_service_module, "frozen_run_locale", fake_locale)
         snapshot = TerminationSnapshot(
             status="COMPLETED",
             failure_state=FailureState(
                 pending_ordinary_failure=FailureEvidence(
-                    tool=record.tool_name,
+                    tool="execute",
                     tool_call_id="c1",
                     status="FAILED",
                     code="SKILL_EXECUTION_FAILED",
                     message="平台取数失败",
                     failure_layer="CONTENT",
-                    evidence_preview=record.evidence_preview,
+                    evidence_preview=(
+                        '{"error": {"code": "SKILL_EXECUTION_FAILED", '
+                        '"message": "平台取数失败", '
+                        '"platform": {"code": "9002", "message": "权限不足"}}}'
+                    ),
                 )
             ),
         )
 
-        text = await service._append_pending_failure(run, snapshot, "已完成。")
-        assert "已完成。" in text
-        assert "补充说明" in text
+        text = await service._append_pending_failure(run, snapshot, body, submission_id=submission_id)
+        assert text.startswith(body + "\n\n")
+        assert text.count(title) == 1
         assert "9002" in text
-        assert "权限不足" in text
+        assert detail in text
 
-        again = await service._append_pending_failure(run, snapshot, text)
+        again = await service._append_pending_failure(run, snapshot, text, submission_id=submission_id)
         assert again == text
 
 

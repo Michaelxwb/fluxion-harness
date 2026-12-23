@@ -106,6 +106,7 @@ CHANNEL_BUSY = "CHANNEL_BUSY"
 #: 排队拒绝/设置读取失败发生在**回复设置快照之前**，此时只能用目录的默认语言（zh-CN）。
 
 RUN_CREATED_EVENT = "run.created"
+REPLY_LOCALE_EVENT = "run.reply_locale"
 MESSAGE_DELTA_EVENT = "message.delta"
 TASK_ACCEPTED_EVENT = "task.accepted"
 RUN_COMPLETED_EVENT = "run.completed"
@@ -424,15 +425,40 @@ async def fetch_skill_catalog(
     return tuple(items)
 
 
+def _starts_reply_window(event: SseEvent) -> bool:
+    """旧 Runtime 无语言事件，只在第一条实际活动前登记。"""
+    if event.type == MESSAGE_DELTA_EVENT:
+        return bool(event.data.get("delta"))
+    if event.type == "artifact.created":
+        return bool(str(event.data.get("preview") or "").strip())
+    return event.type in {"model.started", "tool.started", "run.waiting_tool", "run.resumed"}
+
+
 class _RunStreamState:
     """一次 Run 的流状态：run_id/终态由本类持有，文本缓冲与节流归 StreamRenderer。"""
 
-    def __init__(self, renderer: StreamRenderer) -> None:
-        self.renderer = renderer
+    def __init__(
+        self,
+        *,
+        reply: ChannelReplySession | None,
+        entry_locale: str,
+        activity_messages: ActivityMessages,
+        catalog: MessageCatalog,
+        flush_interval_sec: float,
+    ) -> None:
+        self.reply_locale: str | None = None
+        self.activity_messages = activity_messages
+        # 流中途裁决语言时保留已有正文缓冲，仅在真正渲染固定提示时读取当前值。
+        self.renderer = StreamRenderer(
+            flush_interval_sec=flush_interval_sec,
+            message_for=lambda code: catalog.message(code, self.reply_locale or entry_locale),
+            system_text=lambda key: self.activity_messages.fixed(key),
+        )
         self.progress = ExecutionProgress()
-        self.reply: ChannelReplySession | None = None
-        #: 本回复的状态文案目录（locale 随平台设置快照逐条固定，故归本条回复而非 pipeline）。
-        self.activity_messages: ActivityMessages | None = None
+        self.reply = reply
+        self.window = reply if isinstance(reply, ReplyWindowSession) and reply.has_reply_window else None
+        self.window_started = False
+        self.window_ready = self.window is None
         #: 在飞的**计时状态**发送（见 `_update_progress`）：读取循环不等它，但它与正文
         #: 共用同一条会话流，所以正文/收尾写入前必须让它落地（否则两个写者并发写同一 stream）。
         self.status_task: asyncio.Task[None] | None = None
@@ -454,6 +480,16 @@ class _RunStreamState:
         #: `run.completed` 带回的最终文本（会话失联时的兜底投递内容）。
         self.final_text = ""
         self.final_delivery_done = False
+
+    def accepts(self, event: SseEvent) -> bool:
+        """重连时先校验所属 Run 和已处理游标，再允许进度、绑定或正文产生副作用。"""
+        run_id = event.run_id
+        if event.type == RUN_CREATED_EVENT and run_id is None:
+            run_id = event.data.get("run_id")
+        if self.run_id and run_id is not None and str(run_id) != self.run_id:
+            logger.warning("run_stream_foreign_event run_id=%s seq=%s", self.run_id, event.seq)
+            return False
+        return event.seq is None or (type(event.seq) is int and event.seq > self.last_seq)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1503,16 +1539,19 @@ class InboundPipeline:
         **受理与订阅解耦**：提交之后先等**受理裁决**（首帧到达 / 流已结束 / 明确拒绝），裁决一到
         就归还受理名额，随后整段长流（订阅、状态、正文）都不占它。
         """
-        state = _RunStreamState(self._build_renderer())
         # 会话由 `handle` 在入站那一刻固定（`_REPLY_SESSION`）：本条消息的所有回复——回执、错误、
         # 状态、正文——都回到**它自己的**回调上，不受同会话后续消息影响。
-        state.reply = _REPLY_SESSION.get()
+        state = _RunStreamState(
+            reply=_REPLY_SESSION.get(),
+            entry_locale=self._locale,
+            activity_messages=self._activity_messages(self._locale),
+            catalog=self._catalog,
+            flush_interval_sec=self._delta_flush_interval_sec,
+        )
         #: 交付时的接收权限复核要与受理时的 Agent 身份比对（设计 §3.6）。
         state.agent_id = request.agent_id
         # 渠道声明了回复会话能力却打不开（回调过期）：这条回复已经失联，终态文本改走主动投递。
         state.reply_lost = state.reply is None and isinstance(adapter, ReplySessionFactory)
-        if state.reply is not None:
-            state.activity_messages = self._activity_messages(self._locale)
         finalized = False
         try:
             await self._update_progress(route, state, force=True)
@@ -1546,7 +1585,7 @@ class InboundPipeline:
                     adapter,
                     route,
                     state,
-                    self._activity_messages(self._locale).fixed("broken_stream"),
+                    state.activity_messages.fixed("broken_stream"),
                 )
         except AppError as exc:
             state.progress.apply(SseEvent("run.failed", {}))
@@ -1742,7 +1781,9 @@ class InboundPipeline:
         - `force=False`（1 秒 tick）**不等**：发送者忙就整条丢掉（不排队、不积压），下一拍用
           当时的最新阶段重算。读取循环因此不会被计时拖住，正文与终态可以随时插进来。
         """
-        if state.reply is None or state.reply_lost or (not force and not state.progress.active):
+        if not state.window_ready or state.reply is None or state.reply_lost:
+            return
+        if not force and not state.progress.active:
             return
         if not state.progress.visible:
             return
@@ -1765,7 +1806,7 @@ class InboundPipeline:
     ) -> None:
         reply = state.reply
         activity_messages = state.activity_messages
-        if reply is None or activity_messages is None:  # 会话在任务起跑前被回收（收尾/停机）
+        if reply is None:  # 会话在任务起跑前被回收（收尾/停机）
             return
         try:
             await reply.update_status(activity_messages.render(state.progress), force=force)
@@ -1795,17 +1836,43 @@ class InboundPipeline:
             await self._send_text(adapter, route, text)
             return
         try:
-            await state.reply.send(text)
+            if state.window_ready:
+                await state.reply.send(text)
+            else:
+                # 未开窗时只剩完整回执（直接受理或排队期断流），不能用 DELTA 提前开窗。
+                await state.reply.reply_once(text)
         except ChannelAdapterUnavailable:
             state.reply_lost = True
             logger.warning("channel_reply_failed channel=%s", route.channel, exc_info=True)
 
-    def _build_renderer(self) -> StreamRenderer:
-        return StreamRenderer(
-            flush_interval_sec=self._delta_flush_interval_sec,
-            message_for=lambda code: self._catalog.message(code, self._locale),
-            system_text=self._activity_messages(self._locale).fixed,
-        )
+    async def _register_window(self, state: _RunStreamState) -> None:
+        if state.window is None or state.window_started or not state.run_id or state.reply_lost:
+            return
+        state.window_started = True
+        try:
+            await state.window.register_reply_window(state.activity_messages.fixed("reply_window_handoff"))
+        except ChannelAdapterUnavailable:
+            logger.warning("reply_window_registration_failed run_id=%s", state.run_id, exc_info=True)
+        finally:
+            # 登记是一次入队尝试。失败不能阻断后续正文或持久终态。
+            state.window_ready = True
+
+    async def _apply_reply_locale(self, state: _RunStreamState, event: SseEvent) -> None:
+        if not state.run_id or event.run_id != state.run_id or type(event.seq) is not int:
+            logger.warning("reply_locale_invalid_identity run_id=%s seq=%s", state.run_id, event.seq)
+            return
+        locale = event.data.get("reply_locale")
+        if locale not in ("zh-CN", "en-US"):
+            logger.warning("reply_locale_invalid run_id=%s seq=%s", state.run_id, event.seq)
+        elif state.reply_locale is None:
+            if state.window_started:
+                logger.warning("reply_locale_after_window_registration run_id=%s", state.run_id)
+            state.activity_messages = self._activity_messages(locale)
+            state.reply_locale = locale
+            await self._register_window(state)
+        elif locale != state.reply_locale:
+            logger.warning("reply_locale_conflict run_id=%s seq=%s", state.run_id, event.seq)
+        state.last_seq = event.seq
 
     async def _apply_run_event(
         self,
@@ -1815,9 +1882,15 @@ class InboundPipeline:
         state: _RunStreamState,
         event: SseEvent,
     ) -> None:
+        if not state.accepts(event):
+            return
+        if event.type == REPLY_LOCALE_EVENT:
+            await self._apply_reply_locale(state, event)
+            return
         if event.seq is not None:
-            # 已确认 canonical seq：断流重连从它之后回放（重复/乱序帧由解析器在连接内丢弃）。
-            state.last_seq = max(state.last_seq, event.seq)
+            state.last_seq = event.seq
+        if not state.window_ready and _starts_reply_window(event):
+            await self._register_window(state)
         changed = state.progress.apply(event)
         if changed:
             await self._update_progress(route, state, force=True)
@@ -1835,14 +1908,6 @@ class InboundPipeline:
                 state.run_id = str(run_id)
                 if state.reply is not None:
                     state.reply.bind_run(state.run_id)
-                if (
-                    state.activity_messages is not None
-                    and isinstance(state.reply, ReplyWindowSession)
-                    and state.reply.has_reply_window
-                ):
-                    await state.reply.register_reply_window(
-                        state.activity_messages.fixed("reply_window_handoff")
-                    )
             return
         if event.type == RUN_COMPLETED_EVENT:
             state.final_text = str((event.data or {}).get("final_text") or "")

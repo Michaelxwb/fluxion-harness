@@ -673,6 +673,36 @@ async def test_b04_background_renewal_does_not_change_recency_order(
 # --------------------------------------------------------------------------------------
 
 
+async def test_message_pages_skip_internal_reply_locale(
+    client: AsyncClient, history_tenant: TenantContext
+) -> None:
+    tenant = history_tenant
+    conversation_id = await _seed_conversation(tenant, title="Reply locale")
+    run_id = uuid.uuid4()
+    await _append_message(tenant.tenant_id, conversation_id, run_id=run_id, text="Check MSSP")
+    async with get_session_factory().begin() as session:
+        await EventWriter(session).append(
+            tenant_id=tenant.tenant_id,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            event_type="REPLY_LOCALE_RESOLVED",
+            stream_type="run.reply_locale",
+            payload={"reply_locale": "en-US"},
+        )
+    await _append_message(
+        tenant.tenant_id, conversation_id, run_id=run_id, text="Done", event_type="ASSISTANT_MESSAGE",
+    )
+    for page, expected_seq in ((1, 3), (2, 1)):
+        response = await _get(
+            client, _messages_path(conversation_id), tenant, **_read_scope(tenant),
+            page=page, page_size=1, through_seq=3,
+        )
+        result = _page_data(response, WebchatMessagePage)
+        assert result.through_seq == 3 and result.total == 2
+        assert [item.seq for item in result.items] == [expected_seq]
+        assert "reply_locale" not in response.text
+
+
 async def test_b250_message_pages_freeze_the_watermark_and_reject_ahead_cursors(
     client: AsyncClient, history_tenant: TenantContext
 ) -> None:

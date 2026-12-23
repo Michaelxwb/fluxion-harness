@@ -38,7 +38,7 @@ from muad_api.error_codes import ErrorCode
 from muad_contracts import ResolvedAgent, ResolveDefinitionResponse, ResolvedModel, ResolvedSkill
 from muad_platform_sdk import SecretValue
 
-from agent_runtime.conftest import FakeExecutor, TenantContext, parse_sse
+from agent_runtime.conftest import FakeExecutor, FakeResolveClient, TenantContext, parse_sse
 
 #: 稳定入口身份：同一测试的多条消息必须落在同一条会话上（入口是会话作用域的一部分）。
 ENTRY_ID = uuid.uuid4()
@@ -46,6 +46,7 @@ ENTRY_ID = uuid.uuid4()
 
 class StaticProvider:
     def __init__(self, *, content: str = "", error: Exception | None = None) -> None:
+        self.requests: list[ModelRequest] = []
         self._content = content
         self._error = error
 
@@ -60,6 +61,7 @@ class StaticProvider:
         )
 
     async def stream(self, request: ModelRequest, on_delta: Any) -> ModelResponse:
+        self.requests.append(request)
         if self._error is not None:
             raise self._error
         for chunk in (self._content[: len(self._content) // 2], self._content[len(self._content) // 2 :]):
@@ -119,6 +121,132 @@ async def test_runner_executor_streams_final_text(
         run = await session.get(RunRecord, run_id)
         assert run is not None
         assert run.status == "COMPLETED"
+
+
+@pytest.mark.parametrize(
+    ("instruction", "locale", "language"),
+    [("本轮请用英文回答。", "en-US", "English"), ("Please answer in Chinese.", "zh-CN", "Chinese")],
+)
+async def test_submission_locale_reaches_gateway_before_model_activity(
+    client: AsyncClient, tenant: TenantContext, instruction: str, locale: str, language: str,
+) -> None:
+    from muad_im_gateway.application.sse import iter_sse_events
+
+    original = "好的，收到。 /assets/设备.json ok"
+    provider = StaticProvider(content=original)
+    app.dependency_overrides[get_executor_factory] = lambda: _factory(provider, retries=1)
+    payload = _payload(tenant)
+    payload["message"]["text"] = instruction
+    response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
+    assert response.status_code == 200
+    events = [event async for event in iter_sse_events(response.aiter_text(chunk_size=17))]
+    kinds = [event.type for event in events]
+    assert kinds.count("run.reply_locale") == 1
+    index = kinds.index("run.reply_locale")
+    assert kinds.index("run.created") < index < kinds.index("model.started")
+    assert events[index].data == {"reply_locale": locale}
+    assert events[index].run_id == events[0].run_id
+    assert len(provider.requests) == 1
+    system = str(provider.requests[0].messages[0].content)
+    assert system.count("## Reply language") == 1
+    assert f"Use {language} ({locale})" in system
+    assert "".join(e.data["delta"] for e in events if e.type == "message.delta") == original
+    assert events[-1].data["final_text"] == original
+
+
+class _QuestionProvider(StaticProvider):
+    async def stream(self, request: ModelRequest, on_delta: Any) -> ModelResponse:
+        from muad_agent_core.model import ModelToolCall
+
+        if self.requests:
+            return await super().stream(request, on_delta)
+        self.requests.append(request)
+        return ModelResponse(
+            content="", finish_reason="tool_calls",
+            tool_calls=(ModelToolCall(
+                id="plan", name="ask_user", arguments={
+                    "question": "选择计划",
+                    "options": [
+                        {"id": "a", "label": "MSSP only"},
+                        {"id": "b", "label": "MSSW only"},
+                        {"id": "c", "label": "Build MSSP first, keep MSSW as a placeholder"},
+                    ],
+                },
+            ),),
+        )
+
+
+def _question_factory(provider: _QuestionProvider) -> ExecutorFactory:
+    from muad_agent_runtime.application.executor import flushable_event_port
+    from muad_agent_runtime.application.human_question import HumanQuestion
+
+    async def factory(request: ExecutorRequest) -> RunExecutor:
+        ctx = request.run_context
+        assert ctx and ctx.submission_id and request.execution_identity and request.runtime_events
+        assert request.execution and request.execution.locale == "en-US"
+        assert request.input_text == ("3" if provider.requests else "请用中文回答。")
+        question = HumanQuestion(
+            get_session_factory(), request.execution_identity, ctx.submission_id, None,
+            flush_pending=flushable_event_port(request.runtime_events).flush_pending,
+        )
+        registry = ToolRegistry()
+        registry.register(question.definition())
+        runner = AgentRunner(provider=provider, registry=registry, tool_suspension=question)
+        return AgentRunnerExecutor(runner=runner, request=request)
+
+    return factory
+
+
+async def test_answering_three_uses_original_default_after_console_change(
+    client: AsyncClient, tenant: TenantContext, fake_resolve: FakeResolveClient,
+) -> None:
+    import asyncio
+    from contextlib import aclosing
+
+    from muad_agent_runtime.api.deps import get_platform_settings_client
+    from muad_agent_runtime.application.ports import PlatformSettingsSnapshot
+    from muad_agent_runtime.application.run_service import RunService
+    from muad_contracts import RunRequest
+
+    class Settings:
+        locale = "en-US"
+
+        async def fetch_snapshot(self, *, tenant_id: str, trace_id: str = "") -> PlatformSettingsSnapshot:
+            return PlatformSettingsSnapshot(revision=1, settings={"locale": {"default_locale": self.locale}})
+
+    settings = Settings()
+    provider = _QuestionProvider(content="Building MSSP first.")
+    factory = _question_factory(provider)
+    app.dependency_overrides[get_platform_settings_client] = lambda: settings
+    app.dependency_overrides[get_executor_factory] = lambda: factory
+    payload = _payload(tenant)
+    payload["channel"].update(external_user_id="user-1", external_conversation_id="chat-1")
+    payload["message"]["text"] = "请用中文回答。"
+    async with get_session_factory()() as session, asyncio.timeout(20):
+        service = RunService(
+            session, fake_resolve, "test-instance", executor_factory=factory, settings_client=settings,
+            supervisor=app.state.execution_supervisor,
+        )
+        started = await service.start(RunRequest.model_validate(payload), tenant.tenant_id)
+        # Waiting for user input leaves the Run open. Stop reading at the same boundary as Gateway.
+        async with aclosing(started.events) as stream:
+            async for event in stream:
+                if event.type == "run.stage" and event.data.get("stage") == "WAITING_INPUT":
+                    break
+            else:
+                pytest.fail("the first submission did not reach the question")
+    settings.locale = "zh-CN"
+    payload["message"].update(id=f"msg-{uuid.uuid4()}", text="3")
+    response = await client.post("/v1/runs", json=payload, headers=_headers(tenant))
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert events[0]["run_id"] == str(started.run_id)
+    assert [e["data"]["reply_locale"] for e in events if e["type"] == "run.reply_locale"] == ["en-US"]
+    first, second = provider.requests
+    assert "Use Chinese (zh-CN)" in str(first.messages[0].content)
+    assert "Use English (en-US)" in str(second.messages[0].content)
+    selection = 'selected=3: "Build MSSP first, keep MSSW as a placeholder"'
+    assert any(selection in str(m.content) for m in second.messages), second.messages
 
 
 async def test_executor_request_carries_resolved_skills(

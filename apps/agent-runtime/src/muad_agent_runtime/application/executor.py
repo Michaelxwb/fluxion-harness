@@ -400,6 +400,7 @@ class ExecutorRequest:
     resolve_client: ResolveClient | None = None
     #: 消费者退出后仍把队列中已确认事件落成事实的宿主端口（Runtime→canonical_event；直构单测可为 None）。
     persist_drained_events: Callable[[Sequence[ExecutorEvent]], Awaitable[None]] | None = None
+    freeze_reply_locale: Callable[[str | None], Awaitable[str | None]] | None = None
 
 
 def execution_defaults_for(request: ExecutorRequest) -> ExecutionDefaults:
@@ -1223,6 +1224,7 @@ class AgentRunnerExecutor:
             active_skills=self._request.active_skills,
             policy=agent_policy_for(self._request),
             reply_locale=execution_defaults_for(self._request).locale,
+            freeze_reply_locale=self._request.freeze_reply_locale,
             reply_timezone=execution_defaults_for(self._request).timezone,
             temperature=_float_param(params, "temperature"),
             max_tokens=_int_param(params, "max_tokens"),
