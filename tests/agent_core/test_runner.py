@@ -611,6 +611,51 @@ async def test_external_cancellation_is_checked_between_steps() -> None:
     assert len(provider.requests) == 1
 
 
+async def test_cancel_event_aborts_inflight_tool_without_completion() -> None:
+    entered = asyncio.Event()
+    aborted = asyncio.Event()
+    completed: list[ToolCompleted] = []
+
+    async def handler(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            aborted.set()
+        return ToolResult("late")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="slow",
+            description="slow tool",
+            input_schema={"type": "object"},
+            effect=ToolEffect.READ,
+            handler=handler,
+        )
+    )
+    provider = ScriptedModelProvider([_tool_call("c1", "slow")])
+    cancel = asyncio.Event()
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry).run(
+            _request(),
+            cancel_event=cancel,
+            on_tool_completed=on_completed,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 1.0)
+    cancel.set()
+
+    with pytest.raises(RunnerCancelled):
+        await asyncio.wait_for(task, 1.0)
+    assert aborted.is_set(), "cancel_event must cancel the in-flight tool coroutine"
+    assert completed == [], "an aborted tool call must not emit a completed result"
+
+
 async def test_asyncio_cancellation_propagates() -> None:
     entered = asyncio.Event()
 

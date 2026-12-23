@@ -575,6 +575,7 @@ async def _run_kernel(
     result = await runner.run(
         request,
         is_cancelled=probe.is_cancelled,
+        cancel_event=probe.cancel_event,
         on_model_started=events.on_model_started,
         on_model_completed=events.on_model_completed,
         on_assistant_turn=events.on_assistant_turn,

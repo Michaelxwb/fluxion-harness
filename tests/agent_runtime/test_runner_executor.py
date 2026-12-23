@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import logging
 import uuid
@@ -502,3 +503,69 @@ async def test_window_limited_chat_completes_and_recovers_with_registered_output
     assert recovered.final_text == body + _window_limit_reply("en-US")
     assert provider.model_calls == 3
     assert provider.tool_calls == ["window-query"]
+
+
+@pytest.mark.unit
+async def test_cancel_event_aborts_inflight_tool_without_tool_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import muad_agent_runtime.application.executor as executor_module
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import ToolDefinition, ToolEffect, ToolResult
+
+    monkeypatch.setattr(executor_module, "CANCEL_POLL_INTERVAL_SEC", 0.01)
+    entered, aborted = asyncio.Event(), asyncio.Event()
+    cancelled = {"value": False}
+
+    async def is_cancel_requested() -> bool:
+        return cancelled["value"]
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            aborted.set()
+        return ToolResult("late")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-1", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="demo", revision=1, instructions="be helpful"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=is_cancel_requested,
+    )
+    provider = ToolProvider()
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=provider, registry=registry), request=request
+    )
+
+    async def consume() -> list[Any]:
+        return [event async for event in executor.run()]
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(entered.wait(), 1.0)
+    cancelled["value"] = True
+    events = await asyncio.wait_for(task, 2.0)
+    assert aborted.is_set()
+    assert provider.calls == 1
+    assert not any(event.type == "tool.completed" for event in events)

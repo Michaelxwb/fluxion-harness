@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -305,6 +306,7 @@ class RunnerCallbacks:
     on_model_completed: Callable[[], Awaitable[None]] | None = None
     on_assistant_turn: Callable[[AssistantTurn], Awaitable[None]] | None = None
     on_tool_completed: Callable[[ToolCompleted], Awaitable[None]] | None = None
+    cancel_event: asyncio.Event | None = None
 
 
 class AgentRunState(TypedDict):
@@ -357,6 +359,7 @@ class AgentRunState(TypedDict):
     status: str
     started_at: float
     is_cancelled: Callable[[], bool] | None
+    cancel_event: asyncio.Event | None
     on_delta: DeltaCallback | None
     on_tool_prepared: Callable[[PreparedCall], Awaitable[None]] | None
     on_model_started: Callable[[], Awaitable[None]] | None
@@ -620,6 +623,7 @@ class AgentRunner:
         on_tool_completed: Callable[[ToolCompleted], Awaitable[None]] | None = None,
         checkpoint: RunnerCheckpoint | None = None,
         context_cursor: int | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> AgentRunResult:
         callbacks = RunnerCallbacks(
             is_cancelled,
@@ -629,6 +633,7 @@ class AgentRunner:
             on_model_completed,
             on_assistant_turn,
             on_tool_completed,
+            cancel_event,
         )
         startup_component = await self._load_startup_component()
         initial = self._initial_state(
@@ -760,6 +765,7 @@ class AgentRunner:
             status=str(AgentRunStatus.COMPLETED),
             started_at=time.monotonic(),
             is_cancelled=callbacks.is_cancelled,
+            cancel_event=callbacks.cancel_event,
             on_delta=callbacks.on_delta,
             on_tool_prepared=callbacks.on_tool_prepared,
             on_model_started=callbacks.on_model_started,
@@ -1225,13 +1231,50 @@ class AgentRunner:
             except Exception as exc:
                 # 没有持久 prepared 事实就不得发生外部执行。
                 return self._exception_outcome(prepared.call, exc)
-        outcome = await self._invoke_prepared(item, prepared)
+        outcome = await self._invoke_prepared_cancellable(state, item, prepared)
         if (not effectful or outcome.outcome.control.outcome_known) and await self._wait_for_tool_retry(
             state, outcome.outcome
         ):
             state["tool_calls_used"] += 1
-            return await self._invoke_prepared(item, prepared)
+            return await self._invoke_prepared_cancellable(state, item, prepared)
         return outcome
+
+    async def _invoke_prepared_cancellable(
+        self,
+        state: AgentRunState,
+        item: RunnableToolCall,
+        prepared: PreparedCall,
+    ) -> _CallOutcome:
+        cancel_event = state["cancel_event"]
+        if cancel_event is None:
+            return await self._invoke_prepared(item, prepared)
+        if cancel_event.is_set():
+            raise RunnerCancelled("run cancelled during tool call")
+        call = asyncio.create_task(self._invoke_prepared(item, prepared))
+        cancelled = asyncio.create_task(cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {call, cancelled}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if call in done:
+                return call.result()
+            await self._cancel_tool_call(call)
+            raise RunnerCancelled("run cancelled during tool call")
+        finally:
+            if not cancelled.done():
+                cancelled.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cancelled
+            if not call.done():
+                await self._cancel_tool_call(call)
+
+    async def _cancel_tool_call(self, call: asyncio.Task[_CallOutcome]) -> None:
+        if not call.done():
+            call.cancel()
+        try:
+            await call
+        except (asyncio.CancelledError, Exception):
+            pass
 
     async def _invoke_prepared(self, item: RunnableToolCall, prepared: PreparedCall) -> _CallOutcome:
         try:

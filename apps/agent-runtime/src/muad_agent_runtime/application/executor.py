@@ -1040,6 +1040,7 @@ class AgentRunnerExecutor:
             result = await self._runner.run(
                 self._build_run_request(),
                 is_cancelled=cancelled.is_set,
+                cancel_event=cancelled,
                 on_delta=emitter.on_delta,
                 on_model_started=emitter.on_model_started,
                 on_model_completed=emitter.on_model_completed,
