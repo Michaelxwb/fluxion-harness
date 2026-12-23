@@ -755,3 +755,98 @@ async def test_outer_consumer_cancel_during_tool_cleanup_does_not_deadlock() -> 
 
 async def _not_cancelled() -> bool:
     return False
+
+
+@pytest.mark.unit
+async def test_first_cancel_during_normal_close_propagates_after_cleanup() -> None:
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    closed = {"value": False}
+
+    class Provider:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            del request
+            return ModelResponse(content="done", finish_reason="stop")
+
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="close-owner", revision=1, instructions=""),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=_not_cancelled,
+    )
+
+    async def close() -> None:
+        close_started.set()
+        await release_close.wait()
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=Provider(), registry=ToolRegistry()),
+        request=request,
+        close=close,
+    )
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.wait_for(close_started.wait(), 2.0)
+    consumer.cancel("shutdown")
+    await asyncio.sleep(0)
+    release_close.set()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(consumer, 2.0)
+    assert str(caught.value) == "shutdown"
+    assert closed["value"] is True
+    assert consumer.cancelled()
+
+
+@pytest.mark.unit
+async def test_first_cancel_when_close_finishes_same_tick_propagates() -> None:
+    closed = {"value": False}
+    holder: dict[str, asyncio.Task[None]] = {}
+
+    class Provider:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            del request
+            return ModelResponse(content="done", finish_reason="stop")
+
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="close-race", revision=1, instructions=""),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=_not_cancelled,
+    )
+
+    async def close() -> None:
+        holder["task"].cancel("shutdown-race")
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(
+        runner=AgentRunner(provider=Provider(), registry=ToolRegistry()),
+        request=request,
+        close=close,
+    )
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    holder["task"] = consumer
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(consumer, 2.0)
+    assert str(caught.value) == "shutdown-race"
+    assert closed["value"] is True
+    assert consumer.cancelled()

@@ -242,6 +242,8 @@ POOL_RESELECTION_LIMIT = 3
 POOL_CAPACITY_RETRY_INTERVAL_SEC = 0.25
 #: 未知 tokenizer 的保守输入估算：每条消息的协议开销（role/字段名/分隔符）按字节计
 MESSAGE_PROTOCOL_OVERHEAD_BYTES = 32
+#: 消费者退出后通知 drainer 生产者已结束的内部哨兵；drainer 处理完全部队列事件后自然退出。
+_DRAIN_END = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -925,7 +927,7 @@ class AgentRunnerExecutor:
         )
 
     async def run(self) -> AsyncIterator[ExecutorEvent]:
-        queue: asyncio.Queue[ExecutorEvent] = asyncio.Queue()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
         cancelled = self._cancel_event
         poller = asyncio.create_task(self._poll_cancel(cancelled))
         emitter = _ExecutorEventEmitter(
@@ -936,52 +938,88 @@ class AgentRunnerExecutor:
             memory=self._memory,
         )
         task = asyncio.create_task(self._execute(cancelled, emitter))
+        pending_error: BaseException | None = None
         try:
             async for event in self._consume_queue(task, queue, emitter):
                 yield event
+        except BaseException as exc:
+            pending_error = exc
+            raise
         finally:
-            poller.cancel()
-            await self._settle_task(poller)
-            drainer: asyncio.Task[None] | None = None
+            cleanup_cancel = await self._cleanup_execution(poller, task, queue)
+            if pending_error is None and cleanup_cancel is not None:
+                raise cleanup_cancel
+
+    async def _cleanup_execution(
+        self,
+        poller: asyncio.Task[None],
+        task: asyncio.Task[AgentRunResult | None],
+        queue: asyncio.Queue[Any],
+    ) -> asyncio.CancelledError | None:
+        """收口期间到达的取消先记录并完成清理；无既有取消时再由调用方继续传播首次取消。"""
+        captured: list[asyncio.CancelledError] = []
+        poller.cancel()
+        await self._settle_cleanup_task(poller, captured)
+        drainer: asyncio.Task[None] | None = None
+        try:
             try:
-                if not task.done():
+                if not queue.empty() or not task.done():
                     drainer = asyncio.create_task(self._drain_event_queue(queue))
+                if not task.done():
                     task.cancel()
-                    await self._settle_task(task)
+                    await self._settle_cleanup_task(task, captured)
             finally:
                 if drainer is not None:
-                    drainer.cancel()
-                    await self._settle_task(drainer)
-                if self._close is not None:
-                    close_task = asyncio.create_task(self._close())
-                    await self._settle_task(close_task)
+                    queue.put_nowait(_DRAIN_END)
+                    await self._settle_cleanup_task(drainer, captured)
+        finally:
+            if self._close is not None:
+                close_task = asyncio.create_task(self._close())
+                await self._settle_cleanup_task(close_task, captured)
+        return captured[0] if captured else None
 
     @staticmethod
-    async def _settle_task(task: asyncio.Task[Any]) -> None:
-        """等待内部任务收口；消费者连续取消时仍完成清理，非取消异常继续上抛。"""
+    async def _settle_cleanup_task(
+        task: asyncio.Task[Any], captured: list[asyncio.CancelledError]
+    ) -> None:
+        """等待清理任务完成；外层连续取消时仅记录首次取消，不中断清理或覆盖原取消。"""
         while not task.done():
             try:
                 await asyncio.shield(task)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    break
+                if not captured:
+                    captured.append(exc)
                 if task.done():
                     break
                 continue
         with contextlib.suppress(asyncio.CancelledError):
             task.result()
 
-    async def _drain_event_queue(self, queue: asyncio.Queue[ExecutorEvent]) -> None:
-        """消费者已退出时持久化队列中未消费事件并确认 queue.join，再释放等待。"""
+    async def _drain_event_queue(self, queue: asyncio.Queue[Any]) -> None:
+        """消费者已退出时持久化队列中未消费事件，按组收敛；收到结束哨兵后正常退出。"""
         while True:
             event = await queue.get()
+            if event is _DRAIN_END:
+                queue.task_done()
+                return
             batch: list[ExecutorEvent] = [event]
+            hit_end = False
             try:
                 if event.group_id is not None:
                     while not batch[-1].group_last:
-                        batch.append(await queue.get())
+                        nxt = await queue.get()
+                        if nxt is _DRAIN_END:
+                            hit_end = True
+                            queue.task_done()
+                            break
+                        batch.append(nxt)
                 if self._persist_drained_events is not None:
                     try:
                         await self._persist_drained_events(tuple(batch))
-                    except Exception as exc:  # noqa: BLE001 —— 收口不得因持久化失败再次阻塞/掩盖原取消
+                    except (Exception, asyncio.CancelledError) as exc:
+                        # 收口不得因持久化失败/被取消再次阻塞或掩盖原取消；降级必须可见。
                         logger.warning(
                             "drained_events_persist_failed",
                             extra={
@@ -992,6 +1030,8 @@ class AgentRunnerExecutor:
             finally:
                 for _item in batch:
                     queue.task_done()
+            if hit_end:
+                return
 
     async def _consume_queue(
         self,
