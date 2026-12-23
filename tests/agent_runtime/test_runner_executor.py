@@ -655,3 +655,96 @@ async def test_parallel_cancel_event_aborts_all_tools_without_exception_group(
     assert cleaned["one"].is_set() and cleaned["two"].is_set()
     assert provider.calls == 1
     assert not any(event.type == "tool.completed" for event in events)
+
+
+@pytest.mark.unit
+async def test_outer_consumer_cancel_during_tool_cleanup_does_not_deadlock() -> None:
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import (
+        ToolDefinition,
+        ToolEffect,
+        ToolExecutionPipeline,
+        ToolResult,
+    )
+
+    entered = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleaned = asyncio.Event()
+    audits: list[Any] = []
+    closed = {"value": False}
+
+    class _Audit:
+        def prepare(self, call: Any) -> None:
+            pass
+
+        async def record(self, event: Any) -> None:
+            audits.append(event)
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.sleep(0.05)
+            cleaned.set()
+            return ToolResult("confirmed-after-cancel")
+        return ToolResult("unexpected")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-1", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="demo", revision=1, instructions="be helpful"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=_not_cancelled,
+    )
+    provider = ToolProvider()
+    runner = AgentRunner(
+        provider=provider,
+        registry=registry,
+        tool_pipeline=ToolExecutionPipeline(registry=registry, audit=_Audit()),
+    )
+
+    async def close() -> None:
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(runner=runner, request=request, close=close)
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.wait_for(entered.wait(), 1.0)
+    consumer.cancel("consumer-stop")
+    await asyncio.wait_for(cleanup_started.wait(), 1.0)
+    consumer.cancel("again")
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(consumer, 1.0)
+    assert str(caught.value) == "consumer-stop"
+    assert cleaned.is_set()
+    assert [event.status for event in audits] == ["SUCCEEDED"]
+    assert closed["value"] is True
+
+
+async def _not_cancelled() -> bool:
+    return False

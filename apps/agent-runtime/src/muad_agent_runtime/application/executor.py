@@ -933,16 +933,39 @@ class AgentRunnerExecutor:
                 yield event
         finally:
             poller.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await poller
+            await self._settle_task(poller)
+            drainer: asyncio.Task[None] | None = None
             try:
                 if not task.done():
+                    drainer = asyncio.create_task(self._drain_event_queue(queue))
                     task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                    await self._settle_task(task)
             finally:
+                if drainer is not None:
+                    drainer.cancel()
+                    await self._settle_task(drainer)
                 if self._close is not None:
                     await self._close()
+
+    @staticmethod
+    async def _settle_task(task: asyncio.Task[Any]) -> None:
+        """等待内部任务收口；消费者连续取消时仍完成清理，非取消异常继续上抛。"""
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done():
+                    break
+                continue
+        with contextlib.suppress(asyncio.CancelledError):
+            task.result()
+
+    @staticmethod
+    async def _drain_event_queue(queue: asyncio.Queue[ExecutorEvent]) -> None:
+        """消费者已退出时释放事件入队方的 queue.join 等待，避免取消收口死锁。"""
+        while True:
+            await queue.get()
+            queue.task_done()
 
     async def _consume_queue(
         self,
