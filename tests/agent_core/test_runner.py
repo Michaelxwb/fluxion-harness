@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -1273,6 +1273,121 @@ async def test_outer_cancel_preserves_message_and_cleanup_result() -> None:
     assert cleaned.is_set()
     assert [(item.tool_call_id, item.status, item.content) for item in completed] == [
         ("c1", "OK", "outer-confirmed")
+    ]
+
+
+async def test_second_cancel_during_round_persistence_keeps_completion_fact() -> None:
+    entered = asyncio.Event()
+    finish_started = asyncio.Event()
+    release_finish = asyncio.Event()
+    persisted: list[Any] = []
+
+    class _SlowRoundResults:
+        async def finish_round(self, results: Sequence[ToolResult]):
+            finish_started.set()
+            await release_finish.wait()
+            persisted.extend(results)
+            return results
+
+    async def confirm(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            return ToolResult("confirmed")
+        return ToolResult("unexpected")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="confirm",
+            description="confirm",
+            input_schema={"type": "object"},
+            effect=ToolEffect.READ,
+            handler=confirm,
+        )
+    )
+    provider = ScriptedModelProvider([_tool_call("c1", "confirm")])
+    completed: list[ToolCompleted] = []
+
+    async def on_completed(item: ToolCompleted) -> None:
+        completed.append(item)
+
+    runner = AgentRunner(
+        provider=provider,
+        registry=registry,
+        tool_round_results=_SlowRoundResults(),
+    )
+    task = asyncio.create_task(
+        runner.run(
+            _request(),
+            cancel_event=asyncio.Event(),
+            on_tool_completed=on_completed,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 1.0)
+    task.cancel("shutdown")
+    await asyncio.wait_for(finish_started.wait(), 1.0)
+    task.cancel("again")
+    release_finish.set()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, 1.0)
+    assert str(caught.value) == "shutdown"
+    assert [result.content for result in persisted] == ["confirmed"]
+    assert [(item.tool_call_id, item.status, item.content) for item in completed] == [
+        ("c1", "OK", "confirmed")
+    ]
+
+
+async def test_second_cancel_during_completion_event_keeps_event_and_first_error() -> None:
+    entered = asyncio.Event()
+    event_started = asyncio.Event()
+    release_event = asyncio.Event()
+    completed: list[ToolCompleted] = []
+
+    async def confirm(arguments: Mapping[str, Any], *, call: ToolCall) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            return ToolResult("confirmed")
+        return ToolResult("unexpected")
+
+    async def on_completed(item: ToolCompleted) -> None:
+        event_started.set()
+        await release_event.wait()
+        completed.append(item)
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="confirm",
+            description="confirm",
+            input_schema={"type": "object"},
+            effect=ToolEffect.READ,
+            handler=confirm,
+        )
+    )
+    provider = ScriptedModelProvider([_tool_call("c1", "confirm")])
+    task = asyncio.create_task(
+        AgentRunner(provider=provider, registry=registry).run(
+            _request(),
+            cancel_event=asyncio.Event(),
+            on_tool_completed=on_completed,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 1.0)
+    task.cancel("shutdown")
+    await asyncio.wait_for(event_started.wait(), 1.0)
+    task.cancel("again")
+    release_event.set()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, 1.0)
+    assert str(caught.value) == "shutdown"
+    assert [(item.tool_call_id, item.status, item.content) for item in completed] == [
+        ("c1", "OK", "confirmed")
     ]
 
 

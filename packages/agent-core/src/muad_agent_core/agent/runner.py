@@ -1017,6 +1017,7 @@ class AgentRunner:
             messages.append(_tool_message(call.call_id, TOOL_BUDGET_EXHAUSTED))
         # 补消息（`ToolResult.follow_ups`）**攒到回合末再落**，理由见 finally 里的注释。
         followed: list[ModelMessage] = []
+        pending_error: BaseException | None = None
         try:
             batches = plan_tool_batches(
                 tuple(
@@ -1063,6 +1064,9 @@ class AgentRunner:
                     raise result.error
                 if result.cancelled:
                     raise RunnerCancelled("run cancelled during tool batch")
+        except BaseException as exc:
+            pending_error = exc
+            raise
         finally:
             # 补消息**必须先于回合收口、且落在整回合之后**：它是 `user` 角色，若插在两条 tool
             # 结果之间，后面那条结果就与声明它的 assistant 隔开了 —— 压缩器的 `split_groups`
@@ -1072,7 +1076,13 @@ class AgentRunner:
             messages.extend(followed)
             # 回合收口**必须走 finally**：中途被取消/超时打断时，已经跑完的那些同样是"发生过的事"
             # ——此前审计是逐条写的，中断时那些行已经落了；不收口等于把它们抹掉。
-            await self._finish_tool_round(state, messages, executed, unexecuted)
+            await self._finish_tool_round_protected(
+                state,
+                messages,
+                executed,
+                unexecuted,
+                preserve_pending_error=pending_error is not None,
+            )
         await self._emit_post_model(state)
         complete = {
             **state,
@@ -1082,6 +1092,30 @@ class AgentRunner:
             "budget_exhausted": state["budget_exhausted"] or bool(exhausted_calls),
         }
         return await self._checkpoint_tool_round(cast(AgentRunState, complete))
+
+    async def _finish_tool_round_protected(
+        self,
+        state: AgentRunState,
+        messages: list[ModelMessage],
+        executed: Sequence[tuple[int, str, str, _CallOutcome]],
+        unexecuted: Sequence[PendingToolCall],
+        *,
+        preserve_pending_error: bool,
+    ) -> None:
+        """外层连续取消时仍完成已确认结果的落盘与完成事件，再传播首次取消异常。"""
+        finish = asyncio.create_task(
+            self._finish_tool_round(state, messages, executed, unexecuted)
+        )
+        first_cancel: asyncio.CancelledError | None = None
+        while not finish.done():
+            try:
+                await asyncio.shield(finish)
+            except asyncio.CancelledError as exc:
+                if first_cancel is None and not preserve_pending_error:
+                    first_cancel = exc
+        finish.result()
+        if first_cancel is not None:
+            raise first_cancel
 
     async def _checkpoint_tool_round(self, state: AgentRunState) -> AgentRunState:
         """完整回合边界：唯一的挂起点（Human 与工具级都走这里，差别只在 adapter 的请求）。
