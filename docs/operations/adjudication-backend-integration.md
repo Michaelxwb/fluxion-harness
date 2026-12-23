@@ -182,8 +182,8 @@ class AdjudicationVerdict:
 | `MUAD_ADJUDICATION_BACKEND` | 后端形态（互斥单选） | **mcp** / builtin / so |
 | `MUAD_ADJUDICATION_SO_PATH` | `backend=so` 时 `.so` 的**容器内**绝对路径 | 空串（so 形态必设） |
 | `MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS` | 外层调用 so 的超时（秒）；**须大于 `CMDINSPECT_LLM_TIMEOUT` 并留 5~10s 缓冲**，否则外层先截断为 `so_timeout`/`unavailable` | **20** |
-| `MUAD_ADJUDICATION_MODE` | 全局审核档位（兜底） | **OBSERVE** / ENFORCE / OFF |
-| `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（未配继承全局） | ENFORCE / **HIGH_RISK_ONLY** / OBSERVE / OFF |
+| `MUAD_ADJUDICATION_MODE` | 全局审核档位（兜底）；不写任何档位键时取 **OFF** | **OFF**（无档位键）/ **OBSERVE**（配了域档位键但没写它）/ ENFORCE |
+| `MUAD_ADJUDICATION_MODE_SKILL` | skill 域档位（未配继承全局） | ENFORCE / HIGH_RISK_ONLY / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_MODE_CHAT` | chat 域档位（未配继承全局） | ENFORCE / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_MODE_TASK` | task 域档位（未配继承全局即可；关闭任务通道用 `OFF`） | ENFORCE / OBSERVE / OFF |
 | `MUAD_ADJUDICATION_MODE_EGRESS` | egress 域档位（本期仅配置位，未接线） | ENFORCE / OBSERVE / OFF |
@@ -192,7 +192,9 @@ class AdjudicationVerdict:
 
 > 生效优先级（RULE-D1）：全局 `MODE=OFF` 总闸 ＞ Run `effective_risk=high` 强制送审（域 OFF 跳过不了，仍按 ENFORCE；OBSERVE 只记录不拦）＞ 域档位 ＞ 全局兜底。`HIGH_RISK_ONLY` 仅 skill 域合法。
 
-> 缺省别混用：部署未配置任何**档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）时，`from_env()` 取**全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`**（默认只观察、只审高危）；只设 `BACKEND` / `SO_PATH` 等通路键不算配置档位，仍走该部署默认。**档位键非法值**（大小写/拼写错误）按最严 `ENFORCE` 处理并打 WARNING，不静默回落到 `OBSERVE`。快照/设置段解析（`parse`）与 dataclass 裸构造回落到最严 `ENFORCE`，用于内部基线与非法值兜底。
+> 缺省别混用：**完全未配置任何档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）时，`from_env()` 取全局 **`OFF`**——升级到带审核能力的版本但还没做配置的环境，必须保持「接入前不审核」的行为，所有域都不送审、不拦截。只设 `BACKEND` / `SO_PATH` / `CMDINSPECT_*` 等通路键**不算开启审核**。
+>
+> 开启方式是**显式配置域开关**：写了任一域档位键（但没写 `MODE`）时全局兜底 `OBSERVE`，未显式配置的域继承它；例如只写 `MODE_SKILL=HIGH_RISK_ONLY` 就是「skill 只审高危，其余域观察档（送审但只记录、不拦截）」。显式写 `MODE=OFF` 则是**总闸**，压过一切域档位。**档位键非法值**（大小写/拼写错误）按最严 `ENFORCE` 处理并打 WARNING，不静默回落到 `OBSERVE`。快照/设置段解析（`parse`）与 dataclass 裸构造回落到最严 `ENFORCE`，用于内部基线与非法值兜底。
 
 审核是**进程级**配置：`agent-runtime` 与 `agent-worker` 都执行命令工具，**二者必须设同一组**；只配一个会出现"有的 Run 审核、有的不审核"。`console-platform` 不执行命令，配了也不起作用（无害）。改完这组变量（含 `MODE` / `ON_UNAVAILABLE` / `*_MODE`）**必须重启 agent-runtime 与 agent-worker**；新值只影响重启后新开始的 Run（闸门在 Run 开始时冻结进快照），进行中的 Run 沿用旧值。
 
@@ -249,12 +251,12 @@ MUAD_ADJUDICATION_BACKEND=so
 MUAD_ADJUDICATION_SO_PATH=/app/lib/libmuad_adjudicate.so
 # 外层调用 so 的超时（秒）：须 > CMDINSPECT_LLM_TIMEOUT + 5~10s 缓冲
 MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS=20
-MUAD_ADJUDICATION_MODE=ENFORCE
 MUAD_ADJUDICATION_ON_UNAVAILABLE=FAIL_CLOSED
-# 注意：一旦设了全局 MODE，未显式配置的域档位会继承它。要保持"只审高危 skill"，必须显式写下一行；
-# 不写的话 skill 域会继承 ENFORCE，normal skill 命令也会送审（审核量与 MCP 成本明显上升）。
+# 档位：不配任何档位键时全局 OFF（升级上来保持不审核）。显式开启的方式——
+# 只审高危 skill：写下面一行即可，其余域继承全局兜底 OBSERVE（送审、只记录不拦截）。
 MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY
-# 可选：按域收窄（未配继承全局 MODE）
+# 要全量拦截：显式设 MODE=ENFORCE，并把想放行的域显式写 OFF/OBSERVE。
+# MUAD_ADJUDICATION_MODE=ENFORCE
 # MUAD_ADJUDICATION_MODE_TASK=OFF
 
 # ===== so 库侧（cmdinspect-core 内核读取）=====
@@ -318,7 +320,7 @@ kubectl -n muad patch configmap muad-common --type merge -p '{"data":{
 kubectl -n muad rollout restart deploy/muad-agent-runtime deploy/muad-agent-worker
 ```
 
-> 高危 skill 审核的档位组合：`MODE_SKILL=HIGH_RISK_ONLY`（只强制高危技能，normal 只记录）+ `MODE_CHAT/TASK/EGRESS=OBSERVE`。`MODE_TASK=OFF` 是任务通道**总开关**，会连技能域一起关掉，不要当降噪开关用。`SO_TIMEOUT` 必须大于 `CMDINSPECT_LLM_TIMEOUT` 并留缓冲，否则意图分类会被外层先截断。`MODE_*` 在 Run 启动时冻结，改完必须重启两个 Deployment。
+> 高危 skill 审核的档位组合：`MODE_SKILL=HIGH_RISK_ONLY`（只强制高危技能，normal 只记录）+ 其余域按需 `MODE_CHAT/TASK/EGRESS=OBSERVE`。**这些档位键必须显式写**——一个档位键都不写时全局 `OFF`，不送审也不拦截（等价未接入审核）。`MODE=OFF` 是总闸，`MODE_TASK=OFF` 会连任务通道里的技能一起关掉，不要当降噪开关用。`SO_TIMEOUT` 必须大于 `CMDINSPECT_LLM_TIMEOUT` 并留缓冲，否则意图分类会被外层先截断。`MODE_*` 在 Run 启动时冻结，改完必须重启两个 Deployment。
 
 ### 6.4.1 高危 skill 沙箱（bwrap）与上线自检
 
@@ -328,7 +330,7 @@ kubectl -n muad rollout restart deploy/muad-agent-runtime deploy/muad-agent-work
 
 1. 镜像内 so 有效：`ls -l /app/lib/libmuad_adjudicate.so` 约 7.3MB、前 4 字节 `7f 45 4c 46`（ELF）、`sha256sum` 与发布值一致（当前 `340431ef…` 前缀）。
 2. 构建日志里 so 阶段是"staged N bytes"，不是 0 字节占位（拉包失败会静默降级、构建仍成功）。
-3. `MUAD_ADJUDICATION_BACKEND=so` 后跑一次高危技能调用，审计 `adjudicator_ref=so:libmuad_adjudicate.so@<sha8>`。
+3. 配好 `MUAD_ADJUDICATION_BACKEND=so` **并显式写档位**（如 `MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY`；不写档位键则全局 `OFF`、不送审）后跑一次高危技能调用，审计 `adjudicator_ref=so:libmuad_adjudicate.so@<sha8>`。
 4. 取判定 smoke：benign 命令 `allow`、`rm -rf /` 类 `block`、模糊命令 `review`。
 5. 迁移顺序：`migrate-job` 执行 `alembic upgrade head`，审核相关迁移在链尾（`0070 → 0071 → 0072`，单头 0072，见 §11）；两个需求同批上线时按此顺序最后应用。
 
@@ -467,7 +469,7 @@ so 的 ABI 与参考实现由 `cmdinspect-core` 仓库提供（`cmd/cshared`）�
 
 1. 在 `cmdinspect-core` 编译出 `.so`（§7.2 A），校验架构与运行容器一致（当前 `linux/amd64`）；
 2. 放进容器可访问路径：docker 放 `/opt/muad/lib/`（→ 容器 `/app/lib/`），k8s 打进镜像 `/app/lib/`；
-3. 设两组环境变量：`MUAD_ADJUDICATION_BACKEND=so` + `MUAD_ADJUDICATION_SO_PATH=<容器内路径>`，以及 `CMDINSPECT_*`（§6.2 / §6.3 / §6.4）。只设这些通路键时，skill 域仍保持部署默认 `HIGH_RISK_ONLY`；一旦另外设了 `MODE` / `MODE_*`，未显式配置的域会改为继承全局——升级时要留意这个行为变化，需要继续只审高危就显式写 `MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY`；
+3. 设两组环境变量：`MUAD_ADJUDICATION_BACKEND=so` + `MUAD_ADJUDICATION_SO_PATH=<容器内路径>`，以及 `CMDINSPECT_*`（§6.2 / §6.3 / §6.4）。**只设这些通路键不会开启审核**（一个档位键都不写时全局 `OFF`，升级后与接入前一样不送审）；要审高危 skill 必须再显式写 `MUAD_ADJUDICATION_MODE_SKILL=HIGH_RISK_ONLY`，要全量拦截再显式设 `MUAD_ADJUDICATION_MODE=ENFORCE` 并把想放行的域写 `OFF`/`OBSERVE`；
 4. 重启 runtime / worker（配置与 so 均启动期读取）；
 5. 按 §8 跑回归 + 人工审核 E2E 验证。
 

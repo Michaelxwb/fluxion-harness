@@ -133,12 +133,13 @@ def test_so_timeout_seconds_defaults_and_ignores_invalid_values() -> None:
         assert settings.so_timeout_seconds == 20.0
 
 
-def test_from_env_unconfigured_uses_deployment_default() -> None:
-    """完全未配置任何 MUAD_ADJUDICATION_*：全局 OBSERVE + skill HIGH_RISK_ONLY。"""
+def test_from_env_unconfigured_stays_off_like_before_upgrade() -> None:
+    """未配置任何档位键＝尚未接入审核：全局与各域都 OFF，升级后行为与接入前一致。"""
     settings = AdjudicationSettings.from_env({})
-    assert settings.mode is AdjudicationMode.OBSERVE
-    assert settings.mode_skill is DomainMode.HIGH_RISK_ONLY
-    assert settings.effective_mode("chat") is DomainMode.OBSERVE
+    assert settings.mode is AdjudicationMode.OFF
+    assert settings.mode_skill is None
+    for domain in ("chat", "skill", "task", "egress"):
+        assert settings.effective_mode(domain) is DomainMode.OFF, domain
 
 
 def test_from_env_explicit_global_mode_inherits_for_unset_domains() -> None:
@@ -159,18 +160,28 @@ def test_from_env_explicit_domain_still_wins_when_global_set() -> None:
     assert settings.effective_mode("skill") is DomainMode.HIGH_RISK_ONLY
 
 
-def test_from_env_backend_only_keeps_skill_deployment_default() -> None:
-    """只设 BACKEND（runbook §7.3 的切换步骤）不能关掉 skill 域的高危默认。"""
-    settings = AdjudicationSettings.from_env({"MUAD_ADJUDICATION_BACKEND": "so"})
-    assert settings.mode is AdjudicationMode.OBSERVE
-    assert settings.mode_skill is DomainMode.HIGH_RISK_ONLY
-
-
-def test_from_env_so_path_only_keeps_skill_deployment_default() -> None:
+def test_from_env_path_keys_only_do_not_enable_audit() -> None:
+    """只配通路键（BACKEND/SO_PATH）不是开启审核：必须显式写档位键才开审。"""
     settings = AdjudicationSettings.from_env(
-        {"MUAD_ADJUDICATION_SO_PATH": "/app/lib/libmuad_adjudicate.so"}
+        {
+            "MUAD_ADJUDICATION_BACKEND": "so",
+            "MUAD_ADJUDICATION_SO_PATH": "/app/lib/libmuad_adjudicate.so",
+        }
     )
-    assert settings.mode_skill is DomainMode.HIGH_RISK_ONLY
+    assert settings.mode is AdjudicationMode.OFF
+    assert settings.mode_skill is None
+    assert settings.effective_mode("skill") is DomainMode.OFF
+
+
+def test_from_env_skill_switch_alone_enables_only_skill_domain() -> None:
+    """只写 MODE_SKILL=HIGH_RISK_ONLY：skill 审高危，其它域继承全局 OBSERVE。"""
+    settings = AdjudicationSettings.from_env(
+        {"MUAD_ADJUDICATION_MODE_SKILL": "HIGH_RISK_ONLY"}
+    )
+    assert settings.mode is AdjudicationMode.OBSERVE
+    assert settings.effective_mode("skill") is DomainMode.HIGH_RISK_ONLY
+    for domain in ("chat", "task", "egress"):
+        assert settings.effective_mode(domain) is DomainMode.OBSERVE, domain
 
 
 def test_from_env_invalid_global_mode_fails_closed_to_enforce() -> None:

@@ -23,11 +23,12 @@ def _request() -> AdjudicationRequest:
     return AdjudicationRequest("c1", "bash /tmp/x.sh", "execute", "workspace", "EXTERNAL")
 
 
-def test_from_env_default_is_mcp() -> None:
+def test_from_env_default_is_mcp_and_audit_off() -> None:
+    """未配任何档位键：通路默认 mcp，但全局 OFF（与未接入审核前的行为一致）。"""
     settings = AdjudicationSettings.from_env({})
     assert settings.backend is AdjudicationBackendKind.MCP
     assert settings.so_path == ""
-    assert settings.mode is AdjudicationMode.OBSERVE
+    assert settings.mode is AdjudicationMode.OFF
     assert settings.on_unavailable is OnUnavailable.FAIL_CLOSED
 
 

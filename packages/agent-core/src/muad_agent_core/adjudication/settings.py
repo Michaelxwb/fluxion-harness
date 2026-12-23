@@ -1,9 +1,9 @@
 """审核开关与降级矩阵（design §3.2.5 / §3.4.2）：纯函数，无 I/O，便于单测与快照冻结。
 
 审核开关随 Run 快照冻结（只影响新 Run）。三个入口的缺省不同，别混用：
-- `from_env()`：完全未配置任何**档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）时取全局
-  `OBSERVE`（只记录不拦截）+ skill 域 `HIGH_RISK_ONLY`（只审高危）；一旦显式配置了档位键，未显式
-  设置的域档位继承全局 `MODE`（只设 `BACKEND` / `SO_PATH` 等通路键不算决定审核范围）；
+- `from_env()`：完全未配置任何**档位键**（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）时全局 `OFF`
+  ——部署升级后保持「未接入审核」的既有行为，所有域都不送审；运维显式配置档位键后才开始审核，
+  未显式设置的域继承全局 `MODE`（缺省 `OBSERVE`）。只设 `BACKEND` / `SO_PATH` 等通路键不算开启审核；
 - `parse()`（快照/设置段）：缺省与非法值回落到最严 `ENFORCE` + `FAIL_CLOSED`，域档位缺省继承全局；
 - dataclass 裸构造：`ENFORCE` + `FAIL_CLOSED`（供内部/测试基线）。
 - 四个域档位 `mode_skill/mode_chat/mode_task/mode_egress`：显式值优先，未配继承全局；
@@ -185,14 +185,14 @@ class AdjudicationSettings:
         `MUAD_ADJUDICATION_MODE_SKILL/CHAT/TASK/EGRESS`（显式值优先，否则继承全局 MODE）。
         兼容旧开关 `MUAD_ADJUDICATION_VERIFY_BUILTIN=1`（未显式指定 backend 时等价 builtin）。
 
-        部署默认只在**未配置任何档位键（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）** 时生效：
-        全局 `OBSERVE` + skill 域 `HIGH_RISK_ONLY`。一旦运维显式配置了任意一项
-        （例如只设 `MUAD_ADJUDICATION_MODE=ENFORCE`），未配置的域档位必须继承全局，
-        不能把 skill 域静默降成 `HIGH_RISK_ONLY`（那会让 normal skill 免审，属 fail-open）。
+        未配置任何档位键（`MODE` / `MODE_SKILL/CHAT/TASK/EGRESS`）时全局 `OFF`：升级上来
+        但还没做审核配置的环境必须保持「接入前不审核」的行为，不能因为部署了带审核能力的
+        版本就默认开始送审。运维显式配置档位键后才开启，未显式配置的域继承全局 `MODE`
+        （配置了档位键但没写 `MODE` 时缺省 `OBSERVE`），不能被静默降级。
         """
         source = os.environ if env is None else env
         # 只有档位键才算"运维显式决定了审核范围"；BACKEND/SO_PATH 等是通路细节，
-        # 单设它们不能把 skill 域的部署默认（HIGH_RISK_ONLY）关掉。
+        # 单设它们不能开启审核。
         configured = any(key in source for key in _SCOPING_ENV_KEYS)
         backend = _coerce(
             AdjudicationBackendKind,
@@ -203,10 +203,15 @@ class AdjudicationSettings:
             source.get("MUAD_ADJUDICATION_VERIFY_BUILTIN")
         ):
             backend = AdjudicationBackendKind.BUILTIN
-        # 全局 `MODE`：未配置→部署默认 OBSERVE；**配置了但非法**（大小写/拼写错误）不能静默
-        # 回落到 OBSERVE（那等于把全局降成只观察、fail-open），改按最严 ENFORCE 并告警。
+        # 全局 `MODE`：一个档位键都没配→`OFF`（等同于未接入审核）；配了档位键但没写 `MODE`
+        # →兜底 OBSERVE；**配置了但非法**（大小写/拼写错误）不能静默回落到 OBSERVE
+        # （那等于把全局降成只观察、fail-open），改按最严 ENFORCE 并告警。
         raw_mode = source.get("MUAD_ADJUDICATION_MODE")
-        mode = _coerce(AdjudicationMode, raw_mode, AdjudicationMode.OBSERVE)
+        mode = (
+            _coerce(AdjudicationMode, raw_mode, AdjudicationMode.OBSERVE)
+            if configured
+            else AdjudicationMode.OFF
+        )
         if raw_mode is not None and not _is_valid_enum(AdjudicationMode, raw_mode):
             _LOGGER.warning(
                 "invalid MUAD_ADJUDICATION_MODE=%r; falling back to ENFORCE (fail-closed)",
@@ -224,11 +229,7 @@ class AdjudicationSettings:
             so_timeout_seconds=_coerce_positive_float(
                 source.get("MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS"), 20.0
             ),
-            mode_skill=(
-                _coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL"))
-                if configured
-                else DomainMode.HIGH_RISK_ONLY
-            ),
+            mode_skill=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_SKILL")),
             mode_chat=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_CHAT")),
             mode_task=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_TASK")),
             mode_egress=_coerce_domain_mode(source.get("MUAD_ADJUDICATION_MODE_EGRESS")),
