@@ -1,7 +1,7 @@
 ---
 {
   "description": "表设计、迁移与索引",
-  "next_rule": 10
+  "next_rule": 11
 }
 ---
 
@@ -31,7 +31,9 @@
 
 - [RULE-008] 模型调用压缩证据使用 runtime.model_call_evidence（StandardColumnsMixin，主键直接用 call_attempt_id；只建 open(tenant_id,id) WHERE state IN ('ACTIVE','UNKNOWN') 与 settled_retention(tenant_id,retention_until,id) WHERE state='SETTLED' 两个 partial index；不建 lease_until 轮询索引、重复 attempt/reservation 唯一索引或覆盖全部状态的无过滤 partial index）；不新建 Run/Task 窄租约表，续租靠不含 lease_until 的 running partial 索引与 fillfactor；Draft 测试占用使用 control.skill_draft 专用字段与同行短事务；旧 model_capacity/model_dispatch_state/model_call_lease 随直接升级删除；所有索引遵循 partial/表达式策略并以 EXPLAIN 验证。
 
-- [RULE-009] 运行时工具审计表扩展审核字段：可空 adjudication_decision（allow/block/review/unavailable）、adjudicator_ref（<后端类型>:<标识>@<版本>，不含密钥）、final_command_hash（最终执行命令文本 hash）；control.mcp_server 增 capabilities 能力声明 JSONB（默认空数组，不含密钥）；新增列均兼容存量行、可回滚。
+- [RULE-009] 运行时工具审计表扩展审核字段：可空 adjudication_decision（allow/block/review/unavailable）、adjudicator_ref（<后端类型>:<标识>@<版本>，不含密钥）、final_command_hash（最终执行命令文本 hash）、risk_level（high/normal，可空=未审核）；control.mcp_server 增 capabilities 能力声明 JSONB（默认空数组，不含密钥）；新增列均兼容存量行、可回滚。
+
+- [RULE-010] control.skill 增 risk_level（high/normal，缺省 normal，存量刷新 normal，写入仅接受这两个值）；runtime.run_record 增 effective_risk（high/normal，可空=尚未调用 skill，运行期只升不降）；审核相关迁移（含 mss-command-inspector-integration 的审核迁移与本需求迁移）必须始终位于 Alembic 迁移链最后一个节点（单 head），合并主线带入新迁移时须重排。
 
 ## Conventions
 
@@ -101,3 +103,7 @@
 - {"source":"2026-11-25/mss-command-inspector-integration/mss-command-inspector-integration.md#TASK-002#DELTA-001","op":"add","rule":"RULE-009","payload_sha256":"241ff899103112aaed69a0d0b7b33bdecd1f5e4f0852736d03869a770972d584","at":"2026-12-12T14:57:03.216Z"}
 
 - {"source":"2026-12-16/runtime-pg-io-reduction/runtime-pg-io-reduction.md#TASK-003#DELTA-001","op":"add","rule":"RULE-008","payload_sha256":"376d8b94338f29d96412319b61320d9cda8d9289ff5d381d4a717076c2e6345b","at":"2026-12-18T17:59:03.848Z"}
+
+- {"source":"2026-12-14/high-risk-skill-scoped-adjudication/high-risk-skill-scoped-adjudication.md#TASK-003#DELTA-001","op":"update","rule":"RULE-009","payload_sha256":"0a46577304f84724165c78791ea935f9549f19efed7a7c4a188e02e39e86a51b","at":"2026-12-23T07:40:04.944Z"}
+
+- {"source":"2026-12-14/high-risk-skill-scoped-adjudication/high-risk-skill-scoped-adjudication.md#TASK-003#DELTA-002","op":"add","rule":"RULE-010","payload_sha256":"5301a89978a45c14e7282ca8d2a086f9f06537adab4020f300eb907370204e85","at":"2026-12-23T07:40:04.945Z"}
