@@ -946,9 +946,22 @@ class AgentRunnerExecutor:
             pending_error = exc
             raise
         finally:
-            cleanup_cancel = await self._cleanup_execution(poller, task, queue)
-            if pending_error is None and cleanup_cancel is not None:
-                raise cleanup_cancel
+            try:
+                cleanup_cancel = await self._cleanup_execution(poller, task, queue)
+            except BaseException as exc:
+                if pending_error is None:
+                    raise
+                context = self._request.run_context
+                logger.warning(
+                    "executor_cleanup_failed",
+                    extra={
+                        "run_id": str(context.run_id) if context is not None else None,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            else:
+                if pending_error is None and cleanup_cancel is not None:
+                    raise cleanup_cancel
 
     async def _cleanup_execution(
         self,
@@ -959,23 +972,35 @@ class AgentRunnerExecutor:
         """收口期间到达的取消先记录并完成清理；无既有取消时再由调用方继续传播首次取消。"""
         captured: list[asyncio.CancelledError] = []
         poller.cancel()
-        await self._settle_cleanup_task(poller, captured)
-        drainer: asyncio.Task[None] | None = None
         try:
             try:
-                if not queue.empty() or not task.done():
-                    drainer = asyncio.create_task(self._drain_event_queue(queue))
-                if not task.done():
-                    task.cancel()
-                    await self._settle_cleanup_task(task, captured)
-            finally:
-                if drainer is not None:
-                    queue.put_nowait(_DRAIN_END)
-                    await self._settle_cleanup_task(drainer, captured)
+                await self._settle_cleanup_task(poller, captured)
+            except Exception as exc:  # noqa: BLE001 —— 取消探测失败只能降级告警，不得跳过执行清理
+                context = self._request.run_context
+                logger.warning(
+                    "cancel_probe_failed",
+                    extra={
+                        "run_id": str(context.run_id) if context is not None else None,
+                        "error_type": type(exc).__name__,
+                    },
+                )
         finally:
-            if self._close is not None:
-                close_task = asyncio.create_task(self._close())
-                await self._settle_cleanup_task(close_task, captured)
+            drainer: asyncio.Task[None] | None = None
+            try:
+                try:
+                    if not queue.empty() or not task.done():
+                        drainer = asyncio.create_task(self._drain_event_queue(queue))
+                    if not task.done():
+                        task.cancel()
+                        await self._settle_cleanup_task(task, captured)
+                finally:
+                    if drainer is not None:
+                        queue.put_nowait(_DRAIN_END)
+                        await self._settle_cleanup_task(drainer, captured)
+            finally:
+                if self._close is not None:
+                    close_task = asyncio.create_task(self._close())
+                    await self._settle_cleanup_task(close_task, captured)
         return captured[0] if captured else None
 
     @staticmethod

@@ -850,3 +850,119 @@ async def test_first_cancel_when_close_finishes_same_tick_propagates() -> None:
     assert str(caught.value) == "shutdown-race"
     assert closed["value"] is True
     assert consumer.cancelled()
+
+
+@pytest.mark.unit
+async def test_cancel_probe_failure_still_cancels_cleans_and_preserves_cancel() -> None:
+    from muad_agent_core.model import ModelToolCall
+    from muad_agent_core.tools import (
+        ToolDefinition,
+        ToolEffect,
+        ToolExecutionPipeline,
+        ToolResult,
+    )
+
+    entered = asyncio.Event()
+    probe_failed = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    cleaned = asyncio.Event()
+    audits: list[Any] = []
+    drained: list[str] = []
+    closed = {"value": False}
+
+    async def broken_cancel_probe() -> bool:
+        probe_failed.set()
+        raise RuntimeError("cancel-probe-db-down")
+
+    async def persist_drained(events: Any) -> None:
+        drained.extend(event.type for event in events)
+
+    class _Audit:
+        def prepare(self, call: Any) -> None:
+            pass
+
+        async def record(self, event: Any) -> None:
+            audits.append(event)
+
+    async def slow(arguments: Any, *, call: Any) -> ToolResult:
+        entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.sleep(0.02)
+            cleaned.set()
+            return ToolResult("confirmed-after-cancel")
+        return ToolResult("unexpected")
+
+    class ToolProvider:
+        calls = 0
+
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="",
+                finish_reason="tool_calls",
+                tool_calls=(ModelToolCall(id="slow-probe", name="slow", arguments={}),),
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition("slow", "slow", {"type": "object"}, ToolEffect.READ, slow)
+    )
+    request = ExecutorRequest(
+        agent=ResolvedAgent(id=uuid.uuid4(), key="probe-fail", revision=1, instructions="help"),
+        model=ResolvedModel(
+            id=uuid.uuid4(),
+            revision=1,
+            model_id="gpt-4o-mini",
+            base_url="https://api.example.com/v1",
+        ),
+        input_text="run",
+        is_cancel_requested=broken_cancel_probe,
+        persist_drained_events=persist_drained,
+    )
+    provider = ToolProvider()
+    runner = AgentRunner(
+        provider=provider,
+        registry=registry,
+        tool_pipeline=ToolExecutionPipeline(registry=registry, audit=_Audit()),
+    )
+
+    async def close() -> None:
+        close_started.set()
+        await release_close.wait()
+        closed["value"] = True
+
+    executor = AgentRunnerExecutor(runner=runner, request=request, close=close)
+
+    async def consume() -> None:
+        async for _event in executor.run():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(entered.wait(), probe_failed.wait()), 2.0
+        )
+        await asyncio.sleep(0)
+        consumer.cancel("consumer-stop")
+        await asyncio.wait_for(cleanup_started.wait(), 2.0)
+        await asyncio.wait_for(close_started.wait(), 2.0)
+        release_close.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await asyncio.wait_for(consumer, 2.0)
+        assert str(caught.value) == "consumer-stop"
+        assert cleaned.is_set()
+        assert closed["value"] is True
+        assert "tool.completed" in drained
+        assert [event.status for event in audits] == ["SUCCEEDED"]
+        assert provider.calls == 1
+    finally:
+        release_close.set()
+        if not consumer.done():
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
