@@ -302,6 +302,11 @@ kubectl -n muad patch configmap muad-common --type merge -p '{"data":{
   "MUAD_ADJUDICATION_BACKEND":"so",
   "MUAD_ADJUDICATION_SO_PATH":"/app/lib/libmuad_adjudicate.so",
   "MUAD_ADJUDICATION_MODE":"ENFORCE",
+  "MUAD_ADJUDICATION_MODE_SKILL":"HIGH_RISK_ONLY",
+  "MUAD_ADJUDICATION_MODE_CHAT":"OBSERVE",
+  "MUAD_ADJUDICATION_MODE_TASK":"OBSERVE",
+  "MUAD_ADJUDICATION_MODE_EGRESS":"OBSERVE",
+  "MUAD_ADJUDICATION_SO_TIMEOUT_SECONDS":"70",
   "MUAD_ADJUDICATION_ON_UNAVAILABLE":"FAIL_CLOSED",
   "CMDINSPECT_LLM_URL":"",
   "CMDINSPECT_LLM_MODEL":"",
@@ -312,6 +317,22 @@ kubectl -n muad patch configmap muad-common --type merge -p '{"data":{
 }}'
 kubectl -n muad rollout restart deploy/muad-agent-runtime deploy/muad-agent-worker
 ```
+
+> 高危 skill 审核的档位组合：`MODE_SKILL=HIGH_RISK_ONLY`（只强制高危技能，normal 只记录）+ `MODE_CHAT/TASK/EGRESS=OBSERVE`。`MODE_TASK=OFF` 是任务通道**总开关**，会连技能域一起关掉，不要当降噪开关用。`SO_TIMEOUT` 必须大于 `CMDINSPECT_LLM_TIMEOUT` 并留缓冲，否则意图分类会被外层先截断。`MODE_*` 在 Run 启动时冻结，改完必须重启两个 Deployment。
+
+### 6.4.1 高危 skill 沙箱（bwrap）与上线自检
+
+**沙箱**：高危 skill 在 bwrap 里执行。ConfigMap 已有 `SANDBOX_MODE=bwrap`；`agent-runtime`/`agent-worker` 的 pod 还需放开 seccomp（仓库 `deploy/k8s/base` 已加 `seccompProfile: Unconfined`），并保证节点允许非特权 user namespace（`kernel.unprivileged_userns_clone=1` / `user.max_user_namespaces>0`）。否则高危调用会被 `SANDBOX_UNAVAILABLE` 拦下。若集群 PodSecurity 不允许 `Unconfined`，改用允许 `unshare`/`mount` 的自定义 seccomp profile。
+
+**上线前自检**（集成环境）：
+
+1. 镜像内 so 有效：`ls -l /app/lib/libmuad_adjudicate.so` 约 7.3MB、前 4 字节 `7f 45 4c 46`（ELF）、`sha256sum` 与发布值一致（当前 `340431ef…` 前缀）。
+2. 构建日志里 so 阶段是"staged N bytes"，不是 0 字节占位（拉包失败会静默降级、构建仍成功）。
+3. `MUAD_ADJUDICATION_BACKEND=so` 后跑一次高危技能调用，审计 `adjudicator_ref=so:libmuad_adjudicate.so@<sha8>`。
+4. 取判定 smoke：benign 命令 `allow`、`rm -rf /` 类 `block`、模糊命令 `review`。
+5. 迁移顺序：`migrate-job` 执行 `alembic upgrade head`，审核相关迁移在链尾（`0070 → 0071 → 0072`，单头 0072，见 §11）；两个需求同批上线时按此顺序最后应用。
+
+**凭据**：`CMDINSPECT_LLM_KEY` 只放 Secret（`deploy/k8s/base/secret.example.yaml` 已留位），不要放 ConfigMap。
 
 | 配置 | 落在哪 | 做法 |
 |---|---|---|

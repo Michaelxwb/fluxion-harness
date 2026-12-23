@@ -22,6 +22,11 @@ spec:
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
+        # 高危 skill 在 bwrap 沙箱执行：默认 seccomp 会拦 unshare(CLONE_NEWUSER)/mount，
+        # 这里放开；节点需允许非特权 user namespace（kernel.unprivileged_userns_clone=1）。
+        # 若集群 PodSecurity 禁止 Unconfined，改用允许 unshare/mount 的自定义 seccomp profile。
+        seccompProfile:
+          type: Unconfined
       containers:
         - name: app
           # 必须带 ghcr 前缀：裸名会被当 Docker Hub 的 docker.io/library/… 去拉，

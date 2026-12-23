@@ -108,7 +108,7 @@
 - **Depends**:
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.3
 - **Scenarios**: S-08, E-05
-- **Spec-Refs**: persistence/harness-data#RULE-008
+- **Spec-Refs**: persistence/harness-data#RULE-009
 - **Paths**: migrations/versions/0072_skill_risk_and_run_effective_risk.py, tests/migrations/test_skill_risk_migration.py
 - **E2E**:
 - **Skip-Tests**:
@@ -130,13 +130,14 @@
 
 ```json
 [
-  {"id":"DELTA-001","op":"update","target":"persistence/harness-data","ref":"RULE-008","before":"运行时工具审计表扩展审核字段：可空 adjudication_decision（allow/block/review/unavailable）、adjudicator_ref（<后端类型>:<标识>@<版本>，不含密钥）、final_command_hash（最终执行命令文本 hash）；control.mcp_server 增 capabilities 能力声明 JSONB（默认空数组，不含密钥）；新增列均兼容存量行、可回滚。","rule":"运行时工具审计表扩展审核字段：可空 adjudication_decision（allow/block/review/unavailable）、adjudicator_ref（<后端类型>:<标识>@<版本>，不含密钥）、final_command_hash（最终执行命令文本 hash）、risk_level（high/normal，可空=未审核）；control.mcp_server 增 capabilities 能力声明 JSONB（默认空数组，不含密钥）；新增列均兼容存量行、可回滚。","evidence":"backend design §3.3/§3.6.3、scenarios S-01/S-03"},
+  {"id":"DELTA-001","op":"update","target":"persistence/harness-data","ref":"RULE-009","before":"运行时工具审计表扩展审核字段：可空 adjudication_decision（allow/block/review/unavailable）、adjudicator_ref（<后端类型>:<标识>@<版本>，不含密钥）、final_command_hash（最终执行命令文本 hash）；control.mcp_server 增 capabilities 能力声明 JSONB（默认空数组，不含密钥）；新增列均兼容存量行、可回滚。","rule":"运行时工具审计表扩展审核字段：可空 adjudication_decision（allow/block/review/unavailable）、adjudicator_ref（<后端类型>:<标识>@<版本>，不含密钥）、final_command_hash（最终执行命令文本 hash）、risk_level（high/normal，可空=未审核）；control.mcp_server 增 capabilities 能力声明 JSONB（默认空数组，不含密钥）；新增列均兼容存量行、可回滚。","evidence":"backend design §3.3/§3.6.3、scenarios S-01/S-03"},
   {"id":"DELTA-002","op":"add","target":"persistence/harness-data","rule":"control.skill 增 risk_level（high/normal，缺省 normal，存量刷新 normal，写入仅接受这两个值）；runtime.run_record 增 effective_risk（high/normal，可空=尚未调用 skill，运行期只升不降）；审核相关迁移（含 mss-command-inspector-integration 的审核迁移与本需求迁移）必须始终位于 Alembic 迁移链最后一个节点（单 head），合并主线带入新迁移时须重排。","evidence":"PRD Q2/Q4/Q-E、backend design §3.3/§3.4.4、scenarios S-08/E-05"}
 ]
 ```
 
 ### Log
 - [2026-12-14] created (draft)
+- [2026-12-23] DELTA-001 由 RULE-008 改指 RULE-009：RULE-008 在 runtime-pg-io-reduction 归档后已占用为“压缩证据”规则，审计字段规则现为 RULE-009（本 Delta 的 before 与当前 RULE-009 原文一致）。
 
 ---
 - [2026-12-15T04:32:15.061Z] started tests=33cc98d3be9d
@@ -193,7 +194,7 @@
 - **Depends**: TASK-003
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.3, #3.5.1, #3.7.1
 - **Scenarios**: S-01, S-08, B-05, E-05
-- **Spec-Refs**: snapshot/harness-snapshot#RULE-010, persistence/harness-data#RULE-008
+- **Spec-Refs**: snapshot/harness-snapshot#RULE-010, persistence/harness-data#RULE-009
 - **Paths**: apps/console-platform/backend/src/muad_console_platform/infrastructure/models/control.py, apps/console-platform/backend/src/muad_console_platform/application/dto.py, apps/console-platform/backend/src/muad_console_platform/application/skill_service.py, packages/contracts/src/muad_contracts/snapshot.py, packages/contracts/src/muad_contracts/scheduling.py, apps/agent-worker/src/muad_agent_worker/application/schedule_admission.py, apps/agent-runtime/src/muad_agent_runtime/application/run_service.py, tests/console_skill/test_skill_risk_model.py, tests/agent_runtime/test_skill_risk_snapshot.py
 - **E2E**:
 - **Skip-Tests**:
@@ -371,7 +372,7 @@
 - **Depends**: TASK-003, TASK-005
 - **Source**: high-risk-skill-scoped-adjudication.backend.design.md#3.4.1, #3.4.5
 - **Scenarios**: S-08, B-05
-- **Spec-Refs**: rel/harness-rel#RULE-002, persistence/harness-data#RULE-008
+- **Spec-Refs**: rel/harness-rel#RULE-002, persistence/harness-data#RULE-009
 - **Paths**: apps/console-platform/backend/src/muad_console_platform/api/skills.py, apps/console-platform/backend/src/muad_console_platform/application/dto.py, apps/console-platform/backend/src/muad_console_platform/application/skill_service.py, tests/console_skill/test_skill_risk_api.py
 - **E2E**:
 - **Skip-Tests**:
