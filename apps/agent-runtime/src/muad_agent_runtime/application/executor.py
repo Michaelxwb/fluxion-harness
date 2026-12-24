@@ -425,6 +425,7 @@ class ExecutorRequest:
     credentials_client: CredentialsClient | None = None
     #: 失败路径读取当前 Skill invocation contract；只用于校验 allowed_values。
     resolve_client: ResolveClient | None = None
+    freeze_reply_locale: Callable[[str | None], Awaitable[str | None]] | None = None
 
 
 def execution_defaults_for(request: ExecutorRequest) -> ExecutionDefaults:
@@ -1137,6 +1138,7 @@ class AgentRunnerExecutor:
             active_skills=self._request.active_skills,
             policy=agent_policy_for(self._request),
             reply_locale=execution_defaults_for(self._request).locale,
+            freeze_reply_locale=self._request.freeze_reply_locale,
             reply_timezone=execution_defaults_for(self._request).timezone,
             temperature=_float_param(params, "temperature"),
             max_tokens=_int_param(params, "max_tokens"),

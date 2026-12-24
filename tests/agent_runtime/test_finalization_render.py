@@ -15,19 +15,30 @@ from muad_agent_core.agent.termination import (
 from muad_agent_runtime.application.finalization import (
     ToolCallRecord,
     build_finalization_facts,
-    disclosure_locale,
     render_cancelled,
     render_finalization,
     render_pending_failure,
 )
 
 
-def test_disclosure_locale_follows_the_visible_reply_language() -> None:
-    english = "Run result: FAILED. Error code: UAT_ALWAYS_FAIL. The skill failed once."
-    chinese = "执行事实：技能失败，错误码 UAT_ALWAYS_FAIL，未产生任何文件或副作用。"
-    assert disclosure_locale(english, fallback="zh-CN") == "en-US"
-    assert disclosure_locale(chinese, fallback="en-US") == "zh-CN"
-    assert disclosure_locale("FAILED 失败", fallback="zh-CN") == "zh-CN"
+@pytest.mark.parametrize(
+    ("locale", "raw", "expected"),
+    [
+        ("en-US", "请求参数校验失败", "Blocked: The request is incomplete or malformed."),
+        ("zh-CN", "Request validation failed", "阻塞：请求信息不完整或格式不正确。"),
+    ],
+)
+def test_budget_blocker_uses_requested_locale_even_when_diagnostics_differ(locale, raw, expected) -> None:
+    failure = ToolCallRecord(
+        tool_name="execute", business_status="FAILED", failure_layer="CONTENT",
+        error_code="COMMON_VALIDATION_ERROR", error_message=raw,
+    )
+    facts = _facts(
+        reason_status="BUDGET_EXCEEDED", error_code="RUN_BUDGET_EXCEEDED", records=[failure]
+    )
+    body = render_finalization(facts, locale=locale, include_technical=False)
+    assert expected in body
+    assert raw not in body and "COMMON_VALIDATION_ERROR" not in body
 
 
 def test_pending_non_query_failure_is_disclosed_after_completion() -> None:

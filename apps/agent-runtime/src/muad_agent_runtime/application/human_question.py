@@ -27,6 +27,7 @@ from .checkpoint import _notify_waiting_confirmation
 from .execution_status import project_execution_status
 from .memory_confirmation import MemoryConfirmationService
 from .memory_proposals import locked_confirmation_execution
+from .reply_locale import read_reply_locale
 from .run_events import EventWriter
 from .suspension_slot import SuspensionSlot
 
@@ -184,7 +185,7 @@ class HumanQuestion:
                     request.prompt,
                     options,
                     multi_select=self._multi_select,
-                    locale=self._locale,
+                    locale=await read_reply_locale(session, run, self._submission) or self._locale,
                 )
                 session.add(
                     RunInterrupt(

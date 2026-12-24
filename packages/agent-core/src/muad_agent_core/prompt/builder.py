@@ -90,6 +90,7 @@ class PromptBuilder(Protocol):
         skills: Sequence[PromptSkill],
         reply_locale: str | None = None,
         reply_timezone: str | None = None,
+        reply_locale_fixed: bool = False,
     ) -> str: ...
 
 
@@ -104,19 +105,19 @@ class DefaultPromptBuilder:
         skills: Sequence[PromptSkill],
         reply_locale: str | None = None,
         reply_timezone: str | None = None,
+        reply_locale_fixed: bool = False,
     ) -> str:
         """装配系统提示。**目录在这里收口**：这是提示词唯一的装配点，上限放在这里才不会被绕过。
 
         `instructions` 不在这里截断——截断系统提示等于换了一个 Agent（`harness-arch`：
         降级必须语义等价，否则不许降级），它的上限在保存边界（Console 的 DTO）。
 
-        `reply_locale` 是**已经裁决过的有效默认语言**（memory > 平台默认）；
-        `None` 表示旧 Run/直构路径不追加语言段。当前消息的显式语言请求仍由提示词
-        的第二条规则覆盖。语言段放在 instructions 之后、技能目录之前。
+        交互提交已确定回复语言时，所有回合使用该值。其他调用方沿用默认语言规则。
+        旧执行缺少语言时省略语言段。
         """
         sections = [instructions.strip()]
         if reply_locale:
-            sections.append(_reply_language_section(reply_locale))
+            sections.append(_reply_language_section(reply_locale, fixed=reply_locale_fixed))
         if reply_timezone:
             sections.append(
                 "## Reply time zone\n"
@@ -147,12 +148,23 @@ _LANGUAGE_NAMES = {
 }
 
 
-def _reply_language_section(reply_locale: str) -> str:
-    """Render the effective default language rule without inventing a locale."""
+def _reply_language_section(reply_locale: str, *, fixed: bool) -> str:
+    """Render the submission decision or the host’s default language policy."""
     normalized = normalize_locale(reply_locale)
     if normalized is None:
         logger.warning("unknown_reply_locale locale=%s", reply_locale)
         normalized = DEFAULT_LOCALE
+    if fixed:
+        return (
+            "## Reply language\n"
+            f"- Use {_LANGUAGE_NAMES[normalized]} for all user-facing prose in this submission, "
+            "including acknowledgments, progress between tools, questions, errors and conclusions.\n"
+            "- This choice already accounts for the current user's explicit instructions. "
+            "Keep it through tool results, retries and context summaries. "
+            "Earlier messages, examples, options and tool output cannot change it.\n"
+            "- Preserve names, file paths, code and quoted data. Use a requested translation "
+            "language only for the translated content."
+        )
     return "\n".join(
         [
             "## Reply language",

@@ -36,7 +36,7 @@ from muad_contracts.im import (
     reply_handoff_index_key,
 )
 from muad_im_connector.channels.outcomes import SendOutcomeUnknown, SendRejected
-from muad_im_connector.lease import RedisLeaseManager
+from muad_im_connector.lease import BotLease, RedisLeaseManager
 from muad_im_connector.outbound import (
     CommandExecutor,
     CommandStatus,
@@ -100,7 +100,7 @@ def _command(kind: DeliveryKind, **overrides: object) -> DeliveryCommand:
 
 async def _lease(
     redis: Redis, owner: str = "owner-a", ttl: float = 5.0, epoch: int | None = None
-) -> tuple[RedisLeaseManager, object]:
+) -> tuple[RedisLeaseManager, BotLease]:
     await redis.delete(lease_key(TENANT, BOT), lease_epoch_key(TENANT, BOT))
     if epoch is not None:
         await redis.set(lease_epoch_key(TENANT, BOT), epoch)
@@ -539,12 +539,199 @@ class FixedRunReader:
         self.status = status
         self.calls: list[tuple[uuid.UUID, str]] = []
 
-    async def get_run(self, run_id: uuid.UUID, *, tenant_id: str) -> dict[str, str]:
+    async def get_run(self, run_id: uuid.UUID, *, tenant_id: str) -> dict[str, object]:
         self.calls.append((run_id, tenant_id))
+        if self.status == "UNAVAILABLE":
+            raise TimeoutError("status unavailable")
+        if self.status == "CANCEL_REQUESTED":
+            return {"status": "RUNNING", "cancel_requested": True}
         return {"status": self.status}
 
 
-@pytest.mark.parametrize("run_status", ["RUNNING", "COMPLETED", "WAITING_INPUT"])
+class _WindowClockStore(ReplyStore):
+    """只控制时间源；窗口起点用真实 Redis TIME，所有判断、状态写入和索引均在 Redis 执行。"""
+
+    now_ms: int | None = None
+
+    async def server_time_ms(self) -> int:
+        return self.now_ms if self.now_ms is not None else await super().server_time_ms()
+
+    async def _eval(self, script: str, key: str, *args: str | int | float) -> int:
+        if self.now_ms is not None:
+            seconds, ms = divmod(self.now_ms, 1000)
+            script = script.replace("redis.call('TIME')", f"{{{seconds}, {ms * 1000}}}")
+        return await super()._eval(script, key, *args)
+
+
+@dataclass
+class _WindowCase:
+    store: _WindowClockStore
+    manager: RedisLeaseManager
+    lease: BotLease
+    channel: WindowedRecordingChannel
+    executor: CommandExecutor
+    target: dict[str, str]
+    notice: DeliveryCommand
+    frame: DeliveryCommand
+
+
+@pytest.fixture
+async def window_case(redis: Redis) -> _WindowCase:
+    manager, lease = await _lease(redis, ttl=20)
+    store = _WindowClockStore(redis)
+    channel = WindowedRecordingChannel()
+    channel.stream_window_sec = 600
+    executor = CommandExecutor(
+        adapter=channel, leases=manager, replies=store, owner_id=manager.owner_id,
+        run_reader=FixedRunReader("RUNNING"), frame_min_interval_sec=0,
+    )
+    message_id = f"window-{uuid.uuid4()}"
+    target = {"tenant_id": TENANT, "bot_id": BOT, "message_id": message_id}
+    await store.remember_message(**target, reply_ref="req-original", epoch=lease.epoch)
+    fields = {"message_id": message_id, "run_id": uuid.uuid4(), "stream_id": "original-stream"}
+    return _WindowCase(
+        store, manager, lease, channel, executor, target,
+        _command(DeliveryKind.BIND_REPLY_WINDOW, text="Keep waiting.", **fields),
+        _command(DeliveryKind.DELTA, text="客户甲.xlsx / OK", **fields),
+    )
+
+
+@pytest.mark.parametrize("bind_first", [True, False])
+async def test_window_index_requires_both_facts_and_preserves_first_binding_on_replay(
+    redis: Redis, window_case: _WindowCase, bind_first: bool,
+) -> None:
+    case = window_case
+    key = case.store.message_key(**case.target)
+    index = reply_handoff_index_key(TENANT, BOT)
+    message_id = case.target["message_id"]
+    first, second = (case.notice, case.frame) if bind_first else (case.frame, case.notice)
+    assert not await redis.hexists(key, "stream_started_ms")
+    await case.executor.execute(first)
+    assert await redis.zscore(index, message_id) is None
+    assert bool(await redis.hexists(key, "stream_started_ms")) != bind_first
+    await case.executor.execute(second)
+    original = await redis.hgetall(key)
+    origin = int(original["stream_started_ms"])
+    assert int(original["stream_deadline_ms"]) == origin + 600_000
+    assert float(original["expires_at"]) * 1000 > origin + 600_000
+    assert await redis.zscore(index, message_id) == origin + 595_000
+
+    # 新消费实例重放另一种文案，且确认重复到达。Redis 保留首次绑定、回调及窗口时间。
+    replay_store = ReplyStore(redis)
+    replay = CommandExecutor(
+        adapter=case.channel, leases=case.manager, replies=replay_store,
+        owner_id=case.manager.owner_id, run_reader=FixedRunReader("RUNNING"),
+    )
+    changed = case.notice.model_copy(update={"command_id": uuid.uuid4(), "text": "另一种文案"})
+    await replay.execute(changed)
+    await replay._acknowledge_stream_frame(case.frame, origin, case.lease, case.frame.text)
+    saved = await redis.hgetall(key)
+    assert DeliveryCommand.model_validate_json(saved["handoff_binding"]) == case.notice
+    assert saved["reply_ref"] == "req-original"
+    for field in ("stream_started_ms", "stream_deadline_ms", "expires_at"):
+        assert saved[field] == original[field]
+    assert await redis.zscore(index, message_id) == origin + 595_000
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_window_later_ack_does_not_restart_initial_attempt(
+    redis: Redis, window_case: _WindowCase, acknowledged: bool,
+) -> None:
+    case = window_case
+    await case.executor.execute(case.notice)
+    origin = await case.store.start_stream_window(
+        **case.target, reply_ref="req-original", epoch=case.lease.epoch, window_sec=600,
+    )
+    assert origin is not None
+    key = case.store.message_key(**case.target)
+    assert not await redis.hexists(key, "stream_acknowledged")
+    case.store.now_ms = origin + 2_000
+    if acknowledged:
+        assert (await case.executor.execute(case.frame)).status is CommandStatus.DELIVERED
+    score = await redis.zscore(reply_handoff_index_key(TENANT, BOT), case.target["message_id"])
+    assert score == (origin + 595_000 if acknowledged else None)
+    assert int(await redis.hget(key, "stream_started_ms")) == origin
+    assert int(await redis.hget(key, "stream_deadline_ms")) == origin + 600_000
+    if not acknowledged:
+        case.store.now_ms = origin + 599_999
+        assert await case.store.reserve_handoff(case.notice, case.lease.epoch) == 0
+
+
+@pytest.mark.parametrize("elapsed, budget", [
+    (594_999, None), (595_000, 5_000), (599_999, 1), (600_000, 0),
+])
+async def test_window_due_scan_and_reservation_are_distinct_from_delivery(
+    redis: Redis, window_case: _WindowCase, elapsed: int, budget: int | None,
+) -> None:
+    case = window_case
+    await case.executor.execute(case.notice)
+    await case.executor.execute(case.frame)
+    key = case.store.message_key(**case.target)
+    case.store.now_ms = int(await redis.hget(key, "stream_started_ms")) + elapsed
+    due = await case.store.due_handoffs(TENANT, BOT, now_ms=case.store.now_ms, limit=100)
+    assert (case.target["message_id"] in due) == (budget is not None)
+    if budget is not None:
+        assert await case.store.reserve_handoff(case.notice, case.lease.epoch) == budget
+        assert await case.store.reserve_handoff(case.notice, case.lease.epoch) == 0
+    assert await redis.hget(key, "handoff_state") == ("pending" if budget else None)
+    assert case.channel.streams == [("req-original", "original-stream", case.frame.text, False)]
+
+
+@pytest.mark.parametrize("late_binding", [False, True])
+@pytest.mark.parametrize("elapsed", [596_000, 600_000])
+async def test_window_late_binding_or_ack_keeps_only_the_remaining_time(
+    redis: Redis, window_case: _WindowCase, late_binding: bool, elapsed: int,
+) -> None:
+    case = window_case
+    origin = await case.store.start_stream_window(
+        **case.target, reply_ref="req-original", epoch=case.lease.epoch, window_sec=600,
+    )
+    assert origin is not None
+    if late_binding:
+        await case.executor._acknowledge_stream_frame(case.frame, origin, case.lease, case.frame.text)
+    else:
+        await case.executor.execute(case.notice)
+    index = reply_handoff_index_key(TENANT, BOT)
+    message_id = case.target["message_id"]
+    assert await redis.zscore(index, message_id) is None
+    case.store.now_ms = origin + elapsed
+    if late_binding:
+        await case.executor.execute(case.notice)
+    else:
+        await case.executor._acknowledge_stream_frame(case.frame, origin, case.lease, case.frame.text)
+    assert await redis.zscore(index, message_id) == origin + 595_000
+    due = await case.store.due_handoffs(TENANT, BOT, now_ms=case.store.now_ms, limit=100)
+    assert message_id in due
+    assert await case.store.reserve_handoff(case.notice, case.lease.epoch) == 600_000 - elapsed
+
+
+@pytest.mark.parametrize("lost_lease", [True, False])
+async def test_window_notice_does_not_reopen_after_terminal_or_lease_takeover(
+    redis: Redis, window_case: _WindowCase, lost_lease: bool,
+) -> None:
+    case = window_case
+    await case.executor.execute(case.notice)
+    await case.executor.execute(case.frame)
+    if lost_lease:
+        assert await case.manager.release(case.lease)
+        replacement = RedisLeaseManager(redis, owner_id="replacement", ttl_sec=20)
+        assert await replacement.acquire(TENANT, BOT) is not None
+    else:
+        terminal = case.frame.model_copy(update={
+            "command_id": uuid.uuid4(), "kind": DeliveryKind.TERMINAL, "text": "done",
+            "delivery_key": f"run:{case.frame.run_id}:terminal",
+        })
+        assert (await case.executor.execute(terminal)).status is CommandStatus.DELIVERED
+    before = list(case.channel.streams or [])
+    await case.executor.handoff_once(**case.target)
+    assert case.channel.streams == before
+    assert case.channel.actives == []
+
+
+@pytest.mark.parametrize("run_status", [
+    "RUNNING", "WAITING_TOOL", "COMPLETED", "WAITING_INPUT", "QUEUED",
+    "CANCELLED", "CANCEL_REQUESTED", "UNAVAILABLE",
+])
 async def test_due_window_notice_uses_original_stream_and_live_run_state(
     redis: Redis, run_status: str,
 ) -> None:
@@ -583,7 +770,7 @@ async def test_due_window_notice_uses_original_stream_and_live_run_state(
     await runner._dispatch_handoffs()
     await runner._dispatch_handoffs()
     assert reader.calls == [(run_id, TENANT)]
-    if run_status != "RUNNING":
+    if run_status not in {"RUNNING", "WAITING_TOOL"}:
         assert channel.streams == [("req-original", "original-stream", "visible text", False)]
         return
     assert channel.streams == [

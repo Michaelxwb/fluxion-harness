@@ -294,6 +294,8 @@ class AgentRunRequest:
     # 宿主已授权的单个动作。沿用完整工具执行链，跳过模型决策。
     bound_tool: ModelToolCall | None = None
     reply_published: Callable[[], bool] | None = None
+    # Interactive hosts persist the final choice before any model or tool activity.
+    freeze_reply_locale: Callable[[str | None], Awaitable[str | None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,13 +729,13 @@ class AgentRunner:
             on_assistant_turn,
             on_tool_completed,
         )
-        startup_component = await self._load_startup_component()
+        effective_locale = await self._startup_locale(request)
         initial = self._initial_state(
             request,
             checkpoint or RunnerCheckpoint(),
             callbacks,
             context_cursor,
-            startup_component=startup_component,
+            effective_locale=effective_locale,
         )
         self._latest_state = initial
         try:
@@ -789,6 +791,16 @@ class AgentRunner:
         self._startup_component_pending = True
         return component
 
+    async def _startup_locale(self, request: AgentRunRequest) -> str | None:
+        component = await self._load_startup_component()
+        memory_locale = request.memory_language
+        if memory_locale is None and component is not None:
+            memory_locale = component.language
+        candidate = resolve_reply_locale(request.reply_locale, memory_locale)
+        if request.freeze_reply_locale is None:
+            return candidate
+        return await request.freeze_reply_locale(candidate)
+
     def _initial_state(
         self,
         request: AgentRunRequest,
@@ -796,16 +808,13 @@ class AgentRunner:
         callbacks: RunnerCallbacks,
         context_cursor: int | None,
         *,
-        startup_component: MemoryComponent | None = None,
+        effective_locale: str | None,
     ) -> AgentRunState:
-        memory_locale = request.memory_language
-        if memory_locale is None and startup_component is not None:
-            memory_locale = startup_component.language
-        effective_locale = resolve_reply_locale(request.reply_locale, memory_locale)
         system = self._prompt_builder.build(
             instructions=request.instructions,
             skills=request.skills,
             reply_locale=effective_locale,
+            reply_locale_fixed=request.freeze_reply_locale is not None,
             reply_timezone=request.reply_timezone,
         )
         run_input = request.run_input

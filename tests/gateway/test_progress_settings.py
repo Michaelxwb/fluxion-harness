@@ -15,6 +15,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -22,6 +26,7 @@ import httpx
 import pytest
 from fakes import FakeConsoleClient, FakeRuntimeClient, make_envelope, resolved_response
 from muad_api import AppError
+from muad_api.catalog import MessageCatalog
 from muad_api.error_codes import ErrorCode
 from muad_api.metrics import render_metrics
 from muad_contracts import DeliveryRouteInput
@@ -83,6 +88,8 @@ def _pipeline(catalog, console, runtime, settings_client) -> InboundPipeline:  #
         settings_client=settings_client,
         tenant_id="tenant-1",
         delta_flush_interval_sec=30.0,
+        runtime_reconnect_attempts=1,
+        runtime_reconnect_delay_sec=0.0,
     )
 
 
@@ -250,6 +257,239 @@ async def test_reply_window_registration_is_scoped_to_the_wecom_route(channel: s
         assert (payload["kind"], payload["message_id"], payload["run_id"]) == (
             DeliveryKind.BIND_REPLY_WINDOW, "message", run_id,
         )
+
+
+def _window_pipeline(
+    catalog: MessageCatalog, runtime: FakeRuntimeClient, entry: str = "en-US",
+) -> tuple[InboundPipeline, AsyncMock]:
+    console = FakeConsoleClient()
+    console.resolve_response = resolved_response()
+    settings = FakePlatformSettingsClient([_snapshot({"locale": {"default_locale": entry}})])
+    sink = AsyncMock()
+    sink.await_result.return_value = {"status": "DELIVERED"}
+    return _pipeline(catalog, console, runtime, settings), sink
+
+
+def _commands(sink: AsyncMock) -> list[dict[str, Any]]:
+    return [call.kwargs for call in sink.enqueue.await_args_list]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "entry, locale, notice, phase",
+    [("zh-CN", "en-US", "WeCom", "Thinking"), ("en-US", "zh-CN", "企微", "思考中")],
+)
+async def test_window_waits_for_locale_and_binding_during_long_queue(
+    catalog: MessageCatalog, monkeypatch: pytest.MonkeyPatch,
+    entry: str, locale: str, notice: str, phase: str,
+) -> None:
+    run_id = str(uuid4())
+    started = datetime.now(UTC) - timedelta(seconds=650)
+    runtime = FakeRuntimeClient([
+        SseEvent("run.created", {}, run_id, 1, started.isoformat()),
+        SseEvent("run.stage", {"stage": "QUEUED"}, run_id, 2),
+        SseEvent("run.reply_locale", {"reply_locale": locale}, run_id, 3),
+        SseEvent("model.started", {}, run_id, 4),
+        SseEvent("run.completed", {"final_text": "OK"}, run_id, 5),
+    ])
+    pipeline, sink = _window_pipeline(catalog, runtime, entry)
+
+    async def with_ticks(
+        events: AsyncIterator[SseEvent], *, interval: float,
+    ) -> AsyncIterator[SseEvent | None]:
+        async for event in events:
+            if event.type == "run.reply_locale":
+                for _ in range(3):
+                    yield None
+                    await asyncio.sleep(0)
+                    sink.enqueue.assert_not_awaited()
+            yield event
+            if event.type == "run.reply_locale":
+                assert [cmd["kind"] for cmd in _commands(sink)] == [DeliveryKind.BIND_REPLY_WINDOW]
+
+    monkeypatch.setattr(inbound, "iter_with_ticks", with_ticks)
+    adapter = RoutedChannelAdapter("WECOM", sink=sink)
+    assert await pipeline.handle(adapter, make_envelope("3", message_id="queued"))
+    binding, status = _commands(sink)
+    assert binding["text"].startswith(notice)
+    assert status["kind"] == DeliveryKind.DELTA and status["status"]
+    assert phase in status["text"] and "10:" in status["text"]
+    assert binding["message_id"] == status["message_id"] == "queued"
+    assert binding["run_id"] == status["run_id"] == run_id
+    assert binding["stream_id"] == status["stream_id"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [False, True])
+@pytest.mark.parametrize("first", [
+    SseEvent("model.started", {}),
+    SseEvent("tool.started", {"tool_call_id": "c1"}),
+    SseEvent("run.waiting_tool", {}),
+    SseEvent("run.resumed", {}),
+    SseEvent("message.delta", {"delta": "客户甲"}),
+    SseEvent("artifact.created", {"preview": "客户甲"}),
+])
+async def test_window_legacy_activity_binds_once_before_output_and_keeps_late_locale(
+    catalog: MessageCatalog, invalid: bool, first: SseEvent, caplog: pytest.LogCaptureFixture,
+) -> None:
+    run_id = str(uuid4())
+    events = [
+        SseEvent("run.created", {}, run_id, 1),
+        SseEvent("message.delta", {"delta": ""}, run_id, 2),
+        SseEvent("artifact.created", {"preview": "  "}, run_id, 3),
+    ]
+    if invalid:
+        events.append(SseEvent("run.reply_locale", {"reply_locale": "fr-FR"}, run_id, 4))
+    events += [
+        first,
+        SseEvent("run.reply_locale", {"reply_locale": "zh-CN"}, run_id, 5),
+        SseEvent("task.accepted", {}, run_id, 6),
+    ]
+    pipeline, sink = _window_pipeline(catalog, FakeRuntimeClient(events))
+    assert await pipeline.handle(RoutedChannelAdapter("WECOM", sink=sink), make_envelope("3"))
+    binding, *outputs = _commands(sink)
+    assert binding["kind"] == DeliveryKind.BIND_REPLY_WINDOW
+    assert binding["text"].startswith("WeCom")
+    assert all(cmd["kind"] != DeliveryKind.BIND_REPLY_WINDOW for cmd in outputs)
+    texts = [cmd.get("text") for cmd in outputs]
+    assert "任务已受理，完成后会通知你" in texts
+    if first.type in {"message.delta", "artifact.created"}:
+        assert texts.count("客户甲") == 1
+    assert "reply_locale_after_window_registration" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("end", [
+    SseEvent("run.completed", {"final_text": "done"}),
+    SseEvent("run.failed", {"error_code": "MODEL_UNAVAILABLE"}),
+    SseEvent("run.stage", {"stage": "WAITING_INPUT"}),
+    SseEvent("task.accepted", {}),
+])
+async def test_window_no_activity_needs_no_binding_or_preparing_frame(
+    catalog: MessageCatalog, end: SseEvent,
+) -> None:
+    runtime = FakeRuntimeClient([SseEvent("run.created", {}, str(uuid4()), 1), end])
+    pipeline, sink = _window_pipeline(catalog, runtime)
+    assert await pipeline.handle(RoutedChannelAdapter("WECOM", sink=sink), make_envelope())
+    commands = _commands(sink)
+    if end.type == "task.accepted":
+        assert [cmd["kind"] for cmd in commands] == [DeliveryKind.TEXT]
+        assert commands[0]["text"] == "Task accepted. You will be notified when it finishes."
+    else:
+        assert commands == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rejected", [True, False])
+async def test_window_rejection_or_disconnection_before_locale_is_one_independent_receipt(
+    catalog: MessageCatalog, rejected: bool,
+) -> None:
+    run_id = str(uuid4())
+    runtime = FakeRuntimeClient([SseEvent("run.created", {}, run_id, 1)])
+    if rejected:
+        runtime.run_error = AppError(str(ErrorCode.COMMON_VALIDATION_ERROR))
+    pipeline, sink = _window_pipeline(catalog, runtime)
+    await pipeline.handle(RoutedChannelAdapter("WECOM", sink=sink), make_envelope())
+    assert runtime.open_calls == ([] if rejected else [(run_id, 1)])
+    receipt, = _commands(sink)
+    assert receipt["kind"] in {DeliveryKind.TEXT, DeliveryKind.TERMINAL}
+    assert receipt["text"] == (
+        "Request validation failed" if rejected
+        else "The service was interrupted. Please resend your message."
+    )
+
+
+@pytest.mark.unit
+async def test_window_ignores_foreign_and_stale_frames_before_registration(
+    catalog: MessageCatalog,
+) -> None:
+    run_id, foreign = str(uuid4()), str(uuid4())
+    runtime = FakeRuntimeClient([
+        SseEvent("run.created", {}, run_id, 1),
+        SseEvent("model.started", {}, foreign, 99),
+        SseEvent("message.delta", {"delta": "foreign"}, foreign, 100),
+        SseEvent("run.completed", {}, foreign, 101),
+    ])
+    runtime.reconnect_events = [
+        SseEvent("run.reply_locale", {"reply_locale": "en-US"}, run_id, 2),
+        SseEvent("message.delta", {"delta": "body"}, run_id, 3),
+        SseEvent("message.delta", {"delta": "duplicate"}, run_id, 3),
+        SseEvent("run.completed", {"final_text": "body"}, run_id, 4),
+    ]
+    pipeline, sink = _window_pipeline(catalog, runtime, "zh-CN")
+    assert await pipeline.handle(RoutedChannelAdapter("WECOM", sink=sink), make_envelope("3"))
+    assert runtime.open_calls == [(run_id, 1)]
+    binding, body = _commands(sink)
+    assert binding["kind"] == DeliveryKind.BIND_REPLY_WINDOW
+    assert binding["text"].startswith("WeCom")
+    assert body["kind"] == DeliveryKind.DELTA and body["text"] == "body"
+
+
+@pytest.mark.unit
+async def test_window_registration_failure_keeps_body_and_terminal_receipt(
+    catalog: MessageCatalog, caplog: pytest.LogCaptureFixture,
+) -> None:
+    run_id = str(uuid4())
+    runtime = FakeRuntimeClient([
+        SseEvent("run.created", {}, run_id, 1),
+        SseEvent("run.reply_locale", {"reply_locale": "en-US"}, run_id, 2),
+        SseEvent("message.delta", {"delta": "客户甲"}, run_id, 3),
+        SseEvent("task.accepted", {}, run_id, 4),
+    ])
+    pipeline, sink = _window_pipeline(catalog, runtime, "zh-CN")
+
+    async def enqueue(**kwargs: Any) -> str:
+        if kwargs["kind"] == DeliveryKind.BIND_REPLY_WINDOW:
+            raise ConnectionError("transport unavailable")
+        return "command-id"
+
+    sink.enqueue.side_effect = enqueue
+    assert await pipeline.handle(RoutedChannelAdapter("WECOM", sink=sink), make_envelope())
+    commands = _commands(sink)
+    assert sum(cmd["kind"] == DeliveryKind.BIND_REPLY_WINDOW for cmd in commands) == 1
+    assert "reply_window_registration_failed" in caplog.text
+    assert [cmd.get("text") for cmd in commands if not cmd.get("status")][1:3] == [
+        "客户甲", "Task accepted. You will be notified when it finishes.",
+    ]
+    assert commands[-1]["kind"] == DeliveryKind.TERMINAL
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cut", [1, 2])
+async def test_window_replay_preserves_original_identity_and_new_answer_binds_separately(
+    catalog: MessageCatalog, cut: int,
+) -> None:
+    run_id = str(uuid4())
+    frames = [
+        SseEvent("run.created", {}, run_id, 1),
+        SseEvent("run.reply_locale", {"reply_locale": "en-US"}, run_id, 2),
+        SseEvent("run.reply_locale", {"reply_locale": "en-US"}, run_id, 3),
+        SseEvent("run.stage", {"stage": "WAITING_INPUT"}, run_id, 4),
+    ]
+    runtime = FakeRuntimeClient(frames[:cut])
+    runtime.reconnect_events = frames[cut:]
+    pipeline, sink = _window_pipeline(catalog, runtime, "zh-CN")
+    adapter = RoutedChannelAdapter("WECOM", sink=sink)
+    original = make_envelope("Please reply in English", message_id="initial")
+    assert await pipeline.handle(adapter, original)
+    assert runtime.open_calls == [(run_id, cut)]
+    assert runtime.run_keys == ["initial"]
+    runtime.events = frames
+    assert await pipeline.handle(adapter, original)
+    runtime.events = [
+        SseEvent("run.created", {}, run_id, 5),
+        SseEvent("run.reply_locale", {"reply_locale": "zh-CN"}, run_id, 6),
+        SseEvent("model.started", {}, run_id, 7),
+        SseEvent("run.completed", {"final_text": "答案"}, run_id, 8),
+    ]
+    assert await pipeline.handle(adapter, make_envelope("3", message_id="answer"))
+    bindings = [cmd for cmd in _commands(sink) if cmd["kind"] == DeliveryKind.BIND_REPLY_WINDOW]
+    first, replay, answer = bindings
+    assert first == replay
+    assert first["text"].startswith("WeCom") and answer["text"].startswith("企微")
+    assert first["message_id"] == "initial" and answer["message_id"] == "answer"
+    assert first["stream_id"] != answer["stream_id"]
+    assert first["run_id"] == answer["run_id"] == run_id
 
 
 async def test_wecom_status_receipt_uses_the_original_terminal_command_once() -> None:

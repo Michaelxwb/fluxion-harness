@@ -241,13 +241,16 @@ from .finalization import (
     EvidenceStatus,
     FinalizationFacts,
     build_finalization_facts,
-    disclosure_locale,
     render_cancelled,
     render_finalization,
     render_pending_failure,
     tool_call_record,
 )
-from .finalization.maintenance import frozen_run_locale, partial_submission_reply, write_maintenance_failure
+from .finalization.maintenance import (
+    partial_submission_reply,
+    submission_reply_locale,
+    write_maintenance_failure,
+)
 from .human_input_parser import (
     HumanInputInvalid,
     human_input_closed_data,
@@ -278,6 +281,7 @@ from .ports import (
     PlatformSettingsSnapshot,
     ResolveClient,
 )
+from .reply_locale import freeze_reply_locale
 from .run_admission import (
     QUEUE_STAGE_WAITING_RUNTIME,
     AdmissionPolicyService,
@@ -4065,6 +4069,18 @@ class RunService:
             get_session_factory(), ExecutionIdentity.of(run), lease_sec=self._settings.run_lease_sec
         )
 
+    def _reply_locale_resolver(
+        self, run: RunRecord, submission_id: uuid.UUID
+    ) -> Callable[[str | None], Awaitable[str | None]]:
+        async def resolve(default: str | None) -> str | None:
+            async with get_session_factory().begin() as session:
+                locale = await freeze_reply_locale(session, run, submission_id, default)
+            if locale is not None:
+                await self._wake_tail(run.tenant_id, run.conversation_id)
+            return locale
+
+        return resolve
+
     async def _build_executor(
         self,
         run: RunRecord,
@@ -4113,6 +4129,9 @@ class RunService:
                 model=model,
                 input_text=text,
                 input_message_id=run.input_message_id,
+                freeze_reply_locale=(
+                    self._reply_locale_resolver(run, submission_id) if submission_id is not None else None
+                ),
                 draft_action=draft_action,
                 # 无附件时 build_current_content 原样返回文本，故无需额外判空分支
                 input_content=build_current_content(
@@ -4579,20 +4598,20 @@ class RunService:
             final_text = await self._apply_final_media(run, final_text)
             final_text = await self._drop_repeated_preview(run, final_text)
             if result.snapshot is not None and result.snapshot.failure_state.failure_pending:
-                final_text = await self._append_pending_failure(run, result.snapshot, final_text)
+                final_text = await self._append_pending_failure(
+                    run, result.snapshot, final_text, submission_id=submission_id
+                )
         return await self._timed_finalize(
             self._finalize_run(run, submission_id, final_text, agent_key=agent_key)
         )
 
     async def _append_pending_failure(
-        self, run: RunRecord, snapshot: TerminationSnapshot, final_text: str,
+        self, run: RunRecord, snapshot: TerminationSnapshot, final_text: str, *, submission_id: uuid.UUID,
     ) -> str:
         """正常完成时仍有未解决失败：宿主补一段确定性说明，不信任模型一定会写。"""
         facts = build_finalization_facts(error_code=None, snapshot=snapshot)
         async with get_session_factory()() as session:
-            locale = disclosure_locale(
-                final_text, fallback=await frozen_run_locale(session, run)
-            )
+            locale = await submission_reply_locale(session, run, submission_id)
         disclosure = render_pending_failure(facts, locale=locale)
         if not disclosure or disclosure in final_text:
             return final_text
@@ -4897,7 +4916,7 @@ class RunService:
         final_text: str | None,
     ) -> _TerminalCommit:
         applied = await self._apply_success_terminal_row(
-            session, run=run, row=row, now=now, identity=identity
+            session, run=run, row=row, now=now, identity=identity, submission_id=submission_id
         )
         if isinstance(applied, _TerminalCommit):
             return applied
@@ -4937,11 +4956,12 @@ class RunService:
         row: RunRecord,
         now: datetime,
         identity: ExecutionIdentity,
+        submission_id: uuid.UUID,
     ) -> tuple[RunStatus, str | None] | _TerminalCommit:
         from .async_tools.operations import cancel_operations
 
         cancelled = row.cancel_requested
-        locale = await frozen_run_locale(session, row) if cancelled else None
+        locale = await submission_reply_locale(session, row, submission_id) if cancelled else None
         if cancelled:
             await cancel_operations(session, row, now=now)
         target = RunStatus.CANCELLED if cancelled else RunStatus.COMPLETED
@@ -5346,9 +5366,8 @@ class RunService:
         submission_id: uuid.UUID,
         facts: FinalizationFacts,
     ) -> tuple[str, str, int]:
-        locale = await frozen_run_locale(session, current)
+        locale = await submission_reply_locale(session, current, submission_id)
         partial, generation = await partial_submission_reply(session, current, submission_id)
-        locale = disclosure_locale(partial, fallback=locale)
         suffix = render_finalization(facts, locale=locale, include_technical=False)
         delta = f"\n\n{suffix}" if partial else suffix
         return partial + delta, delta, generation

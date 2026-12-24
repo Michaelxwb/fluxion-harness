@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...infrastructure.models.runtime import CanonicalEvent, RunRecord, RunSubmission, RuntimeSnapshot
 from ..channel_notifications import KIND_RUN_COMPLETED, write_run_notification
+from ..reply_locale import read_reply_locale, submission_language_request
 from ..run_events import EventAppend, EventWriter, delta_payload
 from .facts import build_finalization_facts
 from .render import render_finalization
@@ -23,6 +24,24 @@ async def frozen_run_locale(session: AsyncSession, run: RunRecord) -> str | None
     locale = (policy or {}).get("locale")
     value = locale.get("default_locale") if isinstance(locale, dict) else None
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+async def submission_reply_locale(
+    session: AsyncSession, run: RunRecord, submission_id: uuid.UUID | None,
+) -> str | None:
+    """Read this submission's decision even if its execution owner has gone.
+
+    An early stop can precede memory loading. In that case only the current
+    user's explicit instruction and the frozen platform setting are available.
+    """
+    if submission_id is not None:
+        saved = await read_reply_locale(session, run, submission_id)
+        if saved is not None:
+            return saved
+        requested = await submission_language_request(session, run, submission_id)
+        if requested is not None:
+            return requested
+    return await frozen_run_locale(session, run)
 
 
 async def partial_submission_reply(
@@ -57,7 +76,7 @@ async def write_maintenance_failure(session: AsyncSession, run: RunRecord, code:
     partial, generation = (
         await partial_submission_reply(session, run, submission_id) if submission_id else ("", 0)
     )
-    locale = await frozen_run_locale(session, run)
+    locale = await submission_reply_locale(session, run, submission_id)
     facts = build_finalization_facts(error_code=code, snapshot=None)
     suffix = render_finalization(facts, locale=locale, include_technical=False)
     delta = f"\n\n{suffix}" if partial else suffix
