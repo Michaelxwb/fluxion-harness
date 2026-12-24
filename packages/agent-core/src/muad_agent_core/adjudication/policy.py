@@ -8,13 +8,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
 
 from muad_contracts.tool_runtime import ToolRetrySafety
 from muad_logging import get_logger
+from muad_logging.redaction import redact_value
 
 from muad_agent_core.tools import PreparedToolCall, ToolDefinition, ToolEffect, ToolPolicy, ToolPolicyDecision
 
@@ -99,6 +101,32 @@ def _command_text(call: PreparedToolCall) -> str:
     return command_text_for(
         call.tool_name, call.arguments, command_field=call.command_field
     )
+
+
+_SUBJECT_ARGS_LIMIT = 300
+
+
+def _review_subject(
+    command_text: str,
+    tool_name: str,
+    arguments: Mapping[str, Any] | None,
+) -> str:
+    """人工确认题干：命令原文优先；无可审文本时退回「工具名 + 参数摘要」，避免空卡片。
+
+    无文本调用（如 report 类模板工具）原本把空串塞进题干，用户看不到要确认什么；
+    参数摘要只用于人工确认展示，按敏感键脱敏后再截断。
+    """
+    text = command_text.strip()
+    if text:
+        return text
+    if not arguments:
+        return f"{tool_name}（该调用没有命令文本）"
+    payload = json.dumps(
+        redact_value(dict(arguments)), ensure_ascii=False, sort_keys=True, default=str
+    )
+    if len(payload) > _SUBJECT_ARGS_LIMIT:
+        payload = payload[:_SUBJECT_ARGS_LIMIT] + "…"
+    return f"{tool_name}（无命令文本，参数）：{payload}"
 
 
 def _build_request(
@@ -247,10 +275,13 @@ class AdjudicationPolicy:
         """命令意图不可判（B 维度）：chat 转人工挂起 / 异步通道拒绝；OBSERVE 只记录放行。"""
         started = monotonic()
         request = _build_request(call, definition, risk_level=self.risk_level)
-        return self._intent_unknown_decision(request, started)
+        return self._intent_unknown_decision(request, started, call.arguments)
 
     def _intent_unknown_decision(
-        self, request: AdjudicationRequest, started: float
+        self,
+        request: AdjudicationRequest,
+        started: float,
+        arguments: Mapping[str, Any] | None = None,
     ) -> ToolPolicyDecision:
         risk = self.risk_level
         verdict = AdjudicationVerdict(
@@ -277,7 +308,9 @@ class AdjudicationPolicy:
         raise ReviewSignal(
             verdict,
             command_id=request.command_id,
-            final_command_text=request.command_text,
+            final_command_text=_review_subject(
+                request.command_text, request.tool_name, arguments
+            ),
             audit=audit,
         )
 

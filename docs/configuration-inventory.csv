@@ -2069,7 +2069,8 @@ packages/agent-core/src/muad_agent_core/adjudication/mcp_backend.py,26,COMMAND_A
 packages/agent-core/src/muad_agent_core/adjudication/mcp_backend.py,29,_MAPPABLE_SOURCES,"frozenset({'command', 'command_id', 'target'})",python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/metrics.py,12,ADJUDICATION_DECISIONS_METRIC,'adjudication_decisions_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/metrics.py,16,ADJUDICATION_STARTUP_METRIC,'adjudication_startup_total',python-constant,code,协议标识、枚举、schema、文本或实现常量
-packages/agent-core/src/muad_agent_core/adjudication/policy.py,41,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/policy.py,43,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
+packages/agent-core/src/muad_agent_core/adjudication/policy.py,106,_SUBJECT_ARGS_LIMIT,300,python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/settings.py,27,_LOGGER,get_logger(__name__),python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/settings.py,33,MCP,'mcp',python-constant,code,协议标识、枚举、schema、文本或实现常量
 packages/agent-core/src/muad_agent_core/adjudication/settings.py,34,BUILTIN,'builtin',python-constant,code,协议标识、枚举、schema、文本或实现常量

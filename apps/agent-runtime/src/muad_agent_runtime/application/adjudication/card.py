@@ -24,7 +24,8 @@ def normalize_decision(raw_input: str) -> str:
 
 def command_review_prompt(command_text: str, reason: str) -> str:
     """构造 review 待确认文本题干：命令原文 + 原因 + 回复指引，无附加信息。"""
-    lines = [f"命令执行需人工确认：\n{command_text}"]
+    subject = command_text.strip() or "（本次调用没有可展示的命令文本，请确认这次工具调用）"
+    lines = [f"命令执行需人工确认：\n{subject}"]
     if reason:
         lines.append(f"原因：{reason}")
     lines.append("")

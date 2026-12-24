@@ -146,7 +146,7 @@ async def test_high_risk_only_high_risk_skill_with_unknown_intent_still_reviews(
         risk_level="high",
         intent_unknown=True,
     )
-    with pytest.raises(ReviewSignal):
+    with pytest.raises(ReviewSignal) as raised:
         await policy.evaluate_text(
             command_text="",
             tool_name="execute",
@@ -154,3 +154,18 @@ async def test_high_risk_only_high_risk_skill_with_unknown_intent_still_reviews(
             source="SKILL",
             risk_level="high",
         )
+    # 无可审文本时题干不能为空串，否则审批卡只剩"原因"，用户不知道确认什么。
+    assert "execute" in raised.value.final_command_text
+
+
+def test_review_subject_falls_back_to_tool_name_and_arguments() -> None:
+    """无命令文本：题干回退到工具名 + 参数摘要（按敏感键脱敏、超长截断）。"""
+    from muad_agent_core.adjudication.policy import _review_subject
+
+    assert _review_subject("", "report", None) == "report（该调用没有命令文本）"
+    subject = _review_subject("", "report", {"input": "abc", "password": "s3cret"})
+    assert "report" in subject and '"input": "abc"' in subject
+    assert "s3cret" not in subject
+    long_subject = _review_subject("", "report", {"input": "x" * 1000})
+    assert long_subject.endswith("…")
+    assert _review_subject("  ls -la  ", "execute", {"argv": ["ls"]}) == "ls -la"
